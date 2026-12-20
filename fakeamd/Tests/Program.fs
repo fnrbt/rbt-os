@@ -245,6 +245,50 @@ let run (chipName: string) =
         (uint64 (rreg Gc.CP_RB0_RPTR) = tail + 3UL && rreg Gc.SCRATCH_REG0 = 0xCA11u &&
          rreg (Gc.SCRATCH_REG0 + 1) = 0xD00Du) "wrong chain continuation or mask"
 
+    // COPY_BROADCAST_LINEAR shares the first seven dwords of COPY_LINEAR.
+    // A split doorbell must not publish half of the transfer, even when
+    // the entire first address and the low second address have arrived.
+    let dst2 = dst + 32UL
+    let broadcast =
+        [| 0x08000001u; 2u; 0u
+           uint32 (mcOf src); uint32 (mcOf src >>> 32)
+           uint32 (mcOf dst); uint32 (mcOf dst >>> 32)
+           uint32 (mcOf dst2); uint32 (mcOf dst2 >>> 32) |]
+    host.W32(phys dst2, 0xBBBBBBBBu)
+    putIb (sdmaRing + atomEnd) broadcast
+    let copyEnd = atomEnd + uint64 (broadcast.Length * 4)
+    doorbell64 0x1E0 (copyEnd - 4UL)
+    settle ()
+    check "SDMA waits for both broadcast addresses"
+        (host.R32(phys dst) = 0xAA443322u && host.R32(phys dst2) = 0xBBBBBBBBu &&
+         host.R32(phys wbOff + 0x40UL) = uint32 atomEnd) "partial broadcast treated as ordinary copy"
+    doorbell64 0x1E0 copyEnd
+    settle ()
+    check "SDMA three-byte broadcast preserves different tail bytes"
+        (host.R32(phys dst) = 0xAA332211u && host.R32(phys dst2) = 0xBB332211u &&
+         host.R32(phys wbOff + 0x40UL) = uint32 copyEnd) "wrong count, address or packet length"
+
+    // A disabled packet is still a whole packet. Split its payload over
+    // two kicks and change the predicate source after SET_PREDICATION.
+    let start = tail + 3UL
+    let gated =
+        [| 0xC0022000u; 0x40100u; lo; hi
+           0xC0033701u; 5u <<< 8; lo + 8u; hi; 0xBADu
+           0xC0022000u; 0u; 0u; 0u
+           0xC0033701u; 5u <<< 8; lo + 12u; hi; 0xCAFEu |]
+    host.W32(phys atom, 0u)
+    putIb (gfxRing + start * 4UL) gated
+    doorbell64 0x116 (start + 8UL)
+    settle ()
+    check "PFP waits for a complete predicated WRITE_DATA"
+        (uint64 (rreg Gc.CP_RB0_RPTR) = start + 4UL) "partial predicated write consumed"
+    host.W32(phys atom, 1u)
+    doorbell64 0x116 (start + uint64 gated.Length)
+    settle ()
+    check "PFP latches predicate until clear"
+        (host.R32(phys atom + 8UL) = 0xD00Du && host.R32(phys atom + 12UL) = 0xCAFEu)
+        "predicate re-read between kicks or leaked past clear"
+
     // KFD can publish the HIQ doorbell immediately after committing
     // MAP_QUEUES to the KIQ. No clock advance between the two doorbells.
     let kiq, hiq, mqd = 0x810000UL, 0x820000UL, 0x830000UL

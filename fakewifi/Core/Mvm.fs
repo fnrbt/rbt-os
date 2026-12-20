@@ -108,7 +108,6 @@ module Mvm =
           (Grp.SYSTEM, 0x01), 8      // SOC_CONFIGURATION_CMD v2: { flags, latency }
           (Grp.REG_NVM, 0x01), -1    // LARI_CONFIG_CHANGE v8 (BIOS DSM/LARI bits)
           (Grp.PHY_OPS, 0x04), 20    // TEMP_REPORTING_THRESHOLDS_CMD v1: { num_temps, thresholds[8] }
-          (Grp.LONG, 0x77), 4        // POWER_TABLE_CMD v7: iwl_device_power_cmd { flags, reserved }
           (Grp.LONG, 0x0c), 12       // SCAN_CFG_CMD v5: iwl_scan_config
           (Grp.LONG, 0x48), 4        // LEDS_CMD v2: { status }
           (Grp.LONG, 0xd2), 60       // REPLY_BEACON_FILTERING_CMD v4: iwl_beacon_filter_cmd

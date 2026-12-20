@@ -9,43 +9,129 @@ for did, pch in [0x1916, 0x9D48; 0x5916, 0xA152; 0x591B, 0xA281] do
 for did, pch in [0x5916, 0x9D84; 0x1916, 0xFFFF; 0x3185, 0x9D48; 0x5A85, 0xA152; 0x191F, 0xA152; 0x9A49, 0xA281] do
     check false (hasGen9Pwm did pch)
 
-// Register snapshots from the i915 SPT layout. Unexpected reads and every
-// write other than a packed period/duty update fail immediately.
+// Synthetic SPT register bank, not a dump from a laptop. The hardware
+// target is the HD 520 / 1080p ThinkPad T460 20FN002JUS.
 let registers =
-    [0x7F008, 0xC0000000; 0x6F400, 0x82005000; 0x64000, 0x80000006
-     0xC7200, 0x80000008; 0xC7204, 7; 0xC8250, 0xA0000000; 0xC8254, 0x03E801F4]
+    [0x7F008, 0xC0000000; 0x6F400, 0x82005006; 0x64000, 0x80000006; 0x64040, 0x80040300
+     0xC7200, 0x80000008; 0xC7204, 7; 0xC8250, 0xA0000000; 0xC8254, 0x03E801F4
+     0xC2000, 0x81; 0x48250, 0]
 let bank = dict registers
 let read addr = bank.[addr]
 let replace reg value addr = if addr = reg then value else read addr
 let forbidden reg value = failwithf "unexpected write %x <- %x" reg value
+let noWait us = failwithf "unexpected wait %d" us
+let adopt pipe read =
+    match readGen9Panel pipe read with
+    | Some (struct (panel, pct)) -> panel, pct
+    | None -> failwithf "rejected pipe %d" pipe
+
 for pipe, source in [0,0; 0,4; 1,5; 2,6] do
-    let route = replace 0x6F400 (0x82000000 ||| (source <<< 12))
-    check (Some (struct (1000, 50))) (readGen9Panel pipe route)
-    check None (readGen9Panel ((pipe + 1) % 3) route)
+    for width in [0; 2; 6] do
+        let route addr =
+            if addr = 0x64000 then 0x80000000 ||| width
+            else replace 0x6F400 (0x82000000 ||| (source <<< 12) ||| width) addr
+        check 50 (adopt pipe route |> snd)
+        check None (readGen9Panel ((pipe + 1) % 3) route)
 
 let rejected =
-    [0x7F008, 0x80000000; 0x6F400, 0x83005000; 0x6F400, 0x80005000
-     0x6F400, 0x02005000; 0x64000, 0x80000080; 0x64000, 0
-     0xC7200, 0x90000008; 0xC7200, 0x80000009; 0xC7200, 0x08000008
-     0xC7204, 3; 0xC7204, 4; 0xC8250, 0; 0xC8254, 0; 0xC8254, 0x03E803E9]
+    [0x7F008, 0x80000000; 0x6F400, 0x83005006; 0x6F400, 0x80005006
+     0x6F400, 0x02005006; 0x6F400, 0x92005006; 0x6F400, 0x82005002
+     0x64000, 0x80000086; 0x64000, 0; 0x64040, 0; 0x64040, 0x88000300
+     0x64040, 0x80000200; 0x64040, 0x80000380; 0x48250, 0x80000000
+     0xC7200, 0x90000008; 0xC7200, 0x80000009; 0xC7200, 0x88000008
+     0xC7204, 3; 0xC7204, 4; 0xC8250, 0; 0xC8254, 0; 0xC8254, 0x03E803E9
+     0xC8254, 0x03E80000]
+let panel, _ = adopt 1 read
+let threeLanes addr = if addr = 0x64000 then 0x80000004 else replace 0x6F400 0x82005004 addr
+check None (readGen9Panel 1 threeLanes)
+check false (setGen9Panel panel 75 threeLanes forbidden noWait)
 for reg, value in rejected @ (registers |> List.map (fun (r, _) -> r, -1)) do
     let invalid = replace reg value
     check None (readGen9Panel 1 invalid)
-    check false (setGen9Panel 1 1000 75 invalid forbidden)
-check None (readGen9Panel 1 (replace 0xC8254 0x03E80000))
-check false (setGen9Panel 1 999 75 read forbidden)
-check false (setGen9Panel 1 1000 101 read forbidden)
-check true (setGen9Panel 1 1000 50 read forbidden)
-let mutable pwm = 0xC35061A8
-let current addr = replace 0xC8254 pwm addr
-let write addr value =
-    check 0xC8254 addr
-    check 0xC3500000 (value &&& 0xFFFF0000)
-    pwm <- value
-check (Some (struct (50000, 50))) (readGen9Panel 1 current)
-for pct in [0; 100; 31] do
-    check true (setGen9Panel 1 50000 pct current write)
-    check (pct * 500) (pwm &&& 0xFFFF)
-// Posting read returns the old value: the caller must not report success.
-check false (setGen9Panel 1 50000 60 (replace 0xC8254 pwm) write)
-printfn "Gen9 eDP PWM: accepted routes, guarded duty updates and rejection cases passed"
+    check false (setGen9Panel panel 75 invalid forbidden noWait)
+// Valid in isolation but no longer the configuration we adopted.
+for reg, value in [0xC8254, 0x03E701F4; 0xC8250, 0x80000000; 0xC2000, 0; 0xC7204, 5; 0x6F400, 0x82025006] do
+    let changed = replace reg value
+    check 50 (adopt 1 changed |> snd)
+    check false (setGen9Panel panel 0 changed forbidden noWait)
+    check false (setGen9Panel panel 75 changed forbidden noWait)
+for pct in [-1; 101] do check false (setGen9Panel panel pct read forbidden noWait)
+check true (setGen9Panel panel 50 read forbidden noWait)
+check false (setGen9Panel panel 0 (replace 0xC720C -1) forbidden noWait)
+
+// Only the panel gate and PWM duty may change. Track posting reads of
+// PP_CONTROL, along with the delays, for comparison with Linux.
+let cycle power pwm onDelay offDelay pct =
+    let regs = System.Collections.Generic.Dictionary<int,int>(bank)
+    regs.[0xC7204] <- power
+    regs.[0xC8254] <- pwm
+    regs.[0xC7208] <- onDelay
+    regs.[0xC720C] <- offDelay
+    let events = ResizeArray<string>()
+    let mutable posting = false
+    let current addr =
+        if posting then
+            check 0xC7204 addr
+            events.Add "post"
+            posting <- false
+        regs.[addr]
+    let write addr value =
+        match addr with
+        | 0xC7204 ->
+            check 4 (value ^^^ regs.[addr])
+            posting <- true
+        | 0xC8254 -> check (pwm &&& 0xFFFF0000) (value &&& 0xFFFF0000)
+        | _ -> forbidden addr value
+        events.Add(sprintf "%08x:%08x" addr value)
+        regs.[addr] <- value
+    let delay us = events.Add(sprintf "wait:%d" us)
+    let p, _ = adopt 1 current
+    check true (setGen9Panel p 0 current write delay)
+    check (power &&& ~~~4) (current 0xC7204)
+    check pwm (current 0xC8254)
+    check true (setGen9Panel p 0 current forbidden noWait)
+    check true (setGen9Panel p pct current write delay)
+    check power (current 0xC7204)
+    check true (setGen9Panel p pct current forbidden noWait)
+    String.concat " " events
+
+// Duty 502/1000 rounds to 50%. Restore 502, not 500. T8=101 and T9=0.
+check "000c7204:00000003 post wait:50000 wait:11000 000c7204:00000007 post"
+      (cycle 7 0x03E801F6 0x10065 0x10000 50)
+check "000c7204:0000000b post wait:1000 000c8254:c3503c8c wait:50000 000c7204:0000000f post"
+      (cycle 15 0xC35061A8 0 1 31)
+
+// A dropped write must not advance ownership. A route lost during T8 must
+// not be ungated, even when the new PWM value was posted successfully.
+let faulty = System.Collections.Generic.Dictionary<int,int>(bank)
+faulty.[0xC720C] <- 1
+faulty.[0xC7208] <- -1
+let peek addr = faulty.[addr]
+let poke addr value = faulty.[addr] <- value
+let dropped _ _ = ()
+check false (setGen9Panel panel 75 peek dropped noWait)
+check false (setGen9Panel panel 0 peek forbidden noWait)
+faulty.[0xC7208] <- 111
+check false (setGen9Panel panel 0 peek dropped noWait)
+check true (setGen9Panel panel 0 peek poke (check 1000))
+faulty.[0xC7208] <- -1
+check false (setGen9Panel panel 75 peek forbidden noWait)
+faulty.[0xC7208] <- 111
+check false (setGen9Panel panel 50 peek dropped (check 12000))
+check false (setGen9Panel panel 75 peek poke (fun us -> check 12000 us; poke 0x64040 0))
+check 3 (peek 0xC7204)
+check 750 (peek 0xC8254 &&& 0xFFFF)
+poke 0x64040 (read 0x64040)
+check true (setGen9Panel panel 75 peek poke (check 12000))
+check 7 (peek 0xC7204)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore, lost route and failed posting reads"
+
+// test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
+if fsi.CommandLineArgs.Length > 1 then
+    let lines = System.IO.File.ReadAllLines(fsi.CommandLineArgs.[1])
+    if lines.Length = 0 then failwith "no i915 traces"
+    for line in lines do
+        let a = line.Split(' ', 6)
+        let input i = System.Convert.ToInt32(a.[i], 16)
+        check a.[5] (cycle (input 0) (input 1) (input 2) (input 3) (input 4))
+    printfn "PASS: %d i915 PPS/PWM differential traces" lines.Length

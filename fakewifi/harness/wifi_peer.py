@@ -4,8 +4,9 @@ through QEMU user-net). First byte selects the test:
   R  send RX_BYTES zero bytes to the guest, then close (guest counts them)
   T  read TX_BYTES from the guest, reply with the count received, then close
   E  echo four request bytes, then close
+  D  echo after an idle interval so downlink must wake a dozing station
 """
-import socket, sys, threading
+import socket, sys, threading, time
 
 port, log = int(sys.argv[1]), sys.argv[2]
 RX_BYTES, TX_BYTES = 4_000_000, 2_000_000
@@ -28,15 +29,17 @@ def serve(c):
                     got += len(d)
                 c.sendall(str(got).encode())
                 msg = f"T received {got}"
-            elif op == b"E":
+            elif op in (b"E", b"D"):
                 data = bytearray()
                 while len(data) < 4:
                     chunk = c.recv(4 - len(data))
                     if not chunk:
                         raise IOError("short echo request")
                     data.extend(chunk)
+                if op == b"D":
+                    time.sleep(0.6)
                 c.sendall(data)
-                msg = f"E echoed {data.hex()}"
+                msg = f"{op.decode()} echoed {data.hex()}"
             else:
                 msg = f"bad op {op!r}"
         except OSError as e:

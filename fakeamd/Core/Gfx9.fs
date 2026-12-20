@@ -48,6 +48,8 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let fwMec = FwSlot "CP_MEC"
     let fwRlc = FwSlot "RLC_G"
     let gfxQ = CpQueue(0, 0, 0)
+    // PFP latches the result, not the address. MEC uses COND_EXEC instead.
+    let mutable gfxPredicate = true
     let atomic = TcAtomic(ctx)
     let banks = Dictionary<int, uint32[]>()
     let queues = Dictionary<int, CpQueue>()
@@ -310,6 +312,24 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             | _ ->
                 ctx.Lint("pm4_ib_size", string len, $"CP {q.Name}: invalid IB packet length {len}")
                 Ok len
+        | 0x20u ->                                                     // SET_PREDICATION
+            let ctl = dw 1
+            let kind = (ctl >>> 16) &&& 7u
+            if q.Me <> 0 || len <> 4 || (kind <> 0u && kind <> 3u && kind <> 4u) || ctl >>> 31 <> 0u then
+                ctx.Lint("pm4_predication", string ctl, $"CP {q.Name}: unsupported SET_PREDICATION control 0x{ctl:x}, length {len}")
+            elif kind = 0u then gfxPredicate <- true
+            else
+                // PAL BuildSetPredication: 40-bit address, Boolean64 (DX12)
+                // or Boolean32 (Vulkan); PRED_BOOL selects nonzero vs zero.
+                let addr = mc (dw 2) (dw 3 &&& 0xFFu)
+                let nonzero = if kind = 3u then view.Read64(addr) <> 0UL else view.Read32(addr) <> 0u
+                gfxPredicate <- nonzero = (ctl &&& 0x100u <> 0u)
+            Ok len
+        | 0x28u ->                                                     // CONTEXT_CONTROL
+            // gfx_v9_ring_emit_cntxcntl loads per-context state on a switch.
+            // Never carry the outgoing context's predicate into the next one.
+            if q.Me = 0 && dw 1 &&& 0x80000002u = 0x80000002u then gfxPredicate <- true
+            Ok len
         | 0x22u ->                                                     // COND_EXEC
             let v = view.Read32(mc (dw 1 &&& 0xFFFFFFFCu) (dw 2))
             let skip = int (dw 4 &&& 0x3FFFu)
@@ -367,7 +387,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             Ok len
         // Known packets with no effect the driver can observe here (state
         // setup, cache/sync events: execution is in order and coherent).
-        | 0x11u | 0x12u | 0x28u | 0x42u | 0x43u | 0x46u | 0x4Au | 0x58u | 0x8Bu | 0x90u
+        | 0x11u | 0x12u | 0x42u | 0x43u | 0x46u | 0x4Au | 0x58u | 0x8Bu | 0x90u
         | 0xD7u | 0x98u | 0xA0u | 0x80u | 0x81u | 0x83u | 0x84u | 0x85u | 0x86u | 0x88u -> Ok len
         | _ ->
             if unknownOps.Add op then
@@ -393,6 +413,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let op = (h >>> 8) &&& 0xFFu
             if op = 0x10u && cnt = 0x3FFF then Ok 1                     // one-dword NOP
             elif cnt + 2 > n then Partial
+            elif h &&& 1u <> 0u && q.Me = 0 && not gfxPredicate then Ok (cnt + 2)
             else exec3 q view buf p n h cnt op (cnt + 2)
 
     let loadIb (addr: uint64) (size: int) (vmid: int) =
@@ -528,6 +549,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         banks.Clear(); queues.Clear(); postedDoorbells.Clear()
         gfxQ.Rptr <- 0UL; gfxQ.Wptr <- 0UL; gfxQ.Ibs <- []
         gfxQ.AtomicReturn <- 0UL
+        gfxPredicate <- true
         System.Array.Clear shMemConfig; System.Array.Clear shMemBases
         for f in [ fwMe; fwPfp; fwCe; fwMec; fwRlc ] do f.Clear()
         // --- identity / config (gfx_v9_0 golden: RAVEN_GB_ADDR_CONFIG_GOLDEN)
@@ -590,7 +612,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         r.OnWrite(Gc.CP_ME_CNTL, fun a v -> r.[a] <- v; runner.Kick())
         r.Plain(Gc.CP_MEC_CNTL, (1u <<< 28) ||| (1u <<< 30))
         r.OnWrite(Gc.CP_MEC_CNTL, fun a v -> r.[a] <- v; runner.Kick())
-        r.OnWrite(Gc.CP_RB0_BASE, fun a v -> r.[a] <- v; gfxQ.Rptr <- 0UL; gfxQ.Ibs <- [])
+        r.OnWrite(Gc.CP_RB0_BASE, fun a v -> r.[a] <- v; gfxQ.Rptr <- 0UL; gfxQ.Ibs <- []; gfxPredicate <- true)
         r.OnRead(Gc.CP_RB0_RPTR, fun _ -> uint32 gfxQ.Rptr)
         r.OnWrite(Gc.CP_RB0_WPTR, fun a v ->
             r.[a] <- v

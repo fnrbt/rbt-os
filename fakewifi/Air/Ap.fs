@@ -467,6 +467,10 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
                     sta.Tk <- null
                     for i in 0 .. 16 do sta.RxPn.[i] <- 0UL
                     sta.TxPn <- 0UL
+                    // A new association does not inherit the sleeping station's
+                    // pending Ethernet traffic, even when the AID is reused.
+                    sta.PowerSave <- false
+                    sta.PsBuffer.Clear()
                     sta.State <- 2
                     if akm = Suite.AKM_PSK || akm = Suite.AKM_PSK256 then
                         sta.Pmk <- Kdf.pskPmk (passphrase ()) (ssidBytes ())
@@ -689,6 +693,7 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
 
     member internal _.SetPowerSave(sta: ApSta, ps: bool) =
         sta.PowerSave <- ps
+        log 0 ($"PS aid={sta.Aid} sleeping={ps} buffered={sta.PsBuffer.Count}")
         if not ps then this.FlushPs(sta, Int32.MaxValue)
 
     member internal _.FlushPs(sta: ApSta, n: int) =

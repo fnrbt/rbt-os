@@ -125,7 +125,7 @@ concurrent guest CPU stores. The model polls at the same cadence as the
 other packet waits rather than simulating the loop interval in GPU cycles.
 Floating-point and encrypted atomics are not supported.
 
-The final submission follows PAL's [`While` and `EndWhile`](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfxCmdStream.cpp).
+The control-flow submission follows PAL's [`While` and `EndWhile`](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfxCmdStream.cpp).
 The 14-dword `COND_INDIRECT_BUFFER` shares its opcode with the 4-dword
 `INDIRECT_BUFFER`. The first descriptor selects the loop body, the second
 the exit ([`PatchCondIndirectBuffer`](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/gfx9CmdStream.cpp)).
@@ -139,6 +139,21 @@ Only ordinary memory-space waits are modeled for `WAIT_REG_MEM64`, not
 register or preemptable operations. These 64-bit comparisons mask the
 memory operand as described by [PAL](https://github.com/GPUOpen-Drivers/pal/blob/dev/inc/core/palCmdBuffer.h);
 the guest uses references with zero bits outside the mask.
+
+The three-engine Linux check submits a single SDMA4 `COPY_BROADCAST_LINEAR`
+([Vega packet layout](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/amdgpu/vega10_sdma_pkt_open.h))
+to two differently offset destinations. It verifies both page-crossing
+copies and the surrounding guards. Only plain, unswapped transfers are
+modeled. GFX9 `SET_PREDICATION` samples the copied values with normal and
+inverted polarity. Only the upper dword is nonzero, so Boolean32 and
+Boolean64 must produce opposite results. The test requires ME firmware
+feature 52 or newer, the [GFX9 PAL threshold for native Boolean32](https://github.com/GPUOpen-Drivers/pal/blob/a40241a1e6f5970a9313efe686a79c0a429ea5eb/src/core/hw/gfxip/gfx9/gfx9Device.cpp#L5376-L5381).
+As in [PAL's universal queue](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/gfx9UniversalCmdBuffer.cpp#L9320-L9344),
+predicated `WRITE_DATA` publishes the result. A compute-ring IB uses
+[`COND_EXEC`](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/amdgpu/gfx_v9_0.c#L5862-L5874)
+to execute, skip, then execute adjacent writes. Linux `WAIT_CS` orders
+these submissions; the test uses no shaders. Z-pass, primitive-count
+predicates and accumulation across queries are not modeled.
 
 KFD can submit to its high-priority queue immediately after committing the
 KIQ mapping, without a wait between the doorbells
@@ -158,7 +173,7 @@ doorbell. An unclaimed doorbell still triggers HWLINT when the KIQ drains.
   numbers are plausible values, not measured ones.
 - The VCN decode/encode/JPEG engines accept session messages without
   decoding or encoding anything. Producing real H.264 is a later milestone.
-- COND_EXEC and SDMA PTEPDE copy are untested by Linux so far. Beyond
+- SDMA PTEPDE copy is untested by Linux so far. Beyond
   amdgpu's kernel paths, the Linux checks exercise COPY_DATA from the
   atomic return register to L2, ATOMIC_MEM and SDMA ATOMIC for integer
   add and compare-and-swap, and DMA_DATA memory-to-memory and L2-to-L2.

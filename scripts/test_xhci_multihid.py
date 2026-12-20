@@ -62,15 +62,23 @@ def verify(guest, serial, command):
     held = {'panel': set(), 'dock': set()}
     expected = Counter()
     disconnect_releases = Counter()
+    dock_keyboard = 1
+    dock_mouse = 1
+    retired_slots = 0
 
-    def check_state(source, keys, buttons, x=None, y=None, unplug=False):
+    def check_state(source, keys, buttons, x=None, y=None, unplug=None):
+        nonlocal retired_slots
         previous = held[source]
+        keyboard = 'panel-key' if source == 'panel' else f'dock-key-{dock_keyboard}'
+        pointer = 'tablet' if source == 'panel' else f'mouse-{dock_mouse}'
+        if unplug:
+            retired_slots += 3 if unplug == 'hub' else 1
         current = set(keys) | set(buttons)
         other = held['panel' if source == 'dock' else 'dock']
         for name in previous ^ current:
             if not linux and name in other:
                 continue
-            device = source + '-key' if name in KEYS else ('tablet' if source == 'panel' else 'mouse')
+            device = keyboard if name in KEYS else pointer
             edge = (device if linux else 'usb', name, int(name in current))
             expected[edge] += 1
             # A disappearing evdev node can return ENODEV before userspace
@@ -82,14 +90,15 @@ def verify(guest, serial, command):
         def matches(log):
             if unplug:
                 if linux:
-                    if not all(f'[EV] {name} gone\n' in log for name in ('dock-key', 'mouse')):
+                    gone = (keyboard, pointer) if unplug == 'hub' else (pointer,)
+                    if not all(f'[EV] {name} gone\n' in log for name in gone):
                         return False
-                elif log.count('[XHCI] Detached slot=') != 3:
+                elif log.count('[XHCI] Detached slot=') != retired_slots:
                     return False
             if x is not None:
                 for axis, value in enumerate((x, y)):
                     if linux:
-                        device = 'tablet 3' if source == 'panel' else 'mouse 2'
+                        device = 'tablet 3' if source == 'panel' else f'{pointer} 2'
                         if f'[EV] {device} {axis} {value}\n' not in log:
                             return False
                     else:
@@ -122,7 +131,7 @@ def verify(guest, serial, command):
         qmp('qmp_capabilities')
         if linux:
             await_log(lambda s: all(f'[EV] {node} ready\n' in s for node in
-                      ('panel-key', 'tablet', 'dock-key', 'mouse')), 'four evdev nodes', 24)
+                      ('panel-key', 'tablet', 'dock-key-1', 'mouse-1')), 'four evdev nodes', 24)
         else:
             await_log(lambda s: 'type help + Enter' in s and '[USB] Keyboard ready' in s, 'console', 24)
             for k in (*'keys', 'ret'):
@@ -149,13 +158,49 @@ def verify(guest, serial, command):
         # Physical removal sends no release report. Retire only F6/right;
         # releasing the surviving panel must still produce the shared ups.
         qmp('device_del', id='dock-hub')
-        check_state('dock', [], [], unplug=True)
+        check_state('dock', [], [], unplug='hub')
         send('panel', *shared(False), *move('abs', 17701, 9013))
         check_state('panel', [], [], 17701, 9013)
+
+        def attach_mouse():
+            nonlocal dock_mouse
+            dock_mouse += 1
+            qmp('device_add', driver='usb-mouse', bus='xhci.0', port='1.3.2', id='dock-mouse')
+            if linux:
+                await_log(lambda s: f'[EV] mouse-{dock_mouse} ready\n' in s and
+                          f'[EV] dock-key-{dock_keyboard} ready\n' in s, 'new dock evdev nodes')
+            else:
+                await_log(lambda s: s.count('[USB] Keyboard ready') == dock_keyboard + 1 and
+                          s.count('[USB] Mouse ready') == dock_mouse, 'rebound USB HID interfaces')
+
+        # Reuse the same hub, port paths and QEMU ids. The first report
+        # repeats the keys left down by the old dock, with no neutral report.
+        dock_keyboard += 1
+        qmp('device_add', driver='usb-hub', bus='xhci.0', port='1.3', id='dock-hub')
+        qmp('device_add', driver='usb-kbd', bus='xhci.0', port='1.3.1', id='dock-key', display='dock')
+        attach_mouse()
+        send('dock', *shared(True), key('f6', True), button('right', True), *move('rel', -31, 17))
+        check_state('dock', ['shift', 'f5', 'f6'], ['left', 'right'], -31, 17)
+        # Remove just the mouse. The same-hub keyboard must stay live, and
+        # the surviving tablet must continue to own left across replacement.
+        send('panel', button('left', True), *move('abs', 18311, 9157))
+        check_state('panel', [], ['left'], 18311, 9157)
+        qmp('device_del', id='dock-mouse')
+        check_state('dock', ['shift', 'f5', 'f6'], [], unplug='mouse')
+        send('dock', key('f6', False), key('f7', True))
+        check_state('dock', ['shift', 'f5', 'f7'], [])
+        attach_mouse()
+        send('dock', button('right', True), *move('rel', 37, -29))
+        check_state('dock', ['shift', 'f5', 'f7'], ['right'], 37, -29)
+        send('panel', button('left', False), *move('abs', 19001, 9991))
+        check_state('panel', [], [], 19001, 9991)
+        send('dock', key('shift', False), key('f5', False), key('f7', False),
+             button('right', False), *move('rel', -43, 11))
+        check_state('dock', [], [], -43, 11)
         qmp('quit')
         if vm.wait(timeout=4) != 0:
             raise RuntimeError(f'QEMU exited with status {vm.returncode}')
-        print(f'PASS: {guest} dual USB keyboards, tablet + mouse, shared modifier/key/button, dock removal')
+        print(f'PASS: {guest} dual USB keyboards, tablet + mouse, shared holds, dock and mouse replug')
     finally:
         if vm.poll() is None:
             vm.terminate()

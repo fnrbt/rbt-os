@@ -49,13 +49,17 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     let mc lo hi = uint64 lo ||| (uint64 hi <<< 32)
 
-    let copyBytes (view: VmView) (tmp: byte[]) src dst count =
+    // One page of staging for the single SDMA queue. A broadcast reads
+    // each chunk once and writes both destinations before fetching more.
+    let copyBuffer = Array.zeroCreate<byte> 4096
+    let copyBytes (view: VmView) src dst count broadcast dst2 =
         let mutable off = 0
         let mutable ok = true
         while ok && off < count do
-            let k = min tmp.Length (count - off)
-            ok <- view.ReadBytes(src + uint64 off, tmp, 0, k) &&
-                  view.WriteBytes(dst + uint64 off, tmp, 0, k)
+            let k = min copyBuffer.Length (count - off)
+            ok <- view.ReadBytes(src + uint64 off, copyBuffer, 0, k) &&
+                  view.WriteBytes(dst + uint64 off, copyBuffer, 0, k) &&
+                  (not broadcast || view.WriteBytes(dst2 + uint64 off, copyBuffer, 0, k))
             off <- off + k
         ok
 
@@ -78,7 +82,6 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         let struct (dst, dstPitch, dstSlice) = surface 6
         let rowBytes = (x (dw 11) + 1) <<< shift
         let height, depth = y (dw 11) + 1, z (dw 12) + 1
-        let tmp = Array.zeroCreate<byte> (min rowBytes 65536)
         let mutable layer = 0
         let mutable ok = true
         while ok && layer < depth do
@@ -86,7 +89,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let dstBase = dst + uint64 layer * dstSlice
             let mutable row = 0
             while ok && row < height do
-                ok <- copyBytes view tmp (srcBase + uint64 row * srcPitch) (dstBase + uint64 row * dstPitch) rowBytes
+                ok <- copyBytes view (srcBase + uint64 row * srcPitch) (dstBase + uint64 row * dstPitch) rowBytes false 0UL
                 row <- row + 1
             layer <- layer + 1
 
@@ -100,14 +103,17 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         match op with
         | 0u -> // NOP (burst count in [29:16])
             need (1 + int ((h >>> 16) &&& 0x3FFFu))
-        | 1u when sub = 0u -> // COPY_LINEAR
-            match need 7 with
-            | Done _ ->
-                let count = int (dw 1 &&& 0x3FFFFFu) + 1
-                let src = mc (dw 3) (dw 4)
-                let dst = mc (dw 5) (dw 6)
-                copyBytes view (Array.zeroCreate (min count 65536)) src dst count |> ignore
-                Done 7
+        | 1u when sub = 0u -> // COPY_LINEAR / COPY_BROADCAST_LINEAR
+            let broadcast = h &&& (1u <<< 27) <> 0u
+            match need (if broadcast then 9 else 7) with
+            | Done len ->
+                if h &&& 0x50000u <> 0u || dw 2 &&& (if broadcast then 0x03030300u else 0x03030000u) <> 0u then
+                    ctx.Lint("sdma_copy", "", "SDMA0: encrypted or byte-swapped linear copy not modelled")
+                else
+                    let count = int (dw 1 &&& 0x3FFFFFu) + 1
+                    let dst2 = if broadcast then mc (dw 7) (dw 8) else 0UL
+                    copyBytes view (mc (dw 3) (dw 4)) (mc (dw 5) (dw 6)) count broadcast dst2 |> ignore
+                Done len
             | s -> s
         | 1u when sub = 4u -> // COPY_LINEAR_SUB_WIND
             match need 13 with

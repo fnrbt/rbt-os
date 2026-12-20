@@ -45,11 +45,12 @@ dev_linux_check() {
         'VEGA-LINUX PASS SDMA->GFX9 round=2 blocked copy=1024 sdma_fence=0x51daf00e gfx_fence=0x6f580002' \
         'VEGA-LINUX PASS SDMA subwindow=17x4x2 pitch=48->64 GFX9 L2 copy=8192 padding intact' \
         'VEGA-LINUX PASS GFX9 atomic return32/64 CAS miss, SDMA4 ADD64, two-way CAS64 blocked and resumed' \
-        'VEGA-LINUX PASS GFX9 conditional IB loop=69 chained, WAIT_REG_MEM64 blocked and resumed by SDMA4') \
+        'VEGA-LINUX PASS GFX9 conditional IB loop=69 chained, WAIT_REG_MEM64 blocked and resumed by SDMA4' \
+        'VEGA-LINUX PASS SDMA broadcast=4128 guards intact, GFX9 Boolean64/32 polarity, MEC COND_EXEC take/skip/take') \
         <(grep -a '^VEGA-LINUX ' "$DEV_GUEST_LOG"); then
         echo "$AMD_CHIP: missing ordered Linux SDMA->GFX9 submissions"; return 1
     fi
-    echo "$AMD_CHIP: Linux SDMA->GFX9 fences, pitched SDMA, GFX9 L2 copy, atomics and chained conditional IB with 64-bit wait verified"
+    echo "$AMD_CHIP: Linux SDMA->GFX9->MEC fences, pitch, broadcast, L2, atomics, chained IB, wait64 and predication verified"
 }
 
 dev_os_qemu_args() {

@@ -8,7 +8,7 @@ module WifiTest
 //   connect:<ssid>[:<pw>]    connect, wait for the result  [WIFITEST] connected / FAIL
 //   wait:<event>             connected|roaming|disconnected|rfkill|rfkill-off (60 s)
 //   ctl:<cmd>                "[ctl] <cmd>" for the harness ('_' = space)
-//   sleep:<ms>  status  disconnect  dhcp  ping:<n>  tcp:<port>
+//   sleep:<ms>  status  disconnect  dhcp  ping:<n>  tcp:<port>  tcp-idle:<port>  ps:0|1
 // Every step prints one result line; the last line is "[WIFITEST] done ok=N fail=M".
 // It talks only to its wired station and network session.
 // int32-clean (os/addr.fs): raw memory is KPtr; ring items / buf handles stay int until M6.
@@ -342,7 +342,7 @@ let wtPing (state0: WifiTestState) (count: int) =
 
 // The host fixture echoes a small request on the real QEMU uplink. Test
 // application bytes, not just association or an endpoint OPEN reply.
-let private wtTcp (state0: WifiTestState) (port: int) =
+let private wtTcp (state0: WifiTestState) (port: int) (idle: bool) =
     let ready = wnInit state0 && state0.wnNd >= 0
     let connected = ready && wnCall state0 nmTcpConnect state0.wnNd state0.wnGw 0 port 10000 = 1
     if not connected || wnGet state0 8 <> 0 then
@@ -361,7 +361,7 @@ let private wtTcp (state0: WifiTestState) (port: int) =
             m.sock <- int64 conn
             m.len <- 5L
             let data = netData h
-            kWr8 data 0<bytes> 69 // 'E' selects echo in the host peer
+            kWr8 data 0<bytes> (if idle then 68 else 69) // D = delayed, E = immediate
             kWr32 data 1<bytes> 0x46534321
             sent <- netSend state0.Ports.Network h = 1
             if not sent then bufRelease h
@@ -416,7 +416,8 @@ let wtStep (state0: WifiTestState) (p: KPtr) (n: int) =
         if wtWaitEv state0 2 0 10000 = 1 then wtPass state0 "disconnected" else wtFailed state0 "disconnect"
     elif wtIs p n "dhcp" = 1 then wtDhcp state0
     elif wtIs p n "ping:" = 1 then wtPing state0 (wtNum (kAdd p 5<bytes>) (n - 5))
-    elif wtIs p n "tcp:" = 1 then wtTcp state0 (wtNum (kAdd p 4<bytes>) (n - 4))
+    elif wtIs p n "tcp:" = 1 then wtTcp state0 (wtNum (kAdd p 4<bytes>) (n - 4)) false
+    elif wtIs p n "tcp-idle:" = 1 then wtTcp state0 (wtNum (kAdd p 9<bytes>) (n - 9)) true
     elif wtIs p n "ps:" = 1 then
         let v = wtNum (kAdd p 3<bytes>) (n - 3)
         wtSend state0 wukPs kptrNull 0 (fun b ->
@@ -429,11 +430,15 @@ let wtStep (state0: WifiTestState) (p: KPtr) (n: int) =
             if h > 0 then
                 if wfKind h = wukPs then
                     let m = kStruct<WuMsg> (wfBody h)
-                    result <- m.status
+                    if m.arg = v then result <- m.status
                 bufRelease h
-        if result = 95 then wtFailed state0 "ps unsupported"
-        elif result = 0 then wtFailed state0 "ps unverified"
-        else wtFailed state0 "ps"
+        if result = 0 then wtPass state0 (if v = 1 then "ps on" else "ps off")
+        else
+            wtTag ()
+            putS "ps status "
+            putd result
+            nl ()
+            wtFailed state0 "ps"
     else wtFailed state0 "unknown step"
 
 let wtRun (state0: WifiTestState) =

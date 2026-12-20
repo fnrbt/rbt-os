@@ -115,7 +115,8 @@ static uint64_t submit(int fd, uint32_t ctx, uint32_t bo, uint32_t ip,
     union drm_amdgpu_cs cs = {
         .in = { .ctx_id = ctx, .num_chunks = 2, .chunks = (uintptr_t)pointers },
     };
-    ioctl_ok(fd, DRM_IOCTL_AMDGPU_CS, &cs, ip == AMDGPU_HW_IP_GFX ? "GFX CS" : "SDMA CS");
+    ioctl_ok(fd, DRM_IOCTL_AMDGPU_CS, &cs, ip == AMDGPU_HW_IP_GFX ? "GFX CS" :
+             ip == AMDGPU_HW_IP_COMPUTE ? "MEC CS" : "SDMA CS");
     if (!cs.out.handle)
         fail("zero command submission handle");
     return cs.out.handle;
@@ -323,6 +324,98 @@ static void check_control_flow(int fd, uint32_t ctx, uint32_t bo, volatile uint3
     puts("VEGA-LINUX PASS GFX9 conditional IB loop=69 chained, WAIT_REG_MEM64 blocked and resumed by SDMA4");
 }
 
+/* PAL's universal queue materializes the predicate in memory with a
+ * predicated PFP WRITE_DATA; the compute queue uses COND_EXEC on that
+ * result. Give both widths the same bits via SDMA broadcast. Only the
+ * high 32 bits are nonzero. Neither a second copy nor a CPU flag fixup
+ * is submitted between the three engines. */
+static void check_predication(int fd, uint32_t ctx, uint32_t bo, volatile uint32_t *mem)
+{
+    enum {
+        BYTES = PAGE_BYTES + 32, A = IMAGE_DST + 128, B = IMAGE_OUT + 256,
+        WIDE = SOURCE, NARROW = WIDE + 4, INVERT = NARROW + 4, ALWAYS = INVERT + 4,
+        ACCEPT = ALWAYS + 4, REJECT = ACCEPT + 4, INVERSE = REJECT + 4,
+        WRITE = (1u << 20) | (5u << 8), PFP = WRITE | (1u << 30),
+        BOOL64 = 3u << 16, BOOL32 = 4u << 16, NONZERO = 1u << 8,
+        PRED_DW = 48, MEC_IB = GFX_IB + 256,
+    };
+    struct drm_amdgpu_info_firmware fw = {0};
+    struct drm_amdgpu_info query = {
+        .return_pointer = (uintptr_t)&fw, .return_size = sizeof(fw),
+        .query = AMDGPU_INFO_FW_VERSION, .query_fw.fw_type = AMDGPU_INFO_FW_GFX_ME,
+    };
+    ioctl_ok(fd, DRM_IOCTL_AMDGPU_INFO, &query, "GFX ME firmware");
+    if (fw.feature < 52)
+        fail("native Boolean32 predication requires GFX9 CP feature 52");
+
+    const uint32_t hi = gpu_va >> 32;
+    const uint32_t sdma[SDMA_DW] = {
+        (1u << 27) | 1u, BYTES - 1, 0, IMAGE_SRC, hi, A, hi, B, hi,
+    };
+    const uint32_t gfx[] = {
+        pm4(0x20, 4), BOOL64 | NONZERO, A, hi,
+        pm4(0x37, 5) | 1, PFP, WIDE, hi, 1,
+        pm4(0x20, 4), BOOL32 | NONZERO, B, hi,
+        pm4(0x37, 5) | 1, PFP, NARROW, hi, 1,
+        pm4(0x37, 5), PFP, ALWAYS, hi, 0x1a11,
+        pm4(0x20, 4), BOOL32, B, hi,
+        pm4(0x37, 5) | 1, PFP, INVERT, hi, 1,
+        pm4(0x20, 4), BOOL64, A, hi,
+        pm4(0x37, 5) | 1, PFP, ALWAYS, hi, 0xdead,
+        pm4(0x20, 4), 0, 0, 0, // clear
+        pm4(0x10, 3), 0, 0,
+    };
+    const uint32_t mec[] = {
+        pm4(0x22, 5), WIDE, hi, 0, 5,
+        pm4(0x37, 5), WRITE, ACCEPT, hi, 0xa11,
+        pm4(0x22, 5), NARROW, hi, 0, 5,
+        pm4(0x37, 5), WRITE, REJECT, hi, 0xbad,
+        pm4(0x22, 5), INVERT, hi, 0, 5,
+        pm4(0x37, 5), WRITE, INVERSE, hi, 0xc01,
+        pm4(0x10, 2), 0,
+    };
+    _Static_assert(sizeof(gfx) == 4 * PRED_DW && sizeof(mec) == 4 * GFX_DW, "predicate IB sizes");
+    const uint32_t guard = 0x9581fa17;
+    for (unsigned i = 0; i < IMAGE_BYTES / 4; ++i) {
+        mem[IMAGE_SRC / 4 + i] = i == 0 ? 0 : pattern(i, 0);
+        mem[IMAGE_DST / 4 + i] = mem[IMAGE_OUT / 4 + i] = guard;
+    }
+    for (unsigned i = WIDE / 4; i <= INVERSE / 4; ++i)
+        mem[i] = 0;
+    for (unsigned i = 0; i < SDMA_DW; ++i)
+        mem[SDMA_IB / 4 + i] = sdma[i];
+    for (unsigned i = 0; i < PRED_DW; ++i)
+        mem[GFX_IB / 4 + i] = gfx[i];
+    for (unsigned i = 0; i < GFX_DW; ++i)
+        mem[MEC_IB / 4 + i] = mec[i];
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    uint64_t cs = submit(fd, ctx, bo, AMDGPU_HW_IP_DMA, SDMA_IB, SDMA_DW);
+    if (!completed(fd, ctx, AMDGPU_HW_IP_DMA, cs, 1000000000))
+        fail("SDMA broadcast did not retire");
+    cs = submit(fd, ctx, bo, AMDGPU_HW_IP_GFX, GFX_IB, PRED_DW);
+    if (!completed(fd, ctx, AMDGPU_HW_IP_GFX, cs, 1000000000))
+        fail("GFX predicate did not retire");
+    cs = submit(fd, ctx, bo, AMDGPU_HW_IP_COMPUTE, MEC_IB, GFX_DW);
+    if (!completed(fd, ctx, AMDGPU_HW_IP_COMPUTE, cs, 1000000000))
+        fail("compute conditional execution did not retire");
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    for (unsigned i = 0; i < IMAGE_BYTES; i += 4) {
+        unsigned a = IMAGE_DST + i - A, b = IMAGE_OUT + i - B;
+        if (mem[(IMAGE_SRC + i) / 4] != (i ? pattern(i / 4, 0) : 0) ||
+            mem[(IMAGE_DST + i) / 4] != (a < BYTES ? mem[(IMAGE_SRC + a) / 4] : guard) ||
+            mem[(IMAGE_OUT + i) / 4] != (b < BYTES ? mem[(IMAGE_SRC + b) / 4] : guard))
+            fail("SDMA broadcast data or guard mismatch");
+    }
+    if (mem[WIDE / 4] != 1 || mem[NARROW / 4] != 0 || mem[INVERT / 4] != 1 ||
+        mem[ALWAYS / 4] != 0x1a11)
+        fail("GFX predicate width, polarity or unpredicated write mismatch");
+    if (mem[ACCEPT / 4] != 0xa11 || mem[REJECT / 4] != 0 || mem[INVERSE / 4] != 0xc01)
+        fail("compute conditional execution chose wrong payload");
+    printf("VEGA-LINUX PASS SDMA broadcast=%u guards intact, GFX9 Boolean64/32 polarity, MEC COND_EXEC take/skip/take\n", BYTES);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2)
@@ -397,6 +490,7 @@ int main(int argc, char **argv)
     check_subwindow(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
     check_atomics(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
     check_control_flow(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
+    check_predication(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem);
     munmap(mapping, BO_BYTES);
     close(fd);
     return EXIT_SUCCESS;

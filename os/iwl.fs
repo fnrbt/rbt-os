@@ -92,6 +92,7 @@ type IwlState = {
     mutable ImlAddr: KPtr
     mutable ImlLen: int
     mutable PhySku: int
+    mutable PhyCfgLen: int
     mutable PnvmBuf: int
     mutable SkuA: int
     mutable SkuB: int
@@ -134,6 +135,9 @@ type IwlState = {
     mutable Irqs: int
     mutable RxPkts: int
     mutable Rfkill: int
+    mutable ResumeFailed: bool
+    mutable PowerSave: int
+    mutable KeepAlive: int
     mutable LinkUp: int
     mutable Assoc: int
     mutable BssidLo: int
@@ -173,6 +177,7 @@ let private newIwlState (ports: WfDriverPorts) =
       ImlAddr = kptrNull
       ImlLen = 0
       PhySku = 0
+      PhyCfgLen = 0
       PnvmBuf = 0
       SkuA = 0
       SkuB = 0
@@ -215,6 +220,9 @@ let private newIwlState (ports: WfDriverPorts) =
       Irqs = 0
       RxPkts = 0
       Rfkill = 0
+      ResumeFailed = false
+      PowerSave = 0
+      KeepAlive = 25
       LinkUp = 0
       Assoc = 0
       BssidLo = 0
@@ -456,6 +464,13 @@ let iwlRxPost (state0: IwlState) (rbid: int) =
 
 let iwlRxKick (state0: IwlState) = iwlW state0 csrRfhQ0Widx ((state0.RxWrite &&& (iwlRxN - 1)) &&& ~~~7)
 
+let private iwlRxRestock (state0: IwlState) =
+    // Leave one write group free. Reset discards all previous completions.
+    kZero state0.RxStts 4096<bytes>
+    state0.RxWrite <- 0
+    state0.RxRead <- 0
+    for i in 1 .. iwlRxN - 8 do iwlRxPost state0 i
+
 let iwlRxAlloc (state0: IwlState) =
     state0.RxFree <- iwlDma (iwlRxN * 16)
     state0.RxUsed <- iwlDma (iwlRxN * 32)
@@ -466,13 +481,7 @@ let iwlRxAlloc (state0: IwlState) =
         let rb = pageAllocK ()
         kWrPtr state0.RbTab ((i * 8) * 1<bytes>) rb
         i <- i + 1
-    // stock all but 8 entries (the ring keeps one write group free)
-    state0.RxWrite <- 0
-    state0.RxRead <- 0
-    i <- 1
-    while i <= iwlRxN - 8 do
-        iwlRxPost state0 i
-        i <- i + 1
+    iwlRxRestock state0
 
 // ---------------------------------------------------------------- command queue
 let iwlCmdAlloc (state0: IwlState) =
@@ -702,19 +711,27 @@ let iwlRxService (state0: IwlState) =
     if n > 0 then iwlRxKick state0
     n
 
+// Latch the assertion even in a synchronous host-command wait. Defer the
+// reset until the command unwinds; never signal release before a fresh boot.
+let private iwlBlocked (state0: IwlState) = iwlR state0 csrGpCntrl &&& gpRfKillSw = 0
+
+let private iwlBlock (state0: IwlState) =
+    if state0.Rfkill = 0 then
+        state0.Rfkill <- 1
+        state0.Port <- 0
+        iwlTag ()
+        putS "rfkill ON\n"
+        if state0.NdEvt <> 0 then
+            ndDrvLink state0.NdEvt 0 0 |> ignore
+            if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 1 0
+
 // Interrupt causes (MSI/legacy): ack, react, then reap RX
 let iwlService (state0: IwlState) =
     let st = iwlR state0 csrInt
     if st <> 0 && not ((int64 st &&& 0xFFFFFFFFL) = 0xFFFFFFFFL) then
         iwlW state0 csrInt st
         if st &&& intAlive <> 0 then iwlRxKick state0
-        if st &&& intRfKill <> 0 then
-            let rk = if iwlR state0 csrGpCntrl &&& gpRfKillSw = 0 then 1 else 0
-            if rk <> state0.Rfkill then
-                state0.Rfkill <- rk
-                iwlTag ()
-                putS (if rk = 1 then "rfkill ON\n" else "rfkill off\n")
-                if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill rk 0
+        if st &&& intRfKill <> 0 && iwlBlocked state0 then iwlBlock state0
         if st &&& (intSwErr ||| intHwErr) <> 0 then iwlFail state0 "firmware/hardware error interrupt"
     iwlRxService state0 |> ignore
 
@@ -807,10 +824,10 @@ let iwlStartFw (state0: IwlState) =
     iwlW state0 csrInt -1
     iwlW state0 csrUcodeGp1Clr (2 ||| 4)                        // SW_BIT_RFKILL | CMD_BLOCKED
     iwlW state0 csrInt -1
-    state0.Rfkill <- if iwlR state0 csrGpCntrl &&& gpRfKillSw = 0 then 1 else 0
+    if iwlBlocked state0 then iwlBlock state0
     iwlW state0 csrIntMask iwlIntMask
     iwlSetBit state0 csrMacShadowCtrl ((0x800 <<< 20) ||| 0xFFFFF)
-    iwlCtxtBuild state0
+    if state0.Ctxt = kptrNull then iwlCtxtBuild state0
     iwlRxKick state0
     iwlW64 state0 csrCtxtInfoAddr (dmaOfKva state0.Ctxt)
     iwlW64 state0 csrImlDataAddr (dmaOfKva state0.Iml)
@@ -854,6 +871,10 @@ let private iwlSelectPnvm (state0: IwlState) =
         off <- off + 8 + ((l + 3) &&& ~~~3)
     valid && (doneSku || off = size) && hw && state0.SecCount > 0
 
+let private iwlPnvmKick (state0: IwlState) =
+    if iwlPrphW state0 prphDoorbellIsr6 doorbellPnvm = 0 then 0
+    else iwlWaitUntil state0 1000 (fun () -> state0.PnvmDone = 1)
+
 let iwlLoadPnvm (state0: IwlState) =
     if state0.PnvmBuf <= 0 || not (iwlSelectPnvm state0) then 0
     elif not state0.FragmentedPnvm && state0.SecCount <> 2 then 0
@@ -885,8 +906,7 @@ let iwlLoadPnvm (state0: IwlState) =
         nl ()
         iwlDmaPut state0.Scratch 16 state0.PnvmDma
         kWr32 state0.Scratch 24<bytes> used
-        if iwlPrphW state0 prphDoorbellIsr6 doorbellPnvm = 0 then 0
-        else iwlWaitUntil state0 1000 (fun () -> state0.PnvmDone = 1)
+        iwlPnvmKick state0
 
 // ---------------------------------------------------------------- MVM init commands
 let iwlInitCmds (state0: IwlState) =
@@ -917,7 +937,11 @@ let iwlInitCmds (state0: IwlState) =
     iwlCmdBegin state0
     iwlP32 state0 0 state0.PhySku
     // PHY_CONFIGURATION: v3 = 28 B (+ calib/filter chains), else 12 B
-    ok <- ok &&& iwlCmd state0 grpLong 0x6a (if iwlCmdVer state0 0 0x6a 1 = 3 then 28 else 12)
+    ok <- ok &&& iwlCmd state0 grpLong 0x6a state0.PhyCfgLen
+    // DEVICE_POWER_CMD v7 permits PS. MAC PM still starts disabled.
+    iwlCmdBegin state0
+    iwlP16 state0 0 1
+    ok <- ok &&& iwlCmd state0 grpLong 0x77 4
     iwlCmdBegin state0
     iwlP16 state0 0 ((85 <<< 8) ||| 83)                         // MCC_UPDATE "US"
     ok <- ok &&& iwlCmd state0 grpLong 0xc8 28
@@ -1052,6 +1076,17 @@ let iwlTxQueueAdd (state0: IwlState) =
         nl ()
         if state0.TxQid > 0 then 1 else 0
 
+// Only after queue removal acknowledgement or a stopped bus master.
+let private iwlTxRetire (state0: IwlState) =
+    if state0.TxQid > 0 then
+        for i in 0 .. iwlTxN - 1 do
+            let h = iwlSlotBuf state0 i
+            if h > 0 then bufRelease h
+        kZero state0.TxSlotBuf 4096<bytes>
+        state0.TxQid <- 0
+        state0.TxInFlight <- 0
+        state0.TxQuarantined <- false
+
 let iwlTxQueueRemove (state0: IwlState) =
     if state0.TxQid > 0 then
         iwlCmdBegin state0
@@ -1060,17 +1095,7 @@ let iwlTxQueueRemove (state0: IwlState) =
         iwlP32 state0 8 0
         if iwlCmd state0 grpDataPath 0x17 36 = 0 then
             state0.TxQuarantined <- true
-        else
-            // frames still owned by the queue are dropped with it
-            let mutable i = 0
-            while i < iwlTxN do
-                let h = iwlSlotBuf state0 i
-                if h > 0 then bufRelease h
-                kWr64 state0.TxSlotBuf ((i * 8) * 1<bytes>) 0L
-                kWr64 state0.TxSlotBuf ((2048 + i * 8) * 1<bytes>) 0L
-                i <- i + 1
-            state0.TxQid <- 0
-            state0.TxInFlight <- 0
+        else iwlTxRetire state0
 
 // Queue one frame.  hdr (24 B) is copied into the slot's header area; the
 // body is (snap? 8-byte LLC/SNAP for ethertype et) + [bodyAddr, bodyLen) of
@@ -1196,10 +1221,21 @@ let iwlSessionProt (state0: IwlState) (action: int) (tu: int) =
     iwlP32 state0 16 1
     iwlCmd state0 grpMacConf 0x05 24
 
+// iwl_mvm_power_build_cmd: client PM v1/v2, no DTIM skipping or U-APSD.
+let private iwlMacPower (state0: IwlState) (enabled: int) =
+    iwlCmdBegin state0
+    iwlP16 state0 4 (if enabled = 1 then 3 else 1)
+    iwlP16 state0 6 state0.KeepAlive
+    if enabled = 1 then
+        iwlP32 state0 8 100000
+        iwlP32 state0 12 100000
+    iwlCmd state0 grpLong 0xa9 40
+
 let iwlLeaveNow (state0: IwlState) (keepLink: int) =
     if state0.LinkUp = 1 then
         state0.Port <- 0
         state0.Ptk <- 0
+        if state0.Assoc = 1 && state0.PowerSave = 1 then iwlMacPower state0 0 |> ignore
         if not state0.TxQuarantined then iwlTxQueueRemove state0
         iwlSessionProt state0 3 0 |> ignore
         iwlCmdBegin state0
@@ -1221,6 +1257,9 @@ let iwlJoin (state0: IwlState) (band: int) (chan: int) (bi: int) (dtim: int) (lo
         state0.Chan <- chan
         state0.BssidLo <- lo
         state0.BssidHi <- hi
+        // At least three DTIM periods, rounded up from TU to seconds.
+        let keep = int ((3L * int64 dtim * int64 bi * 1024L + 999999L) / 1000000L)
+        state0.KeepAlive <- if keep > 25 then keep else 25
         state0.TxSeqCtl <- 0
         let mutable ok = iwlPhyCtx state0 1
         ok <- ok &&& iwlLinkCfg state0 1 0 bi dtim
@@ -1237,8 +1276,10 @@ let iwlJoin (state0: IwlState) (band: int) (chan: int) (bi: int) (dtim: int) (lo
 let iwlSetAssoc (state0: IwlState) (assoc: int) (aid: int) (mfp: int) =
     let mutable ok = iwlMacCfg state0 assoc aid
     ok <- ok &&& iwlStaCfg state0 aid mfp
-    state0.Assoc <- assoc
-    if assoc = 1 then iwlSessionProt state0 3 0 |> ignore
+    if assoc = 1 then
+        ok <- ok &&& iwlMacPower state0 0
+        iwlSessionProt state0 3 0 |> ignore
+    if ok = 1 then state0.Assoc <- assoc
     if ok = 1 then 0 else 1
 
 // SEC_KEY add / remove; 0 = ok
@@ -1335,6 +1376,8 @@ let iwlBringUp (state0: IwlState) =
         putS " B, phy_sku "
         putx32 state0.PhySku
         nl ()
+        // The firmware file buffer is returned after this initial boot.
+        state0.PhyCfgLen <- if iwlCmdVer state0 0 0x6a 1 = 3 then 28 else 12
         iwlRxAlloc state0
         iwlCmdAlloc state0
         if iwlStartFw state0 = 0 || state0.Alive <> 1 then
@@ -1350,6 +1393,60 @@ let iwlBringUp (state0: IwlState) =
             iwlTag ()
             putS "firmware up\n"
             1
+
+// After STOP_MASTER and reset the host still owns the image, PNVM and
+// descriptor storage. Reuse those DMA allocations, never the old cursors,
+// station keys or pending TX handles. No firmware-service endpoint is needed.
+let private iwlPowerDown (state0: IwlState) =
+    iwlDeactivate state0
+    iwlTxRetire state0
+    state0.LinkUp <- 0
+    state0.Assoc <- 0
+    state0.Port <- 0
+    state0.Ptk <- 0
+    state0.Scanning <- 0
+    state0.SessionStarted <- 0
+    state0.Alive <- 0
+    state0.InitDone <- 0
+    state0.PnvmDone <- 0
+    state0.CmdPtr <- 0
+    state0.RespSeq <- -1
+    kZero state0.CmdBufs ((iwlCmdN * 4096) * 1<bytes>)
+    kZero state0.CmdScratch 4096<bytes>
+    kZero state0.PrphInfo 4096<bytes>
+    iwlW state0 csrIntMask intRfKill
+    iwlTag ()
+    putS "radio stopped\n"
+
+let private iwlResume (state0: IwlState) =
+    let a = state0.SkuA
+    let b = state0.SkuB
+    let c = state0.SkuC
+    iwlRxRestock state0
+    let ok = iwlActivate state0 = 1 && iwlStartFw state0 = 1 && state0.Alive = 1 &&
+             state0.SkuA = a && state0.SkuB = b && state0.SkuC = c &&
+             iwlPnvmKick state0 = 1 && iwlInitCmds state0 = 1
+    if ok && not (iwlBlocked state0) then
+        state0.Rfkill <- 0
+        iwlTag ()
+        putS "rfkill off, firmware restored\n"
+        if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 0 0
+    else
+        state0.SkuA <- a
+        state0.SkuB <- b
+        state0.SkuC <- c
+        iwlPowerDown state0
+        state0.ResumeFailed <- not ok
+        if not ok then iwlFail state0 "radio resume failed"
+
+let private iwlPowerStep (state0: IwlState) =
+    if state0.Activated then
+        iwlService state0
+        if state0.Rfkill = 1 then iwlPowerDown state0
+    elif iwlBlocked state0 then
+        state0.ResumeFailed <- false
+        iwlW state0 csrInt intRfKill
+    elif not state0.ResumeFailed then iwlResume state0
 
 // ---------------------------------------------------------------- serving wlan + the stack
 
@@ -1369,7 +1466,13 @@ let iwlOnScan (state0: IwlState) (h: int) =
 let iwlOnCmd (state0: IwlState) (h: int) =
     let k = wfKind h
     let b = wfBody h
-    if k = wfkScan then
+    if state0.Rfkill = 1 then
+        // A request already in the command ring may race the kill event.
+        let c = kStruct<WfCookie> b
+        if k = wfkSetKey then kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)
+        wfDrvDone state0.Ports.Events c.cookie k 132 0
+        bufRelease h
+    elif k = wfkScan then
         iwlOnScan state0 h
         bufRelease h
     elif k = wfkScanAbort then
@@ -1382,7 +1485,7 @@ let iwlOnCmd (state0: IwlState) (h: int) =
         bufRelease h
     elif k = wfkJoin then
         let j = kStruct<WfJoin> b
-        let st = if state0.Rfkill = 1 then 132 else iwlJoin state0 j.band j.chan j.beaconInt j.dtim j.bssidLo j.bssidHi j.mfp
+        let st = iwlJoin state0 j.band j.chan j.beaconInt j.dtim j.bssidLo j.bssidHi j.mfp
         wfDrvDone state0.Ports.Events j.cookie k st 0
         bufRelease h
     elif k = wfkTxMgmt then
@@ -1420,9 +1523,13 @@ let iwlOnCmd (state0: IwlState) (h: int) =
         bufRelease h
     elif k = wfkPort then
         let c = kStruct<WfCookie> b
-        state0.Port <- c.arg
-        if state0.NdEvt <> 0 then ndDrvLink state0.NdEvt c.arg 1200 |> ignore
-        wfDrvDone state0.Ports.Events c.cookie k 0 0
+        // Restore the requested policy only after association and key install.
+        let ready = c.arg = 0 || (state0.Assoc = 1 && (state0.PowerSave = 0 || iwlMacPower state0 1 = 1))
+        let st = if state0.Rfkill = 1 then 132 elif ready then 0 else 5
+        if st = 0 then
+            state0.Port <- c.arg
+            if state0.NdEvt <> 0 then ndDrvLink state0.NdEvt c.arg 1200 |> ignore
+        wfDrvDone state0.Ports.Events c.cookie k st 0
         bufRelease h
     elif k = wfkLeave then
         let c = kStruct<WfCookie> b
@@ -1431,7 +1538,14 @@ let iwlOnCmd (state0: IwlState) (h: int) =
         bufRelease h
     elif k = wfkPs then
         let c = kStruct<WfCookie> b
-        wfDrvDone state0.Ports.Events c.cookie k 95 0
+        let st =
+            if c.arg <> 0 && c.arg <> 1 then 22
+            elif state0.Port <> 1 then 107
+            elif iwlMacPower state0 c.arg = 0 then 5
+            elif state0.Rfkill = 1 then 132
+            else 0
+        if st = 0 then state0.PowerSave <- c.arg
+        wfDrvDone state0.Ports.Events c.cookie k st 0
         bufRelease h
     else bufRelease h
 
@@ -1472,7 +1586,7 @@ let private iwlServe (state0: IwlState) =
     state0.NdRx <- ringCreate 256
     state0.NdCtl <- ringCreate 16
     state0.NdEvt <- ringCreate 16
-    let caps = wfCapBand2 ||| wfCapBand5 ||| wfCapBand6 ||| wfCapPmf ||| wfCapHwCrypto ||| wfCapFwBeaconLoss
+    let caps = wfCapBand2 ||| wfCapBand5 ||| wfCapBand6 ||| wfCapPmf ||| wfCapHwCrypto ||| wfCapFwBeaconLoss ||| wfCapPs
     let registered = ndDrvRegister state0.Ports.Network ndKindWifi 0 1500 state0.Ports.Radio.Bdf
                                   state0.MacLo state0.MacHi state0.NdTx state0.NdRx state0.NdCtl state0.NdEvt
     if registered = 1 then
@@ -1483,9 +1597,9 @@ let private iwlServe (state0: IwlState) =
         while true do
             let r = syncUntil evt (deadlineInMs 10L<ms>)
             let attached = state0.StationAttached
+            iwlPowerStep state0
             iwlDispatch state0 r
             if attached && not state0.StationAttached then evt <- iwlEvent state0
-            iwlService state0
     else
         ringFree state0.NdTx
         ringFree state0.NdRx

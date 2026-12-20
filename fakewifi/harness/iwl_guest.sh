@@ -234,6 +234,32 @@ case " $TESTS " in *" ps "*) [ -n "$IF" ] && {
     else t "ps FAIL initial association"; fi
 }; ;; esac
 
+# The peer delays downlink beyond the MAC idle timer; the host also checks
+# the AP's queue and the actual PM bit transitions, not just iw's setting.
+idle_echo() {
+    reply=$({ printf 'D!CSF'; sleep 3; } | timeout 6 nc 10.0.2.2 "$PORT")
+    [ "$reply" = '!CSF' ]
+}
+power_cycle() {
+    assoc power fsc-wpa2 WPA-PSK fsc-passphrase && dhcp power || return 1
+    iw dev "$IF" set power_save on && idle_echo || return 1
+    ctl "rfkill on"
+    [ "$(cat /sys/class/rfkill/rfkill*/hard | head -1)" = 1 ] && [ "$(wstate)" != COMPLETED ] || return 1
+    ctl "rfkill off"
+    for i in $(seq 1 30); do
+        [ "$(wstate)" = COMPLETED ] && break
+        sleep 1
+    done
+    [ "$(cat /sys/class/rfkill/rfkill*/hard | head -1)" = 0 ] && [ "$(wstate)" = COMPLETED ] || return 1
+    iw dev "$IF" get power_save | grep -q ': on' || return 1
+    dhcp power && idle_echo && iw dev "$IF" set power_save off || return 1
+    iw dev "$IF" get power_save | grep -q ': off' && [ "$(gwping 3)" = 3 ]
+}
+case " $TESTS " in *" power "*)
+    if [ -n "$IF" ] && power_cycle; then t "power PASS PS, delayed downlink before and after RF_KILL, active ping 3/3"
+    else t "power FAIL state=$(wstate)"; fi
+;; esac
+
 # ---- (e) rfkill: the platform kill line asserts (CSR_GP_CNTRL HW_RF_KILL_SW +
 # RF_KILL interrupt), the radio goes hard-blocked and the link drops; deasserted,
 # the supplicant reconnects

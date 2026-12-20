@@ -17,6 +17,67 @@ type Vif =
       mutable Aid: int
       mutable Bssid: byte[] }
 
+// Legacy dynamic PS: idle data traffic sets PM in a null frame. An uplink
+// data frame clears it; for buffered downlink we must first hear our TIM bit
+// and send an awake null. The AP, not the firmware, owns the packet queue.
+type private MacPower(v: Vif, port: RadioPort, clock: IDeviceClock, log: int -> string -> unit) as this =
+    let mutable asleep = false
+    let mutable seq = 0
+    let mutable deadline = 0L
+    let mutable rxNs = 0L
+    let mutable txNs = 0L
+    let timer = DeviceTimer(clock, fun () -> this.Idle())
+
+    let notify sleep =
+        if v.Assoc && not (isNull v.Bssid) && port.Channel.IsSome then
+            seq <- (seq + 1) &&& 4095
+            let f = Mgmt.header Fc.NULLFUNC v.Bssid v.Addr v.Bssid seq
+            f.[1] <- Fc.TO_DS ||| (if sleep then Fc.PWR_MGT else 0uy)
+            let rate = if port.Channel.Value.Band = Band.B2G4 then Legacy 1000 else Legacy 6000
+            let res = port.Transmit(f, { Rate = rate; PowerDbm = 20; MaxAttempts = 8; NoAck = false })
+            if res.Acked then asleep <- sleep
+
+    let active delay =
+        deadline <- max deadline (clock.NowNs() + delay)
+        if not timer.Armed then timer.ArmAt deadline
+
+    member private _.Idle() =
+        if clock.NowNs() < deadline then timer.ArmAt deadline
+        elif v.Assoc then
+            notify true
+            if not asleep then active txNs
+
+    member _.Start(rx, tx) =
+        rxNs <- rx
+        txNs <- tx
+        if not asleep then active (max rx tx)
+
+    member _.Stop(wake) =
+        timer.Cancel()
+        if wake && asleep then notify false
+        asleep <- false
+
+    member _.Tx() =
+        asleep <- false
+        active txNs
+
+    member _.Rx(f: Frame) =
+        if f.IsData then active rxNs
+        elif asleep && f.TypeSub = Fc.BEACON && v.Aid > 0 then
+            let b = f.Bytes
+            let mutable i = 36
+            while i + 2 <= b.Length && int b.[i] <> Ie.TIM do
+                i <- i + 2 + int b.[i + 1]
+            if i + 6 <= b.Length && int b.[i + 1] >= 4 then
+                let stop = i + 2 + int b.[i + 1]
+                let index = i + 5 + v.Aid / 8 - (int b.[i + 4] &&& 0xfe)
+                if stop <= b.Length && index >= i + 5 && index < stop &&
+                   b.[index] &&& (1uy <<< (v.Aid % 8)) <> 0uy then
+                    notify false
+                    if not asleep then
+                        log 0 $"TIM wake: mac {v.Id} aid {v.Aid}"
+                        active rxNs
+
 module RxDesc =
     let PHY_BAND_5 = 0
     let PHY_BAND_24 = 1
@@ -84,6 +145,8 @@ type ScanJob =
 type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
     let clock = fw.Trans.Clock
     let vifs = Dictionary<int, Vif>()
+    let power = Dictionary<int, MacPower>()
+    let mutable devicePs = false
     let mutable port : RadioPort = null
     let mutable scan : ScanJob option = None
     let mutable scanTimer : IDisposable = null
@@ -101,7 +164,7 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
     let ours (a: byte[]) = vifs.Values |> Seq.exists (fun v -> not (isNull v.Addr) && Mac.eq v.Addr a)
 
     let onReceive (frame: byte[]) (info: RxInfo) =
-        if frame.Length >= 10 && fw.Alive then
+        if frame.Length >= 10 && fw.Alive && not fw.Trans.RfKill then
             let f = Frame(frame)
             match scan with
             | Some job when f.IsMgmt && (f.TypeSub = Fc.BEACON || f.TypeSub = Fc.PROBE_RESP) ->
@@ -109,23 +172,65 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
             | _ ->
                 // associated / connecting: frames addressed to us, our BSS's group frames
                 let a1 = f.A1
-                let forUs = ours a1
-                let bssGroup =
-                    Mac.isGroup a1 && f.Type <> 1 &&
-                    vifs.Values |> Seq.exists (fun v -> not (isNull v.Bssid) && frame.Length >= 16 && Mac.eq v.Bssid f.A2)
-                if forUs || bssGroup then
-                    let macId = vifs.Values |> Seq.tryFind (fun v -> not (isNull v.Addr) && Mac.eq v.Addr a1) |> Option.map (fun v -> v.Id) |> Option.defaultValue 0
-                    this.OnFrame(frame, info, macId)
+                let group = Mac.isGroup a1 && f.Type <> 1 && frame.Length >= 16
+                for v in vifs.Values do
+                    if (not (isNull v.Addr) && Mac.eq v.Addr a1) ||
+                       (group && not (isNull v.Bssid) && Mac.eq v.Bssid f.A2) then
+                        match power.TryGetValue v.Id with
+                        | true, pm -> pm.Rx f
+                        | _ -> ()
+                        this.OnFrame(frame, info, v.Id)
 
     let radioIf =
         { new IRadio with
             member _.Name = if fw.Trans.Opts.Discrete then "ax210" else "ax211"
             member _.WouldAck(ra) =
                 let a = ra.ToArray()
-                fw.Alive && vifs.Values |> Seq.exists (fun v -> not (isNull v.Addr) && Mac.eq v.Addr a)
+                fw.Alive && not fw.Trans.RfKill && ours a
             member _.Receive(frame, info) = onReceive frame info }
 
-    do port <- env.AttachDevice(radioIf, mac)
+    let stopPower wake =
+        for pm in power.Values do pm.Stop wake
+        power.Clear()
+
+    do
+        port <- env.AttachDevice(radioIf, mac)
+        fw.Trans.OnRfkill <- fun blocked ->
+            fw.Log 0 $"RF_KILL blocked={blocked}"
+            if blocked then stopPower false
+
+    member _.DropPower(id) =
+        match power.TryGetValue id with
+        | true, pm -> pm.Stop false; power.Remove id |> ignore
+        | _ -> ()
+
+    member _.DevicePower(enabled) =
+        devicePs <- enabled
+        if not enabled then stopPower true
+        fw.Log 0 $"device PS allowed={enabled}"
+
+    member _.MacPower(id, flags, keepAlive, rxUs, txUs) =
+        let enabled = flags &&& 2 <> 0
+        fw.Log 0 $"MAC PM mac={id} enabled={enabled} flags=0x{flags:x} keep={keepAlive} rx={rxUs} tx={txUs}"
+        match vifs.TryGetValue id with
+        | false, _ -> fw.Error($"MAC PM: unknown MAC {id}")
+        | true, _ when keepAlive = 0 -> fw.Error("MAC PM: zero keep-alive")
+        | true, _ when not enabled ->
+            match power.TryGetValue id with
+            | true, pm -> pm.Stop true; power.Remove id |> ignore
+            | _ -> ()
+        | true, _ when not devicePs || flags &&& 1 = 0 || rxUs = 0u || txUs = 0u ->
+            fw.Error("MAC PM: missing device/MAC permission or idle timeouts")
+        | true, v when not fw.Trans.RfKill ->
+            let pm =
+                match power.TryGetValue id with
+                | true, p -> p
+                | _ ->
+                    let p = MacPower(v, port, clock, fw.Log)
+                    power.Add(id, p)
+                    p
+            pm.Start(int64 rxUs * 1000L, int64 txUs * 1000L)
+        | _ -> ()
 
     member _.Port = port
     member _.Vifs = vifs
@@ -138,7 +243,18 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
     member _.Scanning = scan.IsSome
 
     member _.Transmit(frame: byte[], rate: PhyRate, noAck: bool) =
-        port.Transmit(frame, { Rate = rate; PowerDbm = 20; MaxAttempts = 8; NoAck = noAck })
+        if fw.Trans.RfKill then
+            { Acked = false; Attempts = 0; DoneNs = clock.NowNs(); AckRssiDbm = -127 }
+        else
+            let res = port.Transmit(frame, { Rate = rate; PowerDbm = 20; MaxAttempts = 8; NoAck = noAck })
+            if power.Count > 0 && res.Acked && frame.Length >= 24 && frame.[0] &&& 12uy = Fc.DATA &&
+               frame.[1] &&& Fc.PWR_MGT = 0uy then
+                for v in vifs.Values do
+                    if frame.AsSpan(10, 6).SequenceEqual(v.Addr) then
+                        match power.TryGetValue v.Id with
+                        | true, pm -> pm.Tx()
+                        | _ -> ()
+            res
 
     // ------------------------------------------------------------------ scan
     member this.StartScan(job: ScanJob) =
@@ -167,7 +283,7 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
 
     member _.SendProbes(job: ScanJob, ch: Channel, flags: uint32) =
         match scan with
-        | Some j when obj.ReferenceEquals(j, job) ->
+        | Some j when obj.ReferenceEquals(j, job) && not fw.Trans.RfKill ->
             let buf, hdr, bands, common = job.Template
             let seg (o, l) = if l > 0 && o + l <= buf.Length then buf.[o .. o + l - 1] else [||]
             let bandIdx = match ch.Band with Band.B2G4 -> 0 | Band.B5G -> 1 | _ -> 2
@@ -212,6 +328,8 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
     member _.Reset() =
         if not (isNull scanTimer) then scanTimer.Dispose(); scanTimer <- null
         scan <- None
+        stopPower false
+        devicePs <- false
         vifs.Clear()
         homeChannel <- None
         port.Tune None

@@ -17,7 +17,10 @@ let scan p ms button fingers =
     for (id,x,y) in fingers do padFinger p id x y
     padFinish p (ms * 1L<ms>) button
 
-let quiet = { X = 0; Y = 0; Wheel = 0; HWheel = 0; TapButton = -1; ButtonEdge = -1 }
+let motion tap edge wheel horizontal =
+    { X = 0; Y = 0; Wheel = wheel; HWheel = horizontal; TapButton = tap; ButtonEdge = edge }
+
+let quiet = motion -1 -1 0 0
 
 // The same scripted contact streams as the LPSS/AMD and ELAN Linux oracles.
 let run res (script: Script) =
@@ -93,4 +96,70 @@ let crossing = scan p 1016L 1 [0,110,550; 3,516,560]
 check "drag tracks same finger" (0,436) (crossing.X,crossing.Y)
 let released = step 1024L []
 check "drag release without a second tap" (0,-1) (released.ButtonEdge,released.TapButton)
+check "tap starts" quiet (step 1200L [3,400,200])
+padHidContact p 3 400 200 false false
+check "confidence revoked on lift" quiet (step 1208L [])
+check "unrelated contact" quiet (step 1300L [3,400,200])
+padHidContact p 9 0 0 false false
+check "unknown lift ignored" (motion 0 -1 0 0) (step 1308L [])
+check "tap candidate" quiet (step 1400L [3,400,200])
+check "move as second finger joins" quiet (step 1408L [3,450,200; 1,600,200])
+check "movement cancels staggered tap" quiet (step 1416L [])
+check "pair" quiet (step 1500L [0,200,300; 1,400,300])
+check "move just as partner lifts" quiet (step 1508L [1,400,350])
+check "not a two-finger tap" quiet (step 1516L [])
+check "start before lost scan" quiet (step 1600L [3,400,200])
+padDiscontinuity p
+check "same ID after lost scan" quiet (step 1608L [3,900,400])
+check "no tap after lost scan" quiet (step 1616L [])
+check "new press" (motion -1 1 0 0) (scan p 1700L 1 [3,400,200])
+padDiscontinuity p
+check "release survives loss" (motion -1 0 0 0) (step 1708L [])
+
+let scrolls = Gesture.parse """
+rate 8
+scroll2 500 150 48 360 dur=320 sep=240
+wait 350
+scroll2 800 300 -360 -48 dur=320 sep=240
+wait 350
+scroll2 400 400 180 -180 dur=240 sep=240
+"""
+check "predominantly vertical/horizontal and diagonal"
+    [ (0,0,0,-10,[]); (0,0,-10,0,[]); (0,0,5,5,[]) ] (run 12 scrolls)
+
+let anisotropic = padGesture ()
+padConfigure anisotropic 4000 600 40 10
+let pair ms x y = scan anisotropic ms 0 [0,x,y; 1,x + 800,y]
+check "anisotropic landing" quiet (pair 0L 1000 100)
+check "6:1 vertical despite raw count ratio" (motion -1 -1 -2 0) (pair 8L 1040 160)
+check "turn doesn't replay drift" quiet (pair 16L 1130 160)
+check "new horizontal detent" (motion -1 -1 0 1) (pair 24L 1160 160)
 printfn "PASS: touchpad gestures"
+
+// Export identical frames plus native semantic results to the Linux
+// libinput guest. Compare directions and ordered button edges, not pixels
+// or discrete wheel ticks against accelerated continuous distances.
+let exportLinux path =
+    use output = System.IO.File.CreateText path
+    for trace in [Gesture.load (__SOURCE_DIRECTORY__ + "/../fakehid/harness/gestures/basic.gesture"); extra; scrolls] do
+        for (label,frames),(x,y,h,w,events) in List.zip (List.groupBy (fun f -> f.Gesture) trace.Frames) (run 12 trace) do
+            let edges =
+                events |> List.map (function
+                    | "tap",0 -> "Ll"
+                    | "tap",1 -> "Rr"
+                    | "button",1 -> "L"
+                    | "button",0 -> "l"
+                    | event -> failwithf "unsupported edge %A" event)
+                |> String.concat ""
+            fprintfn output "%s %d %d %d %d %s %d" label (sign x) (sign y) (sign h) (sign -w)
+                (if edges = "" then "-" else edges) frames.Length
+            for frame in frames do
+                let down = List.filter (fun f -> f.Tip) frame.Contacts
+                fprintf output "%d %d %d" (int trace.RateMs) (if frame.Button then 1 else 0) down.Length
+                for finger in down do fprintf output " %d %d" finger.X finger.Y
+                fprintfn output ""
+
+match fsi.CommandLineArgs with
+| [| _; "--linux"; path |] -> exportLinux path
+| [| _ |] -> ()
+| _ -> failwith "usage: dotnet fsi scripts/test_touchpad.fsx [--linux FILE]"

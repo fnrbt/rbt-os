@@ -70,46 +70,115 @@ let hasGen9Pwm did pch =
     generation did = 9 && (did >>> 8 = 0x19 || did >>> 8 = 0x59 || did = 0x87C0) &&
     (family = 0xA100 || family = 0x9D00 || family = 0xA280)
 
-// Called only for an adopted primary. Match its pipe to the running eDP
-// transcoder (DDI A, SST), including both encodings of pipe A. Require an
-// idle, powered panel and enabled PWM. No AUX, power or PWM enable writes.
-let private gen9Pwm pipe (read: int -> int) =
+// Adopt only a *lit* panel. A dark panel at boot may belong to firmware,
+// AUX or an external controller. Only reopen a gate that we closed ourselves.
+type Gen9Panel = private {
+    Pipe: int
+    Ddi: int
+    Power: int
+    PwmCtl: int
+    Increment: int
+    Period: int
+    mutable Gated: bool
+}
+
+// i915 intel_ddi.c: eDP uses port A and one of two pipe A encodings,
+// or pipe B/C. Check the actual transport too: SST in normal operation,
+// scrambling on, matching 1/2/4 lane widths, not training or idle.
+let private gen9Registers pipe (read: int -> int) =
     let trans = read 0x7F008
     if trans = -1 || trans &&& 0xC0000000 <> 0xC0000000 then None
     else
         let ddi = read 0x6F400
         let source = (ddi >>> 12) &&& 7
-        if pipe < 0 || pipe > 2 || ddi &&& 0x87000000 <> 0x82000000 ||
+        let width = ddi &&& 14
+        if pipe < 0 || pipe > 2 || ddi &&& 0xF7000000 <> 0x82000000 ||
            (source <> 4 + pipe && not (source = 0 && pipe = 0)) ||
-           read 0x64000 &&& 0x80000080 <> 0x80000000 ||
+           (width <> 0 && width <> 2 && width <> 6) ||
+           read 0x64000 &&& 0x8000008E <> (0x80000000 ||| width) ||
+           read 0x64040 &&& 0x88000780 <> 0x80000300 ||
            read 0xC7200 &&& 0xB800000F <> 0x80000008 then None
         else
             let power = read 0xC7204
             let ctl = read 0xC8250
-            if power = -1 || power &&& 5 <> 5 || ctl &&& 0x9FFFFFFF <> 0x80000000 then None
+            let chicken = read 0xC2000
+            if power = -1 || power &&& 1 = 0 || ctl &&& 0x9FFFFFFF <> 0x80000000 ||
+               chicken = -1 || read 0x48250 &&& 0x80000000 <> 0 then None
             else
                 let pwm = read 0xC8254
                 let period = (pwm >>> 16) &&& 0xFFFF
                 let duty = pwm &&& 0xFFFF
-                if pwm = -1 || period = 0 || duty > period then None
-                else Some (struct (period, duty))
+                if pwm = -1 || duty = 0 || duty > period then None
+                else Some (struct (ddi, power, ctl, chicken &&& 1, period, duty))
+
+let private gen9Percent period duty = max 1 ((100 * duty + period / 2) / period)
 
 let readGen9Panel pipe read =
-    match gen9Pwm pipe read with
-    | Some (struct (period, duty)) when duty > 0 ->
-        Some (struct (period, (100 * duty + period / 2) / period))
+    match gen9Registers pipe read with
+    | Some (struct (ddi, power, ctl, increment, period, duty)) when power &&& 4 <> 0 ->
+        let panel =
+            { Pipe = pipe; Ddi = ddi; Power = power; PwmCtl = ctl
+              Increment = increment; Period = period; Gated = false }
+        Some (struct (panel, gen9Percent period duty))
     | _ -> None
 
-// Recheck the route and firmware period on every request. A zero duty is
-// valid after an explicit dim-to-zero. Polarity is handled by the hardware.
-let setGen9Panel pipe expectedPeriod pct read (write: int -> int -> unit) =
-    match gen9Pwm pipe read with
-    | Some (struct (period, duty)) when period = expectedPeriod && pct >= 0 && pct <= 100 ->
-        let target = (period * pct + 50) / 100
-        let value = (period <<< 16) ||| target
-        if value = -1 then false
-        elif target = duty then true
+// Refuse a changed route, PPS state, PWM polarity, frequency or clock scale.
+// Zero is not a live duty: we blank using EDP_BLC_ENABLE, not a zero PWM.
+let private gen9Duty panel read =
+    let expectedPower = if panel.Gated then panel.Power &&& ~~~4 else panel.Power
+    match gen9Registers panel.Pipe read with
+    | Some (struct (ddi, power, ctl, increment, period, duty))
+        when ddi = panel.Ddi && power = expectedPower && ctl = panel.PwmCtl &&
+             increment = panel.Increment && period = panel.Period -> duty
+    | _ -> 0
+
+// Linux intel_pps.c: PP_ON/OFF_DELAYS.T8/T9 are in 100us units, rounded
+// up to ms. Use the eDP spec fallback when firmware supplied no delay.
+// The panel itself never powers down; wait the full T8 before ungating
+// rather than assuming a firmware power-on timestamp.
+let private gen9DelayUs reg =
+    let ticks = reg &&& 0x1FFF
+    if ticks = 0 then 50000 else ((ticks + 9) / 10) * 1000
+
+// intel_pps_backlight_power: post the bit-only PP_CONTROL update, wait T9
+// after blanking. On wake set and verify the PWM while still dark, then
+// recheck the live route after sleeping. No panel power, PLL or AUX changes.
+let setGen9Panel panel pct read (write: int -> int -> unit) (delay: int -> unit) =
+    let duty = gen9Duty panel read
+    if duty = 0 || pct < 0 || pct > 100 then false
+    elif pct = 0 then
+        if panel.Gated then true
         else
-            write 0xC8254 value
-            read 0xC8254 = value
-    | _ -> false
+            let off = read 0xC720C
+            // Never blank if the restore delay register is inaccessible.
+            if off = -1 || read 0xC7208 = -1 || read 0xC7204 <> panel.Power then false
+            else
+                let power = panel.Power &&& ~~~4
+                write 0xC7204 power
+                if read 0xC7204 <> power then false
+                else
+                    panel.Gated <- true
+                    delay (gen9DelayUs off)
+                    true
+    else
+        let on = if panel.Gated then read 0xC7208 else 0
+        // Preserve the exact (possibly fractional percent) firmware duty
+        // when restoring the same brightness.
+        let target =
+            if gen9Percent panel.Period duty = pct then duty
+            else max 1 ((panel.Period * pct + 50) / 100)
+        let value = (panel.Period <<< 16) ||| target
+        if on = -1 || value = -1 then false
+        else
+            if target <> duty then write 0xC8254 value
+            if target <> duty && read 0xC8254 <> value then false
+            elif not panel.Gated then true
+            else
+                delay (gen9DelayUs on)
+                if gen9Duty panel read <> target || read 0xC7204 <> (panel.Power &&& ~~~4) then false
+                else
+                    write 0xC7204 panel.Power
+                    if read 0xC7204 <> panel.Power then false
+                    else
+                        panel.Gated <- false
+                        true

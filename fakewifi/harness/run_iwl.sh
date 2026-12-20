@@ -12,6 +12,7 @@
 #   APPEND      extra kernel cmdline
 #   ICOUNT      default shift=1,sleep=off; off = none
 #   TESTS       space list (default "probe up scan"); auth-recovery tests WPA2 and WPA3
+#               power tests dynamic PS, TIM delivery and RF kill/recovery (ICOUNT=off)
 #   MODEL_ARGS  extra model args
 #   SCAN_EXPECT SSIDs the scan must list (default: the 4 default-environment APs)
 #   MODPARAMS   extra iwlwifi module params (e.g. swcrypto=1)
@@ -144,7 +145,7 @@ printf '%q ' "${CMD[@]}" >"$W/cmdline.txt"; echo >>"$W/cmdline.txt"
 start=$(date +%s.%N)
 # guest "[ctl] <cmd>" lines -> model control (HMP qom-set ctl), shared with X2's harness
 : >"$LOG"
-python3 -I "$ROOT/fakewifi/Mt7922/harness/mt7922_ctl.py" "$LOG" "$MON" wifi0 "$W/ctl.log" 2>>"$W/ctl.log" &
+WIFI_CTL_WAIT_FOR_VM=1 python3 -I "$ROOT/fakewifi/Mt7922/harness/mt7922_ctl.py" "$LOG" "$MON" wifi0 "$W/ctl.log" 2>>"$W/ctl.log" &
 ctlpid=$!
 "$ROOT/tools/build/b" vm --max "$TIMEOUT" --tag "fakewifi $PLATFORM $NAME" -- "${CMD[@]}" </dev/null >"$LOG" 2>"$W/qemu.stderr"
 qrc=$?

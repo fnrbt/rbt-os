@@ -30,6 +30,9 @@ type WlanState = {
     mutable ExLo: int
     mutable ExHi: int
     mutable ScanDeadline: Deadline
+    mutable PsCookie: int
+    mutable PsValue: int
+    mutable PsDeadline: Deadline
     mutable IgtkMask: int
     mutable PmfBuf: KPtr
     Crypto: int
@@ -74,6 +77,9 @@ let private newWlanState ports =
       ExLo = 0
       ExHi = 0
       WlanState.ScanDeadline = deadlineNever
+      PsCookie = 0
+      PsValue = 0
+      PsDeadline = deadlineNever
       IgtkMask = 0
       PmfBuf = kptrNull
       Crypto = cryptoCpuFeatures ()
@@ -498,7 +504,45 @@ let wlEvRoaming = 3
 let wlEvRfkill = 4
 let wlEvFailed = 5
 
+// Power requests have a separate cookie: a scan can finish while the
+// firmware is changing PM mode. Never acknowledge enqueue as completion.
+let private wlPsReply (state0: WlanState) (value: int) (status: int) =
+    let h = wfMsgAlloc wukPs 0
+    if h > 0 then
+        let mutable m = kStruct<WuMsg> (wfBody h)
+        m.arg <- value
+        m.status <- status
+        wfSend state0.Ports.Replies h |> ignore
+
+let private wlPsFinish (state0: WlanState) (status: int) =
+    if state0.PsCookie <> 0 then
+        state0.PsCookie <- 0
+        state0.PsDeadline <- deadlineNever
+        wlPsReply state0 state0.PsValue status
+
+let private wlPsRequest (state0: WlanState) (value: int) =
+    if value <> 0 && value <> 1 then wlPsReply state0 value 22
+    elif not state0.Ready then wlPsReply state0 value 19
+    elif state0.Caps &&& wfCapPs = 0 then wlPsReply state0 value 95
+    elif state0.Rfkill then wlPsReply state0 value 132
+    elif state0.State <> wlSConnected then wlPsReply state0 value 107
+    elif state0.PsCookie <> 0 then wlPsReply state0 value 16
+    else
+        let h = wfMsgAlloc wfkPs 0
+        if h <= 0 then wlPsReply state0 value 12
+        else
+            let c = wlNextCookie state0
+            let mutable m = kStruct<WfCookie> (wfBody h)
+            m.arg <- value
+            m.cookie <- c
+            if wfSend state0.Ports.Commands h <> 1 then wlPsReply state0 value 11
+            else
+                state0.PsCookie <- c
+                state0.PsValue <- value
+                state0.PsDeadline <- deadlineInMs 2000L<ms>
+
 let wlGoIdle (state0: WlanState) =
+    wlPsFinish state0 (if state0.Rfkill then 132 else 107)
     wlSuppStop state0
     state0.State <- wfStIdle
     state0.StepMs <- deadlineNever
@@ -629,6 +673,7 @@ let wlOnDone (state0: WlanState) (h: int) =
     let op = m.op
     let st = m.status
     if op = wfkScan && m.cookie = state0.ScanReq && state0.ScanReq <> 0 then wlOnScanDone state0 m.cookie st
+    elif op = wfkPs && m.cookie = state0.PsCookie then wlPsFinish state0 st
     elif op = wfkJoin && state0.State = wlSJoin && m.cookie = state0.WaitCookie then
         if st = 0 then wlAuthStart state0 else wlFailBss state0
     elif op = wfkAssoc && state0.State = wlSAssocDone && m.cookie = state0.WaitCookie then
@@ -768,14 +813,24 @@ let wlOnDevEvent (state0: WlanState) (h: int) =
                 let e = kStruct<WfEvent> (wfBody h)
                 state0.Rfkill <- e.code <> 0
                 if state0.Rfkill then
+                    // A power cycle discards the firmware scan job. Retire
+                    // its cookie before accepting any subsequent completion.
+                    if state0.ScanReq <> 0 then
+                        wlScanReport state0 state0.ScanReq 132
+                        state0.ScanReq <- 0
+                        state0.ScanDeadline <- deadlineNever
+                    if state0.State = wlSConnected then state0.MinSecurity <- state0.Sec
                     if state0.State <> wfStIdle then wlLeave state0 false
+                    state0.BssN <- 0
+                    state0.ExLo <- 0
+                    state0.ExHi <- 0
                     wlEvent state0 wlEvRfkill 1 wfStRfkill
                 else
                     wlEvent state0 wlEvRfkill 0 wfStIdle
                     if state0.Want = 1 then
                         state0.Connects <- 0
                         state0.Tries <- 0
-                        wlTryConnect state0
+                        if not (wlConnectScan state0) then wlGiveUp state0 11
     bufRelease h
 
 // ---------------------------------------------------------------- supplicant output
@@ -905,16 +960,11 @@ let wlOnClient (state0: WlanState) (h: int) =
             if state0.State <> wfStIdle then wlLeave state0 false
             kZero state0.WantSsid 136<bytes>
             wlEvent state0 wlEvDisconnected 3 wfStIdle
-        elif k = wukPs then
-            let reply = wfMsgAlloc wukPs 0
-            if reply > 0 then
-                let mutable result = kStruct<WuMsg> (wfBody reply)
-                result.arg <- m.arg
-                result.status <- 95
-                wfSend state0.Ports.Replies reply |> ignore
+        elif k = wukPs then wlPsRequest state0 m.arg
     bufRelease h
 
 let wlTick (state0: WlanState) =
+    if state0.PsCookie <> 0 && deadlinePassed state0.PsDeadline then wlPsFinish state0 110
     if state0.ScanReq <> 0 && deadlinePassed state0.ScanDeadline then
         let c = state0.ScanReq
         wlSendCookie state0 wfkScanAbort c |> ignore

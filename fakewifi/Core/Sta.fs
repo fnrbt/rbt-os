@@ -125,7 +125,7 @@ module Sta =
         let mutable nextQueue = 1
         let txQueueStaMask = Dictionary<int, uint32 * int>()      // queue -> sta mask, tid
         let tlcRate = Dictionary<int, PhyRate>()                   // sta id -> TLC data rate
-        fw.StopHooks.Add(fun () -> links.Clear(); keys.Clear(); txQueueStaMask.Clear(); tlcRate.Clear())
+        fw.StopHooks.Add(fun () -> phys.Clear(); links.Clear(); keys.Clear(); txQueueStaMask.Clear(); tlcRate.Clear())
         let rxPn = Dictionary<struct (int * int), uint64>()
         let mutable txFrames = 0L
         let mutable txAcked = 0L
@@ -368,8 +368,7 @@ module Sta =
                  .U32(RxDesc.rateNFlags r).U32(0u).U32(0u) |> ignore
                 fw.Notify(Grp.DATA_PATH, 0xf7, w.ToArray())
             ok)
-        // MAC_PM_POWER_TABLE, REPLY_SF_CFG_CMD, TIME_EVENT-less power management
-        fw.On(Grp.LONG, 0xa9, fun _ -> ok)
+        // REPLY_SF_CFG_CMD
         fw.On(Grp.LONG, 0xd1, fun _ -> ok)
 
         // TXPATH_FLUSH v2: sta_id, tid_mask -> iwl_tx_path_flush_cmd_rsp (frames are
@@ -511,7 +510,11 @@ module Sta =
              .U32(uint32 ((ptr + 1) &&& 0xFFFF)) |> ignore
             let payloadResp = w.ToArray()
             clock.Schedule(max (clock.NowNs() + 20_000L) res.DoneNs, fun () ->
-                trans.PostRx(0, Grp.LEGACY, 0x1c, seq, payloadResp)) |> ignore
+                // Queue IDs are reusable after removal and firmware restart.
+                match trans.TxQueues.TryGetValue q.Id with
+                | true, current when obj.ReferenceEquals(current, q) ->
+                    trans.PostRx(0, Grp.LEGACY, 0x1c, seq, payloadResp)
+                | _ -> ()) |> ignore
 
         // ---------------------------------------------------------- RX path
         radio.OnFrame <- fun (frame, info, macId) ->

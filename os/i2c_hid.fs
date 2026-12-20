@@ -305,6 +305,7 @@ type HidState =
       Contacts: HidContact[]
       mutable Expected: int
       mutable Received: int
+      mutable Scan: int
       mutable Button: int
       mutable InputDrops: int
       mutable Frames: int
@@ -370,6 +371,7 @@ let private hidState (device: TouchpadDevice) outputs : HidState =
       Contacts = Array.zeroCreate maxFingers
       Expected = 0
       Received = 0
+      Scan = 0
       Button = 0
       InputDrops = 0
       Frames = 0
@@ -706,20 +708,27 @@ let private tpdContact (s: HidState) (c: HidContact) =
         s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TOOL_TYPE (if c.Confidence = 1 then MT_TOOL_FINGER else MT_TOOL_PALM))
         if tip = 0 then s.SlotKey.[slot] <- 0
 
+let private tpdDiscardScan (s: HidState) =
+    s.BadReports <- s.BadReports + 1
+    s.Expected <- 0
+    padDiscontinuity s.Gesture
+
 // Hybrid PTP devices may send only one finger per packet. Contact Count is
 // the total in the first packet and zero in the continuations. Buffer the
 // scan before publishing so a lost continuation cannot leak a partial tap.
 let tpdTouchReport (s: HidState) (rep: KPtr) =
     let cc = getBits rep s.CountOff s.CountSize
-    if cc > 0 || s.Expected = 0 then
-        if s.Expected > 0 then s.BadReports <- s.BadReports + 1
-        s.Expected <- cc
-        s.Received <- 0
-        s.Button <- if s.ButtonReport = s.TouchId then getBits rep s.ButtonOff 1 else 0
-    if cc < 0 || cc > maxFingers then
-        s.BadReports <- s.BadReports + 1
-        s.Expected <- 0
+    let scan = if s.ScanOff >= 0 then getBits rep s.ScanOff s.ScanSize else 0
+    if cc < 0 || cc > maxFingers then tpdDiscardScan s
     else
+        // A zero count on a new scan is a standalone button/lift frame,
+        // not the missing tail of the previous hybrid report.
+        if s.Expected > 0 && (cc > 0 || scan <> s.Scan) then tpdDiscardScan s
+        if s.Expected = 0 then
+            s.Scan <- scan
+            s.Expected <- cc
+            s.Received <- 0
+            s.Button <- if s.ButtonReport = s.TouchId then getBits rep s.ButtonOff 1 else 0
         let n = min s.Fingers (s.Expected - s.Received)
         let mutable f = 0
         while f < n do
@@ -736,9 +745,9 @@ let tpdTouchReport (s: HidState) (rep: KPtr) =
             while f < s.Received do
                 let c = s.Contacts.[f]
                 if s.Outputs.Monitor <> inputNoSend then tpdContact s c
-                if s.Outputs.Desktop <> inputNoSend && c.Tip = 1 then
-                    if c.Confidence = 0 || c.X > s.MaxX || c.Y > s.MaxY then s.Gesture.Palm <- true
-                    else padFinger s.Gesture c.Tracking c.X c.Y
+                if s.Outputs.Desktop <> inputNoSend then
+                    let confident = c.Confidence = 1 && c.X <= s.MaxX && c.Y <= s.MaxY
+                    padHidContact s.Gesture c.Tracking c.X c.Y (c.Tip = 1) confident
                 f <- f + 1
             s.InputDrops <- s.InputDrops + tpdFrameEnd s.Outputs s.Gesture s.Button s.Received
             s.Expected <- 0
@@ -748,19 +757,23 @@ let tpdTouchReport (s: HidState) (rep: KPtr) =
 let tpdReadInput (s: HidState) =
     let ctl = s.Device.Controller
     let r = i2cXfer ctl s.Device.Config.Address 0<bytes> s.InputLength
-    if r <> 0 then -1
+    if r <> 0 then
+        s.Expected <- 0
+        padDiscontinuity s.Gesture
+        -1
     else
         let len = rd16 ctl.ReadBuffer 0
         if len = 0 || len = 0xFFFF then
             s.Empty <- s.Empty + 1
             0
+        elif len < 3 || len > int s.InputLength then
+            tpdDiscardScan s
+            1
         else
             let id = kRd8 ctl.ReadBuffer 2<bytes>
-            if id = s.TouchId && len <= int s.InputLength && len >= 3 + (s.InputBits.[id] + 7) / 8 then
-                tpdTouchReport s (kAdd ctl.ReadBuffer 3<bytes>)
-            else
-                if id = s.TouchId then s.Expected <- 0
-                s.BadReports <- s.BadReports + 1
+            if id <> s.TouchId then s.BadReports <- s.BadReports + 1
+            elif len < 3 + (s.InputBits.[id] + 7) / 8 then tpdDiscardScan s
+            else tpdTouchReport s (kAdd ctl.ReadBuffer 3<bytes>)
             1
 
 let tpdDrain (s: HidState) =

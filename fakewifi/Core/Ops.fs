@@ -34,9 +34,22 @@ module Ops =
                 v.FilterFlags <- Le.u32 c.Data 20
                 v.Assoc <- c.Data.[36] <> 0uy
                 v.Aid <- int (Le.u16 c.Data 40)
+                if not v.Assoc then radio.DropPower id
             | 3u ->
+                radio.DropPower id
                 if not (radio.Vifs.Remove id) then fw.Error($"MAC_CONFIG: REMOVE of unknown MAC {id}")
             | a -> fw.Error($"MAC_CONFIG: action {a}")
+            ok)
+
+        // fw/api/power.h: iwl_device_power_cmd v7 and iwl_mac_power_cmd v1/2.
+        fw.On(Grp.LONG, 0x77, fun c ->
+            expect c 4
+            radio.DevicePower(Le.u16 c.Data 0 &&& 1 <> 0)
+            ok)
+        fw.On(Grp.LONG, 0xa9, fun c ->
+            expect c 40
+            let d = c.Data
+            radio.MacPower(Le.u8 d 0, Le.u16 d 4, Le.u16 d 6, Le.u32 d 8, Le.u32 d 12)
             ok)
 
         // LINK_CONFIG_CMD v2: link context (phy context, bssid, rates, HT/HE params ...)

@@ -26,8 +26,8 @@ run() {
         -device usb-kbd,bus=xhci.0,port=1.1,display=panel \
         -device usb-tablet,bus=xhci.0,port=1.2,display=panel \
         -device usb-hub,bus=xhci.0,port=1.3,id=dock-hub \
-        -device usb-kbd,bus=xhci.0,port=1.3.1,display=dock \
-        -device usb-mouse,bus=xhci.0,port=1.3.2 \
+        -device usb-kbd,bus=xhci.0,port=1.3.1,display=dock,id=dock-key \
+        -device usb-mouse,bus=xhci.0,port=1.3.2,id=dock-mouse \
         -display none -monitor none -qmp stdio -serial "file:$serial" -no-reboot "$@"; then
         tail -n 50 "$serial" >&2 || true
         echo "Multi-HID logs: $work" >&2
@@ -62,9 +62,10 @@ mount -t devtmpfs devtmpfs /dev
 while read -r module; do insmod "$module"; done < /modules
 watch() (
     tag=$1
-    for i in $(seq 1 100); do
-        node=$(find -L /sys/bus/usb/devices/*-"$2" -name 'event[0-9]*' 2>/dev/null | head -1)
-        [ -z "$node" ] || break
+    port=$2
+    for i in $(seq 1 150); do
+        node=$(find -L /sys/bus/usb/devices/*-"$port" -name 'event[0-9]*' 2>/dev/null | head -1)
+        [ -n "$node" ] && [ -c "/dev/input/${node##*/}" ] && break
         sleep 0.1
     done
     exec 3<"/dev/input/${node##*/}"
@@ -79,12 +80,15 @@ watch() (
             echo "[EV] $tag $1 $2 $value"
         fi
     done
+    # Wait for sysfs removal before opening the same port again. A new
+    # incarnation may have the same event minor as the one that just died.
+    while [ -e "$node" ]; do sleep 0.02; done
     echo "[EV] $tag gone"
 )
 watch panel-key 1.1 &
 watch tablet 1.2 &
-watch dock-key 1.3.1 &
-watch mouse 1.3.2 &
+(for n in 1 2; do watch "dock-key-$n" 1.3.1; done) &
+(for n in 1 2 3; do watch "mouse-$n" 1.3.2; done) &
 wait
 poweroff -f
 GUEST

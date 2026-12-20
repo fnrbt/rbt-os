@@ -592,8 +592,7 @@ let intelAperInit (bdf: Bdf) =
     if int64 intelAper = 0L then putS "MiB: unusable, stolen accessed directly\n"
     else putS "MiB: mapped WC\n"
 
-let mutable private intelPanelPipe = -1
-let mutable private intelPanelPeriod = 0
+let mutable private intelPanel : IntelScanout.Gen9Panel option = None
 
 let private intelAdoptPanel pipe read =
     let lpc = bdfOf 0 31 0
@@ -602,9 +601,8 @@ let private intelAdoptPanel pipe read =
        IntelScanout.hasGen9Pwm gpuPciDid (pciRd16 lpc 2<regoff>) &&
        pageMapIdentityRangeP gpuPciBar0P 0xC9000 = 1 then
         match IntelScanout.readGen9Panel pipe read with
-        | Some (struct (period, pct)) ->
-            intelPanelPipe <- pipe
-            intelPanelPeriod <- period
+        | Some (struct (panel, pct)) ->
+            intelPanel <- Some panel
             gpuBrightnessPct <- pct
             putS "[GPU-INTEL] eDP PCH brightness "
             putd pct
@@ -614,6 +612,8 @@ let private intelAdoptPanel pipe read =
 // BAR2 is the CPU view of the GGTT, not a physical memory address from a
 // PTE. Keep the firmware mapping, including its pitch and any padding.
 let intelBindScanout gen =
+    intelPanel <- None
+    gpuBrightnessPct <- -1
     let bdf = bdfOf gpuPciBus gpuPciDev gpuPciFunc
     let gop = gpuFbK ()
     let regsBar = pciBarOf bdf 0
@@ -1710,16 +1710,17 @@ let intelPanelInit () =
     if intelBlc >= 0 && intelPanelIsOn () = 1 then intelBacklightInit ()
     intelPsrCheck ()
 
-// gpuSetBrightness backend: duty = period * percent / 100.
+// Gen9 gates the backlight at 0%; the Gen12 path uses the duty register.
 let intelSetBrightness (pct: int) =
     if gpuBackend = 6 then
         let regs = mmioOf (int64 gpuPciBar0P)
         let read reg = regRd32 regs (reg * 1<regoff>)
         let write reg value = regWr32 regs (reg * 1<regoff>) value
-        if intelPanelPipe >= 0 && IntelScanout.setGen9Panel intelPanelPipe intelPanelPeriod pct read write then
+        match intelPanel with
+        | Some panel when IntelScanout.setGen9Panel panel pct read write delayUs ->
             gpuBrightnessPct <- pct
             1
-        else 0
+        | _ -> 0
     elif intelBlc < 0 || intelBlcFreq = 0 then 0
     else
     let p = gpuClamp pct 0 100

@@ -46,8 +46,27 @@ let padFinger (p: PadGesture) id x y =
         else p.Second <- finger
     p.Fingers <- p.Fingers + 1
 
+// HID can revoke confidence in the liftoff packet itself. Linux
+// hid-multitouch (mt_process_slot) reports a palm before that release so it
+// cannot complete a tap. An untracked lift is not a new palm.
+let padHidContact (p: PadGesture) id x y tip confident =
+    if not confident then
+        if tip || (p.Previous > 0 && id = p.A.Id) || (p.Previous = 2 && id = p.B.Id) then
+            p.Palm <- true
+    elif tip then padFinger p id x y
+
+// Never infer a tap or a pointer delta across a discarded scan. Keep the
+// physical button down until we actually see its release.
+let padDiscontinuity (p: PadGesture) =
+    p.Previous <- 0
+    p.Tap <- 0
+    p.Palm <- true
+
 let private moved (p: PadGesture) (a: PadFinger) (b: PadFinger) =
     abs (a.X - b.X) >= p.UnitsX || abs (a.Y - b.Y) >= p.UnitsY
+
+let private stationary (p: PadGesture) (a: PadFinger) (b: PadFinger) =
+    a.Id = b.Id && not (moved p a b)
 
 // Keep fractional motion in numerator units, including its sign. Pointer gain
 // is 16 pixels/mm. A wheel detent is 3 mm of centroid motion (the input is
@@ -91,8 +110,8 @@ let padFinish (p: PadGesture) (now: int64<ms>) button =
         // A second finger can join a tap and either one can lift first. A
         // replacement without a lift must never inherit movement or a tap.
         if p.Tap > 0 && p.Previous > 0 then
-            if n = 2 && p.Tap = 1 && (p.A.Id = p.First.Id || p.A.Id = p.Second.Id) then p.Tap <- 2
-            elif n <> 1 || p.Previous <> 2 || (p.First.Id <> p.A.Id && p.First.Id <> p.B.Id) then p.Tap <- 0
+            if n = 2 && p.Tap = 1 && (stationary p p.A p.First || stationary p p.A p.Second) then p.Tap <- 2
+            elif n <> 1 || p.Previous <> 2 || not (stationary p p.First p.A || stationary p p.First p.B) then p.Tap <- 0
         p.Moving <- false
         p.RestX <- 0
         p.RestY <- 0
@@ -108,10 +127,21 @@ let padFinish (p: PadGesture) (now: int64<ms>) button =
         let sy = p.First.Y - p.A.Y + (if scroll then p.Second.Y - p.B.Y else 0)
         let struct (x, rx) = padAxis sx p.RestX p.UnitsX scroll
         let struct (y, ry) = padAxis sy p.RestY p.UnitsY scroll
-        dx <- x
-        dy <- y
-        p.RestX <- rx
-        p.RestY <- ry
+        // Like libinput's two-finger scroll direction lock, suppress drift
+        // along the minor axis. Decide in physical units over a detent, not
+        // from individual noisy samples. Discard that drift so turning the
+        // corner doesn't replay it; a diagonal still drives both axes.
+        let mutable lockX = false
+        let mutable lockY = false
+        if scroll && (x <> 0 || y <> 0) then
+            let ax = int64 (abs (p.RestX + sx)) * int64 p.UnitsY
+            let ay = int64 (abs (p.RestY + sy)) * int64 p.UnitsX
+            lockX <- ax * 3L < ay
+            lockY <- ay * 3L < ax
+        dx <- if lockX then 0 else x
+        dy <- if lockY then 0 else y
+        p.RestX <- if lockX then 0 else rx
+        p.RestY <- if lockY then 0 else ry
         p.A <- p.First
         p.B <- p.Second
     p.Previous <- n

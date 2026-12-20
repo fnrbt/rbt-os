@@ -38,17 +38,60 @@ BAD_ANY = [r"Microcode SW error", r"FW error", r"firmware crashed", r"Start IWL 
            r"Loaded ucode is not valid", r"SecBoot CPU", r"Couldn't prepare the card", r"HW not ready"]
 SUBSYS = re.compile(r"iwlwifi|iwlmvm|cfg80211|mac80211|wlan|wlp|wlo|phy\d|ieee80211")
 
+def power_errors(w, model):
+    """Check air-side transitions, not just the hosts' requested settings."""
+    cycle = [
+        r"PNVM verified:",
+        r"device PS allowed=True",
+        r"ap\[fsc-wpa2\]: .*4-way handshake complete",
+        r"MAC PM mac=\d+ enabled=True .*keep=25 rx=100000 tx=100000",
+        r"ap\[fsc-wpa2\]: PS aid=\d+ sleeping=True",
+        r"TIM wake: mac \d+ aid \d+",
+        r"ap\[fsc-wpa2\]: PS aid=\d+ sleeping=False buffered=[1-9]",
+        r"ap\[fsc-wpa2\]: PS aid=\d+ sleeping=True",
+    ]
+    events = cycle + [r"RF_KILL blocked=True", r"RF_KILL blocked=False"] + cycle + [
+        r"MAC PM mac=\d+ enabled=False",
+        r"ap\[fsc-wpa2\]: PS aid=\d+ sleeping=False",
+    ]
+    lines = iter(model.splitlines())
+    for event in events:
+        if not any(re.search(event, line) for line in lines):
+            yield f"missing or out of order in power trace: {event}"
+            break
+    peer = w / "peer.log"
+    if not peer.exists() or peer.read_text().splitlines().count("D echoed 21435346") != 2:
+        yield "expected two successful delayed peer echoes"
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("workdir")
     ap.add_argument("--tests", default="probe up scan")
     ap.add_argument("--firmware", help="Expected iwlwifi ucode filename")
     ap.add_argument("--json")
+    ap.add_argument("--native-power", action="store_true", help="check a multi.sh iwl power run")
     a = ap.parse_args()
     w = pathlib.Path(a.workdir)
+    if a.native_power:
+        model = (w / "os/iwl/model.log").read_text(errors="replace")
+        serial = (w / "os/serial.log").read_text(errors="replace")
+        fails = list(power_errors(w, model))
+        if not re.search(r"\[WIFITEST\] status state 6 bssid 00:00:00:00:00:00", serial):
+            fails.append("blocked station still associated or not reporting RF kill")
+        if serial.count("[IWL] ALIVE") != 2 or "[IWL] ERROR:" in serial:
+            fails.append("expected two clean firmware boots")
+        if serial.count("[WIFITEST] dhcp ip ") != 2 or serial.count("[WIFITEST] tcp echo") != 2:
+            fails.append("missing lease or echo on one side of RF kill")
+        for error in fails:
+            print("FAIL:", error)
+        if not fails:
+            print("PASS: dynamic PS, TIM downlink, RF kill, firmware restart and PS restore")
+        return int(bool(fails))
     serial = (w / "serial.log").read_text(errors="replace") if (w / "serial.log").exists() else ""
     model = (w / "model.log").read_text(errors="replace") if (w / "model.log").exists() else ""
     fails, notes = [], []
+    if "power" in a.tests.split():
+        fails.extend(power_errors(w, model))
     marks = {}
     for m in re.finditer(r"^\[wifi\] (\S+) (PASS|FAIL)(.*)$", serial, re.M):
         marks[m.group(1)] = (m.group(2), m.group(3).strip())
