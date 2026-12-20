@@ -1,16 +1,52 @@
 #!/usr/bin/env bash
 # WORKDIR=/writable/scratch B_PINS='efi qemu nonative' tools/build/b run bash scripts/test_engine_windows.sh
 # ENGINE_PAGES may name a prebuilt engine.pages from the same source as the EFI.
-# NT_DISKS=1 exercises real per-desktop raw storage and checks the stopped QEMU image.
+# NT_DISKS=1 holds each F12 hive flush for live peer input and checks the stopped image.
+# NT_RECOVERY=1 (fresh NT_DISKS=1 WINAPPS=1 run) cuts QEMU during a third
+# F12, then cold-boots the same media. TIMEOUT applies to each boot.
 # NT_HOTKEYS=1 exercises desktop hotkeys before launching optional Win32 apps.
 # WINAPPS=1 plays WinMine and exercises independent live Calculators across both F12s.
 # With NT_DISKS=1, also reopen each desktop's distinct WinMine difficulty after F12.
 # Add NOTEPAD=1 for fast Alt+Tab round trips and peer clipboard isolation.
 # LINUX_DESKTOP=1 checks the same xterm shell and Xorg scanout after each restart.
+# HOME_DESKTOP=1 adds Home, Dinah and the browser to that Linux run. Supply
+# WISP_UNIT and a listening BROWSER_SOCKET; the producer serves only one boot.
+# COM2 remains connected until QEMU exits. The producer's own timeout (90s
+# in serve.py) is separate from TIMEOUT, including when using SSH forwarding.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 : "${WORKDIR:=$ROOT/.cache/engine-windows-$$}"
 WORKDIR=$(realpath -m -- "$WORKDIR")
+boots=1
+browser=()
+if [[ ${HOME_DESKTOP:-0} == 1 ]]; then
+    if [[ ${LINUX_DESKTOP:-0} != 1 || ${NT_RECOVERY:-0} == 1 ]]; then
+        echo 'HOME_DESKTOP requires LINUX_DESKTOP=1 without NT_RECOVERY' >&2
+        exit 2
+    fi
+    unit=$(realpath -- "${WISP_UNIT:?set WISP_UNIT to the normal Dinah client directory}")
+    for file in dinah.elf counters.dnu blend.rbx; do
+        [[ -s $unit/$file ]] || { printf 'Missing Wisp file: %s\n' "$unit/$file" >&2; exit 2; }
+    done
+    socket=$(realpath -- "${BROWSER_SOCKET:?start the browser producer}")
+    [[ -S $socket ]] || { printf 'Missing browser socket: %s\n' "$socket" >&2; exit 2; }
+    # The console must remain on COM1. QEMU connects to the producer on COM2.
+    # Combined boot media plus ACPI exceed QEMU's default 32 fw_cfg slots.
+    browser=(-serial "unix:${socket//,/,,}" -global fw_cfg_io.x-file-slots=64
+             -fw_cfg name=opt/fsc/home,string=1
+             -fw_cfg name=opt/fsc/wisp,string=1
+             -fw_cfg "name=opt/fsc/dinah,file=${unit//,/,,}/dinah.elf"
+             -fw_cfg "name=opt/fsc/dinah-unit,file=${unit//,/,,}/counters.dnu"
+             -fw_cfg "name=opt/fsc/caps-box,file=${unit//,/,,}/blend.rbx"
+             -fw_cfg name=opt/fsc/browser,string=1)
+fi
+if [[ ${NT_RECOVERY:-0} == 1 ]]; then
+    if [[ ${NT_DISKS:-0} != 1 || ${WINAPPS:-0} != 1 ]]; then
+        echo 'NT_RECOVERY requires NT_DISKS=1 WINAPPS=1' >&2
+        exit 2
+    fi
+    boots=2
+fi
 efi=${OS_EFI:-${B_PIN_EFI:?set OS_EFI or run with a pinned EFI}}
 [[ -s $efi ]] || { printf 'Missing EFI: %s\n' "$efi" >&2; exit 2; }
 if [[ -z ${ENGINE_PAGES:-} ]]; then
@@ -30,6 +66,7 @@ if [[ ${LINUX_DESKTOP:-0} == 1 ]]; then
     cpus=4
     memory=${MEMORY:-3584}
     seconds=${TIMEOUT:-240}
+    if [[ ${HOME_DESKTOP:-0} == 1 ]]; then seconds=${TIMEOUT:-300}; fi
     initrd=${INITRD:-$WORKDIR/desktop.cpio.gz}
     if [[ -z ${INITRD:-} ]]; then bash harness/hv/mkdesktop.sh "$initrd"; fi
     initrd=$(realpath -- "$initrd")
@@ -49,8 +86,8 @@ if [[ ${NT_DISKS:-0} == 1 ]]; then
     install -Dm600 "$OVMF_VARS" "$WORKDIR/vars.fd"
     extra+=(-drive if=pflash,unit=1,format=raw,file=vars.fd)
     # The window oracle runs QEMU inside WORKDIR, alongside the persistent image.
-    extra+=(-drive file=nt-disks.raw,if=none,id=nt-disks,format=raw,cache=writeback
-            -device nvme,drive=nt-disks,serial=fsc-nt-disks
+    extra+=(-drive file=blkdebug::nt-disks.raw,if=none,id=test-drive,format=raw,cache=writeback
+            -device nvme,drive=test-drive,serial=fsc-nt-disks
             -trace events=nt-disks.events,file=nt-disks.trace
             -fw_cfg name=opt/fsc/nt/disk0,string=FSCVM-nt-a
             -fw_cfg name=opt/fsc/nt/disk1,string=FSCVM-nt-b)
@@ -61,7 +98,7 @@ install -m 0644 "$efi" "$WORKDIR/esp/EFI/BOOT/BOOTX64.EFI"
 # A standalone KVM host can run just the drivers and prebuilt EFI/pages.
 if [[ -x "$ROOT/tools/build/b" || -n ${B_PIN_DIR:-} ]]; then
     "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --kvm --weight "$cpus" --mem "$memory" \
-        --max "$seconds" --tag engine-screen
+        --max "$((seconds * boots))" --tag engine-screen
 fi
 
 # q35's built-in relative PS/2 mouse and keyboard; no USB tablet or host window.
@@ -70,7 +107,7 @@ exec python3 -IB "${driver[@]}" "$WORKDIR" "$seconds" \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=${OVMF_CODE//,/,,}" \
     -drive format=raw,file=fat:rw:esp \
     -display none -vga none -device virtio-gpu-pci,xres=1920,yres=1080 \
-    -nic none -monitor none -serial file:serial.log -no-reboot \
+    -nic none -monitor none -serial file:serial.log "${browser[@]}" -no-reboot \
     -qmp unix:qmp.sock,server=on,wait=off \
     -fw_cfg "name=opt/fsc/pager,file=${pages//,/,,}" \
     -fw_cfg name=opt/fsc/engine,string=1 \

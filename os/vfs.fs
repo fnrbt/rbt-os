@@ -48,8 +48,9 @@ let vfsRun (notifyBoot: bool) (fsReqRing: int) (fsRespRing: int) (vfsReqRing: in
 
     // Slot zero is the boot pair. Rebuild the receive choice only when a
     // client connects; the Wrap identifies the response ring for each request.
-    let clientReq = Array.zeroCreate 9
-    let clientResp = Array.zeroCreate 9
+    // Three catalogs, two private stores per catalog, one document.
+    let clientReq = Array.zeroCreate 10
+    let clientResp = Array.zeroCreate clientReq.Length
     clientReq.[0] <- vfsReqRing
     clientResp.[0] <- bootRespRing
     let mutable clientCount = 1

@@ -59,7 +59,7 @@ let private read port (buffer: byte[]) count =
 
 // '?' retains the original protocol. Profiled greetings use 0x80 | side;
 // the VM reports the JS tile state in the high byte of each frame length.
-let private frame port surface buffer profile request =
+let private frame port surface scene buffer profile request =
     ioWr8 port uartThr request
     if not (read port buffer 4) then false
     else
@@ -71,23 +71,30 @@ let private frame port surface buffer profile request =
             | Some _ -> if request >= 128 then tag = request else tag = 128 || tag = 129
         if not valid || size < 4 || size > buffer.Length || not (read port buffer size) then false
         else
-            RawSurface.presentWith surface (fun handle length ->
-                let fb = bufAddrPtr handle
-                if kIsNull fb then false
-                else
-                    gpuFillSpanK fb (length / 4) 0xFFFFFF
-                    BrowserPaint.draw buffer size (fun x y w h rgb ->
-                        for row = y to y + h - 1 do
-                            gpuFillSpanK (kAdd fb ((row * BrowserPaint.width + x) * 4<bytes>)) w rgb)
-                    // Commit only validated frames, before publishing the repaint.
-                    && (match profile with None -> true | Some p -> saveProfile p (tag - 128)))
+            let persist () = match profile with None -> true | Some p -> saveProfile p (tag - 128)
+            BrowserPaint.update scene buffer size persist (fun damage paint ->
+                RawSurface.presentDamageWith surface damage (fun slot handle _ ->
+                    let fb = bufAddrPtr handle
+                    if kIsNull fb then false
+                    else
+                        paint slot (fun x y w h color ->
+                            for row = y to y + h - 1 do
+                                let dst = kAdd fb ((row * BrowserPaint.width + x) * 4<bytes>)
+                                if color >>> 24 = 255u then gpuFillSpanK dst w (int color)
+                                else
+                                    for col = 0 to w - 1 do
+                                        let off = col * 4<bytes>
+                                        let bg = uint32 (kRd32 dst off)
+                                        let rgb = Rbt.Renderer.PixelRaster.blend color bg
+                                        kWr32 dst off (int rgb &&& 0xFFFFFF))))
 
 let private display surface profile =
     let serial = ioPortOf 0x2F8
     uartInitOn serial
     let buffer = Array.zeroCreate<byte> 4096
     let greeting = match profile with None -> 63 | Some p -> 128 + p.Side
-    let mutable ok = frame serial surface buffer profile greeting
+    let scene = BrowserPaint.create ()
+    let mutable ok = frame serial surface scene buffer profile greeting
     if ok then putS "[WEB] ready\n"
     let mutable running = true
     while running && ok do
@@ -100,7 +107,7 @@ let private display surface profile =
             match App.KeyMap.translate ((key &&& 65535) + 8) (input.Mods &&& 0x22 <> 0) with
             | Some text when text.Length = 1 ->
                 let c = strByteAt text 0
-                if c >= 32 && c < 127 then ok <- frame serial surface buffer profile c
+                if c >= 32 && c < 127 then ok <- frame serial surface scene buffer profile c
             | _ -> ()
         | _ -> ()
     ok

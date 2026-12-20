@@ -159,7 +159,9 @@ let private rootEnv = fwcfgFind "opt/fsc/root-env" <> 0
 let private rootPair = rootEnv && dinahProbe
 let private widget = rootPair || (dinahProbe && fwcfgFind "opt/fsc/wisp" <> 0)
 let private web = fwcfgFind "opt/fsc/browser" <> 0
-let private appDesktop = nativeApps || widget || web
+let private home = fwcfgFind "opt/fsc/home" <> 0
+let private directEditor = fwcfgFind "opt/fsc/direct-editor" <> 0
+let private appDesktop = nativeApps || widget || web || home || directEditor
 let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
 let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe) stormLevel
 let private hvInput = hvBoot ()
@@ -896,10 +898,16 @@ let private displayAudio =
     | None -> struct (displayAudioAbsent, displayAudioAbsent)
 pageInitPatWc ()
 let recPlan = recPrepare ()
-let private widgetLane = gpuWirePort true false false "Dinah" 0 0 widget
+let private widgetLane =
+    gpuWirePort true false false "Dinah" (if mixedDesktop then 1384 else 0) (if mixedDesktop then 610 else 0) widget
 let private nativeLane = gpuWirePort true false false "F# sandbox" 360 0 rootPair
 let private rootApps = if rootEnv && nativeApps then AppHost.wire () else struct ([||], [||])
-let private webLane = gpuWirePort true false false "Browser" (if widget then 360 else 0) 0 web
+let private initialLane =
+    gpuWirePort true false false (if directEditor then "F# editor" else "Home")
+        (if mixedDesktop then 8 else 0) (if mixedDesktop then 292 else 0) (home || directEditor)
+let private webLane =
+    gpuWirePort true false false "Browser"
+        (if mixedDesktop then 1384 elif widget then 360 else 0) (if mixedDesktop then 776 else 0) web
 let graphics =
     let struct (_, gpuAudio) = displayAudio
     let presentation =
@@ -918,6 +926,8 @@ let graphics =
     let struct (_, nativeServer) = nativeLane
     let struct (_, appServers) = rootApps
     let ports = if rootPair then Array.append ports [| nativeServer |] else Array.append ports appServers
+    let struct (_, initial) = initialLane
+    let ports = if home || directEditor then Array.append ports [| initial |] else ports
     let directApps = if rootEnv then 0L else appFile
     gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports
 
@@ -1121,7 +1131,12 @@ let private storageBoot =
         startPager (Some (labels, rx))
     if needHvScan then { Started = started; HvControl = ctl; HvReceive = rx }
     else { Started = started; HvControl = 0L<endpointctl>; HvReceive = 0L<recvendpoint> }
-if rootEnv then
+if home || directEditor then
+    if (home && directEditor) || nativeApps || (rootEnv && (widget || web)) then kernelPanic "choose one initial app"
+    let struct (client, _) = initialLane
+    let installs = if rootEnv then Some (RootEnv.installations (fwcfgFind "opt/fsc/revoke-document" <> 0)) else None
+    Home.start client directEditor installs
+elif rootEnv then
     if storageBoot.Started = 0 then kernelPanic "root storage unavailable"
     if (if rootPair then 1 else 0) + (if web then 1 else 0) + (if nativeApps then 1 else 0) <> 1 then
         kernelPanic "choose one root desktop"

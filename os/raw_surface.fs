@@ -201,8 +201,10 @@ let private snapshot section handle length =
         offset <- offset + count
     ok
 
-// Paint only into an unshared back buffer. The writer must not retain it.
-let presentWith (s: Client) paint =
+// Paint only into an unshared back buffer. Its slot (0 or 1) is stable until
+// reset; retain drawing state per slot, never the handle or a pointer. Damage
+// describes changes from the visible frame, not repairs to that older slot.
+let presentDamageWith (s: Client) (struct (x, y, w, h)) paint =
     if not s.Configured || s.CloseRequested || not (gpuClientAvailable s.Gpu) then false
     else
         let handle = backBuffer s
@@ -210,7 +212,7 @@ let presentWith (s: Client) paint =
         else
             let m = message COMP_SURF_PRESENT_SIZE COMP_SURF_PRESENT_HDR
             if m <= 0 then false
-            elif not (paint handle s.Length) then
+            elif not (paint (if handle = s.First then 0 else 1) handle s.Length) then
                 msgRelease m
                 false
             else
@@ -221,15 +223,18 @@ let presentWith (s: Client) paint =
                 q.Fence <- 0L
                 q.Fmt <- COMP_FMT_XRGB8888
                 q.Serial <- s.Serial
-                q.Dx <- 0
-                q.Dy <- 0
-                q.Dw <- 0
-                q.Dh <- 0
+                q.Dx <- x
+                q.Dy <- y
+                q.Dw <- w
+                q.Dh <- h
                 // gpuCall consumes the message and grants a separate ref;
                 // the two client refs are retained until teardown.
                 let accepted = gpuCall s.Gpu m handle = 1
                 if not (gpuClientAvailable s.Gpu) then disconnect s
                 accepted
+
+let presentWith (s: Client) paint =
+    presentDamageWith s (struct (0, 0, 0, 0)) (fun _ -> paint)
 
 // Keep the section writer stopped until the B,G,R,X snapshot is complete.
 let present (s: Client) (section: UmSection.Section) : bool =

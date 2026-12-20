@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Operate two real Win32 editors through QEMU's i8042 and inspect scanout."""
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 import os
@@ -12,6 +13,7 @@ from PIL import Image, ImageChops
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from engine_screen import Drive, LAST, PASS, qmp, run_session
+from qemu_session import io_break
 
 
 INK = [255 if value < 125 else 0 for value in range(256)]
@@ -44,10 +46,19 @@ def overlay(before, after, box):
             bounds[3] - bounds[1] >= 35 and sum(delta.histogram()[16:]) >= 1000)
 
 
+class PowerCut(Exception):
+    """The QEMU process was intentionally killed with a hive flush outstanding."""
+
+
 class Windows(Drive):
     recording = False
     right = 544
     linux = os.getenv('LINUX_DESKTOP') == '1'
+
+    def __init__(self, *args, phase=None):
+        super().__init__(*args)
+        self.interrupt = phase == 'interrupt'
+        self.recovering = phase == 'recover'
 
     def update(self):
         super().update()
@@ -114,8 +125,9 @@ class Windows(Drive):
     def focus(self, i):
         mark = f'{10+i}: Desktop: editor click'.encode()
         n = self.log.count(mark)
-        # The foreground Calculator can cover the left 260 pixels.
-        self.click(((425, 330), (self.right + 320, 335))[i])
+        # USER cascades Calculator farther into the EDIT after every launch.
+        x, y = self.origin(i)
+        self.click((x + 440, y + 180))
         self.until(f'editor {i} WM_LBUTTONDOWN', lambda: self.log.count(mark) > n, 5)
 
     def witness(self, name, accept, seconds=5):
@@ -403,12 +415,13 @@ class Windows(Drive):
         print('Notepad: native resize and Go To worked; clipboard round trip stayed on the left desktop',
               flush=True)
 
-    def winmine_settings(self, i, editor, restored=False):
+    def winmine_settings(self, i, editor, restored=False, cold=False):
         # WinMine saves the board dimensions in HKCU on WM_DESTROY. Use
         # different non-default choices so a shared hive cannot satisfy both.
         x, y = self.origin(i)
         level, columns = (('a', 16), ('e', 30))[i]  # Advanced, Expert
-        name = f'winmine-{"restore" if restored else "save"}-{i}'
+        action = 'cold' if cold else 'restore' if restored else 'save'
+        name = f'winmine-{action}-{i}'
         self.move((x + 540, y + 200))
         self.launch(i, 'f5', 'winmine')
 
@@ -438,7 +451,8 @@ class Windows(Drive):
         self.chord('alt', 'f4')
         self.editor_ink(i, name + '-closed', lambda im: same_ink(im, editor))
         if restored:
-            print(f'WinMine {i}: reopened with its {columns}x16 board after F12, reset to Beginner',
+            event = 'cold boot' if cold else 'F12'
+            print(f'WinMine {i}: reopened with its {columns}x16 board after {event}, reset to Beginner',
                   flush=True)
 
     def calculator(self, calc, original):
@@ -478,7 +492,13 @@ class Windows(Drive):
         if marker:
             self.until(command, lambda: marker in self.log[start:], 30)
 
-    def linux_scanout(self, name):
+    def open_terminal(self):
+        self.terminal('term', b'[G0] HV-DESKTOP-TERM')
+        # Only this interactive xterm shell knows the alias. Reopening a
+        # terminal (or rebooting Linux) cannot satisfy a later frame check.
+        self.terminal('alias alive=snap')
+
+    def linux_scanout(self, name, accept=None):
         start = len(self.log)
         self.terminal('alive', b'[G0] HV-DESKTOP-LEFT-SHA256 ')
         digest = re.search(rb'\[G0\] HV-DESKTOP-SHA256 ([0-9a-f]{64})', self.log[start:])
@@ -486,20 +506,73 @@ class Windows(Drive):
             raise RuntimeError('missing Xorg frame digest')
         def matches(image):
             frame = image.crop((560, 448, 1360, 1048)).convert('RGB')
-            return sha256(frame.tobytes()).hexdigest().encode() == digest[1]
+            return (sha256(frame.tobytes()).hexdigest().encode() == digest[1]
+                    and (accept is None or accept(image)))
         self.witness(name, matches, 8)
 
+    def writing_restart(self, i, peer, text, cut=False):
+        from engine_nt_disks import FLUSH, TRACE, active_hives, check_pending
+        # The first flush in HvWriteHive follows the in-progress SYSTEM
+        # image and precedes its final header, the other hives and manifest.
+        loaded = re.findall(rb'(?m)^\[COMP-LOG\] %d: RBT hive loaded generation=(\d+) identity=%d$'
+                            % (10 + i, 10 + i), self.log)
+        if not loaded:
+            raise RuntimeError(f'desktop {i}: missing active hive generation')
+        generation = int(loaded[-1]) + 1
+        prior = active_hives()
+        io_break(self.stream, 'break flush_to_disk')
+        # wait_break occupies QEMU's monitor thread. Don't block delivery of
+        # the writes needed to reach it; first observe the controller flush.
+        with open(TRACE, 'rb') as trace:
+            start = trace.seek(0, os.SEEK_END)
+            self.key('f12')
+            def flushing():
+                trace.seek(start)
+                return FLUSH.encode() in trace.read()
+            self.until('NVMe hive flush', flushing, 5)
+        io_break(self.stream, 'wait_break')
+        name = f'{"cut" if cut else "pending"}-{i}'
+        check_pending(i, generation, prior, active_hives())
+        if peer:
+            # The live peer has a hidden value: an old or frozen frame
+            # cannot show both this transition and the subsequent clear.
+            peer.recall(name + '-recall')
+            peer.clear(name + '-clear')
+        else:
+            self.focus(1 - i)
+            self.clipboard_line(1 - i, text.point(INK), name + '-paste', seed=False)
+        check_pending(i, generation, prior, active_hives())
+        if cut:
+            self.proc.kill()
+            if self.proc.wait(timeout=5) != -signal.SIGKILL:
+                raise RuntimeError('QEMU did not stop by SIGKILL')
+            print('QEMU killed with the left SYSTEM flush held; rebooting both desktops', flush=True)
+            raise PowerCut
+        io_break(self.stream, 'resume')
+        print(f'Desktop {1-i} took input during desktop {i} F12 SYSTEM flush', flush=True)
+
+    def client_release(self, label, start):
+        released = re.compile(rb'\[GPU-P\] client (\d+) gone: surfaces destroyed, bufs released\n')
+        return self.until(f'{label} surface release', lambda: released.search(self.log, start), 15)
+
     def run(self):
+        joined = os.getenv('HOME_DESKTOP') == '1'
+        if self.linux:
+            self.right = 1080
         for i in (0, 1):
             self.ready(i, 1)
         def rendered():
             image = self.capture()
-            if image.histogram()[255] > 300000:
+            # Home can obscure most of the left desktop, but neither first line.
+            if joined:
+                painted = all(self.editor_text(image, i).histogram()[255] > 9000 for i in (0, 1))
+            else:
+                painted = image.histogram()[255] > 300000
+            if painted:
                 image.save('before.png')
                 return True
         self.until('both editors painted', rendered, 5, .20)
         if self.linux:
-            self.right = 1080
             self.until('Linux Xorg', lambda: b'[G0] HV-DESKTOP-LEFT-SHA256 ' in self.log, 150)
         self.recording = os.getenv('RECORD') == '1'
         if self.recording:
@@ -514,6 +587,17 @@ class Windows(Drive):
         for i, message in enumerate(messages):
             self.focus(i)
             texts[i] = self.write(i, message, f'typed-{i}')
+        if joined:
+            from engine_home import exercise_home
+            self.open_terminal()
+            exercise_home(self, texts)
+            self.linux_scanout('linux-after-home')
+        if self.recovering:
+            for i in (0, 1):
+                self.focus(i)
+                self.empty_clipboard(i, texts[i].point(INK), f'cold-clipboard-{i}')
+                self.winmine_settings(i, texts[i].point(INK), restored=True, cold=True)
+            print('Cold boot: both WinMine boards restored and both clipboards empty', flush=True)
         if os.getenv('NT_HOTKEYS') == '1':
             from engine_nt_hotkeys import check_hotkeys
             check_hotkeys(self, messages, texts)
@@ -526,7 +610,8 @@ class Windows(Drive):
             winmine(self, texts[0].point(INK))
             calcs = [Calculator(self, i) for i in (0, 1)]
             answer = self.calculator(calcs[1], texts[1].point(INK))
-        winmine_hives = winapps and os.getenv('NT_DISKS') == '1'
+        disks = os.getenv('NT_DISKS') == '1'
+        winmine_hives = winapps and disks
         # Give both instances distinct, proven clipboard contents regardless
         # of which optional apps ran. F12 must retire only its own clipboard.
         for i in (0, 1):
@@ -536,10 +621,8 @@ class Windows(Drive):
             if winmine_hives:
                 self.winmine_settings(i, original)
         if self.linux:
-            self.terminal('term', b'[G0] HV-DESKTOP-TERM')
-            # Only this interactive xterm shell knows the alias. Reopening a
-            # terminal (or rebooting Linux) cannot satisfy a later frame check.
-            self.terminal('alias alive=snap')
+            if not joined:
+                self.open_terminal()
             self.capture().save('three.png')
         if winapps:
             for i, digit in enumerate(('3', '7')):
@@ -553,7 +636,10 @@ class Windows(Drive):
             else:
                 self.focus(i)
             start = len(self.log)
-            self.key('f12')
+            if disks:
+                self.writing_restart(i, calcs[other] if winapps else None, texts[other])
+            else:
+                self.key('f12')
             retired = f'[PAGER] retired desktop mode={10+i}'.encode()
             self.until('old engine retired', lambda: self.log.find(retired, start) >= 0, 10)
             self.ready(i, 2)
@@ -588,8 +674,8 @@ class Windows(Drive):
             if winapps:
                 self.chord('alt', 'tab')
                 peer.expect(f'calc-switched-{other}', answer)
-                if i == 0:
-                    peer.clear('calc-hidden-again')
+                if i == 0 or self.interrupt:
+                    peer.clear(f'calc-hidden-again-{other}')
                 else:
                     self.chord('alt', 'f4')
                     self.editor_ink(other, 'calc-survivor-closed', lambda im: same_ink(im, texts[other].point(INK)))
@@ -597,6 +683,12 @@ class Windows(Drive):
                       flush=True)
             print(f'Desktop {i} restarted with an empty clipboard, desktop {other} retained '
                   'editor pixels and clipboard and took input', flush=True)
+        if self.interrupt:
+            # Both first checkpoints contain the different non-default boards.
+            # Both replacement processes have since selected Beginner.
+            calcs[1].clear('cut-peer-hidden')
+            calcs[0].recall('cut-retiring')
+            self.writing_restart(0, calcs[1], texts[1], cut=True)
         self.pause(1.2)
         if winapps:
             if self.linux:
@@ -608,10 +700,25 @@ class Windows(Drive):
             self.pause(.7)
             self.linux_scanout('survivors')
             self.pause(2)
-        self.click((1039, 37) if self.linux else (1111, 85))
-        self.pause(.5)
-        self.click((self.right + 791, 37 if self.linux else 157))
+        # F12 retains the surface. Final close must actually release that
+        # GPU client, in addition to finishing the second pager instance.
+        clients = set()
+        for i in (0, 1):
+            mode = 10 + i
+            start = len(self.log)
+            x, y = self.origin(i)
+            self.click((x + (1015 if i == 0 else 791), y - 11))
+            client = self.client_release(f'desktop {i}', start)
+            clients.add(client[1])
+            retired = f'[PAGER] retired desktop mode={mode}\n'.encode()
+            images = re.compile(rb'\[PAGER\] image mode=%d faults=[1-9]\d* unmaps=[1-9]\d*\n' % mode)
+            if (self.log.count(retired) != 1 or len(images.findall(self.log)) != 2
+                    or not images.search(self.log, start, client.start())):
+                raise RuntimeError(f'desktop {mode}: expected one restart and both pager exits')
         self.until('both instances retired', lambda: PASS in self.log, 15)
+        if len(clients) != 2:
+            raise RuntimeError('missing distinct GPU client releases')
+        print('Both pager pairs exited; two GPU clients released surfaces and buffers', flush=True)
         if self.linux:
             # Reap both peer owners before the standalone VM's global
             # free-page check. The Linux shell must remain responsive.
@@ -625,6 +732,17 @@ class Windows(Drive):
             self.encode()
 
 
-if __name__ == '__main__':
+def run_windows(phase=None):
     signal.signal(signal.SIGTERM, lambda signo, _: sys.exit(128 + signo))
-    run_session(Windows)
+    try:
+        run_session(partial(Windows, phase=phase))
+    except PowerCut:
+        if phase != 'interrupt':
+            raise
+    else:
+        if phase == 'interrupt':
+            raise RuntimeError('missing interrupted checkpoint')
+
+
+if __name__ == '__main__':
+    run_windows()

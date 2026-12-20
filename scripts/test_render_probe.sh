@@ -51,12 +51,27 @@ grep -Fxq "${display%%,*}" <<< "$backends" || fail "$QEMU lacks display backend 
 
 extra=()
 probe="name=opt/fsc/render-probe,string=$mode"
-if [[ -n ${ROOT_DISK:-} ]]; then
+if [[ ${DIRECT_EDITOR:-0} = 1 ]]; then
+    [[ $mode = software && ${HOME_DESKTOP:-0} = 0 && ${NATIVE_APPS:-0} = 0 &&
+       -z ${ROOT_DISK:-}${ROOT_CASE:-}${RENDER_BOX:-}${WISP_UNIT:-}${BROWSER_SOCKET:-} ]] ||
+        fail "DIRECT_EDITOR requires GL=0 without other probes"
+    mode=direct-editor
+    probe="name=opt/fsc/direct-editor,string=1"
+elif [[ ${HOME_DESKTOP:-0} = 1 ]]; then
+    [[ $mode = software && ${NATIVE_APPS:-0} != 1 &&
+       -z ${ROOT_DISK:-}${ROOT_CASE:-}${RENDER_BOX:-}${WISP_UNIT:-}${BROWSER_SOCKET:-} ]] ||
+        fail "HOME_DESKTOP requires GL=0 without other probes"
+    mode=home
+    probe="name=opt/fsc/home,string=1"
+elif [[ -n ${ROOT_DISK:-} ]]; then
     [[ $mode = software && -z ${RENDER_BOX:-}${WISP_UNIT:-} && -f $ROOT_DISK ]] || fail "root desktop requires GL=0 and a provisioned disk"
     mode=${ROOT_CASE:?choose a root desktop probe}
     probe="name=opt/fsc/root-env,string=1"
     extra=(-drive "if=none,id=rootvol,file=${ROOT_DISK//,/,,},format=raw" -device nvme,drive=rootvol,serial=FSCROOT)
     case "$mode" in
+        home-save|home-restore|home-revoke|home-denied|home-life-save|home-life-restore)
+            extra+=(-fw_cfg name=opt/fsc/home,string=1)
+            if [[ $mode = home-revoke ]]; then extra+=(-fw_cfg name=opt/fsc/revoke-document,string=1); fi ;;
         pair-save|pair-restore)
             extra+=(-fw_cfg name=opt/fsc/dinah,string=1) ;;
         apps-save|apps-restore|apps-memory|apps-revoke|apps-denied)

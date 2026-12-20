@@ -2,8 +2,8 @@
 # CLANG and WASM_LD may point at an isolated LLVM toolchain. RBTC is
 # inherited by the existing box builder. No C library or WASI SDK required.
 set -euo pipefail
-if (( $# > 2 )) || [[ ${1:-} == --* && ( $# != 1 || ( $1 != --generate && $1 != --app ) ) ]]; then
-    echo 'usage: test.sh [FOLD.rbx [BLEND.rbx]] | --generate | --app' >&2
+if (( $# > 2 )) || [[ ${1:-} == --* && ( $# != 1 || ( $1 != --generate && $1 != --app && $1 != --image ) ) ]]; then
+    echo 'usage: test.sh [FOLD.rbx [BLEND.rbx]] | --generate | --app | --image' >&2
     exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,6 +20,11 @@ compile() {
 linear() {
     compile "$1" -fno-delete-null-pointer-checks -Wl,--initial-memory=65536,--max-memory=65536
 }
+if [[ ${1:-} != --app ]]; then linear dither; fi
+if [[ ${1:-} == --image ]]; then
+    node "$here/test-image.mjs" "$work"
+    exit
+fi
 compile lights
 linear history
 compile lamp
@@ -32,6 +37,7 @@ if [[ ${1:-} == --generate ]]; then
     # Unlike the scalar RBX ABI, these modules are linked with explicit hosts.
     node "$here/lower.mjs" --linear "$work/composite.wasm" > "$work/WasmMemory.fs"
     node "$here/lower.mjs" --linear --kernel History "$work/history.wasm" > "$work/WasmHistory.fs"
+    node "$here/lower.mjs" --page --kernel Dither "$work/dither.wasm" > "$work/WasmDither.fs"
     for entry in lights lamp; do
         node "$here/lower.mjs" --kernel "${entry^}" "$work/$entry.wasm" > "$work/Wasm${entry^}.fs"
     done
@@ -47,6 +53,7 @@ if [[ $fold == "$blend" || $fold -ef $blend ]]; then echo 'expected distinct out
 compile fold
 compile blend
 node "$here/test.mjs" "$work"
+node "$here/test-image.mjs" "$work"
 node "$here/test-app.mjs" "$work"
 mkdir -p "$(dirname "$fold")" "$(dirname "$blend")"
 bash "$here/build.sh" "$fold" "$work/fold.wasm"

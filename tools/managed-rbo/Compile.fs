@@ -19,14 +19,7 @@ let artifact folder id = Path.Combine(folder, modules.[id] + ".rbo")
 
 // One fresh compiler process per output. Use the normal frontend and AOT backend,
 // but install the host's table allocator and keep scalar globals on the heap.
-let emit folder stdlib id =
-    let source, args =
-        match modules.[id] with
-        | "App" -> [ "App.fs" ], [ 0L ]
-        | "Library" -> [ stdlib; "Library.fs" ], [ 1L ]
-        | "First" -> [ "Policy.fs" ], [ 3L; 0L ]
-        | "Second" -> [ "Policy.fs" ], [ 4L; 1L ]
-        | name -> failwithf "Unknown module %s" name
+let private compile output id source args =
     let opts =
         { defaultOptions ("Api.fs" :: source) "main" with
             LiteralAreaOffset = literalOffset id
@@ -58,5 +51,18 @@ let emit folder stdlib id =
     let literals = pool.Bytes
     if literals.Length > literalBytes then failwith "Literal range exhausted"
     let m = compileLowered opts { Program = low; Table = table; Literals = literals; Statics = TL.lastStaticsLayout (); Roots = TL.lastHeapEntryRoots () }
-    File.WriteAllBytes(artifact folder id, writeModule m)
-    printfn "%s: text=%d functions=%d literals=%d safepoints=%d" modules.[id] m.Text.Length count literals.Length (m.GcTable |> Array.sumBy (fun g -> g.Safepoints.Length))
+    File.WriteAllBytes(output, writeModule m)
+    printfn "%s: text=%d functions=%d literals=%d safepoints=%d" (Path.GetFileName output) m.Text.Length count literals.Length (m.GcTable |> Array.sumBy (fun g -> g.Safepoints.Length))
+
+let emit folder stdlib id =
+    let build = compile (artifact folder id) id
+    match modules.[id] with
+    | "App" -> build [ "App.fs" ] [ 0L ]
+    | "Library" -> build [ stdlib; "Library.fs" ] [ 1L ]
+    | "First" -> build [ "Policy.fs" ] [ 3L; 0L ]
+    | "Second" -> build [ "Policy.fs" ] [ 4L; 1L ]
+    | name -> failwithf "Unknown module %s" name
+
+let emitScene output =
+    compile output 0 [ "../../../rbt-renderer/PixelRaster.fs"; "../../../rbt-wisp/Checkbox.fs"
+                       "../../user/boxes/Widget.fs"; "Scene.fs" ] [ 0L ]

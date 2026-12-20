@@ -30,7 +30,7 @@ MODE = {
     ),
 }
 BAD = re.compile(
-    rb"\[(?:RENDER-PROBE|VIRGL|NEST|APPS)\].*\bFAIL\b|KERNEL PANIC|\[PANIC\]|"
+    rb"\[(?:RENDER-PROBE|VIRGL|NEST|APPS|HOME)\].*\bFAIL\b|KERNEL PANIC|\[PANIC\]|"
     rb"\*\*\* system halted|#(?:GP|PF|UD|DF|TS|NP|SS|MC)[^+]*vector="
 )
 # Screen-space centers in the parent at (100,100), child at (112,128).
@@ -86,6 +86,18 @@ class SerialProof:
         elif mode == "wisp":
             self.required = (b"[WISP] configured",)
             self.opposite = (b"[FOREIGN] fault",)
+        elif mode == "direct-editor":
+            self.required = (b"[APPS] ready 2 480 320",)
+            self.opposite = (b"[HOME] ready",)
+        elif mode.startswith("home"):
+            self.required = (b"[HOME] ready 1024 768",)
+            self.opposite = (b"[FOREIGN] fault", b"[APPS] save failed")
+            if mode == "home-life-restore":
+                self.opposite += (b"[HOME] binding 4 1",)
+            if mode in ("home-restore", "home-revoke", "home-denied", "home-life-restore"):
+                self.required += (b"[HOME] restored catalog",)
+            if mode in ("home-revoke", "home-denied"):
+                self.opposite += (b"[APPS] saved 2", b"[APPS] restored 2")
         elif mode == "apps" or mode.startswith("apps-"):
             self.required = tuple(f"[APPS] ready {i} 480 320".encode() for i in range(4))
             self.opposite = (b"[APPS] save failed",)
@@ -250,6 +262,100 @@ def exercise_nested_window(qmp, vm, proof, work, deadline):
     print("RENDER-PROBE: nested checkbox, alpha blend and restore PASS", flush=True)
 
 
+def lights(im, enabled, x=669, y=560):
+    # The center and its upper neighbor toggle; the diagonal stays lit.
+    lit = (255, 209, 102)
+    color = lit if enabled else (37, 52, 74)
+    return (im.getpixel((x, y)) == color and im.getpixel((x, y - 50)) == color
+            and im.getpixel((x - 50, y - 50)) == lit)
+
+
+def exercise_home(witness, drag, go, key, logged):
+    def panel(im, x=0, y=0):
+        return (im.getpixel((x + 240, y + 10)) == (192, 192, 192)
+                and im.getpixel((x + 240, y + 34)) == (38, 75, 135)
+                and im.getpixel((x + 240, y + 35)) == (104, 160, 230))
+
+    def menu(im, x=0, y=0):
+        return (im.getpixel((x + 240, y + 52)) == (255, 255, 255)
+                and im.getpixel((x + 240, y + 90)) == (55, 107, 185))
+
+    def apps(name, x=0, y=0):
+        drag(x + 32, y + 18)
+        return witness(name, lambda im: menu(im, x, y))
+
+    desktop = witness("desktop", panel)
+    menu_box = (16, 44, 248, 188)
+    background = desktop.crop(menu_box)
+    first_row = (20, 80, 176, 100)
+    unfiltered = apps("apps").crop(first_row)
+    key("w")
+    witness("search-wasm", lambda im: menu(im) and im.crop(first_row) != unfiltered)
+    key("x")
+    witness("search-empty", lambda im: im.getpixel((240, 52)) == (255, 255, 255)
+            and im.getpixel((240, 90)) == (192, 192, 192))
+    key("esc")
+    witness("escape", lambda im: im.crop(menu_box) == background)
+    apps("reopened")
+    drag(320, 60)
+    witness("outside", lambda im: im.crop(menu_box) == background)
+
+    caret = (122, 172, 250)
+    text = (80, 128, 192, 144)
+    editor = (32, 96, 512, 416)
+    apps("editor-menu")
+    drag(96, 90)
+    go(540, 60)
+    initial = witness("editor", lambda im: im.getpixel((80, 128)) == caret)
+    logged(b"[HOME] launch F# editor")
+    original = initial.crop(text)
+    # Exclude both caret positions so a cursor move alone cannot pass.
+    suffix = (90, 128, 136, 144)
+    before = initial.crop(suffix)
+    key("shift", "a")
+    edited = witness("insert", lambda im: im.getpixel((88, 128)) == caret and im.crop(suffix) != before)
+    inserted = edited.crop(text)
+
+    apps("home-menu")
+    drag(96, 90 + 3 * 28)
+    witness("nested", lambda im: panel(im, 256, 192) and im.crop(text) == inserted)
+    logged(b"[HOME] launch Home", b"[HOME] ready 720 512")
+    apps("nested-menu", 256, 192)
+    drag(256 + 96, 192 + 90 + 28)
+    # Same 480x320 board as the native-app probe, translated twice.
+    cx, cy = 256 + 48 + 145, 192 + 112 + 160
+    witness("nested-lights", lambda im: lights(im, False, cx, cy))
+    logged(b"[HOME] launch Wasm Lights")
+    drag(cx, cy)
+    go(cx + 190, cy)
+    witness("nested-toggle", lambda im: lights(im, True, cx, cy) and im.crop(text) == inserted)
+
+    # Close the enclosing decoration, not Lights. Check the exposed editor
+    # and desktop, then undo the original edit using the surviving history.
+    drag(256 + 720 - 10, 192 - 11)
+    go(988, 160)
+    nested = (256, 192, 976, 704)
+    underneath = edited.crop(nested)
+    witness("nested-closed", lambda im: im.crop(nested) == underneath and im.crop(text) == inserted)
+    logged(b"[HOME] subtree retired")
+    drag(88, 132)
+    go(240, 60)
+    key("ctrl", "z")
+    witness("outer-undo", lambda im: im.crop(text) == original)
+    drag(32 + 480 - 10, 96 - 11)
+    go(540, 60)
+    empty = desktop.crop(editor)
+    witness("editor-closed", lambda im: im.crop(editor) == empty)
+    apps("relaunch-menu")
+    drag(96, 90)
+    go(540, 60)
+    witness("relaunched", lambda im: im.crop(text) == original)
+    logged(b"[HOME] launch F# editor", count=2)
+    key("shift", "a")
+    witness("relaunch-insert", lambda im: im.crop(text) == inserted)
+    print("HOME: search, dismissal, nested Lights, parent undo and editor relaunch PASS", flush=True)
+
+
 def exercise_apps(qmp, vm, proof, work, deadline, mode):
     def witness(name, check):
         end = min(deadline, time.monotonic() + 4)
@@ -260,7 +366,7 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
             with Image.open(shot) as im:
                 if im.size == SIZE and check(im):
                     im.save(work / f"{name}.png")
-                    return im.copy()
+                    return im
             if time.monotonic() > end:
                 raise RuntimeError(f"wrong desktop pixels: {name}")
             time.sleep(.08)
@@ -300,15 +406,74 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
         return (im.getpixel((200, 99)) == ((92, 154, 232) if enabled else (82, 97, 116))
                 and im.getpixel((128, 164)) == ((248, 250, 253) if enabled else (44, 46, 52)))
 
-    def logged(*markers):
+    def logged(*markers, count=1):
         while True:
             check_guest(vm, proof)
             log = (work / "serial.log").read_bytes()
-            if all(marker in log for marker in markers):
+            if all(log.count(marker) >= count for marker in markers):
                 return
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"missing {markers}")
+                raise RuntimeError(f"expected {count} occurrence(s) of {markers}")
             time.sleep(.05)
+
+    if mode == "direct-editor":
+        caret = (122, 172, 250)
+        witness("direct", lambda im: im.getpixel((52, 54)) == caret)
+        key("a")
+        witness("direct-insert", lambda im: im.getpixel((60, 54)) == caret)
+        return
+
+    if mode.startswith("home-life-"):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from home_lifetime import exercise
+        exercise(witness, drag, go, key, logged, mode)
+        return
+
+    if mode.startswith("home-"):
+        def choose(row):
+            drag(32, 18)
+            witness(f"menu-{row}", lambda im: im.getpixel((240, 90)) == (55, 107, 185))
+            drag(96, 90 + row * 28)
+            go(600, 72)
+
+        caret = (122, 172, 250)
+        if mode == "home-save":
+            choose(4)
+            logged(b"[HOME] binding 4 1")
+            choose(7)
+            logged(b"[HOME] binding 2 0")
+        choose(0)
+        logged(b"[APPS] ready 2")
+        if mode == "home-restore":
+            logged(b"[APPS] restored 2")
+        else:
+            if mode != "home-save":
+                logged(b"[APPS] document denied 2")
+            witness("fresh-editor", lambda im: im.getpixel((80, 128)) == caret)
+            key("shift", "a")
+            if mode == "home-save":
+                logged(b"[APPS] saved 2")
+        # A document restores content, not the prior instance's caret.
+        text = (90, 128, 136, 144)
+        if mode == "home-restore":
+            saved, = work.parent.glob("home-save.*/outer-edit.png")
+            with Image.open(saved) as reference:
+                expected = reference.crop(text)
+            outer = witness("outer-edit", lambda im: im.crop(text) == expected)
+        else:
+            outer = witness("outer-edit", lambda im: im.getpixel((88, 128)) == caret)
+        choose(4)
+        logged(b"[HOME] launch F# editor (private)")
+        fresh = witness("private-clone", lambda im: im.getpixel((240, 208)) == caret)
+        assert outer.crop((90, 128, 136, 144)) != fresh.crop((250, 208, 296, 224))
+        key("b")
+        witness("clone-edit", lambda im: im.getpixel((248, 208)) == caret
+                and im.crop((80, 128, 192, 144)) == outer.crop((80, 128, 192, 144)))
+        return
+
+    if mode == "home":
+        exercise_home(witness, drag, go, key, logged)
+        return
 
     if mode.startswith("pair-"):
         restored = mode == "pair-restore"
@@ -365,6 +530,13 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
             drag(600, 130)
         key("spc")
         witness("browser-moved", lambda im: tiles(im, bg, orange) and (not combined or frame(im, False)))
+        key("s")
+        witness("browser-shaded", lambda im: im.getpixel((offset + 256, 196)) == (10, 17, 28)
+                and im.getpixel((offset + 316, 196)) == (127, 72, 36)
+                and im.getpixel((offset + 336, 196)) == orange)
+        key("s")
+        witness("browser-unshaded", lambda im: tiles(im, bg, orange)
+                and im.getpixel((offset + 316, 196)) == orange)
         if combined:
             drag(230, 130)
             key("spc")
@@ -456,6 +628,10 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
     witness("undo", lambda im: im.getpixel((170, 162)) == sky)
     key("y")
     witness("redo", lambda im: im.getpixel((170, 162)) == red)
+    key("m")
+    witness("mono", lambda im: set(im.crop((140, 150, 185, 175)).getdata()) == {(0, 0, 0), (255, 255, 255)})
+    key("z")
+    witness("mono-undo", lambda im: im.getpixel((170, 162)) == red)
     drag(594, 58)
     page = (684, 90, 844, 345)
     witness("chapter", lambda im: im.crop(page).tobytes() != first.crop(page).tobytes())
@@ -469,22 +645,18 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
     witness("insert", lambda im: im.getpixel((76, 432)) == caret)
     key("ctrl", "z")
     witness("restored", lambda im: im.getpixel((68, 432)) == caret and im.getpixel((170, 162)) == red)
-    dark, lit = (37, 52, 74), (255, 209, 102)
-    def lights(im, color):
-        return (im.getpixel((669, 560)) == color and im.getpixel((669, 510)) == color
-                and im.getpixel((619, 510)) == lit)
-    witness("lights", lambda im: lights(im, dark))
+    witness("lights", lambda im: lights(im, False))
     drag(669, 560)
     go(840, 590)
-    witness("lights-click", lambda im: lights(im, lit))
+    witness("lights-click", lambda im: lights(im, True))
     key("z")
-    witness("lights-undo", lambda im: lights(im, dark))
+    witness("lights-undo", lambda im: lights(im, False))
     key("spc")
-    witness("lights-replay", lambda im: lights(im, lit))
+    witness("lights-replay", lambda im: lights(im, True))
     key("r")
-    witness("lights-reset", lambda im: lights(im, dark))
+    witness("lights-reset", lambda im: lights(im, False))
     key("spc")
-    witness("lights-key", lambda im: lights(im, lit))
+    witness("lights-key", lambda im: lights(im, True))
     print("APPS: image drag/undo/redo, PDF page/fit width, F# insert/undo, Wasm click/reset/space PASS", flush=True)
 
 
@@ -498,7 +670,7 @@ def probe(qmp, vm, proof, work, mode, capture, deadline):
             raise RuntimeError(f"missing serial proofs: {missing}")
         time.sleep(0.1)
 
-    if mode in ("apps", "wisp", "browser", "combined") or mode.startswith(("pair-", "apps-", "web-")):
+    if mode in ("apps", "wisp", "browser", "combined", "direct-editor") or mode.startswith(("pair-", "apps-", "web-", "home")):
         exercise_apps(qmp, vm, proof, work, deadline, mode)
         qmp.command("quit")
         if vm.wait(timeout=5) != 0:

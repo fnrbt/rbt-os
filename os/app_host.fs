@@ -38,7 +38,7 @@ let private run (port, index, pages, environment) =
         else WasmApp.create ()
     let store =
         match environment with
-        | Some worker when sid >= 0 -> AppState.attach app index (CapRpc.remote worker)
+        | Some env when sid >= 0 -> AppState.attach app index env
         | _ -> CapRpc.Empty
     let events = gpuClientEvents client
     let mutable running = sid >= 0
@@ -106,7 +106,7 @@ let private run (port, index, pages, environment) =
     if sid >= 0 && gpuClientAvailable client then gpuDestroyWindow client sid |> ignore
     gpuClose client
     AppState.close store
-    match environment with Some worker -> CapRpc.stop worker |> ignore | None -> ()
+    Option.iter (fun env -> CapRpc.release env |> ignore) environment
     if spare <> 0 then bufRelease spare
     if shown <> 0 then bufRelease shown
     putS (if failed then "[APPS] FAIL " else "[APPS] closed "); putd index; nl ()
@@ -124,21 +124,27 @@ let readPages file =
     fwcfgSel (int (file &&& 65535L))
     PdfPages.pages (fun length -> Array.init length (fun _ -> byte (fwcfgByte ())))
 
+let launch port index pages environment =
+    let id =
+        spawnWithEndpointWiring "native-app" 0 (heapSize 8388608L<bytes>) 131072L<bytes>
+            (fun owner ->
+                let moved = gpuBindPort port owner
+                if not (gpuPortAvailable moved) then None
+                else
+                    match environment with
+                    | None -> Some (moved, index, pages, None)
+                    | Some env ->
+                        match CapRpc.bindRoot env owner with
+                        | Some bound -> Some (moved, index, pages, Some bound)
+                        | None -> None) run
+    if int64 id = 0L then
+        gpuClosePort port
+        Option.iter (fun env -> CapRpc.release env |> ignore) environment
+        putS "[APPS] FAIL wiring\n"
+    id
+
 let start (clients: GpuPort[]) (pages: PdfPages.Page[]) (environments: CapRpc.Worker[]) =
     if environments.Length <> 0 && environments.Length <> clients.Length then failwith "app environments"
     for i = 0 to clients.Length - 1 do
-        let port = clients.[i]
-        let document = if i = 1 then pages else [||]
-        let id = spawnWithEndpointWiring "native-app" 0 (heapSize 8388608L<bytes>) 131072L<bytes>
-                     (fun owner ->
-                         let moved = gpuBindPort port owner
-                         if not (gpuPortAvailable moved) then None
-                         else
-                             let env =
-                                 if environments.Length = 0 then None
-                                 else Some (CapRpc.wireClient environments.[i] owner false)
-                             Some (moved, i, document, env)) run
-        if int64 id = 0L then
-            gpuClosePort port
-            if environments.Length <> 0 then CapRpc.stop environments.[i] |> ignore
-            putS "[APPS] FAIL wiring\n"
+        let env = if environments.Length = 0 then None else Some (CapRpc.remote environments.[i])
+        launch clients.[i] i (if i = 1 then pages else [||]) env |> ignore

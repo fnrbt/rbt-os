@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare real NT test media, or verify a stopped run: engine_nt_disks.py verify WORKDIR."""
+"""Check stopped NT runs with verify WORKDIR or verify-recovery WORKDIR after a power cut."""
 from bisect import bisect_right
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import runpy
 import struct
 import subprocess
 import sys
@@ -192,14 +191,14 @@ def verify_probe(cells, root, identity, generation):
         raise ValueError(f'missing SYSTEM probe value(s): {", ".join(expected)}')
 
 
-def verify_hive(image, identity, generation, name):
+def verify_hive(image, identity, generation, name, *, pending=False):
     signature, seq1, seq2 = struct.unpack_from('<4sII', image)
     major, minor, typ, fmt, root, length, cluster = struct.unpack_from('<7I', image, 20)
     checksum = 0
     for word in struct.unpack_from('<127I', image):
         checksum ^= word
     checksum = {0: 1, 0xffffffff: 0xfffffffe}.get(checksum, checksum)
-    if (signature != b'regf' or seq1 != seq2 or seq1 < 2 or not 3 <= minor <= 5
+    if (signature != b'regf' or seq1 != seq2 + int(pending) or seq1 < 2 or not 3 <= minor <= 5
             or (major, typ, fmt, cluster) != (1, 0, 1, 1) or length != len(image) - HBLOCK
             or checksum != struct.unpack_from('<I', image, 0x1fc)[0]):
         raise ValueError('invalid Cmlib regf header')
@@ -226,6 +225,31 @@ def verify_hive(image, identity, generation, name):
         raise ValueError('invalid Cmlib hive root cell')
     if name == 'SYSTEM':
         verify_probe(cells, root, identity, generation)
+
+
+def active_hives():
+    with open(IMAGE, 'rb') as disk:
+        return [os.pread(disk.fileno(), HIVE_BYTES, (start + HIVE_OFFSET) * SECTOR)
+                for _, start, _, _ in VOLUMES]
+
+
+def check_pending(i, generation, before, after):
+    # No bytes except the inactive SYSTEM image may change. Validate the
+    # actual dirty header and BootCount, not just a pause on any NVMe flush.
+    _, start, _, mode = VOLUMES[i]
+    bank = (generation - 1) % 2 * BANK_SECTORS
+    first = (bank + SLOTS[0][1]) * SECTOR
+    size = HBLOCK + struct.unpack_from('<I', after[i], first + 40)[0]
+    if size > SLOT_SECTORS * SECTOR:
+        raise ValueError('oversized pending SYSTEM hive')
+    end = first + size
+    old, new = memoryview(before[i]), memoryview(after[i])
+    if (after[1-i] != before[1-i] or old[:first] != new[:first] or old[end:] != new[end:]
+            or old[first:end] == new[first:end]):
+        raise ValueError(f'desktop {mode}: missing or unconfined pending checkpoint')
+    verify_hive(new[first:end], mode, generation, 'SYSTEM', pending=True)
+    lba = start + HIVE_OFFSET + first // SECTOR
+    return range(lba, lba + size // SECTOR)
 
 
 def checkpoints(grant, start, mode):
@@ -265,15 +289,18 @@ def checkpoints(grant, start, mode):
     return banks
 
 
-def prepare(work):
+def prepare(work, *, recovery=False):
     image = work / IMAGE
     if image.exists():
         check_media(image)
     else:
         create(image)
     immutable, grants = snapshot(image)
-    for (_, start, _, mode), grant in zip(VOLUMES, grants):
-        checkpoints(grant, start + HIVE_OFFSET, mode)
+    if recovery:
+        verify_interrupt(work, immutable, grants)
+    else:
+        for (_, start, _, mode), grant in zip(VOLUMES, grants):
+            checkpoints(grant, start + HIVE_OFFSET, mode)
     (work / BASELINE).write_text(immutable + '\n', encoding='ascii')
     with (work / BASELINE_HIVES).open('wb') as baseline:
         for grant in grants:
@@ -295,7 +322,7 @@ def verify_unchanged(old, new, start, banks):
         raise ValueError(f'hive padding changed after LBA {start + pos // SECTOR - 1}')
 
 
-def verify_volume_trace(proof, prior, saved, reads, writes, flush_windows, end):
+def verify_volume_trace(proof, prior, saved, reads, writes, flush_windows, end, pending):
     last_write = 0
 
     def next_read(sector, before):
@@ -336,6 +363,13 @@ def verify_volume_trace(proof, prior, saved, reads, writes, flush_windows, end):
         write(proof)
         flush_windows.append((last_write, next_read(proof, next_write_line())))
 
+        if checkpoint is None:
+            # The interrupted boot got as far as the first SYSTEM flush on
+            # the left. The right only performed its normal disk proof.
+            for sector in pending:
+                write(sector)
+            break
+
         for image in checkpoint.images:
             # HvWriteHive writes the incomplete header, all stable bins, then
             # the completed header. Its two flushes enclose the second header.
@@ -348,12 +382,13 @@ def verify_volume_trace(proof, prior, saved, reads, writes, flush_windows, end):
             flush_windows.append((last_write, next_write_line()))
         write(checkpoint.manifest)
 
-    flush_windows.append((last_write, end))
+    if saved[-1] is not None or pending:
+        flush_windows.append((last_write, end))
     if writes:
         raise ValueError(f'unexpected extra NVMe write at trace line {writes[0][0]}')
 
 
-def verify_trace(path, runs):
+def verify_trace(path, runs, pending=()):
     # The controller trace, not guest output, witnesses proof and hive I/O.
     request = re.compile(r"pci_nvme_(read|write) cid \d+ (?:opname '([^']+)' )?"
                          r'nsid (\d+) nlb (\d+) count (\d+) lba 0x([0-9a-fA-F]+)$')
@@ -394,7 +429,8 @@ def verify_trace(path, runs):
     flush_windows = []
     for _, start, _, mode in VOLUMES:
         prior, saved = runs[mode]
-        verify_volume_trace(start + FAT_SECTORS, prior, saved, reads, writes[mode], flush_windows, line + 1)
+        verify_volume_trace(start + FAT_SECTORS, prior, saved, reads, writes[mode],
+                            flush_windows, line + 1, pending if mode == 10 else ())
     # Flushes are namespace-wide. Match distinct events to each required fence,
     # even when the two desktops' command streams interleave.
     for start, end in sorted(flush_windows, key=lambda window: window[1]):
@@ -417,8 +453,10 @@ def verify_logs(serial, runs):
             f'RBT hive saved generation={saved[0].generation} identity={mode}'.encode(),
             f'RBT hive loaded generation={saved[0].generation} identity={mode}'.encode(),
             proof,
-            f'RBT hive saved generation={saved[1].generation} identity={mode}'.encode(),
         ]
+        if saved[1] is not None:
+            expected[str(mode).encode()].append(
+                f'RBT hive saved generation={saved[1].generation} identity={mode}'.encode())
     for mode, message in re.findall(
             rb'(?m)^\[COMP-LOG\] (\d+): (RBT (?:hive\b|disk proof PASS\b)[^\r\n]*)\r?$', serial):
         disk = re.fullmatch(rb'(RBT disk proof PASS id=)([0-9a-fA-F]{8})( marker=[AB])', message)
@@ -430,7 +468,31 @@ def verify_logs(serial, runs):
         raise ValueError(f'unexpected NT disk/hive proof reports: {dict(reports)}; expected {expected}')
 
 
-def verify(work):
+def verify_interrupt(work, immutable, grants):
+    # This path is only for a fresh pair whose first checkpoint survived a
+    # power cut during the left's second one. Never admit torn normal media.
+    cut = work / 'interrupt'
+    if immutable != (cut / BASELINE).read_text(encoding='ascii').strip():
+        raise ValueError('media outside hive grants changed during interruption')
+    if (cut / BASELINE_HIVES).read_bytes() != bytes(len(VOLUMES) * HIVE_BYTES):
+        raise ValueError('interruption requires fresh media')
+    half = BANK_SECTORS * SECTOR
+    committed = [bytes(grant[:half]) + bytes(half) for grant in grants]
+    pending = check_pending(0, 2, committed, grants)
+    runs = {}
+    for (_, start, _, mode), grant in zip(VOLUMES, committed):
+        start += HIVE_OFFSET
+        banks = checkpoints(grant, start, mode)
+        if list(banks) != [1]:
+            raise ValueError(f'desktop {mode}: lost generation one during interruption')
+        verify_unchanged(bytes(HIVE_BYTES), grant, start, banks)
+        runs[mode] = None, [banks[1], None]
+    verify_trace(cut / TRACE, runs, pending)
+    verify_logs((cut / 'serial.log').read_bytes(), runs)
+    return committed
+
+
+def verify(work, *, recovery=False):
     image = work / IMAGE
     check_media(image)
     immutable, grants = snapshot(image)
@@ -439,11 +501,13 @@ def verify(work):
     baseline = memoryview((work / BASELINE_HIVES).read_bytes())
     if len(baseline) != len(VOLUMES) * HIVE_BYTES:
         raise ValueError('incorrect hive baseline size')
+    old_grants = [baseline[i * HIVE_BYTES:(i + 1) * HIVE_BYTES] for i in range(len(VOLUMES))]
+    prior_grants = verify_interrupt(work, immutable, old_grants) if recovery else old_grants
     runs = {}
     for i, ((_, start, _, mode), new) in enumerate(zip(VOLUMES, grants)):
         start += HIVE_OFFSET
-        old = baseline[i * HIVE_BYTES:(i + 1) * HIVE_BYTES]
-        before = checkpoints(old, start, mode)
+        old = old_grants[i]
+        before = checkpoints(prior_grants[i], start, mode)
         prior = before[max(before)] if before else None
         generation = prior.generation if prior else 0
         after = checkpoints(new, start, mode)
@@ -455,6 +519,9 @@ def verify(work):
 
     verify_trace(work / TRACE, runs)
     verify_logs((work / 'serial.log').read_bytes(), runs)
+    if recovery:
+        print('PASS: interrupted left SYSTEM generation 2 remained unpublished; '
+              'both desktops cold-loaded their own committed generation 1')
     spans = ', '.join(f'{mode}: {prior.generation if prior else 0}->{saved[-1].generation}'
                       for mode, (prior, saved) in runs.items())
     print(f'PASS: both desktops proved their own NT disk and saved two Cmlib checkpoints ({spans}); '
@@ -464,7 +531,7 @@ def verify(work):
 
 def main():
     if len(sys.argv) < 3:
-        sys.exit(f'usage: {sys.argv[0]} prepare|verify WORKDIR | run WORKDIR SECONDS QEMU [ARGS...]')
+        sys.exit(f'usage: {sys.argv[0]} prepare|verify|verify-recovery WORKDIR | run WORKDIR SECONDS QEMU [ARGS...]')
     action, directory, *args = sys.argv[1:]
     work = Path(directory).resolve()
     if action in ('prepare', 'run'):
@@ -473,16 +540,37 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == 'prepare' and not args:
             prepare(work)
-        elif action == 'verify' and not args:
-            verify(work)
+        elif action in ('verify', 'verify-recovery') and not args:
+            verify(work, recovery=action == 'verify-recovery')
         elif action == 'run' and len(args) >= 2:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from engine_windows import run_windows
+            recovery = os.getenv('NT_RECOVERY') == '1'
+            if recovery and (work / IMAGE).exists():
+                raise ValueError('NT_RECOVERY needs a fresh work directory')
             prepare(work)
-            oracle = str(Path(__file__).with_name('engine_windows.py'))
-            sys.argv = [oracle, str(work), *args]
-            runpy.run_path(oracle, run_name='__main__')
-            verify(work)
+            if recovery:
+                cut = work / 'interrupt'
+                cut.mkdir()
+                sys.argv = [sys.argv[0], str(cut), *args]
+                for name in (BASELINE, BASELINE_HIVES, 'nt-disks.events'):
+                    (work / name).rename(cut / name)
+                # Same disk, firmware and ESP on both boots. Keep the first
+                # boot's trace separate and no alias to the recovered media.
+                shared = (IMAGE, 'esp', 'vars.fd')
+                for name in shared:
+                    (cut / name).symlink_to(work / name)
+                try:
+                    run_windows('interrupt')
+                finally:
+                    for name in shared:
+                        (cut / name).unlink()
+                prepare(work, recovery=True)
+            sys.argv = [sys.argv[0], str(work), *args]
+            run_windows('recover' if recovery else None)
+            verify(work, recovery=recovery)
         else:
-            raise ValueError('expected prepare|verify WORKDIR or run WORKDIR SECONDS QEMU [ARGS...]')
+            raise ValueError('expected prepare|verify|verify-recovery WORKDIR or run WORKDIR SECONDS QEMU [ARGS...]')
 
 
 if __name__ == '__main__':

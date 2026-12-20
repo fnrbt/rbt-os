@@ -4,13 +4,16 @@
   main { width: 320px; height: 200px; background: #142338 }
   #tile { position: absolute; top: 60px; left: 40px; width: 80px; height: 80px; background: #39d5b0 }
   #tile.right { left: 200px; background: #ff9048 }
+  #shade.on { position: absolute; top: 80px; left: 80px; width: 160px; height: 40px; background: rgba(0, 0, 0, .5) }
 </style>
-<main><div id="tile"></div></main>
+<main><div id="tile"></div><div id="shade"></div></main>
 <script>
   document.addEventListener('keydown', event => {
     if (event.key === ' ' || event.key === 'R') {
       event.preventDefault();
       document.getElementById('tile').classList.toggle('right');
+    } else if (event.key === 's') {
+      document.getElementById('shade').classList.toggle('on');
     }
   });
 </script>

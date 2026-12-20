@@ -1,0 +1,44 @@
+# Same x64 VM and package on Linux and rbt-os. This is a trusted port for
+# this VM, not the rbt-os machine RPC bridge or a general native-code grant.
+fun configure(cpu) {
+  var {ax, cx, di, si, dx, sp} = cpu
+  extend cpu {
+    version() = 0x5242000b
+    bias() = 0x8000000000
+    ports(a, image, bad) {
+      var x = this.encoder()(a), call = image.label()(), write = image.label()()
+      # Image.linkScene places the native closure record in the header page
+      # below the VM. Only the F# entry stub follows its moving root slot.
+      var record = image.data - 0x100000
+      fun arg() {
+        x.load(si, sp, 8); a.raw("48d1fe"); a.when("atLeast", bad)
+      }
+      a.entry(call)
+      arg()
+      # SysV stack alignment; save both the VM stack and the scalar input.
+      x.mov(cx, sp); a.raw("4883e4f0"); x.push(cx); x.push(si)
+      var ready = a.block()
+      x.loadGlobal(ax, record + 32); x.test(ax); a.when("nonzero", ready)
+      x.loadGlobal(di, record); x.callGlobal(record + 16)
+      x.loadGlobal(di, record); x.clear(ax); x.store(di, 168, ax) # reset EntryRBP after <main>
+      x.constant(ax, 1); x.storeGlobal(record + 32, ax)
+      a.at(ready)
+      x.constant(di, record); x.load(si, sp, 0); x.clear(dx)
+      x.callGlobal(record + 24)
+      x.load(sp, sp, 8)
+      x.loadGlobal(cx, record); x.load(cx, cx, -168); x.test(cx) # EntryThrew
+      a.when("nonzero", bad)
+      x.lea(ax, ax, ax, 1); a.ret()
+      a.entry(write)
+      arg(); a.raw("4881fe00010000"); a.when("atLeast", bad)
+      x.push(si); x.mov(si, sp); x.constant(di, 1); x.constant(dx, 1)
+      x.constant(ax, 1); x.syscall(); x.add(sp, 8)
+      a.raw("4883f801"); a.when("nonzero", bad); x.constant(ax, 10); a.ret()
+      [["machine", [["call", call, 1], ["writeByte", write, 1]]]]
+    }
+  }
+}
+object {
+  configure(cpu) = configure(cpu)
+  executable(image, bytes, signUnit, cpu, layout) = image.elf
+}

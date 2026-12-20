@@ -1,0 +1,43 @@
+require machine
+
+fun check(ok, reason) { if !ok { throw reason } }
+fun create(scale, progress) = machine((1 << 48) | (scale << 16) | progress)
+fun read(handle, index) = machine((2 << 48) | (handle << 16) | index)
+fun release(handle) = machine((3 << 48) | (handle << 16))
+fun live() = machine(6 << 48)
+fun print(row) { for c in (row + "\n").utf8() { machine.writeByte(c) } }
+
+# No address, object or callback crosses a heap boundary. Force evacuation
+# with two live surfaces, then keep reading one while the other slot churns.
+var baseline = live(), first = create(1, 0), second = create(3, 256)
+check(first > 0 && second != first && second > 0, "distinct drawings")
+check(live() > baseline, "missing retained pixels")
+check(read(first, 0) == 0x192333 && read(first, 17) == 0x2c2e34, "resting checkbox")
+check(read(second, 24) == 0x5c9ae8 && read(second, 25 * 48 + 10) == 0xf8fafd, "marked checkbox")
+check(read(first, 256) == -1 && read(0, 1) == -1, "drawing bounds")
+check(release(first) == 1 && release(first) == -1, "double release")
+var i = 0
+while i < 64 {
+  var frame = create(2, i * 4)
+  check(frame > second && live() > baseline, "retained frame")
+  check(read(first, 0) == -1 && release(first) == -1, "stale ticket after reuse")
+  check(read(frame, 0) == 0x192333 && read(second, 24) == 0x5c9ae8, "drawings moved")
+  check(release(frame) == 1, "release frame")
+  first = frame
+  i = i + 1
+}
+check(release(second) == 1 && live() == baseline, "raster leak")
+check(create(0, 0) == -1 && create(3, 257) == -1, "invalid paint")
+var held = []
+while held.size() < 8 {
+  var ticket = create(3, 128)
+  check(ticket > 0, "capacity")
+  held.push(ticket)
+}
+check(create(1, 0) == -1 && live() > baseline, "bounded drawings")
+for ticket in held { check(release(ticket) == 1, "drain") }
+check(live() == baseline, "residual drawings")
+# Leave a live owner at client exit. A fresh VM must start at baseline.
+check(create(2, 256) > 0 && live() > baseline, "client exit")
+print("[SCENE] Dinah managed RBO: moving drawings, stale rejection, release PASS")
+0

@@ -9,7 +9,7 @@ module VmWire = Browser.VmWire
 Console.SetOut(Console.Error)
 // The snapshot key covers all DLLs in the browser's application directory.
 AppContext.SetData("APP_CONTEXT_BASE_DIRECTORY", Path.GetDirectoryName(Environment.GetEnvironmentVariable "JS_SNAPSHOT_LOAD"))
-App.EngineVm.Document.InitializeWorker()
+let reportImports = Imports.initializeWorker ()
 let html = File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "tile.html"))
 let width, height = 320., 200.
 let profile =
@@ -48,6 +48,7 @@ match App.EngineVm.tryOpenDocumentWithViewport("https://tile.invalid/", html, wi
             VmWire.writeDrawOps writer (fun _ -> failwith "Unexpected image in tile") frame.Ops
             VmWire.flushWriter writer
         sendFrame ()
+        reportImports ()
         let mutable key = input.ReadByte()
         while key <> -1 do
             if key >= 32 && key < 127 then

@@ -462,19 +462,7 @@ let private checkY = int gfxProbeHeight - Wisp.Checkbox.size - 2
 // This backend paints only into the client's unshared XRGB grant. It has no
 // framebuffer or input-device endpoint, even when running under another desktop.
 let drawCheckbox origin (stride: int<bytes>) tint =
-    let plot x y color =
-        if Wisp.Checkbox.contains x y then kWr32 origin (y * stride + x * 4<bytes>) color
-    let fill side radius on =
-        let color = if on then 0x5C9AE8 else 0x2C2E34
-        // Test pixel centers in doubled coordinates, without an FPU dependency.
-        for y = 0 to side - 1 do
-            let dy = max 0 (2 * (radius - min y (side - 1 - y)) - 1)
-            for x = 0 to side - 1 do
-                let dx = max 0 (2 * (radius - min x (side - 1 - x)) - 1)
-                if dx * dx + dy * dy <= 4 * radius * radius then plot x y color
-    let stroke x0 y0 x1 y1 width () =
-        Rbt.Renderer.PixelRaster.line x0 y0 x1 y1 (width / 2) (fun x y -> plot x y 0xF8FAFD)
-    Wisp.Checkbox.paint tint fill stroke
+    Widget.paint 1 (if tint then 256 else 0) (fun x y color -> kWr32 origin (y * stride + x * 4<bytes>) color)
 
 let private gfxProbeControls target tint =
     let origin = kAdd target (checkY * gfxProbeStride + checkX * 4<bytes>)
@@ -746,7 +734,7 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         else gpuWirePort true false false (if applications then "Application 2" else "") 448 72 guest1
     let struct (linux, linuxIn) = gpuWirePort true false false "Linux VM" 560 448 mixed
     let struct (console, consoleIn) = gpuWirePort false true false "" 0 0 (presentation <> GpuSurfaceProof)
-    let struct (outer, outerIn) = gpuWirePort true false false "Nested compositor" 0 0 (proof <> RenderProbeOff)
+    let struct (outer, outerIn) = gpuWirePort true false false "Nested compositor" 100 100 (proof <> RenderProbeOff)
     let struct (render, ports) =
         if proof = RenderProbeVirgl then
             let struct (render, renderIn) = gpuWireRenderPort ()

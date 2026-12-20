@@ -8,6 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="../../../rbt-compiler/stdlib/Rbt.Stdlib.fsproj" />
     <Reference Include="$(BrowserBin)/*.dll" />
+    <Compile Include="Imports.fs" />
     <Compile Include="Frames.fs" />
   </ItemGroup>
 </Project>

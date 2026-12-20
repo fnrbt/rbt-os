@@ -23,8 +23,7 @@ extern nativeint private memcpy(nativeint dst, nativeint src, unativeint length)
 let private check result =
     if result <> 0 then raise (ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()))
 
-let private readModules folder =
-    let guests = Array.init modules.Length (fun id -> readModule (File.ReadAllBytes(artifact folder id)))
+let private withRuntime (guests: AotModule[]) =
     let stubs =
         Stubs.compileAot [ "rt_closure_entry", Stubs.closureEntry (Stubs.Symbol FunctionTableSymbol)
                            "rt_gc", Stubs.gcGlue (Stubs.Symbol "rt_gc_collect")
@@ -34,19 +33,21 @@ let private readModules folder =
 
 let private symbol (m: AotModule) name = m.Symbols |> Array.find (fun s -> s.Name = name)
 
-let private layout (objects: AotModule[]) =
+let private layout guestCount (objects: AotModule[]) =
     let mutable size = 0
     let reserve alignment n =
         let offset = (size + alignment - 1) / alignment * alignment
         size <- offset + n
         offset
     let text = objects |> Array.map (fun m -> reserve 16 m.Text.Length)
-    let table = reserve Environment.SystemPageSize (modules.Length * functions * 8)
+    let table = reserve Environment.SystemPageSize (guestCount * functions * 8)
     let rodata = objects |> Array.map (fun m -> reserve 16 m.Rodata.Length)
     text, table, rodata, reserve Environment.SystemPageSize 0
 
-let private load (objects: AotModule[]) (text: int[]) table (rodata: int[]) (baseAddr: nativeint) =
+// The destination may be a staging buffer, not the final ELF load address.
+let private load guestCount (objects: AotModule[]) (text: int[]) table (rodata: int[]) (baseAddr: nativeint) (destination: nativeint) =
     let at (offset: int) = baseAddr + nativeint offset
+    let dst (offset: int) = destination + nativeint offset
     let local i (s: SymbolDef) =
         match s.Section with
         | ".text" -> at (text.[i] + s.Offset)
@@ -56,7 +57,7 @@ let private load (objects: AotModule[]) (text: int[]) table (rodata: int[]) (bas
     // particular, the two policy objects can have identical private labels.
     let exports = Collections.Generic.Dictionary<string, nativeint>()
     exports.Add(FunctionTableSymbol, at table)
-    for i in modules.Length .. objects.Length - 1 do
+    for i in guestCount .. objects.Length - 1 do
         for s in objects.[i].Symbols do
             if s.IsExported then exports.Add(s.Name, local i s)
     for i = 0 to objects.Length - 1 do
@@ -72,16 +73,16 @@ let private load (objects: AotModule[]) (text: int[]) table (rodata: int[]) (bas
         for r in m.Relocations do
             let target = int64 (resolve r.Symbol) + r.Addend
             masm.PatchSite(m.Text, 0, r.Site, int64 start + int64 r.Site.Pos, target)
-        Marshal.Copy(m.Text, 0, start, m.Text.Length)
-        Marshal.Copy(m.Rodata, 0, at rodata.[i], m.Rodata.Length)
+        Marshal.Copy(m.Text, 0, dst text.[i], m.Text.Length)
+        Marshal.Copy(m.Rodata, 0, dst rodata.[i], m.Rodata.Length)
         // Only the compiler's function table is admitted from .data. The
         // absolute slots are immutable, not the per-heap import bindings.
         for r in m.DataRelocations do
             let t = symbol m FunctionTableSymbol
             let slot = r.Offset - t.Offset
-            if r.Section <> ".data" || i >= modules.Length || slot < 0 || slot % 8 <> 0 || slot + 8 > min t.Size (functions * 8) then
+            if r.Section <> ".data" || i >= guestCount || slot < 0 || slot % 8 <> 0 || slot + 8 > min t.Size (functions * 8) then
                 failwithf "Bad function table relocation: %A" r
-            Marshal.WriteInt64(at (table + i * functions * 8 + slot), int64 (resolve r.Symbol) + r.Addend)
+            Marshal.WriteInt64(dst (table + i * functions * 8 + slot), int64 (resolve r.Symbol) + r.Addend)
     exports.["rt_closure_entry"]
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
@@ -93,16 +94,68 @@ type EntryRecord = { Context: int64; RootIndex: int64 }
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type Entry = delegate of byref<EntryRecord> * int64 * int64 -> int64
 
+// Link the trusted library into Dinah's RX mapping. Each exec receives its
+// own zero-filled RW window, not a snapshot of a running host heap.
+let linkScene vmFile rboFile output =
+    let vm = File.ReadAllBytes vmFile
+    let word pos = BitConverter.ToInt64(vm, pos)
+    let rx, rw = 64, 120 // native/image.dinah: ELF64, two LOADs and GNU_STACK
+    let code = word (rx + 16)
+    let data = word (rw + 16)
+    if word 32 <> int64 rx || BitConverter.ToUInt16(vm, 54) <> 56us ||
+       word rx <> 0x500000001L || word (rx + 8) <> 0L || word (rx + 32) <> vm.LongLength ||
+       word (rx + 40) <> vm.LongLength || word rw <> 0x600000001L || word (rw + 32) <> 0L ||
+       code <> 0x8000400000L || data <> 0x8010000000L then failwith "Unexpected Dinah ELF layout"
+    let guest = readModule (File.ReadAllBytes rboFile)
+    let objects = withRuntime [| guest |]
+    let text, table, rodata, length = layout 1 objects
+    let offset = (vm.Length + 4095) &&& ~~~4095
+    let writable = offset + length
+    // scene-platform.dinah uses the first words of the header page for
+    // ClosureRecord, initializer, entry and initialized flag. No VM roots.
+    let reserve = 0x100000L
+    let start = data - reserve
+    let blob = symbol guest HeapLiteralsSymbol
+    let w = Js.Runtime.NativeHostLayout.NativeHeapWindow.layout start 4096L (int64 blob.Size) 262144L
+    if w.End + 8L > data || code + int64 writable > start then failwith "Dinah scene layout"
+    let header = int (w.PermEnd - start)
+    let elf = Array.zeroCreate<byte> (writable + header)
+    Buffer.BlockCopy(vm, 0, elf, 0, vm.Length)
+    let put pos n = Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(elf.AsSpan(pos, 8), n)
+    put (rx + 32) (int64 writable)
+    put (rx + 40) (int64 writable)
+    put (rw + 8) (int64 writable)
+    put (rw + 16) start
+    put (rw + 24) start
+    put (rw + 32) (int64 header)
+    put (rw + 40) (word (rw + 40) + reserve)
+    let pin = GCHandle.Alloc(elf, GCHandleType.Pinned)
+    try
+        let baseAddr = code + int64 offset
+        let dest = pin.AddrOfPinnedObject()
+        let entry = load 1 objects text table rodata (nativeint baseAddr) (dest + nativeint offset)
+        put writable w.Context
+        put (writable + 16) (baseAddr + int64 (text.[0] + (symbol guest EntrySymbol).Offset))
+        put (writable + 24) (int64 entry)
+        // initWindow writes relative to Context; all embedded pointers must
+        // still name guest addresses, including the single strong root.
+        initWindow { w with Context = int64 dest + int64 writable + w.Context - start } w.End w.End 0 w.End 1
+        Buffer.BlockCopy(guest.Rodata, blob.Offset, elf, writable + int (w.PermStart - start), blob.Size)
+    finally
+        pin.Free()
+    use file = new FileStream(output, FileMode.CreateNew)
+    file.Write elf
+
 // The owner keeps a reference during loading. Each live instance retains this
 // same mapping until after its heap and all its callable roots have gone away.
 type Image(folder: string) =
-    let objects = readModules folder
-    let text, table, rodata, length = layout objects
+    let objects = Array.init modules.Length (fun id -> readModule (File.ReadAllBytes(artifact folder id))) |> withRuntime
+    let text, table, rodata, length = layout modules.Length objects
     let address = mmap(0n, unativeint length, 3, 0x22, -1, 0L) // anonymous private RW
     do if address = -1n then check -1
     let entry, initializers =
         try
-            let addr = load objects text table rodata address
+            let addr = load modules.Length objects text table rodata address address
             check (mprotect(address, unativeint table, 5)) // RX
             check (mprotect(address + nativeint table, unativeint (length - table), 1)) // R
             let init = Array.init modules.Length (fun i ->

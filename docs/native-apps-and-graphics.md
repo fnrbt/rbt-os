@@ -30,6 +30,14 @@ For the interactive test, run `scripts/test_render_probe.sh` with `GL=0`, a pinn
 
 `bash tools/managed-rbo/run.sh` separately compiles an app, a library using the same `BitConverter.fs`, and two implementations of its imported policy. The x64 host links them with the collector and entry stubs. The root desktop loads this trusted image once and runs two private moving heaps with different policy bindings. This experiment uses preassigned function and literal ranges, not arbitrary managed `.rbo` files. Code and the function table are shared; permanent heap literals are copied into each heap.
 
+## Home and delegated desktops
+
+With a pinned EFI, run `GL=0 HOME_DESKTOP=1 bash scripts/test_render_probe.sh`. Click **Apps**, type part of a name and press Enter, or click a row. Home can launch the same desktop inside a window. Closing that window closes its display lanes and waits for descendants to exit. `DIRECT_EDITOR=1` instead of `HOME_DESKTOP=1` boots directly into the editor. Both use the same native application launcher.
+
+The panel model and painter come from `rbt-composit`. The native compositor still uses the OS surface protocol, not Wayland. Home is compiled into the image and runs in a separate heap; this is not a dynamically loaded shell or a hardware isolation boundary for arbitrary F# code.
+
+Each Home can inspect and switch its own editor, Lights and image bindings for **future** launches. A scratch binding omits the store. A document binding requests access; the provider can still deny it. Cloning the editor creates a fresh scratch installation, not a copy of the grant or open document. The clone entry persists on a disk-backed Home; its edits do not. This bounded experiment allows one live instance per entry and two further desktop levels. Each level has its own catalog and private stores. Only the initial catalog can receive the provisioned document.
+
 ## Filesystem-free desktop on a persistent disk
 
 Provision a **new** image with `bash scripts/build_root_env.sh "$PWD/root.img"`. Keep it private: the root module provider trusts the native code on it. With a pinned EFI, set `GL=0`, `ROOT_DISK=$PWD/root.img` and a common `WORKDIR` for the screenshots. Run `ROOT_CASE=pair-save bash scripts/test_render_probe.sh`, then repeat with `pair-restore`. Each invocation boots a new VM. Never attach the disk to concurrent writers.
@@ -37,6 +45,8 @@ Provision a **new** image with `bash scripts/build_root_env.sh "$PWD/root.img"`.
 - `pair-save`, `pair-restore`: Dinah's Wisp settings and count persist. The F# window starts fresh. Both use the same renderer; only the F# loader substitutes the accent. A running client keeps its prior code across the change.
 - `apps-save`, `apps-memory`, `apps-restore`, `apps-revoke`, `apps-denied`: edit image layers, PDF view, a granted document and Wasm Lights. Memory-only edits must not overwrite disk state. Revocation persists; the editor gets scratch space instead. Supply `PDF_PACK` as for the native desktop.
 - `web-save`, `web-memory`, `web-restore`: start a fresh browser producer and set `BROWSER_SOCKET` for each boot as below. Only the tile position persists.
+- `home-save`, `home-restore`, `home-revoke`, `home-denied`: persist the editor, clone and binding choice, then revoke the document and verify the denial survives restart.
+- `home-life-save`, `home-life-restore`: use a separate fresh disk. Change the nested catalog, reboot, repeatedly close the inner desktop with its editor still running, and check the depth limit and outer editor.
 
 Use a fresh image to repeat a sequence. The private JFS volume stores flat objects of at most 64 KiB. Applications receive service connections, not directory access. The document grant is a versioned provider decision for one document, not a saved process handle or an automatically restored session.
 
@@ -44,7 +54,7 @@ Use a fresh image to repeat a sequence. The private JFS volume stores flat objec
 
 With the sibling browser's Debug app and engine snapshot built, start `python3 user/browser/serve.py /tmp/rbt-browser.sock`. In another terminal, run `GL=0 BROWSER_SOCKET=/tmp/rbt-browser.sock bash scripts/test_render_probe.sh` with a pinned EFI. Use a private directory for the socket on shared systems.
 
-The browser VM runs **on the host**. Set `BROWSER_BIN` on the server to select another Debug output directory. The guest uses the browser shell's key map to send printable ASCII through a dedicated second serial port and paints the resulting `VmWire` display lists into its own window. Space and uppercase R toggle the tile. This tests live JS-driven repaint, not a guest browser runtime. Only opaque fill colors and integer rectangles are accepted; unsupported frames are never presented.
+The browser VM runs **on the host**. Set `BROWSER_BIN` on the server to select another Debug output directory. The guest uses the browser shell's key map to send printable ASCII through a dedicated second serial port and paints the resulting `VmWire` display lists into its own window. Space and uppercase R toggle the tile. S toggles a translucent overlay. The retained renderer accepts solid colors and integer rectangles, repairs the changed region of each backing buffer, and rejects unsupported frames.
 
 Set `WISP_UNIT` as well to run the Dinah checkbox beside the browser. The probe switches focus between windows, checks that Space changes only the focused client, then closes the browser and exercises the surviving checkbox.
 
@@ -52,7 +62,9 @@ Set `WISP_UNIT` as well to run the Dinah checkbox beside the browser. The probe 
 
 Build the Dinah unit with `sh user/dinah/build.sh .cache/unit`. Run `GL=0 WISP_UNIT=$PWD/.cache/unit bash scripts/test_render_probe.sh` with a pinned EFI for a dedicated desktop. The Dinah client discovers `wisp` and controls a checkbox using `show` and `next`. Only the F# provider holds a compositor port. The probe clicks the box, toggles it back with Space and exits with Escape. The headless run gets no display authority.
 
-With a pinned EFI, run `GL=0 NATIVE_APPS=1 bash scripts/test_render_probe.sh`. This opens four independent native clients. Draw on the image, press Z/Y to undo/redo, turn PDF pages with Left/Right and fit width with 0, or edit the F# scratch buffer with Ctrl+Z undo. In Wasm Lights, click a tile or press Space to toggle lights, Z to undo and R to reset. Edits are in memory. These are ports of application features, not the complete desktop executables.
+With a pinned EFI, run `GL=0 NATIVE_APPS=1 bash scripts/test_render_probe.sh`. This opens four independent native clients. Draw on the image, press M to dither it to monochrome through the C-to-Wasm filter, and press Z/Y to undo/redo. Turn PDF pages with Left/Right and fit width with 0, or edit the F# scratch buffer with Ctrl+Z undo. In Wasm Lights, click a tile or press Space to toggle lights, Z to undo and R to reset. Edits are in memory. These are ports of application features, not the complete desktop executables.
+
+`bash scripts/test_widget_guest.sh` compares the Dinah client's pixels with the Wisp checkbox painter. The caller controls animation progress. `bash tools/managed-rbo/scene.sh` exercises a different boundary: a Dinah VM calling a managed F# drawing library locally through opaque handles. Build a guest unit with `bash tools/managed-rbo/scene.sh --guest NEWDIR` and pass its absolute path as `OS_KVM_DINAH` to `scripts/os_kvm.sh`. The drawing library retains no Dinah callbacks.
 
 The viewer uses pages 10, 16 and 17 of *The Jungle* (1920), rendered on the host by `rbt-pdf/tools/PdfPack`. The command in `Program.fs` generates `PdfPages.fs` and its companion `PdfPages.rbp`. Keep them together. `PDF_PACK` overrides the path to the packed document for a remote VM. The guest resamples the pages; it does not parse a PDF file.
 

@@ -1,0 +1,5 @@
+require machine
+
+# A second unit in the same client can collect the scene heap after its
+# predecessor's Dinah code has already been swept.
+machine(6 << 48)

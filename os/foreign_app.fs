@@ -3,28 +3,34 @@ module ForeignApp
 open UmSection
 open CapRpc
 
-// Dinah owns the model. Only the Wisp provider sees window events and
-// writable pixels; its client receives activation, dismissal or idle.
+// show/next serve the fixed-layout settings clients. The immediate client
+// instead polls raw events and owns its placement, hit testing and clock.
 let checkbox title surface =
     let mutable over = false
-    let paint on handle length =
+    let epoch = nowMs ()
+    let paint x y scale level handle length =
         let fb = bufAddrPtr handle
         if kIsNull fb then false
         else
             gpuFillSpanK fb (length / 4) 0x192333
-            let ink y text = gpuDrawInk fb 1280 0 0 320 144 24 y 320 text 0xE4E6EA
-            ink 20 title
-            drawCheckbox (kAdd fb ((60 * 320 + 24) * 4<bytes>)) 1280<bytes> on
-            gpuDrawInk fb 1280 0 0 320 144 52 60 320 "Use blue accent" 0xE4E6EA
-            ink 106 "Space to toggle   Esc to quit"
-            for y = 0 to 5 do
-                gpuFillSpanK (kAdd fb (y * 1280<bytes>)) 320 (if on then 0x5C9AE8 else 0x526174)
+            let side = Wisp.Checkbox.side scale
+            let ink left top text = gpuDrawInk fb 1280 0 0 320 144 left top 320 text 0xE4E6EA
+            ink 24 20 title
+            ink (x + side + 12) (y + (side - 16) / 2) "Use blue accent"
+            ink 24 106 "Space to toggle   Esc to quit"
+            let bar = if level = Wisp.Checkbox.full then 0x5C9AE8 else 0x526174
+            for row = 0 to 5 do gpuFillSpanK (kAdd fb (row * 1280<bytes>)) 320 bar
+            let origin = kAdd fb ((y * 320 + x) * 4<bytes>)
+            Widget.paint scale level (fun px py color ->
+                kWr32 origin ((py * 320 + px) * 4<bytes>) color)
             true
+    let present x y scale level reply =
+        if RawSurface.presentWith surface (paint x y scale level) then Word reply else Error closed
     service "Checkbox/1" [|
         methodOf 2 "show" wordKind wordKind (fun arg ->
             match arg with
             | Word n when n = 0L || n = 1L ->
-                if RawSurface.presentWith surface (paint (n = 1L)) then Word n else Error closed
+                present 24 60 1 (int n * Wisp.Checkbox.full) n
             | _ -> Error badType)
         methodOf 3 "next" wordKind wordKind (fun _ ->
             match (RawSurface.poll surface).Scalar with
@@ -34,7 +40,35 @@ let checkbox title surface =
             | p when p >>> 24 = 2 ->
                 over <- Wisp.Checkbox.contains ((p &&& 4095) - 24) (((p >>> 12) &&& 4095) - 60)
                 Word 0L
+            | 0x05000000 -> over <- false; Word 0L
             | _ -> Word 0L)
+        methodOf 4 "measure" wordKind wordKind (fun arg ->
+            match arg with
+            | Word scale when scale >= 1L && scale <= 3L -> Word (int64 (Wisp.Checkbox.side (int scale)))
+            | _ -> Error badType)
+        methodOf 5 "transition" wordKind wordKind (fun arg ->
+            match arg with
+            | Word n ->
+                let level = Widget.transition n
+                if level < 0L then Error badType else Word level
+            | _ -> Error badType)
+        // Scale : 2, y : 8, x : 9, level : 9. Check the entire footprint
+        // before the first write to the unshared surface.
+        methodOf 6 "paint" wordKind wordKind (fun arg ->
+            match arg with
+            | Word n when n >= (1L <<< 26) && n < (4L <<< 26) ->
+                let scale = int (n >>> 26)
+                let y = int (n >>> 18) &&& 255
+                let x = int (n >>> 9) &&& 511
+                let level = int n &&& 511
+                let side = Wisp.Checkbox.side scale
+                if x + side > 320 || y + side > 144 || level > Wisp.Checkbox.full then Error badType
+                else present x y scale level (int64 level)
+            | _ -> Error badType)
+        methodOf 7 "poll" wordKind wordKind (fun _ ->
+            let event = (RawSurface.poll surface).Scalar
+            if event < 0 then Word -1L
+            else Word ((int64 (nowMs () - epoch) <<< 28) ||| int64 event))
     |]
 
 // The service heap owns all counter state. Only wire values cross to the VM.
@@ -207,7 +241,7 @@ let private change root start finish protection =
         at <- at + 4096L
     if ok then 0L else -1L
 
-let private execute gate root entry input worker =
+let private execute gate root entry input worker interactive =
     let state = umNewTable ()
     let call = bridge root (remote worker) (input <> noFrozenBuf)
     let mutable cursor = 0
@@ -215,7 +249,9 @@ let private execute gate root entry input worker =
     let mutable running = entry <> 0L<userva> && allocate root (ceiling - 1048576L) ceiling
     let mutable status = -1L
     umInitState state (paddrOfKva root) entry (ceiling - 16L) 0L
-    let limit = deadlineInMs 15000L<ms>
+    // Headless probes have a total budget. A display client can stay open
+    // indefinitely while servicing events, but a spinning client still expires.
+    let mutable limit = deadlineInMs 15000L<ms>
     while running && not (deadlinePassed limit) do
         let reason = umResumeSlice gate root state 0L<userva>
         if reason = 2 then yield_ ()
@@ -234,6 +270,7 @@ let private execute gate root entry input worker =
                 running <- false
             elif nr = 0xd0L then
                 let struct (payload, code) = call a b c d
+                if interactive && code = 0L then limit <- deadlineInMs 15000L<ms>
                 result <- payload
                 kWr64 state 24<bytes> code
             elif nr = 0L && a = 0L && c >= 0L && input <> noFrozenBuf then
@@ -275,7 +312,7 @@ let private run (gate, root, entry, input, image, port) =
                       else None) (boxReclaim image) provider with
         | Some worker ->
             boxRelease image
-            status <- execute gate root entry input worker
+            status <- execute gate root entry input worker (gpuPortAvailable port)
             stop worker |> ignore
         | None -> ()
         if input <> noFrozenBuf then bufFrozenRelease input
@@ -303,7 +340,7 @@ let private prepare elf input =
 let private runClient (gate, root, entry, input, worker) =
     bufCapStrict ()
     if not (bufFrozenTake input) then failwith "Dinah program grant"
-    let status = execute gate root entry input worker
+    let status = execute gate root entry input worker true
     stop worker |> ignore
     bufFrozenRelease input
     umFreeUserTable root 4

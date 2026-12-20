@@ -369,6 +369,19 @@ type Worker = private { Id: ProcIdentity; Client: Channel }
 
 let remote worker = root worker.Client
 
+// Bind only a whole, idle route; an exported subobject must stay behind
+// its provider. A transferred route conveys no process lifecycle authority.
+let bindRoot value owner =
+    match value with
+    | Remote r when r.Target = 0 ->
+        let tx = endpointMoveSend r.Route.Send owner false
+        let rx = endpointMoveRecv r.Route.Receive owner false
+        if int64 tx = 0L || int64 rx = 0L then None
+        else Some (root { Send = tx; Receive = rx })
+    | _ -> None
+
+let retired worker = rtProcRetired worker.Id
+
 // Moving the client endpoints does not transfer their creator's teardown
 // authority. The composer must stay alive while the delegate uses the route.
 let awaitRetirement worker =

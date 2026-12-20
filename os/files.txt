@@ -106,14 +106,19 @@ os/gfx.fs
 os/gpu_capture.fs
 ../rbt-composit/src/ScenePolicy.fs
 ../rbt-composit/src/ResizeGeometry.fs
+../rbt-composit/src/Shell/PanelCore.fs
 os/gpu_comp.fs
 ../rbt-renderer/PixelRaster.fs
+../rbt-renderer/RectScene.fs
 ../rbt-wisp/Checkbox.fs
+user/boxes/Widget.fs
 os/cap_rpc.fs
 os/box.fs
 os/app_canvas.fs
 os/app_state.fs
 ../rbt-image-edit/src/Rbt.ImageEdit.App/ImageEditCore.fs
+user/boxes/WasmDither.fs
+user/boxes/WasmMono.fs
 os/image_app.fs
 ../rbt-wisp/pdfviewer/PdfNavigation.fs
 ../rbt-wisp/pdfviewer/PdfPages.fs
@@ -225,6 +230,7 @@ os/foreign_app.fs
 os/env_app.fs
 os/managed_image.fs
 os/root_env.fs
+os/home.fs
 os/hv_vmm.fs
 os/hv_manager.fs
 os/hv_compose.fs

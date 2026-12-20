@@ -61,6 +61,8 @@ let main args =
     match args with
     | [| "emit"; folder; stdlib; id |] -> emit folder stdlib (int id)
     | [| "run"; folder |] -> run folder
+    | [| "emit-scene"; output |] -> emitScene output
+    | [| "link-scene"; vm; rbo; output |] -> linkScene vm rbo output
     | [| "export"; folder; directory |] ->
         let image = Image(folder)
         try image.Export directory

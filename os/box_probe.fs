@@ -10,6 +10,12 @@ let private expectText value expected =
 let private expectError value expected =
     match value with Error e -> check (e = expected) "wrong RPC error" | _ -> failwith "expected RPC error"
 
+let private expectWord value expected =
+    match value with Word n -> check (n = expected) "wrong RPC word" | _ -> failwith "expected RPC word"
+
+let private ticket value =
+    match value with Word n when n < 0L -> n | _ -> failwith "expected RPC ticket"
+
 let private makeData () =
     let h = bufAllocPrivate 8193<bytes>
     check (h <> 0) "bulk allocation"
@@ -49,6 +55,47 @@ let private renderHost (channel, image) =
     serve channel (environment [| "modules" |] (fun name ->
         if name = "modules" then modules else Error denied))
 
+// This module only knows its supplied resolver. Bind once, not on every draw.
+let private paintModule imports =
+    match byName imports "open" (Text "rbt.renderer") with
+    | Error e -> Error e
+    | renderer ->
+        service "Paint/1" [|
+            methodOf 2 "draw" wordKind wordKind (fun arg -> byName renderer "blend" arg)
+        |]
+
+// Only the outer composer can edit the child environment or hand out a
+// direct route. Checked bindings snapshot the channel order but share a
+// live revocation gate. There is no fallback to the parent on denial.
+let private composer parent renderer =
+    let mutable swap = false
+    let mutable revoked = false
+    let scalar = Box.instance renderer
+    let checkedRenderer exchange =
+        service "Renderer/1" [|
+            methodOf 2 "blend" wordKind wordKind (fun arg ->
+                if revoked then Error denied
+                else
+                    match byName scalar "blend" arg with
+                    | Word pixel when exchange ->
+                        Word ((pixel &&& 0xFF00FF00L) ||| ((pixel &&& 255L) <<< 16) ||| ((pixel >>> 16) &&& 255L))
+                    | result -> result)
+        |]
+    // The managed factory gets only its own imports, with the same
+    // intercepted renderer binding as the child, never the outer registry.
+    let leaf = Box.Managed (renderer.Name, fun () ->
+        if revoked then Error denied else checkedRenderer swap)
+    let imports = Box.registry [| leaf |]
+    let modules = Box.registry [| leaf; Box.Managed ("probe.paint", fun () -> paintModule imports) |]
+    let child = environment [| "modules" |] (fun name -> if name = "modules" then modules else Error denied)
+    service "Composer/1" [|
+        methodOf 2 "child" emptyKind objectKind (fun _ -> child)
+        methodOf 3 "delegate" emptyKind objectKind (fun _ ->
+            if revoked then Error denied else byName parent "open" (Text renderer.Name))
+        methodOf 4 "swap" emptyKind emptyKind (fun _ -> swap <- true; Empty)
+        methodOf 5 "revoke" emptyKind emptyKind (fun _ -> revoked <- true; Empty)
+    |]
+
 let private host (channel, (image, wasm, restricted)) =
     takeImages image wasm
     let renderer = rendererLibrary image
@@ -59,9 +106,11 @@ let private host (channel, (image, wasm, restricted)) =
             [| Box.Scalar renderer; Box.Scalar { Name = "wasm.fold"; Image = sample; Interface = "Fold/1"; Method = "fold" } |]
     let modules = Box.registry libraries
     let store = storage ()
-    let parent = environment [| "modules"; "storage" |] (fun name ->
+    let control = composer modules renderer
+    let parent = environment [| "modules"; "storage"; "composer" |] (fun name ->
         if name = "modules" then modules
         elif name = "storage" then store
+        elif name = "composer" then control
         else Error unknown)
     // Export just the operation, never the image or a direct route.
     let preview = service "Preview/1" [|
@@ -151,6 +200,36 @@ let private exercise env restricted =
     release replacement |> ignore
     putS "[CAP] PASS discovery, delegation, denial, signatures, stale exports, 8193-byte grants\n"
 
+let private exerciseScope env image =
+    let control = byName env "resolve" (Text "composer")
+    let child = byName control "child" Empty
+    expectError (byName child "resolve" (Text "composer")) denied
+    let modules = byName child "resolve" (Text "modules")
+    expectError (byName modules "load" (Text "rbt.renderer")) denied
+    let direct = byName control "delegate" Empty
+    let paint () = byName modules "open" (Text "probe.paint")
+    let draw port = byName port "draw" (Word 0x80004080FFFF0000L)
+    let original = paint ()
+    expectWord (draw original) 0xFF7F4080L
+    match byName control "swap" Empty with Empty -> () | _ -> failwith "nested rebind"
+    let replacement = paint ()
+    let leaf = byName modules "open" (Text "rbt.renderer")
+    expectWord (byName leaf "blend" (Word 0x80004080FFFF0000L)) 0xFF80407FL
+    expectWord (draw replacement) 0xFF80407FL
+    expectWord (draw original) 0xFF7F4080L
+    match byName control "revoke" Empty with Empty -> () | _ -> failwith "nested revoke"
+    expectError (draw original) denied
+    expectError (draw replacement) denied
+    expectError (byName leaf "blend" (Word 0L)) denied
+    expectError (paint ()) denied
+    expectError (byName control "delegate" Empty) denied
+    expectWord (byName direct "blend" (Word 0x80004080FFFF0000L)) 0xFF7F4080L
+    for cap in [| original; replacement; leaf; direct; modules; child; control |] do release cap |> ignore
+    let limit = deadlineInMs 2000L<ms>
+    while boxRefs image <> 2 && not (deadlinePassed limit) do yield_ ()
+    check (boxRefs image = 2) "nested renderer leak"
+    putS "[CAP] PASS nested transitive override, pinned bindings, live revocation and direct delegation\n"
+
 let private exerciseWasm modules limited sample =
     let name = Text "wasm.fold"
     expectError (byName limited "open" name) denied
@@ -217,8 +296,6 @@ let private exerciseLifetime env modules sandbox image =
 
 let private exerciseCancellation sandbox modules image =
     let p = newPipeline ()
-    let ticket value =
-        match value with Word n when n < 0L -> n | _ -> failwith "expected RPC ticket"
     let cancel key =
         match cancelAnswer p key with
         | Empty -> check (not (pending p)) "cancel left pending answers"
@@ -255,6 +332,100 @@ let private exerciseCancellation sandbox modules image =
     expectText (describe modules -1) "Modules/1"
     putS "[CAP] PASS pipeline cancellation, stale tickets, route reuse and handoff cleanup\n"
 
+// Leave both a cleaner-owned frame and a raw private scratch buffer at
+// exit. Return only diagnostic handle numbers, never grants to the caller.
+let private frameHost (channel, (image, input)) =
+    bufCapStrict ()
+    check (boxTake image) "frame image grant"
+    let before = gcIdleCollections ()
+    let frame = bufHold (bufAllocPrivate 1048576<bytes>)
+    let scratch = bufAllocPrivate 1048576<bytes>
+    check (frame.BufH <> 0 && scratch <> 0 && rtGcPressure () >= 1048576L) "frame pressure"
+    rtGcSafePoint ()
+    check (gcIdleCollections () > before) "frame pressure collection"
+    let surface = service "Surface/1" [|
+        methodOf 2 "draw" wordKind wordKind (fun arg ->
+            match arg with
+            | Word pixel ->
+                match boxCall image pixel with
+                | Some blended ->
+                    bufWr32 frame.BufH 0 (int blended)
+                    check (bufRd32 frame.BufH 0 = int 0xFF7F4080L) "frame render"
+                    // Die inside dispatch, before the pipeline terminal frame.
+                    exitProc ()
+                | None -> failwith "frame renderer"
+            | _ -> Error badType)
+    |]
+    serve channel (service "Frame/1" [|
+        methodOf 2 "prepare" emptyKind wordKind (fun _ ->
+            let struct (tag, _, handle, _) = endpointTryRecv4 input
+            let data = bufFrozenReceive input handle
+            check (tag = bytesKind && bufFrozenRd8 data 8192<bytes> = 29) "frame payload"
+            Word ((int64 frame.BufH <<< 32) ||| int64 scratch))
+        methodOf 3 "surface" wordKind objectKind (fun _ -> surface)
+    |])
+
+let private exerciseDeath image =
+    let refs = boxRefs image
+    let data = makeData ()
+    let p = newPipeline ()
+    let mutable stale = Empty
+    let mutable previous = 0L
+    // Other boot services share the global counters. Assert exact deltas
+    // on our own handles and report the system-wide totals separately.
+    let buffersBefore = bufLive
+    let pagesBefore = bufPagesLive
+    let holdersBefore = bufHLive
+    let mutable pages = 0
+    let mutable grants = 0
+    let cycles = 8
+    for cycle = 1 to cycles do
+        let struct (ctl, tx, rx) = endpointCreate 16
+        let wire child =
+            let input = endpointMoveRecv rx child false
+            if input <> 0L<recvendpoint> && boxShare image child then Some (image, input) else None
+        let worker =
+            match spawn "frame" 0 (heapSize 524288L<bytes>) 65536L<bytes> wire (boxReclaim image) frameHost with
+            | Some w -> w
+            | None -> failwith "frame spawn"
+        let client = remote worker
+        if cycle > 1 then expectError (invoke stale 2 Empty) closed
+        // One accepted grant and one unread frame on the same endpoint.
+        check (bufFrozenSend4 tx bytesKind 0 data 0 && bufFrozenSend4 tx bytesKind 0 data 0) "frame grants"
+        let handles =
+            match invoke client 2 Empty with Word n -> n | _ -> failwith "frame preparation"
+        let frame = int (handles >>> 32)
+        let scratch = int handles
+        let live = (bufCap frame + bufCap scratch) / 4096
+        let held = boxRefs image - refs + bufFrozenRefs data - 1
+        check (frame <> scratch && live = 512 && bufRefs frame = 1 && bufRefs scratch = 1) "frame backing"
+        check (held = 3 && bufFrozenRefs data = 3 && endpointSendChannel tx <> 0L) "frame live grants"
+        let surface = ticket (enqueue p client 0L 3 (Word 0L))
+        if cycle > 1 then expectError (cancelAnswer p previous) closed
+        let draw = ticket (enqueue p Empty surface 2 (Word 0x80004080FFFF0000L))
+        // Losing either acknowledgement must invalidate the whole route.
+        if cycle % 2 = 0 then expectError (cancelAnswer p surface) closed
+        else expectError (awaitAnswer p draw) closed
+        check (not (pending p)) "dead pipeline retained"
+        expectError (awaitAnswer p draw) closed
+        stop worker
+        check (bufValid frame = 0 && bufValid scratch = 0) "frame backing survived"
+        check (bufFrozenRefs data = 1 && boxRefs image = refs) "frame grants survived"
+        check (endpointSendChannel tx = 0L && endpointTrySend tx 1 = ENDPOINT_CLOSED &&
+               not (endpointRevoke ctl)) "frame endpoint survived"
+        pages <- pages + live
+        grants <- grants + held
+        previous <- draw
+        stale <- client
+    putS "[CAP] system live buffers/pages/holders before="; putd buffersBefore
+    putS "/"; putd pagesBefore; putS "/"; putd holdersBefore
+    putS " after="; putd bufLive; putS "/"; putd bufPagesLive; putS "/"; putd bufHLive; nl ()
+    bufFrozenRelease data
+    check (bufFrozenRefs data = 0) "frame payload survived"
+    putS "[CAP] PASS child death under pressure, lost finish/cancel, cycles="; putd cycles
+    putS " reclaimed-pages="; putd pages
+    putS " grants="; putd grants; nl ()
+
 let private exerciseMemory local wrapped =
     let memory = Array.zeroCreate<byte> 65536
     let mutable calls = 0
@@ -274,6 +445,7 @@ let private exerciseMemory local wrapped =
 let private run (image, wasm) =
     takeImages image wasm
     checkGrantChannel ()
+    exerciseDeath image
     let a = start image wasm false
     let b = start image None true
     match wasm with Some sample -> boxRelease sample | None -> ()
@@ -282,6 +454,7 @@ let private run (image, wasm) =
     exercise env sandbox
     boxRelease image
     check (boxRefs image = 2 && boxCall image 0L = None) "box initial grant dropped"
+    exerciseScope env image
     let modules = byName env "resolve" (Text "modules")
     let limited = byName sandbox "resolve" (Text "modules")
     exerciseLifetime env modules sandbox image

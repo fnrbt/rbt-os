@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { lower } from './lower.mjs';
+import { sized, get, capability, fixture } from './fixture.mjs';
 
 const work = process.argv[2];
 const port = fileURLToPath(new URL('../boxes/Port.fs', import.meta.url));
@@ -59,26 +60,6 @@ for (let a = 0; a < 256; a++) {
 }
 compare(readFileSync(`${work}/blend.wasm`), { entry: 'blend', cases: pixels });
 console.log(`Wasm and lowered blend matched PixelRaster on ${pixels.length} pixel pairs`);
-
-// Small valid core modules, including unsupported features. Fixture lengths
-// here fit in two unsigned LEB bytes.
-function sized(bytes) {
-    const n = bytes.length;
-    return n < 128 ? [n, ...bytes] : [128 | (n & 127), n >> 7, ...bytes];
-}
-const get = [0x20, 0];
-const capability = [1, ...sized(Buffer.from('rbt')), ...sized(Buffer.from('call')), 0, 0];
-function fixture(ops, { imports, limits, type = 0x7e, locals = [], index = imports ? 1 : 0 } = {}) {
-    return Buffer.from([
-        0, 97, 115, 109, 1, 0, 0, 0,
-        1, ...sized([1, 0x60, 1, type, 1, type]),
-        ...(imports ? [2, ...sized(imports)] : []),
-        3, ...sized([1, 0]),
-        ...(limits ? [5, ...sized([1, ...limits])] : []),
-        7, ...sized([limits ? 2 : 1, ...(limits ? [6, ...Buffer.from('memory'), 2, 0] : []), 4, ...Buffer.from('fold'), 0, index]),
-        10, ...sized([1, ...sized([locals.length, ...locals.flat(), ...ops, 0x0b])]),
-    ]);
-}
 
 // Subtract a negative constant, shift by the low 6 bits of the input,
 // then mask and set bits. Includes wraparound and variable shift counts.

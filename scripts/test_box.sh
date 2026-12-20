@@ -10,8 +10,16 @@ fi
 export OS_EFI=${OS_EFI:-${B_PIN_EFI:-$(tools/build/b path efi)}}
 export OS_KVM_WHERE=local OS_KVM_HELLO='[BOX] PASS local + IPC blend'
 bash scripts/os_kvm.sh
-grep -aF '[CAP] PASS' "$WORKDIR/serial.log"
-grep -aqF '[CAP] PASS moving GC' "$WORKDIR/serial.log"
+grep -aF '[CAP] system live buffers/pages/holders' "$WORKDIR/serial.log"
+for proof in \
+    'discovery, delegation, denial' \
+    'moving GC' \
+    'pipeline cancellation, stale tickets' \
+    'nested transitive override, pinned bindings, live revocation and direct delegation' \
+    'child death under pressure, lost finish/cancel, cycles=8 reclaimed-pages=4096 grants=24'
+do
+    grep -aF "[CAP] PASS $proof" "$WORKDIR/serial.log"
+done
 grep -aF '[WASM] PASS linear memory' "$WORKDIR/serial.log"
 if [[ -n ${OS_KVM_BOX_WASM:-} ]]; then grep -aF '[WASM] PASS local and direct fold' "$WORKDIR/serial.log"; fi
 grep -aF '[BOX] PASS' "$WORKDIR/serial.log"

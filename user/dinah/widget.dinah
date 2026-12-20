@@ -1,0 +1,38 @@
+require machine
+
+# In-process managed RBO. Only words cross the heap boundary, never a
+# continuation, Dinah pixel callback or address of a managed array.
+fun scene(word) = machine(word)
+fun check(ok, reason) { if !ok { throw reason } }
+fun write(text) { for c in text.utf8() { machine.writeByte(c) } }
+
+fun capture(scale, side, start, target, elapsed) {
+  var level = scene((5 << 48) | (start << 17) | (target << 16) | elapsed)
+  check(level >= 0 && level <= 256, "transition")
+  var handle = scene((1 << 48) | (scale << 16) | level)
+  check(handle > 0, "paint")
+  var read = (2 << 48) | (handle << 16), y = 0
+  while y < side {
+    write("WIDGET " + scale + " " + level + " " + y)
+    var x = 0
+    while x < side {
+      var pixel = scene(read | (y * side + x))
+      check(pixel >= 0 && pixel <= 0xffffff, "read")
+      write(" " + pixel)
+      x = x + 1
+    }
+    machine.writeByte(10)
+    y = y + 1
+  }
+  check(scene((3 << 48) | (handle << 16)) == 1, "release")
+  level
+}
+
+for scale in [1, 2, 3] {
+  var side = scene((4 << 48) | scale)
+  check(side > 0 && side <= 48, "measure")
+  for elapsed in [0, 40, 80, 120, 160] { capture(scale, side, 0, 1, elapsed) }
+  var mid = capture(scale, side, 256, 0, 80)
+  capture(scale, side, mid, 1, 80)
+}
+0

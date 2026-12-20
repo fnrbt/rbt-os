@@ -80,6 +80,68 @@ let private restoreDocument root revoke =
     putS (if allowed then "[ENV] document granted\n" else "[ENV] document denied\n")
     allowed
 
+// An installation gets a fresh environment route on each open, never a
+// volume handle. Reuse its private VFS connection only after the writer exits.
+type private Namespace =
+    { Catalog: RootVolume.Volume
+      Prefix: string
+      Document: RootVolume.Volume option
+      Lights: RootVolume.Volume
+      Image: RootVolume.Volume }
+
+let rec private serveInstallations (channel, scopes: Namespace list) =
+    bufCapStrict ()
+    let scope = List.head scopes
+    let names = [| "scratch"; scope.Prefix + "lights"; scope.Prefix + "image" |]
+    let volumes = [| scope.Document; Some scope.Lights; Some scope.Image |]
+    let writers : Worker option[] = Array.create (names.Length + 1) None
+    let start i worker =
+        match worker with
+        | Some w ->
+            writers.[i] <- Some w
+            handoff w
+        | None -> Error exhausted
+    let busy i =
+        match writers.[i] with
+        | Some worker -> not (retired worker)
+        | None -> false
+    let openStore arg =
+        match arg with
+        | Word n when n >= 0L && n < int64 names.Length ->
+            let i = int n
+            if busy i then Error exhausted
+            else
+                let role = if i = 0 then "document" else "storage"
+                let wire _ = Some (volumes.[i], names.[i], role, volumes.[i].IsSome)
+                spawn "object-store" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire ignore storeHost |> start i
+        | _ -> Error denied
+    let child _ =
+        match List.tail scopes with
+        | [] -> Error denied
+        | _ when busy names.Length -> Error exhausted
+        | remaining ->
+            spawn "installations" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
+                (fun _ -> Some remaining) ignore serveInstallations |> start names.Length
+    let catalog = blob (Some scope.Catalog) (scope.Prefix + "installations")
+    serve channel (service "Installations/1" [|
+        methodOf 2 "open" wordKind objectKind openStore
+        methodOf 3 "catalog" wordKind objectKind (fun _ -> catalog)
+        methodOf 4 "child" emptyKind objectKind child
+    |])
+    for writer in writers do Option.iter awaitRetirement writer
+
+let private installationHost (channel, revoke) =
+    let root = mount ()
+    let document = if restoreDocument root revoke then Some (fork root) else None
+    // Fork once, not per launch: VFS lanes belong to the mounted volume.
+    let scope prefix catalog grant =
+        { Catalog = catalog; Prefix = prefix; Document = grant; Lights = fork root; Image = fork root }
+    serveInstallations (channel, [scope "" root document; scope "inner-" (fork root) None; scope "inner-inner-" (fork root) None])
+
+let installations revoke =
+    spawn "installations" 0 (heapSize 4194304L<bytes>) 131072L<bytes>
+        (fun _ -> Some revoke) ignore installationHost |> required
+
 let private apps (clients, pages, memory, revoke) =
     let root = mount ()
     let allowed = memory || restoreDocument root revoke
