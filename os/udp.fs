@@ -2,8 +2,8 @@
 module Udp
 
 // ============================================================================
-// UDP in the stack proc (track N2): the per-device DHCP client.  (App UDP
-// sockets come when an app needs them; the message format has room.)
+// UDP in the stack proc: per-device DHCP and DNS via the leased resolver.
+// Clients can request an A lookup, not choose a UDP destination or payload.
 // ============================================================================
 
 let netUdpHdr (f: KPtr) (sport: int) (dport: int) (len: int) =
@@ -47,6 +47,7 @@ let netDhcpSend (nd: int) (msgType: int) =
 // Start (or restart) DHCP on nd
 let netDhcpStart (nd: int) =
     netDhcp.[nd] <- 1
+    netOfferDns.[nd] <- 0
     netXid.[nd] <- (0x4E320001 + nd * 256 + (netDhcpTries.[nd] &&& 0xFF)) &&& netMask32
     netDhcpTries.[nd] <- 0
     netDhcpAt.[nd] <- nowUs ()
@@ -198,8 +199,214 @@ let netOnGuestDhcp (nd: int) (f: KPtr) (dns: int) =
             let ip = if requested = 0 then readBE32 (kAdd d 12<bytes>) else requested
             if ip = ndIp.[nd] + 1 then netGuestDhcpReply nd d dns 5
 
-// UDP in: DHCP replies to port 68 (others dropped for now)
+// ---------------------------------------------------------------- DNS
+// Keep only the canonical, wire-encoded name, never a client-owned buffer.
+type private DnsQuery =
+    { Session: int; Req: int64; Name: byte[]; Id: int; Port: int; Until: int64<us>
+      mutable Next: int64<us>; mutable Link: int; mutable Generation: int
+      mutable Server: int; mutable Local: int }
+
+[<PerProc>]
+let private queries : DnsQuery option[] = Array.zeroCreate netWebSlots
+[<PerProc>]
+let private dnsOwner : byte[] = Array.zeroCreate 255
+[<PerProc>]
+let private dnsTarget : byte[] = Array.zeroCreate 255
+
+let private dnsLower ch = if ch >= 65 && ch <= 90 then ch + 32 else ch
+
+let private dnsEncode (src: KPtr) n =
+    let size = if kRd8 src ((n - 1) * 1<bytes>) = 46 then n - 1 else n
+    let name = Array.zeroCreate<byte> (size + 2)
+    let mutable start = 0
+    let mutable valid = size > 0 && size <= 253
+    let mutable i = 0
+    while i <= size && valid do
+        let ch = if i = size then 46 else dnsLower (kRd8 src (i * 1<bytes>))
+        if ch = 46 then
+            valid <- i > start && i - start <= 63
+            name.[start] <- byte (i - start)
+            start <- i + 1
+        elif (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch = 45 || ch = 95 then
+            name.[i + 1] <- byte ch
+        else valid <- false
+        i <- i + 1
+    if valid then Some name else None
+
+let netDnsStart session req h length =
+    let slot = session % netWebSlots
+    if Option.isSome queries.[slot] then netReplyMsg session nmDns 0 0 0 0 -2
+    elif length < 1L || length > 254L || kIsNull (bufAtPtr h (ndHeadroom + netMsgData) (int length)) then
+        netReplyMsg session nmDns 0 0 0 0 -5
+    else
+        match dnsEncode (netData h) (int length) with
+        | None -> netReplyMsg session nmDns 0 0 0 0 -5
+        | Some name ->
+            let nonce = (int64 (cycles ()) ^^^ req) * 0x5851F42D4C957F2DL
+            // Disjoint port sets for simultaneous queries, independent of TCP.
+            let port = 49152 + (int (nonce >>> 24) &&& 0x3FFF) / netWebSlots * netWebSlots + slot
+            queries.[slot] <- Some {
+                Session = session; Req = req; Name = name; Id = int (nonce >>> 48) &&& 65535
+                Port = port; Until = nowUs () + 5000000L<us>; Next = 0L<us>
+                Link = -1; Generation = 0; Server = 0; Local = 0 }
+
+let netDnsDrop session =
+    let slot = session % netWebSlots
+    match queries.[slot] with
+    | Some q when q.Session = session -> queries.[slot] <- None
+    | _ -> ()
+
+let private dnsFinish slot (q: DnsQuery) ip status =
+    queries.[slot] <- None
+    let h = netMsgAllocWithReq nmDns q.Req
+    if h > 0 then
+        let mutable m = netMsgOf h
+        m.ip <- int64 ip
+        m.status <- int64 status
+        netReply q.Session h |> ignore
+
+let private dnsBound nd =
+    ndLive nd = 1 && ndLinkUp.[nd] = 1 && netDhcp.[nd] = 3 && ndDns.[nd] <> 0 &&
+    netSlotSeen.[nd] = ndSlotGen.[nd]
+
+let private dnsAlive (q: DnsQuery) =
+    dnsBound q.Link && q.Generation = ndSlotGen.[q.Link] && q.Local = ndIp.[q.Link] && q.Server = ndDns.[q.Link]
+
+let private dnsSend (q: DnsQuery) ai =
+    let h = ndBufAlloc ()
+    if h > 0 then
+        let f = ndFrameK h
+        let n = q.Name.Length
+        let size = 12 + n + 4
+        netEthTo f q.Link ai 0x0800
+        netIpHdr f q.Local q.Server 17 (8 + size)
+        netUdpHdr f q.Port 53 size
+        let d = kAdd f 42<bytes>
+        writeBE16 d q.Id
+        writeBE16 (kAdd d 2<bytes>) 0x0100 // recursion desired
+        writeBE16 (kAdd d 4<bytes>) 1
+        kZero (kAdd d 6<bytes>) 6<bytes>
+        bytesCopyIn q.Name (kAdd d 12<bytes>)
+        writeBE32 (kAdd d ((12 + n) * 1<bytes>)) 0x00010001 // A IN
+        writeBE16 (kAdd f 40<bytes>) (netPseudo q.Local q.Server 17 (8 + size))
+        netTx q.Link h (42 + size) (ndfTxIpCsum ||| ndfTxL4Csum)
+
+let netDnsTick () =
+    for i = 0 to queries.Length - 1 do
+        match queries.[i] with
+        | None -> ()
+        | Some q ->
+            let now = nowUs ()
+            if now >= q.Until then dnsFinish i q 0 -1
+            elif q.Link >= 0 && not (dnsAlive q) then dnsFinish i q 0 -3
+            elif now >= q.Next then
+                if q.Link < 0 then
+                    // A browser can launch before the first DHCP ACK.
+                    let mutable nd = ndDefault
+                    if not (dnsBound nd) then
+                        nd <- 0
+                        while nd < ndCount && not (dnsBound nd) do nd <- nd + 1
+                    if nd < ndCount then
+                        q.Link <- nd
+                        q.Local <- ndIp.[nd]
+                        q.Server <- ndDns.[nd]
+                        q.Generation <- ndSlotGen.[nd]
+                if q.Link >= 0 then
+                    let route = netRoute q.Server
+                    if route < 0L || int (route >>> 32) <> q.Link then dnsFinish i q 0 -3
+                    else
+                        let ai = netNextHopMac q.Link (int route)
+                        if ai >= 0 then
+                            dnsSend q ai
+                            q.Next <- now + 1000000L<us>
+
+// Decode labels into a length-prefixed name. Keep the wire cursor separate
+// from the expansion cursor and bound both compression jumps and output.
+let private dnsName (d: KPtr) size start (dst: byte[]) =
+    let mutable pos = start
+    let mutable next = 0
+    let mutable len = 0
+    let mutable jumps = 0
+    let mutable doneName = false
+    while not doneName && pos < size && len < 255 do
+        let n = kRd8 d (pos * 1<bytes>)
+        if n = 0 then
+            dst.[len] <- 0uy
+            len <- len + 1
+            if next = 0 then next <- pos + 1
+            doneName <- true
+        elif n >= 192 && pos + 1 < size && jumps < 16 then
+            let ptr = (n &&& 63) * 256 + kRd8 d ((pos + 1) * 1<bytes>)
+            if next = 0 then next <- pos + 2
+            pos <- if ptr >= 12 && ptr < pos then ptr else size
+            jumps <- jumps + 1
+        elif n <= 63 && pos + n < size && len + n + 1 < 255 then
+            dst.[len] <- byte n
+            for i = 1 to n do dst.[len + i] <- byte (dnsLower (kRd8 d ((pos + i) * 1<bytes>)))
+            len <- len + n + 1
+            pos <- pos + n + 1
+        else pos <- size
+    if doneName then struct (next, len) else struct (-1, 0)
+
+let private dnsMatches len (expected: byte[]) size =
+    let mutable i = 0
+    while i < len && i < size && dnsOwner.[i] = expected.[i] do i <- i + 1
+    len = size && i = len
+
+// Do not take an arbitrary A from the answer/additional sections. Follow
+// only aliases of the exact question, even when the RRs arrive out of order.
+let private dnsAnswers d size start count (name: byte[]) =
+    let mutable at = start
+    let mutable left = count
+    let mutable aliases = 0
+    let mutable target = name
+    let mutable targetLen = name.Length
+    let mutable ip = 0
+    while left > 0 && ip = 0 do
+        let struct (fields, n) = dnsName d size at dnsOwner
+        if fields < 0 || fields + 10 > size then left <- 0
+        else
+            let rr = kAdd d (fields * 1<bytes>)
+            let kind = netRd16 rr
+            let bytes = netRd16 (kAdd rr 8<bytes>)
+            let data = fields + 10
+            at <- data + bytes
+            left <- left - 1
+            if at > size then left <- 0
+            elif netRd16 (kAdd rr 2<bytes>) = 1 && dnsMatches n target targetLen then
+                if kind = 1 && bytes = 4 then ip <- readBE32 (kAdd d (data * 1<bytes>))
+                elif kind = 5 && aliases < 8 then
+                    let struct (after, expanded) = dnsName d size data dnsTarget
+                    if after <> at then left <- 0
+                    else
+                        target <- dnsTarget
+                        targetLen <- expanded
+                        aliases <- aliases + 1
+                        at <- start
+                        left <- count
+    ip
+
+let private dnsReceive nd f u port =
+    let slot = (port - 49152) % netWebSlots
+    let d = kAdd u 8<bytes>
+    let size = netRd16 (kAdd u 4<bytes>) - 8
+    match queries.[slot] with
+    | Some q when q.Link = nd && q.Port = port && size >= 12 && dnsAlive q &&
+                  netIpAt (kAdd f 26<bytes>) = q.Server && netIpAt (kAdd f 30<bytes>) = q.Local &&
+                  netRd16 d = q.Id && netRd16 (kAdd d 4<bytes>) = 1 ->
+        let flags = netRd16 (kAdd d 2<bytes>)
+        let struct (fields, n) = dnsName d size 12 dnsOwner
+        if flags &&& 0xF800 = 0x8000 && fields >= 0 && fields + 4 <= size &&
+           dnsMatches n q.Name q.Name.Length && readBE32 (kAdd d (fields * 1<bytes>)) = 0x00010001 then
+            let ip =
+                if flags &&& 0x020F <> 0 then 0 // truncated or failure
+                else dnsAnswers d size (fields + 4) (netRd16 (kAdd d 6<bytes>)) q.Name
+            dnsFinish slot q ip (if ip = 0 then -1 else 0)
+    | _ -> ()
+
 let netOnUdp (nd: int) (f: KPtr) =
     let ihl = (kRd8 f 14<bytes> &&& 15) * 4
     let u = kAdd f ((14 + ihl) * 1<bytes>)
-    if netRd16 (kAdd u 2<bytes>) = 68 then netOnDhcp nd f
+    let port = netRd16 (kAdd u 2<bytes>)
+    if port = 68 then netOnDhcp nd f
+    elif port >= 49152 && netRd16 u = 53 then dnsReceive nd f u port

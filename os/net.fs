@@ -6,7 +6,7 @@ module Net
 // every netdev device (os/netdev.fs) and all stack state below.  Files:
 //   net.fs     helpers, per-device state, frame building, TX, ARP, ICMP,
 //              the app message format
-//   udp.fs     DHCP client per device
+//   udp.fs     DHCP client per device, DNS A queries
 //   tcp.fs     TCP connections for apps
 //   netsvc.fs  app sessions, dispatch, the proc loop, netBoot
 // Applications speak NetMsg over a wired pair of endpoints. OPEN has no
@@ -99,6 +99,12 @@ let nmBufCaps = 15      // ownership audit for this session, stack and registere
 let nmFeatures = 16    // {nd arg=enabled cap mask (-1 query)} -> {nd arg=tsoSegs arg2=rxCsumOk
                        // arg3=enabled caps ip=rxHashed port=stack TSO frames len=stack SW RX checks status}
 let nmTcpConnect6 = 17 // {ip=high64 arg=low64 port nd=scope (-1: unscoped)} -> {sock status}
+let nmDns = 18         // {len + ASCII hostname} -> {ip status}, DHCP resolver only
+let nmWebConnect = 19  // like nmTcpConnect with bounded, consumer-paced receive
+let nmWebRead = 20     // {sock arg=number of consumed nmTcpData buffers}
+let netWebWindow = 16  // max outstanding nmTcpData grants per browser socket
+let netWebStreams = 5  // four media feeds plus a foreground request
+let netWebSlots = 8    // contiguous browser sessions; one outstanding lookup each
 
 // Message bufs.  netCurReq: id of the request being served (stack proc);
 // a reply made while serving it carries it, so the app can match replies to
@@ -125,13 +131,13 @@ let netData (h: int) = kAdd (ndFrameK h) (netMsgData * 1<bytes>)
 
 // ---------------------------------------------------------------- app port
 type NetEndpoint = private { request: SendEndpoint; response: RecvEndpoint }
-type NetSession = { receive: RecvEndpoint; reply: SendEndpoint; subnet: int }
+type NetSession = { receive: RecvEndpoint; reply: SendEndpoint; subnet: int; web: bool }
 
 let netEndpointCreate reqCapacity replyCapacity subnet =
     let struct (reqCtl, reqTx, reqRx) = endpointCreate reqCapacity
     let struct (rspCtl, rspTx, rspRx) = endpointCreate replyCapacity
     struct (reqCtl, rspCtl, { request = reqTx; response = rspRx },
-            { receive = reqRx; reply = rspTx; subnet = subnet })
+            { receive = reqRx; reply = rspTx; subnet = subnet; web = false })
 
 let netEndpointValid (app: NetEndpoint) = int64 app.request <> 0L && int64 app.response <> 0L
 
@@ -144,6 +150,26 @@ let netMoveEndpoint (app: NetEndpoint) identity keepTransfer =
     { request = endpointMoveSend app.request identity keepTransfer
       response = endpointMoveRecv app.response identity keepTransfer }
 
+// The desktop keeps the factory. For each new browser it binds the client
+// halves irrevocably to that child and introduces the complementary pair to
+// netsvc. The carrier authenticates both rings; no caller-selected reply ID.
+type WebFactory = private WebFactory of SendEndpoint
+let netWebFactoryCreate () =
+    let struct (_, tx, rx) = endpointCreate 64
+    struct (WebFactory tx, rx)
+let netWebFactoryValid (WebFactory tx) = int64 tx <> 0L
+let netMoveWebFactory (WebFactory tx) child keepTransfer =
+    WebFactory (endpointMoveSend tx child keepTransfer)
+
+let netWebDelegate (WebFactory tx) child =
+    let struct (req, rsp, app, service) = netEndpointCreate 64 128 -1
+    let moved = netMoveEndpoint app child false
+    if netEndpointValid moved && endpointIntroduce tx 1 0 service.reply service.receive then moved
+    else
+        endpointRevoke req |> ignore
+        endpointRevoke rsp |> ignore
+        { request = 0L<sendendpoint>; response = 0L<recvendpoint> }
+
 let netSpawn name heap stack app ([<HeapEntry>] entry: NetEndpoint -> unit) =
     spawnWithEndpointWiring name 0 heap stack (fun child ->
         let moved = netMoveEndpoint app child false
@@ -151,6 +177,7 @@ let netSpawn name heap stack app ([<HeapEntry>] entry: NetEndpoint -> unit) =
     |> procIdentityPid
 
 let netSend (app: NetEndpoint) h = ndSendBuf app.request h
+let netRequestRoom (app: NetEndpoint) = endpointSendRoom app.request
 let netRecvEvent (app: NetEndpoint) = endpointRecvEvent app.response
 let netTake (app: NetEndpoint) h =
     if h <= 0 then 0 else bufTakeFrom h (endpointSenderForRecv app.response)

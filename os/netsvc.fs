@@ -371,7 +371,11 @@ let netReq ip6 tcp (session: NetSession) (s: int) (h: int) (op: int) =
     let nd = int m.nd
     let ip = int m.ip
     let port = int m.port
-    if (op = nmStatus || op = nmStats || op = nmFeatures || op = nmArp) &&
+    if (session.web && op <> nmDns && op <> nmWebConnect && op <> nmWebRead &&
+        op <> nmTcpClose && op <> nmTcpAbort) ||
+       (not session.web && (op = nmDns || op = nmWebConnect || op = nmWebRead)) then
+        netReplyMsg s op -1 -1 0 0 -1
+    elif (op = nmStatus || op = nmStats || op = nmFeatures || op = nmArp) &&
        not (netSessionDevice session nd) then netReplyMsg s op 0 nd ip port -1
     elif ((op = nmRoute || op = nmPing || op = nmTcpConnect || op = nmArp) &&
           not (netSessionPeer session ip)) ||
@@ -382,7 +386,9 @@ let netReq ip6 tcp (session: NetSession) (s: int) (h: int) (op: int) =
         if op = nmStats then netReqStats s nd op -1
         if op = nmFeatures then netReqStats s nd op (int m.arg)
         if op = nmPing then netPingStart s ip (int m.arg) m.req
-        if op = nmTcpConnect then
+        if op = nmDns then netDnsStart s m.req h m.len
+        if op = nmWebRead then tcConsumed tcp s m.sock m.arg
+        if op = nmTcpConnect || op = nmWebConnect then
             let route = netTcpRoute4 ip
             let route = match route with Some r when netSessionDevice session r.Link -> route | _ -> None
             tcOpen tcp s op m.req m.port route
@@ -416,6 +422,7 @@ let netOnReq ip6 tcp (sessions: NetSession[]) (opened: bool[]) (s: int) (h: int)
 let private netCloseSession tcp (opened: bool[]) s =
     opened.[s] <- false
     tcDropSession tcp s
+    netDnsDrop s
     for i = 0 to netPingMax - 1 do
         if netPingSess.[i] = s + 1 then netPingSess.[i] <- 0
     for i = 0 to ndCount - 1 do
@@ -485,6 +492,7 @@ let netTick egress ip6 tcp =
         if ndGone.[nd] = 0 then netDevTick egress ip6 tcp nd
         nd <- nd + 1
     netPingTick ()
+    netDnsTick ()
     tcTick tcp
 
 // ---------------------------------------------------------------- the proc
@@ -492,6 +500,28 @@ let private netTagReg = 1
 let private netTagEvt = 2
 let private netTagRx = 3
 let private netTagReq = 4
+
+// Idle browser slots have no channels. Each introduction transfers the
+// lifetime of a fresh pair to netsvc. Only the factory can introduce pairs.
+let private vacantWeb () =
+    { receive = 0L<recvendpoint>; reply = 0L<sendendpoint>; subnet = -1; web = true }
+
+let private acceptWeb factory (sessions: NetSession[]) (opened: bool[]) =
+    let mutable i = sessions.Length - netWebSlots
+    while i < sessions.Length do
+        if int64 sessions.[i].receive = 0L then
+            let struct (tag, _, tx, rx) = endpointTryRecv4 factory
+            if tag < 0 then i <- sessions.Length
+            else
+                let struct (reply, receive) = endpointAccept factory tx rx
+                if int64 receive <> 0L then
+                    sessions.[i] <- { receive = receive; reply = reply; subnet = -1; web = true }
+                    // The introduction itself opens the session. Until this
+                    // acknowledgement the client must not send buffer grants:
+                    // a pending introduction can still be revoked as a pair.
+                    opened.[i] <- true
+                    netReplyMsg i nmOpen i 0 0 0 0
+        i <- i + 1
 
 let private netEvent (registrations: NdRegistration[]) (sessions: NetSession[]) select =
     let mutable e = Never
@@ -507,7 +537,7 @@ let private netEvent (registrations: NdRegistration[]) (sessions: NetSession[]) 
                         Choose(Wrap(ndStackRxEvent k, fun h -> select netTagRx k h), e))
     for i = 0 to sessions.Length - 1 do
         let port = sessions.[i].receive
-        if procSerialAlive (endpointSenderForRecv port) = 1 then
+        if int64 port <> 0L && procSerialAlive (endpointSenderForRecv port) = 1 then
             let k = i
             e <- Choose(Wrap(endpointRecvEvent port, fun h -> select netTagReq k h), e)
     e
@@ -533,22 +563,31 @@ let private netDrain egress ip6 tcp (registrations: NdRegistration[]) (sessions:
             n <- n + 1
         else go <- false
     for s = 0 to sessions.Length - 1 do
-        let port = sessions.[s].receive
-        let sender = endpointSenderForRecv port
-        let alive = procSerialAlive sender = 1
-        if not alive && opened.[s] then netCloseSession tcp opened s
-        let mutable n = 0
-        let mutable more = true
-        while more && n < 32 do
-            let h = endpointTryRecv port
-            if h > 0 then
-                if bufTakeFrom h sender = 1 then
-                    if alive then netOnReq ip6 tcp sessions opened s h else bufRelease h
-                n <- n + 1
-            else more <- false
+        let session = sessions.[s]
+        let port = session.receive
+        if int64 port <> 0L then
+            let sender = endpointSenderForRecv port
+            let alive = procSerialAlive sender = 1
+            if not alive && opened.[s] then netCloseSession tcp opened s
+            let mutable n = 0
+            let mutable more = true
+            while more && n < 32 do
+                let h = endpointTryRecv port
+                if h > 0 then
+                    if bufTakeFrom h sender = 1 then
+                        if alive then netOnReq ip6 tcp sessions opened s h else bufRelease h
+                    n <- n + 1
+                else
+                    more <- false
+                    if h = ENDPOINT_CLOSED && session.web then
+                        if opened.[s] then netCloseSession tcp opened s
+                        endpointCloseSend session.reply |> ignore
+                        sessions.[s] <- vacantWeb ()
 
-let private netProc (egress, registrations: NdRegistration[], sessions: NetSession[]) =
+let private netProc (egress, registrations: NdRegistration[], fixedSessions: NetSession[], factory) =
     bufCapStrict ()
+    let sessions = Array.init (fixedSessions.Length + netWebSlots) (fun i ->
+        if i < fixedSessions.Length then fixedSessions.[i] else vacantWeb ())
     netInstallReplies sessions
     let opened = Array.zeroCreate<bool> sessions.Length
     let ip6 = ip6Create ndMax (fun nd h len -> netTxFrame nd h len 0) (fun nd hash -> ndControl nd ndCtlMcAdd hash |> ignore) nowUs
@@ -587,6 +626,7 @@ let private netProc (egress, registrations: NdRegistration[], sessions: NetSessi
                 elif eventKind = netTagRx then
                     let frame = ndStackRx eventIndex r
                     if frame > 0 then netOnFrame egress ip6 tcp frame
+        acceptWeb factory sessions opened
         netDrain egress ip6 tcp registrations sessions opened
         netTick egress ip6 tcp
 
@@ -606,6 +646,7 @@ type NetWiring = {
     hvTest1: NetEndpoint
     probe: NetEndpoint
     probeWitness: NetEndpoint
+    web: WebFactory
 }
 
 let netBoot guestCount concurrent (forward: (int * NdForward) option) =
@@ -639,17 +680,18 @@ let netBoot guestCount concurrent (forward: (int * NdForward) option) =
             | Some (launch, grant) when index = launch -> { registration with routing = NdForwardGuest grant }
             | _ -> registration)
     let sessions = [| testSession; wifiSession; hvSession0; hvSession1; probeSession; probeWitnessSession |]
+    let struct (web, accept) = netWebFactoryCreate ()
     let p = spawnWithEndpointWiring "netsvc" 0 (heapSize 1048576L<bytes>) 0L<bytes> (fun child ->
         let rs = Array.map (fun port -> ndMoveRegistration port child) registrations
         let ss = Array.map (fun (port: NetSession) ->
-            { receive = endpointMoveRecv port.receive child false
-              reply = endpointMoveSend port.reply child false
-              subnet = port.subnet }) sessions
-        if Array.exists (fun port -> not (ndRegistrationValid port)) rs ||
+            { port with receive = endpointMoveRecv port.receive child false
+                        reply = endpointMoveSend port.reply child false }) sessions
+        let factory = endpointMoveRecv accept child false
+        if int64 factory = 0L || Array.exists (fun port -> not (ndRegistrationValid port)) rs ||
            Array.exists (fun (port: NetSession) -> int64 port.receive = 0L || int64 port.reply = 0L) ss then None
-        else Some (Option.isSome forward, rs, ss)) netProc
+        else Some (Option.isSome forward, rs, ss, factory)) netProc
     if int64 p = 0L then kernelPanic "network provider wiring"
     putS "[NET] stack pid="; putd (int (procIdentityPid p)); nl ()
     { vnet = vnet; vnetReplacement = vnetReplacement; rtl = rtl; igc = igc; e1000 = e1000; iwl = iwl; mt = mt
       guests = guests; dummy = dummy; test = test; wifi = wifi; hvTest0 = hvTest0; hvTest1 = hvTest1
-      probe = probe; probeWitness = probeWitness }
+      probe = probe; probeWitness = probeWitness; web = web }

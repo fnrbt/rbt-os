@@ -45,6 +45,8 @@ type TcpConn = {
     mutable EofDue: bool
     mutable ConnectDue: bool
     mutable Credit: int64
+    mutable CreditedBuffers: int
+    mutable ReadSlots: int
     mutable WindowEnd: int64
     mutable WindowSeq: int64
     mutable WindowAck: int64
@@ -184,8 +186,16 @@ let tcOpen (s: TcpStack) session op req port (route: StackRoute option) =
     | Some r ->
         let mutable slot = 0
         while slot < tcMax && Option.isSome s.Connections.[slot] do slot <- slot + 1
+        let mutable active = 0
+        if op = nmWebConnect then
+            let mutable i = 0
+            while i < tcMax do
+                match s.Connections.[i] with
+                | Some c when c.Session = session && c.State <> 3 && not c.Closing -> active <- active + 1
+                | _ -> ()
+                i <- i + 1
         if port <= 0L || port > 65535L then tcReject s session -1L op req -5
-        elif slot = tcMax then tcReject s session -1L op req -2
+        elif slot = tcMax || active >= netWebStreams then tcReject s session -1L op req -2
         else
             let mutable local = s.NextPort
             let mutable taken = true
@@ -207,7 +217,8 @@ let tcOpen (s: TcpStack) session op req port (route: StackRoute option) =
                   Pending = Array.init tcRxMax (fun _ -> { Buf = 0; At = 0L; Len = 0; Start = 0<bytes> }); PendingCount = 0
                   State = 1; Irs = 0L; PeerMss = 0; Una = 0L; Nxt = 0L; End = 0L; Head = 0; Tail = 0; Next = 0
                   Rcv = 0L; RemoteFin = -1L; PeerFin = false; AckDue = false; EofDue = false; ConnectDue = false
-                  Credit = 0L; WindowEnd = 0L; WindowSeq = 0L; WindowAck = 0L; Dup = 0
+                  Credit = 0L; CreditedBuffers = 0; ReadSlots = (if op = nmWebConnect then netWebWindow else -1)
+                  WindowEnd = 0L; WindowSeq = 0L; WindowAck = 0L; Dup = 0
                   Cwnd = 0; Threshold = 65535; CaCredit = 0L; RecoveryEnd = 0L
                   Deadline = s.Now () + tcRto; Rto = tcRto; Retries = 0; Rexmit = 0; OutOfOrder = 0
                   Closing = false; CloseReq = 0L; CloseAt = 0L<us>; FinSent = false }
@@ -218,6 +229,12 @@ let private tcFind (s: TcpStack) session sock =
     match s.Connections.[int sock &&& (tcMax - 1)] with
     | Some c when c.Session = session && int64 c.Socket = sock && c.State = 2 -> Some c
     | _ -> None
+
+let tcConsumed s session sock count =
+    match tcFind s session sock with
+    | Some c when c.ReadSlots >= 0 && count > 0L && count <= int64 (netWebWindow - c.ReadSlots) ->
+        c.ReadSlots <- c.ReadSlots + int count
+    | _ -> ()
 
 let tcEnqueue (s: TcpStack) session h =
     let m = netMsgOf h
@@ -316,6 +333,7 @@ let private tcAck (s: TcpStack) (c: TcpConn) a seq win pure =
             if q.At + int64 q.Len > a then go <- false
             else
                 c.Credit <- c.Credit + int64 q.Len
+                c.CreditedBuffers <- c.CreditedBuffers + 1
                 bufRelease q.Buf
                 c.Head <- c.Head + 1
         if c.RecoveryEnd > 0L then
@@ -344,14 +362,22 @@ let private tcAck (s: TcpStack) (c: TcpConn) a seq win pure =
         c.WindowAck <- a
 
 let private tcDeliver (s: TcpStack) (c: TcpConn) h start len =
-    let out = netMsgAllocWithReq nmTcpData 0L
-    if out <= 0 then false
+    // A browser may be reading another socket. Stop advancing Rcv (hence
+    // the peer's send window) rather than overrunning its bounded inbox.
+    if c.Closing && c.ReadSlots >= 0 then true  // full close, not a half-close
+    elif c.ReadSlots = 0 then false
     else
-        let mutable m = netMsgOf out
-        m.sock <- int64 c.Socket
-        m.len <- int64 len
-        netCopy (netData out) (kAdd (ndFrameK h) start) len
-        s.Reply c.Session out = 1
+        let out = netMsgAllocWithReq nmTcpData 0L
+        if out <= 0 then false
+        else
+            let mutable m = netMsgOf out
+            m.sock <- int64 c.Socket
+            m.len <- int64 len
+            netCopy (netData out) (kAdd (ndFrameK h) start) len
+            if s.Reply c.Session out <> 1 then false
+            else
+                if c.ReadSlots > 0 then c.ReadSlots <- c.ReadSlots - 1
+                true
 
 let private tcFlushReceive (s: TcpStack) (c: TcpConn) =
     if not c.ConnectDue && not c.PeerFin then
@@ -528,7 +554,10 @@ let private tcNotify (s: TcpStack) (c: TcpConn) =
             let mutable m = netMsgOf h
             m.sock <- int64 c.Socket
             m.len <- c.Credit
-            if s.Reply c.Session h = 1 then c.Credit <- 0L
+            m.arg <- int64 c.CreditedBuffers
+            if s.Reply c.Session h = 1 then
+                c.Credit <- 0L
+                c.CreditedBuffers <- 0
 
 let private tcProbeWindow (s: TcpStack) (c: TcpConn) =
     let q = c.Queue.[c.Next % tcQMax]
@@ -588,5 +617,8 @@ let tcDropNd (s: TcpStack) nd onlyV4 =
 let tcDropSession (s: TcpStack) session =
     for slot = 0 to tcMax - 1 do
         match s.Connections.[slot] with
-        | Some c when c.Session = session -> tcRelease s slot c
+        | Some c when c.Session = session ->
+            if c.State = 2 && not c.FinSent && s.RouteAlive c.Route then
+                tcSeg s c 0x14 c.Nxt kptrNull 0 |> ignore
+            tcRelease s slot c
         | _ -> ()

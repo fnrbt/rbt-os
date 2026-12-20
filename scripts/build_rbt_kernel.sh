@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage under tools/build/b run: scripts/build_rbt_kernel.sh OUT [full|net|tcp|firmware|trap]
+# Usage under tools/build/b run: scripts/build_rbt_kernel.sh OUT [full|net|tcp|webnet|firmware|trap]
 # Focused profiles select from the production manifest in order.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,9 +14,9 @@ case "$RBTC" in *.dll) RUN=(dotnet "$RBTC") ;; *) RUN=("$RBTC") ;; esac
 [[ -f ${B_PIN_OSIMG:-} ]] || { echo "EFI BUILD FAILED"; fail "B_PIN_OSIMG missing (run under b)"; }
 OSIMG=(dotnet "$B_PIN_OSIMG")
 files=("$ROOT/os/rbt_prelude.fs")
-case $profile in full|net|tcp|firmware|trap) ;; *) fail "unknown kernel profile $profile" ;; esac
+case $profile in full|net|tcp|webnet|firmware|trap) ;; *) fail "unknown kernel profile $profile" ;; esac
 manifest=$profile
-case $manifest in tcp|firmware) manifest=net ;; esac
+case $manifest in tcp|webnet|firmware) manifest=net ;; esac
 while read -r path rest; do
     [[ -n $path && $path != '#'* ]] || continue
     case $manifest:$path in
@@ -33,6 +33,7 @@ while read -r path rest; do
 done < "$ROOT/os/files.txt"
 case $profile in
     net|tcp|firmware) files+=(--define NETWORK_PROBE "$ROOT/scripts/rbt_network_main.fs") ;;
+    webnet) files+=(--define NETWORK_PROBE "$ROOT/os/web_net.fs" "$ROOT/scripts/rbt_web_net_probe.fs") ;;
     trap) files+=("$ROOT/scripts/rbt_layer_test.fs" "$ROOT/scripts/rbt_div_trap_main.fs") ;;
 esac
 if [[ $profile == tcp ]]; then files+=(--define TCP_PROBE); fi

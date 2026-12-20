@@ -1,0 +1,277 @@
+module WebNet
+
+// One synchronous browser worker per delegated endpoint. While it waits for
+// a lookup, connect, credit or read, it must also service its other streams.
+// Keep the grants until consumed; partial reads never copy a packet twice.
+type private Stream =
+    { Sock: int; Inbox: int[]
+      mutable Head: int; mutable Count: int; mutable Offset: int
+      mutable Outstanding: int; mutable Eof: bool; mutable Error: int }
+
+// Keep the sequence number on the worker heap alongside its endpoint.
+// A module-level machine integer would be shared between simultaneous apps.
+type private Client =
+    { mutable App: NetEndpoint; mutable Streams: Stream option[]; mutable Request: int64
+      mutable Wait: Event }
+
+[<PerProc>]
+let private client = { App = Unchecked.defaultof<NetEndpoint>; Streams = [||]; Request = 0L; Wait = Never }
+
+let private index sock =
+    let mutable i = 0
+    let mutable found = -1
+    while found < 0 && i < client.Streams.Length do
+        match client.Streams.[i] with
+        | None when sock = 0 -> found <- i
+        | Some s when s.Sock = sock -> found <- i
+        | _ -> ()
+        i <- i + 1
+    found
+
+let private lookup sock =
+    let i = index sock
+    if i < 0 then None else client.Streams.[i]
+
+let private post h =
+    if h <= 0 then false
+    else
+        if netRequestRoom client.App = 0 then
+            let deadline = deadlineInMs 1000L<ms>
+            while netRequestRoom client.App = 0 && not (deadlinePassed deadline) do
+                syncUntil Never (deadlineInMs 1L<ms>) |> ignore
+        if netSend client.App h = 1 then true
+        else
+            bufRelease h
+            false
+
+let private control op sock count =
+    let h = netMsgAllocWithReq op 0L
+    if h > 0 then
+        let mutable m = netMsgOf h
+        m.sock <- int64 sock
+        m.arg <- int64 count
+    post h
+
+let private event h =
+    let m = netMsgOf h
+    let op = int m.op
+    let sock = int m.sock
+    let mutable held = false
+    if op = nmWebConnect && m.status = 0L then
+        // This reply missed the deadline of its caller.
+        control nmTcpAbort sock 0 |> ignore
+    else
+        match lookup sock with
+        | None -> ()
+        | Some s ->
+            if op = nmTcpData then
+                s.Inbox.[(s.Head + s.Count) % netWebWindow] <- h
+                s.Count <- s.Count + 1
+                held <- true
+            elif op = nmTcpSent then s.Outstanding <- s.Outstanding - int m.arg
+            elif op = nmTcpEof then s.Eof <- true
+            elif op = nmTcpClosed then
+                if m.status < 0L then s.Error <- int m.status else s.Eof <- true
+    if not held then bufRelease h
+
+let private drain () =
+    let mutable h = netTryRecv client.App
+    while h > 0 do
+        event h
+        h <- netTryRecv client.App
+
+// A surface event can stop a blocked DNS, connect, send or receive. Do not
+// restart its deadline when ordinary input is queued for the next VM turn.
+let private queued = -100
+let interruptOn input =
+    client.Wait <- Choose(netRecvEvent client.App, Wrap(input, fun stop -> if stop = 0 then queued else 0))
+
+let private waitOne deadline =
+    let mutable h = syncUntil client.Wait deadline
+    while h = queued && not (deadlinePassed deadline) do h <- syncUntil client.Wait deadline
+    if netTake client.App h = 1 then h else 0
+
+let private reply op deadline =
+    let mutable result = 0
+    let mutable waiting = true
+    while waiting && not (deadlinePassed deadline) do
+        let h = waitOne deadline
+        if h <= 0 then waiting <- false
+        elif netMsgOp h = op && (netMsgOf h).req = client.Request then
+            result <- h
+            waiting <- false
+        else event h
+    result
+
+let init endpoint =
+    if client.Streams.Length <> 0 || not (netEndpointValid endpoint) then false
+    else
+        client.App <- endpoint
+        client.Wait <- netRecvEvent endpoint
+        let h = reply nmOpen (deadlineInMs 3000L<ms>)
+        let ok = h > 0 && (netMsgOf h).status = 0L
+        if h > 0 then bufRelease h
+        if ok then client.Streams <- Array.zeroCreate netWebStreams
+        else netCloseEndpoint endpoint
+        ok
+
+// Dotted decimal literals are already resolved. Reject malformed all-numeric
+// input locally instead of giving it to a DNS search path.
+let private literal (host: string) =
+    let mutable numeric = true
+    let mutable valid = true
+    let mutable ip = 0
+    let mutable octets = 0
+    let mutable value = 0
+    let mutable digits = 0
+    let mutable i = 0
+    while numeric && i <= host.Length do
+        let ch = if i = host.Length then 46 else int host.[i]
+        if ch = 46 then
+            if digits = 0 || digits > 3 || value > 255 then valid <- false
+            ip <- (ip <<< 8) ||| value
+            octets <- octets + 1
+            digits <- 0
+            value <- 0
+        elif ch >= 48 && ch <= 57 then
+            if digits < 3 then value <- value * 10 + ch - 48
+            digits <- digits + 1
+        else numeric <- false
+        i <- i + 1
+    struct (numeric, if valid && octets = 4 then ip else 0)
+
+// The result is a network-order bit pattern (127.0.0.1 = 0x7F000001).
+// Zero means lookup failure. Addresses with the high bit set are valid.
+let resolve (host: string) =
+    if client.Streams.Length = 0 || host.Length = 0 || host.Length > 254 then 0
+    else
+        let struct (numeric, ip) = literal host
+        if numeric then ip
+        elif int (strByteLen host) <> host.Length then 0 // caller supplies IDNA ASCII
+        else
+            client.Request <- client.Request + 1L
+            let h = netMsgAllocWithReq nmDns client.Request
+            if h > 0 then
+                let mutable m = netMsgOf h
+                m.len <- int64 (strCopyBytes host (netData h) (host.Length * 1<bytes>))
+            if not (post h) then 0
+            else
+                let answer = reply nmDns (deadlineInMs 6000L<ms>)
+                if answer <= 0 then 0
+                else
+                    let m = netMsgOf answer
+                    let result = if m.status = 0L then int m.ip else 0
+                    bufRelease answer
+                    result
+
+let connect (ip: int) (port: int) =
+    let slot = index 0
+    if slot < 0 then -2
+    elif ip = 0 || port <= 0 || port > 65535 then -5
+    else
+        // A numeric URL can arrive before the NIC has a DHCP address.
+        let deadline = deadlineInMs 6000L<ms>
+        let mutable result = -3
+        while result = -3 && not (deadlinePassed deadline) do
+            client.Request <- client.Request + 1L
+            let h = netMsgAllocWithReq nmWebConnect client.Request
+            if h > 0 then
+                let mutable m = netMsgOf h
+                m.ip <- int64 ip
+                m.port <- int64 port
+            if not (post h) then result <- -2
+            else
+                let answer = reply nmWebConnect deadline
+                if answer <= 0 then result <- -1
+                else
+                    let m = netMsgOf answer
+                    result <- if m.status = 0L then int m.sock else int m.status
+                    bufRelease answer
+                    if result = -3 then syncUntil Never (deadlineInMs 50L<ms>) |> ignore
+        if result > 0 then
+            client.Streams.[slot] <-
+                Some { Sock = result; Inbox = Array.zeroCreate netWebWindow; Head = 0; Count = 0
+                       Offset = 0; Outstanding = 0; Eof = false; Error = 0 }
+        result
+
+let private valid (buf: byte[]) off len = off >= 0 && len >= 0 && off <= buf.Length - len
+
+// Short writes are permitted. Count grants, not bytes: even tiny writes
+// occupy one slot until the remote TCP has acknowledged that whole buffer.
+let send sock (buf: byte[]) off len =
+    match lookup sock with
+    | Some s when valid buf off len ->
+        if len = 0 then 0
+        else
+            drain ()
+            if s.Outstanding >= 32 then
+                let deadline = deadlineInMs 15000L<ms>
+                while s.Error = 0 && s.Outstanding >= 32 && not (deadlinePassed deadline) do
+                    let h = waitOne deadline
+                    if h > 0 then event h else s.Error <- -1
+            if s.Error < 0 then s.Error
+            elif s.Outstanding >= 32 then -1
+            else
+                let n = min len netMaxData
+                let h = netMsgAllocWithReq nmTcpSend 0L
+                if h > 0 then
+                    let mutable m = netMsgOf h
+                    m.sock <- int64 sock
+                    m.len <- int64 n
+                    let dst = netData h
+                    for i = 0 to n - 1 do kWr8 dst (i * 1<bytes>) (int buf.[off + i])
+                if not (post h) then -2
+                else
+                    s.Outstanding <- s.Outstanding + 1
+                    n
+    | _ -> -5
+
+let private read wait sock (buf: byte[]) off len =
+    match lookup sock with
+    | Some s when valid buf off len ->
+        if len = 0 then 0
+        else
+            if not wait then drain ()
+            elif s.Count = 0 && not s.Eof && s.Error = 0 then
+                let deadline = deadlineInMs 15000L<ms>
+                while s.Count = 0 && not s.Eof && s.Error = 0 && not (deadlinePassed deadline) do
+                    let h = waitOne deadline
+                    if h > 0 then event h else s.Error <- -1
+                drain ()
+            let mutable copied = 0
+            let mutable consumed = 0
+            while copied < len && s.Count > 0 do
+                let h = s.Inbox.[s.Head]
+                let size = int (netMsgOf h).len
+                let n = min (size - s.Offset) (len - copied)
+                let src = netData h
+                for i = 0 to n - 1 do buf.[off + copied + i] <- byte (kRd8 src ((s.Offset + i) * 1<bytes>))
+                copied <- copied + n
+                s.Offset <- s.Offset + n
+                if s.Offset = size then
+                    bufRelease h
+                    s.Offset <- 0
+                    s.Head <- (s.Head + 1) % netWebWindow
+                    s.Count <- s.Count - 1
+                    consumed <- consumed + 1
+            if consumed > 0 && not s.Eof && s.Error = 0 && not (control nmWebRead sock consumed) then s.Error <- -2
+            if copied > 0 then copied
+            elif s.Error < 0 then s.Error
+            elif s.Eof then 0
+            elif wait then -1
+            else -11
+    | _ -> -5
+
+let recv sock buf off len = read true sock buf off len
+let tryRecv sock buf off len = read false sock buf off len
+
+let close sock =
+    let i = index sock
+    if i >= 0 then
+        match client.Streams.[i] with
+        | None -> ()
+        | Some s ->
+            client.Streams.[i] <- None
+            for j = 0 to s.Count - 1 do bufRelease s.Inbox.[(s.Head + j) % netWebWindow]
+            control (if s.Error = 0 then nmTcpClose else nmTcpAbort) sock 0 |> ignore
+            drain ()
