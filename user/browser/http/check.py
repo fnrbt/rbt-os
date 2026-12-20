@@ -4,6 +4,8 @@ import gzip
 import os
 from pathlib import Path
 import random
+import select
+import socket
 import socketserver
 import ssl
 import struct
@@ -14,27 +16,108 @@ import time
 import zlib
 
 HERE = Path(__file__).resolve().parent
-TLS = HERE.parent / 'tls'
 NAVIGATE, EMBED, CORS = 1, 2, 3
 BAD_URL, DENIED, PROTOCOL, TOO_LARGE, CANCELLED, ENCODING = -1, -2, -5, -6, -7, -9
 
 
-def build():
+class TlsProxy(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, cafile):
+        self.ctx = ssl.create_default_context(cafile=cafile)
+        super().__init__(('127.0.0.1', 0), TlsProxyHandler)
+        self.port = self.server_address[1]
+        threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
+
+    def __exit__(self, *exc):
+        self.shutdown()
+        super().__exit__(*exc)
+
+
+class TlsProxyHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        cli = self.request
+        cli.settimeout(5)
+        try:
+            hdr = cli.recv(3)
+            if len(hdr) < 3:
+                return
+            port, hlen = struct.unpack('>HB', hdr)
+            host = b''
+            while len(host) < hlen:
+                chunk = cli.recv(hlen - len(host))
+                if not chunk:
+                    return
+                host += chunk
+            try:
+                raw = socket.create_connection(('127.0.0.1', port), timeout=5)
+                tls = self.server.ctx.wrap_socket(raw, server_hostname=host.decode('ascii'))
+            except Exception:
+                cli.sendall(b'\x00')
+                return
+            cli.sendall(b'\x01')
+            tls.setblocking(False)
+            cli_closed = False
+            with tls:
+                while True:
+                    rlist = [tls] if cli_closed else [cli, tls]
+                    ready, _, _ = select.select(rlist, [], [], 5)
+                    if not ready:
+                        break
+                    if cli in ready:
+                        data = cli.recv(4096)
+                        if not data:
+                            cli_closed = True
+                            tls.setblocking(True)
+                            tls.settimeout(5)
+                            try:
+                                tls.unwrap()
+                            except Exception:
+                                pass
+                            break
+                        tls.setblocking(True)
+                        tls.settimeout(5)
+                        tls.sendall(data)
+                        tls.setblocking(False)
+                    if tls in ready:
+                        try:
+                            data = tls.recv(4096)
+                        except ssl.SSLWantReadError:
+                            continue
+                        if not data:
+                            break
+                        cli.sendall(data)
+        except Exception as e:
+            print('TlsProxyHandler error:', repr(e), flush=True)
+        finally:
+            cli.close()
+
+
+def make_certs():
     def openssl(*args):
         subprocess.run(['openssl', *args], check=True, stderr=subprocess.PIPE)
 
     key = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes']
     openssl('req', '-x509', *key, '-keyout', 'root.key', '-out', 'root.pem', '-subj', '/CN=TestCA',
-            '-addext', 'basicConstraints=critical,CA:TRUE', '-days', '2')
+            '-addext', 'basicConstraints=critical,CA:TRUE',
+            '-addext', 'keyUsage=critical,keyCertSign',
+            '-addext', 'subjectKeyIdentifier=hash', '-days', '2')
     openssl('req', '-new', *key, '-keyout', 'leaf.key', '-out', 'req.pem', '-subj', '/CN=a.test')
-    Path('extensions').write_text('subjectAltName=DNS:a.test\nbasicConstraints=critical,CA:FALSE\n')
+    Path('extensions').write_text(
+        'subjectAltName=DNS:a.test\nbasicConstraints=critical,CA:FALSE\n'
+        'keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n'
+        'authorityKeyIdentifier=keyid\n')
     openssl('x509', '-req', '-in', 'req.pem', '-CA', 'root.pem', '-CAkey', 'root.key',
             '-CAcreateserial', '-extfile', 'extensions', '-days', '2', '-out', 'leaf.pem')
-    subprocess.run(['bash', TLS / 'build.sh', 'tls.a', 'root.pem'], check=True)
+
+
+def build(tls_port):
     subprocess.run(['gcc', '-std=gnu11', '-O2', '-ffreestanding', '-fno-stack-protector', '-fno-pie',
                     '-no-pie', '-nostdlib', '-static', '-mcmodel=large', '-Wall', '-Wextra', '-Werror',
+                    f'-DTLS_SHIM_PORT={tls_port}',
                     '-Wl,-Ttext-segment=0x8000100000,--build-id=none', HERE / 'http.c', HERE / 'probe.c',
-                    'tls.a', '-o', 'probe'], check=True)
+                    '-o', 'probe'], check=True)
 
 
 class Server(socketserver.TCPServer):
@@ -236,9 +319,11 @@ def check(probe, plain, secure):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         os.chdir(tmp)
-        build()
-        with Server() as plain, Server(True) as secure, subprocess.Popen(
-                ['./probe'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as probe:
-            check(probe, plain, secure)
-            probe.stdin.close()
-            assert probe.wait(timeout=3) == 0
+        make_certs()
+        with TlsProxy('root.pem') as proxy:
+            build(proxy.port)
+            with Server() as plain, Server(True) as secure, subprocess.Popen(
+                    ['./probe'], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as probe:
+                check(probe, plain, secure)
+                probe.stdin.close()
+                assert probe.wait(timeout=3) == 0

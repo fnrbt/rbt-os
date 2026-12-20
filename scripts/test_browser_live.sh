@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # On the KVM host: bash scripts/test_browser_live.sh certs "$WORKDIR"
-# BROWSER_CA_BUNDLE="$WORKDIR/ca.pem" bash user/browser/guest.sh "$image" --live
+# bash user/browser/guest.sh "$image" --live
 # Fixture-only check (no VM): bash scripts/test_browser_live.sh fixtures "$WORKDIR"
 # WORKDIR=... OS_EFI=... HOME_RBO=... COMPOSIT_RBO=... BROWSER_IMAGE=... \
-#   [MEDIA_IMAGE=...] bash scripts/test_browser_live.sh
+#   [BROWSER_CA_BUNDLE=...] [MEDIA_IMAGE=...] bash scripts/test_browser_live.sh
 # MEDIA_IMAGE enables stills + muted H.264. BROWSER_MOVIE=0 tests only stills.
 # BROWSER_AUDIO=1 needs an image with a JS compiler for the unmute gesture.
 # BROWSER_FONT can supply a local TTF instead of DejaVu Sans Mono.
@@ -59,6 +59,7 @@ elif [[ $# == 0 ]]; then
     home=$(realpath -e -- "${HOME_RBO:?supply a compiled Home application}")
     package=$(realpath -e -- "${COMPOSIT_RBO:-${home%/*}/Composit.rbo}")
     browser=$(realpath -e -- "${BROWSER_IMAGE:?supply the --live browser image}")
+    ca=$(realpath -e -- "${BROWSER_CA_BUNDLE:-$work/ca.pem}")
     qemu=$(realpath -e -- "${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}")
     seconds=${TIMEOUT:-240}
     install -Dm644 "$efi" "$work/esp/EFI/BOOT/BOOTX64.EFI"
@@ -76,6 +77,7 @@ elif [[ $# == 0 ]]; then
           -fw_cfg "name=opt/fsc/home,file=${home//,/,,}"
           -fw_cfg "name=opt/fsc/compositor,file=${package//,/,,}"
           -fw_cfg "name=opt/fsc/browser-image,file=${browser//,/,,}"
+          -fw_cfg "name=opt/fsc/browser-ca,file=${ca//,/,,}"
           -fw_cfg name=opt/fsc/browser-live,string=1)
     if [[ ${BROWSER_STORAGE:-0} == 1 ]]; then
         seed=$(mktemp -d "$work/seed.XXXXXXXX")

@@ -95,7 +95,8 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
                 | BootObject bytes -> bufFrozenShare bytes child
                 | Linked code -> CompositImage.share code child
             let decoder = match bound with Some { Web = Some w } -> w.Decoder | _ -> noFrozenBuf
-            if not (shared && bufFrozenShare nt child && bufFrozenShare browser child && bufFrozenShare decoder child) then None
+            let trust = match bound with Some { Web = Some w } -> w.TrustAnchors | _ -> noFrozenBuf
+            if not (shared && bufFrozenShare nt child && bufFrozenShare browser child && bufFrozenShare decoder child && bufFrozenShare trust child) then None
             elif (match program with Some code -> not (boxShare code child) | _ -> false) then None
             else
                 Some { Display = display; Width = width; Height = height; Depth = depth; ChildLimit = childLimit; Vault = env
@@ -114,7 +115,9 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
         Option.iter (fun r ->
             bufFrozenReclaim r.Nt child
             bufFrozenReclaim r.Browser child
-            Option.iter (fun (w: WebHost.Grants) -> bufFrozenReclaim w.Decoder child) r.Web) resources
+            Option.iter (fun (w: WebHost.Grants) ->
+                bufFrozenReclaim w.Decoder child
+                bufFrozenReclaim w.TrustAnchors child) r.Web) resources
         endpointAbort child
     // Wisp and its framebuffer live in the package's separate moving heap.
     // The adapter needs one package during linking, then only cached chrome.
@@ -147,7 +150,9 @@ let rec private run (session: Session) =
     | Some r ->
         if not (bufFrozenTake r.Nt) then failwith "NT media"
         if not (bufFrozenTake r.Browser) then failwith "browser media"
-        Option.iter (fun (w: WebHost.Grants) -> if not (bufFrozenTake w.Decoder) then failwith "decoder media") r.Web
+        Option.iter (fun (w: WebHost.Grants) ->
+            if not (bufFrozenTake w.Decoder) then failwith "decoder media"
+            if not (bufFrozenTake w.TrustAnchors) then failwith "browser trust anchors") r.Web
         HvCompose.takeLinux r.Linux
     | None -> ()
     let code =
@@ -194,7 +199,9 @@ let rec private run (session: Session) =
     Option.iter (fun r ->
         bufFrozenRelease r.Nt
         bufFrozenRelease r.Browser
-        Option.iter (fun (w: WebHost.Grants) -> bufFrozenRelease w.Decoder) r.Web) session.Resources
+        Option.iter (fun (w: WebHost.Grants) ->
+            bufFrozenRelease w.Decoder
+            bufFrozenRelease w.TrustAnchors) r.Web) session.Resources
 
 and private desktop (session: Session) instance initial target (bindings: byte[]) =
     let mutable image = initial

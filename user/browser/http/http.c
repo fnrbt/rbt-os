@@ -1,7 +1,6 @@
 /* Freestanding HTTP/1.1 GET. One connection per hop: no ambient credentials,
  * proxy, connection pool or speculative read past the framed message. */
 #include "http.h"
-#include "../tls/tls.h"
 
 static void copy(void *dst, const void *src, unsigned n) {
     unsigned char *d = dst;
@@ -164,7 +163,7 @@ static int transmit(unsigned n) {
     while (sent < n) {
         if (web_cancelled()) return HTTP_CANCELLED;
         const char *p = tx.request+sent;
-        long k = tx.secure ? tls_write(tx.fd,p,n-sent) : web_write(tx.fd,p,n-sent);
+        long k = web_write(tx.fd,p,n-sent);
         if (k <= 0) return web_cancelled() ? HTTP_CANCELLED : HTTP_NETWORK;
         sent += k;
     }
@@ -173,7 +172,7 @@ static int transmit(unsigned n) {
 
 static int refill(void) {
     if (web_cancelled()) return HTTP_CANCELLED;
-    long n = tx.secure ? tls_read(tx.fd,tx.input,sizeof tx.input) : transport_read(tx.fd,tx.input,sizeof tx.input);
+    long n = transport_read(tx.fd,tx.input,sizeof tx.input);
     if (n < 0) return web_cancelled() ? HTTP_CANCELLED : HTTP_NETWORK;
     tx.pos = 0;
     tx.end = n;
@@ -472,19 +471,15 @@ static int fetch(const char *url, const char *origin, unsigned flags) {
             }
         }
         if (!put(&b,"\r\n")) return HTTP_TOO_LARGE;
-        long fd = web_open(a.host,a.port);
+        long fd = secure ? web_open_tls(a.host,a.port) : web_open(a.host,a.port);
+        if (fd == -2 && secure) return web_cancelled() ? HTTP_CANCELLED : HTTP_TLS;
         if (fd < 0) return web_cancelled() ? HTTP_CANCELLED : HTTP_NETWORK;
         if (fd > __INT_MAX__) { web_close(fd); return HTTP_NETWORK; }
         tx.fd = fd;
         tx.secure = secure;
         tx.pos = tx.end = 0;
-        if (secure && tls_open(tx.fd,a.host,transport_read) != 0) {
-            web_close(fd);
-            return web_cancelled() ? HTTP_CANCELLED : HTTP_TLS;
-        }
         err = transmit(b.n);
         if (!err) err = receive(&a,target,flags,request_origin,anonymous,entry);
-        if (secure) tls_close(tx.fd);
         web_close(fd);
         if (web_cancelled()) return HTTP_CANCELLED;
         if (err < 0) return err;

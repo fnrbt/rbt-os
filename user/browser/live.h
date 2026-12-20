@@ -7,6 +7,7 @@ static long text_length(const char *s) {
     return n;
 }
 long web_open(const char *host,unsigned port) { return call(507,(long)host,text_length(host),port); }
+long web_open_tls(const char *host,unsigned port) { return call(513,(long)host,text_length(host),port); }
 long web_read(long fd,void *buf,unsigned n) { return call(0,fd,(long)buf,n); }
 long web_try_read(long fd,void *buf,unsigned n) { return call(511,fd,(long)buf,n); }
 long web_write(long fd,const void *buf,unsigned n) { return call(1,fd,(long)buf,n); }

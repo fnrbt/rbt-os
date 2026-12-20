@@ -1074,6 +1074,7 @@ if componentProbe then umComponentStart userBoot.Gate
 // One immutable engine image for the initial browser and any launches from Home.
 let private browserImage = if nativeWeb then BrowserApp.readGuest () else noFrozenBuf
 let private decoderImage = if liveWeb || mediaProbe then Media.readGuest () else noFrozenBuf
+let private browserCa = if liveWeb then BrowserApp.readTrustAnchors () else noFrozenBuf
 if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
 if web && not rootEnv then
     let struct (client, _) = webLane
@@ -1159,7 +1160,7 @@ if home || directEditor then
         else None
     let linux = if homeLinux then HvCompose.linux hvInput hvDiskLabels storageBoot.HvReceive network.guests else None
     let grants: WebHost.Grants option =
-        if liveWeb then Some { Network = network.web; Decoder = decoderImage; Audio = browserAudio }
+        if liveWeb then Some { Network = network.web; Decoder = decoderImage; TrustAnchors = browserCa; Audio = browserAudio }
         else None
     Home.start client directEditor installs userBoot.Gate linux browserImage grants wallClock initialFreePages
 elif rootEnv then
@@ -1179,6 +1180,7 @@ elif rootEnv then
         RootEnv.startApps clients (AppHost.readPages appFile) memory (fwcfgFind "opt/fsc/revoke-document" <> 0)
 if not (rootEnv && web) then bufFrozenRelease browserImage
 bufFrozenRelease decoderImage
+bufFrozenRelease browserCa
 let recTriggerRing = recBoot recPlan recVfsRing
 startFirmwareTest storageBoot.Started firmware.Test
 

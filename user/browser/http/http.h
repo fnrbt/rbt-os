@@ -4,6 +4,7 @@
 /* All operations run on the VM thread. Zero read means EOF; negative results
  * are failures except -EAGAIN from a nonblocking read. */
 long web_open(const char *host, unsigned port);
+long web_open_tls(const char *host, unsigned port);
 long web_read(long fd, void *buf, unsigned n);
 long web_try_read(long fd, void *buf, unsigned n);
 long web_write(long fd, const void *buf, unsigned n);

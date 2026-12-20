@@ -72,17 +72,19 @@ On an Intel KVM host with QEMU, OVMF, FFmpeg, Pillow and a pinned EFI:
 export WORKDIR=$(mktemp -d)
 bash scripts/test_browser_live.sh certs "$WORKDIR"
 export BROWSER_IMAGE=$WORKDIR/live.pages MEDIA_IMAGE=$WORKDIR/worker.elf
-BROWSER_CA_BUNDLE=$WORKDIR/ca.pem bash user/browser/guest.sh "$BROWSER_IMAGE" --live
+bash user/browser/guest.sh "$BROWSER_IMAGE" --live
 bash user/media/build.sh ../browser/media "$MEDIA_IMAGE"
 bash user/home/build.sh "$WORKDIR"
 OS_EFI=$(tools/build/b path efi) HOME_RBO=$WORKDIR/home.rbo \
-  BROWSER_STORAGE=1 bash scripts/test_browser_live.sh
+  BROWSER_CA_BUNDLE=$WORKDIR/ca.pem BROWSER_STORAGE=1 bash scripts/test_browser_live.sh
 ```
 
 The test starts private DNS and HTTP(S) origins in network and mount
-namespaces. The fixture CA is for those origins only. For public sites
-build a separate image with a trusted PEM bundle. The guest uses IPv4,
-HTTP/1.1 and TLS 1.2; it isn't a general compatibility or security test.
+namespaces. The fixture CA is passed explicitly via `opt/fsc/browser-ca` for
+those origins only; no trust anchors are compiled into the guest image. For
+public sites pass a trusted PEM bundle via `BROWSER_CA_BUNDLE`. The guest uses
+IPv4, HTTP/1.1, and native `rbt-tls` (TLS 1.2/1.3) backed by `rbt-crypto`.
+It isn't a general compatibility or security test.
 Live pages have no JavaScript compiler. Downloaded scripts and modules are
 rejected; only packaged documents can use ahead-of-time compiled scripts.
 

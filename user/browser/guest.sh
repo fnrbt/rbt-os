@@ -7,7 +7,6 @@ output=$(realpath -m -- "$1")
 live=false
 if [[ ${2:-} == --live ]]; then
     live=true
-    roots=$(realpath -- "${BROWSER_CA_BUNDLE:?pass a trusted PEM root bundle}")
     html=
 else
     html=$(realpath -- "${2:-$here/tile.html}")
@@ -19,7 +18,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export TMPDIR=$work DOTNET_PROCESSOR_COUNT=${DOTNET_PROCESSOR_COUNT:-2}
 cd "$work"
-if $live; then bash "$here/tls/build.sh" tls.a "$roots"; fi
 dotnet build "$here/EngineImage.fsproj" -p:BrowserBin="$app" -p:LiveBrowser="$live" --artifacts-path "$work/out" --nologo -v:q
 dotnet "$work/out/bin/EngineImage/debug/EngineImage.dll" "$html" "$work/engine.pages"
 if $live && [[ ${CHECK_BROWSER_RESOURCES:-0} == 1 ]]; then

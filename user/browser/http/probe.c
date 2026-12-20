@@ -15,6 +15,20 @@ long web_open(const char *host, unsigned port) {
     if (fd >= 0 && call(42,fd,(long)addr,sizeof addr)) { web_close(fd); return -1; }
     return fd;
 }
+long web_open_tls(const char *host, unsigned port) {
+    unsigned hlen = 0;
+    while (host[hlen]) hlen++;
+    if (!hlen || hlen > 253) return -1;
+    unsigned char addr[16] = {2,0,TLS_SHIM_PORT>>8,TLS_SHIM_PORT&255,127,0,0,1};
+    long fd = call(41,2,1,0);
+    if (fd < 0) return -1;
+    if (call(42,fd,(long)addr,sizeof addr)) { web_close(fd); return -1; }
+    unsigned char hdr[3] = {port>>8, port&255, hlen};
+    if (call(1,fd,(long)hdr,3) != 3 || call(1,fd,(long)host,hlen) != (long)hlen) { web_close(fd); return -1; }
+    unsigned char ok = 0;
+    if (call(0,fd,(long)&ok,1) != 1 || ok != 1) { web_close(fd); return -2; }
+    return fd;
+}
 void web_close(long fd) { call(3,fd,0,0); }
 long web_read(long fd, void *buf, unsigned n) { return call(0,fd,(long)buf,n > 37 ? 37 : n); }
 long web_try_read(long fd, void *buf, unsigned n) {

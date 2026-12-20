@@ -333,6 +333,35 @@ let cryptoEd25519Pubkey (pub: int64) (sk: int64) (feat: int) : int = 0
 let cryptoEd25519Sign (sigOut: int64) (sk: int64) (msg: int64) (len: int) (feat: int) : int = 0
 [<CompilerIntrinsic("crypto_ed25519_verify")>]
 let cryptoEd25519Verify (sigIn: int64) (pub: int64) (msg: int64) (len: int) (feat: int) : int = 0
+// Target-neutral CryptoMasm routines (P-384, P-521, RFC 6979 ECDSA sign, CT RSA-CRT sign)
+[<CompilerIntrinsic("crypto_p256_ecdsa_sign")>]
+let cryptoP256EcdsaSign (sigOut: int64) (scalar: int64) (digest: int64) (digestLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_p384_scalar_check")>]
+let cryptoP384ScalarCheck (s: int64) : int = 0
+[<CompilerIntrinsic("crypto_p384_base_mul")>]
+let cryptoP384BaseMul (out: int64) (scalar: int64) : int = 0
+[<CompilerIntrinsic("crypto_p384_mul")>]
+let cryptoP384Mul (out: int64) (scalar: int64) (point: int64) : int = 0
+[<CompilerIntrinsic("crypto_p384_ecdsa_verify")>]
+let cryptoP384EcdsaVerify (sigIn: int64) (pub: int64) (hash: int64) (hashLen: int) : int = 0
+[<CompilerIntrinsic("crypto_p384_ecdsa_sign")>]
+let cryptoP384EcdsaSign (sigOut: int64) (scalar: int64) (digest: int64) (digestLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_p521_scalar_check")>]
+let cryptoP521ScalarCheck (s: int64) : int = 0
+[<CompilerIntrinsic("crypto_p521_base_mul")>]
+let cryptoP521BaseMul (out: int64) (scalar: int64) : int = 0
+[<CompilerIntrinsic("crypto_p521_mul")>]
+let cryptoP521Mul (out: int64) (scalar: int64) (point: int64) : int = 0
+[<CompilerIntrinsic("crypto_p521_ecdsa_verify")>]
+let cryptoP521EcdsaVerify (sigIn: int64) (pub: int64) (hash: int64) (hashLen: int) : int = 0
+[<CompilerIntrinsic("crypto_p521_ecdsa_sign")>]
+let cryptoP521EcdsaSign (sigOut: int64) (scalar: int64) (digest: int64) (digestLen: int) (feat: int) : int = 0
+[<CompilerIntrinsic("crypto_rsa_private_crt")>]
+let cryptoRsaPrivateCrt (out: int64) (inp: int64) (nLen: int) (crtKey: int64) : int = 0
+[<CompilerIntrinsic("crypto_rsa_pkcs1_sign")>]
+let cryptoRsaPkcs1Sign (sigOut: int64) (nLen: int) (crtKey: int64) (digest: int64) (hashAlg: int) : int = 0
+[<CompilerIntrinsic("crypto_rsa_pss_sign")>]
+let cryptoRsaPssSign (sigOut: int64) (nLen: int) (crtKey: int64) (mHash: int64) (hashAlg: int) (salt: int64) (saltLen: int) (feat: int) : int = 0
 
 // ============================================================================
 // UTF-8 strings (rbt FSharpNativeRuntime stringPack; track RB5).

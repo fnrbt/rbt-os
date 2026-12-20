@@ -333,7 +333,9 @@ let private run (gate, epoch, port, env, image, live: WebHost.Ports option) =
     bufCapStrict ()
     if not (bufFrozenTake image) then failwith "browser engine grant"
     let decoder = match live with None -> noFrozenBuf | Some ports -> ports.Decoder
+    let trustAnchors = match live with None -> noFrozenBuf | Some ports -> ports.TrustAnchors
     if not (bufFrozenTake decoder) then failwith "browser decoder grant"
+    if not (bufFrozenTake trustAnchors) then failwith "browser trust anchor grant"
     let w, h = if live.IsSome then 800, 590 else BrowserPaint.width, BrowserPaint.height
     match RawSurface.openClient port w h with
     | None -> putS "[WEB] FAIL window\n"
@@ -346,7 +348,7 @@ let private run (gate, epoch, port, env, image, live: WebHost.Ports option) =
                 match layout with
                 | Some plan ->
                     let download = Option.map (fun root -> CapRpc.byName root "resolve" (CapRpc.Text "download")) env
-                    let result = WebHost.run gate ports surface store download (startDocument gate epoch image plan)
+                    let result = WebHost.run gate epoch ports surface store download (startDocument gate epoch image plan)
                     Option.iter (fun value -> CapRpc.release value |> ignore) download
                     result
                 | None -> putS "[WEB] rejected native engine image\n"; false
@@ -358,6 +360,7 @@ let private run (gate, epoch, port, env, image, live: WebHost.Ports option) =
         Option.iter (fun value -> CapRpc.release value |> ignore) store
         RawSurface.retire surface
         putS (if ok then "[WEB] closed\n" else "[WEB] FAIL profile or frame\n")
+    bufFrozenRelease trustAnchors
     bufFrozenRelease decoder
     bufFrozenRelease image
     Option.iter (fun root -> CapRpc.release root |> ignore) env
@@ -369,12 +372,17 @@ let readGuest () =
     if size <> 0<bytes> && image = noFrozenBuf then failwith "browser engine image"
     image
 
+let readTrustAnchors () =
+    fwBootObject "opt/fsc/browser-ca" (256 * 4096)
+
 let private launch gate epoch port provider image (live: WebHost.Grants option) =
     let window = if live.IsSome then 134217728L<bytes> else 1048576L<bytes>
     let abort child =
         endpointAbort child
         bufFrozenReclaim image child
-        Option.iter (fun (grants: WebHost.Grants) -> bufFrozenReclaim grants.Decoder child) live
+        Option.iter (fun (grants: WebHost.Grants) ->
+            bufFrozenReclaim grants.Decoder child
+            bufFrozenReclaim grants.TrustAnchors child) live
     let id =
         spawnWithWiring "browser" 0 (heapSize window) 524288L<bytes>
             (fun child ->

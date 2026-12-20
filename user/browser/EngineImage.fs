@@ -268,7 +268,7 @@ let main args =
                 "-static"; "-mcmodel=large"; "-Wall"; "-Wextra"; "-Werror"; "-I."; "-Wl,-Ttext-segment=0x8000100000,--build-id=none";
                 Path.Combine(__SOURCE_DIRECTORY__,"client.c")
 #if LIVE_BROWSER
-                "-DRBT_LIVE"; Path.Combine(__SOURCE_DIRECTORY__,"http/http.c"); "tls.a"
+                "-DRBT_LIVE"; Path.Combine(__SOURCE_DIRECTORY__,"http/http.c")
 #endif
                 "-o"; "client"] do cc.ArgumentList.Add arg
     use build = Process.Start cc

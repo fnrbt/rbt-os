@@ -12,8 +12,8 @@ type Machine =
       State: KPtr
       Dispose: unit -> unit }
 
-type Grants = { Network: WebFactory; Decoder: FrozenBuf; Audio: WebAudio.Factory option }
-type Ports = { Connection: NetEndpoint; Decoder: FrozenBuf; Audio: WebAudio.Port option }
+type Grants = { Network: WebFactory; Decoder: FrozenBuf; TrustAnchors: FrozenBuf; Audio: WebAudio.Factory option }
+type Ports = { Connection: NetEndpoint; Decoder: FrozenBuf; TrustAnchors: FrozenBuf; Audio: WebAudio.Port option }
 
 let move (grants: Grants) child =
     { grants with Network = netMoveWebFactory grants.Network child false
@@ -21,10 +21,16 @@ let move (grants: Grants) child =
 
 let bind (grants: Grants) child =
     if not (bufFrozenShare grants.Decoder child) then None
+    elif not (bufFrozenShare grants.TrustAnchors child) then
+        bufFrozenReclaim grants.Decoder child
+        None
     else
         let ep = netWebDelegate grants.Network child
-        if not (netEndpointValid ep) then None
-        else Some { Connection = ep; Decoder = grants.Decoder
+        if not (netEndpointValid ep) then
+            bufFrozenReclaim grants.Decoder child
+            bufFrozenReclaim grants.TrustAnchors child
+            None
+        else Some { Connection = ep; Decoder = grants.Decoder; TrustAnchors = grants.TrustAnchors
                     Audio = Option.bind (fun factory -> WebAudio.delegatePort factory child) grants.Audio }
 
 let private transfer machine va writing count consume =
@@ -78,7 +84,7 @@ type private Tab =
       mutable Due: Deadline; mutable Waiting: bool; mutable Ready: bool
       Dispatch: int64 -> int64 -> int64 -> int64 -> int64 }
 
-let private makeTab gate (ports: Ports) chrome machine id url cancelled =
+let private makeTab gate (ports: Ports) anchors nowSec chrome machine id url cancelled =
     let display = WebPaint.create ()
     let media = WebMedia.create gate ports.Decoder ports.Audio
     let reply = Array.zeroCreate<byte> 65536
@@ -86,12 +92,18 @@ let private makeTab gate (ports: Ports) chrome machine id url cancelled =
     let header = Array.zeroCreate<byte> 40
     let field i = Rbt.Stdlib.BitConverter.ToInt64(header,i*8)
     let sockets = Array.zeroCreate<int> netWebStreams
+    let tlsConns : WebTls.Conn option[] = Array.create netWebStreams None
     let mutable source = 0L
     let mutable sourceSize = 0
     let mutable location = url
     let mutable title = ""
     let mutable ops: byte[] = [||]
     let closeSocket i =
+        match tlsConns.[i] with
+        | Some c ->
+            WebTls.close c
+            tlsConns.[i] <- None
+        | None -> ()
         if sockets.[i] > 0 then
             WebNet.close sockets.[i]
             sockets.[i] <- 0
@@ -107,9 +119,10 @@ let private makeTab gate (ports: Ports) chrome machine id url cancelled =
     let respond va n =
         if n <= 0 || n > reply.Length || not (bytes machine va true reply n) then -1L else int64 n
     let dispatch nr a b c =
-        let socket = if a >= 3L && a < 3L + int64 sockets.Length then sockets.[int a-3] else 0
+        let slot = if a >= 3L && a < 3L + int64 sockets.Length then int a - 3 else -1
+        let socket = if slot >= 0 then sockets.[slot] else 0
         match nr with
-        | 507L when b > 0L && b <= 253L && c > 0L && c <= 65535L ->
+        | (507L | 513L) when b > 0L && b <= 253L && c > 0L && c <= 65535L ->
             let mutable i = 0
             while i < sockets.Length && sockets.[i] <> 0 do i <- i+1
             if i = sockets.Length then -1L
@@ -117,15 +130,34 @@ let private makeTab gate (ports: Ports) chrome machine id url cancelled =
                 let host = text machine a b
                 let ip = if host = "" then 0 else WebNet.resolve host
                 let sock = if ip = 0 then -1 else WebNet.connect ip (int c)
-                if sock <= 0 then -1L else sockets.[i] <- sock; int64 i + 3L
-        | 3L when socket > 0 -> closeSocket (int a-3); 0L
+                if sock <= 0 then -1L
+                elif nr = 513L then
+                    match WebTls.openClient anchors nowSec sock host with
+                    | Some conn ->
+                        sockets.[i] <- sock
+                        tlsConns.[i] <- Some conn
+                        int64 i + 3L
+                    | None ->
+                        WebNet.close sock
+                        -2L
+                else
+                    sockets.[i] <- sock
+                    int64 i + 3L
+        | 3L when socket > 0 -> closeSocket slot; 0L
         | 0L | 511L when socket > 0 && c >= 0L ->
             let count = int (min 65536L c)
-            let n = if nr = 0L then WebNet.recv socket reply 0 count else WebNet.tryRecv socket reply 0 count
+            let n =
+                match tlsConns.[slot] with
+                | Some conn -> WebTls.read (nr = 0L) conn reply 0 count
+                | None -> if nr = 0L then WebNet.recv socket reply 0 count else WebNet.tryRecv socket reply 0 count
             if n <= 0 then int64 n else respond b n
         | 1L when socket > 0 && c >= 0L ->
             let n = int (min c (int64 netMaxData))
-            if bytes machine b false request n then int64 (WebNet.send socket request 0 n) else -1L
+            if bytes machine b false request n then
+                match tlsConns.[slot] with
+                | Some conn -> int64 (WebTls.write conn request 0 n)
+                | None -> int64 (WebNet.send socket request 0 n)
+            else -1L
         | 1L when a = 2L && c > 0L ->
             let n = int (min c 1024L)
             if not (bytes machine b false request n) then -1L
@@ -290,7 +322,9 @@ let private remember store url =
                 bufFrozenRelease b
     | _ -> ()
 
-let run gate (ports: Ports) surface store download start =
+let run gate (epoch: int64) (ports: Ports) surface store download start =
+    let anchors = WebTls.loadAnchors ports.TrustAnchors
+    let nowSec () = (int64 (nowUs ()) + epoch * 1000L) / 1000000L
     let chrome = BrowserChrome.create 800 ""
     let tabs = Array.create 4 None
     let current () =
@@ -353,7 +387,7 @@ let run gate (ports: Ports) surface store download start =
                     match start () with
                     | None -> putS "[WEB] no document memory\n"
                     | Some machine ->
-                        let tab = makeTab gate ports chrome machine action.TabId action.Url cancel
+                        let tab = makeTab gate ports anchors nowSec chrome machine action.TabId action.Url cancel
                         tabs.[i] <- Some tab
                         step tab 0 0
                         if tab.Ready && not interrupted && running then remember store action.Url
