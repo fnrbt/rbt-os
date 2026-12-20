@@ -49,7 +49,5 @@ trap 'rm -rf "$r" "$out/initrd.gz"' EXIT
     -no-reboot -display none -monitor none -serial "file:$out/serial.log" \
     -device intel-iommu,caching-mode=on,intremap=on -device edu,addr=06.0,dma_mask=0xffffffffffffffff \
     -kernel "$VMLINUZ" -initrd "$out/initrd.gz" -append 'console=ttyS0 rdinit=/init intel_iommu=on iommu.strict=1 panic=-1' \
-    -trace "enable=vtd_dmar_translate,file=$out/trace"
-grep -F 'EDU-DMA-OK 4096' "$out/serial.log"
-grep -F 'EDU-VFIO-UNMAP-OK' "$out/serial.log"
-for addr in 400000000 400001000; do grep -m1 -E "vtd_dmar_translate dev 00:06\.0+ iova 0x0*$addr -> gpa " "$out/trace"; done
+    -trace "enable=vtd_dmar_*,file=$out/trace"
+python3 -I harness/hv/edu_check.py "$out" 1 vfio

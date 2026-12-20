@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from managed_check import (MARKER_OFFSET, check_persisted, check_trace, disk_counter,
+from managed_check import (MARKER_OFFSET, check_persisted, check_records, check_trace, disk_counter,
                            disk_trace, no_guest_failure, require)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/storage"))
@@ -18,11 +18,15 @@ from qemu_session import qmp, stop_process
 
 
 class Guest:
-    def __init__(self, stack, qemu, kernel, work, guest, image, cow, phase):
+    def __init__(self, stack, qemu, kernel, work, guest, image, cow, phase, managed_io):
         self.guest = guest
         self.log = work / f"oracle-{guest}-{phase}.log"
         self.log.write_bytes(b"")
         cmdline = "console=ttyS0 rdinit=/init printk.time=0 loglevel=7"
+        network = "user,id=net,restrict=on"
+        if managed_io:
+            cmdline += " hvmanagedio=1"
+            network += f",net=10.0.{100 + guest}.0/24,host=10.0.{100 + guest}.1"
         if cow:
             cmdline += " hvcow=1"
             block = ["-drive", f"file={image},format=qcow2,if=none,id=guestdisk"]
@@ -41,7 +45,7 @@ class Guest:
                 "-display", "none", "-nodefaults", "-monitor", "none", "-serial", f"file:{self.log}",
                 "-chardev", f"socket,id=qmp,fd={fd}", "-mon", "chardev=qmp,mode=control",
                 "-kernel", kernel, "-initrd", str(work / "initrd.gz"), "-append", cmdline, *block,
-                "-device", "virtio-blk-pci,drive=guestdisk", "-netdev", "user,id=net,restrict=on",
+                "-device", "virtio-blk-pci,drive=guestdisk", "-netdev", network,
                 "-device", f"virtio-net-pci,netdev=net,mac=52:54:00:12:34:{56 + guest}",
             ], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, pass_fds=(fd,))
         stack.callback(stop_process, self.proc)
@@ -107,9 +111,10 @@ def offline_counter(work, guest, image, cow):
 
 
 def exercise(qemu, kernel, work, cow, deadline, images, phase, initial, forced=False):
+    managed_io = forced and not cow
     with ExitStack() as stack:
         def start(guest, label):
-            return Guest(stack, qemu, kernel, work, guest, images[guest], cow, label)
+            return Guest(stack, qemu, kernel, work, guest, images[guest], cow, label, managed_io)
 
         left, right = start(0, phase), start(1, phase)
         left_boots, left_initial = 1, initial[0]
@@ -164,12 +169,20 @@ def exercise(qemu, kernel, work, cow, deadline, images, phase, initial, forced=F
         right.quit()
 
     persisted = []
+    boot_ids = set()
     for vm, image, boots, prior in zip((left, right), images, (left_boots, 1), (left_initial, initial[1])):
         guest = vm.guest
         ready, beats = vm.trace()
         last = check_trace(guest, ready, beats, boots, prior)
         counter = offline_counter(work, guest, image, cow)
         check_persisted(guest, last, counter)
+        if forced and guest == 0:
+            ready = old_ready + ready
+            beats = old_beats + beats
+        require(boot_ids.isdisjoint(entry[3] for entry in ready), "guests shared a Linux boot identity")
+        boot_ids.update(entry[3] for entry in ready)
+        if managed_io:
+            check_records(guest, image, ready, beats, counter)
         print(f"stock Linux {phase}: guest {guest}, {len(ready)} boot(s), offline counter {counter}", flush=True)
         persisted.append(counter)
     return persisted

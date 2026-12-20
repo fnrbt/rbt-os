@@ -66,6 +66,28 @@ def check_persisted(guest, last, persisted):
             f"guest {guest}: disk counter {persisted}, last heartbeat {last}")
 
 
+def check_records(guest, path, ready, beats, persisted):
+    # The Linux boot UUID comes from the console, not the disk. Reconstruct
+    # every committed record independently, including the last write if a
+    # reset reached the disk before its serial acknowledgement.
+    first = {int(entry[2]) + 1 for entry in ready}
+    for beat in beats:
+        cpu = 0 if int(beat[1]) in first else 1
+        require(f"HV-MANAGED-IO cpu={cpu} ping=2 HV-HEARTBEAT " in beat[0],
+                f"guest {guest}: missing CPU {cpu} network/disk completion at {beat[1]}")
+    require(persisted < 1024, f"guest {guest}: record log exceeds disk")
+    with open(path, "rb") as image:
+        image.seek(2048 * 512 + 8192)
+        for i, entry in enumerate(ready):
+            end = int(ready[i + 1][2]) if i + 1 < len(ready) else persisted
+            for n in range(int(entry[2]) + 1, end + 1):
+                header = f"FSC-IO {guest} {n:08d} {entry[3]} ".encode()
+                expected = b"".join(header + b"%08d\n" % line for line in range(128))
+                require(image.read(8192) == expected,
+                        f"guest {guest}: corrupt or foreign record {n} from boot {entry[3]}")
+    print(f"guest {guest}: verified {persisted} private 8 KiB records across {len(ready)} boot(s), CPU hotplug and gateway echoes")
+
+
 def nested(logpath, disk0, disk1, domains, pci, boots, mode=None, *previous):
     log = Path(logpath).read_text(errors="replace").replace("\r", "")
     boots = int(boots)
@@ -80,13 +102,13 @@ def nested(logpath, disk0, disk1, domains, pci, boots, mode=None, *previous):
     require(re.search(rf"(?m)^\[MANAGER\] domains={domains}$", log), "wrong manager topology")
     failed = re.search(r"(?m)^\[MANAGER\] (?:mismatch|progress failed|failed to sample|FAIL)\b.*$", log)
     require(not failed, failed[0] if failed else "manager failed")
-    if pci == "1":
-        require("[MANAGER] shutdown 1" in log and re.search(r"(?m)^\[G1\].*HV-POWER-OFF", log),
-                "missing Linux power-button shutdown")
     markers = ["ready both", "paused 0", "resumed 0", "reset request 0", "reset 0"]
     if boots == 3:
         markers += ["power-cycle held 0", "power-cycle request 0", "power-cycle started 0", "power-cycle recovered 0"]
-    markers += ["destroyed 0", "stale commands denied 0", "destroyed 1", "PASS"]
+    markers += ["destroyed 0", "stale commands denied 0"]
+    if pci == "1":
+        markers.append("shutdown 1")
+    markers += ["destroyed 1", "PASS"]
     positions = {}
     pos = 0
     for marker in markers:
@@ -95,10 +117,18 @@ def nested(logpath, disk0, disk1, domains, pci, boots, mode=None, *previous):
         pos += match.end()
         positions[marker] = pos
 
+    if pci == "1":
+        shutdown = log[positions["stale commands denied 0"]:positions["shutdown 1"]]
+        require(re.search(r"(?m)^\[G1\].*HV-POWER-OFF$", shutdown), "missing Linux power-button shutdown")
+    returned = re.search(r"(?m)^\[MANAGER\] unreclaimed pages=(-?\d+)$",
+                         log[positions["destroyed 1"]:positions["PASS"]])
+    require(returned and int(returned[1]) <= 0, "missing or incomplete managed guest page recovery")
+    print(f"manager: unreclaimed pages={returned[1]}")
     cow = mode in ("fresh", "rollback")
     if mode == "rollback":
         require("[HV] COW guest 0 rolled back" in log, "composer did not roll back guest 0")
     ready_ends = []
+    boot_ids = set()
     heartbeats = []
     for guest, path in enumerate((disk0, disk1)):
         ready, beats = disk_trace(log, guest, f"[G{guest}]")
@@ -109,6 +139,8 @@ def nested(logpath, disk0, disk1, domains, pci, boots, mode=None, *previous):
             if guest == 1:
                 initial = prior
         last = check_trace(guest, ready, beats, 1 if guest else boots, initial)
+        require(boot_ids.isdisjoint(entry[3] for entry in ready), "guests shared a Linux boot identity")
+        boot_ids.update(entry[3] for entry in ready)
         ready_ends.append(ready[0].end())
         heartbeats.append([entry.start() for entry in beats])
         require(heartbeats[guest][0] < positions["ready both"], f"guest {guest}: no heartbeat before ready")
@@ -122,8 +154,12 @@ def nested(logpath, disk0, disk1, domains, pci, boots, mode=None, *previous):
                         "guest 0: third boot outside forced power cycle")
                 require(not any(positions["power-cycle held 0"] < beat < ready[2].start() for beat in heartbeats[0]),
                         "guest 0's old boot ran after it was held for forced power cycle")
+                positions["reset boot ready"] = ready[1].start()
+                positions["power-cycle boot ready"] = ready[2].start()
         persisted = disk_counter(guest, path, 0 if cow else MARKER_OFFSET)
         check_persisted(guest, last, persisted)
+        if boots == 3 and not cow:
+            check_records(guest, path, ready, beats, persisted)
         print(f"guest {guest}: {len(beats)} durable heartbeats, offline counter {persisted}")
 
     both_live = log[max(ready_ends):positions["ready both"]]
@@ -143,6 +179,9 @@ def nested(logpath, disk0, disk1, domains, pci, boots, mode=None, *previous):
                                 ("destroyed 0", "destroyed 1", 2)]:
         require(count(1, start, end) >= minimum, f"guest 1 disk made insufficient progress after {start}")
     if boots == 3:
+        for action in ("reset", "power-cycle"):
+            require(count(1, f"{action} request 0", f"{action} boot ready") >= 1,
+                    f"guest 1 made no durable progress while guest 0 rebooted after {action}")
         require(count(1, "power-cycle held 0", "power-cycle request 0") >= 3,
                 "guest 1 disk stalled while guest 0 was held")
         require(count(1, "power-cycle request 0", "power-cycle recovered 0") >= 2,

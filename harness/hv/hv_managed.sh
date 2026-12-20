@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Two independently wired managed Linux guests. Run under b with pinned inputs:
 # WORKDIR=/writable/scratch B_PINS='efi qemu nonative' tools/build/b run bash harness/hv/hv_managed.sh
+# The plain headless pair also writes per-boot records under network load,
+# first with CPU 1 offline, then from that CPU after hotplug.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
@@ -220,6 +222,7 @@ fi
 log=$W/serial.log
 if [[ $cow != 0 ]]; then log=$W/serial.cow-$cow.log; fi
 pci=() graphics=() display=(-vga none) cmdline='printk.time=0 loglevel=5 hvnetprobe=1'
+if [[ $boots == 3 && $cow == 0 ]]; then cmdline+=' hvmanagedio=1'; fi
 if ((${#agent[@]})); then cmdline+=' hvagent13=1'; fi
 if ((${#lifecycle[@]})); then cmdline+=' panic=1 reboot=triple'; fi
 if [[ $cow != 0 ]]; then cmdline+=' hvcow=1'; fi

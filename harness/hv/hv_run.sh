@@ -5,6 +5,7 @@
 # KERNEL/INITRD (optional Linux inputs), GUEST_RAM_MIB, NOREBOOT, SOAK_BOOTS=N, SOAK_SECS=S.
 # DISK=1 attaches a fresh persistent disk for the Linux reboot test.
 # DISK_IOMMU=vtd|amdvi adds host-side NVMe DMA translation, not passthrough.
+# ASSIGN_EDU=vtd|amdvi checks delegated DMA, fault recovery and retirement per Linux boot.
 # DISK_REJECT=missing|malformed|ambiguous|overlap verifies rejection before guest execution.
 # QUEUE_RETIRE=1 (MODE=test) checks virtio-mmio per-queue retirement and reconfiguration.
 # DISK_BOUNDS=1 (MODE=test) sends raw virtio-blk requests across the partition end.
@@ -159,15 +160,16 @@ if [[ $DISK_BOUNDS == 1 ]]; then
     FW+=(-fw_cfg "name=opt/fsc/hv/disk,string=FSCVM-bounds")
 fi
 if [[ -n ${ASSIGN_EDU:-} ]]; then
-    [[ $MODE == linux && ${DISK:-0} == 0 && -z ${INITRD:-} ]] || fail 'EDU requires isolated Linux with generated initrd'
+    [[ $MODE == linux && ${DISK:-0} == 0 && -z ${INITRD:-}${HV_INIT_SCRIPT:-} ]] ||
+        fail 'EDU requires isolated Linux with the default generated initrd'
     case $ASSIGN_EDU in
         vtd) unit=intel-iommu,caching-mode=on,intremap=off
-             events='vtd_dmar_translate vtd_dmar_fault' ;;
+             events='vtd_dmar_translate vtd_dmar_fault vtd_iotlb_page_update vtd_reg_write vtd_reg_read' ;;
         amdvi) unit=amd-iommu,dma-remap=on,intremap=off
-               events='amdvi_translation_result amdvi_iotlb_hit amdvi_page_fault' ;;
+               events='amdvi_translation_result amdvi_page_fault amdvi_pages_inval amdvi_completion_wait' ;;
         *) fail 'ASSIGN_EDU must be vtd or amdvi' ;;
     esac
-    printf '%s\n' $events > "$W/events"
+    printf '%s\n' pci_cfg_write pci_cfg_read $events > "$W/events"
     DRIVES+=(-net none -device "$unit" -device edu,bus=pcie.0,addr=06.0,dma_mask=0x400ffffff
              -trace "events=$W/events,file=$W/edu.trace")
     FW+=(-fw_cfg name=opt/fsc/hv/edu,string=1 -fw_cfg name=opt/fsc/hv/edu-test,string=1)

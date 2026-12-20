@@ -51,12 +51,14 @@ else
   ip addr add "10.0.$subnet.2/24" dev "$iface" || fail 'network address'
 fi
 ip route add "10.0.$peer.2/32" dev "$iface" || fail 'network route'
+managed_io=0
 agent13=0
 alpine=0
 xorg=0
 boot=0
 for opt in $(cat /proc/cmdline); do
   case "$opt" in
+    hvmanagedio=1) managed_io=1 ;;
     hvagent13=1) agent13=1 ;;
     hvalpine=1) alpine=1 ;;
     hvmanagedx=1) xorg=1 ;;
@@ -180,6 +182,37 @@ if [ "$graphics" = 1 ]; then
   head -c 480000 /dev/fb0 | cmp - /tmp/frame || fail 'frame readback'
   printf '<6>HV-FB-WRITTEN id=%s\n' "$id" >/dev/kmsg
 fi
+
+# Both disks use the same offsets. Append a boot-tagged record before the
+# sector-8 commit, so a reset may leave one uncommitted tail but cannot
+# legitimately change any byte already acknowledged to the manager.
+boot_counter=$seqno
+io_prefix=
+managed_record() {
+  cpu=1
+  online=/sys/devices/system/cpu/cpu1/online
+  case $((seqno - boot_counter)) in
+    1) cpu=0; echo 0 >"$online" || fail 'CPU 1 offline' ;;
+    2) echo 1 >"$online" || fail 'CPU 1 online' ;;
+  esac
+  [ "$(cat "$online")" = "$cpu" ] || fail 'CPU 1 hotplug state'
+  mask=$((1 << cpu))
+  # 128 distinct 64-byte lines span two pages. Leave the first 8 KiB
+  # (including the commit sector) untouched and never wrap this log.
+  [ "$seqno" -lt 1024 ] || fail 'managed record log full'
+  awk -v id="$id" -v n="$seqno" -v boot="$boot_id" 'BEGIN {
+    for (i = 0; i < 128; i++) printf "FSC-IO %d %08d %s %08d\n", id, n, boot, i
+  }' >/tmp/record || fail 'record encode'
+  taskset "$mask" ping -q -I "$iface" -c 2 -i 0.1 -W 2 -s 1200 "10.0.$subnet.1" >/tmp/echo &
+  sender=$!
+  taskset "$mask" dd if=/tmp/record of=/dev/vda bs=8192 seek="$seqno" count=1 oflag=direct conv=notrunc,fsync status=none ||
+    fail 'record write'
+  taskset "$mask" dd if=/dev/vda of=/tmp/verify bs=8192 skip="$seqno" count=1 iflag=direct status=none &&
+    cmp -s /tmp/record /tmp/verify || fail 'record readback'
+  wait "$sender" && grep -q '^2 packets transmitted, 2 packets received,' /tmp/echo || fail 'gateway echo'
+  io_prefix="HV-MANAGED-IO cpu=$cpu ping=2 "
+}
+
 while :; do
   if [ "$xorg" = 1 ]; then
     while [ -e /run/desktop-held ]; do sleep 0.2; done
@@ -192,13 +225,14 @@ while :; do
   n=0; x=1
   while [ "$n" -lt 1000 ]; do x=$(( (x * 33 + n) % 65521 )); n=$((n + 1)); done
   seqno=$((seqno + 1))
+  if [ "$managed_io" = 1 ]; then managed_record; fi
   current="FSC-MANAGED $id $seqno"
   printf '%s\n' "$current" >/tmp/marker
   dd if=/tmp/marker of=/tmp/sector bs=512 count=1 conv=sync status=none || fail 'sector encode'
   dd if=/tmp/sector of=/dev/vda bs=512 seek=8 count=1 oflag=direct conv=notrunc,fsync status=none || fail 'disk write'
   actual=$(read_disk) || fail 'disk verify read'
   [ "$actual" = "$current" ] || fail 'disk verify mismatch'
-  printf '<6>HV-HEARTBEAT %s\n' "$seqno" >/dev/kmsg
+  printf '<6>%sHV-HEARTBEAT %s\n' "$io_prefix" "$seqno" >/dev/kmsg
   if [ "$xorg" = 1 ]; then sleep 1; else sleep 0.5; fi
   if [ -n "$agent_pid" ]; then kill -0 "$agent_pid" 2>/dev/null || fail 'agent13 exited'; fi
   if [ -e /tmp/power ]; then

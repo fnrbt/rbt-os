@@ -31,6 +31,21 @@ static void command(uint16_t cmd)
     CHECK(pwrite(dev, &cmd, sizeof(cmd), cfg.offset + 4) == sizeof(cmd));
 }
 
+static void map_page(int slot, int page)
+{
+    struct vfio_iommu_type1_dma_map m = { .argsz = sizeof(m), .size = PAGE,
+        .flags = slot ? VFIO_DMA_MAP_FLAG_WRITE : VFIO_DMA_MAP_FLAG_READ,
+        .vaddr = (uintptr_t)data + page * PAGE, .iova = IOVA + slot * PAGE };
+    CHECK(ioctl(container, VFIO_IOMMU_MAP_DMA, &m) == 0);
+}
+
+static void unmap(int slot, int pages)
+{
+    struct vfio_iommu_type1_dma_unmap u = {
+        .argsz = sizeof(u), .iova = IOVA + slot * PAGE, .size = pages * PAGE };
+    CHECK(ioctl(container, VFIO_IOMMU_UNMAP_DMA, &u) == 0 && u.size == pages * PAGE);
+}
+
 static void attach(const char *group)
 {
     container = open("/dev/vfio/vfio", O_RDWR);
@@ -45,13 +60,9 @@ static void attach(const char *group)
     struct vfio_region_info r = { .argsz = sizeof(r), .index = VFIO_PCI_BAR0_REGION_INDEX };
     CHECK(ioctl(dev, VFIO_DEVICE_GET_REGION_INFO, &r) == 0 && r.size == (1 << 20));
     bar = window(dev, r.offset, PAGE);
-    data = window(-1, 0, 2 * PAGE);
-    for (int i = 0; i < 2; i++) {
-        struct vfio_iommu_type1_dma_map m = { .argsz = sizeof(m), .size = PAGE,
-            .flags = i ? VFIO_DMA_MAP_FLAG_WRITE : VFIO_DMA_MAP_FLAG_READ,
-            .vaddr = (uintptr_t)data + i * PAGE, .iova = IOVA + i * PAGE };
-        CHECK(ioctl(container, VFIO_IOMMU_MAP_DMA, &m) == 0);
-    }
+    data = window(-1, 0, 3 * PAGE);
+    map_page(0, 0);
+    map_page(1, 1);
     command(0x406);
 }
 
@@ -66,6 +77,25 @@ static void dma(uint64_t from, uint64_t to, uint64_t cmd)
     for (int n = 0; n < 300 && (regs[3] & 1); n++) usleep(10000);
     CHECK(!(regs[3] & 1));
     __sync_synchronize();
+}
+
+static uint8_t pattern(uint32_t seed, int i)
+{
+    return (seed >> (8 * (i % 4))) + 37 * i + (i >> 8);
+}
+
+static void transfer(uint32_t seed, int dest)
+{
+    for (int i = 0; i < PAGE; i++) {
+        data[i] = pattern(seed, i);
+        data[dest + i] = ~data[i];
+    }
+    dma(IOVA, 0x40000, 1);
+    dma(0x40000, IOVA + PAGE, 3);
+    for (int i = 0; i < PAGE; i++) {
+        CHECK(data[i] == pattern(seed, i));
+        CHECK(data[dest + i] == data[i]);
+    }
 }
 
 int main(int argc, char **argv)
@@ -83,22 +113,29 @@ int main(int argc, char **argv)
     CHECK(rng >= 0 && read(rng, &seed, sizeof(seed)) == sizeof(seed));
     bar[1] = seed;
     CHECK(bar[1] == ~seed);
+    // Inspect both grants before overwriting a single byte on each boot.
+    for (int i = 0; i < 2 * PAGE; i++) CHECK(data[i] == 0);
+    transfer(seed, PAGE);
+    const int vfio = argc == 2;
+    // VFIO can revoke the just-used destination; the nested guest uses
+    // L1's separately revoked guard. Completion alone is not a verdict.
+    if (vfio) unmap(1, 1);
+    for (int i = 0; i < PAGE; i++) data[PAGE + i] ^= 0x55;
+    dma(0x40000, IOVA + (vfio ? 1 : 2) * PAGE, 3);
     for (int i = 0; i < PAGE; i++) {
-        data[i] = (uint8_t)(seed + 37 * i + (i >> 8));
-        data[PAGE + i] = ~data[i];
+        CHECK(data[i] == pattern(seed, i));
+        CHECK(data[PAGE + i] == (data[i] ^ 0x55));
     }
-    dma(IOVA, 0x40000, 1);
-    dma(0x40000, IOVA + PAGE, 3);
-    for (int i = 0; i < PAGE; i++) CHECK(data[i] == data[PAGE + i]);
-    if (argc == 2) {
+    // Resume with different bytes, and under VFIO a different backing
+    // page at the same IOVA. The retired page must stay untouched.
+    if (vfio) map_page(1, 2);
+    transfer(~seed, vfio ? 2 * PAGE : PAGE);
+    if (vfio) {
         command(0x402);
-        struct vfio_iommu_type1_dma_unmap u = { .argsz = sizeof(u), .iova = IOVA, .size = 2 * PAGE };
-        CHECK(ioctl(container, VFIO_IOMMU_UNMAP_DMA, &u) == 0 && u.size == 2 * PAGE);
-    } else {
-        // Write to an address with no translation. Completion is not a
-        // verdict: L1 checks the remapper's fault and the host checks QEMU.
-        dma(0x40000, IOVA + 2 * PAGE, 3);
+        unmap(0, 2);
+        for (int i = 0; i < PAGE; i++) CHECK(data[PAGE + i] == (pattern(seed, i) ^ 0x55));
     }
-    printf("EDU-DMA-OK 4096 seed=%08x\n", seed);
+    printf("EDU-DMA-OK 4096 seed=%08x zeroed fault-recovery=%s\n",
+           seed, vfio ? "remapped" : "live");
     return 0;
 }
