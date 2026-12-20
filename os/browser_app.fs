@@ -303,25 +303,62 @@ let private display gate epoch surface profile image =
             umFreeUserTable root 4
             ok
 
-let private run (gate, epoch, port, env, image) =
+let private startDocument gate epoch image layout () : WebHost.Machine option =
+    let root = umTryCreateAddressSpace ()
+    if kIsNull root then None
+    else
+        let state = umTryNewPage ()
+        if kIsNull state then umFreeUserTable root 4; None
+        else
+            let worker = { Root = root; State = state; File = image; Image = layout; Pages = 0; Reading = false; Due = deadlineNever }
+            umInitState state (paddrOfKva root) (layout.Entry * 1L<userva>) EngineElf.stackTop 0L
+            let resume () =
+                let reason = umResumeSlice gate root state 0L<userva>
+                if reason <> 3 then reason
+                else
+                    match umPageFault state with
+                    | Some (struct (va, error)) when fault worker va error -> 2
+                    | _ -> reason
+            let dispose () =
+                pageFreeK state
+                let freed = releaseUserPages root 4
+                // Mapped includes loans. Returned includes private page tables,
+                // but not the immutable engine frames still held by Home.
+                putS "[WEB] retired document mapped="; putd worker.Pages
+                putS " returned="; putd (freed + 1); nl ()
+            Some { Root = root; State = state; Address = address worker; Clock = setClock worker epoch
+                   Resume = resume; Dispose = dispose }
+
+let private run (gate, epoch, port, env, image, live: WebHost.Ports option) =
     bufCapStrict ()
     if not (bufFrozenTake image) then failwith "browser engine grant"
-    match RawSurface.openClient port BrowserPaint.width BrowserPaint.height with
+    let decoder = match live with None -> noFrozenBuf | Some ports -> ports.Decoder
+    if not (bufFrozenTake decoder) then failwith "browser decoder grant"
+    let w, h = if live.IsSome then 800, 590 else BrowserPaint.width, BrowserPaint.height
+    match RawSurface.openClient port w h with
     | None -> putS "[WEB] FAIL window\n"
     | Some surface ->
+        let store = Option.map (fun root -> CapRpc.byName root "resolve" (CapRpc.Text "storage")) env
         let ok =
-            match env with
-            | None -> display gate epoch surface None image
-            | Some root ->
-                let store = CapRpc.byName root "resolve" (CapRpc.Text "storage")
-                let result =
-                    match loadProfile store with
-                    | Some profile -> display gate epoch surface (Some profile) image
-                    | None -> putS "[WEB] profile read failed\n"; false
-                CapRpc.release store |> ignore
-                result
+            match live, store with
+            | Some ports, _ ->
+                let layout = bufFrozenBytes image EngineElf.headerSize |> Option.bind (fun bytes -> EngineElf.parse bytes (bufFrozenLength image))
+                match layout with
+                | Some plan ->
+                    let download = Option.map (fun root -> CapRpc.byName root "resolve" (CapRpc.Text "download")) env
+                    let result = WebHost.run gate ports surface store download (startDocument gate epoch image plan)
+                    Option.iter (fun value -> CapRpc.release value |> ignore) download
+                    result
+                | None -> putS "[WEB] rejected native engine image\n"; false
+            | None, None -> display gate epoch surface None image
+            | None, Some value ->
+                match loadProfile value with
+                | Some profile -> display gate epoch surface (Some profile) image
+                | None -> putS "[WEB] profile read failed\n"; false
+        Option.iter (fun value -> CapRpc.release value |> ignore) store
         RawSurface.retire surface
         putS (if ok then "[WEB] closed\n" else "[WEB] FAIL profile or frame\n")
+    bufFrozenRelease decoder
     bufFrozenRelease image
     Option.iter (fun root -> CapRpc.release root |> ignore) env
 
@@ -332,32 +369,35 @@ let readGuest () =
     if size <> 0<bytes> && image = noFrozenBuf then failwith "browser engine image"
     image
 
-let private launch gate epoch port provider image =
+let private launch gate epoch port provider image (live: WebHost.Grants option) =
+    let window = if live.IsSome then 134217728L<bytes> else 1048576L<bytes>
+    let abort child =
+        endpointAbort child
+        bufFrozenReclaim image child
+        Option.iter (fun (grants: WebHost.Grants) -> bufFrozenReclaim grants.Decoder child) live
     let id =
-        spawnWithWiring "browser" 0 (heapSize 1048576L<bytes>) 131072L<bytes>
+        spawnWithWiring "browser" 0 (heapSize window) 524288L<bytes>
             (fun child ->
                 let bound = gpuBindPort port child
                 if not (gpuPortAvailable bound) || not (bufFrozenShare image child) then None
                 else
-                    match provider with
-                    | None -> Some (gate, epoch, bound, None, image)
-                    | Some root ->
-                        match CapRpc.bindRoot root child with
-                        | Some env -> Some (gate, epoch, bound, Some env, image)
-                        | None -> None) run (fun child -> endpointAbort child; bufFrozenReclaim image child)
+                    let ports = Option.bind (fun grants -> WebHost.bind grants child) live
+                    let route = Option.bind (fun root -> CapRpc.bindRoot root child) provider
+                    if (live.IsSome && ports.IsNone) || (provider.IsSome && route.IsNone) then None
+                    else Some (gate, epoch, bound, route, image, ports)) run abort
     if int64 id = 0L then
         gpuClosePort port
         Option.iter (fun root -> CapRpc.release root |> ignore) provider
         putS "[WEB] FAIL wiring\n"
     id
 
-let startGuest gate epoch port provider image =
+let startGuest gate epoch port provider image live =
     if image = noFrozenBuf then
         gpuClosePort port
         Option.iter (fun root -> CapRpc.release root |> ignore) provider
         0L<procidentity>
-    else launch gate epoch port provider image
+    else launch gate epoch port provider image live
 
 let startWithProfile gate epoch port provider image =
-    launch gate epoch port (Option.map CapRpc.remote provider) image |> ignore
+    launch gate epoch port (Option.map CapRpc.remote provider) image None |> ignore
 

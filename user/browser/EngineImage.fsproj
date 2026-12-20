@@ -4,9 +4,11 @@
     <TargetFramework>net10.0</TargetFramework>
     <BrowserBin Condition="'$(BrowserBin)' == ''">../../../browser/app/bin/Debug/net10.0</BrowserBin>
     <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    <DefineConstants Condition="'$(LiveBrowser)' == 'true'">$(DefineConstants);LIVE_BROWSER</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="$(BrowserBin)/*.dll" />
+    <Compile Include="compiler/Baseline.fs" Condition="'$(LiveBrowser)' == 'true'" />
     <Compile Include="EngineImage.fs" />
   </ItemGroup>
 </Project>

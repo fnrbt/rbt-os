@@ -293,7 +293,7 @@ let private umNativeOutput (shared: KPtr) (arg: int64) =
     else putcSerial (int (arg &&& 0xFFL))
 
 // A borrowed leaf or subtree belongs to the issuing address space.
-let rec private releaseUserPages (table: KPtr) (level: int) =
+let rec internal releaseUserPages (table: KPtr) (level: int) =
     let mutable freed = 0
     for i in 0 .. 511 do
         let entry = kRd64 table ((i * 8) * 1<bytes>)

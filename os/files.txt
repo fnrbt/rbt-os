@@ -96,6 +96,7 @@ os/udp.fs
 os/ipv6.fs
 os/tcp.fs
 os/netsvc.fs
+os/web_net.fs
 # RTL8125B 2.5GbE driver + generic netdev test client (track N2)
 fakenic/regs/rtl8125_regs.fs
 os/rtl8125.fs
@@ -238,6 +239,21 @@ os/um_section.fs
 os/raw_surface.fs
 ../rbt-compiler/stdlib/BitConverter.fs
 ../browser/app/src/KeyMap.fs
+../rbt-wisp/Layout.fs
+../rbt-wisp/Theme.fs
+../rbt-wisp/Widgets.fs
+../rbt-wisp/Keyboard.fs
+../rbt-wisp/Host.fs
+../rbt-wisp/Atrium.fs
+../browser/app/src/Shell/Pointer.fs
+../browser/app/src/Shell/TextField.fs
+../browser/app/src/Shell/Controls.fs
+../browser/app/src/Chrome.fs
+user/browser/Chrome.fs
+user/browser/WebFont.fs
+user/browser/WebPaintFonts.fs
+user/browser/WebPaintPath.fs
+user/browser/WebPaint.fs
 user/browser/BrowserPaint.fs
 os/hv_cow.fs
 os/hv_block.fs
@@ -264,6 +280,12 @@ os/foreign_app.fs
 os/env_app.fs
 os/managed_image.fs
 user/browser/EngineElf.fs
+user/media/Protocol.fs
+os/media.fs
+user/browser/WebPlayback.fs
+os/web_audio.fs
+os/web_media.fs
+os/web_host.fs
 os/browser_app.fs
 os/root_env.fs
 os/hv_vmm.fs

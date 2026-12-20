@@ -26,6 +26,7 @@ let private item row flags =
     | 16 -> if available 11 then 41L else 0L // independent document copy
     | 17 -> if available 11 then 42L else 0L // choose document
     | 18 -> if available 11 then 43L else 0L // revoke
+    | 19 -> if available 12 then window 11 144 208 else 0L
     | _ -> 0L
 
 let main () =

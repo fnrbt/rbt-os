@@ -3,7 +3,7 @@ import os
 from composit_qmp import CARET, EDITOR, LIGHTS, active
 from engine_screen import close_point
 from engine_windows import INK, same_ink
-from home_lifetime import HomePanel
+from home_lifetime import HomePanel, editor_ink
 from render_probe_qmp import lights
 
 
@@ -26,6 +26,54 @@ def browser(image, moved):
             and image.getpixel((x + 240, y + 100)) == right)
 
 
+def live_browser(ui, launch, logged):
+    from browser_live import CHOSEN, CONFIRMED, LEFT, PAPER, page_top
+    from browser_live_site import notebook
+
+    x, y = HOME
+    with notebook() as server:
+        launch('Browser', 'browser', 'home-browser-menu', b'[WEB] chrome ready\n')
+        ui.witness('browser-chrome', lambda im:
+                   any(active(im, (x + LEFT, y + row)) for row in range(150, 210)))
+        ui.chord('ctrl', 'l')
+        ui.chord('ctrl', 'a')
+        for letter in 'http://host.test/':
+            if letter == ':':
+                ui.chord('shift', 'semicolon')
+            else:
+                ui.key({'/': 'slash', '.': 'dot'}.get(letter, letter))
+            ui.pause(.05)
+        start = len(ui.log)
+        ui.key('ret')
+        logged(start, b'[WEB] page ready\n')
+        top = y + ui.witness('browser-notebook', lambda im:
+                             page_top(im.crop((x, y, x + 1024, y + 768))), 25)
+        if not server.files.keys() <= server.paths:
+            raise RuntimeError(f'missing notebook resources: {server.files.keys() - server.paths}')
+
+    # Slide the live client to Home's right edge. This uncovers all three
+    # Lights samples while keeping the DOM control left of the Xorg surface.
+    left = x + 1024 - 800 - 5
+    origin = (left, top - 62)
+    ui.move((x + LEFT + 140, origin[1] - 11))
+    ui.button(True)
+    ui.move((left + 140, origin[1] - 11))
+    ui.button(False)
+    arranged = ui.witness('browser-arranged', lambda im: active(im, origin)
+                          and im.getpixel((left + 8, top + 300)) == PAPER
+                          and im.getpixel((x + LEFT + 8, top + 300)) != PAPER and im)
+
+    def note(im, color=CONFIRMED):
+        return (im.getpixel((left + 135, top + 176)) == color
+                and im.getpixel((left + 64, top + 240)) == PAPER)
+
+    ui.click((left + 90, top + 165))
+    ui.witness('browser-clicked', lambda im: note(im, CHOSEN), 15)
+    ui.key('k')
+    ui.witness('browser-confirmed', note, 15)
+    return origin, note, arranged
+
+
 def exercise_home(ui, texts):
     def logged(start, *markers):
         for marker in markers:
@@ -36,9 +84,12 @@ def exercise_home(ui, texts):
         ui.click((x + offset, y - 11))
         ui.witness(name + '-focused', lambda im: active(im, origin), 15)
 
-    logged(0, b'[HOME] ready 1024 768\n', b'[WEB] ready\n', b'[WISP] configured\n')
-    if os.environ.get('BROWSER_IMAGE'):
-        logged(0, b'[WEB] native engine ready\n')
+    live = os.getenv('BROWSER_LIVE') == '1'
+    logged(0, b'[HOME] ready 1024 768\n', b'[WISP] configured\n')
+    if not live:
+        logged(0, b'[WEB] ready\n')
+        if os.environ.get('BROWSER_IMAGE'):
+            logged(0, b'[WEB] native engine ready\n')
     # Lift Dinah out of the NT shadow first. The exposed part of Home's
     # title is now its close button, so raise via the left bevel instead.
     focus('dinah-initial', DINAH)
@@ -48,7 +99,7 @@ def exercise_home(ui, texts):
         # Sample beyond the task buttons, which grow as clients map.
         return HomePanel.panel(im, HOME) and im.getpixel((x + 420, y + 10)) == (192, 192, 192)
 
-    ui.witness('home-ready', lambda im: panel(im) and browser(im, False) and dinah(im, False), 15)
+    ui.witness('home-ready', lambda im: panel(im) and (live or browser(im, False)) and dinah(im, False), 15)
 
     def launch(title, query, witness, ready):
         ui.chord('meta_l', 'e')
@@ -92,25 +143,54 @@ def exercise_home(ui, texts):
     ui.key('spc')
     ui.witness('home-played', lambda im: lights(im, True, cx, cy) and im.crop(suffix) == edited)
 
-    focus('browser', BROWSER)
-    ui.key('spc')
-    # The active frame's long shadow reaches the neighbouring client.
-    # Check the live response, then compare both exact palettes together
-    # after raising a distant window, with neither short shadow in the samples.
-    ui.witness('browser-played', lambda im: browser(im, True), 20)
-    focus('home-after-browser', HOME, -2)
-    ui.witness('browser-toggle', lambda im: browser(im, True) and dinah(im, False))
+    if live:
+        origin, played, arranged = live_browser(ui, launch, logged)
+        # The active browser's shadow reaches both siblings. Preserve the
+        # glyph mask and all shaded tile pixels through DOM and focus changes,
+        # then require their original unshadowed pixels again after close.
+        tiles = (cx - 60, cy - 60, cx + 10, cy + 10)
+        shaded = arranged.crop(tiles)
+        if editor_ink(arranged, suffix) != editor_ink(edited, (0, 0, *edited.size)):
+            raise RuntimeError('browser obscured the edited text')
+        shaded_text = arranged.crop(suffix)
+    else:
+        def played(im):
+            return browser(im, True)
+
+        focus('browser', BROWSER)
+        ui.key('spc')
+        # Clear the active frame's long shadow before sampling nearby Dinah.
+        ui.witness('browser-played', played, 20)
+        focus('home-after-browser', HOME, -2)
+    ui.witness('browser-toggle', lambda im: played(im) and dinah(im, False))
     focus('dinah', DINAH)
     ui.key('spc')
     ui.witness('dinah-played', lambda im: dinah(im, True))
     focus('home-after-dinah', HOME, -2)
-    ui.witness('dinah-toggle', lambda im: browser(im, True) and dinah(im, True))
+    ui.witness('dinah-toggle', lambda im: played(im) and dinah(im, True))
 
     originals = [text.point(INK) for text in texts]
-    ui.linux_scanout('integrated', lambda im:
-                     panel(im) and im.crop(suffix) == edited and lights(im, True, cx, cy)
-                     and browser(im, True) and dinah(im, True)
-                     and all(same_ink(ui.editor_text(im, i).point(INK), ink) for i, ink in enumerate(originals)))
+
+    def siblings(im, shadow=False):
+        if shadow:
+            native = im.crop(suffix) == shaded_text and im.crop(tiles) == shaded
+        else:
+            native = im.crop(suffix) == edited and lights(im, True, cx, cy)
+        return (panel(im) and native and dinah(im, True)
+                and all(same_ink(ui.editor_text(im, i).point(INK), ink) for i, ink in enumerate(originals)))
+
+    ui.linux_scanout('integrated', lambda im: siblings(im, live) and played(im))
+    if live:
+        # Re-enter the same JS world after Linux and Dinah have taken input.
+        from browser_live import CHOSEN
+        focus('home-after-linux', HOME, -2)
+        focus('browser-return', origin)
+        ui.key('r')
+        ui.witness('browser-reopened-note', lambda im: played(im, CHOSEN), 15)
+        start = len(ui.log)
+        ui.click(close_point(origin))
+        logged(start, b'[WEB] closed\n')
+        ui.linux_scanout('integrated-after-browser', lambda im: siblings(im) and not played(im, CHOSEN))
 
     clients = set()
 
@@ -123,17 +203,19 @@ def exercise_home(ui, texts):
     start = len(ui.log)
     ui.click(close_point(HOME))
     closed('Home', start, b'[APPS] closed 2\n', b'[APPS] closed 3\n', b'[HOME] subtree retired\n')
-    ui.witness('home-closed', lambda im: not panel(im) and browser(im, True) and dinah(im, True))
-    focus('browser-return', BROWSER)
-    start = len(ui.log)
-    ui.key('esc')
-    closed('browser', start, b'[WEB] closed\n')
-    ui.witness('browser-closed', lambda im: not browser(im, True) and dinah(im, True))
+    ui.witness('home-closed', lambda im: not panel(im) and (live or played(im)) and dinah(im, True))
+    if not live:
+        focus('browser-return', BROWSER)
+        start = len(ui.log)
+        ui.key('esc')
+        closed('browser', start, b'[WEB] closed\n')
+        ui.witness('browser-closed', lambda im: not played(im) and dinah(im, True))
     focus('dinah-return', DINAH)
     start = len(ui.log)
     ui.key('esc')
     closed('Dinah', start, b'[DINAH] exit=0\n')
     ui.witness('dinah-closed', lambda im: not dinah(im, True))
-    if len(clients) != 3:
-        raise RuntimeError('missing distinct Home, browser and Dinah GPU releases')
+    # A live Browser is a child of Home, not a third outer GPU client.
+    if len(clients) != (2 if live else 3):
+        raise RuntimeError('missing distinct outer GPU client releases')
     print('Home editor and Wasm Lights, browser and Dinah responded and retired alongside NT and Linux', flush=True)

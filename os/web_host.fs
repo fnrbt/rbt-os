@@ -1,0 +1,414 @@
+module WebHost
+
+open UmSection
+open Rbt.Renderer
+
+// Each document owns a stopped ring-3 world. These closures borrow the image
+// and protect the page table; the tab driver owns the sole resume operation.
+type Machine =
+    { Address: int64 -> bool -> KPtr
+      Resume: unit -> int
+      Clock: int64 -> int64 -> bool
+      Root: KPtr
+      State: KPtr
+      Dispose: unit -> unit }
+
+type Grants = { Network: WebFactory; Decoder: FrozenBuf; Audio: WebAudio.Factory option }
+type Ports = { Connection: NetEndpoint; Decoder: FrozenBuf; Audio: WebAudio.Port option }
+
+let move (grants: Grants) child =
+    { grants with Network = netMoveWebFactory grants.Network child false
+                  Audio = Option.bind (fun factory -> WebAudio.move factory child) grants.Audio }
+
+let bind (grants: Grants) child =
+    if not (bufFrozenShare grants.Decoder child) then None
+    else
+        let ep = netWebDelegate grants.Network child
+        if not (netEndpointValid ep) then None
+        else Some { Connection = ep; Decoder = grants.Decoder
+                    Audio = Option.bind (fun factory -> WebAudio.delegatePort factory child) grants.Audio }
+
+let private transfer machine va writing count consume =
+    let mutable pos = 0
+    let mutable ok = true
+    while ok && pos < count do
+        let at = va + int64 pos
+        let p = machine.Address at writing
+        let n = min (count - pos) (4096 - int (at &&& 4095L))
+        ok <- not (kIsNull p) && consume p pos n
+        pos <- pos + n
+    ok
+
+let private bytes machine va writing (data: byte[]) count =
+    transfer machine va writing count (fun p pos n ->
+        if writing then
+            for i = 0 to n-1 do kWr8 p (i * 1<bytes>) (int data.[pos+i])
+        else
+            for i = 0 to n-1 do data.[pos+i] <- byte (kRd8 p (i * 1<bytes>))
+        true)
+
+let private readBuffer machine va length =
+    let h = bufAllocTry length
+    if h = 0 then noFrozenBuf
+    else
+        let ok = transfer machine va false length (fun p pos n ->
+            let mutable off = 0
+            while off < n do
+                let part = min (n-off) (bufSpan h (pos+off))
+                kCopyL (bufAtPtr h (pos+off) part) (kAdd p (off * 1<bytes>)) (int64 part * 1L<bytes>)
+                off <- off + part
+            true)
+        let grant = if ok then bufFreeze h else noFrozenBuf
+        if grant = noFrozenBuf then bufRelease h
+        grant
+
+let private text machine va length =
+    if length <= 0L || length > 4096L then ""
+    else
+        let grant = readBuffer machine va (int length)
+        if grant = noFrozenBuf then ""
+        else
+            let s = Option.defaultValue "" (bufFrozenText grant)
+            bufFrozenRelease grant
+            s
+
+// Only the guest's own writable/NX pages may become executable. No transitions
+// back to writable, no borrowed pages and no partially sealed range on failure.
+let private seal machine va length =
+    if va < 0x8000000000L || va &&& 4095L <> 0L || length <= 0L || length > 33554432L ||
+       va > EngineElf.stackBase - length then -1L
+    else
+        let mutable offset = 0L
+        let mutable ok = true
+        while ok && offset < length do
+            let at = va + offset
+            if kIsNull (machine.Address at true) then ok <- false
+            else
+                let leaf = umLeafSlot machine.Root (at * 1L<userva>)
+                ok <- kRd64 leaf 0<bytes> &&& (umLoan ||| umNx ||| 7L) = (umNx ||| 7L)
+            offset <- offset + 4096L
+        if not ok then -1L
+        else
+            offset <- 0L
+            while offset < length do
+                let leaf = umLeafSlot machine.Root ((va + offset) * 1L<userva>)
+                kWr64 leaf 0<bytes> (kRd64 leaf 0<bytes> &&& ~~~(umNx ||| 2L))
+                offset <- offset + 4096L
+            0L
+
+type private Tab =
+    { Id: int; Machine: Machine; View: WebPaint.Display
+      Pump: unit -> bool; Active: bool -> unit; Close: unit -> unit
+      Save: CapRpc.Value -> bool
+      mutable Due: Deadline; mutable Waiting: bool; mutable Ready: bool
+      Dispatch: int64 -> int64 -> int64 -> int64 -> int64 }
+
+let private makeTab gate (ports: Ports) chrome machine id url cancelled =
+    let display = WebPaint.create ()
+    let media = WebMedia.create gate ports.Decoder ports.Audio
+    let reply = Array.zeroCreate<byte> 65536
+    let request = Array.zeroCreate<byte> 65536
+    let header = Array.zeroCreate<byte> 40
+    let field i = Rbt.Stdlib.BitConverter.ToInt64(header,i*8)
+    let sockets = Array.zeroCreate<int> netWebStreams
+    let mutable source = 0L
+    let mutable sourceSize = 0
+    let mutable location = url
+    let mutable title = ""
+    let mutable ops: byte[] = [||]
+    let closeSocket i =
+        if sockets.[i] > 0 then
+            WebNet.close sockets.[i]
+            sockets.[i] <- 0
+    // A stopped document may identify its response bytes. Only an actual
+    // shell shortcut can hand them to the installation's download service.
+    let save target =
+        let data = if sourceSize > 0 then readBuffer machine source sourceSize else noFrozenBuf
+        if data = noFrozenBuf then false
+        else
+            let result = CapRpc.byName target "write" (CapRpc.Bytes data)
+            bufFrozenRelease data
+            match result with CapRpc.Word n -> n = int64 sourceSize | _ -> false
+    let respond va n =
+        if n <= 0 || n > reply.Length || not (bytes machine va true reply n) then -1L else int64 n
+    let dispatch nr a b c =
+        let socket = if a >= 3L && a < 3L + int64 sockets.Length then sockets.[int a-3] else 0
+        match nr with
+        | 507L when b > 0L && b <= 253L && c > 0L && c <= 65535L ->
+            let mutable i = 0
+            while i < sockets.Length && sockets.[i] <> 0 do i <- i+1
+            if i = sockets.Length then -1L
+            else
+                let host = text machine a b
+                let ip = if host = "" then 0 else WebNet.resolve host
+                let sock = if ip = 0 then -1 else WebNet.connect ip (int c)
+                if sock <= 0 then -1L else sockets.[i] <- sock; int64 i + 3L
+        | 3L when socket > 0 -> closeSocket (int a-3); 0L
+        | 0L | 511L when socket > 0 && c >= 0L ->
+            let count = int (min 65536L c)
+            let n = if nr = 0L then WebNet.recv socket reply 0 count else WebNet.tryRecv socket reply 0 count
+            if n <= 0 then int64 n else respond b n
+        | 1L when socket > 0 && c >= 0L ->
+            let n = int (min c (int64 netMaxData))
+            if bytes machine b false request n then int64 (WebNet.send socket request 0 n) else -1L
+        | 1L when a = 2L && c > 0L ->
+            let n = int (min c 1024L)
+            if not (bytes machine b false request n) then -1L
+            else
+                for i = 0 to n-1 do putcSerial (int request.[i])
+                int64 n
+        | 10L when c = 5L -> seal machine a b
+        | 228L when machine.Clock a b -> 0L
+        | 318L when b >= 0L && b <= 65536L && c = 0L ->
+            if transfer machine a true (int b) (fun p _ n -> cryptoRandom p n = 1) then b else -1L
+        | 500L when b > 0L && b <= 65536L && bytes machine a false request (int b) ->
+            respond c (WebPaint.fontQuery display request (int b) reply)
+        | 501L when bytes machine a false header 40 ->
+            let count = field 1
+            let size = field 3
+            if count <= 0L || count > 65536L || size < 0L || size > 16777216L ||
+               not (bytes machine (field 0) false request (int count)) then -1L
+            else
+                let input = if size = 0L then noFrozenBuf else readBuffer machine (field 2) (int size)
+                if size > 0L && input = noFrozenBuf then -1L
+                else
+                    let n = WebMedia.request media request (int count) input reply
+                    bufFrozenRelease input
+                    respond (field 4) n
+        | 502L ->
+            let n = int (strByteLen url)
+            if n <= 0 || n > 4095 || int64 n > b then -1L
+            else
+                let tmp = umTryNewPage ()
+                if kIsNull tmp then -1L
+                else
+                    strCopyBytes url tmp (n * 1<bytes>) |> ignore
+                    let ok = transfer machine a true n (fun p pos len ->
+                        kCopyL p (kAdd tmp (pos * 1<bytes>)) (int64 len * 1L<bytes>); true)
+                    pageFreeK tmp
+                    if ok then int64 n else -1L
+        | 503L when bytes machine a false header 32 ->
+            let n = field 1
+            let color = field 2
+            let y = field 3
+            if n < 0L || n > 4194304L || y < 0L || y > 100000000L then -1L
+            else
+                if n > 0L && int n <> ops.Length then ops <- Array.zeroCreate (int n)
+                display.Background <- Color.rgba (byte color) (byte (color >>> 8)) (byte (color >>> 16)) (byte (color >>> 24))
+                if (n = 0L || bytes machine (field 0) false ops (int n)) &&
+                   WebPaint.paint display ops 0 ops.Length 0.0 (float y) (WebMedia.resolve media) then 0L else -1L
+        | 504L ->
+            location <- text machine a b
+            BrowserChrome.commit chrome id location title
+            0L
+        | 505L ->
+            let next = text machine a b
+            if next <> title then
+                title <- next
+                BrowserChrome.commit chrome id location title
+            0L
+        | 506L ->
+            let next = text machine a b
+            if next <> "" then BrowserChrome.navigate chrome next
+            0L
+        | 508L -> if cancelled () then 1L else 0L
+        | 512L when b > 0L && b <= 2097152L ->
+            source <- a
+            sourceSize <- int b
+            0L
+        | 509L when b > 0L && b <= 2097152L ->
+            let data = Array.zeroCreate<byte> (int b)
+            if bytes machine a false data data.Length then int64 (WebPaint.registerFont display data) else -1L
+        | _ -> -1L
+    let close () =
+        for i = 0 to sockets.Length-1 do closeSocket i
+        WebMedia.close media
+        machine.Dispose ()
+    { Id = id; Machine = machine; View = display; Save = save; Pump = fun () -> WebMedia.pump media
+      Active = WebMedia.setActive media; Close = close; Due = deadlineNever; Waiting = false; Ready = false; Dispatch = dispatch }
+
+let private drive tab scalar mods =
+    let m = tab.Machine
+    let state = m.State
+    let finish result = kWr64 state 0<bytes> result
+    let mutable ok = true
+    if tab.Waiting then
+        tab.Waiting <- false
+        if scalar = 0 then finish 0L
+        else
+            let packet = Array.zeroCreate<byte> 40
+            for i = 0 to 3 do packet.[i] <- byte (scalar >>> (i*8))
+            packet.[4] <- byte mods
+            if scalar >>> 24 = 1 then
+                match App.KeyMap.translate ((scalar &&& 65535) + 8) (mods &&& 0x22 <> 0) with
+                | Some key ->
+                    for i = 0 to min 30 (key.Length-1) do packet.[8+i] <- byte key.[i]
+                | _ -> ()
+            ok <- bytes m (kRd64 state 40<bytes>) true packet 40
+            finish 1L
+    let deadline = deadlineInMs 60000L<ms>
+    while ok && not tab.Waiting && not (deadlinePassed deadline) do
+        match m.Resume () with
+        | 2 -> yield_ ()
+        | 1 ->
+            let nr = kRd64 state 0<bytes>
+            let a = kRd64 state 40<bytes>
+            let b = kRd64 state 32<bytes>
+            let c = kRd64 state 24<bytes>
+            if nr = 510L && b = 40L then
+                tab.Waiting <- true
+                tab.Due <- if c < 0L then deadlineNever else deadlineInMs (min c 2147483647L * 1L<ms>)
+                if not tab.Ready then putS "[WEB] page ready\n"; tab.Ready <- true
+            elif nr = 60L then ok <- false
+            else finish (tab.Dispatch nr a b c)
+        | _ ->
+            putS "[WEB] document fault pc="; putxL (kRd64 state 128<bytes>); nl ()
+            ok <- false
+    ok && tab.Waiting
+
+let private present surface chrome tab =
+    let bar = BrowserChrome.paint chrome
+    let content = Option.map (fun t -> t.View.Frame) tab
+    RawSurface.presentWith surface (fun h length ->
+        let mutable pos = 0
+        while pos < length do
+            let n = min (length-pos) (bufSpan h pos)
+            let p = bufAtPtr h pos n
+            let first = pos / 4
+            let split = bar.W * bar.H
+            for i = 0 to n/4-1 do
+                let k = first+i
+                let px =
+                    if k < split then bar.Px.[k]
+                    else
+                        match content with
+                        | Some fb when k-split < fb.W*fb.H -> fb.Px.[k-split]
+                        | _ -> 0xFFFFFFFFu
+                kWr32 p (i * 4<bytes>) (int px &&& 0xFFFFFF)
+            pos <- pos + n
+        true)
+
+let private validAddress (url: string) =
+    url.Length <= 4095 && (url.StartsWith("http://") || url.StartsWith("https://"))
+
+let private restore store =
+    match store with
+    | None -> ""
+    | Some provider ->
+        match CapRpc.byName provider "read" (CapRpc.Word 0L) with
+        | CapRpc.Bytes b ->
+            let url = if bufFrozenLength b <= 4095 then Option.defaultValue "" (bufFrozenText b) else ""
+            bufFrozenRelease b
+            if validAddress url then url else ""
+        | _ -> ""
+
+let private remember store url =
+    let n = strByteLen url
+    match store with
+    | Some provider when n <= 4095<bytes> && validAddress url ->
+        let h = bufAllocTry (int n)
+        if h > 0 then
+            strCopyBytes url (bufAddrPtr h) n |> ignore
+            let b = bufFreeze h
+            if b = noFrozenBuf then bufRelease h
+            else
+                CapRpc.byName provider "write" (CapRpc.Bytes b) |> ignore
+                bufFrozenRelease b
+    | _ -> ()
+
+let run gate (ports: Ports) surface store download start =
+    let chrome = BrowserChrome.create 800 ""
+    let tabs = Array.create 4 None
+    let current () =
+        let id = BrowserChrome.active chrome
+        Array.tryPick (function Some tab when tab.Id = id -> Some tab | _ -> None) tabs
+    let remove id =
+        for i = 0 to tabs.Length-1 do
+            match tabs.[i] with
+            | Some tab when tab.Id = id ->
+                tabs.[i] <- None
+                tab.Close ()
+            | _ -> ()
+    let mutable running = true
+    let mutable ok = WebNet.init ports.Connection && present surface chrome None
+    if ok then putS "[WEB] chrome ready\n"
+    let saved = restore store
+    if saved <> "" then BrowserChrome.navigate chrome saved
+    let mutable change = BrowserChrome.take chrome
+    // Never re-enter a document while handling a synchronous host call.
+    // Defer ordinary input, but let close and Escape interrupt blocked I/O.
+    let deferred = Array.zeroCreate<RawSurface.RawInput> 128
+    let mutable head = 0
+    let mutable count = 0
+    let mutable interrupted = false
+    let interrupt = RawSurface.inputEvent surface (fun input ->
+        let key = input.Scalar
+        if key < 0 || key = 0x06000000 then running <- false
+        elif key = 0x01010001 then interrupted <- true
+        elif key <> 0 && count < deferred.Length then
+            deferred.[(head + count) % deferred.Length] <- input
+            count <- count + 1
+            if count = deferred.Length then interrupted <- true
+        if interrupted || not running then 1 else 0)
+    if ok then WebNet.interruptOn interrupt
+    let cancel () = not running || interrupted || change.IsSome
+    let step tab scalar mods =
+        interrupted <- false
+        if not (drive tab scalar mods) || interrupted then
+            remove tab.Id
+            BrowserChrome.commit chrome tab.Id "" "Load failed"
+            putS "[WEB] load failed\n"
+    while ok && running do
+        let mutable dirty = false
+        match change with
+        | Some action ->
+            change <- None
+            if action.ClosedId >= 0 then remove action.ClosedId
+            let load = action.Kind = BrowserChrome.Navigate || action.Kind = BrowserChrome.Reload
+            if load then remove action.TabId
+            for slot in tabs do
+                match slot with
+                | Some tab -> tab.Active (tab.Id = action.TabId)
+                | _ -> ()
+            dirty <- true
+            if load && validAddress action.Url then
+                ok <- present surface chrome None
+                let mutable i = 0
+                while i < tabs.Length && tabs.[i].IsSome do i <- i+1
+                if ok && i < tabs.Length then
+                    match start () with
+                    | None -> putS "[WEB] no document memory\n"
+                    | Some machine ->
+                        let tab = makeTab gate ports chrome machine action.TabId action.Url cancel
+                        tabs.[i] <- Some tab
+                        step tab 0 0
+                        if tab.Ready && not interrupted && running then remember store action.Url
+        | None ->
+            let input =
+                if count = 0 then RawSurface.poll surface
+                else
+                    let next = deferred.[head]
+                    head <- (head + 1) % deferred.Length
+                    count <- count - 1
+                    next
+            let scalar = input.Scalar
+            if scalar < 0 || scalar = 0x06000000 then running <- false
+            elif scalar = 0x0101001F && input.Mods &&& 0x11 <> 0 then
+                match current (), download with
+                | Some tab, Some target when tab.Save target -> putS "[WEB] download saved\n"
+                | _ -> putS "[WEB] download unavailable\n"
+            elif scalar <> 0 && BrowserChrome.input chrome scalar input.Mods then dirty <- BrowserChrome.dirty chrome
+            else
+                match current () with
+                | Some tab ->
+                    if scalar <> 0 || tab.Pump () || deadlinePassed tab.Due then
+                        let event = if scalar >>> 24 = 2 then scalar - (BrowserChrome.height chrome <<< 12) else scalar
+                        step tab event input.Mods
+                        dirty <- true
+                | _ -> ()
+        change <- BrowserChrome.take chrome
+        if running && ok && (dirty || BrowserChrome.dirty chrome) then ok <- present surface chrome (current ())
+    for slot in tabs do Option.iter (fun tab -> tab.Close ()) slot
+    BrowserChrome.dispose chrome
+    netCloseEndpoint ports.Connection
+    ok

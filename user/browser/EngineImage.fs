@@ -34,6 +34,9 @@ let private compileDocument html =
         let entry = int64 (Marshal.GetFunctionPointerForDelegate thunk)
         if not (jit.ContainsExecAddress entry) then failwith "Script is not native JIT code"
         entry
+#if LIVE_BROWSER
+    Baseline.export jit
+#else
     let scripts = ResizeArray<string * int64>()
     let rec walk = function
         | Browser.Dom.Element ("script", _, attrs, children) ->
@@ -50,6 +53,7 @@ let private compileDocument html =
     Browser.HtmlParser.parseStaticVmDocument html |> fst |> walk
     let restore = compile "document.getElementById('tile').classList.add('right')"
     let profile = compile "document.getElementById('tile').classList.contains('right')"
+#endif
     let thunks = Js.Program.tryGetLoadedRuntimeThunkAddresses() |> Option.get |> Map.ofArray
     use h = File.CreateText "engine.h"
     let emit name (value: int64) = fprintfn h "#define %s 0x%xL" name value
@@ -61,10 +65,12 @@ let private compileDocument html =
     for label in ["timer"; "promise"; "vm-dom"; "vm-turn"; "element-interfaces"; "fetch-xhr"; "fetch-transport"; "websocket"; "webrtc"] do
         fprintfn h "0x%xL," thunks.["quotelang-" + label + "-install"]
     fprintfn h "};"
+#if !LIVE_BROWSER
     emit "RESTORE" restore
     emit "PROFILE" profile
     emit "JS_TRUE" Js.Value.Tagged.Tag.True
     emit "JS_FALSE" Js.Value.Tagged.Tag.False
+#endif
     emit "INPUT" (int64 Browser.SharedMemory.EngineInputChainId)
     emit "SLOTS" Slots.TableBase
     emit "BLOCK_DATA" (int64 Js.QuoteLang.TypedPtr.Offsets.BlockData)
@@ -83,6 +89,7 @@ let private compileDocument html =
         fprintfn h "static const unsigned char %s[] = {" name
         for b in bytes do fprintf h "%d," b
         fprintfn h "};"
+#if !LIVE_BROWSER
     data "open_request" (encode (fun w ->
         w.Byte 1; Wire.writeString w url; Wire.writeString w html
         for x in [320.; 200.; 1.] do Wire.writeFloat w x))
@@ -92,6 +99,7 @@ let private compileDocument html =
     fprintfn h "static const struct { const unsigned char *source; long size, entry; } scripts[] = {"
     for i = 0 to scripts.Count - 1 do fprintfn h "{source%d,sizeof source%d,0x%xL}," i i (snd scripts.[i])
     fprintfn h "};"
+#endif
     fprintfn h "static const char *const imports[] = {"
     for (key, slot) in Slots.entries() do fprintfn h "[%d]=\"%s\"," slot key
     fprintfn h "};"
@@ -219,6 +227,9 @@ let private link (output: string) (jit: Js.Asm.Jit.JitCompiler) =
     let ic = Js.Compile.IcSlots.getICDataBase()
     let used = Js.Compile.IcSlots.getICSlotCount() * int64 ICDataSlotSize
     if used > 0L then sparse ic ic used
+#if LIVE_BROWSER
+    segment 6 (ic + align used) (32L <<< 20) 0L ignore
+#endif
     if 64 + headers.Count*56 > 65536 then failwith "ELF program header limit exceeded"
     file.SetLength file.Position
     file.Position <- 0L
@@ -252,11 +263,19 @@ let main args =
     Js.Runtime.Snapshot.validateForPublication snapshot [| "engine-document-dispatch" |]
     App.EngineVm.Document.InitializeWorker()
     Js.Program.newWorldFromRuntimeImage()
+#if LIVE_BROWSER
+    compileDocument ""
+#else
     compileDocument (File.ReadAllText args.[0])
+#endif
     let cc = ProcessStartInfo("gcc")
     for arg in ["-std=gnu11"; "-O2"; "-ffreestanding"; "-fno-stack-protector"; "-fno-pie"; "-no-pie"; "-nostdlib";
                 "-static"; "-mcmodel=large"; "-Wall"; "-Wextra"; "-Werror"; "-I."; "-Wl,-Ttext-segment=0x8000100000,--build-id=none";
-                Path.Combine(__SOURCE_DIRECTORY__,"client.c"); "-o"; "client"] do cc.ArgumentList.Add arg
+                Path.Combine(__SOURCE_DIRECTORY__,"client.c")
+#if LIVE_BROWSER
+                "-DRBT_LIVE"; Path.Combine(__SOURCE_DIRECTORY__,"http/http.c"); "tls.a"
+#endif
+                "-o"; "client"] do cc.ArgumentList.Add arg
     use build = Process.Start cc
     build.WaitForExit()
     if build.ExitCode <> 0 then failwith "Native client link failed"

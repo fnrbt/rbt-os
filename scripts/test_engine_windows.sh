@@ -11,12 +11,16 @@
 # NT_PUZZLES=1 builds Simon Tatham's Fifteen (F8) with the pinned MinGW
 # compiler and downloads verified headers/source, or use matching ENGINE_PAGES.
 # NT_DOCUMENTS=1 exercises Clipboard Viewer (F4), Notepad Save As/Open (F7)
-# and D:\notes.txt (F9). Each private flat D: holds four files up to 8 KiB
-# each. Both tests require NT_DISKS=1 to check
+# and D:\notes.txt (F9). In the common file list Ctrl+C copies the selected
+# name and Delete asks before permanent removal. The proof deletes only
+# desktop 0's snapshot.clp after F12 and checks both final DEFAULT hives.
+# Each flat D: holds four files up to 8 KiB. Both tests require NT_DISKS=1 to check
 # checkpoint persistence across F12; add NT_RECOVERY=1 WINAPPS=1 for cold boot.
 # LINUX_DESKTOP=1 checks the same xterm shell and Xorg scanout after each restart.
 # HOME_DESKTOP=1 adds Home, Dinah and the browser to that Linux run. Supply
 # HOME_RBO, WISP_UNIT and either BROWSER_IMAGE or a listening BROWSER_SOCKET.
+# BROWSER_LIVE=1 uses a --live BROWSER_IMAGE launched from Home instead of
+# the tile. The HTTP fixture and guest DNS require private network/mount namespaces.
 # With the host producer, the socket serves only one boot.
 # COM2 remains connected until QEMU exits. The producer's own timeout (90s
 # in serve.py) is separate from TIMEOUT, including when using SSH forwarding.
@@ -26,6 +30,12 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORKDIR=$(realpath -m -- "$WORKDIR")
 boots=1
 browser=()
+network=(-nic none)
+isolate=()
+if [[ ${BROWSER_LIVE:-0} == 1 && ( ${HOME_DESKTOP:-0} != 1 || -z ${BROWSER_IMAGE:-} ) ]]; then
+    echo 'BROWSER_LIVE requires HOME_DESKTOP=1 and a live BROWSER_IMAGE' >&2
+    exit 2
+fi
 if [[ ${NT_PUZZLES:-0} == 1 || ${NT_DOCUMENTS:-0} == 1 ]] && [[ ${NT_DISKS:-0} != 1 ]]; then
     echo 'NT_PUZZLES and NT_DOCUMENTS require NT_DISKS=1' >&2
     exit 2
@@ -58,8 +68,13 @@ if [[ ${HOME_DESKTOP:-0} == 1 ]]; then
              -fw_cfg name=opt/fsc/wisp,string=1
              -fw_cfg "name=opt/fsc/dinah,file=${unit//,/,,}/dinah.elf"
              -fw_cfg "name=opt/fsc/dinah-unit,file=${unit//,/,,}/counters.dnu"
-             -fw_cfg "name=opt/fsc/caps-box,file=${unit//,/,,}/blend.rbx"
-             -fw_cfg name=opt/fsc/browser,string=1)
+             -fw_cfg "name=opt/fsc/caps-box,file=${unit//,/,,}/blend.rbx")
+    if [[ ${BROWSER_LIVE:-0} == 1 ]]; then
+        browser+=(-fw_cfg name=opt/fsc/browser-live,string=1)
+        network=(-netdev user,id=web,ipv6=off -device virtio-net-pci,netdev=web)
+    else
+        browser+=(-fw_cfg name=opt/fsc/browser,string=1)
+    fi
 fi
 if [[ ${NT_RECOVERY:-0} == 1 ]]; then
     if [[ ${NT_DISKS:-0} != 1 || ${WINAPPS:-0} != 1 ]]; then
@@ -122,13 +137,24 @@ if [[ -x "$ROOT/tools/build/b" || -n ${B_PIN_DIR:-} ]]; then
         --max "$((seconds * boots))" --tag engine-screen
 fi
 
+if [[ ${BROWSER_LIVE:-0} == 1 ]]; then
+    # libslirp forwards the DHCP resolver to the namespace-local DNS server.
+    printf 'nameserver 127.0.0.2\n' >"$WORKDIR/resolv.conf"
+    isolate=(unshare -mn -- sh -ec '
+        ip link set lo up
+        mount --bind "$1" /etc/resolv.conf
+        shift
+        exec "$@"
+    ' mixed-browser "$WORKDIR/resolv.conf")
+fi
+
 # q35's built-in relative PS/2 mouse and keyboard; no USB tablet or host window.
-exec python3 -IB "${driver[@]}" "$WORKDIR" "$seconds" \
+exec "${isolate[@]}" python3 -IB "${driver[@]}" "$WORKDIR" "$seconds" \
     "$qemu" -machine q35,accel=kvm -cpu host -m "$memory" -smp "$cpus" "${extra[@]}" \
     -drive "if=pflash,unit=0,format=raw,readonly=on,file=${OVMF_CODE//,/,,}" \
     -drive format=raw,file=fat:rw:esp \
     -display none -vga none -device virtio-gpu-pci,xres=1920,yres=1080 \
-    -nic none -monitor none -serial file:serial.log "${browser[@]}" -no-reboot \
+    "${network[@]}" -monitor none -serial file:serial.log "${browser[@]}" -no-reboot \
     -qmp unix:qmp.sock,server=on,wait=off \
     -fw_cfg "name=opt/fsc/pager,file=${pages//,/,,}" \
     -fw_cfg name=opt/fsc/engine,string=1 \

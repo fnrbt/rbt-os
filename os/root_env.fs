@@ -107,8 +107,17 @@ let private storeHost (channel, (volume, name, role, allowed)) =
                     | Some token when token.Length = 2 && token.[0] = 1uy && token.[1] = 1uy -> invoke store id arg
                     | _ -> Error denied)
         | _ -> store
-    let names = if allowed then [| role |] else [||]
-    serve channel (environment names (fun key -> if allowed && key = role then checkedStore else Error denied))
+    if role = "browser" then
+        // One replaceable download, selected by the installation. No path
+        // supplied by the document is ever used as an object-store key.
+        let download = objectStore volume (name + "-download") None 2097152
+        serve channel (environment [| "storage"; "download" |] (function
+            | "storage" -> checkedStore
+            | "download" -> download
+            | _ -> Error denied))
+    else
+        let names = if allowed then [| role |] else [||]
+        serve channel (environment names (fun key -> if allowed && key = role then checkedStore else Error denied))
 
 let private store root memory name role allowed =
     let volume = if memory || not allowed then None else Some (fork root)
@@ -142,8 +151,9 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
     bufCapStrict ()
     let scope = List.head scopes
     let names = [| "scratch"; scope.Prefix + "lights"; scope.Prefix + "image"; scope.Prefix + "copy"
-                   scope.Prefix + "profile"; scope.Prefix + "pdf" |]
-    let volumes = [| scope.Document; Some scope.Lights; Some scope.Image; Some scope.Copy; Some scope.Profile; Some scope.Pdf |]
+                   scope.Prefix + "profile"; scope.Prefix + "pdf"; scope.Prefix + "web" |]
+    let volumes = [| scope.Document; Some scope.Lights; Some scope.Image; Some scope.Copy; Some scope.Profile; Some scope.Pdf
+                     Some scope.Profile |]
     let mutable document = scope.Document.IsSome
     let mutable copied =
         match RootVolume.readBuffer scope.Catalog names.[3] with
@@ -164,10 +174,10 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
         match arg with
         | Word n when n >= 0L && n < int64 names.Length ->
             let i = int n
-            if busy i then Error exhausted
+            if busy i || (i = 6 && busy 4) || (i = 4 && busy 6) then Error exhausted
             elif i = 3 && not copied then Error denied
             else
-                let role = if i = 0 || i = 3 then "document" else "storage"
+                let role = if i = 0 || i = 3 then "document" elif i = 6 then "browser" else "storage"
                 let allowed = i <> 0 || document
                 let wire _ = Some ((if allowed then volumes.[i] else None), names.[i], role, allowed)
                 spawn "object-store" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire ignore storeHost |> start i

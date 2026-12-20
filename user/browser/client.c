@@ -39,10 +39,12 @@ static void fail(const char *what, long value) {
 static void copy(byte *dst, const byte *src, long n) {
     __asm__ volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
 }
+#ifndef RBT_LIVE
 static int equal(const byte *a, const byte *b, long n) {
     for (long i=0; i<n; i++) if (a[i]!=b[i]) return 0;
     return 1;
 }
+#endif
 static uint32_t u32(const byte *p) {
     uint32_t i;
     __builtin_memcpy(&i,p,4);
@@ -51,9 +53,13 @@ static uint32_t u32(const byte *p) {
 
 // The VM owns handles, not pointers. Builders are mutable until commit;
 // requests and responses coexist (the VM makes nested synchronous queries).
+#ifdef RBT_LIVE
+#define CAPACITY (4*1024*1024)
+#else
 #define CAPACITY (1024*1024)
+#endif
 struct chain { long refs, size; unsigned pending; byte data[CAPACITY]; };
-static struct chain chains[32];
+static struct chain chains[96];
 static struct chain *lookup(long id) {
     if (id == INPUT) return chains;
     if (id <= 0 || id >= (long)COUNT(chains) || !chains[id].refs) fail("invalid chain",id);
@@ -215,6 +221,16 @@ static long script_origin(const byte *url,const byte *base) {
     import_base=from_string(base);
     return 0;
 }
+#ifdef RBT_LIVE
+#include "compiler/baseline.h"
+static long compile_script(long id) {
+    long entry=compile_js(id ? lookup(id)->data : (const byte *)"",length(id));
+    release(id);
+    return entry;
+}
+#include "live.h"
+#include "compiler/modules.h"
+#else
 static long compile_script(long id) {
     long entry=0;
     for (size_t i=0; i!=COUNT(scripts); i++) {
@@ -231,15 +247,23 @@ static long compile_script(long id) {
     }
     return entry;
 }
+#endif
 static long marks[256];
 static long query(long request) {
     struct chain *b=lookup(request);
     long response=begin();
     if (b->size==1 && b->data[0]==201) {
-        put_byte(response,0); // no layout trace, scrollbar profile or overlay
+#ifdef RBT_LIVE
+        put_byte(response,16); // extended media controls
+#else
+        put_byte(response,0);
+#endif
     } else if (b->size==2 && b->data[0]==200) {
         marks[b->data[1]]=now();
         put_byte(response,9);
+#ifdef RBT_LIVE
+    } else resource_query(b,response);
+#else
     } else if (b->size==1 && b->data[0]==21) {
         // No system font catalog was delegated; the VM's no-face response.
         append(lookup(response),(byte[]){21,0,0,0,0},5);
@@ -249,12 +273,17 @@ static long query(long request) {
         append(lookup(response),b->data,5);
         while (n--) append(lookup(response),(byte[8]){0},8);
     } else fail("unsupported engine query",b->data[0]);
+#endif
     release(request);
     return commit(response);
 }
 
 #define HOST(key,fn) {"managed:browser_" key, (long)fn}
 static const struct {const char *name; long target;} bindings[]={
+#ifdef RBT_LIVE
+    {"baseline:global_lexical_epoch_bump",(long)baseline_bump_epoch},
+    {"error:engine_error_frames",(long)baseline_error_frames},
+#endif
     {"os:clock_gettime",(long)clock_time},
     {"managed:script_source_url",(long)script_origin},
     {"managed:runtime_host_now_ms",(long)monotonic},
@@ -268,7 +297,12 @@ static const struct {const char *name; long target;} bindings[]={
     HOST("host_async_ready",async_ready), HOST("vm_yield_active",offline),
     HOST("vm_sweep_async",sweep), HOST("vm_next_event",offline), HOST("vm_has_navigation",offline),
     HOST("host_timer_callback_enter",timer_enter), HOST("host_timer_callback_leave",timer_leave),
-    HOST("host_timer_callback_debug_enabled",offline), HOST("take_resolved_modules",offline),
+    HOST("host_timer_callback_debug_enabled",offline),
+#ifdef RBT_LIVE
+    JS_MODULE_BINDINGS,
+#else
+    HOST("take_resolved_modules",offline),
+#endif
     HOST("compile_classic_script",compile_script), HOST("compile_page_script",compile_script),
     HOST("begin_classic_script_execution",begin_script), HOST("end_classic_script_execution",end_script),
     HOST("begin_page_script_execution",begin_script), HOST("end_page_script_execution",end_script)
@@ -303,6 +337,7 @@ static long document(const byte *data,long size) {
     }
     return result;
 }
+#ifndef RBT_LIVE
 static byte ops[4096];
 static uint32_t ops_size;
 static void frame(int profile) {
@@ -344,6 +379,7 @@ static int next_event(byte *input) {
     }
     return read_input(input)==1?1:-1;
 }
+#endif
 static void turn(long reply) {
     while (length(reply)==2 && get_byte(reply,1)) {
         release(reply);
@@ -351,9 +387,15 @@ static void turn(long reply) {
     }
     release(reply);
 }
+#ifdef RBT_LIVE
+#include "navigation.h"
+#endif
 __attribute__((force_align_arg_pointer,noreturn)) void _start(void) {
     bind();
     epoch=monotonic();
+#ifdef RBT_LIVE
+    browse();
+#else
     byte input;
     if (read_input(&input)!=1 || (input!=63 && input!=128 && input!=129)) fail("missing greeting",0);
     int profile=input!=63;
@@ -380,5 +422,6 @@ __attribute__((force_align_arg_pointer,noreturn)) void _start(void) {
         frame(profile);
     }
     release(document((byte[]){3},1));
+#endif
     quit(0);
 }

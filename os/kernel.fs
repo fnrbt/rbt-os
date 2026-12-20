@@ -166,8 +166,10 @@ let private appDesktop = nativeApps || widget || web || home || directEditor
 let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
 let private homeGuest = home && (fwcfgFind "opt/fsc/home-nt" <> 0 || fwcfgFind "opt/fsc/home-dinah" <> 0)
 let private nativeWeb = (web || home) && fwcfgFind "opt/fsc/browser-image" <> 0
+let private liveWeb = nativeWeb && home && fwcfgFind "opt/fsc/browser-live" <> 0
+let private mediaProbe = fwcfgFind "opt/fsc/media-probe" <> 0
 let private wallClock = if home || web then DesktopHost.bootClock (ioPortOf 0x70) else 0L
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb) stormLevel
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -621,6 +623,7 @@ let sleepTestRun () =
     sleepTestOne "sync Never" Never sleepTscTimeout
     let emptyRb = ringCreate 4
     sleepTestOne "sync Recv(empty)" (Recv emptyRb) (sleepTscTimeout / 4)
+    ringFree emptyRb
 
 let pid2 = Rt.spawnProc "sleep-test" 0 (heapSize 0L<bytes>) 0L<bytes> sleepTestRun
 putS "[SLEEP] "
@@ -1026,7 +1029,7 @@ do
 #endif
 
 #if !NETWORK_PROBE
-let private hvAudio =
+let private audioGrants =
     match hdaController with
     | Some (struct (bdf, device)) ->
         let struct (audioServer, audioClient) = audioConnectionCreate ()
@@ -1035,14 +1038,18 @@ let private hvAudio =
         if driver <> 0L<procidentity> && hdaTest then
             let struct (gate, _) = audioTestGates
             hdaTestStart audioClient gate
-            None
+            None, None
         elif driver <> 0L<procidentity> then
             match hvInput with
             | Some boot when boot.Sound <> 0 ->
-                Some (hvSoundGrant audioClient (boot.Sound <> 3) (boot.Sound = 2) (boot.Sound >= 3))
-            | _ -> None
-        else None
-    | None -> None
+                Some (hvSoundGrant audioClient (boot.Sound <> 3) (boot.Sound = 2) (boot.Sound >= 3)), None
+            | _ when liveWeb -> None, Some (WebAudio.grant audioClient)
+            | _ -> None, None
+        else None, None
+    | None -> None, None
+
+let private hvAudio = fst audioGrants
+let private browserAudio = snd audioGrants
 
 // --- Spawn the ring-3 isolated proc (run by a native host proc) ---
 // A private user mapping for the fault-containment test. The second process
@@ -1066,6 +1073,8 @@ umLatStart userBoot
 if componentProbe then umComponentStart userBoot.Gate
 // One immutable engine image for the initial browser and any launches from Home.
 let private browserImage = if nativeWeb then BrowserApp.readGuest () else noFrozenBuf
+let private decoderImage = if liveWeb || mediaProbe then Media.readGuest () else noFrozenBuf
+if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
 if web && not rootEnv then
     let struct (client, _) = webLane
     BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage
@@ -1149,7 +1158,10 @@ if home || directEditor then
         if rootEnv then Some (RootEnv.installations (fwcfgFind "opt/fsc/revoke-document" <> 0) (fwcfgFind "opt/fsc/root-resource" <> 0))
         else None
     let linux = if homeLinux then HvCompose.linux hvInput hvDiskLabels storageBoot.HvReceive network.guests else None
-    Home.start client directEditor installs userBoot.Gate linux browserImage wallClock initialFreePages
+    let grants: WebHost.Grants option =
+        if liveWeb then Some { Network = network.web; Decoder = decoderImage; Audio = browserAudio }
+        else None
+    Home.start client directEditor installs userBoot.Gate linux browserImage grants wallClock initialFreePages
 elif rootEnv then
     if storageBoot.Started = 0 then kernelPanic "root storage unavailable"
     if (if rootPair then 1 else 0) + (if web then 1 else 0) + (if nativeApps then 1 else 0) <> 1 then
@@ -1166,6 +1178,7 @@ elif rootEnv then
         let struct (clients, _) = rootApps
         RootEnv.startApps clients (AppHost.readPages appFile) memory (fwcfgFind "opt/fsc/revoke-document" <> 0)
 if not (rootEnv && web) then bufFrozenRelease browserImage
+bufFrozenRelease decoderImage
 let recTriggerRing = recBoot recPlan recVfsRing
 startFirmwareTest storageBoot.Started firmware.Test
 

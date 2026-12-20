@@ -9,6 +9,7 @@ type Resources =
       Linux: HvCompose.Linux option
       Nt: FrozenBuf
       Browser: FrozenBuf
+      Web: WebHost.Grants option
       Widget: byte[] * byte[] * byte[]
       Pages: PdfPages.Page[]
       Document: byte[] option
@@ -83,7 +84,9 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
             let bound =
                 match resources with
                 | None -> None
-                | Some r -> Some { r with Linux = HvCompose.bindLinux r.Linux child }
+                | Some r ->
+                    let web = Option.map (fun w -> WebHost.move w child) r.Web
+                    Some { r with Linux = HvCompose.bindLinux r.Linux child; Web = web }
             let nt = match resources with Some r -> r.Nt | _ -> noFrozenBuf
             let browser = match resources with Some r -> r.Browser | _ -> noFrozenBuf
             let shared =
@@ -91,7 +94,8 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
                 | FromProvider -> true
                 | BootObject bytes -> bufFrozenShare bytes child
                 | Linked code -> CompositImage.share code child
-            if not (shared && bufFrozenShare nt child && bufFrozenShare browser child) then None
+            let decoder = match bound with Some { Web = Some w } -> w.Decoder | _ -> noFrozenBuf
+            if not (shared && bufFrozenShare nt child && bufFrozenShare browser child && bufFrozenShare decoder child) then None
             elif (match program with Some code -> not (boxShare code child) | _ -> false) then None
             else
                 Some { Display = display; Width = width; Height = height; Depth = depth; ChildLimit = childLimit; Vault = env
@@ -107,7 +111,10 @@ let private spawnDesktop ([<HeapEntry>] entry: Session -> unit) port width heigh
         | BootObject bytes -> bufFrozenReclaim bytes child
         | Linked code -> CompositImage.reclaim code child
         Option.iter (fun code -> boxReclaim code child) program
-        Option.iter (fun r -> bufFrozenReclaim r.Nt child; bufFrozenReclaim r.Browser child) resources
+        Option.iter (fun r ->
+            bufFrozenReclaim r.Nt child
+            bufFrozenReclaim r.Browser child
+            Option.iter (fun (w: WebHost.Grants) -> bufFrozenReclaim w.Decoder child) r.Web) resources
         endpointAbort child
     // Wisp and its framebuffer live in the package's separate moving heap.
     // The adapter needs one package during linking, then only cached chrome.
@@ -140,6 +147,7 @@ let rec private run (session: Session) =
     | Some r ->
         if not (bufFrozenTake r.Nt) then failwith "NT media"
         if not (bufFrozenTake r.Browser) then failwith "browser media"
+        Option.iter (fun (w: WebHost.Grants) -> if not (bufFrozenTake w.Decoder) then failwith "decoder media") r.Web
         HvCompose.takeLinux r.Linux
     | None -> ()
     let code =
@@ -183,14 +191,17 @@ let rec private run (session: Session) =
         Option.iter (fun route -> release route |> ignore) session.Vault
         Option.iter boxRelease code
         Option.iter (fun r -> HvCompose.closeLinux r.Linux) session.Resources
-    Option.iter (fun r -> bufFrozenRelease r.Nt; bufFrozenRelease r.Browser) session.Resources
+    Option.iter (fun r ->
+        bufFrozenRelease r.Nt
+        bufFrozenRelease r.Browser
+        Option.iter (fun (w: WebHost.Grants) -> bufFrozenRelease w.Decoder) r.Web) session.Resources
 
 and private desktop (session: Session) instance initial target (bindings: byte[]) =
     let mutable image = initial
     let mutable revision = version image
-    let children = Array.create 11 0L<procidentity>
     let labels = [| ""; "F# editor"; "Wasm Lights"; "Image editor"; "Home"; "F# editor (private)";
-                    "NT desktop"; "Linux"; "Browser"; "Dinah"; "PDF viewer" |]
+                    "NT desktop"; "Linux"; "Browser"; "Dinah"; "PDF viewer"; "Private Browser" |]
+    let children = Array.create labels.Length 0L<procidentity>
     let live i = int64 children.[i] <> 0L && not (rtProcRetired children.[i])
     let mutable exchange : Worker option = None
     let mutable pickCopy = false
@@ -211,6 +222,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
             if r.Browser <> noFrozenBuf then bits <- bits ||| 256
             if elf.Length > 0 then bits <- bits ||| 512
             if r.Pages.Length > 0 then bits <- bits ||| 1024
+            if r.Web.IsSome then bits <- bits ||| 4096
         | _ -> ()
         bits
     let mutable commands : int64[] = [||]
@@ -239,7 +251,7 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
         documents <- match request "documents" 0L with Word n -> int n | _ -> 0
         let mutable bits = if documents > 0 then flags ||| 2048 else flags
         for i = 1 to 4 do bits <- bits ||| (int bindings.[i] <<< (i - 1))
-        let items = Array.zeroCreate<int64> 19
+        let items = Array.zeroCreate<int64> 20
         let mutable count = 0
         for row = 0 to items.Length - 1 do
             match boxCall image (int64 ((bits <<< 8) ||| row)) with
@@ -289,7 +301,10 @@ and private desktop (session: Session) instance initial target (bindings: byte[]
             exchange <- if r.Document.IsSome || r.Clipboard.IsSome then RootEnv.exchange r.Document r.Clipboard else None
             HvCompose.launchLinux r.Linux client (Option.map remote exchange)
         | 8, Some r ->
-            launchApp client 0 [||] session.Vault 4 (fun port _ _ env -> BrowserApp.startGuest r.Gate session.Clock port env r.Browser)
+            let index = if r.Web.IsSome then 6 else 4
+            launchApp client 0 [||] session.Vault index (fun port _ _ env -> BrowserApp.startGuest r.Gate session.Clock port env r.Browser r.Web)
+        | 11, Some r when r.Web.IsSome ->
+            BrowserApp.startGuest r.Gate session.Clock client None r.Browser r.Web
         | 9, Some r -> ForeignApp.launchWidget r.Gate client r.Widget
         | 10, Some r -> app 1 r.Pages 5 session.Vault
         | _ -> 0L<procidentity>
@@ -391,7 +406,7 @@ let private seed name =
         fwcfgSel (int (file &&& 65535L))
         Some (Array.init (int length) (fun _ -> byte (fwcfgByte ())))
 
-let start client directEditor vault gate linux browser clock poolPages =
+let start client directEditor vault gate linux browser web clock poolPages =
     let id =
         if directEditor then
             spawnWithEndpointWiring "launcher" 0 (heapSize 1048576L<bytes>) 131072L<bytes>
@@ -400,7 +415,7 @@ let start client directEditor vault gate linux browser clock poolPages =
             let struct (nt, _) = fwBootPages "opt/fsc/home-nt" 16392<pages>
             let pdf = hvFwcfgFile "opt/fsc/home-pdf"
             let resources =
-                { Gate = gate; Linux = linux; Nt = nt; Browser = browser
+                { Gate = gate; Linux = linux; Nt = nt; Browser = browser; Web = web
                   Widget = ForeignApp.widgetFiles (); Pages = if pdf = 0L then [||] else AppHost.readPages pdf
                   Document = seed "opt/fsc/home-document"; Clipboard = seed "opt/fsc/home-clipboard" }
             let image = if vault.IsSome then None else seed "opt/fsc/home" |> Option.bind Rbo.load

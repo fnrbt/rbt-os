@@ -57,7 +57,43 @@ Provision a **new** image with `bash scripts/build_root_env.sh "$PWD/root.img"`.
 
 Use a fresh image to repeat a sequence. The provider stores flat objects on JFS; application grants impose their own size limits. Applications receive service connections, not directory access. The document grant is a versioned provider decision for one document, not a saved process handle or an automatically restored session.
 
-## Live browser display-list test
+## Browsing from Home
+
+Use the browser's `rbt-os-browser` sources for the document snapshot and
+`rbt-media-c` for the C worker. The tested snapshot uses `rbt-compiler`
+`6259c298` and `rbt-html-engine` `681ecd75` as the browser build's
+`RbtCompilerDir` and `RbtHtmlEngineDir`. These are snapshot inputs, not
+the OS compiler pin. Set `BROWSER_BIN` to the resulting Debug `net10.0`
+directory if it isn't in `../browser/app/bin`.
+
+On an Intel KVM host with QEMU, OVMF, FFmpeg, Pillow and a pinned EFI:
+
+```sh
+export WORKDIR=$(mktemp -d)
+bash scripts/test_browser_live.sh certs "$WORKDIR"
+export BROWSER_IMAGE=$WORKDIR/live.pages MEDIA_IMAGE=$WORKDIR/worker.elf
+BROWSER_CA_BUNDLE=$WORKDIR/ca.pem bash user/browser/guest.sh "$BROWSER_IMAGE" --live
+bash user/media/build.sh ../browser/media "$MEDIA_IMAGE"
+bash user/home/build.sh "$WORKDIR"
+OS_EFI=$(tools/build/b path efi) HOME_RBO=$WORKDIR/home.rbo \
+  BROWSER_STORAGE=1 bash scripts/test_browser_live.sh
+```
+
+The test starts private DNS and HTTP(S) origins in network and mount
+namespaces. The fixture CA is for those origins only. For public sites
+build a separate image with a trusted PEM bundle. The guest uses IPv4,
+HTTP/1.1 and TLS 1.2; it isn't a general compatibility or security test.
+The native JS frontend compiles a subset to BLV4, not the full desktop
+compiler. Unsupported syntax can prevent a site's scripts from running.
+
+Ctrl+L edits the URL, Ctrl+T opens a tab, Ctrl+W closes it and Escape
+interrupts a blocked request. Ctrl+S saves the response to a delegated
+download slot. Private Browser has neither that slot nor URL persistence.
+Image and playback sessions use separate decoder address spaces. Compressed
+data and decoded frames cross via grants; software painting and PCM output
+still copy data. The test checks scanout and recorded HDA output.
+
+## Packaged tile and serial display-list tests
 
 For local execution, run `bash user/browser/guest.sh "$PWD/.cache/tile.pages"` then `GL=0 BROWSER_IMAGE=$PWD/.cache/tile.pages bash scripts/test_render_probe.sh`. The package links the browser's BLV4 engine with ahead-of-time compiled inline classic scripts. The guest uses private ring-3 state and read-only code mappings. Dynamic compilation, network access and system fonts are not supplied; the display-list bridge accepts integer solid fills. The alternative below uses a host producer.
 
