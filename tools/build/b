@@ -485,6 +485,7 @@ def recipe_rbtc(ctx, stage, logf):
             raise BuildError(f"rbtc: git archive {cc} from {CRYPTO_DIR} failed")
         (csrc / "COMMIT").write_text(cc + "\n")
         build_args.append(f"-p:RbtCryptoDir={csrc}/")
+        build_args.append(f"-p:RbtCompilerDir={src}/")
     pk = Path(os.environ.get("NUGET_PACKAGES") or Path.home() / ".nuget/packages")
     (src / "NuGet.Config").write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n<configuration>\n  <packageSources>\n    <clear />\n'

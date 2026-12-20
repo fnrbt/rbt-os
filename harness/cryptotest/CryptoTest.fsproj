@@ -8,6 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>NU1605;NU1504;FS0009;FS0051</NoWarn>
     <ServerGarbageCollection>false</ServerGarbageCollection>
+    <FSharpCoreImplicitPackageVersion>10.1.402</FSharpCoreImplicitPackageVersion>
     <RbtCryptoDir Condition="'$(RbtCryptoDir)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..\..\..\rbt-crypto'))</RbtCryptoDir>
   </PropertyGroup>
   <ItemGroup>
