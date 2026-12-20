@@ -34,6 +34,7 @@ let rtlXid8168M = 0x6C0             // same Linux MAC version as H
 let rtlMmioSize8168 = 0x1000
 let rtlMsixVectors8168 = 4
 let rtlDev8125 = 0x8125
+let rtlDevE3000 = 0x3000           // Killer E3000; require 8125B XID, not just PCI ID
 let rtlRev8125B = 0x05
 let rtlPciClassEthernet = 0x020000
 let rtlBarIo = 0                    // I/O BAR index

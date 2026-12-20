@@ -1,30 +1,36 @@
 #!/usr/bin/env bash
 # Same NIC, subnet, MAC, and content-checked TCP transfer in both guests.
-# E1000_MODEL=e1000 (82540EM), e1000-82545em, e1000e (82574L).
+# E1000_MODEL=e1000 (82540EM), e1000-82544gc, e1000-82545em, e1000e (82574L).
+# i219-lm / i219-v: set I219_SO to the published fakenic/NativeI219
+# libfakenic_i219.so and QEMU_BIN to QEMU with fsc-pci-model.
 #   bash scripts/test_e1000.sh linux VMLINUZ DRIVER.KO[.zst] STATIC_BUSYBOX
 #   OVMF_CODE=... OVMF_VARS=... bash scripts/test_e1000.sh os BOOTX64.EFI
 # E1000_RECOVERY=1..9: cycle carrier after the lease, then verify traffic.
-# E1000_FAULT=1: OS only; withhold TDT until the TX watchdog resets the NIC.
+# E1000_FAULT=1 or 2: OS only; withhold TDT until the TX watchdog resets
+# the NIC, on the first transmission or after TX wrap during TCP bulk.
 # Set QEMU_BIN to select a KVM-enabled QEMU with user networking.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 mode=${1:-}
 if ! [[ ($mode = linux && $# = 4) || ($mode = os && $# = 2) ]]; then
-    echo "usage: [E1000_MODEL=e1000|e1000-82545em|e1000e] $0 linux VMLINUZ DRIVER.KO[.zst] STATIC_BUSYBOX | os BOOTX64.EFI" >&2
+    echo "usage: [E1000_MODEL=e1000|e1000-82544gc|e1000-82545em|e1000e|i219-lm|i219-v] $0 linux VMLINUZ DRIVER.KO[.zst] STATIC_BUSYBOX | os BOOTX64.EFI" >&2
     exit 2
 fi
 model=${E1000_MODEL:-e1000}
 recovery=${E1000_RECOVERY:-0}
 fault=${E1000_FAULT:-0}
-if [[ ! $recovery =~ ^[0-9]$ || ! $fault =~ ^[01]$ || ($mode = linux && $fault = 1) ]]; then
-    echo "E1000_RECOVERY must be 0..9, E1000_FAULT 0..1 (OS only)" >&2
+if [[ ! $recovery =~ ^[0-9]$ || ! $fault =~ ^[012]$ || ($mode = linux && $fault != 0) ]]; then
+    echo "E1000_RECOVERY must be 0..9, E1000_FAULT 0..2 (OS only)" >&2
     exit 2
 fi
 driver=e1000
 case $model in
     e1000)  chip=82540EM; id=100e ;;
+    e1000-82544gc) chip=82544GC; id=100c ;;
     e1000-82545em) chip=82545EM; id=100f ;;
     e1000e) chip=82574L; id=10d3; driver=e1000e ;;
+    i219-lm) chip=I219; id=156f; driver=e1000e ;;
+    i219-v) chip=I219; id=1570; driver=e1000e ;;
     *) echo "unknown E1000_MODEL: $model" >&2; exit 2 ;;
 esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/$model-$mode.XXXXXXXX")
@@ -42,8 +48,13 @@ cleanup() {
 }
 trap cleanup EXIT
 mac=52:54:00:${id:0:2}:${id:2:2}:07
+device=$model
+if [[ $chip = I219 ]]; then
+    cp "${I219_SO:?set I219_SO}" "$work/model.so"
+    device="fsc-pci-model,model=$work/model.so,log=$work/model.log,args=--hw-lint --device-id 0x$id"
+fi
 args=(-machine q35,accel=kvm -cpu host -smp 2 -m 1024 -display none -monitor none -serial stdio -no-reboot
-      -netdev user,id=lan,net=10.0.2.0/24 -device "$model,id=nic,netdev=lan,addr=07.0,romfile=,mac=$mac")
+      -netdev user,id=lan,net=10.0.2.0/24 -device "$device,id=nic,netdev=lan,addr=07.0,romfile=,mac=$mac")
 if (( recovery )); then
     args+=(-qmp "unix:$work/qmp,server=on,wait=off")
 fi
@@ -219,7 +230,7 @@ while (( SECONDS < end )) && IFS= read -r -t "$((end - SECONDS))" -u "$serial" l
             *"$carrier link down"*)
                 # A watchdog MAC reset can force one autonegotiation
                 # before the first lease. It isn't a QMP cable cycle.
-                if (( fault && !cycles )) && [[ $phase = connected ]]; then
+                if (( fault == 1 && !cycles )) && [[ $phase = connected ]]; then
                     phase=initial
                 else
                     expect_phase disconnected
@@ -237,7 +248,7 @@ while (( SECONDS < end )) && IFS= read -r -t "$((end - SECONDS))" -u "$serial" l
     fi
     case $line in
         *"Linux $driver PASS"*|*'[ND] ALL PASS'*) break ;;
-        *'Kernel panic'*|*'[PANIC]'*|*'[ND] FAIL'*|*'[ND] no network devices'*) break ;;
+        *'Kernel panic'*|*'[PANIC]'*|*'sync timeout test failed'*|*'[ND] FAIL'*|*'[ND] no network devices'*) break ;;
     esac
 done
 if [[ $mode = linux ]]; then
@@ -258,7 +269,16 @@ else
     if (( fault )); then
         grep -aqF '[E1000] fault: withholding TX tail' "$log"
         [[ $(grep -acF '[E1000] TX watchdog recovered' "$log") = 1 ]]
-        grep -aqE '\[ND0:e1000\] stats link_flaps=[0-9]+ nd_txdrop=0$' "$log"
+        if (( fault == 2 )); then
+            awk '/\[ND0:e1000\] tcp connect / {state=1}
+                 /\[E1000\] fault: withholding TX tail after wrap/ && state==1 {state=2}
+                 /\[E1000\] TX watchdog recovered/ && state==2 {state=3}
+                 /\[ND0:e1000\] tcp bulk sent=.* retrans=[1-9]/ && state==3 {state=4}
+                 END {exit state!=4}' "$log"
+            grep -aqF "[ND0:e1000] stats link_flaps=$recovery nd_txdrop=0" "$log"
+        else
+            grep -aqE '\[ND0:e1000\] stats link_flaps=[0-9]+ nd_txdrop=0$' "$log"
+        fi
     else
         grep -aqF "[ND0:e1000] stats link_flaps=$recovery nd_txdrop=0" "$log"
     fi
@@ -269,4 +289,17 @@ if (( recovery )); then expect_phase traffic; [[ $cycles = "$recovery" ]]; fi
 read -r -t 5 -u "$peer_fd" transfer
 echo "$transfer"
 [[ $transfer = "$(<"$work/expected") host_s "* ]]
-echo "PASS: $mode $chip carrier cycles=$recovery DHCP, ARP, ping and verified 256 KiB each way"
+if [[ $chip = I219 ]]; then
+    kill "$vm_pid" 2>/dev/null || :
+    wait "$vm_pid" || :
+    vm_pid=
+    grep -E "I219 8086:$id |PASS resets=|FAIL |HWLINT" "$work/model.log"
+    grep -Eq 'PASS resets=[1-9][0-9]* mdio=[1-9][0-9]* .*tx=[1-9][0-9]* rx=[1-9][0-9]* .*lint=0' "$work/model.log"
+    if [[ $mode = linux ]]; then
+        grep -Eq ' flash=[1-9][0-9]* ' "$work/model.log"
+    elif (( fault == 2 )); then
+        grep -Fq ' flush=1 ' "$work/model.log"
+    fi
+    if grep -Eq 'HWLINT|FAIL |failed:' "$work/model.log"; then exit 1; fi
+fi
+echo "PASS: $mode $chip carrier cycles=$recovery fault=$fault DHCP, ARP, ping and verified 256 KiB each way"

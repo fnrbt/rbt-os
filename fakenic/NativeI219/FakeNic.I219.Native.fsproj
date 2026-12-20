@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libfakenic_i219</AssemblyName>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <DefineConstants>$(DefineConstants);I219</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="I219.fs" />
+    <Compile Include="../Native/Host.fs" />
+    <Compile Include="../Native/Exports.fs" />
+    <DirectPInvoke Include="libc" />
+    <ProjectReference Include="../Core/FakeNic.Core.fsproj" />
+  </ItemGroup>
+</Project>

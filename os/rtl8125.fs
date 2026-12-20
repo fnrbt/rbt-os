@@ -108,7 +108,7 @@ let private rtlFind () =
         let b = pciEntBdf i
         let id = pciRd32 b 0<regoff>
         let did = (id >>> 16) &&& 0xFFFF
-        if id &&& 0xFFFF = rtlPciVendor && (did = rtlDev8125 || did = rtlDev8168) && pciHdrOf i = 0 then
+        if id &&& 0xFFFF = rtlPciVendor && (did = rtlDev8125 || did = rtlDevE3000 || did = rtlDev8168) && pciHdrOf i = 0 then
             let bar = pciBarOf b rtlBarMmio
             let size = if did = rtlDev8168 then rtlMmioSize8168 else rtlMmioSize
             if barIsMem bar && barBytes bar >= int64 size * 1L<bytes> then
@@ -730,7 +730,8 @@ let rtlInitOne port limit (s: RtlState) (d: int) (bdf: Bdf) =
     pciEnable bdf true false false
     s.rtlBar.[d] <- barMap (pciBarOf bdf rtlBarMmio)
     let xid = (rtlR32 s d rtlTxConfig >>> 20) &&& 0x7CF
-    let gigabit = pciRd16 bdf 2<regoff> = rtlDev8168
+    let did = pciRd16 bdf 2<regoff>
+    let gigabit = did = rtlDev8168
     s.rtlGigabit.[d] <- gigabit
     s.rtlFailed.[d] <- false
     s.rtlTxDeadline.[d] <- deadlineNever
@@ -741,6 +742,8 @@ let rtlInitOne port limit (s: RtlState) (d: int) (bdf: Bdf) =
     putx16 xid
     putS " bar2="
     putx32 (int (int64 s.rtlBar.[d]))
+    putS " pci=10ec:"
+    putx16 did
     nl ()
     let supported = if gigabit then xid = rtlXid8168H || xid = rtlXid8168M else xid = rtlXid8125B
     if not supported then

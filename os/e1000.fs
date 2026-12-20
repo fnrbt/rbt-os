@@ -1,14 +1,25 @@
 [<AutoOpen>]
 module E1000
 
-// Intel 82540EM/82545EM copper (PCI) and 82574L (PCIe). Queue zero,
-// legacy descriptors. The poller owns both rings and their references.
-type private Adapter = PciCopper of IoPort | I82574L
+// Intel copper, queue zero, legacy descriptors. The poller owns both
+// rings and their references. PCH LAN shares its PHY with the Intel ME.
+type private Adapter = PciCopper of IoPort | I82544GC of IoPort | I82574L | I219
 
 let private isPcie adapter =
     match adapter with
-    | PciCopper _ -> false
-    | I82574L -> true
+    | PciCopper _ | I82544GC _ -> false
+    | I82574L | I219 -> true
+
+let private isPch adapter =
+    match adapter with
+    | I219 -> true
+    | _ -> false
+
+let private is82544 adapter =
+    match adapter with
+    | I82544GC _ -> true
+    | _ -> false
+
 let private count = 128
 let private next i = (i + 1) &&& (count - 1)
 let private rxControl = 0x04008002  // SECRC | BAM | EN, 2048 bytes, MO=0
@@ -19,6 +30,7 @@ let private txControl = 0x0100000A ||| (15 <<< 4) ||| (63 <<< 12) // RTLC, PSP, 
 // 82545 erratum 23 also applies to RX buffers. Each ndBufAlloc returns a
 // whole page: 32 bytes of headroom plus 2048 writable bytes fit in it.
 type private E1000State = {
+    adapter: Adapter
     regs: MmioBase
     desc: DmaBuf
     rx: int
@@ -39,7 +51,7 @@ type private E1000State = {
     multicast: int[]
     mutable rxMode: int
     mutable stalledAt: Deadline
-    mutable fault: bool
+    mutable fault: int
 }
 
 let private rxDesc s i = ringSlotK s.desc 16<bytes> i
@@ -48,14 +60,18 @@ let private txDesc s i = ringSlotK s.desc 16<bytes> (count + i)
 // Return the completed read, or -1 on timeout or a disconnected device.
 let private waitReg regs off mask bits timeout =
     let limit = deadlineInMs timeout
+    let interval = if timeout >= 100L<ms> then 1000 else 10
     let mutable v = regRd32 regs off
     while v <> -1 && v &&& mask <> bits && not (deadlinePassed limit) do
-        delayUs 10
+        delayUs interval
         v <- regRd32 regs off
     if v &&& mask = bits then v else -1
 
-// On 82574 the firmware shares MDIO with the host. Request ownership
-// through EXTCNF_CTRL before reset, then reacquire it for PHY programming.
+let private update regs off clear set =
+    regWr32 regs off ((regRd32 regs off &&& ~~~clear) ||| set)
+
+// On 82574 and PCH the firmware shares MDIO with the host. Request
+// ownership through EXTCNF_CTRL; never take an already held PCH SWFLAG.
 let private releaseMdio regs =
     regWr32 regs 0xF00<regoff> (regRd32 regs 0xF00<regoff> &&& ~~~0x20)
 
@@ -70,15 +86,94 @@ let private acquireMdio regs =
     if not owned then releaseMdio regs
     owned
 
-let private resetMac regs adapter =
+let private acquirePch regs =
+    let ext = waitReg regs 0xF00<regoff> 0x20 0 100L<ms>
+    if ext = -1 then false
+    else
+        regWr32 regs 0xF00<regoff> (ext ||| 0x20)
+        if waitReg regs 0xF00<regoff> 0x20 0x20 100L<ms> <> -1 then true
+        else
+            releaseMdio regs
+            false
+
+// Clause 22. PCH uses address 2 for the copper PHY but address 1 for
+// the page selector and port control pages. Verify the echoed register.
+let private mdic regs phy index command =
+    regWr32 regs 0x20<regoff> (command ||| (phy <<< 21) ||| (index <<< 16))
+    let v = waitReg regs 0x20<regoff> 0x10000000 0x10000000 96L<ms>
+    if v &&& 0x401F0000 <> (index <<< 16) then -1 else v &&& 0xFFFF
+
+let private readPhy regs phy index = mdic regs phy index 0x08000000
+let private writePhy regs phy index value = mdic regs phy index (0x04000000 ||| value) >= 0
+let private modifyPhy regs phy index clear set =
+    let v = readPhy regs phy index
+    v >= 0 && writePhy regs phy index ((v &&& ~~~clear) ||| set)
+
+let private page regs n = writePhy regs 1 31 (n <<< 5)
+
+// Linux e1000_disable_ulp_lpt_lp: the ME owns ultra-low-power exit
+// if present. Otherwise power-cycle LANPHYPC and release SMBus on both
+// sides of the MAC/PHY interconnect before accessing the copper page.
+let private pchWake regs =
+    if regRd32 regs 0x5B54<regoff> &&& 0x8000 <> 0 then
+        update regs 0x5B50<regoff> 0x800 0x1000
+        let awake = waitReg regs 0x5B54<regoff> 0x400 0 2500L<ms> <> -1
+        update regs 0x5B50<regoff> 0x1000 0
+        awake
+    elif not (acquirePch regs) then false
+    else
+        update regs 0x3C<regoff> 0x0C000000 0x08000000
+        update regs 0<regoff> 0x20000 0x10000
+        regRd32 regs 8<regoff> |> ignore
+        delayUs 20
+        update regs 0<regoff> 0x10000 0
+        waitReg regs 0x18<regoff> 4 4 105L<ms> |> ignore
+        delayUs 30000
+        let mutable smb = page regs 769 && modifyPhy regs 1 23 1 0
+        if not smb then
+            update regs 0x18<regoff> 0 0x800
+            delayUs 50000
+            smb <- page regs 769 && modifyPhy regs 1 23 1 0
+        update regs 0x18<regoff> 0x800 0
+        let awake =
+            smb && page regs 770 && modifyPhy regs 1 17 0 0x4000 &&
+            page regs 779 && modifyPhy regs 1 16 0x1D75 0 && modifyPhy regs 1 16 0 1
+        if awake then update regs 0xE4<regoff> 0x20 0
+        releaseMdio regs
+        awake
+
+let private resetPch regs keepLink =
+    // Never power-cycle the PHY against ME policy (FWSM.RSPCIPHY).
+    // An isolated TX stall with live carrier needs only a MAC reset.
+    let ready = keepLink || (waitReg regs 0x5B54<regoff> 0x40 0x40 300L<ms> <> -1 && pchWake regs)
+    if not ready || not (acquirePch regs) then false
+    else
+        // Global reset drops SWFLAG. A posted-write flush here can hang
+        // the PCH. Only a PHY reset initiates a new LAN configuration.
+        update regs 0<regoff> 0x80000000 (if keepLink then 0x04000000 else 0x84000000)
+        delayUs 20000
+        let status = if keepLink then regRd32 regs 8<regoff> else waitReg regs 8<regoff> 0x200 0x200 150L<ms>
+        if status = -1 then false
+        else
+            regWr32 regs 8<regoff> (status &&& ~~~0x600) // acknowledge LAN_INIT_DONE and PHYRA
+            if not keepLink then delayUs 10000
+            regRd32 regs 0<regoff> &&& 0x84000000 = 0
+
+let private resetMac regs adapter keepLink =
     let ctrl = regRd32 regs 0<regoff> ||| (1 <<< 26)
     match adapter with
-    | PciCopper port ->
+    | PciCopper port | I82544GC port ->
         // PCI reset-write erratum: use the indexed I/O port.
         ioWr32 port 0<regoff> 0
         ioWr32 port 4<regoff> ctrl
+        if is82544 adapter then
+            // Older silicon needs an explicit EEPROM reload.
+            delayUs 10
+            update regs 0x18<regoff> 0 0x2000
+            regRd32 regs 8<regoff> |> ignore
         delayUs 5000
         regRd32 regs 0<regoff> &&& (1 <<< 26) = 0
+    | I219 -> resetPch regs keepLink
     | I82574L ->
         if not (acquireMdio regs) then false
         else
@@ -90,7 +185,7 @@ let private resetMac regs adapter =
                 delayUs 25000
                 regRd32 regs 0<regoff> &&& (1 <<< 26) = 0
 
-let private reset b regs adapter =
+let private reset b regs adapter keepLink =
     pciIntxDisable b
     let pcie = isPcie adapter
     pciEnable b true (not pcie) false
@@ -103,42 +198,92 @@ let private reset b regs adapter =
     regRd32 regs 8<regoff> |> ignore
     delayUs 10000
     pciWr16 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~4)
-    let ready = drained && resetMac regs adapter
+    let ready = drained && resetMac regs adapter keepLink
     if ready then
         regWr32 regs 0xD8<regoff> -1
         regRd32 regs 0xC0<regoff> |> ignore // drain ICR
-        regWr32 regs 0x5800<regoff> 0       // WUC
-        regWr32 regs 0x5820<regoff> (regRd32 regs 0x5820<regoff> &&& ~~~0x2000) // no ASF ARP filtering
+        if not (is82544 adapter) then
+            regWr32 regs 0x5800<regoff> 0       // WUC
+            if not (isPch adapter) then update regs 0x5820<regoff> 0x2000 0 // no ASF ARP filtering
     ready
 
-// Read the permanent station address, not a firmware-programmed RAR.
-let private eepromWord regs pcie index =
-    // EERD on 82574 has a 14-bit address just above START and DONE.
-    let shift = if pcie then 2 else 8
-    let doneBit = if pcie then 2 else 16
-    regWr32 regs 0x14<regoff> ((index <<< shift) ||| 1)
-    let v = waitReg regs 0x14<regoff> doneBit doneBit 5L<ms>
-    if v = -1 then -1 else (v >>> 16) &&& 0xFFFF
+// 82544GC has a 64-word Microwire EEPROM, no EERD. Send READ
+// (110) plus the six-bit word address, then sample DO MSB first.
+let private eecd regs bits =
+    regWr32 regs 0x10<regoff> bits
+    regRd32 regs 8<regoff> |> ignore
+    delayUs 50
 
-// Clause 22 MDIC write to PHY address 1. Wait for READY and reject ERROR.
-let private writePhy regs index value =
-    regWr32 regs 0x20<regoff> (0x04200000 ||| (index <<< 16) ||| value)
-    let mdic = waitReg regs 0x20<regoff> 0x10000000 0x10000000 5L<ms>
-    mdic &&& 0x40000000 = 0
+let private microwire regs index =
+    let idle = regRd32 regs 0x10<regoff> &&& ~~~15
+    eecd regs idle
+    let cs = idle ||| 2
+    eecd regs cs
+    let command = (6 <<< 6) ||| index
+    for i in 0 .. 8 do
+        let bits = cs ||| (((command >>> (8 - i)) &&& 1) <<< 2)
+        eecd regs bits
+        eecd regs (bits ||| 1)
+        eecd regs bits
+    eecd regs cs
+    let mutable value = 0
+    for i in 1 .. 16 do
+        eecd regs (cs ||| 1)
+        value <- (value <<< 1) ||| ((regRd32 regs 0x10<regoff> >>> 3) &&& 1)
+        eecd regs cs
+    eecd regs idle
+    value
 
-let private configureLink regs pcie lo hi (multicast: int[]) =
+let private eepromWord regs adapter index =
+    if is82544 adapter then microwire regs index
+    else
+        // EERD on 82574 has a 14-bit address just above START and DONE.
+        let shift = if isPcie adapter then 2 else 8
+        let doneBit = if isPcie adapter then 2 else 16
+        regWr32 regs 0x14<regoff> ((index <<< shift) ||| 1)
+        let v = waitReg regs 0x14<regoff> doneBit doneBit 5L<ms>
+        if v = -1 then -1 else (v >>> 16) &&& 0xFFFF
+
+let private stationAddress regs adapter =
+    if isPch adapter then
+        // The PCH flash controller loads RAR0; the other RARs are ME-owned.
+        let lo = regRd32 regs 0x5400<regoff>
+        let hi = regRd32 regs 0x5404<regoff>
+        struct (lo, if hi &&& (1 <<< 31) <> 0 then hi &&& 0xFFFF else -1)
+    else
+        let w0 = eepromWord regs adapter 0
+        let w1 = eepromWord regs adapter 1
+        let hi = eepromWord regs adapter 2
+        struct (w0 ||| (w1 <<< 16), if w0 < 0 || w1 < 0 then -1 else hi)
+
+let private setupPchPhy regs =
+    // HV port page: release host wake. Page zero at address 2 is
+    // I217-family copper: assert CRS on TX, downshift, auto MDI-X.
+    page regs 769 && modifyPhy regs 1 17 0x10 0 &&
+    page regs 0 && readPhy regs 2 2 = 0x0154 && readPhy regs 2 3 &&& 0xFFF0 = 0x00A0 &&
+    modifyPhy regs 2 22 0 0x8C00 && modifyPhy regs 2 18 0x600 0x400
+
+let private configureLink regs adapter lo hi (multicast: int[]) renegotiate =
+    let pcie = isPcie adapter
+    let pch = isPch adapter
     regWr32 regs 0x5400<regoff> lo
     regWr32 regs 0x5404<regoff> (hi ||| (1 <<< 31)) // RAH.AV
-    for i in 1 .. 15 do regWr32 regs ((0x5404 + i * 8) * 1<regoff>) 0
-    for i in 0 .. 127 do regWr32 regs ((0x5200 + i * 4) * 1<regoff>) multicast.[i]
-    // Unforce speed/duplex, disable VLAN stripping and pause. On 82574
-    // also clear reserved bit 29 and release GIO_MASTER_DISABLE.
+    if not pch then
+        for i in 1 .. 15 do regWr32 regs ((0x5404 + i * 8) * 1<regoff>) 0
+    // On 82544 an odd write can clobber the preceding even word.
+    for j in 1 .. multicast.Length do
+        let i = multicast.Length - j
+        regWr32 regs ((0x5200 + i * 4) * 1<regoff>) multicast.[i]
     let clear = if pcie then 0x7800180C else 0x58001808
-    regWr32 regs 0<regoff> ((regRd32 regs 0<regoff> &&& ~~~clear) ||| 0x40)
-    if pcie && not (acquireMdio regs) then false
+    update regs 0<regoff> clear 0x40 // SLU, release GIO, unforce speed and duplex
+    if not renegotiate && regRd32 regs 8<regoff> &&& 2 <> 0 then true
+    elif pch && not (acquirePch regs) then false
+    elif pcie && not pch && not (acquireMdio regs) then false
     else
-        // Advertise 10/100 both duplex modes and 1000 full, restart autoneg.
-        let ok = writePhy regs 4 0x01E1 && writePhy regs 9 0x0200 && writePhy regs 0 0x1200
+        let phy = if pch then 2 else 1
+        let ok =
+            (not pch || setupPchPhy regs) &&
+            writePhy regs phy 4 0x01E1 && writePhy regs phy 9 0x0200 && writePhy regs phy 0 0x1200
         if pcie then releaseMdio regs
         ok
 
@@ -149,22 +294,40 @@ let private configureRing regs offset addr =
     regWr32 regs (offset + 16<regoff>) 0 // head
     regWr32 regs (offset + 24<regoff>) 0 // tail
 
-let private start b pcie s =
+let private start b s =
     let regs = s.regs
-    if pcie then
+    let pcie = isPcie s.adapter
+    let pch = isPch s.adapter
+    if pch then
+        // Linux e1000_initialize_hw_bits_ich8lan and configure_tx:
+        // enable ECC, disable relaxed ordering and NFS filters, and
+        // cap SPT/KBL outstanding requests at two to avoid a TX hang.
+        update regs 0x3004<regoff> 0 0x50000
+        update regs 0x18<regoff> 0 0x10520000
+        update regs 0x100C<regoff> 0 0x10000
+        update regs 0<regoff> 0 0x80000
+        update regs 0x5B00<regoff> 0x3F 0
+        update regs 0x5008<regoff> 0 0xC0
+        update regs 0xF28<regoff> 0 0x10000
+        update regs 0x3840<regoff> 0x30000000 0x2D800000
+        update regs 0x3940<regoff> 0 0x55000000
+        regWr32 regs 0x3928<regoff> 0x0141001F
+        update regs 0x24<regoff> 0 7 // 8 us beacon
+    elif pcie then
         // 82574 initialization and PCIe completion errata (Linux e1000e,
         // e1000_initialize_hw_bits_82571). Preserve the TARC queue enable.
         regWr32 regs 0x18<regoff> ((regRd32 regs 0x18<regoff> &&& ~~~0x800000) ||| 0x10400000) // DRV_LOAD
         regWr32 regs 0x3840<regoff> ((regRd32 regs 0x3840<regoff> &&& ~~~0x78000000) ||| 0x04000000)
         regWr32 regs 0x5B00<regoff> (regRd32 regs 0x5B00<regoff> ||| 0x08400000)
         regWr32 regs 0x5B64<regoff> (regRd32 regs 0x5B64<regoff> ||| 1)
-        regWr32 regs 0x5008<regoff> (regRd32 regs 0x5008<regoff> &&& ~~~0x8000) // RFCTL.EXTEN=0
+    if pcie then
+        update regs 0x5008<regoff> 0x8000 0 // RFCTL.EXTEN=0
         regWr32 regs 0x5000<regoff> 0 // RXCSUM defaults to enabled
     configureRing regs 0x2800<regoff> (dmaBufDma s.desc)
     configureRing regs 0x3800<regoff> (ringSlotDma s.desc 16<bytes> count)
     regWr32 regs 0x410<regoff> (8 ||| (8 <<< 10) ||| (6 <<< 20)) // copper TIPG
     // TXDCTL: descriptor-granular writeback, 82574 counts descriptors.
-    regWr32 regs 0x3828<regoff> (if pcie then 0x01410000 else 0x01010000)
+    regWr32 regs 0x3828<regoff> (if pch then 0x0141001F elif pcie then 0x01410000 else 0x01010000)
     regRd32 regs 0x4010<regoff> |> ignore // clear missed packets
     dmaWmb ()
     pciEnable b true false true
@@ -241,8 +404,12 @@ let private transmit s =
                 s.txNext <- next i
     if first <> s.txNext then
         dmaWmb ()
-        // Withhold the tail until the real watchdog recovers this queue.
-        if not s.fault then regWr32 s.regs 0x3818<regoff> s.txNext
+        // Fault 2 exercises the watchdog in the middle of an established
+        // TCP stream, after both descriptor rings have been in use.
+        if s.fault = 2 && s.sent >= count then
+            s.fault <- 1
+            putS "[E1000] fault: withholding TX tail after wrap\n"
+        if s.fault <> 1 then regWr32 s.regs 0x3818<regoff> s.txNext
     first <> s.txNext
 
 let private control s word =
@@ -252,12 +419,39 @@ let private control s word =
         s.rxDrops <- s.rxDrops + regRd32 s.regs 0x4010<regoff>
         ndDrvStatsX s.evt s.received s.sent s.rxDrops s.txDrops 0 0 0 0 0 ndCapMulticastHash |> ignore
     elif op = ndCtlMcAdd then
-        let i = (arg >>> 5) &&& 127
-        s.multicast.[i] <- s.multicast.[i] ||| (1 <<< (arg &&& 31))
+        // MO=0 uses the top ten destination bits on the 32-word PCH MTA.
+        let hash = if isPch s.adapter then (arg &&& 4095) >>> 2 else arg &&& 4095
+        let i = hash >>> 5
+        s.multicast.[i] <- s.multicast.[i] ||| (1 <<< (hash &&& 31))
         regWr32 s.regs ((0x5200 + 4 * i) * 1<regoff>) s.multicast.[i]
+        if is82544 s.adapter && i &&& 1 <> 0 then
+            regWr32 s.regs ((0x5200 + 4 * (i - 1)) * 1<regoff>) s.multicast.[i - 1]
     elif op = ndCtlPromisc then
         s.rxMode <- if arg = 0 then rxControl else rxControl ||| 0x18
         regWr32 s.regs 0x100<regoff> s.rxMode
+
+// Apply negotiated-speed workarounds before handing carrier to the stack.
+// See e1000_check_for_copper_link_ich8lan (I217 and SPT pointer gap).
+let private pchLink regs speed full =
+    if not (acquirePch regs) then false
+    else
+        let gig = speed = 1000
+        let slowHalf = speed = 10 && not full
+        let gap = if slowHalf then 255 elif full && not gig then 12 else 8
+        update regs 0x410<regoff> 0x3FF gap
+        update regs 0x10<regoff> 0x80000000 (regRd32 regs 0xF18<regoff> &&& 0x80000000)
+        let ok =
+            page regs 0 && writePhy regs 2 16 0xB20C && writePhy regs 2 17 (if slowHalf then 0 else 1) &&
+            page regs 772 && modifyPhy regs 1 28 0x7FF (if gig then 250 else 1000) &&
+            (not gig || (page regs 770 && modifyPhy regs 1 17 0 0x200)) && page regs 776
+        let configured =
+            if not ok then false
+            elif not gig then writePhy regs 1 20 0xC023
+            else
+                let v = readPhy regs 1 20
+                v >= 0 && (v &&& 0xFFC >= 0x60 || writePhy regs 1 20 ((v &&& ~~~0xFFC) ||| 0x60))
+        releaseMdio regs
+        configured
 
 let private checkLink s =
     let st = regRd32 s.regs 8<regoff>
@@ -266,7 +460,9 @@ let private checkLink s =
         elif st &&& 0x80 <> 0 then 1000
         elif st &&& 0x40 <> 0 then 100
         else 10
-    if speed <> s.speed && ndDrvLink s.evt (if speed = 0 then 0 else 1) speed = 1 then
+    if speed <> s.speed &&
+       (speed = 0 || not (isPch s.adapter) || pchLink s.regs speed (st &&& 1 <> 0)) &&
+       ndDrvLink s.evt (if speed = 0 then 0 else 1) speed = 1 then
         s.speed <- speed
 
 // Linux e1000_clean_tx_irq / e1000e: require outstanding work, lack of
@@ -281,9 +477,37 @@ let private txHung s =
         false
     else deadlinePassed s.stalledAt && kRd8 (txDesc s s.txClean) 12<bytes> &&& 1 = 0
 
-let private recover b adapter lo hi s =
-    let pcie = isPcie adapter
-    if not (reset b s.regs adapter) then false
+// SPT can hang until a PCI reset if its descriptor cache is not emptied
+// before CTRL.RST. Flush *before* disabling DMA, with a non-EOP descriptor
+// at hardware's first unused slot. Keep all mappings until reset completes.
+let private flushPch b s =
+    let regs = s.regs
+    update regs 0x5BBC<regoff> 0 0x2000 // FEXTNVM11.DISABLE_MULR_FIX
+    if regRd32 regs 0x3808<regoff> <> 0 && pciRd16 b 0xE4<regoff> &&& 0x100 <> 0 then
+        let i = regRd32 regs 0x3818<regoff>
+        if i >= 0 && i < count then
+            update regs 0x400<regoff> 0 2
+            let d = txDesc s i
+            kWrDma d 0<bytes> (ringSlotDma s.desc 16<bytes> count)
+            kWr32 d 8<bytes> 0x02000200
+            kWr32 d 12<bytes> 0
+            dmaWmb ()
+            regWr32 regs 0x3818<regoff> (next i)
+            delayUs 250
+            if pciRd16 b 0xE4<regoff> &&& 0x100 <> 0 then
+                regWr32 regs 0x100<regoff> (s.rxMode &&& ~~~2)
+                regRd32 regs 8<regoff> |> ignore
+                delayUs 150
+                update regs 0x2828<regoff> 0x3FFF 0x0100011F
+                regWr32 regs 0x100<regoff> s.rxMode
+                regRd32 regs 8<regoff> |> ignore
+                delayUs 150
+                regWr32 regs 0x100<regoff> (s.rxMode &&& ~~~2)
+
+let private recover b lo hi s =
+    if isPch s.adapter then flushPch b s
+    let keepLink = s.speed > 0 && regRd32 s.regs 8<regoff> &&& 2 <> 0
+    if not (reset b s.regs s.adapter keepLink) then false
     else
         // The old DMA engine is quiescent. Never replay a possibly
         // transmitted packet, or post an old DD in a fresh queue.
@@ -299,17 +523,18 @@ let private recover b adapter lo hi s =
         s.txNext <- 0
         s.discarding <- false
         s.stalledAt <- deadlineNever
-        s.fault <- false
+        s.fault <- 0
         kZero (dmaBufK s.desc) 4096<bytes>
         for i in 0 .. count - 1 do setRx s i s.rxBuf.[i]
-        if not (configureLink s.regs pcie lo hi s.multicast) then false
+        if not (configureLink s.regs s.adapter lo hi s.multicast (not keepLink)) then false
         else
-            start b pcie s
+            start b s
+            if isPch s.adapter then s.speed <- -1
             checkLink s
             putS "[E1000] TX watchdog recovered\n"
             true
 
-let private poll b adapter lo hi s =
+let private poll b lo hi s =
     let ctl = Recv s.ctl
     let mutable linkAt = deadlineInMs 0L<ms>
     let mutable online = true
@@ -327,7 +552,7 @@ let private poll b adapter lo hi s =
         let received = online && receive s
         let posted = online && transmit s
         if tick && online && txHung s then
-            online <- recover b adapter lo hi s
+            online <- recover b lo hi s
             if not online then putS "[E1000] reset failed, DMA stopped\n"
         // Bound latency without keeping a core runnable on an idle link.
         let word =
@@ -338,9 +563,8 @@ let private poll b adapter lo hi s =
         if word > 0 && (online || word >>> 24 = ndCtlStats) then control s word
 
 let private attach port b regs adapter lo hi multicast fault =
-    let pcie = isPcie adapter
     let s =
-        { regs = regs; desc = dmaPagesTry 1<pages>
+        { adapter = adapter; regs = regs; desc = dmaPagesTry 1<pages>
           tx = ringCreate 256; rx = ringCreate 256; ctl = ringCreate 16; evt = ringCreate 16
           rxBuf = Array.zeroCreate count; txBuf = Array.zeroCreate count
           rxNext = 0; discarding = false; txNext = 0; txClean = 0; speed = -1
@@ -355,12 +579,14 @@ let private attach port b regs adapter lo hi multicast fault =
             setRx s i frame
             i <- i + 1
     if ready && ndDrvRegister port ndKindE1000 ndCapMulticastHash 1500 (int b) lo hi s.tx s.rx s.ctl s.evt = 1 then
-        start b pcie s
-        if pcie then putS "[E1000] 82574L polling\n"
+        start b s
+        if isPch adapter then putS "[E1000] I219 polling\n"
+        elif isPcie adapter then putS "[E1000] 82574L polling\n"
+        elif is82544 adapter then putS "[E1000] 82544GC polling\n"
         elif pciRd16 b 2<regoff> = 0x100F then putS "[E1000] 82545EM polling\n"
         else putS "[E1000] 82540EM polling\n"
-        if fault then putS "[E1000] fault: withholding TX tail\n"
-        poll b adapter lo hi s
+        if fault = 1 then putS "[E1000] fault: withholding TX tail\n"
+        poll b lo hi s
     else
         // The NIC has never owned a descriptor on this path.
         for j in 0 .. i - 1 do bufRelease s.rxBuf.[j]
@@ -368,46 +594,76 @@ let private attach port b regs adapter lo hi multicast fault =
         ndDrvFreeRings s.tx s.rx s.ctl s.evt
         putS "[E1000] allocation or registration failed\n"
 
+let private powerUp b =
+    let pm = pciCapFind b 1
+    if pm = 0<regoff> then true
+    else
+        let off = pm + 4<regoff>
+        let csr = pciRd16 b off
+        if csr &&& 3 <> 0 then
+            pciWr16 b off (csr &&& ~~~0x8003) // D0; do not ack PME_STATUS
+            delayUs 10000
+        pciRd16 b off &&& 3 = 0
+
 let private e1000Proc (port, _, (b: Bdf, adapter, fault)) =
     bufCapStrict ()
-    let regs = barMap (pciBarOf b 0)
-    if not (reset b regs adapter) then putS "[E1000] reset failed\n"
+    if not (powerUp b) then putS "[E1000] D0 failed\n"
     else
-        let pcie = isPcie adapter
-        let w0 = eepromWord regs pcie 0
-        let w1 = eepromWord regs pcie 1
-        let hi = eepromWord regs pcie 2
-        let lo = w0 ||| (w1 <<< 16)
-        let multicast = Array.zeroCreate<int> 128
-        if w0 < 0 || w1 < 0 || hi < 0 || lo &&& 1 <> 0 || (lo ||| hi) = 0 then
-            putS "[E1000] invalid EEPROM station address\n"
-        elif not (configureLink regs pcie lo hi multicast) then putS "[E1000] PHY setup failed\n"
-        else attach port b regs adapter lo hi multicast fault
-
-let private findAdapter id =
-    let mutable i = pciFindId 0x8086 id 0
-    let mutable device = None
-    while i >= 0 && device.IsNone do
-        let b = pciEntBdf i
-        let mem = pciBarOf b 0
-        if pciClassOf i = 0x020000 && pciHdrOf i = 0 && barIsMem mem && not (barIs64 mem) &&
-           barBytes mem = 131072L<bytes> then
-            if id = 0x10D3 then device <- Some (b, I82574L)
+        let regs = barMap (pciBarOf b 0)
+        if not (reset b regs adapter false) then putS "[E1000] reset failed\n"
+        elif is82544 adapter && regRd32 regs 8<regoff> &&& 0x2000 <> 0 then
+            // PCI-X requires split TX buffers for the end-dword hang erratum.
+            putS "[E1000] 82544GC PCI-X unsupported\n"
+        else
+            let struct (lo, hi) = stationAddress regs adapter
+            if hi < 0 || lo &&& 1 <> 0 || (lo ||| hi) = 0 then
+                putS "[E1000] invalid station address\n"
             else
-                let io = if barIsIo (pciBarOf b 1) then pciBarOf b 1 else pciBarOf b 2
-                if barIsIo io && int (barPort io) <> 0 && barBytes io >= 8L<bytes> then
-                    device <- Some (b, PciCopper (barPort io))
-        if device.IsNone then i <- pciFindId 0x8086 id (i + 1)
+                let multicast = Array.zeroCreate<int> (if isPch adapter then 32 else 128)
+                if not (configureLink regs adapter lo hi multicast true) then putS "[E1000] PHY setup failed\n"
+                else attach port b regs adapter lo hi multicast fault
+
+let private findAdapter () =
+    // One service port. Preserve mixed-system priority, and only bind
+    // I219 generations using the SPT MAC/PHY flow (including T460).
+    let mutable i = pciFindClass 2 0 0 0
+    let mutable device = None
+    let mutable best = 5
+    while i >= 0 && best > 0 do
+        let id = pciDeviceOf i
+        let rank =
+            match id with
+            | 0x100E -> 0
+            | 0x10D3 -> 1
+            | 0x100F -> 2
+            | 0x100C -> 3
+            | 0x156F | 0x1570 | 0x15B7 | 0x15B8 | 0x15D7 | 0x15D8 | 0x15E3 | 0x15D6 -> 4
+            | _ -> 5
+        if rank < best && pciVendorOf i = 0x8086 && pciHdrOf i = 0 then
+            let b = pciEntBdf i
+            let mem = pciBarOf b 0
+            if barIsMem mem && not (barIs64 mem) && barBytes mem = 131072L<bytes> then
+                if rank = 4 then
+                    device <- Some (b, I219)
+                    best <- rank
+                elif rank = 1 then
+                    device <- Some (b, I82574L)
+                    best <- rank
+                else
+                    let io = if barIsIo (pciBarOf b 1) then pciBarOf b 1 else pciBarOf b 2
+                    if barIsIo io && int (barPort io) <> 0 && barBytes io >= 8L<bytes> then
+                        let port = barPort io
+                        device <- Some (b, if rank = 3 then I82544GC port else PciCopper port)
+                        best <- rank
+        i <- pciFindClass 2 0 0 (i + 1)
     device
 
 let e1000Boot port =
-    // One service port: retain the original choice on mixed systems.
-    let legacy = findAdapter 0x100E
-    let primary = if legacy.IsSome then legacy else findAdapter 0x10D3
-    let device = if primary.IsSome then primary else findAdapter 0x100F
+    let device = findAdapter ()
     let entry = device |> Option.map (fun (b, adapter) ->
         let key = fwcfgFind "opt/fsc/e1000_fault"
         if key <> 0 then fwcfgSel key
-        b, adapter, (key <> 0 && fwcfgByte () = 49))
+        let fault = if key <> 0 then fwcfgByte () - 48 else 0
+        b, adapter, fault)
     let p = ndSpawnRouted "e1000" port None entry e1000Proc
     if device.IsSome && p = 0<pid> then kernelPanic "e1000 wiring"

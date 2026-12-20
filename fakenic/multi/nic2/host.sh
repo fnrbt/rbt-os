@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# nic2: Realtek RTL_CHIP=8125b (default) or 8168h (fakenic rtl8125 model on
+# nic2: Realtek RTL_CHIP=8125b (default), e3000 or 8168h (fakenic rtl8125 model on
 # fsc-pci-model) at 00:07.0 with its own QEMU user-net (10.0.3.0/24, so it
 # can sit next to nic's I226 on 10.0.2.0/24).  Linux: r8169 + the realtek
 # PHY driver probe, the corresponding real firmware, full duplex link,
@@ -16,11 +16,10 @@ NIC2_TESTS="${NIC2_TESTS:-probe link ethtool net dhcp bulk offload stats}"
 NIC2_MAC=52:54:00:81:25:07
 NIC2_NET=10.0.3
 NIC2_KO="$MOD_DIR/kernel/drivers/net"      # multi.sh sourced scripts/hostfiles.sh
-RTL_CHIP=${RTL_CHIP:-8125b}
-NIC2_FW="$FW_DIR/rtl_nic/rtl$RTL_CHIP-2.fw.zst"
+source "$NIC2_TREE/rtl8125/harness/chip.sh" || return 1
+NIC2_FW="$FW_DIR/rtl_nic/$rtl_firmware"
 
 dev_check_available() {
-    [[ $RTL_CHIP = 8168h || $RTL_CHIP = 8125b ]] || { echo "unsupported RTL_CHIP=$RTL_CHIP"; return 1; }
     [[ -r "$NIC2_SO" ]] || { echo "model not built: $NIC2_SO (native:fakenic/NativeRtl8125)"; return 1; }
     [[ "$MODE" = os ]] && return 0
     [[ -r "$NIC2_KO/ethernet/realtek/r8169.ko.zst" || -r "$NIC2_KO/ethernet/realtek/r8169.ko" ]] ||
@@ -42,8 +41,8 @@ dev_qemu_args() {
     printf '%s\n' -netdev "user,id=mnic2,net=$NIC2_NET.0/24" -device
     python3 -I -c 'import json,sys; print(json.dumps({"driver":"fsc-pci-model","model":sys.argv[1],
         "netdev":"mnic2","mac":sys.argv[4],"log":sys.argv[3],"romfile":"","addr":sys.argv[2],
-        "args":"--hw-lint --device-id 0x"+sys.argv[5][:4]}))' \
-        "$DEV_DIR/model.so" "$DEV_ADDR" "$DEV_DIR/model.log" "$NIC2_MAC" "$RTL_CHIP"
+        "args":"--hw-lint "+sys.argv[5]}))' \
+        "$DEV_DIR/model.so" "$DEV_ADDR" "$DEV_DIR/model.log" "$NIC2_MAC" "$rtl_device_args"
 }
 # OS boot: same device, plus the bulk peer's port for the netdev test client
 dev_os_qemu_args() {
@@ -166,7 +165,8 @@ dev_os_check() {
     fi
     local speed=2500 xid=0641
     if [[ $RTL_CHIP = 8168h ]]; then speed=1000; xid=0541; fi
-    grep -qiE "\[RTL8125\.[0-9]+\] probe .* XID $xid " "$L" || { echo "FAIL: no XID $xid"; fail=1; }
+    grep -qiE "\[RTL8125\.[0-9]+\] probe .* XID $xid .* pci=10ec:$rtl_device_id$" "$L" ||
+        { echo "FAIL: no 10ec:$rtl_device_id XID $xid"; fail=1; }
     grep -qE "\[ND[0-9]+:rtl8125\] link up mbps=$speed$" "$L" || { echo "FAIL: no $speed link"; fail=1; }
     grep -qE "\[ND[0-9]+:rtl8125\] dhcp lease $NIC2_NET\." "$L" || { echo "FAIL: no DHCP lease on $NIC2_NET"; fail=1; }
     grep -qE '\[ND[0-9]+:rtl8125\] ping summary [34]/4' "$L" || { echo "FAIL: ping"; fail=1; }

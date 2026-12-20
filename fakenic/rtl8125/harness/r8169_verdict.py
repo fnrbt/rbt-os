@@ -96,6 +96,10 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
     # ---- probe
     probe = [m for _, m in lines if re.search(rf"r8169 \S+ (eth\d+|enp\S+): {name}, [0-9a-f:]{{17}}, XID {xid}, IRQ \d+", m)]
     bound = re.search(r"\[r8125\] iface (\S+) pci (\S+) driver=r8169", guest)
+    expected = {"8168h": "8168", "8125b": "8125", "e3000": "3000"}[chip]
+    identity = re.search(r"\[r8125\] pci-id 0x10ec:0x([0-9a-f]{4}) revision=0x([0-9a-f]{2})", guest)
+    v.add("pci-id", bool(identity and identity[1] == expected and (chip != "e3000" or identity[2] == "06")),
+          f"want 10ec:{expected}, " + (identity[0] if identity else "no guest PCI identity"))
     phy = [m for _, m in lines if re.search(rf"PHY \[\S+\] driver \[{phy_name}\]|{phy_name}.*attached PHY driver", m)]
     v.add("probe", bool(probe) and bool(bound) and bool(phy),
           (probe[0] if probe else f"no '{name}, .. XID {xid}' line") + ("" if bound else "; not bound to r8169")
@@ -383,7 +387,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("rundir", nargs="?")
     ap.add_argument("--tests", default="probe link ethtool net dhcp bulk offload role forced flap rpm suspend stats reload")
-    ap.add_argument("--chip", choices=("8125b", "8168h"), default="8125b")
+    ap.add_argument("--chip", choices=("8125b", "e3000", "8168h"), default="8125b")
     ap.add_argument("--irq", default="msix")
     ap.add_argument("--machine", default="pc")
     ap.add_argument("--json")

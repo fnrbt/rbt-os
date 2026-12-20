@@ -64,6 +64,7 @@ bulk() {  # $1 = bytes, $2 = tag
 IF="${IFACE:-$(find_if)}"
 D=$(readlink -f /sys/class/net/$IF/device)
 say "iface $IF pci $(basename "$D") driver=$(basename "$(readlink $D/driver)") cpus=$(grep -c ^processor /proc/cpuinfo) d=$(pstate)"
+say "pci-id $(cat "$D/vendor"):$(cat "$D/device") revision=$(cat "$D/revision")"
 grep -E "$IF|r8169" /proc/interrupts | sed 's/^/[irq] /'
 ip link set lo up
 ip link set $IF up

@@ -69,8 +69,7 @@ let subsystem (m: nativeint) (svid: nativeint) (ssid: nativeint) : int =
         if ssid <> 0n then Marshal.WriteInt16(ssid, int16 h.Opts.SubsysDevice)
         1)
 
-/// fsc_pci_caps: MSI-X at 0x70 (5 vectors, table BAR3+0, PBA BAR3+0x2000),
-/// MSI at 0x50 (1 vector, 64-bit, maskable), model caps from 0x40 (PM -> PCIe).
+/// MSI at 0x50, model caps from 0x40. Only I226 offers MSI-X (BAR3).
 [<UnmanagedCallersOnly(EntryPoint = "fakegpu_pci_caps")>]
 let pciCaps (m: nativeint) (c: nativeint) : int =
     withHost "pci_caps" m 0 (fun h ->
@@ -115,17 +114,18 @@ let netLinkChanged (m: nativeint) (up: int) : unit =
     withHost "net_link_changed" m () (fun h -> h.LinkChanged(up <> 0))
 
 [<UnmanagedCallersOnly(EntryPoint = "fakegpu_bar_count")>]
-let barCount (m: nativeint) : int = withHost "bar_count" m 0 (fun _ -> 2)
+let barCount (m: nativeint) : int = withHost "bar_count" m 0 (fun _ -> Profile.bars.Length)
 
 [<UnmanagedCallersOnly(EntryPoint = "fakegpu_bar_info")>]
 let barInfo (m: nativeint) (i: int) (out: nativeint) : unit =
     withHost "bar_info" m () (fun _ ->
         let mutable s = BarStruct()
-        s.Index <- (if i = 0 then 0u else 3u)
+        let index, size = Profile.bars.[i]
+        s.Index <- uint32 index
         s.Is64 <- 0u
         s.Prefetch <- 0u
         s.Flags <- 0u
-        s.Size <- uint64 (if i = 0 then IgcRegs.igcBar0Size else IgcRegs.igcBar3Size)
+        s.Size <- size
         NativePtr.write (NativePtr.ofNativeInt<BarStruct> out) s)
 
 [<UnmanagedCallersOnly(EntryPoint = "fakegpu_config_read")>]

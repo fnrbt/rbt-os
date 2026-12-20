@@ -1,4 +1,4 @@
-/// In-QEMU host for the I226 model: C callback adapters (fakegpu_host,
+/// In-QEMU host for the Intel models: C callback adapters (fakegpu_host,
 /// fsc_host_ext, fsc_net_host) -> INicHost / IDeviceClock.
 namespace FakeNic.Native
 
@@ -9,6 +9,20 @@ open System.Collections.Generic
 open System.Runtime.InteropServices
 open System.Text
 open FakeNic
+
+#if I219
+type NativeController = I219Device
+module Profile =
+    let parse = I219Device.Options
+    let name = "I219"
+    let bars = [| 0, 0x20000UL |]
+#else
+type NativeController = IgcDevice
+module Profile =
+    let parse = NicOptions.parse
+    let name = "I226-V"
+    let bars = [| 0, uint64 IgcRegs.igcBar0Size; 3, uint64 IgcRegs.igcBar3Size |]
+#endif
 
 module private Libc =
     [<DllImport("libc", EntryPoint = "write")>]
@@ -148,7 +162,7 @@ type HostClock(now: unit -> int64, arm: int64 -> unit) =
 /// What `void *m` points at.
 [<AllowNullLiteral>]
 type NativeHost(h: HostStruct, argv: string[]) =
-    let opts = NicOptions.parse argv
+    let opts = Profile.parse argv
     let opaque = h.Opaque
     let dmaRead = Marshal.GetDelegateForFunctionPointer<DmaFn> h.DmaRead
     let dmaWrite = Marshal.GetDelegateForFunctionPointer<DmaFn> h.DmaWrite
@@ -172,7 +186,7 @@ type NativeHost(h: HostStruct, argv: string[]) =
     let mutable hasBackend = false
     let mutable pendingLink : bool option = None
 
-    let mutable dev : IgcDevice = Unchecked.defaultof<_>
+    let mutable dev : NativeController = Unchecked.defaultof<_>
     let mutable started = false
     let mutable stopped = false
     let mutable dmaFailLogged = false
@@ -220,8 +234,8 @@ type NativeHost(h: HostStruct, argv: string[]) =
 
     let device () =
         if isNull (box dev) then
-            dev <- IgcDevice(opts, nicHost, clock, netMac)
-            logMsg 0 ($"""I226-V {dev.VendorId:x4}:{dev.DeviceId:x4} rev {dev.Revision:x2} mac {(String.Join(":", dev.Mac |> Array.map (fun b -> b.ToString("x2"))))} backend={hasBackend} link-partner={opts.LinkPartnerMbps} Mb/s""")
+            dev <- NativeController(opts, nicHost, clock, netMac)
+            logMsg 0 ($"""{Profile.name} {dev.VendorId:x4}:{dev.DeviceId:x4} rev {dev.Revision:x2} mac {(String.Join(":", dev.Mac |> Array.map (fun b -> b.ToString("x2"))))} backend={hasBackend} link-partner={opts.LinkPartnerMbps} Mb/s""")
         dev
 
     member _.Opts = opts

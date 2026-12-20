@@ -13,7 +13,8 @@
 #   TESTS       default "probe link ethtool net dhcp bulk offload role forced flap rpm suspend stats reload"
 #   SOAK_S      soak seconds of guest time (default 120)
 #   BULK_MB     TCP bulk size per direction (default 8)
-#   RTL_CHIP    8125b (default) | 8168h (gigabit MAC/PHY, 16-bit interrupt registers)
+#   RTL_CHIP    8125b (default) | e3000 (Killer 8125B) | 8168h (gigabit MAC/PHY)
+#   ACCEL       tcg (default) | kvm (no icount)
 #   MODEL_ARGS  extra model args (e.g. --link-speed 1000); --hw-lint is always on
 #   MODEL_SO    model library (default fakenic/NativeRtl8125/out/libfakenic_rtl8125.so)
 #   TIMEOUT     host safety timeout seconds (default 300; 1800 when TESTS has soak).
@@ -33,12 +34,7 @@ NAME="${NAME:-r8125-$$}"
 MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
 IRQ="${IRQ:-msix}"
-RTL_CHIP=${RTL_CHIP:-8125b}
-case "$RTL_CHIP" in
-    8125b) device=0x8125 ;;
-    8168h) device=0x8168 ;;
-    *) echo "unsupported RTL_CHIP=$RTL_CHIP" >&2; exit 2 ;;
-esac
+source "$H/chip.sh" || exit 2
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
 TESTS="${TESTS:-probe link ethtool net dhcp bulk offload role forced flap rpm suspend stats reload}"
 SOAK_S="${SOAK_S:-120}"
@@ -97,7 +93,7 @@ for m in llc/llc 802/stp 802/garp 802/mrp 8021q/8021q; do
     zstd -q -d -c "$KN/$m.ko.zst" >"$I/mods/$(basename $m).ko" 2>/dev/null || rm -f "$I/mods/$(basename $m).ko"
 done
 # the firmware exactly as the distro ships it (zstd; FW_LOADER_COMPRESS_ZSTD=y)
-cp "$FW_DIR/rtl_nic/rtl$RTL_CHIP-2.fw.zst" "$I/lib/firmware/rtl_nic/" || exit 3
+cp "$FW_DIR/rtl_nic/$rtl_firmware" "$I/lib/firmware/rtl_nic/" || exit 3
 cp "$H/r8125_guest.sh" "$I/bin/r8125_guest.sh"
 cp "$H/udhcpc.script" "$I/bin/udhcpc.script"
 cat >"$I/init" <<EOF2
@@ -124,7 +120,7 @@ chmod +x "$I/init"
 rm -rf "$I"
 
 DEVPROPS="model=$W/model.so,netdev=n0,mac=$MAC,log=$W/model.log,addr=03.0"
-ARGS="--hw-lint ${MODEL_ARGS:-} --device-id $device"
+ARGS="--hw-lint ${MODEL_ARGS:-} $rtl_device_args"
 EXTRA_APPEND=""
 case "$IRQ" in
     msi) ARGS="$ARGS --no-msix" ;;
@@ -135,8 +131,13 @@ if [[ "$MACHINE" = q35 ]]; then
     FW=(-bios "$OVMF_FD")
     DEVPROPS="${DEVPROPS/addr=03.0/addr=07.0}"
 fi
-ICARGS=(); [[ -n "$ICOUNT" ]] && ICARGS=(-icount "$ICOUNT")
-CMD=("$QEMU" -machine "$MACHINE" -accel tcg "${ICARGS[@]}" "${FW[@]}" -kernel "$VMLINUZ" -initrd "$W/initrd.cpio.gz"
+accel=(-accel tcg)
+case ${ACCEL:-tcg} in
+    tcg) [[ -n "$ICOUNT" ]] && accel+=(-icount "$ICOUNT") ;;
+    kvm) accel=(-accel kvm -cpu host); ICOUNT="" ;;
+    *) echo "unsupported ACCEL=$ACCEL" >&2; exit 2 ;;
+esac
+CMD=("$QEMU" -machine "$MACHINE" "${accel[@]}" "${FW[@]}" -kernel "$VMLINUZ" -initrd "$W/initrd.cpio.gz"
      -append "console=ttyS0 loglevel=7 panic=-1 rdinit=/init $EXTRA_APPEND ${APPEND:-}"
      -netdev user,id=n0
      -device "fsc-pci-model,$DEVPROPS,args=$ARGS"
