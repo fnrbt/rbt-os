@@ -8,14 +8,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <NoWarn>NU1605;NU1504;FS0009;FS0051</NoWarn>
     <ServerGarbageCollection>false</ServerGarbageCollection>
+    <RbtCryptoDir Condition="'$(RbtCryptoDir)' == ''">$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..\..\..\rbt-crypto'))</RbtCryptoDir>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="CryptoAsm.fs" />
-    <Compile Include="CryptoHash.fs" />
-    <Compile Include="CryptoAes.fs" />
-    <Compile Include="CryptoChacha.fs" />
-    <Compile Include="CryptoEc.fs" />
-    <Compile Include="Crypto.fs" />
     <Compile Include="Native.fs" />
     <Compile Include="Ref.fs" />
     <Compile Include="Wycheproof.fs" />
@@ -30,6 +25,7 @@
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="$(RbtCryptoDir)src\Rbt.Crypto.CodeGen\Rbt.Crypto.CodeGen.fsproj" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
   </ItemGroup>
   <ItemGroup>

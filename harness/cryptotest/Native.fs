@@ -3,7 +3,7 @@ module CryptoTest.Native
 
 open System
 open System.Runtime.InteropServices
-open Fsc.Asm
+open Rbt.Crypto.CodeGen
 
 [<DllImport("libc", SetLastError = true)>]
 extern nativeint mmap(nativeint addr, unativeint length, int prot, int flags, int fd, nativeint offset)

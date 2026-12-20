@@ -9,6 +9,7 @@ device-model `.so`s, QEMU, and the Linux-guest harnesses. Everything listed as
 | path | what |
 |---|---|
 | `tools/build/rbt.pin` | Source revision of the RBT compiler, built from the sibling `rbt-compiler` checkout or the location specified by `B_RBT_DIR`. |
+| `tools/build/crypto.pin` | Source revision of `rbt-crypto` (`src/Rbt.Crypto.CodeGen`), built from the sibling `rbt-crypto` checkout or `B_CRYPTO_DIR` when building `rbtc`. Also referenced directly by `harness/cryptotest`. |
 | `../rbt-composit/` | Required sibling checkout. The desktop and OS compile the same `src/ResizeGeometry.fs` for edge and corner drags. The OS links it into the native EFI; it does not load a desktop assembly. |
 | `../rbt-renderer/`, `../rbt-wisp/` | Required sibling checkouts. `PixelRaster.fs` and `Checkbox.fs` compile into the same EFI. Boot with `-fw_cfg name=opt/fsc/render-probe,string=software` and click **Tint** in the nested window. |
 | `os/` | the hobby OS (UEFI kernel, drivers, procs). Build list in compile order: `os/files.txt`. `user/`: ring-3 C demo, whose bytes are generated into `os/user_blobs.fs` (committed). |

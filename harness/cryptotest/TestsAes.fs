@@ -9,7 +9,7 @@ open CryptoTest.Tests
 open CryptoTest.Wycheproof
 open Org.BouncyCastle.Crypto
 
-let ctxSize = Fsc.Asm.CryptoAes.AES_CTX_SIZE
+let ctxSize = Rbt.Crypto.CodeGen.CryptoAes.AES_CTX_SIZE
 
 // ---------------------------------------------------------------------------
 // Reference helpers
@@ -171,11 +171,11 @@ let sboxRef =
 
 let testSboxCircuit () =
     // evaluate the circuit with uint64 lanes: bit i of q[k] = bit k of byte i (for 64 bytes at a time)
-    let ops : Fsc.Asm.CryptoAes.BitOps<uint64> = { Xor = (^^^); And = (&&&); Not = (~~~) }
+    let ops : Rbt.Crypto.CodeGen.CryptoAes.BitOps<uint64> = { Xor = (^^^); And = (&&&); Not = (~~~) }
     for inv in [ false; true ] do
         for blk in 0 .. 3 do
             let q = Array.init 8 (fun k -> Seq.fold (fun acc i -> acc ||| ((uint64 (((blk * 64 + i) >>> k) &&& 1)) <<< i)) 0UL [ 0 .. 63 ])
-            let r = if inv then Fsc.Asm.CryptoAes.invSboxCircuit ops q else Fsc.Asm.CryptoAes.sboxCircuit ops q
+            let r = if inv then Rbt.Crypto.CodeGen.CryptoAes.invSboxCircuit ops q else Rbt.Crypto.CodeGen.CryptoAes.sboxCircuit ops q
             for i in 0 .. 63 do
                 let x = blk * 64 + i
                 let y = Seq.fold (fun acc k -> acc ||| (int ((r.[k] >>> i) &&& 1UL) <<< k)) 0 [ 0 .. 7 ]
@@ -511,7 +511,7 @@ let testKeyWrap () =
 // Bit-sliced model (BearSSL aes_ct64 in plain F#) for unit-testing the pieces
 // ---------------------------------------------------------------------------
 module Ct64 =
-    let ops : Fsc.Asm.CryptoAes.BitOps<uint64> = { Xor = (^^^); And = (&&&); Not = (~~~) }
+    let ops : Rbt.Crypto.CodeGen.CryptoAes.BitOps<uint64> = { Xor = (^^^); And = (&&&); Not = (~~~) }
     let ortho (q: uint64[]) =
         let q = Array.copy q
         let sw (cl: uint64) (ch: uint64) s i j =
@@ -566,11 +566,11 @@ let testCtPieces () =
         expectBytes "AES ct pieces" "store4(load4)" "-" "rt" blocks o2.[0]
         // round with zero key vs model
         let q = Ct64.load4 blocks
-        let model = Ct64.mix (Fsc.Asm.CryptoAes.sboxCircuit Ct64.ops q |> Array.map Ct64.shiftRows)
+        let model = Ct64.mix (Rbt.Crypto.CodeGen.CryptoAes.sboxCircuit Ct64.ops q |> Array.map Ct64.shiftRows)
         let (_, o3) = withBufs [ Array.zeroCreate 64 ] [ 64 ] (fun i o ->
                         o.[0].Write(bytesOfQ q)
                         call "aes_ct_round" [ o.[0].Ptr; i.[0].Ptr ])
         expectBytes "AES ct pieces" "round vs model" "-" "round" (bytesOfQ model) o3.[0]
-        let sb = Fsc.Asm.CryptoAes.sboxCircuit Ct64.ops q
+        let sb = Rbt.Crypto.CodeGen.CryptoAes.sboxCircuit Ct64.ops q
         let (_, o4) = withBufs [] [ 64 ] (fun _ o -> o.[0].Write(bytesOfQ q); call "aes_ct_sbox" [ o.[0].Ptr ])
         expectBytes "AES ct pieces" "sbox vs model" "-" "sbox" (bytesOfQ sb) o4.[0]

@@ -7,7 +7,7 @@ open CryptoTest.Native
 open CryptoTest.Ref
 open CryptoTest.Tests
 open CryptoTest.Wycheproof
-open Fsc.Asm.CryptoEc
+open Rbt.Crypto.CodeGen.CryptoEc
 
 let big (b: byte[]) = BigInteger(ReadOnlySpan b, isUnsigned = true, isBigEndian = false)
 let randBig (m: BigInteger) = bmod (big (randBytes 40)) m

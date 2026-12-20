@@ -411,7 +411,8 @@ def recipe_media(ctx, stage, logf):
 
 
 # ---- rbtc: the rbt compiler's CLI, built from ../rbt-compiler at the commit in
-# tools/build/rbt.pin (RC owns bumps; they go through wave sets).  The commit is
+# tools/build/rbt.pin (RC owns bumps; they go through wave sets), together with
+# ../rbt-crypto at tools/build/crypto.pin when present.  Both commits are
 # exported with `git archive` (read-only: never a checkout, never a branch move),
 # only the JS-free rbtc graph is built, and NuGet restores offline from the
 # local package cache (nuget.org packages only; no private feed).
@@ -419,6 +420,9 @@ def recipe_media(ctx, stage, logf):
 RBT_DIR = Path(os.environ.get("B_RBT_DIR")
                or Path(re.split(r"/\.cache/(?:wave|b)/", str(HERE.parent.parent.resolve()))[0]).parent / "rbt-compiler")
 RBT_PATHS = ["Directory.Build.props", "Directory.Build.targets", "rbtc", "compiler"]   # never js/
+CRYPTO_DIR = Path(os.environ.get("B_CRYPTO_DIR")
+                  or Path(re.split(r"/\.cache/(?:wave|b)/", str(HERE.parent.parent.resolve()))[0]).parent / "rbt-crypto")
+CRYPTO_PATHS = ["Directory.Build.props", "src/Rbt.Crypto.CodeGen"]
 
 
 def rbt_pin():
@@ -432,6 +436,20 @@ def rbt_pin():
                        capture_output=True, text=True)
     if r.returncode != 0:
         raise BuildError(f"rbt.pin {c}: no such commit in {RBT_DIR}")
+    return r.stdout.strip()
+
+
+def crypto_pin():
+    f = ROOT / "tools/build/crypto.pin"
+    if not f.is_file():
+        return None
+    c = (f.read_text().split() + [""])[0]
+    if not re.fullmatch(r"[0-9a-f]{7,40}", c):
+        raise BuildError(f"tools/build/crypto.pin: not a commit id: {c!r}")
+    r = subprocess.run(["git", "-C", str(CRYPTO_DIR), "rev-parse", "--verify", "-q", c + "^{commit}"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise BuildError(f"crypto.pin {c}: no such commit in {CRYPTO_DIR}")
     return r.stdout.strip()
 
 
@@ -450,22 +468,57 @@ def recipe_rbtc(ctx, stage, logf):
     if a.wait() != 0 or t.returncode != 0:
         raise BuildError(f"rbtc: git archive {c} failed")
     (src / "COMMIT").write_text(c + "\n")
+    cc = crypto_pin()
+    build_args = []
+    if cc:
+        csrc = stage / "src" / "rbt-crypto"
+        csrc.mkdir(parents=True, exist_ok=True)
+        chave = subprocess.run(["git", "-C", str(CRYPTO_DIR), "ls-tree", "--name-only", cc, "--", *CRYPTO_PATHS],
+                               capture_output=True, text=True).stdout.split()
+        with open(logf, "a") as lf:
+            lf.write(f"$ git -C {CRYPTO_DIR} archive {cc} {' '.join(chave)} | tar -x\n")
+        ca = subprocess.Popen(["git", "-C", str(CRYPTO_DIR), "archive", "--format=tar", cc, "--", *chave],
+                              stdout=subprocess.PIPE)
+        ct = subprocess.run(["tar", "-x", "-C", str(csrc)], stdin=ca.stdout)
+        ca.stdout.close()
+        if ca.wait() != 0 or ct.returncode != 0:
+            raise BuildError(f"rbtc: git archive {cc} from {CRYPTO_DIR} failed")
+        (csrc / "COMMIT").write_text(cc + "\n")
+        build_args.append(f"-p:RbtCryptoDir={csrc}/")
     pk = Path(os.environ.get("NUGET_PACKAGES") or Path.home() / ".nuget/packages")
     (src / "NuGet.Config").write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n<configuration>\n  <packageSources>\n    <clear />\n'
         f'    <add key="local-cache" value="{pk}" />\n  </packageSources>\n</configuration>\n')
     run_logged(mem_scope(["dotnet", "build", src / "rbtc/Rbtc.fsproj", "-c", "Release", "-o", stage / "out",
                           "-nologo", "-v", "q", "-nodeReuse:false", f"-maxcpucount:{max(2, JOBS // 2)}",
+                          *build_args,
                           "-p:RestoreConfigFile=" + str(src / "NuGet.Config"), "-p:RestoreNoHttpCache=true"],
                          SCOPE_DOTNET_MB, "dotnet build rbtc"),
                logf, env=dict(build_env(stage), NUGET_PACKAGES=str(pk)))
     if not (stage / "out/rbtc").exists():
         raise BuildError("rbtc: the build produced no out/rbtc")
     shutil.copy2(src / "COMMIT", stage / "out/RBT_COMMIT")
+    if cc:
+        shutil.copy2(stage / "src/rbt-crypto/COMMIT", stage / "out/CRYPTO_COMMIT")
+
+
+def rbtc_inputs(c):
+    xs = ["tools/build/rbt.pin"]
+    if (ROOT / "tools/build/crypto.pin").is_file():
+        xs.append("tools/build/crypto.pin")
+    return xs
+
+
+def rbtc_extra(c):
+    s = dotnet_tc() + f" cfg=Release rbt={rbt_pin()}"
+    cc = crypto_pin()
+    if cc:
+        s += f" crypto={cc}"
+    return s
 
 
 COMPONENTS = {
-    "rbtc": dict(inputs=lambda c: ["tools/build/rbt.pin"], extra=lambda c: dotnet_tc() + f" cfg=Release rbt={rbt_pin()}",
+    "rbtc": dict(inputs=rbtc_inputs, extra=rbtc_extra,
                  art="out/rbtc"),
     "osimg": dict(inputs=lambda c: proj_closure(ROOT / "tools/osimg/osimg.fsproj"),
                   extra=lambda c: dotnet_tc() + " cfg=Release", art="out/osimg.dll"),

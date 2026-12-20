@@ -74,7 +74,7 @@ let testEcdsa () =
     let pub = Array.append p.Q.X p.Q.Y
     let h = randBytes 32
     let sg = k.SignHash h
-    let nBe = Fsc.Asm.CryptoEc.P256_N.ToByteArray(isUnsigned = true, isBigEndian = true)
+    let nBe = Rbt.Crypto.CodeGen.CryptoEc.P256_N.ToByteArray(isUnsigned = true, isBigEndian = true)
     for (what, s) in [ "r=0", Array.append (Array.zeroCreate 32) sg.[32 ..]
                        "s=0", Array.append sg.[.. 31] (Array.zeroCreate 32)
                        "r=n", Array.append nBe sg.[32 ..]
