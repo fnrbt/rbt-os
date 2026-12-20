@@ -7,7 +7,7 @@
 # live net queues and the disk PCI function on each boot (oracle or nested).
 # DISK_IOMMU=vtd|amdvi runs the nested headless pair on disjoint partitions
 # of one translated NVMe, with an Identify revoke/fault/remap before boot.
-# HV_IDLE=1 opts into bounded LAPIC sleeps on idle L1 CPUs.
+# HV_IDLE=0 requests polling instead of the default bounded L1 idle.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
@@ -118,11 +118,11 @@ case $MANAGED_STRESS in
     *) echo 'MANAGED_STRESS must be 0 or 1' >&2; exit 2 ;;
 esac
 idle=()
-case ${HV_IDLE:-0} in
-    0) ;;
-    1)
-        [[ $mode == nested && $MANAGED_STRESS == 1 ]] || { echo 'HV_IDLE requires nested MANAGED_STRESS=1' >&2; exit 2; }
-        idle=(-fw_cfg name=opt/fsc/hv/idle,string=1) ;;
+case ${HV_IDLE:-} in
+    '') ;;
+    0|1)
+        [[ $mode == nested ]] || { echo 'HV_IDLE requires nested mode' >&2; exit 2; }
+        idle=(-fw_cfg "name=opt/fsc/hv/idle,string=$HV_IDLE") ;;
     *) echo 'HV_IDLE must be 0 or 1' >&2; exit 2 ;;
 esac
 iommu=${DISK_IOMMU:-}
@@ -180,6 +180,8 @@ fi
 if ((MANAGED_STRESS)); then
     export HV_RESET_PROBE=$W/pci-reset HV_TEST_SCRIPT=$ROOT/harness/hv/hvtest_virtio.sh
     TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror harness/hv/pci_reset.c -o "$HV_RESET_PROBE"
+    export HV_WAKE_PROBE=$W/wake
+    TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror harness/hv/wake.c -o "$HV_WAKE_PROBE"
 fi
 agent_bin= agent_app=
 if ((${#agent[@]})) && ((!xorg)); then
@@ -201,7 +203,7 @@ else
         HV_LIFECYCLE_SCRIPT="$life_script" bash harness/hv/mkinitrd.sh "$W/initrd.gz"
 fi
 if [[ -n $agent_bin ]]; then rm -f -- "$agent_bin" "$agent_app"; fi
-if ((MANAGED_STRESS)); then rm -f -- "$HV_RESET_PROBE"; fi
+if ((MANAGED_STRESS)); then rm -f -- "$HV_RESET_PROBE" "$HV_WAKE_PROBE"; fi
 cow_flags=() cow_drive=() cow_check=()
 disks=(-drive "file=$W/disk0.img,if=none,id=disk0,format=raw,cache=writeback" -device nvme,serial=managed0,drive=disk0
        -drive "file=$W/disk1.img,if=none,id=disk1,format=raw,cache=writeback" -device nvme,serial=managed1,drive=disk1)
@@ -362,7 +364,11 @@ if ((${#budget[@]})); then
     if grep -aF '[HV] guest start' "$log"; then exit 1; fi
 else
     disk0=$W/disk0.img disk1=$W/disk1.img
-    if ((${#idle[@]})); then grep -aF '[HV] bounded LAPIC idle enabled' "$log"; fi
+    if [[ ${HV_IDLE:-1} == 1 ]]; then
+        grep -aF '[HV] bounded LAPIC idle enabled' "$log"
+    elif grep -aF '[HV] bounded LAPIC idle enabled' "$log"; then
+        echo 'HV_IDLE=0 did not disable bounded idle' >&2; exit 1
+    fi
     if [[ -n $iommu ]]; then
         for marker in "$label translated NVMe" 'revoked write blocked' 'remap verified' 'payload unmapped'; do
             grep -aF "[IOMMU] $marker" "$log"

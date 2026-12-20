@@ -2834,7 +2834,7 @@ type private Ps2Irq = { Redir: int<regoff>; Vector: int<vector>; Mode: int }
 
 [<Struct>]
 type Ps2Wiring =
-    private { Data: IoPort; Command: IoPort; Eoi: MmioBase; Ioapic: MmioBase
+    private { Data: IoPort; Command: IoPort; Ioapic: MmioBase
               Keyboard: Ps2Irq; Mouse: Ps2Irq; Dest: int; Translate: bool; MaxMouseId: int }
 
 type Ps2State =
@@ -2883,13 +2883,18 @@ let private ps2KbdCmd (w: Ps2Wiring) (c: int) =
     ps2ReadTimeout w
 
 // Both IRQ lines read the same data port; each has its own ISR byte ring.
-let private ps2BuildIsr (w: Ps2Wiring) (ring: KPtr) =
+// Publish the byte before waking the owner. The IRQ count covers bytes
+// arriving between the owner's last drain and arming its wait.
+let private ps2Wait (pin: Ps2Irq) = int pin.Vector * 1<irqwait>
+
+let private ps2InstallIsr (w: Ps2Wiring) (pin: Ps2Irq) (ring: KPtr) =
     let code = [| 0x50uy; 0x51uy; 0x52uy; 0xE4uy; byte (int w.Data); 0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy
                   0x8Buy; 0x11uy; 0x81uy; 0xE2uy; 0xFFuy; 0x00uy; 0x00uy; 0x00uy; 0x88uy; 0x44uy; 0x11uy; 0x10uy
-                  0xFFuy; 0x01uy; 0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0x31uy; 0xC0uy; 0x89uy; 0x01uy
-                  0x5Auy; 0x59uy; 0x58uy; 0x48uy; 0xCFuy |]
+                  0xFFuy; 0x01uy; 0x5Auy; 0x59uy; 0x58uy |]
     kZero ring 272<bytes>
-    stubInstall "ps2" code [ (7<bytes>, int64 ring); (31<bytes>, int64 w.Eoi) ]
+    let entry = isrWakePrefixed code (rtIrqCounter (ps2Wait pin))
+    stubPatch64 entry 7<bytes> (int64 ring)
+    idtSetEntry pin.Vector entry
 
 // Self-test and set up the controller and keyboard. 1 = keyboard usable.
 let private ps2Probe (w: Ps2Wiring) =
@@ -3002,18 +3007,19 @@ let ps2BootWiring pointer =
     let knob = ps2TestKnob ()
     ioapicInit ()
     let baseM = ioapicBaseM ()
-    let bind irq vector =
+    let bind irq enabled =
         let idx = acpiIsoGsi.[irq] - acpiIoapicGsiBase
         let flags = acpiIsoFlags.[irq]
         let pol = if flags &&& 3 = 3 then 1 <<< 13 else 0
         let trig = if (flags >>> 2) &&& 3 = 3 then 1 <<< 15 else 0
         let reg =
-            if knob <> 0x70 && baseM <> mmioOf 0L && idx >= 0 && idx <= ioapicMaxRedir then
+            if enabled && knob <> 0x70 && baseM <> mmioOf 0L && idx >= 0 && idx <= ioapicMaxRedir then
                 0x10<regoff> + idx * 2<regoff>
             else 0<regoff>
+        let vector = if reg = 0<regoff> then 0<vector> else vectorAlloc ()
         { Redir = reg; Vector = vector; Mode = int vector ||| pol ||| trig }
-    { Data = ioPortOf 0x60; Command = ioPortOf 0x64; Eoi = regSub lapicMmio 0xB0<regoff>
-      Ioapic = baseM; Keyboard = bind 1 0x41<vector>; Mouse = bind 12 0x42<vector>
+    { Data = ioPortOf 0x60; Command = ioPortOf 0x64
+      Ioapic = baseM; Keyboard = bind 1 true; Mouse = bind 12 pointer
       Dest = bspLapicId; Translate = knob <> 0x72
       MaxMouseId = if not pointer then -1 elif knob = 0x62 then 0 elif knob = 0x69 then 3 else 4 }
 
@@ -3044,10 +3050,10 @@ let ps2Init (w: Ps2Wiring) =
     let mouseRing = if mouseBytes <> 0 && not (kIsNull ring) then kAdd ring 512<bytes> else kptrNull
     let irq = not (kIsNull ring)
     if irq then
-        Stubs.idtSetEntry w.Keyboard.Vector (ps2BuildIsr w ring)
+        ps2InstallIsr w w.Keyboard ring
         ps2Route w w.Keyboard true
         if mouseBytes <> 0 then
-            Stubs.idtSetEntry w.Mouse.Vector (ps2BuildIsr w mouseRing)
+            ps2InstallIsr w w.Mouse mouseRing
             ps2Route w w.Mouse true
         // The auxiliary port was still inhibited when we read mode.
         ps2CmdData w 0x60 (if mouseBytes = 0 then mode ||| 1 else (mode &&& ~~~0x20) ||| 3)
@@ -3277,10 +3283,24 @@ let private conProc (wiring, ps2Output, inputs, graphics, client, ready, hw) =
     let ps2 = ps2Init wiring
     let con = { Line = Array.zeroCreate 80; Len = 0; Shift = 0; Trace = false; Graphics = gpuOpen graphics }
     let power = { Client = client; Ready = ready; Hardware = hw; Started = false; Pending = false }
+    let interrupts =
+        if not (ps2InterruptReady ps2) then Never
+        else
+            let key = WaitIrq (ps2Wait wiring.Keyboard)
+            if ps2.MouseId < 0 then key else Choose (key, WaitIrq (ps2Wait wiring.Mouse))
+    let mutable selected = inputNoRecv
+    let watch (sources: RecvEndpoint list) =
+        let mutable evt = interrupts
+        for rx in sources do
+            evt <- Choose (Wrap (endpointRecvEvent rx, fun h -> selected <- rx; h), evt)
+        evt
+    let mutable live: RecvEndpoint list = inputs
+    let mutable wait = watch live
     while true do
         if power.Pending && acpiDrainPowerReply power.Client then power.Pending <- false
         ps2Service ps2 ps2Output
-        for rx in inputs do
+        let mutable backlog = false
+        for rx in live do
             let mutable remaining = 64
             while remaining > 0 do
                 let struct (header, value, _, _) = endpointTryRecv4 rx
@@ -3288,7 +3308,24 @@ let private conProc (wiring, ps2Output, inputs, graphics, client, ready, hw) =
                 else
                     conEvent con power header value
                     remaining <- remaining - 1
-        yield_ ()
+                    if remaining = 0 then backlog <- true
+        if backlog then yield_ ()
+        else
+            // Only an unrouted i8042 needs periodic byte polling. Otherwise
+            // sleep until a device IRQ or a complete input frame is published.
+            let deadline =
+                if ps2.Present && not (ps2InterruptReady ps2) then deadlineInUs 250L<us>
+                elif power.Pending then deadlineInMs 10L<ms>
+                else deadlineNever
+            selected <- inputNoRecv
+            let header = syncUntil wait deadline
+            if selected <> inputNoRecv then
+                if header = ENDPOINT_CLOSED then
+                    live <- List.filter (fun rx -> rx <> selected) live
+                    wait <- watch live
+                else
+                    let struct (status, value, _, _) = endpointTryRead3 selected
+                    if status = 1 then conEvent con power header value
 
 let conStart wiring ps2Output inputs graphics client ready hardware =
     let wire owner =

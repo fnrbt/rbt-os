@@ -202,6 +202,85 @@ let private routeRecipient (rx, finish) =
     check (syncUntil (endpointRecvEvent finish) (deadlineInMs 3000L<ms>) = 1 &&
            endpointTryRecv rx = ENDPOINT_CLOSED) "abandoned handoff delivery"
 
+let private quotaWriter (first, second, ready, resume) =
+    bufCapStrict ()
+    // A 515-page buffer cannot use a 1024-page bin here. Its three-page
+    // tail needs four pages, in addition to the 512 and the list itself.
+    ipcLimitCurrent 517 2 2
+    let scatter = bufAllocTry (515 * 4096)
+    let struct (charged, _) = ipcScopedPages (currentProcIdentity ())
+    check (scatter <> 0 && bufChunks scatter = 2 && charged = 517 &&
+           bufAllocTry 1 = 0) "scatter physical quota"
+    bufRelease scatter
+    ipcLimitCurrent 5 2 2
+    ipcLimitCurrent 10 4 4
+    let frame = bufAllocTry 8193
+    let scratch = bufAllocPrivate 4<bytes>
+    let struct (wide, _, _) = endpointCreate 1024
+    let struct (denied, _, _) = endpointCreate 2
+    let me = currentProcIdentity ()
+    let struct (buffers, rings) = ipcScopedPages me
+    check (frame <> 0 && scratch <> 0 && buffers = 5 && rings = 2 &&
+           denied = 0L<endpointctl> && ringCreateBound 8 me me = 0 &&
+           bufAllocTry 1 = 0 && endpointRevoke wide) "IPC quota rounding or escalation"
+    let struct (a, _, _) = endpointCreate 8
+    let struct (b, _, _) = endpointCreate 8
+    check (a <> 0L<endpointctl> && b <> 0L<endpointctl>) "endpoint quota recovery"
+    bufWr8 frame 8192 57
+    bufWr32 scratch 0 frame
+    let send tx = endpointTrySendRecordBufTo tx (endpointReceiverForSend tx) (bufAddrPtr scratch) 4<bytes> frame
+    check (send first = 1 && send first = 0 && send second = 1) "frame escrow backpressure"
+    bufRelease frame
+    check (bufRefs frame = 2 && bufAllocTry 1 = 0 && endpointTrySend ready frame = 1)
+          "queued frame lost charge"
+    check (syncUntil (endpointRecvEvent resume) (deadlineInMs 2000L<ms>) = 1) "quota resume"
+    let replacement = bufAllocFrameTry 8193
+    let struct (resident, _) = ipcScopedPages me
+    check (replacement <> 0 && bufCap replacement = 12288 && resident = 4 &&
+           bufAllocTry 1 = 0 && endpointTrySend ready replacement = 1)
+          "frame sizing, handle quota or foreign refund"
+    // Leave both buffers and both newly created endpoints to retirement.
+
+let private exerciseQuota () =
+    let cpu = if rtOnlineCpus > 1 then 1 else 0
+    let heap = heapSize 262144L<bytes>
+    let stack = 65536L<bytes>
+    let data = makeData ()
+    let abort id =
+        check (bufFrozenShare data id) "reserved grant"
+        None
+    let rejected = spawnWithEndpointWiring "reject" cpu heap stack abort (fun () -> failwith "rejected worker ran")
+    check (rejected = 0L<procidentity> && bufFrozenRefs data = 1) "aborted spawn retained grant"
+    bufFrozenRelease data
+    let struct (_, tx, rx) = endpointCreate 8
+    let struct (_, other, discard) = endpointCreate 8
+    let struct (_, ready, incoming) = endpointCreate 4
+    let struct (_, resume, wait) = endpointCreate 2
+    let wire id =
+        Some (endpointMoveSend tx id false, endpointMoveSend other id false,
+              endpointMoveSend ready id false, endpointMoveRecv wait id false)
+    let child = spawnWithEndpointWiring "quota" cpu heap stack wire quotaWriter
+    check (child <> 0L<procidentity>) "quota spawn"
+    let receive () = syncUntil (endpointRecvEvent incoming) (deadlineInMs 2000L<ms>)
+    let frame = receive ()
+    let struct (buffers, rings) = ipcScopedPages child
+    check (frame > 0 && buffers = 5 && rings = 2 && bufTakeFrom frame (endpointSenderForRecv rx) = 0 &&
+           endpointCloseRecv discard && bufRefs frame = 1) "sibling frame discard"
+    let local = bufAllocPrivate 8193<bytes>
+    check (local <> 0 && endpointTryRecv rx = 4) "sibling allocation or frame header"
+    let struct (status, grant) = endpointReadRecordBuf rx (bufAddrPtr local) 4<bytes>
+    check (status = 1 && grant = frame && bufRd32 local 0 = grant && endpointCloseRecv rx &&
+           bufRd8 grant 8192 = 57 && bufRefs grant = 1) "frame import survived disconnect"
+    bufRelease grant
+    bufRelease local
+    check (bufValid frame = 0 && endpointTrySend resume 1 = 1) "frame not reclaimed"
+    let last = receive ()
+    waitForExit child
+    let struct (left, lanes) = ipcScopedPages child
+    check (last > 0 && bufValid last = 0 && left = 0 && lanes = 0 && endpointCloseRecv incoming)
+          "quota retirement"
+    putS "[CAP] PASS instance quotas, frame escrow, foreign refund and spawn rollback\n"
+
 let private exerciseBackpressure () =
     let cpu = if rtOnlineCpus > 1 then 1 else 0
     let heap = heapSize 262144L<bytes>
@@ -536,6 +615,7 @@ let private exerciseMemory local wrapped =
 let private run (image, wasm) =
     takeImages image wasm
     checkGrantChannel ()
+    exerciseQuota ()
     exerciseBackpressure ()
     exerciseDeath image
     let a = start image wasm false

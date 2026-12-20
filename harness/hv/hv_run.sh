@@ -6,6 +6,7 @@
 # DISK=1 attaches a fresh persistent disk for the Linux reboot test.
 # DISK_IOMMU=vtd|amdvi adds host-side NVMe DMA translation, not passthrough.
 # ASSIGN_EDU=vtd|amdvi checks delegated DMA, fault recovery and retirement per Linux boot.
+# Its first boot measures L1 idle CPU and Linux wake lateness. HV_IDLE=0 selects polling.
 # DISK_REJECT=missing|malformed|ambiguous|overlap verifies rejection before guest execution.
 # QUEUE_RETIRE=1 (MODE=test) checks virtio-mmio per-queue retirement and reconfiguration.
 # DISK_BOUNDS=1 (MODE=test) sends raw virtio-blk requests across the partition end.
@@ -177,9 +178,15 @@ if [[ -n ${ASSIGN_EDU:-} ]]; then
     printf '%s\n' pci_cfg_write pci_cfg_read $events > "$W/events"
     DRIVES+=(-net none -device "$unit" -device edu,bus=pcie.0,addr=06.0,dma_mask=0x400ffffff
              -trace "events=$W/events,file=$W/edu.trace")
-    FW+=(-fw_cfg name=opt/fsc/hv/edu,string=1 -fw_cfg name=opt/fsc/hv/edu-test,string=1)
-    export HV_EDU_PROBE=$W/edu
+    FW+=(-fw_cfg name=opt/fsc/hv/edu,string=1 -fw_cfg name=opt/fsc/hv/edu-test,string=1 -pidfile "$W/qemu.pid")
+    case ${HV_IDLE:-} in
+        '') ;;
+        0|1) FW+=(-fw_cfg "name=opt/fsc/hv/idle,string=$HV_IDLE") ;;
+        *) fail 'HV_IDLE must be 0 or 1' ;;
+    esac
+    export HV_EDU_PROBE=$W/edu HV_WAKE_PROBE=$W/wake
     TMPDIR=$W cc -static -O2 -Wall -Werror "$ROOT/harness/hv/edu.c" -o "$HV_EDU_PROBE"
+    TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror "$ROOT/harness/hv/wake.c" -o "$HV_WAKE_PROBE"
 fi
 LASTBOOT=1 SOAK=0
 if [[ $MODE == linux ]]; then
@@ -270,6 +277,12 @@ QP=$!
 stop_vm() { kill -TERM -- "-$QP" 2>/dev/null; }
 trap 'stop_vm || true; wait "$QP" || true; exit 130' INT
 trap 'stop_vm || true; wait "$QP" || true; exit 143' TERM HUP
+if [[ -n ${ASSIGN_EDU:-} ]]; then
+    # Keep the normal failure monitor running throughout boot and recovery.
+    # The VM wrapper owns the deadline, excluding time in the slot queue.
+    QMP_PID=$QP python3 -IB "$ROOT/harness/hv/managed_cost.py" "$W" edu &
+    cost_pid=$!
+fi
 # BUG is a standalone diagnostic, not the suffix of Linux's "printk: debug:".
 bad='KERNEL PANIC|\[PANIC\]|\*\*\* system halted|#(GP|PF|UD|DF|TS|NP|SS|MC)[^+]*vector=|^\[HV\] (stop:|teardown: procs not gone|teardown: .* LEAK|VM create failed|vCPU procs failed to start)|^\[G0\].*(WARNING: CPU|WARNING: [^ ]+:[0-9]+|cut here|\bBUG:|Oops:|Call Trace:|PANIC: early exception|rcu[^: ]*:.*(stall|starved)|stalls on CPUs/tasks|soft lockup|hard LOCKUP|INFO: task .* blocked for more than|[0-9]+ printk messages dropped|HV-[-A-Z]+-(FAIL|MISSING)( |$))'
 completed=0
@@ -304,6 +317,12 @@ if [[ $RING_AUTH == 1 && $(grep -acFx '[HV] ring authority OK' "$W/serial.txt") 
     rc=1
 fi
 if [[ -n ${ASSIGN_EDU:-} ]]; then
+    wait "$cost_pid" || rc=1
+    if [[ ${HV_IDLE:-1} == 1 ]]; then
+        grep -aF '[HV] bounded LAPIC idle enabled' "$LOG" || rc=1
+    elif grep -aF '[HV] bounded LAPIC idle enabled' "$LOG"; then
+        echo 'FAIL: HV_IDLE=0 did not disable bounded idle'; rc=1
+    fi
     python3 -I "$ROOT/harness/hv/edu_check.py" "$W" "$LASTBOOT" "$ASSIGN_EDU" || rc=1
 fi
 if [[ -n ${DISK_IOMMU:-} ]]; then

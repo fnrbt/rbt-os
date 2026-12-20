@@ -53,6 +53,20 @@ and `PCI=0|1` select topology, windows and transport. `LIMIT=cpu` or
 `LIMIT=memory` uses the shared manager with capacity for one guest and
 checks denial, unchanged accounting and reuse after release.
 
+Managed Linux and assigned EDU use bounded idle by default. Idle host CPUs
+sleep until an interrupt or the next deadline, with a 250 µs maximum timer
+interval. Set `HV_IDLE=0` for a polling comparison (`opt/fsc/hv/idle=0`
+when launching directly). A spare host CPU is reserved for device work only
+when all guest vCPUs can still run concurrently.
+
+Use `MANAGED_STRESS=1` with `hv_managed.sh oracle` and `nested` to compare
+the same two Linux guests. `cost.json` reports total QEMU CPU time in cores
+and mean RSS during overlapping quiet and busy intervals, plus guest CPU
+and memory samples. The EDU test records a quiet interval on the first boot
+with the device assigned, before testing DMA and recovery. Both profiles
+measure Linux wake lateness after the quiet interval using 40 separate
+10 ms timers; these are guest observations, not a hard real-time guarantee.
+
 ### Opt-in guest applications
 
 `opt/fsc/hv/agent=1` independently selects the guest-agent transport on

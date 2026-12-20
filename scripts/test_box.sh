@@ -12,6 +12,7 @@ export OS_KVM_WHERE=local OS_KVM_HELLO='[BOX] PASS local + IPC blend'
 bash scripts/os_kvm.sh
 grep -aF '[CAP] system live buffers/pages/holders' "$WORKDIR/serial.log"
 for proof in \
+    'instance quotas, frame escrow, foreign refund and spawn rollback' \
     'blocked writer wake, scoped grant discard and abandoned handoff' \
     'discovery, delegation, denial' \
     'moving GC' \

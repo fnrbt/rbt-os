@@ -115,6 +115,14 @@ def check_resets(log, guest, path, boots, nested=False, partition=PARTITION):
 
 
 def check_resources(log, boots):
+    # Each guest owns two workers across all resets. Do not count a spinning
+    # device CPU as evidence that all four vCPUs can run at the same time.
+    hosts = int(os.environ.get('HOST_SMP') or 4)
+    placement = list(map(int, re.findall(r'(?m)^\[HV\] vcpu \d+ pid=[1-9]\d* host-cpu=(\d+)$', log)))
+    require(len(placement) == 4 and len(set(placement)) == min(hosts, 4) and max(placement) < hosts,
+            f'guest workers do not use the available CPUs: {placement} on {hosts} hosts')
+    require(hosts <= 4 or 0 not in placement, 'no CPU reserved for host devices despite spare capacity')
+    print(f'dual guest worker CPUs: {placement}')
     # The manager always retires guest 0 before shutting down guest 1.
     # Reconcile each boot independently: an aggregate can conceal a lost
     # vCPU report at reset followed by a stale duplicate at shutdown.

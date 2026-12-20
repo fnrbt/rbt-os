@@ -25,10 +25,11 @@ let private moveDevices (devices: Devices[]) child framebuffer =
         { ports with Network = net; Graphics = gpu }) devices
     if ok then Some moved else None
 
-let private placement count offset =
+let private placement (boot: HvBootInput) offset =
+    let count = boot.CpuCount
     let cpus = Array.zeroCreate<int> count
-    // Keep CPU 0 available for device processes when there are spare cores.
-    let baseCpu = if count < rtOnlineCpus then 1 else 0
+    // Reserve the BSP for devices only when all vCPUs can still run at once.
+    let baseCpu = if hvConcurrentVcpus boot < rtOnlineCpus then 1 else 0
     for i in 0 .. count - 1 do cpus.[i] <- baseCpu + (i + offset * count) % (rtOnlineCpus - baseCpu)
     cpus
 
@@ -61,7 +62,7 @@ let private singleProc (boot: HvBootInput, cpus, disk, record, devices: Devices[
 
 let private single (plan: Plan) (lease: HvDiskLease option) =
     let boot = plan.Boot
-    let cpus = placement boot.CpuCount 0
+    let cpus = placement boot 0
     let mutable shared = 0L<procidentity>
     let wire child =
         let disk =
@@ -88,7 +89,7 @@ let private single (plan: Plan) (lease: HvDiskLease option) =
 let private managed (plan: Plan) first second =
     let boot = plan.Boot
     let machine id provider (ports: Devices) : HvManager.Machine =
-        { Number = id; Placement = placement boot.CpuCount id; Disk = Some (hvDiskForChild provider)
+        { Number = id; Placement = placement boot id; Disk = Some (hvDiskForChild provider)
           Network = ports.Network; Graphics = ports.Graphics; Agent = Option.map (fun g -> g, None) ports.Agent }
     putS "[MANAGER] domains="; putd boot.Managed; nl ()
     match hvDiskOpen second with
@@ -302,7 +303,7 @@ let private desktop (boot: HvBootInput, disk, network, graphics, environment, ca
             | _ -> [||]
         let run agent tick =
             let machine: HvManager.Machine =
-                { Number = 0; Placement = placement boot.CpuCount 0; Disk = Option.map hvDiskForChild lease
+                { Number = 0; Placement = placement boot 0; Disk = Option.map hvDiskForChild lease
                   Network = network; Graphics = graphics; Agent = agent }
             HvManager.desktop boot machine cancel tick
         let ok =

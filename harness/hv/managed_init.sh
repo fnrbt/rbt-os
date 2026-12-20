@@ -127,6 +127,8 @@ if [ -x /pci-reset ]; then
     cost_sample idle-start
     sleep 5
     cost_sample idle-end
+    wake=$(/wake) || fail 'timer wake'
+    printf '<6>HV-WAKE id=%s %s\n' "$id" "$wake" >/dev/kmsg
     dd if=/dev/zero of=/tmp/working-set bs=1M count=32 status=none || fail 'working set'
     sha256sum /tmp/working-set >/tmp/hash || fail 'working set digest'
     for mask in 1 2; do

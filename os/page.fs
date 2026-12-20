@@ -233,13 +233,20 @@ let private pagePoolFindRun state count align =
         pass <- pass + 1
     found
 
-let private pagePoolTake (PagePool state) count align guest =
+type private PageUse = KernelPages | GuestChunk | GuardTable
+
+let private pagePoolTake (PagePool state) count align useFor =
     if count <= 0 || align <= 0 || align > maxPages then paddrOf 0L
     else
         poolLock state
         let miss = poolMiss state
         let i =
             if count > poolFree state || (miss <> 0 && count >= miss) then -1
+            // Split tables outlive the stacks that required them. If they
+            // follow the next-fit cursor, process churn can permanently pin
+            // one page in every 2 MiB of RAM. Pack these single pages into
+            // the lowest available holes without moving the normal cursor.
+            elif useFor = GuardTable then bitmapFind (poolFreeMap state) 0 (poolSlots state) true
             else
                 let run = pagePoolFindRun state count align
                 if run < 0 && align = 1 then poolSetMiss state count
@@ -250,19 +257,19 @@ let private pagePoolTake (PagePool state) count align guest =
                 let finish = i + count
                 let phys = poolBase state + int64 i * pageSizeL
                 bitmapWriteRange (poolFreeMap state) i finish false
-                if guest then
+                if useFor = GuestChunk then
                     let chunk = int (phys / pagePtSpanL)
                     bitmapWriteRange (poolGuestMap state) chunk (chunk + 1) true
                 else bitmapWriteRange (poolAllocMap state) i finish true
                 poolSetFree state (poolFree state - count)
-                poolSetHint state (if finish = poolSlots state then 0 else finish)
+                if useFor <> GuardTable then poolSetHint state (if finish = poolSlots state then 0 else finish)
                 paddrOf phys
         poolUnlock state
         result
 
 /// Physically aligned, contiguous kernel pages. Zero on invalid size or exhaustion.
 let pagePoolAllocK (pool: PagePool) (count: int<pages>) (alignment: int<pages>) : KPtr =
-    kvaOfPaddr (pagePoolTake pool (int count) (int alignment) false)
+    kvaOfPaddr (pagePoolTake pool (int count) (int alignment) KernelPages)
 
 let private poolIndex state (p: PAddr) =
     let off = int64 p - poolBase state
@@ -292,10 +299,10 @@ let pagePoolFreeK (PagePool state) (k: KPtr) (count: int<pages>) =
         live
 
 /// One 4 KiB page (paddrOf 0L when out of memory).
-let pageAllocP () : PAddr = pagePoolTake kernelPool 1 1 false
+let pageAllocP () : PAddr = pagePoolTake kernelPool 1 1 KernelPages
 /// `count` physically contiguous pages (paddrOf 0L when none).
-let pageAllocContiguousP (count: int) : PAddr = pagePoolTake kernelPool count 1 false
-let pageAllocAlignedP (count: int) (alignment: int) : PAddr = pagePoolTake kernelPool count alignment false
+let pageAllocContiguousP (count: int) : PAddr = pagePoolTake kernelPool count 1 KernelPages
+let pageAllocAlignedP (count: int) (alignment: int) : PAddr = pagePoolTake kernelPool count alignment KernelPages
 let pageAllocK () : KPtr = kvaOfPaddr (pageAllocP ())
 let pageAllocContiguousK (count: int) : KPtr = kvaOfPaddr (pageAllocContiguousP count)
 let pageAllocAlignedK (count: int) (alignment: int) : KPtr = kvaOfPaddr (pageAllocAlignedP count alignment)
@@ -489,7 +496,7 @@ let pageAllocGuestRamP () : PAddr =
             kWr32 state 4<bytes> (idx + 1)
             found <- idx
         pageLockDrop ()
-    if found < 0 then pagePoolTake kernelPool 512 512 true
+    if found < 0 then pagePoolTake kernelPool 512 512 GuestChunk
     else paddrOf (pageHighBase + int64 found * pagePtSpanL)
 
 /// Return a live guest chunk, leaving ordinary pages and holes untouched.
@@ -802,6 +809,8 @@ let pageGuardCpuOnline () =
     kWr32 state 24<bytes> (kRd32 state 24<bytes> + 1)
     pageGuardUnlock state
 
+let private pageGuardTable pool = kvaOfPaddr (pagePoolTake pool 1 1 GuardTable)
+
 // Split only an existing identity mapping. The guard retains the exact original
 // leaf entry with P=0, so reclaim restores all original permissions and PAT bits.
 let private pageGuardLeaf (pool: PagePool) (p: PAddr) (restore: bool) : KPtr =
@@ -822,9 +831,9 @@ let private pageGuardLeaf (pool: PagePool) (p: PAddr) (restore: bool) : KPtr =
     if large then
         if restore || (v3 &&& 0x000FFFFFC0000000L) <> (a &&& 0x000FFFFFC0000000L) then kernelPanic "[PAGE] invalid guard PDPT"
         // Do not alter the mapping if there is no memory for both splits.
-        pd <- pagePoolAllocK pool 1<pages> 1<pages>
+        pd <- pageGuardTable pool
         if pd <> kptrNull then
-            pt <- pagePoolAllocK pool 1<pages> 1<pages>
+            pt <- pageGuardTable pool
             if pt = kptrNull then
                 pagePoolFreeK pool pd 1<pages> |> ignore
                 pd <- kptrNull
@@ -838,7 +847,7 @@ let private pageGuardLeaf (pool: PagePool) (p: PAddr) (restore: bool) : KPtr =
         if v2 &&& 1L = 0L then kernelPanic "[PAGE] guard missing PD"
         if v2 &&& 0x80L <> 0L then
             if restore || (v2 &&& 0x000FFFFFFFE00000L) <> (a &&& 0x000FFFFFFFE00000L) then kernelPanic "[PAGE] invalid guard PD"
-            if pt = kptrNull then pt <- pagePoolAllocK pool 1<pages> 1<pages>
+            if pt = kptrNull then pt <- pageGuardTable pool
             if pt <> kptrNull then
                 pageSplit2M e2 pt
                 pageGuardTablePages <- pageGuardTablePages + 1

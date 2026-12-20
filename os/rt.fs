@@ -69,7 +69,8 @@ let bytesCopyOut (src: KPtr) (n: int<bytes>) : byte[] =
 // ---- shared: per-CPU blocks and the CPU index ----
 // Raw runtime area, established before the scheduler starts.
 //   page 0: +0 lock, +8 CPUs registered, +16 memory-pressure epoch,
-//           +256..+511 LAPIC id -> index + 1.
+//           +24 idle wake enabled, +64 wake IPI counter and null waiter,
+//           +256..+511 LAPIC id -> index + 1, +512..+527 index -> LAPIC id.
 //   page 1: per-CPU blocks, starting with ctx and the save area for cpuEnterCode.
 //   page 2: one 24-byte cell per allocatable vector: count, waiter, consumed count.
 //   page 3 onward: packed process slots. Wait cells remain at fixed addresses
@@ -113,6 +114,7 @@ let cpuIndexFor (id: int) : int =
                 if n >= rtMaxCpus then
                     rtUnlock a
                     failwith "rt: CPU table full"
+                kWr8 a ((512 + n) * 1<bytes>) id
                 kWr8 a ((256 + id) * 1<bytes>) (n + 1)
                 kWr64 a 8<bytes> (int64 (n + 1))
                 n
@@ -359,7 +361,8 @@ let rtProcCpu (pid: Pid) : int = int (Raw.rd64 (rtProcRec (int pid) + 72L))
 let rtProcMarkRunning (pid: Pid) = Raw.wr64 (rtProcRec (int pid)) rtProcRunning
 
 // OS proc block: IPC occupies 0..63, the wait cell starts at 64, and
-// scheduler accounting starts at 128. Spawn clears all of it on slot reuse.
+// scheduler accounting occupies 128..191, and IPC budgets start at 192.
+// Spawn clears all of it on slot reuse.
 let private waitCellOf (block: KPtr) = kAdd block 64<bytes>
 let rtWaitCell (pid: Pid) = waitCellOf (procBlockOf pid)
 let rtWaitDeadline (cell: KPtr) = kRdDeadline cell 8<bytes>
@@ -409,12 +412,36 @@ let private rtSetResident cpu pid live =
     let old = kRd64 map off
     kWr64 map off (if live then old ||| mask else old &&& ~~~mask)
 
+// Opt in with bounded idle before starting the APs. Vector F0 is reserved
+// for this wake; the ISR only counts and acknowledges, never dispatches.
+let private rtWakeVector = 0xF0<vector>
+let internal rtEnableIdleWake () =
+    let area = rtAreaGet ()
+    isrWakeStub rtWakeVector (kAdd area 64<bytes>)
+    kWr8 area 24<bytes> 1
+
+// The waiter word is authoritative. A busy ICR or a race with the transition
+// to idle costs at most the scheduler's bounded LAPIC recheck. Don't interrupt
+// a CPU executing a process, or spin with a ring lock held for ICR delivery.
+let private rtWakeIdleCpu (area: KPtr) (cpu: int) =
+    if Raw.rd64 (rtCurPidAddr cpu) = 0L then
+        let id = kRd8 area ((512 + cpu) * 1<bytes>)
+        if id <> rtLapicId () then
+            let enabled = irqSaveDisable ()
+            if regRd32 lapicMmio 0x300<regoff> &&& 0x1000 = 0 then
+                regWr32 lapicMmio 0x310<regoff> (id <<< 24)
+                regWr32 lapicMmio 0x300<regoff> (0x4000 ||| int rtWakeVector)
+            irqRestore enabled
+
 // The ISR still uses 3 -> 1. Ring wakes publish the timestamp and the
 // signal in one aligned store so the scheduler never pairs a new wake with
 // a previous timestamp. Reserve words 0..3 for the original wait protocol.
 let internal rtSignalWaiter (pid: int) =
     let cell = rtWaitCell (pid * 1<pid>)
-    if kRd64 cell 0<bytes> = 3L then kWr64 cell 0<bytes> (int64 (cycles ()) ||| 4L)
+    if kRd64 cell 0<bytes> = 3L then
+        kWr64 cell 0<bytes> (int64 (cycles ()) ||| 4L)
+        let area = rtAreaGet ()
+        if kRd8 area 24<bytes> <> 0 then rtWakeIdleCpu area (rtProcCpu (pid * 1<pid>))
 
 let private rtReadyAge block wait since at =
     if wait = 0L || wait = 2L then max 0L<tsc> (at - since)
@@ -463,17 +490,23 @@ let rtStackPrepare (save: int64) (floor: int64) (bytes: int64) (ctx: int64) (clo
     Raw.wr64 (save + 8L) 0L
     Raw.wr64 (save + 16L) (ctx + rtCtxBytes + closureRef)
 
-/// Called under the process table lock. Retirement excludes a CPU that is
-/// still leaving the process's stack or running its cleaners.
+// Only after switching off the process stack and restoring its guard.
+let private rtFreeWindow pool r =
+    rtFreePages pool (Raw.rd64 (r + 40L) - pageSizeL) (int (Raw.rd64 (r + 48L)) * 1<pages>)
+    rtFreePages pool (Raw.rd64 (r + 56L)) (int (Raw.rd64 (r + 64L)) * 1<pages>)
+    kZero (kptrOf r) (int rtProcRecBytes * 1<bytes>)
+
+let private rtRestoreGuard r =
+    pageStackUnguard (paddrOfKva (kptrOf (Raw.rd64 (r + 40L) - pageSizeL)))
+
+// Direct dispatchers may defer reclamation to an explicit reaper. Called
+// under the table lock; scheduled exits never leave a dead window behind.
 let private rtProcReap pool (pid: int) =
     let r = rtProcRec pid
     if Raw.rd64 r <> rtProcDead then false
     else
-        let stack = Raw.rd64 (r + 40L) - pageSizeL
-        pageStackUnguard (paddrOfKva (kptrOf stack))
-        rtFreePages pool stack (int (Raw.rd64 (r + 48L)) * 1<pages>)
-        rtFreePages pool (Raw.rd64 (r + 56L)) (int (Raw.rd64 (r + 64L)) * 1<pages>)
-        kZero (kptrOf r) (int rtProcRecBytes * 1<bytes>)
+        rtRestoreGuard r
+        rtFreeWindow pool r
         true
 
 let private rtReapDeadFrom area pool =
@@ -804,14 +837,22 @@ let rtDispatch (cpu: int) (pid: Pid) (wait: int64) : bool =
     c.Seq <- seq + 4L
     state = rtProcExiting
 
-/// Publish DEAD only after the idle context has retired all process-owned resources.
-let rtRetire (pid: Pid) =
+// The scheduler owns the EXITING slot. Restore the stack guard before
+// taking the process table lock: a TLB shootdown can wait for every CPU.
+// Publish retirement only after returning both extents, not on the next
+// spawn (which might never happen after a desktop subtree is closed).
+let internal rtFinishExit (pid: Pid) reclaim =
     ipcClearProc (int pid)
     let a = kptrOf (rtProcAreaGet ())
+    let r = rtProcRec (int pid)
+    if reclaim then rtRestoreGuard r
     rtLock a
     rtSetResident (rtProcCpu pid) (int pid) false
-    rtReleaseAdmission a (rtProcRec (int pid)) rtProcDead
+    rtReleaseAdmission a r rtProcDead
+    if reclaim then rtFreeWindow (rtPagePool a) r
     rtUnlock a
+
+let rtRetire (pid: Pid) = rtFinishExit pid false
 
 let switchFromIdle (cpu: int) (pid: Pid) : unit =
     if rtDispatch cpu pid 0L then rtRetire pid
@@ -932,7 +973,11 @@ let rtProcWindowPages (id: ProcIdentity) =
         let r = rtProcRec p
         rtLock area
         let pages =
-            if Raw.rd64 r = rtProcReserved || ipcSerialOfPid p <> serial then 0
+            let state = Raw.rd64 r
+            // Losing IPC authority does not free a heap. Include an exiting
+            // or deferred-reap window until its pages have actually returned.
+            if state = rtProcFree || state = rtProcReserved ||
+               (overlay<IpcProc> (ipcProcOf p)).Serial <> int64 serial then 0
             else int (Raw.rd64 (r + 48L) + Raw.rd64 (r + 64L))
         rtUnlock area
         pages

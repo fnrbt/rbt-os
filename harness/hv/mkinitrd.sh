@@ -81,7 +81,18 @@ run_guest() {
   fi
   if [ -x /hv-msix ]; then /hv-msix || fail msix; fi
   if [ -x /hvtest-disk.sh ]; then /hvtest-disk.sh "$B" || fail persistent-disk; fi
-  if [ -x /edu ]; then /edu || fail edu; fi
+  if [ -x /edu ]; then
+    if [ "$B" = 1 ] && [ -x /wake ]; then
+      # BME is already on. Check that the first DMA, intentional fault and
+      # subsequent recovery all still work after the machine has gone idle.
+      echo 'HV-COST id=0 idle-start'
+      sleep 3
+      echo 'HV-COST id=0 idle-end'
+      wake=$(/wake) || fail 'timer wake'
+      echo "HV-WAKE id=0 $wake"
+    fi
+    /edu || fail edu
+  fi
 }
 replay_dmesg() {
   echo HV-DMESG-BEGIN
@@ -160,7 +171,7 @@ if modules := os.environ.get("HV_MODULE_DIR"):
 for var, name in [("HV_TEST_SCRIPT", "hvtest.sh"), ("HV_DISK_TEST_SCRIPT", "hvtest-disk.sh"),
                   ("HV_EDU_PROBE", "edu"), ("HV_EGRESS_PEER", "hv-egress-peer"),
                   ("HV_PCI_PROBE", "pci-probe"), ("HV_MSI_PROBE", "hv-msix"),
-                  ("HV_RESET_PROBE", "pci-reset"),
+                  ("HV_RESET_PROBE", "pci-reset"), ("HV_WAKE_PROBE", "wake"),
                   ("HV_AGENT13_BIN", "agent13"), ("HV_AGENT13_APP", "agent13-app"),
                   ("HV_LIFECYCLE_SCRIPT", "hv-lifecycle.sh")]:
     if extra := os.environ.get(var):

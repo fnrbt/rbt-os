@@ -231,15 +231,21 @@ let private stubIoapicMask : byte[] =
        0x48uy; 0xC7uy; 0x02uy; 0uy; 0uy; 0uy; 0uy               // mov qword [rdx],0 (release)
        0x5Euy; 0x5Auy; 0x59uy; 0x58uy |]
 
-let isrWakeIoapicStub (vector: int<vector>) (counter: KPtr) (controller: MmioBase) (lock: SpinLock) (reg: int<regoff>) (maskedValue: int) =
-    let prefix = stubIoapicMask.Length * 1<bytes>
+// The prefix captures device state or masks the source, restoring all
+// registers before the common count, signal, EOI and interrupt return.
+let isrWakePrefixed (code: byte[]) (counter: KPtr) =
+    let prefix = code.Length * 1<bytes>
     let c = stubReserve (prefix + stubWakeTemplate.Length * 1<bytes>)
-    stubCopy c 0<bytes> stubIoapicMask
+    stubCopy c 0<bytes> code
     stubCopy c prefix stubWakeTemplate
-    stubPatch64 c 6<bytes> (int64 lock)
-    stubPatch64 c 33<bytes> (int64 controller)
     stubPatch64 c (prefix + 24<bytes>) (int64 counter)
     stubPatch64 c (prefix + 66<bytes>) stubEoi
+    c
+
+let isrWakeIoapicStub (vector: int<vector>) (counter: KPtr) (controller: MmioBase) (lock: SpinLock) (reg: int<regoff>) (maskedValue: int) =
+    let c = isrWakePrefixed stubIoapicMask counter
+    stubPatch64 c 6<bytes> (int64 lock)
+    stubPatch64 c 33<bytes> (int64 controller)
     Raw.wr32 (int64 c + 45L) (int reg)
     Raw.wr32 (int64 c + 52L) maskedValue
     idtSetEntry vector c

@@ -131,7 +131,7 @@ let procTimerRemove (cpu: int) (pid: int) =
 
 // Only the assigned CPU dispatches the process. Sleep is published before
 // arming events; checking again afterwards closes the lost-wakeup window.
-let private procDispatchResident (cpu: int) (pid: Pid) =
+let private procDispatchResident (cpu: int) (pid: Pid) reclaim =
     let cell = rtWaitCell pid
     let wait = kRd64 cell 0<bytes>
     if wait = 3L && not (deadlinePassed (rtWaitDeadline cell)) then false
@@ -141,21 +141,21 @@ let private procDispatchResident (cpu: int) (pid: Pid) =
             let enforced = ipcCapStrictOf (int pid) <> 0
             endpointRetire (int pid) serial
             bufCapSweep serial enforced
-            rtRetire pid
+            rtFinishExit pid reclaim
         true
 
 let procDispatch (cpu: int) (pid: Pid) =
     let p = int pid
     cpu >= 0 && cpu < rtMaxCpus && p > 0 && p < maxProcs &&
     bitmapNextSet (rtResidents cpu) p (p + 1) = p && rtProcRunnable pid &&
-    procDispatchResident cpu pid
+    procDispatchResident cpu pid false
 
 let private procDispatchRange cpu residents start stop skip =
     let mutable i = start
     let mutable ran = 0
     while i < stop && ran = 0 do
         let p = bitmapNextSet residents i stop
-        if p < stop && p <> skip && procDispatchResident cpu (p * 1<pid>) then ran <- p
+        if p < stop && p <> skip && procDispatchResident cpu (p * 1<pid>) true then ran <- p
         i <- p + 1
     ran
 
@@ -207,7 +207,7 @@ let procScheduleWith (cpu: int) (atBoundary: unit -> unit) =
     while true do
         atBoundary ()
         let first = kRd32 head 0<bytes>
-        let urgent = first <> 0 && deadlinePassed (procDeadline first) && procDispatchResident cpu (first * 1<pid>)
+        let urgent = first <> 0 && deadlinePassed (procDeadline first) && procDispatchResident cpu (first * 1<pid>) true
         let skip = if urgent then first else 0
         let next = procDispatchRange cpu residents cursor maxProcs skip
         let ran = if next <> 0 then next else procDispatchRange cpu residents 1 cursor skip
