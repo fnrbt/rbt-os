@@ -1787,12 +1787,12 @@ let hvWaitTicks (hz: int64) (dl: int64) (now: int64) : int64 =
     if dl = 0L then hz / 10L elif dl <= now then 0L elif dl - now > hz / 10L then hz / 10L else dl - now
 
 // Sleep until a message or this vCPU's LAPIC deadline (unloaded meanwhile)
-let vcSleep (vs: KPtr) (v: KPtr) (la: KPtr) =
+let private vcSleep (vs: KPtr) (v: KPtr) (la: KPtr) (command: Event) =
     hvVcpuPut v
     let t = hvWaitTicks (vmHz vs) (kRd64 la (LA_DEADLINE * 1<bytes>)) (vmClockNow vs)
     if t > 0L then
         let us = max 1L (t * 1000000L / vmHz vs)
-        let r = syncUntil (Recv (int (kRd64 v (VX_RING * 1<bytes>)))) (deadlineInUs (us * 1L<us>))
+        let r = syncUntil command (deadlineInUs (us * 1L<us>))
         if r = RING_CLOSED then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
         elif r <> NOT_READY then hvVcpuOnMsg vs v r
     hvVcpuReload v
@@ -1820,7 +1820,7 @@ let private vcAcceptThaw (vs: KPtr) (m: int) =
         if not (hvSendBound up HVM_THAWED) then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
     thaw
 
-let private vcFreeze (vs: KPtr) (v: KPtr) (down: int) =
+let private vcFreeze (vs: KPtr) (v: KPtr) (command: Event) =
     // Finish the current exit (including any synchronous I/O), publish
     // pending output and relinquish the hardware before acknowledging.
     hvUartTxFlush vs v
@@ -1829,7 +1829,6 @@ let private vcFreeze (vs: KPtr) (v: KPtr) (down: int) =
     let up = int (kRd64 vs (VM_RING * 1<bytes>))
     if not (hvSendBound up HVM_FROZEN) then kWr64 vs (VM_STOPPING * 1<bytes>) 2L
     let mutable frozen = true
-    let command = Recv down
     while frozen && kRd64 vs (VM_STOPPING * 1<bytes>) = 0L do
         let x = syncUntil command deadlineNever
         let m = hvRingUnpack x
@@ -1839,7 +1838,7 @@ let private vcFreeze (vs: KPtr) (v: KPtr) (down: int) =
     if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then hvVcpuReload v
 
 // Run until the VMM parks this vCPU (or tells it to exit)
-let private vcLoop (vs: KPtr) (v: KPtr) shared =
+let private vcLoop (vs: KPtr) (v: KPtr) shared (command: Event) =
     let i = (int (kRd64 v (VC_ID * 1<bytes>)))
     let hz = vmHz vs
     // A co-scheduled vCPU may be spinning on the guest lock held by a
@@ -1872,7 +1871,7 @@ let private vcLoop (vs: KPtr) (v: KPtr) shared =
                 remaining <- if x = RING_CLOSED then 0 else remaining - 1
         if kRd64 vs (VM_STOPPING * 1<bytes>) = 0L then
             if kRd32 v VX_FREEZE_REQ <> 0 then
-                vcFreeze vs v down
+                vcFreeze vs v command
                 prevTop <- int64 (cycles ())
                 sliceEnd <- cycles () + quantum
             else
@@ -1892,7 +1891,7 @@ let private vcLoop (vs: KPtr) (v: KPtr) shared =
                             hvVcpuReload v
                             sliceEnd <- cycles () + quantum
                     else
-                        vcSleep vs v la
+                        vcSleep vs v la command
                         sliceEnd <- cycles () + quantum
     hvUartTxFlush vs v
     hvVcpuPut v
@@ -1924,6 +1923,9 @@ let private hvVcpuProc (pm: VcpuBoot) =
     if cpuIndex () <> pm.HostCpu then kernelPanic "VMM: wrong vCPU affinity"
     let up = pm.Up
     let down = pm.Down
+    // The down ring survives HLT, freeze and guest reset. Only syncUntil's
+    // waiter registration is transient, not the receive event itself.
+    let command = Recv down
     let vs = pageAllocContiguousK VM_PAGES
     let mutable v = kptrNull
     if not (kIsNull vs) then
@@ -1949,14 +1951,14 @@ let private hvVcpuProc (pm: VcpuBoot) =
             vmResetVcpu vs v i
             hvVcpuResetExitStats v
             if i = 0 then vmEntryRegs v (st &&& 0xFF)
-            vcLoop vs v pm.Shared
+            vcLoop vs v pm.Shared command
             kWr32 v VX_FREEZE_REQ 0
             hvVcpuStats vs v
             kWr64 v (VX_RUNSTATE * 1<bytes>) (int64 2)
             if (int (kRd64 vs (VM_STOPPING * 1<bytes>))) = 1 then kWr64 vs (VM_STOPPING * 1<bytes>) (int64 0)
             hvVcpuSend vs v HVM_PARKED
         else
-            let r = syncUntil (Recv down) deadlineNever
+            let r = syncUntil command deadlineNever
             let m = hvRingUnpack r
             if m <> 0 then vcAcceptThaw vs m |> ignore
             elif r <> NOT_READY then hvVcpuOnMsg vs v r
@@ -2141,27 +2143,35 @@ let vmDrainUp (vm: KPtr) : int =
         kWr64 vm (VM_RDQ * 1<bytes>) (int64 tail)
         c + fenced + q
 
-// Sleep until any up ring has a message, or t TSC ticks. The event is built
-// per call (it lives in this proc's GC heap).
-let vmWaitUp (vm: KPtr) (t: int64) =
+// Workers are fixed within each startup, pause or run loop. Keep the event
+// tree in the owner's heap across sleeps, rebuilding only on ring closure
+// (a closed ring is permanently ready and would starve the remaining ones).
+let private vmMakeWaitUp (vm: KPtr) =
     let n = int (kRd64 vm (VM_NUP * 1<bytes>))
     let mutable source = 0
     let fromRing i = Wrap (Recv (vmUp vm i), fun x -> source <- i; x)
-    let mutable e = Never
-    let mutable k = 0
-    while k < n do
-        if kRd32 vm VM_UP_CLOSED &&& (1 <<< k) = 0 then e <- Choose (fromRing k, e)
-        k <- k + 1
-    let delayUs = (t + int64 tscPerUs - 1L) / int64 tscPerUs
-    let r = syncUntil e (deadlineInUs (delayUs * 1L<us>))
-    if r <> NOT_READY then vmOnUp vm source r
+    let mutable closed = -1
+    let mutable events = Never
+    fun (t: int64) ->
+        let mask = kRd32 vm VM_UP_CLOSED
+        if mask <> closed then
+            closed <- mask
+            events <- Never
+            let mutable k = 0
+            while k < n do
+                if mask &&& (1 <<< k) = 0 then events <- Choose (fromRing k, events)
+                k <- k + 1
+        let delayUs = (t + int64 tscPerUs - 1L) / int64 tscPerUs
+        let r = syncUntil events (deadlineInUs (delayUs * 1L<us>))
+        if r <> NOT_READY then vmOnUp vm source r
 
 let private vmWaitVcpus (vm: KPtr) (all: int64) =
     let hz = vmHz vm
+    let waitUp = vmMakeWaitUp vm
     let deadline = deadlineInMs 5000L<ms>
     while kRd64 vm (VM_PARKED * 1<bytes>) <> all && kRd64 vm (VM_STATE * 1<bytes>) = 0L &&
           not (deadlinePassed deadline) do
-        if vmDrainUp vm = 0 then vmWaitUp vm (hz / 100L)
+        if vmDrainUp vm = 0 then waitUp (hz / 100L)
     kRd64 vm (VM_PARKED * 1<bytes>) = all && kRd64 vm (VM_STATE * 1<bytes>) = 0L
 
 let private vpMessageOffset i = VP_THAW_MSG + i * 4<bytes>
@@ -2173,6 +2183,7 @@ let private vmPauseBarrier (vm: KPtr) (targets: int) (thaw: bool) (deadline: Dea
     let n = int (kRd64 vm (VM_NVCPU * 1<bytes>))
     let workers = int (kRd64 vm (VM_NUP * 1<bytes>))
     let mutable unsent = targets
+    let waitUp = vmMakeWaitUp vm
     while kRd32 vm VP_ACK &&& targets <> targets && kRd64 vm (VM_STATE * 1<bytes>) = 0L &&
           not (deadlinePassed deadline) do
         let mutable i = n
@@ -2193,7 +2204,7 @@ let private vmPauseBarrier (vm: KPtr) (targets: int) (thaw: bool) (deadline: Dea
                     if i < n && thaw then kWr32 vm (vpMessageOffset i) 0
             i <- i + 1
             count <- count + 1
-        if vmDrainUp vm = 0 && kRd32 vm VP_ACK &&& targets <> targets then vmWaitUp vm (vmHz vm / 1000L)
+        if vmDrainUp vm = 0 && kRd32 vm VP_ACK &&& targets <> targets then waitUp (vmHz vm / 1000L)
     kRd32 vm VP_ACK &&& targets = targets && kRd64 vm (VM_STATE * 1<bytes>) = 0L
 
 let private vmPauseFailed (vm: KPtr) (why: string) =
@@ -2289,6 +2300,7 @@ let private vmRunCore (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay optio
         kWr64 vm (VM_PARKED * 1<bytes>) 0L
         kWr32 vm VP_PHASE vpRunning
         vmDownAll vm (HVM_START ||| mode)
+        let waitUp = vmMakeWaitUp vm
         let mutable stopping = false
         let mutable parkDeadline = deadlineNever
         let mutable parkPending = int all
@@ -2338,7 +2350,7 @@ let private vmRunCore (vm: KPtr) (boot: HvBootInput) (display: HvFbDisplay optio
                     if stopping || retryVirtio || retryMsi || (running && vIoapicPending vm <> 0) then hz / 1000L
                     else waitCap
                 let t = if dl = 0L then cap else min cap (hvWaitTicks hz dl (vmClockNow vm))
-                if served = 0 && t > 0L then vmWaitUp vm t else yield_ ()
+                if served = 0 && t > 0L then waitUp t else yield_ ()
     else
         kWr64 vm (VM_STATE * 1<bytes>) 3L
     kWr32 vm VP_PHASE vpIdle

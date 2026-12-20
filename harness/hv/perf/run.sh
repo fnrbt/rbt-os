@@ -26,7 +26,9 @@ if grep -aq 'PERF FAIL' "$W/oracle.log" || ! grep -aq 'PERF DONE' "$W/oracle.log
     echo 'oracle failed' >&2; exit 1
 fi
 mkdir -p "$W/esp/EFI/BOOT"
-cp "$B_PIN_EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
+# The build cache is read-only, but QEMU's writable FAT backend must be
+# able to update the staged file when OVMF mounts the ESP.
+install -m 0644 "$B_PIN_EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
 sock="$(sock_dir "$W")/perf-qmp.sock"
 : >"$W/nested.log"
 timeout 180 "$qemu" "${common[@]}" -machine q35 -m 2048 -smp 3 \
@@ -54,7 +56,7 @@ from pathlib import Path
 
 patterns = [
     r'PERF idle requested_ns=1000000000 elapsed_ns=([0-9]+) process_cpu_ns=([0-9]+)',
-    r'PERF pipe roundtrips=1000 elapsed_ns=([0-9]+)',
+    r'PERF pipe cpus=0,1 roundtrips=1000 elapsed_ns=(\d+) p50_ns=(\d+) p99_ns=(\d+) max_ns=(\d+)',
     r'PERF block_write bytes=524288 operations=128 fsync=1 elapsed_ns=([0-9]+)',
     r'PERF block_read_verify bytes=524288 operations=128 elapsed_ns=([0-9]+)',
     r'PERF DONE',
@@ -70,7 +72,20 @@ for name, path in zip(('oracle', 'nested'), sys.argv[1:]):
         match = re.fullmatch(pattern, line)
         if not match or any(int(value) <= 0 for value in match.groups()):
             sys.exit(f'{name}: invalid measurement: {line}')
+        if line.startswith('PERF pipe '):
+            elapsed, median, p99, maximum = map(int, match.groups())
+            if not median <= p99 <= maximum <= elapsed:
+                sys.exit(f'{name}: inconsistent latencies: {line}')
     print(f'=== {name} ===')
     print('\n'.join(lines))
+    if name == 'nested':
+        if not re.search(r'^\[HV\] VM stopped state=1 ', log, re.M):
+            sys.exit('nested: guest did not power off cleanly')
+        # HX_HLT is reason 1. A workload with both vCPUs polling would not
+        # exercise the sleep/wakeup path even with the affinity constraints.
+        halts = re.findall(r'^\[HV\] exit reasons vm=0 vcpu=(\d+) 1=0x([0-9a-fA-F]+)\b', log, re.M)
+        if [cpu for cpu, _ in halts] != ['0', '1'] or not all(int(n, 16) for _, n in halts):
+            sys.exit('nested: missing HLT exits on one or both vCPUs')
+        print('HLT exits: ' + ', '.join(f'cpu{cpu}={int(n, 16)}' for cpu, n in halts))
 PY
 rm -rf "$W/esp" "$W/oracle-disk.img" "$W/initrd.gz" "$W/guest"
