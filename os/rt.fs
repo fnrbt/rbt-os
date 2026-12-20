@@ -539,23 +539,32 @@ let private rtHeapWindow (hs: HeapSize) =
         let literals = Raw.ctxRead64 rtHostPermEnd - Raw.ctxRead64 rtHostPermStart
         heapSizeWith ((bytes + literals) * 1L<bytes>) hs.Cleaners hs.Roots
 
-let private rtHeapNew area pool (hs: HeapSize) count : struct (int64 * int64) =
-    let win = int64 (rtPagesTry area pool count)
-    if win = 0L then struct (0L, 0L)
+// Reserve the larger extent first: the smaller one could otherwise take
+// the only hole that fits both sizes. Don't copy literals until both fit.
+let private rtWindowNew area pool (hs: HeapSize) hpages spages =
+    let stackFirst = spages > hpages
+    let first = int64 (rtPagesTry area pool (max hpages spages))
+    let second = if first = 0L then 0L else int64 (rtPagesTry area pool (min hpages spages))
+    if second = 0L then
+        if first <> 0L then rtFreePages pool first (max hpages spages)
+        struct (0L, 0L, 0L)
     else
+        let win = if stackFirst then second else first
+        let stack = if stackFirst then first else second
         let permSrc = Raw.ctxRead64 rtHostPermStart
         let permBytes = Raw.ctxRead64 rtHostPermEnd - permSrc
         let ctx = Raw.heapWindowInit win (int64 hs.WindowBytes) permSrc permBytes (int64 hs.Cleaners) (int64 hs.Roots)
         if ctx = 0L then
-            rtFreePages pool win count
-            struct (0L, 0L)
+            rtFreePages pool stack spages
+            rtFreePages pool win hpages
+            struct (0L, 0L, 0L)
         else
-            let meta = win + (int64 count - 1L) * pageSizeL
+            let meta = win + (int64 hpages - 1L) * pageSizeL
             kZero (kptrOf meta) (pageSize * 1<bytes>)
             Raw.wr64 (meta + 120L) (rtGcPressureEpoch ())
             Raw.wr64 (ctx + int64 rtHostEmbedder) meta
             Raw.wr64 (ctx + int64 rtHostBootInfo) (Raw.ctxRead64 rtHostBootInfo)
-            struct (ctx, win)
+            struct (ctx, win, stack)
 
 let private rtGuardTry area pool stack =
     let guard = paddrOfKva (kptrOf stack)
@@ -669,8 +678,7 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
     if pid = 0 then 0L<procidentity>
     else
         let r = rtProcRec pid
-        let struct (ctx, win) = rtHeapNew a pool hs hpages
-        let stack = if ctx = 0L then 0L else int64 (rtPagesTry a pool spages)
+        let struct (ctx, win, stack) = rtWindowNew a pool hs hpages spages
         let identity = procIdentityOf (pid * 1<pid>) serial
         let cref =
             if stack = 0L then 0L
@@ -685,7 +693,7 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
                 abort identity
                 ipcClearProc pid
                 rtFreePages pool stack spages
-            if win <> 0L then rtFreePages pool win hpages
+                rtFreePages pool win hpages
             rtLock a
             rtReleaseAdmission a r rtProcFree
             rtUnlock a
@@ -991,11 +999,16 @@ let startCpu (cpu: int) (hs: HeapSize) ([<HeapEntry>] entry: ProcEntry) : unit =
     let area = kptrOf (rtProcAreaGet ())
     let pool = rtPagePool area
     let hs = rtHeapWindow hs
-    let struct (ctx, _) = rtHeapNew area pool hs (rtPagesWithExtra hs.WindowBytes)
+    let hpages = rtPagesWithExtra hs.WindowBytes
+    let spages = rtPagesWithExtra rtDefaultStackBytes
+    let struct (ctx, win, guarded) = rtWindowNew area pool hs hpages spages
     let cref = if ctx = 0L then 0L else Raw.copyGraph (fun () -> entry (); while true do Raw.hlt ()) ctx slots
     let sbytes = int64 rtDefaultStackBytes
-    let guarded = if cref = 0L then 0L else int64 (rtPagesTry area pool (rtPagesWithExtra rtDefaultStackBytes))
-    if guarded = 0L || not (rtGuardTry area pool guarded) then failwith "startCpu: no room for the CPU's heap or stack"
+    if cref = 0L || not (rtGuardTry area pool guarded) then
+        if guarded <> 0L then
+            rtFreePages pool guarded spages
+            rtFreePages pool win hpages
+        failwith "startCpu: no room for the CPU's heap or stack"
     let stack = guarded + 4096L
     let blk = int64 (perCpuBlock cpu)
     Raw.wr64 blk ctx

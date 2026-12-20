@@ -35,14 +35,28 @@ let logPersistPages = 9
 type PagePool = private PagePool of KPtr
 
 let private poolMapBytes slots = ((slots + 63) / 64) * 8<bytes>
-let private poolFreeMap state = kAdd state 40<bytes>
+let private poolHeaderBytes = 56<bytes>
+let private poolFreeMap state = kAdd state poolHeaderBytes
 let private poolSlots state = kRd32 state 16<bytes>
 let private poolAllocMap state = kAdd (poolFreeMap state) (poolMapBytes (poolSlots state))
 let private poolGuestMap state = kAdd (poolAllocMap state) (poolMapBytes (poolSlots state))
 let private poolFree state = kRd32 state 20<bytes>
 let private poolSetFree state n = kWr32 state 20<bytes> n
-let private poolHint state = kRd32 state 24<bytes>
-let private poolSetHint state i = kWr32 state 24<bytes> i
+// All free frames are in [floor, ceiling). A return reopens both searches.
+let private poolFloor state = kRd32 state 24<bytes>
+let private poolSetFloor state i = kWr32 state 24<bytes> i
+let private poolCeiling state = kRd32 state 40<bytes>
+let private poolSetCeiling state i = kWr32 state 40<bytes> i
+// A bulk allocation can leave a short or unaligned tail above it. Reuse
+// its search result for subsequent requests with the same alignment and
+// at least that size (notably consecutive low guest RAM chunks).
+let private poolBulkLimit state count align =
+    if kRd32 state 44<bytes> = align && kRd32 state 48<bytes> <= count then kRd32 state 52<bytes>
+    else poolCeiling state
+let private poolSetBulkLimit state count align index =
+    kWr32 state 44<bytes> align
+    kWr32 state 48<bytes> count
+    kWr32 state 52<bytes> index
 // A failed unaligned search bounds the largest free run until the next
 // return. Repeated oversized requests must not rescan fragmented RAM.
 let private poolMiss state = kRd32 state 28<bytes>
@@ -99,6 +113,27 @@ let private bitmapFind map start finish value =
             if b &&& 1L = 0L then i <- i + 1
             found <- true
     min i finish
+
+// Last matching bit in [start, finish), or start - 1.
+let private bitmapLast map start finish value =
+    let mutable i = finish - 1
+    let mutable found = false
+    while i >= start && not found do
+        let word = kRd64 map (bitmapWord i)
+        let bits = (if value then word else ~~~word) &&& lowBits ((i &&& 63) + 1)
+        if bits = 0L then
+            i <- (i &&& ~~~63) - 1
+        else
+            i <- i &&& ~~~63
+            let mutable b = bits
+            if b &&& ~~~0xFFFFFFFFL <> 0L then i <- i + 32; b <- b >>> 32
+            if b &&& 0xFFFF0000L <> 0L then i <- i + 16; b <- b >>> 16
+            if b &&& 0xFF00L <> 0L then i <- i + 8; b <- b >>> 8
+            if b &&& 0xF0L <> 0L then i <- i + 4; b <- b >>> 4
+            if b &&& 0xCL <> 0L then i <- i + 2; b <- b >>> 2
+            if b &&& 2L <> 0L then i <- i + 1
+            found <- true
+    max i (start - 1)
 
 // Also used for the scheduler's per-CPU residency bitmap.
 let internal bitmapNextSet map start finish = bitmapFind map start finish true
@@ -174,7 +209,7 @@ let private pageInitLow () =
     let rsp = int64 (cpuReadRsp ())
     // Two maps distinguish free pages, live allocations and unavailable frames.
     // One additional bit per 2 MiB records low guest chunks separately.
-    let bytes = int (40<bytes> + 2 * poolMapBytes maxPages + poolMapBytes 2048)
+    let bytes = int (poolHeaderBytes + 2 * poolMapBytes maxPages + poolMapBytes 2048)
     let need = pageAlignUp (int64 bytes)
     let physical = pageMetadataPick descriptors rsp need
     if physical = 0L then kernelPanic "[PAGE] no conventional RAM for allocator metadata"
@@ -196,6 +231,7 @@ let private pageInitLow () =
                 count <- count + stop - i
                 i <- bitmapFind map stop finish false
     poolSetFree state count
+    poolSetCeiling state maxPages
     pageReserveLocked state (pageIdxClamp (rsp - pageStackReserveBytes)) (pageIdxClamp (pageAlignUp (rsp + pageStackReserveBytes))) |> ignore
     pageReserveLocked state (pageIdxClamp physical) (pageIdxClamp (physical + need)) |> ignore
     pageReserveLocked state (pageIdxClamp logPersistPhys) (pageIdxClamp (logPersistPhys + int64 logPersistPages * pageSizeL)) |> ignore
@@ -208,32 +244,45 @@ let pageLockDrop () = poolUnlock (poolHeader kernelPool)
 let pagePoolFreeCount (PagePool state) = poolFree state
 let pageFreeCount () = pagePoolFreeCount kernelPool
 
-let private poolAlignedIndex physicalBase align i =
-    ((i + physicalBase + align - 1) / align) * align - physicalBase
-
+// Pack stacks, small buffers and long-lived page tables from the low end.
+// Allocate large windows (at least one 2 MiB span) from the high end, so a
+// small survivor between two windows cannot split their combined free run.
+// Both searches cover the entire pool: there is no fixed partition.
 let private pagePoolFindRun state count align =
-    let slotCount = poolSlots state
     let map = poolFreeMap state
     let phys = int (poolBase state / pageSizeL)
-    let hint = poolHint state
+    let low = poolFloor state
+    let high = poolCeiling state
     let mutable found = -1
-    let mutable pass = 0
-    while pass < 2 && found < 0 do
-        let stop = min (slotCount - count + 1) (if pass = 0 then slotCount else hint)
-        let mutable i = if pass = 0 then hint else 0
-        while i < stop && found < 0 do
-            let first = bitmapFind map i stop true
-            i <- if align = 1 then first else poolAlignedIndex phys align first
-            // The hint limits candidate starts, not the end of their runs.
-            if i < stop then
-                let start = if i = first then i + 1 else i
-                let busy = bitmapFind map start (i + count) false
-                if busy = i + count then found <- i
-                else i <- busy + 1
-        pass <- pass + 1
+    if count < 512 then
+        let first = bitmapFind map low high true
+        let mutable i = first
+        while i <= high - count && found < 0 do
+            let start = if align = 1 then i else ((i + phys + align - 1) / align) * align - phys
+            if start > high - count then i <- high
+            else
+                let busy = bitmapFind map (if start = i then i + 1 else start) (start + count) false
+                if busy = start + count then found <- start
+                else i <- bitmapFind map (busy + 1) high true
+        poolSetFloor state (if found = first then first + count else first)
+    else
+        let limit = poolBulkLimit state count align
+        let last = bitmapLast map low limit true
+        let mutable i = last
+        while i >= low + count - 1 && found < 0 do
+            let candidate = i + 1 - count
+            let start = if align = 1 then candidate else ((candidate + phys) / align) * align - phys
+            if start < low then i <- low - 1
+            else
+                let busy = bitmapLast map start (if start = candidate then i else start + count) false
+                if busy < start then found <- start
+                else i <- bitmapLast map low busy true
+        if limit = high then
+            poolSetCeiling state (if found >= 0 && found + count = last + 1 then found else last + 1)
+        if found >= 0 then poolSetBulkLimit state count align found
     found
 
-type private PageUse = KernelPages | GuestChunk | GuardTable
+type private PageUse = KernelPages | GuestChunk
 
 let private pagePoolTake (PagePool state) count align useFor =
     if count <= 0 || align <= 0 || align > maxPages then paddrOf 0L
@@ -242,11 +291,6 @@ let private pagePoolTake (PagePool state) count align useFor =
         let miss = poolMiss state
         let i =
             if count > poolFree state || (miss <> 0 && count >= miss) then -1
-            // Split tables outlive the stacks that required them. If they
-            // follow the next-fit cursor, process churn can permanently pin
-            // one page in every 2 MiB of RAM. Pack these single pages into
-            // the lowest available holes without moving the normal cursor.
-            elif useFor = GuardTable then bitmapFind (poolFreeMap state) 0 (poolSlots state) true
             else
                 let run = pagePoolFindRun state count align
                 if run < 0 && align = 1 then poolSetMiss state count
@@ -262,7 +306,6 @@ let private pagePoolTake (PagePool state) count align useFor =
                     bitmapWriteRange (poolGuestMap state) chunk (chunk + 1) true
                 else bitmapWriteRange (poolAllocMap state) i finish true
                 poolSetFree state (poolFree state - count)
-                if useFor <> GuardTable then poolSetHint state (if finish = poolSlots state then 0 else finish)
                 paddrOf phys
         poolUnlock state
         result
@@ -278,6 +321,10 @@ let private poolIndex state (p: PAddr) =
 
 let private poolReturn state start count =
     bitmapWriteRange (poolFreeMap state) start (start + count) true
+    if start < poolFloor state then poolSetFloor state start
+    if start + count > poolCeiling state then poolSetCeiling state (start + count)
+    // A return strictly below the last bulk run cannot bridge its first page.
+    if start + count > kRd32 state 52<bytes> then kWr32 state 44<bytes> 0
     poolSetMiss state 0
     poolSetFree state (poolFree state + count)
 
@@ -809,7 +856,7 @@ let pageGuardCpuOnline () =
     kWr32 state 24<bytes> (kRd32 state 24<bytes> + 1)
     pageGuardUnlock state
 
-let private pageGuardTable pool = kvaOfPaddr (pagePoolTake pool 1 1 GuardTable)
+let private pageGuardTable pool = pagePoolAllocK pool 1<pages> 1<pages>
 
 // Split only an existing identity mapping. The guard retains the exact original
 // leaf entry with P=0, so reclaim restores all original permissions and PAT bits.

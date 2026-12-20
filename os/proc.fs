@@ -285,7 +285,7 @@ let syncUntil (evt: Event) (deadline: Deadline) : int =
 let sync (evt: Event) (ticks: int) =
     let d =
         if ticks <= 0 then deadlineNever
-        else deadlineInUs ((int64 ticks + int64 tscPerUs - 1L) / int64 tscPerUs * 1L<us>)
+        else deadlineAfterTicks (cycles ()) ticks
     syncUntil evt d
 
 let delayUs (us: int) =

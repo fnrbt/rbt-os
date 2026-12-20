@@ -17,6 +17,18 @@ let check () =
     testInt "NEVER" (if deadlineIsNever never && not (deadlinePassed never) &&
                          remainingUs never = 9223372036854775807L<us> then 1 else 0)
     timeSetTscPerUs 1000L
+    // Start one cycle before a µs boundary. A one-cycle wait lands exactly
+    // on it, while a whole µs must wait until the following boundary.
+    let at = (lyrTimeTsc0 + 999L) * 1L<tsc>
+    let exact = deadlineAfterTicks at 1
+    let fractional = deadlineAfterTicks at 1000
+    let longest = deadlineAfterTicks at 2147483647
+    testInt "TICKS" (if deadlineOverdueCycles exact at < 0L<tsc> &&
+                        deadlineOverdueCycles exact (at + 1L<tsc>) = 0L<tsc> &&
+                        deadlineOverdueCycles fractional (at + 1000L<tsc>) < 0L<tsc> &&
+                        deadlineOverdueCycles fractional (at + 1001L<tsc>) = 0L<tsc> &&
+                        deadlineOverdueCycles longest (at + 2147483646L<tsc>) < 0L<tsc> &&
+                        deadlineOverdueCycles longest (at + 2147484646L<tsc>) >= 0L<tsc> then 1 else 0)
     let t0 = nowUs ()
     spinUs 2000L<us>
     let t1 = nowUs ()

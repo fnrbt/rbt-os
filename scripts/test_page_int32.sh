@@ -125,12 +125,25 @@ check "left run reused" (alloc 65 = extent)
 check "separator release" (release (at 65) 1)
 check "left run released again" (release extent 65)
 check "invalid request changed accounting" (alloc 0 = kptrNull && alloc -1 = kptrNull && pageAllocAlignedP 1 0 = paddrOf 0L && pagePoolFreeCount pool = 130)
-check "physically contiguous run across next-fit hint" (alloc 130 = extent)
+check "merged physically contiguous run" (alloc 130 = extent)
 check "release one" (release extent 1)
 check "mixed live/free range rejected atomically" (not (release extent 2) && pagePoolFreeCount pool = 1)
 check "word-boundary neighbours still live" (release (at 1) 1981)
 check "duplicate release did not admit new pages" (not (release (at 1) 1981))
 check "separate release" (release separate 256 && pagePoolFreeCount pool = initial)
+
+// The last free bit need not be the end of an aligned run. The highest
+// aligned candidate straddles a live page; a lower candidate fits exactly.
+let whole = alloc 1982
+let lower = 0x3600000L
+let lowerIdx = int ((lower - int64 whole) / pageSizeL)
+let upper = kAdd whole ((lowerIdx + 513) * 4096<bytes>)
+check "release aligned lower hole" (release (kptrOf lower) 512)
+check "release unaligned upper hole" (release upper 512)
+let aligned = pageAllocAlignedP 512 512
+check "aligned search skipped a live separator" (int64 aligned = lower)
+check "unaligned run still available" (alloc 512 = upper)
+check "both runs and separator still owned" (release whole 1982 && pagePoolFreeCount pool = initial)
 
 let guest = [| for _ in 1 .. 4 -> pageAllocGuestRamP () |]
 check "only mapped high chunks, excluding the hole and duplicate descriptor"
@@ -143,6 +156,13 @@ pageFreeGuestRamP (paddrOf (int64 low + 4096L))
 pageFreeGuestRamP (paddrOf 0x100400000L)
 pageFreeGuestRamP (paddrOf 0x8000000000L)
 check "foreign or unaligned release changed a pool" (pagePoolFreeCount pool = initial - 512 && pageGuestHighFree () = 0)
+let low2 = pageAllocGuestRamP ()
+let low3 = pageAllocGuestRamP ()
+check "three aligned low chunks, no fourth" (int64 low2 > 0L && int64 low3 > 0L && pageAllocGuestRamP () = paddrOf 0L)
+pageFreeGuestRamP low
+check "released older chunk usable after descending search" (pageAllocGuestRamP () = low)
+pageFreeGuestRamP low2
+pageFreeGuestRamP low3
 pageFreeGuestRamP low
 pageFreeGuestRamP low
 check "duplicate low guest release" (pagePoolFreeCount pool = initial)

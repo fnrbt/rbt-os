@@ -66,6 +66,17 @@ let lyrDeadlineAt (now: int64<us>) (delay: int64<us>) : Deadline =
 
 let deadlineAtUs (t: int64<us>) : Deadline = lyrDeadlineAt t 0L<us>
 
+// sync takes a positive TSC interval but the timer queue stores whole µs.
+// Round the end stamp up, not the interval alone: nowUs would discard
+// the part of the current microsecond already elapsed at entry.
+let internal deadlineAfterTicks (at: int64<tsc>) (ticks: int) : Deadline =
+    let rate = lyrTimeRate ()
+    let elapsed = int64 at - lyrTimeTsc0
+    let whole = elapsed / rate
+    let phase = elapsed - whole * rate
+    let delay = (phase + int64 ticks + rate - 1L) / rate
+    lyrDeadlineAt (whole * 1L<us>) (delay * 1L<us>)
+
 /// 0 or negative = already passed.
 let deadlineInUs (d: int64<us>) : Deadline = lyrDeadlineAt (nowUs ()) d
 let deadlineInMs (d: int64<ms>) : Deadline = deadlineInUs (msToUs d)

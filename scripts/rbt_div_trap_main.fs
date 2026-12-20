@@ -291,6 +291,71 @@ let private pressureBuffers (pool: PagePool) =
     if pageFreeCount () <> baseline then kernelPanic "message pressure page accounting"
     putS "[DIVTRAP] pressure: cache reclaim, cleaner retry, scatter rollback and size bounds OK\n"
 
+// Constrain the working set independently of the firmware's memory map.
+// Model the desktop's 20 MiB adapter heap and 512 KiB stack, a compositor
+// window (two 12 MiB semispaces plus metadata) and smaller, longer-lived
+// buffers. A buffer left between retired windows must not strand the arena.
+let private pressureWindows pool =
+    let before = pagePoolFreeCount pool + pageGuardTablePages
+    let guards = pageGuardTablePages
+    let arena = pageAllocContiguousK 14336
+    if arena = kptrNull then kernelPanic "window pressure setup"
+    let held = RbtLayerTest.holdPages pool
+    pageFreeContiguousK arena 14336<pages>
+    let mutable buffers = kptrNull
+    for round in 1 .. 32 do
+        let p = spawnWith "adapter" 0 (heapSize 20971520L<bytes>) 524288L<bytes> 7 pressureWorker
+        if int p = 0 then kernelPanic "adapter relaunch"
+        let buf = pageAllocContiguousK 16
+        if buf = kptrNull then kernelPanic "window buffer"
+        kWrPtr buf 0<bytes> buffers
+        kWr32 buf 8<bytes> round
+        buffers <- buf
+        let window = pageAllocContiguousK 6146
+        if window = kptrNull then kernelPanic "compositor relaunch"
+        kWr32 window 0<bytes> round
+        kWr32 window (6146 * 4096<bytes> - 4<bytes>) round
+        if not (procDispatch 0 p) then kernelPanic "adapter dispatch"
+        if kRd32 window 0<bytes> <> round || kRd32 window (6146 * 4096<bytes> - 4<bytes>) <> round then
+            kernelPanic "compositor window overlap"
+        pageFreeContiguousK window 6146<pages>
+        procReapDead ()
+        if pagePoolFreeCount pool + pageGuardTablePages - guards <> 14336 - round * 16 then
+            kernelPanic "window retirement accounting"
+    putS "[DIVTRAP] pressure: 32 window cycles, free pages "
+    putd (pagePoolFreeCount pool)
+    putS ", new guard tables "
+    putd (pageGuardTablePages - guards)
+    nl ()
+    let large = pageAllocContiguousK 12288
+    if large = kptrNull then kernelPanic "stranded contiguous window"
+    pageFreeContiguousK large 12288<pages>
+    for i = 1 to 32 do
+        if kRd32 buffers 8<bytes> <> 33 - i then kernelPanic "window buffer damaged"
+        let next = kRdPtr buffers 0<bytes>
+        pageFreeContiguousK buffers 16<pages>
+        buffers <- next
+    // Two holes, only one of which can support a 4 MiB stack. The 2 MiB
+    // heap fits either. Keep a live page separating them until after exit.
+    let split = pageAllocContiguousK 2049
+    if split = kptrNull then kernelPanic "split window setup"
+    let rest = RbtLayerTest.holdPages pool
+    let separator = kAdd split (768 * 4096<bytes>)
+    kWr32 separator 0<bytes> 123
+    pageFreeContiguousK split 768<pages>
+    pageFreeContiguousK (kAdd separator 4096<bytes>) 1280<pages>
+    let denied = spawnWith "split-denied" 0 (heapSize 4194304L<bytes>) 3670016L<bytes> 7 pressureWorker
+    if int denied <> 0 || pagePoolFreeCount pool <> 2048 then kernelPanic "second extent rollback"
+    let p = spawnWith "deep-stack" 0 (heapSize 2097152L<bytes>) 4194304L<bytes> 7 pressureWorker
+    if int p = 0 || not (procDispatch 0 p) then kernelPanic "split window admission"
+    procReapDead ()
+    if kRd32 separator 0<bytes> <> 123 then kernelPanic "split window overlap"
+    pageFreeK separator
+    RbtLayerTest.releasePages pool rest
+    RbtLayerTest.releasePages pool held
+    if pagePoolFreeCount pool + pageGuardTablePages <> before then kernelPanic "window pressure leak"
+    putS "[DIVTRAP] pressure: 48 MiB contiguous window after mixed retirement OK\n"
+
 let pressureTest pool =
     procReapDead ()
     let before = pagePoolFreeCount pool + pageGuardTablePages
@@ -330,6 +395,7 @@ let pressureTest pool =
     procReapDead ()
     if pagePoolFreeCount pool + pageGuardTablePages <> before then kernelPanic "pressure worker accounting"
     putS "[DIVTRAP] pressure: cross-heap low-memory collection OK\n"
+    pressureWindows pool
 
 let main () : int64 =
     uartInit ()

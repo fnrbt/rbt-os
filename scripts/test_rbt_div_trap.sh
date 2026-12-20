@@ -63,6 +63,8 @@ grep -aqFx '[DIVTRAP] pressure: cache reclaim, cleaner retry, scatter rollback a
     || { echo "FAIL: IPC allocator pressure"; f=1; }
 grep -aqFx '[DIVTRAP] pressure: cross-heap low-memory collection OK' "$OUT" \
     || { echo "FAIL: IPC pressure notification"; f=1; }
+grep -aqFx '[DIVTRAP] pressure: 48 MiB contiguous window after mixed retirement OK' "$OUT" \
+    || { echo "FAIL: mixed heap/window pressure"; f=1; }
 grep -aq "FAIL" "$OUT" && { echo "FAIL: the claim kernel reported a failure"; f=1; }
 grep -aqFx '[DIVTRAP] IRQ: independent counts and mask OK' "$OUT" \
     || { echo "FAIL: counted interrupts and INTx mask"; f=1; }
