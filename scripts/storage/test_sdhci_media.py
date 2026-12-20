@@ -50,10 +50,9 @@ def prepare():
         image = sectors(key, blocks)
         checks = [crc(blocks, 0, image[0]), crc(blocks, 4095, image[4095]),
                   crc(blocks, blocks - 1, image[blocks - 2][512:])]
-        if blocks == EMMC:
-            Path('expected.emmc').write_text(''.join(sorted(checks)))
-            continue
         reads.extend(checks)
+        if blocks == EMMC:
+            continue
         Path(f'permit-{blocks}').write_bytes(permit(key, blocks))
         if blocks != STALE:
             Path(f'pattern-{blocks}').write_bytes(pattern(blocks))

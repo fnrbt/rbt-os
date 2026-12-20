@@ -19,6 +19,7 @@ def verify(trace, serial):
     # OVMF scans on polled queues. The guest enables MSI-X on its I/O CQ.
     phase = 'firmware'
     scans = Counter()
+    identities = []
     workload = {9: Counter(), 11: Counter()}
     for line in trace:
         if not line.startswith('pci_nvme_'):
@@ -26,9 +27,19 @@ def verify(trace, serial):
         line = line.rstrip()
         if line.startswith('pci_nvme_create_cq ') and 'ien=1' in line:
             require(phase in ('firmware', 'stopped'), f'unexpected queue creation during {phase}')
+            if phase == 'stopped':
+                require(identities == ['controller', *BLOCK_SIZE],
+                        f'wrong post-reset identifications before I/O queue reuse: {identities}')
             phase = 'scan' if phase == 'firmware' else 'recovered'
         elif phase == 'firmware':
             continue
+        elif line == 'pci_nvme_identify_ctrl identify controller':
+            require(phase == 'stopped', f'unexpected Identify Controller during {phase}')
+            identities.append('controller')
+        elif ns := re.fullmatch(r'pci_nvme_identify_ns nsid (\d+)', line):
+            require(phase in ('scan', 'stopped'), f'unexpected Identify Namespace during {phase}')
+            if phase == 'stopped':
+                identities.append(int(ns[1]))
         elif phase == 'probe' and line.startswith('pci_nvme_mmio_stopped '):
             phase = 'stopped'
         elif phase == 'recovered' and (flush := FLUSH.fullmatch(line)):
@@ -68,6 +79,7 @@ def verify(trace, serial):
     require(all(workload[9][op] for op in ('read', 'write', 'flush')),
             f'missing post-reset 512B JFS I/O: {workload[9]}')
     for marker in ('[NVME0] ns 1 unsupported format', '[NVME0] ns 4 unsupported format',
+                   '[NVME0] revalidated namespaces=4',
                    '[IOMMU] wrong-source interrupt blocked', '[IOMMU] remapped interrupt delivered',
                    '[STOR] nvme=1 ahci=0 bdevs=4'):
         require(marker in serial, f'missing guest report: {marker}')

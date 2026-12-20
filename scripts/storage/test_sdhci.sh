@@ -2,8 +2,8 @@
 # Compare Linux's sdhci-pci/mmc_block with the native block service on the same
 # sparse SDSC + SDHC media. A stale-token card and an empty slot are controls.
 # No caller-supplied media: only write to fresh disposable fixtures in this run.
-# SDHCI_EMMC=1 adds a read-only Linux MMC oracle on QEMU with -device emmc.
-# The native SD driver must not claim it, even with a matching write ticket.
+# SDHCI_EMMC=1 checks eMMC user-area reads on QEMU with -device emmc.
+# The MMC fixture has a matching write ticket but must remain read-only.
 set -euo pipefail
 S=$(cd -- "$(dirname -- "$(realpath "$0")")" && pwd)
 source "$S/../hostfiles.sh"
@@ -47,12 +47,14 @@ verify() {
     tr -d '\r' <"$1.raw" >"$1.serial"
     sed -n 's/^\[SDHCI-CHECK\] //p' "$1.serial" | LC_ALL=C sort >"$1.actual"
     diff -u "expected.$2" "$1.actual"
-    if [[ $1 == linux && ${SDHCI_EMMC:-0} == 1 ]]; then
-        sed -n 's/^\[SDHCI-EMMC\] //p' linux.serial | LC_ALL=C sort >linux.emmc
-        diff -u expected.emmc linux.emmc
-        grep -Fq 'sdhci_send_command CMD01 ' linux.trace
-        grep -Fq 'sdhci_send_command CMD08 ARG[0x00000000]' linux.trace
-        echo 'PASS: Linux eMMC CMD1, EXT_CSD and user-area reads'
+    if [[ ${SDHCI_EMMC:-0} == 1 ]]; then
+        grep -Fq 'sdhci_send_command CMD01 ' "$1.trace"
+        grep -Fq 'sdhci_send_command CMD08 ARG[0x00000000]' "$1.trace"
+        if [[ $1 != linux ]]; then
+            grep -Eq '^\[SDHCI\] read-only bdev=[0-9]+ eMMC user blocks=16777216$' "$1.serial"
+            grep -Fq 'sdhci_send_command CMD17 ARG[0x00ffffff]' "$1.trace"
+        fi
+        echo "PASS: $1 eMMC CMD1, EXT_CSD and user-area reads"
     fi
     grep -q sdcard_read_block "$1.trace"
     media verify "$1" "$2"
@@ -98,7 +100,7 @@ done
 read_crc() {
     dd if="/dev/$disk" of=/sector bs=512 skip="$1" count="$2" iflag=direct 2>/dev/null
     set -- "$1" "$2" $(crc32 /sector)
-    echo "[$tag] blocks=$blocks lba=$1 count=$2 crc=$3"
+    echo "[SDHCI-CHECK] blocks=$blocks lba=$1 count=$2 crc=$3"
 }
 for disk in $disks; do
     tag=SDHCI-CHECK
@@ -155,8 +157,9 @@ run_rbt() {
     mv serial.raw "$name.raw"
     verify "$name" "$policy"
     mapfile -t devs < <(sed -nE 's/^\[SDHCI\] (read-only|test-tail) bdev=([0-9]+) .*/\2/p' "$name.serial" | sort -u)
-    [[ ${#devs[@]} == 3 ]]
-    [[ $(grep -c '^\[SDHCI\] bounds and read-only PASS' "$name.serial") == "$readonly_count" ]]
+    local mmc=${SDHCI_EMMC:-0}
+    [[ ${#devs[@]} == $((3 + mmc)) ]]
+    [[ $(grep -c '^\[SDHCI\] bounds and read-only PASS' "$name.serial") == $((readonly_count + mmc)) ]]
     for dev in "${devs[@]}"; do
         grep -Fx "[PART] dev$dev #0 MBR-FAT32 start=2048 blocks=8192 ro" "$name.serial"
     done

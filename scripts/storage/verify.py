@@ -9,7 +9,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('img')
 parser.add_argument('serial')
 parser.add_argument('efi', nargs='?')
-parser.add_argument('--jfs', choices=('mkfs', 'recovery', 'full'), default='mkfs')
+parser.add_argument('--jfs', choices=('mkfs', 'recovery', 'full', 'nearfull', 'interrupted', 'restart'), default='mkfs')
 parser.add_argument('--recovery', choices=('nvme', 'ahci'))
 args = parser.parse_args()
 img, serial, efi = args.img, args.serial, args.efi
@@ -147,7 +147,7 @@ with open(img, 'rb') as f:
            Counter(f'{i} ios=128 OK' for i in range(4)), 'four raw workers completed 128 I/Os each')
         ok(raw_bytes_match(f, off, size), f'{name}: byte-exact raw workload')
 if jfs:
-    verdict = 'FAIL' if args.jfs == 'full' else 'OK'
+    verdict = 'FAIL' if args.jfs in ('full', 'nearfull', 'interrupted') else 'OK'
     ok(len(lines(r'^\[JFS\] mount OK')) == 1, 'JFS mounted')
     reports = lines(r'^\[STOR\] VFS/JFS on test partition: ino=[1-9][0-9]* wrote\+read 40000 bytes (\S+)')
     ok(reports == [verdict], f'VFS/JFS workload verdict {verdict}')
@@ -183,7 +183,9 @@ if args.recovery:
                else r'\[AHCI0 p0\] command error st=0x[fF]+[eE]')
     reset = (r'\[NVME0\] I/O queues restored after reset' if args.recovery == 'nvme'
              else r'\[AHCI0 p0\] port restored after COMRESET')
-    sequence = [r'\[STOR-RECOVERY\] issuing probe write', timeout, reset,
+    identity = (r'\[NVME0\] revalidated namespaces=[1-9][0-9]*' if args.recovery == 'nvme'
+                else r'\[AHCI0 p0\] disk identity revalidated')
+    sequence = [r'\[STOR-RECOVERY\] issuing probe write', timeout, identity, reset,
                 r'\[STOR-RECOVERY\] probe status=-6', r'\[STRESS\] raw worker .*']
     matches = [list(re.finditer(r'^' + event + '$', log, re.MULTILINE)) for event in sequence]
     ok(all(len(events) == 1 for events in matches[:-1]) and len(matches[-1]) == 4
@@ -193,7 +195,7 @@ if args.recovery:
 
 verdicts = lines(r'^\[STOR\] self-test (.*)')
 if fat or raw or jfs:
-    want = 'FAIL' if args.jfs == 'full' else 'PASS'
+    want = 'FAIL' if args.jfs in ('full', 'nearfull', 'interrupted') else 'PASS'
     ok(verdicts == [want], f'OS self-test verdict {want}')
 else:
     ok(not verdicts, 'no OS storage workload on a foreign disk')

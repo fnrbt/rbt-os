@@ -4,15 +4,15 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 S="$ROOT/scripts/storage"
-WORK="${WORKDIR:-$ROOT/.cache/storage-test}/jfs-recovery.$$"
-mkdir -p "$WORK"
+mkdir -p "${WORKDIR:-$ROOT/.cache/storage-test}"
+WORK=$(mktemp -d "${WORKDIR:-$ROOT/.cache/storage-test}/jfs-recovery.XXXXXXXX")
 EFI="${1:-${B_PIN_EFI:-}}"
 [[ -n "$EFI" ]] || EFI="$("$ROOT/tools/build/b" path efi | tail -1)"
 [[ -s "$EFI" ]] || { echo 'FAIL: no EFI'; exit 1; }
 cp "$EFI" "$WORK/os.efi"
 EFI="$WORK/os.efi"
 sha256sum "$EFI"
-for scenario in recovery full mkfs; do
+for scenario in recovery full nearfull mkfs; do
     dir="$WORK/$scenario"
     mkdir -p "$dir"
     img="$dir/disk.img"
@@ -29,4 +29,5 @@ for scenario in recovery full mkfs; do
     rm -rf "$img" "$img.parts"
     echo "PASS: JFS $scenario"
 done
-echo 'PASS: JFS journal wrap recovery, bitmap exhaustion, and mkfs'
+WORKDIR="$WORK" OS_EFI="$EFI" bash "$S/test_jfs_fault.sh"
+echo 'PASS: JFS wrap recovery, bitmap exhaustion, mkfs, failed checkpoint and cold restart'

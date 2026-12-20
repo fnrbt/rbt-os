@@ -54,6 +54,9 @@ let AP_CTBA_DMA = 120
 let AP_DMA_BYTES = 128
 let AP_BOUNCE = 136
 let private AP_DESCRIPTORS = 144
+let private AP_SERIAL = 152<bytes>
+let private AP_MODEL = 176<bytes>
+let private AP_WWN = 216<bytes>
 
 let ahciTimeoutUs = 30000000L<us>
 let ahciMaxSectors = 256
@@ -104,7 +107,9 @@ let ahciPortWait (ps: KPtr) (off: int<regoff>) (mask: int) (want: int) (timeout:
     let mutable ok = 0
     let mutable gone = 0
     while ok = 0 && gone = 0 do
-        if (portR ps off &&& mask) = want then ok <- 1
+        let value = portR ps off
+        if isOnes32 value then gone <- 1
+        elif (value &&& mask) = want then ok <- 1
         elif deadlinePassed dl then gone <- 1
         else spinUs 10L<us>
     ok
@@ -162,7 +167,7 @@ let ahciPoll (ps: KPtr) =
     elif (portR ps 0x38<regoff> &&& 1) <> 0 then -2
     else
         let tfd = portR ps 0x20<regoff>
-        if (tfd &&& 1) <> 0 then 0x20000 ||| (tfd &&& 0xFFFF) else 0
+        if (tfd &&& 0x21) <> 0 then 0x20000 ||| (tfd &&& 0xFFFF) else 0
 
 // Clear port + HBA interrupt status for this port
 let ahciAck (ps: KPtr) =
@@ -181,13 +186,14 @@ let ahciRecover (ps: KPtr) =
     spinUs 1000L<us>
     portW ps 0x2C<regoff> ctl
     let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
-    let ready = link = 1 && ahciPortWait ps 0x20<regoff> 0x88 0 1000000L<us> = 1
+    let ready = link = 1 && ahciPortWait ps 0x20<regoff> 0x88 0 1000000L<us> = 1 &&
+                portR ps 0x24<regoff> = 0x101 && portR ps 0x38<regoff> = 0
     portW ps 0x30<regoff> (-1)
     ahciAck ps
     if ready then ahciPortStart ps
     ready
 
-// Synchronous IDENTIFY (init only). A faulting command is quiesced before
+// Synchronous IDENTIFY (init and recovery). A faulting command is quiesced before
 // returning to the owner of the DMA mapping.
 let private ahciIdentifyCommand (ps: KPtr) (buf: DmaAddr) (timeout: int64<us>) =
     ahciBuild ps 0xEC 0L 0 buf ahciSectorBytes 0
@@ -199,9 +205,8 @@ let private ahciIdentifyCommand (ps: KPtr) (buf: DmaAddr) (timeout: int64<us>) =
         if st = -2 && deadlinePassed dl then st <- -1
         if st = -2 then spinUs 10L<us>
     ahciAck ps
-    if st <> 0 then
-        let _ = ahciRecover ps
-        ()
+    if st <> 0 then ahciRecover ps |> ignore
+    else dmaRmb ()
     st
 
 let ahciIoIdentify (ps: KPtr) (addr: DmaAddr) =
@@ -275,7 +280,8 @@ let ahciPutAta (a: KPtr) (words: int) =
         putc (if ch >= 32 && ch < 127 then ch else 63)
         i <- i + 1
 
-// IDENTIFY DEVICE + register the disk
+// Retain the initial identity and geometry. A restored link might be a
+// different disk on a hotplug port: do not hand it the old FIFO or grants.
 let ahciIdentify (ps: KPtr) (test: bool) =
     let dma = dmaPagesTry 1<pages>
     if not (dmaBufValid dma) then 0
@@ -308,25 +314,38 @@ let ahciIdentify (ps: KPtr) (test: bool) =
             let nblk = if lba48 = 1 && n48 > 0L then n48 else n28
             let w106 = kRd16 buf 212<bytes>
             let lss = if (w106 &&& 0xC000) = 0x4000 && (w106 &&& 0x1000) <> 0 then kRd32 buf 234<bytes> * 2 else 512
-            ahSet ps AP_BS lss
-            kWr64 ps (AP_NBLK * 1<bytes>) nblk
-            ahciPortLog ps "model=\""
-            ahciPutAta (kAdd buf 54<bytes>) 20
-            putS "\" sn=\""
-            ahciPutAta (kAdd buf 20<bytes>) 10
-            putS "\" lba48="
-            putd lba48
-            putS " "
-            putxL nblk
-            putS " x "
-            putd lss
-            putS "B\n"
-            if translated && test then ahciIsolationTest ps buf addr
+            let serial = kAdd buf 20<bytes>
+            let model = kAdd buf 54<bytes>
+            let wwn = kAdd buf 216<bytes>
+            let mutable ok = lba48 <> 0 && n48 > 0L && lss = int ahciSectorBytes
+            if not ok then ahciPortLog ps "unsupported (needs LBA48, 512B logical sectors)\n"
+            elif ahGet ps AP_PRESENT <> 0 then
+                ok <- nblk = kRd64 ps (AP_NBLK * 1<bytes>) &&
+                      kEq (kAdd ps AP_SERIAL) serial 20<bytes> &&
+                      kEq (kAdd ps AP_MODEL) model 40<bytes> &&
+                      kEq (kAdd ps AP_WWN) wwn 8<bytes>
+                if ok then ahciPortLog ps "disk identity revalidated\n"
+                else ahciPortLog ps "disk identity or geometry changed\n"
+            else
+                kCopy (kAdd ps AP_SERIAL) serial 20<bytes>
+                kCopy (kAdd ps AP_MODEL) model 40<bytes>
+                kCopy (kAdd ps AP_WWN) wwn 8<bytes>
+                ahSet ps AP_BS lss
+                kWr64 ps (AP_NBLK * 1<bytes>) nblk
+                ahciPortLog ps "model=\""
+                ahciPutAta model 20
+                putS "\" sn=\""
+                ahciPutAta serial 10
+                putS "\" lba48="
+                putd lba48
+                putS " "
+                putxL nblk
+                putS " x "
+                putd lss
+                putS "B\n"
+                if translated && test then ahciIsolationTest ps buf addr
             dmaFree dma
-            if lba48 = 0 || lss <> int ahciSectorBytes then
-                ahciPortLog ps "unsupported (needs LBA48, 512B logical sectors)\n"
-                0
-            else 1
+            if ok then 1 else 0
 
 // Bring up one port; returns port-state page or 0
 let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
@@ -563,20 +582,28 @@ let private ahciReleaseData (ps: KPtr) (m: int) (success: bool) =
 
 // Start the next queued request on a port, if idle
 let ahciStartNext (ps: KPtr) =
-    if ahGet ps AP_INFL = 0 then
+    // A rejected request will not raise an IRQ. Keep draining the FIFO
+    // until a command is active or the port really is idle.
+    let mutable pending = ahGet ps AP_PRESENT <> 0
+    while pending && ahGet ps AP_INFL = 0 do
         let m = ringTryRead (ahGet ps AP_FIFO)
-        if m > 0 then
+        if m <= 0 then pending <- false
+        else
             let p = msgPayloadK m
             let rop = int (kRd64 p (REQ_OP * 1<bytes>))
             let lba = bdevReqLba64 m
             let count = kRd64 p (REQ_CNT * 1<bytes>)
-            if rop = BDEV_FLUSH then
-                let _ = bdevAccept m 0
+            let blocks = kRd64 ps (AP_NBLK * 1<bytes>)
+            if int64 rop <> kRd64 p (REQ_OP * 1<bytes>) then bdevComplete m BDEV_EINVAL
+            elif rop = BDEV_FLUSH && (count <> 0L || lba <> 0L || kRd64 p (REQ_BUF * 1<bytes>) <> 0L ||
+                                      kRd64 p (REQ_BOFF * 1<bytes>) <> 0L) then bdevComplete m BDEV_EINVAL
+            elif rop = BDEV_FLUSH then
                 ahciBuild ps 0xEA 0L 0 0L<dma> 0<bytes> 0
                 ahSet ps AP_INFL m
                 ahciIssue ps
             elif (rop <> BDEV_READ && rop <> BDEV_WRITE) || count < 1L || count > int64 ahciMaxSectors then
                 bdevComplete m BDEV_EINVAL
+            elif lba < 0L || lba > blocks || count > blocks - lba then bdevComplete m BDEV_EBOUNDS
             else
                 let cnt = int count
                 let size = cnt * ahciSectorBytes
@@ -621,14 +648,19 @@ let ahciCheck (ps: KPtr) =
                 ahciPortLog ps "command error st="
                 putx st
                 nl ()
-                if ahciRecover ps then ahciPortLog ps "port restored after COMRESET\n"
+                let ready = ahciRecover ps
+                // Revoke the old payload before mapping IDENTIFY into the
+                // same IOVA. The failed command is never reissued.
+                dmaRmb ()
+                ahciReleaseData ps m false
+                if ready && ahciIdentify ps false = 1 then ahciPortLog ps "port restored after COMRESET\n"
                 else
                     ahciPortLog ps "offline after COMRESET\n"
                     ahciOffline ps
-            else ahSet ps AP_DONE (ahGet ps AP_DONE + 1)
-            // Invalidate before returning the grant, even after recovery.
-            dmaRmb ()
-            ahciReleaseData ps m (st = 0)
+            else
+                ahSet ps AP_DONE (ahGet ps AP_DONE + 1)
+                dmaRmb ()
+                ahciReleaseData ps m true
             bdevComplete m (if st = -2 then BDEV_ETIMEDOUT else st)
 
 // Queue a request on its port's FIFO (or fail it)
@@ -767,8 +799,8 @@ let private ahciPowerRestore (h: KPtr) (saved: AhciSleepPort) =
     portW ps 0x18<regoff> (portR ps 0x18<regoff> ||| 0x6)
     let b = ahciBdf h
     pciEnable b true false true
-    if not (ahciRecover ps) || portR ps 0x24<regoff> <> 0x101 then
-        kernelPanic "AHCI S3 ATA link restore failed"
+    if not (ahciRecover ps) || ahciIdentify ps false <> 1 then
+        kernelPanic "AHCI S3 ATA disk revalidation failed"
     portW ps 0x14<regoff> (ahciFatalIrqs ||| 0xF)
 
     let vec = ahGet h AH_VEC
@@ -800,17 +832,19 @@ let private ahciServe (h: KPtr) =
     nl ()
     while 1 = 1 do
         ahciDrain h
-        // Single-message MSI: a port completing while another port's PxIS/IS
-        // bit is still set may not raise a new message. Acks happen inside the
-        // pass, so a second pass re-reads PxCI/PxIS on every port after them.
-        let _ = ahciPass h
         let busy = if vec = 0 || wake = 1 then ahciRetire h else ahciStartPass h
         wake <- 0
         if busy > 0 then
             receive (syncUntil active nextTick)
             if deadlinePassed nextTick then
                 nextTick <- deadlineInUs pollUs
-                if vec <> 0 && wake = 0 then wake <- ahciWdTick h vec
+                if vec <> 0 && wake = 0 then
+                    wake <- ahciWdTick h vec
+                    // A wedged command has no completion and no interrupt.
+                    for p = 0 to 31 do
+                        let ps = ahGetPtr h (AH_PORTS + p * 8)
+                        if not (kIsNull ps) && ahGet ps AP_INFL <> 0 &&
+                           deadlinePassed (kRdDeadline ps (AP_T0 * 1<bytes>)) then wake <- 1
         else receive (sync request 0)
 
 let AHCI_QUIESCE = 4

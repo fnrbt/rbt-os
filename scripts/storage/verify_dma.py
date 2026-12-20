@@ -2,7 +2,13 @@
 import re
 import sys
 
-model, trace = sys.argv[1:]
+if len(sys.argv) not in (3, 4):
+    sys.exit('usage: verify_dma.py vtd|amdvi TRACE [RAM_MiB]')
+model, trace = sys.argv[1:3]
+ram_mib = sys.argv[3] if len(sys.argv) == 4 else '512'
+if not ram_mib.isdecimal() or int(ram_mib) <= 0:
+    sys.exit('RAM_MiB must be a positive integer')
+ram_bytes = int(ram_mib) << 20
 if model == 'vtd':
     translated = re.compile(r'vtd_dmar_translate dev 00:06\.0+ iova (0x\w+) -> gpa (0x\w+)')
     fault = re.compile(r'vtd_dmar_fault sid 0x30 fault 5 addr (0x[0-9a-f]+) write 1\b')
@@ -14,7 +20,7 @@ elif model == 'amdvi':
 else:
     sys.exit('unknown IOMMU model')
 
-# The fixed test profile has one NVMe function, 512 MiB of RAM, an identify
+# The test profile has one NVMe function, contiguous low RAM, an identify
 # slot at 16 GiB + 8 KiB, then per-command windows beginning at +2 MiB.
 ident = 0x400002000
 before = after = None
@@ -40,7 +46,7 @@ with open(trace, errors='replace') as source:
             if addr == ident or addr in pending:
                 if addr == ident and denied and after is None and phys == 0:
                     continue  # AMD-Vi also traces the failed walk with HPA=0.
-                if not 0 < phys < 512 * 1024 * 1024:
+                if not 0 < phys < ram_bytes:
                     sys.exit(f'translation outside RAM: {line.strip()}')
                 if addr == ident:
                     if not denied:

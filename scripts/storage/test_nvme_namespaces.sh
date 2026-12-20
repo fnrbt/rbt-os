@@ -34,7 +34,7 @@ namespace 9
 namespace 11 "$kn"
 # qemu_session counts resets in qemu.out, so keep the trace on stderr.
 printf '%s\n' pci_nvme_create_cq pci_nvme_read pci_nvme_write pci_nvme_flush_ns \
-    pci_nvme_err_req_status pci_nvme_mmio_stopped >events
+    pci_nvme_err_req_status pci_nvme_mmio_stopped pci_nvme_identify_ctrl pci_nvme_identify_ns >events
 : >serial.raw
 if [[ -x $S/../../tools/build/b || -n ${B_PIN_DIR:-} ]]; then
     "$S/../../tools/build/b" vm hold --pid "$BASHPID" --kvm --weight 2 --mem 1024 --max "$seconds" --tag nvme-ns
