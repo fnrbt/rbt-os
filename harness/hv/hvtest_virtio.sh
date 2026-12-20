@@ -11,7 +11,7 @@ blk_roundtrip() {
 }
 
 net_roundtrip() {
-  ping -q -I eth0 -c "$1" -i "$2" -s "${3:-56}" -w 8 -W 2 10.0.100.1 >/tmp/ping 2>&1 &&
+  ping -q -I eth0 -c "$1" -i "$2" -s "${3:-56}" -w 8 -W 2 "$gateway" >/tmp/ping 2>&1 &&
     grep -q "^$1 packets transmitted, $1 packets received," /tmp/ping
 }
 
@@ -108,7 +108,7 @@ virtio_checks() {
 # The first sector still holds the random per-boot block test data. Check it
 # from the BSP with the AP offline, then from a task bound to the restarted AP.
 hotplug_io() {
-  taskset "$1" dd if=/dev/vda of=/tmp/r bs=512 count=1 iflag=direct status=none &&
+  taskset "$1" dd if=/dev/vda of=/tmp/r bs=512 skip="$marker" count=1 iflag=direct status=none &&
     cmp -s /tmp/w /tmp/r || return 1
   disk=
   if [ -x /hvtest-disk.sh ]; then
@@ -127,13 +127,12 @@ cpu_hotplug() (
     hotplug_io "$(printf '%x' "$((1 << cpu))")" ONLINE
 )
 
-# Keep the disk busy across AP and network queue changes. Sectors 128..383
-# are above the per-boot markers and below the soak ranges. Keep the final
+# Keep the disk busy across AP and network queue changes. Keep the final
 # random payload for a fresh direct read through the reprobed driver.
 pci_load() (
   n=0
   while [ ! -e /tmp/load-stop ]; do
-    blk_roundtrip 4096 32 16 pci- || return 1
+    blk_roundtrip 4096 32 "$scratch" pci- || return 1
     n=$((n + 1))
     : >/tmp/load-ready
   done
@@ -196,9 +195,9 @@ pci_reset_io() (
   if [ "$pci" = 1 ]; then pci_bindings quiet || return 1; fi
   driver=$(readlink "$p/driver")
   [ "${driver##*/}" = virtio-pci ] &&
-    taskset "$mask" dd if=/dev/vda of=/tmp/rescanned bs=4096 count=32 skip=16 iflag=direct status=none &&
+    taskset "$mask" dd if=/dev/vda of=/tmp/rescanned bs=4096 count=32 skip="$scratch" iflag=direct status=none &&
     cmp -s /tmp/pci-w /tmp/rescanned &&
-    taskset "$mask" dd if=/dev/vda of=/tmp/rescanned bs=512 count=1 iflag=direct status=none &&
+    taskset "$mask" dd if=/dev/vda of=/tmp/rescanned bs=512 skip="$marker" count=1 iflag=direct status=none &&
     cmp -s /tmp/w /tmp/rescanned &&
     net_roundtrip 1 0.2 || return 1
   echo "HV-PCI-RESET-OK round=$round cpu=$cpu rescan=$bdf direct-read=ok ping=ok"
@@ -265,6 +264,19 @@ hvsoak() (
   echo "HV-SOAK-TIMERS cpus=$cpus"
   echo "HV-SOAK-OK n=$n elapsed_cs=$elapsed"
 )
+
+# Ordinary scratch sectors 128..383 are above the per-boot markers and
+# below the soak ranges. Managed disks instead reserve 128 KiB at 7 MiB.
+gateway=10.0.100.1 marker=0 scratch=16
+if [ "${1:-}" = managed ]; then
+  gateway=10.0.$((100 + $2)).1 marker=8 scratch=1792
+  pci=0 ap=1 round=1
+  dd if=/dev/vda of=/tmp/w bs=512 skip="$marker" count=1 iflag=direct status=none &&
+    pci_reset_io || exit 1
+  digest=$(sha256sum /tmp/pci-w) || exit 1
+  echo "HV-PCI-DATA sha256=${digest%% *}"
+  exit 0
+fi
 
 # On x86-64, Normal follows DMA32. Allocations in Normal prove that Linux
 # used the e820 RAM above 4 GiB, not only that it parsed the range.

@@ -131,30 +131,69 @@ let procTimerRemove (cpu: int) (pid: int) =
 
 // Only the assigned CPU dispatches the process. Sleep is published before
 // arming events; checking again afterwards closes the lost-wakeup window.
-let procDispatch (cpu: int) (pid: Pid) =
-    if not (rtProcRunnable pid) || rtProcCpu pid <> cpu then false
+let private procDispatchResident (cpu: int) (pid: Pid) =
+    let cell = rtWaitCell pid
+    let wait = kRd64 cell 0<bytes>
+    if wait = 3L && not (deadlinePassed (rtWaitDeadline cell)) then false
     else
-        let cell = procWait (int pid)
-        if kRd64 cell 0<bytes> = 3L && not (deadlinePassed (rtWaitDeadline cell)) then false
+        if rtDispatch cpu pid wait then
+            let serial = ipcSerialOfPid (int pid)
+            let enforced = ipcCapStrictOf (int pid) <> 0
+            endpointRetire (int pid) serial
+            bufCapSweep serial enforced
+            rtRetire pid
+        true
+
+let procDispatch (cpu: int) (pid: Pid) =
+    let p = int pid
+    cpu >= 0 && cpu < rtMaxCpus && p > 0 && p < maxProcs &&
+    bitmapNextSet (rtResidents cpu) p (p + 1) = p && rtProcRunnable pid &&
+    procDispatchResident cpu pid
+
+let private procDispatchRange cpu residents start stop skip =
+    let mutable i = start
+    let mutable ran = 0
+    while i < stop && ran = 0 do
+        let p = bitmapNextSet residents i stop
+        if p < stop && p <> skip && procDispatchResident cpu (p * 1<pid>) then ran <- p
+        i <- p + 1
+    ran
+
+// One-shot preemption while a guest is running or the CPU is halted.
+// Saturate before multiplying so a long deadline cannot wrap to 1 tick.
+let procTimerArm (delta: int64<tsc>) =
+    let ratio = int64 tscPerLapicX256
+    if ratio <= 0L then kernelPanic "uncalibrated LAPIC timer"
+    let ticks = int64 delta
+    let count =
+        if ticks <= 0L then 1
+        elif ticks >= 2147483647L * ratio / 256L then 2147483647
         else
-            // Recheck under the slot lock: retirement and reuse can change
-            // both the process and its owner during the optimistic scan.
-            let a = kptrOf (rtProcAreaGet ())
-            rtLock a
-            let wait = kRd64 cell 0<bytes>
-            let claim = rtProcRunnable pid && rtProcCpu pid = cpu &&
-                        (wait <> 3L || deadlinePassed (rtWaitDeadline cell))
-            if claim then
-                rtProcMarkRunning pid
-                kWr64 cell 0<bytes> 2L
-            rtUnlock a
-            if claim && rtDispatch cpu pid wait then
-                let serial = ipcSerialOfPid (int pid)
-                let enforced = ipcCapStrictOf (int pid) <> 0
-                endpointRetire (int pid) serial
-                bufCapSweep serial enforced
-                rtRetire pid
-            claim
+            let n = int (ticks * 256L / ratio)
+            if n < 1 then 1 else n
+    regWr32 lapicMmio 0x320<regoff> 48
+    regWr32 lapicMmio 0x380<regoff> count
+
+let procTimerStop () = regWr32 lapicMmio 0x380<regoff> 0
+
+// Opt in before AP startup so every scheduler inherits the same entry.
+let mutable private idleHalt = codeOf 0L
+let procEnableHaltIdle () =
+    idleHalt <- stubInstall "sched-idle" [| 0xFBuy; 0xF4uy; 0xFAuy; 0xC3uy |] []
+
+let private procIdleWait (first: int) =
+    // Ring signals and remote spawns publish in memory, not via IPIs. Even
+    // without local timers, recheck them within one short LAPIC interval.
+    let delay = if first = 0 then 250L<us> else min 250L<us> (remainingUs (procDeadline first))
+    if delay < 10L<us> then cpuRelax ()
+    elif irqSaveDisable () then
+        procTimerArm (usToCycles delay)
+        // STI; HLT is indivisible with respect to maskable interrupts, so
+        // a one-shot that expires before HLT cannot strand this CPU.
+        callCode0 idleHalt |> ignore
+        procTimerStop ()
+        irqRestore true
+    else cpuRelax ()
 
 // Interleave at most one expired deadline with one ordinary round-robin
 // dispatch. Neither a timer backlog nor a newly ready low PID resets the
@@ -162,19 +201,24 @@ let procDispatch (cpu: int) (pid: Pid) =
 let procScheduleWith (cpu: int) (atBoundary: unit -> unit) =
     rtSchedStart cpu
     let head = procTimerHead cpu
+    let residents = rtResidents cpu
     let mutable cursor = 1
+    let mutable polls = 0
     while true do
         atBoundary ()
         let first = kRd32 head 0<bytes>
-        let urgent = first <> 0 && deadlinePassed (procDeadline first) && procDispatch cpu (first * 1<pid>)
-        let mutable ran = false
-        let mutable remaining = maxProcs - 1
-        while not ran && remaining > 0 do
-            let p = cursor
-            cursor <- if cursor + 1 = maxProcs then 1 else cursor + 1
-            if not urgent || p <> first then ran <- procDispatch cpu (p * 1<pid>)
-            remaining <- remaining - 1
-        if not urgent && not ran then cpuRelax ()
+        let urgent = first <> 0 && deadlinePassed (procDeadline first) && procDispatchResident cpu (first * 1<pid>)
+        let skip = if urgent then first else 0
+        let next = procDispatchRange cpu residents cursor maxProcs skip
+        let ran = if next <> 0 then next else procDispatchRange cpu residents 1 cursor skip
+        if ran <> 0 then cursor <- if ran + 1 = maxProcs then 1 else ran + 1
+        if ran <> 0 || urgent then polls <- 0
+        elif idleHalt = codeOf 0L then cpuRelax ()
+        elif polls < 32 then
+            // Keep a burst of short cross-CPU handoffs off the LAPIC path.
+            polls <- polls + 1
+            cpuRelax ()
+        else procIdleWait first
 
 let procSchedule (cpu: int) = procScheduleWith cpu (fun () -> ())
 
@@ -188,8 +232,8 @@ let yield_ () =
     rtGcSafePoint ()
     yieldProc ()
 
-/// Charge elapsed on-CPU time at a safe point. Native code that never
-/// yields, blocks or checks its budget can still monopolize its CPU.
+/// Yield for an elapsed budget or overdue local timer at a safe point.
+/// Code that never yields, blocks or checks can still monopolize its CPU.
 let procCheckpoint () =
     let due = rtCheckpointDue false
     if due then yield_ ()
@@ -274,23 +318,6 @@ let ringSendBuf (rb: int) (h: int) : int =
 // Capability transfer by pid (see bufGiveTo / bufShareTo in ipc.fs).
 let bufGive (h: int) (pid: int) : int = bufGiveTo h (procSerialOf pid)
 let bufShare (h: int) (pid: int) : int = bufShareTo h (procSerialOf pid)
-
-// One-shot preemption while a guest is running. Saturate before multiplying:
-// a long absolute deadline must not wrap to an immediate interrupt.
-let procTimerArm (delta: int64<tsc>) =
-    let ratio = int64 tscPerLapicX256
-    if ratio <= 0L then kernelPanic "uncalibrated LAPIC timer"
-    let ticks = int64 delta
-    let count =
-        if ticks <= 0L then 1
-        elif ticks >= 2147483647L * ratio / 256L then 2147483647
-        else
-            let n = int (ticks * 256L / ratio)
-            if n < 1 then 1 else n
-    regWr32 lapicMmio 0x320<regoff> 48
-    regWr32 lapicMmio 0x380<regoff> count
-
-let procTimerStop () = regWr32 lapicMmio 0x380<regoff> 0
 
 // Receive a buf sent with ringSendBuf (blocking) and take it. 0 = not ours.
 let ringRecvBuf (rb: int) : int =

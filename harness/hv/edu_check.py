@@ -4,7 +4,8 @@ import sys
 from pathlib import Path
 
 root, boots, model = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-vfio = model == 'vfio'
+vfio = model in ('vfio', 'vfio-amdvi')
+amd = model in ('amdvi', 'vfio-amdvi')
 PAGE = 4096
 IOVA = 0x400000000
 result = r'EDU-DMA-OK 4096 seed=[0-9a-f]{8} zeroed fault-recovery='
@@ -18,9 +19,18 @@ def require(ok, reason):
 
 def grants():
     if vfio:
-        require(re.search(r'DMAR: \[DMA Write [^]]+\] Request device \[00:06\.0\] '
-                          r'fault addr 0x0*400001000 \[fault reason 0x05\]', serial),
-                'Linux did not report the revoked VFIO write')
+        if amd:
+            # QEMU can leave the event address at zero. Require the write
+            # flag and requester here and every fault address in the trace.
+            reports = re.findall(r'vfio-pci 0000:00:06\.0: AMD-Vi: Event logged '
+                                 r'\[IO_PAGE_FAULT domain=\w+ address=(0x\w+) flags=(0x\w+)\]', serial)
+            require(reports and all((int(flags, 16) & 2) and
+                                    (not int(addr, 16) or IOVA + PAGE <= int(addr, 16) < IOVA + 2 * PAGE)
+                                    for addr, flags in reports), 'missing or wrong AMD-Vi VFIO write fault')
+        else:
+            require(re.search(r'DMAR: \[DMA Write [^]]+\] Request device \[00:06\.0\] '
+                              r'fault addr 0x0*400001000 \[fault reason 0x05\]', serial),
+                    'Linux did not report the revoked VFIO write')
         require(re.search('^' + result + r'remapped$.*^EDU-VFIO-UNMAP-OK$', serial, re.M | re.S),
                 'VFIO recovery and final unmap')
         yield None
@@ -46,7 +56,7 @@ def grants():
 
 
 def trace_events(lines):
-    if model == 'amdvi':
+    if amd:
         # A cache hit also produces a translation_result. Count it only once.
         translated = r'amdvi_translation_result devid: 00:06\.0+ gpa (0x[0-9a-f]+) hpa (0x[0-9a-f]+)'
         denied = r'amdvi_page_fault error: page fault accessing guest physical address (0x[0-9a-f]+)'
@@ -76,7 +86,7 @@ def trace_events(lines):
             yield 'readback', int(m[1], 16) & 0xffff
         # Domain 1 is the sole EDU domain. Ignore global startup waits and
         # repeated polling reads, not a missing wait on a domain flush.
-        elif ('vtd_reg_write addr 0xf8 size 0x8 value 0xa000000100000000' in line or
+        elif not vfio and ('vtd_reg_write addr 0xf8 size 0x8 value 0xa000000100000000' in line or
               'amdvi_pages_inval AMD-Vi pages for domain 0x1 invalidated' in line):
             invalidating = True
             yield ('invalidate',)
@@ -120,12 +130,12 @@ def check(lines):
         target = IOVA + (1 if vfio else 2) * PAGE
         for address in range(target, target + PAGE, 4):
             expect('fault', address)
-            if model == 'amdvi':
+            if amd:
                 expect('dma', address, 0)
         new_src, new_dst = transfer(grant, False)
         if vfio:
-            require(new_src == src and len({src, dst, new_dst}) == 3,
-                    'VFIO did not replace the revoked destination backing')
+            require(len({src, dst, new_src, new_dst}) == 4,
+                    'VFIO did not replace both revoked backing pages')
         else:
             expect('command', 0x402)
             expect('readback', 0x402)

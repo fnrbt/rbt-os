@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Stock Linux owns the IOMMU and assigns EDU to one VFIO container.
+# ASSIGN_EDU=vtd (default) or amdvi, matching the nested hv_run.sh profile.
 set -euo pipefail
 : "${B_PIN_DIR:?use tools/build/b run}" "${MODROOT:?}" "${VMLINUZ:?}"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
+case ${ASSIGN_EDU:-vtd} in
+    vtd) unit=intel-iommu,caching-mode=on,intremap=on; cmdline=intel_iommu=on; events='vtd_dmar_*'; model=vfio ;;
+    amdvi) unit=amd-iommu,dma-remap=on,intremap=on; cmdline=; events='amdvi_*'; model=vfio-amdvi ;;
+    *) echo 'ASSIGN_EDU must be vtd or amdvi' >&2; exit 2 ;;
+esac
 mkdir -p .cache
 out=$(mktemp -d "$root/.cache/vfio.XXXXXXXX")
 echo "Linux VFIO logs: $out"
@@ -47,7 +53,8 @@ trap 'rm -rf "$r" "$out/initrd.gz"' EXIT
 "$root/tools/build/b" vm --mem 512 --kvm --max 60 --tag edu-vfio -- timeout 60 "${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}" \
     -machine q35,accel=kvm,kernel-irqchip=split -cpu host -smp 1 -m 512 -nodefaults \
     -no-reboot -display none -monitor none -serial "file:$out/serial.log" \
-    -device intel-iommu,caching-mode=on,intremap=on -device edu,addr=06.0,dma_mask=0xffffffffffffffff \
-    -kernel "$VMLINUZ" -initrd "$out/initrd.gz" -append 'console=ttyS0 rdinit=/init intel_iommu=on iommu.strict=1 panic=-1' \
-    -trace "enable=vtd_dmar_*,file=$out/trace"
-python3 -I harness/hv/edu_check.py "$out" 1 vfio
+    -device "$unit" -device edu,addr=06.0,dma_mask=0xffffffffffffffff \
+    -kernel "$VMLINUZ" -initrd "$out/initrd.gz" \
+    -append "console=ttyS0 rdinit=/init $cmdline iommu.passthrough=0 iommu.strict=1 panic=-1" \
+    -trace "enable=$events,file=$out/trace"
+python3 -I harness/hv/edu_check.py "$out" 1 "$model"

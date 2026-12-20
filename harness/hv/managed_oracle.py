@@ -10,8 +10,8 @@ from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from managed_check import (MARKER_OFFSET, check_persisted, check_records, check_trace, disk_counter,
-                           disk_trace, no_guest_failure, require)
+from managed_check import (MARKER_OFFSET, STRESS, check_persisted, check_records, check_resets, check_trace,
+                           disk_counter, disk_trace, no_guest_failure, require)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/storage"))
 from qemu_session import qmp, stop_process
@@ -33,6 +33,12 @@ class Guest:
         else:
             block = ["-blockdev", f"driver=file,node-name=dfile,filename={image}",
                      "-blockdev", "driver=raw,file=dfile,offset=1048576,size=8388608,node-name=guestdisk"]
+        if STRESS:
+            # QEMU only advertises FLR downstream of a PCIe root port.
+            block += ["-device", "pcie-root-port,id=rp,addr=02.0,chassis=1",
+                      "-device", "virtio-blk-pci,drive=guestdisk,bus=rp,disable-legacy=on"]
+        else:
+            block += ["-device", "virtio-blk-pci,drive=guestdisk"]
         # Pass only this monitor connection to this QEMU. No discovery or
         # shared listener is needed to control either VM.
         output = stack.enter_context(self.log.with_suffix(".qemu").open("wb"))
@@ -45,7 +51,7 @@ class Guest:
                 "-display", "none", "-nodefaults", "-monitor", "none", "-serial", f"file:{self.log}",
                 "-chardev", f"socket,id=qmp,fd={fd}", "-mon", "chardev=qmp,mode=control",
                 "-kernel", kernel, "-initrd", str(work / "initrd.gz"), "-append", cmdline, *block,
-                "-device", "virtio-blk-pci,drive=guestdisk", "-netdev", network,
+                "-netdev", network,
                 "-device", f"virtio-net-pci,netdev=net,mac=52:54:00:12:34:{56 + guest}",
             ], stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, pass_fds=(fd,))
         stack.callback(stop_process, self.proc)
@@ -117,6 +123,9 @@ def exercise(qemu, kernel, work, cow, deadline, images, phase, initial, forced=F
             return Guest(stack, qemu, kernel, work, guest, images[guest], cow, label, managed_io)
 
         left, right = start(0, phase), start(1, phase)
+        if STRESS:
+            from managed_cost import measure
+            measure(work, deadline, (left, right))
         left_boots, left_initial = 1, initial[0]
         for vm in (left, right):
             vm.wait(deadline, boots=1, beats=2)
@@ -143,6 +152,8 @@ def exercise(qemu, kernel, work, cow, deadline, images, phase, initial, forced=F
             left_boots = 2
         if forced:
             left.force_off()
+            if STRESS:
+                check_resets(left.log.read_text(errors="replace"), 0, images[0], left_boots)
             _, active = right.trace()
             old_ready, old_beats = left.trace()
             last = check_trace(0, old_ready, old_beats, left_boots, left_initial)
@@ -183,6 +194,8 @@ def exercise(qemu, kernel, work, cow, deadline, images, phase, initial, forced=F
         boot_ids.update(entry[3] for entry in ready)
         if managed_io:
             check_records(guest, image, ready, beats, counter)
+            if STRESS:
+                check_resets(vm.log.read_text(errors="replace"), guest, image, boots)
         print(f"stock Linux {phase}: guest {guest}, {len(ready)} boot(s), offline counter {counter}", flush=True)
         persisted.append(counter)
     return persisted

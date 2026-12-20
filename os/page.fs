@@ -43,6 +43,10 @@ let private poolFree state = kRd32 state 20<bytes>
 let private poolSetFree state n = kWr32 state 20<bytes> n
 let private poolHint state = kRd32 state 24<bytes>
 let private poolSetHint state i = kWr32 state 24<bytes> i
+// A failed unaligned search bounds the largest free run until the next
+// return. Repeated oversized requests must not rescan fragmented RAM.
+let private poolMiss state = kRd32 state 28<bytes>
+let private poolSetMiss state n = kWr32 state 28<bytes> n
 let private poolBase state = kRd64 state 8<bytes>
 let private poolHeader (PagePool state) = state
 let private poolLock (state: KPtr) = spinLockK state
@@ -95,6 +99,9 @@ let private bitmapFind map start finish value =
             if b &&& 1L = 0L then i <- i + 1
             found <- true
     min i finish
+
+// Also used for the scheduler's per-CPU residency bitmap.
+let internal bitmapNextSet map start finish = bitmapFind map start finish true
 
 let pageAlignDown (addr: int64) =
     (addr / pageSizeL) * pageSizeL
@@ -230,7 +237,13 @@ let private pagePoolTake (PagePool state) count align guest =
     if count <= 0 || align <= 0 || align > maxPages then paddrOf 0L
     else
         poolLock state
-        let i = if count > poolFree state then -1 else pagePoolFindRun state count align
+        let miss = poolMiss state
+        let i =
+            if count > poolFree state || (miss <> 0 && count >= miss) then -1
+            else
+                let run = pagePoolFindRun state count align
+                if run < 0 && align = 1 then poolSetMiss state count
+                run
         let result =
             if i < 0 then paddrOf 0L
             else
@@ -258,6 +271,7 @@ let private poolIndex state (p: PAddr) =
 
 let private poolReturn state start count =
     bitmapWriteRange (poolFreeMap state) start (start + count) true
+    poolSetMiss state 0
     poolSetFree state (poolFree state + count)
 
 /// Atomically return a range of live pages. If any frame is unavailable or

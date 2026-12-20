@@ -3,6 +3,11 @@
 # WORKDIR=/writable/scratch B_PINS='efi qemu nonative' tools/build/b run bash harness/hv/hv_managed.sh
 # The plain headless pair also writes per-boot records under network load,
 # first with CPU 1 offline, then from that CPU after hotplug.
+# MANAGED_STRESS=1 measures two idle vs active Linux guests, then resets
+# live net queues and the disk PCI function on each boot (oracle or nested).
+# DISK_IOMMU=vtd|amdvi runs the nested headless pair on disjoint partitions
+# of one translated NVMe, with an Identify revoke/fault/remap before boot.
+# HV_IDLE=1 opts into bounded LAPIC sleeps on idle L1 CPUs.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
@@ -102,6 +107,39 @@ if [[ ${GRAPHICS:-0} == 0 && ${HV_NET_GUESTS:-0} == 0 &&
     boots=3
     nested_seconds=240
 fi
+export MANAGED_STRESS=${MANAGED_STRESS:-0}
+case $MANAGED_STRESS in
+    0) ;;
+    1)
+        if [[ $boots != 3 || $cow != 0 || ${PCI:-1} != 1 || -n ${HV_TEST_SCRIPT:-} ]]; then
+            echo 'MANAGED_STRESS requires the headless PCI disk pair' >&2
+            exit 2
+        fi ;;
+    *) echo 'MANAGED_STRESS must be 0 or 1' >&2; exit 2 ;;
+esac
+idle=()
+case ${HV_IDLE:-0} in
+    0) ;;
+    1)
+        [[ $mode == nested && $MANAGED_STRESS == 1 ]] || { echo 'HV_IDLE requires nested MANAGED_STRESS=1' >&2; exit 2; }
+        idle=(-fw_cfg name=opt/fsc/hv/idle,string=1) ;;
+    *) echo 'HV_IDLE must be 0 or 1' >&2; exit 2 ;;
+esac
+iommu=${DISK_IOMMU:-}
+if [[ -n $iommu ]]; then
+    if [[ $mode != nested || $boots != 3 || $cow != 0 || ${MEMORY:-2048} != 2048 ]]; then
+        echo 'DISK_IOMMU requires the headless nested disk pair and 2048 MiB L1' >&2
+        exit 2
+    fi
+    case $iommu in
+        vtd) unit=intel-iommu,caching-mode=on,intremap=off; label=VT-d
+             events=(vtd_dmar_translate vtd_dmar_fault vtd_fault_disabled) ;;
+        amdvi) unit=amd-iommu,dma-remap=on,intremap=off; label=AMD-Vi
+               events=(amdvi_translation_result amdvi_iotlb_hit amdvi_page_fault amdvi_invalid_dte
+                       amdvi_mode_invalid amdvi_dte_get_fail) ;;
+        *) echo 'DISK_IOMMU must be vtd or amdvi' >&2; exit 2 ;;
+    esac
+fi
 mkdir -p "$WORKDIR"
 W=$(cd "$WORKDIR" && pwd)
 if [[ $mode == oracle && ${2:-} != --vm ]]; then
@@ -139,6 +177,10 @@ if [[ ${HV_NET_GUESTS:-0} == 2 ]]; then
     export HV_TEST_SCRIPT="$ROOT/harness/hv/hvtest_net.sh"
     network=(-fw_cfg name=opt/fsc/hv/nettest,string=2)
 fi
+if ((MANAGED_STRESS)); then
+    export HV_RESET_PROBE=$W/pci-reset HV_TEST_SCRIPT=$ROOT/harness/hv/hvtest_virtio.sh
+    TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror harness/hv/pci_reset.c -o "$HV_RESET_PROBE"
+fi
 agent_bin= agent_app=
 if ((${#agent[@]})) && ((!xorg)); then
     agent_bin=$W/agent13
@@ -159,13 +201,37 @@ else
         HV_LIFECYCLE_SCRIPT="$life_script" bash harness/hv/mkinitrd.sh "$W/initrd.gz"
 fi
 if [[ -n $agent_bin ]]; then rm -f -- "$agent_bin" "$agent_app"; fi
+if ((MANAGED_STRESS)); then rm -f -- "$HV_RESET_PROBE"; fi
 cow_flags=() cow_drive=() cow_check=()
+disks=(-drive "file=$W/disk0.img,if=none,id=disk0,format=raw,cache=writeback" -device nvme,serial=managed0,drive=disk0
+       -drive "file=$W/disk1.img,if=none,id=disk1,format=raw,cache=writeback" -device nvme,serial=managed1,drive=disk1)
 if [[ $cow == 0 ]]; then
+    if [[ -n $iommu ]]; then
+        # The storage composer admits one NVMe requester. Keep a 1 MiB
+        # gap between the two grants and verify it offline after shutdown.
+        img=$W/managed.img
+        truncate -s 0 "$img"
+        truncate -s 20M "$img"
+        sgdisk -o -n 1:2048:+8M -t 1:8300 -c 1:FSCVM-managed0 \
+            -n 2:20480:+8M -t 2:8300 -c 2:FSCVM-managed1 "$img" >/dev/null
+        dd if=/dev/urandom of="$img" bs=1M count=1 seek=9 conv=notrunc status=none
+        dd if="$img" bs=1M skip=9 count=1 status=none | sha256sum >"$W/gap.sha256"
+        printf '%s\n' "${events[@]}" pci_nvme_map_prp >"$W/events"
+        disks=(-drive "file=$img,if=none,id=disk0,format=raw,cache=writeback"
+               -device nvme,serial=managed,drive=disk0,bus=pcie.0,addr=06.0 -device "$unit"
+               -fw_cfg "name=opt/fsc/iommu,string=$iommu" -fw_cfg name=opt/fsc/iommu-test,string=1
+               -trace "events=$W/events,file=$W/dma.trace")
+    fi
     for id in 0 1; do
-        img=$W/disk$id.img
-        truncate -s 16M "$img"
-        sgdisk -o -n 1:2048:+8M -t 1:8300 -c 1:FSCVM-managed$id "$img" >/dev/null
-        printf 'FSC-MANAGED %s 0\n' "$id" | dd of="$img" bs=512 seek=$((2048+8)) count=1 conv=sync,notrunc status=none
+        start=2048
+        if [[ -n $iommu ]]; then
+            if [[ $id == 1 ]]; then start=20480; fi
+        else
+            img=$W/disk$id.img
+            truncate -s 16M "$img"
+            sgdisk -o -n 1:2048:+8M -t 1:8300 -c 1:FSCVM-managed$id "$img" >/dev/null
+        fi
+        printf 'FSC-MANAGED %s 0\n' "$id" | dd of="$img" bs=512 seek=$((start+8)) count=1 conv=sync,notrunc status=none
     done
 else
     if [[ $cow == fresh ]]; then
@@ -248,9 +314,7 @@ runner=("$ROOT/tools/build/b" vm --kvm --max "${TIMEOUT:-$nested_seconds}" --tag
 command=("$qemu" -machine q35,accel=kvm -cpu host -m "$memory" -smp "${HOST_SMP:-4}" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
     -drive "format=raw,file=fat:rw:$W/esp" \
-    -drive "file=$W/disk0.img,if=none,id=disk0,format=raw,cache=writeback" -device nvme,serial=managed0,drive=disk0 \
-    -drive "file=$W/disk1.img,if=none,id=disk1,format=raw,cache=writeback" -device nvme,serial=managed1,drive=disk1 \
-    "${cow_drive[@]}" "${cow_flags[@]}" \
+    "${disks[@]}" "${cow_drive[@]}" "${cow_flags[@]}" "${idle[@]}" \
     -display none "${display[@]}" -net none -monitor none -no-reboot \
     -fw_cfg name=opt/fsc/hv,string=linux \
     -fw_cfg "name=opt/fsc/hv/managed,string=${MANAGERS:-2}" \
@@ -268,12 +332,16 @@ if ((xorg)); then
         "$W" "${TIMEOUT:-$nested_seconds}" "${command[@]}"
 else
     sock="$(sock_dir "$W")/qmp.sock"
+    if ((MANAGED_STRESS)); then command+=(-pidfile "$W/qemu.pid"); fi
     : >"$log"
     B_VM_MEM=$memory "${runner[@]}" "${command[@]}" -serial "file:$log" \
         -qmp "unix:$sock,server=on,wait=off" >"$W/qemu.out" 2>&1 &
     qpid=$!
     trap 'kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true' EXIT
     export QMP_PID=$qpid
+    if ((MANAGED_STRESS)); then
+        python3 -IB harness/hv/managed_cost.py "$W" "${TIMEOUT:-$nested_seconds}"
+    fi
     steps=()
     if [[ ${GRAPHICS:-0} == 1 ]]; then
         steps+=("wait:(?m)^\\[MANAGER\\] (ready both|FAIL)|HV-MANAGED-FAIL:${TIMEOUT:-$nested_seconds}" sleep:2 shot:both
@@ -294,6 +362,16 @@ if ((${#budget[@]})); then
     if grep -aF '[HV] guest start' "$log"; then exit 1; fi
 else
     disk0=$W/disk0.img disk1=$W/disk1.img
+    if ((${#idle[@]})); then grep -aF '[HV] bounded LAPIC idle enabled' "$log"; fi
+    if [[ -n $iommu ]]; then
+        for marker in "$label translated NVMe" 'revoked write blocked' 'remap verified' 'payload unmapped'; do
+            grep -aF "[IOMMU] $marker" "$log"
+        done
+        python3 -I scripts/storage/verify_dma.py "$iommu" "$W/dma.trace" "$memory"
+        disk0=$W/managed.img disk1=$W/managed.img
+        dd if="$disk0" bs=1M skip=9 count=1 status=none | sha256sum -c "$W/gap.sha256"
+        cow_check=(shared-nvme)
+    fi
     if [[ $cow != 0 ]]; then
         sha256sum --check "$W/cow-base.sha256"
         for id in 0 1; do
@@ -335,7 +413,8 @@ if [[ ${GRAPHICS:-0} == 1 && $xorg == 0 ]]; then
     fi
 fi
 if [[ ${KEEP:-0} != 1 ]]; then
-    if [[ $cow == 0 ]]; then rm -f "$W/disk0.img" "$W/disk1.img"; fi
+    if [[ -n $iommu ]]; then rm -f "$W/managed.img"
+    elif [[ $cow == 0 ]]; then rm -f "$W/disk0.img" "$W/disk1.img"; fi
     rm -f "$W/initrd.gz"
     rm -rf "$W/esp"
 fi

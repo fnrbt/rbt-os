@@ -60,7 +60,7 @@ static void attach(const char *group)
     struct vfio_region_info r = { .argsz = sizeof(r), .index = VFIO_PCI_BAR0_REGION_INDEX };
     CHECK(ioctl(dev, VFIO_DEVICE_GET_REGION_INFO, &r) == 0 && r.size == (1 << 20));
     bar = window(dev, r.offset, PAGE);
-    data = window(-1, 0, 3 * PAGE);
+    data = window(-1, 0, 4 * PAGE);
     map_page(0, 0);
     map_page(1, 1);
     command(0x406);
@@ -84,17 +84,17 @@ static uint8_t pattern(uint32_t seed, int i)
     return (seed >> (8 * (i % 4))) + 37 * i + (i >> 8);
 }
 
-static void transfer(uint32_t seed, int dest)
+static void transfer(uint32_t seed)
 {
     for (int i = 0; i < PAGE; i++) {
         data[i] = pattern(seed, i);
-        data[dest + i] = ~data[i];
+        data[PAGE + i] = ~data[i];
     }
     dma(IOVA, 0x40000, 1);
     dma(0x40000, IOVA + PAGE, 3);
     for (int i = 0; i < PAGE; i++) {
         CHECK(data[i] == pattern(seed, i));
-        CHECK(data[dest + i] == data[i]);
+        CHECK(data[PAGE + i] == data[i]);
     }
 }
 
@@ -115,25 +115,33 @@ int main(int argc, char **argv)
     CHECK(bar[1] == ~seed);
     // Inspect both grants before overwriting a single byte on each boot.
     for (int i = 0; i < 2 * PAGE; i++) CHECK(data[i] == 0);
-    transfer(seed, PAGE);
+    transfer(seed);
     const int vfio = argc == 2;
-    // VFIO can revoke the just-used destination; the nested guest uses
-    // L1's separately revoked guard. Completion alone is not a verdict.
-    if (vfio) unmap(1, 1);
+    // Retire both VFIO translations, not just the faulting destination.
+    // The nested guest uses L1's separately revoked guard.
+    if (vfio) unmap(0, 2);
     for (int i = 0; i < PAGE; i++) data[PAGE + i] ^= 0x55;
     dma(0x40000, IOVA + (vfio ? 1 : 2) * PAGE, 3);
     for (int i = 0; i < PAGE; i++) {
         CHECK(data[i] == pattern(seed, i));
         CHECK(data[PAGE + i] == (data[i] ^ 0x55));
     }
-    // Resume with different bytes, and under VFIO a different backing
-    // page at the same IOVA. The retired page must stay untouched.
-    if (vfio) map_page(1, 2);
-    transfer(~seed, vfio ? 2 * PAGE : PAGE);
+    // Reuse the exact same IOVAs with fresh backing for both directions.
+    // A stale read feeds the wrong bytes; a stale write damages retired RAM.
+    volatile uint8_t *retired = data;
+    if (vfio) {
+        map_page(0, 2);
+        map_page(1, 3);
+        data += 2 * PAGE;
+    }
+    transfer(~seed);
     if (vfio) {
         command(0x402);
         unmap(0, 2);
-        for (int i = 0; i < PAGE; i++) CHECK(data[PAGE + i] == (pattern(seed, i) ^ 0x55));
+        for (int i = 0; i < PAGE; i++) {
+            CHECK(retired[i] == pattern(seed, i));
+            CHECK(retired[PAGE + i] == (pattern(seed, i) ^ 0x55));
+        }
     }
     printf("EDU-DMA-OK 4096 seed=%08x zeroed fault-recovery=%s\n",
            seed, vfio ? "remapped" : "live");

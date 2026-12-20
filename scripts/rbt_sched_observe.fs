@@ -92,6 +92,24 @@ let private budgeted (slice: int64<us>, requests, replies, finished) =
         require (ringTryRead replies = phase) "scheduler test budget failed to give peer a turn"
     signal finished (cpuIndex ())
 
+let private timedPeer reply =
+    let d = deadlineInMs 10L<ms>
+    require (syncUntil Never d = NOT_READY) "scheduler test local timer outcome"
+    signal reply 1
+
+let private checkTimerCheckpoint heap stack =
+    let reply = ringCreate 2
+    let id = spawnPlacedWithIdentity "sched-timer" (cpuPinned 0) procMaxSlice heap stack reply timedPeer
+    require (id <> 0L<procidentity>) "scheduler test local timer spawn"
+    waitBlocked (procIdentityPid id) 0
+    // Without a service point for overdue timers the controller's full
+    // one-second slice would win, even when it explicitly cooperates.
+    spinUs 12000L<us>
+    require (ringTryRead reply = -1 && procCheckpoint () && ringTryRead reply = 1)
+        "scheduler test long slice delayed a local deadline"
+    waitRetired id
+    ringFree reply
+
 let private checkBudget heap stack =
     let requests = ringCreate 4
     let replies = ringCreate 4
@@ -127,6 +145,9 @@ let private controller (cpu: int) =
     require (sleeping <> 0<pid> && receive sleepOut = cpu) "scheduler test sleeper affinity"
     waitBlocked sleeping cpu
     let slept = rtProcSchedSnapshot sleeping
+    let sleeperId = procIdentityOf sleeping slept.Serial
+    require (rtProcWindowPages sleeperId >= 274 && (rtProcScopedStats sleeperId).Cpu = cpu)
+        "scheduler test missing scoped worker"
     require (slept.Dispatches = 2L && slept.ReadySamples = 2L) "scheduler test missed timer wake latency"
     let spinning = spawnPlacedWithIdentity "sched-hog" pinned 1000L<us> heap stack (hogIn, hogOut) hog |> procIdentityPid
     require (spinning <> 0<pid> && receive hogOut = cpu) "scheduler test hog affinity"
@@ -183,6 +204,13 @@ let private controller (cpu: int) =
              not (procSchedStarved 20000L<us> stillSleeping)) "scheduler test charged blocked time"
 
     signal sleepIn 11
+    // The AP cannot run the signaled worker until its hog returns. Its
+    // wait had no expired deadline and must accrue ready time now, not
+    // from the start of the preceding sleep.
+    delayUs 3000
+    let signaled = rtProcScopedStats sleeperId
+    require (procSchedStarved 1000L<us> signaled && signaled.Dispatches = slept.Dispatches &&
+             signaled.PendingTicks < (rtProcSchedSnapshot a).PendingTicks) "scheduler test untimed signal starvation"
     signal hogIn 1
     require (receive doneA = cpu && receive doneB = cpu) "scheduler test fairness affinity"
     require (receive sleepOut = 11) "scheduler test sleeper wake acknowledgement"
@@ -197,8 +225,9 @@ let private controller (cpu: int) =
         s.RunTicks > s.MaxSliceTicks && s.MaxSliceTicks > 0L<tsc> &&
         s.ReadyTicks >= s.MaxReadyTicks && s.MaxReadyTicks >= waiting.PendingTicks
     require (productive ranA waitingA && productive ranB waitingB) "scheduler test lost fairness samples"
-    require (woke.Dispatches = slept.Dispatches + 1L && woke.ReadySamples = slept.ReadySamples &&
-             woke.RunTicks > slept.RunTicks) "scheduler test treated signal sleep as ready time"
+    require (woke.Dispatches = slept.Dispatches + 1L && woke.ReadySamples = slept.ReadySamples + 1L &&
+             woke.RunTicks > slept.RunTicks && woke.ReadyTicks - slept.ReadyTicks >= signaled.PendingTicks)
+        "scheduler test missed ring wake latency"
 
     signal exitA 1
     signal exitB 1
@@ -254,12 +283,15 @@ let private controller (cpu: int) =
             n <- n + 1
     require (p = 0<pid> && retired.[maxProcs - 1] > 0)
         "scheduler test process table bounds"
+    require ((rtProcScopedStats sleeperId).Serial = 0 && rtProcWindowPages sleeperId = 0)
+        "scheduler test leaked replacement stats"
     for i in 1 .. maxProcs - 1 do
         if retired.[i] <> 0 then checkRetired (i * 1<pid>) retired.[i]
     procReapDead ()
     for rb in [|hogIn; hogOut; sleepIn; sleepOut; roundA; roundB; doneA; doneB; exitA; exitB|] do
         ringFree rb
     checkBudget heap stack
+    checkTimerCheckpoint heap stack
     putS "[SCHED-TEST] PASS affinity, admission, budget, fairness, and slot reuse\n"
 
 let start cpu =

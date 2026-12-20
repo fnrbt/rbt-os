@@ -308,6 +308,9 @@ let hvBoot () =
             match fwMedia linux with
             | None -> None
             | Some media ->
+                if managed <> 0 && fwSwitch "opt/fsc/hv/idle" = 1 then
+                    procEnableHaltIdle ()
+                    putS "[HV] bounded LAPIC idle enabled\n"
                 Some { Mode = mode; RamMiB = mib
                        CpuCount = if sn >= 1 && sn <= 8 then sn else 1
                        MaxBoots = if bn >= 1 then bn else 4

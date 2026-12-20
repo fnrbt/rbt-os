@@ -44,7 +44,7 @@ seqno=$3
 # Exercise the assigned network only; an on-link route ensures that the
 # other guest's address would be reached if the backends were bridged.
 subnet=$((100 + id)); peer=$((101 - id))
-if [ -x /hvtest.sh ] && [ "$seqno" = 0 ]; then
+if [ -x /hvtest.sh ] && [ ! -x /pci-reset ] && [ "$seqno" = 0 ]; then
   /hvtest.sh || fail 'parallel TCP test'
 else
   ip link set "$iface" up || fail 'network link'
@@ -108,6 +108,44 @@ if [ "$agent13" = 1 ]; then
   if [ -x /usr/bin/agent13-oracle ]; then
     ( /usr/bin/agent13-oracle "$id" || fail 'desktop transfer oracle' ) &
   fi
+fi
+# Sample before the manager sees the first heartbeat, so neither VM is
+# paused, rebooting or doing the isolation pings during either window.
+cost_sample() {
+  awk -v id="$id" -v phase="$1" '
+    /^cpu[01] / {busy[$1]=$2+$3+$4+$7+$8+$9; total[$1]=busy[$1]+$5+$6}
+    /^MemAvailable:/ {avail=$2}
+    END {
+      printf "<6>HV-COST id=%d %s cpu0=%d/%d cpu1=%d/%d available-kib=%d\n",
+             id,phase,busy["cpu0"],total["cpu0"],busy["cpu1"],total["cpu1"],avail
+    }' /proc/stat /proc/meminfo >/dev/kmsg || fail 'cost sample'
+}
+record_limit=1024
+if [ -x /pci-reset ]; then
+  record_limit=896  # 128 KiB PCI reset scratch starts at 7 MiB.
+  if [ "$seqno" = 0 ]; then
+    cost_sample idle-start
+    sleep 5
+    cost_sample idle-end
+    dd if=/dev/zero of=/tmp/working-set bs=1M count=32 status=none || fail 'working set'
+    sha256sum /tmp/working-set >/tmp/hash || fail 'working set digest'
+    for mask in 1 2; do
+      taskset "$mask" sh -ec '
+        while [ ! -e /tmp/finished ]; do sha256sum -c /tmp/hash >/dev/null; done
+      ' &
+      if [ "$mask" = 1 ]; then bsp=$!; else ap=$!; fi
+    done
+    cost_sample active-start
+    sleep 5
+    cost_sample active-end
+    : >/tmp/finished
+    wait "$bsp" && wait "$ap" || fail 'working set changed'
+    rm /tmp/working-set
+  fi
+  /hvtest.sh managed "$id" >/tmp/results 2>&1 && status=0 || status=$?
+  while IFS= read -r line; do printf '<6>%s\n' "$line" >/dev/kmsg; done </tmp/results
+  [ "$status" = 0 ] || fail 'concurrent PCI reset'
+  [ "$(read_disk)" = "$current" ] || fail 'counter changed across disk FLR'
 fi
 IFS= read -r boot_id </proc/sys/kernel/random/boot_id || fail 'Linux boot identity'
 printf '<6>HV-MANAGED-READY id=%s cpus=2 counter=%s boot-id=%s\n' "$id" "$seqno" "$boot_id" >/dev/kmsg
@@ -199,7 +237,7 @@ managed_record() {
   mask=$((1 << cpu))
   # 128 distinct 64-byte lines span two pages. Leave the first 8 KiB
   # (including the commit sector) untouched and never wrap this log.
-  [ "$seqno" -lt 1024 ] || fail 'managed record log full'
+  [ "$seqno" -lt "$record_limit" ] || fail 'managed record log full'
   awk -v id="$id" -v n="$seqno" -v boot="$boot_id" 'BEGIN {
     for (i = 0; i < 128; i++) printf "FSC-IO %d %08d %s %08d\n", id, n, boot, i
   }' >/tmp/record || fail 'record encode'

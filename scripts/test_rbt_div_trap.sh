@@ -59,6 +59,10 @@ grep -aqFx '[DIVTRAP] lifecycle: GC resume isolation adoption exit reclaim OK' "
     || { echo "FAIL: native process lifecycle"; f=1; }
 grep -aqFx '[DIVTRAP] pressure: native exhaustion, retired stack reclaim and rollback OK' "$OUT" \
     || { echo "FAIL: native allocator pressure"; f=1; }
+grep -aqFx '[DIVTRAP] pressure: cache reclaim, cleaner retry, scatter rollback and size bounds OK' "$OUT" \
+    || { echo "FAIL: IPC allocator pressure"; f=1; }
+grep -aqFx '[DIVTRAP] pressure: cross-heap low-memory collection OK' "$OUT" \
+    || { echo "FAIL: IPC pressure notification"; f=1; }
 grep -aq "FAIL" "$OUT" && { echo "FAIL: the claim kernel reported a failure"; f=1; }
 grep -aqFx '[DIVTRAP] IRQ: independent counts and mask OK' "$OUT" \
     || { echo "FAIL: counted interrupts and INTx mask"; f=1; }

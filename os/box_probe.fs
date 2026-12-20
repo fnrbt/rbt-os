@@ -173,6 +173,97 @@ let private checkGrantChannel () =
     endpointCloseSend otherTx |> ignore
     endpointCloseRecv otherRx |> ignore
 
+let private waitForExit id =
+    let d = deadlineInMs 2000L<ms>
+    while not (rtProcRetired id) && not (deadlinePassed d) do yield_ ()
+    check (rtProcRetired id && rtProcWindowPages id = 0) "pressure worker did not retire"
+
+let private pressureWriter tx =
+    let data = makeData ()
+    let root = bufAllocPrivate 16<bytes>
+    check (bufFrozenSend4 tx bytesKind 0 data 0) "pressure frozen enqueue"
+    for i = 0 to 2 do
+        check (bufRegionSend tx root (i * 1<bytes>) 1<bytes> bufRegionRead <> 0<bufregion>)
+              "pressure region enqueue"
+    check (endpointSendRoom tx = 0 && bufRefs root = 4 && bufFrozenRefs data = 2)
+          "pressure queue accounting"
+    check (syncUntil (endpointSendEvent tx 42) (deadlineInMs 2000L<ms>) = ENDPOINT_CLOSED)
+          "revoked writer did not wake"
+    check (bufRefs root = 1 && bufFrozenRefs data = 1) "unread grants survived close"
+    bufRelease root
+    bufFrozenRelease data
+
+let private routeServer (rx, tx) =
+    check (syncUntil (endpointRecvEvent rx) (deadlineInMs 2000L<ms>) = ENDPOINT_CLOSED &&
+           endpointTrySend tx 1 = ENDPOINT_CLOSED) "abandoned handoff kept server alive"
+
+let private routeRecipient (rx, finish) =
+    // Keep this recipient alive without ever taking its queued route.
+    check (syncUntil (endpointRecvEvent finish) (deadlineInMs 3000L<ms>) = 1 &&
+           endpointTryRecv rx = ENDPOINT_CLOSED) "abandoned handoff delivery"
+
+let private exerciseBackpressure () =
+    let cpu = if rtOnlineCpus > 1 then 1 else 0
+    let heap = heapSize 262144L<bytes>
+    let stack = 65536L<bytes>
+    for i = 1 to 4 do
+        let struct (ctl, tx, rx) = endpointCreate 8
+        let worker = spawnWithEndpointWiring "pressure" cpu heap stack
+                         (fun id -> Some (endpointMoveSend tx id false)) pressureWriter
+        check (worker <> 0L<procidentity> && rtProcWindowPages worker > 0) "pressure spawn"
+        let d = deadlineInMs 2000L<ms>
+        let mutable blocked = false
+        while not blocked && not (deadlinePassed d) do
+            let stats = rtProcScopedStats worker
+            blocked <- stats.Serial > 0 && stats.Dispatches > 0L && not stats.Runnable &&
+                       (rtCpuSchedSnapshot cpu).RunningPid <> procIdentityPid worker
+            if not blocked then yield_ ()
+        check blocked "pressure sender not blocked"
+        if i % 2 = 0 then check (endpointCloseRecv rx) "pressure receive close"
+        else check (endpointRevoke ctl) "pressure revoke"
+        waitForExit worker
+        check (not (endpointRevoke ctl)) "pressure stale revoke"
+
+    // Pending grants on a closed route must disappear without invalidating
+    // accepted grants or a sibling channel to the same recipient.
+    let struct (_, send, recv) = endpointCreate 16
+    let struct (_, sibling, other) = endpointCreate 8
+    let root = bufAllocPrivate 16<bytes>
+    let data = makeData ()
+    let offer () = bufRegionSend send root 0<bytes> 1<bytes> bufRegionRead
+    let kept = offer ()
+    check (endpointTryRecv recv = int kept && bufRegionTake recv kept) "region import"
+    let queued = offer ()
+    check (queued <> 0<bufregion> && bufRefs root = 3 &&
+           bufFrozenSend4 send bytesKind 0 data 0 && bufFrozenSend4 sibling bytesKind 0 data 0 &&
+           bufFrozenRefs data = 3) "sibling grants"
+    check (endpointCloseRecv recv && bufRefs root = 2 && not (bufRegionRevoke queued) &&
+           bufRegionRelease kept && bufRefs root = 1 && bufFrozenRefs data = 2) "disconnect scope"
+    let struct (_, _, token, _) = endpointTryRecv4 other
+    let received = bufFrozenReceive other token
+    check (received = data && endpointCloseRecv other) "sibling lost grant"
+    bufFrozenRelease received
+    bufFrozenRelease data
+    bufRelease root
+    check (bufFrozenRefs data = 0 && bufValid root = 0) "accepted grants leaked"
+
+    let struct (ctl, via, input) = endpointCreate 8
+    let struct (_, finish, wait) = endpointCreate 2
+    let struct (_, requests, serverIn) = endpointCreate 8
+    let struct (_, serverOut, replies) = endpointCreate 8
+    let server = spawnWithEndpointWiring "route-server" cpu heap stack
+                     (fun id -> Some (endpointMoveRecv serverIn id false, endpointMoveSend serverOut id false))
+                     routeServer
+    let dest = spawnWithEndpointWiring "route-recipient" cpu heap stack
+                   (fun id -> Some (endpointMoveRecv input id false, endpointMoveRecv wait id false))
+                   routeRecipient
+    check (server <> 0L<procidentity> && dest <> 0L<procidentity> &&
+           endpointIntroduce via 1 0 requests replies && endpointRevoke ctl) "handoff setup"
+    waitForExit server
+    check (endpointTrySend finish 1 = 1) "handoff recipient died"
+    waitForExit dest
+    putS "[CAP] PASS blocked writer wake, scoped grant discard and abandoned handoff\n"
+
 let private exercise env restricted =
     expectText (describe env -1) "Environment/1"
     expectText (byName env "service" (Word 1L)) "storage"
@@ -445,6 +536,7 @@ let private exerciseMemory local wrapped =
 let private run (image, wasm) =
     takeImages image wasm
     checkGrantChannel ()
+    exerciseBackpressure ()
     exerciseDeath image
     let a = start image wasm false
     let b = start image None true

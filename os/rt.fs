@@ -68,7 +68,8 @@ let bytesCopyOut (src: KPtr) (n: int<bytes>) : byte[] =
 
 // ---- shared: per-CPU blocks and the CPU index ----
 // Raw runtime area, established before the scheduler starts.
-//   page 0: +0 lock, +8 CPUs registered, +256..+511 LAPIC id -> index + 1.
+//   page 0: +0 lock, +8 CPUs registered, +16 memory-pressure epoch,
+//           +256..+511 LAPIC id -> index + 1.
 //   page 1: per-CPU blocks, starting with ctx and the save area for cpuEnterCode.
 //   page 2: one 24-byte cell per allocatable vector: count, waiter, consumed count.
 //   page 3 onward: packed process slots. Wait cells remain at fixed addresses
@@ -83,6 +84,11 @@ let private procBlocksOffset = 12288<bytes>
 let mutable private rtArea = kptrNull
 
 let rtAreaGet () : KPtr = rtArea
+
+// Shared outside the heap graph. The IPC allocator serializes publishers;
+// consumers sample once per low-memory episode at a GC-safe boundary.
+let internal rtGcPressureSignal epoch = kWr64 (rtAreaGet ()) 16<bytes> (int64 epoch)
+let private rtGcPressureEpoch () = kRd64 (rtAreaGet ()) 16<bytes>
 
 let rtLock (a: KPtr) =
     while kXchg64 a 0<bytes> 1L <> 0L do Raw.pause ()
@@ -256,6 +262,7 @@ let rtCtxBytes = 1568L                  // RuntimeContext size: heap base = ctx 
 //   +40 pressure at last collection, +48 idle disabled, +56 idle collections,
 //   +64 measured explicit collections, +72 max measured ticks, +80 total ticks,
 //   +88 policy override enabled, +96 last live bytes, +104 pressure collections,
+//   +112 adaptive budget, +120 observed shared memory-pressure epoch,
 //   +128..1151 last 128 explicit pause ticks.
 //   +2040 argument, +2048..3615 isolated context for synchronous scalar boxes.
 // Only explicit collections can be timed here; allocation-triggered collections
@@ -348,7 +355,7 @@ let rtProcRunnable (pid: Pid) : bool =
     p > 0 && p < rtMaxPids && Raw.rd64 (rtProcRec p) = rtProcReady
 let rtProcCpu (pid: Pid) : int = int (Raw.rd64 (rtProcRec (int pid) + 72L))
 
-/// Scheduler-only publication while holding the process slot lock.
+/// Published only by the assigned scheduler during the switch sequence.
 let rtProcMarkRunning (pid: Pid) = Raw.wr64 (rtProcRec (int pid)) rtProcRunning
 
 // OS proc block: IPC occupies 0..63, the wait cell starts at 64, and
@@ -390,14 +397,47 @@ let private schedProcState (block: KPtr) = overlay<SchedProcState> (kAdd block 1
 
 let rtTimerQueueHead (cpu: int) = kAdd (perCpuBlock cpu) 128<bytes>
 
-/// Check the current slice without signaling or forcing a context switch.
-/// The elapsed allowance and ready-sync count both restart at each dispatch.
+// One bit per published process, never for an unfinished reservation.
+// Writers serialize on the slot lock. A set bit is stable for the owning
+// scheduler: only it can retire that process, and there is no migration.
+let internal rtResidents cpu = kAdd (perCpuBlock cpu) 136<bytes>
+
+let private rtSetResident cpu pid live =
+    let map = rtResidents cpu
+    let off = (pid >>> 6) * 8<bytes>
+    let mask = 1L <<< (pid &&& 63)
+    let old = kRd64 map off
+    kWr64 map off (if live then old ||| mask else old &&& ~~~mask)
+
+// The ISR still uses 3 -> 1. Ring wakes publish the timestamp and the
+// signal in one aligned store so the scheduler never pairs a new wake with
+// a previous timestamp. Reserve words 0..3 for the original wait protocol.
+let internal rtSignalWaiter (pid: int) =
+    let cell = rtWaitCell (pid * 1<pid>)
+    if kRd64 cell 0<bytes> = 3L then kWr64 cell 0<bytes> (int64 (cycles ()) ||| 4L)
+
+let private rtReadyAge block wait since at =
+    if wait = 0L || wait = 2L then max 0L<tsc> (at - since)
+    else
+        let overdue = deadlineOverdueCycles (rtWaitDeadline (waitCellOf block)) at
+        if wait = 1L || wait = 3L then overdue
+        else max overdue (max 0L<tsc> (at - wait * 1L<tsc>))
+
+/// Explicit checkpoints and every eighth ready poll also service overdue
+/// local deadlines. A long slice must not delay a short timer, but waking
+/// from a block should not itself force an immediate second switch.
 let rtCheckpointDue (readySync: bool) =
-    let mutable c = schedCpuState (perCpuBlock (cpuIndex ()))
+    let cpu = cpuIndex ()
+    let mutable c = schedCpuState (perCpuBlock cpu)
     if c.SliceUs = 0L<us> then false // idle context
     else
         if readySync then c.SyncRun <- c.SyncRun + 1L
-        c.SyncRun >= 64L || cycles () - c.RunSince >= (int64 c.SliceUs * lyrTimeRate ()) * 1L<tsc>
+        let at = cycles ()
+        if c.SyncRun >= 64L || at - c.RunSince >= (int64 c.SliceUs * lyrTimeRate ()) * 1L<tsc> then true
+        elif readySync && c.SyncRun &&& 7L <> 0L then false
+        else
+            let first = kRd32 (rtTimerQueueHead cpu) 0<bytes>
+            first <> 0 && deadlineOverdueCycles (rtWaitDeadline (rtWaitCell (first * 1<pid>))) at >= 0L<tsc>
 
 /// Begin measuring capacity even if no proc is runnable yet.
 let rtSchedStart (cpu: int) =
@@ -479,6 +519,7 @@ let private rtHeapNew area pool (hs: HeapSize) count : struct (int64 * int64) =
         else
             let meta = win + (int64 count - 1L) * pageSizeL
             kZero (kptrOf meta) (pageSize * 1<bytes>)
+            Raw.wr64 (meta + 120L) (rtGcPressureEpoch ())
             Raw.wr64 (ctx + int64 rtHostEmbedder) meta
             Raw.wr64 (ctx + int64 rtHostBootInfo) (Raw.ctxRead64 rtHostBootInfo)
             struct (ctx, win)
@@ -628,8 +669,11 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
             rtAdoptAll ctx (pid * 1<pid>)
             let mutable stats = schedProcState (procBlockOf (pid * 1<pid>))
             stats.SliceUs <- slice
+            rtLock a
             stats.ReadySince <- cycles ()
             Raw.wr64 r rtProcReady
+            rtSetResident target pid true
+            rtUnlock a
             // A remote child may already have exited when the caller resumes.
             identity
 
@@ -725,12 +769,8 @@ let rtDispatch (cpu: int) (pid: Pid) (wait: int64) : bool =
     let seq = c.Seq
     c.Seq <- seq + 1L
     let at = cycles ()
-    // Wait-word 1 means signaled; IRQs and rings do not timestamp the signal.
-    // Do not report its entire sleep, or a fictitious zero, as ready latency.
-    let ready =
-        if wait = 1L then -1L<tsc>
-        elif wait = 3L then deadlineOverdueCycles (rtWaitDeadline (waitCellOf block)) at
-        else max 0L<tsc> (at - s.ReadySince)
+    // IRQs have no timestamp. Only a missed deadline gives a lower bound.
+    let ready = rtReadyAge block wait s.ReadySince at
     if ready >= 0L<tsc> then
         s.ReadySamples <- s.ReadySamples + 1L
         s.ReadyTotal <- s.ReadyTotal + ready
@@ -738,7 +778,8 @@ let rtDispatch (cpu: int) (pid: Pid) (wait: int64) : bool =
     if c.Since = 0L<tsc> then c.Since <- at // direct runtime dispatch (without procSchedule)
     c.Slices <- c.Slices + 1L
     s.Slices <- s.Slices + 1L
-    Raw.wr64 r rtProcRunning
+    rtProcMarkRunning pid
+    kWr64 (waitCellOf block) 0<bytes> 2L
     Raw.wr64 blk (Raw.ctxBase ())
     c.SliceUs <- s.SliceUs
     c.SyncRun <- 0L
@@ -768,6 +809,7 @@ let rtRetire (pid: Pid) =
     ipcClearProc (int pid)
     let a = kptrOf (rtProcAreaGet ())
     rtLock a
+    rtSetResident (rtProcCpu pid) (int pid) false
     rtReleaseAdmission a (rtProcRec (int pid)) rtProcDead
     rtUnlock a
 
@@ -784,9 +826,8 @@ type CpuSchedStats =
       RunningPid: Pid }
 
 /// Counters belong to one spawn serial. Serial=0 means no live proc in the slot.
-/// Ready samples cover first dispatch, cooperative requeues and deadline wakes,
-/// not untimestamped ring/IRQ signals. PendingTicks is a lower bound on the
-/// current runnable interval (zero for a signal with no expired deadline).
+/// Ready samples cover first dispatch, cooperative requeues, deadlines and
+/// ring wakes. Untimestamped IRQ wakes only provide a lower bound when late.
 [<Struct>]
 type ProcSchedStats =
     { Serial: int
@@ -819,12 +860,14 @@ let rtCpuSchedSnapshot (cpu: int) : CpuSchedStats =
     { OnlineTicks = if since = 0L<tsc> then 0L<tsc> else max 0L<tsc> (now - since)
       BusyTicks = busy; Dispatches = slices; RunningPid = running }
 
+let private rtNoProcStats () : ProcSchedStats =
+    { Serial = 0; Cpu = -1; Dispatches = 0L; RunTicks = 0L<tsc>; MaxSliceTicks = 0L<tsc>
+      ReadySamples = 0L; ReadyTicks = 0L<tsc>; MaxReadyTicks = 0L<tsc>
+      Runnable = false; PendingTicks = 0L<tsc> }
+
 let rtProcSchedSnapshot (pid: Pid) : ProcSchedStats =
     let p = int pid
-    let mutable ss =
-        { Serial = 0; Cpu = -1; Dispatches = 0L; RunTicks = 0L<tsc>; MaxSliceTicks = 0L<tsc>
-          ReadySamples = 0L; ReadyTicks = 0L<tsc>; MaxReadyTicks = 0L<tsc>
-          Runnable = false; PendingTicks = 0L<tsc> }
+    let mutable ss = rtNoProcStats ()
     if p > 0 && p < rtMaxPids then
         let area = kptrOf (rtProcAreaGet ())
         let r = rtProcRec p
@@ -863,10 +906,7 @@ let rtProcSchedSnapshot (pid: Pid) : ProcSchedStats =
                     total <- s.ReadyTotal
                     longest <- s.ReadyMax
                     let wait = if ready then kRd64 cell 0<bytes> else 0L
-                    let age =
-                        if not ready then -1L<tsc>
-                        elif wait = 3L || wait = 1L then deadlineOverdueCycles (rtWaitDeadline cell) now
-                        else now - s.ReadySince
+                    let age = if ready then rtReadyAge block wait s.ReadySince now else -1L<tsc>
                     runnable <- ready && (wait <> 3L || age >= 0L<tsc>)
                     pending <- max 0L<tsc> age
                 ss <-
@@ -875,6 +915,27 @@ let rtProcSchedSnapshot (pid: Pid) : ProcSchedStats =
                       Runnable = runnable; PendingTicks = pending }
         rtUnlock area
     ss
+
+/// Supervisors keep the identity returned by spawn. Never report the new
+/// occupant of a reused slot as the old worker.
+let rtProcScopedStats (id: ProcIdentity) : ProcSchedStats =
+    let s = rtProcSchedSnapshot (procIdentityPid id)
+    if s.Serial = int (int64 id >>> 32) then s else rtNoProcStats ()
+
+/// Committed stack and heap pages including guard and runtime metadata.
+let rtProcWindowPages (id: ProcIdentity) =
+    let p = int (procIdentityPid id)
+    let serial = int (int64 id >>> 32)
+    if p <= 0 || p >= rtMaxPids || serial <= 0 then 0
+    else
+        let area = kptrOf (rtProcAreaGet ())
+        let r = rtProcRec p
+        rtLock area
+        let pages =
+            if Raw.rd64 r = rtProcReserved || ipcSerialOfPid p <> serial then 0
+            else int (Raw.rd64 (r + 48L) + Raw.rd64 (r + 64L))
+        rtUnlock area
+        pages
 
 // ---- CPUs and isolated procs ----
 /// On the BSP: build CPU cpu's own heap with entry copied in and a fresh stack, into its
@@ -898,6 +959,7 @@ let startCpu (cpu: int) (hs: HeapSize) ([<HeapEntry>] entry: ProcEntry) : unit =
 // ---- boot: Raw.scratch's region ----
 /// Wire the runtime's kernel allocator before starting a scheduler or proc.
 let rtMemoryInit (pool: PagePool) : unit =
+    if 136 + 8 * ((rtMaxPids + 63) / 64) > rtCpuBlockBytes then kernelPanic "[RT] CPU bitmap overflow"
     let scratch = pagePoolAllocK pool 64<pages> 1<pages>
     let tableBytes = 256<bytes> + rtMaxPids * int rtProcRecBytes * 1<bytes>
     let area = pagePoolAllocK pool (bytesToPagesCeil (bytesI64 tableBytes)) 1<pages>
@@ -1127,6 +1189,7 @@ let rtGcAdaptBudget (b: int64) : unit =
 /// no timing hook. Record before draining, whose releases may themselves GC.
 let rtGcCollectMeasured (idle: bool) : unit =
     let b = rtHeapBlock ()
+    Raw.wr64 (b + 120L) (rtGcPressureEpoch ())
     let start = Raw.rdtsc ()
     Raw.gcCollect () |> ignore
     let elapsed = max 0L (Raw.rdtsc () - start)
@@ -1170,7 +1233,9 @@ let rtGcSafePoint () : unit =
         let threshold = if override_ then Raw.rd64 (b + 16L) else max 1L ((budget - live) / 2L)
         let pressure = max 0L (Raw.rd64 (b + 24L) - Raw.rd64 (b + 40L))
         let heapWants = if override_ then used + pressure > threshold else used - live >= threshold
-        let pressureWants = not override_ && pressure >= 1048576L
+        let pressureWants =
+            not override_ && (pressure >= 1048576L ||
+                (rtGcPressure () > 0L && Raw.rd64 (b + 120L) <> rtGcPressureEpoch ()))
         if threshold > 0L && (heapWants || pressureWants) then
             if pressureWants then Raw.wr64 (b + 104L) (Raw.rd64 (b + 104L) + 1L)
             rtGcCollectMeasured true

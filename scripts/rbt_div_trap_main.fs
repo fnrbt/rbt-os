@@ -238,6 +238,59 @@ let schedulerTest () =
 let pressureWorker (v: int) =
     if v <> 7 then kernelPanic "pressure worker payload"
 
+let private abandonRun () =
+    let owner = bufOwn 8192
+    if owner.BufH = 0 then kernelPanic "pressure cleaner setup"
+    bufWr32 owner.BufH 0 17
+
+let private pressureObserver () =
+    abandonRun ()
+    yieldProc ()
+    let before = gcIdleCollections ()
+    rtGcSafePoint ()
+    rtGcSafePoint ()
+    if rtGcPressure () <> 0L || gcIdleCollections () <> before + 1 then
+        kernelPanic "pressure epoch not observed exactly once"
+
+let private pressureBuffers (pool: PagePool) =
+    let baseline = pageFreeCount ()
+    let buffers = bufLive
+    let holders = bufHLive
+    let cached = bufAlloc 16384
+    if cached = 0 then kernelPanic "pressure cache setup"
+    bufRelease cached
+    let held = RbtLayerTest.holdPages pool
+    // A four-page cache entry must be available to the two-page class.
+    let small = bufAllocTry 8192
+    if small = 0 || pageFreeCount () <> 2 then kernelPanic "pressure cache unavailable"
+    bufRelease small
+    if pageFreeCount () <> 4 then kernelPanic "low-memory pages recached"
+    abandonRun ()
+    let pinned = bufAllocTry 8192
+    let before = gcCollections ()
+    if pinned = 0 || pageFreeCount () <> 0 || bufAllocTry 4096 <> 0 ||
+       gcCollections () <> before then kernelPanic "pressure try-only contract"
+    let replacement = bufAlloc 8192
+    if replacement = 0 || gcCollections () <= before || bufValid pinned <> 1 then
+        kernelPanic "pressure cleaner retry"
+    bufRelease replacement
+    bufRelease pinned
+    RbtLayerTest.releasePages pool held
+    if pageFreeCount () <> baseline || bufLive <> buffers || bufHLive <> holders then
+        kernelPanic "pressure buffer leak"
+    // Force the scatter allocator to obtain a list and at least one
+    // contiguous 2 MiB chunk, then fail without caching the partial run.
+    let reserve = pageAllocContiguousK 514
+    let rest = RbtLayerTest.holdPages pool
+    pageFreeContiguousK reserve 514<pages>
+    if reserve = kptrNull || bufAllocTry 16781312 <> 0 || pageFreeCount () <> 514 ||
+       bufLive <> buffers || bufHLive <> holders then kernelPanic "partial scatter allocation leaked"
+    if msgAlloc -1 <> 0 || msgAlloc 2147483647 <> 0 || msgAllocScoped 2147483647 <> 0 then
+        kernelPanic "message size overflow"
+    RbtLayerTest.releasePages pool rest
+    if pageFreeCount () <> baseline then kernelPanic "message pressure page accounting"
+    putS "[DIVTRAP] pressure: cache reclaim, cleaner retry, scatter rollback and size bounds OK\n"
+
 let pressureTest pool =
     procReapDead ()
     let before = pagePoolFreeCount pool + pageGuardTablePages
@@ -264,6 +317,19 @@ let pressureTest pool =
     RbtLayerTest.releasePages pool held
     if pagePoolFreeCount pool + pageGuardTablePages <> before then kernelPanic "pressure page accounting"
     putS "[DIVTRAP] pressure: native exhaustion, retired stack reclaim and rollback OK\n"
+    bufPoolDrain ()
+    let worker = spawnWith "pressure-bufs" 0 small 65536L<bytes> pool pressureBuffers
+    if worker = 0<pid> || not (procDispatch 0 worker) then kernelPanic "pressure worker"
+    procReapDead ()
+    let observer = spawnProc "pressure-watch" 0 small 65536L<bytes> pressureObserver
+    if observer = 0<pid> || not (procDispatch 0 observer) then kernelPanic "pressure observer"
+    let held = RbtLayerTest.holdPages pool
+    if bufAllocTry 4096 <> 0 || not (procDispatch 0 observer) || pageFreeCount () <> 2 then
+        kernelPanic "pressure epoch failed to release another heap's pages"
+    RbtLayerTest.releasePages pool held
+    procReapDead ()
+    if pagePoolFreeCount pool + pageGuardTablePages <> before then kernelPanic "pressure worker accounting"
+    putS "[DIVTRAP] pressure: cross-heap low-memory collection OK\n"
 
 let main () : int64 =
     uartInit ()

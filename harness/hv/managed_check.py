@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Check lifecycle isolation and the two actual backing images after QEMU exits."""
+import hashlib
+import os
 import re
 import sys
 from pathlib import Path
 
 
 FAILURE = re.compile(r"(?im)^.*(?:HV-MANAGED-FAIL|Kernel panic|\[PANIC\]|\bOops:|soft lockup|hard LOCKUP).*$")
-MARKER_OFFSET = (2048 + 8) * 512
+PARTITION = 2048 * 512
+MARKER_OFFSET = PARTITION + 8 * 512
 BOOT_ID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+STRESS = os.environ.get("MANAGED_STRESS") == "1"
 
 
 def require(condition, message):
@@ -66,7 +70,7 @@ def check_persisted(guest, last, persisted):
             f"guest {guest}: disk counter {persisted}, last heartbeat {last}")
 
 
-def check_records(guest, path, ready, beats, persisted):
+def check_records(guest, path, ready, beats, persisted, partition=PARTITION):
     # The Linux boot UUID comes from the console, not the disk. Reconstruct
     # every committed record independently, including the last write if a
     # reset reached the disk before its serial acknowledgement.
@@ -75,9 +79,9 @@ def check_records(guest, path, ready, beats, persisted):
         cpu = 0 if int(beat[1]) in first else 1
         require(f"HV-MANAGED-IO cpu={cpu} ping=2 HV-HEARTBEAT " in beat[0],
                 f"guest {guest}: missing CPU {cpu} network/disk completion at {beat[1]}")
-    require(persisted < 1024, f"guest {guest}: record log exceeds disk")
+    require(persisted < (896 if STRESS else 1024), f"guest {guest}: record log exceeds its grant")
     with open(path, "rb") as image:
-        image.seek(2048 * 512 + 8192)
+        image.seek(partition + 8192)
         for i, entry in enumerate(ready):
             end = int(ready[i + 1][2]) if i + 1 < len(ready) else persisted
             for n in range(int(entry[2]) + 1, end + 1):
@@ -86,6 +90,46 @@ def check_records(guest, path, ready, beats, persisted):
                 require(image.read(8192) == expected,
                         f"guest {guest}: corrupt or foreign record {n} from boot {entry[3]}")
     print(f"guest {guest}: verified {persisted} private 8 KiB records across {len(ready)} boot(s), CPU hotplug and gateway echoes")
+
+
+def check_resets(log, guest, path, boots, nested=False, partition=PARTITION):
+    warning = re.search(r'(?m)^.*(?:WARNING: CPU|BUG:|Call Trace:|cut here|hard LOCKUP|soft lockup).*$', log)
+    require(not warning, warning[0] if warning else 'kernel warning')
+    prefix = rf'\[G{guest}\] ' if nested else ''
+    device = r'00:02\.0' if nested else r'01:00\.0'
+    expected = [r'HV-HOTPLUG-OFFLINE cpu=1 direct-read=ok', r'HV-HOTPLUG-ONLINE cpu=1 direct-read=ok']
+    expected += [rf'HV-PCI-RING {stage} cpu=1 rx=[1-9]\d* tx=[1-9]\d*' for stage in ('rx', 'tx', 'restore')]
+    expected += [r'HV-PCI-LOAD round=1 passes=([2-9]|[1-9]\d+) bytes=131072',
+                 r'HV-PCI-FLR cpu=1 status=0 queue=[1-9]\d* rx=[1-9]\d*',
+                 rf'HV-PCI-RESET-OK round=1 cpu=1 rescan=0000:{device} direct-read=ok ping=ok',
+                 r'HV-PCI-DATA sha256=[0-9a-f]{64}', rf'HV-MANAGED-READY id={guest} .*']
+    records = re.findall(rf'(?m)^{prefix}(HV-(?:PCI-|HOTPLUG-|MANAGED-READY ).*)$', log)
+    require(len(records) == boots * len(expected), f'guest {guest}: incomplete PCI reset records: {records}')
+    for record, pattern in zip(records, expected * boots):
+        require(re.fullmatch(pattern, record), f'guest {guest}: expected {pattern}, got {record}')
+    with open(path, 'rb') as image:
+        image.seek(partition + 7 * 1024 * 1024)
+        digest = hashlib.sha256(image.read(131072)).hexdigest()
+    require(records[-2] == 'HV-PCI-DATA sha256=' + digest, f'guest {guest}: corrupt post-FLR payload')
+    print(f'guest {guest}: {boots} live queue reset/FLR cycles; private 128 KiB payload intact')
+
+
+def check_resources(log, boots):
+    # The manager always retires guest 0 before shutting down guest 1.
+    # Reconcile each boot independently: an aggregate can conceal a lost
+    # vCPU report at reset followed by a stale duplicate at shutdown.
+    stops = list(re.finditer(r'(?m)^\[HV\] VM stopped state=\d+ exits=0x(?:0x)?([0-9a-f]+) free pages=(\d+)$', log))
+    require(len(stops) == boots + 1, 'missing VM stop counters')
+    for i, stop in enumerate(stops):
+        guest = int(i == boots)
+        end = stops[i + 1].start() if i < boots else len(log)
+        rows = re.findall(r'(?m)^\[HV\] exit reasons vm=(\d+) vcpu=(\d+)((?: \d+=0x[0-9a-f]+)+)$',
+                          log[stop.end():end])
+        require([(int(vm), int(cpu)) for vm, cpu, _ in rows] == [(guest, 0), (guest, 1)],
+                f'guest {guest}: missing or out-of-order vCPU exit reports')
+        totals = [sum(int(word.split('=')[1], 16) for word in row.split()) for _, _, row in rows]
+        require(min(totals) > 0 and sum(totals) == int(stop[1], 16), f'guest {guest}: inconsistent VM exit total')
+        print(f'guest {guest} boot {1 if guest else i + 1}: vCPU exits={totals}, L1 free pages={stop[2]}')
 
 
 def nested(logpath, disk0, disk1, domains, pci, boots, mode=None, *previous):
@@ -124,6 +168,8 @@ def nested(logpath, disk0, disk1, domains, pci, boots, mode=None, *previous):
                          log[positions["destroyed 1"]:positions["PASS"]])
     require(returned and int(returned[1]) <= 0, "missing or incomplete managed guest page recovery")
     print(f"manager: unreclaimed pages={returned[1]}")
+    if STRESS:
+        check_resources(log, boots)
     cow = mode in ("fresh", "rollback")
     if mode == "rollback":
         require("[HV] COW guest 0 rolled back" in log, "composer did not roll back guest 0")
@@ -156,10 +202,13 @@ def nested(logpath, disk0, disk1, domains, pci, boots, mode=None, *previous):
                         "guest 0's old boot ran after it was held for forced power cycle")
                 positions["reset boot ready"] = ready[1].start()
                 positions["power-cycle boot ready"] = ready[2].start()
-        persisted = disk_counter(guest, path, 0 if cow else MARKER_OFFSET)
+        partition = 20480 * 512 if guest == 1 and mode == 'shared-nvme' else PARTITION
+        persisted = disk_counter(guest, path, 0 if cow else partition + 8 * 512)
         check_persisted(guest, last, persisted)
         if boots == 3 and not cow:
-            check_records(guest, path, ready, beats, persisted)
+            check_records(guest, path, ready, beats, persisted, partition)
+            if STRESS:
+                check_resets(log, guest, path, len(ready), nested=True, partition=partition)
         print(f"guest {guest}: {len(beats)} durable heartbeats, offline counter {persisted}")
 
     both_live = log[max(ready_ends):positions["ready both"]]
