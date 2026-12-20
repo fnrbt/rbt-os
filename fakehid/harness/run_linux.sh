@@ -12,7 +12,8 @@
 #   GSI         touchpad aux GSI (default 20 on pc, 19 on q35)
 #   GESTURE     gesture script (default fakehid/harness/gestures/basic.gesture)
 #   MODEL_SO    model (default fakehid/Native/bin/Release/net10.0/linux-x64/publish/libfakehid_model.so)
-#   MODEL_ARGS  extra model flags
+#   MODEL_ARGS  extra model flags. For split scans and extended feature IDs:
+#               "--rdesc $PWD/fakehid/harness/gestures/hybrid.rdesc"
 #   IRQ_MODE    apic (default: touchpad Interrupt() on the aux GSI) | gpio
 #               (GpioInt on a PCH GPIO pad, INTC1055 controller on the aux GSI)
 #   ICOUNT      default shift=1,sleep=off ("off" disables)

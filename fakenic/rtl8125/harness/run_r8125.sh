@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux oracle for the fakenic RTL8125B model: boot a busybox initrd guest with
+# Linux oracle for RTL8125B or RTL8168H/8111H: boot a busybox initrd guest with
 # the host's r8169.ko (+ realtek.ko PHY driver, phylink.ko, rtl8125b-2.fw) on
 # Q's fsc-pci-model device (+ QEMU user-net), run the acceptance sequence,
 # then judge with r8169_verdict.py (strict).
@@ -13,6 +13,7 @@
 #   TESTS       default "probe link ethtool net dhcp bulk offload role forced flap rpm suspend stats reload"
 #   SOAK_S      soak seconds of guest time (default 120)
 #   BULK_MB     TCP bulk size per direction (default 8)
+#   RTL_CHIP    8125b (default) | 8168h (gigabit MAC/PHY, 16-bit interrupt registers)
 #   MODEL_ARGS  extra model args (e.g. --link-speed 1000); --hw-lint is always on
 #   MODEL_SO    model library (default fakenic/NativeRtl8125/out/libfakenic_rtl8125.so)
 #   TIMEOUT     host safety timeout seconds (default 300; 1800 when TESTS has soak).
@@ -32,6 +33,12 @@ NAME="${NAME:-r8125-$$}"
 MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
 IRQ="${IRQ:-msix}"
+RTL_CHIP=${RTL_CHIP:-8125b}
+case "$RTL_CHIP" in
+    8125b) device=0x8125 ;;
+    8168h) device=0x8168 ;;
+    *) echo "unsupported RTL_CHIP=$RTL_CHIP" >&2; exit 2 ;;
+esac
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
 TESTS="${TESTS:-probe link ethtool net dhcp bulk offload role forced flap rpm suspend stats reload}"
 SOAK_S="${SOAK_S:-120}"
@@ -90,7 +97,7 @@ for m in llc/llc 802/stp 802/garp 802/mrp 8021q/8021q; do
     zstd -q -d -c "$KN/$m.ko.zst" >"$I/mods/$(basename $m).ko" 2>/dev/null || rm -f "$I/mods/$(basename $m).ko"
 done
 # the firmware exactly as the distro ships it (zstd; FW_LOADER_COMPRESS_ZSTD=y)
-cp "$FW_DIR/rtl_nic/rtl8125b-2.fw.zst" "$I/lib/firmware/rtl_nic/" || exit 3
+cp "$FW_DIR/rtl_nic/rtl$RTL_CHIP-2.fw.zst" "$I/lib/firmware/rtl_nic/" || exit 3
 cp "$H/r8125_guest.sh" "$I/bin/r8125_guest.sh"
 cp "$H/udhcpc.script" "$I/bin/udhcpc.script"
 cat >"$I/init" <<EOF2
@@ -117,7 +124,7 @@ chmod +x "$I/init"
 rm -rf "$I"
 
 DEVPROPS="model=$W/model.so,netdev=n0,mac=$MAC,log=$W/model.log,addr=03.0"
-ARGS="--hw-lint ${MODEL_ARGS:-}"
+ARGS="--hw-lint ${MODEL_ARGS:-} --device-id $device"
 EXTRA_APPEND=""
 case "$IRQ" in
     msi) ARGS="$ARGS --no-msix" ;;
@@ -144,7 +151,7 @@ end=$(date +%s.%N)
 elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
 kill $PEER $CTL 2>/dev/null; wait $PEER $CTL 2>/dev/null
 echo "workdir=$W machine=$MACHINE smp=$SMP irq=$IRQ icount=${ICOUNT:-off} qemu_rc=$qrc elapsed=${elapsed}s"
-python3 -I "$H/r8169_verdict.py" "$W" --tests "$TESTS" --irq "$IRQ" --machine "$MACHINE" --json "$W/verdict.json" | tee "$W/verdict.txt"
+python3 -I "$H/r8169_verdict.py" "$W" --chip "$RTL_CHIP" --tests "$TESTS" --irq "$IRQ" --machine "$MACHINE" --json "$W/verdict.json" | tee "$W/verdict.txt"
 rc=${PIPESTATUS[0]}
 echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
 echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"

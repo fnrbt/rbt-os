@@ -123,14 +123,6 @@ let private wakeCycle (halt: CodePtr) (wait: IrqWait) (pin: int<regoff>) (redir:
         logCycle cycle; putS (if cleared then " disarmed\n" else " failed: alarm still enabled or pending\n")
         woke && cleared
 
-let private pm1aEventPort (f: KPtr) (length: int<bytes>) =
-    let legacy = u32ToI64 (kRd32 f 56<bytes>)
-    let port =
-        if legacy <> 0L then legacy
-        elif length >= 160<bytes> && kRd8 f 148<bytes> = 1 then kRd64 f 152<bytes>
-        else 0L
-    if port > 0L && port <= 0xFFFCL then ioPortOf (int port) else ioPortOf 0
-
 let private runWake (cmos: IoPort) (pm: IoPort) (enOff: int<regoff>) (sci: int) =
     let gsi = if sci < 16 then acpiIsoGsi.[sci] else sci
     let iso = if sci < 16 then acpiIsoFlags.[sci] else 0
@@ -174,8 +166,8 @@ let private fixedRtcPm1 (fadt: PAddr) (pm1a: int) (bootArch: int) =
         if length < 116<bytes> || flags &&& ((1 <<< 6) ||| (1 <<< 20)) <> 0 ||
            (bootArch >= 0 && bootArch &&& (1 <<< 5) <> 0) then None
         else
-            let pm = pm1aEventPort f length
-            if pm = ioPortOf 0 || kRd8 f 88<bytes> <> 4 then None
+            let pm = AcpiSvc.fadtIoAddr f 56<bytes> 148<bytes>
+            if pm = ioPortOf 0 || int pm > 0xFFFC || kRd8 f 88<bytes> <> 4 then None
             else Some (pm, kRd16 f 46<bytes>)
 
 let bootWakeTest (cmos: IoPort) =
@@ -246,6 +238,33 @@ let private s3RestorePci (devices: Bdf[]) (state: KPtr) =
         let irq = pciRd32 b 0x3C<regoff>
         if irq &&& 255 <> line then pciWr32 b 0x3C<regoff> ((irq &&& ~~~255) ||| line)
 
+// This session owns the fixed-register blocks exclusively. RTC is its
+// only wake source: like ACPICA's legacy sleep path, mask runtime GPEs
+// before clearing pending events, then restore their enables before _WAK.
+type private S3GpeBank = { Port: IoPort; Enables: int[] }
+
+let private s3GpeBank f legacy gas length =
+    let bytes = kRd8 f length
+    let port = AcpiSvc.fadtIoAddr f legacy gas
+    if bytes <> 0 && (bytes % 2 <> 0 || port = ioPortOf 0 || int port + bytes > 65536) then
+        kernelPanic "S3 requires complete I/O GPE banks"
+    { Port = port; Enables = Array.zeroCreate (bytes / 2) }
+
+let private s3MaskGpes (bank: S3GpeBank) =
+    let n = bank.Enables.Length
+    for i = 0 to n - 1 do
+        let offset = (n + i) * 1<regoff>
+        bank.Enables.[i] <- ioRd8 bank.Port offset
+        ioWr8 bank.Port offset 0
+    for i = 0 to n - 1 do ioWr8 bank.Port (i * 1<regoff>) 0xFF
+
+let private s3RestoreGpes (bank: S3GpeBank) =
+    let n = bank.Enables.Length
+    for i = 0 to n - 1 do
+        let offset = (n + i) * 1<regoff>
+        ioWr8 bank.Port offset bank.Enables.[i]
+        if ioRd8 bank.Port offset <> bank.Enables.[i] then kernelPanic "S3 GPE enable restore failed"
+
 [<Struct>]
 type private S3Method = { Name: string; Node: int }
 
@@ -267,6 +286,9 @@ type S3Session = private {
     Event: IoPort
     Control: IoPort
     SleepType: int
+    WorkingType: int
+    Gpe0: S3GpeBank
+    Gpe1: S3GpeBank
     Devices: Bdf[]
     PciState: KPtr
     PciPages: int
@@ -280,6 +302,9 @@ let prepareS3Session (session: S3Session) = runSleepMethod session.Transition 3L
 
 let suspendS3Session (session: S3Session) (aps: ApSleepGroup option) =
     runSleepMethod session.Prepare 3L
+    // ACPICA hwxfsleep.c/hwsleep.c: _SST is advisory; failures must
+    // not abort a transition after driver owners have quiesced.
+    AcpiSvc.evalPathInt "\\_SI_._SST" 3 |> ignore
     s3SavePci session.Devices session.PciState
     cpuSleepVector session.Trampoline session.Context
     match aps with
@@ -299,6 +324,8 @@ let suspendS3Session (session: S3Session) (aps: ApSleepGroup option) =
     kWr32 facs 36<bytes> (ospmFlags &&& ~~~1)
     kWr32 facs 12<bytes> (int session.Trampoline)
     ioWr16 pm 0<regoff> s3WakeStatus
+    s3MaskGpes session.Gpe0
+    s3MaskGpes session.Gpe1
     armAlarm cmos pm pm1EnableOff alarm 0 3
     ioWr16 cnt 0<regoff> cmd
     let tsc = hwReadMsr 0x10
@@ -310,8 +337,12 @@ let suspendS3Session (session: S3Session) (aps: ApSleepGroup option) =
     let wake = ioRd16 pm 0<regoff> &&& (s3WakeStatus ||| rtcEvent)
     cmosRead cmos rtcC |> ignore
     let cleared = restoreAlarm cmos pm pm1EnableOff alarm
-    ioWr16 cnt 0<regoff> control
-    ioWr16 pm 0<regoff> s3WakeStatus
+    // Some BIOSes require the S0 sleep type before _WAK. Restore the
+    // previous control word when the optional _S0 package is absent.
+    let working =
+        if session.WorkingType < 0 then control
+        else (control &&& ~~~pm1SleepMask) ||| (session.WorkingType <<< 10)
+    ioWr16 cnt 0<regoff> working
     kWr32 facs 12<bytes> wakeVector
     kWr64 facs 24<bytes> wakeVector64
     kWr32 facs 36<bytes> ospmFlags
@@ -322,7 +353,12 @@ let suspendS3Session (session: S3Session) (aps: ApSleepGroup option) =
     | Some group -> apSleepRestart group
     | None -> ()
     irqRestore enabled
+    AcpiSvc.evalPathInt "\\_SI_._SST" 2 |> ignore
+    s3RestoreGpes session.Gpe0
+    s3RestoreGpes session.Gpe1
     runSleepMethod session.Wake 3L
+    ioWr16 pm 0<regoff> s3WakeStatus
+    AcpiSvc.evalPathInt "\\_SI_._SST" 1 |> ignore
     runSleepMethod session.Transition 0L
 
 let private s3UartNonce (serial: IoPort) =
@@ -548,13 +584,21 @@ let openS3Session (firmware: S3Firmware) (devices: Bdf[]) (phys: PAddr) =
         acpiBringUp ()
         match AcpiSvc.sleepTypes "\\_S3_" with
         | Some (typ, _) when typ <= 7 ->
+            let working =
+                match AcpiSvc.sleepTypes "\\_S0_" with
+                | Some (value, _) when value <= 7 -> value
+                | _ -> -1
+            let f = kvaOfPaddr firmware.Fadt
+            let gpe0 = s3GpeBank f 80<bytes> 220<bytes> 92<bytes>
+            let gpe1 = s3GpeBank f 84<bytes> 232<bytes> 93<bytes>
             let ctx = pageAllocK ()
             let pages = int (bytesToPagesCeil (bytesI64 (devices.Length * pciSaveStride)))
             let pci = pageAllocContiguousK pages
             if ctx = kptrNull || pci = kptrNull then kernelPanic "S3 snapshot allocation failed"
             { Enter = stubInstall "s3-enter" s3Enter []; Context = ctx; Trampoline = phys
               Facs = facs; Cmos = firmware.Cmos; Serial = firmware.Serial
-              Event = pm; Control = cnt; SleepType = typ
+              Event = pm; Control = cnt; SleepType = typ; WorkingType = working
+              Gpe0 = gpe0; Gpe1 = gpe1
               Devices = devices; PciState = pci; PciPages = pages; SavedRegMask = savedMask
               Transition = s3Method "\\_TTS"; Prepare = s3Method "\\_PTS"; Wake = s3Method "\\_WAK" }
         | _ -> failwith "S3 unavailable in the AML namespace"

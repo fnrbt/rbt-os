@@ -829,7 +829,8 @@ let private testEvent (c: TestClient) h =
             c.Phase <- if ok then 0 else c.Modes.Length
             c.Sent <- false
         elif st = -19 then
-            putS "[UVC] TEST GONE"; printMode c.Port c.Iface f w ht interval
+            putS (if c.Bad || seq <> c.Count then "[UVC] TEST FAIL disconnect" else "[UVC] TEST GONE")
+            printMode c.Port c.Iface f w ht interval
             putS " frames="; putd c.Count; nl ()
             c.Gone <- true
             c.Phase <- c.Modes.Length
@@ -849,7 +850,7 @@ let private testLoop (offers, count, cutPort) =
     bufCapStrict ()
     let mutable clients = []
     let mutable live = true
-    let mutable armed = cutPort > 0
+    let mutable cuts = if cutPort > 0 then 2 else 0
     let mutable stale = 0L<sendendpoint>
     let mutable reconnecting = false
     let offerEvent = endpointRecvEvent offers
@@ -868,10 +869,14 @@ let private testLoop (offers, count, cutPort) =
                 putS (if endpointTrySend stale 0 = -2 then "[UVC] TEST STALE" else "[UVC] TEST FAIL stale request accepted")
                 putS " port="; putd port; nl ()
                 reconnecting <- false
-            if modes.Length > 0 then
+            // Only one stream per physical camera is interrupted. An IR
+            // sibling shares the same worker and cannot complete its
+            // queued request after USB removal. Exercise all streams on
+            // the final attachment and leave other cameras running.
+            let cutting = cuts > 0 && port = cutPort
+            if modes.Length > 0 && not (cutting && List.exists (fun c -> c.Port = port) clients) then
                 let limit =
-                    if armed && port = cutPort then
-                        armed <- false
+                    if cutting then
                         stale <- request
                         putS "[UVC] TEST ARMED port="; putd port; nl ()
                         120
@@ -898,7 +903,9 @@ let private testLoop (offers, count, cutPort) =
                     putS "[UVC] TEST FAIL stream closed without terminal\n"
                     c.Phase <- c.Modes.Length
             if c.Phase = c.Modes.Length then
-                if c.Gone && c.Request = stale then reconnecting <- true
+                if c.Gone && c.Request = stale then
+                    cuts <- cuts - 1
+                    reconnecting <- true
                 endpointCloseSend c.Request |> ignore
                 endpointCloseRecv c.Events |> ignore
                 closed <- true

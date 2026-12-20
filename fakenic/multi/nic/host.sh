@@ -47,9 +47,12 @@ dev_os_qemu_args() {
     if [[ -n ${NIC_IRQMAX:-} ]]; then
         printf '%s\n' -fw_cfg "name=opt/fsc/igc_irq,string=$NIC_IRQMAX"
     fi
-    # NIC_FAULT=1: drop one unmask. The dual-fault test requires positive
-    # recovery; the standalone injection remains a negative self-test.
-    [[ "${NIC_FAULT:-0}" = 1 ]] && printf '%s\n' -fw_cfg "name=opt/fsc/igc_fault,string=1"
+    # 1: lost interrupt, 2: TX timeout, 3: hardware reset interrupt.
+    case ${NIC_FAULT:-0} in
+        0) ;;
+        1|2|3) printf '%s\n' -fw_cfg "name=opt/fsc/igc_fault,string=$NIC_FAULT" ;;
+        *) echo "invalid NIC_FAULT" >&2; return 1 ;;
+    esac
 }
 # The netdev test client finishes asynchronously, after "[fsc] Ready."
 dev_os_done() { echo '\[ND\] (ALL PASS|FAIL)'; }
@@ -111,6 +114,13 @@ dev_os_check() {
         echo "FAIL: could not check model log for HWLINT"; fail=1
     fi
     local lost=0
+    if [[ ${NIC_FAULT:-0} = 2 || ${NIC_FAULT:-0} = 3 ]]; then
+        local cause='withholding TX tail'
+        [[ $NIC_FAULT = 3 ]] && cause='asserting DRSTA'
+        grep -Fxq "[I226] fault: $cause" "$L" || { echo "FAIL: no $cause"; fail=1; }
+        [[ $(grep -Fxc '[I226] MAC recovered' "$L") = 1 ]] || { echo "FAIL: expected one MAC recovery"; fail=1; }
+        grep -Fxq '[ND] buffer ownership PASS' "$L" || { echo "FAIL: ownership audit"; fail=1; }
+    fi
     if [[ "${NIC_FAULT:-0}" = 1 ]]; then
         lost=1
         grep -q '\[I226\] fault: dropping one unmask' "$L" || { echo "FAIL: fault not injected"; fail=1; }

@@ -47,6 +47,9 @@ type PtpConfig =
       Script: Script option }
 
 type PtpTouchpad(cfg: PtpConfig, clock: IClock, log: Logger) =
+    do
+        if cfg.Script |> Option.exists (fun s -> s.Frames |> List.exists (fun f -> f.Stick.IsSome)) then
+            invalidArg "Script" "TrackPoint packets require --pad elan"
     let desc = HidDesc.parse cfg.Rdesc
     let reportWith kind usage =
         desc.Fields |> List.tryPick (fun f ->
@@ -80,9 +83,10 @@ type PtpTouchpad(cfg: PtpConfig, clock: IClock, log: Logger) =
     let mutable framesSuppressed = 0
     let scanTime () = (clock.NowNs() / 100_000L) % 65536L
 
-    let buildTouch (fr: Frame) =
+    do if fingersPerReport = 0 then failwith "touch report has no finger collection"
+
+    let buildTouch scan count button (contacts: Contact list) =
         let rb = ReportBuilder(desc, ReportKind.Input, touchId)
-        let contacts = fr.Contacts |> List.truncate fingersPerReport
         contacts |> List.iteri (fun i c ->
             let coll = fingerCollections.[i]
             rb.SetUsage(Usage.Confidence, 1L, coll) |> ignore
@@ -90,9 +94,9 @@ type PtpTouchpad(cfg: PtpConfig, clock: IClock, log: Logger) =
             rb.SetUsage(Usage.ContactId, int64 c.Id, coll) |> ignore
             rb.SetUsage(Usage.X, int64 c.X, coll) |> ignore
             rb.SetUsage(Usage.Y, int64 c.Y, coll) |> ignore)
-        rb.SetUsage(Usage.ScanTime, scanTime ()) |> ignore
-        rb.SetUsage(Usage.ContactCount, int64 contacts.Length) |> ignore
-        rb.SetUsage(Usage.Button 1, (if fr.Button && buttons then 1L else 0L)) |> ignore
+        rb.SetUsage(Usage.ScanTime, scan) |> ignore
+        rb.SetUsage(Usage.ContactCount, int64 count) |> ignore
+        rb.SetUsage(Usage.Button 1, (if button && buttons then 1L else 0L)) |> ignore
         rb.Bytes
 
     let buildMouse (fr: Frame) =
@@ -121,8 +125,19 @@ type PtpTouchpad(cfg: PtpConfig, clock: IClock, log: Logger) =
                 framesSuppressed <- framesSuppressed + 1
                 log ($"""frame n={n} gesture={fr.Gesture} suppressed=surface-switch""")
             else
-                let r = buildTouch { fr with Contacts = contacts }
+                // Hybrid PTP: the descriptor may carry fewer logical
+                // collections than Contact Max. All parts share Scan Time;
+                // only the first part declares the total (including lifts).
+                let scan = scanTime ()
+                let count = contacts.Length
+                let first, rest =
+                    if count <= fingersPerReport then contacts, []
+                    else List.splitAt fingersPerReport contacts
+                let r = buildTouch scan count fr.Button first
                 send r
+                if not rest.IsEmpty then
+                    for part in List.chunkBySize fingersPerReport rest do
+                        send (buildTouch scan 0 fr.Button part)
                 framesSent <- framesSent + 1
                 log ($"""frame n={n} t_ns={(clock.NowNs())} gesture={fr.Gesture} mode=ptp contacts={(Gesture.formatContacts contacts)} btn={(if fr.Button && buttons then 1 else 0)} bytes={(Convert.ToHexString r)}""")
         else

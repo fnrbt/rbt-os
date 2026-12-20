@@ -22,13 +22,18 @@ type PadGesture =
       mutable Moving: bool
       mutable RestX: int
       mutable RestY: int
-      mutable Button: int }
+      mutable Button: int
+      mutable StickButtons: int
+      mutable StickScroll: bool
+      mutable StickX: int
+      mutable StickY: int }
 
 let padGesture () =
     let none = { Id = -1; X = 0; Y = 0 }
     { UnitsX = 0; UnitsY = 0; Fingers = 0; First = none; Second = none; Palm = false
       Previous = 0; A = none; B = none; Start = 0L<ms>; Tap = 0; Moving = false
-      RestX = 0; RestY = 0; Button = 0 }
+      RestX = 0; RestY = 0; Button = 0
+      StickButtons = 0; StickScroll = false; StickX = 0; StickY = 0 }
 
 // Counts/mm. If firmware omitted physical dimensions, estimate from a
 // laptop-sized surface instead of applying one raw-count gain to every pad.
@@ -94,14 +99,14 @@ let padFinish (p: PadGesture) (now: int64<ms>) button =
             p.First <- p.Second
         p.Fingers <- 1
     let n = p.Fingers
-    let edge = if button = p.Button then -1 else button
+    let edge = if button = p.Button || p.StickButtons &&& 1 <> 0 then -1 else button
     let mutable tap = -1
     let mutable dx = 0
     let mutable dy = 0
     if p.Previous = 0 && n > 0 then
         p.Start <- now
         p.Tap <- n
-    if button <> 0 || p.Button <> 0 || n > 2 || p.Palm || now - p.Start > 180L<ms> then p.Tap <- 0
+    if button <> 0 || p.Button <> 0 || p.StickButtons <> 0 || n > 2 || p.Palm || now - p.Start > 180L<ms> then p.Tap <- 0
     let same = n = p.Previous && p.First.Id = p.A.Id && (n = 1 || p.Second.Id = p.B.Id)
     if n = 0 then
         tap <- p.Tap - 1
@@ -153,3 +158,36 @@ let padFinish (p: PadGesture) (now: int64<ms>) button =
       Wheel = if n = 2 then -dy else 0
       HWheel = if n = 2 then dx else 0
       ButtonEdge = edge; TapButton = tap }
+
+// ELAN 0x5e/0x5f packets carry three buttons even on non-motion
+// reports. As in Linux elan_report_trackpoint, only tag 6 has deltas.
+let elanStickPacket flags hiX hiY tag loX loY =
+    let buttons = flags &&& 7
+    if tag &&& 15 <> 6 then struct (buttons, 0, 0)
+    else struct (buttons, loX - ((hiX ^^^ 128) <<< 1), ((hiY ^^^ 128) <<< 1) - loY)
+
+// A pointing stick has no wheel. Reserve middle until release, sending
+// a click for a stationary press or scrolling for a drag. Keep sub-detent
+// motion on each axis until release. Never advance the touchpad scan.
+let stickFrame (p: PadGesture) buttons dx dy =
+    let previous = p.StickButtons
+    p.StickButtons <- buttons
+    if buttons <> 0 || dx <> 0 || dy <> 0 then p.Tap <- 0
+    // Both pointing devices feed the same desktop seat. Do not release
+    // left while the other physical button still owns it.
+    let edges = (previous ^^^ buttons) &&& (if p.Button = 0 then 3 else 2)
+    if buttons &&& 4 = 0 then
+        let click = previous &&& 4 <> 0 && not p.StickScroll
+        p.StickScroll <- false
+        p.StickX <- 0
+        p.StickY <- 0
+        struct (edges, dx, dy, 0, 0, click)
+    else
+        p.StickX <- p.StickX + dx
+        p.StickY <- p.StickY + dy
+        if abs p.StickX >= 5 || abs p.StickY >= 5 then p.StickScroll <- true
+        let horizontal = p.StickX / 16
+        let vertical = p.StickY / 16
+        p.StickX <- p.StickX - horizontal * 16
+        p.StickY <- p.StickY - vertical * 16
+        struct (edges, 0, 0, horizontal, -vertical, false)

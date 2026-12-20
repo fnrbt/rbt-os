@@ -252,6 +252,12 @@ def judge(rundir, profile, hc, tests, guest_log=None, dmesg_file=None, model_log
                (t == "controls" and ln.startswith("[uvc] FAIL privacy"))]
         # the privacy shutter is toggled through host control (run_uvc.sh);
         # a boot without it (the multi hook) can't exercise it
+        if t == "unplug":
+            cycles = re.findall(r"^\[uvc\] OK unplug cycle=(\d+) dev=(\d+)->(\d+) ", serial, re.M)
+            okc = (not bad and [c[0] for c in cycles] == ["1", "2"] and
+                   cycles[0][2] == cycles[1][1] and all(old != new for _, old, new in cycles))
+            v.add(t, okc, "; ".join(x[6:] for x in oklines + bad) or "no unplug cycles")
+            continue
         if t == "controls" and profile == "b751" and hostctl:
             oklines += [ln for ln in guest if ln.startswith("[uvc] OK privacy")]
             okc = len(oklines) == 2 and not bad

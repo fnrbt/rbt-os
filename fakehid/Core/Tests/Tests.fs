@@ -199,6 +199,34 @@ let main argv =
     check "model passed" m.Passed
     printfn "%s" (m.Summary())
 
+    // Hybrid PTP: a two-finger scan must travel as two separate IRQ
+    // reports, also on lift, even though only one finger fits per packet.
+    let hybrid = HidDesc.ofHex """
+        05 0d 09 05 a1 01 85 03 09 22 a1 02 15 00 25 01 09 47 09 42 95 02 75 01 81 02
+        95 01 75 03 25 05 09 51 81 02 75 01 95 03 81 03 05 01 15 00 26 c0 04 75 10
+        95 01 09 30 81 02 26 a8 02 09 31 81 02 c0 05 0d 27 ff ff 00 00 09 56 81 02
+        09 54 25 7f 75 08 81 02 85 1f 09 55 25 05 b1 02 c0
+        05 0d 09 0e a1 01 85 24 09 52 25 03 b1 02 c0"""
+    let hclk = FakeClock()
+    let hp = PtpTouchpad({ Rdesc = hybrid; VendorId = 1us; ProductId = 2us; VersionId = 1us
+                           MaxContacts = 5; PadType = 0; Blob = [||]
+                           Script = Some (Gesture.parse "start ptp 0\nrate 8\ntap2 600 340 dur=8 sep=200") },
+                         hclk, ignore) :> IHidFunction
+    let parts = ResizeArray<byte[]>()
+    hp.Attach parts.Add
+    hp.SetReport(ReportKind.Feature, 0x24, [| 0x24uy; 3uy |])
+    hclk.Advance 32_000_000L
+    let pairs =
+        parts |> Seq.chunkBySize 2 |> Seq.mapi (fun i pair ->
+            match pair with
+            | [| a; b |] ->
+                let tip = if i < 2 then 3uy else 1uy
+                a.[8] = 2uy && b.[8] = 0uy && a.[1] = tip && b.[1] = (tip ||| 4uy) &&
+                BitConverter.ToUInt16(a, 2) = 500us && BitConverter.ToUInt16(b, 2) = 700us &&
+                BitConverter.ToUInt16(a, 6) = uint16 (i * 80) && a.[6..7] = b.[6..7]
+            | _ -> false)
+    check "hybrid PTP count, tracking IDs, coordinates, scan times and lifts" (parts.Count = 6 && Seq.forall id pairs)
+
     printfn "PCH GPIO (INTC1055) touchpad interrupt"
     let auxLine = ref false
     let glogs = ResizeArray<string>()

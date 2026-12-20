@@ -12,3 +12,15 @@ drag 500 1600 2400 900 dur=500    # one-finger drag
 wait 600
 click 800 1900 dur=160            # clickpad press
 wait 300
+
+# Forwarded pointing stick on the same IRQ and I2C address. Exercise
+# signed axes, a left drag, right+middle transitions and button-only tags.
+stick 21 -17 0
+stick 0 0 1
+stick -140 135 1
+stick 0 0 2 id=95
+stick 0 0 0 id=95
+stick 0 0 4
+stick 0 -32 4 id=95
+stick 17 0 4
+stick 0 0 0

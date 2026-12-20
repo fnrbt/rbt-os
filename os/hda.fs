@@ -146,12 +146,19 @@ type private HdaState =
       mutable AnCad: int
       mutable AnSpk: int
       mutable AnHp: int
+      mutable HpSense: bool
+      mutable HpUnsol: bool
+      mutable HpPoll: Deadline
       mutable AnMic: int
       mutable AnDacSpk: int
       mutable AnDacHp: int
       mutable AnAdc: int
       mutable AnMix: int
-      mutable AnMixIdx: int }
+      mutable AnMixIdx: int
+      mutable AnMixCount: int
+      mutable AnAdcIdx: int
+      Connections: int[]
+      AdcInputs: int[] }
 
 let private hdaState (ports: AudioServer) display bar =
     { Client = ports
@@ -194,12 +201,19 @@ let private hdaState (ports: AudioServer) display bar =
       AnCad = -1
       AnSpk = 0
       AnHp = 0
+      HpSense = false
+      HpUnsol = false
+      HpPoll = deadlineInMs 0L<ms>
       AnMic = 0
       AnDacSpk = 0
       AnDacHp = 0
       AnAdc = 0
       AnMix = 0
-      AnMixIdx = 0 }
+      AnMixIdx = 0
+      AnMixCount = 0
+      AnAdcIdx = 0
+      Connections = Array.zeroCreate 256
+      AdcInputs = Array.zeroCreate 256 }
 
 let private tg (d: HdaState) (i: int) : int = int (kRd64 d.Mem (i * 8<bytes>))
 let private ts (d: HdaState) (i: int) (v: int) = kWr64 d.Mem (i * 8<bytes>) (int64 v)
@@ -282,6 +296,8 @@ let private hdaSetupCorbRirb (d: HdaState) () =
     d.RirbRpos <- 0
     hdaW16 d hdaRintCnt 1
     hdaW8 d hdaRirbCtl 3
+    // GCTL.UNSOL gates the entire link, independently of each pin's tag.
+    hdaW32 d hdaGctl (hdaR32 d hdaGctl ||| 0x100)
 
 // Next RIRB entry, or 0 (response in the driver state).
 let private hdaRirbTake (d: HdaState) () =
@@ -317,7 +333,7 @@ let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: in
     while pending && not (deadlinePassed timeout) do
         if hdaRirbTake d () = 1 then
             if (d.RespEx &&& 0x10) <> 0 then hdaQueueUnsol d d.RespVal d.RespEx
-            else
+            elif d.RespEx &&& 15 = cad then
                 result <- d.RespVal
                 pending <- false
         else spinUs 1L<us>
@@ -330,28 +346,56 @@ let private hdaParam (d: HdaState) (cad: int) (nid: int) (p: int) = hdaVerb d ca
 // ---------------------------------------------------------------- codecs
 // Per-codec widget tables (nid 0..63): caps, pin default config
 
-let private hdaWType (d: HdaState) (cad: int) (nid: int) = ((tg d (0 + cad * 64 + nid)) >>> 20) &&& 0xF
+let private hdaWType (d: HdaState) (cad: int) (nid: int) =
+    let start = tg d (520 + cad)
+    if nid < start || nid >= start + tg d (524 + cad) || nid >= 64 then -1
+    else (tg d (cad * 64 + nid) >>> 20) &&& 0xF
 
-// Connection list entry i of a widget (short form, 4 per verb)
-let private hdaConn (d: HdaState) (cad: int) (nid: int) (i: int) =
-    let r = hdaVerb d cad nid 0xF02 (i &&& ~~~3)
-    (r >>> ((i &&& 3) * 8)) &&& 0x7F
-let private hdaConnLen (d: HdaState) (cad: int) (nid: int) = hdaParam d cad nid 0x0E &&& 0x7F
-
-let private hdaFindConn (d: HdaState) (cad: int) (nid: int) (target: int) =
-    let n = hdaConnLen d cad nid
-    let mutable idx = -1
+// Linux snd_hdac_get_connections: GET_CONNECT_LIST addresses *encoded*
+// entries, but SET_CONNECT_SEL and input amp indices count *expanded*
+// entries. Keep unknown widget numbers in the list so indices never shift.
+let hdaDecodeConnections (dest: int[]) count (word: int) bits entries =
+    let mask = (1 <<< (bits - 1)) - 1
+    let mutable n = count
     let mutable i = 0
-    while i < n do
-        if idx < 0 && hdaConn d cad nid i = target then idx <- i
+    while i < entries && n >= 0 do
+        let raw = word >>> (i * bits)
+        let last = raw &&& mask
+        let range = raw &&& (mask + 1) <> 0
+        let first = if not range then last elif n = 0 then 0 else dest.[n - 1] + 1
+        if first = 0 || first > last || last - first >= dest.Length - n then n <- -1
+        else
+            for v = first to last do
+                dest.[n] <- v
+                n <- n + 1
         i <- i + 1
-    idx
+    n
+
+let private hdaConnections (d: HdaState) cad nid (dest: int[]) =
+    let param =
+        if tg d (cad * 64 + nid) &&& 0x100 = 0 then 0
+        else hdaParam d cad nid 0x0E
+    let bits = if param &&& 0x80 = 0 then 8 else 16
+    let length = if param = -1 then 0 else param &&& 0x7F
+    let mutable i = 0
+    let mutable n = 0
+    while i < length && n >= 0 do
+        let entries = min (length - i) (32 / bits)
+        let word = hdaVerb d cad nid 0xF02 i
+        n <- if word = -1 then -1 else hdaDecodeConnections dest n word bits entries
+        i <- i + entries
+    max n 0
+
+let private hdaConnIndex (d: HdaState) count target =
+    let mutable idx = 0
+    while idx < count && d.Connections.[idx] <> target do idx <- idx + 1
+    if idx < count then idx else -1
 
 let private hdaScanCodec (d: HdaState) (cad: int) =
     ts d (516 + cad) (hdaParam d cad 0 0)
     let sub = hdaParam d cad 0 0x04
     let mutable n = (sub >>> 16) &&& 0xFF
-    let cnt = sub &&& 0xFF
+    let cnt = if sub = -1 then 0 else min (sub &&& 0xFF) (256 - n)
     while n < ((sub >>> 16) &&& 0xFF) + cnt do
         if (hdaParam d cad n 0x05 &&& 0xFF) = 1 then ts d (512 + cad) (n)
         n <- n + 1
@@ -378,42 +422,65 @@ let private anHpTag = 1
 
 // First DAC in a pin's connection list not already used (else the first)
 let private hdaPickDac (d: HdaState) (cad: int) (pin: int) (avoid: int) =
-    let n = hdaConnLen d cad pin
-    let mutable first = 0
-    let mutable pick = 0
+    let n = hdaConnections d cad pin d.Connections
+    let mutable pick = -1
     let mutable i = 0
-    while i < n do
-        let c = hdaConn d cad pin i
-        if hdaWType d cad c = 0 then
-            if first = 0 then first <- c
-            if pick = 0 && c <> avoid then pick <- c
+    while i < n && (pick < 0 || d.Connections.[pick] = avoid) do
+        let c = d.Connections.[i]
+        if hdaWType d cad c = 0 && tg d (cad * 64 + c) &&& 0x200 = 0 then pick <- i
         i <- i + 1
-    if pick <> 0 then pick else first
+    if pick < 0 then 0
+    else
+        if n > 1 then hdaVerb d cad pin 0x701 pick |> ignore
+        d.Connections.[pick]
 
-// An ADC whose input mixer/selector reaches the mic (mixer preferred, as the
-// headset mic shares it)
+// Prefer a mixer for later source changes, but also accept direct ADC
+// inputs and selectors (which need SET_CONNECT_SEL, not mixer amp mutes).
 let private hdaPickAdc (d: HdaState) (cad: int) =
-    let mutable w = (tg d (520 + cad))
-    while w < (tg d (520 + cad)) + (tg d (524 + cad)) && w < 64 do
-        if hdaWType d cad w = 1 && d.AnMix = 0 then
-            let m = hdaConn d cad w 0
-            if hdaWType d cad m = 2 then
-                let idx = hdaFindConn d cad m d.AnMic
-                if idx >= 0 then
-                    d.AnAdc <- w
-                    d.AnMix <- m
-                    d.AnMixIdx <- idx
+    let mutable w = tg d (520 + cad)
+    let mutable best = 0
+    while w < tg d (520 + cad) + tg d (524 + cad) && w < 64 && best < 3 do
+        if hdaWType d cad w = 1 && tg d (cad * 64 + w) &&& 0x200 = 0 then
+            let inputs = hdaConnections d cad w d.AdcInputs
+            let mutable i = 0
+            while i < inputs && best < 3 do
+                let m = d.AdcInputs.[i]
+                let kind = hdaWType d cad m
+                let direct = m = d.AnMic
+                let rank = if direct then 1 elif kind = 3 then 2 elif kind = 2 then 3 else 0
+                if rank > best then
+                    let n = if direct then 0 else hdaConnections d cad m d.Connections
+                    let idx = if direct then 0 else hdaConnIndex d n d.AnMic
+                    if idx >= 0 && (kind <> 2 || n <= 16) then
+                        best <- rank
+                        d.AnAdc <- w
+                        d.AnAdcIdx <- if inputs > 1 then i else -1
+                        d.AnMix <- if direct then 0 else m
+                        d.AnMixIdx <- idx
+                        d.AnMixCount <- n
+                i <- i + 1
         w <- w + 1
 
 let private hdaScanAnalogPins (d: HdaState) (cad: int) =
+    let mutable lineOut = 0
+    let mutable lineIn = 0
+    let mutable jackMic = 0
     let mutable w = (tg d (520 + cad))
     while w < (tg d (520 + cad)) + (tg d (524 + cad)) && w < 64 do
-        if hdaWType d cad w = 4 && hdaPinConn d cad w <> 1 then
+        if hdaWType d cad w = 4 && tg d (cad * 64 + w) &&& 0x200 = 0 && hdaPinConn d cad w <> 1 then
             let kind = hdaPinDev d cad w
+            if kind = 0 && lineOut = 0 then lineOut <- w
             if kind = 1 && d.AnSpk = 0 then d.AnSpk <- w
             if kind = 2 && d.AnHp = 0 then d.AnHp <- w
-            if kind = 0xA && d.AnMic = 0 && hdaPinConn d cad w = 2 then d.AnMic <- w
+            if kind = 8 && lineIn = 0 then lineIn <- w
+            if kind = 0xA then
+                if hdaPinConn d cad w = 2 then
+                    if d.AnMic = 0 then d.AnMic <- w
+                elif jackMic = 0 then jackMic <- w
         w <- w + 1
+    // A codec can have just a pair of jacks with no fixed laptop endpoints.
+    if d.AnSpk = 0 then d.AnSpk <- lineOut
+    if d.AnMic = 0 then d.AnMic <- if jackMic <> 0 then jackMic else lineIn
 
 // Output amp caps of a widget, the AFG's unless it overrides (caps bit 3)
 let private hdaOutAmpCaps (d: HdaState) (cad: int) (nid: int) =
@@ -425,29 +492,37 @@ let private hdaAmpOut (d: HdaState) (cad: int) (nid: int) (g: int) = hdaVerb d c
 let private hdaAmpIn (d: HdaState) (cad: int) (nid: int) (idx: int) (mute: int) (g: int) =
     hdaVerb d cad nid 3 (0x7000 ||| (idx <<< 8) ||| (mute <<< 7) ||| g) |> ignore
 
-// Auto-mute: headphone in -> headphone only, else speaker
+// A speaker-only machine still needs PIN_OUT. A fixed headphone output
+// without usable presence detection stays live and never mutes the speaker.
 let private hdaApplyJack (d: HdaState) () =
-    if d.AnCad >= 0 && d.AnHp <> 0 then
-        let plugged = (hdaVerb d d.AnCad d.AnHp 0xF09 0 >>> 31) &&& 1
-        d.HpPlugged <- plugged
-        if d.AnSpk <> 0 then hdaVerb d d.AnCad d.AnSpk 0x707 (if plugged = 1 then 0 else 0x40) |> ignore
-        hdaVerb d d.AnCad d.AnHp 0x707 (if plugged = 1 then 0xC0 else 0) |> ignore
+    let cad = d.AnCad
+    if d.HpSense then
+        let sense = hdaVerb d cad d.AnHp 0xF09 0
+        if sense <> -1 then d.HpPlugged <- (sense >>> 31) &&& 1
+    if d.AnDacSpk <> 0 then
+        hdaVerb d cad d.AnSpk 0x707 (if d.HpPlugged = 1 then 0 else 0x40) |> ignore
+    if d.AnDacHp <> 0 then
+        hdaVerb d cad d.AnHp 0x707 (if d.HpPlugged = 1 || not d.HpSense then 0xC0 else 0) |> ignore
+
+let private hdaSetupPin (d: HdaState) pin avoid =
+    let cad = d.AnCad
+    let dac = if pin = 0 then 0 else hdaPickDac d cad pin avoid
+    if dac <> 0 then
+        let caps = hdaParam d cad pin 0x0C
+        if tg d (cad * 64 + pin) &&& 4 <> 0 then hdaAmpOut d cad pin 0
+        if caps <> -1 && caps &&& 0x10000 <> 0 then hdaVerb d cad pin 0x70C 2 |> ignore
+        if tg d (cad * 64 + dac) &&& 4 <> 0 then
+            hdaAmpOut d cad dac (hdaOutAmpCaps d cad dac &&& 0x7F)
+        if pin = d.AnHp then
+            let cfg = tg d (256 + cad * 64 + pin)
+            d.HpSense <- caps <> -1 && caps &&& 4 <> 0 && cfg &&& 0x100 = 0
+            d.HpUnsol <- d.HpSense && tg d (cad * 64 + pin) &&& 0x80 <> 0
+            if d.HpUnsol then hdaVerb d cad pin 0x708 (0x80 ||| anHpTag) |> ignore
+    dac
 
 let private hdaSetupAnalogOut (d: HdaState) () =
-    let cad = d.AnCad
-    if d.AnSpk <> 0 then
-        d.AnDacSpk <- hdaPickDac d cad d.AnSpk 0
-        hdaVerb d cad d.AnSpk 0x701 (hdaFindConn d cad d.AnSpk d.AnDacSpk) |> ignore
-        hdaAmpOut d cad d.AnSpk 0
-        hdaVerb d cad d.AnSpk 0x70C 2 |> ignore           // EAPD
-        hdaAmpOut d cad d.AnDacSpk (hdaOutAmpCaps d cad d.AnDacSpk &&& 0x7F)
-    if d.AnHp <> 0 then
-        d.AnDacHp <- hdaPickDac d cad d.AnHp d.AnDacSpk
-        hdaVerb d cad d.AnHp 0x701 (hdaFindConn d cad d.AnHp d.AnDacHp) |> ignore
-        hdaAmpOut d cad d.AnHp 0
-        hdaVerb d cad d.AnHp 0x70C 2 |> ignore
-        hdaAmpOut d cad d.AnDacHp (hdaOutAmpCaps d cad d.AnDacHp &&& 0x7F)
-        hdaVerb d cad d.AnHp 0x708 (0x80 ||| anHpTag) |> ignore   // unsol on presence
+    d.AnDacSpk <- hdaSetupPin d d.AnSpk 0
+    d.AnDacHp <- hdaSetupPin d d.AnHp d.AnDacSpk
     hdaApplyJack d ()
     if d.AnDacSpk <> 0 || d.AnDacHp <> 0 then d.OutPresent <- 1
 
@@ -455,15 +530,32 @@ let private hdaSetupAnalogIn (d: HdaState) () =
     let cad = d.AnCad
     if d.AnMic <> 0 then hdaPickAdc d cad
     if d.AnAdc <> 0 then
-        hdaVerb d cad d.AnMic 0x707 0x20 |> ignore        // input
-        hdaAmpIn d cad d.AnMic 0 0 0                      // boost 0 dB
-        let n = hdaConnLen d cad d.AnMix
-        let mutable i = 0
-        while i < n do
-            hdaAmpIn d cad d.AnMix i (if i = d.AnMixIdx then 0 else 1) 0
-            i <- i + 1
-        let ofs = hdaParam d cad d.AnAdc 0x0D &&& 0x7F    // 0 dB step
-        hdaAmpIn d cad d.AnAdc 0 0 ofs
+        // snd_hda_get_default_vref: preserve firmware PIN_VREF50 on pins
+        // offering 80% too. Line input and digital mics need no bias.
+        let bias =
+            if hdaPinDev d cad d.AnMic <> 0xA then 0
+            else
+                let pinCaps = hdaParam d cad d.AnMic 0x0C
+                if pinCaps = -1 then 0
+                elif pinCaps &&& 0x1000 <> 0 && hdaVerb d cad d.AnMic 0xF07 0 <> 0x21 then 4
+                elif pinCaps &&& 0x0200 <> 0 then 1
+                elif pinCaps &&& 0x2000 <> 0 then 5
+                elif pinCaps &&& 0x0400 <> 0 then 2
+                else 0
+        hdaVerb d cad d.AnMic 0x707 (0x20 ||| bias) |> ignore
+        if tg d (cad * 64 + d.AnMic) &&& 2 <> 0 then hdaAmpIn d cad d.AnMic 0 0 0
+        if d.AnMix <> 0 then
+            if hdaWType d cad d.AnMix = 3 then
+                hdaVerb d cad d.AnMix 0x701 d.AnMixIdx |> ignore
+            else
+                for i = 0 to d.AnMixCount - 1 do
+                    hdaAmpIn d cad d.AnMix i (if i = d.AnMixIdx then 0 else 1) 0
+        if d.AnAdcIdx >= 0 then hdaVerb d cad d.AnAdc 0x701 d.AnAdcIdx |> ignore
+        let caps = tg d (cad * 64 + d.AnAdc)
+        if caps &&& 2 <> 0 then
+            let source = if caps &&& 8 <> 0 then d.AnAdc else tg d (512 + cad)
+            let ofs = hdaParam d cad source 0x0D &&& 0x7F
+            hdaAmpIn d cad d.AnAdc 0 0 ofs
         d.InPresent <- 1
 
 let private hdaSetupAnalog (d: HdaState) (cad: int) =
@@ -682,9 +774,11 @@ let private diStreamOn (d: HdaState) (on: int) =
     if d.DiCad >= 0 && d.DiCvt <> 0 && pin <> 0 then
         let cad = d.DiCad
         if on = 1 then
-            let n = hdaConnLen d cad pin
-            let idx = if n > 0 then hdaFindConn d cad pin d.DiCvt else 0
-            hdaVerb d cad pin 0x701 idx |> ignore
+            let n = hdaConnections d cad pin d.Connections
+            // Intel hides the connection list on some iDisp generations;
+            // our first converter is input zero on those pins.
+            let idx = if n = 0 then 0 else hdaConnIndex d n d.DiCvt
+            if idx >= 0 then hdaVerb d cad pin 0x701 idx |> ignore
             hdaVerb d cad pin 0x705 0 |> ignore
             hdaVerb d cad d.DiCvt 0x705 0 |> ignore
             hdaVerb d cad d.DiCvt 2 audFmt |> ignore
@@ -846,19 +940,22 @@ let private hdaService (d: HdaState) () =
     while hdaRirbTake d () = 1 do
         if (d.RespEx &&& 0x10) <> 0 then hdaQueueUnsol d d.RespVal d.RespEx
     hdaW8 d hdaRirbSts 5
-    let mutable i = 0
-    while i < d.UnsolN do
+    let mutable checkJack = d.HpSense && not d.HpUnsol && deadlinePassed d.HpPoll
+    for i = 0 to d.UnsolN - 1 do
         let u = tgL d (528 + i)
         let cad = int ((u >>> 32) &&& 0xFL)
         let tag = int ((u >>> 26) &&& 0x3FL)
-        if cad = d.AnCad && tag = anHpTag then
-            hdaApplyJack d ()
+        if cad = d.AnCad && tag = anHpTag then checkJack <- true
+    d.UnsolN <- 0
+    if checkJack then
+        d.HpPoll <- deadlineInMs 500L<ms>
+        let old = d.HpPlugged
+        hdaApplyJack d ()
+        if d.HpPlugged <> old then
             d.JackEvents <- d.JackEvents + 1
             endpointTrySend d.Client.Events (audEvJack ||| d.HpPlugged) |> ignore
             putS "[HDA] jack: headphone "
             if d.HpPlugged = 1 then putS "plugged\n" else putS "unplugged\n"
-        i <- i + 1
-    d.UnsolN <- 0
     diService d ()
     if d.Sink = 1 && tg d 564 = 1 && d.DiPort < 0 then
         let draining = tg d 566 = 1

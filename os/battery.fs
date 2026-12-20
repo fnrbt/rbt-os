@@ -9,15 +9,17 @@ type private Info =
       Design: int64
       Full: int64
       Voltage: int64
+      Warning: int64
       Cycles: int64 }
 
 type Supply =
     private { Node: int
               Adapter: bool
               mutable Online: int64
+              mutable Alarm: int64
               mutable Info: Info option }
 
-let supply node adapter = { Node = node; Adapter = adapter; Online = -1L; Info = None }
+let supply node adapter = { Node = node; Adapter = adapter; Online = -1L; Alarm = -1L; Info = None }
 
 // Called while draining Notify. No AML, EC RPC or console output here: several
 // notifications can belong to a single _Qxx. Re-read _PSR even for battery
@@ -54,6 +56,7 @@ let private info extended value =
                    Design = number a.[off + 1]
                    Full = number a.[off + 2]
                    Voltage = number a.[off + 4]
+                   Warning = number a.[off + 5]
                    Cycles = if extended then number a.[8] else -1L }
     | _ -> None
 
@@ -61,6 +64,16 @@ let private readInfo node =
     match info true (evaluate node "_BIX") with
     | None -> info false (evaluate node "_BIF")
     | ok -> ok
+
+// Linux acpi_battery_init_alarm: arm the firmware trip at the pack's
+// warning capacity (in native units, not power_supply micro-units).
+// Refresh on information changes, not on the status notification it causes.
+let private armWarning (d: Supply) (i: Info) =
+    let method = childNamed d.Node "_BTP"
+    if method >= 0 && nsType.[method] = tyMethod && i.Warning > 0L then
+        evalNode method [| OInt i.Warning |] |> ignore
+        if aErr = 0 then d.Alarm <- i.Warning
+        aErr <- 0
 
 let private property name value =
     if value >= 0L then
@@ -82,7 +95,7 @@ let private status state rate isFull supplied =
     elif state = 0L && isFull then "Full"
     else "Not charging"
 
-let private printReading (i: Info) (bst: AObj) supplied =
+let private printReading (i: Info) (bst: AObj) supplied alarm =
     let mutable state = -1L
     let mutable rate = -1L
     let mutable now = -1L
@@ -116,7 +129,11 @@ let private printReading (i: Info) (bst: AObj) supplied =
     property "cycle_count" i.Cycles
     aOutS " status="
     aOutS (status state rate isFull supplied)
-    if state >= 0L && state &&& 4L <> 0L then aOutS " capacity_level=Critical"
+    if state >= 0L then
+        if state &&& 4L <> 0L then aOutS " capacity_level=Critical"
+        elif now >= 0L && now <= alarm then aOutS " capacity_level=Low"
+        elif state = 0L && isFull then aOutS " capacity_level=Full"
+        elif now >= 0L then aOutS " capacity_level=Normal"
     micro (if i.MilliAmps then "current_now" else "power_now") rate
     micro (if i.MilliAmps then "charge_now" else "energy_now") now
     micro "voltage_now" voltage
@@ -127,7 +144,12 @@ let private reportBattery (d: Supply) supplied =
     let sta = staOf d.Node
     let present = sta >= 0L && sta < 0xFFFFFFFFL && sta &&& 0x11L = 0x11L
     if not present then d.Info <- None
-    elif Option.isNone d.Info then d.Info <- readInfo d.Node
+    elif Option.isNone d.Info then
+        d.Info <- readInfo d.Node
+        d.Alarm <- -1L
+        match d.Info with
+        | Some i -> armWarning d i
+        | None -> ()
     let bst = if present then evaluate d.Node "_BST" else ONone
     // Complete the possibly blocking EC reads before starting a serial line.
     aOutS "@BAT "
@@ -137,7 +159,7 @@ let private reportBattery (d: Supply) supplied =
     else
         aOutS " present=1"
         match d.Info with
-        | Some i -> printReading i bst supplied
+        | Some i -> printReading i bst supplied d.Alarm
         | None -> aOutS " status=Unknown"
     aOutC 10
 

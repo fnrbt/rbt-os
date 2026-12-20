@@ -201,3 +201,67 @@ let acpiBringUp () =
     runRegs 9
     initDevices ()
     aErr <- 0
+
+// ACPI thermal zones. Keep only scalars across evaluations: a _TMP read
+// can call the EC and suspend the interpreter. Coalesce AML notifications
+// until the GPE/_Qxx handler has returned and released its resources.
+type ThermalZone =
+    { Node: int
+      Trips: int64[]
+      mutable Offset: int64
+      mutable Temperature: int64
+      mutable Crossed: int
+      mutable PollMs: int64
+      mutable DueMs: int64
+      mutable Check: bool
+      mutable Refresh: bool }
+
+let thermalZone node =
+    { Node = node; Trips = Array.create 13 -1L; Offset = 2732L; Temperature = -1L
+      Crossed = 0; PollMs = 0L; DueMs = 0L; Check = true; Refresh = true }
+
+let thermalNotify (z: ThermalZone) event =
+    if event = 0x80 then z.Check <- true
+    elif event = 0x81 || event = 0x82 then z.Refresh <- true
+
+let private thermalValue n seg =
+    let obj = evalChild n seg
+    aErr <- 0
+    match obj with
+    | OInt t -> t
+    | _ -> -1L
+
+// Linux drivers/acpi/{thermal,thermal_lib}.c: reject bogus thresholds,
+// and use _CRT's half-degree rounding to distinguish 273.1 from 273.2 K.
+let private thermalRefresh (z: ThermalZone) =
+    let poll = thermalValue z.Node (nsSegOf "_TZP")
+    z.PollMs <- if poll > 0L && poll < 0xFFFFFFFFL then poll * 100L else 0L
+    for i = 0 to 12 do
+        let seg =
+            if i = 0 then nsSegOf "_CRT"
+            elif i = 1 then nsSegOf "_HOT"
+            elif i = 2 then nsSegOf "_PSV"
+            else nsSegOf "_AC0" + ((i - 3) <<< 24)
+        let t = thermalValue z.Node seg
+        z.Trips.[i] <- if t > 2732L && t <= 4480L then t else -1L
+    z.Offset <- if z.Trips.[0] % 5L = 1L then 2731L else 2732L
+
+// True only for an observable change, including loss/recovery of the
+// temperature reading. A failed poll must not falsely clear a hot trip.
+let thermalSample (z: ThermalZone) (nowMs: int64) =
+    if not z.Check && not z.Refresh && (z.PollMs = 0L || nowMs < z.DueMs) then false
+    else
+        if z.Refresh then thermalRefresh z
+        let value = thermalValue z.Node (nsSegOf "_TMP")
+        let t = if value >= 2180L && value <= 4480L then value else -1L
+        let changed = z.Refresh || t <> z.Temperature
+        if t >= 0L then
+            z.Crossed <- 0
+            for i = 0 to 12 do
+                let threshold = z.Trips.[i]
+                if threshold >= 0L && t >= threshold then z.Crossed <- z.Crossed ||| (1 <<< i)
+        z.Temperature <- t
+        z.DueMs <- nowMs + z.PollMs
+        z.Refresh <- false
+        z.Check <- false
+        changed

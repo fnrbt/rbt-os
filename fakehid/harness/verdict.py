@@ -74,6 +74,22 @@ def parse_contacts(s):
     return out
 
 
+def stick_events(model):
+    """Expected evdev edges and relative deltas, from the script, not the wire bytes."""
+    held = 0
+    events = []
+    for dx, dy, buttons in re.findall(r"script stick n=\d+ dx=(-?\d+) dy=(-?\d+) buttons=(\d+)", model):
+        buttons = int(buttons)
+        for bit in range(3):
+            if (buttons ^ held) & (1 << bit):
+                events.append((1, 272 + bit, (buttons >> bit) & 1))
+        held = buttons
+        for code, delta in enumerate((int(dx), int(dy))):
+            if delta:
+                events.append((2, code, delta))
+    return events
+
+
 def evdev_frames(guest):
     """Replay the captured evdev stream; one state snapshot per SYN_REPORT."""
     frames = []

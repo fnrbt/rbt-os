@@ -16,7 +16,7 @@ import re
 import sys
 
 sys.path.insert(0, __import__("os").path.dirname(__file__))
-from verdict import parse_contacts, parse_frames, read  # noqa: E402
+from verdict import parse_contacts, parse_frames, read, stick_events  # noqa: E402
 
 
 def main():
@@ -97,6 +97,13 @@ def main():
     gest = sorted(set(f["g"] for f in sent), key=lambda s: int(s.split("#")[1]) if "#" in s else 0)
     check("gestures", not problems, ("%d frames (%s) delivered through the OS input queue exactly" % (len(got), ", ".join(gest)))
           if not problems else "; ".join(problems))
+    if "script stick " in model:
+        expected = stick_events(model)
+        actual = [(1, 272 + int(code), int(val)) if kind == "btn" else (2, int(code), int(val))
+                  for kind, code, val in re.findall(r"\[PTR\] (btn|rel) dev=7 code=(\d+) value=(-?\d+)", serial)]
+        check("trackpoint", actual == expected,
+              f"{len(actual)} matching button edges and signed deltas" if actual == expected
+              else f"expected={expected} got={actual}")
     st = re.search(rf"\[{pad_tag}\] status: (.*)", serial)
     check("driver", st and " aborts=0 " in st.group(1) + " " and "timeouts=0" in st.group(1) and "dropped=0" in st.group(1),
           st.group(1) if st else "no status line (driver still running or crashed)")

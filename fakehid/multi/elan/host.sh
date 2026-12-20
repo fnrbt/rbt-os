@@ -29,7 +29,9 @@ dev_check_available() {
 
 dev_prepare() {
     command -v iasl >/dev/null || { echo "iasl not installed"; return 77; }
-    python3 -I "$HID_H/gen_ssdt.py" --pad elan --addr "$DEV_ADDR" --gsi "$(hid_gsi)" --irq "$HID_IRQ" --out "$DEV_DIR" || return 1
+    local -a opts=()
+    if grep -Eq '^[[:space:]]*stick[[:space:]]' "$HID_GESTURE"; then opts+=(--trackpoint); fi
+    python3 -I "$HID_H/gen_ssdt.py" --pad elan "${opts[@]}" --addr "$DEV_ADDR" --gsi "$(hid_gsi)" --irq "$HID_IRQ" --out "$DEV_DIR" || return 1
     gcc -O2 -Wall -static -o "$DEV_DIR/evcap" "$HID_H/evcap.c" || return 1
     # Linux starts the script with a suspend/resume cycle; the OS (no suspend
     # yet) starts it once absolute mode is on.

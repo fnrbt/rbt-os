@@ -296,10 +296,12 @@ type private Controller = {
     mutable usbClsIsoLen: int[]
     mutable xhciDescBuf: KPtr
     mutable xhciNextRootScan: Deadline
+    mutable rootSettle: struct (Deadline * bool)[]
 }
 
 let private controller bdf bar classes input keyboard mouse mscRequests mscResults mscChanges controlRequests controlResults qualifyStale =
     { xhciNextRootScan = deadlineNever
+      rootSettle = [||]
       bdf = bdf; bar = bar; classes = classes
       input = input; keyboard = keyboard; mouse = mouse
       mscRequests = mscRequests; mscResults = mscResults; mscChanges = mscChanges
@@ -846,6 +848,7 @@ let private xhciInit (hc: Controller) () =
     hc.xhciRtBase <- regSub bar ((rtsOff &&& ~~~0x1F) * 1<regoff>)
     hc.xhciMaxSlots <- min xhciSlotLimit (hcsParams1 &&& 0xFF)
     hc.xhciMaxPorts <- (hcsParams1 >>> 24) &&& 0xFF
+    hc.rootSettle <- Array.create (hc.xhciMaxPorts + 1) (struct (deadlineNever, false))
     if hccParams1 &&& 0x04 <> 0 then hc.xhciCtxSize <- 64
 
     putS "[XHCI] slots="
@@ -2259,12 +2262,23 @@ let private xhciScanRoot (hc: Controller) boot port =
     if not lost || xhciRemoveTree hc child then
         if status &&& xhciRootChanges <> 0 then
             regWr32 hc.xhciOpBase reg (xhciRootNeutral status ||| (status &&& xhciRootChanges))
-        if connected && (child = 0 || lost) then
-            xhciWaitMs 100L<ms>
+        // A cable change on a root connector must not stall the entire
+        // controller for 100 ms. Keep serving downstream hubs, keyboards
+        // and in-flight camera transfers while the new connection settles.
+        // Boot has no owner loop yet and must finish discovery synchronously.
+        // A failed SuperSpeed device can still show PED. Remember that
+        // it needs a warm reset even after its slot has been retired.
+        let struct (settle, forceReset) = hc.rootSettle.[port]
+        if not connected then hc.rootSettle.[port] <- struct (deadlineNever, false)
+        elif not boot && (changed || lost || (child = 0 && deadlineIsNever settle)) then
+            hc.rootSettle.[port] <- struct (deadlineInMs 100L<ms>, failed || (forceReset && not changed))
+        elif child = 0 && (boot || deadlinePassed settle) then
+            hc.rootSettle.[port] <- struct (deadlineNever, false)
+            if boot then xhciWaitMs 100L<ms>
             let mutable ps = regRd32 hc.xhciOpBase reg
             if ps &&& (xhciRootConnectionChange ||| usbPortConnected) = usbPortConnected then
                 let mutable resetChange = 0
-                if boot || ps &&& usbPortEnabled = 0 || failed then
+                if boot || forceReset || ps &&& usbPortEnabled = 0 || (ps >>> 10) &&& 0xF < XSPEED_SUPER then
                     let warm = (ps >>> 10) &&& 0xF >= XSPEED_SUPER
                     let reset = if warm then 1 <<< 31 else 0x10
                     resetChange <- if warm then xhciRootWarmResetChange else xhciRootResetChange
@@ -2280,8 +2294,11 @@ let private xhciScanRoot (hc: Controller) boot port =
                 if ps &&& (xhciRootConnectionChange ||| ready) = ready then
                     regWr32 hc.xhciOpBase reg (xhciRootNeutral ps ||| (ps &&& xhciRootChanges))
                     xhciWaitMs 10L<ms>
-                    let speed = (ps >>> 10) &&& 0xF
-                    if speed > 0 then xhciProbePort hc 0 port speed
+                    let recovered = regRd32 hc.xhciOpBase reg
+                    let enabled = usbPortConnected ||| usbPortEnabled
+                    let speed = (recovered >>> 10) &&& 0xF
+                    if speed > 0 && recovered &&& (enabled ||| xhciRootConnectionChange) = enabled then
+                        xhciProbePort hc 0 port speed
 
 let private xhciEnumeratePorts (hc: Controller) () =
     for port = 1 to hc.xhciMaxPorts do xhciScanRoot hc true port
@@ -2772,18 +2789,18 @@ let ps2Set1Hid : int[] = [|
     0x07; 0x09; 0x0A; 0x0B; 0x0D; 0x0E; 0x0F; 0x33; 0x34; 0x35; 0xE1; 0x31; 0x1D; 0x1B; 0x06; 0x19
     0x05; 0x11; 0x10; 0x36; 0x37; 0x38; 0xE5; 0x55; 0xE2; 0x2C; 0x39; 0x3A; 0x3B; 0x3C; 0x3D; 0x3E
     0x3F; 0x40; 0x41; 0x42; 0x43; 0x53; 0x47; 0x5F; 0x60; 0x61; 0x56; 0x5C; 0x5D; 0x5E; 0x57; 0x59
-    0x5A; 0x5B; 0x62; 0x63; 0x00; 0x00; 0x00; 0x44; 0x45; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
+    0x5A; 0x5B; 0x62; 0x63; 0x46; 0x00; 0x64; 0x44; 0x45; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
     0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
     0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 |]
 
 // set 1 E0-prefixed make code -> HID usage
 let ps2Set1E0Hid : int[] = [|
     0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
-    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x58; 0xE4; 0x00; 0x00
-    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
-    0x00; 0x00; 0x00; 0x00; 0x00; 0x54; 0x00; 0x00; 0xE6; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
+    0x0CB6; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x0CB5; 0x00; 0x00; 0x58; 0xE4; 0x00; 0x00
+    0x0CE2; 0x00; 0x0CCD; 0x00; 0x0CB7; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x0CEA; 0x00
+    0x0CE9; 0x00; 0x00; 0x00; 0x00; 0x54; 0x00; 0x46; 0xE6; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
     0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x4A; 0x52; 0x4B; 0x00; 0x50; 0x00; 0x4F; 0x00; 0x4D
-    0x51; 0x4E; 0x49; 0x4C; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0xE3; 0xE7; 0x00; 0x00; 0x00
+    0x51; 0x4E; 0x49; 0x4C; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0xE3; 0xE7; 0x65; 0x0C30; 0x00
     0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00
     0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 |]
 
@@ -2791,11 +2808,11 @@ let ps2Set1E0Hid : int[] = [|
 let ps2Set2To1 : int[] = [|
     0x00; 0x43; 0x00; 0x3F; 0x3D; 0x3B; 0x3C; 0x58; 0x00; 0x44; 0x42; 0x40; 0x3E; 0x0F; 0x29; 0x00
     0x00; 0x38; 0x2A; 0x00; 0x1D; 0x10; 0x02; 0x00; 0x00; 0x00; 0x2C; 0x1F; 0x1E; 0x11; 0x03; 0x5B
-    0x00; 0x2E; 0x2D; 0x20; 0x12; 0x05; 0x04; 0x5C; 0x00; 0x39; 0x2F; 0x21; 0x14; 0x13; 0x06; 0x00
+    0x00; 0x2E; 0x2D; 0x20; 0x12; 0x05; 0x04; 0x5C; 0x00; 0x39; 0x2F; 0x21; 0x14; 0x13; 0x06; 0x5D
     0x00; 0x31; 0x30; 0x23; 0x22; 0x15; 0x07; 0x00; 0x00; 0x00; 0x32; 0x24; 0x16; 0x08; 0x09; 0x00
-    0x00; 0x33; 0x25; 0x17; 0x18; 0x0B; 0x0A; 0x00; 0x00; 0x34; 0x35; 0x26; 0x27; 0x19; 0x0C; 0x00
+    0x00; 0x33; 0x25; 0x17; 0x18; 0x0B; 0x0A; 0x00; 0x00; 0x34; 0x35; 0x26; 0x27; 0x19; 0x0C; 0x5E
     0x00; 0x00; 0x28; 0x00; 0x1A; 0x0D; 0x00; 0x00; 0x3A; 0x36; 0x1C; 0x1B; 0x00; 0x2B; 0x00; 0x00
-    0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x0E; 0x00; 0x00; 0x4F; 0x00; 0x4B; 0x47; 0x00; 0x00; 0x00
+    0x00; 0x56; 0x00; 0x00; 0x00; 0x00; 0x0E; 0x00; 0x00; 0x4F; 0x00; 0x4B; 0x47; 0x00; 0x00; 0x00
     0x52; 0x53; 0x50; 0x4C; 0x4D; 0x48; 0x01; 0x45; 0x57; 0x4E; 0x51; 0x4A; 0x37; 0x49; 0x46; 0x00 |]
 
 // HID usage -> ASCII, unshifted
@@ -2822,7 +2839,7 @@ type Ps2Wiring =
 
 type Ps2State =
     private { Wiring: Ps2Wiring; Present: bool; Xlat: bool; Ring: KPtr; MouseRing: KPtr; MouseId: int
-              mutable RingTail: int; mutable E0: int; mutable F0: int; mutable Skip: int
+              mutable RingTail: int; mutable E0: int; mutable F0: int; mutable Pause: int
               mutable MouseTail: int; mutable MouseAt: int; mutable MousePacket: int; mutable MouseButtons: int }
 
 // Emergency kernel panic takeover, never used by the input owners.
@@ -3046,7 +3063,7 @@ let ps2Init (w: Ps2Wiring) =
             putS "[PS2] mouse ready packet-bytes="; putd mouseBytes; putS " id="; putd mouseId; nl ()
     else putS "[PS2] no i8042 keyboard\n"
     { Wiring = w; Present = present; Xlat = xlat; Ring = ring; MouseRing = mouseRing; MouseId = mouseId
-      RingTail = 0; E0 = 0; F0 = 0; Skip = 0; MouseTail = 0; MouseAt = 0; MousePacket = 0; MouseButtons = 0 }
+      RingTail = 0; E0 = 0; F0 = 0; Pause = 0; MouseTail = 0; MouseAt = 0; MousePacket = 0; MouseButtons = 0 }
 
 let ps2Ready (s: Ps2State) = s.Present
 let ps2InterruptReady (s: Ps2State) = not (kIsNull s.Ring)
@@ -3064,7 +3081,7 @@ let ps2PowerQuiesce (s: Ps2State) =
     s.RingTail <- kRd32 s.Ring 0<bytes>
     s.E0 <- 0
     s.F0 <- 0
-    s.Skip <- 0
+    s.Pause <- 0
 
 let ps2PowerRestore (s: Ps2State) =
     let w = s.Wiring
@@ -3077,9 +3094,17 @@ let ps2PowerRestore (s: Ps2State) =
 let private ps2Set1Code (s: Ps2State) (tx: SendEndpoint) (code: int) =
     let pressed = if code &&& 0x80 = 0 then 1 else 0
     let k = code &&& 0x7F
-    let usage = if s.E0 = 1 then ps2Set1E0Hid.[k] else ps2Set1Hid.[k]
-    s.E0 <- 0
-    if usage <> 0 then inputSendKey tx 1 usage pressed
+    // Pause is E1 1D 45 / E1 9D C5 after translation. Consume only
+    // the synthetic Ctrl and NumLock, not an unrelated following key.
+    if s.Pause = 1 && k = 0x1D then s.Pause <- 2
+    else
+        let usage =
+            if s.Pause = 2 && k = 0x45 then 0x48
+            elif s.E0 = 1 then ps2Set1E0Hid.[k]
+            else ps2Set1Hid.[k]
+        s.Pause <- 0
+        s.E0 <- 0
+        if usage <> 0 then inputSendKey tx 1 usage pressed
 
 // raw set 2 (controller not translating)
 let private ps2Set2Byte (s: Ps2State) (tx: SendEndpoint) (b: int) =
@@ -3092,10 +3117,11 @@ let private ps2Set2Byte (s: Ps2State) (tx: SendEndpoint) (b: int) =
         if s1 <> 0 then ps2Set1Code s tx (s1 ||| brk) else s.E0 <- 0
 
 let private ps2Byte (s: Ps2State) (tx: SendEndpoint) (b: int) =
-    if s.Skip > 0 then s.Skip <- s.Skip - 1
-    elif not s.Xlat then
-        if b = 0xE1 then s.Skip <- 7 else ps2Set2Byte s tx b
-    elif b = 0xE1 then s.Skip <- 5
+    if b = 0xE1 then
+        s.E0 <- 0
+        s.F0 <- 0
+        s.Pause <- 1
+    elif not s.Xlat then ps2Set2Byte s tx b
     elif b = 0xE0 then s.E0 <- 1
     elif b = 0xFA || b = 0xFE || b = 0x00 || b = 0xFF then ()
     else ps2Set1Code s tx b
@@ -3232,7 +3258,7 @@ let private conKeyDown (con: ConsoleState) power (u: int) =
 let private conEvent (con: ConsoleState) power header value =
     let kind = inputKind header
     let code = inputCode header
-    if kind = INPUT_KEY && code <= 0xFF then
+    if kind = INPUT_KEY then
         if con.Trace then
             putS "[KBD] usage="; putx16 code
             if value <> 0 then putS " down\n" else putS " up\n"

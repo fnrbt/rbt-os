@@ -27,21 +27,28 @@ static void axis(int fd, int code, int max, int res)
     if (ioctl(fd, UI_SET_ABSBIT, code) || ioctl(fd, UI_ABS_SETUP, &a)) err(1, "axis %d", code);
 }
 
-static int clickpad(struct libinput *li)
+static int pointer(struct libinput *li, int stick)
 {
     int fd = open("/dev/uinput", O_WRONLY);
     if (fd < 0) err(1, "uinput");
-    if (ioctl(fd, UI_SET_EVBIT, EV_ABS) || ioctl(fd, UI_SET_EVBIT, EV_KEY) ||
-        ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_POINTER) || ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_BUTTONPAD) ||
-        ioctl(fd, UI_SET_KEYBIT, BTN_LEFT) || ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH) ||
-        ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_FINGER) || ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_DOUBLETAP))
-        err(1, "clickpad capabilities");
-    axis(fd, ABS_X, 1216, 12);
-    axis(fd, ABS_Y, 680, 12);
-    axis(fd, ABS_MT_POSITION_X, 1216, 12);
-    axis(fd, ABS_MT_POSITION_Y, 680, 12);
-    axis(fd, ABS_MT_SLOT, 1, 0);
-    axis(fd, ABS_MT_TRACKING_ID, 65535, 0);
+    if (ioctl(fd, UI_SET_EVBIT, EV_KEY) || ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_POINTER) ||
+        ioctl(fd, UI_SET_KEYBIT, BTN_LEFT)) err(1, "pointer capabilities");
+    if (stick) {
+        if (ioctl(fd, UI_SET_EVBIT, EV_REL) || ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_POINTING_STICK) ||
+            ioctl(fd, UI_SET_RELBIT, REL_X) || ioctl(fd, UI_SET_RELBIT, REL_Y) ||
+            ioctl(fd, UI_SET_KEYBIT, BTN_RIGHT) || ioctl(fd, UI_SET_KEYBIT, BTN_MIDDLE))
+            err(1, "pointing stick capabilities");
+    } else {
+        if (ioctl(fd, UI_SET_EVBIT, EV_ABS) || ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_BUTTONPAD) ||
+            ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH) || ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_FINGER) ||
+            ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_DOUBLETAP)) err(1, "clickpad capabilities");
+        axis(fd, ABS_X, 1216, 12);
+        axis(fd, ABS_Y, 680, 12);
+        axis(fd, ABS_MT_POSITION_X, 1216, 12);
+        axis(fd, ABS_MT_POSITION_Y, 680, 12);
+        axis(fd, ABS_MT_SLOT, 1, 0);
+        axis(fd, ABS_MT_TRACKING_ID, 65535, 0);
+    }
     struct uinput_setup pad = {.name = "RBT gesture comparison", .id = {.bustype = BUS_I2C}};
     char name[64], path[128];
     if (ioctl(fd, UI_DEV_SETUP, &pad) || ioctl(fd, UI_DEV_CREATE) ||
@@ -58,11 +65,17 @@ static int clickpad(struct libinput *li)
     snprintf(properties, sizeof properties, "/run/udev/data/c%u:%u", major(st.st_rdev), minor(st.st_rdev));
     FILE *db = fopen(properties, "w");
     if (!db) err(1, "udev metadata");
-    fputs("E:ID_INPUT=1\nE:ID_INPUT_TOUCHPAD=1\n", db);
+    fputs(stick ? "E:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\nE:ID_INPUT_POINTINGSTICK=1\n" :
+                  "E:ID_INPUT=1\nE:ID_INPUT_TOUCHPAD=1\n", db);
     fclose(db);
     struct libinput_device *dev = libinput_path_add_device(li, path);
-    if (!dev || libinput_device_config_tap_set_enabled(dev, LIBINPUT_CONFIG_TAP_ENABLED) ||
-        libinput_device_config_scroll_set_method(dev, LIBINPUT_CONFIG_SCROLL_2FG))
+    if (!dev) errx(1, "libinput did not recognize %s", path);
+    if (stick) {
+        if (libinput_device_config_scroll_get_method(dev) != LIBINPUT_CONFIG_SCROLL_ON_BUTTON_DOWN ||
+            libinput_device_config_scroll_get_button(dev) != BTN_MIDDLE)
+            errx(1, "not a middle-scroll pointing stick");
+    } else if (libinput_device_config_tap_set_enabled(dev, LIBINPUT_CONFIG_TAP_ENABLED) ||
+               libinput_device_config_scroll_set_method(dev, LIBINPUT_CONFIG_SCROLL_2FG))
         errx(1, "libinput did not recognize a two-finger clickpad");
     return fd;
 }
@@ -104,13 +117,24 @@ static void frame(int fd)
     usleep(delay * 1000);
 }
 
+static int stick_frame(int fd)
+{
+    int delay, buttons, dx, dy;
+    if (scanf("%d%d%d%d", &delay, &buttons, &dx, &dy) != 4) errx(1, "invalid stick frame");
+    for (int i = 0; i < 3; i++) emit(fd, EV_KEY, BTN_LEFT + i, (buttons >> i) & 1);
+    emit(fd, EV_REL, REL_X, dx);
+    emit(fd, EV_REL, REL_Y, dy);
+    emit(fd, EV_SYN, SYN_REPORT, 0);
+    return delay;
+}
+
 static int sign(double value) { return (value > 0) - (value < 0); }
 
 int main(void)
 {
     struct libinput *li = libinput_path_create_context(&interface, NULL);
     if (!li) errx(1, "libinput context");
-    int fd = clickpad(li), tests = 0, failures = 0;
+    int fd = pointer(li, 0), stick = pointer(li, 1), tests = 0, failures = 0;
     char label[64], buttons[16];
     int x, y, h, v, n;
     while (scanf("%63s", label) == 1) {
@@ -119,9 +143,12 @@ int main(void)
         char edges[16] = "";
         size_t used = 0;
         for (int i = 0; i <= n; ++i) {
-            if (i < n) frame(fd);
-            else usleep(250000); /* let the tap release timer fire */
+            int delay = 0;
+            if (i == n) usleep(250000); /* let the tap release timer fire */
+            else if (!strncmp(label, "stick-", 6)) delay = stick_frame(stick);
+            else frame(fd);
             if (libinput_dispatch(li)) errx(1, "dispatch");
+            if (delay) usleep(delay * 1000);
             struct libinput_event *ev;
             while ((ev = libinput_get_event(li))) {
                 enum libinput_event_type type = libinput_event_get_type(ev);
@@ -129,7 +156,8 @@ int main(void)
                     struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
                     dx += libinput_event_pointer_get_dx(p);
                     dy += libinput_event_pointer_get_dy(p);
-                } else if (type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER) {
+                } else if (type == LIBINPUT_EVENT_POINTER_SCROLL_FINGER ||
+                           type == LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS) {
                     struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
                     if (libinput_event_pointer_has_axis(p, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL))
                         horizontal += libinput_event_pointer_get_scroll_value(p, LIBINPUT_POINTER_AXIS_SCROLL_HORIZONTAL);
@@ -137,10 +165,9 @@ int main(void)
                         vertical += libinput_event_pointer_get_scroll_value(p, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL);
                 } else if (type == LIBINPUT_EVENT_POINTER_BUTTON) {
                     struct libinput_event_pointer *p = libinput_event_get_pointer_event(ev);
-                    int left = libinput_event_pointer_get_button(p) == BTN_LEFT;
-                    if ((!left && libinput_event_pointer_get_button(p) != BTN_RIGHT) || used == sizeof edges - 1)
-                        errx(1, "unexpected button in %s", label);
-                    edges[used++] = libinput_event_pointer_get_button_state(p) ? (left ? 'L' : 'R') : (left ? 'l' : 'r');
+                    unsigned button = libinput_event_pointer_get_button(p) - BTN_LEFT;
+                    if (button > 2 || used == sizeof edges - 1) errx(1, "unexpected button in %s", label);
+                    edges[used++] = libinput_event_pointer_get_button_state(p) ? "LRM"[button] : "lrm"[button];
                 }
                 libinput_event_destroy(ev);
             }
@@ -152,6 +179,7 @@ int main(void)
         failures += failed;
         tests++;
     }
+    close(stick);
     close(fd);
     libinput_unref(li);
     if (!tests || failures) return 1;

@@ -18,6 +18,11 @@ done
 # capture first: the model starts its gesture script 500 ms after the resume
 /bin/evcap capture "Elan Touchpad" notrigger 2500 60 >/evcap-elan.txt 2>&1 &
 cap=$!
+stick=
+if grep -q 'Elan TrackPoint' /sys/class/input/event*/device/name; then
+    /bin/evcap capture "Elan TrackPoint" notrigger 2500 60 >/evcap-stick.txt 2>&1 &
+    stick=$!
+fi
 sleep 1
 echo 1 >/sys/module/suspend/parameters/pm_test_delay 2>/dev/null
 if echo devices >/sys/power/pm_test 2>/dev/null; then
@@ -30,4 +35,8 @@ else
 fi
 wait $cap
 cat /evcap-elan.txt
+if [ -n "$stick" ]; then
+    wait "$stick"
+    sed 's/^EVCAP /STICK /' /evcap-stick.txt
+fi
 echo "[fakehid] interrupts:"; grep -E "i2c|ELAN|idma|INTC|gpio|CPU" /proc/interrupts

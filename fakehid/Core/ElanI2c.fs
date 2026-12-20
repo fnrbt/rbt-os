@@ -229,16 +229,32 @@ type ElanTouchpad(cfg: ElanConfig, clock: IClock, irq: IIrqLine, log: Logger) =
         pressureTick <- pressureTick ^^^ 1
         r
 
+    // The forwarded PS/2 packet uses biased sign bytes (0 for negative,
+    // 0x80 for positive) and PS/2's upward Y. Movement is valid for tag 6.
+    let buildStick (p: StickPacket) =
+        let r = Array.zeroCreate<byte> reportLen
+        r.[0] <- byte reportLen
+        r.[2] <- p.ReportId
+        r.[3] <- byte p.Buttons
+        r.[4] <- if p.Dx < 0 then 0uy else 0x80uy
+        r.[5] <- if p.Dy > 0 then 0uy else 0x80uy
+        r.[6] <- if p.Dx = 0 && p.Dy = 0 then 0uy else 6uy
+        r.[7] <- byte p.Dx
+        r.[8] <- byte (-p.Dy)
+        r
     let playFrame (n: int) (fr: Frame) =
         if not (active ()) then
             framesSuppressed <- framesSuppressed + 1
             log ($"""frame n={n} gesture={fr.Gesture} suppressed={(if not awake then "sleep" elif (powerReg &&& 1) <> 0 then "power-off" else "not-absolute")}""")
         else
-            let logged = fr.Contacts |> List.filter (fun c -> c.Id >= 0 && c.Id < 5) |> List.sortBy (fun c -> c.Id)
-            let r = buildReport fr.Contacts fr.Button
+            let r = match fr.Stick with Some p -> buildStick p | None -> buildReport fr.Contacts fr.Button
             enqueue r
             framesSent <- framesSent + 1
-            log ($"""frame n={n} t_ns={(clock.NowNs())} gesture={fr.Gesture} mode=abs contacts={(Gesture.formatContacts logged)} btn={(if fr.Button then 1 else 0)} bytes={(Convert.ToHexString r)}""")
+            match fr.Stick with
+            | Some _ -> log ($"stick n={n} t_ns={clock.NowNs()} bytes={Convert.ToHexString r}")
+            | None ->
+                let logged = fr.Contacts |> List.filter (fun c -> c.Id >= 0 && c.Id < 5) |> List.sortBy (fun c -> c.Id)
+                log ($"""frame n={n} t_ns={(clock.NowNs())} gesture={fr.Gesture} mode=abs contacts={(Gesture.formatContacts logged)} btn={(if fr.Button then 1 else 0)} bytes={(Convert.ToHexString r)}""")
 
     let startScript () =
         match cfg.Script with
@@ -250,8 +266,11 @@ type ElanTouchpad(cfg: ElanConfig, clock: IClock, irq: IIrqLine, log: Logger) =
             for (name, a, b) in s.Gestures do
                 log ($"""script gesture {name} t0_ms={a:F1} t1_ms={b:F1}""")
             s.Frames |> List.iteri (fun n fr ->
-                let logged = fr.Contacts |> List.filter (fun c -> c.Id >= 0 && c.Id < 5) |> List.sortBy (fun c -> c.Id)
-                log ($"""script frame n={n} t_ms={fr.T:F3} gesture={fr.Gesture} contacts={(Gesture.formatContacts logged)} btn={(if fr.Button then 1 else 0)}""")
+                match fr.Stick with
+                | Some p -> log ($"script stick n={n} dx={p.Dx} dy={p.Dy} buttons={p.Buttons}")
+                | None ->
+                    let logged = fr.Contacts |> List.filter (fun c -> c.Id >= 0 && c.Id < 5) |> List.sortBy (fun c -> c.Id)
+                    log ($"""script frame n={n} t_ms={fr.T:F3} gesture={fr.Gesture} contacts={(Gesture.formatContacts logged)} btn={(if fr.Button then 1 else 0)}""")
                 pending <- clock.Schedule(t0 + int64 (fr.T * 1e6), fun () -> playFrame n fr) :: pending)
             let tEnd = match List.tryLast s.Frames with Some f -> f.T | None -> 0.0
             pending <- clock.Schedule(t0 + int64 (tEnd * 1e6) + 1_000_000L, fun () ->

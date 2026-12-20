@@ -87,8 +87,8 @@ watch() (
 )
 watch panel-key 1.1 &
 watch tablet 1.2 &
-(for n in 1 2; do watch "dock-key-$n" 1.3.1; done) &
-(for n in 1 2 3; do watch "mouse-$n" 1.3.2; done) &
+(for n in 1 2 3; do watch "dock-key-$n" 1.3.1; done) &
+(for n in 1 2 3 4; do watch "mouse-$n" 1.3.2; done) &
 wait
 poweroff -f
 GUEST

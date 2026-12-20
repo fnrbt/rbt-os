@@ -1,4 +1,4 @@
-/// The internal 2.5GBASE-T PHY of the RTL8125B (an RTL8221B core), reached
+/// The integrated PHY of the RTL8168H or RTL8125B, reached
 /// only through the MAC's GPHY_OCP register as a 16-bit OCP address space:
 /// clause-22 registers at 0xA400 + 2*reg, vendor pages above, the MMD_VEND2
 /// registers (2.5G advertisement/status, EEE, PMA speed, thermal sensor) at
@@ -56,7 +56,7 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
         if not opts.LinkPartnerEee || opts.LinkPartnerMbps < 100 then 0us
         elif opts.LinkPartnerMbps < 1000 then 0x0002us
         else 0x0006us
-    let lpEee2 = if opts.LinkPartnerEee && opts.LinkPartnerMbps >= 2500 then 0x0001us else 0us
+    let lpEee2 = if not opts.Is8168 && opts.LinkPartnerEee && opts.LinkPartnerMbps >= 2500 then 0x0001us else 0us
 
     let sramWord a = (uint16 sram.[a &&& 0xFFFF] <<< 8) ||| uint16 sram.[(a + 1) &&& 0xFFFF]
     let sramPut a (v: uint16) =
@@ -67,21 +67,23 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
     let stdDefaults () =
         set phyOcpBmcr (uint16 (miiBmcrAnEnable ||| miiBmcrSpeed1000 ||| (if opts.PhyDownAtBoot then miiBmcrPowerDown else 0)))
         set phyOcpId1 (uint16 phyIdHi)
-        set phyOcpId2 (uint16 phyIdLo)
+        set phyOcpId2 (uint16 (if opts.Is8168 then phyIdLo8168 else phyIdLo))
         set phyOcpAnar (uint16 (miiAnarAsym ||| miiAnarPause ||| miiAnar100Fd ||| miiAnar100Hd ||| miiAnar10Fd ||| miiAnar10Hd ||| 1))
         set phyOcpGbcr (uint16 miiGbcr1000Fd)
         set phyOcpEstatus 0x2000us                   // 1000BASE-T full duplex only
-        set phyOcp10gbtCtrl (uint16 an10gbtAdv2500)
+        if not opts.Is8168 then set phyOcp10gbtCtrl (uint16 an10gbtAdv2500)
 
     let powerOnDefaults () =
         regs.Clear()
         Array.Clear sram
         stdDefaults ()
-        set phyOcpPmaSpeed (uint16 (pmaSpeed2500 ||| pmaSpeed1000 ||| pmaSpeed100 ||| pmaSpeed10))
+        let gigabit = pmaSpeed1000 ||| pmaSpeed100 ||| pmaSpeed10
+        set phyOcpPmaSpeed (uint16 (if opts.Is8168 then gigabit else gigabit ||| pmaSpeed2500))
         set phyOcpEeeAble 0x0006us                   // EEE 100TX + 1000T
-        set phyOcpEeeAble2 0x0001us                  // EEE 2.5GT
         set phyOcpEeeAdv 0x0006us
-        set phyOcpEeeAdv2 0x0001us
+        if not opts.Is8168 then
+            set phyOcpEeeAble2 0x0001us              // EEE 2.5GT
+            set phyOcpEeeAdv2 0x0001us
         set 0xA430 0x0004us                          // page 0xA43 reg 0x10: ALDPS enabled from strap
         set phyOcpTsRr 90us                          // 45.0 C
         set phyOcpTsSr (uint16 (240 <<< 6))          // 120.0 C over-temperature threshold
@@ -173,8 +175,10 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
     let patchWriteOk (what: string) =
         if not (patchReq && patchReady) then
             lint "phy-patch" (what + " written while the PHY MCU is not halted (no 0xB820 patch request / 0xB800 ready)")
-        elif sramWord phyPatchKeyAddr <> uint16 phyPatchKey then
-            lint "phy-patch" (what + " written without the patch key at SRAM 0x8024")
+        else
+            // rtl8168h-2.fw and rtl8125b-2.fw unlock different SRAM slots.
+            let addr, key = if opts.Is8168 then 0x8028, 0x6201us else phyPatchKeyAddr, uint16 phyPatchKey
+            if sramWord addr <> key then lint "phy-patch" $"{what} written without the patch key at SRAM 0x{addr:x4}"
 
     let rec writeOcp (a: int) (v: uint16) =
         match a with
@@ -195,6 +199,7 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
                  || x = phyOcpGbsr || x = phyOcpEstatus || x = phyOcpPhysr || x = phyOcp10gbtStat
                  || x = phyOcpEeeLpAble || x = phyOcpEeeLpAble2 || x = phyOcpPmaSpeed || x = phyOcpEeeAble
                  || x = phyOcpEeeAble2 || x = phyOcpTsRr || x = phyOcpPatchReady -> ()   // read-only
+        | x when opts.Is8168 && (x = phyOcp10gbtCtrl || x = phyOcpEeeAdv2) -> ()
         | x when x = phyOcpMmdCtrl || x = phyOcpMmdData -> ()   // no C22 MMD access on the internal PHY
         | x when x = phyOcpTsAlarm -> set x (v &&& 0xFFFCus)    // over-temperature alarm bits are W1C
         | x when x = phyOcpParamAddr -> paramAddr <- int v
@@ -264,7 +269,7 @@ type RtlPhy(clock: IDeviceClock, opts: RtlOptions, log: string -> unit,
             uint16 v
         | x when x = phyOcp10gbtStat ->
             let mutable v = 0
-            if anDone && opts.LinkPartnerMbps >= 2500 then v <- v ||| an10gbtLp2500
+            if not opts.Is8168 && anDone && opts.LinkPartnerMbps >= 2500 then v <- v ||| an10gbtLp2500
             if link && speed = 2500 then v <- v ||| an10gbtLocOk ||| an10gbtRemOk
             if master && speed = 2500 then v <- v ||| an10gbtMaster
             uint16 v

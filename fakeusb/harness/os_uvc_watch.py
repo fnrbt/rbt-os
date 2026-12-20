@@ -58,7 +58,9 @@ def main():
     serial = args.workdir / "fsc-fakegpu-vfio-qemu.log"
     pidfile = args.workdir / "qemu.pid"
     seen = set()
-    armed = gone = retired = unplugged = replugged = stale = False
+    cycles = 2 if cut_port is not None else 0
+    reconnected = 0
+    armed = gone = retired = unplugged = detached = False
     idle = set()
     continued = cut_port is None or len(ports) == 1
     test = re.compile(
@@ -66,8 +68,7 @@ def main():
         r"(?: fourcc=(?:0x)?([0-9a-fA-F]{8}) size=(\d+x\d+) interval=(\d+))?"
     )
     gone_frames = re.compile(r" frames=(\d+)")
-    detach = re.compile(r"\[XHCI\] Detached .* port=(\d+)")
-    disconnected = set()
+    detach = re.compile(r"\[XHCI\] Detached slot=\d+ parent=0 port=(\d+)")
     while not serial.is_file() or not args.monitor.is_socket():
         time.sleep(0.05)
     with serial.open("rb") as log:
@@ -85,10 +86,10 @@ def main():
             if event:
                 port = int(event.group(1))
                 if port in ports.values():
-                    if port != cut_port or not unplugged or replugged or port in disconnected:
+                    if port != cut_port or not unplugged or detached:
                         os.kill(int(pidfile.read_text()), signal.SIGTERM)
                         raise RuntimeError(f"unexpected camera detach: {line.strip()}")
-                    disconnected.add(port)
+                    detached = True
             if cut_port is not None and f"[UVC] RETIRED port={cut_port} outstanding=0" in line:
                 retired = True
             idle_match = re.search(r"\[UVC\] IDLE port=(\d+)", line)
@@ -102,32 +103,42 @@ def main():
                 if kind == "DENIED":
                     denied.discard((port, iface))
                 elif kind == "ARMED" and port == cut_port:
+                    if armed or unplugged or reconnected >= cycles:
+                        raise RuntimeError("unexpected capture arm")
                     armed = True
                 elif kind == "STALE" and port == cut_port:
-                    stale = True
+                    if not unplugged or not (gone and retired and detached):
+                        raise RuntimeError("stale ticket checked without a complete disconnect")
+                    reconnected += 1
+                    armed = gone = retired = unplugged = detached = False
                 elif kind == "ACTIVE" and port == cut_port and armed and not unplugged:
                     monitor(args.monitor, f'qom-set {qom} ctl "unplug"')
                     unplugged = True
                     print(f"removed camera on port {port} after its first verified frame", flush=True)
-                elif kind == "GONE" and port == cut_port and unplugged and not replugged:
+                elif kind == "GONE" and port == cut_port and unplugged:
                     count = gone_frames.search(line)
                     if not count or not 0 < int(count.group(1)) < 120:
                         raise RuntimeError(f"disconnect not observed during capture: {line.strip()}")
                     gone = True
-                    monitor(args.monitor, f'qom-set {qom} ctl "plug"')
-                    replugged = True
-                    print(f"reconnected camera on port {port}", flush=True)
                 elif kind == "PASS":
-                    if port != cut_port or replugged:
+                    if port != cut_port or reconnected == cycles:
                         seen.add((port, iface, fourcc.lower(), size, int(interval)))
-                    if unplugged and port != cut_port:
+                    if (unplugged or reconnected) and port != cut_port:
                         continued = True
+            # The worker, the bus and the consumer can print in any order.
+            # Do not start a new generation until all three have finished.
+            if armed and gone and retired and detached:
+                armed = False
+                idle.discard(cut_port)
+                denied.update(item[:2] for item in required if item[0] == cut_port)
+                monitor(args.monitor, f'qom-set {qom} ctl "plug"')
+                print(f"reconnected camera on port {cut_port}, cycle {reconnected + 1}", flush=True)
             complete = required <= seen and not denied and set(ports.values()) <= idle
-            recovered = cut_port is None or (gone and retired and stale and continued)
+            recovered = reconnected == cycles and continued
             if complete and recovered:
                 (args.workdir / "uvc-proof.txt").write_text(
                     f"PASS: {len(required)} negotiated streams, mode denial on every endpoint"
-                    + (", in-flight disconnect, stale ticket denial and replug" if cut_port is not None else "")
+                    + (f", {cycles} in-flight disconnects, stale ticket denials and replugs" if cycles else "")
                     + "\n"
                 )
                 # Use QEMU's normal signal shutdown so all models emit their

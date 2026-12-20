@@ -85,7 +85,7 @@ let pciCaps (m: nativeint) (c: nativeint) : int =
         Marshal.WriteByte(c, 13, byte rtlBarMsix)   // msix_table_bar
         Marshal.WriteByte(c, 14, byte rtlBarMsix)   // msix_pba_bar
         Marshal.WriteByte(c, 15, 0x40uy)            // model_cap_head
-        Marshal.WriteInt16(c, 16, int16 rtlMsixVectors)
+        Marshal.WriteInt16(c, 16, int16 (if h.Opts.Is8168 then rtlMsixVectors8168 else rtlMsixVectors))
         Marshal.WriteByte(c, 18, 1uy)               // INTA#
         Marshal.WriteInt32(c, 20, rtlMsixTableOff)
         Marshal.WriteInt32(c, 24, rtlMsixPbaOff)
@@ -122,7 +122,7 @@ let barCount (m: nativeint) : int = withHost "bar_count" m 0 (fun _ -> 3)
 
 [<UnmanagedCallersOnly(EntryPoint = "fakegpu_bar_info")>]
 let barInfo (m: nativeint) (i: int) (out: nativeint) : unit =
-    withHost "bar_info" m () (fun _ ->
+    withHost "bar_info" m () (fun h ->
         let mutable s = BarStruct()
         s.Prefetch <- 0u
         match i with
@@ -135,7 +135,7 @@ let barInfo (m: nativeint) (i: int) (out: nativeint) : unit =
             s.Index <- uint32 rtlBarMmio
             s.Is64 <- 1u
             s.Flags <- 0u
-            s.Size <- uint64 rtlMmioSize
+            s.Size <- uint64 h.Opts.MmioSize
         | _ ->
             s.Index <- uint32 rtlBarMsix
             s.Is64 <- 1u

@@ -520,6 +520,40 @@ let private ntPerfOne (on: bool) (kb: int) =
     nl ()
     ok
 
+// A configured interface owns its connected route only while its link is up.
+let private ntRouteMatches (nd: int) (ip: int) (up: bool) =
+    ntCall nmRoute 0 (ip ||| 1) 0 0 500 = 1 && (ntField nmRoute 1 = nd) = up
+
+// The QMP harness changes carrier only after our markers. Observe both
+// directions through the stack, not driver diagnostics or a cached lease.
+let private ntRecovery rounds =
+    let bdf = ntField nmStatus 0
+    let mutable ok = ntReadStats ntNd
+    let start = ntField nmStats 7
+    for round in 1 .. rounds do
+        if ok then
+            ntTag (); putS "recovery ready "; putd round; nl ()
+            let deadline = deadlineInMs 10000L<ms>
+            let mutable down = false
+            while not down && not (deadlinePassed deadline) do
+                ntRunFor 20
+                down <- ntStatus ntNd = 1 && ntLinkMbps () = 0
+            ok <- down && ntRouteMatches ntNd ntIp false
+        if ok then
+            ntTag (); putS "recovery offline "; putd round; nl ()
+            ok <- ntWaitLink () > 0 && ntField nmStatus 0 = bdf && ntField nmStatus 5 = ntKind &&
+                  ntRouteMatches ntNd ntIp true && ntReadStats ntNd && ntField nmStats 7 = start + round
+        if ok then
+            ntPingIp <- ntGw
+            ntPingSeq <- round + 100
+            ok <- ntCall nmPing 0 ntGw 0 ntPingSeq 3000 = 1 && ntField nmPing 8 = 0
+            ntPingSeq <- -1
+    ntTag ()
+    putS (if ok then "recovery pass " else "FAIL recovery ")
+    putd rounds
+    nl ()
+    if ok then 1 else 0
+
 let ntPrepareNic () =
     let mutable ok = 1
     ntTag ()
@@ -537,6 +571,8 @@ let ntPrepareNic () =
         putd mbps
         nl ()
     if ok = 1 then ok <- ntDhcp ()
+    let rounds = ntReadCfgNum "opt/fsc/nd_recovery"
+    if ok = 1 && rounds > 0 then ok <- ntRecovery rounds
     if ok = 1 && ntResolveGw () = 0 then
         ntTag ()
         putS "FAIL arp: gateway did not answer\n"
@@ -649,10 +685,6 @@ let ntFaultPair () =
         else
             putS "[ND] FAIL concurrent fault watchdogs\n"
             false
-
-// A configured interface owns its connected route only while its link is up.
-let private ntRouteMatches (nd: int) (ip: int) (up: bool) =
-    ntCall nmRoute 0 (ip ||| 1) 0 0 500 = 1 && (ntField nmRoute 1 = nd) = up
 
 let ntRouteOne (nd: int) =
     if ntStatus nd = 1 && ntField nmStatus 8 > 0 then

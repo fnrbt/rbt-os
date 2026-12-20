@@ -1,6 +1,7 @@
 module Uac
 
-// UAC2 stereo playback / mono or stereo capture, 48 kHz S16_LE. The class
+// UAC2 stereo playback / mono or stereo capture, 48 kHz S16_LE or packed
+// S24_3LE at the device. The client ABI stays S16_LE stereo. The class
 // process owns protocol and PCM state; only the xHCI process owns USB DMA.
 // Capture buffers are one period (1024 stereo frames). Playback uses the
 // same per-connection source clocks and bounded queues as HDA. Status is i64.
@@ -21,6 +22,7 @@ let uacOverrunsField = 8
 let uacMicField = 24
 let uacRateField = 25
 let uacErrorsField = 26
+let uacBitsField = 27
 let uacStatusField (h: BufH) (field: int) = int (kRd64 (bufAddrK h) (field * 8<bytes>))
 
 
@@ -82,6 +84,7 @@ type private UacState =
       StreamDci: int array
       StreamTerminal: int array
       StreamChannels: int array
+      StreamSample: int<bytes> array
       StreamPacket: int<bytes> array
       StreamReady: bool array
       TransferData: BufH array
@@ -129,6 +132,7 @@ let private uacState (wiring: UacWiring) =
       StreamDci = Array.zeroCreate<int> 2
       StreamTerminal = Array.zeroCreate<int> 2
       StreamChannels = Array.zeroCreate<int> 2
+      StreamSample = Array.zeroCreate<int<bytes>> 2
       StreamPacket = Array.zeroCreate<int<bytes>> 2
       StreamReady = Array.zeroCreate<bool> 2
       TransferData = Array.zeroCreate<BufH> (2 * depth)
@@ -200,9 +204,10 @@ let private call (d: UacState) (op: int) (dci: int) (arg: int64) (size: int<byte
                 else
                     let reply = r * 1<msgh>
                     let st = wireInt reply 48<bytes>
+                    let short = op = ctrlOp && wireInt reply 24<bytes> <> int size
                     dropMsg reply
                     if st = -19 then d.Online <- false
-                    st
+                    if st = 0 && short then -5 else st
 
 let private setIf (d: UacState) (iface: int) (alt: int) =
     call d setIfOp 0 (int64 (iface ||| (alt <<< 8))) 0<bytes> 0<bufh>
@@ -215,7 +220,7 @@ let private cur (d: UacState) (get: bool) (entity: int) (selector: int) (channel
     call d ctrlOp 0 setup size d.Io
 
 // Device descriptors live in the ATTACH buffer only during configuration.
-// Keep the entity IDs/control bits and the first compatible AS alt per direction.
+// Prefer native 16-bit AS alts regardless of their order in the descriptors.
 let private packetFrames = 48
 let private sampleRate = 48000<hz>
 let private maxPacket = 512<bytes>
@@ -225,7 +230,7 @@ let private parseTerminal (d: UacState) (a: KPtr) (input: bool) =
     d.TerminalType.[t] <- kRd16 a 4<bytes>
     d.TerminalClock.[t] <- kRd8 a (if input then 7<bytes> else 8<bytes>)
     let controls = kRd16 a (if input then 14<bytes> else 9<bytes>)
-    if (controls &&& 0x0C) <> 0 && d.TerminalType.[t] <> 0x0101 then
+    if (controls &&& 4) <> 0 && d.TerminalType.[t] <> 0x0101 then
         d.Connector.[t] <- if input then 2 else 1
 
 let private featureDefaults (d: UacState) (a: KPtr) (n: int<bytes>) =
@@ -251,7 +256,7 @@ let private parseConfig (d: UacState) (p: KPtr) (len: int<bytes>) (speed: int) =
     let mutable terminal = 0
     let mutable channels = 0
     let mutable pcm = false
-    let mutable s16 = false
+    let mutable sample = 0<bytes>
     let mutable withinFunction = false
     let mutable hasAssociation = false
     let mutable endIface = 256
@@ -273,21 +278,25 @@ let private parseConfig (d: UacState) (p: KPtr) (len: int<bytes>) (speed: int) =
             terminal <- 0
             channels <- 0
             pcm <- false
-            s16 <- false
+            sample <- 0<bytes>
         elif kind = 0x24 && n >= 3<bytes> && withinFunction then
             let k = kRd8 a 2<bytes>
             if sub = 1 && iface = d.ControlIf then
                 if k = 2 && n >= 17<bytes> then parseTerminal d a true
                 elif k = 3 && n >= 12<bytes> then parseTerminal d a false
                 elif k = 6 && n >= 10<bytes> then featureDefaults d a n
-                elif k = 10 && n >= 8<bytes> then d.ClockControl.[kRd8 a 3<bytes>] <- kRd8 a 5<bytes> &&& 3
+                elif k = 10 && n >= 8<bytes> then d.ClockControl.[kRd8 a 3<bytes>] <- kRd8 a 5<bytes>
             elif sub = 2 && alt > 0 then
                 if k = 1 && n >= 16<bytes> then
                     terminal <- kRd8 a 3<bytes>
                     channels <- kRd8 a 10<bytes>
                     pcm <- kRd8 a 5<bytes> = 1 && (kRd32 a 6<bytes> &&& 1) <> 0
                 elif k = 2 && n >= 6<bytes> then
-                    s16 <- kRd8 a 3<bytes> = 1 && kRd8 a 4<bytes> = 2 && kRd8 a 5<bytes> = 16
+                    let slot = kRd8 a 4<bytes>
+                    let bits = kRd8 a 5<bytes>
+                    sample <-
+                        if kRd8 a 3<bytes> = 1 && (slot = 2 || slot = 3) && bits = slot * 8 then slot * 1<bytes>
+                        else 0<bytes>
         elif kind = 5 && n >= 7<bytes> && withinFunction then
             let ep = kRd8 a 2<bytes>
             let attr = kRd8 a 3<bytes>
@@ -297,29 +306,43 @@ let private parseConfig (d: UacState) (p: KPtr) (len: int<bytes>) (speed: int) =
             let epNum = ep &&& 15
             if sub = 1 && iface = d.ControlIf && alt = 0 && (attr &&& 3) = 3 && s = 1 && epNum > 0 && packet >= 6<bytes> then
                 d.IrqDci <- epNum * 2 + 1
-            elif sub = 2 && pcm && s16 && terminal > 0 && (attr &&& 0x33) = 1 && epNum > 0
+            elif sub = 2 && pcm && sample > 0<bytes> && terminal > 0 && (attr &&& 0x33) = 1 && epNum > 0
                  && ((speed = 1 && interval = 1) || (speed = 3 && interval = 4))
                  && ((s = 0 && channels = 2 && ((attr &&& 12) = 8 || (attr &&& 12) = 12)) || (s = 1 && (channels = 1 || channels = 2)))
-                 && d.StreamAlt.[s] = 0 && packet >= packetFrames * channels * 2<bytes> && packet <= maxPacket then
+                 && (d.StreamAlt.[s] = 0 || sample < d.StreamSample.[s])
+                 && packet >= packetFrames * channels * sample
+                 && packet <= (if s = 1 then maxPacket elif speed = 1 then 1023<bytes> else 1024<bytes>) then
                 d.StreamIf.[s] <- iface
                 d.StreamAlt.[s] <- alt
                 d.StreamDci.[s] <- epNum * 2 + s
                 d.StreamTerminal.[s] <- terminal
                 d.StreamChannels.[s] <- channels
-                d.StreamPacket.[s] <- packet
+                d.StreamSample.[s] <- sample
+                // An adaptive OUT packet only needs one ms at our actual
+                // rate, not wMaxPacketSize at the device's highest rate.
+                d.StreamPacket.[s] <- if s = 0 then packetFrames * channels * sample else packet
         pos <- pos + n
     valid && pos = len
 
+// As in Linux sound/usb/clock.c, don't disturb an already-running shared
+// clock. Read back a rate change and honor the optional validity control.
+let private clockValid (d: UacState) clock =
+    if d.ClockControl.[clock] &&& 4 = 0 then true
+    else cur d true clock 2 0 1<bytes> = 0 && kRd8 (bufAddrK d.Io) 0<bytes> = 1
+
 let private clockReady (d: UacState) (clock: int) =
-    if clock = 0 || (d.ClockControl.[clock] &&& 1) = 0 then false
+    let controls = d.ClockControl.[clock] &&& 3
+    if clock = 0 || (controls &&& 1) = 0 then false
     else
         let a = bufAddrK d.Io
-        kWr32 a 0<bytes> (int sampleRate)
-        let set = if d.ClockControl.[clock] = 3 then cur d false clock 1 0 4<bytes> else 0
-        if set <> 0 then false
-        else
-            kWr32 a 0<bytes> 0
-            cur d true clock 1 0 4<bytes> = 0 && kRd32 a 0<bytes> = int sampleRate
+        let current () = cur d true clock 1 0 4<bytes> = 0 && kRd32 a 0<bytes> = int sampleRate
+        let rateOk =
+            if current () then true
+            elif controls <> 3 || not d.Online then false
+            else
+                kWr32 a 0<bytes> (int sampleRate)
+                cur d false clock 1 0 4<bytes> = 0 && current ()
+        rateOk && clockValid d clock
 
 let private readConnector (d: UacState) (entity: int) =
     let a = bufAddrK d.Io
@@ -361,17 +384,41 @@ let private finishCapture (d: UacState) =
         d.CaptureBuffer <- 0<bufh>
         d.CaptureOffset <- 0<bytes>
 
+// Left-align the signed S16 sample, moving backwards to expand in place
+// inside the same USB grant. Inbound 24-bit channels keep their high word.
+let uacExpand24 (data: KPtr) frames =
+    let mutable i = frames * 2
+    while i > 0 do
+        i <- i - 1
+        let v = kRd16 data (i * 2<bytes>)
+        kWr8 data (i * 3<bytes>) 0
+        kWr16 data (i * 3<bytes> + 1<bytes>) v
+
+let uacCaptureFrames (dst: KPtr) (src: KPtr) channels (sample: int<bytes>) count =
+    let width = channels * sample
+    if width = uacFrame then kCopy dst src (count * uacFrame)
+    else
+        let mutable i = 0
+        while i < count do
+            let ofs = i * width + sample - 2<bytes>
+            let left = kRd16 src ofs
+            let right = if channels = 1 then left else kRd16 src (ofs + sample)
+            kWr32 dst (i * uacFrame) (left ||| (right <<< 16))
+            i <- i + 1
+
 let private playPacket (d: UacState) (dst: KPtr) =
     let frames = pcmRender dst packetFrames d.Play d.Mix
-    let n = frames * uacFrame
+    let width = 2 * d.StreamSample.[0]
+    if width = 6<bytes> then uacExpand24 dst frames
+    let n = frames * width
     if frames < packetFrames && d.StreamState.[0] = 1 then
-        kZero (kAdd dst n) ((packetFrames - frames) * uacFrame)
+        kZero (kAdd dst n) ((packetFrames - frames) * width)
         d.Underruns.[0] <- d.Underruns.[0] + packetFrames - frames
-        packetFrames * uacFrame
+        packetFrames * width
     else n
 
 let private capturePacket (d: UacState) (src: KPtr) (len: int<bytes>) =
-    let width = d.StreamChannels.[1] * 2<bytes>
+    let width = d.StreamChannels.[1] * d.StreamSample.[1]
     let count = int (len / width)
     let mutable doneFrames = 0
     while doneFrames < count do
@@ -384,13 +431,7 @@ let private capturePacket (d: UacState) (src: KPtr) (len: int<bytes>) =
             let off = d.CaptureOffset
             let take = min (count - doneFrames) (int ((uacPeriod - off) / uacFrame))
             let dst = kAdd (bufAddrK b) off
-            if width = uacFrame then kCopy dst (kAdd src (doneFrames * width)) (take * uacFrame)
-            else
-                let mutable i = 0
-                while i < take do
-                    let v = kRd16 src ((doneFrames + i) * 2<bytes>)
-                    kWr32 dst (i * uacFrame) (v ||| (v <<< 16))
-                    i <- i + 1
+            uacCaptureFrames dst (kAdd src (doneFrames * width)) d.StreamChannels.[1] d.StreamSample.[1] take
             doneFrames <- doneFrames + take
             d.CaptureOffset <- off + take * uacFrame
             if d.CaptureOffset = uacPeriod then finishCapture d
@@ -456,6 +497,7 @@ let private startStream (d: UacState) (s: int) (epoch: Deadline option) =
     if not d.Online || not d.StreamReady.[s] then -19
     elif d.StreamState.[s] <> 0
          || (if s = 0 then d.Play.Queue.Cancel || d.Mix.Queue.Cancel else d.Capture.Cancel) then -16
+    elif not (clockValid d d.TerminalClock.[d.StreamTerminal.[s]]) then -5
     elif not (allocTransfers d s) then
         freeTransfers d s
         -12
@@ -518,6 +560,7 @@ let private statusReply (d: UacState) (s: int) =
         field uacUnderrunsField d.Underruns.[s]
         field uacOverrunsField d.Overruns.[s]
         field uacErrorsField d.Errors
+        field uacBitsField (if d.Online && d.StreamReady.[s] then 8 * int d.StreamSample.[s] else 0)
         if pcmSendBuf d.Wiring.Audio.Status (bufRaw b) <> 1 then dropBuf b
 
 let private command (d: UacState) (c: int) =
@@ -594,7 +637,7 @@ let private transferDone (d: UacState) (i: int) (status: int) =
     if status = 0 then
         let r = bufAddrK d.TransferResult.[i]
         let data = bufAddrK d.TransferData.[i]
-        let width = d.StreamChannels.[s] * 2<bytes>
+        let width = d.StreamChannels.[s] * d.StreamSample.[s]
         let stride = d.StreamPacket.[s]
         let mutable td = 0
         while td < d.TransferCount.[i] do

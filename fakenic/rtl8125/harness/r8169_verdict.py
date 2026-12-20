@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict Linux-r8169 verdict for the fakenic RTL8125B model.
+"""Strict Linux-r8169 verdict for the fakenic RTL8125B and RTL8168H models.
 
 Usage: r8169_verdict.py RUNDIR [--tests "..."] [--irq msix|msi|intx] [--machine pc|q35] [--json FILE]
        r8169_verdict.py --guest-log F --dmesg F [--peer-log F] [--model-log F] [--bdf B] ...
@@ -79,22 +79,27 @@ def mbps(m):
     return int(v)
 
 
-def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=None, lp_eee=True):
+def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=None, lp_eee=True, chip="8125b"):
     v = V()
+    gigabit = chip == "8168h"
+    name, xid, phy_name = (("RTL8168h/8111h", "541", "Generic FE-GE Realtek PHY") if gigabit
+                           else ("RTL8125B", "641", "Realtek Internal NBASE-T PHY"))
+    if gigabit:
+        speed = min(speed, 1000)
     has = lambda t: t in tests
     lines = dmesg_lines(dmesg)
     dev_rx = re.escape(bdf) if bdf else r"0000:00:0[37]\.0"
-    is_ours = lambda msg: re.search(r"\br8169\b|r8169-|RTL8125|NBASE-T|rtl_nic|eth\d|enp\d|" + dev_rx, msg)
+    is_ours = lambda msg: re.search(r"\br8169\b|r8169-|RTL81(25|68)|NBASE-T|FE-GE Realtek|rtl_nic|eth\d|enp\d|" + dev_rx, msg)
     standalone = bdf is None
     expect_down = has("role") or has("forced") or has("flap") or has("rpm") or has("suspend") or has("reload")
 
     # ---- probe
-    probe = [m for _, m in lines if re.search(r"r8169 \S+ (eth\d+|enp\S+): RTL8125B, ([0-9a-f:]{17}), XID 641, IRQ \d+", m)]
+    probe = [m for _, m in lines if re.search(rf"r8169 \S+ (eth\d+|enp\S+): {name}, [0-9a-f:]{{17}}, XID {xid}, IRQ \d+", m)]
     bound = re.search(r"\[r8125\] iface (\S+) pci (\S+) driver=r8169", guest)
-    phy = [m for _, m in lines if re.search(r"PHY \[\S+\] driver \[Realtek Internal NBASE-T PHY\]|Realtek Internal NBASE-T PHY.*attached PHY driver", m)]
+    phy = [m for _, m in lines if re.search(rf"PHY \[\S+\] driver \[{phy_name}\]|{phy_name}.*attached PHY driver", m)]
     v.add("probe", bool(probe) and bool(bound) and bool(phy),
-          (probe[0] if probe else "no 'RTL8125B, .. XID 641' line") + ("" if bound else "; not bound to r8169")
-          + ("; PHY driver realtek NBASE-T" if phy else "; realtek PHY driver not attached"))
+          (probe[0] if probe else f"no '{name}, .. XID {xid}' line") + ("" if bound else "; not bound to r8169")
+          + (f"; {phy_name}" if phy else f"; {phy_name} not attached"))
 
     # ---- strict dmesg
     problems, advisories = [], []
@@ -139,8 +144,9 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
     # ---- PHY firmware
     fw = re.search(r"\[ethtool-i\] firmware-version: (.*)", guest)
     mp = re.search(r"phy_patched=(\w+) phy_patch_ver=0x([0-9a-f]+) mac_mcu_words=(\d+)", model)
-    ok = bool(fw and fw.group(1).strip() == FW_VERSION) and bool(mp and mp.group(1).lower() == "true"
-                                                                and int(mp.group(3)) > 0)
+    version = "rtl8168h-2_0.0.2 02/26/15" if gigabit else FW_VERSION
+    ok = bool(fw and fw.group(1).strip() == version and mp and mp.group(1).lower() == "true"
+              and int(mp.group(3)) > 0)
     v.add("firmware", ok if has("ethtool") else None,
           f"ethtool fw={fw and fw.group(1).strip()!r}; model "
           + (f"phy patched={mp.group(1)} ver=0x{mp.group(2)} mac_mcu_words={mp.group(3)}" if mp else "no summary"))
@@ -160,14 +166,15 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
         sp = re.search(r"\[ethtool\]\s+Speed: (\S+)", guest)
         det = re.search(r"\[ethtool\]\s+Link detected: (\S+)", guest)
         drv = re.search(r"\[ethtool-i\] driver: (\S+)", guest)
-        adv = "2500baseT/Full" in "".join(re.findall(r"\[ethtool\]\s+Supported link modes:(.*)", guest) +
-                                          re.findall(r"\[ethtool\]\s+(2500baseT/Full)", guest))
+        supported = re.search(r"\[ethtool\]\s+Supported link modes:(.*?)\[ethtool\]\s+Supported pause", guest, re.S)
+        modes = " ".join(re.findall(r"\d+baseT/Full", supported.group(1))) if supported else ""
+        adv = "1000baseT/Full" in modes and ("2500baseT/Full" in modes) != gigabit
         feats = dict(re.findall(r"\[ethtool-k\] (\S+): (on|off)", guest))
         fk = {k: feats.get(k) for k in ("rx-checksumming", "tx-checksumming", "tcp-segmentation-offload",
                                         "rx-vlan-offload", "tx-vlan-offload")}
         ok = bool(sp and sp.group(1) == f"{speed}Mb/s" and det and det.group(1) == "yes" and drv
                   and drv.group(1) == "r8169") and adv
-        v.add("ethtool", ok, f"speed={sp and sp.group(1)} link={det and det.group(1)} 2500-supported={adv} {fk}")
+        v.add("ethtool", ok, f"speed={sp and sp.group(1)} link={det and det.group(1)} modes={modes} {fk}")
 
         # ethtool wraps each additional speed onto its own tagged line.
         eee = " ".join(s.strip() for s in re.findall(r"\[ethtool-eee\] (.*)", guest))
@@ -178,7 +185,12 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
         expected = " ".join(modes) or "Not reported"
         actual = " ".join(partner.group(1).split()) if partner else "missing"
         ok = bool(status and status.group(1) == want and actual == expected)
-        v.add("eee", ok, f"status={status and status.group(1)} partner={actual}; want {want}, {expected}")
+        if gigabit:
+            # v7.0 Generic FE-GE Realtek PHY clears AN_EEE_ADV on this
+            # revision, unlike the internal NBASE-T driver.
+            v.add("eee", "EEE status: not supported" in eee and not partner, eee)
+        else:
+            v.add("eee", ok, f"status={status and status.group(1)} partner={actual}; want {want}, {expected}")
     else:
         v.add("ethtool", None, "not run")
         v.add("eee", None, "not run")
@@ -371,6 +383,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("rundir", nargs="?")
     ap.add_argument("--tests", default="probe link ethtool net dhcp bulk offload role forced flap rpm suspend stats reload")
+    ap.add_argument("--chip", choices=("8125b", "8168h"), default="8125b")
     ap.add_argument("--irq", default="msix")
     ap.add_argument("--machine", default="pc")
     ap.add_argument("--json")
@@ -393,7 +406,7 @@ def main():
     else:
         guest, dmesg = read(a.guest_log), read(a.dmesg)
         peer, model = read(a.peer_log or ""), read(a.model_log or "")
-    v = judge(guest, dmesg, peer, model, hostctl, set(a.tests.split()), a.speed, a.irq, a.machine, a.bdf, not a.lp_no_eee)
+    v = judge(guest, dmesg, peer, model, hostctl, set(a.tests.split()), a.speed, a.irq, a.machine, a.bdf, not a.lp_no_eee, a.chip)
     for c in v.checks:
         print(f"{c['status']:4}  {c['check']:17} {c['detail']}")
     ok = not v.failed

@@ -18,6 +18,8 @@
 ///                               moving together by DX,DY
 ///   click X Y [dur=120]         finger down, button pressed, released, up
 ///   tap2 X Y [dur=60] [sep=200] two-finger tap
+///   stick DX DY BUTTONS [id=94] one ELAN TrackPoint packet; relative axes,
+///                               button bits L/R/M, report ID 94 or 95
 ///
 /// Coordinates are the device's logical units.  Each gesture ends with a
 /// lift frame (tip switch 0 at the last position), as Precision Touchpads
@@ -33,11 +35,13 @@ type Contact =
       X: int
       Y: int }
 
+type StickPacket = { Dx: int; Dy: int; Buttons: int; ReportId: byte }
 type Frame =
     { /// ms from script start
       T: float
       Contacts: Contact list
       Button: bool
+      Stick: StickPacket option
       /// name of the gesture this frame belongs to
       Gesture: string }
 
@@ -90,12 +94,14 @@ module Gesture =
                     { T = t + float k * rate
                       Contacts = [ for (id, f) in tracks -> let (x, y) = f u in { Id = id; Tip = true; X = int (Math.Round x); Y = int (Math.Round y) } ]
                       Button = button u
+                      Stick = None
                       Gesture = label }
             // lift frame
             frames.Add
                 { T = t + float (n + 1) * rate
                   Contacts = [ for (id, f) in tracks -> let (x, y) = f 1.0 in { Id = id; Tip = false; X = int (Math.Round x); Y = int (Math.Round y) } ]
                   Button = false
+                  Stick = None
                   Gesture = label }
             t <- t + float (n + 2) * rate
             gestures.Add(label, t0, t)
@@ -119,6 +125,18 @@ module Gesture =
                         | m -> failwith $"""unknown start mode {m}"""
                     if args.Length > 1 then delay <- float args.[1]
                 | "wait" -> need 1; t <- t + p.[0]
+                | "stick" ->
+                    let id = kv args "id" 94.0
+                    if p.Length <> 3 || (id <> 94.0 && id <> 95.0) ||
+                       Array.exists (fun v -> not (Double.IsInteger v) || abs v > 255.0) p ||
+                       p.[2] < 0.0 || p.[2] > 7.0 then
+                        failwith $"invalid TrackPoint packet: {line}"
+                    let packet = { Dx = int p.[0]; Dy = int p.[1]; Buttons = int p.[2]; ReportId = byte id }
+                    let label = $"stick#{gi}"
+                    gi <- gi + 1
+                    frames.Add { T = t; Contacts = []; Button = false; Gesture = label; Stick = Some packet }
+                    gestures.Add(label, t, t + rate)
+                    t <- t + rate
                 | "tap" ->
                     need 2
                     let x, y = p.[0], p.[1]

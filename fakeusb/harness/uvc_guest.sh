@@ -130,23 +130,35 @@ controls)
   fi ;;
 unplug)
   [ "$HOSTCTL" = 1 ] || { say "SKIP unplug (no host control)"; continue; }
-  ( uvccap $NODE1 MJPG 640 480 30 600 >/tmp/unplug.txt 2>&1; echo "rc=$?" >>/tmp/unplug.txt ) &
-  cap=$!
-  sleep 4
-  host ctl unplug
-  until_ok 600 cam_gone
-  wait $cap     # uvccap verifies what it got before exiting
-  cat /tmp/unplug.txt | tail -n 3 | sed 's/^/[uvc] unplug-cap /'
-  gone=1; usbdev >/dev/null && gone=0
-  [ -e $NODE1 ] && gone=0
-  host ctl plug
-  if wait_dev 300; then
+  for cycle in 1 2; do
+    old=$(cat "$(usbdev)/devnum") || { say "FAIL unplug: no original device"; break; }
+    : >/tmp/unplug.txt
+    uvccap "$NODE1" MJPG 640 480 30 600 >/tmp/unplug.txt 2>&1 &
+    cap=$!
+    if ! until_ok 100 grep -q '^UVCCAP active$' /tmp/unplug.txt; then
+      say "FAIL unplug cycle=$cycle: camera never streamed"
+      wait "$cap"
+      break
+    fi
+    host ctl unplug
+    until_ok 600 cam_gone
+    gone=$?
+    wait "$cap"; cap_rc=$?
+    tail -n 3 /tmp/unplug.txt | sed 's/^/[uvc] unplug-cap /'
+    host ctl plug
+    if ! wait_dev 300; then say "FAIL unplug cycle=$cycle: no re-enumeration"; break; fi
+    new=$(cat "$(usbdev)/devnum")
     NODE1=$(nodes | head -n1 | cut -d' ' -f2); NODE2=$(nodes | sed -n 2p | cut -d' ' -f2)
-    uvccap $NODE1 YUYV 640 480 30 10 >/tmp/replug.txt 2>&1; r=$?
+    uvccap "$NODE1" YUYV 640 480 30 10 >/tmp/replug.txt 2>&1; r=$?
     tail -n1 /tmp/replug.txt | sed 's/^/[uvc] /'
-    if [ $gone = 1 ] && grep -q 'rc=3' /tmp/unplug.txt && [ $r = 0 ]; then say "OK unplug during streaming: capture got ENODEV, re-enumerated, streaming again"
-    else say "FAIL unplug gone=$gone replug_rc=$r"; fi
-  else say "FAIL unplug: no re-enumeration"; fi ;;
+    if [ "$gone" = 0 ] && [ "$cap_rc" = 3 ] && [ -n "$new" ] && [ "$old" != "$new" ] &&
+       grep -q '^UVCCAP frame 0 .* ok$' /tmp/unplug.txt && [ "$r" = 0 ]; then
+      say "OK unplug cycle=$cycle dev=$old->$new verified capture interrupted, re-enumerated, streaming again"
+    else
+      say "FAIL unplug cycle=$cycle dev=$old->$new gone_rc=$gone cap_rc=$cap_rc replug_rc=$r"
+      break
+    fi
+  done ;;
 suspend)
   D=$(usbdev)
   echo 200 >$D/power/autosuspend_delay_ms 2>/dev/null

@@ -68,6 +68,7 @@ def main() -> int:
     ap.add_argument("--no-timings", action="store_true", help="omit SSCN/FMCN/FPCN")
     ap.add_argument("--irq", choices=("apic", "gpio"), default="apic")
     ap.add_argument("--pad", choices=("ptp", "elan"), default="ptp")
+    ap.add_argument("--trackpoint", action="store_true", help="ELAN forwards TrackPoint packets")
     ap.add_argument("--gpio-base", default="0xfed50000")
     ap.add_argument("--gpio-pin", default="0x147", help="ACPI GPIO number of the touchpad pad (GPP_E7)")
     ap.add_argument("--out", required=True)
@@ -75,6 +76,15 @@ def main() -> int:
     a = ap.parse_args()
 
     elan = a.pad == "elan"
+    if a.trackpoint and not elan:
+        ap.error("--trackpoint requires --pad elan")
+    dsd = """
+            Name (_DSD, Package ()
+            {
+                ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+                Package () { Package () { "elan,trackpoint", One } }
+            })
+""" if a.trackpoint else ""
     if elan:
         if a.hid == "DLL075B":
             a.hid = "ELAN0634"
@@ -170,7 +180,7 @@ DefinitionBlock ("", "SSDT", 2, "FSC", "FAKEHID", 0x00000001)
     {{{timings}
         Device (TPD0)
         {{
-            Name (_HID, "{a.hid}"){cid}
+            Name (_HID, "{a.hid}"){cid}{dsd}
             Name (_UID, One)
             Name (_S0W, 0x03)
             Method (_STA, 0, NotSerialized)

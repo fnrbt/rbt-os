@@ -274,6 +274,8 @@ type HidState =
       mutable ButtonOff: int
       mutable ButtonReport: int
       mutable InputModeId: int
+      mutable InputModeOff: int
+      mutable InputModeSize: int
       mutable ContactMaxId: int
       mutable ContactMaxOff: int
       mutable ContactMaxSize: int
@@ -340,6 +342,8 @@ let private hidState (device: TouchpadDevice) outputs : HidState =
       ButtonOff = -1
       ButtonReport = -1
       InputModeId = -1
+      InputModeOff = 0
+      InputModeSize = 0
       ContactMaxId = -1
       ContactMaxOff = 0
       ContactMaxSize = 0
@@ -437,28 +441,58 @@ let hidCommand (s: HidState) (op: int) (arg: int) (extra: int<bytes>) =
 let hidSetPower (s: HidState) (on: int) = hidCommand s 0x08 (if on = 1 then 0 else 1) 0<bytes>
 let hidReset (s: HidState) = hidCommand s 0x01 0 0<bytes>
 
-// SET_REPORT(feature, id, value bytes in i2cWBuf from index 9) -- payload = id + n bytes
-let hidSetFeature (s: HidState) (id: int) (n: int<bytes>) =
-    let ctl = s.Device.Controller
-    let w = ctl.WriteBuffer
-    w.[4] <- s.DataReg &&& 0xFF
-    w.[5] <- (s.DataReg >>> 8) &&& 0xFF
-    w.[6] <- (3 + int n) &&& 0xFF
-    w.[7] <- 0
-    w.[8] <- id
-    hidCommand s 0x03 (0x30 ||| (id &&& 0x0F)) (5<bytes> + n)
+// HID-over-I2C §7.2. Extended report IDs use the escape nibble 15
+// *and* a full ID byte before the data register. A numbered report also
+// carries its own ID in the length-prefixed payload.
+let hidFeatureHeader (w: int[]) command data id op =
+    w.[0] <- command &&& 255
+    w.[1] <- command >>> 8
+    w.[2] <- 0x30 ||| min 15 id
+    w.[3] <- op
+    let pos = if id < 15 then 4 else 5
+    if pos = 5 then w.[4] <- id
+    w.[pos] <- data &&& 255
+    w.[pos + 1] <- data >>> 8
+    pos + 2
 
-// GET_REPORT(feature, id): command then read the data register (length-prefixed)
-let hidGetFeature (s: HidState) (id: int) (len: int<bytes>) =
+let private hidFeatureLength (s: HidState) id =
+    (s.FeatureBits.[id] + 7) / 8 + (if id = 0 then 2 else 3)
+
+let private hidGetFeature (s: HidState) id =
     let ctl = s.Device.Controller
+    let header = hidFeatureHeader ctl.WriteBuffer s.CommandReg s.DataReg id 2
+    let len = hidFeatureLength s id
+    if i2cXfer ctl s.Device.Config.Address (header * 1<bytes>) (len * 1<bytes>) = 0 &&
+       rd16 ctl.ReadBuffer 0 = len && (id = 0 || kRd8 ctl.ReadBuffer 2<bytes> = id) then
+        kAdd ctl.ReadBuffer (if id = 0 then 2<bytes> else 3<bytes>)
+    else kptrNull
+
+let private hidSetMode (s: HidState) =
+    let ctl = s.Device.Controller
+    let id = s.InputModeId
+    let len = hidFeatureLength s id
     let w = ctl.WriteBuffer
-    w.[0] <- s.CommandReg &&& 0xFF
-    w.[1] <- (s.CommandReg >>> 8) &&& 0xFF
-    w.[2] <- 0x30 ||| (id &&& 0x0F)
-    w.[3] <- 0x02
-    w.[4] <- s.DataReg &&& 0xFF
-    w.[5] <- (s.DataReg >>> 8) &&& 0xFF
-    i2cXfer ctl s.Device.Config.Address 6<bytes> len
+    let bits = s.FeatureBits.[id]
+    let off = s.InputModeOff
+    let size = s.InputModeSize
+    // Read/modify/write when the mode shares a feature with other
+    // controls. A standalone mode byte needs no GET_REPORT support.
+    let shared = off <> 0 || bits <> size
+    let old = if shared then hidGetFeature s id else kptrNull
+    let header = hidFeatureHeader w s.CommandReg s.DataReg id 3
+    if len + header > w.Length || size < 2 || size > 32 || (shared && kIsNull old) then -1
+    else
+        w.[header] <- len
+        w.[header + 1] <- 0
+        if id <> 0 then w.[header + 2] <- id
+        let start = header + (if id = 0 then 2 else 3)
+        for i = 0 to (bits + 7) / 8 - 1 do
+            w.[start + i] <- if shared then kRd8 old (i * 1<bytes>) else 0
+        for i = 0 to size - 1 do
+            let index = start + (off + i) / 8
+            let mask = 1 <<< ((off + i) &&& 7)
+            w.[index] <- if i < 2 then w.[index] ||| mask else w.[index] &&& (~~~mask)
+        i2cXfer ctl s.Device.Config.Address ((header + len) * 1<bytes>) 0<bytes>
 
 // --- report descriptor parser (just the PTP fields) -----------------------
 let pUsage (s: HidState) (i: int) =
@@ -514,7 +548,10 @@ let pFeature (s: HidState) =
     let mutable i = 0
     while i < s.ReportCount do
         let u = pFull s (pUsage s i)
-        if u = 0x0D0052 then s.InputModeId <- s.ReportId
+        if u = 0x0D0052 then
+            s.InputModeId <- s.ReportId
+            s.InputModeOff <- s.FeatureBits.[s.ReportId] + i * s.ReportSize
+            s.InputModeSize <- s.ReportSize
         if u = 0x0D0055 then
             s.ContactMaxId <- s.ReportId
             s.ContactMaxOff <- s.FeatureBits.[s.ReportId] + i * s.ReportSize
@@ -551,7 +588,9 @@ let sext (v: int) (size: int) =
 
 let pMain (s: HidState) (tag: int) (v: int) =
     if tag = 8 then pInput s v
-    if tag = 0xB then pFeature s
+    if tag = 0xB then
+        if v &&& 1 = 0 then pFeature s
+        else s.FeatureBits.[s.ReportId] <- s.FeatureBits.[s.ReportId] + s.ReportCount * s.ReportSize
     if tag = 0xA then pCollection s v
     if tag = 0xC then pEndCollection s
 
@@ -866,14 +905,13 @@ let tpdLoadRdesc (s: HidState) =
 
 let tpdContactMax (s: HidState) =
     if s.ContactMaxId >= 0 then
-        let r = hidGetFeature s s.ContactMaxId 8<bytes>
-        if r = 0 then getBits (kAdd s.Device.Controller.ReadBuffer 3<bytes>) s.ContactMaxOff s.ContactMaxSize else 0
+        let payload = hidGetFeature s s.ContactMaxId
+        if kIsNull payload then 0 else getBits payload s.ContactMaxOff s.ContactMaxSize
     else 0
 
 let tpdSetPtpMode (s: HidState) =
     if s.InputModeId >= 0 then
-        s.Device.Controller.WriteBuffer.[9] <- 3
-        let r = hidSetFeature s s.InputModeId 1<bytes>
+        let r = hidSetMode s
         putS "[TPD] input mode -> PTP (feature "
         putd s.InputModeId
         putS "): "
@@ -1008,7 +1046,11 @@ let monAbs (s: InputMonitor) (code: int) (v: int) =
 let monEvent (s: InputMonitor) (ev: InputEvent) =
     let w0 = ev.Header
     let kind = inputKind w0
-    if kind = INPUT_ABS then monAbs s (inputCode w0) ev.Value
+    if inputDev w0 = 7 then
+        if kind = INPUT_BTN || kind = INPUT_REL then
+            putS (if kind = INPUT_BTN then "[PTR] btn dev=7 code=" else "[PTR] rel dev=7 code=")
+            putd (inputCode w0); putS " value="; putd ev.Value; nl ()
+    elif kind = INPUT_ABS then monAbs s (inputCode w0) ev.Value
     elif kind = INPUT_BTN then
         if inputCode w0 = 0 then s.Button <- ev.Value
     elif kind = INPUT_SYN then

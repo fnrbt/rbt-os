@@ -146,8 +146,10 @@ if has flap; then
             say "forced-adv no carrier"
         fi
     fi
-    # Back to all modes including 2500.
-    if ethtool -s $IF advertise 0x80000000002f && down_wait 20 && up_wait 100; then
+    # Restore every supported copper mode, without requesting 2.5G on 8168H.
+    modes=0x80000000002f
+    [ "$(cat "$D/device")" = 0x8168 ] && modes=0x2f
+    if ethtool -s $IF advertise "$modes" && down_wait 20 && up_wait 100; then
         say "readv speed=$(cat /sys/class/net/$IF/speed)"
     fi
     pingt ping-readv 2

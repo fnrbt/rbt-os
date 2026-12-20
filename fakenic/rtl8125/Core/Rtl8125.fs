@@ -1,7 +1,7 @@
-/// Emulated Realtek RTL8125B 2.5GbE controller (10EC:8125 rev 05, XID 0x641):
+/// Emulated Realtek RTL8125B and RTL8168H/8111H controllers:
 /// byte-addressed MAC register file (I/O BAR0 aliases the first 256 bytes of
 /// the BAR2 MMIO window), single TX/RX descriptor rings (16-byte Realtek
-/// descriptors, ownership bit, ring-end bit), TxPoll doorbell, 32-bit
+/// descriptors, ownership bit, ring-end bit), TxPoll doorbell, 16/32-bit
 /// IntrMask/IntrStatus with INTx (level) / MSI / MSI-X (entry 0) delivery,
 /// the indirect access windows r8169 uses (MAC OCP, PHY OCP, ERI, CSI,
 /// EPHY, eFuse), the MAC MCU patch RAM the firmware loads, tally counters
@@ -47,7 +47,14 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
         | Some m, _ -> m
         | None, Some m -> m
         | None, None -> [| 0x00uy; 0xE0uy; 0x4Cuy; 0x68uy; 0x01uy; 0x25uy |]
-    let regs = Array.zeroCreate<byte> rtlMmioSize
+    let regs = Array.zeroCreate<byte> opts.MmioSize
+    let xid = if opts.Is8168 then rtlXid8168H else rtlXid8125B
+    let poll = if opts.Is8168 then rtlTxPoll8168 else rtlTxPoll
+    let pollBit = if opts.Is8168 then uint32 rtlNpq else 1u
+    let maskReg = if opts.Is8168 then rtlIntrMask8168 else rtlIntrMask
+    let statusReg = if opts.Is8168 then rtlIntrStatus8168 else rtlIntrStatus
+    let irqWidth = if opts.Is8168 then 2 else 4
+    let pollWidth = if opts.Is8168 then 1 else 2
     let bit (n: int) = 1u <<< n
     let flag31 = bit ocpFlagBit
     let now () = clock.NowNs()
@@ -86,7 +93,7 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
     let mutable powerOnDone = false
     let macOcp = Dictionary<int, uint16>()
     let eri = Dictionary<int, uint32>()
-    let ephy = Array.zeroCreate<uint16> 64
+    let ephy = Array.zeroCreate<uint16> 128
     let gphy = Window()
     let csi = Window()
     let eriW = Window()
@@ -539,7 +546,10 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
                 let mutable n = padded
                 let mutable opts2 = 0u
                 let rc = r32 rtlRxConfig
-                if rc &&& uint32 (rxVlanInner8125 ||| rxVlanOuter8125) <> 0u && be16 f 12 = 0x8100 && n >= 18 then
+                let strip =
+                    if opts.Is8168 then int (r16 rtlCPlusCmd) &&& cpRxVlan <> 0
+                    else rc &&& uint32 (rxVlanInner8125 ||| rxVlanOuter8125) <> 0u
+                if strip && be16 f 12 = 0x8100 && n >= 18 then
                     let tci = be16 f 14
                     let g = Array.zeroCreate<byte> (n - 4)
                     Array.blit f 0 g 0 12
@@ -649,9 +659,12 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
         Array.Clear ephy
         for i in 0 .. 5 do
             regs.[rtlMac0 + i] <- mac.[i]
-            regs.[rtlMac0Bkp + i] <- mac.[i]
+            if not opts.Is8168 then regs.[rtlMac0Bkp + i] <- mac.[i]
+        if opts.Is8168 then
+            eri.[0xE0] <- r32 rtlMac0
+            eri.[0xE4] <- uint32 (r16 rtlMac4)
         w32 rtlTxConfig (0x03000700u)                    // IFG 3, DMA burst unlimited (XID added on read)
-        w32 rtlRxConfig (uint32 (rxFetchDflt8125 ||| rxDmaBurst))
+        w32 rtlRxConfig (uint32 ((if opts.Is8168 then rxCfg8168H else rxFetchDflt8125) ||| rxDmaBurst))
         w16 rtlCPlusCmd (uint16 cpNormalMode)
         w8 rtlConfig1 0x8Cuy                             // LEDS, MEMMAP, IOMAP
         w8 rtlConfig2 0x80uy                             // ClkReqEn (board default)
@@ -722,7 +735,7 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
         else gphy.Data <- uint32 (phy.Read a)
 
     let ephyAccess (v: uint32) =
-        let r = int ((v >>> ephyRegShift) &&& 0x3Fu)
+        let r = int ((v >>> ephyRegShift) &&& 0x7Fu)
         ephyW.Value <- v
         ephyW.IsWrite <- v &&& flag31 <> 0u
         ephyW.DoneAt <- now () + 5_000L
@@ -764,10 +777,10 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
             if inReset () then v <- v ||| chipCmdReset
             v <- v ||| chipCmdRxBufEmpty
             w8 x (byte v)
-        | x when x = rtlIntrMask -> w32 x imr
-        | x when x = rtlIntrStatus -> w32 x isr
+        | x when x = maskReg -> if opts.Is8168 then w16 x (uint16 imr) else w32 x imr
+        | x when x = statusReg -> if opts.Is8168 then w16 x (uint16 isr) else w32 x isr
         | x when x = rtlTxConfig ->
-            let v = (r32 x &&& 0x038F0FFFu &&& ~~~(uint32 txCfgEmpty)) ||| (uint32 rtlXid8125B <<< 20)
+            let v = (r32 x &&& 0x030F0FFFu &&& ~~~(uint32 txCfgEmpty)) ||| (uint32 xid <<< 20)
             w32 x (if txBusy then v else v ||| uint32 txCfgEmpty)
         | x when x = rtlPhyStatus -> w16 x (uint16 (phyStatus ()))
         | x when x = rtlGphyOcp -> w32 x (windowRead gphy)
@@ -777,13 +790,13 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
         | x when x = rtlEriAr -> w32 x (windowRead eriW)
         | x when x = rtlEriDr -> (if not eriW.IsWrite && now () >= eriW.DoneAt then w32 x eriW.Data)
         | x when x = rtlEfuseAr -> w32 x (windowRead efuse)
-        | x when x = rtlTxPoll -> w16 x 0us
+        | x when x = poll -> if opts.Is8168 then w8 x 0uy else w16 x 0us
         | x when x = rtlMcu ->
             let mutable v = int (r8 x) &&& (mcuNowIsOob ||| 0x0C)
             if busyOrIdle () then v <- v ||| mcuTxEmpty ||| mcuRxEmpty
             if now () >= llReadyAt then v <- v ||| mcuLinkListRdy
             w8 x (byte v)
-        | x when x = rtlIntrMitigate ->
+        | x when x = rtlIntrMitigate && not opts.Is8168 ->
             let v = int (r16 x) &&& ~~~0x0103
             w16 x (uint16 (if busyOrIdle () then v ||| 0x0103 else v))
         | x when x = rtlCounterAddrLow ->
@@ -791,11 +804,13 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
         | _ -> ()
 
     let dynamicRegs =
-        [| rtlChipCmd; rtlIntrMask; rtlIntrStatus; rtlTxConfig; rtlPhyStatus; rtlGphyOcp; rtlCsiAr; rtlCsiDr
-           rtlEphyAr; rtlEriAr; rtlEriDr; rtlEfuseAr; rtlTxPoll; rtlMcu; rtlIntrMitigate |]
+        [| rtlChipCmd; maskReg; statusReg; rtlTxConfig; rtlPhyStatus; rtlGphyOcp; rtlCsiAr; rtlCsiDr
+           rtlEphyAr; rtlEriAr; rtlEriDr; rtlEfuseAr; poll; rtlMcu; rtlIntrMitigate |]
     let dynWidth o =
         if o = rtlChipCmd || o = rtlMcu then 1
-        elif o = rtlPhyStatus || o = rtlTxPoll || o = rtlIntrMitigate then 2
+        elif o = maskReg || o = statusReg then irqWidth
+        elif o = poll then pollWidth
+        elif o = rtlPhyStatus || o = rtlIntrMitigate then 2
         else 4
 
     let readBytes (off: int) (len: int) : uint32 =
@@ -808,9 +823,9 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
     /// Registers with write side effects: (start, width).
     let writeRegs =
         [| rtlMac0, 4; rtlMac4, 4; rtlCounterAddrLow, 4; rtlTxDescStartLow, 4; rtlTxDescStartHigh, 4
-           rtlChipCmd, 1; rtlIntrMask, 4; rtlIntrStatus, 4; rtlTxConfig, 4; rtlRxConfig, 4; rtlCfg9346, 1
+           rtlChipCmd, 1; maskReg, irqWidth; statusReg, irqWidth; rtlTxConfig, 4; rtlRxConfig, 4; rtlCfg9346, 1
            rtlConfig0, 1; rtlConfig1, 1; rtlConfig2, 1; rtlConfig3, 1; rtlConfig4, 1; rtlConfig5, 1
-           rtlCsiAr, 4; rtlPhyStatus, 2; rtlEriAr, 4; rtlEphyAr, 4; rtlTxPoll, 2; rtlOcpDr, 4; rtlGphyOcp, 4
+           rtlCsiAr, 4; rtlPhyStatus, 2; rtlEriAr, 4; rtlEphyAr, 4; poll, pollWidth; rtlOcpDr, 4; rtlGphyOcp, 4
            rtlMcu, 1; rtlEfuseAr, 4; rtlRxDescAddrLow, 4; rtlRxDescAddrHigh, 4; rtlMac0Bkp, 8 |]
     let writeRegIndex =
         let d = Dictionary<int, int * int>()
@@ -855,10 +870,10 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
                 w8 x (byte (b &&& (chipCmdTxEnb ||| chipCmdRxEnb)))
                 if b &&& (chipCmdTxEnb ||| chipCmdRxEnb) <> 0 then stopReq <- false
                 if rxEnabled () && not wasRx && rxWaiting then rxPollRef.ArmAt(now () + 1_000L)
-        | x when x = rtlIntrMask ->
+        | x when x = maskReg ->
             imr <- merged imr
             updateIrq ()
-        | x when x = rtlIntrStatus ->
+        | x when x = statusReg ->
             isr <- isr &&& ~~~(v &&& mask)
             updateIrq ()
         | x when x = rtlTxConfig -> w32 x (merged (r32 x) &&& 0x038F0FFFu)
@@ -871,7 +886,7 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
         | x when x = rtlPhyStatus -> ()
         | x when x = rtlEriAr -> eriAccess v
         | x when x = rtlEphyAr -> ephyAccess v
-        | x when x = rtlTxPoll -> if v &&& 1u <> 0u then kickTx ()
+        | x when x = poll -> if v &&& pollBit <> 0u then kickTx ()
         | x when x = rtlOcpDr ->
             let a = ocpAddr v
             if v &&& flag31 <> 0u then macOcpWrite a (uint16 v)
@@ -947,7 +962,7 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
     /// BAR access.  bar 0 = I/O (aliases MMIO 0x00-0xFF), bar 2 = MMIO.
     member this.BarRead(bar: int, off: uint64, buf: byte[], len: int) =
         let o = int off
-        let size = if bar = rtlBarIo then rtlIoSize else rtlMmioSize
+        let size = if bar = rtlBarIo then rtlIoSize else opts.MmioSize
         if o < 0 || o + len > size || (bar <> rtlBarIo && bar <> rtlBarMmio) then Array.fill buf 0 len 0xFFuy
         elif not (d0 ()) then
             lint "d3-access" ($"""BAR{bar} read 0x{o:x} in D3hot""")
@@ -966,7 +981,7 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
 
     member this.BarWrite(bar: int, off: uint64, buf: byte[], len: int) =
         let o = int off
-        let size = if bar = rtlBarIo then rtlIoSize else rtlMmioSize
+        let size = if bar = rtlBarIo then rtlIoSize else opts.MmioSize
         if o >= 0 && o + len <= size && (bar = rtlBarIo || bar = rtlBarMmio) then
             if not (d0 ()) then lint "d3-access" ($"""BAR{bar} write 0x{o:x} in D3hot""")
             else

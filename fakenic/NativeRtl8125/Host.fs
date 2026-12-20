@@ -222,7 +222,7 @@ type NativeHost(h: HostStruct, argv: string[]) =
     let device () =
         if isNull (box dev) then
             dev <- Rtl8125Device(opts, nicHost, clock, netMac)
-            logMsg 0 ($"""RTL8125B {dev.VendorId:x4}:{dev.DeviceId:x4} rev {dev.Revision:x2} mac {(String.Join(":", dev.Mac |> Array.map (fun b -> b.ToString("x2"))))} backend={hasBackend} link-partner={opts.LinkPartnerMbps} Mb/s""")
+            logMsg 0 ($"""{opts.Chip} {dev.VendorId:x4}:{dev.DeviceId:x4} rev {dev.Revision:x2} mac {(String.Join(":", dev.Mac |> Array.map (fun b -> b.ToString("x2"))))} backend={hasBackend} link-partner={opts.LinkPartnerMbps} Mb/s""")
         dev
 
     member _.Opts = opts

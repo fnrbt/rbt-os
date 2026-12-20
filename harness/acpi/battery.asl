@@ -1,12 +1,39 @@
 // Load the same SSDT in Linux (QEMU -acpitable file=...) and the OS interpreter.
 DefinitionBlock ("", "SSDT", 2, "RBT", "BATTERY", 1)
 {
+    Scope (\_TZ)
+    {
+        ThermalZone (TZ02)
+        {
+            Name (TVAL, 3131)
+            Name (HVAL, 3681)
+            Name (_TZP, 2)
+            Method (_TMP, 0) { Return (TVAL) }
+            Method (_CRT, 0) { Return (3731) }
+            Method (_HOT, 0) { Return (HVAL) }
+            Method (HEAT, 1) { TVAL = Arg0; Notify (TZ02, 0x80) }
+            Method (LIMT, 1) { HVAL = Arg0; Notify (TZ02, 0x81) }
+        }
+    }
     Scope (\_SB)
     {
         Device (AC00)
         {
             Name (_HID, "ACPI0003")
             Name (_PSR, One)
+        }
+        Device (BAT7)
+        {
+            Name (_HID, EisaId ("PNP0C0A"))
+            Name (_UID, 7)
+            Name (_STA, 0x1F)
+            Name (_BIF, Package () {
+                Zero, 50000, 40000, One, 11500, 4000, 2000, 10, 10, "B7", "07", "LION", "RBT"
+            })
+            Name (_BST, Package () { 2, Zero, 4000, 11400 })
+            Name (TRIP, Zero)
+            Name (ARMS, Zero)
+            Method (_BTP, 1) { TRIP = Arg0; Increment (ARMS) }
         }
         Device (BAT6)
         {

@@ -175,12 +175,22 @@ def verify(guest, serial, command):
 
         # Reuse the same hub, port paths and QEMU ids. The first report
         # repeats the keys left down by the old dock, with no neutral report.
-        dock_keyboard += 1
-        qmp('device_add', driver='usb-hub', bus='xhci.0', port='1.3', id='dock-hub')
-        qmp('device_add', driver='usb-kbd', bus='xhci.0', port='1.3.1', id='dock-key', display='dock')
-        attach_mouse()
-        send('dock', *shared(True), key('f6', True), button('right', True), *move('rel', -31, 17))
-        check_state('dock', ['shift', 'f5', 'f6'], ['left', 'right'], -31, 17)
+        # Then unplug it again, this time keeping the panel's identical
+        # holds down throughout removal AND rebinding.
+        for dx, dy in ((-31, 17), (27, -11)):
+            dock_keyboard += 1
+            qmp('device_add', driver='usb-hub', bus='xhci.0', port='1.3', id='dock-hub')
+            qmp('device_add', driver='usb-kbd', bus='xhci.0', port='1.3.1', id='dock-key', display='dock')
+            attach_mouse()
+            send('dock', *shared(True), key('f6', True), button('right', True), *move('rel', dx, dy))
+            check_state('dock', ['shift', 'f5', 'f6'], ['left', 'right'], dx, dy)
+            if dock_keyboard == 2:
+                send('panel', *shared(True), *move('abs', 17911, 9031))
+                check_state('panel', ['shift', 'f5'], ['left'], 17911, 9031)
+                qmp('device_del', id='dock-hub')
+                check_state('dock', [], [], unplug='hub')
+        send('panel', *shared(False), *move('abs', 18103, 9119))
+        check_state('panel', [], [], 18103, 9119)
         # Remove just the mouse. The same-hub keyboard must stay live, and
         # the surviving tablet must continue to own left across replacement.
         send('panel', button('left', True), *move('abs', 18311, 9157))
@@ -200,7 +210,7 @@ def verify(guest, serial, command):
         qmp('quit')
         if vm.wait(timeout=4) != 0:
             raise RuntimeError(f'QEMU exited with status {vm.returncode}')
-        print(f'PASS: {guest} dual USB keyboards, tablet + mouse, shared holds, dock and mouse replug')
+        print(f'PASS: {guest} dual USB keyboards, tablet + mouse, shared holds, two dock replugs and mouse replug')
     finally:
         if vm.poll() is None:
             vm.terminate()

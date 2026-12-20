@@ -198,6 +198,12 @@ int main(int argc, char **argv)
         memcpy(fr[got].data, maps[b.index], b.bytesused);
         got++;
         if (ioctl(fd, VIDIOC_QBUF, &b) < 0) { gone = errno == ENODEV; snprintf(why, sizeof why, "QBUF: %s", strerror(errno)); break; }
+        if (got == 1) {
+            /* The cable test waits for a real data completion, not a
+             * sleep guessed from the guest clock or device startup time. */
+            puts("UVCCAP active");
+            fflush(stdout);
+        }
     }
     ioctl(fd, VIDIOC_STREAMOFF, &type);
     for (int k = 0; k < got; k++) {

@@ -69,6 +69,13 @@ let private inputEvdevMods = [| 29; 42; 56; 125; 97; 54; 100; 126 |]
 let inputEvdevKey (usage: int) =
     if usage >= 0 && usage < inputEvdevKeys.Length then inputEvdevKeys.[usage]
     elif usage >= 0xE0 && usage <= 0xE7 then inputEvdevMods.[usage - 0xE0]
+    elif usage = 0x0C30 then 116
+    elif usage = 0x0C6F then 225
+    elif usage = 0x0C70 then 224
+    elif usage = 0x0CB5 then 163
+    elif usage = 0x0CB6 then 165
+    elif usage = 0x0CB7 then 166
+    elif usage = 0x0CCD then 164
     elif usage = 0x0CE2 then 113
     elif usage = 0x0CE9 then 115
     elif usage = 0x0CEA then 114

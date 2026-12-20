@@ -242,21 +242,63 @@ let elanReport (s: ElanState) (rep: KPtr) =
     s.InputDrops <- s.InputDrops + tpdFrameEnd s.Outputs s.Gesture (tp &&& 1) n
     s.Frames <- s.Frames + 1
 
+let private elanTrackPoint (s: ElanState) rep =
+    let struct (buttons, dx, dy) =
+        elanStickPacket (kRd8 rep 3<bytes>) (kRd8 rep 4<bytes>) (kRd8 rep 5<bytes>)
+                        (kRd8 rep 6<bytes>) (kRd8 rep 7<bytes>) (kRd8 rep 8<bytes>)
+    let changed = s.Gesture.StickButtons ^^^ buttons
+    let struct (edges, x, y, h, v, click) = stickFrame s.Gesture buttons dx dy
+    let raw = s.Outputs.Monitor
+    if raw <> inputNoSend then
+        for i = 0 to 2 do
+            if changed &&& (1 <<< i) <> 0 then inputSend raw INPUT_BTN 7 i ((buttons >>> i) &&& 1)
+        if dx <> 0 then inputSend raw INPUT_REL 7 0 dx
+        if dy <> 0 then inputSend raw INPUT_REL 7 1 dy
+        inputSend raw INPUT_SYN 7 0 0
+    let tx = s.Outputs.Desktop
+    if tx <> inputNoSend && (edges <> 0 || x <> 0 || y <> 0 || h <> 0 || v <> 0 || click) then
+        // Reserve space for button releases even with a slow consumer.
+        let room = endpointSendRoom tx
+        let full = room < 40
+        if full then s.InputDrops <- s.InputDrops + 1
+        for i = 0 to 1 do
+            let down = (buttons >>> i) &&& 1
+            if edges &&& (1 <<< i) <> 0 && (not full || down = 0) then inputSend tx INPUT_BTN 7 i down
+        if not full then
+            if x <> 0 then inputSend tx INPUT_REL 7 0 x
+            if y <> 0 then inputSend tx INPUT_REL 7 1 y
+            if h <> 0 then inputSend tx INPUT_REL 7 6 h
+            if v <> 0 then inputSend tx INPUT_REL 7 8 v
+            if click then
+                inputSend tx INPUT_BTN 7 2 1
+                inputSend tx INPUT_SYN 7 0 0
+                inputSend tx INPUT_BTN 7 2 0
+        if not full || edges &&& (~~~buttons) <> 0 then inputSend tx INPUT_SYN 7 0 0
+
 // one report: 1 = got one, 0 = nothing pending, -1 = I2C error
 let elanReadReport (s: ElanState) =
-    let r = i2cXfer s.Device.Controller s.Device.Config.Address 0<bytes> 34<bytes>
-    if r <> 0 then
+    let ctl = s.Device.Controller
+    if i2cXfer ctl s.Device.Config.Address 0<bytes> 34<bytes> <> 0 then
         s.Errors <- s.Errors + 1
+        padDiscontinuity s.Gesture
         -1
-    elif kRd8 s.Device.Controller.ReadBuffer 2<bytes> = 0x5D && kRd8 s.Device.Controller.ReadBuffer 0<bytes> = 34 then
-        elanReport s s.Device.Controller.ReadBuffer
-        1
-    elif kRd16 s.Device.Controller.ReadBuffer 0<bytes> = 0 && kRd8 s.Device.Controller.ReadBuffer 2<bytes> = 0 then
-        s.Empty <- s.Empty + 1
-        0
     else
-        s.OtherReports <- s.OtherReports + 1
-        1
+        let rep = ctl.ReadBuffer
+        let len = kRd16 rep 0<bytes>
+        let id = kRd8 rep 2<bytes>
+        if id = 0x5D && len = 34 then
+            elanReport s rep
+            1
+        elif (id = 0x5E || id = 0x5F) && len >= 9 && len <= 34 then
+            elanTrackPoint s rep
+            s.Frames <- s.Frames + 1
+            1
+        elif len = 0 && id = 0 then
+            s.Empty <- s.Empty + 1
+            0
+        else
+            s.OtherReports <- s.OtherReports + 1
+            1
 
 let elanDrain (s: ElanState) =
     let before = s.Frames

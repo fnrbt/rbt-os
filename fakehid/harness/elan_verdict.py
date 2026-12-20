@@ -29,7 +29,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from verdict import evdev_frames, parse_contacts, read  # noqa: E402
+from verdict import evdev_frames, parse_contacts, read, stick_events  # noqa: E402
 
 BAD = [
     (r"i2c_designware.*(timed out|timeout|error|lost arbitration|abort|terminated early|spurious|controller active|Unknown Synopsys|unsupported|too old)", "i2c-designware error"),
@@ -103,6 +103,16 @@ def main():
         detail = '%s "%s" %s:%s props=%s X=%s Y=%s slots=%s%s' % (path, name, ven, prod, sorted(pr), absr.get(53), absr.get(54),
                                                                absr.get(47), ("; " + "; ".join(bad)) if bad else "")
     check("input", ok, detail)
+
+    if "script stick " in model:
+        expected = stick_events(model)
+        actual = [(int(t), int(c), int(v)) for t, c, v in
+                  re.findall(r"STICK E [\d.]+ (\d+) (\d+) (-?\d+)", guest) if t != "0"]
+        stick = any(d[1] == "Elan TrackPoint" and d[2] == "04f3" and
+                    {"0", "5"} <= set(d[4].split(",")) for d in devs)
+        check("trackpoint", stick and actual == expected,
+              f"{len(actual)} matching button edges and signed deltas" if stick and actual == expected
+              else f"POINTING_STICK={stick} expected={expected} got={actual}")
 
     irq = None
     for line in guest.splitlines():

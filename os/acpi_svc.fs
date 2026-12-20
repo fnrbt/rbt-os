@@ -174,6 +174,8 @@ let findDevice (want: ABuf) (index: int) : int =
 let mutable private supplies : Battery.Supply[] = [||]
 [<PerProc>]
 let mutable private refreshSupplies = false
+[<PerProc>]
+let mutable private zones : ThermalZone[] = [||]
 
 let private bindSupplies () =
     let ac = abOfString "ACPI0003"
@@ -194,29 +196,33 @@ let private bindSupplies () =
     Battery.report supplies
 
 // ---- notifications -------------------------------------------------------------
+let private publishNotify n v =
+    if acpiSubN > 0 then
+        let path = pathOf n
+        for i = 0 to acpiSubN - 1 do
+            let h = bufAlloc 256
+            if h <> 0 then
+                let m = acpiPacket h
+                acpiWrite32 m 0 6
+                acpiWrite32 m 16 v
+                pPutBuf m 24<bytes> path 200<bytes> |> ignore
+                if acpiSendPacket acpiSubs.[i] h <> 1 then bufRelease h
+
 let drainNotify () =
     while notifyHead < notifyTail do
         let n = notifyNode.[notifyHead % notifyCap]
         let v = notifyVal.[notifyHead % notifyCap]
         notifyHead <- notifyHead + 1
         if Battery.notify supplies n v then refreshSupplies <- true
+        if nsType.[n] = tyThermal then
+            for z in zones do
+                if z.Node = n then thermalNotify z v
         putS "[acpi] Notify "
         outPath n
         putS " 0x"
         outHex (int64 v)
         nl ()
-        if acpiSubN > 0 then
-            let path = pathOf n
-            let mutable i = 0
-            while i < acpiSubN do
-                let h = bufAlloc 256
-                if h <> 0 then
-                    let m = acpiPacket h
-                    acpiWrite32 m 0 6
-                    acpiWrite32 m 16 v
-                    pPutBuf m 24<bytes> path 200<bytes> |> ignore
-                    if acpiSendPacket acpiSubs.[i] h <> 1 then bufRelease h
-                i <- i + 1
+        publishNotify n v
 
 // ---- SCI, fixed events, GPEs -------------------------------------------------------
 // The service owns the SCI (FADT SCI_INT through the IOAPIC). Model: ACPICA's
@@ -283,7 +289,7 @@ let gpeCount : int[] = Array.zeroCreate 256
 [<PerProc>]
 let private gpePortTx : SendEndpoint[] = Array.zeroCreate 256
 
-let private fadtIoAddr (f: KPtr) (legacyOff: int<bytes>) (gasOff: int<bytes>) : IoPort =
+let fadtIoAddr (f: KPtr) (legacyOff: int<bytes>) (gasOff: int<bytes>) : IoPort =
     let lg = u32ToI64 (kRd32 f legacyOff)
     let addr =
         if lg <> 0L then lg
@@ -1234,59 +1240,55 @@ let logDevices routes =
     nl ()
 
 // ---- thermal zones -------------------------------------------------------------------
-// "@TZ <path> temp=<mC> [critical=..] [hot=..] [passive=..] [active0=..]...":
-// what Linux's ACPI thermal driver shows in /sys/class/thermal (deci-Kelvin
-// -> millidegrees C: (t - 2732) * 100)
-let tzEvalSeg (n: int) (seg: int) : int64 =
-    let v = evalChild n seg
-    let ok = childFound && aErr = 0
-    aErr <- 0
-    if not ok then -1L else (match v with OInt x -> x | _ -> -1L)
-let tzEvalInt (n: int) (name: string) : int64 = tzEvalSeg n (nsSegOf name)
-let tzMilli (v: int64) = putd (int ((v - 2732L) * 100L))
-let tzPut (label: string) (v: int64) =
-    if v > 0L then
-        putS " "
-        putS label
-        putS "="
-        tzMilli v
-// _AC0.._AC9: the packed name's last byte is the digit
-// Each @-line is printed in one go AFTER every evaluation it needs: an
-// evaluation may block on another proc (EC_RW to the EC driver), and that
-// proc's output would land in the middle of a half-printed line.
-[<PerProc>]
-let tzVals : int64[] = Array.zeroCreate 14
-let tzActivePut (i: int) (v: int64) =
-    if v > 0L then
-        putS " active"
-        putd i
-        putS "="
-        tzMilli v
-let logThermalZone (n: int) =
-    tzVals.[0] <- tzEvalInt n "_TMP"
-    tzVals.[1] <- tzEvalInt n "_CRT"
-    tzVals.[2] <- tzEvalInt n "_HOT"
-    tzVals.[3] <- tzEvalInt n "_PSV"
-    let mutable i = 0
-    while i < 10 do
-        tzVals.[4 + i] <- tzEvalSeg n (nsSegOf "_AC0" + (i <<< 24))
-        i <- i + 1
-    putS "@TZ "
-    outPath n
-    tzPut "temp" tzVals.[0]
-    tzPut "critical" tzVals.[1]
-    tzPut "hot" tzVals.[2]
-    tzPut "passive" tzVals.[3]
-    i <- 0
-    while i < 10 do
-        tzActivePut i tzVals.[4 + i]
-        i <- i + 1
+// Keep @TZ a single boot snapshot comparable with Linux sysfs. Subsequent
+// changes have a separate prefix. Publish hot/critical upward crossings as
+// ACPI thermal events on the zone path (0xf1 / 0xf0).
+let private thermalLine (z: ThermalZone) boot =
+    putS (if boot then "@TZ " else "[acpi] thermal ")
+    outPath z.Node
+    let milli v = putd (int ((v - z.Offset) * 100L))
+    if z.Temperature >= 0L then
+        putS " temp="
+        milli z.Temperature
+    elif not boot then putS " temp=unknown"
+    for i = 0 to 12 do
+        if z.Trips.[i] >= 0L then
+            if i = 0 then putS " critical="
+            elif i = 1 then putS " hot="
+            elif i = 2 then putS " passive="
+            else
+                putS " active"
+                putd (i - 3)
+                putS "="
+            milli z.Trips.[i]
+    if not boot then
+        putS " crossed=0x"
+        outHex (int64 z.Crossed)
     nl ()
-let logThermal () =
+
+let private serviceThermal boot =
+    if zones.Length > 0 then
+        let now = int64 (nowMs ())
+        for z in zones do
+            let before = z.Crossed
+            if thermalSample z now then
+                thermalLine z boot
+                let rising = z.Crossed &&& ~~~before
+                if rising &&& 3 <> 0 then
+                    let event = if rising &&& 1 <> 0 then 0xF0 else 0xF1
+                    putS "[acpi] thermal trip "
+                    outPath z.Node
+                    putS (if event = 0xF0 then " critical\n" else " hot\n")
+                    publishNotify z.Node event
+
+let private bindThermal () =
+    let mutable found = []
     let mutable n = nsWalkNext 0 0
     while n >= 0 do
-        if nsType.[n] = tyThermal then logThermalZone n
+        if nsType.[n] = tyThermal then found <- thermalZone n :: found
         n <- nsWalkNext 0 n
+    zones <- List.toArray found
+    serviceThermal true
 
 // The interpreter keeps its state (namespace arrays, objects, dispatch
 // closures) in module-level globals. The proc collector's roots are only the
@@ -1344,7 +1346,7 @@ let private acpiMain ((hw: AcpiPowerHardware), routes, sci, (rsdp, dsdt, fadt), 
     yield_ ()
     sciInit hw.Mode fadt routes.IsaGsi sci
     logGpes ()
-    logThermal ()
+    bindThermal ()
     bindSupplies ()
     acpiHeapLine ()
     putS "[acpi] service ready"
@@ -1402,7 +1404,9 @@ let private acpiMain ((hw: AcpiPowerHardware), routes, sci, (rsdp, dsdt, fadt), 
                 powerLogPending <- 0
                 relistDevices ()
                 bindSupplies ()
+                for z in zones do z.Refresh <- true
             sciPoll sci
+            serviceThermal false
             if refreshSupplies then
                 refreshSupplies <- false
                 Battery.report supplies

@@ -1,12 +1,12 @@
 # shellcheck shell=bash
-# nic2: emulated Realtek RTL8125B 2.5GbE (fakenic rtl8125 model on
+# nic2: Realtek RTL_CHIP=8125b (default) or 8168h (fakenic rtl8125 model on
 # fsc-pci-model) at 00:07.0 with its own QEMU user-net (10.0.3.0/24, so it
 # can sit next to nic's I226 on 10.0.2.0/24).  Linux: r8169 + the realtek
-# PHY driver probe, the real rtl8125b-2.fw is loaded into the chip, link
-# 2500/Full, ethtool, DHCP, ping and a content-checked TCP bulk both ways;
+# PHY driver probe, the corresponding real firmware, full duplex link,
+# ethtool, DHCP, ping and a content-checked TCP bulk both ways;
 # judged by fakenic/rtl8125/harness/r8169_verdict.py (strict dmesg).
 # OS: the fsc OS rtl8125 driver + netdev test client (os/ndtest.fs) print
-# "[ND<n>:rtl8125] ..." lines; SKIP until they exist.
+# "[ND<n>:rtl8125] ..." lines for either generation.
 DEV_SLOT=07.0
 DEV_KSITE='r8169|realtek|NBASE-T|enp0s7|eth[0-9]'
 # b run pins the model (native:fakenic/NativeRtl8125) into $ROOT/fakenic/NativeRtl8125/out.
@@ -16,9 +16,11 @@ NIC2_TESTS="${NIC2_TESTS:-probe link ethtool net dhcp bulk offload stats}"
 NIC2_MAC=52:54:00:81:25:07
 NIC2_NET=10.0.3
 NIC2_KO="$MOD_DIR/kernel/drivers/net"      # multi.sh sourced scripts/hostfiles.sh
-NIC2_FW="$FW_DIR/rtl_nic/rtl8125b-2.fw.zst"
+RTL_CHIP=${RTL_CHIP:-8125b}
+NIC2_FW="$FW_DIR/rtl_nic/rtl$RTL_CHIP-2.fw.zst"
 
 dev_check_available() {
+    [[ $RTL_CHIP = 8168h || $RTL_CHIP = 8125b ]] || { echo "unsupported RTL_CHIP=$RTL_CHIP"; return 1; }
     [[ -r "$NIC2_SO" ]] || { echo "model not built: $NIC2_SO (native:fakenic/NativeRtl8125)"; return 1; }
     [[ "$MODE" = os ]] && return 0
     [[ -r "$NIC2_KO/ethernet/realtek/r8169.ko.zst" || -r "$NIC2_KO/ethernet/realtek/r8169.ko" ]] ||
@@ -39,8 +41,9 @@ dev_prepare() {
 dev_qemu_args() {
     printf '%s\n' -netdev "user,id=mnic2,net=$NIC2_NET.0/24" -device
     python3 -I -c 'import json,sys; print(json.dumps({"driver":"fsc-pci-model","model":sys.argv[1],
-        "netdev":"mnic2","mac":sys.argv[4],"log":sys.argv[3],"romfile":"","addr":sys.argv[2],"args":"--hw-lint"}))' \
-        "$DEV_DIR/model.so" "$DEV_ADDR" "$DEV_DIR/model.log" "$NIC2_MAC"
+        "netdev":"mnic2","mac":sys.argv[4],"log":sys.argv[3],"romfile":"","addr":sys.argv[2],
+        "args":"--hw-lint --device-id 0x"+sys.argv[5][:4]}))' \
+        "$DEV_DIR/model.so" "$DEV_ADDR" "$DEV_DIR/model.log" "$NIC2_MAC" "$RTL_CHIP"
 }
 # OS boot: same device, plus the bulk peer's port for the netdev test client
 dev_os_qemu_args() {
@@ -58,7 +61,12 @@ dev_os_qemu_args() {
     fi
     # NIC2_FAULT=1: drop one IMR re-enable. The dual-fault test requires
     # positive recovery; standalone injection remains a negative self-test.
-    [[ "${NIC2_FAULT:-0}" = 1 ]] && printf '%s\n' -fw_cfg "name=opt/fsc/rtl_fault,string=1"
+    # NIC2_FAULT=2: stall the first TX poll until the MAC watchdog fires.
+    case ${NIC2_FAULT:-0} in
+        0) ;;
+        1|2) printf '%s\n' -fw_cfg "name=opt/fsc/rtl_fault,string=$NIC2_FAULT" ;;
+        *) echo "invalid NIC2_FAULT" >&2; return 1 ;;
+    esac
 }
 dev_os_done() { echo '\[ND\] (ALL PASS|FAIL)'; }
 dev_os_env() { printf '%s\n' ICOUNT=off POST_READY_MAX=90; }
@@ -67,7 +75,7 @@ dev_kmods() { printf '%s\n' phylink realtek r8169 8021q; }
 dev_files() {
     echo "$NIC2_TREE/rtl8125/harness/r8125_guest.sh /bin/r8125_guest.sh"
     echo "$NIC2_TREE/rtl8125/harness/udhcpc.script /bin/udhcpc.script"
-    echo "$NIC2_FW lib/firmware/rtl_nic/rtl8125b-2.fw.zst"
+    echo "$NIC2_FW lib/firmware/rtl_nic/${NIC2_FW##*/}"
     [[ -r "$DEV_DIR/port" ]] && echo "$DEV_DIR/port /etc/r8125_port"
     echo "/usr/sbin/ethtool /bin/ethtool"
     local lib
@@ -84,7 +92,7 @@ dev_linux_check() {
     rm -f "$DEV_DIR/model.so"
     python3 -I "$DEV_DIR/r8169_verdict.py" --guest-log "$DEV_GUEST_LOG" --dmesg "$DMESG" \
         --peer-log "$DEV_DIR/bulk_peer.log" --model-log "$DEV_DIR/model.log" --bdf "$DEV_PCI" \
-        --irq msix --machine "${MACHINE:-q35}" --tests "$NIC2_TESTS" --json "$DEV_DIR/verdict.json"
+        --chip "$RTL_CHIP" --irq msix --machine "${MACHINE:-q35}" --tests "$NIC2_TESTS" --json "$DEV_DIR/verdict.json"
 }
 _nic2_bulk_sha() {
     python3 -I -c 'import hashlib,sys; n=int(sys.argv[1]); print(hashlib.sha256(bytes((((i*0x7E3779B1)>>16)^(i>>8))&0xFF for i in range(n))).hexdigest())' "$1"
@@ -138,6 +146,10 @@ dev_os_check() {
         echo "FAIL: could not check model log for HWLINT"; fail=1
     fi
     local lost=0
+    if [[ ${NIC2_FAULT:-0} = 2 ]]; then
+        grep -qE '\[RTL8125\.[0-9]+\] fault: withholding TX poll$' "$L" || { echo "FAIL: TX did not stall"; fail=1; }
+        [[ $(grep -cE '\[RTL8125\.[0-9]+\] MAC recovered$' "$L") = 1 ]] || { echo "FAIL: expected one MAC recovery"; fail=1; }
+    fi
     if [[ "${NIC2_FAULT:-0}" = 1 ]]; then
         lost=1
         grep -q 'fault: IMR re-enable dropped' "$L" || { echo "FAIL: fault not injected"; fail=1; }
@@ -152,7 +164,10 @@ dev_os_check() {
         fi
         grep -Fxq '[ND] ALL PASS' "$L" || { echo "FAIL: concurrent recovery did not pass"; fail=1; }
     fi
-    grep -qE '\[ND[0-9]+:rtl8125\] link up mbps=2500' "$L" || { echo "FAIL: no 2500 link"; fail=1; }
+    local speed=2500 xid=0641
+    if [[ $RTL_CHIP = 8168h ]]; then speed=1000; xid=0541; fi
+    grep -qiE "\[RTL8125\.[0-9]+\] probe .* XID $xid " "$L" || { echo "FAIL: no XID $xid"; fail=1; }
+    grep -qE "\[ND[0-9]+:rtl8125\] link up mbps=$speed$" "$L" || { echo "FAIL: no $speed link"; fail=1; }
     grep -qE "\[ND[0-9]+:rtl8125\] dhcp lease $NIC2_NET\." "$L" || { echo "FAIL: no DHCP lease on $NIC2_NET"; fail=1; }
     grep -qE '\[ND[0-9]+:rtl8125\] ping summary [34]/4' "$L" || { echo "FAIL: ping"; fail=1; }
     local warnings

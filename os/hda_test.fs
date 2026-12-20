@@ -551,12 +551,25 @@ let private atAnalog t =
     nl ()
     if ov1 < 1 then atFailMsg t "capture stall without an overrun"
 
+// Hardware indices after a range (including one spanning two verb
+// responses) must count the intervening NIDs, not just the encoded bytes.
+let private atConnections () =
+    let conn = Array.zeroCreate<int> 8
+    let n = hdaDecodeConnections conn 0 0x12108602 8 4
+    let short = n = 7 && conn.[0] = 2 && conn.[3] = 5 && conn.[5] = 16 && conn.[6] = 18
+    let first = hdaDecodeConnections conn 0 0x01000004 16 2
+    let last = hdaDecodeConnections conn first 0x00128103 16 2
+    short && last = 6 && conn.[1] = 0x100 && conn.[2] = 0x101 && conn.[4] = 0x103 && conn.[5] = 0x12
+    && hdaDecodeConnections conn 0 0x8103 8 2 = -1
+    && hdaDecodeConnections conn 0 0x81000001 16 2 = -1
+
 let private hdaTestProc (audio: AudioClient, gate) =
     bufCapStrict ()
     putS "[HDA] test pid="
     putd (int (selfPid ()))
     nl ()
     let t = { Audio = audio; Gate = gate; Failed = false; Frames = 0; Under = 0; Delay = 0; Ahead = 0 }
+    if not (atConnections ()) then atFailMsg t "codec connection list indices"
     let h = atStatusWait t 0 15000L<ms>
     if h = 0 then putS "[HDA] TEST FAIL: no driver answer\n"
     else

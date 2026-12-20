@@ -10,7 +10,7 @@
 #   GPU_SO (optional libfakegpu_model.so override for the OS boot script),
 #   REPO: tree whose scripts/run_fake_gpu_vfio_user.sh boots the OS (default: this one)
 #   FW_CFG="name=opt/fsc/usbtrace,string=1" (passed to the OS run script)
-#   UNPLUG=cam0            disconnect during verified capture, then reconnect
+#   UNPLUG=cam0            interrupt verified capture twice, then run every mode
 #   FRAMES=4               verified frames per mode (1–9)
 #
 # The native client requests advertised raw and MJPEG modes plus an invalid

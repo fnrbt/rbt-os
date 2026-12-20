@@ -12,6 +12,14 @@ let private expect rx kind code value =
 let private check () =
     picDisable ()
     procInit (int (procPitTicks () / 10000L<tsc>))
+    let cmd = Array.zeroCreate 16
+    if hidFeatureHeader cmd 0x1222 0x3423 0x24 3 <> 7 ||
+       cmd.[0] <> 0x22 || cmd.[1] <> 0x12 || cmd.[2] <> 0x3f || cmd.[3] <> 3 ||
+       cmd.[4] <> 0x24 || cmd.[5] <> 0x23 || cmd.[6] <> 0x34 then
+        kernelPanic "extended HID-over-I2C mode feature"
+    if hidFeatureHeader cmd 0x22 0x23 15 2 <> 7 || cmd.[2] <> 0x3f || cmd.[4] <> 15 ||
+       hidFeatureHeader cmd 0x22 0x23 14 2 <> 6 || cmd.[2] <> 0x3e || cmd.[4] <> 0x23 then
+        kernelPanic "HID-over-I2C feature ID escape boundary"
     let struct (tx, rx) = inputOpen ()
     let ports = { Monitor = inputNoSend; Desktop = tx }
     let gesture = padGesture ()

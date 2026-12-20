@@ -225,11 +225,14 @@ let setupRings (t: Dut) (nrx: int) =
     t.W32 rtlRxDescAddrLow (uint32 rxRing)
     t.W32 rtlRxDescAddrHigh 0u
     t.W16 rtlCPlusCmd (uint32 (cpNormalMode ||| cpRxChkSum ||| cpRxVlan))
-    t.W32 rtlRxConfig (uint32 (rxFetchDflt8125 ||| rxDmaBurst ||| rxVlanInner8125 ||| rxAcceptMyPhys ||| rxAcceptBroadcast))
+    let gigabit = t.Dev.DeviceId = 0x8168us
+    let rxCfg = if gigabit then 0 else rxFetchDflt8125 ||| rxVlanInner8125
+    t.W32 rtlRxConfig (uint32 (rxCfg ||| rxDmaBurst ||| rxAcceptMyPhys ||| rxAcceptBroadcast))
     t.W32 rtlMisc (t.R32 rtlMisc &&& ~~~(uint32 miscRxdvGatedEn))
     t.W8 rtlChipCmd (uint32 (chipCmdTxEnb ||| chipCmdRxEnb))
     t.W8 rtlCfg9346 0u
-    t.W32 rtlIntrMask (uint32 (intRxOk ||| intTxOk ||| intLinkChg ||| intRxDescUnavail))
+    let mask = uint32 (intRxOk ||| intTxOk ||| intLinkChg ||| intRxDescUnavail)
+    if gigabit then t.W16 rtlIntrMask8168 mask else t.W32 rtlIntrMask mask
 
 /// UDP/IPv4 frame from us to 10.0.2.2
 let udpFrame (dst: byte[]) (payload: int) =
@@ -295,6 +298,49 @@ let datapath () =
     check "no lint" t.Lint.IsEmpty
     for l in t.Lint do Console.WriteLine("  " + l)
 
+let gigabit () =
+    let t = Dut [| "--device-id"; "0x8168" |]
+    t.PhyW phyOcpBmcr (miiBmcrAnEnable ||| miiBmcrAnRestart)
+    t.Clock.Advance 4_000_000_000L
+    let speed = uint32 (phyStsLink ||| phySts1000)
+    check "8168H: AN tops out at 1000" (t.R16 rtlPhyStatus &&& (speed ||| uint32 phySts2500) = speed)
+    check "masked link change remains pending" (t.Host.Vectors.Count = 0 && t.R16 rtlIntrStatus8168 &&& uint32 intLinkChg <> 0u)
+    setupRings t 2
+    check "16-bit unmask redelivers link interrupt" (t.Host.Vectors.Contains 0)
+    t.W16 rtlIntrStatus8168 (uint32 intLinkChg)
+    let m = t.Host.Mem
+    let f = udpFrame mac 100
+    Array.blit f 0 m bufBase f.Length
+    put64 m (txRing + 8) (uint64 bufBase)
+    put32 m txRing ((1u <<< 31) ||| uint32 (descFirstFrag ||| descLastFrag) ||| uint32 f.Length)
+    t.W8 rtlTxPoll8168 1u
+    t.Clock.Advance 1_000_000L
+    check "non-NPQ write cannot start TX" (t.Host.Sent.Count = 0)
+    t.W8 rtlTxPoll8168 (uint32 rtlNpq)
+    t.Clock.Advance 1_000_000L
+    check "NPQ byte starts TX" (t.Host.Sent.Count = 1 && t.Host.Sent.[0] = f)
+    let tagged = Array.concat [f.[..11]; [| 0x81uy; 0uy; 0x01uy; 0x23uy |]; f.[12..]]
+    t.Dev.Receive(tagged, tagged.Length) |> ignore
+    check "CPlusCmd strips VLAN, returns byte-swapped TCI"
+        (get32 m (rxRing + 4) &&& 0x1ffffu = (uint32 rxVlanTagAvail ||| 0x2301u) &&
+         Array.sub m (bufBase + 0x10000) f.Length = f)
+    t.W16 rtlCPlusCmd (uint32 cpNormalMode)
+    t.Dev.Receive(tagged, tagged.Length) |> ignore
+    check "CPlusCmd disabled keeps VLAN in frame"
+        (get32 m (rxRing + 20) &&& uint32 rxVlanTagAvail = 0u &&
+         Array.sub m (bufBase + 0x10800) tagged.Length = tagged)
+    t.W16 rtlIntrStatus8168 (uint32 intTxOk)
+    check "W1C clears only TX, not RX or mask"
+        (t.R16 rtlIntrStatus8168 &&& uint32 (intRxOk ||| intTxOk) = uint32 intRxOk &&
+         t.R16 rtlIntrMask8168 &&& uint32 intTxOk <> 0u)
+    t.Dev.BackendLinkChanged false
+    check "cable removal notifies" (t.R16 rtlPhyStatus &&& uint32 phyStsLink = 0u && t.R16 rtlIntrStatus8168 &&& uint32 intLinkChg <> 0u)
+    t.Dev.BackendLinkChanged true
+    t.Clock.Advance 4_000_000_000L
+    check "1000 restored after cable return" (t.R16 rtlPhyStatus &&& speed = speed)
+    check "8168H no lint" t.Lint.IsEmpty
+    for l in t.Lint do Console.WriteLine("  " + l)
+
 [<EntryPoint>]
 let main _ =
     probe ()
@@ -304,5 +350,6 @@ let main _ =
     masterSlave ()
     forcedDuplex ()
     datapath ()
+    gigabit ()
     Console.WriteLine(if failures = 0 then "ALL PASS" else $"""{failures} FAILED""")
     if failures = 0 then 0 else 1

@@ -17,6 +17,19 @@ set -eu
 mount -t devtmpfs devtmpfs /dev
 mount -t sysfs sysfs /sys
 insmod /psmouse.ko proto="$mouse_proto"
+watch_keyboard() (
+    exec 4<"$1"
+    echo "[atkbd] ready"
+    while true; do
+        set -- $(dd bs=24 count=1 <&4 2>/dev/null | od -An -j16 -td4)
+        if [ $(( $1 & 65535 )) -eq 1 ]; then echo "[atkbd] $(( $1 >> 16 )) $2"; fi
+    done
+)
+for node in /sys/class/input/event*; do
+    case $(cat "$node/device/name") in
+        *keyboard*) watch_keyboard "/dev/input/${node##*/}" & break ;;
+    esac
+done
 for attempt in $(seq 1 50); do
     for node in /sys/class/input/event*; do
         name=$(cat "$node/device/name")
@@ -58,6 +71,20 @@ def linux_initrd(work):
         subprocess.run(['cpio', '--quiet', '-o', '-H', 'newc'], cwd=root, stdout=out,
                        input=b'bin\nbin/busybox\ndev\nsys\npsmouse.ko\ninit\n', check=True)
     return initrd
+
+
+# QMP name, USB HID usage (0x0cxx for consumer keys), evdev code. Check
+# both edges, including synthetic Shift/Ctrl suppression on Print and Pause.
+KEYS = (
+    ('less', 0x64, 86), ('compose', 0x65, 127), ('print', 0x46, 99), ('pause', 0x48, 119),
+    ('audiomute', 0x0ce2, 113), ('volumedown', 0x0cea, 114), ('volumeup', 0x0ce9, 115),
+    ('audioplay', 0x0ccd, 164), ('audioprev', 0x0cb6, 165), ('audionext', 0x0cb5, 163),
+    ('audiostop', 0x0cb7, 166), ('ctrl_r', 0xe4, 97), ('f7', 0x40, 65),
+)
+
+
+def key_event(name, down):
+    return {'type': 'key', 'data': {'key': {'type': 'qcode', 'data': name}, 'down': down}}
 
 
 def button(name, down):
@@ -160,18 +187,37 @@ def exercise(work, boot, linux, mode):
         qmp('qmp_capabilities')
         if linux:
             name = {'bare': b'PS/2', 'imps': b'ImPS/2', 'exps': b'ImExPS/2'}[mode]
-            until(lambda log: re.search(rb'\[evdev\] .+\n', log), name, 20)
+            until(lambda log: b'[atkbd] ready\n' in log and re.search(rb'\[evdev\] .+\n', log), name, 20)
             if b'[evdev] ' + name + b' ' not in serial.read_bytes():
                 raise RuntimeError(f'Linux did not bind {name.decode()}')
         else:
-            ident = {'bare': 0, 'imps': 3, 'exps': 4}[mode]
+            ident = {'bare': 0, 'imps': 3, 'exps': 4, 'raw': 4}[mode]
             mouse = f'[PS2] mouse ready packet-bytes={4 if ident else 3} id={ident}\n'.encode()
             until(lambda log: mouse in log and b'type help + Enter' in log, mouse, 20)
             for key in (*'keys', 'ret'):
                 for down in (True, False):
-                    qmp('input-send-event', events=[{'type': 'key', 'data': {
-                        'key': {'type': 'qcode', 'data': key}, 'down': down}}])
+                    qmp('input-send-event', events=[key_event(key, down)])
             until(lambda log: b'[KBD] usage=0028 up\n' in log, 'keyboard trace')
+        if mode in ('exps', 'raw'):
+            edges = []
+
+            def keyboard(log):
+                if linux:
+                    actual = [(int(k), int(v)) for k, v in re.findall(rb'\[atkbd\] (\d+) ([01])\n', log)]
+                else:
+                    actual = [(int(k, 16), int(v == b'down')) for k, v in
+                              re.findall(rb'\[KBD\] usage=([0-9a-fA-F]+) (down|up)\n',
+                                         log.split(b'[KBD] usage=0028 up\n', 1)[1])]
+                if actual != edges[:len(actual)]:
+                    raise RuntimeError(f'got key edges {actual}, expected {edges}')
+                return actual == edges
+
+            for name, usage, code in KEYS:
+                # Pause's make sequence may already contain its break.
+                edges.extend((code if linux else usage, value) for value in (1, 0))
+                qmp('input-send-event', events=[key_event(name, True), key_event(name, False)])
+                until(keyboard, name)
+            print(f'PASS: {"Linux" if linux else "RBT"} {mode} {len(edges)} keyboard edges', flush=True)
         expected = []
 
         def received(log):
@@ -216,8 +262,8 @@ def main():
             esp = root / 'esp'
             (esp / 'EFI/BOOT').mkdir(parents=True)
             shutil.copyfile(args.efi, esp / 'EFI/BOOT/BOOTX64.EFI')
-        for mode in ('exps', 'imps', 'bare'):
-            if args.linux:
+        for mode in ('exps', 'imps', 'bare', 'raw'):
+            if args.linux and mode != 'raw':
                 work = root / ('linux-' + mode)
                 work.mkdir()
                 exercise(work, ['-kernel', os.environ['VMLINUZ'], '-initrd', initrd, '-append',

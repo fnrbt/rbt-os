@@ -134,6 +134,29 @@ check "anisotropic landing" quiet (pair 0L 1000 100)
 check "6:1 vertical despite raw count ratio" (motion -1 -1 -2 0) (pair 8L 1040 160)
 check "turn doesn't replay drift" quiet (pair 16L 1130 160)
 check "new horizontal detent" (motion -1 -1 0 1) (pair 24L 1160 160)
+check "ELAN positive X/Y" (struct (3, 21, 17)) (elanStickPacket 0x83 0x80 0xff 0xa6 21 237)
+check "ELAN negative X/Y" (struct (4, -25, -13)) (elanStickPacket 4 0x90 0x80 6 7 13)
+check "ELAN button-only packet" (struct (2, 0, 0)) (elanStickPacket 2 0 0 0 12 99)
+let stick = pad 12
+let stickStep buttons x y = stickFrame stick buttons x y
+check "press pad" (motion -1 1 0 0) (scan stick 0L 1 [])
+check "stick left overlaps" (struct (0,0,0,0,0,false)) (stickStep 1 0 0)
+check "pad releases first" quiet (scan stick 8L 0 [])
+check "stick releases last" (struct (1,0,0,0,0,false)) (stickStep 0 0 0)
+check "tap starts before stick use" quiet (scan stick 16L 0 [1,300,300])
+check "stick motion" (struct (0,8,4,0,0,false)) (stickStep 0 8 4)
+check "stick cancels pending tap" quiet (scan stick 24L 0 [])
+check "fractional scroll" (struct (0,0,0,0,0,false)) (stickStep 4 0 9)
+check "combined scroll" (struct (0,0,0,0,-1,false)) (stickStep 4 0 9)
+check "no click after scroll" (struct (0,0,0,0,0,false)) (stickStep 0 0 0)
+
+let stickCases =
+    let scroll dx dy = [250,4,0,0] @ List.replicate 5 (12,4,dx,dy) @ [12,0,0,0]
+    [ "stick-drag", [12,1,0,0; 12,1,-25,17; 12,0,0,0; 12,2,0,0; 12,0,0,0]
+      "stick-click", [40,4,0,0; 12,0,0,0]
+      "stick-vertical", scroll 0 -18
+      "stick-horizontal", scroll 17 0 ]
+
 printfn "PASS: touchpad gestures"
 
 // Export identical frames plus native semantic results to the Linux
@@ -158,6 +181,22 @@ let exportLinux path =
                 fprintf output "%d %d %d" (int trace.RateMs) (if frame.Button then 1 else 0) down.Length
                 for finger in down do fprintf output " %d %d" finger.X finger.Y
                 fprintfn output ""
+    for label,frames in stickCases do
+        let p = pad 12
+        let mutable x,y,h,v = 0,0,0,0
+        let mutable buttons = ""
+        for _,b,dx,dy in frames do
+            let struct (edges,mx,my,mh,mv,click) = stickFrame p b dx dy
+            if edges &&& 1 <> 0 then buttons <- buttons + (if b &&& 1 <> 0 then "L" else "l")
+            if edges &&& 2 <> 0 then buttons <- buttons + (if b &&& 2 <> 0 then "R" else "r")
+            if click then buttons <- buttons + "Mm"
+            x <- x + mx
+            y <- y + my
+            h <- h + mh
+            v <- v - mv
+        fprintfn output "%s %d %d %d %d %s %d" label (sign x) (sign y) (sign h) (sign v)
+            (if buttons = "" then "-" else buttons) frames.Length
+        for delay,b,dx,dy in frames do fprintfn output "%d %d %d %d" delay b dx dy
 
 match fsi.CommandLineArgs with
 | [| _; "--linux"; path |] -> exportLinux path

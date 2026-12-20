@@ -2,7 +2,8 @@
 module Rtl8125Regs
 
 // ============================================================================
-// Realtek RTL8125B 2.5GbE (Linux `r8169`, RTL_GIGA_MAC_VER_63, XID 0x641)
+// Realtek RTL8168H/8111H (Linux `r8169`, RTL_GIGA_MAC_VER_46, XID 0x541)
+// and RTL8125B 2.5GbE (RTL_GIGA_MAC_VER_63, XID 0x641)
 // register definitions shared by
 //   * the fsc OS NIC driver (os/rtl8125.fs, compiled by fsc), and
 //   * the .NET emulated RTL8125B (fakenic/rtl8125/Core).
@@ -26,6 +27,12 @@ module Rtl8125Regs
 // PCI identity
 // ----------------------------------------------------------------------------
 let rtlPciVendor = 0x10EC
+let rtlDev8168 = 0x8168
+let rtlRev8168H = 0x15
+let rtlXid8168H = 0x541
+let rtlXid8168M = 0x6C0             // same Linux MAC version as H
+let rtlMmioSize8168 = 0x1000
+let rtlMsixVectors8168 = 4
 let rtlDev8125 = 0x8125
 let rtlRev8125B = 0x05
 let rtlPciClassEthernet = 0x020000
@@ -53,6 +60,11 @@ let rtlTxDescStartLow = 0x20        // 32: normal-priority TX ring (256-byte ali
 let rtlTxDescStartHigh = 0x24       // 32
 let rtlIntCfg0 = 0x34               // 8
 let rtlChipCmd = 0x37               // 8
+let rtlTxPoll8168 = 0x38            // 8: NPQ = normal-priority queue
+let rtlNpq = 0x40
+let rtlIntrMask8168 = 0x3C          // 16
+let rtlIntrStatus8168 = 0x3E        // 16, write 1 to clear
+let rtlMaxTxPacketSize = 0xEC       // 8 (8168)
 let rtlIntrMask = 0x38              // 32 (8125)
 let rtlIntrStatus = 0x3C            // 32 (8125), write 1 to clear
 let rtlTxConfig = 0x40              // 32
@@ -134,6 +146,7 @@ let rxAcceptErr = 0x20
 let rxVlanInner8125 = 0x00400000
 let rxVlanOuter8125 = 0x00800000
 let rxFetchDflt8125 = 0x40000000    // 8 << 27
+let rxCfg8168H = 0xC800             // RX128_INT_EN | RX_MULTI_EN | RX_EARLY_OFF
 let rxDmaBurst = 0x0700
 let rxPauseSlotOn = 0x0800
 // TxConfig
@@ -264,6 +277,7 @@ let phyPatchKeyAddr = 0x8024
 let phyPatchKey = 0x3701
 let phyPatchVerAddr = 0x801E
 let phyIdHi = 0x001C
+let phyIdLo8168 = 0xC800            // generic FE-GE Realtek PHY
 let phyIdLo = 0xC840                // Realtek internal NBASE-T PHY (RTL8221B core)
 let physrLink = 0x0004
 let physrDuplex = 0x0008
