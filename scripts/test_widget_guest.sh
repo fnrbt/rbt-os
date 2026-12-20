@@ -10,8 +10,14 @@ if [[ -z ${WIDGET_UNIT:-} ]]; then
     WIDGET_UNIT=$work/unit
     mkdir "$WIDGET_UNIT"
     dinah=${DINAH:-../dinah/dinah}
-    "$dinah" native-vm --target rbt-os "$WIDGET_UNIT/dinah.elf"
-    "$dinah" native-unit --target rbt-os user/dinah/widget-surface.dinah "$WIDGET_UNIT/counters.dnu"
+    lib=$(dirname "$(realpath "$dinah")")/lib
+    "$dinah" native-vm --target rbt-os "$WIDGET_UNIT/dinah.elf" --load
+    # Only the first unit receives load and machine. Toolkit and timer
+    # factories get exactly the capabilities the root delegates to them.
+    for src in user/dinah/widget-surface "$lib/reactive" "$lib/layout" user/dinah/widget-{timer,frames}; do
+        "$dinah" native-unit --target rbt-os "$src.dinah" "$work/${src##*/}.dnu"
+        cat "$work/${src##*/}.dnu" >> "$WIDGET_UNIT/counters.dnu"
+    done
     bash user/boxes/build.sh "$WIDGET_UNIT/blend.rbx" ../rbt-renderer/PixelRaster.fs user/boxes/Blend.fs
 fi
 if [[ ${1:-} == --build-only ]]; then exit 0; fi

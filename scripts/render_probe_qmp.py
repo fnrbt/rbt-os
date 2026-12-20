@@ -25,6 +25,7 @@ MODE = {
     "virgl": (
         b"[GPU-V] VIRGL accepted",
         b"[VIRGL] draw fenced readback PASS",
+        b"[VIRGL] texture glyph pixels and reuse PASS",
         b"[RENDER-PROBE] VirGL scissor pixels PASS",
         b"[RENDER-PROBE] nested VirGL PASS",
     ),
@@ -86,9 +87,12 @@ class SerialProof:
         elif mode == "wisp":
             self.required = (b"[WISP] configured",)
             self.opposite = (b"[FOREIGN] fault",)
-        elif mode == "direct-editor":
+        elif mode in ("direct-editor", "home-recovery"):
             self.required = (b"[APPS] ready 2 480 320",)
             self.opposite = (b"[HOME] ready",)
+            if mode == "home-recovery":
+                self.required += (b"[BOOT] desktop unavailable; opening isolated editor",)
+                self.opposite += (b"[APPS] restored", b"[APPS] saved")
         elif mode.startswith("home"):
             self.required = (b"[HOME] ready 1024 768",)
             self.opposite = (b"[FOREIGN] fault", b"[APPS] save failed")
@@ -416,7 +420,7 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
                 raise RuntimeError(f"expected {count} occurrence(s) of {markers}")
             time.sleep(.05)
 
-    if mode == "direct-editor":
+    if mode in ("direct-editor", "home-recovery"):
         caret = (122, 172, 250)
         witness("direct", lambda im: im.getpixel((52, 54)) == caret)
         key("a")
@@ -437,6 +441,53 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
             go(600, 72)
 
         caret = (122, 172, 250)
+        if mode == "home-swap":
+            choose(3)
+            logged(b"[HOME] ready 720 512")
+            choose(9)
+            logged(b"[HOME] child 4 pages ")
+            witness("monitor", lambda im: im.getpixel((240, 90)) == (55, 107, 185))
+            drag(96, 90)
+            drag(96, 90 + 10 * 28)
+            logged(b"[HOME] implementation 1")
+            # The still-running nested desktop keeps the old menu and origin.
+            drag(288, 210)
+            witness("pinned-menu", lambda im: im.getpixel((496, 282)) == (55, 107, 185))
+            drag(352, 282)
+            witness("pinned-editor", lambda im: im.getpixel((336, 320)) == caret)
+            drag(966, 181)
+            logged(b"[HOME] subtree retired")
+            choose(0)
+            logged(b"[HOME] launch Image editor", b"[APPS] ready 0")
+            witness("studio", lambda im: im.getpixel((28, 94)) == (50, 103, 186))
+            return
+        if mode == "home-rollback":
+            logged(b"[HOME] implementation 1")
+            choose(0)
+            logged(b"[APPS] ready 0")
+            choose(10)
+            logged(b"[HOME] implementation 0")
+            choose(0)
+            witness("rolled-back", lambda im: im.getpixel((80, 128)) == caret)
+            return
+        if mode == "home-default":
+            logged(b"[HOME] implementation 0")
+            choose(0)
+            witness("original", lambda im: im.getpixel((80, 128)) == caret)
+            key("shift", "a")
+            logged(b"[APPS] saved 2")
+            choose(11)
+            logged(b"[HOME] selected copy")
+            choose(13)
+            logged(b"[HOME] document revoked")
+            drag(502, 85)
+            logged(b"[APPS] closed 2")
+            choose(0)
+            logged(b"[APPS] restored 2")
+            key("shift", "b")
+            logged(b"[APPS] saved 2", count=2)
+            witness("copied", lambda im: im.getpixel((88, 128)) == caret)
+            return
         if mode == "home-save":
             choose(4)
             logged(b"[HOME] binding 4 1")
@@ -623,7 +674,11 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
     first = witness("desktop", lambda im: im.getpixel((170, 162)) == sky and
                     im.getpixel(paper) == (82, 97, 116) and im.getpixel((764, 82)) == (255, 255, 255))
     drag(120, 142, 80, 40)
-    witness("paint", lambda im: im.getpixel((170, 162)) == red)
+    painted = witness("paint", lambda im: im.getpixel((170, 162)) == red)
+    key("d")
+    witness("duplicate", lambda im: im.getpixel((207, 189)) == red and im.getpixel((207, 189)) != painted.getpixel((207, 189)))
+    key("z")
+    witness("duplicate-undo", lambda im: im.crop((150, 150, 226, 210)) == painted.crop((150, 150, 226, 210)))
     key("z")
     witness("undo", lambda im: im.getpixel((170, 162)) == sky)
     key("y")
@@ -637,6 +692,15 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
     witness("chapter", lambda im: im.crop(page).tobytes() != first.crop(page).tobytes())
     key("0")
     witness("width", lambda im: im.getpixel(paper) == (255, 255, 255))
+    key("b")
+    marked = witness("bookmark", lambda im: im.getpixel((814, 48)) == (23, 109, 169))
+    key("g")
+    key("3")
+    key("ret")
+    witness("page-three", lambda im: im.getpixel((814, 48)) == (52, 70, 93)
+            and im.crop(page) != marked.crop(page))
+    key("j")
+    witness("jump", lambda im: im.getpixel((814, 48)) == (23, 109, 169) and im.crop(page) == marked.crop(page))
     drag(68, 436)
     go(32, 410)
     caret = (122, 172, 250)
@@ -645,6 +709,12 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
     witness("insert", lambda im: im.getpixel((76, 432)) == caret)
     key("ctrl", "z")
     witness("restored", lambda im: im.getpixel((68, 432)) == caret and im.getpixel((170, 162)) == red)
+    key("ctrl", "f")
+    for letter in "greet":
+        key(letter)
+    key("ret")
+    witness("found", lambda im: (52, 76, 117) in im.crop((68, 464, 436, 496)).getdata())
+    key("esc")
     witness("lights", lambda im: lights(im, False))
     drag(669, 560)
     go(840, 590)
@@ -657,6 +727,18 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
     witness("lights-reset", lambda im: lights(im, False))
     key("spc")
     witness("lights-key", lambda im: lights(im, True))
+    key("q")
+    def finder(im):
+        for j in range(7):
+            for i in range(7):
+                edge = min(i, j, 6 - i, 6 - j)
+                expected = (255, 255, 255) if edge == 1 else (0, 0, 0)
+                if im.getpixel((651 + i * 7, 431 + j * 7)) != expected:
+                    return False
+        return True
+    witness("qr", finder)
+    key("esc")
+    witness("qr-return", lambda im: lights(im, True))
     print("APPS: image drag/undo/redo, PDF page/fit width, F# insert/undo, Wasm click/reset/space PASS", flush=True)
 
 

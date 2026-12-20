@@ -1,0 +1,32 @@
+require load, readByte
+
+# Run the same four native units as the surface guest. The binary suffix
+# is Wisp's metric and motion samples followed by timestamped raw events.
+var reactive = load()({}), ui = load()({reactive}), timer = load(), frames = load()
+fun u16() = readByte() | (readByte() << 8)
+fun u32() = u16() | (u16() << 16)
+var sizes = [], levels = [], i = 0
+while i < 2048 { sizes.push(u32()); i = i + 1 }
+i = 0
+while i < 257*2*161 { levels.push(u16()); i = i + 1 }
+fun transition(word) {
+  var ms = word & 65535
+  levels[(word >> 16)*161 + (if ms > 160 then 160 else ms)]
+}
+var out = "".utf8()
+fun line(s) { for c in s.utf8() { out.u8(c) }; out.u8(10) }
+fun control(word) { line("C" + word); word >> 48 }
+fun caption(text) { line("T" + text); text.codePointAt(0)-65 }
+fun present(mask) { line("P" + mask); mask }
+var surface = frames({control,caption,present,transition})
+var app = timer({reactive,ui,metrics: k -> sizes[k],render: scene -> surface.render(scene)})
+surface.frame(0)
+var count = u32()
+while count > 0 {
+  var now = u32(), event = u32()
+  line("F" + now)
+  app.input(event,now)
+  surface.frame(now)
+  count = count - 1
+}
+out

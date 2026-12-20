@@ -26,6 +26,25 @@ let checkbox title surface =
             true
     let present x y scale level reply =
         if RawSurface.presentWith surface (paint x y scale level) then Word reply else Error closed
+    // A small, ordered retained list per capability. Edits never touch a
+    // displayed buffer. Validate the complete active set, including changed
+    // captions, before acquiring a back buffer for an atomic frame.
+    let commands = Array.zeroCreate<int64> 16
+    let captions = Array.create 16 ""
+    let characters slot = max 0 (captions.[slot].Length - 1)
+    let frame mask handle length =
+        let fb = bufAddrPtr handle
+        if kIsNull fb then false
+        else
+            gpuFillSpanK fb (length / 4) 0x192333
+            gpuFillSpanK fb (320 * 6) (if mask &&& 65536 = 0 then 0x526174 else 0x5C9AE8)
+            let plot x y color = kWr32 fb ((y * 320 + x) * 4<bytes>) color
+            for slot = 0 to commands.Length - 1 do
+                if mask &&& (1 <<< slot) <> 0 then
+                    // The leading slot byte is outside the text clip.
+                    let ink x y color = gpuDrawInk fb 1280 x y 320 144 (x - 8) y 320 captions.[slot] color
+                    Widget.control commands.[slot] (characters slot) plot ink
+            true
     service "Checkbox/1" [|
         methodOf 2 "show" wordKind wordKind (fun arg ->
             match arg with
@@ -69,6 +88,43 @@ let checkbox title surface =
             let event = (RawSurface.poll surface).Scalar
             if event < 0 then Word -1L
             else Word ((int64 (nowMs () - epoch) <<< 28) ||| int64 event))
+        methodOf 8 "metrics" wordKind wordKind (fun arg ->
+            match arg with
+            | Word n ->
+                let size = Widget.metrics n
+                if size < 0L then Error badType else Word size
+            | _ -> Error badType)
+        methodOf 9 "control" wordKind wordKind (fun arg ->
+            match arg with
+            | Word n when Widget.valid n 0 ->
+                let slot = int (n >>> 48)
+                commands.[slot] <- n
+                Word (int64 slot)
+            | _ -> Error badType)
+        methodOf 10 "caption" textKind wordKind (fun arg ->
+            match arg with
+            | Text s when s.Length > 0 && s.Length <= 41 ->
+                let slot = strCharUnchecked s 0 - 65
+                let mutable ok = slot >= 0 && slot < captions.Length
+                for i = 1 to s.Length - 1 do
+                    let c = strCharUnchecked s i
+                    if c < 32 || c > 126 then ok <- false
+                if not ok then Error badType
+                else
+                    captions.[slot] <- s
+                    Word (int64 slot)
+            | _ -> Error badType)
+        methodOf 11 "present" wordKind wordKind (fun arg ->
+            match arg with
+            | Word n when n >= 0L && n < 131072L ->
+                let mask = int n
+                let mutable ok = true
+                for slot = 0 to commands.Length - 1 do
+                    if mask &&& (1 <<< slot) <> 0 && not (Widget.valid commands.[slot] (characters slot)) then
+                        ok <- false
+                if not ok then Error badType
+                elif RawSurface.presentWith surface (frame mask) then Word n else Error closed
+            | _ -> Error badType)
     |]
 
 // The service heap owns all counter state. Only wire values cross to the VM.
@@ -361,15 +417,9 @@ let launch gate elf input worker =
         kernelPanic "Dinah environment wiring"
     id
 
-let boot gate dinah port =
-    let elf = read (if dinah then "opt/fsc/dinah" else "opt/fsc/caps")
-    let input = if dinah then bufFreeze (read "opt/fsc/dinah-unit") else noFrozenBuf
-    if dinah && input = noFrozenBuf then failwith "Dinah unit grant"
+let private start gate port elf input image =
+    let dinah = input <> noFrozenBuf
     let root, entry, input = prepare elf input
-    let image =
-        match boxSeal (read "opt/fsc/caps-box") with
-        | Some image -> image
-        | None -> failwith "foreign renderer image"
     let id = spawnWithWiring (if dinah then "dinah" else "c-caps") 0 (heapSize 1048576L<bytes>) 131072L<bytes>
                  (fun child ->
                      let moved = gpuMovePort port child
@@ -380,6 +430,55 @@ let boot gate dinah port =
                  run (fun child -> endpointAbort child; bufFrozenReclaim input child; boxReclaim image child)
     if dinah then bufFrozenRelease input
     boxRelease image
-    if int64 id = 0L then
-        umFreeUserTable root 4
-        kernelPanic "foreign process spawn"
+    if int64 id = 0L then umFreeUserTable root 4
+    id
+
+// Read the optional installation once in the boot composer. A launcher
+// never needs the firmware cursor or a renderer handle from a prior launch.
+let widgetFiles () =
+    let optional name =
+        let file = hvFwcfgFile name
+        let size = file >>> 16
+        if size <= 0L || size > 2097152L then Array.zeroCreate<byte> 0
+        else
+            fwcfgSel (int (file &&& 65535L))
+            Array.init (int size) (fun _ -> byte (fwcfgByte ()))
+    optional "opt/fsc/home-dinah", optional "opt/fsc/home-unit", optional "opt/fsc/home-renderer"
+
+let launchWidget gate port (vm: byte[], program: byte[], renderer: byte[]) =
+    let copy (bytes: byte[]) =
+        if bytes.Length = 0 then 0
+        else
+            let h = bufAllocPrivate (bytes.Length * 1<bytes>)
+            if h <> 0 then Rt.bytesCopyIn bytes (bufAddrPtr h)
+            h
+    let failed () =
+        gpuClosePort port
+        0L<procidentity>
+    let box = copy renderer
+    if box = 0 then failed ()
+    else
+        match boxSeal box with
+        | None ->
+            bufRelease box
+            failed ()
+        | Some image ->
+            let unit = copy program
+            let input = if unit = 0 then noFrozenBuf else bufFreeze unit
+            let elf = if input = noFrozenBuf then 0 else copy vm
+            if elf <> 0 then start gate port elf input image
+            else
+                if input <> noFrozenBuf then bufFrozenRelease input
+                elif unit <> 0 then bufRelease unit
+                boxRelease image
+                failed ()
+
+let boot gate dinah port =
+    let elf = read (if dinah then "opt/fsc/dinah" else "opt/fsc/caps")
+    let input = if dinah then bufFreeze (read "opt/fsc/dinah-unit") else noFrozenBuf
+    if dinah && input = noFrozenBuf then failwith "Dinah unit grant"
+    let image =
+        match boxSeal (read "opt/fsc/caps-box") with
+        | Some image -> image
+        | None -> failwith "foreign renderer image"
+    if int64 (start gate port elf input image) = 0L then kernelPanic "foreign process spawn"

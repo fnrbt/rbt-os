@@ -84,9 +84,7 @@ let private decodeEvent (s: Client) p n =
             s.Serial <- q.Serial
             s.Configured <- q.W = s.Width && q.H = s.Height
         scalar 0
-    elif n = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then
-        s.CloseRequested <- true
-        scalar closeTag
+    elif n = COMP_EV_CLOSE_SIZE && compMsgOk p COMP_EV_CLOSE_HDR = 1 then scalar closeTag
     elif n = COMP_EV_FOCUS_SIZE && compMsgOk p COMP_EV_FOCUS_HDR = 1 then
         let q = kStruct<CompEvFocus> p
         if q.In = 0 || q.In = 1 then scalar (focusTag ||| q.In) else scalar 0
@@ -125,6 +123,13 @@ let private consumeEvent (s: Client) n =
             msgRelease m
             result
 
+// A prefetched CLOSE may still be behind key events in a pager queue.
+// Don't reject a final present before the guest has seen the close.
+let private readInput (s: Client) n =
+    let input = consumeEvent s n
+    if input.Scalar = closeTag then s.CloseRequested <- true
+    input
+
 let private awaitConfigure (s: Client) =
     let deadline = deadlineInMs 500L<ms>
     let mutable count = 0
@@ -133,7 +138,7 @@ let private awaitConfigure (s: Client) =
     while waiting && s.Serial < 0 && count < 128 && not (deadlinePassed deadline) do
         let n = syncUntil s.Events deadline
         if n = NOT_READY then waiting <- false
-        else waiting <- (consumeEvent s n).Scalar >= 0 && not s.CloseRequested
+        else waiting <- (readInput s n).Scalar >= 0 && not s.CloseRequested
         count <- count + 1
     // CONFIGURE carries the starting focus state. The new reader owns no
     // input state before that message; subsequent events are read by poll.
@@ -240,11 +245,23 @@ let presentWith (s: Client) paint =
 let present (s: Client) (section: UmSection.Section) : bool =
     presentWith s (snapshot section)
 
+// An owner which also services stopped user hosts must be able to wait
+// for input independently of guest polls. The same consumer owns both.
+let internal inputEvent (s: Client) consume =
+    Wrap (s.Events, fun n -> consume (consumeEvent s n))
+
+let internal takeInitialFocus (s: Client) =
+    let focused = s.InitialFocus
+    s.InitialFocus <- false
+    focused
+
+let internal snapshotPages (s: Client) =
+    let count = (if s.First = 0 then 0 else 1) + (if s.Second = 0 then 0 else 1)
+    count * ((s.Length + int pageBytes - 1) / int pageBytes)
+
 let poll (s: Client) : RawInput =
     if s.Sid < 0 || s.CloseRequested || not (gpuClientAvailable s.Gpu) then scalar -1
-    elif s.InitialFocus then
-        s.InitialFocus <- false
-        scalar (focusTag ||| 1)
+    elif takeInitialFocus s then scalar (focusTag ||| 1)
     else
         let mutable result = scalar 0
         let mutable ready = true
@@ -252,7 +269,7 @@ let poll (s: Client) : RawInput =
         while result.Scalar = 0 && ready && count < 16 do
             let n = if count = 0 then syncUntil s.Events (deadlineInMs 8L<ms>) else trySync s.Events
             if n = NOT_READY then ready <- false
-            else result <- consumeEvent s n
+            else result <- readInput s n
             count <- count + 1
         result
 

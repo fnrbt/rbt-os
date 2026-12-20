@@ -1,5 +1,50 @@
 [<AutoOpen>]
 module RtHeap
+
+// A linked image borrows a separate moving heap; no managed pointers cross
+// the call boundary. Keep the two-word closure entry record outside both
+// semispaces and retire the whole window before releasing the image.
+type ManagedWindow =
+    private { Base: KPtr; Pages: int; Record: int64; Context: int64; Roots: int64 }
+
+let rtManagedClose window =
+    pageFreeContiguousK window.Base (window.Pages * 1<pages>)
+
+let rtManagedOpen code literalBase literalSize (initializers: int[]) =
+    let cleaners = 64L
+    let roots = 16L
+    let bytes = 4096L + 8L + int64 literalSize + 2L * 65536L + cleaners * 24L + roots * 8L + 16L
+    let pages = int ((bytes + 4095L) / 4096L)
+    let window = pageAllocContiguousK pages
+    if kIsNull window then None
+    else
+        let size = int64 pages * 4096L - 16L
+        let record = int64 window + size
+        let ctx = Raw.heapWindowInit (int64 window) size (code + int64 literalBase) (int64 literalSize) cleaners roots
+        Raw.wr64 record ctx
+        Raw.wr64 (record + 8L) 0L
+        let heap = { Base = window; Pages = pages; Record = record; Context = ctx; Roots = Raw.rd64 (ctx - 80L) }
+        let mutable i = 0
+        while i < initializers.Length && Raw.rd64 (ctx - 168L) = 0L do
+            Raw.callRaw1 (code + int64 initializers.[i]) ctx |> ignore
+            Raw.wr64 (ctx + 168L) 0L // reset outer EntryRBP after <main>
+            i <- i + 1
+        if Raw.rd64 (ctx - 168L) = 0L then Some heap
+        else
+            rtManagedClose heap
+            None
+
+let rtManagedRoot heap slot = Raw.rd64 (heap.Roots + int64 slot * 8L)
+
+let rtManagedBind heap slot provider =
+    Raw.wr64 (heap.Roots + int64 slot * 8L) (rtManagedRoot heap provider)
+
+let rtManagedCollections heap = Raw.rd64 (heap.Context + int64 rtHostGcCount)
+
+let rtManagedCall heap entry input =
+    let result = Raw.callRaw3 entry heap.Record input 0L
+    if Raw.rd64 (heap.Context - 168L) <> 0L then None else Some result
+
 // Keep a large object alive across allocation-triggered collections and a
 // pressure-triggered safepoint. Its size deliberately exceeds the initial
 // voluntary budget but remains well within the actual semispace.

@@ -1,0 +1,146 @@
+require reactive, ui, metrics, render
+
+# No machine, framebuffer, loader or wall clock capability. The scene
+# describes final levels; the surface adapter owns the animation clock.
+var label = 0, check = 1, button = 2, field = 3, slider = 4, menu = 5, item = 6
+var repeat = reactive.signal(false), opened = reactive.signal(false), editing = reactive.signal(false)
+var pressed = reactive.signal(-1), minutes = reactive.signal(25), draft = reactive.signal("25")
+var running = reactive.signal(false), seconds = reactive.signal(1500)
+var now = 0, left = 1500000, deadline = 0, replace = false
+fun bit(on) = if on then 256 else 0
+fun two(n) = if n < 10 then "0" + n else "" + n
+fun time() = "Focus timer  " + two(seconds() // 60) + ":" + two(seconds() % 60)
+fun reset() {
+  running.set(false); left = minutes() * 60000; seconds.set(left // 1000)
+}
+fun duration(n) {
+  minutes.set(n); draft.set("" + n); reset()
+}
+fun commit() {
+  if !editing() { return }
+  var n = 0
+  for c in draft().utf8() { n = n * 10 + c - 48 }
+  if n > 0 && n != minutes() { duration(n) } else { draft.set("" + minutes()) }
+  editing.set(false)
+}
+fun start() {
+  if running() { running.set(false); return }
+  if left == 0 { reset() }
+  deadline = now + left; running.set(true)
+}
+fun tick() {
+  if !running.peek() { return }
+  left = deadline - now
+  if left <= 0 {
+    if repeat.peek() {
+      var period = minutes.peek() * 60000
+      left = period - ((0 - left) % period); deadline = now + left
+    } else { left = 0; running.set(false) }
+  }
+  seconds.set((left + 999) // 1000)
+}
+fun measure(kind, scale, chars) {
+  var m = metrics((kind << 8) | (scale << 6) | chars)
+  {w: m & 4095, h: (m >> 12) & 255, thumb: m >> 20}
+}
+var square = measure(check, 2, 0), track = measure(slider, 1, 0)
+var rowHeight = measure(button, 1, 0).h, menuWidth = measure(item, 1, 13).w
+fun control(slot, kind, width, caption, level) {
+  var scale = if kind == check then 2 else 1
+  ui.canvas(width, null, (w,h) -> {slot, kind, scale, text:caption(), level:level()})
+}
+fun text(slot, width, caption) = control(slot, label, width, caption, () -> 0)
+fun action(slot, kind, width, caption, invoke) {
+  var node = control(slot, kind, width, caption, () -> bit(pressed() == slot || (kind == menu && opened())))
+  node.onPointer(slot, (event,x,y,w,h) -> do {
+    if event == "down" { pressed.set(slot) }
+    if event == "up" && pressed() == slot && x >= 0 && x < w && y >= 0 && y < h { invoke() }
+    if event == "up" || event == "cancel" { pressed.set(-1) }
+  })
+}
+fun toggle() { repeat.set(!repeat()) }
+var header = ui.row(8, [text(0, 0, time).expand(1),
+  action(1, menu, menuWidth, () -> "Presets", () -> opened.set(!opened()))])
+var box = control(2, check, square.w, () -> "", () -> bit(repeat()))
+box.onPointer(2, (event,x,y,w,h) -> do { if event == "down" { toggle() } })
+var input = control(5, field, measure(field,1,2).w, draft, () -> bit(editing()))
+input.onPointer(5, (event,x,y,w,h) -> do {
+  if event == "down" { editing.set(true); replace = true }
+})
+var range = control(4, slider, track.w, () -> "", () -> ((minutes() - 1) * 256 + 49) // 98).expand(1)
+range.onPointer(4, (event,x,y,w,h) -> do {
+  if event == "down" || event == "move" {
+    var span = w - 2 * track.thumb, offset = x - track.thumb
+    if offset < 0 { offset = 0 }
+    if offset > span { offset = span }
+    duration(1 + (offset * 98 + span // 2) // span)
+  }
+})
+var options = ui.row(8, [box, text(3, measure(label,1,6).w, () -> "Repeat"), range, input,
+  text(6, measure(label,1,3).w, () -> "min")])
+fun state() {
+  if running() { return "Running" }
+  if seconds() == 0 { return "Done" }
+  if seconds() == minutes() * 60 { return "Ready" }
+  "Paused"
+}
+var footer = ui.row(12, [
+  action(7, button, measure(button,1,7).w, () -> if running() then "Pause" else "Start", start),
+  action(8, button, measure(button,1,7).w, () -> "Reset", reset), text(9,0,state).expand(1)])
+var body = ui.pad(16,12,ui.column(12,[ui.sized(null,rowHeight,header),
+  ui.sized(null,square.h,options), ui.sized(null,rowHeight,footer)]))
+fun preset(slot, caption, n) {
+  var choice = action(slot,item,menuWidth,() -> caption,() -> do { duration(n); opened.set(false) })
+  ui.sized(null,rowHeight,choice)
+}
+var choices = ui.column(0,[preset(10,"Focus  25 min",25),preset(11,"Break   5 min",5),preset(12,"Rest   15 min",15)])
+var root = ui.box([body,choices], c -> do {
+  body.layout(c)
+  choices.layout(if opened() then ui.tight(menuWidth,3*rowHeight) else ui.tight(0,0))
+  choices.position(c.maxW-16-menuWidth,12+rowHeight)
+  {w:c.maxW,h:c.maxH}
+})
+var scene = ui.scene(root), lastOpen = false
+reactive.effect(() -> do {
+  # A batched preset change affects both size and paint. Invalidate in
+  # this same observer, before visiting the tree, regardless of write order.
+  if opened() != lastOpen { lastOpen = opened(); root.invalidate() }
+  render(scene)
+})
+
+var px = -1, py = -1
+fun key(code) {
+  if editing() {
+    if code == 28 { commit() }
+    if code == 14 && draft().size() > 0 {
+      draft.set(if replace then "" else draft().slice(0,draft().size()-1)); replace = false
+    }
+    if code >= 2 && code <= 11 {
+      var old = if replace then "" else draft()
+      if old.size() < 2 { draft.set(old + ((code - 1) % 10)) }
+      replace = false
+    }
+  } else if code == 57 { toggle() }
+  else if code == 28 { start() }
+}
+fun dispatch(event) {
+  tick()
+  if (event >> 24) == 2 {
+    px = event & 4095; py = (event >> 12) & 4095
+    scene.pointer("move",px,py)
+  } else if event == 0x03010110 {
+    commit()
+    if opened() && (px < choices.x() || px >= choices.x()+menuWidth || py < 12 || py >= choices.y()+choices.height()) {
+      opened.set(false)
+    } else { scene.pointer("down",px,py) }
+  } else if event == 0x03000110 { scene.pointer("up",px,py) }
+  else if event == 0x05000000 {
+    scene.pointer("cancel",px,py); px = -1; py = -1; opened.set(false); commit()
+  } else if (event >> 16) == 0x101 { key(event & 65535) }
+}
+object {
+  input(event, millis) {
+    now = millis
+    if event != 0 || running.peek() { reactive.batch(() -> dispatch(event)) }
+  }
+}

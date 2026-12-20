@@ -116,6 +116,8 @@ writeFileSync(`${work}/app.fsx`, `#load "WasmTestLights.fs"
 ${load('../boxes/WasmLights.fs')}
 ${load('../boxes/WasmHistory.fs')}
 ${load('../boxes/WasmLamp.fs')}
+${load('../boxes/WasmProgram.fs')}
+${load('../boxes/WasmQr.fs')}
 ${load('../../os/app_canvas.fs')}
 ${load('../../os/wasm_app.fs')}
 ${load('AppTests.fs')}

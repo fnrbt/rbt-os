@@ -4,12 +4,15 @@
     <TargetFramework>net10.0</TargetFramework>
     <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
     <NuGetAudit>false</NuGetAudit>
+    <DefineConstants>RBO_HOST</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="$(CompilerDir)/FSharp.Core.dll" />
     <Reference Include="$(CompilerDir)/FSharp.Compiler.Service.dll" />
     <Reference Include="$(CompilerDir)/Asm.dll" />
     <Reference Include="$(CompilerDir)/Compiler*.dll" />
+    <Compile Include="../../os/rbo.fs" />
+    <Compile Include="../../os/managed_link.fs" />
     <Compile Include="Compile.fs" />
     <Compile Include="Image.fs" />
     <Compile Include="Test.fs" />

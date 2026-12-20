@@ -62,6 +62,7 @@ os/intel_scanout.fs
 os/gpu_drv.fs
 fakegpu/regs/intel_regs.fs
 os/font.fs
+../rbt-renderer/PixelRaster.fs
 ../rbt-renderer/Virgl.fs
 os/gpu_virtio.fs
 os/intel_vbt.fs
@@ -108,7 +109,6 @@ os/gpu_capture.fs
 ../rbt-composit/src/ResizeGeometry.fs
 ../rbt-composit/src/Shell/PanelCore.fs
 os/gpu_comp.fs
-../rbt-renderer/PixelRaster.fs
 ../rbt-renderer/RectScene.fs
 ../rbt-wisp/Checkbox.fs
 user/boxes/Widget.fs
@@ -122,6 +122,8 @@ user/boxes/WasmMono.fs
 os/image_app.fs
 ../rbt-wisp/pdfviewer/PdfNavigation.fs
 ../rbt-wisp/pdfviewer/PdfPages.fs
+../rbt-compiler/stdlib/Text.fs
+os/pdf_scene.fs
 os/pdf_app.fs
 ../rbt-wisp/editor/Rope.fs
 ../rbt-wisp/editor/Editing.fs
@@ -131,6 +133,8 @@ os/editor_app.fs
 user/boxes/WasmLights.fs
 user/boxes/WasmHistory.fs
 user/boxes/WasmLamp.fs
+user/boxes/WasmProgram.fs
+user/boxes/WasmQr.fs
 os/wasm_app.fs
 os/app_host.fs
 os/gpu_main.fs
@@ -204,7 +208,7 @@ os/raw_surface.fs
 ../rbt-compiler/stdlib/BitConverter.fs
 ../browser/app/src/KeyMap.fs
 user/browser/BrowserPaint.fs
-os/browser_app.fs
+user/browser/GuestJs.fs
 os/hv_cow.fs
 os/hv_block.fs
 os/nt_services.fs
@@ -228,12 +232,14 @@ os/hv_fb.fs
 os/hv_boot.fs
 os/foreign_app.fs
 os/env_app.fs
+os/managed_link.fs
 os/managed_image.fs
+os/browser_app.fs
 os/root_env.fs
-os/home.fs
 os/hv_vmm.fs
 os/hv_manager.fs
 os/hv_compose.fs
+os/home.fs
 os/vega_native.fs
 os/navi22_native.fs
 os/user_cpu.fs

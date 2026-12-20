@@ -76,6 +76,11 @@ def exercise(witness, drag, go, key, logged, mode):
             choose("depth-limit-menu", deep, 3)
             logged(b"[HOME] depth limit")
             witness("depth-rejected", lambda im: panel(im, deep) and im.crop(field) == background)
+            # The parent has both its private editor and the inner Home.
+            # Its panel is still exposed above the inner window.
+            choose("child-limit-menu", nested, 1)
+            logged(b"[HOME] child limit 2")
+            witness("sibling-rejected", lambda im: panel(im, deep) and im.crop(field) == background)
 
         # Close only the first Home's outer decoration, with its clients live.
         drag(966, 181)

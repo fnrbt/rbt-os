@@ -2,11 +2,17 @@
 #load "../../rbt-composit/src/ScenePolicy.fs"
 #load "../../rbt-renderer/PixelRaster.fs"
 #load "../../rbt-renderer/RectScene.fs"
+#load "../os/app_canvas.fs"
+#load "../os/pdf_scene.fs"
+#load "RetainedSceneChecks.fs"
 #load "../user/browser/BrowserPaint.fs"
 #load "../user/browser/SceneChecks.fs"
 
 open System
 open System.IO
+
+let proof = RetainedSceneChecks.main ()
+if proof <> 42 then failwithf "retained scene/PDF controls: %d" proof
 
 let work = fsi.CommandLineArgs.[1]
 let load mode =
@@ -59,4 +65,4 @@ let generate () =
     emit writer "right" right
     writer.WriteLine("    let n = SceneChecks.check false left\n    if n = 42 then SceneChecks.check true right else n")
 generate ()
-printfn "PASS: host VM frames, profile tags, incremental damage, alternating buffers, invalid frames"
+printfn "PASS: retained paths, images, glyphs, PDF controls, host VM frames, profile tags, incremental damage, alternating buffers, invalid frames"

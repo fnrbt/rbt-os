@@ -1,0 +1,63 @@
+require control, caption, transition, present
+
+# The provider retains an ordered list, not a VM callback. Only changed
+# geometry, levels or text cross the boundary. One mask commits the frame.
+var slots = [], letters = "ABCDEFGHIJKLMNOP", mask = 0, shown = -1
+var dirty = false, moving = false, changed = false, visible = 0
+for c in letters.utf8() { slots.push(null) }
+fun slot(i, initial) {
+  var word = -1, base = 0, text = "", start = 0, began = 0, level = initial, goal = initial, next = initial, kind = 0
+  object {
+    place(x,y,w,h,op) {
+      base = (i << 48) | (op.kind << 45) | (op.scale << 43) | (h << 35) | (w << 26) | (y << 18) | (x << 9)
+      kind = op.kind; next = op.level
+      if text != op.text {
+        if caption(letters.slice(i,i+1) + op.text) != i { throw "caption slot" }
+        text = op.text; changed = true
+      }
+    }
+    submit(now) {
+      if goal != next {
+        goal = next; start = level; began = now
+        if kind == 4 { level = goal }
+      }
+      if level != goal {
+        var elapsed = now - began
+        if elapsed > 65535 { elapsed = 65535 }
+        level = transition((start << 17) | ((goal >> 8) << 16) | elapsed)
+        if level != goal { moving = true }
+      }
+      if kind == 1 && level == 256 { visible = visible | 65536 }
+      if word != (base | level) {
+        word = base | level
+        if control(word) != i { throw "control slot" }
+        changed = true
+      }
+    }
+  }
+}
+fun place(x, y, w, h, op, title) {
+  var i = op.slot
+  if slots[i] eq null { slots[i] = slot(i,op.level) }
+  mask = mask | (1 << i)
+  slots[i].place(x,y,w,h,op)
+}
+object {
+  render(scene) {
+    mask = 0; dirty = true
+    scene.frame(320,144,place)
+  }
+  frame(now) {
+    if !dirty && !moving { return }
+    var i = 0
+    dirty = false; moving = false; visible = mask
+    while i < slots.size() {
+      if (mask & (1 << i)) != 0 { slots[i].submit(now) }
+      i = i + 1
+    }
+    if changed || shown != visible {
+      if present(visible) != visible { throw "present" }
+      shown = visible; changed = false
+    }
+  }
+}

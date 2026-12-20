@@ -2,6 +2,7 @@
 // Never splice names, custom sections, or other module text into the F# source.
 import { closeSync, openSync, readSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { lowerProgram, MAX_PROGRAM_BYTES } from './program.mjs';
 
 const MAX_BYTES = 4096;
 const MAX_OPS = 128;
@@ -41,7 +42,8 @@ function requireProfile(ok, reason) {
 
 // The engine validates section boundaries, LEB widths, UTF-8, indices and types.
 // The second pass accepts only the profile below; it never instantiates the input.
-export function lower(bytes, { linear = false, page = false, kernel } = {}) {
+export function lower(bytes, { linear = false, page = false, program = false, kernel } = {}) {
+    requireProfile(!program || (!linear && !page && kernel !== undefined), 'program requires its own named profile');
     requireProfile(!page || (!linear && kernel !== undefined), 'page kernels require a name and no imports');
     const hasPage = linear || page;
     // Naming a canvas kernel changes neither the selected ABI nor its
@@ -50,7 +52,7 @@ export function lower(bytes, { linear = false, page = false, kernel } = {}) {
         requireProfile(typeof kernel === 'string' && /^[A-Z][A-Za-z0-9]{0,47}$/.test(kernel),
                        'expected a kernel name');
     }
-    requireProfile(bytes.length <= MAX_BYTES, 'module exceeds byte limit');
+    requireProfile(bytes.length <= (program ? MAX_PROGRAM_BYTES : MAX_BYTES), 'module exceeds byte limit');
     requireProfile(WebAssembly.validate(bytes), 'invalid WebAssembly');
     let pos = 0;
     function byte() {
@@ -80,6 +82,10 @@ export function lower(bytes, { linear = false, page = false, kernel } = {}) {
     }
 
     pos = 8; // validated magic and version
+    if (program) {
+        return lowerProgram(kernel, { byte, expect, leb, u32, section, finish,
+            peek: () => bytes[pos], position: () => pos, size: bytes.length, check: requireProfile });
+    }
     let end = section(1); // exactly one type: (i64) -> i64
     [1, 0x60, 1, 0x7e, 1, 0x7e].forEach(expect);
     finish(end);
@@ -267,12 +273,13 @@ export function lower(bytes, { linear = false, page = false, kernel } = {}) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const linear = process.argv[2] === '--linear';
     const page = process.argv[2] === '--page';
-    const index = linear || page ? 3 : 2;
+    const program = process.argv[2] === '--program';
+    const index = linear || page || program ? 3 : 2;
     const named = process.argv[index] === '--kernel';
     requireProfile(process.argv.length === index + (named ? 3 : 1),
-                   'usage: lower.mjs [--linear|--page] [--kernel NAME] INPUT.wasm');
+                   'usage: lower.mjs [--linear|--page|--program] [--kernel NAME] INPUT.wasm');
     const fd = openSync(process.argv.at(-1), 'r');
-    const buf = Buffer.alloc(MAX_BYTES + 1);
+    const buf = Buffer.alloc((program ? MAX_PROGRAM_BYTES : MAX_BYTES) + 1);
     let size = 0;
     try {
         while (size < buf.length) {
@@ -283,5 +290,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     } finally {
         closeSync(fd);
     }
-    process.stdout.write(lower(buf.subarray(0, size), { linear, page, kernel: named ? process.argv[index + 1] : undefined }));
+    process.stdout.write(lower(buf.subarray(0, size), { linear, page, program, kernel: named ? process.argv[index + 1] : undefined }));
 }

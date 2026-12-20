@@ -3,11 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $# == 1 ]] || { echo 'usage: scripts/build_root_env.sh NEW_IMAGE' >&2; exit 2; }
-work=$(mktemp -d)
+mkdir -p .cache
+work=$(mktemp -d "$PWD/.cache/root-env.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/seed"
 export RBTC=${RBTC:-$(tools/build/b path rbtc)}
-bash tools/managed-rbo/run.sh "$work/seed"
+# Provision unlinked RBTAOTM1 guests, entry stubs and runtime.
+bash tools/managed-rbo/run.sh --emit "$work/seed"
 sh user/dinah/build.sh "$work/unit"
 cp "$work/unit/"{dinah.elf,environment.dnu} "$work/seed/"
 compiler=("$RBTC")
@@ -19,4 +21,5 @@ for n in 1 2 3; do
 done
 # Provider schema 1, document 1. No session endpoint is serialized.
 printf '\001\001' >"$work/seed/grants"
+bash user/home/build.sh "$work/seed"
 python3 scripts/storage/root_disk.py "$1" "$work/seed"

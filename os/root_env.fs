@@ -36,8 +36,8 @@ let private grant data =
             Error exhausted
         else Bytes frozen
 
-let private blob volume name =
-    let mutable memory = None
+let private objectStore volume name initial =
+    let mutable memory = initial
     let read () = match volume with Some v -> RootVolume.read v name | None -> memory
     let write data =
         match volume with
@@ -58,11 +58,44 @@ let private blob volume name =
             | _ -> Error badType)
     |]
 
+let private blob volume name = objectStore volume name None
+
+// Both grants come from the launching environment. Neither service can
+// reach the composer's private catalog or discover a different document.
+let private exchangeHost (channel, (document, clipboard)) =
+    bufCapStrict ()
+    let doc = objectStore None "" document
+    let clip = objectStore None "" clipboard
+    let names = match document, clipboard with
+                | Some _, Some _ -> [| "document"; "clipboard" |]
+                | Some _, None -> [| "document" |]
+                | None, Some _ -> [| "clipboard" |]
+                | _ -> [||]
+    serve channel (environment names (fun name ->
+        if name = "document" && document.IsSome then doc
+        elif name = "clipboard" && clipboard.IsSome then clip
+        else Error denied))
+
+let exchange document clipboard =
+    spawn "exchange" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
+        (fun _ -> Some (document, clipboard)) ignore exchangeHost
+
 let private storeHost (channel, (volume, name, role, allowed)) =
     bufCapStrict ()
     let store = blob volume name
+    // A delegated document route remains checked even after resolve().
+    let checkedStore =
+        match volume with
+        | Some v when role = "document" && name = "scratch" ->
+            Capability (fun id arg ->
+                if id < 2 then invoke store id arg
+                else
+                    match RootVolume.read v "grants" with
+                    | Some token when token.Length = 2 && token.[0] = 1uy && token.[1] = 1uy -> invoke store id arg
+                    | _ -> Error denied)
+        | _ -> store
     let names = if allowed then [| role |] else [||]
-    serve channel (environment names (fun key -> if allowed && key = role then store else Error denied))
+    serve channel (environment names (fun key -> if allowed && key = role then checkedStore else Error denied))
 
 let private store root memory name role allowed =
     let volume = if memory || not allowed then None else Some (fork root)
@@ -87,13 +120,19 @@ type private Namespace =
       Prefix: string
       Document: RootVolume.Volume option
       Lights: RootVolume.Volume
-      Image: RootVolume.Volume }
+      Image: RootVolume.Volume
+      Copy: RootVolume.Volume
+      Profile: RootVolume.Volume
+      Pdf: RootVolume.Volume }
 
 let rec private serveInstallations (channel, scopes: Namespace list) =
     bufCapStrict ()
     let scope = List.head scopes
-    let names = [| "scratch"; scope.Prefix + "lights"; scope.Prefix + "image" |]
-    let volumes = [| scope.Document; Some scope.Lights; Some scope.Image |]
+    let names = [| "scratch"; scope.Prefix + "lights"; scope.Prefix + "image"; scope.Prefix + "copy"
+                   scope.Prefix + "profile"; scope.Prefix + "pdf" |]
+    let volumes = [| scope.Document; Some scope.Lights; Some scope.Image; Some scope.Copy; Some scope.Profile; Some scope.Pdf |]
+    let mutable document = scope.Document.IsSome
+    let mutable copied = (RootVolume.read scope.Catalog names.[3]).IsSome
     let writers : Worker option[] = Array.create (names.Length + 1) None
     let start i worker =
         match worker with
@@ -110,9 +149,11 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
         | Word n when n >= 0L && n < int64 names.Length ->
             let i = int n
             if busy i then Error exhausted
+            elif i = 3 && not copied then Error denied
             else
-                let role = if i = 0 then "document" else "storage"
-                let wire _ = Some (volumes.[i], names.[i], role, volumes.[i].IsSome)
+                let role = if i = 0 || i = 3 then "document" else "storage"
+                let allowed = i <> 0 || document
+                let wire _ = Some ((if allowed then volumes.[i] else None), names.[i], role, allowed)
                 spawn "object-store" 0 (heapSize 2097152L<bytes>) 131072L<bytes> wire ignore storeHost |> start i
         | _ -> Error denied
     let child _ =
@@ -123,11 +164,57 @@ let rec private serveInstallations (channel, scopes: Namespace list) =
             spawn "installations" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
                 (fun _ -> Some remaining) ignore serveInstallations |> start names.Length
     let catalog = blob (Some scope.Catalog) (scope.Prefix + "installations")
+    let modules = Array.create 2 None
+    let resolve index =
+        match modules.[index] with
+        | Some image -> Some image
+        | None ->
+            let name = if index = 0 then "home.rbo" else "studio.rbo"
+            let image = RootVolume.read scope.Catalog name |> Option.bind Rbo.load
+            modules.[index] <- image
+            image
+    let key = scope.Prefix + "desktop"
+    let mutable current =
+        match RootVolume.read scope.Catalog key with
+        | None -> 0
+        | Some data when data.Length = 1 && data.[0] <= 1uy -> int data.[0]
+        | _ -> -1
+    let load arg =
+        match arg with
+        | Text "desktop" when current >= 0 ->
+            match resolve current with Some image -> Image image | None -> Error unknown
+        | _ -> Error denied
+    let replace arg =
+        match arg with
+        | Word index when index = 0L || index = 1L ->
+            match resolve (int index) with
+            | Some image when boxCall image 255L = Some (0x484F4D01L + index) ->
+                if RootVolume.write scope.Catalog key [| byte index |] then
+                    current <- int index
+                    Word index
+                else Error closed
+            | _ -> Error unknown
+        | _ -> Error denied
+    let documents arg =
+        match arg with
+        | Word 0L -> Word ((if document then 1L else 0L) + (if copied then 2L else 0L))
+        | Word 1L when document && not copied && not (busy 3) ->
+            match RootVolume.read scope.Catalog names.[0] with
+            | Some data when RootVolume.write scope.Catalog names.[3] data -> copied <- true; Word 1L
+            | _ -> Error unknown
+        | Word 2L when document ->
+            if not (RootVolume.write scope.Catalog "grants" [| 1uy; 0uy |]) then Error closed
+            else document <- false; Word 2L
+        | _ -> Error denied
     serve channel (service "Installations/1" [|
         methodOf 2 "open" wordKind objectKind openStore
         methodOf 3 "catalog" wordKind objectKind (fun _ -> catalog)
         methodOf 4 "child" emptyKind objectKind child
+        methodOf 5 "load" textKind moduleKind load
+        methodOf 6 "replace" wordKind wordKind replace
+        methodOf 7 "documents" wordKind wordKind documents
     |])
+    for image in modules do Option.iter boxRelease image
     for writer in writers do Option.iter awaitRetirement writer
 
 let private installationHost (channel, revoke) =
@@ -135,7 +222,8 @@ let private installationHost (channel, revoke) =
     let document = if restoreDocument root revoke then Some (fork root) else None
     // Fork once, not per launch: VFS lanes belong to the mounted volume.
     let scope prefix catalog grant =
-        { Catalog = catalog; Prefix = prefix; Document = grant; Lights = fork root; Image = fork root }
+        { Catalog = catalog; Prefix = prefix; Document = grant; Lights = fork root; Image = fork root
+          Copy = fork root; Profile = fork root; Pdf = fork root }
     serveInstallations (channel, [scope "" root document; scope "inner-" (fork root) None; scope "inner-inner-" (fork root) None])
 
 let installations revoke =
@@ -157,14 +245,14 @@ let startApps clients pages memory revoke =
     spawnWithEndpointWiring "app-composer" 0 (heapSize 4194304L<bytes>) 131072L<bytes>
         (fun child -> Some (Array.map (fun port -> gpuMovePort port child) clients, pages, memory, revoke)) apps |> started
 
-let private browser (port, memory) =
+let private browser (port, memory, image) =
     let profile = store (mount ()) memory "profile" "storage" true
-    BrowserApp.startWithProfile port (Some profile)
+    BrowserApp.startWithProfile port (Some profile) image
     awaitRetirement profile
 
-let startBrowser port memory =
+let startBrowser port memory image =
     spawnWithEndpointWiring "web-composer" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
-        (fun child -> Some (gpuMovePort port child, memory)) browser |> started
+        (fun child -> Some (gpuMovePort port child, memory, image)) browser |> started
 
 let private cell volume name maximum =
     let mutable current =
@@ -283,7 +371,7 @@ let private oldClient (channel, image) =
 
 let private pair (gate, left, right) =
     let root = mount ()
-    ManagedImage.exercise (read root "managed.0")
+    ManagedImage.exercise (read root)
     let renderer = load root "blend.rbo"
     let accent = load root "accent1.rbo"
     let durable = host left (Some (fork root)) renderer accent None

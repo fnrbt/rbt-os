@@ -7,6 +7,7 @@ open AppCanvas
 type private State =
     { Memory: byte[]
       mutable Store: Store option
+      mutable Share: WasmProgram.Result option
       mutable View: int64
       mutable Cursor: int
       mutable Level: int
@@ -158,6 +159,46 @@ let private drawBoard s (canvas: Canvas) =
                     first <- x
                     color <- next
 
+// Give the encoder a read capability for a snapshot, not the undo ring,
+// the app's store, or a window. '#' is lit, '.' dark, in screen order.
+let private share s =
+    let bits = board s
+    let header = "Wasm Lights " + string (s.Level + 1) + "\nMoves: " + string (int (s.View >>> 32)) + "\n"
+    let length = header.Length + 30
+    let read i =
+        if i < 0 || i >= length then None
+        elif i < header.Length then Some (byte header.[i])
+        else
+            let cell = i - header.Length
+            if cell % 6 = 5 then Some 10uy
+            elif bits &&& (1L <<< (cell - cell / 6)) <> 0L then Some 35uy
+            else Some 46uy
+    match WasmQr.run read length with
+    | Some qr when qr.Value > 0 && qr.Value < qr.Size ->
+        let n = int qr.Memory.[qr.Value]
+        if n >= 21 && n <= 57 && n % 4 = 1 && qr.Size - qr.Value > (n * n + 7) / 8 then
+            s.Share <- Some qr
+            true
+        else false
+    | _ -> false
+
+let private drawShare (qr: WasmProgram.Result) (canvas: Canvas) =
+    let n = int qr.Memory.[qr.Value]
+    let w = canvas.Width
+    let h = if canvas.Height >= n + 40 then canvas.Height - 32 else canvas.Height
+    let scale = min w h / (n + 8) // four white modules on every edge
+    canvas.Fill 0 0 w canvas.Height 0xffffff
+    if scale > 0 then
+        let left = (w - n * scale) / 2
+        let top = (h - n * scale) / 2
+        for y = 0 to n - 1 do
+            for x = 0 to n - 1 do
+                let i = y * n + x
+                if int qr.Memory.[qr.Value + 1 + i / 8] &&& (1 <<< (i % 8)) <> 0 then
+                    canvas.Fill (left + x * scale) (top + y * scale) scale scale 0
+    else canvas.Text 0 0 0 "Enlarge for QR"
+    if h < canvas.Height then canvas.Text (max 0 ((w - 144) / 2)) (h + 8) 0x182336 "Q / Esc  Back"
+
 let private paint s (canvas: Canvas) =
     let w = canvas.Width
     let h = canvas.Height
@@ -188,7 +229,7 @@ let private paint s (canvas: Canvas) =
         canvas.Text x (y + 96) accent (if won then "All dark! Solved." else "Turn all lights off")
         canvas.Text x (y + 120) 0xA2B5D0 "Tap to flip a cross"
         canvas.Text x (y + 140) 0xA2B5D0 "Arrows + Space"
-        canvas.Text x (y + 160) 0xA2B5D0 "1-3  Pick puzzle"
+        canvas.Text x (y + 160) accent "Q  Share puzzle"
         canvas.Fill x (y + 190) 152 26 0x25344A
         canvas.Text (x + 40) (y + 195) 0xDEEAFF "R  Reset"
     elif h >= 112 then
@@ -197,13 +238,31 @@ let private paint s (canvas: Canvas) =
 
 let create () : App =
     let s =
-        { Memory = Array.zeroCreate<byte> 65536; Store = None; View = 0L; Cursor = 12; Level = 0; Down = false
+        { Memory = Array.zeroCreate<byte> 65536; Store = None; Share = None; View = 0L; Cursor = 12; Level = 0; Down = false
           Left = 0; Top = 0; Scale = 0; Side = 0; MenuTop = 0 }
     start s 0 |> ignore
     let changed redraw =
         if redraw then save s
         redraw
+    let closeShare () =
+        s.Share <- None
+        true
+    let onKey code mods =
+        match s.Share with
+        | Some _ -> (code = 16 || code = 1) && closeShare ()
+        | None -> if code = 16 then share s else changed (key s code mods)
+    let onPointer x y down =
+        let clicked = down && not s.Down
+        match s.Share with
+        | Some _ ->
+            s.Down <- down
+            clicked && closeShare ()
+        | None when clicked && s.Side > 0 && x >= s.Side && x < s.Side + 152 &&
+                    y >= s.MenuTop + 156 && y < s.MenuTop + 180 ->
+            s.Down <- true
+            share s
+        | None -> changed (pointer s x y down)
     { Attach = attach s
-      Paint = paint s
-      Key = fun code mods -> changed (key s code mods)
-      Pointer = fun x y down -> changed (pointer s x y down) }
+      Paint = fun canvas -> match s.Share with Some qr -> drawShare qr canvas | None -> paint s canvas
+      Key = onKey
+      Pointer = onPointer }

@@ -9,15 +9,18 @@ mkdir -p .cache
 work=$(mktemp -d "$PWD/.cache/managed-rbo.XXXXXXXX")
 trap 'rm -rf -- "${work:?}"' EXIT
 ulimit -c 0
-if [[ $# == 1 ]]; then output=$(realpath -e "$1"); fi
+output=$work
+if [[ $# == 2 && $1 == --emit ]]; then
+    output=$(realpath -e "$2")
+elif [[ $# != 0 ]]; then
+    echo "usage: $0 [--emit SEED_DIR]" >&2
+    exit 2
+fi
 cd tools/managed-rbo
 dotnet build ManagedRbo.fsproj --artifacts-path "$work" -o "$work/host" -p:CompilerDir="$compiler" --nologo -v:q
 host=$work/host/ManagedRbo.dll
 for id in 0 1 2 3; do
-    dotnet "$host" emit "$work" "$stdlib" "$id"
+    dotnet "$host" emit "$output" "$stdlib" "$id"
 done
-if [[ $# == 1 ]]; then
-    dotnet "$host" export "$work" "$output"
-else
-    dotnet "$host" run "$work"
-fi
+dotnet "$host" runtime "$output"
+if [[ $# == 0 ]]; then dotnet "$host" run "$output"; fi

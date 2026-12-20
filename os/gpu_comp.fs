@@ -2,6 +2,7 @@
 module GpuComp
 
 module Panel = Composit.Shell.PanelCore
+module Scene = Composit.ScenePolicy
 
 // ============================================================================
 // Compositor (track J). A present shares one explicit buffer reference with
@@ -178,7 +179,8 @@ type private GpuInputSource =
       mutable EatKey: int }
 
 type DesktopShell =
-    { Panel: Composit.Shell.PanelCore.State
+    { mutable Panel: Composit.Shell.PanelCore.State
+      Current: unit -> Composit.Shell.PanelCore.State
       Launch: int -> GpuServerPort option
       mutable Pending: int }
 
@@ -210,7 +212,7 @@ type private GpuSurfaceState = {
     mutable PointerOn: bool
     mutable PointerHidden: bool
     mutable NextSerial: int
-    mutable Stack: uint32
+    Stack: Scene.Stack<int>
     mutable Composes: int
     mutable OutputTick: int64
     mutable Released: int
@@ -250,7 +252,7 @@ let private gpuSurfaceState surfaces clients console renderer applicationDesktop
       PointerOn = false
       PointerHidden = false
       NextSerial = 0
-      Stack = 0u
+      Stack = Scene.createStack gpuSurfMax
       Composes = 0
       OutputTick = 0L
       Released = 0
@@ -277,6 +279,7 @@ let private gpuOutServiceMaybe (state: GpuSurfaceState) audio =
     else
         state.OutputTick <- now
         if gpuBackend = 2 && mdCoreUp = 1 then mdHpdService audio
+        elif gpuBackend = 6 then intelScanoutService ()
         true
 
 // Surface fields are 64-bit slots; int fields go through gpuSurfGet/Set,
@@ -286,25 +289,6 @@ let private gpuSurfGet (state: GpuSurfaceState) (sid: int) (f: int) = int (kRd64
 let private gpuSurfSet (state: GpuSurfaceState) (sid: int) (f: int) (v: int) = kWr64 state.Surfaces (gpuSurfOff sid f) (int64 v)
 let private gpuSurfGetK (state: GpuSurfaceState) (sid: int) (f: int) : KPtr = kRdPtr state.Surfaces (gpuSurfOff sid f)
 let private gpuSurfSetK (state: GpuSurfaceState) (sid: int) (f: int) (k: KPtr) = kWrPtr state.Surfaces (gpuSurfOff sid f) k
-
-let private gpuUnstack (state: GpuSurfaceState) sid =
-    let entry = uint32 (sid + 1)
-    let mutable above = state.Stack
-    let mutable rank = 0
-    while above <> 0u && (above &&& 15u) <> entry do
-        above <- above >>> 4
-        rank <- rank + 4
-    if above <> 0u then
-        let below = (1u <<< rank) - 1u
-        state.Stack <- (state.Stack &&& below) ||| ((above >>> 4) <<< rank)
-
-let private gpuStackTop (state: GpuSurfaceState) sid =
-    let mutable end_ = state.Stack
-    let mutable rank = 0
-    while end_ <> 0u do
-        end_ <- end_ >>> 4
-        rank <- rank + 4
-    state.Stack <- state.Stack ||| (uint32 (sid + 1) <<< rank)
 
 let private gpuDecorated (state: GpuSurfaceState) s =
     gpuSurfGet state s gpuSurfFull <> 1 && (gpuSurfGet state s gpuSurfFlags &&& COMP_F_DECORATED) <> 0
@@ -463,10 +447,8 @@ let private gpuSurfBlitBox (state: GpuSurfaceState) s bx0 by0 bx1 by1 =
                 ()
 
 let private gpuSurfOverlayBox (state: GpuSurfaceState) cx0 cy0 cx1 cy1 =
-    let mutable stack = state.Stack
-    while stack <> 0u && not state.RenderFailed do
-        gpuSurfBlitBox state (int (stack &&& 15u) - 1) cx0 cy0 cx1 cy1
-        stack <- stack >>> 4
+    for i = state.Stack.Count - 1 downto 0 do
+        if not state.RenderFailed then gpuSurfBlitBox state state.Stack.Items.[i] cx0 cy0 cx1 cy1
     match state.Shell with
     | Some shell when cy0 < Panel.fullHeight || (cx0 < Panel.menuWidth && Panel.isOpen shell.Panel) ->
         let owner = if state.FocusSid < 0 then 0 else gpuSurfGet state state.FocusSid 7
@@ -558,7 +540,7 @@ let private gpuSurfCreate (state: GpuSurfaceState) (owner: int) (x: int) (y: int
         gpuSurfSet state sid 5 h
         gpuSurfSet state sid 6 (w * 4)
         gpuSurfSet state sid 7 owner
-        gpuStackTop state sid
+        Scene.raiseWindow id state.Stack sid
         sid
     else -1
 
@@ -654,7 +636,7 @@ let private gpuSurfMove (state: GpuSurfaceState) (owner: int) (sid: int) (nx: in
 let private gpuSurfDrop (state: GpuSurfaceState) (sid: int) =
     gpuSurfCancelPending state sid
     let old = gpuSurfGet state sid 1
-    gpuUnstack state sid
+    Scene.removeWindow id state.Stack sid
     gpuSurfSet state sid 0 0
     gpuSurfSet state sid 1 0
     gpuSurfComposeSlot state sid
@@ -700,14 +682,25 @@ let private gpuRenderBatch buf payload length =
     let mutable offset = 12
     let mutable count = 0
     let mutable hasGeometry = false
-    let mutable valid = clear >>> 24 = 0
+    let mutable valid = clear >>> 24 = 0 && length % 4 = 0
+    let mutable pixels = 0
     // Records are word-aligned. Validate the whole stream before reading
     // any coordinates or allocating the device owner's command array.
     while valid && offset < length do
         let tag = kRd32 payload (offset * 1<bytes>)
-        if tag >>> 24 = 0 || tag >>> 24 = 1 then hasGeometry <- true
+        let kind = tag >>> 24
+        if kind = 0 || kind = 1 then hasGeometry <- true
+        elif kind = 3 then
+            let w = tag &&& 255
+            let h = (tag >>> 8) &&& 65535
+            pixels <- pixels + w * h
+            valid <- w > 0 && w <= 160 && h > 0 && h <= 120 && pixels <= 19200
+            hasGeometry <- true
+        elif kind = 4 then
+            valid <- length - offset >= 16 && (kRd32 payload ((offset + 12) * 1<bytes>) &&& ~~~127) = 0
+            hasGeometry <- true
         elif tag <> 0x02000000 then valid <- false
-        offset <- offset + (if tag >>> 24 = 1 then 16 else 12)
+        offset <- offset + (if kind = 1 || kind = 4 then 16 else 12)
         count <- count + 1
     if not valid || not hasGeometry || offset <> length then false
     else
@@ -726,6 +719,10 @@ let private gpuRenderBatch buf payload length =
                 offset <- offset + 4
                 Rbt.Renderer.Virgl.Triangle (x a, y a, x b, y b, x c, y c, rgb)
             elif tag >>> 24 = 2 then Rbt.Renderer.Virgl.SetClip (x a, y a, x b, y b)
+            elif tag >>> 24 = 3 then Rbt.Renderer.Virgl.Image (x a, y a, x b, y b, rgb &&& 255, rgb >>> 8)
+            elif tag >>> 24 = 4 then
+                offset <- offset + 4
+                Rbt.Renderer.Virgl.Glyph (x a, y a, x b, y b, kRd32 p 12<bytes>, rgb)
             else Rbt.Renderer.Virgl.FillRect (x a, y a, x b, y b, rgb))
         vgpuRenderSolids buf clear commands
 
@@ -821,8 +818,7 @@ let private gpuWindowFocus (state: GpuSurfaceState) sid =
                     inputSendKey state.ConsoleOutput 0 usage 0
             state.ConsoleMods <- 0
         if sid >= 0 then
-            gpuUnstack state sid
-            gpuStackTop state sid
+            Scene.raiseWindow id state.Stack sid
             gpuSurfSet state sid gpuSurfFocusPending (gpuSurfGet state sid gpuSurfFocusPending ||| 2)
             gpuEventControl state sid
             gpuSurfComposeSlot state sid
@@ -833,10 +829,10 @@ let private shellCaptures (state: GpuSurfaceState) y =
     | None -> false
 
 let private gpuWindowHit (state: GpuSurfaceState) px py =
-    let mutable stack = state.Stack
+    let mutable rank = 0
     let mutable hit = -1
-    while stack <> 0u do
-        let s = int (stack &&& 15u) - 1
+    while hit < 0 && rank < state.Stack.Count do
+        let s = state.Stack.Items.[rank]
         let x = gpuSurfGet state s 2
         let y = gpuSurfGet state s 3
         let decorated = gpuDecorated state s
@@ -844,7 +840,7 @@ let private gpuWindowHit (state: GpuSurfaceState) px py =
         let title = if decorated then gpuTitleH else 0
         if Composit.ScenePolicy.contains (x - frame) (y - title)
                (gpuSurfGet state s 4 + 2 * frame) (gpuSurfGet state s 5 + title + frame) px py then hit <- s
-        stack <- stack >>> 4
+        rank <- rank + 1
     if hit >= 0 && not (shellCaptures state py) && gpuSurfGet state hit gpuSurfWindow = 1 then hit else -1
 
 let private gpuWindowContent (state: GpuSurfaceState) sid =
@@ -1006,14 +1002,12 @@ let private gpuWindowCreate (state: GpuSurfaceState) owner flags hintX hintY w h
 
 let private gpuWindowDrop (state: GpuSurfaceState) sid =
     if state.FocusSid = sid then
-        let mutable next = -1
-        if state.ApplicationDesktop then
-            let mutable stack = state.Stack
-            while stack <> 0u do
-                let s = int (stack &&& 15u) - 1
-                if s <> sid && gpuSurfGet state s gpuSurfWindow = 1 &&
-                   (gpuSurfGet state s gpuSurfFlags &&& COMP_F_NO_FOCUS) = 0 then next <- s
-                stack <- stack >>> 4
+        let next =
+            if state.ApplicationDesktop then
+                Scene.replacementFocus id state.Stack sid (fun s ->
+                    gpuSurfGet state s gpuSurfWindow = 1 && (gpuSurfGet state s gpuSurfFlags &&& COMP_F_NO_FOCUS) = 0)
+                |> Option.defaultValue -1
+            else -1
         gpuWindowFocus state next
     if state.GrabSid = sid then
         state.GrabSid <- -1
@@ -1390,13 +1384,17 @@ let private gpuTypedHandle (state: GpuSurfaceState) (port: GpuServerPort) donor 
             let flags = q.Flags
             let w = q.W
             let h = q.H
-            let x = q.X + port.X
+            // A launcher supplies an absolute origin. Legacy boot lanes
+            // offset the position requested by the client instead.
+            let x, y =
+                if state.Shell.IsSome then port.X, port.Y
+                else q.X + port.X, q.Y + port.Y
             let x =
-                if state.ApplicationDesktop && state.DesktopWideFirst && port.X > 0 &&
+                if state.Shell.IsNone && state.ApplicationDesktop && state.DesktopWideFirst && port.X > 0 &&
                    gpuDesktopCompact flags w h then x + gpuDesktopWideOffset
                 else x
-            let sid = gpuWindowCreate state owner flags x (q.Y + port.Y) w h
-            if sid >= 0 && state.ApplicationDesktop && port.X = 0 && (flags &&& COMP_F_DECORATED) <> 0 then
+            let sid = gpuWindowCreate state owner flags x y w h
+            if sid >= 0 && state.Shell.IsNone && state.ApplicationDesktop && port.X = 0 && (flags &&& COMP_F_DECORATED) <> 0 then
                 state.DesktopWideFirst <- w >= gpuDesktopWideStartW
                 if state.DesktopWideFirst then
                     gpuPlaceDesktopSibling state
@@ -1824,7 +1822,10 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
                 let mutable slot = 0
                 while slot < clientCount && not clients.[slot].Retired do slot <- slot + 1
                 if slot < clientCount then
-                    match desktop.Launch index with
+                    let launched = desktop.Launch index
+                    desktop.Panel <- desktop.Current ()
+                    state.Redraw <- true
+                    match launched with
                     | Some port ->
                         clients.[slot] <- { Port = port; Sender = 0; Retired = false }
                         events.[slot] <- gpuRecv input slot (endpointRecvEvent port.Request)
@@ -1961,7 +1962,7 @@ let gpuDrawSolids client buf clear (commands: Rbt.Renderer.Virgl.Solid[]) =
     let mutable size = 12
     if n > 0 && n <= 4 then
         for command in commands do
-            size <- size + (match command with Rbt.Renderer.Virgl.Triangle _ -> 16 | _ -> 12)
+            size <- size + (match command with Rbt.Renderer.Virgl.Triangle _ | Rbt.Renderer.Virgl.Glyph _ -> 16 | _ -> 12)
     let msg = if size = 12 || size > 64 then 0 else msgAlloc size
     if msg <= 0 then false
     else
@@ -1989,6 +1990,13 @@ let gpuDrawSolids client buf clear (commands: Rbt.Renderer.Virgl.Solid[]) =
                 offset <- offset + 4
             | Rbt.Renderer.Virgl.SetClip (x0,y0,x1,y1) ->
                 write 0x02000000 0 (xy x0 y0) (xy x1 y1)
+            | Rbt.Renderer.Virgl.Image (x0,y0,x1,y1,w,h) ->
+                if w < 1 || w > 160 || h < 1 || h > 120 then valid <- false
+                write 0x03000000 ((h <<< 8) ||| w) (xy x0 y0) (xy x1 y1)
+            | Rbt.Renderer.Virgl.Glyph (x0,y0,x1,y1,ascii,rgb) ->
+                write 0x04000000 rgb (xy x0 y0) (xy x1 y1)
+                msgWriteI32 msg offset ascii
+                offset <- offset + 4
         if valid then gpuCallWithin 4000L<ms> client msg buf = 1
         else
             msgRelease msg

@@ -73,22 +73,34 @@ let private decode scene (data: byte[]) size =
 // Each scene follows its pixels through the two-buffer rotation. A display
 // list matching the visible frame needs no grant; a list matching only the
 // older back buffer needs a present but no pixel writes.
-let update display data size persist present =
+let private commit display persist present =
     let next = display.Staging
-    if not (decode next data size) then false
+    let visible = display.Buffers.[display.Visible]
+    let damage = RectScene.damage width height visible next
+    let struct (_, _, w, _) = damage
+    if w = 0 then persist ()
     else
-        let visible = display.Buffers.[display.Visible]
-        let damage = RectScene.damage width height visible next
-        let struct (_, _, w, _) = damage
-        if w = 0 then persist ()
-        else
-            let mutable target = -1
-            let accepted = present damage (fun slot fill ->
-                target <- slot
-                RectScene.repaint width height 0xFFFFFFFFu display.Buffers.[slot] next fill
-                persist ())
-            if accepted then
-                display.Staging <- display.Buffers.[target]
-                display.Buffers.[target] <- next
-                display.Visible <- target
-            accepted
+        let mutable target = -1
+        let accepted = present damage (fun slot fill ->
+            target <- slot
+            RectScene.repaint width height 0xFFFFFFFFu display.Buffers.[slot] next fill
+            persist ())
+        if accepted then
+            display.Staging <- display.Buffers.[target]
+            display.Buffers.[target] <- next
+            display.Visible <- target
+        accepted
+
+let update display data size persist present =
+    decode display.Staging data size && commit display persist present
+
+// Guest DOM painting goes directly into the same staged scene as VmWire.
+let draw display render persist present =
+    RectScene.clear display.Staging
+    let mutable count = 0
+    render (fun x y w h rgba ->
+        if count < maxOps then
+            let struct (x, y, w, h) = Composit.ScenePolicy.clip 0 0 width height x y w h
+            RectScene.add display.Staging x y w h (premultiply rgba)
+        count <- count + 1)
+    count <= maxOps && commit display persist present

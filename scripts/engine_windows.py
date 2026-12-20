@@ -236,10 +236,11 @@ class Windows(Drive):
         self.editor_ink(1, 'notepad-peer-local-paste', lambda im: same_ink(im, expected), 1)
         self.remove_last_line()
 
-    def edit_paper(self, image):
+    def edit_paper(self, image, i=0):
         # Notepad uses CW_USEDEFAULT (3/4 of the work area in USER).
-        # Sample beyond the short test lines, well within both left EDITs.
-        x = self.origin(0)[0] + 355
+        # Sample beyond the short test lines, well within both EDITs.
+        x = self.origin(i)[0] + 355
+        end = image.width if i else self.right
         column = image.crop((x, 0, x + 1, image.height)).convert('L').tobytes()
         mark = max(re.finditer(rb'\xff{160,}', column), key=lambda m: m.end() - m.start(), default=None)
         if mark is None:
@@ -249,7 +250,7 @@ class Windows(Drive):
         def spans():
             for k in (1, 2, 3):
                 y = top + (bottom - top) * k // 4
-                row = image.crop((0, y, self.right, y + 1)).convert('L').tobytes()
+                row = image.crop((0, y, end, y + 1)).convert('L').tobytes()
                 for m in re.finditer(rb'\xff{160,}', row):
                     if m.start() <= x < m.end():
                         yield m.start(), top, m.end(), bottom
@@ -601,6 +602,12 @@ class Windows(Drive):
         if os.getenv('NT_HOTKEYS') == '1':
             from engine_nt_hotkeys import check_hotkeys
             check_hotkeys(self, messages, texts)
+        files = None
+        if os.getenv('NT_DOCUMENTS') == '1' or os.getenv('NT_PUZZLES') == '1':
+            from engine_documents import Documents
+            files = Documents(self)
+            for i in (0, 1):
+                files.exercise(i, texts[i].point(INK), restored=False)
         winapps = os.getenv('WINAPPS') == '1'
         if winapps:
             from engine_nt_apps import Calculator, winmine
@@ -652,6 +659,8 @@ class Windows(Drive):
             self.empty_clipboard(i, original, f'clipboard-reset-{i}')
             # Positive control in the new instance; also seed the next survivor.
             self.clipboard_line(i, original, f'clipboard-reseeded-{i}', seed=True)
+            if files:
+                files.exercise(i, original, restored=True)
             if winmine_hives:
                 self.winmine_settings(i, original, restored=True)
             if winapps:

@@ -1,4 +1,4 @@
-require machine
+require machine, load
 
 fun check(ok, reason) { if !ok { throw reason } }
 fun status() = machine.readByte(64)
@@ -22,10 +22,14 @@ fun method(ticket, name, types) {
     ordinal = ordinal + 1
   }
 }
-var resolve = method(0, "resolve", 2 | (4 << 8)), n = 0
-for c in "wisp".utf8() { machine.writeByte(n, c); n = n + 1 }
-var widget = machine(0, resolve | 65536, n)
-check(status() == 0, "resolve wisp")
+fun send(ticket, op, text) {
+  var n = 0
+  for c in text.utf8() { machine.writeByte(n, c); n = n + 1 }
+  var result = machine(ticket, op | 65536, n)
+  check(status() == 0, text)
+  result
+}
+var widget = send(0, method(0, "resolve", 2 | (4 << 8)), "wisp")
 fun bind(name) {
   var op = method(widget, name, 1 | (1 << 8))
   arg -> do {
@@ -34,36 +38,17 @@ fun bind(name) {
     value
   }
 }
-var measure = bind("measure"), transition = bind("transition")
-var paint = bind("paint"), poll = bind("poll")
-
-# Center a 2x control on (32,68). Only the surface provider has a writable
-# buffer; layout and hit testing use the same measured square in this VM.
-var scale = 2, side = measure(scale)
-var left = 32 - (side >> 1), top = 68 - (side >> 1)
-var placement = (scale << 26) | (top << 18) | (left << 9)
-fun draw(level) { check(paint(placement | level) == level, "paint checkbox") }
-var hover = false, target = 0, start = 0, began = 0, shown = 0
-draw(shown)
+var metrics = bind("metrics"), transition = bind("transition"), poll = bind("poll")
+var control = bind("control"), present = bind("present"), caption = method(widget,"caption",2 | (1 << 8))
+var reactive = load()({}), ui = load()({reactive}), timer = load()
+var surface = load()({control, present, transition, caption: text -> send(widget,caption,text)})
+var app = timer({reactive, ui, metrics, render: scene -> surface.render(scene)})
+surface.frame(0)
 while true {
   var packet = poll(0), event = packet & 0xfffffff, now = packet >> 28
   if packet == -1 || event == 0x06000000 || event == 0x01010001 { break }
-  if (event >> 24) == 2 {
-    var x = (event & 4095) - left, y = ((event >> 12) & 4095) - top
-    hover = x >= 0 && y >= 0 && x < side && y < side
-  }
-  if event == 0x05000000 { hover = false }
-  if event == 0x01010039 || (event == 0x03010110 && hover) {
-    target = 1 - target
-    start = shown
-    began = now
-  }
-  if shown != target * 256 {
-    var elapsed = now - began
-    if elapsed > 65535 { elapsed = 65535 }
-    var level = transition((start << 17) | (target << 16) | elapsed)
-    if level != shown { draw(level); shown = level }
-  }
+  app.input(event, now)
+  surface.frame(now)
 }
 check(machine(widget, 1, 0) == 0 && status() == 0, "release wisp")
 0

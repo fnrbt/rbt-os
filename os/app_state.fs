@@ -55,14 +55,17 @@ let private decode index grant consume =
             bufRelease h
             ok
 
-let private load index target id consume =
+// A missing object may be created. An unknown codec or failed read must
+// not let the first autosave overwrite the user's previous document.
+let private load index target id permitWrite consume =
     match invoke target id (Word 0L) with
     | Bytes grant ->
         let ok = decode index grant consume
         bufFrozenRelease grant
+        if ok then permitWrite ()
         report index (if ok then "[APPS] restored " else "[APPS] invalid state ")
         ok
-    | Error code when code = unknown -> false
+    | Error code when code = unknown -> permitWrite (); false
     | other -> close other; report index "[APPS] FAIL read "; false
 
 let private encode index target id size produce =
@@ -104,6 +107,10 @@ let attach (app: App) index root =
     | _ ->
         match lookup target "read", lookup target "write" with
         | Some r, Some w when r.Input = wordKind && r.Output = bytesKind && w.Input = bytesKind && w.Output = wordKind ->
-            app.Attach { Load = load index target r.Id; Save = save index target w.Id }
+            let mutable writable = false
+            let read consume =
+                writable <- false
+                load index target r.Id (fun () -> writable <- true) consume
+            app.Attach { Load = read; Save = fun size produce -> writable && save index target w.Id size produce }
             target
         | _ -> close target; report index "[APPS] FAIL storage "; Empty

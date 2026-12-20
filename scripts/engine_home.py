@@ -54,6 +54,15 @@ def exercise_home(ui, texts):
         ui.move((x + 540, y + 60))
         logged(start, f'[HOME] launch {title}\n'.encode(), f'[APPS] ready {index} 480 320\n'.encode())
 
+    ui.click((x + 32, y + 18))
+    ui.witness('outer-menu', lambda im: im.getpixel((x + 240, y + 52)) == (255, 255, 255))
+    start = len(ui.log)
+    ui.click((x + 96, y + 174))
+    logged(start, b'[HOME] ready 720 512\n')
+    ui.witness('inner-home', lambda im: im.getpixel((x + 496, y + 226)) == (38, 75, 135))
+    ui.click((x + 966, y + 181))
+    logged(start, b'[HOME] subtree retired\n')
+
     launch('F# editor', 90, 2)
     caret = (122, 172, 250)
     # Exclude both caret positions: insertion must shift actual text.

@@ -163,7 +163,8 @@ let private home = fwcfgFind "opt/fsc/home" <> 0
 let private directEditor = fwcfgFind "opt/fsc/direct-editor" <> 0
 let private appDesktop = nativeApps || widget || web || home || directEditor
 let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe) stormLevel
+let private homeGuest = home && (fwcfgFind "opt/fsc/home-nt" <> 0 || fwcfgFind "opt/fsc/home-dinah" <> 0)
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -172,6 +173,7 @@ let private mixedDesktop =
         kernelPanic "unsupported desktop composition"
         false
     | _ -> false
+let private homeLinux = home && not mixedDesktop && fwcfgFind "opt/fsc/home-linux" <> 0
 if engineScreen && (winProbe || not pagerProbe || fwcfgFind "opt/fsc/engine" = 0) then
     kernelPanic "engine display requires exclusive engine wiring"
 let private ntDisksRequested =
@@ -291,7 +293,8 @@ let private wireFirmware bluetoothCount withGraphics =
                | Some (struct (_, service)) -> yield service, [| "i915/adlp_guc_70.bin"; "i915/tgl_huc.bin" |]
                | None -> ()
                yield iwlService, [| "iwlwifi-so-a0-gf-a0-89.ucode"; "iwlwifi-so-a0-gf-a0.pnvm"
-                                    "iwlwifi-ty-a0-gf-a0-89.ucode"; "iwlwifi-ty-a0-gf-a0.pnvm" |]
+                                    "iwlwifi-ty-a0-gf-a0-89.ucode"; "iwlwifi-ty-a0-gf-a0.pnvm"
+                                    "iwlwifi-cc-a0-77.ucode"; "iwlwifi-8000C-36.ucode"; "iwlwifi-8265-36.ucode" |]
                yield mtService, [| "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin"; "mediatek/WIFI_RAM_CODE_MT7922_1.bin" |]
                match test with
                | Some (_, _, first, second) ->
@@ -326,7 +329,7 @@ let desktopInput =
     match hvInput with
     | Some boot -> boot.GpuMode > 0
     | None -> appDesktop || localDesktop || fwcfgFind "opt/fsc/render-probe" <> 0
-let guestDisplay0 = match hvInput with Some boot -> boot.GpuMode > 0 || boot.FbMode > 0 | None -> localDesktop
+let guestDisplay0 = not homeLinux && (match hvInput with Some boot -> boot.GpuMode > 0 || boot.FbMode > 0 | None -> localDesktop)
 let guestDisplay1 = localDesktop || (match hvInput with Some boot -> boot.Managed <> 0 && boot.GpuMode > 0 | None -> false)
 let private ps2Input = inputLink true
 let private consoleInput = inputLink desktopInput
@@ -986,6 +989,9 @@ let hvAcpiReady = bootAcpi.HvReady
 let network =
 #if !NETWORK_PROBE
     match hvInput with
+    | _ when homeLinux ->
+        if fwcfgFind "opt/fsc/home-network" <> 0 then netBoot 2 false (hvBootNetForward 2)
+        else netBoot 0 false None
     | Some boot when boot.Managed <> 0 -> netBoot 2 true (hvBootNetForward 2)
     | Some boot when boot.Mode = 2 || hvHasTestPayload boot.Media ->
         netBoot boot.Repeats false (hvBootNetForward boot.Repeats)
@@ -1135,7 +1141,8 @@ if home || directEditor then
     if (home && directEditor) || nativeApps || (rootEnv && (widget || web)) then kernelPanic "choose one initial app"
     let struct (client, _) = initialLane
     let installs = if rootEnv then Some (RootEnv.installations (fwcfgFind "opt/fsc/revoke-document" <> 0)) else None
-    Home.start client directEditor installs
+    let linux = if homeLinux then HvCompose.linux hvInput hvDiskLabels storageBoot.HvReceive network.guests else None
+    Home.start client directEditor installs userBoot.Gate linux
 elif rootEnv then
     if storageBoot.Started = 0 then kernelPanic "root storage unavailable"
     if (if rootPair then 1 else 0) + (if web then 1 else 0) + (if nativeApps then 1 else 0) <> 1 then
@@ -1147,7 +1154,7 @@ elif rootEnv then
         RootEnv.startPair userBoot.Gate left right
     elif web then
         let struct (client, _) = webLane
-        RootEnv.startBrowser client memory
+        RootEnv.startBrowser client memory (BrowserApp.readGuest ())
     else
         let struct (clients, _) = rootApps
         RootEnv.startApps clients (AppHost.readPages appFile) memory (fwcfgFind "opt/fsc/revoke-document" <> 0)
@@ -1200,7 +1207,8 @@ if fwcfgFind "opt/fsc/box" <> 0 then BoxProbe.boot ()
 // --- Hypervisor: a VMM proc per guest, only with fw_cfg opt/fsc/hv (track H) ---
 hvNetTestBoot network.hvTest0 network.hvTest1
 let private hvLaunched =
-    if needHvScan && storageBoot.Started = 0 then
+    if homeLinux then true
+    elif needHvScan && storageBoot.Started = 0 then
         hvDiskReleaseLabels hvDiskLabels
         match hvInput with
         | Some boot -> hvReleaseBootMedia boot.Media

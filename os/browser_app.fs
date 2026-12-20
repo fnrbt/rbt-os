@@ -43,8 +43,7 @@ let private saveProfile profile side =
                     true
                 | _ -> false
 
-// Dedicated test transport, not the console. The producer is the browser's
-// host-side engine VM; the guest never receives JS, native code or HTML.
+// Legacy test transport: host-side engine VM over COM2.
 let private read port (buffer: byte[]) count =
     let limit = deadlineInMs 15000L<ms>
     let mutable i = 0
@@ -59,7 +58,7 @@ let private read port (buffer: byte[]) count =
 
 // '?' retains the original protocol. Profiled greetings use 0x80 | side;
 // the VM reports the JS tile state in the high byte of each frame length.
-let private frame port surface scene buffer profile request =
+let private frame port scene buffer profile present request =
     ioWr8 port uartThr request
     if not (read port buffer 4) then false
     else
@@ -72,29 +71,26 @@ let private frame port surface scene buffer profile request =
         if not valid || size < 4 || size > buffer.Length || not (read port buffer size) then false
         else
             let persist () = match profile with None -> true | Some p -> saveProfile p (tag - 128)
-            BrowserPaint.update scene buffer size persist (fun damage paint ->
-                RawSurface.presentDamageWith surface damage (fun slot handle _ ->
-                    let fb = bufAddrPtr handle
-                    if kIsNull fb then false
-                    else
-                        paint slot (fun x y w h color ->
-                            for row = y to y + h - 1 do
-                                let dst = kAdd fb ((row * BrowserPaint.width + x) * 4<bytes>)
-                                if color >>> 24 = 255u then gpuFillSpanK dst w (int color)
-                                else
-                                    for col = 0 to w - 1 do
-                                        let off = col * 4<bytes>
-                                        let bg = uint32 (kRd32 dst off)
-                                        let rgb = Rbt.Renderer.PixelRaster.blend color bg
-                                        kWr32 dst off (int rgb &&& 0xFFFFFF))))
+            BrowserPaint.update scene buffer size persist present
 
-let private display surface profile =
-    let serial = ioPortOf 0x2F8
-    uartInitOn serial
-    let buffer = Array.zeroCreate<byte> 4096
-    let greeting = match profile with None -> 63 | Some p -> 128 + p.Side
-    let scene = BrowserPaint.create ()
-    let mutable ok = frame serial surface scene buffer profile greeting
+let private present surface damage paint =
+    RawSurface.presentDamageWith surface damage (fun slot handle _ ->
+        let fb = bufAddrPtr handle
+        if kIsNull fb then false
+        else
+            paint slot (fun x y w h color ->
+                for row = y to y + h - 1 do
+                    let dst = kAdd fb ((row * BrowserPaint.width + x) * 4<bytes>)
+                    if color >>> 24 = 255u then gpuFillSpanK dst w (int color)
+                    else
+                        for col = 0 to w - 1 do
+                            let off = col * 4<bytes>
+                            let bg = uint32 (kRd32 dst off)
+                            let rgb = Rbt.Renderer.PixelRaster.blend color bg
+                            kWr32 dst off (int rgb &&& 0xFFFFFF)))
+
+let private inputLoop surface initial send =
+    let mutable ok = initial
     if ok then putS "[WEB] ready\n"
     let mutable running = true
     while running && ok do
@@ -102,29 +98,52 @@ let private display surface profile =
         match input.Scalar with
         | -1 | 0x06000000 | 0x01010001 -> running <- false
         | key when key >>> 16 = 0x101 && input.Mods &&& 0xDD = 0 ->
-            // Browser shell keycodes are evdev + 8. COM2 currently carries
+            // Browser shell keycodes are evdev + 8. Both engines receive
             // printable ASCII key pairs, not arbitrary text or shortcuts.
-            match App.KeyMap.translate ((key &&& 65535) + 8) (input.Mods &&& 0x22 <> 0) with
+            let shift = input.Mods &&& 0x22 <> 0
+            match App.KeyMap.translate ((key &&& 65535) + 8) shift with
             | Some text when text.Length = 1 ->
                 let c = strByteAt text 0
-                if c >= 32 && c < 127 then ok <- frame serial surface scene buffer profile c
+                if c >= 32 && c < 127 then ok <- send c shift
             | _ -> ()
         | _ -> ()
     ok
 
-let private run (port, provider) =
-    let env = Option.map CapRpc.remote provider
+let private display surface profile (image: byte[]) =
+    let scene = BrowserPaint.create ()
+    if image.Length = 0 then
+        let serial = ioPortOf 0x2F8
+        uartInitOn serial
+        let buffer = Array.zeroCreate<byte> 4096
+        let greeting = match profile with None -> 63 | Some p -> 128 + p.Side
+        let send request = frame serial scene buffer profile (present surface) request
+        inputLoop surface (send greeting) (fun c _ -> send c)
+    else
+        let initial = match profile with None -> 0 | Some p -> p.Side
+        match GuestJs.load image initial with
+        | None ->
+            putS "[WEB] guest JS load rejected, image bytes="; putd image.Length; nl ()
+            false
+        | Some page ->
+            let persist () = match profile with None -> true | Some p -> saveProfile p (GuestJs.side page)
+            let paint () = BrowserPaint.draw scene (GuestJs.draw page) persist (present surface)
+            let ok = paint ()
+            putS (if ok then "[WEB] guest JS ready\n" else "[WEB] guest JS initial present failed\n")
+            inputLoop surface ok (fun c shift -> GuestJs.input page c shift && paint ())
+
+let private run (port, env, image) =
+    bufCapStrict ()
     match RawSurface.openClient port BrowserPaint.width BrowserPaint.height with
     | None -> putS "[WEB] FAIL window\n"
     | Some surface ->
         let ok =
             match env with
-            | None -> display surface None
+            | None -> display surface None image
             | Some root ->
                 let store = CapRpc.byName root "resolve" (CapRpc.Text "storage")
                 let result =
                     match loadProfile store with
-                    | Some profile -> display surface (Some profile)
+                    | Some profile -> display surface (Some profile) image
                     | None -> false
                 CapRpc.release store |> ignore
                 result
@@ -132,16 +151,43 @@ let private run (port, provider) =
         putS (if ok then "[WEB] closed\n" else "[WEB] FAIL profile or frame\n")
     Option.iter (fun root -> CapRpc.release root |> ignore) env
 
-let startWithProfile port (provider: CapRpc.Worker option) =
-    let id = spawnWithEndpointWiring "browser" 0 (heapSize 524288L<bytes>) 65536L<bytes>
-                 (fun child ->
-                     let bound = gpuBindPort port child
-                     if not (gpuPortAvailable bound) then None
-                     else
-                         let env = Option.map (fun worker -> CapRpc.wireClient worker child false) provider
-                         Some (bound, env)) run
+// Only the boot composer reads fw_cfg. No firmware, file or serial capability
+// is needed to launch another instance of a packaged document from Home.
+let readGuest () =
+    let file = hvFwcfgFile "opt/fsc/browser-js"
+    let size = file >>> 16
+    if file = 0L then [||]
+    elif size < 1L || size > int64 GuestJs.maxImage then failwith "browser image size"
+    else
+        fwcfgSel (int (file &&& 65535L))
+        Array.init (int size) (fun _ -> byte (fwcfgByte ()))
+
+let private launch port provider image =
+    let id =
+        spawnWithEndpointWiring "browser" 0 (heapSize 1048576L<bytes>) 65536L<bytes>
+            (fun child ->
+                let bound = gpuBindPort port child
+                if not (gpuPortAvailable bound) then None
+                else
+                    match provider with
+                    | None -> Some (bound, None, image)
+                    | Some root ->
+                        match CapRpc.bindRoot root child with
+                        | Some env -> Some (bound, Some env, image)
+                        | None -> None) run
     if int64 id = 0L then
         gpuClosePort port
+        Option.iter (fun root -> CapRpc.release root |> ignore) provider
         putS "[WEB] FAIL wiring\n"
+    id
 
-let start port = startWithProfile port None
+let startGuest port provider (image: byte[]) =
+    if image.Length = 0 then
+        gpuClosePort port
+        Option.iter (fun root -> CapRpc.release root |> ignore) provider
+        0L<procidentity>
+    else launch port provider image
+
+let startWithProfile port provider image = launch port (Option.map CapRpc.remote provider) image |> ignore
+
+let start port = startWithProfile port None (readGuest ())

@@ -1,6 +1,8 @@
 [<AutoOpen>]
 module GpuVirtio
 
+open Rbt.Renderer.Virgl
+
 // ============================================================================
 // Virtio-GPU backend — extracted from gpu.fs
 // ============================================================================
@@ -13,6 +15,8 @@ let mutable private vgpuNotifyMul = 0
 let private vgpuQI = 4
 let mutable private vgpuCmdBuf : KPtr = kptrNull
 let mutable private vgpuControlLive = false
+let mutable private vgpuVirgl = false
+let mutable private vgpuFenceId = 0L
 let mutable private vgpuPitch = 0<bytes>
 let mutable private vgpuResource = 1
 let mutable private vgpuSpare = 2
@@ -216,9 +220,11 @@ let private vgpu3dFinish size =
     if status <> vgpuOk then vgpuReportFailure "3D command" status
     status = vgpuOk
 
-let private vgpu3dFence size stamp =
+let private vgpu3dFence size =
     // VirGL context-zero completions carry a 32-bit fence cookie, even
     // though VirtIO's field is 64 bits. Only one descriptor is outstanding.
+    vgpuFenceId <- if vgpuFenceId = 0xffffffffL then 1L else vgpuFenceId + 1L
+    let stamp = vgpuFenceId
     kWr32 vgpuCmdBuf 4<bytes> 1
     kWr64 vgpuCmdBuf 8<bytes> stamp
     let reply = kAdd vgpuCmdBuf (if size > 512<bytes> then 3584<bytes> else 512<bytes>)
@@ -251,60 +257,172 @@ let private vgpu3dSubmit (words: int[]) =
         kWr32 cmd 28<bytes> 0
         for i = 0 to words.Length - 1 do
             kWr32 cmd (32<bytes> + i * 4<bytes>) words.[i]
-        vgpu3dFence (32<bytes> + words.Length * 4<bytes>) 1L
+        vgpu3dFence (32<bytes> + words.Length * 4<bytes>)
 
-let private vgpu3dReadback () =
-    let cmd = vgpu3dStart 0x206 1
+let private vgpu3dTransfer op id w h =
+    let cmd = vgpu3dStart op 1
     kZero (kAdd cmd 24<bytes>) 48<bytes>
-    kWr32 cmd 36<bytes> 160
-    kWr32 cmd 40<bytes> 120
+    kWr32 cmd 36<bytes> w
+    kWr32 cmd 40<bytes> h
     kWr32 cmd 44<bytes> 1
-    kWr32 cmd 56<bytes> 3
-    kWr32 cmd 64<bytes> 640
-    kWr32 cmd 68<bytes> 76800
-    vgpu3dFence 72<bytes> 2L
+    kWr32 cmd 56<bytes> id
+    kWr32 cmd 64<bytes> (w * 4)
+    kWr32 cmd 68<bytes> (w * h * 4)
+    vgpu3dFence 72<bytes>
 
-let vgpuRenderSolids buf clear (commands: Rbt.Renderer.Virgl.Solid[]) =
+// The grant starts with tightly packed images in draw order. Validate the
+// entire request before creating any context or reading a single client byte.
+let private vgpuTextureBytes (commands: Solid[]) =
+    let mutable pixels = 0
+    let mutable glyphs = 0
+    let mutable valid = commands.Length > 0 && commands.Length <= 4
+    for command in commands do
+        match command with
+        | Image (x0,y0,x1,y1,w,h) ->
+            if x0 >= x1 || y0 >= y1 || w < 1 || w > 160 || h < 1 || h > 120 then valid <- false
+            else pixels <- pixels + w * h
+        | Glyph (x0,y0,x1,y1,ch,_) ->
+            if x0 >= x1 || y0 >= y1 || ch < 0 || ch >= fontGlyphs.Length / fontH then valid <- false
+            glyphs <- glyphs + 1
+        | _ -> ()
+    if valid && pixels <= 160 * 120 then (pixels + glyphs * fontW * fontH) * 4<bytes>
+    else -1<bytes>
+
+let private vgpuCopyGrant upload buf start staging (bytes: int<bytes>) =
+    let mutable pos = 0
+    while pos < int bytes do
+        let count = min (int bytes - pos) (bufSpan buf (start + pos))
+        let client = bufAtPtr buf (start + pos) count
+        let device = kAdd staging (pos * 1<bytes>)
+        if upload then kCopy device client (count * 1<bytes>)
+        else kCopy client device (count * 1<bytes>)
+        pos <- pos + count
+
+let private vgpuGlyph target ch rgb =
+    for y = 0 to fontH - 1 do
+        let row = fontGlyphs.[ch * fontH + y]
+        for x = 0 to fontW - 1 do
+            let ink = if row &&& (128 >>> x) <> 0 then 0xff000000 ||| rgb else 0
+            kWr32 target ((y * fontW + x) * 4<bytes>) ink
+
+let vgpuRenderSolids buf clear (commands: Solid[]) =
     let bytes = 160 * 120 * 4<bytes>
-    if not vgpuControlLive || bufLen buf < int bytes || bufRefs buf <> 2 then false
+    let sources = vgpuTextureBytes commands
+    if not vgpuControlLive || not vgpuVirgl || sources < 0<bytes> ||
+       bufLen buf < int bytes || bufRefs buf <> 2 then false
     else
-        // Never expose a client page to DMA. The queue retains ownership of
-        // this staging allocation on any ambiguous completion.
-        let pages = bytesToPagesCeil (bytesI64 bytes)
+        // Never expose a client page to DMA. Readback and all sampler
+        // resources own disjoint slices of a single zeroed allocation.
+        let pages = bytesToPagesCeil (bytesI64 (bytes + sources))
         let fb = vqAllocPages pages
         if kIsNull fb then false
         else
-            kZero fb bytes
             let cmd = vgpu3dStart 0x200 1
             kZero (kAdd cmd 24<bytes>) 72<bytes>
             kWr32 cmd 24<bytes> 3
             kWr32 cmd 32<bytes> 0x544252
             let context = vgpu3dFinish 96<bytes>
-            let texture = context && vgpu3dResource 3 2 1 0x40002 160 120
-            let vertices = texture && vgpu3dResource 4 0 64 16 (commands.Length * 6 * 32) 1
-            let ok =
-                vertices && vgpuAttach 3 fb bytes && vgpu3dBind 3 && vgpu3dBind 4 &&
-                vgpu3dSubmit (Rbt.Renderer.Virgl.solidWords clear commands) && vgpu3dReadback ()
-            if ok then
-                let mutable pos = 0
-                while pos < int bytes do
-                    let count = min (int bytes - pos) (bufSpan buf pos)
-                    kCopy (bufAtPtr buf pos count) (kAdd fb (pos * 1<bytes>)) (count * 1<bytes>)
-                    pos <- pos + count
-            let closed =
-                if context && vgpuControlLive then
-                    vgpu3dStart 0x201 1 |> ignore
-                    vgpu3dFinish 24<bytes>
-                else false
-            let released = not vertices || vgpuReleaseResource 4 kptrNull 0<pages>
-            let freed =
-                if texture then vgpuReleaseResource 3 fb pages
-                else
-                    pageFreeContiguousK fb pages
-                    true
-            let complete = ok && closed && released && freed
-            if complete then putS "[VIRGL] draw fenced readback PASS\n"
-            complete
+            let target = context && vgpu3dResource 3 2 1 0x40002 160 120
+            let vertices = target && vgpu3dResource 4 0 64 16 (commands.Length * 6 * 32) 1
+            let mutable ready = vertices && vgpuAttach 3 fb bytes && vgpu3dBind 3 && vgpu3dBind 4
+            let mutable last = if vertices then 4 elif target then 3 else 2
+            let mutable source = kAdd fb bytes
+            let mutable offset = 0
+            let upload w h =
+                let id = last + 1
+                let len = w * h * 4<bytes>
+                ready <- vgpu3dResource id 2 1 8 w h  // B8G8R8A8_UNORM, SAMPLER_VIEW
+                if ready then
+                    last <- id
+                    ready <- vgpuAttach id source len && vgpu3dBind id && vgpu3dTransfer 0x205 id w h
+                    source <- kAdd source len
+            for command in commands do
+                if ready then
+                    match command with
+                    | Image (_,_,_,_,w,h) ->
+                        let len = w * h * 4<bytes>
+                        vgpuCopyGrant true buf offset source len
+                        offset <- offset + int len
+                        upload w h
+                    | Glyph (_,_,_,_,ch,rgb) ->
+                        vgpuGlyph source ch rgb
+                        upload fontW fontH
+                    | _ -> ()
+            let ok = ready && vgpu3dSubmit (solidWords clear commands) && vgpu3dTransfer 0x206 3 160 120
+            if ok then vgpuCopyGrant false buf 0 fb bytes
+            let mutable closed = not context
+            if context && vgpuControlLive then
+                vgpu3dStart 0x201 1 |> ignore
+                closed <- vgpu3dFinish 24<bytes>
+            // Teardown even after a partial upload. Do not recycle the shared
+            // allocation while any backing may still be attached, nor reuse
+            // context/resource IDs after a teardown failure.
+            let mutable detached = true
+            for id = 3 to last do
+                if not (vgpuReleaseResource id kptrNull 0<pages>) then
+                    if id <> 4 then detached <- false
+                    closed <- false
+            if detached then pageFreeContiguousK fb pages
+            if not closed then vgpuVirgl <- false
+            if ok && closed then putS "[VIRGL] draw fenced readback PASS\n"
+            ok && closed
+
+// Compare the entire readback with the CPU pixel rules, including clipped
+// texture coordinates and transparent glyph holes. The second frame reuses
+// the same context and resource IDs with new dimensions, pixels and ink.
+let vgpuCheckTextures draw buf =
+    let check w h scale ch ink =
+        let clear = 0x14283c
+        let backdrop = 0x804020
+        let width = w * scale
+        let height = h * scale
+        let source x y =
+            if (x + y) % 5 = 0 then 0u
+            elif (x + 2*y) % 3 = 0 then 0x80302060u
+            else 0xff000000u ||| uint32 ((x * 13 <<< 16) ||| (y * 17 <<< 8) ||| (x + y))
+        let commands =
+            [| SetClip (12, 18, 136, 98)
+               FillRect (0, 0, 80, 120, backdrop)
+               Image (4, 8, 4 + width, 8 + height, w, h)
+               Glyph (48, 20, 96, 116, ch, ink) |]
+        let pixels = bufAddrPtr buf
+        let mutable ok = bufRefs buf = 1 && not (kIsNull pixels)
+        if ok then
+            for y = 0 to h - 1 do
+                for x = 0 to w - 1 do
+                    kWr32 pixels ((y * w + x) * 4<bytes>) (int (source x y))
+            ok <- draw clear commands && bufRefs buf = 1
+        if ok then
+            for y = 0 to 119 do
+                for x = 0 to 159 do
+                    let mutable color = clear
+                    if x >= 12 && x < 136 && y >= 18 && y < 98 then
+                        if x < 80 then color <- backdrop
+                        if x < 4 + width && y < 8 + height then
+                            let src = source ((x - 4) / scale) ((y - 8) / scale)
+                            color <- int (Rbt.Renderer.PixelRaster.blend src (uint32 color)) &&& 0xffffff
+                        if x >= 48 && x < 96 && y >= 20 then
+                            let bits = fontGlyphs.[ch * fontH + (y - 20) / 6]
+                            if bits &&& (128 >>> ((x - 48) / 6)) <> 0 then color <- ink
+                    let actual = kRd32 pixels ((y * 160 + x) * 4<bytes>) &&& 0xffffff
+                    if ok && actual <> color then
+                        putS "[VIRGL] pixel "
+                        putd x; putc 44; putd y
+                        putS " expected="; putx32 color
+                        putS " actual="; putx32 actual; nl ()
+                        ok <- false
+        ok
+    // Each image is legal in isolation, but their concatenation overruns
+    // the grant. Rejection must return ownership without touching the frame.
+    let reject () =
+        let pixels = bufAddrPtr buf
+        let before = kRd32 pixels 0<bytes>
+        not (draw 0 [| Image (0,0,160,120,160,120); Image (0,0,1,1,1,1) |]) &&
+        bufRefs buf = 1 && kRd32 pixels 0<bytes> = before
+    let passed = check 18 13 8 82 0xfab512 && reject () && check 11 8 11 66 0x23efad
+    if passed then putS "[VIRGL] texture glyph pixels and reuse PASS\n"
+    else putS "[VIRGL] texture glyph pixels and reuse FAIL\n"
+    passed
 
 let private vgpuPublishMode fb w h =
     gpuFbWidth <- w
@@ -367,6 +485,7 @@ let private vgpuSetupDisplay (qSize: int) (virgl: bool) =
     else
     let ready = vgpuAttach vgpuResource fb fbBytes && vgpuSetScanout vgpuResource w h
     if ready && virgl then vgpuProbeCapset ()
+    vgpuVirgl <- ready && virgl && vgpuControlLive
     if not ready || not vgpuControlLive then
         vgpuReleaseFailedSetup qSize fb fbPages
         0

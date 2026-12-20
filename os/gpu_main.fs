@@ -413,6 +413,7 @@ let private gfxProbeVirgl gpu buf =
         elif x < 76 && y >= 81 then 0x388cfa
         elif x >= 30 && (259 - 2*x) * 45 > dy * 100 then gfxProbeOrange
         else gfxProbeClear
+    vgpuCheckTextures (gpuDrawSolids gpu buf) buf &&
     check changed (fun x y -> if x < 40 && y >= 18 then gfxProbeRed else gfxProbeClear) &&
     check commands expected
 
@@ -713,6 +714,7 @@ let private gpuDisplayRoot () =
             if vendor = 0x8086 && not aperture && IntelScanout.generation device <> 0 then
                 intelAperInit bdf
                 aperture <- true
+            if vendor = 0x1002 then amdAperInit bdf device
             displays <- { Bdf = bdf; Vendor = vendor; Device = device; Revision = pciRevOf i } :: displays
     { Gop = gop; Shared = List.rev shared; Displays = List.rev displays }
 

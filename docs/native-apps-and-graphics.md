@@ -28,13 +28,15 @@ For the interactive test, run `scripts/test_render_probe.sh` with `GL=0`, a pinn
 
 `../rbt-compiler/stdlib/Rbt.Stdlib.fsproj` contains ordinary F# without platform imports. The browser bridge references the project; the OS selects `BitConverter.fs` in `os/files.txt` before compiling to RBT relocatable objects (`.rbo`). `osimg` links those objects into the boot image. Neither host needs a compiler-recognized stdlib name. This is static inclusion, not a runtime grant or a separately mapped managed library.
 
-`bash tools/managed-rbo/run.sh` separately compiles an app, a library using the same `BitConverter.fs`, and two implementations of its imported policy. The x64 host links them with the collector and entry stubs. The root desktop loads this trusted image once and runs two private moving heaps with different policy bindings. This experiment uses preassigned function and literal ranges, not arbitrary managed `.rbo` files. Code and the function table are shared; permanent heap literals are copied into each heap.
+`bash tools/managed-rbo/run.sh` separately compiles an app, a library using the same `BitConverter.fs`, and two implementations of its imported policy. Root provisioning stores those four objects, the collector and entry stubs separately. The guest links the six trusted x64 objects and runs two private moving heaps with different policy bindings. This experiment uses preassigned function and literal ranges, not arbitrary managed `.rbo` files. Code and the function table are shared; permanent heap literals are copied into each heap.
+
+Provision a fresh test image when the publication ABI changes. The guest rejects libraries with an incompatible export slot before running their initializers. The desktop can still start, but `pair-save` and `pair-restore` require a successful managed call and will flag the old disk.
 
 ## Home and delegated desktops
 
-With a pinned EFI, run `GL=0 HOME_DESKTOP=1 bash scripts/test_render_probe.sh`. Click **Apps**, type part of a name and press Enter, or click a row. Home can launch the same desktop inside a window. Closing that window closes its display lanes and waits for descendants to exit. `DIRECT_EDITOR=1` instead of `HOME_DESKTOP=1` boots directly into the editor. Both use the same native application launcher.
+Build the launcher policies with `bash user/home/build.sh "$PWD/.cache/home"`. With a pinned EFI, run `GL=0 HOME_DESKTOP=1 HOME_RBO=$PWD/.cache/home/home.rbo bash scripts/test_render_probe.sh`. Click **Apps**, type part of a name and press Enter, or click a row. Home can launch the same desktop inside a window. Closing that window closes its display lanes and waits for descendants to exit. `DIRECT_EDITOR=1` instead of `HOME_DESKTOP=1` boots directly into the editor. A rejected desktop image also starts the editor, without a document grant. Test this by setting `HOME_RECOVERY=1` and pointing `HOME_RBO` at a nonempty file of invalid data.
 
-The panel model and painter come from `rbt-composit`. The native compositor still uses the OS surface protocol, not Wayland. Home is compiled into the image and runs in a separate heap; this is not a dynamically loaded shell or a hardware isolation boundary for arbitrary F# code.
+The panel model, painter, stacking and focus policy come from `rbt-composit`. The native compositor still uses the OS surface protocol, not Wayland. Home's replaceable RBO chooses menu actions and preferred window origins. The desktop host, compositor and launch services remain in the EFI. Only load trusted code. **Monitor children** shows the current desktop's live child page and dispatch counts, not a system-wide process list.
 
 Each Home can inspect and switch its own editor, Lights and image bindings for **future** launches. A scratch binding omits the store. A document binding requests access; the provider can still deny it. Cloning the editor creates a fresh scratch installation, not a copy of the grant or open document. The clone entry persists on a disk-backed Home; its edits do not. This bounded experiment allows one live instance per entry and two further desktop levels. Each level has its own catalog and private stores. Only the initial catalog can receive the provisioned document.
 
@@ -44,13 +46,16 @@ Provision a **new** image with `bash scripts/build_root_env.sh "$PWD/root.img"`.
 
 - `pair-save`, `pair-restore`: Dinah's Wisp settings and count persist. The F# window starts fresh. Both use the same renderer; only the F# loader substitutes the accent. A running client keeps its prior code across the change.
 - `apps-save`, `apps-memory`, `apps-restore`, `apps-revoke`, `apps-denied`: edit image layers, PDF view, a granted document and Wasm Lights. Memory-only edits must not overwrite disk state. Revocation persists; the editor gets scratch space instead. Supply `PDF_PACK` as for the native desktop.
-- `web-save`, `web-memory`, `web-restore`: start a fresh browser producer and set `BROWSER_SOCKET` for each boot as below. Only the tile position persists.
+- `web-save`, `web-memory`, `web-restore`: supply `BROWSER_JS` for local execution, or start a fresh browser producer and set `BROWSER_SOCKET` for each boot as below. Only the tile position persists.
 - `home-save`, `home-restore`, `home-revoke`, `home-denied`: persist the editor, clone and binding choice, then revoke the document and verify the denial survives restart.
-- `home-life-save`, `home-life-restore`: use a separate fresh disk. Change the nested catalog, reboot, repeatedly close the inner desktop with its editor still running, and check the depth limit and outer editor.
+- `home-life-save`, `home-life-restore`: use a separate fresh disk. Change the nested catalog, reboot, repeatedly close the inner desktop with its editor still running, and check the depth and child limits and the outer editor.
+- `home-swap`, `home-rollback`, `home-default`: start from a fresh disk. Inspect a nested desktop, replace the outer policy with Studio, check that the inner desktop retains its policy, reboot and roll back. The final boot copies a document, revokes the original and opens the independent copy.
 
 Use a fresh image to repeat a sequence. The private JFS volume stores flat objects of at most 64 KiB. Applications receive service connections, not directory access. The document grant is a versioned provider decision for one document, not a saved process handle or an automatically restored session.
 
 ## Live browser display-list test
+
+For local execution, run `bash user/browser/guest.sh "$PWD/.cache/tile.rbj"` then `GL=0 BROWSER_JS=$PWD/.cache/tile.rbj bash scripts/test_render_probe.sh`. This path compiles the page ahead of time and runs a bounded JavaScript bytecode interpreter, keyboard imports, DOM class updates and CSS painting inside the guest. It does not run the full native browser snapshot. The alternative below uses a host producer.
 
 With the sibling browser's Debug app and engine snapshot built, start `python3 user/browser/serve.py /tmp/rbt-browser.sock`. In another terminal, run `GL=0 BROWSER_SOCKET=/tmp/rbt-browser.sock bash scripts/test_render_probe.sh` with a pinned EFI. Use a private directory for the socket on shared systems.
 

@@ -13,6 +13,9 @@ type private Editor =
       Palette: int[]
       mutable Color: int
       mutable Tool: int
+      mutable Picking: bool
+      mutable Selected: int
+      mutable Status: string
       mutable Width: int
       mutable Height: int
       mutable Down: bool
@@ -47,11 +50,11 @@ let private monoFlag = 256
 
 let private save (s: Editor) =
     match s.Store with
-    | None -> ()
+    | None -> s.Status <- ""
     | Some store ->
         let doc = (current s.Versions).Doc
         let size = 8 + List.length doc.Layers * layerSize
-        store.Save size (fun dest ->
+        let ok = store.Save size (fun dest ->
             dest.Word 0 (if doc.Mono then s.Tool ||| monoFlag else s.Tool)
             dest.Word 4 s.Color
             let mutable at = size
@@ -68,7 +71,8 @@ let private save (s: Editor) =
                     | Gradient(a, b, horizontal) -> struct ((if horizontal then 2 else 3), a, b)
                 dest.Word (at + 16) kind
                 dest.Word (at + 20) first
-                dest.Word (at + 24) last) |> ignore
+                dest.Word (at + 24) last)
+        s.Status <- if ok then "" else "Unsaved"
 
 let private load (s: Editor) (source: Reader) =
     if source.Size < 8 || (source.Size - 8) % layerSize <> 0 then false
@@ -110,8 +114,10 @@ let private attach (s: Editor) (store: Store) =
     store.Load (load s) |> ignore
 
 let private select (s: Editor) tool color =
-    if s.Tool = tool && s.Color = color then false
+    if not s.Picking && s.Tool = tool && s.Color = color then false
     else
+        s.Picking <- false
+        s.Selected <- -1
         s.Tool <- tool
         s.Color <- color
         save s
@@ -142,13 +148,15 @@ let private ellipse fill x y w h rgb =
             fill (x + inset) (y + row) length 1 rgb
             if row <> h - 1 - row then fill (x + inset) (y + h - 1 - row) length 1 rgb
 
-let private render fill left top scale (layer: Layer) =
+let private bounds left top scale (layer: Layer) =
     let x = layer.X * scale / 80
     let y = layer.Y * scale / 80
     let w = (layer.X + layer.Width) * scale / 80 - x
     let h = (layer.Y + layer.Height) * scale / 80 - y
-    let px = left + x
-    let py = top + y
+    struct (left + x, top + y, w, h)
+
+let private render fill left top scale (layer: Layer) =
+    let struct (px, py, w, h) = bounds left top scale layer
     if w > 0 && h > 0 then
         match layer.Shape with
         | Rectangle color -> fill px py w h color
@@ -201,8 +209,77 @@ let private display (s: Editor) =
         for layer in doc.Layers do
             i <- i - 1
             s.Display.[i] <- layer
-        s.Raster <- if doc.Mono then convert s else [||]
+        s.Raster <- [||]
         s.DisplayId <- s.Versions.CurrentId
+
+// Indices in Display run from back to front. Rebuild only the list
+// prefix above the edit, retaining the rest for other history snapshots.
+let private patch (s: Editor) first remove splice label =
+    let doc = (current s.Versions).Doc
+    let mutable layers = doc.Layers
+    for i = first to s.Count - 1 do layers <- List.tail layers
+    layers <- splice layers
+    for i = first + remove to s.Count - 1 do layers <- s.Display.[i] :: layers
+    push s.Versions { doc with Layers = layers } label
+    save s
+    true
+
+let private add (s: Editor) layer label =
+    // Leave room for the grant and layer headers.
+    if s.Count >= (65536 - 16) / layerSize then s.Status <- "Layer limit"
+    else
+        if s.Picking then s.Selected <- s.Count
+        patch s s.Count 0 (fun rest -> layer :: rest) label |> ignore
+    true
+
+let private move (layer: Layer) dx dy =
+    { layer with X = max 0 (min (400 - layer.Width) (layer.X + dx))
+                 Y = max 0 (min (240 - layer.Height) (layer.Y + dy)) }
+
+let private relocate (s: Editor) layer =
+    let old = s.Display.[s.Selected]
+    if old.X = layer.X && old.Y = layer.Y then false
+    else patch s s.Selected 1 (fun rest -> layer :: rest) "move layer"
+
+let private swatch (s: Editor) index =
+    if not s.Picking then select s s.Tool index
+    elif s.Selected < 0 then false
+    else
+        let old = s.Display.[s.Selected]
+        let color = s.Palette.[index]
+        let shape =
+            match old.Shape with
+            | Rectangle _ -> Rectangle color
+            | Ellipse _ -> Ellipse color
+            | Gradient(_, b, horizontal) -> Gradient(color, b, horizontal)
+        s.Color <- index
+        patch s s.Selected 1 (fun rest -> { old with Shape = shape } :: rest) "recolor layer"
+
+// Test pixel centers using the same ellipse equation as the painter.
+// Transparent corners must let a click reach the layer underneath.
+let private hit left top scale (layer: Layer) x y =
+    let struct (px, py, w, h) = bounds left top scale layer
+    let u = x - px
+    let v = y - py
+    if u < 0 || u >= w || v < 0 || v >= h then false
+    else
+        match layer.Shape with
+        | Ellipse _ ->
+            let a = int64 ((2 * u + 1 - w) * h)
+            let b = int64 ((2 * v + 1 - h) * w)
+            let r = int64 (w * h)
+            a * a + b * b <= r * r
+        | _ -> true
+
+let private outline (canvas: Canvas) left top scale (layer: Layer) =
+    let struct (x, y, w, h) = bounds left top scale layer
+    let border gap color =
+        canvas.Fill (x - gap) (y - gap) (w + 2 * gap) 1 color
+        canvas.Fill (x - gap) (y + h + gap - 1) (w + 2 * gap) 1 color
+        canvas.Fill (x - gap) (y - gap) 1 (h + 2 * gap) color
+        canvas.Fill (x + w + gap - 1) (y - gap) 1 (h + 2 * gap) color
+    border 2 0x11142a
+    border 1 0x75eaff
 
 let private zoom w h = max 0 (min ((w - 16) / 5) ((h - 80) / 3))
 let private swatchWidth w = min 30 (w / 8)
@@ -231,11 +308,14 @@ let private paint (s: Editor) (canvas: Canvas) =
         let left = (w - 5 * scale) / 2
         let top = (h - 3 * scale) / 2
         canvas.Fill left top (5 * scale) (3 * scale) 0xffffff
+        if (current s.Versions).Doc.Mono && s.Raster.Length = 0 then s.Raster <- convert s
         if s.Raster.Length > 0 then paintMono canvas left top scale s.Raster
         else
             for i = 0 to s.Count - 1 do render canvas.Fill left top scale s.Display.[i]
         match s.Preview with
+        | Some layer when s.Picking -> outline canvas left top scale layer
         | Some layer -> render canvas.Fill left top scale layer
+        | None when s.Selected >= 0 -> outline canvas left top scale s.Display.[s.Selected]
         | None -> ()
     for i = 0 to 5 do
         let x = i * w / 6
@@ -244,15 +324,26 @@ let private paint (s: Editor) (canvas: Canvas) =
             (i = 3 && s.Versions.CurrentId = 0) || (i = 4 && redoTarget s.Versions < 0) || (i = 5 && s.Count = 0)
         let wide = size >= 64
         let offset = (size - (if wide then 48 else 32) - (if i = 5 then 8 else 0)) / 2
-        canvas.Fill (x + 2) 4 (size - 4) 28 (if i = s.Tool then 0x3267ba else 0x25334b)
+        canvas.Fill (x + 2) 4 (size - 4) 28 (if not s.Picking && i = s.Tool then 0x3267ba else 0x25334b)
         canvas.Text (x + offset) 10 (if disabled then 0x8593ab else 0xffffff) (caption i wide)
     let step = swatchWidth w
     for i = 0 to s.Palette.Length - 1 do
         let x = step * i
         if s.Color = i then canvas.Fill (x + 1) (h - 32) (step - 2) 28 0xffffff
         if step > 8 then canvas.Fill (x + 4) (h - 29) (step - 8) 22 s.Palette.[i]
-    if w >= 480 then canvas.Text 248 (h - 26) 0xcbd6ef "Drag  Del: top layer"
-    elif w >= 408 then canvas.Text 248 (h - 26) 0xcbd6ef "Drag to add"
+    if w >= 384 then
+        canvas.Fill 244 (h - 32) 72 28 (if s.Picking then 0x3267ba else 0x25334b)
+        canvas.Text 248 (h - 26) 0xffffff "V Select"
+    if s.Status <> "" then
+        let x = if w >= 480 then 320 else 8
+        canvas.Fill x (h - 29) 92 22 0x141b29
+        canvas.Text x (h - 26) 0xffaa82 s.Status
+    elif w >= 480 then
+        if s.Picking then
+            canvas.Text 320 (h - 26) 0xcbd6ef "[ ] Reorder"
+            if w >= 576 && s.Selected >= 0 then
+                canvas.Text 416 (h - 26) 0xcbd6ef ("Layer " + string (s.Selected + 1))
+        else canvas.Text 320 (h - 26) 0xcbd6ef "D Duplicate"
     if w >= 312 then
         canvas.Fill (w - 64) (h - 32) 60 28 (if s.Raster.Length > 0 then 0x3267ba else 0x25334b)
         canvas.Text (w - 58) (h - 26) 0xffffff "M Mono"
@@ -262,29 +353,42 @@ let private command (s: Editor) index =
     | 0 | 1 | 2 -> select s index s.Color
     | 3 | 4 ->
         let changed = if index = 3 then undo s.Versions else redo s.Versions
-        if changed then save s
-        changed
-    | 5 | 6 ->
-        let doc = (current s.Versions).Doc
-        match doc.Layers with
-        | [] -> false
-        | _ :: rest ->
-            if index = 5 then push s.Versions { Layers = []; Mono = false } "clear"
-            else push s.Versions { doc with Layers = rest } "remove layer"
+        if changed then
+            s.Selected <- -1
             save s
-            true
+        changed
+    | 5 when s.Count > 0 ->
+        s.Selected <- -1
+        push s.Versions { Layers = []; Mono = false } "clear"
+        save s
+        true
+    | 6 ->
+        let i = if s.Picking then s.Selected else s.Count - 1
+        if i < 0 then false
+        else
+            s.Selected <- -1
+            patch s i 1 (fun rest -> rest) "remove layer"
     | 7 ->
         let doc = (current s.Versions).Doc
         push s.Versions { doc with Mono = not doc.Mono } "toggle monochrome"
         save s
         true
+    | 8 ->
+        s.Picking <- not s.Picking
+        s.Selected <- if s.Picking then s.Count - 1 else -1
+        true
+    | 9 ->
+        let i = if s.Picking then s.Selected else s.Count - 1
+        if i < 0 then false
+        else add s (move s.Display.[i] 12 12) "duplicate layer"
     | _ -> false
 
-let private key (s: Editor) code _mods =
+let private key (s: Editor) code mods =
     if s.Dragging then
         if code = 1 then s.Dragging <- false; s.Preview <- None; true
         else false
     else
+        display s
         match code with
         | 19 -> command s 0
         | 18 -> command s 1
@@ -294,7 +398,23 @@ let private key (s: Editor) code _mods =
         | 46 -> command s 5
         | 111 -> command s 6
         | 50 -> command s 7
-        | _ when code >= 2 && code <= 9 -> select s s.Tool (code - 2)
+        | 47 -> command s 8
+        | 1 when s.Picking -> command s 8
+        | 32 -> command s 9
+        | 31 when mods &&& 0x11 <> 0 -> save s; true
+        | 26 | 27 when s.Selected >= 0 ->
+            let next = s.Selected + (if code = 26 then -1 else 1)
+            if next < 0 || next >= s.Count then false
+            else
+                let first = min s.Selected next
+                s.Selected <- next
+                patch s first 2 (fun rest -> s.Display.[first] :: s.Display.[first + 1] :: rest) "reorder layers"
+        | 103 | 108 | 105 | 106 when s.Selected >= 0 ->
+            let step = if mods &&& 0x22 <> 0 then 10 else 1
+            let dx = if code = 105 then -step elif code = 106 then step else 0
+            let dy = if code = 103 then -step elif code = 108 then step else 0
+            relocate s (move s.Display.[s.Selected] dx dy)
+        | _ when code >= 2 && code <= 9 -> swatch s (code - 2)
         | _ -> false
 
 let private pointer (s: Editor) x y down =
@@ -305,7 +425,18 @@ let private pointer (s: Editor) x y down =
     let scale = zoom w h
     let left = (w - 5 * scale) / 2
     let top = (h - 3 * scale) / 2
-    if s.Dragging then
+    if pressed then display s
+    if s.Dragging && s.Picking then
+        let dx = (x - left) * 80 / scale - s.StartX
+        let dy = (y - top) * 80 / scale - s.StartY
+        let layer = move s.Display.[s.Selected] dx dy
+        if down then s.Preview <- Some layer
+        else
+            s.Dragging <- false
+            s.Preview <- None
+            relocate s layer |> ignore
+        true
+    elif s.Dragging then
         let color = s.Palette.[s.Color]
         let shape =
             match s.Tool with
@@ -320,29 +451,35 @@ let private pointer (s: Editor) x y down =
             s.Dragging <- false
             s.Preview <- None
             match layer with
-            | Some drawing ->
-                let doc = (current s.Versions).Doc
-                push s.Versions { doc with Layers = drawing :: doc.Layers } (name shape)
-                save s
+            | Some drawing -> add s drawing (name shape) |> ignore
             | None -> ()
         true
     elif not pressed then false
     elif x < 0 || x >= w then false
     elif y >= 4 && y < 32 then command s (((x + 1) * 6 - 1) / w)
     elif w >= 312 && y >= h - 32 && y < h - 4 && x >= w - 64 && x < w - 4 then command s 7
+    elif w >= 384 && y >= h - 32 && y < h - 4 && x >= 244 && x < 316 then command s 8
     elif y >= h - 32 && y < h - 4 && x < swatchWidth w * s.Palette.Length then
-        select s s.Tool (x / swatchWidth w)
+        swatch s (x / swatchWidth w)
     elif x >= left && x < left + 5 * scale && y >= top && y < top + 3 * scale then
         s.StartX <- (x - left) * 80 / scale
         s.StartY <- (y - top) * 80 / scale
-        s.Dragging <- true
-        false
+        if s.Picking then
+            let mutable i = s.Count - 1
+            while i >= 0 && not (hit left top scale s.Display.[i] x y) do i <- i - 1
+            s.Selected <- i
+            s.Dragging <- i >= 0
+            true
+        else
+            s.Dragging <- true
+            false
     else false
 
 let create () : App =
     let state =
         { Versions = history { Layers = sunset (); Mono = false }
           Store = None
+          Picking = false; Selected = -1; Status = ""
           Palette = [| 0xe85858; 0xffcc33; 0x8aff9e; 0x5fd0ff; 0x4a84e0; 0xbd86ff; 0x11142a; 0xffffff |]
           Color = 0; Tool = 0; Width = 0; Height = 0; Down = false; Dragging = false
           StartX = 0; StartY = 0; Preview = None; DisplayId = -1; Display = [||]; Raster = [||]; Count = 0 }
