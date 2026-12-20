@@ -222,14 +222,14 @@ static long script_origin(const byte *url,const byte *base) {
     return 0;
 }
 #ifdef RBT_LIVE
-#include "compiler/baseline.h"
-static long compile_script(long id) {
-    long entry=compile_js(id ? lookup(id)->data : (const byte *)"",length(id));
-    release(id);
-    return entry;
-}
 #include "live.h"
-#include "compiler/modules.h"
+// Both VM providers transfer a source chain and define zero as failure.
+// This image has no compiler for downloaded scripts.
+static long reject_script(long id) {
+    release(id);
+    log_text("[engine] downloaded script unavailable: no compiler\n");
+    return 0;
+}
 #else
 static long compile_script(long id) {
     long entry=0;
@@ -280,10 +280,6 @@ static long query(long request) {
 
 #define HOST(key,fn) {"managed:browser_" key, (long)fn}
 static const struct {const char *name; long target;} bindings[]={
-#ifdef RBT_LIVE
-    {"baseline:global_lexical_epoch_bump",(long)baseline_bump_epoch},
-    {"error:engine_error_frames",(long)baseline_error_frames},
-#endif
     {"os:clock_gettime",(long)clock_time},
     {"managed:script_source_url",(long)script_origin},
     {"managed:runtime_host_now_ms",(long)monotonic},
@@ -298,12 +294,14 @@ static const struct {const char *name; long target;} bindings[]={
     HOST("vm_sweep_async",sweep), HOST("vm_next_event",offline), HOST("vm_has_navigation",offline),
     HOST("host_timer_callback_enter",timer_enter), HOST("host_timer_callback_leave",timer_leave),
     HOST("host_timer_callback_debug_enabled",offline),
-#ifdef RBT_LIVE
-    JS_MODULE_BINDINGS,
-#else
     HOST("take_resolved_modules",offline),
-#endif
+#ifdef RBT_LIVE
+    HOST("execute_module_script_resolve",reject_script),
+    HOST("execute_dynamic_module_script_resolve",reject_script),
+    HOST("compile_classic_script",reject_script), HOST("compile_page_script",reject_script),
+#else
     HOST("compile_classic_script",compile_script), HOST("compile_page_script",compile_script),
+#endif
     HOST("begin_classic_script_execution",begin_script), HOST("end_classic_script_execution",end_script),
     HOST("begin_page_script_execution",begin_script), HOST("end_page_script_execution",end_script)
 };

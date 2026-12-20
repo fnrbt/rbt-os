@@ -9,7 +9,6 @@ type Machine =
     { Address: int64 -> bool -> KPtr
       Resume: unit -> int
       Clock: int64 -> int64 -> bool
-      Root: KPtr
       State: KPtr
       Dispose: unit -> unit }
 
@@ -72,30 +71,6 @@ let private text machine va length =
             bufFrozenRelease grant
             s
 
-// Only the guest's own writable/NX pages may become executable. No transitions
-// back to writable, no borrowed pages and no partially sealed range on failure.
-let private seal machine va length =
-    if va < 0x8000000000L || va &&& 4095L <> 0L || length <= 0L || length > 33554432L ||
-       va > EngineElf.stackBase - length then -1L
-    else
-        let mutable offset = 0L
-        let mutable ok = true
-        while ok && offset < length do
-            let at = va + offset
-            if kIsNull (machine.Address at true) then ok <- false
-            else
-                let leaf = umLeafSlot machine.Root (at * 1L<userva>)
-                ok <- kRd64 leaf 0<bytes> &&& (umLoan ||| umNx ||| 7L) = (umNx ||| 7L)
-            offset <- offset + 4096L
-        if not ok then -1L
-        else
-            offset <- 0L
-            while offset < length do
-                let leaf = umLeafSlot machine.Root ((va + offset) * 1L<userva>)
-                kWr64 leaf 0<bytes> (kRd64 leaf 0<bytes> &&& ~~~(umNx ||| 2L))
-                offset <- offset + 4096L
-            0L
-
 type private Tab =
     { Id: int; Machine: Machine; View: WebPaint.Display
       Pump: unit -> bool; Active: bool -> unit; Close: unit -> unit
@@ -157,7 +132,6 @@ let private makeTab gate (ports: Ports) chrome machine id url cancelled =
             else
                 for i = 0 to n-1 do putcSerial (int request.[i])
                 int64 n
-        | 10L when c = 5L -> seal machine a b
         | 228L when machine.Clock a b -> 0L
         | 318L when b >= 0L && b <= 65536L && c = 0L ->
             if transfer machine a true (int b) (fun p _ n -> cryptoRandom p n = 1) then b else -1L

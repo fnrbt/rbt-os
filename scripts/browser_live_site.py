@@ -19,33 +19,19 @@ HOME = b'''<!doctype html><title>Field notebook</title>
 <link rel="stylesheet" href="/notes.css">
 <main>
   <div id="title">Field notebook</div>
-  <div id="pick">Click here, then press K</div>
+  <div id="pick">Scroll down to read more</div>
   <div id="end">End of the notebook</div>
 </main>
-<script src="/notes.js"></script>'''
+<script src="/notes.js"></script>
+<script type="module">document.title = "Module ran";</script>'''
 STYLE = b'''body { margin: 0; font-family: "Noto Sans", sans-serif; font-size: 20px; color: white }
 main { position: relative; height: 580px; background: #153a52 }
 #title { position: absolute; left: 32px; top: 32px }
 #pick { position: absolute; left: 32px; top: 104px; width: 300px; height: 96px; background: #94325e }
-#pick.chosen { background: #c85e23 }
-#pick.confirmed { background: #129873 }
 #end { position: absolute; left: 0; top: 500px; width: 720px; height: 80px; background: #633daf }
 '''
-SCRIPT = b'''const pick = document.getElementById('pick');
-pick.addEventListener('click', () => {
-    pick.classList.add('chosen');
-    pick.textContent = 'Press K to confirm';
-});
-document.addEventListener('keydown', event => {
-    if (event.key === 'k' && pick.classList.contains('chosen')) {
-        pick.classList.add('confirmed');
-        pick.textContent = 'Confirmed';
-    }
-    if (event.key === 'r' && pick.classList.contains('confirmed')) {
-        pick.classList.remove('confirmed');
-        pick.textContent = 'Press K to confirm';
-    }
-});'''
+# Both script kinds must fail without discarding the rest of the page.
+SCRIPT = b'document.title = "Classic script ran";'
 
 # Each file has a distinct left half and the same dark right half. Backgrounds,
 # broken-image icons and images aliased to the wrong resource cannot pass.

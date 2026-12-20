@@ -26,6 +26,7 @@ let private encode write =
     stream.ToArray()
 
 let private compileDocument html =
+#if !LIVE_BROWSER
     let jit = Js.Program.ensureJitInitialized()
     // The page baseline embeds process-local stack maps and lazy compiler
     // callbacks. Use the same compiler's eager optimizing entry for AOT.
@@ -34,9 +35,6 @@ let private compileDocument html =
         let entry = int64 (Marshal.GetFunctionPointerForDelegate thunk)
         if not (jit.ContainsExecAddress entry) then failwith "Script is not native JIT code"
         entry
-#if LIVE_BROWSER
-    Baseline.export jit
-#else
     let scripts = ResizeArray<string * int64>()
     let rec walk = function
         | Browser.Dom.Element ("script", _, attrs, children) ->
@@ -85,11 +83,11 @@ let private compileDocument html =
                 C.AccessorGetterFn; C.AccessorThisObj; C.AccessorSetterFn; C.AccessorSetterThisObj;
                 C.AccessorSetterValue; C.ProxyTarget; C.ProxyPropKey; C.ProxyReceiver] do fprintfn h "%d," off
     fprintfn h "};"
+#if !LIVE_BROWSER
     let data name (bytes: byte[]) =
         fprintfn h "static const unsigned char %s[] = {" name
         for b in bytes do fprintf h "%d," b
         fprintfn h "};"
-#if !LIVE_BROWSER
     data "open_request" (encode (fun w ->
         w.Byte 1; Wire.writeString w url; Wire.writeString w html
         for x in [320.; 200.; 1.] do Wire.writeFloat w x))
@@ -227,9 +225,6 @@ let private link (output: string) (jit: Js.Asm.Jit.JitCompiler) =
     let ic = Js.Compile.IcSlots.getICDataBase()
     let used = Js.Compile.IcSlots.getICSlotCount() * int64 ICDataSlotSize
     if used > 0L then sparse ic ic used
-#if LIVE_BROWSER
-    segment 6 (ic + align used) (32L <<< 20) 0L ignore
-#endif
     if 64 + headers.Count*56 > 65536 then failwith "ELF program header limit exceeded"
     file.SetLength file.Position
     file.Position <- 0L

@@ -83,15 +83,16 @@ The test starts private DNS and HTTP(S) origins in network and mount
 namespaces. The fixture CA is for those origins only. For public sites
 build a separate image with a trusted PEM bundle. The guest uses IPv4,
 HTTP/1.1 and TLS 1.2; it isn't a general compatibility or security test.
-The native JS frontend compiles a subset to BLV4, not the full desktop
-compiler. Unsupported syntax can prevent a site's scripts from running.
+Live pages have no JavaScript compiler. Downloaded scripts and modules are
+rejected; only packaged documents can use ahead-of-time compiled scripts.
 
 Ctrl+L edits the URL, Ctrl+T opens a tab, Ctrl+W closes it and Escape
 interrupts a blocked request. Ctrl+S saves the response to a delegated
 download slot. Private Browser has neither that slot nor URL persistence.
 Image and playback sessions use separate decoder address spaces. Compressed
 data and decoded frames cross via grants; software painting and PCM output
-still copy data. The test checks scanout and recorded HDA output.
+still copy data. The live test checks muted playback; the unmute gesture
+requires a script-capable image.
 
 ## Packaged tile and serial display-list tests
 

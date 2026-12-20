@@ -326,7 +326,7 @@ let private startDocument gate epoch image layout () : WebHost.Machine option =
                 // but not the immutable engine frames still held by Home.
                 putS "[WEB] retired document mapped="; putd worker.Pages
                 putS " returned="; putd (freed + 1); nl ()
-            Some { Root = root; State = state; Address = address worker; Clock = setClock worker epoch
+            Some { State = state; Address = address worker; Clock = setClock worker epoch
                    Resume = resume; Dispose = dispose }
 
 let private run (gate, epoch, port, env, image, live: WebHost.Ports option) =

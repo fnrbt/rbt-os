@@ -26,8 +26,6 @@ LEFT = 144
 PAPER = (21, 58, 82)
 GALLERY = (51, 32, 78)
 INITIAL = (148, 50, 94)
-CHOSEN = (200, 94, 35)
-CONFIRMED = (18, 152, 115)
 FOOTER = (99, 61, 175)
 
 
@@ -184,8 +182,12 @@ class Browser(Windows):
         if not {'/', '/notes.css', '/notes.js'} <= self.origins[80].paths:
             raise RuntimeError('missing external notebook resources')
 
-        def notes(im, color):
-            return (im.getpixel((LEFT + 240, top + 176)) == color and
+        if os.environ['BROWSER_AUDIO'] != '1':
+            self.until('classic and module script rejections',
+                       lambda: self.log.count(b'[engine] downloaded script unavailable: no compiler') >= 2, 5)
+
+        def notes(im):
+            return (im.getpixel((LEFT + 240, top + 176)) == INITIAL and
                     im.getpixel((LEFT + 620, top + 465)) == PAPER and heading(im, top))
 
         if os.getenv('BROWSER_DISK'):
@@ -194,17 +196,14 @@ class Browser(Windows):
             self.logged('[WEB] download saved', start)
             self.close_window(top)
             self.launch('Browser', 'reopened-')
-            self.witness('reopened-page', lambda im: notes(im, INITIAL), 20)
-        self.click((LEFT + 90, top + 165))
-        self.witness('clicked', lambda im: notes(im, CHOSEN), 15)
-        self.key('k')
-        self.witness('confirmed', lambda im: notes(im, CONFIRMED), 15)
+            self.witness('reopened-page', notes, 20)
+
+        def scrolled(im):
+            return im.getpixel((LEFT + 620, top + 465)) == FOOTER
         self.move((LEFT + 590, top + 290))
         self.wheel('down')
-        self.witness('scroll-down', lambda im: im.getpixel((LEFT + 620, top + 465)) == FOOTER, 15)
-        self.wheel('up')
-        self.witness('scroll-up', lambda im: notes(im, CONFIRMED), 15)
-        print('HTTP: external CSS, Noto glyphs, JS pointer/key events and wheel scroll', flush=True)
+        self.witness('scroll-down', scrolled, 15)
+        print('HTTP: external CSS, Noto glyphs, script rejection and wheel scroll', flush=True)
 
         self.chord('ctrl', 't')
         self.witness('new-tab', lambda im: im.getpixel((LEFT + 620, top + 465)) != PAPER)
@@ -257,23 +256,21 @@ class Browser(Windows):
         self.origins[80].resume.clear()
         self.address('http://host.test/stall', stall=True)
         self.chord('ctrl', 'w')
-        self.witness('restored-tab', lambda im: notes(im, CONFIRMED), 20)
-        # Launch another process while the first still has a modified DOM.
+        self.witness('restored-tab', scrolled, 20)
+        # Launch another process while the first still has a scrolled document.
         # The two windows deliberately occupy the same Home client rectangle.
         self.launch('Private Browser', 'private-')
         self.address('http://host.test/')
-        self.witness('private-fresh', lambda im: notes(im, INITIAL), 20)
-        self.click((LEFT + 90, top + 165))
-        self.witness('private-clicked', lambda im: notes(im, CHOSEN), 15)
+        self.witness('private-fresh', notes, 20)
         if os.getenv('BROWSER_DISK'):
             start = len(self.log)
             self.chord('ctrl', 's')
             self.logged('[WEB] download unavailable', start)
         self.close_window(top)
-        self.witness('retained-window', lambda im: notes(im, CONFIRMED), 20)
-        # Recheck JS state in the retained first document, not just old pixels.
-        self.key('r')
-        self.witness('restored-input', lambda im: notes(im, CHOSEN), 15)
+        self.witness('retained-window', scrolled, 20)
+        self.move((LEFT + 590, top + 290))
+        self.wheel('up')
+        self.witness('restored-input', notes, 15)
         self.close_window(top)
         self.witness('closed', lambda im: HomePanel.panel(im) and
                      im.getpixel((LEFT + 240, top + 176)) == (15, 15, 17))

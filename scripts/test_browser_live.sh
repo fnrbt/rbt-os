@@ -4,8 +4,8 @@
 # Fixture-only check (no VM): bash scripts/test_browser_live.sh fixtures "$WORKDIR"
 # WORKDIR=... OS_EFI=... HOME_RBO=... COMPOSIT_RBO=... BROWSER_IMAGE=... \
 #   [MEDIA_IMAGE=...] bash scripts/test_browser_live.sh
-# MEDIA_IMAGE enables stills + H.264/AAC through QEMU's HDA WAV backend.
-# BROWSER_AUDIO=0 tests silent video; BROWSER_MOVIE=0 tests only stills.
+# MEDIA_IMAGE enables stills + muted H.264. BROWSER_MOVIE=0 tests only stills.
+# BROWSER_AUDIO=1 needs an image with a JS compiler for the unmute gesture.
 # BROWSER_FONT can supply a local TTF instead of DejaVu Sans Mono.
 # BROWSER_STORAGE=1 provisions a fresh JFS disk for URL restore and Ctrl+S.
 set -euo pipefail
@@ -44,7 +44,7 @@ export BROWSER_FONT
 media=0
 if [[ -n ${MEDIA_IMAGE:-} || ${1:-} == fixtures ]]; then media=1; fi
 export BROWSER_MOVIE=${BROWSER_MOVIE:-$media}
-export BROWSER_AUDIO=${BROWSER_AUDIO:-$BROWSER_MOVIE}
+export BROWSER_AUDIO=${BROWSER_AUDIO:-0}
 case "$media$BROWSER_MOVIE$BROWSER_AUDIO" in
     000|100|110|111) ;;
     *) echo 'BROWSER_AUDIO=1 requires BROWSER_MOVIE=1 and MEDIA_IMAGE' >&2; exit 2 ;;

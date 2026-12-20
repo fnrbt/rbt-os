@@ -27,7 +27,7 @@ def browser(image, moved):
 
 
 def live_browser(ui, launch, logged):
-    from browser_live import CHOSEN, CONFIRMED, LEFT, PAPER, page_top
+    from browser_live import Browser, INITIAL, LEFT, PAPER, page_top
     from browser_live_site import notebook
 
     x, y = HOME
@@ -63,14 +63,13 @@ def live_browser(ui, launch, logged):
                           and im.getpixel((left + 8, top + 300)) == PAPER
                           and im.getpixel((x + LEFT + 8, top + 300)) != PAPER and im)
 
-    def note(im, color=CONFIRMED):
-        return (im.getpixel((left + 135, top + 176)) == color
-                and im.getpixel((left + 64, top + 240)) == PAPER)
+    def note(im, scrolled=True):
+        return (im.getpixel((left + 135, top + 176)) == (PAPER if scrolled else INITIAL)
+                and im.getpixel((left + 135, top + 90)) == (INITIAL if scrolled else PAPER))
 
-    ui.click((left + 90, top + 165))
-    ui.witness('browser-clicked', lambda im: note(im, CHOSEN), 15)
-    ui.key('k')
-    ui.witness('browser-confirmed', note, 15)
+    ui.move((left + 100, top + 160))
+    Browser.wheel(ui, 'down')
+    ui.witness('browser-scrolled', note, 15)
     return origin, note, arranged
 
 
@@ -181,16 +180,16 @@ def exercise_home(ui, texts):
 
     ui.linux_scanout('integrated', lambda im: siblings(im, live) and played(im))
     if live:
-        # Re-enter the same JS world after Linux and Dinah have taken input.
-        from browser_live import CHOSEN
+        from browser_live import Browser
         focus('home-after-linux', HOME, -2)
         focus('browser-return', origin)
-        ui.key('r')
-        ui.witness('browser-reopened-note', lambda im: played(im, CHOSEN), 15)
+        ui.move((origin[0] + 100, origin[1] + 222))
+        Browser.wheel(ui, 'up')
+        ui.witness('browser-reopened-note', lambda im: played(im, False), 15)
         start = len(ui.log)
         ui.click(close_point(origin))
         logged(start, b'[WEB] closed\n')
-        ui.linux_scanout('integrated-after-browser', lambda im: siblings(im) and not played(im, CHOSEN))
+        ui.linux_scanout('integrated-after-browser', lambda im: siblings(im) and not played(im, False))
 
     clients = set()
 
