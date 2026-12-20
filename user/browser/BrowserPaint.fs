@@ -6,13 +6,12 @@ module BrowserPaint
 let width = 320
 let height = 200
 
-let word (data: byte[]) i =
-    int data.[i] ||| (int data.[i+1] <<< 8) ||| (int data.[i+2] <<< 16) ||| (int data.[i+3] <<< 24)
+open Rbt.Stdlib
 
 // Decode exact integral binary64 values without a floating-point runtime.
 // The accepted magnitude is below 2^16; all other encodings return 65536.
 let private pixel data i =
-    let bits = (int64 (word data (i+4)) <<< 32) ||| (int64 (word data i) &&& 0xFFFFFFFFL)
+    let bits = BitConverter.ToInt64(data, i)
     let exponent = int ((bits >>> 52) &&& 2047L) - 1023
     if bits <<< 1 = 0L then 0
     elif exponent < 0 || exponent > 15 then 65536
@@ -24,7 +23,7 @@ let private pixel data i =
         elif bits < 0L then -(int n) else int n
 
 let draw (data: byte[]) size fill =
-    let count = if size < 4 || size > data.Length then -1 else word data 0
+    let count = if size < 4 || size > data.Length then -1 else BitConverter.ToInt32(data, 0)
     let mutable pos = 4
     let mutable rgb = -1
     let mutable valid = count > 0 && count <= 256

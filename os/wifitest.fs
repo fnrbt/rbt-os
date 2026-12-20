@@ -577,10 +577,12 @@ let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: 
                     endpointRevoke qc |> ignore
                     endpointRevoke ac |> ignore
 
-// Board composition: bind the specifically granted AX211 and MT7922 resources.
+// Board composition: bind the specifically granted Intel and MT7922 resources.
 // A test is an ordinary control peer of exactly one station, not a global admin.
 let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) =
-    let iwl = pciFindIds [| 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086 |] 0
+    // Linux pcie/drv.c Ty/So group. The CNVi function alone doesn't identify
+    // its radio; iwlMain checks both the MAC and the RF before loading firmware.
+    let iwl = pciFindIds [| 0x27258086; 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086; 0x54F08086; 0x7F708086 |] 0
     let mt = pciFindId 0x14C3 0x0616 0
     let iwlScript = wifiScript "opt/fsc/wifitest/iwl"
     let mtScript = wifiScript "opt/fsc/wifitest/mt7922"

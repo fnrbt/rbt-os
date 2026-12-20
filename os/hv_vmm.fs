@@ -825,17 +825,20 @@ let private hvPciConfigWrite (vm: KPtr) (slot: int) (off: int) (size: int) (valu
     if slot >= 0 then
         let old = pciCommand vm slot
         let reset = pciBridgeInReset vm
-        if pciConfigWrite vm slot off size value >= 0 then
-            if not reset && pciBridgeInReset vm then
-                let mutable child = 0
-                while child < PCI_SLOTS do
-                    if pciBehindBridge vm child && not (vmResetPciFunction vm child) then
-                        kWr64 vm (VM_STATE * 1<bytes>) 3L
-                    child <- child + 1
-            elif vmVirtioPciPresent vm slot then
-                let command = pciCommand vm slot
-                if command <> old then vPciVirtioCommand vm slot old command
-                elif off >= 0x50 && off < 0x68 then vPciVirtioSyncIntx vm slot
+        if pciConfigWrite vm slot off size value then
+            // ECAM and CONFIG_DATA writes are acknowledged, not posted. Do
+            // not return the vCPU to Linux until this function has retired.
+            if not (vmResetPciFunction vm slot) then kWr64 vm (VM_STATE * 1<bytes>) 3L
+        elif not reset && pciBridgeInReset vm then
+            let mutable child = 0
+            while child < PCI_SLOTS do
+                if pciBehindBridge vm child && not (vmResetPciFunction vm child) then
+                    kWr64 vm (VM_STATE * 1<bytes>) 3L
+                child <- child + 1
+        elif vmVirtioPciPresent vm slot then
+            let command = pciCommand vm slot
+            if command <> old then vPciVirtioCommand vm slot old command
+            elif off >= 0x50 && off < 0x68 then vPciVirtioSyncIntx vm slot
 
 let hvIoRead (vm: KPtr) (port: int) (size: int) : int64 =
     if port >= 0x3F8 && port <= 0x3FF then int64 (vUartRead vm (port - 0x3F8))
@@ -1839,7 +1842,11 @@ let private vcFreeze (vs: KPtr) (v: KPtr) (down: int) =
 let vcLoop (vs: KPtr) (v: KPtr) =
     let i = (int (kRd64 v (VC_ID * 1<bytes>)))
     let hz = vmHz vs
-    let quantum = (hz / 500L) * 1L<tsc>       // 2 ms on the host CPU, then yield
+    // A co-scheduled vCPU may be spinning on the guest lock held by a
+    // synchronous I/O issuer. Bound a full rotation of up to eight such
+    // vCPUs to 2 ms, rather than charging 2 ms per peer per port access.
+    let shared = kRd64 vs (VM_NVCPU * 1<bytes>) > int64 rtOnlineCpus
+    let quantum = (hz / (if shared then 4000L else 500L)) * 1L<tsc>
     let la = vmLapic vs i
     let down = (int (kRd64 v (VX_RING * 1<bytes>)))
     let mutable sliceEnd = cycles () + quantum
@@ -2837,7 +2844,9 @@ let hvVmmProc (boot: HvBootInput) (placement: int array) (disk: HvDiskPort optio
     let width = gpuMode &&& 0xFFFF
     let height = gpuMode >>> 16
     let standalone = match control with None -> true | Some _ -> false
-    let drainBuffers = desktop || Option.isSome sound
+    // Packet grants and the disk staging buffer also leave reusable runs
+    // in the allocator. Compare like-for-like free pages at both boundaries.
+    let drainBuffers = desktop || Option.isSome sound || ndPortValid network || Option.isSome disk
     if standalone && drainBuffers then bufPoolDrain ()
     let free0 = (pageFreeCount ())
     let guard0 = pageGuardTablePages

@@ -537,7 +537,8 @@ let gfxLogMirrorOn () =
 // back to the level firmware left; a no-op without a backlight.
 let gfxBrightnessDemo () =
     let orig = gpuBrightnessPct
-    if orig >= 0 then
+    // Firmware scanout is read-only until an explicit brightness request.
+    if orig >= 0 && gpuBackend <> 6 then
         let _ = gpuSetBrightness 30
         let _ = gpuSetBrightness 70
         let _ = gpuSetBrightness orig

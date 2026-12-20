@@ -84,10 +84,22 @@ class Windows(Drive):
         mark = f'word=0x000000000ce7000{"ab"[i]}'.encode()
         self.until(f'desktop {i} generation {generation}', lambda: self.log.count(mark) == generation, 45)
 
-    def click(self, point):
+    def click(self, point, button='left'):
         self.move(point)
-        self.button(True)
-        self.button(False)
+        self.button(True, button)
+        self.button(False, button)
+
+    def origin(self, i):
+        if self.linux:
+            return (24, 48) if i == 0 else (self.right, 48)
+        return (96, 96) if i == 0 else (self.right, 168)
+
+    def launch(self, i, key, app):
+        marker = re.compile(rb'\[COMP-LOG\] %d: Desktop: [^\n]*\\%s\.exe launched pid [1-9][0-9]*\b'
+                            % (10 + i, app.encode()))
+        start = len(self.log)
+        self.key(key)
+        self.until(f'desktop {i} {app} process', lambda: marker.search(self.log, start), 15)
 
     def arrange(self):
         # Keep the peer EDIT visible even when the left frame is on top.
@@ -102,7 +114,8 @@ class Windows(Drive):
     def focus(self, i):
         mark = f'{10+i}: Desktop: editor click'.encode()
         n = self.log.count(mark)
-        self.click(((265, 330), (self.right + 320, 335))[i])
+        # The foreground Calculator can cover the left 260 pixels.
+        self.click(((425, 330), (self.right + 320, 335))[i])
         self.until(f'editor {i} WM_LBUTTONDOWN', lambda: self.log.count(mark) > n, 5)
 
     def witness(self, name, accept, seconds=5):
@@ -114,9 +127,9 @@ class Windows(Drive):
         return self.until(name, check, seconds, .10)
 
     def editor_text(self, image, i, line=0):
-        x, y = ((34, 77), (1090, 77))[i] if self.linux else ((106, 125), (self.right + 10, 197))[i]
-        # EDIT's next caret starts 29 pixels below the old sample origin.
-        y += line * 31 - 2
+        x, y = self.origin(i)
+        x += 10
+        y += 27 + line * 31
         return image.crop((x, y, x + 345, y + 30)).convert('L')
 
     def observe(self, i, name, accept, line=0):
@@ -214,7 +227,7 @@ class Windows(Drive):
     def edit_paper(self, image):
         # Notepad uses CW_USEDEFAULT (3/4 of the work area in USER).
         # Sample beyond the short test lines, well within both left EDITs.
-        x = (34 if self.linux else 106) + 345
+        x = self.origin(0)[0] + 355
         column = image.crop((x, 0, x + 1, image.height)).convert('L').tobytes()
         mark = max(re.finditer(rb'\xff{160,}', column), key=lambda m: m.end() - m.start(), default=None)
         if mark is None:
@@ -243,11 +256,7 @@ class Windows(Drive):
         editor_ink = texts[0].point(INK)
         self.editor_ink(0, 'notepad-source', lambda im: same_ink(im, editor_ink))
         editor_paper = self.witness('notepad-before-launch', self.edit_paper)
-        start = len(self.log)
-        self.key('f7')
-        self.until('left Notepad launch PID', lambda: re.search(
-            rb'\[COMP-LOG\] 10: Desktop: [^\n]*notepad\.exe launched pid [1-9][0-9]*\b',
-            self.log[start:]), 15)
+        self.launch(0, 'f7', 'notepad')
 
         def launched(image):
             if (box := self.edit_paper(image)) and box[3] - box[1] > editor_paper[3] - editor_paper[1] + 24:
@@ -394,7 +403,7 @@ class Windows(Drive):
         print('Notepad: native resize and Go To worked; clipboard round trip stayed on the left desktop',
               flush=True)
 
-    def calculator(self, original):
+    def calculator(self, calc, original):
         self.focus(1)
         # Calibrate the right EDIT without putting the answer on its clipboard.
         self.edit_blank_line(1, 'calc-editor-before')
@@ -403,27 +412,11 @@ class Windows(Drive):
         self.key('delete')
         self.editor_ink(1, 'calc-editor-erased', blank_ink, 1)
 
-        start = len(self.log)
-        self.key('f6')
-        self.until('right Calculator process', lambda: re.search(
-            rb'\[COMP-LOG\] 11: Desktop: [^\n]*calc\.exe launched pid [1-9][0-9]*\b',
-            self.log[start:]), 10)
-        x, y = self.right, 48 if self.linux else 168
-        display = (x + 145, y + 46, x + 248, y + 64)
-
-        def ready(image):
-            # The LCD starts with one right-aligned digit and a decimal
-            # point. The editor underneath has ink only at the left edge.
-            lcd = image.crop(display)
-            bounds = lcd.convert('L').point(INK).getbbox()
-            if bounds and bounds[0] >= lcd.width - 12 and bounds[3] - bounds[1] >= 6:
-                return lcd
-
-        zero = self.witness('calc', ready, 10)
+        calc.start('calc')
         for key in ('7', 'asterisk', '6', 'ret'):
             self.key(key)
             self.pause(.3)
-        self.witness('result', lambda image: ImageChops.difference(zero, image.crop(display)).getbbox())
+        result = self.witness('result', lambda im: (lcd := calc.lcd(im)) != calc.zero and lcd)
 
         # Paste after closing Calculator: a changed LCD alone could also
         # have meant "76", or an error instead of a numeric result.
@@ -435,27 +428,28 @@ class Windows(Drive):
         self.editor_ink(1, 'calc-pasted', lambda im: same_ink(im, answer), 1)
         self.remove_last_line()
         print('Calculator: 7 * 6 copied as 42 into the right editor after close', flush=True)
+        return result
 
     def terminal(self, command, marker=None):
         self.click((1064, 437))
         start = len(self.log)
         for char in command:
-            self.key({' ': 'spc', '-': 'minus'}.get(char, char))
+            self.key({' ': 'spc', '-': 'minus', '=': 'equal'}.get(char, char))
             self.pause(.10)
         self.key('ret')
         if marker:
             self.until(command, lambda: marker in self.log[start:], 30)
 
-    def linux_scanout(self):
+    def linux_scanout(self, name):
         start = len(self.log)
-        self.terminal('snap', b'[G0] HV-DESKTOP-LEFT-SHA256 ')
+        self.terminal('alive', b'[G0] HV-DESKTOP-LEFT-SHA256 ')
         digest = re.search(rb'\[G0\] HV-DESKTOP-SHA256 ([0-9a-f]{64})', self.log[start:])
         if not digest:
             raise RuntimeError('missing Xorg frame digest')
         def matches(image):
             frame = image.crop((560, 448, 1360, 1048)).convert('RGB')
             return sha256(frame.tobytes()).hexdigest().encode() == digest[1]
-        self.witness('survivors', matches, 8)
+        self.witness(name, matches, 8)
 
     def run(self):
         for i in (0, 1):
@@ -485,30 +479,15 @@ class Windows(Drive):
         if os.getenv('NT_HOTKEYS') == '1':
             from engine_nt_hotkeys import check_hotkeys
             check_hotkeys(self, messages, texts)
-        if os.getenv('WINAPPS') == '1':
+        winapps = os.getenv('WINAPPS') == '1'
+        if winapps:
+            from engine_nt_apps import Calculator, winmine
             if os.getenv('NOTEPAD') == '1':
                 self.notepad(messages[0], texts)
             self.focus(0)
-            self.key('f5')
-            self.pause(2)
-            self.capture().save('winmine.png')
-            self.until('WinMine process', lambda: b'winmine.exe launched pid' in self.log, 5)
-            x, y = (24, 48) if self.linux else (96, 96)
-            board = (x + 8, y + 75, x + 152, y + 219)
-            covered = self.capture().crop(board)
-            self.click((x + 80, y + 147))
-            self.pause(.7)
-            played = self.capture()
-            if not ImageChops.difference(covered, played.crop(board)).getbbox():
-                raise RuntimeError('WinMine board did not respond')
-            played.save('played.png')
-            self.click((x + 23, y + 33))
-            self.pause(.6)
-            self.capture().save('options.png')
-            self.click((x + 47, y + 198))  # Options > Exit
-            self.pause(.7)
-            self.capture().save('exited.png')
-            self.calculator(texts[1].point(INK))
+            winmine(self, texts[0].point(INK))
+            calcs = [Calculator(self, i) for i in (0, 1)]
+            answer = self.calculator(calcs[1], texts[1].point(INK))
         # Give both instances distinct, proven clipboard contents regardless
         # of which optional apps ran. F12 must retire only its own clipboard.
         for i in (0, 1):
@@ -516,13 +495,25 @@ class Windows(Drive):
             self.clipboard_line(i, texts[i].point(INK), f'clipboard-seeded-{i}', seed=True)
         if self.linux:
             self.terminal('term', b'[G0] HV-DESKTOP-TERM')
+            # Only this interactive xterm shell knows the alias. Reopening a
+            # terminal (or rebooting Linux) cannot satisfy a later frame check.
+            self.terminal('alias alive=snap')
             self.capture().save('three.png')
+        if winapps:
+            for i, digit in enumerate(('3', '7')):
+                self.focus(i)
+                calcs[i].store(f'calc-first-{i}', digit)
         for i in (0, 1):
             other = 1 - i
-            self.focus(i)
-            self.pause(.5)
+            if winapps:
+                # F12 lands on a live, nonempty Calculator, not the launcher.
+                calcs[i].recall(f'calc-retiring-{i}')
+            else:
+                self.focus(i)
+            start = len(self.log)
             self.key('f12')
-            self.until('old engine retired', lambda: f'[PAGER] retired desktop mode={10+i}'.encode() in self.log, 10)
+            retired = f'[PAGER] retired desktop mode={10+i}'.encode()
+            self.until('old engine retired', lambda: self.log.find(retired, start) >= 0, 10)
             self.ready(i, 2)
             if i == 1 and not self.linux:
                 self.arrange()
@@ -533,28 +524,45 @@ class Windows(Drive):
             self.empty_clipboard(i, original, f'clipboard-reset-{i}')
             # Positive control in the new instance; also seed the next survivor.
             self.clipboard_line(i, original, f'clipboard-reseeded-{i}', seed=True)
+            if winapps:
+                calcs[i].store(f'calc-new-{i}', ('6', '4')[i])
+            if self.linux:
+                self.linux_scanout(f'linux-after-restart-{i}')
+            if winapps:
+                # Neither shell nor calculator has re-entered the peer digit.
+                # Its MR must restore it, then mouse-only arithmetic must draw
+                # the exact 42 previously verified via the EDIT clipboard.
+                peer = calcs[other]
+                peer.recall(f'calc-survived-{other}')
+                peer.multiply(f'calc-product-{other}', ('6', '7')[i], answer)
             self.focus(other)
             self.observe(other, f'survived-{other}', lambda im: sum(ImageChops.difference(im, texts[other]).histogram()[64:]) < 60)
             self.clipboard_line(other, texts[other].point(INK), f'clipboard-survived-{other}', seed=False)
             self.key('end')
             self.key('ret')
             self.write(other, 'still running', f'live-{other}', 1)
+            if winapps:
+                self.chord('alt', 'tab')
+                peer.expect(f'calc-switched-{other}', answer)
+                if i == 0:
+                    peer.clear('calc-hidden-again')
+                else:
+                    self.chord('alt', 'f4')
+                    self.editor_ink(other, 'calc-survivor-closed', lambda im: same_ink(im, texts[other].point(INK)))
+                print(f'Calculator {i} restarted empty; peer {other} recalled its memory and computed 42',
+                      flush=True)
             print(f'Desktop {i} restarted with an empty clipboard, desktop {other} retained '
                   'editor pixels and clipboard and took input', flush=True)
         self.pause(1.2)
+        if winapps:
+            if self.linux:
+                self.focus(0)
+                winmine(self)
+            calcs[1].recall('calc-final')
         if self.linux:
-            if os.getenv('WINAPPS') == '1':
-                # Launch on the new roots, not the pre-restart clients.
-                for i, key, app in ((0, 'f5', b'winmine'), (1, 'f6', b'calc')):
-                    self.focus(i)
-                    start = len(self.log)
-                    self.key(key)
-                    self.until(app.decode(), lambda: app + b'.exe launched pid' in self.log[start:], 10)
-                    self.pause(.9)
-                self.click((104, 195))
             self.terminal('uname -a')
             self.pause(.7)
-            self.linux_scanout()
+            self.linux_scanout('survivors')
             self.pause(2)
         self.click((1039, 37) if self.linux else (1111, 85))
         self.pause(.5)

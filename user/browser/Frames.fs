@@ -17,12 +17,14 @@ match App.EngineVm.tryOpenDocumentWithViewport("https://tile.invalid/", html, wi
 | Ok doc ->
     try
         use input = Console.OpenStandardInput()
-        use output = new BinaryWriter(Console.OpenStandardOutput())
+        use output = Console.OpenStandardOutput()
+        let header = Array.zeroCreate<byte> 4
         let sendFrame () =
             let frame = doc.Tick(width, height, 1., 0., 0.)
             // Equal chunk and payload limits ensure a single length-prefixed write.
             let writer = VmWire.createWriter 256 256 (fun data count ->
-                output.Write(uint32 count)
+                if not (Rbt.Stdlib.BitConverter.TryWriteBytes(header, count)) then failwith "Short frame header"
+                output.Write(header, 0, header.Length)
                 output.Write(data, 0, count)
                 output.Flush())
             VmWire.writeDrawOps writer (fun _ -> failwith "Unexpected image in tile") frame.Ops
@@ -30,10 +32,10 @@ match App.EngineVm.tryOpenDocumentWithViewport("https://tile.invalid/", html, wi
         sendFrame ()
         let mutable key = input.ReadByte()
         while key <> -1 do
-            if key = 0x20 then
-                let result = doc.Input(VmWire.KeyDown(" ", false, false))
-                if not result.Handled then failwith "Page did not handle Space"
-                doc.Input(VmWire.KeyUp(" ", false, false)) |> ignore
+            if key >= 32 && key < 127 then
+                let text = string (char key)
+                doc.Input(VmWire.KeyDown(text, false, false)) |> ignore
+                doc.Input(VmWire.KeyUp(text, false, false)) |> ignore
                 sendFrame ()
             key <- input.ReadByte()
     finally

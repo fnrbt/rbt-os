@@ -3,7 +3,9 @@
 # ENGINE_PAGES may name a prebuilt engine.pages from the same source as the EFI.
 # NT_DISKS=1 exercises real per-desktop raw storage and checks the stopped QEMU image.
 # NT_HOTKEYS=1 exercises desktop hotkeys before launching optional Win32 apps.
-# WINAPPS=1 NOTEPAD=1 includes fast Alt+Tab round trips and peer clipboard isolation.
+# WINAPPS=1 plays WinMine and exercises independent live Calculators across both F12s.
+# Add NOTEPAD=1 for fast Alt+Tab round trips and peer clipboard isolation.
+# LINUX_DESKTOP=1 checks the same xterm shell and Xorg scanout after each restart.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 : "${WORKDIR:=$ROOT/.cache/engine-windows-$$}"

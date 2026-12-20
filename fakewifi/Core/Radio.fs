@@ -119,7 +119,7 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
 
     let radioIf =
         { new IRadio with
-            member _.Name = "ax211"
+            member _.Name = if fw.Trans.Opts.Discrete then "ax210" else "ax211"
             member _.WouldAck(ra) =
                 let a = ra.ToArray()
                 fw.Alive && vifs.Values |> Seq.exists (fun v -> not (isNull v.Addr) && Mac.eq v.Addr a)

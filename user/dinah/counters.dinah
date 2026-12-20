@@ -63,9 +63,17 @@ fun endpoint(handle) {
   interfaces[key].direct.create(handle)
 }
 
+# Only the answers are discarded. The acknowledgement follows all sends.
+fun abandon(ticket) {
+  var ack = machine(ticket, 524288, 0)
+  check(ack == 0 && (status() == 0 || status() == 1), "cancel failed")
+  status() == 0
+}
+
 # Here the provider queues sends, not a local scheduler. A promised
 # receiver binds against the already discovered interface, never its ticket.
 fun promised(api, operation, resultKind, wrap) = shape((name, setter) -> do {
+  if !setter && name == "cancel" { return abandon }
   check(!setter && name == operation, "unsupported pipeline send")
   var {method, input, output} = signature(api.slots[name])
   check(output == resultKind, "unexpected pipeline result")
@@ -81,6 +89,7 @@ fun promised(api, operation, resultKind, wrap) = shape((name, setter) -> do {
 fun answer(ticket) {
   var code = null, value = null
   object {
+    cancel() = code eq null && abandon(ticket)
     wait() {
       if code eq null {
         value = machine(ticket, 262144, 0)
@@ -136,6 +145,16 @@ var next = eventual(modules).open("counter").add(-9)
 check(rejection(expired) == 1, "old ticket selected a new answer")
 check(selected.wait() == 42 && status() == 1, "lost cached answer")
 check(next.wait() == -9 && status() == 0, "stale wait disturbed next batch")
+
+var group = eventual(modules).open("counter")
+var discarded = group.add(8), sibling = group.add(13)
+check(discarded.cancel() && status() == 0, "cancel batch")
+var reused = eventual(modules).open("counter").add(21)
+check(!group.cancel() && status() == 1, "stale receiver cancelled new batch")
+check(rejection(discarded) == 1 && rejection(sibling) == 1, "cancel left live answers")
+check(reused.wait() == 21 && status() == 0, "cancel disturbed reuse")
+check(eventual(modules).open("missing").cancel(), "discard failed resolution")
+check(!selected.cancel() && selected.wait() == 42, "cancel changed cached result")
 
 var broken = eventual(modules).open("missing").add(1)
 check(rejection(broken) == 2 && status() == 2, "lost parent rejection")

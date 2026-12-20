@@ -16,10 +16,7 @@ type private State =
     { mutable Doc: Rope
       mutable Sel: Selection
       mutable Clipboard: Rope
-      History: UndoEntry option[]
-      mutable Past: int
-      mutable Future: int
-      mutable Next: int
+      History: History.History<UndoEntry>
       mutable Dragging: bool
       mutable FirstLine: int
       mutable FirstCol: int
@@ -29,32 +26,19 @@ type private State =
 // The history ring retains shared rope branches, never flattened copies of
 // the document. An edit after undo drops the abandoned redo branch.
 let private commit state edit =
-    let capacity = state.History.Length
-    for i = 1 to state.Future - 1 do
-        state.History.[(state.Next + i) % capacity] <- None
-    state.History.[state.Next] <- Some edit
-    state.Next <- (state.Next + 1) % capacity
-    state.Future <- 0
-    state.Past <- min capacity (state.Past + 1)
+    History.push state.History edit
     state.Doc <- edit.DocAfter
     state.Sel <- edit.SelAfter
     true
 
 let private restore state redo =
-    if (if redo then state.Future else state.Past) = 0 then false
-    else
-        let capacity = state.History.Length
-        let index = if redo then state.Next else (state.Next + capacity - 1) % capacity
-        match state.History.[index] with
-        | None -> failwith "editor history gap"
-        | Some edit ->
-            let delta = if redo then 1 else -1
-            state.Next <- (state.Next + capacity + delta) % capacity
-            state.Past <- state.Past + delta
-            state.Future <- state.Future - delta
-            state.Doc <- if redo then edit.DocAfter else edit.DocBefore
-            state.Sel <- if redo then edit.SelAfter else edit.SelBefore
-            true
+    let item = if redo then History.tryForward state.History else History.tryBack state.History
+    match item with
+    | None -> false
+    | Some edit ->
+        state.Doc <- if redo then edit.DocAfter else edit.DocBefore
+        state.Sel <- if redo then edit.SelAfter else edit.SelBefore
+        true
 
 let private insert state content = commit state (replaceSelection state.Doc state.Sel content)
 
@@ -203,7 +187,7 @@ let private paint state (canvas: Canvas) =
 let create () : App =
     let state =
         { Doc = Rope.ofString sample; Sel = collapsedCursor 0 0; Clipboard = Rope.empty
-          History = Array.zeroCreate 200; Past = 0; Future = 0; Next = 0
+          History = History.create 200
           Dragging = false; FirstLine = 0; FirstCol = 0; Rows = 1
           Glyphs = Array.init 95 (fun i -> string (char (32 + i))) }
     { Paint = paint state; Key = key state; Pointer = pointer state }

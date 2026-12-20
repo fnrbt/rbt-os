@@ -25,6 +25,7 @@ MODE = {
     "virgl": (
         b"[GPU-V] VIRGL accepted",
         b"[VIRGL] draw fenced readback PASS",
+        b"[RENDER-PROBE] VirGL scissor pixels PASS",
         b"[RENDER-PROBE] nested VirGL PASS",
     ),
 }
@@ -48,10 +49,17 @@ PATCHES = {
         (120, 136, "102040"),
         (262, 188, "102040"),
         (192, 138, "102040"),
-        (116, 216, "388cfa"),  # Clipped at the left edge.
+        (156, 158, "102040"),  # Above the scissored triangle.
+        (156, 165, "ff8000"),
+        (227, 188, "ff8000"),
+        (233, 188, "102040"),  # Triangle tip cut off on the right.
+        (122, 216, "102040"),  # Left of the scissored blue rect.
+        (129, 216, "388cfa"),
         (148, 214, "388cfa"),  # Rect over triangle.
         (180, 222, "64de95"),  # Last rect wins.
-        (245, 231, "64de95"),
+        (224, 222, "64de95"),
+        (233, 222, "102040"),  # Right and bottom of the green rect.
+        (218, 230, "102040"),
     ),
 }
 SIZE = (1024, 768)
@@ -296,8 +304,11 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
             drag(600, 130)
         key("spc")
         witness("browser-restored", lambda im: tiles(im, mint, bg) and (not combined or frame(im, True)))
+        key("r")
+        key("shift", "r")
+        witness("browser-shift", lambda im: tiles(im, bg, orange) and (not combined or frame(im, True)))
         key("esc")
-        witness("browser-closed", lambda im: im.getpixel((offset + 176, 196)) != mint
+        witness("browser-closed", lambda im: im.getpixel((offset + 336, 196)) != orange
                 and (not combined or frame(im, True)))
         print("WEB: live VM frames, Space round trip and close PASS", flush=True)
         if not combined:

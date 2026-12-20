@@ -142,9 +142,11 @@ let private bridge root serviceRoot tagged =
             while i < tickets.Length && tickets.[i] <> handle do i <- i + 1
         let queued = methodId &&& 131072L <> 0L
         let finish = methodId = 262144L
-        if methodId < 0L || methodId > 262144L then error badType
-        elif pending pipeline && not (queued || finish) then error denied
-        elif i = tickets.Length || (handle < 0L && not (queued || finish)) then error closed
+        let cancel = methodId = 524288L
+        let pipelineOp = queued || finish || cancel
+        if methodId < 0L || (methodId > 262144L && not cancel) then error badType
+        elif pending pipeline && not pipelineOp then error denied
+        elif i = tickets.Length || (handle < 0L && not pipelineOp) then error closed
         elif methodId = 1L then
             if i = 0 then error denied
             else
@@ -156,6 +158,7 @@ let private bridge root serviceRoot tagged =
                 match input with
                 | Error _ -> input
                 | _ when finish -> awaitAnswer pipeline handle
+                | _ when cancel -> cancelAnswer pipeline handle
                 | _ when queued ->
                     let receiver = if handle < 0L then Empty else imports.[i]
                     enqueue pipeline receiver handle id input
@@ -164,6 +167,7 @@ let private bridge root serviceRoot tagged =
             let output name bits =
                 if nameOut root dest name then ok bits else error badType
             match result with
+            | Empty when cancel -> ok 0L
             | Text name when id = 0 -> output name 0L
             | Description s -> output s.Name (int64 s.Id ||| (int64 s.Input <<< 16) ||| (int64 s.Output <<< 24))
             | Word n when not tagged || (n >= -0x4000000000000000L && n < 0x4000000000000000L) -> ok n

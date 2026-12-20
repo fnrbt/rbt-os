@@ -4,13 +4,17 @@ namespace FakeWifi
 open System
 
 type WifiOptions =
-    { /// PCI device id: 0x51F0 (ADL-P CNVi) or 0x7AF0 (ADL-S CNVi).
+    { /// PCI device id: TY (AX210) or an SO CNVi function (AX211).
       DeviceId: int
       Revision: int
       SubsysVendor: int
       SubsysDevice: int
       /// Decompressed firmware image the guest will load (the model's "personality").
       Firmware: string
+      /// Decompressed PNVM reference for checking the guest's DMA payloads.
+      Pnvm: string option
+      BlankRfId: bool
+      StrapMac: bool
       /// Station MAC address (OTP); None = from the QEMU mac= property.
       Mac: byte[] option
       /// Radio environment description (APs); "" = built-in default set.
@@ -24,11 +28,17 @@ type WifiOptions =
       /// Firmware host-command latency (ns).
       CmdLatencyNs: int64
       Verbose: bool }
+    member o.Discrete = o.DeviceId = 0x2725
+    member o.MacType = if o.Discrete then 0x42 else 0x37
+    member o.Model = if o.Discrete then "AX210" else "AX211"
+    // First Intel SKU in each linux-firmware GF PNVM, with words 1 and 2 zero.
+    member o.Sku = if o.Discrete then 0x610d0u else 0x610d1u
 
 module WifiOptions =
     let defaults =
         { DeviceId = 0x51F0; Revision = 0x01; SubsysVendor = 0x8086; SubsysDevice = 0x0090
           Firmware = "/lib/firmware/iwlwifi-so-a0-gf-a0-89.ucode"
+          Pnvm = None; BlankRfId = false; StrapMac = false
           Mac = None; Env = ""; RfKill = false; TraceCmds = false; TraceRegs = false
           CmdLatencyNs = 30_000L; Verbose = false }
 
@@ -61,12 +71,16 @@ module WifiOptions =
                 match (v ()).ToLowerInvariant() with
                 | "adl-p" -> o <- { o with DeviceId = 0x51F0 }
                 | "adl-s" -> o <- { o with DeviceId = 0x7AF0 }
+                | "ax210" -> o <- { o with DeviceId = 0x2725 }
                 | p -> failwith ("unknown platform " + p)
             | "--revision" -> o <- { o with Revision = int (parseInt (v ())) }
             | "--subsys" ->
                 let s = (v ()).Split(':')
                 o <- { o with SubsysVendor = int (parseInt ("0x" + s.[0])); SubsysDevice = int (parseInt ("0x" + s.[1])) }
             | "--fw" -> o <- { o with Firmware = v () }
+            | "--pnvm" -> o <- { o with Pnvm = Some(v ()) }
+            | "--blank-rf-id" -> o <- { o with BlankRfId = true }
+            | "--strap-mac" -> o <- { o with StrapMac = true }
             | "--mac" -> o <- { o with Mac = Some(parseMac (v ())) }
             | "--env" -> o <- { o with Env = v () }
             | "--env-file" -> o <- { o with Env = System.IO.File.ReadAllText(v ()).Trim() }

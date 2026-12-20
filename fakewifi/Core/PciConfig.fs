@@ -8,7 +8,7 @@ namespace FakeWifi
 
 open System
 
-type PciConfig(onFlr: unit -> unit, onPowerState: int -> int -> unit) =
+type PciConfig(discrete: bool, onFlr: unit -> unit, onPowerState: int -> int -> unit) =
     let cfg = Array.zeroCreate<byte> 4096
     let wmask = Array.zeroCreate<byte> 4096
     let w1c = Array.zeroCreate<byte> 4096
@@ -31,9 +31,9 @@ type PciConfig(onFlr: unit -> unit, onPowerState: int -> int -> unit) =
         put16 0xCC 0x0008                // PMCSR: D0, NoSoftRst+
         rw16 0xCC 0x0103
         w1c16 0xCC 0x8000
-        // 0x40 PCI Express v2, Root Complex Integrated Endpoint -> end
+        // PCI Express v2: discrete endpoint (TY) or integrated endpoint (SO).
         cfg.[0x40] <- 0x10uy; cfg.[0x41] <- 0x00uy
-        put16 0x42 0x0092                // version 2, device/port type 9 (RCiEP)
+        put16 0x42 (if discrete then 0x0002 else 0x0092)
         put32 0x44 0x10000000u           // DevCap: MPS 128, ExtTag-, RBE-, FLReset+
         put16 0x48 0x0C10                // DevCtl: RlxdOrd+ AuxPwr+ NoSnoop+, MPS 128, MRRS 128
         rw16 0x48 0x7CFF

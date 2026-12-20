@@ -2,11 +2,9 @@
 module Iwl
 
 // ============================================================================
-// Intel Wi-Fi 6E AX211 (CNVi 8086:51F0 ADL-P / 8086:7AF0 ADL-S, MAC SO + CRF
-// GF) driver proc (track WF).  Programming follows Linux iwlwifi (pcie/
-// ctxt-info-v2.c, pcie/gen1_2/*.c, mvm/*.c) for the firmware image
-// iwlwifi-so-a0-gf-a0-89.ucode (its CMD_VERSIONS table fixes the command
-// layouts used below).
+// Intel Wi-Fi 6E AX210 (discrete TY) and AX211 (CNVi SO/SOF), non-CDB GF.
+// Programming follows Linux iwlwifi (pcie/ctxt-info-v2.c, pcie/gen1_2/*.c,
+// fw/pnvm.c, mvm/*.c). The two -89 images have identical CMD_VERSIONS.
 //
 // One proc owns the device: PCI/MMIO, DMA rings, firmware boot (context info
 // v2: IML + DRAM sections + PNVM), the MVM host commands, the TX/RX data
@@ -27,12 +25,14 @@ let csrReset = 0x020
 let csrGpCntrl = 0x024
 let csrHwRev = 0x028
 let csrUcodeGp1Clr = 0x05c
+let private csrMboxSet = 0x088
+let private csrHwRfId = 0x09c
 let csrMacShadowCtrl = 0x0a8
 let csrCtxtInfoAddr = 0x118
 let csrImlDataAddr = 0x120
 let csrImlSize = 0x128
 let csrMacOtp0 = 0x380
-let csrMacOtp1 = 0x384
+let private csrMacStrap0 = 0x388
 let csrPrphWaddr = 0x444
 let csrPrphRaddr = 0x448
 let csrPrphWdat = 0x44c
@@ -84,6 +84,8 @@ type IwlState = {
     mutable MacLo: int
     mutable MacHi: int
     mutable HwRev: int
+    mutable Activated: bool
+    mutable FragmentedPnvm: bool
     mutable FwBuf: int
     mutable SecTab: KPtr
     mutable SecCount: int
@@ -163,6 +165,8 @@ let private newIwlState (ports: WfDriverPorts) =
       MacLo = 0
       MacHi = 0
       HwRev = 0
+      Activated = false
+      FragmentedPnvm = false
       FwBuf = 0
       SecTab = kptrNull
       SecCount = 0
@@ -263,26 +267,73 @@ let iwlPoll (state0: IwlState) (off: int) (mask: int) (want: int) (us: int) =
         else
             delayUs 10
             t <- t + 10
-    if (iwlR state0 off &&& mask) = want then 1 else ok
+    ok
 
-// NIC access (iwl_trans_grab_nic_access): MAC_ACCESS_REQ + clock ready
-let iwlGrab (state0: IwlState) =
-    iwlSetBit state0 csrGpCntrl gpMacAccessReq
-    iwlPoll state0 csrGpCntrl gpMacClockReady gpMacClockReady 20000
+// Linux iwl_pcie_set_hw_ready: don't reset a function still owned by CSME.
+let private iwlOwn (state0: IwlState) =
+    let own = 0x00400000
+    iwlSetBit state0 csrHwIfConfig own
+    let ready = iwlPoll state0 csrHwIfConfig own own 50
+    if ready = 1 then iwlSetBit state0 csrMboxSet (1 <<< 5)     // OS_ALIVE
+    ready
+
+let private iwlPrepare (state0: IwlState) =
+    let mutable ready = iwlOwn state0
+    if ready = 0 then
+        iwlSetBit state0 0x250 (1 <<< 31)                       // disable link power management
+        delayUs 1000
+        iwlSetBit state0 csrHwIfConfig (1 <<< 27)              // WAKE_ME
+        let mutable elapsed = 0
+        while ready = 0 && elapsed < 150000 do
+            ready <- iwlOwn state0
+            if ready = 0 then delayUs 200
+            elapsed <- elapsed + 200
+    ready
+
 let iwlRelease (state0: IwlState) = iwlClrBit state0 csrGpCntrl gpMacAccessReq
 
-let iwlPrphW (state0: IwlState) (addr: int) (v: int) =
-    let _ = iwlGrab state0
+// MAC_CLOCK_READY must be set *and* GOING_TO_SLEEP clear before HBUS access.
+let iwlGrab (state0: IwlState) =
+    iwlSetBit state0 csrGpCntrl gpMacAccessReq
+    delayUs 2
+    let ready = iwlPoll state0 csrGpCntrl (gpMacClockReady ||| 0x10) gpMacClockReady 15000
+    if ready = 0 then iwlRelease state0
+    ready
+
+let private iwlPrphWriteHeld (state0: IwlState) (addr: int) (v: int) =
     iwlW state0 csrPrphWaddr ((addr &&& 0xFFFFFF) ||| (3 <<< 24))
     iwlW state0 csrPrphWdat v
-    iwlRelease state0
 
-let iwlPrphR (state0: IwlState) (addr: int) =
-    let _ = iwlGrab state0
+let private iwlPrphReadHeld (state0: IwlState) (addr: int) =
     iwlW state0 csrPrphRaddr ((addr &&& 0xFFFFFF) ||| (3 <<< 24))
-    let v = iwlR state0 csrPrphRdat
-    iwlRelease state0
-    v
+    iwlR state0 csrPrphRdat
+
+let private iwlPrphW (state0: IwlState) (addr: int) (v: int) =
+    if iwlGrab state0 = 0 then 0
+    else
+        iwlPrphWriteHeld state0 addr v
+        iwlRelease state0
+        1
+
+let private iwlMacType (state0: IwlState) = (state0.HwRev >>> 4) &&& 0xFFF
+let private iwlGf = 0x10D
+
+// iwlwifi map_crf_id: only blank RF OTP permits using the peripheral ID.
+// A slave CRF or WFPM CDB bit needs a different image and two LMACs.
+let private iwlRfId (state0: IwlState) =
+    let rf = iwlR state0 csrHwRfId
+    if rf &&& 0xFFF000 <> 0 then rf
+    elif iwlGrab state0 = 0 then 0
+    else
+        let ctrl = prphUmac + 0xA03030
+        iwlPrphWriteHeld state0 ctrl (iwlPrphReadHeld state0 ctrl ||| (1 <<< 31))
+        let crf = iwlPrphReadHeld state0 0xA2B800
+        let otp = iwlPrphReadHeld state0 (prphUmac + 0xA03098)
+        iwlRelease state0
+        if crf &&& 0xFFF <> 0x410 then 0
+        else
+            let cdb = if crf &&& (1 <<< 19) <> 0 || otp &&& 0x10 <> 0 then 1 <<< 28 else 0
+            (iwlGf <<< 12) ||| cdb ||| ((crf >>> 16) &&& 0xF00)
 
 // ---------------------------------------------------------------- memory
 let iwlDma (bytes: int) : KPtr =
@@ -304,31 +355,70 @@ let iwlCmdVer (state0: IwlState) (grp: int) (cmd: int) (dflt: int) =
         i <- i + 4
     v
 
+// Both ucode and PNVM use dword-padded TLVs. Check the length before
+// rounding or advancing: these files arrive from a removable firmware disk.
+let private iwlTlvLen (bp: KPtr) (off: int) (size: int) =
+    let l = kRd32 bp ((off + 4) * 1<bytes>)
+    if l < 0 || l > ((size - off - 8) &&& ~~~3) then -1 else l
+
+let private iwlSecAppend (state0: IwlState) (d: KPtr) (len: int) =
+    let off = state0.SecCount * 16
+    kWrPtr state0.SecTab (off * 1<bytes>) (kAdd d 4<bytes>)
+    kWr64 state0.SecTab ((off + 8) * 1<bytes>) (int64 len)
+    state0.SecCount <- state0.SecCount + 1
+
 let iwlParseUcode (state0: IwlState) (h: int) =
     let bp = bufAddrK (bufH h)
     let size = bufLen h
     if size < 88 || kRd32 bp 0<bytes> <> 0 || kRd32 bp 4<bytes> <> 0x0a4c5749 then 0
     else
         state0.SecTab <- iwlDma 4096
+        // SOF uses the SO image; its PNVM HW_TYPE must still match SOF.
+        let imageMac = if iwlMacType state0 = 0x43 then 0x37 else iwlMacType state0
+        let mutable hw = false
+        let mutable version = false
+        let mutable valid = true
+        let mutable bank = 0
+        let mutable count = 0
         let mutable off = 88
-        while off + 8 <= size do
-            let t = kRd32 bp ((off) * 1<bytes>)
-            let l = kRd32 bp ((off + 4) * 1<bytes>)
+        while valid && off <= size - 8 do
+            let t = kRd32 bp (off * 1<bytes>)
+            let l = iwlTlvLen bp off size
             let d = kAdd bp ((off + 8) * 1<bytes>)
-            if t = 19 && state0.SecCount < 250 then
-                let so = kRd32 d 0<bytes>
-                kWrPtr state0.SecTab ((state0.SecCount * 16) * 1<bytes>) (kAdd d 4<bytes>)
-                kWr64 state0.SecTab ((state0.SecCount * 16 + 8) * 1<bytes>) (int64 (if so = iwlSepLmac || so = iwlSepPaging then -1 else l - 4))
-                state0.SecCount <- state0.SecCount + 1
-            if t = 52 then
-                state0.ImlAddr <- d
-                state0.ImlLen <- l
-            if t = 23 then state0.PhySku <- kRd32 d 0<bytes>
-            if t = 48 then
+            if l < 0 then valid <- false
+            elif t = 19 then
+                if l < 4 then valid <- false
+                else
+                    let so = kRd32 d 0<bytes>
+                    if so = iwlSepLmac || so = iwlSepPaging then
+                        valid <- count > 0 && ((bank = 0 && so = iwlSepLmac) || (bank = 1 && so = iwlSepPaging))
+                        if valid then
+                            iwlSecAppend state0 d -1
+                            bank <- bank + 1
+                            count <- 0
+                    elif count = 64 || l = 4 then valid <- false
+                    else
+                        iwlSecAppend state0 d (l - 4)
+                        count <- count + 1
+            elif t = 23 then
+                if l <> 4 then valid <- false else state0.PhySku <- kRd32 d 0<bytes>
+            elif t = 30 then
+                if l <> 8 then valid <- false
+                elif kRd32 d 0<bytes> = 1 then
+                    // IWL_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG = bit 32
+                    state0.FragmentedPnvm <- kRd32 d 4<bytes> &&& 1 <> 0
+            elif t = 36 then version <- l >= 12 && kRd32 d 0<bytes> = 89
+            elif t = 48 then
+                valid <- l % 4 = 0
                 state0.CmdVerTab <- d
                 state0.CmdVerLen <- l
+            elif t = 52 then
+                state0.ImlAddr <- d
+                state0.ImlLen <- l
+            elif t = 58 then
+                hw <- l >= 4 && kRd16 d 0<bytes> = imageMac && kRd16 d 2<bytes> = iwlGf
             off <- off + 8 + ((l + 3) &&& ~~~3)
-        if state0.SecCount > 0 && state0.ImlLen > 0 then 1 else 0
+        if valid && off = size && hw && version && bank = 2 && state0.ImlLen > 0 && state0.CmdVerLen > 0 then 1 else 0
 
 // Copy sections [from, first separator) into their own DMA chunks; their
 // addresses go to the dram array at scratch + arrOff.  Returns the index
@@ -564,7 +654,7 @@ let iwlOnAlive (state0: IwlState) (pl: KPtr) =
 let iwlOnNotif (state0: IwlState) (grp: int) (cmd: int) (pl: KPtr) (plen: int) =
     let legacy = grp = 0 || grp = 1
     if legacy && cmd = 0xc1 then iwlOnRxMpdu state0 pl plen
-    elif legacy && cmd = 1 then iwlOnAlive state0 pl
+    elif legacy && cmd = 1 && plen >= 128 then iwlOnAlive state0 pl
     elif legacy && cmd = 4 then state0.InitDone <- 1
     elif grp = grpRegNvm && cmd = 0xfe then state0.PnvmDone <- 1
     elif legacy && cmd = 0x0f && plen >= 7 && state0.Scanning = 1 && kRd32 pl 0<bytes> = state0.ScanUid then
@@ -681,12 +771,39 @@ let iwlCtxtBuild (state0: IwlState) =
     state0.Iml <- iwlDma state0.ImlLen
     kCopy state0.Iml state0.ImlAddr ((state0.ImlLen) * 1<bytes>)
 
-// apm init + context-info kick (iwl_trans_pcie_gen2_start_fw for AX210)
+let private iwlReset (state0: IwlState) =
+    iwlSetBit state0 csrReset 0x80                            // SW_RESET
+    delayUs 5000
+
+// A failed PNVM or registration can leave firmware running. Stop the
+// bus master before the owning proc and its DMA buffers go away.
+let private iwlDeactivate (state0: IwlState) =
+    if state0.Activated then
+        iwlW state0 csrIntMask 0
+        iwlW state0 csrInt -1
+        iwlW state0 csrFhIntStatus -1
+        iwlSetBit state0 csrReset 0x200                      // STOP_MASTER
+        if iwlPoll state0 csrReset 0x100 0x100 100 = 0 then iwlFail state0 "DMA stop timeout"
+        iwlReset state0
+        iwlClrBit state0 csrGpCntrl gpInitDone
+        state0.Activated <- false
+
+// iwl_pcie_gen2_apm_init: reset only after ownership, then re-acquire
+// before activating the MAC. Never publish host DMA on a clock timeout.
+let private iwlActivate (state0: IwlState) =
+    if iwlPrepare state0 = 0 then 0
+    else
+        iwlReset state0
+        if iwlPrepare state0 = 0 then 0
+        else
+            state0.Activated <- true
+            iwlSetBit state0 0x100 0x00800000                  // L1A_NO_L0S_RX
+            iwlSetBit state0 0x240 (0xFFFF <<< 16)             // FH wait threshold
+            iwlSetBit state0 csrHwIfConfig 0x80000             // HAP_WAKE
+            iwlSetBit state0 csrGpCntrl gpInitDone
+            iwlPoll state0 csrGpCntrl gpMacClockReady gpMacClockReady 25000
+
 let iwlStartFw (state0: IwlState) =
-    iwlW state0 csrReset 0x80                                   // SW_RESET
-    delayUs 2000
-    iwlSetBit state0 csrGpCntrl gpInitDone
-    if iwlPoll state0 csrGpCntrl gpMacClockReady gpMacClockReady 25000 = 0 then iwlFail state0 "MAC clock not ready"
     iwlW state0 csrInt -1
     iwlW state0 csrUcodeGp1Clr (2 ||| 4)                        // SW_BIT_RFKILL | CMD_BLOCKED
     iwlW state0 csrInt -1
@@ -699,45 +816,77 @@ let iwlStartFw (state0: IwlState) =
     iwlW64 state0 csrImlDataAddr (dmaOfKva state0.Iml)
     iwlW state0 csrImlSize state0.ImlLen
     iwlSetBit state0 csrHwIfConfig 2                            // CSR_AUTO_FUNC_BOOT_ENA
-    iwlPrphW state0 prphCpuInitRun 1
-    iwlWaitUntil state0 3000 (fun () -> state0.Alive <> 0)
+    if iwlPrphW state0 prphCpuInitRun 1 = 0 then 0
+    else iwlWaitUntil state0 3000 (fun () -> state0.Alive <> 0)
 
-// PNVM: the payload chunks of the SKU section matching ALIVE's sku_id, contiguous
+// Linux fw/pnvm.c: one SKU section, potentially several HW_TYPE records.
+// Reuse the host-only ucode section table after ALIVE. The firmware is
+// running from separate DMA copies, not this table.
+let private iwlSelectPnvm (state0: IwlState) =
+    let bp = bufAddrK (bufH state0.PnvmBuf)
+    let size = bufLen state0.PnvmBuf
+    let mutable inSku = false
+    let mutable hw = false
+    let mutable valid = true
+    let mutable doneSku = false
+    let mutable off = 0
+    state0.SecCount <- 0
+    while valid && not doneSku && off <= size - 8 do
+        let t = kRd32 bp (off * 1<bytes>)
+        let l = iwlTlvLen bp off size
+        let d = kAdd bp ((off + 8) * 1<bytes>)
+        if l < 0 then valid <- false
+        elif t = 64 then
+            if hw && state0.SecCount > 0 then doneSku <- true
+            elif l < 12 then valid <- false
+            else
+                state0.SecCount <- 0
+                hw <- false
+                inSku <- kRd32 d 0<bytes> = state0.SkuA && kRd32 d 4<bytes> = state0.SkuB && kRd32 d 8<bytes> = state0.SkuC
+        elif inSku && t = 58 then
+            if l < 4 then valid <- false
+            elif kRd16 d 0<bytes> = iwlMacType state0 && kRd16 d 2<bytes> = iwlGf then hw <- true
+        elif inSku && t = 19 then
+            if l < 4 then valid <- false
+            elif kRd32 d 0<bytes> <> ((0xDDDD <<< 16) ||| 0xEEEE) then
+                if l = 4 || state0.SecCount = 64 then valid <- false
+                else iwlSecAppend state0 d (l - 4)
+        off <- off + 8 + ((l + 3) &&& ~~~3)
+    valid && (doneSku || off = size) && hw && state0.SecCount > 0
+
 let iwlLoadPnvm (state0: IwlState) =
-    if state0.PnvmBuf <= 0 then 0
+    if state0.PnvmBuf <= 0 || not (iwlSelectPnvm state0) then 0
+    elif not state0.FragmentedPnvm && state0.SecCount <> 2 then 0
     else
-        let bp = bufAddrK (bufH state0.PnvmBuf)
-        let size = bufLen state0.PnvmBuf
-        state0.PnvmDma <- iwlDma (size + 4096)
-        let mutable inSku = 0
         let mutable used = 0
-        let mutable chunks = 0
-        let mutable off = 0
-        while off + 8 <= size do
-            let t = kRd32 bp ((off) * 1<bytes>)
-            let l = kRd32 bp ((off + 4) * 1<bytes>)
-            let d = kAdd bp ((off + 8) * 1<bytes>)
-            if t = 64 then
-                inSku <- if kRd32 d 0<bytes> = state0.SkuA && kRd32 d 4<bytes> = state0.SkuB && kRd32 d 8<bytes> = state0.SkuC then 1 else 0
-            if t = 19 && inSku = 1 && l > 4 then
-                kCopy (kAdd state0.PnvmDma ((used) * 1<bytes>)) (kAdd d 4<bytes>) ((l - 4) * 1<bytes>)
-                used <- used + l - 4
-                chunks <- chunks + 1
-            off <- off + 8 + ((l + 3) &&& ~~~3)
+        let mutable i = 0
+        while i < state0.SecCount do
+            used <- used + iwlSecLen state0 i
+            i <- i + 1
+        // ctxt-info-v2.c: fragmented images point at an array of LE64 DMA
+        // addresses, not at the first payload. Size is still the byte sum.
+        state0.PnvmDma <- iwlDma (if state0.FragmentedPnvm then 512 else used)
+        let mutable pos = 0
+        i <- 0
+        while i < state0.SecCount do
+            let len = iwlSecLen state0 i
+            let dest = if state0.FragmentedPnvm then iwlDma len else kAdd state0.PnvmDma (pos * 1<bytes>)
+            kCopy dest (iwlSecAddr state0 i) (len * 1<bytes>)
+            if state0.FragmentedPnvm then iwlDmaPut state0.PnvmDma (8 * i) dest
+            pos <- pos + len
+            i <- i + 1
         iwlTag ()
         putS "PNVM "
-        putd chunks
-        putS " chunks "
+        putd state0.SecCount
+        putS (if state0.FragmentedPnvm then " segments " else " chunks ")
         putd used
         putS " bytes for sku "
         putx32 state0.SkuA
         nl ()
-        if used = 0 then 0
-        else
-            iwlDmaPut state0.Scratch 16 state0.PnvmDma
-            kWr32 state0.Scratch 24<bytes> used
-            iwlPrphW state0 prphDoorbellIsr6 doorbellPnvm
-            iwlWaitUntil state0 1000 (fun () -> state0.PnvmDone = 1)
+        iwlDmaPut state0.Scratch 16 state0.PnvmDma
+        kWr32 state0.Scratch 24<bytes> used
+        if iwlPrphW state0 prphDoorbellIsr6 doorbellPnvm = 0 then 0
+        else iwlWaitUntil state0 1000 (fun () -> state0.PnvmDone = 1)
 
 // ---------------------------------------------------------------- MVM init commands
 let iwlInitCmds (state0: IwlState) =
@@ -1115,37 +1264,67 @@ let iwlSecKey (state0: IwlState) (cipher: int) (idx: int) (flags: int) (key: KPt
     if ok = 1 then 0 else 1
 
 // ---------------------------------------------------------------- bring-up
-let iwlReadMac (state0: IwlState) =
-    let _ = iwlGrab state0
-    let a = iwlR state0 csrMacOtp0
-    let b = iwlR state0 csrMacOtp1
-    iwlRelease state0
+// iwl_set_hw_address_from_csr: an OEM strap overrides the factory OTP.
+let private iwlReadMacAt (state0: IwlState) (reg: int) =
+    let a = iwlR state0 reg
+    let b = iwlR state0 (reg + 4)
     state0.MacLo <- ((a >>> 24) &&& 0xFF) ||| (((a >>> 16) &&& 0xFF) <<< 8) ||| (((a >>> 8) &&& 0xFF) <<< 16) ||| ((a &&& 0xFF) <<< 24)
     state0.MacHi <- ((b >>> 8) &&& 0xFF) ||| ((b &&& 0xFF) <<< 8)
+    state0.MacLo &&& 1 = 0 && (state0.MacLo <> 0 || state0.MacHi <> 0)
 
-// Returns 1 when the firmware is up and configured
-let iwlBringUp (state0: IwlState) =
+let private iwlIdentify (state0: IwlState) =
     state0.HwRev <- iwlR state0 csrHwRev
+    let mac = iwlMacType state0
+    let ty = state0.Ports.Radio.DeviceId = 0x2725
+    let compatible = if ty then mac = 0x42 else mac = 0x37 || mac = 0x43
     iwlTag ()
     putS "dev 8086:"
     putx16 state0.Ports.Radio.DeviceId
     putS " hw_rev "
     putx32 state0.HwRev
     nl ()
-    iwlReadMac state0
-    iwlTag ()
-    putS "mac "
-    putMac state0.MacLo state0.MacHi
-    putS (if state0.Ports.Radio.Msi then " MSI\n" else " polled\n")
-    let firmware = fwClientOpen state0.Ports.Firmware
-    state0.FwBuf <- fwLoad firmware "iwlwifi-so-a0-gf-a0-89.ucode" 120000000
-    state0.PnvmBuf <- fwLoad firmware "iwlwifi-so-a0-gf-a0.pnvm" 120000000
+    if not compatible then
+        iwlFail state0 "unsupported MAC for PCI function"
+        false
+    elif iwlActivate state0 = 0 then
+        iwlFail state0 "NIC ownership or MAC clock timeout"
+        false
+    else
+        let rf = iwlRfId state0
+        iwlTag ()
+        putS "rf_id "
+        putx32 rf
+        nl ()
+        if (rf >>> 12) &&& 0xFFF <> iwlGf || rf &&& (1 <<< 28) <> 0 then
+            iwlFail state0 "unsupported radio (requires non-CDB GF)"
+            false
+        elif not (iwlReadMacAt state0 csrMacStrap0 || iwlReadMacAt state0 csrMacOtp0) then
+            iwlFail state0 "no valid strap or OTP MAC"
+            false
+        else true
+
+// Returns 1 when the firmware is up and configured
+let iwlBringUp (state0: IwlState) =
+    let identified = iwlIdentify state0
+    if identified then
+        let ty = iwlMacType state0 = 0x42
+        let image = if ty then "iwlwifi-ty-a0-gf-a0-89.ucode" else "iwlwifi-so-a0-gf-a0-89.ucode"
+        let pnvm = if ty then "iwlwifi-ty-a0-gf-a0.pnvm" else "iwlwifi-so-a0-gf-a0.pnvm"
+        iwlTag ()
+        putS (if ty then "AX210 mac " else "AX211 mac ")
+        putMac state0.MacLo state0.MacHi
+        putS (if state0.Ports.Radio.Msi then " MSI " else " polled ")
+        putS image
+        nl ()
+        let firmware = fwClientOpen state0.Ports.Firmware
+        state0.FwBuf <- fwLoad firmware image 120000000
+        if state0.FwBuf > 0 then state0.PnvmBuf <- fwLoad firmware pnvm 120000000
+        if state0.FwBuf <= 0 then iwlFail state0 image
+        elif state0.PnvmBuf <= 0 then iwlFail state0 pnvm
     fwClosePort state0.Ports.Firmware
-    if state0.FwBuf <= 0 then
-        iwlFail state0 "no firmware image (ESP:/firmware/iwlwifi-so-a0-gf-a0-89.ucode)"
-        0
+    if not identified || state0.FwBuf <= 0 || state0.PnvmBuf <= 0 then 0
     elif iwlParseUcode state0 state0.FwBuf = 0 then
-        iwlFail state0 "bad ucode image"
+        iwlFail state0 "invalid or incompatible ucode image"
         0
     else
         iwlTag ()
@@ -1325,3 +1504,4 @@ let iwlMain (ports: WfDriverPorts) =
         iwlTag ()
         putS "bring-up FAILED\n"
     else iwlServe state0
+    iwlDeactivate state0

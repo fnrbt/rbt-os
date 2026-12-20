@@ -201,8 +201,8 @@ class Drive:
             self.pointer = x + dx, y + dy
             self.pointer_on = True
 
-    def button(self, down):
-        self.input({'type': 'btn', 'data': {'button': 'left', 'down': down}})
+    def button(self, down, button='left'):
+        self.input({'type': 'btn', 'data': {'button': button, 'down': down}})
         self.drain_ps2()
         self.pointer_on = True
 

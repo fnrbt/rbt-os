@@ -2,10 +2,11 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
-    <BrowserBin>../../../browser/app/bin/Debug/net10.0</BrowserBin>
+    <BrowserBin Condition="'$(BrowserBin)' == ''">../../../browser/app/bin/Debug/net10.0</BrowserBin>
     <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../../rbt-compiler/stdlib/Rbt.Stdlib.fsproj" />
     <Reference Include="$(BrowserBin)/*.dll" />
     <Compile Include="Frames.fs" />
   </ItemGroup>

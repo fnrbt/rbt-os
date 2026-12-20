@@ -160,6 +160,7 @@ if modules := os.environ.get("HV_MODULE_DIR"):
 for var, name in [("HV_TEST_SCRIPT", "hvtest.sh"), ("HV_DISK_TEST_SCRIPT", "hvtest-disk.sh"),
                   ("HV_EDU_PROBE", "edu"), ("HV_EGRESS_PEER", "hv-egress-peer"),
                   ("HV_PCI_PROBE", "pci-probe"), ("HV_MSI_PROBE", "hv-msix"),
+                  ("HV_RESET_PROBE", "pci-reset"),
                   ("HV_AGENT13_BIN", "agent13"), ("HV_AGENT13_APP", "agent13-app"),
                   ("HV_LIFECYCLE_SCRIPT", "hv-lifecycle.sh")]:
     if extra := os.environ.get(var):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux oracle for the fakewifi AX211 model: boot a busybox initrd guest with
+# Linux oracle for the fakewifi AX210/AX211 model: boot a busybox initrd guest with
 # the host's iwlwifi/iwlmvm (+ cfg80211/mac80211, iw, wpa_supplicant) on the
 # fsc-pci-model device (+ QEMU user-net as the APs' uplink), run the Wi-Fi
 # acceptance sequence (iwl_guest.sh), then judge with iwl_verdict.py.
@@ -8,7 +8,7 @@
 #   NAME        run dir fakewifi/runs/<NAME> (default iwl-<pid>)
 #   MACHINE     pc (default) | q35
 #   SMP         guest CPUs (default 2)
-#   PLATFORM    adl-p (51F0, default) | adl-s (7AF0)
+#   IWL_PLATFORM (or PLATFORM) adl-p (51F0, default) | adl-s (7AF0) | ax210 (2725)
 #   APPEND      extra kernel cmdline
 #   ICOUNT      default shift=1,sleep=off; off = none
 #   TESTS       space list (default "probe up scan"); auth-recovery tests WPA2 and WPA3
@@ -31,7 +31,7 @@ source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 NAME="${NAME:-iwl-$$}"
 MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
-PLATFORM="${PLATFORM:-adl-p}"
+PLATFORM="${IWL_PLATFORM:-${PLATFORM:-adl-p}}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
 TESTS="${TESTS:-probe up scan}"
 TIMEOUT="${TIMEOUT:-900}"
@@ -45,8 +45,13 @@ W="$(cd "$W" && pwd)"
 LOG="$W/serial.log"
 MON="$(sock_dir "$W")/monitor.sock"
 MAC="${MAC:-00:93:37:a2:11:01}"
-FWN=iwlwifi-so-a0-gf-a0-89.ucode
-PNVM=iwlwifi-so-a0-gf-a0.pnvm
+case "$PLATFORM" in
+    adl-p|adl-s) FAMILY=so ;;
+    ax210) FAMILY=ty ;;
+    *) echo "unknown iwl platform: $PLATFORM" >&2; exit 2 ;;
+esac
+FWN=iwlwifi-$FAMILY-a0-gf-a0-89.ucode
+PNVM=iwlwifi-$FAMILY-a0-gf-a0.pnvm
 FWD="$FW_DIR/intel/iwlwifi"
 
 KC="${VMLINUZ:-/boot/vmlinuz-$KVER}"
@@ -80,7 +85,8 @@ for m in lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211 crypto/c
     zstd -q -d -c "$f" >"$I/mods/$(basename "$m").ko"
 done
 cp "$W/$FWN" "$I/lib/firmware/$FWN"
-zstd -q -d -c "$FWD/$PNVM.zst" >"$I/lib/firmware/$PNVM"
+zstd -q -d -c "$FWD/$PNVM.zst" >"$W/$PNVM" || { echo "no firmware $PNVM" >&2; exit 3; }
+ln "$W/$PNVM" "$I/lib/firmware/$PNVM"
 for r in regulatory.db regulatory.db.p7s; do [[ -r $FW_DIR/$r ]] && cp "$FW_DIR/$r" "$I/lib/firmware/"; done
 cp "$H/iwl_guest.sh" "$I/bin/iwl_guest.sh"
 cp "$H/auth_recovery.sh" "$I/bin/auth_recovery.sh"
@@ -114,7 +120,7 @@ chmod +x "$I/init"
 (cd "$I" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 >"$W/initrd.cpio.gz")
 rm -rf "$I"
 
-ARGS="--fw $W/$FWN --platform $PLATFORM ${MODEL_ARGS:-}"
+ARGS="--fw $W/$FWN --pnvm $W/$PNVM --platform $PLATFORM ${IWL_MODEL_ARGS:-${MODEL_ARGS:-}}"
 # radio environment: the default four APs, plus the fsc-roam pair (strong 2.4 GHz,
 # weak 5 GHz, same SSID/PSK) when the roam test runs (same spec as X2's MT7922 run)
 ENV_SPEC="${ENV_SPEC:-}"
@@ -122,7 +128,9 @@ if [[ -z "$ENV_SPEC" && " $TESTS " == *" roam "* ]]; then
     ENV_SPEC="ssid=fsc-open,ch=6,sec=open,bssid=02:f5:c0:00:00:01;ssid=fsc-wpa2,ch=36,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:00:02;ssid=fsc-wpa3,ch=149,sec=wpa3:fsc-sae-password,bssid=02:f5:c0:00:00:03;ssid=fsc-6g,ch=6g:37,sec=wpa3:fsc-sae-password,bssid=02:f5:c0:00:00:04,pwe=1;ssid=fsc-roam,ch=1,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:01:01,power=20;ssid=fsc-roam,ch=44,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:01:02,power=12"
 fi
 [[ -n "$ENV_SPEC" ]] && { printf '%s\n' "$ENV_SPEC" >"$W/env.txt"; ARGS="$ARGS --env-file $W/env.txt"; }
-DEVPROPS="model=$W/model.so,netdev=n0,mac=$MAC,log=$W/model.log,addr=14.3"
+SLOT=14.3
+[[ "$PLATFORM" = ax210 ]] && SLOT=08.0
+DEVPROPS="model=$W/model.so,netdev=n0,mac=$MAC,log=$W/model.log,addr=$SLOT"
 FW=()
 [[ "$MACHINE" = q35 ]] && FW=(-bios "$OVMF_FD")
 ICARGS=(); [[ -n "$ICOUNT" ]] && ICARGS=(-icount "$ICOUNT")
@@ -138,15 +146,15 @@ start=$(date +%s.%N)
 : >"$LOG"
 python3 -I "$ROOT/fakewifi/Mt7922/harness/mt7922_ctl.py" "$LOG" "$MON" wifi0 "$W/ctl.log" 2>>"$W/ctl.log" &
 ctlpid=$!
-"$ROOT/tools/build/b" vm --max "$TIMEOUT" --tag "fakewifi AX211 $NAME" -- "${CMD[@]}" </dev/null >"$LOG" 2>"$W/qemu.stderr"
+"$ROOT/tools/build/b" vm --max "$TIMEOUT" --tag "fakewifi $PLATFORM $NAME" -- "${CMD[@]}" </dev/null >"$LOG" 2>"$W/qemu.stderr"
 qrc=$?
 kill $ctlpid 2>/dev/null; wait $ctlpid 2>/dev/null
 end=$(date +%s.%N)
 elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
 echo "workdir=$W machine=$MACHINE smp=$SMP platform=$PLATFORM icount=${ICOUNT:-off} qemu_rc=$qrc elapsed=${elapsed}s"
-python3 -I "$H/iwl_verdict.py" "$W" --tests "$TESTS" --json "$W/verdict.json" | tee "$W/verdict.txt"
+python3 -I "$H/iwl_verdict.py" "$W" --tests "$TESTS" --firmware "$FWN" --json "$W/verdict.json" | tee "$W/verdict.txt"
 rc=${PIPESTATUS[0]}
 echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
 echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"
-rm -f "$W/initrd.cpio.gz" "$W/model.so" "$W/$FWN" "$MON"
+rm -f "$W/initrd.cpio.gz" "$W/model.so" "$W/$FWN" "$W/$PNVM" "$MON"
 exit $rc

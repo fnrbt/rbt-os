@@ -1,0 +1,10 @@
+os/addr_k.fs
+os/input.fs
+os/acpi_scan.fs
+os/lpss_i2c.fs
+os/pch_gpio.fs
+os/amd_fch.fs
+os/touchpad_gesture.fs
+os/i2c_hid.fs
+os/elan_i2c.fs
+os/touchpad.fs

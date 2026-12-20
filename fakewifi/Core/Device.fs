@@ -1,5 +1,4 @@
-/// Intel Wi-Fi 6E AX211 (CNVi, PCI 8086:51F0 ADL-P / 8086:7AF0 ADL-S, MAC
-/// SO + CRF GF) as Linux iwlwifi/iwlmvm sees it.
+/// Intel Wi-Fi 6E AX210 (TY/GF) and AX211 (SO/GF) as iwlwifi/iwlmvm sees them.
 namespace FakeWifi
 
 open System
@@ -36,7 +35,7 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
     do env.Build()
     let radio = Radio(fw, env, mac)
     do
-        pci <- PciConfig((fun () -> log 0 "FLR"; trans.DeviceReset()), (fun o n -> log 0 ($"power D{o} -> D{n}")))
+        pci <- PciConfig(opts.Discrete, (fun () -> log 0 "FLR"; trans.DeviceReset()), (fun o n -> log 0 ($"power D{o} -> D{n}")))
         trans.OnFwStart <- (fun () -> fw.Start())
         trans.OnFwStop <- (fun () -> fw.Stop(); radio.Reset())
         trans.OnDoorbell <- (fun v -> fw.Doorbell v)
@@ -46,7 +45,7 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
         Mvm.registerConfig fw
         Ops.register fw radio
         Sta.register fw radio
-        log 0 ($"AX211 8086:{opts.DeviceId:x4} rev {opts.Revision:x2} subsys {opts.SubsysVendor:x4}:{opts.SubsysDevice:x4} fw {ucode.Human} ({ucode.VersionString}) {ucode.CmdVersions.Count} cmd versions mac {Le.mac mac 0}")
+        log 0 ($"{opts.Model} 8086:{opts.DeviceId:x4} rev {opts.Revision:x2} subsys {opts.SubsysVendor:x4}:{opts.SubsysDevice:x4} fw {ucode.Human} ({ucode.VersionString}) {ucode.CmdVersions.Count} cmd versions mac {Le.mac mac 0}")
 
     member _.VendorId = 0x8086
     member _.DeviceId = opts.DeviceId

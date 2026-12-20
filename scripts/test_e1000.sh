@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
-# Same 82540EM, subnet, MAC, and content-checked TCP transfer in both guests.
-#   bash scripts/test_e1000.sh linux VMLINUZ E1000.KO[.zst] STATIC_BUSYBOX
+# Same NIC, subnet, MAC, and content-checked TCP transfer in both guests.
+# Default: 82540EM (e1000). Select 82574L with E1000_MODEL=e1000e in both legs.
+#   bash scripts/test_e1000.sh linux VMLINUZ DRIVER.KO[.zst] STATIC_BUSYBOX
 #   OVMF_CODE=... OVMF_VARS=... bash scripts/test_e1000.sh os BOOTX64.EFI
 # Set QEMU_BIN to select a KVM-enabled QEMU with user networking.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 mode=${1:-}
 if ! [[ ($mode = linux && $# = 4) || ($mode = os && $# = 2) ]]; then
-    echo "usage: $0 linux VMLINUZ E1000.KO[.zst] STATIC_BUSYBOX | os BOOTX64.EFI" >&2
+    echo "usage: [E1000_MODEL=e1000|e1000e] $0 linux VMLINUZ DRIVER.KO[.zst] STATIC_BUSYBOX | os BOOTX64.EFI" >&2
     exit 2
 fi
-work=$(mktemp -d "${TMPDIR:-/tmp}/e1000-$mode.XXXXXXXX")
+model=${E1000_MODEL:-e1000}
+case $model in
+    e1000)  chip=82540EM; id=100e ;;
+    e1000e) chip=82574L;  id=10d3 ;;
+    *) echo "unknown E1000_MODEL: $model" >&2; exit 2 ;;
+esac
+work=$(mktemp -d "${TMPDIR:-/tmp}/$model-$mode.XXXXXXXX")
 cleanup() {
     local status=$?
     for pid in ${vm_pid:-} ${peer_pid:-}; do
@@ -18,15 +25,15 @@ cleanup() {
         wait "$pid" 2>/dev/null || :
     done
     if (( status )) || [[ ${KEEP:-0} = 1 ]]; then
-        echo "e1000 logs: $work" >&2
+        echo "$model logs: $work" >&2
     else
         rm -rf "$work"
     fi
 }
 trap cleanup EXIT
-mac=52:54:00:10:0e:07
+mac=52:54:00:${id:0:2}:${id:2:2}:07
 args=(-machine q35,accel=kvm -cpu host -smp 2 -m 1024 -display none -monitor none -serial stdio -no-reboot
-      -netdev user,id=lan,net=10.0.2.0/24 -device "e1000,netdev=lan,addr=07.0,romfile=,mac=$mac")
+      -netdev user,id=lan,net=10.0.2.0/24 -device "$model,netdev=lan,addr=07.0,romfile=,mac=$mac")
 
 # Let the peer reserve the ephemeral port. Its first log record is the ready signal.
 mkfifo "$work/peer"
@@ -57,11 +64,11 @@ if [[ $mode = linux ]]; then
     install -m755 "$4" "$dir/bin/busybox"
     ln -s busybox "$dir/bin/sh"
     case $3 in
-        *.zst) zstd -dq -c "$3" > "$dir/e1000.ko" ;;
-        *) cp "$3" "$dir/e1000.ko" ;;
+        *.zst) zstd -dq -c "$3" > "$dir/$model.ko" ;;
+        *) cp "$3" "$dir/$model.ko" ;;
     esac
     echo "$port" > "$dir/port"
-    echo "$mac" > "$dir/mac"
+    echo "$model 0x$id $mac" > "$dir/nic"
     cat > "$dir/lease" <<'SH'
 #!/bin/sh
 set -e
@@ -79,23 +86,28 @@ export PATH=/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-insmod /e1000.ko
+read -r model id mac < /nic
+insmod "/$model.ko"
 net=/sys/class/net/eth0
-[ "$(basename "$(readlink "$net/device/driver")")" = e1000 ]
+[ "$(basename "$(readlink "$net/device/driver")")" = "$model" ]
 [ "$(cat "$net/device/vendor")" = 0x8086 ]
-[ "$(cat "$net/device/device")" = 0x100e ]
-[ "$(cat "$net/address")" = "$(cat /mac)" ]
+[ "$(cat "$net/device/device")" = "$id" ]
+[ "$(cat "$net/address")" = "$mac" ]
 ip link set eth0 up
 udhcpc -i eth0 -s /lease -T 2 -t 5 -n -q
 cat /lease.log
 [ "$(cat "$net/speed")" = 1000 ]
+[ "$(cat "$net/duplex")" = full ]
+echo "$model 8086:${id#0x} mac $mac link 1000/full"
 ping -c 4 -i 0.2 -w 5 10.0.2.2 > /ping.log
 cat /ping.log
 grep -q '4 packets received' /ping.log
 ip neigh show dev eth0 | grep '^10\.0\.2\.2 .*lladdr '
 nc -w 5 10.0.2.2 "$(cat /port)" < /request > /reply
 sha256sum -c /check
-echo 'Linux e1000 PASS'
+[ "$(cat "$net/statistics/rx_errors")" = 0 ]
+[ "$(cat "$net/statistics/tx_errors")" = 0 ]
+echo "Linux $model PASS"
 poweroff -f
 SH
     chmod +x "$dir"/{init,lease}
@@ -117,15 +129,16 @@ while (( SECONDS < end )) && IFS= read -r -t "$((end - SECONDS))" -u "$serial" l
     line=${line%$'\r'}
     printf '%s\n' "$line" >> "$log"
     case $line in
-        *'Linux e1000 PASS'*|*'[ND] ALL PASS'*) break ;;
+        *"Linux $model PASS"*|*'[ND] ALL PASS'*) break ;;
         *'Kernel panic'*|*'[PANIC]'*|*'[ND] FAIL'*|*'[ND] no network devices'*) break ;;
     esac
 done
 if [[ $mode = linux ]]; then
     grep -aE 'e1000|dhcp lease|packets received|lladdr|reply:' "$log"
-    grep -aqF 'Linux e1000 PASS' "$log"
+    grep -aqF "Linux $model PASS" "$log"
 else
     grep -aE '\[E1000\]|\[ND' "$log"
+    grep -aqF "[E1000] $chip polling" "$log"
     grep -aiqF "mac $mac" "$log"
     for marker in 'link up mbps=1000' 'dhcp lease 10.0.2.15 router 10.0.2.2' 'arp gateway ' \
                   'ping summary 4/4' 'tcp bulk sent=262144 recv=262144 errors=0 ' 'TEST PASS'; do
@@ -141,4 +154,4 @@ fi
 read -r -t 5 -u "$peer_fd" transfer
 echo "$transfer"
 [[ $transfer = "$(<"$work/expected") host_s "* ]]
-echo "PASS: $mode 82540EM DHCP, ARP, ping and verified 256 KiB each way"
+echo "PASS: $mode $chip DHCP, ARP, ping and verified 256 KiB each way"

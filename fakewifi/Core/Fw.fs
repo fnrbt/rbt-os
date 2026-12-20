@@ -45,7 +45,10 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     let errors = List<string>()
     let warns = List<string>()
     let mutable alive = false
-    let mutable pnvmLoaded = false
+    let pnvm = opts.Pnvm |> Option.map (Ucode.pnvmPayloads opts)
+    do
+        if Le.u16 ucode.HwType 0 <> opts.MacType || Le.u16 ucode.HwType 2 <> 0x10D then
+            failwith $"firmware {ucode.Path} has wrong MAC/RF for {opts.Model}"
     let mutable cmdCount = 0
     let status0 () = (let b = Array.zeroCreate<byte> 4 in b)
 
@@ -76,7 +79,6 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
 
     member this.Start() =
         alive <- true
-        pnvmLoaded <- false
         // UCODE_ALIVE_NTFY (iwl_alive_ntf_v7, notif version from CMD_VERSIONS: 6)
         let ver = ucode.NotifVer(Grp.LEGACY, 1, 6)
         if ver <> 6 then this.Error($"ALIVE notification version {ver} not modelled")
@@ -92,7 +94,7 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
         // UMAC: version + UMAC_DEBUG_ADDRS
         w.U32(ucode.Major).U32(ucode.Minor).Bytes(ucode.UmacDbg) |> ignore
         // sku_id: matches the PNVM SKU table of this part
-        w.U32(0x610d1u).U32(0u).U32(0u) |> ignore
+        w.U32(opts.Sku).U32(0u).U32(0u) |> ignore
         // imr: disabled
         w.U64(0UL).U32(0u).U32(0u) |> ignore
         trans.RaiseHw Csr.HW_ALIVE
@@ -111,12 +113,29 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
             let sc = trans.DmaRead(trans.PrphScratch, 32)
             let base' = Le.u64 sc 16
             let size = Le.u32 sc 24
-            if base' = 0UL || size = 0u then this.Error("PNVM doorbell without PNVM data in prph_scratch")
-            else pnvmLoaded <- true
-            if opts.Verbose then log 0 ($"PNVM: {size} bytes at 0x{base':x}")
-            trans.Clock.Schedule(trans.Clock.NowNs() + 2_000_000L, fun () ->
-                let b = Array.zeroCreate<byte> 4
-                this.Notify(Grp.REG_NVM, 0xFE, b)) |> ignore
+            let valid =
+                match pnvm with
+                | _ when base' = 0UL || size = 0u -> false
+                | None -> true
+                | Some chunks ->
+                    let fragmented = ucode.HasCapa 32
+                    let table = if fragmented then trans.DmaRead(base', chunks.Length * 8) else Array.empty
+                    let mutable pos = 0
+                    let mutable ok = true
+                    for i = 0 to chunks.Length - 1 do
+                        let chunk = chunks.[i]
+                        let addr = if fragmented then Le.u64 table (i * 8) else base' + uint64 pos
+                        if ok then
+                            ok <- addr <> 0UL && trans.DmaRead(addr, chunk.Count).AsSpan().SequenceEqual(chunk.AsSpan())
+                        pos <- pos + chunk.Count
+                    ok && uint32 pos = size
+            if not valid then
+                this.Error($"PNVM DMA does not match {opts.Model} SKU {opts.Sku:x} ({size} bytes at 0x{base':x})")
+            else
+                if pnvm.IsSome then log 0 ($"PNVM verified: SKU {opts.Sku:x}, {size} bytes, fragmented={ucode.HasCapa 32}")
+                trans.Clock.Schedule(trans.Clock.NowNs() + 2_000_000L, fun () ->
+                    let b = Array.zeroCreate<byte> 4
+                    this.Notify(Grp.REG_NVM, 0xFE, b)) |> ignore
         elif v = 1u then
             // NMI: the firmware asserts (as on HW, NMI_INTERRUPT_UMAC/LMAC) and
             // reports it through the SW error interrupt.

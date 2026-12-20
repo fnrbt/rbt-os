@@ -17,9 +17,10 @@ let moduleKind = 8
 
 // In a pipeline, negative targets address earlier answers (-1 = first).
 // The provider retains the answers, not the caller. Finish selects one
-// word/error reply and releases the entire group, including unused forks.
+// word/error reply; abandon selects none. Both retire the entire group.
 let private queued = 65536
 let private finish = 131072
+let private abandon = 262144
 let private maxPending = 7
 
 let closed = 1
@@ -220,18 +221,29 @@ let enqueue p receiver ticket id arg =
             if target = 0 then Error closed else publish route target
         | _ -> Error closed
 
-let awaitAnswer p ticket =
+// Validate the ticket before touching the active group. Consume exactly
+// one reply before reuse; losing the acknowledgement invalidates the route.
+let private settle p ticket op =
     let target = answerTarget p ticket
     match p.Route with
     | Some route when target <> 0 ->
         p.Route <- None
         p.Count <- 0
-        if not (send route.Send finish target Empty) then Error closed
-        else
-            match receive route.Receive with
-            | Some (tag, _, lo, hi) when tag = wordKind || tag = errorKind -> decode route.Receive tag lo hi
-            | _ -> Error closed
+        let reply = if send route.Send op target Empty then receive route.Receive else None
+        match reply with
+        | Some (tag, 0, 0, 0) when op = abandon && tag = emptyKind -> Empty
+        | Some (tag, 0, lo, hi) when op = finish && (tag = wordKind || tag = errorKind) ->
+            decode route.Receive tag lo hi
+        | _ ->
+            close route
+            Error closed
     | _ -> Error closed
+
+let awaitAnswer p ticket = settle p ticket finish
+
+// Any live ticket can discard the group's answers. This is an ordered
+// barrier, not rollback: methods ahead of it may already have committed.
+let cancelAnswer p ticket = settle p ticket abandon
 
 let describe target index = invoke target 0 (Word (int64 index))
 let release target = invoke target 1 Empty
@@ -279,13 +291,20 @@ let serve channel bootstrap =
             if target >= 0 then
                 while slot < tickets.Length && tickets.[slot] <> target do slot <- slot + 1
             let result =
-                if op = finish then
-                    let answer =
-                        if target >= 0 || target < -count then Error unknown
-                        else answers.[-target - 1]
-                    for i = 0 to count - 1 do answers.[i] <- Empty
-                    count <- 0
-                    match answer with Word _ | Error _ -> answer | _ -> Error badType
+                if op = finish || op = abandon then
+                    if target >= 0 || target < -count then Error unknown
+                    elif kind arg <> emptyKind then Error badType
+                    else
+                        let reply =
+                            if op = abandon then Empty
+                            else
+                                let answer = answers.[-target - 1]
+                                match answer with
+                                | Word _ | Error _ -> answer
+                                | _ -> Error badType
+                        for i = 0 to count - 1 do answers.[i] <- Empty
+                        count <- 0
+                        reply
                 elif piped then
                     if id < 2 || (kind arg <> textKind && kind arg <> wordKind) then Error badType
                     elif count >= maxPending then Error exhausted
@@ -363,7 +382,7 @@ let wireClient worker owner transferable =
 let handoff worker = Handoff worker.Client
 
 let spawn name cpu heap stack wire abort ([<HeapEntry>] entry: Channel * 'R -> unit) =
-    // Seven four-word sends and Finish fit without a receiver turn.
+    // Seven four-word sends and a terminal frame fit without a receiver turn.
     let struct (_, tx, requests) = endpointCreate 64
     let struct (_, replies, rx) = endpointCreate 8
     let id =

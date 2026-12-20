@@ -215,6 +215,46 @@ let private exerciseLifetime env modules sandbox image =
     check (boxRefs image = 2) "borrowed route leaked"
     putS "[CAP] PASS moving GC, export quota, independent releases and third-party call\n"
 
+let private exerciseCancellation sandbox modules image =
+    let p = newPipeline ()
+    let ticket value =
+        match value with Word n when n < 0L -> n | _ -> failwith "expected RPC ticket"
+    let cancel key =
+        match cancelAnswer p key with
+        | Empty -> check (not (pending p)) "cancel left pending answers"
+        | _ -> failwith "cancel acknowledgement"
+    let name = Text "rbt.renderer"
+    let resolve () = ticket (enqueue p sandbox 0L 3 (Text "modules"))
+    let openRenderer key = ticket (enqueue p Empty key 3 name)
+    let blend key = enqueue p Empty key 2 (Word 0x80004080FFFF0000L)
+    let first = resolve ()
+    let renderer = openRenderer first
+    let mutable last = 0L
+    for i = 1 to 5 do last <- ticket (blend renderer)
+    expectError (blend renderer) exhausted
+    cancel renderer
+    expectError (cancelAnswer p renderer) closed
+    expectError (awaitAnswer p last) closed
+    expectText (describe sandbox -1) "Environment/1"
+    let next = resolve ()
+    expectError (cancelAnswer p first) closed
+    expectError (awaitAnswer p first) closed
+    expectError (blend first) closed
+    check (pending p) "expired ticket retired live group"
+    let selected = ticket (blend (openRenderer next))
+    match awaitAnswer p selected with
+    | Word 0xFF7F4080L -> ()
+    | _ -> failwith "RPC after cancel"
+    // A direct handoff cannot become a promised receiver. Its unused
+    // worker must retire, but a registry's borrowed image must survive.
+    cancel (ticket (enqueue p modules 0L 3 name))
+    cancel (ticket (enqueue p modules 0L 2 name))
+    let limit = deadlineInMs 2000L<ms>
+    while boxRefs image <> 2 && not (deadlinePassed limit) do yield_ ()
+    check (boxRefs image = 2) "cancelled route leaked or image released"
+    expectText (describe modules -1) "Modules/1"
+    putS "[CAP] PASS pipeline cancellation, stale tickets, route reuse and handoff cleanup\n"
+
 let private exerciseMemory local wrapped =
     let memory = Array.zeroCreate<byte> 65536
     let mutable calls = 0
@@ -245,6 +285,7 @@ let private run (image, wasm) =
     let modules = byName env "resolve" (Text "modules")
     let limited = byName sandbox "resolve" (Text "modules")
     exerciseLifetime env modules sandbox image
+    exerciseCancellation sandbox modules image
     match wasm with Some sample -> exerciseWasm modules limited sample | None -> ()
     let request = Text "rbt.renderer"
     expectError (byName modules "load" (Text "missing")) unknown

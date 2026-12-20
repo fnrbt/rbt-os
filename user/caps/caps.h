@@ -7,7 +7,7 @@ typedef int64_t cap_handle;
 typedef struct { int64_t value, status; } cap_result;
 
 enum { CAP_ROOT = 0, CAP_DESCRIBE = 0, CAP_RELEASE = 1, CAP_TEXT_ARG = 1 << 16,
-       CAP_QUEUE = 1 << 17, CAP_FINISH = 1 << 18 };
+       CAP_QUEUE = 1 << 17, CAP_FINISH = 1 << 18, CAP_CANCEL = 1 << 19 };
 enum { CAP_WORD = 1, CAP_TEXT = 2, CAP_OBJECT = 4, CAP_MODULE = 8 };
 enum { CAP_OK, CAP_CLOSED, CAP_UNKNOWN, CAP_BAD_TYPE, CAP_EXHAUSTED, CAP_DENIED };
 
@@ -39,6 +39,12 @@ static inline cap_result cap_text(cap_handle target, uint32_t method, const cap_
 
 static inline cap_result cap_release(cap_handle target) {
     return cap_word(target, CAP_RELEASE, 0);
+}
+
+/* Discard all answers in the ticket's batch, not the effects of the calls.
+ * CAP_OK means the route is ready for reuse. A stale ticket is CAP_CLOSED. */
+static inline cap_result cap_cancel(cap_handle ticket) {
+    return cap_invoke(ticket, CAP_CANCEL, 0, 0);
 }
 
 /* Describe by ordinal until the host reports CAP_UNKNOWN. On success the

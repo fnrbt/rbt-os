@@ -11,6 +11,7 @@ let private sdStatus = 0x30<regoff>
 let private sdResponse = 0x10<regoff>
 let private sdCommandDone = 1
 let private sdTransferDone = 2
+let private sdWriteReady = 0x10
 let private sdReadReady = 0x20
 let private sdRemoved = 0x80
 let private sdError = 0x8000
@@ -25,6 +26,11 @@ let private sdIoError = 0x040000 // bdev hardware error (sense key 4)
 let private sdPresent host =
     let state = regRd32 host sdState
     not (isOnes32 state) && state &&& 0x30000 = 0x30000 // inserted and stable
+
+// Present State bit 19 is the *level* of the WP pin: high means unlocked.
+let private sdUnlocked host =
+    let state = regRd32 host sdState
+    not (isOnes32 state) && state &&& 0xB0000 = 0xB0000
 
 let private sdStop host =
     if not (isOnes32 (regRd32 host sdState)) then
@@ -65,14 +71,13 @@ let private sdWait host event =
         true
 
 let private sdCommand host index arg flags =
-    if not (sdPresent host) || regRd32 host sdStatus &&& (sdError ||| sdRemoved) <> 0 ||
-       not (waitMatched (regWait32 host sdState 3 0 (deadlineInMs 100L<ms>))) then false
+    if not (sdPresent host) || not (waitMatched (regWait32 host sdState 3 0 (deadlineInMs 100L<ms>))) ||
+       (index = 24 && not (sdUnlocked host)) || regRd32 host sdStatus &&& (sdError ||| sdRemoved) <> 0 then false
     else
         if flags &&& sdData <> 0 then
             regWr16 host 0x04<regoff> 512
             regWr16 host 0x06<regoff> 1
-            regWr16 host 0x0C<regoff> 0x10 // single-block PIO read
-        else regWr16 host 0x0C<regoff> 0
+        regWr16 host 0x0C<regoff> (if index = 17 then 0x10 else 0) // single-block PIO, direction
         regWr32 host 0x08<regoff> arg
         regWr16 host 0x0E<regoff> ((index <<< 8) ||| flags)
         sdWait host sdCommandDone && (flags <> sdR1b || sdWait host sdTransferDone)
@@ -96,7 +101,7 @@ let private sdPowerUp host window =
 
 // SDHCI omits the low CRC/end byte of a 136-bit response. Thus CSD bit
 // 8 is response bit 0. Check OCR.CCS against CSD_STRUCTURE before deciding
-// whether CMD17 takes byte addresses (v1 CSD) or sector addresses (v2).
+// whether CMD17/24 take byte addresses (v1 CSD) or sector addresses (v2).
 let private sdCapacity host highCapacity =
     let format = (regRd32 host 0x1C<regoff> >>> 22) &&& 3
     let upper = regRd32 host 0x18<regoff>
@@ -112,59 +117,112 @@ let private sdCapacity host highCapacity =
         (int64 size + 1L) <<< (mult + readLen - 7)
     else 0L
 
+// Require the block-write command class, a 512-byte write length, and
+// neither PERM_WRITE_PROTECT nor TMP_WRITE_PROTECT in the CSD.
+let private sdCanWrite host =
+    let low = regRd32 host sdResponse
+    regRd32 host 0x18<regoff> &&& 0x10000 <> 0 &&
+    (low >>> 14) &&& 15 = 9 && low &&& 0x30 = 0 && sdUnlocked host
+
 let private sdIdentify host version baseKhz window =
     if not (sdCommand host 0 0 0 && sdCommand host 8 0x1AA sdR1) ||
-       regRd32 host sdResponse &&& 0xFFF <> 0x1AA then struct (0L, false)
+       regRd32 host sdResponse &&& 0xFFF <> 0x1AA then struct (0L, false, 0)
     else
         let ocr = sdPowerUp host window
         let hc = ocr &&& 0x40000000 <> 0
-        if ocr = 0 || not (sdCommand host 2 0 sdR2 && sdCommand host 3 0 sdR1) then struct (0L, false)
+        if ocr = 0 || not (sdCommand host 2 0 sdR2 && sdCommand host 3 0 sdR1) then struct (0L, false, 0)
         else
             let r6 = regRd32 host sdResponse
             let rca = r6 &&& 0xFFFF0000
-            if rca = 0 || r6 &&& 0xE000 <> 0 || not (sdCommand host 9 rca sdR2) then struct (0L, false)
+            if rca = 0 || r6 &&& 0xE000 <> 0 || not (sdCommand host 9 rca sdR2) then struct (0L, false, 0)
             else
                 let blocks = sdCapacity host hc
+                let writeRca = if sdCanWrite host then rca else 0
                 if blocks > 0L && sdCardCommand host 7 rca sdR1b &&
                    (hc || sdCardCommand host 16 512 sdR1) && sdSetClock host version baseKhz 25000 then
-                    struct (blocks, hc)
-                else struct (0L, false)
+                    struct (blocks, hc, writeRca)
+                else struct (0L, false, 0)
 
-let private sdRead host hc lba dst =
+// No card cache is enabled. Fence a synchronous write (or explicit flush)
+// with SEND_STATUS, including late programming errors, not just host TC.
+let private sdReady host rca =
+    let limit = deadlineInMs 500L<ms>
+    let mutable ready = false
+    let mutable ok = true
+    while ok && not ready && not (deadlinePassed limit) do
+        ok <- sdCardCommand host 13 rca sdR1
+        if ok then
+            let status = regRd32 host sdResponse
+            ready <- status &&& 0x1F00 = 0x0900 // TRAN and READY_FOR_DATA
+            if not ready then spinUs 100L<us>
+    ready && sdPresent host
+
+// A nonzero RCA here requests a write. Never retry an uncertain program.
+let private sdTransfer host hc writeRca lba data =
     let arg = if hc then int lba else int (lba * 512L)
-    if not (sdCardCommand host 17 arg (sdR1 ||| sdData) && sdWait host sdReadReady) ||
-       regRd32 host sdState &&& 0x800 = 0 then false
+    let write = writeRca <> 0
+    let cmd = if write then 24 else 17
+    let event = if write then sdWriteReady else sdReadReady
+    let enable = if write then 0x400 else 0x800
+    if not (sdCardCommand host cmd arg (sdR1 ||| sdData) && sdWait host event) ||
+       regRd32 host sdState &&& enable = 0 then false
     else
-        for i = 0 to 127 do
-            kWr32 dst (i * 4<bytes>) (regRd32 host 0x20<regoff>)
-        sdWait host sdTransferDone && sdPresent host
+        if write then
+            for i = 0 to 127 do
+                regWr32 host 0x20<regoff> (kRd32 data (i * 4<bytes>))
+        else
+            for i = 0 to 127 do
+                kWr32 data (i * 4<bytes>) (regRd32 host 0x20<regoff>)
+        sdWait host sdTransferDone && sdPresent host && (not write || sdReady host writeRca)
 
-let private sdRequest host hc blocks m =
+// Neither the test switch nor a disk label grants write access. A separate
+// fw_cfg file must match this run's fixture: "RBTSDW01", 16 nonce bytes,
+// "END!". LBA 1 carries that record followed by the big-endian block count.
+let private sdTestMedia key p blocks =
+    fwcfgSel key
+    let mutable ok = fwcfgBE 4 = 0x52425453 && fwcfgBE 4 = 0x44573031 &&
+                     be32 p 0<bytes> = 0x52425453 && be32 p 4<bytes> = 0x44573031
+    let mutable nonzero = false
+    for i = 8 to 23 do
+        let b = fwcfgByte ()
+        if b <> 0 then nonzero <- true
+        if b <> kRd8 p (i * 1<bytes>) then ok <- false
+    ok && nonzero && fwcfgBE 4 = 0x454E4421 && be32 p 24<bytes> = 0x454E4421 &&
+    be64 p 28<bytes> = blocks
+
+let private sdRequest host hc blocks writeRca m =
     let p = msgPayloadK m
     let op = kRd64 p (REQ_OP * 1<bytes>)
     let lba = bdevReqLba64 m
     let count = kRd64 p (REQ_CNT * 1<bytes>)
     if kRd64 p (REQ_UNIT * 1<bytes>) <> 0L then BDEV_EINVAL
-    elif op = int64 BDEV_WRITE || op = int64 BDEV_FLUSH then BDEV_EROFS
-    elif op <> int64 BDEV_READ then BDEV_EINVAL
+    elif writeRca = 0 && (op = int64 BDEV_WRITE || op = int64 BDEV_FLUSH) then BDEV_EROFS
+    elif op = int64 BDEV_FLUSH then
+        if lba <> 0L || count <> 0L || kRd64 p (REQ_BUF * 1<bytes>) <> 0L ||
+           kRd64 p (REQ_BOFF * 1<bytes>) <> 0L then BDEV_EINVAL
+        elif sdReady host writeRca then 0 else sdIoError
+    elif op <> int64 BDEV_READ && op <> int64 BDEV_WRITE then BDEV_EINVAL
     elif lba < 0L || count < 0L || lba > blocks || count > blocks - lba then BDEV_EBOUNDS
     elif count > int64 sdMaxBlocks then BDEV_EINVAL
     elif count = 0L then 0
+    // Only the last two sectors of an authorized fixture are scratch space.
+    elif op = int64 BDEV_WRITE && lba < blocks - 2L then BDEV_EROFS
     else
         let mutable result = bdevAccept m (int count * 512)
         if result = 0 then
-            let dst = bdevReqAddrK m
+            let data = bdevReqAddrK m
+            let rca = if op = int64 BDEV_WRITE then writeRca else 0
             let mutable i = 0
             while i < int count && result = 0 do
-                if not (sdRead host hc (lba + int64 i) (kAdd dst (i * 512<bytes>))) then result <- sdIoError
+                if not (sdTransfer host hc rca (lba + int64 i) (kAdd data (i * 512<bytes>))) then result <- sdIoError
                 i <- i + 1
         result
 
-let private sdServe (host, hc, blocks, req) =
+let private sdServe (host, hc, blocks, writeRca, req) =
     let mutable online = true
     let mutable m = sync (Recv req) 0
     while m > 0 do
-        let result = if online then sdRequest host hc blocks m else sdIoError
+        let result = if online then sdRequest host hc blocks writeRca m else sdIoError
         if online && result = sdIoError then
             // Do not let a replacement card inherit the old partition routes.
             online <- false
@@ -173,27 +231,42 @@ let private sdServe (host, hc, blocks, req) =
         m <- sync (Recv req) 0
     ringFree req
 
-let private sdPublish host hc blocks ctrl =
+let private sdPublish host hc blocks ctrl writeRca =
     let req = ringCreate 64
     if req = 0 then false
     else
-        let identity = Rt.spawnWithIdentity "sdhci" 0 (Rt.heapSize 1048576L<bytes>) 0L<bytes> (host, hc, blocks, req) sdServe
+        let identity = Rt.spawnWithIdentity "sdhci" 0 (Rt.heapSize 1048576L<bytes>) 0L<bytes> (host, hc, blocks, writeRca, req) sdServe
         if identity = 0L<procidentity> then
             ringFree req
             false
         else
             ringSetReaderSerial req (procSerialOf (int (procIdentityPid identity)))
+            // Never expose the scratch exception as a writable partition grant.
             let d = bdevRegister64 BDEV_SDHCI req 0 512 blocks sdMaxBlocks ctrl BDEV_READ_ONLY
             if d < 0 then
                 ringTryWriteWake req 0 |> ignore
                 false
             else
-                putS "[SDHCI] read-only bdev="
+                putSel (writeRca = 0) "[SDHCI] read-only bdev=" "[SDHCI] test-tail bdev="
                 putd d
                 putSel hc " SDHC/SDXC blocks=" " SDSC blocks="
                 putdU blocks
                 nl ()
                 true
+
+let private sdAuthorize host hc blocks ctrl writeRca =
+    let key =
+        if writeRca <> 0 && fwcfgFind "opt/fsc/sdhci-test" <> 0 then fwcfgFind "opt/fsc/sdhci-write-test"
+        else 0
+    if key = 0 then sdPublish host hc blocks ctrl 0
+    else
+        let page = pageAllocK ()
+        if kIsNull page then sdPublish host hc blocks ctrl 0
+        else
+            let read = sdTransfer host hc 0 1L page
+            let authorized = read && sdTestMedia key page blocks
+            pageFreeK page
+            read && sdPublish host hc blocks ctrl (if authorized then writeRca else 0)
 
 let private sdProbe b host ctrl =
     let version = regRd8 host 0xFE<regoff>
@@ -210,7 +283,7 @@ let private sdProbe b host ctrl =
             sdStop host
             spinUs 2000L<us>
             regWr32 host 0x38<regoff> 0
-            regWr32 host 0x34<regoff> (0x01FF0000 ||| sdRemoved ||| sdReadReady ||| sdTransferDone ||| sdCommandDone)
+            regWr32 host 0x34<regoff> (0x01FF0000 ||| sdRemoved ||| sdReadReady ||| sdWriteReady ||| sdTransferDone ||| sdCommandDone)
             regWr8 host 0x2E<regoff> 0x0E
             regWr8 host 0x29<regoff> power
             regWr8 host 0x29<regoff> (power ||| 1)
@@ -218,8 +291,8 @@ let private sdProbe b host ctrl =
             let mutable published = false
             if sdSetClock host version baseKhz 400 then
                 spinUs 1000L<us> // at least 74 card clocks before CMD0
-                let struct (blocks, hc) = sdIdentify host version baseKhz window
-                if blocks > 0L then published <- sdPublish host hc blocks ctrl
+                let struct (blocks, hc, writeRca) = sdIdentify host version baseKhz window
+                if blocks > 0L then published <- sdAuthorize host hc blocks ctrl writeRca
             if not published then sdStop host
 
 let sdhciInit () =
@@ -236,7 +309,7 @@ let sdhciInit () =
         i <- pciFindClass 8 5 -1 (i + 1)
 
 // Optional storage-manager client, not a private controller test path. The
-// Linux oracle computes the same CRCs via mmcblk on the two sparse fixtures.
+// Linux oracle computes the same CRCs via mmcblk on sparse fixtures.
 let sdhciCheck d reply =
     if fwcfgFind "opt/fsc/sdhci-test" <> 0 then
         let blocks = bdevNumBlocks64 d
@@ -258,8 +331,31 @@ let sdhciCheck d reply =
         readCrc 4095L 2
         readCrc (blocks - 1L) 1
         if bdevRequest64 d BDEV_READ (blocks - 1L) 2 buf 0 reply <> BDEV_EBOUNDS ||
-           bdevRequest64 d BDEV_READ 0L 2 buf 3584 reply <> BDEV_EINVAL ||
-           bdevRequest64 d BDEV_WRITE 0L 1 buf 0 reply <> BDEV_EROFS then
-            failwith "SDHCI bounds or read-only check failed"
+           bdevRequest64 d BDEV_READ 0L 2 buf 3584 reply <> BDEV_EINVAL then
+            failwith "SDHCI bounds check failed"
+        let tail = blocks - 2L
+        let flush = bdevRequest64 d BDEV_FLUSH 0L 0 0 0 reply
+        if flush = BDEV_EROFS then
+            if bdevRequest64 d BDEV_WRITE tail 1 buf 0 reply <> BDEV_EROFS then
+                failwith "SDHCI read-only check failed"
+            putS "[SDHCI] bounds and read-only PASS\n"
+        else
+            if flush <> 0 ||
+               bdevRequest64 d BDEV_FLUSH 0L 0 buf 0 reply <> BDEV_EINVAL ||
+               bdevRequest64 d BDEV_WRITE (tail - 1L) 2 buf 0 reply <> BDEV_EROFS ||
+               bdevRequest64 d BDEV_WRITE (tail + 1L) 2 buf 0 reply <> BDEV_EBOUNDS ||
+               bdevRequest64 d BDEV_WRITE tail 2 buf 3584 reply <> BDEV_EINVAL then
+                failwith "SDHCI write limits failed"
+            let src = kAdd (bufAddrPtr buf) 512<bytes>
+            for i = 0 to 255 do
+                kWr32 src (i * 4<bytes>) (0x53440000 ^^^ int blocks ^^^ i)
+            if bdevRequest64 d BDEV_WRITE tail 2 buf 512 reply <> 0 ||
+               bdevRequest64 d BDEV_FLUSH 0L 0 0 0 reply <> 0 then
+                failwith "SDHCI write or flush failed"
+            kZero src 1024<bytes>
+            readCrc tail 2
+            for i = 0 to 255 do
+                if kRd32 src (i * 4<bytes>) <> (0x53440000 ^^^ int blocks ^^^ i) then
+                    failwith "SDHCI readback mismatch"
+            putS "[SDHCI] bounded write, flush and readback PASS\n"
         bdevBufFree buf
-        putS "[SDHCI] bounds and read-only PASS\n"

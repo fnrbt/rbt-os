@@ -97,7 +97,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     let log level (msg: string) = host.Log(level, msg)
     let rd k = match csr.TryGetValue k with | true, v -> v | _ -> 0u
 
-    let hwRev = 0x370u ||| (if opts.DeviceId = 0x7A70 || opts.DeviceId = 0x51F1 then 0u else 0u)
+    let hwRev = uint32 opts.MacType <<< 4
     let defaultPrph () =
         prph.Clear()
         prph.[Prph.WFPM_CTRL_REG] <- 0u
@@ -112,22 +112,22 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         prph.[Prph.UMAG_SB_CPU_1_STATUS] <- 0u
         prph.[Prph.UMAG_SB_CPU_2_STATUS] <- 0u
 
-    let mutable macOtp = [| 0x00uy; 0x93uy; 0x37uy; 0x10uy; 0x20uy; 0x30uy |]
+    let mutable fusedMac = [| 0x00uy; 0x93uy; 0x37uy; 0x10uy; 0x20uy; 0x30uy |]
+    let loadMac () =
+        let m = fusedMac
+        let reg = if opts.StrapMac then Csr.MAC_ADDR0_STRAP else Csr.MAC_ADDR0_OTP
+        csr.[reg] <- (uint32 m.[0] <<< 24) ||| (uint32 m.[1] <<< 16) ||| (uint32 m.[2] <<< 8) ||| uint32 m.[3]
+        csr.[reg + 4] <- (uint32 m.[4] <<< 8) ||| uint32 m.[5]
     let resetState (full: bool) =
         csr.Clear()
         csr.[Csr.HW_REV] <- hwRev
-        csr.[Csr.HW_RF_ID] <- 0x2010D000u
+        csr.[Csr.HW_RF_ID] <- if opts.BlankRfId then 0u elif opts.Discrete then 0x0010D000u else 0x2010D000u
         csr.[Csr.GP_CNTRL] <- (if rfkillHw then 0u else Csr.GP_HW_RF_KILL_SW)
         csr.[Csr.GIO_CHICKEN] <- 0u
         csr.[Csr.HW_IF_CONFIG] <- 0u
         csr.[Csr.EEPROM_GP] <- 0u
         csr.[Csr.LTR_LAST_MSG] <- 0x0u
-        // permanent address fused in OTP (the OEM strap registers read 0)
-        let m = macOtp
-        csr.[Csr.MAC_ADDR0_OTP] <- (uint32 m.[0] <<< 24) ||| (uint32 m.[1] <<< 16) ||| (uint32 m.[2] <<< 8) ||| uint32 m.[3]
-        csr.[Csr.MAC_ADDR1_OTP] <- (uint32 m.[4] <<< 8) ||| uint32 m.[5]
-        csr.[Csr.MAC_ADDR0_STRAP] <- 0u
-        csr.[Csr.MAC_ADDR1_STRAP] <- 0u
+        loadMac ()
         if full then defaultPrph ()
         fhCauses <- 0u; hwCauses <- 0u
         fhMask <- fhImplemented; hwMask <- 0xFFFFFFFFu
@@ -327,11 +327,10 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     member _.RfKill = rfkillHw
     member _.RbBytes = rbBytes
     member _.PrphScratch = prphScratch
-    /// The permanent MAC address (OTP).
+    /// The permanent MAC address (OTP or OEM strap).
     member _.SetMac(m: byte[]) =
-        macOtp <- Array.copy m
-        csr.[Csr.MAC_ADDR0_OTP] <- (uint32 m.[0] <<< 24) ||| (uint32 m.[1] <<< 16) ||| (uint32 m.[2] <<< 8) ||| uint32 m.[3]
-        csr.[Csr.MAC_ADDR1_OTP] <- (uint32 m.[4] <<< 8) ||| uint32 m.[5]
+        fusedMac <- Array.copy m
+        loadMac ()
     member _.Clock = clock
     member _.Opts = opts
     member _.DmaRead(addr, len) = dmaRead addr len
@@ -592,9 +591,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             if v &&& Csr.RST_SW_RESET <> 0u then
                 // controller reset: firmware stops, CSRs to defaults (prph keeps PRPH power-on values)
                 this.StopFw()
-                let keepIf = rd Csr.HW_IF_CONFIG &&& Csr.IFC_PCI_OWN_SET
                 resetState false
-                csr.[Csr.HW_IF_CONFIG] <- keepIf &&& 0u
             elif v &&& Csr.RST_FORCE_NMI <> 0u then
                 warns.Add("host forced an NMI (CSR_RESET_REG_FLAG_FORCE_NMI)")
                 csr.[o] <- v &&& ~~~Csr.RST_FORCE_NMI

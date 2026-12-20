@@ -745,7 +745,7 @@ let private wlOnRegister (state0: WlanState) (h: int) =
         state0.Rfkill <- m.rfkill <> 0
         state0.Ready <- true
         wlTag ()
-        putS (if m.chip = wfChipIwl then "device AX211 " else "device MT7922 ")
+        putS (if m.chip = wfChipIwl then "device Intel AX2xx " else "device MT7922 ")
         putMac m.macLo m.macHi
         nl ()
 

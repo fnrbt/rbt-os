@@ -66,10 +66,21 @@ void _start(void) {
     cap_handle fresh = checked(cap_text(modules, open, &counter), "fresh counter");
     require(cap_word(first, add, 1).status == CAP_CLOSED, "stale counter after slot reuse");
     require(checked(cap_word(fresh, add, 42), "fresh add") == 42, "counter isolation");
+    cap_handle discarded = checked(cap_invoke(fresh, add | CAP_QUEUE, 7, 0), "queue mutation");
+    require(cap_cancel(fresh).status == CAP_CLOSED, "not an answer ticket");
+    require(checked(cap_cancel(discarded), "cancel") == 0, "cancel acknowledgement");
+    require(checked(cap_word(fresh, add, 0), "after cancel") == 49, "cancel rolled back add");
+    require(cap_cancel(discarded).status == CAP_CLOSED, "duplicate cancel");
     release(fresh);
 
     cap_handle promised = checked(cap_text(modules, open | CAP_QUEUE, &counter), "queue counter");
     require(promised < 0 && cap_release(modules).status == CAP_DENIED, "pending route");
+    require(cap_cancel(discarded).status == CAP_CLOSED, "stale cancel crossed batches");
+    require(cap_invoke(discarded, CAP_FINISH, 0, 0).status == CAP_CLOSED, "cancelled answer");
+    require(cap_invoke(discarded, add | CAP_QUEUE, 1, 0).status == CAP_CLOSED,
+            "cancelled receiver");
+    require(cap_invoke(promised, CAP_CANCEL | CAP_QUEUE, 0, 0).status == CAP_BAD_TYPE,
+            "mixed control flags");
     cap_handle answer = 0;
     for (int i = 0; i < 6; ++i)
         answer = checked(cap_invoke(promised, add | CAP_QUEUE, 7, 0), "queue add");

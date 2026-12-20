@@ -111,3 +111,31 @@ module Ucode =
         lmac, umac, paging
 
     let digest (b: byte[]) = sha b
+
+    /// Expected payloads for the model's ALIVE SKU. The files supplied by
+    /// linux-firmware contain independent SKU sections, not one DMA blob.
+    let pnvmPayloads (opts: WifiOptions) (path: string) =
+        let raw = File.ReadAllBytes path
+        let chunks = List<ArraySegment<byte>>()
+        let mutable sku, hw, doneSection = false, false, false
+        let mutable off = 0
+        while not doneSection && off < raw.Length do
+            if raw.Length - off < 8 then failwith $"truncated PNVM header at {off}"
+            let t, n = Le.i32 raw off, Le.i32 raw (off + 4)
+            let d = off + 8
+            if n < 0 || n > ((raw.Length - d) &&& ~~~3) then failwith $"truncated PNVM TLV at {off}"
+            match t with
+            | 64 when hw && chunks.Count > 0 -> doneSection <- true
+            | 64 ->
+                chunks.Clear()
+                hw <- false
+                sku <- n >= 12 && Le.u32 raw d = opts.Sku && Le.u64 raw (d + 4) = 0UL
+            | 58 when sku && n >= 4 ->
+                hw <- hw || (Le.u16 raw d = opts.MacType && Le.u16 raw (d + 2) = 0x10D)
+            | 19 when sku && n > 4 && Le.u32 raw d <> 0xDDDDEEEEu ->
+                chunks.Add(ArraySegment(raw, d + 4, n - 4))
+            | _ -> ()
+            off <- d + ((n + 3) &&& ~~~3)
+        if not hw || chunks.Count = 0 || chunks.Count > 64 then
+            failwith $"no valid {opts.Model} PNVM section for SKU {opts.Sku:x} in {path}"
+        chunks.ToArray()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict verdict for the fakewifi AX211 Linux run.
+"""Strict verdict for the fakewifi AX210/AX211 Linux run.
 
 Judges (1) the guest's [wifi] test markers, (2) the guest kernel log: any
 WARNING/BUG/oops, and any iwlwifi/iwlmvm/cfg80211/mac80211/wpa line logged
@@ -42,6 +42,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("workdir")
     ap.add_argument("--tests", default="probe up scan")
+    ap.add_argument("--firmware", help="Expected iwlwifi ucode filename")
     ap.add_argument("--json")
     a = ap.parse_args()
     w = pathlib.Path(a.workdir)
@@ -80,6 +81,12 @@ def main():
     for ln in model.splitlines():
         if re.search(r"FAIL |unmodelled|failed|DMA (read|write)", ln):
             fails.append("model: " + ln.strip()[:300])
+    if a.firmware:
+        image = a.firmware.removeprefix("iwlwifi-")
+        if not any("loaded firmware version" in l and image in l for l in lines):
+            fails.append(f"iwlwifi did not report loading {image}")
+        if "PNVM verified:" not in model:
+            fails.append("model did not verify PNVM payloads")
     info = [l for l in lines if "iwlwifi" in l][:30]
     verdict = "PASS" if not fails else "FAIL"
     print(f"VERDICT: {verdict}")

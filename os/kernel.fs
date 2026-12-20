@@ -286,7 +286,8 @@ let private wireFirmware bluetoothCount withGraphics =
                match gpu with
                | Some (struct (_, service)) -> yield service, [| "i915/adlp_guc_70.bin"; "i915/tgl_huc.bin" |]
                | None -> ()
-               yield iwlService, [| "iwlwifi-so-a0-gf-a0-89.ucode"; "iwlwifi-so-a0-gf-a0.pnvm" |]
+               yield iwlService, [| "iwlwifi-so-a0-gf-a0-89.ucode"; "iwlwifi-so-a0-gf-a0.pnvm"
+                                    "iwlwifi-ty-a0-gf-a0-89.ucode"; "iwlwifi-ty-a0-gf-a0.pnvm" |]
                yield mtService, [| "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin"; "mediatek/WIFI_RAM_CODE_MT7922_1.bin" |]
                match test with
                | Some (_, _, first, second) ->

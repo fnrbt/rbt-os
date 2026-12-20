@@ -159,6 +159,24 @@ int main(void)
     check(caplen_version != UINT32_MAX && (caplen_version >> 16) >= 0x0100 &&
           (caplen_version & 0xff) >= 0x20,
           "BAR does not expose xHCI capability registers");
+
+    // A byte write to the upper Device Control lane via CONFIG_DATA must
+    // reset only the endpoint. The port, bus number and sibling BAR survive.
+    check((function[0x74 / 4] & (1u << 28)) && !(cfg(0, BRIDGE, 0, 0x74) & (1u << 28)),
+          "PCIe FLR capability");
+    old_mmio[0x78 / 4] = 1;
+    outl(cf8(bus, dev, 0, 0x78), CF8);
+    outb(0x80, CFC);
+    check(old_mmio[0x78 / 4] == 1, "low Device Control lane triggered FLR");
+    outb(0x80, CFC + 1);
+    check(function[0] == XHCI_ID && *command == 0 && !(function[0x78 / 4] & 0x8000) &&
+          *old_mmio == UINT32_MAX && cfg(0, 1, 0, 0x10) == console_first,
+          "FLR left active decoding or changed topology");
+    function[4] = low;
+    function[5] = high;
+    *command = 2;
+    check(*old_mmio == caplen_version && old_mmio[0x78 / 4] == 0 && (old_mmio[0x44 / 4] & 1),
+          "xHCI not reset after FLR");
     *command = 0;
     function[4] = (uint32_t)MOVED;
     *command = 2;

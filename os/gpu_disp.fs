@@ -56,7 +56,7 @@ let gpuSetMode (w: int) (h: int) (bpp: int) =
 
 // Panel backlight, percent 0..100 (laptops); 0 when there is none.
 let gpuSetBrightness (percent: int) =
-    if intelDispOn = 1 then intelSetBrightness (gpuClamp percent 0 100) else 0
+    if intelDispOn = 1 || gpuBackend = 6 then intelSetBrightness (gpuClamp percent 0 100) else 0
 
 let gpuFillRect (x: int) (y: int) (w: int) (h: int) (c: int) = swFillRect x y w h c
 let gpuBlitK (sf: KPtr) (sx: int) (sy: int) (dx: int) (dy: int) (w: int) (h: int) (ss: int) =

@@ -13,6 +13,7 @@
 # With DISK=1, verify a new sector across each AP restart and the following guest reboot.
 # HV_PCI=1 (MODE=linux) checks virtio-PCI binding, interrupts, and bus mastering.
 # PCI_TEST=flat|bridge (MODE=linux) checks the PCI root and xHCI BAR routing.
+# PCI_RESET=1 (HV_PCI=1) resizes live net queues and resets/removes/rescans the disk.
 # MSI_TEST=1 (MODE=linux) checks virtio-blk MSI-X masking and delivery.
 # PAUSE=1 (MODE=linux) checks guest quiescence and I/O after thaw.
 # RING_AUTH=1 checks scope, message transfer, and worker retirement.
@@ -34,6 +35,7 @@ DEBUG_CONTEXT=${DEBUG_CONTEXT:-0}
 CPU_HOTPLUG=${CPU_HOTPLUG:-0}
 HV_PCI=${HV_PCI:-0}
 PCI_TEST=${PCI_TEST:-}
+PCI_RESET=${PCI_RESET:-0}
 MSI_TEST=${MSI_TEST:-0}
 PAUSE=${PAUSE:-0}
 RING_AUTH=${RING_AUTH:-0}
@@ -52,6 +54,8 @@ case $PCI_TEST in
             fail 'PCI_TEST requires Linux, the default generated initrd, and no assignment' ;;
     *) fail 'PCI_TEST must be flat or bridge' ;;
 esac
+[[ $PCI_RESET == 0 || ( $PCI_RESET == 1 && $HV_PCI == 1 && -z ${INITRD:-}${HV_INIT_SCRIPT:-} ) ]] ||
+    fail 'PCI_RESET=1 requires HV_PCI=1 and the default generated initrd'
 [[ $MSI_TEST == 0 || $MSI_TEST == 1 ]] || fail 'MSI_TEST must be 0 or 1'
 if [[ -n ${HV_MSI_PROBE:-} ]]; then MSI_TEST=1; fi
 if [[ $MSI_TEST == 1 ]]; then
@@ -105,6 +109,10 @@ if [[ -n $PCI_TEST ]]; then
     CMDLINE="iomem=relaxed ${CMDLINE:-}"
     export HV_PCI_PROBE=$W/pci-probe
     TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror "$ROOT/harness/hv/pci_probe.c" -o "$HV_PCI_PROBE"
+fi
+if [[ $PCI_RESET == 1 ]]; then
+    export HV_RESET_PROBE=$W/pci-reset
+    TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror "$ROOT/harness/hv/pci_reset.c" -o "$HV_RESET_PROBE"
 fi
 if [[ $MSI_TEST == 1 ]]; then
     if [[ -z ${HV_MSI_PROBE:-} ]]; then
@@ -310,13 +318,13 @@ if [[ -n $reject ]]; then
 else
 python3 -I - "$W/serial.txt" "$MODE" "$GSMP" "$LASTBOOT" "$SOAK" "$IMG" "$HOST_SMP" "$GENERATED_INITRD" \
     "${CMDLINE:-}" "$GRAM" "$INSTANCES" "$QUEUE_RETIRE" "$bounds_img" "$DEBUG_CONTEXT" "$HV_PCI" \
-    "$PCI_TEST" "$MSI_TEST" "$PAUSE" "$CPU_HOTPLUG" <<'PY' || rc=1
+    "$PCI_TEST" "$PCI_RESET" "$MSI_TEST" "$PAUSE" "$CPU_HOTPLUG" <<'PY' || rc=1
 import re
 import sys
 from pathlib import Path
 
 (path, mode, cpus, boots, soak, image, hosts, generated_initrd, cmdline, ram, instances,
- queue_retire, bounds, debug_context, pci, pci_test, msi, pause, hotplug) = sys.argv[1:]
+ queue_retire, bounds, debug_context, pci, pci_test, pci_reset, msi, pause, hotplug) = sys.argv[1:]
 cpus, boots, soak, hosts, ram, instances = map(int, (cpus, boots, soak, hosts, ram, instances))
 log = Path(path).read_text(errors="replace")
 
@@ -443,6 +451,11 @@ for index, entry in enumerate(start):
                     marker += f" disk-boot={boot}"
                 require(len(matches(marker, text)) == 1, f"boot {boot}: expected one AP {state} I/O check")
                 markers.append(marker)
+        if pci_reset == "1":
+            for stage in ("rx", "tx", "restore"):
+                markers.append(g + rf"HV-PCI-RING {stage} cpu={cpus - 1} rx=[1-9]\d* tx=[1-9]\d*")
+            markers += [g + rf"HV-PCI-FLR cpu={cpus - 1} status=0 queue=[1-9]\d*",
+                        g + rf"HV-PCI-RESET-OK cpu={cpus - 1} rescan=0000:00:02\.0 direct-read=ok ping=ok"]
         if final and soak:
             begin = matches(g + f"HV-SOAK-BEGIN secs={soak}", text)
             done = matches(g + r"HV-SOAK-OK n=([1-9][0-9]*) elapsed_cs=([0-9]+)", text)

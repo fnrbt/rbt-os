@@ -15,6 +15,8 @@ let private VP_DRIVER_OK = 4
 let private VP_FAILED = 0x80
 let private VP_VERSION_1 = 1L <<< 32
 let private VP_ACCESS_PLATFORM = 1L <<< 33
+let private VP_RING_RESET = 1L <<< 40
+let private VP_QUEUE_RESET = 0x3A
 
 // Per-function: table size, config vector, then one vector per queue.
 let private vpState (vm: KPtr) (slot: int) = kAdd vm ((VP_VMM_STATE + slot * 16) * 1<bytes>)
@@ -65,7 +67,11 @@ let vPciVirtioInit (vm: KPtr) (slot: int) =
         pciRegister vm slot 0x1AF4 (0x1040 + device) (vpClass device) 0
         pciCfgPut vm slot 0x2E 2 (int64 device)
         pciAttachMsix vm slot (nq + 1)
-        vpCapability vm slot 0xB0 16 1 0 0x38
+        // The network and block workers can retire an individual ring
+        // without tearing down the link, disk, or another active queue.
+        let ringReset = device = 1 || device = 2
+        if ringReset then kWr64 s (VIO_DEVFEAT * 1<bytes>) (kRd64 s (VIO_DEVFEAT * 1<bytes>) ||| VP_RING_RESET)
+        vpCapability vm slot 0xB0 16 1 0 (if ringReset then VP_QUEUE_RESET + 2 else 0x38)
         vpCapability vm slot 0xC0 20 2 VP_NOTIFY (nq * VP_NOTIFY_MULTIPLIER)
         pciCfgPut vm slot 0xD0 4 (int64 VP_NOTIFY_MULTIPLIER)
         vpCapability vm slot 0xD4 16 3 VP_ISR 1
@@ -85,8 +91,7 @@ let private vpOperational (status: int) = status &&& (VP_DRIVER_OK ||| VP_FAILED
 let vPciVirtioBackendEvent (vm: KPtr) (x: int) =
     let slot = x &&& 15
     let isConfig = x &&& 0xF000 = VIO_CODE_CFG
-    if not (vpAttached vm slot) then
-        if isConfig then vioConfigChanged vm slot else vioRaise vm slot
+    if not (vpAttached vm slot) then vioMmioBackendEvent vm x
     else
         let s = vioSlot vm slot
         if isConfig then vioUpdateConfig s
@@ -116,34 +121,11 @@ let vPciVirtioBackendEvent (vm: KPtr) (x: int) =
 // without touching guest buffers. Retain unsent setup and kicks across it.
 let private vpDma (vm: KPtr) (slot: int) (s: KPtr) (enable: bool) =
     if enable <> (kRd32 s (VIO_DMA_BLOCKED * 1<bytes>) = 0) then
-        let down = int (kRd64 s (VIO_RING * 1<bytes>))
-        let up = int (kRd64 s (VIO_UPRING * 1<bytes>))
         let command = (if enable then VIO_CODE_THAW else VIO_CODE_FREEZE) ||| VIO_PAUSE_DMA
-        let expected = (if enable then VIO_CODE_THAWED else VIO_CODE_FROZEN) ||| VIO_PAUSE_DMA ||| slot
-        let deadline = deadlineInMs 5000L<ms>
-        let receive = Recv up
-        let mutable sent = false
-        let mutable done_ = false
-        let mutable failed = false
+        let expected = (if enable then VIO_CODE_THAWED else VIO_CODE_FROZEN) ||| VIO_PAUSE_DMA
         kWr32 s (VIO_DMA_BLOCKED * 1<bytes>) 1
-        while not done_ && not failed && not (deadlinePassed deadline) do
-            if not sent then
-                let rc = ringTryWriteWake down command
-                sent <- rc = 1
-                failed <- rc = RING_CLOSED
-            let x = if sent then syncUntil receive deadline else ringTryRead up
-            if x = expected && sent then done_ <- true
-            elif x = RING_CLOSED || x = (VIO_CODE_FAILED ||| slot) || x = (VIO_CODE_GONE ||| slot) then failed <- true
-            elif hvRingUnpack x <> 0 then msgRelease (hvRingUnpack x)
-            elif x &&& 15 = slot && (x &&& 0xF000 = VIO_CODE_IRQ || x &&& 0xF000 = VIO_CODE_CFG) then vPciVirtioBackendEvent vm x
-            elif x = NOT_READY && not sent then yield_ ()
-        if done_ then
-            if enable then kWr32 s (VIO_DMA_BLOCKED * 1<bytes>) 0
-        else
-            putS "[HV] virtio PCI DMA fence failed slot="
-            putd slot
-            nl ()
-            kWr64 vm (VM_STATE * 1<bytes>) 3L
+        if vioFence vm slot command expected vPciVirtioBackendEvent && enable then
+            kWr32 s (VIO_DMA_BLOCKED * 1<bytes>) 0
 
 let vPciVirtioCommand (vm: KPtr) (slot: int) (old: int) (command: int) =
     if vpAttached vm slot && (old ^^^ command) &&& VP_BUS_MASTER <> 0 then
@@ -219,6 +201,18 @@ let private vpWriteQueue (s: KPtr) (p: KPtr) (off: int) (size: int) (value: int6
                 if size = 8 && off &&& 7 = 0 then kWr64 a at value
                 elif size = 4 && off &&& 3 = 0 then kWr32 a at (int value)
 
+// PCI BAR writes are fenced by the VMM. The worker must surrender the old
+// buffers before this write returns, so queue_reset always reads back zero.
+let private vpResetQueue (vm: KPtr) (slot: int) (s: KPtr) (p: KPtr) =
+    let q = int (kRd64 s (VIO_QSEL * 1<bytes>))
+    if q < int (kRd64 s (VIO_NQ * 1<bytes>)) &&
+       kRd64 s (VIO_STATUS * 1<bytes>) &&& int64 VP_FEATURES_OK <> 0L &&
+       kRd64 s (VIO_DRVFEAT * 1<bytes>) &&& VP_RING_RESET <> 0L then
+        let a = vioQ s q
+        if kRd64 a 8<bytes> = 0L || vioQueueDisable vm slot q vPciVirtioBackendEvent then
+            kZero a 0x30<bytes>
+            kWr16 p (vpQueueVector q) VP_NO_VECTOR
+
 let vPciVirtioRead (vm: KPtr) (slot: int) (off: int) (size: int) : int64 =
     let s = vioSlot vm slot
     let p = vpState vm slot
@@ -255,6 +249,7 @@ let vPciVirtioWrite (vm: KPtr) (slot: int) (off: int) (size: int) (value: int64)
     elif off = 0x14 && size = 1 then vpStatusWrite vm slot s (int (value &&& 0xFFL))
     elif off = 0x16 && size = 2 then kWr64 s (VIO_QSEL * 1<bytes>) (value &&& 0xFFFFL)
     elif off >= 0x18 && off < 0x38 then vpWriteQueue s p off size value
+    elif off = VP_QUEUE_RESET && size = 2 && value &&& 0xFFFFL = 1L then vpResetQueue vm slot s p
     elif off >= VP_NOTIFY && off < VP_CONFIG && size = 2 then
         let rel = off - VP_NOTIFY
         let q = rel / VP_NOTIFY_MULTIPLIER

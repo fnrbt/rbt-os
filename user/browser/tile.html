@@ -8,7 +8,7 @@
 <main><div id="tile"></div></main>
 <script>
   document.addEventListener('keydown', event => {
-    if (event.key === ' ') {
+    if (event.key === ' ' || event.key === 'R') {
       event.preventDefault();
       document.getElementById('tile').classList.toggle('right');
     }

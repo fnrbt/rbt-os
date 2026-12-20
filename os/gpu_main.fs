@@ -385,24 +385,36 @@ let private gfxProbeSoftwarePixels target tint =
     gfxProbePixel target 148<px> 108<px> gfxProbeClear
 
 let private gfxProbeVirgl gpu buf =
+    let check commands expected =
+        let mutable ok = gpuDrawSolids gpu buf gfxProbeClear commands && bufRefs buf = 1
+        if ok then
+            let target = bufAddrPtr buf
+            for y = 0 to int gfxProbeHeight - 1 do
+                for x = 0 to int gfxProbeWidth - 1 do
+                    if not (gfxProbePixel target (x * 1<px>) (y * 1<px>) (expected x y)) then ok <- false
+        ok
+    // Change clips within one submission: a partially offscreen rectangle,
+    // then a disjoint one. A dropped or stale scissor would show green.
+    let changed =
+        [| Rbt.Renderer.Virgl.SetClip (-8, 18, 40, 135)
+           Rbt.Renderer.Virgl.FillRect (0, 0, 160, 120, gfxProbeRed)
+           Rbt.Renderer.Virgl.SetClip (180, -8, 275, 160)
+           Rbt.Renderer.Virgl.FillRect (0, 0, 160, 120, gfxProbeGreen) |]
     let commands =
-        [| Rbt.Renderer.Virgl.Triangle (30, 15, 30, 105, 130, 60, gfxProbeOrange)
+        [| Rbt.Renderer.Virgl.SetClip (14, 34, 118, 99)
+           Rbt.Renderer.Virgl.Triangle (30, 15, 30, 105, 130, 60, gfxProbeOrange)
            Rbt.Renderer.Virgl.FillRect (-8, 81, 76, 99, 0x388cfa)
            Rbt.Renderer.Virgl.FillRect (58, 90, 144, 110, 0x64de95) |]
-    let mutable ok = gpuDrawSolids gpu buf gfxProbeClear commands && bufRefs buf = 1
-    if ok then
-        let target = bufAddrPtr buf
-        // Independent pixel-center test, including clipped and overlapping draws.
-        for y = 0 to 119 do
-            let dy = if y < 60 then 119 - 2*y else 2*y - 119
-            for x = 0 to 159 do
-                let rgb =
-                    if x >= 58 && x < 144 && y >= 90 && y < 110 then 0x64de95
-                    elif x < 76 && y >= 81 && y < 99 then 0x388cfa
-                    elif x >= 30 && (259 - 2*x) * 45 > dy * 100 then gfxProbeOrange
-                    else gfxProbeClear
-                if not (gfxProbePixel target (x * 1<px>) (y * 1<px>) rgb) then ok <- false
-    ok
+    // Independent pixel-center test. All four scissor boundaries cut ink.
+    let expected x y =
+        let dy = if y < 60 then 119 - 2*y else 2*y - 119
+        if x < 14 || x >= 118 || y < 34 || y >= 99 then gfxProbeClear
+        elif x >= 58 && y >= 90 then 0x64de95
+        elif x < 76 && y >= 81 then 0x388cfa
+        elif x >= 30 && (259 - 2*x) * 45 > dy * 100 then gfxProbeOrange
+        else gfxProbeClear
+    check changed (fun x y -> if x < 40 && y >= 18 then gfxProbeRed else gfxProbeClear) &&
+    check commands expected
 
 let private gfxProbeCreate client =
     let m = msgAlloc COMP_SURF_CREATE_SIZE
@@ -590,9 +602,10 @@ let private gfxRenderProbeClient (port, rejectPort, renderPort, mode, renderEnv)
             let ready =
                 if mode = RenderProbeVirgl then
                     let gpu = gpuOpen renderPort
+                    let clipped = rejected && released && gpuClientAvailable gpu && gfxProbeVirgl gpu first
+                    gfxProbeReport "VirGL scissor pixels" clipped
                     let drawn =
-                        rejected && released && gpuClientAvailable gpu && gfxProbeVirgl gpu first &&
-                        gfxProbePresent client sid serial first true = 1 &&
+                        clipped && gfxProbePresent client sid serial first true = 1 &&
                         bufRefs first = 2 && bufRefs second = 1
                     gpuClose gpu
                     gfxProbeReport "nested VirGL" drawn

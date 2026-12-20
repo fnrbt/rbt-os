@@ -42,6 +42,7 @@ type ElanState =
       mutable TracesY: int
       mutable Vendor: int
       Outputs: InputOutputs
+      Gesture: PadGesture
       mutable InputDrops: int
       mutable Frames: int
       mutable Empty: int
@@ -67,6 +68,7 @@ let private elanState (d: TouchpadDevice) outputs : ElanState =
       TracesY = 0
       Vendor = 0
       Outputs = outputs
+      Gesture = padGesture ()
       InputDrops = 0
       Frames = 0
       Empty = 0
@@ -189,6 +191,7 @@ let elanInit (d: TouchpadDevice) outputs =
     else
         elanQueryIds s
         elanQueryGeometry s
+        padConfigure s.Gesture s.MaxX s.MaxY s.Resolution s.Resolution
         elanPrintIds s
         let m = elanW s 0x0300 0x0001
         let w = elanW s 0x0005 0x0800
@@ -204,14 +207,18 @@ let elanFinger (s: ElanState) (rep: KPtr) (i: int) (off: int<bytes>) =
     let b0 = kRd8 rep off
     let x = ((b0 &&& 0xF0) <<< 4) ||| kRd8 rep (off + 1<bytes>)
     let y = s.MaxY - (((b0 &&& 0x0F) <<< 8) ||| kRd8 rep (off + 2<bytes>))
-    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_SLOT i)
-    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TRACKING_ID i)
-    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_X x)
-    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_Y y)
-    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TOOL_TYPE MT_TOOL_FINGER)
-    s.Down.[i] <- 1
-    s.LastX.[i] <- x
-    s.LastY.[i] <- y
+    if s.Outputs.Desktop <> inputNoSend then
+        if x > s.MaxX || y < 0 then s.Gesture.Palm <- true
+        else padFinger s.Gesture i x y
+    if s.Outputs.Monitor <> inputNoSend then
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_SLOT i)
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TRACKING_ID i)
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_X x)
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_Y y)
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TOOL_TYPE MT_TOOL_FINGER)
+        s.Down.[i] <- 1
+        s.LastX.[i] <- x
+        s.LastY.[i] <- y
 
 let elanLift (s: ElanState) (i: int) =
     s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_SLOT i)
@@ -232,8 +239,7 @@ let elanReport (s: ElanState) (rep: KPtr) =
             n <- n + 1
         elif s.Down.[i] = 1 then elanLift s i
         i <- i + 1
-    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_BTN 5 0 (tp &&& 1))
-    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_SYN 5 0 n)
+    s.InputDrops <- s.InputDrops + tpdFrameEnd s.Outputs s.Gesture (tp &&& 1) n
     s.Frames <- s.Frames + 1
 
 // one report: 1 = got one, 0 = nothing pending, -1 = I2C error
@@ -253,6 +259,7 @@ let elanReadReport (s: ElanState) =
         1
 
 let elanDrain (s: ElanState) =
+    let before = s.Frames
     let mutable more = 1
     let mutable g = 0
     while more = 1 && g < 16 do
@@ -260,6 +267,7 @@ let elanDrain (s: ElanState) =
         more <- elanReadReport s
         g <- g + 1
     tpdIrqDone s.Device
+    s.Frames <> before
 
 let elanStatus (s: ElanState) =
     putS "[ELAN] status: frames="

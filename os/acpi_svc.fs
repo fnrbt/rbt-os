@@ -168,12 +168,38 @@ let findDevice (want: ABuf) (index: int) : int =
         n <- nsWalkNext 0 n
     r
 
+// Retain namespace handles, not repeated walks of every _HID/_CID on each
+// EC event. Re-bind after EC _REG, which can make more devices visible.
+[<PerProc>]
+let mutable private supplies : Battery.Supply[] = [||]
+[<PerProc>]
+let mutable private refreshSupplies = false
+
+let private bindSupplies () =
+    let ac = abOfString "ACPI0003"
+    let bat = abOfString "PNP0C0A"
+    let psr = nsSegOf "_PSR"
+    let bst = nsSegOf "_BST"
+    let mutable found = []
+    let mutable n = nsWalkNext 0 0
+    while n >= 0 do
+        if nsType.[n] = tyDevice then
+            if nsChild n psr >= 0 && devHasId n ac && devPresent n then
+                found <- Battery.supply n true :: found
+            elif nsChild n bst >= 0 && devHasId n bat && devPresent nsParent.[n] then
+                found <- Battery.supply n false :: found
+        n <- nsWalkNext 0 n
+    supplies <- List.toArray found
+    refreshSupplies <- false
+    Battery.report supplies
+
 // ---- notifications -------------------------------------------------------------
 let drainNotify () =
     while notifyHead < notifyTail do
         let n = notifyNode.[notifyHead % notifyCap]
         let v = notifyVal.[notifyHead % notifyCap]
         notifyHead <- notifyHead + 1
+        if Battery.notify supplies n v then refreshSupplies <- true
         putS "[acpi] Notify "
         outPath n
         putS " 0x"
@@ -1262,91 +1288,6 @@ let logThermal () =
         if nsType.[n] = tyThermal then logThermalZone n
         n <- nsWalkNext 0 n
 
-// ---- AC adapter / battery ---------------------------------------------------------------
-// "@AC <path> online=N" and "@BAT <path> present=N [status=..] [energy/charge
-// values]" in Linux power_supply units (uWh/uAh/uW/uA/uV), see
-// drivers/acpi/battery.c: _BIX (or _BIF), _BST; power unit 0 = mW(h)
-let pkgInt (a: AObj[]) (i: int) : int64 =
-    if i < a.Length then (match a.[i] with OInt x -> x | _ -> -1L) else -1L
-let pick (c: bool) (a: string) (b: string) : string = if c then a else b
-let putKv (k: string) (v: int64) =
-    putS " "
-    putS k
-    putS "="
-    putd (int v)
-let putUnit (k: string) (v: int64) =
-    // ACPI "unknown" = 0xFFFFFFFF; Linux omits those
-    if v >= 0L && v < 0xFFFFFFFFL then putKv k (v * 1000L)
-let logAc (n: int) =
-    let v = tzEvalInt n "_PSR"
-    putS "@AC "
-    outPath n
-    putKv "online" v
-    nl ()
-// drivers/acpi/battery.c acpi_battery_get_property(STATUS)
-let putBatStatus (st: int64) (rem: int64) (full: int64) =
-    if (st &&& 1L) <> 0L then putS "Discharging"
-    elif (st &&& 2L) <> 0L then putS "Charging"
-    elif full > 0L && rem >= full then putS "Full"
-    else putS "Not charging"
-let logBatInfo (a: AObj[]) (off: int) (st: AObj) =
-    // off: 1 for _BIX (revision first), 0 for _BIF
-    let unitMw = pkgInt a off = 0L
-    let design = pkgInt a (off + 1)
-    let full = pkgInt a (off + 2)
-    putS (pick unitMw " unit=mWh" " unit=mAh")
-    putUnit (pick unitMw "energy_full_design" "charge_full_design") design
-    putUnit (pick unitMw "energy_full" "charge_full") full
-    putUnit "voltage_min_design" (pkgInt a (off + 4))
-    match st with
-    | OPkg b when b.Length >= 4 ->
-        putS " status="
-        putBatStatus (pkgInt b 0) (pkgInt b 2) full
-        putUnit (pick unitMw "power_now" "current_now") (pkgInt b 1)
-        putUnit (pick unitMw "energy_now" "charge_now") (pkgInt b 2)
-        putUnit "voltage_now" (pkgInt b 3)
-        let rem = pkgInt b 2
-        if full > 0L && rem >= 0L && full < 0xFFFFFFFFL then putKv "capacity" (rem * 100L / full)
-    | _ -> ()
-let batInfoOf (v: AObj) (ok: bool) (off: int) (st: AObj) =
-    if ok then
-        match v with
-        | OPkg a -> logBatInfo a off st
-        | _ -> ()
-let batPresent (sta: int64) : bool = ((sta >>> 4) &&& 1L) <> 0L
-let logBatLine (n: int) (sta: int64) (bix: AObj) (bixOk: bool) (bif: AObj) (bifOk: bool) (st: AObj) =
-    putS "@BAT "
-    outPath n
-    putKv "present" ((sta >>> 4) &&& 1L)
-    if batPresent sta then
-        batInfoOf bix bixOk 1 st
-        batInfoOf bif bifOk 0 st
-    nl ()
-let logBattery (n: int) =
-    let sta = staOfDev n
-    let bix = if batPresent sta then evalChild n (nsSegOf "_BIX") else ONone
-    let bixOk = batPresent sta && childFound && aErr = 0
-    aErr <- 0
-    let bif = if batPresent sta && not bixOk then evalChild n (nsSegOf "_BIF") else ONone
-    let bifOk = batPresent sta && (not bixOk) && childFound && aErr = 0
-    aErr <- 0
-    let st = if batPresent sta then evalChild n (nsSegOf "_BST") else ONone
-    aErr <- 0
-    logBatLine n sta bix bixOk bif bifOk st
-let logPower () =
-    let mutable k = 0
-    let mutable n = findDevice (abOfString "ACPI0003") 0
-    while n >= 0 do
-        logAc n
-        k <- k + 1
-        n <- findDevice (abOfString "ACPI0003") k
-    k <- 0
-    n <- findDevice (abOfString "PNP0C0A") 0
-    while n >= 0 do
-        logBattery n
-        k <- k + 1
-        n <- findDevice (abOfString "PNP0C0A") k
-
 // The interpreter keeps its state (namespace arrays, objects, dispatch
 // closures) in module-level globals. The proc collector's roots are only the
 // stack and the cleaner table, so a collection would leave those globals
@@ -1404,7 +1345,7 @@ let private acpiMain ((hw: AcpiPowerHardware), routes, sci, (rsdp, dsdt, fadt), 
     sciInit hw.Mode fadt routes.IsaGsi sci
     logGpes ()
     logThermal ()
-    logPower ()
+    bindSupplies ()
     acpiHeapLine ()
     putS "[acpi] service ready"
     nl ()
@@ -1460,8 +1401,11 @@ let private acpiMain ((hw: AcpiPowerHardware), routes, sci, (rsdp, dsdt, fadt), 
             if powerLogPending <> 0 then
                 powerLogPending <- 0
                 relistDevices ()
-                logPower ()
+                bindSupplies ()
             sciPoll sci
+            if refreshSupplies then
+                refreshSupplies <- false
+                Battery.report supplies
     // Retirement closes the endpoints and drops any queued buffer grants.
     acpiWithdraw sci
 

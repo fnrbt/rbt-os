@@ -61,3 +61,55 @@ let readPlane did gen pipe apertureBytes (read: int -> int) =
            surface < 0 || int64 surface + int64 pitch * int64 h > apertureBytes ||
            read (offsetReg + delta) <> 0 || read (0x701AC + delta) &&& ~~~4095 <> surface then None
         else Some (struct (surface, w, h, pitch))
+
+// i915 intel_pch.c and intel_backlight.c: SPT/KBP use lpt_set_backlight.
+// CNP and the Gen9 SoCs use separate frequency/duty registers at overlapping
+// addresses. Never infer the register layout from the graphics version alone.
+let hasGen9Pwm did pch =
+    let family = pch &&& 0xFF80
+    generation did = 9 && (did >>> 8 = 0x19 || did >>> 8 = 0x59 || did = 0x87C0) &&
+    (family = 0xA100 || family = 0x9D00 || family = 0xA280)
+
+// Called only for an adopted primary. Match its pipe to the running eDP
+// transcoder (DDI A, SST), including both encodings of pipe A. Require an
+// idle, powered panel and enabled PWM. No AUX, power or PWM enable writes.
+let private gen9Pwm pipe (read: int -> int) =
+    let trans = read 0x7F008
+    if trans = -1 || trans &&& 0xC0000000 <> 0xC0000000 then None
+    else
+        let ddi = read 0x6F400
+        let source = (ddi >>> 12) &&& 7
+        if pipe < 0 || pipe > 2 || ddi &&& 0x87000000 <> 0x82000000 ||
+           (source <> 4 + pipe && not (source = 0 && pipe = 0)) ||
+           read 0x64000 &&& 0x80000080 <> 0x80000000 ||
+           read 0xC7200 &&& 0xB800000F <> 0x80000008 then None
+        else
+            let power = read 0xC7204
+            let ctl = read 0xC8250
+            if power = -1 || power &&& 5 <> 5 || ctl &&& 0x9FFFFFFF <> 0x80000000 then None
+            else
+                let pwm = read 0xC8254
+                let period = (pwm >>> 16) &&& 0xFFFF
+                let duty = pwm &&& 0xFFFF
+                if pwm = -1 || period = 0 || duty > period then None
+                else Some (struct (period, duty))
+
+let readGen9Panel pipe read =
+    match gen9Pwm pipe read with
+    | Some (struct (period, duty)) when duty > 0 ->
+        Some (struct (period, (100 * duty + period / 2) / period))
+    | _ -> None
+
+// Recheck the route and firmware period on every request. A zero duty is
+// valid after an explicit dim-to-zero. Polarity is handled by the hardware.
+let setGen9Panel pipe expectedPeriod pct read (write: int -> int -> unit) =
+    match gen9Pwm pipe read with
+    | Some (struct (period, duty)) when period = expectedPeriod && pct >= 0 && pct <= 100 ->
+        let target = (period * pct + 50) / 100
+        let value = (period <<< 16) ||| target
+        if value = -1 then false
+        elif target = duty then true
+        else
+            write 0xC8254 value
+            read 0xC8254 = value
+    | _ -> false

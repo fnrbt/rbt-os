@@ -201,8 +201,51 @@ let private tpdDiscover () =
     nl ()
     s
 
+// Keep raw MT frames and physical button samples on the monitor. The desktop
+// takes only pointer events, including button *edges*, never BTN_LEFT=0 on
+// every touch scan (which could release another device's grab).
+let private tpdPointer tx (m: PadMotion) =
+    let moved = m.X <> 0 || m.Y <> 0 || m.Wheel <> 0 || m.HWheel <> 0
+    if not moved && m.ButtonEdge < 0 && m.TapButton < 0 then 0
+    else
+        // Single writer. Leave room for a release + SYN even during a long
+        // drag. Never send half a tap or an unterminated motion report.
+        let room = endpointSendRoom tx
+        if room < 0 then 0
+        elif room < 24 then
+            if m.ButtonEdge = 0 then
+                inputSend tx INPUT_BTN 5 0 0
+                inputSend tx INPUT_SYN 5 0 0
+            if moved || m.ButtonEdge = 1 || m.TapButton >= 0 then 1 else 0
+        else
+            if m.ButtonEdge = 1 then inputSend tx INPUT_BTN 5 0 1
+            if m.X <> 0 then inputSend tx INPUT_REL 5 0 m.X
+            if m.Y <> 0 then inputSend tx INPUT_REL 5 1 m.Y
+            if m.HWheel <> 0 then inputSend tx INPUT_REL 5 6 m.HWheel
+            if m.Wheel <> 0 then inputSend tx INPUT_REL 5 8 m.Wheel
+            if m.ButtonEdge = 0 then inputSend tx INPUT_BTN 5 0 0
+            if m.TapButton >= 0 then
+                inputSend tx INPUT_BTN 5 m.TapButton 1
+                inputSend tx INPUT_SYN 5 0 0
+                inputSend tx INPUT_BTN 5 m.TapButton 0
+            inputSend tx INPUT_SYN 5 0 0
+            0
+
+let tpdFrameEnd (outputs: InputOutputs) gesture button count =
+    let mutable drops = 0
+    if outputs.Monitor <> inputNoSend then
+        let raw = { Monitor = outputs.Monitor; Desktop = inputNoSend }
+        drops <- inputPublish raw INPUT_BTN 5 0 button
+        drops <- drops + inputPublish raw INPUT_SYN 5 0 count
+    if outputs.Desktop <> inputNoSend then
+        drops <- drops + tpdPointer outputs.Desktop (padFinish gesture (nowMs ()) button)
+    drops
+
 // --- HID over I2C ---------------------------------------------------------
 let maxFingers = 10
+
+[<Struct>]
+type HidContact = { Tracking: int; Tip: int; Confidence: int; X: int; Y: int }
 
 type HidState =
     { Device: TouchpadDevice
@@ -229,6 +272,7 @@ type HidState =
       mutable ScanOff: int
       mutable ScanSize: int
       mutable ButtonOff: int
+      mutable ButtonReport: int
       mutable InputModeId: int
       mutable ContactMaxId: int
       mutable ContactMaxOff: int
@@ -238,6 +282,8 @@ type HidState =
       mutable PhysicalX: int
       mutable PhysicalY: int
       mutable Exponent: int
+      mutable Unit: int
+      mutable AxisUnit: int
       mutable UsagePage: int
       mutable LogicalMax: int
       mutable PhysicalMax: int
@@ -255,6 +301,11 @@ type HidState =
       mutable FingerDepth: int
       mutable CurrentFinger: int
       Outputs: InputOutputs
+      Gesture: PadGesture
+      Contacts: HidContact[]
+      mutable Expected: int
+      mutable Received: int
+      mutable Button: int
       mutable InputDrops: int
       mutable Frames: int
       mutable Empty: int
@@ -272,7 +323,7 @@ let private hidState (device: TouchpadDevice) outputs : HidState =
       Product = 0
       Version = 0
       TipOff = Array.zeroCreate maxFingers
-      ConfidenceOff = Array.zeroCreate maxFingers
+      ConfidenceOff = Array.init maxFingers (fun _ -> -1)
       IdOff = Array.zeroCreate maxFingers
       IdSize = Array.zeroCreate maxFingers
       XOff = Array.zeroCreate maxFingers
@@ -286,6 +337,7 @@ let private hidState (device: TouchpadDevice) outputs : HidState =
       ScanOff = -1
       ScanSize = 0
       ButtonOff = -1
+      ButtonReport = -1
       InputModeId = -1
       ContactMaxId = -1
       ContactMaxOff = 0
@@ -295,6 +347,8 @@ let private hidState (device: TouchpadDevice) outputs : HidState =
       PhysicalX = 0
       PhysicalY = 0
       Exponent = 0
+      Unit = 0
+      AxisUnit = 0
       UsagePage = 0
       LogicalMax = 0
       PhysicalMax = 0
@@ -312,6 +366,11 @@ let private hidState (device: TouchpadDevice) outputs : HidState =
       FingerDepth = -1
       CurrentFinger = -1
       Outputs = outputs
+      Gesture = padGesture ()
+      Contacts = Array.zeroCreate maxFingers
+      Expected = 0
+      Received = 0
+      Button = 0
       InputDrops = 0
       Frames = 0
       Empty = 0
@@ -416,8 +475,12 @@ let pInputField (s: HidState) (u: int) (off: int) =
     if u = 0x0D0056 then
         s.ScanOff <- off
         s.ScanSize <- s.ReportSize
-    if u = 0x090001 && s.ReportId = s.TouchId then s.ButtonOff <- off
-    if s.CurrentFinger >= 0 && s.CurrentFinger < maxFingers then
+    // Some pads put Button 1 before Contact Count, alongside a separate
+    // mouse report. Do not pick up the mouse's button or relative axes.
+    if u = 0x090001 && (s.TouchId < 0 || s.ReportId = s.TouchId) then
+        s.ButtonOff <- off
+        s.ButtonReport <- s.ReportId
+    if s.FingerDepth >= 0 && s.CurrentFinger >= 0 && s.CurrentFinger < maxFingers then
         if u = 0x0D0042 then s.TipOff.[s.CurrentFinger] <- off
         if u = 0x0D0047 then s.ConfidenceOff.[s.CurrentFinger] <- off
         if u = 0x0D0051 then
@@ -429,6 +492,7 @@ let pInputField (s: HidState) (u: int) (off: int) =
             s.MaxX <- s.LogicalMax
             s.PhysicalX <- s.PhysicalMax
             s.Exponent <- s.UnitExponent
+            s.AxisUnit <- s.Unit
 
         if u = 0x010031 then
             s.YOff.[s.CurrentFinger] <- off
@@ -495,7 +559,10 @@ let pGlobal (s: HidState) (tag: int) (v: int) (size: int) =
     if tag = 0 then s.UsagePage <- v
     if tag = 2 then s.LogicalMax <- sext v size
     if tag = 4 then s.PhysicalMax <- sext v size
-    if tag = 5 then s.UnitExponent <- (if v >= 8 then v - 16 else v)
+    if tag = 5 then
+        let e = v &&& 15
+        s.UnitExponent <- (if e >= 8 then e - 16 else e)
+    if tag = 6 then s.Unit <- v
 
     if tag = 7 then s.ReportSize <- v
     if tag = 8 then
@@ -600,14 +667,16 @@ let tpdIrqDone (d: TouchpadDevice) =
     tpdUnmask d
 
 // Wait for a routed IRQ, or poll at the same cadence when no route is available.
-let tpdWaitIrq (d: TouchpadDevice) (timeout: int64<ms>) =
-    let deadline = deadlineInMs timeout
+let tpdWaitUntil (d: TouchpadDevice) deadline =
     let r = syncUntil d.AwaitIrq deadline
     if d.Irq = 0<irqwait> then 1
     elif r = NOT_READY then 0
     else
         d.IrqCount <- d.IrqCount + 1
         1
+
+let tpdWaitIrq (d: TouchpadDevice) (timeout: int64<ms>) =
+    tpdWaitUntil d (deadlineInMs timeout)
 
 // --- input reports -> pointer queue -----------------------------------------
 let tpdSlotFor (s: HidState) (cid: int) (alloc: int) =
@@ -624,33 +693,56 @@ let tpdSlotFor (s: HidState) (cid: int) (alloc: int) =
         if slot >= 0 then s.SlotKey.[slot] <- cid + 1
     slot
 
-let tpdContact (s: HidState) (rep: KPtr) (f: int) =
-    let tip = getBits rep s.TipOff.[f] 1
-    let conf = getBits rep s.ConfidenceOff.[f] 1
-    let cid = getBits rep s.IdOff.[f] s.IdSize.[f]
-    let x = getBits rep s.XOff.[f] s.XSize.[f]
-    let y = getBits rep s.YOff.[f] s.YSize.[f]
+let private tpdContact (s: HidState) (c: HidContact) =
+    let tip = c.Tip
+    let cid = c.Tracking
     // a lifted contact that was never down has no slot: dropped, as Linux does
     let slot = tpdSlotFor s cid tip
     if slot >= 0 then
         s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_SLOT slot)
         s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TRACKING_ID (if tip = 1 then cid else -1))
-        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_X x)
-        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_Y y)
-        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TOOL_TYPE (if conf = 1 then MT_TOOL_FINGER else MT_TOOL_PALM))
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_X c.X)
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_POSITION_Y c.Y)
+        s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_ABS 5 ABS_MT_TOOL_TYPE (if c.Confidence = 1 then MT_TOOL_FINGER else MT_TOOL_PALM))
         if tip = 0 then s.SlotKey.[slot] <- 0
 
+// Hybrid PTP devices may send only one finger per packet. Contact Count is
+// the total in the first packet and zero in the continuations. Buffer the
+// scan before publishing so a lost continuation cannot leak a partial tap.
 let tpdTouchReport (s: HidState) (rep: KPtr) =
-    let cc = if s.CountOff >= 0 then getBits rep s.CountOff s.CountSize else s.Fingers
-    let n = if cc > s.Fingers then s.Fingers else cc
-    let mutable f = 0
-    while f < n do
-        tpdContact s rep f
-        f <- f + 1
-    let btn = if s.ButtonOff >= 0 then getBits rep s.ButtonOff 1 else 0
-    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_BTN 5 0 btn)
-    s.InputDrops <- s.InputDrops + (inputPublish s.Outputs INPUT_SYN 5 0 n)
-    s.Frames <- s.Frames + 1
+    let cc = getBits rep s.CountOff s.CountSize
+    if cc > 0 || s.Expected = 0 then
+        if s.Expected > 0 then s.BadReports <- s.BadReports + 1
+        s.Expected <- cc
+        s.Received <- 0
+        s.Button <- if s.ButtonReport = s.TouchId then getBits rep s.ButtonOff 1 else 0
+    if cc < 0 || cc > maxFingers then
+        s.BadReports <- s.BadReports + 1
+        s.Expected <- 0
+    else
+        let n = min s.Fingers (s.Expected - s.Received)
+        let mutable f = 0
+        while f < n do
+            s.Contacts.[s.Received] <-
+                { Tip = getBits rep s.TipOff.[f] 1
+                  Confidence = if s.ConfidenceOff.[f] < 0 then 1 else getBits rep s.ConfidenceOff.[f] 1
+                  Tracking = getBits rep s.IdOff.[f] s.IdSize.[f]
+                  X = getBits rep s.XOff.[f] s.XSize.[f]
+                  Y = getBits rep s.YOff.[f] s.YSize.[f] }
+            s.Received <- s.Received + 1
+            f <- f + 1
+        if s.Received = s.Expected then
+            f <- 0
+            while f < s.Received do
+                let c = s.Contacts.[f]
+                if s.Outputs.Monitor <> inputNoSend then tpdContact s c
+                if s.Outputs.Desktop <> inputNoSend && c.Tip = 1 then
+                    if c.Confidence = 0 || c.X > s.MaxX || c.Y > s.MaxY then s.Gesture.Palm <- true
+                    else padFinger s.Gesture c.Tracking c.X c.Y
+                f <- f + 1
+            s.InputDrops <- s.InputDrops + tpdFrameEnd s.Outputs s.Gesture s.Button s.Received
+            s.Expected <- 0
+            s.Frames <- s.Frames + 1
 
 // read one input report; 0 = empty (device idle), 1 = got one, -1 = I2C error
 let tpdReadInput (s: HidState) =
@@ -664,11 +756,15 @@ let tpdReadInput (s: HidState) =
             0
         else
             let id = kRd8 ctl.ReadBuffer 2<bytes>
-            if id = s.TouchId then tpdTouchReport s (kAdd ctl.ReadBuffer 3<bytes>)
-            else s.BadReports <- s.BadReports + 1
+            if id = s.TouchId && len <= int s.InputLength && len >= 3 + (s.InputBits.[id] + 7) / 8 then
+                tpdTouchReport s (kAdd ctl.ReadBuffer 3<bytes>)
+            else
+                if id = s.TouchId then s.Expected <- 0
+                s.BadReports <- s.BadReports + 1
             1
 
 let tpdDrain (s: HidState) =
+    let before = s.Frames
     let mutable more = 1
     let mutable g = 0
     while more = 1 && g < 64 do
@@ -676,14 +772,21 @@ let tpdDrain (s: HidState) =
         more <- tpdReadInput s
         g <- g + 1
     tpdIrqDone s.Device
+    s.Frames <> before
 
 // --- bring-up -----------------------------------------------------------------
-let tpdRes (s: HidState) =
-    // units per mm from the X logical/physical range (unit cm, exponent -1/-2)
-    if s.PhysicalX <= 0 then 0
-    elif s.Exponent = -2 then (s.MaxX * 10) / s.PhysicalX
-    elif s.Exponent = -1 then s.MaxX / s.PhysicalX
-    else 0
+let private tpdAxisRes (s: HidState) logical physical =
+    // HID SI linear uses centimetres, English linear inches. Work in tenths
+    // of a millimetre and round rather than truncating the device resolution.
+    if physical <= 0 || s.Exponent > 0 then 0
+    else
+        let mutable scale = 10L
+        let mutable e = s.Exponent
+        while e < 0 do
+            scale <- scale * 10L
+            e <- e + 1
+        let extent = int64 physical * (if s.AxisUnit = 0x13 then 254L else 100L)
+        int ((int64 logical * scale + extent / 2L) / extent)
 
 let tpdReportLayout (s: HidState) =
     putS "[TPD] report: touch id="
@@ -695,7 +798,7 @@ let tpdReportLayout (s: HidState) =
     putS " y-max="
     putd s.MaxY
     putS " res="
-    putd (tpdRes s)
+    putd s.Gesture.UnitsX
     putS " contact-count@"
     putd s.CountOff
     putS " button@"
@@ -786,10 +889,12 @@ let tpdInitHid (d: TouchpadDevice) outputs =
         tpdHidReport s
         tpdIrqSetup d
         tpdResetHandshake s
-        if not (tpdLoadRdesc s) then
+        if not (tpdLoadRdesc s) || s.TouchId < 0 || s.Fingers < 1 || s.Fingers > maxFingers ||
+           s.MaxX <= 0 || s.MaxY <= 0 then
             putS "[TPD] report descriptor read failed\n"
             None
         else
+            padConfigure s.Gesture s.MaxX s.MaxY (tpdAxisRes s s.MaxX s.PhysicalX) (tpdAxisRes s s.MaxY s.PhysicalY)
             tpdReportLayout s
             let cmax = tpdContactMax s
             putS "[TPD] touchpad registered as input device 5"

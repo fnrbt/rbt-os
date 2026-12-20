@@ -51,6 +51,7 @@ os/acpi_aml.fs
 os/acpi_res.fs
 os/acpi_init.fs
 os/acpi_dump.fs
+os/battery.fs
 os/acpi_svc.fs
 os/input.fs
 # NIC <-> stack interface, ring messages only (track N2)
@@ -118,6 +119,7 @@ os/pdf_app.fs
 ../rbt-wisp/editor/Rope.fs
 ../rbt-wisp/editor/Editing.fs
 ../rbt-wisp/editor/KeyMap.fs
+os/editor_history.fs
 os/editor_app.fs
 user/boxes/WasmLights.fs
 user/boxes/WasmHistory.fs
@@ -133,6 +135,7 @@ os/acpi_scan.fs
 os/lpss_i2c.fs
 os/pch_gpio.fs
 os/amd_fch.fs
+os/touchpad_gesture.fs
 os/i2c_hid.fs
 os/elan_i2c.fs
 os/touchpad.fs
@@ -190,6 +193,8 @@ os/win_image.fs
 os/win_surface.fs
 os/um_section.fs
 os/raw_surface.fs
+../rbt-compiler/stdlib/BitConverter.fs
+../browser/app/src/KeyMap.fs
 user/browser/BrowserPaint.fs
 os/browser_app.fs
 os/hv_cow.fs

@@ -218,6 +218,20 @@ type private UsbPointerField = { Bit: int; Width: int; Min: int; Max: int }
 
 type private UsbTabletReport = { Bytes: int<bytes>; Id: int; Fields: UsbPointerField[] }
 
+// One interrupt-IN endpoint per built-in HID slot. Keyboard history is
+// software-owned, next to (not part of) the hardware's current report.
+type private UsbHidKind = HidKeyboard of KPtr | HidMouse | HidTablet of UsbTabletReport
+
+type private UsbHid = {
+    Dci: int
+    Kind: UsbHidKind
+    Buffer: KPtr
+    Bytes: int<bytes>
+    mutable Trb: DmaAddr
+    mutable Ready: int
+    mutable Buttons: int
+}
+
 type private ControllerMode = Running | Suspended | Unavailable
 
 type private Controller = {
@@ -259,18 +273,13 @@ type private Controller = {
     mutable xEvtParamHi: int
     mutable xEvtStatus: int
     mutable xEvtControl: int
-    mutable kbdReady: int
-    mutable mouseReady: int
-    mutable hidUnplug: int
     mutable cmdIndex: int
     mutable cmdPhase: int
-    mutable kbdEndpoint: int
-    mutable mouseEndpoint: int
-    mutable kbdTrb: DmaAddr
-    mutable mouseTrb: DmaAddr
-    mutable kbdReport: KPtr
-    mutable mouseReport: KPtr
-    mutable tablet: UsbTabletReport option
+    hid: UsbHid option[]
+    mutable hidPending: bool
+    mutable hidDescBuf: KPtr
+    keyHolders: int[]
+    buttonHolders: int[]
     mutable mscSlot: int
     mutable mscIn: int
     mutable mscOut: int
@@ -287,8 +296,6 @@ type private Controller = {
     mutable usbClsIsoLen: int[]
     mutable xhciDescBuf: KPtr
     mutable xhciNextRootScan: Deadline
-    mutable usbKbdPrev: int[]
-    mutable usbMouseButtons: int
 }
 
 let private controller bdf bar classes input keyboard mouse mscRequests mscResults mscChanges controlRequests controlResults qualifyStale =
@@ -318,18 +325,13 @@ let private controller bdf bar classes input keyboard mouse mscRequests mscResul
       xEvtParamHi = 0
       xEvtStatus = 0
       xEvtControl = 0
-      kbdReady = 0
-      mouseReady = 0
-      hidUnplug = 0
       cmdIndex = 0
       cmdPhase = 1
-      kbdEndpoint = 0
-      mouseEndpoint = 0
-      kbdTrb = dmaOfDevice 0L
-      mouseTrb = dmaOfDevice 0L
-      kbdReport = kptrNull
-      mouseReport = kptrNull
-      tablet = None
+      hid = Array.create (xhciSlotLimit + 1) None
+      hidPending = false
+      hidDescBuf = kptrNull
+      keyHolders = Array.zeroCreate 256
+      buttonHolders = Array.zeroCreate 5
       mscSlot = 0
       mscIn = 0
       mscOut = 0
@@ -344,9 +346,7 @@ let private controller bdf bar classes input keyboard mouse mscRequests mscResul
       usbClsNewIf = Array.zeroCreate 32
       usbClsIsoAddr = Array.zeroCreate 32
       usbClsIsoLen = Array.zeroCreate 32
-      xhciDescBuf = kptrNull
-      usbKbdPrev = Array.zeroCreate 8
-      usbMouseButtons = 0 }
+      xhciDescBuf = kptrNull }
 
 let private xhciDevicePtr (hc: Controller) slot = kAdd hc.xhciDevices (slot * 64<bytes>)
 let private xhciDevice (hc: Controller) slot = kStruct<XhciDevice> (xhciDevicePtr hc slot)
@@ -539,11 +539,6 @@ let private xhciAckEvent (hc: Controller) () =
     let erdp = ringSlotDma hc.xhciEvtRing 16<bytes> hc.xhciEvtIdx
     regWrDmaFlagsHalves hc.xhciRtBase 0x38<regoff> erdp 0x8
 
-let private xhciPointerBytes (hc: Controller) =
-    match hc.tablet with
-    | Some report -> report.Bytes
-    | None -> 8<bytes>
-
 // Keep completed HID buffers owned by software until the input process has
 // consumed them. This also prevents a synchronous storage waiter from
 // discarding a HID completion.
@@ -552,37 +547,29 @@ let private xhciInputComplete (hc: Controller) () =
         let slot = trbSlotId hc.xEvtControl
         let dci = (hc.xEvtControl >>> 16) &&& 0x1F
         let cc = trbCompCode hc.xEvtStatus
-        let key = slot * 32 + dci
         if slot > 0 && slot <= hc.xhciMaxSlots && dci >= 2 && (cc < 26 || cc > 28) &&
            hc.xEvtControl &&& 4 = 0 then
             let mutable dev = xhciDevice hc slot
-            let ready = cc = CC_SUCCESS || cc = CC_SHORT_PACKET
-            if key = hc.kbdEndpoint then
-                if hc.xEvtParamLo = dmaLo32 hc.kbdTrb && hc.xEvtParamHi = dmaHi32 hc.kbdTrb then
-                    if ready then hc.kbdReady <- 1 else dev.failed <- 1
-            elif key = hc.mouseEndpoint then
-                if hc.xEvtParamLo = dmaLo32 hc.mouseTrb && hc.xEvtParamHi = dmaHi32 hc.mouseTrb then
-                    if ready then
-                        // Store length plus one so even an empty short report is retired.
-                        hc.mouseReady <- max 0 (int (xhciPointerBytes hc) - (hc.xEvtStatus &&& 0xFFFFFF)) + 1
-                    else dev.failed <- 1
-            elif dci = dev.hubDci && hc.xEvtParamLo = dev.hubTrbLo && hc.xEvtParamHi = dev.hubTrbHi then
-                dev.hubEvent <- cc
+            match hc.hid.[slot] with
+            | Some hid when dci = hid.Dci && hc.xEvtParamLo = dmaLo32 hid.Trb && hc.xEvtParamHi = dmaHi32 hid.Trb ->
+                if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then
+                    // Length plus one: even a zero-length packet must be retired.
+                    hid.Ready <- max 0 (int hid.Bytes - (hc.xEvtStatus &&& 0xFFFFFF)) + 1
+                    hc.hidPending <- true
+                else dev.failed <- 1
+            | _ ->
+                if dci = dev.hubDci && hc.xEvtParamLo = dev.hubTrbLo && hc.xEvtParamHi = dev.hubTrbHi then
+                    dev.hubEvent <- cc
 
 // One report is owned by hardware until completion. Re-arm only once the
 // old report is consumed (which may be after another waiter drains the event).
-let private xhciHidArm (hc: Controller) (slot: int) (dci: int) (buf: KPtr) =
-    let address = dmaOfKva buf
+let private xhciHidArm (hc: Controller) slot (hid: UsbHid) =
+    let address = dmaOfKva hid.Buffer
     let control = (TRB_NORMAL <<< 10) ||| (1 <<< 5) ||| (1 <<< 2)
-    let key = slot * 32 + dci
-    let trb = ringSlotDma (xhciTrGet hc key 0 * 1<dmabuf>) 16<bytes> (xhciTrGet hc key 1)
-    let keyboard = key = hc.kbdEndpoint
-    let size = if keyboard then 8<bytes> else xhciPointerBytes hc
-    kZero buf size
-    if keyboard then hc.kbdTrb <- trb
-    else hc.mouseTrb <- trb
-    xhciTrPut hc slot dci (dmaLo32 address) (dmaHi32 address) (int size) control
-    xhciRingDoorbell hc slot dci
+    let key = slot * 32 + hid.Dci
+    hid.Trb <- ringSlotDma (xhciTrGet hc key 0 * 1<dmabuf>) 16<bytes> (xhciTrGet hc key 1)
+    xhciTrPut hc slot hid.Dci (dmaLo32 address) (dmaHi32 address) (int hid.Bytes) control
+    xhciRingDoorbell hc slot hid.Dci
 
 let USB_ESTALL = -32
 let USB_ENOSPC = -28
@@ -837,11 +824,10 @@ let private xhciInit (hc: Controller) () =
     let bar = hc.bar
     hc.xhciDevices <- pageAllocContiguousK 2
     if kIsNull hc.xhciDevices then failwith "xhci: state allocation failed"
-    hc.kbdReport <- pageAllocContiguousK 1
-    hc.mouseReport <- pageAllocContiguousK 1
+    hc.hidDescBuf <- pageAllocContiguousK 1
     hc.mscScratch <- pageAllocContiguousK 1
     hc.xhciDescBuf <- pageAllocContiguousK 1
-    if kIsNull hc.kbdReport || kIsNull hc.mouseReport || kIsNull hc.mscScratch || kIsNull hc.xhciDescBuf then
+    if kIsNull hc.hidDescBuf || kIsNull hc.mscScratch || kIsNull hc.xhciDescBuf then
         failwith "xhci: transfer buffer allocation failed"
     kZero hc.xhciDevices 8192<bytes>
     usbClsStateInit hc ()
@@ -1889,7 +1875,7 @@ let private usbTabletLayout (desc: KPtr) length packet =
     else None
 
 let private xhciTabletReport (hc: Controller) slot intf length packet =
-    let buf = hc.mouseReport
+    let buf = hc.hidDescBuf
     if length <= 0 || length > 4096 then None
     else
         kZero buf (length * 1<bytes>)
@@ -1898,6 +1884,30 @@ let private xhciTabletReport (hc: Controller) slot intf length packet =
         else
             if cc = 6 then usbClsResetEp hc slot 1 |> ignore
             None
+
+let private xhciBindHid (hc: Controller) slot dci keyboard tablet =
+    // Built-in TRs occupy the first 64 * 16 bytes of a private DMA page.
+    // The remainder fits one report (bounded by 11-bit wMaxPacketSize)
+    // and is reclaimed with the ring, only after the slot has stopped.
+    let ring = xhciTrGet hc (slot * 32 + dci) 0 * 1<dmabuf>
+    let buf = kAdd (dmaBufK ring) (TR_RING_SIZE * 16<bytes>)
+    let kind =
+        match tablet with
+        | Some report -> HidTablet report
+        | None when keyboard ->
+            let previous = kAdd buf 8<bytes>
+            kZero previous 8<bytes>
+            HidKeyboard previous
+        | None -> HidMouse
+    let size = match kind with HidTablet t -> t.Bytes | _ -> 8<bytes>
+    let hid = { Dci = dci; Kind = kind; Buffer = buf; Bytes = size
+                Trb = dmaOfDevice 0L; Ready = 0; Buttons = 0 }
+    hc.hid.[slot] <- Some hid
+    xhciHidArm hc slot hid
+    match kind with
+    | HidKeyboard _ -> putS "[USB] Keyboard ready\n"
+    | HidMouse -> putS "[USB] Mouse ready\n"
+    | HidTablet _ -> putS "[USB] Tablet ready\n"
 
 let private xhciBuiltinDevice (hc: Controller) slot devClass =
     let cfg = hc.xhciDescBuf
@@ -1931,10 +1941,9 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass =
                             let sub = kRd8 desc 6<bytes>
                             let proto = kRd8 desc 7<bytes>
                             if cls = USB_CLASS_HID then
-                                if sub = 1 && proto = HID_PROTO_KBD && hc.kbdEndpoint = 0 then kind <- 1
-                                elif hc.mouseEndpoint = 0 then
-                                    if sub = 1 && proto = HID_PROTO_MOUSE then kind <- 2
-                                    elif sub = 0 && proto = 0 then kind <- 5
+                                if sub = 1 && proto = HID_PROTO_KBD then kind <- 1
+                                elif sub = 1 && proto = HID_PROTO_MOUSE then kind <- 2
+                                elif sub = 0 && proto = 0 then kind <- 5
                             elif cls = USB_CLASS_MSC && sub = 6 && proto = 0x50 &&
                                  hc.mscSlot = 0 then kind <- 3
                             elif devClass = USB_CLASS_HUB && cls = USB_CLASS_HUB &&
@@ -1976,27 +1985,9 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass =
                         hc.mscGeneration <- hc.mscEpoch
                         hc.media <- Some (xhciMedia hc slot)
                         putS "[USB] Storage ready\n"
-                    elif kind = 5 then
-                        hc.tablet <- tablet
-                        let dci = xhciDci inDesc
-                        hc.mouseEndpoint <- (slot * 32 + dci)
-                        xhciHidArm hc slot dci hc.mouseReport
-                        putS "[USB] Tablet ready\n"
-                    elif usbSetProtocol hc slot ifNum 0 = CC_SUCCESS then
-                        let dci = xhciDci inDesc
-                        if kind = 1 then
-                            if usbSetIdle hc slot ifNum = 6 then usbClsResetEp hc slot 1 |> ignore
-                            let buf = hc.kbdReport
-                            if not (kIsNull buf) then
-                                hc.kbdEndpoint <- (slot * 32 + dci)
-                                xhciHidArm hc slot dci buf
-                                putS "[USB] Keyboard ready\n"
-                        else
-                            let buf = hc.mouseReport
-                            if not (kIsNull buf) then
-                                hc.mouseEndpoint <- (slot * 32 + dci)
-                                xhciHidArm hc slot dci buf
-                                putS "[USB] Mouse ready\n"
+                    elif kind = 5 || usbSetProtocol hc slot ifNum 0 = CC_SUCCESS then
+                        if kind = 1 && usbSetIdle hc slot ifNum = 6 then usbClsResetEp hc slot 1 |> ignore
+                        xhciBindHid hc slot (xhciDci inDesc) (kind = 1) tablet
 
 let private xhciProbePort (hc: Controller) parent port speed =
     let slot = xhciAddressDevice hc parent port speed
@@ -2015,19 +2006,64 @@ let private xhciChild (hc: Controller) parent port =
         slot <- slot + 1
     result
 
+// The composition layer assigns one logical keyboard and pointer to this
+// controller. Only the first press and last release change that logical state.
+let private usbHidEdge (holders: int[]) code pressed =
+    let before = holders.[code]
+    let after = if pressed = 1 then before + 1 else before - 1
+    holders.[code] <- after
+    before = 0 || after = 0
+
+let private usbKeyboardPost (hc: Controller) usage pressed =
+    if usbHidEdge hc.keyHolders usage pressed then inputSendKey hc.input hc.keyboard usage pressed
+
+let private xhciReportByte (rep: KPtr) off =
+    if kIsNull rep then 0 else kRd8 rep off
+
+let usbKbdInReport (rep: KPtr) (k: int) =
+    let mutable f = 0
+    let mutable i = 2
+    while i < 8 do
+        if xhciReportByte rep (i * 1<bytes>) = k then f <- 1
+        i <- i + 1
+    f
+
+let private usbKbdReportToInput (hc: Controller) previous rep =
+    let mods = xhciReportByte rep 0<bytes>
+    let changed = mods ^^^ kRd8 previous 0<bytes>
+    for b = 0 to 7 do
+        if (changed >>> b) &&& 1 = 1 then usbKeyboardPost hc (0xE0 + b) ((mods >>> b) &&& 1)
+    for i = 2 to 7 do
+        let k = kRd8 previous (i * 1<bytes>)
+        if k > 3 && usbKbdInReport rep k = 0 then usbKeyboardPost hc k 0
+    if not (kIsNull rep) then
+        for i = 2 to 7 do
+            let k = kRd8 rep (i * 1<bytes>)
+            if k > 3 && usbKbdInReport previous k = 0 then usbKeyboardPost hc k 1
+        kCopy previous rep 8<bytes>
+
+let private usbPointerFinish (hc: Controller) (hid: UsbHid) btn wheel moved =
+    let mutable sync = moved || wheel <> 0
+    if wheel <> 0 then inputSend hc.input INPUT_REL hc.mouse 8 wheel
+    for b = 0 to 4 do
+        let now = (btn >>> b) &&& 1
+        if now <> ((hid.Buttons >>> b) &&& 1) && usbHidEdge hc.buttonHolders b now then
+            inputSend hc.input INPUT_BTN hc.mouse b now
+            sync <- true
+    if sync then inputSend hc.input INPUT_SYN hc.mouse 0 0
+    hid.Buttons <- btn
+
 // A slot may be retired after Disable Slot, or once HCRST has destroyed
 // the entire controller routing table. A failed stop alone is not proof.
 let private xhciRetireSlot (hc: Controller) slot =
     usbClsRetire hc slot
-    if slot = hc.kbdEndpoint / 32 then
-        hc.kbdEndpoint <- 0
-        hc.kbdReady <- 0
-        hc.hidUnplug <- hc.hidUnplug ||| 1
-    if slot = hc.mouseEndpoint / 32 then
-        hc.mouseEndpoint <- 0
-        hc.mouseReady <- 0
-        hc.tablet <- None
-        hc.hidUnplug <- hc.hidUnplug ||| 2
+    match hc.hid.[slot] with
+    | Some hid ->
+        match hid.Kind with
+        | HidKeyboard previous -> usbKbdReportToInput hc previous kptrNull
+        | _ -> usbPointerFinish hc hid 0 0 false
+        hc.hid.[slot] <- None
+    | None -> ()
     if slot = hc.mscSlot then
         hc.mscSlot <- 0
         hc.mscGeneration <- 0
@@ -2459,66 +2495,26 @@ let private usbMscService (hc: Controller) =
     elif word = ENDPOINT_CLOSED then hc.mscWords <- 0
 
 // ============================================================================
-// USB HID keyboard report -> input queue (press/release by diffing reports)
+// USB HID interrupt reports
 // ============================================================================
 
-let private xhciReportByte (rep: KPtr) off =
-    if kIsNull rep then 0 else kRd8 rep off
-
-let usbKbdInReport (rep: KPtr) (k: int) =
-    let mutable f = 0
+// Reject rollover/error arrays and repeated usages rather than corrupting
+// the per-key holder counts. Keep the previous keys until a complete report.
+let private usbBootKeysValid rep =
+    let mutable valid = true
     let mutable i = 2
-    while i < 8 do
-        if xhciReportByte rep (i * 1<bytes>) = k then f <- 1
+    while valid && i < 8 do
+        let k = kRd8 rep (i * 1<bytes>)
+        if k <> 0 then
+            valid <- k > 3 && (k < 0xE0 || k > 0xE7)
+            let mutable j = 2
+            while valid && j < i do
+                valid <- kRd8 rep (j * 1<bytes>) <> k
+                j <- j + 1
         i <- i + 1
-    f
+    valid
 
-let private usbKeyboardPost (hc: Controller) (usage: int) (pressed: int) =
-    inputSendKey hc.input hc.keyboard usage pressed
-
-let private usbKbdInPrev (hc: Controller) (k: int) =
-    let mutable f = 0
-    let mutable i = 2
-    while i < 8 do
-        if hc.usbKbdPrev.[i] = k then f <- 1
-        i <- i + 1
-    f
-
-let private usbKbdReportToInput (hc: Controller) (rep: KPtr) =
-    let mods = xhciReportByte rep 0<bytes>
-    let changed = mods ^^^ hc.usbKbdPrev.[0]
-    let mutable b = 0
-    while b < 8 do
-        if (changed >>> b) &&& 1 = 1 then usbKeyboardPost hc (0xE0 + b) ((mods >>> b) &&& 1)
-        b <- b + 1
-    let mutable i = 2
-    while i < 8 do
-        let k = hc.usbKbdPrev.[i]
-        if k > 3 && usbKbdInReport rep k = 0 then usbKeyboardPost hc k 0
-        i <- i + 1
-    i <- 2
-    while i < 8 do
-        let k = xhciReportByte rep (i * 1<bytes>)
-        if k > 3 && usbKbdInPrev hc k = 0 then usbKeyboardPost hc k 1
-        i <- i + 1
-    i <- 0
-    while i < 8 do
-        hc.usbKbdPrev.[i] <- xhciReportByte rep (i * 1<bytes>)
-        i <- i + 1
-
-
-let private usbPointerFinish (hc: Controller) btn wheel moved =
-    if wheel <> 0 then inputSend hc.input INPUT_REL hc.mouse 8 wheel
-    let mutable b = 0
-    while b < 5 do
-        let now = (btn >>> b) &&& 1
-        if now <> ((hc.usbMouseButtons >>> b) &&& 1) then inputSend hc.input INPUT_BTN hc.mouse b now
-        b <- b + 1
-    if moved || wheel <> 0 || btn <> hc.usbMouseButtons then
-        inputSend hc.input INPUT_SYN hc.mouse 0 0
-    hc.usbMouseButtons <- btn
-
-let private usbMouseReportToInput (hc: Controller) rep =
+let private usbMouseReportToInput (hc: Controller) (hid: UsbHid) rep length =
     let signedByte off =
         let v = kRd8 rep off
         if v > 127 then v - 256 else v
@@ -2526,7 +2522,8 @@ let private usbMouseReportToInput (hc: Controller) rep =
     let sy = signedByte 2<bytes>
     if sx <> 0 then inputSend hc.input INPUT_REL hc.mouse 0 sx
     if sy <> 0 then inputSend hc.input INPUT_REL hc.mouse 1 sy
-    usbPointerFinish hc (kRd8 rep 0<bytes>) (signedByte 3<bytes>) (sx <> 0 || sy <> 0)
+    let wheel = if length >= 4 then signedByte 3<bytes> else 0
+    usbPointerFinish hc hid (kRd8 rep 0<bytes>) wheel (sx <> 0 || sy <> 0)
 
 let private usbPointerValue rep (f: UsbPointerField) =
     if f.Width = 0 then 0
@@ -2539,7 +2536,7 @@ let private usbPointerValue rep (f: UsbPointerField) =
         let value = (raw >>> shift) &&& ((1 <<< f.Width) - 1)
         if f.Min < 0 && value >= (1 <<< (f.Width - 1)) then value - (1 <<< f.Width) else value
 
-let private usbTabletReportToInput (hc: Controller) (layout: UsbTabletReport) rep length =
+let private usbTabletReportToInput (hc: Controller) hid (layout: UsbTabletReport) rep length =
     if length = int layout.Bytes && (layout.Id = 0 || kRd8 rep 0<bytes> = layout.Id) then
         for axis = ABS_X to ABS_Y do
             let f = layout.Fields.[axis]
@@ -2549,30 +2546,26 @@ let private usbTabletReportToInput (hc: Controller) (layout: UsbTabletReport) re
         let mutable buttons = 0
         for i = 0 to 4 do
             if usbPointerValue rep layout.Fields.[i + 3] <> 0 then buttons <- buttons ||| (1 <<< i)
-        usbPointerFinish hc buttons (usbPointerValue rep layout.Fields.[2]) true
+        usbPointerFinish hc hid buttons (usbPointerValue rep layout.Fields.[2]) true
 
 let private xhciHidService (hc: Controller) () =
     xhciDrainEvents hc ()
-    let gone = hc.hidUnplug
-    if gone <> 0 then
-        hc.hidUnplug <- 0
-        if gone &&& 1 <> 0 then usbKbdReportToInput hc kptrNull
-        if gone &&& 2 <> 0 then usbPointerFinish hc 0 0 false
-    if hc.kbdReady <> 0 then
-        hc.kbdReady <- 0
-        let key = hc.kbdEndpoint
-        let buf = hc.kbdReport
-        usbKbdReportToInput hc buf
-        xhciHidArm hc (key / 32) (key &&& 31) buf
-    if hc.mouseReady <> 0 then
-        let length = hc.mouseReady - 1
-        hc.mouseReady <- 0
-        let key = hc.mouseEndpoint
-        let buf = hc.mouseReport
-        match hc.tablet with
-        | Some report -> usbTabletReportToInput hc report buf length
-        | None -> usbMouseReportToInput hc buf
-        xhciHidArm hc (key / 32) (key &&& 31) buf
+    if hc.hidPending then
+        hc.hidPending <- false
+        for slot = 1 to hc.xhciMaxSlots do
+            match hc.hid.[slot] with
+            | Some hid when hid.Ready > 0 ->
+                let length = hid.Ready - 1
+                hid.Ready <- 0
+                match hid.Kind with
+                | HidKeyboard previous ->
+                    if length = 8 && usbBootKeysValid hid.Buffer then
+                        usbKbdReportToInput hc previous hid.Buffer
+                | HidMouse ->
+                    if length >= 3 then usbMouseReportToInput hc hid hid.Buffer length
+                | HidTablet report -> usbTabletReportToInput hc hid report hid.Buffer length
+                xhciHidArm hc slot hid
+            | _ -> ()
 
 let private usbClsBindSlot (hc: Controller) slot =
     let req = usbClsGet hc slot 3

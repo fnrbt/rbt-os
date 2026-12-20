@@ -125,6 +125,39 @@ cpu_hotplug() (
     hotplug_io "$(printf '%x' "$((1 << cpu))")" ONLINE
 )
 
+# Use the last AP (just restarted when hvhotplug is set) for queue changes,
+# FLR and post-rescan I/O. Shrink one ring at a time, checking both directions
+# after each change. The network must still work with the disk absent.
+pci_reset_io() (
+  cpu=$(( $(grep -c '^processor' /proc/cpuinfo) - 1 ))
+  mask=$(printf '%x' "$((1 << cpu))")
+  for stage in rx tx restore; do
+    taskset "$mask" /pci-reset "$stage" && net_roundtrip 1 0.2 || return 1
+  done
+  disk=$(readlink -f /sys/block/vda/device) || return 1
+  p=${disk%/*}
+  bdf=${p##*/}
+  [ "$(cat "$p/device")" = 0x1042 ] &&
+    echo "$bdf" >"$p/driver/unbind" &&
+    [ ! -e /dev/vda ] &&
+    (cd "$p" && taskset "$mask" /pci-reset flr) &&
+    echo 1 >"$p/remove" &&
+    [ ! -d "$p" ] &&
+    net_roundtrip 1 0.2 &&
+    echo 1 >/sys/bus/pci/rescan || return 1
+  tries=0
+  while [ ! -b /dev/vda ] && [ "$tries" -lt 40 ]; do
+    sleep 0.05
+    tries=$((tries + 1))
+  done
+  driver=$(readlink "$p/driver")
+  [ "${driver##*/}" = virtio-pci ] &&
+    taskset "$mask" dd if=/dev/vda of=/tmp/rescanned bs=512 count=1 iflag=direct status=none &&
+    cmp -s /tmp/w /tmp/rescanned &&
+    net_roundtrip 1 0.2 || return 1
+  echo "HV-PCI-RESET-OK cpu=$cpu rescan=$bdf direct-read=ok ping=ok"
+)
+
 uptime_cs() {
   awk '{split($1, t, "."); print t[1]*100+t[2]}' /proc/uptime
 }
@@ -216,4 +249,7 @@ for opt in $(cat /proc/cmdline); do
     hvhotplug=*) cpu_hotplug "${opt#*=}" || { echo HV-HOTPLUG-FAIL; exit 1; } ;;
   esac
 done
+if [ -x /pci-reset ]; then
+  pci_reset_io || { echo HV-PCI-RESET-FAIL; exit 1; }
+fi
 if [ -n "${1:-}" ]; then hvsoak "$1"; fi

@@ -676,29 +676,41 @@ let private gpuDiscardReq (state: GpuSurfaceState) donor length payload =
     elif length >= 12 && (kRd32 payload 0<bytes> = GPU_SURF_PRESENT || kRd32 payload 0<bytes> = drawSolids) then
         gpuSurfRelease state (gpuTakePresent donor payload)
 
-// Clear RGB and output grant followed by 1..3 solids. Each carries a
-// tag/RGB word and three signed xy pairs. Never accept raw GPU commands.
+// Clear RGB and output grant, then tag/RGB and two signed XY pairs
+// (three for triangles). A clip, triangle and two fills fit in 64 bytes.
 let private gpuRenderBatch buf payload length =
-    let count = (length - 12) / 16
-    if count < 1 || length <> 12 + count * 16 then false
+    let clear = kRd32 payload 4<bytes>
+    let mutable offset = 12
+    let mutable count = 0
+    let mutable hasGeometry = false
+    let mutable valid = clear >>> 24 = 0
+    // Records are word-aligned. Validate the whole stream before reading
+    // any coordinates or allocating the device owner's command array.
+    while valid && offset < length do
+        let tag = kRd32 payload (offset * 1<bytes>)
+        if tag >>> 24 = 0 || tag >>> 24 = 1 then hasGeometry <- true
+        elif tag <> 0x02000000 then valid <- false
+        offset <- offset + (if tag >>> 24 = 1 then 16 else 12)
+        count <- count + 1
+    if not valid || not hasGeometry || offset <> length then false
     else
-        let clear = kRd32 payload 4<bytes>
-        let mutable valid = clear >>> 24 = 0
-        let commands = Array.init count (fun i ->
-            let p = kAdd payload ((12 + i * 16) * 1<bytes>)
+        offset <- 12
+        let commands = Array.init count (fun _ ->
+            let p = kAdd payload (offset * 1<bytes>)
             let tag = kRd32 p 0<bytes>
             let rgb = tag &&& 0xffffff
             let a = kRd32 p 4<bytes>
             let b = kRd32 p 8<bytes>
-            let c = kRd32 p 12<bytes>
             let x v = (v <<< 16) >>> 16
             let y v = v >>> 16
+            offset <- offset + 12
             if tag >>> 24 = 1 then
+                let c = kRd32 p 12<bytes>
+                offset <- offset + 4
                 Rbt.Renderer.Virgl.Triangle (x a, y a, x b, y b, x c, y c, rgb)
-            else
-                if tag <> rgb || c <> 0 then valid <- false
-                Rbt.Renderer.Virgl.FillRect (x a, y a, x b, y b, rgb))
-        valid && vgpuRenderSolids buf clear commands
+            elif tag >>> 24 = 2 then Rbt.Renderer.Virgl.SetClip (x a, y a, x b, y b)
+            else Rbt.Renderer.Virgl.FillRect (x a, y a, x b, y b, rgb))
+        vgpuRenderSolids buf clear commands
 
 let private gpuEventRing (state: GpuSurfaceState) sid =
     let owner = gpuSurfGet state sid 7
@@ -1886,7 +1898,11 @@ let gpuReq (client: GpuClient) op a b cc d =
 
 let gpuDrawSolids client buf clear (commands: Rbt.Renderer.Virgl.Solid[]) =
     let n = commands.Length
-    let msg = if n < 1 || n > 3 then 0 else msgAlloc (12 + n * 16)
+    let mutable size = 12
+    if n > 0 && n <= 4 then
+        for command in commands do
+            size <- size + (match command with Rbt.Renderer.Virgl.Triangle _ -> 16 | _ -> 12)
+    let msg = if size = 12 || size > 64 then 0 else msgAlloc size
     if msg <= 0 then false
     else
         msgWriteI32 msg 0 drawSolids
@@ -1896,19 +1912,23 @@ let gpuDrawSolids client buf clear (commands: Rbt.Renderer.Virgl.Solid[]) =
         let xy x y =
             if x < -32768 || x > 32767 || y < -32768 || y > 32767 then valid <- false
             (x &&& 65535) ||| (y <<< 16)
-        for i = 0 to n - 1 do
-            let offset = 12 + i * 16
-            let write tag rgb a b c =
-                if rgb >>> 24 <> 0 then valid <- false
-                msgWriteI32 msg offset (tag ||| rgb)
-                msgWriteI32 msg (offset + 4) a
-                msgWriteI32 msg (offset + 8) b
-                msgWriteI32 msg (offset + 12) c
-            match commands.[i] with
+        let mutable offset = 12
+        let write tag rgb a b =
+            if rgb >>> 24 <> 0 then valid <- false
+            msgWriteI32 msg offset (tag ||| rgb)
+            msgWriteI32 msg (offset + 4) a
+            msgWriteI32 msg (offset + 8) b
+            offset <- offset + 12
+        for command in commands do
+            match command with
             | Rbt.Renderer.Virgl.FillRect (x0,y0,x1,y1,rgb) ->
-                write 0 rgb (xy x0 y0) (xy x1 y1) 0
+                write 0 rgb (xy x0 y0) (xy x1 y1)
             | Rbt.Renderer.Virgl.Triangle (x0,y0,x1,y1,x2,y2,rgb) ->
-                write 0x1000000 rgb (xy x0 y0) (xy x1 y1) (xy x2 y2)
+                write 0x01000000 rgb (xy x0 y0) (xy x1 y1)
+                msgWriteI32 msg offset (xy x2 y2)
+                offset <- offset + 4
+            | Rbt.Renderer.Virgl.SetClip (x0,y0,x1,y1) ->
+                write 0x02000000 0 (xy x0 y0) (xy x1 y1)
         if valid then gpuCallWithin 4000L<ms> client msg buf = 1
         else
             msgRelease msg

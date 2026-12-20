@@ -371,44 +371,52 @@ let vioConfigChanged (vm: KPtr) (slot: int) =
     kWr64 s (VIO_ISR * 1<bytes>) (int64 (old ||| 2))
     if old = 0 then vIoapicPulse vm ((int (kRd64 s (VIO_IRQ * 1<bytes>))))
 
-let private vioDisable (vm: KPtr) (slot: int) (q: int) =
+let vioMmioBackendEvent (vm: KPtr) (x: int) =
+    let slot = x &&& 15
+    if x &&& 0xF000 = VIO_CODE_CFG then vioConfigChanged vm slot else vioRaise vm slot
+
+// Unlike device reset, a DMA pause or a single-queue fence must still route
+// completions from the worker through the active transport (including MSI-X).
+let vioFence (vm: KPtr) (slot: int) (command: int) (expected: int) (onEvent: KPtr -> int -> unit) =
     let s = vioSlot vm slot
     let down = int (kRd64 s (VIO_RING * 1<bytes>))
     let up = int (kRd64 s (VIO_UPRING * 1<bytes>))
-    let setup = 1 <<< q
-    let pending = kRd32 s (VIO_PENDING * 1<bytes>)
-    // Cancel only the retired queue's unpublished work. Published work is
-    // ordered before DISABLE on the backend ring.
-    kWr32 s (VIO_PENDING * 1<bytes>) (pending &&& ~~~(setup ||| (setup <<< 4)))
     let deadline = deadlineInMs 5000L<ms>
-    let expected = VIO_CODE_DISABLED ||| (q <<< 4) ||| slot
     let ack = Recv up
     let mutable sent = false
     let mutable done_ = false
     let mutable failed = false
     while not done_ && not failed && not (deadlinePassed deadline) do
         if not sent then
-            let rc = ringTryWriteWake down (VIO_CODE_DISABLE ||| q)
+            let rc = ringTryWriteWake down command
             sent <- rc = 1
             failed <- rc = RING_CLOSED
         let x = if sent then syncUntil ack deadline elif failed then RING_CLOSED else ringTryRead up
         let m = hvRingUnpack x
         if m <> 0 then msgRelease m
-        elif sent && x = expected then done_ <- true
-        elif x = RING_CLOSED || x = (VIO_CODE_FAILED ||| slot) then failed <- true
-        // This is not a device reset: messages already on the up ring may
-        // report completions on another queue and must reach the guest.
-        elif x &&& 0xF00F = (VIO_CODE_IRQ ||| slot) then vioRaise vm slot
-        elif x = (VIO_CODE_CFG ||| slot) then vioConfigChanged vm slot
+        elif sent && x = (expected ||| slot) then done_ <- true
+        elif x = RING_CLOSED || x = (VIO_CODE_FAILED ||| slot) || x = (VIO_CODE_GONE ||| slot) then failed <- true
+        elif x &&& 15 = slot && (x &&& 0xF000 = VIO_CODE_IRQ || x &&& 0xF000 = VIO_CODE_CFG) then onEvent vm x
         elif not sent && x = NOT_READY then yield_ ()
-    if done_ then kWr64 (vioQ s q) 8<bytes> 0L
-    else
-        putS "[HV] backend queue disable failed slot="
+    if not done_ then
+        putS "[HV] backend fence failed slot="
         putd slot
-        putS " queue="
-        putd q
+        putS " command="
+        putx command
         nl ()
         kWr64 vm (VM_STATE * 1<bytes>) 3L
+    done_
+
+let vioQueueDisable (vm: KPtr) (slot: int) (q: int) onEvent =
+    let s = vioSlot vm slot
+    let setup = 1 <<< q
+    let pending = kRd32 s (VIO_PENDING * 1<bytes>)
+    // Cancel only the retired queue's unpublished work. Published work is
+    // ordered before DISABLE on the backend ring.
+    kWr32 s (VIO_PENDING * 1<bytes>) (pending &&& ~~~(setup ||| (setup <<< 4)))
+    let done_ = vioFence vm slot (VIO_CODE_DISABLE ||| q) (VIO_CODE_DISABLED ||| (q <<< 4)) onEvent
+    if done_ then kWr64 (vioQ s q) 8<bytes> 0L
+    done_
 
 let vioMmioWrite (vm: KPtr) (slot: int) (off: int) (x: int64) =
     let s = vioSlot vm slot
@@ -430,7 +438,7 @@ let vioMmioWrite (vm: KPtr) (slot: int) (off: int) (x: int64) =
             let old = int (kRd64 qq 8<bytes>)
             let ready = xi &&& 1
             if old <> ready then
-                if ready = 0 then vioDisable vm slot q
+                if ready = 0 then vioQueueDisable vm slot q vioMmioBackendEvent |> ignore
                 else vioQueueEnable s q
     elif off = 0x050 then vioQueueNotify s xi
     elif off = 0x064 then kWr64 s (VIO_ISR * 1<bytes>) (int64 ((int (kRd64 s (VIO_ISR * 1<bytes>))) &&& ~~~xi))

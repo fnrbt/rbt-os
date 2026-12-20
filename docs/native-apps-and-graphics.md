@@ -14,7 +14,7 @@ Run `scripts/test_box.sh` on a KVM host with the sibling renderer checkout, or s
 
 The caller gets a root environment, not the names of globally reachable servers. It can enumerate services, resolve `modules`, and discover method names, numeric IDs and argument/result kinds. A registry can offer `load` (an image grant for local calls) or `open` (an object). Passing an idle client connection moves the route to the recipient. Returning a wrapper instead keeps calls at the wrapper; its caller cannot query through it to the original object. The restricted environment omits storage and exposes only `open` for the renderer.
 
-A connection has one synchronous call or one group of up to seven pipelined sends. A send can target an earlier answer before the client receives it. The provider holds temporary objects until the client waits for one scalar answer, or disconnects. Waiting finishes the entire group. A failed send propagates its error to dependent calls. This is not a general asynchronous scheduler: independent groups, callbacks and transferring promises across connections are not supported.
+A connection has one synchronous call or one group of up to seven pipelined sends. A send can target an earlier answer before the client receives it. Waiting for one scalar answer finishes the entire group. Cancelling any live ticket discards the group and acknowledges cleanup without undoing calls. A stale ticket cannot cancel a later group. Disconnecting also drops temporary objects. A failed send propagates its error to dependent calls. This is not a general asynchronous scheduler: independent groups, callbacks and transferring promises across connections are not supported.
 
 Scalars travel in the ring. Larger data travels by frozen, reference-counted grants; input bytes are borrowed during a call. Release returned buffers, images and remote references when finished. Closing the root closes the connection. There is no distributed garbage collection or general managed-code loader.
 
@@ -24,11 +24,15 @@ To use a native C provider instead of F# or translated Wasm, run `bash user/boxe
 
 For the interactive test, run `scripts/test_render_probe.sh` with `GL=0`, a pinned EFI and `RENDER_BOX` set to either the F# blend image or `wasm-blend.rbx` from `user/wasm/test.sh`. The leaf loads `rbt.renderer` through its supplied environment, disconnects from the registry and uses the image when **Tint** is clicked. Without `RENDER_BOX` the software probe uses the built-in blend function.
 
+## Portable F# library
+
+`../rbt-compiler/stdlib/Rbt.Stdlib.fsproj` contains ordinary F# without platform imports. The browser bridge references the project; the OS selects `BitConverter.fs` in `os/files.txt` before compiling to RBT relocatable objects (`.rbo`). `osimg` links those objects into the boot image. Neither host needs a compiler-recognized stdlib name. This is static inclusion, not a runtime grant or a separately mapped managed library.
+
 ## Live browser display-list test
 
 With the sibling browser's Debug app and engine snapshot built, start `python3 user/browser/serve.py /tmp/rbt-browser.sock`. In another terminal, run `GL=0 BROWSER_SOCKET=/tmp/rbt-browser.sock bash scripts/test_render_probe.sh` with a pinned EFI. Use a private directory for the socket on shared systems.
 
-The browser VM runs **on the host**. The guest sends Space through a dedicated second serial port and paints the resulting `VmWire` display lists into its own window. This tests live JS-driven repaint, not a guest browser runtime. Only opaque fill colors and integer rectangles are accepted; unsupported frames are never presented.
+The browser VM runs **on the host**. Set `BROWSER_BIN` on the server to select another Debug output directory. The guest uses the browser shell's key map to send printable ASCII through a dedicated second serial port and paints the resulting `VmWire` display lists into its own window. Space and uppercase R toggle the tile. This tests live JS-driven repaint, not a guest browser runtime. Only opaque fill colors and integer rectangles are accepted; unsupported frames are never presented.
 
 Set `WISP_UNIT` as well to run the Dinah checkbox beside the browser. The probe switches focus between windows, checks that Space changes only the focused client, then closes the browser and exercises the surviving checkbox.
 

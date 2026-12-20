@@ -80,8 +80,10 @@ let private pciIdentity vm slot vendor device classCode header =
 
 let private pciAddPcie vm slot rootPort =
     pciAddCap vm slot pcieCap 0x10
-    // Version 1 root port (type 4) and endpoint (type 0), no slot/hotplug or FLR.
+    // Version 1 root port (type 4) and endpoint (type 0). Only endpoints
+    // implement Function Level Reset; the port has secondary bus reset.
     pciCfgPut vm slot (pcieCap + 2) 2 (if rootPort then 0x41L else 1L)
+    if not rootPort then pciCfgPut vm slot (pcieCap + 4) 4 0x10000000L
     pciCfgPut vm slot (pcieCap + 0xC) 4 0x11L       // 2.5 GT/s x1
     pciCfgPut vm slot (pcieCap + 0x12) 2 0x11L
 
@@ -254,9 +256,10 @@ let private pciMerge vm slot baseOff off size writable (value: int64) =
     let mask = (hvSizeMask size <<< shift) &&& writable
     pciCfgPut vm slot baseOff 4 ((x &&& ~~~mask) ||| ((value <<< shift) &&& mask))
 
-// Returns the decoded function for VMM transport callbacks; -1 for no target.
+// Return an FLR request to the VMM, which owns the function's DMA fence.
+// Initiate FLR is a write-one action, never a latched Device Control bit.
 let pciConfigWrite (vm: KPtr) (slot: int) (off: int) (size: int) (value: int64) =
-    if slot < 0 || off >= 0x100 || not (pciPresent vm slot) then -1
+    if slot < 0 || off >= 0x100 || not (pciPresent vm slot) then false
     else
         let reg = off &&& ~~~3
         if pciMsiRange vm slot off then
@@ -288,7 +291,8 @@ let pciConfigWrite (vm: KPtr) (slot: int) (off: int) (size: int) (value: int64) 
             pciMerge vm slot reg off size mask value
         elif slot <> pciHost && reg = pcieCap + 8 then pciMerge vm slot reg off size 0x781FL value
         elif slot <> pciHost && reg = pcieCap + 0x10 then pciMerge vm slot reg off size 0x0003L value
-        slot
+        slot < PCI_SLOTS && reg = pcieCap + 8 &&
+        ((value &&& hvSizeMask size) <<< ((off - reg) * 8)) &&& 0x8000L <> 0L
 
 let private pciBridgeWindow (vm: KPtr) (prefetch: bool) (first: int64) (last: int64) =
     if pciBridgeInReset vm || pciCommand vm pciBridge &&& 2 = 0 then false

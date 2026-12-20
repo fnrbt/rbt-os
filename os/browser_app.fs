@@ -18,7 +18,7 @@ let private frame port surface buffer request =
     ioWr8 port uartThr request
     if not (read port buffer 4) then false
     else
-        let size = BrowserPaint.word buffer 0
+        let size = Rbt.Stdlib.BitConverter.ToInt32(buffer, 0)
         if size < 4 || size > buffer.Length || not (read port buffer size) then false
         else
             RawSurface.presentWith surface (fun handle length ->
@@ -41,9 +41,17 @@ let private run port =
         if ok then putS "[WEB] ready\n"
         let mutable running = true
         while running && ok do
-            match (RawSurface.poll surface).Scalar with
+            let input = RawSurface.poll surface
+            match input.Scalar with
             | -1 | 0x06000000 | 0x01010001 -> running <- false
-            | 0x01010039 -> ok <- frame serial surface buffer 32
+            | key when key >>> 16 = 0x101 && input.Mods &&& 0xDD = 0 ->
+                // Browser shell keycodes are evdev + 8. COM2 currently carries
+                // printable ASCII key pairs, not arbitrary text or shortcuts.
+                match App.KeyMap.translate ((key &&& 65535) + 8) (input.Mods &&& 0x22 <> 0) with
+                | Some text when text.Length = 1 ->
+                    let c = strByteAt text 0
+                    if c >= 32 && c < 127 then ok <- frame serial surface buffer c
+                | _ -> ()
             | _ -> ()
         RawSurface.retire surface
         putS (if ok then "[WEB] closed\n" else "[WEB] FAIL frame\n")

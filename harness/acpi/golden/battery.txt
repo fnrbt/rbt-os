@@ -1,0 +1,6 @@
+APS AC00 online=1
+APS BAT1 present=1 status=Discharging charge_full_design=4600000 charge_full=4200000 charge_now=125000 current_now=1000000 voltage_now=10400000 voltage_min_design=11500000 capacity=3 cycle_count=0
+APS BAT2 present=1 status=Discharging charge_full_design=5200000 charge_full=5200000 charge_now=3900000 voltage_now=11000000 voltage_min_design=11500000 capacity=75 cycle_count=0
+APS BAT3 present=1 status=Not charging energy_full_design=50000000 energy_full=40000000 energy_now=30000000 power_now=0 voltage_now=11800000 voltage_min_design=11500000 capacity=75 cycle_count=0
+APS BAT5 present=1 status=Charging energy_full_design=40000000 energy_now=21000000 power_now=10400000 voltage_min_design=11500000 capacity=53 cycle_count=0
+APS BAT6 present=1 status=Charging energy_full_design=60000000 energy_full=48000000 energy_now=24700000 power_now=8400000 voltage_now=12100000 voltage_min_design=11500000 capacity=51 cycle_count=124

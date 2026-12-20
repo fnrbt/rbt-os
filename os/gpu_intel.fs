@@ -592,6 +592,25 @@ let intelAperInit (bdf: Bdf) =
     if int64 intelAper = 0L then putS "MiB: unusable, stolen accessed directly\n"
     else putS "MiB: mapped WC\n"
 
+let mutable private intelPanelPipe = -1
+let mutable private intelPanelPeriod = 0
+
+let private intelAdoptPanel pipe read =
+    let lpc = bdfOf 0 31 0
+    if gpuPciBus = 0 && gpuPciDev = 2 && gpuPciFunc = 0 &&
+       pciRd16 lpc 0<regoff> = 0x8086 && pciRd16 lpc 10<regoff> = 0x0601 &&
+       IntelScanout.hasGen9Pwm gpuPciDid (pciRd16 lpc 2<regoff>) &&
+       pageMapIdentityRangeP gpuPciBar0P 0xC9000 = 1 then
+        match IntelScanout.readGen9Panel pipe read with
+        | Some (struct (period, pct)) ->
+            intelPanelPipe <- pipe
+            intelPanelPeriod <- period
+            gpuBrightnessPct <- pct
+            putS "[GPU-INTEL] eDP PCH brightness "
+            putd pct
+            putS "% (kept)\n"
+        | None -> ()
+
 // BAR2 is the CPU view of the GGTT, not a physical memory address from a
 // PTE. Keep the firmware mapping, including its pitch and any padding.
 let intelBindScanout gen =
@@ -629,6 +648,7 @@ let intelBindScanout gen =
                     putS " pitch="
                     putd pitch
                     nl ()
+                    if gen = 9 && barBytes regsBar >= 0xC9000L<bytes> then intelAdoptPanel pipe read
             | None -> ()
             pipe <- pipe + 1
     if gpuReady = 0 then
@@ -1692,7 +1712,15 @@ let intelPanelInit () =
 
 // gpuSetBrightness backend: duty = period * percent / 100.
 let intelSetBrightness (pct: int) =
-    if intelBlc < 0 || intelBlcFreq = 0 then 0
+    if gpuBackend = 6 then
+        let regs = mmioOf (int64 gpuPciBar0P)
+        let read reg = regRd32 regs (reg * 1<regoff>)
+        let write reg value = regWr32 regs (reg * 1<regoff>) value
+        if intelPanelPipe >= 0 && IntelScanout.setGen9Panel intelPanelPipe intelPanelPeriod pct read write then
+            gpuBrightnessPct <- pct
+            1
+        else 0
+    elif intelBlc < 0 || intelBlcFreq = 0 then 0
     else
     let p = gpuClamp pct 0 100
     let duty = intelBlcFreq * p / 100
