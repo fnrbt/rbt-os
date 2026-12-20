@@ -2219,6 +2219,17 @@ let private bufSeal (h: int) flags =
 
 let bufFreeze h = bufSeal h 0
 
+// Pin a loan for an independent lifetime in the same process. A pending
+// grant (possibly bound to a channel) is not authority to retain it.
+let internal bufFrozenRetain (FrozenBuf h) =
+    ipcLock bufLock
+    let e = bufCheckFrozen h
+    let me = bufMe ()
+    let held = not (kIsNull e) && not (kIsNull (bufHFind e me bufHeldKey))
+    if held then bufAddHeld e me
+    ipcUnlock bufLock
+    held
+
 // Sharing requires a held reference, not just a supplied number or pending
 // grant. A receiver may decline its pending grant without taking it.
 let bufFrozenRelease (FrozenBuf h) =

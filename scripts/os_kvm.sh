@@ -108,6 +108,13 @@ if [[ ${OS_KVM_PAGER_PAIR:-0} = 1 ]]; then extra+=(-fw_cfg "name=opt/fsc/pager-p
 if [[ ${OS_KVM_ENGINE:-0} = 1 ]]; then extra+=(-fw_cfg "name=opt/fsc/engine,string=1"); fi
 if [[ ${OS_KVM_NT:-0} = 1 ]]; then extra+=(-fw_cfg name=opt/fsc/nt-probe,string=1); fi
 if [[ -n ${OS_KVM_NT_PAGES:-} ]]; then extra+=(-fw_cfg "name=opt/fsc/nt-pages,file=$OS_KVM_NT_PAGES"); fi
+if [[ -n ${OS_KVM_MEDIA:-} ]]; then
+    extra+=(-fw_cfg name=opt/fsc/media-probe,string=1
+            -fw_cfg "name=opt/fsc/media-image,file=$OS_KVM_MEDIA/decoder.elf"
+            -fw_cfg "name=opt/fsc/media-fault,file=$OS_KVM_MEDIA/fault.elf"
+            -fw_cfg "name=opt/fsc/media-img,file=$OS_KVM_MEDIA/red.avif"
+            -fw_cfg "name=opt/fsc/media-av,file=$OS_KVM_MEDIA/movie.mp4")
+fi
 "$QEMU" -enable-kvm -cpu host -machine q35 -m "$MEMORY" -smp "$SMP" "${extra[@]}" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF" \
     -drive "format=raw,file=fat:rw:$WORKDIR/esp" \
