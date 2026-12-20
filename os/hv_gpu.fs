@@ -717,8 +717,11 @@ let private vgSurface (s: VgState) w h =
             c.X <- 0
             c.Y <- 0
             c.Pad <- 0
-            s.Sid <- vgCall s m (bufH 0)
-            if s.Sid >= 0 then
+            // A delegated desktop may still be presenting its own first
+            // frame. Use the connection budget, as other window clients do.
+            s.Sid <- gpuCreateWindow s.Compositor m
+            if not (gpuClientAvailable s.Compositor) then vgDisconnect s
+            elif s.Sid >= 0 then
                 s.ResizeW <- w
                 s.ResizeH <- h
                 s.AwaitSerial <- true
@@ -824,7 +827,8 @@ let private vgEvent (s: VgState) up slot acpiPower m =
     let len = msgSize m
     // All surface events share the sid at payload offset 8.
     if len < 12 || s.Sid < 0 || kRd32 p 8<bytes> <> s.Sid then msgRelease m
-    elif len = COMP_EV_CONFIGURE_SIZE && compMsgOk p COMP_EV_CONFIGURE_HDR = 1 then
+    elif len = COMP_EV_CONFIGURE_SIZE && compMsgOk p COMP_EV_CONFIGURE_HDR = 1 &&
+         (kStruct<CompEvConfigure> p).Serial >= s.Serial then
         let c = kStruct<CompEvConfigure> p
         if s.SurfaceW <> c.W || s.SurfaceH <> c.H then vgReleaseBuffers s
         s.SurfaceW <- c.W

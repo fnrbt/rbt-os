@@ -6,7 +6,7 @@ module HvManager
 type Machine =
     { Number: int
       Placement: int array
-      Disk: HvDiskPort
+      Disk: HvDiskPort option
       Network: NdPort
       Graphics: GpuPort
       Agent: (HvAgentGrant * VmServer option) option }
@@ -34,8 +34,13 @@ let private moveMachine (machine: Machine) child =
             | Some bound -> Some (Some (grant, Some bound))
             | None -> None
         | grant -> Some grant
-    match hvDiskMove machine.Disk child true, agent with
-    | Some disk, Some grant when ndPortValid network && (not wantsGraphics || gpuPortAvailable graphics) ->
+    let disk =
+        match machine.Disk with
+        | Some port -> hvDiskMove port child true
+        | None -> None
+    match disk, agent with
+    | disk, Some grant when disk.IsSome = machine.Disk.IsSome && ndPortValid network = ndPortValid machine.Network &&
+                            (not wantsGraphics || gpuPortAvailable graphics) ->
         Some { machine with Disk = disk; Network = network; Graphics = graphics; Agent = grant }
     | _ -> None
 
@@ -45,7 +50,7 @@ let private runMachine (boot: HvBootInput, machine: Machine, port: VmServer) =
     let ok =
         if not (hvTakeBootMedia boot.Media) then false
         else
-            let retired = hvVmmProc boot machine.Placement (Some machine.Disk) 0 machine.Network machine.Graphics None None None (Some control) machine.Agent
+            let retired = hvVmmProc boot machine.Placement machine.Disk 0 machine.Network machine.Graphics None None None (Some control) machine.Agent
             hvReleaseBootMedia boot.Media
             retired
     vmReply port (if ok then vmExited elif control.Retired then vmRetiredFailed else vmFailed) |> ignore
@@ -95,6 +100,34 @@ let private retireSlot (slot: Slot) =
         slot.State <- vmStopped
     else slot.State <- vmFailed
     ok
+
+// A desktop owns one launch, not a management domain. Use the same
+// controlled worker and retirement fence, including for a private RAM
+// disk. In particular, never drain unrelated live applications' pools.
+let desktop boot machine cancel exchange =
+    let slot = { Config = machine; State = vmCreated; Owner = None }
+    slot.State <- startMachine boot slot
+    let mutable healthy = slot.State = vmRunning
+    match slot.Owner with
+    | Some owner when healthy ->
+        let mutable closed = false
+        let wait = Choose(endpointRecvEvent owner.Peer.Replies,
+                          Wrap(endpointRecvEvent cancel, fun x -> closed <- true; x))
+        let mutable running = true
+        while running do
+            let result = syncUntil wait (deadlineInMs 1000L<ms>)
+            if closed then running <- false
+            else
+                // A crashed guest parks in the reset/destroy loop. There
+                // is no operator console in Home to resume such a guest.
+                let state = if result < 0 then vmRpc owner.Peer vmQuery 0 else result
+                if state = vmRunning then exchange ()
+                else
+                    running <- false
+                    healthy <- state = vmExited
+                    if state = vmExited || state = vmRetiredFailed then slot.State <- vmStopped
+    | _ -> ()
+    retireSlot slot && healthy
 
 let private manage (domain: Domain) (server: VmServer) =
     let account = { Reserved = 0L<bytes>; CPUs = 0 }

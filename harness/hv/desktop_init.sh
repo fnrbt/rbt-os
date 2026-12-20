@@ -130,6 +130,21 @@ read -r resize_ready < /run/desktop-resize-ready
 rm /run/desktop-resize-ready
 [ "$resize_ready" = ready ] || { echo HV-DESKTOP-RESIZE-FAIL > /dev/ttyS0; exit 1; }
 desktop-capture --pointer-monitor &
+if [ -x /usr/bin/home-devices ] && grep -qw hvhomeproof=1 /proc/cmdline; then
+    home-devices >/dev/ttyS0 2>&1 || echo HV-DESKTOP-DEVICES-FAIL >/dev/ttyS0
+fi
+if [ -x /agent13 ]; then
+    ( /agent13 0 || echo HV-DESKTOP-AGENT-FAIL >/dev/ttyS0 ) &
+    if [ -x /usr/bin/agent13-oracle ]; then
+        dmesg -n 7
+        if grep -qw hvhomelocal=1 /proc/cmdline; then
+            [ ! -e /sys/class/net/eth0 ] || echo HV-DESKTOP-DEVICES-FAIL >/dev/ttyS0
+            ( /usr/bin/agent13-oracle 0 --private-file || echo HV-DESKTOP-EXCHANGE-FAIL >/dev/ttyS0 ) &
+        else
+            ( /usr/bin/agent13-oracle 0 || echo HV-DESKTOP-EXCHANGE-FAIL >/dev/ttyS0 ) &
+        fi
+    fi
+fi
 if [ -f /root/desktop-proof ] && printf 'HV-TYPED-OK\n' | cmp -s /root/desktop-proof -; then echo HV-DESKTOP-PERSIST-OK > /dev/ttyS0; fi
 snap --boot
 wait

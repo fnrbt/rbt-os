@@ -1,5 +1,4 @@
-// An independent X client with ordinary Linux file access. This is only
-// packaged in the stock Linux reference image, not in managed native VMs.
+// Independent X client, packaged only in the explicit oracle images.
 #include <X11/Xlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -37,11 +36,12 @@ static int clipboard_is(Display *d, Window window, Atom clipboard, Atom utf8, At
 
 int main(int argc, char **argv)
 {
-    if (argc != 2 || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return 2;
+    int private_file = argc == 3 && !strcmp(argv[2], "--private-file");
+    if ((!private_file && argc != 2) || (strcmp(argv[1], "0") && strcmp(argv[1], "1"))) return 2;
     const char *guest = argv[1];
     const char *exchange = "/run/fsc-share/exchange", *readme = "/run/fsc-share/readme";
     char text[64];
-    snprintf(text, sizeof text, "host file %s\n", guest);
+    snprintf(text, sizeof text, private_file ? "agent13-guest-%s-file\n" : "host file %s\n", guest);
     int tries = 0;
     while (!file_is(exchange, text)) {
         if (++tries == 750) return 1;
@@ -57,7 +57,17 @@ int main(int argc, char **argv)
     Atom property = XInternAtom(d, "_FSC_ORACLE_SELECTION", False);
     Window window = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
     snprintf(text, sizeof text, "host clipboard λ %s\n", guest);
-    if (!clipboard_is(d, window, clipboard, utf8, property, text)) return 1;
+    // Without a document grant the seeded guest file predates the first
+    // clipboard import. Wait for that independent host transaction.
+    tries = 0;
+    while (!clipboard_is(d, window, clipboard, utf8, property, text)) {
+        if (!private_file || ++tries == 300) return 1;
+        usleep(100000);
+    }
+    if (private_file) {
+        snprintf(text, sizeof text, "agent13-guest-%s-file\n", guest);
+        if (!file_is(exchange, text)) return 1;
+    }
     XSetSelectionOwner(d, clipboard, window, CurrentTime);
     if (XGetSelectionOwner(d, clipboard) != window) return 1;
     int len = snprintf(text, sizeof text, "Linux clipboard π %s\n", guest);

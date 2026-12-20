@@ -88,7 +88,7 @@ let private single (plan: Plan) (lease: HvDiskLease option) =
 let private managed (plan: Plan) first second =
     let boot = plan.Boot
     let machine id provider (ports: Devices) : HvManager.Machine =
-        { Number = id; Placement = placement boot.CpuCount id; Disk = hvDiskForChild provider
+        { Number = id; Placement = placement boot.CpuCount id; Disk = Some (hvDiskForChild provider)
           Network = ports.Network; Graphics = ports.Graphics; Agent = Option.map (fun g -> g, None) ports.Agent }
     putS "[MANAGER] domains="; putd boot.Managed; nl ()
     match hvDiskOpen second with
@@ -151,6 +151,235 @@ let private compose (plan: Plan) =
         hvReleaseBootMedia boot.Media
     else hvDiskReleaseLabels plan.Labels
 
+// The boot composer packages one opaque installation for its chosen Home.
+// Resolve the one-shot storage publication once, not on each launch. Neither
+// the VMM nor its agent ever receives a catalog, labels or a host RPC route.
+type private Provision =
+    | Pending of (int * int * int) * RecvEndpoint
+    | Delegated of (int * int * int) * ProcIdentity
+    | Installed of HvDiskGrant option
+    | Unavailable
+
+type Linux = private {
+    Boot: HvBootInput
+    Network: NdPort[]
+    mutable Provision: Provision
+    mutable Next: int
+    mutable Current: ProcIdentity
+    mutable Cancel: EndpointCtl
+}
+
+let linux (input: HvBootInput option) labels scan network =
+    match input with
+    | Some boot when boot.Mode = 2 && boot.Managed = 0 && boot.GpuMode > 0 &&
+                     boot.Sound = 0 && not boot.EduProbe && not boot.PauseTest ->
+        Some { Boot = boot; Network = network; Provision = Pending (labels, scan); Next = 0
+               Current = 0L<procidentity>; Cancel = 0L<endpointctl> }
+    | _ ->
+        Option.iter (fun (boot: HvBootInput) -> hvReleaseBootMedia boot.Media) input
+        hvDiskReleaseLabels labels
+        if int64 scan <> 0L then endpointCloseRecv scan |> ignore
+        for port in network do ndClosePort port
+        putS "[LINUX] unsupported installation\n"
+        None
+
+let bindLinux installation child =
+    match installation with
+    | Some spec ->
+        match spec.Provision with
+        | Pending (labels, scan) ->
+            let rx = if int64 scan = 0L then scan else endpointMoveRecv scan child false
+            let ports = Array.map (fun port -> ndMovePort port child true) spec.Network
+            if (int64 scan <> 0L && int64 rx = 0L) || Array.exists (fun p -> not (ndPortValid p)) ports ||
+               not (hvShareBootMedia spec.Boot.Media child) then None
+            else
+                spec.Provision <- Delegated (labels, child)
+                Some { spec with Network = ports; Provision = Pending (labels, rx) }
+        | _ -> None
+    | None -> None
+
+let takeLinux installation =
+    match installation with
+    | Some spec ->
+        match spec.Provision with
+        | Pending (labels, scan) ->
+            if not (hvTakeBootMedia spec.Boot.Media) then failwith "Linux media grant"
+            spec.Provision <-
+                match hvDiskResolveBoot labels scan with
+                | Some { First = disk; Second = None } -> Installed disk
+                | _ ->
+                    putS "[LINUX] disk grant rejected\n"
+                    Unavailable
+        | _ -> ()
+    | None -> ()
+
+let private cancelLinux spec =
+    if int64 spec.Cancel <> 0L then
+        endpointRevoke spec.Cancel |> ignore
+        spec.Cancel <- 0L<endpointctl>
+
+let closeLinux installation =
+    match installation with
+    | Some spec ->
+        cancelLinux spec
+        match spec.Provision with
+        | Delegated (labels, child) ->
+            // Bootstrap closes its copy before scheduling any worker. A
+            // retired reservation means copying or publishing Home failed.
+            if rtProcRetired child then
+                hvReclaimBootMedia spec.Boot.Media child
+                hvDiskReleaseLabels labels
+        | _ ->
+            match spec.Provision with
+            | Pending (labels, scan) ->
+                hvDiskReleaseLabels labels
+                if int64 scan <> 0L then endpointCloseRecv scan |> ignore
+            | _ -> ()
+            for i = spec.Next to spec.Network.Length - 1 do ndClosePort spec.Network.[i]
+        spec.Provision <- Unavailable
+        hvReleaseBootMedia spec.Boot.Media
+    | None -> ()
+
+type private Binding = {
+    Target: CapRpc.Value
+    Read: int
+    Write: int
+    Name: string
+    Slot: int
+}
+
+let private binding environment name slot =
+    match CapRpc.byName environment "resolve" (CapRpc.Text name) with
+    | CapRpc.Remote _ as target ->
+        match CapRpc.lookup target "read", CapRpc.lookup target "write" with
+        | Some rd, Some wr when rd.Input = CapRpc.wordKind && rd.Output = CapRpc.bytesKind &&
+                                wr.Input = CapRpc.bytesKind && wr.Output = CapRpc.wordKind ->
+            Some { Target = target; Read = rd.Id; Write = wr.Id; Name = name; Slot = slot }
+        | _ ->
+            CapRpc.release target |> ignore
+            None
+    | _ -> None
+
+// The launch supervisor alone resolves the two optional roles. No guest
+// data is interpreted as a service name, a path, an RPC method or a handle.
+let private exchange (peer: VmLink) (b: Binding) =
+    let report direction n =
+        putcLineAcquire ()
+        putS "[LINUX] "; putS b.Name; putS direction; putd n; nl ()
+        putcLineRelease ()
+    if peer.Connected then
+        match CapRpc.invoke b.Target b.Read (CapRpc.Word 0L) with
+        | CapRpc.Bytes bytes ->
+            let n = bufFrozenLength bytes
+            let allowed = n > 0 && n <= int hvExchangeLimit
+            let sent = allowed && bufFrozenSend4 peer.Requests (int hvExchangePoll) b.Slot bytes 0
+            bufFrozenRelease bytes
+            if sent then
+                let result = syncUntil (endpointRecvEvent peer.Replies) (deadlineInMs 6000L<ms>)
+                if result = hvExchangeImported then report " to Linux bytes=" n
+                elif result = hvExchangeConfirmed then report " verified bytes=" n
+                elif result = hvExchangeChanged then
+                    let struct (ok, slot, handle, _) = endpointTryRead3 peer.Replies
+                    let data = if ok = 1 then bufFrozenReceive peer.Replies handle else noFrozenBuf
+                    let size = bufFrozenLength data
+                    if slot = b.Slot && size > 0 && size <= int hvExchangeLimit then
+                        match CapRpc.invoke b.Target b.Write (CapRpc.Bytes data) with
+                        | CapRpc.Word count when count = int64 size -> report " from Linux bytes=" size
+                        | _ -> report " refused bytes=" size
+                    else vmLinkClose peer
+                    bufFrozenRelease data
+                elif result <> hvExchangeSame && result <> vmBadState && result <> vmDenied then
+                    vmLinkClose peer
+            elif allowed then vmLinkClose peer
+        | _ -> ()
+
+let private desktop (boot: HvBootInput, disk, network, graphics, environment, cancel) =
+    bufCapStrict ()
+    let start lease =
+        let bindings =
+            match environment with
+            | Some env when boot.Agent -> [| binding env "clipboard" 1; binding env "document" 2 |]
+            | _ -> [||]
+        let run agent tick =
+            let machine: HvManager.Machine =
+                { Number = 0; Placement = placement boot.CpuCount 0; Disk = Option.map hvDiskForChild lease
+                  Network = network; Graphics = graphics; Agent = agent }
+            HvManager.desktop boot machine cancel tick
+        let ok =
+            if not boot.Agent then run None ignore
+            else
+                let struct (peer, server) = vmLinkOpen ()
+                let ok = peer.Connected && run (Some (HvAgentDesktop, Some server)) (fun () ->
+                    for b in bindings do Option.iter (exchange peer) b)
+                vmLinkClose peer
+                ok
+        for b in bindings do Option.iter (fun value -> CapRpc.release value.Target |> ignore) b
+        ok
+    let ok =
+        if not (hvTakeBootMedia boot.Media) then false
+        else
+            let result =
+                match disk with
+                | None -> start None
+                | Some grant ->
+                    match hvDiskOpen grant with
+                    | None -> false
+                    | Some lease ->
+                        let clean = start (Some lease)
+                        hvDiskClose lease && clean
+            hvReleaseBootMedia boot.Media
+            result
+    Option.iter (fun route -> CapRpc.release route |> ignore) environment
+    putS (if ok then "[LINUX] retired\n" else "[LINUX] launch or retirement failed\n")
+
+// One active instance per installation. Network registrations are one-use;
+// never silently downgrade an exhausted network grant to an offline guest.
+let launchLinux installation client environment =
+    let launch spec disk =
+        cancelLinux spec
+        let struct (ctl, _, cancel) = endpointCreate 2
+        let mutable shared = 0L<procidentity>
+        let wire child =
+            let display = gpuMovePort client child
+            let rx = endpointMoveRecv cancel child false
+            let env =
+                match environment with
+                | Some route -> CapRpc.bindRoot route child
+                | None -> None
+            let net =
+                if spec.Network.Length = 0 then ndNoPort
+                else
+                    let port = ndMovePort spec.Network.[spec.Next] child true
+                    spec.Next <- spec.Next + 1
+                    port
+            if not (gpuPortAvailable display) || int64 rx = 0L || env.IsSome <> environment.IsSome ||
+               (spec.Network.Length <> 0 && not (ndPortValid net)) || not (hvShareBootMedia spec.Boot.Media child) then None
+            else
+                shared <- child
+                Some (spec.Boot, disk, net, display, env, rx)
+        let id =
+            if int64 ctl = 0L then 0L<procidentity>
+            else spawnWithEndpointWiring "linux" 0 (heapSize 1048576L<bytes>) 131072L<bytes> wire desktop
+        spec.Cancel <- ctl
+        spec.Current <- id
+        if int64 id = 0L then
+            if int64 shared <> 0L then hvReclaimBootMedia spec.Boot.Media shared
+            cancelLinux spec
+        id
+    let id =
+        match installation with
+        | Some spec when (int64 spec.Current = 0L || rtProcRetired spec.Current) &&
+                         (spec.Network.Length = 0 || spec.Next < spec.Network.Length) ->
+            match spec.Provision with
+            | Installed disk -> launch spec disk
+            | _ -> 0L<procidentity>
+        | _ -> 0L<procidentity>
+    if int64 id = 0L then
+        gpuClosePort client
+        Option.iter (fun route -> CapRpc.release route |> ignore) environment
+        putS "[LINUX] launch denied\n"
+    id
+
 // Each slot receives its own payloads and import bytes. The sibling token
 // range is supplied only to exercise denial; it conveys no endpoint.
 let private agentGrant guest =
@@ -179,10 +408,10 @@ let launch (input: HvBootInput option) labels rollback scan ready (network: NdPo
             let devices = Array.init count (fun i ->
                 { Network = if network.Length = 0 then ndNoPort else network.[i]
                   Graphics = if not display then gpuNoPort elif i = 0 then graphics0 else graphics1
-                  Agent = if boot.Agent then Some (agentGrant i) else None })
+                  Agent = if boot.Agent then Some (HvAgentProof (agentGrant i)) else None })
             let missing (device: Devices) =
                 (display && not (gpuPortAvailable device.Graphics)) ||
-                (network.Length <> 0 && not (ndPortValid device.Network))
+                ((network.Length <> 0 || boot.Managed <> 0) && not (ndPortValid device.Network))
             let mutable shared = 0L<procidentity>
             let wire child =
                 let scanPort = if scan = 0L<recvendpoint> then scan else endpointMoveRecv scan child false

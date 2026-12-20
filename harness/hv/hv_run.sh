@@ -52,8 +52,8 @@ RING_AUTH=${RING_AUTH:-0}
 case $PCI_TEST in
     '') ;;
     flat|bridge)
-        [[ $MODE == linux && -z ${INITRD:-}${HV_INIT_SCRIPT:-}${ASSIGN_EDU:-} ]] ||
-            fail 'PCI_TEST requires Linux, the default generated initrd, and no assignment' ;;
+        [[ $MODE == linux && -z ${INITRD:-}${HV_INIT_SCRIPT:-} ]] ||
+            fail 'PCI_TEST requires Linux and the default generated initrd' ;;
     *) fail 'PCI_TEST must be flat or bridge' ;;
 esac
 [[ $PCI_RESET == 0 || ( $PCI_RESET =~ ^[1-9][0-9]?$ && $HV_PCI == 1 && -z ${INITRD:-}${HV_INIT_SCRIPT:-} ) ]] ||
@@ -63,6 +63,13 @@ if [[ -n ${HV_MSI_PROBE:-} ]]; then MSI_TEST=1; fi
 if [[ $MSI_TEST == 1 ]]; then
     [[ $MODE == linux && -z ${INITRD:-}${HV_INIT_SCRIPT:-} && ! ${CMDLINE:-} =~ (^|[[:space:]])pci=nomsi($|[[:space:]]) ]] ||
         fail 'MSI_TEST requires Linux, the default generated initrd, and MSI enabled'
+fi
+if [[ -n ${ASSIGN_EDU:-} ]]; then
+    # The L1 assignment profile grants a register window, not a virtual
+    # PCI function. A PCI transport would fail the boot composer's gate.
+    [[ $MODE == linux && ${DISK:-0} == 0 && $HV_PCI == 0 && $MSI_TEST == 0 &&
+       -z $PCI_TEST${INITRD:-}${HV_INIT_SCRIPT:-} ]] ||
+        fail 'EDU requires isolated non-PCI Linux with the default generated initrd'
 fi
 [[ $PAUSE == 0 || ( $PAUSE == 1 && $MODE == linux ) ]] || fail 'PAUSE=1 requires MODE=linux'
 [[ $RING_AUTH == 0 || $RING_AUTH == 1 ]] || fail 'RING_AUTH must be 0 or 1'
@@ -160,8 +167,6 @@ if [[ $DISK_BOUNDS == 1 ]]; then
     FW+=(-fw_cfg "name=opt/fsc/hv/disk,string=FSCVM-bounds")
 fi
 if [[ -n ${ASSIGN_EDU:-} ]]; then
-    [[ $MODE == linux && ${DISK:-0} == 0 && -z ${INITRD:-}${HV_INIT_SCRIPT:-} ]] ||
-        fail 'EDU requires isolated Linux with the default generated initrd'
     case $ASSIGN_EDU in
         vtd) unit=intel-iommu,caching-mode=on,intremap=off
              events='vtd_dmar_translate vtd_dmar_fault vtd_iotlb_page_update vtd_reg_write vtd_reg_read' ;;

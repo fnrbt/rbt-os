@@ -129,7 +129,7 @@ class Desktop(DesktopProbe):
         self.wait(r'^\[HV\] teardown: free pages before=\d+ after=\d+ guard-tables=\d+ host-cpu-pages=\d+ OK$')
 
 
-def main():
+def main(driver=Desktop):
     work, seconds, *command = sys.argv[1:]
     os.chdir(work)
     deadline = time.monotonic() + int(seconds)
@@ -139,7 +139,7 @@ def main():
         process = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT)
         stack.callback(stop_process, process)
         stream = qmp_session(process, stack, deadline)
-        desktop = Desktop(process, stream, serial, deadline, Path.cwd())
+        desktop = driver(process, stream, serial, deadline, Path.cwd())
         try:
             desktop.exercise()
         except Exception:

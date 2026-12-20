@@ -8,12 +8,14 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 managed=0 agent=0 oracle=0
 if [[ $# == 2 ]]; then
     case $1 in
+        --agent) agent=1; shift ;;
+        --agent-oracle) agent=1; oracle=1; shift ;;
         --managed) managed=1; shift ;;
         --managed-agent) managed=1; agent=1; shift ;;
         --managed-agent-oracle) managed=1; agent=1; oracle=1; shift ;;
     esac
 fi
-[[ $# == 1 || ( $# == 2 && $1 == --root ) ]] || { echo 'usage: mkdesktop.sh [--managed|--managed-agent|--managed-agent-oracle] OUT.cpio.gz | --root EMPTY_DIRECTORY' >&2; exit 2; }
+[[ $# == 1 || ( $# == 2 && $1 == --root ) ]] || { echo 'usage: mkdesktop.sh [--agent|--agent-oracle|--managed|--managed-agent|--managed-agent-oracle] OUT.cpio.gz | --root EMPTY_DIRECTORY' >&2; exit 2; }
 if [[ $1 == --root ]]; then
     root=$2
     mkdir -p "$root"
@@ -67,6 +69,7 @@ cp -a /usr/share/X11/rgb.txt "$root/usr/share/X11/"
 : > "$root/etc/desktop-modules"
 modules=(virtio_pci virtio_mmio virtio_gpu virtio_input)
 if ((agent)); then modules+=(virtio_console); fi
+if ((oracle && !managed)); then modules+=(virtio_blk virtio_net); fi
 for mod in "${modules[@]}"; do
     modprobe -C /dev/null -d "$MODROOT" -S "$KVER" --show-depends "$mod" | awk '$1 == "insmod" {print $2}'
 done | awk '!seen[$0]++' > "$work/modules"
@@ -96,6 +99,7 @@ if ((managed)); then
     install -m 0755 "$repo/harness/hv/managed_xterm.sh" "$root/usr/bin/managed-xterm"
 else
     install -m 0755 "$repo/harness/hv/desktop_init.sh" "$root/sbin/init"
+    if ((oracle)); then install -m 0755 "$repo/harness/hv/home_devices.sh" "$root/usr/bin/home-devices"; fi
     install -m 0755 "$repo/harness/hv/desktop_proof.sh" "$root/usr/bin/proof"
     install -m 0755 "$repo/harness/hv/desktop_snap.sh" "$root/usr/bin/snap"
     install -m 0755 "$repo/harness/hv/desktop_commands.sh" "$root/usr/bin/desktop-command"
