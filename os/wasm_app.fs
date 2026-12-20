@@ -6,6 +6,7 @@ open AppCanvas
 // reply for painting; inputs never send the board or move count back.
 type private State =
     { Memory: byte[]
+      mutable Store: Store option
       mutable View: int64
       mutable Cursor: int
       mutable Level: int
@@ -26,6 +27,65 @@ let private step s action =
     | Some view ->
         s.View <- view
         true
+
+// WasmHistory's page starts with move count, undo depth and a ring of
+// 8192 little-endian boards. Persist only the live range, oldest first;
+// never publish stale slots, unused linear memory or managed addresses.
+let private slot move = 8 + 4 * (move &&& 8191)
+
+let private readWord (memory: byte[]) at =
+    int memory.[at] ||| (int memory.[at + 1] <<< 8) |||
+    (int memory.[at + 2] <<< 16) ||| (int memory.[at + 3] <<< 24)
+
+let private writeWord (memory: byte[]) at n =
+    for i = 0 to 3 do memory.[at + i] <- byte (n >>> (8 * i))
+
+let private save s =
+    match s.Store with
+    | None -> ()
+    | Some store ->
+        let moves = int (s.View >>> 32)
+        let depth = readWord s.Memory 4
+        store.Save (20 + 4 * depth) (fun dest ->
+            dest.Word 0 s.Level
+            dest.Word 4 s.Cursor
+            dest.Word 8 moves
+            dest.Word 12 depth
+            for i = 0 to depth do
+                dest.Word (16 + 4 * i) (readWord s.Memory (slot (moves - depth + i)))) |> ignore
+
+let private load s (source: Reader) =
+    if source.Size < 20 then false
+    else
+        let level = source.Word 0
+        let cursor = source.Word 4
+        let moves = source.Word 8
+        let depth = source.Word 12
+        let mutable ok =
+            level >= 0 && level < 3 && cursor >= 0 && cursor < 25 &&
+            depth >= 0 && depth <= 8191 && depth <= moves && source.Size = 20 + 4 * depth
+        // Until the ring has wrapped, the first board must be this puzzle.
+        if ok && depth = moves then
+            ok <- source.Word 16 = int (WasmLights.run (int64 (25 + level) <<< 32))
+        let mutable i = 0
+        while ok && i <= depth do
+            let bits = source.Word (16 + 4 * i)
+            ok <- bits >= 0 && bits <= 0x1ffffff && (bits <> 0 || i = depth)
+            i <- i + 1
+        if not ok then false
+        else
+            s.Level <- level
+            s.Cursor <- cursor
+            writeWord s.Memory 0 moves
+            writeWord s.Memory 4 depth
+            for j = 0 to depth do
+                writeWord s.Memory (slot (moves - depth + j)) (source.Word (16 + 4 * j))
+            // An unbound action queries the restored module without a move.
+            step s 29
+
+let private attach s (store: Store) =
+    s.Store <- Some store
+    store.Load (load s) |> ignore
 
 let private start s level =
     if step s (25 + level) then
@@ -137,7 +197,13 @@ let private paint s (canvas: Canvas) =
 
 let create () : App =
     let s =
-        { Memory = Array.zeroCreate<byte> 65536; View = 0L; Cursor = 12; Level = 0; Down = false
+        { Memory = Array.zeroCreate<byte> 65536; Store = None; View = 0L; Cursor = 12; Level = 0; Down = false
           Left = 0; Top = 0; Scale = 0; Side = 0; MenuTop = 0 }
     start s 0 |> ignore
-    { Paint = paint s; Key = key s; Pointer = pointer s }
+    let changed redraw =
+        if redraw then save s
+        redraw
+    { Attach = attach s
+      Paint = paint s
+      Key = fun code mods -> changed (key s code mods)
+      Pointer = fun x y down -> changed (pointer s x y down) }

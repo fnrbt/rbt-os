@@ -22,7 +22,7 @@ module Bdev
 //
 // Clients use partition *handles* (bdevOpen): bounds-checked, partition-
 // relative, 512-byte-sector emulation for FAT32/JFS on 4K-LBA disks, and a
-// write gate: only partitions we created for testing are writable.
+// write gate: only designated partitions on writable media can be written.
 // ============================================================================
 
 let BDEV_READ = 1
@@ -236,6 +236,10 @@ let PART_RAW_FAT = 6       // whole disk FAT32, no partition table
 let PART_MBR_FAT = 7
 let PART_OTHER = 8
 let PART_VM = 9            // GPT name "FSCVM-<name>": a VM disk we created (writable)
+let PART_ROOT_JFS = 10     // GPT name "FSCROOT-JFS": provisioned environment store
+
+// Sample once before scheduler startup; fw_cfg uses a shared selector.
+let rootEnvEnabled = fwcfgFind "opt/fsc/root-env" <> 0
 
 // GPT partition names, ASCII, 64 bytes per partition (set at scan time)
 let mutable partNames = kptrNull
@@ -251,10 +255,10 @@ let partLen (i: int) = int (partLen64 i)
 let partKind (i: int) = int (kRd64 (partEnt i) 24<bytes>)
 let partWritable (i: int) = int (kRd64 (partEnt i) 32<bytes>)
 
-// Writes are allowed only to partitions we created: FSCTEST-* (tests) and
-// FSCVM-* (VM disks, created host-side on an image).
+// The persistent root is not a test fixture; its label alone is insufficient.
 let partWritableKind (k: int) =
-    if k = PART_TEST_FAT || k = PART_TEST_JFS || k = PART_TEST_RAW || k = PART_VM then 1 else 0
+    if k = PART_TEST_FAT || k = PART_TEST_JFS || k = PART_TEST_RAW || k = PART_VM ||
+       (k = PART_ROOT_JFS && rootEnvEnabled) then 1 else 0
 
 let partAddLocked (dev: int) (start: int64) (len: int64) (kind: int) (wr: int) (idx: int) =
     if kIsNull partTab then
@@ -309,6 +313,7 @@ let partKindName (k: int) =
     elif k = PART_RAW_FAT then "raw-FAT32"
     elif k = PART_MBR_FAT then "MBR-FAT32"
     elif k = PART_VM then "FSCVM"
+    elif k = PART_ROOT_JFS then "FSCROOT-JFS"
     else "other"
 
 // CRC32 (IEEE, reflected)
@@ -363,6 +368,7 @@ let gptClassify (ent: KPtr) =
     if gptNameIs name "FSCTEST-FAT" = 1 then PART_TEST_FAT
     elif gptNameIs name "FSCTEST-JFS" = 1 then PART_TEST_JFS
     elif gptNameIs name "FSCTEST-RAW" = 1 then PART_TEST_RAW
+    elif gptNameIs name "FSCROOT-JFS" = 1 then PART_ROOT_JFS
     elif gptNamePrefix name "FSCVM-" = 1 then PART_VM
     elif gptIsEsp ent = 1 then PART_ESP
     elif gptIsBasicData ent = 1 then PART_DATA

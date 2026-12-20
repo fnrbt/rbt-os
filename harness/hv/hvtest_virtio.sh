@@ -2,19 +2,21 @@
 # Guest-side checks for the VMM's virtio devices (run by /init).
 # Direct I/O makes the read reach the backend rather than the guest page cache.
 blk_roundtrip() {
-  dd if=/dev/urandom of=/tmp/w bs="$1" count="$2" iflag=fullblock status=none &&
-    [ "$(wc -c </tmp/w)" -eq "$(($1 * $2))" ] &&
-    dd if=/tmp/w of=/dev/vda bs="$1" count="$2" seek="$3" oflag=direct conv=notrunc,fsync status=none &&
-    dd if=/dev/vda of=/tmp/r bs="$1" count="$2" skip="$3" iflag=direct status=none &&
-    cmp -s /tmp/w /tmp/r
+  local w="/tmp/${4}w" r="/tmp/${4}r"
+  dd if=/dev/urandom of="$w" bs="$1" count="$2" iflag=fullblock status=none &&
+    [ "$(wc -c <"$w")" -eq "$(($1 * $2))" ] &&
+    dd if="$w" of=/dev/vda bs="$1" count="$2" seek="$3" oflag=direct conv=notrunc,fsync status=none &&
+    dd if=/dev/vda of="$r" bs="$1" count="$2" skip="$3" iflag=direct status=none &&
+    cmp -s "$w" "$r"
 }
 
 net_roundtrip() {
-  ping -q -I eth0 -c "$1" -i "$2" -w 8 -W 2 10.0.100.1 >/tmp/ping 2>&1 &&
+  ping -q -I eth0 -c "$1" -i "$2" -s "${3:-56}" -w 8 -W 2 10.0.100.1 >/tmp/ping 2>&1 &&
     grep -q "^$1 packets transmitted, $1 packets received," /tmp/ping
 }
 
-pci_bindings() {
+pci_bindings() (
+  quiet=${1:-}
   irq=intx
   case " $(cat /proc/cmdline) " in
     *" pci=nomsi "*) ;;
@@ -39,9 +41,9 @@ pci_bindings() {
       echo "HV-VIRTIO-PCI-FAIL $bdf unexpectedly uses MSI with pci=nomsi"
       return 1
     fi
-    echo "HV-VIRTIO-PCI $bdf device=$device irq=$irq"
+    if [ "$quiet" != quiet ]; then echo "HV-VIRTIO-PCI $bdf device=$device irq=$irq"; fi
   done
-}
+)
 
 pci_command_byte() {
   printf "\\$(printf '%03o' "$2")" | dd of="$1" bs=1 seek=4 conv=notrunc status=none
@@ -125,24 +127,65 @@ cpu_hotplug() (
     hotplug_io "$(printf '%x' "$((1 << cpu))")" ONLINE
 )
 
+# Keep the disk busy across AP and network queue changes. Sectors 128..383
+# are above the per-boot markers and below the soak ranges. Keep the final
+# random payload for a fresh direct read through the reprobed driver.
+pci_load() (
+  n=0
+  while [ ! -e /tmp/load-stop ]; do
+    blk_roundtrip 4096 32 16 pci- || return 1
+    n=$((n + 1))
+    : >/tmp/load-ready
+  done
+  [ "$n" -ge 2 ] || return 1
+  echo "HV-PCI-LOAD round=$round passes=$n bytes=131072"
+)
+
+wait_for_load() {
+  while [ ! -e /tmp/load-ready ]; do
+    kill -0 "$loader" 2>/dev/null || return 1
+    sleep 0.01
+  done
+}
+
+pci_live_io() {
+  wait_for_load || return 1
+  if [ -n "$ap" ]; then cpu_hotplug "$ap" || return 1; fi
+  for stage in rx tx restore; do
+    taskset "$mask" /pci-reset "$stage" && net_roundtrip 1 0.2 || return 1
+    # Require another verified block completion with both rings shrunk.
+    if [ "$stage" = tx ]; then
+      rm -f /tmp/load-ready && wait_for_load || return 1
+    fi
+  done
+}
+
 # Use the last AP (just restarted when hvhotplug is set) for queue changes,
-# FLR and post-rescan I/O. Shrink one ring at a time, checking both directions
-# after each change. The network must still work with the disk absent.
+# FLR and post-rescan I/O. Never detach a disk still held by the load worker.
 pci_reset_io() (
   cpu=$(( $(grep -c '^processor' /proc/cpuinfo) - 1 ))
   mask=$(printf '%x' "$((1 << cpu))")
-  for stage in rx tx restore; do
-    taskset "$mask" /pci-reset "$stage" && net_roundtrip 1 0.2 || return 1
-  done
+  rm -f /tmp/load-ready /tmp/load-stop
+  pci_load &
+  loader=$!
+  live=0
+  pci_live_io && live=1
+  : >/tmp/load-stop
+  wait "$loader" && [ "$live" = 1 ] || return 1
   disk=$(readlink -f /sys/block/vda/device) || return 1
   p=${disk%/*}
   bdf=${p##*/}
   [ "$(cat "$p/device")" = 0x1042 ] &&
     echo "$bdf" >"$p/driver/unbind" &&
-    [ ! -e /dev/vda ] &&
-    (cd "$p" && taskset "$mask" /pci-reset flr) &&
-    echo 1 >"$p/remove" &&
-    [ ! -d "$p" ] &&
+    [ ! -e /dev/vda ] || return 1
+  # Linux waits for FLR completion. Require sibling RX progress inside that
+  # syscall as well as every full-sized echo reply before the disk returns.
+  net_roundtrip 32 0.01 1200 &
+  sender=$!
+  removed=0
+  (cd "$p" && taskset "$mask" /pci-reset flr) &&
+    echo 1 >"$p/remove" && [ ! -d "$p" ] && removed=1
+  wait "$sender" && [ "$removed" = 1 ] &&
     net_roundtrip 1 0.2 &&
     echo 1 >/sys/bus/pci/rescan || return 1
   tries=0
@@ -150,12 +193,15 @@ pci_reset_io() (
     sleep 0.05
     tries=$((tries + 1))
   done
+  if [ "$pci" = 1 ]; then pci_bindings quiet || return 1; fi
   driver=$(readlink "$p/driver")
   [ "${driver##*/}" = virtio-pci ] &&
+    taskset "$mask" dd if=/dev/vda of=/tmp/rescanned bs=4096 count=32 skip=16 iflag=direct status=none &&
+    cmp -s /tmp/pci-w /tmp/rescanned &&
     taskset "$mask" dd if=/dev/vda of=/tmp/rescanned bs=512 count=1 iflag=direct status=none &&
     cmp -s /tmp/w /tmp/rescanned &&
     net_roundtrip 1 0.2 || return 1
-  echo "HV-PCI-RESET-OK cpu=$cpu rescan=$bdf direct-read=ok ping=ok"
+  echo "HV-PCI-RESET-OK round=$round cpu=$cpu rescan=$bdf direct-read=ok ping=ok"
 )
 
 uptime_cs() {
@@ -244,12 +290,25 @@ if [ "$pci" -eq 1 ]; then
     exit 1
   fi
 fi
+ap= rounds=1
 for opt in $(cat /proc/cmdline); do
   case "$opt" in
-    hvhotplug=*) cpu_hotplug "${opt#*=}" || { echo HV-HOTPLUG-FAIL; exit 1; } ;;
+    hvhotplug=*) ap=${opt#*=} ;;
+    hvpcireset=*) rounds=${opt#*=} ;;
   esac
 done
 if [ -x /pci-reset ]; then
-  pci_reset_io || { echo HV-PCI-RESET-FAIL; exit 1; }
+  round=1
+  while [ "$round" -le "$rounds" ]; do
+    pci_reset_io || { echo "HV-PCI-RESET-FAIL round=$round"; exit 1; }
+    round=$((round + 1))
+  done
+  # Compare the last random payload against the raw image outside Linux.
+  if [ -x /hvtest-disk.sh ] || [ "$pci" = 0 ]; then
+    digest=$(sha256sum /tmp/pci-w) || exit 1
+    echo "HV-PCI-DATA sha256=${digest%% *}"
+  fi
+elif [ -n "$ap" ]; then
+  cpu_hotplug "$ap" || { echo HV-HOTPLUG-FAIL; exit 1; }
 fi
 if [ -n "${1:-}" ]; then hvsoak "$1"; fi

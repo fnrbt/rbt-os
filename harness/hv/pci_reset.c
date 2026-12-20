@@ -58,6 +58,15 @@ static void sysfs(const char *name, const char *s)
     close(fd);
 }
 
+static unsigned long long rx_packets(void)
+{
+    FILE *f = fopen("/sys/class/net/eth0/statistics/rx_packets", "r");
+    unsigned long long count;
+    CHECK(f && fscanf(f, "%llu", &count) == 1);
+    fclose(f);
+    return count;
+}
+
 // CWD is the unbound disk's PCI function. Discover the common BAR from
 // capabilities: QEMU and the nested VMM do not use the same BAR number.
 static void flr(void)
@@ -95,13 +104,16 @@ static void flr(void)
     CHECK(max > 8);
     common->queue_size = 8;
     CHECK(common->device_status == VIRTIO_CONFIG_S_ACKNOWLEDGE && common->queue_size == 8);
+    unsigned long long before = rx_packets();
     sysfs("reset", "1");
+    unsigned long long after = rx_packets();
+    CHECK(after > before);
     CHECK(common->device_status == 0 && !common->queue_enable && common->queue_size == max);
     CHECK(pread(cfg, &command, 2, PCI_COMMAND) == 2 && command == PCI_COMMAND_MEMORY);
     munmap(base, len);
     close(bar);
     close(cfg);
-    printf("HV-PCI-FLR cpu=%d status=0 queue=%u\n", sched_getcpu(), max);
+    printf("HV-PCI-FLR cpu=%d status=0 queue=%u rx=%llu\n", sched_getcpu(), max, after - before);
 }
 
 int main(int argc, char **argv)

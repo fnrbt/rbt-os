@@ -68,7 +68,16 @@ SIZE = (1024, 768)
 class SerialProof:
     def __init__(self, stream, mode):
         self.stream = stream
-        if mode == "combined":
+        if mode.startswith("pair-"):
+            saved = int(mode == "pair-restore")
+            self.required = (b"[ENV] shared renderer; accent " + (b"3 -> 2" if saved else b"2 -> 3"),
+                             f"[ENV] durable count={saved}".encode(), b"[ENV] private count=0",
+                             b"[ENV] managed stdlib: moving imports, survivor, unload PASS")
+            self.opposite = (b"[FOREIGN] fault",)
+        elif mode.startswith("web-"):
+            self.required = (b"[WEB] ready", b"[WEB] profile " + (b"right" if mode == "web-restore" else b"left"))
+            self.opposite = (b"[WEB] FAIL",)
+        elif mode == "combined":
             self.required = (b"[WEB] ready", b"[WISP] configured")
             self.opposite = (b"[WEB] FAIL", b"[FOREIGN] fault")
         elif mode == "browser":
@@ -77,9 +86,17 @@ class SerialProof:
         elif mode == "wisp":
             self.required = (b"[WISP] configured",)
             self.opposite = (b"[FOREIGN] fault",)
-        elif mode == "apps":
+        elif mode == "apps" or mode.startswith("apps-"):
             self.required = tuple(f"[APPS] ready {i} 480 320".encode() for i in range(4))
-            self.opposite = ()
+            self.opposite = (b"[APPS] save failed",)
+            if mode in ("apps-restore", "apps-revoke", "apps-denied"):
+                denied = mode != "apps-restore"
+                self.required += tuple(f"[APPS] restored {i}".encode() for i in range(4) if not (denied and i == 2))
+                if denied:
+                    self.required += (b"[APPS] document denied 2",)
+                    self.opposite += (b"[APPS] restored 2", b"[APPS] saved 2")
+            elif mode in ("apps-save", "apps-memory"):
+                self.opposite += (b"[APPS] restored",)
         else:
             self.required = COMMON + MODE[mode]
             self.opposite = MODE["software" if mode == "virgl" else "virgl"]
@@ -283,6 +300,57 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
         return (im.getpixel((200, 99)) == ((92, 154, 232) if enabled else (82, 97, 116))
                 and im.getpixel((128, 164)) == ((248, 250, 253) if enabled else (44, 46, 52)))
 
+    def logged(*markers):
+        while True:
+            check_guest(vm, proof)
+            log = (work / "serial.log").read_bytes()
+            if all(marker in log for marker in markers):
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"missing {markers}")
+            time.sleep(.05)
+
+    if mode.startswith("pair-"):
+        restored = mode == "pair-restore"
+        off, on = (82, 97, 116), (92, 154, 232)
+
+        def pair(im, left, right):
+            return frame(im, left) and im.getpixel((560, 99)) == (on if right else off)
+
+        witness("initial", lambda im: pair(im, restored, False))
+        drag(230, 130)
+        key("spc")
+        witness("durable", lambda im: pair(im, not restored, False))
+        drag(580, 130)
+        key("spc")
+        witness("private", lambda im: pair(im, not restored, True))
+        key("esc")
+        logged(b"[ENV] native exit", b"[ENV] private count=1")
+        drag(230, 130)
+        key("esc")
+        logged(b"[DINAH] exit=0", b"[ENV] clients retired; modules unloaded",
+               f"[ENV] durable count={2 if restored else 1}".encode())
+        return
+
+    if mode.startswith("web-"):
+        restored = mode == "web-restore"
+        mint, orange = (57, 213, 176), (255, 144, 72)
+
+        def tile(im, right):
+            return im.getpixel((336 if right else 176, 196)) == (orange if right else mint)
+
+        witness("initial", lambda im: tile(im, restored))
+        key("spc")
+        witness("changed", lambda im: tile(im, not restored))
+        logged(b"[WEB] saved " + (b"left" if restored else b"right"))
+        if mode == "web-memory":
+            key("spc")
+            witness("private-left", lambda im: tile(im, False))
+            logged(b"[WEB] saved left")
+        key("esc")
+        logged(b"[WEB] closed")
+        return
+
     if mode in ("browser", "combined"):
         combined = mode == "combined"
         offset = 360 if combined else 0
@@ -336,6 +404,50 @@ def exercise_apps(qmp, vm, proof, work, deadline, mode):
 
     sky, red = (175, 139, 155), (232, 88, 88)
     paper = (532, 82)
+    if mode.startswith("apps-"):
+        saved = mode not in ("apps-save", "apps-memory")
+        def states(im, changed):
+            return (im.getpixel((170, 162)) == (red if changed else sky)
+                    and im.getpixel(paper) == ((255, 255, 255) if changed else (82, 97, 116))
+                    and im.getpixel((669, 560)) == ((255, 209, 102) if changed else (37, 52, 74)))
+        initial = witness("initial", lambda im: states(im, saved))
+        # The second through sixth glyphs distinguish 'Amodule' from 'module'
+        # regardless of the restored caret at column zero.
+        text = (78, 432, 124, 448)
+        reference = work.parent / "saved-text.png"
+        if saved:
+            with Image.open(reference) as expected:
+                if (initial.crop(text).tobytes() == expected.tobytes()) != (mode == "apps-restore"):
+                    raise RuntimeError("wrong restored document")
+            if mode == "apps-restore":
+                drag(840, 425)
+                key("z")
+                witness("undo", lambda im: im.getpixel((669, 560)) == (37, 52, 74))
+                key("spc")
+                witness("redo-move", lambda im: states(im, True))
+            else:
+                drag(68, 436)
+                key("shift", "b")
+                go(840, 590)
+                witness("scratch", lambda im: im.crop(text).tobytes() != initial.crop(text).tobytes())
+            return
+        drag(120, 142, 80, 40)
+        key("e")
+        key("2")
+        drag(594, 58)
+        key("0")
+        drag(68, 436)
+        key("shift", "b" if mode == "apps-memory" else "a")
+        drag(669, 560)
+        go(840, 590)
+        result = witness("edited", lambda im: states(im, True))
+        logged(*(f"[APPS] saved {i}".encode() for i in range(4)))
+        if result.crop(text).tobytes() == initial.crop(text).tobytes():
+            raise RuntimeError("editor unchanged")
+        if mode == "apps-save":
+            result.crop(text).save(reference)
+        return
+
     first = witness("desktop", lambda im: im.getpixel((170, 162)) == sky and
                     im.getpixel(paper) == (82, 97, 116) and im.getpixel((764, 82)) == (255, 255, 255))
     drag(120, 142, 80, 40)
@@ -386,7 +498,7 @@ def probe(qmp, vm, proof, work, mode, capture, deadline):
             raise RuntimeError(f"missing serial proofs: {missing}")
         time.sleep(0.1)
 
-    if mode in ("apps", "wisp", "browser", "combined"):
+    if mode in ("apps", "wisp", "browser", "combined") or mode.startswith(("pair-", "apps-", "web-")):
         exercise_apps(qmp, vm, proof, work, deadline, mode)
         qmp.command("quit")
         if vm.wait(timeout=5) != 0:

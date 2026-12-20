@@ -933,11 +933,8 @@ let fatWorker (pi: int) (k: int) (v: KPtr) =
     errs
 
 // ---------------------------------------------------------------------------
-// JFS + VFS on an FSCTEST-JFS partition (existing jfsProc/vfsProc unchanged)
+// JFS + VFS. Test clients and the environment composer never share a stack.
 // ---------------------------------------------------------------------------
-let vfsCall (req: int) (resp: int) (m: int) =
-    let _ = ringTryWriteWake req m
-    sync (Recv resp) 0
 
 let vfsCopyIn (m: int) (off: int) (s: string) (n: int) =
     strCopyBytes s (kAdd (msgPayloadK m) (off * 1<bytes>)) (n * 1<bytes>) |> ignore
@@ -1005,32 +1002,45 @@ let storageVfsOut (out: int) (vReq: int) (vResp: int) =
         let _ = ringTryWriteWake out vResp
         ()
 
-let storageStartJfs (pi: int) (out: int) =
-    // jfsProc opens its own handle on partition pi (sent as pi + 1)
+// Return the bootstrap connection only after JFS mounted and VFS registered
+// its request reader. In particular, this path never writes a test file.
+let storageOpenJfs (pi: int) =
     let partR = ringCreate 4
-    let _ = ringTryWrite partR (pi + 1)
     let fsReq = ringCreate 16
     let fsResp = ringCreate 16
-    let jfsMem = pageAllocContiguousK 19
-    if kIsNull jfsMem then kernelPanic "storageStartJfs: no JFS memory"
-    kZero jfsMem (19 * 4096 * 1<bytes>)
-    kWr64 jfsMem (18 * 4096 * 1<bytes>) (int64 fsReq)
-    kWr64 jfsMem ((18 * 4096 + 8) * 1<bytes>) (int64 fsResp)
     let vReq = ringCreate 16
     let vResp = ringCreate 16
+    let jfsMem = pageAllocContiguousK 19
     let vfsMem = pageAllocContiguousK 6
-    if kIsNull vfsMem then kernelPanic "storageStartJfs: no VFS memory"
-    kZero vfsMem (6 * 4096 * 1<bytes>)
-    let p2 = Rt.spawnWith "jfs" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> (partR, jfsMem)
-                (fun (r, m) -> jfsProc "NVME" r m)
-    let p3 = Rt.spawnWith "vfs" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> (fsReq, fsResp, vReq, vResp, vfsMem)
-                (fun (fr, fp, vr, vp, m) -> vfsProc fr fp vr vp m)
-    putS "[STOR] JFS stack pids "
-    putd (int p2)
-    putc 32
-    putd (int p3)
-    nl ()
-    if int p2 = 0 || int p3 = 0 then
+    let mutable ready = false
+    if partR <> 0 && fsReq <> 0 && fsResp <> 0 && vReq <> 0 && vResp <> 0 &&
+       not (kIsNull jfsMem || kIsNull vfsMem) then
+        kZero jfsMem (19 * pageBytes)
+        kZero vfsMem (6 * pageBytes)
+        kWr64 jfsMem (18 * pageBytes) (int64 fsReq)
+        kWr64 jfsMem (18 * pageBytes + 8<bytes>) (int64 fsResp)
+        ringTryWrite partR (pi + 1) |> ignore
+        let vfs = Rt.spawnWith "vfs" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> (fsReq, fsResp, vReq, vResp, vfsMem)
+                    (fun (fr, fp, vr, vp, m) -> vfsRun true fr fp vr vp m)
+        if vfs <> 0<pid> then
+            let jfs = Rt.spawnWith "jfs" 0 (Rt.heapSize 0L<bytes>) 0L<bytes> (partR, jfsMem)
+                        (fun (r, m) -> jfsProc "NVME" r m)
+            if jfs = 0<pid> then ringTryWriteWake fsResp 0 |> ignore
+            ready <- sync (Recv vResp) 0 = 1
+    if partR <> 0 then ringFree partR
+    if ready then struct (vReq, vResp)
+    else
+        if fsReq <> 0 then ringFree fsReq
+        if fsResp <> 0 then ringFree fsResp
+        if vReq <> 0 then ringFree vReq
+        if vResp <> 0 then ringFree vResp
+        if not (kIsNull jfsMem) then pageFreeContiguousK jfsMem 19<pages>
+        if not (kIsNull vfsMem) then pageFreeContiguousK vfsMem 6<pages>
+        struct (0, 0)
+
+let storageStartJfs (pi: int) (out: int) =
+    let struct (vReq, vResp) = storageOpenJfs pi
+    if vReq = 0 then
         storageVfsOut out 0 0
         1
     else
@@ -1210,6 +1220,7 @@ let storageMain (out: int, nvmes: DmaBuf[], ahcis: DmaBuf[], isolation: bool, tr
         | Some backing -> storageDurability backing
         | None -> failwith "durability: missing native test partition"
         storageVfsOut out 0 0
+    elif rootEnvEnabled then storageVfsOut out 0 0
     else storageRunTests out
     putS "[STOR] lost-interrupts="
     let mutable lost = 0

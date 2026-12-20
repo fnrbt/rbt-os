@@ -155,7 +155,9 @@ let private stormLevel =
         let d = fwcfgByte () - 0x30
         if d > 0 && d <= 9 then d else 0
 let private dinahProbe = fwcfgFind "opt/fsc/dinah" <> 0
-let private widget = dinahProbe && fwcfgFind "opt/fsc/wisp" <> 0
+let private rootEnv = fwcfgFind "opt/fsc/root-env" <> 0
+let private rootPair = rootEnv && dinahProbe
+let private widget = rootPair || (dinahProbe && fwcfgFind "opt/fsc/wisp" <> 0)
 let private web = fwcfgFind "opt/fsc/browser" <> 0
 let private appDesktop = nativeApps || widget || web
 let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
@@ -895,6 +897,8 @@ let private displayAudio =
 pageInitPatWc ()
 let recPlan = recPrepare ()
 let private widgetLane = gpuWirePort true false false "Dinah" 0 0 widget
+let private nativeLane = gpuWirePort true false false "F# sandbox" 360 0 rootPair
+let private rootApps = if rootEnv && nativeApps then AppHost.wire () else struct ([||], [||])
 let private webLane = gpuWirePort true false false "Browser" (if widget then 360 else 0) 0 web
 let graphics =
     let struct (_, gpuAudio) = displayAudio
@@ -911,7 +915,11 @@ let graphics =
         elif widget then [| widgetServer |]
         elif web then [| webServer |]
         else [||]
-    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv appFile ports
+    let struct (_, nativeServer) = nativeLane
+    let struct (_, appServers) = rootApps
+    let ports = if rootPair then Array.append ports [| nativeServer |] else Array.append ports appServers
+    let directApps = if rootEnv then 0L else appFile
+    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports
 
 // Start the namespace with separate clients for each role. A failed or absent
 // namespace leaves the console its explicit FADT power fallback.
@@ -1037,10 +1045,10 @@ if faultProbeKey <> 0 then
 let umHostPid = usermodeStartIsolated userBoot
 umLatStart userBoot
 if componentProbe then umComponentStart userBoot.Gate
-if web then
+if web && not rootEnv then
     let struct (client, _) = webLane
     BrowserApp.start client
-if dinahProbe then
+if dinahProbe && not rootEnv then
     let struct (client, _) = widgetLane
     ForeignApp.boot userBoot.Gate true client
 if capsProbe then ForeignApp.boot userBoot.Gate false gpuNoPort
@@ -1113,6 +1121,21 @@ let private storageBoot =
         startPager (Some (labels, rx))
     if needHvScan then { Started = started; HvControl = ctl; HvReceive = rx }
     else { Started = started; HvControl = 0L<endpointctl>; HvReceive = 0L<recvendpoint> }
+if rootEnv then
+    if storageBoot.Started = 0 then kernelPanic "root storage unavailable"
+    if (if rootPair then 1 else 0) + (if web then 1 else 0) + (if nativeApps then 1 else 0) <> 1 then
+        kernelPanic "choose one root desktop"
+    let memory = fwcfgFind "opt/fsc/ephemeral" <> 0
+    if rootPair then
+        let struct (left, _) = widgetLane
+        let struct (right, _) = nativeLane
+        RootEnv.startPair userBoot.Gate left right
+    elif web then
+        let struct (client, _) = webLane
+        RootEnv.startBrowser client memory
+    else
+        let struct (clients, _) = rootApps
+        RootEnv.startApps clients (AppHost.readPages appFile) memory (fwcfgFind "opt/fsc/revoke-document" <> 0)
 let recTriggerRing = recBoot recPlan recVfsRing
 startFirmwareTest storageBoot.Started firmware.Test
 

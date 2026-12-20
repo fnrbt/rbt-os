@@ -14,6 +14,8 @@ let private statusHeight = 24
 
 type private State =
     { mutable Doc: Rope
+      mutable Document: Store option
+      mutable Status: string
       mutable Sel: Selection
       mutable Clipboard: Rope
       History: History.History<UndoEntry>
@@ -23,13 +25,39 @@ type private State =
       mutable Rows: int
       Glyphs: string[] }
 
+// Stream ASCII leaves straight into the outgoing grant. The history
+// ring continues to share branches even while autosave is enabled.
+let rec private write (dest: Writer) offset doc =
+    match doc with
+    | Rope.Leaf(text, _, _) -> dest.Text offset text
+    | Rope.Node(left, right, _, _, _) ->
+        write dest offset left
+        write dest (offset + Rope.length left) right
+
+let private save state =
+    match state.Document with
+    | None -> ()
+    | Some document ->
+        let ok = document.Save (Rope.length state.Doc) (fun dest -> write dest 0 state.Doc)
+        state.Status <- if ok then "Saved" else "Unsaved"
+    true
+
+let private attach state document =
+    state.Document <- Some document
+    let loaded =
+        document.Load (fun source ->
+            match source.Text () with
+            | Some text -> state.Doc <- Rope.ofString text; true
+            | None -> false)
+    state.Status <- if loaded then "Restored" else "New"
+
 // The history ring retains shared rope branches, never flattened copies of
 // the document. An edit after undo drops the abandoned redo branch.
 let private commit state edit =
     History.push state.History edit
     state.Doc <- edit.DocAfter
     state.Sel <- edit.SelAfter
-    true
+    save state
 
 let private restore state redo =
     let item = if redo then History.tryForward state.History else History.tryBack state.History
@@ -38,7 +66,7 @@ let private restore state redo =
     | Some edit ->
         state.Doc <- if redo then edit.DocAfter else edit.DocBefore
         state.Sel <- if redo then edit.SelAfter else edit.SelBefore
-        true
+        save state
 
 let private insert state content = commit state (replaceSelection state.Doc state.Sel content)
 
@@ -182,12 +210,13 @@ let private paint state (canvas: Canvas) =
     canvas.Text 72 (footer + 4) 0xD2D6E0 (string (focus.Line + 1))
     canvas.Text 120 (footer + 4) 0xD2D6E0 "Col"
     canvas.Text 152 (footer + 4) 0xD2D6E0 (string (focus.Col + 1))
-    if w >= 304 then canvas.Text (w - 84) (footer + 4) 0xC8CEDC "In memory"
+    if w >= 304 then canvas.Text (w - 84) (footer + 4) 0xC8CEDC state.Status
 
 let create () : App =
     let state =
         { Doc = Rope.ofString sample; Sel = collapsedCursor 0 0; Clipboard = Rope.empty
+          Document = None; Status = "In memory"
           History = History.create 200
           Dragging = false; FirstLine = 0; FirstCol = 0; Rows = 1
           Glyphs = Array.init 95 (fun i -> string (char (32 + i))) }
-    { Paint = paint state; Key = key state; Pointer = pointer state }
+    { Attach = attach state; Paint = paint state; Key = key state; Pointer = pointer state }

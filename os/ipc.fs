@@ -2719,6 +2719,14 @@ let bufFrozenCopyOut (FrozenBuf h) (off: int<bytes>) (dst: KPtr) (n: int<bytes>)
                 at <- at + count
         true
 
+// A single range check pins the view for the copy. No writable alias escapes.
+let bufFrozenBytes (FrozenBuf h) (length: int) =
+    let n = length * 1<bytes>
+    let e = bufFrozenRange h 0<bytes> n
+    if kIsNull e then None
+    elif bufIsSg e = 0 then Some (Rt.bytesCopyOut (bufMemOf e) n)
+    else Some (Array.init length (fun i -> byte (kRd8 (bufSgAt e i 1) 0<bytes>)))
+
 let bufFrozenRd8 (FrozenBuf h) (off: int<bytes>) =
     let e = bufFrozenRange h off 1<bytes>
     if kIsNull e then -1

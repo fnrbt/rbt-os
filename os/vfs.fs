@@ -27,7 +27,7 @@ let VFS_TYPE_DIR  = 2
 //   page 5: data buffer
 let mutable vfsCopied = 0   // bytes copied on the legacy VFS_READ path
 
-let vfsProc (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: int) (vfsMem: KPtr) =
+let vfsRun (notifyBoot: bool) (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: int) (vfsMem: KPtr) =
     putS "[VFS] enter\n"
 
     // --- Memory layout ---
@@ -440,8 +440,9 @@ let vfsProc (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: 
     // --- VFS dispatch loop ---
     // Client request: [op:4][mountId:4][...params...]
     // Response: [status:4][...data...]
-    putS "[VFS] dispatch loop\n"
-    let mutable vfsRunning = 1
+    if notifyBoot then ringTryWriteWake bootRespRing fsReady |> ignore
+    let mutable vfsRunning = fsReady
+    if vfsRunning = 1 then putS "[VFS] dispatch loop\n"
     while vfsRunning = 1 do
         let reqMsg = sync requests 0
         if reqMsg > 0 then
@@ -480,6 +481,37 @@ let vfsProc (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: 
                             ringFree rq
                             msgRelease resp
                 msgRelease reqMsg
+            elif op = FS_GET then
+                // The backend reuses the request as its reply. Preserve the
+                // distinction between a missing name and a failed read.
+                if mountId <> 0 then
+                    msgWriteI32 reqMsg 0 0
+                    fsSendReply vfsRespRing reqMsg
+                else
+                    let r = fsCall reqMsg
+                    if r <= 0 then vfsStatus vfsRespRing 0
+                    elif msgReadI32 r 0 <> 1 then fsSendReply vfsRespRing r
+                    else
+                        let h = msgReadI32 r 8
+                        let held = bufTakeFrom h (ringReaderSerial fsReqRing) = 1
+                        if not held || fsTrySendBufMsg vfsRespRing r h <> 1 then
+                            if held then bufRelease h
+                            msgWriteI32 r 0 0
+                            fsSendReply vfsRespRing r
+            elif op = FS_PUT then
+                // Whole-file replacement is only for the private root mount.
+                // Forward the name and grant in one request, serializing
+                // lookup/create with the replacement across connected clients.
+                let h = if size >= 16 then msgReadI32 reqMsg 12 else 0
+                let held = h <> 0 && bufTakeGrant h = 1
+                if held && mountId = 0 && fsTrySendBufMsg fsReqRing reqMsg h = 1 then
+                    let result = sync (Recv fsRespRing) 0
+                    if result > 0 then fsSendReply vfsRespRing result
+                    else vfsStatus vfsRespRing 0
+                else
+                    if held then bufRelease h
+                    msgRelease reqMsg
+                    vfsStatus vfsRespRing 0
             elif op = 3 then
                 // Take the write grant even for an invalid mount so a rejected
                 // request cannot leave a pending grant behind.
@@ -776,18 +808,21 @@ let vfsProc (fsReqRing: int) (fsRespRing: int) (vfsReqRing: int) (bootRespRing: 
                 vfsStatus vfsRespRing 0
                 msgRelease reqMsg
 
-let private vfsTestCall (rq: int) (rs: int) (msg: int) =
+// USB boot clients already issue requests while the backend is starting.
+let vfsProc fsReq fsResp vReq vResp mem = vfsRun false fsReq fsResp vReq vResp mem
+
+let vfsCall (rq: int) (rs: int) (msg: int) =
     if ringTryWriteWake rq msg = 1 then sync (Recv rs) 0
     else
         msgRelease msg
         0
 
-let private vfsTestConnect (rq: int) (rs: int) =
+let vfsConnect (rq: int) (rs: int) =
     let msg = msgAlloc 4
     if msg = 0 then struct (0, 0)
     else
         msgWriteI32 msg 0 14
-        let r = vfsTestCall rq rs msg
+        let r = vfsCall rq rs msg
         if r <= 0 then struct (0, 0)
         else
             let pair =
@@ -840,7 +875,7 @@ let private vfsTestHRead (rq: int) (rs: int) (ino: int) (n: int) =
         msgWriteI32 m 8 ino
         msgWriteI32 m 12 14
         msgWriteI32 m 16 (n ||| FS_HANDLE_MODE)
-        let r = vfsTestCall rq rs m
+        let r = vfsCall rq rs m
         if r <= 0 then struct (-1, false)
         else
             let ok = msgReadI32 r 0 = 1
@@ -861,7 +896,7 @@ let private vfsTestHRead (rq: int) (rs: int) (ino: int) (n: int) =
 // must consume the grant too, without modifying the file.
 let vfsTestHandles (bootReq: int) (bootResp: int) (ino: int) =
     bufCapStrict ()
-    let struct (rq, rs) = vfsTestConnect bootReq bootResp
+    let struct (rq, rs) = vfsConnect bootReq bootResp
     let connected = rq > 0 && rs > 0 && rq <> bootReq && rs <> bootResp
     let mutable w = -1
     let mutable r = -1

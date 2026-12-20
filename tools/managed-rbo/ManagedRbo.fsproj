@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="$(CompilerDir)/FSharp.Core.dll" />
+    <Reference Include="$(CompilerDir)/FSharp.Compiler.Service.dll" />
+    <Reference Include="$(CompilerDir)/Asm.dll" />
+    <Reference Include="$(CompilerDir)/Compiler*.dll" />
+    <Compile Include="Compile.fs" />
+    <Compile Include="Image.fs" />
+    <Compile Include="Test.fs" />
+  </ItemGroup>
+</Project>

@@ -13,7 +13,8 @@
 # With DISK=1, verify a new sector across each AP restart and the following guest reboot.
 # HV_PCI=1 (MODE=linux) checks virtio-PCI binding, interrupts, and bus mastering.
 # PCI_TEST=flat|bridge (MODE=linux) checks the PCI root and xHCI BAR routing.
-# PCI_RESET=1 (HV_PCI=1) resizes live net queues and resets/removes/rescans the disk.
+# PCI_RESET=N (HV_PCI=1) repeats live net queue resets and disk FLR/remove/rescan
+# under I/O, including the AP restart each round when CPU_HOTPLUG=1.
 # MSI_TEST=1 (MODE=linux) checks virtio-blk MSI-X masking and delivery.
 # PAUSE=1 (MODE=linux) checks guest quiescence and I/O after thaw.
 # RING_AUTH=1 checks scope, message transfer, and worker retirement.
@@ -54,8 +55,8 @@ case $PCI_TEST in
             fail 'PCI_TEST requires Linux, the default generated initrd, and no assignment' ;;
     *) fail 'PCI_TEST must be flat or bridge' ;;
 esac
-[[ $PCI_RESET == 0 || ( $PCI_RESET == 1 && $HV_PCI == 1 && -z ${INITRD:-}${HV_INIT_SCRIPT:-} ) ]] ||
-    fail 'PCI_RESET=1 requires HV_PCI=1 and the default generated initrd'
+[[ $PCI_RESET == 0 || ( $PCI_RESET =~ ^[1-9][0-9]?$ && $HV_PCI == 1 && -z ${INITRD:-}${HV_INIT_SCRIPT:-} ) ]] ||
+    fail 'PCI_RESET=1..99 requires HV_PCI=1 and the default generated initrd'
 [[ $MSI_TEST == 0 || $MSI_TEST == 1 ]] || fail 'MSI_TEST must be 0 or 1'
 if [[ -n ${HV_MSI_PROBE:-} ]]; then MSI_TEST=1; fi
 if [[ $MSI_TEST == 1 ]]; then
@@ -91,7 +92,7 @@ if [[ ! -x $QEMU && -z ${QEMU_BIN:-}${B_PIN_DIR:-} ]]; then QEMU=qemu-system-x86
 OVMF=${OVMF:-$OVMF_CODE}
 [[ -s $OVMF && -r $OVMF ]] || fail "no readable firmware $OVMF"
 mkdir -p "$W/esp/EFI/BOOT"
-cp "$EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
+install -m 0644 "$EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
 rm -f "$W/result.txt" "$W/serial.txt"
 DRIVES=()
 if [[ -n ${DISK_IOMMU:-}${DISK_REJECT:-} && ( $MODE != linux || ${DISK:-0} != 1 ) ]]; then
@@ -110,7 +111,8 @@ if [[ -n $PCI_TEST ]]; then
     export HV_PCI_PROBE=$W/pci-probe
     TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror "$ROOT/harness/hv/pci_probe.c" -o "$HV_PCI_PROBE"
 fi
-if [[ $PCI_RESET == 1 ]]; then
+if [[ $PCI_RESET != 0 ]]; then
+    CMDLINE+=" hvpcireset=$PCI_RESET"
     export HV_RESET_PROBE=$W/pci-reset
     TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror "$ROOT/harness/hv/pci_reset.c" -o "$HV_RESET_PROBE"
 fi
@@ -319,6 +321,7 @@ else
 python3 -I - "$W/serial.txt" "$MODE" "$GSMP" "$LASTBOOT" "$SOAK" "$IMG" "$HOST_SMP" "$GENERATED_INITRD" \
     "${CMDLINE:-}" "$GRAM" "$INSTANCES" "$QUEUE_RETIRE" "$bounds_img" "$DEBUG_CONTEXT" "$HV_PCI" \
     "$PCI_TEST" "$PCI_RESET" "$MSI_TEST" "$PAUSE" "$CPU_HOTPLUG" <<'PY' || rc=1
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -444,18 +447,40 @@ for index, entry in enumerate(start):
                                  hv + "pause-test thawed", g + "HV-BLK-RW-OK"])
             require(not re.search(r"^\[(G0|H0)\]", text[frozen[0].end():released[0].start()], re.M),
                     f"boot {boot}: guest output while frozen")
+        rounds = int(pci_reset)
+        ap_checks = []
         if hotplug == "1":
             for state in ("OFFLINE", "ONLINE"):
                 marker = g + f"HV-HOTPLUG-{state} cpu={cpus - 1} direct-read=ok"
                 if image:
                     marker += f" disk-boot={boot}"
-                require(len(matches(marker, text)) == 1, f"boot {boot}: expected one AP {state} I/O check")
-                markers.append(marker)
-        if pci_reset == "1":
+                require(len(matches(marker, text)) == max(1, rounds),
+                        f"boot {boot}: wrong number of AP {state} I/O checks")
+                ap_checks.append(marker)
+        if not rounds:
+            markers += ap_checks
+        else:
+            resets = matches(g + r"HV-PCI-RESET-OK round=(\d+) .*", text)
+            require([int(m[1]) for m in resets] == list(range(1, rounds + 1)),
+                    f"boot {boot}: expected exactly {rounds} sequential PCI resets")
+        for cycle in range(1, rounds + 1):
+            markers += ap_checks
             for stage in ("rx", "tx", "restore"):
                 markers.append(g + rf"HV-PCI-RING {stage} cpu={cpus - 1} rx=[1-9]\d* tx=[1-9]\d*")
-            markers += [g + rf"HV-PCI-FLR cpu={cpus - 1} status=0 queue=[1-9]\d*",
-                        g + rf"HV-PCI-RESET-OK cpu={cpus - 1} rescan=0000:00:02\.0 direct-read=ok ping=ok"]
+            markers += [g + rf"HV-PCI-LOAD round={cycle} passes=([2-9]|[1-9]\d+) bytes=131072",
+                        g + rf"HV-PCI-FLR cpu={cpus - 1} status=0 queue=[1-9]\d* rx=[1-9]\d*",
+                        g + rf"HV-PCI-RESET-OK round={cycle} cpu={cpus - 1} rescan=0000:00:02\.0 direct-read=ok ping=ok"]
+        if rounds and image:
+            marker = g + r"HV-PCI-DATA sha256=([a-f0-9]{64})"
+            markers.append(marker)
+            if final:
+                payload = matches(marker, text)
+                require(len(payload) == 1, "expected the final PCI reset payload digest")
+                with open(image, "rb") as f:
+                    f.seek((2048 + 128) * 512)
+                    require(hashlib.sha256(f.read(131072)).hexdigest() == payload[0][1],
+                            "PCI reset payload missing or corrupt in host image")
+                print("host: final 128 KiB PCI reset payload intact in image")
         if final and soak:
             begin = matches(g + f"HV-SOAK-BEGIN secs={soak}", text)
             done = matches(g + r"HV-SOAK-OK n=([1-9][0-9]*) elapsed_cs=([0-9]+)", text)

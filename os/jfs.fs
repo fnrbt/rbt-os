@@ -64,6 +64,14 @@ let mutable jfsCopied = 0   // bytes JFS copied on the read path (partial sector
 [<Literal>]
 let FS_HANDLE_MODE = 0x40000000
 
+// Private whole-file protocol. Both use the root mount, never a client inode.
+// GET [op, mount, nameLen, name...] -> FS_READ reply or [FS_ABSENT].
+// PUT [op, mount, nameLen, handle, name...] -> [committed].
+let FS_PUT = 15
+let FS_GET = 16
+let FS_ABSENT = 2
+let jfsPutLimit = 65536
+
 // A message carrying a buf owns its reference only once queued. On failure
 // both are still the caller's: 0 = no grant, -1 = could not queue.
 let fsTrySendBufMsg (ring: int) (msg: int) (h: int) =
@@ -130,6 +138,9 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
 
     // bdev handle on our partition (os/bdev.fs); opened before any I/O
     let mutable bdh = 0
+    let mutable rootDisk = false
+    let mutable needsRecovery = false
+    let mutable dirtyBlockMaps = 0
 
     // Sector I/O on plain memory (metadata pages): through the handle's
     // bounce buf. 1 = ok.
@@ -249,7 +260,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
     let loadBitmaps () =
         let mutable ok = secRead jfsInodeBmpStart inodeBmp
         let mutable si = 0
-        while si < jfsBlockBmpSecs do
+        while si < jfsBlockBmpSecs && ok = 1 do
             ok <- secRead (jfsBlockBmpStart + si) (kAdd blockBmp (si * 512<bytes>))
             si <- si + 1
         ok
@@ -303,10 +314,10 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
         sbFreeInodes <- sbFreeInodes + 1
 
     // Allocate a data block -> returns block index (0-based) or -1
-    let jfsBlockAlloc () =
+    let jfsBlockAllocFrom (first: int) =
         // Only blocks within the partition and backed by the bitmap are allocatable.
         let maxBits = fsDataSectors
-        let mutable i = 0
+        let mutable i = first
         let mutable found = -1
         while i < maxBits && found = -1 do
             if bmpTest blockBmp i = 0 then
@@ -314,11 +325,15 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
             i <- i + 1
         if found >= 0 then
             bmpSet blockBmp found
+            dirtyBlockMaps <- dirtyBlockMaps ||| (1 <<< (found / 4096))
             sbFreeBlocks <- sbFreeBlocks - 1
         found
 
+    let jfsBlockAlloc () = jfsBlockAllocFrom 0
+
     let jfsBlockFree (blk: int) =
         bmpClear blockBmp blk
+        dirtyBlockMaps <- dirtyBlockMaps ||| (1 <<< (blk / 4096))
         sbFreeBlocks <- sbFreeBlocks + 1
 
     // Inode sector and offset
@@ -356,6 +371,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
 
     let jfsTxnBegin () =
         txnCount <- 0
+        dirtyBlockMaps <- 0
 
     // Add a dirty metadata sector to the transaction
     // Copies 512 bytes from src into txn data area
@@ -370,6 +386,18 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                 kWr64 dst ((i) * 1<bytes>) (kRd64 src ((i) * 1<bytes>))
                 i <- i + 8
             txnCount <- txnCount + 1
+
+    // Stage without writing the inode's home sector first. A new file can
+    // share an inode sector with the directory being extended in this txn.
+    let stageInode (ino: int) (src: KPtr) =
+        let sec = inodeSec ino
+        let mutable i = 0
+        while i < txnCount && kRd32 txnBuf (i * 8<bytes>) <> sec do i <- i + 1
+        if i = txnCount && secRead sec scratch2 = 1 then jfsTxnAddBlock sec scratch2
+        if i = txnCount then false
+        else
+            kCopy (kAdd txnPages ((i * 512 + inodeOff ino) * 1<bytes>)) src (jfsInodeSize * 1<bytes>)
+            true
 
     // Commit transaction: write journal + checkpoint
     let jfsTxnCommit () =
@@ -469,7 +497,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
         if ok = 0 then 0
         else
         let magic = kRd32 scratch 0<bytes>
-        if magic <> jlogMagic then 1  // no journal, ok
+        if magic <> jlogMagic then (if rootDisk then 0 else 1)
         else
         let mutable h = kRd32 scratch ((4) * 1<bytes>)
         let mutable t = kRd32 scratch ((8) * 1<bytes>)
@@ -478,7 +506,9 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
         jfsHead <- h
         jfsTail <- t
         jfsSeq <- seq
-        if state = 0 then 1  // clean, nothing to replay
+        if h < 0 || h >= jfsJournalSecs || t < 0 || t >= jfsJournalSecs then 0
+        elif state = 0 then (if h = t then 1 else 0)
+        elif state <> 1 || h = t then 0
         else
         // Scan from tail to head
         let mutable pos = t
@@ -494,7 +524,8 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
             else
             let dseq = kRd32 scratch ((4) * 1<bytes>)
             let cnt = kRd32 scratch ((8) * 1<bytes>)
-            if cnt < 0 || cnt > 64 then ok2 <- 0
+            if cnt <= 0 || cnt > 64 ||
+               (rootDisk && (dseq <> seq || jfsMod (pos + cnt + 2) jfsJournalSecs <> h)) then ok2 <- 0
             // Read data blocks into txnPages
             let mutable di = 0
             let mutable rok = 1
@@ -533,7 +564,8 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
             di <- 0
             while di < cnt && ok2 = 1 do
                 let tgt = kRd32 scratch ((12 + di * 4) * 1<bytes>)
-                if secWrite tgt (kAdd txnPages (di * 512<bytes>)) = 0 then ok2 <- 0
+                if tgt < 0 || tgt >= fsTotalSectors || (tgt > 0 && tgt < jfsInodeBmpStart) ||
+                   secWrite tgt (kAdd txnPages (di * 512<bytes>)) = 0 then ok2 <- 0
                 di <- di + 1
             pos <- jfsMod (pos + 2 + cnt) jfsJournalSecs
         if ok2 = 0 || bdevFlush bdh <> 0 then 0
@@ -566,16 +598,20 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
         putS "[JFS] mount: magic="
         putd magic
         nl ()
-        if magic <> jfsMagic then
-            putS "[JFS] mount: bad magic\n"
+        if magic <> jfsMagic || (rootDisk &&
+            (kRd32 scratch 4<bytes> <> jfsVersion || kRd32 scratch 8<bytes> <> fsTotalSectors ||
+             kRd32 scratch 12<bytes> <> jfsInodeBmpStart || kRd32 scratch 16<bytes> <> jfsBlockBmpStart ||
+             kRd32 scratch 20<bytes> <> jfsBlockBmpSecs || kRd32 scratch 24<bytes> <> jfsInodeTblStart ||
+             kRd32 scratch 28<bytes> <> jfsInodeTblSecs || kRd32 scratch 32<bytes> <> jfsDataStart ||
+             kRd32 scratch 36<bytes> <> fsDataSectors || kRd32 scratch 40<bytes> <> jfsJournalStart ||
+             kRd32 scratch 44<bytes> <> jfsJournalSecs || kRd32 scratch 48<bytes> <> jfsMaxInodes ||
+             kRd32 scratch 60<bytes> <> 1 || kRd32 scratch 64<bytes> <> 512)) then
+            putS "[JFS] mount: invalid superblock\n"
             0
         else
         let diskDataSectors = kRd32 scratch ((36) * 1<bytes>)
         if diskDataSectors < fsDataSectors then
             fsDataSectors <- diskDataSectors
-        sbFreeInodes <- kRd32 scratch ((52) * 1<bytes>)
-        sbFreeBlocks <- kRd32 scratch ((56) * 1<bytes>)
-        sbMountCount <- kRd32 scratch ((68) * 1<bytes>) + 1
         // Replay journal
         putS "[JFS] mount: replaying journal\n"
         let jok = jfsJournalReplay ()
@@ -592,18 +628,21 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
         putS "[JFS] mount: bitmaps="
         putd bok
         nl ()
-        if bok = 0 then
-            putS "[JFS] mount: load bmp fail\n"
+        if bok = 0 || bmpTest inodeBmp 1 = 0 || bmpTest blockBmp 0 = 0 || secRead jfsSbSec scratch = 0 then
+            putS "[JFS] mount: load bmp/sb fail\n"
             0
         else
-        // Mark dirty
-        putS "[JFS] mount: marking dirty\n"
-        let _ = secRead jfsSbSec scratch
-        kWr32 scratch ((68) * 1<bytes>) sbMountCount
-        kWr32 scratch ((72) * 1<bytes>) 1  // state = dirty
-        let _ = secWrite jfsSbSec scratch
-        putS "[JFS] mount: done\n"
+        sbFreeInodes <- kRd32 scratch 52<bytes>
+        sbFreeBlocks <- kRd32 scratch 56<bytes>
+        sbMountCount <- kRd32 scratch 68<bytes> + 1
         1
+
+    let markMounted () =
+        if rootDisk && secRead jfsSbSec scratch = 0 then false
+        else
+            kWr32 scratch 68<bytes> sbMountCount
+            kWr32 scratch 72<bytes> 1  // state = dirty
+            secWrite jfsSbSec scratch = 1 && (not rootDisk || bdevFlush bdh = 0)
 
     // ---------------------------------------------------------------
     // Phase 4: Directories
@@ -682,15 +721,9 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                 if indBlk < 0 then 0
                 else
                     kWr32 inoBuf ((80) * 1<bytes>) indBlk
-                    // Zero the indirect block on disk
-                    kZero scratch2 (512 * 1<bytes>)
-                    let _ = secWrite (jfsDataStart + indBlk) scratch2
-                    let ioff = logBlk - 12
-                    let ok = secRead (jfsDataStart + indBlk) scratch2
-                    if ok = 0 then 0
-                    else
-                        kWr32 scratch2 ((ioff * 4) * 1<bytes>) blkIdx
-                        secWrite (jfsDataStart + indBlk) scratch2
+                    kZero scratch2 512<bytes>
+                    kWr32 scratch2 ((logBlk - 12) * 4<bytes>) blkIdx
+                    secWrite (jfsDataStart + indBlk) scratch2
             else
                 let ioff = logBlk - 12
                 let ok = secRead (jfsDataStart + indBlk) scratch2
@@ -762,110 +795,67 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                             kWr32 scratch2 ((l2 * 4) * 1<bytes>) blkIdx
                             secWrite (jfsDataStart + indBlk) scratch2
 
-    // Directory lookup: find name in directory inode -> returns inode or -1
+    // A failed read must never be mistaken for an absent file. Keep the
+    // first free slot for insertion while scanning for an existing name.
+    let findEntry (dirIno: int) (nameAddr: KPtr) (nameLen: int) =
+        let mutable failed = jfsInodeRead dirIno inoBuf <> 1 || kRd16 inoBuf 0<bytes> <> jfsTypeDir
+        let nBlocks = kRd32 inoBuf 12<bytes>
+        if nBlocks < 0 || nBlocks > 12 + 128 + 128 * 128 ||
+           (rootDisk && (nBlocks < 1 || nBlocks > 12 + 128)) then failed <- true
+        let mutable found = 0
+        let mutable slot = -1
+        let mutable off = 0
+        let mutable bi = 0
+        while not failed && bi < nBlocks && found = 0 do
+            let sec = jfsGetBlock dirIno bi
+            if sec < jfsDataStart || sec >= fsTotalSectors || bmpTest blockBmp (sec - jfsDataStart) = 0 ||
+               secRead sec scratch <> 1 then failed <- true
+            else
+                let mutable i = 0
+                while i < jfsDirEntsPerSec && found = 0 && not failed do
+                    let ent = kAdd scratch (i * jfsDirEntSize * 1<bytes>)
+                    let ino = kRd32 ent 0<bytes>
+                    let len = kRd16 ent 6<bytes>
+                    if ino = 0 then
+                        if slot < 0 then
+                            slot <- sec
+                            off <- i * jfsDirEntSize
+                    elif ino < 1 || ino >= jfsMaxInodes || len < 1 || len > 56 || bmpTest inodeBmp ino = 0 then
+                        failed <- true
+                    elif nameEq nameAddr nameLen ent = 1 then found <- ino
+                    i <- i + 1
+            bi <- bi + 1
+        struct ((if failed then -1 else found), slot, off)
+
     let jfsDirLookup (dirIno: int) (nameAddr: KPtr) (nameLen: int) =
-        let ok = jfsInodeRead dirIno inoBuf
-        if ok = 0 then -1
-        else
-        let nBlocks = kRd32 inoBuf ((12) * 1<bytes>)  // blocks field
-        let mutable bi = 0
-        let mutable found = -1
-        while bi < nBlocks && found = -1 do
-            let sec = jfsGetBlock dirIno bi
-            if sec >= 0 then
-                let rok = secRead sec scratch
-                if rok = 1 then
-                    let mutable ei = 0
-                    while ei < jfsDirEntsPerSec && found = -1 do
-                        let ent = kAdd scratch ((ei * jfsDirEntSize) * 1<bytes>)
-                        let eIno = kRd32 ent 0<bytes>
-                        if eIno > 0 then
-                            if nameEq nameAddr nameLen ent = 1 then
-                                found <- eIno
-                        ei <- ei + 1
-            bi <- bi + 1
-        found
+        let struct (found, _, _) = findEntry dirIno nameAddr nameLen
+        if found > 0 then found else -1
 
-    // Add a directory entry to dirIno
-    let jfsDirAdd (dirIno: int) (nameAddr: KPtr) (nameLen: int) (ino: int) (typ: int) =
-        let ok = jfsInodeRead dirIno inoBuf
-        if ok = 0 then 0
+    // Called after findEntry with the directory still in inoBuf. Only the
+    // transaction publishes its new entry and (if extended) block count.
+    let stageEntry dirIno slot off nameAddr nameLen ino typ =
+        let mutable sec = slot
+        let mutable ok = true
+        if slot >= 0 then ok <- secRead slot scratch = 1
         else
-        let mutable nBlocks = kRd32 inoBuf ((12) * 1<bytes>)
-        // Scan existing blocks for a free slot
-        let mutable bi = 0
-        let mutable slotSec = -1
-        let mutable slotOff = -1
-        while bi < nBlocks && slotSec = -1 do
-            let sec = jfsGetBlock dirIno bi
-            if sec >= 0 then
-                let rok = secRead sec scratch
-                if rok = 1 then
-                    let mutable ei = 0
-                    while ei < jfsDirEntsPerSec && slotSec = -1 do
-                        let ent = kAdd scratch ((ei * jfsDirEntSize) * 1<bytes>)
-                        let eIno = kRd32 ent 0<bytes>
-                        if eIno = 0 then
-                            slotSec <- sec
-                            slotOff <- ei * jfsDirEntSize
-                        ei <- ei + 1
-            bi <- bi + 1
-
-        // If no free slot, allocate a new block
-        if slotSec = -1 then
-            let nb = jfsBlockAlloc ()
-            if nb < 0 then 0
-            else
-                let _ = jfsSetBlock nBlocks nb
-                nBlocks <- nBlocks + 1
-                kWr32 inoBuf ((12) * 1<bytes>) nBlocks
-                let _ = jfsInodeWriteDirect dirIno inoBuf
-                // Zero the new block
-                kZero scratch (512 * 1<bytes>)
-                slotSec <- jfsDataStart + nb
-                slotOff <- 0
-                let _ = secWrite slotSec scratch
-                // Now write entry
-                let ent = kAdd scratch ((slotOff) * 1<bytes>)
-                kWr32 ent 0<bytes> ino
-                kWr16 ent ((4) * 1<bytes>) typ
-                kWr16 ent ((6) * 1<bytes>) nameLen
-                let mutable ni = 0
-                while ni < nameLen && ni < 56 do
-                    kWr8 ent ((8 + ni) * 1<bytes>) (kRd8 nameAddr ((ni) * 1<bytes>))
-                    ni <- ni + 1
-                // Zero rest of name
-                while ni < 56 do
-                    kWr8 ent ((8 + ni) * 1<bytes>) 0
-                    ni <- ni + 1
-                // Journal: dir block + inode
-                jfsTxnBegin ()
-                jfsTxnAddBlock slotSec scratch
-                // Re-read and add dir inode to txn
-                let _ = secRead (inodeSec dirIno) scratch2
-                jfsTxnAddBlock (inodeSec dirIno) scratch2
-                let _ = flushInodeBmp ()
-                let _ = flushBlockBmp ()
-                jfsTxnCommit ()
-        else
-            // Read the sector with the free slot
-            let rok = secRead slotSec scratch
-            if rok = 0 then 0
-            else
-                let ent = kAdd scratch ((slotOff) * 1<bytes>)
-                kWr32 ent 0<bytes> ino
-                kWr16 ent ((4) * 1<bytes>) typ
-                kWr16 ent ((6) * 1<bytes>) nameLen
-                let mutable ni = 0
-                while ni < nameLen && ni < 56 do
-                    kWr8 ent ((8 + ni) * 1<bytes>) (kRd8 nameAddr ((ni) * 1<bytes>))
-                    ni <- ni + 1
-                while ni < 56 do
-                    kWr8 ent ((8 + ni) * 1<bytes>) 0
-                    ni <- ni + 1
-                jfsTxnBegin ()
-                jfsTxnAddBlock slotSec scratch
-                jfsTxnCommit ()
+            let count = kRd32 inoBuf 12<bytes>
+            let block = jfsBlockAlloc ()
+            ok <- block > 0 && (not rootDisk || count < 12 + 128) &&
+                  count < 12 + 128 + 128 * 128 && jfsSetBlock count block = 1
+            if ok then
+                kWr32 inoBuf 12<bytes> (count + 1)
+                ok <- stageInode dirIno inoBuf
+                sec <- jfsDataStart + block
+                kZero scratch 512<bytes>
+        if ok then
+            let ent = kAdd scratch (off * 1<bytes>)
+            kZero ent (jfsDirEntSize * 1<bytes>)
+            kWr32 ent 0<bytes> ino
+            kWr16 ent 4<bytes> typ
+            kWr16 ent 6<bytes> nameLen
+            kCopy (kAdd ent 8<bytes>) nameAddr (nameLen * 1<bytes>)
+            jfsTxnAddBlock sec scratch
+        ok
 
     // Remove a directory entry by name
     let jfsDirRemove (dirIno: int) (nameAddr: KPtr) (nameLen: int) =
@@ -952,8 +942,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
     // Read file data: returns bytes read
     let jfsRead (ino: int) (offset: int) (bufH: int) (len: int) =
         let buf = bufAddrPtr bufH
-        let ok = jfsInodeRead ino inoBuf
-        if ok = 0 then -1
+        if jfsInodeRead ino inoBuf = 0 then -1
         else
         let fileSize = kRd32 inoBuf ((8) * 1<bytes>)
         let mutable bytesLeft = len
@@ -992,7 +981,7 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                         pos <- pos + copyLen
                         outOff <- outOff + copyLen
                         bytesLeft <- bytesLeft - copyLen
-        outOff
+        if readOk = 1 then outOff else -1
 
     // Write file data (ordered mode: data first, then journal metadata)
     // Returns bytes written
@@ -1063,25 +1052,134 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
     // Phase 6: High-level ops
     // ---------------------------------------------------------------
 
-    // Create a file or directory in dirIno, returns new inode or -1
-    let jfsCreate (dirIno: int) (nameAddr: KPtr) (nameLen: int) (typ: int) =
+    // Start a new inode without publishing an empty file. The caller stages
+    // the final inode and allocation maps before the directory becomes live.
+    let startFile dirIno slot off nameAddr nameLen typ =
         let ino = jfsInodeAlloc ()
-        if ino < 0 then -1
+        if ino < 0 || not (stageEntry dirIno slot off nameAddr nameLen ino typ) then -1
         else
-        // Initialize the new inode
-        kZero inoBuf (jfsInodeSize * 1<bytes>)
-        kWr16 inoBuf 0<bytes> typ
-        kWr32 inoBuf ((4) * 1<bytes>) 1   // linkCount = 1
-        kWr32 inoBuf ((8) * 1<bytes>) 0   // size = 0
-        kWr32 inoBuf ((12) * 1<bytes>) 0  // blocks = 0
-        kWr64 inoBuf ((16) * 1<bytes>) (int64 (cycles ()))  // ctime
-        kWr64 inoBuf ((24) * 1<bytes>) (int64 (cycles ()))  // mtime
-        let _ = jfsInodeWriteDirect ino inoBuf
-        // Add directory entry
-        let _ = jfsDirAdd dirIno nameAddr nameLen ino typ
-        // Flush inode bitmap
-        let _ = flushInodeBmp ()
-        ino
+            kZero inoBuf (jfsInodeSize * 1<bytes>)
+            kWr16 inoBuf 0<bytes> typ
+            kWr32 inoBuf 4<bytes> 1
+            let now = int64 (cycles ())
+            kWr64 inoBuf 16<bytes> now
+            kWr64 inoBuf 24<bytes> now
+            ino
+
+    let commitFile ino created freeInodes freeBlocks =
+        let staged = ino > 0 && stageInode ino inoBuf && (not rootDisk || secRead jfsSbSec scratch = 1)
+        if not staged then
+            // No transaction was published. Discard tentative allocations.
+            sbFreeInodes <- freeInodes
+            sbFreeBlocks <- freeBlocks
+            if loadBitmaps () = 0 then needsRecovery <- true
+            false
+        else
+            if rootDisk then
+                kWr32 scratch 52<bytes> sbFreeInodes
+                kWr32 scratch 56<bytes> sbFreeBlocks
+                jfsTxnAddBlock jfsSbSec scratch
+            if created then jfsTxnAddBlock jfsInodeBmpStart inodeBmp
+            for i = 0 to jfsBlockBmpSecs - 1 do
+                if dirtyBlockMaps &&& (1 <<< i) <> 0 then
+                    jfsTxnAddBlock (jfsBlockBmpStart + i) (kAdd blockBmp (i * 512<bytes>))
+            // If a commit or the final clean-log flush failed, only replay
+            // can tell which version is authoritative. Do not reuse the log.
+            if jfsTxnCommit () <> 1 || (rootDisk && bdevFlush bdh <> 0) then
+                needsRecovery <- true
+                false
+            else true
+
+    let jfsCreate (dirIno: int) (nameAddr: KPtr) (nameLen: int) (typ: int) =
+        let struct (found, slot, off) = findEntry dirIno nameAddr nameLen
+        if needsRecovery || found < 0 || nameLen < 1 || nameLen > 56 then -1
+        elif found > 0 then
+            if typ = jfsTypeFile && jfsInodeRead found inoBuf = 1 && kRd16 inoBuf 0<bytes> = typ then found
+            else -1
+        else
+            let fi = sbFreeInodes
+            let fb = sbFreeBlocks
+            jfsTxnBegin ()
+            let ino = startFile dirIno slot off nameAddr nameLen typ
+            if commitFile ino true fi fb then ino else -1
+
+    // Root files fit in the direct and single-indirect pointers. Page 16 is
+    // otherwise used only by path parsing. Keep the old mapping live while
+    // writing new blocks, so a reset before publication retains the old file.
+    let oldMap = pathBuf
+    let newMap = kAdd pathBuf 1024<bytes>
+    let blockAt map i = kRd32 map (i * 4<bytes>)
+    let validBlock block = block > 0 && block < fsDataSectors && bmpTest blockBmp block = 1
+
+    let loadFile ino =
+        if ino < 2 || jfsInodeRead ino inoBuf <> 1 || kRd16 inoBuf 0<bytes> <> jfsTypeFile then -1
+        else
+            let len = kRd32 inoBuf 8<bytes>
+            let n = kRd32 inoBuf 12<bytes>
+            let ind = kRd32 inoBuf 80<bytes>
+            if len < 0 || len > jfsPutLimit || n <> (len + 511) / 512 || kRd32 inoBuf 84<bytes> <> 0 then -1
+            elif n > 12 && (not (validBlock ind) || secRead (jfsDataStart + ind) (kAdd oldMap 48<bytes>) <> 1) then -1
+            elif n <= 12 && ind <> 0 then -1
+            else
+                kCopy oldMap (kAdd inoBuf 32<bytes>) 48<bytes>
+                let mutable i = 0
+                while i < n && validBlock (blockAt oldMap i) do i <- i + 1
+                if i = n then len else -1
+
+    // Data buffers are page-rounded. Write zero padding in the last sector
+    // and DMA each contiguous run directly rather than copying via scratch.
+    let transferFile writing map h len =
+        let count = (len + 511) / 512
+        if writing && count * 512 > len then
+            kZero (kAdd (bufAddrPtr h) (len * 1<bytes>)) ((count * 512 - len) * 1<bytes>)
+        let mutable first = 0
+        let mutable status = 0
+        while first < count && status = 0 do
+            let block = blockAt map first
+            let mutable n = 1
+            while first + n < count && blockAt map (first + n) = block + n do n <- n + 1
+            status <-
+                if writing then bdevWrite512N bdh (jfsDataStart + block) n h (first * 512)
+                else bdevRead512N bdh (jfsDataStart + block) n h (first * 512)
+            first <- first + n
+        status = 0
+
+    let replaceData h len =
+        let count = (len + 511) / 512
+        let oldCount = kRd32 inoBuf 12<bytes>
+        let oldInd = kRd32 inoBuf 80<bytes>
+        kZero newMap (if count > 12 then 560<bytes> else 48<bytes>)
+        let mutable next = 1
+        let mutable i = 0
+        while i < count && next > 0 do
+            let block = jfsBlockAllocFrom next
+            kWr32 newMap (i * 4<bytes>) block
+            next <- block + 1
+            i <- i + 1
+        let ind = if next > 0 && count > 12 then jfsBlockAllocFrom next else 0
+        if next <= 0 || ind < 0 || not (transferFile true newMap h len) then false
+        else
+            if ind > 0 then jfsTxnAddBlock (jfsDataStart + ind) (kAdd newMap 48<bytes>)
+            for j = 0 to oldCount - 1 do jfsBlockFree (blockAt oldMap j)
+            if oldInd > 0 then jfsBlockFree oldInd
+            kWr32 inoBuf 8<bytes> len
+            kWr32 inoBuf 12<bytes> count
+            kWr64 inoBuf 24<bytes> (int64 (cycles ()))
+            kCopy (kAdd inoBuf 32<bytes>) newMap 48<bytes>
+            kWr32 inoBuf 80<bytes> ind
+            true
+
+    let putFile name nameLen h =
+        let len = bufLen h
+        let struct (found, slot, off) = findEntry 1 name nameLen
+        if found < 0 || len > jfsPutLimit || (found > 0 && loadFile found < 0) then false
+        else
+            let fi = sbFreeInodes
+            let fb = sbFreeBlocks
+            jfsTxnBegin ()
+            let ino = if found > 0 then found else startFile 1 slot off name nameLen jfsTypeFile
+            let staged = ino > 0 && replaceData h len
+            commitFile (if staged then ino else -1) (found = 0) fi fb
 
     // Free all data blocks owned by an inode (inoBuf must be loaded)
     let jfsFreeBlocks (ino: int) =
@@ -1448,11 +1546,67 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
             ci <- ci + 1
         count
 
+    // A provisioned root has only flat regular files. Validate the complete
+    // allocation graph before allowing writes: an unallocated or aliased
+    // block must not be mistaken for free space by copy-on-write.
+    let rootValid () =
+        let seenInodes = txnPages
+        let seenBlocks = kAdd txnPages 512<bytes>
+        kZero seenInodes ((1 + jfsBlockBmpSecs) * 512<bytes>)
+        bmpSet seenInodes 0
+        bmpSet seenInodes 1
+        let mutable blocks = 0
+        let mutable files = 0
+        let mutable valid = true
+        let visit b =
+            if b < 0 || b >= fsDataSectors || bmpTest blockBmp b = 0 || bmpTest seenBlocks b = 1 then valid <- false
+            else
+                bmpSet seenBlocks b
+                blocks <- blocks + 1
+        let dir = kAdd pathBuf 2048<bytes>
+        if jfsInodeRead 1 inoBuf <> 1 || kRd16 inoBuf 0<bytes> <> jfsTypeDir then false
+        else
+            let count = kRd32 inoBuf 12<bytes>
+            if count < 1 || count > 12 + 128 || kRd32 inoBuf 32<bytes> <> 0 then valid <- false
+            if count > 12 then visit (kRd32 inoBuf 80<bytes>)
+            let mutable i = 0
+            while valid && i < count do
+                let sec = jfsGetBlock 1 i
+                visit (sec - jfsDataStart)
+                if valid then kWr32 dir (i * 4<bytes>) sec
+                i <- i + 1
+            i <- 0
+            while valid && i < count do
+                if secRead (blockAt dir i) scratch <> 1 then valid <- false
+                let mutable j = 0
+                while valid && j < jfsDirEntsPerSec do
+                    let e = kAdd scratch (j * jfsDirEntSize * 1<bytes>)
+                    let ino = kRd32 e 0<bytes>
+                    let size = kRd16 e 6<bytes>
+                    if i = 0 && j < 2 then
+                        valid <- ino = 1 && kRd16 e 4<bytes> = jfsTypeDir && size = j + 1 &&
+                                 kRd8 e 8<bytes> = 46 && (j = 0 || kRd8 e 9<bytes> = 46)
+                    elif ino <> 0 then
+                        valid <- ino >= 2 && ino < jfsMaxInodes && kRd16 e 4<bytes> = jfsTypeFile &&
+                                 size > 0 && size <= 56 && bmpTest inodeBmp ino = 1 && bmpTest seenInodes ino = 0
+                        if valid then
+                            bmpSet seenInodes ino
+                            files <- files + 1
+                            valid <- loadFile ino >= 0
+                            if valid then
+                                let n = kRd32 inoBuf 12<bytes>
+                                if n > 12 then visit (kRd32 inoBuf 80<bytes>)
+                                for k = 0 to n - 1 do visit (blockAt oldMap k)
+                    j <- j + 1
+                i <- i + 1
+            valid && files + 2 + sbFreeInodes = jfsMaxInodes && blocks + sbFreeBlocks = fsDataSectors
+
     // Wait for the block driver: it sends our partition (index + 1)
     let pv = sync (Recv partRing) 0
     if pv > 0 then
         let pi = pv - 1
-        bdh <- bdevOpen pi
+        rootDisk <- partKind pi = PART_ROOT_JFS
+        if not rootDisk || (rootEnvEnabled && partWritable pi = 1) then bdh <- bdevOpen pi
         let spb = bdevBlockSize (partDev pi) / 512
         let blocks = partLen64 pi
         let maxSectors = jfsDataStart + jfsBlockBmpSecs * 512 * 8
@@ -1468,37 +1622,44 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
     putx bdh
     nl ()
 
-    // Never format a disk that holds something else: on a real PC the USB
-    // stick we booted from (GPT/MBR + ESP) or any user drive would be wiped.
-    // Only a disk that is already JFS or whose sector 0 is blank is ours.
-    if fsDataSectors = 0 then
-        putS "[JFS] partition too small\n"
-    elif jfsDiskIsOurs secRead scratch = 0 then
-        putS "[JFS] "
-        putS tag
-        putS " disk has a partition table or foreign filesystem: left untouched\n"
-    else
-
-    // Only format a blank disk. A failed mount must never destroy existing data.
-    let mkOk =
-        if kRd32 scratch 0<bytes> = jfsMagic then 1
-        else jfsMkfs ()
-    if mkOk = 0 then
-        putS "[JFS] "
-        putS tag
-        putS " mkfs FAIL\n"
-    else
-
-    putS "[JFS] calling mount\n"
-    let mntOk = jfsMount ()
-    if mntOk = 0 then
+    // Only legacy scratch media may be formatted when blank. Environment
+    // media must have been explicitly provisioned; never try mkfs on failure.
+    let mountable =
+        if fsDataSectors = 0 || jfsDiskIsOurs secRead scratch = 0 then false
+        elif kRd32 scratch 0<bytes> = jfsMagic then true
+        else not rootDisk && jfsMkfs () = 1
+    if not mountable || jfsMount () = 0 || (rootDisk && not (rootValid ())) || not (markMounted ()) then
         putS "[JFS] "
         putS tag
         putS " mount FAIL\n"
+        bdevClose bdh
+        ringTryWriteWake fsRespRing 0 |> ignore
     else
     putS "[JFS] mount OK\n"
 
-    let readBuf = pageAllocK ()   // LIST/XATTR staging (page 17 is the jfsRead temp)
+    let readBuf = kAdd jfsMem (18 * pageBytes) // ring handles have been consumed
+
+    let replyStatus m status =
+        msgWriteI32 m 0 status
+        fsSendReply fsRespRing m
+
+    let getFile m name n =
+        let struct (ino, _, _) = findEntry 1 name n
+        if ino = 0 then replyStatus m FS_ABSENT
+        else
+            let len = loadFile ino
+            let h = if len < 0 then 0 else bufAlloc (max 1 len)
+            if h = 0 || not (transferFile false oldMap h len) then
+                if h <> 0 then bufRelease h
+                replyStatus m 0
+            else
+                bufSetLen h len
+                msgWriteI32 m 0 1
+                msgWriteI32 m 4 len
+                msgWriteI32 m 8 h
+                if fsTrySendBufMsg fsRespRing m h <> 1 then
+                    bufRelease h
+                    replyStatus m 0
 
     // FS_READ: whole sectors DMA into a fresh buf. Grant it to the requester.
     let jfsReadBuf (ino: int) (offset: int) (len: int) =
@@ -1549,7 +1710,21 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
         let reqMsg = sync (Recv fsReqRing) 0
         if reqMsg > 0 then
             let op = msgReadI32 reqMsg 0
-            if op = 1 then
+            if op = FS_PUT || op = FS_GET then
+                let size = msgSize reqMsg
+                let n = if size >= 12 then msgReadI32 reqMsg 8 else 0
+                let header = if op = FS_PUT then 16 else 12
+                let valid = rootDisk && not needsRecovery && n > 0 && n <= 56 && size = header + n
+                if op = FS_PUT then
+                    let h = if size >= 16 then msgReadI32 reqMsg 12 else 0
+                    let held = h <> 0 && bufTakeGrant h = 1
+                    let ok = valid && held && bufIsContig h = 1 && putFile (msgAtK reqMsg header n) n h
+                    if held then bufRelease h
+                    replyStatus reqMsg (if ok then 1 else 0)
+                elif valid then getFile reqMsg (msgAtK reqMsg header n) n
+                else replyStatus reqMsg 0
+            elif rootDisk then replyStatus reqMsg 0
+            elif op = 1 then
                 // FS_LOOKUP: [op][dirIno][nameLen][name...]
                 let dirIno = msgReadI32 reqMsg 4
                 let nameLen = msgReadI32 reqMsg 8

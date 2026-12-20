@@ -369,6 +369,12 @@ type Worker = private { Id: ProcIdentity; Client: Channel }
 
 let remote worker = root worker.Client
 
+// Moving the client endpoints does not transfer their creator's teardown
+// authority. The composer must stay alive while the delegate uses the route.
+let awaitRetirement worker =
+    while not (rtProcRetired worker.Id) do
+        syncUntil Never (deadlineInMs 10L<ms>) |> ignore
+
 // Bootstrap wiring only: the compositor may pass this idle connection
 // down one more level. The creator retains teardown authority.
 let wireClient worker owner transferable =

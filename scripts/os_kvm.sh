@@ -83,7 +83,7 @@ fi
 QEMU="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
 source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 OVMF="$OVMF_CODE"
-mkdir -p "$WORKDIR/esp/EFI/BOOT"; cp "$EFI" "$WORKDIR/esp/EFI/BOOT/BOOTX64.EFI"
+mkdir -p "$WORKDIR/esp/EFI/BOOT"; install -m 0644 "$EFI" "$WORKDIR/esp/EFI/BOOT/BOOTX64.EFI"
 LOG="$WORKDIR/serial.log"; : >"$LOG"
 echo "os-kvm: host $(hostname) smp=$SMP mem=$MEMORY timeout=${TIMEOUT}s qemu=$("$QEMU" --version | head -1)"
 extra=()

@@ -51,7 +51,26 @@ grep -Fxq "${display%%,*}" <<< "$backends" || fail "$QEMU lacks display backend 
 
 extra=()
 probe="name=opt/fsc/render-probe,string=$mode"
-if [[ -n ${BROWSER_SOCKET:-}${WISP_UNIT:-} ]]; then
+if [[ -n ${ROOT_DISK:-} ]]; then
+    [[ $mode = software && -z ${RENDER_BOX:-}${WISP_UNIT:-} && -f $ROOT_DISK ]] || fail "root desktop requires GL=0 and a provisioned disk"
+    mode=${ROOT_CASE:?choose a root desktop probe}
+    probe="name=opt/fsc/root-env,string=1"
+    extra=(-drive "if=none,id=rootvol,file=${ROOT_DISK//,/,,},format=raw" -device nvme,drive=rootvol,serial=FSCROOT)
+    case "$mode" in
+        pair-save|pair-restore)
+            extra+=(-fw_cfg name=opt/fsc/dinah,string=1) ;;
+        apps-save|apps-restore|apps-memory|apps-revoke|apps-denied)
+            document=${PDF_PACK:-$ROOT/../rbt-wisp/pdfviewer/PdfPages.rbp}
+            [[ -s $document ]] || fail "missing PDF_PACK: $document"
+            extra+=(-fw_cfg "name=opt/fsc/apps,file=${document//,/,,}")
+            if [[ $mode = apps-revoke ]]; then extra+=(-fw_cfg name=opt/fsc/revoke-document,string=1); fi ;;
+        web-save|web-restore|web-memory)
+            : "${BROWSER_SOCKET:?start the browser producer}"
+            extra+=(-fw_cfg name=opt/fsc/browser,string=1 -serial "unix:${BROWSER_SOCKET//,/,,}") ;;
+        *) fail "unknown root desktop probe: $mode" ;;
+    esac
+    if [[ $mode = *-memory ]]; then extra+=(-fw_cfg name=opt/fsc/ephemeral,string=1); fi
+elif [[ -n ${BROWSER_SOCKET:-}${WISP_UNIT:-} ]]; then
     [[ $mode = software && -z ${RENDER_BOX:-} && ${NATIVE_APPS:-0} != 1 ]] || fail "Browser and Wisp require GL=0 without RENDER_BOX or NATIVE_APPS"
     if [[ -n ${WISP_UNIT:-} ]]; then
         mode=wisp
@@ -86,7 +105,7 @@ mkdir -p "$base"
 base="$(cd "$base" && pwd)"
 work="$(mktemp -d "$base/$mode.XXXXXX")"
 mkdir -p "$work/esp/EFI/BOOT"
-cp "$EFI" "$work/esp/EFI/BOOT/BOOTX64.EFI"
+install -m 0644 "$EFI" "$work/esp/EFI/BOOT/BOOTX64.EFI"
 sock="$(sock_dir "$work")/qmp.sock"
 
 # Acquire local VM/KVM slots before starting the guest's deadline.

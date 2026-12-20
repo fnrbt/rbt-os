@@ -794,7 +794,7 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         gpuClosePort outer
         gpuClosePort render
         kernelPanic "GPU endpoint wiring"
-    AppHost.start appClients appFile
+    if appFile <> 0L then AppHost.start appClients (AppHost.readPages appFile) [||]
     { Guest0 = guestA; Guest1 = guestB; Linux = linux; Console = console }
 
 // Panic path (ap.fs): no closures, no locks; draws were already made to the

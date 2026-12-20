@@ -111,6 +111,35 @@ let create (pages: PdfPages.Page[]) : App =
     let mutable dragging = false
     let mutable lastX = 0
     let mutable lastY = 0
+    let mutable store = None
+
+    // Fit modes recompute the scale for the new window, while a manual
+    // zoom is remembered in the same hundredths of a percent as the UI.
+    let attach (target: Store) =
+        store <- Some target
+        target.Load (fun source ->
+            if source.Size <> 16 || source.Word 0 <> PdfPages.size then false
+            else
+                let savedPage = source.Word 4
+                let mode = source.Word 8
+                let zoom = source.Word 12
+                if savedPage < 1 || savedPage > pages.Length || mode < 0 || mode > 2 ||
+                   (if mode = 0 then zoom < 2500 || zoom > 40000 else zoom <> 0) then false
+                else
+                    page <- savedPage
+                    fit <- mode
+                    if fit = 0 then scale <- zoom
+                    true) |> ignore
+
+    let save () =
+        match store with
+        | None -> ()
+        | Some target ->
+            target.Save 16 (fun dest ->
+                dest.Word 0 PdfPages.size
+                dest.Word 4 page
+                dest.Word 8 fit
+                dest.Word 12 (if fit = 0 then scale else 0)) |> ignore
 
     let pan x y =
         let nx = max 0 (min maxX x)
@@ -149,6 +178,7 @@ let create (pages: PdfPages.Page[]) : App =
             else
                 page <- target
                 pan 0 0 |> ignore
+                save ()
                 true
         | Zoom steps ->
             let next = zoom scale steps
@@ -159,9 +189,15 @@ let create (pages: PdfPages.Page[]) : App =
                 panY <- zoomOrigin p.Height vh panY scale next
                 scale <- next
                 fit <- 0
+                save ()
                 true
-        | FitWidth -> fit <- 1; pan 0 0 |> ignore; true
-        | FitPage -> fit <- 2; pan 0 0 |> ignore; true
+        | FitWidth | FitPage ->
+            let mode = if action = FitWidth then 1 else 2
+            if fit <> mode then
+                fit <- mode
+                save ()
+            pan 0 0 |> ignore
+            true
         | Unbound -> false
 
     let key code _ =
@@ -194,4 +230,4 @@ let create (pages: PdfPages.Page[]) : App =
         elif dragging then pan (panX + dx) (panY + dy)
         else false
 
-    { Paint = paint; Key = key; Pointer = pointer }
+    { Attach = attach; Paint = paint; Key = key; Pointer = pointer }

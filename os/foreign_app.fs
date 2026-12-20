@@ -5,7 +5,7 @@ open CapRpc
 
 // Dinah owns the model. Only the Wisp provider sees window events and
 // writable pixels; its client receives activation, dismissal or idle.
-let private checkbox surface =
+let checkbox title surface =
     let mutable over = false
     let paint on handle length =
         let fb = bufAddrPtr handle
@@ -13,7 +13,7 @@ let private checkbox surface =
         else
             gpuFillSpanK fb (length / 4) 0x192333
             let ink y text = gpuDrawInk fb 1280 0 0 320 144 24 y 320 text 0xE4E6EA
-            ink 20 "Dinah + Wisp"
+            ink 20 title
             drawCheckbox (kAdd fb ((60 * 320 + 24) * 4<bytes>)) 1280<bytes> on
             gpuDrawInk fb 1280 0 0 320 144 52 60 320 "Use blue accent" 0xE4E6EA
             ink 106 "Space to toggle   Esc to quit"
@@ -56,7 +56,7 @@ let private provider (channel, (image, port)) =
         Box.Scalar { Name = "rbt.renderer"; Image = image; Interface = "Renderer/1"; Method = "blend" }
     |]
     let surface = if gpuPortAvailable port then RawSurface.openClient port 320 144 else None
-    let widget = Option.map checkbox surface
+    let widget = Option.map (checkbox "Dinah + Wisp") surface
     match surface with Some _ -> putS "[WISP] configured\n" | None -> ()
     let names = if gpuPortAvailable port then [| "modules"; "wisp" |] else [| "modules" |]
     serve channel (environment names (fun name ->
@@ -294,17 +294,45 @@ let private read name =
     for i = 0 to size - 1 do kWr8 p (i * 1<bytes>) (fwcfgByte ())
     h
 
+let private prepare elf input =
+    let root = umCreateAddressSpace ()
+    let entry = umLoadElfBelow arena root (bufAddrPtr elf) (bufLen elf * 1<bytes>) rw
+    bufRelease elf
+    root, entry, input
+
+let private runClient (gate, root, entry, input, worker) =
+    bufCapStrict ()
+    if not (bufFrozenTake input) then failwith "Dinah program grant"
+    let status = execute gate root entry input worker
+    stop worker |> ignore
+    bufFrozenRelease input
+    umFreeUserTable root 4
+    putS "[DINAH] exit="; putd (int status); nl ()
+
+let launch gate elf input worker =
+    if input = noFrozenBuf then failwith "Dinah unit grant"
+    let root, entry, input = prepare elf input
+    let id = spawnWithWiring "dinah" 0 (heapSize 1048576L<bytes>) 131072L<bytes>
+                 (fun child ->
+                     if bufFrozenShare input child then
+                         Some (gate, root, entry, input, wireClient worker child false)
+                     else None)
+                 runClient (fun child -> endpointAbort child; bufFrozenReclaim input child)
+    bufFrozenRelease input
+    if int64 id = 0L then
+        umFreeUserTable root 4
+        kernelPanic "Dinah environment wiring"
+    id
+
 let boot gate dinah port =
     let elf = read (if dinah then "opt/fsc/dinah" else "opt/fsc/caps")
     let input = if dinah then bufFreeze (read "opt/fsc/dinah-unit") else noFrozenBuf
     if dinah && input = noFrozenBuf then failwith "Dinah unit grant"
+    let root, entry, input = prepare elf input
     let image =
         match boxSeal (read "opt/fsc/caps-box") with
         | Some image -> image
         | None -> failwith "foreign renderer image"
-    let root = umCreateAddressSpace ()
-    let entry = umLoadElfBelow arena root (bufAddrPtr elf) (bufLen elf * 1<bytes>) rw
-    bufRelease elf
     let id = spawnWithWiring (if dinah then "dinah" else "c-caps") 0 (heapSize 1048576L<bytes>) 131072L<bytes>
                  (fun child ->
                      let moved = gpuMovePort port child

@@ -28,6 +28,18 @@ For the interactive test, run `scripts/test_render_probe.sh` with `GL=0`, a pinn
 
 `../rbt-compiler/stdlib/Rbt.Stdlib.fsproj` contains ordinary F# without platform imports. The browser bridge references the project; the OS selects `BitConverter.fs` in `os/files.txt` before compiling to RBT relocatable objects (`.rbo`). `osimg` links those objects into the boot image. Neither host needs a compiler-recognized stdlib name. This is static inclusion, not a runtime grant or a separately mapped managed library.
 
+`bash tools/managed-rbo/run.sh` separately compiles an app, a library using the same `BitConverter.fs`, and two implementations of its imported policy. The x64 host links them with the collector and entry stubs. The root desktop loads this trusted image once and runs two private moving heaps with different policy bindings. This experiment uses preassigned function and literal ranges, not arbitrary managed `.rbo` files. Code and the function table are shared; permanent heap literals are copied into each heap.
+
+## Filesystem-free desktop on a persistent disk
+
+Provision a **new** image with `bash scripts/build_root_env.sh "$PWD/root.img"`. Keep it private: the root module provider trusts the native code on it. With a pinned EFI, set `GL=0`, `ROOT_DISK=$PWD/root.img` and a common `WORKDIR` for the screenshots. Run `ROOT_CASE=pair-save bash scripts/test_render_probe.sh`, then repeat with `pair-restore`. Each invocation boots a new VM. Never attach the disk to concurrent writers.
+
+- `pair-save`, `pair-restore`: Dinah's Wisp settings and count persist. The F# window starts fresh. Both use the same renderer; only the F# loader substitutes the accent. A running client keeps its prior code across the change.
+- `apps-save`, `apps-memory`, `apps-restore`, `apps-revoke`, `apps-denied`: edit image layers, PDF view, a granted document and Wasm Lights. Memory-only edits must not overwrite disk state. Revocation persists; the editor gets scratch space instead. Supply `PDF_PACK` as for the native desktop.
+- `web-save`, `web-memory`, `web-restore`: start a fresh browser producer and set `BROWSER_SOCKET` for each boot as below. Only the tile position persists.
+
+Use a fresh image to repeat a sequence. The private JFS volume stores flat objects of at most 64 KiB. Applications receive service connections, not directory access. The document grant is a versioned provider decision for one document, not a saved process handle or an automatically restored session.
+
 ## Live browser display-list test
 
 With the sibling browser's Debug app and engine snapshot built, start `python3 user/browser/serve.py /tmp/rbt-browser.sock`. In another terminal, run `GL=0 BROWSER_SOCKET=/tmp/rbt-browser.sock bash scripts/test_render_probe.sh` with a pinned EFI. Use a private directory for the socket on shared systems.

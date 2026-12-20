@@ -27,7 +27,7 @@ let private openWindow client =
         q.Pad <- 0
         gpuCreateWindow client m
 
-let private run (port, index, pages) =
+let private run (port, index, pages, environment) =
     bufCapStrict ()
     let client = gpuOpen port
     let sid = if gpuClientAvailable client then openWindow client else -1
@@ -36,6 +36,10 @@ let private run (port, index, pages) =
         elif index = 1 then PdfApp.create pages
         elif index = 2 then EditorApp.create ()
         else WasmApp.create ()
+    let store =
+        match environment with
+        | Some worker when sid >= 0 -> AppState.attach app index (CapRpc.remote worker)
+        | _ -> CapRpc.Empty
     let events = gpuClientEvents client
     let mutable running = sid >= 0
     let mutable w = 0
@@ -101,6 +105,8 @@ let private run (port, index, pages) =
                     running <- false
     if sid >= 0 && gpuClientAvailable client then gpuDestroyWindow client sid |> ignore
     gpuClose client
+    AppState.close store
+    match environment with Some worker -> CapRpc.stop worker |> ignore | None -> ()
     if spare <> 0 then bufRelease spare
     if shown <> 0 then bufRelease shown
     putS (if failed then "[APPS] FAIL " else "[APPS] closed "); putd index; nl ()
@@ -112,21 +118,27 @@ let wire () =
     let struct (lights, d) = gpuWirePort true false false "Wasm Lights" 524 400 true
     struct ([| image; pdf; editor; lights |], [| a; b; c; d |])
 
-let start (clients: GpuPort[]) file =
+// Only the boot composer touches fw_cfg. Only the viewer receives the pack.
+let readPages file =
+    if file >>> 16 <> int64 PdfPages.size then failwith "PDF boot document size"
+    fwcfgSel (int (file &&& 65535L))
+    PdfPages.pages (fun length -> Array.init length (fun _ -> byte (fwcfgByte ())))
+
+let start (clients: GpuPort[]) (pages: PdfPages.Page[]) (environments: CapRpc.Worker[]) =
+    if environments.Length <> 0 && environments.Length <> clients.Length then failwith "app environments"
     for i = 0 to clients.Length - 1 do
         let port = clients.[i]
-        // Read the packed document only at boot and give it only to the
-        // viewer. A string literal here would be copied into every heap.
-        let pages =
-            if i <> 1 then [||]
-            else
-                if file >>> 16 <> int64 PdfPages.size then failwith "PDF boot document size"
-                fwcfgSel (int (file &&& 65535L))
-                PdfPages.pages (fun length -> Array.init length (fun _ -> byte (fwcfgByte ())))
+        let document = if i = 1 then pages else [||]
         let id = spawnWithEndpointWiring "native-app" 0 (heapSize 8388608L<bytes>) 131072L<bytes>
                      (fun owner ->
                          let moved = gpuBindPort port owner
-                         if gpuPortAvailable moved then Some (moved, i, pages) else None) run
+                         if not (gpuPortAvailable moved) then None
+                         else
+                             let env =
+                                 if environments.Length = 0 then None
+                                 else Some (CapRpc.wireClient environments.[i] owner false)
+                             Some (moved, i, document, env)) run
         if int64 id = 0L then
             gpuClosePort port
+            if environments.Length <> 0 then CapRpc.stop environments.[i] |> ignore
             putS "[APPS] FAIL wiring\n"

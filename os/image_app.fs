@@ -6,7 +6,8 @@ open ImageEditCore
 type private Layer = Drawing<int, int>
 
 type private Editor =
-    { Versions: History<Layer list>
+    { mutable Versions: History<Layer list>
+      mutable Store: Store option
       Palette: int[]
       mutable Color: int
       mutable Tool: int
@@ -34,6 +35,80 @@ let private sunset () =
       layer 33 117 160 54 (Ellipse 0x383e76)
       layer 227 50 106 106 (Ellipse 0xffdd90)
       layer 0 0 400 144 (Gradient(0x4a65bd, 0xffaa82, false)) ]
+
+// Keep the current editable layers, not a screenshot or the history tree.
+// Store oldest first so the newest-first list can be rebuilt in one pass.
+let private layerSize = 28
+
+let private save (s: Editor) =
+    match s.Store with
+    | None -> ()
+    | Some store ->
+        let layers = (current s.Versions).Doc
+        let size = 8 + List.length layers * layerSize
+        store.Save size (fun dest ->
+            dest.Word 0 s.Tool
+            dest.Word 4 s.Color
+            let mutable at = size
+            for layer in layers do
+                at <- at - layerSize
+                dest.Word at layer.X
+                dest.Word (at + 4) layer.Y
+                dest.Word (at + 8) layer.Width
+                dest.Word (at + 12) layer.Height
+                let struct (kind, first, last) =
+                    match layer.Shape with
+                    | Rectangle rgb -> struct (0, rgb, 0)
+                    | Ellipse rgb -> struct (1, rgb, 0)
+                    | Gradient(a, b, horizontal) -> struct ((if horizontal then 2 else 3), a, b)
+                dest.Word (at + 16) kind
+                dest.Word (at + 20) first
+                dest.Word (at + 24) last) |> ignore
+
+let private load (s: Editor) (source: Reader) =
+    if source.Size < 8 || (source.Size - 8) % layerSize <> 0 then false
+    else
+        let tool = source.Word 0
+        let color = source.Word 4
+        let mutable ok = tool >= 0 && tool <= 2 && color >= 0 && color < s.Palette.Length
+        let mutable layers = []
+        let mutable at = 8
+        while ok && at < source.Size do
+            let x = source.Word at
+            let y = source.Word (at + 4)
+            let width = source.Word (at + 8)
+            let height = source.Word (at + 12)
+            let kind = source.Word (at + 16)
+            let first = source.Word (at + 20)
+            let last = source.Word (at + 24)
+            ok <- x >= 0 && width > 0 && width <= 400 - x &&
+                  y >= 0 && height > 0 && height <= 240 - y &&
+                  kind >= 0 && kind <= 3 && first >= 0 && first <= 0xffffff &&
+                  last >= 0 && last <= 0xffffff
+            if ok then
+                let shape =
+                    if kind = 0 then Rectangle first
+                    elif kind = 1 then Ellipse first
+                    else Gradient(first, last, kind = 2)
+                layers <- { X = x; Y = y; Width = width; Height = height; Shape = shape } :: layers
+            at <- at + layerSize
+        if ok then
+            s.Tool <- tool
+            s.Color <- color
+            s.Versions <- history layers
+        ok
+
+let private attach (s: Editor) (store: Store) =
+    s.Store <- Some store
+    store.Load (load s) |> ignore
+
+let private select (s: Editor) tool color =
+    if s.Tool = tool && s.Color = color then false
+    else
+        s.Tool <- tool
+        s.Color <- color
+        save s
+        true
 
 let private mix a b n steps =
     let channel shift =
@@ -142,15 +217,18 @@ let private paint (s: Editor) (canvas: Canvas) =
 
 let private command (s: Editor) index =
     match index with
-    | 0 | 1 | 2 -> s.Tool <- index; true
-    | 3 -> undo s.Versions
-    | 4 -> redo s.Versions
+    | 0 | 1 | 2 -> select s index s.Color
+    | 3 | 4 ->
+        let changed = if index = 3 then undo s.Versions else redo s.Versions
+        if changed then save s
+        changed
     | 5 | 6 ->
         match (current s.Versions).Doc with
         | [] -> false
         | _ :: rest ->
             if index = 5 then push s.Versions [] "clear"
             else push s.Versions rest "remove layer"
+            save s
             true
     | _ -> false
 
@@ -167,7 +245,7 @@ let private key (s: Editor) code _mods =
         | 21 -> command s 4
         | 46 -> command s 5
         | 111 -> command s 6
-        | _ when code >= 2 && code <= 9 -> s.Color <- code - 2; true
+        | _ when code >= 2 && code <= 9 -> select s s.Tool (code - 2)
         | _ -> false
 
 let private pointer (s: Editor) x y down =
@@ -193,15 +271,16 @@ let private pointer (s: Editor) x y down =
             s.Dragging <- false
             s.Preview <- None
             match layer with
-            | Some drawing -> push s.Versions (drawing :: (current s.Versions).Doc) (name shape)
+            | Some drawing ->
+                push s.Versions (drawing :: (current s.Versions).Doc) (name shape)
+                save s
             | None -> ()
         true
     elif not pressed then false
     elif x < 0 || x >= w then false
     elif y >= 4 && y < 32 then command s (((x + 1) * 6 - 1) / w)
     elif y >= h - 32 && y < h - 4 && x < swatchWidth w * s.Palette.Length then
-        s.Color <- x / swatchWidth w
-        true
+        select s s.Tool (x / swatchWidth w)
     elif x >= left && x < left + 5 * scale && y >= top && y < top + 3 * scale then
         s.StartX <- (x - left) * 80 / scale
         s.StartY <- (y - top) * 80 / scale
@@ -212,7 +291,8 @@ let private pointer (s: Editor) x y down =
 let create () : App =
     let state =
         { Versions = history (sunset ())
+          Store = None
           Palette = [| 0xe85858; 0xffcc33; 0x8aff9e; 0x5fd0ff; 0x4a84e0; 0xbd86ff; 0x11142a; 0xffffff |]
           Color = 0; Tool = 0; Width = 0; Height = 0; Down = false; Dragging = false
           StartX = 0; StartY = 0; Preview = None; DisplayId = -1; Display = [||]; Count = 0 }
-    { Paint = paint state; Key = key state; Pointer = pointer state }
+    { Attach = attach state; Paint = paint state; Key = key state; Pointer = pointer state }

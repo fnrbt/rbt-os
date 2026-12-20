@@ -17,21 +17,22 @@ def serve(path):
         finally:
             path.unlink()
     with conn:
-        # OVMF also prints its console on COM2. Wait for the guest's '?'
-        # at the start of a line after it resets the FIFO, not an ANSI CSI.
+        # OVMF also prints its console on COM2. Accept a greeting only at
+        # the start of a line after FIFO reset, not inside an ANSI CSI.
+        greetings = {b'?': (), b'\x80': ('left',), b'\x81': ('right',)}
         conn.settimeout(45)
         start = True
         for _ in range(65536):
             ch = conn.recv(1)
             if not ch:
                 raise EOFError('disconnected before guest greeting')
-            if start and ch == b'?':
+            if start and ch in greetings:
                 break
             start = ch == b'\n'
         else:
             raise RuntimeError('missing guest greeting')
         conn.settimeout(None)
-        subprocess.run([Path(__file__).with_name('frames.sh').resolve()],
+        subprocess.run([Path(__file__).with_name('frames.sh').resolve(), *greetings[ch]],
                        stdin=conn, stdout=conn, check=True, timeout=90)
 
 

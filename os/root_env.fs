@@ -1,0 +1,272 @@
+module RootEnv
+
+open CapRpc
+
+// Only the composer and its providers have volume connections. Each has one
+// reply lane; neither file names nor VFS messages cross the application ABI.
+let private mount () =
+    match RootVolume.mount () with
+    | Some v -> v
+    | None -> failwith "root volume unavailable"
+
+let private fork volume =
+    match RootVolume.fork volume with
+    | Some v -> v
+    | None -> failwith "root provider connection"
+
+let private required = function
+    | Some worker -> worker
+    | None -> failwith "environment provider spawn"
+
+let private started id =
+    if int64 id = 0L then kernelPanic "environment spawn"
+
+let private buffer (data: byte[]) =
+    let h = bufAllocPrivate (data.Length * 1<bytes>)
+    if h <> 0 then Rt.bytesCopyIn data (bufAddrPtr h)
+    h
+
+let private grant data =
+    let h = buffer data
+    if h = 0 then Error exhausted
+    else
+        let frozen = bufFreeze h
+        if frozen = noFrozenBuf then
+            bufRelease h
+            Error exhausted
+        else Bytes frozen
+
+let private blob volume name =
+    let mutable memory = None
+    let read () = match volume with Some v -> RootVolume.read v name | None -> memory
+    let write data =
+        match volume with
+        | Some v -> RootVolume.write v name data
+        | None -> memory <- Some data; true
+    service "Blob/1" [|
+        methodOf 2 "read" wordKind bytesKind (fun _ ->
+            match read () with Some data -> grant data | None -> Error unknown)
+        methodOf 3 "write" bytesKind wordKind (fun arg ->
+            match arg with
+            | Bytes b ->
+                let n = bufFrozenLength b
+                if n < 1 || n > 65536 then Error badType
+                else
+                    match bufFrozenBytes b n with
+                    | Some data when write data -> Word (int64 n)
+                    | _ -> Error closed
+            | _ -> Error badType)
+    |]
+
+let private storeHost (channel, (volume, name, role, allowed)) =
+    bufCapStrict ()
+    let store = blob volume name
+    let names = if allowed then [| role |] else [||]
+    serve channel (environment names (fun key -> if allowed && key = role then store else Error denied))
+
+let private store root memory name role allowed =
+    let volume = if memory || not allowed then None else Some (fork root)
+    spawn "object-store" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
+        (fun _ -> Some (volume, name, role, allowed)) ignore storeHost |> required
+
+// Only provisioning gives the editor a durable document ID. Missing,
+// malformed or revoked tokens never create authority during restoration.
+let private restoreDocument root revoke =
+    if revoke && not (RootVolume.write root "grants" [| 1uy; 0uy |]) then failwith "document revoke"
+    let allowed =
+        match RootVolume.read root "grants" with
+        | None -> false
+        | Some token -> token.Length = 2 && token.[0] = 1uy && token.[1] = 1uy
+    putS (if allowed then "[ENV] document granted\n" else "[ENV] document denied\n")
+    allowed
+
+let private apps (clients, pages, memory, revoke) =
+    let root = mount ()
+    let allowed = memory || restoreDocument root revoke
+    let providers =
+        [| store root memory "image" "storage" true
+           store root memory "pdf" "storage" true
+           store root memory "scratch" "document" allowed
+           store root memory "lights" "storage" true |]
+    AppHost.start clients pages providers
+    for provider in providers do awaitRetirement provider
+
+let startApps clients pages memory revoke =
+    spawnWithEndpointWiring "app-composer" 0 (heapSize 4194304L<bytes>) 131072L<bytes>
+        (fun child -> Some (Array.map (fun port -> gpuMovePort port child) clients, pages, memory, revoke)) apps |> started
+
+let private browser (port, memory) =
+    let profile = store (mount ()) memory "profile" "storage" true
+    BrowserApp.startWithProfile port (Some profile)
+    awaitRetirement profile
+
+let startBrowser port memory =
+    spawnWithEndpointWiring "web-composer" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
+        (fun child -> Some (gpuMovePort port child, memory)) browser |> started
+
+let private cell volume name maximum =
+    let mutable current =
+        match volume with
+        | None -> 0L
+        | Some v ->
+            match RootVolume.read v name with
+            | None -> 0L
+            | Some data ->
+                if data.Length <> 8 then failwith "invalid persistent cell"
+                let value = Rbt.Stdlib.BitConverter.ToInt64(data, 0)
+                if value < 0L || value > maximum then failwith "invalid persistent value"
+                value
+    let report () =
+        putS (if Option.isSome volume then "[ENV] durable " else "[ENV] private ")
+        putS name; putS "="; putd (int current); nl ()
+    report ()
+    service "Cell/1" [|
+        methodOf 2 "get" wordKind wordKind (fun _ -> Word current)
+        methodOf 3 "set" wordKind wordKind (fun arg ->
+            match arg with
+            | Word n when n >= 0L && n <= maximum ->
+                let saved =
+                    match volume with
+                    | None -> true
+                    | Some v -> RootVolume.write v name (Array.init 8 (fun i -> byte (n >>> (8 * i))))
+                if not saved then Error closed
+                else
+                    current <- n
+                    report ()
+                    Word n
+            | _ -> Error badType)
+    |]
+
+let private library name image =
+    Box.Scalar { Name = name; Image = image; Interface = "Scalar/1"; Method = "call" }
+
+// The overlay delegates ordinary requests, but never gives its parent route
+// to the child. Both registries lend their grants; CapRpc sends a fresh ref.
+let private registry renderer baseAccent overrideImage =
+    let parent = Box.registry [| library "rbt.renderer" renderer; library "accent" baseAccent |]
+    match overrideImage with
+    | None -> parent
+    | Some image ->
+        let replacement = Box.registry [| library "accent" image |]
+        let route op arg =
+            let target = match arg with Text "accent" -> replacement | _ -> parent
+            invoke target op arg
+        service "Modules/1" [|
+            methodOf 2 "load" textKind moduleKind (route 2)
+            methodOf 3 "open" textKind objectKind (route 3)
+        |]
+
+let private provider (channel, (port, volume, renderer, accent, replacement)) =
+    bufCapStrict ()
+    if not (boxTake renderer && boxTake accent && (match replacement with None -> true | Some b -> boxTake b)) then
+        failwith "root module grant"
+    let modules = registry renderer accent replacement
+    let settings = cell volume "settings" 1L
+    let storage = cell volume "count" 0x3FFFFFFFFFFFFFFFL
+    match RawSurface.openClient port 320 144 with
+    | None -> failwith "environment surface"
+    | Some surface ->
+        let title = if Option.isSome volume then "Dinah + Wisp / saved" else "F# + Wisp / private"
+        let widget = ForeignApp.checkbox title surface
+        let env = environment [| "modules"; "wisp"; "settings"; "storage" |] (fun name ->
+            match name with
+            | "modules" -> modules
+            | "wisp" -> widget
+            | "settings" -> settings
+            | "storage" -> storage
+            | _ -> Error denied)
+        serve channel env
+        RawSurface.retire surface
+    boxRelease renderer
+    boxRelease accent
+    Option.iter boxRelease replacement
+
+let private host port volume renderer accent replacement =
+    spawn "app-environment" 0 (heapSize 2097152L<bytes>) 131072L<bytes>
+        (fun child ->
+            let bound = gpuBindPort port child
+            if gpuPortAvailable bound && boxShare renderer child && boxShare accent child &&
+               (match replacement with None -> true | Some b -> boxShare b child) then
+                Some (bound, volume, renderer, accent, replacement)
+            else None)
+        (fun child ->
+            boxReclaim renderer child
+            boxReclaim accent child
+            Option.iter (fun b -> boxReclaim b child) replacement) provider |> required
+
+let private native worker =
+    bufCapStrict ()
+    let env = remote worker
+    for name in [| "filesystem"; "network"; "document" |] do
+        match byName env "resolve" (Text name) with
+        | Error code when code = denied -> ()
+        | _ -> failwith "sandbox authority"
+    gcCollect ()
+    EnvApp.run env
+    stop worker |> ignore
+    putS "[ENV] native exit\n"
+
+let private read root name =
+    match RootVolume.read root name with
+    | Some bytes when bytes.Length > 0 -> bytes
+    | _ -> failwith name
+
+let private load root name =
+    match Rbo.load (read root name) with Some image -> image | None -> failwith name
+
+let private oldClient (channel, image) =
+    if not (boxTake image) then failwith "old image grant"
+    serve channel (Box.export "Accent/1" "get" (Box.local image))
+    boxRelease image
+
+let private pair (gate, left, right) =
+    let root = mount ()
+    ManagedImage.exercise (read root "managed.0")
+    let renderer = load root "blend.rbo"
+    let accent = load root "accent1.rbo"
+    let durable = host left (Some (fork root)) renderer accent None
+    let elf = buffer (read root "dinah.elf")
+    let program = bufFreeze (buffer (read root "environment.dnu"))
+    if elf = 0 || program = noFrozenBuf then failwith "Dinah bootstrap"
+    let dinah = ForeignApp.launch gate elf program durable
+    let old, next =
+        match RootVolume.read root "version" with
+        | None -> 2, 3
+        | Some b when b.Length = 1 && b.[0] = 2uy -> 2, 3
+        | Some b when b.Length = 1 && b.[0] = 3uy -> 3, 2
+        | _ -> failwith "module selection"
+    let selected n = load root (if n = 2 then "accent2.rbo" else "accent3.rbo")
+    let prior = selected old
+    let existing =
+        spawn "old-client" 0 (heapSize 524288L<bytes>) 65536L<bytes>
+            (fun child -> if boxShare prior child then Some prior else None)
+            (boxReclaim prior) oldClient |> required
+    boxRelease prior
+    let callOld () =
+        match byName (remote existing) "get" (Word 0L) with
+        | Word value when value = int64 old -> ()
+        | _ -> failwith "old binding changed"
+    callOld ()
+    let replacement = selected next
+    if boxCall replacement 0L <> Some (int64 next) then failwith "bad replacement"
+    if not (RootVolume.write root "version" [| byte next |]) then failwith "module publish"
+    let sandbox = host right None renderer accent (Some replacement)
+    let child = spawnWithEndpointWiring "env-app" 0 (heapSize 1048576L<bytes>) 131072L<bytes>
+                    (fun id -> Some (wireClient sandbox id false)) native
+    started child
+    callOld ()
+    stop existing |> ignore
+    if boxRefs renderer < 3 then failwith "module lifetime"
+    putS "[ENV] shared renderer; accent "; putd old; putS " -> "; putd next; nl ()
+    while not (rtProcRetired child && rtProcRetired dinah) do delayUs 10000
+    let limit = deadlineInMs 2000L<ms>
+    while (boxRefs renderer <> 1 || boxRefs accent <> 1 || boxRefs replacement <> 1) && not (deadlinePassed limit) do delayUs 1000
+    for image in [| renderer; accent; replacement |] do
+        if boxRefs image <> 1 then failwith "retained module"
+        boxRelease image
+        if boxRefs image <> 0 then failwith "module unload"
+    putS "[ENV] clients retired; modules unloaded\n"
+
+let startPair gate left right =
+    spawnWithEndpointWiring "root-composer" 0 (heapSize 4194304L<bytes>) 131072L<bytes>
+        (fun child -> Some (gate, gpuMovePort left child, gpuMovePort right child)) pair |> started

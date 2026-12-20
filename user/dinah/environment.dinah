@@ -1,0 +1,83 @@
+require machine
+
+fun check(ok, reason) { if !ok { throw reason } }
+fun status() = machine.readByte(64)
+
+fun matches(bytes) {
+  var i = 0
+  for c in bytes {
+    if machine.readByte(i) != c { return false }
+    i = i + 1
+  }
+  machine.readByte(i) == 0
+}
+
+# Discover each operation once. Keep the ticket and negotiated method
+# together so the hot path doesn't need to enumerate or copy names.
+fun bind(target, name, input, output) {
+  var bytes = name.utf8(), ordinal = 0
+  while true {
+    var entry = machine(target, 0, ordinal)
+    check(status() == 0, name)
+    if matches(bytes) {
+      var method = entry & 65535
+      check(method > 1 && (entry >> 16) == (input | (output << 8)), name)
+      return arg -> do {
+        var result = 0
+        if input == 2 {
+          var text = arg.utf8(), i = 0
+          check(text.size() > 0 && text.size() <= 64, "bad name length")
+          for c in text { machine.writeByte(i, c); i = i + 1 }
+          result = machine(target, method | 65536, i)
+        } else {
+          result = machine(target, method, arg)
+        }
+        check(status() == 0, name)
+        result
+      }
+    }
+    ordinal = ordinal + 1
+  }
+}
+
+fun release(ticket) {
+  check(machine(ticket, 1, 0) == 0 && status() == 0, "release")
+}
+
+# A loaded image is exposed to the VM as a scalar adapter, not an address.
+fun sample(image, input) {
+  var call = bind(image, "call", 1, 1)
+  var result = call(input)
+  release(image)
+  result
+}
+
+var resolve = bind(0, "resolve", 2, 4)
+var modules = resolve("modules"), load = bind(modules, "load", 2, 8)
+var pixel = sample(load("rbt.renderer"), 0x20001020ffff0000)
+var accent = sample(load("accent"), 0)
+release(modules)
+check(pixel == 0xffdf1020, "renderer blend")
+check(accent == 1, "Dinah accent")
+
+var settings = resolve("settings"), storage = resolve("storage"), widget = resolve("wisp")
+var setEnabled = bind(settings, "set", 1, 1), setCount = bind(storage, "set", 1, 1)
+var next = bind(widget, "next", 1, 1), show = bind(widget, "show", 1, 1)
+var enabled = bind(settings, "get", 1, 1)(0), count = bind(storage, "get", 1, 1)(0)
+check(enabled == 0 || enabled == 1, "invalid setting")
+check(show(enabled) == enabled, "initial checkbox")
+while true {
+  var event = next(0)
+  if event == -1 { break }
+  if event == 1 {
+    enabled = 1 - enabled
+    count = count + 1
+    check(setEnabled(enabled) == enabled, "save setting")
+    check(setCount(count) == count, "save count")
+    check(show(enabled) == enabled, "repaint checkbox")
+  }
+}
+release(widget)
+release(storage)
+release(settings)
+count

@@ -30,6 +30,7 @@ os/pci_enum.fs
 os/virtio.fs
 os/scsi.fs
 os/ipc.fs
+os/rbo.fs
 os/rt_heap.fs
 os/proc.fs
 os/buf_region_test.fs
@@ -111,6 +112,7 @@ os/gpu_comp.fs
 os/cap_rpc.fs
 os/box.fs
 os/app_canvas.fs
+os/app_state.fs
 ../rbt-image-edit/src/Rbt.ImageEdit.App/ImageEditCore.fs
 os/image_app.fs
 ../rbt-wisp/pdfviewer/PdfNavigation.fs
@@ -160,6 +162,7 @@ os/vfs.fs
 os/block_cache.fs
 # storage manager: GPT/FAT32 on NVMe/AHCI, self-test (track V)
 os/storage.fs
+os/root_volume.fs
 # screen recording (track E): encoder protocol, H.264 backends, capture stub, encoder service, MP4, recorder
 os/enc_proto.fs
 os/h264enc.fs
@@ -219,6 +222,9 @@ os/hv_assign.fs
 os/hv_fb.fs
 os/hv_boot.fs
 os/foreign_app.fs
+os/env_app.fs
+os/managed_image.fs
+os/root_env.fs
 os/hv_vmm.fs
 os/hv_manager.fs
 os/hv_compose.fs

@@ -8,9 +8,25 @@ type Canvas =
       Fill: int -> int -> int -> int -> int -> unit
       Text: int -> int -> int -> string -> unit }
 
+// Borrowed only for the duration of Load/Save. Offsets are in bytes.
+// The editor's keymap and console glyphs are ASCII, one byte per column.
+type Reader =
+    { Size: int
+      Word: int -> int
+      Text: unit -> string option }
+
+type Writer =
+    { Word: int -> int -> unit
+      Text: int -> string -> unit }
+
+type Store =
+    { Load: (Reader -> bool) -> bool
+      Save: int -> (Writer -> unit) -> bool }
+
 // Key receives evdev code and modifiers on press/repeat. Pointer receives
 // position and current left-button state. True requests a new frame.
 type App =
-    { Paint: Canvas -> unit
+    { Attach: Store -> unit
+      Paint: Canvas -> unit
       Key: int -> int -> bool
       Pointer: int -> int -> bool -> bool }

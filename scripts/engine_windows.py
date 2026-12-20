@@ -403,6 +403,44 @@ class Windows(Drive):
         print('Notepad: native resize and Go To worked; clipboard round trip stayed on the left desktop',
               flush=True)
 
+    def winmine_settings(self, i, editor, restored=False):
+        # WinMine saves the board dimensions in HKCU on WM_DESTROY. Use
+        # different non-default choices so a shared hive cannot satisfy both.
+        x, y = self.origin(i)
+        level, columns = (('a', 16), ('e', 30))[i]  # Advanced, Expert
+        name = f'winmine-{"restore" if restored else "save"}-{i}'
+        self.move((x + 540, y + 200))
+        self.launch(i, 'f5', 'winmine')
+
+        def board(image, cols, rows):
+            left, top = x + 8, y + 75
+            right, bottom = left + 16 * cols, top + 16 * rows
+            field = image.crop((left, top, right, bottom))
+            # A smaller field is a prefix of a larger one. Require the
+            # raised tiles to end on both edges, not merely fill the crop.
+            tile = field.crop((0, 0, 16, 16))
+            return (tile.convert('L').getextrema() == (128, 255) and
+                    tile != image.crop((right, top, right + 16, top + 16)) and
+                    tile != image.crop((left, bottom, left + 16, bottom + 16)) and
+                    field == ImageChops.offset(field, 16, 0) and
+                    field == ImageChops.offset(field, 0, 16))
+
+        beginner, chosen = (9, 9), (columns, 16)
+        before, after = (chosen, beginner) if restored else (beginner, chosen)
+        # No input to the fresh process until its restored board is visible.
+        initial = self.witness(name + '-opened', lambda im: board(im, *before) and im, 10)
+        self.click((x + 23, y + 33))
+        self.witness(name + '-options', lambda im: overlay(initial, im, (x + 8, y + 75, x + 152, y + 219)))
+        # Reset to Beginner after checking, including for reused raw media.
+        self.key('b' if restored else level)
+        self.witness(name + '-changed', lambda im: board(im, *after))
+        self.move((x + 540, y + 200))  # Clear the editor text before closing.
+        self.chord('alt', 'f4')
+        self.editor_ink(i, name + '-closed', lambda im: same_ink(im, editor))
+        if restored:
+            print(f'WinMine {i}: reopened with its {columns}x16 board after F12, reset to Beginner',
+                  flush=True)
+
     def calculator(self, calc, original):
         self.focus(1)
         # Calibrate the right EDIT without putting the answer on its clipboard.
@@ -488,11 +526,15 @@ class Windows(Drive):
             winmine(self, texts[0].point(INK))
             calcs = [Calculator(self, i) for i in (0, 1)]
             answer = self.calculator(calcs[1], texts[1].point(INK))
+        winmine_hives = winapps and os.getenv('NT_DISKS') == '1'
         # Give both instances distinct, proven clipboard contents regardless
         # of which optional apps ran. F12 must retire only its own clipboard.
         for i in (0, 1):
             self.focus(i)
-            self.clipboard_line(i, texts[i].point(INK), f'clipboard-seeded-{i}', seed=True)
+            original = texts[i].point(INK)
+            self.clipboard_line(i, original, f'clipboard-seeded-{i}', seed=True)
+            if winmine_hives:
+                self.winmine_settings(i, original)
         if self.linux:
             self.terminal('term', b'[G0] HV-DESKTOP-TERM')
             # Only this interactive xterm shell knows the alias. Reopening a
@@ -524,6 +566,8 @@ class Windows(Drive):
             self.empty_clipboard(i, original, f'clipboard-reset-{i}')
             # Positive control in the new instance; also seed the next survivor.
             self.clipboard_line(i, original, f'clipboard-reseeded-{i}', seed=True)
+            if winmine_hives:
+                self.winmine_settings(i, original, restored=True)
             if winapps:
                 calcs[i].store(f'calc-new-{i}', ('6', '4')[i])
             if self.linux:

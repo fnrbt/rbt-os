@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Stock Linux/QEMU counterpart of HV_PCI=1 PCI_RESET=1 CPU_HOTPLUG=1.
+# Stock Linux/QEMU counterpart of HV_PCI=1 PCI_RESET=N CPU_HOTPLUG=1.
 # QEMU exposes the PCIe FLR capability only downstream of a root port.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 source scripts/hostfiles.sh
+rounds=${PCI_RESET:-3}
+[[ $rounds =~ ^[1-9][0-9]?$ ]] || { echo 'PCI_RESET must be 1..99' >&2; exit 1; }
 _hf VMLINUZ "$root/fakegpu/runs/.kernel/vmlinuz-$KVER"
 qemu=${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
 mkdir -p "${WORKDIR:-$root/.cache}"
@@ -27,7 +29,7 @@ HV_INIT_SCRIPT=$w/init HV_RESET_PROBE=$w/pci-reset HV_TEST_SCRIPT=$root/harness/
     bash harness/hv/mkinitrd.sh "$w/initrd.gz"
 truncate -s 8M "$w/disk.img"
 tools/build/b vm --kvm --mem 512 --weight 2 --tag pci-reset-linux -- \
-    timeout 40 "$qemu" -machine q35,accel=kvm -cpu host -smp 2 -m 512 -nodefaults \
+    timeout "$((40 + rounds))" "$qemu" -machine q35,accel=kvm -cpu host -smp 2 -m 512 -nodefaults \
     -no-reboot -display none -monitor none -serial "file:$w/serial.log" \
     -device virtio-serial-pci,addr=01.0,disable-legacy=on,max_ports=1 \
     -chardev "file,id=sink,path=$w/console.log" -device virtconsole,chardev=sink \
@@ -37,9 +39,19 @@ tools/build/b vm --kvm --mem 512 --weight 2 --tag pci-reset-linux -- \
     -netdev user,id=peer,net=10.0.100.0/24,host=10.0.100.1,restrict=on \
     -device virtio-net-pci,addr=03.0,disable-legacy=on,netdev=peer \
     -kernel "$VMLINUZ" -initrd "$w/initrd.gz" \
-    -append 'console=ttyS0 rdinit=/init quiet panic=-1 hvhotplug=1'
+    -append "console=ttyS0 rdinit=/init quiet panic=-1 hvhotplug=1 hvpcireset=$rounds"
 tr -d '\r' <"$w/serial.log" >"$w/serial.txt"
 if grep -Ea 'WARN(ING)?:|BUG:|Oops:|Call Trace:|Kernel panic|HV-.*-FAIL' "$w/serial.txt"; then exit 1; fi
-for stage in rx tx restore; do grep -E "^HV-PCI-RING $stage cpu=1 " "$w/serial.txt"; done
-grep -E '^HV-PCI-FLR cpu=1 status=0 queue=[1-9][0-9]*$' "$w/serial.txt"
-grep -Fx 'HV-PCI-RESET-OK cpu=1 rescan=0000:01:00.0 direct-read=ok ping=ok' "$w/serial.txt"
+for stage in rx tx restore; do
+    [[ $(grep -cE "^HV-PCI-RING $stage cpu=1 " "$w/serial.txt") -eq $rounds ]]
+done
+for state in OFFLINE ONLINE; do
+    [[ $(grep -cFx "HV-HOTPLUG-$state cpu=1 direct-read=ok" "$w/serial.txt") -eq $rounds ]]
+done
+[[ $(grep -cE '^HV-PCI-FLR cpu=1 status=0 queue=[1-9][0-9]* rx=[1-9][0-9]*$' "$w/serial.txt") -eq $rounds ]]
+for ((round=1; round<=rounds; round++)); do
+    grep -E "^HV-PCI-LOAD round=$round passes=([2-9]|[1-9][0-9]+) bytes=131072$" "$w/serial.txt"
+    grep -Fx "HV-PCI-RESET-OK round=$round cpu=1 rescan=0000:01:00.0 direct-read=ok ping=ok" "$w/serial.txt"
+done
+digest=$(dd if="$w/disk.img" bs=4096 skip=16 count=32 status=none | sha256sum)
+grep -Fx "HV-PCI-DATA sha256=${digest%% *}" "$w/serial.txt"
