@@ -44,9 +44,15 @@ sed -f - "$dialogs/filedlg31.c" > filedlg31.c.new <<'SED'
 41a\
 #include "filedlgbrowser.h"\
 extern BOOL RbtAttachTemplate(HWND, FileOpenDlgInfos *);\
-extern BOOL RbtAcceptTemplate(HWND);
+extern BOOL RbtAcceptTemplate(HWND);\
+static LRESULT CALLBACK RbtFileList(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 60a\
     FileOpenDlgInfos custom;
+185,186c\
+    GetDlgItemTextW(hWnd, edt1, buffer, ARRAY_SIZE(buffer));\
+    if (!wcschr(buffer, L'*') && !wcschr(buffer, L'?'))\
+        lstrcpynW(buffer, FD31_GetFileType(ofn->lpstrCustomFilter,\
+                  ofn->lpstrFilter, ofn->nFilterIndex - 1), BUFFILE);
 328s/static void/static BOOL/
 344,346c\
     if (lenstr2 + lstrlenW(tmpstr) >= BUFFILE) return FALSE;\
@@ -57,6 +63,16 @@ extern BOOL RbtAcceptTemplate(HWND);
         return FALSE;
 379i\
     return TRUE;
+385,403c\
+static void FD31_UpdateFileTitle(const FD31_DATA *lfs, LPCWSTR filename)\
+{\
+    LPOPENFILENAMEW ofn = lfs->ofnW;\
+    if (!ofn->lpstrFileTitle || !ofn->nMaxFileTitle) return;\
+    lstrcpynW(ofn->lpstrFileTitle, filename, ofn->nMaxFileTitle);\
+    if (lfs->ofnA && !WideCharToMultiByte(CP_ACP, 0, ofn->lpstrFileTitle, -1,\
+            lfs->ofnA->lpstrFileTitle, lfs->ofnA->nMaxFileTitle, NULL, NULL))\
+        lfs->ofnA->lpstrFileTitle[0] = 0;\
+}
 514i\
     if (pstr2 - path >= BUFFILE - 1) return FALSE;
 573c\
@@ -87,6 +103,8 @@ extern BOOL RbtAcceptTemplate(HWND);
         EndDialog(hWnd, FALSE);\
         return FALSE;\
     }
+585c\
+    FD31_UpdateFileTitle(lfs, filename);
 586i\
     if (lfs->custom.ofnInfos && !RbtAcceptTemplate(hWnd)) return FALSE;
 792c\
@@ -104,6 +122,8 @@ extern BOOL RbtAcceptTemplate(HWND);
         lfs->custom.HookMsg.fileokstring = RegisterWindowMessageA(FILEOKSTRINGA);\
     }
 973s/SetWindowTextW/if (ofn->lpstrTitle) SetWindowTextW/
+974i\
+  SetWindowSubclass(GetDlgItem(hWnd, lst1), RbtFileList, 0, (DWORD_PTR)lfs);
 1070i\
   if (lfs->custom.ofnInfos && !RbtAttachTemplate(hWnd, &lfs->custom)) {\
       EndDialog(hWnd, FALSE);\
@@ -114,3 +134,47 @@ extern BOOL RbtAcceptTemplate(HWND);
         RemovePropW(hWnd, L"FileOpenDlgInfos");\
         break;
 SED
+
+# The classic list is not a shell view. Keep its selection/activation
+# semantics; route file operations to the same Win32 APIs as the clients.
+cat >> filedlg31.c.new <<'EOF'
+
+static LRESULT CALLBACK RbtFileList(HWND list, UINT msg, WPARAM wp, LPARAM lp,
+                                    UINT_PTR id, DWORD_PTR data)
+{
+    const FD31_DATA *lfs = (const FD31_DATA *)data;
+    HWND dialog = lfs->hwnd;
+    if (msg == WM_NCDESTROY)
+        RemoveWindowSubclass(list, RbtFileList, id);
+    if (msg == WM_KEYDOWN && (wp == VK_DELETE || (wp == 'C' && GetKeyState(VK_CONTROL) < 0))) {
+        WCHAR name[BUFFILE], path[BUFFILE], question[BUFFILE + 64];
+        LRESULT index = SendMessageW(list, LB_GETCURSEL, 0, 0);
+        DWORD len;
+        if (index == LB_ERR || SendMessageW(list, LB_GETTEXTLEN, index, 0) >= BUFFILE ||
+            SendMessageW(list, LB_GETTEXT, index, (LPARAM)name) <= 0) return 0;
+        if (wp == 'C') {
+            HWND edit = GetDlgItem(dialog, edt1);
+            SetWindowTextW(edit, name);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            SendMessageW(edit, WM_COPY, 0, 0);
+            return 0;
+        }
+        /* Resolve before the modal loop, and never delete text typed in edt1. */
+        len = GetFullPathNameW(name, ARRAY_SIZE(path), path, NULL);
+        if (!len || len >= ARRAY_SIZE(path)) return 0;
+        wsprintfW(question, L"Permanently delete %s?", path);
+        if (MessageBoxW(dialog, question, L"Delete File",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+            if (DeleteFileW(path)) {
+                SetDlgItemTextW(dialog, edt1, L"");
+                FD31_ScanDir(lfs->ofnW, dialog, L"");
+            } else {
+                wsprintfW(question, L"Cannot delete %s (error %lu).", path, GetLastError());
+                MessageBoxW(dialog, question, L"Delete File", MB_OK | MB_ICONERROR);
+            }
+        }
+        return 0;
+    }
+    return DefSubclassProc(list, msg, wp, lp);
+}
+EOF

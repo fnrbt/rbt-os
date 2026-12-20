@@ -127,6 +127,7 @@ class Checkpoint:
     generation: int
     manifest: int
     images: tuple[range, ...]
+    documents: dict[str, memoryview] | None
 
     def regions(self):
         return (range(self.manifest, self.manifest + 1), *self.images)
@@ -144,9 +145,9 @@ def hive_name(cell, start, length, compressed):
     return bytes(cell[start:start + length]).decode('latin-1' if compressed else 'utf-16-le')
 
 
-def verify_probe(cells, root, identity, generation):
-    # Walk the stable SYSTEM key to prove the committed images contain the
-    # persisted values, not just a manifest asserting this generation.
+def hive_values(cells, root, path):
+    # Follow live stable indexes: freed cells can still contain old names
+    # and payloads after a value has been deleted or truncated.
     def children(index, allow_root=True):
         cell = cells[index]
         kind, count = struct.unpack_from('<2sH', cell)
@@ -159,7 +160,7 @@ def verify_probe(cells, root, identity, generation):
             raise ValueError('invalid hive subkey index')
 
     cell = cells[root]
-    for name in ('controlset001', 'control', 'rbt'):
+    for name in path:
         count = struct.unpack_from('<I', cell, 20)[0]
         index = struct.unpack_from('<I', cell, 28)[0]
         matches = []
@@ -172,18 +173,29 @@ def verify_probe(cells, root, identity, generation):
                     raise ValueError('invalid stable hive key')
                 if hive_name(node, 76, length, flags & 0x20).casefold() == name:
                     matches.append(node)
+        if not matches:
+            # A reused disk can still carry a pre-D: older bank. The
+            # caller requires the expected values in the tested generation.
+            return
         if len(matches) != 1:
-            raise ValueError(f'missing or ambiguous SYSTEM probe path component {name}')
+            raise ValueError(f'ambiguous hive path component {name}')
         cell = matches[0]
 
     count, index = struct.unpack_from('<II', cell, 36)
-    expected = {'identity': identity, 'bootcount': generation}
+    if not count:
+        return
     for entry in offsets(cells[index], count):
         value = cells[entry]
         kind, length, size, data, typ, flags = struct.unpack_from('<2sHIIIH', value)
         if kind != b'vk':
             raise ValueError('invalid hive value')
         name = hive_name(value, 20, length, flags & 1).casefold()
+        yield name, typ, size, data
+
+
+def verify_probe(cells, root, identity, generation):
+    expected = {'identity': identity, 'bootcount': generation}
+    for name, typ, size, data in hive_values(cells, root, ('controlset001', 'control', 'rbt')):
         if name in ('identity', 'bootcount'):
             if size != 0x80000004 or typ != 4 or data != expected.pop(name, None):
                 raise ValueError(f'incorrect SYSTEM probe {name}={data}')
@@ -191,7 +203,7 @@ def verify_probe(cells, root, identity, generation):
         raise ValueError(f'missing SYSTEM probe value(s): {", ".join(expected)}')
 
 
-def verify_hive(image, identity, generation, name, *, pending=False):
+def verify_hive(image, identity, generation, name, *, pending=False, documents=None):
     signature, seq1, seq2 = struct.unpack_from('<4sII', image)
     major, minor, typ, fmt, root, length, cluster = struct.unpack_from('<7I', image, 20)
     checksum = 0
@@ -217,7 +229,7 @@ def verify_hive(image, identity, generation, name, *, pending=False):
             length = abs(size)
             if not length or length % 8 or pos + length > end:
                 raise ValueError('invalid Cmlib hive cell extent')
-            if size < 0 and (name == 'SYSTEM' or pos - HBLOCK == root):
+            if size < 0 and (name == 'SYSTEM' or documents is not None or pos - HBLOCK == root):
                 cells[pos - HBLOCK] = image[pos + 4:pos + length]
             pos += length
         start = end
@@ -225,6 +237,18 @@ def verify_hive(image, identity, generation, name, *, pending=False):
         raise ValueError('invalid Cmlib hive root cell')
     if name == 'SYSTEM':
         verify_probe(cells, root, identity, generation)
+    if documents is not None:
+        for filename, typ, size, data in hive_values(cells, root, ('documents',)):
+            if typ != 3 or filename in documents:
+                raise ValueError(f'invalid document value: {filename}')
+            if size & 0x80000000:
+                size &= 0x7fffffff
+                value = memoryview(struct.pack('<I', data))
+            else:
+                value = cells[data] if size else image[:0]
+            if size > len(value):
+                raise ValueError(f'truncated document value: {filename}')
+            documents[filename] = value[:size]
 
 
 def active_hives():
@@ -252,7 +276,7 @@ def check_pending(i, generation, before, after):
     return range(lba, lba + size // SECTOR)
 
 
-def checkpoints(grant, start, mode):
+def checkpoints(grant, start, mode, *, read_documents=False):
     banks = {}
     view = memoryview(grant)
     for i in range(2):
@@ -268,6 +292,7 @@ def checkpoints(grant, start, mode):
                 or zlib.crc32(manifest[:40] + bytes(SECTOR - 40)) != crc):
             raise ValueError(f'desktop {mode}: invalid hive manifest in bank {i}')
         images = []
+        documents = {} if read_documents else None
         for j, (name, slot) in enumerate(SLOTS):
             size, crc = fields[2 * j:2 * j + 2]
             lba = bank + slot
@@ -277,11 +302,11 @@ def checkpoints(grant, start, mode):
             try:
                 if zlib.crc32(image) != crc:
                     raise ValueError('image CRC mismatch')
-                verify_hive(image, identity, generation, name)
+                verify_hive(image, identity, generation, name, documents=documents if name == 'DEFAULT' else None)
             except (ValueError, KeyError, struct.error) as error:
                 raise ValueError(f'desktop {mode}: {name} in generation {generation}: {error}') from error
             images.append(range(start + lba, start + lba + size // SECTOR))
-        banks[generation] = Checkpoint(generation, start + bank, tuple(images))
+        banks[generation] = Checkpoint(generation, start + bank, tuple(images), documents)
 
     newest = max(banks, default=0)
     if sorted(banks) != list(range(max(1, newest - 1), newest + 1)):
@@ -510,10 +535,17 @@ def verify(work, *, recovery=False):
         before = checkpoints(prior_grants[i], start, mode)
         prior = before[max(before)] if before else None
         generation = prior.generation if prior else 0
-        after = checkpoints(new, start, mode)
+        after = checkpoints(new, start, mode, read_documents=os.getenv('NT_DOCUMENTS') == '1')
         expected = [generation + 1, generation + 2]
         if sorted(after) != expected:
             raise ValueError(f'desktop {mode}: saved generations {sorted(after)}, expected {expected}')
+        first, last = (after[g].documents for g in expected)
+        if first is not None:
+            if not {'draft.txt', 'notes.txt', 'snapshot.clp'} <= first.keys():
+                raise ValueError(f'desktop {mode}: missing saved document')
+            kept = first.keys() - {'snapshot.clp'} if i == 0 else first.keys()
+            if last.keys() != kept or any(first[key] != last[key] for key in kept):
+                raise ValueError(f'desktop {mode}: unexpected D: contents after Clipboard Viewer deletion')
         verify_unchanged(old, new, start, after)
         runs[mode] = prior, [after[generation] for generation in expected]
 

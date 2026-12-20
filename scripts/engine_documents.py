@@ -1,11 +1,12 @@
 """Real Win32 save/reopen paths on the instance-private D: volume."""
 import os
+import struct
 from pathlib import Path
 
 from PIL import Image, ImageChops
 
 from engine_windows import INK, blank_ink, overlay, same_ink
-from engine_nt_disks import SECTOR, active_hives, checkpoints
+from engine_nt_disks import active_hives, checkpoints
 
 
 NOTES = ('left account', 'right account')
@@ -34,6 +35,22 @@ def board(image, origin):
         return x, y, glyphs
 
 
+def clipboard_text(data):
+    # NTCLIPFILEHEADER followed by aligned NTCLIPFORMATHEADERs. Check
+    # CF_UNICODETEXT at its declared offset, not arbitrary matching bytes.
+    magic, count = struct.unpack_from('<HH', data)
+    start = 4 + count * 172
+    if magic != 0xc351 or start > len(data):
+        raise ValueError('invalid NT clipboard file header')
+    for at in range(4, start, 172):
+        fmt, size, offset = struct.unpack_from('<III', data, at)
+        if fmt == 13:
+            if offset < start or offset + size > len(data):
+                raise ValueError('invalid clipboard text range')
+            return data[offset:offset + size]
+    raise ValueError('missing CF_UNICODETEXT')
+
+
 class Documents:
     def __init__(self, ui):
         self.ui = ui
@@ -56,18 +73,20 @@ class Documents:
             # The disk verifier also checks each entire manifest, CRC and
             # write sequence. Require the application data in DEFAULT itself.
             raw = active_hives()[i]
-            banks = checkpoints(raw, 0, 10 + i)
-            region = banks[max(banks)].images[2]
-            data = raw[region.start * SECTOR:region.stop * SECTOR]
+            banks = checkpoints(raw, 0, 10 + i, read_documents=True)
+            files = banks[max(banks)].documents
             if self.notes:
                 draft = b'\xff\xfe' + ((DRAFTS[i] + '\r\n') * 256 + 'finish').encode('utf-16le')
-                if NOTES[i].encode() not in data or draft not in data:
-                    raise RuntimeError(f'desktop {i}: truncated note or UTF-16 draft absent from DEFAULT')
-                if ('left desktop', 'right desktop')[i].encode('utf-16le') not in data:
-                    raise RuntimeError(f'desktop {i}: clipboard text absent from committed DEFAULT')
-            if self.puzzles and (b"SAVEFILE:41:Simon Tatham's Portable Puzzle Collection" not in data or
-                                 b'GAME    :7:Fifteen' not in data or b'\nMOVE    :4:M' not in data):
-                raise RuntimeError(f'desktop {i}: saved puzzle or move absent from committed DEFAULT')
+                if files.get('notes.txt') != NOTES[i].encode() or files.get('draft.txt') != draft:
+                    raise RuntimeError(f'desktop {i}: incorrect note length or UTF-16 draft in DEFAULT')
+                expected = ('left desktop', 'right desktop')[i] + '\0'
+                if clipboard_text(files['snapshot.clp']) != expected.encode('utf-16le'):
+                    raise RuntimeError(f'desktop {i}: incorrect clipboard text in committed DEFAULT')
+            if self.puzzles:
+                data = bytes(files['puzzle'])
+                if (b"SAVEFILE:41:Simon Tatham's Portable Puzzle Collection" not in data or
+                        b'GAME    :7:Fifteen' not in data or b'\nMOVE    :4:M' not in data):
+                    raise RuntimeError(f'desktop {i}: saved puzzle or move absent from committed DEFAULT')
         if self.puzzles:
             self.fifteen(i, editor, f'fifteen-{action}-{i}', verify)
         if self.notes:
@@ -93,11 +112,12 @@ class Documents:
         ui.witness(name + '-closed', lambda im: ui.edit_paper(im, i) == old and
                    same_ink(ui.editor_text(im, i).point(INK), editor))
 
-    def file_dialog(self, name, box, filename, verify, viewer=False):
+    def file_dialog(self, name, box, filename, verify, viewer=False, remove=False):
         ui = self.ui
         x, y, right, bottom = box
-        # Keep the EDIT caret and scroll bars outside the comparison.
-        area = (x + 10, y + 2, right - 4, bottom - 4)
+        # Keep the EDIT caret, scroll bars and Clipboard Viewer's first
+        # text line (repainted on menu activation) outside the comparison.
+        area = (x + 10, y + (15 if viewer else 2), right - 4, bottom - 4)
         before = ui.capture().crop(area).convert('L')
         if viewer:
             ui.chord('alt', 'f')
@@ -112,10 +132,32 @@ class Documents:
                 return area[0] + bounds[0], area[1] + bounds[1]
 
         left, top = ui.witness(name + '-dialog', dialog)
-        ui.type_text(filename)
-        if viewer and verify:
-            ui.key('dot')
-            ui.type_text('clp')
+        if verify:
+            # The classic directory control is populated by FindFirst/Next.
+            # Narrow Notepad's two .txt rows with a user-entered wildcard;
+            # open from the list, never by entering the expected file name.
+            def row(im, n):
+                y = top + 79 + n * 16
+                return im.crop((left + 16, y, left + 115, y + 12)).convert('L').point(INK)
+
+            if not viewer:
+                ui.witness(name + '-both-files', lambda im: not blank_ink(row(im, 1)))
+                ui.type_text(filename[:2])
+                ui.chord('shift', '8')
+                ui.key('dot')
+                ui.type_text('txt')
+                ui.key('ret')
+                ui.witness(name + '-filtered', lambda im: not blank_ink(row(im, 0)) and blank_ink(row(im, 1)))
+            ui.click((left + 54, top + 84))
+            ui.move(self.park)
+            ui.witness(name + '-selected', lambda im: sum(row(im, 0).getprojection()[0]) > 90)
+            if remove:
+                self.delete_selection(name, left, top, filename)
+                ui.key('esc')
+                ui.witness(name + '-cancelled', lambda im: not dialog(im))
+                return
+        else:
+            ui.type_text(filename)
         if not viewer and not verify:
             # Notepad's own hook populates this custom child. Select
             # Unicode, not its default UTF-8, and rely on CDN_FILEOK.
@@ -137,6 +179,41 @@ class Documents:
             if prompt in ui.log[start:]:
                 ui.key('y')
         ui.witness(name + '-accepted', lambda im: not dialog(im))
+
+    def delete_selection(self, name, left, top, filename):
+        ui = self.ui
+        # Copy the selected name through USER's EDIT clipboard, reject a
+        # deletion once, then confirm it. A cancelled delete must still
+        # leave a selectable file, not merely a stale name in the edit.
+        def edit(im):
+            return im.crop((left + 16, top + 51, left + 116, top + 67)).convert('L').point(INK)
+
+        expected = edit(ui.capture())
+        ui.chord('ctrl', 'c')
+        # USER32 logs before painting the modal window. Wait for the
+        # prompt and its dismissal before delivering the next keystroke.
+        prompt = f'Permanently delete D:\\\\{filename}.clp?'.encode()
+        area = (left, top, left + 650, top + 410)
+        for key in ('n', 'y'):
+            before = ui.capture()
+            start = len(ui.log)
+            ui.key('delete')
+            ui.witness(name + '-confirm-' + key, lambda im: prompt in ui.log[start:] and overlay(before, im, area))
+            ui.key(key)
+            if key == 'n':
+                ui.witness(name + '-kept', lambda im: not overlay(before, im, area))
+                ui.click((left + 54, top + 84))
+                ui.move(self.park)
+        ui.witness(name + '-removed', lambda im: blank_ink(edit(im)))
+        ui.click((left + 46, top + 58))
+        ui.move(self.park)
+        ui.chord('ctrl', 'v')
+        pasted = ui.witness(name + '-filename-pasted', lambda im: same_ink(edit(im), expected) and im)
+        start = len(ui.log)
+        ui.key('ret')
+        ui.witness(name + '-absent', lambda im: b'File does not exist' in ui.log[start:] and overlay(pasted, im, area))
+        ui.key('ret')
+        ui.witness(name + '-dismissed', lambda im: not overlay(pasted, im, area))
 
     def draft(self, i, editor, name, verify):
         ui = self.ui
@@ -192,6 +269,11 @@ class Documents:
             ui.remove_last_line()
             ui.chord('alt', 'tab')
             ui.witness(name + '-viewer', lambda im: ui.edit_paper(im, i) == box)
+            if restored and i == 0:
+                # Only retire the left copy. Its peer must still reopen and
+                # paste its separate file, including after a power cut.
+                self.file_dialog(name + '-delete', box, 'snapshot', True, viewer=True, remove=True)
+                print('Clipboard Viewer 0: copied filename, cancelled then deleted D:\\snapshot.clp', flush=True)
         start = len(ui.log)
         ui.key('delete')
         ui.until(name + '-confirm', lambda: b'Clear contents of the Clipboard?' in ui.log[start:], 5)

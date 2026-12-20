@@ -129,7 +129,8 @@ if [[ -n $apps ]]; then
     "${cc[@]}" -DAPP_DESKTOP -c ../nt/modules/start.c -o "$work/launch.obj"
     lld-link /machine:x64 /subsystem:native /nodefaultlib /fixed /nxcompat /timestamp:0 /base:0x8000000000 \
         /entry:Start /heap:131072,49152 /out:"$work/launch.exe" "$work/launch.obj" "$cache/ntdll.lib"
-    "${link[@]}" /dll /noentry /base:0x8001e10000 /def:apps/user32.def /out:"$work/user32.dll" /implib:"$work/projection.lib" \
+    # C_20127 occupies 17 pages at 0x8001e10000. Use the next 64 KiB boundary.
+    "${link[@]}" /dll /noentry /base:0x8001e30000 /def:apps/user32.def /out:"$work/user32.dll" /implib:"$work/projection.lib" \
         "$work"/{user32,call,leaves,dib,rect}.obj "$work"/app-*.obj "$work/app-ft.lib" "$work/app-hive.lib" "$work/crt.lib" "$cache/ntdll.lib" "$work/kernel32.lib"
     cp "$cache/out/"{dll/ntdll/ntdll.dll,dll/ntdll/nt_0600/ntdll_vista.dll,dll/win32/kernel32/kernel32.dll} "$work/"
     clang -target x86_64-linux-gnu -c ../nt/modules/entry.S -o "$work/bridge.o"

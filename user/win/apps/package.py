@@ -5,11 +5,12 @@ import struct
 import sys
 import pefile
 from closure import plan_closure, KERNEL32_ARTIFACTS, bind_iat
-from compose import compose, layout, emit, BASE, DLL, PAGE
+from compose import compose, layout, emit, BASE, DLL, NLS_INPUTS, PAGE
 
 APP = BASE + 0x1920000
-USER = BASE + 0x1e10000
 STORE = BASE + 0x1ff0000
+NLS_RANGES = tuple((BASE + start, BASE + start + ((size + PAGE - 1) & -PAGE))
+                   for start, _, size in NLS_INPUTS if BASE + start >= DLL)
 NATIVE = {'ntdll.dll': DLL, 'ntdll_vista.dll': BASE + 0x1400000,
           'kernel32.dll': BASE + 0x1500000}
 # Only the entry executable sees these interpositions. Native DLL-to-DLL
@@ -36,11 +37,9 @@ def package(root, exe, rights, template, entry):
                     bindings[exe, name, key] = 'user32.dll'
     plan = plan_closure(root, [exe, 'kernel32.dll', 'user32.dll'], (exe, 'user32.dll', *NATIVE),
                         base=DLL, limit=STORE, bindings=bindings,
-                        placements={exe: APP, 'user32.dll': USER, **NATIVE})
+                        placements={exe: APP, **NATIVE}, reserved=NLS_RANGES)
     if plan['blockers']:
         raise ValueError((exe, plan['blockers']))
-    if APP + plan['images'][exe]['size'] > BASE + 0x1a00000:
-        raise ValueError('executable overlaps granted NLS tables')
     pages = template.copy()
     for name in (exe, 'user32.dll'):
         record = plan['images'][name]
@@ -48,7 +47,8 @@ def package(root, exe, rights, template, entry):
             image = layout(pe, record['base'], record['size'], pages)
             bind_iat(image, record)
             if name == 'user32.dll':
-                init = USER + next(s.address for s in pe.DIRECTORY_ENTRY_EXPORT.symbols if s.name == b'AppStorageInit')
+                init = record['base'] + next(s.address for s in pe.DIRECTORY_ENTRY_EXPORT.symbols
+                                             if s.name == b'AppStorageInit')
     target = APP + plan['images'][exe]['entry_rva']
     if pages.get((target - BASE) & -PAGE, (0,))[0] != 2:
         raise ValueError('non-executable entry')

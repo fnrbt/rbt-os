@@ -23,7 +23,10 @@ typedef struct {
     UNICODE_STRING Name;
     WCHAR Chars[DOC_NAME];
     PUCHAR Bytes;
+    ULONG Opens;
     BOOLEAN Dirty;
+    BOOLEAN Restored;
+    BOOLEAN DeletePending;
 } DOCUMENT;
 
 typedef struct {
@@ -36,7 +39,9 @@ static PDEVICE_OBJECT drive;
 static ERESOURCE lock;
 static DOCUMENT root, files[DOC_COUNT];
 static UCHAR contents[DOC_COUNT][DOC_BYTES];
-static ULONG count;
+/* Slots are stable while open. Only the first occupant of each slot can
+ * have a value from the previous checkpoint to remove. */
+static WCHAR removed[DOC_COUNT][DOC_NAME];
 static UNICODE_STRING directory = RTL_CONSTANT_STRING(L"\\Registry\\User\\.Default\\Documents");
 
 static VOID acquire(VOID)
@@ -93,7 +98,7 @@ static NTSTATUS restore(VOID)
     ULONG capacity = sizeof(KEY_VALUE_FULL_INFORMATION) + DOC_NAME * sizeof(WCHAR) + DOC_BYTES;
     PKEY_VALUE_FULL_INFORMATION value = ExAllocatePoolWithTag(PagedPool, capacity, DOC_TAG);
     if (!value) status = STATUS_INSUFFICIENT_RESOURCES;
-    while (NT_SUCCESS(status)) {
+    for (ULONG count = 0; NT_SUCCESS(status); ++count) {
         ULONG used;
         status = ZwEnumerateValueKey(key, count, KeyValueFullInformation, value, capacity, &used);
         if (status == STATUS_NO_MORE_ENTRIES) {
@@ -108,8 +113,9 @@ static NTSTATUS restore(VOID)
             status = STATUS_DATA_ERROR;
             break;
         }
-        DOCUMENT *doc = &files[count++];
+        DOCUMENT *doc = &files[count];
         init_file(doc, &name);
+        doc->Restored = TRUE;
         doc->Header.FileSize.QuadPart = doc->Header.ValidDataLength.QuadPart = value->DataLength;
         if (value->DataLength)
             RtlCopyMemory(doc->Bytes, (PUCHAR)value + value->DataOffset, value->DataLength);
@@ -126,15 +132,28 @@ NTSTATUS RbtSaveDocuments(VOID)
     NTSTATUS status = STATUS_SUCCESS;
     InitializeObjectAttributes(&attrs, &directory, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     acquire();
-    for (ULONG i = 0; i < count; ++i) {
+    for (ULONG i = 0; i < DOC_COUNT; ++i) {
+        if (!removed[i][0] && !files[i].Dirty) continue;
+        status = ZwCreateKey(&key, KEY_SET_VALUE, &attrs, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
+        break;
+    }
+    /* Remove old names before writing replacements: a recreated name
+     * may have moved to a different slot, including a lower one. */
+    for (ULONG i = 0; key && NT_SUCCESS(status) && i < DOC_COUNT; ++i) {
+        if (!removed[i][0]) continue;
+        UNICODE_STRING name;
+        RtlInitUnicodeString(&name, removed[i]);
+        status = ZwDeleteValueKey(key, &name);
+        if (NT_SUCCESS(status)) removed[i][0] = 0;
+    }
+    for (ULONG i = 0; key && NT_SUCCESS(status) && i < DOC_COUNT; ++i) {
         DOCUMENT *doc = &files[i];
         if (!doc->Dirty) continue;
-        if (!key) {
-            status = ZwCreateKey(&key, KEY_SET_VALUE, &attrs, 0, NULL, REG_OPTION_NON_VOLATILE, NULL);
-            if (!NT_SUCCESS(status)) break;
-        }
         status = ZwSetValueKey(key, &doc->Name, 0, REG_BINARY, doc->Bytes, doc->Header.FileSize.LowPart);
-        if (!NT_SUCCESS(status)) break;
+        if (NT_SUCCESS(status)) {
+            doc->Restored = TRUE;
+            doc->Dirty = FALSE;
+        }
     }
     if (key) ZwClose(key);
     release();
@@ -169,12 +188,18 @@ static NTSTATUS create(PIO_STACK_LOCATION stack, PULONG_PTR result)
     } else {
         if (!valid_name(&name)) return STATUS_OBJECT_NAME_INVALID;
         if (options & FILE_DIRECTORY_FILE) return STATUS_NOT_A_DIRECTORY;
-        if (access & ~(FILE_GENERIC_READ | FILE_GENERIC_WRITE)) return STATUS_ACCESS_DENIED;
+        if (access & ~(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)) return STATUS_ACCESS_DENIED;
         if (disposition == FILE_SUPERSEDE || disposition > FILE_OVERWRITE_IF) return STATUS_NOT_SUPPORTED;
         if (overwrite && !(access & FILE_WRITE_DATA)) return STATUS_ACCESS_DENIED;
         doc = NULL;
-        for (ULONG i = 0; i < count; ++i) {
+        DOCUMENT *available = NULL;
+        for (ULONG i = 0; i < DOC_COUNT; ++i) {
+            if (!files[i].Name.Length) {
+                if (!available) available = &files[i];
+                continue;
+            }
             if (RtlEqualUnicodeString(&name, &files[i].Name, TRUE)) {
+                if (files[i].DeletePending) return STATUS_DELETE_PENDING;
                 if ((file->Flags & FO_OPENED_CASE_SENSITIVE) &&
                     !RtlEqualUnicodeString(&name, &files[i].Name, FALSE)) return STATUS_OBJECT_NAME_NOT_FOUND;
                 doc = &files[i];
@@ -183,16 +208,16 @@ static NTSTATUS create(PIO_STACK_LOCATION stack, PULONG_PTR result)
         }
         if (!doc) {
             if (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) return STATUS_OBJECT_NAME_NOT_FOUND;
-            if (count == DOC_COUNT) return STATUS_DISK_FULL;
-            doc = &files[count];
-            init_file(doc, &name);
+            if (!available) return STATUS_DISK_FULL;
+            doc = available;
             fresh = TRUE;
         } else if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
     }
     NTSTATUS status = IoCheckShareAccess(access, stack->Parameters.Create.ShareAccess,
                                          file, &doc->Shares, TRUE);
     if (!NT_SUCCESS(status)) return status;
-    if (fresh) ++count;
+    if (fresh) init_file(doc, &name);
+    ++doc->Opens;
     if (fresh || overwrite) resize(doc, 0);
     file->FsContext = doc;
     if (doc != &root) {
@@ -206,7 +231,7 @@ static NTSTATUS create(PIO_STACK_LOCATION stack, PULONG_PTR result)
 static DOCUMENT *readable(PFILE_OBJECT file)
 {
     if (!drive || !file || file->DeviceObject != drive || !file->FsContext || file->FsContext == &root ||
-        !((ULONG_PTR)file->FsContext2 & FILE_READ_DATA)) return NULL;
+        (file->Flags & FO_CLEANUP_COMPLETE) || !((ULONG_PTR)file->FsContext2 & FILE_READ_DATA)) return NULL;
     return file->FsContext;
 }
 
@@ -285,6 +310,14 @@ static NTSTATUS query(PIRP irp, PIO_STACK_LOCATION stack)
         irp->IoStatus.Information = sizeof(*info);
         return STATUS_SUCCESS;
     }
+    case FileAttributeTagInformation: {
+        PFILE_ATTRIBUTE_TAG_INFORMATION info = buffer;
+        if (size < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+        info->FileAttributes = attributes;
+        info->ReparseTag = 0;
+        irp->IoStatus.Information = sizeof(*info);
+        return STATUS_SUCCESS;
+    }
     case FileNetworkOpenInformation: {
         PFILE_NETWORK_OPEN_INFORMATION info = buffer;
         if (size < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
@@ -301,6 +334,7 @@ static NTSTATUS query(PIRP irp, PIO_STACK_LOCATION stack)
         RtlZeroMemory(info, sizeof(*info));
         info->Directory = doc == &root;
         info->NumberOfLinks = 1;
+        info->DeletePending = doc->DeletePending;
         info->EndOfFile = doc->Header.FileSize;
         info->AllocationSize = doc->Header.AllocationSize;
         irp->IoStatus.Information = sizeof(*info);
@@ -323,6 +357,13 @@ static NTSTATUS set_info(PIRP irp, PIO_STACK_LOCATION stack)
     PFILE_OBJECT file = stack->FileObject;
     DOCUMENT *doc = file->FsContext;
     if (doc == &root) return STATUS_FILE_IS_A_DIRECTORY;
+    if (stack->Parameters.SetFile.FileInformationClass == FileDispositionInformation) {
+        PFILE_DISPOSITION_INFORMATION info = irp->AssociatedIrp.SystemBuffer;
+        if (stack->Parameters.SetFile.Length < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!file->DeleteAccess) return STATUS_ACCESS_DENIED;
+        doc->DeletePending = file->DeletePending = info->DeleteFile;
+        return STATUS_SUCCESS;
+    }
     if (stack->Parameters.SetFile.Length < sizeof(LARGE_INTEGER)) return STATUS_INFO_LENGTH_MISMATCH;
     LONGLONG size = ((PLARGE_INTEGER)irp->AssociatedIrp.SystemBuffer)->QuadPart;
     if (size < 0) return STATUS_INVALID_PARAMETER;
@@ -364,9 +405,10 @@ static NTSTATUS enumerate(PIRP irp, PIO_STACK_LOCATION stack)
         file->FsContext2 = search;
     }
     if (first) search->Next = 0;
-    while (search->Next < count) {
+    while (search->Next < DOC_COUNT) {
         DOCUMENT *doc = &files[search->Next];
-        if (search->Pattern.Length && !RtlIsNameInExpression(&search->Pattern, &doc->Name, TRUE, NULL)) {
+        if (!doc->Name.Length || (search->Pattern.Length &&
+            !RtlIsNameInExpression(&search->Pattern, &doc->Name, TRUE, NULL))) {
             ++search->Next;
             continue;
         }
@@ -405,8 +447,14 @@ static NTSTATUS NTAPI dispatch(PDEVICE_OBJECT device, PIRP irp)
         break;
     case IRP_MJ_CLEANUP:
         if (doc && !(file->Flags & FO_CLEANUP_COMPLETE)) {
-            if (file->ReadAccess || file->WriteAccess) IoRemoveShareAccess(file, &doc->Shares);
+            IoRemoveShareAccess(file, &doc->Shares);
             file->Flags |= FO_CLEANUP_COMPLETE;
+            /* Metadata-only opens aren't counted by IoCheckShareAccess. */
+            if (!--doc->Opens && doc->DeletePending) {
+                if (doc->Restored)
+                    RtlCopyMemory(removed[doc - files], doc->Chars, doc->Name.Length + sizeof(WCHAR));
+                RtlZeroMemory(doc, sizeof(*doc));
+            }
         }
         break;
     case IRP_MJ_CLOSE:
