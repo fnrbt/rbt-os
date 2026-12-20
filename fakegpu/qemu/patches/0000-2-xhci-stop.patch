@@ -1,0 +1,32 @@
+Subject: [PATCH 2/3] hw/usb/hcd-xhci: resume a stopped transfer on the next doorbell
+
+The controller fetches the whole TD before submitting it. If Stop
+Endpoint cancels an in-flight transfer, the internal ring now points
+past the TD reported as stopped. The next doorbell skips it even if
+the guest has not issued Set TR Dequeue Pointer.
+
+Restore the first pending TD's address and cycle state before reporting
+CC_STOPPED, so both the saved context and the subsequent fetch use that
+TD. Leave stream context handling and other cancellations unchanged.
+
+---
+diff --git a/hw/usb/hcd-xhci.c b/hw/usb/hcd-xhci.c
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -1235,6 +1235,16 @@
+     int killed = 0;
+ 
+     if (report && (t->running_async || t->running_retry)) {
++        /*
++         * Stop Endpoint (xHCI 4.6.9) must leave the stopped TD available
++         * for a subsequent doorbell. Fetch already advanced the ring.
++         * Only the first pending TD gets a stop event. Stream endpoints
++         * reload their dequeue pointers separately.
++         */
++        if (report == CC_STOPPED && !t->epctx->nr_pstreams) {
++            t->epctx->ring.dequeue = t->trbs[0].addr;
++            t->epctx->ring.ccs = t->trbs[0].ccs;
++        }
+         t->status = report;
+         xhci_xfer_report(t);
+     }

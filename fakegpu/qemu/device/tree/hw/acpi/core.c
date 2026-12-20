@@ -362,24 +362,6 @@ int acpi_get_slic_oem(AcpiSlicOem *oem)
     return -1;
 }
 
-/* PM blocks that see the RTC alarm in S0 (acpi_rtc_alarm) */
-static GSList *acpi_rtc_alarm_regs;
-
-void acpi_rtc_alarm(void)
-{
-    if (runstate_check(RUN_STATE_SUSPENDED)) {
-        return;     /* S3: qemu_system_wakeup_request -> acpi_notify_wakeup */
-    }
-    for (GSList *l = acpi_rtc_alarm_regs; l; l = l->next) {
-        ACPIREGS *ar = l->data;
-
-        ar->pm1.evt.sts |= ACPI_BITMASK_RT_CLOCK_STATUS;
-        if (ar->pm1.evt.update_sci) {
-            ar->pm1.evt.update_sci(ar);
-        }
-    }
-}
-
 static void acpi_notify_wakeup(Notifier *notifier, void *data)
 {
     ACPIREGS *ar = container_of(notifier, ACPIREGS, wakeup);
@@ -442,6 +424,17 @@ void acpi_pm1_evt_power_down(ACPIREGS *ar)
     if (ar->pm1.evt.en & ACPI_BITMASK_POWER_BUTTON_ENABLE) {
         ar->pm1.evt.sts |= ACPI_BITMASK_POWER_BUTTON_STATUS;
         ar->tmr.update_sci(ar);
+    }
+}
+
+void acpi_pm1_evt_rtc_alarm(void *opaque, int n, int level)
+{
+    ACPIREGS *ar = opaque;
+
+    /* S0, including suspend-to-idle: latch RTC_STS but not WAK_STS. */
+    if (level) {
+        ar->pm1.evt.sts |= ACPI_BITMASK_RT_CLOCK_STATUS;
+        ar->pm1.evt.update_sci(ar);
     }
 }
 
@@ -649,7 +642,6 @@ void acpi_pm1_cnt_init(ACPIREGS *ar, MemoryRegion *parent,
     ar->pm1.cnt.acpi_only = acpi_only;
     ar->wakeup.notify = acpi_notify_wakeup;
     qemu_register_wakeup_notifier(&ar->wakeup);
-    acpi_rtc_alarm_regs = g_slist_append(acpi_rtc_alarm_regs, ar);
 
     /*
      * Register wake-up support in QMP query-current-machine API

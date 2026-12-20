@@ -1,0 +1,109 @@
+Subject: [PATCH 3/3] hw/acpi: deliver the RTC fixed event in S0 on PIIX and ICH9
+
+Linux suspend-to-idle uses the ACPI RTC fixed event without entering
+S3. The RTC sets AF and raises IRQ8, but the wake notifier that sets
+RTC_STS only runs on a system wakeup. Consequently an enabled alarm
+cannot wake a guest waiting for the SCI in S0.
+
+Signal a new enabled alarm separately from periodic and update IRQs.
+Wire it to the chipset's own PM1 block. Latch RTC_STS independently of
+RTC_EN and use the normal SCI update path. Leave the S3 wake request
+and WAK_STS handling to the existing notifier.
+
+---
+diff --git a/hw/acpi/core.c b/hw/acpi/core.c
+--- a/hw/acpi/core.c
++++ b/hw/acpi/core.c
+@@ -427,6 +427,17 @@
+     }
+ }
+ 
++void acpi_pm1_evt_rtc_alarm(void *opaque, int n, int level)
++{
++    ACPIREGS *ar = opaque;
++
++    /* S0, including suspend-to-idle: latch RTC_STS but not WAK_STS. */
++    if (level) {
++        ar->pm1.evt.sts |= ACPI_BITMASK_RT_CLOCK_STATUS;
++        ar->pm1.evt.update_sci(ar);
++    }
++}
++
+ void acpi_pm1_evt_reset(ACPIREGS *ar)
+ {
+     ar->pm1.evt.sts = 0;
+diff --git a/hw/isa/lpc_ich9.c b/hw/isa/lpc_ich9.c
+--- a/hw/isa/lpc_ich9.c
++++ b/hw/isa/lpc_ich9.c
+@@ -768,6 +768,10 @@
+     pci_bus_set_route_irq_fn(pci_bus, ich9_route_intx_pin_to_irq);
+ 
+     ich9_lpc_pm_init(lpc);
++    qdev_init_gpio_in_named_with_opaque(DEVICE(lpc), acpi_pm1_evt_rtc_alarm,
++                                        &lpc->pm.acpi_regs, "rtc-alarm", 1);
++    qdev_connect_gpio_out_named(DEVICE(&lpc->rtc), "alarm", 0,
++        qdev_get_gpio_in_named(DEVICE(lpc), "rtc-alarm", 0));
+ }
+ 
+ static bool ich9_rst_cnt_needed(void *opaque)
+diff --git a/hw/isa/piix.c b/hw/isa/piix.c
+--- a/hw/isa/piix.c
++++ b/hw/isa/piix.c
+@@ -372,6 +372,11 @@
+             return;
+         }
+         qdev_connect_gpio_out(DEVICE(&d->pm), 0, d->isa_irqs_in[9]);
++        qdev_init_gpio_in_named_with_opaque(DEVICE(&d->pm),
++                                            acpi_pm1_evt_rtc_alarm,
++                                            &d->pm.ar, "rtc-alarm", 1);
++        qdev_connect_gpio_out_named(DEVICE(&d->rtc), "alarm", 0,
++            qdev_get_gpio_in_named(DEVICE(&d->pm), "rtc-alarm", 0));
+     }
+ 
+     pci_bus_irqs(pci_bus, piix_set_pci_irq, d, PIIX_NUM_PIRQS);
+diff --git a/hw/rtc/mc146818rtc.c b/hw/rtc/mc146818rtc.c
+--- a/hw/rtc/mc146818rtc.c
++++ b/hw/rtc/mc146818rtc.c
+@@ -411,7 +411,11 @@
+     if (qemu_clock_get_ns(rtc_clock) >= s->next_alarm_time) {
+         irqs |= REG_C_AF;
+         if (s->cmos_data[RTC_REG_B] & REG_B_AIE) {
+-            qemu_system_wakeup_request(QEMU_WAKEUP_REASON_RTC, NULL);
++            if (runstate_check(RUN_STATE_SUSPENDED)) {
++                qemu_system_wakeup_request(QEMU_WAKEUP_REASON_RTC, NULL);
++            } else if (!(s->cmos_data[RTC_REG_C] & REG_C_AF)) {
++                qemu_irq_pulse(s->alarm);
++            }
+         }
+     }
+ 
+@@ -921,6 +925,7 @@
+     memory_region_add_coalescing(&s->coalesced_io, 0, 1);
+ 
+     qdev_init_gpio_out(dev, &s->irq, 1);
++    qdev_init_gpio_out_named(dev, &s->alarm, "alarm", 1);
+ }
+ 
+ MC146818RtcState *mc146818_rtc_init(ISABus *bus, int base_year,
+diff --git a/include/hw/acpi/acpi.h b/include/hw/acpi/acpi.h
+--- a/include/hw/acpi/acpi.h
++++ b/include/hw/acpi/acpi.h
+@@ -163,6 +163,7 @@
+ /* PM1a_EVT: piix and ich9 don't implement PM1b. */
+ uint16_t acpi_pm1_evt_get_sts(ACPIREGS *ar);
+ void acpi_pm1_evt_power_down(ACPIREGS *ar);
++void acpi_pm1_evt_rtc_alarm(void *opaque, int n, int level);
+ void acpi_pm1_evt_reset(ACPIREGS *ar);
+ void acpi_pm1_evt_init(ACPIREGS *ar, acpi_update_sci_fn update_sci,
+                        MemoryRegion *parent);
+diff --git a/include/hw/rtc/mc146818rtc.h b/include/hw/rtc/mc146818rtc.h
+--- a/include/hw/rtc/mc146818rtc.h
++++ b/include/hw/rtc/mc146818rtc.h
+@@ -32,6 +32,7 @@
+     uint64_t last_update;
+     int64_t offset;
+     qemu_irq irq;
++    qemu_irq alarm;
+     int it_shift;
+     /* periodic timer */
+     QEMUTimer *periodic_timer;

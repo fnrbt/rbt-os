@@ -164,6 +164,7 @@ void acpi_pm_tmr_reset(ACPIREGS *ar);
 /* PM1a_EVT: piix and ich9 don't implement PM1b. */
 uint16_t acpi_pm1_evt_get_sts(ACPIREGS *ar);
 void acpi_pm1_evt_power_down(ACPIREGS *ar);
+void acpi_pm1_evt_rtc_alarm(void *opaque, int n, int level);
 void acpi_pm1_evt_reset(ACPIREGS *ar);
 void acpi_pm1_evt_init(ACPIREGS *ar, acpi_update_sci_fn update_sci,
                        MemoryRegion *parent);
@@ -192,14 +193,6 @@ void acpi_send_gpe_event(ACPIREGS *ar, qemu_irq irq,
                          AcpiEventStatusBits status);
 
 void acpi_update_sci(ACPIREGS *acpi_regs, qemu_irq irq);
-
-/*
- * fsc: the RTC alarm fired with AIE set.  Real ICH/PIIX PM sets
- * PM1_STS.RTC_STS whenever the RTC asserts its alarm, in S0 too (an SCI if
- * PM1_EN.RTC_EN), which Linux uses as the s2idle RTC wake source.  Upstream
- * QEMU only does it via the S3 wakeup path (qemu_system_wakeup_request).
- */
-void acpi_rtc_alarm(void);
 
 /* acpi.c */
 extern char unsigned *acpi_tables;

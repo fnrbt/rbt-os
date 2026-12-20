@@ -1235,6 +1235,16 @@ static int xhci_ep_nuke_one_xfer(XHCITransfer *t, TRBCCode report)
     int killed = 0;
 
     if (report && (t->running_async || t->running_retry)) {
+        /*
+         * Stop Endpoint (xHCI 4.6.9) must leave the stopped TD available
+         * for a subsequent doorbell. Fetch already advanced the ring.
+         * Only the first pending TD gets a stop event. Stream endpoints
+         * reload their dequeue pointers separately.
+         */
+        if (report == CC_STOPPED && !t->epctx->nr_pstreams) {
+            t->epctx->ring.dequeue = t->trbs[0].addr;
+            t->epctx->ring.ccs = t->trbs[0].ccs;
+        }
         t->status = report;
         xhci_xfer_report(t);
     }
@@ -1286,19 +1296,6 @@ static int xhci_ep_nuke_xfers(XHCIState *xhci, unsigned int slotid,
         xfer = QTAILQ_FIRST(&epctx->transfers);
         if (xfer == NULL) {
             break;
-        }
-        /*
-         * xHCI 4.6.9: a Stop Endpoint leaves the TR Dequeue Pointer on the
-         * TRB the endpoint stopped on, and a later doorbell resumes there.
-         * The transfer being nuked was fetched (dequeue already advanced
-         * past it) but did not complete, so rewind to its first TRB.
-         * Without this, a stopped-but-not-cancelled isoch TD is skipped on
-         * restart and Linux reports "Event dma ... not part of TD".
-         */
-        if (report == CC_STOPPED && !epctx->nr_pstreams && xfer->trbs &&
-            xfer->trb_count && (xfer->running_async || xfer->running_retry)) {
-            epctx->ring.dequeue = xfer->trbs[0].addr;
-            epctx->ring.ccs = xfer->trbs[0].ccs;
         }
         killed += xhci_ep_nuke_one_xfer(xfer, report);
         if (killed) {

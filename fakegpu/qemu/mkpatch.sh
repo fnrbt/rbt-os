@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regenerate patches/0001-hw-display-add-fsc-intel-gpu.patch from
-# device/fsc_intel_gpu.c, device/i386/* (e820 helper) and the Kconfig/meson wiring, against the pristine
-# QEMU tarball in dl/.  Edit device/fsc_intel_gpu.c, run this, then build.sh.
+# device/ and the Kconfig/meson wiring, against the QEMU tarball in dl/
+# plus the independent upstream fixes. Edit device/, run this, then build.sh.
 set -euo pipefail
 Q="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$Q/qemu-version.sh"
@@ -13,7 +13,12 @@ trap 'rm -rf "$W"' EXIT
 # against /dev/null below
 tar -xJf "$Q/dl/$QEMU_TARBALL" -C "$W" --ignore-failed-read "qemu-$QEMU_VERSION/hw/display/Kconfig" "qemu-$QEMU_VERSION/hw/display/meson.build" \
     "qemu-$QEMU_VERSION/hw/i386/e820_memory_layout.c" "qemu-$QEMU_VERSION/hw/i386/e820_memory_layout.h" \
-    $(cd "$Q/device/tree" && find . -type f | sed "s|^\./|qemu-$QEMU_VERSION/|") 2>/dev/null || true
+    $({ (cd "$Q/device/tree" && find . -type f -printf '%P\n')
+        sed -n 's|^--- a/||p' "$Q"/patches/0000-*.patch
+    } | sort -u | sed "s|^|qemu-$QEMU_VERSION/|") 2>/dev/null || true
+for p in "$Q"/patches/0000-*.patch; do
+    patch -d "$W/qemu-$QEMU_VERSION" -p1 --quiet --fuzz=0 <"$p"
+done
 A="$W/qemu-$QEMU_VERSION/hw/display"
 B="$W/b"; mkdir -p "$B"
 cp "$A/Kconfig" "$A/meson.build" "$B/"

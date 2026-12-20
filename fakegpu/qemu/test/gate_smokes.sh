@@ -3,6 +3,7 @@
 # then runs the device smokes serially, each in a b vm slot.
 #   test/gate_smokes.sh           device smokes (GPU, INTx, MSI-X pc/q35, MULTI incl. draft 10 host bridge /
 #                                 stolen / aux-gsi1, MULTI under TCG for the PKG C-state MSRs, platform+GPE, OVMF aux)
+#   test/gate_smokes.sh regressions  bounded IDE replay, xHCI restart, RTC fixed event
 #   test/gate_smokes.sh rr        record a smoke under FSC_RR=record (pc and q35) and
 #                                 replay it; fails unless guest output and model logs are IDENTICAL
 #   test/gate_smokes.sh s2idle    suspend-to-idle with an RTC wake alarm (pc, q35, q35+OVMF,
@@ -34,7 +35,10 @@ smoke() {  # name VAR=val...
 }
 S2I='echo s2idle >/sys/power/mem_sleep; echo +3 >/sys/class/rtc/rtc0/wakealarm; echo mem >/sys/power/state; echo "[s2idle] back rc=$?"; dmesg | grep -iE "suspend-to-idle|resume from|PM: suspend exit" | sed "s/^/[s2idle] /"'
 HDA='d=/sys/bus/pci/devices/0000:00:1f.3; echo "[hda] id $(cat $d/vendor):$(cat $d/device)"; echo 1 >$d/enable; b=$(( $(cut -d" " -f1 $d/resource | head -1) )); r() { devmem $((b+$1)) $2; }; w() { devmem $((b+$1)) $2 $3; }; w 8 32 1; sleep 1; echo "[hda] statests $(r 14 16)"; w 0x68 16 2; w 0x60 32 0x000f0000; w 0x68 16 1; sleep 1; echo "[hda] vendor $(r 0x64 32) icis $(r 0x68 16)"; w 0xc 16 1; w 8 32 0; sleep 1; echo "[hda] reset statests $(r 14 16) wakeen $(r 0xc 16)"'
-if [ "${1:-}" = s2idle ]; then
+if [ "${1:-}" = regressions ]; then
+    "$ROOT/tools/build/b" vm --weight 1 -- python3 -I "$Q/test/qemu_regressions.py" \
+        "$QPREFIX/bin/qemu-system-x86_64" --helper "$QPREFIX/libexec/fsc-rr" || fail=1
+elif [ "${1:-}" = s2idle ]; then
     for v in "pc|MACHINE=pc" "q35|MACHINE=q35" "q35-ovmf|MACHINE=q35;FW=ovmf" "q35-icount|MACHINE=q35;ACCEL=tcg;QEMU_EXTRA=-icount shift=1,sleep=off"; do
         n=${v%%|*}; IFS=';' read -ra kv <<<"${v#*|}"
         smoke s2i-$n "${kv[@]}" "GUEST_CMD=$S2I" TIMEOUT=240
@@ -55,10 +59,10 @@ elif [ "${1:-}" = dgpu ]; then
     done
 elif [ "${1:-}" = rr ]; then
     for m in pc q35; do
-        smoke rr-$m FSC_RR=record MACHINE=$m "QEMU_EXTRA=-icount shift=1,sleep=off"
+        smoke rr-$m FSC_RR=record FSC_RR_HOME="$QPREFIX/.rr-$m" MACHINE=$m "QEMU_EXTRA=-icount shift=1,sleep=off"
         ls "$LAST"/rr-*/manifest.json >/dev/null 2>&1 || { echo "no recording in $LAST"; fail=1; continue; }
-        "$ROOT/tools/build/b" vm --weight 1 -- "$QPREFIX/libexec/fsc-rr" replay "$LAST" 2>&1 | grep -a "replay rc\|IDENTICAL\|DIFFERENT"
-        [ "${PIPESTATUS[0]}" = 0 ] || { echo "replay of $LAST failed"; fail=1; }
+        "$ROOT/tools/build/b" vm --weight 1 -- timeout 400s "$QPREFIX/libexec/fsc-rr" replay "$LAST" 2>&1 | grep -a "fsc-rr:"
+        [ "${PIPESTATUS[0]}" = 0 ] || { echo "replay of $LAST failed; retained recording"; fail=1; continue; }
         rm -rf "$LAST"/rr-*
     done
 else

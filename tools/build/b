@@ -2045,6 +2045,19 @@ def recipe_efi(ctx, stage, logf):
     rmtree_force(work)
 
 
+def _qemu_download_cache(link):
+    """Prepare the shared download directory under the QEMU work lock."""
+    if link.exists():
+        return
+    target = ROOT / "fakegpu/qemu/dl"
+    target.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        if link.exists():  # creating the target repaired a first-run link
+            return
+        link.unlink()  # stale link to a temporary B_ROOT
+    link.symlink_to(target)
+
+
 def recipe_qemu(ctx, stage, logf):
     """Run a snapshot of the owner's fakegpu/qemu/build.sh in a private work
     tree (STORE/work/qemu/fakegpu/qemu), never fakegpu/qemu/{src,build,prefix}.
@@ -2080,8 +2093,7 @@ def recipe_qemu(ctx, stage, logf):
             shutil.copy2(stage / "src/fakegpu/Native/fakegpu_model.h", nat / "fakegpu_model.h")
         else:
             (nat / "fakegpu_model.h").unlink(missing_ok=True)
-        if not (Q / "dl").exists():
-            (Q / "dl").symlink_to(ROOT / "fakegpu/qemu/dl")
+        _qemu_download_cache(Q / "dl")
         env = build_env(stage)
         env.update(JOBS=str(JOBS), KEEP_SRC="1" if keep else "0", TMPDIR_TRACKQ=str(stage / "tmp"))
         env.pop("FAKEGPU_ABI_H", None)

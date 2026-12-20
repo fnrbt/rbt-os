@@ -21,6 +21,7 @@ controller (see "Platform devices" below).
 |---|---|
 | `build.sh` | builds everything from scratch (see below) |
 | `qemu-version.sh` | pinned release: QEMU **11.1.4** (latest stable; 11.2 is still at rc), sha256, signing key |
+| `patches/0000-*.patch` | standalone stock QEMU fixes for record/replay, xHCI and RTC, applied before the device patch |
 | `patches/0001-hw-display-add-fsc-intel-gpu.patch` | the device plus its Kconfig and meson wiring (applied by `build.sh`) |
 | `device/fsc_intel_gpu.c` | editable source of the device; `mkpatch.sh` regenerates the patch from it |
 | `abi/fakegpu_model.h` | a verbatim copy of the agreed ABI v1 (identical to `fakegpu/Native/fakegpu_model.h`) |
@@ -469,6 +470,30 @@ with a GPE line and an aux MMIO window. Its register map is at the top of
 - an input held high across the guest's STS clear re-latches and runs it
   a second time (level semantics).
 
+### Stock QEMU regressions
+
+Run from `fakegpu/qemu` with Python 3, GNU `as` and `objcopy`. The binary
+must include x86 TCG and qtest. No guest kernel, KVM, or fsc devices are
+needed. For an uninstalled QEMU, add `-L /path/to/qemu/pc-bios` if needed.
+
+```sh
+python3 -I test/qemu_regressions.py /path/to/stock/qemu-system-x86_64
+# In a private, clean QEMU 11.1.4 source tree, apply only these patches:
+for p in "$PWD"/patches/0000-*.patch; do patch -d "$QEMU_SRC" -p1 -F0 <"$p"; done
+ninja -C "$QEMU_BUILD" qemu-system-x86_64
+python3 -I test/qemu_regressions.py "$QEMU_BUILD/qemu-system-x86_64" --helper device/rr/fsc-rr
+# Or exercise the normal device build through b:
+test/gate_smokes.sh regressions
+```
+
+Use `-k rr`, `-k xhci` or `-k rtc` to isolate a failure. The IDE ROM
+checks the ATAPI signature after reset and reports a still-busy drive as
+`B`. It compares `sleep=off` against no recording and `sleep=on`. The
+xHCI test stops a pending keyboard interrupt transfer twice, with only a
+doorbell between stops. The RTC test advances VM time on `pc` and `q35`
+and checks PM1 status, SCI masking and acknowledgement in S0. For the
+Linux suspend/resume test use `test/gate_smokes.sh s2idle`.
+
 ### Record/replay (reproducing flaky runs)
 
 Any run can be recorded with QEMU's deterministic record/replay
@@ -508,9 +533,13 @@ directory holds:
 - Paths under the old run dir are mapped to the replay's output dir (that
   is, `log=` files and the serial output).
 - Server sockets get `wait=off`.
-- Standalone replay writes to `rr-.../replay-<stamp>/`. It then compares the
-  guest output and the per-instance model logs with the recording, line by
-  line, and reports `IDENTICAL` or the first difference.
+- Standalone replay uses a unique `rr-.../replay-<stamp>-.../` directory
+  or an empty `--out DIR`. It checks recorded stdout/stderr, serial and
+  debug console files, and declared fsc device logs, including nested
+  paths. The first differing line and byte are reported. Missing files
+  or no recorded output to compare fail the check; `--no-check` explicitly
+  skips comparison. `--helper` above tests replay after a run-local input
+  is overwritten and checks that changed and missing logs fail.
 - In-harness replay (`FSC_RR=replay RUN=...`) replaces each QEMU of the
   command with the matching recording: same machine and `-device` list, in
   recording order; `FSC_RR_PICK=<rr dir>` forces a choice. The harness then
@@ -564,7 +593,7 @@ which returns at once when `-icount sleep=off`. So under `rr=record` such
 events never run: on `pc` the PIIX IDE soft reset never completes and SeaBIOS
 hangs probing the empty CD-ROM, and ctl commands, filter-replay network
 frames and blkreplay completions would stall the same way. Our tree patches
-`accel/tcg/icount-common.c` (`device/tree/`) to process the events without
+`accel/tcg/icount-common.c` (`patches/0000-1-icount-replay.patch`) to process the events without
 the warp when sleep is off. No upstream issue or fix was found. Nothing has
 been filed: that needs the user's OK.
 

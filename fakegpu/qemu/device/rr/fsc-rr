@@ -30,16 +30,18 @@ Standalone replay:
     fsc-rr replay <run dir | rr dir> [--gdb[=PORT]] [--out DIR] [--no-check]
   Outputs go to <rr dir>/replay-<stamp>/ (qemu.log = stdout+stderr).  --gdb
   starts QEMU stopped with a gdbstub (default port 1234).  Unless --no-check,
-  the guest-visible output (serial/stdout lines) is compared with the
-  recording's and the first difference is reported.
+  the guest output and declared device logs must be available and match
+  the recording. Missing evidence or a difference makes the replay fail.
 """
 import hashlib
+from itertools import zip_longest
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 NOARG = {
@@ -200,6 +202,44 @@ PATH_RE = re.compile(r"(/[^,:;\"'\s=]+)")
 
 def paths_in(value):
     return [m.group(1) for m in PATH_RE.finditer(value or "")]
+
+
+def output_logs(pairs):
+    """Explicit file outputs, including files that already exist at record time."""
+    paths = {}
+    for opt, value in pairs:
+        if not value:
+            continue
+        if opt in ("-serial", "-parallel", "-debugcon") and value.startswith("file:"):
+            paths[value[5:]] = None
+        elif opt == "-device":
+            if value.lstrip().startswith("{"):
+                dev = json.loads(value)
+            else:
+                dev = dict(parse_opts(value, "driver"))
+            if str(dev.get("driver")).startswith("fsc-") and dev.get("log"):
+                paths[dev["log"]] = None
+        elif opt == "-chardev":
+            opts = dict(parse_opts(value, "backend"))
+            if opts.get("backend") == "file" and opts.get("path"):
+                paths[opts["path"]] = None
+            if opts.get("logfile"):
+                paths[opts["logfile"]] = None
+    return paths.keys()
+
+
+def log_mapping(man, outdir):
+    """Return argument path -> (recorded log, fresh replay log)."""
+    logs = {}
+    for path in output_logs(split_args(man["rr_args"])):
+        rec = os.path.abspath(os.path.join(man["cwd"], path))
+        rel = os.path.relpath(rec, man["rundir"])
+        if rel.startswith("../"):
+            rel = "output-%d-%s" % (len(logs), os.path.basename(rec))
+        dst = os.path.join(outdir, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        logs[path] = (rec, dst)
+    return logs
 
 
 def is_help(pairs):
@@ -456,15 +496,23 @@ def record(exe, args):
     for n, nid in enumerate(netdevs):
         out.append(("-object", "filter-replay,id=fsc-rr-net%d,netdev=%s" % (n, nid)))
 
-    # inputs: every existing regular file named in the command line
+    # Keep writable logs out of the input snapshot, even when a harness
+    # pre-creates them before launching QEMU.
+    outputs = output_logs(out)
     final = join_args(out)
     for tok in final:
         for p in paths_in(tok):
-            if p in inputs or not os.path.isfile(p) or p.startswith(rr) \
+            if p in inputs or p in outputs or not os.path.isfile(p) or p.startswith(rr) \
                     or any(d.get("file") == p for d in drives):
                 continue
             name = "in/%03d-%s" % (len(inputs), os.path.basename(p))
-            how = save_input(p, os.path.join(rr, name))
+            dst = os.path.join(rr, name)
+            if p.startswith(rundir + "/"):
+                # Harnesses can reuse a run's kernel/initrd paths in place.
+                shutil.copy2(p, dst)
+                how = "copy"
+            else:
+                how = save_input(p, dst)
             inputs[p] = {"saved": name if how else None, "how": how,
                          "size": os.path.getsize(p)}
             if not how:
@@ -529,7 +577,7 @@ def find_rr(path, sig=None, consumer=None):
     return sorted(cands)[0]
 
 
-def build_replay_args(rr, man, outdir, gdb=None):
+def build_replay_args(rr, man, outdir, logs, gdb=None):
     """the recorded command line, re-pointed: rr=replay, inputs from rr/in,
     drives from fresh copies, outputs (old run dir) -> outdir"""
     work = os.path.join(outdir, "rr-work")
@@ -540,6 +588,8 @@ def build_replay_args(rr, man, outdir, gdb=None):
         subprocess.run(["zstd", "-q", "-d", "-f", "-o", rrfile, os.path.join(rr, "replay.bin.zst")], check=True)
     sub = {}
     for p, info in man["inputs"].items():
+        if p in logs:  # older manifests could classify a log as an input
+            continue
         if info.get("saved"):
             src = os.path.join(rr, info["saved"])
             dst = os.path.join(work, os.path.basename(info["saved"]))
@@ -573,15 +623,17 @@ def build_replay_args(rr, man, outdir, gdb=None):
         m = re.search(r"rrfile=([^,]+)/replay\.bin", tok)
         if m:
             orig_rr = m.group(1)
+    sub.update((path, dest) for path, (_, dest) in logs.items())
+    keys = sorted(sub, key=len, reverse=True)
     nsock = 0
     res = []
     for tok in man["rr_args"]:
         t = tok
         if orig_rr:
             t = t.replace(orig_rr + "/replay.bin", "\0RRFILE\0")
-        keys = sorted(sub, key=len, reverse=True)
         for n, p in enumerate(keys):
-            t = re.sub(re.escape(p) + r"(?=$|[,:;\"'\s=])", "\0IN%d\0" % n, t)
+            t = re.sub(r"(?<![^,:;\"'\s=])" + re.escape(p) + r"(?=$|[,:;\"'\s=])",
+                       "\0IN%d\0" % n, t)
         t = t.replace("rr=record", "rr=replay")
         if old in t:        # outputs of the old run dir -> outdir
             t = t.replace(old, outdir.rstrip("/") + "/")
@@ -611,29 +663,31 @@ def build_replay_args(rr, man, outdir, gdb=None):
     return join_args(final)
 
 
-GUEST_SKIP = re.compile(r"^(qemu-system-x86_64: |fsc-rr: |\[b \d)")
+GUEST_SKIP = re.compile(br"^(qemu-system-x86_64: |fsc-rr: |\[b \d)")
 
 
-def guest_lines(path):
+def compare(rec, rep, diagnostics=False):
+    """Stream logs without losing non-UTF-8 bytes or a final newline."""
+    def lines(f):
+        for line in f:
+            if not diagnostics or not GUEST_SKIP.match(line):
+                yield line
+
+    n = 0
     try:
-        with open(path, "rb") as f:
-            data = f.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    return [l.rstrip("\r") for l in data.split("\n") if not GUEST_SKIP.match(l)]
-
-
-def compare(rec, rep):
-    a, b = guest_lines(rec), guest_lines(rep)
-    if a is None or b is None:
-        return "no comparison (missing %s)" % (rec if a is None else rep)
-    n = min(len(a), len(b))
-    for i in range(n):
-        if a[i] != b[i]:
-            return ("DIFFERENT at line %d:\n  record: %s\n  replay: %s" % (i + 1, a[i][:200], b[i][:200]))
-    if len(a) != len(b):
-        return "identical for %d lines; record has %d, replay %d" % (n, len(a), len(b))
-    return "IDENTICAL (%d lines)" % n
+        with open(rec, "rb") as a, open(rep, "rb") as b:
+            for n, (x, y) in enumerate(zip_longest(lines(a), lines(b)), 1):
+                if x != y:
+                    x, y = x or b"", y or b""
+                    col = next(i for i, (u, v) in enumerate(zip_longest(x, y)) if u != v)
+                    span = slice(max(0, col - 32), col + 64)
+                    return False, "DIFFERENT at line %d byte %d:\n  record: %r\n  replay: %r" % (
+                        n, col + 1, x[span], y[span])
+    except OSError as ex:
+        return False, "MISSING or unreadable: %s" % ex
+    if not n:
+        return None, "empty after diagnostic filtering"
+    return True, "IDENTICAL (%d lines)" % n
 
 
 def replay_standalone(argv):
@@ -658,9 +712,15 @@ def replay_standalone(argv):
     man = json.load(open(os.path.join(rr, "manifest.json")))
     if not any(os.path.isfile(os.path.join(rr, f)) for f in ("replay.bin", "replay.bin.zst")):
         sys.exit("fsc-rr: %s has no replay.bin" % rr)
-    outdir = os.path.realpath(out or os.path.join(rr, "replay-" + time.strftime("%Y%m%d-%H%M%S")))
-    os.makedirs(outdir, exist_ok=True)
-    args = build_replay_args(rr, man, outdir, gdb)
+    if out:
+        outdir = os.path.realpath(out)
+        os.makedirs(outdir, exist_ok=True)
+        if os.listdir(outdir):
+            sys.exit("fsc-rr: --out must be an empty directory: %s" % outdir)
+    else:
+        outdir = tempfile.mkdtemp(prefix=time.strftime("replay-%Y%m%d-%H%M%S-"), dir=rr)
+    logs = log_mapping(man, outdir)
+    args = build_replay_args(rr, man, outdir, logs, gdb)
     exe = man["exe"]
     with open(os.path.join(outdir, "cmdline.txt"), "w") as f:
         f.write(subprocess.list2cmdline([exe] + args) + "\n")
@@ -679,9 +739,14 @@ def replay_standalone(argv):
     n2 = os.path.basename(o2) if o2 else "stderr.log"
     if o1 == o2:
         n2 = n1
-    pairs = [(o, os.path.join(outdir, n)) for o, n in ((o1, n1), (o2, n2)) if o]
-    if o1 == o2:
-        pairs = pairs[:1]
+    elif n1 == n2:
+        n2 = "stderr-" + n2
+    pairs = {os.path.join(outdir, n): (o, o == o2)
+             for o, n in ((o1, n1), (o2, n2)) if o}
+    for rec, rep in logs.values():
+        if os.path.basename(rep) in (n1, n2) and os.path.dirname(rep) == outdir:
+            sys.exit("fsc-rr: log collides with stdout/stderr: %s" % rep)
+        pairs[rep] = (rec, False)
     logp = os.path.join(outdir, n2)
     log("replaying %s -> %s%s" % (rr, outdir, " (gdbstub tcp::%d, stopped)" % gdb if gdb else ""))
     t0 = time.time()
@@ -692,29 +757,33 @@ def replay_standalone(argv):
                              cwd=man.get("cwd") if os.path.isdir(man.get("cwd", "")) else outdir, env=env)
     log("replay rc=%d in %.1fs, log %s" % (rc, time.time() - t0, logp))
     shutil.rmtree(os.path.join(outdir, "rr-work"), ignore_errors=True)
-    result = None
+    mismatch = None
     if check:
-        for rec, repf in pairs:
-            r = compare(rec, repf)
-            log("%s vs recording: %s" % (os.path.basename(repf), r))
-            if result is None or (result.startswith("IDENTICAL") and not r.startswith("IDENTICAL")):
-                result = r
-    skip = {n1, n2}
-    if check and result and result.startswith("IDENTICAL"):
-        # per-instance model logs etc. written under the old run dir
+        # Retain comparisons of additional model-created logs, but never
+        # infer the list of *required* outputs from what replay produced.
         for name in sorted(os.listdir(outdir)):
             rec = os.path.join(man["rundir"], name)
             rep = os.path.join(outdir, name)
-            if name in skip or name in ("cmdline.txt", "result.txt") or not os.path.isfile(rep) \
-                    or not os.path.isfile(rec) or not name.endswith((".log", ".txt")):
-                continue
-            r = compare(rec, rep)
-            log("  %s: %s" % (name, r))
-            if not r.startswith("IDENTICAL"):
-                result = "%s DIFFERENT: %s" % (name, r)
+            if (name not in (n1, n2, "cmdline.txt", "result.txt")
+                    and name.endswith((".log", ".txt"))
+                    and os.path.isfile(rep) and os.path.isfile(rec)):
+                pairs.setdefault(rep, (rec, False))
+        compared = False
+        for rep, (rec, diagnostics) in pairs.items():
+            ok, detail = compare(rec, rep, diagnostics)
+            name = os.path.relpath(rep, outdir)
+            log("%s vs recording: %s" % (name, detail))
+            if ok is not None:
+                compared = True
+                if not ok and mismatch is None:
+                    mismatch = "%s: %s" % (name, detail.splitlines()[0])
+        if not compared:
+            mismatch = "no recorded output to compare (use --no-check to replay without checking)"
+            log(mismatch)
     with open(os.path.join(outdir, "result.txt"), "w") as f:
-        f.write("replay rc=%d%s\n" % (rc, (" check=" + result.split("\n")[0]) if result else ""))
-    return 0 if rc == 0 and (result is None or result.startswith(("IDENTICAL", "no comp"))) else 1
+        verdict = " check=" + (mismatch or "IDENTICAL") if check else ""
+        f.write("replay rc=%d%s\n" % (rc, verdict))
+    return 0 if rc == 0 and mismatch is None else 1
 
 
 def replay_in_harness(exe, args):
@@ -732,7 +801,7 @@ def replay_in_harness(exe, args):
     man = json.load(open(os.path.join(rr, "manifest.json")))
     with open(os.path.join(rr, "replayed-by"), "a") as f:
         f.write(rundir + "\n")
-    replay_args = build_replay_args(rr, man, os.path.realpath(rundir))
+    replay_args = build_replay_args(rr, man, rundir, log_mapping(man, rundir))
     rexe = man["exe"] if os.path.exists(man["exe"]) else exe
     log("replaying %s (recorded %s) instead of this command line" % (rr, time.ctime(man["start"])))
     os.environ["FSC_RR_ACTIVE"] = "replay"
