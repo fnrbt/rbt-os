@@ -18,8 +18,9 @@ module Ops =
 
         // MAC_CONFIG_CMD v2 (MAC_CONF_GROUP 0x08): id_and_color, action, mac_type, local_mld_addr,
         // filter_flags, wifi_gen, nic_not_ack_enabled, client{is_assoc, ..., assoc_id, ...}
-        fw.On(Grp.MAC_CONF, 0x08, fun c ->
-            expect c 52
+        let fh = fw.Trans.Opts.FhBoot
+        fw.On((if fh then Grp.LONG else Grp.MAC_CONF), (if fh then 0x28 else 0x08), fun c ->
+            expect c (if fh then 148 else 52)
             let id = int (Le.u32 c.Data 0 &&& 0xFFu)
             let action = Le.u32 c.Data 4
             match action with
@@ -30,10 +31,11 @@ module Ops =
                     | _ -> let v = { Id = id; Type = 0; Addr = null; FilterFlags = 0u; Assoc = false; Aid = 0; Bssid = null } in radio.Vifs.[id] <- v; v
                 if action = 1u && radio.Vifs.ContainsKey id && not (isNull v.Addr) then fw.Error($"MAC_CONFIG: ADD of existing MAC {id}")
                 v.Type <- int (Le.u32 c.Data 8)
-                v.Addr <- c.Data.[12..17]
-                v.FilterFlags <- Le.u32 c.Data 20
-                v.Assoc <- c.Data.[36] <> 0uy
-                v.Aid <- int (Le.u16 c.Data 40)
+                if fh then v.Bssid <- c.Data.[24..29]
+                v.Addr <- if fh then c.Data.[16..21] else c.Data.[12..17]
+                v.FilterFlags <- Le.u32 c.Data (if fh then 52 else 20)
+                v.Assoc <- c.Data.[if fh then 100 else 36] <> 0uy
+                v.Aid <- int (Le.u16 c.Data (if fh then 136 else 40))
                 if not v.Assoc then radio.DropPower id
             | 3u ->
                 radio.DropPower id
@@ -55,36 +57,41 @@ module Ops =
         // LINK_CONFIG_CMD v2: link context (phy context, bssid, rates, HT/HE params ...)
         fw.On(Grp.MAC_CONF, 0x09, fun c -> expect c 208; ok)
 
-        // SCAN_REQ_UMAC v15/v17 share the layout (v17 adds 6 GHz PSD).
+        // v7: 48-byte prefix, channel capacity from TLV 31, 12-byte
+        // schedule and v1 probe template. v15/v17 share a fixed layout.
         fw.On(Grp.LONG, 0x0d, fun c ->
-            let v = fw.Ucode.CmdVer(Grp.LONG, 0x0d, 0)
-            if v <> (if fw.Trans.Opts.Cc then 15 else 17) then fw.Error($"SCAN_REQ_UMAC v{v} not modelled")
-            expect c 1940
-            if c.Data.Length < 1940 then ok
+            let v = fw.Ucode.CmdVer((if fh then Grp.LEGACY else Grp.LONG), 0x0d, 0)
+            if v <> (if fh then 7 elif fw.Trans.Opts.Cc then 15 else 17) then fw.Error($"SCAN_REQ_UMAC v{v} not modelled")
+            let capacity = if fh then fw.Ucode.NumScanChannels else 67
+            let pp = if fh then 48 + 8 * capacity + 12 else 596
+            let size = if fh then pp + 528 + 680 else 1940
+            expect c size
+            if c.Data.Length < size then ok
             else
             let d = c.Data
-            let uid = Le.u32 d 0
-            let gflags = int (Le.u16 d 8)
-            let macId = int d.[11]
-            let activeDwell = int d.[12]
-            let passiveDwell = int d.[40]
+            let uid = Le.u32 d (if fh then 4 else 0)
+            let gflags = int (Le.u16 d (if fh then 12 else 8))
+            let macId = int d.[if fh then 15 else 11]
+            let activeDwell = int d.[if fh then 16 else 12]
+            let passiveDwell = int d.[if fh then 17 else 40]
             let count = int d.[45]
+            if count > capacity then fw.Error $"scan channel count {count} exceeds {capacity}"
             let chans =
                 [ for i in 0 .. count - 1 do
                     let o = 48 + 8 * i
                     let flags = Le.u32 d o
                     let num = int d.[o + 4]
-                    let code = if v < 17 then int d.[o + 5] else int (flags >>> 30)
+                    let code = if fh then (if num <= 14 then 1 else 0) elif v < 17 then int d.[o + 5] else int (flags >>> 30)
                     let band = match code with 1 -> Band.B2G4 | 0 -> Band.B5G | _ -> Band.B6G
                     if fw.Trans.Opts.Cc && code > 1 then fw.Error "AX200 cannot scan 6 GHz"
                     yield Channel.make band num, flags ]
-            let pp = 596
             let seg o = int (Le.u16 d o), int (Le.u16 d (o + 2))
             let hdr = seg pp
-            let bands = [| seg (pp + 4); seg (pp + 8); seg (pp + 12) |]
-            let common = seg (pp + 16)
-            let buf = d.[pp + 20 .. pp + 20 + 511]
-            let ssidBase = pp + 532 + 4
+            let bands = [| seg (pp + 4); seg (pp + 8); (if fh then (0, 0) else seg (pp + 12)) |]
+            let start = pp + (if fh then 16 else 20)
+            let common = seg (start - 4)
+            let buf = d.[start .. start + 511]
+            let ssidBase = start + (if fh then 512 else 516)
             let ssids =
                 [ for i in 0 .. 19 do
                     let o = ssidBase + 34 * i
@@ -93,7 +100,7 @@ module Ops =
                 { Uid = uid; Channels = chans; Ssids = ssids; Template = (buf, hdr, bands, common)
                   ActiveDwellMs = (if activeDwell = 0 then 20 else activeDwell)
                   PassiveDwellMs = (if passiveDwell = 0 then 110 else passiveDwell)
-                  ForcePassive = gflags &&& (1 <<< 11) <> 0
+                  ForcePassive = gflags &&& (if fh then 8 else 1 <<< 11) <> 0
                   MacId = macId }
             if fw.Trans.Opts.Verbose then
                 fw.Log 0 ($"scan uid {uid} {count} channels, {ssids.Length} SSIDs, dwell {job.ActiveDwellMs}/{job.PassiveDwellMs} ms, gflags 0x{gflags:x}")

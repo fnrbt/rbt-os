@@ -585,16 +585,14 @@ let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: 
 // Board composition: bind the specifically granted Intel and MT7922 resources.
 // A test is an ordinary control peer of exactly one station, not a global admin.
 let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) =
-    // Match a station-capable device first. AC 8xxx can probe INIT and NVM
-    // but must not publish a station or start a test client without runtime FW.
-    let station = pciFindIds [| 0x27238086; 0x27258086; 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086; 0x54F08086; 0x7F708086 |] 0
-    let iwl = if station >= 0 then station else pciFindIds [| 0x24F38086; 0x24F48086; 0x24FD8086 |] 0
+    let iwl = pciFindIds [| 0x27238086; 0x27258086; 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086; 0x54F08086; 0x7F708086
+                            0x24F38086; 0x24F48086; 0x24FD8086 |] 0
     let mt = pciFindId 0x14C3 0x0616 0
     let iwlScript = wifiScript "opt/fsc/wifitest/iwl"
     let mtScript = wifiScript "opt/fsc/wifitest/mt7922"
     let startIwl = iwl >= 0 && ndPortValid iwlNet
     let startMt = mt >= 0 && ndPortValid mtNet
-    let onlyIwl = startIwl && station >= 0 && iwlScript <> "" && mtScript = "" && netEndpointValid app
+    let onlyIwl = startIwl && iwlScript <> "" && mtScript = "" && netEndpointValid app
     let onlyMt = startMt && mtScript <> "" && iwlScript = "" && netEndpointValid app
     if startIwl then
         wifiStart "iwl" (wifiResource iwl) iwlNet iwlFw (if onlyIwl then Some app else None) iwlScript iwlMain

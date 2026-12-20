@@ -48,7 +48,7 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     let pnvm = opts.Pnvm |> Option.map (Ucode.pnvmPayloads opts)
     do
         if opts.FhBoot then
-            if ucode.Major <> 36u || ucode.InitSections.IsEmpty || ucode.Iml.Length <> 0 then
+            if ucode.Major <> 36u || ucode.InitSections.IsEmpty || ucode.Sections.IsEmpty || ucode.Iml.Length <> 0 then
                 failwith $"firmware {ucode.Path} lacks API 36 split INIT/RT images"
         elif ucode.HwType.Length < 4 || Le.u16 ucode.HwType 0 <> opts.MacType ||
              Le.u16 ucode.HwType 2 <> (if opts.Cc then 0x10A else 0x10D) then
@@ -92,7 +92,7 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
         // LMAC1: version + the debug pointers this image declares (LMAC_DEBUG_ADDRS TLV);
         // LMAC2 absent on SO/GF (no CDB): all zero.
         w.U32(ucode.Major).U32(ucode.Minor)
-         .U8(if opts.FhBoot then 9 else 0).U8(1).U8(0).U8(0)
+         .U8(if trans.FhInit then 9 else 0).U8(1).U8(0).U8(0)
          .U32(0u)                                              // timestamp
          .Bytes(ucode.LmacDbg) |> ignore
         if ver >= 6 then w.Zero(48) |> ignore
@@ -157,8 +157,9 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
         cmdCount <- cmdCount + 1
         let c = { Group = group; Cmd = cmd; Ver = ver; Seq = seq; Data = data }
         if opts.TraceCmds then log 0 ($"cmd {c.Name} ({group:x}.{cmd:x2}) v{ver} seq 0x{seq:x4} len {data.Length}")
+        let lookup = if opts.FhBoot && group = Grp.LEGACY then Grp.LONG else group
         let res =
-            match handlers.TryGetValue((group, cmd)) with
+            match handlers.TryGetValue((lookup, cmd)) with
             | true, h ->
                 try h c
                 with ex ->

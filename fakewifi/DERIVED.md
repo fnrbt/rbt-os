@@ -14,7 +14,7 @@ runs use the distribution driver, not a patched copy.
 
 | platform | firmware | behaviour and source |
 |---|---|---|
-| `8260`, `8265` | `8000C-36`, `8265-36` | INIT probe only. FH service-channel transfers, section progress and command TFDs follow `pcie/gen1_2/trans.c` and `iwl-fh.h`. Both CPU banks are compared to the supplied INIT image. ALIVE v3 and cache reads use `fw/api/alive.h` and `fw/api/nvm-reg.h`. The extended NVM sections are synthetic, with two chains, dual-band 11ac and the configured MAC, following `iwl-nvm-parse.c`. No runtime association or data path. |
+| `8260`, `8265` | `8000C-36`, `8265-36` | Dual-band station. FH service-channel transfers, section progress and TFDs follow `pcie/gen1_2/trans.c` and `iwl-fh.h`. Both CPU banks are checked against each supplied image (INIT and runtime); runtime paging follows `fw/paging.c`. ALIVE v3 and cache reads use `fw/api/alive.h` and `fw/api/nvm-reg.h`. Extended NVM (two chains, dual-band 11ac, configured MAC) and the calibration records replayed per `iwl-phy-db.c` are synthetic. Legacy PHY/MPDU notifications and TX responses follow `mvm/rx.c`, `mvm/tx.c` and `fw/api/{rx,tx}.h`. |
 | `ax200` | `cc-a0-77` | Dual-band station. Context v1 and the DRAM map follow `pcie/ctxt-info.c`; no IML or PNVM. The 45.6 ms ALIVE delay comes from the AX200 trace. The v4 NVM response keeps the fixed 110-slot layout but advertises only the 2.4 and 5 GHz channels. |
 | `ax210`, `adl-p`, `adl-s` | `ty-a0-gf-a0-89`, `so-a0-gf-a0-89` | Tri-band station. Context v2, IML and PNVM; timing estimates below. |
 

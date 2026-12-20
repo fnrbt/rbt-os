@@ -17,6 +17,17 @@ module Mvm =
         let expectLen (c: HostCmd) (n: int) =
             if c.Data.Length <> n then fw.Error($"{c.Name}: payload {c.Data.Length} bytes, firmware expects {n}")
         let mutable mcc = "00"
+        // Synthetic PHY DB records, as opaque to the host as real calibration
+        // results. Require their exact replay (including both channel groups).
+        let calibration =
+            if opts.FhBoot then
+                [| for typ in [1; 2; 4; 5] ->
+                    LeWriter().U16(typ).U16(8).U16(0).U16(51).U32(uint32 (opts.DeviceId + typ)).ToArray() |]
+            else Array.empty
+        let mutable replay = 0
+        let mutable paged = false
+        let mutable calibrated = false
+        fw.StopHooks.Add(fun () -> replay <- 0; paged <- false; calibrated <- false)
 
         // SYSTEM_GROUP INIT_EXTENDED_CFG_CMD: iwl_init_extended_cfg_cmd { init_flags }
         fw.On(Grp.SYSTEM, 0x03, fun c -> expectLen c 4; ok)
@@ -46,7 +57,32 @@ module Mvm =
                 let w = LeWriter().U16(offset).U16(n).U16(section).U16(if n = 0 then 1 else 0)
                 if n > 0 then w.Bytes(Le.sub b offset n) |> ignore
                 Resp(w.ToArray()))
-            fw.On(Grp.LEGACY, 0x98, fun c -> expectLen c 4; ok)
+            fw.On(Grp.LONG, 0x4f, fun c ->
+                expectLen c 144
+                let _, _, pages = Ucode.dramLayout u
+                let css, data = pages.[0].Data, pages.[1].Data
+                let n = (data.Length + 32767) / 32768
+                let flags = 0x300 ||| (data.Length / 4096 - 8 * (n - 1))
+                let matches i (src: byte[]) off size =
+                    let a = uint64 (Le.u32 c.Data (12 + i * 4)) <<< 12
+                    a <> 0UL && fw.Trans.DmaRead(a, size).AsSpan().SequenceEqual(src.AsSpan(off, size))
+                paged <- not fw.Trans.FhInit && Le.i32 c.Data 0 = flags && Le.i32 c.Data 4 = 15 &&
+                         Le.i32 c.Data 8 = n && matches 0 css 0 css.Length
+                for i = 0 to n - 1 do
+                    let off = i * 32768
+                    paged <- paged && matches (i + 1) data off (min 32768 (data.Length - off))
+                if not paged then fw.Error "RT paging DMA mismatch"
+                else fw.Log 0 $"RT paging verified: CSS + {n} blocks"
+                ok)
+            fw.On(Grp.LONG, 0x6c, fun c ->
+                if not paged || replay >= calibration.Length || calibration.[replay] <> c.Data then
+                    fw.Error "PHY_DB: unexpected calibration section"
+                else replay <- replay + 1
+                ok)
+            fw.On(Grp.DATA_PATH, 0x00, fun c ->
+                expectLen c 4
+                if not calibrated || Le.u32 c.Data 0 <> 0u then fw.Error "DQA: runtime PHY or command queue not ready"
+                ok)
         // INIT_COMPLETE follows NVM_ACCESS_COMPLETE on unified devices, but
         // PHY_CONFIGURATION_CMD on the older split INIT image.
         let initComplete () =
@@ -60,7 +96,14 @@ module Mvm =
         fw.On(Grp.LEGACY, 0x6a, fun c ->
             let v = u.CmdVer((if opts.FhBoot then Grp.LEGACY else Grp.LONG), 0x6a, 1)
             expectLen c (if v >= 3 then 28 else 12)
-            if opts.FhBoot then initComplete ()
+            if fw.Trans.FhInit then
+                for section in calibration do fw.Notify(Grp.LEGACY, 0x6b, section)
+                initComplete ()
+            elif opts.FhBoot then
+                if not paged || replay <> calibration.Length then fw.Error "RT missing paging or PHY DB"
+                else
+                    calibrated <- true
+                    fw.Log 0 "RT PHY DB verified"
             ok)
         // NVM_GET_INFO: iwl_nvm_get_info_rsp (v4 with API_REGULATORY_NVM_INFO)
         fw.On(Grp.REG_NVM, 0x02, fun c ->
@@ -107,14 +150,23 @@ module Mvm =
                 w.U16(0).U32(cap).U16(0).U16(0).U8(src).Zero(3) |> ignore
             elif u.HasCapa 89 then
                 w.U16(int cap).U16(0).U16(0).U8(src).Zero(3) |> ignore
+            elif opts.FhBoot then w.U8(int cap).U8(src).U16(0).U16(0) |> ignore
             else fw.Error($"MCC_UPDATE response v{rv} not modelled")
-            let n = if opts.Cc then Regd.ch2g.Length + Regd.ch5g.Length else prof.Length
+            let n = if opts.Cc || opts.FhBoot then Regd.ch2g.Length + Regd.ch5g.Length else prof.Length
             w.U32(uint32 n) |> ignore
             for i = 0 to n - 1 do w.U32(prof.[i]) |> ignore
             if opts.Verbose then fw.Log 0 ($"MCC '{s}' -> '{newMcc}'")
             Resp(w.ToArray()))
+        if opts.FhBoot then
+            // iwl_shared_mem_cfg_v2: 8 TX FIFOs, 2 RX FIFOs, 6 internal.
+            let shared _ =
+                let w = LeWriter().U32(0x800000u).U32(0x30000u).Zero(8).U32(0xa10000u)
+                for _ = 1 to 8 do w.U32(0x5000u) |> ignore
+                Resp(w.U32(0xc000u).U32(0x4000u).U32(0xa08000u).U32(0x6000u).U32(0xa60000u).Zero(28).ToArray())
+            fw.On(Grp.LONG, 0x25, shared)
+            fw.On(Grp.SYSTEM, 0, shared)
         // SYSTEM_GROUP SHARED_MEM_CFG_CMD: iwl_shared_mem_cfg (v4), one LMAC
-        fw.On(Grp.SYSTEM, 0x00, fun c ->
+        if not opts.FhBoot then fw.On(Grp.SYSTEM, 0x00, fun c ->
             let w = LeWriter()
             w.U32(0x00800000u).U32(0x00030000u)                   // shared mem addr/size
              .U32(0x00800000u).U32(0x00010000u)                   // sample buff
@@ -165,7 +217,14 @@ module Mvm =
             if n >= 0 && c.Data.Length <> n then fw.Error($"{c.Name}: payload {c.Data.Length} bytes, firmware expects {n}")
         for (k, n) in configCmds do
             let (g, cmd) = k
-            fw.On(g, cmd, fun c -> expect c n; ok)
+            let len =
+                if not fw.Trans.Opts.FhBoot || g <> Grp.LONG then n
+                elif cmd = 0x0c then 36 + fw.Ucode.NumScanChannels
+                elif cmd = 0xd2 then 44
+                else n
+            fw.On(g, cmd, fun c -> expect c len; ok)
+        if fw.Trans.Opts.FhBoot then
+            fw.On(Grp.LONG, 0x6e, fun c -> expect c 608; ok) // scan offload profiles
         // ECHO_CMD: echoed back (empty)
         fw.On(Grp.LONG, 0x03, fun _ -> Resp [||])
         // RFH_QUEUE_CONFIG_CMD v1: the RSS RX queues

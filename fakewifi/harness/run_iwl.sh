@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux oracle for Intel AC 8260/8265 INIT and AX200/210/211 stations: boot a guest with
+# Linux oracle for Intel AC 8260/8265 and AX200/210/211 stations: boot a guest with
 # the host's iwlwifi/iwlmvm (+ cfg80211/mac80211, iw, wpa_supplicant) on the
 # fsc-pci-model device (+ QEMU user-net as the APs' uplink), run the Wi-Fi
 # acceptance sequence (iwl_guest.sh), then judge with iwl_verdict.py.
@@ -14,7 +14,7 @@
 #   TESTS       space list (default "probe up scan"); auth-recovery tests WPA2 and WPA3
 #               power tests dynamic PS, TIM delivery and RF kill/recovery (ICOUNT=off)
 #   MODEL_ARGS  extra model args
-#   SCAN_EXPECT SSIDs the scan must list (default: the 4 default-environment APs)
+#   SCAN_EXPECT SSIDs the scan must list (default: 3 dual-band or 4 tri-band APs)
 #   MODPARAMS   extra iwlwifi module params (e.g. swcrypto=1)
 #   TIMEOUT     VM slot watchdog budget in seconds (default 900, plus b's grace period)
 # The CNVi function sits at 00:14.3 like on the real PCH, so (as there) a
@@ -34,10 +34,7 @@ MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
 PLATFORM="${IWL_PLATFORM:-${PLATFORM:-adl-p}}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
-case "$PLATFORM" in
-    8260|8265) TESTS="${TESTS:-probe}" ;; # split INIT; no runtime radio yet
-    *) TESTS="${TESTS:-probe up scan}" ;;
-esac
+TESTS="${TESTS:-probe up scan}"
 TIMEOUT="${TIMEOUT:-900}"
 source "$ROOT/scripts/timescale.sh"
 ts_scale TIMEOUT
@@ -53,7 +50,7 @@ source "$ROOT/fakewifi/harness/iwl_platform.sh"
 iwl_platform "$PLATFORM" || exit 2
 FWN=$WF_UCODE
 PNVM=$WF_PNVM
-if [[ $PLATFORM = ax200 ]]; then SCAN_EXPECT=${SCAN_EXPECT-'fsc-open fsc-wpa2 fsc-wpa3'}; fi
+if [[ -z $PNVM ]]; then SCAN_EXPECT=${SCAN_EXPECT-'fsc-open fsc-wpa2 fsc-wpa3'}; fi
 FWD="$FW_DIR/intel/iwlwifi"
 
 KC="${VMLINUZ:-/boot/vmlinuz-$KVER}"

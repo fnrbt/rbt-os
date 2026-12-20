@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# iwl: Intel 8260/8265 (INIT probe), AX200/AX210/AX211 station plus its simulated
+# iwl: Intel 8260/8265, AX200/AX210/AX211 station plus its simulated
 # Air (4 APs: fsc-open 2.4 GHz, fsc-wpa2 / fsc-wpa3 5 GHz, fsc-6g) bridged to
 # its own QEMU user-net (10.0.8.0/24); the smoke test only uses its DHCP and gateway.
 # OS mode: the fsc OS Wi-Fi stack (os/wifi.fs class, os/wlan.fs 802.11 layer,
@@ -66,8 +66,7 @@ dev_qemu_args() {
     printf '%s\n' -fw_cfg "name=opt/fsc/wifitest/iwl,string=$WF_STEPS"
 }
 dev_os_done() {
-    if [[ $WF_PLATFORM = 826? ]]; then echo '\[IWL\] (split INIT probe complete|ERROR:)'
-    else echo '\[WIFITEST\] done ok='; fi
+    echo '\[WIFITEST\] done ok=|\[IWL\] (bring-up FAILED|ERROR:)'
 }
 dev_os_env() { printf '%s\n' ICOUNT=off OS_TIMEOUT=900 POST_READY_MAX=900; }
 dev_os_check() {
@@ -82,13 +81,12 @@ dev_os_check() {
     grep -aqF "$WF_VERIFY" "$DEV_DIR/model.log" || { echo "missing $WF_VERIFY"; return 1; }
     grep -aq '\[IWL\] ALIVE' "$s" || { echo "firmware never reported ALIVE"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
     if [[ $WF_PLATFORM = 826? ]]; then
-        grep -aiqF "[IWL] split INIT probe complete, NVM MAC $WF_MAC " "$s" ||
-            { echo "no verified split INIT MAC"; return 1; }
-        if grep -aqE '\[IWL\] (ERROR:|serving wlan)' "$s" || grep -aqiE '(^|\] )error:' "$DEV_DIR/model.log"; then
-            echo "unexpected station or protocol error"; return 1
-        fi
-        echo "$WF_MODEL: split INIT upload, ALIVE v3 and NVM MAC $WF_MAC (probe only)"
-        return 0
+        grep -aiqF "[IWL] NVM MAC $WF_MAC" "$s" || { echo "wrong split INIT MAC"; return 1; }
+        for marker in "$WF_MODEL INIT DMA verified:" 'RT paging verified:' 'RT PHY DB verified'; do
+            grep -aqF "$marker" "$DEV_DIR/model.log" || { echo "missing $marker"; return 1; }
+        done
+        grep -aqF '[IWL] ALIVE split RT v3' "$s" || { echo "no runtime ALIVE"; return 1; }
+        if grep -aqF '[IWL] ERROR:' "$s"; then echo "driver reported error"; return 1; fi
     fi
     grep -aq '\[WIFITEST\] done ok=' "$s" || { echo "test client did not finish"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
     local expected="fsc-open fsc-wpa2 fsc-wpa3"

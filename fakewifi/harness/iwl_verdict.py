@@ -44,6 +44,8 @@ def power_errors(w, model, mt=False, rfkill=True):
         r"AX200 context v1 verified:" if "AX200 8086:2723" in model else r"PNVM verified:",
         r"device PS allowed=True",
     ]
+    if not mt and "INIT DMA verified:" in model:
+        boot = [r"RT DMA verified:", r"RT paging verified:", r"RT PHY DB verified", r"device PS allowed=True"]
     cycle = [
         r"ap\[fsc-wpa2\]: .*4-way handshake complete",
         r"BSS_INFO 0 PS True" if mt else r"MAC PM mac=\d+ enabled=True .*keep=25 rx=100000 tx=100000",
@@ -99,7 +101,7 @@ def main():
         if mt:
             if "[MT7922] ERROR:" in serial:
                 fails.append("MT7922 driver error")
-        elif serial.count("[IWL] ALIVE") != (2 if rfkill else 1) or "[IWL] ERROR:" in serial:
+        elif serial.count("[IWL] ALIVE") - serial.count("[IWL] ALIVE split INIT") != (2 if rfkill else 1) or "[IWL] ERROR:" in serial:
             fails.append("unexpected firmware restart count or driver error")
         leases = 1 if a.scenario == "roam" else 2
         if serial.count("[WIFITEST] dhcp ip ") != leases or serial.count("[WIFITEST] tcp echo") != 2:
@@ -158,6 +160,12 @@ def main():
         elif image in ("8000C-36.ucode", "8265-36.ucode"):
             if "INIT DMA verified:" not in model:
                 fails.append("model did not verify the split INIT upload")
+            if set(a.tests.split()) - {"probe"}:
+                for marker in ("RT DMA verified:", "RT paging verified:", "RT PHY DB verified"):
+                    if marker not in model:
+                        fails.append(f"split firmware: missing {marker}")
+            if re.search(r"^\[scan\]\s+freq: (?:59[5-9]|6\d\d|71[0-2])\d", serial, re.M):
+                fails.append("AC 826x reported a 6 GHz channel")
         elif "PNVM verified:" not in model:
             fails.append("model did not verify PNVM payloads")
     info = [l for l in lines if "iwlwifi" in l][:30]

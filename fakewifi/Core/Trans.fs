@@ -98,13 +98,20 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     let rd k = match csr.TryGetValue k with | true, v -> v | _ -> 0u
 
     let hwRev = (uint32 opts.MacType <<< 4) ||| (if opts.MacType = 0x20 then 2u else 0u)
-    // 8000 family: the service channel uploads the signed INIT banks, not
-    // their paging section. Track both byte and section progress independently.
-    let initBanks =
-        ucode.InitSections |> List.takeWhile (fun s -> s.Offset <> 0xAAAABBBBu) |> List.toArray
+    // 8000 family: either signed image may be uploaded after reset. Identify
+    // it by its CSS bytes, not by an assumed sequence of INIT and RT boots.
+    let banks sections =
+        if opts.FhBoot then sections |> List.takeWhile (fun s -> s.Offset <> 0xAAAABBBBu) |> List.toArray
+        else Array.empty
+    let initBanks = banks ucode.InitSections
+    let runtimeBanks = banks ucode.Sections
+    let mutable fhBanks = initBanks
     let mutable fhIndex = 0
     let mutable fhPos = 0
     let mutable fhMaskLoaded = 0u
+    // Gen1 writes HBUS_TARG_WRPTR to set the start index before enabling
+    // the scheduler. Do not consume TFDs until SCD_QUEUE_CFG arrives.
+    let fhWrite = if opts.FhBoot then Array.create 32 -1 else Array.empty
     let mutable fhReleased = false
     let defaultPrph () =
         prph.Clear()
@@ -156,6 +163,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             q.Enabled <- false; q.Ridx <- 0; q.Widx <- 0; q.Closed <- 0; q.Pending.Clear()
             q.FreeBase <- 0UL; q.UsedBase <- 0UL; q.SttsAddr <- 0UL; q.Size <- 0
         txq.Clear()
+        if opts.FhBoot then Array.fill fhWrite 0 fhWrite.Length -1
         cmdQ <- None
         fwRunning <- false
         booting <- false
@@ -346,7 +354,17 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                     Le.u16 tfd o, Le.u64 tfd (o + 2)
             tbLens.Add len
             parts.Add(dmaRead addr len)
-        Array.concat parts, List.ofSeq tbLens
+        let data = Array.concat parts
+        if fh && q.Id <> 0 && data.Length >= 60 then
+            let scratch = uint64 (Le.u32 data 48) ||| (uint64 data.[52] <<< 32)
+            let tb0 = uint64 (Le.u32 tfd 4) ||| (uint64 (tfd.[8] &&& 15uy) <<< 32)
+            if scratch <> tb0 + 12UL then errors.Add $"TX q{q.Id}: invalid scratch pointer"
+            let mic = if data.[21] &&& 7uy = 2uy then 8 else 0
+            let expected = ((Le.u16 data 4 + 8 + mic + 3) / 4) ||| (Le.u8 data 20 <<< 12)
+            let correct offset = Le.u16 (dmaRead (q.BcBase + uint64 (2 * offset)) 2) 0 = expected
+            if not (correct idx) || (idx < 64 && not (correct (idx + 256))) then
+                errors.Add $"TX q{q.Id}: invalid SCD byte count at {idx}"
+        data, List.ofSeq tbLens
 
     member val OnHostCommand : (int -> int -> int -> int -> byte[] -> unit) = (fun _ _ _ _ _ -> ()) with get, set
     member val OnTx : (TxQueue -> int -> byte[] -> int list -> unit) = (fun _ _ _ _ -> ()) with get, set
@@ -358,6 +376,17 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     member _.Errors = errors
     member _.Warns = warns
     member _.FwRunning = fwRunning
+    member _.FhInit = opts.FhBoot && obj.ReferenceEquals(fhBanks, initBanks)
+    member this.FhQueue(id: int) =
+        let reg = if id < 16 then 0x19d0 + id * 4 elif id < 20 then 0x1bf0 + (id - 16) * 4 else 0x1b20 + (id - 20) * 4
+        let bc = (uint64 (this.Prph 0x2c08) <<< 10) + uint64 (id * 640)
+        let q = TxQueue(id, uint64 (rd reg) <<< 8, bc, 256)
+        if fhWrite.[id] < 0 then errors.Add $"TX q{id}: SCD enable before initial write pointer"
+        else
+            q.Read <- fhWrite.[id]
+            q.Write <- q.Read
+            fhWrite.[id] <- -1
+        q
     member _.RfKill = rfkillHw
     member _.RbBytes = rbBytes
     member _.PrphScratch = prphScratch
@@ -402,35 +431,40 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         let addr = uint64 (rd 0x1948) ||| (uint64 (ctrl >>> 28) <<< 32)
         let n = int (ctrl &&& 0x0fffffffu)
         let extended = dst >= 0x40000u && dst <= 0x57fffu
-        if not fhReleased || fhIndex >= initBanks.Length || n < 1 || n > 0x20000 ||
+        if not fhReleased || fhIndex >= fhBanks.Length || n < 1 || n > 0x20000 ||
            rd 0x1e28 <> 0x101003u || (this.Prph(0x1FF8) &&& 1u <> 0u) <> extended then
-            errors.Add($"invalid INIT service transfer {fhIndex} to 0x{dst:x}, n={n}")
+            errors.Add($"invalid FH service transfer {fhIndex} to 0x{dst:x}, n={n}")
         else
-            let sec = initBanks.[fhIndex]
+            let bytes = dmaRead addr n
+            if fhIndex = 0 && fhPos = 0 then
+                let css = runtimeBanks.[0].Data
+                fhBanks <- if n <= css.Length && bytes.AsSpan().SequenceEqual(css.AsSpan(0, n)) then runtimeBanks else initBanks
+            let sec = fhBanks.[fhIndex]
             if dst <> sec.Offset + uint32 fhPos || n > sec.Data.Length - fhPos ||
-               not ((dmaRead addr n).AsSpan().SequenceEqual(sec.Data.AsSpan(fhPos, n))) then
-                errors.Add($"INIT section {fhIndex}+{fhPos} DMA mismatch, dst=0x{dst:x} len={n}")
+               not (bytes.AsSpan().SequenceEqual(sec.Data.AsSpan(fhPos, n))) then
+                errors.Add($"FH section {fhIndex}+{fhPos} DMA mismatch, dst=0x{dst:x} len={n}")
             else
                 fhPos <- fhPos + n
                 raiseFh Csr.FH_D2S_CH0
 
     member private this.FhStatus(value: uint32) =
         let next = (fhMaskLoaded <<< 1) ||| 1u
-        if not fhReleased then errors.Add("INIT status before CPU release")
-        elif fhIndex < initBanks.Length && initBanks.[fhIndex].Offset = 0xffffccccu &&
+        if not fhReleased then errors.Add("FH status before CPU release")
+        elif fhIndex < fhBanks.Length && fhBanks.[fhIndex].Offset = 0xffffccccu &&
              value = 0xffffu && fhPos = 0 then
             fhIndex <- fhIndex + 1
             fhMaskLoaded <- value
-        elif fhIndex < initBanks.Length && fhPos = initBanks.[fhIndex].Data.Length && value = next then
+        elif fhIndex < fhBanks.Length && fhPos = fhBanks.[fhIndex].Data.Length && value = next then
             fhIndex <- fhIndex + 1
             fhPos <- 0
             fhMaskLoaded <- next
-        elif value = 0xffffffffu && fhIndex = initBanks.Length && fhPos = 0 && rxq.[0].Enabled then
+        elif value = 0xffffffffu && fhIndex = fhBanks.Length && fhPos = 0 && rxq.[0].Enabled then
             fhReleased <- false
             fwRunning <- true
-            log 0 ($"{opts.Model} INIT DMA verified: {fhIndex - 1} sections, ALIVE v3")
+            let image = if this.FhInit then "INIT" else "RT"
+            log 0 ($"{opts.Model} {image} DMA verified: {fhIndex - 1} sections, ALIVE v3")
             this.OnFwStart()
-        else errors.Add($"bad INIT load status 0x{value:x} at section {fhIndex}+{fhPos}")
+        else errors.Add($"bad FH load status 0x{value:x} at section {fhIndex}+{fhPos}")
 
     member this.StartBoot() =
         if booting || fwRunning then
@@ -525,6 +559,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         if not (isNull bootTimer) then bootTimer.Dispose(); bootTimer <- null
         for q in rxq do q.Enabled <- false; q.Pending.Clear()
         txq.Clear()
+        if opts.FhBoot then Array.fill fhWrite 0 fhWrite.Length -1
         cmdQ <- None
 
     member this.PowerOn() = resetState true
@@ -575,6 +610,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                     let data, tbs = readTfd q ptrNow
                     q.Read <- (q.Read + 1) &&& opts.TxPtrMask
                     this.OnTx q ptrNow data tbs
+            | _ when opts.FhBoot -> fhWrite.[qid] <- ptr
             | _ -> warns.Add($"TX doorbell for unknown queue {qid} (0x{v:x})")
 
     // ---------------------------------------------------------------- registers

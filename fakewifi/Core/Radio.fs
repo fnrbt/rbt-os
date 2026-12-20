@@ -158,8 +158,20 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
     let deliver (frame: byte[]) (info: RxInfo) (macId: int) (status: uint32) =
         rxCount <- rxCount + 1L
         let tsf = uint64 (clock.NowNs() / 1000L)
-        let pkt = RxDesc.build fw.Trans.Opts.Cc frame info macId status RxDesc.INVALID_BAID (gp2 ()) tsf
-        fw.Notify(Grp.LEGACY, 0xc1, pkt, 0)
+        if fw.Trans.Opts.FhBoot then
+            // iwl_rx_phy_info followed by iwl_rx_mpdu_res_start, MPDU and
+            // trailing status. API 36 reports legacy rates as PLCP codes.
+            let low = info.Channel.Band = Band.B2G4
+            let phy = LeWriter().U8(8).Zero(3).U32(gp2 ()).U64(tsf).U32(0u)
+            phy.U16(if low then 0x33 else 0x30).U16(info.Channel.Number).Zero(4)
+               .U8(max 1 (-info.ChainRssiDbm.[0])).U8(max 1 (-info.ChainRssiDbm.[1])).Zero(26)
+               .U32(if low then 0x420au else 0x400du).U32(uint32 frame.Length).U8(1 <<< macId).U8(macId).U16(0) |> ignore
+            fw.Notify(Grp.LEGACY, 0xc0, phy.ToArray())
+            let pkt = LeWriter().U16(frame.Length).U16(0).Bytes(frame).U32(status).ToArray()
+            fw.Notify(Grp.LEGACY, 0xc1, pkt)
+        else
+            let pkt = RxDesc.build fw.Trans.Opts.Cc frame info macId status RxDesc.INVALID_BAID (gp2 ()) tsf
+            fw.Notify(Grp.LEGACY, 0xc1, pkt, 0)
 
     let ours (a: byte[]) = vifs.Values |> Seq.exists (fun v -> not (isNull v.Addr) && Mac.eq v.Addr a)
 
