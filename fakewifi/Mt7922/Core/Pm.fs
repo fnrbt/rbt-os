@@ -129,7 +129,9 @@ type StaPm(opts: MtOptions, clock: IDeviceClock, fw: Firmware, radio: Radio, mac
                 | Some b when b.Active ->
                     let bcnNs = int64 (max 10 s.BcnTu) * 1024_000L
                     // beacon loss
-                    if not s.LossReported && now - s.LastBeaconNs > int64 lossBeacons * bcnNs && not radio.Scanning then
+                    // Off-channel dwell does not count as missed home beacons.
+                    if radio.Scanning then s.LastBeaconNs <- now
+                    elif not s.LossReported && now - s.LastBeaconNs > int64 lossBeacons * bcnNs then
                         s.LossReported <- true
                         losses <- losses + 1
                         log 0 ($"beacon loss on bss {s.Idx} ({Le.mac b.Bssid 0}): no beacon for {(now - s.LastBeaconNs) / 1_000_000L} ms")

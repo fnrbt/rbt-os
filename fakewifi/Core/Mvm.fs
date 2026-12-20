@@ -20,17 +20,47 @@ module Mvm =
 
         // SYSTEM_GROUP INIT_EXTENDED_CFG_CMD: iwl_init_extended_cfg_cmd { init_flags }
         fw.On(Grp.SYSTEM, 0x03, fun c -> expectLen c 4; ok)
-        // REGULATORY_AND_NVM_GROUP NVM_ACCESS_COMPLETE: { reserved }.  The unified
-        // image then runs its init calibrations and reports INIT_COMPLETE_NOTIF.
+        // Split INIT reads the extended NVM section cache in 2 KiB chunks.
+        if opts.FhBoot then
+            let sw = LeWriter().U32(0xe39u).U16(0).U32(2u).ToArray()
+            let regulatory = Array.zeroCreate<byte> (2 * 0x508)
+            let profile = Regd.nvmDefault ()
+            for i = 0 to Regd.ch2g.Length + Regd.ch5g.Length - 1 do
+                Le.put16 regulatory (2 * i) (int profile.[i])
+            let addr = LeWriter().U16(0).Bytes(mac).ToArray()
+            let phy = LeWriter().U32(0x33000000u).U32(15u).ToArray()
+            fw.On(Grp.LEGACY, 0x88, fun c ->
+                expectLen c 8
+                if Le.u16 c.Data 0 <> 0 then fw.Error "only NVM cache reads are supported"
+                let section = Le.u16 c.Data 2
+                let offset = Le.u16 c.Data 4
+                let length = Le.u16 c.Data 6
+                let b =
+                    match section with
+                    | 1 -> sw
+                    | 3 -> regulatory
+                    | 11 -> addr
+                    | 12 -> phy
+                    | _ -> Array.empty
+                let n = min length (max 0 (b.Length - offset))
+                let w = LeWriter().U16(offset).U16(n).U16(section).U16(if n = 0 then 1 else 0)
+                if n > 0 then w.Bytes(Le.sub b offset n) |> ignore
+                Resp(w.ToArray()))
+            fw.On(Grp.LEGACY, 0x98, fun c -> expectLen c 4; ok)
+        // INIT_COMPLETE follows NVM_ACCESS_COMPLETE on unified devices, but
+        // PHY_CONFIGURATION_CMD on the older split INIT image.
+        let initComplete () =
+            fw.Trans.Clock.Schedule(fw.Trans.Clock.NowNs() + 2_000_000L, fun () ->
+                if fw.Alive then fw.Notify(Grp.LEGACY, 0x04, Array.zeroCreate 4)) |> ignore
         fw.On(Grp.REG_NVM, 0x00, fun c ->
             expectLen c 4
-            fw.Trans.Clock.Schedule(fw.Trans.Clock.NowNs() + 2_000_000L, fun () ->
-                fw.Notify(Grp.LEGACY, 0x04, Array.zeroCreate 4)) |> ignore
+            initComplete ()
             ok)
         // PHY_CONFIGURATION_CMD (v3: phy_cfg, calib_control{flow,event}, phy_specific_cfg{filter_cfg_chains[4]})
         fw.On(Grp.LEGACY, 0x6a, fun c ->
-            let v = u.CmdVer(Grp.LEGACY, 0x6a, 1)
+            let v = u.CmdVer((if opts.FhBoot then Grp.LEGACY else Grp.LONG), 0x6a, 1)
             expectLen c (if v >= 3 then 28 else 12)
+            if opts.FhBoot then initComplete ()
             ok)
         // NVM_GET_INFO: iwl_nvm_get_info_rsp (v4 with API_REGULATORY_NVM_INFO)
         fw.On(Grp.REG_NVM, 0x02, fun c ->
@@ -41,8 +71,11 @@ module Mvm =
             // mac sku: 2.4 + 5.2 + 11n + 11ac + 11ax
             w.U32(0x1Fu) |> ignore
             w.U32(3u).U32(3u) |> ignore                           // phy sku: tx/rx chains A+B
-            w.U32(1u).U32(uint32 Regd.count) |> ignore            // lar_enabled, n_channels
-            for f in Regd.nvmDefault () do w.U32(f) |> ignore
+            let n = if opts.Cc then Regd.ch2g.Length + Regd.ch5g.Length else Regd.count
+            w.U32(1u).U32(uint32 n) |> ignore
+            let profile = Regd.nvmDefault ()
+            // The v4 ABI always carries 110 slots, including on dual-band CC.
+            for i = 0 to profile.Length - 1 do w.U32(if i < n then profile.[i] else 0u) |> ignore
             Resp(w.ToArray()))
         // MCC_UPDATE_CMD (0xc8): iwl_mcc_update_cmd -> response per notif version
         fw.On(Grp.LEGACY, 0xc8, fun c ->
@@ -75,8 +108,9 @@ module Mvm =
             elif u.HasCapa 89 then
                 w.U16(int cap).U16(0).U16(0).U8(src).Zero(3) |> ignore
             else fw.Error($"MCC_UPDATE response v{rv} not modelled")
-            w.U32(uint32 prof.Length) |> ignore
-            for f in prof do w.U32(f) |> ignore
+            let n = if opts.Cc then Regd.ch2g.Length + Regd.ch5g.Length else prof.Length
+            w.U32(uint32 n) |> ignore
+            for i = 0 to n - 1 do w.U32(prof.[i]) |> ignore
             if opts.Verbose then fw.Log 0 ($"MCC '{s}' -> '{newMcc}'")
             Resp(w.ToArray()))
         // SYSTEM_GROUP SHARED_MEM_CFG_CMD: iwl_shared_mem_cfg (v4), one LMAC
@@ -105,6 +139,7 @@ module Mvm =
           (Grp.LONG, 0xf6), 8        // LDBG_CONFIG_CMD v7: iwl_ldbg_config_cmd { type, conf }
           (Grp.LONG, 0x98), 4        // TX_ANT_CONFIGURATION_CMD v1: { valid }
           (Grp.LONG, 0x9b), 8        // BT_CONFIG v6: iwl_bt_coex_cmd { mode, enabled_modules }
+          (Grp.LONG, 0x5d), 24       // BT_COEX_CI: primary and secondary channel inhibition maps
           (Grp.SYSTEM, 0x01), 8      // SOC_CONFIGURATION_CMD v2: { flags, latency }
           (Grp.REG_NVM, 0x01), -1    // LARI_CONFIG_CHANGE v8 (BIOS DSM/LARI bits)
           (Grp.PHY_OPS, 0x04), 20    // TEMP_REPORTING_THRESHOLDS_CMD v1: { num_temps, thresholds[8] }

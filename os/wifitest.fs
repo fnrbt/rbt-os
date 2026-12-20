@@ -200,14 +200,6 @@ let wtConnect (state0: WifiTestState) (p: KPtr) (n: int) =
         state0.wtOk <- state0.wtOk + 1
     else wtFailed state0 "connect"
 
-let wtEvCode (p: KPtr) (n: int) =
-    if n = 9 && kRd8 p 0<bytes> = 99 then 1                  // connected
-    elif n = 7 && kRd8 p 0<bytes> = 114 then 3               // roaming
-    elif n = 12 then 2                                // disconnected
-    elif n = 6 then 4                                 // rfkill
-    elif n = 10 then 14                               // rfkill-off
-    else 0
-
 let wtNum (p: KPtr) (n: int) =
     let mutable v = 0
     let mutable i = 0
@@ -227,6 +219,14 @@ let wtIs (p: KPtr) (n: int) (s: string) =
             if kRd8 p (i * 1<bytes>) <> int (s.[i]) then ok <- 0
             i <- i + 1
         ok
+
+let wtEvCode (p: KPtr) (n: int) =
+    if n = 9 && wtIs p n "connected" = 1 then 1
+    elif n = 7 && wtIs p n "roaming" = 1 then 3
+    elif n = 12 && wtIs p n "disconnected" = 1 then 2
+    elif n = 6 && wtIs p n "rfkill" = 1 then 4
+    elif n = 10 && wtIs p n "rfkill-off" = 1 then 14
+    else 0
 
 let wtCtl (state0: WifiTestState) (p: KPtr) (n: int) =
     putS "[ctl] "
@@ -585,15 +585,16 @@ let private wifiStart (name: string) (radio: WfRadioResource) (nd: NdPort) (fw: 
 // Board composition: bind the specifically granted Intel and MT7922 resources.
 // A test is an ordinary control peer of exactly one station, not a global admin.
 let wifiBoot (iwlNet: NdPort) (mtNet: NdPort) (app: NetEndpoint) (iwlFw: FwPort) (mtFw: FwPort) =
-    // Linux pcie/drv.c Ty/So group. The CNVi function alone doesn't identify
-    // its radio; iwlMain checks both the MAC and the RF before loading firmware.
-    let iwl = pciFindIds [| 0x27258086; 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086; 0x54F08086; 0x7F708086 |] 0
+    // Match a station-capable device first. AC 8xxx can probe INIT and NVM
+    // but must not publish a station or start a test client without runtime FW.
+    let station = pciFindIds [| 0x27238086; 0x27258086; 0x51F08086; 0x7AF08086; 0x51F18086; 0x7A708086; 0x54F08086; 0x7F708086 |] 0
+    let iwl = if station >= 0 then station else pciFindIds [| 0x24F38086; 0x24F48086; 0x24FD8086 |] 0
     let mt = pciFindId 0x14C3 0x0616 0
     let iwlScript = wifiScript "opt/fsc/wifitest/iwl"
     let mtScript = wifiScript "opt/fsc/wifitest/mt7922"
     let startIwl = iwl >= 0 && ndPortValid iwlNet
     let startMt = mt >= 0 && ndPortValid mtNet
-    let onlyIwl = startIwl && iwlScript <> "" && mtScript = "" && netEndpointValid app
+    let onlyIwl = startIwl && station >= 0 && iwlScript <> "" && mtScript = "" && netEndpointValid app
     let onlyMt = startMt && mtScript <> "" && iwlScript = "" && netEndpointValid app
     if startIwl then
         wifiStart "iwl" (wifiResource iwl) iwlNet iwlFw (if onlyIwl then Some app else None) iwlScript iwlMain

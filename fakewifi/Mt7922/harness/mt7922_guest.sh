@@ -270,6 +270,9 @@ if has ps; then
         # unicast echo requests (the AP buffers them and sets our TIM bit; we must wake)
         myip=$(ip -4 addr show $IF | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)
         mymac=$(cat /sys/class/net/$IF/address)
+        # The final foreground ping wakes the station. Allow its dynamic
+        # idle timeout to expire before injecting the broadcast.
+        sleep 1
         ctl "wired arp ${myip:-10.0.2.15}"
         # spaced in model time (the ctl bridge may deliver these in one burst): the ARP
         # first, alone in the AP's buffer, then the echo requests

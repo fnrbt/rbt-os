@@ -26,7 +26,10 @@ type WlanState = {
     mutable Rfkill: bool
     mutable Attempt: int
     mutable HoldLink: bool
+    mutable Managed: bool
+    mutable RetryShift: int
     mutable MinSecurity: int
+    mutable RequirePmf: bool
     mutable ExLo: int
     mutable ExHi: int
     mutable ScanDeadline: Deadline
@@ -57,6 +60,7 @@ type WlanState = {
     mutable Mfp: int
     mutable SuppActive: int
     mutable KeysPending: int
+    mutable EapolCookie: int
     mutable KeysInstalled: int
     mutable HandshakeDone: int
     mutable FrameBuf: KPtr
@@ -73,7 +77,10 @@ let private newWlanState ports =
       Rfkill = false
       Attempt = 0
       HoldLink = false
+      Managed = false
+      RetryShift = 0
       MinSecurity = wfSecOpen
+      RequirePmf = false
       ExLo = 0
       ExHi = 0
       WlanState.ScanDeadline = deadlineNever
@@ -104,6 +111,7 @@ let private newWlanState ports =
       Mfp = 0
       SuppActive = 0
       KeysPending = 0
+      EapolCookie = 0
       KeysInstalled = 0
       HandshakeDone = 0
       FrameBuf = kptrNull
@@ -239,6 +247,7 @@ let wlSConnected = 15
 let wlSScan = 16                       // connect scan
 let wlSSae = 17                        // SAE exchange through the supplicant
 let private wlSPort = 18               // waiting for driver to open the data port
+let private wlSRetry = 19              // disconnected, waiting for next directed scan
 
 let wlNextCookie (state0: WlanState) =
     state0.Cookie <- state0.Cookie + 1
@@ -343,18 +352,26 @@ let wlAssocIes (state0: WlanState) (p0: KPtr) =
         p <- p + Array.length rs
     p
 
+let private wlReassociating (state0: WlanState) =
+    state0.HoldLink && (state0.CurLo <> state0.ExLo || state0.CurHi <> state0.ExHi)
+
 let wlSendAssoc (state0: WlanState) =
     let b = kAdd state0.FrameBuf 24<bytes>
     kWr16 b 0<bytes> (wlB state0 state0.Cur 64 &&& 0x0431 ||| 1)  // ESS + privacy / short preamble / short slot as advertised
     kWr16 b 2<bytes> 10                               // listen interval
-    let n = wlAssocIes state0 (kAdd b 4<bytes>)
+    // Only the immediate handoff has a current AP. A join after the
+    // carrier has gone down is a new association, even in the same ESS.
+    let roam = wlReassociating state0
+    let fixedLen = if roam then 10 else 4
+    if roam then macPut (kAdd b 4<bytes>) state0.ExLo state0.ExHi
+    let n = wlAssocIes state0 (kAdd b (fixedLen * 1<bytes>))
     let rsnx = if state0.Sec = wfSecWpa3 && wlB state0 state0.Cur 88 = 1 then 3 else 0
     if rsnx <> 0 then
-        let x = kAdd b ((4 + n) * 1<bytes>)
+        let x = kAdd b ((fixedLen + n) * 1<bytes>)
         kWr8 x 0<bytes> ieRsnx
         kWr8 x 1<bytes> 1
         kWr8 x 2<bytes> 0x20
-    wlTxMgmt state0 0x00 (4 + n + rsnx) 0
+    wlTxMgmt state0 (if roam then fcReassocReq else fcAssocReq) (fixedLen + n + rsnx) 0
 
 // ---------------------------------------------------------------- connect state machine
 let wlSetStep (state0: WlanState) (st: int) (ms: int) =
@@ -383,7 +400,9 @@ let wlPick (state0: WlanState) (scan: int) (allowPrevious: bool) =
                 passwordLen > 0 && state0.Caps &&& wfCapPmf <> 0 &&
                 (band <> wfBand6 || wlB state0 i 88 = 1)
             else false
-        if sec >= state0.MinSecurity && supported && wlSsidMatches state0 i = 1 &&
+        if band >= wfBand2 && band <= wfBand6 && state0.Caps &&& (1 <<< band) <> 0 &&
+           sec >= state0.MinSecurity && supported && (not state0.RequirePmf || wlB state0 i 80 > 0) &&
+           wlSsidMatches state0 i = 1 &&
            last <> 0L && now - (last - 1L) < 30000L &&
            (scan = 0 || wlB state0 i 248 = scan) &&
            (allowPrevious || not (wlB state0 i 0 = state0.ExLo && wlB state0 i 8 = state0.ExHi)) then
@@ -402,6 +421,7 @@ let wlStartJoin (state0: WlanState) (i: int) =
     state0.IgtkMask <- 0
     kZero state0.PmfBuf 48<bytes>
     state0.KeysPending <- 0
+    state0.EapolCookie <- 0
     state0.KeysInstalled <- 0
     state0.HandshakeDone <- 0
     wlTag ()
@@ -436,7 +456,7 @@ let wlConnectScan (state0: WlanState) =
 let wlTryConnect (state0: WlanState) =
     let i = wlPick state0 0 false
     if i >= 0 then wlStartJoin state0 i
-    else wlConnectScan state0 |> ignore
+    elif not (wlConnectScan state0) then wlSetStep state0 wlSScan 500
 
 // ---------------------------------------------------------------- supplicant glue
 // WsStart tail: password | ssid | AP RSNE | own RSNE
@@ -558,25 +578,63 @@ let wlLeave (state0: WlanState) (keepLink: bool) =
     state0.HoldLink <- keepLink
     wlGoIdle state0
 
+let private wlForget (state0: WlanState) =
+    // Preserve a client's independent survey, but never attach the next
+    // network request to a directed scan for the previous SSID.
+    if state0.ScanReq <> 0 && not state0.ScanClient then
+        wlSendCookie state0 wfkScanAbort state0.ScanReq |> ignore
+        state0.ScanReq <- 0
+        state0.ScanDeadline <- deadlineNever
+    state0.Want <- 0
+    state0.Managed <- false
+    state0.RetryShift <- 0
+    state0.MinSecurity <- wfSecOpen
+    state0.RequirePmf <- false
+    state0.ExLo <- 0
+    state0.ExHi <- 0
+    kZero state0.WantSsid 136<bytes>
+
 let private wlGiveUp (state0: WlanState) (reason: int) =
     wlLeave state0 false
-    state0.Want <- 0
-    kZero state0.WantSsid 136<bytes>
+    wlForget state0
     wlEvent state0 wlEvFailed reason wfStIdle
+
+// Hold carrier only for the immediate same-ESS handoff. Once a survey
+// misses or a join fails, drop carrier and retry from fresh observations.
+// A never-authorized network still follows the bounded initial join policy.
+let private wlBackoff (state0: WlanState) =
+    if state0.HoldLink then
+        wlLeave state0 false
+        wlEvent state0 wlEvDisconnected 4 wfStIdle
+    let delay = 500 <<< state0.RetryShift
+    if state0.RetryShift < 5 then state0.RetryShift <- state0.RetryShift + 1
+    wlSetStep state0 wlSRetry delay
+
+let private wlRescan (state0: WlanState) =
+    if not (wlConnectScan state0) then
+        if state0.Managed then wlBackoff state0 else wlGiveUp state0 11
 
 let wlFailBss (state0: WlanState) =
     if state0.Cur >= 0 then wlBSet state0 state0.Cur 72 0
-    wlLeave state0 state0.HoldLink
     wlTag ()
     putS "connect attempt failed\n"
-    state0.Connects <- state0.Connects + 1
-    if state0.Want = 1 && state0.Connects < 6 then wlTryConnect state0
-    else wlGiveUp state0 5
+    if state0.Managed then
+        // Prefer a different candidate next time, but allow this BSS if
+        // it is the only compatible one left after the backoff.
+        state0.ExLo <- state0.CurLo
+        state0.ExHi <- state0.CurHi
+        if not state0.HoldLink then wlLeave state0 false
+        wlBackoff state0
+    else
+        state0.Connects <- state0.Connects + 1
+        if state0.Want = 1 && state0.Connects < 6 then
+            wlLeave state0 false
+            wlTryConnect state0
+        else wlGiveUp state0 5
 
 let wlLost (state0: WlanState) (why: int) =
     state0.ExLo <- state0.CurLo
     state0.ExHi <- state0.CurHi
-    state0.MinSecurity <- state0.Sec
     if state0.Cur >= 0 then wlBSet state0 state0.Cur 72 0
     wlTag ()
     putS "link lost ("
@@ -591,7 +649,7 @@ let wlLost (state0: WlanState) (why: int) =
         state0.Tries <- 0
         // Always refresh candidates after a loss; a cache entry alone is not
         // evidence another BSSID is still reachable on its last channel.
-        wlConnectScan state0 |> ignore
+        wlRescan state0
     else wlEvent state0 wlEvDisconnected why wfStIdle
 
 let private wlOpenPort (state0: WlanState) =
@@ -599,13 +657,21 @@ let private wlOpenPort (state0: WlanState) =
     wlSetStep state0 wlSPort 2000
 
 let private wlFinishHandshake (state0: WlanState) =
-    if state0.State = wlSHandshake && state0.HandshakeDone = 1 && state0.KeysPending = 0 then
+    // Commands and data use different HW queues: key-install completions
+    // do not imply the AP has ACKed our final EAPOL frame. In particular,
+    // don't re-enable dynamic power save until that TX is complete.
+    if state0.State = wlSHandshake && state0.HandshakeDone = 1 &&
+       state0.KeysPending = 0 && state0.EapolCookie = 0 then
         let required = wfKeyPairwise ||| wfKeyGroup ||| (if state0.Mfp > 0 then wfKeyIgtk else 0)
         if state0.KeysInstalled &&& required = required then wlOpenPort state0 else wlFailBss state0
 
 let wlConnected (state0: WlanState) =
     state0.State <- wlSConnected
-    if state0.HoldLink && (state0.CurLo <> state0.ExLo || state0.CurHi <> state0.ExHi) then
+    state0.Managed <- true
+    state0.RetryShift <- 0
+    state0.MinSecurity <- state0.Sec
+    state0.RequirePmf <- state0.Mfp > 0
+    if wlReassociating state0 then
         state0.Roams <- state0.Roams + 1
     state0.HoldLink <- false
     state0.Connects <- 0
@@ -662,11 +728,12 @@ let wlOnScanDone (state0: WlanState) (scan: int) (status: int) =
             if status <> 0 then -1
             else
                 let alternate = wlPick state0 scan false
-                if alternate < 0 && state0.HoldLink then wlPick state0 scan true else alternate
+                if alternate < 0 && state0.Managed then wlPick state0 scan true else alternate
         if i >= 0 then wlStartJoin state0 i
+        elif state0.Managed then wlBackoff state0
         else
             state0.Tries <- state0.Tries + 1
-            if state0.Tries >= 3 || not (wlConnectScan state0) then wlGiveUp state0 1
+            if state0.Tries >= 3 then wlGiveUp state0 1 else wlRescan state0
 
 let wlOnDone (state0: WlanState) (h: int) =
     let m = kStruct<WfDone> (wfBody h)
@@ -772,7 +839,8 @@ let wlOnRxMgmt (state0: WlanState) (h: int) =
             let unicast = kRd32 f 4<bytes> = state0.MacLo && kRd16 f 8<bytes> = state0.MacHi
             let group = kRd8 f 4<bytes> &&& 1 <> 0
             if unicast && fc = fcAuth && len >= 30 then wlOnAuthFrame state0 f len
-            elif unicast && (fc = fcAssocResp || fc = fcReassocResp) then wlOnAssocResp state0 f len
+            elif unicast && fc = (if wlReassociating state0 then fcReassocResp else fcAssocResp) then
+                wlOnAssocResp state0 f len
             elif (unicast || group) && (fc = fcDeauth || fc = fcDisassoc) && len >= 26 then
                 if state0.Mfp > 0 && state0.State = wlSConnected &&
                    not ((unicast && m.flags &&& 1 <> 0) || (group && wlVerifyGroupMgmt state0 f len)) then
@@ -808,6 +876,11 @@ let wlOnDevEvent (state0: WlanState) (h: int) =
                    kRd32 f 6<bytes> = state0.CurLo && kRd16 f 10<bytes> = state0.CurHi &&
                    kRd32 f 0<bytes> = state0.MacLo && kRd16 f 4<bytes> = state0.MacHi then
                     wlSuppData state0 wskEapolRx (kAdd f 14<bytes>) (e.len - 14) 0 0
+            elif k = wfkTxStatus && (state0.State = wlSAssocDone || state0.State = wlSHandshake) then
+                let e = kStruct<WfEvent> (wfBody h)
+                if state0.EapolCookie <> 0 && e.code = state0.EapolCookie then
+                    state0.EapolCookie <- 0
+                    if e.arg = 1 then wlFinishHandshake state0 else wlFailBss state0
             elif k = wfkBeaconLoss && state0.State = wlSConnected then wlLost state0 4
             elif k = wfkRfkill then
                 let e = kStruct<WfEvent> (wfBody h)
@@ -819,8 +892,10 @@ let wlOnDevEvent (state0: WlanState) (h: int) =
                         wlScanReport state0 state0.ScanReq 132
                         state0.ScanReq <- 0
                         state0.ScanDeadline <- deadlineNever
-                    if state0.State = wlSConnected then state0.MinSecurity <- state0.Sec
-                    if state0.State <> wfStIdle then wlLeave state0 false
+                    // The driver has already dropped the link and retired the
+                    // station. Do not enqueue a leave against the next boot.
+                    state0.HoldLink <- false
+                    wlGoIdle state0
                     state0.BssN <- 0
                     state0.ExLo <- 0
                     state0.ExHi <- 0
@@ -830,7 +905,8 @@ let wlOnDevEvent (state0: WlanState) (h: int) =
                     if state0.Want = 1 then
                         state0.Connects <- 0
                         state0.Tries <- 0
-                        if not (wlConnectScan state0) then wlGiveUp state0 11
+                        state0.RetryShift <- 0
+                        wlRescan state0
     bufRelease h
 
 // ---------------------------------------------------------------- supplicant output
@@ -862,7 +938,9 @@ let wlOnSupp (state0: WlanState) (h: int) =
                 let mutable x = kStruct<WfEapol> (wfBody e)
                 x.cookie <- wlNextCookie state0
                 x.len <- n
-                wlCmd state0 e
+                if state0.State <> wlSConnected then state0.EapolCookie <- x.cookie
+                if wfSend state0.Ports.Commands e <> 1 && state0.State <> wlSConnected then wlFailBss state0
+            elif state0.State <> wlSConnected then wlFailBss state0
         elif k = wskSetKey && (state0.State = wlSAssocDone || state0.State = wlSHandshake || state0.State = wlSConnected) then
             let m = kStruct<WsKey> (wfBody h)
             let handshake = state0.State <> wlSConnected
@@ -941,7 +1019,7 @@ let wlOnClient (state0: WlanState) (h: int) =
                 if state0.State <> wfStIdle then
                     if state0.State = wlSConnected then wlSendDeauth state0 3
                     wlLeave state0 false
-                kZero state0.WantSsid 136<bytes>
+                wlForget state0
                 kWr64 state0.WantSsid 0<bytes> (int64 sl)
                 kCopy (kAdd state0.WantSsid 8<bytes>) (wfTailAddr h) (sl * 1<bytes>)
                 kWr64 state0.WantSsid 64<bytes> (int64 pl)
@@ -950,15 +1028,11 @@ let wlOnClient (state0: WlanState) (h: int) =
                 state0.Want <- 1
                 state0.Connects <- 0
                 state0.Tries <- 0
-                state0.MinSecurity <- wfSecOpen
-                state0.ExLo <- 0
-                state0.ExHi <- 0
                 if state0.Rfkill then wlEvent state0 wlEvRfkill 1 wfStRfkill else wlTryConnect state0
         elif k = wukDisconnect then
-            state0.Want <- 0
             if state0.State = wlSConnected then wlSendDeauth state0 3
             if state0.State <> wfStIdle then wlLeave state0 false
-            kZero state0.WantSsid 136<bytes>
+            wlForget state0
             wlEvent state0 wlEvDisconnected 3 wfStIdle
         elif k = wukPs then wlPsRequest state0 m.arg
     bufRelease h
@@ -969,7 +1043,12 @@ let wlTick (state0: WlanState) =
         let c = state0.ScanReq
         wlSendCookie state0 wfkScanAbort c |> ignore
         wlOnScanDone state0 c 110
-    if state0.State >= wlSJoin && state0.State <> wlSConnected && deadlinePassed state0.StepMs then
+    if state0.State = wlSRetry then
+        if deadlinePassed state0.StepMs && not state0.Rfkill then wlRescan state0
+    elif state0.State = wlSScan then
+        // An in-flight survey has its own cookie and deadline above.
+        if state0.ScanReq = 0 && deadlinePassed state0.StepMs then wlRescan state0
+    elif state0.State >= wlSJoin && state0.State <> wlSConnected && deadlinePassed state0.StepMs then
         state0.Tries <- state0.Tries + 1
         if state0.Tries >= 3 || (state0.State <> wlSAuth && state0.State <> wlSAssoc) then wlFailBss state0
         elif state0.State = wlSAuth then

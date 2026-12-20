@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict verdict for the fakewifi AX210/AX211 Linux run.
+"""Strict verdict for fakewifi Intel Linux runs and native Wi-Fi power tests.
 
 Judges (1) the guest's [wifi] test markers, (2) the guest kernel log: any
 WARNING/BUG/oops, and any iwlwifi/iwlmvm/cfg80211/mac80211/wpa line logged
@@ -38,20 +38,25 @@ BAD_ANY = [r"Microcode SW error", r"FW error", r"firmware crashed", r"Start IWL 
            r"Loaded ucode is not valid", r"SecBoot CPU", r"Couldn't prepare the card", r"HW not ready"]
 SUBSYS = re.compile(r"iwlwifi|iwlmvm|cfg80211|mac80211|wlan|wlp|wlo|phy\d|ieee80211")
 
-def power_errors(w, model):
+def power_errors(w, model, mt=False, rfkill=True):
     """Check air-side transitions, not just the hosts' requested settings."""
-    cycle = [
-        r"PNVM verified:",
+    boot = [] if mt else [
+        r"AX200 context v1 verified:" if "AX200 8086:2723" in model else r"PNVM verified:",
         r"device PS allowed=True",
+    ]
+    cycle = [
         r"ap\[fsc-wpa2\]: .*4-way handshake complete",
-        r"MAC PM mac=\d+ enabled=True .*keep=25 rx=100000 tx=100000",
+        r"BSS_INFO 0 PS True" if mt else r"MAC PM mac=\d+ enabled=True .*keep=25 rx=100000 tx=100000",
         r"ap\[fsc-wpa2\]: PS aid=\d+ sleeping=True",
-        r"TIM wake: mac \d+ aid \d+",
+        r"ps: bss 0 awake \(TIM\)" if mt else r"TIM wake: mac \d+ aid \d+",
         r"ap\[fsc-wpa2\]: PS aid=\d+ sleeping=False buffered=[1-9]",
         r"ap\[fsc-wpa2\]: PS aid=\d+ sleeping=True",
     ]
-    events = cycle + [r"RF_KILL blocked=True", r"RF_KILL blocked=False"] + cycle + [
-        r"MAC PM mac=\d+ enabled=False",
+    restart = [] if not rfkill else (
+        [r"WF_RF_PIN_CTRL action 1 -> 0", r"WF_RF_PIN_CTRL action 1 -> 1"] if mt
+        else [r"RF_KILL blocked=True", r"RF_KILL blocked=False"] + boot)
+    events = boot + cycle + restart + cycle + [
+        r"BSS_INFO 0 PS False" if mt else r"MAC PM mac=\d+ enabled=False",
         r"ap\[fsc-wpa2\]: PS aid=\d+ sleeping=False",
     ]
     lines = iter(model.splitlines())
@@ -69,23 +74,40 @@ def main():
     ap.add_argument("--tests", default="probe up scan")
     ap.add_argument("--firmware", help="Expected iwlwifi ucode filename")
     ap.add_argument("--json")
-    ap.add_argument("--native-power", action="store_true", help="check a multi.sh iwl power run")
+    ap.add_argument("--native-power", action="store_true", help="check a multi.sh Wi-Fi power run")
+    ap.add_argument("--chip", choices=("iwl", "mt7922"), default="iwl")
+    ap.add_argument("--scenario", choices=("rfkill", "outage", "roam"), default="rfkill")
     a = ap.parse_args()
     w = pathlib.Path(a.workdir)
     if a.native_power:
-        model = (w / "os/iwl/model.log").read_text(errors="replace")
+        model = (w / "os" / a.chip / "model.log").read_text(errors="replace")
         serial = (w / "os/serial.log").read_text(errors="replace")
-        fails = list(power_errors(w, model))
-        if not re.search(r"\[WIFITEST\] status state 6 bssid 00:00:00:00:00:00", serial):
+        mt = a.chip == "mt7922"
+        rfkill = a.scenario == "rfkill"
+        fails = list(power_errors(w, model, mt, rfkill))
+        if not rfkill:
+            stations = re.findall(r"\[wlan\] connected to ([0-9a-f:]+)", serial.lower())
+            if stations != ["02:f5:c0:00:00:02", "02:f5:c0:00:01:02"]:
+                fails.append(f"expected automatic alternate BSSID recovery, got {stations}")
+            if a.scenario == "roam":
+                if " roams 1" not in serial or "[WIFITEST] event disconnected" in serial:
+                    fails.append("handoff dropped carrier or did not count as a roam")
+            elif not re.search(r"\[WIFITEST\] status state [01] bssid 00:00:00:00:00:00", serial):
+                fails.append("station did not report loss while the ESS was unavailable")
+        elif "[WIFITEST] status state 6 bssid 00:00:00:00:00:00" not in serial:
             fails.append("blocked station still associated or not reporting RF kill")
-        if serial.count("[IWL] ALIVE") != 2 or "[IWL] ERROR:" in serial:
-            fails.append("expected two clean firmware boots")
-        if serial.count("[WIFITEST] dhcp ip ") != 2 or serial.count("[WIFITEST] tcp echo") != 2:
-            fails.append("missing lease or echo on one side of RF kill")
+        if mt:
+            if "[MT7922] ERROR:" in serial:
+                fails.append("MT7922 driver error")
+        elif serial.count("[IWL] ALIVE") != (2 if rfkill else 1) or "[IWL] ERROR:" in serial:
+            fails.append("unexpected firmware restart count or driver error")
+        leases = 1 if a.scenario == "roam" else 2
+        if serial.count("[WIFITEST] dhcp ip ") != leases or serial.count("[WIFITEST] tcp echo") != 2:
+            fails.append("missing lease or echo before or after recovery")
         for error in fails:
             print("FAIL:", error)
         if not fails:
-            print("PASS: dynamic PS, TIM downlink, RF kill, firmware restart and PS restore")
+            print("PASS: dynamic PS, TIM downlink, automatic recovery and PS restore")
         return int(bool(fails))
     serial = (w / "serial.log").read_text(errors="replace") if (w / "serial.log").exists() else ""
     model = (w / "model.log").read_text(errors="replace") if (w / "model.log").exists() else ""
@@ -128,7 +150,15 @@ def main():
         image = a.firmware.removeprefix("iwlwifi-")
         if not any("loaded firmware version" in l and image in l for l in lines):
             fails.append(f"iwlwifi did not report loading {image}")
-        if "PNVM verified:" not in model:
+        if image == "cc-a0-77.ucode":
+            if "AX200 context v1 verified:" not in model:
+                fails.append("model did not verify the AX200 DRAM image")
+            if re.search(r"^\[scan\]\s+freq: (?:59[5-9]|6\d\d|71[0-2])\d", serial, re.M):
+                fails.append("AX200 reported a 6 GHz channel")
+        elif image in ("8000C-36.ucode", "8265-36.ucode"):
+            if "INIT DMA verified:" not in model:
+                fails.append("model did not verify the split INIT upload")
+        elif "PNVM verified:" not in model:
             fails.append("model did not verify PNVM payloads")
     info = [l for l in lines if "iwlwifi" in l][:30]
     verdict = "PASS" if not fails else "FAIL"

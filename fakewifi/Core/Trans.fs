@@ -97,7 +97,15 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     let log level (msg: string) = host.Log(level, msg)
     let rd k = match csr.TryGetValue k with | true, v -> v | _ -> 0u
 
-    let hwRev = uint32 opts.MacType <<< 4
+    let hwRev = (uint32 opts.MacType <<< 4) ||| (if opts.MacType = 0x20 then 2u else 0u)
+    // 8000 family: the service channel uploads the signed INIT banks, not
+    // their paging section. Track both byte and section progress independently.
+    let initBanks =
+        ucode.InitSections |> List.takeWhile (fun s -> s.Offset <> 0xAAAABBBBu) |> List.toArray
+    let mutable fhIndex = 0
+    let mutable fhPos = 0
+    let mutable fhMaskLoaded = 0u
+    let mutable fhReleased = false
     let defaultPrph () =
         prph.Clear()
         prph.[Prph.WFPM_CTRL_REG] <- 0u
@@ -109,6 +117,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         prph.[Prph.SB_MODIFY_CFG_FLAG] <- 0x90u
         prph.[Prph.CNVI_SCU_SEQ_DATA_DW9] <- 0u
         prph.[Prph.RFH_GEN_STATUS_AX210] <- 0x80000000u    // RXF_DMA_IDLE
+        if opts.Cc then prph.[0x9808] <- 0x80000000u
         prph.[Prph.UMAG_SB_CPU_1_STATUS] <- 0u
         prph.[Prph.UMAG_SB_CPU_2_STATUS] <- 0u
 
@@ -121,7 +130,14 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     let resetState (full: bool) =
         csr.Clear()
         csr.[Csr.HW_REV] <- hwRev
-        csr.[Csr.HW_RF_ID] <- if opts.BlankRfId then 0u elif opts.Discrete then 0x0010D000u else 0x2010D000u
+        csr.[Csr.HW_RF_ID] <-
+            if opts.BlankRfId || opts.FhBoot then 0u
+            elif opts.Cc then 0x0010A000u
+            elif opts.Discrete then 0x0010D000u else 0x2010D000u
+        fhIndex <- 0; fhPos <- 0; fhMaskLoaded <- 0u; fhReleased <- false
+        if opts.FhBoot then
+            csr.[0x1c44] <- 0x01000000u
+            csr.[0x1eb0] <- 0xffff0000u
         csr.[Csr.GP_CNTRL] <- (if rfkillHw then 0u else Csr.GP_HW_RF_KILL_SW)
         csr.[Csr.GIO_CHICKEN] <- 0u
         csr.[Csr.HW_IF_CONFIG] <- 0u
@@ -258,6 +274,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             let d = rxq.[0]
             if q.Id <> 0 && d.Enabled && d.Size > 0 && d.Ridx <> d.Widx then Some d else None
 
+    let endOfRb = [| 0uy; 0uy; 0x55uy; 0x55uy |]
     let deliver (q: RxQueue) =
         let mutable any = false
         let mutable src = if q.Enabled && q.Size > 0 then freeSource q else None
@@ -265,23 +282,31 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             let f = src.Value
             let pkt = q.Pending.Dequeue()
             let idx = f.Ridx &&& (f.Size - 1)
-            let rbd = dmaRead (f.FreeBase + uint64 (idx * 16)) 16
-            let rbid = Le.u16 rbd 0
-            let addr = Le.u64 rbd 8
-            if pkt.Length + 4 > rbBytes then
+            let rbid, addr =
+                if opts.FhBoot then
+                    let rbd = dmaRead (f.FreeBase + uint64 (idx * 4)) 4
+                    0, uint64 (Le.u32 rbd 0) <<< 8
+                elif opts.Cc then
+                    let rbd = dmaRead (f.FreeBase + uint64 (idx * 8)) 8
+                    Le.u16 rbd 0 &&& 0xfff, Le.u64 rbd 0 &&& ~~~0xfffUL
+                else
+                    let rbd = dmaRead (f.FreeBase + uint64 (idx * 16)) 16
+                    Le.u16 rbd 0, Le.u64 rbd 8
+            let aligned = (pkt.Length + 63) &&& ~~~63
+            if aligned > rbBytes then
                 warns.Add($"RX q{q.Id}: packet of {pkt.Length} bytes exceeds RB size {rbBytes}; dropped")
             else
-                // packet + end-of-RB marker
-                let buf = Array.zeroCreate<byte> (pkt.Length + 4)
-                Array.blit pkt 0 buf 0 pkt.Length
-                Le.put32 buf pkt.Length 0x55550000u
-                dmaWrite addr buf
+                dmaWrite addr pkt
+                // Before AX210 the host walks multiple packets per RB. Without
+                // an aligned terminator it can replay a previous DMA response.
+                if (opts.Cc || opts.FhBoot) && aligned < rbBytes then
+                    dmaWrite (addr + uint64 aligned) endOfRb
             f.Ridx <- (f.Ridx + 1) &&& (f.Size - 1)
-            // completion descriptor (32 bytes): reserved1, rbid, flags
-            let cd = Array.zeroCreate<byte> 32
-            Le.put16 cd 4 rbid
-            dmaWrite (q.UsedBase + uint64 ((q.Closed &&& (q.Size - 1)) * 32)) cd
-            q.Closed <- (q.Closed + 1) &&& 0xFFF
+            if not opts.FhBoot then
+                let cd = Array.zeroCreate<byte> (if opts.Cc then 4 else 32)
+                Le.put16 cd (if opts.Cc then 0 else 4) rbid
+                dmaWrite (q.UsedBase + uint64 ((q.Closed &&& (q.Size - 1)) * cd.Length)) cd
+            q.Closed <- (q.Closed + 1) &&& (if opts.FhBoot then q.Size - 1 else 0xFFF)
             writeStts q
             any <- true
             src <- freeSource q
@@ -302,14 +327,23 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     // ---------------------------------------------------------------- TX path
     let readTfd (q: TxQueue) (ptr: int) =
         let idx = ptr &&& (q.Size - 1)
-        let tfd = dmaRead (q.TfdBase + uint64 (idx * 256)) 256
-        let n = Le.u16 tfd 0 &&& 0x1f
+        let fh = opts.FhBoot
+        let stride = if fh then 128 else 256
+        let tfd = dmaRead (q.TfdBase + uint64 (idx * stride)) stride
+        let n = (if fh then int tfd.[3] else Le.u16 tfd 0) &&& 0x1f
+        let limit = if fh then 20 else 25
+        if n > limit then errors.Add($"invalid TFD: {n} transfer buffers")
         let parts = List<byte[]>()
         let tbLens = List<int>()
-        for i in 0 .. n - 1 do
-            let o = 2 + i * 10
-            let len = Le.u16 tfd o
-            let addr = Le.u64 tfd (o + 2)
+        for i in 0 .. min n limit - 1 do
+            let len, addr =
+                if fh then
+                    let o = 4 + i * 6
+                    let hi = Le.u16 tfd (o + 4)
+                    hi >>> 4, uint64 (Le.u32 tfd o) ||| (uint64 (hi &&& 15) <<< 32)
+                else
+                    let o = 2 + i * 10
+                    Le.u16 tfd o, Le.u64 tfd (o + 2)
             tbLens.Add len
             parts.Add(dmaRead addr len)
         Array.concat parts, List.ofSeq tbLens
@@ -362,9 +396,48 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     member _.RaiseFh(bits: uint32) = raiseFh bits
 
     // ---------------------------------------------------------------- boot
+    member private this.FhChunk() =
+        let dst = rd 0x19c8
+        let ctrl = rd 0x194c
+        let addr = uint64 (rd 0x1948) ||| (uint64 (ctrl >>> 28) <<< 32)
+        let n = int (ctrl &&& 0x0fffffffu)
+        let extended = dst >= 0x40000u && dst <= 0x57fffu
+        if not fhReleased || fhIndex >= initBanks.Length || n < 1 || n > 0x20000 ||
+           rd 0x1e28 <> 0x101003u || (this.Prph(0x1FF8) &&& 1u <> 0u) <> extended then
+            errors.Add($"invalid INIT service transfer {fhIndex} to 0x{dst:x}, n={n}")
+        else
+            let sec = initBanks.[fhIndex]
+            if dst <> sec.Offset + uint32 fhPos || n > sec.Data.Length - fhPos ||
+               not ((dmaRead addr n).AsSpan().SequenceEqual(sec.Data.AsSpan(fhPos, n))) then
+                errors.Add($"INIT section {fhIndex}+{fhPos} DMA mismatch, dst=0x{dst:x} len={n}")
+            else
+                fhPos <- fhPos + n
+                raiseFh Csr.FH_D2S_CH0
+
+    member private this.FhStatus(value: uint32) =
+        let next = (fhMaskLoaded <<< 1) ||| 1u
+        if not fhReleased then errors.Add("INIT status before CPU release")
+        elif fhIndex < initBanks.Length && initBanks.[fhIndex].Offset = 0xffffccccu &&
+             value = 0xffffu && fhPos = 0 then
+            fhIndex <- fhIndex + 1
+            fhMaskLoaded <- value
+        elif fhIndex < initBanks.Length && fhPos = initBanks.[fhIndex].Data.Length && value = next then
+            fhIndex <- fhIndex + 1
+            fhPos <- 0
+            fhMaskLoaded <- next
+        elif value = 0xffffffffu && fhIndex = initBanks.Length && fhPos = 0 && rxq.[0].Enabled then
+            fhReleased <- false
+            fwRunning <- true
+            log 0 ($"{opts.Model} INIT DMA verified: {fhIndex - 1} sections, ALIVE v3")
+            this.OnFwStart()
+        else errors.Add($"bad INIT load status 0x{value:x} at section {fhIndex}+{fhPos}")
+
     member this.StartBoot() =
         if booting || fwRunning then
             warns.Add("UREG_CPU_INIT_RUN while the CPU already runs")
+        elif opts.Cc then
+            booting <- true
+            bootTimer <- clock.Schedule(clock.NowNs() + 45_600_000L, fun () -> this.LoadImage())
         else
             booting <- true
             let t0 = clock.NowNs()
@@ -388,27 +461,25 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                     bootTimer <- clock.Schedule(clock.NowNs() + 20_000_000L, fun () -> this.LoadImage()))
 
     member this.LoadImage() =
-        let ctxAddr = (uint64 (rd Csr.CTXT_INFO_ADDR)) ||| (uint64 (rd (Csr.CTXT_INFO_ADDR + 4)) <<< 32)
-        let ctx = dmaRead ctxAddr 104
-        prphInfo <- Le.u64 ctx 8
-        let crHead = Le.u64 ctx 16
-        let mtrBase = Le.u64 ctx 52
-        let mcrBase = Le.u64 ctx 60
-        let mtrSize = Le.u16 ctx 68
-        let mcrSize = Le.u16 ctx 70
-        prphScratch <- Le.u64 ctx 88
-        let scratchSize = int (Le.u32 ctx 96)
-        let sc = dmaRead prphScratch (max scratchSize 1660)
+        let cc = opts.Cc
+        let reg = if cc then 0x40 else Csr.CTXT_INFO_ADDR
+        let ctxAddr = uint64 (rd reg) ||| (uint64 (rd (reg + 4)) <<< 32)
+        let ctx = dmaRead ctxAddr (if cc then 1792 else 104)
+        prphInfo <- if cc then 0UL else Le.u64 ctx 8
+        let crHead = Le.u64 ctx (if cc then 40 else 16)
+        let mtrBase = Le.u64 ctx (if cc then 48 else 52)
+        let mcrBase = Le.u64 ctx (if cc then 32 else 60)
+        let mtrSize = if cc then int ctx.[56] else Le.u16 ctx 68
+        let mcrSize = if cc then Le.u16 ctx 8 >>> 4 &&& 15 else Le.u16 ctx 70
+        prphScratch <- if cc then 0UL else Le.u64 ctx 88
+        let sc = if cc then ctx else dmaRead prphScratch 1660
         let ctrl = Le.u32 sc 8
-        rbBytes <-
-            if ctrl &&& (1u <<< 16) = 0u then 2048
-            else
-                match (ctrl >>> 20) &&& 0xFu with
-                | 8u -> 8192
-                | 10u -> 16384
-                | 9u -> 12288
-                | _ -> 4096
-        let freeRbd = Le.u64 sc 48
+        let rbCode =
+            if cc then (ctrl >>> 9) &&& 15u
+            elif ctrl &&& (1u <<< 16) = 0u then 2u
+            else (ctrl >>> 20) &&& 15u
+        rbBytes <- match rbCode with 2u -> 2048 | 8u -> 8192 | 10u -> 16384 | 9u -> 12288 | _ -> 4096
+        let freeRbd = Le.u64 sc (if cc then 24 else 48)
         // image check: every DRAM chunk must hold exactly its firmware section
         let lmac, umac, paging = Ucode.dramLayout ucode
         let check (name: string) (baseOff: int) (secs: UcodeSection[]) =
@@ -424,7 +495,9 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             if Le.u64 sc (baseOff + 8 * secs.Length) <> 0UL && secs.Length < 64 then
                 warns.Add($"{name}: more DRAM chunks than image sections")
             ok
-        let ok = check "lmac_img" 636 lmac && check "umac_img" 124 umac && check "virtual_img" 1148 paging
+        let map = if cc then 192 else 124
+        let ok = check "lmac_img" (map + 512) lmac && check "umac_img" map umac && check "virtual_img" (map + 1024) paging
+        if ok && cc then log 0 $"AX200 context v1 verified: {lmac.Length}/{umac.Length}/{paging.Length} sections"
         booting <- false
         if not ok then
             log 2 "boot: image verification failed, no ALIVE"
@@ -466,8 +539,10 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
             while q.Read <> q.Write && guard < 512 do
                 guard <- guard + 1
                 let data, _ = readTfd q q.Read
-                q.Read <- (q.Read + 1) &&& 0xFFFF
-                if data.Length < 8 then errors.Add($"host command TFD with {data.Length} bytes")
+                q.Read <- (q.Read + 1) &&& opts.TxPtrMask
+                if opts.FhBoot && data.Length >= 4 && data.[1] = 0uy then
+                    this.OnHostCommand 0 (int data.[0]) 0 (Le.u16 data 2) data.[4..]
+                elif data.Length < 8 then errors.Add($"host command TFD with {data.Length} bytes")
                 else
                     let cmd = int data.[0]
                     let group = int data.[1]
@@ -478,8 +553,8 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                     this.OnHostCommand group cmd ver seq payload
 
     member this.Doorbell(v: uint32) =
-        let qid = int (v >>> 16) &&& 0x1FF
-        let ptr = int (v &&& 0xFFFFu)
+        let qid = if opts.FhBoot then int (v >>> 8) &&& 31 else int (v >>> 16) &&& 0x1FF
+        let ptr = int v &&& opts.TxPtrMask
         if qid = 0 then
             match cmdQ with
             | Some q ->
@@ -498,7 +573,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
                     guard <- guard + 1
                     let ptrNow = q.Read
                     let data, tbs = readTfd q ptrNow
-                    q.Read <- (q.Read + 1) &&& 0xFFFF
+                    q.Read <- (q.Read + 1) &&& opts.TxPtrMask
                     this.OnTx q ptrNow data tbs
             | _ -> warns.Add($"TX doorbell for unknown queue {qid} (0x{v:x})")
 
@@ -520,7 +595,10 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     member this.WritePrph(addr: int, v: uint32) =
         let a = addr &&& Prph.MASK
         if opts.TraceRegs then log 0 ($"prph wr 0x{a:x6} = 0x{v:x8} @{clock.NowNs() / 1000L}")
-        if a = Prph.UREG_CPU_INIT_RUN then
+        if opts.FhBoot && a = 0x300c && v = 0x01000000u then
+            fhReleased <- true
+        elif opts.Cc && a = 0x5C44 && v = 1u then this.StartBoot()
+        elif a = Prph.UREG_CPU_INIT_RUN then
             if v = 1u then
                 if rd Csr.HW_IF_CONFIG &&& Csr.BOOT_ENA = 0u then
                     errors.Add("UREG_CPU_INIT_RUN without CSR_AUTO_FUNC_BOOT_ENA: ROM has no context info")
@@ -572,6 +650,27 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
     member this.Write32(off: int, v: uint32) =
         if opts.TraceRegs && not quiet then log 0 ($"wr 0x{off:x4} = 0x{v:x8} @{clock.NowNs() / 1000L}")
         match off with
+        | 0x19d0 when opts.FhBoot ->
+            csr.[off] <- v
+            cmdQ <- Some (TxQueue(0, uint64 v <<< 8, 0UL, 256))
+        | 0x1e20 when opts.FhBoot && v = 0x80100000u -> this.FhChunk()
+        | 0x1af0 when opts.FhBoot ->
+            csr.[off] <- v
+            this.FhStatus v
+        | 0x1c00 when opts.FhBoot ->
+            let q = rxq.[0]
+            q.Enabled <- v &&& 0x80000000u <> 0u
+            csr.[0x1c44] <- if q.Enabled then 0u else 0x01000000u
+            if q.Enabled then
+                q.FreeBase <- uint64 (rd 0x1bc4) <<< 8
+                q.SttsAddr <- uint64 (rd 0x1bc0) <<< 4
+                q.Size <- 1 <<< int ((v >>> 20) &&& 15u)
+                rbBytes <- (1 + int ((v >>> 16) &&& 3u)) * 4096
+                q.Ridx <- 0; q.Closed <- 0
+                writeStts q
+        | 0x1bc8 when opts.FhBoot ->
+            rxq.[0].Widx <- int (v &&& 0xfffu)
+            deliver rxq.[0]
         | o when o = Csr.HW_IF_CONFIG ->
             // PCI_OWN_SET is granted at once (no ME/AMT owner); BOOT_ENA
             // (bit 1) arms the context-info boot.

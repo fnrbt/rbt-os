@@ -23,6 +23,7 @@ type Ucode =
       Capa: uint32[]
       Api: uint32[]
       Sections: UcodeSection list
+      InitSections: UcodeSection list
       Iml: byte[]
       NumStations: int
       NumLinks: int
@@ -64,6 +65,7 @@ module Ucode =
         let capa = Array.zeroCreate<uint32> 8
         let api = Array.zeroCreate<uint32> 8
         let secs = List<UcodeSection>()
+        let init = List<UcodeSection>()
         let mutable iml = [||]
         let mutable major, minor, local = 0u, 0u, 0u
         let mutable nsta, nlinks, nscan, phySku, flags = 16, 0, 0, 0u, 0u
@@ -84,6 +86,7 @@ module Ucode =
             | 29 -> let idx = int (Le.u32 d 0) in if idx < api.Length then api.[idx] <- Le.u32 d 4
             | 36 -> major <- Le.u32 d 0; minor <- Le.u32 d 4; local <- Le.u32 d 8
             | 19 -> secs.Add { Offset = Le.u32 d 0; Data = Le.sub d 4 (l - 4) }
+            | 20 -> init.Add { Offset = Le.u32 d 0; Data = Le.sub d 4 (l - 4) }
             | 52 -> iml <- d
             | 31 -> nscan <- int (Le.u32 d 0)
             | 23 -> phySku <- Le.u32 d 0
@@ -96,6 +99,7 @@ module Ucode =
             | _ -> ()
         { Path = path; Human = human; Major = major; Minor = minor; Local = local
           CmdVersions = cmdv; Capa = capa; Api = api; Sections = List.ofSeq secs; Iml = iml
+          InitSections = List.ofSeq init
           NumStations = nsta; NumLinks = nlinks; NumScanChannels = nscan; PhySku = phySku
           Flags = flags; HwType = hwType; LmacDbg = lmacDbg; UmacDbg = umacDbg }
 

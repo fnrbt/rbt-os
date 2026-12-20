@@ -3,7 +3,7 @@ module Wifi
 
 // ============================================================================
 // OS Wi-Fi class interface (track WF).  Chip-agnostic contract between:
-//   * chip driver procs   (iwl.fs: Intel AX211, mt7922.fs: MediaTek MT7922)
+//   * chip driver procs   (iwl.fs: Intel AX2xx, mt7922.fs: MediaTek MT7922)
 //   * the 802.11 layer    (wlan.fs: scan cache, BSS selection, auth/assoc
 //                          state machine, key install, power-save policy)
 //   * the supplicant      (wpa.fs: WPA2-PSK 4-way, WPA3-SAE group 19, PMF)
@@ -67,7 +67,7 @@ let wukScanEnd = 0x0EC3
 let wukConnect = 0x0EC4
 let wukDisconnect = 0x0EC5
 let wukStatus = 0x0EC6
-let wukPs = 0x0EC7             // reply status 95: power save unsupported
+let wukPs = 0x0EC7             // 0/1 while authorized; restore policy on reconnect
 let wukEvent = 0x0EC8
 
 // chip kinds
@@ -404,6 +404,7 @@ let fcDeauth = 0xC0
 let fcDisassoc = 0xA0
 let fcAssocReq = 0x00
 let fcAssocResp = 0x10
+let fcReassocReq = 0x20
 let fcReassocResp = 0x30
 let fcAction = 0xD0
 let ieSsid = 0

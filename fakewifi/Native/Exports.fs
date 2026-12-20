@@ -74,8 +74,8 @@ let subsystem (m: nativeint) (svid: nativeint) (ssid: nativeint) : int =
 /// MSI at 0xD0 (1 vector, 64-bit, not maskable), model caps from 0xC8 (PM -> PCIe 0x40).
 [<UnmanagedCallersOnly(EntryPoint = "fakegpu_pci_caps")>]
 let pciCaps (m: nativeint) (c: nativeint) : int =
-    withHost "pci_caps" m 0 (fun _ ->
-        Marshal.WriteInt32(c, 4, 3)                 // FSC_CAP_MSI | FSC_CAP_MSIX
+    withHost "pci_caps" m 0 (fun h ->
+        Marshal.WriteInt32(c, 4, if h.Opts.FhBoot then 1 else 3) // 8xxx: MSI only
         Marshal.WriteByte(c, 8, 0xD0uy)             // msi_off
         Marshal.WriteByte(c, 9, 1uy)                // msi_vectors
         Marshal.WriteByte(c, 10, 1uy)               // msi_64bit

@@ -13,7 +13,9 @@ let FW_ETIMEDOUT = -110
 let FW_ENOTCONN = -107
 
 let FW_NAME_MAX = 128<bytes>
-let FW_MAX_BYTES = 2097152<bytes>
+// AC 8260/8265 signed split firmware carries INIT, runtime and WoWLAN
+// sections in a single file (~2.4 MB).
+let FW_MAX_BYTES = 3145728<bytes>
 let FW_MAX_DEPTH = 8
 let FW_COMP_MAX = 100
 let FWQ_NAME = 8<bytes> // absolute deadline, then name bytes (length from bufLen)

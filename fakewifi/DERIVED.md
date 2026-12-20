@@ -1,10 +1,29 @@
-# fakewifi AX211 model: where each value comes from
+# fakewifi Intel models: where each value comes from
 
 Every behaviour the model shows that is not read directly from the firmware
 image or from a real AX211 dump is listed here, with its source. "Real trace"
 means the AX200 (22000 family, cc-a0 fw 77, Linux 7.0) vfio trace in
 `harness/hwtrace/traces/`. That part is a different family from the so-a0/gf
 CNVi, so its values carry over only where the mechanism is shared.
+
+## Platform coverage
+
+`IWL_PLATFORM` selects the same PCI function and firmware in the Linux and
+native harnesses. The Linux reference below is iwlwifi in Linux 7.0; Linux
+runs use the distribution driver, not a patched copy.
+
+| platform | firmware | behaviour and source |
+|---|---|---|
+| `8260`, `8265` | `8000C-36`, `8265-36` | INIT probe only. FH service-channel transfers, section progress and command TFDs follow `pcie/gen1_2/trans.c` and `iwl-fh.h`. Both CPU banks are compared to the supplied INIT image. ALIVE v3 and cache reads use `fw/api/alive.h` and `fw/api/nvm-reg.h`. The extended NVM sections are synthetic, with two chains, dual-band 11ac and the configured MAC, following `iwl-nvm-parse.c`. No runtime association or data path. |
+| `ax200` | `cc-a0-77` | Dual-band station. Context v1 and the DRAM map follow `pcie/ctxt-info.c`; no IML or PNVM. The 45.6 ms ALIVE delay comes from the AX200 trace. The v4 NVM response keeps the fixed 110-slot layout but advertises only the 2.4 and 5 GHz channels. |
+| `ax210`, `adl-p`, `adl-s` | `ty-a0-gf-a0-89`, `so-a0-gf-a0-89` | Tri-band station. Context v2, IML and PNVM; timing estimates below. |
+
+`fakewifi/harness/iwl_power.sh` uses the simulated AP's queue and a delayed
+TCP echo to check TIM wake and power-save restoration. `WIFI_CHIP=mt7922`
+selects the MediaTek radio. `WIFI_SCENARIO=rfkill` cycles the radio,
+`roam` changes BSSID without a new DHCP request, and `outage` removes the
+entire ESS before bringing back a different BSSID. These are simulated
+radio tests, not measurements of physical power consumption.
 
 ## Measured on real hardware and applied (shared mechanism)
 

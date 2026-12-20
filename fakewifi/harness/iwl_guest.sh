@@ -237,6 +237,9 @@ case " $TESTS " in *" ps "*) [ -n "$IF" ] && {
 # The peer delays downlink beyond the MAC idle timer; the host also checks
 # the AP's queue and the actual PM bit transitions, not just iw's setting.
 idle_echo() {
+    # Let link-local address setup settle. A control TX just as the peer
+    # answers would wake the radio and drain its AP queue before the TIM.
+    sleep 2
     reply=$({ printf 'D!CSF'; sleep 3; } | timeout 6 nc 10.0.2.2 "$PORT")
     [ "$reply" = '!CSF' ]
 }

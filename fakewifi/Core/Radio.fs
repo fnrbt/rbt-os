@@ -100,8 +100,8 @@ module RxDesc =
         | He (m, n, bw, _) ->
             let w = match bw with 40 -> 1u | 80 -> 2u | 160 -> 3u | _ -> 0u
             (4u <<< 8) ||| uint32 (m &&& 15) ||| (if n > 1 then 0x10u else 0u) ||| (w <<< 11) ||| ant
-    /// iwl_rx_mpdu_desc (AX210: base + v3 = 64 bytes) followed by the MPDU.
-    let build (frame: byte[]) (info: RxInfo) (macId: int) (status: uint32) (reorder: uint32) (gp2: uint32) (tsf: uint64) =
+    /// iwl_rx_mpdu_desc (CC: v1, 48 bytes; TY/SO: v3, 64 bytes).
+    let build (cc: bool) (frame: byte[]) (info: RxInfo) (macId: int) (status: uint32) (reorder: uint32) (gp2: uint32) (tsf: uint64) =
         let w = LeWriter()
         let hl = if frame.Length >= 24 then Hdr.length frame else frame.Length
         w.U16(frame.Length).U8(0).U8((hl / 2) &&& 0x1F)                 // mpdu_len, mac_flags1, mac_flags2 (hdr len words)
@@ -110,14 +110,14 @@ module RxDesc =
          .U32(0u)                                                        // csum / phy_data4
          .U32(status)
          .U32(reorder)
-         .U32(0u).U32(0u).U32(0u)                                        // phy_data3, phy_data2, partial_hash
-         .U16(0).U16(0)                                                  // raw_xsum, reserved
-         .U32(rateNFlags info.Rate)
+         .U32(0u).U32(0u) |> ignore
+        if not cc then w.Zero(8) |> ignore
+        w.U32(rateNFlags info.Rate)
          .U8(max 1 (-info.ChainRssiDbm.[0])).U8(max 1 (-info.ChainRssiDbm.[1]))
          .U8(info.Channel.Number).U8(macId)
          .U32(gp2)
-         .U64(tsf)
-         .U32(0u).U32(0u) |> ignore                                      // phy_data5, reserved
+         .U64(tsf) |> ignore
+        if not cc then w.Zero(8) |> ignore
         w.Bytes(frame).ToArray()
     let CRC_OK = 1u
     let OVERRUN_OK = 2u
@@ -158,7 +158,7 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
     let deliver (frame: byte[]) (info: RxInfo) (macId: int) (status: uint32) =
         rxCount <- rxCount + 1L
         let tsf = uint64 (clock.NowNs() / 1000L)
-        let pkt = RxDesc.build frame info macId status RxDesc.INVALID_BAID (gp2 ()) tsf
+        let pkt = RxDesc.build fw.Trans.Opts.Cc frame info macId status RxDesc.INVALID_BAID (gp2 ()) tsf
         fw.Notify(Grp.LEGACY, 0xc1, pkt, 0)
 
     let ours (a: byte[]) = vifs.Values |> Seq.exists (fun v -> not (isNull v.Addr) && Mac.eq v.Addr a)
@@ -183,7 +183,7 @@ type Radio(fw: Firmware, env: Environment, mac: byte[]) as this =
 
     let radioIf =
         { new IRadio with
-            member _.Name = if fw.Trans.Opts.Discrete then "ax210" else "ax211"
+            member _.Name = fw.Trans.Opts.Model.ToLowerInvariant()
             member _.WouldAck(ra) =
                 let a = ra.ToArray()
                 fw.Alive && not fw.Trans.RfKill && ours a

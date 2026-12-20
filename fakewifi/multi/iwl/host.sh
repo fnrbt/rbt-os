@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# iwl: emulated Intel AX210/AX211 (set IWL_PLATFORM=ax210 for TY) plus its simulated
+# iwl: Intel 8260/8265 (INIT probe), AX200/AX210/AX211 station plus its simulated
 # Air (4 APs: fsc-open 2.4 GHz, fsc-wpa2 / fsc-wpa3 5 GHz, fsc-6g) bridged to
 # its own QEMU user-net (10.0.8.0/24); the smoke test only uses its DHCP and gateway.
 # OS mode: the fsc OS Wi-Fi stack (os/wifi.fs class, os/wlan.fs 802.11 layer,
@@ -15,13 +15,8 @@ DEV_SLOT=08.0
 WF_SO="$ROOT/fakewifi/Native/out/libfakewifi_iwl.so"
 WF_FWD="$FW_DIR/intel/iwlwifi"
 WF_PLATFORM="${IWL_PLATFORM:-adl-p}"
-case "$WF_PLATFORM" in
-    adl-p|adl-s) WF_FAMILY=so; WF_MODEL=AX211 ;;
-    ax210) WF_FAMILY=ty; WF_MODEL=AX210 ;;
-    *) echo "unknown IWL_PLATFORM: $WF_PLATFORM" >&2; return 1 ;;
-esac
-WF_UCODE=iwlwifi-$WF_FAMILY-a0-gf-a0-89.ucode
-WF_PNVM=iwlwifi-$WF_FAMILY-a0-gf-a0.pnvm
+source "$ROOT/fakewifi/harness/iwl_platform.sh"
+iwl_platform "$WF_PLATFORM" || return 1
 WF_MAC=00:93:37:a2:11:01
 WF_NET=10.0.8
 WF_SECURITY="${WIFI_SECURITY:-open}"
@@ -37,14 +32,16 @@ dev_check_available() {
     [[ "$MODE" = os ]] || { echo "Linux judge is fakewifi/harness/run_iwl.sh"; return 1; }
     [[ "$MACHINE" = q35 ]] || { echo "q35 only (firmware disk on ICH9 AHCI)"; return 1; }
     [[ -r "$WF_SO" ]] || { echo "model not built: $WF_SO (native:fakewifi/Native)"; return 1; }
-    [[ -r "$WF_FWD/$WF_UCODE.zst" && -r "$WF_FWD/$WF_PNVM.zst" ]] || { echo "no $WF_UCODE / $WF_PNVM in $WF_FWD"; return 1; }
+    [[ -r "$WF_FWD/$WF_UCODE.zst" && ( -z $WF_PNVM || -r "$WF_FWD/$WF_PNVM.zst" ) ]] || { echo "no $WF_UCODE / $WF_PNVM in $WF_FWD"; return 1; }
 }
 dev_prepare() {
     cp "$WF_SO" "$DEV_DIR/model.so" || return 1
     mkdir -p "$DEV_DIR/fwdisk/firmware" || return 1
     zstd -q -d -f -o "$DEV_DIR/$WF_UCODE" "$WF_FWD/$WF_UCODE.zst" || return 1
     cp "$DEV_DIR/$WF_UCODE" "$DEV_DIR/fwdisk/firmware/" || return 1
-    zstd -q -d -f -o "$DEV_DIR/fwdisk/firmware/$WF_PNVM" "$WF_FWD/$WF_PNVM.zst" || return 1
+    if [[ -n $WF_PNVM ]]; then
+        zstd -q -d -f -o "$DEV_DIR/fwdisk/firmware/$WF_PNVM" "$WF_FWD/$WF_PNVM.zst" || return 1
+    fi
     # firmware disk: MBR + one FAT32 partition (a private copy; QEMU vvfat FAT32 is
     # untested and a read-only node cannot back ide-hd)
     rm -f "$DEV_DIR/fw.img"; truncate -s 72M "$DEV_DIR/fw.img" || return 1
@@ -57,7 +54,8 @@ dev_qemu_args() {
     # Secure associations require hardware entropy; this TCG CPU exposes RDRAND.
     if [[ "$WF_SECURITY" != open ]]; then printf '%s\n' -cpu max; fi
     printf '%s\n' -netdev "user,id=mwifi8,net=$WF_NET.0/24" -device
-    local args="--fw $DEV_DIR/$WF_UCODE --pnvm $DEV_DIR/fwdisk/firmware/$WF_PNVM --platform $WF_PLATFORM ${IWL_MODEL_ARGS:-}"
+    local args="--fw $DEV_DIR/$WF_UCODE --platform $WF_PLATFORM ${IWL_MODEL_ARGS:-}"
+    if [[ -n $WF_PNVM ]]; then args+=" --pnvm $DEV_DIR/fwdisk/firmware/$WF_PNVM"; fi
     if [[ -f "$DEV_DIR/air.txt" ]]; then args+=" --env-file $DEV_DIR/air.txt"; fi
     python3 -I -c 'import json,sys; print(json.dumps({"driver":"fsc-pci-model","model":sys.argv[1],
         "netdev":"mwifi8","id":"wifi_iwl","mac":sys.argv[4],"log":sys.argv[3],"romfile":"","addr":sys.argv[2],
@@ -67,7 +65,10 @@ dev_qemu_args() {
     printf '%s\n' -drive "if=none,id=wffw8,format=raw,file=$DEV_DIR/fw.img" -device ide-hd,drive=wffw8,bus=ide.3
     printf '%s\n' -fw_cfg "name=opt/fsc/wifitest/iwl,string=$WF_STEPS"
 }
-dev_os_done() { echo '\[WIFITEST\] done ok='; }
+dev_os_done() {
+    if [[ $WF_PLATFORM = 826? ]]; then echo '\[IWL\] (split INIT probe complete|ERROR:)'
+    else echo '\[WIFITEST\] done ok='; fi
+}
 dev_os_env() { printf '%s\n' ICOUNT=off OS_TIMEOUT=900 POST_READY_MAX=900; }
 dev_os_check() {
     local s="$SERIAL_LOG" net="${WF_NET//./\\.}" n efi
@@ -78,10 +79,22 @@ dev_os_check() {
     grep -aE '\[(IWL|WLAN|WPA|WIFITEST|FW)\]' "$s" >"$DEV_DIR/wifi.log"
     grep -aq '\[IWL\] dev 8086:' "$s" || { echo "driver did not find the $WF_MODEL"; return 1; }
     grep -aqF "$WF_UCODE" "$DEV_DIR/wifi.log" || { echo "wrong firmware family for $WF_MODEL"; return 1; }
-    grep -aqF 'PNVM verified:' "$DEV_DIR/model.log" || { echo "PNVM payloads not verified"; return 1; }
+    grep -aqF "$WF_VERIFY" "$DEV_DIR/model.log" || { echo "missing $WF_VERIFY"; return 1; }
     grep -aq '\[IWL\] ALIVE' "$s" || { echo "firmware never reported ALIVE"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
+    if [[ $WF_PLATFORM = 826? ]]; then
+        grep -aiqF "[IWL] split INIT probe complete, NVM MAC $WF_MAC " "$s" ||
+            { echo "no verified split INIT MAC"; return 1; }
+        if grep -aqE '\[IWL\] (ERROR:|serving wlan)' "$s" || grep -aqiE '(^|\] )error:' "$DEV_DIR/model.log"; then
+            echo "unexpected station or protocol error"; return 1
+        fi
+        echo "$WF_MODEL: split INIT upload, ALIVE v3 and NVM MAC $WF_MAC (probe only)"
+        return 0
+    fi
     grep -aq '\[WIFITEST\] done ok=' "$s" || { echo "test client did not finish"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
-    for x in fsc-open fsc-wpa2 fsc-wpa3 fsc-6g; do
+    local expected="fsc-open fsc-wpa2 fsc-wpa3"
+    if [[ -n $WF_PNVM ]]; then expected+=" fsc-6g"
+    elif grep -aqF "[WIFITEST] bss 'fsc-6g'" "$s"; then echo "unexpected 6 GHz BSS"; return 1; fi
+    for x in $expected; do
         grep -aq "\[WIFITEST\] bss '$x'" "$s" || { echo "scan did not list $x"; return 1; }
     done
     grep -aq "\[WIFITEST\] connected '$WF_SSID'" "$s" || { echo "no $WF_SECURITY connect"; return 1; }
@@ -99,5 +112,5 @@ dev_os_check() {
     grep -aq '\[WIFITEST\] done ok=[0-9]* fail=0' "$s" || { echo "test steps failed: $(grep -a 'WIFITEST\] FAIL' "$s" | head -3 | tr '\n' ' ')"; return 1; }
     n=$(grep -aciE '(^|\] )error:' "$DEV_DIR/model.log")
     [[ "$n" = 0 ]] || { echo "model log: $n protocol error(s): $(grep -aiE '(^|\] )error:' "$DEV_DIR/model.log" | head -2 | tr '\n' ' ')"; return 1; }
-    echo "$WF_MODEL: fw ALIVE, PNVM verified, scan 4 APs, $WF_SECURITY connect, $(grep -ao 'dhcp ip [0-9.]*' "$s" | head -1), $(grep -aoE 'ping [0-9]+/[0-9]+' "$s" | tail -1), model errors 0"
+    echo "$WF_MODEL: fw ALIVE, ${WF_VERIFY%:}, $WF_SECURITY connect, $(grep -ao 'dhcp ip [0-9.]*' "$s" | head -1), $(grep -aoE 'ping [0-9]+/[0-9]+' "$s" | tail -1), model errors 0"
 }

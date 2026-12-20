@@ -51,7 +51,7 @@ dev_qemu_args() {
     # Secure associations require hardware entropy; this TCG CPU exposes RDRAND.
     if [[ "$WF_SECURITY" != open ]]; then printf '%s\n' -cpu max; fi
     printf '%s\n' -netdev "user,id=mwifi9,net=$WF_NET.0/24" -device
-    local args="--hw-lint"
+    local args="--hw-lint ${MT7922_MODEL_ARGS:-}"
     if [[ -f "$DEV_DIR/air.txt" ]]; then args+=" --env-file $DEV_DIR/air.txt"; fi
     python3 -I -c 'import json,sys; print(json.dumps({"driver":"fsc-pci-model","model":sys.argv[1],
         "netdev":"mwifi9","id":"wifi_mt7922","mac":sys.argv[4],"log":sys.argv[3],"romfile":"","addr":sys.argv[2],

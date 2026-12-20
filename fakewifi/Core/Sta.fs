@@ -88,17 +88,22 @@ module Sta =
         let bcnSeen = Dictionary<int, int64 * int64 * int64>()   // sta -> lastBcn, lastRx, biNs
         let mutable monitor : IDisposable = null
         let mbNotif =
-            // the personality follows the image: MAC_CONF 0xF6 (v5) if listed, else
-            // LEGACY 0xa2 (v4); anything else fails loudly when it is first needed
+            // MAC_CONF 0xF6 (v5) or LEGACY 0xa2 (v4). CC's unversioned
+            // legacy v3 has MAC ID in place of link ID (mac.h).
             let v5 = fw.Ucode.NotifVer(Grp.MAC_CONF, 0xF6, 0)
-            let v4 = fw.Ucode.NotifVer(Grp.LEGACY, 0xa2, 0)
-            if v5 >= 5 then Some(Grp.MAC_CONF, 0xF6, 5) elif v4 >= 4 then Some(Grp.LEGACY, 0xa2, 4) else None
+            let legacy = fw.Ucode.NotifVer(Grp.LEGACY, 0xa2, if trans.Opts.Cc then 3 else 0)
+            if v5 >= 5 then Some(Grp.MAC_CONF, 0xF6, 5)
+            elif legacy = 3 || legacy = 4 then Some(Grp.LEGACY, 0xa2, legacy)
+            else None
         let rec tick () =
             monitor <- null
             let now = clock.NowNs()
             let aps = stas.Values |> Seq.filter (fun st -> st.Type = 0 && not (isNull st.Addr)) |> List.ofSeq
             for st in aps do
                 match bcnSeen.TryGetValue st.Id with
+                | true, (_, _, bi) when radio.Scanning ->
+                    // Off-channel dwell cannot provide evidence of a lost AP.
+                    bcnSeen.[st.Id] <- (now, now, bi)
                 | true, (lastB, lastR, bi) ->
                     let missed = int ((now - lastB) / bi)
                     let sinceRx = int ((now - lastR) / bi)
@@ -108,9 +113,9 @@ module Sta =
                         match mbNotif with
                         | Some(g, c, 5) ->
                             fw.Notify(g, c, LeWriter().U32(uint32 st.LinkId).U32(uint32 sinceRx).U32(uint32 missed).U32(0xFFu).U32(0u).ToArray())
-                        | Some(g, c, _) ->
-                            let expected = missed
-                            fw.Notify(g, c, LeWriter().U32(uint32 st.LinkId).U32(uint32 sinceRx).U32(uint32 missed).U32(uint32 expected).U32(0u).ToArray())
+                        | Some(g, c, ver) ->
+                            let id = if ver = 3 then let mac, _, _ = links.[st.LinkId] in mac else st.LinkId
+                            fw.Notify(g, c, LeWriter().U32(uint32 id).U32(uint32 sinceRx).U32(uint32 missed).U32(uint32 missed).U32(0u).ToArray())
                         | None -> fw.Error("beacon loss: the image lists no missed-beacons notification")
                 | _ -> bcnSeen.[st.Id] <- (now, now, 102_400_000L)
             if not aps.IsEmpty then
@@ -410,12 +415,7 @@ module Sta =
         // SYSTEM_STATISTICS_CMD v1: on-demand OPER + OPER_PART1 notifications, then END
         let mutable beacons = 0u
         let mutable beaconEnergy = 0u
-        fw.On(Grp.SYSTEM, 0x0f, fun c ->
-            expect c 12
-            let ts = uint32 (clock.NowNs() / 1000L)
-            let mask = Le.u32 c.Data 8
-            let oper = LeWriter()
-            oper.U32(ts) |> ignore
+        let operational (oper: LeWriter) =
             for l in 0 .. 3 do
                 let active = match links.TryGetValue l with | true, (_, _, a) -> a | _ -> false
                 if active then oper.U32(beaconEnergy).U32(0u).U32(beacons).U32(beaconEnergy).U32(beaconEnergy).U32(beaconEnergy + 2u).U32(0u) |> ignore
@@ -423,6 +423,26 @@ module Sta =
             oper.Zero(3 * 88) |> ignore
             for s in 0 .. 15 do
                 oper.U32(match stas.TryGetValue s with | true, st when st.Type = 0 -> beaconEnergy | _ -> 0u) |> ignore
+        // CC reports the same counters as a single operational statistics
+        // TLV (v15), separate from the empty command response.
+        if trans.Opts.Cc then
+            fw.On(Grp.LONG, 0x9c, fun c ->
+                expect c 4
+                let clear = Le.u32 c.Data 0 &&& 1u
+                let len = 8 + 4 * 28 + 3 * 88 + 16 * 4 + 32
+                let oper = LeWriter().U8(0).U8(15).U16(len).U32(clear)
+                operational oper
+                let snapshot = oper.Zero(32).ToArray()
+                if clear <> 0u then beacons <- 0u
+                clock.Schedule(clock.NowNs() + 200_000L, fun () ->
+                    if fw.Alive then fw.Notify(Grp.LEGACY, 0x9d, snapshot)) |> ignore
+                Resp Array.empty)
+        fw.On(Grp.SYSTEM, 0x0f, fun c ->
+            expect c 12
+            let ts = uint32 (clock.NowNs() / 1000L)
+            let mask = Le.u32 c.Data 8
+            let oper = LeWriter().U32(ts)
+            operational oper
             let part1 = LeWriter()
             part1.U32(ts).Zero(4 * 32 + 12) |> ignore
             clock.Schedule(clock.NowNs() + 200_000L, fun () ->
@@ -437,11 +457,11 @@ module Sta =
 
         // ---------------------------------------------------------- TX path
         trans.OnTx <- fun q ptr data tbs ->
-            if data.Length < 32 + 10 then fw.Error($"TX q{q.Id}: TFD too short ({data.Length})")
+            let hdrStart = if trans.Opts.Cc then 24 else 32
+            if data.Length < hdrStart + 10 then fw.Error($"TX q{q.Id}: TFD too short ({data.Length})")
             else
             let seq = int (Le.u16 data 2)
             let len = int (Le.u16 data 4)
-            let hdrStart = 32
             let hl = Hdr.length data.[hdrStart ..]
             let payStart = if tbs.Length >= 2 then tbs.[0] + tbs.[1] else hdrStart + hl
             let hdr = data.[hdrStart .. hdrStart + hl - 1]
@@ -449,7 +469,7 @@ module Sta =
             // checksum offload (TX_CMD v10/11 offload_assist, le32 at +4 after the
             // command header, AX210+): L4_EN bit 6, L3_EN bit 7,
             // IP header offset in words in bits 0-5 (from the LLC/SNAP), AMSDU bit 14
-            let offload = int (Le.u32 data 8)
+            let offload = if trans.Opts.Cc then Le.u16 data 6 else int (Le.u32 data 8)
             if offload &&& 0xC0 <> 0 then
                 if offload &&& (1 <<< 14) <> 0 then fw.Error($"TX q{q.Id}: checksum offload on an A-MSDU is not modelled")
                 else Csum.offload payload (2 * (offload &&& 0x3F)) (offload &&& 0x80 <> 0) (offload &&& 0x40 <> 0)
@@ -507,7 +527,7 @@ module Sta =
              .U8(0).U8(((max 0 staId) <<< 4) ||| (tid &&& 0xF))
              .U16(int (Le.u16 hdr 0)).U16(q.Id).U16(0)
              .U16(status).U16(int (Le.u16 hdr 22))
-             .U32(uint32 ((ptr + 1) &&& 0xFFFF)) |> ignore
+             .U32(uint32 ((ptr + 1) &&& trans.Opts.TxPtrMask)) |> ignore
             let payloadResp = w.ToArray()
             clock.Schedule(max (clock.NowNs() + 20_000L) res.DoneNs, fun () ->
                 // Queue IDs are reusable after removal and firmware restart.
@@ -571,6 +591,6 @@ module Sta =
                         if qq > 0 && qq < 16 && (trans.RxQueue qq).Enabled then qq else 0
                     else 0
                 let gp2 = uint32 (clock.NowNs() / 1000L)
-                let pkt = RxDesc.build fr info macId status RxDesc.INVALID_BAID gp2 (uint64 (clock.NowNs() / 1000L))
+                let pkt = RxDesc.build trans.Opts.Cc fr info macId status RxDesc.INVALID_BAID gp2 (uint64 (clock.NowNs() / 1000L))
                 fw.Notify(Grp.LEGACY, 0xc1, pkt, q)
             | None -> ()

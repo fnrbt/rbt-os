@@ -55,10 +55,10 @@ module Ops =
         // LINK_CONFIG_CMD v2: link context (phy context, bssid, rates, HT/HE params ...)
         fw.On(Grp.MAC_CONF, 0x09, fun c -> expect c 208; ok)
 
-        // SCAN_REQ_UMAC v17
+        // SCAN_REQ_UMAC v15/v17 share the layout (v17 adds 6 GHz PSD).
         fw.On(Grp.LONG, 0x0d, fun c ->
             let v = fw.Ucode.CmdVer(Grp.LONG, 0x0d, 0)
-            if v <> 17 then fw.Error($"SCAN_REQ_UMAC v{v} not modelled")
+            if v <> (if fw.Trans.Opts.Cc then 15 else 17) then fw.Error($"SCAN_REQ_UMAC v{v} not modelled")
             expect c 1940
             if c.Data.Length < 1940 then ok
             else
@@ -74,7 +74,9 @@ module Ops =
                     let o = 48 + 8 * i
                     let flags = Le.u32 d o
                     let num = int d.[o + 4]
-                    let band = match int (flags >>> 30) with 1 -> Band.B2G4 | 0 -> Band.B5G | _ -> Band.B6G
+                    let code = if v < 17 then int d.[o + 5] else int (flags >>> 30)
+                    let band = match code with 1 -> Band.B2G4 | 0 -> Band.B5G | _ -> Band.B6G
+                    if fw.Trans.Opts.Cc && code > 1 then fw.Error "AX200 cannot scan 6 GHz"
                     yield Channel.make band num, flags ]
             let pp = 596
             let seg o = int (Le.u16 d o), int (Le.u16 d (o + 2))

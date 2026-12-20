@@ -230,6 +230,11 @@ let fwReadFile (v: KPtr) (fc: KPtr) =
         let size = int size64
         let buf = bufAlloc (if size > 0 then size else 1)
         if buf = 0 then FW_ENOMEM
+        elif bufIsContig buf <> 1 then
+            // Above 2 MiB the allocator can fall back to scatter storage.
+            // The stream copy and firmware clients require a linear mapping.
+            bufRelease buf
+            FW_ENOMEM
         else
             let dst = bufAddrK (bufH buf)
             let mutable off = 0

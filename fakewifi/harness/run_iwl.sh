@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux oracle for the fakewifi AX210/AX211 model: boot a busybox initrd guest with
+# Linux oracle for Intel AC 8260/8265 INIT and AX200/210/211 stations: boot a guest with
 # the host's iwlwifi/iwlmvm (+ cfg80211/mac80211, iw, wpa_supplicant) on the
 # fsc-pci-model device (+ QEMU user-net as the APs' uplink), run the Wi-Fi
 # acceptance sequence (iwl_guest.sh), then judge with iwl_verdict.py.
@@ -8,7 +8,7 @@
 #   NAME        run dir fakewifi/runs/<NAME> (default iwl-<pid>)
 #   MACHINE     pc (default) | q35
 #   SMP         guest CPUs (default 2)
-#   IWL_PLATFORM (or PLATFORM) adl-p (51F0, default) | adl-s (7AF0) | ax210 (2725)
+#   IWL_PLATFORM (or PLATFORM) adl-p (51F0, default) | adl-s (7AF0) | ax210 | ax200 | 8260 | 8265
 #   APPEND      extra kernel cmdline
 #   ICOUNT      default shift=1,sleep=off; off = none
 #   TESTS       space list (default "probe up scan"); auth-recovery tests WPA2 and WPA3
@@ -34,7 +34,10 @@ MACHINE="${MACHINE:-pc}"
 SMP="${SMP:-2}"
 PLATFORM="${IWL_PLATFORM:-${PLATFORM:-adl-p}}"
 ICOUNT="${ICOUNT-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=""
-TESTS="${TESTS:-probe up scan}"
+case "$PLATFORM" in
+    8260|8265) TESTS="${TESTS:-probe}" ;; # split INIT; no runtime radio yet
+    *) TESTS="${TESTS:-probe up scan}" ;;
+esac
 TIMEOUT="${TIMEOUT:-900}"
 source "$ROOT/scripts/timescale.sh"
 ts_scale TIMEOUT
@@ -46,13 +49,11 @@ W="$(cd "$W" && pwd)"
 LOG="$W/serial.log"
 MON="$(sock_dir "$W")/monitor.sock"
 MAC="${MAC:-00:93:37:a2:11:01}"
-case "$PLATFORM" in
-    adl-p|adl-s) FAMILY=so ;;
-    ax210) FAMILY=ty ;;
-    *) echo "unknown iwl platform: $PLATFORM" >&2; exit 2 ;;
-esac
-FWN=iwlwifi-$FAMILY-a0-gf-a0-89.ucode
-PNVM=iwlwifi-$FAMILY-a0-gf-a0.pnvm
+source "$ROOT/fakewifi/harness/iwl_platform.sh"
+iwl_platform "$PLATFORM" || exit 2
+FWN=$WF_UCODE
+PNVM=$WF_PNVM
+if [[ $PLATFORM = ax200 ]]; then SCAN_EXPECT=${SCAN_EXPECT-'fsc-open fsc-wpa2 fsc-wpa3'}; fi
 FWD="$FW_DIR/intel/iwlwifi"
 
 KC="${VMLINUZ:-/boot/vmlinuz-$KVER}"
@@ -86,8 +87,10 @@ for m in lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211 crypto/c
     zstd -q -d -c "$f" >"$I/mods/$(basename "$m").ko"
 done
 cp "$W/$FWN" "$I/lib/firmware/$FWN"
-zstd -q -d -c "$FWD/$PNVM.zst" >"$W/$PNVM" || { echo "no firmware $PNVM" >&2; exit 3; }
-ln "$W/$PNVM" "$I/lib/firmware/$PNVM"
+if [[ -n $PNVM ]]; then
+    zstd -q -d -c "$FWD/$PNVM.zst" >"$W/$PNVM" || { echo "no firmware $PNVM" >&2; exit 3; }
+    ln "$W/$PNVM" "$I/lib/firmware/$PNVM"
+fi
 for r in regulatory.db regulatory.db.p7s; do [[ -r $FW_DIR/$r ]] && cp "$FW_DIR/$r" "$I/lib/firmware/"; done
 cp "$H/iwl_guest.sh" "$I/bin/iwl_guest.sh"
 cp "$H/auth_recovery.sh" "$I/bin/auth_recovery.sh"
@@ -121,7 +124,8 @@ chmod +x "$I/init"
 (cd "$I" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -1 >"$W/initrd.cpio.gz")
 rm -rf "$I"
 
-ARGS="--fw $W/$FWN --pnvm $W/$PNVM --platform $PLATFORM ${IWL_MODEL_ARGS:-${MODEL_ARGS:-}}"
+ARGS="--fw $W/$FWN --platform $PLATFORM ${IWL_MODEL_ARGS:-${MODEL_ARGS:-}}"
+[[ -n $PNVM ]] && ARGS+=" --pnvm $W/$PNVM"
 # radio environment: the default four APs, plus the fsc-roam pair (strong 2.4 GHz,
 # weak 5 GHz, same SSID/PSK) when the roam test runs (same spec as X2's MT7922 run)
 ENV_SPEC="${ENV_SPEC:-}"
@@ -130,7 +134,7 @@ if [[ -z "$ENV_SPEC" && " $TESTS " == *" roam "* ]]; then
 fi
 [[ -n "$ENV_SPEC" ]] && { printf '%s\n' "$ENV_SPEC" >"$W/env.txt"; ARGS="$ARGS --env-file $W/env.txt"; }
 SLOT=14.3
-[[ "$PLATFORM" = ax210 ]] && SLOT=08.0
+[[ "$PLATFORM" != adl-* ]] && SLOT=08.0
 DEVPROPS="model=$W/model.so,netdev=n0,mac=$MAC,log=$W/model.log,addr=$SLOT"
 FW=()
 [[ "$MACHINE" = q35 ]] && FW=(-bios "$OVMF_FD")
@@ -157,5 +161,6 @@ python3 -I "$H/iwl_verdict.py" "$W" --tests "$TESTS" --firmware "$FWN" --json "$
 rc=${PIPESTATUS[0]}
 echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
 echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"
-rm -f "$W/initrd.cpio.gz" "$W/model.so" "$W/$FWN" "$W/$PNVM" "$MON"
+rm -f "$W/initrd.cpio.gz" "$W/model.so" "$W/$FWN" "$MON"
+[[ -z $PNVM ]] || rm -f "$W/$PNVM"
 exit $rc

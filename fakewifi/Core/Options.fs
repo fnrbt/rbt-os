@@ -4,7 +4,7 @@ namespace FakeWifi
 open System
 
 type WifiOptions =
-    { /// PCI device id: TY (AX210) or an SO CNVi function (AX211).
+    { /// PCI device id selects the transport as well as the MAC.
       DeviceId: int
       Revision: int
       SubsysVendor: int
@@ -28,11 +28,26 @@ type WifiOptions =
       /// Firmware host-command latency (ns).
       CmdLatencyNs: int64
       Verbose: bool }
-    member o.Discrete = o.DeviceId = 0x2725
-    member o.MacType = if o.Discrete then 0x42 else 0x37
-    member o.Model = if o.Discrete then "AX210" else "AX211"
+    member o.FhBoot = o.DeviceId = 0x24F3 || o.DeviceId = 0x24F4 || o.DeviceId = 0x24FD
+    member o.Cc = o.DeviceId = 0x2723
+    member o.Discrete = o.FhBoot || o.Cc || o.DeviceId = 0x2725
+    member o.TxPtrMask = if o.FhBoot || o.Cc then 255 else 0xFFFF
+    member o.MacType =
+        match o.DeviceId with
+        | 0x24F3 | 0x24F4 -> 0x20
+        | 0x24FD -> 0x23
+        | 0x2723 -> 0x34
+        | 0x2725 -> 0x42
+        | _ -> 0x37
+    member o.Model =
+        match o.DeviceId with
+        | 0x24F3 | 0x24F4 -> "8260"
+        | 0x24FD -> "8265"
+        | 0x2723 -> "AX200"
+        | 0x2725 -> "AX210"
+        | _ -> "AX211"
     // First Intel SKU in each linux-firmware GF PNVM, with words 1 and 2 zero.
-    member o.Sku = if o.Discrete then 0x610d0u else 0x610d1u
+    member o.Sku = if o.Cc || o.FhBoot then 0u elif o.Discrete then 0x610d0u else 0x610d1u
 
 module WifiOptions =
     let defaults =
@@ -71,6 +86,9 @@ module WifiOptions =
                 match (v ()).ToLowerInvariant() with
                 | "adl-p" -> o <- { o with DeviceId = 0x51F0 }
                 | "adl-s" -> o <- { o with DeviceId = 0x7AF0 }
+                | "8260" -> o <- { o with DeviceId = 0x24F3; SubsysDevice = 0x0010; Revision = 0x3A }
+                | "8265" -> o <- { o with DeviceId = 0x24FD; SubsysDevice = 0x0010; Revision = 0x78 }
+                | "ax200" -> o <- { o with DeviceId = 0x2723; SubsysDevice = 0x0084; Revision = 0x1A }
                 | "ax210" -> o <- { o with DeviceId = 0x2725 }
                 | p -> failwith ("unknown platform " + p)
             | "--revision" -> o <- { o with Revision = int (parseInt (v ())) }

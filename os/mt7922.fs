@@ -82,7 +82,10 @@ type MtState = {
     mutable ScanComplete: bool
     mutable RocGranted: int
     mutable RocToken: int
+    mutable RocRequested: bool
     mutable Rfkill: int
+    mutable Assoc: bool
+    mutable PowerSave: bool
     mutable LinkUp: int
     mutable Port: int
     mutable Ptk: int
@@ -146,7 +149,10 @@ let private newMtState (ports: WfDriverPorts) =
       ScanComplete = false
       RocGranted = 0
       RocToken = 0
+      RocRequested = false
       Rfkill = 0
+      Assoc = false
+      PowerSave = false
       LinkUp = 0
       Port = 0
       Ptk = 0
@@ -345,10 +351,13 @@ let mtOnUnsolicited (state0: MtState) (eid: int) (p: KPtr) (len: int) =
         putS "scan done, beacons "
         putd (kRd32 p 8<bytes>)
         nl ()
-    elif eid = 0x27 then
-        // ROC grant: TLV at +4 {tag, len, bss, token, status ...}
-        state0.RocGranted <- 1
-    elif eid = 0x13 then
+    elif eid = 0x27 && state0.RocRequested && len >= 24 && kRd16 p 4<bytes> = 0 &&
+         kRd16 p 6<bytes> = 20 && kRd8 p 8<bytes> = 0 && kRd8 p 9<bytes> = state0.RocToken then
+        // A grant can outlive an aborted join. Match the BSS, token and channel.
+        state0.RocGranted <-
+            if kRd8 p 10<bytes> = 0 && kRd8 p 11<bytes> = state0.Chan &&
+               kRd8 p 13<bytes> = state0.Band + 1 then 1 else -1
+    elif eid = 0x13 && len >= 4 && kRd8 p 0<bytes> = 0 then
         if state0.Port = 1 && state0.StationAttached then wfDrvEvent state0.Ports.Events wfkBeaconLoss 0 0
 
 let mtOnEvent (state0: MtState) (b: KPtr) (len: int) =
@@ -447,7 +456,7 @@ let mtOnRxFrame (state0: MtState) (b: KPtr) (len: int) =
     let g2 = (d1 >>> 12) &&& 1
     let g3 = (d1 >>> 13) &&& 1
     o <- o + 16 * g4 + 16 * g1 + 8 * g2
-    let rcpi = if g3 = 1 then kRd8 b ((o + 4) * 1<bytes>) else 0
+    let rcpi = if g3 = 1 && o + 8 <= len then kRd8 b ((o + 4) * 1<bytes>) else 0
     o <- o + 8 * g3
     let rssi = if g3 = 1 then rcpi / 2 - 110 else -100
     let cv = (d3 >>> 8) &&& 0xFF
@@ -466,8 +475,8 @@ let mtOnRxFrame (state0: MtState) (b: KPtr) (len: int) =
 
 let mtOnRx2 (state0: MtState) (b: KPtr) (len: int) =
     let t = (kRd32 b 0<bytes> >>> 27) &&& 0x1F
-    if t = 2 then mtOnRxFrame state0 b len
-    elif t = 6 then mtOnTxFree state0 b len
+    if t = 2 && len >= 24 then mtOnRxFrame state0 b len
+    elif t = 6 && len >= 8 then mtOnTxFree state0 b len
 
 // Reap one RX ring (kind 0 events, 2 frames); returns packets handled
 let mtRxReap (state0: MtState) (ring: int) (d: KPtr) (bufs: KPtr) (n: int) (idx: int) =
@@ -481,7 +490,9 @@ let mtRxReap (state0: MtState) (ring: int) (d: KPtr) (bufs: KPtr) (n: int) (idx:
         else
             let len = (ctrl >>> 16) &&& 0x3FFF
             let b = kAdd bufs ((i * mtRxBuf) * 1<bytes>)
-            if ring = 2 then mtOnRx2 state0 b len else mtOnEvent state0 b len
+            if len > mtRxBuf || len < (if ring = 2 then 4 else 36) then state0.RxDrop <- state0.RxDrop + 1
+            elif ring = 2 then mtOnRx2 state0 b len
+            else mtOnEvent state0 b len
             mtDescSet dd (dmaOfKva b) (mtRxBuf <<< 16)
             mtW state0 (mtRxRing ring + 8) i
             i <- (i + 1) % n
@@ -514,16 +525,20 @@ let mtWaitUntil (state0: MtState) (ms: int) (cond: unit -> bool) =
 // Command + wait for its response event; 1 = got it (payload at mtEvt + 36)
 let mtCmd (state0: MtState) (cls: int) (cid: int) (setq: int) (len: int) =
     let seq = mtMcuSend state0 cls cid setq len
-    let ok = mtWaitUntil state0 1000 (fun () -> state0.EvtSeq = seq)
-    if ok = 0 then
+    let reply = mtWaitUntil state0 1000 (fun () -> state0.EvtSeq = seq)
+    // UNI_EVENT_RESULT carries a status separate from the sequence number.
+    let ok = reply = 1 && (cls <> mtUni ||
+                            (state0.EvtLen >= 44 && state0.EvtEid = 1 &&
+                             kRd8 state0.Evt 36<bytes> = cid && kRd32 state0.Evt 40<bytes> = 0))
+    if not ok then
         mtTag ()
-        putS "ERROR: no response to MCU command "
+        putS (if reply = 0 then "ERROR: no response to MCU command " else "ERROR: bad result for MCU command ")
         putd cls
         putc 47
         putx8 cid
         nl ()
         state0.Errors <- state0.Errors + 1
-    ok
+    if ok then 1 else 0
 
 // Command without a response (CE SET)
 let mtCmdNoWait (state0: MtState) (cls: int) (cid: int) (len: int) =
@@ -638,7 +653,7 @@ let mtLoadRam (state0: MtState) (h: int) =
 // ---------------------------------------------------------------- post-boot configuration
 let mtNicCapab (state0: MtState) =
     mtBegin state0
-    if mtCmd state0 mtCe 0x8a 1 0 = 1 then
+    if mtCmd state0 mtCe 0x8a 1 0 = 1 && state0.EvtLen >= 40 then
         let p = kAdd state0.Evt 36<bytes>
         let cnt = kRd16 p 0<bytes>
         let mutable o = 4
@@ -646,16 +661,21 @@ let mtNicCapab (state0: MtState) =
         while i < cnt && o + 8 <= state0.EvtLen - 36 do
             let t = kRd32 p ((o) * 1<bytes>)
             let l = kRd32 p ((o + 4) * 1<bytes>)
-            if t = 7 then
-                state0.MacLo <- macLoAt (kAdd p ((o + 8) * 1<bytes>))
-                state0.MacHi <- macHiAt (kAdd p ((o + 8) * 1<bytes>))
-            o <- o + 8 + l
-            i <- i + 1
+            if l < 0 || l > state0.EvtLen - 44 - o then i <- cnt
+            else
+                if t = 7 && l >= 6 then
+                    state0.MacLo <- macLoAt (kAdd p ((o + 8) * 1<bytes>))
+                    state0.MacHi <- macHiAt (kAdd p ((o + 8) * 1<bytes>))
+                o <- o + 8 + l
+                i <- i + 1
+    if (state0.MacLo = 0 && state0.MacHi = 0) || state0.MacLo &&& 1 <> 0 then mtFail state0 "no valid MAC in NIC capabilities"
 
 let mtRfPin (state0: MtState) (action: int) =
     mtBegin state0
     mtP8 state0 0 action
-    if mtCmd state0 mtExt 0xbd 1 8 = 1 then (if kRd8 state0.Evt 36<bytes> = 1 then 0 else 1) else state0.Rfkill
+    if mtCmd state0 mtExt 0xbd 1 8 = 1 && state0.EvtLen >= 37 then
+        if kRd8 state0.Evt 36<bytes> = 1 then 0 else 1
+    else state0.Rfkill
 
 let mtDevInfo (state0: MtState) (active: int) =
     mtBegin state0
@@ -894,19 +914,48 @@ let mtRoc (state0: MtState) (acquire: int) =
         mtP32 state0 20 1000
         mtP8 state0 24 0xff
         state0.RocGranted <- 0
-        mtCmd state0 mtUni 0x27 1 28 |> ignore
-        mtWaitUntil state0 1000 (fun () -> state0.RocGranted = 1)
+        state0.RocRequested <- true
+        if mtCmd state0 mtUni 0x27 1 28 = 0 then 0
+        elif mtWaitUntil state0 1000 (fun () -> state0.RocGranted <> 0) = 1 && state0.RocGranted = 1 then 1
+        else 0
     else
         mtP16 state0 4 1
         mtP16 state0 6 8
         mtP8 state0 8 0
         mtP8 state0 9 state0.RocToken
         mtP8 state0 10 0xff
+        state0.RocRequested <- false
         mtCmd state0 mtUni 0x27 1 12
+
+let private mtMacPower (state0: MtState) (enable: bool) =
+    // BSS_INFO PS TLV 21: dynamic mode after authorization, awake during join.
+    mtBegin state0
+    mtP16 state0 4 21
+    mtP16 state0 6 8
+    mtP8 state0 8 (if enable then 2 else 0)
+    mtCmd state0 mtUni 0x02 1 12
+
+let private mtDropKeys (state0: MtState) (wcid: int) =
+    // KEY_V2 DISABLE_KEY removes the previous BSS's slot before WCID reuse.
+    mtBegin state0
+    mtP8 state0 1 wcid
+    mtP16 state0 2 1
+    mtP8 state0 4 1
+    mtP16 state0 8 17
+    mtP16 state0 10 8
+    mtP8 state0 12 1
+    mtCmd state0 mtUni 0x03 1 16 |> ignore
 
 let mtLeaveNow (state0: MtState) (keepLink: int) =
     if state0.LinkUp = 1 then
         state0.Port <- 0
+        if state0.RocRequested then mtRoc state0 0 |> ignore
+        if state0.Assoc then
+            if state0.PowerSave then mtMacPower state0 false |> ignore
+            mtDropKeys state0 mtApWcid
+            mtDropKeys state0 mtBcWcid
+            mtStaRec state0 mtBcWcid 0x10020 0 0 state0.MacLo state0.MacHi 0 |> ignore
+        state0.Assoc <- false
         state0.Ptk <- 0
         mtStaRec state0 mtApWcid 0x10002 0 0 state0.BssidLo state0.BssidHi 0 |> ignore
         state0.BssidLo <- 0
@@ -924,20 +973,25 @@ let mtJoin (state0: MtState) (band: int) (chan: int) (bi: int) (dtim: int) (lo: 
     state0.BssidLo <- lo
     state0.BssidHi <- hi
     state0.TxSeq <- 0
-    let mutable ok = mtStaRec state0 mtApWcid 0x10002 1 0 lo hi 1
-    ok <- ok &&& mtBssInfo state0 0 1
-    state0.LinkUp <- 1
-    ok <- ok &&& mtRoc state0 1
-    if ok = 1 then 0 else 1
+    if mtStaRec state0 mtApWcid 0x10002 1 0 lo hi 1 = 0 then 5
+    else
+        state0.LinkUp <- 1
+        if mtBssInfo state0 0 1 = 1 && mtRoc state0 1 = 1 then 0
+        else
+            mtLeaveNow state0 1
+            5
 
 let mtSetAssoc (state0: MtState) (assoc: int) (aid: int) =
-    let mutable ok = mtStaRec state0 mtApWcid 0x10002 (if assoc = 1 then 2 else 1) aid state0.BssidLo state0.BssidHi 1
-    ok <- ok &&& mtStaState state0 (if assoc = 1 then 2 else 1)
-    ok <- ok &&& mtBssInfo state0 assoc 1
-    // group frames: the BC wcid carries the GTK
-    mtStaRec state0 mtBcWcid 0x10020 1 0 state0.MacLo state0.MacHi 0 |> ignore
-    mtRoc state0 0 |> ignore
-    if ok = 1 then 0 else 1
+    let next = if assoc = 1 then 2 else 1
+    if state0.LinkUp = 0 then 107
+    elif mtStaRec state0 mtApWcid 0x10002 next aid state0.BssidLo state0.BssidHi 1 = 0 ||
+         mtStaState state0 next = 0 || mtBssInfo state0 assoc 1 = 0 then 5
+    else
+        state0.Assoc <- assoc = 1
+        // The BC WCID carries the GTK. Keep the radio awake through EAPOL.
+        if mtStaRec state0 mtBcWcid 0x10020 assoc 0 state0.MacLo state0.MacHi 0 = 0 ||
+           mtMacPower state0 false = 0 || (state0.RocRequested && mtRoc state0 0 = 0) then 5
+        else 0
 
 // KEY_V2 on wcid; CCMP 5 / GCMP 7
 let mtKey (state0: MtState) (wcid: int) (cipher: int) (idx: int) (key: KPtr) (klen: int) (del: int) =
@@ -1003,15 +1057,27 @@ let mtTxMgmt (state0: MtState) (h: int) (f: KPtr) (len: int) (cookie: int) (prot
     mtTxFrame state0 2 f len h cookie 1 protect
 
 // ---------------------------------------------------------------- serving wlan + the stack
+let private mtCancelScan (state0: MtState) =
+    if state0.Scanning = 1 then
+        state0.Scanning <- 0
+        state0.ScanComplete <- false
+        mtBegin state0
+        mtP8 state0 0 state0.ScanToken
+        mtCmdNoWait state0 mtCe 0x1b 4
+
 let mtOnCmd (state0: MtState) (h: int) =
     let k = wfKind h
     let b = wfBody h
-    if k = wfkScan then
+    if state0.Rfkill = 1 then
+        let c = kStruct<WfCookie> b
+        if k = wfkSetKey then kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)
+        wfDrvDone state0.Ports.Events c.cookie k 132 0
+        bufRelease h
+    elif k = wfkScan then
         let m = kStruct<WfScan> b
         let cookie = m.cookie
         if not (wfFits h m.ssidLen) || m.ssidLen > 32 then wfDrvDone state0.Ports.Events cookie k 22 0
         elif state0.Scanning = 1 then wfDrvDone state0.Ports.Events cookie k 16 0
-        elif state0.Rfkill = 1 then wfDrvDone state0.Ports.Events cookie k 132 0
         else
             state0.ScanCookie <- cookie
             let bands = if m.bands = 0 then wfCapBand2 ||| wfCapBand5 ||| wfCapBand6 else m.bands
@@ -1019,16 +1085,12 @@ let mtOnCmd (state0: MtState) (h: int) =
         bufRelease h
     elif k = wfkScanAbort then
         let c = kStruct<WfCookie> b
-        if state0.Scanning = 1 && c.arg = state0.ScanCookie then
-            mtBegin state0
-            mtP8 state0 0 state0.ScanToken
-            mtCmdNoWait state0 mtCe 0x1b 4
-            state0.Scanning <- 0
+        if c.arg = state0.ScanCookie then mtCancelScan state0
         wfDrvDone state0.Ports.Events c.cookie k 0 0
         bufRelease h
     elif k = wfkJoin then
         let j = kStruct<WfJoin> b
-        let st = if state0.Rfkill = 1 then 132 else mtJoin state0 j.band j.chan j.beaconInt j.dtim j.bssidLo j.bssidHi
+        let st = mtJoin state0 j.band j.chan j.beaconInt j.dtim j.bssidLo j.bssidHi
         wfDrvDone state0.Ports.Events j.cookie k st 0
         bufRelease h
     elif k = wfkTxMgmt then
@@ -1065,9 +1127,11 @@ let mtOnCmd (state0: MtState) (h: int) =
         bufRelease h
     elif k = wfkPort then
         let c = kStruct<WfCookie> b
-        state0.Port <- c.arg
-        if state0.NdEvt <> 0 then ndDrvLink state0.NdEvt c.arg 1200 |> ignore
-        wfDrvDone state0.Ports.Events c.cookie k 0 0
+        let ready = c.arg = 0 || (state0.Assoc && (not state0.PowerSave || mtMacPower state0 true = 1))
+        if ready then
+            state0.Port <- c.arg
+            if state0.NdEvt <> 0 then ndDrvLink state0.NdEvt c.arg 1200 |> ignore
+        wfDrvDone state0.Ports.Events c.cookie k (if ready then 0 else 5) 0
         bufRelease h
     elif k = wfkLeave then
         let c = kStruct<WfCookie> b
@@ -1076,13 +1140,13 @@ let mtOnCmd (state0: MtState) (h: int) =
         bufRelease h
     elif k = wfkPs then
         let c = kStruct<WfCookie> b
-        // BSS_INFO PS TLV 21: 2 = dynamic power save, 0 = awake
-        mtBegin state0
-        mtP16 state0 4 21
-        mtP16 state0 6 8
-        mtP8 state0 8 (if c.arg = 1 then 2 else 0)
-        let ok = mtCmd state0 mtUni 0x02 1 12
-        wfDrvDone state0.Ports.Events c.cookie k (if ok = 1 then 0 else 1) 0
+        let st =
+            if c.arg <> 0 && c.arg <> 1 then 22
+            elif state0.Port <> 1 then 107
+            elif mtMacPower state0 (c.arg = 1) = 0 then 5
+            else 0
+        if st = 0 then state0.PowerSave <- c.arg = 1
+        wfDrvDone state0.Ports.Events c.cookie k st 0
         bufRelease h
     else bufRelease h
 
@@ -1121,7 +1185,9 @@ let mtPollRfkill (state0: MtState) =
         state0.Rfkill <- rk
         mtTag ()
         putS (if rk = 1 then "rfkill ON\n" else "rfkill off\n")
-        if rk = 1 then mtLeaveNow state0 0
+        if rk = 1 then
+            mtCancelScan state0
+            mtLeaveNow state0 0
         if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill rk 0
 
 let private mtServe (state0: MtState) =

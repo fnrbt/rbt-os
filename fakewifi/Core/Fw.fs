@@ -47,7 +47,11 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     let mutable alive = false
     let pnvm = opts.Pnvm |> Option.map (Ucode.pnvmPayloads opts)
     do
-        if Le.u16 ucode.HwType 0 <> opts.MacType || Le.u16 ucode.HwType 2 <> 0x10D then
+        if opts.FhBoot then
+            if ucode.Major <> 36u || ucode.InitSections.IsEmpty || ucode.Iml.Length <> 0 then
+                failwith $"firmware {ucode.Path} lacks API 36 split INIT/RT images"
+        elif ucode.HwType.Length < 4 || Le.u16 ucode.HwType 0 <> opts.MacType ||
+             Le.u16 ucode.HwType 2 <> (if opts.Cc then 0x10A else 0x10D) then
             failwith $"firmware {ucode.Path} has wrong MAC/RF for {opts.Model}"
     let mutable cmdCount = 0
     let status0 () = (let b = Array.zeroCreate<byte> 4 in b)
@@ -80,23 +84,23 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     member this.Start() =
         alive <- true
         // UCODE_ALIVE_NTFY (iwl_alive_ntf_v7, notif version from CMD_VERSIONS: 6)
-        let ver = ucode.NotifVer(Grp.LEGACY, 1, 6)
-        if ver <> 6 then this.Error($"ALIVE notification version {ver} not modelled")
+        // API 36 stores the ALIVE version in the command column.
+        let ver = if opts.FhBoot then ucode.CmdVer(Grp.LEGACY, 1, 0) else ucode.NotifVer(Grp.LEGACY, 1, 6)
+        if ver <> (if opts.FhBoot then 3 else 6) then this.Error($"ALIVE notification version {ver} not modelled")
         let w = LeWriter()
         w.U16(0xCAFE).U16(0) |> ignore                       // status OK, flags
         // LMAC1: version + the debug pointers this image declares (LMAC_DEBUG_ADDRS TLV);
         // LMAC2 absent on SO/GF (no CDB): all zero.
         w.U32(ucode.Major).U32(ucode.Minor)
-         .U8(0).U8(1).U8(0).U8(0)                              // ver_subtype, ver_type, mac, opt
+         .U8(if opts.FhBoot then 9 else 0).U8(1).U8(0).U8(0)
          .U32(0u)                                              // timestamp
          .Bytes(ucode.LmacDbg) |> ignore
-        w.Zero(48) |> ignore
+        if ver >= 6 then w.Zero(48) |> ignore
         // UMAC: version + UMAC_DEBUG_ADDRS
         w.U32(ucode.Major).U32(ucode.Minor).Bytes(ucode.UmacDbg) |> ignore
-        // sku_id: matches the PNVM SKU table of this part
-        w.U32(opts.Sku).U32(0u).U32(0u) |> ignore
-        // imr: disabled
-        w.U64(0UL).U32(0u).U32(0u) |> ignore
+        if ver >= 6 then
+            w.U32(opts.Sku).U32(0u).U32(0u) |> ignore
+            w.U64(0UL).U32(0u).U32(0u) |> ignore
         trans.RaiseHw Csr.HW_ALIVE
         this.Notify(Grp.LEGACY, 1, w.ToArray())
 
