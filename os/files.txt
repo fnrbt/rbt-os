@@ -266,6 +266,7 @@ os/nt_vfs_bridge.fs
 os/nt_services.fs
 os/usermode.fs
 os/um_sandbox.fs
+os/sandbox_probe.fs
 os/hv_control.fs
 os/hv_dev.fs
 os/hv_viommu_dma.fs

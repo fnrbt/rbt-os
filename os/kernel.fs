@@ -168,8 +168,9 @@ let private homeGuest = home && (fwcfgFind "opt/fsc/home-nt" <> 0 || fwcfgFind "
 let private nativeWeb = (web || home) && fwcfgFind "opt/fsc/browser-image" <> 0
 let private liveWeb = nativeWeb && home && fwcfgFind "opt/fsc/browser-live" <> 0
 let private mediaProbe = fwcfgFind "opt/fsc/media-probe" <> 0
+let private sandboxProbe = fwcfgFind "opt/fsc/sandbox-probe" <> 0
 let private wallClock = if home || web then DesktopHost.bootClock (ioPortOf 0x70) else 0L
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe) stormLevel
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || sandboxProbe) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -1076,6 +1077,7 @@ let private browserImage = if nativeWeb then BrowserApp.readGuest () else noFroz
 let private decoderImage = if liveWeb || mediaProbe then Media.readGuest () else noFrozenBuf
 let private browserCa = if liveWeb then BrowserApp.readTrustAnchors () else noFrozenBuf
 if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
+if sandboxProbe then SandboxProbe.run userBoot.Gate
 if web && not rootEnv then
     let struct (client, _) = webLane
     BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage
