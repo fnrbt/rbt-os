@@ -8,6 +8,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 
 ## 1. Core Capability Model & Process / Domain Tree
 - **No ambient authority:** processes receive only explicit, revocable capability grants from their launcher.
+- **Trust boundary (`rbt-compiler` in the TCB):** safe language-secured `.rbo` outputs (no kernel `Raw`/MMIO primitives, valid `RBTGCTB1` GC maps, attested by a trusted `rbt-compiler`) may run natively in ring-0 with capability-only authority. All non-`rbt-compiler` binaries and dynamic JIT outputs (`.NET`, `rbt-media`, Browser `BLV4SNAP` Document VM) are untrusted artifacts confined to ring-3 `UmSandbox`.
 - **Hierarchical `Domain` tree** ([`os/um_sandbox.fs`](../os/um_sandbox.fs)):
   - `derive`: carves memory and sandbox budgets strictly from parent, attenuates rights (`CanDerive`, `CanSpawn`, `CanHandover`).
   - **Default lifetime:** children die with their parent via transitive cascade teardown.
@@ -29,8 +30,9 @@ Existing documents are linked directly. Planned sections carry brief topic notes
   - Zero hard-coded HTTP/TLS/app logic in the OS kernel; libraries (`rbt-http`, `rbt-tls`, `rbt-crypto`, `Rbt.Stdlib`) load as ordinary `.rbo` packages.
 - **Root `Packages` provider (owned by Home/distro, never the kernel):**
   - Content-addressed immutable store (Nix-store model without ambient `/nix/store` paths). Any parent or nested desktop can run its own provider over a `BlockLease`.
-  - **Runtime read-only interface (`Packages/1`):** `resolve` (closure-scoped), `manifest`, `list`, `openAsset` → immutable zero-copy `FrozenBuf` (plus optional read-only `VfsScope` projection).
+  - **Runtime read-only interface (`Packages/1`):** `resolve` (closure-scoped), `manifest` (distinguishes `TrustedManagedRbo` provenance from `UntrustedArtifact`), `list`, `openAsset` → immutable zero-copy `FrozenBuf` (plus optional read-only `VfsScope` projection).
   - **Admin write interface (`PackageStoreAdmin/1`, installer-only):** `stage` (writable scratch), `commit` (seal immutable + content-addressed), `bind` (atomic profile closure switch / rollback).
+  - **Note on provenance:** `rbt-compiler` holds a special TCB role for emitting `TrustedManagedRbo` packages (eligible for native ring-0 execution via `ManagedLink`); an arbitrary `.rbo` from an untrusted source or any other compiler/runtime is treated as `UntrustedArtifact` and restricted to ring-3 `UmSandbox`.
 - **Wrapping language package managers** (planned design note):
   - Cleanly hostable read-only runtime + install-time commit: native `rbt` (`.rbo`), `.NET` / NuGet (`AssemblyLoadContext` + TPA over `Packages/1`), JS / ESM / Deno / pnpm, Python (`uv` / wheels via `MetaPathFinder` / `zipimport`), JVM (`.jar` `ClassLoader`), Rust (`cargo`), Go (`go mod`), Wasm components.
   - Requiring a builder sandbox (cannot run with ambient authority): `apt`/`dpkg`/`rpm`/`pacman` (assume mutable global `/usr`), live self-mutating installs (`pip install` / `npm install -g` / `conda` in place), and build-on-install native hooks (`node-gyp`, C `sdist`, arbitrary `postinstall` scripts).
