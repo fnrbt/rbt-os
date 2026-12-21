@@ -360,6 +360,11 @@ type StaPm(opts: MtOptions, clock: IDeviceClock, fw: Firmware, radio: Radio, mac
     member _.Reset() =
         for s in st do
             s.Connected <- false; s.Doze <- false; s.RssiOn <- false; s.LossReported <- false
+        for i in 0 .. arpIps.Length - 1 do
+            arpIps.[i].Clear(); nsIps.[i].Clear()
+            arpRuntime.[i] <- false; arpSuspend.[i] <- false; nsSuspend.[i] <- false
+            gtkData.[i] <- false; gtkArmed.[i] <- false
+        hostAsleep <- false
         if not (isNull timer) then (timer.Dispose(); timer <- null)
 
     member _.Summary() = $"ps dozes={dozes} wakes={wakes} tim_wakes={timWakes} dtim_listens={dtimListens} beacon_losses={losses} fw_arp={arpReplies} fw_arp_wow={arpWow}"

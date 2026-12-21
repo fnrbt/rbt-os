@@ -115,7 +115,12 @@ module Sta =
                         | Some(g, c, 5) ->
                             fw.Notify(g, c, LeWriter().U32(uint32 st.LinkId).U32(uint32 sinceRx).U32(uint32 missed).U32(0xFFu).U32(0u).ToArray())
                         | Some(g, c, ver) ->
-                            let id = if ver = 3 && not fh then let mac, _, _ = links.[st.LinkId] in mac else st.LinkId
+                            let id =
+                                if ver = 3 && not fh then
+                                    match links.TryGetValue st.LinkId with
+                                    | true, (mac, _, _) -> mac
+                                    | _ -> st.LinkId
+                                else st.LinkId
                             fw.Notify(g, c, LeWriter().U32(uint32 id).U32(uint32 sinceRx).U32(uint32 missed).U32(uint32 missed).U32(0u).ToArray())
                         | None -> fw.Error("beacon loss: the image lists no missed-beacons notification")
                 | _ -> bcnSeen.[st.Id] <- (now, now, 102_400_000L)
@@ -501,6 +506,7 @@ module Sta =
         // SYSTEM_STATISTICS_CMD v1: on-demand OPER + OPER_PART1 notifications, then END
         let mutable beacons = 0u
         let mutable beaconEnergy = 0u
+        fw.StopHooks.Add(fun () -> beacons <- 0u; beaconEnergy <- 0u)
         let operational (oper: LeWriter) =
             for l in 0 .. 3 do
                 let active = match links.TryGetValue l with | true, (_, _, a) -> a | _ -> false
@@ -542,9 +548,10 @@ module Sta =
             let part1 = LeWriter()
             part1.U32(ts).Zero(4 * 32 + 12) |> ignore
             clock.Schedule(clock.NowNs() + 200_000L, fun () ->
-                if mask &&& 1u <> 0u then fw.Notify(Grp.STATISTICS, 0x00, oper.ToArray())
-                if mask &&& 2u <> 0u then fw.Notify(Grp.STATISTICS, 0x01, part1.ToArray())
-                fw.Notify(Grp.SYSTEM, 0xfd, LeWriter().U32(ts).ToArray())) |> ignore
+                if fw.Alive then
+                    if mask &&& 1u <> 0u then fw.Notify(Grp.STATISTICS, 0x00, oper.ToArray())
+                    if mask &&& 2u <> 0u then fw.Notify(Grp.STATISTICS, 0x01, part1.ToArray())
+                    fw.Notify(Grp.SYSTEM, 0xfd, LeWriter().U32(ts).ToArray())) |> ignore
             ok)
 
         let keyFor (staId: int) (keyId: int) (group: bool) =

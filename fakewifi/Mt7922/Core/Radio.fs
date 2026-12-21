@@ -486,6 +486,8 @@ type Radio(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, fw: Firmware, mac
         | _ -> false
 
     member _.Reset() =
+        if not (isNull rocTimer) then (rocTimer.Dispose(); rocTimer <- null)
+        rocToken <- 0
         opChan <- None; rocChan <- None; scanChan <- None
         domain.Clear(); powerLimit.Clear(); rxFilter <- 0u; rfcrDrop <- 0u; beaconCrc.Clear()
         for i in 0 .. 3 do (edca.[i] <- (15, 1023, 0, 2); muEdca.[i] <- (0, 0, 0, 0))

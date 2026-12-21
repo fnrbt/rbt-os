@@ -163,7 +163,8 @@ type Scanner(opts: MtOptions, clock: IDeviceClock, fw: Firmware, radio: Radio, m
                     let n = max 1 req.ProbeNum
                     let probeDelayNs = if is6g then 20_480_000L else 2_000_000L
                     clock.Schedule(clock.NowNs() + probeDelayNs, fun () ->
-                        if cur.IsSome && radio.Tuned = Some chan then
+                        match cur with
+                        | Some j when obj.ReferenceEquals(j, req) && radio.Tuned = Some chan ->
                             for s in ssids do
                                 for _ in 1 .. n do
                                     let f = probeReq req band ch s
@@ -172,7 +173,8 @@ type Scanner(opts: MtOptions, clock: IDeviceClock, fw: Firmware, radio: Radio, m
                                     | Some _ ->
                                         probesSent <- probesSent + 1
                                         if is6g then probes6g <- probes6g + 1
-                                    | None -> ()) |> ignore
+                                    | None -> ()
+                        | _ -> ()) |> ignore
                 completed <- completed + 1
                 timer <- clock.Schedule(clock.NowNs() + int64 dwell * 1_000_000L, fun () -> timer <- null; visit ())
 

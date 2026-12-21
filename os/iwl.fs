@@ -784,16 +784,17 @@ let iwlSlotCookie (state0: IwlState) (slot: int) = int (kRd64 state0.TxSlotBuf (
 let iwlOnTxResp (state0: IwlState) (seq: int) (pl: KPtr) =
     let slot = seq &&& (iwlTxN - 1)
     let st = kRd16 pl (if iwlFhBoot state0 then 36<bytes> else 40<bytes>) &&& 0xFF
-    let ok = if st = 1 then 1 else 0
-    if ok = 1 then state0.TxOk <- state0.TxOk + 1 else state0.TxFail <- state0.TxFail + 1
     let h = iwlSlotBuf state0 slot
-    if h > 0 then bufRelease h
-    if iwlFhBoot state0 then kZero (kAdd state0.TxHdr ((slot * 128 + 24) * 1<bytes>)) 16<bytes>
-    kWr64 state0.TxSlotBuf ((slot * 8) * 1<bytes>) 0L
-    let c = iwlSlotCookie state0 slot
-    kWr64 state0.TxSlotBuf ((2048 + slot * 8) * 1<bytes>) 0L
-    if state0.TxInFlight > 0 then state0.TxInFlight <- state0.TxInFlight - 1
-    if c <> 0 then wfDrvEvent state0.Ports.Events wfkTxStatus c ok
+    let ok = if h > 0 then st = 1 else false
+    if h > 0 then
+        if st = 1 then state0.TxOk <- state0.TxOk + 1 else state0.TxFail <- state0.TxFail + 1
+        bufRelease h
+        if iwlFhBoot state0 then kZero (kAdd state0.TxHdr ((slot * 128 + 24) * 1<bytes>)) 16<bytes>
+        kWr64 state0.TxSlotBuf ((slot * 8) * 1<bytes>) 0L
+        let c = iwlSlotCookie state0 slot
+        kWr64 state0.TxSlotBuf ((2048 + slot * 8) * 1<bytes>) 0L
+        if state0.TxInFlight > 0 then state0.TxInFlight <- state0.TxInFlight - 1
+        if c <> 0 then wfDrvEvent state0.Ports.Events wfkTxStatus c (if ok then 1 else 0)
 
 // ---------------------------------------------------------------- notifications
 let iwlOnAlive (state0: IwlState) (pl: KPtr) =
@@ -945,17 +946,19 @@ let iwlWaitUntil (state0: IwlState) (ms: int) (cond: unit -> bool) =
 
 // Send a command and wait for its response (1 = got it)
 let iwlCmd (state0: IwlState) (grp: int) (cmd: int) (len: int) =
-    let seq = iwlCmdSend state0 grp cmd len
-    let ok = iwlWaitUntil state0 500 (fun () -> state0.RespSeq = seq)
-    if ok = 0 then
-        iwlTag ()
-        putS "ERROR: no response to command "
-        putx8 grp
-        putc 46
-        putx8 cmd
-        nl ()
-        state0.Errors <- state0.Errors + 1
-    ok
+    if state0.Rfkill = 1 then 0
+    else
+        let seq = iwlCmdSend state0 grp cmd len
+        let ok = iwlWaitUntil state0 500 (fun () -> state0.RespSeq = seq)
+        if ok = 0 then
+            iwlTag ()
+            putS "ERROR: no response to command "
+            putx8 grp
+            putc 46
+            putx8 cmd
+            nl ()
+            state0.Errors <- state0.Errors + 1
+        ok
 
 // ---------------------------------------------------------------- boot
 // CC: Linux pcie/ctxt-info.c. No IML, PNVM or separate PRPH scratch.
@@ -1037,6 +1040,12 @@ let private iwlActivate (state0: IwlState) =
             iwlPoll state0 csrGpCntrl gpMacClockReady gpMacClockReady 25000
 
 let iwlStartFw (state0: IwlState) =
+    state0.Alive <- 0
+    state0.InitDone <- 0
+    state0.PnvmDone <- 0
+    state0.CmdPtr <- 0
+    state0.RespSeq <- -1
+    state0.RespLen <- 0
     iwlW state0 csrInt -1
     iwlW state0 csrUcodeGp1Clr (2 ||| 4)                        // SW_BIT_RFKILL | CMD_BLOCKED
     iwlW state0 csrInt -1
@@ -1130,49 +1139,55 @@ let iwlLoadPnvm (state0: IwlState) =
 
 // ---------------------------------------------------------------- MVM init commands
 let iwlInitCmds (state0: IwlState) =
-    let mutable ok = 1
     iwlCmdBegin state0
     iwlP32 state0 0 2                                           // INIT_EXTENDED_CFG: BIT(IWL_INIT_NVM)
-    ok <- ok &&& iwlCmd state0 grpSystem 0x03 4
-    iwlCmdBegin state0
-    ok <- ok &&& iwlCmd state0 grpRegNvm 0x00 4                 // NVM_ACCESS_COMPLETE
-    if iwlWaitUntil state0 1000 (fun () -> state0.InitDone = 1) = 0 then
+    let mutable ok = iwlCmd state0 grpSystem 0x03 4
+    if ok = 1 then
+        iwlCmdBegin state0
+        ok <- iwlCmd state0 grpRegNvm 0x00 4                    // NVM_ACCESS_COMPLETE
+    if ok = 1 && iwlWaitUntil state0 1000 (fun () -> state0.InitDone = 1) = 0 then
         iwlFail state0 "no INIT_COMPLETE"
         ok <- 0
-    iwlCmdBegin state0
-    ok <- ok &&& iwlCmd state0 grpRegNvm 0x02 4                 // NVM_GET_INFO
-    let macSku = kRd32 state0.Resp 8<bytes>
-    let lar = kRd32 state0.Resp 20<bytes>
-    iwlTag ()
-    putS "NVM mac_sku="
-    putx32 macSku
-    putS " lar="
-    putd lar
-    putS " channels="
-    putd (kRd32 state0.Resp 24<bytes>)
-    nl ()
-    iwlCmdBegin state0
-    iwlP32 state0 0 3
-    ok <- ok &&& iwlCmd state0 grpLong 0x98 4                   // TX_ANT_CONFIGURATION: A+B
-    iwlCmdBegin state0
-    iwlP32 state0 0 state0.PhySku
-    // PHY_CONFIGURATION: v3 = 28 B (+ calib/filter chains), else 12 B
-    ok <- ok &&& iwlCmd state0 grpLong 0x6a state0.PhyCfgLen
-    // DEVICE_POWER_CMD v7 permits PS. MAC PM still starts disabled.
-    iwlCmdBegin state0
-    iwlP16 state0 0 1
-    ok <- ok &&& iwlCmd state0 grpLong 0x77 4
-    iwlCmdBegin state0
-    iwlP16 state0 0 ((85 <<< 8) ||| 83)                         // MCC_UPDATE "US"
-    ok <- ok &&& iwlCmd state0 grpLong 0xc8 28
-    // MAC context 0: BSS station, not associated
-    iwlCmdBegin state0
-    iwlP32 state0 0 0
-    iwlP32 state0 4 1
-    iwlP32 state0 8 5
-    iwlPMac state0 12 state0.MacLo state0.MacHi
-    iwlP32 state0 20 (4 ||| 8 ||| 16)                           // ACCEPT_GRP | BEACON | BCAST_PROBE_RESP
-    ok <- ok &&& iwlCmd state0 grpMacConf 0x08 52
+    if ok = 1 then
+        iwlCmdBegin state0
+        ok <- iwlCmd state0 grpRegNvm 0x02 4                    // NVM_GET_INFO
+    if ok = 1 then
+        let macSku = kRd32 state0.Resp 8<bytes>
+        let lar = kRd32 state0.Resp 20<bytes>
+        iwlTag ()
+        putS "NVM mac_sku="
+        putx32 macSku
+        putS " lar="
+        putd lar
+        putS " channels="
+        putd (kRd32 state0.Resp 24<bytes>)
+        nl ()
+        iwlCmdBegin state0
+        iwlP32 state0 0 3
+        ok <- iwlCmd state0 grpLong 0x98 4                      // TX_ANT_CONFIGURATION: A+B
+    if ok = 1 then
+        iwlCmdBegin state0
+        iwlP32 state0 0 state0.PhySku
+        // PHY_CONFIGURATION: v3 = 28 B (+ calib/filter chains), else 12 B
+        ok <- iwlCmd state0 grpLong 0x6a state0.PhyCfgLen
+    if ok = 1 then
+        // DEVICE_POWER_CMD v7 permits PS. MAC PM still starts disabled.
+        iwlCmdBegin state0
+        iwlP16 state0 0 1
+        ok <- iwlCmd state0 grpLong 0x77 4
+    if ok = 1 then
+        iwlCmdBegin state0
+        iwlP16 state0 0 ((85 <<< 8) ||| 83)                     // MCC_UPDATE "US"
+        ok <- iwlCmd state0 grpLong 0xc8 28
+    if ok = 1 then
+        // MAC context 0: BSS station, not associated
+        iwlCmdBegin state0
+        iwlP32 state0 0 0
+        iwlP32 state0 4 1
+        iwlP32 state0 8 5
+        iwlPMac state0 12 state0.MacLo state0.MacHi
+        iwlP32 state0 20 (4 ||| 8 ||| 16)                       // ACCEPT_GRP | BEACON | BCAST_PROBE_RESP
+        ok <- iwlCmd state0 grpMacConf 0x08 52
     ok
 
 // ---------------------------------------------------------------- scan (SCAN_REQ_UMAC v7/v15/v17)
@@ -1315,6 +1330,7 @@ let iwlTxQueueAdd (state0: IwlState) =
     state0.TxPtr <- 0
     state0.TxInFlight <- 0
     if iwlFhBoot state0 then
+        kZero state0.TxTfd ((iwlTxN * 128) * 1<bytes>)
         kZero (kAdd state0.TxBc (5 * 640 * 1<bytes>)) 640<bytes>
         if iwlFhQueue state0 5 1 = 0 then 0
         else
@@ -1348,6 +1364,7 @@ let private iwlTxRetire (state0: IwlState) =
         kZero state0.TxSlotBuf 4096<bytes>
         if iwlFhBoot state0 then kZero state0.TxHdr (iwlTxN * 128 * 1<bytes>)
         state0.TxQid <- 0
+        state0.TxPtr <- 0
         state0.TxInFlight <- 0
         state0.TxQuarantined <- false
 
@@ -1395,7 +1412,7 @@ let private iwlFhTx (s: IwlState) (a: KPtr) (hdr: KPtr) (iv: int) =
 let iwlTxQueue (state0: IwlState) (hdr: KPtr) (snapEt: int) (bodyAddr: KPtr) (bodyLen: int) (h: int) (cookie: int) (rate: int) =
     let fh = iwlFhBoot state0
     let iv = if fh && kRd8 hdr 1<bytes> &&& 0x40 <> 0 then 8 else 0
-    if state0.TxQid = 0 || state0.TxInFlight >= iwlTxN - 8 ||
+    if state0.TxQid = 0 || state0.TxQuarantined || state0.TxInFlight >= iwlTxN - 8 ||
        (fh && (bodyLen > 4095 || dmaHi32 (dmaOfKva bodyAddr) >= 16 || (iv > 0 && state0.FhPn >= 0xFFFFFFFFFFFFL))) then
         if h > 0 then bufRelease h
         0
@@ -1670,6 +1687,9 @@ let iwlJoin (state0: IwlState) (band: int) (chan: int) (bi: int) (dtim: int) (lo
         state0.KeepAlive <- if keep > 25 then keep else 25
         state0.TxSeqCtl <- 0
         let mutable ok = iwlPhyCtx state0 1
+        let phyAdded = ok = 1
+        let mutable linkAdded = false
+        let mutable staAdded = false
         if iwlFhBoot state0 then
             state0.FhBi <- if bi > 0 then bi else 100
             state0.FhDtim <- if dtim > 0 then dtim else 1
@@ -1686,10 +1706,14 @@ let iwlJoin (state0: IwlState) (band: int) (chan: int) (bi: int) (dtim: int) (lo
                     else iwlFhBind state0 3 |> ignore
                 if state0.LinkUp = 0 then iwlPhyCtx state0 3 |> ignore
         else
-            ok <- ok &&& iwlLinkCfg state0 1 0 bi dtim
-            ok <- ok &&& iwlLinkCfg state0 2 1 bi dtim
-            ok <- ok &&& iwlStaCfg state0 0 mfp
-            ok <- ok &&& iwlTxQueueAdd state0
+            if ok = 1 then
+                ok <- iwlLinkCfg state0 1 0 bi dtim
+                linkAdded <- ok = 1
+            if ok = 1 then ok <- iwlLinkCfg state0 2 1 bi dtim
+            if ok = 1 then
+                ok <- iwlStaCfg state0 0 mfp
+                staAdded <- ok = 1
+            if ok = 1 then ok <- iwlTxQueueAdd state0
         state0.SessionStarted <- 0
         if ok = 1 then
             state0.LinkUp <- 1
@@ -1698,17 +1722,31 @@ let iwlJoin (state0: IwlState) (band: int) (chan: int) (bi: int) (dtim: int) (lo
         if ok = 1 then 0
         else
             if state0.LinkUp = 1 then iwlLeaveNow state0 0
-            elif state0.TxQid > 0 then iwlTxQueueRemove state0
+            else
+                if state0.TxQid > 0 then iwlTxQueueRemove state0
+                if staAdded then
+                    iwlCmdBegin state0
+                    iwlP32 state0 0 (iwlCmdPeer ())
+                    iwlCmd state0 grpMacConf 0x0c 4 |> ignore
+                if linkAdded then
+                    iwlLinkCfg state0 2 0 0 0 |> ignore
+                    iwlLinkCfg state0 3 0 0 0 |> ignore
+                if phyAdded then iwlPhyCtx state0 3 |> ignore
             1
 
 let iwlSetAssoc (state0: IwlState) (assoc: int) (aid: int) (mfp: int) =
+    if assoc = 0 then
+        state0.Port <- 0
+        iwlMacPower state0 0 |> ignore
+        if iwlFhBoot state0 then iwlFhQuota state0 0 |> ignore
     let mutable ok = iwlMacCfg state0 assoc aid
-    ok <- ok &&& iwlStaCfg state0 aid mfp
-    if assoc = 1 then
-        if iwlFhBoot state0 then ok <- ok &&& iwlFhQuota state0 1
-        ok <- ok &&& iwlMacPower state0 0
-        iwlSessionProt state0 3 0 |> ignore
+    if ok = 1 then ok <- iwlStaCfg state0 aid mfp
+    if ok = 1 && assoc = 1 then
+        if iwlFhBoot state0 then ok <- iwlFhQuota state0 1
+        if ok = 1 then ok <- iwlMacPower state0 0
+        if ok = 1 then iwlSessionProt state0 3 0 |> ignore
     if ok = 1 then state0.Assoc <- assoc
+    elif assoc = 0 then state0.Assoc <- 0
     if ok = 1 then 0 else 1
 
 // ADD_STA_KEY v1 stores the RX PN with a two-byte hole, unlike SEC_KEY.
@@ -1730,9 +1768,9 @@ let private iwlFhKey (s: IwlState) (cipher: int) (idx: int) (flags: int) (key: K
         let slot = s.CmdPtr &&& (iwlCmdN - 1)
         let ok = iwlFhStaStatus s 0x17 64
         kZero s.CmdScratch 64<bytes>
+        kZero (kAdd s.CmdBufs ((slot * 4096 + 8) * 1<bytes>)) 64<bytes>
         if ok = 0 then 5
         else
-            kZero (kAdd s.CmdBufs ((slot * 4096 + 8) * 1<bytes>)) 64<bytes>
             if remove then s.FhKeyMask <- s.FhKeyMask &&& ~~~(1 <<< keySlot)
             else
                 for tid in 0 .. 16 do kWr64 s.CmdScratch (iwlFhRxCounter keySlot tid) rsc
@@ -1763,8 +1801,12 @@ let iwlSecKey (state0: IwlState) (cipher: int) (idx: int) (flags: int) (key: KPt
         iwlP32 state0 12 kf
         iwlPMemcpy state0 16 key klen
         kWr64 state0.CmdScratch 64<bytes> rsc
+    let slot = state0.CmdPtr &&& (iwlCmdN - 1)
     let ok = iwlCmd state0 grpDataPath 0x18 80
-    if flags &&& wfKeyPairwise <> 0 && flags &&& wfKeyDel = 0 && ok = 1 then state0.Ptk <- 1
+    kZero state0.CmdScratch 80<bytes>
+    kZero (kAdd state0.CmdBufs ((slot * 4096 + 8) * 1<bytes>)) 80<bytes>
+    if flags &&& wfKeyPairwise <> 0 && ok = 1 then
+        state0.Ptk <- if flags &&& wfKeyDel <> 0 then 0 else 1
     if ok = 1 then 0 else 1
 
 // ---------------------------------------------------------------- bring-up
@@ -1837,9 +1879,16 @@ let private iwlFhSection (s: IwlState) (bounce: KPtr) (idx: int) =
         iwlW s 0x194C ((dmaHi32 dma <<< 28) ||| n)
         iwlW s 0x1E28 0x101003
         iwlW s 0x1E20 ((1 <<< 31) ||| 0x100000)
-        ok <- iwlPoll s csrInt (intFhTx ||| intHwErr ||| intSwErr) intFhTx 1000000 = 1
+        let mutable st = 0
+        let mutable elapsed = 0
+        while st = 0 && elapsed < 1000000 do
+            st <- iwlR s csrInt &&& (intFhTx ||| intHwErr ||| intSwErr)
+            if st = 0 then
+                delayUs 10
+                elapsed <- elapsed + 10
+        ok <- st &&& (intHwErr ||| intSwErr) = 0 && st &&& intFhTx <> 0
         iwlW s csrFhIntStatus 3
-        iwlW s csrInt intFhTx
+        iwlW s csrInt (intFhTx ||| (st &&& (intHwErr ||| intSwErr)))
         if ext then iwlPrphWriteHeld s 0x1FF8 window
         pos <- pos + n
     ok
@@ -1944,6 +1993,8 @@ let private iwlFhAlloc (s: IwlState) =
 
 let private iwlFhStart (s: IwlState) =
     s.CmdPtr <- 0
+    s.RespSeq <- -1
+    s.RespLen <- 0
     s.Alive <- 0
     s.InitDone <- 0
     s.FhPhyChan <- 0
@@ -1998,14 +2049,18 @@ let private iwlFhReplay (s: IwlState) =
     let mutable pos = 0
     let mutable ok = true
     while ok && pos < s.FhDbLen do
-        let p = kAdd s.FhDb (pos * 1<bytes>)
-        let typ = kRd16 p 0<bytes>
-        let len = kRd16 p 2<bytes>
-        let group = if typ >= 4 && len >= 2 then kRd16 p 4<bytes> else 0
-        let row = if typ = 1 then 0 elif typ = 2 then 1 elif typ = 4 then 2 elif typ = 5 then 3 else -1
-        if row < 0 || group > 255 then ok <- false
-        else kWr32 table ((row * 1024 + group * 4) * 1<bytes>) (pos + 1)
-        pos <- pos + len + 4
+        if pos + 4 > s.FhDbLen then ok <- false
+        else
+            let p = kAdd s.FhDb (pos * 1<bytes>)
+            let typ = kRd16 p 0<bytes>
+            let len = kRd16 p 2<bytes>
+            if pos + len + 4 > s.FhDbLen then ok <- false
+            else
+                let group = if typ >= 4 && len >= 2 then kRd16 p 4<bytes> else 0
+                let row = if typ = 1 then 0 elif typ = 2 then 1 elif typ = 4 then 2 elif typ = 5 then 3 else -1
+                if row < 0 || group > 255 then ok <- false
+                else kWr32 table ((row * 1024 + group * 4) * 1<bytes>) (pos + 1)
+                pos <- pos + len + 4
     ok <- ok && kRd32 table 0<bytes> <> 0 && kRd32 table 1024<bytes> <> 0
     for i in 0 .. 1023 do
         let off = kRd32 table ((i * 4) * 1<bytes>)
@@ -2079,6 +2134,9 @@ let private iwlFhRun (s: IwlState) =
             if ok then
                 // Keep the MAC awake for FH register access in the service loop.
                 ok <- iwlFhStart s && iwlFhPaging s && iwlFhPhyConfig s && iwlFhConfigure s
+            if not ok && s.Activated then
+                iwlRelease s
+                iwlDeactivate s
         elif ok then
             iwlBlock s
             iwlW s csrIntMask intRfKill
@@ -2159,6 +2217,7 @@ let private iwlPowerDown (state0: IwlState) =
     state0.Port <- 0
     state0.Ptk <- 0
     state0.FhKeyMask <- 0
+    state0.FhPn <- 0L
     state0.Scanning <- 0
     state0.SessionStarted <- 0
     state0.Alive <- 0
@@ -2166,6 +2225,7 @@ let private iwlPowerDown (state0: IwlState) =
     state0.PnvmDone <- 0
     state0.CmdPtr <- 0
     state0.RespSeq <- -1
+    state0.RespLen <- 0
     kZero state0.CmdBufs ((iwlCmdN * 4096) * 1<bytes>)
     kZero state0.CmdScratch 4096<bytes>
     if state0.PrphInfo <> kptrNull then kZero state0.PrphInfo 4096<bytes>

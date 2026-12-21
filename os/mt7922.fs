@@ -765,7 +765,11 @@ let mtBoot (state0: MtState) =
             syncUntil (WaitIrq state0.Ports.Radio.Irq) (deadlineInMs 100L<ms>) |> ignore
     if ph > 0 then bufRelease ph
     if rh > 0 then bufRelease rh
-    if not ready then 0
+    if not ready then
+        mtW state0 mtIntEna 0
+        mtW state0 mtPcieIntEna 0
+        mtW state0 mtGloCfg (mtR state0 mtGloCfg &&& ~~~5)
+        0
     else
         state0.Running <- 1
         mtTag ()
@@ -950,7 +954,7 @@ let mtLeaveNow (state0: MtState) (keepLink: int) =
     if state0.LinkUp = 1 then
         state0.Port <- 0
         if state0.RocRequested then mtRoc state0 0 |> ignore
-        if state0.Assoc then
+        if state0.Assoc || state0.Ptk <> 0 then
             if state0.PowerSave then mtMacPower state0 false |> ignore
             mtDropKeys state0 mtApWcid
             mtDropKeys state0 mtBcWcid
@@ -978,20 +982,24 @@ let mtJoin (state0: MtState) (band: int) (chan: int) (bi: int) (dtim: int) (lo: 
         state0.LinkUp <- 1
         if mtBssInfo state0 0 1 = 1 && mtRoc state0 1 = 1 then 0
         else
-            mtLeaveNow state0 1
+            mtLeaveNow state0 0
             5
 
 let mtSetAssoc (state0: MtState) (assoc: int) (aid: int) =
     let next = if assoc = 1 then 2 else 1
     if state0.LinkUp = 0 then 107
-    elif mtStaRec state0 mtApWcid 0x10002 next aid state0.BssidLo state0.BssidHi 1 = 0 ||
-         mtStaState state0 next = 0 || mtBssInfo state0 assoc 1 = 0 then 5
     else
-        state0.Assoc <- assoc = 1
-        // The BC WCID carries the GTK. Keep the radio awake through EAPOL.
-        if mtStaRec state0 mtBcWcid 0x10020 assoc 0 state0.MacLo state0.MacHi 0 = 0 ||
-           mtMacPower state0 false = 0 || (state0.RocRequested && mtRoc state0 0 = 0) then 5
-        else 0
+        if assoc = 0 then
+            state0.Port <- 0
+            state0.Assoc <- false
+            mtMacPower state0 false |> ignore
+        if mtStaRec state0 mtApWcid 0x10002 next aid state0.BssidLo state0.BssidHi 1 = 0 ||
+           mtStaState state0 next = 0 || mtBssInfo state0 assoc 1 = 0 then 5
+        elif mtStaRec state0 mtBcWcid 0x10020 assoc 0 state0.MacLo state0.MacHi 0 = 0 ||
+             mtMacPower state0 false = 0 || (state0.RocRequested && mtRoc state0 0 = 0) then 5
+        else
+            state0.Assoc <- assoc = 1
+            0
 
 // KEY_V2 on wcid; CCMP 5 / GCMP 7
 let mtKey (state0: MtState) (wcid: int) (cipher: int) (idx: int) (key: KPtr) (klen: int) (del: int) =
@@ -1008,14 +1016,20 @@ let mtKey (state0: MtState) (wcid: int) (cipher: int) (idx: int) (key: KPtr) (kl
     mtP8 state0 18 idx
     mtP8 state0 19 klen
     kCopy (kAdd state0.Scratch 20<bytes>) key ((klen) * 1<bytes>)
-    mtCmd state0 mtUni 0x03 1 52
+    let slot = state0.McuIdx
+    let ok = mtCmd state0 mtUni 0x03 1 52
+    kZero state0.Scratch 52<bytes>
+    kZero (kAdd state0.McuBuf ((slot * 4096 + 48) * 1<bytes>)) 52<bytes>
+    ok
 
 let mtSecKey (state0: MtState) (cipher: int) (idx: int) (flags: int) (key: KPtr) (klen: int) =
     if flags &&& wfKeyIgtk <> 0 then 95                   // BIP is verified by the station
     else
         let wcid = if flags &&& wfKeyGroup <> 0 then mtBcWcid else mtApWcid
-        let ok = mtKey state0 wcid cipher idx key klen (if flags &&& wfKeyDel <> 0 then 1 else 0)
-        if ok = 1 && flags &&& wfKeyPairwise <> 0 && flags &&& wfKeyDel = 0 then state0.Ptk <- 1
+        let del = flags &&& wfKeyDel <> 0
+        let ok = mtKey state0 wcid cipher idx key klen (if del then 1 else 0)
+        if ok = 1 && flags &&& wfKeyPairwise <> 0 then
+            state0.Ptk <- if del then 0 else 1
         if ok = 1 then 0 else 1
 
 // ---------------------------------------------------------------- TX (ring 0, TXD + TXP)

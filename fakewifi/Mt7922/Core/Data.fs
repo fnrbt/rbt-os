@@ -174,8 +174,11 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
                         w.Peer <- Le.sub p (o + 12) 6
                         w.Valid <- w.ConnState <> 0
                         if not w.Valid then
-                            w.Ht <- false; w.Vht <- false; w.He <- false; w.HdrTrans <- false; w.Authorized <- false
+                            w.Ht <- false; w.Vht <- false; w.He <- false
+                            w.HdrTrans <- false; w.HdrTransToDs <- false; w.HdrTransFromDs <- false
+                            w.Authorized <- false
                             peers.Remove idx |> ignore
+                            peerNss.Remove idx |> ignore
                         log 0 ($"STA_REC wcid {idx} bss {bssIdx} conn_type 0x{ct:x} state {w.ConnState} qos {w.QoS} aid {w.Aid} peer {Le.mac w.Peer 0}")
                     | 1 when len >= 16 ->      // RA {legacy, rx_mcs_bitmask[10]}: the peer's RX MCS set
                         peerNss.[idx] <- (if p.[o + 7] <> 0uy then 2 else 1)
