@@ -310,6 +310,7 @@ os/web_tls.fs
 os/web_host.fs
 os/browser_app.fs
 os/root_env.fs
+os/app_caps.fs
 os/hv_vmm.fs
 os/hv_manager.fs
 os/hv_compose.fs
