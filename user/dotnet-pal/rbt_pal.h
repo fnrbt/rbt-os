@@ -1,0 +1,104 @@
+/* Freestanding capability-only PAL ABI for ring-3 runtimes on rbt-os.
+ *
+ * Zero Linux syscalls, zero ambient filesystem paths, zero libc dependency.
+ * All memory, threading, TLS, fault upcall, clock, RNG, and package-asset
+ * operations go through explicit capability syscalls backed by UmSandbox.
+ */
+#ifndef RBT_PAL_H
+#define RBT_PAL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Generic ring-3 capability syscall numbers (rbt-os UmSandbox ABI). */
+#define RBT_SYS_ALLOC_PAGES           0x1001L
+#define RBT_SYS_FREE_PAGES            0x1002L
+#define RBT_SYS_PROTECT_PAGES         0x1003L
+#define RBT_SYS_SPAWN_THREAD          0x1004L
+#define RBT_SYS_EXIT_THREAD           0x1005L
+#define RBT_SYS_FUTEX_WAIT            0x1006L
+#define RBT_SYS_FUTEX_WAKE            0x1007L
+#define RBT_SYS_SET_FS_BASE           0x1008L
+#define RBT_SYS_REGISTER_FAULT_UPCALL 0x1009L
+#define RBT_SYS_CLOCK_NOW_NS          0x100AL
+#define RBT_SYS_GET_RANDOM            0x100BL
+#define RBT_SYS_PKG_OPEN_ASSET        0x100CL
+#define RBT_SYS_EXIT                  0x100DL
+
+/* Per-page protection flags matching UmSandbox.PagePerm (strictly NO RWX). */
+#define RBT_PROT_NOACCESS             0U
+#define RBT_PROT_READONLY             1U
+#define RBT_PROT_READWRITE            2U
+#define RBT_PROT_EXECREAD             3U
+
+/* Positive error codes stored in the per-thread %fs TLS errno slot.
+ * Raw syscall ABI returns negative negated values (-RBT_E*) on failure.
+ */
+#define RBT_OK                        0
+#define RBT_EPERM                     1
+#define RBT_ENOENT                    2
+#define RBT_EAGAIN                    11
+#define RBT_ENOMEM                    12
+#define RBT_EACCES                    13
+#define RBT_EINVAL                    22
+#define RBT_ENOSYS                    38
+#define RBT_EREVOKED                  130
+
+/* Minimal x86-64 thread-local control block pointed to by %fs base (MSR 0xC0000100).
+ * Offset 0 holds the SysV self-pointer so `%fs:0` yields `rbt_pal_tls_t *`.
+ * Offset 8 holds the thread-local errno slot accessible via `%fs:8`.
+ */
+typedef struct rbt_pal_tls {
+    struct rbt_pal_tls *self;
+    int32_t err;
+    uint32_t reserved;
+    uint64_t user_data;
+} rbt_pal_tls_t;
+
+typedef void (*rbt_pal_thread_entry_t)(uint64_t arg0);
+typedef void (*rbt_pal_fault_upcall_t)(uint64_t fault_va, uint64_t error_code);
+
+/* Thread-local errno accessor backed by `%fs:0`. */
+int *rbt_pal_errno(void);
+
+/* Bind `tls` as the current thread's `%fs` base and initialize self-pointer. */
+int rbt_pal_init_tls(rbt_pal_tls_t *tls);
+
+/* Low-level `%fs` TLS base setter (MSR 0xC0000100). Accepts 0 or canonical user VA. */
+int rbt_pal_set_fs_base(uint64_t fs_base);
+
+/* Memory management (strict W^X: no RWX protection flag exists). */
+void *rbt_pal_alloc_pages(uint64_t hint_va, size_t page_count, uint32_t prot);
+int rbt_pal_free_pages(void *addr, size_t page_count);
+int rbt_pal_protect_pages(void *addr, size_t page_count, uint32_t prot);
+
+/* Multi-thread shared-CR3 lifecycle and futex synchronization. */
+int64_t rbt_pal_spawn_thread(rbt_pal_thread_entry_t entry, void *stack_top, uint64_t arg0);
+_Noreturn void rbt_pal_exit_thread(int64_t code);
+int rbt_pal_futex_wait(uint32_t *word, uint32_t expected, uint64_t timeout_ns);
+int64_t rbt_pal_futex_wake(uint32_t *word, uint32_t max_wake);
+
+/* Ring-3 #PF fault upcall registration (for GC write barriers / guard pages). */
+int rbt_pal_register_fault_upcall(rbt_pal_fault_upcall_t handler);
+
+/* Monotonic clock and cryptographic entropy from host capability. */
+int rbt_pal_clock_now_ns(uint64_t *out_ns);
+int rbt_pal_get_random(void *buf, size_t len);
+
+/* Open a content-addressed asset inside an explicit Packages/1 capability handle.
+ * Never accepts ambient filesystem paths.
+ */
+int64_t rbt_pal_pkg_open_asset(uint64_t pkg_cap, uint64_t hash_hi, uint64_t hash_lo, uint64_t *out_size);
+
+/* Terminate the current sandbox. */
+_Noreturn void rbt_pal_exit(int64_t code);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RBT_PAL_H */

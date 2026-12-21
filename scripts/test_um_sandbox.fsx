@@ -695,6 +695,149 @@ let testDynamicWxAndSeal () =
     expectErr "allocDualRegion on killed" Revoked (allocDualRegion sb dualBase 1)
     expectErr "sealRegionRx on killed" Revoked (sealRegionRx sb dynId)
 
+// ---------------------------------------------------------------------------
+// 13. High canonical user VAs (PML4[2..255]) and rejection of PML4[0]/kernel
+// ---------------------------------------------------------------------------
+let testHighCanonicalUserVas () =
+    let snapCodeVa = 0x460000000000L
+    let importSlotsVa = 0x530000400000L
+    let highStackVa = 0x530000500000L
+    let highDualVa = 0x460000100000L
+
+    // Range helper checks
+    check "high VA 0x460000000000 allowed" (isAllowedUserVaRange 0n snapCodeVa 4)
+    check "high VA 0x530000400000 allowed" (isAllowedUserVaRange 0n importSlotsVa 2)
+    check "low window base allowed" (isAllowedUserVaRange 0n userWindowBase 1)
+    check "default stack VA allowed" (isAllowedUserVaRange 0n defaultStackVa 1)
+    check "maxCanonicalUserVa 1 page allowed" (isAllowedUserVaRange 0n maxCanonicalUserVa 1)
+    check "maxCanonicalUserVa 2 pages rejected" (not (isAllowedUserVaRange 0n maxCanonicalUserVa 2))
+    check "0x0 rejected" (not (isAllowedUserVaRange 0n 0x0L 1))
+    check "0x1000 rejected" (not (isAllowedUserVaRange 0n 0x1000L 1))
+    check "0x10000 (PML4[0]) rejected" (not (isAllowedUserVaRange 0n 0x10000L 1))
+    check "userWindowBase-page (PML4[0]) rejected" (not (isAllowedUserVaRange 0n (userWindowBase - page) 1))
+    check "defaultStackVa+page (PML4[1] out of window) rejected" (not (isAllowedUserVaRange 0n (defaultStackVa + page) 1))
+    check "0x800000000000 (kernel/non-canonical) rejected" (not (isAllowedUserVaRange 0n 0x800000000000L 1))
+    check "-0x1000 rejected" (not (isAllowedUserVaRange 0n -0x1000L 1))
+    check "huge page count near canonical end rejected" (not (isAllowedUserVaRange 0n 0x7FFFFFF00000L 0x7FFFFFFF))
+    check "huge page count spanning valid high slots allowed" (isAllowedUserVaRange 0n snapCodeVa 0x7FFFFFFF)
+    check "0x7FFFFFFF pages at 0x7F0000000000 rejected" (not (isAllowedUserVaRange 0n 0x7F0000000000L 0x7FFFFFFF))
+    check "zero pages rejected" (not (isAllowedUserVaRange 0n snapCodeVa 0))
+    check "negative pages rejected" (not (isAllowedUserVaRange 0n snapCodeVa -1))
+
+    let root = createRoot 32 4
+    let highCode = { UserVa = snapCodeVa; Pages = 2; Kind = CodeRx; InitialBytes = Some [| 0x90uy; 0xC3uy |] }
+    let highSlots = { UserVa = importSlotsVa; Pages = 1; Kind = PrivateRwNx; InitialBytes = None }
+
+    // Reject invalid low / kernel / negative spawn addresses
+    expectErr "spawn at 0x0 rejected" InvalidAddress
+        (spawn root [| { highCode with UserVa = 0x0L } |] 0x0L defaultStackVa)
+    expectErr "spawn at 0x1000 rejected" InvalidAddress
+        (spawn root [| { highCode with UserVa = 0x1000L } |] 0x1000L defaultStackVa)
+    expectErr "spawn at 0x800000000000 rejected" InvalidAddress
+        (spawn root [| { highCode with UserVa = 0x800000000000L } |] 0x800000000000L defaultStackVa)
+    expectErr "spawn at -0x1000 rejected" InvalidAddress
+        (spawn root [| { highCode with UserVa = -0x1000L } |] -0x1000L defaultStackVa)
+
+    // Spawn with BLV4SNAP-like code VA + ImportSlots-like data VA + high stack VA
+    let sb = expectOk "spawn high canonical sandbox" (spawn root [| highCode; highSlots |] snapCodeVa highStackVa)
+    check "high sandbox page count (2+1+1stack)" (sb.PageCount = 4)
+
+    // Read/write guest memory at high canonical VA
+    let slotBytes = [| 0xB8uy; 0x85uy; 0x00uy; 0x00uy; 0x00uy; 0x0Fuy; 0x05uy; 0xC3uy |]
+    expectOk "writeGuest high import slot" (writeGuest sb importSlotsVa slotBytes 0 slotBytes.Length)
+    let readBack = Array.zeroCreate<byte> slotBytes.Length
+    expectOk "readGuest high import slot" (readGuest sb importSlotsVa readBack 0 readBack.Length)
+    check "high import slot round-trip" (readBack = slotBytes)
+
+    // Dynamic DualCodeWx + writeDualCode + protectPages + sealRegionRx at high VA
+    let dynId = expectOk "allocDualRegion high VA" (allocDualRegion sb highDualVa 1)
+    let jitStub = [| 0x48uy; 0x31uy; 0xC0uy; 0xC3uy |]
+    expectOk "writeDualCode high VA" (writeDualCode sb dynId 0 jitStub)
+    expectOk "protectPages NoAccess high VA" (protectPages sb importSlotsVa 1 NoAccess)
+    expectErr "readGuest NoAccess high VA denied" Denied (readGuest sb importSlotsVa readBack 0 1)
+    expectOk "protectPages ReadWrite high VA" (protectPages sb importSlotsVa 1 ReadWrite)
+    expectOk "sealRegionRx high VA" (sealRegionRx sb dynId)
+    expectErr "writeDualCode after high VA seal denied" Denied (writeDualCode sb dynId 0 jitStub)
+
+    // Reject readGuest/writeGuest at invalid VAs
+    expectErr "readGuest 0x0 rejected" InvalidAddress (readGuest sb 0x0L readBack 0 1)
+    expectErr "readGuest 0x1000 rejected" InvalidAddress (readGuest sb 0x1000L readBack 0 1)
+    expectErr "readGuest 0x800000000000 rejected" InvalidAddress (readGuest sb 0x800000000000L readBack 0 1)
+    expectErr "writeGuest -0x1000 rejected" InvalidAddress (writeGuest sb -0x1000L slotBytes 0 1)
+    expectErr "readGuest overflow at canonical end" InvalidAddress (readGuest sb maxCanonicalUserVa readBack 0 4097)
+
+    // Reject allocDualRegion / protectPages at invalid VAs
+    expectErr "allocDualRegion 0x800000000000" InvalidAddress (allocDualRegion sb 0x800000000000L 1)
+    expectErr "protectPages 0x1000" InvalidAddress (protectPages sb 0x1000L 1 ReadOnly)
+
+    kill sb
+    check "high sandbox budget returned on kill" (root.UsedPages = 0 && root.UsedSandboxes = 0)
+
+// ---------------------------------------------------------------------------
+// 14. Per-thread %fs TLS base (setThreadFsBase) and multi-thread cleanup
+// ---------------------------------------------------------------------------
+let testThreadFsBaseAndCleanup () =
+    let root = createRootWithThreads 32 4 8
+    let highCodeVa = 0x460000000000L
+    let highDataVa = 0x530000400000L
+    let code = { UserVa = highCodeVa; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0xC3uy |] }
+    let data = { UserVa = highDataVa; Pages = 1; Kind = PrivateRwNx; InitialBytes = None }
+    let sb = expectOk "spawn mt high sb" (spawn root [| code; data |] highCodeVa defaultStackVa)
+
+    let t1 = expectOk "spawn t1 high" (spawnThread sb highCodeVa highDataVa 1L)
+    let t2 = expectOk "spawn t2 high" (spawnThread sb highCodeVa (highDataVa + 256L) 2L)
+    let t3 = expectOk "spawn t3 high" (spawnThread sb highCodeVa (highDataVa + 512L) 3L)
+
+    check "initial FsBase is 0" (t1.FsBase = 0L && t2.FsBase = 0L && t3.FsBase = 0L)
+
+    // Independent valid TLS bases
+    let tls1 = highDataVa + 1024L
+    let tls2 = userWindowBase + 0x30000L
+    expectOk "set t1 fsBase high VA" (setThreadFsBase t1 tls1)
+    expectOk "set t2 fsBase window VA" (setThreadFsBase t2 tls2)
+    expectOk "set t3 fsBase minCanonical" (setThreadFsBase t3 minCanonicalUserVa)
+    check "t1/t2/t3 independent fsBase" (t1.FsBase = tls1 && t2.FsBase = tls2 && t3.FsBase = minCanonicalUserVa)
+
+    // Boundary maxCanonicalUserVa allowed, clearing to 0 allowed
+    expectOk "set t3 fsBase maxCanonical" (setThreadFsBase t3 maxCanonicalUserVa)
+    check "t3 fsBase updated to maxCanonical" (t3.FsBase = maxCanonicalUserVa)
+    expectOk "clear t3 fsBase to 0" (setThreadFsBase t3 0L)
+    check "t3 fsBase cleared" (t3.FsBase = 0L)
+
+    // Invalid fsBase values rejected without mutating existing FsBase
+    expectErr "fsBase 0x1000 rejected" InvalidAddress (setThreadFsBase t1 0x1000L)
+    expectErr "fsBase 0x800000000000 rejected" InvalidAddress (setThreadFsBase t1 0x800000000000L)
+    expectErr "fsBase 0x7FFFFFFFF001 rejected" InvalidAddress (setThreadFsBase t1 0x7FFFFFFFF001L)
+    expectErr "fsBase -0x1000 rejected" InvalidAddress (setThreadFsBase t1 -0x1000L)
+    check "t1 fsBase preserved after rejections" (t1.FsBase = tls1)
+
+    // setThreadFsBase allowed while blocked on futex
+    expectOk "write futex 0" (writeGuest sb highDataVa [| 0uy; 0uy; 0uy; 0uy |] 0 4)
+    check "t2 parks on futex" (expectOk "wait t2" (futexWait sb t2 highDataVa 0))
+    expectOk "set fsBase while blocked on futex" (setThreadFsBase t2 (highDataVa + 2048L))
+    check "t2 fsBase updated while blocked" (t2.FsBase = highDataVa + 2048L)
+
+    // exitThread clears FsBase and rejects subsequent setThreadFsBase
+    exitThread t1 0L
+    check "t1 fsBase cleared on exit" (t1.FsBase = 0L && t1.State = ThreadState.Exited 0L)
+    expectErr "setThreadFsBase on exited thread" Revoked (setThreadFsBase t1 tls1)
+
+    // kill clears remaining threads' FsBase and marks them Killed
+    kill sb
+    check "t2 killed and fsBase cleared" (t2.State = ThreadState.Killed && t2.FsBase = 0L)
+    check "t3 killed and fsBase cleared" (t3.State = ThreadState.Killed && t3.FsBase = 0L)
+    expectErr "setThreadFsBase on killed thread" Revoked (setThreadFsBase t2 tls2)
+    check "all thread budgets returned after kill" (root.UsedThreads = 0 && sb.LiveThreadCount = 0)
+
+    // revokeDomain clears FsBase on nested child sandbox threads
+    let child = expectOk "derive child mt" (deriveWithThreads root 16 2 4 fullRights)
+    let sb2 = expectOk "spawn child sb2" (spawn child [| code; data |] highCodeVa defaultStackVa)
+    let ct1 = expectOk "spawn ct1" (spawnThread sb2 highCodeVa highDataVa 7L)
+    expectOk "set ct1 fsBase" (setThreadFsBase ct1 (highDataVa + 128L))
+    revokeDomain child
+    check "ct1 killed and fsBase cleared by revokeDomain" (ct1.State = ThreadState.Killed && ct1.FsBase = 0L)
+    check "root usedThreads restored after child revoke" (root.UsedThreads = 0)
+
 testDeriveAndBudget ()
 testSpawnValidation ()
 testDualCodeAndGuestMemory ()
@@ -707,6 +850,8 @@ testFutex ()
 testProtectPages ()
 testFaultUpcall ()
 testDynamicWxAndSeal ()
+testHighCanonicalUserVas ()
+testThreadFsBaseAndCleanup ()
 
 printfn "PASS=%d FAIL=%d" passed failed
 if failed > 0 then exit 1
