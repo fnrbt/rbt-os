@@ -69,6 +69,7 @@ let FS_HANDLE_MODE = 0x40000000
 // PUT [op, mount, nameLen, handle, name...] -> [committed].
 let FS_PUT = 15
 let FS_GET = 16
+let FS_PUT_AT = 17
 let FS_ABSENT = 2
 let jfsPutLimit = (12 + 128 + 128 * 128) * 512
 
@@ -1095,15 +1096,17 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                 not txnFailed
             transferFile true h len && walkFile prior false retire noTransfer
 
-    let putFile name nameLen h =
+    let putFileAt dirIno name nameLen h =
         let len = bufLen h
-        let struct (found, slot, off) = findEntry 1 name nameLen
+        let struct (found, slot, off) = findEntry dirIno name nameLen
         if found < 0 || len > jfsPutLimit || (found > 0 && loadFile found < 0) then false
         else
             jfsTxnBegin ()
-            let ino = if found > 0 then found else startFile 1 slot off name nameLen jfsTypeFile
+            let ino = if found > 0 then found else startFile dirIno slot off name nameLen jfsTypeFile
             let staged = ino > 0 && replaceData h len
             commitFile (if staged then ino else -1) (found = 0)
+
+    let putFile name nameLen h = putFileAt 1 name nameLen h
 
     // Unlink is one transaction: directory slot, inode and all ownership
     // bits. Even a late I/O error walking an indirect tree aborts the edit.
@@ -1418,6 +1421,20 @@ let jfsProc (tag: string) (partRing: int) (jfsMem: KPtr) =
                 elif valid then getFile reqMsg (msgAtK reqMsg header n) n
                 else replyStatus reqMsg 0
             elif rootDisk then replyStatus reqMsg 0
+            elif op = FS_PUT_AT then
+                // FS_PUT_AT: [op][dirIno][nameLen][handle][name...] -> [status]
+                // Whole-file atomic replace/create within a subdirectory (non-root JFS).
+                let size = msgSize reqMsg
+                let dirIno = if size >= 16 then msgReadI32 reqMsg 4 else 0
+                let n = if size >= 16 then msgReadI32 reqMsg 8 else 0
+                let h = if size >= 16 then msgReadI32 reqMsg 12 else 0
+                let held = h <> 0 && bufTakeGrant h = 1
+                let valid =
+                    not needsRecovery && dirIno >= 1 && dirIno < jfsMaxInodes &&
+                    n > 0 && n <= 56 && size = 16 + n
+                let ok = valid && held && bufRefs h = 1 && putFileAt dirIno (msgAtK reqMsg 16 n) n h
+                if held then bufRelease h
+                replyStatus reqMsg (if ok then 1 else 0)
             elif op = 1 then
                 // FS_LOOKUP: [op][dirIno][nameLen][name...]
                 let dirIno = msgReadI32 reqMsg 4

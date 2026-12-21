@@ -1,0 +1,712 @@
+module VfsScope
+
+// ============================================================================
+// Per-process capability-scoped directory/file service.
+//
+// No ambient authority and no global registry: every operation requires an
+// explicit Grant bound to a live Provider instance, an explicit holder token,
+// a monotonic generation token, a canonical subtree root, explicit rights
+// (ReadOnly | ReadWrite), and explicit byte + entry-count quotas.
+//
+// Authorization, path containment, rights, and quota accounting are all
+// enforced at the Provider boundary from the server-side Lease (never by
+// trusting caller-supplied fields). Revoking a Lease bumps its generation
+// token and immediately invalidates the grant and any narrowed descendants
+// without disturbing sibling or parent grants.
+//
+// Layers cleanly over transactional JFS via jfsStore (non-host builds), or
+// any BackingStore adapter matching the same atomic whole-file semantics.
+// ============================================================================
+
+type Rights =
+    | ReadOnly
+    | ReadWrite
+
+type EntryKind =
+    | File
+    | Dir
+
+[<Struct>]
+type Stat = { Kind: EntryKind; Size: int64 }
+
+type DirEntry = { Name: string; Kind: EntryKind; Size: int64 }
+
+type ScopeError =
+    | Revoked
+    | InvalidPath
+    | Denied
+    | QuotaExceeded
+    | EntryLimitExceeded
+    | NotFound
+    | AlreadyExists
+    | IsDirectory
+    | NotDirectory
+    | NotEmpty
+    | BackendError
+
+type ScopeResult<'T> =
+    | Ok of 'T
+    | Err of ScopeError
+
+/// Pluggable backing store adapter matching transactional JFS semantics.
+/// Paths are validated, normalized arrays of single-component names
+/// relative to the backing store root (empty array = volume root).
+type BackingStore = {
+    Stat: string[] -> ScopeResult<Stat>
+    List: string[] -> ScopeResult<DirEntry[]>
+    ReadFile: string[] -> ScopeResult<byte[]>
+    /// Atomically create or replace a regular file with the exact byte
+    /// contents (grow, shrink, or 0-byte). On failure, leave prior state intact.
+    WriteFile: string[] -> byte[] -> ScopeResult<unit>
+    Delete: string[] -> ScopeResult<unit>
+    Mkdir: string[] -> ScopeResult<unit>
+}
+
+// Private server-side lease record. Every authorization, quota, and scoping
+// decision reads from the Lease chain, never from copied client fields.
+type private Lease = {
+    mutable Generation: int64
+    Holder: int64
+    Root: string[]
+    Rights: Rights
+    ByteQuota: int64
+    EntryQuota: int
+    mutable Active: bool
+    Parent: Lease option
+}
+
+type Provider = private {
+    Store: BackingStore
+    mutable NextGen: int64
+    mutable Retired: bool
+}
+
+type Grant = private {
+    Scope: Provider
+    Lease: Lease
+    Generation: int64
+    Holder: int64
+}
+
+[<Literal>]
+let maxSegmentLen = 56
+
+[<Literal>]
+let maxPathDepth = 32
+
+let private nextGeneration (provider: Provider) =
+    let g = provider.NextGen
+    provider.NextGen <- g + 1L
+    g
+
+let private concatSegments (prefix: string[]) (rel: string[]) : string[] =
+    if prefix.Length = 0 then rel
+    elif rel.Length = 0 then prefix
+    else
+        let out = Array.zeroCreate<string> (prefix.Length + rel.Length)
+        for i = 0 to prefix.Length - 1 do out.[i] <- prefix.[i]
+        for i = 0 to rel.Length - 1 do out.[prefix.Length + i] <- rel.[i]
+        out
+
+/// Strictly validate and normalize a relative path within a granted subtree.
+/// Rejects:
+///   - empty path when allowRoot = false
+///   - leading '/' (absolute escape)
+///   - trailing '/' or consecutive '//' (empty segments)
+///   - '..' traversal segments
+///   - '\\' backslash tricks
+///   - NUL (0x00) and non-printable ASCII control chars (< 0x20 or >= 0x7F)
+///   - segments longer than 56 bytes (JFS dirent limit) or depth > 32
+/// Normalizes '.' segments strictly within the granted subtree.
+let validatePath (allowRoot: bool) (path: string) : ScopeResult<string[]> =
+    let n = path.Length
+    if n = 0 then
+        if allowRoot then Ok [||] else Err InvalidPath
+    else
+        let buf = Array.zeroCreate<string> maxPathDepth
+        let mutable count = 0
+        let mutable pos = 0
+        let mutable ok = true
+        // Reject leading '/' (absolute path escape).
+        if int path.[0] = 47 then ok <- false
+        // Reject trailing '/' (empty trailing segment).
+        if ok && int path.[n - 1] = 47 then ok <- false
+        while ok && pos < n do
+            let start = pos
+            while ok && pos < n && int path.[pos] <> 47 do
+                let c = int path.[pos]
+                // Printable ASCII only; reject NUL, control chars, DEL, and '\\'.
+                if c < 32 || c >= 127 || c = 92 then ok <- false
+                pos <- pos + 1
+            if ok then
+                let segLen = pos - start
+                if segLen <= 0 || segLen > maxSegmentLen then
+                    ok <- false
+                else
+                    let seg = path.Substring(start, segLen)
+                    if seg = ".." then
+                        ok <- false
+                    elif seg = "." then
+                        // Normalize strictly inside the subtree.
+                        ()
+                    else
+                        if count >= maxPathDepth then ok <- false
+                        else
+                            buf.[count] <- seg
+                            count <- count + 1
+                if pos < n then
+                    // Skip '/'; next iteration verifies non-empty segment.
+                    pos <- pos + 1
+                    if pos >= n || int path.[pos] = 47 then ok <- false
+        if not ok then Err InvalidPath
+        elif count = 0 then
+            if allowRoot then Ok [||] else Err InvalidPath
+        else Ok (Array.sub buf 0 count)
+
+let private leaseChainActive (lease: Lease) =
+    let mutable active = true
+    let mutable cur = Some lease
+    let mutable doneWalk = false
+    while not doneWalk do
+        match cur with
+        | None -> doneWalk <- true
+        | Some l ->
+            if not l.Active then
+                active <- false
+                doneWalk <- true
+            else
+                cur <- l.Parent
+    active
+
+let private checkLive (grant: Grant) : bool =
+    not grant.Scope.Retired &&
+    grant.Lease.Active &&
+    grant.Generation = grant.Lease.Generation &&
+    grant.Holder = grant.Lease.Holder &&
+    leaseChainActive grant.Lease
+
+let private hasWriteRight (lease: Lease) : bool =
+    let mutable writable = true
+    let mutable cur = Some lease
+    let mutable doneWalk = false
+    while not doneWalk do
+        match cur with
+        | None -> doneWalk <- true
+        | Some l ->
+            if l.Rights <> ReadWrite then
+                writable <- false
+                doneWalk <- true
+            else
+                cur <- l.Parent
+    writable
+
+let private verifyDirExists (store: BackingStore) (root: string[]) : ScopeResult<unit> =
+    match store.Stat root with
+    | Ok s ->
+        match s.Kind with
+        | Dir -> Ok ()
+        | File -> Err NotDirectory
+    | Err e -> Err e
+
+// Recursively compute authoritative byte and entry usage for a subtree.
+// Entries count all files and subdirectories below root (excluding root itself).
+// Uses an explicit stack (no unbounded recursion) capped by maxPathDepth.
+let private measureUsage (store: BackingStore) (root: string[]) : ScopeResult<struct (int64 * int)> =
+    let mutable stack = [| root |]
+    let mutable sp = 1
+    let mutable usedBytes = 0L
+    let mutable usedEntries = 0
+    let mutable failed : ScopeError option = None
+    while sp > 0 && failed = None do
+        sp <- sp - 1
+        let dir = stack.[sp]
+        match store.List dir with
+        | Err e -> failed <- Some e
+        | Ok entries ->
+            let mutable i = 0
+            while i < entries.Length && failed = None do
+                let e = entries.[i]
+                usedEntries <- usedEntries + 1
+                match e.Kind with
+                | File ->
+                    if e.Size < 0L then failed <- Some BackendError
+                    else usedBytes <- usedBytes + e.Size
+                | Dir ->
+                    let child = concatSegments dir [| e.Name |]
+                    if sp >= stack.Length then
+                        let grown = Array.zeroCreate<string[]> (stack.Length * 2)
+                        for j = 0 to stack.Length - 1 do grown.[j] <- stack.[j]
+                        stack <- grown
+                    stack.[sp] <- child
+                    sp <- sp + 1
+                i <- i + 1
+    match failed with
+    | Some e -> Err e
+    | None -> Ok (struct (usedBytes, usedEntries))
+
+let private checkQuotaChain (store: BackingStore) (lease: Lease) (deltaBytes: int64) (deltaEntries: int) : ScopeResult<unit> =
+    let mutable cur = Some lease
+    let mutable err : ScopeError option = None
+    let mutable doneWalk = false
+    while not doneWalk && err = None do
+        match cur with
+        | None -> doneWalk <- true
+        | Some l ->
+            match measureUsage store l.Root with
+            | Err e -> err <- Some e
+            | Ok (struct (usedBytes, usedEntries)) ->
+                if deltaBytes > 0L && usedBytes > l.ByteQuota - deltaBytes then
+                    err <- Some QuotaExceeded
+                elif deltaBytes <= 0L && usedBytes + deltaBytes > l.ByteQuota then
+                    err <- Some QuotaExceeded
+                elif deltaEntries > 0 && usedEntries > l.EntryQuota - deltaEntries then
+                    err <- Some EntryLimitExceeded
+                else
+                    cur <- l.Parent
+    match err with
+    | Some e -> Err e
+    | None -> Ok ()
+
+/// Create an isolated scoped VFS provider over a BackingStore.
+let createProvider (store: BackingStore) : Provider =
+    { Store = store; NextGen = 1L; Retired = false }
+
+/// Retire the provider, immediately invalidating all grants it issued.
+let retire (provider: Provider) : unit =
+    provider.Retired <- true
+
+/// Issue a root-level scoped grant bound to an existing directory prefix,
+/// explicit holder token, rights, byte quota, and entry-count quota.
+let issueRootGrant
+    (provider: Provider)
+    (holder: int64)
+    (subdir: string)
+    (rights: Rights)
+    (byteQuota: int64)
+    (entryQuota: int)
+    : ScopeResult<Grant> =
+    if provider.Retired then Err Revoked
+    elif byteQuota < 0L || entryQuota < 0 then Err Denied
+    else
+        match validatePath true subdir with
+        | Err e -> Err e
+        | Ok root ->
+            match verifyDirExists provider.Store root with
+            | Err e -> Err e
+            | Ok () ->
+                let gen = nextGeneration provider
+                let lease = {
+                    Generation = gen
+                    Holder = holder
+                    Root = root
+                    Rights = rights
+                    ByteQuota = byteQuota
+                    EntryQuota = entryQuota
+                    Active = true
+                    Parent = None
+                }
+                Ok { Scope = provider; Lease = lease; Generation = gen; Holder = holder }
+
+/// Delegate a strictly narrower child grant (deeper subdir, same or narrower
+/// rights, same or smaller byte & entry quotas). Never escalates authority.
+let narrow
+    (parent: Grant)
+    (childHolder: int64)
+    (subdir: string)
+    (rights: Rights)
+    (byteQuota: int64)
+    (entryQuota: int)
+    : ScopeResult<Grant> =
+    if not (checkLive parent) then Err Revoked
+    elif byteQuota < 0L || byteQuota > parent.Lease.ByteQuota then Err Denied
+    elif entryQuota < 0 || entryQuota > parent.Lease.EntryQuota then Err Denied
+    elif parent.Lease.Rights = ReadOnly && rights = ReadWrite then Err Denied
+    else
+        match validatePath true subdir with
+        | Err e -> Err e
+        | Ok rel ->
+            let childRoot = concatSegments parent.Lease.Root rel
+            match verifyDirExists parent.Scope.Store childRoot with
+            | Err e -> Err e
+            | Ok () ->
+                let gen = nextGeneration parent.Scope
+                let lease = {
+                    Generation = gen
+                    Holder = childHolder
+                    Root = childRoot
+                    Rights = rights
+                    ByteQuota = byteQuota
+                    EntryQuota = entryQuota
+                    Active = true
+                    Parent = Some parent.Lease
+                }
+                Ok { Scope = parent.Scope; Lease = lease; Generation = gen; Holder = childHolder }
+
+/// Revoke a grant by invalidating its generation token. Any narrowed child
+/// grants derived from it are also invalidated; sibling and parent grants
+/// remain unaffected.
+let revoke (grant: Grant) : unit =
+    grant.Lease.Active <- false
+    grant.Lease.Generation <- nextGeneration grant.Scope
+
+/// Check whether a grant is currently live (neither revoked nor retired).
+let isLive (grant: Grant) : bool = checkLive grant
+
+let grantRights (grant: Grant) : Rights = grant.Lease.Rights
+let grantByteQuota (grant: Grant) : int64 = grant.Lease.ByteQuota
+let grantEntryQuota (grant: Grant) : int = grant.Lease.EntryQuota
+let grantHolder (grant: Grant) : int64 = grant.Holder
+let grantGeneration (grant: Grant) : int64 = grant.Generation
+
+let grantRoot (grant: Grant) : string =
+    let segs = grant.Lease.Root
+    if segs.Length = 0 then ""
+    else
+        let mutable s = segs.[0]
+        for i = 1 to segs.Length - 1 do
+            s <- s + "/" + segs.[i]
+        s
+
+let list (grant: Grant) (path: string) : ScopeResult<DirEntry[]> =
+    if not (checkLive grant) then Err Revoked
+    else
+        match validatePath true path with
+        | Err e -> Err e
+        | Ok rel ->
+            let target = concatSegments grant.Lease.Root rel
+            grant.Scope.Store.List target
+
+let stat (grant: Grant) (path: string) : ScopeResult<Stat> =
+    if not (checkLive grant) then Err Revoked
+    else
+        match validatePath true path with
+        | Err e -> Err e
+        | Ok rel ->
+            let target = concatSegments grant.Lease.Root rel
+            grant.Scope.Store.Stat target
+
+let read (grant: Grant) (path: string) : ScopeResult<byte[]> =
+    if not (checkLive grant) then Err Revoked
+    else
+        match validatePath false path with
+        | Err e -> Err e
+        | Ok rel ->
+            let target = concatSegments grant.Lease.Root rel
+            grant.Scope.Store.ReadFile target
+
+let write (grant: Grant) (path: string) (data: byte[]) : ScopeResult<unit> =
+    if not (checkLive grant) then Err Revoked
+    elif not (hasWriteRight grant.Lease) then Err Denied
+    else
+        match validatePath false path with
+        | Err e -> Err e
+        | Ok rel ->
+            let target = concatSegments grant.Lease.Root rel
+            let store = grant.Scope.Store
+            let existing =
+                match store.Stat target with
+                | Ok s ->
+                    match s.Kind with
+                    | Dir -> Err IsDirectory
+                    | File -> Ok (struct (s.Size, 0))
+                | Err NotFound -> Ok (struct (0L, 1))
+                | Err e -> Err e
+            match existing with
+            | Err e -> Err e
+            | Ok (struct (oldSize, deltaEntries)) ->
+                let deltaBytes = int64 data.Length - oldSize
+                match checkQuotaChain store grant.Lease deltaBytes deltaEntries with
+                | Err e -> Err e
+                | Ok () -> store.WriteFile target data
+
+let delete (grant: Grant) (path: string) : ScopeResult<unit> =
+    if not (checkLive grant) then Err Revoked
+    elif not (hasWriteRight grant.Lease) then Err Denied
+    else
+        match validatePath false path with
+        | Err e -> Err e
+        | Ok rel ->
+            let target = concatSegments grant.Lease.Root rel
+            grant.Scope.Store.Delete target
+
+let mkdir (grant: Grant) (path: string) : ScopeResult<unit> =
+    if not (checkLive grant) then Err Revoked
+    elif not (hasWriteRight grant.Lease) then Err Denied
+    else
+        match validatePath false path with
+        | Err e -> Err e
+        | Ok rel ->
+            let target = concatSegments grant.Lease.Root rel
+            let store = grant.Scope.Store
+            match store.Stat target with
+            | Ok _ -> Err AlreadyExists
+            | Err NotFound ->
+                match checkQuotaChain store grant.Lease 0L 1 with
+                | Err e -> Err e
+                | Ok () -> store.Mkdir target
+            | Err e -> Err e
+
+#if !VFS_SCOPE_HOST
+// ============================================================================
+// Transactional JFS BackingStore adapter (kernel IPC protocol).
+// Uses FS_LOOKUP(1), FS_READ(2), FS_DELETE(5), FS_MKDIR(6), FS_RMDIR(7),
+// FS_LIST(8), FS_STAT(9), and transactional FS_PUT_AT(17).
+// ============================================================================
+let jfsStore (fsReqRing: int) (fsRespRing: int) : BackingStore =
+    let call msg =
+        if ringTryWriteWake fsReqRing msg = 1 then sync (Recv fsRespRing) 0
+        else
+            msgRelease msg
+            0
+
+    let copyName m off (name: string) n =
+        strCopyBytes name (kAdd (msgPayloadK m) (off * 1<bytes>)) (n * 1<bytes>) |> ignore
+
+    let lookupChild dirIno (name: string) =
+        let n = int (strByteLen name)
+        if n <= 0 || n > maxSegmentLen then -1
+        else
+            let m = msgAlloc (12 + n)
+            if m = 0 then -1
+            else
+                msgWriteI32 m 0 1 // FS_LOOKUP
+                msgWriteI32 m 4 dirIno
+                msgWriteI32 m 8 n
+                copyName m 12 name n
+                let r = call m
+                if r <= 0 then -1
+                else
+                    let st = msgReadI32 r 0
+                    let ino = if st = 1 then msgReadI32 r 4 else -1
+                    msgRelease r
+                    ino
+
+    let resolve (segs: string[]) =
+        let mutable ino = 1 // JFS root inode
+        let mutable i = 0
+        while i < segs.Length && ino > 0 do
+            ino <- lookupChild ino segs.[i]
+            i <- i + 1
+        ino
+
+    let statIno ino : ScopeResult<Stat> =
+        let m = msgAlloc 8
+        if m = 0 then Err BackendError
+        else
+            msgWriteI32 m 0 9 // FS_STAT
+            msgWriteI32 m 4 ino
+            let r = call m
+            if r <= 0 then Err BackendError
+            else
+                let st = msgReadI32 r 0
+                let typ = if st = 1 then msgReadI32 r 4 else 0
+                let sz = if st = 1 then u32ToI64 (msgReadI32 r 8) else 0L
+                msgRelease r
+                if st <> 1 then Err NotFound
+                elif typ = jfsTypeDir then Ok { Kind = Dir; Size = sz }
+                elif typ = jfsTypeFile then Ok { Kind = File; Size = sz }
+                else Err BackendError
+
+    let statPath (segs: string[]) =
+        let ino = resolve segs
+        if ino <= 0 then Err NotFound else statIno ino
+
+    let listPath (segs: string[]) : ScopeResult<DirEntry[]> =
+        let dirIno = resolve segs
+        if dirIno <= 0 then Err NotFound
+        else
+            match statIno dirIno with
+            | Err e -> Err e
+            | Ok s when s.Kind <> Dir -> Err NotDirectory
+            | Ok _ ->
+                let m = msgAlloc 8
+                if m = 0 then Err BackendError
+                else
+                    msgWriteI32 m 0 8 // FS_LIST
+                    msgWriteI32 m 4 dirIno
+                    let r = call m
+                    if r <= 0 then Err BackendError
+                    else
+                        let st = msgReadI32 r 0
+                        let rawCount = if st = 1 then msgReadI32 r 4 else 0
+                        if st <> 1 then
+                            msgRelease r
+                            Err BackendError
+                        else
+                            let rp = kAdd (msgPayloadK r) 8<bytes>
+                            let tmp = Array.zeroCreate<DirEntry> rawCount
+                            let mutable kept = 0
+                            let mutable statFailed = false
+                            for i = 0 to rawCount - 1 do
+                                if not statFailed then
+                                    let off = i * 64
+                                    let cIno = kRd32 rp (off * 1<bytes>)
+                                    let cTyp = kRd16 rp ((off + 4) * 1<bytes>)
+                                    let cLen = kRd16 rp ((off + 6) * 1<bytes>) &&& 0xFFFF
+                                    let name = strFromBytes (kAdd rp ((off + 8) * 1<bytes>)) (cLen * 1<bytes>)
+                                    if name <> "." && name <> ".." then
+                                        let kind = if cTyp = jfsTypeDir then Dir else File
+                                        if kind = Dir then
+                                            tmp.[kept] <- { Name = name; Kind = kind; Size = 0L }
+                                            kept <- kept + 1
+                                        else
+                                            match statIno cIno with
+                                            | Ok cs ->
+                                                tmp.[kept] <- { Name = name; Kind = kind; Size = cs.Size }
+                                                kept <- kept + 1
+                                            | Err _ -> statFailed <- true
+                            msgRelease r
+                            if statFailed then Err BackendError
+                            else Ok (if kept = rawCount then tmp else Array.sub tmp 0 kept)
+
+    let readPath (segs: string[]) : ScopeResult<byte[]> =
+        let ino = resolve segs
+        if ino <= 0 then Err NotFound
+        else
+            match statIno ino with
+            | Err e -> Err e
+            | Ok s when s.Kind = Dir -> Err IsDirectory
+            | Ok s ->
+                if s.Size = 0L then Ok [||]
+                elif s.Size > int64 jfsPutLimit then Err BackendError
+                else
+                    let want = int s.Size
+                    let m = msgAlloc 16
+                    if m = 0 then Err BackendError
+                    else
+                        ringSetReader fsRespRing
+                        msgWriteI32 m 0 2 // FS_READ
+                        msgWriteI32 m 4 ino
+                        msgWriteI32 m 8 0
+                        msgWriteI32 m 12 want
+                        let r = call m
+                        if r <= 0 then Err BackendError
+                        else
+                            let st = msgReadI32 r 0
+                            let got = if st = 1 then msgReadI32 r 4 else 0
+                            let h = if st = 1 then msgReadI32 r 8 else 0
+                            msgRelease r
+                            if st <> 1 || h = 0 || bufTakeFrom h (ringReaderSerial fsReqRing) <> 1 then
+                                Err BackendError
+                            else
+                                let out = Array.zeroCreate<byte> got
+                                let mutable off = 0
+                                while off < got do
+                                    let span = min (got - off) (bufSpan h off)
+                                    let src = bufAtPtr h off span
+                                    for j = 0 to span - 1 do
+                                        out.[off + j] <- byte (kRd8 src (j * 1<bytes>))
+                                    off <- off + span
+                                bufRelease h
+                                Ok out
+
+    let writePath (segs: string[]) (data: byte[]) : ScopeResult<unit> =
+        if segs.Length = 0 then Err InvalidPath
+        elif data.Length > jfsPutLimit then Err BackendError
+        else
+            let parent = Array.sub segs 0 (segs.Length - 1)
+            let name = segs.[segs.Length - 1]
+            let dirIno = resolve parent
+            if dirIno <= 0 then Err NotFound
+            else
+                let n = int (strByteLen name)
+                let h = bufAlloc (max 1 data.Length)
+                if h = 0 then Err BackendError
+                else
+                    let len = data.Length
+                    if len > 0 then
+                        if bufIsContig h = 1 then
+                            Rt.bytesCopyIn data (bufAddrPtr h)
+                        else
+                            let mutable off = 0
+                            while off < len do
+                                let span = min (len - off) (bufSpan h off)
+                                let dst = bufAtPtr h off span
+                                for j = 0 to span - 1 do
+                                    kWr8 dst (j * 1<bytes>) (int data.[off + j])
+                                off <- off + span
+                    bufSetLen h len
+                    let m = msgAlloc (16 + n)
+                    if m = 0 then
+                        bufRelease h
+                        Err BackendError
+                    else
+                        msgWriteI32 m 0 FS_PUT_AT
+                        msgWriteI32 m 4 dirIno
+                        msgWriteI32 m 8 n
+                        msgWriteI32 m 12 h
+                        copyName m 16 name n
+                        if fsTrySendBufMsg fsReqRing m h <> 1 then
+                            bufRelease h
+                            msgRelease m
+                            Err BackendError
+                        else
+                            let r = sync (Recv fsRespRing) 0
+                            if r <= 0 then Err BackendError
+                            else
+                                let ok = msgReadI32 r 0 = 1
+                                msgRelease r
+                                if ok then Ok () else Err BackendError
+
+    let deletePath (segs: string[]) : ScopeResult<unit> =
+        if segs.Length = 0 then Err InvalidPath
+        else
+            let parent = Array.sub segs 0 (segs.Length - 1)
+            let name = segs.[segs.Length - 1]
+            let dirIno = resolve parent
+            if dirIno <= 0 then Err NotFound
+            else
+                let targetIno = lookupChild dirIno name
+                if targetIno <= 0 then Err NotFound
+                else
+                    match statIno targetIno with
+                    | Err e -> Err e
+                    | Ok s ->
+                        let op = if s.Kind = Dir then 7 else 5 // FS_RMDIR / FS_DELETE
+                        let n = int (strByteLen name)
+                        let m = msgAlloc (12 + n)
+                        if m = 0 then Err BackendError
+                        else
+                            msgWriteI32 m 0 op
+                            msgWriteI32 m 4 dirIno
+                            msgWriteI32 m 8 n
+                            copyName m 12 name n
+                            let r = call m
+                            if r <= 0 then Err BackendError
+                            else
+                                let ok = msgReadI32 r 0 = 1
+                                msgRelease r
+                                if ok then Ok ()
+                                elif s.Kind = Dir then Err NotEmpty
+                                else Err BackendError
+
+    let mkdirPath (segs: string[]) : ScopeResult<unit> =
+        if segs.Length = 0 then Err AlreadyExists
+        else
+            let parent = Array.sub segs 0 (segs.Length - 1)
+            let name = segs.[segs.Length - 1]
+            let dirIno = resolve parent
+            if dirIno <= 0 then Err NotFound
+            else
+                let n = int (strByteLen name)
+                let m = msgAlloc (12 + n)
+                if m = 0 then Err BackendError
+                else
+                    msgWriteI32 m 0 6 // FS_MKDIR
+                    msgWriteI32 m 4 dirIno
+                    msgWriteI32 m 8 n
+                    copyName m 12 name n
+                    let r = call m
+                    if r <= 0 then Err BackendError
+                    else
+                        let ok = msgReadI32 r 0 = 1
+                        msgRelease r
+                        if ok then Ok () else Err BackendError
+
+    { Stat = statPath
+      List = listPath
+      ReadFile = readPath
+      WriteFile = writePath
+      Delete = deletePath
+      Mkdir = mkdirPath }
+#endif
