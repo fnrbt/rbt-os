@@ -260,6 +260,7 @@ user/browser/WebPaint.fs
 user/browser/BrowserPaint.fs
 os/hv_cow.fs
 os/hv_block.fs
+os/nt_vfs_bridge.fs
 os/nt_services.fs
 os/usermode.fs
 os/um_sandbox.fs

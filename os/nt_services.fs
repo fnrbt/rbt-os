@@ -110,6 +110,37 @@ let desktopBlockSlice port first count =
                WriteSector = transfer HV_DISK_WRITE
                Flush = fun () -> hvDiskIo port HV_DISK_FLUSH 0L 0 0 }
 
+// Adapt 4 KiB block callbacks (e.g. a BlockLease grant) to a 512-byte DesktopDisk.
+let desktopDiskFromBlocks
+    (blockCount: int64)
+    (read4k: int64 -> byte[] -> int -> bool)
+    (write4k: int64 -> byte[] -> int -> bool)
+    (flush: unit -> bool)
+    : DesktopDisk =
+    let sectorDisk = NtVfsBridge.diskFromBlockOps blockCount read4k write4k flush
+    let scratch = Array.zeroCreate<byte> NtVfsBridge.ntSectorBytes
+    let readSector lba (stage: BufH) =
+        let raw = bufRaw stage
+        let dst = bufAddrK stage
+        if raw = 0 || kIsNull dst || bufIsContig raw <> 1 || bufLen raw < NtVfsBridge.ntSectorBytes then false
+        elif not (sectorDisk.ReadSector lba scratch 0) then false
+        else
+            for i = 0 to NtVfsBridge.ntSectorBytes - 1 do
+                kWr8 dst (i * 1<bytes>) (int scratch.[i])
+            true
+    let writeSector lba (stage: BufH) =
+        let raw = bufRaw stage
+        let src = bufAddrK stage
+        if raw = 0 || kIsNull src || bufIsContig raw <> 1 || bufLen raw < NtVfsBridge.ntSectorBytes then false
+        else
+            for i = 0 to NtVfsBridge.ntSectorBytes - 1 do
+                scratch.[i] <- byte (kRd8 src (i * 1<bytes>))
+            sectorDisk.WriteSector lba scratch 0
+    { Capacity = sectorDisk.SectorCount
+      ReadSector = readSector
+      WriteSector = writeSector
+      Flush = sectorDisk.Flush }
+
 // The bound caller owns and retains this contiguous sector staging buffer.
 // Only its grant, never the NT exchange frame, goes to the disk provider.
 let desktopDiskBind (env: DesktopEnvironment) (stage: int) : DesktopEnvironment =
