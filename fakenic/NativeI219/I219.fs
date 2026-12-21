@@ -160,9 +160,18 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
         wr 0x20 result
         if cmd &&& 0x20000000u <> 0u then cause 0x200u)
 
+    let activeBank () =
+        if (BitConverter.ToUInt16(flash, 0x26) &&& 0xC000us) = 0x8000us then Some 0
+        elif (BitConverter.ToUInt16(flash, 0x1026) &&& 0xC000us) = 0x8000us then Some 0x1000
+        else None
     let autoRead = DeviceTimer(clock, fun () ->
-        wr 0x5400 (le32 flash 0)
-        wr 0x5404 (0x80000000u ||| uint32 (BitConverter.ToUInt16(flash, 4)))
+        match activeBank () with
+        | Some b ->
+            wr 0x5400 (le32 flash b)
+            wr 0x5404 (0x80000000u ||| uint32 (BitConverter.ToUInt16(flash, b + 4)))
+        | None ->
+            wr 0x5400 0u
+            wr 0x5404 0u
         wr 8 (rd 8 ||| 0x200u))
     let mutable txLen = 0
     let mutable csum = 0u
@@ -366,6 +375,18 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
         this.PowerOn()
     // QEMU permits unaligned accesses up to eight bytes. Invoke each
     // register's side effects once, even for partial or spanning reads.
+    member internal _.WriteFlashForTest(bank: int, bankMac: byte[], signature: uint16, badChecksum: bool) =
+        let baseOff = if bank = 0 then 0 else 0x1000
+        Array.Clear(flash, baseOff, 4096)
+        Array.Copy(bankMac, 0, flash, baseOff, 6)
+        put16le flash (baseOff + 6) 0x0801us
+        put16le flash (baseOff + 0x26) signature
+        let mutable sum = 0
+        for i in 0 .. 62 do sum <- sum + int (BitConverter.ToUInt16(flash, baseOff + i * 2))
+        put16le flash (baseOff + 126) (uint16 ((if badChecksum then 0xBAD0 else 0xBABA) - sum))
+    member internal _.ClearFlashForTest(bank: int) =
+        let baseOff = if bank = 0 then 0 else 0x1000
+        Array.Clear(flash, baseOff, 4096)
     member _.BarRead(offset: uint64, buf: byte[], len: int) =
         let mutable i = 0
         while i < len do

@@ -570,7 +570,8 @@ let rtlTxSendOrDrop (s: RtlState) (d: int) (h: int) =
             if hdr >= 20 && payload > 0 then (payload + mss - 1) / mss else 0
         else 0
     // A queued TSO frame can race a feature change. Never send it unsegmented.
-    if s.rtlFailed.[d] || s.rtlLink.[d] = 0 || (tso && segs = 0) then
+    let len = ndLen h
+    if s.rtlFailed.[d] || s.rtlLink.[d] = 0 || len < 14 || (not tso && len > 1526) || (tso && segs = 0) then
         s.rtlTxDrops.[d] <- s.rtlTxDrops.[d] + 1
         bufRelease h
         0
@@ -625,7 +626,7 @@ let rtlRxOne (s: RtlState) (d: int) (i: int) (o1: int) =
     let h = rtlMapGet s s.rtlRxMap.[d] i
     let whole = (o1 &&& (descFirstFrag ||| descLastFrag)) = (descFirstFrag ||| descLastFrag)
     let len = (o1 &&& rxLenMask) - 4
-    let valid = whole && (o1 &&& rxRes) = 0 && len >= 14 && len <= rtlRxBufSize - 4
+    let valid = whole && (o1 &&& (rxRes ||| rxRwt ||| rxRunt ||| rxCrc)) = 0 && len >= 14 && len <= rtlRxBufSize - 4
     let replacement = if valid then ndBufAlloc () else 0
     if replacement <> 0 then
         rtlRxArm s d i replacement
@@ -854,6 +855,7 @@ let private rtlRecover (s: RtlState) d =
         s.rtlRxNext.[d] <- 0
         s.rtlIrqPend.[d] <- 0
         s.rtlWdPend.[d] <- 0
+        s.rtlWdIrq.[d] <- s.rtlIrqs.[d]
         if s.rtlFaultArm = -1 - d then s.rtlFaultArm <- 0
         s.rtlTxDeadline.[d] <- deadlineNever
         rtlHwStart s d

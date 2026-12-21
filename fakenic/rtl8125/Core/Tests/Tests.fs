@@ -441,6 +441,248 @@ let killerE3000FlapAndReset () =
     check "E3000 no lint" t.Lint.IsEmpty
     for l in t.Lint do Console.WriteLine("  " + l)
 
+let etherCrc (addr: byte[]) =
+    let mutable crc = 0xFFFFFFFFu
+    for i in 0 .. 5 do
+        let mutable b = uint32 addr.[i]
+        for _ in 0 .. 7 do
+            let fb = ((crc >>> 31) ^^^ b) &&& 1u
+            crc <- crc <<< 1
+            if fb <> 0u then crc <- crc ^^^ 0x04C11DB7u
+            b <- b >>> 1
+    crc
+
+let swab32 (v: uint32) =
+    ((v &&& 0xFFu) <<< 24) ||| ((v &&& 0xFF00u) <<< 8) ||| ((v >>> 8) &&& 0xFF00u) ||| ((v >>> 24) &&& 0xFFu)
+
+/// BMCR soft reset clears partner/negotiation status and re-negotiates cleanly.
+let phyResetAndPartnerEdges () =
+    for devArgs, expectedMbps, is2500 in [ [||], 2500, true; [| "--device-id"; "0x8168" |], 1000, false ] do
+        let label = if is2500 then "E3000/8125B" else "8168H"
+        let t = Dut devArgs
+        t.Clock.Advance 4_000_000_000L
+        let upBits = uint32 (phyStsLink ||| (if is2500 then phySts2500 else phySts1000) ||| phyStsFullDup)
+        check $"{label} link up at {expectedMbps} before PHY reset" (t.R16 rtlPhyStatus &&& upBits = upBits)
+        check $"{label} ANLPAR/GBSR non-zero before PHY reset"
+            (t.PhyR phyOcpAnlpar <> 0 && t.PhyR phyOcpGbsr &&& miiGbsr1000Fd <> 0)
+        // Soft reset: BMCR reset bit visible during reset, partner state cleared
+        t.PhyW phyOcpBmcr ((1 <<< miiBmcrResetBit) ||| miiBmcrAnEnable)
+        // Immediately after PhyW (20 us < 2 ms PhyResetNs) link is down and partner regs cleared
+        check $"{label} PHY reset drops link and clears ANLPAR/GBSR/10GBT"
+            (t.R16 rtlPhyStatus &&& uint32 phyStsLink = 0u &&
+             t.PhyR phyOcpAnlpar = 0 &&
+             t.PhyR phyOcpGbsr = 0 &&
+             t.PhyR phyOcp10gbtStat = 0 &&
+             t.PhyR phyOcpBmsr &&& miiBmsrLink = 0)
+        // Advance past PhyResetNs + AutonegNs -> self-clears and re-negotiates
+        t.Clock.Advance 4_000_000_000L
+        check $"{label} PHY reset self-clears and restores {expectedMbps}/full"
+            (t.PhyR phyOcpBmcr &&& (1 <<< miiBmcrResetBit) = 0 &&
+             t.R16 rtlPhyStatus &&& upBits = upBits &&
+             t.PhyR phyOcpAnlpar <> 0 &&
+             (not is2500 || t.PhyR phyOcp10gbtStat &&& an10gbtLp2500 <> 0))
+        // Soft reset with PDOWN stays powered down until PDOWN cleared
+        t.PhyW phyOcpBmcr ((1 <<< miiBmcrResetBit) ||| miiBmcrPowerDown)
+        t.Clock.Advance 4_000_000_000L
+        check $"{label} PHY reset with PDOWN stays down"
+            (t.R16 rtlPhyStatus &&& uint32 phyStsLink = 0u &&
+             t.PhyR phyOcpBmcr &&& miiBmcrPowerDown <> 0)
+        t.PhyW phyOcpBmcr (miiBmcrAnEnable ||| miiBmcrAnRestart)
+        t.Clock.Advance 4_000_000_000L
+        check $"{label} clearing PDOWN restores {expectedMbps}/full" (t.R16 rtlPhyStatus &&& upBits = upBits)
+        check $"{label} PHY reset test no lint" t.Lint.IsEmpty
+
+/// Multicast hash filter uses Linux r8169 swab32 word-swapped MAR0..7 layout.
+let multicastHashFilter () =
+    let t = link 2
+    setupRings t 8
+    let m = t.Host.Mem
+    // Find one multicast MAC in bucket w=0 (bit_nr < 32) and one in w=1 (bit_nr >= 32)
+    let findMc wantW =
+        let mutable found = [||]
+        let mutable k = 1
+        while found.Length = 0 && k < 255 do
+            let addr = [| 0x01uy; 0x00uy; 0x5Euy; 0x00uy; 0x00uy; byte k |]
+            let bitNr = int (etherCrc addr >>> 26)
+            if bitNr / 32 = wantW then found <- addr
+            k <- k + 1
+        found
+    let mc0 = findMc 0
+    let mc1 = findMc 1
+    check "found multicast MACs in both MAR buckets" (mc0.Length = 6 && mc1.Length = 6)
+    let setMarFor (addr: byte[]) (swapped: bool) =
+        let bitNr = int (etherCrc addr >>> 26)
+        let f0 = if bitNr < 32 then 1u <<< bitNr else 0u
+        let f1 = if bitNr >= 32 then 1u <<< (bitNr - 32) else 0u
+        if swapped then
+            t.W32 rtlMar0 (swab32 f1)
+            t.W32 (rtlMar0 + 4) (swab32 f0)
+        else
+            t.W32 rtlMar0 f0
+            t.W32 (rtlMar0 + 4) f1
+    let src = [| 0x52uy; 0x55uy; 10uy; 0uy; 2uy; 2uy |]
+    let mkMc dst =
+        let f = udpFrame dst 64
+        Array.blit src 0 f 6 6
+        f.[24] <- 0uy; f.[25] <- 0uy
+        put16be f 24 (inetChecksum f 14 20)
+        f
+    let f0 = mkMc mc0
+    let f1 = mkMc mc1
+    let baseRxCfg = uint32 (rxFetchDflt8125 ||| rxDmaBurst ||| rxAcceptMyPhys ||| rxAcceptMulticast ||| rxAcceptBroadcast)
+    t.W32 rtlRxConfig baseRxCfg
+    // 1. MAR = 0 drops multicast
+    t.W32 rtlMar0 0u
+    t.W32 (rtlMar0 + 4) 0u
+    let rxBefore = t.Dev.FramesReceived
+    t.Dev.Receive(f0, f0.Length) |> ignore
+    t.Dev.Receive(f1, f1.Length) |> ignore
+    check "multicast dropped when MAR=0" (t.Dev.FramesReceived = rxBefore)
+    // 2. Unswapped MAR misses both buckets
+    setMarFor mc0 false
+    t.Dev.Receive(f0, f0.Length) |> ignore
+    setMarFor mc1 false
+    t.Dev.Receive(f1, f1.Length) |> ignore
+    check "multicast dropped with unswapped MAR" (t.Dev.FramesReceived = rxBefore)
+    // 3. Swapped MAR accepts mc0 in bucket w=0 with rxMar, drops mc1
+    setMarFor mc0 true
+    t.Dev.Receive(f0, f0.Length) |> ignore
+    t.Dev.Receive(f1, f1.Length) |> ignore
+    check "multicast w=0 accepted with rxMar, w=1 dropped"
+        (t.Dev.FramesReceived = rxBefore + 1L && (get32 m rxRing &&& uint32 rxMar) <> 0u)
+    // 4. Swapped MAR accepts mc1 in bucket w=1 with rxMar, drops mc0
+    setMarFor mc1 true
+    t.Dev.Receive(f0, f0.Length) |> ignore
+    t.Dev.Receive(f1, f1.Length) |> ignore
+    check "multicast w=1 accepted with rxMar, w=0 dropped"
+        (t.Dev.FramesReceived = rxBefore + 2L && (get32 m (rxRing + 16) &&& uint32 rxMar) <> 0u)
+    // 5. Promiscuous accepts multicast even with MAR=0
+    t.W32 rtlMar0 0u
+    t.W32 (rtlMar0 + 4) 0u
+    t.W32 rtlRxConfig (baseRxCfg ||| uint32 rxAcceptAllPhys)
+    t.Dev.Receive(f0, f0.Length) |> ignore
+    check "promiscuous accepts multicast with MAR=0" (t.Dev.FramesReceived = rxBefore + 3L)
+    // 6. Clearing rxAcceptMulticast drops even with MAR=all-ones
+    t.W32 rtlMar0 0xFFFFFFFFu
+    t.W32 (rtlMar0 + 4) 0xFFFFFFFFu
+    t.W32 rtlRxConfig (baseRxCfg &&& ~~~(uint32 rxAcceptMulticast))
+    t.Dev.Receive(f0, f0.Length) |> ignore
+    check "clearing rxAcceptMulticast drops even with MAR=all-ones" (t.Dev.FramesReceived = rxBefore + 3L)
+    check "multicast filter test no lint" t.Lint.IsEmpty
+
+/// RxMaxSize (0xDA) drops oversize/jumbo frames unless rxAcceptErr (AER) is set,
+/// in which case it truncates and marks RxRES | RxRWT and raises IntRxErr.
+let rxJumboAndOversize () =
+    let t = Dut [| "--device-id"; "0x3000"; "--revision"; "0x06"; "--subsys"; "1028:0cd6" |]
+    t.Clock.Advance 4_000_000_000L
+    setupRings t 4
+    let m = t.Host.Mem
+    t.W16 rtlRxMaxSize 1522u // 1518 (max VLAN Ethernet) + 4-byte FCS
+    let baseRxCfg = uint32 (rxFetchDflt8125 ||| rxDmaBurst ||| rxAcceptMyPhys ||| rxAcceptBroadcast)
+    t.W32 rtlRxConfig baseRxCfg
+    t.W32 rtlIntrMask (uint32 (intRxOk ||| intRxErr ||| intRxDescUnavail))
+    t.W32 rtlIntrStatus 0xFFFFFFFFu
+    let dst = mac
+    let src = [| 0x52uy; 0x55uy; 10uy; 0uy; 2uy; 2uy |]
+    let mkOversize n =
+        let f = Array.zeroCreate<byte> n
+        Array.blit dst 0 f 0 6
+        Array.blit src 0 f 6 6
+        put16be f 12 0x0800
+        f.[14] <- 0x45uy
+        f
+    let dumpRxErrors () =
+        let cAddr = 0x310000
+        put32 m (cAddr + 24) 0xFFFFFFFFu
+        t.W32 rtlCounterAddrHigh 0u
+        t.W32 rtlCounterAddrLow (uint32 (cAddr ||| counterDump))
+        t.Clock.Advance 10_000L
+        get32 m (cAddr + 24)
+    // 1. Oversize (1600 + 4 FCS = 1604 > 1522) dropped when AER=0
+    let big = mkOversize 1600
+    let rxBefore = t.Dev.FramesReceived
+    t.Dev.Receive(big, big.Length) |> ignore
+    check "oversize dropped when rxAcceptErr=0"
+        (t.Dev.FramesReceived = rxBefore && (get32 m rxRing &&& (1u <<< 31)) <> 0u)
+    check "oversize increments tally cRxErrors" (dumpRxErrors () = 1u)
+    // 2. Oversize delivered with RxRES | RxRWT and truncated to 1522 when AER=1
+    t.W32 rtlRxConfig (baseRxCfg ||| uint32 rxAcceptErr)
+    t.W32 rtlIntrStatus 0xFFFFFFFFu
+    t.Dev.Receive(big, big.Length) |> ignore
+    let o1 = get32 m rxRing
+    let errMask = uint32 (rxRes ||| rxRwt)
+    check "oversize with AER sets RxRES|RxRWT, truncates to RxMaxSize, raises IntRxErr"
+        ((o1 &&& (1u <<< 31)) = 0u &&
+         (o1 &&& errMask) = errMask &&
+         int (o1 &&& uint32 rxLenMask) = 1522 &&
+         (t.R32 rtlIntrStatus &&& uint32 intRxErr) <> 0u &&
+         t.Dev.FramesReceived = rxBefore)
+    check "oversize with AER increments tally cRxErrors" (dumpRxErrors () = 2u)
+    // 3. Normal 1518-byte frame (1518 + 4 FCS = 1522 <= 1522) accepted cleanly without errors
+    let okFrame = mkOversize 1518
+    t.W32 rtlIntrStatus 0xFFFFFFFFu
+    t.Dev.Receive(okFrame, okFrame.Length) |> ignore
+    let o1Ok = get32 m (rxRing + 16)
+    check "1518-byte frame (1522 w/ FCS) accepted cleanly"
+        ((o1Ok &&& (1u <<< 31)) = 0u &&
+         (o1Ok &&& errMask) = 0u &&
+         int (o1Ok &&& uint32 rxLenMask) = 1522 &&
+         (t.R32 rtlIntrStatus &&& uint32 intRxOk) <> 0u &&
+         t.Dev.FramesReceived = rxBefore + 1L)
+    check "rxJumboAndOversize no lint" t.Lint.IsEmpty
+
+/// TX stall recovery across repeated mid-transfer link flaps + ChipCmd.Reset
+/// cancels pending CounterDump timers cleanly.
+let txStallRecoveryUnderMidFlap () =
+    let t = Dut [| "--device-id"; "0x3000"; "--revision"; "0x06"; "--subsys"; "1028:0cd6" |]
+    t.Clock.Advance 4_000_000_000L
+    setupRings t 4
+    let m = t.Host.Mem
+    let dst = [| 0x52uy; 0x55uy; 10uy; 0uy; 2uy; 2uy |]
+    let txF = udpFrame dst 64
+    let rxF = udpFrame mac 64
+    Array.blit dst 0 rxF 6 6
+    rxF.[24] <- 0uy; rxF.[25] <- 0uy
+    put16be rxF 24 (inetChecksum rxF 14 20)
+    // Stage a TX descriptor with OWN=1 without ringing TxPoll (simulates stalled TX queue)
+    Array.blit txF 0 m bufBase txF.Length
+    put32 m (txRing + 4) 0u
+    put64 m (txRing + 8) (uint64 bufBase)
+    put32 m txRing ((1u <<< 31) ||| uint32 (descFirstFrag ||| descLastFrag) ||| uint32 txF.Length)
+    // Flap link 3 times while descriptor remains stalled
+    let mutable flapDownUp = true
+    for _ in 1 .. 3 do
+        t.Dev.BackendLinkChanged false
+        if t.R16 rtlPhyStatus &&& uint32 phyStsLink <> 0u then flapDownUp <- false
+        t.Dev.BackendLinkChanged true
+        t.Clock.Advance 4_000_000_000L
+        if t.R16 rtlPhyStatus &&& uint32 (phyStsLink ||| phySts2500) <> uint32 (phyStsLink ||| phySts2500) then flapDownUp <- false
+    check "E3000 link flaps settle cleanly while TX stalled" flapDownUp
+    check "E3000 stalled descriptor still unconsumed before recovery" ((get32 m txRing &&& (1u <<< 31)) <> 0u && t.Host.Sent.Count = 0)
+    // Queue a CounterDump right before ChipCmd.Reset: reset must cancel it and clear command bits
+    let cAddr = 0x320000
+    put32 m cAddr 0xCAFEBABEu
+    t.W32 rtlCounterAddrHigh 0u
+    t.W32 rtlCounterAddrLow (uint32 (cAddr ||| counterDump))
+    t.W8 rtlChipCmd (uint32 chipCmdReset)
+    check "E3000 ChipCmd.Reset clears pending CounterDump bits"
+        ((t.R32 rtlCounterAddrLow &&& uint32 (counterDump ||| counterReset)) = 0u)
+    t.Clock.Advance 100_000L
+    check "E3000 ChipCmd.Reset cancels pending CounterDump DMA" (get32 m cAddr = 0xCAFEBABEu)
+    // Re-initialize rings and confirm TX/RX flow cleanly after recovery
+    setupRings t 4
+    Array.blit txF 0 m bufBase txF.Length
+    put32 m (txRing + 4) 0u
+    put64 m (txRing + 8) (uint64 bufBase)
+    put32 m txRing ((1u <<< 31) ||| uint32 (descFirstFrag ||| descLastFrag) ||| uint32 txF.Length)
+    t.W16 rtlTxPoll 1u
+    t.Clock.Advance 1_000_000L
+    let rxBefore = t.Dev.FramesReceived
+    t.Dev.Receive(rxF, rxF.Length) |> ignore
+    check "E3000 TX/RX recover after stalled mid-flap ChipCmd.Reset"
+        (t.Host.Sent.Count = 1 && (get32 m txRing &&& (1u <<< 31)) = 0u && t.Dev.FramesReceived = rxBefore + 1L)
+    check "E3000 stall recovery test no lint" t.Lint.IsEmpty
+
 [<EntryPoint>]
 let main _ =
     probe ()
@@ -452,5 +694,9 @@ let main _ =
     datapath ()
     gigabit ()
     killerE3000FlapAndReset ()
+    phyResetAndPartnerEdges ()
+    multicastHashFilter ()
+    rxJumboAndOversize ()
+    txStallRecoveryUnderMidFlap ()
     Console.WriteLine(if failures = 0 then "ALL PASS" else $"""{failures} FAILED""")
     if failures = 0 then 0 else 1
