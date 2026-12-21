@@ -691,3 +691,113 @@ let provisionBrowserCaps
                CacheSession = cacheSession
                Env = env
                Revoke = revoke }
+
+// ============================================================================
+// Batch 6 (O6-1): Capability services for Packages/1 (closure-scoped read-only
+// package resolution) and PackageStoreAdmin/1 (installer-only GC & revoke).
+// ============================================================================
+
+let private packageErrorCode = function
+    | Packages.Denied | Packages.Revoked | Packages.UntrustedForNative -> denied
+    | Packages.NotFound -> unknown
+    | Packages.QuotaExceeded -> exhausted
+    | Packages.CorruptStore | Packages.Lease _ -> closed
+    | Packages.AlreadyExists | Packages.InvalidName | Packages.InvalidAsset -> badType
+
+/// Expose a read-only Packages.ClosureGrant over CapRpc ("Packages/1").
+/// Callers may only resolve packages inside the granted closure; revoked or
+/// out-of-closure requests strictly return Error denied.
+let packagesClosureService (closure: Packages.ClosureGrant) : CapRpc.Value =
+    let viewService (view: Packages.PackageView) : CapRpc.Value =
+        let manifestSize _ =
+            match Packages.manifest view with
+            | Packages.Ok m ->
+                let mutable total = 0L
+                let mutable i = 0
+                while i < m.Assets.Length do
+                    total <- total + int64 m.Assets.[i].Size
+                    i <- i + 1
+                Word total
+            | Packages.Err e -> Error (packageErrorCode e)
+        let listCount _ =
+            match Packages.listAssets view with
+            | Packages.Ok assets -> Word (int64 assets.Length)
+            | Packages.Err e -> Error (packageErrorCode e)
+        let openAsset arg =
+            match arg with
+            | Text path ->
+                match Packages.openAsset view path with
+                | Packages.Ok data -> grant (buffer data)
+                | Packages.Err e -> Error (packageErrorCode e)
+            | _ -> Error badType
+        let requireTrustedRbo arg =
+            match arg with
+            | Text path ->
+                match Packages.requireTrustedRbo view path with
+                | Packages.Ok data -> grant (buffer data)
+                | Packages.Err e -> Error (packageErrorCode e)
+            | _ -> Error badType
+        service "PackageView/1" [|
+            methodOf 2 "manifestSize" wordKind wordKind manifestSize
+            methodOf 3 "listCount" wordKind wordKind listCount
+            methodOf 4 "openAsset" textKind bytesKind openAsset
+            methodOf 5 "requireTrustedRbo" textKind bytesKind requireTrustedRbo
+        |]
+    let resolve arg =
+        match arg with
+        | Text pkgName ->
+            match Packages.resolve closure pkgName with
+            | Packages.Ok view -> viewService view
+            | Packages.Err e -> Error (packageErrorCode e)
+        | _ -> Error badType
+    service "Packages/1" [|
+        methodOf 2 "resolve" textKind objectKind resolve
+    |]
+
+/// Expose installer-only package store administration ("PackageStoreAdmin/1").
+/// NEVER pass this capability to normal apps.
+let packageAdminService (store: Packages.PackageStore) : CapRpc.Value =
+    let gcUnreferenced arg =
+        match arg with
+        | Word 0L ->
+            match Packages.gcUnreferenced store with
+            | Packages.Ok reclaimed -> Word (int64 reclaimed)
+            | Packages.Err e -> Error (packageErrorCode e)
+        | _ -> Error badType
+    let revokeProfile arg =
+        match arg with
+        | Text profileId ->
+            Packages.revokeProfileGrants store profileId
+            Word 1L
+        | _ -> Error badType
+    service "PackageStoreAdmin/1" [|
+        methodOf 2 "gcUnreferenced" wordKind wordKind gcUnreferenced
+        methodOf 3 "revokeProfile" textKind wordKind revokeProfile
+    |]
+
+/// Wrap an existing CapRpc Environment/1 capability so "packages" resolves to
+/// the granted read-only Packages/1 closure and all other names delegate cleanly.
+let withPackagesGrant (env: CapRpc.Value) (closure: Packages.ClosureGrant) : CapRpc.Value =
+    let pkgsSvc = packagesClosureService closure
+    let mutable count = 0
+    let mutable hasPackages = false
+    let mutable scanning = true
+    while scanning do
+        match invoke env 2 (Word (int64 count)) with
+        | Text name ->
+            if name = "packages" then hasPackages <- true
+            count <- count + 1
+        | _ -> scanning <- false
+    let total = if hasPackages then count else count + 1
+    let names = Array.zeroCreate<string> total
+    let mutable i = 0
+    while i < count do
+        match invoke env 2 (Word (int64 i)) with
+        | Text name -> names.[i] <- name
+        | _ -> names.[i] <- ""
+        i <- i + 1
+    if not hasPackages then
+        names.[count] <- "packages"
+    environment names (fun name ->
+        if name = "packages" then pkgsSvc
+        else invoke env 3 (Text name))

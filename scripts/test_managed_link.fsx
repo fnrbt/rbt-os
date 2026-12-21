@@ -458,6 +458,27 @@ let logLenAfterRetire = log.Length
 AppCaps.retire port
 checkEq "retire idempotent" log.Length logLenAfterRetire
 
+printfn "=== 5. AppCaps CapKind.Packages registration, invoke, revoke ==="
+let pkgPort = AppCaps.createPort 2
+let mutable pkgCleanupCount = 0
+let pkgHandler op gen (payload: byte[]) =
+    AppCaps.Ok (Array.append [| byte op; byte gen |] payload)
+let pkgHandle =
+    match AppCaps.registerWithCleanup pkgPort AppCaps.Packages pkgHandler (Some (fun () -> pkgCleanupCount <- pkgCleanupCount + 1)) with
+    | AppCaps.Ok h -> h
+    | AppCaps.Err e -> failwithf "register packages failed: %A" e
+checkEq "packages handle kind" pkgHandle.Kind AppCaps.Packages
+checkEq "packages listHandles count" (AppCaps.listHandles pkgPort).Length 1
+match AppCaps.invoke pkgPort pkgHandle 2 [| 0x41uy; 0x42uy |] with
+| AppCaps.Ok res -> checkEq "packages invoke echo" res [| 2uy; byte pkgHandle.Generation; 0x41uy; 0x42uy |]
+| AppCaps.Err e -> check (sprintf "packages invoke failed: %A" e) false
+checkEq "packages spoofed kind rejected" (AppCaps.invoke pkgPort { pkgHandle with Kind = AppCaps.VfsScope } 2 [||]) (AppCaps.Err AppCaps.InvalidHandle)
+checkEq "packages revoke ok" (AppCaps.revokeHandle pkgPort pkgHandle) (AppCaps.Ok ())
+checkEq "packages cleanup ran once" pkgCleanupCount 1
+checkEq "packages invoke after revoke" (AppCaps.invoke pkgPort pkgHandle 2 [||]) (AppCaps.Err AppCaps.Revoked)
+checkEq "packages double-revoke rejected" (AppCaps.revokeHandle pkgPort pkgHandle) (AppCaps.Err AppCaps.Revoked)
+checkEq "packages cleanup still once" pkgCleanupCount 1
+
 // ---- Summary ----
 printfn "Results: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

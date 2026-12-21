@@ -18,6 +18,7 @@ type CapKind =
     | Fonts
     | TrustAnchors
     | Clock
+    | Packages
     | Custom of int
 
 type CapError =
@@ -66,6 +67,7 @@ let private sameKind a b =
     | Fonts, Fonts -> true
     | TrustAnchors, TrustAnchors -> true
     | Clock, Clock -> true
+    | Packages, Packages -> true
     | Custom x, Custom y -> x = y
     | _ -> false
 
