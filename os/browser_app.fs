@@ -133,7 +133,22 @@ let private display surface profile image =
                 frame scene buffer size profile (present surface) (request = greeting && greeting >= 128)
         inputLoop surface (send greeting) (fun () -> deadlineNever) (fun c _ -> send c)
     else
-        putS "[WEB] engine image loader pending pure-F# .snap port\n"
+        let len = bufFrozenLength image
+        if len <= 0 then
+            putS "[WEB] engine image empty\n"
+        else
+            match bufFrozenBytes image len with
+            | None -> putS "[WEB] engine image read failed\n"
+            | Some bytes ->
+                match BrowserVm.inspectImage bytes with
+                | BrowserVm.SnapErr msg ->
+                    putS "[WEB] engine image invalid: "
+                    putS msg
+                    nl ()
+                | BrowserVm.SnapOk summary ->
+                    putS "[WEB] engine image "
+                    putS (BrowserVm.formatSummary summary)
+                    putS "; ring-3 sandbox wiring pending\n"
         false
 
 let private run (gate, epoch, port, env, image, live: WebHost.Ports option) =
