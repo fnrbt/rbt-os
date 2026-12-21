@@ -770,7 +770,7 @@ let private decodeRasterImage (body: byte[]) : Rbt.Renderer.Types.Framebuffer op
         | Ok (Some raw) -> rawImageToFramebuffer raw
         | _ -> None
 
-let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initialUrl: string) =
+let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initialUrl: string, winWIn: int, winHIn: int, navRing: int) =
     bufCapStrict ()
     if not (bufFrozenTake vmImg) then failwith "browser vm image grant"
     if caBuf <> noFrozenBuf && not (bufFrozenTake caBuf) then failwith "browser ca grant"
@@ -778,10 +778,16 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
     let logLine (s: string) = putS s; nl ()
     let anchors = if caBuf <> noFrozenBuf then WebTls.loadAnchors caBuf else []
     let nowSec () = (int64 (nowUs ()) + epoch * 1000L) / 1000000L
-    match RawSurface.openClient port 800 590 with
+    let winW = max 280 winWIn
+    let winH = max 320 winHIn
+    let viewH = max 120 (winH - 90)
+    match RawSurface.openClient port winW winH with
     | None -> putS "[WEB-LIVE] FAIL window\n"
     | Some surface ->
-        let display = WebPaint.create ()
+        let display =
+            let d0 = WebPaint.create ()
+            if winW = d0.Frame.W && viewH = d0.Frame.H then d0
+            else { d0 with Frame = Rbt.Renderer.Types.Framebuffer.create winW viewH Rbt.Renderer.Types.Color.white }
         let fontViewOpt =
             if fontPack = noFrozenBuf then None
             else
@@ -829,18 +835,33 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
             let regOpt = if defaultWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultWebHandle else None
             let boldOpt = if defaultBoldWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultBoldWebHandle else None
             match regOpt, boldOpt with
-            | Some regF, Some boldF -> BrowserChrome.createWithFonts 800 initialUrl regF boldF
-            | Some regF, None -> BrowserChrome.createWithFonts 800 initialUrl regF regF
-            | _ -> BrowserChrome.create 800 initialUrl
+            | Some regF, Some boldF -> BrowserChrome.createWithFonts winW initialUrl regF boldF
+            | Some regF, None -> BrowserChrome.createWithFonts winW initialUrl regF regF
+            | _ -> BrowserChrome.create winW initialUrl
         let mutable subresourceChanged = false
         let fetchedCache = ResizeArray<string * Result<string * int * string * byte[], string>>()
         let decodedImages = ResizeArray<int * int * Rbt.Renderer.Types.Framebuffer>()
         let imageCache = ResizeArray<string * (byte[] * byte[] option)>()
+        let mutable activeSess : VmProbe.RvmSession option = None
+        let mutable scrollY = 0.0
+        let mutable lastOpsBuf : byte[] = [||]
+        let mutable lastOpsOff = 0
+        let mutable lastOpsLen = 0
+        let closeActiveSession () =
+            match activeSess with
+            | Some sess ->
+                VmProbe.closeSession sess
+                activeSess <- None
+            | None -> ()
         let resetPageState () =
             fetchedCache.Clear()
             decodedImages.Clear()
             imageCache.Clear()
             subresourceChanged <- false
+            scrollY <- 0.0
+            lastOpsBuf <- [||]
+            lastOpsOff <- 0
+            lastOpsLen <- 0
         let cachedFetch (url: string) =
             let mutable found : Result<string * int * string * byte[], string> option = None
             for i = 0 to fetchedCache.Count - 1 do
@@ -1002,7 +1023,31 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
             | _ -> None
         let mutable ok = WebNet.init netEp && presentLive surface chrome display.Frame
         if ok then putS "[WEB-LIVE] chrome ready\n"
+        let renderAtScroll (scrollYVal: float) =
+            match activeSess with
+            | None -> ()
+            | Some sess ->
+                match VmProbe.callSession sess (encodeRenderFrame (float winW) (float viewH) 1.0 0.0 scrollYVal) 2000000 with
+                | Error e ->
+                    putS "[WEB-LIVE] SCROLL RENDER FAIL: "; putS e; nl ()
+                | Ok (frameReply, _) ->
+                    match decodeFrameReply frameReply with
+                    | Error e ->
+                        putS "[WEB-LIVE] SCROLL DECODE FAIL: "; putS e; nl ()
+                    | Ok f ->
+                        display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
+                        let resolveImage id =
+                            if id >= 1 && id <= decodedImages.Count then Some decodedImages.[id - 1] else None
+                        if not f.OpsUnchanged && f.OpsLength > 0 then
+                            lastOpsBuf <- frameReply
+                            lastOpsOff <- f.OpsOffset
+                            lastOpsLen <- f.OpsLength
+                        if lastOpsLen > 0 then
+                            WebPaint.paint display lastOpsBuf lastOpsOff lastOpsLen 0.0 scrollYVal resolveImage |> ignore
+                        presentLive surface chrome display.Frame |> ignore
+                        putS "[WEB-LIVE] SCROLL y="; putd (int scrollYVal); nl ()
         let navigateLive (url: string) =
+            closeActiveSession ()
             resetPageState ()
             putS "[WEB-LIVE] FETCH "; putS url; nl ()
             match fetchHttpFollow anchors nowSec url with
@@ -1018,7 +1063,8 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
                     BrowserChrome.commit chrome (BrowserChrome.active chrome) finalUrl "VM open failed"
                     presentLive surface chrome display.Frame |> ignore
                 | Ok sess ->
-                    let openReq = encodeOpenDoc finalUrl body 800.0 500.0 1.0
+                    let mutable keepSession = false
+                    let openReq = encodeOpenDoc finalUrl body (float winW) (float viewH) 1.0
                     match VmProbe.callSession sess openReq 2000000 with
                     | Error e ->
                         putS "[WEB-LIVE] OPEN FAIL: "; putS e; nl ()
@@ -1047,7 +1093,7 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
                             let mutable settleMore = true
                             while settleMore && renderPass < 4 do
                                 subresourceChanged <- false
-                                frameResult <- VmProbe.callSession sess (encodeRenderFrame 800.0 500.0 1.0 0.0 0.0) 2000000
+                                frameResult <- VmProbe.callSession sess (encodeRenderFrame (float winW) (float viewH) 1.0 0.0 0.0) 2000000
                                 settleMore <- subresourceChanged && (match frameResult with Ok _ -> true | Error _ -> false)
                                 renderPass <- renderPass + 1
                             match frameResult with
@@ -1061,11 +1107,16 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
                                     display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
                                     let resolveImage id =
                                         if id >= 1 && id <= decodedImages.Count then Some decodedImages.[id - 1] else None
+                                    if not f.OpsUnchanged && f.OpsLength > 0 then
+                                        lastOpsBuf <- frameReply
+                                        lastOpsOff <- f.OpsOffset
+                                        lastOpsLen <- f.OpsLength
                                     let paintOk =
                                         if f.OpsUnchanged || f.OpsLength <= 0 then true
                                         else WebPaint.paint display frameReply f.OpsOffset f.OpsLength 0.0 0.0 resolveImage
                                     BrowserChrome.commit chrome (BrowserChrome.active chrome) finalUrl f.Title
                                     presentLive surface chrome display.Frame |> ignore
+                                    keepSession <- true
                                     putS "[WEB-LIVE] RENDERED url="; putS finalUrl
                                     putS " title=\""; putS f.Title
                                     putS "\" ops_bytes="; putd f.OpsLength
@@ -1076,21 +1127,59 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
                         else
                             let struct (errMsg, _) = vmRdString openReply 1
                             putS "[WEB-LIVE] OPEN ERR: "; putS errMsg; nl ()
-                    VmProbe.closeSession sess
+                    if keepSession then
+                        activeSess <- Some sess
+                    else
+                        VmProbe.closeSession sess
         if ok && initialUrl <> "" then
             navigateLive initialUrl
         let mutable running = true
         while ok && running do
             let input = RawSurface.poll surface
             let scalar = input.Scalar
-            if scalar < 0 || scalar = 0x06000000 then running <- false
-            elif scalar <> 0 && BrowserChrome.input chrome scalar input.Mods then
-                if BrowserChrome.dirty chrome then
+            if scalar < 0 || scalar = 0x06000000 then
+                running <- false
+            elif scalar <> 0 then
+                let consumed = BrowserChrome.input chrome scalar input.Mods
+                if consumed && BrowserChrome.dirty chrome then
                     ok <- presentLive surface chrome display.Frame
+                if (not consumed) && scalar >>> 24 = 4 then
+                    let raw = scalar &&& 0xFFF
+                    let delta = if raw >= 2048 then raw - 4096 else raw
+                    if delta <> 0 then
+                        let nextY = max 0.0 (min 1048576.0 (scrollY + float delta * 48.0))
+                        if nextY <> scrollY then
+                            scrollY <- nextY
+                            renderAtScroll scrollY
+                elif scalar >>> 16 = 0x101 then
+                    let keyCode = scalar &&& 0xFFFF
+                    if (not consumed) || keyCode = 109 || keyCode = 104 then
+                        let pageStep = float (max 120 (viewH - 60))
+                        let nextY =
+                            match keyCode with
+                            | 109 -> scrollY + pageStep
+                            | 104 -> max 0.0 (scrollY - pageStep)
+                            | 108 -> scrollY + 64.0
+                            | 103 -> max 0.0 (scrollY - 64.0)
+                            | _ -> scrollY
+                        let clampedY = max 0.0 (min 1048576.0 nextY)
+                        if clampedY <> scrollY then
+                            scrollY <- clampedY
+                            renderAtScroll scrollY
             match BrowserChrome.take chrome with
             | Some action when action.Kind = BrowserChrome.Navigate || action.Kind = BrowserChrome.Reload ->
                 navigateLive action.Url
             | _ -> ()
+            if navRing <> 0 && running then
+                let mutable navVal = trySync (Recv navRing)
+                while navVal <> NOT_READY && navVal <> RING_CLOSED && navVal > 0 && running do
+                    match navVal with
+                    | 1 -> navigateLive "http://10.0.100.20:8080/"
+                    | 2 -> navigateLive "https://www.sqlite.org/"
+                    | 3 -> navigateLive "https://xkcd.com/"
+                    | _ -> ()
+                    navVal <- trySync (Recv navRing)
+        closeActiveSession ()
         BrowserChrome.dispose chrome
         RawSurface.retire surface
         netCloseEndpoint netEp
@@ -1098,7 +1187,7 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
     if caBuf <> noFrozenBuf then bufFrozenRelease caBuf
     bufFrozenRelease vmImg
 
-let startVmLive gate epoch port netFactory caBuf fontPack vmImage initialUrl =
+let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl winW winH navRing =
     let abort child =
         endpointAbort child
         bufFrozenReclaim vmImage child
@@ -1117,9 +1206,12 @@ let startVmLive gate epoch port netFactory caBuf fontPack vmImage initialUrl =
                     bufFrozenReclaim vmImage child
                     if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
                     None
-                else Some (gate, epoch, bound, ep, caBuf, fontPack, vmImage, initialUrl)) runVmLive abort
+                else Some (gate, epoch, bound, ep, caBuf, fontPack, vmImage, initialUrl, winW, winH, navRing)) runVmLive abort
     if int64 id = 0L then
         gpuClosePort port
         putS "[WEB-LIVE] FAIL wiring\n"
     id
+
+let startVmLive gate epoch port netFactory caBuf fontPack vmImage initialUrl =
+    startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl 800 590 0
 

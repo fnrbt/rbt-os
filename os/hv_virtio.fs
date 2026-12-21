@@ -1712,13 +1712,18 @@ let private vnetFlushRx (s: HvNetQueues) =
 
 // Pin both station identities on the private link. Raw guest frames cannot
 // use the uplink as a bridge, advertise a peer address, or bypass IPv4 policy
-// with another EtherType. DHCP broadcasts and ARP probes have no source IP.
+// with another EtherType. A guest's pinned MAC may route its own /24 container
+// subnet (host+1 .. .254) to the router while blocking the router IP,
+// broadcast, and all foreign subnets. DHCP broadcasts and ARP probes have no
+// source IP.
 let private vnetGuestFrame subnet (f: KPtr) =
     let macHi = ndGuestMacHi subnet
     if kRd32 f 6<bytes> <> ndGuestMacLo || kRd16 f 10<bytes> <> macHi then false
     else
         let host = ndVmHostIp subnet
-        let ip = host + 1
+        let inSubnet addr =
+            (addr &&& 0xFFFFFF00) = (host &&& 0xFFFFFF00) &&
+            addr <> host && (addr &&& 0xFF) >= 2 && (addr &&& 0xFF) <= 254
         let destLo = kRd32 f 0<bytes>
         let destHi = kRd16 f 4<bytes>
         let toRouter = destLo = ndVmHostMacLo && destHi = ndVmHostMacHi subnet
@@ -1730,12 +1735,12 @@ let private vnetGuestFrame subnet (f: KPtr) =
             let op = netRd16 (kAdd f 20<bytes>)
             kRd32 f 14<bytes> = 0x00080100 && kRd16 f 18<bytes> = 0x0406 &&
             kRd32 f 22<bytes> = ndGuestMacLo && kRd16 f 26<bytes> = macHi &&
-            ((src = ip && dst = host && ((op = 1 && (toRouter || broadcast)) || (op = 2 && toRouter))) ||
-             (src = 0 && dst = ip && op = 1 && broadcast))
+            ((inSubnet src && dst = host && ((op = 1 && (toRouter || broadcast)) || (op = 2 && toRouter))) ||
+             (src = 0 && inSubnet dst && op = 1 && broadcast))
         elif eth = 0x0800 then
             let src = readBE32 (kAdd f 26<bytes>)
-            if src = ip && toRouter then true
-            elif not broadcast || (src <> 0 && src <> ip) || kRd8 f 23<bytes> <> 17 ||
+            if inSubnet src && toRouter then true
+            elif not broadcast || (src <> 0 && not (inSubnet src)) || kRd8 f 23<bytes> <> 17 ||
                  readBE32 (kAdd f 30<bytes>) <> netMask32 then false
             else
                 let udp = kAdd f ((14 + 4 * (kRd8 f 14<bytes> &&& 15)) * 1<bytes>)

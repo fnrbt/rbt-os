@@ -148,13 +148,16 @@ let gpuWireRenderPort () =
     struct (client, { Request = server.Request; Response = server.Response; Output = server.Output
                       Brightness = false; Render = true; Demo = false; AppTitle = ""; X = 0; Y = 0 })
 
-let gpuMoveServerPort (port: GpuServerPort) identity =
+let private gpuTransferServerPort (port: GpuServerPort) identity keepTransfer =
     if int64 port.Request = 0L then port
     else
-        { Request = endpointMoveRecv port.Request identity false
-          Response = endpointMoveSend port.Response identity false
-          Output = if int64 port.Output = 0L then port.Output else endpointMoveSend port.Output identity false
+        { Request = endpointMoveRecv port.Request identity keepTransfer
+          Response = endpointMoveSend port.Response identity keepTransfer
+          Output = if int64 port.Output = 0L then port.Output else endpointMoveSend port.Output identity keepTransfer
           Brightness = port.Brightness; Render = port.Render; Demo = port.Demo; AppTitle = port.AppTitle; X = port.X; Y = port.Y }
+
+let gpuMoveServerPort (port: GpuServerPort) identity = gpuTransferServerPort port identity false
+let gpuDelegateServerPort (port: GpuServerPort) identity = gpuTransferServerPort port identity true
 
 let gpuServerPortMoved (old: GpuServerPort) (port: GpuServerPort) =
     int64 old.Request = 0L ||
@@ -168,6 +171,11 @@ let private gpuCloseServerPort (port: GpuServerPort) =
 
 let gpuCloseServerPorts (ports: GpuServerPort[]) =
     for port in ports do gpuCloseServerPort port
+
+let gpuEmptyServerPort : GpuServerPort = gpuNoServerPort
+let gpuServerReq (port: GpuServerPort) = port.Request
+let gpuServerResp (port: GpuServerPort) = port.Response
+let gpuServerOutput (port: GpuServerPort) = port.Output
 
 type private GpuServerClient = { Port: GpuServerPort; mutable Sender: int; mutable Retired: bool }
 
@@ -218,6 +226,7 @@ type private GpuSurfaceState = {
     UiFonts: (Rbt.Renderer.Text.FontData * Rbt.Renderer.Text.FontData) option
     mutable Chrome: DesktopHost.Chrome option
     mutable Layer: Shell.Layer option
+    mutable OsPanel: OsPanel.State option
     mutable Hidden: int
     mutable WindowsChanged: bool
     mutable PointerX: int
@@ -265,6 +274,7 @@ let private gpuSurfaceState surfaces clients console renderer applicationDesktop
       UiFonts = uiFonts
       Chrome = None
       Layer = None
+      OsPanel = None
       Hidden = 0
       WindowsChanged = true
       PointerX = 0
@@ -475,6 +485,10 @@ let private gpuSurfOverlayBox (state: GpuSurfaceState) cx0 cy0 cx1 cy1 =
                 match state.Layer, state.Parent with
                 | Some layer, Some parent ->
                     Shell.blit layer state.Width state.Height parent.Pixels (state.Width * 4) cx0 cy0 cx1 cy1
+                | None, None ->
+                    match state.OsPanel with
+                    | Some panel -> OsPanel.blit panel (int64 (gpuFbK ())) gpuFbStride cx0 cy0 cx1 cy1
+                    | None -> ()
                 | _ -> ()
             | PointerLayer ->
                 if state.PointerOn && not state.PointerHidden then
@@ -836,7 +850,7 @@ let private gpuWindowFocus (state: GpuSurfaceState) sid =
 let private shellCaptures (state: GpuSurfaceState) y =
     match state.Shell with
     | Some _ -> match state.Layer with Some layer -> Shell.captures layer state.PointerX y | None -> false
-    | None -> false
+    | None -> match state.OsPanel with Some panel -> OsPanel.captures panel state.PointerX y | None -> false
 
 let private gpuWindowHit (state: GpuSurfaceState) px py =
     if shellCaptures state py then -1
@@ -881,7 +895,11 @@ let private gpuViewport (state: GpuSurfaceState) sid =
 let private gpuWindowLimits (state: GpuSurfaceState) flags =
     if (flags &&& COMP_F_DECORATED) <> 0 then
         let struct (left, title, border) = frameInsets ()
-        let top = title + (match state.Layer with Some layer -> Shell.reservedTop layer | None -> 0)
+        let top =
+            title +
+            (match state.Layer with
+             | Some layer -> Shell.reservedTop layer
+             | None -> match state.OsPanel with Some _ -> OsPanel.height | None -> 0)
         struct (left, top, state.Width - left - border, state.Height - top - border)
     else struct (0, 0, state.Width, state.Height)
 
@@ -1160,8 +1178,56 @@ let private gpuPointerApply (state: GpuSurfaceState) (source: GpuInputSource) st
             gpuSurfComposeBox state state.PointerX state.PointerY (state.PointerX + state.Cursor.W) (state.PointerY + state.Cursor.H)
         match state.Layer with
         | Some layer when s < 0 && state.GrabSid < 0 -> Shell.panelMove layer state.PointerX state.PointerY
+        | None when s < 0 && state.GrabSid < 0 ->
+            match state.OsPanel with
+            | Some panel ->
+                if OsPanel.move panel state.PointerX state.PointerY then
+                    Server.request state.Frame true
+            | None -> ()
         | _ -> ()
         if s < 0 then gpuPointerDeliver state stamp
+
+let private gpuOsPanelAction (state: GpuSurfaceState) (panel: OsPanel.State) (act: OsPanel.Action) =
+    match act with
+    | OsPanel.NoAction -> ()
+    | OsPanel.FocusWindow sid ->
+        if gpuSurfOk state sid = 1 && gpuSurfGet state sid gpuSurfWindow = 1 then
+            state.Hidden <- state.Hidden &&& ~~~(1 <<< sid)
+            state.Graph <- None
+            gpuWindowFocus state sid
+            Server.request state.Frame true
+    | OsPanel.LaunchApp appId ->
+        let title =
+            match appId with
+            | 1 -> "Browser"
+            | 2 -> "Containers"
+            | 3 -> "Dinah REPL"
+            | 4 -> "SSH Terminal"
+            | 5 -> "Mobile Home"
+            | _ -> ""
+        let mutable existing = -1
+        if title <> "" then
+            for sid = 0 to gpuSurfMax - 1 do
+                if gpuSurfOk state sid = 1 && gpuSurfGet state sid gpuSurfWindow = 1 && gpuTitle state sid = title then
+                    existing <- sid
+        if existing >= 0 then
+            state.Hidden <- state.Hidden &&& ~~~(1 <<< existing)
+            state.Graph <- None
+            gpuWindowFocus state existing
+        elif panel.LaunchRing <> 0 && appId > 0 then
+            ringTryWriteWake panel.LaunchRing appId |> ignore
+            putS "[PANEL] launch "; putS title; nl ()
+    | OsPanel.ToggleRecord ->
+        if panel.RecTrigger <> 0 && not panel.Recording then
+            if ringTryWriteWake panel.RecTrigger 1 = 1 then
+                OsPanel.setRecording panel true
+                putS "[PANEL] screen recording started\n"
+            else
+                putS "[PANEL] recorder trigger queue full\n"
+        elif panel.Recording then
+            putS "[PANEL] screen recording active\n"
+        else
+            putS "[PANEL] recorder not armed (pass opt/fsc/record-wait=1)\n"
 
 let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
     if state.GrabSid < 0 && state.DragSid < 0 && shellCaptures state state.PointerY then
@@ -1169,8 +1235,19 @@ let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
         | Some layer when button = 0 ->
             Shell.panelButton layer state.PointerX state.PointerY (down = 1) |> ignore
             gpuCursorRefresh state ()
+        | None when button = 0 ->
+            match state.OsPanel with
+            | Some panel ->
+                let act = OsPanel.button panel state.PointerX state.PointerY (down = 1)
+                gpuOsPanelAction state panel act
+                Server.request state.Frame true
+                gpuCursorRefresh state ()
+            | None -> ()
         | _ -> ()
     elif button >= 0 && button < 5 then
+        match state.OsPanel with
+        | Some panel when down = 1 && OsPanel.dismiss panel -> Server.request state.Frame true
+        | _ -> ()
         let mask = 1 <<< button
         let sid = if state.GrabSid >= 0 then state.GrabSid else gpuWindowHit state state.PointerX state.PointerY
         if button = 0 && down = 0 && state.DragSid >= 0 then
@@ -1645,6 +1722,9 @@ let private gpuConReflow (state: GpuSurfaceState) store w top bandH =
 let private gpuDisplayResized (state: GpuSurfaceState) w h top store =
     state.Width <- w
     state.Height <- h
+    match state.OsPanel with
+    | Some panel -> OsPanel.setSize panel w h
+    | None -> ()
     // Defer intermediate window damage until the desktop and console match
     // the new output. Negotiation and retained client buffers stay in place.
     state.Frame.Pending <- true
@@ -1829,9 +1909,27 @@ let private gpuStartShell state (desktop: DesktopShell) (parent: ParentSurface) 
         putS "[HOME] shell initialization failed\n"
         parent.Open <- false
 
-let private gpuTickShell state =
+let private gpuTickShell state capture =
     match state.Layer with
-    | None -> ()
+    | None ->
+        match state.OsPanel with
+        | Some panel ->
+            if state.WindowsChanged then
+                state.WindowsChanged <- false
+                let focused = WM.focused state.Desktop
+                let tabs = ResizeArray<OsPanel.WindowTab>()
+                for rank = WM.count state.Desktop - 1 downto 0 do
+                    let sid = WM.item state.Desktop rank
+                    if WM.isVisible state.Desktop sid && gpuSurfGet state sid gpuSurfWindow = 1 then
+                        tabs.Add { Sid = sid; Title = gpuTitle state sid; Focused = sid = focused }
+                OsPanel.updateWindows panel (tabs.ToArray())
+                Server.request state.Frame true
+            match capture with
+            | Some (c: GpuCapture) -> OsPanel.setRecording panel c.Active
+            | None -> ()
+            if OsPanel.tick panel || panel.Dirty then
+                Server.request state.Frame true
+        | None -> ()
     | Some layer ->
         if state.WindowsChanged then
             state.WindowsChanged <- false
@@ -1850,7 +1948,7 @@ let private gpuTickShell state =
             Server.request state.Frame true
 
 // The same compositor loop serves a physical output or a parent's surface.
-let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPort[]) (inputs: RecvEndpoint list) console renderer audio applicationDesktop parent width height shell uiFonts themeName =
+let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPort[]) (inputs: RecvEndpoint list) console renderer audio applicationDesktop parent width height shell uiFonts themeName wallClock recTrigger launchRing =
     putS "[GPU-P] started\n"
     bufCapStrict ()
     let activeTheme =
@@ -1877,6 +1975,9 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
         state.PointerY <- height / 2
         match shell, parent with
         | Some desktop, Some output -> gpuStartShell state desktop output
+        | None, None when applicationDesktop ->
+            state.OsPanel <- Some (OsPanel.create width height wallClock uiFonts recTrigger launchRing)
+            putS "[PANEL] root wm2 OS panel enabled\n"
         | _ -> ()
         if applicationDesktop then gpuSurfFlushDirty state
         else
@@ -1944,7 +2045,7 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
             | _ -> ()
             gpuSurfPromote state ()
             gpuEventControls state ()
-            gpuTickShell state
+            gpuTickShell state capture
             match parent with
             | Some p ->
                 running <- p.Open
@@ -1999,8 +2100,8 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
         gpuCloseServerPorts ports
         Option.iter captureClosePorts capturePorts
 
-let gpuProc capture ports inputs console renderer audio applicationDesktop uiFonts themeName =
-    gpuRun capture ports inputs console renderer (Some audio) applicationDesktop None gpuFbWidth gpuFbHeight None uiFonts themeName
+let gpuProc capture ports inputs console renderer audio applicationDesktop uiFonts themeName wallClock recTrigger launchRing =
+    gpuRun capture ports inputs console renderer (Some audio) applicationDesktop None gpuFbWidth gpuFbHeight None uiFonts themeName wallClock recTrigger launchRing
 
 // --- Client side: one outstanding request per lane. The sending ticket
 // is closed on timeout, so a late reply cannot satisfy a subsequent call.
@@ -2235,7 +2336,7 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h shell =
                   Dirty = false; Focused = focused
                   Present = fun s -> gpuParentPresent client sid w h pixels first second s }
             putS "[NEST] parent surface configured\n"
-            gpuRun None ports [outer.Events] 0L<sendendpoint> None None true (Some p) w h shell None ""
+            gpuRun None ports [outer.Events] 0L<sendendpoint> None None true (Some p) w h shell None "" 0L 0 0
         else gpuCloseServerPorts ports
         if first <> 0 then bufRelease first
         if second <> 0 then bufRelease second

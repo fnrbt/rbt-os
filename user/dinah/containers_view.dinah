@@ -1,0 +1,332 @@
+require machine
+
+# ============================================================================
+# Declarative Wisp Container List (containers_view.dinah)
+#
+# Binds to Containers/1 (ps, logs, restart) and Launcher/1 (open) strictly via
+# shape(...) auto-slot-caching over the rbt-os CapRpc machine ABI:
+#   - Zero ambient sockets, zero ambient filesystem access.
+#   - Interface slots are discovered once per spelling and cached in Dinah
+#     hidden-class shapes; repeated polls incur 0 re-negotiations.
+#   - Lexical ticket hygiene ensures temporary capabilities release on exit.
+#   - Responsive layout targets both desktop (760x480) and mobile (390x656).
+# ============================================================================
+
+var KIND_EMPTY  = 0
+var KIND_WORD   = 1
+var KIND_TEXT   = 2
+var KIND_BYTES  = 3
+var KIND_OBJECT = 4
+var KIND_MODULE = 8
+
+var ERR_UNKNOWN = 2
+
+var FLAG_TEXT         = 65536       # 1 << 16: inline 1..64B Text in scratch[0..63]
+var OP_STAGE_RESET    = 2097152     # 1 << 21: clear host staging buffer
+var OP_STAGE_APPEND   = 4194304     # 1 << 22: append 1..64B chunk to staging
+var FLAG_STAGED_TEXT  = 8388608     # 1 << 23: invoke with staged Text payload
+var OP_READ_RESULT    = 33554432    # 1 << 25: read <=64B slice of staged response
+
+var SCRATCH_BYTES  = 64
+var MAX_TEXT_BYTES = 4096
+var MAX_BLOB_BYTES = 65536
+
+fun check(ok, reason) { if !ok { throw reason } }
+fun status() = machine.readByte(64)
+
+fun spelling() {
+  var buf = "".utf8(), i = 0
+  while i < SCRATCH_BYTES {
+    var c = machine.readByte(i)
+    if c == 0 { return buf.utf8() }
+    buf.u8(c)
+    i = i + 1
+  }
+  throw "unterminated interface spelling"
+}
+
+fun stageText(raw) {
+  var total = raw.size()
+  check(total <= MAX_TEXT_BYTES, "text exceeds shell limit")
+  check(machine(0, OP_STAGE_RESET, 0) == 0 && status() == 0, "stage reset failed")
+  var offset = 0, chunk = 0
+  for c in raw {
+    machine.writeByte(chunk, c)
+    chunk = chunk + 1
+    if chunk == SCRATCH_BYTES {
+      var stored = machine(0, OP_STAGE_APPEND, chunk)
+      check(status() == 0 && stored == offset + chunk, "stage append failed")
+      offset = offset + chunk
+      chunk = 0
+    }
+  }
+  if chunk > 0 {
+    var stored = machine(0, OP_STAGE_APPEND, chunk)
+    check(status() == 0 && stored == offset + chunk, "stage tail append failed")
+  }
+  total
+}
+
+fun readStagedText(total) {
+  check(total >= 0 && total <= MAX_BLOB_BYTES, "bad staged result length")
+  var out = "".utf8(), offset = 0
+  while offset < total {
+    var got = machine(0, OP_READ_RESULT, offset)
+    check(status() == 0 && got > 0 && got <= SCRATCH_BYTES, "result chunk read failed")
+    var i = 0
+    while i < got {
+      out.u8(machine.readByte(i))
+      i = i + 1
+    }
+    offset = offset + got
+  }
+  out.utf8()
+}
+
+fun send(target, method, input, arg) {
+  if input == KIND_EMPTY {
+    return machine(target, method, 0)
+  }
+  if input == KIND_WORD {
+    return machine(target, method, arg)
+  }
+  if input == KIND_TEXT {
+    var raw = arg.utf8()
+    var n = raw.size()
+    if n > 0 && n <= SCRATCH_BYTES {
+      var i = 0
+      for c in raw { machine.writeByte(i, c); i = i + 1 }
+      return machine(target, method | FLAG_TEXT, n)
+    }
+    stageText(raw)
+    return machine(target, method | FLAG_STAGED_TEXT, n)
+  }
+  throw "unsupported Containers/Launcher wire input"
+}
+
+fun signature(entry) {
+  var method = entry & 65535
+  var input = (entry >> 16) & 255
+  var output = (entry >> 24) & 255
+  check(method > 1, "unexpected RPC method")
+  {method, input, output}
+}
+
+fun wrapOutput(output, result) {
+  if output == KIND_EMPTY { return null }
+  if output == KIND_WORD { return result }
+  if output == KIND_TEXT { return readStagedText(result) }
+  endpoint(result)
+}
+
+# Shape-cached interface table keyed by interface spelling.
+# Binding Containers/1 and Launcher/1 negotiates each slot once.
+var interfaces = {=>}, negotiations = 0
+
+fun endpoint(handle) {
+  machine(handle, 0, -1)
+  check(status() == 0, "unknown endpoint")
+  var key = spelling()
+  if !interfaces.has(key) {
+    var slots = {=>}, ordinal = 0
+    while true {
+      var entry = machine(handle, 0, ordinal)
+      if status() == ERR_UNKNOWN { break }
+      check(status() == 0, "discovery failed")
+      slots[spelling()] = entry
+      ordinal = ordinal + 1
+    }
+    var direct = shape((name, setter) -> do {
+      if setter { throw "RPC setters are unsupported" }
+      if name == "release" { return target -> machine(target, 1, 0) }
+      if !slots.has(name) { throw "unknown RPC: " + name }
+      negotiations = negotiations + 1
+      var {method, input, output} = signature(slots[name])
+      if input == KIND_EMPTY {
+        return target -> do {
+          var result = send(target, method, input, null)
+          if status() != 0 { return null }
+          wrapOutput(output, result)
+        }
+      }
+      (target, arg) -> do {
+        var result = send(target, method, input, arg)
+        if status() != 0 { return null }
+        wrapOutput(output, result)
+      }
+    })
+    interfaces[key] = {direct, slots}
+  }
+  interfaces[key].direct.create(handle)
+}
+
+fun using(cap, fn) {
+  if cap eq null { throw "cannot use null capability" }
+  defer { cap.release() }
+  fn(cap)
+}
+
+# ============================================================================
+# Declarative Wisp view primitives
+# ============================================================================
+
+fun splitLines(text) {
+  var rows = [], cur = "".utf8()
+  for b in text.utf8() {
+    if b == 10 {
+      if cur.size() > 0 { rows.push(cur.utf8()); cur = "".utf8() }
+    } else if b != 13 {
+      cur.u8(b)
+    }
+  }
+  if cur.size() > 0 { rows.push(cur.utf8()) }
+  rows
+}
+
+fun splitFields(line, sep) {
+  var fields = [], cur = "".utf8()
+  for b in line.utf8() {
+    if b == sep {
+      fields.push(cur.utf8())
+      cur = "".utf8()
+    } else {
+      cur.u8(b)
+    }
+  }
+  fields.push(cur.utf8())
+  fields
+}
+
+fun parseContainers(raw) {
+  if raw eq null { return [] }
+  var items = []
+  for line in splitLines(raw) {
+    var parts = splitFields(line, 124) # '|'
+    if parts.size() >= 6 {
+      items.push({
+        name: parts[0],
+        image: parts[1],
+        status: parts[2],
+        ip: parts[3],
+        port: parts[4],
+        uptime: parts[5]
+      })
+    }
+  }
+  items
+}
+
+fun isRunning(c) = c.status == "running" || c.status == "Up" || c.status == "RUNNING"
+fun isWebPort(c) = c.port == "8080" || c.port == "80" || c.port == "443"
+
+fun button(label, variant, action) = {
+  kind: :button,
+  label: label,
+  variant: variant,
+  onClick: action
+}
+
+fun pill(label, tone) = {
+  kind: :pill,
+  label: label,
+  tone: tone
+}
+
+fun containerCard(c, compact, onOpenWeb, onLogs, onRestart) {
+  var running = isRunning(c)
+  var actions = []
+  if isWebPort(c) {
+    actions.push(button("Open Web", :primary, () -> onOpenWeb(c)))
+  }
+  actions.push(button("Logs", :secondary, () -> onLogs(c)))
+  actions.push(button("Restart", :danger, () -> onRestart(c)))
+
+  {
+    kind: :card,
+    layout: if compact then :stacked else :row,
+    title: c.name,
+    badge: pill(if running then "RUNNING" else "STOPPED", if running then :ok else :warn),
+    subtitle: c.image,
+    meta: c.ip + ":" + c.port + "  ·  " + c.uptime,
+    actions: actions
+  }
+}
+
+fun containersView(env, state) {
+  var compact = state.width < 520
+  var ctrs = env.resolve("containers")
+  var launcher = env.resolve("launcher")
+  defer {
+    if launcher neq null { launcher.release() }
+    if ctrs neq null { ctrs.release() }
+  }
+
+  var refresh = () -> do {
+    state.items = parseContainers(ctrs.ps())
+    state.status = "Synced " + state.items.size() + " container(s)"
+  }
+  var showLogs = c -> do {
+    state.logTitle = c.name
+    state.logText = ctrs.logs(c.name)
+    state.status = "Loaded logs for " + c.name
+  }
+  var doRestart = c -> do {
+    ctrs.restart(c.name)
+    state.items = parseContainers(ctrs.ps())
+    state.status = "Restarted " + c.name
+  }
+  var openWeb = c -> do {
+    launcher.open("browser")
+    state.status = "Focused browser at http://" + c.ip + ":" + c.port + "/"
+  }
+
+  var cards = []
+  for c in state.items {
+    cards.push(containerCard(c, compact, openWeb, showLogs, doRestart))
+  }
+
+  {
+    kind: :window,
+    width: state.width,
+    height: state.height,
+    header: {
+      title: "Podman Containers",
+      badge: "Containers/1 · Dinah + Wisp",
+      actions: [button("Refresh", :secondary, refresh)]
+    },
+    body: {
+      kind: :list,
+      emptyText: "Waiting for vmnet 10.0.100.2:23750...",
+      items: cards
+    },
+    drawer: if state.logTitle == "" then null else {
+      kind: :logDrawer,
+      title: "Logs · " + state.logTitle,
+      text: state.logText
+    },
+    footer: {
+      text: "shape-cached CapRpc · 0 ambient sockets · vmnet 10.0.100.0/24",
+      status: state.status
+    }
+  }
+}
+
+# ============================================================================
+# Entry: verify initial shape-cached view construction
+# ============================================================================
+
+var root = endpoint(0)
+var viewState = {
+  width: 760,
+  height: 480,
+  items: [],
+  logTitle: "",
+  logText: "",
+  status: "Ready"
+}
+using(root.resolve("containers"), ctrs -> do {
+  viewState.items = parseContainers(ctrs.ps())
+  viewState.status = "Synced " + viewState.items.size() + " container(s)"
+})
+var tree = containersView(root, viewState)
+tree.body.items.size()

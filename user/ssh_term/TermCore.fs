@@ -99,6 +99,7 @@ type TermCell =
 type ParserState =
     | Ground
     | Escape
+    | EscIntermediate
     | CsiEntry
     | CsiParam
     | OscString
@@ -135,7 +136,8 @@ type TermDoc =
       mutable OscBuf: string
       // UTF-8 decoder state
       mutable Utf8Remaining: int
-      mutable Utf8Code: int }
+      mutable Utf8Code: int
+      mutable LastCodePoint: int }
 
 let private blankGrid (cols: int) (rows: int) =
     let arr = Array.zeroCreate<TermCell> (cols * rows)
@@ -173,7 +175,8 @@ let createDocument (cols: int) (rows: int) (scrollbackCap: int) : TermDoc =
       CsiPrivate = 0
       OscBuf = ""
       Utf8Remaining = 0
-      Utf8Code = 0 }
+      Utf8Code = 0
+      LastCodePoint = 0x20 }
 
 let cellAt (doc: TermDoc) (col: int) (row: int) : TermCell =
     if col < 0 || col >= doc.Cols || row < 0 || row >= doc.Rows then TermCell.Blank
@@ -367,6 +370,24 @@ let private finishParam (doc: TermDoc) =
     doc.CurParam <- 0
     doc.HasDigit <- false
 
+let private emitCodePoint (doc: TermDoc) (cp: int) =
+    if doc.CursorX >= doc.Cols then
+        if (doc.Modes &&& ModeAutoWrap) <> 0 then
+            doc.CursorX <- 0
+            if doc.CursorY >= doc.ScrollBottom then scrollUp doc 1
+            else doc.CursorY <- doc.CursorY + 1
+        else
+            doc.CursorX <- doc.Cols - 1
+    let idx = doc.CursorY * doc.Cols + doc.CursorX
+    doc.Cells.[idx] <-
+        { CodePoint = cp
+          Flags = doc.CurFlags
+          Fg = doc.CurFg
+          Bg = doc.CurBg }
+    markDirty doc doc.CursorY
+    doc.LastCodePoint <- cp
+    doc.CursorX <- doc.CursorX + 1
+
 let private dispatchCsi (doc: TermDoc) (ch: int) =
     if doc.HasDigit || doc.ParamCount > 0 then finishParam doc
     if doc.CsiPrivate = int '?' then
@@ -425,6 +446,10 @@ let private dispatchCsi (doc: TermDoc) (ch: int) =
             eraseRange doc doc.CursorY (doc.Cols - n) (doc.Cols - 1)
         | 0x58 -> // 'X' ECH
             eraseRange doc doc.CursorY doc.CursorX (doc.CursorX + paramAt doc 0 1 - 1)
+        | 0x62 -> // 'b' REP
+            let n = min 256 (paramAt doc 0 1)
+            for _i = 1 to n do
+                emitCodePoint doc doc.LastCodePoint
         | 0x64 -> // 'd' VPA
             doc.CursorY <- clamp 0 (doc.Rows - 1) (paramAt doc 0 1 - 1)
         | 0x6D -> applySgr doc // 'm' SGR
@@ -442,23 +467,6 @@ let private dispatchCsi (doc: TermDoc) (ch: int) =
             doc.CursorX <- clamp 0 (doc.Cols - 1) doc.SavedCursorX
             doc.CursorY <- clamp 0 (doc.Rows - 1) doc.SavedCursorY
         | _ -> ()
-
-let private emitCodePoint (doc: TermDoc) (cp: int) =
-    if doc.CursorX >= doc.Cols then
-        if (doc.Modes &&& ModeAutoWrap) <> 0 then
-            doc.CursorX <- 0
-            if doc.CursorY >= doc.ScrollBottom then scrollUp doc 1
-            else doc.CursorY <- doc.CursorY + 1
-        else
-            doc.CursorX <- doc.Cols - 1
-    let idx = doc.CursorY * doc.Cols + doc.CursorX
-    doc.Cells.[idx] <-
-        { CodePoint = cp
-          Flags = doc.CurFlags
-          Fg = doc.CurFg
-          Bg = doc.CurBg }
-    markDirty doc doc.CursorY
-    doc.CursorX <- doc.CursorX + 1
 
 let private finishOsc (doc: TermDoc) =
     let s = doc.OscBuf
@@ -538,8 +546,14 @@ let feedByte (doc: TermDoc) (b: byte) =
             resetSgr doc
             markAllDirty doc
             doc.State <- Ground
+        | x when x >= 0x20 && x <= 0x2F ->
+            doc.State <- EscIntermediate
         | _ ->
             doc.State <- Ground
+    | EscIntermediate ->
+        if v = 0x1B then doc.State <- Escape
+        elif v >= 0x20 && v <= 0x2F then ()
+        else doc.State <- Ground
     | CsiEntry ->
         if v = int '?' || v = int '>' || v = int '=' then
             doc.CsiPrivate <- v

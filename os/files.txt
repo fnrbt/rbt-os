@@ -158,6 +158,7 @@ os/desktop_host.fs
 os/overlay.fs
 os/shell_wire.fs
 os/shell_client.fs
+os/os_panel.fs
 os/gpu_comp.fs
 ../rbt-renderer/RectScene.fs
 user/boxes/Widget.fs
@@ -307,6 +308,7 @@ os/fonts.fs
 os/vm_probe.fs
 os/foreign_app.fs
 os/dinah_shell.fs
+os/containers_svc.fs
 os/env_app.fs
 os/managed_image.fs
 user/media/Protocol.fs
@@ -338,6 +340,10 @@ user/ssh_term/Transport.fs
 user/ssh_term/TermCore.fs
 user/ssh_term/Config.fs
 os/ssh_term_app.fs
+os/dinah_repl_app.fs
+os/dinah_wisp_app.fs
+os/mobile_home.fs
+os/app_catalog.fs
 os/root_env.fs
 os/app_caps.fs
 os/hv_vmm.fs
