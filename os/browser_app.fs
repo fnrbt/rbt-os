@@ -649,18 +649,172 @@ let private presentLive surface chrome (fb: Rbt.Renderer.Types.Framebuffer) =
             pos <- pos + n
         true)
 
-let private runVmLive (gate, epoch, port, netEp, caBuf, vmImg, initialUrl: string) =
+let private vmRdI32Le (data: byte[]) (off: int) : int =
+    int data.[off]
+    ||| (int data.[off + 1] <<< 8)
+    ||| (int data.[off + 2] <<< 16)
+    ||| (int data.[off + 3] <<< 24)
+
+let private vmWrI32LeArr (dst: byte[]) (off: int) (v: int) =
+    dst.[off] <- byte (v &&& 0xFF)
+    dst.[off + 1] <- byte ((v >>> 8) &&& 0xFF)
+    dst.[off + 2] <- byte ((v >>> 16) &&& 0xFF)
+    dst.[off + 3] <- byte ((v >>> 24) &&& 0xFF)
+
+let private vmRdUtf16Str (data: byte[]) (off: int) (units: int) : string =
+    let tmp = pageAllocK ()
+    if kIsNull tmp then ""
+    else
+        let n = min units 255
+        for i = 0 to n - 1 do
+            let cu = int data.[off + i * 2] ||| (int data.[off + i * 2 + 1] <<< 8)
+            kWr8 tmp (i * 1<bytes>) (if cu < 128 then cu else 63)
+        let s = strFromBytes tmp (n * 1<bytes>)
+        pageFreeK tmp
+        s
+
+let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initialUrl: string) =
     bufCapStrict ()
     if not (bufFrozenTake vmImg) then failwith "browser vm image grant"
     if caBuf <> noFrozenBuf && not (bufFrozenTake caBuf) then failwith "browser ca grant"
+    if fontPack <> noFrozenBuf && not (bufFrozenTake fontPack) then failwith "browser font grant"
     let logLine (s: string) = putS s; nl ()
     let anchors = if caBuf <> noFrozenBuf then WebTls.loadAnchors caBuf else []
     let nowSec () = (int64 (nowUs ()) + epoch * 1000L) / 1000000L
     match RawSurface.openClient port 800 590 with
     | None -> putS "[WEB-LIVE] FAIL window\n"
     | Some surface ->
-        let chrome = BrowserChrome.create 800 initialUrl
         let display = WebPaint.create ()
+        let fontViewOpt =
+            if fontPack = noFrozenBuf then None
+            else
+                match Fonts.openCatalog fontPack with
+                | None ->
+                    putS "[WEB-LIVE] fonts pack invalid\n"
+                    None
+                | Some cat ->
+                    let policy = Fonts.filterByGenerics [Fonts.SansSerif; Fonts.Serif; Fonts.Monospace]
+                    Some (Fonts.grant cat policy)
+        let osToWeb = ResizeArray<struct (int * int * Fonts.FontInfo)>()
+        let mutable defaultWebHandle = 0
+        let mutable defaultBoldWebHandle = 0
+        let mutable defaultFamilyName = ""
+        match fontViewOpt with
+        | None -> ()
+        | Some fv ->
+            let faces = Fonts.list fv
+            for i = 0 to faces.Length - 1 do
+                let info = faces.[i]
+                match Fonts.readFace fv info.Handle with
+                | Some bytes ->
+                    let wh = WebPaint.registerFont display bytes
+                    if wh >= 3 then
+                        osToWeb.Add(struct (info.Handle, wh, info))
+                | None -> ()
+            let mapOs osH =
+                let mutable found = 0
+                for i = 0 to osToWeb.Count - 1 do
+                    let struct (o, w, _) = osToWeb.[i]
+                    if o = osH then found <- w
+                found
+            match Fonts.defaultFace fv with
+            | Some d ->
+                defaultWebHandle <- mapOs d.Handle
+                defaultFamilyName <- d.Family
+            | None -> ()
+            match Fonts.matchQuery fv (if defaultFamilyName <> "" then defaultFamilyName else "sans-serif") 700 false with
+            | Some b -> defaultBoldWebHandle <- mapOs b.Handle
+            | None -> defaultBoldWebHandle <- defaultWebHandle
+            putS "[WEB-LIVE] fonts ready count="; putd osToWeb.Count
+            putS " default="; putS defaultFamilyName
+            putS " handle="; putd defaultWebHandle; nl ()
+        let chrome =
+            let regOpt = if defaultWebHandle >= 3 then WebFont.faceWithLookup display.Fonts defaultWebHandle 12 else None
+            let boldOpt = if defaultBoldWebHandle >= 3 then WebFont.faceWithLookup display.Fonts defaultBoldWebHandle 12 else None
+            match regOpt, boldOpt with
+            | Some regF, Some boldF -> BrowserChrome.createWithFonts 800 initialUrl regF boldF
+            | Some regF, None -> BrowserChrome.createWithFonts 800 initialUrl regF regF
+            | _ -> BrowserChrome.create 800 initialUrl
+        let mutable fontFetched = false
+        let fontQueryOpt : (byte[] -> (byte[] * byte[] option)) option =
+            match fontViewOpt with
+            | None -> None
+            | Some fv when defaultWebHandle < 3 -> None
+            | Some fv ->
+                let mapOs osH =
+                    let mutable found = 0
+                    for i = 0 to osToWeb.Count - 1 do
+                        let struct (o, w, _) = osToWeb.[i]
+                        if o = osH then found <- w
+                    found
+                let mapWeb webH =
+                    let mutable found = 0
+                    for i = 0 to osToWeb.Count - 1 do
+                        let struct (o, w, _) = osToWeb.[i]
+                        if w = webH then found <- o
+                    found
+                let handler (payload: byte[]) : byte[] * byte[] option =
+                    let tag = int payload.[0]
+                    match tag with
+                    | 21 ->
+                        let out = Array.zeroCreate<byte> 5
+                        out.[0] <- 21uy
+                        vmWrI32LeArr out 1 defaultWebHandle
+                        (out, None)
+                    | 19 when payload.Length >= 5 ->
+                        fontFetched <- true
+                        let count = max 0 (min 64 (vmRdI32Le payload 1))
+                        let out = ResizeArray<byte>()
+                        out.Add 19uy
+                        vmWrI32 out count
+                        let mutable pos = 5
+                        for _ = 0 to count - 1 do
+                            if pos + 4 <= payload.Length then
+                                let units = vmRdI32Le payload pos
+                                pos <- pos + 4
+                                if units >= 0 && units <= (payload.Length - pos) / 2 then
+                                    let spec = vmRdUtf16Str payload pos units
+                                    pos <- pos + units * 2
+                                    match Fonts.matchSpec fv spec with
+                                    | Some info ->
+                                        let wh = mapOs info.Handle
+                                        if wh >= 3 then
+                                            vmWrI32 out wh
+                                            vmWrI32 out 1
+                                            vmWrUtf16 out info.Family
+                                        else
+                                            vmWrI32 out 0
+                                            vmWrI32 out 0
+                                    | None ->
+                                        vmWrI32 out 0
+                                        vmWrI32 out 0
+                                else
+                                    vmWrI32 out 0
+                                    vmWrI32 out 0
+                            else
+                                vmWrI32 out 0
+                                vmWrI32 out 0
+                        (out.ToArray(), None)
+                    | 20 when payload.Length >= 13 ->
+                        fontFetched <- true
+                        let webH = vmRdI32Le payload 1
+                        let off = vmRdI32Le payload 5
+                        let maxLen = min 2097152 (max 0 (vmRdI32Le payload 9))
+                        let osH = mapWeb webH
+                        if osH <= 0 then
+                            ([| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |], None)
+                        else
+                            match Fonts.readSlice fv osH off maxLen with
+                            | Some (chunk, total) ->
+                                let out = Array.zeroCreate<byte> 9
+                                out.[0] <- 10uy
+                                vmWrI32LeArr out 5 total
+                                (out, Some chunk)
+                            | None ->
+                                ([| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |], None)
+                    | _ ->
+                        ([| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |], None)
+                Some handler
         let mutable ok = WebNet.init netEp && presentLive surface chrome display.Frame
         if ok then putS "[WEB-LIVE] chrome ready\n"
         let navigateLive (url: string) =
@@ -672,7 +826,7 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, vmImg, initialUrl: strin
                 presentLive surface chrome display.Frame |> ignore
             | Ok (finalUrl, status, body) ->
                 putS "[WEB-LIVE] FETCHED url="; putS finalUrl; putS " status="; putd status; putS " bytes="; putd body.Length; nl ()
-                match VmProbe.openSession gate vmImg logLine with
+                match VmProbe.openSessionWithFonts gate vmImg fontQueryOpt logLine with
                 | Error e ->
                     putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
                     BrowserChrome.commit chrome (BrowserChrome.active chrome) finalUrl "VM open failed"
@@ -702,7 +856,15 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, vmImg, initialUrl: strin
                                 | Ok (tr, _) -> instMore <- tr.Length >= 2 && tr.[0] = 0uy && tr.[1] <> 0uy
                                 | Error _ -> instMore <- false
                                 turns <- turns + 1
-                            match VmProbe.callSession sess (encodeRenderFrame 800.0 500.0 1.0 0.0 0.0) 2000000 with
+                            let mutable frameResult : Result<byte[] * int, string> = Error "not rendered"
+                            let mutable renderPass = 0
+                            let mutable settleMore = true
+                            while settleMore && renderPass < 3 do
+                                fontFetched <- false
+                                frameResult <- VmProbe.callSession sess (encodeRenderFrame 800.0 500.0 1.0 0.0 0.0) 2000000
+                                settleMore <- fontFetched && (match frameResult with Ok _ -> true | Error _ -> false)
+                                renderPass <- renderPass + 1
+                            match frameResult with
                             | Error e ->
                                 putS "[WEB-LIVE] RENDER FAIL: "; putS e; nl ()
                             | Ok (frameReply, frameSys) ->
@@ -743,14 +905,16 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, vmImg, initialUrl: strin
         BrowserChrome.dispose chrome
         RawSurface.retire surface
         netCloseEndpoint netEp
+    if fontPack <> noFrozenBuf then bufFrozenRelease fontPack
     if caBuf <> noFrozenBuf then bufFrozenRelease caBuf
     bufFrozenRelease vmImg
 
-let startVmLive gate epoch port netFactory caBuf vmImage initialUrl =
+let startVmLive gate epoch port netFactory caBuf fontPack vmImage initialUrl =
     let abort child =
         endpointAbort child
         bufFrozenReclaim vmImage child
         if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
+        if fontPack <> noFrozenBuf then bufFrozenReclaim fontPack child
     let id =
         spawnWithWiring "browser-vm" 0 (heapSize 67108864L<bytes>) 524288L<bytes>
             (fun child ->
@@ -760,7 +924,11 @@ let startVmLive gate epoch port netFactory caBuf vmImage initialUrl =
                 elif caBuf <> noFrozenBuf && not (bufFrozenShare caBuf child) then
                     bufFrozenReclaim vmImage child
                     None
-                else Some (gate, epoch, bound, ep, caBuf, vmImage, initialUrl)) runVmLive abort
+                elif fontPack <> noFrozenBuf && not (bufFrozenShare fontPack child) then
+                    bufFrozenReclaim vmImage child
+                    if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
+                    None
+                else Some (gate, epoch, bound, ep, caBuf, fontPack, vmImage, initialUrl)) runVmLive abort
     if int64 id = 0L then
         gpuClosePort port
         putS "[WEB-LIVE] FAIL wiring\n"

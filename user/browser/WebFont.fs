@@ -16,6 +16,8 @@ type private Face = {
     Hhea: int
     Hmtx: int
     Metrics: int
+    Cmap: int
+    CmapLen: int
     RasterId: int
 }
 
@@ -67,7 +69,7 @@ let private readFace (data: byte[]) =
         let struct (glyf, length) = table 0x676C7966 10
         let struct (hhea, _) = table 0x68686561 36
         let struct (hmtx, hmtxSize) = table 0x686D7478 4
-        table 0x636D6170 12 |> ignore // cmap and horizontal metrics are consumed by the VM
+        let struct (cmap, cmapLen) = table 0x636D6170 12
         if not valid then None
         else
             let em = u16 data (head+18)
@@ -79,7 +81,7 @@ let private readFace (data: byte[]) =
             else
                 let face = { Bytes = data; Em = em; Count = count; Loca = loca; LongOffsets = format = 1
                              Glyf = glyf; Length = length; Hhea = hhea; Hmtx = hmtx; Metrics = metrics
-                             RasterId = nextId }
+                             Cmap = cmap; CmapLen = cmapLen; RasterId = nextId }
                 let mutable prev = 0
                 let mutable i = 0
                 while valid && i <= count do
@@ -303,6 +305,63 @@ let private strike (font: Face) ppem : Text.FontData =
           DefaultAdvance = advance 0; Properties = Map.empty; Name = None }
     { Face = Text.BitmapFace pcf; Id = font.RasterId }
 
+let private findCmapFormat4 (data: byte[]) cmap cmapLen =
+    if cmap <= 0 || cmapLen < 4 || cmap + cmapLen > data.Length then -1
+    else
+        let n = u16 data (cmap + 2)
+        let mutable best = -1
+        let mutable bestPri = 0
+        let limit = cmap + cmapLen
+        for i = 0 to n - 1 do
+            let recOff = cmap + 4 + i * 8
+            if recOff + 8 <= limit then
+                let pid = u16 data recOff
+                let eid = u16 data (recOff + 2)
+                let sub = cmap + word data (recOff + 4)
+                if sub >= cmap && sub + 16 <= limit && u16 data sub = 4 then
+                    let pri = if pid = 3 && eid = 1 then 3 elif pid = 0 && eid = 3 then 2 else 1
+                    if pri > bestPri then
+                        bestPri <- pri
+                        best <- sub
+        best
+
+let private cmapLookup4 (data: byte[]) sub (cp: int) : int option =
+    if sub < 0 || cp < 0 || cp > 0xFFFF then None
+    else
+        let segCount = u16 data (sub + 6) / 2
+        let endBase = sub + 14
+        let startBase = endBase + segCount * 2 + 2
+        let deltaBase = startBase + segCount * 2
+        let rangeBase = deltaBase + segCount * 2
+        if rangeBase + segCount * 2 > data.Length then None
+        else
+            let mutable lo = 0
+            let mutable hi = segCount - 1
+            let mutable found = -1
+            while lo <= hi && found < 0 do
+                let mid = (lo + hi) / 2
+                let e = u16 data (endBase + mid * 2)
+                if cp > e then lo <- mid + 1
+                else
+                    let s = u16 data (startBase + mid * 2)
+                    if cp < s then hi <- mid - 1
+                    else found <- mid
+            if found < 0 then None
+            else
+                let s = u16 data (startBase + found * 2)
+                let delta = u16 data (deltaBase + found * 2)
+                let roPos = rangeBase + found * 2
+                let ro = u16 data roPos
+                let gid =
+                    if ro = 0 then (cp + delta) &&& 0xFFFF
+                    else
+                        let gPos = roPos + ro + (cp - s) * 2
+                        if gPos + 2 > data.Length then 0
+                        else
+                            let raw = u16 data gPos
+                            if raw = 0 then 0 else (raw + delta) &&& 0xFFFF
+                if gid = 0 then None else Some gid
+
 let glyphCount (registry: Registry) handle =
     if handle < 3 || handle-3 >= registry.Faces.Count then 0
     else registry.Faces.[handle-3].Count
@@ -317,3 +376,33 @@ let face (registry: Registry) handle ppem =
             let font = strike registry.Faces.[handle-3] ppem
             registry.Strikes.[slot] <- Some (handle, ppem, font)
             Some font
+
+/// TrueType 4x-AA strike with BMP cmap format 4 lookup + scaled metrics for
+/// direct host UI rendering (e.g. BrowserChrome) without a separate shaper.
+let faceWithLookup (registry: Registry) handle ppem : Text.FontData option =
+    if glyphCount registry handle = 0 || ppem < 1 || ppem > 512 then None
+    else
+        let f = registry.Faces.[handle - 3]
+        let sub = findCmapFormat4 f.Bytes f.Cmap f.CmapLen
+        if sub < 0 then None
+        else
+            let scale = float ppem / float f.Em
+            let pixels value = int (round (float value * scale))
+            let signed pos = (u16 f.Bytes pos ^^^ 32768) - 32768
+            let advance id = pixels (u16 f.Bytes (f.Hmtx + 4 * min id (f.Metrics - 1)))
+            let asc = pixels (signed (f.Hhea + 4))
+            let desc = pixels (-signed (f.Hhea + 6))
+            let metrics =
+                Array.init f.Count (fun id ->
+                    let adv = advance id
+                    { Pcf.LeftSideBearing = 0; Pcf.RightSideBearing = adv
+                      Pcf.CharacterWidth = adv; Pcf.Ascent = asc; Pcf.Descent = desc; Pcf.Attributes = 0 })
+            let readGlyph id =
+                match decode f id with
+                | None -> None
+                | Some points -> rasterize points scale (advance id)
+            let pcf: Pcf.Font =
+                { Metrics = metrics; ReadGlyph = readGlyph; Lookup = fun cp -> cmapLookup4 f.Bytes sub cp
+                  DefaultGlyph = Some 0; PixelSize = ppem; Ascender = asc; Descender = desc
+                  DefaultAdvance = advance 0; Properties = Map.empty; Name = None }
+            Some { Face = Text.BitmapFace pcf; Id = f.RasterId - 100000 * ppem }

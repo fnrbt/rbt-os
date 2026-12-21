@@ -186,6 +186,7 @@ type RunState = {
     ReadGuest: int64 -> byte[] -> int -> int -> bool
     WriteGuest: int64 -> byte[] -> int -> int -> bool
     FillRandom: byte[] -> int -> bool
+    FontQuery: (byte[] -> (byte[] * byte[] option)) option
 }
 
 // ---- Small pure-F# formatting & string helpers -----------------------------
@@ -831,6 +832,7 @@ let createRunStateWithGuestMemAndRng
         ReadGuest = readGuestFn
         WriteGuest = writeGuestFn
         FillRandom = fillRandomFn
+        FontQuery = None
     }
 
 let createRunStateWithGuestMem
@@ -980,6 +982,14 @@ let private handleEngineQuery (state: RunState) (reqHandle: int) : int64 =
             let reply =
                 match tag with
                 | 200 | 201 | 202 | 203 -> [| 0uy |] // mark, diagnostics, traceLayout, captureScrollbar
+                | 21 | 19 | 20 when state.FontQuery.IsSome ->
+                    let (replyBytes, extraChunk) = state.FontQuery.Value payload
+                    match extraChunk with
+                    | Some chunk when replyBytes.Length >= 5 ->
+                        let ch = bufferAlloc state.Buffers chunk
+                        writeI32Le replyBytes 1 ch
+                    | _ -> ()
+                    replyBytes
                 | 21 -> [| 21uy; 0uy; 0uy; 0uy; 0uy |] // fontCatalog: none
                 | 19 -> // fontMatch: count entries, each (handle=0, families=0)
                     let count =
@@ -1244,7 +1254,12 @@ let closeSession (sess: RvmSession) : unit =
 /// Parse an RVM1 image from a FrozenBuf, spawn its isolated ring-3 sandbox with
 /// W^X sealing on code segments, and return a reusable `RvmSession`.
 /// Note: borrows `media` without releasing it so callers retain ownership.
-let openSession (gate: Ring3Gate) (media: FrozenBuf) (logFn: string -> unit) : Result<RvmSession, string> =
+let openSessionWithFonts
+    (gate: Ring3Gate)
+    (media: FrozenBuf)
+    (fontQuery: (byte[] -> (byte[] * byte[] option)) option)
+    (logFn: string -> unit)
+    : Result<RvmSession, string> =
     if media = noFrozenBuf then
         Error "missing or invalid vm-image"
     else
@@ -1333,7 +1348,7 @@ let openSession (gate: Ring3Gate) (media: FrozenBuf) (logFn: string -> unit) : R
                                         dst.[off + k] <- byte (kRd8 scratch (k * 1<bytes>))
                                     off <- off + chunk
                             ok
-                        let state = createRunStateWithGuestMemAndRng img.InputBytes (fun () -> int64 (nowMs ())) logFn readGuestFn writeGuestFn fillRandomFn
+                        let state = { createRunStateWithGuestMemAndRng img.InputBytes (fun () -> int64 (nowMs ())) logFn readGuestFn writeGuestFn fillRandomFn with FontQuery = fontQuery }
                         Ok {
                             Gate = gate
                             Root = root
@@ -1344,6 +1359,9 @@ let openSession (gate: Ring3Gate) (media: FrozenBuf) (logFn: string -> unit) : R
                             Scratch = scratch
                             Closed = false
                         }
+
+let openSession (gate: Ring3Gate) (media: FrozenBuf) (logFn: string -> unit) : Result<RvmSession, string> =
+    openSessionWithFonts gate media None logFn
 
 /// Execute one request against a live `RvmSession` by updating handle 1 (aliased
 /// by `0x0FFFFF01`) and resuming until the guest yields via syscall `0xFFFF` or `60`.

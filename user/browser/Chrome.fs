@@ -175,8 +175,8 @@ let private searchSettings model =
         ]
     ]))
 
-let create width initialUrl =
-    Font.install (NotoSans.regular ()) (NotoSans.bold ())
+let createWithFonts width initialUrl (regular: Text.FontData) (bold: Text.FontData) =
+    Font.install regular bold
     let chrome = createChromeState ()
     let first = makeTab 0 initialUrl
     let tabs = ResizeArray<Tab>()
@@ -196,6 +196,9 @@ let create width initialUrl =
         { Model = model; Root = root; SettingsRoot = panel; Callbacks = callbacks
           Dispose = dispose; Pointer = Pointer(); X = 0; Y = 0; Pressed = false
           Frame = Framebuffer.create width (int (currentHeight chrome)) theme.Bg })
+
+let create width initialUrl =
+    createWithFonts width initialUrl (NotoSans.regular ()) (NotoSans.bold ())
 
 let private layout state =
     let root = if state.Model.Settings then state.SettingsRoot else state.Root

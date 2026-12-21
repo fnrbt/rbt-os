@@ -178,3 +178,35 @@ let retire (port: CapPort) : unit =
             match cleanups.[i] with
             | Some fn -> fn ()
             | None -> ()
+
+// Build an AppCaps handler bound to a Fonts.View capability.
+// Ops: 0 = default handle (i32 LE), 1 = match UTF-8 spec -> "h|fam|wt|it",
+//      2 = list UTF-8, 3 = read full TTF bytes for i32 LE handle.
+let fontsHandler (view: Fonts.View) : CapHandler =
+    let putI32 v =
+        [| byte (v &&& 0xFF); byte ((v >>> 8) &&& 0xFF); byte ((v >>> 16) &&& 0xFF); byte ((v >>> 24) &&& 0xFF) |]
+    let asciiOut (s: string) =
+        let out = Array.zeroCreate<byte> s.Length
+        for i = 0 to s.Length - 1 do out.[i] <- byte (int s.[i] &&& 0x7F)
+        out
+    fun op _gen payload ->
+        if Fonts.isRevoked view then Err Revoked
+        else
+            match op with
+            | 0 ->
+                let h = match Fonts.defaultFace view with Some info -> info.Handle | None -> 0
+                Ok (putI32 h)
+            | 1 ->
+                Ok (asciiOut (Fonts.formatMatchBytes view payload))
+            | 2 ->
+                Ok (asciiOut (Fonts.formatList view))
+            | 3 when payload.Length = 4 ->
+                let h =
+                    int payload.[0]
+                    ||| (int payload.[1] <<< 8)
+                    ||| (int payload.[2] <<< 16)
+                    ||| (int payload.[3] <<< 24)
+                match Fonts.readFace view h with
+                | Some bytes -> Ok bytes
+                | None -> Err (HandlerError -2)
+            | _ -> Err InvalidArg

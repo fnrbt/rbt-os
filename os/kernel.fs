@@ -1080,6 +1080,7 @@ if componentProbe then umComponentStart userBoot.Gate
 let private browserImage = if nativeWeb then BrowserApp.readGuest () else noFrozenBuf
 let private decoderImage = if liveWeb || mediaProbe then Media.readGuest () else noFrozenBuf
 let private browserCa = if liveWeb || vmLiveUrl then BrowserApp.readTrustAnchors () else noFrozenBuf
+let private fontPack = if vmLiveUrl then Fonts.readBootPack () else noFrozenBuf
 let private vmLiveImage = if vmLiveUrl then VmProbe.readImage () else noFrozenBuf
 if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
 if sandboxProbe then SandboxProbe.run userBoot.Gate
@@ -1095,7 +1096,7 @@ if vmProbe then VmProbe.run userBoot.Gate
 if capBench then CapBench.run userBoot.Gate
 if vmLiveUrl && not rootEnv then
     let struct (client, _) = webLane
-    BrowserApp.startVmLive userBoot.Gate wallClock client network.web browserCa vmLiveImage (BrowserApp.readVmUrl ()) |> ignore
+    BrowserApp.startVmLive userBoot.Gate wallClock client network.web browserCa fontPack vmLiveImage (BrowserApp.readVmUrl ()) |> ignore
 elif web && not rootEnv then
     let struct (client, _) = webLane
     BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage
@@ -1201,6 +1202,7 @@ elif rootEnv then
 if not (rootEnv && web) then bufFrozenRelease browserImage
 bufFrozenRelease decoderImage
 bufFrozenRelease browserCa
+bufFrozenRelease fontPack
 bufFrozenRelease vmLiveImage
 let recTriggerRing = recBoot recPlan recVfsRing
 startFirmwareTest storageBoot.Started firmware.Test
