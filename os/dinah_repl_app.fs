@@ -29,7 +29,7 @@ type Env =
       SshPort: int
       SshUser: string
       SshPass: string
-      LaunchRing: int     // 1=browser, 2=containers, 3=dinah-repl, 4=ssh, 5=mobile-home, 6=record
+      AppMgr: AppManager.Client
       MonoBuf: FrozenBuf
       InitialCommands: string[] }
 
@@ -824,14 +824,13 @@ let private addMultiLine (lines: ResizeArray<ReplLine>) (raw: string) (tone: int
     for i = startIdx to parts.Length - 1 do
         addLine lines parts.[i] tone
 
-let private launchCodeOf (name: string) : (int * string) option =
+let private launchCodeOf (name: string) : (string * string) option =
     match toLowerAscii (strTrim name) with
-    | "browser" | "web" -> Some (1, "browser")
-    | "containers" | "wisp" | "podman" -> Some (2, "containers")
-    | "dinah" | "dinah-repl" | "repl" -> Some (3, "dinah-repl")
-    | "ssh" | "term" | "terminal" -> Some (4, "ssh")
-    | "mobile" | "home" | "mobile-home" -> Some (5, "mobile-home")
-    | "record" | "rec" -> Some (6, "record")
+    | "browser" | "web" -> Some ("browser", "browser")
+    | "containers" | "wisp" | "podman" -> Some ("containers", "containers")
+    | "dinah" | "dinah-repl" | "repl" -> Some ("dinah-repl", "dinah-repl")
+    | "ssh" | "term" | "terminal" -> Some ("ssh-term", "ssh")
+    | "mobile" | "home" | "mobile-home" -> Some ("mobile-home", "mobile-home")
     | _ -> None
 
 let private setVar (vars: ResizeArray<string * string>) (name: string) (value: string) =
@@ -849,7 +848,7 @@ let private evalCommand
     (sshHost: string)
     (sshPort: int)
     (sshUser: string)
-    (launchRing: int)
+    (appMgr: AppManager.Client)
     (netOpt: NetEndpoint option)
     (lines: ResizeArray<ReplLine>)
     (vars: ResizeArray<string * string>)
@@ -868,7 +867,7 @@ let private evalCommand
             addLine lines "Bound capability shapes (0 ambient authority):" ToneInfo
             addLine lines ("  ctrs:  Containers/1  (" + cfg.Host + ":" + string cfg.Port + ")") ToneOutput
             addLine lines ("  sshfs: SshFs/1       (" + sshUser + "@" + sshHost + ":" + string sshPort + ")") ToneOutput
-            addLine lines "  apps:  Launcher/1    (LaunchRing IPC)" ToneOutput
+            addLine lines "  apps:  AppManager/1  (app manager capability)" ToneOutput
             addLine lines "Commands:" ToneInfo
             addLine lines "  help | vars | clear" ToneOutput
             addLine lines "  ctrs.ps() | ctrs.count()" ToneOutput
@@ -882,7 +881,7 @@ let private evalCommand
         elif lo = "vars" then
             addLine lines "ctrs   : shape<Containers/1>  [ps, count, inspect, logs, restart]" ToneOk
             addLine lines "sshfs  : shape<SshFs/1>       [ls, cat]" ToneOk
-            addLine lines "apps   : shape<Launcher/1>    [open]" ToneOk
+            addLine lines "apps   : shape<AppManager/1>  [list, launch, activate, reset, createProfile]" ToneOk
             if vars.Count > 0 then
                 for i = 0 to vars.Count - 1 do
                     let (k, v) = vars.[i]
@@ -1066,18 +1065,16 @@ let private evalCommand
                 | None ->
                     addLine lines ("unknown app: " + appRaw + " (try browser, containers, ssh, mobile)") ToneErr
                     "unknown app", false
-                | Some (code, label) ->
-                    if launchRing = 0 then
-                        addLine lines "ERR: LaunchRing not wired" ToneErr
-                        "no launcher", false
+                | Some (profileId, label) ->
+                    if not (AppManager.clientAvailable appMgr) then
+                        addLine lines "ERR: AppManager/1 not wired" ToneErr
+                        "no appmgr", false
+                    elif AppManager.activate appMgr profileId 1 then
+                        addLine lines ("Activated " + label + " (AppManager/1)") ToneOk
+                        "activated " + label, true
                     else
-                        let rc = ringTryWriteWake launchRing code
-                        if rc = 1 then
-                            addLine lines ("Launched " + label + " (IPC code " + string code + ")") ToneOk
-                            "launched " + label, true
-                        else
-                            addLine lines ("LaunchRing full/unavailable (" + string rc + ")") ToneWarn
-                            "launch queued?", false
+                        addLine lines ("AppManager/1 denied or unavailable: " + profileId) ToneWarn
+                        "unavailable", false
 
         else
             match evalArith cmd vars with
@@ -1092,7 +1089,7 @@ let private evalCommand
 // Worker loop & spawn wiring
 // ============================================================================
 
-let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint option, cfg: ContainersSvc.Config, sshHost: string, sshPort: int, sshUser: string, launchRing: int, monoBuf: FrozenBuf, initCmds: string[]) =
+let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint option, cfg: ContainersSvc.Config, sshHost: string, sshPort: int, sshUser: string, appMgr: AppManager.Client, monoBuf: FrozenBuf, initCmds: string[]) =
     bufCapStrict ()
     let (uiRegFonts, uiBoldFonts, textRegFonts, textBoldFonts, hasMono) = loadFonts monoBuf
     let safeW = max 240 winW
@@ -1142,7 +1139,7 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
                 if history.Count >= MaxHistory then history.RemoveAt 0
                 history.Add rawCmd
             histIdx <- history.Count
-            let (statusMsg, ok) = evalCommand cfg sshHost sshPort sshUser launchRing activeNet lines vars rawCmd negCount
+            let (statusMsg, ok) = evalCommand cfg sshHost sshPort sshUser appMgr activeNet lines vars rawCmd negCount
             st.StatusText <- statusMsg
             st.StatusOk <- ok
             st.NegCount <- negCount.Count
@@ -1231,6 +1228,7 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
                 presentUi surface st lines |> ignore
 
         RawSurface.retire surface
+        AppManager.closeClient appMgr
         if netReady then
             match netOpt with
             | Some ep -> netCloseEndpoint ep
@@ -1244,6 +1242,9 @@ let start (gpuPort: GpuPort) (winW: int) (winH: int) (env: Env) : ProcIdentity =
         spawnWithWiring "dinah-repl" 0 (heapSize 16777216L<bytes>) 524288L<bytes>
             (fun child ->
                 let boundGpu = gpuBindPort gpuPort child
+                let movedAppMgr =
+                    if AppManager.clientAvailable env.AppMgr then AppManager.moveClient env.AppMgr child
+                    else AppManager.emptyClient
                 if not (gpuPortAvailable boundGpu) then None
                 elif env.MonoBuf <> noFrozenBuf && not (bufFrozenShare env.MonoBuf child) then None
                 else
@@ -1251,9 +1252,10 @@ let start (gpuPort: GpuPort) (winW: int) (winH: int) (env: Env) : ProcIdentity =
                         match env.NetFactory with
                         | Some f -> Some (netWebDelegate f child)
                         | None -> None
-                    Some (boundGpu, winW, winH, boundNet, env.ContainersCfg, env.SshHost, env.SshPort, env.SshUser, env.LaunchRing, env.MonoBuf, env.InitialCommands))
+                    Some (boundGpu, winW, winH, boundNet, env.ContainersCfg, env.SshHost, env.SshPort, env.SshUser, movedAppMgr, env.MonoBuf, env.InitialCommands))
             run abort
     if int64 id = 0L then
         gpuClosePort gpuPort
+        AppManager.closeClient env.AppMgr
         putS "[DINAH-REPL] FAIL spawn\n"
     id

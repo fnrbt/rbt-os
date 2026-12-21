@@ -25,8 +25,6 @@ let private menuW = 204
 [<Literal>]
 let private menuItemH = 26
 [<Literal>]
-let private menuCount = 6
-[<Literal>]
 let private recBtnW = 84
 [<Literal>]
 let private rightInfoW = 152
@@ -47,9 +45,9 @@ type State =
       FontSize: float
       BoldFonts: Text.FontData list
       RecTrigger: int
-      LaunchRing: int
+      Items: (string * string)[]
       mutable MenuOpen: bool
-      mutable HoverId: int     // 0=none, 1=Apps, 2=Rec, 10..12=menu items, 100+sid=tab
+      mutable HoverId: int     // 0=none, 1=Apps, 2=Rec, 10..=menu items, 100+sid=tab
       mutable Recording: bool
       mutable RecFramesHint: int
       mutable Windows: WindowTab[]
@@ -75,7 +73,7 @@ let private formatClock (offsetMs: int64) (nowMsVal: int64) =
     let mm = (secDay % 3600) / 60
     struct (hh * 60 + mm, format2 hh + ":" + format2 mm)
 
-let create width height (clockOffsetMs: int64) (uiFonts: (Text.FontData * Text.FontData) option) recTrigger launchRing =
+let create width height (clockOffsetMs: int64) (uiFonts: (Text.FontData * Text.FontData) option) recTrigger (items: (string * string)[]) =
     let reg, bold, sz =
         match uiFonts with
         | Some (r, b) -> [ r; b ], [ b; r ], 12.0
@@ -92,7 +90,7 @@ let create width height (clockOffsetMs: int64) (uiFonts: (Text.FontData * Text.F
       FontSize = sz
       BoldFonts = bold
       RecTrigger = recTrigger
-      LaunchRing = launchRing
+      Items = items
       MenuOpen = false
       HoverId = 0
       Recording = false
@@ -109,7 +107,8 @@ let create width height (clockOffsetMs: int64) (uiFonts: (Text.FontData * Text.F
 let private recBtnX (s: State) = s.Width - rightInfoW - recBtnW - 8
 let private tabsX0 = appsBtnX + appsBtnW + 10
 let private tabsX1 (s: State) = recBtnX s - 10
-let private menuH = menuCount * menuItemH + 6
+let private menuItemCount (s: State) = s.Items.Length + (if s.RecTrigger <> 0 then 1 else 0)
+let private menuH (s: State) = menuItemCount s * menuItemH + 6
 
 let private tabWidth (s: State) =
     let n = s.Windows.Length
@@ -210,25 +209,22 @@ let private renderBar (s: State) : Framebuffer =
 
 let private renderMenu (s: State) : Framebuffer =
     let w = menuW
-    let h = menuH
+    let h = menuH s
     let colBg = Color.rgb 236uy 236uy 230uy
     let colBorder = Color.rgb 20uy 20uy 20uy
     let colHover = Color.rgb 48uy 82uy 128uy
     let colText = Color.rgb 16uy 16uy 16uy
     let colHoverText = Color.rgb 255uy 255uy 255uy
     let colSub = Color.rgb 96uy 96uy 90uy
-    let items =
-        [| ("Browser", "Web", 10)
-           ("Containers", "Dinah", 11)
-           ("Dinah REPL", "CapRpc", 12)
-           ("SSH Terminal", "Linux", 13)
-           ("Mobile Home", "Nested", 14)
-           ((if s.Recording then "Stop Recording" else "Record Screen"), (if s.RecTrigger <> 0 then "MP4" else "off"), 15) |]
+    let count = menuItemCount s
     let mutable cmds =
         [ Clear colBorder
           FillRect(rect 1.0 1.0 (float (w - 2)) (float (h - 2)), colBg) ]
-    for i = 0 to items.Length - 1 do
-        let (label, tag, hid) = items.[i]
+    for i = 0 to count - 1 do
+        let (label, tag) =
+            if i < s.Items.Length then s.Items.[i]
+            else ((if s.Recording then "Stop Recording" else "Record Screen"), "MP4")
+        let hid = 10 + i
         let iy = 3 + i * menuItemH
         let hovered = s.HoverId = hid
         if hovered then
@@ -286,14 +282,14 @@ let setRecording (s: State) recording =
 let inBar (_s: State) y = y >= 0 && y < height
 
 let inMenu (s: State) x y =
-    s.MenuOpen && x >= menuX && x < menuX + menuW && y >= menuY && y < menuY + menuH
+    s.MenuOpen && x >= menuX && x < menuX + menuW && y >= menuY && y < menuY + menuH s
 
 let captures (s: State) x y = inBar s y || inMenu s x y
 
 let private hitTest (s: State) x y =
     if inMenu s x y then
         let idx = (y - menuY - 3) / menuItemH
-        if idx >= 0 && idx < menuCount then 10 + idx else 0
+        if idx >= 0 && idx < menuItemCount s then 10 + idx else 0
     elif inBar s y then
         if x >= appsBtnX && x < appsBtnX + appsBtnW && y >= 3 && y < height - 4 then 1
         else
@@ -339,27 +335,11 @@ let button (s: State) x y down : Action =
             s.MenuOpen <- false
             s.Dirty <- true
             ToggleRecord
-        | 10 ->
+        | h when h >= 10 && h < 10 + s.Items.Length ->
             s.MenuOpen <- false
             s.Dirty <- true
-            LaunchApp 1
-        | 11 ->
-            s.MenuOpen <- false
-            s.Dirty <- true
-            LaunchApp 2
-        | 12 ->
-            s.MenuOpen <- false
-            s.Dirty <- true
-            LaunchApp 3
-        | 13 ->
-            s.MenuOpen <- false
-            s.Dirty <- true
-            LaunchApp 4
-        | 14 ->
-            s.MenuOpen <- false
-            s.Dirty <- true
-            LaunchApp 5
-        | 15 ->
+            LaunchApp (h - 10)
+        | h when s.RecTrigger <> 0 && h = 10 + s.Items.Length ->
             s.MenuOpen <- false
             s.Dirty <- true
             ToggleRecord

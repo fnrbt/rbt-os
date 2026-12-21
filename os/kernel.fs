@@ -918,9 +918,7 @@ let private displayAudio =
 pageInitPatWc ()
 let private recPlan = recPrepare ()
 let private panelEnabled = appDesktop && not rootEnv && not home && not directEditor && not engineScreen && not winProbe
-let private appLaunchRing = if panelEnabled then ringCreate 16 else 0
-let private browserNavRing = if panelEnabled then ringCreate 8 else 0
-let private spareSsh = panelEnabled && not sshTerm
+let private rootDisplayLane = gpuWirePort true false false "Desktop Home" 0 0 panelEnabled
 let private widgetLane =
     gpuWirePort true false false "Dinah" (if mixedDesktop then 1384 else 0) (if mixedDesktop then 610 else 0) widget
 let private nativeLane = gpuWirePort true false false "F# sandbox" 360 0 rootPair
@@ -930,19 +928,9 @@ let private initialLane =
         (if mixedDesktop then 8 else 0) (if mixedDesktop then 292 else 0) (home || directEditor)
 let private webLane =
     gpuWirePort true false false "Browser"
-        (if mixedDesktop then 1384 elif widget then 360 else 0) (if mixedDesktop then 776 else 0) web
-let private containersLane =
-    gpuWirePort true false false "Containers" 480 60 panelEnabled
-let private dinahReplLane =
-    gpuWirePort true false false "Dinah REPL" 240 180 panelEnabled
+        (if mixedDesktop then 1384 elif widget then 360 else 0) (if mixedDesktop then 776 else 0) (web && not panelEnabled)
 let private sshLane =
-    gpuWirePort true false false "SSH Terminal" (if web then 420 else 0) 40 (sshTerm || spareSsh)
-let private mobileHomeLane =
-    gpuWirePort true false false "Mobile Home" 860 32 panelEnabled
-let private mBrowserLane = gpuWirePort true false false "Browser" 0 0 panelEnabled
-let private mContainersLane = gpuWirePort true false false "Containers" 0 0 panelEnabled
-let private mDinahReplLane = gpuWirePort true false false "Dinah REPL" 0 0 panelEnabled
-let private mSshLane = gpuWirePort true false false "SSH Terminal" 0 0 panelEnabled
+    gpuWirePort true false false "SSH Terminal" (if web then 420 else 0) 40 sshTerm
 let private fontPack = Fonts.readBootPack ()
 let private readThemeName () : string =
     let key = fwcfgFind "opt/fsc/theme"
@@ -997,9 +985,9 @@ let graphics =
     let struct (_, widgetServer) = widgetLane
     let struct (_, webServer) = webLane
     let ports =
-        if widget && web then [| widgetServer; webServer |]
+        if widget && web && not panelEnabled then [| widgetServer; webServer |]
         elif widget then [| widgetServer |]
-        elif web then [| webServer |]
+        elif web && not panelEnabled then [| webServer |]
         else [||]
     let struct (_, nativeServer) = nativeLane
     let struct (_, appServers) = rootApps
@@ -1007,16 +995,11 @@ let graphics =
     let struct (_, initial) = initialLane
     let ports = if home || directEditor then Array.append ports [| initial |] else ports
     let struct (_, sshServer) = sshLane
-    let ports = if sshTerm || spareSsh then Array.append ports [| sshServer |] else ports
-    let struct (_, containersServer) = containersLane
-    let struct (_, dinahReplServer) = dinahReplLane
-    let struct (_, mobileHomeServer) = mobileHomeLane
-    let ports =
-        if panelEnabled then Array.append ports [| containersServer; dinahReplServer; mobileHomeServer |]
-        else ports
+    let ports = if sshTerm then Array.append ports [| sshServer |] else ports
+    let struct (_, rootDisplayServer) = rootDisplayLane
+    let ports = if panelEnabled then Array.append ports [| rootDisplayServer |] else ports
     let directApps = if rootEnv then 0L else appFile
-    let recTrigger = match recPlan with Some p -> p.Trigger | None -> 0
-    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiThemeName wallClock recTrigger appLaunchRing
+    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiThemeName
 
 // Start the namespace with separate clients for each role. A failed or absent
 // namespace leaves the console its explicit FADT power fallback.
@@ -1176,7 +1159,7 @@ if sshfsProbe then
     | Error e -> putS "[SSHFS] FAIL: "; putS e; nl ()
 if vmLiveUrl && not rootEnv && not panelEnabled then
     let struct (client, _) = webLane
-    BrowserApp.startVmLiveSized userBoot.Gate wallClock client network.web browserCa fontPack vmLiveImage (BrowserApp.readVmUrl ()) 800 590 browserNavRing |> ignore
+    BrowserApp.startVmLiveSized userBoot.Gate wallClock client network.web browserCa fontPack vmLiveImage (BrowserApp.readVmUrl ()) 800 590 0 |> ignore
 elif web && not rootEnv && not panelEnabled then
     let struct (client, _) = webLane
     BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage
@@ -1194,13 +1177,8 @@ if sshTerm then
         SshTermApp.start client netOpt monoBuf cfg |> ignore
         if monoBuf <> noFrozenBuf then bufFrozenRelease monoBuf
     | None -> ()
-if panelEnabled && appLaunchRing <> 0 then
-    let monoBuf =
-        if fontPack = noFrozenBuf then noFrozenBuf
-        else
-            match Fonts.openCatalog fontPack with
-            | Some cat -> SshTermApp.selectMonoFont (Fonts.grant cat (Fonts.filterByGenerics [Fonts.Monospace]))
-            | None -> noFrozenBuf
+if panelEnabled then
+    let struct (displayClient, _) = rootDisplayLane
     let defaultSshCfg =
         match SshTermApp.readBootConfig () with
         | Some cfg -> cfg
@@ -1214,123 +1192,22 @@ if panelEnabled && appLaunchRing <> 0 then
                 HostKeyPin = SshTerm.Config.PinnedSha256 "SHA256:28jRfUxugm29n2vPTlHoTPglExhcOPop//JhcA0nxc8"
                 Auth = SshTerm.Config.PasswordAuth "rbtos" }
     let initialUrl = if vmLiveUrl then BrowserApp.readVmUrl () else "http://10.0.100.20:8080/"
-    let struct (dWeb, _) = webLane
-    let struct (dCtr, _) = containersLane
-    let struct (dRepl, _) = dinahReplLane
-    let struct (dSsh, _) = sshLane
-    let struct (dMob, _) = mobileHomeLane
-    let struct (mWebC, mWebS) = mBrowserLane
-    let struct (mCtrC, mCtrS) = mContainersLane
-    let struct (mReplC, mReplS) = mDinahReplLane
-    let struct (mSshC, mSshS) = mSshLane
-    let mobileServers = [| mWebS; mCtrS; mReplS; mSshS |]
-    let launcherAbort child =
-        endpointAbort child
-        if browserCa <> noFrozenBuf then bufFrozenReclaim browserCa child
-        if fontPack <> noFrozenBuf then bufFrozenReclaim fontPack child
-        if monoBuf <> noFrozenBuf then bufFrozenReclaim monoBuf child
-        if vmLiveImage <> noFrozenBuf then bufFrozenReclaim vmLiveImage child
-    let launcherRun (dPorts: GpuPort[], mClients: GpuPort[], mServers: GpuServerPort[], ring, env: AppCatalog.HomeEnv, catalog: AppCatalog.Installation[], bootBrowser: bool) =
-        // Convert pending shares from bootstrap into held grants so home-launcher
-        // can re-share them onward to launched stateless app instances.
-        if env.BrowserCa <> noFrozenBuf then bufFrozenTake env.BrowserCa |> ignore
-        if env.FontPack <> noFrozenBuf then bufFrozenTake env.FontPack |> ignore
-        if env.MonoFontBuf <> noFrozenBuf then bufFrozenTake env.MonoFontBuf |> ignore
-        if env.VmImage <> noFrozenBuf then bufFrozenTake env.VmImage |> ignore
-        let mutable running = true
-        let launched = Array.create 8 false
-        let mLaunched = Array.create 4 false
-        // Home itself launches the initial Browser installation into its handed-in window.
-        if bootBrowser && gpuPortAvailable dPorts.[0] then
-            launched.[1] <- true
-            match AppCatalog.findInstallation catalog AppCatalog.cmdBrowser with
-            | Some inst -> AppCatalog.launch env inst dPorts.[0] inst.DefaultW inst.DefaultH [||] |> ignore
-            | None -> ()
-        while running do
-            let cmd = syncUntil (Recv ring) deadlineNever
-            if cmd = RING_CLOSED then running <- false
-            elif cmd = AppCatalog.cmdBrowser && env.BrowserNavRing <> 0 then
-                ringTryWriteWake env.BrowserNavRing 1 |> ignore
-            elif cmd = AppCatalog.cmdContainers && not launched.[2] then
-                launched.[2] <- true
-                match AppCatalog.findInstallation catalog AppCatalog.cmdContainers with
-                | Some inst -> AppCatalog.launch env inst dPorts.[1] inst.DefaultW inst.DefaultH [||] |> ignore
-                | None -> ()
-            elif cmd = AppCatalog.cmdDinahRepl && not launched.[3] then
-                launched.[3] <- true
-                match AppCatalog.findInstallation catalog AppCatalog.cmdDinahRepl with
-                | Some inst -> AppCatalog.launch env inst dPorts.[2] inst.DefaultW inst.DefaultH [||] |> ignore
-                | None -> ()
-            elif cmd = AppCatalog.cmdSshTerm && not launched.[4] && gpuPortAvailable dPorts.[3] then
-                launched.[4] <- true
-                match AppCatalog.findInstallation catalog AppCatalog.cmdSshTerm with
-                | Some inst -> AppCatalog.launch env inst dPorts.[3] inst.DefaultW inst.DefaultH [||] |> ignore
-                | None -> ()
-            elif cmd = AppCatalog.cmdMobileHome && not launched.[5] then
-                launched.[5] <- true
-                match AppCatalog.findInstallation catalog AppCatalog.cmdMobileHome with
-                | Some inst -> AppCatalog.launch env inst dPorts.[4] inst.DefaultW inst.DefaultH mServers |> ignore
-                | None -> ()
-            elif cmd >= 100 && cmd < 104 then
-                let s = cmd - 100
-                if not mLaunched.[s] then
-                    mLaunched.[s] <- true
-                    let appCmd =
-                        match s with
-                        | 0 -> AppCatalog.cmdBrowser
-                        | 1 -> AppCatalog.cmdContainers
-                        | 2 -> AppCatalog.cmdDinahRepl
-                        | _ -> AppCatalog.cmdSshTerm
-                    match AppCatalog.findInstallation catalog appCmd with
-                    | Some inst ->
-                        let mEnv = { env with BrowserNavRing = 0 }
-                        AppCatalog.launch mEnv inst mClients.[s] MobileHome.appW MobileHome.appH [||] |> ignore
-                    | None -> ()
-    let lid =
-        spawnWithWiring "home-launcher" 0 (heapSize 8388608L<bytes>) 262144L<bytes>
-            (fun child ->
-                let bWeb = if vmLiveUrl then gpuMovePort dWeb child else gpuNoPort
-                let bCtr = gpuMovePort dCtr child
-                let bRepl = gpuMovePort dRepl child
-                let bSsh = if spareSsh then gpuMovePort dSsh child else gpuNoPort
-                let bMob = gpuMovePort dMob child
-                let bMWeb = gpuMovePort mWebC child
-                let bMCtr = gpuMovePort mCtrC child
-                let bMRepl = gpuMovePort mReplC child
-                let bMSsh = gpuMovePort mSshC child
-                let movedServers = Array.map (fun s -> gpuDelegateServerPort s child) mobileServers
-                let sharesOk =
-                    (browserCa = noFrozenBuf || bufFrozenShare browserCa child) &&
-                    (fontPack = noFrozenBuf || bufFrozenShare fontPack child) &&
-                    (monoBuf = noFrozenBuf || bufFrozenShare monoBuf child) &&
-                    (vmLiveImage = noFrozenBuf || bufFrozenShare vmLiveImage child)
-                // network.web has ringUsedMem = 0 here because Home owns the initial Browser launch!
-                let movedWeb = netMoveWebFactory network.web child false
-                let mutable serversOk = true
-                for i = 0 to mobileServers.Length - 1 do
-                    if not (gpuServerPortMoved mobileServers.[i] movedServers.[i]) then serversOk <- false
-                if not (gpuPortAvailable bCtr && gpuPortAvailable bRepl && gpuPortAvailable bMob && netWebFactoryValid movedWeb && sharesOk && serversOk) then None
-                else
-                    let env: AppCatalog.HomeEnv =
-                        { Gate = userBoot.Gate
-                          WallClock = wallClock
-                          NetFactory = Some movedWeb
-                          BrowserCa = browserCa
-                          FontPack = fontPack
-                          MonoFontBuf = monoBuf
-                          VmImage = vmLiveImage
-                          ContainersCfg = ContainersSvc.defaultConfig
-                          SshCfg = defaultSshCfg
-                          LaunchRing = appLaunchRing
-                          BrowserNavRing = browserNavRing }
-                    let catalog = AppCatalog.defaultInstallations initialUrl
-                    Some ([| bWeb; bCtr; bRepl; bSsh; bMob |], [| bMWeb; bMCtr; bMRepl; bMSsh |], movedServers, appLaunchRing, env, catalog, vmLiveUrl))
-            launcherRun launcherAbort
-    if int64 lid = 0L then
-        putS "[HOME-LAUNCHER] FAIL spawn\n"
-    else
-        putS "[HOME-LAUNCHER] ready\n"
-    if monoBuf <> noFrozenBuf then bufFrozenRelease monoBuf
+    let recTrigger = match recPlan with Some p -> p.Trigger | None -> 0
+    let bootEnv: DesktopHome.BootEnv =
+        { Display = displayClient
+          Width = 1280
+          Height = 800
+          ThemeName = uiThemeName
+          Gate = userBoot.Gate
+          WallClock = wallClock
+          NetFactory = network.web
+          BrowserCa = browserCa
+          FontPack = fontPack
+          VmImage = vmLiveImage
+          RecTrigger = recTrigger
+          InitialUrl = initialUrl
+          SshCfg = defaultSshCfg }
+    DesktopHome.start bootEnv |> ignore
 if dinahProbe && not rootEnv then
     let struct (client, _) = widgetLane
     ForeignApp.boot userBoot.Gate true client

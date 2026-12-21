@@ -709,7 +709,7 @@ let private loadUiFonts (regBuf: FrozenBuf) (boldBuf: FrozenBuf) : (Rbt.Renderer
     if regBuf <> noFrozenBuf then bufFrozenRelease regBuf
     result
 
-let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render, proof, renderEnv, uiRegFont, uiBoldFont, themeName, wallClock, recTrigger, launchRing) =
+let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render, proof, renderEnv, uiRegFont, uiBoldFont, themeName) =
     let audio = displayAudioState audioPort
     let uiFonts = loadUiFonts uiRegFont uiBoldFont
     putS "[GPU-P] detect + bind in the GPU proc\n"
@@ -734,7 +734,7 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
             gpuYieldOff <- 0
             gpuSliceT0 <- int64 (cycles ())
             if proof <> RenderProbeOff then gfxRenderProofStart outer render proof renderEnv
-            gpuProc capture ports inputs consoleOutput renderer audio applications uiFonts themeName wallClock recTrigger launchRing
+            gpuProc capture ports inputs consoleOutput renderer audio applications uiFonts themeName
     else
         gpuYieldOff <- 0
         putS "[GPU-P] no display\n"
@@ -772,7 +772,7 @@ let private gpuDisplayRoot () =
 
 type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort }
 
-let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile (extra: GpuServerPort[]) (uiRegFont: FrozenBuf) (uiBoldFont: FrozenBuf) (themeName: string) (wallClock: int64) (recTrigger: int) (launchRing: int) =
+let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile (extra: GpuServerPort[]) (uiRegFont: FrozenBuf) (uiBoldFont: FrozenBuf) (themeName: string) =
     let root = gpuDisplayRoot ()
     let proof = gfxRenderProbeMode ()
     let presentation = if proof = RenderProbeOff then presentation else GpuApplicationDesktop
@@ -828,7 +828,7 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
             if not boldOk then None
             else
                 let env = Option.map (fun worker -> CapRpc.wireClient worker owner true) renderEnv
-                Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, render, proof, env, uiRegFont, uiBoldFont, themeName, wallClock, recTrigger, launchRing)
+                Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, render, proof, env, uiRegFont, uiBoldFont, themeName)
         | _ -> None
     let pid = spawnWithEndpointWiring "gpu" 0 (heapSize 33554432L<bytes>) 524288L<bytes> wire gpuMain
     putS "[GPU] pid="

@@ -70,5 +70,21 @@ let s = "fwsvcRing () // msgPayloadK"
                 self.assertEqual(lint.main(args + ['absent.fs']), 2)
 
 
+    def test_kernel_has_no_demo_apps(self):
+        kernel = (HERE.parent / 'os' / 'kernel.fs').read_text(encoding='utf-8')
+        forbidden = [
+            'DinahWispApp',
+            'DinahReplApp',
+            'MobileHome',
+            'ContainersSvc',
+            'AppCatalog',
+            'OsPanel',
+            'home-launcher',
+            'mBrowserLane',
+        ]
+        for token in forbidden:
+            self.assertNotIn(token, kernel, f'os/kernel.fs must not reference {token}')
+
+
 if __name__ == '__main__':
     unittest.main()

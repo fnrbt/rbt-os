@@ -24,7 +24,7 @@ open Rbt.Renderer.Types
 type Env =
     { NetFactory: WebFactory option
       ContainersCfg: ContainersSvc.Config
-      LaunchRing: int     // 1 = open/focus Browser at http://10.0.100.20:8080/, 4 = open/focus SSH Terminal
+      AppMgr: AppManager.Client
       FontsBuf: FrozenBuf }
 
 [<Literal>]
@@ -610,7 +610,7 @@ let private restartContainer (netOpt: NetEndpoint option) (cfg: ContainersSvc.Co
 // Worker loop & spawn wiring
 // ============================================================================
 
-let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint option, cfg: ContainersSvc.Config, launchRing: int, fontsBuf: FrozenBuf) =
+let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint option, cfg: ContainersSvc.Config, appMgr: AppManager.Client, fontsBuf: FrozenBuf) =
     bufCapStrict ()
     let safeW = max 240 winW
     let safeH = max 200 winH
@@ -683,13 +683,13 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
                         st.PressedId <- HitNone
                         st.Dirty <- true
                     elif b.Id >= HitOpenWebBase && b.Id < HitLogsBase then
-                        if launchRing = 0 then
-                            st.StatusText <- "LaunchRing not wired"
+                        if not (AppManager.clientAvailable appMgr) then
+                            st.StatusText <- "AppManager/1 not wired"
                             st.StatusOk <- false
                         else
-                            let rc = ringTryWriteWake launchRing 1
-                            st.StatusText <- if rc = 1 then "Opened Browser" else "LaunchRing busy"
-                            st.StatusOk <- rc = 1
+                            let ok = AppManager.activate appMgr "browser" 1
+                            st.StatusText <- if ok then "Opened Browser" else "Browser unavailable"
+                            st.StatusOk <- ok
                         st.Dirty <- true
                     elif b.Id >= HitLogsBase && b.Id < HitRestartBase then
                         fetchLogs activeNet cfg b.Name st
@@ -719,6 +719,7 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, netOpt: NetEndpoint opt
                 presentUi surface st |> ignore
 
         RawSurface.retire surface
+        AppManager.closeClient appMgr
         if netReady then
             match netOpt with
             | Some ep -> netCloseEndpoint ep
@@ -732,6 +733,9 @@ let start (gpuPort: GpuPort) (winW: int) (winH: int) (env: Env) : ProcIdentity =
         spawnWithWiring "dinah-wisp" 0 (heapSize 16777216L<bytes>) 524288L<bytes>
             (fun child ->
                 let boundGpu = gpuBindPort gpuPort child
+                let movedAppMgr =
+                    if AppManager.clientAvailable env.AppMgr then AppManager.moveClient env.AppMgr child
+                    else AppManager.emptyClient
                 if not (gpuPortAvailable boundGpu) then None
                 elif env.FontsBuf <> noFrozenBuf && not (bufFrozenShare env.FontsBuf child) then None
                 else
@@ -739,9 +743,10 @@ let start (gpuPort: GpuPort) (winW: int) (winH: int) (env: Env) : ProcIdentity =
                         match env.NetFactory with
                         | Some f -> Some (netWebDelegate f child)
                         | None -> None
-                    Some (boundGpu, winW, winH, boundNet, env.ContainersCfg, env.LaunchRing, env.FontsBuf))
+                    Some (boundGpu, winW, winH, boundNet, env.ContainersCfg, movedAppMgr, env.FontsBuf))
             run abort
     if int64 id = 0L then
         gpuClosePort gpuPort
+        AppManager.closeClient env.AppMgr
         putS "[DINAH-WISP] FAIL spawn\n"
     id

@@ -340,10 +340,11 @@ user/ssh_term/Transport.fs
 user/ssh_term/TermCore.fs
 user/ssh_term/Config.fs
 os/ssh_term_app.fs
+os/app_manager.fs
 os/dinah_repl_app.fs
 os/dinah_wisp_app.fs
 os/mobile_home.fs
-os/app_catalog.fs
+os/desktop_home.fs
 os/root_env.fs
 os/app_caps.fs
 os/hv_vmm.fs

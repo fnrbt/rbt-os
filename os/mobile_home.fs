@@ -53,7 +53,7 @@ type private ChildState =
 type Env =
     { ClockOffsetMs: int64
       FontPack: FrozenBuf
-      LaunchRing: int } // sends 100+slot (100=Browser, 101=Containers, 102=DinahRepl, 103=SshTerm)
+      AppMgr: AppManager.Client }
 
 let private format2 (n: int) =
     let v = if n < 0 then 0 elif n > 99 then 99 else n
@@ -182,11 +182,11 @@ let private renderNavBar (inApp: bool) =
     [ FillRect(rect 0.0 (float (winH - navH)) (float winW) (float navH), barBg)
       FillRoundedRect(rect (float ((winW - 122) / 2)) (float (winH - 17)) 122.0 5.0, 2.5<px>, pillCol) ]
 
-let private renderChrome (raster: Backend) (regFonts: Text.FontData list) (boldFonts: Text.FontData list) (clockTxt: string) (hoverSlot: int) (activeSlot: int) =
+let private renderChrome (raster: Backend) (regFonts: Text.FontData list) (boldFonts: Text.FontData list) (clockTxt: string) (items: AppManager.ProfileInfo[]) (hoverSlot: int) (activeSlot: int) =
     let white = Color.rgb 246uy 248uy 255uy
     let muted = Color.rgb 156uy 170uy 204uy
     let green = Color.rgb 52uy 211uy 153uy
-    let names = [| "Browser"; "Containers"; "Dinah REPL"; "SSH Term" |]
+    let names = Array.init slotCount (fun i -> if i < items.Length then items.[i].Label else "")
     let activeTitle = if activeSlot >= 0 && activeSlot < slotCount then names.[activeSlot] else "rbt-os"
     let inApp = activeSlot >= 0
 
@@ -203,7 +203,7 @@ let private renderChrome (raster: Backend) (regFonts: Text.FontData list) (boldF
 
         // Hero greeting
         cmds <- cmds @ emitText boldFonts 22.0 28.0 78.0 white "rbt-os Mobile"
-        cmds <- cmds @ emitText regFonts 12.0 28.0 98.0 muted "Recursive shell · same stateless apps"
+        cmds <- cmds @ emitText regFonts 12.0 28.0 98.0 muted "Recursive shell · AppManager/1 capability"
 
         // Modern translucent status card
         cmds <- cmds @ roundedBox 24 114 342 74 16.0 (Color.rgba 26uy 36uy 60uy 215uy) (Color.rgba 120uy 150uy 210uy 60uy)
@@ -214,13 +214,14 @@ let private renderChrome (raster: Backend) (regFonts: Text.FontData list) (boldF
         cmds <- cmds @ emitText boldFonts 10.0 307.0 141.5 green "LIVE"
 
         // 2x2 modern vibrant glass app tiles
-        let caps = [| "Net · TLS"; "Containers/1"; "CapRpc"; "SSH · PTY" |]
+        let caps = Array.init slotCount (fun i -> if i < items.Length then items.[i].Badge else "")
         let tileColors =
             [| Color.rgb 37uy 99uy 235uy    // Browser blue
                Color.rgb 5uy 150uy 105uy    // Containers emerald
                Color.rgb 124uy 58uy 237uy   // Dinah violet
                Color.rgb 2uy 132uy 199uy |] // SSH sky
-        for i = 0 to slotCount - 1 do
+        let tileCount = min slotCount items.Length
+        for i = 0 to tileCount - 1 do
             let tx = tileX i
             let ty = tileY i
             let cardFill =
@@ -242,7 +243,7 @@ let private renderChrome (raster: Backend) (regFonts: Text.FontData list) (boldF
 
         // Frosted floating dock
         cmds <- cmds @ roundedBox 24 614 342 66 22.0 (Color.rgba 24uy 32uy 54uy 205uy) (Color.rgba 148uy 175uy 235uy 58uy)
-        for i = 0 to slotCount - 1 do
+        for i = 0 to tileCount - 1 do
             let dx = 48 + i * 78
             cmds <- cmds @ [ FillRoundedRect(rect (float dx) 625.0 44.0 44.0, 13.0<px>, tileColors.[i]) ]
             cmds <- cmds @ renderGlyph i (float (dx + 22)) 647.0
@@ -368,21 +369,35 @@ let private presentPhone (surface: RawSurface.Client) (chromeFb: Framebuffer) (c
             | _ -> ()
             true)
 
-let private run (outerPort, childServers: GpuServerPort[], env: Env) =
+let private launchSlot (appMgr: AppManager.Client) (items: AppManager.ProfileInfo[]) (children: ChildState[]) (slot: int) (tag: string) =
+    if slot >= 0 && slot < items.Length && not children.[slot].Launched && AppManager.clientAvailable appMgr then
+        let info = items.[slot]
+        let struct (childClient, childServer) = gpuWirePort true false false info.Label 0 0 true
+        if gpuPortAvailable childClient then
+            if AppManager.launch appMgr info.Id childClient appW appH then
+                children.[slot].Port <- childServer
+                children.[slot].Launched <- true
+                putS "[MOBILE-HOME] "; putS tag; putS " slot="; putd slot; nl ()
+            else
+                gpuCloseServerPorts [| childServer |]
+                putS "[MOBILE-HOME] FAIL launch slot="; putd slot; nl ()
+
+let private run (outerPort, env: Env) =
     bufCapStrict ()
     let hasFonts = env.FontPack <> noFrozenBuf && bufFrozenTake env.FontPack
     let regFonts, boldFonts = loadFonts (if hasFonts then env.FontPack else noFrozenBuf)
     if hasFonts then bufFrozenRelease env.FontPack
+    let items = AppManager.list env.AppMgr
     match RawSurface.openClient outerPort winW winH with
     | None ->
         putS "[MOBILE-HOME] FAIL outer window\n"
-        for s in childServers do gpuCloseServerPorts [| s |]
+        AppManager.closeClient env.AppMgr
     | Some surface ->
         let scratch = pageAllocK ()
         let raster = Raster.create ()
         let children =
-            Array.init slotCount (fun i ->
-                { Port = if i < childServers.Length then childServers.[i] else gpuEmptyServerPort
+            Array.init slotCount (fun _ ->
+                { Port = gpuEmptyServerPort
                   Sender = 0; Sid = -1; Buf = 0; Stride = 0; W = appW; H = appH
                   Launched = false; Retired = false; EventsReady = false; EvRx = 0L<sendendpoint> })
         let mutable activeSlot = -1
@@ -390,7 +405,7 @@ let private run (outerPort, childServers: GpuServerPort[], env: Env) =
         let mutable lastPy = 0
         let mutable lastPx = 0
         let mutable lastClock = clockStr env.ClockOffsetMs
-        let mutable chromeFb = renderChrome raster regFonts boldFonts lastClock hoverSlot activeSlot
+        let mutable chromeFb = renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
         let mutable dirty = true
         let mutable running = true
         putS "[MOBILE-HOME] ready 390x740 (modern recursive shell)\n"
@@ -426,7 +441,7 @@ let private run (outerPort, childServers: GpuServerPort[], env: Env) =
                         let h = tileHit px py
                         if h <> hoverSlot then
                             hoverSlot <- h
-                            chromeFb <- renderChrome raster regFonts boldFonts lastClock hoverSlot activeSlot
+                            chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
                             dirty <- true
                     elif py >= statusH && py < winH - navH then
                         let c = children.[activeSlot]
@@ -443,7 +458,7 @@ let private run (outerPort, childServers: GpuServerPort[], env: Env) =
                             // Modern bottom Home gesture pill returns to icon grid
                             activeSlot <- -1
                             hoverSlot <- -1
-                            chromeFb <- renderChrome raster regFonts boldFonts lastClock hoverSlot activeSlot
+                            chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
                             dirty <- true
                         elif activeSlot >= 0 && lastPy >= statusH then
                             let c = children.[activeSlot]
@@ -453,27 +468,21 @@ let private run (outerPort, childServers: GpuServerPort[], env: Env) =
                                 e.Value <- down
                                 e.Tsc <- int64 (cycles ())
                                 e.Pad <- 0)
-                        elif activeSlot < 0 && hoverSlot >= 0 then
+                        elif activeSlot < 0 && hoverSlot >= 0 && hoverSlot < items.Length then
                             let slot = hoverSlot
                             activeSlot <- slot
-                            if not children.[slot].Launched && env.LaunchRing <> 0 then
-                                children.[slot].Launched <- true
-                                ringTryWriteWake env.LaunchRing (100 + slot) |> ignore
-                                putS "[MOBILE-HOME] launch slot="; putd slot; nl ()
-                            chromeFb <- renderChrome raster regFonts boldFonts lastClock hoverSlot activeSlot
+                            launchSlot env.AppMgr items children slot "launch"
+                            chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
                             dirty <- true
                         elif activeSlot < 0 && lastPy >= 614 && lastPy < 680 then
                             let mutable dSlot = -1
-                            for i = 0 to slotCount - 1 do
+                            for i = 0 to min slotCount items.Length - 1 do
                                 let dx = 48 + i * 78
                                 if lastPx >= dx && lastPx < dx + 44 then dSlot <- i
                             if dSlot >= 0 then
                                 activeSlot <- dSlot
-                                if not children.[dSlot].Launched && env.LaunchRing <> 0 then
-                                    children.[dSlot].Launched <- true
-                                    ringTryWriteWake env.LaunchRing (100 + dSlot) |> ignore
-                                    putS "[MOBILE-HOME] dock launch slot="; putd dSlot; nl ()
-                                chromeFb <- renderChrome raster regFonts boldFonts lastClock hoverSlot activeSlot
+                                launchSlot env.AppMgr items children dSlot "dock launch"
+                                chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
                                 dirty <- true
                     elif activeSlot >= 0 then
                         let c = children.[activeSlot]
@@ -489,7 +498,7 @@ let private run (outerPort, childServers: GpuServerPort[], env: Env) =
                     // Escape / Super returns to Mobile Home grid
                     if v = 1 && code = 1 then
                         activeSlot <- -1
-                        chromeFb <- renderChrome raster regFonts boldFonts lastClock hoverSlot activeSlot
+                        chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
                         dirty <- true
                     else
                         let c = children.[activeSlot]
@@ -513,7 +522,7 @@ let private run (outerPort, childServers: GpuServerPort[], env: Env) =
             let nowClock = clockStr env.ClockOffsetMs
             if nowClock <> lastClock then
                 lastClock <- nowClock
-                chromeFb <- renderChrome raster regFonts boldFonts lastClock hoverSlot activeSlot
+                chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
                 dirty <- true
 
             if dirty then
@@ -527,9 +536,10 @@ let private run (outerPort, childServers: GpuServerPort[], env: Env) =
             if c.Buf <> 0 then bufRelease c.Buf
             gpuCloseServerPorts [| c.Port |]
         if not (kIsNull scratch) then pageFreeK scratch
+        AppManager.closeClient env.AppMgr
         RawSurface.retire surface
 
-let start (outerPort: GpuPort) (childServers: GpuServerPort[]) (env: Env) : ProcIdentity =
+let start (outerPort: GpuPort) (env: Env) : ProcIdentity =
     let abort child =
         endpointAbort child
         if env.FontPack <> noFrozenBuf then bufFrozenReclaim env.FontPack child
@@ -537,14 +547,14 @@ let start (outerPort: GpuPort) (childServers: GpuServerPort[]) (env: Env) : Proc
         spawnWithWiring "mobile-home" 0 (heapSize 16777216L<bytes>) 262144L<bytes>
             (fun child ->
                 let bound = gpuMovePort outerPort child
-                if not (gpuPortAvailable bound) then None
+                let movedAppMgr = AppManager.moveClient env.AppMgr child
+                if not (gpuPortAvailable bound && AppManager.clientAvailable movedAppMgr) then None
                 elif env.FontPack <> noFrozenBuf && not (bufFrozenShare env.FontPack child) then None
                 else
-                    let moved = Array.map (fun s -> gpuMoveServerPort s child) childServers
-                    Some (bound, moved, env))
+                    Some (bound, { env with AppMgr = movedAppMgr }))
             run abort
     if int64 id = 0L then
         gpuClosePort outerPort
-        gpuCloseServerPorts childServers
+        AppManager.closeClient env.AppMgr
         putS "[MOBILE-HOME] FAIL spawn\n"
     id

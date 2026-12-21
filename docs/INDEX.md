@@ -15,7 +15,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
   - **Default lifetime:** children die with their parent via transitive cascade teardown.
   - **`AdoptCap` reparenting** (`mintAdopt`, `reparentSandbox`, `reparentDomain`): cycle-checked, budgeted transfer into another live `Domain` that explicitly consents.
   - **`handover` self-replacement:** atomically promotes a direct child into the caller's seat while retiring the caller and reaping siblings (gated by `CanHandover`).
-- **App vs. instance lifetime:** the kernel enforces process/session teardown only; Home/desktop composes installed app and profile lifetimes out of durable leases and ephemeral session grants ([`os/root_env.fs`](../os/root_env.fs), [`docs/native-apps-and-graphics.md`](native-apps-and-graphics.md)).
+- **App vs. instance lifetime:** the kernel enforces process/session teardown only; Home/desktop composes app `Profile` and instance lifetimes out of durable leases and ephemeral session grants ([`home-protocol.md`](home-protocol.md), [`os/app_manager.fs`](../os/app_manager.fs), [`os/desktop_home.fs`](../os/desktop_home.fs), [`docs/native-apps-and-graphics.md`](native-apps-and-graphics.md)).
 
 ## 2. IPC & Capability RPC
 - **`CapRpc`** ([`os/cap_rpc.fs`](../os/cap_rpc.fs)): typed, generation-safe capability invocation, method discovery, pipelining, and opaque handle transfer over kernel endpoints (no ambient registry or global namespace).
@@ -26,7 +26,12 @@ Existing documents are linked directly. Planned sections carry brief topic notes
   - Lifetime across moving GC collections and table reuse, plus signed 63-bit payloads distinct from error status.
   - Shape-cached capability shell (`user/dinah/cap_shell.dinah`, `os/dinah_shell.fs`): promotes `shape(...)` auto-slot-caching + promise pipelining with capability arguments and >64B text/bytes without coupling two GC heaps.
 
-## 3. Dynamic Loading & Packages
+## 3. Packages, Apps, Profiles & `AppManager/1`
+- **Apps, Profiles & `AppManager/1`** ([`home-protocol.md`](home-protocol.md), [`os/app_manager.fs`](../os/app_manager.fs), [`os/desktop_home.fs`](../os/desktop_home.fs), [`os/mobile_home.fs`](../os/mobile_home.fs)):
+  - **`Package` → `Profile` → `Instance`:** apps are inert, immutable, content-addressed `Package` bundles in `Packages/1` (zero ambient authority, zero mutable state); a **`Profile`** binds a `Package` to attenuated grants and durable storage leases, transparently provisioned on first launch (`gen=1`) with explicit `reset` and `createProfile`; an **`Instance`** is a live process/Domain running inside a caller-supplied `GpuPort`.
+  - **Home is defined by holding `AppManager/1` (not a special app type or kernel privilege):** root `DesktopHome` builds the root `AppManager/1` provider from generic `BootEnv`; normal apps do not receive `AppManager/1` (or get a minimal attenuated slice, e.g. `Containers` activating `"browser"`); recursive Homes (like `MobileHome`) receive an attenuated `AppManager/1` (which can hide parent apps); any Home or normal app is free to implement or wrap `AppManager/1` itself to expose private apps, hide upstream apps, or host sub-apps under itself.
+  - **Virtualized OS services by convention:** apps only see normal OS service capabilities (`Display` in handed `GpuPort`, raw `Blocks`/`BlockLease`, `PrivateDir`/`VfsScope`, `Config`, optional `Db`, interceptable `Net`, `Fonts/1`, `Clock`) and know nothing about profiles. Persistence happens solely because `AppManager/1` binds durable backing grants to the `Profile` and re-hands session grants across launches (or swaps in RAM-backed ephemeral grants for private/incognito profiles), and durable state follows the provider that created the profile.
+  - **Current state vs. follow-up:** `AppManager/1` runs across real processes today with `os/kernel.fs` locked down by `scripts/test_architecture.py`; the follow-up step moves `DesktopHome`, `MobileHome`, and apps out of `os/files.txt` into standalone `.rbo` packages resolved dynamically from `Packages/1` via `ManagedLink`.
 - **`.rbo` multi-library dynamic loader** ([`os/rbo.fs`](../os/rbo.fs), [`os/managed_link.fs`](../os/managed_link.fs)):
   - `ManagedLink.prepareBundle` (1–32 dynamically named guest `.rbo` libraries + stubs/runtime, exact per-guest `__rbt_functable` and `.rodata` slices, cross-guest exported resolution, duplicate/forward-dependency/safepoint checks).
   - Zero hard-coded HTTP/TLS/app logic in the OS kernel; libraries (`rbt-http`, `rbt-tls`, `rbt-crypto`, `Rbt.Stdlib`) load as ordinary `.rbo` packages.
@@ -57,6 +62,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 - [docker-vm-and-ports.md](docker-vm-and-ports.md) — capability-scoped dedicated Linux Docker VM (`virtio-vsock` / `virtio-fs` / `BlockLease`) and 10-runtime port strategy matrix.
 
 ## 6. Graphics, Compositor, Input, Audio & Media
+- [home-protocol.md](home-protocol.md) — `Package` → `Profile` → `Instance` model, `AppManager/1` capability (what makes an app a Home; wrapping/attenuating/private app trees), and `DesktopHome` / recursive `MobileHome` symmetry.
 - [native-apps-and-graphics.md](native-apps-and-graphics.md) — native F# apps, Home/nested desktops, recursive graphics, display vs. render grants.
 - Render-grant seam: [`os/gpu_render_seam.fs`](../os/gpu_render_seam.fs), compositor [`os/gpu_comp.fs`](../os/gpu_comp.fs), media worker [`os/media.fs`](../os/media.fs).
 - Hardware roadmaps & testing:

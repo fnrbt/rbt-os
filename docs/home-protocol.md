@@ -1,0 +1,56 @@
+# Home App & `AppManager/1` Protocol
+
+In `rbt-os`, **Home is not a special app type or kernel privilege.** It is simply an app that holds an **`AppManager/1`** capability. Every graphical process receives a window (`GpuPort`), and every launcher — root Desktop Home, a nested Mobile Home, or an ordinary app that hosts helpers — speaks the same **`AppManager/1`** capability protocol.
+
+## 1. Terminology: `Package` → `Profile` → `Instance`
+
+- **`Package`** — Immutable, content-addressed, inert bundle of code, assets, and manifest stored in `Packages/1` (`.rbo` bundles with `TrustedManagedRbo` provenance, or untrusted artifacts for ring-3 `UmSandbox`), carrying **zero ambient authority and zero mutable state**. Every app is implemented as a `Package`.
+- **`Profile`** (short for *app profile*) — A named, durable binding of a `Package` plus its attenuated capability grants (`Net`, `Fonts`, `BlockLease`, `VfsScope`, `Ring3`, `AppManager/1`, named `CapRpc` services) and presentation hints (`Label`, `Badge`, `DefaultW`, `DefaultH`). Two profiles (e.g. *Browser (Work)* and *Browser (Private)*) can run the exact same `Package` with completely different authority and storage.
+- **`Instance`** — A live running process tree spawned for a `Profile` into a caller-supplied `GpuPort` surface.
+
+## 2. Core Invariant: Home Is Defined by Holding `AppManager/1`
+
+A Home app is simply a launcher/compositor granted an `AppManager/1` capability:
+
+- **Root Home (`DesktopHome`)** receives only a generic **`BootEnv`** from the kernel (a single full-screen undecorated `Display` `GpuPort` plus generic root capabilities: `WebFactory`, `Fonts/1`, `Ring3Gate`, `WallClock`, optional `RecTrigger`, optional service targets). Root Home builds the root **`AppManager/1`** provider from its configured profiles.
+- **Normal apps** do **not** receive `AppManager/1` (or receive at most a narrow attenuated slice — for example, `Containers` can only ask to activate `"browser"`).
+- **Recursive Home (`MobileHome`)** is an ordinary app that receives an **attenuated `AppManager/1` capability** from its parent — hiding parent-only apps (like `"mobile-home"` itself) and holding no direct access to `WebFactory`, `Ring3Gate`, `BrowserCa`, or any parent `LaunchRing`. It mints its own child `GpuPort`s dynamically and passes them to `AppManager.launch`.
+- **Custom & private app trees:** Because `AppManager/1` is just an ordinary capability interface, any Home or normal app is free to **implement or wrap `AppManager/1` itself** — hiding upstream apps, exposing private apps from its own `Packages/1` + caps (invisible to the parent), or running sub-apps under itself without receiving an upstream `AppManager/1` at all.
+
+### Virtualized OS Services by Convention
+
+By convention, an app profile receives a thin bundle of virtualized OS service capabilities — never ambient host resources:
+
+- **`Display`** — The single handed-in `GpuPort` surface assigned by the parent/Home.
+- **`Blocks` (`BlockLease`)** — Raw 4 KiB storage blocks for databases, WAL stores, and caches.
+- **`PrivateDir` (`VfsScope`)** — Scoped private file/directory area.
+- **`Config`** — Small inspectable per-profile key-value configuration.
+- **`Db`** — Optional virtualized database service capability (or an embedded engine running directly over `Blocks`).
+- **`Net`** — Interceptable network factory (`WebFactory` / `netsvc`), enabling per-profile VPN, firewall, mock, or capture proxies transparently.
+- **`Fonts/1` & `Clock`** — Font catalog slice and monotonic/wall-clock access.
+
+Because every service is an ordinary capability endpoint, any parent or recursive Home can intercept, wrap, mock, or virtualize any of them without kernel changes. From the app's perspective these are just normal OS services (the app knows nothing about profiles); persistence happens solely because `AppManager/1` binds durable backing grants to the `Profile` and re-hands session grants across launches (or swaps in RAM-backed ephemeral grants for private/incognito profiles). Durable profile storage follows the provider that created the profile (so resetting or uninstalling a recursive Home cleanly reclaims everything created under it).
+
+## 3. `AppManager/1` Interface (`os/app_manager.fs`)
+
+Each client receives a dedicated, attenuated `(Req: SendEndpoint, Resp: RecvEndpoint)` lane scoped to an explicit `AllowedIds: string[]` list:
+
+- **`list() -> ProfileInfo[]`** — Returns `{ Id; Label; Badge; DefaultW; DefaultH }` for the profiles visible on this lane.
+- **`launch(profileId, handedWindow: GpuPort, w, h) -> bool`** — Moves the caller's freshly created `GpuPort` (`gpuMovePort`) to the provider and sends its transferred endpoint tokens in a fixed-size IPC record. The provider validates `profileId` against `lane.AllowedIds`, reconstructs the `GpuPort`, lazily provisions the default `Profile` on first launch (see below), spawns the instance inside that handed-in window, and returns whether launch succeeded. The launched app can never create arbitrary top-level windows on its own.
+- **`activate(profileId, argCode) -> bool`** — Optional hint asking the provider to focus or navigate an existing profile instance (for example, `Containers` clicking `[Open Web]` asks to activate `"browser"`).
+- **`reset(profileId) -> bool`** — Bumps the profile's generation and clears its provisioned flag / durable state binding so the next launch transparently starts with a fresh default profile.
+- **`createProfile(appId) -> int`** — Creates an additional independent `Profile` bound to the same `Package` (returning the new profile index/count `> 0`, or `0` on failure).
+
+### Transparent First-Launch Provisioning
+
+Home apps list available apps without forcing upfront setup. On the first **`launch`** for an app, the provider transparently provisions a default `Profile` (`gen=1`), attaches it to that app, and reuses it on subsequent launches until the user explicitly calls **`reset`** (clean slate, bumped generation) or **`createProfile`** (additional isolated profile for the same package).
+
+## 4. Compositor Boundary (`os/gpu_comp.fs`, `os/os_panel.fs`)
+
+- The **physical GPU process** (`gpuProc` in `os/gpu_comp.fs`, launched by `os/gpu_main.fs`) handles hardware scanout, capture, input routing, and presenting surfaces. It owns **no** `OsPanel`, **no** app catalog, and **no** showcase lanes.
+- **`DesktopHome`** (`os/desktop_home.fs`) runs `gpuHostedDesktop` on the single undecorated full-screen `GpuPort` handed to it by the kernel, owns the dynamic `OsPanel` populated strictly from `AppManager.list`, and dynamically attaches each launched app's `GpuServerPort` into the first free compositor slot on demand.
+- **`os/kernel.fs`** is locked down by `scripts/test_architecture.py` so it cannot reference demo/launcher modules (`DinahWispApp`, `DinahReplApp`, `MobileHome`, `ContainersSvc`, `AppCatalog`, `OsPanel`, `home-launcher`, `mBrowserLane`).
+
+## 5. Next Step (Dynamic `.rbo` Loading)
+
+Currently `DesktopHome`, `MobileHome`, and the showcase apps are linked into the boot image while the `AppManager/1` boundary is exercised across real processes. The follow-up step moves them out of `os/files.txt` into `.rbo` packages resolved through `Packages/1` + `ManagedLink`.
