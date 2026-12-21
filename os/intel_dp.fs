@@ -305,12 +305,17 @@ let mdLinkConfig (s: int) =
     mdTx.[5] <- 1
     if mdDpcdWrite port 0x107 2 <> 2 then 0
     elif moRateSel.[s] >= 0 && moKind.[s] = 4 then
-        let mutable sel = 0
+        let mutable sel = -1
         let mutable i = 0
         while i < 8 do
             if moEdpRates.[s * 8 + i] = moRate.[s] then sel <- i
             i <- i + 1
-        if mdDpcdWrite1 port 0x101 (moLanes.[s] ||| 0x80) = 1 && mdDpcdWrite1 port 0x115 sel = 1 then 1 else 0
+        if sel >= 0 then
+            if mdDpcdWrite1 port 0x101 (moLanes.[s] ||| 0x80) = 1 && mdDpcdWrite1 port 0x115 sel = 1 then 1 else 0
+        else
+            mdTx.[4] <- moRate.[s] / 27000
+            mdTx.[5] <- moLanes.[s] ||| 0x80
+            if mdDpcdWrite port 0x100 2 = 2 then 1 else 0
     else
         mdTx.[4] <- moRate.[s] / 27000
         mdTx.[5] <- moLanes.[s] ||| 0x80

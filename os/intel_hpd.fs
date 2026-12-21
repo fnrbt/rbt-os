@@ -146,6 +146,7 @@ let mdBringUp audio (s: int) =
 // ----------------------------------------------------------------------------
 let mdHpdSetup () =
     mdHpdMask <- 0
+    mdDeHpdMask <- 0
     let mutable ddi = 0
     let mutable tc = 0
     let mutable s = 0
@@ -474,8 +475,10 @@ let mdOnLong audio (s: int) =
             putS ")\n"
         else mdPutHpdEnd s " plugged: nothing lit"
     else
+        let wasConnected = moKind.[s] > 0 || moPipe.[s] >= 0
         mdForgetSink s
-        mdPutHpdEnd s " unplugged: outputs off"
+        if wasConnected then mdPutHpdEnd s " unplugged: outputs off"
+        else mdPutHpdEnd s " already disconnected"
 
 // Short pulse: service IRQ vector, then check the link (CR + EQ + align).
 let mdLinkOk (s: int) =
@@ -550,10 +553,14 @@ let mdReportLong audio (s: int) =
         if k > 0 then gpuOutEventPush gpuOutEvConnect s
         mdPutHpdEnd s " reported connect"
     else
+        let wasConnected = moKind.[s] > 0 || moPipe.[s] >= 0
         mdForgetSink s
         mdOutPublish s
-        gpuOutEventPush gpuOutEvDisconnect s
-        mdPutHpdEnd s " reported disconnect"
+        if wasConnected then
+            gpuOutEventPush gpuOutEvDisconnect s
+            mdPutHpdEnd s " reported disconnect"
+        else
+            mdPutHpdEnd s " ignored duplicate disconnect"
 
 let mdReportShort (s: int) =
     if moIsDp s = 1 && moPipe.[s] >= 0 then
@@ -733,7 +740,12 @@ let intelBindScanout gen =
                     putS " pitch="
                     putd pitch
                     nl ()
-                    if ddi then intelAdoptDdi layout pipe read
+                    if ddi then
+                        intelAdoptDdi layout pipe read
+                        let mutable other = pipe + 1
+                        while other < count do
+                            intelLogExternalRoute other read
+                            other <- other + 1
             | None -> ()
             pipe <- pipe + 1
     if gpuReady = 0 then

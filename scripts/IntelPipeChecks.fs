@@ -68,6 +68,9 @@ let checkPipe (bank: int[]) port fault =
         if fault = 17 then put 0x6F900 0x80000000
         if fault = 18 then put 0x6C058 (get 0x6C058 ||| 16)
         if fault = 19 then put 0x70240 0x80000001
+        if fault = 20 then put 0x7027C -1
+        if fault = 21 then put 0x7027C 0x0000000F
+        if fault = 22 then put 0x7027C (892 <<< 16)
         let bytes = int64 surface + 7680L * 1080L - (if fault = 14 then 1L else 0L)
         let m = if fault = 15 then { mode with HStart = 1920 } else mode
         let ok = startSklPipe link m surface 7680 bytes read write delay
@@ -93,8 +96,8 @@ let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let mutable result = 42
     for port = 0 to 3 do
-        for fault = 0 to 19 do
+        for fault = 0 to 22 do
             if result = 42 then
-                if not (checkPipe bank port fault) then result <- 100 + port * 20 + fault
+                if not (checkPipe bank port fault) then result <- 100 + port * 30 + fault
                 for i = 0 to bank.Length - 1 do bank.[i] <- 0
     result

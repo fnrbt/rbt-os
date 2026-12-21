@@ -23,7 +23,57 @@ for port in 1..3 do
         for addr in regs.Keys do check None (route (regs.Add(addr, -1)))
         check None (route (regs.Add(0x46144, port <<< 29)))
 check -1 (externalHpd (fun _ -> -1))
-printfn "PASS: 80 Gen9 idle-pipe start/fault cases; DDI B/C/D routes, MST rejection and lane faults"
+
+// Per-port HPD debouncing & duplicate suppression (DDI B/C/D).
+let mutable hpdStable = 1
+let mutable hpdPending = 1
+let stepHpd sample =
+    let struct (ns, np, ch) = debounceHpd hpdStable hpdPending sample
+    hpdStable <- ns
+    hpdPending <- np
+    ch
+// Single-tick glitch on B is suppressed; steady-state duplicates emit 0.
+check 0 (stepHpd 0)
+check 1 hpdStable
+check 0 (stepHpd 1)
+check 1 hpdStable
+check 0 (stepHpd 1)
+// Out-of-range / MMIO error sample preserves stable state and requires 2 matching ticks.
+check 0 (stepHpd -1)
+check 1 hpdStable
+check 0 (stepHpd 8)
+check 1 hpdStable
+check 0 (stepHpd 0)
+check 1 hpdStable
+check 1 (stepHpd 0)
+check 0 hpdStable
+check 0 (stepHpd 0)
+// Bouncing unconnected port (C = bit 1) must NOT starve a real transition on B (bit 0).
+hpdStable <- 1; hpdPending <- 1
+check 0 (stepHpd 2) // B=0, C=1
+check 1 (stepHpd 0) // B=0 (confirmed!), C=0 (still bouncing)
+check 0 hpdStable
+check 0 (stepHpd 3) // B=1, C=1
+check 1 (stepHpd 1) // B=1 (confirmed!), C=0
+check 1 hpdStable
+// 10 unplug/replug cycles on B (bit 0) and D (bit 2) with zero duplicates after settling.
+hpdStable <- 0; hpdPending <- 0
+for bit in [0; 2] do
+    let mask = 1 <<< bit
+    for _ in 1..10 do
+        check 0 (stepHpd mask)
+        check mask (stepHpd mask)
+        check 0 (stepHpd mask)
+        check 0 (stepHpd 0)
+        check mask (stepHpd 0)
+        check 0 (stepHpd 0)
+// Dual-pipe check: eDP on pipe A (0x7F008) must not prevent reading external HDMI/DP on pipe B.
+let dualRegs =
+    Map [0x7F008, 0xC0000000; 0x6F400, 0x82000002
+         0x71008, 0xC0000000; 0x61400, 0x90000006
+         0x46144, 0x40000000; 0x64100, 0x80000000; 0x64140, 0]
+check (Some (struct (1, 0))) (externalRoute 1 (fun r -> dualRegs.[r]))
+printfn "PASS: 92 Gen9 idle-pipe start/fault cases; DDI B/C/D routes, MST rejection, lane faults, dual-pipe route and HPD debounce"
 
 if fsi.CommandLineArgs.Length > 1 then
     let mutable mn = 0

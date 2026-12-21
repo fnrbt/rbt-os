@@ -80,6 +80,20 @@ let externalHpd (read: int -> int) =
     let live = read 0xC4000
     if live = -1 then -1 else (live >>> 21) &&& 7
 
+// Per-port 2-tick debounce over SDEISR bits 23:21 (DDI B/C/D).
+// Returns struct (newStable, newPending, changed). Debouncing each bit
+// independently ensures a noisy port never resets or starves another port,
+// and steady-state duplicate reads produce changed = 0.
+let debounceHpd stable pending sample =
+    if sample < 0 || sample > 7 then struct (stable, -1, 0)
+    elif stable < 0 then struct (sample, sample, 0)
+    elif pending < 0 then struct (stable, sample, 0)
+    else
+        let confirmed = (~~~(sample ^^^ pending)) &&& 7
+        let newStable = ((stable &&& ~~~confirmed) ||| (sample &&& confirmed)) &&& 7
+        let changed = (newStable ^^^ stable) &&& 7
+        struct (newStable, sample, changed)
+
 let private validWidth width = width = 0 || width = 2 || width = 6
 
 let private normalDp port width (read: int -> int) =
@@ -148,23 +162,28 @@ let private panelRegisters layout pipe (read: int -> int) =
 
 let private panelPercent period duty = max 1 ((100 * duty + period / 2) / period)
 
-let readPchPanel layout pipe read =
+let readPchPanelFields layout pipe read =
     match panelRegisters layout pipe read with
     | Some (struct (ddi, power, ctl, increment, period, duty)) when power &&& 4 <> 0 ->
+        struct (true, ddi, power, ctl, increment, period, panelPercent period duty)
+    | _ -> struct (false, 0, 0, 0, 0, 0, 0)
+
+let readPchPanel layout pipe read =
+    let struct (ok, ddi, power, ctl, increment, period, pct) = readPchPanelFields layout pipe read
+    if ok then
         let panel =
             { Layout = layout; Pipe = pipe; Ddi = ddi; Power = power; PwmCtl = ctl
               Increment = increment; Period = period; Gated = false }
-        Some (struct (panel, panelPercent period duty))
-    | _ -> None
+        Some (struct (panel, pct))
+    else None
 
 // Refuse a changed route, PPS state, PWM polarity, frequency or clock scale.
 // Zero is not a live duty: we blank using EDP_BLC_ENABLE, not a zero PWM.
-let private panelDuty panel read =
-    let expectedPower = if panel.Gated then panel.Power &&& ~~~4 else panel.Power
-    match panelRegisters panel.Layout panel.Pipe read with
-    | Some (struct (ddi, power, ctl, increment, period, duty))
-        when ddi = panel.Ddi && power = expectedPower && ctl = panel.PwmCtl &&
-             increment = panel.Increment && period = panel.Period -> duty
+let private panelDutyFields layout pipe ddi expectedPower expectedCtl expectedIncrement expectedPeriod read =
+    match panelRegisters layout pipe read with
+    | Some (struct (curDdi, curPower, curCtl, curIncrement, curPeriod, duty))
+        when curDdi = ddi && curPower = expectedPower && curCtl = expectedCtl &&
+             curIncrement = expectedIncrement && curPeriod = expectedPeriod -> duty
     | _ -> 0
 
 // Linux intel_pps.c: PP_ON/OFF_DELAYS.T8/T9 are in 100us units, rounded
@@ -178,45 +197,53 @@ let private panelDelayUs reg =
 // intel_pps_backlight_power: post the bit-only PP_CONTROL update, wait T9
 // after blanking. On wake set and verify the PWM while still dark, then
 // recheck the live route after sleeping. No panel power, PLL or AUX changes.
-let setPchPanel panel pct read (write: int -> int -> unit) (delay: int -> unit) =
-    let duty = panelDuty panel read
-    if duty = 0 || pct < 0 || pct > 100 then false
+// Returns struct (ok, newGated) so callers can keep scalar state with no heap object.
+let setPchPanelState layout pipe ddi power pwmCtl increment period gated pct
+                     read (write: int -> int -> unit) (delay: int -> unit) =
+    let expectedPower = if gated then power &&& ~~~4 else power
+    let duty = panelDutyFields layout pipe ddi expectedPower pwmCtl increment period read
+    if duty = 0 || pct < 0 || pct > 100 then struct (false, gated)
     elif pct = 0 then
-        if panel.Gated then true
+        if gated then struct (true, true)
         else
             let off = read 0xC720C
             // Never blank if the restore delay register is inaccessible.
-            if off = -1 || read 0xC7208 = -1 || read 0xC7204 <> panel.Power then false
+            if off = -1 || read 0xC7208 = -1 || read 0xC7204 <> power then struct (false, false)
             else
-                let power = panel.Power &&& ~~~4
-                write 0xC7204 power
-                if read 0xC7204 <> power then false
+                let blanked = power &&& ~~~4
+                write 0xC7204 blanked
+                if read 0xC7204 <> blanked then struct (false, false)
                 else
-                    panel.Gated <- true
                     delay (panelDelayUs off)
-                    true
+                    struct (true, true)
     else
-        let on = if panel.Gated then read 0xC7208 else 0
+        let on = if gated then read 0xC7208 else 0
         // Preserve the exact (possibly fractional percent) firmware duty
         // when restoring the same brightness.
         let target =
-            if panelPercent panel.Period duty = pct then duty
-            else max 1 ((panel.Period * pct + 50) / 100)
-        let value = (panel.Period <<< 16) ||| target
-        if on = -1 || value = -1 then false
+            if panelPercent period duty = pct then duty
+            else max 1 ((period * pct + 50) / 100)
+        let value = (period <<< 16) ||| target
+        if on = -1 || value = -1 then struct (false, gated)
         else
             if target <> duty then write 0xC8254 value
-            if target <> duty && read 0xC8254 <> value then false
-            elif not panel.Gated then true
+            if target <> duty && read 0xC8254 <> value then struct (false, gated)
+            elif not gated then struct (true, false)
             else
                 delay (panelDelayUs on)
-                if panelDuty panel read <> target || read 0xC7204 <> (panel.Power &&& ~~~4) then false
+                if panelDutyFields layout pipe ddi (power &&& ~~~4) pwmCtl increment period read <> target ||
+                   read 0xC7204 <> (power &&& ~~~4) then struct (false, true)
                 else
-                    write 0xC7204 panel.Power
-                    if read 0xC7204 <> panel.Power then false
-                    else
-                        panel.Gated <- false
-                        true
+                    write 0xC7204 power
+                    if read 0xC7204 <> power then struct (false, true)
+                    else struct (true, false)
+
+let setPchPanel panel pct read (write: int -> int -> unit) (delay: int -> unit) =
+    let struct (ok, gated) =
+        setPchPanelState panel.Layout panel.Pipe panel.Ddi panel.Power panel.PwmCtl
+                         panel.Increment panel.Period panel.Gated pct read write delay
+    if ok then panel.Gated <- gated
+    ok
 
 // i915 intel_link_compute_m_n, RGB 8 bpc, SST, 8b/10b. For a link that
 // fits, reducing the fixed data N from 2^27 to 24 bits always takes four

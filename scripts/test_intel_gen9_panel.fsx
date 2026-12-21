@@ -146,7 +146,53 @@ check 750 (peek 0xC8254 &&& 0xFFFF)
 poke 0x64040 (read 0x64040)
 check true (setPchPanel panel 75 peek poke (check 12000))
 check 7 (peek 0xC7204)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore, lost route and failed posting reads"
+
+// Scalar PCH panel API (zero heap pointer in module mutables): 20 blank/restore
+// cycles plus 100/50/10/50/100% ramp, verifying T9 after gate-off, T8 before
+// gate-on, and exact preservation of fractional firmware PWM duty (502/1000).
+let scalarRegs = System.Collections.Generic.Dictionary<int,int>(bank)
+scalarRegs.[0xC7204] <- 7
+scalarRegs.[0xC8254] <- 0x03E801F6
+scalarRegs.[0xC7208] <- 0x10065 // T8 = 101 -> 11 ms
+scalarRegs.[0xC720C] <- 0x10000 // T9 = 0 -> 50 ms fallback
+let sRead addr = scalarRegs.[addr]
+let sWrite addr value = scalarRegs.[addr] <- value
+let struct (sOk, sDdi, sPower, sCtl, sInc, sPeriod, sPct) = readPchPanelFields 2 1 sRead
+check true sOk
+check 50 sPct
+let mutable sGated = false
+let sStep pct expectWaits =
+    let waits = ResizeArray<int>()
+    let struct (ok, nextGated) =
+        setPchPanelState 2 1 sDdi sPower sCtl sInc sPeriod sGated pct sRead sWrite waits.Add
+    check true ok
+    sGated <- nextGated
+    check expectWaits (Seq.toList waits)
+for _ in 1..20 do
+    sStep 0 [50000]
+    check 3 (sRead 0xC7204)
+    check 0x03E801F6 (sRead 0xC8254)
+    sStep 0 []
+    sStep 50 [11000]
+    check 7 (sRead 0xC7204)
+    check 0x03E801F6 (sRead 0xC8254)
+    sStep 50 []
+for pct, expectedDuty in [100, 1000; 50, 500; 10, 100; 50, 500; 100, 1000] do
+    sStep pct []
+    check expectedDuty (sRead 0xC8254 &&& 0xFFFF)
+// Failed scalar transitions must not advance gated state.
+let struct (badOk, _, _, _, _, _, _) = readPchPanelFields 2 1 (replace 0xC8250 0)
+check false badOk
+let struct (dropOffOk, dropOffGated) =
+    setPchPanelState 2 1 sDdi sPower sCtl sInc sPeriod false 0 sRead dropped noWait
+check false dropOffOk
+check false dropOffGated
+let struct (dropOnOk, dropOnGated) =
+    setPchPanelState 2 1 sDdi sPower sCtl sInc sPeriod true 50
+                     (fun r -> if r = 0xC7204 then 3 else sRead r) dropped (fun _ -> ())
+check false dropOnOk
+check true dropOnGated
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then
