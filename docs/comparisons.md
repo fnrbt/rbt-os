@@ -43,11 +43,11 @@ Redox is the cleanest architectural foil: a memory-safe kernel written in Rust, 
 
 To keep architecture discussions grounded in measured KVM costs rather than intuition, [`os/cap_bench.fs`](../os/cap_bench.fs) provides an opt-in microbenchmark suite gated on `fw_cfg` `opt/fsc/cap-bench`. It emits `[CAP-BENCH]` lines using `cycles ()` / `cyclesToNs` and `tscPerUs` on Intel KVM:
 
-| # | Metric | Workload | Target Output | Live `vst` KVM Result |
+| # | Metric | Workload | Target Output | Live `vst` KVM Result (`tsc_per_us=3686`) |
 |---|---|---|---|---|
-| 1 | **`UmSandbox` ring-3 `syscall` round-trip** | Single `CodeRx` page looping `syscall; jmp -4`, 1,000 iterations via `resumeWithGate` | median / p90 / worst (cycles & ns) | _TBD (run `opt/fsc/cap-bench` on `vst`)_ |
-| 2 | **`BlockLease` 4 KiB read & write** | RAM backend, 1,000 sequential 4 KiB writes + 1,000 reads | ns/op & MiB/s | _TBD (run `opt/fsc/cap-bench` on `vst`)_ |
-| 3 | **`Packages/1` `resolve` + `openAsset`** | RAM backend, 1 KiB asset, 500 iterations | us/op (plus ns/op) | _TBD (run `opt/fsc/cap-bench` on `vst`)_ |
-| 4 | **`AppCaps` `invoke` dispatch** | Active handle lookup + handler call, 10,000 iterations | cycles/op & ns/op | _TBD (run `opt/fsc/cap-bench` on `vst`)_ |
+| 1 | **`UmSandbox` ring-3 `syscall` round-trip** | Single `CodeRx` page looping `syscall; jmp -4`, 1,000 iterations via `resumeWithGate` | median / p90 / worst (cycles & ns) | **1,354 cycles (367 ns)** median, 1,564 cycles (424 ns) p90, 14,592 cycles (3,958 ns) worst _(down from 6,468 cycles / 1,754 ns before epoch-gated supervisor sync + gate-resident state cache — **4.8x faster**)_ |
+| 2 | **`BlockLease` 4 KiB read & write** | RAM backend (256-block pool, 128-block vol), 1,000 4 KiB writes + 1,000 reads | ns/op & MiB/s | write: **8,977 ns/op (435 MiB/s)**; read: **8,699 ns/op (448 MiB/s)** |
+| 3 | **`Packages/1` `resolve` + `openAsset`** | RAM backend, 1 KiB asset, 500 iterations | us/op (plus ns/op) | **70.793 us/op** (70,793 ns/op) |
+| 4 | **`AppCaps` `invoke` dispatch** | Active handle lookup + handler call, 10,000 iterations | cycles/op & ns/op | **143 cycles/op (38 ns/op)** |
 
 Suite completion prints `[CAP-BENCH] DONE`.

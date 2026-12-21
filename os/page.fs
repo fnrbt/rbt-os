@@ -643,6 +643,9 @@ let pageInit () =
             else pagePoolFreeK kernelPool state (pages * 1<pages>) |> ignore
     kernelPool
 
+/// Monotonic epoch bumped whenever kernel supervisor page mappings may have changed.
+let mutable pageKernelMapEpoch : int64 = 1L
+
 /// Identity-map one page without replacing existing mappings or guards.
 let pageMapIdentity4kP (a: PAddr) : int =
     let start = pageAlignDown (int64 a)
@@ -651,6 +654,7 @@ let pageMapIdentity4kP (a: PAddr) : int =
         let state = pageMappingLock ()
         let wp = pageWpOff ()
         let ok = pageMapIdentity4kLocked a
+        if ok = 1 then pageKernelMapEpoch <- pageKernelMapEpoch + 1L
         pageWpRestore wp
         pageMappingUnlock state
         ok
@@ -666,6 +670,7 @@ let pageMapIdentityRangeP (p: PAddr) (bytes: int) : int =
     while a < finish && ok = 1 do
         ok <- pageMapIdentity4kLocked (paddrOf a)
         a <- a + pageSizeL
+    if a > start then pageKernelMapEpoch <- pageKernelMapEpoch + 1L
     pageWpRestore wp
     pageMappingUnlock state
     ok
@@ -1011,6 +1016,7 @@ let pageMapWcEarly (baseAddr: PAddr) (size: int64<bytes>) : KPtr =
             else
                 ok <- pageWcMapPage a
                 a <- a + 4096L
+        if ok then pageKernelMapEpoch <- pageKernelMapEpoch + 1L
         pageWpRestore wp
         pageMappingUnlock state
         if ok then kvaOfPaddr baseAddr else kptrNull

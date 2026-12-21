@@ -256,6 +256,102 @@ ignore (dispatchSlot st "browser_buffer_builder_byte" qBuf 0L 0L 0L 0L 0L)
 let qHandle = dispatchSlot st "browser_buffer_builder_commit" qBuf 0L 0L 0L 0L 0L
 check "query buffer tag 0 returns handle 1" (dispatchSlot st "browser_engine_query" qHandle 0L 0L 0L 0L 0L = 1L)
 
+// Input alias handle 0x0FFFFF01 resolves to pre-seeded handle 1 without large allocation
+let aliasId = int64 inputAliasHandle
+check "alias length equals handle 1" (dispatchSlot st "browser_buffer_length" aliasId 0L 0L 0L 0L 0L = 13L)
+check "alias u8[0] equals 'i'" (dispatchSlot st "browser_buffer_u8" aliasId 0L 0L 0L 0L 0L = int64 'i')
+check "alias u8[12] equals 'd'" (dispatchSlot st "browser_buffer_u8" aliasId 12L 0L 0L 0L 0L = int64 'd')
+let aliasFullSlice = dispatchSlot st "browser_buffer_slice" aliasId 0L 13L 0L 0L 0L
+check "alias full slice resolves to handle 1" (aliasFullSlice = 1L)
+check "alias release balances slice retain" (dispatchSlot st "browser_buffer_release" aliasId 0L 0L 0L 0L 0L = 1L)
+check "alias still alive after balanced release" (dispatchSlot st "browser_buffer_length" aliasId 0L 0L 0L 0L 0L = 13L)
+let aliasSub = dispatchSlot st "browser_buffer_slice" aliasId 6L 7L 0L 0L 0L
+check "alias sub-slice reads payload" (
+    match bufferTryGetBytes st.Buffers (int aliasSub) with
+    | Some bytes -> Encoding.UTF8.GetString(bytes) = "payload"
+    | None -> false)
+
+// Mock guest memory for browser_buffer_copy_bytes / browser_buffer_builder_bytes / browser_buffer_from_string
+let guestBase = 0x500000001000L
+let guestMem = Array.zeroCreate<byte> 4096
+let mockReadGuest (va: int64) (dst: byte[]) (dstOff: int) (len: int) : bool =
+    let off = int (va - guestBase)
+    if va < guestBase || len < 0 || off < 0 || off + len > guestMem.Length || dstOff < 0 || dstOff + len > dst.Length then false
+    else
+        Array.blit guestMem off dst dstOff len
+        true
+let mockWriteGuest (va: int64) (src: byte[]) (srcOff: int) (len: int) : bool =
+    let off = int (va - guestBase)
+    if va < guestBase || len < 0 || off < 0 || off + len > guestMem.Length || srcOff < 0 || srcOff + len > src.Length then false
+    else
+        Array.blit src srcOff guestMem off len
+        true
+let writeGuestBytesBlock (relOff: int) (tag: byte) (width: byte) (len: int) (payload: byte[]) =
+    guestMem.[relOff] <- tag
+    guestMem.[relOff + 1] <- width
+    guestMem.[relOff + 2] <- 0uy
+    guestMem.[relOff + 3] <- 0uy
+    let lb = BitConverter.GetBytes len
+    Array.blit lb 0 guestMem (relOff + 4) 4
+    if payload.Length > 0 then Array.blit payload 0 guestMem (relOff + 8) payload.Length
+let writeGuestString (relOff: int) (s: string) =
+    let hdr = (uint32 s.Length <<< 8) ||| 1u
+    let hb = BitConverter.GetBytes hdr
+    Array.blit hb 0 guestMem relOff 4
+    let sb = Encoding.Unicode.GetBytes s
+    if sb.Length > 0 then Array.blit sb 0 guestMem (relOff + 4) sb.Length
+
+let stMem = createRunStateWithGuestMem (Encoding.UTF8.GetBytes("input-payload")) (fun () -> nowValue) (fun s -> logs.Add s) mockReadGuest mockWriteGuest
+
+// browser_buffer_copy_bytes: full/partial/offset/alias/invalid block/null/oob
+writeGuestBytesBlock 0x00 13uy 1uy 5 [||]
+let copied1 = dispatchSlot stMem "managed:browser_buffer_copy_bytes" aliasId (guestBase + 0x00L) 6L 0L 0L 0L
+check "copy_bytes returns 5" (copied1 = 5L)
+check "copy_bytes wrote 'paylo'" (Encoding.UTF8.GetString(guestMem, 0x08, 5) = "paylo")
+
+writeGuestBytesBlock 0x20 13uy 1uy 16 [||]
+let copiedShort = dispatchSlot stMem "browser_buffer_copy_bytes" 1L (guestBase + 0x20L) 10L 0L 0L 0L
+check "copy_bytes clamps to end (3 bytes)" (copiedShort = 3L)
+check "copy_bytes short wrote 'oad'" (Encoding.UTF8.GetString(guestMem, 0x28, 3) = "oad")
+
+check "copy_bytes past end returns 0" (dispatchSlot stMem "browser_buffer_copy_bytes" 1L (guestBase + 0x20L) 13L 0L 0L 0L = 0L)
+check "copy_bytes neg offset returns 0" (dispatchSlot stMem "browser_buffer_copy_bytes" 1L (guestBase + 0x20L) -1L 0L 0L 0L = 0L)
+check "copy_bytes null block returns 0" (dispatchSlot stMem "browser_buffer_copy_bytes" 1L 0L 0L 0L 0L 0L = 0L)
+writeGuestBytesBlock 0x40 12uy 1uy 4 [||]
+check "copy_bytes wrong tag returns 0" (dispatchSlot stMem "browser_buffer_copy_bytes" 1L (guestBase + 0x40L) 0L 0L 0L 0L = 0L)
+writeGuestBytesBlock 0x60 13uy 2uy 4 [||]
+check "copy_bytes wrong width returns 0" (dispatchSlot stMem "browser_buffer_copy_bytes" 1L (guestBase + 0x60L) 0L 0L 0L 0L = 0L)
+
+// browser_buffer_builder_bytes: append raw bytes, zero count, count > blockLen, bad tag, bad builder
+let bbSrc = Encoding.UTF8.GetBytes("bulk-ok!")
+writeGuestBytesBlock 0x80 13uy 1uy bbSrc.Length bbSrc
+let bb = dispatchSlot stMem "managed:browser_buffer_builder_begin" 0L 0L 0L 0L 0L 0L
+check "builder_bytes returns 1" (dispatchSlot stMem "managed:browser_buffer_builder_bytes" bb (guestBase + 0x80L) 5L 0L 0L 0L = 1L)
+check "builder_bytes zero count returns 1" (dispatchSlot stMem "browser_buffer_builder_bytes" bb (guestBase + 0x80L) 0L 0L 0L 0L = 1L)
+check "builder_bytes bad tag returns 0" (dispatchSlot stMem "browser_buffer_builder_bytes" bb (guestBase + 0x40L) 1L 0L 0L 0L = 0L)
+let bbCommitted = dispatchSlot stMem "browser_buffer_builder_commit" bb 0L 0L 0L 0L 0L
+check "builder_bytes committed exact prefix" (
+    match bufferTryGetBytes stMem.Buffers (int bbCommitted) with
+    | Some bytes -> Encoding.UTF8.GetString(bytes) = "bulk-"
+    | None -> false)
+let bbOor = dispatchSlot stMem "browser_buffer_builder_begin" 0L 0L 0L 0L 0L 0L
+check "builder_bytes count > blockLen returns 0" (dispatchSlot stMem "browser_buffer_builder_bytes" bbOor (guestBase + 0x80L) (int64 (bbSrc.Length + 1)) 0L 0L 0L = 0L)
+check "builder_bytes overflowed commit returns 0" (dispatchSlot stMem "browser_buffer_builder_commit" bbOor 0L 0L 0L 0L 0L = 0L)
+check "builder_bytes invalid builder returns 0" (dispatchSlot stMem "browser_buffer_builder_bytes" 999L (guestBase + 0x80L) 1L 0L 0L 0L = 0L)
+
+// browser_buffer_from_string: empty -> 0, ASCII + Unicode UTF-16LE -> UTF-8 buffer, null/bad tag -> -1
+writeGuestString 0x100 ""
+check "from_string empty returns 0" (dispatchSlot stMem "managed:browser_buffer_from_string" (guestBase + 0x100L) 0L 0L 0L 0L 0L = 0L)
+writeGuestString 0x120 "hi \u00E9 \U0001F600"
+let strHandle = dispatchSlot stMem "browser_buffer_from_string" (guestBase + 0x120L) 0L 0L 0L 0L 0L
+check "from_string returns valid handle" (strHandle > 0L)
+check "from_string UTF-8 exact match" (
+    match bufferTryGetBytes stMem.Buffers (int strHandle) with
+    | Some bytes -> bytes = Encoding.UTF8.GetBytes("hi \u00E9 \U0001F600")
+    | None -> false)
+check "from_string null returns -1" (dispatchSlot stMem "browser_buffer_from_string" 0L 0L 0L 0L 0L 0L = -1L)
+check "from_string wrong tag returns -1" (dispatchSlot stMem "browser_buffer_from_string" (guestBase + 0x40L) 0L 0L 0L 0L 0L = -1L)
+
 // Clocks
 check "browser_host_now_ms" (dispatchSlot st "browser_host_now_ms" 0L 0L 0L 0L 0L 0L = 123456L)
 nowValue <- 999L

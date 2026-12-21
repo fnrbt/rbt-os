@@ -1082,7 +1082,12 @@ let private browserCa = if liveWeb then BrowserApp.readTrustAnchors () else noFr
 if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
 if sandboxProbe then SandboxProbe.run userBoot.Gate
 if palProbe then
-    let struct (palElf, palSize) = fwBootPages "opt/fsc/pal-guest" 256<pages>
+    let struct (pgElf, pgSize) = fwBootPages "opt/fsc/pal-guest" 256<pages>
+    let palElf =
+        if pgElf <> noFrozenBuf then pgElf
+        elif pgSize = -1<bytes> then fwBootObject "opt/fsc/pal-guest" (256 * 4096)
+        else noFrozenBuf
+    let palSize = if palElf <> noFrozenBuf then bufFrozenLength palElf * 1<bytes> else 0<bytes>
     PalProbe.run userBoot.Gate palElf palSize
 if vmProbe then VmProbe.run userBoot.Gate
 if capBench then CapBench.run userBoot.Gate

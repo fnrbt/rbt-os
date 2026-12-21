@@ -86,6 +86,25 @@ let private extraDomainPages = 512
 [<Literal>]
 let private exitDumpMaxBytes = 256
 
+/// Reserved input buffer handle alias mapped to pre-seeded buffer handle 1.
+[<Literal>]
+let inputAliasHandle = 0x0FFFFF01
+
+[<Literal>]
+let private heapTagString = 1
+
+[<Literal>]
+let private heapTagBytesBlock = 13
+
+[<Literal>]
+let private bytesBlockWidthByte = 1
+
+[<Literal>]
+let private bytesBlockHeaderSize = 8
+
+[<Literal>]
+let private stringHeaderSize = 4
+
 // ---- Public types ----------------------------------------------------------
 
 type RvmError =
@@ -160,6 +179,8 @@ type RunState = {
     mutable ClockMs: int64
     NowMs: unit -> int64
     Log: string -> unit
+    ReadGuest: int64 -> byte[] -> int -> int -> bool
+    WriteGuest: int64 -> byte[] -> int -> int -> bool
 }
 
 // ---- Small pure-F# formatting & string helpers -----------------------------
@@ -457,10 +478,14 @@ let createBufferTable (inputBytes: byte[]) : BufferTable =
     entries.Add { Bytes = seed; RefCount = 1; Alive = true }
     { Entries = entries }
 
+let private resolveBufferId (id: int) : int =
+    if id = inputAliasHandle then 1 else id
+
 let private tryGetBuffer (t: BufferTable) (id: int) : BufferEntry option =
-    if id <= 0 || id > t.Entries.Count then None
+    let resolved = resolveBufferId id
+    if resolved <= 0 || resolved > t.Entries.Count then None
     else
-        let e = t.Entries.[id - 1]
+        let e = t.Entries.[resolved - 1]
         if e.Alive then Some e else None
 
 let bufferAlloc (t: BufferTable) (data: byte[]) : int =
@@ -492,7 +517,7 @@ let bufferSlice (t: BufferTable) (id: int) (offset: int) (length: int) : int =
             0
         elif offset = 0 && length = e.Bytes.Length then
             e.RefCount <- e.RefCount + 1
-            id
+            resolveBufferId id
         else
             let out = Array.zeroCreate<byte> length
             blitBytes e.Bytes offset out 0 length
@@ -513,10 +538,10 @@ let bufferAppend (t: BufferTable) (leftId: int) (rightId: int) : int =
             bufferAlloc t out
     | Some l, _ when l.Bytes.Length > 0 ->
         l.RefCount <- l.RefCount + 1
-        leftId
+        resolveBufferId leftId
     | _, Some r when r.Bytes.Length > 0 ->
         r.RefCount <- r.RefCount + 1
-        rightId
+        resolveBufferId rightId
     | _ -> 0
 
 let bufferRelease (t: BufferTable) (id: int) : int =
@@ -761,7 +786,13 @@ let private dispatchLibm (name: string) (rdi: int64) (rsi: int64) : int64 option
 
 // ---- RunState & slot dispatch ----------------------------------------------
 
-let createRunState (inputBytes: byte[]) (nowMsFn: unit -> int64) (logFn: string -> unit) : RunState =
+let createRunStateWithGuestMem
+    (inputBytes: byte[])
+    (nowMsFn: unit -> int64)
+    (logFn: string -> unit)
+    (readGuestFn: int64 -> byte[] -> int -> int -> bool)
+    (writeGuestFn: int64 -> byte[] -> int -> int -> bool)
+    : RunState =
     {
         Buffers = createBufferTable inputBytes
         Builders = createBuilderTable ()
@@ -775,7 +806,74 @@ let createRunState (inputBytes: byte[]) (nowMsFn: unit -> int64) (logFn: string 
         ClockMs = 0L
         NowMs = nowMsFn
         Log = logFn
+        ReadGuest = readGuestFn
+        WriteGuest = writeGuestFn
     }
+
+let createRunState (inputBytes: byte[]) (nowMsFn: unit -> int64) (logFn: string -> unit) : RunState =
+    createRunStateWithGuestMem inputBytes nowMsFn logFn (fun _ _ _ _ -> false) (fun _ _ _ _ -> false)
+
+let private tryReadBytesBlockLength (state: RunState) (blockVa: int64) (maxLen: int) : int option =
+    if blockVa = 0L then None
+    else
+        let hdr = Array.zeroCreate<byte> bytesBlockHeaderSize
+        if not (state.ReadGuest blockVa hdr 0 bytesBlockHeaderSize) then None
+        elif int hdr.[0] <> heapTagBytesBlock || int hdr.[1] <> bytesBlockWidthByte then None
+        else
+            let len = readI32Le (fun i -> int hdr.[i]) 4
+            if len < 0 || len > maxLen then None
+            else Some len
+
+let private bufferFromGuestString (state: RunState) (blockVa: int64) : int64 =
+    if blockVa = 0L then -1L
+    else
+        let hdr = Array.zeroCreate<byte> stringHeaderSize
+        if not (state.ReadGuest blockVa hdr 0 stringHeaderSize) then -1L
+        elif int hdr.[0] <> heapTagString then -1L
+        else
+            let rawHdr = readU32Le (fun i -> int hdr.[i]) 0
+            let units = int (rawHdr >>> 8)
+            if units = 0 then 0L
+            elif units < 0 || units > maxBuilderBytes / 2 then -1L
+            else
+                let rawBytes = Array.zeroCreate<byte> (units * 2)
+                if not (state.ReadGuest (blockVa + int64 stringHeaderSize) rawBytes 0 (units * 2)) then -1L
+                else
+                    let tmp : BuilderEntry = {
+                        Bytes = ResizeArray<byte>()
+                        Overflowed = false
+                        PendingHighSurrogate = 0
+                        Active = true
+                    }
+                    let mutable i = 0
+                    while i < units && not tmp.Overflowed do
+                        let cu = int rawBytes.[i * 2] ||| (int rawBytes.[i * 2 + 1] <<< 8)
+                        if tmp.PendingHighSurrogate <> 0 then
+                            let high = tmp.PendingHighSurrogate
+                            tmp.PendingHighSurrogate <- 0
+                            if cu >= 0xDC00 && cu <= 0xDFFF then
+                                let scalar = 0x10000 + ((high - 0xD800) <<< 10) + (cu - 0xDC00)
+                                appendUtf8Scalar tmp scalar
+                            else
+                                appendUtf8Replacement tmp
+                                if cu >= 0xD800 && cu <= 0xDBFF then
+                                    tmp.PendingHighSurrogate <- cu
+                                elif cu >= 0xDC00 && cu <= 0xDFFF then
+                                    appendUtf8Replacement tmp
+                                else
+                                    appendUtf8Scalar tmp cu
+                        elif cu >= 0xD800 && cu <= 0xDBFF then
+                            tmp.PendingHighSurrogate <- cu
+                        elif cu >= 0xDC00 && cu <= 0xDFFF then
+                            appendUtf8Replacement tmp
+                        else
+                            appendUtf8Scalar tmp cu
+                        i <- i + 1
+                    if tmp.PendingHighSurrogate <> 0 then
+                        tmp.PendingHighSurrogate <- 0
+                        appendUtf8Replacement tmp
+                    if tmp.Overflowed then -1L
+                    else int64 (bufferAlloc state.Buffers (tmp.Bytes.ToArray()))
 
 let private recordKeyHit (state: RunState) (key: string) : unit =
     state.LastKeys.[state.LastKeyPos] <- key
@@ -853,8 +951,23 @@ let dispatchSlot
                 | None ->
                     state.Log ("[VM-PROBE] browser_engine_query code=" + int64ToDec rdi)
                     0L
+        | "browser_buffer_from_string" -> bufferFromGuestString state rdi
         | "browser_buffer_length" -> int64 (bufferLength state.Buffers (int rdi))
         | "browser_buffer_u8" -> int64 (bufferU8 state.Buffers (int rdi) (int rsi))
+        | "browser_buffer_copy_bytes" ->
+            let chain = int rdi
+            let blockVa = rsi
+            let offset = int rdx
+            match tryGetBuffer state.Buffers chain, tryReadBytesBlockLength state blockVa maxInputLen with
+            | Some entry, Some blockLen when offset >= 0 && blockLen > 0 && offset < entry.Bytes.Length ->
+                let avail = entry.Bytes.Length - offset
+                let n = if blockLen < avail then blockLen else avail
+                if state.WriteGuest (blockVa + int64 bytesBlockHeaderSize) entry.Bytes offset n then
+                    int64 n
+                else
+                    state.Log ("[VM-PROBE] browser_buffer_copy_bytes writeGuest failed va=0x" + u64ToHex blockVa + " n=" + intToDec n)
+                    0L
+            | _ -> 0L
         | "browser_buffer_retain" -> int64 (bufferRetain state.Buffers (int rdi))
         | "browser_buffer_slice" -> int64 (bufferSlice state.Buffers (int rdi) (int rsi) (int rdx))
         | "browser_buffer_append" -> int64 (bufferAppend state.Buffers (int rdi) (int rsi))
@@ -862,6 +975,27 @@ let dispatchSlot
         | "browser_buffer_builder_begin" -> int64 (builderBegin state.Builders)
         | "browser_buffer_builder_code_unit" -> int64 (builderCodeUnit state.Builders (int rdi) (int rsi))
         | "browser_buffer_builder_byte" -> int64 (builderByte state.Builders (int rdi) (int rsi))
+        | "browser_buffer_builder_bytes" ->
+            let builderId = int rdi
+            let blockVa = rsi
+            let count = int rdx
+            match tryGetBuilder state.Builders builderId, tryReadBytesBlockLength state blockVa maxBuilderBytes with
+            | Some b, Some blockLen ->
+                if count < 0 || count > blockLen || b.Bytes.Count + count > maxBuilderBytes then
+                    b.Overflowed <- true
+                    0L
+                elif count = 0 then
+                    1L
+                else
+                    let tmp = Array.zeroCreate<byte> count
+                    if not (state.ReadGuest (blockVa + int64 bytesBlockHeaderSize) tmp 0 count) then
+                        state.Log ("[VM-PROBE] browser_buffer_builder_bytes readGuest failed va=0x" + u64ToHex blockVa + " count=" + intToDec count)
+                        0L
+                    else
+                        for i = 0 to count - 1 do
+                            b.Bytes.Add tmp.[i]
+                        1L
+            | _ -> 0L
         | "browser_buffer_builder_commit" -> int64 (builderCommit state.Builders state.Buffers (int rdi))
         | "browser_buffer_builder_abort" -> int64 (builderAbort state.Builders (int rdi))
         | "browser_host_now_ms"
@@ -1015,7 +1149,15 @@ let run (gate: Ring3Gate) : unit =
                         pageFreeK scratch
                         logLine "[VM-PROBE] FAIL: region stream or W^X seal failed"
                     else
-                        let state = createRunState img.InputBytes (fun () -> int64 (nowMs ())) logLine
+                        let readGuestFn va dst off len =
+                            match readGuest sb va dst off len with
+                            | Ok () -> true
+                            | Error _ -> false
+                        let writeGuestFn va src off len =
+                            match writeGuest sb va src off len with
+                            | Ok () -> true
+                            | Error _ -> false
+                        let state = createRunStateWithGuestMem img.InputBytes (fun () -> int64 (nowMs ())) logLine readGuestFn writeGuestFn
                         let mutable running = true
                         let mutable passed = false
                         while running && state.TotalSyscalls < maxSyscalls do

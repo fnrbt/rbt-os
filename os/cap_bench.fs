@@ -12,7 +12,10 @@ let private SyscallWarmup = 16
 let private BlockIters = 1000
 
 [<Literal>]
-let private BlockPoolTotalBlocks = 1024
+let private BlockVolBlocks = 128
+
+[<Literal>]
+let private BlockPoolTotalBlocks = 256
 
 [<Literal>]
 let private PkgIters = 500
@@ -124,7 +127,7 @@ let private benchBlockLease () : bool =
     match BlockLease.format backend 2 with
     | BlockLease.Err _ -> fail "block_lease format failed"
     | BlockLease.Ok pool ->
-        match BlockLease.createVolume pool BlockIters BlockIters with
+        match BlockLease.createVolume pool BlockVolBlocks BlockVolBlocks with
         | BlockLease.Err _ -> fail "block_lease createVolume failed"
         | BlockLease.Ok owner ->
             match BlockLease.delegateSession owner true with
@@ -150,7 +153,7 @@ let private benchBlockLease () : bool =
                     let wrStart = cycles ()
                     let mutable i = 0
                     while ok && i < BlockIters do
-                        match BlockLease.writeBlock sess i wrBuf 0 with
+                        match BlockLease.writeBlock sess (i % BlockVolBlocks) wrBuf 0 with
                         | BlockLease.Ok () -> ()
                         | BlockLease.Err _ -> ok <- false
                         i <- i + 1
@@ -158,7 +161,7 @@ let private benchBlockLease () : bool =
                     let rdStart = cycles ()
                     i <- 0
                     while ok && i < BlockIters do
-                        match BlockLease.readBlock sess i rdBuf 0 with
+                        match BlockLease.readBlock sess (i % BlockVolBlocks) rdBuf 0 with
                         | BlockLease.Ok () -> ()
                         | BlockLease.Err _ -> ok <- false
                         i <- i + 1

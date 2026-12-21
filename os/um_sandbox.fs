@@ -228,6 +228,7 @@ and Sandbox = {
     mutable PageCount: int
     mutable Alive: bool
     mutable Running: bool
+    mutable InSyscall: bool
     mutable Mark: int
     Threads: ResizeArray<SandboxThread>
     mutable NextThreadId: int
@@ -238,6 +239,7 @@ and Sandbox = {
     mutable Root: KPtr
     mutable State: KPtr
     mutable Gate: Ring3Gate option
+    mutable SyncedSupervisorEpoch: int64
 #endif
 }
 
@@ -459,12 +461,51 @@ let mintAdopt
 let revokeAdopt (cap: AdoptCap) : unit =
     cap.Active <- false
 
+#if !HOST_TEST
+// Gate-resident register state cache (BSP-pinned Ring3Gate).
+// When the same sandbox/thread resumes consecutively on the same gate with no
+// intervening `umResumeWithTls` or yield, `gate.Ring3State` already holds its
+// live registers, FXSAVE64 image, and CR3 — skipping both 688-byte `kCopy` calls.
+let mutable private gateOwnerState : KPtr = kptrNull
+let mutable private gateOwnerRing3State : KPtr = kptrNull
+let mutable private gateOwnerGen : int64 = 0L
+let mutable private gateOwnerEntry : CodePtr = codeOf 0L
+let mutable private gateFlushRegistered : bool = false
+
+let private flushGateOwnerState () : unit =
+    if gateOwnerState <> kptrNull && gateOwnerRing3State <> kptrNull then
+        kCopy gateOwnerState gateOwnerRing3State 688<bytes>
+    gateOwnerState <- kptrNull
+    gateOwnerRing3State <- kptrNull
+    gateOwnerGen <- 0L
+    gateOwnerEntry <- codeOf 0L
+
+let private invalidateGateOwnerIf (state: KPtr) : unit =
+    if state <> kptrNull && gateOwnerState = state then
+        gateOwnerState <- kptrNull
+        gateOwnerRing3State <- kptrNull
+        gateOwnerGen <- 0L
+        gateOwnerEntry <- codeOf 0L
+
+let private ensureGateFlushHook () : unit =
+    if not gateFlushRegistered then
+        umGateFlushHook <- flushGateOwnerState
+        gateFlushRegistered <- true
+
+let private syncSupervisorIfNeeded (sb: Sandbox) : unit =
+    let epoch = pageKernelMapEpoch
+    if sb.SyncedSupervisorEpoch <> epoch then
+        umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) sb.Root
+        sb.SyncedSupervisorEpoch <- epoch
+#endif
+
 /// Free a sandbox's backing pages, kill all live threads, bump generation, and mark it dead.
 /// Does NOT touch owner accounting.
 let private reapSandboxPages (sb: Sandbox) : int =
     if sb.Alive then
         sb.Alive <- false
         sb.Running <- false
+        sb.InSyscall <- false
         sb.Generation <- sb.Generation + 1L
         sb.FaultUpcallVa <- None
         sb.InFaultUpcall <- false
@@ -477,6 +518,7 @@ let private reapSandboxPages (sb: Sandbox) : int =
             | ThreadState.Exited _ | ThreadState.Killed -> ()
 #if !HOST_TEST
             if th.HwState <> kptrNull then
+                invalidateGateOwnerIf th.HwState
                 pageFreeK th.HwState
                 th.HwState <- kptrNull
 #endif
@@ -499,6 +541,7 @@ let private reapSandboxPages (sb: Sandbox) : int =
             umFreeUserTable sb.Root 4
             sb.Root <- kptrNull
         if sb.State <> kptrNull then
+            invalidateGateOwnerIf sb.State
             pageFreeK sb.State
             sb.State <- kptrNull
         for i = 0 to sb.Regions.Count - 1 do
@@ -845,6 +888,7 @@ let spawn
                     PageCount = totalPages
                     Alive = true
                     Running = false
+                    InSyscall = false
                     Mark = 0
                     Threads = ResizeArray<SandboxThread>()
                     NextThreadId = 1
@@ -939,6 +983,7 @@ let spawn
                                 PageCount = totalPages
                                 Alive = true
                                 Running = false
+                                InSyscall = false
                                 Mark = 0
                                 Threads = ResizeArray<SandboxThread>()
                                 NextThreadId = 1
@@ -948,6 +993,7 @@ let spawn
                                 Root = root
                                 State = state
                                 Gate = d.Gate
+                                SyncedSupervisorEpoch = pageKernelMapEpoch
                             }
                             d.UsedPages <- d.UsedPages + totalPages
                             d.UsedSandboxes <- d.UsedSandboxes + 1
@@ -1311,6 +1357,7 @@ let exitThread (th: SandboxThread) (code: int64) : unit =
         th.FsBase <- 0L
 #if !HOST_TEST
         if th.HwState <> kptrNull then
+            invalidateGateOwnerIf th.HwState
             pageFreeK th.HwState
             th.HwState <- kptrNull
 #endif
@@ -1386,7 +1433,7 @@ let futexWake (sb: Sandbox) (wordVa: int64) (maxWake: int) : Result<int, Sandbox
 /// Read guest memory from a stopped sandbox with full bounds and mapping validation.
 let readGuest (sb: Sandbox) (userVa: int64) (dst: byte[]) (dstOff: int) (len: int) : Result<unit, SandboxError> =
     if not sb.Alive then Error Revoked
-    elif sb.Running then Error Denied
+    elif sb.Running && not sb.InSyscall then Error Denied
     elif len < 0 || dstOff < 0 || dstOff > dst.Length - len then Error InvalidAddress
     else
         match validateGuestRange sb userVa len false with
@@ -1414,7 +1461,7 @@ let readGuest (sb: Sandbox) (userVa: int64) (dst: byte[]) (dstOff: int) (len: in
 /// Rejects writes to `CodeRx` and `DualCodeWx` regions to preserve W^X.
 let writeGuest (sb: Sandbox) (userVa: int64) (src: byte[]) (srcOff: int) (len: int) : Result<unit, SandboxError> =
     if not sb.Alive then Error Revoked
-    elif sb.Running then Error Denied
+    elif sb.Running && not sb.InSyscall then Error Denied
     elif len < 0 || srcOff < 0 || srcOff > src.Length - len then Error InvalidAddress
     else
         match validateGuestRange sb userVa len true with
@@ -1446,53 +1493,71 @@ let resumeWithGate (gate: Ring3Gate) (sb: Sandbox) (onSyscall: SyscallHandler) :
     if not sb.Alive || sb.Root = kptrNull || sb.State = kptrNull then Killed
     elif sb.Running then Faulted (-1, 0L, 0L)
     else
+        ensureGateFlushHook ()
         sb.Running <- true
         let mutable resultStop : SandboxStop option = None
         while resultStop = None do
             if not sb.Alive then
                 resultStop <- Some Killed
             else
-                umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) sb.Root
+                syncSupervisorIfNeeded sb
+                let targetState = sb.State
                 let wasEnabled = irqSaveDisable ()
-                kCopy gate.Ring3State sb.State 688<bytes>
+                if gateOwnerState <> targetState || gateOwnerGen <> sb.Generation || gateOwnerEntry <> gate.Ring3Entry || gateOwnerRing3State <> gate.Ring3State then
+                    flushGateOwnerState ()
+                    kCopy gate.Ring3State targetState 688<bytes>
+                    gateOwnerState <- targetState
+                    gateOwnerRing3State <- gate.Ring3State
+                    gateOwnerGen <- sb.Generation
+                    gateOwnerEntry <- gate.Ring3Entry
                 let reason = ring3Dispatch gate
-                kCopy sb.State gate.Ring3State 688<bytes>
                 if reason = 3 then
-                    kWr64 sb.State faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
-                    if kRd64 sb.State faultVectorOff = 14L then
-                        kWr64 sb.State faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
-                        kWr64 sb.State faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                    kCopy targetState gate.Ring3State 688<bytes>
+                    kWr64 targetState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
+                    if kRd64 targetState faultVectorOff = 14L then
+                        kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
+                        kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                    invalidateGateOwnerIf targetState
+                elif reason = 2 then
+                    flushGateOwnerState ()
                 irqRestore wasEnabled
                 if reason = 1 then
-                    let rax = kRd64 sb.State 0<bytes>
-                    let rdi = kRd64 sb.State 40<bytes>
-                    let rsi = kRd64 sb.State 32<bytes>
-                    let rdx = kRd64 sb.State 24<bytes>
-                    let r10 = kRd64 sb.State 80<bytes>
-                    let r8  = kRd64 sb.State 64<bytes>
-                    let r9  = kRd64 sb.State 72<bytes>
+                    let gs = gate.Ring3State
+                    let rax = kRd64 gs 0<bytes>
+                    let rdi = kRd64 gs 40<bytes>
+                    let rsi = kRd64 gs 32<bytes>
+                    let rdx = kRd64 gs 24<bytes>
+                    let r10 = kRd64 gs 80<bytes>
+                    let r8  = kRd64 gs 64<bytes>
+                    let r9  = kRd64 gs 72<bytes>
+                    sb.InSyscall <- true
                     let ret = onSyscall rax rdi rsi rdx r10 r8 r9
+                    sb.InSyscall <- false
                     if sb.Alive && sb.State <> kptrNull then
-                        kWr64 sb.State 0<bytes> ret
+                        if gateOwnerState = targetState && gateOwnerRing3State = gs then
+                            kWr64 gs 0<bytes> ret
+                        else
+                            kWr64 sb.State 0<bytes> ret
                     resultStop <- Some (SyscallReturn ret)
                 elif reason = 2 then
                     yield_ ()
                 elif reason = 3 then
-                    let vec = int (kRd64 sb.State faultVectorOff)
-                    let err = kRd64 sb.State faultErrorOff
-                    let faultVa = kRd64 sb.State faultAddrOff
+                    let vec = int (kRd64 targetState faultVectorOff)
+                    let err = kRd64 targetState faultErrorOff
+                    let faultVa = kRd64 targetState faultAddrOff
                     if vec = 14 then
                         match simulateFaultDelivery sb faultVa err with
                         | DeliverToUpcall (handlerVa, fva, ferr) ->
-                            kWr64 sb.State 40<bytes> fva
-                            kWr64 sb.State 32<bytes> ferr
-                            kWr64 sb.State 128<bytes> handlerVa
-                            kWr64 sb.State 136<bytes> 0x202L
+                            kWr64 targetState 40<bytes> fva
+                            kWr64 targetState 32<bytes> ferr
+                            kWr64 targetState 128<bytes> handlerVa
+                            kWr64 targetState 136<bytes> 0x202L
                         | PropagateFault ->
                             resultStop <- Some (Faulted (vec, err, faultVa))
                     else
                         resultStop <- Some (Faulted (vec, err, faultVa))
                 else
+                    flushGateOwnerState ()
                     resultStop <- Some (Faulted (-2, int64 reason, 0L))
         sb.Running <- false
         match resultStop with
@@ -1513,6 +1578,7 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: SandboxThread) (onSyscall: Sysca
         | ThreadState.Killed -> Killed
         | ThreadState.BlockedOnFutex _ -> Faulted (-1, 0L, 0L)
         | ThreadState.Ready ->
+            ensureGateFlushHook ()
             sb.Running <- true
             let mutable resultStop : SandboxStop option = None
             while resultStop = None do
@@ -1524,51 +1590,68 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: SandboxThread) (onSyscall: Sysca
                     | ThreadState.Killed -> resultStop <- Some Killed
                     | ThreadState.BlockedOnFutex _ -> resultStop <- Some (Faulted (-1, 0L, 0L))
                     | ThreadState.Ready ->
-                        umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) sb.Root
+                        syncSupervisorIfNeeded sb
+                        let targetState = th.HwState
                         let fs = th.FsBase
                         let wasEnabled = irqSaveDisable ()
-                        kCopy gate.Ring3State th.HwState 688<bytes>
+                        if gateOwnerState <> targetState || gateOwnerGen <> th.Generation || gateOwnerEntry <> gate.Ring3Entry || gateOwnerRing3State <> gate.Ring3State then
+                            flushGateOwnerState ()
+                            kCopy gate.Ring3State targetState 688<bytes>
+                            gateOwnerState <- targetState
+                            gateOwnerRing3State <- gate.Ring3State
+                            gateOwnerGen <- th.Generation
+                            gateOwnerEntry <- gate.Ring3Entry
                         let savedFs = if fs <> 0L then hwReadMsr 0xC0000100 else 0L
                         if fs <> 0L then hwWriteMsr 0xC0000100 fs
                         let reason = ring3Dispatch gate
                         if fs <> 0L then hwWriteMsr 0xC0000100 savedFs
-                        kCopy th.HwState gate.Ring3State 688<bytes>
                         if reason = 3 then
-                            kWr64 th.HwState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
-                            if kRd64 th.HwState faultVectorOff = 14L then
-                                kWr64 th.HwState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
-                                kWr64 th.HwState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                            kCopy targetState gate.Ring3State 688<bytes>
+                            kWr64 targetState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
+                            if kRd64 targetState faultVectorOff = 14L then
+                                kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
+                                kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                            invalidateGateOwnerIf targetState
+                        elif reason = 2 then
+                            flushGateOwnerState ()
                         irqRestore wasEnabled
                         if reason = 1 then
-                            let rax = kRd64 th.HwState 0<bytes>
-                            let rdi = kRd64 th.HwState 40<bytes>
-                            let rsi = kRd64 th.HwState 32<bytes>
-                            let rdx = kRd64 th.HwState 24<bytes>
-                            let r10 = kRd64 th.HwState 80<bytes>
-                            let r8  = kRd64 th.HwState 64<bytes>
-                            let r9  = kRd64 th.HwState 72<bytes>
+                            let gs = gate.Ring3State
+                            let rax = kRd64 gs 0<bytes>
+                            let rdi = kRd64 gs 40<bytes>
+                            let rsi = kRd64 gs 32<bytes>
+                            let rdx = kRd64 gs 24<bytes>
+                            let r10 = kRd64 gs 80<bytes>
+                            let r8  = kRd64 gs 64<bytes>
+                            let r9  = kRd64 gs 72<bytes>
+                            sb.InSyscall <- true
                             let ret = onSyscall rax rdi rsi rdx r10 r8 r9
+                            sb.InSyscall <- false
                             if sb.Alive && th.HwState <> kptrNull then
-                                kWr64 th.HwState 0<bytes> ret
+                                if gateOwnerState = targetState && gateOwnerRing3State = gs then
+                                    kWr64 gs 0<bytes> ret
+                                else
+                                    kWr64 th.HwState 0<bytes> ret
                             resultStop <- Some (SyscallReturn ret)
                         elif reason = 2 then
                             yield_ ()
                         elif reason = 3 then
-                            let vec = int (kRd64 th.HwState faultVectorOff)
-                            let err = kRd64 th.HwState faultErrorOff
-                            let faultVa = kRd64 th.HwState faultAddrOff
+                            let vec = int (kRd64 targetState faultVectorOff)
+                            let err = kRd64 targetState faultErrorOff
+                            let faultVa = kRd64 targetState faultAddrOff
                             if vec = 14 then
                                 match simulateFaultDelivery sb faultVa err with
                                 | DeliverToUpcall (handlerVa, fva, ferr) ->
-                                    kWr64 th.HwState 40<bytes> fva
-                                    kWr64 th.HwState 32<bytes> ferr
-                                    kWr64 th.HwState 128<bytes> handlerVa
-                                    kWr64 th.HwState 136<bytes> 0x202L
+                                    kWr64 targetState 40<bytes> fva
+                                    kWr64 targetState 32<bytes> ferr
+                                    kWr64 targetState 128<bytes> handlerVa
+                                    kWr64 targetState 136<bytes> 0x202L
                                 | PropagateFault ->
                                     resultStop <- Some (Faulted (vec, err, faultVa))
                             else
                                 resultStop <- Some (Faulted (vec, err, faultVa))
                         else
+                            flushGateOwnerState ()
                             resultStop <- Some (Faulted (-2, int64 reason, 0L))
             sb.Running <- false
             match resultStop with
@@ -1590,7 +1673,9 @@ let resume (sb: Sandbox) (onSyscall: SyscallHandler) : SandboxStop =
     elif sb.Running then Faulted (-1, 0L, 0L)
     else
         sb.Running <- true
+        sb.InSyscall <- true
         let ret = onSyscall 0L 0L 0L 0L 0L 0L 0L
+        sb.InSyscall <- false
         sb.Running <- false
         SyscallReturn ret
 #endif

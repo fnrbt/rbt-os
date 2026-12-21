@@ -838,6 +838,34 @@ let testThreadFsBaseAndCleanup () =
     check "ct1 killed and fsBase cleared by revokeDomain" (ct1.State = ThreadState.Killed && ct1.FsBase = 0L)
     check "root usedThreads restored after child revoke" (root.UsedThreads = 0)
 
+let testInSyscallGuestAccess () =
+    let root = createRoot 16 2
+    let data = { UserVa = dataBase; Pages = 1; Kind = PrivateRwNx; InitialBytes = None }
+    let code = { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0x0Fuy; 0x05uy |] }
+    let sb = expectOk "spawn syscall-rw sb" (spawn root [| code; data |] codeBase defaultStackVa)
+    let mutable readOk = false
+    let mutable writeOk = false
+    let mutable reenterBlocked = false
+    let mutable sawPayload = 0uy
+    expectOk "pre-seed guest byte" (writeGuest sb dataBase [| 0x42uy |] 0 1)
+    let stop =
+        resume sb (fun _ _ _ _ _ _ _ ->
+            let inBuf = Array.zeroCreate<byte> 1
+            readOk <- (readGuest sb dataBase inBuf 0 1 = Ok ())
+            sawPayload <- inBuf.[0]
+            writeOk <- (writeGuest sb dataBase [| 0x99uy |] 0 1 = Ok ())
+            reenterBlocked <- (resume sb (fun _ _ _ _ _ _ _ -> 0L) = Faulted (-1, 0L, 0L))
+            77L)
+    check "syscall returned 77" (stop = SyscallReturn 77L)
+    check "readGuest allowed inside onSyscall" (readOk && sawPayload = 0x42uy)
+    check "writeGuest allowed inside onSyscall" writeOk
+    check "re-entrant resume blocked inside onSyscall" reenterBlocked
+    check "InSyscall cleared after resume" (not sb.InSyscall && not sb.Running)
+    let outBuf = Array.zeroCreate<byte> 1
+    expectOk "readGuest after syscall" (readGuest sb dataBase outBuf 0 1)
+    check "guest byte updated by writeGuest in onSyscall" (outBuf.[0] = 0x99uy)
+    revokeDomain root
+
 testDeriveAndBudget ()
 testSpawnValidation ()
 testDualCodeAndGuestMemory ()
@@ -852,6 +880,7 @@ testFaultUpcall ()
 testDynamicWxAndSeal ()
 testHighCanonicalUserVas ()
 testThreadFsBaseAndCleanup ()
+testInSyscallGuestAccess ()
 
 printfn "PASS=%d FAIL=%d" passed failed
 if failed > 0 then exit 1
