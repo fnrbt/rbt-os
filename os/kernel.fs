@@ -170,8 +170,9 @@ let private liveWeb = nativeWeb && home && fwcfgFind "opt/fsc/browser-live" <> 0
 let private mediaProbe = fwcfgFind "opt/fsc/media-probe" <> 0
 let private sandboxProbe = fwcfgFind "opt/fsc/sandbox-probe" <> 0
 let private palProbe = fwcfgFind "opt/fsc/pal-probe" <> 0
+let private vmProbe = fwcfgFind "opt/fsc/vm-probe" <> 0
 let private wallClock = if home || web then DesktopHost.bootClock (ioPortOf 0x70) else 0L
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || sandboxProbe || palProbe) stormLevel
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || sandboxProbe || palProbe || vmProbe) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -1082,6 +1083,7 @@ if sandboxProbe then SandboxProbe.run userBoot.Gate
 if palProbe then
     let struct (palElf, palSize) = fwBootPages "opt/fsc/pal-guest" 256<pages>
     PalProbe.run userBoot.Gate palElf palSize
+if vmProbe then VmProbe.run userBoot.Gate
 if web && not rootEnv then
     let struct (client, _) = webLane
     BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage
