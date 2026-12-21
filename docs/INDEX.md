@@ -1,0 +1,85 @@
+# rbt-os Documentation Index
+
+Central outline for `rbt-os` documentation. Design chapters come first; usage and developer guides will be filled in as interfaces stabilize.
+
+Existing documents are linked directly. Planned sections carry brief topic notes and source pointers.
+
+---
+
+## 1. Core Capability Model & Process / Domain Tree
+- **No ambient authority:** processes receive only explicit, revocable capability grants from their launcher.
+- **Hierarchical `Domain` tree** ([`os/um_sandbox.fs`](../os/um_sandbox.fs)):
+  - `derive`: carves memory and sandbox budgets strictly from parent, attenuates rights (`CanDerive`, `CanSpawn`, `CanHandover`).
+  - **Default lifetime:** children die with their parent via transitive cascade teardown.
+  - **`AdoptCap` reparenting** (`mintAdopt`, `reparentSandbox`, `reparentDomain`): cycle-checked, budgeted transfer into another live `Domain` that explicitly consents.
+  - **`handover` self-replacement:** atomically promotes a direct child into the caller's seat while retiring the caller and reaping siblings (gated by `CanHandover`).
+- **App vs. instance lifetime:** the kernel enforces process/session teardown only; Home/desktop composes installed app and profile lifetimes out of durable leases and ephemeral session grants ([`os/root_env.fs`](../os/root_env.fs), [`docs/native-apps-and-graphics.md`](native-apps-and-graphics.md)).
+
+## 2. IPC & Capability RPC
+- **`CapRpc`** ([`os/cap_rpc.fs`](../os/cap_rpc.fs)): typed, generation-safe capability invocation, method discovery, pipelining, and opaque handle transfer over kernel endpoints (no ambient registry or global namespace).
+- **`AppCaps`** ([`os/app_caps.fs`](../os/app_caps.fs)): format-agnostic bounded, generation-tagged capability port (`CapPort`) for dynamically loaded `.rbo` apps (`Net`, `BlockLease`, `VfsScope`, `UmSandbox`, `Gpu`, `Audio`, `Fonts`, `TrustAnchors`, `Clock`, `Custom`).
+- **Case study — Dinah as dynamic RPC usage** ([`docs/native-apps-and-graphics.md`](native-apps-and-graphics.md), [`os/env_app.fs`](../os/env_app.fs), [`user/dinah/`](../user/dinah/)):
+  - Dynamic method-signature discovery by name over `CapRpc` (`describe`, `lookup`, `invoke`).
+  - Separating `open` (remote worker handle) vs. `load` (local scalar call, never exposing native pointers to ring-3).
+  - Lifetime across moving GC collections and table reuse, plus signed 63-bit payloads distinct from error status.
+
+## 3. Dynamic Loading & Packages
+- **`.rbo` multi-library dynamic loader** ([`os/rbo.fs`](../os/rbo.fs), [`os/managed_link.fs`](../os/managed_link.fs)):
+  - `ManagedLink.prepareBundle` (1–32 dynamically named guest `.rbo` libraries + stubs/runtime, exact per-guest `__rbt_functable` and `.rodata` slices, cross-guest exported resolution, duplicate/forward-dependency/safepoint checks).
+  - Zero hard-coded HTTP/TLS/app logic in the OS kernel; libraries (`rbt-http`, `rbt-tls`, `rbt-crypto`, `Rbt.Stdlib`) load as ordinary `.rbo` packages.
+- **Root `Packages` provider (owned by Home/distro, never the kernel):**
+  - Content-addressed immutable store (Nix-store model without ambient `/nix/store` paths). Any parent or nested desktop can run its own provider over a `BlockLease`.
+  - **Runtime read-only interface (`Packages/1`):** `resolve` (closure-scoped), `manifest`, `list`, `openAsset` → immutable zero-copy `FrozenBuf` (plus optional read-only `VfsScope` projection).
+  - **Admin write interface (`PackageStoreAdmin/1`, installer-only):** `stage` (writable scratch), `commit` (seal immutable + content-addressed), `bind` (atomic profile closure switch / rollback).
+- **Wrapping language package managers** (planned design note):
+  - Cleanly hostable read-only runtime + install-time commit: native `rbt` (`.rbo`), `.NET` / NuGet (`AssemblyLoadContext` + TPA over `Packages/1`), JS / ESM / Deno / pnpm, Python (`uv` / wheels via `MetaPathFinder` / `zipimport`), JVM (`.jar` `ClassLoader`), Rust (`cargo`), Go (`go mod`), Wasm components.
+  - Requiring a builder sandbox (cannot run with ambient authority): `apt`/`dpkg`/`rpm`/`pacman` (assume mutable global `/usr`), live self-mutating installs (`pip install` / `npm install -g` / `conda` in place), and build-on-install native hooks (`node-gyp`, C `sdist`, arbitrary `postinstall` scripts).
+
+## 4. Storage & Persistence
+- **Why raw blocks for databases:** apps like IndexedDB, B+ trees, WAL stores, and HTTP caches map directly to 4 KiB blocks without double-journaling over a filesystem.
+- **`BlockLease`** ([`os/block_lease.fs`](../os/block_lease.fs)): crash-safe double-buffered superblock + metadata table (IEEE CRC-32), zero-on-alloc/free, `Pool` / `OwnerGrant` (Home) vs. revocable `SessionGrant` (running instance), plus RAM backend for ephemeral/private sessions.
+- **`BlockPool`** ([`os/block_pool.fs`](../os/block_pool.fs)): persistent named volume catalog stored on reserved volume `1L` (`provisionVolume`, `openOwner`, `uninstallVolume` with immediate session revocation and block reclamation).
+- **`VfsScope`** ([`os/vfs_scope.fs`](../os/vfs_scope.fs)): capability-scoped per-process directory/file service over transactional JFS (strict containment, narrowing, byte/entry quotas, generation revocation) for user-visible files, downloads, and compatibility projections.
+
+## 5. Foreign & Untrusted Runtimes
+- **Format-agnostic ring-3 execution** ([`os/um_sandbox.fs`](../os/um_sandbox.fs), [`os/usermode.fs`](../os/usermode.fs), [`os/um_section.fs`](../os/um_section.fs)):
+  - Kernel has no ELF/PE/`BLV4SNAP` loader policy; launchers map `CodeRx`, `DualCodeWx` (host RW alias / guest RX-only hardware W^X), and `PrivateRwNx` pages and handle `syscall` traps.
+- **Browser Document VM (`BLV4SNAP`)** (owned by the `browser` repo: `browser/platform/src/SnapshotLoader.fs`): unified F# HTML/CSS/DOM/layout/paint + JS + Wasm heap with `ImportSlots` syscall trampolines.
+- **Freestanding C runtime (`user/libc`)** ([`user/libc/build.sh`](../user/libc/build.sh), [`user/libc/runtime.c`](../user/libc/runtime.c)): portable musl subset (zero Linux syscall emulation) currently linking the isolated `rbt-media` AVIF/JXL/video worker ([`user/media/`](../user/media/)).
+- **`.NET` on `rbt-os`** (planned design note): CoreCLR / NativeAOT as an ordinary ring-3 package over `UmSandbox` (requires multi-thread shared CR3 + `futex`, dynamic page `protect` + `#PF` upcall, W^X commit), minimal capability PAL, `AssemblyLoadContext` over `Packages/1`, and capability-backed `System.Native` (`VfsScope`, `netsvc`).
+
+## 6. Graphics, Compositor, Input, Audio & Media
+- [native-apps-and-graphics.md](native-apps-and-graphics.md) — native F# apps, Home/nested desktops, recursive graphics, display vs. render grants.
+- Render-grant seam: [`os/gpu_render_seam.fs`](../os/gpu_render_seam.fs), compositor [`os/gpu_comp.fs`](../os/gpu_comp.fs), media worker [`os/media.fs`](../os/media.fs).
+- Hardware roadmaps & testing:
+  - [amd_gpu_roadmap.md](amd_gpu_roadmap.md)
+  - [intel_roadmap.md](intel_roadmap.md)
+  - [fake_gpu_qemu.md](fake_gpu_qemu.md)
+
+## 7. Networking
+- OS layer exposes capability-scoped transport only (`netsvc`, TCP, IPv6, UDP, DNS, NIC drivers).
+- Protocol libraries (`rbt-http`, `rbt-tls`, `rbt-crypto`, `rbt-webrtc`) are standalone F# libraries kept in lockstep between Forge releases and any pinned/sibling consumers — not OS internals.
+- *(Cleanup note: legacy static `os/web_*` / `os/browser_app.fs` / `rbt-tls` entries in `os/files.txt` remain to be retired once dynamic `.rbo` app loading replaces them.)*
+
+## 8. Compatibility & Virtualization
+- **NT Compatibility Subsystem** ([`os/nt_session.fs`](../os/nt_session.fs), [`os/nt_services.fs`](../os/nt_services.fs), [`os/nt_vfs_bridge.fs`](../os/nt_vfs_bridge.fs), [`user/nt/`](../user/nt/)):
+  - Scoped `VfsScope` directory bridge with strict NT path normalization (`\??\`, drive/UNC/ADS/traversal rejection).
+  - 4 KiB `BlockLease` → 512-byte sector `DesktopDisk` adapter and deterministic teardown on `NtSession.retire`.
+  - [win32-reactivity.md](win32-reactivity.md) — Win32 UI / reactivity design notes.
+- **Hypervisor** ([`os/vmx.fs`](../os/vmx.fs), [`os/hv_*.fs`](../os/)):
+  - Planned design chapter: VMX architecture, authority protocol, device assignment/IOMMU, virtual PCI/virtio/audio/input/GPU/network transports, COW block layers, and guest composition.
+
+## 9. Runtime, Compiler & Hardware Foundations
+- [BOOTSTRAP.md](BOOTSTRAP.md) — build graph, pinned toolchain, and bootstrap flow.
+- [x86-gc.md](x86-gc.md) — x86-64 moving GC layout and safepoint design.
+- [globals-design.md](globals-design.md) — per-process state and eliminating ambient globals.
+- [dispatch_dump_format.md](dispatch_dump_format.md) — scheduler/dispatch dump format.
+- [review-notes.md](review-notes.md) — review notes and architectural invariants.
+- [handoff/](handoff/) — historical track handoff notes.
+
+## 10. Usage & Developer Guides *(Planned)*
+- Building `BOOTX64.EFI` and running live QEMU/KVM tests (local & `vst`).
+- Writing and publishing a native `.rbo` F# app and multi-library bundle.
+- Provisioning Home catalogs, `BlockPool` volumes, `VfsScope` grants, and `Packages/1` closures.
+- Porting and packaging a foreign runtime / language package manager inside `UmSandbox`.
+- Debugging faults, GC pauses, IPC/capability denials, and GPU/network traces.
