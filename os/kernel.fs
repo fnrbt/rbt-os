@@ -159,7 +159,8 @@ let private dinahProbe = fwcfgFind "opt/fsc/dinah" <> 0
 let private rootEnv = fwcfgFind "opt/fsc/root-env" <> 0
 let private rootPair = rootEnv && dinahProbe
 let private widget = rootPair || (dinahProbe && fwcfgFind "opt/fsc/wisp" <> 0)
-let private web = fwcfgFind "opt/fsc/browser" <> 0
+let private vmLiveUrl = fwcfgFind "opt/fsc/browser-vm-url" <> 0
+let private web = fwcfgFind "opt/fsc/browser" <> 0 || vmLiveUrl
 let private home = fwcfgFind "opt/fsc/home" <> 0
 let private directEditor = fwcfgFind "opt/fsc/direct-editor" <> 0
 let private appDesktop = nativeApps || widget || web || home || directEditor
@@ -173,7 +174,7 @@ let private palProbe = fwcfgFind "opt/fsc/pal-probe" <> 0
 let private vmProbe = fwcfgFind "opt/fsc/vm-probe" <> 0
 let private capBench = fwcfgFind "opt/fsc/cap-bench" <> 0
 let private wallClock = if home || web then DesktopHost.bootClock (ioPortOf 0x70) else 0L
-let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || sandboxProbe || palProbe || vmProbe || capBench) stormLevel
+let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || sandboxProbe || palProbe || vmProbe || vmLiveUrl || capBench) stormLevel
 let private hvInput = hvBoot ()
 let private mixedDesktop =
     match hvInput with
@@ -1078,7 +1079,8 @@ if componentProbe then umComponentStart userBoot.Gate
 // One immutable engine image for the initial browser and any launches from Home.
 let private browserImage = if nativeWeb then BrowserApp.readGuest () else noFrozenBuf
 let private decoderImage = if liveWeb || mediaProbe then Media.readGuest () else noFrozenBuf
-let private browserCa = if liveWeb then BrowserApp.readTrustAnchors () else noFrozenBuf
+let private browserCa = if liveWeb || vmLiveUrl then BrowserApp.readTrustAnchors () else noFrozenBuf
+let private vmLiveImage = if vmLiveUrl then VmProbe.readImage () else noFrozenBuf
 if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
 if sandboxProbe then SandboxProbe.run userBoot.Gate
 if palProbe then
@@ -1091,7 +1093,10 @@ if palProbe then
     PalProbe.run userBoot.Gate palElf palSize
 if vmProbe then VmProbe.run userBoot.Gate
 if capBench then CapBench.run userBoot.Gate
-if web && not rootEnv then
+if vmLiveUrl && not rootEnv then
+    let struct (client, _) = webLane
+    BrowserApp.startVmLive userBoot.Gate wallClock client network.web browserCa vmLiveImage (BrowserApp.readVmUrl ()) |> ignore
+elif web && not rootEnv then
     let struct (client, _) = webLane
     BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage
 if dinahProbe && not rootEnv then
@@ -1196,6 +1201,7 @@ elif rootEnv then
 if not (rootEnv && web) then bufFrozenRelease browserImage
 bufFrozenRelease decoderImage
 bufFrozenRelease browserCa
+bufFrozenRelease vmLiveImage
 let recTriggerRing = recBoot recPlan recVfsRing
 startFirmwareTest storageBoot.Started firmware.Test
 

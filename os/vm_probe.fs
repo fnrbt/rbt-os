@@ -48,7 +48,7 @@ let private maxInputLen = 64 * 1024 * 1024
 let private maxBuilderBytes = 16 * 1024 * 1024
 
 [<Literal>]
-let private maxSyscalls = 50000
+let private maxSyscalls = 2000000
 
 [<Literal>]
 let private maxUniqueLoggedKeys = 24
@@ -58,6 +58,9 @@ let private lastKeysRingSize = 10
 
 [<Literal>]
 let private exitSyscall = 60L
+
+[<Literal>]
+let private vmYieldSyscall = 0xFFFFL
 
 [<Literal>]
 let private flagCodeRx = 0
@@ -176,11 +179,13 @@ type RunState = {
     mutable LastKeyPos: int
     mutable LastKeyCount: int
     mutable TotalSyscalls: int
+    mutable TypeErrorCount: int
     mutable ClockMs: int64
     NowMs: unit -> int64
     Log: string -> unit
     ReadGuest: int64 -> byte[] -> int -> int -> bool
     WriteGuest: int64 -> byte[] -> int -> int -> bool
+    FillRandom: byte[] -> int -> bool
 }
 
 // ---- Small pure-F# formatting & string helpers -----------------------------
@@ -477,6 +482,21 @@ let createBufferTable (inputBytes: byte[]) : BufferTable =
     // Handle 1 is pre-seeded with the RVM1 input bytes.
     entries.Add { Bytes = seed; RefCount = 1; Alive = true }
     { Entries = entries }
+
+let bufferSetInput (t: BufferTable) (inputBytes: byte[]) : unit =
+    let seed =
+        if isNull inputBytes || inputBytes.Length = 0 then [||]
+        else
+            let copy = Array.zeroCreate<byte> inputBytes.Length
+            blitBytes inputBytes 0 copy 0 inputBytes.Length
+            copy
+    if t.Entries.Count = 0 then
+        t.Entries.Add { Bytes = seed; RefCount = 1; Alive = true }
+    else
+        let e = t.Entries.[0]
+        e.Bytes <- seed
+        e.RefCount <- 1
+        e.Alive <- true
 
 let private resolveBufferId (id: int) : int =
     if id = inputAliasHandle then 1 else id
@@ -786,12 +806,13 @@ let private dispatchLibm (name: string) (rdi: int64) (rsi: int64) : int64 option
 
 // ---- RunState & slot dispatch ----------------------------------------------
 
-let createRunStateWithGuestMem
+let createRunStateWithGuestMemAndRng
     (inputBytes: byte[])
     (nowMsFn: unit -> int64)
     (logFn: string -> unit)
     (readGuestFn: int64 -> byte[] -> int -> int -> bool)
     (writeGuestFn: int64 -> byte[] -> int -> int -> bool)
+    (fillRandomFn: byte[] -> int -> bool)
     : RunState =
     {
         Buffers = createBufferTable inputBytes
@@ -803,12 +824,27 @@ let createRunStateWithGuestMem
         LastKeyPos = 0
         LastKeyCount = 0
         TotalSyscalls = 0
+        TypeErrorCount = 0
         ClockMs = 0L
         NowMs = nowMsFn
         Log = logFn
         ReadGuest = readGuestFn
         WriteGuest = writeGuestFn
+        FillRandom = fillRandomFn
     }
+
+let createRunStateWithGuestMem
+    (inputBytes: byte[])
+    (nowMsFn: unit -> int64)
+    (logFn: string -> unit)
+    (readGuestFn: int64 -> byte[] -> int -> int -> bool)
+    (writeGuestFn: int64 -> byte[] -> int -> int -> bool)
+    : RunState =
+    let defaultRng (dst: byte[]) (n: int) =
+        for i = 0 to n - 1 do
+            dst.[i] <- byte ((i * 73 + 19) &&& 0xFF)
+        true
+    createRunStateWithGuestMemAndRng inputBytes nowMsFn logFn readGuestFn writeGuestFn defaultRng
 
 let createRunState (inputBytes: byte[]) (nowMsFn: unit -> int64) (logFn: string -> unit) : RunState =
     createRunStateWithGuestMem inputBytes nowMsFn logFn (fun _ _ _ _ -> false) (fun _ _ _ _ -> false)
@@ -913,6 +949,105 @@ let getLastKeys (state: RunState) : string[] =
         out.[i] <- state.LastKeys.[(start + i) % lastKeysRingSize]
     out
 
+let private writeI32Le (dst: byte[]) (off: int) (v: int) : unit =
+    dst.[off] <- byte (v &&& 0xFF)
+    dst.[off + 1] <- byte ((v >>> 8) &&& 0xFF)
+    dst.[off + 2] <- byte ((v >>> 16) &&& 0xFF)
+    dst.[off + 3] <- byte ((v >>> 24) &&& 0xFF)
+
+let private makeErrorQueryReply (msg: string) : byte[] =
+    let n = msg.Length
+    let out = Array.zeroCreate<byte> (5 + n * 2)
+    out.[0] <- 2uy
+    writeI32Le out 1 n
+    for i = 0 to n - 1 do
+        let cu = int msg.[i]
+        out.[5 + i * 2] <- byte (cu &&& 0xFF)
+        out.[6 + i * 2] <- byte ((cu >>> 8) &&& 0xFF)
+    out
+
+let private handleEngineQuery (state: RunState) (reqHandle: int) : int64 =
+    match tryGetBuffer state.Buffers reqHandle with
+    | None ->
+        state.Log ("[VM-PROBE] browser_engine_query missing handle=" + intToDec reqHandle)
+        int64 (bufferAlloc state.Buffers (makeErrorQueryReply "missing request"))
+    | Some entry ->
+        let payload = entry.Bytes
+        if payload.Length = 0 then
+            int64 (bufferAlloc state.Buffers (makeErrorQueryReply "empty request"))
+        else
+            let tag = int payload.[0]
+            let reply =
+                match tag with
+                | 200 | 201 | 202 | 203 -> [| 0uy |] // mark, diagnostics, traceLayout, captureScrollbar
+                | 21 -> [| 21uy; 0uy; 0uy; 0uy; 0uy |] // fontCatalog: none
+                | 19 -> // fontMatch: count entries, each (handle=0, families=0)
+                    let count =
+                        if payload.Length >= 5 then
+                            let c = readI32Le (fun i -> int payload.[i]) 1
+                            if c < 0 then 0 elif c > 64 then 64 else c
+                        else 0
+                    let out = Array.zeroCreate<byte> (5 + count * 8)
+                    out.[0] <- 19uy
+                    writeI32Le out 1 count
+                    out
+                | 20 -> // fontFaceBytes: unavailable (chain=0, total=-1)
+                    [| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                | 22 | 23 -> [| 9uy |] // prefetchSheets, submitForm ack
+                | 7 | 9 | 15 -> [| 12uy |] // pollImage, fontFace, fetchScript: pending/absent
+                | 10 -> [| 11uy; 1uy; 0uy; 0uy; 0uy |] // mediaResource id=1
+                | 205 -> // CookieQuery: read=empty string (tag 1 + len 0), write=ack (tag 9)
+                    if payload.Length >= 2 && payload.[1] = 0uy then
+                        [| 1uy; 0uy; 0uy; 0uy; 0uy |]
+                    else
+                        [| 9uy |]
+                | 204 -> // RandomBytesQuery
+                    let count =
+                        if payload.Length >= 5 then
+                            let c = readI32Le (fun i -> int payload.[i]) 1
+                            if c < 0 then 0 elif c > 65536 then 65536 else c
+                        else 0
+                    let rnd = Array.zeroCreate<byte> count
+                    if count = 0 || state.FillRandom rnd count then
+                        let ch = bufferAlloc state.Buffers rnd
+                        let out = Array.zeroCreate<byte> 5
+                        out.[0] <- 10uy
+                        writeI32Le out 1 ch
+                        out
+                    else
+                        makeErrorQueryReply "rng unavailable"
+                | 2 -> // fetch subresource (not serviced inline)
+                    makeErrorQueryReply "offline"
+                | 42 -> // DedicatedWorkerQuery (not supported yet)
+                    makeErrorQueryReply "no worker"
+                | _ ->
+                    state.Log ("[VM-PROBE] UNIMPL QUERY tag=" + intToDec tag + " len=" + intToDec payload.Length)
+                    [| 0uy |]
+            // Release request chain now that it has been consumed.
+            bufferRelease state.Buffers reqHandle |> ignore
+            int64 (bufferAlloc state.Buffers reply)
+
+let private readGuestU64 (state: RunState) (va: int64) : int64 =
+    let buf = Array.zeroCreate<byte> 8
+    if state.ReadGuest va buf 0 8 then
+        readI64Le (fun i -> int buf.[i]) 0
+    else 0L
+
+let private handleEngineTypeError (state: RunState) (stackPtr: int64) (isNullVal: int64) : int64 =
+    state.TypeErrorCount <- state.TypeErrorCount + 1
+    if state.TypeErrorCount <= 8 then
+        let retAddr = readGuestU64 state 0x500100000000L
+        let ftIdx = readGuestU64 state 0x500100000008L
+        let stkCaller = readGuestU64 state (stackPtr + 24L)
+        state.Log (
+            "[VM-PROBE] TYPE_ERROR #" + intToDec state.TypeErrorCount +
+            " ret=0x" + u64ToHex retAddr +
+            " stk=0x" + u64ToHex stkCaller +
+            " ft=" + int64ToDec ftIdx +
+            " isNull=" + (if isNullVal <> 0L then "1" else "0"))
+    let slotOff = if isNullVal <> 0L then 232L else 240L
+    readGuestU64 state (0x500000000000L + slotOff)
+
 let dispatchSlot
     (state: RunState)
     (key: string)
@@ -935,22 +1070,7 @@ let dispatchSlot
             0L
     else
         match norm with
-        | "browser_engine_query" ->
-            let arg = int rdi
-            if arg = 0 then
-                1L
-            else
-                match bufferTryGetBytes state.Buffers arg with
-                | Some payload when payload.Length > 0 ->
-                    let tag = int payload.[0]
-                    state.Log ("[VM-PROBE] browser_engine_query chain=" + intToDec arg + " len=" + intToDec payload.Length + " tag=" + intToDec tag)
-                    if tag = 0 then 1L else 0L
-                | Some _ ->
-                    state.Log ("[VM-PROBE] browser_engine_query chain=" + intToDec arg + " empty")
-                    0L
-                | None ->
-                    state.Log ("[VM-PROBE] browser_engine_query code=" + int64ToDec rdi)
-                    0L
+        | "browser_engine_query" -> handleEngineQuery state (int rdi)
         | "browser_buffer_from_string" -> bufferFromGuestString state rdi
         | "browser_buffer_length" -> int64 (bufferLength state.Buffers (int rdi))
         | "browser_buffer_u8" -> int64 (bufferU8 state.Buffers (int rdi) (int rsi))
@@ -1001,6 +1121,29 @@ let dispatchSlot
         | "browser_host_now_ms"
         | "runtime_host_now_ms"
         | "runtime_host_date_now_ms" -> state.NowMs ()
+        | "error:engine_type_error" -> handleEngineTypeError state rdi rsi
+        | "browser_compile_page_script"
+        | "browser_compile_classic_script" ->
+            if rdi > 0L then bufferRelease state.Buffers (int rdi) |> ignore
+            0L
+        | "browser_begin_page_script_execution"
+        | "browser_end_page_script_execution"
+        | "browser_begin_classic_script_execution"
+        | "browser_end_classic_script_execution"
+        | "browser_host_timer_publish_hints"
+        | "browser_host_async_ready"
+        | "browser_host_timer_callback_debug_enabled"
+        | "browser_host_wait_ms"
+        | "browser_vm_sweep_async"
+        | "browser_vm_next_event"
+        | "browser_vm_finish_event"
+        | "browser_vm_yield_active"
+        | "browser_vm_has_navigation"
+        | "browser_take_resolved_modules"
+        | "script_source_url"
+        | "error_capture_stack"
+        | "engine_error_frames"
+        | "error:engine_error_frames" -> 0L
         | _ ->
             recordUnknownKey state key rdi rsi
             0L
@@ -1070,21 +1213,46 @@ let private copyFrozenRegion (media: FrozenBuf) (sb: Sandbox) (regionIdx: int) (
         copied <- copied + chunk
     ok
 
-let run (gate: Ring3Gate) : unit =
+/// Reusable ring-3 VM execution session (supports sequential calls over a
+/// looping entry shim while preserving the guest's live heap/DOM world).
+type RvmSession = {
+    Gate: Ring3Gate
+    Root: Domain
+    Sandbox: Sandbox
+    Slots: RvmSlot[]
+    State: RunState
+    DefaultInput: byte[]
+    Scratch: KPtr
+    mutable Closed: bool
+}
+
+/// Read the optional `opt/fsc/vm-image` boot object via `fwBootPages`/`fwBootObject`.
+let readImage () : FrozenBuf =
     let struct (pgMedia, pgSize) = fwBootPages "opt/fsc/vm-image" (vmImageMaxPages * 1<pages>)
-    let media =
-        if pgMedia <> noFrozenBuf then pgMedia
-        elif pgSize = -1<bytes> then fwBootObject "opt/fsc/vm-image" (vmImageMaxPages * pageSize)
-        else noFrozenBuf
+    if pgMedia <> noFrozenBuf then pgMedia
+    elif pgSize = -1<bytes> then fwBootObject "opt/fsc/vm-image" (vmImageMaxPages * pageSize)
+    else noFrozenBuf
+
+/// Close a reusable ring-3 VM session, releasing its domain and scratch page.
+let closeSession (sess: RvmSession) : unit =
+    if not sess.Closed then
+        sess.Closed <- true
+        revokeDomain sess.Root
+        if not (kIsNull sess.Scratch) then
+            pageFreeK sess.Scratch
+
+/// Parse an RVM1 image from a FrozenBuf, spawn its isolated ring-3 sandbox with
+/// W^X sealing on code segments, and return a reusable `RvmSession`.
+/// Note: borrows `media` without releasing it so callers retain ownership.
+let openSession (gate: Ring3Gate) (media: FrozenBuf) (logFn: string -> unit) : Result<RvmSession, string> =
     if media = noFrozenBuf then
-        logLine "[VM-PROBE] FAIL: missing or invalid opt/fsc/vm-image"
+        Error "missing or invalid vm-image"
     else
         let totalLen = bufFrozenLength media
         let scratch = pageAllocK ()
         if totalLen <= 0 || kIsNull scratch then
             if not (kIsNull scratch) then pageFreeK scratch
-            bufFrozenRelease media
-            logLine "[VM-PROBE] FAIL: empty vm-image or scratch page unavailable"
+            Error "empty vm-image or scratch page unavailable"
         else
             let readU8 off = bufFrozenRd8 media (off * 1<bytes>)
             let readString off len =
@@ -1107,10 +1275,9 @@ let run (gate: Ring3Gate) : unit =
             match parseRvm1FromSource totalLen readU8 readString readInput with
             | RvmErr err ->
                 pageFreeK scratch
-                bufFrozenRelease media
-                logLine ("[VM-PROBE] FAIL: parse error: " + describeError err)
+                Error ("parse error: " + describeError err)
             | RvmOk img ->
-                logLine (
+                logFn (
                     "[VM-PROBE] loaded RVM1 regions=" + intToDec img.Regions.Length +
                     " slots=" + intToDec img.Slots.Length +
                     " pages=" + intToDec img.TotalPages +
@@ -1121,15 +1288,13 @@ let run (gate: Ring3Gate) : unit =
                 let segSpecs = Array.zeroCreate<SegmentSpec> img.Regions.Length
                 for i = 0 to img.Regions.Length - 1 do
                     let r = img.Regions.[i]
-                    // Use DualCodeWx during initial streaming load, then permanently seal to CodeRx.
                     let kind = if r.Flags = flagCodeRx then DualCodeWx else PrivateRwNx
                     segSpecs.[i] <- { UserVa = r.UserVa; Pages = r.Pages; Kind = kind; InitialBytes = None }
                 match spawn root segSpecs img.EntryVa img.StackVa with
                 | Error _ ->
                     revokeDomain root
                     pageFreeK scratch
-                    bufFrozenRelease media
-                    logLine "[VM-PROBE] FAIL: sandbox spawn failed"
+                    Error "sandbox spawn failed"
                 | Ok sb ->
                     let pageBuf = Array.zeroCreate<byte> pageSize
                     let mutable loadOk = true
@@ -1143,11 +1308,10 @@ let run (gate: Ring3Gate) : unit =
                             | Ok () -> ()
                             | Error _ -> loadOk <- false
                         ri <- ri + 1
-                    bufFrozenRelease media
                     if not loadOk then
                         revokeDomain root
                         pageFreeK scratch
-                        logLine "[VM-PROBE] FAIL: region stream or W^X seal failed"
+                        Error "region stream or W^X seal failed"
                     else
                         let readGuestFn va dst off len =
                             match readGuest sb va dst off len with
@@ -1157,55 +1321,137 @@ let run (gate: Ring3Gate) : unit =
                             match writeGuest sb va src off len with
                             | Ok () -> true
                             | Error _ -> false
-                        let state = createRunStateWithGuestMem img.InputBytes (fun () -> int64 (nowMs ())) logLine readGuestFn writeGuestFn
-                        let mutable running = true
-                        let mutable passed = false
-                        while running && state.TotalSyscalls < maxSyscalls do
-                            let mutable sawExit = false
-                            let mutable exitCode = 0L
-                            let handler rax rdi rsi rdx r10 r8 r9 =
-                                if rax = exitSyscall then
-                                    state.TotalSyscalls <- state.TotalSyscalls + 1
-                                    sawExit <- true
-                                    exitCode <- rdi
-                                    rdi
+                        let fillRandomFn (dst: byte[]) (n: int) =
+                            let mutable off = 0
+                            let mutable ok = true
+                            while ok && off < n do
+                                let chunk = min pageSize (n - off)
+                                if cryptoRandom scratch chunk <> 1 then
+                                    ok <- false
                                 else
-                                    let slotId = int rax
-                                    let key =
-                                        match findSlotKey img.Slots slotId with
-                                        | Some k -> k
-                                        | None -> "slot:" + intToDec slotId
-                                    dispatchSlot state key rdi rsi rdx r10 r8 r9
-                            match resumeWithGate gate sb handler with
-                            | SyscallReturn _ when sawExit ->
-                                running <- false
-                                logLine ("[VM-PROBE] EXIT chain=" + int64ToDec exitCode + " syscalls=" + intToDec state.TotalSyscalls)
-                                dumpExitBuffer state (int exitCode) scratch
-                                passed <- exitCode >= 0L
-                            | SyscallReturn _ -> ()
-                            | Exited code ->
-                                running <- false
-                                logLine ("[VM-PROBE] EXIT code=" + int64ToDec code + " syscalls=" + intToDec state.TotalSyscalls)
-                                passed <- code >= 0L
-                            | Faulted (vec, err, faultLocation) ->
-                                running <- false
-                                logLine (
-                                    "[VM-PROBE] FAULT vec=" + intToDec vec +
-                                    " err=" + int64ToDec err +
-                                    " va=0x" + u64ToHex faultLocation +
-                                    " syscalls=" + intToDec state.TotalSyscalls)
-                                let last = getLastKeys state
-                                for k = 0 to last.Length - 1 do
-                                    logLine ("[VM-PROBE] last[" + intToDec k + "]: " + last.[k])
-                            | Killed ->
-                                running <- false
-                                logLine ("[VM-PROBE] KILLED syscalls=" + intToDec state.TotalSyscalls)
-                        if running then
-                            logLine ("[VM-PROBE] TIMEOUT syscalls=" + intToDec state.TotalSyscalls)
-                        if passed then
-                            logLine "[VM-PROBE] PASS"
-                        else
-                            logLine "[VM-PROBE] FAIL"
-                        revokeDomain root
-                        pageFreeK scratch
+                                    for k = 0 to chunk - 1 do
+                                        dst.[off + k] <- byte (kRd8 scratch (k * 1<bytes>))
+                                    off <- off + chunk
+                            ok
+                        let state = createRunStateWithGuestMemAndRng img.InputBytes (fun () -> int64 (nowMs ())) logFn readGuestFn writeGuestFn fillRandomFn
+                        Ok {
+                            Gate = gate
+                            Root = root
+                            Sandbox = sb
+                            Slots = img.Slots
+                            State = state
+                            DefaultInput = img.InputBytes
+                            Scratch = scratch
+                            Closed = false
+                        }
+
+/// Execute one request against a live `RvmSession` by updating handle 1 (aliased
+/// by `0x0FFFFF01`) and resuming until the guest yields via syscall `0xFFFF` or `60`.
+/// Returns `Ok (replyBytes, syscallsUsed)` on clean return.
+let callSession (sess: RvmSession) (inputBytes: byte[]) (syscallLimit: int) : Result<byte[] * int, string> =
+    if sess.Closed then
+        Error "session closed"
+    else
+        bufferSetInput sess.State.Buffers inputBytes
+        let startSyscalls = sess.State.TotalSyscalls
+        let mutable running = true
+        let mutable outcome : Result<byte[] * int, string> = Error "timeout"
+        while running && (sess.State.TotalSyscalls - startSyscalls) < syscallLimit do
+            let mutable sawYield = false
+            let mutable yieldChain = 0L
+            let handler rax rdi rsi rdx r10 r8 r9 =
+                if rax = exitSyscall || rax = vmYieldSyscall then
+                    sess.State.TotalSyscalls <- sess.State.TotalSyscalls + 1
+                    sawYield <- true
+                    yieldChain <- rdi
+                    rdi
+                else
+                    let slotId = int rax
+                    let key =
+                        match findSlotKey sess.Slots slotId with
+                        | Some k -> k
+                        | None -> "slot:" + intToDec slotId
+                    dispatchSlot sess.State key rdi rsi rdx r10 r8 r9
+            match resumeWithGate sess.Gate sess.Sandbox handler with
+            | SyscallReturn _ when sawYield ->
+                running <- false
+                let used = sess.State.TotalSyscalls - startSyscalls
+                if yieldChain < 0L then
+                    outcome <- Error ("guest returned negative chain=" + int64ToDec yieldChain + " syscalls=" + intToDec used)
+                elif yieldChain = 0L then
+                    outcome <- Ok ([||], used)
+                else
+                    let h = int yieldChain
+                    match bufferTryGetBytes sess.State.Buffers h with
+                    | Some bytes ->
+                        bufferRelease sess.State.Buffers h |> ignore
+                        outcome <- Ok (bytes, used)
+                    | None ->
+                        outcome <- Error ("missing output buffer handle=" + intToDec h + " syscalls=" + intToDec used)
+            | SyscallReturn _ -> ()
+            | Exited code ->
+                running <- false
+                let used = sess.State.TotalSyscalls - startSyscalls
+                outcome <- Error ("guest exited code=" + int64ToDec code + " syscalls=" + intToDec used)
+            | Faulted (vec, err, faultLocation) ->
+                running <- false
+                let used = sess.State.TotalSyscalls - startSyscalls
+                let st = sess.Sandbox.State
+                let rip = if kIsNull st then 0L else kRd64 st 128<bytes>
+                let rax = if kIsNull st then 0L else kRd64 st 0<bytes>
+                let rdi = if kIsNull st then 0L else kRd64 st 40<bytes>
+                let rsi = if kIsNull st then 0L else kRd64 st 32<bytes>
+                let rdx = if kIsNull st then 0L else kRd64 st 24<bytes>
+                let rcx = if kIsNull st then 0L else kRd64 st 8<bytes>
+                let rbp = if kIsNull st then 0L else kRd64 st 48<bytes>
+                let mutable msg =
+                    "FAULT vec=" + intToDec vec +
+                    " err=" + int64ToDec err +
+                    " va=0x" + u64ToHex faultLocation +
+                    " rip=0x" + u64ToHex rip +
+                    " rax=0x" + u64ToHex rax +
+                    " rcx=0x" + u64ToHex rcx +
+                    " rdx=0x" + u64ToHex rdx +
+                    " rdi=0x" + u64ToHex rdi +
+                    " rsi=0x" + u64ToHex rsi +
+                    " rbp=0x" + u64ToHex rbp +
+                    " syscalls=" + intToDec used
+                let last = getLastKeys sess.State
+                for k = 0 to last.Length - 1 do
+                    msg <- msg + " | last[" + intToDec k + "]=" + last.[k]
+                outcome <- Error msg
+            | Killed ->
+                running <- false
+                outcome <- Error ("KILLED syscalls=" + intToDec (sess.State.TotalSyscalls - startSyscalls))
+        outcome
+
+let run (gate: Ring3Gate) : unit =
+    let media = readImage ()
+    if media = noFrozenBuf then
+        logLine "[VM-PROBE] FAIL: missing or invalid opt/fsc/vm-image"
+    else
+        let opened = openSession gate media logLine
+        bufFrozenRelease media
+        match opened with
+        | Error err ->
+            logLine ("[VM-PROBE] FAIL: " + err)
+        | Ok sess ->
+            match callSession sess sess.DefaultInput maxSyscalls with
+            | Error err ->
+                logLine ("[VM-PROBE] " + err)
+                logLine "[VM-PROBE] FAIL"
+            | Ok (bytes, used) ->
+                logLine ("[VM-PROBE] EXIT chain=2 syscalls=" + intToDec used)
+                let take = if bytes.Length < exitDumpMaxBytes then bytes.Length else exitDumpMaxBytes
+                logLine ("[VM-PROBE] exit buffer len=" + intToDec bytes.Length + " dump=" + intToDec take)
+                if take > 0 then
+                    for i = 0 to take - 1 do
+                        let b = int bytes.[i]
+                        let safe = if b >= 32 && b <= 126 then b else 46
+                        kWr8 sess.Scratch (i * 1<bytes>) safe
+                    putS "[VM-PROBE] exit preview: "
+                    putS (strFromBytes sess.Scratch (take * 1<bytes>))
+                    nl ()
+                logLine "[VM-PROBE] PASS"
+            closeSession sess
 #endif

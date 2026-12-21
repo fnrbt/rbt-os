@@ -236,11 +236,13 @@ let logs = ResizeArray<string>()
 let mutable nowValue = 123456L
 let st = createRunState (Encoding.UTF8.GetBytes("input-payload")) (fun () -> nowValue) (fun s -> logs.Add s)
 
-// browser_engine_query: 0 -> input handle 1; unknown code -> 0 + logged
-check "query 0 returns handle 1" (dispatchSlot st "browser_engine_query" 0L 0L 0L 0L 0L 0L = 1L)
-check "managed query 0 returns handle 1" (dispatchSlot st "managed:browser_engine_query" 0L 0L 0L 0L 0L 0L = 1L)
-let qNonZero = dispatchSlot st "browser_engine_query" 99L 0L 0L 0L 0L 0L
-check "query 99 returns 0 and logs" (qNonZero = 0L && logs |> Seq.exists (fun l -> l.Contains("browser_engine_query code=99")))
+// browser_engine_query: returns a real reply buffer handle
+let qZeroH = int (dispatchSlot st "browser_engine_query" 0L 0L 0L 0L 0L 0L)
+check "query 0 returns error reply handle" (qZeroH > 0 && bufferU8 st.Buffers qZeroH 0 = 2)
+let qManagedZeroH = int (dispatchSlot st "managed:browser_engine_query" 0L 0L 0L 0L 0L 0L)
+check "managed query 0 returns error reply handle" (qManagedZeroH > 0 && bufferU8 st.Buffers qManagedZeroH 0 = 2)
+let qNonZero = int (dispatchSlot st "browser_engine_query" 99L 0L 0L 0L 0L 0L)
+check "query 99 returns error reply handle and logs" (qNonZero > 0 && bufferU8 st.Buffers qNonZero 0 = 2 && logs |> Seq.exists (fun l -> l.Contains("browser_engine_query missing handle=99")))
 
 // Buffer dispatch via both prefixed and unprefixed keys
 check "prefixed buffer length" (dispatchSlot st "managed:browser_buffer_length" 1L 0L 0L 0L 0L 0L = 13L)
@@ -254,7 +256,8 @@ check "built buffer byte is Z" (dispatchSlot st "managed:browser_buffer_u8" buil
 let qBuf = dispatchSlot st "browser_buffer_builder_begin" 0L 0L 0L 0L 0L 0L
 ignore (dispatchSlot st "browser_buffer_builder_byte" qBuf 0L 0L 0L 0L 0L)
 let qHandle = dispatchSlot st "browser_buffer_builder_commit" qBuf 0L 0L 0L 0L 0L
-check "query buffer tag 0 returns handle 1" (dispatchSlot st "browser_engine_query" qHandle 0L 0L 0L 0L 0L = 1L)
+let qTag0Reply = int (dispatchSlot st "browser_engine_query" qHandle 0L 0L 0L 0L 0L)
+check "query buffer tag 0 returns reply handle [0uy]" (qTag0Reply > 0 && bufferTryGetBytes st.Buffers qTag0Reply = Some [| 0uy |])
 
 // Input alias handle 0x0FFFFF01 resolves to pre-seeded handle 1 without large allocation
 let aliasId = int64 inputAliasHandle
@@ -385,6 +388,30 @@ check "unimpl keys logged" (logs2 |> Seq.exists (fun l -> l.Contains("UNIMPL SLO
 let last10 = getLastKeys st2
 check "lastKeys length is 10" (last10.Length = 10)
 check "lastKeys order is 21..30" (last10.[0] = "unknown_slot_21" && last10.[9] = "unknown_slot_30")
+
+// Multi-call bufferSetInput + browser_engine_query reply handles
+let stQ = createRunState [| 0xAAuy |] (fun () -> 0L) (fun _ -> ())
+bufferSetInput stQ.Buffers [| 1uy; 2uy; 3uy; 4uy |]
+check "bufferSetInput updates handle 1 length" (bufferLength stQ.Buffers 1 = 4)
+check "bufferSetInput updates alias 0x0FFFFF01" (bufferU8 stQ.Buffers inputAliasHandle 2 = 3)
+let q200 = int (dispatchSlot stQ "managed:browser_engine_query" (int64 (bufferAlloc stQ.Buffers [| 200uy; 1uy |])) 0L 0L 0L 0L 0L)
+check "query 200 returns handle > 0 with [0uy]" (q200 > 0 && bufferTryGetBytes stQ.Buffers q200 = Some [| 0uy |])
+let q21 = int (dispatchSlot stQ "managed:browser_engine_query" (int64 (bufferAlloc stQ.Buffers [| 21uy |])) 0L 0L 0L 0L 0L)
+check "query 21 returns empty fontCatalog" (q21 > 0 && bufferTryGetBytes stQ.Buffers q21 = Some [| 21uy; 0uy; 0uy; 0uy; 0uy |])
+let q19 = int (dispatchSlot stQ "managed:browser_engine_query" (int64 (bufferAlloc stQ.Buffers [| 19uy; 2uy; 0uy; 0uy; 0uy |])) 0L 0L 0L 0L 0L)
+check "query 19 returns count=2 zeroed matches" (q19 > 0 && bufferLength stQ.Buffers q19 = 21)
+let q20 = int (dispatchSlot stQ "managed:browser_engine_query" (int64 (bufferAlloc stQ.Buffers [| 20uy |])) 0L 0L 0L 0L 0L)
+check "query 20 returns chain=0 total=-1" (q20 > 0 && bufferTryGetBytes stQ.Buffers q20 = Some [| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |])
+let qCookieRd = int (dispatchSlot stQ "managed:browser_engine_query" (int64 (bufferAlloc stQ.Buffers [| 205uy; 0uy |])) 0L 0L 0L 0L 0L)
+check "query 205 read returns empty string" (qCookieRd > 0 && bufferTryGetBytes stQ.Buffers qCookieRd = Some [| 1uy; 0uy; 0uy; 0uy; 0uy |])
+let qCookieWr = int (dispatchSlot stQ "managed:browser_engine_query" (int64 (bufferAlloc stQ.Buffers [| 205uy; 1uy |])) 0L 0L 0L 0L 0L)
+check "query 205 write returns ack 9" (qCookieWr > 0 && bufferTryGetBytes stQ.Buffers qCookieWr = Some [| 9uy |])
+let qRng = int (dispatchSlot stQ "managed:browser_engine_query" (int64 (bufferAlloc stQ.Buffers [| 204uy; 16uy; 0uy; 0uy; 0uy |])) 0L 0L 0L 0L 0L)
+match bufferTryGetBytes stQ.Buffers qRng with
+| Some r when r.Length = 5 && r.[0] = 10uy ->
+    let ch = int r.[1] ||| (int r.[2] <<< 8) ||| (int r.[3] <<< 16) ||| (int r.[4] <<< 24)
+    check "query 204 returns 16-byte rng chain" (ch > 0 && bufferLength stQ.Buffers ch = 16)
+| _ -> check "query 204 returns valid reply" false
 
 printfn "vm_probe host tests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

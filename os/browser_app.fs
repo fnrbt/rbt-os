@@ -212,3 +212,557 @@ let startGuest gate epoch port provider image live =
 let startWithProfile gate epoch port provider image =
     launch gate epoch port (Option.map CapRpc.remote provider) image None |> ignore
 
+// ============================================================================
+// Live Ring-3 Document VM Browser (HTTP/HTTPS -> UmSandbox -> WebPaint -> GPU)
+// ============================================================================
+
+let readVmUrl () : string =
+    let key = fwcfgFind "opt/fsc/browser-vm-url"
+    if key = 0 then ""
+    else
+        fwcfgSel key
+        let tmp = pageAllocK ()
+        if kIsNull tmp then ""
+        else
+            let mutable n = 0
+            let mutable done_ = false
+            while not done_ && n < 1023 do
+                let b = fwcfgByte ()
+                if b = 0 then done_ <- true
+                else
+                    kWr8 tmp (n * 1<bytes>) b
+                    n <- n + 1
+            let s = if n > 0 then strFromBytes tmp (n * 1<bytes>) else ""
+            pageFreeK tmp
+            s
+
+let private vmWrI32 (buf: ResizeArray<byte>) (v: int) =
+    buf.Add (byte (v &&& 0xFF))
+    buf.Add (byte ((v >>> 8) &&& 0xFF))
+    buf.Add (byte ((v >>> 16) &&& 0xFF))
+    buf.Add (byte ((v >>> 24) &&& 0xFF))
+
+let private vmWrF64 (buf: ResizeArray<byte>) (v: float) =
+    let bits = System.BitConverter.DoubleToInt64Bits v
+    for shift = 0 to 7 do
+        buf.Add (byte ((bits >>> (shift * 8)) &&& 0xFFL))
+
+let private vmWrUtf16 (buf: ResizeArray<byte>) (s: string) =
+    let n = s.Length
+    vmWrI32 buf n
+    for i = 0 to n - 1 do
+        let cu = int s.[i]
+        buf.Add (byte (cu &&& 0xFF))
+        buf.Add (byte ((cu >>> 8) &&& 0xFF))
+
+let private vmWrUtf8AsUtf16 (buf: ResizeArray<byte>) (bytes: byte[]) (len: int) =
+    let units = ResizeArray<int>()
+    let mutable i = 0
+    while i < len do
+        let b0 = int bytes.[i]
+        if b0 < 0x80 then
+            units.Add b0
+            i <- i + 1
+        elif b0 &&& 0xE0 = 0xC0 && i + 1 < len then
+            let cp = ((b0 &&& 0x1F) <<< 6) ||| (int bytes.[i + 1] &&& 0x3F)
+            units.Add cp
+            i <- i + 2
+        elif b0 &&& 0xF0 = 0xE0 && i + 2 < len then
+            let cp = ((b0 &&& 0x0F) <<< 12) ||| ((int bytes.[i + 1] &&& 0x3F) <<< 6) ||| (int bytes.[i + 2] &&& 0x3F)
+            units.Add cp
+            i <- i + 3
+        elif b0 &&& 0xF8 = 0xF0 && i + 3 < len then
+            let cp = ((b0 &&& 0x07) <<< 18) ||| ((int bytes.[i + 1] &&& 0x3F) <<< 12) ||| ((int bytes.[i + 2] &&& 0x3F) <<< 6) ||| (int bytes.[i + 3] &&& 0x3F)
+            let v = cp - 0x10000
+            units.Add (0xD800 + (v >>> 10))
+            units.Add (0xDC00 + (v &&& 0x3FF))
+            i <- i + 4
+        else
+            units.Add 0xFFFD
+            i <- i + 1
+    vmWrI32 buf units.Count
+    for j = 0 to units.Count - 1 do
+        let cu = units.[j]
+        buf.Add (byte (cu &&& 0xFF))
+        buf.Add (byte ((cu >>> 8) &&& 0xFF))
+
+let private encodeOpenDoc (url: string) (html: byte[]) (w: float) (h: float) (scale: float) : byte[] =
+    let buf = ResizeArray<byte>()
+    buf.Add 1uy
+    vmWrUtf16 buf url
+    vmWrUtf8AsUtf16 buf html html.Length
+    vmWrF64 buf w
+    vmWrF64 buf h
+    vmWrF64 buf scale
+    buf.ToArray()
+
+let private encodeFinishInstall (navType: int) : byte[] =
+    [| 5uy; byte (navType &&& 0xFF) |]
+
+let private encodeTurn () : byte[] =
+    [| 6uy |]
+
+let private encodeRenderFrame (w: float) (h: float) (scale: float) (scrollX: float) (scrollY: float) : byte[] =
+    let buf = ResizeArray<byte>()
+    buf.Add 2uy
+    vmWrF64 buf w
+    vmWrF64 buf h
+    vmWrF64 buf scale
+    vmWrF64 buf scrollX
+    vmWrF64 buf scrollY
+    buf.ToArray()
+
+let private vmRdI32 (data: byte[]) (pos: int) : int =
+    int data.[pos]
+    ||| (int data.[pos + 1] <<< 8)
+    ||| (int data.[pos + 2] <<< 16)
+    ||| (int data.[pos + 3] <<< 24)
+
+let private vmRdF64 (data: byte[]) (pos: int) : float =
+    let mutable bits = 0L
+    for shift = 0 to 7 do
+        bits <- bits ||| (int64 data.[pos + shift] <<< (shift * 8))
+    System.BitConverter.Int64BitsToDouble bits
+
+let private vmRdString (data: byte[]) (pos: int) : struct (string * int) =
+    if pos + 4 > data.Length then struct ("", data.Length)
+    else
+        let units = vmRdI32 data pos
+        let p0 = pos + 4
+        if units <= 0 || p0 + units * 2 > data.Length then struct ("", min data.Length p0)
+        else
+            let tmp = pageAllocK ()
+            let s =
+                if kIsNull tmp then ""
+                else
+                    let take = if units < 4096 then units else 4096
+                    for i = 0 to take - 1 do
+                        let cu = int data.[p0 + i * 2] ||| (int data.[p0 + i * 2 + 1] <<< 8)
+                        kWr8 tmp (i * 1<bytes>) (if cu >= 32 && cu <= 126 then cu else 63)
+                    let res = strFromBytes tmp (take * 1<bytes>)
+                    pageFreeK tmp
+                    res
+            struct (s, p0 + units * 2)
+
+type private FrameReply = {
+    Title: string
+    BgR: byte
+    BgG: byte
+    BgB: byte
+    BgA: byte
+    Ready: bool
+    OpsUnchanged: bool
+    OpsOffset: int
+    OpsLength: int
+}
+
+let private decodeFrameReply (data: byte[]) : Result<FrameReply, string> =
+    if data.Length = 0 then Error "empty frame reply"
+    elif data.[0] = 2uy then
+        let struct (msg, _) = vmRdString data 1
+        Error ("vm error: " + msg)
+    elif data.[0] <> 0uy then
+        Error "unexpected frame reply tag"
+    elif data.Length < 1 + 8 + 8 + 4 then
+        Error "truncated frame reply"
+    else
+        let mutable pos = 1 + 8 + 8 // skip w, h
+        let struct (title, p1) = vmRdString data pos
+        pos <- p1
+        if pos + 4 + 8 + 1 > data.Length then Error "truncated frame header"
+        else
+            let r = data.[pos]
+            let g = data.[pos + 1]
+            let b = data.[pos + 2]
+            let a = data.[pos + 3]
+            pos <- pos + 4 + 8 // skip rgba + rootScrollbarWidth
+            let hasColors = data.[pos] <> 0uy
+            pos <- pos + 1 + (if hasColors then 8 else 0)
+            if pos + 1 + 4 + 1 > data.Length then Error "truncated frame tail"
+            else
+                let ready = data.[pos] <> 0uy
+                pos <- pos + 1 + 4 // skip ready + finiteAnimRemainingMs
+                let opsUnchanged = data.[pos] <> 0uy
+                pos <- pos + 1
+                Ok {
+                    Title = title
+                    BgR = r; BgG = g; BgB = b; BgA = a
+                    Ready = ready
+                    OpsUnchanged = opsUnchanged
+                    OpsOffset = pos
+                    OpsLength = data.Length - pos
+                }
+
+let private asciiLower (c: int) : int =
+    if c >= 65 && c <= 90 then c + 32 else c
+
+let private matchAsciiCI (buf: byte[]) (start: int) (len: int) (needle: string) : bool =
+    if len <> needle.Length || start + len > buf.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < len do
+            if asciiLower (int buf.[start + i]) <> asciiLower (int needle.[i]) then ok <- false
+            i <- i + 1
+        ok
+
+let private findHeaderEnd (buf: byte[]) (len: int) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i + 3 < len do
+        if buf.[i] = 13uy && buf.[i + 1] = 10uy && buf.[i + 2] = 13uy && buf.[i + 3] = 10uy then
+            found <- i
+        i <- i + 1
+    found
+
+let private decodeChunked (src: byte[]) (start: int) (len: int) : byte[] =
+    let out = ResizeArray<byte>()
+    let mutable i = start
+    let mutable done_ = false
+    while not done_ && i < len do
+        let mutable sz = 0
+        let mutable hasDigit = false
+        let mutable stopHex = false
+        while not stopHex && i < len do
+            let b = int src.[i]
+            if b >= 48 && b <= 57 then sz <- (sz <<< 4) ||| (b - 48); hasDigit <- true; i <- i + 1
+            elif b >= 65 && b <= 70 then sz <- (sz <<< 4) ||| (b - 55); hasDigit <- true; i <- i + 1
+            elif b >= 97 && b <= 102 then sz <- (sz <<< 4) ||| (b - 87); hasDigit <- true; i <- i + 1
+            else stopHex <- true
+        while i < len && src.[i] <> 10uy do i <- i + 1
+        if i < len then i <- i + 1
+        if not hasDigit || sz <= 0 || i + sz > len then done_ <- true
+        else
+            for k = 0 to sz - 1 do out.Add src.[i + k]
+            i <- i + sz
+            if i + 1 < len && src.[i] = 13uy && src.[i + 1] = 10uy then i <- i + 2
+            elif i < len && src.[i] = 10uy then i <- i + 1
+    out.ToArray()
+
+let private strFindFirst (s: string) (ch: char) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < s.Length do
+        if s.[i] = ch then found <- i
+        i <- i + 1
+    found
+
+let private strFindLast (s: string) (ch: char) : int =
+    let mutable found = -1
+    let mutable i = s.Length - 1
+    while found < 0 && i >= 0 do
+        if s.[i] = ch then found <- i
+        i <- i - 1
+    found
+
+let private parseUrlParts (url: string) : (bool * string * int * string * string) option =
+    let isHttps = url.StartsWith("https://")
+    let isHttp = url.StartsWith("http://")
+    if not isHttps && not isHttp then None
+    else
+        let schemeLen = if isHttps then 8 else 7
+        let rest = url.Substring(schemeLen)
+        let slash = strFindFirst rest '/'
+        let authority = if slash >= 0 then rest.Substring(0, slash) else rest
+        let path = if slash >= 0 then rest.Substring(slash) else "/"
+        if authority.Length = 0 then None
+        else
+            let colon = strFindLast authority ':'
+            let host, port =
+                if colon > 0 then
+                    let h = authority.Substring(0, colon)
+                    let mutable p = 0
+                    let mutable ok = true
+                    for i = colon + 1 to authority.Length - 1 do
+                        let c = int authority.[i]
+                        if c >= 48 && c <= 57 then p <- p * 10 + (c - 48)
+                        else ok <- false
+                    if ok && p > 0 && p <= 65535 then h, p else authority, (if isHttps then 443 else 80)
+                else
+                    authority, (if isHttps then 443 else 80)
+            Some (isHttps, host, port, path, authority)
+
+let private sliceStr (buf: byte[]) (start: int) (len: int) : string =
+    if len <= 0 || start < 0 || start + len > buf.Length then ""
+    else
+        let tmp = pageAllocK ()
+        if kIsNull tmp then ""
+        else
+            let take = if len < 4096 then len else 4096
+            for i = 0 to take - 1 do
+                kWr8 tmp (i * 1<bytes>) (int buf.[start + i])
+            let res = strFromBytes tmp (take * 1<bytes>)
+            pageFreeK tmp
+            res
+
+let private bufContainsCI (buf: byte[]) (start: int) (len: int) (needle: string) : bool =
+    let nLen = needle.Length
+    if nLen = 0 then true
+    elif len < nLen then false
+    else
+        let mutable found = false
+        let mutable i = 0
+        while not found && i <= len - nLen do
+            if matchAsciiCI buf (start + i) nLen needle then found <- true
+            i <- i + 1
+        found
+
+let private fetchHttpOnce (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (url: string) : Result<int * string option * byte[], string> =
+    match parseUrlParts url with
+    | None -> Error ("bad url: " + url)
+    | Some (isHttps, host, port, path, authority) ->
+        if isHttps && anchors.IsEmpty then Error "https requires CA trust anchors"
+        else
+            // Retry resolve + connect briefly while e1000 DHCP completes.
+            let mutable sock = -1
+            let mutable attempts = 0
+            while sock <= 0 && attempts < 12 do
+                let ip = WebNet.resolve host
+                if ip <> 0 then
+                    sock <- WebNet.connect ip port
+                if sock <= 0 then
+                    syncUntil Never (deadlineInMs 500L<ms>) |> ignore
+                attempts <- attempts + 1
+            if sock <= 0 then Error ("connect failed: " + host)
+            else
+                let tlsOpt =
+                    if isHttps then WebTls.openClient anchors nowSec sock host
+                    else None
+                if isHttps && tlsOpt.IsNone then
+                    WebNet.close sock
+                    Error ("tls handshake failed: " + host)
+                else
+                    let reqStr =
+                        "GET " + path + " HTTP/1.1\r\n" +
+                        "Host: " + authority + "\r\n" +
+                        "User-Agent: rbt-os-browser/1.0\r\n" +
+                        "Accept: text/html,*/*\r\n" +
+                        "Accept-Encoding: identity\r\n" +
+                        "Connection: close\r\n\r\n"
+                    let reqBytes = Array.zeroCreate<byte> reqStr.Length
+                    for i = 0 to reqStr.Length - 1 do reqBytes.[i] <- byte reqStr.[i]
+                    let mutable sent = 0
+                    let mutable sendOk = true
+                    while sendOk && sent < reqBytes.Length do
+                        let n =
+                            match tlsOpt with
+                            | Some c -> WebTls.write c reqBytes sent (reqBytes.Length - sent)
+                            | None -> WebNet.send sock reqBytes sent (reqBytes.Length - sent)
+                        if n <= 0 then sendOk <- false else sent <- sent + n
+                    let raw = ResizeArray<byte>()
+                    if sendOk then
+                        let chunk = Array.zeroCreate<byte> 16384
+                        let mutable reading = true
+                        let maxBytes = 2 * 1024 * 1024
+                        while reading && raw.Count < maxBytes do
+                            let n =
+                                match tlsOpt with
+                                | Some c -> WebTls.read true c chunk 0 chunk.Length
+                                | None -> WebNet.recv sock chunk 0 chunk.Length
+                            if n <= 0 then reading <- false
+                            else
+                                for i = 0 to n - 1 do raw.Add chunk.[i]
+                    match tlsOpt with
+                    | Some c -> WebTls.close c
+                    | None -> ()
+                    WebNet.close sock
+                    let data = raw.ToArray()
+                    let hdrEnd = findHeaderEnd data data.Length
+                    if hdrEnd < 0 then Error "truncated HTTP response"
+                    else
+                        let mutable status = 0
+                        let mutable sp = 0
+                        while sp < hdrEnd && data.[sp] <> 32uy do sp <- sp + 1
+                        if sp + 3 < hdrEnd then
+                            status <- (int data.[sp + 1] - 48) * 100 + (int data.[sp + 2] - 48) * 10 + (int data.[sp + 3] - 48)
+                        let mutable isChunked = false
+                        let mutable location : string option = None
+                        let mutable pos = 0
+                        while pos < hdrEnd && data.[pos] <> 10uy do pos <- pos + 1
+                        if pos < hdrEnd then pos <- pos + 1
+                        while pos < hdrEnd do
+                            let mutable lineEnd = pos
+                            while lineEnd < hdrEnd && data.[lineEnd] <> 10uy do lineEnd <- lineEnd + 1
+                            let trimEnd = if lineEnd > pos && data.[lineEnd - 1] = 13uy then lineEnd - 1 else lineEnd
+                            let mutable colon = pos
+                            while colon < trimEnd && data.[colon] <> 58uy do colon <- colon + 1
+                            if colon < trimEnd then
+                                let nameLen = colon - pos
+                                let mutable vStart = colon + 1
+                                while vStart < trimEnd && (data.[vStart] = 32uy || data.[vStart] = 9uy) do vStart <- vStart + 1
+                                let vLen = trimEnd - vStart
+                                if matchAsciiCI data pos nameLen "location" then
+                                    location <- Some (sliceStr data vStart vLen)
+                                elif matchAsciiCI data pos nameLen "transfer-encoding" then
+                                    if bufContainsCI data vStart vLen "chunked" then isChunked <- true
+                            pos <- lineEnd + 1
+                        let bodyStart = hdrEnd + 4
+                        let bodyLen = data.Length - bodyStart
+                        let body =
+                            if isChunked then decodeChunked data bodyStart data.Length
+                            else
+                                let out = Array.zeroCreate<byte> bodyLen
+                                for i = 0 to bodyLen - 1 do out.[i] <- data.[bodyStart + i]
+                                out
+                        Ok (status, location, body)
+
+let private fetchHttpFollow (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (startUrl: string) : Result<string * int * byte[], string> =
+    let mutable cur = startUrl
+    let mutable hops = 0
+    let mutable result : Result<string * int * byte[], string> = Error "too many redirects"
+    let mutable done_ = false
+    while not done_ && hops < 6 do
+        match fetchHttpOnce anchors nowSec cur with
+        | Error e -> result <- Error e; done_ <- true
+        | Ok (status, locOpt, body) ->
+            if (status = 301 || status = 302 || status = 303 || status = 307 || status = 308) && locOpt.IsSome then
+                let loc = locOpt.Value
+                cur <-
+                    if loc.StartsWith("http://") || loc.StartsWith("https://") then loc
+                    else
+                        match parseUrlParts cur with
+                        | Some (isHttps, _, _, _, authority) ->
+                            (if isHttps then "https://" else "http://") + authority + (if loc.StartsWith("/") then loc else "/" + loc)
+                        | None -> loc
+                hops <- hops + 1
+            else
+                result <- Ok (cur, status, body)
+                done_ <- true
+    result
+
+let private presentLive surface chrome (fb: Rbt.Renderer.Types.Framebuffer) =
+    let bar = BrowserChrome.paint chrome
+    RawSurface.presentWith surface (fun h length ->
+        let mutable pos = 0
+        while pos < length do
+            let n = min (length - pos) (bufSpan h pos)
+            let p = bufAtPtr h pos n
+            let first = pos / 4
+            let split = bar.W * bar.H
+            for i = 0 to n / 4 - 1 do
+                let k = first + i
+                let px =
+                    if k < split then bar.Px.[k]
+                    elif k - split < fb.W * fb.H then fb.Px.[k - split]
+                    else 0xFFFFFFFFu
+                kWr32 p (i * 4<bytes>) (int px &&& 0xFFFFFF)
+            pos <- pos + n
+        true)
+
+let private runVmLive (gate, epoch, port, netEp, caBuf, vmImg, initialUrl: string) =
+    bufCapStrict ()
+    if not (bufFrozenTake vmImg) then failwith "browser vm image grant"
+    if caBuf <> noFrozenBuf && not (bufFrozenTake caBuf) then failwith "browser ca grant"
+    let logLine (s: string) = putS s; nl ()
+    let anchors = if caBuf <> noFrozenBuf then WebTls.loadAnchors caBuf else []
+    let nowSec () = (int64 (nowUs ()) + epoch * 1000L) / 1000000L
+    match RawSurface.openClient port 800 590 with
+    | None -> putS "[WEB-LIVE] FAIL window\n"
+    | Some surface ->
+        let chrome = BrowserChrome.create 800 initialUrl
+        let display = WebPaint.create ()
+        let mutable ok = WebNet.init netEp && presentLive surface chrome display.Frame
+        if ok then putS "[WEB-LIVE] chrome ready\n"
+        let navigateLive (url: string) =
+            putS "[WEB-LIVE] FETCH "; putS url; nl ()
+            match fetchHttpFollow anchors nowSec url with
+            | Error e ->
+                putS "[WEB-LIVE] FETCH FAIL: "; putS e; nl ()
+                BrowserChrome.commit chrome (BrowserChrome.active chrome) url "Fetch failed"
+                presentLive surface chrome display.Frame |> ignore
+            | Ok (finalUrl, status, body) ->
+                putS "[WEB-LIVE] FETCHED url="; putS finalUrl; putS " status="; putd status; putS " bytes="; putd body.Length; nl ()
+                match VmProbe.openSession gate vmImg logLine with
+                | Error e ->
+                    putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
+                    BrowserChrome.commit chrome (BrowserChrome.active chrome) finalUrl "VM open failed"
+                    presentLive surface chrome display.Frame |> ignore
+                | Ok sess ->
+                    let openReq = encodeOpenDoc finalUrl body 800.0 500.0 1.0
+                    match VmProbe.callSession sess openReq 2000000 with
+                    | Error e ->
+                        putS "[WEB-LIVE] OPEN FAIL: "; putS e; nl ()
+                    | Ok (openReply, openSys) ->
+                        let openTag = if openReply.Length > 0 then int openReply.[0] else -1
+                        putS "[WEB-LIVE] OPENED status="; putd openTag; putS " syscalls="; putd openSys; nl ()
+                        if openTag = 0 then
+                            let mutable instMore = false
+                            match VmProbe.callSession sess (encodeFinishInstall 0) 2000000 with
+                            | Error e ->
+                                putS "[WEB-LIVE] INSTALL FAIL: "; putS e; nl ()
+                            | Ok (instReply, instSys) ->
+                                instMore <- instReply.Length >= 2 && instReply.[0] = 0uy && instReply.[1] <> 0uy
+                                putS "[WEB-LIVE] INSTALLED more="; putd (if instMore then 1 else 0); putS " syscalls="; putd instSys; nl ()
+                                if instReply.Length > 0 && instReply.[0] <> 0uy then
+                                    let struct (instErr, _) = vmRdString instReply 1
+                                    putS "[WEB-LIVE] INSTALL ERR: "; putS instErr; nl ()
+                            let mutable turns = 0
+                            while instMore && turns < 16 do
+                                match VmProbe.callSession sess (encodeTurn ()) 500000 with
+                                | Ok (tr, _) -> instMore <- tr.Length >= 2 && tr.[0] = 0uy && tr.[1] <> 0uy
+                                | Error _ -> instMore <- false
+                                turns <- turns + 1
+                            match VmProbe.callSession sess (encodeRenderFrame 800.0 500.0 1.0 0.0 0.0) 2000000 with
+                            | Error e ->
+                                putS "[WEB-LIVE] RENDER FAIL: "; putS e; nl ()
+                            | Ok (frameReply, frameSys) ->
+                                match decodeFrameReply frameReply with
+                                | Error e ->
+                                    putS "[WEB-LIVE] DECODE FAIL: "; putS e; nl ()
+                                | Ok f ->
+                                    display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
+                                    let paintOk =
+                                        if f.OpsUnchanged || f.OpsLength <= 0 then true
+                                        else WebPaint.paint display frameReply f.OpsOffset f.OpsLength 0.0 0.0 (fun _ -> None)
+                                    BrowserChrome.commit chrome (BrowserChrome.active chrome) finalUrl f.Title
+                                    presentLive surface chrome display.Frame |> ignore
+                                    putS "[WEB-LIVE] RENDERED url="; putS finalUrl
+                                    putS " title=\""; putS f.Title
+                                    putS "\" ops_bytes="; putd f.OpsLength
+                                    putS " syscalls="; putd frameSys
+                                    putS " paint_ok="; putd (if paintOk then 1 else 0)
+                                    nl ()
+                        else
+                            let struct (errMsg, _) = vmRdString openReply 1
+                            putS "[WEB-LIVE] OPEN ERR: "; putS errMsg; nl ()
+                    VmProbe.closeSession sess
+        if ok && initialUrl <> "" then
+            navigateLive initialUrl
+        let mutable running = true
+        while ok && running do
+            let input = RawSurface.poll surface
+            let scalar = input.Scalar
+            if scalar < 0 || scalar = 0x06000000 then running <- false
+            elif scalar <> 0 && BrowserChrome.input chrome scalar input.Mods then
+                if BrowserChrome.dirty chrome then
+                    ok <- presentLive surface chrome display.Frame
+            match BrowserChrome.take chrome with
+            | Some action when action.Kind = BrowserChrome.Navigate || action.Kind = BrowserChrome.Reload ->
+                navigateLive action.Url
+            | _ -> ()
+        BrowserChrome.dispose chrome
+        RawSurface.retire surface
+        netCloseEndpoint netEp
+    if caBuf <> noFrozenBuf then bufFrozenRelease caBuf
+    bufFrozenRelease vmImg
+
+let startVmLive gate epoch port netFactory caBuf vmImage initialUrl =
+    let abort child =
+        endpointAbort child
+        bufFrozenReclaim vmImage child
+        if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
+    let id =
+        spawnWithWiring "browser-vm" 0 (heapSize 67108864L<bytes>) 524288L<bytes>
+            (fun child ->
+                let bound = gpuBindPort port child
+                let ep = netWebDelegate netFactory child
+                if not (gpuPortAvailable bound) || not (netEndpointValid ep) || not (bufFrozenShare vmImage child) then None
+                elif caBuf <> noFrozenBuf && not (bufFrozenShare caBuf child) then
+                    bufFrozenReclaim vmImage child
+                    None
+                else Some (gate, epoch, bound, ep, caBuf, vmImage, initialUrl)) runVmLive abort
+    if int64 id = 0L then
+        gpuClosePort port
+        putS "[WEB-LIVE] FAIL wiring\n"
+    id
+
