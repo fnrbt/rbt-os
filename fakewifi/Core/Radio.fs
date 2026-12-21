@@ -54,6 +54,7 @@ type private MacPower(v: Vif, port: RadioPort, clock: IDeviceClock, log: int -> 
 
     member _.Stop(wake) =
         timer.Cancel()
+        deadline <- 0L
         if wake && asleep then notify false
         asleep <- false
 

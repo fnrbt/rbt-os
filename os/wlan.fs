@@ -570,6 +570,13 @@ let wlGoIdle (state0: WlanState) =
     state0.CurLo <- 0
     state0.CurHi <- 0
     state0.Aid <- 0
+    state0.Sec <- wfSecOpen
+    state0.Mfp <- 0
+    state0.WaitCookie <- 0
+    state0.KeysPending <- 0
+    state0.EapolCookie <- 0
+    state0.KeysInstalled <- 0
+    state0.HandshakeDone <- 0
     state0.IgtkMask <- 0
     kZero state0.PmfBuf 48<bytes>
 
@@ -884,29 +891,31 @@ let wlOnDevEvent (state0: WlanState) (h: int) =
             elif k = wfkBeaconLoss && state0.State = wlSConnected then wlLost state0 4
             elif k = wfkRfkill then
                 let e = kStruct<WfEvent> (wfBody h)
-                state0.Rfkill <- e.code <> 0
-                if state0.Rfkill then
-                    // A power cycle discards the firmware scan job. Retire
-                    // its cookie before accepting any subsequent completion.
-                    if state0.ScanReq <> 0 then
-                        wlScanReport state0 state0.ScanReq 132
-                        state0.ScanReq <- 0
-                        state0.ScanDeadline <- deadlineNever
-                    // The driver has already dropped the link and retired the
-                    // station. Do not enqueue a leave against the next boot.
-                    state0.HoldLink <- false
-                    wlGoIdle state0
-                    state0.BssN <- 0
-                    state0.ExLo <- 0
-                    state0.ExHi <- 0
-                    wlEvent state0 wlEvRfkill 1 wfStRfkill
-                else
-                    wlEvent state0 wlEvRfkill 0 wfStIdle
-                    if state0.Want = 1 then
-                        state0.Connects <- 0
-                        state0.Tries <- 0
-                        state0.RetryShift <- 0
-                        wlRescan state0
+                let blocked = e.code <> 0
+                if blocked <> state0.Rfkill then
+                    state0.Rfkill <- blocked
+                    if state0.Rfkill then
+                        // A power cycle discards the firmware scan job. Retire
+                        // its cookie before accepting any subsequent completion.
+                        if state0.ScanReq <> 0 then
+                            wlScanReport state0 state0.ScanReq 132
+                            state0.ScanReq <- 0
+                            state0.ScanDeadline <- deadlineNever
+                        // The driver has already dropped the link and retired the
+                        // station. Do not enqueue a leave against the next boot.
+                        state0.HoldLink <- false
+                        wlGoIdle state0
+                        state0.BssN <- 0
+                        state0.ExLo <- 0
+                        state0.ExHi <- 0
+                        wlEvent state0 wlEvRfkill 1 wfStRfkill
+                    else
+                        wlEvent state0 wlEvRfkill 0 wfStIdle
+                        if state0.Want = 1 then
+                            state0.Connects <- 0
+                            state0.Tries <- 0
+                            state0.RetryShift <- 0
+                            wlRescan state0
     bufRelease h
 
 // ---------------------------------------------------------------- supplicant output

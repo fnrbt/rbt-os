@@ -138,8 +138,9 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
             else
                 if pnvm.IsSome then log 0 ($"PNVM verified: SKU {opts.Sku:x}, {size} bytes, fragmented={ucode.HasCapa 32}")
                 trans.Clock.Schedule(trans.Clock.NowNs() + 2_000_000L, fun () ->
-                    let b = Array.zeroCreate<byte> 4
-                    this.Notify(Grp.REG_NVM, 0xFE, b)) |> ignore
+                    if alive then
+                        let b = Array.zeroCreate<byte> 4
+                        this.Notify(Grp.REG_NVM, 0xFE, b)) |> ignore
         elif v = 1u then
             // NMI: the firmware asserts (as on HW, NMI_INTERRUPT_UMAC/LMAC) and
             // reports it through the SW error interrupt.

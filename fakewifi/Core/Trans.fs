@@ -381,7 +381,9 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         let reg = if id < 16 then 0x19d0 + id * 4 elif id < 20 then 0x1bf0 + (id - 16) * 4 else 0x1b20 + (id - 20) * 4
         let bc = (uint64 (this.Prph 0x2c08) <<< 10) + uint64 (id * 640)
         let q = TxQueue(id, uint64 (rd reg) <<< 8, bc, 256)
-        if fhWrite.[id] < 0 then errors.Add $"TX q{id}: SCD enable before initial write pointer"
+        if id < 0 || id >= fhWrite.Length then
+            errors.Add $"TX q{id}: invalid SCD queue id"
+        elif fhWrite.[id] < 0 then errors.Add $"TX q{id}: SCD enable before initial write pointer"
         else
             q.Read <- fhWrite.[id]
             q.Write <- q.Read
@@ -557,6 +559,7 @@ type Transport(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, ucode: U
         fwRunning <- false
         booting <- false
         if not (isNull bootTimer) then bootTimer.Dispose(); bootTimer <- null
+        if not (isNull txTimer) then txTimer.Dispose(); txTimer <- null
         for q in rxq do q.Enabled <- false; q.Pending.Clear()
         txq.Clear()
         if opts.FhBoot then Array.fill fhWrite 0 fhWrite.Length -1
