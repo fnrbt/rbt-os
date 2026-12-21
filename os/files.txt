@@ -121,7 +121,20 @@ os/composit_image.fs
 ../rbt-renderer/Types.fs
 ../rbt-image/src/Types.fs
 ../rbt-image/src/Codecs/Core.fs
+../rbt-image/src/Codecs/PixelBuffer.fs
+../rbt-image/src/Codecs/Color.fs
+../rbt-image/src/Codecs/Icc.fs
 ../rbt-image/src/Codecs/Resample.fs
+../rbt-image/src/Codecs/BitReader.fs
+../rbt-image/src/Codecs/Huffman.fs
+../rbt-image/src/Codecs/Inflate.fs
+../rbt-image/src/Codecs/Lzw.fs
+../rbt-image/src/Codecs/Predictors.fs
+../rbt-image/src/Formats/Png.fs
+../rbt-image/src/Formats/Gif.fs
+../rbt-image/src/Formats/Bmp.fs
+../rbt-image/src/Codecs/Idct.fs
+../rbt-image/src/Formats/Jpeg.fs
 ../rbt-renderer/ImageReduction.fs
 ../rbt-renderer/Pcf.fs
 ../rbt-renderer/Text.fs
@@ -132,6 +145,7 @@ os/composit_image.fs
 ../rbt-renderer/Backend.fs
 ../rbt-renderer/Raster.fs
 ../rbt-renderer/Context.fs
+user/browser/WebFont.fs
 ../rbt-wisp/Reactive.fs
 ../rbt-wisp/Checkbox.fs
 ../rbt-wisp/editor/KeyMap.fs
@@ -256,7 +270,6 @@ os/raw_surface.fs
 ../browser/app/src/Shell/Controls.fs
 ../browser/app/src/Chrome.fs
 user/browser/Chrome.fs
-user/browser/WebFont.fs
 user/browser/WebPaintFonts.fs
 user/browser/WebPaintPath.fs
 user/browser/WebPaint.fs

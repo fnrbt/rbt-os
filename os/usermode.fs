@@ -633,14 +633,9 @@ let private sectionView (h: UmHost) (view: NtSession.View) nr arg arg2 =
             kWr64 slot 0<bytes> 0L
             0L
 
-/// Hook invoked before `umResumeWithTls` overwrites `gate.Ring3State`, allowing
-/// `UmSandbox` to flush any gate-resident register state back to its owner page.
-let mutable umGateFlushHook : (unit -> unit) = fun () -> ()
-
 // Caller masks interrupts before computing the remaining slice. The BSP
 // transition scratch is CPU-local; durable registers belong to each host.
 let private umResumeWithTls (gate: Ring3Gate) state (teb: UserVa) (fs: UserVa) remaining =
-    umGateFlushHook ()
     let hasTeb = int64 teb <> 0L
     kCopy gate.Ring3State state 688<bytes>
     let savedFs = if int64 fs <> 0L then hwReadMsr 0xC0000100 else 0L

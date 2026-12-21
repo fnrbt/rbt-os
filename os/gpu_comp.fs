@@ -215,6 +215,7 @@ type private GpuSurfaceState = {
     Cursor: Rbt.Renderer.Types.Framebuffer
     mutable Graph: Graph.Graph<int, SceneNode> option
     Desktop: CompositImage.Instance
+    UiFonts: (Rbt.Renderer.Text.FontData * Rbt.Renderer.Text.FontData) option
     mutable Chrome: DesktopHost.Chrome option
     mutable Layer: Shell.Layer option
     mutable Hidden: int
@@ -245,7 +246,7 @@ type private GpuSurfaceState = {
     ConsoleOutput: SendEndpoint
 }
 
-let private gpuSurfaceState surfaces clients console renderer applicationDesktop parent width height shell =
+let private gpuSurfaceState surfaces clients console renderer applicationDesktop parent width height shell uiFonts =
     { Surfaces = surfaces
       Clients = clients
       RenderSeam = renderTableCreate clients.Length
@@ -261,6 +262,7 @@ let private gpuSurfaceState surfaces clients console renderer applicationDesktop
       Cursor = Graph.cursor ()
       Graph = None
       Desktop = (match shell with Some app -> app.Server | None -> WM.builtin gpuSurfMax)
+      UiFonts = uiFonts
       Chrome = None
       Layer = None
       Hidden = 0
@@ -366,7 +368,7 @@ let gpuDrawInk fb pitch bx0 by0 bx1 by1 x y endX (text: string) color =
 
 let private gpuDesktopBackground state x0 y0 x1 y1 =
     let color =
-        if state.Layer.IsNone then gpuSurfBg
+        if state.Layer.IsNone && not state.ApplicationDesktop then gpuSurfBg
         else int (Rbt.Renderer.Types.Pixel.fromColor (Composit.Shell.Theme.currentUiTheme ()).DesktopColor) &&& 0xffffff
     gpuSurfaceFill state x0 y0 (x1 - x0) (y1 - y0) color
 
@@ -374,12 +376,17 @@ let private gpuTitle state s =
     let owner = gpuSurfGet state s 7
     if owner > 0 then state.Clients.[owner - 1].Port.AppTitle else ""
 
+let private gpuMakeChrome state =
+    match state.UiFonts with
+    | Some (reg, bold) -> DesktopHost.chromeWithFonts gpuSurfMax reg bold
+    | None -> DesktopHost.chrome gpuSurfMax
+
 let private gpuNode state s =
     let chrome =
         match state.Chrome with
         | Some current -> current
         | None ->
-            let created = DesktopHost.chrome gpuSurfMax
+            let created = gpuMakeChrome state
             state.Chrome <- Some created
             created
     DesktopHost.node chrome s (gpuTitle state s) (WM.focused state.Desktop = s)
@@ -1789,7 +1796,7 @@ let private gpuParentEvent (state: GpuSurfaceState) (p: ParentSurface) source le
         gpuSurfFlushDirty state
 
 let private gpuStartShell state (desktop: DesktopShell) (parent: ParentSurface) =
-    state.Chrome <- Some (DesktopHost.chrome gpuSurfMax)
+    state.Chrome <- Some (gpuMakeChrome state)
     let request () =
         match state.Layer with Some layer -> layer.Invalid <- true | None -> ()
         Server.request state.Frame true
@@ -1843,14 +1850,29 @@ let private gpuTickShell state =
             Server.request state.Frame true
 
 // The same compositor loop serves a physical output or a parent's surface.
-let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPort[]) (inputs: RecvEndpoint list) console renderer audio applicationDesktop parent width height shell =
+let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPort[]) (inputs: RecvEndpoint list) console renderer audio applicationDesktop parent width height shell uiFonts themeName =
     putS "[GPU-P] started\n"
     bufCapStrict ()
+    let activeTheme =
+        match themeName with
+        | "wm2" | "Wm2" | "WM2" | "" -> Composit.Shell.Theme.wm2Theme
+        | "motif" | "Motif" -> Composit.Shell.Theme.motifTheme
+        | "beos" | "BeOS" | "Beos" -> Composit.Shell.Theme.beosTheme
+        | "modern" | "Modern" -> Composit.Shell.Theme.modernTheme
+        | "amber" | "Amber" -> Composit.Shell.Theme.amberTheme
+        | "slate" | "Slate" -> Composit.Shell.Theme.slateTheme
+        | "neon" | "Neon" -> Composit.Shell.Theme.neonTheme
+        | _ -> Composit.Shell.Theme.wm2Theme
+    Composit.Shell.Theme.setTheme activeTheme
+    Composit.WindowDecorations.syncFromTheme ()
+    putS "[GPU-P] theme="
+    putS activeTheme.Name
+    nl ()
     let surfaces = pageAllocK ()
     if not (kIsNull surfaces) then
         kZero surfaces pageBytes
         let clients = Array.map (fun port -> { Port = port; Sender = 0; Retired = int64 port.Request = 0L }) ports
-        let state = gpuSurfaceState surfaces clients console renderer applicationDesktop parent width height shell
+        let state = gpuSurfaceState surfaces clients console renderer applicationDesktop parent width height shell uiFonts
         state.PointerX <- width / 2
         state.PointerY <- height / 2
         match shell, parent with
@@ -1977,8 +1999,8 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
         gpuCloseServerPorts ports
         Option.iter captureClosePorts capturePorts
 
-let gpuProc capture ports inputs console renderer audio applicationDesktop =
-    gpuRun capture ports inputs console renderer (Some audio) applicationDesktop None gpuFbWidth gpuFbHeight None
+let gpuProc capture ports inputs console renderer audio applicationDesktop uiFonts themeName =
+    gpuRun capture ports inputs console renderer (Some audio) applicationDesktop None gpuFbWidth gpuFbHeight None uiFonts themeName
 
 // --- Client side: one outstanding request per lane. The sending ticket
 // is closed on timeout, so a late reply cannot satisfy a subsequent call.
@@ -2213,7 +2235,7 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h shell =
                   Dirty = false; Focused = focused
                   Present = fun s -> gpuParentPresent client sid w h pixels first second s }
             putS "[NEST] parent surface configured\n"
-            gpuRun None ports [outer.Events] 0L<sendendpoint> None None true (Some p) w h shell
+            gpuRun None ports [outer.Events] 0L<sendendpoint> None None true (Some p) w h shell None ""
         else gpuCloseServerPorts ports
         if first <> 0 then bufRelease first
         if second <> 0 then bufRelease second

@@ -84,7 +84,10 @@ let private maxRegionPages = 1048576 // 4 GiB cap per image
 let private vmImageMaxPages = 32768 // 128 MiB firmware boot image limit
 
 [<Literal>]
-let private extraDomainPages = 512
+let private extraDomainPages = 768
+
+[<Literal>]
+let private stackExtPages = 256
 
 [<Literal>]
 let private exitDumpMaxBytes = 256
@@ -181,12 +184,14 @@ type RunState = {
     mutable TotalSyscalls: int
     mutable TypeErrorCount: int
     mutable ClockMs: int64
+    mutable PausedMs: int64
     NowMs: unit -> int64
     Log: string -> unit
     ReadGuest: int64 -> byte[] -> int -> int -> bool
     WriteGuest: int64 -> byte[] -> int -> int -> bool
     FillRandom: byte[] -> int -> bool
     FontQuery: (byte[] -> (byte[] * byte[] option)) option
+    EngineQuery: (byte[] -> (byte[] * byte[] option) option) option
 }
 
 // ---- Small pure-F# formatting & string helpers -----------------------------
@@ -827,12 +832,14 @@ let createRunStateWithGuestMemAndRng
         TotalSyscalls = 0
         TypeErrorCount = 0
         ClockMs = 0L
+        PausedMs = 0L
         NowMs = nowMsFn
         Log = logFn
         ReadGuest = readGuestFn
         WriteGuest = writeGuestFn
         FillRandom = fillRandomFn
         FontQuery = None
+        EngineQuery = None
     }
 
 let createRunStateWithGuestMem
@@ -979,60 +986,78 @@ let private handleEngineQuery (state: RunState) (reqHandle: int) : int64 =
             int64 (bufferAlloc state.Buffers (makeErrorQueryReply "empty request"))
         else
             let tag = int payload.[0]
+            let hostHandled =
+                match state.EngineQuery with
+                | Some fn ->
+                    let t0 = state.NowMs ()
+                    let res = fn payload
+                    let dt = state.NowMs () - t0
+                    if dt > 0L then state.PausedMs <- state.PausedMs + dt
+                    res
+                | None -> None
             let reply =
-                match tag with
-                | 200 | 201 | 202 | 203 -> [| 0uy |] // mark, diagnostics, traceLayout, captureScrollbar
-                | 21 | 19 | 20 when state.FontQuery.IsSome ->
-                    let (replyBytes, extraChunk) = state.FontQuery.Value payload
+                match hostHandled with
+                | Some (replyBytes, extraChunk) ->
                     match extraChunk with
                     | Some chunk when replyBytes.Length >= 5 ->
                         let ch = bufferAlloc state.Buffers chunk
                         writeI32Le replyBytes 1 ch
                     | _ -> ()
                     replyBytes
-                | 21 -> [| 21uy; 0uy; 0uy; 0uy; 0uy |] // fontCatalog: none
-                | 19 -> // fontMatch: count entries, each (handle=0, families=0)
-                    let count =
-                        if payload.Length >= 5 then
-                            let c = readI32Le (fun i -> int payload.[i]) 1
-                            if c < 0 then 0 elif c > 64 then 64 else c
-                        else 0
-                    let out = Array.zeroCreate<byte> (5 + count * 8)
-                    out.[0] <- 19uy
-                    writeI32Le out 1 count
-                    out
-                | 20 -> // fontFaceBytes: unavailable (chain=0, total=-1)
-                    [| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |]
-                | 22 | 23 -> [| 9uy |] // prefetchSheets, submitForm ack
-                | 7 | 9 | 15 -> [| 12uy |] // pollImage, fontFace, fetchScript: pending/absent
-                | 10 -> [| 11uy; 1uy; 0uy; 0uy; 0uy |] // mediaResource id=1
-                | 205 -> // CookieQuery: read=empty string (tag 1 + len 0), write=ack (tag 9)
-                    if payload.Length >= 2 && payload.[1] = 0uy then
-                        [| 1uy; 0uy; 0uy; 0uy; 0uy |]
-                    else
-                        [| 9uy |]
-                | 204 -> // RandomBytesQuery
-                    let count =
-                        if payload.Length >= 5 then
-                            let c = readI32Le (fun i -> int payload.[i]) 1
-                            if c < 0 then 0 elif c > 65536 then 65536 else c
-                        else 0
-                    let rnd = Array.zeroCreate<byte> count
-                    if count = 0 || state.FillRandom rnd count then
-                        let ch = bufferAlloc state.Buffers rnd
-                        let out = Array.zeroCreate<byte> 5
-                        out.[0] <- 10uy
-                        writeI32Le out 1 ch
+                | None ->
+                    match tag with
+                    | 200 | 201 | 202 | 203 -> [| 0uy |] // mark, diagnostics, traceLayout, captureScrollbar
+                    | 21 | 19 | 20 when state.FontQuery.IsSome ->
+                        let (replyBytes, extraChunk) = state.FontQuery.Value payload
+                        match extraChunk with
+                        | Some chunk when replyBytes.Length >= 5 ->
+                            let ch = bufferAlloc state.Buffers chunk
+                            writeI32Le replyBytes 1 ch
+                        | _ -> ()
+                        replyBytes
+                    | 21 -> [| 21uy; 0uy; 0uy; 0uy; 0uy |] // fontCatalog: none
+                    | 19 -> // fontMatch: count entries, each (handle=0, families=0)
+                        let count =
+                            if payload.Length >= 5 then
+                                let c = readI32Le (fun i -> int payload.[i]) 1
+                                if c < 0 then 0 elif c > 64 then 64 else c
+                            else 0
+                        let out = Array.zeroCreate<byte> (5 + count * 8)
+                        out.[0] <- 19uy
+                        writeI32Le out 1 count
                         out
-                    else
-                        makeErrorQueryReply "rng unavailable"
-                | 2 -> // fetch subresource (not serviced inline)
-                    makeErrorQueryReply "offline"
-                | 42 -> // DedicatedWorkerQuery (not supported yet)
-                    makeErrorQueryReply "no worker"
-                | _ ->
-                    state.Log ("[VM-PROBE] UNIMPL QUERY tag=" + intToDec tag + " len=" + intToDec payload.Length)
-                    [| 0uy |]
+                    | 20 -> // fontFaceBytes: unavailable (chain=0, total=-1)
+                        [| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+                    | 22 | 23 -> [| 9uy |] // prefetchSheets, submitForm ack
+                    | 7 | 9 | 15 -> [| 12uy |] // pollImage, fontFace, fetchScript: pending/absent
+                    | 10 -> [| 11uy; 1uy; 0uy; 0uy; 0uy |] // mediaResource id=1
+                    | 205 -> // CookieQuery: read=empty string (tag 1 + len 0), write=ack (tag 9)
+                        if payload.Length >= 2 && payload.[1] = 0uy then
+                            [| 1uy; 0uy; 0uy; 0uy; 0uy |]
+                        else
+                            [| 9uy |]
+                    | 204 -> // RandomBytesQuery
+                        let count =
+                            if payload.Length >= 5 then
+                                let c = readI32Le (fun i -> int payload.[i]) 1
+                                if c < 0 then 0 elif c > 65536 then 65536 else c
+                            else 0
+                        let rnd = Array.zeroCreate<byte> count
+                        if count = 0 || state.FillRandom rnd count then
+                            let ch = bufferAlloc state.Buffers rnd
+                            let out = Array.zeroCreate<byte> 5
+                            out.[0] <- 10uy
+                            writeI32Le out 1 ch
+                            out
+                        else
+                            makeErrorQueryReply "rng unavailable"
+                    | 2 -> // fetch subresource (not serviced inline)
+                        makeErrorQueryReply "offline"
+                    | 42 -> // DedicatedWorkerQuery (not supported yet)
+                        makeErrorQueryReply "no worker"
+                    | _ ->
+                        state.Log ("[VM-PROBE] UNIMPL QUERY tag=" + intToDec tag + " len=" + intToDec payload.Length)
+                        [| 0uy |]
             // Release request chain now that it has been consumed.
             bufferRelease state.Buffers reqHandle |> ignore
             int64 (bufferAlloc state.Buffers reply)
@@ -1130,7 +1155,7 @@ let dispatchSlot
         | "browser_buffer_builder_abort" -> int64 (builderAbort state.Builders (int rdi))
         | "browser_host_now_ms"
         | "runtime_host_now_ms"
-        | "runtime_host_date_now_ms" -> state.NowMs ()
+        | "runtime_host_date_now_ms" -> state.NowMs () - state.PausedMs
         | "error:engine_type_error" -> handleEngineTypeError state rdi rsi
         | "browser_compile_page_script"
         | "browser_compile_classic_script" ->
@@ -1140,6 +1165,7 @@ let dispatchSlot
         | "browser_end_page_script_execution"
         | "browser_begin_classic_script_execution"
         | "browser_end_classic_script_execution"
+        | "browser_execute_dynamic_module_script_end"
         | "browser_host_timer_publish_hints"
         | "browser_host_async_ready"
         | "browser_host_timer_callback_debug_enabled"
@@ -1254,10 +1280,10 @@ let closeSession (sess: RvmSession) : unit =
 /// Parse an RVM1 image from a FrozenBuf, spawn its isolated ring-3 sandbox with
 /// W^X sealing on code segments, and return a reusable `RvmSession`.
 /// Note: borrows `media` without releasing it so callers retain ownership.
-let openSessionWithFonts
+let openSessionWithHost
     (gate: Ring3Gate)
     (media: FrozenBuf)
-    (fontQuery: (byte[] -> (byte[] * byte[] option)) option)
+    (engineQuery: (byte[] -> (byte[] * byte[] option) option) option)
     (logFn: string -> unit)
     : Result<RvmSession, string> =
     if media = noFrozenBuf then
@@ -1300,16 +1326,52 @@ let openSessionWithFonts
                     " entry=0x" + u64ToHex img.EntryVa +
                     " stack=0x" + u64ToHex img.StackVa)
                 let root = createRootWithGate gate (img.TotalPages + extraDomainPages) 1
-                let segSpecs = Array.zeroCreate<SegmentSpec> img.Regions.Length
+                // Extend the RVM1 stack downward by 1 MiB (256 pages) if free so
+                // deeply nested HTML/CSS layouts (e.g. HN tables) never overflow the 64 KiB initial stack.
+                let mutable stackExtVa = 0L
+                let mutable stackExtCount = 0
+                for i = 0 to img.Regions.Length - 1 do
+                    let r = img.Regions.[i]
+                    let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                    if stackExtVa = 0L && r.Flags = flagPrivateRwNx && img.StackVa >= r.UserVa && img.StackVa <= rEnd then
+                        let cand = max userWindowBase (r.UserVa - int64 stackExtPages * pageSize64)
+                        let candEnd = r.UserVa
+                        let pages = int ((candEnd - cand) / pageSize64)
+                        if pages > 0 then
+                            let mutable overlaps = false
+                            for j = 0 to img.Regions.Length - 1 do
+                                let o = img.Regions.[j]
+                                let oEnd = o.UserVa + int64 o.Pages * pageSize64
+                                if oEnd > cand && o.UserVa < candEnd then overlaps <- true
+                            if not overlaps then
+                                stackExtVa <- cand
+                                stackExtCount <- pages
+                let segCount = if stackExtVa <> 0L then img.Regions.Length + 1 else img.Regions.Length
+                let segSpecs = Array.zeroCreate<SegmentSpec> segCount
                 for i = 0 to img.Regions.Length - 1 do
                     let r = img.Regions.[i]
                     let kind = if r.Flags = flagCodeRx then DualCodeWx else PrivateRwNx
                     segSpecs.[i] <- { UserVa = r.UserVa; Pages = r.Pages; Kind = kind; InitialBytes = None }
+                if stackExtVa <> 0L then
+                    segSpecs.[img.Regions.Length] <- { UserVa = stackExtVa; Pages = stackExtCount; Kind = PrivateRwNx; InitialBytes = None }
                 match spawn root segSpecs img.EntryVa img.StackVa with
-                | Error _ ->
+                | Error err ->
+                    let reason =
+                        match err with
+                        | Revoked -> "revoked"
+                        | Denied -> "denied"
+                        | BudgetExceeded -> "budget"
+                        | SandboxLimitExceeded -> "sandbox-limit"
+                        | InvalidSegment -> "invalid-seg"
+                        | InvalidAddress -> "invalid-addr"
+                        | NotDirectChild -> "not-direct-child"
+                        | CycleDetected -> "cycle"
+                        | AlreadyExists -> "exists"
+                        | NotFound -> "not-found"
+                        | BackendError -> "backend"
                     revokeDomain root
                     pageFreeK scratch
-                    Error "sandbox spawn failed"
+                    Error ("sandbox spawn failed: " + reason + " ext=0x" + u64ToHex stackExtVa + " pages=" + intToDec stackExtCount)
                 | Ok sb ->
                     let pageBuf = Array.zeroCreate<byte> pageSize
                     let mutable loadOk = true
@@ -1348,7 +1410,7 @@ let openSessionWithFonts
                                         dst.[off + k] <- byte (kRd8 scratch (k * 1<bytes>))
                                     off <- off + chunk
                             ok
-                        let state = { createRunStateWithGuestMemAndRng img.InputBytes (fun () -> int64 (nowMs ())) logFn readGuestFn writeGuestFn fillRandomFn with FontQuery = fontQuery }
+                        let state = { createRunStateWithGuestMemAndRng img.InputBytes (fun () -> int64 (nowMs ())) logFn readGuestFn writeGuestFn fillRandomFn with EngineQuery = engineQuery }
                         Ok {
                             Gate = gate
                             Root = root
@@ -1359,6 +1421,19 @@ let openSessionWithFonts
                             Scratch = scratch
                             Closed = false
                         }
+
+let openSessionWithFonts
+    (gate: Ring3Gate)
+    (media: FrozenBuf)
+    (fontQuery: (byte[] -> (byte[] * byte[] option)) option)
+    (logFn: string -> unit)
+    : Result<RvmSession, string> =
+    let eq = Option.map (fun fn (payload: byte[]) ->
+        if payload.Length > 0 then
+            let t = int payload.[0]
+            if t = 19 || t = 20 || t = 21 then Some (fn payload) else None
+        else None) fontQuery
+    openSessionWithHost gate media eq logFn
 
 let openSession (gate: Ring3Gate) (media: FrozenBuf) (logFn: string -> unit) : Result<RvmSession, string> =
     openSessionWithFonts gate media None logFn
@@ -1441,6 +1516,12 @@ let callSession (sess: RvmSession) (inputBytes: byte[]) (syscallLimit: int) : Re
             | Killed ->
                 running <- false
                 outcome <- Error ("KILLED syscalls=" + intToDec (sess.State.TotalSyscalls - startSyscalls))
+        if running then
+            let mutable msg = "timeout syscalls=" + intToDec (sess.State.TotalSyscalls - startSyscalls)
+            let last = getLastKeys sess.State
+            for k = 0 to last.Length - 1 do
+                msg <- msg + " | last[" + intToDec k + "]=" + last.[k]
+            outcome <- Error msg
         outcome
 
 let run (gate: Ring3Gate) : unit =

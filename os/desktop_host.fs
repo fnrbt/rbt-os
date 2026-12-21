@@ -42,6 +42,12 @@ let chrome capacity =
     let bold = NotoSans.bold ()
     { Resources = Decor.createResources regular bold; Nodes = Array.create capacity None }
 
+let chromeWithFonts capacity (regular: Text.FontData) (bold: Text.FontData) =
+    let res =
+        { Decor.createResources regular bold with
+            Wm2TitleFont = fun () -> Some { Decor.Fonts = [ regular; bold ]; Decor.FontSize = 12.0 } }
+    { Resources = res; Nodes = Array.create capacity None }
+
 let node chrome sid title active x y w h =
     let theme = Theme.currentUiTheme ()
     match chrome.Nodes.[sid] with

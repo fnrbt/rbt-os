@@ -507,7 +507,7 @@ let private bufContainsCI (buf: byte[]) (start: int) (len: int) (needle: string)
             i <- i + 1
         found
 
-let private fetchHttpOnce (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (url: string) : Result<int * string option * byte[], string> =
+let private fetchHttpOnceWith (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (url: string) : Result<int * string option * string * byte[], string> =
     match parseUrlParts url with
     | None -> Error ("bad url: " + url)
     | Some (isHttps, host, port, path, authority) ->
@@ -516,12 +516,12 @@ let private fetchHttpOnce (anchors: Fsssl.X509.Certificate list) (nowSec: unit -
             // Retry resolve + connect briefly while e1000 DHCP completes.
             let mutable sock = -1
             let mutable attempts = 0
-            while sock <= 0 && attempts < 12 do
+            while sock <= 0 && attempts < maxAttempts do
                 let ip = WebNet.resolve host
                 if ip <> 0 then
                     sock <- WebNet.connect ip port
-                if sock <= 0 then
-                    syncUntil Never (deadlineInMs 500L<ms>) |> ignore
+                if sock <= 0 && attempts + 1 < maxAttempts then
+                    syncUntil Never (deadlineInMs (retryDelayMs * 1L<ms>)) |> ignore
                 attempts <- attempts + 1
             if sock <= 0 then Error ("connect failed: " + host)
             else
@@ -536,7 +536,7 @@ let private fetchHttpOnce (anchors: Fsssl.X509.Certificate list) (nowSec: unit -
                         "GET " + path + " HTTP/1.1\r\n" +
                         "Host: " + authority + "\r\n" +
                         "User-Agent: rbt-os-browser/1.0\r\n" +
-                        "Accept: text/html,*/*\r\n" +
+                        "Accept: */*\r\n" +
                         "Accept-Encoding: identity\r\n" +
                         "Connection: close\r\n\r\n"
                     let reqBytes = Array.zeroCreate<byte> reqStr.Length
@@ -553,7 +553,6 @@ let private fetchHttpOnce (anchors: Fsssl.X509.Certificate list) (nowSec: unit -
                     if sendOk then
                         let chunk = Array.zeroCreate<byte> 16384
                         let mutable reading = true
-                        let maxBytes = 2 * 1024 * 1024
                         while reading && raw.Count < maxBytes do
                             let n =
                                 match tlsOpt with
@@ -577,6 +576,7 @@ let private fetchHttpOnce (anchors: Fsssl.X509.Certificate list) (nowSec: unit -
                             status <- (int data.[sp + 1] - 48) * 100 + (int data.[sp + 2] - 48) * 10 + (int data.[sp + 3] - 48)
                         let mutable isChunked = false
                         let mutable location : string option = None
+                        let mutable contentType = ""
                         let mutable pos = 0
                         while pos < hdrEnd && data.[pos] <> 10uy do pos <- pos + 1
                         if pos < hdrEnd then pos <- pos + 1
@@ -593,6 +593,8 @@ let private fetchHttpOnce (anchors: Fsssl.X509.Certificate list) (nowSec: unit -
                                 let vLen = trimEnd - vStart
                                 if matchAsciiCI data pos nameLen "location" then
                                     location <- Some (sliceStr data vStart vLen)
+                                elif matchAsciiCI data pos nameLen "content-type" then
+                                    contentType <- sliceStr data vStart vLen
                                 elif matchAsciiCI data pos nameLen "transfer-encoding" then
                                     if bufContainsCI data vStart vLen "chunked" then isChunked <- true
                             pos <- lineEnd + 1
@@ -604,17 +606,17 @@ let private fetchHttpOnce (anchors: Fsssl.X509.Certificate list) (nowSec: unit -
                                 let out = Array.zeroCreate<byte> bodyLen
                                 for i = 0 to bodyLen - 1 do out.[i] <- data.[bodyStart + i]
                                 out
-                        Ok (status, location, body)
+                        Ok (status, location, contentType, body)
 
-let private fetchHttpFollow (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (startUrl: string) : Result<string * int * byte[], string> =
+let private fetchHttpFollowWith (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (startUrl: string) : Result<string * int * string * byte[], string> =
     let mutable cur = startUrl
     let mutable hops = 0
-    let mutable result : Result<string * int * byte[], string> = Error "too many redirects"
+    let mutable result : Result<string * int * string * byte[], string> = Error "too many redirects"
     let mutable done_ = false
     while not done_ && hops < 6 do
-        match fetchHttpOnce anchors nowSec cur with
+        match fetchHttpOnceWith anchors nowSec maxAttempts maxBytes retryDelayMs cur with
         | Error e -> result <- Error e; done_ <- true
-        | Ok (status, locOpt, body) ->
+        | Ok (status, locOpt, contentType, body) ->
             if (status = 301 || status = 302 || status = 303 || status = 307 || status = 308) && locOpt.IsSome then
                 let loc = locOpt.Value
                 cur <-
@@ -626,9 +628,15 @@ let private fetchHttpFollow (anchors: Fsssl.X509.Certificate list) (nowSec: unit
                         | None -> loc
                 hops <- hops + 1
             else
-                result <- Ok (cur, status, body)
+                result <- Ok (cur, status, contentType, body)
                 done_ <- true
     result
+
+let private fetchHttpFollow anchors nowSec startUrl =
+    fetchHttpFollowWith anchors nowSec 12 (2 * 1024 * 1024) 500L startUrl
+
+let private fetchSubresourceFollow anchors nowSec startUrl =
+    fetchHttpFollowWith anchors nowSec 2 (512 * 1024) 250L startUrl
 
 let private presentLive surface chrome (fb: Rbt.Renderer.Types.Framebuffer) =
     let bar = BrowserChrome.paint chrome
@@ -665,13 +673,102 @@ let private vmRdUtf16Str (data: byte[]) (off: int) (units: int) : string =
     let tmp = pageAllocK ()
     if kIsNull tmp then ""
     else
-        let n = min units 255
+        let n = min units 2048
         for i = 0 to n - 1 do
             let cu = int data.[off + i * 2] ||| (int data.[off + i * 2 + 1] <<< 8)
             kWr8 tmp (i * 1<bytes>) (if cu < 128 then cu else 63)
         let s = strFromBytes tmp (n * 1<bytes>)
         pageFreeK tmp
         s
+
+let private httpStatusErr (status: int) : string =
+    let d0 = 48 + ((status / 100) % 10)
+    let d1 = 48 + ((status / 10) % 10)
+    let d2 = 48 + (status % 10)
+    let tmp = pageAllocK ()
+    if kIsNull tmp then "http error"
+    else
+        kWr8 tmp 0<bytes> 104 // 'h'
+        kWr8 tmp 1<bytes> 116 // 't'
+        kWr8 tmp 2<bytes> 116 // 't'
+        kWr8 tmp 3<bytes> 112 // 'p'
+        kWr8 tmp 4<bytes> 32  // ' '
+        kWr8 tmp 5<bytes> d0
+        kWr8 tmp 6<bytes> d1
+        kWr8 tmp 7<bytes> d2
+        let s = strFromBytes tmp 8<bytes>
+        pageFreeK tmp
+        s
+
+let private makeVmError (msg: string) : byte[] * byte[] option =
+    let out = ResizeArray<byte>()
+    out.Add 2uy
+    vmWrUtf16 out msg
+    (out.ToArray(), None)
+
+let private strEndsWithCI (s: string) (suffix: string) : bool =
+    if s.Length < suffix.Length then false
+    else
+        let baseIdx = s.Length - suffix.Length
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < suffix.Length do
+            let a = int s.[baseIdx + i]
+            let b = int suffix.[i]
+            let al = if a >= 65 && a <= 90 then a + 32 else a
+            let bl = if b >= 65 && b <= 90 then b + 32 else b
+            if al <> bl then ok <- false
+            i <- i + 1
+        ok
+
+let private isSvgPayload (contentType: string) (url: string) (body: byte[]) : bool =
+    let ctBytes = Array.init contentType.Length (fun i -> byte contentType.[i])
+    if bufContainsCI ctBytes 0 ctBytes.Length "svg" then true
+    elif strEndsWithCI url ".svg" then true
+    else
+        let mutable p = 0
+        while p < body.Length && p < 64 && (body.[p] = 32uy || body.[p] = 9uy || body.[p] = 10uy || body.[p] = 13uy) do p <- p + 1
+        let take = min 512 (body.Length - p)
+        if take >= 4 then bufContainsCI body p take "<svg" else false
+
+let private rawImageToFramebuffer (img: Rbt.Image.Codecs.RawImage) : Rbt.Renderer.Types.Framebuffer option =
+    match img.Frames with
+    | [] -> None
+    | frame :: _ when img.Width > 0 && img.Height > 0 && img.Width <= 2048 && img.Height <= 2048 && frame.Pixels.Length >= img.Width * img.Height ->
+        let count = img.Width * img.Height
+        let px = Array.zeroCreate<uint32> count
+        for i = 0 to count - 1 do
+            let p = frame.Pixels.[i]
+            if (p >>> 24) = 0xFFu then px.[i] <- p
+            else px.[i] <- Rbt.Renderer.Types.Pixel.fromColorPremul (Rbt.Renderer.Types.Pixel.toColor p)
+        Some (Rbt.Renderer.Types.Framebuffer.ofArray px img.Width img.Height)
+    | _ -> None
+
+let private decodeRasterImage (body: byte[]) : Rbt.Renderer.Types.Framebuffer option =
+    if body.Length < 8 then None
+    else
+        let opts =
+            { Rbt.Image.DecodeOptions.Default with
+                Limits =
+                    { MaxPixels = 2048L * 2048L
+                      MaxAllocationBytes = 32L * 1024L * 1024L
+                      MaxFrames = 1 } }
+        let ctx = Rbt.Image.Codecs.DecodeContext(opts)
+        let decoded =
+            Rbt.Image.Codecs.Codec.run (fun () ->
+                if body.[0] = 0x89uy && body.[1] = 0x50uy && body.[2] = 0x4Euy && body.[3] = 0x47uy then
+                    Some (Rbt.Image.Formats.Png.decode body ctx)
+                elif body.[0] = 0xFFuy && body.[1] = 0xD8uy && body.[2] = 0xFFuy then
+                    Some (Rbt.Image.Formats.Jpeg.decode body ctx)
+                elif body.[0] = 0x47uy && body.[1] = 0x49uy && body.[2] = 0x46uy then
+                    Some (Rbt.Image.Formats.Gif.decode body ctx)
+                elif body.[0] = 0x42uy && body.[1] = 0x4Duy then
+                    Some (Rbt.Image.Formats.Bmp.decode body ctx)
+                else
+                    None)
+        match decoded with
+        | Ok (Some raw) -> rawImageToFramebuffer raw
+        | _ -> None
 
 let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initialUrl: string) =
     bufCapStrict ()
@@ -729,104 +826,193 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
             putS " default="; putS defaultFamilyName
             putS " handle="; putd defaultWebHandle; nl ()
         let chrome =
-            let regOpt = if defaultWebHandle >= 3 then WebFont.faceWithLookup display.Fonts defaultWebHandle 12 else None
-            let boldOpt = if defaultBoldWebHandle >= 3 then WebFont.faceWithLookup display.Fonts defaultBoldWebHandle 12 else None
+            let regOpt = if defaultWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultWebHandle else None
+            let boldOpt = if defaultBoldWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultBoldWebHandle else None
             match regOpt, boldOpt with
             | Some regF, Some boldF -> BrowserChrome.createWithFonts 800 initialUrl regF boldF
             | Some regF, None -> BrowserChrome.createWithFonts 800 initialUrl regF regF
             | _ -> BrowserChrome.create 800 initialUrl
-        let mutable fontFetched = false
-        let fontQueryOpt : (byte[] -> (byte[] * byte[] option)) option =
-            match fontViewOpt with
-            | None -> None
-            | Some fv when defaultWebHandle < 3 -> None
-            | Some fv ->
-                let mapOs osH =
-                    let mutable found = 0
-                    for i = 0 to osToWeb.Count - 1 do
-                        let struct (o, w, _) = osToWeb.[i]
-                        if o = osH then found <- w
-                    found
-                let mapWeb webH =
-                    let mutable found = 0
-                    for i = 0 to osToWeb.Count - 1 do
-                        let struct (o, w, _) = osToWeb.[i]
-                        if w = webH then found <- o
-                    found
-                let handler (payload: byte[]) : byte[] * byte[] option =
-                    let tag = int payload.[0]
-                    match tag with
-                    | 21 ->
-                        let out = Array.zeroCreate<byte> 5
-                        out.[0] <- 21uy
-                        vmWrI32LeArr out 1 defaultWebHandle
-                        (out, None)
-                    | 19 when payload.Length >= 5 ->
-                        fontFetched <- true
-                        let count = max 0 (min 64 (vmRdI32Le payload 1))
-                        let out = ResizeArray<byte>()
-                        out.Add 19uy
-                        vmWrI32 out count
-                        let mutable pos = 5
-                        for _ = 0 to count - 1 do
-                            if pos + 4 <= payload.Length then
-                                let units = vmRdI32Le payload pos
-                                pos <- pos + 4
-                                if units >= 0 && units <= (payload.Length - pos) / 2 then
-                                    let spec = vmRdUtf16Str payload pos units
-                                    pos <- pos + units * 2
-                                    match Fonts.matchSpec fv spec with
-                                    | Some info ->
-                                        let wh = mapOs info.Handle
-                                        if wh >= 3 then
-                                            vmWrI32 out wh
-                                            vmWrI32 out 1
-                                            vmWrUtf16 out info.Family
-                                        else
-                                            vmWrI32 out 0
-                                            vmWrI32 out 0
-                                    | None ->
+        let mutable subresourceChanged = false
+        let fetchedCache = ResizeArray<string * Result<string * int * string * byte[], string>>()
+        let decodedImages = ResizeArray<int * int * Rbt.Renderer.Types.Framebuffer>()
+        let imageCache = ResizeArray<string * (byte[] * byte[] option)>()
+        let resetPageState () =
+            fetchedCache.Clear()
+            decodedImages.Clear()
+            imageCache.Clear()
+            subresourceChanged <- false
+        let cachedFetch (url: string) =
+            let mutable found : Result<string * int * string * byte[], string> option = None
+            for i = 0 to fetchedCache.Count - 1 do
+                let (u, r) = fetchedCache.[i]
+                if u = url then found <- Some r
+            match found with
+            | Some r -> r
+            | None ->
+                if fetchedCache.Count >= 24 then Error "fetch limit"
+                elif not (url.StartsWith("http://") || url.StartsWith("https://")) then Error "unsupported scheme"
+                else
+                    putS "[WEB-LIVE] SUB "; putS url; nl ()
+                    let r = fetchSubresourceFollow anchors nowSec url
+                    fetchedCache.Add (url, r)
+                    r
+        let mapOsFont osH =
+            let mutable found = 0
+            for i = 0 to osToWeb.Count - 1 do
+                let struct (o, w, _) = osToWeb.[i]
+                if o = osH then found <- w
+            found
+        let mapWebFont webH =
+            let mutable found = 0
+            for i = 0 to osToWeb.Count - 1 do
+                let struct (o, w, _) = osToWeb.[i]
+                if w = webH then found <- o
+            found
+        let engineQuery (payload: byte[]) : (byte[] * byte[] option) option =
+            let tag = int payload.[0]
+            match tag with
+            | 21 ->
+                match fontViewOpt with
+                | Some _ when defaultWebHandle >= 3 ->
+                    let out = Array.zeroCreate<byte> 5
+                    out.[0] <- 21uy
+                    vmWrI32LeArr out 1 defaultWebHandle
+                    Some (out, None)
+                | _ -> None
+            | 19 when payload.Length >= 5 ->
+                match fontViewOpt with
+                | Some fv when defaultWebHandle >= 3 ->
+                    subresourceChanged <- true
+                    let count = max 0 (min 64 (vmRdI32Le payload 1))
+                    let out = ResizeArray<byte>()
+                    out.Add 19uy
+                    vmWrI32 out count
+                    let mutable pos = 5
+                    for _ = 0 to count - 1 do
+                        if pos + 4 <= payload.Length then
+                            let units = vmRdI32Le payload pos
+                            pos <- pos + 4
+                            if units >= 0 && units <= (payload.Length - pos) / 2 then
+                                let spec = vmRdUtf16Str payload pos units
+                                pos <- pos + units * 2
+                                match Fonts.matchSpec fv spec with
+                                | Some info ->
+                                    let wh = mapOsFont info.Handle
+                                    if wh >= 3 then
+                                        vmWrI32 out wh
+                                        vmWrI32 out 1
+                                        vmWrUtf16 out info.Family
+                                    else
                                         vmWrI32 out 0
                                         vmWrI32 out 0
-                                else
+                                | None ->
                                     vmWrI32 out 0
                                     vmWrI32 out 0
                             else
                                 vmWrI32 out 0
                                 vmWrI32 out 0
-                        (out.ToArray(), None)
-                    | 20 when payload.Length >= 13 ->
-                        fontFetched <- true
-                        let webH = vmRdI32Le payload 1
-                        let off = vmRdI32Le payload 5
-                        let maxLen = min 2097152 (max 0 (vmRdI32Le payload 9))
-                        let osH = mapWeb webH
-                        if osH <= 0 then
-                            ([| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |], None)
                         else
-                            match Fonts.readSlice fv osH off maxLen with
-                            | Some (chunk, total) ->
-                                let out = Array.zeroCreate<byte> 9
-                                out.[0] <- 10uy
-                                vmWrI32LeArr out 5 total
-                                (out, Some chunk)
-                            | None ->
-                                ([| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |], None)
-                    | _ ->
-                        ([| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |], None)
-                Some handler
+                            vmWrI32 out 0
+                            vmWrI32 out 0
+                    Some (out.ToArray(), None)
+                | _ -> None
+            | 20 when payload.Length >= 13 ->
+                match fontViewOpt with
+                | Some fv when defaultWebHandle >= 3 ->
+                    subresourceChanged <- true
+                    let webH = vmRdI32Le payload 1
+                    let off = vmRdI32Le payload 5
+                    let maxLen = min 2097152 (max 0 (vmRdI32Le payload 9))
+                    let osH = mapWebFont webH
+                    if osH <= 0 then
+                        Some ([| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |], None)
+                    else
+                        match Fonts.readSlice fv osH off maxLen with
+                        | Some (chunk, total) ->
+                            let out = Array.zeroCreate<byte> 9
+                            out.[0] <- 10uy
+                            vmWrI32LeArr out 5 total
+                            Some (out, Some chunk)
+                        | None ->
+                            Some ([| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |], None)
+                | _ -> None
+            | 2 when payload.Length >= 5 ->
+                let units = vmRdI32Le payload 1
+                if units < 0 || units > (payload.Length - 5) / 2 then Some (makeVmError "bad fetch url")
+                else
+                    let url = vmRdUtf16Str payload 5 units
+                    match cachedFetch url with
+                    | Ok (effUrl, status, _, body) when status >= 200 && status < 400 ->
+                        subresourceChanged <- true
+                        let out = ResizeArray<byte>()
+                        out.Add 10uy
+                        vmWrI32 out 0
+                        vmWrUtf16 out effUrl
+                        Some (out.ToArray(), Some body)
+                    | Ok (_, status, _, _) ->
+                        Some (makeVmError (httpStatusErr status))
+                    | Error e ->
+                        Some (makeVmError e)
+            | 7 when payload.Length >= 5 ->
+                let units = vmRdI32Le payload 1
+                if units < 0 || units > (payload.Length - 5) / 2 then Some (makeVmError "bad image url")
+                else
+                    let url = vmRdUtf16Str payload 5 units
+                    let mutable cached : (byte[] * byte[] option) option = None
+                    for i = 0 to imageCache.Count - 1 do
+                        let (u, r) = imageCache.[i]
+                        if u = url then cached <- Some r
+                    match cached with
+                    | Some r -> Some r
+                    | None ->
+                        let answer =
+                            if decodedImages.Count >= 20 then makeVmError "image limit"
+                            else
+                                match cachedFetch url with
+                                | Ok (_, status, ct, body) when status >= 200 && status < 400 && body.Length > 0 ->
+                                    if isSvgPayload ct url body then
+                                        subresourceChanged <- true
+                                        let out = ResizeArray<byte>()
+                                        out.Add 10uy
+                                        vmWrI32 out 0
+                                        vmWrUtf16 out "image/svg+xml"
+                                        (out.ToArray(), Some body)
+                                    else
+                                        match decodeRasterImage body with
+                                        | Some fb ->
+                                            subresourceChanged <- true
+                                            decodedImages.Add (fb.W, fb.H, fb)
+                                            let handle = decodedImages.Count
+                                            putS "[WEB-LIVE] IMG handle="; putd handle
+                                            putS " "; putd fb.W; putS "x"; putd fb.H; nl ()
+                                            let out = Array.zeroCreate<byte> 13
+                                            out.[0] <- 7uy
+                                            vmWrI32LeArr out 1 handle
+                                            vmWrI32LeArr out 5 fb.W
+                                            vmWrI32LeArr out 9 fb.H
+                                            (out, None)
+                                        | None ->
+                                            makeVmError "unsupported image"
+                                | Ok (_, status, _, _) -> makeVmError (httpStatusErr status)
+                                | Error e -> makeVmError e
+                        imageCache.Add (url, answer)
+                        Some answer
+            | 9 -> Some (makeVmError "system fonts")
+            | 15 -> Some (makeVmError "no script")
+            | _ -> None
         let mutable ok = WebNet.init netEp && presentLive surface chrome display.Frame
         if ok then putS "[WEB-LIVE] chrome ready\n"
         let navigateLive (url: string) =
+            resetPageState ()
             putS "[WEB-LIVE] FETCH "; putS url; nl ()
             match fetchHttpFollow anchors nowSec url with
             | Error e ->
                 putS "[WEB-LIVE] FETCH FAIL: "; putS e; nl ()
                 BrowserChrome.commit chrome (BrowserChrome.active chrome) url "Fetch failed"
                 presentLive surface chrome display.Frame |> ignore
-            | Ok (finalUrl, status, body) ->
+            | Ok (finalUrl, status, _, body) ->
                 putS "[WEB-LIVE] FETCHED url="; putS finalUrl; putS " status="; putd status; putS " bytes="; putd body.Length; nl ()
-                match VmProbe.openSessionWithFonts gate vmImg fontQueryOpt logLine with
+                match VmProbe.openSessionWithHost gate vmImg (Some engineQuery) logLine with
                 | Error e ->
                     putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
                     BrowserChrome.commit chrome (BrowserChrome.active chrome) finalUrl "VM open failed"
@@ -859,10 +1045,10 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
                             let mutable frameResult : Result<byte[] * int, string> = Error "not rendered"
                             let mutable renderPass = 0
                             let mutable settleMore = true
-                            while settleMore && renderPass < 3 do
-                                fontFetched <- false
+                            while settleMore && renderPass < 4 do
+                                subresourceChanged <- false
                                 frameResult <- VmProbe.callSession sess (encodeRenderFrame 800.0 500.0 1.0 0.0 0.0) 2000000
-                                settleMore <- fontFetched && (match frameResult with Ok _ -> true | Error _ -> false)
+                                settleMore <- subresourceChanged && (match frameResult with Ok _ -> true | Error _ -> false)
                                 renderPass <- renderPass + 1
                             match frameResult with
                             | Error e ->
@@ -873,14 +1059,17 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
                                     putS "[WEB-LIVE] DECODE FAIL: "; putS e; nl ()
                                 | Ok f ->
                                     display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
+                                    let resolveImage id =
+                                        if id >= 1 && id <= decodedImages.Count then Some decodedImages.[id - 1] else None
                                     let paintOk =
                                         if f.OpsUnchanged || f.OpsLength <= 0 then true
-                                        else WebPaint.paint display frameReply f.OpsOffset f.OpsLength 0.0 0.0 (fun _ -> None)
+                                        else WebPaint.paint display frameReply f.OpsOffset f.OpsLength 0.0 0.0 resolveImage
                                     BrowserChrome.commit chrome (BrowserChrome.active chrome) finalUrl f.Title
                                     presentLive surface chrome display.Frame |> ignore
                                     putS "[WEB-LIVE] RENDERED url="; putS finalUrl
                                     putS " title=\""; putS f.Title
                                     putS "\" ops_bytes="; putd f.OpsLength
+                                    putS " imgs="; putd decodedImages.Count
                                     putS " syscalls="; putd frameSys
                                     putS " paint_ok="; putd (if paintOk then 1 else 0)
                                     nl ()

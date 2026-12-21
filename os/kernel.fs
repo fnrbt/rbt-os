@@ -922,7 +922,50 @@ let private initialLane =
 let private webLane =
     gpuWirePort true false false "Browser"
         (if mixedDesktop then 1384 elif widget then 360 else 0) (if mixedDesktop then 776 else 0) web
+let private fontPack = Fonts.readBootPack ()
+let private readThemeName () : string =
+    let key = fwcfgFind "opt/fsc/theme"
+    if key = 0 then "wm2"
+    else
+        fwcfgSel key
+        let tmp = pageAllocK ()
+        if kIsNull tmp then "wm2"
+        else
+            let mutable n = 0
+            let mutable done_ = false
+            while not done_ && n < 63 do
+                let b = fwcfgByte ()
+                if b = 0 || b = 10 || b = 13 then done_ <- true
+                else
+                    kWr8 tmp (n * 1<bytes>) b
+                    n <- n + 1
+            let s = if n > 0 then strFromBytes tmp (n * 1<bytes>) else "wm2"
+            pageFreeK tmp
+            s
+let private uiThemeName = readThemeName ()
 let graphics =
+    let struct (uiRegFont, uiBoldFont) =
+        if fontPack = noFrozenBuf then struct (noFrozenBuf, noFrozenBuf)
+        else
+            match Fonts.openCatalog fontPack with
+            | None -> struct (noFrozenBuf, noFrozenBuf)
+            | Some cat ->
+                let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
+                match Fonts.defaultFace view with
+                | None -> struct (noFrozenBuf, noFrozenBuf)
+                | Some regInfo ->
+                    let regBuf =
+                        match Fonts.readFace view regInfo.Handle with
+                        | Some bytes -> Fonts.freezeBytes bytes
+                        | None -> noFrozenBuf
+                    let boldBuf =
+                        match Fonts.matchQuery view regInfo.Family 700 false with
+                        | Some boldInfo ->
+                            match Fonts.readFace view boldInfo.Handle with
+                            | Some bytes -> Fonts.freezeBytes bytes
+                            | None -> noFrozenBuf
+                        | None -> noFrozenBuf
+                    struct (regBuf, boldBuf)
     let struct (_, gpuAudio) = displayAudio
     let presentation =
         if fwcfgFind "opt/fsc/compblit-test" <> 0 then GpuSurfaceProof
@@ -943,7 +986,7 @@ let graphics =
     let struct (_, initial) = initialLane
     let ports = if home || directEditor then Array.append ports [| initial |] else ports
     let directApps = if rootEnv then 0L else appFile
-    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports
+    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiThemeName
 
 // Start the namespace with separate clients for each role. A failed or absent
 // namespace leaves the console its explicit FADT power fallback.
@@ -1080,7 +1123,6 @@ if componentProbe then umComponentStart userBoot.Gate
 let private browserImage = if nativeWeb then BrowserApp.readGuest () else noFrozenBuf
 let private decoderImage = if liveWeb || mediaProbe then Media.readGuest () else noFrozenBuf
 let private browserCa = if liveWeb || vmLiveUrl then BrowserApp.readTrustAnchors () else noFrozenBuf
-let private fontPack = if vmLiveUrl then Fonts.readBootPack () else noFrozenBuf
 let private vmLiveImage = if vmLiveUrl then VmProbe.readImage () else noFrozenBuf
 if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
 if sandboxProbe then SandboxProbe.run userBoot.Gate

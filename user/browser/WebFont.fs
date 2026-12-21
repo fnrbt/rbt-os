@@ -377,32 +377,41 @@ let face (registry: Registry) handle ppem =
             registry.Strikes.[slot] <- Some (handle, ppem, font)
             Some font
 
-/// TrueType 4x-AA strike with BMP cmap format 4 lookup + scaled metrics for
-/// direct host UI rendering (e.g. BrowserChrome) without a separate shaper.
-let faceWithLookup (registry: Registry) handle ppem : Text.FontData option =
-    if glyphCount registry handle = 0 || ppem < 1 || ppem > 512 then None
+/// Multi-size 4x-AA TrueType face with BMP cmap format 4 lookup and exact
+/// proportional advances for host UI rendering (Wisp BrowserChrome, wm2 titles).
+let scalableFace (registry: Registry) handle : Text.FontData option =
+    if glyphCount registry handle = 0 then None
     else
         let f = registry.Faces.[handle - 3]
         let sub = findCmapFormat4 f.Bytes f.Cmap f.CmapLen
         if sub < 0 then None
         else
-            let scale = float ppem / float f.Em
-            let pixels value = int (round (float value * scale))
+            let em = float f.Em
             let signed pos = (u16 f.Bytes pos ^^^ 32768) - 32768
-            let advance id = pixels (u16 f.Bytes (f.Hmtx + 4 * min id (f.Metrics - 1)))
-            let asc = pixels (signed (f.Hhea + 4))
-            let desc = pixels (-signed (f.Hhea + 6))
-            let metrics =
-                Array.init f.Count (fun id ->
-                    let adv = advance id
-                    { Pcf.LeftSideBearing = 0; Pcf.RightSideBearing = adv
-                      Pcf.CharacterWidth = adv; Pcf.Ascent = asc; Pcf.Descent = desc; Pcf.Attributes = 0 })
-            let readGlyph id =
-                match decode f id with
-                | None -> None
-                | Some points -> rasterize points scale (advance id)
-            let pcf: Pcf.Font =
-                { Metrics = metrics; ReadGlyph = readGlyph; Lookup = fun cp -> cmapLookup4 f.Bytes sub cp
-                  DefaultGlyph = Some 0; PixelSize = ppem; Ascender = asc; Descender = desc
-                  DefaultAdvance = advance 0; Properties = Map.empty; Name = None }
-            Some { Face = Text.BitmapFace pcf; Id = f.RasterId - 100000 * ppem }
+            let asc = float (signed (f.Hhea + 4))
+            let desc = float (-signed (f.Hhea + 6))
+            let lineGap = float (signed (f.Hhea + 8))
+            let rawAdvance id = float (u16 f.Bytes (f.Hmtx + 4 * min id (f.Metrics - 1)))
+            let sf: Text.ScalableFont =
+                { Lookup = fun cp -> cmapLookup4 f.Bytes sub cp
+                  DefaultGlyph = Some 0
+                  Rasterize = fun id ppem ->
+                      if ppem < 1 || ppem > 256 then None
+                      else
+                          let scale = float ppem / em
+                          let advPx = int (round (rawAdvance id * scale))
+                          match decode f id with
+                          | None -> None
+                          | Some points -> rasterize points scale advPx
+                  Advance = fun id fontSize -> rawAdvance id * fontSize / em
+                  Ascender = fun fontSize -> asc * fontSize / em
+                  Descender = fun fontSize -> desc * fontSize / em
+                  LineHeight = fun fontSize -> (asc + desc + max 0.0 lineGap) * fontSize / em
+                  UnitsPerEm = em }
+            Some { Face = Text.ScalableFace sf; Id = f.RasterId - 200000 }
+
+/// TrueType 4x-AA strike with BMP cmap format 4 lookup + scaled metrics for
+/// direct host UI rendering (e.g. BrowserChrome) without a separate shaper.
+let faceWithLookup (registry: Registry) handle ppem : Text.FontData option =
+    if ppem < 1 || ppem > 512 then None
+    else scalableFace registry handle

@@ -659,8 +659,59 @@ type GpuPresentation =
     | GpuSurfaceProof
     | GpuApplicationDesktop
 
-let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render, proof, renderEnv) =
+let private readFrozenBytes (buf: FrozenBuf) : byte[] option =
+    if buf = noFrozenBuf then None
+    else
+        let len = bufFrozenLength buf
+        let scratch = pageAllocK ()
+        if len <= 0 || kIsNull scratch then
+            if not (kIsNull scratch) then pageFreeK scratch
+            None
+        else
+            let out = Array.zeroCreate<byte> len
+            let mutable off = 0
+            let mutable ok = true
+            while ok && off < len do
+                let chunk = min (int pageBytes) (len - off)
+                if not (bufFrozenCopyOut buf (off * 1<bytes>) scratch (chunk * 1<bytes>)) then
+                    ok <- false
+                else
+                    for i = 0 to chunk - 1 do
+                        out.[off + i] <- byte (kRd8 scratch (i * 1<bytes>))
+                    off <- off + chunk
+            pageFreeK scratch
+            if ok then Some out else None
+
+let private loadUiFonts (regBuf: FrozenBuf) (boldBuf: FrozenBuf) : (Rbt.Renderer.Text.FontData * Rbt.Renderer.Text.FontData) option =
+    if regBuf <> noFrozenBuf && not (bufFrozenTake regBuf) then failwith "gpu ui reg font grant"
+    if boldBuf <> noFrozenBuf && not (bufFrozenTake boldBuf) then failwith "gpu ui bold font grant"
+    let result =
+        match readFrozenBytes regBuf with
+        | None -> None
+        | Some regBytes ->
+            let registry = WebFont.create ()
+            let rh = WebFont.register registry regBytes
+            if rh < 3 then None
+            else
+                match WebFont.scalableFace registry rh with
+                | None -> None
+                | Some regFace ->
+                    let boldFace =
+                        match readFrozenBytes boldBuf with
+                        | Some boldBytes ->
+                            let bh = WebFont.register registry boldBytes
+                            if bh >= 3 then WebFont.scalableFace registry bh |> Option.defaultValue regFace
+                            else regFace
+                        | None -> regFace
+                    putS "[GPU-P] UI fonts loaded (Fonts/1)\n"
+                    Some (regFace, boldFace)
+    if boldBuf <> noFrozenBuf then bufFrozenRelease boldBuf
+    if regBuf <> noFrozenBuf then bufFrozenRelease regBuf
+    result
+
+let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, firmware, demoA, demoB, presentation, outer, render, proof, renderEnv, uiRegFont, uiBoldFont, themeName) =
     let audio = displayAudioState audioPort
+    let uiFonts = loadUiFonts uiRegFont uiBoldFont
     putS "[GPU-P] detect + bind in the GPU proc\n"
     gpuYieldOff <- 1
     gpuDetectAndBind root audio
@@ -683,7 +734,7 @@ let private gpuMain (root, capture, ports, inputs, consoleOutput, audioPort, fir
             gpuYieldOff <- 0
             gpuSliceT0 <- int64 (cycles ())
             if proof <> RenderProbeOff then gfxRenderProofStart outer render proof renderEnv
-            gpuProc capture ports inputs consoleOutput renderer audio applications
+            gpuProc capture ports inputs consoleOutput renderer audio applications uiFonts themeName
     else
         gpuYieldOff <- 0
         putS "[GPU-P] no display\n"
@@ -721,7 +772,7 @@ let private gpuDisplayRoot () =
 
 type GpuBootPorts = { Guest0: GpuPort; Guest1: GpuPort; Linux: GpuPort; Console: GpuPort }
 
-let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile (extra: GpuServerPort[]) =
+let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (audioPort: DisplayAudioPort) firmware guest0 guest1 mixed presentation renderEnv appFile (extra: GpuServerPort[]) (uiRegFont: FrozenBuf) (uiBoldFont: FrozenBuf) (themeName: string) =
     let root = gpuDisplayRoot ()
     let proof = gfxRenderProbeMode ()
     let presentation = if proof = RenderProbeOff then presentation else GpuApplicationDesktop
@@ -767,8 +818,17 @@ let gpuStart (inputs: RecvEndpoint list) (consoleOutput: SendEndpoint) capture (
         match fwMovePort firmware owner true with
         | Some fw when wired &&
                        (not demo || (gpuPortAvailable a && gpuPortAvailable b)) ->
-            let env = Option.map (fun worker -> CapRpc.wireClient worker owner true) renderEnv
-            Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, render, proof, env)
+            let regOk = uiRegFont = noFrozenBuf || bufFrozenShare uiRegFont owner
+            let boldOk =
+                if not regOk then false
+                elif uiBoldFont = noFrozenBuf || bufFrozenShare uiBoldFont owner then true
+                else
+                    if uiRegFont <> noFrozenBuf then bufFrozenReclaim uiRegFont owner
+                    false
+            if not boldOk then None
+            else
+                let env = Option.map (fun worker -> CapRpc.wireClient worker owner true) renderEnv
+                Some (root, captured, moved, keys, keyOut, audio, fw, a, b, presentation, outer, render, proof, env, uiRegFont, uiBoldFont, themeName)
         | _ -> None
     let pid = spawnWithEndpointWiring "gpu" 0 (heapSize 33554432L<bytes>) 524288L<bytes> wire gpuMain
     putS "[GPU] pid="

@@ -441,18 +441,19 @@ let formatMatch (view: View) (spec: string) : string =
 let formatMatchBytes (view: View) (specBytes: byte[]) : string =
     formatMatch view (bytesToStr specBytes specBytes.Length)
 
-let private freezeBytes (data: byte[]) : FrozenBuf =
-    let h = bufAllocPrivate (max 1 data.Length * 1<bytes>)
+let freezeBytes (data: byte[]) : FrozenBuf =
+    let len = data.Length
+    let h = bufAllocPrivate (max 1 len * 1<bytes>)
     if h = 0 then noFrozenBuf
     else
-        if bufIsContig h = 1 then
-            let p = bufAddrPtr h
-            for i = 0 to data.Length - 1 do kWr8 p (i * 1<bytes>) (int data.[i])
-            bufSetLen h data.Length
-            bufFreeze h
-        else
-            bufRelease h
-            noFrozenBuf
+        let mutable off = 0
+        while off < len do
+            let n = min (len - off) (bufSpan h off)
+            let p = bufAtPtr h off n
+            for i = 0 to n - 1 do kWr8 p (i * 1<bytes>) (int data.[off + i])
+            off <- off + n
+        bufSetLen h len
+        bufFreeze h
 
 let capRpcService (view: View) : CapRpc.Value =
     CapRpc.service "Fonts/1" [|
