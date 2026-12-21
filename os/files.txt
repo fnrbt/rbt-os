@@ -207,6 +207,7 @@ os/storage.fs
 os/root_volume.fs
 os/vfs_scope.fs
 os/block_lease.fs
+os/block_pool.fs
 # screen recording (track E): encoder protocol, H.264 backends, capture stub, encoder service, MP4, recorder
 os/enc_proto.fs
 os/h264enc.fs
