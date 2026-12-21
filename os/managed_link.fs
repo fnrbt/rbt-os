@@ -11,7 +11,23 @@ let functions = 32
 let singleFunctions = 4096
 let singleBytes = 8 * 1024 * 1024
 let literalBytes = 4096
+let maxBundleGuests = 32
 let stdlibRoot = 5
+// Maximum safe aligned image size (fits signed 32-bit int with 4 KiB headroom).
+let private maxImageOffset = 0x7FFFF000L
+
+type BundleSpec =
+    { ObjectLimit: int
+      SlotLimit: int
+      LiteralLimit: int
+      AllowCrossGuestCalls: bool }
+
+let defaultBundleSpec =
+    { ObjectLimit = 16 * 1024 * 1024
+      SlotLimit = 16384
+      LiteralLimit = 4 * 1024 * 1024
+      AllowCrossGuestCalls = true }
+
 // Publication slots are compiled into the initializer. A library that
 // publishes directly into slot 1 cannot satisfy the separate export ABI.
 let identity id =
@@ -25,8 +41,17 @@ let files () = [| "App.rbo"; "Stdlib.rbo"; "First.rbo"; "Second.rbo"; "Stubs.rbo
 // both code and metadata when the last executing heap releases its grant.
 type Range = { Text: int; Length: int; Rodata: int; Map: int }
 type Layout =
-    { Ranges: Range[]; Table: int; Literals: int; LiteralSize: int; Size: int; Entry: int; Initializers: int[] }
-type Plan = { Objects: Rbo.Object[]; Maps: int[]; Layout: Layout }
+    { Ranges: Range[]
+      Table: int
+      TableOffsets: int[]
+      Literals: int
+      LiteralOffsets: int[]
+      LiteralSize: int
+      SlotCounts: int[]
+      Size: int
+      Entry: int
+      Initializers: int[] }
+type Plan = { Objects: Rbo.Object[]; Maps: int[]; Layout: Layout; AllowCrossGuestCalls: bool }
 
 // Parse RBTGCTB1 once, including the bounds of the indirect slices. Offsets
 // in this format are relative to the beginning of the whole object's text.
@@ -86,6 +111,9 @@ let private gcStart m required =
                     j <- j + 1
             if r.Pos < 0 || next <> points then -1 else start
 
+let private align64 (n: int64) (a: int64) =
+    if a < 2L then n else (n + a - 1L) &&& -a
+
 let private guestAbi alias literalLimit m =
     let tag = find m alias
     let blob = find m "__rbt_heap_literals"
@@ -96,74 +124,161 @@ let private guestAbi alias literalLimit m =
         let struct (section, offset, size, _) = symbol m blob
         let struct (data, first, bytes, _) = symbol m table
         k = 0 && exported && length > 0 && entry = m.Entry &&
-        section = 1 && offset = 8 && size + offset = m.Parts.[1].Length && size + offset <= literalLimit && size % 8 = 0 &&
-        data = 2 && first = 0 && bytes > 0 && bytes % 8 = 0 && bytes + 8 = m.Parts.[2].Length
+        section = 1 && offset = 8 && size >= 0 &&
+        int64 size + int64 offset = int64 m.Parts.[1].Length &&
+        int64 size + int64 offset <= int64 literalLimit && size % 8 = 0 &&
+        data = 2 && first = 0 && bytes > 0 && bytes % 8 = 0 &&
+        int64 bytes + 8L = int64 m.Parts.[2].Length
+
+let private validAliases (aliases: string[]) guests =
+    if aliases.Length <> guests then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < guests do
+            let a = aliases.[i]
+            if a.Length = 0 then ok <- false
+            else
+                let mutable j = 0
+                while ok && j < i do
+                    if aliases.[j] = a then ok <- false
+                    j <- j + 1
+            i <- i + 1
+        ok
 
 // Keep each text section intact (local branches may already be resolved).
-// The last two objects are the only providers of external native symbols.
-let private prepareObjects single count input =
+// The last two objects are stubs and runtime. When allowCrossGuestCalls is
+// true, guest i may also resolve exported .text/.rodata symbols from earlier
+// dependency guests (0 .. i - 1).
+let private prepareCore maxGuests (aliasOf: int -> string) exactSlices slotLimit objectLimit literalLimit allowCrossGuestCalls count input =
     let guests = count - 2
-    let slotLimit, objectLimit, literalLimit =
-        match single with
-        | Some _ -> singleFunctions, singleBytes, singleBytes
-        | None -> functions, 65536, literalBytes
-    if guests < 1 || guests > 16 || (single.IsSome && guests <> 1) then None
+    if guests < 1 || guests > maxGuests ||
+       slotLimit <= 0 || objectLimit <= 0 || literalLimit <= 0 ||
+       int64 slotLimit * 8L + 8L > maxImageOffset then None
     else
         let objects = Array.zeroCreate<Rbo.Object> count
         let text = Array.zeroCreate<int> count
         let gc = Array.zeroCreate<int> count
-        let mutable size = 0
-        let reserve a n =
-            let start = align size a
-            size <- start + n
-            start
+        let mutable size = 0L
         let mutable valid = true
-        for i = 0 to count - 1 do
-            let guest = i < guests
-            let struct (bytes, first, length) = input i
-            if length > objectLimit then valid <- false
+        let reserve a n =
+            if not valid || a < 0 || n < 0 then
+                valid <- false
+                0
             else
-                match parseRange bytes first length true (if guest then slotLimit * 8 + 8 else 0) with
-                | None -> valid <- false
-                | Some m ->
-                    objects.[i] <- m
-                    let code = m.Parts.[0]
-                    if code.Length = 0 then valid <- false
-                    elif guest then
-                        let alias = match single with Some tag -> tag | None -> identity i
-                        if not (guestAbi alias literalLimit m) then valid <- false
-                    text.[i] <- reserve (max 16 code.Align) code.Length
-                    gc.[i] <- gcStart m guest
-                    if gc.[i] < 0 then valid <- false
+                let start = align64 size (int64 a)
+                let next = start + int64 n
+                if next < start || next > maxImageOffset then
+                    valid <- false
+                    0
+                else
+                    size <- next
+                    int start
+        let maxData = slotLimit * 8 + 8
+        for i = 0 to count - 1 do
+            if valid then
+                let guest = i < guests
+                let struct (bytes, first, length) = input i
+                if length <= 0 || length > objectLimit then valid <- false
+                else
+                    match parseRange bytes first length true (if guest then maxData else 0) with
+                    | None -> valid <- false
+                    | Some m ->
+                        objects.[i] <- m
+                        let code = m.Parts.[0]
+                        if code.Length = 0 then valid <- false
+                        elif guest then
+                            if not (guestAbi (aliasOf i) literalLimit m) then valid <- false
+                        text.[i] <- reserve (max 16 code.Align) code.Length
+                        gc.[i] <- gcStart m guest
+                        if gc.[i] < 0 then valid <- false
         if not valid then None
         else
-            let tableBytes = if single.IsSome then objects.[0].Parts.[2].Length - 8 else guests * functions * 8
-            let table = reserve 4096 tableBytes
-            // The size word immediately before each blob fits the preceding
-            // slot's padding. Thus the heap template is the guests' rodata,
-            // not a second copy of the permanent strings.
-            let literalSize = if single.IsSome then objects.[0].Parts.[1].Length - 8 else guests * literalBytes
-            let literals = reserve 16 (8 + literalSize) + 8
-            let ranges = Array.init objects.Length (fun i ->
-                let m = objects.[i]
-                let data = m.Parts.[1]
-                let ro = if i < guests then literals - 8 + i * literalBytes else reserve data.Align data.Length
-                if align ro data.Align <> ro then valid <- false
-                let bytes = m.Limit - gc.[i]
-                let map = if bytes = 0 then 0 else reserve 8 bytes
-                { Text = text.[i]; Length = m.Parts.[0].Length; Rodata = ro; Map = map })
-            let stubs = objects.[guests]
-            let entry = find stubs "rt_closure_entry"
-            if not valid || entry = 0 then None
+            let slotCounts = Array.init guests (fun i -> objects.[i].Parts.[2].Length / 8 - 1)
+            let tableOffsets = Array.zeroCreate<int> guests
+            let mutable tableBytes64 = 0L
+            if exactSlices then
+                for i = 0 to guests - 1 do
+                    let slice = int64 objects.[i].Parts.[2].Length - 8L
+                    if slice <= 0L || slice % 8L <> 0L || tableBytes64 + slice > maxImageOffset then valid <- false
+                    else
+                        tableOffsets.[i] <- int tableBytes64
+                        tableBytes64 <- tableBytes64 + slice
             else
-                let struct (k, off, n, exported) = symbol stubs entry
-                if k <> 0 || n = 0 || not exported then None
+                for i = 0 to guests - 1 do
+                    let off = int64 i * int64 functions * 8L
+                    if off > maxImageOffset then valid <- false
+                    else tableOffsets.[i] <- int off
+                tableBytes64 <- int64 guests * int64 functions * 8L
+                if tableBytes64 > maxImageOffset then valid <- false
+            let literalOffsets = Array.zeroCreate<int> guests
+            let mutable litBaseAlign = 16
+            let mutable literalSize64 = 0L
+            if exactSlices then
+                let mutable cursor = 0L
+                for i = 0 to guests - 1 do
+                    let data = objects.[i].Parts.[1]
+                    if data.Align > litBaseAlign then litBaseAlign <- data.Align
+                    let rel = if i = 0 then 0L else align64 cursor (int64 data.Align)
+                    let next = rel + int64 data.Length
+                    if data.Length < 8 || rel < cursor || next < rel || next > maxImageOffset then valid <- false
+                    else
+                        literalOffsets.[i] <- int rel
+                        cursor <- next
+                literalSize64 <- cursor - 8L
+                if literalSize64 < 0L || literalSize64 > maxImageOffset then valid <- false
+            else
+                for i = 0 to guests - 1 do
+                    let off = int64 i * int64 literalBytes
+                    if off > maxImageOffset then valid <- false
+                    else literalOffsets.[i] <- int off
+                literalSize64 <- int64 guests * int64 literalBytes
+                if literalSize64 + 8L > maxImageOffset then valid <- false
+            if not valid then None
+            else
+                let table = reserve 4096 (int tableBytes64)
+                // The size word immediately before each blob fits the preceding
+                // slot's padding (legacy) or its own reserved 8-byte header
+                // (exact slices). Thus the heap template is the guests' rodata,
+                // not a second copy of the permanent strings.
+                let literalSize = int literalSize64
+                let literals = reserve litBaseAlign (8 + literalSize) + 8
+                let ranges = Array.init objects.Length (fun i ->
+                    let m = objects.[i]
+                    let data = m.Parts.[1]
+                    let ro = if i < guests then literals - 8 + literalOffsets.[i] else reserve data.Align data.Length
+                    if ro < 0 || align ro data.Align <> ro then valid <- false
+                    let bytes = m.Limit - gc.[i]
+                    let map = if bytes = 0 then 0 else reserve 8 bytes
+                    { Text = text.[i]; Length = m.Parts.[0].Length; Rodata = ro; Map = map })
+                let stubs = objects.[guests]
+                let entry = find stubs "rt_closure_entry"
+                if not valid || entry = 0 then None
                 else
-                    let layout =
-                        { Ranges = ranges; Table = table; Literals = literals; LiteralSize = literalSize; Size = align size 4096
-                          Entry = text.[guests] + off
-                          Initializers = Array.init guests (fun i -> text.[i] + objects.[i].Entry) }
-                    Some { Objects = objects; Maps = gc; Layout = layout }
+                    let struct (k, off, n, exported) = symbol stubs entry
+                    let alignedSize = align64 size 4096L
+                    if k <> 0 || n = 0 || not exported || alignedSize > maxImageOffset then None
+                    else
+                        let layout =
+                            { Ranges = ranges
+                              Table = table
+                              TableOffsets = tableOffsets
+                              Literals = literals
+                              LiteralOffsets = literalOffsets
+                              LiteralSize = literalSize
+                              SlotCounts = slotCounts
+                              Size = int alignedSize
+                              Entry = text.[guests] + off
+                              Initializers = Array.init guests (fun i -> text.[i] + objects.[i].Entry) }
+                        Some { Objects = objects; Maps = gc; Layout = layout; AllowCrossGuestCalls = allowCrossGuestCalls }
+
+let private prepareObjects single count input =
+    match single with
+    | Some tag ->
+        if count <> 3 then None
+        else prepareCore 1 (fun _ -> tag) true singleFunctions singleBytes singleBytes false count input
+    | None ->
+        prepareCore 16 identity false functions 65536 literalBytes false count input
 
 let prepare (inputs: byte[][]) =
     prepareObjects None inputs.Length (fun i -> struct (inputs.[i], 0, inputs.[i].Length))
@@ -174,6 +289,13 @@ let prepareSingle alias bytes start (lengths: int[]) =
         let first = offset
         offset <- offset + lengths.[i]
         struct (bytes, first, lengths.[i]))
+
+let prepareBundle (spec: BundleSpec) (aliases: string[]) (inputs: byte[][]) : Plan option =
+    let guests = inputs.Length - 2
+    if guests < 1 || guests > maxBundleGuests || not (validAliases aliases guests) then None
+    else
+        prepareCore maxBundleGuests (fun i -> aliases.[i]) true spec.SlotLimit spec.ObjectLimit spec.LiteralLimit spec.AllowCrossGuestCalls
+            inputs.Length (fun i -> struct (inputs.[i], 0, inputs.[i].Length))
 
 let private safepoint baseAddr range pc =
     let map = baseAddr + int64 range.Map
@@ -197,14 +319,20 @@ let private target plan i source p kind delta =
     let mutable owner = i
     let mutable sym = local
     if local = 0 then
-        for j = plan.Layout.Initializers.Length to plan.Objects.Length - 1 do
-            let runtime = plan.Objects.[j]
-            let q = lookup runtime source p
+        let guests = plan.Layout.Initializers.Length
+        let checkProvider j =
+            let provider = plan.Objects.[j]
+            let q = lookup provider source p
             if q <> 0 then
-                let struct (_, _, _, exported) = symbol runtime q
-                if exported then
+                let struct (k, _, _, exported) = symbol provider q
+                if exported && (j >= guests || k = 0 || k = 1) then
                     owner <- j
                     sym <- if sym = 0 then q else -1
+        if plan.AllowCrossGuestCalls && i < guests then
+            for j = 0 to i - 1 do
+                checkProvider j
+        for j = guests to plan.Objects.Length - 1 do
+            checkProvider j
     if sym <= 0 then -1
     else
         let obj = plan.Objects.[owner]
@@ -264,7 +392,7 @@ let private relocate plan i origin dst =
                 if k <> 0 || n = 0 then r.Pos <- -1
                 else
                     seen.[off / 8] <- true
-                    wr64 (dst + int64 (layout.Table + i * functions * 8 + off)) (origin + int64 (range.Text + offset))
+                    wr64 (dst + int64 (layout.Table + layout.TableOffsets.[i] + off)) (origin + int64 (range.Text + offset))
     r.Pos >= 0
 
 // Both in-place guest loading and the Dinah ELF staging path provide zeroed
