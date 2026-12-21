@@ -135,23 +135,25 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         q.Wptr <- value
 
     let mapQueue (view: VmView) (me: int) (pipe: int) (queue: int) (doorbell: int) (mqd: uint64) (wptrAddr: uint64) =
-        let b = bank me pipe queue
         let raw = Array.zeroCreate<byte> (Hqd.count * 4)
-        view.ReadBytes(mqd + 128UL * 4UL, raw, 0, raw.Length) |> ignore
-        Buffer.BlockCopy(raw, 0, b, 0, raw.Length)
-        b.[Hqd.idx Gc.CP_HQD_PQ_DOORBELL_CONTROL] <- (b.[Hqd.idx Gc.CP_HQD_PQ_DOORBELL_CONTROL] &&& ~~~0x0FFFFFFCu) ||| (uint32 doorbell <<< 2) ||| (1u <<< 30)
-        b.[Hqd.idx Gc.CP_HQD_ACTIVE] <- 1u
-        let q = queueOf me pipe queue
-        q.Rptr <- uint64 b.[Hqd.idx Gc.CP_HQD_PQ_RPTR]
-        q.AtomicReturn <- 0UL
-        q.WptrPollAddr <- wptrAddr
-        let mutable posted = 0UL
-        if postedDoorbells.Remove(doorbell, &posted) then setQueueWptr q posted
-        elif wptrAddr <> 0UL then q.Wptr <- view.Read64 wptrAddr
-        else q.Wptr <- mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI]
-        q.Ibs <- []
-        ctx.Log($"""CP: MAP_QUEUES {q.Name} doorbell 0x{doorbell:x} ring 0x{baseOf q:x} ({sizeDwOf q} dw)""")
-        runner.Kick()
+        if not (view.ReadBytes(mqd + 128UL * 4UL, raw, 0, raw.Length)) then
+            ctx.Lint("kiq_mqd_fault", $"{me}.{pipe}.{queue}", $"KIQ: MQD read fault at 0x{mqd:x}")
+        else
+            let b = bank me pipe queue
+            Buffer.BlockCopy(raw, 0, b, 0, raw.Length)
+            b.[Hqd.idx Gc.CP_HQD_PQ_DOORBELL_CONTROL] <- (b.[Hqd.idx Gc.CP_HQD_PQ_DOORBELL_CONTROL] &&& ~~~0x0FFFFFFCu) ||| (uint32 doorbell <<< 2) ||| (1u <<< 30)
+            b.[Hqd.idx Gc.CP_HQD_ACTIVE] <- 1u
+            let q = queueOf me pipe queue
+            q.Rptr <- uint64 b.[Hqd.idx Gc.CP_HQD_PQ_RPTR]
+            q.AtomicReturn <- 0UL
+            q.WptrPollAddr <- wptrAddr
+            let mutable posted = 0UL
+            if postedDoorbells.Remove(doorbell, &posted) then setQueueWptr q posted
+            elif wptrAddr <> 0UL then q.Wptr <- view.Read64 wptrAddr
+            else q.Wptr <- mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI]
+            q.Ibs <- []
+            ctx.Log($"""CP: MAP_QUEUES {q.Name} doorbell 0x{doorbell:x} ring 0x{baseOf q:x} ({sizeDwOf q} dw)""")
+            runner.Kick()
     let unmapQueue (q: CpQueue) =
         setHqd q Gc.CP_HQD_ACTIVE 0u
         setHqd q Gc.CP_HQD_PQ_RPTR (uint32 q.Rptr)

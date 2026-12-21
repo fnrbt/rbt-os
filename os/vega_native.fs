@@ -647,8 +647,8 @@ let private prepareDisplay regs vram visible first =
     | Some (struct (off, width, height, pitch)) when width >= 13 && height >= 11 &&
         dcnFirst = first && dcnLimit - first >= int64 queueOffset &&
         visible >= queueOffset + int64 scratchBytes * 1L<bytes> &&
-        int64 (height * pitch) <= int64 (queueOffset - frameOffset) &&
-        int64 off + int64 (height * pitch) <= int64 frameOffset ->
+        int64 height * int64 pitch <= int64 (queueOffset - frameOffset) &&
+        int64 off + int64 height * int64 pitch <= int64 frameOffset ->
         let pixels = mapWindow vram frameOffset (height * pitch * 1<bytes>)
         if kIsNull pixels then None
         else

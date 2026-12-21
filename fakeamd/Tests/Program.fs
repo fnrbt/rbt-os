@@ -334,6 +334,8 @@ let run (chipName: string) =
     // MAP_QUEUES to the KIQ. No clock advance between the two doorbells.
     let kiq, hiq, mqd = 0x810000UL, 0x820000UL, 0x830000UL
     let mqdReg reg d = host.W32(phys mqd + uint64 (4 * (128 + reg - Gc.CP_MQD_BASE_ADDR)), d)
+    mqdReg Gc.CP_MQD_BASE_ADDR (uint32 (mcOf mqd))
+    mqdReg Gc.CP_MQD_BASE_ADDR_HI (uint32 (mcOf mqd >>> 32))
     mqdReg Gc.CP_HQD_PQ_BASE (uint32 (mcOf hiq >>> 8))
     mqdReg Gc.CP_HQD_PQ_BASE_HI (uint32 (mcOf hiq >>> 40))
     mqdReg Gc.CP_HQD_PQ_CONTROL 4u
@@ -360,6 +362,199 @@ let run (chipName: string) =
     // ---- GMC invalidation: write-then-wait handshake used by the KIQ VM flush
     wreg (Gc.VM_INVALIDATE_ENG0_REQ + 17) 0x00F80001u
     check "GFXHUB invalidate ACK" (rreg (Gc.VM_INVALIDATE_ENG0_ACK + 17) &&& 1u = 1u) "ACK bit for VMID 0"
+
+    // ---- DCN1 flip/vblank/pitch edge cases (on an isolated scanout instance)
+    let dcnOpts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64"; "--scanout" |]
+    let dcnHost = TestHost(64 * 1048576)
+    let dcnClock = ManualClock()
+    let dcnDev = AmdApu(dcnOpts, dcnHost, dcnClock)
+    dcnDev.Reset()
+    let dcnWreg dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dcnDev.BarWrite(5, uint64 dw * 4UL, buf, 4)
+    let dcnRreg dw =
+        dcnDev.BarRead(5, uint64 dw * 4UL, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let dcnFront () = (uint64 (dcnRreg (active + 1)) <<< 32) ||| uint64 (dcnRreg active)
+    let dcnBase = dcnFront ()
+    let otgFrame = 0x34C0 + 0x1B4C
+    let pitchReg = 0x34C0 + 0x57B
+    let f0 = dcnRreg otgFrame
+    dcnClock.Advance 34_000_000L
+    let f1 = dcnRreg otgFrame
+    check "DCN1 OTG frame counter advances at 60 Hz" (f1 = f0 + 2u) $"f0={f0} f1={f1}"
+    // Immediate flip cancels a pending synchronous flip.
+    let syncAddr, immAddr = mcOf 0x400000UL, mcOf 0x500000UL
+    dcnWreg high (uint32 (syncAddr >>> 32))
+    dcnWreg low (uint32 syncAddr)
+    let syncPending = dcnRreg flip >>> 31 = 1u && dcnFront () = dcnBase
+    dcnWreg flip 2u
+    dcnWreg high (uint32 (immAddr >>> 32))
+    dcnWreg low (uint32 immAddr)
+    dcnClock.Advance 17_000_000L
+    check "DCN1 immediate flip cancels pending sync flip"
+        (syncPending && dcnFront () = immAddr && dcnRreg flip >>> 31 = 0u) "immediate flip did not preempt pending sync"
+    // Locked write unlocked with immediate flip latches immediately without waiting for vupdate.
+    let lockImmAddr = mcOf 0x600000UL
+    dcnWreg flip 1u
+    dcnWreg high (uint32 (lockImmAddr >>> 32))
+    dcnWreg low (uint32 lockImmAddr)
+    let heldLocked = dcnFront () = immAddr
+    dcnWreg flip 2u
+    check "DCN1 unlock with immediate flip latches immediately"
+        (heldLocked && dcnFront () = lockImmAddr && dcnRreg flip >>> 31 = 0u) "unlock immediate flip did not latch"
+    // Invalid flips (misaligned, narrow pitch, out-of-VRAM) report dcn_surface, keep front buffer, clear pending.
+    dcnWreg flip 0u
+    let badAlign = immAddr + 0x80UL
+    let lint0 = dcnDev.Lint.Count
+    dcnWreg high (uint32 (badAlign >>> 32))
+    dcnWreg low (uint32 badAlign)
+    dcnClock.Advance 17_000_000L
+    check "DCN1 rejects misaligned surface and clears pending"
+        (dcnDev.Lint.Count = lint0 + 1 && dcnFront () = lockImmAddr && dcnRreg flip >>> 31 = 0u) "misaligned flip accepted or hung"
+    dcnWreg pitchReg 1022u // 1023 px < 1024 px minimum
+    dcnWreg high (uint32 (immAddr >>> 32))
+    dcnWreg low (uint32 immAddr)
+    dcnClock.Advance 17_000_000L
+    check "DCN1 rejects narrow pitch and keeps prior front buffer"
+        (dcnFront () = lockImmAddr && dcnRreg flip >>> 31 = 0u) "narrow pitch accepted"
+    dcnWreg pitchReg 1087u
+    let oobAddr = mcOf (16UL * 1048576UL - 4096UL)
+    dcnWreg high (uint32 (oobAddr >>> 32))
+    dcnWreg low (uint32 oobAddr)
+    dcnClock.Advance 17_000_000L
+    check "DCN1 rejects out-of-VRAM surface and keeps prior front buffer"
+        (dcnFront () = lockImmAddr && dcnRreg flip >>> 31 = 0u) "out-of-VRAM flip accepted"
+
+    // ---- SDMA4 POLL_REGMEM MEM_POLL + bit 26 must not clobber MMIO register
+    let pollTarget = wbOff + 0x400UL
+    let pollLo, pollHi = uint32 (mcOf pollTarget), uint32 (mcOf pollTarget >>> 32)
+    host.W32(phys pollTarget, 0x7777u)
+    host.W32(phys pollTarget + 4UL, 0u)
+    let pollLintBefore = dev.Lint.Count
+    let pollAndFence =
+        [| 0xB4000008u; pollLo; pollHi; 0x7777u; 0xFFFFFFFFu; 0x10u // MEM_POLL=1, HDP_FLUSH=1 (bit 26), FUNC=EQ
+           5u; pollLo + 4u; pollHi; 0xABCD1234u |]
+    putIb (sdmaRing + copyEnd) pollAndFence
+    let pollEnd = copyEnd + uint64 (pollAndFence.Length * 4)
+    doorbell64 0x1E0 pollEnd
+    settle ()
+    check "SDMA POLL_REGMEM with MEM_POLL ignores HDP_FLUSH bit"
+        (host.R32(phys pollTarget + 4UL) = 0xABCD1234u && dev.Lint.Count = pollLintBefore)
+        "memory poll clobbered MMIO register"
+
+    // ---- GFX9 ATOMIC_MEM + COPY_DATA(SRC_SEL=6) + COND_EXEC on HIQ + UNMAP_QUEUES
+    let atomDst = wbOff + 0x500UL
+    let adLo, adHi = uint32 (mcOf atomDst), uint32 (mcOf atomDst >>> 32)
+    host.W32(phys atomDst, 0x20u)
+    host.W32(phys atomDst + 4UL, 0u)
+    host.W32(phys atomDst + 8UL, 0x11u)
+    host.W32(phys atomDst + 12UL, 0x22u)
+    host.W32(phys atomDst + 16UL, 0u) // COND_EXEC false flag
+    let gfxAtomStart = start + uint64 gated.Length
+    let gfxAtom =
+        [| 0xC0071E00u; 0x0Fu; adLo; adHi; 5u; 0u; 0u; 0u; 0u // ATOMIC_MEM ADD +5
+           0xC0044000u; (5u <<< 8) ||| 6u; 0u; 0u; adLo + 4u; adHi |] // COPY_DATA atomic return -> mem
+    putIb (gfxRing + gfxAtomStart * 4UL) gfxAtom
+    doorbell64 0x116 (gfxAtomStart + uint64 gfxAtom.Length)
+    settle ()
+    check "GFX9 ATOMIC_MEM returns old value via COPY_DATA SRC_SEL=6"
+        (host.R32(phys atomDst) = 0x25u && host.R32(phys atomDst + 4UL) = 0x20u) "wrong atomic result or return copy"
+
+    // COND_EXEC on HIQ: skip first write (flag=0), execute second write (flag=1).
+    let hiqCond =
+        [| 0xC0032200u; adLo + 16u; adHi; 0u; 5u
+           0xC0033700u; 5u <<< 8; adLo + 8u; adHi; 0xBADu
+           0xC0032200u; adLo; adHi; 0u; 5u
+           0xC0033700u; 5u <<< 8; adLo + 12u; adHi; 0x600Du |]
+    let hiqCondOff = uint64 hiqPacket.Length
+    hiqCond |> Array.iteri (fun i d -> host.W32(phys hiq + (hiqCondOff + uint64 i) * 4UL, d))
+    // Wait on partial skip block first (only header + 2 dwords of the 5-dword body).
+    doorbell64 0x330 (hiqCondOff + 8UL)
+    settle ()
+    let partialStalled = host.R32(phys atomDst + 8UL) = 0x11u && host.R32(phys atomDst + 12UL) = 0x22u
+    doorbell64 0x330 (hiqCondOff + uint64 hiqCond.Length)
+    settle ()
+    check "KIQ/HIQ COND_EXEC waits for full skip block then skips and executes"
+        (partialStalled && host.R32(phys atomDst + 8UL) = 0x11u && host.R32(phys atomDst + 12UL) = 0x600Du)
+        "COND_EXEC did not stall, skip or execute properly"
+
+    // UNMAP_QUEUES clears ACTIVE and writes back rptr/wptr into MQD.
+    let unmap = [| 0xC004A300u; 0u; 0x330u <<< 2; 0u; 0u; 0u |]
+    let kiqUnmapOff = uint64 map.Length
+    unmap |> Array.iteri (fun i d -> host.W32(phys kiq + (kiqUnmapOff + uint64 i) * 4UL, d))
+    doorbell64 0x40 (kiqUnmapOff + uint64 unmap.Length)
+    settle ()
+    let mqdRptr = host.R32(phys mqd + 138UL * 4UL)
+    let mqdWptr = host.R32(phys mqd + 182UL * 4UL)
+    check "KIQ UNMAP_QUEUES writes back HIQ rptr and wptr"
+        (mqdRptr = uint32 (hiqCondOff + uint64 hiqCond.Length) && mqdWptr = mqdRptr)
+        $"mqd rptr={mqdRptr} wptr={mqdWptr}"
+
+    // ---- Error handling & fault isolation (on a dedicated errDev instance)
+    let errHost = TestHost(64 * 1048576)
+    let errClock = ManualClock()
+    let errDev = AmdApu(opts, errHost, errClock)
+    errDev.Reset()
+    let eBuf = Array.zeroCreate<byte> 8
+    let ewreg dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(eBuf, 0, 4), v) |> ignore
+        errDev.BarWrite(5, uint64 dw * 4UL, eBuf, 4)
+    let erreg dw =
+        errDev.BarRead(5, uint64 dw * 4UL, eBuf, 4)
+        BitConverter.ToUInt32(eBuf, 0)
+    let edoorbell64 dw (v: uint64) =
+        BitConverter.TryWriteBytes(Span(eBuf, 0, 8), v) |> ignore
+        errDev.BarWrite(2, uint64 dw * 4UL, eBuf, 8)
+    let eSettle () = errClock.Advance 1_000_000L
+    // Load firmware directly for SDMA + GFX9 ME/PFP/MEC.
+    ewreg Sdma0.SDMA0_UCODE_DATA 1u
+    ewreg Gc.CP_ME_RAM_DATA 1u
+    ewreg Gc.CP_PFP_UCODE_DATA 1u
+    ewreg Gc.CP_MEC_ME1_UCODE_DATA 1u
+    ewreg Nbio.RCC_DOORBELL_APER_EN 1u
+    ewreg Nbio.BIF_SDMA0_DOORBELL_RANGE ((0x1E0u <<< 2) ||| (4u <<< 16) ||| 0x10000000u)
+    // SDMA4: invalid subwindow element shift, unmapped VMID1 IB fault, unknown opcode skip.
+    let eRing, eWb = 0x600000UL, 0x700000UL
+    let eWbLo, eWbHi = uint32 (mcOf eWb), uint32 (mcOf eWb >>> 32)
+    ewreg Sdma0.SDMA0_GFX_RB_CNTL (11u <<< 1)
+    ewreg Sdma0.SDMA0_GFX_RB_BASE (uint32 (mcOf eRing >>> 8))
+    ewreg Sdma0.SDMA0_GFX_RB_BASE_HI (uint32 (mcOf eRing >>> 40))
+    ewreg Sdma0.SDMA0_GFX_DOORBELL (1u <<< 28)
+    ewreg Sdma0.SDMA0_GFX_DOORBELL_OFFSET (0x1E0u <<< 2)
+    ewreg Sdma0.SDMA0_F32_CNTL 0u
+    ewreg Sdma0.SDMA0_GFX_RB_CNTL ((11u <<< 1) ||| 1u)
+    ewreg Sdma0.SDMA0_GFX_IB_CNTL 1u
+    let badSdma =
+        [| (5u <<< 29) ||| 0x401u; 0u; 0u; 0u; 0u; 0u; 0u; 0u; 0u; 0u; 0u; 0u; 0u // invalid shift=5
+           (1u <<< 16) ||| 4u; 0x1000u; 0u; 4u; 0u; 0u // INDIRECT VMID1 unmapped fault
+           0xFFu // unknown opcode (skips 1 dword)
+           5u; eWbLo; eWbHi; 0xE220u |]
+    badSdma |> Array.iteri (fun i d -> errHost.W32(phys eRing + uint64 (4 * i), d))
+    edoorbell64 0x1E0 (uint64 (badSdma.Length * 4))
+    eSettle ()
+    check "SDMA4 rejects bad subwin shift, latches IB fault, skips unknown opcode"
+        (errHost.R32(phys eWb) = 0xE220u && (erreg Mmhub.VM_L2_PROTECTION_FAULT_STATUS &&& (1u <<< 8)) <> 0u)
+        $"wb=0x{errHost.R32(phys eWb):x} mmFault=0x{erreg Mmhub.VM_L2_PROTECTION_FAULT_STATUS:x}"
+    // GFX9: DISPATCH_DIRECT, invalid SET_PREDICATION, invalid WAIT_REG_MEM64, unmapped MQD.
+    let eGfxRing = 0x800000UL
+    ewreg Gc.CP_RB0_CNTL 10u
+    ewreg Gc.CP_RB0_BASE (uint32 (mcOf eGfxRing >>> 8))
+    ewreg Gc.CP_RB0_BASE_HI (uint32 (mcOf eGfxRing >>> 40))
+    ewreg Gc.CP_RB_DOORBELL_CONTROL ((0x116u <<< 2) ||| (1u <<< 30))
+    ewreg Gc.CP_ME_CNTL 0u
+    let eGfxBad =
+        [| 0xC0021500u; 1u; 1u; 1u // DISPATCH_DIRECT -> pm4_dispatch
+           0xC0022000u; (5u <<< 16); 0u; 0u // SET_PREDICATION invalid kind 5
+           0xC0079300u; 0x03u; 0u; 0u; 0u; 0u; 0u; 0u; 0u // WAIT_REG_MEM64 space=0 invalid
+           0xC005A200u; (1u <<< 29) ||| (1u <<< 18); 0x340u <<< 2; 0x1000u; 0x1000u; 0u; 0u |] // unmapped MQD
+    eGfxBad |> Array.iteri (fun i d -> errHost.W32(phys eGfxRing + uint64 (4 * i), d))
+    let lintBeforeGfx = errDev.Lint.Count
+    edoorbell64 0x116 (uint64 eGfxBad.Length)
+    eSettle ()
+    check "GFX9 reports dispatch, invalid predication, invalid wait64, and MQD fault"
+        (errDev.Lint.Count >= lintBeforeGfx + 4 && (erreg Gc.VM_L2_PROTECTION_FAULT_STATUS &&& (1u <<< 8)) <> 0u)
+        $"lint delta={errDev.Lint.Count - lintBeforeGfx} gfxFault=0x{erreg Gc.VM_L2_PROTECTION_FAULT_STATUS:x}"
 
     check "no HWLINT findings" (dev.Lint.Count = 0) $"""{dev.Lint.Count} finding(s)"""
     Console.WriteLine("  " + dev.Summary())
@@ -559,6 +754,130 @@ let testNavi22BiosScratchReset () =
         (independent && get a first = 0u && get a scratch7 = 0u && get a last = 0u && get b last = 0xBAD1DEAu)
         "scratch registers were lost on the wrong device or survived reset"
 
+let testNavi22GfxHubAndSdma52 () =
+    let dev = Navi22(TestHost(0), None, ReadOnlyMemory<byte>.Empty)
+    let buf = Array.zeroCreate<byte> 4
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let gc1Off off = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 off) * 4UL
+    let get off =
+        dev.BarRead(5, off, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    // GFXHUB v2.1 aperture defaults & invalidation ACK
+    let l2Status = get (gcOff Navi22Regs.GCVM_L2_STATUS)
+    let agpBot = get (gcOff Navi22Regs.GCMC_VM_AGP_BOT)
+    let agpTop = get (gcOff Navi22Regs.GCMC_VM_AGP_TOP)
+    let sysHi = get (gcOff Navi22Regs.GCMC_VM_SYSTEM_APERTURE_HIGH_ADDR)
+    set (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_REQ + 17)) 0x00F80005u
+    let invAck = get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 17))
+    check "Navi GFXHUB v2.1 defaults and invalidation ACK"
+        (l2Status = 0u && agpBot = 0xFFFFFFu && agpTop = 0u &&
+         sysHi = uint32 ((dev.VramSize - 1UL) >>> 18) && invAck = 5u)
+        $"l2={l2Status} agp=[{agpBot:x},{agpTop:x}] sysHi={sysHi:x} ack={invAck:x}"
+    // VMID0 translation: VRAM direct, AGP window, fault latch + MORE_FAULTS + clear
+    let vramOk = dev.TranslateVmid0 0x123456UL = Some 0x123456UL
+    let fault1 = dev.TranslateVmid0 (dev.VramSize + 0x2000UL)
+    let fs1 = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let fa1 = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32)
+    let fault2 = dev.TranslateVmid0 (dev.VramSize + 0x4000UL)
+    let fs2 = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    let fsCleared = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    set (gcOff Navi22Regs.GCMC_VM_AGP_BOT) 0x400u
+    set (gcOff Navi22Regs.GCMC_VM_AGP_TOP) 0x4FFu
+    set (gcOff Navi22Regs.GCMC_VM_AGP_BASE) 0x800u
+    let agpOk = dev.TranslateVmid0 ((0x400UL <<< 24) + 0x100UL) = Some ((0x800UL <<< 24) + 0x100UL)
+    // Enabling GART without attached lmem faults cleanly instead of reading garbage.
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32) 0x1000u
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32) 0x100Fu
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_CNTL) 1u
+    let gartFault = dev.TranslateVmid0 (0x1000UL <<< 12)
+    check "Navi GFXHUB v2.1 VMID0 aperture, AGP, GART fault and clear"
+        (vramOk && fault1.IsNone && fault2.IsNone &&
+         (fs1 &&& (1u <<< 8)) <> 0u && fa1 = uint32 ((dev.VramSize + 0x2000UL) >>> 12) &&
+         (fs2 &&& 1u) <> 0u && fsCleared = 0u && agpOk && gartFault.IsNone)
+        $"fs1={fs1:x} fs2={fs2:x} cleared={fsCleared:x} agpOk={agpOk}"
+    // SDMA v5.2 instances 0 & 1 halted/idle at reset, independent ucode tracking
+    let s0F32 = get (gcOff Navi22Regs.SDMA0_F32_CNTL)
+    let s0Stat = get (gcOff Navi22Regs.SDMA0_STATUS_REG)
+    let s1F32 = get (gcOff (Navi22Regs.SDMA0_F32_CNTL + Navi22Regs.SDMA_INSTANCE_STRIDE))
+    let s1Stat = get (gcOff (Navi22Regs.SDMA0_STATUS_REG + Navi22Regs.SDMA_INSTANCE_STRIDE))
+    set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 0x1111u
+    let onlySdma0 = dev.SdmaUcodeLoaded 0 && not (dev.SdmaUcodeLoaded 1)
+    set (gc1Off Navi22Regs.SDMA1_UCODE_DATA) 0x2222u
+    let bothLoaded = dev.SdmaUcodeLoaded 0 && dev.SdmaUcodeLoaded 1
+    dev.Reset()
+    check "Navi SDMA v5.2 instance registers and ucode tracking reset"
+        (s0F32 = 1u && s0Stat = 1u && s1F32 = 1u && s1Stat = 1u &&
+         onlySdma0 && bothLoaded &&
+         not (dev.SdmaUcodeLoaded 0) && not (dev.SdmaUcodeLoaded 1) &&
+         get (gcOff Navi22Regs.GCMC_VM_AGP_BOT) = 0xFFFFFFu)
+        "SDMA v5.2 reset or ucode isolation failed"
+
+let testNavi22Psp11AndSmu11 () =
+    let dev = Navi22(TestHost(0), None, ReadOnlyMemory<byte>.Empty, true)
+    let buf = Array.zeroCreate<byte> 4
+    let mpOff off = uint64 (Chips.reg Chips.navi22 MP0 0 off) * 4UL
+    let get off =
+        dev.BarRead(5, off, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    // PSP v11 bootloader + ring handshake
+    let blInit = get (mpOff Navi22Regs.MP0_C2PMSG_35)
+    let sosCold = get (mpOff Navi22Regs.MP0_C2PMSG_81)
+    set (mpOff Navi22Regs.MP0_C2PMSG_36) 0x10u
+    set (mpOff Navi22Regs.MP0_C2PMSG_35) Navi22Regs.PSP_BL_LOAD_SYSDRV
+    let afterSysdrv = not dev.PspSosAlive && get (mpOff Navi22Regs.MP0_C2PMSG_35) = 0x80000000u
+    set (mpOff Navi22Regs.MP0_C2PMSG_35) Navi22Regs.PSP_BL_LOAD_SOSDRV
+    let afterSos = dev.PspSosAlive && get (mpOff Navi22Regs.MP0_C2PMSG_81) = 1u &&
+                   get (mpOff Navi22Regs.MP0_C2PMSG_64) = 0x80000000u
+    set (mpOff Navi22Regs.MP0_C2PMSG_69) 0x200000u
+    set (mpOff Navi22Regs.MP0_C2PMSG_70) 0x1u
+    set (mpOff Navi22Regs.MP0_C2PMSG_71) 0x20u
+    set (mpOff Navi22Regs.MP0_C2PMSG_64) Navi22Regs.PSP_CMD_INIT_GPCOM_RING
+    let smallRejected = not dev.PspKmRingActive
+    set (mpOff Navi22Regs.MP0_C2PMSG_71) 0x1000u
+    set (mpOff Navi22Regs.MP0_C2PMSG_64) Navi22Regs.PSP_CMD_INIT_GPCOM_RING
+    let ringUp = dev.PspKmRingActive && dev.PspKmRingBase = 0x100200000UL &&
+                 get (mpOff Navi22Regs.MP0_C2PMSG_64) = (0x80000000u ||| Navi22Regs.PSP_CMD_INIT_GPCOM_RING)
+    set (mpOff Navi22Regs.MP0_C2PMSG_67) 16u
+    let wptrOk = dev.PspKmRingWptr = 16u
+    set (mpOff Navi22Regs.MP0_C2PMSG_64) Navi22Regs.PSP_CMD_DESTROY_RINGS
+    let ringDown = not dev.PspKmRingActive
+    check "Navi PSP v11 opt-in bootloader and KM ring handshake"
+        (blInit = 0x80000000u && sosCold = 0u && afterSysdrv && afterSos &&
+         smallRejected && ringUp && wptrOk && ringDown)
+        $"bl={blInit:x} sos={sosCold} sys={afterSysdrv} afterSos={afterSos} ringUp={ringUp} wptr={wptrOk}"
+    // SMU v11 minimal mailbox
+    let smu msg arg =
+        set (mpOff Navi22Regs.MP1_C2PMSG_90) 0u
+        set (mpOff Navi22Regs.MP1_C2PMSG_82) arg
+        set (mpOff Navi22Regs.MP1_C2PMSG_66) msg
+        get (mpOff Navi22Regs.MP1_C2PMSG_90), get (mpOff Navi22Regs.MP1_C2PMSG_82)
+    let rReset = get (mpOff Navi22Regs.MP1_C2PMSG_90)
+    let rTest, vTest = smu Navi22Regs.PPSMC_MSG_TestMessage 0x41u
+    let rIf, vIf = smu Navi22Regs.PPSMC_MSG_GetDriverIfVersion 0u
+    let rVer, vVer = smu Navi22Regs.PPSMC_MSG_GetSmuVersion 0u
+    smu Navi22Regs.PPSMC_MSG_SetDriverDramAddrHigh 0xABu |> ignore
+    smu Navi22Regs.PPSMC_MSG_SetDriverDramAddrLow 0x12345678u |> ignore
+    smu Navi22Regs.PPSMC_MSG_AllowGfxOff 0u |> ignore
+    let gfxOffOn = dev.SmuGfxOffAllowed
+    smu Navi22Regs.PPSMC_MSG_DisallowGfxOff 0u |> ignore
+    let rUnk, _ = smu 0xFFu 0u
+    dev.Reset()
+    check "Navi SMU v11 opt-in mailbox and reset"
+        (rReset = 1u && rTest = 1u && vTest = 0x42u &&
+         rIf = 1u && vIf = Navi22Regs.SMU11_DRIVER_IF_VERSION_NAVY_FLOUNDER &&
+         rVer = 1u && vVer <> 0u && gfxOffOn && not dev.SmuGfxOffAllowed &&
+         rUnk = Navi22Regs.PPSMC_Result_UnknownCmd &&
+         not dev.PspSosAlive && not dev.PspKmRingActive && dev.SmuDramAddr = 0UL &&
+         get (mpOff Navi22Regs.MP1_C2PMSG_90) = 1u)
+        $"rReset={rReset} vTest={vTest:x} vIf={vIf:x} vVer={vVer:x} rUnk={rUnk:x}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -568,6 +887,8 @@ let main argv =
             testNavi22Framebuffer ()
             testNavi22Rom ()
             testNavi22BiosScratchReset ()
+            testNavi22GfxHubAndSdma52 ()
+            testNavi22Psp11AndSmu11 ()
         else run c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
