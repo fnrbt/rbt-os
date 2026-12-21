@@ -41,23 +41,35 @@ type Peer =
       Requests: RecvEndpoint; Replies: SendEndpoint; Serial: int
       HasSection: bool; Buffer: byte[]; mutable Pending: int<handle>; mutable Closed: bool
       mutable SectionIssued: bool; mutable SectionLive: bool; mutable WaitCount: int
-      mutable Denied: int; mutable Invalid: int; mutable Sets: int }
+      mutable Denied: int; mutable Invalid: int; mutable Sets: int
+      mutable OnRetire: (unit -> unit) option }
 
 let bind session requests replies serial hasSection =
     { Session = session; Dispatch = NtDispatchPort.newPort ()
       Requests = requests; Replies = replies; Serial = serial
       HasSection = hasSection; Buffer = Array.zeroCreate 64; Pending = 0<handle>; Closed = false
-      SectionIssued = false; SectionLive = false; WaitCount = 0; Denied = 0; Invalid = 0; Sets = 0 }
+      SectionIssued = false; SectionLive = false; WaitCount = 0; Denied = 0; Invalid = 0; Sets = 0
+      OnRetire = None }
+
+/// Register an optional deterministic teardown hook invoked once on retire
+/// (e.g. closing an attached NtServices/NtVfsBridge session).
+let setOnRetire (peer: Peer) (hook: unit -> unit) =
+    peer.OnRetire <- Some hook
 
 let retire (peer: Peer) =
     if not peer.Closed then
         peer.Closed <- true
         peer.Pending <- 0<handle>
         peer.SectionLive <- false
+        let cleanup = peer.OnRetire
+        peer.OnRetire <- None
         NtDispatchPort.retire peer.Dispatch (nowUs ())
         rundown peer.Session
         endpointCloseRecv peer.Requests |> ignore
         endpointCloseSend peer.Replies |> ignore
+        match cleanup with
+        | Some f -> f ()
+        | None -> ()
 
 let private reply peer scratch (code: int<status>) (value: int) =
     peer.Pending <- 0<handle>

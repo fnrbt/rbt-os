@@ -93,12 +93,28 @@ type DesktopDisk = {
 type DesktopEnvironment = private {
     Disk: DesktopDisk option
     Hive: DesktopDisk option
+    Vfs: NtVfsBridge.NtVfsSession option
     Stage: BufH
     Buffer: KPtr
 }
 
 let desktopEnvironment disk hive : DesktopEnvironment =
-    { Disk = disk; Hive = hive; Stage = 0<bufh>; Buffer = kptrNull }
+    { Disk = disk; Hive = hive; Vfs = None; Stage = 0<bufh>; Buffer = kptrNull }
+
+/// Attach a capability-scoped NT VFS session to this desktop environment.
+let desktopAttachVfs (env: DesktopEnvironment) (vfs: NtVfsBridge.NtVfsSession) : DesktopEnvironment =
+    { env with Vfs = Some vfs }
+
+/// Read the attached capability-scoped NT VFS session, if any.
+let desktopVfs (env: DesktopEnvironment) : NtVfsBridge.NtVfsSession option =
+    env.Vfs
+
+/// Close the attached NT VFS session and all of its open handles cleanly
+/// without touching any ambient VFS authority.
+let desktopCloseVfs (env: DesktopEnvironment) : unit =
+    match env.Vfs with
+    | Some vfs -> NtVfsBridge.closeSession vfs
+    | None -> ()
 
 let desktopBlockSlice port first count =
     if first < 0L || count <= 0L || count > hvDiskCapacity port - first then None
