@@ -435,7 +435,7 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
                     txFrame chain
                     for (i, d1, _, _) in chain do
                         writeDescWords rtlTxDescStartLow i (d1 &&& ~~~flag31) None
-                    txIdx <- if cur &&& uint32 descEor <> 0u then 0 else idx + 1
+                    txIdx <- if cur &&& uint32 descEor <> 0u then 0 else (idx + 1) % 4096
                     frames <- frames + 1
                     isr <- isr ||| uint32 intTxOk
                     // pace on wire time: continue later if the wire is busy
@@ -643,6 +643,7 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
     let macReset () =
         resets <- resets + 1
         stopEngines ()
+        txBusyUntil <- 0L
         isr <- 0u
         imr <- 0u
         txIdx <- 0
@@ -653,6 +654,11 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
         updateIrq ()
 
     let powerOnDefaults () =
+        counterTimer.Cancel()
+        resetDoneAt <- 0L
+        llReadyAt <- 0L
+        counterDoneAt <- 0L
+        txBusyUntil <- 0L
         Array.Clear regs
         macOcp.Clear()
         eri.Clear()
@@ -866,9 +872,10 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
                 if b &&& chipCmdStopReq <> 0 then
                     stopReq <- true
                     stopEngines ()
+                elif b &&& (chipCmdTxEnb ||| chipCmdRxEnb) <> 0 then
+                    stopReq <- false
                 let wasRx = rxEnabled ()
                 w8 x (byte (b &&& (chipCmdTxEnb ||| chipCmdRxEnb)))
-                if b &&& (chipCmdTxEnb ||| chipCmdRxEnb) <> 0 then stopReq <- false
                 if rxEnabled () && not wasRx && rxWaiting then rxPollRef.ArmAt(now () + 1_000L)
         | x when x = maskReg ->
             imr <- merged imr

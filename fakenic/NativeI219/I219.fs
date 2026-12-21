@@ -59,7 +59,7 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
         if v &&& 0x10000u = 0u then wr 0xE004 status
         else
             let addr = int (rd 0xE008 &&& 0xFFFFFFu)
-            if v &&& 0x03060000u <> 0x03000000u || addr > flash.Length - 4 then
+            if v &&& 0x3F1E0000u <> 0x03000000u || addr > flash.Length - 4 then
                 wr 0xE004 (status ||| 3u) // FCERR | FDONE
             else
                 flashReads <- flashReads + 1
@@ -85,13 +85,18 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
     let mutable cable = opts.Cable
     let mutable link = false
     let mutable latchedLow = true
+    let mutable waiting = false
     let setLink up =
         if link <> up then
             link <- up
-            if not up then latchedLow <- true
+            if not up then
+                latchedLow <- true
+                if waiting then
+                    waiting <- false
+                    host.RxReady()
             wr 8 ((rd 8 &&& ~~~0xC3u) ||| (if up then 0x83u else 0u))
             cause 4u
-            if up then host.RxReady()
+            if up && not waiting then host.RxReady()
     let negotiation = DeviceTimer(clock, fun () ->
         if cable && copper.[0] &&& 0xC00us = 0us && copper.[9] &&& 0x200us <> 0us then setLink true)
     let restart () =
@@ -137,7 +142,9 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
             | 17 -> emi.[int copper.[16]] <- value
             | 1 | 2 | 3 | 5 | 10 | 15 | 26 -> () // read only
             | _ -> copper.[index] <- value
+    let mutable mdioBusy = false
     let mdio = DeviceTimer(clock, fun () ->
+        mdioBusy <- false
         let cmd = rd 0x20
         let addr = int ((cmd >>> 21) &&& 31u)
         let index = int ((cmd >>> 16) &&& 31u)
@@ -159,25 +166,29 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
         wr 8 (rd 8 ||| 0x200u))
     let mutable txLen = 0
     let mutable csum = 0u
-    let mutable waiting = false
     let reset full =
         resets <- resets + 1
         if pci.NeedsFlush then fail "reset with cached descriptors"
         if managed && rd 0x5B54 &&& 0x400u <> 0u then fail "reset before management engine ULP exit"
         pci.NeedsFlush <- false
         mdio.Cancel()
+        mdioBusy <- false
+        autoRead.Cancel()
+        let wasWaiting = waiting
         Array.Clear regs
         irq ()
         txLen <- 0
         csum <- 0u
         waiting <- false
         if full then resetPhy ()
+        wr 0xC0 0u
         wr 8 ((if link then 0x83u else 0u) ||| (if full then 0x400u else 0u))
         wr 0x0C 2u // STRAP.NVMS = 1
         wr 0x18 4u // LANPHYPC cycle complete
         wr 0x1000 0x0006001Au // 26 KiB RX / 6 KiB TX
         wr 0x5B54 (if managed then 0x8040u else 0x40u)
         wr 0xE004 0xC001u
+        if wasWaiting then host.RxReady()
         autoRead.ArmAt(clock.NowNs() + opts.AutoReadNs)
 
     let ring off = uint64 (rd off) ||| (uint64 (rd (off+4)) <<< 32)
@@ -193,11 +204,12 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
         elif dmaAllowed () && rd 0x400 &&& 2u <> 0u then
             if h <> tail && (rd 0xF28 &&& 0x10000u = 0u || rd 0x3840 &&& 0x30000000u <> 0x20000000u) then
                 fail "TX without SPT IOSFPC/TARC workarounds"
-            while h <> tail do
+            let mutable dmaFailed = false
+            while h <> tail && not dmaFailed do
                 let slot = ring 0x3800 + uint64 (16*h)
                 if not (host.DmaRead(slot, txd, 0, 16)) then
                     fail "TX descriptor DMA"
-                    h <- tail
+                    dmaFailed <- true
                 else
                     let cmd = le32 txd 8
                     if cmd &&& 0x20100000u = 0x20000000u then csum <- le32 txd 4
@@ -208,6 +220,8 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
                         elif cmd = 0x02000200u && le64 txd 0 = ring 0x3800 then
                             // Non-EOP flush consumes the TX cache without putting data on the wire.
                             if rd 0x5BBC &&& 0x2000u = 0u then fail "flush without disabling MULR fix"
+                            txLen <- 0
+                            csum <- 0u
                             pci.NeedsFlush <- false
                             flushes <- flushes + 1
                         else
@@ -218,7 +232,7 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
                                     let last = if csum >>> 16 = 0u then txLen else int (csum >>> 16) + 1
                                     if first > target || target+2 > last || last > txLen then fail "TX checksum context"
                                     else put16be packet target (inetChecksum packet first (last-first))
-                                if link && host.Send(packet, txLen) then
+                                if txLen > 0 && link && host.Send(packet, txLen) then
                                     tx <- tx + 1
                                     incr 0x4080 1
                                     incr 0x4090 txLen
@@ -295,8 +309,13 @@ type I219Device(opts: NicOptions, host: INicHost, clock: IDeviceClock, netMac: b
             elif old &&& 0x10000u <> 0u then
                 resetPhy ()
                 wr 0x18 (rd 0x18 ||| 4u)
+            if waiting && dmaAllowed () && rd 0x100 &&& 2u <> 0u && rd 0x2810 <> rd 0x2818 then
+                waiting <- false
+                host.RxReady()
         | 8 -> wr 8 (rd 8 &&& (v ||| ~~~0x600u))
         | 0x20 ->
+            if mdioBusy then fail "MDIC written while previous MDIO busy"
+            mdioBusy <- true
             wr off (v &&& ~~~0x50000000u)
             mdio.ArmAt(clock.NowNs() + opts.MdioNs)
         | 0xC0 -> wr off (rd off &&& ~~~v); irq ()

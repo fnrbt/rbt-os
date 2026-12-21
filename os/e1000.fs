@@ -101,10 +101,10 @@ let private acquirePch regs =
 let private mdic regs phy index command =
     regWr32 regs 0x20<regoff> (command ||| (phy <<< 21) ||| (index <<< 16))
     let v = waitReg regs 0x20<regoff> 0x10000000 0x10000000 96L<ms>
-    if v &&& 0x401F0000 <> (index <<< 16) then -1 else v &&& 0xFFFF
+    if v &&& 0x43FF0000 <> ((phy <<< 21) ||| (index <<< 16)) then -1 else v &&& 0xFFFF
 
 let private readPhy regs phy index = mdic regs phy index 0x08000000
-let private writePhy regs phy index value = mdic regs phy index (0x04000000 ||| value) >= 0
+let private writePhy regs phy index value = mdic regs phy index (0x04000000 ||| (value &&& 0xFFFF)) >= 0
 let private modifyPhy regs phy index clear set =
     let v = readPhy regs phy index
     v >= 0 && writePhy regs phy index ((v &&& ~~~clear) ||| set)
@@ -416,7 +416,8 @@ let private control s word =
     let op = word >>> 24
     let arg = word &&& 0xFFFFFF
     if op = ndCtlStats || op = ndCtlFeatures then
-        s.rxDrops <- s.rxDrops + regRd32 s.regs 0x4010<regoff>
+        let mpc = regRd32 s.regs 0x4010<regoff>
+        if mpc > 0 then s.rxDrops <- s.rxDrops + mpc
         ndDrvStatsX s.evt s.received s.sent s.rxDrops s.txDrops 0 0 0 0 0 ndCapMulticastHash |> ignore
     elif op = ndCtlMcAdd then
         // MO=0 uses the top ten destination bits on the 32-word PCH MTA.
@@ -468,7 +469,8 @@ let private checkLink s =
 // Linux e1000_clean_tx_irq / e1000e: require outstanding work, lack of
 // progress and no flow-control pause. New posts cannot extend the deadline.
 let private txHung s =
-    if s.txClean = s.txNext || regRd32 s.regs 8<regoff> &&& 0x10 <> 0 then
+    let st = regRd32 s.regs 8<regoff>
+    if s.speed <= 0 || s.txClean = s.txNext || st = -1 || st &&& 2 = 0 || st &&& 0x10 <> 0 then
         s.stalledAt <- deadlineNever
         false
     elif deadlineIsNever s.stalledAt then

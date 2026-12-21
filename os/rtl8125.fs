@@ -845,11 +845,14 @@ let private rtlRecover (s: RtlState) d =
                 bufRelease h
                 rtlMapSet s s.rtlTxMap.[d] i 0
                 s.rtlTxDrops.[d] <- s.rtlTxDrops.[d] + 1
-            kWr32 (rtlDesc s s.rtlTxDesc.[d] i) 0<bytes> (if i = rtlRingSize - 1 then descEor else 0)
+            let txD = rtlDesc s s.rtlTxDesc.[d] i
+            kWr32 txD 0<bytes> (if i = rtlRingSize - 1 then descEor else 0)
+            kWr32 txD 4<bytes> 0
             rtlRxArm s d i (rtlMapGet s s.rtlRxMap.[d] i)
         s.rtlTxHead.[d] <- 0
         s.rtlTxClean.[d] <- 0
         s.rtlRxNext.[d] <- 0
+        s.rtlIrqPend.[d] <- 0
         s.rtlWdPend.[d] <- 0
         if s.rtlFaultArm = -1 - d then s.rtlFaultArm <- 0
         s.rtlTxDeadline.[d] <- deadlineNever
@@ -917,7 +920,7 @@ let rtlWatchdog (s: RtlState) (d: int) =
 // independently of IRQ traffic so busy RX cannot conceal a stalled TX queue.
 let private rtlTxWatchdog (s: RtlState) d =
     rtlCheckLink s d
-    if s.rtlTxClean.[d] = s.rtlTxHead.[d] then s.rtlTxDeadline.[d] <- deadlineNever
+    if s.rtlLink.[d] = 0 || s.rtlTxClean.[d] = s.rtlTxHead.[d] then s.rtlTxDeadline.[d] <- deadlineNever
     elif deadlineIsNever s.rtlTxDeadline.[d] then s.rtlTxDeadline.[d] <- deadlineInMs 5000L<ms>
     elif deadlinePassed s.rtlTxDeadline.[d] then
         rtlTxReclaim s d

@@ -341,6 +341,106 @@ let gigabit () =
     check "8168H no lint" t.Lint.IsEmpty
     for l in t.Lint do Console.WriteLine("  " + l)
 
+/// Killer E3000 (10ec:3000 rev 06, XID 0x641): repeated cable unplug/replug,
+/// StopReq while TX/RX enabled, and MAC/device reset recovery.
+let killerE3000FlapAndReset () =
+    let t = Dut [| "--device-id"; "0x3000"; "--revision"; "0x06"; "--subsys"; "1028:0cd6" |]
+    check "E3000 PCI ID/rev" (t.Dev.DeviceId = 0x3000us && t.Dev.Revision = 0x06uy)
+    let xid = (t.R32 rtlTxConfig >>> 20) &&& 0xFCFu
+    check "E3000 XID 0x641" (xid = 0x641u)
+    t.PhyW phyOcpBmcr (miiBmcrAnEnable ||| miiBmcrAnRestart)
+    t.Clock.Advance 4_000_000_000L
+    let speed2500 = uint32 (phyStsLink ||| phySts2500 ||| phyStsFullDup)
+    check "E3000 initial link 2500/full" (t.R16 rtlPhyStatus &&& speed2500 = speed2500)
+    setupRings t 4
+    t.W32 rtlIntrStatus (uint32 intLinkChg)
+    let m = t.Host.Mem
+    let dst = [| 0x52uy; 0x55uy; 10uy; 0uy; 2uy; 2uy |]
+    let txFrame = udpFrame dst 64
+    let rxFrame = udpFrame mac 64
+    Array.blit dst 0 rxFrame 6 6
+    rxFrame.[24] <- 0uy; rxFrame.[25] <- 0uy
+    put16be rxFrame 24 (inetChecksum rxFrame 14 20)
+    let mutable okCycles = true
+    let mutable txSlot = 0
+    let mutable rxSlot = 0
+    for cycle in 1 .. 5 do
+        t.Dev.BackendLinkChanged false
+        if t.R16 rtlPhyStatus &&& uint32 phyStsLink <> 0u then okCycles <- false
+        if t.R32 rtlIntrStatus &&& uint32 intLinkChg = 0u then okCycles <- false
+        t.W32 rtlIntrStatus (uint32 intLinkChg)
+        // TX while link down is dropped cleanly and descriptor returned
+        Array.blit txFrame 0 m (bufBase + txSlot * 2048) txFrame.Length
+        put32 m (txRing + txSlot * 16 + 4) 0u
+        put64 m (txRing + txSlot * 16 + 8) (uint64 (bufBase + txSlot * 2048))
+        let eor = if txSlot = 3 then uint32 descEor else 0u
+        put32 m (txRing + txSlot * 16) ((1u <<< 31) ||| eor ||| uint32 (descFirstFrag ||| descLastFrag) ||| uint32 txFrame.Length)
+        t.W16 rtlTxPoll 1u
+        t.Clock.Advance 1_000_000L
+        if get32 m (txRing + txSlot * 16) &&& (1u <<< 31) <> 0u then okCycles <- false
+        txSlot <- (txSlot + 1) % 4
+        // RX while link down is discarded
+        let nDown = t.Dev.Receive(rxFrame, rxFrame.Length)
+        if nDown <> rxFrame.Length then okCycles <- false
+        // Replug cable -> autonegotiation restores 2500/full
+        t.Dev.BackendLinkChanged true
+        t.Clock.Advance 4_000_000_000L
+        if t.R16 rtlPhyStatus &&& speed2500 <> speed2500 then okCycles <- false
+        t.W32 rtlIntrStatus (uint32 intLinkChg)
+        // Verify TX + RX flow after reconnect
+        let sentBefore = t.Host.Sent.Count
+        Array.blit txFrame 0 m (bufBase + txSlot * 2048) txFrame.Length
+        put32 m (txRing + txSlot * 16 + 4) 0u
+        put64 m (txRing + txSlot * 16 + 8) (uint64 (bufBase + txSlot * 2048))
+        let eor2 = if txSlot = 3 then uint32 descEor else 0u
+        put32 m (txRing + txSlot * 16) ((1u <<< 31) ||| eor2 ||| uint32 (descFirstFrag ||| descLastFrag) ||| uint32 txFrame.Length)
+        t.W16 rtlTxPoll 1u
+        t.Clock.Advance 1_000_000L
+        if t.Host.Sent.Count <> sentBefore + 1 then okCycles <- false
+        txSlot <- (txSlot + 1) % 4
+        let nUp = t.Dev.Receive(rxFrame, rxFrame.Length)
+        if nUp <> rxFrame.Length then okCycles <- false
+        let rEor = if rxSlot = 3 then uint32 descEor else 0u
+        put32 m (rxRing + rxSlot * 16) ((1u <<< 31) ||| rEor ||| 2048u)
+        rxSlot <- (rxSlot + 1) % 4
+    check "E3000 5 cable flap cycles recover TX/RX cleanly" okCycles
+    // StopReq combined with TxEnb|RxEnb must actually stop engines
+    for _ in 0 .. 3 do t.Dev.Receive(rxFrame, rxFrame.Length) |> ignore
+    let backpressured = t.Dev.Receive(rxFrame, rxFrame.Length) = 0
+    check "E3000 RX ring full enters backpressure" backpressured
+    let readyBefore = t.Host.RxReadyCalls
+    t.W8 rtlChipCmd (uint32 (chipCmdStopReq ||| chipCmdTxEnb ||| chipCmdRxEnb))
+    check "E3000 StopReq clears rxWaiting and calls RxReady" (t.Dev.CanReceive && t.Host.RxReadyCalls > readyBefore)
+    let sentAtStop = t.Host.Sent.Count
+    Array.blit txFrame 0 m bufBase txFrame.Length
+    put64 m (txRing + 8) (uint64 bufBase)
+    put32 m txRing ((1u <<< 31) ||| uint32 (descFirstFrag ||| descLastFrag) ||| uint32 txFrame.Length)
+    t.W16 rtlTxPoll 1u
+    t.Clock.Advance 1_000_000L
+    check "E3000 StopReq halts TX even with TxEnb set" (t.Host.Sent.Count = sentAtStop)
+    // ChipCmd.Reset recovers cleanly and resets ring indices
+    t.W8 rtlChipCmd (uint32 chipCmdReset)
+    t.Clock.Advance 100_000L
+    check "E3000 reset completes" (t.R8 rtlChipCmd &&& uint32 chipCmdReset = 0u)
+    setupRings t 4
+    Array.blit txFrame 0 m bufBase txFrame.Length
+    put32 m (txRing + 4) 0u
+    put64 m (txRing + 8) (uint64 bufBase)
+    put32 m txRing ((1u <<< 31) ||| uint32 (descFirstFrag ||| descLastFrag) ||| uint32 txFrame.Length)
+    t.W16 rtlTxPoll 1u
+    t.Clock.Advance 1_000_000L
+    check "E3000 TX resumes after MAC reset" (t.Host.Sent.Count = sentAtStop + 1)
+    // DeviceReset cancels pending counter dump timer (no stale DMA with BME off)
+    let counterAddr = 0x300000
+    put32 m counterAddr 0xDEADBEEFu
+    t.W32 rtlCounterAddrHigh 0u
+    t.W32 rtlCounterAddrLow (uint32 (counterAddr ||| counterDump))
+    t.Dev.DeviceReset()
+    t.Clock.Advance 100_000L
+    check "E3000 DeviceReset cancels pending counter dump" (get32 m counterAddr = 0xDEADBEEFu)
+    check "E3000 no lint" t.Lint.IsEmpty
+    for l in t.Lint do Console.WriteLine("  " + l)
+
 [<EntryPoint>]
 let main _ =
     probe ()
@@ -351,5 +451,6 @@ let main _ =
     forcedDuplex ()
     datapath ()
     gigabit ()
+    killerE3000FlapAndReset ()
     Console.WriteLine(if failures = 0 then "ALL PASS" else $"""{failures} FAILED""")
     if failures = 0 then 0 else 1
