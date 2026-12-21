@@ -63,8 +63,9 @@ let barMap (r: Bar) : MmioBase =
 /// Map a memory BAR as plain memory (shared RAM such as ivshmem or a VRAM aperture).
 let barMapMem (r: Bar) : KPtr =
     let p = barPhys r
-    pageMapIdentityRangeP p (int (int64 (barBytes r))) |> ignore
-    kvaOfPaddr p
+    let n = int (int64 (barBytes r))
+    if int64 p = 0L || n <= 0 || pageMapIdentityRangeWbP p n <> 1 then kptrNull
+    else kvaOfPaddr p
 
 // ---- MSI-X -------------------------------------------------------------------
 let private lyrMsixCap (b: Bdf) : int<regoff> =

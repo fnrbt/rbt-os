@@ -290,7 +290,7 @@ let recorderProc ((capture: CaptureClientPorts, encConn, vfsOut),
                 recSay "encoder requested=" requested
                 recSay "encoder open rc=" q.Sid
                 recSay "encoder selected=" q.Backend
-                if q.Sid = 0 && q.Backend = requested && q.Depth > 0 then
+                if q.Sid = 0 && ((requested = ENC_BACKEND_AUTO && q.Backend > 0) || q.Backend = requested) && q.Depth > 0 then
                     backend <- q.Backend
                     rsS s RS_LIMIT (min RC_INFLIGHT q.Depth)
                 else
@@ -361,6 +361,7 @@ let recorderProc ((capture: CaptureClientPorts, encConn, vfsOut),
     putS " backend="
     if backend = ENC_BACKEND_SW then putS "cpu-reference"
     elif backend = ENC_BACKEND_VDENC then putS "intel-vdenc"
+    elif backend = ENC_BACKEND_QEMU then putS "qemu-ffmpeg"
     else putS "none"
     putS " mp4="
     putd (rsG s RS_FOFF2)
@@ -453,7 +454,8 @@ let recBoot (plan: RecorderPlan option) (vfsOut: int) =
             let id = spawnWithEndpointWiring "capstub" 0 hs 0L<bytes> (fun id -> Some (captureMoveServer p.Server id)) capStubProc
             if int64 id = 0L then kernelPanic "capture stub spawn"
         let encConn = ringCreate 16
-        if encConn = 0 || int (Rt.spawnWith "encoder" 0 hs 0L<bytes> encConn encSvcProc) = 0 then kernelPanic "record encoder spawn"
+        let qemuBar = encQemuFind ()
+        if encConn = 0 || int (Rt.spawnWith "encoder" 0 hs 0L<bytes> (encConn, qemuBar) encSvcProc) = 0 then kernelPanic "record encoder spawn"
         let id = spawnWithEndpointWiring "recorder" 0 hs 0L<bytes>
                     (fun id -> Some ((captureMoveClient p.Client id, encConn, vfsOut),
                                     (0, p.Fps, p.Frames, p.Requested, p.Trigger, p.Qp))) recorderProc

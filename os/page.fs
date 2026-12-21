@@ -502,6 +502,46 @@ let private pageMapIdentity4kLocked (a: PAddr) : int =
             kWr64 pt off (phys ||| 0x13L)
             1
 
+// Caller holds the mapping lock and has disabled CR0.WP.
+// Write-back variant for shared-RAM BARs (e.g. ivshmem): upgrades matching
+// uncached 4 KiB leaf PTEs by clearing PCD/PWT.
+let private pageMapIdentity4kWbLocked (a: PAddr) : int =
+    let phys = pageAlignDown (int64 a)
+    let pml4 = pageMappingRoot ()
+    let pml4i = int ((phys / pagePdptSpanL) &&& 0x1FFL)
+    let pdpti = int ((phys / pagePdSpanL) &&& 0x1FFL)
+    let pdi = int ((phys / pagePtSpanL) &&& 0x1FFL)
+    let pti = int ((phys / pageSizeL) &&& 0x1FFL)
+
+    let pdpt = pageTableEnsureK (kAdd pml4 ((pml4i * 8) * 1<bytes>))
+    if int64 pdpt = 0L then 0
+    else
+    let pdpte = kRd64 pdpt ((pdpti * 8) * 1<bytes>)
+    if pdpte &&& 0x81L = 0x81L then
+        if (pdpte &&& 0x000FFFFFC0000000L) = (phys &&& 0x000FFFFFC0000000L) then 1 else 0
+    else
+    let pd = pageTableEnsureK (kAdd pdpt ((pdpti * 8) * 1<bytes>))
+    if int64 pd = 0L then 0
+    else
+    let pde = kRd64 pd ((pdi * 8) * 1<bytes>)
+    if pde &&& 0x81L = 0x81L then
+        if (pde &&& 0x000FFFFFFFE00000L) = (phys &&& 0x000FFFFFFFE00000L) then 1 else 0
+    else
+    let pt = pageTableEnsureK (kAdd pd ((pdi * 8) * 1<bytes>))
+    if int64 pt = 0L then 0
+    else
+        let off = (pti * 8) * 1<bytes>
+        let entry = kRd64 pt off
+        if entry &&& 1L <> 0L then
+            if entry &&& 0x000FFFFFFFFFF000L = phys then
+                kWr64 pt off ((entry &&& ~~~0x18L) ||| 0x03L)
+                1
+            else 0
+        elif entry <> 0L then 0
+        else
+            kWr64 pt off (phys ||| 0x03L)
+            1
+
 // This window belongs to private user address spaces, not the kernel root.
 [<Measure>] type userva
 type UserVa = int64<userva>
@@ -669,6 +709,22 @@ let pageMapIdentityRangeP (p: PAddr) (bytes: int) : int =
     let wp = pageWpOff ()
     while a < finish && ok = 1 do
         ok <- pageMapIdentity4kLocked (paddrOf a)
+        a <- a + pageSizeL
+    if a > start then pageKernelMapEpoch <- pageKernelMapEpoch + 1L
+    pageWpRestore wp
+    pageMappingUnlock state
+    ok
+
+/// Identity-map [p, p+bytes) write-back for shared-RAM BARs (upgrading any matching 4 KiB UC leaves).
+let pageMapIdentityRangeWbP (p: PAddr) (bytes: int) : int =
+    let start = pageAlignDown (int64 p)
+    let finish = pageAlignUp (int64 p + int64 bytes)
+    let mutable a = start
+    let mutable ok = if pageMappingUserWindow start finish then 0 else 1
+    let state = pageMappingLock ()
+    let wp = pageWpOff ()
+    while a < finish && ok = 1 do
+        ok <- pageMapIdentity4kWbLocked (paddrOf a)
         a <- a + pageSizeL
     if a > start then pageKernelMapEpoch <- pageKernelMapEpoch + 1L
     pageWpRestore wp

@@ -213,6 +213,7 @@ os/packages.fs
 os/enc_proto.fs
 os/h264enc.fs
 os/enc_vdenc.fs
+os/enc_qemu.fs
 os/cap_stub.fs
 os/enc_svc.fs
 os/mp4mux.fs

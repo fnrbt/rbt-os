@@ -35,6 +35,7 @@ let SS_OUTCAP = 104
 let SS_REC1B = 112    // buf: other recon frame
 let SS_BACKEND = 120
 let private esVd (s: KPtr) = kAdd s 128<bytes>
+let private esQe (s: KPtr) = kAdd s 128<bytes>
 
 let esG (s: KPtr) (o: int) = int (kRd64 s (o * 1<bytes>))
 let esS (s: KPtr) (o: int) (v: int) = kWr64 s (o * 1<bytes>) (int64 v)
@@ -105,17 +106,60 @@ let private encOpenSw (s: KPtr) (w: int) (h: int) (qp: int) (gop: int) (fpsN: in
         h264Bind e (kAdd e (ENC_CTXBYTES * 1<bytes>)) (bufAddrPtr r0) (bufAddrPtr r1)
         0
 
-let encOpen (s: KPtr) (msg: int) =
+let private encForceIdr (s: KPtr) =
+    if esG s SS_BACKEND = ENC_BACKEND_VDENC then vdForceIdr (esVd s)
+    elif esG s SS_BACKEND <> ENC_BACKEND_QEMU then h264ForceIdr (bufAddrPtr (esG s SS_CTXB))
+
+let private encEmitBits (s: KPtr) (seq: int) (ob: int) (pts: int64) (len: int) (typ: int) (intra: int) (inter: int) (skip: int) =
+    let m = encMsgNew ENC_EV_BITS_HDR
+    if m > 0 then
+        let mutable r = kStruct<EncEvBits> (msgPayloadK m)
+        r.Sid <- 0
+        r.Seq <- seq
+        r.Buf <- int64 (if len >= 0 then ob else 0)
+        r.PtsUs <- pts
+        r.Len <- len
+        r.Type <- typ
+        r.Intra <- intra
+        r.Inter <- inter
+        r.Skip <- skip
+        r.Pad <- 0
+        let ev = esG s SS_EV
+        let sent = if ob = 0 then ringTryWriteWake ev m else encQueueBuf ev m ob
+        if sent <> 1 then
+            msgRelease m
+            if ob <> 0 then
+                bufRelease ob
+                if esG s SS_BACKEND <> ENC_BACKEND_QEMU then encForceIdr s
+    elif ob <> 0 then
+        bufRelease ob
+        if esG s SS_BACKEND <> ENC_BACKEND_QEMU then encForceIdr s
+    esS s SS_FRAMES (esG s SS_FRAMES + 1)
+    if len > 0 then esS s SS_BYTES (esG s SS_BYTES + len)
+
+let private encDrainQemu (s: KPtr) =
+    let mutable go = true
+    while go do
+        let struct (ob, len, typ, pts, seq) = qeNextAu (esQe s)
+        if ob = 0 then go <- false
+        else encEmitBits s seq ob pts len typ 0 0 0
+
+let encOpen (s: KPtr) (qemuBar: KPtr) (msg: int) =
     let mutable o = kStruct<EncOpen> (msgPayloadK msg)
     let w = o.W
     let h = o.H
     let resp = (int o.Resp)
-    let backend = o.Backend
+    let backend =
+        if o.Backend = ENC_BACKEND_AUTO then
+            if not (kIsNull qemuBar) && kRd32 qemuBar 64<bytes> <> 0 then ENC_BACKEND_QEMU
+            else ENC_BACKEND_SW
+        else o.Backend
     let req = int o.Req
     let ev = int o.Ev
     let fmt = o.InFmt
     let owner = procSerialOf o.Pid
-    if backend <> ENC_BACKEND_SW && backend <> ENC_BACKEND_VDENC then encOpenReply resp (-2) 0 |> ignore
+    if backend <> ENC_BACKEND_SW && backend <> ENC_BACKEND_VDENC && backend <> ENC_BACKEND_QEMU then
+        encOpenReply resp (-2) 0 |> ignore
     elif esG s SS_USED = 1 then encOpenReply resp (-3) 0 |> ignore
     elif w < 16 || h < 16 || w > 4096 || h > 2304 || (w &&& 1) <> 0 || (h &&& 1) <> 0 ||
          owner <= 0 || ringOwnerSerial req <> owner || ringOwnerSerial resp <> owner || ringReaderSerial ev <> owner ||
@@ -124,11 +168,12 @@ let encOpen (s: KPtr) (msg: int) =
         let cap = encOutCap w h
         let rc =
             if backend = ENC_BACKEND_VDENC then vdOpen (esVd s) w h o.Qp o.Gop o.FpsN o.FpsD cap
+            elif backend = ENC_BACKEND_QEMU then qeOpen (esQe s) qemuBar w h fmt o.FpsN o.FpsD o.Qp o.Gop
             else encOpenSw s w h o.Qp o.Gop o.FpsN o.FpsD
         esS s SS_BACKEND backend
-        let row = if rc = 0 && fmt = ENC_FMT_BGRA then bufAlloc (w * 8) else 0
+        let row = if rc = 0 && fmt = ENC_FMT_BGRA && backend <> ENC_BACKEND_QEMU then bufAlloc (w * 8) else 0
         esS s SS_ROWB row
-        if rc <> 0 || (fmt = ENC_FMT_BGRA && row = 0) then
+        if rc <> 0 || (fmt = ENC_FMT_BGRA && backend <> ENC_BACKEND_QEMU && row = 0) then
             encFreeSession s
             encOpenReply resp (if rc <> 0 then rc else -4) 0 |> ignore
         else
@@ -149,6 +194,7 @@ let encOpen (s: KPtr) (msg: int) =
                 putS " qp="
                 putd o.Qp
                 if backend = ENC_BACKEND_VDENC then putS " backend=intel-vdenc\n"
+                elif backend = ENC_BACKEND_QEMU then putS " backend=qemu-ffmpeg\n"
                 else putS " backend=cpu-reference\n"
             else encFreeSession s
 
@@ -179,10 +225,6 @@ let private encReadNv12 (b: int) (stride: int) (w: int) (h: int) (y: KPtr) (uv: 
     for row = 0 to h / 2 - 1 do
         encCopyRow b ((h + row) * stride) (kAdd uv ((row * pitch) * 1<bytes>)) w
 
-let private encForceIdr (s: KPtr) =
-    if esG s SS_BACKEND = ENC_BACKEND_VDENC then vdForceIdr (esVd s)
-    else h264ForceIdr (bufAddrPtr (esG s SS_CTXB))
-
 // frame: validate, convert, encode, reply
 let encFrame (s: KPtr) (msg: int) =
     let mutable f = kStruct<EncFrame> (msgPayloadK msg)
@@ -199,70 +241,68 @@ let encFrame (s: KPtr) (msg: int) =
     let mutable typ = 0
     let mutable ob = 0
     let hw = esG s SS_BACKEND = ENC_BACKEND_VDENC
-    let e = if hw then kptrNull else bufAddrPtr (esG s SS_CTXB)
+    let qemu = esG s SS_BACKEND = ENC_BACKEND_QEMU
+    let e = if hw || qemu then kptrNull else bufAddrPtr (esG s SS_CTXB)
     let held = bufValid buf = 1 && bufTake buf = 1
-    if held && f.Sid = 0 && f.W = w && f.H = h && fmt = esG s SS_FMT &&
-       stride >= minStride && int64 (bufLen buf) >= need then
-        if (flags &&& ENC_FL_IDR) <> 0 then encForceIdr s
-        if hw then
-            let v = esVd s
-            let y = vdSource v
-            let uv = kAdd y (vdUvOffset v)
-            let pitch = vdPitch v
-            if fmt = ENC_FMT_BGRA then encReadBgra s buf stride w h y uv pitch
-            else encReadNv12 buf stride w h y uv pitch
-            let idr = if vdNextIsIdr v then 1 else 0
-            typ <- 2 - idr
-            ob <- vdEncode v idr
-            if ob > 0 then len <- bufLen ob
-            else vdForceIdr v
-        else
-            let nv = bufAddrPtr (esG s SS_NVB)
-            let mutable iy = nv
-            let mutable iuv = kAdd nv ((w * h) * 1<bytes>)
-            let mutable istr = w
-            if fmt = ENC_FMT_BGRA then encReadBgra s buf stride w h iy iuv w
-            elif bufIsContig buf = 1 then
-                iy <- bufAddrPtr buf
-                iuv <- kAdd iy ((stride * h) * 1<bytes>)
-                istr <- stride
-            else encReadNv12 buf stride w h iy iuv w
-            typ <- (if h264NextIsIdr e then 1 else 2)
-            ob <- bufAlloc (esG s SS_OUTCAP)
-            if ob <> 0 then
-                len <- h264EncodeFrame e iy iuv istr (bufAddrPtr ob) (bufCap ob)
-                if len >= 0 then bufSetLen ob len
-    if held then bufRelease buf
-    if len < 0 && ob <> 0 then
-        bufRelease ob
-        ob <- 0
-    let m = encMsgNew ENC_EV_BITS_HDR
-    if m > 0 then
-        let mutable r = kStruct<EncEvBits> (msgPayloadK m)
-        r.Sid <- 0
-        r.Seq <- esG s SS_FRAMES
-        r.Buf <- int64 ((if len >= 0 then ob else 0))
-        r.PtsUs <- pts
-        r.Len <- len
-        r.Type <- typ
-        r.Intra <- (if len >= 0 && not hw then h264LastIntraMbs e else 0)
-        r.Inter <- (if len >= 0 && not hw then h264LastInterMbs e else 0)
-        r.Skip <- (if len >= 0 && not hw then h264LastSkipMbs e else 0)
-        r.Pad <- 0
-        let ev = esG s SS_EV
-        let sent = if ob = 0 then ringTryWriteWake ev m else encQueueBuf ev m ob
-        if sent <> 1 then
-            msgRelease m
-            if ob <> 0 then
-                bufRelease ob
-                encForceIdr s
-    elif ob <> 0 then
-        bufRelease ob
-        encForceIdr s
-    esS s SS_FRAMES (esG s SS_FRAMES + 1)
-    if len > 0 then esS s SS_BYTES (esG s SS_BYTES + len)
+    if qemu then
+        let submitted =
+            held && f.Sid = 0 && f.W = w && f.H = h && fmt = esG s SS_FMT &&
+            stride >= minStride && int64 (bufLen buf) >= need &&
+            qeSubmit (esQe s) buf stride pts flags
+        if held then bufRelease buf
+        if not submitted then
+            encEmitBits s (esG s SS_FRAMES) 0 pts (-1) 0 0 0 0
+        encDrainQemu s
+    else
+        if held && f.Sid = 0 && f.W = w && f.H = h && fmt = esG s SS_FMT &&
+           stride >= minStride && int64 (bufLen buf) >= need then
+            if (flags &&& ENC_FL_IDR) <> 0 then encForceIdr s
+            if hw then
+                let v = esVd s
+                let y = vdSource v
+                let uv = kAdd y (vdUvOffset v)
+                let pitch = vdPitch v
+                if fmt = ENC_FMT_BGRA then encReadBgra s buf stride w h y uv pitch
+                else encReadNv12 buf stride w h y uv pitch
+                let idr = if vdNextIsIdr v then 1 else 0
+                typ <- 2 - idr
+                ob <- vdEncode v idr
+                if ob > 0 then len <- bufLen ob
+                else vdForceIdr v
+            else
+                let nv = bufAddrPtr (esG s SS_NVB)
+                let mutable iy = nv
+                let mutable iuv = kAdd nv ((w * h) * 1<bytes>)
+                let mutable istr = w
+                if fmt = ENC_FMT_BGRA then encReadBgra s buf stride w h iy iuv w
+                elif bufIsContig buf = 1 then
+                    iy <- bufAddrPtr buf
+                    iuv <- kAdd iy ((stride * h) * 1<bytes>)
+                    istr <- stride
+                else encReadNv12 buf stride w h iy iuv w
+                typ <- (if h264NextIsIdr e then 1 else 2)
+                ob <- bufAlloc (esG s SS_OUTCAP)
+                if ob <> 0 then
+                    len <- h264EncodeFrame e iy iuv istr (bufAddrPtr ob) (bufCap ob)
+                    if len >= 0 then bufSetLen ob len
+        if held then bufRelease buf
+        if len < 0 && ob <> 0 then
+            bufRelease ob
+            ob <- 0
+        let intra = if len >= 0 && not hw then h264LastIntraMbs e else 0
+        let inter = if len >= 0 && not hw then h264LastInterMbs e else 0
+        let skip = if len >= 0 && not hw then h264LastSkipMbs e else 0
+        encEmitBits s (esG s SS_FRAMES) ob pts len typ intra inter skip
 
 let encClose (s: KPtr) (reason: int) =
+    if esG s SS_BACKEND = ENC_BACKEND_QEMU then
+        qeCloseStart (esQe s)
+        let until = deadlineInUs 30000000L<us>
+        while not (qeCloseReady (esQe s)) && not (deadlinePassed until) do
+            encDrainQemu s
+            syncUntil Never (deadlineInUs 2000L<us>) |> ignore
+        encDrainQemu s
+        qeCloseFinish (esQe s)
     let m = encMsgNew ENC_EV_END_HDR
     if m > 0 then
         let mutable r = kStruct<EncEvEnd> (msgPayloadK m)
@@ -287,22 +327,28 @@ let encHandle (s: KPtr) (msg: int) =
         if q.Sid = 0 then encClose s 0
     msgRelease msg
 
-// The service proc.  conn: connect ring (EncOpen), given by the launcher.
-let encSvcProc (conn: int) =
+// The service proc.  conn: connect ring (EncOpen), qemuBar: optional FSCQENC1 BAR2.
+let encSvcProc (conn: int, qemuBar: KPtr) =
     let s = pageAllocK ()
     kZero s 4096<bytes>
     bufCapStrict ()
-    putS "[ENC] service up\n"
+    putS "[ENC] service up"
+    if not (kIsNull qemuBar) then putS " (qemu-ffmpeg ready)"
+    nl ()
     while true do
         let req = esG s SS_REQ
         let v =
             if esG s SS_USED = 1 then
-                syncUntil (Choose(Recv conn, Wrap(Recv req, fun m -> -m))) (deadlineInUs 1000000L<us>)
+                let waitUs =
+                    if esG s SS_BACKEND = ENC_BACKEND_QEMU && qeInFlight (esQe s) then 2000L<us>
+                    else 1000000L<us>
+                syncUntil (Choose(Recv conn, Wrap(Recv req, fun m -> -m))) (deadlineInUs waitUs)
             else sync (Recv conn) 0
         if v = NOT_READY then
             if req <> 0 && procSerialAlive (esG s SS_OWNER) = 0 then encFreeSession s
         else
             if v < 0 then encHandle s (-v)
             elif v > 0 then
-                if encMsgOk v ENC_OPEN_HDR = 1 then encOpen s v
+                if encMsgOk v ENC_OPEN_HDR = 1 then encOpen s qemuBar v
                 msgRelease v
+        if esG s SS_USED = 1 && esG s SS_BACKEND = ENC_BACKEND_QEMU then encDrainQemu s

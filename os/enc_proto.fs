@@ -17,6 +17,7 @@ module EncProto
 let ENC_BACKEND_AUTO = 0
 let ENC_BACKEND_SW = 1
 let ENC_BACKEND_VDENC = 2
+let ENC_BACKEND_QEMU = 4
 
 let ENC_FMT_NV12 = 3        // Y plane then interleaved UV, both at Stride
 let ENC_FMT_BGRA = 2        // COMP_FMT_ARGB8888PM / XRGB8888 (alpha ignored)
