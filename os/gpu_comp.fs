@@ -202,6 +202,7 @@ type private ParentSurface =
 type private GpuSurfaceState = {
     Surfaces: KPtr
     Clients: GpuServerClient[]
+    RenderSeam: RenderTable
     Renderer: GtSurfacePort option
     Parent: ParentSurface option
     mutable Width: int
@@ -247,6 +248,7 @@ type private GpuSurfaceState = {
 let private gpuSurfaceState surfaces clients console renderer applicationDesktop parent width height shell =
     { Surfaces = surfaces
       Clients = clients
+      RenderSeam = renderTableCreate clients.Length
       Renderer = renderer
       Parent = parent
       Width = width
@@ -675,7 +677,7 @@ let private gpuTypedMsg payload length size hdr =
 
 // Clear RGB and output grant, then tag/RGB and two signed XY pairs
 // (three for triangles). A clip, triangle and two fills fit in 64 bytes.
-let private gpuRenderBatch buf payload length =
+let private gpuRenderBatch (seam: RenderTable) (client: int) buf payload length =
     let clear = kRd32 payload 4<bytes>
     let mutable offset = 12
     let mutable count = 0
@@ -722,7 +724,7 @@ let private gpuRenderBatch buf payload length =
                 offset <- offset + 4
                 Rbt.Renderer.Virgl.Glyph (x a, y a, x b, y b, kRd32 p 12<bytes>, rgb)
             else Rbt.Renderer.Virgl.FillRect (x a, y a, x b, y b, rgb))
-        vgpuRenderSolids buf clear commands
+        vgpuRenderSolidsFor seam client buf clear commands
 
 let private gpuEventRing (state: GpuSurfaceState) sid =
     let owner = gpuSurfGet state sid 7
@@ -1427,6 +1429,7 @@ let private gpuServe (state: GpuSurfaceState) owner length =
     let port = client.Port
     if length = ENDPOINT_CLOSED then
         client.Retired <- true
+        vgpuRetireRenderClient state.RenderSeam (owner - 1) |> ignore
         gpuCliDropSurfaces state owner
         gpuCloseServerPort port
         if client.Sender > 0 then
@@ -1445,6 +1448,7 @@ let private gpuServe (state: GpuSurfaceState) owner length =
         elif length < 4 || length > 64 || length &&& 3 <> 0 then
             // Invalid framing has no recoverable next-record boundary.
             client.Retired <- true
+            vgpuRetireRenderClient state.RenderSeam (owner - 1) |> ignore
             gpuCliDropSurfaces state owner
             gpuCloseServerPort port
         else
@@ -1459,7 +1463,7 @@ let private gpuServe (state: GpuSurfaceState) owner length =
                         if op = drawSolids then
                             let ok =
                                 port.Render && state.Parent.IsNone && length >= 12 && grant <> 0 &&
-                                kRd32 payload 8<bytes> = grant && gpuRenderBatch grant payload length
+                                kRd32 payload 8<bytes> = grant && gpuRenderBatch state.RenderSeam (owner - 1) grant payload length
                             if grant <> 0 then bufRelease grant
                             if ok then 1 else 0
                         elif port.Render then
@@ -1948,6 +1952,7 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
                     Server.request state.Frame true
                     match launched with
                     | Some port ->
+                        renderResetClient state.RenderSeam slot |> ignore
                         clients.[slot] <- { Port = port; Sender = 0; Retired = false }
                         events.[slot] <- gpuRecv input slot (endpointRecvEvent port.Request)
                         wait <- combine ()
@@ -1958,6 +1963,7 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
             procCheckpoint () |> ignore
         for i = 0 to clients.Length - 1 do
             if not clients.[i].Retired then
+                vgpuRetireRenderClient state.RenderSeam i |> ignore
                 gpuCliDropSurfaces state (i + 1)
                 gpuCloseServerPort clients.[i].Port
         Option.iter (fun (layer: Shell.Layer) -> Shell.disposeDesktop layer) state.Layer

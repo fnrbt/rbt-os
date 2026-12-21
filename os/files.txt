@@ -64,6 +64,7 @@ fakegpu/regs/intel_regs.fs
 os/font.fs
 ../rbt-renderer/PixelRaster.fs
 ../rbt-renderer/Virgl.fs
+os/gpu_render_seam.fs
 os/gpu_virtio.fs
 os/intel_vbt.fs
 os/gpu_intel.fs

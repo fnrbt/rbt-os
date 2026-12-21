@@ -561,6 +561,7 @@ let private gfxLoadRenderer worker =
 
 let private gfxRenderProbeClient (port, rejectPort, renderPort, mode, renderEnv) =
     bufCapStrict ()
+    gfxProbeReport "render seam" (vgpuCheckRenderSeam ())
     let renderer = Option.map gfxLoadRenderer renderEnv
     let client = gpuOpen port
     let wrong = gpuOpen rejectPort

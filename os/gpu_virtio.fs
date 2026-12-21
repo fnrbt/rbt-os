@@ -305,67 +305,243 @@ let private vgpuGlyph target ch rgb =
             let ink = if row &&& (128 >>> x) <> 0 then 0xff000000 ||| rgb else 0
             kWr32 target ((y * fontW + x) * 4<bytes>) ink
 
-let vgpuRenderSolids buf clear (commands: Solid[]) =
+let private vgpuRetireRelease (info: RenderReleaseInfo) =
+    if info.DeviceId <> 0 && info.HadPendingDma then
+        putS "[VIRGL] retired resource with pending DMA id="
+        putd info.DeviceId
+        nl ()
+
+let vgpuRetireRenderClient (seam: RenderTable) (client: int) =
+    let count = renderRetireClient seam client vgpuRetireRelease
+    if count > 0 then
+        putS "[VIRGL] retired client "
+        putd client
+        putS " resources="
+        putd count
+        nl ()
+    count
+
+let vgpuRenderSolidsFor (seam: RenderTable) (client: int) buf clear (commands: Solid[]) =
     let bytes = 160 * 120 * 4<bytes>
     let sources = vgpuTextureBytes commands
     if not vgpuControlLive || not vgpuVirgl || sources < 0<bytes> ||
        bufLen buf < int bytes || bufRefs buf <> 2 then false
     else
-        // Never expose a client page to DMA. Readback and all sampler
-        // resources own disjoint slices of a single zeroed allocation.
-        let pages = bytesToPagesCeil (bytesI64 (bytes + sources))
-        let fb = vqAllocPages pages
-        if kIsNull fb then false
+        let streamWords = solidWords clear commands
+        let streamBytes = streamWords.Length * 4
+        let vertBytes = commands.Length * 6 * 32
+        let targetReq =
+            { Target = RENDER_TARGET_TEX2D
+              Format = RENDER_FMT_BGRA8_UNORM
+              Bind = RENDER_BIND_RENDER_TARGET ||| RENDER_BIND_SCANOUT
+              Width = 160
+              Height = 120
+              ByteSize = int bytes }
+        let vertReq =
+            { Target = RENDER_TARGET_BUFFER
+              Format = RENDER_FMT_R8_UNORM
+              Bind = RENDER_BIND_VERTEX_BUFFER
+              Width = vertBytes
+              Height = 1
+              ByteSize = vertBytes }
+        let struct (trc, targetHandle) = renderCreate seam client targetReq 0
+        if trc <> RENDER_OK then false
         else
-            let cmd = vgpu3dStart 0x200 1
-            kZero (kAdd cmd 24<bytes>) 72<bytes>
-            kWr32 cmd 24<bytes> 3
-            kWr32 cmd 32<bytes> 0x544252
-            let context = vgpu3dFinish 96<bytes>
-            let target = context && vgpu3dResource 3 2 1 0x40002 160 120
-            let vertices = target && vgpu3dResource 4 0 64 16 (commands.Length * 6 * 32) 1
-            let mutable ready = vertices && vgpuAttach 3 fb bytes && vgpu3dBind 3 && vgpu3dBind 4
-            let mutable last = if vertices then 4 elif target then 3 else 2
-            let mutable source = kAdd fb bytes
-            let mutable offset = 0
-            let upload w h =
-                let id = last + 1
-                let len = w * h * 4<bytes>
-                ready <- vgpu3dResource id 2 1 8 w h  // B8G8R8A8_UNORM, SAMPLER_VIEW
-                if ready then
-                    last <- id
-                    ready <- vgpuAttach id source len && vgpu3dBind id && vgpu3dTransfer 0x205 id w h
-                    source <- kAdd source len
-            for command in commands do
-                if ready then
-                    match command with
-                    | Image (_,_,_,_,w,h) ->
+            let struct (vrc, vertexHandle) = renderCreate seam client vertReq 0
+            if vrc <> RENDER_OK then
+                renderDestroy seam client targetHandle (fun _ -> ()) |> ignore
+                false
+            else
+                let pages = bytesToPagesCeil (bytesI64 (bytes + sources))
+                let fb = vqAllocPages pages
+                if kIsNull fb then
+                    renderDestroy seam client vertexHandle (fun _ -> ()) |> ignore
+                    renderDestroy seam client targetHandle (fun _ -> ()) |> ignore
+                    false
+                else
+                    // Never expose a client page to DMA. Readback and all sampler
+                    // resources own disjoint slices of a single zeroed allocation.
+                    let texHandles = Array.create commands.Length -1
+                    let mutable texCount = 0
+                    let cmd = vgpu3dStart 0x200 1
+                    kZero (kAdd cmd 24<bytes>) 72<bytes>
+                    kWr32 cmd 24<bytes> 3
+                    kWr32 cmd 32<bytes> 0x544252
+                    let context = vgpu3dFinish 96<bytes>
+                    let target = context && vgpu3dResource 3 2 (renderVirglFormat RENDER_FMT_BGRA8_UNORM) 0x40002 160 120
+                    let vertices = target && vgpu3dResource 4 0 (renderVirglFormat RENDER_FMT_R8_UNORM) 16 vertBytes 1
+                    let mutable ready = vertices && vgpuAttach 3 fb bytes && vgpu3dBind 3 && vgpu3dBind 4
+                    let mutable last = if vertices then 4 elif target then 3 else 2
+                    let mutable source = kAdd fb bytes
+                    let mutable offset = 0
+                    let upload w h srcBytes isImage =
                         let len = w * h * 4<bytes>
-                        vgpuCopyGrant true buf offset source len
-                        offset <- offset + int len
-                        upload w h
-                    | Glyph (_,_,_,_,ch,rgb) ->
-                        vgpuGlyph source ch rgb
-                        upload fontW fontH
-                    | _ -> ()
-            let ok = ready && vgpu3dSubmit (solidWords clear commands) && vgpu3dTransfer 0x206 3 160 120
-            if ok then vgpuCopyGrant false buf 0 fb bytes
-            let mutable closed = not context
-            if context && vgpuControlLive then
-                vgpu3dStart 0x201 1 |> ignore
-                closed <- vgpu3dFinish 24<bytes>
-            // Teardown even after a partial upload. Do not recycle the shared
-            // allocation while any backing may still be attached, nor reuse
-            // context/resource IDs after a teardown failure.
-            let mutable detached = true
-            for id = 3 to last do
-                if not (vgpuReleaseResource id kptrNull 0<pages>) then
-                    if id <> 4 then detached <- false
-                    closed <- false
-            if detached then pageFreeContiguousK fb pages
-            if not closed then vgpuVirgl <- false
-            if ok && closed then putS "[VIRGL] draw fenced readback PASS\n"
-            ok && closed
+                        let texReq =
+                            { Target = RENDER_TARGET_TEX2D
+                              Format = RENDER_FMT_BGRA8_UNORM
+                              Bind = RENDER_BIND_SAMPLER_VIEW
+                              Width = w
+                              Height = h
+                              ByteSize = int len }
+                        let struct (rc, texHandle) = renderCreate seam client texReq 0
+                        if rc <> RENDER_OK then
+                            ready <- false
+                        else
+                            texHandles.[texCount] <- texHandle
+                            texCount <- texCount + 1
+                            let upReq =
+                                { Handle = texHandle
+                                  Offset = 0
+                                  Length = int len
+                                  SrcBytes = srcBytes
+                                  RowStride = w * 4
+                                  Width = w
+                                  Height = h }
+                            if renderBeginUpload seam client upReq <> RENDER_OK then
+                                ready <- false
+                            else
+                                if isImage then
+                                    vgpuCopyGrant true buf offset source len
+                                    offset <- offset + int len
+                                let id = last + 1
+                                ready <- vgpu3dResource id 2 (renderVirglFormat RENDER_FMT_BGRA8_UNORM) 8 w h
+                                if ready then
+                                    last <- id
+                                    ready <- vgpuAttach id source len && vgpu3dBind id && vgpu3dTransfer 0x205 id w h
+                                    source <- kAdd source len
+                                renderEndUpload seam client texHandle |> ignore
+                    for command in commands do
+                        if ready then
+                            match command with
+                            | Image (_,_,_,_,w,h) ->
+                                upload w h (bufLen buf - offset) true
+                            | Glyph (_,_,_,_,ch,rgb) ->
+                                let len = fontW * fontH * 4<bytes>
+                                vgpuGlyph source ch rgb
+                                upload fontW fontH (int len) false
+                            | _ -> ()
+                    let mutable drawOk = false
+                    if ready then
+                        let drawReq =
+                            { TargetHandle = targetHandle
+                              VertexHandle = vertexHandle
+                              ClearRgb = clear
+                              CommandCount = commands.Length
+                              StreamBytes = streamBytes }
+                        if renderBeginDraw seam client drawReq = RENDER_OK then
+                            drawOk <- vgpu3dSubmit streamWords
+                            renderEndDraw seam client targetHandle |> ignore
+                    let mutable ok = false
+                    let mutable activeFence = 0L
+                    if drawOk then
+                        let presentReq =
+                            { Handle = targetHandle
+                              Offset = 0
+                              Length = int bytes
+                              Stride = 160 * 4
+                              Format = RENDER_FMT_BGRA8_UNORM }
+                        let struct (prc, fence) = renderAcquirePresent seam client presentReq
+                        if prc = RENDER_OK then
+                            activeFence <- fence
+                            let transferred = vgpu3dTransfer 0x206 3 160 120
+                            if transferred then
+                                vgpuCopyGrant false buf 0 fb bytes
+                                ok <- renderReleaseFence seam client targetHandle fence = RENDER_OK
+                                if ok then activeFence <- 0L
+                    let mutable closed = not context
+                    if context && vgpuControlLive then
+                        vgpu3dStart 0x201 1 |> ignore
+                        closed <- vgpu3dFinish 24<bytes>
+                    // Teardown even after a partial upload. Do not recycle the shared
+                    // allocation while any backing may still be attached, nor reuse
+                    // context/resource IDs after a teardown failure.
+                    let mutable detached = true
+                    for id = 3 to last do
+                        if not (vgpuReleaseResource id kptrNull 0<pages>) then
+                            if id <> 4 then detached <- false
+                            closed <- false
+                    if detached then
+                        pageFreeContiguousK fb pages
+                        if activeFence <> 0L then
+                            renderReleaseFence seam client targetHandle activeFence |> ignore
+                        for i = texCount - 1 downto 0 do
+                            if texHandles.[i] >= 0 then
+                                renderDestroy seam client texHandles.[i] (fun _ -> ()) |> ignore
+                        renderDestroy seam client vertexHandle (fun _ -> ()) |> ignore
+                        renderDestroy seam client targetHandle (fun _ -> ()) |> ignore
+                    else
+                        vgpuRetireRenderClient seam client |> ignore
+                    if not closed then vgpuVirgl <- false
+                    if ok && closed then putS "[VIRGL] draw fenced readback PASS\n"
+                    ok && closed
+
+let vgpuRenderSolids buf clear (commands: Solid[]) =
+    let seam = renderTableCreate 1
+    vgpuRenderSolidsFor seam 0 buf clear commands
+
+// Exercise the render-grant seam in-guest (works in both software and VirGL runs).
+let vgpuCheckRenderSeam () =
+    let seam = renderTableCreate 2
+    let texReq w h fmt =
+        { Target = RENDER_TARGET_TEX2D
+          Format = fmt
+          Bind = RENDER_BIND_RENDER_TARGET ||| RENDER_BIND_SAMPLER_VIEW
+          Width = w
+          Height = h
+          ByteSize = w * h * 4 }
+    let struct (rc0, h0) = renderCreate seam 0 (texReq 16 16 RENDER_FMT_BGRA8_UNORM) 10
+    let struct (rc0Extra, h0Extra) = renderCreate seam 0 (texReq 16 16 RENDER_FMT_BGRA8_UNORM) 11
+    let struct (rc1, h1) = renderCreate seam 1 (texReq 16 16 RENDER_FMT_BGRA8_UNORM) 20
+    let crossDenied =
+        rc0 = RENDER_OK && rc0Extra = RENDER_OK && rc1 = RENDER_OK &&
+        renderDeviceId seam 0 h0 <> renderDeviceId seam 1 h1 &&
+        renderDeviceId seam 1 h0Extra = 0 &&
+        renderDestroy seam 1 h0Extra (fun _ -> ()) = RENDER_ERR_BAD_HANDLE
+    let mutable releases = 0
+    let countRelease (_: RenderReleaseInfo) = releases <- releases + 1
+    let destroyed =
+        renderDestroy seam 0 h0Extra countRelease = RENDER_OK &&
+        renderDestroy seam 0 h0 countRelease = RENDER_OK && releases = 2
+    let struct (rc0b, h0b) = renderCreate seam 0 (texReq 16 16 RENDER_FMT_BGRA8_UNORM) 12
+    let staleDenied =
+        destroyed && rc0b = RENDER_OK && h0b <> h0 &&
+        renderDeviceId seam 0 h0 = 0 &&
+        renderDeviceId seam 1 h0b = 0 &&
+        renderDestroy seam 0 h0 countRelease = RENDER_ERR_BAD_HANDLE
+    let badFormat =
+        renderCreate seam 0 (texReq 16 16 99) 13 = struct (RENDER_ERR_BAD_FORMAT, -1)
+    let badDims =
+        renderCreate seam 0 { texReq 16 16 RENDER_FMT_BGRA8_UNORM with Width = RENDER_MAX_WIDTH + 1 } 14 =
+            struct (RENDER_ERR_BAD_DIMS, -1)
+    let oobUpload =
+        renderBeginUpload seam 0
+            { Handle = h0b; Offset = 1000; Length = 64; SrcBytes = 64
+              RowStride = 64; Width = 16; Height = 1 } = RENDER_ERR_BAD_BOUNDS &&
+        seam.PendingDmaCount = 0
+    let presentReq =
+        { Handle = h0b; Offset = 0; Length = 16 * 16 * 4; Stride = 16 * 4; Format = RENDER_FMT_BGRA8_UNORM }
+    let struct (prc, fence) = renderAcquirePresent seam 0 presentReq
+    let fenceOk =
+        prc = RENDER_OK && fence > 0L &&
+        not (renderCanReuse seam 0 h0b) &&
+        renderBeginUpload seam 0
+            { Handle = h0b; Offset = 0; Length = 16 * 16 * 4; SrcBytes = 16 * 16 * 4
+              RowStride = 16 * 4; Width = 16; Height = 16 } = RENDER_ERR_FENCE_BUSY &&
+        renderReleaseFence seam 0 h0b (fence + 1L) = RENDER_ERR_BAD_FENCE &&
+        renderReleaseFence seam 0 h0b fence = RENDER_OK &&
+        renderCanReuse seam 0 h0b
+    let mutable retired0 = 0
+    let retiredOk =
+        renderRetireClient seam 0 (fun _ -> retired0 <- retired0 + 1) = 1 &&
+        retired0 = 1 &&
+        renderRetireClient seam 0 (fun _ -> retired0 <- retired0 + 1) = 0 &&
+        retired0 = 1 &&
+        renderCanReuse seam 1 h1 &&
+        renderDestroy seam 1 h1 countRelease = RENDER_OK &&
+        releases = 3 &&
+        seam.LiveResources = 0 &&
+        seam.PendingDmaCount = 0
+    crossDenied && staleDenied && badFormat && badDims && oobUpload && fenceOk && retiredOk
 
 // Compare the entire readback with the CPU pixel rules, including clipped
 // texture coordinates and transparent glyph holes. The second frame reuses
