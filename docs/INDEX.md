@@ -48,7 +48,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
   - Kernel has no ELF/PE/`BLV4SNAP` loader policy; launchers map `CodeRx`, `DualCodeWx` (host RW alias / guest RX-only hardware W^X), and `PrivateRwNx` pages and handle `syscall` traps.
 - **Browser Document VM (`BLV4SNAP`)** (owned by the `browser` repo: `browser/platform/src/SnapshotLoader.fs`): unified F# HTML/CSS/DOM/layout/paint + JS + Wasm heap with `ImportSlots` syscall trampolines.
 - **Freestanding C runtime (`user/libc`)** ([`user/libc/build.sh`](../user/libc/build.sh), [`user/libc/runtime.c`](../user/libc/runtime.c)): portable musl subset (zero Linux syscall emulation) currently linking the isolated `rbt-media` AVIF/JXL/video worker ([`user/media/`](../user/media/)).
-- **`.NET` on `rbt-os`** (planned design note): CoreCLR / NativeAOT as an ordinary ring-3 package over `UmSandbox` (requires multi-thread shared CR3 + `futex`, dynamic page `protect` + `#PF` upcall, W^X commit), minimal capability PAL, `AssemblyLoadContext` over `Packages/1`, and capability-backed `System.Native` (`VfsScope`, `netsvc`).
+- [dotnet-on-rbt.md](dotnet-on-rbt.md) — CoreCLR / NativeAOT as an ordinary ring-3 package over `UmSandbox` (multi-thread shared CR3 + `futex`, dynamic page `protect` + `#PF` upcall, W^X commit), minimal capability PAL, `AssemblyLoadContext` over `Packages/1`, and capability-backed `System.Native` (`VfsScope`, `netsvc`).
 
 ## 6. Graphics, Compositor, Input, Audio & Media
 - [native-apps-and-graphics.md](native-apps-and-graphics.md) — native F# apps, Home/nested desktops, recursive graphics, display vs. render grants.

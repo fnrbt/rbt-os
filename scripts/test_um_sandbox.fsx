@@ -376,6 +376,325 @@ let testDeepCascade () =
     revokeDomain chain.[1]
     check "root usage unchanged after second revoke" (root.UsedPages = 2 && root.UsedSandboxes = 1)
 
+// ---------------------------------------------------------------------------
+// 8. Multi-thread shared CR3, thread budgets, and lifecycle conservation
+// ---------------------------------------------------------------------------
+let testThreadsAndBudgets () =
+    // Default maxThreads = max 1 (maxSandboxes * 8)
+    let rDef = createRoot 40 2
+    check "default maxThreads = max(1, 2*8)" (rDef.MaxThreads = 16 && rDef.UsedThreads = 0)
+    let rZero = createRoot 40 0
+    check "default maxThreads when maxSandboxes=0" (rZero.MaxThreads = 1)
+
+    // derive caps threads to parent's remaining thread budget
+    let rTight = createRootWithThreads 40 4 5
+    check "custom maxThreads" (rTight.MaxThreads = 5)
+    let cCap = expectOk "derive capped threads" (derive rTight 10 2 deriveAndSpawn)
+    check "child threads capped to parent remaining (5)" (cCap.MaxThreads = 5 && rTight.UsedThreads = 5)
+    let cZero = expectOk "derive when parent threads exhausted" (derive rTight 10 1 spawnOnly)
+    check "second child gets 0 threads" (cZero.MaxThreads = 0 && rTight.UsedThreads = 5)
+    revokeDomain cZero
+    revokeDomain cCap
+    check "parent threads restored after revoke" (rTight.UsedThreads = 0)
+
+    // deriveWithThreads explicit budget + errors
+    expectErr "negative maxThreads rejected" Denied (deriveWithThreads rTight 1 1 -1 noRights)
+    expectErr "maxThreads over parent budget" BudgetExceeded (deriveWithThreads rTight 1 1 6 noRights)
+    let dA = expectOk "deriveWithThreads dA" (deriveWithThreads rTight 16 2 3 fullRights)
+    let dB = expectOk "deriveWithThreads dB" (deriveWithThreads rTight 16 2 2 fullRights)
+    check "rTight used threads = 5" (rTight.UsedThreads = 5)
+
+    let code = { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0x90uy; 0xC3uy |] }
+    let data = { UserVa = dataBase; Pages = 1; Kind = PrivateRwNx; InitialBytes = None }
+    let sb = expectOk "spawn mt sb" (spawn dA [| code; data |] codeBase defaultStackVa)
+
+    // Invalid entry / stack checks
+    expectErr "spawnThread unmapped entry" InvalidAddress (spawnThread sb (codeBase + page) dataBase 0L)
+    expectErr "spawnThread non-exec entry" InvalidAddress (spawnThread sb dataBase dataBase 0L)
+    expectErr "spawnThread unaligned stack (8)" InvalidAddress (spawnThread sb codeBase (dataBase + 8L) 0L)
+    expectErr "spawnThread unaligned stack (1)" InvalidAddress (spawnThread sb codeBase (dataBase + 1L) 0L)
+    expectErr "spawnThread non-writable stack" InvalidAddress (spawnThread sb codeBase codeBase 0L)
+    expectErr "spawnThread unmapped stack" InvalidAddress (spawnThread sb codeBase (dataBase + page) 0L)
+
+    // Spawn up to MaxThreads (3)
+    let t1 = expectOk "spawn t1" (spawnThread sb codeBase dataBase 11L)
+    let t2 = expectOk "spawn t2" (spawnThread sb codeBase (dataBase + 256L) 22L)
+    let t3 = expectOk "spawn t3" (spawnThread sb codeBase (dataBase + 512L) 33L)
+    check "t1 fields" (t1.Id = 1 && t1.Arg0 = 11L && t1.State = ThreadState.Ready && t1.Generation = sb.Generation)
+    check "t2/t3 unique ids" (t2.Id = 2 && t3.Id = 3)
+    check "dA usedThreads = 3" (dA.UsedThreads = 3 && sb.LiveThreadCount = 3)
+    expectErr "spawnThread budget exceeded" BudgetExceeded (spawnThread sb codeBase (dataBase + 768L) 44L)
+
+    // exitThread returns budget and is idempotent
+    exitThread t2 9L
+    exitThread t2 99L
+    check "t2 exited with first code" (t2.State = ThreadState.Exited 9L)
+    check "dA usedThreads = 2 after exit" (dA.UsedThreads = 2 && sb.LiveThreadCount = 2)
+
+    // Reparent sandbox with 2 live threads into dB (MaxThreads = 2) succeeds and transfers accounting
+    let bCap = expectOk "mint bCap" (mintAdopt dB 10 2 true)
+    expectOk "reparent sb with live threads" (reparentSandbox sb bCap)
+    check "dA usedThreads = 0 after reparent" (dA.UsedThreads = 0)
+    check "dB usedThreads = 2 after reparent" (dB.UsedThreads = 2)
+
+    // Reparent sandbox exceeding target thread budget fails
+    let dTiny = expectOk "deriveWithThreads dTiny" (deriveWithThreads (createRootWithThreads 20 2 1) 10 1 1 fullRights)
+    let tinyCap = expectOk "mint tinyCap" (mintAdopt dTiny 10 1 true)
+    expectErr "reparentSandbox over target thread budget" BudgetExceeded (reparentSandbox sb tinyCap)
+    check "tinyCap not consumed" (not tinyCap.Used)
+
+    // kill deterministically kills & reaps all remaining live threads and returns budget
+    kill sb
+    check "t1 killed by sandbox kill" (t1.State = ThreadState.Killed)
+    check "t2 stays Exited 9L" (t2.State = ThreadState.Exited 9L)
+    check "t3 killed by sandbox kill" (t3.State = ThreadState.Killed)
+    check "dB usedThreads returned after kill" (dB.UsedThreads = 0 && sb.LiveThreadCount = 0)
+    expectErr "spawnThread on killed sandbox" Revoked (spawnThread sb codeBase dataBase 0L)
+
+    // revokeDomain kills threads and conserves parent UsedThreads
+    let root2 = createRootWithThreads 40 4 10
+    let sub = expectOk "deriveWithThreads sub" (deriveWithThreads root2 20 2 6 fullRights)
+    let sb2 = expectOk "spawn sb2" (spawn sub [| code; data |] codeBase defaultStackVa)
+    let ts1 = expectOk "spawn ts1" (spawnThread sb2 codeBase dataBase 1L)
+    let ts2 = expectOk "spawn ts2" (spawnThread sb2 codeBase (dataBase + 128L) 2L)
+    check "sub usedThreads = 2" (sub.UsedThreads = 2)
+    revokeDomain sub
+    check "ts1/ts2 killed by revokeDomain" (ts1.State = ThreadState.Killed && ts2.State = ThreadState.Killed)
+    check "sub usedThreads zeroed" (sub.UsedThreads = 0)
+    check "root2 usedThreads restored" (root2.UsedThreads = 0)
+
+    // handover preserves promoted child's UsedThreads and inherits current's MaxThreads
+    let rHo = createRootWithThreads 60 6 12
+    let cur = expectOk "deriveWithThreads cur" (deriveWithThreads rHo 40 4 10 fullRights)
+    let heir = expectOk "deriveWithThreads heir" (deriveWithThreads cur 20 2 4 spawnOnly)
+    let sib = expectOk "deriveWithThreads sib" (deriveWithThreads cur 10 1 3 spawnOnly)
+    let sibSb = expectOk "spawn sibSb" (spawn sib [| code; data |] codeBase defaultStackVa)
+    let sibTh = expectOk "spawn sibTh" (spawnThread sibSb codeBase dataBase 0L)
+    let heirSb = expectOk "spawn heirSb" (spawn heir [| code; data |] codeBase defaultStackVa)
+    let heirTh = expectOk "spawn heirTh" (spawnThread heirSb codeBase dataBase 0L)
+    expectOk "handover with threads" (handover cur heir)
+    check "sibTh killed on handover" (sibTh.State = ThreadState.Killed)
+    check "heirTh alive on handover" (heirTh.State = ThreadState.Ready)
+    check "heir inherited cur MaxThreads" (heir.MaxThreads = 10 && heir.UsedThreads = 1)
+    check "cur usedThreads cleared" (cur.UsedThreads = 0)
+    check "rHo usedThreads unchanged (10)" (rHo.UsedThreads = 10)
+
+// ---------------------------------------------------------------------------
+// 9. futexWait / futexWake
+// ---------------------------------------------------------------------------
+let testFutex () =
+    let root = createRootWithThreads 32 4 8
+    let code = { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0xC3uy |] }
+    let data = { UserVa = dataBase; Pages = 1; Kind = PrivateRwNx; InitialBytes = None }
+    let sb = expectOk "spawn futex sb" (spawn root [| code; data |] codeBase defaultStackVa)
+    let otherSb = expectOk "spawn other sb" (spawn root [| code; data |] codeBase defaultStackVa)
+
+    let t1 = expectOk "ft1" (spawnThread sb codeBase dataBase 1L)
+    let t2 = expectOk "ft2" (spawnThread sb codeBase (dataBase + 64L) 2L)
+    let t3 = expectOk "ft3" (spawnThread sb codeBase (dataBase + 128L) 3L)
+
+    let futexVa = dataBase + 256L
+    let otherVa = dataBase + 260L
+    // Store little-endian 0x0000002A (42)
+    expectOk "write futex word" (writeGuest sb futexVa [| 42uy; 0uy; 0uy; 0uy |] 0 4)
+    expectOk "write other futex word" (writeGuest sb otherVa [| 7uy; 0uy; 0uy; 0uy |] 0 4)
+
+    // Value mismatch does not park
+    let noPark = expectOk "futexWait mismatch" (futexWait sb t1 futexVa 99)
+    check "mismatch returns false and stays Ready" (not noPark && t1.State = ThreadState.Ready)
+
+    // Unaligned / unmapped / wrong-sandbox rejected
+    expectErr "futexWait unaligned" InvalidAddress (futexWait sb t1 (futexVa + 2L) 42)
+    expectErr "futexWake unaligned" InvalidAddress (futexWake sb (futexVa + 1L) 1)
+    expectErr "futexWait unmapped" InvalidAddress (futexWait sb t1 (dataBase + page) 0)
+    expectErr "futexWait cross-sandbox thread" Denied (futexWait otherSb t1 futexVa 42)
+
+    // Guard page (NoAccess) blocks futexWait read
+    expectOk "guard futex page" (protectPages sb dataBase 1 NoAccess)
+    expectErr "futexWait on NoAccess denied" Denied (futexWait sb t1 futexVa 42)
+    expectOk "unguard futex page" (protectPages sb dataBase 1 ReadWrite)
+
+    // Matching value parks all 3 threads
+    check "t1 parks on futexVa" (expectOk "wait t1" (futexWait sb t1 futexVa 42) && t1.State = ThreadState.BlockedOnFutex futexVa)
+    check "t2 parks on futexVa" (expectOk "wait t2" (futexWait sb t2 futexVa 42) && t2.State = ThreadState.BlockedOnFutex futexVa)
+    check "t3 parks on otherVa" (expectOk "wait t3" (futexWait sb t3 otherVa 7) && t3.State = ThreadState.BlockedOnFutex otherVa)
+
+    // Already blocked rejected
+    expectErr "futexWait already blocked" Denied (futexWait sb t1 futexVa 42)
+
+    // Single wake wakes only 1 waiter on futexVa
+    let w1 = expectOk "futexWake 1" (futexWake sb futexVa 1)
+    check "single wake returns 1" (w1 = 1 && t1.State = ThreadState.Ready && t2.State = ThreadState.BlockedOnFutex futexVa && t3.State = ThreadState.BlockedOnFutex otherVa)
+
+    // Broadcast wake wakes remaining waiter on futexVa, not otherVa
+    let wAll = expectOk "futexWake broadcast" (futexWake sb futexVa 10)
+    check "broadcast wake returns 1" (wAll = 1 && t2.State = ThreadState.Ready && t3.State = ThreadState.BlockedOnFutex otherVa)
+
+    // Wake with maxWake <= 0 wakes 0
+    check "maxWake=0 returns 0" (expectOk "wake 0" (futexWake sb otherVa 0) = 0 && t3.State = ThreadState.BlockedOnFutex otherVa)
+
+    // Exit while blocked is clean and releases thread budget
+    exitThread t3 55L
+    check "exited blocked thread" (t3.State = ThreadState.Exited 55L && root.UsedThreads = 2)
+    expectErr "futexWait on exited thread" Revoked (futexWait sb t3 futexVa 42)
+    check "wake after exit returns 0" (expectOk "wake exited" (futexWake sb otherVa 10) = 0)
+
+    // Wake/wait on killed sandbox return Revoked
+    kill sb
+    expectErr "futexWait on killed sandbox" Revoked (futexWait sb t1 futexVa 42)
+    expectErr "futexWake on killed sandbox" Revoked (futexWake sb futexVa 1)
+
+// ---------------------------------------------------------------------------
+// 10. protectPages & W^X enforcement
+// ---------------------------------------------------------------------------
+let testProtectPages () =
+    let root = createRoot 32 4
+    let segs = [|
+        { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0x90uy; 0xC3uy |] }
+        { UserVa = dualBase; Pages = 1; Kind = DualCodeWx; InitialBytes = Some [| 0xCCuy |] }
+        { UserVa = dataBase; Pages = 2; Kind = PrivateRwNx; InitialBytes = Some [| 0x11uy; 0x22uy |] }
+    |]
+    let sb = expectOk "spawn prot sb" (spawn root segs codeBase defaultStackVa)
+    let buf = Array.zeroCreate<byte> 2
+
+    // W^X: reject CodeRx -> ReadWrite and DualCodeWx -> ReadWrite
+    expectErr "CodeRx->ReadWrite denied" Denied (protectPages sb codeBase 1 ReadWrite)
+    expectErr "DualCodeWx->ReadWrite denied" Denied (protectPages sb dualBase 1 ReadWrite)
+
+    // Validation errors
+    expectErr "protectPages zero pages" InvalidAddress (protectPages sb dataBase 0 ReadOnly)
+    expectErr "protectPages unaligned" InvalidAddress (protectPages sb (dataBase + 8L) 1 ReadOnly)
+    expectErr "protectPages unmapped" InvalidAddress (protectPages sb (codeBase + page) 1 ReadOnly)
+    expectErr "protectPages partial unmapped" InvalidAddress (protectPages sb dataBase 3 ReadOnly)
+
+    // NoAccess guard page blocks readGuest & writeGuest
+    expectOk "protect NoAccess" (protectPages sb dataBase 1 NoAccess)
+    expectErr "readGuest on NoAccess denied" Denied (readGuest sb dataBase buf 0 2)
+    expectErr "writeGuest on NoAccess denied" Denied (writeGuest sb dataBase [| 9uy |] 0 1)
+    // Second page remains ReadWrite
+    expectOk "writeGuest on unguarded page2" (writeGuest sb (dataBase + page) [| 0x77uy |] 0 1)
+
+    // ReadOnly allows readGuest, blocks writeGuest
+    expectOk "protect ReadOnly" (protectPages sb dataBase 1 ReadOnly)
+    expectOk "readGuest on ReadOnly ok" (readGuest sb dataBase buf 0 2)
+    check "ReadOnly preserved bytes" (buf = [| 0x11uy; 0x22uy |])
+    expectErr "writeGuest on ReadOnly denied" Denied (writeGuest sb dataBase [| 9uy |] 0 1)
+
+    // ReadWrite restores both
+    expectOk "protect ReadWrite" (protectPages sb dataBase 1 ReadWrite)
+    expectOk "writeGuest restored" (writeGuest sb dataBase [| 0xABuy; 0xCDuy |] 0 2)
+    expectOk "readGuest restored" (readGuest sb dataBase buf 0 2)
+    check "ReadWrite updated bytes" (buf = [| 0xABuy; 0xCDuy |])
+
+    // ExecRead allows readGuest & execution checks, blocks writeGuest
+    expectOk "protect ExecRead" (protectPages sb dataBase 1 ExecRead)
+    expectOk "readGuest on ExecRead ok" (readGuest sb dataBase buf 0 2)
+    expectErr "writeGuest on ExecRead denied" Denied (writeGuest sb dataBase [| 1uy |] 0 1)
+    expectOk "registerFaultUpcall on ExecRead data page ok" (registerFaultUpcall sb dataBase)
+    expectOk "restore data page to ReadWrite" (protectPages sb dataBase 1 ReadWrite)
+
+    // Protect on killed sandbox returns Revoked
+    kill sb
+    expectErr "protectPages revoked" Revoked (protectPages sb dataBase 1 ReadOnly)
+
+// ---------------------------------------------------------------------------
+// 11. registerFaultUpcall & recursive #PF guard
+// ---------------------------------------------------------------------------
+let testFaultUpcall () =
+    let root = createRoot 16 2
+    let code = { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0x90uy |] }
+    let data = { UserVa = dataBase; Pages = 1; Kind = PrivateRwNx; InitialBytes = None }
+    let sb = expectOk "spawn fault sb" (spawn root [| code; data |] codeBase defaultStackVa)
+
+    // No handler registered -> PropagateFault
+    check "no upcall propagates" (simulateFaultDelivery sb (dataBase + 16L) 4L = PropagateFault)
+
+    // Non-executable / unmapped handler rejected
+    expectErr "fault upcall in data denied" InvalidAddress (registerFaultUpcall sb dataBase)
+    expectErr "fault upcall unmapped denied" InvalidAddress (registerFaultUpcall sb (codeBase + page))
+
+    // Valid exec handler registered & delivered
+    let handlerVa = codeBase + 32L
+    expectOk "register valid upcall" (registerFaultUpcall sb handlerVa)
+    let d1 = simulateFaultDelivery sb (dataBase + 16L) 6L
+    check "first #PF delivers to upcall" (d1 = DeliverToUpcall (handlerVa, dataBase + 16L, 6L))
+
+    // Recursive #PF while InFaultUpcall = true propagates safely
+    let d2 = simulateFaultDelivery sb (dataBase + 32L) 4L
+    check "recursive #PF propagates" (d2 = PropagateFault)
+
+    // After completeFaultUpcall, next #PF delivers again
+    completeFaultUpcall sb
+    let d3 = simulateFaultDelivery sb (dataBase + 48L) 20L
+    check "post-complete #PF delivers" (d3 = DeliverToUpcall (handlerVa, dataBase + 48L, 20L))
+
+    // Guarded code page is no longer executable for registration
+    expectOk "guard code page" (protectPages sb codeBase 1 NoAccess)
+    expectErr "fault upcall on NoAccess code denied" InvalidAddress (registerFaultUpcall sb handlerVa)
+
+    // Killed sandbox propagates even with registered handler
+    kill sb
+    check "killed sandbox fault propagates" (simulateFaultDelivery sb dataBase 4L = PropagateFault)
+    expectErr "registerFaultUpcall on killed" Revoked (registerFaultUpcall sb handlerVa)
+
+// ---------------------------------------------------------------------------
+// 12. allocDualRegion + writeDualCode + sealRegionRx
+// ---------------------------------------------------------------------------
+let testDynamicWxAndSeal () =
+    let root = createRoot 12 2
+    let code = { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0x90uy |] }
+    let data = { UserVa = dataBase; Pages = 2; Kind = PrivateRwNx; InitialBytes = Some [| 0x55uy |] }
+    let sb = expectOk "spawn wx sb" (spawn root [| code; data |] codeBase defaultStackVa)
+    // Used: code(1) + data(2) + implicitStack(1) = 4; remaining = 8
+    check "initial wx budget used = 4" (root.UsedPages = 4 && sb.PageCount = 4)
+
+    // Validation errors on allocDualRegion
+    expectErr "allocDual zero pages" InvalidSegment (allocDualRegion sb dualBase 0)
+    expectErr "allocDual unaligned" InvalidSegment (allocDualRegion sb (dualBase + 16L) 1)
+    expectErr "allocDual overlap code" InvalidSegment (allocDualRegion sb codeBase 1)
+    expectErr "allocDual overlap data" InvalidSegment (allocDualRegion sb (dataBase + page) 1)
+    expectErr "allocDual out of bounds" InvalidAddress (allocDualRegion sb (userWindowBase - page) 1)
+    expectErr "allocDual over budget" BudgetExceeded (allocDualRegion sb dualBase 9)
+
+    // Allocate dynamic DualCodeWx region (2 pages)
+    let dynId = expectOk "allocDualRegion 2 pages" (allocDualRegion sb dualBase 2)
+    check "budget charged after allocDualRegion" (root.UsedPages = 6 && sb.PageCount = 6)
+
+    // Write via kernel RW alias and verify guest cannot write directly
+    let jitCode = [| 0x48uy; 0x31uy; 0xC0uy; 0xC3uy |]
+    expectOk "writeDualCode on allocDualRegion" (writeDualCode sb dynId 0 jitCode)
+    expectErr "writeGuest on DualCodeWx denied" Denied (writeGuest sb dualBase [| 1uy |] 0 1)
+    let readBuf = Array.zeroCreate<byte> 4
+    expectOk "readGuest sees jitCode" (readGuest sb dualBase readBuf 0 4)
+    check "jitCode bytes match" (readBuf = jitCode)
+
+    // sealRegionRx on DualCodeWx: one-way transition to immutable CodeRx
+    expectOk "seal DualCodeWx" (sealRegionRx sb dynId)
+    expectOk "seal CodeRx idempotent" (sealRegionRx sb dynId)
+    expectErr "writeDualCode after seal denied" Denied (writeDualCode sb dynId 0 [| 0x90uy |])
+    expectErr "protectPages ReadWrite after seal denied" Denied (protectPages sb dualBase 1 ReadWrite)
+    expectErr "writeGuest after seal denied" Denied (writeGuest sb dualBase [| 0x90uy |] 0 1)
+    expectOk "readGuest still works after seal" (readGuest sb dualBase readBuf 0 4)
+    check "sealed bytes preserved" (readBuf = jitCode)
+
+    // sealRegionRx on PrivateRwNx (with a NoAccess guard page preserved!)
+    expectOk "guard data page 1" (protectPages sb (dataBase + page) 1 NoAccess)
+    expectOk "seal PrivateRwNx region 1" (sealRegionRx sb 1)
+    expectErr "writeGuest after PrivateRwNx seal denied" Denied (writeGuest sb dataBase [| 0x99uy |] 0 1)
+    expectErr "protectPages ReadWrite after PrivateRwNx seal denied" Denied (protectPages sb dataBase 1 ReadWrite)
+    expectErr "NoAccess guard page preserved across seal" Denied (readGuest sb (dataBase + page) readBuf 0 1)
+    expectOk "sealed data page 0 is now executable" (registerFaultUpcall sb dataBase)
+
+    // Implicit stack (region index 2) cannot be sealed
+    expectErr "seal implicit stack denied" Denied (sealRegionRx sb 2)
+    expectErr "seal invalid regionId" NotFound (sealRegionRx sb 99)
+
+    // Killed sandbox returns all pages including dynamically allocated dual region
+    kill sb
+    check "budget fully returned after kill" (root.UsedPages = 0 && root.UsedSandboxes = 0)
+    expectErr "allocDualRegion on killed" Revoked (allocDualRegion sb dualBase 1)
+    expectErr "sealRegionRx on killed" Revoked (sealRegionRx sb dynId)
+
 testDeriveAndBudget ()
 testSpawnValidation ()
 testDualCodeAndGuestMemory ()
@@ -383,6 +702,11 @@ testReparentSandbox ()
 testReparentDomainAndCycles ()
 testHandover ()
 testDeepCascade ()
+testThreadsAndBudgets ()
+testFutex ()
+testProtectPages ()
+testFaultUpcall ()
+testDynamicWxAndSeal ()
 
 printfn "PASS=%d FAIL=%d" passed failed
 if failed > 0 then exit 1
