@@ -1,7 +1,5 @@
 module BrowserApp
 
-open UmSection
-
 // The tile's entire profile is one byte: left (0) or right (1). An absent
 // object starts on the left; a failed read must not overwrite existing data.
 type private Profile = { Store: CapRpc.Value; WriteId: int; mutable Side: int }
@@ -119,151 +117,7 @@ let private inputLoop surface initial due send =
         | _ -> ()
     ok
 
-// BLV4 reserves large, sparse regions. Never allocate the whole virtual
-// footprint. Only immutable, complete file pages are lent to the user root;
-// partial pages and every writable page belong to the individual document.
-type private Worker =
-    { Root: KPtr; State: KPtr; File: FrozenBuf; Image: EngineElf.Image
-      mutable Pages: int; mutable Reading: bool; mutable Due: Deadline }
-
-let private fault worker addr error =
-    let va = addr &&& -4096L
-    let index = EngineElf.find worker.Image va
-    let stack = va >= EngineElf.stackBase && va < EngineElf.stackTop
-    if worker.Pages >= 32768 || (not stack && index < 0) ||
-       (error <> 4L && error <> 6L && error <> 20L) then false
-    else
-        let mutable access = 6
-        let mutable offset = 0<bytes>
-        let mutable count = 0<bytes>
-        if index >= 0 then
-            let load = worker.Image.Loads.[index]
-            let delta = va - load.Start
-            access <- load.Flags
-            if delta < int64 load.Size then
-                offset <- (load.Offset + int delta) * 1<bytes>
-                count <- min pageBytes ((load.Size - int delta) * 1<bytes>)
-        if (error = 6L && access <> 6) || (error = 20L && access <> 5) then false
-        else
-            let flags = if access = 5 then 5L elif access = 6 then umNx ||| 7L else umNx ||| 5L
-            let mapped =
-                if access <> 6 && count = pageBytes then
-                    let frame = bufFrozenFrame worker.File offset
-                    int64 frame <> 0L && umTryMapUserPage worker.Root (va * 1L<userva>) frame (flags ||| umLoan)
-                else
-                    let p = umTryNewPage ()
-                    if kIsNull p then false
-                    elif (count = 0<bytes> || bufFrozenCopyOut worker.File offset p count) &&
-                         umTryMapUserPage worker.Root (va * 1L<userva>) (paddrOfKva p) flags then true
-                    else
-                        pageFreeK p
-                        false
-            if mapped then worker.Pages <- worker.Pages + 1
-            mapped
-
-// Every syscall is serviced while this address space is stopped. Resolve
-// one page at a time, including a first touch by read() or clock_gettime().
-let private address worker va writing =
-    if va < 0L || va >= 0x800000000000L then kptrNull
-    else
-        let entry () =
-            let slot = umLeafSlot worker.Root (va * 1L<userva>)
-            if kIsNull slot then 0L else kRd64 slot 0<bytes>
-        let mutable pte = entry ()
-        if pte = 0L && fault worker va (if writing then 6L else 4L) then pte <- entry ()
-        let required = if writing then 7L else 5L
-        if pte &&& required <> required then kptrNull
-        else kAdd (kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))) (int (va &&& 4095L) * 1<bytes>)
-
-let private setClock worker epoch kind va =
-    if (kind <> 0L && kind <> 1L) || va &&& 7L <> 0L then false
-    else
-        let seconds = address worker va true
-        let nanos = address worker (va + 8L) true
-        if kIsNull seconds || kIsNull nanos then false
-        else
-            let micros = int64 (nowUs ()) + (if kind = 0L then epoch * 1000L else 0L)
-            kWr64 seconds 0<bytes> (micros / 1000000L)
-            kWr64 nanos 0<bytes> (micros % 1000000L * 1000L)
-            true
-
-// Run to the next input boundary, not just the first stdout write: an
-// exception, truncated frame, or extra bytes must not commit a profile.
-let private exchange gate epoch worker (output: byte[]) request =
-    let state = worker.State
-    let limit = deadlineInMs 15000L<ms>
-    let mutable sent = false
-    let mutable size = 0
-    let mutable running = true
-    let mutable result = -1
-    while running && not (deadlinePassed limit) do
-        let reason = if worker.Reading then 1 else umResumeSlice gate worker.Root state 0L<userva>
-        if reason = 2 then yield_ ()
-        elif reason = 3 then
-            match umPageFault state with
-            | Some (struct (va, error)) when fault worker va error -> ()
-            | _ ->
-                putS "[WEB] native engine fault pc="; putxL (kRd64 state 128<bytes>); nl ()
-                running <- false
-        elif reason <> 1 then running <- false
-        else
-            let nr = kRd64 state 0<bytes>
-            let a = kRd64 state 40<bytes>
-            let b = kRd64 state 32<bytes>
-            let c = kRd64 state 24<bytes>
-            if nr = 7L && b = 1L && c >= 0L && c <= 2147483647L && a &&& 7L = 0L then
-                // poll(stdin, deadline): park without blocking the rest of
-                // the desktop. A key, close, or scheduled turn resumes it.
-                if sent then
-                    worker.Reading <- true
-                    worker.Due <- deadlineInMs (c * 1L<ms>)
-                    running <- false
-                    if request >= 0 then result <- size
-                else
-                    let events = address worker (a + 6L) true
-                    if kIsNull events then running <- false
-                    else
-                        worker.Reading <- false
-                        worker.Due <- deadlineNever
-                        sent <- request = 0
-                        kWr16 events 0<bytes> (if sent then 0 elif request < 0 then 16 else 1)
-                        kWr64 state 0<bytes> (if sent then 0L else 1L)
-            elif nr = 0L && a = 0L && c = 1L then
-                if sent then
-                    worker.Reading <- true
-                    running <- false
-                    if request >= 0 then result <- size
-                else
-                    sent <- true
-                    worker.Reading <- false
-                    if request < 0 then kWr64 state 0<bytes> 0L
-                    else
-                        let p = address worker b true
-                        if kIsNull p then running <- false
-                        else
-                            kWr8 p 0<bytes> request
-                            kWr64 state 0<bytes> 1L
-            elif nr = 1L && (a = 1L || a = 2L) && c > 0L then
-                let p = address worker b false
-                let n = int (min c (4096L - (b &&& 4095L)))
-                if kIsNull p || (a = 1L && n > output.Length - size) then running <- false
-                else
-                    for i = 0 to n - 1 do
-                        let value = kRd8 p (i * 1<bytes>)
-                        if a = 1L then output.[size+i] <- byte value else putcSerial value
-                    if a = 1L then size <- size + n
-                    kWr64 state 0<bytes> (int64 n)
-            elif nr = 228L && setClock worker epoch a b then kWr64 state 0<bytes> 0L
-            else
-                if nr = 60L && a = 0L && sent && request < 0 && size = 0 then result <- 0
-                running <- false
-    if result < 0 then
-        putS (if running then "[WEB] engine timeout" else "[WEB] engine stopped")
-        putS " pc="; putxL (kRd64 state 128<bytes>); putS " rax="; putxL (kRd64 state 0<bytes>)
-        putS " bytes="; putd size; nl ()
-    result
-
-let private display gate epoch surface profile image =
+let private display surface profile image =
     let scene = BrowserPaint.create ()
     let buffer = Array.zeroCreate<byte> 4100
     let greeting = match profile with None -> 63 | Some p -> 128 + p.Side
@@ -279,55 +133,8 @@ let private display gate epoch surface profile image =
                 frame scene buffer size profile (present surface) (request = greeting && greeting >= 128)
         inputLoop surface (send greeting) (fun () -> deadlineNever) (fun c _ -> send c)
     else
-        let parsed =
-            match bufFrozenBytes image EngineElf.headerSize with
-            | Some bytes -> EngineElf.parse bytes (bufFrozenLength image)
-            | None -> None
-        match parsed with
-        | None -> putS "[WEB] rejected native engine image\n"; false
-        | Some layout ->
-            let root = umCreateAddressSpace ()
-            let state = umNewTable ()
-            umInitState state (paddrOfKva root) (layout.Entry * 1L<userva>) EngineElf.stackTop 0L
-            let worker = { Root = root; State = state; File = image; Image = layout; Pages = 0; Reading = false; Due = deadlineNever }
-            let run = exchange gate epoch worker buffer
-            let send first request =
-                let size = run request
-                size >= 0 && frame scene buffer size profile (present surface) first
-            let initial = send true greeting
-            if initial then putS "[WEB] native engine ready\n"
-            let ok =
-                inputLoop surface initial (fun () -> worker.Due) (fun c shift -> send false (if shift then c ||| 128 else c)) &&
-                run -1 = 0
-            pageFreeK state
-            umFreeUserTable root 4
-            ok
-
-let private startDocument gate epoch image layout () : WebHost.Machine option =
-    let root = umTryCreateAddressSpace ()
-    if kIsNull root then None
-    else
-        let state = umTryNewPage ()
-        if kIsNull state then umFreeUserTable root 4; None
-        else
-            let worker = { Root = root; State = state; File = image; Image = layout; Pages = 0; Reading = false; Due = deadlineNever }
-            umInitState state (paddrOfKva root) (layout.Entry * 1L<userva>) EngineElf.stackTop 0L
-            let resume () =
-                let reason = umResumeSlice gate root state 0L<userva>
-                if reason <> 3 then reason
-                else
-                    match umPageFault state with
-                    | Some (struct (va, error)) when fault worker va error -> 2
-                    | _ -> reason
-            let dispose () =
-                pageFreeK state
-                let freed = releaseUserPages root 4
-                // Mapped includes loans. Returned includes private page tables,
-                // but not the immutable engine frames still held by Home.
-                putS "[WEB] retired document mapped="; putd worker.Pages
-                putS " returned="; putd (freed + 1); nl ()
-            Some { State = state; Address = address worker; Clock = setClock worker epoch
-                   Resume = resume; Dispose = dispose }
+        putS "[WEB] engine image loader pending pure-F# .snap port\n"
+        false
 
 let private run (gate, epoch, port, env, image, live: WebHost.Ports option) =
     bufCapStrict ()
@@ -344,18 +151,14 @@ let private run (gate, epoch, port, env, image, live: WebHost.Ports option) =
         let ok =
             match live, store with
             | Some ports, _ ->
-                let layout = bufFrozenBytes image EngineElf.headerSize |> Option.bind (fun bytes -> EngineElf.parse bytes (bufFrozenLength image))
-                match layout with
-                | Some plan ->
-                    let download = Option.map (fun root -> CapRpc.byName root "resolve" (CapRpc.Text "download")) env
-                    let result = WebHost.run gate epoch ports surface store download (startDocument gate epoch image plan)
-                    Option.iter (fun value -> CapRpc.release value |> ignore) download
-                    result
-                | None -> putS "[WEB] rejected native engine image\n"; false
-            | None, None -> display gate epoch surface None image
+                let download = Option.map (fun root -> CapRpc.byName root "resolve" (CapRpc.Text "download")) env
+                let result = WebHost.run gate epoch ports surface store download (fun () -> None)
+                Option.iter (fun value -> CapRpc.release value |> ignore) download
+                result
+            | None, None -> display surface None image
             | None, Some value ->
                 match loadProfile value with
-                | Some profile -> display gate epoch surface (Some profile) image
+                | Some profile -> display surface (Some profile) image
                 | None -> putS "[WEB] profile read failed\n"; false
         Option.iter (fun value -> CapRpc.release value |> ignore) store
         RawSurface.retire surface

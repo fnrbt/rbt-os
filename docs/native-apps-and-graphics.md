@@ -68,11 +68,12 @@ directory if it isn't in `../browser/app/bin`.
 
 On an Intel KVM host with QEMU, OVMF, FFmpeg, Pillow and a pinned EFI:
 
+> Note: the legacy C ELF browser wrapper (`user/browser/http/`, `user/browser/client.c`, `user/browser/live.h`, `user/browser/navigation.h`, `user/browser/resources.h`, `user/browser/EngineImage.fs`, `user/browser/EngineElf.fs`, `user/browser/guest.sh`) has been removed ahead of the pure-F# BLV4 `.snap` loader and `devbir1` HTTP cutover. `os/web_tls.fs` (`rbt-tls` + pure-F# DER/X.509 + `rbt-crypto`) and `os/web_host.fs` remain in place.
+
 ```sh
 export WORKDIR=$(mktemp -d)
 bash scripts/test_browser_live.sh certs "$WORKDIR"
-export BROWSER_IMAGE=$WORKDIR/live.pages MEDIA_IMAGE=$WORKDIR/worker.elf
-bash user/browser/guest.sh "$BROWSER_IMAGE" --live
+export MEDIA_IMAGE=$WORKDIR/worker.elf
 bash user/media/build.sh ../browser/media "$MEDIA_IMAGE"
 bash user/home/build.sh "$WORKDIR"
 OS_EFI=$(tools/build/b path efi) HOME_RBO=$WORKDIR/home.rbo \
@@ -98,7 +99,7 @@ requires a script-capable image.
 
 ## Packaged tile and serial display-list tests
 
-For local execution, run `bash user/browser/guest.sh "$PWD/.cache/tile.pages"` then `GL=0 BROWSER_IMAGE=$PWD/.cache/tile.pages bash scripts/test_render_probe.sh`. The package links the browser's BLV4 engine with ahead-of-time compiled inline classic scripts. The guest uses private ring-3 state and read-only code mappings. Dynamic compilation, network access and system fonts are not supplied; the display-list bridge accepts integer solid fills. The alternative below uses a host producer.
+The legacy `user/browser/guest.sh` ELF packer has been removed; the host-producer alternative remains below.
 
 With the sibling browser's Debug app and engine snapshot built, start `python3 user/browser/serve.py /tmp/rbt-browser.sock`. In another terminal, run `GL=0 BROWSER_SOCKET=/tmp/rbt-browser.sock bash scripts/test_render_probe.sh` with a pinned EFI. Use a private directory for the socket on shared systems.
 

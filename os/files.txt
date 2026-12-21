@@ -279,7 +279,6 @@ os/hv_boot.fs
 os/foreign_app.fs
 os/env_app.fs
 os/managed_image.fs
-user/browser/EngineElf.fs
 user/media/Protocol.fs
 os/media.fs
 user/browser/WebPlayback.fs
