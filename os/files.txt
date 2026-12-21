@@ -284,6 +284,7 @@ os/hv_nettest.fs
 os/hv_assign.fs
 os/hv_fb.fs
 os/hv_boot.fs
+os/vm_probe.fs
 os/foreign_app.fs
 os/env_app.fs
 os/managed_image.fs
