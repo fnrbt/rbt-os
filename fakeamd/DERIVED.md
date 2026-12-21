@@ -86,6 +86,36 @@ The Linux firmware mappings for this profile include `navy_flounder_sos.bin`,
 `amdgpu_ucode.c`). Actual requirements depend on enabled blocks and firmware
 load path. These files must come from the host; none is shipped here.
 
+Wave 1 adds Linux-v7.0-grounded register definitions and stubs in
+`fakeamd/Core/Navi22.fs` (`Navi22Regs`) while preserving the cold default
+3-arg `Navi22` contract used by `aperture`, `discovery` and `rom`:
+- **GFXHUB v2.1** (`gc_10_3_0_offset.h`, `gc_10_3_0_sh_mask.h`, `gfxhub_v2_1.c`):
+  `GCVM_L2_CNTL..5`, `GCVM_L2_STATUS` (idle 0), `GCVM_L2_PROTECTION_FAULT_*`
+  (bit 0 of `CNTL` clears latched fault; `MORE_FAULTS` bit 0, `MAPPING_ERROR`
+  bit 8, `RW` bit 18, `VMID` bit 20), `GCVM_CONTEXT0_CNTL`,
+  `GCVM_CONTEXT0_PAGE_TABLE_{BASE,START,END}_ADDR_{LO,HI}32`,
+  `GCMC_VM_{AGP_TOP,AGP_BOT,AGP_BASE}` (reset empty), `GCMC_VM_SYSTEM_APERTURE_*`,
+  18 `GCVM_INVALIDATE_ENG0..17_{SEM,REQ,ACK,ADDR_RANGE_*}` with immediate
+  `REQ -> ACK`, and `TranslateVmid0(mcAddr)` for flat 64-bit GART PTE lookup
+  over `lmem`.
+- **SDMA v5.2** (`gc_10_3_0_offset.h`, `sdma_v5_2.c`): instance 0/1 register
+  banks (`+0x600` stride in GC segment 0), halted and idle at reset
+  (`F32_CNTL = 1`, `STATUS_REG = 1`), plus GC segment 1
+  `SDMA{0,1}_UCODE_{ADDR,DATA}` (`0x5880`/`0x58A0`) tracking per-instance
+  ucode loads. Packet execution is not implemented.
+- **PSP v11 / SMU v11 opt-in mailbox stubs** (`mp_11_0_offset.h`,
+  `psp_v11_0.c`, `amdgpu_psp.h`, `psp_gfx_if.h`, `smu_v11_0.c`,
+  `smu_v11_0.h`, `smu_v11_0_7_ppsmc.h`): enabled only through the 4-arg
+  `Navi22(..., enableMailboxStubs = true)` constructor. The default cold
+  device leaves `C2PMSG_81 = 0`. When enabled, PSP v11 models the bootloader
+  `C2PMSG_35`/`36` handshake (`LOAD_SYSDRV`/`LOAD_KEY_DATABASE`/
+  `LOAD_TOS_SPL_TABLE`/`LOAD_SOSDRV` advancing `C2PMSG_81` to 1 and
+  `C2PMSG_64` to `0x80000000`), KM ring create/destroy (`0x20000`/`0x30000`)
+  with `C2PMSG_69`/`70`/`71`, and `C2PMSG_67` wptr; SMU v11 handles
+  `C2PMSG_66`/`82`/`90` with `SMU11_DRIVER_IF_VERSION_Navy_Flounder` (`0xE`)
+  and `PPSMC_Result_UnknownCmd` (`0xFE`) for unknown commands. The returned
+  SMU version (`0x00410000`) is a synthetic placeholder, not a firmware capture.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
@@ -120,6 +150,9 @@ HUBP power, linear format, pitch, crossbar, viewport and flip registers follow
 and [the DCN1 headers](https://github.com/torvalds/linux/blob/v7.0/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_1_0_offset.h).
 The model latches address pairs on a 60 Hz virtual clock and hashes the visible
 dwords fetched from UMA at a flip. It does not model link training or scanlines.
+Linear primary surface addresses must be 256-byte aligned and fit inside VRAM
+with pitch >= 4096 bytes (`1024 * 4`); invalid flips clear pending status bits,
+leave the prior active scanout untouched and report `dcn_surface`.
 The `opt/fsc/vega-display` diagnostic owns VRAM from 8 MiB through 12 MiB plus
 five pages. It checks the latched frame and restores the posted primary before
 the normal display driver adopts it. Do not enable this on an unreserved device.

@@ -51,8 +51,9 @@ type Dcn1(ctx: Ctx) =
     let latch () =
         let offset = requested - Gmc9.FbMcBase
         let pitch = 4 * (1 + int (r.[reg 0x57B] &&& 0x3FFFu))
-        if requested < Gmc9.FbMcBase || offset > ctx.VramSize ||
-           pitch < row.Length || uint64 (pitch * 768) > ctx.VramSize - offset then
+        if requested < Gmc9.FbMcBase || requested &&& 0xFFUL <> 0UL || offset > ctx.VramSize ||
+           pitch < row.Length || uint64 pitch * 768UL > ctx.VramSize - offset then
+            r.[flip] <- r.[flip] &&& 0x3FFFFFFFu
             ctx.Lint("dcn_surface", "", $"HUBP0: invalid linear scanout 0x{requested:x} pitch={pitch}")
         else
             for a in [0x593; 0x597] do
@@ -61,7 +62,7 @@ type Dcn1(ctx: Ctx) =
             r.[flip] <- r.[flip] &&& 0x3FFFFFFFu
             let mutable hash = 2166136261u
             let mutable y = 0
-            while y < 768 && ctx.Host.DmaRead(ctx.VramBase + offset + uint64 (y * pitch), row, 0, row.Length) do
+            while y < 768 && ctx.Host.DmaRead(ctx.VramBase + offset + uint64 y * uint64 pitch, row, 0, row.Length) do
                 for x in 0 .. 4 .. row.Length - 4 do
                     hash <- (hash ^^^ System.BitConverter.ToUInt32(row, x)) * 16777619u
                 y <- y + 1

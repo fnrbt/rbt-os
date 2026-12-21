@@ -118,8 +118,8 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         | 1u when sub = 4u -> // COPY_LINEAR_SUB_WIND
             match need 13 with
             | Done _ ->
-                if h &&& (1u <<< 18) <> 0u || dw 12 &&& 0x03030000u <> 0u then
-                    ctx.Lint("sdma_subwindow", "", "SDMA0: encrypted or byte-swapped subwindow not modelled")
+                if h &&& (1u <<< 18) <> 0u || dw 12 &&& 0x03030000u <> 0u || (h >>> 29) > 4u then
+                    ctx.Lint("sdma_subwindow", "", "SDMA0: encrypted, byte-swapped or invalid element size subwindow")
                 else
                     copySubwindow view buf p
                 Done 13
@@ -159,7 +159,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let memPoll = h &&& 0x80000000u <> 0u
                 let hdpFlush = h &&& (1u <<< 26) <> 0u
                 let refv, mask = dw 3, dw 4
-                if hdpFlush then r.Write(int (dw 2 >>> 2), refv)
+                if hdpFlush && not memPoll then r.Write(int (dw 2 >>> 2), refv)
                 let v =
                     if memPoll then view.Read32(mc (dw 1 &&& 0xFFFFFFFCu) (dw 2))
                     else r.Read(int (dw 1 >>> 2))
@@ -289,13 +289,13 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     p <- p + len
                     if ibEnabled () then
                         let b = Array.zeroCreate<byte> (sz * 4)
-                        views.[vmid].ReadBytes(a, b, 0, b.Length) |> ignore
-                        let d = Array.zeroCreate<uint32> sz
-                        Buffer.BlockCopy(b, 0, d, 0, b.Length)
-                        ib <- Some (d, 0, vmid)
-                        if not (runIb ()) then
-                            result <- Waiting 2000L
-                            stop <- true
+                        if views.[vmid].ReadBytes(a, b, 0, b.Length) then
+                            let d = Array.zeroCreate<uint32> sz
+                            Buffer.BlockCopy(b, 0, d, 0, b.Length)
+                            ib <- Some (d, 0, vmid)
+                            if not (runIb ()) then
+                                result <- Waiting 2000L
+                                stop <- true
             rptr <- (rptr + uint64 (p * 4)) % size
             writeRptr ()
             result

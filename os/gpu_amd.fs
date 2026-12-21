@@ -70,8 +70,9 @@ let amdVegaShowAndRestore regs (original: DmaAddr) (frame: DmaAddr) =
             latched <- dcnRead regs 0x58E &&& 0xC0000000 = 0 && dcnAddress regs 0x597 = dmaRaw address
             if not latched then delayUs 100
         latched
-    if dcnRead regs 0x58E &&& 0xC00130F3 <> 0 || dcnAddress regs 0x597 <> dmaRaw original ||
-       dcnAddress regs 0x57D <> dmaRaw original then struct (false, true)
+    if dmaRaw original &&& 255L <> 0L || dmaRaw frame &&& 255L <> 0L
+       || dcnRead regs 0x58E &&& 0xC00130F3 <> 0 || dcnAddress regs 0x597 <> dmaRaw original
+       || dcnAddress regs 0x57D <> dmaRaw original then struct (false, true)
     else
         let shown = submit frame
         // Even a timed-out request may still latch. Replace our own pending
@@ -114,7 +115,7 @@ let amdAperInit bdf device =
                     match amdReadPrimary regs navi pipe visible with
                     | None -> ()
                     | Some (struct (off, _, h, pitch)) ->
-                        amdFb <- pageMapWcEarly (paddrOf (int64 baseP + int64 off)) (int64 (h * pitch) * 1L<bytes>)
+                        amdFb <- pageMapWcEarly (paddrOf (int64 baseP + int64 off)) (int64 h * int64 pitch * 1L<bytes>)
                         amdBar <- baseP
                         amdRegs <- regs
                         amdPipe <- pipe
