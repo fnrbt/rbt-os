@@ -334,6 +334,7 @@ os/iwl.fs
 os/mt7922.fs
 os/wifitest.fs
 os/ipc_bench.fs
+os/cap_bench.fs
 user/boxes/WasmMemory.fs
 os/box_probe.fs
 os/kernel.fs
