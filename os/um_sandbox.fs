@@ -46,9 +46,13 @@ let private faultErrorOff = 1256<bytes>
 #endif
 
 // x86-64 leaf PTE flags:
-//   5L           = Present | User (RX-only: writable=0, NX=0)
+//   0x400L        = Non-present reserved software bit (NoAccess guard page)
+//   5L            = Present | User (RX-only: writable=0, NX=0)
+//   nxFlag ||| 5L = Present | User | NoExecute (RO+NX)
 //   nxFlag ||| 7L = Present | ReadWrite | User | NoExecute (RW+NX)
+let private noAccessPteFlags : int64 = 0x400L
 let private rxPteFlags : int64 = 5L
+let private roNxPteFlags : int64 = nxFlag ||| 5L
 let private rwNxPteFlags : int64 = nxFlag ||| 7L
 
 type SandboxError =
@@ -75,6 +79,24 @@ type SegmentKind =
     | DualCodeWx
     | PrivateRwNx
 
+/// Per-page protection states (strictly no RWX).
+type PagePerm =
+    | NoAccess
+    | ReadOnly
+    | ReadWrite
+    | ExecRead
+
+[<RequireQualifiedAccess>]
+type ThreadState =
+    | Ready
+    | BlockedOnFutex of int64
+    | Exited of int64
+    | Killed
+
+type FaultDelivery =
+    | DeliverToUpcall of handlerVa: int64 * faultLocation: int64 * errorCode: int64
+    | PropagateFault
+
 type SegmentSpec = {
     UserVa: int64
     Pages: int
@@ -94,8 +116,9 @@ type SandboxStop =
 type Region = {
     UserVa: int64
     Pages: int
-    Kind: SegmentKind
+    mutable Kind: SegmentKind
     IsImplicitStack: bool
+    Perms: PagePerm[]
 #if HOST_TEST
     HostPages: byte[][]
 #else
@@ -108,8 +131,10 @@ type Domain = {
     mutable Parent: Domain option
     mutable MemBudgetPages: int
     mutable MaxSandboxes: int
+    mutable MaxThreads: int
     mutable UsedPages: int
     mutable UsedSandboxes: int
+    mutable UsedThreads: int
     Rights: DomainRights
     mutable Active: bool
     Children: ResizeArray<Domain>
@@ -121,19 +146,35 @@ type Domain = {
 }
 
 and Sandbox = {
+    mutable Generation: int64
     mutable Owner: Domain
-    Regions: Region[]
+    Regions: ResizeArray<Region>
     EntryVa: int64
     StackVa: int64
-    PageCount: int
+    mutable PageCount: int
     mutable Alive: bool
     mutable Running: bool
     mutable Mark: int
+    Threads: ResizeArray<SandboxThread>
+    mutable NextThreadId: int
+    mutable LiveThreadCount: int
+    mutable FaultUpcallVa: int64 option
+    mutable InFaultUpcall: bool
 #if !HOST_TEST
     mutable Root: KPtr
     mutable State: KPtr
     mutable Gate: Ring3Gate option
 #endif
+}
+
+and SandboxThread = {
+    Id: int
+    Sandbox: Sandbox
+    Generation: int64
+    EntryVa: int64
+    StackVa: int64
+    Arg0: int64
+    mutable State: ThreadState
 }
 
 type AdoptCap = {
@@ -220,15 +261,17 @@ let private rightsAttenuated (parent: DomainRights) (child: DomainRights) : bool
     (not child.CanSpawn || parent.CanSpawn) &&
     (not child.CanHandover || parent.CanHandover)
 
-/// Create a root capability domain with full rights and the specified budgets.
-let createRoot (memBudgetPages: int) (maxSandboxes: int) : Domain =
+/// Create a root capability domain with full rights and explicit thread budget.
+let createRootWithThreads (memBudgetPages: int) (maxSandboxes: int) (maxThreads: int) : Domain =
     {
         Generation = 1L
         Parent = None
         MemBudgetPages = if memBudgetPages < 0 then 0 else memBudgetPages
         MaxSandboxes = if maxSandboxes < 0 then 0 else maxSandboxes
+        MaxThreads = if maxThreads < 0 then 0 else maxThreads
         UsedPages = 0
         UsedSandboxes = 0
+        UsedThreads = 0
         Rights = { CanDerive = true; CanSpawn = true; CanHandover = true }
         Active = true
         Children = ResizeArray<Domain>()
@@ -238,6 +281,11 @@ let createRoot (memBudgetPages: int) (maxSandboxes: int) : Domain =
         Gate = None
 #endif
     }
+
+/// Create a root capability domain with full rights and the specified budgets.
+let createRoot (memBudgetPages: int) (maxSandboxes: int) : Domain =
+    let defaultThreads = max 1 (maxSandboxes * 8)
+    createRootWithThreads memBudgetPages maxSandboxes defaultThreads
 
 #if !HOST_TEST
 /// Attach a Ring3Gate explicitly to a domain (propagated to newly derived children
@@ -255,27 +303,32 @@ let createRootWithGate (gate: Ring3Gate) (memBudgetPages: int) (maxSandboxes: in
     root
 #endif
 
-/// Strictly carve a child domain's budget and attenuated rights out of `parent`.
-let derive
+/// Strictly carve a child domain's page, sandbox, and thread budgets and attenuated
+/// rights out of `parent`.
+let deriveWithThreads
     (parent: Domain)
     (memPages: int)
     (maxSandboxes: int)
+    (maxThreads: int)
     (rights: DomainRights)
     : Result<Domain, SandboxError> =
     if not (domainChainActive parent) then Error Revoked
     elif not parent.Rights.CanDerive then Error Denied
     elif not (rightsAttenuated parent.Rights rights) then Error Denied
-    elif memPages < 0 || maxSandboxes < 0 then Error Denied
+    elif memPages < 0 || maxSandboxes < 0 || maxThreads < 0 then Error Denied
     elif memPages > parent.MemBudgetPages - parent.UsedPages then Error BudgetExceeded
     elif maxSandboxes > parent.MaxSandboxes - parent.UsedSandboxes then Error SandboxLimitExceeded
+    elif maxThreads > parent.MaxThreads - parent.UsedThreads then Error BudgetExceeded
     else
         let child = {
             Generation = 1L
             Parent = Some parent
             MemBudgetPages = memPages
             MaxSandboxes = maxSandboxes
+            MaxThreads = maxThreads
             UsedPages = 0
             UsedSandboxes = 0
+            UsedThreads = 0
             Rights = rights
             Active = true
             Children = ResizeArray<Domain>()
@@ -287,8 +340,22 @@ let derive
         }
         parent.UsedPages <- parent.UsedPages + memPages
         parent.UsedSandboxes <- parent.UsedSandboxes + maxSandboxes
+        parent.UsedThreads <- parent.UsedThreads + maxThreads
         parent.Children.Add child
         Ok child
+
+/// Strictly carve a child domain's budget and attenuated rights out of `parent`.
+/// Defaults `maxThreads` to `max 1 (maxSandboxes * 8)`, capped to parent's remaining thread budget.
+let derive
+    (parent: Domain)
+    (memPages: int)
+    (maxSandboxes: int)
+    (rights: DomainRights)
+    : Result<Domain, SandboxError> =
+    let remainingThreads = parent.MaxThreads - parent.UsedThreads
+    let requestedThreads = max 1 (maxSandboxes * 8)
+    let cappedThreads = if remainingThreads <= 0 then 0 else min requestedThreads remainingThreads
+    deriveWithThreads parent memPages maxSandboxes cappedThreads rights
 
 /// Mint a revocable adoption capability bound to `target`'s current generation.
 let mintAdopt
@@ -314,44 +381,67 @@ let mintAdopt
 let revokeAdopt (cap: AdoptCap) : unit =
     cap.Active <- false
 
-/// Free a sandbox's backing pages and mark it dead. Does NOT touch owner accounting.
-let private reapSandboxPages (sb: Sandbox) : unit =
+/// Free a sandbox's backing pages, kill all live threads, bump generation, and mark it dead.
+/// Does NOT touch owner accounting.
+let private reapSandboxPages (sb: Sandbox) : int =
     if sb.Alive then
         sb.Alive <- false
         sb.Running <- false
+        sb.Generation <- sb.Generation + 1L
+        sb.FaultUpcallVa <- None
+        sb.InFaultUpcall <- false
+        for i = 0 to sb.Threads.Count - 1 do
+            let th = sb.Threads.[i]
+            match th.State with
+            | ThreadState.Ready | ThreadState.BlockedOnFutex _ -> th.State <- ThreadState.Killed
+            | ThreadState.Exited _ | ThreadState.Killed -> ()
+        let killedThreads = sb.LiveThreadCount
+        sb.LiveThreadCount <- 0
 #if HOST_TEST
-        for i = 0 to sb.Regions.Length - 1 do
+        for i = 0 to sb.Regions.Count - 1 do
             let pages = sb.Regions.[i].HostPages
             for p = 0 to pages.Length - 1 do
                 pages.[p] <- [||]
 #else
         if sb.Root <> kptrNull then
+            // releaseUserPages skips non-present 0x400L (NoAccess) leaves; free those frames explicitly first.
+            for i = 0 to sb.Regions.Count - 1 do
+                let r = sb.Regions.[i]
+                for p = 0 to r.Frames.Length - 1 do
+                    if r.Perms.[p] = NoAccess && r.Frames.[p] <> kptrNull then
+                        pageFreeK r.Frames.[p]
+                        r.Frames.[p] <- kptrNull
             umFreeUserTable sb.Root 4
             sb.Root <- kptrNull
         if sb.State <> kptrNull then
             pageFreeK sb.State
             sb.State <- kptrNull
-        for i = 0 to sb.Regions.Length - 1 do
+        for i = 0 to sb.Regions.Count - 1 do
             let frames = sb.Regions.[i].Frames
             for p = 0 to frames.Length - 1 do
                 frames.[p] <- kptrNull
 #endif
+        killedThreads
+    else
+        0
 
-/// Kill a sandbox, free its backing memory, detach it from its owner, and return its budget.
+/// Kill a sandbox, reap all threads, free its backing memory, detach it from its owner,
+/// and return its page, sandbox, and thread budgets.
 let kill (sb: Sandbox) : unit =
     if sb.Alive then
         let owner = sb.Owner
-        reapSandboxPages sb
+        let killedThreads = reapSandboxPages sb
         let idx = findSandboxIndex owner sb
         if idx >= 0 then
             owner.Sandboxes.RemoveAt idx
         if owner.Active then
             owner.UsedPages <- owner.UsedPages - sb.PageCount
             owner.UsedSandboxes <- owner.UsedSandboxes - 1
+            owner.UsedThreads <- owner.UsedThreads - killedThreads
 
 /// Bump `d`'s generation, mark inactive, transitively kill every descendant domain
-/// and sandbox (freeing physical pages on non-host builds), and return `d`'s
-/// reserved budget to its parent.
+/// and sandbox (reaping threads and freeing physical pages on non-host builds), and
+/// return `d`'s reserved budgets to its parent.
 let revokeDomain (d: Domain) : unit =
     if d.Active then
         let oldParent = d.Parent
@@ -368,7 +458,7 @@ let revokeDomain (d: Domain) : unit =
                 let last = cur.Sandboxes.Count - 1
                 let sb = cur.Sandboxes.[last]
                 cur.Sandboxes.RemoveAt last
-                reapSandboxPages sb
+                reapSandboxPages sb |> ignore
             while cur.Children.Count > 0 do
                 let last = cur.Children.Count - 1
                 let ch = cur.Children.[last]
@@ -377,6 +467,7 @@ let revokeDomain (d: Domain) : unit =
                 stack.Add ch
             cur.UsedPages <- 0
             cur.UsedSandboxes <- 0
+            cur.UsedThreads <- 0
         d.Parent <- None
         match oldParent with
         | Some parent when parent.Active ->
@@ -385,10 +476,11 @@ let revokeDomain (d: Domain) : unit =
                 parent.Children.RemoveAt idx
             parent.UsedPages <- parent.UsedPages - d.MemBudgetPages
             parent.UsedSandboxes <- parent.UsedSandboxes - d.MaxSandboxes
+            parent.UsedThreads <- parent.UsedThreads - d.MaxThreads
         | _ -> ()
 
-/// Atomically reparent a live sandbox to `adopt.Target`, transferring budget and
-/// teardown ownership away from the old domain.
+/// Atomically reparent a live sandbox to `adopt.Target`, transferring page, sandbox,
+/// and live-thread budget accounting away from the old domain.
 let reparentSandbox (sb: Sandbox) (adopt: AdoptCap) : Result<unit, SandboxError> =
     if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
     elif not (checkAdoptLive adopt) then Error Revoked
@@ -399,6 +491,7 @@ let reparentSandbox (sb: Sandbox) (adopt: AdoptCap) : Result<unit, SandboxError>
         Ok ()
     elif sb.PageCount > adopt.Target.MemBudgetPages - adopt.Target.UsedPages then Error BudgetExceeded
     elif 1 > adopt.Target.MaxSandboxes - adopt.Target.UsedSandboxes then Error SandboxLimitExceeded
+    elif sb.LiveThreadCount > adopt.Target.MaxThreads - adopt.Target.UsedThreads then Error BudgetExceeded
     else
         let oldOwner = sb.Owner
         let target = adopt.Target
@@ -408,8 +501,10 @@ let reparentSandbox (sb: Sandbox) (adopt: AdoptCap) : Result<unit, SandboxError>
             oldOwner.Sandboxes.RemoveAt idx
             oldOwner.UsedPages <- oldOwner.UsedPages - sb.PageCount
             oldOwner.UsedSandboxes <- oldOwner.UsedSandboxes - 1
+            oldOwner.UsedThreads <- oldOwner.UsedThreads - sb.LiveThreadCount
             target.UsedPages <- target.UsedPages + sb.PageCount
             target.UsedSandboxes <- target.UsedSandboxes + 1
+            target.UsedThreads <- target.UsedThreads + sb.LiveThreadCount
             sb.Owner <- target
             target.Sandboxes.Add sb
             if adopt.SingleUse then adopt.Used <- true
@@ -433,6 +528,7 @@ let reparentDomain (child: Domain) (adopt: AdoptCap) : Result<unit, SandboxError
             Ok ()
         elif child.MemBudgetPages > adopt.Target.MemBudgetPages - adopt.Target.UsedPages then Error BudgetExceeded
         elif child.MaxSandboxes > adopt.Target.MaxSandboxes - adopt.Target.UsedSandboxes then Error SandboxLimitExceeded
+        elif child.MaxThreads > adopt.Target.MaxThreads - adopt.Target.UsedThreads then Error BudgetExceeded
         else
             let target = adopt.Target
             match child.Parent with
@@ -442,9 +538,11 @@ let reparentDomain (child: Domain) (adopt: AdoptCap) : Result<unit, SandboxError
                     oldParent.Children.RemoveAt idx
                 oldParent.UsedPages <- oldParent.UsedPages - child.MemBudgetPages
                 oldParent.UsedSandboxes <- oldParent.UsedSandboxes - child.MaxSandboxes
+                oldParent.UsedThreads <- oldParent.UsedThreads - child.MaxThreads
             | None -> ()
             target.UsedPages <- target.UsedPages + child.MemBudgetPages
             target.UsedSandboxes <- target.UsedSandboxes + child.MaxSandboxes
+            target.UsedThreads <- target.UsedThreads + child.MaxThreads
             child.Parent <- Some target
             target.Children.Add child
             if adopt.SingleUse then adopt.Used <- true
@@ -471,7 +569,7 @@ let handover (current: Domain) (promotedChild: Domain) : Result<unit, SandboxErr
                 let last = current.Sandboxes.Count - 1
                 let sb = current.Sandboxes.[last]
                 current.Sandboxes.RemoveAt last
-                reapSandboxPages sb
+                reapSandboxPages sb |> ignore
             // Revoke all sibling children of `promotedChild`.
             let siblings = ResizeArray<Domain>()
             for i = 0 to current.Children.Count - 1 do
@@ -495,12 +593,14 @@ let handover (current: Domain) (promotedChild: Domain) : Result<unit, SandboxErr
             promotedChild.Parent <- newParent
             promotedChild.MemBudgetPages <- current.MemBudgetPages
             promotedChild.MaxSandboxes <- current.MaxSandboxes
+            promotedChild.MaxThreads <- current.MaxThreads
             // Retire `current` and invalidate any AdoptCaps it previously minted.
             current.Generation <- current.Generation + 1L
             current.Active <- false
             current.Parent <- None
             current.UsedPages <- 0
             current.UsedSandboxes <- 0
+            current.UsedThreads <- 0
             Ok ()
 
 // ---- Segment validation & spawn --------------------------------------------
@@ -509,6 +609,18 @@ let private rangesOverlap (aStart: int64) (aPages: int) (bStart: int64) (bPages:
     let aEnd = aStart + int64 aPages * pageSize64
     let bEnd = bStart + int64 bPages * pageSize64
     aStart < bEnd && bStart < aEnd
+
+let private defaultPermForKind (kind: SegmentKind) : PagePerm =
+    match kind with
+    | CodeRx | DualCodeWx -> ExecRead
+    | PrivateRwNx -> ReadWrite
+
+let private pteFlagsForPerm (perm: PagePerm) : int64 =
+    match perm with
+    | NoAccess -> noAccessPteFlags
+    | ReadOnly -> roNxPteFlags
+    | ReadWrite -> rwNxPteFlags
+    | ExecRead -> rxPteFlags
 
 let private regionPteFlags (kind: SegmentKind) : int64 =
     match kind with
@@ -596,9 +708,8 @@ let spawn
             if totalPages > d.MemBudgetPages - d.UsedPages then Error BudgetExceeded
             elif 1 > d.MaxSandboxes - d.UsedSandboxes then Error SandboxLimitExceeded
             else
-                let regionCount = if stackCovered then segments.Length else segments.Length + 1
 #if HOST_TEST
-                let regions = Array.zeroCreate<Region> regionCount
+                let regions = ResizeArray<Region>()
                 for i = 0 to segments.Length - 1 do
                     let spec = segments.[i]
                     let hostPages = Array.init spec.Pages (fun _ -> Array.zeroCreate<byte> pageSize)
@@ -612,22 +723,25 @@ let spawn
                             Array.blit init copied hostPages.[p] within chunk
                             copied <- copied + chunk
                     | None -> ()
-                    regions.[i] <- {
+                    regions.Add {
                         UserVa = spec.UserVa
                         Pages = spec.Pages
                         Kind = spec.Kind
                         IsImplicitStack = false
+                        Perms = Array.create spec.Pages (defaultPermForKind spec.Kind)
                         HostPages = hostPages
                     }
                 if not stackCovered then
-                    regions.[segments.Length] <- {
+                    regions.Add {
                         UserVa = stackVa
                         Pages = 1
                         Kind = PrivateRwNx
                         IsImplicitStack = true
+                        Perms = [| ReadWrite |]
                         HostPages = [| Array.zeroCreate<byte> pageSize |]
                     }
                 let sb = {
+                    Generation = 1L
                     Owner = d
                     Regions = regions
                     EntryVa = entryVa
@@ -636,6 +750,11 @@ let spawn
                     Alive = true
                     Running = false
                     Mark = 0
+                    Threads = ResizeArray<SandboxThread>()
+                    NextThreadId = 1
+                    LiveThreadCount = 0
+                    FaultUpcallVa = None
+                    InFaultUpcall = false
                 }
                 d.UsedPages <- d.UsedPages + totalPages
                 d.UsedSandboxes <- d.UsedSandboxes + 1
@@ -650,7 +769,7 @@ let spawn
                         umFreeUserTable root 4
                         Error BackendError
                     else
-                        let regions = Array.zeroCreate<Region> regionCount
+                        let regions = ResizeArray<Region>()
                         let mutable ok = true
                         let mutable i = 0
                         while ok && i < segments.Length do
@@ -683,11 +802,12 @@ let spawn
                                             kWr8 dst ((within + k) * 1<bytes>) (int init.[copied + k])
                                         copied <- copied + chunk
                                 | None -> ()
-                                regions.[i] <- {
+                                regions.Add {
                                     UserVa = spec.UserVa
                                     Pages = spec.Pages
                                     Kind = spec.Kind
                                     IsImplicitStack = false
+                                    Perms = Array.create spec.Pages (defaultPermForKind spec.Kind)
                                     Frames = frames
                                 }
                             i <- i + 1
@@ -699,11 +819,12 @@ let spawn
                                 pageFreeK stackPage
                                 ok <- false
                             else
-                                regions.[segments.Length] <- {
+                                regions.Add {
                                     UserVa = stackVa
                                     Pages = 1
                                     Kind = PrivateRwNx
                                     IsImplicitStack = true
+                                    Perms = [| ReadWrite |]
                                     Frames = [| stackPage |]
                                 }
                         if not ok then
@@ -714,6 +835,7 @@ let spawn
                             let sp = stackVa + pageSize64 - 8L
                             umInitState state (paddrOfKva root) (entryVa * 1L<userva>) sp 0L
                             let sb = {
+                                Generation = 1L
                                 Owner = d
                                 Regions = regions
                                 EntryVa = entryVa
@@ -722,6 +844,11 @@ let spawn
                                 Alive = true
                                 Running = false
                                 Mark = 0
+                                Threads = ResizeArray<SandboxThread>()
+                                NextThreadId = 1
+                                LiveThreadCount = 0
+                                FaultUpcallVa = None
+                                InFaultUpcall = false
                                 Root = root
                                 State = state
                                 Gate = d.Gate
@@ -737,12 +864,28 @@ let spawn
 let private findRegionForVa (sb: Sandbox) (userVa: int64) : int =
     let mutable found = -1
     let mutable i = 0
-    while i < sb.Regions.Length && found < 0 do
+    while i < sb.Regions.Count && found < 0 do
         let r = sb.Regions.[i]
         let rEnd = r.UserVa + int64 r.Pages * pageSize64
         if userVa >= r.UserVa && userVa < rEnd then found <- i
         i <- i + 1
     found
+
+let private isExecutableVa (sb: Sandbox) (userVa: int64) : bool =
+    let rIdx = findRegionForVa sb userVa
+    if rIdx < 0 then false
+    else
+        let r = sb.Regions.[rIdx]
+        let pg = int ((userVa - r.UserVa) / pageSize64)
+        r.Perms.[pg] = ExecRead
+
+let private isWritableVa (sb: Sandbox) (userVa: int64) : bool =
+    let rIdx = findRegionForVa sb userVa
+    if rIdx < 0 then false
+    else
+        let r = sb.Regions.[rIdx]
+        let pg = int ((userVa - r.UserVa) / pageSize64)
+        r.Kind = PrivateRwNx && r.Perms.[pg] = ReadWrite
 
 let private validateGuestRange (sb: Sandbox) (userVa: int64) (len: int) (requireWritable: bool) : Result<unit, SandboxError> =
     if len = 0 then
@@ -762,12 +905,18 @@ let private validateGuestRange (sb: Sandbox) (userVa: int64) (len: int) (require
                     err <- Some InvalidAddress
                 else
                     let r = sb.Regions.[rIdx]
-                    if requireWritable && r.Kind <> PrivateRwNx then
+                    let rel = int (curVa - r.UserVa)
+                    let pg = rel / pageSize
+                    let within = rel % pageSize
+                    let perm = r.Perms.[pg]
+                    if requireWritable then
+                        if r.Kind <> PrivateRwNx || perm <> ReadWrite then
+                            err <- Some Denied
+                    elif perm = NoAccess then
                         err <- Some Denied
-                    else
-                        let rEnd = r.UserVa + int64 r.Pages * pageSize64
-                        let avail = rEnd - curVa
-                        let step = if int64 remaining < avail then remaining else int avail
+                    if err = None then
+                        let avail = pageSize - within
+                        let step = if remaining < avail then remaining else avail
                         curVa <- curVa + int64 step
                         remaining <- remaining - step
             match err with
@@ -775,10 +924,11 @@ let private validateGuestRange (sb: Sandbox) (userVa: int64) (len: int) (require
             | None -> Ok ()
 
 /// Write bytes into the kernel/host RW alias of a `DualCodeWx` region (0-based
-/// index into the `segments` array passed to `spawn`). The ring-3 PTE stays RX-only.
+/// index into the `segments` array passed to `spawn`, or returned by `allocDualRegion`).
+/// The ring-3 PTE stays RX-only.
 let writeDualCode (sb: Sandbox) (regionId: int) (offset: int) (bytes: byte[]) : Result<unit, SandboxError> =
     if not sb.Alive then Error Revoked
-    elif regionId < 0 || regionId >= sb.Regions.Length then Error NotFound
+    elif regionId < 0 || regionId >= sb.Regions.Count then Error NotFound
     else
         let r = sb.Regions.[regionId]
         if r.IsImplicitStack || r.Kind <> DualCodeWx then Error Denied
@@ -801,6 +951,291 @@ let writeDualCode (sb: Sandbox) (regionId: int) (offset: int) (bytes: byte[]) : 
 #endif
                     written <- written + chunk
                 Ok ()
+
+// ---- Dynamic page protection, W^X commit & fault upcalls -------------------
+
+/// Change per-page protection for a page-aligned range inside mapped regions of `sb`.
+/// Strictly rejects upgrading `CodeRx` or `DualCodeWx` regions to `ReadWrite`.
+/// Strictly prohibits `RWX` (no writable+executable `PagePerm` exists).
+let protectPages (sb: Sandbox) (userVa: int64) (pageCount: int) (perm: PagePerm) : Result<unit, SandboxError> =
+    if not sb.Alive then Error Revoked
+    else
+        let windowEnd = defaultStackVa + pageSize64
+        if pageCount <= 0 || (userVa &&& pageMask) <> 0L || userVa < userWindowBase || userVa >= windowEnd then
+            Error InvalidAddress
+        elif int64 pageCount > (windowEnd - userVa) / pageSize64 then
+            Error InvalidAddress
+        else
+            // Pass 1: validate every page atomically before mutating any state or PTE.
+            let mutable err : SandboxError option = None
+            let mutable p = 0
+            while p < pageCount && err = None do
+                let va = userVa + int64 p * pageSize64
+                let rIdx = findRegionForVa sb va
+                if rIdx < 0 then
+                    err <- Some InvalidAddress
+                else
+                    let r = sb.Regions.[rIdx]
+                    if perm = ReadWrite && (r.Kind = CodeRx || r.Kind = DualCodeWx) then
+                        err <- Some Denied
+#if !HOST_TEST
+                    elif sb.Root = kptrNull || umLeafSlot sb.Root (va * 1L<userva>) = kptrNull then
+                        err <- Some BackendError
+#endif
+                p <- p + 1
+            match err with
+            | Some e -> Error e
+            | None ->
+                let flags = pteFlagsForPerm perm
+                for p = 0 to pageCount - 1 do
+                    let va = userVa + int64 p * pageSize64
+                    let r = sb.Regions.[findRegionForVa sb va]
+                    let pg = int ((va - r.UserVa) / pageSize64)
+                    r.Perms.[pg] <- perm
+#if !HOST_TEST
+                    let slot = umLeafSlot sb.Root (va * 1L<userva>)
+                    let phys = int64 (paddrOfKva r.Frames.[pg]) &&& umPageAddressMask
+                    kWr64 slot 0<bytes> (phys ||| flags)
+#else
+                    ignore flags
+#endif
+                Ok ()
+
+/// Allocate a new non-overlapping `DualCodeWx` region in a live sandbox, charging
+/// `sb.Owner.MemBudgetPages`. Returns the regionId for `writeDualCode` and `sealRegionRx`.
+let allocDualRegion (sb: Sandbox) (userVa: int64) (pages: int) : Result<int, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif pages <= 0 || (userVa &&& pageMask) <> 0L then Error InvalidSegment
+    else
+        let windowEnd = defaultStackVa + pageSize64
+        if userVa < userWindowBase || userVa >= windowEnd then Error InvalidAddress
+        elif pages > int ((windowEnd - userVa) / pageSize64) then Error InvalidAddress
+        else
+            let mutable overlaps = false
+            let mutable i = 0
+            while i < sb.Regions.Count && not overlaps do
+                let r = sb.Regions.[i]
+                if rangesOverlap userVa pages r.UserVa r.Pages then overlaps <- true
+                i <- i + 1
+            if overlaps then Error InvalidSegment
+            elif pages > sb.Owner.MemBudgetPages - sb.Owner.UsedPages then Error BudgetExceeded
+            else
+#if HOST_TEST
+                let hostPages = Array.init pages (fun _ -> Array.zeroCreate<byte> pageSize)
+                let region = {
+                    UserVa = userVa
+                    Pages = pages
+                    Kind = DualCodeWx
+                    IsImplicitStack = false
+                    Perms = Array.create pages ExecRead
+                    HostPages = hostPages
+                }
+                sb.Regions.Add region
+                sb.PageCount <- sb.PageCount + pages
+                sb.Owner.UsedPages <- sb.Owner.UsedPages + pages
+                Ok (sb.Regions.Count - 1)
+#else
+                if sb.Root = kptrNull then Error BackendError
+                else
+                    let frames = Array.create pages kptrNull
+                    let mutable ok = true
+                    let mutable p = 0
+                    while ok && p < pages do
+                        let page = umTryNewPage ()
+                        if page = kptrNull then
+                            ok <- false
+                        else
+                            let va = (userVa + int64 p * pageSize64) * 1L<userva>
+                            if not (umTryMapUserPage sb.Root va (paddrOfKva page) rxPteFlags) then
+                                pageFreeK page
+                                ok <- false
+                            else
+                                frames.[p] <- page
+                                p <- p + 1
+                    if not ok then
+                        // Roll back pages mapped during this failed call.
+                        for q = 0 to p - 1 do
+                            let va = (userVa + int64 q * pageSize64) * 1L<userva>
+                            let slot = umLeafSlot sb.Root va
+                            if slot <> kptrNull then
+                                kWr64 slot 0<bytes> 0L
+                            pageFreeK frames.[q]
+                        Error BackendError
+                    else
+                        let region = {
+                            UserVa = userVa
+                            Pages = pages
+                            Kind = DualCodeWx
+                            IsImplicitStack = false
+                            Perms = Array.create pages ExecRead
+                            Frames = frames
+                        }
+                        sb.Regions.Add region
+                        sb.PageCount <- sb.PageCount + pages
+                        sb.Owner.UsedPages <- sb.Owner.UsedPages + pages
+                        Ok (sb.Regions.Count - 1)
+#endif
+
+/// One-way transition turning a `PrivateRwNx` or `DualCodeWx` region into immutable `CodeRx`.
+/// Permanently drops writeability: subsequent `writeDualCode`, `writeGuest`, or
+/// `protectPages ... ReadWrite` return `Error Denied`.
+let sealRegionRx (sb: Sandbox) (regionId: int) : Result<unit, SandboxError> =
+    if not sb.Alive then Error Revoked
+    elif regionId < 0 || regionId >= sb.Regions.Count then Error NotFound
+    else
+        let r = sb.Regions.[regionId]
+        if r.IsImplicitStack then Error Denied
+        elif r.Kind = CodeRx then Ok ()
+        else
+#if !HOST_TEST
+            let mutable missing = false
+            for p = 0 to r.Pages - 1 do
+                if r.Perms.[p] <> NoAccess then
+                    let va = (r.UserVa + int64 p * pageSize64) * 1L<userva>
+                    if sb.Root = kptrNull || umLeafSlot sb.Root va = kptrNull then
+                        missing <- true
+            if missing then Error BackendError
+            else
+                r.Kind <- CodeRx
+                for p = 0 to r.Pages - 1 do
+                    if r.Perms.[p] <> NoAccess then
+                        r.Perms.[p] <- ExecRead
+                        let va = (r.UserVa + int64 p * pageSize64) * 1L<userva>
+                        let slot = umLeafSlot sb.Root va
+                        let phys = int64 (paddrOfKva r.Frames.[p]) &&& umPageAddressMask
+                        kWr64 slot 0<bytes> (phys ||| rxPteFlags)
+                Ok ()
+#else
+            r.Kind <- CodeRx
+            for p = 0 to r.Pages - 1 do
+                if r.Perms.[p] <> NoAccess then
+                    r.Perms.[p] <- ExecRead
+            Ok ()
+#endif
+
+/// Register an executable ring-3 `#PF` fault upcall handler in `sb`.
+let registerFaultUpcall (sb: Sandbox) (handlerVa: int64) : Result<unit, SandboxError> =
+    if not sb.Alive then Error Revoked
+    elif not (isExecutableVa sb handlerVa) then Error InvalidAddress
+    else
+        sb.FaultUpcallVa <- Some handlerVa
+        Ok ()
+
+/// Mark the end of an active `#PF` fault upcall so subsequent faults may be delivered.
+let completeFaultUpcall (sb: Sandbox) : unit =
+    sb.InFaultUpcall <- false
+
+/// Decide whether a `#PF` should be delivered to the registered ring-3 upcall or propagated.
+/// Sets `sb.InFaultUpcall` when returning `DeliverToUpcall` to guard against recursive `#PF`.
+let simulateFaultDelivery (sb: Sandbox) (faultLocation: int64) (errorCode: int64) : FaultDelivery =
+    if not sb.Alive then PropagateFault
+    else
+        match sb.FaultUpcallVa with
+        | None -> PropagateFault
+        | Some _ when sb.InFaultUpcall -> PropagateFault
+        | Some handlerVa ->
+            sb.InFaultUpcall <- true
+            DeliverToUpcall (handlerVa, faultLocation, errorCode)
+
+// ---- Multi-thread shared CR3 & futex wait/wake -----------------------------
+
+/// Spawn a new thread sharing `sb`'s address space (CR3), charging `sb.Owner.UsedThreads`.
+/// Validates `entryVa` is executable and `stackVa` is 16-byte aligned and writable.
+let spawnThread (sb: Sandbox) (entryVa: int64) (stackVa: int64) (arg0: int64) : Result<SandboxThread, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif sb.Owner.UsedThreads >= sb.Owner.MaxThreads then Error BudgetExceeded
+    elif not (isExecutableVa sb entryVa) then Error InvalidAddress
+    elif (stackVa &&& 15L) <> 0L || not (isWritableVa sb stackVa) then Error InvalidAddress
+    else
+        let th = {
+            Id = sb.NextThreadId
+            Sandbox = sb
+            Generation = sb.Generation
+            EntryVa = entryVa
+            StackVa = stackVa
+            Arg0 = arg0
+            State = ThreadState.Ready
+        }
+        sb.NextThreadId <- sb.NextThreadId + 1
+        sb.Threads.Add th
+        sb.LiveThreadCount <- sb.LiveThreadCount + 1
+        sb.Owner.UsedThreads <- sb.Owner.UsedThreads + 1
+        Ok th
+
+/// Mark a thread exited and release its thread budget slot back to its owning domain.
+/// Idempotent: calling on an already exited or killed thread is a no-op.
+let exitThread (th: SandboxThread) (code: int64) : unit =
+    match th.State with
+    | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
+        th.State <- ThreadState.Exited code
+        let sb = th.Sandbox
+        if sb.LiveThreadCount > 0 then
+            sb.LiveThreadCount <- sb.LiveThreadCount - 1
+        if sb.Alive && sb.Owner.Active && sb.Owner.UsedThreads > 0 then
+            sb.Owner.UsedThreads <- sb.Owner.UsedThreads - 1
+    | ThreadState.Exited _ | ThreadState.Killed -> ()
+
+let private readGuestInt32Le (sb: Sandbox) (userVa: int64) : Result<int32, SandboxError> =
+    match validateGuestRange sb userVa 4 false with
+    | Error e -> Error e
+    | Ok () ->
+        let r = sb.Regions.[findRegionForVa sb userVa]
+        let rel = int (userVa - r.UserVa)
+        let pg = rel / pageSize
+        let within = rel % pageSize
+#if HOST_TEST
+        let page = r.HostPages.[pg]
+        let b0 = int page.[within]
+        let b1 = int page.[within + 1]
+        let b2 = int page.[within + 2]
+        let b3 = int page.[within + 3]
+#else
+        let src = r.Frames.[pg]
+        let b0 = kRd8 src (within * 1<bytes>)
+        let b1 = kRd8 src ((within + 1) * 1<bytes>)
+        let b2 = kRd8 src ((within + 2) * 1<bytes>)
+        let b3 = kRd8 src ((within + 3) * 1<bytes>)
+#endif
+        Ok (int32 ((b0 &&& 0xFF) ||| ((b1 &&& 0xFF) <<< 8) ||| ((b2 &&& 0xFF) <<< 16) ||| ((b3 &&& 0xFF) <<< 24)))
+
+/// Park `th` on `wordVa` if the 32-bit little-endian value at `wordVa` equals `expected`.
+/// Returns `Ok true` if parked, `Ok false` if the value did not match.
+let futexWait (sb: Sandbox) (th: SandboxThread) (wordVa: int64) (expected: int32) : Result<bool, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif not (sameSandbox th.Sandbox sb) || th.Generation <> sb.Generation then Error Denied
+    else
+        match th.State with
+        | ThreadState.Exited _ | ThreadState.Killed -> Error Revoked
+        | ThreadState.BlockedOnFutex _ -> Error Denied
+        | ThreadState.Ready ->
+            if (wordVa &&& 3L) <> 0L then Error InvalidAddress
+            else
+                match readGuestInt32Le sb wordVa with
+                | Error e -> Error e
+                | Ok actual ->
+                    if actual = expected then
+                        th.State <- ThreadState.BlockedOnFutex wordVa
+                        Ok true
+                    else
+                        Ok false
+
+/// Wake up to `maxWake` threads in `sb` blocked on `wordVa`, returning the count woken.
+let futexWake (sb: Sandbox) (wordVa: int64) (maxWake: int) : Result<int, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif (wordVa &&& 3L) <> 0L then Error InvalidAddress
+    elif maxWake <= 0 then Ok 0
+    else
+        let mutable woken = 0
+        let mutable i = 0
+        while i < sb.Threads.Count && woken < maxWake do
+            let th = sb.Threads.[i]
+            match th.State with
+            | ThreadState.BlockedOnFutex va when va = wordVa ->
+                th.State <- ThreadState.Ready
+                woken <- woken + 1
+            | _ -> ()
+            i <- i + 1
+        Ok woken
 
 /// Read guest memory from a stopped sandbox with full bounds and mapping validation.
 let readGuest (sb: Sandbox) (userVa: int64) (dst: byte[]) (dstOff: int) (len: int) : Result<unit, SandboxError> =
@@ -900,7 +1335,17 @@ let resumeWithGate (gate: Ring3Gate) (sb: Sandbox) (onSyscall: SyscallHandler) :
                     let vec = int (kRd64 sb.State faultVectorOff)
                     let err = kRd64 sb.State faultErrorOff
                     let faultVa = kRd64 sb.State faultAddrOff
-                    resultStop <- Some (Faulted (vec, err, faultVa))
+                    if vec = 14 then
+                        match simulateFaultDelivery sb faultVa err with
+                        | DeliverToUpcall (handlerVa, fva, ferr) ->
+                            kWr64 sb.State 40<bytes> fva
+                            kWr64 sb.State 32<bytes> ferr
+                            kWr64 sb.State 128<bytes> handlerVa
+                            kWr64 sb.State 136<bytes> 0x202L
+                        | PropagateFault ->
+                            resultStop <- Some (Faulted (vec, err, faultVa))
+                    else
+                        resultStop <- Some (Faulted (vec, err, faultVa))
                 else
                     resultStop <- Some (Faulted (-2, int64 reason, 0L))
         sb.Running <- false
