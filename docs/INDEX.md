@@ -7,6 +7,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 ---
 
 ## 1. Core Capability Model & Process / Domain Tree
+- [comparisons.md](comparisons.md) — comparison of `rbt-os` against Midori/Singularity, Fuchsia, Genode/Sculpt, seL4, and Redox, plus `os/cap_bench.fs` benchmark targets.
 - **No ambient authority:** processes receive only explicit, revocable capability grants from their launcher.
 - **Trust boundary (`rbt-compiler` in the TCB):** safe language-secured `.rbo` outputs (no kernel `Raw`/MMIO primitives, valid `RBTGCTB1` GC maps, attested by a trusted `rbt-compiler`) may run natively in ring-0 with capability-only authority. All non-`rbt-compiler` binaries and dynamic JIT outputs (`.NET`, `rbt-media`, Browser `BLV4SNAP` Document VM) are untrusted artifacts confined to ring-3 `UmSandbox`.
 - **Hierarchical `Domain` tree** ([`os/um_sandbox.fs`](../os/um_sandbox.fs)):
