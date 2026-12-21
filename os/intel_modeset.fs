@@ -618,9 +618,13 @@ let mdVddOn () =
         intelWr ((regPpOffDelays 0) * 1<regoff>) ((vbtT10 <<< 16) ||| vbtT9)
     if (intelRd ((regPpControl 0) * 1<regoff>)) &&& 8 = 0 then
         mdRmw (regPpControl 0) 0 8
+        let _ = intelRd ((regPpControl 0) * 1<regoff>)
         if (intelRd ((regPpStatus 0) * 1<regoff>)) &&& (1 <<< 31) = 0 then delayUs (gpuMax 1000 (vbtT1T3 * 100))
 
-let mdVddOff () = mdRmw (regPpControl 0) 8 0
+let mdVddOff () =
+    mdRmw (regPpControl 0) 8 0
+    let _ = intelRd ((regPpControl 0) * 1<regoff>)
+    ()
 
 let mdEdpPanelOn () =
     let _ = intelPanelPowerOn ()
@@ -628,8 +632,13 @@ let mdEdpPanelOn () =
 
 let mdEdpBacklight () =
     intelBlc <- if vbtBlcType = 2 || vbtBlcType < 0 then vbtBlcController else -1
-    mdRmw (regPpControl 0) 0 4                         // EDP_BLC_ENABLE
     if intelBlc >= 0 then intelBacklightOn ()
+    let onReg = intelRd ((regPpOnDelays 0) * 1<regoff>)
+    let ticks = onReg &&& 0x1FFF
+    delayUs (if onReg = -1 || ticks = 0 then 50000 else ((ticks + 9) / 10) * 1000)
+    mdRmw (regPpControl 0) 0 4                         // EDP_BLC_ENABLE
+    let _ = intelRd ((regPpControl 0) * 1<regoff>)
+    ()
 
 // ----------------------------------------------------------------------------
 // Enable / disable an output on a pipe.
@@ -684,7 +693,7 @@ let mdDisable audio (s: int) =
     let p = moPipe.[s]
     if p >= 0 then
         mdAudioOff audio s
-        if moKind.[s] = 4 && intelBlc >= 0 then intelPanelPowerOff ()
+        if moKind.[s] = 4 then intelPanelPowerOff ()
         mdPlaneOff p
         intelWr ((regTransConf p) * 1<regoff>) 0
         let _ = mdWait (regTransConf p) (1 <<< 30) 0 100000
@@ -719,6 +728,11 @@ let private mdEnableMode audio (s: int) (p: int) (m: int) (retrain: bool) =
             if link = 1 then mdDisable audio s
             else
                 mpSlot.[p] <- -1
+                mpW.[p] <- 0
+                mpH.[p] <- 0
+                mpClk.[p] <- 0
+                mdDdbStart.[p] <- 0
+                mdDdbEnd.[p] <- 0
                 moPipe.[s] <- -1
                 moMode.[s] <- -1
         ok

@@ -592,31 +592,62 @@ let intelAperInit (bdf: Bdf) =
     if int64 intelAper = 0L then putS "MiB: unusable, stolen accessed directly\n"
     else putS "MiB: mapped WC\n"
 
-let mutable private intelPanel : IntelScanout.PchPanel option = None
+// Scalar PCH panel state (no process-heap pointers in module mutables).
+let mutable private intelPanelValid = 0
+let mutable private intelPanelLayout = 0
+let mutable private intelPanelPipe = -1
+let mutable private intelPanelDdi = 0
+let mutable private intelPanelPower = 0
+let mutable private intelPanelPwmCtl = 0
+let mutable private intelPanelIncrement = 0
+let mutable private intelPanelPeriod = 0
+let mutable private intelPanelGated = false
 let mutable private intelHpdStable = -1
 let mutable private intelHpdSample = -1
 
 let intelResetScanout () =
-    intelPanel <- None
+    intelPanelValid <- 0
+    intelPanelLayout <- 0
+    intelPanelPipe <- -1
+    intelPanelDdi <- 0
+    intelPanelPower <- 0
+    intelPanelPwmCtl <- 0
+    intelPanelIncrement <- 0
+    intelPanelPeriod <- 0
+    intelPanelGated <- false
     gpuBrightnessPct <- -1
     intelHpdStable <- -1
     intelHpdSample <- -1
 
+let intelLogExternalRoute pipe read =
+    match IntelScanout.externalRoute pipe read with
+    | Some (struct (port, mode)) ->
+        putS "[GPU-INTEL] external pipe "
+        putc (65 + pipe)
+        putS " DDI "
+        putc (65 + port)
+        putS (if mode = 2 then " DP SST\n" elif mode = 1 then " DVI\n" else " HDMI\n")
+    | None -> ()
+
 let intelAdoptDdi layout pipe read =
-    match IntelScanout.readPchPanel layout pipe read with
-    | Some (struct (panel, pct)) ->
-        intelPanel <- Some panel
+    let struct (ok, ddi, power, ctl, increment, period, pct) =
+        IntelScanout.readPchPanelFields layout pipe read
+    if ok then
+        intelPanelValid <- 1
+        intelPanelLayout <- layout
+        intelPanelPipe <- pipe
+        intelPanelDdi <- ddi
+        intelPanelPower <- power
+        intelPanelPwmCtl <- ctl
+        intelPanelIncrement <- increment
+        intelPanelPeriod <- period
+        intelPanelGated <- false
         gpuBrightnessPct <- pct
         putS "[GPU-INTEL] eDP PCH brightness "
         putd pct
         putS "% (kept)\n"
-    | None ->
-        match IntelScanout.externalRoute pipe read with
-        | Some (struct (port, mode)) ->
-            putS "[GPU-INTEL] external DDI "
-            putc (65 + port)
-            putS (if mode = 2 then " DP SST\n" elif mode = 1 then " DVI\n" else " HDMI\n")
-        | None -> ()
+    else
+        intelLogExternalRoute pipe read
     intelHpdStable <- IntelScanout.externalHpd read
     intelHpdSample <- intelHpdStable
     if intelHpdStable >= 0 then
@@ -624,20 +655,21 @@ let intelAdoptDdi layout pipe read =
         putd intelHpdStable
         nl ()
 
-// Read only. Debounce over two GPU service ticks and never acknowledge
-// hotplug interrupts which a firmware handler may still own.
+// Read only. Per-port 2-tick debounce over SDEISR bits 23:21 (DDI B/C/D);
+// never acknowledge hotplug interrupts which a firmware handler may still own.
 let intelScanoutService () =
     if intelHpdStable >= 0 then
         let sample = IntelScanout.externalHpd (fun reg -> regRd32 (mmioOf (int64 gpuPciBar0P)) (reg * 1<regoff>))
-        if sample >= 0 && sample = intelHpdSample && sample <> intelHpdStable then
-            let changed = sample ^^^ intelHpdStable
-            intelHpdStable <- sample
+        let struct (newStable, newPending, changed) =
+            IntelScanout.debounceHpd intelHpdStable intelHpdSample sample
+        intelHpdStable <- newStable
+        intelHpdSample <- newPending
+        if changed <> 0 then
             for bit = 0 to 2 do
                 if changed &&& (1 <<< bit) <> 0 then
                     putS "[GPU-INTEL] HPD DDI "
                     putc (66 + bit)
-                    putS (if sample &&& (1 <<< bit) = 0 then " low\n" else " high\n")
-        intelHpdSample <- sample
+                    putS (if newStable &&& (1 <<< bit) = 0 then " low\n" else " high\n")
 
 let intelLmemBlack () =
     if intelLmemBlackPg = 0L then
@@ -1632,10 +1664,18 @@ let intelPanelPowerOn () =
     putS "kcyc\n"
     ok
 
-// Backlight off (before any panel power-down), then panel off.
+// Backlight gate off + T9, then PWM off, then panel power off (intel_pps.c).
 let intelPanelPowerOff () =
+    let ctl0 = intelRd ((regPpControl 0) * 1<regoff>)
+    if ctl0 <> -1 && ctl0 &&& 4 <> 0 then
+        intelWr ((regPpControl 0) * 1<regoff>) (ctl0 &&& ~~~4)
+        let _ = intelRd ((regPpControl 0) * 1<regoff>)
+        let offReg = intelRd ((regPpOffDelays 0) * 1<regoff>)
+        let ticks = offReg &&& 0x1FFF
+        delayUs (if offReg = -1 || ticks = 0 then 50000 else ((ticks + 9) / 10) * 1000)
     if intelBlc >= 0 then intelWr ((regBlcCtl intelBlc) * 1<regoff>) ((intelRd ((regBlcCtl intelBlc) * 1<regoff>)) &&& ~~~blcPwmEnable)
-    intelWr ((regPpControl 0) * 1<regoff>) ((intelRd ((regPpControl 0) * 1<regoff>)) &&& ~~~1)
+    intelWr ((regPpControl 0) * 1<regoff>) ((intelRd ((regPpControl 0) * 1<regoff>)) &&& ~~~5)
+    let _ = intelRd ((regPpControl 0) * 1<regoff>)
     let _ = intelWaitBits (regPpStatus 0) (1 <<< 31) 0
     intelPutHex "[GPU-INTEL] eDP panel power-down: PP_STATUS=" (intelRd ((regPpStatus 0) * 1<regoff>))
     nl ()
@@ -1696,14 +1736,20 @@ let intelPanelInit () =
 // HSW/BDW/SKL gate the backlight at 0%; Gen12 uses the duty register.
 let intelSetBrightness (pct: int) =
     if gpuBackend = 6 then
-        let regs = mmioOf (int64 gpuPciBar0P)
-        let read reg = regRd32 regs (reg * 1<regoff>)
-        let write reg value = regWr32 regs (reg * 1<regoff>) value
-        match intelPanel with
-        | Some panel when IntelScanout.setPchPanel panel pct read write delayUs ->
-            gpuBrightnessPct <- pct
-            1
-        | _ -> 0
+        if intelPanelValid = 0 then 0
+        else
+            let regs = mmioOf (int64 gpuPciBar0P)
+            let read reg = regRd32 regs (reg * 1<regoff>)
+            let write reg value = regWr32 regs (reg * 1<regoff>) value
+            let struct (ok, gated) =
+                IntelScanout.setPchPanelState intelPanelLayout intelPanelPipe intelPanelDdi
+                                              intelPanelPower intelPanelPwmCtl intelPanelIncrement
+                                              intelPanelPeriod intelPanelGated pct read write delayUs
+            if ok then
+                intelPanelGated <- gated
+                gpuBrightnessPct <- pct
+                1
+            else 0
     elif intelBlc < 0 || intelBlcFreq = 0 then 0
     else
     let p = gpuClamp pct 0 100
