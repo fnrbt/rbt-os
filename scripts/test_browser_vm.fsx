@@ -136,7 +136,7 @@ match parseSnapshot valid15 with
     checkEq "v15 builtin name" "test_builtin" img.Builtins.[0].Name
     check "v15 has runtime extension" img.RuntimeExtension.IsSome
     match findThunk img engineDispatchLabel with
-    | Some t -> checkEq "v15 dispatch thunk VA" (synthBase + 16UL) t.Address
+    | Some t -> checkEq "v15 dispatch thunk VA" (synthBase + 16UL) t.EntryValue
     | None -> check "v15 dispatch thunk found" false
     match findImportSlot img "managed:browser_engine_query" with
     | Some s -> checkEq "v15 engine_query slot" 1 s.Slot
@@ -207,8 +207,8 @@ for (path, expectDispatch) in realSnaps do
             if expectDispatch then
                 match findThunk img engineDispatchLabel with
                 | Some t ->
-                    printfn "  [snap]   found %s @ 0x%X" t.Label t.Address
-                    check "fsharp+javascript has engine-document-dispatch" (t.Address > 0UL)
+                    printfn "  [snap]   found %s @ 0x%X" t.Label t.EntryValue
+                    check "fsharp+javascript has engine-document-dispatch" (t.EntryValue > 0UL)
                 | None ->
                     check "fsharp+javascript has engine-document-dispatch" false
                 check "fsharp+javascript has browser_engine_query slot"

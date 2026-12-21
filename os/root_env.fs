@@ -473,3 +473,221 @@ let private pair (gate, left, right) =
 let startPair gate left right =
     spawnWithEndpointWiring "root-composer" 0 (heapSize 4194304L<bytes>) 131072L<bytes>
         (fun child -> Some (gate, gpuMovePort left child, gpuMovePort right child)) pair |> started
+
+// ============================================================================
+// Batch 3 (A3): Capability services for BlockLease, VfsScope, read-only
+// platform grants (fonts, trustAnchors), UTC clock, and hierarchical UmSandbox
+// domains for browser instances (durable profile/cache or RAM private mode).
+// ============================================================================
+
+let private blockErrorCode = function
+    | BlockLease.Revoked -> denied
+    | BlockLease.ReadOnly -> denied
+    | BlockLease.OutOfBounds -> badType
+    | BlockLease.QuotaExceeded -> exhausted
+    | BlockLease.PoolFull -> exhausted
+    | BlockLease.NotFound -> unknown
+    | BlockLease.CorruptMetadata -> closed
+    | BlockLease.IoError -> closed
+    | BlockLease.InvalidArg -> badType
+
+/// Expose a delegated BlockLease.SessionGrant over CapRpc ("BlockLease/1").
+/// Callers receive logical block access only; the OwnerGrant stays in Home.
+let blockLeaseService (session: BlockLease.SessionGrant) : CapRpc.Value =
+    let readBlock arg =
+        match arg with
+        | Word idx when idx >= 0L && idx <= int64 System.Int32.MaxValue ->
+            let tmp = Array.zeroCreate<byte> BlockLease.BlockSize
+            match BlockLease.readBlock session (int idx) tmp 0 with
+            | BlockLease.Ok () -> grant (buffer tmp)
+            | BlockLease.Err e -> Error (blockErrorCode e)
+        | _ -> Error badType
+    let writeBlock arg =
+        match arg with
+        | Bytes b ->
+            let n = bufFrozenLength b
+            if n <> 4 + BlockLease.BlockSize then Error badType
+            else
+                match bufFrozenBytes b n with
+                | None -> Error closed
+                | Some payload ->
+                    let idx =
+                        (int payload.[0]) ||| (int payload.[1] <<< 8) |||
+                        (int payload.[2] <<< 16) ||| (int payload.[3] <<< 24)
+                    match BlockLease.writeBlock session idx payload 4 with
+                    | BlockLease.Ok () -> Word (int64 BlockLease.BlockSize)
+                    | BlockLease.Err e -> Error (blockErrorCode e)
+        | _ -> Error badType
+    let capacity _ =
+        match BlockLease.capacity session with
+        | BlockLease.Ok n -> Word (int64 n)
+        | BlockLease.Err e -> Error (blockErrorCode e)
+    let flush _ =
+        match BlockLease.flush session with
+        | BlockLease.Ok () -> Word 1L
+        | BlockLease.Err e -> Error (blockErrorCode e)
+    let grow arg =
+        match arg with
+        | Word newBlocks when newBlocks >= 0L && newBlocks <= int64 System.Int32.MaxValue ->
+            match BlockLease.grow session (int newBlocks) with
+            | BlockLease.Ok () -> Word newBlocks
+            | BlockLease.Err e -> Error (blockErrorCode e)
+        | _ -> Error badType
+    let discard arg =
+        match arg with
+        | Word packed when packed >= 0L ->
+            let startBlock = int (packed &&& 0xFFFFFFFFL)
+            let count = int (packed >>> 32)
+            match BlockLease.discard session startBlock count with
+            | BlockLease.Ok () -> Word (int64 count)
+            | BlockLease.Err e -> Error (blockErrorCode e)
+        | _ -> Error badType
+    service "BlockLease/1" [|
+        methodOf 2 "capacity" wordKind wordKind capacity
+        methodOf 3 "readBlock" wordKind bytesKind readBlock
+        methodOf 4 "writeBlock" bytesKind wordKind writeBlock
+        methodOf 5 "flush" wordKind wordKind flush
+        methodOf 6 "grow" wordKind wordKind grow
+        methodOf 7 "discard" wordKind wordKind discard
+    |]
+
+/// Expose a capability-scoped VfsScope.Grant over CapRpc ("VfsScope/1").
+let vfsScopeService (scope: VfsScope.Grant) : CapRpc.Value =
+    let mapErr = function
+        | VfsScope.Revoked | VfsScope.Denied -> denied
+        | VfsScope.NotFound -> unknown
+        | VfsScope.QuotaExceeded | VfsScope.EntryLimitExceeded -> exhausted
+        | VfsScope.InvalidPath | VfsScope.AlreadyExists
+        | VfsScope.IsDirectory | VfsScope.NotDirectory
+        | VfsScope.NotEmpty | VfsScope.BackendError -> badType
+    let stat arg =
+        match arg with
+        | Text path ->
+            match VfsScope.stat scope path with
+            | VfsScope.Ok st -> Word st.Size
+            | VfsScope.Err e -> Error (mapErr e)
+        | _ -> Error badType
+    let readFile arg =
+        match arg with
+        | Text path ->
+            match VfsScope.read scope path with
+            | VfsScope.Ok data -> grant (buffer data)
+            | VfsScope.Err e -> Error (mapErr e)
+        | _ -> Error badType
+    let mkdir arg =
+        match arg with
+        | Text path ->
+            match VfsScope.mkdir scope path with
+            | VfsScope.Ok () -> Word 1L
+            | VfsScope.Err e -> Error (mapErr e)
+        | _ -> Error badType
+    let deletePath arg =
+        match arg with
+        | Text path ->
+            match VfsScope.delete scope path with
+            | VfsScope.Ok () -> Word 1L
+            | VfsScope.Err e -> Error (mapErr e)
+        | _ -> Error badType
+    service "VfsScope/1" [|
+        methodOf 2 "stat" textKind wordKind stat
+        methodOf 3 "read" textKind bytesKind readFile
+        methodOf 4 "mkdir" textKind wordKind mkdir
+        methodOf 5 "delete" textKind wordKind deletePath
+    |]
+
+/// Expose an immutable read-only byte grant (e.g. CA trust anchors, font pack).
+let readOnlyBlobService (data: byte[]) : CapRpc.Value =
+    let read _ = grant (buffer data)
+    let size _ = Word (int64 data.Length)
+    service "ReadOnlyBlob/1" [|
+        methodOf 2 "read" wordKind bytesKind read
+        methodOf 3 "size" wordKind wordKind size
+    |]
+
+/// Expose a read-only UTC clock grant ("Clock/1") for X.509 expiry and cookies.
+let clockService (nowMsFn: unit -> int64) : CapRpc.Value =
+    service "Clock/1" [|
+        methodOf 2 "nowMs" wordKind wordKind (fun _ -> Word (nowMsFn ()))
+    |]
+
+/// Derive a per-instance ring-3 sandbox Domain from Home's root domain.
+/// Browser instances get CanSpawn only (no nested derive, no handover), so
+/// revoking the browser instance transitively kills every tab Document VM.
+let browserSandboxDomain (rootDomain: UmSandbox.Domain) (memPages: int) (maxTabs: int) : Result<UmSandbox.Domain, UmSandbox.SandboxError> =
+    let rights : UmSandbox.DomainRights =
+        { CanDerive = false; CanSpawn = true; CanHandover = false }
+    UmSandbox.derive rootDomain memPages maxTabs rights
+
+/// Per-instance browser capability bundle composed by Home.
+/// Private instances pass None for durable owners and get ephemeral RAM leases.
+type BrowserInstanceCaps =
+    { SandboxDomain: UmSandbox.Domain
+      ProfileSession: BlockLease.SessionGrant option
+      CacheSession: BlockLease.SessionGrant option
+      Env: CapRpc.Value
+      Revoke: unit -> unit }
+
+let provisionBrowserCaps
+    (rootDomain: UmSandbox.Domain)
+    (sandboxPages: int)
+    (maxTabs: int)
+    (profileOwner: BlockLease.OwnerGrant option)
+    (cacheOwner: BlockLease.OwnerGrant option)
+    (downloadGrant: VfsScope.Grant option)
+    (fontsPack: byte[])
+    (trustAnchorsPem: byte[])
+    (nowMsFn: unit -> int64)
+    : BrowserInstanceCaps option =
+    match browserSandboxDomain rootDomain sandboxPages maxTabs with
+    | Result.Error _ -> None
+    | Result.Ok domain ->
+        let profileSession =
+            match profileOwner with
+            | Some owner ->
+                match BlockLease.delegateSession owner true with
+                | BlockLease.Ok s -> Some s
+                | BlockLease.Err _ -> None
+            | None ->
+                // Ephemeral RAM-backed block lease for private/scratch browser.
+                match BlockLease.format (BlockLease.createRamBackend 256) 1 with
+                | BlockLease.Ok pool ->
+                    match BlockLease.createVolume pool 16 256 with
+                    | BlockLease.Ok owner ->
+                        match BlockLease.delegateSession owner true with
+                        | BlockLease.Ok s -> Some s
+                        | BlockLease.Err _ -> None
+                    | BlockLease.Err _ -> None
+                | BlockLease.Err _ -> None
+        let cacheSession =
+            match cacheOwner with
+            | Some owner ->
+                match BlockLease.delegateSession owner true with
+                | BlockLease.Ok s -> Some s
+                | BlockLease.Err _ -> None
+            | None -> None
+        let names = [| "profile"; "cache"; "download"; "fonts"; "trustAnchors"; "clock" |]
+        let fontsSvc = readOnlyBlobService fontsPack
+        let trustSvc = readOnlyBlobService trustAnchorsPem
+        let clockSvc = clockService nowMsFn
+        let profileSvc = match profileSession with Some s -> blockLeaseService s | None -> Error denied
+        let cacheSvc = match cacheSession with Some s -> blockLeaseService s | None -> Error denied
+        let dlSvc = match downloadGrant with Some g -> vfsScopeService g | None -> Error denied
+        let env =
+            environment names (function
+                | "profile" -> profileSvc
+                | "cache" -> cacheSvc
+                | "download" -> dlSvc
+                | "fonts" -> fontsSvc
+                | "trustAnchors" -> trustSvc
+                | "clock" -> clockSvc
+                | _ -> Error denied)
+        let revoke () =
+            UmSandbox.revokeDomain domain
+            Option.iter (fun owner -> BlockLease.revokeSessions owner |> ignore) profileOwner
+            Option.iter (fun owner -> BlockLease.revokeSessions owner |> ignore) cacheOwner
+            Option.iter VfsScope.revoke downloadGrant
+        Some { SandboxDomain = domain
+               ProfileSession = profileSession
+               CacheSession = cacheSession
+               Env = env
+               Revoke = revoke }

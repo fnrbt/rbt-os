@@ -141,6 +141,30 @@ let desktopDiskFromBlocks
       WriteSector = writeSector
       Flush = sectorDisk.Flush }
 
+// Adapt a capability-scoped BlockLease.SessionGrant directly to a 512-byte DesktopDisk.
+let desktopDiskFromBlockGrant (grant: BlockLease.SessionGrant) : DesktopDisk =
+    let blocks =
+        match BlockLease.capacity grant with
+        | BlockLease.Ok n when n > 0 -> int64 n
+        | _ -> 0L
+    let read4k (blockIdx: int64) (dst: byte[]) (dstOff: int) =
+        if blockIdx < 0L || blockIdx > int64 System.Int32.MaxValue then false
+        else
+            match BlockLease.readBlock grant (int blockIdx) dst dstOff with
+            | BlockLease.Ok () -> true
+            | BlockLease.Err _ -> false
+    let write4k (blockIdx: int64) (src: byte[]) (srcOff: int) =
+        if blockIdx < 0L || blockIdx > int64 System.Int32.MaxValue then false
+        else
+            match BlockLease.writeBlock grant (int blockIdx) src srcOff with
+            | BlockLease.Ok () -> true
+            | BlockLease.Err _ -> false
+    let flush4k () =
+        match BlockLease.flush grant with
+        | BlockLease.Ok () -> true
+        | BlockLease.Err _ -> false
+    desktopDiskFromBlocks blocks read4k write4k flush4k
+
 // The bound caller owns and retains this contiguous sector staging buffer.
 // Only its grant, never the NT exchange frame, goes to the disk provider.
 let desktopDiskBind (env: DesktopEnvironment) (stage: int) : DesktopEnvironment =

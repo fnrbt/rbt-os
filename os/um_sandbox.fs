@@ -88,7 +88,7 @@ type SyscallHandler = int64 -> int64 -> int64 -> int64 -> int64 -> int64 -> int6
 type SandboxStop =
     | SyscallReturn of int64
     | Exited of int64
-    | Faulted of vector: int * errorCode: int64 * addr: int64
+    | Faulted of vector: int * errorCode: int64 * faultLocation: int64
     | Killed
 
 type Region = {

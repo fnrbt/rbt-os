@@ -106,7 +106,7 @@ type SnapBuiltin = {
 
 type SnapThunk = {
     Label: string
-    Address: uint64
+    EntryValue: uint64
 }
 
 type SnapNameSymbols = {
@@ -648,7 +648,7 @@ let private parseRuntimeExtension (c: Cursor) (segs: SnapSegment[]) : SnapResult
                                         match checkSegLocation segs segIdx off 1UL "thunk" with
                                         | Some e -> err <- Some e
                                         | None ->
-                                            thunks.[i] <- { Label = label; Address = segs.[int segIdx].ExecBase + off }
+                                            thunks.[i] <- { Label = label; EntryValue = segs.[int segIdx].ExecBase + off }
                                     i <- i + 1
                                 match err with
                                 | Some e -> SnapErr e
@@ -917,7 +917,7 @@ let summarizeImage (image: SnapImage) : ImageSummary =
         | None -> false, 0, 0, false, 0UL
         | Some ext ->
             match findThunk image engineDispatchLabel with
-            | Some t -> true, ext.FuncTableCount, ext.Thunks.Length, true, t.Address
+            | Some t -> true, ext.FuncTableCount, ext.Thunks.Length, true, t.EntryValue
             | None -> true, ext.FuncTableCount, ext.Thunks.Length, false, 0UL
     {
         Version = image.Header.Version
@@ -1622,7 +1622,7 @@ let bootWithOps (ops: VmHostOps) (snapBytes: byte[]) (preferredTrampolineVa: int
                             | None ->
                                 let dispatchVa =
                                     match findThunk image engineDispatchLabel with
-                                    | Some t -> relocateVa image.Segments newBases t.Address
+                                    | Some t -> relocateVa image.Segments newBases t.EntryValue
                                     | None -> 0UL
                                 SnapOk {
                                     Image = image
