@@ -42,10 +42,7 @@ type private ProviderState =
       SshCfg: SshTerm.Config.SshTargetConfig
       BrowserNavRing: int
       InitialUrl: string
-      Lanes: AppManager.Lane[]
-      MobileAppMgr: AppManager.Client
-      ContainersAppMgr: AppManager.Client
-      ReplAppMgr: AppManager.Client }
+      InitialLanes: AppManager.Lane[] }
 
 let private allProfiles : AppManager.ProfileInfo[] =
     [| { Id = "browser"; Label = "Browser"; Badge = "Net · TLS"; DefaultW = 800; DefaultH = 590 }
@@ -54,9 +51,10 @@ let private allProfiles : AppManager.ProfileInfo[] =
        { Id = "ssh-term"; Label = "SSH Terminal"; Badge = "SSH · PTY"; DefaultW = 760; DefaultH = 490 }
        { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH } |]
 
-let private isAppProfile (p: AppManager.ProfileInfo) = p.Id <> "mobile-home"
+// Explicit least-privilege attenuation for Containers (only needs to activate Browser).
+// Apps requesting AppManager/1 (such as MobileHome and Dinah REPL) get pass-through
+// AppManager.allowAll lanes minted dynamically on launch.
 let private isBrowserOnly (p: AppManager.ProfileInfo) = p.Id = "browser"
-let private allowAll (_p: AppManager.ProfileInfo) = true
 
 let private panelBadge (id: string) : string =
     match id with
@@ -114,7 +112,8 @@ type private ProfileSlot =
     { Id: string
       mutable Provisioned: bool
       mutable Generation: int
-      mutable ExtraCount: int }
+      mutable ExtraCount: int
+      mutable VolumeName: string }
 
 let private findSlot (slots: ProfileSlot[]) (profileId: string) : ProfileSlot option =
     let mutable found = None
@@ -132,24 +131,26 @@ let private providerRun (st: ProviderState) =
     if st.FontPack <> noFrozenBuf then bufFrozenTake st.FontPack |> ignore
     if st.VmImage <> noFrozenBuf then bufFrozenTake st.VmImage |> ignore
 
+    let srv = AppManager.createServer (currentProcIdentity ()) allProfiles st.InitialLanes
+
+    let blockPoolOpt =
+        match BlockPool.formatAndOpen (BlockLease.createRamBackend 256) 32 with
+        | BlockPool.Ok cat ->
+            putS "[APP-MGR] BlockPool ready (256 blocks, max 32 volumes)\n"
+            Some cat
+        | BlockPool.Err _ ->
+            putS "[APP-MGR] WARN BlockPool init failed\n"
+            None
+
     let profileSlots =
         Array.init allProfiles.Length (fun i ->
             { Id = allProfiles.[i].Id
               Provisioned = false
               Generation = 0
-              ExtraCount = 0 })
+              ExtraCount = 0
+              VolumeName = "" })
 
     let mutable browserLaunched = false
-    let mobileMgrLeft = ref (Some st.MobileAppMgr)
-    let containersMgrLeft = ref (Some st.ContainersAppMgr)
-    let replMgrLeft = ref (Some st.ReplAppMgr)
-
-    let takeOpt (slot: AppManager.Client option ref) =
-        match slot.Value with
-        | Some c ->
-            slot.Value <- None
-            c
-        | None -> AppManager.emptyClient
 
     let ensureDefaultProvisioned (profileId: string) =
         match findSlot profileSlots profileId with
@@ -157,11 +158,20 @@ let private providerRun (st: ProviderState) =
             if not slot.Provisioned then
                 slot.Provisioned <- true
                 if slot.Generation < 1 then slot.Generation <- 1
+                let volName = profileId + "/gen" + string slot.Generation
+                match blockPoolOpt with
+                | Some cat ->
+                    match BlockPool.provisionVolume cat volName 4 16 with
+                    | BlockPool.Ok _ -> slot.VolumeName <- volName
+                    | BlockPool.Err _ -> ()
+                | None -> ()
                 putS "[APP-MGR] provisioned default profile "
                 putS profileId
                 putS " gen="
                 putd slot.Generation
-                putS "\n"
+                putS " vol="
+                putS volName
+                putS " blocks=4\n"
         | None -> ()
 
     let launchProfile (profileId: string) (handedPort: GpuPort) (w: int) (h: int) : ProcIdentity =
@@ -173,7 +183,7 @@ let private providerRun (st: ProviderState) =
             BrowserApp.startVmLiveSized st.Gate st.WallClock handedPort st.NetFactory st.BrowserCa st.FontPack st.VmImage st.InitialUrl w h navRing
         | "containers" ->
             ensureDefaultProvisioned profileId
-            let pClient = takeOpt containersMgrLeft
+            let pClient = AppManager.mintClient srv isBrowserOnly
             let cEnv: DinahWispApp.Env =
                 { NetFactory = Some st.NetFactory
                   ContainersCfg = st.ContainersCfg
@@ -182,7 +192,7 @@ let private providerRun (st: ProviderState) =
             DinahWispApp.start handedPort w h cEnv
         | "dinah-repl" ->
             ensureDefaultProvisioned profileId
-            let pClient = takeOpt replMgrLeft
+            let pClient = AppManager.mintClient srv AppManager.allowAll
             let rEnv: DinahReplApp.Env =
                 { NetFactory = Some st.NetFactory
                   ContainersCfg = st.ContainersCfg
@@ -210,7 +220,7 @@ let private providerRun (st: ProviderState) =
             pid
         | "mobile-home" ->
             ensureDefaultProvisioned profileId
-            let pClient = takeOpt mobileMgrLeft
+            let pClient = AppManager.mintClient srv AppManager.allowAll
             let mEnv: MobileHome.Env =
                 { ClockOffsetMs = st.WallClock
                   FontPack = st.FontPack
@@ -228,13 +238,18 @@ let private providerRun (st: ProviderState) =
     let resetProfile (profileId: string) : bool =
         match findSlot profileSlots profileId with
         | Some slot ->
+            if slot.VolumeName.Length > 0 then
+                match blockPoolOpt with
+                | Some cat -> BlockPool.uninstallVolume cat slot.VolumeName |> ignore
+                | None -> ()
+            slot.VolumeName <- ""
             slot.Generation <- slot.Generation + 1
             slot.Provisioned <- false
             putS "[APP-MGR] reset profile "
             putS profileId
             putS " gen="
             putd slot.Generation
-            putS "\n"
+            putS " (blocks zeroed)\n"
             true
         | None -> false
 
@@ -242,11 +257,17 @@ let private providerRun (st: ProviderState) =
         match findSlot profileSlots appId with
         | Some slot ->
             slot.ExtraCount <- slot.ExtraCount + 1
+            let volName = appId + "/extra-" + string slot.ExtraCount
+            match blockPoolOpt with
+            | Some cat -> BlockPool.provisionVolume cat volName 4 16 |> ignore
+            | None -> ()
             putS "[APP-MGR] created extra profile "
             putS appId
             putS " #"
             putd slot.ExtraCount
-            putS "\n"
+            putS " vol="
+            putS volName
+            putS " blocks=4\n"
             slot.ExtraCount
         | None -> 0
 
@@ -257,7 +278,7 @@ let private providerRun (st: ProviderState) =
           OnCreate = createProfile }
 
     putS "[APP-MGR] provider ready (AppManager/1)\n"
-    AppManager.serveLoop st.Lanes handlers
+    AppManager.serveLoop srv handlers
 
     if st.BrowserCa <> noFrozenBuf then bufFrozenRelease st.BrowserCa
     if st.FontPack <> noFrozenBuf then bufFrozenRelease st.FontPack
@@ -309,13 +330,10 @@ let private desktopRun (args: HomeArgs) =
     AppManager.closeClient args.AppMgr
 
 let start (env: BootEnv) : ProcIdentity =
-    // Create the 4 capability-scoped AppManager/1 lanes BEFORE spawning either
-    // process, then bind each endpoint pair cleanly to its owner.
+    // Wire DesktopHome's initial AppManager/1 lane; all child lanes are minted
+    // dynamically on launch by profiles-provider via AppManager.mintClient.
     let browserNavRing = ringCreate 8
-    let struct (deskC, deskL) = AppManager.wireLane 0L<procidentity> allProfiles allowAll
-    let struct (mobC, mobL) = AppManager.wireLane 0L<procidentity> allProfiles isAppProfile
-    let struct (ctrC, ctrL) = AppManager.wireLane 0L<procidentity> allProfiles isBrowserOnly
-    let struct (replC, replL) = AppManager.wireLane 0L<procidentity> allProfiles allowAll
+    let struct (deskC, deskL) = AppManager.wireLane 0L<procidentity> allProfiles AppManager.allowAll
 
     let providerAbort child =
         endpointAbort child
@@ -324,29 +342,15 @@ let start (env: BootEnv) : ProcIdentity =
         if env.VmImage <> noFrozenBuf then bufFrozenReclaim env.VmImage child
 
     let providerId =
-        spawnWithWiring "profiles-provider" 0 (heapSize 8388608L<bytes>) 262144L<bytes>
+        spawnWithWiring "profiles-provider" 0 (heapSize 16777216L<bytes>) 262144L<bytes>
             (fun child ->
                 let movedDeskL = AppManager.moveLane deskL child
-                let movedMobL = AppManager.moveLane mobL child
-                let movedCtrL = AppManager.moveLane ctrL child
-                let movedReplL = AppManager.moveLane replL child
-                // Delegate the 3 child AppManager Clients to profiles-provider with
-                // Provider stamped to child so it can hand them to launched apps.
-                let mobC' = AppManager.delegateClient { mobC with Provider = child } child
-                let ctrC' = AppManager.delegateClient { ctrC with Provider = child } child
-                let replC' = AppManager.delegateClient { replC with Provider = child } child
                 let sharesOk =
                     (env.BrowserCa = noFrozenBuf || bufFrozenShare env.BrowserCa child) &&
                     (env.FontPack = noFrozenBuf || bufFrozenShare env.FontPack child) &&
                     (env.VmImage = noFrozenBuf || bufFrozenShare env.VmImage child)
                 let movedWeb = netMoveWebFactory env.NetFactory child false
-                let lanesOk =
-                    AppManager.laneValid movedDeskL &&
-                    AppManager.laneValid movedMobL &&
-                    AppManager.laneValid movedCtrL &&
-                    AppManager.laneValid movedReplL
-                if not (lanesOk && sharesOk && netWebFactoryValid movedWeb &&
-                        AppManager.clientAvailable mobC' && AppManager.clientAvailable ctrC' && AppManager.clientAvailable replC') then None
+                if not (AppManager.laneValid movedDeskL && sharesOk && netWebFactoryValid movedWeb) then None
                 else
                     Some { Gate = env.Gate
                            WallClock = env.WallClock
@@ -358,18 +362,12 @@ let start (env: BootEnv) : ProcIdentity =
                            SshCfg = env.SshCfg
                            BrowserNavRing = browserNavRing
                            InitialUrl = env.InitialUrl
-                           Lanes = [| movedDeskL; movedMobL; movedCtrL; movedReplL |]
-                           MobileAppMgr = mobC'
-                           ContainersAppMgr = ctrC'
-                           ReplAppMgr = replC' })
+                           InitialLanes = [| movedDeskL |] })
             providerRun providerAbort
 
     if int64 providerId = 0L then
         gpuClosePort env.Display
         AppManager.closeClient deskC
-        AppManager.closeClient mobC
-        AppManager.closeClient ctrC
-        AppManager.closeClient replC
         putS "[DESKTOP-HOME] FAIL profiles-provider spawn\n"
         0L<procidentity>
     else

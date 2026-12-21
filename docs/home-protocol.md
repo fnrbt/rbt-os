@@ -13,8 +13,9 @@ In `rbt-os`, **Home is not a special app type or kernel privilege.** It is simpl
 A Home app is simply a launcher/compositor granted an `AppManager/1` capability:
 
 - **Root Home (`DesktopHome`)** receives only a generic **`BootEnv`** from the kernel (a single full-screen undecorated `Display` `GpuPort` plus generic root capabilities: `WebFactory`, `Fonts/1`, `Ring3Gate`, `WallClock`, optional `RecTrigger`, optional service targets). Root Home builds the root **`AppManager/1`** provider from its configured profiles.
-- **Normal apps** do **not** receive `AppManager/1` (or receive at most a narrow attenuated slice — for example, `Containers` can only ask to activate `"browser"`).
-- **Recursive Home (`MobileHome`)** is an ordinary app that receives an **attenuated `AppManager/1` capability** from its parent — hiding parent-only apps (like `"mobile-home"` itself) and holding no direct access to `WebFactory`, `Ring3Gate`, `BrowserCa`, or any parent `LaunchRing`. It mints its own child `GpuPort`s dynamically and passes them to `AppManager.launch`.
+- **Pass-through by default:** App Managers dynamically mint fresh pass-through `AppManager/1` lanes (`AppManager.mintClient` inside `serveLoop`) whenever a launched app requests `AppManager/1` permission, so nested Homes and shells can launch any app including another app requesting `AppManager/1`. They attenuate or hide apps only when there is an explicit policy reason (for example, `Containers` receives a least-privilege lane scoped only to activating `"browser"`).
+- **Normal apps** do **not** receive `AppManager/1` unless they request it (or receive a minimal attenuated slice).
+- **Recursive Home (`MobileHome`)** is an ordinary app that receives a **pass-through `AppManager/1` capability** by default (no direct access to `WebFactory`, `Ring3Gate`, `BrowserCa`, or any parent `LaunchRing`). It mints its own child `GpuPort`s dynamically and passes them to `AppManager.launch`.
 - **Custom & private app trees:** Because `AppManager/1` is just an ordinary capability interface, any Home or normal app is free to **implement or wrap `AppManager/1` itself** — hiding upstream apps, exposing private apps from its own `Packages/1` + caps (invisible to the parent), or running sub-apps under itself without receiving an upstream `AppManager/1` at all.
 
 ### Virtualized OS Services by Convention
@@ -43,7 +44,7 @@ Each client receives a dedicated, attenuated `(Req: SendEndpoint, Resp: RecvEndp
 
 ### Transparent First-Launch Provisioning
 
-Home apps list available apps without forcing upfront setup. On the first **`launch`** for an app, the provider transparently provisions a default `Profile` (`gen=1`), attaches it to that app, and reuses it on subsequent launches until the user explicitly calls **`reset`** (clean slate, bumped generation) or **`createProfile`** (additional isolated profile for the same package).
+Home apps list available apps without forcing upfront setup. On the first **`launch`** for an app, the provider transparently provisions a default `Profile` (`gen=1`) backed by a dedicated `BlockPool` / `BlockLease` volume (`<id>/gen<n>`), attaches it to that app, and reuses it on subsequent launches until the user explicitly calls **`reset`** (uninstalls the volume to revoke sessions and zero/reclaim blocks, bumping generation for a clean slate) or **`createProfile`** (provisions an additional independent `<id>/extra-<n>` volume for the same package).
 
 ## 4. Compositor Boundary (`os/gpu_comp.fs`, `os/os_panel.fs`)
 

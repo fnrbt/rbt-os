@@ -35,7 +35,11 @@ let slotDinahRepl = 2
 [<Literal>]
 let slotSshTerm = 3
 [<Literal>]
-let slotCount = 4
+let slotMobile = 4
+[<Literal>]
+let gridCount = 4
+[<Literal>]
+let slotCount = 5
 
 type private ChildState =
     { mutable Port: GpuServerPort
@@ -126,7 +130,7 @@ let private dockHit x y =
 
 let private tileHit x y =
     let mutable hit = -1
-    for i = 0 to slotCount - 1 do
+    for i = 0 to gridCount - 1 do
         let tx = tileX i
         let ty = tileY i
         if x >= tx && x < tx + tileW && y >= ty && y < ty + tileH then hit <- i
@@ -151,11 +155,14 @@ let private renderGlyph slot cx cy =
         [ Line(vec2 (cx - 13.0) (cy - 9.0), vec2 (cx - 3.0) cy, white, 3.0<px>)
           Line(vec2 (cx - 3.0) cy, vec2 (cx - 13.0) (cy + 9.0), white, 3.0<px>)
           Line(vec2 (cx + 1.0) (cy + 8.0), vec2 (cx + 14.0) (cy + 8.0), soft, 3.0<px>) ]
-    | _ -> // SSH Term: rounded terminal frame
+    | 3 -> // SSH Term: rounded terminal frame
         [ FillRoundedRect(rect (cx - 16.0) (cy - 12.0) 32.0 24.0, 5.0<px>, Color.rgba 255uy 255uy 255uy 45uy)
           Line(vec2 (cx - 10.0) (cy - 4.0), vec2 (cx - 4.0) cy, white, 2.2<px>)
           Line(vec2 (cx - 4.0) cy, vec2 (cx - 10.0) (cy + 4.0), white, 2.2<px>)
           Line(vec2 (cx - 1.0) (cy + 4.0), vec2 (cx + 9.0) (cy + 4.0), white, 2.2<px>) ]
+    | _ -> // Nested Mobile Home: rounded squares inside each other
+        [ FillRoundedRect(rect (cx - 15.0) (cy - 12.0) 30.0 24.0, 5.0<px>, Color.rgba 255uy 255uy 255uy 55uy)
+          FillRoundedRect(rect (cx - 8.0) (cy - 6.0) 16.0 12.0, 3.0<px>, white) ]
 
 let private renderStatusBar (regFonts: Text.FontData list) (boldFonts: Text.FontData list) clockTxt activeTitle (inApp: bool) =
     let barBg = if inApp then Color.rgb 13uy 18uy 32uy else Color.rgba 12uy 17uy 32uy 220uy
@@ -203,7 +210,7 @@ let private renderChrome (raster: Backend) (regFonts: Text.FontData list) (boldF
 
         // Hero greeting
         cmds <- cmds @ emitText boldFonts 22.0 28.0 78.0 white "rbt-os Mobile"
-        cmds <- cmds @ emitText regFonts 12.0 28.0 98.0 muted "Recursive shell · AppManager/1 capability"
+        cmds <- cmds @ emitText regFonts 12.0 28.0 98.0 muted "Pass-through AppManager/1 shell"
 
         // Modern translucent status card
         cmds <- cmds @ roundedBox 24 114 342 74 16.0 (Color.rgba 26uy 36uy 60uy 215uy) (Color.rgba 120uy 150uy 210uy 60uy)
@@ -219,8 +226,9 @@ let private renderChrome (raster: Backend) (regFonts: Text.FontData list) (boldF
             [| Color.rgb 37uy 99uy 235uy    // Browser blue
                Color.rgb 5uy 150uy 105uy    // Containers emerald
                Color.rgb 124uy 58uy 237uy   // Dinah violet
-               Color.rgb 2uy 132uy 199uy |] // SSH sky
-        let tileCount = min slotCount items.Length
+               Color.rgb 2uy 132uy 199uy    // SSH sky
+               Color.rgb 225uy 29uy 72uy |] // Nested Home rose
+        let tileCount = min gridCount items.Length
         for i = 0 to tileCount - 1 do
             let tx = tileX i
             let ty = tileY i
@@ -241,10 +249,13 @@ let private renderChrome (raster: Backend) (regFonts: Text.FontData list) (boldF
             let capX = float (tx + 28 + max 8 ((100 - caps.[i].Length * 6) / 2))
             cmds <- cmds @ emitText regFonts 10.0 capX (float (ty + 133)) muted caps.[i]
 
-        // Frosted floating dock
+        // Frosted floating dock (pass-through: shows up to 5 slots including nested Home)
+        let dockCount = min slotCount items.Length
+        let dockX0 = if dockCount <= 4 then 48 else 40
+        let dockStep = if dockCount <= 4 then 78 else 66
         cmds <- cmds @ roundedBox 24 614 342 66 22.0 (Color.rgba 24uy 32uy 54uy 205uy) (Color.rgba 148uy 175uy 235uy 58uy)
-        for i = 0 to tileCount - 1 do
-            let dx = 48 + i * 78
+        for i = 0 to dockCount - 1 do
+            let dx = dockX0 + i * dockStep
             cmds <- cmds @ [ FillRoundedRect(rect (float dx) 625.0 44.0 44.0, 13.0<px>, tileColors.[i]) ]
             cmds <- cmds @ renderGlyph i (float (dx + 22)) 647.0
 
@@ -475,9 +486,12 @@ let private run (outerPort, env: Env) =
                             chromeFb <- renderChrome raster regFonts boldFonts lastClock items hoverSlot activeSlot
                             dirty <- true
                         elif activeSlot < 0 && lastPy >= 614 && lastPy < 680 then
+                            let dockCount = min slotCount items.Length
+                            let dockX0 = if dockCount <= 4 then 48 else 40
+                            let dockStep = if dockCount <= 4 then 78 else 66
                             let mutable dSlot = -1
-                            for i = 0 to min slotCount items.Length - 1 do
-                                let dx = 48 + i * 78
+                            for i = 0 to dockCount - 1 do
+                                let dx = dockX0 + i * dockStep
                                 if lastPx >= dx && lastPx < dx + 44 then dSlot <- i
                             if dSlot >= 0 then
                                 activeSlot <- dSlot

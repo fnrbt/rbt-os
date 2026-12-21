@@ -53,6 +53,8 @@ type Lane =
       AllowedIds: string[]
       mutable Closed: bool }
 
+let allowAll (_p: ProfileInfo) = true
+
 let emptyClient : Client =
     { Provider = 0L<procidentity>
       Req = 0L<sendendpoint>
@@ -269,32 +271,67 @@ let private serveLane (lane: Lane) (scratch: KPtr) (len: int) (handlers: ServeHa
             else
                 endpointTrySendTo lane.Resp sender 0 |> ignore
 
-let serveLoop (lanes: Lane[]) (handlers: ServeHandlers) =
+type Server =
+    { Provider: ProcIdentity
+      AllItems: ProfileInfo[]
+      Lanes: ResizeArray<Lane>
+      mutable Dirty: bool }
+
+let createServer (provider: ProcIdentity) (allItems: ProfileInfo[]) (initialLanes: Lane[]) : Server =
+    let list = ResizeArray<Lane>()
+    for i = 0 to initialLanes.Length - 1 do
+        if laneValid initialLanes.[i] then
+            list.Add initialLanes.[i]
+    { Provider = provider
+      AllItems = allItems
+      Lanes = list
+      Dirty = true }
+
+let mintClient (srv: Server) (allow: ProfileInfo -> bool) : Client =
+    let struct (client, lane) = wireLane srv.Provider srv.AllItems allow
+    if clientAvailable client && laneValid lane then
+        srv.Lanes.Add lane
+        srv.Dirty <- true
+        client
+    else
+        closeClient client
+        closeLane lane
+        emptyClient
+
+let serveLoop (srv: Server) (handlers: ServeHandlers) =
     let scratch = pageAllocK ()
     if not (kIsNull scratch) then
-        let events = Array.create lanes.Length Never
+        let mutable events : Event[] = [||]
+        let mutable activeCount = 0
         let rebuild () =
+            let n = srv.Lanes.Count
+            let nextEv = Array.create n Never
             let mutActive = ref 0
-            for i = 0 to lanes.Length - 1 do
-                if laneValid lanes.[i] then
-                    events.[i] <- endpointRecvEvent lanes.[i].Req
+            for i = 0 to n - 1 do
+                if laneValid srv.Lanes.[i] then
+                    nextEv.[i] <- endpointRecvEvent srv.Lanes.[i].Req
                     mutActive.Value <- mutActive.Value + 1
-                else
-                    events.[i] <- Never
-            mutActive.Value
-        let mutable activeCount = rebuild ()
+            events <- nextEv
+            activeCount <- mutActive.Value
+            srv.Dirty <- false
+        rebuild ()
         while activeCount > 0 do
+            if srv.Dirty then
+                rebuild ()
             let mutable hit = false
-            for i = 0 to lanes.Length - 1 do
-                if laneValid lanes.[i] then
+            let limit = min srv.Lanes.Count events.Length
+            for i = 0 to limit - 1 do
+                if laneValid srv.Lanes.[i] then
                     let ev = trySync events.[i]
                     if ev <> NOT_READY then
                         hit <- true
-                        serveLane lanes.[i] scratch ev handlers
-                        if lanes.[i].Closed then
-                            activeCount <- rebuild ()
-            if not hit then
+                        serveLane srv.Lanes.[i] scratch ev handlers
+                        if srv.Lanes.[i].Closed then
+                            srv.Dirty <- true
+            if srv.Dirty then
+                rebuild ()
+            if not hit && activeCount > 0 then
                 syncUntil Never (deadlineInMs 4L<ms>) |> ignore
         pageFreeK scratch
-    for i = 0 to lanes.Length - 1 do
-        closeLane lanes.[i]
+    for i = 0 to srv.Lanes.Count - 1 do
+        closeLane srv.Lanes.[i]

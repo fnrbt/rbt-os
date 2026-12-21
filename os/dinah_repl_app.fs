@@ -874,7 +874,8 @@ let private evalCommand
             addLine lines "  ctrs.inspect(\"name\") | ctrs.logs(\"name\")" ToneOutput
             addLine lines "  ctrs.restart(\"name\")" ToneOutput
             addLine lines "  sshfs.ls(\"/\") | sshfs.cat(\"/README.txt\")" ToneOutput
-            addLine lines "  apps.open(\"browser\"|\"containers\"|\"ssh\"|\"mobile\")" ToneOutput
+            addLine lines "  apps.list() | apps.open(\"browser\"|\"containers\"|\"ssh\"|\"mobile\")" ToneOutput
+            addLine lines "  apps.reset(\"name\") | apps.create(\"name\")" ToneOutput
             addLine lines "  let x = 2 + 3  (simple bindings & arith)" ToneOutput
             "help", true
 
@@ -1046,6 +1047,75 @@ let private evalCommand
                 | Ok text ->
                     addMultiLine lines text ToneOutput 16
                     "sshfs.cat " + target, true
+
+        elif strStartsWith cmd "apps.list(" then
+            negCount.Count <- negCount.Count + 1
+            if not (AppManager.clientAvailable appMgr) then
+                addLine lines "ERR: AppManager/1 not wired" ToneErr
+                "no appmgr", false
+            else
+                let items = AppManager.list appMgr
+                addLine lines ("[AppManager/1 profiles: " + string items.Length + "]") ToneInfo
+                for i = 0 to items.Length - 1 do
+                    let p = items.[i]
+                    addLine lines ("  " + p.Id + "  (" + p.Label + " · " + p.Badge + ")") ToneOutput
+                "listed " + string items.Length, true
+
+        elif strStartsWith cmd "apps.reset(" then
+            negCount.Count <- negCount.Count + 1
+            if not (strEndsWith cmd ")") then
+                addLine lines "syntax: apps.reset(\"browser\")" ToneErr
+                "syntax error", false
+            else
+                let innerLen = cmd.Length - 11 - 1
+                let inner = if innerLen > 0 then strTrim (cmd.Substring(11, innerLen)) else ""
+                let appRaw =
+                    if inner.Length >= 2 && ((inner.[0] = '"' && inner.[inner.Length - 1] = '"') || (inner.[0] = '\'' && inner.[inner.Length - 1] = '\'')) then
+                        inner.Substring(1, inner.Length - 2)
+                    else inner
+                match launchCodeOf appRaw with
+                | None ->
+                    addLine lines ("unknown app: " + appRaw) ToneErr
+                    "unknown app", false
+                | Some (profileId, label) ->
+                    if not (AppManager.clientAvailable appMgr) then
+                        addLine lines "ERR: AppManager/1 not wired" ToneErr
+                        "no appmgr", false
+                    elif AppManager.reset appMgr profileId then
+                        addLine lines ("Reset profile " + label + " (blocks zeroed)") ToneOk
+                        "reset " + label, true
+                    else
+                        addLine lines ("AppManager/1 reset denied: " + profileId) ToneWarn
+                        "denied", false
+
+        elif strStartsWith cmd "apps.create(" then
+            negCount.Count <- negCount.Count + 1
+            if not (strEndsWith cmd ")") then
+                addLine lines "syntax: apps.create(\"browser\")" ToneErr
+                "syntax error", false
+            else
+                let innerLen = cmd.Length - 12 - 1
+                let inner = if innerLen > 0 then strTrim (cmd.Substring(12, innerLen)) else ""
+                let appRaw =
+                    if inner.Length >= 2 && ((inner.[0] = '"' && inner.[inner.Length - 1] = '"') || (inner.[0] = '\'' && inner.[inner.Length - 1] = '\'')) then
+                        inner.Substring(1, inner.Length - 2)
+                    else inner
+                match launchCodeOf appRaw with
+                | None ->
+                    addLine lines ("unknown app: " + appRaw) ToneErr
+                    "unknown app", false
+                | Some (profileId, label) ->
+                    if not (AppManager.clientAvailable appMgr) then
+                        addLine lines "ERR: AppManager/1 not wired" ToneErr
+                        "no appmgr", false
+                    else
+                        let n = AppManager.createProfile appMgr profileId
+                        if n > 0 then
+                            addLine lines ("Created profile " + label + " #" + string n) ToneOk
+                            "created " + label + " #" + string n, true
+                        else
+                            addLine lines ("AppManager/1 create denied: " + profileId) ToneWarn
+                            "denied", false
 
         elif strStartsWith cmd "apps.open(" then
             negCount.Count <- negCount.Count + 1
