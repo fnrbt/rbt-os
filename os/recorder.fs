@@ -242,7 +242,7 @@ let private recCaptureCall (p: CaptureClientPorts) word =
 
 // All capture ports are installed before either block processes requests.
 let recorderProc ((capture: CaptureClientPorts, encConn, vfsOut),
-                  (doneRing, fps, frames, requested, trigger)) =
+                  (doneRing, fps, frames, requested, trigger, qp)) =
     bufCapStrict ()
     let s = pageAllocK ()
     if kIsNull s then kernelPanic "recorder state"
@@ -279,7 +279,7 @@ let recorderProc ((capture: CaptureClientPorts, encConn, vfsOut),
             o.H <- h
             o.FpsN <- fps
             o.FpsD <- 1
-            o.Qp <- 26
+            o.Qp <- qp
             o.Gop <- fps * 2
             o.Backend <- requested
             o.InFmt <- ENC_FMT_BGRA
@@ -387,22 +387,46 @@ type RecorderPlan =
       Stub: bool
       Requested: int
       Frames: int
+      Fps: int
+      Qp: int
       Trigger: int }
 
+let private recReadNum () =
+    let mutable v = 0
+    let mutable b = fwcfgByte ()
+    let mutable any = false
+    while b >= 48 && b <= 57 do
+        if v < 100000 then v <- v * 10 + (b - 48)
+        any <- true
+        b <- fwcfgByte ()
+    struct ((if any then v else -1), b)
+
 // Parse configuration once, before spawning either end of capture.
+// Format: <backend>[:<frames>[:<fps>[:<qp>]]]
 let recPrepare () =
     let live = fwcfgFind "opt/fsc/record"
     let key = if live <> 0 then live else fwcfgFind "opt/fsc/record-stub"
     if key <> 0 then
         fwcfgSel key
         let requested = fwcfgByte () - 48
-        let mutable n = 0
-        if fwcfgByte () = 58 then
-            let mutable c = fwcfgByte () - 48
-            while c >= 0 && c <= 9 && n < 120 do
-                n <- n * 10 + c
-                c <- fwcfgByte () - 48
-        let frames = if n > 0 && n <= 120 then n else 30
+        let mutable n = -1
+        let mutable f = -1
+        let mutable q = -1
+        let mutable sep = fwcfgByte ()
+        if sep = 58 then
+            let struct (v, next) = recReadNum ()
+            n <- v
+            sep <- next
+        if sep = 58 then
+            let struct (v, next) = recReadNum ()
+            f <- v
+            sep <- next
+        if sep = 58 then
+            let struct (v, _) = recReadNum ()
+            q <- v
+        let frames = if n >= 1 && n <= 1800 then n else 30
+        let fps = if f >= 1 && f <= 60 then f else 10
+        let qp = if q >= 12 && q <= 40 then q else 26
         let stub = live = 0
         let trigger =
             if not stub && fwcfgFind "opt/fsc/record-wait" <> 0 then
@@ -412,7 +436,7 @@ let recPrepare () =
             else 0
         let struct (server, client) = capturePorts ()
         Some { Server = server; Client = client; Stub = stub
-               Requested = requested; Frames = frames; Trigger = trigger }
+               Requested = requested; Frames = frames; Fps = fps; Qp = qp; Trigger = trigger }
     else None
 
 let recCaptureServer (plan: RecorderPlan option) =
@@ -432,6 +456,6 @@ let recBoot (plan: RecorderPlan option) (vfsOut: int) =
         if encConn = 0 || int (Rt.spawnWith "encoder" 0 hs 0L<bytes> encConn encSvcProc) = 0 then kernelPanic "record encoder spawn"
         let id = spawnWithEndpointWiring "recorder" 0 hs 0L<bytes>
                     (fun id -> Some ((captureMoveClient p.Client id, encConn, vfsOut),
-                                    (0, 10, p.Frames, p.Requested, p.Trigger))) recorderProc
+                                    (0, p.Fps, p.Frames, p.Requested, p.Trigger, p.Qp))) recorderProc
         if int64 id = 0L then kernelPanic "recorder spawn"
         p.Trigger

@@ -148,7 +148,8 @@ let gpuCaptureTick (c: GpuCapture) (scanout: CaptureScanout) (render: CaptureSca
     if c.Active && endpointReceiverForSend c.Ports.CaptureFrames <= 0 then captureDetach c
     elif c.Active && deadlinePassed c.Due then
         let now = nowUs ()
-        c.Due <- deadlineInUs c.Period
+        let next = if c.Frames = 0 then deadlineInUs c.Period else deadlineNext c.Due c.Period
+        c.Due <- if deadlinePassed next then deadlineInUs c.Period else next
         if scanout.CaptureWidth < c.W || scanout.CaptureHeight < c.H then
             captureFree c
             endpointTrySend c.Ports.CaptureFrames 0 |> ignore

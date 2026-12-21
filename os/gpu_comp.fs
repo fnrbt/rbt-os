@@ -1264,7 +1264,7 @@ let private gpuRecv (input: GpuReceive) source event =
         input.Source <- source
         value)
 
-let private gpuNextEvent (events: Event[]) wait first =
+let private gpuNextEvent (events: Event[]) wait first (captureDue: Deadline) =
     let count = events.Length
     let mutable msg = NOT_READY
     let mutable i = 0
@@ -1272,7 +1272,8 @@ let private gpuNextEvent (events: Event[]) wait first =
         msg <- trySync events.[(first + i) % count]
         i <- i + 1
     if msg = NOT_READY then
-        syncUntil wait (deadlineInUs (int64 gpuOutPeriodUs * 1L<us>))
+        let wake = deadlineEarliest (deadlineInUs (int64 gpuOutPeriodUs * 1L<us>)) captureDue
+        syncUntil wait wake
     else msg
 
 let private gpuSingleSurface (state: GpuSurfaceState) owner =
@@ -1889,7 +1890,11 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
         let mutable first = 0
         let mutable running = shell.IsNone || state.Layer.IsSome
         while running do
-            let msg = gpuNextEvent events wait first
+            let captureDue =
+                match capture with
+                | Some c when c.Active -> c.Due
+                | _ -> deadlineNever
+            let msg = gpuNextEvent events wait first captureDue
             if parent.IsNone then gpuSliceT0 <- int64 (cycles ())
             let mutable retired = false
             if msg <> NOT_READY then
