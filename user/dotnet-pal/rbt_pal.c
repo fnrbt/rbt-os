@@ -1,0 +1,245 @@
+/* Freestanding x86-64 capability syscall wrappers for rbt-os ring-3 sandboxes.
+ * Zero Linux syscalls, zero ambient paths, zero libc dependency.
+ */
+#include "rbt_pal.h"
+
+#ifndef __x86_64__
+#error "user/dotnet-pal requires x86-64"
+#endif
+
+static inline int64_t rbt_syscall6(
+    int64_t nr,
+    int64_t a0,
+    int64_t a1,
+    int64_t a2,
+    int64_t a3,
+    int64_t a4,
+    int64_t a5)
+{
+    int64_t ret;
+    register int64_t r10 __asm__("r10") = a3;
+    register int64_t r8  __asm__("r8")  = a4;
+    register int64_t r9  __asm__("r9")  = a5;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(nr), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline int64_t rbt_syscall0(int64_t nr) {
+    return rbt_syscall6(nr, 0, 0, 0, 0, 0, 0);
+}
+
+static inline int64_t rbt_syscall1(int64_t nr, int64_t a0) {
+    return rbt_syscall6(nr, a0, 0, 0, 0, 0, 0);
+}
+
+static inline int64_t rbt_syscall2(int64_t nr, int64_t a0, int64_t a1) {
+    return rbt_syscall6(nr, a0, a1, 0, 0, 0, 0);
+}
+
+static inline int64_t rbt_syscall3(int64_t nr, int64_t a0, int64_t a1, int64_t a2) {
+    return rbt_syscall6(nr, a0, a1, a2, 0, 0, 0);
+}
+
+static inline int64_t rbt_syscall4(int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3) {
+    return rbt_syscall6(nr, a0, a1, a2, a3, 0, 0);
+}
+
+/* Read the thread-local errno pointer via `%fs:0` (SysV TLS self-pointer). */
+int *rbt_pal_errno(void) {
+    rbt_pal_tls_t *tls;
+    __asm__ volatile("movq %%fs:0, %0" : "=r"(tls) : : "memory");
+    return (int *)&tls->err;
+}
+
+static inline void rbt_set_errno(int err) {
+    __asm__ volatile("movl %0, %%fs:8" : : "r"(err) : "memory");
+}
+
+static inline int rbt_is_valid_prot(uint32_t prot) {
+    return prot <= RBT_PROT_EXECREAD;
+}
+
+static inline int rbt_finish_int(int64_t res) {
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return 0;
+}
+
+int rbt_pal_set_fs_base(uint64_t fs_base) {
+    int64_t res = rbt_syscall1(RBT_SYS_SET_FS_BASE, (int64_t)fs_base);
+    if (res < 0) {
+        return (int)(-res);
+    }
+    return RBT_OK;
+}
+
+int rbt_pal_init_tls(rbt_pal_tls_t *tls) {
+    if (tls == NULL) {
+        return RBT_EINVAL;
+    }
+    tls->self = tls;
+    tls->err = 0;
+    tls->reserved = 0;
+    tls->user_data = 0;
+    return rbt_pal_set_fs_base((uint64_t)(uintptr_t)tls);
+}
+
+void *rbt_pal_alloc_pages(uint64_t hint_va, size_t page_count, uint32_t prot) {
+    if (page_count == 0 || !rbt_is_valid_prot(prot)) {
+        rbt_set_errno(RBT_EINVAL);
+        return NULL;
+    }
+    int64_t res = rbt_syscall3(
+        RBT_SYS_ALLOC_PAGES,
+        (int64_t)hint_va,
+        (int64_t)page_count,
+        (int64_t)prot);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return NULL;
+    }
+    return (void *)(uintptr_t)(uint64_t)res;
+}
+
+int rbt_pal_free_pages(void *addr, size_t page_count) {
+    if (addr == NULL || page_count == 0) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall2(
+        RBT_SYS_FREE_PAGES,
+        (int64_t)(uintptr_t)addr,
+        (int64_t)page_count));
+}
+
+int rbt_pal_protect_pages(void *addr, size_t page_count, uint32_t prot) {
+    if (addr == NULL || page_count == 0 || !rbt_is_valid_prot(prot)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall3(
+        RBT_SYS_PROTECT_PAGES,
+        (int64_t)(uintptr_t)addr,
+        (int64_t)page_count,
+        (int64_t)prot));
+}
+
+int64_t rbt_pal_spawn_thread(rbt_pal_thread_entry_t entry, void *stack_top, uint64_t arg0) {
+    if (entry == NULL || stack_top == NULL || (((uintptr_t)stack_top & 15U) != 0U)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall3(
+        RBT_SYS_SPAWN_THREAD,
+        (int64_t)(uintptr_t)entry,
+        (int64_t)(uintptr_t)stack_top,
+        (int64_t)arg0);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+_Noreturn void rbt_pal_exit_thread(int64_t code) {
+    (void)rbt_syscall1(RBT_SYS_EXIT_THREAD, code);
+    for (;;) {
+        __asm__ volatile("ud2");
+    }
+}
+
+int rbt_pal_futex_wait(uint32_t *word, uint32_t expected, uint64_t timeout_ns) {
+    if (word == NULL || (((uintptr_t)word & 3U) != 0U)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall3(
+        RBT_SYS_FUTEX_WAIT,
+        (int64_t)(uintptr_t)word,
+        (int64_t)expected,
+        (int64_t)timeout_ns));
+}
+
+int64_t rbt_pal_futex_wake(uint32_t *word, uint32_t max_wake) {
+    if (word == NULL || (((uintptr_t)word & 3U) != 0U)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall2(
+        RBT_SYS_FUTEX_WAKE,
+        (int64_t)(uintptr_t)word,
+        (int64_t)max_wake);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int rbt_pal_register_fault_upcall(rbt_pal_fault_upcall_t handler) {
+    if (handler == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall1(
+        RBT_SYS_REGISTER_FAULT_UPCALL,
+        (int64_t)(uintptr_t)handler));
+}
+
+int rbt_pal_clock_now_ns(uint64_t *out_ns) {
+    if (out_ns == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall1(RBT_SYS_CLOCK_NOW_NS, (int64_t)(uintptr_t)out_ns);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return 0;
+}
+
+int rbt_pal_get_random(void *buf, size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    if (buf == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall2(
+        RBT_SYS_GET_RANDOM,
+        (int64_t)(uintptr_t)buf,
+        (int64_t)len));
+}
+
+int64_t rbt_pal_pkg_open_asset(uint64_t pkg_cap, uint64_t hash_hi, uint64_t hash_lo, uint64_t *out_size) {
+    if (pkg_cap == 0 || out_size == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall4(
+        RBT_SYS_PKG_OPEN_ASSET,
+        (int64_t)pkg_cap,
+        (int64_t)hash_hi,
+        (int64_t)hash_lo,
+        (int64_t)(uintptr_t)out_size);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+_Noreturn void rbt_pal_exit(int64_t code) {
+    (void)rbt_syscall1(RBT_SYS_EXIT, code);
+    for (;;) {
+        __asm__ volatile("ud2");
+    }
+}

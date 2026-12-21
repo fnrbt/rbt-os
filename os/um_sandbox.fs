@@ -45,6 +45,80 @@ let private faultAddrOff = 1248<bytes>
 let private faultErrorOff = 1256<bytes>
 #endif
 
+// Lower canonical x86-64 user virtual address bounds (4 KiB granularity).
+// Excludes the low null/identity guard (< 64 KiB) and the kernel/non-canonical half (>= 0x800000000000L).
+let minCanonicalUserVa : int64 = 0x10000L
+let maxCanonicalUserVa : int64 = 0x7FFFFFFFF000L
+let private canonicalUserEnd : int64 = maxCanonicalUserVa + pageSize64
+
+// Validate that `[userVa, userVa + pages * 4096)` lies entirely inside allowed
+// canonical user virtual address space without integer overflow:
+//   - PML4[0] (low kernel / identity map) is strictly rejected.
+//   - PML4[1] is permitted only inside `userWindowBase .. defaultStackVa + pageSize64`.
+//   - PML4[2..255] are permitted only when vacant in the kernel PML4 (non-HOST_TEST)
+//     and not supervisor-occupied in `sbRoot` (when non-null).
+//   - Non-canonical and kernel-half VAs (>= 0x800000000000L) are strictly rejected.
+#if HOST_TEST
+let isAllowedUserVaRange (_sbRoot: nativeint) (userVa: int64) (pages: int) : bool =
+    if pages <= 0 || userVa < minCanonicalUserVa || userVa > maxCanonicalUserVa then
+        false
+    else
+        let maxPages = (canonicalUserEnd - userVa) / pageSize64
+        if int64 pages > maxPages then
+            false
+        else
+            let rangeEnd = userVa + int64 pages * pageSize64
+            let firstSlot = int ((userVa >>> 39) &&& 0x1FFL)
+            let lastSlot = int (((rangeEnd - 1L) >>> 39) &&& 0x1FFL)
+            let winEnd = defaultStackVa + pageSize64
+            let mutable ok = true
+            let mutable slot = firstSlot
+            while ok && slot <= lastSlot do
+                if slot = 0 || slot > 255 then
+                    ok <- false
+                elif slot = 1 then
+                    let slotLo = max userVa (1L <<< 39)
+                    let slotHi = min rangeEnd (2L <<< 39)
+                    if slotLo < userWindowBase || slotHi > winEnd then
+                        ok <- false
+                slot <- slot + 1
+            ok
+#else
+let isAllowedUserVaRange (sbRoot: KPtr) (userVa: int64) (pages: int) : bool =
+    if pages <= 0 || userVa < minCanonicalUserVa || userVa > maxCanonicalUserVa then
+        false
+    else
+        let maxPages = (canonicalUserEnd - userVa) / pageSize64
+        if int64 pages > maxPages then
+            false
+        else
+            let rangeEnd = userVa + int64 pages * pageSize64
+            let firstSlot = int ((userVa >>> 39) &&& 0x1FFL)
+            let lastSlot = int (((rangeEnd - 1L) >>> 39) &&& 0x1FFL)
+            let kernelPml4 = kvaOfPaddr (addressSpaceCurrent ())
+            let winEnd = defaultStackVa + pageSize64
+            let mutable ok = true
+            let mutable slot = firstSlot
+            while ok && slot <= lastSlot do
+                if slot = 0 || slot > 255 then
+                    ok <- false
+                elif slot = 1 then
+                    let slotLo = max userVa (1L <<< 39)
+                    let slotHi = min rangeEnd (2L <<< 39)
+                    if slotLo < userWindowBase || slotHi > winEnd then
+                        ok <- false
+                else
+                    let off = (slot * 8) * 1<bytes>
+                    if kRd64 kernelPml4 off &&& 1L <> 0L then
+                        ok <- false
+                    elif sbRoot <> kptrNull then
+                        let ue = kRd64 sbRoot off
+                        if ue &&& 1L <> 0L && ue &&& 4L = 0L then
+                            ok <- false
+                slot <- slot + 1
+            ok
+#endif
+
 // x86-64 leaf PTE flags:
 //   0x400L        = Non-present reserved software bit (NoAccess guard page)
 //   5L            = Present | User (RX-only: writable=0, NX=0)
@@ -174,7 +248,11 @@ and SandboxThread = {
     EntryVa: int64
     StackVa: int64
     Arg0: int64
+    mutable FsBase: int64
     mutable State: ThreadState
+#if !HOST_TEST
+    mutable HwState: KPtr
+#endif
 }
 
 type AdoptCap = {
@@ -393,8 +471,15 @@ let private reapSandboxPages (sb: Sandbox) : int =
         for i = 0 to sb.Threads.Count - 1 do
             let th = sb.Threads.[i]
             match th.State with
-            | ThreadState.Ready | ThreadState.BlockedOnFutex _ -> th.State <- ThreadState.Killed
+            | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
+                th.State <- ThreadState.Killed
+                th.FsBase <- 0L
             | ThreadState.Exited _ | ThreadState.Killed -> ()
+#if !HOST_TEST
+            if th.HwState <> kptrNull then
+                pageFreeK th.HwState
+                th.HwState <- kptrNull
+#endif
         let killedThreads = sb.LiveThreadCount
         sb.LiveThreadCount <- 0
 #if HOST_TEST
@@ -631,15 +716,30 @@ let private regionPteFlags (kind: SegmentKind) : int64 =
 /// Return the effective guest PTE flags for a region kind (5L for RX/DualCodeWx, umNx ||| 7L for PrivateRwNx).
 let pteFlagsForKind (kind: SegmentKind) : int64 = regionPteFlags kind
 
+let private isAllowedForSandbox (sb: Sandbox) (userVa: int64) (pages: int) : bool =
+#if HOST_TEST
+    ignore sb
+    isAllowedUserVaRange 0n userVa pages
+#else
+    isAllowedUserVaRange sb.Root userVa pages
+#endif
+
+let private isAllowedAtRoot (userVa: int64) (pages: int) : bool =
+#if HOST_TEST
+    isAllowedUserVaRange 0n userVa pages
+#else
+    isAllowedUserVaRange kptrNull userVa pages
+#endif
+
 let private validateSpawnSpec
     (segments: SegmentSpec[])
     (entryVa: int64)
     (stackVa: int64)
     : Result<struct (bool * int), SandboxError> =
-    let windowEnd = defaultStackVa + pageSize64
-    if stackVa < userWindowBase || stackVa > defaultStackVa || (stackVa &&& pageMask) <> 0L then
+    if (stackVa &&& pageMask) <> 0L || not (isAllowedAtRoot stackVa 1) then
         Error InvalidAddress
-    elif entryVa < userWindowBase || entryVa >= windowEnd then
+    elif entryVa < minCanonicalUserVa || entryVa >= canonicalUserEnd ||
+         not (isAllowedAtRoot (entryVa &&& ~~~pageMask) 1) then
         Error InvalidAddress
     else
         let mutable okErr : SandboxError option = None
@@ -651,39 +751,35 @@ let private validateSpawnSpec
             let seg = segments.[i]
             if seg.Pages <= 0 || (seg.UserVa &&& pageMask) <> 0L then
                 okErr <- Some InvalidSegment
-            elif seg.UserVa < userWindowBase || seg.UserVa >= windowEnd then
+            elif not (isAllowedAtRoot seg.UserVa seg.Pages) then
                 okErr <- Some InvalidAddress
             else
-                let maxPages = int ((windowEnd - seg.UserVa) / pageSize64)
-                if seg.Pages > maxPages then
-                    okErr <- Some InvalidAddress
-                else
-                    // Check InitialBytes length fits inside segment.
-                    let byteCap = int64 seg.Pages * pageSize64
-                    match seg.InitialBytes with
-                    | Some init when int64 init.Length > byteCap -> okErr <- Some InvalidSegment
-                    | _ -> ()
-                    // Check overlap against all earlier segments.
-                    if okErr = None then
-                        let mutable j = 0
-                        while j < i && okErr = None do
-                            if rangesOverlap seg.UserVa seg.Pages segments.[j].UserVa segments.[j].Pages then
-                                okErr <- Some InvalidSegment
-                            j <- j + 1
-                    // Check stack page overlap: allowed only if PrivateRwNx.
-                    if okErr = None && rangesOverlap seg.UserVa seg.Pages stackVa 1 then
+                // Check InitialBytes length fits inside segment.
+                let byteCap = int64 seg.Pages * pageSize64
+                match seg.InitialBytes with
+                | Some init when int64 init.Length > byteCap -> okErr <- Some InvalidSegment
+                | _ -> ()
+                // Check overlap against all earlier segments.
+                if okErr = None then
+                    let mutable j = 0
+                    while j < i && okErr = None do
+                        if rangesOverlap seg.UserVa seg.Pages segments.[j].UserVa segments.[j].Pages then
+                            okErr <- Some InvalidSegment
+                        j <- j + 1
+                // Check stack page overlap: allowed only if PrivateRwNx.
+                if okErr = None && rangesOverlap seg.UserVa seg.Pages stackVa 1 then
+                    match seg.Kind with
+                    | PrivateRwNx -> stackCovered <- true
+                    | CodeRx | DualCodeWx -> okErr <- Some InvalidSegment
+                // Check whether entryVa falls inside an executable segment.
+                if okErr = None then
+                    let segEnd = seg.UserVa + int64 seg.Pages * pageSize64
+                    if entryVa >= seg.UserVa && entryVa < segEnd then
                         match seg.Kind with
-                        | PrivateRwNx -> stackCovered <- true
-                        | CodeRx | DualCodeWx -> okErr <- Some InvalidSegment
-                    // Check whether entryVa falls inside an executable segment.
-                    if okErr = None then
-                        let segEnd = seg.UserVa + int64 seg.Pages * pageSize64
-                        if entryVa >= seg.UserVa && entryVa < segEnd then
-                            match seg.Kind with
-                            | CodeRx | DualCodeWx -> hasEntry <- true
-                            | PrivateRwNx -> okErr <- Some InvalidAddress
-                    if okErr = None then
-                        segPages <- segPages + seg.Pages
+                        | CodeRx | DualCodeWx -> hasEntry <- true
+                        | PrivateRwNx -> okErr <- Some InvalidAddress
+                if okErr = None then
+                    segPages <- segPages + seg.Pages
             i <- i + 1
         match okErr with
         | Some e -> Error e
@@ -889,39 +985,46 @@ let private isWritableVa (sb: Sandbox) (userVa: int64) : bool =
 
 let private validateGuestRange (sb: Sandbox) (userVa: int64) (len: int) (requireWritable: bool) : Result<unit, SandboxError> =
     if len = 0 then
-        if userVa < userWindowBase || userVa > defaultStackVa + pageSize64 then Error InvalidAddress
+        if userVa = defaultStackVa + pageSize64 then Ok ()
+        elif userVa < minCanonicalUserVa || userVa >= canonicalUserEnd then Error InvalidAddress
+        elif not (isAllowedForSandbox sb (userVa &&& ~~~pageMask) 1) then Error InvalidAddress
         else Ok ()
     else
-        let windowEnd = defaultStackVa + pageSize64
-        if userVa < userWindowBase || userVa >= windowEnd || int64 len > windowEnd - userVa then
+        if userVa < minCanonicalUserVa || userVa >= canonicalUserEnd || int64 len > canonicalUserEnd - userVa then
             Error InvalidAddress
         else
-            let mutable remaining = len
-            let mutable curVa = userVa
-            let mutable err : SandboxError option = None
-            while remaining > 0 && err = None do
-                let rIdx = findRegionForVa sb curVa
-                if rIdx < 0 then
-                    err <- Some InvalidAddress
-                else
-                    let r = sb.Regions.[rIdx]
-                    let rel = int (curVa - r.UserVa)
-                    let pg = rel / pageSize
-                    let within = rel % pageSize
-                    let perm = r.Perms.[pg]
-                    if requireWritable then
-                        if r.Kind <> PrivateRwNx || perm <> ReadWrite then
+            let firstPage = userVa &&& ~~~pageMask
+            let lastPage = (userVa + int64 len - 1L) &&& ~~~pageMask
+            let pageSpan = int ((lastPage - firstPage) / pageSize64) + 1
+            if not (isAllowedForSandbox sb firstPage pageSpan) then
+                Error InvalidAddress
+            else
+                let mutable remaining = len
+                let mutable curVa = userVa
+                let mutable err : SandboxError option = None
+                while remaining > 0 && err = None do
+                    let rIdx = findRegionForVa sb curVa
+                    if rIdx < 0 then
+                        err <- Some InvalidAddress
+                    else
+                        let r = sb.Regions.[rIdx]
+                        let rel = int (curVa - r.UserVa)
+                        let pg = rel / pageSize
+                        let within = rel % pageSize
+                        let perm = r.Perms.[pg]
+                        if requireWritable then
+                            if r.Kind <> PrivateRwNx || perm <> ReadWrite then
+                                err <- Some Denied
+                        elif perm = NoAccess then
                             err <- Some Denied
-                    elif perm = NoAccess then
-                        err <- Some Denied
-                    if err = None then
-                        let avail = pageSize - within
-                        let step = if remaining < avail then remaining else avail
-                        curVa <- curVa + int64 step
-                        remaining <- remaining - step
-            match err with
-            | Some e -> Error e
-            | None -> Ok ()
+                        if err = None then
+                            let avail = pageSize - within
+                            let step = if remaining < avail then remaining else avail
+                            curVa <- curVa + int64 step
+                            remaining <- remaining - step
+                match err with
+                | Some e -> Error e
+                | None -> Ok ()
 
 /// Write bytes into the kernel/host RW alias of a `DualCodeWx` region (0-based
 /// index into the `segments` array passed to `spawn`, or returned by `allocDualRegion`).
@@ -960,10 +1063,7 @@ let writeDualCode (sb: Sandbox) (regionId: int) (offset: int) (bytes: byte[]) : 
 let protectPages (sb: Sandbox) (userVa: int64) (pageCount: int) (perm: PagePerm) : Result<unit, SandboxError> =
     if not sb.Alive then Error Revoked
     else
-        let windowEnd = defaultStackVa + pageSize64
-        if pageCount <= 0 || (userVa &&& pageMask) <> 0L || userVa < userWindowBase || userVa >= windowEnd then
-            Error InvalidAddress
-        elif int64 pageCount > (windowEnd - userVa) / pageSize64 then
+        if pageCount <= 0 || (userVa &&& pageMask) <> 0L || not (isAllowedForSandbox sb userVa pageCount) then
             Error InvalidAddress
         else
             // Pass 1: validate every page atomically before mutating any state or PTE.
@@ -1007,9 +1107,7 @@ let allocDualRegion (sb: Sandbox) (userVa: int64) (pages: int) : Result<int, San
     if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
     elif pages <= 0 || (userVa &&& pageMask) <> 0L then Error InvalidSegment
     else
-        let windowEnd = defaultStackVa + pageSize64
-        if userVa < userWindowBase || userVa >= windowEnd then Error InvalidAddress
-        elif pages > int ((windowEnd - userVa) / pageSize64) then Error InvalidAddress
+        if not (isAllowedForSandbox sb userVa pages) then Error InvalidAddress
         else
             let mutable overlaps = false
             let mutable i = 0
@@ -1141,12 +1239,37 @@ let simulateFaultDelivery (sb: Sandbox) (faultLocation: int64) (errorCode: int64
 
 /// Spawn a new thread sharing `sb`'s address space (CR3), charging `sb.Owner.UsedThreads`.
 /// Validates `entryVa` is executable and `stackVa` is 16-byte aligned and writable.
+/// On kernel builds, allocates and initializes a private hardware register state page.
 let spawnThread (sb: Sandbox) (entryVa: int64) (stackVa: int64) (arg0: int64) : Result<SandboxThread, SandboxError> =
     if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
     elif sb.Owner.UsedThreads >= sb.Owner.MaxThreads then Error BudgetExceeded
     elif not (isExecutableVa sb entryVa) then Error InvalidAddress
     elif (stackVa &&& 15L) <> 0L || not (isWritableVa sb stackVa) then Error InvalidAddress
     else
+#if !HOST_TEST
+        if sb.Root = kptrNull then Error BackendError
+        else
+            let thState = umTryNewPage ()
+            if thState = kptrNull then Error BackendError
+            else
+                umInitState thState (paddrOfKva sb.Root) (entryVa * 1L<userva>) stackVa arg0
+                let th = {
+                    Id = sb.NextThreadId
+                    Sandbox = sb
+                    Generation = sb.Generation
+                    EntryVa = entryVa
+                    StackVa = stackVa
+                    Arg0 = arg0
+                    FsBase = 0L
+                    State = ThreadState.Ready
+                    HwState = thState
+                }
+                sb.NextThreadId <- sb.NextThreadId + 1
+                sb.Threads.Add th
+                sb.LiveThreadCount <- sb.LiveThreadCount + 1
+                sb.Owner.UsedThreads <- sb.Owner.UsedThreads + 1
+                Ok th
+#else
         let th = {
             Id = sb.NextThreadId
             Sandbox = sb
@@ -1154,6 +1277,7 @@ let spawnThread (sb: Sandbox) (entryVa: int64) (stackVa: int64) (arg0: int64) : 
             EntryVa = entryVa
             StackVa = stackVa
             Arg0 = arg0
+            FsBase = 0L
             State = ThreadState.Ready
         }
         sb.NextThreadId <- sb.NextThreadId + 1
@@ -1161,13 +1285,35 @@ let spawnThread (sb: Sandbox) (entryVa: int64) (stackVa: int64) (arg0: int64) : 
         sb.LiveThreadCount <- sb.LiveThreadCount + 1
         sb.Owner.UsedThreads <- sb.Owner.UsedThreads + 1
         Ok th
+#endif
 
-/// Mark a thread exited and release its thread budget slot back to its owning domain.
+/// Set a live thread's x86-64 `%fs` TLS base (MSR 0xC0000100).
+/// Accepts 0L (cleared) or any canonical user VA in `minCanonicalUserVa .. maxCanonicalUserVa`.
+let setThreadFsBase (th: SandboxThread) (fsBase: int64) : Result<unit, SandboxError> =
+    let sb = th.Sandbox
+    if not sb.Alive || not (domainChainActive sb.Owner) || th.Generation <> sb.Generation then Error Revoked
+    else
+        match th.State with
+        | ThreadState.Exited _ | ThreadState.Killed -> Error Revoked
+        | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
+            if fsBase = 0L || (fsBase >= minCanonicalUserVa && fsBase <= maxCanonicalUserVa) then
+                th.FsBase <- fsBase
+                Ok ()
+            else
+                Error InvalidAddress
+
+/// Mark a thread exited, free its hardware state page, and release its thread budget slot.
 /// Idempotent: calling on an already exited or killed thread is a no-op.
 let exitThread (th: SandboxThread) (code: int64) : unit =
     match th.State with
     | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
         th.State <- ThreadState.Exited code
+        th.FsBase <- 0L
+#if !HOST_TEST
+        if th.HwState <> kptrNull then
+            pageFreeK th.HwState
+            th.HwState <- kptrNull
+#endif
         let sb = th.Sandbox
         if sb.LiveThreadCount > 0 then
             sb.LiveThreadCount <- sb.LiveThreadCount - 1
@@ -1352,6 +1498,82 @@ let resumeWithGate (gate: Ring3Gate) (sb: Sandbox) (onSyscall: SyscallHandler) :
         match resultStop with
         | Some s -> s
         | None -> Killed
+
+/// Resume a single `SandboxThread` using an explicitly supplied Ring3Gate.
+/// Saves/restores `MSR 0xC0000100` (`%fs` base) around `ring3Dispatch`, matching
+/// `umResumeWithTls` in `os/usermode.fs`, and handles syscall, yield, `#PF` upcall
+/// delivery, and faults identically to `resumeWithGate`.
+let resumeThreadWithGate (gate: Ring3Gate) (th: SandboxThread) (onSyscall: SyscallHandler) : SandboxStop =
+    let sb = th.Sandbox
+    if not sb.Alive || th.Generation <> sb.Generation || sb.Root = kptrNull || th.HwState = kptrNull then Killed
+    elif sb.Running then Faulted (-1, 0L, 0L)
+    else
+        match th.State with
+        | ThreadState.Exited code -> Exited code
+        | ThreadState.Killed -> Killed
+        | ThreadState.BlockedOnFutex _ -> Faulted (-1, 0L, 0L)
+        | ThreadState.Ready ->
+            sb.Running <- true
+            let mutable resultStop : SandboxStop option = None
+            while resultStop = None do
+                if not sb.Alive || th.Generation <> sb.Generation || th.HwState = kptrNull then
+                    resultStop <- Some Killed
+                else
+                    match th.State with
+                    | ThreadState.Exited code -> resultStop <- Some (Exited code)
+                    | ThreadState.Killed -> resultStop <- Some Killed
+                    | ThreadState.BlockedOnFutex _ -> resultStop <- Some (Faulted (-1, 0L, 0L))
+                    | ThreadState.Ready ->
+                        umSyncSupervisorMappings (kvaOfPaddr (addressSpaceCurrent ())) sb.Root
+                        let fs = th.FsBase
+                        let wasEnabled = irqSaveDisable ()
+                        kCopy gate.Ring3State th.HwState 688<bytes>
+                        let savedFs = if fs <> 0L then hwReadMsr 0xC0000100 else 0L
+                        if fs <> 0L then hwWriteMsr 0xC0000100 fs
+                        let reason = ring3Dispatch gate
+                        if fs <> 0L then hwWriteMsr 0xC0000100 savedFs
+                        kCopy th.HwState gate.Ring3State 688<bytes>
+                        if reason = 3 then
+                            kWr64 th.HwState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
+                            if kRd64 th.HwState faultVectorOff = 14L then
+                                kWr64 th.HwState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
+                                kWr64 th.HwState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                        irqRestore wasEnabled
+                        if reason = 1 then
+                            let rax = kRd64 th.HwState 0<bytes>
+                            let rdi = kRd64 th.HwState 40<bytes>
+                            let rsi = kRd64 th.HwState 32<bytes>
+                            let rdx = kRd64 th.HwState 24<bytes>
+                            let r10 = kRd64 th.HwState 80<bytes>
+                            let r8  = kRd64 th.HwState 64<bytes>
+                            let r9  = kRd64 th.HwState 72<bytes>
+                            let ret = onSyscall rax rdi rsi rdx r10 r8 r9
+                            if sb.Alive && th.HwState <> kptrNull then
+                                kWr64 th.HwState 0<bytes> ret
+                            resultStop <- Some (SyscallReturn ret)
+                        elif reason = 2 then
+                            yield_ ()
+                        elif reason = 3 then
+                            let vec = int (kRd64 th.HwState faultVectorOff)
+                            let err = kRd64 th.HwState faultErrorOff
+                            let faultVa = kRd64 th.HwState faultAddrOff
+                            if vec = 14 then
+                                match simulateFaultDelivery sb faultVa err with
+                                | DeliverToUpcall (handlerVa, fva, ferr) ->
+                                    kWr64 th.HwState 40<bytes> fva
+                                    kWr64 th.HwState 32<bytes> ferr
+                                    kWr64 th.HwState 128<bytes> handlerVa
+                                    kWr64 th.HwState 136<bytes> 0x202L
+                                | PropagateFault ->
+                                    resultStop <- Some (Faulted (vec, err, faultVa))
+                            else
+                                resultStop <- Some (Faulted (vec, err, faultVa))
+                        else
+                            resultStop <- Some (Faulted (-2, int64 reason, 0L))
+            sb.Running <- false
+            match resultStop with
+            | Some s -> s
+            | None -> Killed
 
 /// Resume a sandbox using the gate bound to its domain when spawned.
 let resume (sb: Sandbox) (onSyscall: SyscallHandler) : SandboxStop =
