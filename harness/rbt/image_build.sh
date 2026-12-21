@@ -13,9 +13,10 @@ case $2 in
         list=$(bash "$R/scripts/os_files.sh" "$3")
         [[ -n $list ]] || { echo "FAIL: empty manifest $3" >&2; exit 1; }
         sources=("$R/os/rbt_prelude.fs")
+        SRC_ROOT=$(dirname "$(realpath -e "$R/os")")
         while IFS= read -r f; do
             if [[ $f == os/rbt_prelude.fs ]]; then continue; fi
-            if [[ $f == /* ]]; then sources+=("$f"); else sources+=("$R/$f"); fi
+            if [[ $f == /* ]]; then sources+=("$f"); else sources+=("$SRC_ROOT/$f"); fi
         done <<< "$list"
         ;;
     --standalone) sources=("$(realpath "$3")") ;;

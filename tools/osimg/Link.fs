@@ -30,7 +30,7 @@ let defaultOptions =
     { Entry = "<main>"
       Start = "rt_kernel_start"
       ImageBase = 0x140000000UL
-      LegacyGop1000 = true
+      LegacyGop1000 = false
       BootWindowBytes = 8L * 1024L * 1024L }
 
 type Placed = { Name: string; Section: string; Rva: int; Size: int; Module: string }

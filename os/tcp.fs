@@ -497,7 +497,9 @@ let private tcOnSegment (s: TcpStack) slot (c: TcpConn) h start hl len =
         let offset = expect + tcDiff seq (c.Irs + 1L + expect)
         let segEnd = offset + int64 len + (if fin then 1L else 0L)
         if c.State = 3 then
-            if fin && segEnd = expect then tcAckNow s c
+            if fin && segEnd = expect then
+                c.CloseAt <- s.Now () + 2000000L<us>
+                tcAckNow s c
         elif rst then
             if offset = expect then tcFail s slot c -1
             elif offset > expect && offset < expect + int64 tcWindow then tcAckNow s c
@@ -606,6 +608,10 @@ let tcTick (s: TcpStack) =
                             c.Deadline <- now + c.Rto
                     elif c.Nxt < c.End && c.WindowEnd <= c.Nxt then
                         tcProbeWindow s c
+                        c.Deadline <- now + tcRto
+                    elif c.Closing && not c.FinSent && c.Nxt = c.End && c.WindowEnd <= c.Nxt then
+                        // Zero-window probe while closing so the peer re-opens its window and we can send FIN.
+                        tcSeg s c 0x10 (c.Nxt - 1L) kptrNull 0 |> ignore
                         c.Deadline <- now + tcRto
 
 let tcDropNd (s: TcpStack) nd onlyV4 =

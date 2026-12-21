@@ -19,10 +19,13 @@ Fixed in this pass:
 
 Still open:
 
-- GOP metadata is still handed to the kernel through fixed physical scratch memory at `0x1000`; the heap and memory-map ownership are fixed, but this block should move into allocated boot info.
-- TCP receive-side checksum/window validation and the incomplete connection send/close API still need design work.
 - Large compiler-generated frames are still a scalability problem.
 - Real Intel/AMD display drivers are still out of scope for the current stubs; the fake-GPU path is a test harness, not hardware emulation.
+
+Resolved since 2026-05-10 (historical findings below kept as originally written):
+
+- GOP metadata is now read exclusively from the allocated boot-info page (`os/rt_boot.fs`, `Raw.ctxRead64 -120`); `tools/osimg/Link.fs` now defaults `LegacyGop1000 = false` so the UEFI stub no longer writes physical `0x1000..0x1023`.
+- TCP receive-side IPv4/IPv6 checksum validation (`os/netsvc.fs:netRxCsumOk` / `netOnIpv6`, `os/ipv6.fs:ip6Checksum`), 5-tuple demux (`os/tcp.fs:tcOnIp`), RFC 9293/5961 SEQ/ACK/RST handling, bounded `WebNet` receive flow control, and clean FIN/half-close/TIME-WAIT teardown are implemented in `os/tcp.fs`. (Hardened: restart TIME-WAIT deadline on retransmitted FIN; send zero-window probe ACK when closing with `c.Nxt = c.End`.)
 
 ## Findings
 
