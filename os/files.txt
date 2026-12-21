@@ -306,6 +306,13 @@ os/web_media.fs
 ../rbt-tls/src/Negotiation.fs
 ../rbt-tls/src/Connection.fs
 os/web_tls.fs
+../rbt-compiler/stdlib/Compression.fs
+../rbt-http/src/BufferPipe.fs
+../rbt-http/src/Encoding.fs
+../rbt-http/src/Headers.fs
+../rbt-http/src/Http1Core.fs
+../rbt-http/src/WebSocketCore.fs
+os/web_http.fs
 os/web_host.fs
 os/browser_app.fs
 os/root_env.fs
