@@ -220,9 +220,12 @@ os/block_cache.fs
 os/storage.fs
 os/root_volume.fs
 os/vfs_scope.fs
+user/ssh_term/Sftp.fs
+os/sshfs.fs
 os/block_lease.fs
 os/block_pool.fs
 os/packages.fs
+os/pkg_loader_probe.fs
 # screen recording (track E): encoder protocol, H.264 backends, capture stub, encoder service, MP4, recorder
 os/enc_proto.fs
 os/h264enc.fs
@@ -280,6 +283,7 @@ os/nt_vfs_bridge.fs
 os/nt_services.fs
 os/usermode.fs
 os/um_sandbox.fs
+os/nt_cap_bridge.fs
 os/sandbox_probe.fs
 os/pal_probe.fs
 os/hv_control.fs
@@ -302,6 +306,7 @@ os/hv_boot.fs
 os/fonts.fs
 os/vm_probe.fs
 os/foreign_app.fs
+os/dinah_shell.fs
 os/env_app.fs
 os/managed_image.fs
 user/media/Protocol.fs
@@ -329,6 +334,10 @@ os/web_media.fs
 os/web_tls.fs
 os/web_host.fs
 os/browser_app.fs
+user/ssh_term/Transport.fs
+user/ssh_term/TermCore.fs
+user/ssh_term/Config.fs
+os/ssh_term_app.fs
 os/root_env.fs
 os/app_caps.fs
 os/hv_vmm.fs
@@ -353,5 +362,6 @@ os/wifitest.fs
 os/ipc_bench.fs
 os/cap_bench.fs
 user/boxes/WasmMemory.fs
+os/wasi_p2.fs
 os/box_probe.fs
 os/kernel.fs

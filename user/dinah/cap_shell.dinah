@@ -1,0 +1,369 @@
+require machine
+
+# ============================================================================
+# Dinah Shape Capability Shell Prelude & Demo (cap_shell.dinah)
+#
+# Promotes counters.dinah's endpoint()/promised() shape(...) auto-slot-caching
+# pattern into a general capability shell prelude with:
+#   - Zero manual per-method bind(): interface slots are discovered once per
+#     interface spelling and cached in Dinah hidden-class shapes.
+#   - Lexical ticket hygiene via using(cap, fn) and withScope(fn) using defer.
+#   - Capability argument passing (input == 4, FLAG_CAP_ARG).
+#   - Extended Text (input == 2, >64B) and Bytes (input == 3, >64B) payloads
+#     staged over the existing 64-byte rbt-os machine scratch window.
+#   - Promise pipelining across multi-step resolve()->method() chains.
+#
+# Wire flags match os/dinah_shell.fs bit-for-bit (and stay strictly inside
+# native/rbt-os.dinah's tagged small-int range and 64-byte scratch ABI).
+# ============================================================================
+
+var KIND_EMPTY  = 0
+var KIND_WORD   = 1
+var KIND_TEXT   = 2
+var KIND_BYTES  = 3
+var KIND_OBJECT = 4
+var KIND_MODULE = 8
+
+var ERR_CLOSED    = 1
+var ERR_UNKNOWN   = 2
+var ERR_BAD_TYPE  = 3
+var ERR_EXHAUSTED = 4
+var ERR_DENIED    = 5
+
+var FLAG_TEXT         = 65536       # 1 << 16: inline 1..64B Text in scratch[0..63]
+var FLAG_QUEUED       = 131072      # 1 << 17: enqueue pipelined send
+var OP_FINISH         = 262144      # 1 << 18: await pipelined word/error answer
+var OP_CANCEL         = 524288      # 1 << 19: discard active pipeline batch
+var FLAG_CAP_ARG      = 1048576     # 1 << 20: arg is a client capability ticket
+var OP_STAGE_RESET    = 2097152     # 1 << 21: clear host staging buffer
+var OP_STAGE_APPEND   = 4194304     # 1 << 22: append 1..64B scratch chunk to staging
+var FLAG_STAGED_TEXT  = 8388608     # 1 << 23: invoke with staged Text payload
+var FLAG_STAGED_BYTES = 16777216    # 1 << 24: invoke with staged Bytes payload
+var OP_READ_RESULT    = 33554432    # 1 << 25: read <=64B slice of staged response
+
+var SCRATCH_BYTES  = 64
+var MAX_TEXT_BYTES = 4096
+var MAX_BLOB_BYTES = 65536
+
+fun check(ok, reason) { if !ok { throw reason } }
+fun status() = machine.readByte(64)
+
+# Read a NUL-terminated ASCII interface or method name from scratch[0..63].
+fun spelling() {
+  var buf = "".utf8(), i = 0
+  while i < SCRATCH_BYTES {
+    var c = machine.readByte(i)
+    if c == 0 { return buf.utf8() }
+    buf.u8(c)
+    i = i + 1
+  }
+  throw "unterminated interface spelling"
+}
+
+# Stage an arbitrary byte sequence in 64-byte chunks over scratch[0..63].
+fun stagePayload(raw, limit) {
+  var total = raw.size()
+  check(total <= limit, "payload exceeds shell limit")
+  check(machine(0, OP_STAGE_RESET, 0) == 0 && status() == 0, "stage reset failed")
+  var offset = 0, chunk = 0
+  for c in raw {
+    machine.writeByte(chunk, c)
+    chunk = chunk + 1
+    if chunk == SCRATCH_BYTES {
+      var stored = machine(0, OP_STAGE_APPEND, chunk)
+      check(status() == 0 && stored == offset + chunk, "stage append failed")
+      offset = offset + chunk
+      chunk = 0
+    }
+  }
+  if chunk > 0 {
+    var stored = machine(0, OP_STAGE_APPEND, chunk)
+    check(status() == 0 && stored == offset + chunk, "stage tail append failed")
+  }
+  total
+}
+
+# Pull a staged Text or Bytes response from the host in 64-byte slices.
+fun readStagedBytes(total) {
+  check(total >= 0 && total <= MAX_BLOB_BYTES, "bad staged result length")
+  var out = "".utf8(), offset = 0
+  while offset < total {
+    var got = machine(0, OP_READ_RESULT, offset)
+    check(status() == 0 && got > 0 && got <= SCRATCH_BYTES, "result chunk read failed")
+    var i = 0
+    while i < got {
+      out.u8(machine.readByte(i))
+      i = i + 1
+    }
+    offset = offset + got
+  }
+  out
+}
+
+# Interface cache keyed by spelling, never by the first receiver's ticket.
+# A shape miss on a later instance still resolves cleanly even after the
+# original receiver has been released.
+var interfaces = {=>}, negotiations = 0
+
+# Extract the unforgeable client ticket behind any discovered capability proxy.
+fun ticketOf(proxy) {
+  if proxy eq null { return null }
+  for key in interfaces {
+    var ticket = interfaces[key].direct.payloadOf(proxy)
+    if ticket neq null { return ticket }
+  }
+  null
+}
+
+fun send(target, method, input, arg) {
+  if input == KIND_EMPTY {
+    return machine(target, method, 0)
+  }
+  if input == KIND_WORD {
+    return machine(target, method, arg)
+  }
+  if input == KIND_TEXT {
+    var raw = arg.utf8()
+    var n = raw.size()
+    if n > 0 && n <= SCRATCH_BYTES {
+      var i = 0
+      for c in raw { machine.writeByte(i, c); i = i + 1 }
+      return machine(target, method | FLAG_TEXT, n)
+    }
+    stagePayload(raw, MAX_TEXT_BYTES)
+    return machine(target, method | FLAG_STAGED_TEXT, n)
+  }
+  if input == KIND_BYTES {
+    var total = stagePayload(arg, MAX_BLOB_BYTES)
+    return machine(target, method | FLAG_STAGED_BYTES, total)
+  }
+  if input == KIND_OBJECT {
+    var capTicket = ticketOf(arg)
+    check(capTicket neq null && capTicket >= 0, "expected capability proxy argument")
+    return machine(target, method | FLAG_CAP_ARG, capTicket)
+  }
+  throw "unsupported input wire kind"
+}
+
+fun signature(entry) {
+  var method = entry & 65535
+  var input = (entry >> 16) & 255
+  var output = (entry >> 24) & 255
+  var validIn = input == KIND_EMPTY || input == KIND_WORD || input == KIND_TEXT || input == KIND_BYTES || input == KIND_OBJECT
+  var validOut = output == KIND_EMPTY || output == KIND_WORD || output == KIND_TEXT || output == KIND_BYTES || output == KIND_OBJECT || output == KIND_MODULE
+  check(method > 1 && validIn && validOut, "unexpected RPC signature")
+  {method, input, output}
+}
+
+fun wrapOutput(output, result) {
+  if output == KIND_EMPTY { return null }
+  if output == KIND_WORD { return result }
+  if output == KIND_TEXT { return readStagedBytes(result).utf8() }
+  if output == KIND_BYTES { return readStagedBytes(result) }
+  endpoint(result)
+}
+
+fun endpoint(handle) {
+  machine(handle, 0, -1)
+  check(status() == 0, "unknown endpoint")
+  var key = spelling()
+  if !interfaces.has(key) {
+    var slots = {=>}, ordinal = 0
+    while true {
+      var entry = machine(handle, 0, ordinal)
+      if status() == ERR_UNKNOWN { break }
+      check(status() == 0, "discovery failed")
+      slots[spelling()] = entry
+      ordinal = ordinal + 1
+    }
+    var direct = shape((name, setter) -> do {
+      if setter { throw "RPC setters are unsupported" }
+      if name == "release" { return target -> machine(target, 1, 0) }
+      if !slots.has(name) { throw "unknown RPC: " + name }
+      negotiations = negotiations + 1
+      var {method, input, output} = signature(slots[name])
+      if input == KIND_EMPTY {
+        return target -> do {
+          var result = send(target, method, input, null)
+          if status() != 0 { return null }
+          wrapOutput(output, result)
+        }
+      }
+      (target, arg) -> do {
+        var result = send(target, method, input, arg)
+        if status() != 0 { return null }
+        wrapOutput(output, result)
+      }
+    })
+    interfaces[key] = {direct, slots}
+  }
+  interfaces[key].direct.create(handle)
+}
+
+# ============================================================================
+# Lexical scope hygiene: interactive commands never leak tickets.
+# ============================================================================
+
+fun using(cap, fn) {
+  if cap eq null { throw "cannot use null capability" }
+  defer { cap.release() }
+  fn(cap)
+}
+
+fun withScope(fn) {
+  var held = []
+  defer {
+    while held.size() > 0 {
+      var cap = held.pop()
+      cap.release()
+    }
+  }
+  var scope = object {
+    own(cap) {
+      if cap eq null { throw "cannot own null capability" }
+      held.push(cap)
+      cap
+    }
+  }
+  fn(scope)
+}
+
+# ============================================================================
+# Promise pipelining over cached interface shapes.
+# ============================================================================
+
+fun abandon(ticket) {
+  var ack = machine(ticket, OP_CANCEL, 0)
+  check(ack == 0 && (status() == 0 || status() == 1), "cancel failed")
+  status() == 0
+}
+
+fun answer(ticket) {
+  var code = null, value = null
+  object {
+    cancel() = code eq null && abandon(ticket)
+    wait() {
+      if code eq null {
+        value = machine(ticket, OP_FINISH, 0)
+        code = status()
+        check(code == 0 || value == 0, "nonzero rejected payload")
+      }
+      if code != 0 { throw code }
+      value
+    }
+  }
+}
+
+fun promised(api, operation, resultKind, wrap) = shape((name, setter) -> do {
+  if !setter && name == "cancel" { return abandon }
+  check(!setter && name == operation, "unsupported pipeline send")
+  var {method, input, output} = signature(api.slots[name])
+  check(output == resultKind, "unexpected pipeline result")
+  if input == KIND_EMPTY {
+    return target -> do {
+      var ticket = send(target, method | FLAG_QUEUED, input, null)
+      check(status() == 0 && ticket < 0, "enqueue failed")
+      wrap(ticket)
+    }
+  }
+  (target, arg) -> do {
+    var ticket = send(target, method | FLAG_QUEUED, input, arg)
+    check(status() == 0 && ticket < 0, "enqueue failed")
+    wrap(ticket)
+  }
+})
+
+fun rejection(promise) {
+  try { promise.wait() } catch reason { return reason }
+  throw "expected rejection"
+}
+
+# ============================================================================
+# Interactive shell pipeline demo
+# ============================================================================
+
+var env = endpoint(0)
+
+# 1. Query fonts with automatic lexical release.
+var fontSummary = using(env.resolve("fonts"), fonts -> fonts.list())
+check(fontSummary neq null && fontSummary.size() > 0, "fonts list empty")
+
+# 2. Query packages inside a lexical scope (multiple capabilities released LIFO).
+var pkgCount = withScope(scope -> do {
+  var pkgs = scope.own(env.resolve("packages"))
+  var count = pkgs.count()
+  check(count > 0, "expected at least one package")
+  count
+})
+
+# 3. Attenuate fs to read-only before passing it to a sub-task (input == 4).
+var longNote = "rbt-os capability shell extended text payload: " +
+               "this note deliberately exceeds the 64-byte inline scratch window " +
+               "so it exercises chunked staging into host FrozenBuf without any two-heap GC coupling."
+check(longNote.size() > 64, "demo note must exceed 64B")
+
+withScope(scope -> do {
+  var fs = scope.own(env.resolve("fs"))
+  using(fs.open("notes/welcome.txt"), note -> do {
+    check(note.write(longNote) == longNote.size(), "extended text write failed")
+    var roundTrip = note.read()
+    check(roundTrip == longNote, "extended text read mismatch")
+  })
+
+  # Attenuate write authority away before delegating to an untrusted sub-task.
+  var roFs = scope.own(fs.attenuate("ro"))
+  check(roFs.mkdir("notes/evil") eq null && status() == ERR_DENIED, "ro attenuation leaked mkdir")
+  using(roFs.open("notes/welcome.txt"), roNote -> do {
+    check(roNote.write("nope") eq null && status() == ERR_DENIED, "ro attenuation leaked write")
+  })
+
+  var task = scope.own(env.resolve("task"))
+  var inspected = task.inspect(roFs)
+  check(inspected == longNote.size(), "sub-task cap-arg inspect failed")
+})
+
+# 4. Extended Bytes (>64B) round-trip via staged FrozenBuf.
+var blob = "".utf8(), bi = 0
+while bi < 192 {
+  blob.u8((bi * 37 + 11) & 255)
+  bi = bi + 1
+}
+var blobCheck = using(env.resolve("echo"), echo -> echo.bytes(blob))
+check(blobCheck neq null && blobCheck.size() == 192, "extended bytes size mismatch")
+bi = 0
+for b in blobCheck {
+  check(b == ((bi * 37 + 11) & 255), "extended bytes content mismatch")
+  bi = bi + 1
+}
+
+# 5. Promise-pipelined query: env.resolve("packages").count() in one batch.
+# Also verifies pipeline slot reuse and clean cancellation/error propagation.
+var envApi = interfaces["Environment/1"]
+var pkgApi = interfaces["Packages/1"]
+var pkgPending = promised(pkgApi, "count", KIND_WORD, answer)
+var envPending = promised(envApi, "resolve", KIND_OBJECT, ticket -> pkgPending.create(ticket))
+fun pipe(client) {
+  var handle = envApi.direct.payloadOf(client)
+  check(handle neq null, "expected Environment/1 proxy")
+  envPending.create(handle)
+}
+
+var pipedCount = pipe(env).resolve("packages").count()
+check(pipedCount.wait() == pkgCount && status() == 0, "pipelined packages count mismatch")
+
+var cancelled = pipe(env).resolve("packages")
+check(cancelled.cancel() && status() == 0, "pipeline cancel failed")
+
+var missing = pipe(env).resolve("no-such-service").count()
+check(rejection(missing) == ERR_DENIED, "pipelined denied propagation failed")
+
+# 6. Verify cached shape dispatch held negotiations constant across repeated calls.
+var negBefore = negotiations
+var i = 0
+while i < 16 {
+  using(env.resolve("fonts"), fonts -> check(fonts.default() > 0, "font default"))
+  i = i + 1
+}
+check(negotiations == negBefore, "shape slot cache missed on repeated calls")
+
+pkgCount

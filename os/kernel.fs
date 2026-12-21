@@ -163,7 +163,8 @@ let private vmLiveUrl = fwcfgFind "opt/fsc/browser-vm-url" <> 0
 let private web = fwcfgFind "opt/fsc/browser" <> 0 || vmLiveUrl
 let private home = fwcfgFind "opt/fsc/home" <> 0
 let private directEditor = fwcfgFind "opt/fsc/direct-editor" <> 0
-let private appDesktop = nativeApps || widget || web || home || directEditor
+let private sshTerm = fwcfgFind "opt/fsc/ssh-target" <> 0
+let private appDesktop = nativeApps || widget || web || home || directEditor || sshTerm
 let private capsProbe = fwcfgFind "opt/fsc/caps" <> 0
 let private homeGuest = home && (fwcfgFind "opt/fsc/home-nt" <> 0 || fwcfgFind "opt/fsc/home-dinah" <> 0)
 let private nativeWeb = (web || home) && fwcfgFind "opt/fsc/browser-image" <> 0
@@ -173,6 +174,11 @@ let private sandboxProbe = fwcfgFind "opt/fsc/sandbox-probe" <> 0
 let private palProbe = fwcfgFind "opt/fsc/pal-probe" <> 0
 let private vmProbe = fwcfgFind "opt/fsc/vm-probe" <> 0
 let private capBench = fwcfgFind "opt/fsc/cap-bench" <> 0
+let private wasiProbe = fwcfgFind "opt/fsc/wasi-probe" <> 0
+let private ntCapProbe = fwcfgFind "opt/fsc/nt-cap-probe" <> 0
+let private pkgLoaderProbe = fwcfgFind "opt/fsc/pkg-loader-probe" <> 0
+let private dinahShellProbe = fwcfgFind "opt/fsc/dinah-shell-probe" <> 0
+let private sshfsProbe = fwcfgFind "opt/fsc/sshfs-probe" <> 0
 let private wallClock = if home || web then DesktopHost.bootClock (ioPortOf 0x70) else 0L
 let private userBoot = usermodeInit (capsProbe || dinahProbe || componentProbe || pagerProbe || operatorProbe || ntProbe || winProbe || homeGuest || nativeWeb || mediaProbe || sandboxProbe || palProbe || vmProbe || vmLiveUrl || capBench) stormLevel
 let private hvInput = hvBoot ()
@@ -922,6 +928,8 @@ let private initialLane =
 let private webLane =
     gpuWirePort true false false "Browser"
         (if mixedDesktop then 1384 elif widget then 360 else 0) (if mixedDesktop then 776 else 0) web
+let private sshLane =
+    gpuWirePort true false false "SSH Terminal" (if web then 420 else 0) 0 sshTerm
 let private fontPack = Fonts.readBootPack ()
 let private readThemeName () : string =
     let key = fwcfgFind "opt/fsc/theme"
@@ -985,6 +993,8 @@ let graphics =
     let ports = if rootPair then Array.append ports [| nativeServer |] else Array.append ports appServers
     let struct (_, initial) = initialLane
     let ports = if home || directEditor then Array.append ports [| initial |] else ports
+    let struct (_, sshServer) = sshLane
+    let ports = if sshTerm then Array.append ports [| sshServer |] else ports
     let directApps = if rootEnv then 0L else appFile
     gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiThemeName
 
@@ -1136,6 +1146,28 @@ if palProbe then
     PalProbe.run userBoot.Gate palElf palSize
 if vmProbe then VmProbe.run userBoot.Gate
 if capBench then CapBench.run userBoot.Gate
+if wasiProbe then WasiP2.bootProbe () |> ignore
+if ntCapProbe then NtCapBridge.bootProbe () |> ignore
+if pkgLoaderProbe then PkgLoaderProbe.bootProbe ()
+if dinahShellProbe then DinahShell.bootProbe () |> ignore
+if sshfsProbe then
+    match SshFs.bootProbe () with
+    | Ok msg -> putS msg; nl ()
+    | Error e -> putS "[SSHFS] FAIL: "; putS e; nl ()
+if sshTerm then
+    match SshTermApp.readBootConfig () with
+    | Some cfg ->
+        let monoBuf =
+            if fontPack = noFrozenBuf then noFrozenBuf
+            else
+                match Fonts.openCatalog fontPack with
+                | Some cat -> SshTermApp.selectMonoFont (Fonts.grant cat (Fonts.filterByGenerics [Fonts.Monospace]))
+                | None -> noFrozenBuf
+        let struct (client, _) = sshLane
+        let netOpt = if cfg.Host = "loopback" || cfg.Host = "demo" then None else Some network.web
+        SshTermApp.start client netOpt monoBuf cfg |> ignore
+        if monoBuf <> noFrozenBuf then bufFrozenRelease monoBuf
+    | None -> ()
 if vmLiveUrl && not rootEnv then
     let struct (client, _) = webLane
     BrowserApp.startVmLive userBoot.Gate wallClock client network.web browserCa fontPack vmLiveImage (BrowserApp.readVmUrl ()) |> ignore

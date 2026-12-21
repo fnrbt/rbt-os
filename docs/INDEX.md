@@ -24,6 +24,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
   - Dynamic method-signature discovery by name over `CapRpc` (`describe`, `lookup`, `invoke`).
   - Separating `open` (remote worker handle) vs. `load` (local scalar call, never exposing native pointers to ring-3).
   - Lifetime across moving GC collections and table reuse, plus signed 63-bit payloads distinct from error status.
+  - Shape-cached capability shell (`user/dinah/cap_shell.dinah`, `os/dinah_shell.fs`): promotes `shape(...)` auto-slot-caching + promise pipelining with capability arguments and >64B text/bytes without coupling two GC heaps.
 
 ## 3. Dynamic Loading & Packages
 - **`.rbo` multi-library dynamic loader** ([`os/rbo.fs`](../os/rbo.fs), [`os/managed_link.fs`](../os/managed_link.fs)):
@@ -34,6 +35,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
   - **Runtime read-only interface (`Packages/1`):** `resolve` (closure-scoped), `manifest` (distinguishes `TrustedManagedRbo` provenance from `UntrustedArtifact`), `list`, `openAsset` → immutable zero-copy `FrozenBuf` (plus optional read-only `VfsScope` projection).
   - **Admin write interface (`PackageStoreAdmin/1`, installer-only):** `stage` (writable scratch), `commit` (seal immutable + content-addressed), `bind` (atomic profile closure switch / rollback).
   - **Note on provenance:** `rbt-compiler` holds a special TCB role for emitting `TrustedManagedRbo` packages (eligible for native ring-0 execution via `ManagedLink`); an arbitrary `.rbo` from an untrusted source or any other compiler/runtime is treated as `UntrustedArtifact` and restricted to ring-3 `UmSandbox`.
+- [packages-and-toolchains.md](packages-and-toolchains.md) — empirical toolchain lab testing Python/Dotnet/Node/BEAM/JVM/NativeAOT/`user/libc` against immutable read-only `Packages/1` closures (`os/pkg_loader_probe.fs`, `scripts/test_pkg_toolchains.py`).
 - **Wrapping language package managers** (planned design note):
   - Cleanly hostable read-only runtime + install-time commit: native `rbt` (`.rbo`), `.NET` / NuGet (`AssemblyLoadContext` + TPA over `Packages/1`), JS / ESM / Deno / pnpm, Python (`uv` / wheels via `MetaPathFinder` / `zipimport`), JVM (`.jar` `ClassLoader`), Rust (`cargo`), Go (`go mod`), Wasm components.
   - Requiring a builder sandbox (cannot run with ambient authority): `apt`/`dpkg`/`rpm`/`pacman` (assume mutable global `/usr`), live self-mutating installs (`pip install` / `npm install -g` / `conda` in place), and build-on-install native hooks (`node-gyp`, C `sdist`, arbitrary `postinstall` scripts).
@@ -43,6 +45,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 - **`BlockLease`** ([`os/block_lease.fs`](../os/block_lease.fs)): crash-safe double-buffered superblock + metadata table (IEEE CRC-32), zero-on-alloc/free, `Pool` / `OwnerGrant` (Home) vs. revocable `SessionGrant` (running instance), plus RAM backend for ephemeral/private sessions.
 - **`BlockPool`** ([`os/block_pool.fs`](../os/block_pool.fs)): persistent named volume catalog stored on reserved volume `1L` (`provisionVolume`, `openOwner`, `uninstallVolume` with immediate session revocation and block reclamation).
 - **`VfsScope`** ([`os/vfs_scope.fs`](../os/vfs_scope.fs)): capability-scoped per-process directory/file service over transactional JFS (strict containment, narrowing, byte/entry quotas, generation revocation) for user-visible files, downloads, and compatibility projections.
+- **`SshFs/1` remote capability filesystem** ([`user/ssh_term/Sftp.fs`](../user/ssh_term/Sftp.fs), [`os/sshfs.fs`](../os/sshfs.fs)): pure-F# SFTP v3 client exposed as a strictly rooted, attenuable, revocable `CapRpc` remote FS for clean host↔guest file sharing.
 
 ## 5. Foreign & Untrusted Runtimes
 - **Format-agnostic ring-3 execution** ([`os/um_sandbox.fs`](../os/um_sandbox.fs), [`os/usermode.fs`](../os/usermode.fs), [`os/um_section.fs`](../os/um_section.fs)):
@@ -50,6 +53,8 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 - **Browser Document VM (`BLV4SNAP`)** (owned by the `browser` repo: `browser/platform/src/SnapshotLoader.fs`): unified F# HTML/CSS/DOM/layout/paint + JS + Wasm heap with `ImportSlots` syscall trampolines.
 - **Freestanding C runtime (`user/libc`)** ([`user/libc/build.sh`](../user/libc/build.sh), [`user/libc/runtime.c`](../user/libc/runtime.c)): portable musl subset (zero Linux syscall emulation) currently linking the isolated `rbt-media` AVIF/JXL/video worker ([`user/media/`](../user/media/)).
 - [dotnet-on-rbt.md](dotnet-on-rbt.md) — CoreCLR / NativeAOT as an ordinary ring-3 package over `UmSandbox` (multi-thread shared CR3 + `futex`, dynamic page `protect` + `#PF` upcall, W^X commit), minimal capability PAL, `AssemblyLoadContext` over `Packages/1`, and capability-backed `System.Native` (`VfsScope`, `netsvc`).
+- [wasi-p2-on-rbt.md](wasi-p2-on-rbt.md) — WASI Preview 2 capability runtime over native F# Wasm (`os/wasi_p2.fs`, `scripts/test_wasi_p2.fsx`).
+- [docker-vm-and-ports.md](docker-vm-and-ports.md) — capability-scoped dedicated Linux Docker VM (`virtio-vsock` / `virtio-fs` / `BlockLease`) and 10-runtime port strategy matrix.
 
 ## 6. Graphics, Compositor, Input, Audio & Media
 - [native-apps-and-graphics.md](native-apps-and-graphics.md) — native F# apps, Home/nested desktops, recursive graphics, display vs. render grants.
@@ -62,12 +67,14 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 ## 7. Networking
 - OS layer exposes capability-scoped transport only (`netsvc`, TCP, IPv6, UDP, DNS, NIC drivers).
 - Protocol libraries (`rbt-http`, `rbt-tls`, `rbt-crypto`, `rbt-webrtc`) are standalone F# libraries kept in lockstep between Forge releases and any pinned/sibling consumers — not OS internals.
+- Native SSH + Terminal app ([`os/ssh_term_app.fs`](../os/ssh_term_app.fs), [`user/ssh_term/`](../user/ssh_term/)): capability-isolated `rbt-term v0.2.0` + `rbt-ssh v0.2.2` client over `netsvc` TCP and `Fonts/1` monospace, with `ITermTransport` seam ready for `Rbt.Term.Protocol` v2 persistent connections.
 - *(Cleanup note: legacy static `os/web_*` / `os/browser_app.fs` / `rbt-tls` entries in `os/files.txt` remain to be retired once dynamic `.rbo` app loading replaces them.)*
 
 ## 8. Compatibility & Virtualization
 - **NT Compatibility Subsystem** ([`os/nt_session.fs`](../os/nt_session.fs), [`os/nt_services.fs`](../os/nt_services.fs), [`os/nt_vfs_bridge.fs`](../os/nt_vfs_bridge.fs), [`user/nt/`](../user/nt/)):
   - Scoped `VfsScope` directory bridge with strict NT path normalization (`\??\`, drive/UNC/ADS/traversal rejection).
   - 4 KiB `BlockLease` → 512-byte sector `DesktopDisk` adapter and deterministic teardown on `NtSession.retire`.
+  - [nt-capability-symbiosis.md](nt-capability-symbiosis.md) — taming NT global state pollution via per-domain Object Manager namespaces, `Domain`-backed Job Objects, `\Device\RbtCap\*` virtual devices, Powerbox `VfsScope` file grants, ReactOS AMD64 PE32+ gap audit, and NT Environment Subsystem design ([`os/nt_cap_bridge.fs`](../os/nt_cap_bridge.fs)).
   - [win32-reactivity.md](win32-reactivity.md) — Win32 UI / reactivity design notes.
 - **Hypervisor** ([`os/vmx.fs`](../os/vmx.fs), [`os/hv_*.fs`](../os/)):
   - Planned design chapter: VMX architecture, authority protocol, device assignment/IOMMU, virtual PCI/virtio/audio/input/GPU/network transports, COW block layers, and guest composition.
