@@ -69,7 +69,7 @@ do
     check (renderBeginDraw t 1 { TargetHandle = h1; VertexHandle = h0Foreign; ClearRgb = 0; CommandCount = 1; StreamBytes = 64 } = RENDER_ERR_BAD_HANDLE) "cross-client draw vertex denied"
     check (renderAcquirePresent t 1 (presentReq h0Foreign 0 2048 128 RENDER_FMT_BGRA8_UNORM) = struct (RENDER_ERR_BAD_HANDLE, 0L)) "cross-client present denied"
     check (renderDestroy t 1 h0Foreign onRel = RENDER_ERR_BAD_HANDLE) "cross-client destroy denied"
-    check (released = 1 && t.LiveResources = 4 && t.PendingDmaCount = 0) "cross-client denials had no side effects"
+    check (released = 1 && t.LiveResources = 4 && t.PendingOps = 0) "cross-client denials had no side effects"
     check (renderDeviceId t 0 h0 > 0 && renderDeviceId t 0 h0Foreign > 0 && renderCanReuse t 0 h0Foreign) "client 0 unaffected by denied cross-client calls"
     // Also verify identical local handle values stay isolated to each client's own backing/device ID.
     let dev0 = renderDeviceId t 0 h0
@@ -128,7 +128,7 @@ do
     let live0 = t.LiveResources
     let dev0 = t.NextDeviceId
     let fence0 = t.NextFence
-    let dma0 = t.PendingDmaCount
+    let dma0 = t.PendingOps
 
     // Invalid formats / binds / dimensions / sizes on create.
     check (renderCreate t 0 (texReq 16 16 0 RENDER_BIND_SAMPLER_VIEW) 1 = struct (RENDER_ERR_BAD_FORMAT, -1)) "format 0 denied"
@@ -177,7 +177,7 @@ do
     check (renderAcquirePresent t 0 (presentReq vbuf 0 256 256 RENDER_FMT_R8_UNORM) = struct (RENDER_ERR_BAD_BIND, 0L)) "present vertex buffer denied"
 
     // Zero side effects verified.
-    check (t.LiveResources = live0 && t.NextDeviceId = dev0 && t.NextFence = fence0 && t.PendingDmaCount = dma0) "no side effects from rejected ops"
+    check (t.LiveResources = live0 && t.NextDeviceId = dev0 && t.NextFence = fence0 && t.PendingOps = dma0) "no side effects from rejected ops"
     check (renderFenceState t 0 tex = RENDER_FENCE_IDLE && renderCanReuse t 0 tex) "target slot untouched"
     printfn "PASS: 3. invalid format / oversized dims / OOB upload / bad draw & present denied with no side effects"
 
@@ -189,7 +189,7 @@ do
     let struct (_, vbuf) = renderCreate t 0 (bufReq 256) 31
     let struct (prc, fence1) = renderAcquirePresent t 0 (presentReq tex 0 size 64 RENDER_FMT_BGRA8_UNORM)
     check (prc = RENDER_OK && fence1 > 0L) "acquire present fence"
-    check (renderFenceState t 0 tex = RENDER_FENCE_ACQUIRE_ACTIVE && not (renderCanReuse t 0 tex) && t.PendingDmaCount = 1) "acquire fence active"
+    check (renderFenceState t 0 tex = RENDER_FENCE_ACQUIRE_ACTIVE && not (renderCanReuse t 0 tex) && t.PendingOps = 1) "acquire fence active"
 
     // Every mutating/reuse operation denied while acquire fence is active.
     let mutable released = 0
@@ -201,18 +201,18 @@ do
     // Wrong or zero fence cookie rejected without releasing.
     check (renderReleaseFence t 0 tex 0L = RENDER_ERR_BAD_FENCE) "zero fence rejected"
     check (renderReleaseFence t 0 tex (fence1 + 1L) = RENDER_ERR_BAD_FENCE) "mismatched fence rejected"
-    check (renderFenceState t 0 tex = RENDER_FENCE_ACQUIRE_ACTIVE && t.PendingDmaCount = 1) "still fenced after bad release"
+    check (renderFenceState t 0 tex = RENDER_FENCE_ACQUIRE_ACTIVE && t.PendingOps = 1) "still fenced after bad release"
 
     // Matching release fence clears state and enables reuse.
     check (renderReleaseFence t 0 tex fence1 = RENDER_OK) "matching release succeeds"
-    check (renderFenceState t 0 tex = RENDER_FENCE_RELEASED && renderCanReuse t 0 tex && t.PendingDmaCount = 0) "buffer reusable after release"
+    check (renderFenceState t 0 tex = RENDER_FENCE_RELEASED && renderCanReuse t 0 tex && t.PendingOps = 0) "buffer reusable after release"
     check (renderReleaseFence t 0 tex fence1 = RENDER_ERR_BAD_FENCE) "double release rejected"
 
     // Reuse via upload -> draw -> second acquire fence (strictly newer cookie) -> release -> destroy.
-    check (renderBeginUpload t 0 (uploadReq tex 0 size size 64 16 12) = RENDER_OK && t.PendingDmaCount = 1) "upload after release"
-    check (renderEndUpload t 0 tex = RENDER_OK && t.PendingDmaCount = 0) "end upload"
-    check (renderBeginDraw t 0 { TargetHandle = tex; VertexHandle = vbuf; ClearRgb = 0x112233; CommandCount = 1; StreamBytes = 64 } = RENDER_OK && t.PendingDmaCount = 1) "draw after release"
-    check (renderEndDraw t 0 tex = RENDER_OK && t.PendingDmaCount = 0) "end draw"
+    check (renderBeginUpload t 0 (uploadReq tex 0 size size 64 16 12) = RENDER_OK && t.PendingOps = 1) "upload after release"
+    check (renderEndUpload t 0 tex = RENDER_OK && t.PendingOps = 0) "end upload"
+    check (renderBeginDraw t 0 { TargetHandle = tex; VertexHandle = vbuf; ClearRgb = 0x112233; CommandCount = 1; StreamBytes = 64 } = RENDER_OK && t.PendingOps = 1) "draw after release"
+    check (renderEndDraw t 0 tex = RENDER_OK && t.PendingOps = 0) "end draw"
     let struct (prc2, fence2) = renderAcquirePresent t 0 (presentReq tex 0 size 64 RENDER_FMT_BGRA8_UNORM)
     check (prc2 = RENDER_OK && fence2 > fence1) "second fence strictly newer"
     check (renderReleaseFence t 0 tex fence1 = RENDER_ERR_BAD_FENCE) "stale fence1 rejected on cycle 2"
@@ -244,7 +244,7 @@ do
     check (prc0 = RENDER_OK && renderBeginUpload t 0 (uploadReq c0b 0 size size 32 8 8) = RENDER_OK) "client 0 pending work"
     // Give client 1 an active acquire fence too.
     let struct (prc1, f1) = renderAcquirePresent t 1 (presentReq c1a 0 size 32 RENDER_FMT_BGRA8_UNORM)
-    check (prc1 = RENDER_OK && t.LiveResources = 4 && t.PendingDmaCount = 3) "both clients active"
+    check (prc1 = RENDER_OK && t.LiveResources = 4 && t.PendingOps = 3) "both clients active"
 
     let retiredRefs = ResizeArray<RenderReleaseInfo>()
     let count = renderRetireClient t 0 (fun info -> retiredRefs.Add(info))
@@ -252,7 +252,7 @@ do
     check (retiredRefs |> Seq.exists (fun r -> r.BackingRef = 100 && r.HadPendingDma && r.HadActiveFence)) "c0a reported active fence + pending DMA"
     check (retiredRefs |> Seq.exists (fun r -> r.BackingRef = 101 && r.HadPendingDma && not r.HadActiveFence)) "c0b reported pending DMA"
     check (not (retiredRefs |> Seq.exists (fun r -> r.BackingRef = 102))) "c0c not double-released"
-    check (t.LiveResources = 2 && t.PendingDmaCount = 1) "only client 1 resources remain live/pending"
+    check (t.LiveResources = 2 && t.PendingOps = 1) "only client 1 resources remain live/pending"
 
     // Second retire is an idempotent no-op.
     let again = renderRetireClient t 0 (fun info -> retiredRefs.Add(info))
@@ -275,7 +275,7 @@ do
     let c1Released = ResizeArray<int>()
     check (renderDestroy t 1 c1a (fun r -> c1Released.Add(r.BackingRef)) = RENDER_OK) "client 1 destroy c1a"
     check (renderDestroy t 1 c1b (fun r -> c1Released.Add(r.BackingRef)) = RENDER_OK) "client 1 destroy c1b"
-    check (c1Released.Count = 2 && t.PendingDmaCount = 0 && t.LiveResources = 1) "client 1 released cleanly"
+    check (c1Released.Count = 2 && t.PendingOps = 0 && t.LiveResources = 1) "client 1 released cleanly"
     printfn "PASS: 5. peer disconnect retires client 0 without affecting client 1"
 
 printfn "ALL GPU RENDER SEAM CHECKS PASS"

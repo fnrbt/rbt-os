@@ -137,7 +137,7 @@ type RenderTable = {
     mutable NextFence: int64
     mutable LiveResources: int
     mutable ReleasedCount: int
-    mutable PendingDmaCount: int
+    mutable PendingOps: int
 }
 
 let private renderEmptySlot () =
@@ -169,7 +169,7 @@ let renderTableCreate (clientCount: int) =
       NextFence = 0L
       LiveResources = 0
       ReleasedCount = 0
-      PendingDmaCount = 0 }
+      PendingOps = 0 }
 
 let renderFormatBpp (format: int) =
     if format = RENDER_FMT_BGRA8_UNORM || format = RENDER_FMT_RGBA8_UNORM then 4
@@ -326,7 +326,7 @@ let renderBeginUpload (table: RenderTable) (client: int) (req: RenderUploadReq) 
             if valid <> RENDER_OK then valid
             else
                 slot.PendingDma <- true
-                table.PendingDmaCount <- table.PendingDmaCount + 1
+                table.PendingOps <- table.PendingOps + 1
                 RENDER_OK
 
 let renderEndUpload (table: RenderTable) (client: int) (handle: int) =
@@ -337,7 +337,7 @@ let renderEndUpload (table: RenderTable) (client: int) (handle: int) =
         if not slot.PendingDma || slot.FenceState = RENDER_FENCE_ACQUIRE_ACTIVE then RENDER_ERR_BAD_FENCE
         else
             slot.PendingDma <- false
-            table.PendingDmaCount <- table.PendingDmaCount - 1
+            table.PendingOps <- table.PendingOps - 1
             RENDER_OK
 
 let renderBeginDraw (table: RenderTable) (client: int) (req: RenderDrawReq) =
@@ -365,7 +365,7 @@ let renderBeginDraw (table: RenderTable) (client: int) (req: RenderDrawReq) =
                 RENDER_ERR_BAD_BOUNDS
             else
                 target.PendingDma <- true
-                table.PendingDmaCount <- table.PendingDmaCount + 1
+                table.PendingOps <- table.PendingOps + 1
                 RENDER_OK
 
 let renderEndDraw (table: RenderTable) (client: int) (targetHandle: int) =
@@ -376,7 +376,7 @@ let renderEndDraw (table: RenderTable) (client: int) (targetHandle: int) =
         if not slot.PendingDma || slot.FenceState = RENDER_FENCE_ACQUIRE_ACTIVE then RENDER_ERR_BAD_FENCE
         else
             slot.PendingDma <- false
-            table.PendingDmaCount <- table.PendingDmaCount - 1
+            table.PendingOps <- table.PendingOps - 1
             RENDER_OK
 
 let renderAcquirePresent (table: RenderTable) (client: int) (req: RenderPresentReq) =
@@ -398,7 +398,7 @@ let renderAcquirePresent (table: RenderTable) (client: int) (req: RenderPresentR
             slot.FenceState <- RENDER_FENCE_ACQUIRE_ACTIVE
             slot.AcquireFence <- fence
             slot.PendingDma <- true
-            table.PendingDmaCount <- table.PendingDmaCount + 1
+            table.PendingOps <- table.PendingOps + 1
             struct (RENDER_OK, fence)
 
 let renderReleaseFence (table: RenderTable) (client: int) (handle: int) (fence: int64) =
@@ -413,7 +413,7 @@ let renderReleaseFence (table: RenderTable) (client: int) (handle: int) (fence: 
             slot.AcquireFence <- 0L
             if slot.PendingDma then
                 slot.PendingDma <- false
-                table.PendingDmaCount <- table.PendingDmaCount - 1
+                table.PendingOps <- table.PendingOps - 1
             RENDER_OK
 
 let private renderClearSlot (table: RenderTable) (slot: RenderResourceSlot) =
@@ -422,7 +422,7 @@ let private renderClearSlot (table: RenderTable) (slot: RenderResourceSlot) =
           BackingRef = slot.BackingRef
           HadPendingDma = slot.PendingDma
           HadActiveFence = slot.FenceState = RENDER_FENCE_ACQUIRE_ACTIVE }
-    if slot.PendingDma then table.PendingDmaCount <- table.PendingDmaCount - 1
+    if slot.PendingDma then table.PendingOps <- table.PendingOps - 1
     let nextGen = if slot.Generation < RENDER_MAX_GENERATION then slot.Generation + 1 else slot.Generation
     slot.Live <- false
     slot.Generation <- nextGen

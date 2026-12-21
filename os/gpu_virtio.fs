@@ -517,7 +517,7 @@ let vgpuCheckRenderSeam () =
         renderBeginUpload seam 0
             { Handle = h0b; Offset = 1000; Length = 64; SrcBytes = 64
               RowStride = 64; Width = 16; Height = 1 } = RENDER_ERR_BAD_BOUNDS &&
-        seam.PendingDmaCount = 0
+        seam.PendingOps = 0
     let presentReq =
         { Handle = h0b; Offset = 0; Length = 16 * 16 * 4; Stride = 16 * 4; Format = RENDER_FMT_BGRA8_UNORM }
     let struct (prc, fence) = renderAcquirePresent seam 0 presentReq
@@ -540,7 +540,7 @@ let vgpuCheckRenderSeam () =
         renderDestroy seam 1 h1 countRelease = RENDER_OK &&
         releases = 3 &&
         seam.LiveResources = 0 &&
-        seam.PendingDmaCount = 0
+        seam.PendingOps = 0
     crossDenied && staleDenied && badFormat && badDims && oobUpload && fenceOk && retiredOk
 
 // Compare the entire readback with the CPU pixel rules, including clipped
