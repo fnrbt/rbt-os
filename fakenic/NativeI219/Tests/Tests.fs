@@ -278,10 +278,141 @@ let resetUnblocksWaitingAndGio () =
     check "I219 reset clears waiting and calls RxReady" (t.Dev.CanReceive && t.Host.RxReadyCalls > ready1)
     check "I219 reset leaves ICR=0" (t.R32(0xC0) = 0u)
 
+let badChecksumAndBankSelection () =
+    let readDword (t: Dut) addr =
+        t.W32(0xE008, uint32 addr)
+        t.W32(0xE004, 0x03010007u)
+        t.R32(0xE004), t.R32(0xE010)
+    // Mirrors os/e1000.fs pchValidateBank + stationAddress logic
+    let validateBank (t: Dut) bankBase =
+        let stSig, sigD = readDword t (bankBase + 0x24)
+        if stSig &&& 3u <> 1u || ((sigD >>> 16) &&& 0xC000u) <> 0x8000u then None
+        else
+            let mutable ok = true
+            let mutable sum = 0
+            let mutable w0, w1, w2 = 0u, 0u, 0u
+            let mutable i = 0
+            while ok && i < 32 do
+                let st, d = readDword t (bankBase + i * 4)
+                if st &&& 3u <> 1u then ok <- false
+                else
+                    let lo = d &&& 0xFFFFu
+                    let hi = (d >>> 16) &&& 0xFFFFu
+                    if i = 0 then w0 <- lo; w1 <- hi
+                    elif i = 1 then w2 <- lo
+                    sum <- (sum + int lo + int hi) &&& 0xFFFF
+                    i <- i + 1
+            let lo = w0 ||| (w1 <<< 16)
+            if ok && sum = 0xBABA && (lo &&& 1u) = 0u && (lo ||| w2) <> 0u then Some (lo, w2)
+            else None
+    let selectStation (t: Dut) =
+        if t.R32(0xE004) &&& 0x4000u = 0u then None
+        else
+            match validateBank t 0 with
+            | Some m -> Some (0, m)
+            | None -> validateBank t 0x1000 |> Option.map (fun m -> 1, m)
+    // 1. --bad-nvm-checksum must fail validation on both banks
+    let tBad = Dut [| "--device-id"; "0x156f"; "--bad-nvm-checksum" |]
+    tBad.MeWake()
+    tBad.GlobalReset true
+    let st0, sig0 = readDword tBad 0x24
+    check "I219 --bad-nvm-checksum preserves word 0x13 sig 0x8000" (st0 &&& 3u = 1u && ((sig0 >>> 16) &&& 0xFFFFu) = 0x8000u)
+    check "I219 --bad-nvm-checksum rejected by bank validation" (selectStation tBad = None)
+    // 2. Bank 0 invalid signature (0xC000 in-progress), Bank 1 valid -> select Bank 1 + autoRead loads Bank 1
+    let mac1 = [| 0x52uy; 0x54uy; 0x00uy; 0x15uy; 0x6Fuy; 0x11uy |]
+    let tBank = Dut [| "--device-id"; "0x156f" |]
+    tBank.MeWake()
+    tBank.Dev.WriteFlashForTest(0, mac, 0xC000us, false)
+    tBank.Dev.WriteFlashForTest(1, mac1, 0x8000us, false)
+    tBank.GlobalReset true
+    check "I219 autoRead falls back to bank 1 when bank 0 sig invalid"
+        (tBank.R32(0x5400) = le32 mac1 0 && (tBank.R32(0x5404) &&& 0x8000FFFFu) = (0x80000000u ||| uint32 (le16 mac1 4)))
+    check "I219 bank selection picks bank 1 MAC when bank 0 sig invalid"
+        (selectStation tBank = Some (1, (le32 mac1 0, uint32 (le16 mac1 4))))
+    // 3. Bank 0 valid sig + bad checksum, Bank 1 valid -> fallback to Bank 1
+    tBank.Dev.WriteFlashForTest(0, mac, 0x8000us, true)
+    tBank.Dev.WriteFlashForTest(1, mac1, 0x8000us, false)
+    check "I219 bank selection falls back to bank 1 on bank 0 bad checksum"
+        (selectStation tBank = Some (1, (le32 mac1 0, uint32 (le16 mac1 4))))
+    // 4. Both banks invalid signature -> autoRead clears RAR0.AV and validation rejects
+    tBank.Dev.ClearFlashForTest 0
+    tBank.Dev.ClearFlashForTest 1
+    tBank.GlobalReset true
+    check "I219 autoRead clears RAR0.AV when neither bank has valid sig" (tBank.R32(0x5404) &&& 0x80000000u = 0u)
+    check "I219 corrupt flash in both banks rejected" (selectStation tBank = None)
+    // 5. Out-of-bounds flash read sets FCERR | FDONE
+    let stOob, _ = readDword tBank 0x2000
+    check "I219 flash rejects out-of-bounds address with FCERR" (stOob &&& 3u = 3u)
+    check "I219 flash bank tests no lint" (tBad.Lint.IsEmpty && tBank.Lint.IsEmpty)
+
+let swflagPhyPagesFlowAndDctl () =
+    let t = Dut [| "--device-id"; "0x1570" |]
+    t.GlobalReset true
+    // 1. SWFLAG contention: simulate ME holding SWFLAG (0x20) + another EXTCNF_CTRL bit (0x100)
+    t.W32(0xF00, 0x120u)
+    let tryAcquireContended (maxPolls: int) =
+        let mutable i = 0
+        let mutable acquired = false
+        while not acquired && i < maxPolls do
+            if t.R32(0xF00) &&& 0x20u = 0u then
+                t.W32(0xF00, t.R32(0xF00) ||| 0x20u)
+                acquired <- t.R32(0xF00) &&& 0x20u <> 0u
+            i <- i + 1
+        acquired
+    check "I219 SWFLAG contention times out without stealing flag"
+        (not (tryAcquireContended 5) && t.R32(0xF00) = 0x120u)
+    t.W32(0xF00, 0x100u)
+    check "I219 SWFLAG re-acquired cleanly after release preserves EXTCNF bits"
+        (tryAcquireContended 5 && t.R32(0xF00) = 0x120u)
+    // 2. PHY page select isolation across PCH port pages 0, 769, 770, 772, 779
+    t.PhyW(1, 31, (769 <<< 5) ||| 0x1F) // low 5 bits must be masked
+    check "I219 PHY page select masks low 5 bits" (t.PhyR(1, 31) = (769 <<< 5))
+    t.PhyW(1, 17, 0x1234)
+    t.PhyW(1, 31, 770 <<< 5)
+    t.PhyW(1, 17, 0x4000)
+    t.PhyW(1, 31, 772 <<< 5)
+    t.PhyW(1, 28, 250)
+    t.PhyW(1, 31, 779 <<< 5)
+    t.PhyW(1, 16, 0x0001)
+    t.PhyW(1, 31, 769 <<< 5)
+    let p769 = t.PhyR(1, 17)
+    t.PhyW(1, 31, 770 <<< 5)
+    let p770 = t.PhyR(1, 17)
+    t.PhyW(1, 31, 772 <<< 5)
+    let p772 = t.PhyR(1, 28)
+    t.PhyW(1, 31, 779 <<< 5)
+    let p779 = t.PhyR(1, 16)
+    check "I219 PHY port pages remain isolated" (p769 = 0x1234 && p770 = 0x4000 && p772 = 250 && p779 = 1)
+    t.PhyW(2, 0, 0x8000) // PHY reset clears page selector and port registers
+    check "I219 PHY soft reset resets page select to 0" (t.PhyR(1, 31) = 0 && t.PhyR(1, 17) = 0)
+    // 3. Flow-control registers (FCAL/FCAH/FCT/FCTTV/FCRTL/FCRTH) and CTRL.RFCE/TFCE
+    t.W32(0x0028, 0x00C28001u) // FCAL
+    t.W32(0x002C, 0x00000100u) // FCAH
+    t.W32(0x0030, 0x00008808u) // FCT
+    t.W32(0x0170, 0x0000FFFFu) // FCTTV
+    t.W32(0x2160, 0x80001000u) // FCRTL
+    t.W32(0x2168, 0x00002000u) // FCRTH
+    check "I219 flow-control registers read back cleanly"
+        (t.R32(0x0028) = 0x00C28001u && t.R32(0x002C) = 0x00000100u &&
+         t.R32(0x0030) = 0x00008808u && t.R32(0x0170) = 0x0000FFFFu &&
+         t.R32(0x2160) = 0x80001000u && t.R32(0x2168) = 0x00002000u)
+    t.W32(0x00, t.R32(0x00) &&& ~~~0x18000000u)
+    check "I219 CTRL.RFCE/TFCE clear cleanly" (t.R32(0x00) &&& 0x18000000u = 0u)
+    // 4. RXDCTL/TXDCTL descriptor-granularity bits (GRAN + COUNT_DESC + WTHRESH + PTHRESH)
+    t.W32(0x2828, 0x0100011Fu) // RXDCTL: GRAN | HTHRESH=1 | PTHRESH=31
+    t.W32(0x3828, 0x0141001Fu) // TXDCTL: GRAN | COUNT_DESC | WTHRESH=1 | PTHRESH=31
+    t.W32(0x3928, 0x0141001Fu) // TXDCTL(1)
+    check "I219 RXDCTL/TXDCTL descriptor granularity preserved"
+        (t.R32(0x2828) = 0x0100011Fu && t.R32(0x3828) = 0x0141001Fu && t.R32(0x3928) = 0x0141001Fu)
+    check "I219 SWFLAG/PHY/FC/DCTL no lint" t.Lint.IsEmpty
+    for l in t.Lint do Console.WriteLine("  " + l)
+
 [<EntryPoint>]
 let main _ =
     flashAndChecksum ()
+    badChecksumAndBankSelection ()
     mdioAndSwflag ()
+    swflagPhyPagesFlowAndDctl ()
     flapWrapFlushAndDmaError ()
     txDmaReadFailureNoStaleAdvance ()
     resetUnblocksWaitingAndGio ()

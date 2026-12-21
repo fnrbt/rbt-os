@@ -73,13 +73,15 @@ let private update regs off clear set =
 // On 82574 and PCH the firmware shares MDIO with the host. Request
 // ownership through EXTCNF_CTRL; never take an already held PCH SWFLAG.
 let private releaseMdio regs =
-    regWr32 regs 0xF00<regoff> (regRd32 regs 0xF00<regoff> &&& ~~~0x20)
+    let v = regRd32 regs 0xF00<regoff>
+    if v <> -1 then regWr32 regs 0xF00<regoff> (v &&& ~~~0x20)
 
 let private acquireMdio regs =
     let limit = deadlineInMs 20L<ms>
     let mutable owned = false
     while not owned && not (deadlinePassed limit) do
-        regWr32 regs 0xF00<regoff> (regRd32 regs 0xF00<regoff> ||| 0x20)
+        let cur = regRd32 regs 0xF00<regoff>
+        if cur <> -1 then regWr32 regs 0xF00<regoff> (cur ||| 0x20)
         let v = regRd32 regs 0xF00<regoff>
         owned <- v <> -1 && v &&& 0x20 <> 0
         if not owned then delayUs 2000
@@ -244,12 +246,72 @@ let private eepromWord regs adapter index =
         let v = waitReg regs 0x14<regoff> doneBit doneBit 5L<ms>
         if v = -1 then -1 else (v >>> 16) &&& 0xFFFF
 
+// SPT PCH flash registers (Linux e1000e/ich8lan.c):
+// HSFSTS_CTL (0xE004), FADDR (0xE008), FDATA0 (0xE010).
+// Two 4 KiB banks; word 0x13 bits 15:14 == 10b (0x8000) marks a valid bank,
+// and words 0..63 must sum modulo 2^16 to 0xBABA.
+let private pchFlashReadDword regs addr =
+    if waitReg regs 0xE004<regoff> 0x20 0 10L<ms> = -1 then struct (false, 0)
+    else
+        regWr32 regs 0xE008<regoff> (addr &&& 0xFFFFFF)
+        // FDBC=3 (4 bytes), FCYCLE=0 (read), FGO=1, W1C FDONE|FCERR|AEL
+        regWr32 regs 0xE004<regoff> 0x03010007
+        let st = waitReg regs 0xE004<regoff> 1 1 50L<ms>
+        if st = -1 || st &&& 2 <> 0 then struct (false, 0)
+        else struct (true, regRd32 regs 0xE010<regoff>)
+
+let private pchValidateBank regs bankBase =
+    let struct (sigOk, sigD) = pchFlashReadDword regs (bankBase + 0x24)
+    if not sigOk || (sigD >>> 16) &&& 0xC000 <> 0x8000 then struct (0, -1)
+    else
+        let mutable ok = true
+        let mutable sum = 0
+        let mutable w0 = 0
+        let mutable w1 = 0
+        let mutable w2 = 0
+        let mutable dIdx = 0
+        while ok && dIdx < 32 do
+            let struct (rdOk, d) = pchFlashReadDword regs (bankBase + dIdx * 4)
+            if not rdOk then ok <- false
+            else
+                let lo = d &&& 0xFFFF
+                let hi = (d >>> 16) &&& 0xFFFF
+                if dIdx = 0 then
+                    w0 <- lo
+                    w1 <- hi
+                elif dIdx = 1 then
+                    w2 <- lo
+                sum <- (sum + lo + hi) &&& 0xFFFF
+                dIdx <- dIdx + 1
+        let lo = w0 ||| (w1 <<< 16)
+        if ok && sum = 0xBABA && lo &&& 1 = 0 && (lo ||| w2) <> 0 then struct (lo, w2)
+        else struct (0, -1)
+
 let private stationAddress regs adapter =
     if isPch adapter then
-        // The PCH flash controller loads RAR0; the other RARs are ME-owned.
-        let lo = regRd32 regs 0x5400<regoff>
-        let hi = regRd32 regs 0x5404<regoff>
-        struct (lo, if hi &&& (1 <<< 31) <> 0 then hi &&& 0xFFFF else -1)
+        // Verify the active PCH flash bank signature and 64-word checksum
+        // before accepting its station address (never use a corrupt MAC).
+        let hsf = regRd32 regs 0xE004<regoff>
+        if hsf = -1 || hsf &&& 0x4000 = 0 then
+            putS "[E1000] ICH flash descriptor invalid\n"
+            struct (0, -1)
+        elif not (acquirePch regs) then
+            putS "[E1000] ICH flash SWFLAG timeout\n"
+            struct (0, -1)
+        else
+            let struct (lo0, hi0) = pchValidateBank regs 0
+            let addr =
+                if hi0 >= 0 then struct (lo0, hi0)
+                else
+                    let struct (lo1, hi1) = pchValidateBank regs 0x1000
+                    if hi1 >= 0 then
+                        putS "[E1000] ICH flash using bank 1\n"
+                        struct (lo1, hi1)
+                    else
+                        putS "[E1000] ICH flash signature or checksum invalid\n"
+                        struct (0, -1)
+            releaseMdio regs
+            addr
     else
         let w0 = eepromWord regs adapter 0
         let w1 = eepromWord regs adapter 1

@@ -539,84 +539,101 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
             match rxFilter frame with
             | None -> len
             | Some amBits ->
-                // the wire frame: padded to 60 bytes; VLAN tag stripped if enabled
+                // the wire frame: padded to 60 bytes; check RxMaxSize before delivery
                 let padded = max 60 len
-                let mutable f = Array.zeroCreate<byte> padded
-                Array.blit frame 0 f 0 len
-                let mutable n = padded
-                let mutable opts2 = 0u
+                let rawTotal = padded + 4
                 let rc = r32 rtlRxConfig
-                let strip =
-                    if opts.Is8168 then int (r16 rtlCPlusCmd) &&& cpRxVlan <> 0
-                    else rc &&& uint32 (rxVlanInner8125 ||| rxVlanOuter8125) <> 0u
-                if strip && be16 f 12 = 0x8100 && n >= 18 then
-                    let tci = be16 f 14
-                    let g = Array.zeroCreate<byte> (n - 4)
-                    Array.blit f 0 g 0 12
-                    Array.blit f 16 g 12 (n - 16)
-                    f <- g
-                    n <- n - 4
-                    opts2 <- uint32 rxVlanTagAvail ||| uint32 (((tci &&& 0xFF) <<< 8) ||| (tci >>> 8))
-                let p = parse f n
-                if p.L3 = L3.Ipv4 then opts2 <- opts2 ||| uint32 rxV4f
-                elif p.L3 = L3.Ipv6 then opts2 <- opts2 ||| bit rxV6fBit
-                let cs = rxChecksum f n
-                // append the FCS as received
-                let total = n + 4
-                let wire = Array.zeroCreate<byte> total
-                Array.blit f 0 wire 0 n
-                put32le wire n (crc32 f 0 n)
-                // fill descriptors
-                let mutable idx = rxIdx
-                let mutable off = 0
-                let mutable first = true
-                let mutable stalled = false
-                let mutable used = []
-                while off < total && not stalled do
-                    match readDesc rtlRxDescAddrLow idx with
-                    | Some(o1, _, a) when o1 &&& flag31 <> 0u ->
-                        let size = int (o1 &&& uint32 rxBufSizeMask)
-                        if size = 0 then
-                            lint "rx-bufsize" ($"""RX descriptor {idx} owned with buffer size 0""")
-                            stalled <- true
-                        else
-                            let chunk = min size (total - off)
-                            used <- used @ [ (idx, o1, a, off, chunk, first) ]
-                            off <- off + chunk
-                            first <- false
-                            idx <- if o1 &&& uint32 descEor <> 0u then 0 else idx + 1
-                    | _ -> stalled <- true
-                if stalled then
-                    // no free descriptor: the frame waits in the RX FIFO (RDU), polled again shortly
-                    if not rxWaiting then
-                        isr <- isr ||| uint32 intRxDescUnavail
-                        cRdu <- cRdu + 1u
-                        updateIrq ()
-                    rxWaiting <- true
-                    rxPollRef.ArmNoLaterThan(now () + 20_000L)
-                    0
-                else
-                    let mutable ok = true
-                    for (_, _, a, o, c, _) in used do
-                        if ok then ok <- dmaWrite a wire o c
-                    let lastI = List.length used - 1
-                    used |> List.iteri (fun i (di, o1, _, _, c, fs) ->
-                        let ls = i = lastI
-                        let mutable st = (o1 &&& uint32 descEor) ||| amBits
-                        if fs then st <- st ||| uint32 descFirstFrag
-                        if ls then st <- st ||| uint32 descLastFrag ||| cs ||| uint32 (total &&& rxLenMask)
-                        else st <- st ||| uint32 (c &&& rxLenMask)
-                        writeDescWords rtlRxDescAddrLow di st (Some(if ls then opts2 else 0u)))
-                    rxIdx <- idx
-                    rxWaiting <- false
-                    framesRecv <- framesRecv + 1L
-                    cRxPackets <- cRxPackets + 1UL
-                    cRxOctets <- cRxOctets + uint64 total
-                    if amBits = uint32 rxBar then cRxBroadcast <- cRxBroadcast + 1UL
-                    elif amBits = uint32 rxMar then cRxMulticast <- cRxMulticast + 1UL
-                    elif amBits = uint32 rxPam then cRxUnicast <- cRxUnicast + 1UL
-                    raise (uint32 intRxOk)
+                let maxSize = int (r16 rtlRxMaxSize)
+                let oversize = maxSize > 0 && rawTotal > maxSize
+                if oversize && rc &&& uint32 rxAcceptErr = 0u then
+                    cRxErrors <- cRxErrors + 1u
+                    framesDropped <- framesDropped + 1L
                     len
+                else
+                    let mutable f = Array.zeroCreate<byte> padded
+                    Array.blit frame 0 f 0 len
+                    let mutable n = padded
+                    let mutable opts2 = 0u
+                    let mutable errBits = if oversize then uint32 (rxRes ||| rxRwt) else 0u
+                    if oversize then cRxErrors <- cRxErrors + 1u
+                    let strip =
+                        if opts.Is8168 then int (r16 rtlCPlusCmd) &&& cpRxVlan <> 0
+                        else rc &&& uint32 (rxVlanInner8125 ||| rxVlanOuter8125) <> 0u
+                    if strip && be16 f 12 = 0x8100 && n >= 18 then
+                        let tci = be16 f 14
+                        let g = Array.zeroCreate<byte> (n - 4)
+                        Array.blit f 0 g 0 12
+                        Array.blit f 16 g 12 (n - 16)
+                        f <- g
+                        n <- n - 4
+                        opts2 <- uint32 rxVlanTagAvail ||| uint32 (((tci &&& 0xFF) <<< 8) ||| (tci >>> 8))
+                    let p = parse f n
+                    if p.L3 = L3.Ipv4 then opts2 <- opts2 ||| uint32 rxV4f
+                    elif p.L3 = L3.Ipv6 then opts2 <- opts2 ||| bit rxV6fBit
+                    let cs = rxChecksum f n
+                    // append the FCS as received (truncate to RxMaxSize on accepted oversize)
+                    let fullTotal = n + 4
+                    let wire = Array.zeroCreate<byte> fullTotal
+                    Array.blit f 0 wire 0 n
+                    put32le wire n (crc32 f 0 n)
+                    let total = if oversize then min fullTotal maxSize else fullTotal
+                    // fill descriptors
+                    let mutable idx = rxIdx
+                    let mutable off = 0
+                    let mutable first = true
+                    let mutable stalled = false
+                    let mutable used = []
+                    while off < total && not stalled do
+                        match readDesc rtlRxDescAddrLow idx with
+                        | Some(o1, _, a) when o1 &&& flag31 <> 0u ->
+                            let size = int (o1 &&& uint32 rxBufSizeMask)
+                            if size = 0 then
+                                lint "rx-bufsize" ($"""RX descriptor {idx} owned with buffer size 0""")
+                                stalled <- true
+                            else
+                                let chunk = min size (total - off)
+                                used <- used @ [ (idx, o1, a, off, chunk, first) ]
+                                off <- off + chunk
+                                first <- false
+                                idx <- if o1 &&& uint32 descEor <> 0u then 0 else idx + 1
+                        | _ -> stalled <- true
+                    if stalled then
+                        // no free descriptor: the frame waits in the RX FIFO (RDU), polled again shortly
+                        if not rxWaiting then
+                            isr <- isr ||| uint32 intRxDescUnavail
+                            cRdu <- cRdu + 1u
+                            updateIrq ()
+                        rxWaiting <- true
+                        rxPollRef.ArmNoLaterThan(now () + 20_000L)
+                        0
+                    else
+                        let mutable ok = true
+                        for (_, _, a, o, c, _) in used do
+                            if ok then ok <- dmaWrite a wire o c
+                        if not ok && errBits = 0u then
+                            errBits <- uint32 rxRes
+                            cRxErrors <- cRxErrors + 1u
+                        let lastI = List.length used - 1
+                        used |> List.iteri (fun i (di, o1, _, _, c, fs) ->
+                            let ls = i = lastI
+                            let mutable st = (o1 &&& uint32 descEor) ||| amBits
+                            if fs then st <- st ||| uint32 descFirstFrag
+                            if ls then st <- st ||| uint32 descLastFrag ||| errBits ||| cs ||| uint32 (total &&& rxLenMask)
+                            else st <- st ||| uint32 (c &&& rxLenMask)
+                            writeDescWords rtlRxDescAddrLow di st (Some(if ls then opts2 else 0u)))
+                        rxIdx <- idx
+                        rxWaiting <- false
+                        if errBits = 0u then
+                            framesRecv <- framesRecv + 1L
+                            cRxPackets <- cRxPackets + 1UL
+                            cRxOctets <- cRxOctets + uint64 total
+                            if amBits = uint32 rxBar then cRxBroadcast <- cRxBroadcast + 1UL
+                            elif amBits = uint32 rxMar then cRxMulticast <- cRxMulticast + 1UL
+                            elif amBits = uint32 rxPam then cRxUnicast <- cRxUnicast + 1UL
+                            raise (uint32 intRxOk)
+                        else
+                            raise (uint32 intRxErr)
+                        len
 
     do rxPollRef <- DeviceTimer(clock, fun () ->
         if rxWaiting then
@@ -643,6 +660,9 @@ type Rtl8125Device(opts: RtlOptions, host: INicHost, clock: IDeviceClock, qemuMa
     let macReset () =
         resets <- resets + 1
         stopEngines ()
+        counterTimer.Cancel()
+        counterDoneAt <- 0L
+        w32 rtlCounterAddrLow (r32 rtlCounterAddrLow &&& ~~~(uint32 (counterReset ||| counterDump)))
         txBusyUntil <- 0L
         isr <- 0u
         imr <- 0u
