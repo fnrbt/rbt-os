@@ -64,10 +64,12 @@ let private compile (output: string) id source args =
 // table and closure relocations. Give private code short, deterministic
 // names so the desktop package fits the 4 MiB JFS buffer class. Preserve
 // the entry, ABI tag, data and imports; all relocations remain symbolic.
-let private compactDesktop (m: AotModule) =
+let appPkgEntry = "__managed_v1_app_pkg_1"
+
+let private compactEntry entryName (m: AotModule) =
     let names = System.Collections.Generic.Dictionary<string, string>()
     let symbols = m.Symbols |> Array.mapi (fun i s ->
-        if s.Section <> ".text" || s.Name = EntrySymbol || s.Name = CompositImage.entryName then s
+        if s.Section <> ".text" || s.Name = EntrySymbol || s.Name = entryName then s
         else
             let key = "$" + i.ToString("x")
             names.Add(s.Name, key)
@@ -82,10 +84,17 @@ let private compactDesktop (m: AotModule) =
         DataRelocations = m.DataRelocations |> Array.map (fun r -> { r with Symbol = rename r.Symbol })
         GcTable = m.GcTable |> Array.map (fun g -> { g with Name = rename g.Name }) }
 
+let private compactDesktop m = compactEntry CompositImage.entryName m
+
 let compositor sources =
     Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- [ CompilerDefine; "ADDR64" ]
     buildGuest "Composit.rbo" 0 CompositImage.entryName singleFunctions singleBytes sources [ 0L ]
     |> compactDesktop
+
+let appPkg sources =
+    Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- [ CompilerDefine; "ADDR64" ]
+    buildGuest "AppPkg.rbo" 0 appPkgEntry singleFunctions singleBytes sources [ 0L ]
+    |> compactEntry appPkgEntry
 
 let emit folder stdlib id =
     let build = compile (artifact folder id) id

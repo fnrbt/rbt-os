@@ -18,7 +18,7 @@ A Home app is simply a launcher/compositor granted an `AppManager/1` capability:
 - **Recursive Home (`MobileHome`)** is an ordinary app that receives a **pass-through `AppManager/1` capability** by default (no direct access to `WebFactory`, `Ring3Gate`, `BrowserCa`, or any parent `LaunchRing`). It mints its own child `GpuPort`s dynamically and passes them to `AppManager.launch`.
 - **Custom & private app trees:** Because `AppManager/1` is just an ordinary capability interface, any Home or normal app is free to **implement or wrap `AppManager/1` itself** — hiding upstream apps, exposing private apps from its own `Packages/1` + caps (invisible to the parent), or running sub-apps under itself without receiving an upstream `AppManager/1` at all.
 
-### Virtualized OS Services by Convention
+### Virtualized OS Services by Convention (`ProfileStore/1`, `os/profile_services.fs`)
 
 By convention, an app profile receives a thin bundle of virtualized OS service capabilities — never ambient host resources:
 
@@ -52,6 +52,8 @@ Home apps list available apps without forcing upfront setup. On the first **`lau
 - **`DesktopHome`** (`os/desktop_home.fs`) runs `gpuHostedDesktop` on the single undecorated full-screen `GpuPort` handed to it by the kernel, owns the dynamic `OsPanel` populated strictly from `AppManager.list`, and dynamically attaches each launched app's `GpuServerPort` into the first free compositor slot on demand.
 - **`os/kernel.fs`** is locked down by `scripts/test_architecture.py` so it cannot reference demo/launcher modules (`DinahWispApp`, `DinahReplApp`, `MobileHome`, `ContainersSvc`, `AppCatalog`, `OsPanel`, `home-launcher`, `mBrowserLane`).
 
-## 5. Next Step (Dynamic `.rbo` Loading)
+## 5. Dynamic `.rbo` `Package` Loading (`Packages/1` + `PkgAppHost`)
 
-Currently `DesktopHome`, `MobileHome`, and the showcase apps are linked into the boot image while the `AppManager/1` boundary is exercised across real processes. The follow-up step moves them out of `os/files.txt` into `.rbo` packages resolved through `Packages/1` + `ManagedLink`.
+- **`os/pkg_app_host.fs`** is a generic `RBP1` `.rbo` graphical app host (`magic = 0x31504252`, `entry = __managed_v1_app_pkg_1`) that loads any `TrustedManagedRbo` bundle resolved from `Packages/1` via `ManagedLink.prepareSingle` + `rtManagedOpenSized` and drives its `Init` / `Paint` / `Click` control-page ABI over a handed-in `GpuPort` and `ProfileStore/1` capability.
+- **`user/apps/pkg_notes/App.fs`** (*Notes (.rbo)*) is the first standalone graphical app compiled completely outside `os/files.txt` (`user/apps/pkg_notes/build.sh` -> `pkg_notes.rbo`). At boot, `DesktopHome`'s provider commits it into `Packages/1` with `TrustedManagedRbo` provenance and resolves it dynamically on launch. It persists its counter to the profile's `BlockLease` block 0 and `VfsScope` `config.kv` via `ProfileStore/1` (using `VfsScope.memStore` when no JFS disk is attached).
+- The follow-up step peels the remaining built-in apps (`Containers`, `Dinah REPL`, `SSH Terminal`, `MobileHome`, `Browser` host, and `DesktopHome` itself) and shared libraries out of `os/files.txt` into `.rbo` packages resolved through `Packages/1`.

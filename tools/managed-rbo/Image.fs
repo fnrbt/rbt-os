@@ -39,6 +39,20 @@ let emitRuntime folder =
     let guests = Array.init guestCount (fun i -> readModule (File.ReadAllBytes(artifact folder i)))
     support guests |> Array.iteri (fun i bytes -> File.WriteAllBytes(artifact folder (guestCount + i), bytes))
 
+let appPkgMagic = 0x31504252 // "RBP1"
+
+let emitApp output sources =
+    let guest = appPkg sources
+    let objects = Array.append [| writeModule guest |] (support [| guest |])
+    let size = 16 + Array.sumBy Array.length objects
+    if size > singleBytes then failwithf "App package bundle (%d bytes) exceeds %d bytes" size singleBytes
+    use file = File.Open(output, FileMode.Create)
+    use writer = new BinaryWriter(file)
+    writer.Write appPkgMagic
+    for bytes in objects do writer.Write bytes.Length
+    for bytes in objects do writer.Write bytes
+    printfn "AppPkg.rbo: %d bytes" size
+
 let emitCompositor output sources =
     let guest = compositor sources
     let objects = Array.append [| writeModule guest |] (support [| guest |])

@@ -27,6 +27,7 @@ type BootEnv =
       BrowserCa: FrozenBuf
       FontPack: FrozenBuf
       VmImage: FrozenBuf
+      SeedPackage: FrozenBuf
       RecTrigger: int
       InitialUrl: string
       SshCfg: SshTerm.Config.SshTargetConfig }
@@ -38,6 +39,7 @@ type private ProviderState =
       BrowserCa: FrozenBuf
       FontPack: FrozenBuf
       VmImage: FrozenBuf
+      SeedPackage: FrozenBuf
       ContainersCfg: ContainersSvc.Config
       SshCfg: SshTerm.Config.SshTargetConfig
       BrowserNavRing: int
@@ -49,7 +51,8 @@ let private allProfiles : AppManager.ProfileInfo[] =
        { Id = "containers"; Label = "Containers"; Badge = "Containers/1"; DefaultW = 740; DefaultH = 480 }
        { Id = "dinah-repl"; Label = "Dinah REPL"; Badge = "CapRpc"; DefaultW = 760; DefaultH = 480 }
        { Id = "ssh-term"; Label = "SSH Terminal"; Badge = "SSH · PTY"; DefaultW = 760; DefaultH = 490 }
-       { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH } |]
+       { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH }
+       { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380 } |]
 
 // Explicit least-privilege attenuation for Containers (only needs to activate Browser).
 // Apps requesting AppManager/1 (such as MobileHome and Dinah REPL) get pass-through
@@ -63,6 +66,7 @@ let private panelBadge (id: string) : string =
     | "dinah-repl" -> "CapRpc"
     | "ssh-term" -> "Linux"
     | "mobile-home" -> "Nested"
+    | "pkg-notes" -> "RBO"
     | _ -> ""
 
 let private windowOrigin (id: string) : struct (int * int) =
@@ -71,6 +75,7 @@ let private windowOrigin (id: string) : struct (int * int) =
     | "dinah-repl" -> struct (240, 180)
     | "ssh-term" -> struct (420, 40)
     | "mobile-home" -> struct (860, 32)
+    | "pkg-notes" -> struct (120, 90)
     | _ -> struct (0, 0)
 
 let private loadUiFonts (fontPack: FrozenBuf) : (Text.FontData * Text.FontData) option =
@@ -113,7 +118,8 @@ type private ProfileSlot =
       mutable Provisioned: bool
       mutable Generation: int
       mutable ExtraCount: int
-      mutable VolumeName: string }
+      mutable VolumeName: string
+      mutable DirGrant: VfsScope.Grant option }
 
 let private findSlot (slots: ProfileSlot[]) (profileId: string) : ProfileSlot option =
     let mutable found = None
@@ -130,8 +136,12 @@ let private providerRun (st: ProviderState) =
     if st.BrowserCa <> noFrozenBuf then bufFrozenTake st.BrowserCa |> ignore
     if st.FontPack <> noFrozenBuf then bufFrozenTake st.FontPack |> ignore
     if st.VmImage <> noFrozenBuf then bufFrozenTake st.VmImage |> ignore
+    if st.SeedPackage <> noFrozenBuf then bufFrozenTake st.SeedPackage |> ignore
 
-    let srv = AppManager.createServer (currentProcIdentity ()) allProfiles st.InitialLanes
+    let me = currentProcIdentity ()
+    let srv = AppManager.createServer me allProfiles st.InitialLanes
+    let profileSvc = ProfileServices.createServer me
+    let svcScratch = pageAllocK ()
 
     let blockPoolOpt =
         match BlockPool.formatAndOpen (BlockLease.createRamBackend 256) 32 with
@@ -142,13 +152,54 @@ let private providerRun (st: ProviderState) =
             putS "[APP-MGR] WARN BlockPool init failed\n"
             None
 
+    let vfsProvider = VfsScope.createProvider (VfsScope.memStore ())
+    let vfsRootOpt =
+        match VfsScope.issueRootGrant vfsProvider 1L "" VfsScope.ReadWrite (1024L * 1024L) 256 with
+        | VfsScope.Ok g ->
+            VfsScope.mkdir g "profiles" |> ignore
+            Some g
+        | VfsScope.Err _ -> None
+
+    // Root Packages/1 store backing dynamic .rbo apps (trusted provenance gate).
+    let pkgStoreOpt =
+        match Packages.createStore (BlockLease.createRamBackend 1280) 16 with
+        | Packages.Ok store ->
+            if st.SeedPackage <> noFrozenBuf then
+                let pkgLen = bufFrozenLength st.SeedPackage
+                match bufFrozenBytes st.SeedPackage pkgLen with
+                | Some rboBytes ->
+                    match Packages.beginStage store "pkg-notes" "1.0.0" Packages.TrustedManagedRbo [||] [| "app.rbo" |] with
+                    | Packages.Ok stage ->
+                        match Packages.addAsset stage "app.rbo" rboBytes with
+                        | Packages.Ok () ->
+                            match Packages.commitStage stage with
+                            | Packages.Ok pkgRef ->
+                                match Packages.bindProfile store "pkg-notes" [| pkgRef |] with
+                                | Packages.Ok _ ->
+                                    let prefix =
+                                        if pkgRef.DigestHex.Length > 12 then pkgRef.DigestHex.Substring(0, 12)
+                                        else pkgRef.DigestHex
+                                    putS "[PACKAGES] committed pkg-notes@1.0.0 sha256="
+                                    putS prefix
+                                    putS " (TrustedManagedRbo)\n"
+                                | Packages.Err _ -> putS "[PACKAGES] WARN bindProfile failed\n"
+                            | Packages.Err _ -> putS "[PACKAGES] WARN commitStage failed\n"
+                        | Packages.Err _ -> putS "[PACKAGES] WARN addAsset failed\n"
+                    | Packages.Err _ -> putS "[PACKAGES] WARN beginStage failed\n"
+                | None -> ()
+            Some store
+        | Packages.Err _ ->
+            putS "[PACKAGES] WARN Packages/1 init failed\n"
+            None
+
     let profileSlots =
         Array.init allProfiles.Length (fun i ->
             { Id = allProfiles.[i].Id
               Provisioned = false
               Generation = 0
               ExtraCount = 0
-              VolumeName = "" })
+              VolumeName = ""
+              DirGrant = None })
 
     let mutable browserLaunched = false
 
@@ -164,6 +215,18 @@ let private providerRun (st: ProviderState) =
                     match BlockPool.provisionVolume cat volName 4 16 with
                     | BlockPool.Ok _ -> slot.VolumeName <- volName
                     | BlockPool.Err _ -> ()
+                | None -> ()
+                match vfsRootOpt with
+                | Some root ->
+                    let appDir = "profiles/" + profileId
+                    let genDir = appDir + "/gen" + string slot.Generation
+                    VfsScope.mkdir root appDir |> ignore
+                    VfsScope.mkdir root genDir |> ignore
+                    match VfsScope.narrow root (int64 slot.Generation + 10L) genDir VfsScope.ReadWrite (64L * 1024L) 32 with
+                    | VfsScope.Ok g ->
+                        ProfileServices.writeConfigKv g profileId slot.Generation 0 |> ignore
+                        slot.DirGrant <- Some g
+                    | VfsScope.Err _ -> ()
                 | None -> ()
                 putS "[APP-MGR] provisioned default profile "
                 putS profileId
@@ -226,6 +289,59 @@ let private providerRun (st: ProviderState) =
                   FontPack = st.FontPack
                   AppMgr = pClient }
             MobileHome.start handedPort mEnv
+        | "pkg-notes" ->
+            ensureDefaultProvisioned profileId
+            match pkgStoreOpt with
+            | None ->
+                putS "[PKG-APP] FAIL no Packages/1 store\n"
+                gpuClosePort handedPort
+                0L<procidentity>
+            | Some store ->
+                match Packages.delegateClosure store "pkg-notes" with
+                | Packages.Err _ ->
+                    putS "[PKG-APP] FAIL no pkg-notes package committed\n"
+                    gpuClosePort handedPort
+                    0L<procidentity>
+                | Packages.Ok closure ->
+                    match Packages.resolve closure "pkg-notes" with
+                    | Packages.Err _ ->
+                        putS "[PKG-APP] FAIL resolve pkg-notes\n"
+                        gpuClosePort handedPort
+                        0L<procidentity>
+                    | Packages.Ok view ->
+                        match Packages.requireTrustedRbo view "app.rbo" with
+                        | Packages.Err _ ->
+                            putS "[PKG-APP] FAIL untrusted or missing app.rbo\n"
+                            gpuClosePort handedPort
+                            0L<procidentity>
+                        | Packages.Ok rboBytes ->
+                            match PkgAppHost.loadBytes rboBytes with
+                            | None ->
+                                putS "[PKG-APP] FAIL RBP1 link rejected\n"
+                                gpuClosePort handedPort
+                                0L<procidentity>
+                            | Some img ->
+                                let slotOpt = findSlot profileSlots profileId
+                                let gen = match slotOpt with Some s -> s.Generation | None -> 1
+                                let dirOpt = match slotOpt with Some s -> s.DirGrant | None -> None
+                                let blkOpt =
+                                    match slotOpt, blockPoolOpt with
+                                    | Some s, Some cat when s.VolumeName.Length > 0 ->
+                                        match BlockPool.openOwner cat s.VolumeName with
+                                        | BlockPool.Ok owner ->
+                                            match BlockLease.delegateSession owner true with
+                                            | BlockLease.Ok sess -> Some sess
+                                            | BlockLease.Err _ -> None
+                                        | BlockPool.Err _ -> None
+                                    | _ -> None
+                                let digestPrefix =
+                                    match Packages.manifest view with
+                                    | Packages.Ok m ->
+                                        let d = m.Ref.DigestHex
+                                        if d.Length > 12 then d.Substring(0, 12) else d
+                                    | Packages.Err _ -> "unknown"
+                                let storeClient = ProfileServices.mintClient profileSvc profileId gen blkOpt dirOpt
+                                PkgAppHost.start handedPort w h img digestPrefix storeClient
         | _ ->
             gpuClosePort handedPort
             0L<procidentity>
@@ -238,6 +354,11 @@ let private providerRun (st: ProviderState) =
     let resetProfile (profileId: string) : bool =
         match findSlot profileSlots profileId with
         | Some slot ->
+            ProfileServices.revokeForProfile profileSvc profileId
+            match slot.DirGrant with
+            | Some g -> VfsScope.revoke g
+            | None -> ()
+            slot.DirGrant <- None
             if slot.VolumeName.Length > 0 then
                 match blockPoolOpt with
                 | Some cat -> BlockPool.uninstallVolume cat slot.VolumeName |> ignore
@@ -275,14 +396,20 @@ let private providerRun (st: ProviderState) =
         { OnLaunch = launchProfile
           OnActivate = activateProfile
           OnReset = resetProfile
-          OnCreate = createProfile }
+          OnCreate = createProfile
+          OnPoll = fun () ->
+              if kIsNull svcScratch then false
+              else ProfileServices.pollOnce profileSvc svcScratch }
 
     putS "[APP-MGR] provider ready (AppManager/1)\n"
     AppManager.serveLoop srv handlers
 
+    ProfileServices.closeAll profileSvc
+    if not (kIsNull svcScratch) then pageFreeK svcScratch
     if st.BrowserCa <> noFrozenBuf then bufFrozenRelease st.BrowserCa
     if st.FontPack <> noFrozenBuf then bufFrozenRelease st.FontPack
     if st.VmImage <> noFrozenBuf then bufFrozenRelease st.VmImage
+    if st.SeedPackage <> noFrozenBuf then bufFrozenRelease st.SeedPackage
 
 type private HomeArgs =
     { Display: GpuPort
@@ -340,15 +467,17 @@ let start (env: BootEnv) : ProcIdentity =
         if env.BrowserCa <> noFrozenBuf then bufFrozenReclaim env.BrowserCa child
         if env.FontPack <> noFrozenBuf then bufFrozenReclaim env.FontPack child
         if env.VmImage <> noFrozenBuf then bufFrozenReclaim env.VmImage child
+        if env.SeedPackage <> noFrozenBuf then bufFrozenReclaim env.SeedPackage child
 
     let providerId =
-        spawnWithWiring "profiles-provider" 0 (heapSize 16777216L<bytes>) 262144L<bytes>
+        spawnWithWiring "profiles-provider" 0 (heapSize 33554432L<bytes>) 524288L<bytes>
             (fun child ->
                 let movedDeskL = AppManager.moveLane deskL child
                 let sharesOk =
                     (env.BrowserCa = noFrozenBuf || bufFrozenShare env.BrowserCa child) &&
                     (env.FontPack = noFrozenBuf || bufFrozenShare env.FontPack child) &&
-                    (env.VmImage = noFrozenBuf || bufFrozenShare env.VmImage child)
+                    (env.VmImage = noFrozenBuf || bufFrozenShare env.VmImage child) &&
+                    (env.SeedPackage = noFrozenBuf || bufFrozenShare env.SeedPackage child)
                 let movedWeb = netMoveWebFactory env.NetFactory child false
                 if not (AppManager.laneValid movedDeskL && sharesOk && netWebFactoryValid movedWeb) then None
                 else
@@ -358,6 +487,7 @@ let start (env: BootEnv) : ProcIdentity =
                            BrowserCa = env.BrowserCa
                            FontPack = env.FontPack
                            VmImage = env.VmImage
+                           SeedPackage = env.SeedPackage
                            ContainersCfg = ContainersSvc.defaultConfig
                            SshCfg = env.SshCfg
                            BrowserNavRing = browserNavRing

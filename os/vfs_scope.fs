@@ -446,6 +446,156 @@ let mkdir (grant: Grant) (path: string) : ScopeResult<unit> =
                 | Ok () -> store.Mkdir target
             | Err e -> Err e
 
+/// Pure in-memory BackingStore matching transactional JFS semantics (zero
+/// ambient filesystem; safe in both host FSI and rbtc kernel builds).
+let memStore () : BackingStore =
+    let dirs = ResizeArray<string>()
+    let filePaths = ResizeArray<string>()
+    let fileData = ResizeArray<byte[]>()
+    dirs.Add ""
+
+    let joinPath (segs: string[]) : string =
+        let mutable s = ""
+        for i = 0 to segs.Length - 1 do
+            if i > 0 then s <- s + "/"
+            s <- s + segs.[i]
+        s
+
+    let parentKey (segs: string[]) : string =
+        if segs.Length <= 1 then ""
+        else
+            let mutable s = ""
+            for i = 0 to segs.Length - 2 do
+                if i > 0 then s <- s + "/"
+                s <- s + segs.[i]
+            s
+
+    let findDir (key: string) : int =
+        let mutable found = -1
+        let mutable i = 0
+        while found < 0 && i < dirs.Count do
+            if dirs.[i] = key then found <- i
+            i <- i + 1
+        found
+
+    let findFile (key: string) : int =
+        let mutable found = -1
+        let mutable i = 0
+        while found < 0 && i < filePaths.Count do
+            if filePaths.[i] = key then found <- i
+            i <- i + 1
+        found
+
+    let cloneBytes (src: byte[]) : byte[] =
+        let out = Array.zeroCreate<byte> src.Length
+        for i = 0 to src.Length - 1 do
+            out.[i] <- src.[i]
+        out
+
+    let isDirectChild (dirKey: string) (candidate: string) : string option =
+        if candidate.Length = 0 then None
+        elif dirKey.Length = 0 then
+            let mutable hasSlash = false
+            for i = 0 to candidate.Length - 1 do
+                if candidate.[i] = '/' then hasSlash <- true
+            if hasSlash then None else Some candidate
+        else
+            let prefix = dirKey + "/"
+            if candidate.Length > prefix.Length && candidate.StartsWith prefix then
+                let rest = candidate.Substring prefix.Length
+                let mutable hasSlash = false
+                for i = 0 to rest.Length - 1 do
+                    if rest.[i] = '/' then hasSlash <- true
+                if hasSlash then None else Some rest
+            else None
+
+    let statPath (segs: string[]) : ScopeResult<Stat> =
+        let key = joinPath segs
+        if findDir key >= 0 then Ok { Kind = Dir; Size = 0L }
+        else
+            let fi = findFile key
+            if fi >= 0 then Ok { Kind = File; Size = int64 fileData.[fi].Length }
+            else Err NotFound
+
+    let listPath (segs: string[]) : ScopeResult<DirEntry[]> =
+        let key = joinPath segs
+        if findDir key < 0 then
+            if findFile key >= 0 then Err NotDirectory else Err NotFound
+        else
+            let items = ResizeArray<DirEntry>()
+            for i = 0 to dirs.Count - 1 do
+                match isDirectChild key dirs.[i] with
+                | Some name -> items.Add { Name = name; Kind = Dir; Size = 0L }
+                | None -> ()
+            for i = 0 to filePaths.Count - 1 do
+                match isDirectChild key filePaths.[i] with
+                | Some name -> items.Add { Name = name; Kind = File; Size = int64 fileData.[i].Length }
+                | None -> ()
+            Ok (items.ToArray())
+
+    let readPath (segs: string[]) : ScopeResult<byte[]> =
+        let key = joinPath segs
+        if findDir key >= 0 then Err IsDirectory
+        else
+            let fi = findFile key
+            if fi >= 0 then Ok (cloneBytes fileData.[fi])
+            else Err NotFound
+
+    let writePath (segs: string[]) (data: byte[]) : ScopeResult<unit> =
+        if segs.Length = 0 then Err IsDirectory
+        else
+            let key = joinPath segs
+            if findDir key >= 0 then Err IsDirectory
+            elif findDir (parentKey segs) < 0 then Err NotFound
+            else
+                let fi = findFile key
+                if fi >= 0 then
+                    fileData.[fi] <- cloneBytes data
+                else
+                    filePaths.Add key
+                    fileData.Add (cloneBytes data)
+                Ok ()
+
+    let deletePath (segs: string[]) : ScopeResult<unit> =
+        if segs.Length = 0 then Err InvalidPath
+        else
+            let key = joinPath segs
+            let fi = findFile key
+            if fi >= 0 then
+                filePaths.RemoveAt fi
+                fileData.RemoveAt fi
+                Ok ()
+            else
+                let di = findDir key
+                if di < 0 then Err NotFound
+                else
+                    let mutable nonEmpty = false
+                    for i = 0 to dirs.Count - 1 do
+                        if (isDirectChild key dirs.[i]).IsSome then nonEmpty <- true
+                    for i = 0 to filePaths.Count - 1 do
+                        if (isDirectChild key filePaths.[i]).IsSome then nonEmpty <- true
+                    if nonEmpty then Err NotEmpty
+                    else
+                        dirs.RemoveAt di
+                        Ok ()
+
+    let mkdirPath (segs: string[]) : ScopeResult<unit> =
+        if segs.Length = 0 then Err AlreadyExists
+        else
+            let key = joinPath segs
+            if findDir key >= 0 || findFile key >= 0 then Err AlreadyExists
+            elif findDir (parentKey segs) < 0 then Err NotFound
+            else
+                dirs.Add key
+                Ok ()
+
+    { Stat = statPath
+      List = listPath
+      ReadFile = readPath
+      WriteFile = writePath
+      Delete = deletePath
+      Mkdir = mkdirPath }
+
 #if !VFS_SCOPE_HOST
 // ============================================================================
 // Transactional JFS BackingStore adapter (kernel IPC protocol).

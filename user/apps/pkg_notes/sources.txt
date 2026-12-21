@@ -1,0 +1,30 @@
+# Standalone Notes (.rbo) package app sources, in compile order relative to repo root.
+# Intentionally NOT listed in os/files.txt — loaded dynamically from Packages/1 via ManagedLink.
+os/rbt_prelude.fs
+os/rc_attrs.fs
+os/units.fs
+os/raw.fs
+os/addr.fs
+os/rt_str.fs
+../rbt-renderer/PixelRaster.fs
+os/composit_wire.fs
+os/shell_wire.fs
+../rbt-compiler/stdlib/Collections.fs
+../rbt-compiler/stdlib/Trig.fs
+../rbt-compiler/stdlib/Text.fs
+../rbt-compiler/stdlib/Calendar.fs
+../rbt-renderer/Types.fs
+../rbt-image/src/Types.fs
+../rbt-image/src/Codecs/Core.fs
+../rbt-image/src/Codecs/Resample.fs
+../rbt-renderer/ImageReduction.fs
+../rbt-renderer/Pcf.fs
+../rbt-renderer/Text.fs
+../rbt-renderer/NotoSans.fs
+../rbt-renderer/GlslCompiler.fs
+../rbt-renderer/Cmd.fs
+../rbt-renderer/ComponentCompositor.fs
+../rbt-renderer/Backend.fs
+../rbt-renderer/Raster.fs
+../rbt-renderer/Context.fs
+user/apps/pkg_notes/App.fs

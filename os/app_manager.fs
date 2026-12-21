@@ -185,7 +185,8 @@ type ServeHandlers =
     { OnLaunch: string -> GpuPort -> int -> int -> ProcIdentity
       OnActivate: string -> int -> bool
       OnReset: string -> bool
-      OnCreate: string -> int }
+      OnCreate: string -> int
+      OnPoll: unit -> bool }
 
 let private sendSmallOp (c: Client) (op: int) (profileId: string) (argCode: int) (timeoutMs: int64<ms>) : int =
     if not (clientAvailable c) then 0
@@ -328,6 +329,8 @@ let serveLoop (srv: Server) (handlers: ServeHandlers) =
                         serveLane srv.Lanes.[i] scratch ev handlers
                         if srv.Lanes.[i].Closed then
                             srv.Dirty <- true
+            if handlers.OnPoll () then
+                hit <- true
             if srv.Dirty then
                 rebuild ()
             if not hit && activeCount > 0 then

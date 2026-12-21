@@ -1193,6 +1193,7 @@ if panelEnabled then
                 Auth = SshTerm.Config.PasswordAuth "rbtos" }
     let initialUrl = if vmLiveUrl then BrowserApp.readVmUrl () else "http://10.0.100.20:8080/"
     let recTrigger = match recPlan with Some p -> p.Trigger | None -> 0
+    let seedPkg = fwBootObject "opt/fsc/pkg-notes" 8388608
     let bootEnv: DesktopHome.BootEnv =
         { Display = displayClient
           Width = 1280
@@ -1204,6 +1205,7 @@ if panelEnabled then
           BrowserCa = browserCa
           FontPack = fontPack
           VmImage = vmLiveImage
+          SeedPackage = seedPkg
           RecTrigger = recTrigger
           InitialUrl = initialUrl
           SshCfg = defaultSshCfg }

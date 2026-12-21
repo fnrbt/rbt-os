@@ -831,6 +831,7 @@ let private launchCodeOf (name: string) : (string * string) option =
     | "dinah" | "dinah-repl" | "repl" -> Some ("dinah-repl", "dinah-repl")
     | "ssh" | "term" | "terminal" -> Some ("ssh-term", "ssh")
     | "mobile" | "home" | "mobile-home" -> Some ("mobile-home", "mobile-home")
+    | "notes" | "pkg-notes" -> Some ("pkg-notes", "Notes (.rbo)")
     | _ -> None
 
 let private setVar (vars: ResizeArray<string * string>) (name: string) (value: string) =

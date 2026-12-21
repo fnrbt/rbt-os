@@ -262,6 +262,59 @@ let runCompositor file =
     printfn "Composit.rbo: linked=%d max sampled live=%d semispace=%d" valid.Layout.Size largestLive CompositImage.semispace
     printfn "PASS managed compositor: shared code, independent moving heaps, Wisp panel, launcher, workspace and focus transitions"
 
+let runApp file =
+    let bytes = System.IO.File.ReadAllBytes file
+    let magic = Rbo.wordAt bytes 0
+    if bytes.Length < 16 || magic <> appPkgMagic then failwith "Bad RBP1 magic"
+    let lengths = Array.init 3 (fun i -> Rbo.wordAt bytes (4 + i * 4))
+    let valid =
+        match prepareSingle appPkgEntry bytes 16 lengths with
+        | Some plan -> plan
+        | None -> failwith "Rejected AppPkg.rbo"
+    let image = Image(valid)
+    let semispace = 8 * 1024 * 1024
+    try
+        use heap = new NativeHeap(semispace, permBytes = valid.Layout.LiteralSize)
+        image.Initialize heap
+        if heap.Root 0 = 0L then failwith "Missing app package entry"
+        let call word =
+            let result = image.Run(heap, word)
+            expect "app exception" 0L (heap.Read NativeHost.EntryThrew)
+            result
+        let ctrl = Marshal.AllocHGlobal 4096
+        let w, h = 540, 380
+        let fb = Marshal.AllocHGlobal (w * h * 4)
+        try
+            let digest = System.Text.Encoding.ASCII.GetBytes "deadbeef1234"
+            Marshal.WriteInt32(ctrl, 0, w)
+            Marshal.WriteInt32(ctrl, 4, h)
+            Marshal.WriteInt32(ctrl, 8, 1)
+            Marshal.WriteInt32(ctrl, 12, 4)
+            Marshal.WriteInt32(ctrl, 16, 0)
+            Marshal.WriteInt32(ctrl, 20, digest.Length)
+            Marshal.Copy(digest, 0, ctrl + 24n, digest.Length)
+            expect "app init" 1L (call (ShellWire.pack 1 (int64 ctrl)))
+            Marshal.WriteInt64(ctrl, 0, int64 fb)
+            Marshal.WriteInt32(ctrl, 8, w * 4)
+            Marshal.WriteInt32(ctrl, 12, w)
+            Marshal.WriteInt32(ctrl, 16, h)
+            expect "app paint" 1L (call (ShellWire.pack 2 (int64 ctrl)))
+            let mutable nonZero = 0
+            for i = 0 to (w * h) - 1 do
+                if Marshal.ReadInt32(fb, i * 4) <> 0 then nonZero <- nonZero + 1
+            if nonZero < w * h / 2 then failwithf "Too few painted pixels: %d" nonZero
+            // Click [+1 Save to Blocks] at (120, 310)
+            let clickPayload = int64 120 ||| (int64 310 <<< 16)
+            expect "app click +1" ((1L <<< 32) ||| 1L) (call (ShellWire.pack 3 clickPayload))
+            printfn "AppPkg.rbo: linked=%d pixels=%d semispace=%d" valid.Layout.Size nonZero semispace
+            printfn "PASS managed app package: Init, Paint, Click(+1 -> 1)"
+        finally
+            Marshal.FreeHGlobal fb
+            Marshal.FreeHGlobal ctrl
+    finally
+        image.Release()
+    expect "app released" 0 image.References
+
 [<EntryPoint>]
 let main args =
     match args with
@@ -272,5 +325,7 @@ let main args =
     | [| "runtime"; folder |] -> emitRuntime folder
     | _ when args.Length > 2 && args.[0] = "emit-compositor" -> emitCompositor args.[1] (List.ofArray args.[2..])
     | [| "run-compositor"; file |] -> runCompositor file
+    | _ when args.Length > 2 && args.[0] = "emit-app" -> emitApp args.[1] (List.ofArray args.[2..])
+    | [| "run-app"; file |] -> runApp file
     | _ -> failwith "Use tools/managed-rbo/run.sh"
     0
