@@ -147,11 +147,16 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     let src = mc (dw 3) (dw 4)
                     let dst = mc (dw 5) (dw 6)
                     let dst2 = if broadcast then mc (dw 7) (dw 8) else 0UL
-                    match copyBytes view src dst count broadcast dst2 with
-                    | Ok () -> ()
-                    | Error (op, va) ->
+                    let span = uint64 (count - 1)
+                    if src > UInt64.MaxValue - span || dst > UInt64.MaxValue - span || (broadcast && dst2 > UInt64.MaxValue - span) then
                         faulted <- true
-                        ctx.Lint("sdma_copy_fault", $"{view.Vmid}:linear_{op}", $"SDMA0: linear copy {op} fault at 0x{va:x} (src=0x{src:x} dst=0x{dst:x} len={count}, vmid {view.Vmid})")
+                        ctx.Lint("sdma_copy_fault", $"{view.Vmid}:linear_overflow", $"SDMA0: linear copy address overflow (src=0x{src:x} dst=0x{dst:x} dst2=0x{dst2:x} len={count}, vmid {view.Vmid})")
+                    else
+                        match copyBytes view src dst count broadcast dst2 with
+                        | Ok () -> ()
+                        | Error (op, va) ->
+                            faulted <- true
+                            ctx.Lint("sdma_copy_fault", $"{view.Vmid}:linear_{op}", $"SDMA0: linear copy {op} fault at 0x{va:x} (src=0x{src:x} dst=0x{dst:x} len={count}, vmid {view.Vmid})")
                 Done len
             | s -> s
         | 1u when sub = 4u -> // COPY_LINEAR_SUB_WIND
@@ -238,6 +243,9 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let size = 1 <<< int (h >>> 30)
                 if size > 4 || h &&& 0x30000u <> 0u || (dst ||| uint64 count) &&& uint64 (size - 1) <> 0UL then
                     ctx.Lint("sdma_fill", "", "SDMA0: unsupported or misaligned constant fill")
+                elif dst > UInt64.MaxValue - uint64 (count - 1) then
+                    faulted <- true
+                    ctx.Lint("sdma_fill_fault", $"{view.Vmid}:overflow", $"SDMA0: CONST_FILL address overflow at 0x{dst:x} ({count} B, vmid {view.Vmid})")
                 else
                     let data = dw 3
                     for i in 0 .. min count copyBuffer.Length - 1 do
@@ -260,14 +268,22 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let addr = mc (dw 5) (dw 6)
                 let incr = mc (dw 7) (dw 8)
                 let count = int (dw 9 &&& 0x7FFFFu) + 1
-                let mutable ok = true
-                let mutable i = 0
-                while ok && i < count do
-                    if not (tryWrite64 view (pe + uint64 (8 * i)) ((addr + uint64 i * incr) ||| flags)) then
-                        faulted <- true
-                        ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:gen", $"SDMA0: PTEPDE GEN write fault at 0x{pe + uint64 (8 * i):x} (vmid {view.Vmid})")
-                        ok <- false
-                    i <- i + 1
+                let span = uint64 count * 8UL
+                if (pe &&& 7UL) <> 0UL || pe > UInt64.MaxValue - (span - 1UL) then
+                    faulted <- true
+                    ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:gen_overflow", $"SDMA0: PTEPDE GEN invalid/overflow pe=0x{pe:x} count={count} (vmid {view.Vmid})")
+                elif incr <> 0UL && uint64 (count - 1) > (UInt64.MaxValue - addr) / incr then
+                    faulted <- true
+                    ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:gen_addr_overflow", $"SDMA0: PTEPDE GEN addr overflow addr=0x{addr:x} incr=0x{incr:x} count={count} (vmid {view.Vmid})")
+                else
+                    let mutable ok = true
+                    let mutable i = 0
+                    while ok && i < count do
+                        if not (tryWrite64 view (pe + uint64 (8 * i)) ((addr + uint64 i * incr) ||| flags)) then
+                            faulted <- true
+                            ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:gen", $"SDMA0: PTEPDE GEN write fault at 0x{pe + uint64 (8 * i):x} (vmid {view.Vmid})")
+                            ok <- false
+                        i <- i + 1
                 Done 10
             | s -> s
         | 12u when sub = 1u -> // PTEPDE COPY: src, dst, mask, count
@@ -277,21 +293,27 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let dst = mc (dw 3) (dw 4)
                 let mask = mc (dw 5) (dw 6)
                 let count = int (dw 7 &&& 0x7FFFFu) + 1
-                let mutable ok = true
-                let mutable i = 0
-                while ok && i < count do
-                    let o = uint64 (8 * i)
-                    match tryRead64 view (src + o) with
-                    | None ->
-                        faulted <- true
-                        ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:copy_rd", $"SDMA0: PTEPDE COPY read fault at 0x{src + o:x} (vmid {view.Vmid})")
-                        ok <- false
-                    | Some v ->
-                        if not (tryWrite64 view (dst + o) (v &&& mask)) then
+                let span = uint64 count * 8UL
+                if (src &&& 7UL) <> 0UL || (dst &&& 7UL) <> 0UL ||
+                   src > UInt64.MaxValue - (span - 1UL) || dst > UInt64.MaxValue - (span - 1UL) then
+                    faulted <- true
+                    ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:copy_overflow", $"SDMA0: PTEPDE COPY invalid/overflow src=0x{src:x} dst=0x{dst:x} count={count} (vmid {view.Vmid})")
+                else
+                    let mutable ok = true
+                    let mutable i = 0
+                    while ok && i < count do
+                        let o = uint64 (8 * i)
+                        match tryRead64 view (src + o) with
+                        | None ->
                             faulted <- true
-                            ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:copy_wr", $"SDMA0: PTEPDE COPY write fault at 0x{dst + o:x} (vmid {view.Vmid})")
+                            ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:copy_rd", $"SDMA0: PTEPDE COPY read fault at 0x{src + o:x} (vmid {view.Vmid})")
                             ok <- false
-                    i <- i + 1
+                        | Some v ->
+                            if not (tryWrite64 view (dst + o) (v &&& mask)) then
+                                faulted <- true
+                                ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:copy_wr", $"SDMA0: PTEPDE COPY write fault at 0x{dst + o:x} (vmid {view.Vmid})")
+                                ok <- false
+                        i <- i + 1
                 Done 8
             | s -> s
         | 13u -> // TIMESTAMP (SET 3, GET 3, GET_GLOBAL 3)

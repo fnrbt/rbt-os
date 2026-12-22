@@ -240,12 +240,17 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         match op with
         | 0x10u -> Ok len                                              // NOP
         | 0x79u | 0x68u | 0x69u | 0x76u ->                            // SET_{UCONFIG,CONFIG,CONTEXT,SH}_REG
-            let baseReg = match op with 0x79u -> 0xC000 | 0x68u -> 0x2000 | 0x69u -> 0xA000 | _ -> 0x2C00
-            let reg = baseReg + int (dw 1 &&& 0xFFFFu)
-            for i in 0 .. cnt - 1 do
-                if op = 0x79u || op = 0x68u then r.Write(reg + i, dw (2 + i))
-                else r.[reg + i] <- dw (2 + i)                         // context/SH state: latched for draws/dispatches
-            Ok len
+            if cnt < 1 then
+                q.Faulted <- true
+                ctx.Lint("pm4_set_reg", $"{q.Name}:{op:x2}", $"CP {q.Name}: malformed SET_REG op 0x{op:x2} cnt {cnt} (length {len}), expected cnt >= 1")
+                Fault len
+            else
+                let baseReg = match op with 0x79u -> 0xC000 | 0x68u -> 0x2000 | 0x69u -> 0xA000 | _ -> 0x2C00
+                let reg = baseReg + int (dw 1 &&& 0xFFFFu)
+                for i in 0 .. cnt - 1 do
+                    if op = 0x79u || op = 0x68u then r.Write(reg + i, dw (2 + i))
+                    else r.[reg + i] <- dw (2 + i)                         // context/SH state: latched for draws/dispatches
+                Ok len
         | 0x37u ->                                                     // WRITE_DATA
             if cnt < 2 then
                 q.Faulted <- true
@@ -293,28 +298,34 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     // invalidate request as reference with mask = 1 << vmid)
                     if Cmp.test func (v &&& mask) (refv &&& mask) then Ok len else Wait
         | 0x93u ->                                                     // WAIT_REG_MEM64
-            let ctl = dw 1
-            let func = ctl &&& 7u
-            let space = (ctl >>> 4) &&& 3u
-            let operation = (ctl >>> 6) &&& 3u
-            if len <> 9 || space <> 1u || operation <> 0u || func = 7u then
-                ctx.Lint("pm4_wait_reg_mem64", string ctl, $"CP {q.Name}: unsupported WAIT_REG_MEM64 control 0x{ctl:x}, length {len}")
-                Ok len
+            if len <> 9 then
+                q.Faulted <- true
+                ctx.Lint("pm4_wait_reg_mem64", q.Name, $"CP {q.Name}: malformed WAIT_REG_MEM64 length {len}, expected 9")
+                Fault len
             else
-                let a = mc (dw 2 &&& 0xFFFFFFF8u) (dw 3)
-                match tryRead64 view a with
-                | None ->
-                    q.Faulted <- true
-                    ctx.Lint("cp_wait_fault", $"{q.Name}:wrm64", $"CP {q.Name}: WAIT_REG_MEM64 read fault at 0x{a:x} (vmid {view.Vmid})")
-                    Fault len
-                | Some value ->
-                    let reference = mc (dw 4) (dw 5)
-                    let mask = mc (dw 6) (dw 7)
-                    if Cmp.test func (value &&& mask) reference then Ok len else Wait
+                let ctl = dw 1
+                let func = ctl &&& 7u
+                let space = (ctl >>> 4) &&& 3u
+                let operation = (ctl >>> 6) &&& 3u
+                if space <> 1u || operation <> 0u || func = 7u then
+                    ctx.Lint("pm4_wait_reg_mem64", string ctl, $"CP {q.Name}: unsupported WAIT_REG_MEM64 control 0x{ctl:x}, length {len}")
+                    Ok len
+                else
+                    let a = mc (dw 2 &&& 0xFFFFFFF8u) (dw 3)
+                    match tryRead64 view a with
+                    | None ->
+                        q.Faulted <- true
+                        ctx.Lint("cp_wait_fault", $"{q.Name}:wrm64", $"CP {q.Name}: WAIT_REG_MEM64 read fault at 0x{a:x} (vmid {view.Vmid})")
+                        Fault len
+                    | Some value ->
+                        let reference = mc (dw 4) (dw 5)
+                        let mask = mc (dw 6) (dw 7)
+                        if Cmp.test func (value &&& mask) reference then Ok len else Wait
         | 0x1Eu ->                                                     // ATOMIC_MEM
             if len <> 9 then
+                q.Faulted <- true
                 ctx.Lint("pm4_atomic_mem", string len, $"CP {q.Name}: ATOMIC_MEM length {len}, expected 9")
-                Ok len
+                Fault len
             else
                 let ctl = dw 1
                 match atomic.Execute(view, ctl &&& 0x3Fu, (ctl >>> 8) &&& 0xFu, buf, p + 2) with
@@ -438,34 +449,44 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 ctx.Lint("pm4_ib_size", string len, $"CP {q.Name}: invalid IB packet length {len}")
                 Ok len
         | 0x20u ->                                                     // SET_PREDICATION
-            let ctl = dw 1
-            let kind = (ctl >>> 16) &&& 7u
-            if q.Me <> 0 || len <> 4 || (kind <> 0u && kind <> 3u && kind <> 4u) || ctl >>> 31 <> 0u then
-                ctx.Lint("pm4_predication", string ctl, $"CP {q.Name}: unsupported SET_PREDICATION control 0x{ctl:x}, length {len}")
-                Ok len
-            elif kind = 0u then
-                gfxPredicate <- true
-                Ok len
+            if len <> 4 then
+                q.Faulted <- true
+                ctx.Lint("pm4_predication", q.Name, $"CP {q.Name}: malformed SET_PREDICATION length {len}, expected 4")
+                Fault len
             else
-                // PAL BuildSetPredication: 40-bit address, Boolean64 (DX12)
-                // or Boolean32 (Vulkan); PRED_BOOL selects nonzero vs zero.
-                let addr = mc (dw 2) (dw 3 &&& 0xFFu)
-                let valOpt =
-                    if kind = 3u then tryRead64 view addr |> Option.map (fun v -> v <> 0UL)
-                    else tryRead32 view addr |> Option.map (fun v -> v <> 0u)
-                match valOpt with
-                | None ->
-                    q.Faulted <- true
-                    ctx.Lint("cp_predication_fault", q.Name, $"CP {q.Name}: SET_PREDICATION read fault at 0x{addr:x} (vmid {view.Vmid})")
-                    Fault len
-                | Some nonzero ->
-                    gfxPredicate <- nonzero = (ctl &&& 0x100u <> 0u)
+                let ctl = dw 1
+                let kind = (ctl >>> 16) &&& 7u
+                if q.Me <> 0 || (kind <> 0u && kind <> 3u && kind <> 4u) || ctl >>> 31 <> 0u then
+                    ctx.Lint("pm4_predication", string ctl, $"CP {q.Name}: unsupported SET_PREDICATION control 0x{ctl:x}, length {len}")
                     Ok len
+                elif kind = 0u then
+                    gfxPredicate <- true
+                    Ok len
+                else
+                    // PAL BuildSetPredication: 40-bit address, Boolean64 (DX12)
+                    // or Boolean32 (Vulkan); PRED_BOOL selects nonzero vs zero.
+                    let addr = mc (dw 2) (dw 3 &&& 0xFFu)
+                    let valOpt =
+                        if kind = 3u then tryRead64 view addr |> Option.map (fun v -> v <> 0UL)
+                        else tryRead32 view addr |> Option.map (fun v -> v <> 0u)
+                    match valOpt with
+                    | None ->
+                        q.Faulted <- true
+                        ctx.Lint("cp_predication_fault", q.Name, $"CP {q.Name}: SET_PREDICATION read fault at 0x{addr:x} (vmid {view.Vmid})")
+                        Fault len
+                    | Some nonzero ->
+                        gfxPredicate <- nonzero = (ctl &&& 0x100u <> 0u)
+                        Ok len
         | 0x28u ->                                                     // CONTEXT_CONTROL
-            // gfx_v9_ring_emit_cntxcntl loads per-context state on a switch.
-            // Never carry the outgoing context's predicate into the next one.
-            if q.Me = 0 && dw 1 &&& 0x80000002u = 0x80000002u then gfxPredicate <- true
-            Ok len
+            if len < 2 then
+                q.Faulted <- true
+                ctx.Lint("pm4_context_control", q.Name, $"CP {q.Name}: malformed CONTEXT_CONTROL length {len}, expected >= 2")
+                Fault len
+            else
+                // gfx_v9_ring_emit_cntxcntl loads per-context state on a switch.
+                // Never carry the outgoing context's predicate into the next one.
+                if q.Me = 0 && dw 1 &&& 0x80000002u = 0x80000002u then gfxPredicate <- true
+                Ok len
         | 0x22u ->                                                     // COND_EXEC
             if len < 5 then
                 q.Faulted <- true
@@ -498,28 +519,37 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 // has a coherent memory view, as for SRC_SEL=3 below.
                 if dstSel <> 0u && dstSel <> 3u then
                     ctx.Lint("pm4_dma_data_dst", string dstSel, $"""CP {q.Name}: DMA_DATA DST_SEL {dstSel} not modelled""")
+                    Ok len
                 elif bytes > 0 then
-                    let b = Array.zeroCreate<byte> bytes
-                    let ready =
-                        match srcSel with
-                        | 2u ->
-                            let pat = BitConverter.GetBytes(dw 2)
-                            for i in 0 .. bytes - 1 do b.[i] <- pat.[i &&& 3]
-                            true
-                        | 0u | 3u ->
-                            let src = mc (dw 2) (dw 3)
-                            if view.ReadBytes(src, b, 0, bytes) then true
-                            else
-                                q.Faulted <- true
-                                ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA read fault at 0x{src:x} ({bytes} B, vmid {view.Vmid})")
-                                false
-                        | s ->
-                            ctx.Lint("pm4_dma_data_src", string s, $"""CP {q.Name}: DMA_DATA SRC_SEL {s} not modelled""")
-                            false
-                    if ready && not (view.WriteBytes(dst, b, 0, bytes)) then
+                    let src = mc (dw 2) (dw 3)
+                    let span = uint64 (bytes - 1)
+                    if dst > UInt64.MaxValue - span || ((srcSel = 0u || srcSel = 3u) && src > UInt64.MaxValue - span) then
                         q.Faulted <- true
-                        ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA write fault at 0x{dst:x} ({bytes} B, vmid {view.Vmid})")
-                Ok len
+                        ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA address overflow src=0x{src:x} dst=0x{dst:x} ({bytes} B, vmid {view.Vmid})")
+                        Fault len
+                    else
+                        let b = Array.zeroCreate<byte> bytes
+                        let ready =
+                            match srcSel with
+                            | 2u ->
+                                let pat = BitConverter.GetBytes(dw 2)
+                                for i in 0 .. bytes - 1 do b.[i] <- pat.[i &&& 3]
+                                true
+                            | 0u | 3u ->
+                                if view.ReadBytes(src, b, 0, bytes) then true
+                                else
+                                    q.Faulted <- true
+                                    ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA read fault at 0x{src:x} ({bytes} B, vmid {view.Vmid})")
+                                    false
+                            | s ->
+                                ctx.Lint("pm4_dma_data_src", string s, $"""CP {q.Name}: DMA_DATA SRC_SEL {s} not modelled""")
+                                false
+                        if ready && not (view.WriteBytes(dst, b, 0, bytes)) then
+                            q.Faulted <- true
+                            ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA write fault at 0x{dst:x} ({bytes} B, vmid {view.Vmid})")
+                        Ok len
+                else
+                    Ok len
         | 0xA2u ->                                                     // MAP_QUEUES (KIQ)
             if len < 7 then
                 q.Faulted <- true
