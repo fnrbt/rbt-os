@@ -168,7 +168,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     ctx.Lint("sdma_copy_fault", $"{view.Vmid}:subwin_{op}", $"SDMA0: subwindow copy {op} fault at 0x{va:x} (vmid {view.Vmid})")
         | _ ->
             faulted <- true
-            ctx.Lint("sdma_copy_fault", $"{view.Vmid}:subwin_overflow", $"SDMA0: subwindow copy address overflow (vmid {view.Vmid})")
+            ctx.Lint("sdma_copy_fault", $"{view.Vmid}:subwin_origin_overflow", $"SDMA0: subwindow copy address overflow (vmid {view.Vmid})")
 
     /// Execute one packet at buf.[p..]; `n` dwords are available.
     let exec (view: VmView) (buf: uint32[]) (p: int) (n: int) : SdmaStep =
@@ -331,10 +331,10 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let span = uint64 count * 8UL
                 if (pe &&& 7UL) <> 0UL || pe > UInt64.MaxValue - (span - 1UL) then
                     faulted <- true
-                    ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:gen_overflow", $"SDMA0: PTEPDE GEN invalid/overflow pe=0x{pe:x} count={count} (vmid {view.Vmid})")
+                    ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:gen_overflow", $"SDMA0: PTEPDE GEN invalid/address overflow pe=0x{pe:x} count={count} (vmid {view.Vmid})")
                 elif incr <> 0UL && uint64 (count - 1) > (UInt64.MaxValue - addr) / incr then
                     faulted <- true
-                    ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:gen_addr_overflow", $"SDMA0: PTEPDE GEN addr overflow addr=0x{addr:x} incr=0x{incr:x} count={count} (vmid {view.Vmid})")
+                    ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:gen_addr_overflow", $"SDMA0: PTEPDE GEN address overflow addr=0x{addr:x} incr=0x{incr:x} count={count} (vmid {view.Vmid})")
                 else
                     let mutable ok = true
                     let mutable i = 0
@@ -357,7 +357,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 if (src &&& 7UL) <> 0UL || (dst &&& 7UL) <> 0UL ||
                    src > UInt64.MaxValue - (span - 1UL) || dst > UInt64.MaxValue - (span - 1UL) then
                     faulted <- true
-                    ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:copy_overflow", $"SDMA0: PTEPDE COPY invalid/overflow src=0x{src:x} dst=0x{dst:x} count={count} (vmid {view.Vmid})")
+                    ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:copy_overflow", $"SDMA0: PTEPDE COPY invalid/address overflow src=0x{src:x} dst=0x{dst:x} count={count} (vmid {view.Vmid})")
                 else
                     let mutable ok = true
                     let mutable i = 0

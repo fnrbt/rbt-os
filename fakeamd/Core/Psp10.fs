@@ -121,8 +121,11 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
             elif size > 0 && src > UInt64.MaxValue - uint64 (size - 1) then
                 ctx.Lint("psp_fw_fault", $"{PspFw.name t}:read_overflow", $"PSP: LOAD_IP_FW {PspFw.name t} read address overflow at 0x{src:x} ({size} bytes)")
                 status <- 0xFFFF0005u
+            // Defense-in-depth: SETUP_TMR rejects nextTmrMc + nextTmrSize - 1 overflow and the
+            // room check above enforces tmrNext + sizeU <= tmrSize, so both branches below are
+            // unreachable via GPCOM unless that invariant is bypassed.
             elif tmrMc > UInt64.MaxValue - tmrNext then
-                ctx.Lint("psp_fw_fault", $"{PspFw.name t}:write_overflow", $"PSP: LOAD_IP_FW {PspFw.name t} write address overflow at 0x{tmrMc:x} ({size} bytes)")
+                ctx.Lint("psp_fw_fault", $"{PspFw.name t}:write_base_overflow", $"PSP: LOAD_IP_FW {PspFw.name t} write address overflow at 0x{tmrMc:x} ({size} bytes)")
                 status <- 0xFFFF0005u
             elif size > 0 && (tmrMc + tmrNext) > UInt64.MaxValue - uint64 (size - 1) then
                 ctx.Lint("psp_fw_fault", $"{PspFw.name t}:write_overflow", $"PSP: LOAD_IP_FW {PspFw.name t} write address overflow at 0x{tmrMc + tmrNext:x} ({size} bytes)")
