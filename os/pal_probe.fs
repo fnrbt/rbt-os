@@ -115,7 +115,9 @@ let private pageBytes64 = 4096L
 [<Literal>]
 let private maxElfPhnum = 32
 [<Literal>]
-let private maxSegBytes = 16777216L // 16 MiB per PT_LOAD sanity cap
+let private maxSegBytes = 16777216L // 16 MiB per PT_LOAD sanity cap (pal-test)
+[<Literal>]
+let private runtimeMaxSegBytes = 67108864L // 64 MiB per PT_LOAD cap (runtime mode)
 [<Literal>]
 let private mainStackPages = 4      // 16 KiB writable main stack (pal-test)
 [<Literal>]
@@ -143,6 +145,8 @@ let private maxStaticTrackedPages = 256
 [<Literal>]
 let private maxSchedulerSteps = 4096
 [<Literal>]
+let private runtimeMaxSchedulerSteps = 262144
+[<Literal>]
 let private pkgCapHandle = 1L
 [<Literal>]
 let private logCapHandle = 2L
@@ -167,6 +171,8 @@ let private vfsRightWrite = 2L
 [<Literal>]
 let private maxOpenVfsFds = 16
 [<Literal>]
+let private runtimeMaxOpenVfsFds = 64
+[<Literal>]
 let private maxVfsPathBytes = 256L
 [<Literal>]
 let private maxVfsReadBytes = 65536L
@@ -177,7 +183,11 @@ let private maxVfsFileBytes = 65536L
 [<Literal>]
 let private maxVfsByteQuota = 65536L
 [<Literal>]
+let private runtimeMaxVfsByteQuota = 4194304L // 4 MiB runtime VfsScope quota
+[<Literal>]
 let private maxVfsEntryQuota = 32
+[<Literal>]
+let private runtimeMaxVfsEntryQuota = 256
 [<Literal>]
 let private maxVfsListEntries = 64L
 [<Literal>]
@@ -349,15 +359,17 @@ type private TestVfs = {
     Grandchild: VfsScope.Grant
 }
 
-let private provisionTestVfs () : Result<TestVfs, string> =
+let private provisionTestVfs (runtimeMode: bool) : Result<TestVfs, string> =
+    let byteQuota = if runtimeMode then runtimeMaxVfsByteQuota else maxVfsByteQuota
+    let entryQuota = if runtimeMode then runtimeMaxVfsEntryQuota else maxVfsEntryQuota
     let provider = VfsScope.createMemProvider ()
-    match VfsScope.issueRootGrant provider vfsCapHandle "" VfsScope.ReadWrite maxVfsByteQuota maxVfsEntryQuota with
+    match VfsScope.issueRootGrant provider vfsCapHandle "" VfsScope.ReadWrite byteQuota entryQuota with
     | VfsScope.Err _ -> Error "VfsScope.issueRootGrant failed"
     | VfsScope.Ok rootGrant ->
         match VfsScope.mkdir rootGrant vfsChildSubdir with
         | VfsScope.Err _ -> Error "VfsScope.mkdir child subdir failed"
         | VfsScope.Ok () ->
-            match VfsScope.narrow rootGrant vfsChildCapHandle vfsChildSubdir VfsScope.ReadWrite (maxVfsByteQuota / 2L) (maxVfsEntryQuota / 2) with
+            match VfsScope.narrow rootGrant vfsChildCapHandle vfsChildSubdir VfsScope.ReadWrite (byteQuota / 2L) (entryQuota / 2) with
             | VfsScope.Err _ -> Error "VfsScope.narrow child grant failed"
             | VfsScope.Ok childGrant ->
                 match VfsScope.mkdir childGrant vfsGrandchildSubdir with
@@ -422,7 +434,8 @@ let private rangesOverlap (aStart: int64) (aPages: int) (bStart: int64) (bPages:
 
 // Parse a standard ET_EXEC ELF64 x86-64 image into validated UmSandbox SegmentSpecs.
 // Rejects W+X segments, unaligned VAs, truncated offsets, and non-EXEC images.
-let private parseElf64 (elf: byte[]) : Result<struct (int64 * SegmentSpec[]), string> =
+let private parseElf64 (runtimeMode: bool) (elf: byte[]) : Result<struct (int64 * SegmentSpec[]), string> =
+    let segBytesLimit = if runtimeMode then runtimeMaxSegBytes else maxSegBytes
     if elf.Length < 64 then
         Error "ELF truncated (< 64 bytes)"
     elif elf.[0] <> 0x7Fuy || elf.[1] <> 0x45uy || elf.[2] <> 0x4Cuy || elf.[3] <> 0x46uy then
@@ -462,7 +475,7 @@ let private parseElf64 (elf: byte[]) : Result<struct (int64 * SegmentSpec[]), st
                         errMsg <- Some "ELF PT_LOAD violates W^X (both PF_W and PF_X)"
                     elif (pVaddr &&& 4095L) <> 0L then
                         errMsg <- Some "ELF PT_LOAD vaddr not page-aligned"
-                    elif pMemsz <= 0L || pMemsz > maxSegBytes then
+                    elif pMemsz <= 0L || pMemsz > segBytesLimit then
                         errMsg <- Some "ELF PT_LOAD memsz out of range"
                     elif pFilesz < 0L || pFilesz > pMemsz then
                         errMsg <- Some "ELF PT_LOAD filesz > memsz"
@@ -651,7 +664,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
         match elfBytesOpt with
         | None -> fail "failed to copy pal-guest ELF from FrozenBuf"
         | Some elfBytes ->
-            match parseElf64 elfBytes with
+            match parseElf64 runtimeMode elfBytes with
             | Error msg -> fail msg
             | Ok (struct (entryVa, elfSegs)) ->
                 putS "[PAL-PROBE] parsed ELF entry=0x"
@@ -699,7 +712,10 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                     fail "ELF segment overlaps probe stack, heap pool, or dual JIT window"
                 else
                     let pkgRes = provisionTestPackage ()
-                    let vfsRes = provisionTestVfs ()
+                    let vfsRes = provisionTestVfs runtimeMode
+                    let vfsFdsLimit = if runtimeMode then runtimeMaxOpenVfsFds else maxOpenVfsFds
+                    let vfsFileBytesLimit = if runtimeMode then runtimeMaxVfsByteQuota else maxVfsFileBytes
+                    let maxSteps = if runtimeMode then runtimeMaxSchedulerSteps else maxSchedulerSteps
                     match pkgRes, vfsRes with
                     | Error msg, _ -> fail msg
                     | _, Error msg -> fail msg
@@ -833,10 +849,10 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let assetIds = Array.create maxOpenAssets 0L
                                         let assetBufs = Array.create maxOpenAssets noFrozenBuf
                                         let mutable nextAssetId = 1L
-                                        let vfsFdIds = Array.create maxOpenVfsFds 0L
-                                        let vfsFdCaps = Array.create maxOpenVfsFds 0L
-                                        let vfsFdPaths = Array.create maxOpenVfsFds ""
-                                        let vfsFdRights = Array.create maxOpenVfsFds 0L
+                                        let vfsFdIds = Array.create vfsFdsLimit 0L
+                                        let vfsFdCaps = Array.create vfsFdsLimit 0L
+                                        let vfsFdPaths = Array.create vfsFdsLimit ""
+                                        let vfsFdRights = Array.create vfsFdsLimit 0L
                                         let mutable nextVfsFd = 1L
                                         let threads = ResizeArray<SandboxThread>()
                                         threads.Add mainThread
@@ -987,7 +1003,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             else
                                                 let mutable found = -1
                                                 let mutable i = 0
-                                                while i < maxOpenVfsFds && found < 0 do
+                                                while i < vfsFdsLimit && found < 0 do
                                                     if vfsFdIds.[i] = fd && vfsFdCaps.[i] = capHandle then
                                                         found <- i
                                                     i <- i + 1
@@ -996,7 +1012,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let findFreeVfsFdSlot () : int =
                                             let mutable found = -1
                                             let mutable i = 0
-                                            while i < maxOpenVfsFds && found < 0 do
+                                            while i < vfsFdsLimit && found < 0 do
                                                 if vfsFdIds.[i] = 0L then
                                                     found <- i
                                                 i <- i + 1
@@ -1004,7 +1020,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
 
                                         let closeAllVfsFds () : unit =
                                             let mutable i = 0
-                                            while i < maxOpenVfsFds do
+                                            while i < vfsFdsLimit do
                                                 vfsFdIds.[i] <- 0L
                                                 vfsFdCaps.[i] <- 0L
                                                 vfsFdPaths.[i] <- ""
@@ -1833,7 +1849,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                             errInval
                                                         elif r8 > 0L && r10 = 0L then
                                                             errInval
-                                                        elif rdx > maxVfsFileBytes || r8 > maxVfsFileBytes - rdx then
+                                                        elif rdx > vfsFileBytesLimit || r8 > vfsFileBytesLimit - rdx then
                                                             errNoMem
                                                         else
                                                             let slot = findVfsFdSlot rdi rsi
@@ -2072,7 +2088,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                             errPerm
                                                         elif rsi <= 0L || rdx < 0L then
                                                             errInval
-                                                        elif rdx > maxVfsFileBytes then
+                                                        elif rdx > vfsFileBytesLimit then
                                                             errNoMem
                                                         else
                                                             let slot = findVfsFdSlot rdi rsi
@@ -2145,7 +2161,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
 
                                         let mutable nextIdx = 0
                                         let mutable steps = 0
-                                        while not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && steps < maxSchedulerSteps do
+                                        while not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && steps < maxSteps do
                                             let count = threads.Count
                                             let mutable picked = -1
                                             let mutable probe = 0
