@@ -48,6 +48,63 @@ let btL2capSigAdvance (pos: int) (sigLen: int) (totalLen: int) : int =
 
 let btVoiceFrameValid (payloadLen: int) (maxVoiceBytes: int) : bool =
     payloadLen >= 0 && payloadLen <= maxVoiceBytes
+
+// Pure Intel TLV / image / DDC and MTK WMT / image validation helpers.
+let btIntelTlvAdvance (pos: int) (size: int) (total: int) : int =
+    if pos < 1 || size < 0 || total < 2 || pos > total - 2 then -1
+    elif size > total - (pos + 2) then -1
+    else pos + 2 + size
+
+let btIntelVersionResult (valid: bool) (pos: int) (total: int) (cnvi: int) (cnvr: int) (mode: int) (secure: int) : int =
+    if not valid || pos <> total then USB_EPROTO
+    elif (cnvi &&& 0x0FFF) <> 0x0400 || (cnvr &&& 0x0FFF) <> 0x0410 then -95
+    elif mode = 3 || (mode = 1 && secure = 0) then mode
+    else -95
+
+let btIntelImageHeaderValid (size: int) (rsaType: int) (ecdsaVer: int) (ecdsaType: int) : bool =
+    size > 964 && rsaType = 0x00010000 && ecdsaVer = 6 && ecdsaType = 0x00020000
+
+let btIntelImageCmdLen (pos: int) (head: int) (paramLen: int) (size: int) : int =
+    if pos < 964 || head < 964 || head > pos || pos >= size || size - pos < 3 then -1
+    elif paramLen < 0 || paramLen > 255 then -1
+    else
+        let len = 3 + paramLen
+        if len > size - pos || pos - head > 252 - len then -1
+        else len
+
+let btIntelDdcEntryLen (lenByte: int) (pos: int) (size: int) : int =
+    if pos < 0 || pos >= size || lenByte < 0 || lenByte > 255 then -1
+    else
+        let n = 1 + lenByte
+        if n < 3 || n > 255 || n > size - pos then -1
+        else n
+
+let btMtkWmtExpectedLen (op: int) : int =
+    if op = 6 then 9 else 7
+
+let btMtkWmtReplyStatus (op: int) (n: int) (evt: int) (evtLen: int) (wmtFlag: int) (wmtOp: int) (wmtLen: int) (b6: int) (b7: int) (b8: int) : int =
+    let expected = btMtkWmtExpectedLen op
+    if n = 0 then USB_ETIMEDOUT
+    elif n < 0 then n
+    elif n <> expected || evt <> 0xE4 || wmtFlag <> 2 || wmtOp <> op || evtLen <> n - 2 || wmtLen <> n - 6 then USB_EPROTO
+    elif op = 6 then
+        if b7 = 4 && b8 = 4 then 0 else USB_EPROTO
+    else b6
+
+let btMtkImageSectionsValid (size: int) (sections: int) : bool =
+    size >= 96 && sections > 0 && sections <= (size - 96) / 64
+
+let btMtkImageSectionValid (size: int) (sections: int) (off: int) (count: int) : bool =
+    if not (btMtkImageSectionsValid size sections) || count < 0 then false
+    elif count = 0 then true
+    else
+        let dataStart = 96 + sections * 64
+        off >= dataStart && off <= size && count <= size - off
+
+let btMtkImageChunkFlag (pos: int) (chunkLen: int) (count: int) : int =
+    if pos = 0 then 1
+    elif chunkLen = count - pos then 3
+    else 2
 let private audioOpen = 1
 let private audioClose = 2
 let private audioFrame = 3
@@ -727,19 +784,17 @@ let private intelVersion s d =
         while pos + 2<bytes> <= total && valid do
             let kind = kRd8 a pos
             let size = kRd8 a (pos + 1<bytes>) * 1<bytes>
-            pos <- pos + 2<bytes>
-            if size > total - pos then valid <- false
+            let nextPos = btIntelTlvAdvance (int pos) (int size) (int total) * 1<bytes>
+            if nextPos < 0<bytes> then valid <- false
             else
+                pos <- pos + 2<bytes>
                 if kind = 0x10 && size = 4<bytes> then cnvi <- kRd32 a pos
                 elif kind = 0x11 && size = 4<bytes> then cnvr <- kRd32 a pos
                 elif kind = 0x1C && size = 1<bytes> then mode <- kRd8 a pos
                 elif kind = 0x2F && size = 1<bytes> then secure <- kRd8 a pos
-                pos <- pos + size
-        if not valid || pos <> total then USB_EPROTO
+                pos <- nextPos
         // This USB ID/path supports the 0040-0041 RSA image.
-        elif (cnvi &&& 0x0FFF) <> 0x0400 || (cnvr &&& 0x0FFF) <> 0x0410 then -95
-        elif mode = 3 || (mode = 1 && secure = 0) then mode
-        else -95
+        btIntelVersionResult valid (int pos) (int total) cnvi cnvr mode secure
 
 let private intelFragment s d kind (src: KPtr) (n: int<bytes>) =
     let a = bufAddrK d.Io
@@ -754,8 +809,7 @@ let private intelImage s d bulkIn (b: BufH) =
     // AX211 images carry both a 644-byte RSA and 320-byte ECDSA
     // header. This bootloader uses RSA, but the command data follows both.
     let payload = 964<bytes>
-    if size <= payload || kRd32 a 8<bytes> <> 0x00010000
-       || kRd8 a 644<bytes> <> 6 || kRd32 a 652<bytes> <> 0x00020000 then USB_EPROTO
+    if not (btIntelImageHeaderValid (int size) (kRd32 a 8<bytes>) (kRd8 a 644<bytes>) (kRd32 a 652<bytes>)) then USB_EPROTO
     else
         let pipe = makePipe bulkIn bulkInOp maxEvent
         d.BootIn <- Some pipe
@@ -770,19 +824,19 @@ let private intelImage s d bulkIn (b: BufH) =
         let mutable bootAddr = 0
         let mutable hasBootAddr = false
         while rc = 0 && pos < size do
-            if size - pos < 3<bytes> then rc <- USB_EPROTO
+            let len =
+                if size - pos < 3<bytes> then -1<bytes>
+                else btIntelImageCmdLen (int pos) (int head) (kRd8 a (pos + 2<bytes>)) (int size) * 1<bytes>
+            if len < 0<bytes> then rc <- USB_EPROTO
             else
-                let len = (3 + kRd8 a (pos + 2<bytes>)) * 1<bytes>
                 let count = pos + len - head
-                if len > size - pos || count > 252<bytes> then rc <- USB_EPROTO
-                else
-                    if kRd16 a pos = 0xFC0E && len = 10<bytes> then
-                        bootAddr <- kRd32 a (pos + 3<bytes>)
-                        hasBootAddr <- true
-                    pos <- pos + len
-                    if int count % 4 = 0 then
-                        rc <- intelFragment s d 1 (kAdd a head) count
-                        head <- pos
+                if kRd16 a pos = 0xFC0E && len = 10<bytes> then
+                    bootAddr <- kRd32 a (pos + 3<bytes>)
+                    hasBootAddr <- true
+                pos <- pos + len
+                if int count % 4 = 0 then
+                    rc <- intelFragment s d 1 (kAdd a head) count
+                    head <- pos
         if rc = 0 then
             if head <> size || not hasBootAddr then rc <- USB_EPROTO
             else
@@ -809,8 +863,8 @@ let private intelDdc s d (b: BufH) =
     let mutable pos = 0<bytes>
     let mutable rc = 0
     while rc = 0 && pos < size do
-        let n = (1 + kRd8 a pos) * 1<bytes>
-        if n < 3<bytes> || n > 255<bytes> || n > size - pos then rc <- USB_EPROTO
+        let n = btIntelDdcEntryLen (kRd8 a pos) (int pos) (int size) * 1<bytes>
+        if n < 0<bytes> then rc <- USB_EPROTO
         else
             kCopy (kAdd (bufAddrK d.Io) 3<bytes>) (kAdd a pos) n
             rc <- checkedCommand s d 0xFC8B n 1<bytes>
@@ -852,7 +906,7 @@ let private mtkWmt s d op flag (size: int<bytes>) =
     if sent <> 0 then sent
     else
         let dl = deadlineInMs 3000L<ms>
-        let size = if op = 6 then 9<bytes> else 7<bytes>
+        let size = btMtkWmtExpectedLen op * 1<bytes>
         let mutable n = 0
         while n = 0 && not (deadlinePassed dl) do
             // EP0's status stage can succeed even if the data stage is
@@ -864,20 +918,14 @@ let private mtkWmt s d op flag (size: int<bytes>) =
             if n = 0 then
                 let _ = syncUntil Never (deadlineInUs 500L<us>)
                 ()
-        if n = 0 then USB_ETIMEDOUT
-        elif n < 0 then n
-        elif n <> int size || kRd8 a 0<bytes> <> 0xE4 || kRd8 a 2<bytes> <> 2 || kRd8 a 3<bytes> <> op
-             || kRd8 a 1<bytes> <> n - 2 || kRd16 a 4<bytes> <> n - 6 then USB_EPROTO
-        elif op = 6 then
-            if kRd8 a 7<bytes> = 4 && kRd8 a 8<bytes> = 4 then 0 else USB_EPROTO
-        else kRd8 a 6<bytes>
+        btMtkWmtReplyStatus op n (kRd8 a 0<bytes>) (kRd8 a 1<bytes>) (kRd8 a 2<bytes>) (kRd8 a 3<bytes>) (kRd16 a 4<bytes>) (kRd8 a 6<bytes>) (if op = 6 then kRd8 a 7<bytes> else 0) (if op = 6 then kRd8 a 8<bytes> else 0)
 
 let private mtkImage s d (b: BufH) =
     let size = bufLen (bufRaw b) * 1<bytes>
     let a = bufAddrK b
     let io = bufAddrK d.Io
     let sections = if size >= 96<bytes> then kRd32 a 44<bytes> else 0
-    if sections <= 0 || sections > int (size - 96<bytes>) / 64 then USB_EPROTO
+    if not (btMtkImageSectionsValid (int size) sections) then USB_EPROTO
     else
         let mutable rc = 0
         let mutable section = 0
@@ -886,7 +934,7 @@ let private mtkImage s d (b: BufH) =
             let head = 96<bytes> + section * 64<bytes>
             let off = kRd32 a (head + 4<bytes>) * 1<bytes>
             let count = kRd32 a (head + 16<bytes>) * 1<bytes>
-            if count < 0<bytes> || (count > 0<bytes> && (off < 96<bytes> + sections * 64<bytes> || off > size || count > size - off)) then
+            if not (btMtkImageSectionValid (int size) sections (int off) (int count)) then
                 rc <- USB_EPROTO
             elif count > 0<bytes> then
                 used <- true
@@ -903,7 +951,7 @@ let private mtkImage s d (b: BufH) =
                     let mutable pos = 0<bytes>
                     while rc = 0 && pos < count do
                         let n = min 250<bytes> (count - pos)
-                        let flag = if pos = 0<bytes> then 1 elif n = count - pos then 3 else 2
+                        let flag = btMtkImageChunkFlag (int pos) (int n) (int count)
                         kCopy (kAdd io 8<bytes>) (kAdd a (off + pos)) n
                         let st = mtkWmt s d 1 flag n
                         rc <- if st <= 0 then st else USB_EPROTO

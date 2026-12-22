@@ -251,10 +251,141 @@ let usbDevice () =
     check "usb unexpected control request stalls and lints"
         (let l = dev.Lint in dev.Control(setup 0x40 0xFE 0 0 0, [||], 0) = UsbRc.STALL && dev.Lint = l + 1) ""
 
+let negativeFraming () =
+    // Exact mirrors of os/bt_usb.fs pure framing checks for transport negative tests.
+    let btHciEventLen (paramLen: int) = if paramLen < 0 || paramLen > 255 then -1 else 2 + paramLen
+    let btHciCmdReplyValid (code: int) (n: int) =
+        if code = 0x0E then n >= 5 && n <= 257
+        elif code = 0x0F then n = 6
+        else true
+    let btAclFrameLen (aclLen: int) (maxBytes: int) =
+        if aclLen < 0 then -1
+        else
+            let total = 4 + aclLen
+            if total > maxBytes then -1 else total
+    let btL2capFrameValid (totalLen: int) (l2capLen: int) =
+        totalLen >= 8 && l2capLen >= 0 && l2capLen = totalLen - 8
+    let btL2capSigAdvance (pos: int) (sigLen: int) (totalLen: int) =
+        if pos < 8 || sigLen < 0 || pos + 4 > totalLen then -1
+        elif sigLen > totalLen - (pos + 4) then -1
+        else pos + 4 + sigLen
+
+    let clock = ManualClock()
+    let logs = Collections.Generic.List<string>()
+    let log _ (m: string) = logs.Add m
+    let medium = AirMedium(clock, { new IAirLog with member _.Log(_, m) = logs.Add m })
+    let ctl = Controller("NEG", Chips.ax211Ident, Addr.parse "00:1B:DC:00:00:0D", clock, medium, log)
+    medium.Attach ctl
+    let host =
+        { new IUsbHost with
+            member _.Wakeup _ = ()
+            member _.SetAttached _ = ()
+            member _.RemoteWakeup() = () }
+    let desc : Descriptors =
+        { Device = FakeBt.Profiles.Ax211Bt.device
+          Config = FakeBt.Profiles.Ax211Bt.config
+          Bos = FakeBt.Profiles.Ax211Bt.bos
+          Strings = []
+          Speedmask = 1 <<< 1 }
+    let dev = BtUsbDevice(desc, ctl, host, log)
+    let setup bm req v i l =
+        [| byte bm; byte req; byte v; byte (v >>> 8); byte i; byte (i >>> 8); byte l; byte (l >>> 8) |]
+    let ctrl bm req v i (data: byte[]) = dev.Control(setup bm req v i data.Length, data, data.Length)
+    check "neg SET_CONFIGURATION 1" (ctrl 0x00 0x09 1 0 [||] = 0) ""
+
+    // 1. Malformed / truncated HCI events (0x0E len 4, 0x0F len 5 and 7, oversized 0x0E len 258)
+    let rx = Array.zeroCreate<byte> 300
+    let ccLen4 = [| 0x0Euy; 0x02uy; 0x01uy; 0x03uy |]
+    let csLen5 = [| 0x0Fuy; 0x03uy; 0x00uy; 0x01uy; 0x05uy |]
+    let csLen7 = [| 0x0Fuy; 0x05uy; 0x00uy; 0x01uy; 0x05uy; 0x04uy; 0xFFuy |]
+    let ccOver = Array.init 258 (fun i -> if i = 0 then 0x0Euy elif i = 1 then 0xFFuy else 0uy)
+    for ev in [ ccLen4; csLen5; csLen7; ccOver ] do ctl.OnEvent ev
+    let n1 = dev.DataIn(0x81, rx, rx.Length)
+    check "neg intr IN delivers truncated 0x0E (len=4) rejected by framing"
+        (n1 = 4 && rx.[0] = 0x0Euy && btHciEventLen (int rx.[1]) = 4 && not (btHciCmdReplyValid (int rx.[0]) n1)) ""
+    let n2 = dev.DataIn(0x81, rx, rx.Length)
+    check "neg intr IN delivers truncated 0x0F (len=5) rejected by framing"
+        (n2 = 5 && rx.[0] = 0x0Fuy && btHciEventLen (int rx.[1]) = 5 && not (btHciCmdReplyValid (int rx.[0]) n2)) ""
+    let n3 = dev.DataIn(0x81, rx, rx.Length)
+    check "neg intr IN delivers overlong 0x0F (len=7) rejected by framing"
+        (n3 = 7 && rx.[0] = 0x0Fuy && btHciEventLen (int rx.[1]) = 7 && not (btHciCmdReplyValid (int rx.[0]) n3)) ""
+    let n4 = dev.DataIn(0x81, rx, rx.Length)
+    check "neg intr IN delivers oversized 0x0E (len=258) rejected by framing"
+        (n4 = 258 && rx.[0] = 0x0Euy && not (btHciCmdReplyValid (int rx.[0]) n4)) ""
+    check "neg valid 0x0E (5,6,257) and 0x0F (6) accepted by framing"
+        (btHciCmdReplyValid 0x0E 5 && btHciCmdReplyValid 0x0E 6 && btHciCmdReplyValid 0x0E 257 && btHciCmdReplyValid 0x0F 6) ""
+
+    // 2. Oversized ACL header (aclLen = 254 on 4-byte transfer)
+    let oversizedAclHdr = [| 0x42uy; 0x20uy; 0xFEuy; 0x00uy |]
+    check "neg btAclFrameLen rejects aclLen=254 against maxEvent=257" (btAclFrameLen 254 257 = -1) ""
+    let beforeSummary = dev.Summary()
+    check "neg DataOut buffers 4-byte oversized ACL header without dispatching"
+        (dev.DataOut(0x02, oversizedAclHdr, 4) = 4 && dev.Summary() = beforeSummary) ""
+    dev.PortReset()
+    check "neg PortReset clears buffered oversized ACL header" (ctrl 0x00 0x09 1 0 [||] = 0) ""
+    ctl.AclFromHost oversizedAclHdr
+    check "neg direct AclFromHost ignores truncated oversized ACL header" (dev.DataIn(0x81, rx, rx.Length) = UsbRc.NAK) ""
+    dev.BulkEvent oversizedAclHdr
+    let hdrBuf = Array.zeroCreate<byte> 4
+    let bn = dev.DataIn(0x82, hdrBuf, 4)
+    check "neg BulkEvent delivers 4-byte oversized ACL header rejected by btAclFrameLen"
+        (bn = 4 && btAclFrameLen (Le.u16 hdrBuf 2) 257 = -1 && dev.DataIn(0x82, rx, rx.Length) = UsbRc.NAK) ""
+
+    // 3. Split-frame L2CAP signaling negative tests
+    // Frame layout: ACL(4) + L2CAP(4, cid=1) + sig(4, code=8,id=0x47,len=4) + payload(4) = 16 bytes
+    let sigFrame =
+        [| 0x42uy; 0x20uy; 0x0Cuy; 0x00uy
+           0x08uy; 0x00uy; 0x01uy; 0x00uy
+           0x08uy; 0x47uy; 0x04uy; 0x00uy
+           0xDFuy; 0x9Buy; 0x57uy; 0x13uy |]
+    // Split DataOut across 3 fragments, detach before completing
+    check "neg split ACL/L2CAP DataOut part 1 buffered" (dev.DataOut(0x02, sigFrame.[0..2], 3) = 3 && dev.Summary() = beforeSummary) ""
+    check "neg split ACL/L2CAP DataOut part 2 buffered" (dev.DataOut(0x02, sigFrame.[3..9], 7) = 7 && dev.Summary() = beforeSummary) ""
+    dev.Detached()
+    check "neg Detached discards incomplete split ACL/L2CAP frame" (ctrl 0x00 0x09 1 0 [||] = 0 && dev.DataOut(0x02, sigFrame.[10..15], 6) = 6 && dev.Summary() = beforeSummary) ""
+    dev.Detached()
+    check "neg reconfigure after split discard" (ctrl 0x00 0x09 1 0 [||] = 0) ""
+    // Split BulkEvent read across 3 odd transfers reassembles full 16 bytes
+    dev.BulkEvent sigFrame
+    let p1 = Array.zeroCreate<byte> 3
+    let p2 = Array.zeroCreate<byte> 5
+    let p3 = Array.zeroCreate<byte> 16
+    let r1 = dev.DataIn(0x82, p1, 3)
+    let r2 = dev.DataIn(0x82, p2, 5)
+    let r3 = dev.DataIn(0x82, p3, 16)
+    let reassembled = Array.concat [ p1.[0..r1-1]; p2.[0..r2-1]; p3.[0..r3-1] ]
+    check "neg split BulkEvent L2CAP signaling reassembles exactly"
+        (r1 = 3 && r2 = 5 && r3 = 8 && reassembled = sigFrame &&
+         btL2capFrameValid reassembled.Length (Le.u16 reassembled 4) &&
+         btL2capSigAdvance 8 (Le.u16 reassembled 10) reassembled.Length = 16) ""
+    // Reject truncated / mismatched / split L2CAP signaling frames
+    check "neg L2CAP rejects truncated ACL (<8) and length mismatch"
+        (not (btL2capFrameValid 7 0) &&
+         not (btL2capFrameValid 16 7) &&
+         not (btL2capFrameValid 16 9)) ""
+    check "neg L2CAP sig rejects split header (len=11), oversized sigLen=5 on 16B, and truncated 2nd PDU"
+        (btL2capSigAdvance 8 4 11 = -1 &&
+         btL2capSigAdvance 8 5 16 = -1 &&
+         btL2capSigAdvance 8 4 20 = 16 &&
+         btL2capSigAdvance 16 1 20 = -1 &&
+         btL2capSigAdvance 16 0 19 = -1) ""
+    // Bulk-command mode split header resets cleanly on Detached()
+    let mutable bulkCmds = true
+    dev.SetBulkCommands(fun () -> bulkCmds)
+    check "neg bulk command split 2-byte header accepted without dispatch"
+        (dev.DataOut(0x02, [| 0x03uy; 0x0Cuy |], 2) = 2 && dev.DataIn(0x81, rx, rx.Length) = UsbRc.NAK) ""
+    dev.Detached()
+    bulkCmds <- false
+    check "neg Detached clears split bulk command header" (ctrl 0x00 0x09 1 0 [||] = 0 && dev.DataIn(0x81, rx, rx.Length) = UsbRc.NAK) ""
+    // Short HCI command (claims 5 param bytes, only 0 present) does not throw
+    ctl.Command [| 0x03uy; 0x0Cuy; 0x05uy |]
+    check "neg short HCI command completes without exception" (dev.DataIn(0x81, rx, rx.Length) = 6) ""
+
 [<EntryPoint>]
 let main _ =
     crypto ()
     (try radio () with ex -> check "radio" false (ex.ToString()))
     (try usbDevice () with ex -> check "usbDevice" false (ex.ToString()))
+    (try negativeFraming () with ex -> check "negativeFraming" false (ex.ToString()))
     Console.WriteLine(if failures = 0 then "ALL PASS" else $"{failures} FAILED")
     if failures = 0 then 0 else 1
