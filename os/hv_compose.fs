@@ -96,7 +96,7 @@ let private single (plan: Plan) (lease: HvDiskLease option) =
             hvMoveEdu plan.Edu child
             Some (boot, cpus, port, plan.Record, devices, plan.Edu, sound)
         | _ -> None
-    let id = spawnWithEndpointWiring "hv-vmm" 0 (heapSize 1048576L<bytes>) 0L<bytes> wire singleProc
+    let id = spawnWithEndpointWiring "hv-vmm" 0 (heapSize 4194304L<bytes>) 0L<bytes> wire singleProc
     if id = 0L<procidentity> then
         if shared <> 0L<procidentity> then hvReclaimBootMedia boot.Media shared
         putS "[HV] scoped VMM spawn failed\n"

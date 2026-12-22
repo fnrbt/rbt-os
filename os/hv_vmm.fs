@@ -2153,7 +2153,7 @@ let private vmAddVsock (vm: KPtr) (spec: HvVsockSpec) =
     if spec.GuestCid <= HvVsock.VSOCK_CID_HOST then
         putS "[HV] virtio-vsock: invalid guest CID\n"
         false
-    elif not (vmStartBackendSized vm hvVsockSlot hvVsockId hvVsockIrq 3 0L "hv-vsock" 4194304L<bytes> (fun _ -> Some spec)
+    elif not (vmStartBackendSized vm hvVsockSlot hvVsockId hvVsockIrq 3 0L "hv-vsock" 16777216L<bytes> (fun _ -> Some spec)
                 (fun (r, up, s) -> hvVsockProc r up hvVsockSlot s)) then false
     else
         let s = vioSlot vm hvVsockSlot
@@ -2174,7 +2174,7 @@ let private vmAddFs (vm: KPtr) (spec: HvFsSpec) =
             putS "[HV] virtio-fs: invalid backing allowlist\n"
             false
         | Some _ ->
-            if not (vmStartBackendSized vm hvFsSlot hvFsId hvFsIrq 2 0L "hv-fs" 2097152L<bytes> (fun _ -> Some spec)
+            if not (vmStartBackendSized vm hvFsSlot hvFsId hvFsIrq 2 0L "hv-fs" 8388608L<bytes> (fun _ -> Some spec)
                         (fun (r, up, s) -> hvFsProc r up hvFsSlot s)) then false
             else
                 let s = vioSlot vm hvFsSlot
