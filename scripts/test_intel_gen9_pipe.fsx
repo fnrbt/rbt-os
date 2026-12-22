@@ -171,6 +171,27 @@ check -1 (ddiBufOff 9 5)              // Gen9 out of range
 check 0x64500 (ddiBufOff 11 5)        // ICL DDI F
 check 0x64700 (ddiBufOff 13 7)        // DG2 D_XELPD
 check 0x64800 (ddiBufOff 12 8)        // TGL TC6
+// Wave 7: Gen9 cold-start, HDMI 300 MHz cap + scrambling disable, DDI_A_4_LANES, audio guards.
+check true (checkGen9Wave7Guards ())
+check 24 (rawclkFreqVal 9 false false)
+check ((19 <<< 16) ||| (1 <<< 11) ||| (4 <<< 26)) (rawclkFreqVal 12 false false)
+check false (hasMbusInit 9)
+check true (hasMbusInit 11)
+check false (shouldWritePipeChicken 9)
+check true (shouldWritePipeChicken 12)
+check 300000 (hdmiMaxTmds 9 600000 2)
+check 300000 (hdmiMaxTmds 9 0 2)
+check 594000 (hdmiMaxTmds 12 600000 2)
+check 0 (hdmiScrambleBits 9 true true)
+check 0x11 (hdmiScrambleBits 12 true true)
+check 0x80000016 (ddiBufCtrlVal 9 0 true 4 0x00000010 0 0)
+check 0x80000006 (ddiBufCtrlVal 9 0 true 4 -1 0 0)
+check 1 (audioPowerWellIdx 3)
+check 2 (audioPowerWellIdx 1)
+check 0x1234 (audioFreqCntrlVal 9 0x1234)
+check audFreqGen12Val (audioFreqCntrlVal 12 0x1234)
+check false (audioHasPinBufCtl 9)
+check true (audioHasPinBufCtl 12)
 // Wave 5: CFL/WHL/CML ULT/ULX/H/S PCI IDs map to the right KBL DP DDI_BUF_TRANS tables.
 for did, expectSku, expectT2Lv7 in
     [ 0x3EA0, 1, 0x4F   // WHL-U GT2
@@ -208,7 +229,7 @@ for sku in 0..2 do
         let b = sklDdiBufTransEntryFor true sku 0 1 lv
         if a <> b then diffs <- diffs + 1
     if diffs = 0 then failwithf "expected KBL vs SKL DP diffs for sku %d" sku
-printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK WA#1183 & rollback, 8.64 GHz VCO decode, TRANSCODER_EDP dispatch, DP_TP_CTL/STATUS & DDI_BUF_CTL dispatch, CFL/WHL/CML SKUs, SKL/KBL DDI_BUF_TRANS, dual/triple-pipe modeset, routes, MST rejection, lane faults and HPD debounce"
+printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK WA#1183 & rollback, 8.64 GHz VCO decode, TRANSCODER_EDP dispatch, DP_TP_CTL/STATUS & DDI_BUF_CTL dispatch, Gen9 cold-start/HDMI/DDI_A_4_LANES/audio guards, CFL/WHL/CML SKUs, SKL/KBL DDI_BUF_TRANS, dual/triple-pipe modeset, routes, MST rejection, lane faults and HPD debounce"
 
 if fsi.CommandLineArgs.Length > 1 then
     let mutable mn = 0

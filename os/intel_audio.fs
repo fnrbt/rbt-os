@@ -62,7 +62,7 @@ let audCfgNMask = (0xFF <<< 20) ||| (0xFFF <<< 4)
 let audCfgPixClkMask = 0xF <<< 16
 let audMCtsProgEnable = 1 <<< 20
 let audMCtsValueIndex = 1 <<< 21
-let audFreqGen12 = (2 <<< 14) ||| (1 <<< 4)          // 8T, PULLCLKS 0, BCLK 96 MHz
+let audFreqGen12 = IntelScanout.audFreqGen12Val          // 8T, PULLCLKS 0, BCLK 96 MHz
 let audOutEn (t: int) = 4 <<< (4 * t)
 let audEldValid (t: int) = 1 <<< (4 * t)
 
@@ -76,13 +76,14 @@ type DisplayAudio =
       Eld: int array
       EldLength: int array
       mutable PowerRefs: int
+      mutable FreqCntrl: int
       mutable Initialized: bool }
 
 let displayAudioState wire =
     { Wire = wire; Slots = [| -1; -1; -1; -1 |]
       Clocks = Array.zeroCreate 4; Tmds = Array.zeroCreate 4; Rates = Array.zeroCreate 4
       Eld = Array.zeroCreate (4 * adEldMax); EldLength = Array.zeroCreate 4
-      PowerRefs = 0; Initialized = false }
+      PowerRefs = 0; FreqCntrl = -1; Initialized = false }
 
 let adEdid (s: int) (i: int) = mdEdidAt s i
 
@@ -221,11 +222,15 @@ let private adNotify (a: DisplayAudio) (port: int) =
     endpointTrySend a.Wire.Send (adEvNotify ||| (port <<< 8)) |> ignore
 
 // intel_audio_component_init + cdclk_change_post: AUD_FREQ_CNTRL value to
-// restore at get_power; AUD_TS_CDCLK M/N on display 13+.
+// restore at get_power (BIOS value on Gen9..11, AUD_FREQ_GEN12 on Gen12+);
+// AUD_TS_CDCLK M/N on display 13+.
 let private adInitOnce (a: DisplayAudio) =
     if not a.Initialized then
         a.Initialized <- true
-        if (mdI ()).DisplayVer >= 13 && mdCdclk > 0 then
+        let ver = (mdI ()).DisplayVer
+        let saved = if ver >= 12 then audFreqGen12 else intelRd (regAudFreqCntrl * 1<regoff>)
+        a.FreqCntrl <- IntelScanout.audioFreqCntrlVal ver saved
+        if ver >= 13 && mdCdclk > 0 then
             intelWr (regAudTsCdclkN * 1<regoff>) (mdCdclk * 60 / 24000)
             intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
 
@@ -233,7 +238,7 @@ let private adInitOnce (a: DisplayAudio) =
 // pipe/transcoder p.  clk = pixel clock (kHz).
 let mdAudioOn (a: DisplayAudio) (s: int) (p: int) (clk: int) =
     let k = moKind.[s]
-    if a.Wire.Send <> 0L<sendendpoint> && p >= 0 && p < 4
+    if a.Wire.Send <> 0L<sendendpoint> && p >= 0 && p < (mdI ()).Pipes
        && (k = 1 || k = 2) && a.Slots.[p] < 0 && adSinkHasAudio s = 1 then
         adInitOnce a
         a.Clocks.[p] <- clk
@@ -282,15 +287,19 @@ let private adTrOfPort (a: DisplayAudio) (port: int) =
     r
 
 // Audio power: PW_3 on display 12 (tgl_pwdoms_pw_3), PW_2 on display 13
-// (xelpd_pwdoms_pw_2) hold POWER_DOMAIN_AUDIO_PLAYBACK.
+// (xelpd_pwdoms_pw_2) and display 9 (skl_power_wells_main) hold
+// POWER_DOMAIN_AUDIO_PLAYBACK.  AUD_PIN_BUF_CTL is Gen12+ only.
 let private adPowerGet (a: DisplayAudio) =
-    let idx = if (mdI ()).PowerWells = pwTgl then 2 else 1
+    let ver = (mdI ()).DisplayVer
+    let idx = IntelScanout.audioPowerWellIdx (mdI ()).PowerWells
     let _ = mdWellOn regPwrCtl idx
     let _ = mdWaitFusePg (idx + 1)
     adInitOnce a
     if a.PowerRefs = 0 then
-        intelWr (regAudFreqCntrl * 1<regoff>) audFreqGen12
-        mdRmw regAudPinBufCtl 0 (1 <<< 31)
+        if a.FreqCntrl <> -1 then
+            intelWr (regAudFreqCntrl * 1<regoff>) a.FreqCntrl
+        if IntelScanout.audioHasPinBufCtl ver then
+            mdRmw regAudPinBufCtl 0 (1 <<< 31)
     a.PowerRefs <- a.PowerRefs + 1
 
 let private adReply (a: DisplayAudio) port t =

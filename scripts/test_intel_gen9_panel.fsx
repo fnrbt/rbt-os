@@ -271,7 +271,16 @@ check 1 (sklSkuOf 0x3EA9)
 check 1 (sklSkuOf 0x9B41)
 check 2 (sklSkuOf 0x87CA)
 check 0 (sklSkuOf 0x9BC5)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, lost route and failed posting reads"
+// Wave 7: DDI_A_4_LANES preservation on Gen9 eDP port A (0x64000) across enable/retrain.
+check 0x80000016 (ddiBufCtrlVal 9 0 true 4 0x00000010 0 0)
+check 0x81000016 (ddiBufCtrlVal 9 0 true 4 0x80000016 (1 <<< 24) 0)
+check 0x80000002 (ddiBufCtrlVal 9 0 true 2 0x00000002 0 0)
+check 0x80000006 (ddiBufCtrlVal 9 0 true 4 -1 0 0)
+check 0x80000006 (ddiBufCtrlVal 9 1 true 4 0x00000010 0 0)
+check 24 (rawclkFreqVal 9 false false)
+check 300000 (hdmiMaxTmds 9 600000 2)
+check 0 (hdmiScrambleBits 9 true true)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then

@@ -65,10 +65,9 @@ let mdFindVic (s: int) (m: int) =
     vic
 
 // Max TMDS clock for an HDMI/DVI sink (HF-VSDB, else HDMI 1.4 340 MHz, DVI
-// single link 165 MHz), capped at the combo PHY's 594 MHz.
+// single link 165 MHz), capped at 300 MHz on Gen9 or 594 MHz on Gen10+.
 let mdMaxTmds (s: int) =
-    let sink = if mdSinkMaxTmds.[s] > 0 then mdSinkMaxTmds.[s] elif moKind.[s] = 2 then 340000 else 165000
-    gpuMin sink 594000
+    IntelScanout.hdmiMaxTmds (mdI ()).DisplayVer mdSinkMaxTmds.[s] moKind.[s]
 
 let mdModeFits (s: int) (m: int) =
     let clk = mdModeClk s m
@@ -372,7 +371,8 @@ let mdPipeSetup (s: int) (p: int) (m: int) =
     if moLimited.[s] = 1 then mdCscLimited p else intelWr ((regCsc p 0x28) * 1<regoff>) 0
     let lt = (mdModeAt s m mfHtot * 8000 + mpClk.[p] - 1) / mpClk.[p]
     intelWr ((regWmLinetime p) * 1<regoff>) (gpuMin 0x1FF lt)
-    intelWr ((regPipeChicken p) * 1<regoff>) (mdI ()).PipeChicken
+    if IntelScanout.shouldWritePipeChicken (mdI ()).DisplayVer then
+        intelWr ((regPipeChicken p) * 1<regoff>) (mdI ()).PipeChicken
 
 let mdSyncBits (s: int) (m: int) =
     let f = mdModeAt s m mfFlags
@@ -381,19 +381,19 @@ let mdSyncBits (s: int) (m: int) =
 // TRANS_DDI_FUNC_CTL: port select (port+1) << 27, mode 24:26 (HDMI 0,
 // DVI 1, DP SST 2), sync polarity, DP lane count, HDMI scrambling bits.
 let mdFuncCtl (s: int) (m: int) =
+    let ver = (mdI ()).DisplayVer
     if mdHas featSklDpll = 1 then
         let mode = if moIsDp s = 1 then 2 elif moKind.[s] = 3 then 1 else 0
         let pipe = if moPipe.[s] >= 0 then moPipe.[s] else 0
         let lanes = if mode = 2 then moLanes.[s] else 0
         let f = IntelScanout.sklFuncCtl pipe (moPort s) mode lanes (mdModeAt s m mfFlags)
-        let scr = if mode = 0 && moScramble.[s] = 1 then (1 <<< 4) ||| 1 else 0
+        let scr = IntelScanout.hdmiScrambleBits ver (mode = 0) (moScramble.[s] = 1)
         if f >= 0 then f ||| scr else 0
     else
     let bse = ((moPort s + 1) <<< 27) ||| (mdSyncBits s m)
     if moIsDp s = 1 then bse ||| (2 <<< 24) ||| ((moLanes.[s] - 1) <<< 1)
     elif moKind.[s] = 3 then bse ||| (1 <<< 24)
-    elif moScramble.[s] = 1 then bse ||| (1 <<< 4) ||| 1
-    else bse
+    else bse ||| IntelScanout.hdmiScrambleBits ver true (moScramble.[s] = 1)
 
 let mdTransOn (s: int) (p: int) (m: int) =
     intelWr ((mdTrReg s p 0x60404) * 1<regoff>) 0                           // FUNC_CTL2
@@ -503,13 +503,14 @@ let mdDdiBufOn (s: int) =
     let port = moPort s
     let buf = mdRegDdiBuf port
     if buf >= 0 then
-        let v = if moIsDp s = 1 then (1 <<< 31) ||| ((moLanes.[s] - 1) <<< 1) else (1 <<< 31)
+        let cur = intelRd (buf * 1<regoff>)
         let emp =
-            if mdHas featSklBufTrans = 1 && moIsDp s = 1 then
-                (intelRd (buf * 1<regoff>)) &&& IntelScanout.sklDdiBufEmpMask
+            if mdHas featSklBufTrans = 1 && moIsDp s = 1 && cur <> -1 then
+                cur &&& IntelScanout.sklDdiBufEmpMask
             else 0
         let tcb = mdPhyBufBits s
-        intelWr (buf * 1<regoff>) (v ||| emp ||| tcb)
+        let v = IntelScanout.ddiBufCtrlVal (mdI ()).DisplayVer port (moIsDp s = 1) moLanes.[s] cur emp tcb
+        intelWr (buf * 1<regoff>) v
         let _ = mdWait buf (1 <<< 7) 0 600
         ()
 
@@ -733,7 +734,7 @@ let mdEnableOn (s: int) (p: int) (m: int) =
     moVic.[s] <- mdFindVic s m
     moLimited.[s] <- if moKind.[s] <> 3 && moKind.[s] <> 4 && moVic.[s] > 1 then 1 else 0
     if moIsDp s = 0 then moRate.[s] <- mdModeClk s m
-    moScramble.[s] <- if moIsDp s = 0 && moRate.[s] > 340000 then 1 else 0
+    moScramble.[s] <- if moIsDp s = 0 && (mdI ()).DisplayVer >= 10 && moRate.[s] > 340000 then 1 else 0
     let pw = mdPipeWellOn p
     if pw = 0 then putS "[MODESET] pipe power well TIMEOUT\n"
     mdEnsureCdclk mpClk.[p] moRate.[s]
