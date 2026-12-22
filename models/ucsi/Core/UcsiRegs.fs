@@ -5,7 +5,8 @@
 module FakeUcsi.UcsiRegs
 
 // ---------------------------------------------------------------------------
-// 48-byte OPM/PPM Mailbox Layout (UCSI 1.2 Section 4.2, Table 4-1)
+// OPM/PPM Mailbox Layout (UCSI 1.2 Section 4.2, Table 4-1).  UCSI 2.0 grew both
+// messages to 256 bytes, which moves MESSAGE_OUT (Linux: UCSIv2_MESSAGE_OUT).
 // ---------------------------------------------------------------------------
 
 [<Literal>]
@@ -25,6 +26,12 @@ let OffMessageIn = 0x10        // 16 bytes (PPM -> OPM)
 let OffMessageOut = 0x20       // 16 bytes (OPM -> PPM)
 [<Literal>]
 let MessageLen = 16
+[<Literal>]
+let OffMessageOutV2 = 0x110    // 256 bytes (OPM -> PPM)
+[<Literal>]
+let MessageLenV2 = 256
+[<Literal>]
+let MailboxSizeV2 = 528
 
 [<Literal>]
 let Version12 = 0x0120us       // UCSI 1.2
@@ -123,9 +130,10 @@ let AckConnectorChange = 0x0001_0000UL
 [<Literal>]
 let AckCommandComplete = 0x0002_0000UL
 
-// CONNECTOR_RESET arguments
+// CONNECTOR_RESET CONTROL bit 23.  UCSI 1.0: 1 = hard reset.  Removed in 1.1
+// (every reset is a hard reset).  Since 2.0: 0 = hard reset, 1 = data reset.
 [<Literal>]
-let ConnectorResetHard = 0x0080_0000UL // CONTROL bit 23
+let ConnectorResetData = 0x0080_0000UL
 
 // ---------------------------------------------------------------------------
 // Notification Enable Bits (CONTROL[31:16] of SET_NOTIFICATION_ENABLE)
@@ -223,13 +231,13 @@ let ConCapFlagProvider = 0x01uy
 [<Literal>]
 let ConCapFlagConsumer = 0x02uy
 [<Literal>]
-let ConCapFlagSwapToDfp = 0x04uy      // UCSI 2.0
+let ConCapFlagSwapToDfp = 0x04uy      // UCSI 1.1
 [<Literal>]
-let ConCapFlagSwapToUfp = 0x08uy      // UCSI 2.0
+let ConCapFlagSwapToUfp = 0x08uy      // UCSI 1.1
 [<Literal>]
-let ConCapFlagSwapToSrc = 0x10uy      // UCSI 2.0
+let ConCapFlagSwapToSrc = 0x10uy      // UCSI 1.1
 [<Literal>]
-let ConCapFlagSwapToSnk = 0x20uy      // UCSI 2.0
+let ConCapFlagSwapToSnk = 0x20uy      // UCSI 1.1
 
 // ---------------------------------------------------------------------------
 // SET_UOM / SET_UOR / SET_PDM / SET_PDR role bits (CONTROL[25:23])
@@ -307,7 +315,7 @@ let ConStatPartnerTypeAudio = 6us
 let ConStatPartnerTypeShift = 13
 
 [<Literal>]
-let ConStatSinkPathEnabled = 0x40uy   // UCSI 2.0 byte 8 bit 6
+let ConStatSinkPathEnabled = 0x80uy   // UCSI 2.0 status bit 87: byte 10 bit 7
 
 // ---------------------------------------------------------------------------
 // GET_CABLE_PROPERTY flags (byte 3)

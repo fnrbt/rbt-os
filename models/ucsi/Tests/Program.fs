@@ -30,10 +30,11 @@ let private runTest (name: string) (fn: unit -> unit) =
 let private cmdPpmReset = uint64 CmdPpmReset
 let private cmdCancel = uint64 CmdCancel
 
-let private cmdConnectorReset (con: int) (hard: bool) =
+/// Raw CONTROL bit 23, encoded per version like ucsi_reset_connector().
+let private cmdConnectorReset (con: int) (bit23: bool) =
     uint64 CmdConnectorReset
     ||| ((uint64 (con &&& 0x7F)) <<< 16)
-    ||| (if hard then ConnectorResetHard else 0UL)
+    ||| (if bit23 then ConnectorResetData else 0UL)
 
 let private cmdAckCcCi (ackCi: bool) (ackCc: bool) =
     uint64 CmdAckCcCi
@@ -130,7 +131,7 @@ let main _argv =
     printfn "=== FakeUcsi Behavioral Tests ==="
 
     // 1. Mailbox layout & versions
-    runTest "Mailbox 48-byte layout and UCSI 1.2 / 2.0 versions" (fun () ->
+    runTest "UCSI 1.2 48-byte mailbox layout and UCSI 1.2 / 2.0 versions" (fun () ->
         let c12 = UcsiController(Version12, 2)
         let snap12 = c12.GetMailboxSnapshot()
         assertEq MailboxSize snap12.Length "Mailbox must be 48 bytes"
@@ -203,7 +204,7 @@ let main _argv =
         assertEq 0x0300us (readU16Le m 12) "bcdPDVersion = 3.0"
         assertEq 0x0130us (readU16Le m 14) "bcdTypeCVersion = 1.3")
 
-    runTest "GET_CONNECTOR_CAPABILITY returns 2 bytes in UCSI 1.2 and 4 bytes with swaps in UCSI 2.0" (fun () ->
+    runTest "GET_CONNECTOR_CAPABILITY returns 2 bytes in UCSI 1.2 and 4 bytes in UCSI 2.0, both with swaps" (fun () ->
         let c12, _ = initController Version12 2
         let cci12 = c12.ExecuteControl(cmdGetConCap 1)
         assertEq 2 (cciDataLength cci12) "UCSI 1.2 length = 2"
@@ -212,6 +213,8 @@ let main _argv =
         assertTrue ((m12.[0] &&& ConCapOpAltMode) <> 0uy) "Alt-Mode supported"
         assertTrue ((m12.[1] &&& ConCapFlagProvider) <> 0uy) "Provider supported"
         assertTrue ((m12.[1] &&& ConCapFlagConsumer) <> 0uy) "Consumer supported"
+        // Linux: UCSI_CONCAP_SWAP_TO_*_V1_1, bits 10-13
+        assertEq 0x3Cuy (m12.[1] &&& 0xFCuy) "Swap capabilities reported since UCSI 1.1"
 
         let c20, _ = initController Version20 2
         let cci20 = c20.ExecuteControl(cmdGetConCap 2)
@@ -272,7 +275,9 @@ let main _argv =
         assertEq 0us (flags1 &&& ConStatPowerDirProvider) "Sink when dock provides power"
         assertTrue ((flags1 &&& ConStatPartnerFlagUsb) <> 0us) "Partner USB flag"
         assertTrue ((flags1 &&& ConStatPartnerFlagAltMode) <> 0us) "Partner Alt-Mode flag"
-        assertTrue ((s1.[8] &&& ConStatSinkPathEnabled) <> 0uy) "UCSI 2.0 SinkPathEnabled"
+        // struct ucsi_connector status bit 87 (UCSI_CONSTAT_SINK_PATH_STATUS_V2_0)
+        assertEq 0x80uy s1.[10] "UCSI 2.0 sink path enabled = bit 87, normal orientation = bit 86 clear"
+        assertEq 0uy s1.[8] "Nothing but BC status in byte 8"
         // Preferred 20V contract negotiated -> RDO object position 4
         let rdo = readU32Le s1 4
         assertEq 4u ((rdo >>> 28) &&& 0x7u) "RDO selects PDO 4 (20V)"
@@ -372,6 +377,12 @@ let main _argv =
             ignore (ctrl.ExecuteControl(cmdGetCurrentCam 1))
             assertEq 0uy (readMsgIn ctrl 1).[0] "GET_CURRENT_CAM = 0"
 
+        // As ucsi_displayport_configure() sends it: the whole Configure VDO
+        // (pin D, HBR3 signalling, UFP_U as DFP_D), or only the pin mask
+        for (vdo, pin) in [| (0x0805u, DpPinD); (0x1006u, DpPinE); (uint32 DpPinC, DpPinC) |] do
+            assertEq 0u (ctrl.ExecuteControl(cmdSetNewCam 1 true 0 vdo) &&& CciError) "Configure VDO accepted"
+            assertEq pin (ctrl.GetDpPinAssignment 1) "Pin taken from the Configure VDO"
+
         // Invalid pin assignment rejected
         let badPin = ctrl.ExecuteControl(cmdSetNewCam 1 true 0 0x40u)
         assertTrue ((badPin &&& CciError) <> 0u) "Unsupported pin fails"
@@ -469,26 +480,31 @@ let main _argv =
         assertTrue ((p2.[3] &&& CableFlagActive) <> 0uy) "Active cable"
         assertTrue ((p2.[3] &&& CableFlagConfigurableDir) <> 0uy) "Configurable direction")
 
-    // 10. CONNECTOR_RESET (data vs hard)
-    runTest "CONNECTOR_RESET exits alt-mode and hard reset drops contract to 5V" (fun () ->
-        let ctrl, _ = initController Version12 2
+    // 10. CONNECTOR_RESET.  Linux ucsi_reset_connector(): before 2.0 there is no
+    // data reset and bit 23 is not sent; from 2.0 on bit 23 = data reset.
+    runTest "CONNECTOR_RESET: UCSI 2.0 bit 23 selects a data reset, clear is a hard reset" (fun () ->
+        let ctrl, _ = initController Version20 2
         assertTrue (ctrl.Plug(1, PartnerConfig.DefaultPdDock)) "Plug dock (20V)"
-        assertEq 20000 (ctrl.GetNegotiatedMv 1) "Initially 20V"
         ignore (ctrl.ExecuteControl(cmdSetNewCam 1 true 0 (uint32 DpPinD <<< 8)))
         assertEq 0 (ctrl.GetActiveCam 1) "DP active"
 
-        // Data reset exits alt-mode but keeps 20V PD contract
-        ignore (ctrl.ExecuteControl(cmdConnectorReset 1 false))
+        ignore (ctrl.ExecuteControl(cmdConnectorReset 1 true))
         assertEq -1 (ctrl.GetActiveCam 1) "Data reset exited alt-mode"
         assertEq 20000 (ctrl.GetNegotiatedMv 1) "Data reset kept 20V contract"
 
-        // Hard reset renegotiates back to 5V
         ignore (ctrl.ExecuteControl(cmdSetNewCam 1 true 0 (uint32 DpPinE <<< 8)))
-        ignore (ctrl.ExecuteControl(cmdConnectorReset 1 true))
+        ignore (ctrl.ExecuteControl(cmdConnectorReset 1 false))
         assertEq -1 (ctrl.GetActiveCam 1) "Hard reset exited alt-mode"
         assertEq 5000 (ctrl.GetNegotiatedMv 1) "Hard reset renegotiated 5V"
         ignore (ctrl.ExecuteControl(cmdGetConStatus 1))
         assertTrue ((readU16Le (readMsgIn ctrl 9) 0 &&& NtfyPdResetComplete) <> 0us) "PD_RESET_COMPLETE set")
+
+    runTest "CONNECTOR_RESET: UCSI 1.2 has only the hard reset" (fun () ->
+        for bit23 in [| false; true |] do
+            let ctrl, _ = initController Version12 2
+            assertTrue (ctrl.Plug(1, PartnerConfig.DefaultPdDock)) "Plug dock (20V)"
+            ignore (ctrl.ExecuteControl(cmdConnectorReset 1 bit23))
+            assertEq 5000 (ctrl.GetNegotiatedMv 1) "Reset renegotiated 5V")
 
     // 11. Fault injection & GET_ERROR_STATUS recovery
     runTest "Fault injection: command error, unknown command, overcurrent, hard reset, and recovery" (fun () ->
@@ -529,7 +545,7 @@ let main _argv =
         assertTrue ((refuseCci &&& CciError) <> 0u) "Cannot become source during overcurrent"
         ignore (ctrl.ExecuteControl(cmdGetErrorStatus))
         // Recover via hard CONNECTOR_RESET
-        ignore (ctrl.ExecuteControl(cmdConnectorReset 1 true))
+        ignore (ctrl.ExecuteControl(cmdConnectorReset 1 false))
         assertEq 5000 (ctrl.GetNegotiatedMv 1) "5V restored after hard reset recovery"
 
         // Hard reset fault injection
@@ -558,6 +574,76 @@ let main _argv =
         ctrl.WriteU64(OffControl, cmdGetCapability)
         assertTrue ((ctrl.ReadU32 OffCci &&& CciCommandComplete) <> 0u) "qword write executes command"
         assertEq 16 (cciDataLength (ctrl.ReadU32 OffCci)) "GET_CAPABILITY returned 16 bytes")
+
+    // 13. Changes caused by a command are reported once the OPM acknowledged it
+    // (ucsi_dr_swap / ucsi_pr_swap wait for this event, or fail after 5 s).
+    runTest "Role swaps, resets and alternate mode changes raise a connector change after the ACK" (fun () ->
+        let cases =
+            [| "SET_UOR", cmdSetUor 1 (UorUfp ||| UorAcceptDrSwap), NtfyPartnerChange
+               "SET_PDR", cmdSetPdr 1 (PdrProvider ||| PdrAcceptPrSwap), NtfyPowerDirChange
+               "SET_NEW_CAM", cmdSetNewCam 1 true 0 (uint32 DpPinC), NtfyCamChange
+               "CONNECTOR_RESET", cmdConnectorReset 1 false, NtfyPdResetComplete |]
+        for (name, cmd, bit) in cases do
+            let ctrl, getIrqs = initController Version20 2
+            ignore (ctrl.ExecuteControl(cmdAckCcCi false true))
+            assertTrue (ctrl.Plug(1, PartnerConfig.DefaultPdDock)) "Plug dock"
+            ignore (ctrl.ExecuteControl(cmdGetConStatus 1))
+            ignore (ctrl.ExecuteControl(cmdAckCcCi true true))
+            let cci = ctrl.ExecuteControl cmd
+            assertEq 0u (cci &&& CciError) (name + " accepted")
+            ctrl.Tick()
+            assertEq cci (ctrl.ReadCci()) (name + ": completion must survive until its ACK")
+            ignore (ctrl.ExecuteControl(cmdAckCcCi false true))
+            let before = getIrqs ()
+            ctrl.Tick()
+            assertEq (before + 1) (getIrqs ()) (name + " raises an event")
+            assertEq 1 (cciConnector (ctrl.ReadCci())) (name + " event names connector 1")
+            assertTrue ((ctrl.ReadCci() &&& CciAckCommand) <> 0u) (name + ": ACK indicator still readable next to the event")
+            ignore (ctrl.ExecuteControl(cmdGetConStatus 1))
+            assertTrue ((readU16Le (readMsgIn ctrl 16) 0 &&& bit) <> 0us) (name + " change bit reported")
+            ignore (ctrl.ExecuteControl(cmdAckCcCi true true))
+            let settled = getIrqs ()
+            ctrl.Tick()
+            assertEq settled (getIrqs ()) (name + " reported once"))
+
+    // 14. A change between GET_CONNECTOR_STATUS and its ACK_CC_CI
+    runTest "ACK_CC_CI keeps changes that arrived after the status was read" (fun () ->
+        let ctrl, _ = initController Version20 2
+        ignore (ctrl.ExecuteControl(cmdAckCcCi false true))
+        assertTrue (ctrl.Plug(1, PartnerConfig.DefaultPdDock)) "Plug"
+        ignore (ctrl.ExecuteControl(cmdGetConStatus 1))
+        ignore (ctrl.ExecuteControl(cmdAckCcCi true true))
+        assertTrue (ctrl.Unplug 1) "Unplug"
+        ignore (ctrl.ExecuteControl(cmdGetConStatus 1))
+        assertEq 0us (readU16Le (readMsgIn ctrl 16) 2 &&& ConStatConnected) "OPM read: disconnected"
+        assertTrue (ctrl.Plug(1, PartnerConfig.DefaultPdDock)) "Plug before the ACK"
+        ignore (ctrl.ExecuteControl(cmdAckCcCi true true))
+        ctrl.Tick()
+        assertEq 1 (cciConnector (ctrl.ReadCci())) "Second change signalled"
+        ignore (ctrl.ExecuteControl(cmdGetConStatus 1))
+        let m = readMsgIn ctrl 16
+        assertTrue ((readU16Le m 0 &&& NtfyConnectChange) <> 0us) "CONNECT_CHANGE not lost"
+        assertTrue ((readU16Le m 2 &&& ConStatConnected) <> 0us) "Connected")
+
+    // 15. ucsi_read_error() decodes exactly one error bit
+    runTest "GET_ERROR_STATUS reports the failed command, not an earlier fault" (fun () ->
+        let ctrl, _ = initController Version20 2
+        assertTrue (ctrl.Plug(1, PartnerConfig.DefaultPdDock)) "Plug"
+        assertTrue (ctrl.InjectOvercurrent 1) "Overcurrent"
+        ctrl.InjectCommandError ErrCcCommError
+        assertTrue ((ctrl.ExecuteControl cmdGetCapability &&& CciError) <> 0u) "Command fails"
+        ignore (ctrl.ExecuteControl cmdGetErrorStatus)
+        assertEq ErrCcCommError (readU16Le (readMsgIn ctrl 16) 0) "Only the command's error")
+
+    // 16. UCSI 2.0 mailbox
+    runTest "UCSI 2.0 mailbox has 256-byte messages with MESSAGE_OUT at 272" (fun () ->
+        let c = UcsiController(Version20, 1)
+        assertEq 528 (c.GetMailboxSnapshot().Length) "Mailbox size"
+        let payload = Array.init 256 (fun i -> byte (i ^^^ 0x5A))
+        c.Write(272, payload)
+        assertEq payload (c.Read(272, 256)) "MESSAGE_OUT round-trip"
+        c.Write(OffMessageIn, payload)
+        assertEq (Array.zeroCreate<byte> 256) (c.Read(OffMessageIn, 256)) "MESSAGE_IN is read-only over its full length")
 
     printfn "=== Summary: %d passed, %d failed ===" passed failed
     if failed = 0 then 0 else 1

@@ -1,7 +1,7 @@
 /// UCSI 1.2 / 2.0 Platform Policy Manager (PPM) hardware model for multi-port
 /// USB Type-C Power Delivery and VESA DisplayPort Alt-Mode (SVID 0xFF01).
 ///
-/// Implements the 48-byte OPM/PPM mailbox, all standard UCSI commands
+/// Implements the OPM/PPM mailbox (48 bytes, 528 from UCSI 2.0 on), all standard UCSI commands
 /// (0x01..0x13), async connector-change notifications with IRQ callbacks,
 /// ACK_CC_CI handshakes, PDO advertisement (5V/9V/15V/20V), DP Alt-Mode pin
 /// assignments (C/D/E) + HPD notifications, cable properties, and fault
@@ -124,6 +124,8 @@ type ConnectorState(index1Based: int) =
     member _.Index = index1Based
     member val Connected = false with get, set
     member val StatusChange = 0us with get, set
+    /// StatusChange bits the OPM has been told about; ACK_CC_CI clears only these.
+    member val ReportedChange = 0us with get, set
     member val PowerOpMode = ConStatOpModeNone with get, set
     member val IsProvider = false with get, set          // Local port power direction (true=Source, false=Sink)
     member val IsDfp = true with get, set                // Local port data role (true=DFP, false=UFP)
@@ -198,7 +200,9 @@ type UcsiController(version: uint16, connectorCount: int) =
             raise (ArgumentOutOfRangeException("connectorCount", "Connector count must be 1..127"))
 
     let gate = obj ()
-    let mailbox = Array.zeroCreate<byte> MailboxSize
+    let mailbox = Array.zeroCreate<byte> (if version >= Version20 then MailboxSizeV2 else MailboxSize)
+    let messageLen = if version >= Version20 then MessageLenV2 else MessageLen
+    let offMessageOut = if version >= Version20 then OffMessageOutV2 else OffMessageOut
     let ports = Array.init connectorCount (fun i -> ConnectorState(i + 1))
     let pendingChanges = ResizeArray<int>()
 
@@ -217,7 +221,7 @@ type UcsiController(version: uint16, connectorCount: int) =
         writeU16Le mailbox OffReserved 0us
 
     let clearMessageIn () =
-        Array.Clear(mailbox, OffMessageIn, MessageLen)
+        Array.Clear(mailbox, OffMessageIn, messageLen)
 
     let setCci (v: uint32) =
         writeU32Le mailbox OffCci v
@@ -241,26 +245,29 @@ type UcsiController(version: uint16, connectorCount: int) =
         if not (pendingChanges.Contains con1Based) then
             pendingChanges.Add con1Based
 
+    /// Reports the next queued connector change.  COMMAND_COMPLETE / ERROR
+    /// await ACK_CC_CI(ACK_COMMAND_COMPLETE) first.  An ACK_COMMAND indicator
+    /// stays set next to the connector number: the OPM may not have read the
+    /// CCI of its ACK_CC_CI yet, and would time out if it vanished.
     let surfaceNextConnectorChange () =
-        if not busy && activeConnectorChange = 0 && pendingChanges.Count > 0 then
+        // changes the OPM read together with an earlier one need no second report
+        pendingChanges.RemoveAll(fun con -> ports.[con - 1].StatusChange = 0us) |> ignore
+        let cmdRespPending = (getCci () &&& (CciCommandComplete ||| CciError)) <> 0u
+        if not busy && not cmdRespPending && activeConnectorChange = 0 && pendingChanges.Count > 0 then
             let nextCon = pendingChanges.[0]
             pendingChanges.RemoveAt 0
             activeConnectorChange <- nextCon
-            setCci (makeCci nextCon 0 0u)
+            let port = ports.[nextCon - 1]
+            port.ReportedChange <- port.StatusChange
+            setCci (makeCci nextCon 0 (getCci () &&& CciAckCommand))
             fireIrq ()
 
     let raisePortEvent (port: ConnectorState) (changeBits: uint16) =
         port.StatusChange <- port.StatusChange ||| changeBits
+        port.ReportedChange <- port.ReportedChange &&& ~~~changeBits   // happened again: report again
         if (changeBits &&& notificationMask) <> 0us then
-            // COMMAND_COMPLETE / ERROR await ACK_CC_CI(ACK_COMMAND_COMPLETE);
-            // ACK_COMMAND and RESET_COMPLETE leave the PPM idle for new events.
-            let cmdRespPending = (getCci () &&& (CciCommandComplete ||| CciError)) <> 0u
-            if busy || activeConnectorChange <> 0 || cmdRespPending then
-                enqueueConnectorChange port.Index
-            else
-                activeConnectorChange <- port.Index
-                setCci (makeCci port.Index 0 0u)
-                fireIrq ()
+            enqueueConnectorChange port.Index
+            surfaceNextConnectorChange ()
 
     let completeCommand (dataLen: int) (extraFlags: uint32) =
         busy <- false
@@ -269,8 +276,10 @@ type UcsiController(version: uint16, connectorCount: int) =
         if (notificationMask &&& NtfyCmdComplete) <> 0us then
             fireIrq ()
 
+    /// GET_ERROR_STATUS describes the command that just failed, not faults
+    /// left over from earlier.
     let completeError (errBits: uint16) =
-        errorStatus <- errorStatus ||| errBits
+        errorStatus <- errBits
         clearMessageIn ()
         busy <- false
         setCci (makeCci activeConnectorChange 0 (CciError ||| CciCommandComplete))
@@ -289,6 +298,7 @@ type UcsiController(version: uint16, connectorCount: int) =
         pendingControl <- 0UL
         for p in ports do
             p.StatusChange <- 0us
+            p.ReportedChange <- 0us
         setCci CciResetComplete
         fireIrq ()
 
@@ -305,7 +315,7 @@ type UcsiController(version: uint16, connectorCount: int) =
 
     let handleConnectorReset (ctrl: uint64) =
         let con = int ((ctrl >>> 16) &&& 0x7FUL)
-        let isHard = (ctrl &&& ConnectorResetHard) <> 0UL
+        let isHard = version < Version20 || (ctrl &&& ConnectorResetData) = 0UL
         match getPort con with
         | None -> completeError ErrNonExistentConnector
         | Some p ->
@@ -321,10 +331,11 @@ type UcsiController(version: uint16, connectorCount: int) =
                     p.NegotiatedMv <- 0
                     p.NegotiatedMa <- 0
                     p.Rdo <- 0u
-                p.StatusChange <- p.StatusChange ||| NtfyPdResetComplete ||| NtfyCamChange ||| NtfyPwrLevelChange ||| NtfyPwrOpmodeChange
+                completeCommand 0 0u
+                raisePortEvent p (NtfyPdResetComplete ||| NtfyCamChange ||| NtfyPwrLevelChange ||| NtfyPwrOpmodeChange)
             else
-                p.StatusChange <- p.StatusChange ||| NtfyCamChange ||| NtfyPartnerChange
-            completeCommand 0 0u
+                completeCommand 0 0u
+                raisePortEvent p (NtfyCamChange ||| NtfyPartnerChange)
 
     let handleAckCcCi (ctrl: uint64) =
         let ackCi = (ctrl &&& AckConnectorChange) <> 0UL
@@ -332,13 +343,14 @@ type UcsiController(version: uint16, connectorCount: int) =
         clearMessageIn ()
         if ackCi then
             if activeConnectorChange <> 0 then
-                match getPort activeConnectorChange with
-                | Some p -> p.StatusChange <- 0us
-                | None -> ()
+                // Changes since the OPM read the status are still to be reported.
+                let p = ports.[activeConnectorChange - 1]
+                p.StatusChange <- p.StatusChange &&& ~~~p.ReportedChange
+                p.ReportedChange <- 0us
                 activeConnectorChange <- 0
             else
                 for p in ports do
-                    p.StatusChange <- 0us
+                    if not (pendingChanges.Contains p.Index) then p.StatusChange <- 0us
         if ackCc then
             busy <- false
         // Per UCSI spec, ACK_CC_CI completes with ACK_COMMAND_INDICATOR.
@@ -395,15 +407,12 @@ type UcsiController(version: uint16, connectorCount: int) =
                 ||| ConCapOpUsb3
                 ||| ConCapOpAltMode
             let flags =
-                if version >= Version20 then
-                    ConCapFlagProvider
-                    ||| ConCapFlagConsumer
-                    ||| ConCapFlagSwapToDfp
-                    ||| ConCapFlagSwapToUfp
-                    ||| ConCapFlagSwapToSrc
-                    ||| ConCapFlagSwapToSnk
-                else
-                    ConCapFlagProvider ||| ConCapFlagConsumer
+                ConCapFlagProvider
+                ||| ConCapFlagConsumer
+                ||| ConCapFlagSwapToDfp
+                ||| ConCapFlagSwapToUfp
+                ||| ConCapFlagSwapToSrc
+                ||| ConCapFlagSwapToSnk
             mailbox.[OffMessageIn] <- byte opMode
             mailbox.[OffMessageIn + 1] <- byte flags
             if version >= Version20 then
@@ -432,12 +441,13 @@ type UcsiController(version: uint16, connectorCount: int) =
                     completeCommand 0 0u
                 else
                     let newDfp = wantDfp
-                    if p.IsDfp <> newDfp then
+                    let changed = p.IsDfp <> newDfp
+                    if changed then
                         p.IsDfp <- newDfp
                         if p.Connected then
                             p.PartnerType <- if newDfp then ConStatPartnerTypeUfp else ConStatPartnerTypeDfp
-                        p.StatusChange <- p.StatusChange ||| NtfyPartnerChange
                     completeCommand 0 0u
+                    if changed then raisePortEvent p NtfyPartnerChange
 
     let handleSetPowerRole (ctrl: uint64) =
         let con = int ((ctrl >>> 16) &&& 0x7FUL)
@@ -459,12 +469,13 @@ type UcsiController(version: uint16, connectorCount: int) =
                     completeCommand 0 0u
                 else
                     let newSrc = wantSrc
-                    if p.IsProvider <> newSrc then
+                    let changed = p.IsProvider <> newSrc
+                    if changed then
                         p.IsProvider <- newSrc
                         if p.Connected && p.PowerOpMode = ConStatOpModePd then
                             p.NegotiateContract (if newSrc then 5000 else 20000)
-                        p.StatusChange <- p.StatusChange ||| NtfyPowerDirChange ||| NtfyPwrLevelChange
                     completeCommand 0 0u
+                    if changed then raisePortEvent p (NtfyPowerDirChange ||| NtfyPwrLevelChange)
 
     let handleGetAlternateModes (ctrl: uint64) =
         let recipient = byte ((ctrl >>> 16) &&& 0xFFUL)
@@ -537,11 +548,14 @@ type UcsiController(version: uint16, connectorCount: int) =
                 else
                     let am = p.LocalAltModes.[newCam]
                     if am.Svid = SvidDisplayPort then
+                        // AM specific is the DisplayPort Configure VDO: pin mask in
+                        // bits 15:8, connection and signalling in 5:0 (Ubuntu 7.0.0-38
+                        // sends 0x805).  Mainline v7.0 sends just the pin mask.
                         let rawPin =
                             let low = byte (amSpecific &&& 0xFFu)
                             let mid = byte ((amSpecific >>> 8) &&& 0xFFu)
-                            if low <> 0uy then low
-                            elif mid <> 0uy then mid
+                            if mid <> 0uy then mid
+                            elif low <> 0uy then low
                             else DpPinC
                         let validPins =
                             // Support pin assignments C, D, and E.
@@ -557,17 +571,17 @@ type UcsiController(version: uint16, connectorCount: int) =
                             p.ActiveCam <- newCam
                             p.DpPinAssignment <- validPins
                             p.DpConfigured <- true
-                            p.StatusChange <- p.StatusChange ||| NtfyCamChange
                             completeCommand 0 0u
+                            raisePortEvent p NtfyCamChange
                     else
                         p.ActiveCam <- newCam
-                        p.StatusChange <- p.StatusChange ||| NtfyCamChange
                         completeCommand 0 0u
+                        raisePortEvent p NtfyCamChange
             else
-                if p.ActiveCam = newCam then
-                    p.ResetAltMode()
-                    p.StatusChange <- p.StatusChange ||| NtfyCamChange
+                let active = p.ActiveCam = newCam
+                if active then p.ResetAltMode()
                 completeCommand 0 0u
+                if active then raisePortEvent p NtfyCamChange
 
     let handleGetPdos (ctrl: uint64) =
         let con = int ((ctrl >>> 16) &&& 0x7FUL)
@@ -622,6 +636,7 @@ type UcsiController(version: uint16, connectorCount: int) =
         | Some p ->
             clearMessageIn ()
             writeU16Le mailbox OffMessageIn p.StatusChange
+            if activeConnectorChange = con then p.ReportedChange <- p.StatusChange
             let mutable flags = p.PowerOpMode &&& 0x0007us
             if p.Connected then
                 flags <- flags ||| ConStatConnected
@@ -631,13 +646,10 @@ type UcsiController(version: uint16, connectorCount: int) =
             if p.IsProvider then flags <- flags ||| ConStatPowerDirProvider
             writeU16Le mailbox (OffMessageIn + 2) flags
             writeU32Le mailbox (OffMessageIn + 4) (if p.Connected then p.Rdo else 0u)
-            let mutable misc = p.BcStatus &&& 0x03uy
-            if version >= Version20 && p.Connected && not p.IsProvider && not p.OvercurrentFault && p.NegotiatedMv > 0 then
-                misc <- misc ||| ConStatSinkPathEnabled
-            mailbox.[OffMessageIn + 8] <- misc
+            mailbox.[OffMessageIn + 8] <- p.BcStatus &&& 0x03uy
             if version >= Version20 then
-                for i in 9 .. 15 do
-                    mailbox.[OffMessageIn + i] <- 0uy
+                if p.Connected && not p.IsProvider && not p.OvercurrentFault && p.NegotiatedMv > 0 then
+                    mailbox.[OffMessageIn + 10] <- ConStatSinkPathEnabled
                 completeCommand 16 0u
             else
                 completeCommand 9 0u
@@ -691,6 +703,7 @@ type UcsiController(version: uint16, connectorCount: int) =
 
     member _.Version = version
     member _.ConnectorCount = ports.Length
+    member _.MailboxLength = mailbox.Length
     member _.IrqCount = lock gate (fun () -> irqCount)
     member _.NotificationMask = lock gate (fun () -> notificationMask)
     member _.IsBusy = lock gate (fun () -> busy)
@@ -703,21 +716,21 @@ type UcsiController(version: uint16, connectorCount: int) =
         lock gate (fun () -> irqCallback <- None)
 
     // -----------------------------------------------------------------------
-    // 48-byte OPM/PPM Mailbox MMIO Access
+    // OPM/PPM Mailbox MMIO Access
     // -----------------------------------------------------------------------
 
     member _.ReadByte(offset: int) : byte =
         lock gate (fun () ->
-            if offset >= 0 && offset < MailboxSize then mailbox.[offset] else 0uy)
+            if offset >= 0 && offset < mailbox.Length then mailbox.[offset] else 0uy)
 
     member _.WriteByte(offset: int, value: byte) : unit =
         lock gate (fun () ->
-            // VERSION (0x00..0x01), RESERVED (0x02..0x03), CCI (0x04..0x07), MESSAGE_IN (0x10..0x1F) are read-only.
+            // VERSION (0x00..0x01), RESERVED (0x02..0x03), CCI (0x04..0x07), MESSAGE_IN are read-only.
             if offset >= OffControl && offset < OffControl + 8 then
                 mailbox.[offset] <- value
                 if offset = OffControl + 7 then
                     dispatchControl (readU64Le mailbox OffControl)
-            elif offset >= OffMessageOut && offset < OffMessageOut + MessageLen then
+            elif offset >= offMessageOut && offset < offMessageOut + messageLen then
                 mailbox.[offset] <- value)
 
     member this.Read(offset: int, len: int) : byte[] =
@@ -725,7 +738,7 @@ type UcsiController(version: uint16, connectorCount: int) =
             let out = Array.zeroCreate<byte> len
             for i in 0 .. len - 1 do
                 let idx = offset + i
-                if idx >= 0 && idx < MailboxSize then
+                if idx >= 0 && idx < mailbox.Length then
                     out.[i] <- mailbox.[idx]
             out)
 
@@ -738,29 +751,29 @@ type UcsiController(version: uint16, connectorCount: int) =
                     mailbox.[idx] <- data.[i]
                     if idx = OffControl + 7 then
                         triggerControl <- true
-                elif idx >= OffMessageOut && idx < OffMessageOut + MessageLen then
+                elif idx >= offMessageOut && idx < offMessageOut + messageLen then
                     mailbox.[idx] <- data.[i]
             if triggerControl then
                 dispatchControl (readU64Le mailbox OffControl))
 
     member _.ReadU16(offset: int) : uint16 =
         lock gate (fun () ->
-            if offset >= 0 && offset + 1 < MailboxSize then readU16Le mailbox offset else 0us)
+            if offset >= 0 && offset + 1 < mailbox.Length then readU16Le mailbox offset else 0us)
 
     member _.ReadU32(offset: int) : uint32 =
         lock gate (fun () ->
-            if offset >= 0 && offset + 3 < MailboxSize then readU32Le mailbox offset else 0u)
+            if offset >= 0 && offset + 3 < mailbox.Length then readU32Le mailbox offset else 0u)
 
     member _.ReadU64(offset: int) : uint64 =
         lock gate (fun () ->
-            if offset >= 0 && offset + 7 < MailboxSize then readU64Le mailbox offset else 0UL)
+            if offset >= 0 && offset + 7 < mailbox.Length then readU64Le mailbox offset else 0UL)
 
     member _.WriteU64(offset: int, value: uint64) : unit =
         lock gate (fun () ->
             if offset = OffControl then
                 writeU64Le mailbox OffControl value
                 dispatchControl value
-            elif offset >= OffMessageOut && offset + 7 < OffMessageOut + MessageLen then
+            elif offset >= offMessageOut && offset + 7 < offMessageOut + messageLen then
                 writeU64Le mailbox offset value)
 
     member _.ReadCci() : uint32 =
@@ -783,10 +796,7 @@ type UcsiController(version: uint16, connectorCount: int) =
     /// is awaiting ACK_CC_CI) and invokes the IRQ callback.
     member _.Tick() : unit =
         lock gate (fun () ->
-            if busy then
-                ()
-            elif activeConnectorChange = 0 && pendingChanges.Count > 0 then
-                surfaceNextConnectorChange ())
+            surfaceNextConnectorChange ())
 
     /// If a command was held busy via HoldNextCommandPending, completes it now.
     member _.CompleteHeldCommand() : unit =

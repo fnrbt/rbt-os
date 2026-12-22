@@ -102,7 +102,8 @@ let connectorCount (h: nativeint) : int =
     withHandle h 0 (fun u -> u.Controller.ConnectorCount)
 
 [<UnmanagedCallersOnly(EntryPoint = "fakeucsi_mailbox_size")>]
-let mailboxSize (_h: nativeint) : int = MailboxSize
+let mailboxSize (h: nativeint) : int =
+    withHandle h 0 (fun u -> u.Controller.MailboxLength)
 
 [<UnmanagedCallersOnly(EntryPoint = "fakeucsi_mmio_read")>]
 let mmioRead (h: nativeint) (offset: uint32) (buf: nativeint) (len: uint32) : int =

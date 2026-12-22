@@ -30,7 +30,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "fakehid", "harness"))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "hid", "harness"))
 from verdict import parse_frames, evdev_frames, read  # noqa: E402  (track T's helpers)
 
 BAD = [

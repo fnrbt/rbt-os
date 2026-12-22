@@ -34,8 +34,13 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Exports.fs" />
+    <Compile Include="FscExports.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(FakeUcsiCoreProject)" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- bind write(2) at link time (no dlopen("libc") at runtime) -->
+    <DirectPInvoke Include="libc" />
   </ItemGroup>
 </Project>
