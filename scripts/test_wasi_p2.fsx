@@ -6140,7 +6140,422 @@ let testWave9 () =
         | _ -> false)
 
 // ============================================================================
-// 27. Built-in bootProbe ()
+// 27. Wave 10: lowerCallArgs own<T> rollback, nested opt/list<result>, LCompFuncHost sig checks
+// ============================================================================
+
+let testWave10 () =
+    // --- A. own<T> rollback when sibling string / list / option lowering fails in execLinkedCompFuncTyped ---
+    let mkBumpReallocMod (failAlloc: bool) =
+        let reallocBody =
+            if failAlloc then
+                codeBody [] (opI32Const 65536) // out-of-bounds offset -> Err Fault
+            else
+                codeBody [ (1, i32t) ] (cat [
+                    opI32Const 1024; opI32Load 0; opLocalTee 4;
+                    opI32Const 1024; opLocalGet 4; opLocalGet 3; opI32Add; opI32Const 15; opI32Add; opI32Const -16; [| 0x71uy |];
+                    opI32Store 0
+                ])
+        buildWasm
+            [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]
+            [] [ 0 ] 1 1
+            [ expMem "memory" 0; expFunc "cabi_realloc" 0 ]
+            [ reallocBody ]
+            [ dataSeg 1024 [| 0x00uy; 0x08uy; 0x00uy; 0x00uy |] ] // initial bump ptr = 2048
+
+    // Helper building a component exporting `take(a: own<R>, b: <siblingTyDef>) -> u32`
+    // where `b` flattens to `(ptr, len)` (2 i32s for string/list) or `(tag, val)` (2 i32s for option).
+    let mkSiblingLowerComp (failAlloc: bool) (siblingTypeDef: byte[]) (siblingUsesMem: bool) (isOptionRes: bool) =
+        let coreTakeMod =
+            buildWasm
+                [ funcType [ i32t ] []                                                // 0: drop
+                  funcType [ i32t ] [ i32t ]                                          // 1: rep
+                  funcType [ i32t; i32t; i32t ] [ i32t ] ]                            // 2: take(own, b0, b1) -> rep
+                [ impFunc "r" "drop" 0; impFunc "r" "rep" 1 ]
+                [ 2 ] 0 0
+                [ expFunc "take" 2 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opLocalGet 0; opCall 1; opLocalSet 3
+                      opLocalGet 0; opCall 0
+                      opLocalGet 3
+                  ]) ]
+                []
+        let coreTakeOptResMod =
+            buildWasm
+                [ funcType [ i32t ] []                                                // 0: drop
+                  funcType [ i32t ] [ i32t ]                                          // 1: rep
+                  funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]                      // 2: take(own, optTag, resTag, payload) -> rep
+                [ impFunc "r" "drop" 0; impFunc "r" "rep" 1 ]
+                [ 2 ] 0 0
+                [ expFunc "take" 2 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opLocalGet 0; opCall 1; opLocalSet 4;
+                      opLocalGet 0; opCall 0;
+                      opLocalGet 1;
+                      [| 0x04uy; 0x40uy |];
+                          opLocalGet 2; [| 0x45uy |];
+                          [| 0x04uy; 0x40uy |];
+                              opLocalGet 3; opCall 0;
+                          [| 0x0Buy |];
+                      [| 0x0Buy |];
+                      opLocalGet 4
+                  ]) ]
+                []
+        let coreTakeListResMod =
+            buildWasm
+                [ funcType [ i32t ] []                                                // 0: drop
+                  funcType [ i32t ] [ i32t ]                                          // 1: rep
+                  funcType [ i32t; i32t; i32t ] [ i32t ] ]                            // 2: take(own, ptr, len) -> rep
+                [ impFunc "r" "drop" 0; impFunc "r" "rep" 1; impFunc "m" "load32" 1 ]
+                [ 2 ] 0 0
+                [ expFunc "take" 3 ]
+                [ codeBody [ (2, i32t) ] (cat [
+                      opLocalGet 0; opCall 1; opLocalSet 3;
+                      opLocalGet 0; opCall 0;
+                      opI32Const 0; opLocalSet 4;
+                      [| 0x03uy; 0x40uy |]; // loop
+                          opLocalGet 4; opLocalGet 2; [| 0x48uy |]; // i < len
+                          [| 0x04uy; 0x40uy |];
+                              // elem addr = ptr + i*8; tag byte at +0, payload at +4
+                              opLocalGet 1; opLocalGet 4; opI32Const 8; [| 0x6Cuy |]; opI32Add; opCall 2; opI32Const 0xFF; [| 0x71uy |]; [| 0x45uy |];
+                              [| 0x04uy; 0x40uy |];
+                                  opLocalGet 1; opLocalGet 4; opI32Const 8; [| 0x6Cuy |]; opI32Add; opI32Const 4; opI32Add; opCall 2; opCall 0;
+                              [| 0x0Buy |];
+                              opLocalGet 4; opI32Const 1; opI32Add; opLocalSet 4;
+                              [| 0x0Cuy; 0x01uy |];
+                          [| 0x0Buy |];
+                      [| 0x0Buy |];
+                      opLocalGet 3
+                  ]) ]
+                []
+        let memHelperMod =
+            buildWasm
+                [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ]
+                  funcType [ i32t ] [ i32t ] ]
+                [] [ 0; 1 ] 1 1
+                [ expMem "memory" 0; expFunc "cabi_realloc" 0; expFunc "load32" 1 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opI32Const 1024; opI32Load 0; opLocalTee 4;
+                      opI32Const 1024; opLocalGet 4; opLocalGet 3; opI32Add; opI32Const 15; opI32Add; opI32Const -16; [| 0x71uy |];
+                      opI32Store 0
+                  ])
+                  codeBody [] (cat [ opLocalGet 0; opI32Load 0 ]) ]
+                [ dataSeg 1024 [| 0x00uy; 0x08uy; 0x00uy; 0x00uy |] ]
+        if isOptionRes then
+            // option<result<own<R>, u32>>
+            buildComponent [
+                compTypeSec [
+                    compTypeResource i32t None                                        // type 0: R
+                    [| 0x69uy; 0x00uy |]                                              // type 1: own<R>
+                    [| 0x6Auy; 0x01uy; 0x01uy; 0x01uy; 0x79uy |]                      // type 2: result<own<R>, u32>
+                    [| 0x6Buy; 0x02uy |]                                              // type 3: option<result<own<R>, u32>>
+                    cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x01uy |]; wasmName "b"; [| 0x03uy; 0x00uy; 0x79uy |] ]
+                ]
+                compCanonSec [ compCanonResourceDrop 0; compCanonResourceRep 0 ]
+                compCoreInstSec [ compCoreInstFromExports [ ("drop", 0x00uy, 0); ("rep", 0x00uy, 1) ] ]
+                compCoreModSec coreTakeOptResMod
+                compCoreInstSec [ compCoreInstInstantiate 0 [ ("r", 0) ] ]
+                compAliasSec [ compAliasCoreExport 0x00uy 1 "take" ]
+                compCanonSec [ compCanonLift 2 [] 4 ]
+                compExportSec [ compExport false "take" 0x01uy 0 ]
+            ]
+        elif siblingTypeDef = [| 0x70uy; 0x02uy |] then
+            // list<result<own<R>, u32>>
+            buildComponent [
+                compCoreModSec memHelperMod                                           // coreMod 0
+                compCoreInstSec [ compCoreInstInstantiate 0 [] ]                      // coreInst 0
+                compAliasSec [
+                    compAliasCoreExport 0x02uy 0 "memory"                             // coreMem 0
+                    compAliasCoreExport 0x00uy 0 "cabi_realloc"                       // coreFunc 0
+                    compAliasCoreExport 0x00uy 0 "load32"                             // coreFunc 1
+                ]
+                compTypeSec [
+                    compTypeResource i32t None                                        // type 0: R
+                    [| 0x69uy; 0x00uy |]                                              // type 1: own<R>
+                    [| 0x6Auy; 0x01uy; 0x01uy; 0x01uy; 0x79uy |]                      // type 2: result<own<R>, u32>
+                    [| 0x70uy; 0x02uy |]                                              // type 3: list<result<own<R>, u32>>
+                    cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x01uy |]; wasmName "b"; [| 0x03uy; 0x00uy; 0x79uy |] ]
+                ]
+                compCanonSec [ compCanonResourceDrop 0; compCanonResourceRep 0 ]      // coreFunc 2, 3
+                compCoreInstSec [
+                    compCoreInstFromExports [ ("drop", 0x00uy, 2); ("rep", 0x00uy, 3) ]
+                    compCoreInstFromExports [ ("load32", 0x00uy, 1) ]
+                ]
+                compCoreModSec coreTakeListResMod                                     // coreMod 1
+                compCoreInstSec [ compCoreInstInstantiate 1 [ ("r", 1); ("m", 2) ] ]  // coreInst 3
+                compAliasSec [ compAliasCoreExport 0x00uy 3 "take" ]                  // coreFunc 4
+                compCanonSec [ compCanonLift 4 [ compCanonOptMem 0; compCanonOptRealloc 0 ] 4 ]
+                compExportSec [ compExport false "take" 0x01uy 0 ]
+            ]
+        elif siblingUsesMem then
+            buildComponent [
+                compCoreModSec (mkBumpReallocMod failAlloc)                           // coreMod 0
+                compCoreInstSec [ compCoreInstInstantiate 0 [] ]                      // coreInst 0
+                compAliasSec [
+                    compAliasCoreExport 0x02uy 0 "memory"                             // coreMem 0
+                    compAliasCoreExport 0x00uy 0 "cabi_realloc"                       // coreFunc 0
+                ]
+                compTypeSec [
+                    compTypeResource i32t None                                        // type 0: R
+                    [| 0x69uy; 0x00uy |]                                              // type 1: own<R>
+                    siblingTypeDef                                                    // type 2
+                    cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x01uy |]; wasmName "b"; [| 0x02uy; 0x00uy; 0x79uy |] ]
+                ]
+                compCanonSec [ compCanonResourceDrop 0; compCanonResourceRep 0 ]      // coreFunc 1, 2
+                compCoreInstSec [ compCoreInstFromExports [ ("drop", 0x00uy, 1); ("rep", 0x00uy, 2) ] ]
+                compCoreModSec coreTakeMod                                            // coreMod 1
+                compCoreInstSec [ compCoreInstInstantiate 1 [ ("r", 1) ] ]            // coreInst 2
+                compAliasSec [ compAliasCoreExport 0x00uy 2 "take" ]                  // coreFunc 3
+                compCanonSec [ compCanonLift 3 [ compCanonOptMem 0; compCanonOptRealloc 0 ] 3 ]
+                compExportSec [ compExport false "take" 0x01uy 0 ]
+            ]
+        else
+            buildComponent [
+                compTypeSec [
+                    compTypeResource i32t None                                        // type 0: R
+                    [| 0x69uy; 0x00uy |]                                              // type 1: own<R>
+                    siblingTypeDef                                                    // type 2
+                    cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x01uy |]; wasmName "b"; [| 0x02uy; 0x00uy; 0x79uy |] ]
+                ]
+                compCanonSec [ compCanonResourceDrop 0; compCanonResourceRep 0 ]      // coreFunc 0, 1
+                compCoreInstSec [ compCoreInstFromExports [ ("drop", 0x00uy, 0); ("rep", 0x00uy, 1) ] ]
+                compCoreModSec coreTakeMod                                            // coreMod 0
+                compCoreInstSec [ compCoreInstInstantiate 0 [ ("r", 0) ] ]            // coreInst 1
+                compAliasSec [ compAliasCoreExport 0x00uy 1 "take" ]                  // coreFunc 2
+                compCanonSec [ compCanonLift 2 [] 3 ]
+                compExportSec [ compExport false "take" 0x01uy 0 ]
+            ]
+
+    // 1. Sibling string lowering failure (invalid UTF-8 surrogate) rolls back own<R>
+    let hStr = createHost emptyCapabilities
+    match instantiateComponent hStr (mkSiblingLowerComp false [| 0x73uy |] true false) 20000 1 with
+    | Err e -> check (sprintf "w10-str-rollback-inst (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hStr 0 1 1111L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w10-own-rollback-on-bad-utf8-string" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValString (string (char 0xD800)) |] 5000 = Err Inval
+            && guestResourceRep hStr 0 1 liveH = Ok 1111L
+            && activeGuestResourceCount hStr = 1)
+        check "w10-own-good-string-positive" (
+            callComponentExportTyped lc "take" [| CValOwn liveH; CValString "ok" |] 5000 = Ok (Some (CValU32 1111u))
+            && activeGuestResourceCount hStr = 0)
+
+    // 2. Sibling string lowering failure (cabi_realloc returns out-of-bounds 65536) rolls back own<R>
+    let hRealloc = createHost emptyCapabilities
+    match instantiateComponent hRealloc (mkSiblingLowerComp true [| 0x73uy |] true false) 20000 1 with
+    | Err e -> check (sprintf "w10-realloc-rollback-inst (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hRealloc 0 1 1234L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w10-own-rollback-on-string-realloc-fault" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValString "hello" |] 5000 = Err Fault
+            && guestResourceRep hRealloc 0 1 liveH = Ok 1234L
+            && activeGuestResourceCount hRealloc = 1)
+        revokeAll hRealloc
+
+    // 3. Sibling list<u32> lowering failure (bad element type) rolls back own<R>
+    let hList = createHost emptyCapabilities
+    match instantiateComponent hList (mkSiblingLowerComp false [| 0x70uy; 0x79uy |] true false) 20000 1 with
+    | Err e -> check (sprintf "w10-list-rollback-inst (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hList 0 1 2222L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w10-own-rollback-on-bad-list-elem" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValList [| CValU32 1u; CValString "bad" |] |] 5000 = Err Inval
+            && guestResourceRep hList 0 1 liveH = Ok 2222L
+            && activeGuestResourceCount hList = 1)
+        check "w10-own-good-list-positive" (
+            callComponentExportTyped lc "take" [| CValOwn liveH; CValList [| CValU32 1u; CValU32 2u |] |] 5000 = Ok (Some (CValU32 2222u))
+            && activeGuestResourceCount hList = 0)
+
+    // 4. Sibling option<u32> lowering failure (mismatched payload) rolls back own<R>
+    let hOpt = createHost emptyCapabilities
+    match instantiateComponent hOpt (mkSiblingLowerComp false [| 0x6Buy; 0x79uy |] false false) 20000 1 with
+    | Err e -> check (sprintf "w10-opt-rollback-inst (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hOpt 0 1 3333L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w10-own-rollback-on-bad-option-payload" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValOption (Some (CValBool true)) |] 5000 = Err Inval
+            && guestResourceRep hOpt 0 1 liveH = Ok 3333L
+            && activeGuestResourceCount hOpt = 1)
+        check "w10-own-good-option-positive" (
+            callComponentExportTyped lc "take" [| CValOwn liveH; CValOption (Some (CValU32 7u)) |] 5000 = Ok (Some (CValU32 3333u))
+            && activeGuestResourceCount hOpt = 0)
+
+    // 5. Sibling option<char> lowering failure (invalid Unicode scalar) rolls back own<R>
+    let hChar = createHost emptyCapabilities
+    match instantiateComponent hChar (mkSiblingLowerComp false [| 0x6Buy; 0x74uy |] false false) 20000 1 with
+    | Err e -> check (sprintf "w10-optchar-rollback-inst (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hChar 0 1 4444L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w10-own-rollback-on-bad-option-char-scalar" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValOption (Some (CValChar 0xD800u)) |] 5000 = Err Inval
+            && guestResourceRep hChar 0 1 liveH = Ok 4444L
+            && activeGuestResourceCount hChar = 1)
+        check "w10-own-good-option-char-positive" (
+            callComponentExportTyped lc "take" [| CValOwn liveH; CValOption (Some (CValChar (uint32 'Z'))) |] 5000 = Ok (Some (CValU32 4444u))
+            && activeGuestResourceCount hChar = 0)
+
+    // --- B. Nested option<result<own<R>, u32>> & list<result<own<R>, u32>> mismatch rejection & atomic rollback ---
+    let hOptRes = createHost emptyCapabilities
+    match instantiateComponent hOptRes (mkSiblingLowerComp false [||] false true) 20000 1 with
+    | Err e -> check (sprintf "w10-opt-res-inst (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hOptRes 0 1 5555L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w10-nested-opt-res-ok-none-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValOption (Some (CValResultOk None)) |] 5000 = Err Inval
+            && guestResourceRep hOptRes 0 1 liveH = Ok 5555L
+            && activeGuestResourceCount hOptRes = 1)
+        check "w10-nested-opt-res-err-none-rejected" (
+            callComponentExportTyped lc "take" [| CValOwn liveH; CValOption (Some (CValResultErr None)) |] 5000 = Err Inval
+            && guestResourceRep hOptRes 0 1 liveH = Ok 5555L
+            && activeGuestResourceCount hOptRes = 1)
+        let payH = match guestResourceNew hOptRes 0 1 5556L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w10-nested-opt-res-some-ok-own-positive" (
+            payH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValOption (Some (CValResultOk (Some (CValOwn payH)))) |] 5000 = Ok (Some (CValU32 5555u))
+            && activeGuestResourceCount hOptRes = 0)
+        let liveH2 = match guestResourceNew hOptRes 0 1 5557L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w10-nested-opt-res-none-positive" (
+            liveH2 > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH2; CValOption None |] 5000 = Ok (Some (CValU32 5557u))
+            && activeGuestResourceCount hOptRes = 0)
+
+    let hListRes = createHost emptyCapabilities
+    match instantiateComponent hListRes (mkSiblingLowerComp false [| 0x70uy; 0x02uy |] true false) 20000 1 with
+    | Err e -> check (sprintf "w10-list-res-inst (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hListRes 0 1 6666L ResDtorNone with Ok x -> x | Err _ -> -1
+        let elemH = match guestResourceNew hListRes 0 1 6667L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w10-nested-list-res-ok-none-atomic-rollback" (
+            liveH > 0 && elemH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValList [| CValResultOk (Some (CValOwn elemH)); CValResultOk None |] |] 5000 = Err Inval
+            && guestResourceRep hListRes 0 1 liveH = Ok 6666L
+            && guestResourceRep hListRes 0 1 elemH = Ok 6667L
+            && activeGuestResourceCount hListRes = 2)
+        check "w10-nested-list-res-err-none-atomic-rollback" (
+            callComponentExportTyped lc "take" [| CValOwn liveH; CValList [| CValResultOk (Some (CValOwn elemH)); CValResultErr None |] |] 5000 = Err Inval
+            && guestResourceRep hListRes 0 1 liveH = Ok 6666L
+            && guestResourceRep hListRes 0 1 elemH = Ok 6667L
+            && activeGuestResourceCount hListRes = 2)
+        check "w10-nested-list-res-valid-positive" (
+            callComponentExportTyped lc "take" [| CValOwn liveH; CValList [| CValResultOk (Some (CValOwn elemH)); CValResultErr (Some (CValU32 9u)) |] |] 5000 = Ok (Some (CValU32 6666u))
+            && activeGuestResourceCount hListRes = 0)
+
+    // --- C. LCompFuncHost signature checks in CanonLift/CanonLower & re-exported imported core func ---
+    let rngCaps = { emptyCapabilities with Rng = Some (deterministicRng 0x12345678UL) }
+    let stdoutCaps = { emptyCapabilities with Stdout = Some (createCaptureSink 64) }
+    let u64NullFn = [| 0x40uy; 0x00uy; 0x00uy; 0x77uy |]                               // () -> u64
+    let u32ToU32Fn = cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x79uy |] ] // (u32) -> u32
+    let u64ToU64Fn = cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x77uy; 0x00uy; 0x77uy |] ] // (u64) -> u64
+    let writeSigFn = cat [ [| 0x40uy; 0x02uy |]; wasmName "p"; [| 0x79uy |]; wasmName "l"; [| 0x79uy; 0x00uy; 0x79uy |] ]
+
+    // Direct compImportFunc -> CanonLower validates host core type!
+    let mkHostLowerComp (name: string) (sigDef: byte[]) =
+        buildComponent [
+            compTypeSec [ sigDef ]
+            compImportSec [ compImportFunc false name 0 ]
+            compCanonSec [ compCanonLower 0 [] ]
+        ]
+    check "w10-host-lower-rng-matching-ok" (
+        match instantiateComponent (createHost rngCaps) (mkHostLowerComp "wasi:random/random#get-random-u64" u64NullFn) 10000 1 with
+        | Ok _ -> true | Err _ -> false)
+    check "w10-host-lower-rng-mismatched-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkHostLowerComp "wasi:random/random#get-random-u64" u32ToU32Fn) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w10-host-lower-stdout-matching-ok" (
+        match instantiateComponent (createHost stdoutCaps) (mkHostLowerComp "wasi:cli/stdout#write" writeSigFn) 10000 1 with
+        | Ok _ -> true | Err _ -> false)
+    check "w10-host-lower-stdout-mismatched-rejected" (
+        match instantiateComponent (createHost stdoutCaps) (mkHostLowerComp "wasi:cli/stdout#write" u64ToU64Fn) 10000 1 with
+        | Err Inval -> true | _ -> false)
+
+    // Re-exported imported host core function -> CanonLift -> CanonLower -> re-CanonLift
+    let mkReexpHostComp (liftSigDef: byte[]) (reLiftSigDef: byte[] option) =
+        let reexpHostMod =
+            buildWasm [ funcType [] [ i64t ] ] [ impFunc "wasi:random/random" "get-random-u64" 0 ] [] 0 0 [ expFunc "rng" 0 ] [] []
+        let baseParts = [
+            compCoreModSec reexpHostMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "rng" ]
+            compTypeSec (match reLiftSigDef with Some r -> [ liftSigDef; r ] | None -> [ liftSigDef ])
+            compCanonSec [ compCanonLift 0 [] 0 ]                                     // compFunc 0: LCompFuncHost
+            compCanonSec [ compCanonLower 0 [] ]                                      // coreFunc 1
+        ]
+        let extra =
+            match reLiftSigDef with
+            | Some _ -> [ compCanonSec [ compCanonLift 1 [] 1 ] ]
+            | None -> []
+        buildComponent (baseParts @ extra)
+
+    check "w10-reexp-host-lift-matching-ok" (
+        match instantiateComponent (createHost rngCaps) (mkReexpHostComp u64NullFn None) 10000 1 with
+        | Ok _ -> true | Err _ -> false)
+    check "w10-reexp-host-lift-mismatched-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkReexpHostComp u32ToU32Fn None) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w10-reexp-host-relift-matching-ok" (
+        match instantiateComponent (createHost rngCaps) (mkReexpHostComp u64NullFn (Some u64NullFn)) 10000 1 with
+        | Ok _ -> true | Err _ -> false)
+    check "w10-reexp-host-relift-mismatched-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkReexpHostComp u64NullFn (Some u32ToU32Fn)) 10000 1 with
+        | Err Inval -> true | _ -> false)
+
+    // Re-exported imported core function (module-to-module re-export) -> CanonLift -> CanonLower
+    let mkReexpCoreModComp (liftSigDefs: byte[] list) (liftTypeIdx: int) (lowerOpts: byte[] list) (consumerParam: byte option) =
+        let provMod =
+            buildWasm [ funcType [ i32t ] [ i32t ] ] [] [ 0 ] 1 1
+                [ expMem "memory" 0; expFunc "f" 0 ] [ codeBody [] (cat [ opLocalGet 0; opI32Const 1; opI32Add ]) ] []
+        let reexpMod =
+            buildWasm [ funcType [ i32t ] [ i32t ] ] [ impFunc "env" "f" 0 ] [] 0 0
+                [ expFunc "f" 0 ] [] []
+        let baseParts = [
+            compCoreModSec provMod                                                    // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                          // coreInst 0
+            compCoreModSec reexpMod                                                   // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("env", 0) ] ]              // coreInst 1
+            compAliasSec [ compAliasCoreExport 0x00uy 1 "f"; compAliasCoreExport 0x02uy 0 "memory" ]
+            compTypeSec liftSigDefs
+            compCanonSec [ compCanonLift 0 [ compCanonOptMem 0 ] liftTypeIdx ]        // compFunc 0
+            compCanonSec [ compCanonLower 0 lowerOpts ]                               // coreFunc 1
+        ]
+        match consumerParam with
+        | None ->
+            buildComponent (baseParts @ [ compExportSec [ compExport false "g" 0x01uy 0 ] ])
+        | Some cp ->
+            let consumerMod =
+                buildWasm [ funcType [ cp ] [ cp ] ] [ impFunc "env" "g" 0 ] [ 0 ] 0 0
+                    [ expFunc "run" 1 ] [ codeBody [] (cat [ opLocalGet 0; opCall 0 ]) ] []
+            buildComponent (baseParts @ [
+                compCoreInstSec [ compCoreInstFromExports [ ("g", 0x00uy, 1) ] ]      // coreInst 2
+                compCoreModSec consumerMod                                            // coreMod 2
+                compCoreInstSec [ compCoreInstInstantiate 2 [ ("env", 2) ] ]          // coreInst 3
+                compAliasSec [ compAliasCoreExport 0x00uy 3 "run" ]                   // coreFunc 2
+                compCanonSec [ compCanonLift 2 [] 0 ]                                 // compFunc 1
+                compExportSec [ compExport false "run" 0x01uy 1 ]
+            ])
+
+    check "w10-reexp-core-lower-matching-ok" (
+        match instantiateComponent (createHost emptyCapabilities) (mkReexpCoreModComp [ u32ToU32Fn ] 0 [] (Some i32t)) 10000 1 with
+        | Ok lc -> callComponentExportTyped lc "run" [| CValU32 41u |] 5000 = Ok (Some (CValU32 42u))
+        | Err _ -> false)
+    check "w10-reexp-core-lift-mismatched-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkReexpCoreModComp [ u64ToU64Fn ] 0 [] None) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w10-reexp-core-lower-missing-mem-rejected" (
+        let tupTy = [| 0x6Euy; 0x02uy; 0x79uy; 0x79uy |]
+        let indFn = cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x00uy |] ]
+        match instantiateComponent (createHost emptyCapabilities) (mkReexpCoreModComp [ tupTy; indFn ] 1 [] None) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w10-reexp-core-lower-consumer-sig-mismatch-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkReexpCoreModComp [ u32ToU32Fn ] 0 [] (Some i64t)) 10000 1 with
+        | Err Inval -> true | _ -> false)
+
+// ============================================================================
+// 28. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -6173,6 +6588,7 @@ testWave6 ()
 testWave7 ()
 testWave8 ()
 testWave9 ()
+testWave10 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
