@@ -1956,7 +1956,14 @@ let private usbClsCtrl (hc: Controller) (m: int) (slot: int) =
             let dmaData = if crosses then bounce else data
             if crosses && dir = 0 then kCopy bounce data (len * 1<bytes>)
             let cc = xhciControlXfer hc slot bm rq value index len dmaData dir
-            let cc = if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1) else cc
+            let cc =
+                if cc = 6 then
+                    let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)
+                    if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
+                        xhciFailSlot hc slot
+                        XHCI_CC_GONE
+                    else finalCc
+                else cc
             let residue = hc.xEvtStatus &&& 0xFFFFFF
             let actual = if cc = CC_SHORT_PACKET && residue <= len then len - residue else len
             if crosses then
@@ -1987,7 +1994,12 @@ let private usbClsServe (hc: Controller) (owner: int) (m: int) =
             let mutable cc2 = xhciControlXfer hc slot 1 11 alt ifnum 0 kptrNull 0
             if cc2 = CC_SUCCESS then kWr8 hc.usbCeTable altOff alt
             else
-                if cc2 = 6 then cc2 <- xhciHubControlResult cc2 (usbClsResetEp hc slot 1)
+                if cc2 = 6 then
+                    let finalCc = xhciHubControlResult cc2 (usbClsResetEp hc slot 1)
+                    if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
+                        xhciFailSlot hc slot
+                        cc2 <- XHCI_CC_GONE
+                    else cc2 <- finalCc
                 if cc2 <> XHCI_CC_GONE && not (xhciDisconnected hc) then
                     let restored = usbClsConfigure hc slot ifnum previous
                     if restored <> CC_SUCCESS then
@@ -2096,7 +2108,12 @@ let private xhciConfigureBuiltin (hc: Controller) slot cfg cfgLen inDesc outDesc
 
 let private usbHubControl (hc: Controller) slot bm request value index len buf =
     let cc = xhciControlXfer hc slot bm request value index len buf (bm >>> 7)
-    if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1)
+    if cc = 6 then
+        let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)
+        if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
+            xhciFailSlot hc slot
+            XHCI_CC_GONE
+        else finalCc
     else cc
 
 let private usbHubPortFeatureCc (hc: Controller) slot request feature port =

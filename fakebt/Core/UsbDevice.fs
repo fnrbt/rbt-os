@@ -48,32 +48,37 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
     let clearSco () =
         clearScoRx ()
         scoOutLen <- 0
-    do
-        let mutable off = 0
-        let mutable iface = -1
-        let mutable alt = 0
-        let mutable walking = true
+    let hasConfigHeader =
         let cfg = desc.Config
-        while walking && off < cfg.Length do
-            let rem = cfg.Length - off
-            if rem < 2 then walking <- false
-            else
-                let n = int cfg.[off]
-                if n < 2 || n > rem then walking <- false
+        cfg.Length >= 9 && cfg.[0] >= 9uy && int cfg.[0] <= cfg.Length && cfg.[1] = 2uy && Le.u16 cfg 2 >= int cfg.[0]
+    do
+        if hasConfigHeader then
+            let cfg = desc.Config
+            let totalLen = min cfg.Length (Le.u16 cfg 2)
+            let mutable off = 0
+            let mutable iface = -1
+            let mutable alt = 0
+            let mutable walking = true
+            while walking && off < totalLen do
+                let rem = totalLen - off
+                if rem < 2 then walking <- false
                 else
-                    match cfg.[off + 1] with
-                    | 4uy ->
-                        if n >= 9 then
-                            iface <- int cfg.[off + 2]
-                            alt <- int cfg.[off + 3]
-                            let key = struct (iface, alt)
-                            if not (alternates.ContainsKey key) then alternates.Add(key, 0)
-                        else
-                            iface <- -1
-                    | 5uy when iface = 1 && n >= 7 && cfg.[off + 2] = 0x83uy ->
-                        alternates.[struct (iface, alt)] <- Le.u16 cfg (off + 4) &&& 0x7FF
-                    | _ -> ()
-                    off <- off + n
+                    let n = int cfg.[off]
+                    if n < 2 || n > rem then walking <- false
+                    else
+                        match cfg.[off + 1] with
+                        | 4uy ->
+                            if n >= 9 then
+                                iface <- int cfg.[off + 2]
+                                alt <- int cfg.[off + 3]
+                                let key = struct (iface, alt)
+                                if not (alternates.ContainsKey key) then alternates.Add(key, 0)
+                            else
+                                iface <- -1
+                        | 5uy when iface = 1 && n >= 7 && cfg.[off + 2] = 0x83uy ->
+                            alternates.[struct (iface, alt)] <- Le.u16 cfg (off + 4) &&& 0x7FF
+                        | _ -> ()
+                        off <- off + n
     let mutable evHead : byte[] = null
     let mutable evOff = 0
     let mutable address = 0
@@ -132,7 +137,7 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
         host.Wakeup bulkInEp
 
     member _.ConfigDescriptor(value: int) =
-        if value = int desc.Config.[5] then desc.Config else [||]
+        if hasConfigHeader && value = int desc.Config.[5] then desc.Config else [||]
 
     member this.PortReset() =
         address <- 0
@@ -204,7 +209,7 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
                 | _ -> UsbRc.STALL      // device qualifier etc.: a full-speed-only device stalls
             | 0x05 -> address <- wValue; 0
             | 0x09 ->
-                if wValue <> 0 && wValue <> int desc.Config.[5] then UsbRc.STALL
+                if wValue <> 0 && (not hasConfigHeader || wValue <> int desc.Config.[5]) then UsbRc.STALL
                 else
                     config <- wValue
                     altSetting.Clear()
@@ -227,7 +232,9 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
             | 0x0A -> reply [| byte (match altSetting.TryGetValue wIndex with | true, a -> a | _ -> 0) |]
             | 0x00 ->      // GET_STATUS
                 match recip with
-                | 0 -> reply [| (if desc.Config.[7] &&& 0x40uy <> 0uy then 1uy else 0uy) ||| (if remoteWakeup then 2uy else 0uy); 0uy |]
+                | 0 ->
+                    let selfPowered = if hasConfigHeader && desc.Config.[7] &&& 0x40uy <> 0uy then 1uy else 0uy
+                    reply [| selfPowered ||| (if remoteWakeup then 2uy else 0uy); 0uy |]
                 | 2 -> reply [| (if halted.Contains wIndex then 1uy else 0uy); 0uy |]
                 | _ -> reply [| 0uy; 0uy |]
             | 0x01 | 0x03 ->      // CLEAR / SET_FEATURE
