@@ -393,6 +393,35 @@ let private usbMscCswValid (cswCc: int) (sigVal: int) (cswTag: int) (expectedTag
 let private xhciMscCapacityValid (lastLba: int64) (blockSize: int) : bool =
     lastLba >= 0L && lastLba < 4294967295L && blockSize >= 512 && blockSize <= 65536 && blockSize % 512 = 0
 
+let private xhciHidItemLen (prefix: int) (pos: int) (length: int) : int =
+    let bytes = prefix &&& 3
+    if prefix = 0xFE || bytes = 3 || pos < 0 || length < 0 || pos >= length || bytes > length - pos - 1 then -1
+    else bytes
+
+let private xhciHidSignExtend (value: int) (bytes: int) : int =
+    if bytes > 0 && bytes <= 2 && value >= (1 <<< (8 * bytes - 1)) then value - (1 <<< (8 * bytes))
+    else value
+
+let private xhciHidInputValid (depth: int) (width: int) (count: int) (bits: int) (packet: int) : bool =
+    depth > 0 && width > 0 && width <= 16 && count > 0 && packet > 0 && packet <= 0x0FFFFFFF &&
+    bits >= 0 && bits <= 8 * packet && count <= (8 * packet - bits) / width
+
+let private xhciHidUsageAt (i: int) (locals: int) (usageAtI: int) (usageLast: int) (usageMin: int) (usageMax: int) : int =
+    if i < locals then usageAtI
+    elif i >= 0 && usageMin >= 0 && usageMax >= usageMin then
+        if i >= usageMax - usageMin then usageMax else usageMin + i
+    elif locals > 0 then usageLast
+    else -1
+
+let private xhciHidFieldIndex (page: int) (inputFlags: int) (low: int) (high: int) (width: int) (usage: int) : int =
+    if page = 1 && (inputFlags &&& 4) = 0 && high > low && (usage = 0x30 || usage = 0x31) then usage - 0x30
+    elif page = 1 && (inputFlags &&& 4) <> 0 && usage = 0x38 && low < 0 then 2
+    elif page = 9 && width = 1 && usage >= 1 && usage <= 5 then usage + 2
+    else -1
+
+let private xhciHidReportIdValid (bits: int) (value: int) : bool =
+    bits = 0 && value > 0 && value <= 255
+
 // ---- Verbatim pure helpers from os/bt_usb.fs ----
 let private btHciEventLen (paramLen: int) : int =
     if paramLen < 0 || paramLen > 255 then -1 else 2 + paramLen
@@ -843,6 +872,10 @@ let ahciText = File.ReadAllText(Path.Combine(repoRoot, "os/ahci.fs")).Replace("\
 check "ahciPoll guards PxCI and PxTFD disconnect" (
     ahciText.Contains("let ci = portR ps 0x38<regoff>\n        if isOnes32 ci then 0x2FFFF") &&
     ahciText.Contains("if isOnes32 tfd || (tfd &&& 0x21) <> 0"))
+
+check "ahciBuild checks dbc = -1 instead of signed dbc < 0" (
+    ahciText.Contains("if dbc = -1 then") &&
+    not (ahciText.Contains("if dbc < 0 then")))
 
 let amdviText = File.ReadAllText(Path.Combine(repoRoot, "os/amdvi.fs")).Replace("\r\n", "\n")
 let amdCheckStart = amdviText.IndexOf("let amdViCheckDenied ")
@@ -1826,6 +1859,112 @@ check "usbMscCswValid & xhciMscCapacityValid: signature/tag/status/residue/disco
     not (xhciMscCapacityValid 100L 256) &&
     not (xhciMscCapacityValid 100L 1000) &&
     not (xhciMscCapacityValid 100L 131072))
+
+// ---- Wave 11: xHCI XHCI_CC_GONE propagation guards & usbTabletLayout pure helpers ----
+let xhciTextW11 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+check "xhci.fs propagates XHCI_CC_GONE in xhciAddressDevice, usbClsConfigure, usbClsBindSlot, and usbHubService" (
+    xhciTextW11.Contains("if addrCc = XHCI_CC_GONE then xhciFailSlot hc slot\n            elif xhciDisableSlot hc slot then xhciFreeSlot hc slot") &&
+    xhciTextW11.Contains("cc <- xhciCommand hc (dmaLo32 dma) (dmaHi32 dma) 0 TRB_CONFIGURE_EP (slot <<< 24)\n            if cc = XHCI_CC_GONE then xhciFailSlot hc slot\n            else usbClsDrainEvents hc ()") &&
+    xhciTextW11.Contains("let cc = usbClsConfigure hc slot (-1) 0\n            if cc <> XHCI_CC_GONE then usbClsDrainEvents hc ()") &&
+    xhciTextW11.Contains("if hubCc = XHCI_CC_GONE then gone <- true") &&
+    xhciTextW11.Contains("if usbHubControl hc slot 0x20 1 feature 0 0 kptrNull = XHCI_CC_GONE then gone <- true") &&
+    xhciTextW11.Contains("if resetCc = XHCI_CC_GONE then gone <- true") &&
+    xhciTextW11.Contains("if deqCc = XHCI_CC_GONE then gone <- true") &&
+    xhciTextW11.Contains("if ready && not gone then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)"))
+
+check "source sync: xhciHidItemLen" (containsBlock "os/xhci.fs" """let xhciHidItemLen (prefix: int) (pos: int) (length: int) : int =
+    let bytes = prefix &&& 3
+    if prefix = 0xFE || bytes = 3 || pos < 0 || length < 0 || pos >= length || bytes > length - pos - 1 then -1
+    else bytes""")
+
+check "source sync: xhciHidSignExtend" (containsBlock "os/xhci.fs" """let xhciHidSignExtend (value: int) (bytes: int) : int =
+    if bytes > 0 && bytes <= 2 && value >= (1 <<< (8 * bytes - 1)) then value - (1 <<< (8 * bytes))
+    else value""")
+
+check "source sync: xhciHidInputValid" (containsBlock "os/xhci.fs" """let xhciHidInputValid (depth: int) (width: int) (count: int) (bits: int) (packet: int) : bool =
+    depth > 0 && width > 0 && width <= 16 && count > 0 && packet > 0 && packet <= 0x0FFFFFFF &&
+    bits >= 0 && bits <= 8 * packet && count <= (8 * packet - bits) / width""")
+
+check "source sync: xhciHidUsageAt" (containsBlock "os/xhci.fs" """let xhciHidUsageAt (i: int) (locals: int) (usageAtI: int) (usageLast: int) (usageMin: int) (usageMax: int) : int =
+    if i < locals then usageAtI
+    elif i >= 0 && usageMin >= 0 && usageMax >= usageMin then
+        if i >= usageMax - usageMin then usageMax else usageMin + i
+    elif locals > 0 then usageLast
+    else -1""")
+
+check "source sync: xhciHidFieldIndex" (containsBlock "os/xhci.fs" """let xhciHidFieldIndex (page: int) (inputFlags: int) (low: int) (high: int) (width: int) (usage: int) : int =
+    if page = 1 && (inputFlags &&& 4) = 0 && high > low && (usage = 0x30 || usage = 0x31) then usage - 0x30
+    elif page = 1 && (inputFlags &&& 4) <> 0 && usage = 0x38 && low < 0 then 2
+    elif page = 9 && width = 1 && usage >= 1 && usage <= 5 then usage + 2
+    else -1""")
+
+check "source sync: xhciHidReportIdValid" (containsBlock "os/xhci.fs" """let xhciHidReportIdValid (bits: int) (value: int) : bool =
+    bits = 0 && value > 0 && value <= 255""")
+
+check "xhciHidItemLen: 0/1/2-byte items, rejects long item 0xFE, 4-byte code 3, truncation, bad indices" (
+    xhciHidItemLen 0xC0 0 1 = 0 &&
+    xhciHidItemLen 0x05 0 2 = 1 &&
+    xhciHidItemLen 0x26 0 3 = 2 &&
+    xhciHidItemLen 0x26 0 2 = -1 &&
+    xhciHidItemLen 0x05 1 2 = -1 &&
+    xhciHidItemLen 0xFE 0 10 = -1 &&
+    xhciHidItemLen 0x03 0 10 = -1 &&
+    xhciHidItemLen 0x05 -1 10 = -1 &&
+    xhciHidItemLen 0x05 10 10 = -1)
+
+check "xhciHidSignExtend: 0/1/2-byte signed and unsigned boundaries" (
+    xhciHidSignExtend 0 0 = 0 &&
+    xhciHidSignExtend 0x7F 1 = 127 &&
+    xhciHidSignExtend 0x80 1 = -128 &&
+    xhciHidSignExtend 0xFF 1 = -1 &&
+    xhciHidSignExtend 0x7FFF 2 = 32767 &&
+    xhciHidSignExtend 0x8000 2 = -32768 &&
+    xhciHidSignExtend 0xFFFF 2 = -1 &&
+    xhciHidSignExtend 0x80 3 = 0x80)
+
+check "xhciHidInputValid: bounds width, count, bits, packet, overflow-safe" (
+    xhciHidInputValid 1 16 2 8 8 &&
+    xhciHidInputValid 1 1 56 8 8 &&
+    not (xhciHidInputValid 1 1 57 8 8) &&
+    not (xhciHidInputValid 0 8 1 0 8) &&
+    not (xhciHidInputValid 1 0 1 0 8) &&
+    not (xhciHidInputValid 1 17 1 0 8) &&
+    not (xhciHidInputValid 1 8 0 0 8) &&
+    not (xhciHidInputValid 1 8 1 -1 8) &&
+    not (xhciHidInputValid 1 8 1 65 8) &&
+    not (xhciHidInputValid 1 8 1 0 0) &&
+    not (xhciHidInputValid 1 8 1 0 0x10000000))
+
+check "xhciHidUsageAt: local list, usage range clamp, fallback last, overflow-safe, empty" (
+    xhciHidUsageAt 0 2 0x30 0x31 -1 -1 = 0x30 &&
+    xhciHidUsageAt 1 2 0x31 0x31 -1 -1 = 0x31 &&
+    xhciHidUsageAt 2 2 -1 0x31 -1 -1 = 0x31 &&
+    xhciHidUsageAt 0 0 -1 -1 1 5 = 1 &&
+    xhciHidUsageAt 2 0 -1 -1 1 5 = 3 &&
+    xhciHidUsageAt 9 0 -1 -1 1 5 = 5 &&
+    xhciHidUsageAt 5 0 -1 -1 (Int32.MaxValue - 2) Int32.MaxValue = Int32.MaxValue &&
+    xhciHidUsageAt 0 0 -1 -1 -1 -1 = -1)
+
+check "xhciHidFieldIndex: abs X/Y, rel wheel, buttons 1..5, rejects wrong page/flags/ranges" (
+    xhciHidFieldIndex 1 2 0 32767 16 0x30 = 0 &&
+    xhciHidFieldIndex 1 2 0 32767 16 0x31 = 1 &&
+    xhciHidFieldIndex 1 6 0 32767 16 0x30 = -1 &&
+    xhciHidFieldIndex 1 2 10 10 16 0x30 = -1 &&
+    xhciHidFieldIndex 1 6 -127 127 8 0x38 = 2 &&
+    xhciHidFieldIndex 1 2 -127 127 8 0x38 = -1 &&
+    xhciHidFieldIndex 1 6 0 127 8 0x38 = -1 &&
+    xhciHidFieldIndex 9 2 0 1 1 1 = 3 &&
+    xhciHidFieldIndex 9 2 0 1 1 5 = 7 &&
+    xhciHidFieldIndex 9 2 0 1 1 6 = -1 &&
+    xhciHidFieldIndex 9 2 0 1 2 1 = -1)
+
+check "xhciHidReportIdValid: requires bits=0 and 1..255" (
+    xhciHidReportIdValid 0 1 &&
+    xhciHidReportIdValid 0 255 &&
+    not (xhciHidReportIdValid 8 1) &&
+    not (xhciHidReportIdValid 0 0) &&
+    not (xhciHidReportIdValid 0 256) &&
+    not (xhciHidReportIdValid 0 -1))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
