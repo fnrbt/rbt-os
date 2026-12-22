@@ -3823,6 +3823,594 @@ let private testNavi22Sdma52Wave9 () =
         (dummyTrapOk && hdpWroteAndBlocked && hdpResumed && memPollIgnoredHdp && sdma1Gated && sdma1Ok)
         $"dummy={dummyTrapOk} hdp={hdpWroteAndBlocked}/{hdpResumed}/memIgn={memPollIgnoredHdp} sdma1={sdma1Gated}/{sdma1Ok}(ex={dev.SdmaExecuted 1},tr={dev.SdmaTraps 1},ih={ihWptr},cl={ivClient},src={ivSrc},ctx=0x{ivCtx0:x},ex0={dev.SdmaExecuted 0}/{exec0Before})"
 
+let private testNavi22HdpFlushLoopback () =
+    let host, dev, mem, _, gc1Off, _, get, set, _, db64, _, _, writeDwords = makeNavi22TestEnv ()
+    let buf = Array.zeroCreate<byte> 8
+    let sdmaOff inst rel = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 (rel + inst * Navi22Regs.SDMA_INSTANCE_STRIDE)) * 4UL
+
+    // Setup SDMA0 ring (ucode loaded).
+    let rb0 = 0x3500_0000UL
+    let data = 0x3510_0000UL
+    set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+    set (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rb0 >>> 8))
+    set (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rb0 >>> 40))
+    set (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_CNTL) ((1u <<< 0) ||| (8u <<< 1)) // 1024 bytes
+    set (sdmaOff 0 Navi22Regs.SDMA0_GFX_DOORBELL) (1u <<< 28)
+    set (sdmaOff 0 Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET) (0x30u <<< 2)
+    set (sdmaOff 0 Navi22Regs.SDMA0_CNTL) 1u
+    set (sdmaOff 0 Navi22Regs.SDMA0_F32_CNTL) 0u
+
+    // 1. Generic unmodeled adjacent REQ/DONE pair (synthetic NBIO-style offsets, NOT hardcoded NBIO 2.3).
+    let genReq = 0x03F0_0u
+    let genDone = 0x03F0_4u
+    let f0 = data + 0x00UL
+    let f1 = data + 0x08UL
+    let genBatch =
+        [| 8u ||| (3u <<< 28) ||| (1u <<< 26); genDone; genReq; 0x0000_0001u; 0x0000_0001u; 0x10u
+           5u; uint32 f0; uint32 (f0 >>> 32); 0x4D90_0001u |]
+    writeDwords rb0 genBatch
+    db64 0x30 (uint64 (genBatch.Length * 4))
+    let genOk =
+        not (dev.SdmaBlocked 0) && not (dev.SdmaFaulted 0) &&
+        get (uint64 genReq) = 1u && get (uint64 genDone) = 1u &&
+        mem.Read32 f0 = 0x4D90_0001u
+
+    // HDP_FLUSH=0 must NOT auto-loopback even on an adjacent pair.
+    let genReq2 = 0x03F1_0u
+    let genDone2 = 0x03F1_4u
+    let noFlushBatch =
+        [| 8u ||| (3u <<< 28); genDone2; genReq2; 0x0000_0002u; 0x0000_0002u; 0x10u
+           5u; uint32 f1; uint32 (f1 >>> 32); 0x4D90_0002u |]
+    writeDwords (rb0 + 40UL) noFlushBatch
+    db64 0x30 80UL
+    let noFlushBlocked = dev.SdmaBlocked 0 && not (dev.SdmaFaulted 0) && mem.Read32 f1 = 0u
+
+    // 2. Explicitly configured non-adjacent loopback pair (validates ConfigureHdpFlushLoopback + BAR5 + Reset).
+    let dev2 = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    let mem2 = SparseNavi22Memory(dev2.VramSize)
+    dev2.AttachMemory(mem2)
+    let cfgReq = 0x03F4_0UL
+    let cfgDone = 0x03F6_0UL
+    let invalidRejected =
+        let throws f = try f (); false with :? ArgumentException -> true
+        throws (fun () -> dev2.ConfigureHdpFlushLoopback(0UL, cfgDone)) &&
+        throws (fun () -> dev2.ConfigureHdpFlushLoopback(cfgReq, 0UL)) &&
+        throws (fun () -> dev2.ConfigureHdpFlushLoopback(cfgReq, cfgReq)) &&
+        throws (fun () -> dev2.ConfigureHdpFlushLoopback(cfgReq + 2UL, cfgDone))
+    dev2.ConfigureHdpFlushLoopback(cfgReq, cfgDone)
+    let get2 off = dev2.BarRead(5, off, buf, 4); BitConverter.ToUInt32(buf, 0)
+    let set2 off (v: uint32) = BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore; dev2.BarWrite(5, off, buf, 4)
+    let writeDwords2 addr (dws: uint32[]) =
+        let raw = Array.zeroCreate<byte> (dws.Length * 4)
+        Buffer.BlockCopy(dws, 0, raw, 0, raw.Length)
+        mem2.WriteBytes(addr, raw, 0, raw.Length) |> ignore
+    let db64_2 dw (w: uint64) = BitConverter.TryWriteBytes(Span(buf, 0, 8), w) |> ignore; dev2.BarWrite(2, uint64 dw * 4UL, buf, 8)
+    set2 cfgReq 0x0000_0008u
+    let bar5LoopOk = get2 cfgReq = 0x0000_0008u && get2 cfgDone = 0x0000_0008u
+    set2 (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+    set2 (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rb0 >>> 8))
+    set2 (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rb0 >>> 40))
+    set2 (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_CNTL) ((1u <<< 0) ||| (8u <<< 1))
+    set2 (sdmaOff 0 Navi22Regs.SDMA0_GFX_DOORBELL) (1u <<< 28)
+    set2 (sdmaOff 0 Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET) (0x30u <<< 2)
+    set2 (sdmaOff 0 Navi22Regs.SDMA0_CNTL) 1u
+    set2 (sdmaOff 0 Navi22Regs.SDMA0_F32_CNTL) 0u
+    let f2 = data + 0x10UL
+    let cfgBatch =
+        [| 8u ||| (3u <<< 28) ||| (1u <<< 26); uint32 cfgDone; uint32 cfgReq; 0x0000_0020u; 0x0000_0020u; 0x10u
+           5u; uint32 f2; uint32 (f2 >>> 32); 0x4D90_0020u |]
+    writeDwords2 rb0 cfgBatch
+    db64_2 0x30 (uint64 (cfgBatch.Length * 4))
+    let sdmaCfgOk =
+        not (dev2.SdmaBlocked 0) && not (dev2.SdmaFaulted 0) &&
+        get2 cfgReq = 0x20u && get2 cfgDone = 0x20u &&
+        mem2.Read32 f2 = 0x4D90_0020u
+    dev2.Reset()
+    let resetCleared = get2 cfgReq = 0u && get2 cfgDone = 0u
+
+    // 3. Default cold 3-arg Navi22 remains cold and unconfigured.
+    let cold = Navi22(TestHost(0), None, ReadOnlyMemory<byte>.Empty)
+    cold.BarRead(5, uint64 genReq, buf, 4)
+    let coldZero = BitConverter.ToUInt32(buf, 0) = 0u
+
+    check "Navi NBIO generic GPU_HDP_FLUSH_REQ/DONE loopback"
+        (genOk && noFlushBlocked && invalidRejected && bar5LoopOk && sdmaCfgOk && resetCleared && coldZero)
+        $"gen={genOk} noFlushBlk={noFlushBlocked} inv={invalidRejected} bar5={bar5LoopOk} cfg={sdmaCfgOk} rst={resetCleared} cold={coldZero}"
+
+let private testNavi22Sdma1RetryFaultStress () =
+    let host, dev, mem, gcOff, gc1Off, ossOff, get, set, db32, db64, map4Level, readIv, writeDwords = makeNavi22TestEnv ()
+    let sdmaOff inst rel = gcOff (rel + inst * Navi22Regs.SDMA_INSTANCE_STRIDE)
+
+    // IH ring 0 (512B) for SDMA0/SDMA1 traps; IH ring 1 (256B = 8 slots, 7 usable) for UTCL2 retry faults.
+    let ring0 = 0x0C00_0000UL
+    let ring1 = 0x0C01_0000UL
+    let cntl0 = 1u ||| (9u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17) ||| (1u <<< 21) // 512B, overflow+intr+rearm
+    let cntl1 = 1u ||| (6u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17) ||| (1u <<< 21) // 256B (8 slots), overflow+intr+rearm
+    set (ossOff (Navi22Regs.IH_VMID_0_LUT + 1)) 0x1111u
+    set (ossOff (Navi22Regs.IH_VMID_0_LUT + 2)) 0x2222u
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ring0 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ring0 >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL) cntl0
+    set (ossOff Navi22Regs.IH_RB_RPTR) 0u
+    set (ossOff Navi22Regs.IH_RB_WPTR) 0u
+    set (ossOff Navi22Regs.IH_RB_BASE_RING1) (uint32 (ring1 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI_RING1) (uint32 (ring1 >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) cntl1
+    set (ossOff Navi22Regs.IH_RB_RPTR_RING1) 0u
+    set (ossOff Navi22Regs.IH_RB_WPTR_RING1) 0u
+    set (ossOff Navi22Regs.IH_DOORBELL_RPTR_RING1) ((1u <<< 28) ||| 0x40u)
+
+    // Enable GFXHUB v2.1 retry-fault interrupt routing to IH ring 1 (CRASH_ON_RETRY = 0).
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL2) Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL2_ENABLE_RETRY_INT
+
+    // Map VMID 0 flat GART for ring buffers/fences/data; map VMID 2 only for page 0x0002_0000_0000 (leave 0x0002_0010_0000.. unmapped).
+    let rb0 = 0x2400_0000UL
+    let rb1 = 0x2401_0000UL
+    let data0 = 0x2402_0000UL
+    let data1 = 0x2403_0000UL
+    let src0 = data0 + 0x00UL
+    let dst0 = data0 + 0x100UL
+    let f0 = data0 + 0x200UL
+    let src1Phys = data1 + 0x00UL
+    let dst1Phys = data1 + 0x100UL
+    let f1 = data1 + 0x200UL
+    let ptVmid2 = 0x2404_0000UL
+    map4Level 2 ptVmid2 0x0002_0000_0000UL 0x0002_0010_0000UL [| src1Phys; dst1Phys |]
+
+    // Enable both SDMA0 and SDMA1 (separate ucode, rings, doorbells).
+    set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+    set (gc1Off Navi22Regs.SDMA1_UCODE_DATA) 1u
+    let setupSdma inst rbBase dbDw =
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rbBase >>> 8))
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rbBase >>> 40))
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_RB_CNTL) ((1u <<< 0) ||| (9u <<< 1)) // 2048 bytes
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_IB_CNTL) 1u
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_DOORBELL) (1u <<< 28)
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET) (uint32 dbDw <<< 2)
+        set (sdmaOff inst Navi22Regs.SDMA0_CNTL) 1u
+        set (sdmaOff inst Navi22Regs.SDMA0_F32_CNTL) 0u
+    setupSdma 0 rb0 0x20
+    setupSdma 1 rb1 0x28
+    mem.Write32(src1Phys, 0xBEEF_1234u)
+
+    let mutable wp0 = 0UL
+    let mutable wp1 = 0UL
+    let submit0 (dws: uint32[]) =
+        writeDwords (rb0 + (wp0 % 2048UL)) dws
+        wp0 <- wp0 + uint64 (dws.Length * 4)
+        db64 0x20 wp0
+    let submit1 (dws: uint32[]) =
+        writeDwords (rb1 + (wp1 % 2048UL)) dws
+        wp1 <- wp1 + uint64 (dws.Length * 4)
+        db64 0x28 wp1
+
+    let sdmaCopy bytes src dst =
+        [| 1u; bytes - 1u; 0u
+           uint32 src; uint32 (src >>> 32)
+           uint32 dst; uint32 (dst >>> 32) |]
+    let sdmaIbCopyVmid2 (ibSlot: int) bytes src dst =
+        let ibVa = 0x0002_0000_0000UL + 0x200UL + uint64 (ibSlot * 0x40)
+        let ibPhys = src1Phys + 0x200UL + uint64 (ibSlot * 0x40)
+        let ibDws = sdmaCopy bytes src dst
+        writeDwords ibPhys ibDws
+        [| 4u ||| (2u <<< 16); uint32 ibVa; uint32 (ibVa >>> 32); uint32 ibDws.Length; 0u; 0u |]
+    let sdmaFence addr v = [| 5u; uint32 addr; uint32 (addr >>> 32); v |]
+    let sdmaTrap ctx = [| 6u; ctx |]
+
+    // Phase 1: Fire 2 unmapped VMID 2 retry faults on SDMA1 (first write, second read).
+    // Confirm FIRST fault address latches, SECOND sets MORE_FAULTS (bit 0), both land on IH ring 1.
+    let faultWriteVa0 = 0x0002_0000_2000UL
+    let faultReadVa1  = 0x0002_0002_0000UL
+    submit1 (sdmaIbCopyVmid2 0 4u 0x0002_0000_0000UL faultWriteVa0)
+    let stAfterFirst = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let loAfterFirst = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32)
+    let hiAfterFirst = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32)
+    let firstFaultOk =
+        dev.SdmaFaulted 1 && not (dev.SdmaFaulted 0) &&
+        (stAfterFirst &&& 1u) = 0u &&
+        ((stAfterFirst >>> 8) &&& 1u) = 1u &&
+        ((stAfterFirst >>> 18) &&& 1u) = 1u &&
+        ((stAfterFirst >>> 20) &&& 0xFu) = 2u &&
+        (uint64 loAfterFirst ||| (uint64 hiAfterFirst <<< 32)) = (faultWriteVa0 >>> 12)
+
+    submit1 (sdmaIbCopyVmid2 1 4u faultReadVa1 0x0002_0000_1000UL)
+    let stAfterSecond = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let loAfterSecond = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32)
+    let moreFaultsOk =
+        dev.SdmaFaulted 1 && not (dev.SdmaFaulted 0) &&
+        (stAfterSecond &&& 1u) = 1u &&
+        loAfterSecond = loAfterFirst &&
+        dev.IhRingPosted 1 = 2L && dev.IhRingPosted 0 = 0L
+
+    // Verify both IVs in ring 1 match write/read direction, UTCL2, ringId=1, vmid=2, pasid=0x2222, RETRY bit.
+    let h0, _, p0, d0_0, d1_0, d2_0 = readIv ring1 0
+    let h1, _, p1, d0_1, d1_1, d2_1 = readIv ring1 1
+    let ivPairOk =
+        (h0 &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_UTCL2 &&
+        ((h0 >>> 8) &&& 0xFFu) = uint32 Navi22Regs.UTCL2_1_0_SRCID_FAULT &&
+        ((h0 >>> 16) &&& 0xFFu) = 1u && ((h0 >>> 24) &&& 0xFu) = 2u && p0 = 0x2222u &&
+        d0_0 = uint32 (faultWriteVa0 >>> 12) &&
+        (d1_0 &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY) <> 0u &&
+        (d1_0 &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE) <> 0u &&
+        (d2_0 &&& (1u <<< 18)) <> 0u &&
+        (h1 &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_UTCL2 &&
+        ((h1 >>> 16) &&& 0xFFu) = 1u && p1 = 0x2222u &&
+        d0_1 = uint32 (faultReadVa1 >>> 12) &&
+        (d1_1 &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY) <> 0u &&
+        (d1_1 &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_READ) <> 0u &&
+        (d2_1 &&& 1u) = 1u
+
+    // Phase 2: Interleave healthy SDMA0 work while SDMA1 is faulted (verify complete isolation).
+    mem.Write32(src0, 0x0D00_CAFEu)
+    submit0 (Array.concat [| sdmaCopy 4u src0 dst0; sdmaFence f0 0x0D00_FE01u; sdmaTrap 0x5D00_0001u |])
+    let sh0, _, _, _, _, _ = readIv ring0 0
+    let sdma0Isolated1 =
+        not (dev.SdmaFaulted 0) && not (dev.SdmaBlocked 0) &&
+        dev.SdmaFaulted 1 &&
+        mem.Read32 dst0 = 0x0D00_CAFEu && mem.Read32 f0 = 0x0D00_FE01u &&
+        dev.IhRingPosted 0 = 1L &&
+        (sh0 &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_SDMA0 &&
+        ((sh0 >>> 8) &&& 0xFFu) = uint32 Navi22Regs.SDMA0_5_0_SRCID_SDMA_TRAP
+
+    // Phase 3: Fill IH ring 1 (7 usable slots total; 2 already posted -> 5 more fill, +2 overflow/drop).
+    for i in 0 .. 6 do
+        let va = 0x0002_0030_0000UL + uint64 i * 0x1000UL
+        submit1 (sdmaIbCopyVmid2 (2 + i) 4u va 0x0002_0000_1000UL)
+    let wptrOv = get (ossOff Navi22Regs.IH_RB_WPTR_RING1)
+    let overflowOk =
+        dev.IhRingPosted 1 = 7L && dev.IhRingDropped 1 = 2L &&
+        dev.IhRingOverflow 1 && (wptrOv &&& 1u) = 1u
+
+    // Clear overflow via IH_RB_CNTL_RING1 bit 31 and drain via BAR2 RPTR doorbell verifying RPTR_REARM.
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) (cntl1 ||| 0x80000000u)
+    let overflowCleared = not (dev.IhRingOverflow 1) && (get (ossOff Navi22Regs.IH_RB_WPTR_RING1) &&& 1u) = 0u
+    let vecBeforeRearm = host.Vectors.Count
+    db32 0x40 64u // advance RPTR partway (2 entries consumed, 5 remain) -> must re-raise vector 0
+    let rearmedWhileUnread = host.Vectors.Count > vecBeforeRearm
+    let vecBeforeDrain = host.Vectors.Count
+    db32 0x40 (wptrOv &&& 0x3FFFCu) // drain to WPTR -> must NOT re-raise vector 0
+    let silentWhenDrained = host.Vectors.Count = vecBeforeDrain
+
+    // Phase 4: Clear GCVM fault latch, fire 3 more faults across ring-1 wraparound (slots 7, 0, 1).
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    let clearedOk =
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) = 0u &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32) = 0u &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32) = 0u
+    let mutable wrapAllOk = true
+    for i in 0 .. 2 do
+        let va = 0x0002_0080_0000UL + uint64 i * 0x1000UL
+        submit1 (sdmaIbCopyVmid2 (9 + i) 4u 0x0002_0000_0000UL va)
+        let st = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+        let lo = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32)
+        if not (dev.SdmaFaulted 1) || (st &&& 1u) <> 0u || lo <> uint32 (va >>> 12) then
+            wrapAllOk <- false
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    let wrapOk = wrapAllOk && dev.IhRingPosted 1 = 10L && dev.IhRingDropped 1 = 2L && not (dev.SdmaFaulted 0)
+
+    // Drain ring 1 after wraparound.
+    db32 0x40 (get (ossOff Navi22Regs.IH_RB_WPTR_RING1) &&& 0x3FFFCu)
+
+    // Phase 5: Remap the faulting VMID 2 page, invalidate TLB (ENG0 REQ->ACK), recover SDMA1,
+    // verify SDMA1 trap lands on IH ring 0 while SDMA0 completes a second isolated batch.
+    let recoveredPhys = data1 + 0x1000UL
+    map4Level 2 ptVmid2 0x0002_0000_0000UL 0x0002_0010_0000UL [| src1Phys; dst1Phys; recoveredPhys |]
+    set (gcOff Navi22Regs.GCVM_INVALIDATE_ENG0_REQ) (1u <<< 2)
+    let invAckOk = (get (gcOff Navi22Regs.GCVM_INVALIDATE_ENG0_ACK) &&& (1u <<< 2)) <> 0u
+    mem.Write32(src1Phys, 0xA1B2_C3D4u)
+    submit1 (Array.concat [| sdmaIbCopyVmid2 12 4u 0x0002_0000_0000UL faultWriteVa0; sdmaFence f1 0x51A1_00FFu; sdmaTrap 0x51A1_7777u |])
+    let sh1, _, _, sd1_0, _, _ = readIv ring0 1
+    let sdma1Recovered =
+        not (dev.SdmaFaulted 1) && not (dev.SdmaBlocked 1) &&
+        mem.Read32 recoveredPhys = 0xA1B2_C3D4u && mem.Read32 f1 = 0x51A1_00FFu &&
+        dev.IhRingPosted 0 = 2L && dev.IhRingPosted 1 = 10L &&
+        (sh1 &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_SDMA1 &&
+        ((sh1 >>> 8) &&& 0xFFu) = uint32 Navi22Regs.SDMA1_5_0_SRCID_SDMA_TRAP &&
+        sd1_0 = 0x51A1_7777u
+
+    mem.Write32(src0, 0x0D00_BEEFu)
+    submit0 (Array.concat [| sdmaCopy 4u src0 dst0; sdmaFence f0 0x0D00_FE02u; sdmaTrap 0x5D00_0002u |])
+    let sdma0Isolated2 =
+        not (dev.SdmaFaulted 0) && mem.Read32 dst0 = 0x0D00_BEEFu && mem.Read32 f0 = 0x0D00_FE02u &&
+        dev.IhRingPosted 0 = 3L && dev.SdmaTraps 0 = 2L && dev.SdmaTraps 1 = 1L
+
+    check "Navi IH ring 1 / GCVM SDMA1 retry-fault recovery stress & SDMA0 isolation"
+        (firstFaultOk && moreFaultsOk && ivPairOk && sdma0Isolated1 && overflowOk && overflowCleared &&
+         rearmedWhileUnread && silentWhenDrained && clearedOk && wrapOk && invAckOk && sdma1Recovered && sdma0Isolated2)
+        $"f1={firstFaultOk} f2={moreFaultsOk} iv={ivPairOk} iso1={sdma0Isolated1} ovf={overflowOk}/{overflowCleared} rearm={rearmedWhileUnread}/{silentWhenDrained} clr={clearedOk} wrap={wrapOk} inv={invAckOk} rec={sdma1Recovered} iso2={sdma0Isolated2}"
+
+/// Corrupted-table edge-case tests mirroring os/gpu_amd.fs amdValidateNavi22DiscoveryTable
+/// and amdProbeNavi22Table preconditions against FakeAmd.DiscoveryBinary.validateNavi22.
+let private testDiscoveryEdgeCases () =
+    let rd8 (data: byte[]) off = int data.[off] &&& 0xFF
+    let rd16 (data: byte[]) off = (int data.[off] &&& 0xFF) ||| ((int data.[off + 1] &&& 0xFF) <<< 8)
+    let rd32 (data: byte[]) off =
+        (int data.[off] &&& 0xFF) |||
+        ((int data.[off + 1] &&& 0xFF) <<< 8) |||
+        ((int data.[off + 2] &&& 0xFF) <<< 16) |||
+        ((int data.[off + 3] &&& 0xFF) <<< 24)
+    let osChecksum (data: byte[]) off len =
+        let mutable sum = 0
+        for i = 0 to len - 1 do sum <- sum + (rd8 data (off + i) &&& 0xFF)
+        sum &&& 0xFFFF
+    let osOptTable (data: byte[]) size entry signature minSize fixedSize =
+        let off = rd16 data entry &&& 0xFFFF
+        if off = 0 then struct (true, 0, 0)
+        elif off < 60 || off > size || minSize > size - off || rd32 data off <> signature then
+            struct (false, 0, 0)
+        else
+            let len = if fixedSize > 0 then fixedSize else rd32 data (off + 8)
+            let expected = rd16 data (entry + 2) &&& 0xFFFF
+            if len < minSize || len > size - off || expected <> osChecksum data off len then
+                struct (false, 0, 0)
+            else struct (true, off, off + len)
+    let osOverlap aStart aStop bStart bStop = aStart < bStop && bStart < aStop
+    // Exact byte-level mirror of os/gpu_amd.fs amdValidateNavi22DiscoveryTable.
+    let osValidateTable (data: byte[] option) maxLen =
+        let cap = if maxLen > 10240 then 10240 else maxLen
+        match data with
+        | None -> struct (false, 0)
+        | Some b when cap < 60 || b.Length < cap && b.Length < 60 -> struct (false, 0)
+        | Some b when rd32 b 0 <> 0x28211407 -> struct (false, 0)
+        | Some b ->
+            let size = rd16 b 10 &&& 0xFFFF
+            let binSum = rd16 b 8 &&& 0xFFFF
+            if size < 60 || size > cap || size > b.Length || binSum <> osChecksum b 10 (size - 10) then
+                struct (false, 0)
+            else
+                let table = rd16 b 12 &&& 0xFFFF
+                if table < 60 || table + 80 > size || rd32 b table <> 0x53445049 then struct (false, 0)
+                else
+                    let version = rd16 b (table + 4) &&& 0xFFFF
+                    let length = rd16 b (table + 6) &&& 0xFFFF
+                    let numDies = rd16 b (table + 12) &&& 0xFFFF
+                    let ipSum = rd16 b 14 &&& 0xFFFF
+                    let limit = table + length
+                    if version < 1 || version > 4 || length < 84 || length > size - table ||
+                       numDies <> 1 || ipSum <> osChecksum b table length then struct (false, 0)
+                    else
+                        let struct (gcOk, gcStart, gcStop) = osOptTable b size 20 0x4347 12 0
+                        let struct (hvOk, hvStart, hvStop) = osOptTable b size 28 0x56524148 136 136
+                        let struct (vcnOk, vcnStart, vcnStop) = osOptTable b size 36 0x004E4356 12 0
+                        let noOverlap =
+                            not (osOverlap table limit gcStart gcStop ||
+                                 osOverlap table limit hvStart hvStop ||
+                                 osOverlap table limit vcnStart vcnStop ||
+                                 osOverlap gcStart gcStop hvStart hvStop ||
+                                 osOverlap gcStart gcStop vcnStart vcnStop ||
+                                 osOverlap hvStart hvStop vcnStart vcnStop)
+                        if not (gcOk && hvOk && vcnOk && noOverlap) then struct (false, 0)
+                        else
+                            let die = rd16 b (table + 16) &&& 0xFFFF
+                            if die < table + 80 || die + 4 > limit || (rd16 b die &&& 0xFFFF) <> 0 then struct (false, 0)
+                            else
+                                let stride = if version = 4 && (rd8 b (table + 78) &&& 1) <> 0 then 8 else 4
+                                let ipCount = rd16 b (die + 2) &&& 0xFFFF
+                                let mutable pos = die + 4
+                                let mutable idx = 0
+                                let mutable ok = true
+                                let mutable seenGc = false
+                                let mutable seenMp0 = false
+                                while ok && idx < ipCount do
+                                    if pos + 8 > limit then ok <- false
+                                    else
+                                        let numBase = rd8 b (pos + 3) &&& 0xFF
+                                        let next = pos + 8 + stride * numBase
+                                        if next > limit then ok <- false
+                                        else
+                                            let inst = rd8 b (pos + 2) &&& 0xFF
+                                            if inst = 0 then
+                                                let hwId = rd16 b pos &&& 0xFFFF
+                                                let maj = rd8 b (pos + 4) &&& 0xFF
+                                                let minv = rd8 b (pos + 5) &&& 0xFF
+                                                let rev = rd8 b (pos + 6) &&& 0xFF
+                                                if hwId = 11 then
+                                                    if seenGc || numBase = 0 || maj <> 10 || minv <> 3 || rev <> 2 then ok <- false
+                                                    else seenGc <- true
+                                                elif hwId = 255 then
+                                                    if seenMp0 || numBase = 0 || maj <> 11 || minv <> 0 || rev <> 11 then ok <- false
+                                                    else
+                                                        let first = rd32 b (pos + 8)
+                                                        let base0 = if stride = 8 then first &&& 0x3FFFFFFF else first
+                                                        if base0 <> 0x16000 then ok <- false
+                                                        else seenMp0 <- true
+                                            pos <- next
+                                    idx <- idx + 1
+                                if ok && seenGc && seenMp0 then struct (true, ipCount)
+                                else struct (false, 0)
+
+    let wr16 (data: byte[]) off (v: uint16) =
+        data.[off] <- byte (v &&& 0xFFus)
+        data.[off + 1] <- byte ((v >>> 8) &&& 0xFFus)
+    let wr32 (data: byte[]) off (v: uint32) =
+        data.[off] <- byte (v &&& 0xFFu)
+        data.[off + 1] <- byte ((v >>> 8) &&& 0xFFu)
+        data.[off + 2] <- byte ((v >>> 16) &&& 0xFFu)
+        data.[off + 3] <- byte ((v >>> 24) &&& 0xFFu)
+    let recomputeSums (data: byte[]) =
+        let size = rd16 data 10
+        let table = rd16 data 12
+        let ipLen = rd16 data (table + 6)
+        wr16 data 14 (uint16 (osChecksum data table ipLen))
+        wr16 data 8 (uint16 (osChecksum data 10 (size - 10)))
+    let modelAccepts (data: byte[]) =
+        try DiscoveryBinary.validateNavi22 data; true with :? ArgumentException -> false
+    let expectBoth label (data: byte[]) expected =
+        let m = modelAccepts data
+        let struct (o, _) = osValidateTable (Some data) data.Length
+        check label (m = expected && o = expected) $"model={m} osMirror={o} expected={expected}"
+
+    // Helper: construct a valid Navi 22 discovery table matching DiscoveryBinary.navi22().
+    let baseTbl =
+        let chip = Chips.navi22
+        [| 1us, MP1; 4us, SMUIO; 11us, HwIp.GC; 12us, UVD; 34us, MMHUB; 35us, ATHUB
+           40us, OSSSYS; 41us, HDP; 42us, SDMA0; 43us, SDMA1
+           108us, NBIO; 255us, MP0; 271us, DCE |]
+        |> Array.map (fun (id, ip) ->
+            { DiscoveryBinary.HwId = id
+              DiscoveryBinary.Instance = (if ip = SDMA1 then 1uy else 0uy)
+              DiscoveryBinary.Version = chip.Ip.[ip]
+              DiscoveryBinary.Bases = Array.map uint32 chip.Bases.[ip] })
+        |> DiscoveryBinary.create
+    expectBoth "discovery edge: valid baseline" baseTbl true
+
+    let mkWithOptTables gcLen vcnLen =
+        let extra = gcLen + vcnLen
+        let d = Array.zeroCreate<byte> (baseTbl.Length + extra)
+        Array.Copy(baseTbl, d, baseTbl.Length)
+        let mutable cur = baseTbl.Length
+        if gcLen > 0 then
+            wr32 d cur 0x4347u
+            wr32 d (cur + 8) (uint32 gcLen)
+            wr16 d 20 (uint16 cur)
+            wr16 d 22 (uint16 (osChecksum d cur gcLen))
+            wr16 d 24 (uint16 gcLen)
+            cur <- cur + gcLen
+        if vcnLen > 0 then
+            wr32 d cur 0x004E4356u
+            wr32 d (cur + 8) (uint32 vcnLen)
+            wr16 d 36 (uint16 cur)
+            wr16 d 38 (uint16 (osChecksum d cur vcnLen))
+            wr16 d 40 (uint16 vcnLen)
+            cur <- cur + vcnLen
+        wr16 d 10 (uint16 d.Length)
+        wr16 d 8 (uint16 (osChecksum d 10 (d.Length - 10)))
+        d
+
+    let withGcAndVcn = mkWithOptTables 16 20
+    expectBoth "discovery edge: valid touching GC+harvest+VCN" withGcAndVcn true
+
+    // Overlap cases: GC vs IP table, VCN vs IP table, GC vs harvest, VCN vs harvest, VCN vs GC.
+    let gcOverlapIp = Array.copy withGcAndVcn
+    let tableOff = rd16 gcOverlapIp 12
+    let ipEnd = tableOff + rd16 gcOverlapIp (tableOff + 6)
+    let ovGc = ipEnd - 4
+    wr32 gcOverlapIp ovGc 0x4347u
+    wr32 gcOverlapIp (ovGc + 8) 12u
+    wr16 gcOverlapIp 20 (uint16 ovGc)
+    wr16 gcOverlapIp 22 (uint16 (osChecksum gcOverlapIp ovGc 12))
+    recomputeSums gcOverlapIp
+    expectBoth "discovery edge: GC overlaps IP table rejected" gcOverlapIp false
+
+    let vcnOverlapGc = Array.copy withGcAndVcn
+    let gcStart = rd16 vcnOverlapGc 20
+    let ovVcn = gcStart + 8
+    wr32 vcnOverlapGc ovVcn 0x004E4356u
+    wr32 vcnOverlapGc (ovVcn + 8) 12u
+    wr16 vcnOverlapGc 36 (uint16 ovVcn)
+    wr16 vcnOverlapGc 38 (uint16 (osChecksum vcnOverlapGc ovVcn 12))
+    recomputeSums vcnOverlapGc
+    expectBoth "discovery edge: VCN overlaps GC table rejected" vcnOverlapGc false
+
+    let vcnOverlapHv = Array.copy withGcAndVcn
+    let hvStart = rd16 vcnOverlapHv 28
+    let ovVcnHv = hvStart + 12
+    wr32 vcnOverlapHv ovVcnHv 0x004E4356u
+    wr32 vcnOverlapHv (ovVcnHv + 8) 12u
+    wr16 vcnOverlapHv 36 (uint16 ovVcnHv)
+    wr16 vcnOverlapHv 38 (uint16 (osChecksum vcnOverlapHv ovVcnHv 12))
+    recomputeSums vcnOverlapHv
+    expectBoth "discovery edge: VCN overlaps harvest table rejected" vcnOverlapHv false
+
+    // Optional table negative signed int32 length (0x8000_0000u) and bad optional checksum.
+    let vcnNegLen = Array.copy withGcAndVcn
+    let vcnOff = rd16 vcnNegLen 36
+    wr32 vcnNegLen (vcnOff + 8) 0x8000_0000u
+    wr16 vcnNegLen 8 (uint16 (osChecksum vcnNegLen 10 (vcnNegLen.Length - 10)))
+    expectBoth "discovery edge: VCN negative int32 length rejected" vcnNegLen false
+
+    let gcBadSum = Array.copy withGcAndVcn
+    wr16 gcBadSum 22 (uint16 ((rd16 gcBadSum 22) ^^^ 1))
+    wr16 gcBadSum 8 (uint16 (osChecksum gcBadSum 10 (gcBadSum.Length - 10)))
+    expectBoth "discovery edge: GC bad checksum rejected" gcBadSum false
+
+    // Bad binary checksum & bad IP checksum (with valid binary checksum).
+    let badBinSum = Array.copy baseTbl
+    badBinSum.[badBinSum.Length - 1] <- badBinSum.[badBinSum.Length - 1] ^^^ 0x40uy
+    expectBoth "discovery edge: bad binary checksum rejected" badBinSum false
+
+    let badIpSum = Array.copy baseTbl
+    wr16 badIpSum 14 (uint16 ((rd16 badIpSum 14) ^^^ 1))
+    wr16 badIpSum 8 (uint16 (osChecksum badIpSum 10 (badIpSum.Length - 10)))
+    expectBoth "discovery edge: bad IP table checksum rejected" badIpSum false
+
+    // Truncated headers & bounds.
+    let trunc59 = Array.zeroCreate<byte> 59
+    expectBoth "discovery edge: truncated 59-byte header rejected" trunc59 false
+
+    let sizeTooSmall = Array.copy baseTbl
+    wr16 sizeTooSmall 10 59us
+    expectBoth "discovery edge: size < 60 rejected" sizeTooSmall false
+
+    let sizePastBuf = Array.copy baseTbl
+    wr16 sizePastBuf 10 (uint16 (baseTbl.Length + 16))
+    expectBoth "discovery edge: size > buffer length rejected" sizePastBuf false
+
+    let tableUnder60 = Array.copy baseTbl
+    wr16 tableUnder60 12 56us
+    wr16 tableUnder60 8 (uint16 (osChecksum tableUnder60 10 (tableUnder60.Length - 10)))
+    expectBoth "discovery edge: table offset < 60 rejected" tableUnder60 false
+
+    let ipLen80 = Array.copy baseTbl
+    wr16 ipLen80 (tableOff + 6) 80us
+    wr16 ipLen80 14 (uint16 (osChecksum ipLen80 tableOff 80))
+    wr16 ipLen80 8 (uint16 (osChecksum ipLen80 10 (ipLen80.Length - 10)))
+    expectBoth "discovery edge: IP table length 80 < 84 rejected" ipLen80 false
+
+    let twoDies = Array.copy baseTbl
+    wr16 twoDies (tableOff + 12) 2us
+    recomputeSums twoDies
+    expectBoth "discovery edge: numDies = 2 rejected" twoDies false
+
+    // Minimal v4 table with 64-bit base stride (table + 78 bit 0 = 1).
+    let mkMinV4 (version: uint16) (strideFlag: byte) (mp0Low: uint32) (segBytes: int) =
+        let table = 60
+        let die = table + 80
+        let gcRec = die + 4
+        let stride = if strideFlag <> 0uy then 8 else 4
+        let mp0Rec = gcRec + 8 + stride
+        let ipEndPos = mp0Rec + 8 + segBytes
+        let d = Array.zeroCreate<byte> ipEndPos
+        wr32 d 0 0x28211407u
+        wr16 d 10 (uint16 d.Length)
+        wr16 d 12 (uint16 table)
+        wr16 d 16 (uint16 (ipEndPos - table))
+        wr32 d table 0x53445049u
+        wr16 d (table + 4) version
+        wr16 d (table + 6) (uint16 (ipEndPos - table))
+        wr16 d (table + 12) 1us
+        wr16 d (table + 16) (uint16 die)
+        d.[table + 78] <- strideFlag
+        wr16 d die 0us
+        wr16 d (die + 2) 2us
+        // GC 10.3.2 (hwId=11, inst=0, 1 base)
+        wr16 d gcRec 11us
+        d.[gcRec + 2] <- 0uy
+        d.[gcRec + 3] <- 1uy
+        d.[gcRec + 4] <- 10uy; d.[gcRec + 5] <- 3uy; d.[gcRec + 6] <- 2uy
+        // MP0 11.0.11 (hwId=255, inst=0, 1 base)
+        wr16 d mp0Rec 255us
+        d.[mp0Rec + 2] <- 0uy
+        d.[mp0Rec + 3] <- 1uy
+        d.[mp0Rec + 4] <- 11uy; d.[mp0Rec + 5] <- 0uy; d.[mp0Rec + 6] <- 11uy
+        wr32 d (mp0Rec + 8) mp0Low
+        recomputeSums d
+        d
+
+    expectBoth "discovery edge: v4 64-bit stride masks MP0 base to 30 bits" (mkMinV4 4us 1uy 0xC001_6000u 8) true
+    expectBoth "discovery edge: v4 64-bit stride wrong MP0 base rejected" (mkMinV4 4us 1uy 0xC001_7000u 8) false
+    expectBoth "discovery edge: v3 ignores 64-bit flag so high bits rejected" (mkMinV4 3us 1uy 0xC001_6000u 4) false
+    expectBoth "discovery edge: v4 64-bit stride truncated segment rejected" (mkMinV4 4us 1uy 0x0001_6000u 4) false
+
+    // amdProbeNavi22Table / amdValidateNavi22DiscoveryTable cap & null-pointer checks.
+    let struct (nullOk, _) = osValidateTable None 10240
+    let struct (cap59Ok, _) = osValidateTable (Some baseTbl) 59
+    let struct (cap20kOk, cap20kIps) = osValidateTable (Some baseTbl) 20000
+    check "discovery edge: os/gpu_amd.fs null/cap preconditions"
+        (not nullOk && not cap59Ok && cap20kOk && cap20kIps = 13)
+        $"null={nullOk} cap59={cap59Ok} cap20k={cap20kOk}(ips={cap20kIps})"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -3853,6 +4441,9 @@ let main argv =
             testNavi22Gfx10CpWave8 ()
             testNavi22Gfx10CpWave9 ()
             testNavi22Sdma52Wave9 ()
+            testNavi22HdpFlushLoopback ()
+            testNavi22Sdma1RetryFaultStress ()
+            testDiscoveryEdgeCases ()
         else run c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
