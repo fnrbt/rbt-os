@@ -434,6 +434,53 @@ int rbt_pal_vfs_unlink(uint64_t vfs_cap, const char *rel_path, size_t path_len) 
         (int64_t)path_len));
 }
 
+int rbt_pal_vfs_mkdir(uint64_t vfs_cap, const char *rel_path, size_t path_len) {
+    if ((path_len > 0 && rel_path == NULL) || path_len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall3(
+        RBT_SYS_VFS_MKDIR,
+        (int64_t)vfs_cap,
+        (int64_t)(uintptr_t)rel_path,
+        (int64_t)path_len));
+}
+
+int64_t rbt_pal_vfs_list(
+    uint64_t vfs_cap,
+    const char *rel_path,
+    size_t path_len,
+    rbt_pal_vfs_dirent_t *out_entries,
+    size_t max_entries,
+    uint64_t *out_total)
+{
+    if ((path_len > 0 && rel_path == NULL) ||
+        path_len > (size_t)INT64_MAX ||
+        max_entries > (size_t)INT64_MAX ||
+        (max_entries > 0 && out_entries == NULL) ||
+        (out_total != NULL && (((uintptr_t)out_total & 7U) != 0U))) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall6(
+        RBT_SYS_VFS_LIST,
+        (int64_t)vfs_cap,
+        (int64_t)(uintptr_t)rel_path,
+        (int64_t)path_len,
+        (int64_t)(uintptr_t)out_entries,
+        (int64_t)max_entries,
+        (int64_t)(uintptr_t)out_total);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int rbt_pal_vfs_revoke(uint64_t vfs_cap) {
+    return rbt_finish_int(rbt_syscall1(RBT_SYS_VFS_REVOKE, (int64_t)vfs_cap));
+}
+
 _Noreturn void rbt_pal_exit(int64_t code) {
     (void)rbt_syscall1(RBT_SYS_EXIT, code);
     for (;;) {

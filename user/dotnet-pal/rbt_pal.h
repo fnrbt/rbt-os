@@ -40,11 +40,15 @@ extern "C" {
 #define RBT_SYS_VFS_STAT              0x1017L
 #define RBT_SYS_VFS_CLOSE             0x1018L
 #define RBT_SYS_VFS_UNLINK            0x1019L
+#define RBT_SYS_VFS_MKDIR             0x101AL
+#define RBT_SYS_VFS_LIST              0x101BL
+#define RBT_SYS_VFS_REVOKE            0x101CL
 
 /* Default initial capability handles passed to the guest sandbox. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
 #define RBT_PAL_LOG_CAP_DEFAULT       2ULL
 #define RBT_PAL_VFS_CAP_DEFAULT       3ULL
+#define RBT_PAL_VFS_CHILD_CAP_DEFAULT 4ULL
 #define RBT_PAL_VFS_GEN_DEFAULT       1ULL
 
 /* Capability-scoped VfsScope open rights bits (matching os/vfs_scope.fs). */
@@ -160,7 +164,21 @@ typedef struct rbt_pal_vfs_stat {
     int64_t  size;
 } rbt_pal_vfs_stat_t;
 
-/* Capability-scoped VfsScope file syscalls (zero ambient paths, zero POSIX open).
+/* Maximum directory entry name length (matches VfsScope.maxSegmentLen). */
+#define RBT_PAL_VFS_NAME_MAX          56U
+#define RBT_PAL_VFS_MAX_LIST_ENTRIES  64U
+
+/* Syscall ABI directory entry structure for RBT_SYS_VFS_LIST (80 bytes, LE).
+ * `name` is NUL-terminated ASCII (at most RBT_PAL_VFS_NAME_MAX bytes).
+ */
+typedef struct rbt_pal_vfs_dirent {
+    uint32_t is_dir;
+    uint32_t name_len;
+    int64_t  size;
+    char     name[64];
+} rbt_pal_vfs_dirent_t;
+
+/* Capability-scoped VfsScope file/dir/revoke syscalls (zero ambient paths).
  * Every operation validates `vfs_cap`, liveness/revocation, path containment,
  * open rights, fd ownership, and bounded buffer lengths in ring-0.
  */
@@ -170,6 +188,15 @@ int64_t rbt_pal_vfs_write(uint64_t vfs_cap, int64_t fd, uint64_t offset, const v
 int rbt_pal_vfs_stat(uint64_t vfs_cap, const char *rel_path, size_t path_len, rbt_pal_vfs_stat_t *out_stat);
 int rbt_pal_vfs_close(uint64_t vfs_cap, int64_t fd);
 int rbt_pal_vfs_unlink(uint64_t vfs_cap, const char *rel_path, size_t path_len);
+int rbt_pal_vfs_mkdir(uint64_t vfs_cap, const char *rel_path, size_t path_len);
+int64_t rbt_pal_vfs_list(
+    uint64_t vfs_cap,
+    const char *rel_path,
+    size_t path_len,
+    rbt_pal_vfs_dirent_t *out_entries,
+    size_t max_entries,
+    uint64_t *out_total);
+int rbt_pal_vfs_revoke(uint64_t vfs_cap);
 
 /* Terminate the current sandbox. */
 _Noreturn void rbt_pal_exit(int64_t code);

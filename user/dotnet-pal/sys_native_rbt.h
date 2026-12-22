@@ -68,6 +68,14 @@ typedef struct pal_vfs_stat {
     int64_t  size;
 } pal_vfs_stat_t;
 
+/* Scoped VfsScope directory entry mirror matching rbt_pal_vfs_dirent_t. */
+typedef struct pal_vfs_dirent {
+    uint32_t is_dir;
+    uint32_t name_len;
+    int64_t  size;
+    char     name[64];
+} pal_vfs_dirent_t;
+
 /* Capability-scoped descriptor / socket handle. */
 typedef int64_t pal_fd_t;
 
@@ -147,7 +155,7 @@ int PalVirtualFree(void *lpAddress, size_t dwSize);
  * Zero ambient paths, zero POSIX open("/..."), zero ambient sockets/DNS.
  * Ungranted/zero-handle/insufficient-right capabilities return -1 with RBT_EPERM;
  * invalid arguments or traversal/absolute paths fail deterministically;
- * granted PalVfs* calls route through RBT_SYS_VFS_* (0x1014..0x1019) backed by
+ * granted PalVfs* calls route through RBT_SYS_VFS_* (0x1014..0x101C) backed by
  * os/vfs_scope.fs; granted PalNet* calls still return -1 with RBT_ENOSYS until
  * ring-0 netsvc IPC binding.
  */
@@ -157,6 +165,14 @@ int64_t PalVfsWrite(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t offset, cons
 int PalVfsStat(const pal_vfs_cap_t *cap, const char *rel_path, pal_vfs_stat_t *out_stat);
 int PalVfsClose(const pal_vfs_cap_t *cap, pal_fd_t fd);
 int PalVfsUnlink(const pal_vfs_cap_t *cap, const char *rel_path);
+int PalVfsMkdir(const pal_vfs_cap_t *cap, const char *rel_path);
+int64_t PalVfsList(
+    const pal_vfs_cap_t *cap,
+    const char *rel_path,
+    pal_vfs_dirent_t *out_entries,
+    size_t max_entries,
+    uint64_t *out_total);
+int PalVfsRevoke(const pal_vfs_cap_t *cap);
 
 pal_fd_t PalNetSocket(const pal_net_cap_t *cap, uint32_t kind);
 int PalNetConnect(const pal_net_cap_t *cap, pal_fd_t sock, const pal_net_endpoint_t *ep);
