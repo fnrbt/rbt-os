@@ -485,6 +485,40 @@ invocation:
     signatures/checksums/non-overlap, and Navi 22 GC `10.3.2` + MP0 `11.0.11`
     (`base0 = 0x16000`) entries (matching `DiscoveryBinary.validateNavi22`).
 
+Wave 10 extends `fakeamd/Core/Navi22.fs` and `fakeamd/Tests/Program.fs` while
+keeping the default 3-arg `Navi22` constructor and `--chip navi22` invocation
+cold:
+- **NBIO generic `GPU_HDP_FLUSH_REQ` / `GPU_HDP_FLUSH_DONE` loopback (`fakeamd/Core/Navi22.fs`)**:
+  - `nbio_2_3_offset.h` is not present in `fakeamd/regs/` or local kernel
+    headers (`raven_regs.fs` contains only NBIO 7.0 `0x00E26`/`0x00E27`), so no
+    unverified NBIO 2.3 hex offsets are hardcoded.
+  - Added `nbioRegs` backing and `ConfigureHdpFlushLoopback(reqByteOff, doneByteOff)`
+    so verified caller-supplied offsets loop back `REQ -> DONE` across both
+    `writeRegByByteOff` and BAR5 `BarWrite`/`BarRead` (resetting values to `0` on
+    `Reset()`).
+  - In `SDMA_OP_POLL_REGMEM` (`8u`) register-poll mode with `HDP_FLUSH` (bit 26)
+    and no explicit pair configured, unmodeled non-GC adjacent pairs
+    (`doneOff = reqOff + 4`) loop back `refv` into `nbioRegs.[reqOff]` and
+    `nbioRegs.[doneOff]` so `sdma_v5_2_ring_emit_hdp_flush` completes end-to-end
+    without external register writes while preserving Wave 9's modeled-register
+    blocking test (`SDMA0_GFX_RB_WPTR_POLL_ADDR_HI`/`LO`).
+- **IH ring 1 / GCVM `SDMA1` retry-fault recovery stress test (`fakeamd/Tests/Program.fs`)**:
+  - Added `testNavi22Sdma1RetryFaultStress` exercising VMID 2 read/write retry
+    faults from `SDMA1`, `MORE_FAULTS` latching with preserved first-fault
+    address, UTCL2 IV routing exclusively to IH ring 1, intentional ring-1
+    overflow/clear (`IH_RB_CNTL_RING1` bit 31), BAR2 `RPTR_REARM` doorbell drain
+    across ring-1 wraparound, GCVM fault clear + TLB invalidation + remap +
+    `SDMA1` recovery, and continuous `SDMA0` isolation on IH ring 0.
+- **Discovery table corrupted-edge-case parity tests (`fakeamd/Tests/Program.fs`)**:
+  - Added `testDiscoveryEdgeCases` mirroring `os/gpu_amd.fs`
+    `amdValidateNavi22DiscoveryTable` / `amdProbeNavi22Table` preconditions
+    against `DiscoveryBinary.validateNavi22` across touching optional tables,
+    GC/harvest/VCN overlaps, negative signed 32-bit optional length
+    (`0x8000_0000u`), bad checksums, truncated headers, `numDies = 2`, v4 64-bit
+    base stride (`table + 78` bit 0, 30-bit MP0 base mask), and null/cap bounds.
+  - Audited `os/gpu_amd.fs` lines 164–339; no edge-case bugs were found, so
+    `os/gpu_amd.fs` was left unmodified.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |

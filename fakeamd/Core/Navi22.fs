@@ -592,6 +592,12 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let sdmaRegs = Dictionary<uint64, uint32>()
     let ihRegs = Dictionary<uint64, uint32>()
     let cpRegs = Dictionary<uint64, uint32>()
+    // Generic NBIO GPU_HDP_FLUSH_REQ / GPU_HDP_FLUSH_DONE loopback backing.
+    // Exact NBIO 2.3 (nbio_2_3_offset.h) mmBIF_BX_PF_GPU_HDP_FLUSH_{REQ,DONE}
+    // offsets are not present in fakeamd/regs/ or local headers, so we do NOT
+    // hardcode unverified hex constants (nor assume Raven NBIO 7.0 0xE26/0xE27).
+    let nbioRegs = Dictionary<uint64, uint32>()
+    let mutable nbioHdpFlushPair : (uint64 * uint64) option = None
     let configRegs = Dictionary<int, uint32>()
     let contextRegs = Dictionary<int, uint32>()
     let shRegs = Dictionary<int, uint32>()
@@ -1216,12 +1222,34 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         if reported.Add key then host.Log(2, "navi22 unsupported " + key)
     let observe key =
         if reported.Add key then host.Log(0, "navi22 " + key)
+    let isModeledReg (off: uint64) =
+        gfxRegs.ContainsKey off || sdmaRegs.ContainsKey off || ihRegs.ContainsKey off || cpRegs.ContainsKey off
+    let isGcIndirectReg (off: uint64) =
+        let dw = int (off >>> 2)
+        (dw >= Navi22Regs.PACKET3_SET_CONFIG_REG_START && dw < Navi22Regs.PACKET3_SET_CONFIG_REG_END) ||
+        (dw >= Navi22Regs.PACKET3_SET_CONTEXT_REG_START && dw < Navi22Regs.PACKET3_SET_CONTEXT_REG_END) ||
+        (dw >= Navi22Regs.PACKET3_SET_SH_REG_START && dw < Navi22Regs.PACKET3_SET_SH_REG_END) ||
+        (dw >= Navi22Regs.PACKET3_SET_UCONFIG_REG_START && dw < Navi22Regs.PACKET3_SET_UCONFIG_REG_END)
+    let tryWriteNbioHdp (off: uint64) (v: uint32) =
+        match nbioHdpFlushPair with
+        | Some (cfgReq, cfgDone) when off = cfgReq ->
+            nbioRegs.[cfgReq] <- v
+            nbioRegs.[cfgDone] <- v
+            true
+        | Some (_, cfgDone) when off = cfgDone ->
+            nbioRegs.[cfgDone] <- v
+            true
+        | _ when nbioRegs.ContainsKey off ->
+            nbioRegs.[off] <- v
+            true
+        | _ -> false
     let readRegByByteOff (off: uint64) =
         let mutable v = 0u
         if gfxRegs.TryGetValue(off, &v) then v
         elif sdmaRegs.TryGetValue(off, &v) then v
         elif ihRegs.TryGetValue(off, &v) then v
         elif cpRegs.TryGetValue(off, &v) then v
+        elif nbioRegs.TryGetValue(off, &v) then v
         else
             let dw = int (off >>> 2)
             if shRegs.TryGetValue(dw, &v) then v
@@ -1235,6 +1263,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         elif sdmaRegs.ContainsKey off then sdmaRegs.[off] <- v
         elif ihRegs.ContainsKey off then ihRegs.[off] <- v
         elif cpRegs.ContainsKey off then cpRegs.[off] <- v
+        elif tryWriteNbioHdp off v then ()
         else
             let dw = int (off >>> 2)
             if dw >= Navi22Regs.PACKET3_SET_SH_REG_START && dw < Navi22Regs.PACKET3_SET_SH_REG_END then
@@ -1452,8 +1481,24 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     | Some v -> if Cmp.test func (v &&& mask) (refv &&& mask) then 6, false, false else 0, true, false
                     | None -> 6, false, true
                 else
-                    if hdpFlush then writeRegByByteOff (uint64 (dw 2 &&& 0xFFFFFFFCu)) refv
-                    let v = readRegByByteOff (uint64 (dw 1 &&& 0xFFFFFFFCu))
+                    let doneOff = uint64 (dw 1 &&& 0xFFFFFFFCu)
+                    let reqOff = uint64 (dw 2 &&& 0xFFFFFFFCu)
+                    if hdpFlush then
+                        // When no explicit NBIO 2.3 HDP_FLUSH pair is configured, loopback
+                        // unmodeled adjacent REQ/DONE pairs (DONE = REQ + 4) so
+                        // sdma_v5_2_ring_emit_hdp_flush completes without external writes
+                        // while preserving modeled register tests (e.g. SDMA0 WPTR_POLL_ADDR).
+                        let genericPair =
+                            nbioHdpFlushPair.IsNone &&
+                            reqOff <> 0UL && doneOff <> 0UL && doneOff = reqOff + 4UL &&
+                            not (isModeledReg reqOff) && not (isModeledReg doneOff) &&
+                            not (isGcIndirectReg reqOff) && not (isGcIndirectReg doneOff)
+                        if genericPair then
+                            nbioRegs.[reqOff] <- refv
+                            nbioRegs.[doneOff] <- refv
+                        else
+                            writeRegByByteOff reqOff refv
+                    let v = readRegByByteOff doneOff
                     if Cmp.test func (v &&& mask) (refv &&& mask) then 6, false, false else 0, true, false
         | 10u -> // SDMA_OP_ATOMIC (navi10_sdma_pkt_open.h, integer TC_OPs)
             if n < 8 then 0, false, false
@@ -2570,6 +2615,12 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         initSdmaRegs ()
         initIhRegs ()
         initCpRegs ()
+        nbioRegs.Clear()
+        match nbioHdpFlushPair with
+        | Some (cfgReq, cfgDone) ->
+            nbioRegs.[cfgReq] <- 0u
+            nbioRegs.[cfgDone] <- 0u
+        | None -> ()
         initMailboxStubs ()
     /// Keep the default 3-arg constructor cold for discovery/aperture/rom tests.
     new(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>) =
@@ -2663,6 +2714,15 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     member _.HqdDoorbell(me: int, pipe: int, queue: int) =
         let mutable q = Unchecked.defaultof<Navi22HqdQueue>
         if hqdQueues.TryGetValue(hqdKey me pipe queue, &q) then hqdDoorbell q else -1
+    /// Configure the NBIO GPU_HDP_FLUSH_REQ / GPU_HDP_FLUSH_DONE byte-offset loopback pair.
+    /// Exact NBIO 2.3 offsets are not bundled in fakeamd/regs/; callers supply verified offsets.
+    member _.ConfigureHdpFlushLoopback(reqByteOff: uint64, doneByteOff: uint64) =
+        if reqByteOff = 0UL || doneByteOff = 0UL || reqByteOff = doneByteOff ||
+           reqByteOff &&& 3UL <> 0UL || doneByteOff &&& 3UL <> 0UL then
+            invalidArg "reqByteOff" "HDP flush REQ/DONE byte offsets must be distinct non-zero 4-byte aligned addresses"
+        nbioHdpFlushPair <- Some (reqByteOff, doneByteOff)
+        nbioRegs.[reqByteOff] <- 0u
+        nbioRegs.[doneByteOff] <- 0u
     /// Poll SDMA v5.2 instance again (e.g., after a POLL_REGMEM condition changes).
     member _.PollSdma(inst: int) = runSdma inst
     /// Poll GFX10 ring 0 / CP again.
@@ -2703,6 +2763,12 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         initSdmaRegs ()
         initIhRegs ()
         initCpRegs ()
+        nbioRegs.Clear()
+        match nbioHdpFlushPair with
+        | Some (cfgReq, cfgDone) ->
+            nbioRegs.[cfgReq] <- 0u
+            nbioRegs.[cfgDone] <- 0u
+        | None -> ()
         initMailboxStubs ()
         publish ()
     member _.ConfigRead(off, len) = pci.Read(off, len)
@@ -2767,6 +2833,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             elif sdmaRegs.TryGetValue(off, &v) then read v
             elif ihRegs.TryGetValue(off, &v) then read v
             elif cpRegs.TryGetValue(off, &v) then read v
+            elif nbioRegs.TryGetValue(off, &v) then read v
             elif shRegs.TryGetValue(int (off >>> 2), &v) then read v
             elif uconfigRegs.TryGetValue(int (off >>> 2), &v) then read v
             elif configRegs.TryGetValue(int (off >>> 2), &v) then read v
@@ -2899,6 +2966,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 gfxRegs.[invAckStart + uint64 eng * 4UL] <- value &&& 0xFFFFu
             | _ when off = l2StatusReg || off = grbmStatusReg || off = cpStatReg -> ()
             | _ when gfxRegs.ContainsKey off -> gfxRegs.[off] <- value
+            | _ when tryWriteNbioHdp off value -> ()
             | _ when ihRegs.ContainsKey off ->
                 let mutable handled = false
                 for ring in ihRings do
