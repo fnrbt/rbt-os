@@ -1228,7 +1228,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                    pspTmrNext >= pspTmrSize || uint64 fwSize > pspTmrSize - pspTmrNext then
                     status <- Navi22Regs.PSP_GFX_STATUS_NO_MEM
                 elif pspTmrMc > UInt64.MaxValue - pspTmrNext then
-                    report ($"PSP LOAD_IP_FW dst base overflow tmr=0x{pspTmrMc:x} next=0x{pspTmrNext:x}")
+                    report ($"PSP LOAD_IP_FW dst base address overflow tmr=0x{pspTmrMc:x} next=0x{pspTmrNext:x}")
                     status <- Navi22Regs.PSP_GFX_STATUS_NO_MEM
                 else
                     let dst = pspTmrMc + pspTmrNext

@@ -226,10 +226,10 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 ctx.Lint("kiq_mqd_wb_fault", $"{q.Name}:overflow", $"KIQ: MQD writeback address overflow at 0x{mqd:x} (vmid {mqdView.Vmid})")
             elif not (tryWrite32 mqdView (mqd + 138UL * 4UL) (uint32 q.Rptr)) then
                 q.Faulted <- true
-                ctx.Lint("kiq_mqd_wb_fault", q.Name, $"KIQ: MQD rptr writeback fault at 0x{mqd + 138UL * 4UL:x} (vmid {mqdView.Vmid})")
+                ctx.Lint("kiq_mqd_wb_fault", $"{q.Name}:rptr", $"KIQ: MQD rptr writeback fault at 0x{mqd + 138UL * 4UL:x} (vmid {mqdView.Vmid})")
             elif not (tryWrite64 mqdView (mqd + 182UL * 4UL) q.Wptr) then
                 q.Faulted <- true
-                ctx.Lint("kiq_mqd_wb_fault", q.Name, $"KIQ: MQD wptr writeback fault at 0x{mqd + 182UL * 4UL:x} (vmid {mqdView.Vmid})")
+                ctx.Lint("kiq_mqd_wb_fault", $"{q.Name}:wptr", $"KIQ: MQD wptr writeback fault at 0x{mqd + 182UL * 4UL:x} (vmid {mqdView.Vmid})")
     let computeQueues () = queues.Values |> Seq.filter (fun q -> q.Me <> 0) |> Seq.toList
     let isKiq (q: CpQueue) =
         let s = r.[Gc.RLC_CP_SCHEDULERS]
@@ -271,7 +271,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         | 0x79u | 0x68u | 0x69u | 0x76u ->                            // SET_{UCONFIG,CONFIG,CONTEXT,SH}_REG
             if cnt < 1 then
                 q.Faulted <- true
-                ctx.Lint("pm4_set_reg", $"{q.Name}:{op:x2}", $"CP {q.Name}: malformed SET_REG op 0x{op:x2} cnt {cnt} (length {len}), expected cnt >= 1")
+                ctx.Lint("pm4_set_reg", $"{q.Name}:{op:x2}:malformed", $"CP {q.Name}: malformed SET_REG op 0x{op:x2} cnt {cnt} (length {len}), expected cnt >= 1")
                 Fault len
             else
                 let baseReg, endReg =
@@ -283,7 +283,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let reg = baseReg + int (dw 1 &&& 0xFFFFu)
                 if reg + cnt > endReg then
                     q.Faulted <- true
-                    ctx.Lint("pm4_set_reg", $"{q.Name}:{op:x2}", $"CP {q.Name}: SET_REG op 0x{op:x2} out of range 0x{reg:x} count {cnt} (end 0x{endReg:x})")
+                    ctx.Lint("pm4_set_reg", $"{q.Name}:{op:x2}:range", $"CP {q.Name}: SET_REG op 0x{op:x2} out of range 0x{reg:x} count {cnt} (end 0x{endReg:x})")
                     Fault len
                 else
                     for i in 0 .. cnt - 1 do
@@ -613,14 +613,14 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                                 if view.ReadBytes(src, b, 0, bytes) then true
                                 else
                                     q.Faulted <- true
-                                    ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA read fault at 0x{src:x} ({bytes} B, vmid {view.Vmid})")
+                                    ctx.Lint("cp_dma_data_fault", $"{q.Name}:read", $"CP {q.Name}: DMA_DATA read fault at 0x{src:x} ({bytes} B, vmid {view.Vmid})")
                                     false
                             | s ->
                                 ctx.Lint("pm4_dma_data_src", string s, $"""CP {q.Name}: DMA_DATA SRC_SEL {s} not modelled""")
                                 false
                         if ready && not (view.WriteBytes(dst, b, 0, bytes)) then
                             q.Faulted <- true
-                            ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA write fault at 0x{dst:x} ({bytes} B, vmid {view.Vmid})")
+                            ctx.Lint("cp_dma_data_fault", $"{q.Name}:write", $"CP {q.Name}: DMA_DATA write fault at 0x{dst:x} ({bytes} B, vmid {view.Vmid})")
                         Ok len
                 else
                     Ok len

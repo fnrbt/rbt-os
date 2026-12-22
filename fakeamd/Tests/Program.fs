@@ -10597,7 +10597,7 @@ let testVegaW25FaultPaths (chipName: string) =
     resetSdmaRing ()
     lintMsgs.Clear()
     runSdma [| 12u; 0x4004u; 0u; 1u; 0u; 0x2000u; 0u; 0x1000u; 0u; 0u |]
-    let sPteGenMisalignOk = sdma.Faulted && hasLint "PTEPDE GEN invalid/overflow"
+    let sPteGenMisalignOk = sdma.Faulted && hasLint "PTEPDE GEN invalid/address overflow"
 
     resetSdmaRing ()
     runSdma [| 12u; uint32 pteWrapAddr; uint32 (pteWrapAddr >>> 32); 1u; 0u; 0x2000u; 0u; 0x1000u; 0u; 1u |]
@@ -10608,13 +10608,13 @@ let testVegaW25FaultPaths (chipName: string) =
     rawHost.W64(pDst, 0xAAAA_AAAA_3004_3004UL)
     let bigAddr = 0xFFFF_FFFF_FFFF_F000UL
     runSdma [| 12u; 0x4000u; 0u; 1u; 0u; uint32 bigAddr; uint32 (bigAddr >>> 32); 0x1000u; 0u; 1u |]
-    let sPteGenAddrOvOk = sdma.Faulted && r64 pDst = 0xAAAA_AAAA_3004_3004UL && hasLint "PTEPDE GEN addr overflow"
+    let sPteGenAddrOvOk = sdma.Faulted && r64 pDst = 0xAAAA_AAAA_3004_3004UL && hasLint "PTEPDE GEN address overflow"
 
     // 3f. PTEPDE COPY misaligned, src overflow, dst overflow.
     resetSdmaRing ()
     lintMsgs.Clear()
     runSdma [| (1u <<< 8) ||| 12u; 0x2004u; 0u; 0x4000u; 0u; 0xFFFFu; 0u; 0u |]
-    let sPteCopyMisalignOk = sdma.Faulted && hasLint "PTEPDE COPY invalid/overflow"
+    let sPteCopyMisalignOk = sdma.Faulted && hasLint "PTEPDE COPY invalid/address overflow"
 
     resetSdmaRing ()
     rawHost.W64(pDst, 0xAAAA_AAAA_3005_3005UL)
@@ -16718,6 +16718,379 @@ let private testNavi22W42Guards () =
          $"hqd=({hqdWrapCleanOk},{hqdWrapOvOk},{hqdShortCircuitOk}[f={dF.HqdFaulted(1, 0, 0)},st=0x{hSt:x},a=0x{hAddr:x}]) " +
          $"ptepde=({genPeOvOk},{genAddrOvOk},{copyOvOk},{copyBackOvOk},{rmwOvOk})")
 
+let private testVegaW43Guards (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let logMsgs = ResizeArray<string>()
+    let rawHost = TestHost(64 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let hasMsg (substr: string) = logMsgs |> Seq.exists (fun m -> m.Contains substr)
+
+    let dev = AmdApu(opts, host, ManualClock())
+    let clock = dev.Ctx.Clock :?> ManualClock
+    let settle () = clock.Advance 1_000_000L
+    let buf = Array.zeroCreate<byte> 8
+    let wr dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dev.BarWrite(5, uint64 dw * 4UL, buf, 4)
+    let vram = AmdOptions.vramBase opts
+    let ptMm = vram + 0x60000UL
+    let ptGfx = vram + 0x61000UL
+    let pRing = vram + 0x62000UL
+    let pData = vram + 0x63000UL
+    let pDst = vram + 0x64000UL
+    let pMqd0 = vram + 0x65000UL
+    let pMqd1 = vram + 0x66000UL
+    let pCmd = vram + 0x67000UL
+    let pFence = vram + 0x68000UL
+    let pSrc = vram + 0x69000UL
+    let pTmr = vram + 0x6A000UL
+    let setupMmGart entries =
+        for i in 0 .. 15 do rawHost.W64(ptMm + uint64 i * 8UL, 0UL)
+        for idx, phys in entries do rawHost.W64(ptMm + uint64 idx * 8UL, phys ||| 1UL)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 (ptMm >>> 12) <<< 12)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 (uint32 (ptMm >>> 32))
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 15u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_CNTL 1u
+    let setupGfxGart entries =
+        for i in 0 .. 15 do rawHost.W64(ptGfx + uint64 i * 8UL, 0UL)
+        for idx, phys in entries do rawHost.W64(ptGfx + uint64 idx * 8UL, phys ||| 1UL)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 (ptGfx >>> 12) <<< 12)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 (uint32 (ptGfx >>> 32))
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 15u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_CNTL 1u
+    let setupSdma () =
+        setupMmGart [ (0, pRing); (1, pData); (2, pDst) ]
+        wr Sdma0.SDMA0_UCODE_DATA 1u
+        wr Sdma0.SDMA0_GFX_RB_BASE (0x0u)
+        wr Sdma0.SDMA0_GFX_RB_BASE_HI 0u
+        wr Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE 1u
+        wr Sdma0.SDMA0_GFX_RB_RPTR 0u
+        wr Sdma0.SDMA0_GFX_RB_RPTR_HI 0u
+        wr Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE 0u
+        wr Sdma0.SDMA0_GFX_RB_WPTR 0u
+        wr Sdma0.SDMA0_GFX_RB_WPTR_HI 0u
+        wr Sdma0.SDMA0_GFX_RB_CNTL ((7u <<< 1) ||| 1u) // 512 B ring, VMID 0
+        wr Sdma0.SDMA0_F32_CNTL 0u
+    let mutable sWp = 0u
+    let runSdma (pkts: uint32[]) =
+        for d in pkts do
+            rawHost.W32(pRing + uint64 (sWp % 512u), d)
+            sWp <- sWp + 4u
+        wr Sdma0.SDMA0_GFX_RB_WPTR sWp
+        settle ()
+
+    // 1. Sdma4: normalized PTEPDE_* "address overflow" strings + distinct subwin_overflow / subwin_origin_overflow keys.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset(); sWp <- 0u
+    setupSdma ()
+    let sl0, si0 = dev.Lint.Count, dev.Lint.Infos
+    runSdma [| 12u; 0x4u; 0u; 1u; 0u; 0x2000u; 0u; 0x1000u; 0u; 0u |]
+    runSdma [| 12u; 0x2000u; 0u; 1u; 0u; 0xFFFFF000u; 0xFFFFFFFFu; 0x1000u; 0u; 1u |]
+    runSdma [| (1u <<< 8) ||| 12u; 0x1004u; 0u; 0x2000u; 0u; 0xFFFFu; 0u; 0u |]
+    // subwin origin overflow (base=0xFFFFFFFFFFFFFFF0, x=0x20) vs subwin range overflow (base=0xFFFFFFFFFFFFFFF0, x=0, width=0x20).
+    let subwinHdr = 1u ||| (4u <<< 8)
+    runSdma [| subwinHdr; 0xFFFFFFF0u; 0xFFFFFFFFu; 0x20u; 0u; 0u; 0x2000u; 0u; 0u; 0u; 0u; 0u; 0u |]
+    runSdma [| subwinHdr; 0xFFFFFFF0u; 0xFFFFFFFFu; 0u; 0u; 0u; 0x2000u; 0u; 0u; 0u; 0u; 0x1Fu; 0u |]
+    let sdmaLintOk =
+        dev.Lint.Count = sl0 + 5 && dev.Lint.Infos = si0 &&
+        hasMsg "HWLINT sdma_ptepde_fault: SDMA0: PTEPDE GEN invalid/address overflow" &&
+        hasMsg "HWLINT sdma_ptepde_fault: SDMA0: PTEPDE GEN address overflow" &&
+        hasMsg "HWLINT sdma_ptepde_fault: SDMA0: PTEPDE COPY invalid/address overflow" &&
+        hasMsg "HWLINT sdma_copy_fault: SDMA0: subwindow copy address overflow (vmid 0)" &&
+        hasMsg "HWLINT sdma_copy_fault: SDMA0: subwindow copy address overflow at 0xfffffffffffffff0 (vmid 0)"
+
+    // Clean Sdma4 path -> HWLINT 0 (+0 info).
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset(); sWp <- 0u
+    let sc0, sci0 = dev.Lint.Count, dev.Lint.Infos
+    setupSdma ()
+    runSdma [| 12u; 0x2000u; 0u; 1u; 0u; 0x9000u; 0u; 0x1000u; 0u; 0u
+               (1u <<< 8) ||| 12u; 0x2000u; 0u; 0x2008u; 0u; 0xFFFFu; 0u; 0u |]
+    let sdmaCleanOk =
+        dev.Lint.Count = sc0 && dev.Lint.Infos = sci0 && not dev.Sdma.Faulted &&
+        (uint64 (rawHost.R32(pDst + 8UL)) ||| (uint64 (rawHost.R32(pDst + 12UL)) <<< 32)) = 0x9001UL
+
+    // 2. Gfx9: distinct lint keys for cp_dma_data_fault (:overflow/:read/:write),
+    //    pm4_set_reg (:malformed/:range), and kiq_mqd_wb_fault (:overflow/:rptr/:wptr).
+    let setupGfx () =
+        setupGfxGart [ (0, pRing); (1, pData); (2, pDst) ]
+        wr Gc.CP_PFP_UCODE_DATA 1u
+        wr Gc.CP_ME_RAM_DATA 1u
+        wr Gc.CP_MEC_ME1_UCODE_DATA 1u
+        wr Gc.CP_RB0_BASE 0u
+        wr Gc.CP_RB0_BASE_HI 0u
+        wr Gc.CP_RB_VMID 0u
+        wr Gc.CP_RB0_CNTL 6u // 128 dw (512 B)
+        wr Gc.CP_RB0_WPTR 0u
+        wr Gc.CP_RB0_WPTR_HI 0u
+        wr Gc.CP_ME_CNTL 0u
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let gl0, gi0 = dev.Lint.Count, dev.Lint.Infos
+    setupGfx ()
+    let mutable gWp = 0u
+    let runGfx (pkts: uint32[]) =
+        for d in pkts do
+            rawHost.W32(pRing + uint64 ((gWp % 128u) * 4u), d)
+            gWp <- gWp + 1u
+        wr Gc.CP_RB0_WPTR gWp
+        settle ()
+    // cp_dma_data_fault: overflow, read (unmapped 0x9000), write (unmapped 0x9000).
+    runGfx [| 0xC0055000u; 0u; 0xFFFFFFFCu; 0xFFFFFFFFu; 0x2000u; 0u; 8u |]
+    runGfx [| 0xC0055000u; 0u; 0x9000u; 0u; 0x2000u; 0u; 4u |]
+    runGfx [| 0xC0055000u; 0u; 0x1000u; 0u; 0x9000u; 0u; 4u |]
+    // pm4_set_reg: malformed (cnt=0) and out-of-range (0xC000 + 0x500 + 1 > 0xC400).
+    runGfx [| 0xC0007900u; 0u |]
+    runGfx [| 0xC0017900u; 0x500u; 0u |]
+    let gfxLintOk =
+        dev.Lint.Count = gl0 + 5 && dev.Lint.Infos = gi0 &&
+        hasMsg "HWLINT cp_dma_data_fault: CP gfx: DMA_DATA address overflow" &&
+        hasMsg "HWLINT cp_dma_data_fault: CP gfx: DMA_DATA read fault at 0x9000" &&
+        hasMsg "HWLINT cp_dma_data_fault: CP gfx: DMA_DATA write fault at 0x9000" &&
+        hasMsg "HWLINT pm4_set_reg: CP gfx: malformed SET_REG op 0x79" &&
+        hasMsg "HWLINT pm4_set_reg: CP gfx: SET_REG op 0x79 out of range"
+
+    // kiq_mqd_wb_fault (:rptr, :wptr, :overflow) on comp_1.0.1 via KIQ MAP/UNMAP_QUEUES.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let kl0, ki0 = dev.Lint.Count, dev.Lint.Infos
+    setupGfxGart [ (0, pRing); (1, pData); (2, pMqd0); (3, pMqd1) ]
+    wr Gc.CP_MEC_ME1_UCODE_DATA 1u
+    wr Gc.CP_MEC_CNTL 0u
+    // KIQ = comp_1.0.0 (RLC_CP_SCHEDULERS = (1<<5)|(0<<3)|0 = 0x20).
+    wr Gc.RLC_CP_SCHEDULERS 0x20u
+    wr Gc.GRBM_GFX_CNTL (1u <<< 2) // me=1, pipe=0, queue=0
+    wr Gc.CP_HQD_PQ_BASE 0u
+    wr Gc.CP_HQD_PQ_BASE_HI 0u
+    wr Gc.CP_HQD_PQ_CONTROL 6u
+    wr Gc.CP_HQD_VMID 0u
+    wr Gc.CP_HQD_PQ_RPTR 0u
+    wr Gc.CP_HQD_PQ_WPTR_LO 0u
+    wr Gc.CP_HQD_PQ_WPTR_HI 0u
+    wr Gc.CP_HQD_PQ_DOORBELL_CONTROL ((0x20u <<< 2) ||| (1u <<< 30))
+    wr Gc.CP_HQD_ACTIVE 1u
+    let mutable kWp = 0u
+    let runKiq (pkts: uint32[]) =
+        for d in pkts do
+            rawHost.W32(pRing + uint64 ((kWp % 128u) * 4u), d)
+            kWp <- kWp + 1u
+        dev.Gfx.Doorbell(0x20, uint64 kWp) |> ignore
+        settle ()
+    // Place MQD at VA 0x2D30 so dw138 (rptr) is at 0x2F58 (page 2) and dw182 (wptr) is at 0x3008 (page 3).
+    let mqdSplit = 0x2D30UL
+    let mapPkt (mqdVa: uint64) =
+        [| 0xC005A200u; (1u <<< 29) ||| (1u <<< 13); (0x10u <<< 2)
+           uint32 mqdVa; uint32 (mqdVa >>> 32); 0u; 0u |]
+    let unmapPkt = [| 0xC004A300u; (1u <<< 29); (0x10u <<< 2); 0u; 0u; 0u |]
+    // Case A: rptr WB fault (unmap page 2 after mapping).
+    rawHost.W32(pMqd0 + 0xD30UL + 128UL * 4UL, uint32 mqdSplit)
+    rawHost.W32(pMqd0 + 0xD30UL + 129UL * 4UL, uint32 (mqdSplit >>> 32))
+    rawHost.W32(pMqd0 + 0xD30UL + 128UL * 4UL + uint64 (Gc.CP_HQD_PQ_CONTROL - Gc.CP_MQD_BASE_ADDR) * 4UL, 6u)
+    runKiq (mapPkt mqdSplit)
+    rawHost.W64(ptGfx + 2UL * 8UL, 0UL) // unmap page 2 -> rptr WB fault at 0x2F58
+    runKiq unmapPkt
+    // Case B: wptr WB fault (page 2 mapped, page 3 unmapped after mapping).
+    setupGfxGart [ (0, pRing); (1, pData); (2, pMqd0); (3, pMqd1) ]
+    runKiq (mapPkt mqdSplit)
+    rawHost.W64(ptGfx + 3UL * 8UL, 0UL) // unmap page 3 -> wptr WB fault at 0x3008
+    runKiq unmapPkt
+    // Case C: MQD writeback address overflow (write CP_MQD_BASE_ADDR on comp_1.0.1 directly then dequeue).
+    setupGfxGart [ (0, pRing); (1, pData); (2, pMqd0); (3, pMqd1) ]
+    runKiq (mapPkt mqdSplit)
+    wr Gc.GRBM_GFX_CNTL ((1u <<< 2) ||| (1u <<< 8)) // me=1, pipe=0, queue=1
+    wr Gc.CP_MQD_BASE_ADDR 0xFFFFFE00u
+    wr Gc.CP_MQD_BASE_ADDR_HI 0xFFFFFFFFu
+    wr Gc.CP_HQD_DEQUEUE_REQUEST 1u
+    let kAfterC = dev.Lint.Count
+    let kiqLintOk =
+        kAfterC = kl0 + 3 && dev.Lint.Infos = ki0 &&
+        hasMsg "HWLINT kiq_mqd_wb_fault: KIQ: MQD rptr writeback fault at 0x2f58" &&
+        hasMsg "HWLINT kiq_mqd_wb_fault: KIQ: MQD wptr writeback fault at 0x3008" &&
+        hasMsg "HWLINT kiq_mqd_wb_fault: KIQ: MQD writeback address overflow at 0xfffffffffffffe00"
+
+    // Clean Gfx9 path -> HWLINT 0 (+0 info).
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let gc0, gci0 = dev.Lint.Count, dev.Lint.Infos
+    setupGfx ()
+    gWp <- 0u
+    rawHost.W32(pData, 0xCAFE_4301u)
+    runGfx [| 0xC0055000u; 0u; 0x1000u; 0u; 0x2000u; 0u; 4u |]
+    let gfxCleanOk =
+        dev.Lint.Count = gc0 && dev.Lint.Infos = gci0 && not dev.Gfx.GfxFaulted &&
+        rawHost.R32(pDst) = 0xCAFE_4301u
+
+    // 3. Ih4: distinct lint keys for ih_rptr_align (:write/:read/:doorbell) and ih_wptr_align (:write).
+    let ihLogs = ResizeArray<string>()
+    let ihLint = Lint(fun m -> ihLogs.Add m)
+    let ihRegs = RegFile(int (opts.Chip.MmioBarSize / 4L), fun _ _ -> ())
+    let ihCtx : Ctx =
+        { Chip = opts.Chip; Opts = opts; Regs = ihRegs; Host = host; Clock = ManualClock()
+          VramBase = vram; VramSize = 16UL * 1048576UL; Linter = ihLint }
+    let ih = Ih4(ihCtx, PhysMem(host))
+    let ihPhys = 0x80000UL
+    ih.Reset()
+    ihRegs.Write(Osssys.IH_RB_BASE, uint32 (ihPhys >>> 8))
+    ihRegs.Write(Osssys.IH_RB_BASE_HI, uint32 (ihPhys >>> 40))
+    ihRegs.Write(Osssys.IH_RB_CNTL, 1u ||| (4u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17))
+    ihRegs.Write(Osssys.IH_RB_RPTR, 0x24u)  // ih_rptr_align@ih0:write
+    ih.Post(Iv.make IhClient.SDMA0 224 0)   // ih_rptr_align@ih0:read
+    ih.DoorbellRptr(0x24u)                  // ih_rptr_align@ih0:doorbell
+    ihRegs.Write(Osssys.IH_RB_WPTR, 0x04u)  // ih_wptr_align@ih0:write
+    let ihHas (sub: string) = ihLogs |> Seq.exists (fun m -> m.Contains sub)
+    let ihLintOk =
+        ihLint.Count = 4 && ihLint.Infos = 0 &&
+        ihHas "HWLINT ih_rptr_align: IH: unaligned IH_RB_RPTR write 0x24" &&
+        ihHas "HWLINT ih_rptr_align: IH: unaligned IH_RB_RPTR 0x24" &&
+        ihHas "HWLINT ih_rptr_align: IH: unaligned IH_RB_RPTR doorbell 0x24" &&
+        ihHas "HWLINT ih_wptr_align: IH: unaligned IH_RB_WPTR write 0x4"
+    // Clean Ih4 path -> HWLINT 0 (+0 info).
+    ihLogs.Clear(); ihLint.Reset(); ih.Reset()
+    let ic0, ici0 = ihLint.Count, ihLint.Infos
+    ihRegs.Write(Osssys.IH_RB_BASE, uint32 (ihPhys >>> 8))
+    ihRegs.Write(Osssys.IH_RB_BASE_HI, uint32 (ihPhys >>> 40))
+    ihRegs.Write(Osssys.IH_RB_CNTL, 1u ||| (4u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17))
+    ih.Post(Iv.make IhClient.SDMA0 224 0)
+    let ihCleanOk = ihLint.Count = ic0 && ihLint.Infos = ici0 && ih.Posted = 1L
+
+    // 4. Psp10: SETUP_TMR overflow rejected while preserving prior valid TMR (defense-in-depth invariant
+    //    behind LOAD_IP_FW write_base_overflow/write_overflow), then LOAD_IP_FW succeeds into prior TMR.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    setupMmGart [ (0, pRing); (1, pCmd); (2, pFence); (3, pSrc); (5, pTmr) ]
+    let clearCmd () = for i = 0 to 255 do rawHost.W32(pCmd + uint64 (i * 4), 0u)
+    let writePspFrame slot cmdMc fenceMc fenceVal =
+        let off = uint64 (slot * 64)
+        rawHost.W64(pRing + off + 0UL, cmdMc)
+        rawHost.W64(pRing + off + 12UL, fenceMc)
+        rawHost.W32(pRing + off + 20UL, fenceVal)
+    wr Mp.MP0_SMN_C2PMSG_69 0u
+    wr Mp.MP0_SMN_C2PMSG_70 0u
+    wr Mp.MP0_SMN_C2PMSG_71 0x1000u
+    wr Mp.MP0_SMN_C2PMSG_64 (2u <<< 16)
+    // Frame 0: valid SETUP_TMR at VA 0x5000 size 0x1000.
+    let pBase0, piBase0 = dev.Lint.Count, dev.Lint.Infos
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 5u)
+    rawHost.W64(pCmd + 28UL, 0x5000UL)
+    rawHost.W32(pCmd + 36UL, 0x1000u)
+    writePspFrame 0 0x1000UL 0x2000UL 0x4301u
+    wr Mp.MP0_SMN_C2PMSG_67 16u
+    let pl0, pi0 = dev.Lint.Count, dev.Lint.Infos
+    // Frame 1: overflowing SETUP_TMR rejected with 0xFFFF0003u, prior TMR preserved.
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 5u)
+    rawHost.W64(pCmd + 28UL, 0xFFFFFFFFFFFFFF80UL)
+    rawHost.W32(pCmd + 36UL, 0x2000u)
+    writePspFrame 1 0x1000UL 0x2000UL 0x4302u
+    wr Mp.MP0_SMN_C2PMSG_67 32u
+    let tmrRejectSt = rawHost.R32(pCmd + 864UL)
+    // Frame 2: LOAD_IP_FW VCN lands cleanly in preserved TMR at 0x5000.
+    rawHost.W32(pSrc, 0x56434E43u)
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 6u)
+    rawHost.W64(pCmd + 28UL, 0x3000UL)
+    rawHost.W32(pCmd + 36UL, 0x100u)
+    rawHost.W32(pCmd + 40UL, uint32 PspFw.VCN)
+    writePspFrame 2 0x1000UL 0x2000UL 0x4303u
+    wr Mp.MP0_SMN_C2PMSG_67 48u
+    let pspInvOk =
+        pl0 = pBase0 && pi0 = piBase0 &&
+        tmrRejectSt = 0xFFFF0003u &&
+        dev.Lint.Count = pl0 + 1 && dev.Lint.Infos = pi0 &&
+        hasMsg "HWLINT psp_tmr_fault: PSP: SETUP_TMR address overflow" &&
+        rawHost.R32(pCmd + 864UL) = 0u &&
+        dev.Psp.Loaded PspFw.VCN &&
+        rawHost.R32(pTmr) = 0x56434E43u
+
+    check (chipName + " Vega W43 PTEPDE normalization, lint key uniqueness & Psp10 TMR invariant")
+        (sdmaLintOk && sdmaCleanOk && gfxLintOk && kiqLintOk && gfxCleanOk && ihLintOk && ihCleanOk && pspInvOk)
+        ($"sdma=({sdmaLintOk},{sdmaCleanOk}) gfx=({gfxLintOk},{kiqLintOk}[c={kAfterC},kl0={kl0}],{gfxCleanOk}) ih=({ihLintOk}[c={ihLint.Count}],{ihCleanOk}) psp={pspInvOk}[st=0x{tmrRejectSt:x}]")
+
+let private testNavi22W43Guards () =
+    // 1. Default 3-arg Navi22 constructor stays strictly cold.
+    let coldRaw = TestHost(4096)
+    let coldHost =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (coldRaw :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (coldRaw :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (coldRaw :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (coldRaw :> IAmdHost).IrqMode()
+            member _.SetIntx s = (coldRaw :> IAmdHost).SetIntx s
+            member _.Log(_, _) = () }
+    let coldDev = Navi22(coldHost, None, ReadOnlyMemory<byte>.Empty)
+    let coldOk =
+        not coldDev.PspSosAlive && not coldDev.IhEnabled &&
+        coldDev.SdmaExecuted 0 = 0L && coldDev.CpExecuted = 0L
+
+    // 2. PSP11 SETUP_TMR overflow preserves prior valid TMR, LOAD_IP_FW src overflow contains "address overflow",
+    //    and clean LOAD_IP_FW emits zero logs.
+    let logs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logs.Add msg }
+    let mem = SparseNavi22Memory(12UL <<< 30)
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 4
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let mp0Off reg = uint64 (Chips.reg Chips.navi22 HwIp.MP0 0 reg) * 4UL
+    let pRing = 0x300000UL
+    let pCmd = 0x301000UL
+    let pFence = 0x302000UL
+    let pSrc = 0x303000UL
+    let pTmr = 0x304000UL
+    let mutable pWp = 0u
+    let submit id (a: uint64) (sz: uint32) (fwType: uint32) (fenceVal: uint32) =
+        for i in 0 .. 255 do mem.Write32(pCmd + uint64 (i * 4), 0u)
+        mem.Write32(pCmd + 0UL, 960u)
+        mem.Write32(pCmd + 8UL, id)
+        mem.Write64(pCmd + 28UL, a)
+        mem.Write32(pCmd + 36UL, sz)
+        mem.Write32(pCmd + 40UL, fwType)
+        let fOff = uint64 ((pWp % 1024u) * 4u)
+        mem.Write64(pRing + fOff + 0UL, pCmd)
+        mem.Write64(pRing + fOff + 12UL, pFence)
+        mem.Write32(pRing + fOff + 20UL, fenceVal)
+        pWp <- pWp + 16u
+        set (mp0Off Navi22Regs.MP0_C2PMSG_67) pWp
+        mem.Read32(pCmd + 864UL)
+    // Init PSP11 GPCOM ring (boot sOS first).
+    set (mp0Off Navi22Regs.MP0_C2PMSG_35) Navi22Regs.PSP_BL_LOAD_SOSDRV
+    set (mp0Off Navi22Regs.MP0_C2PMSG_69) (uint32 pRing)
+    set (mp0Off Navi22Regs.MP0_C2PMSG_70) (uint32 (pRing >>> 32))
+    set (mp0Off Navi22Regs.MP0_C2PMSG_71) 0x1000u
+    set (mp0Off Navi22Regs.MP0_C2PMSG_64) Navi22Regs.PSP_CMD_INIT_GPCOM_RING
+    logs.Clear()
+    let stSetup = submit Navi22Regs.GFX_CMD_ID_SETUP_TMR pTmr 0x2000u 0u 0x4311u
+    let stOv = submit Navi22Regs.GFX_CMD_ID_SETUP_TMR 0xFFFFFFFFFFFFF000UL 0x2000u 0u 0x4312u
+    mem.Write32(pSrc, 0x56434E44u)
+    let stLoadClean = submit Navi22Regs.GFX_CMD_ID_LOAD_IP_FW pSrc 0x100u (uint32 PspFw.VCN) 0x4313u
+    let cleanOk = stSetup = 0u && stOv = Navi22Regs.PSP_GFX_STATUS_INVALID_PARAM && stLoadClean = 0u && logs.Count = 0
+    let stSrcOv = submit Navi22Regs.GFX_CMD_ID_LOAD_IP_FW 0xFFFFFFFFFFFFFF80UL 0x100u (uint32 PspFw.VCN) 0x4314u
+    let srcOvOk =
+        stSrcOv = Navi22Regs.PSP_GFX_STATUS_NO_MEM &&
+        (logs |> Seq.exists (fun m -> m.Contains "PSP LOAD_IP_FW address overflow"))
+
+    check "Navi22 W43 cold 3-arg & PSP11 TMR invariant / address overflow log"
+        (coldOk && cleanOk && srcOvOk)
+        ($"cold={coldOk} clean=({cleanOk}[s={stSetup:x},ov={stOv:x},l={stLoadClean:x},logs={logs.Count}]) srcOv={srcOvOk}")
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -16779,6 +17152,7 @@ let main argv =
             testNavi22W40Guards ()
             testNavi22W41Guards ()
             testNavi22W42Guards ()
+            testNavi22W43Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -16805,5 +17179,6 @@ let main argv =
             testVegaW40Guards c
             testVegaW41Guards c
             testVegaW42Guards c
+            testVegaW43Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

@@ -48,11 +48,11 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
     let rptr () =
         let raw = r.[Osssys.IH_RB_RPTR]
         if (raw &&& 0x1Cu) <> 0u then
-            ctx.Lint("ih_rptr_align", "ih0", $"IH: unaligned IH_RB_RPTR 0x{raw:x}")
+            ctx.Lint("ih_rptr_align", "ih0:read", $"IH: unaligned IH_RB_RPTR 0x{raw:x}")
         raw &&& 0x3FFE0u
     let wptrAligned () =
         if (wptr &&& 0x1Cu) <> 0u then
-            ctx.Lint("ih_wptr_align", "ih0", $"IH: unaligned IH_RB_WPTR 0x{wptr:x}")
+            ctx.Lint("ih_wptr_align", "ih0:read", $"IH: unaligned IH_RB_WPTR 0x{wptr:x}")
         wptr &&& 0x3FFE0u
     let ihUnread (rptrVal: uint32) =
         let size = ringSize ()
@@ -118,7 +118,7 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
     /// Doorbell write in the IH range: the new read pointer.
     member _.DoorbellRptr(v: uint32) =
         if (v &&& 0x1Cu) <> 0u then
-            ctx.Lint("ih_rptr_align", "ih0", $"IH: unaligned IH_RB_RPTR doorbell 0x{v:x}")
+            ctx.Lint("ih_rptr_align", "ih0:doorbell", $"IH: unaligned IH_RB_RPTR doorbell 0x{v:x}")
         r.[Osssys.IH_RB_RPTR] <- v
         // RPTR_REARM: fire again while entries remain (MSI edge would be lost otherwise)
         if enabled () && cntl () &&& (1u <<< 21) <> 0u && ihUnread v then raise ()
@@ -140,12 +140,12 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
         r.Plain(Osssys.IH_RB_RPTR, 0u)
         r.OnWrite(Osssys.IH_RB_RPTR, fun a v ->
             if (v &&& 0x1Cu) <> 0u then
-                ctx.Lint("ih_rptr_align", "ih0", $"IH: unaligned IH_RB_RPTR write 0x{v:x}")
+                ctx.Lint("ih_rptr_align", "ih0:write", $"IH: unaligned IH_RB_RPTR write 0x{v:x}")
             r.[a] <- v)
         r.Plain(Osssys.IH_RB_WPTR, 0u)
         r.OnRead(Osssys.IH_RB_WPTR, fun _ -> wptrReg ())
         // software resets the write pointer while the ring is disabled
         r.OnWrite(Osssys.IH_RB_WPTR, fun a v ->
             if (v &&& 0x1Cu) <> 0u then
-                ctx.Lint("ih_wptr_align", "ih0", $"IH: unaligned IH_RB_WPTR write 0x{v:x}")
+                ctx.Lint("ih_wptr_align", "ih0:write", $"IH: unaligned IH_RB_WPTR write 0x{v:x}")
             wptr <- v &&& 0x3FFE0u; overflow <- false; r.[a] <- v)
