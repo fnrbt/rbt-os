@@ -168,7 +168,8 @@ let ahciIssue (ps: KPtr) =
 // Poll slot 0: -2 busy, 0 done ok, >0 error (TFD | 0x20000)
 let ahciPoll (ps: KPtr) =
     let is = portR ps 0x10<regoff>
-    if (is &&& ahciFatalIrqs) <> 0 then 0x20000 ||| (portR ps 0x20<regoff> &&& 0xFFFF)
+    if isOnes32 is then 0x2FFFF
+    elif (is &&& ahciFatalIrqs) <> 0 then 0x20000 ||| (portR ps 0x20<regoff> &&& 0xFFFF)
     elif (portR ps 0x38<regoff> &&& 1) <> 0 then -2
     else
         let tfd = portR ps 0x20<regoff>
@@ -470,11 +471,14 @@ let ahciSetupIrq (h: KPtr) =
     let b = bdfOf (ahGet h AH_BUS) (ahGet h AH_DEV) (ahGet h AH_FUNC)
     if pciCapFind b 0x05 <> 0<regoff> && ahciIrqEnable = 1 then
         let w = irqWaitAlloc ()
-        let _ = msiProgram b (irqWaitVector w) (rtLapicId ())
-        pciIntxDisable b
-        ahSet h AH_VEC (int w)
-        hbaW h 0x08<regoff> (-1)
-        hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| 2)
+        if msiProgram b (irqWaitVector w) (rtLapicId ()) then
+            pciIntxDisable b
+            ahSet h AH_VEC (int w)
+            hbaW h 0x08<regoff> (-1)
+            hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| 2)
+        else
+            irqWaitFree w true |> ignore
+            ahciLog h "MSI programming failed, using polling\n"
 
 // Register every working port as a block device
 let ahciPorts (h: KPtr) (test: bool) =
@@ -603,6 +607,7 @@ let private ahciReleaseData (ps: KPtr) (m: int) (success: bool) =
             if success && kRd64 (msgPayloadK m) (REQ_OP * 1<bytes>) = int64 BDEV_READ then
                 kCopy (bdevReqAddrK m) (dmaBufK bounce) size
             dmaFree bounce
+        ahSet ps AP_BOUNCE 0
         ahSet ps AP_DMA_BYTES 0
         let h = ahGetPtr ps AP_HBA
         if ahGet h AH_UNMAPPED = 0 then
@@ -792,7 +797,9 @@ let private ahciPowerStop (h: KPtr) (ps: KPtr) =
     // The owner handles one FIFO request at a time: no new admission
     // until after restoring the hardware, no in-flight DMA at this point.
 
-    hbaW h 0x04<regoff> (hbaR h 0x04<regoff> &&& ~~~2)
+    let ghc = hbaR h 0x04<regoff>
+    if isOnes32 ghc then kernelPanic "AHCI S3 controller disconnected"
+    hbaW h 0x04<regoff> (ghc &&& ~~~2)
     portW ps 0x14<regoff> 0
     // Drain the disk's volatile cache before stopping its DMA engines.
     ahciBuild ps 0xEA 0L 0 0L<dma> 0<bytes> 0
@@ -806,10 +813,12 @@ let private ahciPowerStop (h: KPtr) (ps: KPtr) =
     ahciAck ps
     let regs = ahMmio ps AP_REGS
     let b = ahciBdf h
-    let msi = pciCapFind b 0x05 + 2<regoff>
-    pciWr16 b msi (pciRd16 b msi &&& ~~~1)
-    pciWr32 b 4<regoff> (pciRd16 b 4<regoff> &&& ~~~4)
-    if pciRd16 b 4<regoff> &&& 4 <> 0 then kernelPanic "AHCI S3 bus mastering still enabled"
+    let msiCap = pciCapFind b 0x05
+    if msiCap <> 0<regoff> then
+        let msi = msiCap + 2<regoff>
+        let ctl = pciRd16 b msi
+        if ctl <> 0xFFFF then pciWr16 b msi (ctl &&& ~~~1)
+    ioStopMaster b
     { Port = ps
       CommandList = dmaOfDevice (regRd64Halves regs 0<regoff>)
       Fis = dmaOfDevice (regRd64Halves regs 8<regoff>) }
@@ -972,6 +981,13 @@ let ahciPowerStart (grant: AhciPowerPort, request: RecvEndpoint, reply: SendEndp
                     BDEV_EINVAL
             running <- endpointTrySend reply (status + AHCI_STATUS_BIAS) = 1
     if Option.isNone parked then ahciPowerStop h ps |> ignore
+    let msiCap = pciCapFind b 0x05
+    let msiStopped =
+        if msiCap = 0<regoff> then false
+        else
+            let ctl = pciRd16 b (msiCap + 2<regoff>)
+            ctl <> 0xFFFF && (ctl &&& 1) = 0
+    irqWaitFree irq msiStopped |> ignore
     dmaFree (ahGet ps AP_DESCRIPTORS * 1<dmabuf>)
     pageFreeK ps
     pageFreeK h
