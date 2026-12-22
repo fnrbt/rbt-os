@@ -2708,7 +2708,7 @@ check "w19 source sync: usbHubFinishPort reset-timeout exit propagates XHCI_CC_G
     containsBlock "os/xhci.fs" """                            elif xhciDisconnected hc then XHCI_CC_GONE
                             else CC_SUCCESS
                 else (if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS)
-    else CC_SUCCESS""")
+    else xhciStatusOrGone hc slot""")
 
 check "w19 sim: usbClsServe SET_INTERFACE CC_SUCCESS skips altOff commit and fails slot on disconnect" (
     let simSetIf (st: SimState) (altState: int ref) (previous: int) (alt: int) (xferCc: int) (postDisc: bool) (resetCc: int) (postResetDisc: bool) =
@@ -2822,6 +2822,148 @@ check "w19 sim: usbHubFinishPort reset-timeout exit returns XHCI_CC_GONE on disc
     let r6 = simFinishAfterReset CC_SUCCESS ready false
     r1 = XHCI_CC_GONE && r2 = CC_SUCCESS && r3 = XHCI_CC_GONE &&
     r4 = XHCI_CC_GONE && r5 = XHCI_CC_GONE && r6 = CC_SUCCESS)
+
+// ---- Wave 20: harden remaining unconditional else CC_SUCCESS exits in hub/root enumeration ----
+check "w20 source sync: xhciStatusOrGone helper defined cleanly" (
+    containsBlock "os/xhci.fs" """let private xhciStatusOrGone (hc: Controller) (slot: int) =
+    if xhciDisconnected hc then
+        xhciFailSlot hc slot
+        XHCI_CC_GONE
+    else CC_SUCCESS""")
+
+check "w20 source sync: usbHubFinishPort guards resetReqCc error and non-connected/non-vacant exits" (
+    containsBlock "os/xhci.fs" """        let resetReqCc = usbHubPortFeatureCc hc slot 3 4 port
+        if resetReqCc = XHCI_CC_GONE then XHCI_CC_GONE
+        elif resetReqCc <> CC_SUCCESS then xhciStatusOrGone hc slot""" &&
+    containsBlock "os/xhci.fs" """                else (if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS)
+    else xhciStatusOrGone hc slot""")
+
+check "w20 source sync: usbHubScanPort guards clearConnCc, removeTree, and statusCc non-gone exits" (
+    containsBlock "os/xhci.fs" """                        else xhciStatusOrGone hc slot
+                else usbHubFinishPort hc slot port status vacant
+            else xhciStatusOrGone hc slot
+        else xhciStatusOrGone hc slot
+    else CC_SUCCESS""")
+
+check "w20 source sync: xhciScanRoot guards trailing else exits with xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """            elif isOnes32 ps || xhciDisconnected hc then XHCI_CC_GONE
+            else CC_SUCCESS
+        else xhciStatusOrGone hc child
+    else xhciStatusOrGone hc child""")
+
+check "w20 sim: usbHubFinishPort resetReqCc error and non-connected/non-vacant exits fail slot on disconnect" (
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simFinishEntry (slotFailed: bool ref) (slot: int) (clearGone: bool) (shouldReset: bool) (resetReqCc: int) (disc: bool) : int =
+        if clearGone then XHCI_CC_GONE
+        elif shouldReset then
+            if resetReqCc = XHCI_CC_GONE then XHCI_CC_GONE
+            elif resetReqCc <> CC_SUCCESS then simStatusOrGone slotFailed slot disc
+            else CC_SUCCESS
+        else simStatusOrGone slotFailed slot disc
+    // resetReqCc non-gone error (e.g. 4 / stall 6) with disconnect fails hub slot and returns XHCI_CC_GONE
+    let f1 = ref false
+    let r1 = simFinishEntry f1 5 false true 4 true
+    let f2 = ref false
+    let r2 = simFinishEntry f2 5 false true 6 true
+    // resetReqCc non-gone error without disconnect returns CC_SUCCESS without failing slot
+    let f3 = ref false
+    let r3 = simFinishEntry f3 5 false true 4 false
+    // Non-connected / non-vacant / max-depth branch with disconnect fails hub slot and returns XHCI_CC_GONE
+    let f4 = ref false
+    let r4 = simFinishEntry f4 5 false false CC_SUCCESS true
+    // Non-connected / non-vacant branch without disconnect returns CC_SUCCESS without failing slot
+    let f5 = ref false
+    let r5 = simFinishEntry f5 5 false false CC_SUCCESS false
+    // clearGone still returns XHCI_CC_GONE directly
+    let f6 = ref false
+    let r6 = simFinishEntry f6 5 true false CC_SUCCESS false
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = XHCI_CC_GONE && f2.Value &&
+    r3 = CC_SUCCESS && not f3.Value &&
+    r4 = XHCI_CC_GONE && f4.Value &&
+    r5 = CC_SUCCESS && not f5.Value &&
+    r6 = XHCI_CC_GONE && not f6.Value)
+
+check "w20 sim: usbHubScanPort non-gone exits propagate XHCI_CC_GONE and fail hub slot on disconnect" (
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simScan (slotFailed: bool ref) (slot: int) (statusCc: int) (status: int) (removeOk: bool) (clearChangesGone: bool) (clearConnCc: int) (disc: bool) : int =
+        if statusCc = XHCI_CC_GONE then XHCI_CC_GONE
+        elif statusCc = CC_SUCCESS && status >= 0 then
+            if removeOk then
+                if clearChangesGone then XHCI_CC_GONE
+                elif clearConnCc = XHCI_CC_GONE then XHCI_CC_GONE
+                elif clearConnCc = CC_SUCCESS then CC_SUCCESS
+                else simStatusOrGone slotFailed slot disc
+            else simStatusOrGone slotFailed slot disc
+        else simStatusOrGone slotFailed slot disc
+    // clearConnCc non-gone error + disconnect
+    let f1 = ref false
+    let r1 = simScan f1 3 CC_SUCCESS 0x0101 true false 4 true
+    // clearConnCc non-gone error without disconnect
+    let f2 = ref false
+    let r2 = simScan f2 3 CC_SUCCESS 0x0101 true false 4 false
+    // removeTree failure + disconnect
+    let f3 = ref false
+    let r3 = simScan f3 3 CC_SUCCESS 0x0101 false false CC_SUCCESS true
+    // removeTree failure without disconnect
+    let f4 = ref false
+    let r4 = simScan f4 3 CC_SUCCESS 0x0101 false false CC_SUCCESS false
+    // initial statusCc non-gone error + disconnect
+    let f5 = ref false
+    let r5 = simScan f5 3 4 -1 true false CC_SUCCESS true
+    // initial statusCc CC_SUCCESS with negative status + disconnect
+    let f6 = ref false
+    let r6 = simScan f6 3 CC_SUCCESS -1 true false CC_SUCCESS true
+    // initial statusCc non-gone error without disconnect
+    let f7 = ref false
+    let r7 = simScan f7 3 4 -1 true false CC_SUCCESS false
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = CC_SUCCESS && not f2.Value &&
+    r3 = XHCI_CC_GONE && f3.Value &&
+    r4 = CC_SUCCESS && not f4.Value &&
+    r5 = XHCI_CC_GONE && f5.Value &&
+    r6 = XHCI_CC_GONE && f6.Value &&
+    r7 = CC_SUCCESS && not f7.Value)
+
+check "w20 sim: xhciScanRoot trailing else exits propagate XHCI_CC_GONE and fail nonzero child on disconnect" (
+    let simStatusOrGone (childFailed: bool ref) (child: int) (disc: bool) : int =
+        if disc then
+            if child > 0 then childFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simRootExit (childFailed: bool ref) (child: int) (removeOk: bool) (doProbe: bool) (disc: bool) : int =
+        if removeOk then
+            if doProbe then CC_SUCCESS
+            else simStatusOrGone childFailed child disc
+        else simStatusOrGone childFailed child disc
+    // Non-probe exit with active child (child > 0) and disconnect fails child and returns XHCI_CC_GONE
+    let f1 = ref false
+    let r1 = simRootExit f1 7 true false true
+    // Non-probe exit with no child (child = 0) and disconnect returns XHCI_CC_GONE without failing slot 0
+    let f2 = ref false
+    let r2 = simRootExit f2 0 true false true
+    // Non-probe exit with active child without disconnect stays CC_SUCCESS
+    let f3 = ref false
+    let r3 = simRootExit f3 7 true false false
+    // removeTree failure with disconnect fails child and returns XHCI_CC_GONE
+    let f4 = ref false
+    let r4 = simRootExit f4 7 false false true
+    // removeTree failure without disconnect stays CC_SUCCESS
+    let f5 = ref false
+    let r5 = simRootExit f5 7 false false false
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = XHCI_CC_GONE && not f2.Value &&
+    r3 = CC_SUCCESS && not f3.Value &&
+    r4 = XHCI_CC_GONE && f4.Value &&
+    r5 = CC_SUCCESS && not f5.Value)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
