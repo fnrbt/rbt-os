@@ -10079,6 +10079,400 @@ def build_wave25_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave26_test() -> bytes:
+    """Wave 26: Arrays.sort/binarySearch for [J/[C/[B/[S & String.compareToIgnoreCase."""
+    cb = ClassBuilder("Wave26Test")
+    i64_min = -(1 << 63)
+    i64_max = (1 << 63) - 1
+
+    def mk_long_arr(c: CodeBuilder, vals: list[int]) -> None:
+        c.ldc_int(len(vals)).u1(OP_NEWARRAY, T_LONG)
+        for idx, v in enumerate(vals):
+            c.op(OP_DUP).ldc_int(idx).ldc_long(v).op(OP_LASTORE)
+
+    def mk_char_arr(c: CodeBuilder, vals: list[int]) -> None:
+        c.ldc_int(len(vals)).u1(OP_NEWARRAY, T_CHAR)
+        for idx, v in enumerate(vals):
+            c.op(OP_DUP).ldc_int(idx).ldc_int(v).op(OP_CASTORE)
+
+    def mk_byte_arr(c: CodeBuilder, vals: list[int]) -> None:
+        c.ldc_int(len(vals)).u1(OP_NEWARRAY, T_BYTE)
+        for idx, v in enumerate(vals):
+            c.op(OP_DUP).ldc_int(idx).ldc_int(v).op(OP_BASTORE)
+
+    def mk_short_arr(c: CodeBuilder, vals: list[int]) -> None:
+        c.ldc_int(len(vals)).u1(OP_NEWARRAY, T_SHORT)
+        for idx, v in enumerate(vals):
+            c.op(OP_DUP).ldc_int(idx).ldc_int(v).op(OP_SASTORE)
+
+    def mk_nul_str(c: CodeBuilder, parts: list) -> None:
+        c.new("java/lang/StringBuilder").op(OP_DUP)
+        c.invokespecial("java/lang/StringBuilder", "<init>", "()V")
+        for p in parts:
+            if isinstance(p, int):
+                c.iconst(p).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+            else:
+                c.ldc_str(p).invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+        c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+
+    def assert_arr_eq(c: CodeBuilder, slot: int, mk_fn, exp: list[int], desc: str, fail_lbl: str) -> None:
+        c.op(OP_ALOAD_0 + slot) if slot <= 3 else c.u1(OP_ALOAD, slot)
+        mk_fn(c, exp)
+        c.invokestatic("java/util/Arrays", "equals", desc)
+        c.branch(OP_IFEQ, fail_lbl)
+
+    def catch_bit(c: CodeBuilder, exc_cls: str, bit: int, lbl: str, setup_fn) -> None:
+        s = lbl + "_s"
+        e = lbl + "_e"
+        h = lbl + "_h"
+        nxt = lbl + "_n"
+        c.label(s)
+        setup_fn(c)
+        c.label(e).branch(OP_GOTO, nxt)
+        c.label(h).op(OP_POP)
+        c.op(OP_ILOAD_0).ldc_int(1 << bit).op(OP_IOR).op(OP_ISTORE_0)
+        c.label(nxt)
+        c.catch(s, e, h, exc_cls)
+
+    # 1. arraysSortSearchLongTest()I -> 1
+    c = CodeBuilder(cb)
+    # Empty & singleton
+    mk_long_arr(c, [])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([J)V")
+    assert_arr_eq(c, 0, mk_long_arr, [], "([J[J)Z", "f26_j")
+    c.op(OP_ALOAD_0).ldc_long(0).invokestatic("java/util/Arrays", "binarySearch", "([JJ)I")
+    c.ldc_int(-1).branch(OP_IF_ICMPNE, "f26_j")
+
+    mk_long_arr(c, [42])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([J)V")
+    assert_arr_eq(c, 0, mk_long_arr, [42], "([J[J)Z", "f26_j")
+    c.op(OP_ALOAD_0).ldc_long(42).invokestatic("java/util/Arrays", "binarySearch", "([JJ)I")
+    c.branch(OP_IFNE, "f26_j")
+
+    # Full signed 64-bit sort with MIN/MAX/negatives/duplicates
+    j_in = [i64_max, -1, 0, i64_min, 5, -1, 1234567890123, -9876543210987]
+    j_exp = [i64_min, -9876543210987, -1, -1, 0, 5, 1234567890123, i64_max]
+    mk_long_arr(c, j_in)
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([J)V")
+    assert_arr_eq(c, 0, mk_long_arr, j_exp, "([J[J)Z", "f26_j")
+
+    # binarySearch hits & insertion points
+    c.op(OP_ALOAD_0).ldc_long(i64_min).invokestatic("java/util/Arrays", "binarySearch", "([JJ)I")
+    c.branch(OP_IFNE, "f26_j")
+    c.op(OP_ALOAD_0).ldc_long(i64_max).invokestatic("java/util/Arrays", "binarySearch", "([JJ)I")
+    c.ldc_int(7).branch(OP_IF_ICMPNE, "f26_j")
+    c.op(OP_ALOAD_0).ldc_long(0).invokestatic("java/util/Arrays", "binarySearch", "([JJ)I")
+    c.ldc_int(4).branch(OP_IF_ICMPNE, "f26_j")
+    c.op(OP_ALOAD_0).ldc_long(-2).invokestatic("java/util/Arrays", "binarySearch", "([JJ)I")
+    c.ldc_int(-3).branch(OP_IF_ICMPNE, "f26_j")
+    c.op(OP_ALOAD_0).ldc_long(10).invokestatic("java/util/Arrays", "binarySearch", "([JJ)I")
+    c.ldc_int(-7).branch(OP_IF_ICMPNE, "f26_j")
+
+    # Range sort & range binarySearch
+    mk_long_arr(c, [99, 50, -30, 10, -1, 20, -99])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(3).iconst(3).invokestatic("java/util/Arrays", "sort", "([JII)V")
+    assert_arr_eq(c, 0, mk_long_arr, [99, 50, -30, 10, -1, 20, -99], "([J[J)Z", "f26_j")
+    c.op(OP_ALOAD_0).iconst(1).iconst(6).invokestatic("java/util/Arrays", "sort", "([JII)V")
+    assert_arr_eq(c, 0, mk_long_arr, [99, -30, -1, 10, 20, 50, -99], "([J[J)Z", "f26_j")
+    c.op(OP_ALOAD_0).iconst(1).iconst(6).ldc_long(20).invokestatic("java/util/Arrays", "binarySearch", "([JIIJ)I")
+    c.ldc_int(4).branch(OP_IF_ICMPNE, "f26_j")
+    c.op(OP_ALOAD_0).iconst(1).iconst(6).ldc_long(-99).invokestatic("java/util/Arrays", "binarySearch", "([JIIJ)I")
+    c.ldc_int(-2).branch(OP_IF_ICMPNE, "f26_j")
+    c.op(OP_ALOAD_0).iconst(1).iconst(6).ldc_long(99).invokestatic("java/util/Arrays", "binarySearch", "([JIIJ)I")
+    c.ldc_int(-7).branch(OP_IF_ICMPNE, "f26_j")
+    c.op(OP_ALOAD_0).iconst(2).iconst(2).ldc_long(-1).invokestatic("java/util/Arrays", "binarySearch", "([JIIJ)I")
+    c.ldc_int(-3).branch(OP_IF_ICMPNE, "f26_j")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f26_j").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysSortSearchLongTest", "()I", 8, 1, c)
+
+    # 2. arraysSortSearchCharTest()I -> 1 (verifies unsigned 16-bit ordering!)
+    c = CodeBuilder(cb)
+    mk_char_arr(c, [])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([C)V")
+    assert_arr_eq(c, 0, mk_char_arr, [], "([C[C)Z", "f26_c")
+    c.op(OP_ALOAD_0).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([CC)I")
+    c.ldc_int(-1).branch(OP_IF_ICMPNE, "f26_c")
+
+    c_in = [0xFFFF, 0x8000, 0x7FFF, 0x0000, ord('z'), ord('A'), 0x0000, 0xFFFF]
+    c_exp = [0x0000, 0x0000, ord('A'), ord('z'), 0x7FFF, 0x8000, 0xFFFF, 0xFFFF]
+    mk_char_arr(c, c_in)
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([C)V")
+    assert_arr_eq(c, 0, mk_char_arr, c_exp, "([C[C)Z", "f26_c")
+
+    c.op(OP_ALOAD_0).ldc_int(0x0000).invokestatic("java/util/Arrays", "binarySearch", "([CC)I")
+    c.ldc_int(1).branch(OP_IF_ICMPGT, "f26_c")
+    c.op(OP_ALOAD_0).ldc_int(0x7FFF).invokestatic("java/util/Arrays", "binarySearch", "([CC)I")
+    c.ldc_int(4).branch(OP_IF_ICMPNE, "f26_c")
+    c.op(OP_ALOAD_0).ldc_int(0x8000).invokestatic("java/util/Arrays", "binarySearch", "([CC)I")
+    c.ldc_int(5).branch(OP_IF_ICMPNE, "f26_c")
+    c.op(OP_ALOAD_0).ldc_int(0xFFFF).invokestatic("java/util/Arrays", "binarySearch", "([CC)I")
+    c.ldc_int(6).branch(OP_IF_ICMPLT, "f26_c")
+    c.op(OP_ALOAD_0).ldc_int(ord('B')).invokestatic("java/util/Arrays", "binarySearch", "([CC)I")
+    c.ldc_int(-4).branch(OP_IF_ICMPNE, "f26_c")
+    c.op(OP_ALOAD_0).ldc_int(0x8001).invokestatic("java/util/Arrays", "binarySearch", "([CC)I")
+    c.ldc_int(-7).branch(OP_IF_ICMPNE, "f26_c")
+
+    # Range sort & search
+    mk_char_arr(c, [0xFFFF, ord('d'), 0x8000, ord('a'), 0x0001])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(2).iconst(2).invokestatic("java/util/Arrays", "sort", "([CII)V")
+    assert_arr_eq(c, 0, mk_char_arr, [0xFFFF, ord('d'), 0x8000, ord('a'), 0x0001], "([C[C)Z", "f26_c")
+    c.op(OP_ALOAD_0).iconst(1).iconst(4).invokestatic("java/util/Arrays", "sort", "([CII)V")
+    assert_arr_eq(c, 0, mk_char_arr, [0xFFFF, ord('a'), ord('d'), 0x8000, 0x0001], "([C[C)Z", "f26_c")
+    c.op(OP_ALOAD_0).iconst(1).iconst(4).ldc_int(0x8000).invokestatic("java/util/Arrays", "binarySearch", "([CIIC)I")
+    c.ldc_int(3).branch(OP_IF_ICMPNE, "f26_c")
+    c.op(OP_ALOAD_0).iconst(1).iconst(4).ldc_int(0x0001).invokestatic("java/util/Arrays", "binarySearch", "([CIIC)I")
+    c.ldc_int(-2).branch(OP_IF_ICMPNE, "f26_c")
+    c.op(OP_ALOAD_0).iconst(1).iconst(4).ldc_int(0xFFFF).invokestatic("java/util/Arrays", "binarySearch", "([CIIC)I")
+    c.ldc_int(-5).branch(OP_IF_ICMPNE, "f26_c")
+    c.op(OP_ALOAD_0).iconst(2).iconst(2).ldc_int(ord('d')).invokestatic("java/util/Arrays", "binarySearch", "([CIIC)I")
+    c.ldc_int(-3).branch(OP_IF_ICMPNE, "f26_c")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f26_c").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysSortSearchCharTest", "()I", 6, 1, c)
+
+    # 3. arraysSortSearchByteTest()I -> 1 (verifies signed 8-bit ordering!)
+    c = CodeBuilder(cb)
+    mk_byte_arr(c, [])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([B)V")
+    assert_arr_eq(c, 0, mk_byte_arr, [], "([B[B)Z", "f26_b")
+    c.op(OP_ALOAD_0).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([BB)I")
+    c.ldc_int(-1).branch(OP_IF_ICMPNE, "f26_b")
+
+    b_in = [127, -1, 0, -128, 42, -1, 1]
+    b_exp = [-128, -1, -1, 0, 1, 42, 127]
+    mk_byte_arr(c, b_in)
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([B)V")
+    assert_arr_eq(c, 0, mk_byte_arr, b_exp, "([B[B)Z", "f26_b")
+
+    c.op(OP_ALOAD_0).ldc_int(-128).invokestatic("java/util/Arrays", "binarySearch", "([BB)I")
+    c.branch(OP_IFNE, "f26_b")
+    c.op(OP_ALOAD_0).ldc_int(0).invokestatic("java/util/Arrays", "binarySearch", "([BB)I")
+    c.ldc_int(3).branch(OP_IF_ICMPNE, "f26_b")
+    c.op(OP_ALOAD_0).ldc_int(127).invokestatic("java/util/Arrays", "binarySearch", "([BB)I")
+    c.ldc_int(6).branch(OP_IF_ICMPNE, "f26_b")
+    c.op(OP_ALOAD_0).ldc_int(-127).invokestatic("java/util/Arrays", "binarySearch", "([BB)I")
+    c.ldc_int(-2).branch(OP_IF_ICMPNE, "f26_b")
+    c.op(OP_ALOAD_0).ldc_int(50).invokestatic("java/util/Arrays", "binarySearch", "([BB)I")
+    c.ldc_int(-7).branch(OP_IF_ICMPNE, "f26_b")
+
+    # Range sort & search
+    mk_byte_arr(c, [100, 50, -50, 0, -100, 12])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(1).iconst(5).invokestatic("java/util/Arrays", "sort", "([BII)V")
+    assert_arr_eq(c, 0, mk_byte_arr, [100, -100, -50, 0, 50, 12], "([B[B)Z", "f26_b")
+    c.op(OP_ALOAD_0).iconst(1).iconst(5).ldc_int(-50).invokestatic("java/util/Arrays", "binarySearch", "([BIIB)I")
+    c.ldc_int(2).branch(OP_IF_ICMPNE, "f26_b")
+    c.op(OP_ALOAD_0).iconst(1).iconst(5).ldc_int(100).invokestatic("java/util/Arrays", "binarySearch", "([BIIB)I")
+    c.ldc_int(-6).branch(OP_IF_ICMPNE, "f26_b")
+    c.op(OP_ALOAD_0).iconst(2).iconst(2).ldc_int(-50).invokestatic("java/util/Arrays", "binarySearch", "([BIIB)I")
+    c.ldc_int(-3).branch(OP_IF_ICMPNE, "f26_b")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f26_b").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysSortSearchByteTest", "()I", 6, 1, c)
+
+    # 4. arraysSortSearchShortTest()I -> 1 (verifies signed 16-bit ordering!)
+    c = CodeBuilder(cb)
+    mk_short_arr(c, [])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([S)V")
+    assert_arr_eq(c, 0, mk_short_arr, [], "([S[S)Z", "f26_s")
+    c.op(OP_ALOAD_0).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([SS)I")
+    c.ldc_int(-1).branch(OP_IF_ICMPNE, "f26_s")
+
+    s_in = [32767, -1, 0, -32768, 1234, -1, 1, -500]
+    s_exp = [-32768, -500, -1, -1, 0, 1, 1234, 32767]
+    mk_short_arr(c, s_in)
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([S)V")
+    assert_arr_eq(c, 0, mk_short_arr, s_exp, "([S[S)Z", "f26_s")
+
+    c.op(OP_ALOAD_0).ldc_int(-32768).invokestatic("java/util/Arrays", "binarySearch", "([SS)I")
+    c.branch(OP_IFNE, "f26_s")
+    c.op(OP_ALOAD_0).ldc_int(0).invokestatic("java/util/Arrays", "binarySearch", "([SS)I")
+    c.ldc_int(4).branch(OP_IF_ICMPNE, "f26_s")
+    c.op(OP_ALOAD_0).ldc_int(32767).invokestatic("java/util/Arrays", "binarySearch", "([SS)I")
+    c.ldc_int(7).branch(OP_IF_ICMPNE, "f26_s")
+    c.op(OP_ALOAD_0).ldc_int(-32767).invokestatic("java/util/Arrays", "binarySearch", "([SS)I")
+    c.ldc_int(-2).branch(OP_IF_ICMPNE, "f26_s")
+    c.op(OP_ALOAD_0).ldc_int(2000).invokestatic("java/util/Arrays", "binarySearch", "([SS)I")
+    c.ldc_int(-8).branch(OP_IF_ICMPNE, "f26_s")
+
+    # Range sort & search
+    mk_short_arr(c, [30000, 1000, -2000, 0, -30000, 5])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(1).iconst(5).invokestatic("java/util/Arrays", "sort", "([SII)V")
+    assert_arr_eq(c, 0, mk_short_arr, [30000, -30000, -2000, 0, 1000, 5], "([S[S)Z", "f26_s")
+    c.op(OP_ALOAD_0).iconst(1).iconst(5).ldc_int(-2000).invokestatic("java/util/Arrays", "binarySearch", "([SIIS)I")
+    c.ldc_int(2).branch(OP_IF_ICMPNE, "f26_s")
+    c.op(OP_ALOAD_0).iconst(1).iconst(5).ldc_int(30000).invokestatic("java/util/Arrays", "binarySearch", "([SIIS)I")
+    c.ldc_int(-6).branch(OP_IF_ICMPNE, "f26_s")
+    c.op(OP_ALOAD_0).iconst(2).iconst(2).ldc_int(-2000).invokestatic("java/util/Arrays", "binarySearch", "([SIIS)I")
+    c.ldc_int(-3).branch(OP_IF_ICMPNE, "f26_s")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f26_s").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysSortSearchShortTest", "()I", 6, 1, c)
+
+    # 5. stringCompareToIgnoreCaseTest()I -> 1
+    c = CodeBuilder(cb)
+    cmp_cases = [
+        ("abc", "ABC", 0),
+        ("", "", 0),
+        ("Hello", "hELLo", 0),
+        ("abc", "abd", -1),
+        ("abd", "abc", 1),
+        ("ABC", "ab", 1),
+        ("a", "ABC", -2),
+        ("", "x", -1),
+        ("xy", "", 2),
+        # Java SE upper-then-lower folding edge cases (ASCII 0x5B..0x60 between 'Z' and 'a'):
+        ("A", "_", 2),
+        ("_", "A", -2),
+        ("A", "`", 1),
+        ("Z", "[", 31),
+        ("[", "Z", -31),
+        ("z", "_", 27),
+        # Non-ASCII BMP uses ASCII-only folding (consistent with equalsIgnoreCase):
+        ("caf\u00e9", "CAF\u00e9", 0),
+    ]
+    for a, b, exp in cmp_cases:
+        c.ldc_str(a).ldc_str(b)
+        c.invokevirtual("java/lang/String", "compareToIgnoreCase", "(Ljava/lang/String;)I")
+        if exp == 0:
+            c.branch(OP_IFNE, "f26_cmp")
+        else:
+            c.ldc_int(exp).branch(OP_IF_ICMPNE, "f26_cmp")
+
+    # Embedded NUL in MUTF-8
+    mk_nul_str(c, ["A", 0, "b"])
+    mk_nul_str(c, ["a", 0, "B"])
+    c.invokevirtual("java/lang/String", "compareToIgnoreCase", "(Ljava/lang/String;)I")
+    c.branch(OP_IFNE, "f26_cmp")
+
+    mk_nul_str(c, ["a", 0])
+    mk_nul_str(c, ["A", 1])
+    c.invokevirtual("java/lang/String", "compareToIgnoreCase", "(Ljava/lang/String;)I")
+    c.ldc_int(-1).branch(OP_IF_ICMPNE, "f26_cmp")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f26_cmp").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringCompareToIgnoreCaseTest", "()I", 4, 0, c)
+
+    # 6. wave26ErrorsCaught()I -> 16383 (14-bit error & precedence matrix)
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+
+    catch_bit(c, "java/lang/NullPointerException", 0, "e26_0",
+              lambda k: k.op(OP_ACONST_NULL).invokestatic("java/util/Arrays", "sort", "([J)V"))
+    catch_bit(c, "java/lang/NullPointerException", 1, "e26_1",
+              lambda k: k.op(OP_ACONST_NULL).iconst(5).iconst(1).invokestatic("java/util/Arrays", "sort", "([JII)V"))
+    catch_bit(c, "java/lang/IllegalArgumentException", 2, "e26_2",
+              lambda k: k.iconst(3).u1(OP_NEWARRAY, T_LONG).iconst(2).iconst(1).invokestatic("java/util/Arrays", "sort", "([JII)V"))
+    catch_bit(c, "java/lang/ArrayIndexOutOfBoundsException", 3, "e26_3",
+              lambda k: k.iconst(3).u1(OP_NEWARRAY, T_LONG).iconst(-1).iconst(2).invokestatic("java/util/Arrays", "sort", "([JII)V"))
+    catch_bit(c, "java/lang/ArrayIndexOutOfBoundsException", 4, "e26_4",
+              lambda k: k.iconst(3).u1(OP_NEWARRAY, T_LONG).iconst(0).iconst(4).invokestatic("java/util/Arrays", "sort", "([JII)V"))
+    catch_bit(c, "java/lang/NullPointerException", 5, "e26_5",
+              lambda k: k.op(OP_ACONST_NULL).ldc_int(ord('a')).invokestatic("java/util/Arrays", "binarySearch", "([CC)I").op(OP_POP))
+    catch_bit(c, "java/lang/IllegalArgumentException", 6, "e26_6",
+              lambda k: k.iconst(3).u1(OP_NEWARRAY, T_CHAR).iconst(2).iconst(1).ldc_int(ord('a')).invokestatic("java/util/Arrays", "binarySearch", "([CIIC)I").op(OP_POP))
+    catch_bit(c, "java/lang/ArrayIndexOutOfBoundsException", 7, "e26_7",
+              lambda k: k.iconst(3).u1(OP_NEWARRAY, T_CHAR).iconst(-1).iconst(2).ldc_int(ord('a')).invokestatic("java/util/Arrays", "binarySearch", "([CIIC)I").op(OP_POP))
+    catch_bit(c, "java/lang/ArrayIndexOutOfBoundsException", 8, "e26_8",
+              lambda k: k.iconst(3).u1(OP_NEWARRAY, T_BYTE).iconst(0).iconst(4).iconst(1).invokestatic("java/util/Arrays", "binarySearch", "([BIIB)I").op(OP_POP))
+    catch_bit(c, "java/lang/NullPointerException", 9, "e26_9",
+              lambda k: k.op(OP_ACONST_NULL).iconst(1).invokestatic("java/util/Arrays", "binarySearch", "([BB)I").op(OP_POP))
+    catch_bit(c, "java/lang/IllegalArgumentException", 10, "e26_10",
+              lambda k: k.iconst(3).u1(OP_NEWARRAY, T_SHORT).iconst(2).iconst(1).invokestatic("java/util/Arrays", "sort", "([SII)V"))
+    catch_bit(c, "java/lang/NullPointerException", 11, "e26_11",
+              lambda k: k.op(OP_ACONST_NULL).iconst(0).iconst(5).iconst(1).invokestatic("java/util/Arrays", "binarySearch", "([SIIS)I").op(OP_POP))
+    catch_bit(c, "java/lang/NullPointerException", 12, "e26_12",
+              lambda k: k.ldc_str("abc").op(OP_ACONST_NULL).invokevirtual("java/lang/String", "compareToIgnoreCase", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_bit(c, "java/lang/NullPointerException", 13, "e26_13",
+              lambda k: k.op(OP_ACONST_NULL).ldc_str("abc").invokevirtual("java/lang/String", "compareToIgnoreCase", "(Ljava/lang/String;)I").op(OP_POP))
+
+    c.op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "wave26ErrorsCaught", "()I", 6, 1, c)
+
+    return cb.build()
+
+
+def build_wave26_malformed_ops() -> bytes:
+    """Malformed operand types, boolean[]-as-byte[] discrimination, and unknown-method checks for Wave 26."""
+    cb = ClassBuilder("Wave26BadOps")
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BOOLEAN).invokestatic("java/util/Arrays", "sort", "([B)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sortBoolAsByte", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BOOLEAN).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([BB)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bsearchBoolAsByte", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).invokestatic("java/util/Arrays", "sort", "([J)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sortIntAsLong", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).invokestatic("java/util/Arrays", "sort", "([C)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sortIntAsChar", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).invokestatic("java/util/Arrays", "sort", "([S)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sortIntAsShort", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([JJ)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bsearchLongBadKey", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_CHAR).ldc_long(0).invokestatic("java/util/Arrays", "binarySearch", "([CC)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bsearchCharBadKey", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BYTE).ldc_str("x").invokestatic("java/util/Arrays", "binarySearch", "([BB)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bsearchByteBadKey", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_SHORT).ldc_long(0).invokestatic("java/util/Arrays", "binarySearch", "([SS)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bsearchShortBadKey", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).ldc_str("0").iconst(1).invokestatic("java/util/Arrays", "sort", "([JII)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sortRangeLongBadIdx", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").iconst(1).u1(OP_NEWARRAY, T_INT).invokevirtual("java/lang/String", "compareToIgnoreCase", "(Ljava/lang/String;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "compareToIcNonString", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").ldc_int(123).invokevirtual("java/lang/String", "compareToIgnoreCase", "(Ljava/lang/String;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "compareToIcIntArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BOOLEAN).invokestatic("java/util/Arrays", "sort", "([Z)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownArraysSortBool", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BOOLEAN).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([ZZ)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownArraysBsearchBool", "()V", 3, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -10300,6 +10694,8 @@ def main() -> int:
         "Wave24BadOps": build_wave24_malformed_ops(),
         "Wave25Test": build_wave25_test(),
         "Wave25BadOps": build_wave25_malformed_ops(),
+        "Wave26Test": build_wave26_test(),
+        "Wave26BadOps": build_wave26_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }

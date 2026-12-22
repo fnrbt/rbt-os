@@ -2669,8 +2669,9 @@ int main(void) {
             { "bsearchByteArray",           JVM_ERR_VERIFY },
             { "bsearchRangeByteArray",      JVM_ERR_VERIFY },
             { "bsearchBadKey",              JVM_ERR_VERIFY },
-            { "unknownArraysSortLong",      JVM_ERR_NOT_FOUND },
-            { "unknownArraysBsearchLong",   JVM_ERR_NOT_FOUND },
+            /* Arrays.sort/binarySearch for [J were implemented in Wave 26. */
+            { "unknownArraysSortLong",      JVM_OK },
+            { "unknownArraysBsearchLong",   JVM_OK },
         };
         for (size_t i = 0; i < sizeof(w25_bad_ops) / sizeof(w25_bad_ops[0]); i++) {
             char msg[128];
@@ -2759,6 +2760,69 @@ int main(void) {
                 free(cap_buf);
             }
         }
+    }
+
+    /* Wave 26: Arrays.sort/binarySearch([J/[C/[B/[S) & String.compareToIgnoreCase. */
+    {
+        static jvm_class_t c_w26, c_w26_bad;
+        CHECK(load_class(&vm, &c_w26, g_class_Wave26Test, sizeof(g_class_Wave26Test)) == 0,
+              "load Wave26Test");
+        CHECK(load_class(&vm, &c_w26_bad, g_class_Wave26BadOps, sizeof(g_class_Wave26BadOps)) == 0,
+              "load Wave26BadOps");
+        CHECK(vm.class_count == 66U, "host VM loaded 66/96 classes");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave26Test", "arraysSortSearchLongTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave26Test.arraysSortSearchLongTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave26Test", "arraysSortSearchCharTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave26Test.arraysSortSearchCharTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave26Test", "arraysSortSearchByteTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave26Test.arraysSortSearchByteTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave26Test", "arraysSortSearchShortTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave26Test.arraysSortSearchShortTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave26Test", "stringCompareToIgnoreCaseTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave26Test.stringCompareToIgnoreCaseTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave26Test", "wave26ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 16383,
+              "Wave26Test.wave26ErrorsCaught() == 16383 (14-bit error/precedence matrix)");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w26_bad_ops[] = {
+            { "sortBoolAsByte",           JVM_ERR_VERIFY },
+            { "bsearchBoolAsByte",        JVM_ERR_VERIFY },
+            { "sortIntAsLong",            JVM_ERR_VERIFY },
+            { "sortIntAsChar",            JVM_ERR_VERIFY },
+            { "sortIntAsShort",           JVM_ERR_VERIFY },
+            { "bsearchLongBadKey",        JVM_ERR_VERIFY },
+            { "bsearchCharBadKey",        JVM_ERR_VERIFY },
+            { "bsearchByteBadKey",        JVM_ERR_VERIFY },
+            { "bsearchShortBadKey",       JVM_ERR_VERIFY },
+            { "sortRangeLongBadIdx",      JVM_ERR_VERIFY },
+            { "compareToIcNonString",     JVM_ERR_VERIFY },
+            { "compareToIcIntArg",        JVM_ERR_VERIFY },
+            { "unknownArraysSortBool",    JVM_ERR_NOT_FOUND },
+            { "unknownArraysBsearchBool", JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w26_bad_ops) / sizeof(w26_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave26BadOps", w26_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave26BadOps.%s rejected with %d",
+                     w26_bad_ops[i].name, (int)w26_bad_ops[i].want);
+            CHECK(rc == w26_bad_ops[i].want, msg);
+        }
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W26");
     }
 
     (void)jvm_vm_gc(&vm);

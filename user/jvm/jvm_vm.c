@@ -2240,11 +2240,26 @@ static int32_t mutf8_last_index_of_slice(
     return mutf8_last_index_of_slice_from(hay, hay_len, needle, needle_len, INT32_MAX);
 }
 
-static int mutf8_compare_utf16(
+static uint16_t ascii_fold_lower(uint16_t ch) {
+    if (ch >= (uint16_t)'A' && ch <= (uint16_t)'Z') {
+        return (uint16_t)(ch + 0x20U);
+    }
+    return ch;
+}
+
+static uint16_t ascii_fold_upper(uint16_t ch) {
+    if (ch >= (uint16_t)'a' && ch <= (uint16_t)'z') {
+        return (uint16_t)(ch - 0x20U);
+    }
+    return ch;
+}
+
+static int mutf8_compare_utf16_ex(
     const uint8_t *a,
     uint32_t a_len,
     const uint8_t *b,
     uint32_t b_len,
+    int ignore_case,
     int32_t *out_cmp)
 {
     uint32_t pa = 0U;
@@ -2257,8 +2272,19 @@ static int mutf8_compare_utf16(
             return 0;
         }
         if (ca != cb) {
-            *out_cmp = (int32_t)ca - (int32_t)cb;
-            return 1;
+            if (ignore_case) {
+                /* Match Java SE CaseInsensitiveComparator: fold upper then lower. */
+                ca = ascii_fold_upper(ca);
+                cb = ascii_fold_upper(cb);
+                if (ca != cb) {
+                    ca = ascii_fold_lower(ca);
+                    cb = ascii_fold_lower(cb);
+                }
+            }
+            if (ca != cb) {
+                *out_cmp = (int32_t)ca - (int32_t)cb;
+                return 1;
+            }
         }
     }
     if (pa < a_len) {
@@ -2287,20 +2313,6 @@ static int mutf8_compare_utf16(
     }
     *out_cmp = 0;
     return 1;
-}
-
-static uint16_t ascii_fold_lower(uint16_t ch) {
-    if (ch >= (uint16_t)'A' && ch <= (uint16_t)'Z') {
-        return (uint16_t)(ch + 0x20U);
-    }
-    return ch;
-}
-
-static uint16_t ascii_fold_upper(uint16_t ch) {
-    if (ch >= (uint16_t)'a' && ch <= (uint16_t)'z') {
-        return (uint16_t)(ch - 0x20U);
-    }
-    return ch;
 }
 
 static int char_is_digit(uint16_t ch) {
@@ -3607,37 +3619,41 @@ static int try_invoke_builtin_virtual(
             return 1;
         }
         if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
-            jvm_slice_eq_cstr(mn, mnl, "compareTo") &&
             jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)I")) {
-            jvm_val_t other_v, self_v;
-            jvm_status_t rc = frame_pop(fr, &other_v);
-            if (rc != JVM_OK || (rc = frame_pop(fr, &self_v)) != JVM_OK) {
-                *out_rc = rc;
+            int is_cmp = jvm_slice_eq_cstr(mn, mnl, "compareTo");
+            int is_cmp_ic = jvm_slice_eq_cstr(mn, mnl, "compareToIgnoreCase");
+            if (is_cmp || is_cmp_ic) {
+                jvm_val_t other_v, self_v;
+                jvm_status_t rc = frame_pop(fr, &other_v);
+                if (rc != JVM_OK || (rc = frame_pop(fr, &self_v)) != JVM_OK) {
+                    *out_rc = rc;
+                    return 1;
+                }
+                if (other_v.kind != JVM_VAL_REF) {
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                if (other_v.v.ref == 0U) {
+                    *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                    return 1;
+                }
+                jvm_obj_t *other = get_obj(vm, other_v.v.ref);
+                if (other == NULL || other->kind != JVM_OBJ_STRING) {
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                int32_t cmp = 0;
+                if (!mutf8_compare_utf16_ex(
+                        obj->data.bytes, obj->count,
+                        other->data.bytes, other->count,
+                        is_cmp_ic,
+                        &cmp)) {
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                *out_rc = frame_push(fr, val_int(cmp));
                 return 1;
             }
-            if (other_v.kind != JVM_VAL_REF) {
-                *out_rc = JVM_ERR_VERIFY;
-                return 1;
-            }
-            if (other_v.v.ref == 0U) {
-                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
-                return 1;
-            }
-            jvm_obj_t *other = get_obj(vm, other_v.v.ref);
-            if (other == NULL || other->kind != JVM_OBJ_STRING) {
-                *out_rc = JVM_ERR_VERIFY;
-                return 1;
-            }
-            int32_t cmp = 0;
-            if (!mutf8_compare_utf16(
-                    obj->data.bytes, obj->count,
-                    other->data.bytes, other->count,
-                    &cmp)) {
-                *out_rc = JVM_ERR_VERIFY;
-                return 1;
-            }
-            *out_rc = frame_push(fr, val_int(cmp));
-            return 1;
         }
         if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
             jvm_slice_eq_cstr(mn, mnl, "equalsIgnoreCase") &&
@@ -5283,63 +5299,106 @@ static const char *arrays_range_check(uint32_t arr_len, int32_t from_i, int32_t 
     return NULL;
 }
 
-/* Iterative O(n log n) worst-case, O(1)-stack, UB-free max-heapsort for int[]. */
-static void i32_sift_down(int32_t *a, uint32_t root, uint32_t n) {
-    while (root < n / 2U) {
-        uint32_t child = root * 2U + 1U;
-        if (child + 1U < n && a[child + 1U] > a[child]) {
-            child++;
-        }
-        if (a[root] >= a[child]) {
-            break;
-        }
-        int32_t tmp = a[root];
-        a[root] = a[child];
-        a[child] = tmp;
-        root = child;
+/* Iterative O(n log n) worst-case, O(1)-stack, UB-free max-heapsort &
+ * overflow-safe half-open binary search over sorted a[from_u..to_u). */
+#define JVM_DEFINE_ARRAY_SORT_BSEARCH(prefix, elem_t)                          \
+    static void prefix##_sift_down(elem_t *a, uint32_t root, uint32_t n) {     \
+        while (root < n / 2U) {                                                \
+            uint32_t child = root * 2U + 1U;                                   \
+            if (child + 1U < n && a[child + 1U] > a[child]) {                  \
+                child++;                                                       \
+            }                                                                  \
+            if (a[root] >= a[child]) {                                         \
+                break;                                                         \
+            }                                                                  \
+            elem_t tmp = a[root];                                              \
+            a[root] = a[child];                                                \
+            a[child] = tmp;                                                    \
+            root = child;                                                      \
+        }                                                                      \
+    }                                                                          \
+    static void prefix##_heapsort(elem_t *a, uint32_t n) {                     \
+        if (n < 2U) {                                                          \
+            return;                                                            \
+        }                                                                      \
+        uint32_t i = n / 2U;                                                   \
+        while (i > 0U) {                                                       \
+            i--;                                                               \
+            prefix##_sift_down(a, i, n);                                       \
+        }                                                                      \
+        uint32_t end = n;                                                      \
+        while (end > 1U) {                                                     \
+            end--;                                                             \
+            elem_t tmp = a[0];                                                 \
+            a[0] = a[end];                                                     \
+            a[end] = tmp;                                                      \
+            prefix##_sift_down(a, 0U, end);                                    \
+        }                                                                      \
+    }                                                                          \
+    static int32_t prefix##_binary_search(                                     \
+        const elem_t *a, uint32_t from_u, uint32_t to_u, elem_t key)           \
+    {                                                                          \
+        uint32_t lo = from_u;                                                  \
+        uint32_t hi = to_u;                                                    \
+        while (lo < hi) {                                                      \
+            uint32_t mid = lo + ((hi - lo) >> 1U);                             \
+            elem_t mid_val = a[mid];                                           \
+            if (mid_val < key) {                                               \
+                lo = mid + 1U;                                                 \
+            } else if (mid_val > key) {                                        \
+                hi = mid;                                                      \
+            } else {                                                           \
+                return (int32_t)mid;                                           \
+            }                                                                  \
+        }                                                                      \
+        return -(int32_t)(lo + 1U);                                            \
     }
-}
 
-static void i32_heapsort(int32_t *a, uint32_t n) {
-    if (n < 2U) {
-        return;
-    }
-    uint32_t i = n / 2U;
-    while (i > 0U) {
-        i--;
-        i32_sift_down(a, i, n);
-    }
-    uint32_t end = n;
-    while (end > 1U) {
-        end--;
-        int32_t tmp = a[0];
-        a[0] = a[end];
-        a[end] = tmp;
-        i32_sift_down(a, 0U, end);
-    }
-}
+JVM_DEFINE_ARRAY_SORT_BSEARCH(i32, int32_t)
+JVM_DEFINE_ARRAY_SORT_BSEARCH(i64, int64_t)
+JVM_DEFINE_ARRAY_SORT_BSEARCH(u16, uint16_t)
+JVM_DEFINE_ARRAY_SORT_BSEARCH(i8, int8_t)
+JVM_DEFINE_ARRAY_SORT_BSEARCH(i16, int16_t)
+#undef JVM_DEFINE_ARRAY_SORT_BSEARCH
 
-/* Overflow-safe half-open binary search over sorted a[from_u..to_u). */
-static int32_t i32_binary_search(
-    const int32_t *a,
-    uint32_t from_u,
-    uint32_t to_u,
-    int32_t key)
+static jvm_arr_copy_kind_t arrays_match_sort_desc(
+    const uint8_t *md,
+    size_t mdl,
+    int *out_is_range)
 {
-    uint32_t lo = from_u;
-    uint32_t hi = to_u;
-    while (lo < hi) {
-        uint32_t mid = lo + ((hi - lo) >> 1U);
-        int32_t mid_val = a[mid];
-        if (mid_val < key) {
-            lo = mid + 1U;
-        } else if (mid_val > key) {
-            hi = mid;
-        } else {
-            return (int32_t)mid;
-        }
-    }
-    return -(int32_t)(lo + 1U);
+    *out_is_range = 0;
+    if (jvm_slice_eq_cstr(md, mdl, "([I)V")) return JVM_ARR_COPY_INT;
+    if (jvm_slice_eq_cstr(md, mdl, "([J)V")) return JVM_ARR_COPY_LONG;
+    if (jvm_slice_eq_cstr(md, mdl, "([C)V")) return JVM_ARR_COPY_CHAR;
+    if (jvm_slice_eq_cstr(md, mdl, "([B)V")) return JVM_ARR_COPY_BYTE;
+    if (jvm_slice_eq_cstr(md, mdl, "([S)V")) return JVM_ARR_COPY_SHORT;
+    *out_is_range = 1;
+    if (jvm_slice_eq_cstr(md, mdl, "([III)V")) return JVM_ARR_COPY_INT;
+    if (jvm_slice_eq_cstr(md, mdl, "([JII)V")) return JVM_ARR_COPY_LONG;
+    if (jvm_slice_eq_cstr(md, mdl, "([CII)V")) return JVM_ARR_COPY_CHAR;
+    if (jvm_slice_eq_cstr(md, mdl, "([BII)V")) return JVM_ARR_COPY_BYTE;
+    if (jvm_slice_eq_cstr(md, mdl, "([SII)V")) return JVM_ARR_COPY_SHORT;
+    return JVM_ARR_COPY_NONE;
+}
+
+static jvm_arr_copy_kind_t arrays_match_bsearch_desc(
+    const uint8_t *md,
+    size_t mdl,
+    int *out_is_range)
+{
+    *out_is_range = 0;
+    if (jvm_slice_eq_cstr(md, mdl, "([II)I")) return JVM_ARR_COPY_INT;
+    if (jvm_slice_eq_cstr(md, mdl, "([JJ)I")) return JVM_ARR_COPY_LONG;
+    if (jvm_slice_eq_cstr(md, mdl, "([CC)I")) return JVM_ARR_COPY_CHAR;
+    if (jvm_slice_eq_cstr(md, mdl, "([BB)I")) return JVM_ARR_COPY_BYTE;
+    if (jvm_slice_eq_cstr(md, mdl, "([SS)I")) return JVM_ARR_COPY_SHORT;
+    *out_is_range = 1;
+    if (jvm_slice_eq_cstr(md, mdl, "([IIII)I")) return JVM_ARR_COPY_INT;
+    if (jvm_slice_eq_cstr(md, mdl, "([JIIJ)I")) return JVM_ARR_COPY_LONG;
+    if (jvm_slice_eq_cstr(md, mdl, "([CIIC)I")) return JVM_ARR_COPY_CHAR;
+    if (jvm_slice_eq_cstr(md, mdl, "([BIIB)I")) return JVM_ARR_COPY_BYTE;
+    if (jvm_slice_eq_cstr(md, mdl, "([SIIS)I")) return JVM_ARR_COPY_SHORT;
+    return JVM_ARR_COPY_NONE;
 }
 
 static jvm_arr_copy_kind_t arrays_match_copy_desc(
@@ -5847,9 +5906,9 @@ static int try_invoke_builtin_static(
             return 1;
         }
         if (jvm_slice_eq_cstr(mn, mnl, "sort")) {
-            int is_full = jvm_slice_eq_cstr(md, mdl, "([I)V");
-            int is_range = jvm_slice_eq_cstr(md, mdl, "([III)V");
-            if (!is_full && !is_range) {
+            int is_range = 0;
+            jvm_arr_copy_kind_t kind = arrays_match_sort_desc(md, mdl, &is_range);
+            if (kind == JVM_ARR_COPY_NONE) {
                 return 0;
             }
             jvm_val_t arr_v, from_v, to_v;
@@ -5877,7 +5936,7 @@ static int try_invoke_builtin_static(
                 *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
                 return 1;
             }
-            if (arr->kind != JVM_OBJ_INT_ARRAY) {
+            if (!arrays_copy_matches_obj(kind, arr)) {
                 *out_rc = JVM_ERR_VERIFY;
                 return 1;
             }
@@ -5892,16 +5951,35 @@ static int try_invoke_builtin_static(
                 from_u = (uint32_t)from_v.v.i;
                 to_u = (uint32_t)to_v.v.i;
             }
-            if (to_u - from_u > 1U) {
-                i32_heapsort(arr->data.ints + from_u, to_u - from_u);
+            uint32_t len = to_u - from_u;
+            if (len > 1U) {
+                switch (kind) {
+                    case JVM_ARR_COPY_INT:
+                        i32_heapsort(arr->data.ints + from_u, len);
+                        break;
+                    case JVM_ARR_COPY_LONG:
+                        i64_heapsort(arr->data.longs + from_u, len);
+                        break;
+                    case JVM_ARR_COPY_CHAR:
+                        u16_heapsort(arr->data.chars + from_u, len);
+                        break;
+                    case JVM_ARR_COPY_BYTE:
+                        i8_heapsort((int8_t *)arr->data.bytes + from_u, len);
+                        break;
+                    case JVM_ARR_COPY_SHORT:
+                        i16_heapsort(arr->data.shorts + from_u, len);
+                        break;
+                    default:
+                        break;
+                }
             }
             *out_rc = JVM_OK;
             return 1;
         }
         if (jvm_slice_eq_cstr(mn, mnl, "binarySearch")) {
-            int is_full = jvm_slice_eq_cstr(md, mdl, "([II)I");
-            int is_range = jvm_slice_eq_cstr(md, mdl, "([IIII)I");
-            if (!is_full && !is_range) {
+            int is_range = 0;
+            jvm_arr_copy_kind_t kind = arrays_match_bsearch_desc(md, mdl, &is_range);
+            if (kind == JVM_ARR_COPY_NONE) {
                 return 0;
             }
             jvm_val_t key_v, arr_v, from_v, to_v;
@@ -5919,7 +5997,8 @@ static int try_invoke_builtin_static(
                 *out_rc = rc;
                 return 1;
             }
-            if (arr_v.kind != JVM_VAL_REF || key_v.kind != JVM_VAL_INT ||
+            jvm_val_kind_t want_key_kind = (kind == JVM_ARR_COPY_LONG) ? JVM_VAL_LONG : JVM_VAL_INT;
+            if (arr_v.kind != JVM_VAL_REF || key_v.kind != want_key_kind ||
                 (is_range && (from_v.kind != JVM_VAL_INT || to_v.kind != JVM_VAL_INT))) {
                 *out_rc = JVM_ERR_VERIFY;
                 return 1;
@@ -5929,7 +6008,7 @@ static int try_invoke_builtin_static(
                 *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
                 return 1;
             }
-            if (arr->kind != JVM_OBJ_INT_ARRAY) {
+            if (!arrays_copy_matches_obj(kind, arr)) {
                 *out_rc = JVM_ERR_VERIFY;
                 return 1;
             }
@@ -5944,7 +6023,33 @@ static int try_invoke_builtin_static(
                 from_u = (uint32_t)from_v.v.i;
                 to_u = (uint32_t)to_v.v.i;
             }
-            int32_t res = i32_binary_search(arr->data.ints, from_u, to_u, key_v.v.i);
+            int32_t res = 0;
+            switch (kind) {
+                case JVM_ARR_COPY_INT:
+                    res = i32_binary_search(arr->data.ints, from_u, to_u, key_v.v.i);
+                    break;
+                case JVM_ARR_COPY_LONG:
+                    res = i64_binary_search(arr->data.longs, from_u, to_u, key_v.v.l);
+                    break;
+                case JVM_ARR_COPY_CHAR:
+                    res = u16_binary_search(
+                        arr->data.chars, from_u, to_u,
+                        (uint16_t)((uint32_t)key_v.v.i & 0xFFFFU));
+                    break;
+                case JVM_ARR_COPY_BYTE:
+                    res = i8_binary_search(
+                        (const int8_t *)arr->data.bytes, from_u, to_u,
+                        (int8_t)((uint8_t)((uint32_t)key_v.v.i & 0xFFU)));
+                    break;
+                case JVM_ARR_COPY_SHORT:
+                    res = i16_binary_search(
+                        arr->data.shorts, from_u, to_u,
+                        (int16_t)((uint16_t)((uint32_t)key_v.v.i & 0xFFFFU)));
+                    break;
+                default:
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+            }
             *out_rc = frame_push(fr, val_int(res));
             return 1;
         }
