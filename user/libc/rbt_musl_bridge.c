@@ -186,6 +186,7 @@
 #define RBT_LX_PROT_READ          0x1U
 #define RBT_LX_PROT_WRITE         0x2U
 #define RBT_LX_PROT_EXEC          0x4U
+#define RBT_LX_MAP_FIXED          0x10U
 #define RBT_LX_MAP_ANONYMOUS      0x20U
 
 #define RBT_LX_MADVISE_NORMAL     0
@@ -198,6 +199,10 @@
 #define RBT_LX_MADVISE_DODUMP     17
 
 #define RBT_LX_CLONE_THREAD       0x00010000UL
+#define RBT_LX_CLONE_SETTLS       0x00080000UL
+#define RBT_LX_CLONE_PARENT_SETTID 0x00100000UL
+#define RBT_LX_CLONE_CHILD_CLEARTID 0x00200000UL
+#define RBT_LX_CLONE_CHILD_SETTID 0x01000000UL
 
 #define RBT_LX_FUTEX_WAIT         0
 #define RBT_LX_FUTEX_WAKE         1
@@ -1017,6 +1022,61 @@ static long sys_brk_impl(const rbt_pal_backend_t *pal, uintptr_t req) {
     return (long)(base + g_state.brk_cur_off);
 }
 
+static int bridge_protect_pages(const rbt_pal_backend_t *pal,
+                                void *addr, size_t pages, uint32_t rbt_prot) {
+    if (g_state.mem_ops != NULL && g_state.mem_ops->protect_pages != NULL) {
+        int rc = g_state.mem_ops->protect_pages(g_state.mem_ops->user, addr, pages, rbt_prot);
+        return (rc < 0) ? (int)neg_err(rc < -1 ? -rc : EINVAL) : 0;
+    }
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    if (pal == rbt_pal_default_backend()) {
+        return pal_protect_pages_ring3(addr, pages, rbt_prot);
+    }
+#endif
+    (void)pal; (void)addr; (void)pages; (void)rbt_prot;
+    return -ENOSYS;
+}
+
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+typedef struct rbt_clone_frame {
+    int      (*func)(void *);
+    void      *arg;
+    uint64_t   tls;
+    uint64_t   flags;
+    int       *ctid;
+    uint64_t   _pad;
+} rbt_clone_frame_t;
+
+__attribute__((visibility("hidden"), used, noreturn))
+void rbt_musl_clone_trampoline(uint64_t frame_arg) {
+    const rbt_clone_frame_t *f = (const rbt_clone_frame_t *)(uintptr_t)frame_arg;
+    int (*fn)(void *) = f->func;
+    void *arg = f->arg;
+    uint64_t tls = f->tls;
+    uint64_t flags = f->flags;
+    int *ctid = f->ctid;
+
+    if ((flags & RBT_LX_CLONE_SETTLS) != 0ULL && tls != 0ULL) {
+        (void)rbt_pal_set_fs_base(tls);
+    }
+    if ((flags & RBT_LX_CLONE_CHILD_SETTID) != 0ULL && ctid != NULL) {
+        *ctid = (int)g_state.tid;
+    }
+    int rc = fn(arg);
+    rbt_pal_exit_thread((int64_t)rc);
+}
+
+extern void rbt_musl_clone_entry_stub(uint64_t frame_arg) __attribute__((visibility("hidden")));
+__asm__(
+    ".text\n"
+    ".hidden rbt_musl_clone_entry_stub\n"
+    ".type rbt_musl_clone_entry_stub, @function\n"
+    "rbt_musl_clone_entry_stub:\n"
+    "    andq $-16, %rsp\n"
+    "    call rbt_musl_clone_trampoline\n"
+    "    ud2\n");
+#endif
+
 static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
                           size_t length, uint32_t prot, uint32_t flags,
                           int fd, uint64_t offset) {
@@ -1035,8 +1095,26 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
         return -ENOSYS;
     }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
+    if ((flags & RBT_LX_MAP_FIXED) != 0U && addr != 0ULL) {
+        if ((addr & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) {
+            return -EINVAL;
+        }
+        int mrc = bridge_protect_pages(pal, (void *)(uintptr_t)addr, pages, rbt_prot);
+        if (mrc == 0) {
+            if (rbt_prot == RBT_PROT_READWRITE) {
+                (void)memset((void *)(uintptr_t)addr, 0, pages * RBT_LX_PAGE_SIZE);
+            }
+            return (long)(uintptr_t)addr;
+        }
+        int err = 0;
+        void *p = pal_alloc_pages_safe(pal, addr, pages, rbt_prot, &err);
+        if (p == NULL) {
+            return neg_err(err > 0 ? err : ENOMEM);
+        }
+        return (long)(uintptr_t)p;
+    }
     int err = 0;
-    void *p = pal_alloc_pages_safe(pal, addr, pages, rbt_prot, &err);
+    void *p = pal_alloc_pages_safe(pal, 0ULL, pages, rbt_prot, &err);
     if (p == NULL) {
         return neg_err(err > 0 ? err : ENOMEM);
     }
@@ -1077,16 +1155,7 @@ static long sys_mprotect_impl(const rbt_pal_backend_t *pal, void *addr,
         return -EINVAL;
     }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
-    if (g_state.mem_ops != NULL && g_state.mem_ops->protect_pages != NULL) {
-        int rc = g_state.mem_ops->protect_pages(g_state.mem_ops->user, addr, pages, rbt_prot);
-        return (rc < 0) ? neg_err(rc < -1 ? -rc : EINVAL) : 0L;
-    }
-#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
-    if (pal == rbt_pal_default_backend()) {
-        return (long)pal_protect_pages_ring3(addr, pages, rbt_prot);
-    }
-#endif
-    return -ENOSYS;
+    return (long)bridge_protect_pages(pal, addr, pages, rbt_prot);
 }
 
 static long sys_rt_sigaction_impl(rbt_posix_sig_ctx_t *sig_ctx, int signo,
@@ -1198,14 +1267,48 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
             return -EACCES;
         }
         {
-            rbt_pal_thread_entry_t entry = NULL;
-            (void)memcpy(&entry, &a5, sizeof(entry));
-            if (entry == NULL || a2 == 0L) {
+            unsigned long cflags = (unsigned long)a1;
+            int *ptid = (int *)(uintptr_t)a3;
+            if (a5 == 0L || a2 == 0L) {
                 return -EINVAL;
             }
-            int64_t tid = pal->spawn_thread(pal->user, entry, (void *)(uintptr_t)a2, (uint64_t)a4);
-            if (tid < 0) {
-                return neg_err(pal_last_errno(pal, EAGAIN));
+            int64_t tid = -1;
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+            if (pal == rbt_pal_default_backend()) {
+                uintptr_t sp_raw = (uintptr_t)a2;
+                if (sp_raw <= sizeof(rbt_clone_frame_t) + 16U) {
+                    return -EINVAL;
+                }
+                uintptr_t frame_va = (sp_raw - sizeof(rbt_clone_frame_t)) & ~(uintptr_t)15U;
+                rbt_clone_frame_t *frame = (rbt_clone_frame_t *)frame_va;
+                (void)memcpy(&frame->func, &a5, sizeof(frame->func));
+                frame->arg = (void *)(uintptr_t)a4;
+                frame->tls = (uint64_t)a6;
+                frame->flags = (uint64_t)cflags;
+                frame->ctid = NULL;
+                uint64_t saved = rbt_musl_save_fs8();
+                tid = rbt_pal_spawn_thread(rbt_musl_clone_entry_stub,
+                                           (void *)frame_va,
+                                           (uint64_t)frame_va);
+                if (tid < 0) {
+                    return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+                }
+                rbt_musl_restore_fs8(saved);
+            } else
+#endif
+            {
+                rbt_pal_thread_entry_t entry = NULL;
+                (void)memcpy(&entry, &a5, sizeof(entry));
+                if (entry == NULL) {
+                    return -EINVAL;
+                }
+                tid = pal->spawn_thread(pal->user, entry, (void *)(uintptr_t)a2, (uint64_t)a4);
+                if (tid < 0) {
+                    return neg_err(pal_last_errno(pal, EAGAIN));
+                }
+            }
+            if ((cflags & RBT_LX_CLONE_PARENT_SETTID) != 0UL && ptid != NULL) {
+                *ptid = (int)tid;
             }
             return (long)tid;
         }
@@ -1964,14 +2067,40 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
                     }
                     tmo_ns = (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
                 }
-                int rc = pal->futex_wait(pal->user, uaddr, val, tmo_ns);
-                if (rc < 0) return neg_err(pal_last_errno(pal, EAGAIN));
+                int rc;
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+                if (pal == rbt_pal_default_backend()) {
+                    uint64_t saved = rbt_musl_save_fs8();
+                    rc = rbt_pal_futex_wait(uaddr, val, tmo_ns);
+                    if (rc < 0) {
+                        return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+                    }
+                    rbt_musl_restore_fs8(saved);
+                } else
+#endif
+                {
+                    rc = pal->futex_wait(pal->user, uaddr, val, tmo_ns);
+                    if (rc < 0) return neg_err(pal_last_errno(pal, EAGAIN));
+                }
                 return 0L;
             }
             if (op == RBT_LX_FUTEX_WAKE) {
                 if (pal->futex_wake == NULL) return -EACCES;
-                int64_t woke = pal->futex_wake(pal->user, uaddr, val);
-                if (woke < 0) return neg_err(pal_last_errno(pal, EINVAL));
+                int64_t woke;
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+                if (pal == rbt_pal_default_backend()) {
+                    uint64_t saved = rbt_musl_save_fs8();
+                    woke = rbt_pal_futex_wake(uaddr, val);
+                    if (woke < 0) {
+                        return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+                    }
+                    rbt_musl_restore_fs8(saved);
+                } else
+#endif
+                {
+                    woke = pal->futex_wake(pal->user, uaddr, val);
+                    if (woke < 0) return neg_err(pal_last_errno(pal, EINVAL));
+                }
                 return (long)woke;
             }
             return -ENOSYS;

@@ -122,6 +122,7 @@ typedef struct mock_pal_state {
     int      spawn_calls;
     uint64_t last_arg0;
     int      alloc_calls;
+    uint64_t last_alloc_hint;
     int      free_calls;
     int      protect_calls;
     uint32_t last_prot;
@@ -171,9 +172,9 @@ static int64_t mp_spawn(void *u, rbt_pal_thread_entry_t entry, void *stack, uint
     return 42;
 }
 static void *mp_alloc(void *u, uint64_t hint, size_t pages, uint32_t prot, int *out_err) {
-    (void)hint;
     mock_pal_state_t *s = (mock_pal_state_t *)u;
     s->alloc_calls++;
+    s->last_alloc_hint = hint;
     s->last_prot = prot;
     if (s->arena_pages_used + pages > 128U) {
         *out_err = ENOMEM;
@@ -566,6 +567,20 @@ static void test_bound_mem_time_sig_net(mock_pal_state_t *mp, mock_net_state_t *
     assert(sc(11, p, 8192, 0, 0, 0, 0) == 0);               /* munmap ok */
     assert(mp->alloc_calls >= 1 && mp->protect_calls == 1 && mp->free_calls == 1);
 
+    /* Non-MAP_FIXED advisory hint is ignored; MAP_FIXED decommit/recommit uses protect_pages. */
+    long p_hint = sc(9, 0x12345000L, 4096, 3, 0x22, -1, 0);
+    assert(p_hint > 0 && mp->last_alloc_hint == 0ULL);
+    memset((void *)(uintptr_t)p_hint, 0x5A, 4096U);
+    int allocs_before = mp->alloc_calls;
+    int prots_before = mp->protect_calls;
+    assert(sc(9, p_hint, 4096, 0, 0x32, -1, 0) == p_hint);  /* PROT_NONE|MAP_FIXED|ANON */
+    assert(mp->alloc_calls == allocs_before && mp->protect_calls == prots_before + 1);
+    assert(sc(9, p_hint, 4096, 3, 0x32, -1, 0) == p_hint);  /* RW|MAP_FIXED|ANON zero-fills */
+    assert(mp->alloc_calls == allocs_before && mp->protect_calls == prots_before + 2);
+    assert(((unsigned char *)(uintptr_t)p_hint)[0] == 0U &&
+           ((unsigned char *)(uintptr_t)p_hint)[4095] == 0U);
+    assert(sc(9, p_hint + 16, 4096, 0, 0x32, -1, 0) == -EINVAL); /* unaligned MAP_FIXED */
+
     /* brk */
     long b0 = sc(12, 0, 0, 0, 0, 0, 0);
     assert(b0 == 0);
@@ -597,8 +612,9 @@ static void test_bound_mem_time_sig_net(mock_pal_state_t *mp, mock_net_state_t *
     uintptr_t fn_addr = 0;
     void (*fn)(uint64_t) = dummy_thread_entry;
     memcpy(&fn_addr, &fn, sizeof(fn_addr));
-    assert(sc(56, 0x10000, 0x20000, 0, 0xBEEF, (long)fn_addr, 0) == 42);
-    assert(mp->spawn_calls == 1 && mp->last_arg0 == 0xBEEFULL);
+    int ptid_val = -1;
+    assert(sc(56, 0x10000 | 0x100000, 0x20000, (long)&ptid_val, 0xBEEF, (long)fn_addr, 0) == 42);
+    assert(mp->spawn_calls == 1 && mp->last_arg0 == 0xBEEFULL && ptid_val == 42);
 
     /* Signals */
     g_sig_hits = 0;
@@ -607,6 +623,9 @@ static void test_bound_mem_time_sig_net(mock_pal_state_t *mp, mock_net_state_t *
     rbt_posix_sighandler_t h = test_sig_handler;
     memcpy(&act.handler, &h, sizeof(act.handler));
     assert(sc(13, RBT_SIGUSR1, (long)&act, (long)&old, 8, 0, 0) == 0);
+    assert(mp->sig_reg_calls == 1);
+    /* RT signal (musl SIGRTMIN = 35) succeeds in user space without PAL reg. */
+    assert(sc(13, 35, (long)&act, 0, 8, 0, 0) == 0);
     assert(mp->sig_reg_calls == 1);
     assert(sc(62, 1, RBT_SIGUSR1, 0, 0, 0, 0) == 0);
     assert(g_sig_hits == 1);

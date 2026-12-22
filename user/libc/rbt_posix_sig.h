@@ -47,8 +47,13 @@ extern "C" {
 
 #define RBT_SIG_MIN                   1
 
-/* Valid bitmask covering signals 1..RBT_SIG_MAX (bits 0..30). */
-#define RBT_SIGSET_ALL_MASK           ((1ULL << RBT_SIG_MAX) - 1ULL)
+/* POSIX/Linux signal space (1..64), including RT signals (e.g. musl SIGRTMIN=35).
+ * Hardware/kernel-routed PAL signals remain bounded by RBT_SIG_MAX (31) in rbt_pal.h.
+ */
+#define RBT_POSIX_SIG_MAX             64
+
+/* Valid bitmask covering signals 1..RBT_POSIX_SIG_MAX (bits 0..63). */
+#define RBT_SIGSET_ALL_MASK           UINT64_MAX
 
 /* sigaction sa_flags (RBT_SA_SIGINFO is defined in rbt_pal.h). */
 #define RBT_SA_ONSTACK                0x08000000U
@@ -143,7 +148,7 @@ typedef struct rbt_posix_sig_cfg {
 typedef struct rbt_posix_sig_ctx {
     const rbt_sig_pal_ops_t    *pal;
     rbt_pal_sigaction_handler_t kernel_trampoline;
-    rbt_posix_sigaction_t       actions[RBT_SIG_MAX + 1U];
+    rbt_posix_sigaction_t       actions[RBT_POSIX_SIG_MAX + 1U];
     rbt_sigset_t                blocked;
     rbt_sigset_t                pending;
     rbt_stack_t                 altstack;

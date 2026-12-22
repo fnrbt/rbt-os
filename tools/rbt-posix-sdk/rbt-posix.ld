@@ -1,20 +1,21 @@
 /* Freestanding x86-64 ET_EXEC linker script for rbt-os ring-3 POSIX guests.
  *
  * Strict W^X layout (zero RWE PT_LOAD segments):
- *   0x8000010000  PT_LOAD RX (PF_R | PF_X): ELF headers, .text, __managedcode,
- *                 __unbox, .rodata, .dotnet_eh_table, .eh_frame, .gcc_except_table
+ *   0x8000010000  PT_LOAD RX (PF_R | PF_X): ELF headers, .text, __managedcode, __unbox
+ *   page-aligned  PT_LOAD RO (PF_R):        .rodata, .dotnet_eh_table, .eh_frame, .gcc_except_table
  *   page-aligned  PT_LOAD RW (PF_R | PF_W): .data.rel.ro, .init_array, .fini_array,
  *                 .got, .tdata, .tbss, .data, __modules, .hydrated, .bss, COMMON
  *                 (starts at 0x8000020000 for small guests, matching pal.ld,
- *                 or the next 4 KiB page boundary when RX exceeds 64 KiB)
+ *                 or the next 4 KiB page boundary when RX+RO exceeds 64 KiB)
  */
 ENTRY(_start)
 
 PHDRS
 {
-    text PT_LOAD FILEHDR PHDRS FLAGS(5); /* PF_R | PF_X */
-    data PT_LOAD FLAGS(6);               /* PF_R | PF_W */
-    tls  PT_TLS  FLAGS(4);               /* PF_R */
+    text   PT_LOAD FILEHDR PHDRS FLAGS(5); /* PF_R | PF_X */
+    rodata PT_LOAD FLAGS(4);               /* PF_R */
+    data   PT_LOAD FLAGS(6);               /* PF_R | PF_W */
+    tls    PT_TLS  FLAGS(4);               /* PF_R */
 }
 
 SECTIONS
@@ -35,25 +36,27 @@ SECTIONS
         PROVIDE_HIDDEN(__stop___unbox = .);
     } :text
 
+    . = ALIGN(0x1000);
+
     .rodata ALIGN(0x1000) : {
         *(.rodata*)
         *(.lrodata*)
         *(.dotnet_eh_table*)
-    } :text
+    } :rodata
 
     .eh_frame_hdr ALIGN(8) : {
         *(.eh_frame_hdr)
-    } :text
+    } :rodata
 
     .eh_frame ALIGN(8) : {
         PROVIDE_HIDDEN(__eh_frame_start = .);
         KEEP(*(.eh_frame*))
         PROVIDE_HIDDEN(__eh_frame_end = .);
-    } :text
+    } :rodata
 
     .gcc_except_table ALIGN(8) : {
         *(.gcc_except_table*)
-    } :text
+    } :rodata
 
     . = MAX(ALIGN(0x1000), 0x8000020000);
 

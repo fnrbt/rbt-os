@@ -88,7 +88,7 @@ static void sig_zero(void *dst, size_t n) {
 }
 
 static bool sig_is_valid(int signo) {
-    return signo >= RBT_SIG_MIN && signo <= RBT_SIG_MAX;
+    return signo >= RBT_SIG_MIN && signo <= RBT_POSIX_SIG_MAX;
 }
 
 static uint64_t sig_bit(int signo) {
@@ -296,7 +296,7 @@ static int sig_lowest_ready_signal(const rbt_posix_sig_ctx_t *ctx) {
     if (ready == 0ULL) {
         return 0;
     }
-    for (int signo = RBT_SIG_MIN; signo <= RBT_SIG_MAX; signo++) {
+    for (int signo = RBT_SIG_MIN; signo <= RBT_POSIX_SIG_MAX; signo++) {
         if ((ready & sig_bit(signo)) != 0ULL) {
             return signo;
         }

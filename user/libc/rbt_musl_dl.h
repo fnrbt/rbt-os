@@ -50,6 +50,14 @@ void rbt_musl_dl_reset(void);
 /* Return the active rbt_dl_ctx_t when bound, or NULL otherwise. */
 rbt_dl_ctx_t *rbt_musl_dl_ctx(void);
 
+/* ABI-compatible Dl_info structure for dladdr(). */
+typedef struct rbt_dl_info {
+    const char *dli_fname;
+    void       *dli_fbase;
+    const char *dli_sname;
+    void       *dli_saddr;
+} rbt_dl_info_t;
+
 /* Core implementation entry points (always exported for unit tests without
  * colliding with glibc/ASan's own dlopen/dlsym interceptors on host builds).
  */
@@ -57,6 +65,7 @@ void *rbt_musl_dlopen(const char *filename, int flags);
 void *rbt_musl_dlsym(void *handle, const char *symbol);
 int   rbt_musl_dlclose(void *handle);
 char *rbt_musl_dlerror(void);
+int   rbt_musl_dladdr(const void *addr, rbt_dl_info_t *info);
 
 #ifndef RBT_PAL_HOST_MOCK
 /* Strong POSIX dynamic-loading symbols overriding musl's static stubs. */
@@ -64,6 +73,7 @@ void *dlopen(const char *filename, int flags);
 void *dlsym(void *handle, const char *symbol);
 int   dlclose(void *handle);
 char *dlerror(void);
+int   dladdr(const void *addr, rbt_dl_info_t *info);
 #endif
 
 #ifdef __cplusplus

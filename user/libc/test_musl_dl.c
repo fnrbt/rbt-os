@@ -361,7 +361,20 @@ static void test_pkg_usrlib_and_wx_enforcement(void) {
     void *slot = rbt_musl_dlsym(h1, "ext_host_slot");
     assert(slot != NULL);
     assert(get64((const uint8_t *)slot) == 0xdeadbeef00001234ULL);
-    assert(rbt_musl_dlsym(h1, "ext_init") != NULL);
+    void *ext_init_addr = rbt_musl_dlsym(h1, "ext_init");
+    assert(ext_init_addr != NULL);
+
+    /* dladdr hit on loaded .so symbol and miss on NULL / unmapped addresses. */
+    rbt_dl_info_t info;
+    memset(&info, 0, sizeof(info));
+    assert(rbt_musl_dladdr(ext_init_addr, &info) == 1);
+    assert(info.dli_fname != NULL && strcmp(info.dli_fname, "pkg/PIL/_imaging.so") == 0);
+    assert(info.dli_fbase != NULL);
+    assert(rbt_musl_dladdr(slot, &info) == 1);
+    assert(info.dli_fname != NULL && strcmp(info.dli_fname, "pkg/PIL/_imaging.so") == 0);
+    assert(rbt_musl_dladdr(NULL, &info) == 0);
+    assert(rbt_musl_dladdr((const void *)(uintptr_t)0xdead0000ULL, &info) == 0);
+    assert(rbt_musl_dladdr(ext_init_addr, NULL) == 0);
 
     /* Refcount hit on duplicate open via relative /pkg lookup. */
     void *h1b = rbt_musl_dlopen("PIL/_imaging.so", 0);

@@ -127,7 +127,7 @@ let private dualHeadroomPages = 16  // dynamic DualCodeWx headroom (pal-test)
 [<Literal>]
 let private runtimeMainStackPages = 128     // 512 KiB writable main stack (runtime)
 [<Literal>]
-let private runtimeHeapPoolPages = 16384    // 64 MiB anonymous RW/RO/NoAccess pool (runtime)
+let private runtimeHeapPoolPages = 32768    // 128 MiB anonymous RW/RO/NoAccess pool (runtime)
 [<Literal>]
 let private runtimeDualHeadroomPages = 2048 // 8 MiB dynamic DualCodeWx headroom (runtime)
 [<Literal>]
@@ -162,6 +162,8 @@ let private dualStateSealed = 2
 let private dualStateRecycled = 3
 [<Literal>]
 let private maxStaticTrackedPages = 256
+[<Literal>]
+let private runtimeMaxStaticTrackedPages = 16384
 [<Literal>]
 let private maxSchedulerSteps = 4096
 [<Literal>]
@@ -454,7 +456,7 @@ let private rangesOverlap (aStart: int64) (aPages: int) (bStart: int64) (bPages:
 
 // Parse a standard ET_EXEC ELF64 x86-64 image into validated UmSandbox SegmentSpecs.
 // Rejects W+X segments, unaligned VAs, truncated offsets, and non-EXEC images.
-let private parseElf64 (runtimeMode: bool) (elf: byte[]) : Result<struct (int64 * SegmentSpec[]), string> =
+let private parseElf64 (runtimeMode: bool) (elf: byte[]) : Result<struct (int64 * SegmentSpec[] * bool[]), string> =
     let segBytesLimit = if runtimeMode then runtimeMaxSegBytes else maxSegBytes
     if elf.Length < 64 then
         Error "ELF truncated (< 64 bytes)"
@@ -478,6 +480,7 @@ let private parseElf64 (runtimeMode: bool) (elf: byte[]) : Result<struct (int64 
             Error "ELF program header table out of bounds"
         else
             let segs = ResizeArray<SegmentSpec>()
+            let roFlags = ResizeArray<bool>()
             let mutable errMsg : string option = None
             let mutable i = 0
             while i < phnum && errMsg.IsNone do
@@ -504,6 +507,7 @@ let private parseElf64 (runtimeMode: bool) (elf: byte[]) : Result<struct (int64 
                     else
                         let pages = int ((pMemsz + 4095L) / 4096L)
                         let kind = if hasX then CodeRx else PrivateRwNx
+                        let isReadOnly = not hasX && not hasW
                         let initBytes =
                             if pFilesz = 0L then None
                             else
@@ -521,17 +525,20 @@ let private parseElf64 (runtimeMode: bool) (elf: byte[]) : Result<struct (int64 
                             Kind = kind
                             InitialBytes = initBytes
                         }
+                        roFlags.Add isReadOnly
                 i <- i + 1
             match errMsg with
             | Some msg -> Error msg
             | None when segs.Count = 0 -> Error "ELF has no PT_LOAD segments"
             | None ->
                 let arr = Array.zeroCreate<SegmentSpec> segs.Count
+                let roArr = Array.zeroCreate<bool> segs.Count
                 let mutable j = 0
                 while j < segs.Count do
                     arr.[j] <- segs.[j]
+                    roArr.[j] <- roFlags.[j]
                     j <- j + 1
-                Ok (struct (entryVa, arr))
+                Ok (struct (entryVa, arr, roArr))
 
 // Provision a minimal RAM-backed Packages/1 store with package "pal-test"
 // (UntrustedArtifact) containing two synthetic assets:
@@ -679,6 +686,8 @@ type private RuntimePkgInfo = {
     HashHis: int64[]
     HashLos: int64[]
     Sizes: int64[]
+    Assets: byte[][]
+    Logged: bool[]
 }
 
 let private buildPkgCatalog (paths: string[]) (his: int64[]) (los: int64[]) (sizes: int64[]) : byte[] =
@@ -823,6 +832,8 @@ let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, strin
                                             HashHis = his
                                             HashLos = los
                                             Sizes = sizes
+                                            Assets = datas
+                                            Logged = Array.zeroCreate<bool> count
                                         }
 
 let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) : unit =
@@ -848,7 +859,7 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
         | Some elfBytes ->
             match parseElf64 runtimeMode elfBytes with
             | Error msg -> fail msg
-            | Ok (struct (entryVa, elfSegs)) ->
+            | Ok (struct (entryVa, elfSegs, elfReadOnly)) ->
                 putS "[PAL-PROBE] parsed ELF entry=0x"
                 putxL entryVa
                 putS " segments="
@@ -869,13 +880,14 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                 // Runtime mode (musl 1.2.5 + CPython 3.12) leaves 256 MiB above userWindowBase
                 // for large ELF64 binaries and avoids UmSection's aperture (+0x04000000..+0x0C000000):
                 //   mainStackVa = +0x10000000 (512 KiB, ends +0x10080000)
-                //   heapPoolVa  = +0x10200000 (64 MiB across 32 PD entries, ends +0x14200000)
-                //   dualVaBase  = +0x14400000 (1 MiB, ends +0x14500000)
+                //   dualVaBase  = +0x14400000 (8 MiB, ends +0x14C00000)
+                //   soArenaBase = +0x15000000 (8 * 4 MiB = 32 MiB, ends +0x17000000)
+                //   heapPoolVa  = +0x18000000 (128 MiB across 64 PD entries, ends +0x20000000)
                 let mainStackVa =
                     if runtimeMode then userWindowBase + 0x10000000L else userWindowBase + 0x2000000L
                 let mainStackTop = mainStackVa + int64 stackPages * pageBytes64 - 16L
                 let heapPoolVa =
-                    if runtimeMode then userWindowBase + 0x10200000L else userWindowBase + 0x2040000L
+                    if runtimeMode then userWindowBase + 0x18000000L else userWindowBase + 0x2040000L
                 let dualVaBase =
                     if runtimeMode then userWindowBase + 0x14400000L else userWindowBase + 0x2100000L
                 let soArenaBase = userWindowBase + 0x15000000L
@@ -989,11 +1001,20 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                 revokeDomain root
                                 failCode "UmSandbox.spawn failed" (mapSandboxErr e)
                             | Ok sb ->
-                                // Keep heap pool (and runtime soArena RW halves) NoAccess until allocated.
+                                // Keep heap pool (and runtime soArena RW halves) NoAccess until allocated,
+                                // and downgrade PF_R ELF segments (e.g. .rodata) from initial RW load to ReadOnly.
                                 let mutable initProtErr : SandboxError option =
                                     match protectPages sb heapPoolVa heapPages NoAccess with
                                     | Error e -> Some e
                                     | Ok () -> None
+                                let mutable roIdx = 0
+                                while roIdx < elfSegs.Length && initProtErr.IsNone do
+                                    if elfReadOnly.[roIdx] then
+                                        let seg = elfSegs.[roIdx]
+                                        match protectPages sb seg.UserVa seg.Pages ReadOnly with
+                                        | Error e -> initProtErr <- Some e
+                                        | Ok () -> ()
+                                    roIdx <- roIdx + 1
                                 if runtimeMode && initProtErr.IsNone then
                                     let mutable soIdx = 0
                                     while soIdx < soSlotCount && initProtErr.IsNone do
@@ -1026,7 +1047,7 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                             let isExec = seg.Kind = CodeRx
                                             staticVas.[sIdx] <- seg.UserVa
                                             staticPages.[sIdx] <- seg.Pages
-                                            staticDefaultPerms.[sIdx] <- if isExec then protExecRead else protReadWrite
+                                            staticDefaultPerms.[sIdx] <- if isExec then protExecRead elif elfReadOnly.[sIdx] then protReadOnly else protReadWrite
                                             staticEverExec.[sIdx] <- isExec
                                             staticPermBase.[sIdx] <- totalStaticPages
                                             totalStaticPages <- totalStaticPages + seg.Pages
@@ -1037,7 +1058,8 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                         staticEverExec.[elfSegs.Length] <- false
                                         staticPermBase.[elfSegs.Length] <- totalStaticPages
                                         totalStaticPages <- totalStaticPages + stackPages
-                                        let trackStaticPerPage = totalStaticPages <= maxStaticTrackedPages
+                                        let staticTrackLimit = if runtimeMode then runtimeMaxStaticTrackedPages else maxStaticTrackedPages
+                                        let trackStaticPerPage = totalStaticPages <= staticTrackLimit
                                         let staticPagePerms =
                                             if trackStaticPerPage then Array.zeroCreate<int64> totalStaticPages
                                             else [||]
@@ -1090,6 +1112,8 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
 
                                         let assetIds = Array.create maxOpenAssets 0L
                                         let assetBufs = Array.create maxOpenAssets noFrozenBuf
+                                        let assetBytes = Array.create maxOpenAssets ([||] : byte[])
+                                        let assetHasBytes = Array.zeroCreate<bool> maxOpenAssets
                                         let mutable nextAssetId = 1L
                                         let vfsFdIds = Array.create vfsFdsLimit 0L
                                         let vfsFdCaps = Array.create vfsFdsLimit 0L
@@ -1258,7 +1282,7 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                                 let mutable found = -1
                                                 let mutable i = 0
                                                 while i < maxOpenAssets && found < 0 do
-                                                    if assetIds.[i] = handle && assetBufs.[i] <> noFrozenBuf then
+                                                    if assetIds.[i] = handle && (assetBufs.[i] <> noFrozenBuf || assetHasBytes.[i]) then
                                                         found <- i
                                                     i <- i + 1
                                                 found
@@ -1267,7 +1291,7 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                             let mutable found = -1
                                             let mutable i = 0
                                             while i < maxOpenAssets && found < 0 do
-                                                if assetIds.[i] = 0L && assetBufs.[i] = noFrozenBuf then
+                                                if assetIds.[i] = 0L && assetBufs.[i] = noFrozenBuf && not assetHasBytes.[i] then
                                                     found <- i
                                                 i <- i + 1
                                             found
@@ -1278,6 +1302,8 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                                 if assetBufs.[i] <> noFrozenBuf then
                                                     bufFrozenRelease assetBufs.[i]
                                                     assetBufs.[i] <- noFrozenBuf
+                                                assetBytes.[i] <- [||]
+                                                assetHasBytes.[i] <- false
                                                 assetIds.[i] <- 0L
                                                 i <- i + 1
 
@@ -1783,7 +1809,10 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                                     | None -> errInval
                                                     | Some perm ->
                                                         if rsi <= 0L || rsi > int64 heapPages then errInval
-                                                        elif runtimeMode && rdi <> 0L then allocSoRwAt rdi (int rsi) perm
+                                                        elif runtimeMode && rdi <> 0L then
+                                                            let struct (rwSlot, _) = findSoRwSlot rdi
+                                                            if rwSlot >= 0 then allocSoRwAt rdi (int rsi) perm
+                                                            else allocHeap (int rsi) perm
                                                         else allocHeap (int rsi) perm
                                                 elif rax = sysFreePages then
                                                     if rsi <= 0L || rsi > int64 (max heapPages dualPages) then errInval
@@ -1943,47 +1972,47 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                                                 match Packages.resolve pkgGrant rtInfo.PackageName with
                                                                 | Packages.Err Packages.Revoked -> errRevoked
                                                                 | Packages.Err _ -> errNoEnt
-                                                                | Packages.Ok view ->
+                                                                | Packages.Ok _view ->
                                                                     let mutable matchedPath = ""
-                                                                    let mutable matchedData : byte[] option = None
+                                                                    let mutable matchedIdx = -1
+                                                                    let mutable matchedData : byte[] = [||]
+                                                                    let mutable matchedFound = false
                                                                     if rsi = pkgIndexHashHi && rdx = pkgIndexHashLo then
                                                                         matchedPath <- "__index__"
-                                                                        matchedData <- Some rtInfo.Catalog
+                                                                        matchedData <- rtInfo.Catalog
+                                                                        matchedFound <- true
                                                                     else
                                                                         let mutable ai = 0
-                                                                        while ai < rtInfo.Paths.Length && matchedData.IsNone do
+                                                                        while ai < rtInfo.Paths.Length && not matchedFound do
                                                                             if rtInfo.HashHis.[ai] = rsi && rtInfo.HashLos.[ai] = rdx then
-                                                                                match Packages.openAsset view rtInfo.Paths.[ai] with
-                                                                                | Packages.Ok data ->
-                                                                                    matchedPath <- rtInfo.Paths.[ai]
-                                                                                    matchedData <- Some data
-                                                                                | Packages.Err _ -> ()
+                                                                                matchedPath <- rtInfo.Paths.[ai]
+                                                                                matchedIdx <- ai
+                                                                                matchedData <- rtInfo.Assets.[ai]
+                                                                                matchedFound <- true
                                                                             ai <- ai + 1
-                                                                    match matchedData with
-                                                                    | None ->
+                                                                    if not matchedFound then
                                                                         sawPkgUnknownRejected <- true
                                                                         errNoEnt
-                                                                    | Some data ->
-                                                                        let frozen = freezeAssetBytes data
-                                                                        if frozen = noFrozenBuf then
-                                                                            errNoMem
-                                                                        else
-                                                                            let szBuf = Array.zeroCreate<byte> 8
-                                                                            putI64LE szBuf 0 (int64 data.Length)
-                                                                            match writeGuest sb r10 szBuf 0 8 with
-                                                                            | Error e ->
-                                                                                bufFrozenRelease frozen
-                                                                                mapSandboxErr e
-                                                                            | Ok () ->
-                                                                                let handle = nextAssetId
-                                                                                if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
-                                                                                    nextAssetId <- nextAssetId + 1L
-                                                                                assetIds.[slot] <- handle
-                                                                                assetBufs.[slot] <- frozen
+                                                                    else
+                                                                        let szBuf = Array.zeroCreate<byte> 8
+                                                                        putI64LE szBuf 0 (int64 matchedData.Length)
+                                                                        match writeGuest sb r10 szBuf 0 8 with
+                                                                        | Error e ->
+                                                                            mapSandboxErr e
+                                                                        | Ok () ->
+                                                                            let handle = nextAssetId
+                                                                            if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
+                                                                                nextAssetId <- nextAssetId + 1L
+                                                                            assetIds.[slot] <- handle
+                                                                            assetBufs.[slot] <- noFrozenBuf
+                                                                            assetBytes.[slot] <- matchedData
+                                                                            assetHasBytes.[slot] <- true
+                                                                            if matchedIdx >= 0 && not rtInfo.Logged.[matchedIdx] then
+                                                                                rtInfo.Logged.[matchedIdx] <- true
                                                                                 putS "[PAL-PROBE] Packages/1 runtime asset opened: "
                                                                                 putS matchedPath
                                                                                 nl ()
-                                                                                handle
+                                                                            handle
                                                             | None ->
                                                                 match Packages.resolve pkgGrant "pal-test" with
                                                                 | Packages.Err Packages.Revoked -> errRevoked
@@ -2053,34 +2082,49 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                                         if slot < 0 then
                                                             errNoEnt
                                                         else
-                                                            let fb = assetBufs.[slot]
-                                                            let total = bufFrozenLength fb
-                                                            if total < 0 then
-                                                                errNoEnt
-                                                            elif rsi > int64 total then
-                                                                errInval
-                                                            else
-                                                                let avail = int64 total - rsi
-                                                                let toRead = if r10 < avail then int r10 else int avail
-                                                                if toRead = 0 then
-                                                                    0L
+                                                            if assetHasBytes.[slot] then
+                                                                let data = assetBytes.[slot]
+                                                                let total = data.Length
+                                                                if rsi > int64 total then
+                                                                    errInval
                                                                 else
-                                                                    let outBuf = Array.zeroCreate<byte> toRead
-                                                                    let mutable copyOk = true
-                                                                    let mutable k = 0
-                                                                    while k < toRead && copyOk do
-                                                                        let v = bufFrozenRd8 fb ((int rsi + k) * 1<bytes>)
-                                                                        if v < 0 then
-                                                                            copyOk <- false
-                                                                        else
-                                                                            outBuf.[k] <- byte (v &&& 0xFF)
-                                                                            k <- k + 1
-                                                                    if not copyOk then
-                                                                        errNoEnt
+                                                                    let avail = int64 total - rsi
+                                                                    let toRead = if r10 < avail then int r10 else int avail
+                                                                    if toRead = 0 then
+                                                                        0L
                                                                     else
-                                                                        match writeGuest sb rdx outBuf 0 toRead with
+                                                                        match writeGuest sb rdx data (int rsi) toRead with
                                                                         | Error e -> mapSandboxErr e
                                                                         | Ok () -> int64 toRead
+                                                            else
+                                                                let fb = assetBufs.[slot]
+                                                                let total = bufFrozenLength fb
+                                                                if total < 0 then
+                                                                    errNoEnt
+                                                                elif rsi > int64 total then
+                                                                    errInval
+                                                                else
+                                                                    let avail = int64 total - rsi
+                                                                    let toRead = if r10 < avail then int r10 else int avail
+                                                                    if toRead = 0 then
+                                                                        0L
+                                                                    else
+                                                                        let outBuf = Array.zeroCreate<byte> toRead
+                                                                        let mutable copyOk = true
+                                                                        let mutable k = 0
+                                                                        while k < toRead && copyOk do
+                                                                            let v = bufFrozenRd8 fb ((int rsi + k) * 1<bytes>)
+                                                                            if v < 0 then
+                                                                                copyOk <- false
+                                                                            else
+                                                                                outBuf.[k] <- byte (v &&& 0xFF)
+                                                                                k <- k + 1
+                                                                        if not copyOk then
+                                                                            errNoEnt
+                                                                        else
+                                                                            match writeGuest sb rdx outBuf 0 toRead with
+                                                                            | Error e -> mapSandboxErr e
+                                                                            | Ok () -> int64 toRead
                                                 elif rax = sysPkgCloseAsset then
                                                     if rdi <= 0L then
                                                         errInval
@@ -2089,8 +2133,11 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                                         if slot < 0 then
                                                             errNoEnt
                                                         else
-                                                            bufFrozenRelease assetBufs.[slot]
-                                                            assetBufs.[slot] <- noFrozenBuf
+                                                            if assetBufs.[slot] <> noFrozenBuf then
+                                                                bufFrozenRelease assetBufs.[slot]
+                                                                assetBufs.[slot] <- noFrozenBuf
+                                                            assetBytes.[slot] <- [||]
+                                                            assetHasBytes.[slot] <- false
                                                             assetIds.[slot] <- 0L
                                                             sawPkgReadClosed <- true
                                                             0L

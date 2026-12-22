@@ -567,6 +567,79 @@ char *rbt_musl_dlerror(void) {
     return g_dl_err;
 }
 
+extern const unsigned char __ehdr_start[] __attribute__((weak));
+
+int rbt_musl_dladdr(const void *addr, rbt_dl_info_t *info) {
+    if (addr == NULL || info == NULL) {
+        return 0;
+    }
+    uint64_t target = (uint64_t)(uintptr_t)addr;
+
+    if (g_dl_bound) {
+        for (uint32_t m = 0U; m < RBT_DL_MAX_MODS; m++) {
+            const rbt_dl_mod_t *mod = &g_dl_ctx.mods[m];
+            if (mod->state != RBT_DL_MOD_LOADED) {
+                continue;
+            }
+            bool matched = false;
+            uint64_t base = UINT64_MAX;
+            for (uint32_t s = 0U; s < mod->seg_count; s++) {
+                const rbt_dl_seg_t *seg = &mod->segs[s];
+                if (!seg->allocated || seg->page_count == 0U) {
+                    continue;
+                }
+                if (seg->mapped_va < base) {
+                    base = seg->mapped_va;
+                }
+                uint64_t seg_end = seg->mapped_va + seg->page_count * RBT_DL_PAGE_SIZE;
+                if (target >= seg->mapped_va && target < seg_end) {
+                    matched = true;
+                }
+            }
+            if (matched && base != UINT64_MAX) {
+                info->dli_fname = mod->name;
+                info->dli_fbase = (void *)(uintptr_t)base;
+                info->dli_sname = NULL;
+                info->dli_saddr = NULL;
+                return 1;
+            }
+        }
+    }
+
+#ifndef RBT_PAL_HOST_MOCK
+    if (__ehdr_start != NULL &&
+        __ehdr_start[0] == 0x7FU &&
+        __ehdr_start[1] == (unsigned char)'E' &&
+        __ehdr_start[2] == (unsigned char)'L' &&
+        __ehdr_start[3] == (unsigned char)'F' &&
+        __ehdr_start[MDL_EI_CLASS] == MDL_ELFCLASS64 &&
+        __ehdr_start[MDL_EI_DATA] == MDL_ELFDATA2LSB) {
+        uint64_t phoff = mdl_u64(__ehdr_start + 32U);
+        uint16_t phent = mdl_u16(__ehdr_start + 54U);
+        uint16_t phnum = mdl_u16(__ehdr_start + 56U);
+        if (phoff >= MDL_EHDR_SIZE && phent >= MDL_PHDR_SIZE && phnum > 0U && phnum <= 32U) {
+            for (uint16_t i = 0U; i < phnum; i++) {
+                const uint8_t *ph = __ehdr_start + phoff + (size_t)i * phent;
+                if (mdl_u32(ph) != MDL_PT_LOAD) {
+                    continue;
+                }
+                uint64_t vaddr = mdl_u64(ph + 16U);
+                uint64_t memsz = mdl_u64(ph + 40U);
+                if (memsz > 0U && target >= vaddr && target < vaddr + memsz) {
+                    info->dli_fname = "rbt-guest";
+                    info->dli_fbase = (void *)(uintptr_t)__ehdr_start;
+                    info->dli_sname = NULL;
+                    info->dli_saddr = NULL;
+                    return 1;
+                }
+            }
+        }
+    }
+#endif
+
+    return 0;
+}
+
 #ifndef RBT_PAL_HOST_MOCK
 void *dlopen(const char *filename, int flags) {
     return rbt_musl_dlopen(filename, flags);
@@ -582,5 +655,9 @@ int dlclose(void *handle) {
 
 char *dlerror(void) {
     return rbt_musl_dlerror();
+}
+
+int dladdr(const void *addr, rbt_dl_info_t *info) {
+    return rbt_musl_dladdr(addr, info);
 }
 #endif

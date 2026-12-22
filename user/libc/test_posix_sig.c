@@ -242,16 +242,18 @@ static void test_sigset_ops(void) {
     assert(rbt_posix_sig_ismember(&s, RBT_SIGUSR1) == 0);
 
     assert(rbt_posix_sig_addset(&s, 0) == -RBT_EINVAL);
-    assert(rbt_posix_sig_addset(&s, RBT_SIG_MAX + 1) == -RBT_EINVAL);
+    assert(rbt_posix_sig_addset(&s, RBT_POSIX_SIG_MAX + 1) == -RBT_EINVAL);
     assert(rbt_posix_sig_delset(&s, -1) == -RBT_EINVAL);
-    assert(rbt_posix_sig_ismember(&s, RBT_SIG_MAX + 5) == -RBT_EINVAL);
+    assert(rbt_posix_sig_ismember(&s, RBT_POSIX_SIG_MAX + 5) == -RBT_EINVAL);
 
     assert(rbt_posix_sig_addset(&s, RBT_SIGUSR1) == RBT_OK);
     assert(rbt_posix_sig_addset(&s, RBT_SIGSEGV) == RBT_OK);
-    assert(rbt_posix_sig_addset(&s, RBT_SIG_MAX) == RBT_OK);
+    assert(rbt_posix_sig_addset(&s, 35) == RBT_OK); /* musl SIGRTMIN */
+    assert(rbt_posix_sig_addset(&s, RBT_POSIX_SIG_MAX) == RBT_OK);
     assert(rbt_posix_sig_ismember(&s, RBT_SIGUSR1) == 1);
     assert(rbt_posix_sig_ismember(&s, RBT_SIGSEGV) == 1);
-    assert(rbt_posix_sig_ismember(&s, RBT_SIG_MAX) == 1);
+    assert(rbt_posix_sig_ismember(&s, 35) == 1);
+    assert(rbt_posix_sig_ismember(&s, RBT_POSIX_SIG_MAX) == 1);
     assert(rbt_posix_sig_ismember(&s, RBT_SIGALRM) == 0);
 
     assert(rbt_posix_sig_delset(&s, RBT_SIGUSR1) == RBT_OK);
@@ -259,7 +261,7 @@ static void test_sigset_ops(void) {
     assert(rbt_posix_sig_ismember(&s, RBT_SIGSEGV) == 1);
 
     assert(rbt_posix_sig_fillset(&s) == RBT_OK);
-    for (int sig = RBT_SIG_MIN; sig <= RBT_SIG_MAX; sig++) {
+    for (int sig = RBT_SIG_MIN; sig <= RBT_POSIX_SIG_MAX; sig++) {
         assert(rbt_posix_sig_ismember(&s, sig) == 1);
     }
     assert(s.bits == RBT_SIGSET_ALL_MASK);
@@ -276,7 +278,14 @@ static void test_sigaction_install_query_replace_and_reject(void) {
     memset(&act, 0, sizeof(act));
     act.sa_handler = simple_handler;
     assert(rbt_posix_sig_action(&ctx, 0, &act, NULL) == -RBT_EINVAL);
-    assert(rbt_posix_sig_action(&ctx, RBT_SIG_MAX + 1, &act, NULL) == -RBT_EINVAL);
+    assert(rbt_posix_sig_action(&ctx, RBT_POSIX_SIG_MAX + 1, &act, NULL) == -RBT_EINVAL);
+    /* RT signal (musl SIGRTMIN = 35) is accepted and tracked purely in user space. */
+    assert(rbt_posix_sig_action(&ctx, 35, &act, NULL) == RBT_OK);
+    assert(mock.reg_calls == 0);
+    assert(rbt_posix_sig_action(&ctx, 35, NULL, &old) == RBT_OK);
+    assert(old.sa_handler == simple_handler);
+    assert(rbt_posix_sig_action(&ctx, RBT_POSIX_SIG_MAX, &act, NULL) == RBT_OK);
+    assert(mock.reg_calls == 0);
 
     act.sa_flags = 0x00000001U; /* unsupported flag */
     assert(rbt_posix_sig_action(&ctx, RBT_SIGUSR1, &act, NULL) == -RBT_EINVAL);
@@ -600,7 +609,7 @@ static void test_thread_kill_and_cross_sandbox_eperm(void) {
     /* Invalid args. */
     assert(rbt_posix_sig_thread_kill(&ctx, 0, RBT_SIGUSR1) == -RBT_EINVAL);
     assert(rbt_posix_sig_thread_kill(&ctx, -5, RBT_SIGUSR1) == -RBT_EINVAL);
-    assert(rbt_posix_sig_thread_kill(&ctx, 102, RBT_SIG_MAX + 1) == -RBT_EINVAL);
+    assert(rbt_posix_sig_thread_kill(&ctx, 102, RBT_POSIX_SIG_MAX + 1) == -RBT_EINVAL);
 
     /* Same-sandbox liveness probe (sig == 0) and signal send succeed. */
     assert(rbt_posix_sig_thread_kill(&ctx, 102, 0) == RBT_OK);
