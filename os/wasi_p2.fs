@@ -161,6 +161,9 @@ let maxComponentValues = 64
 let maxComponentOwners = 64
 
 [<Literal>]
+let maxGuestResources = 256
+
+[<Literal>]
 let maxTotalWasmInstances = 64
 
 [<Literal>]
@@ -691,6 +694,42 @@ let createCallbackSink (maxBytes: int) (cb: byte[] -> int -> int -> WasiResult<i
 
 // --- wasi:clocks/monotonic-clock & wasi:clocks/wall-clock ---
 
+type MonotonicClockCap = {
+    NowNs: unit -> WasiResult<int64>
+    ResolutionNs: unit -> WasiResult<int64>
+}
+
+type WallClockCap = {
+    NowNs: unit -> WasiResult<int64>
+    ResolutionNs: unit -> WasiResult<int64>
+}
+
+let createMonotonicClockCap (nowFn: unit -> int64) (resNs: int64) : MonotonicClockCap =
+    { NowNs = fun () -> Ok (nowFn ())
+      ResolutionNs = fun () -> Ok resNs }
+
+let createMonotonicClockCapChecked (nowFn: unit -> WasiResult<int64>) (resFn: unit -> WasiResult<int64>) : MonotonicClockCap =
+    { NowNs = nowFn
+      ResolutionNs = resFn }
+
+let createWallClockCap (nowFn: unit -> int64) (resNs: int64) : WallClockCap =
+    { NowNs = fun () -> Ok (nowFn ())
+      ResolutionNs = fun () -> Ok resNs }
+
+let createWallClockCapChecked (nowFn: unit -> WasiResult<int64>) (resFn: unit -> WasiResult<int64>) : WallClockCap =
+    { NowNs = nowFn
+      ResolutionNs = resFn }
+
+/// Safe ungranted monotonic-clock stub (zero ambient time access).
+let ungrantedMonotonicClockCap : MonotonicClockCap =
+    { NowNs = fun () -> Err Perm
+      ResolutionNs = fun () -> Err Perm }
+
+/// Safe ungranted wall-clock stub (zero ambient RTC/wall-time access).
+let ungrantedWallClockCap : WallClockCap =
+    { NowNs = fun () -> Err Perm
+      ResolutionNs = fun () -> Err Perm }
+
 type ClockCap = {
     NowMonotonicNs: unit -> int64
     ResolutionMonotonicNs: unit -> int64
@@ -719,6 +758,10 @@ type RngCap = {
 
 let createRngCap (fill: byte[] -> int -> int -> WasiResult<unit>) : RngCap =
     { FillBytes = fill }
+
+/// Safe ungranted RNG stub (zero ambient entropy access).
+let ungrantedRngCap : RngCap =
+    { FillBytes = fun _ _ _ -> Err Perm }
 
 /// Explicit deterministic SplitMix64 RNG (zero global state).
 let deterministicRng (seed: uint64) : RngCap =
@@ -1575,10 +1618,31 @@ type private DescSlot = {
     mutable OwnerId: int
 }
 
+type ResourceOpKind =
+    | ResOpNew
+    | ResOpDrop
+    | ResOpRep
+
+type GuestResourceDtor =
+    | ResDtorNone
+    | ResDtorCallback of fn: (int64 -> WasiResult<unit>)
+    | ResDtorWasm of instIdx: int * funcIdx: int
+
+type private GuestResourceEntry = {
+    mutable Active: bool
+    mutable Handle: int
+    mutable OwnerId: int
+    mutable ResourceType: int
+    mutable Rep: int64
+    mutable Dtor: GuestResourceDtor
+}
+
 type Capabilities = {
     Stdout: OutputSink option
     Stderr: OutputSink option
     Clock: ClockCap option
+    MonotonicClock: MonotonicClockCap option
+    WallClock: WallClockCap option
     Rng: RngCap option
     Fs: FsCap option
     Net: NetCap option
@@ -1590,6 +1654,8 @@ let emptyCapabilities : Capabilities = {
     Stdout = None
     Stderr = None
     Clock = None
+    MonotonicClock = None
+    WallClock = None
     Rng = None
     Fs = None
     Net = None
@@ -1605,10 +1671,29 @@ type Host = private {
     mutable ActiveCount: int
     mutable Revoked: bool
     mutable ExitCode: int option
+    mutable AllowMonotonicClock: bool
+    mutable AllowWallClock: bool
+    mutable AllowRandom: bool
+    MonotonicClock: MonotonicClockCap
+    WallClock: WallClockCap
+    Rng: RngCap
     OwnerParents: int[]
     OwnerRevoked: bool[]
+    OwnerDtorHooks: (int -> int -> int64 -> WasiResult<unit>) option[]
     mutable NextOwnerId: int
+    GuestResources: GuestResourceEntry[]
+    mutable NextGuestResourceHandle: int
+    mutable NextGuestResourceTypeId: int
+    mutable GuestResourceCount: int
+    mutable InCallbackDropDrain: bool
+    PendingCbReps: int64[]
+    PendingCbFns: (int64 -> WasiResult<unit>) option[]
+    mutable PendingCbHead: int
+    mutable PendingCbTail: int
 }
+
+let private emptyGuestResourceEntry () : GuestResourceEntry =
+    { Active = false; Handle = 0; OwnerId = 0; ResourceType = 0; Rep = 0L; Dtor = ResDtorNone }
 
 let private nextGen (h: Host) : int64 =
     let g = h.NextGen
@@ -1685,6 +1770,30 @@ let private lookupFdCompat (host: Host) (fd: int) : WasiResult<Handle> =
 
 let createHostWithMax (maxHandles: int) (caps: Capabilities) : Host =
     let mh = max 8 maxHandles
+    let monoCap =
+        match caps.MonotonicClock with
+        | Some m -> m
+        | None ->
+            match caps.Clock with
+            | Some c ->
+                createMonotonicClockCapChecked
+                    (fun () -> Ok (c.NowMonotonicNs ()))
+                    (fun () -> Ok (c.ResolutionMonotonicNs ()))
+            | None -> ungrantedMonotonicClockCap
+    let wallCap =
+        match caps.WallClock with
+        | Some w -> w
+        | None ->
+            match caps.Clock with
+            | Some c ->
+                createWallClockCapChecked
+                    (fun () -> Ok (c.NowWallNs ()))
+                    (fun () -> Ok (c.ResolutionWallNs ()))
+            | None -> ungrantedWallClockCap
+    let rngCap =
+        match caps.Rng with
+        | Some r -> r
+        | None -> ungrantedRngCap
     let host = {
         Caps = caps
         MaxHandles = mh
@@ -1693,9 +1802,25 @@ let createHostWithMax (maxHandles: int) (caps: Capabilities) : Host =
         ActiveCount = 0
         Revoked = false
         ExitCode = None
+        AllowMonotonicClock = caps.MonotonicClock.IsSome || caps.Clock.IsSome
+        AllowWallClock = caps.WallClock.IsSome || caps.Clock.IsSome
+        AllowRandom = caps.Rng.IsSome
+        MonotonicClock = monoCap
+        WallClock = wallCap
+        Rng = rngCap
         OwnerParents = Array.create maxComponentOwners -1
         OwnerRevoked = Array.zeroCreate<bool> maxComponentOwners
+        OwnerDtorHooks = Array.create maxComponentOwners None
         NextOwnerId = 1 // owner 0 = root Host
+        GuestResources = Array.init maxGuestResources (fun _ -> emptyGuestResourceEntry ())
+        NextGuestResourceHandle = 1
+        NextGuestResourceTypeId = 1
+        GuestResourceCount = 0
+        InCallbackDropDrain = false
+        PendingCbReps = Array.zeroCreate<int64> maxGuestResources
+        PendingCbFns = Array.create maxGuestResources None
+        PendingCbHead = 0
+        PendingCbTail = 0
     }
     // Pre-register well-known handles when explicitly granted:
     // fd 1 = stdout, fd 2 = stderr, fd 3 = preopened FsCap root directory.
@@ -1703,6 +1828,178 @@ let createHostWithMax (maxHandles: int) (caps: Capabilities) : Host =
     if caps.Stderr.IsSome then allocSlotAt host 2 ResStderr None |> ignore
     if caps.Fs.IsSome then allocSlotAt host 3 (ResDir "") None |> ignore
     host
+
+let hasMonotonicClockGrant (host: Host) : bool =
+    not host.Revoked && host.AllowMonotonicClock
+
+let hasWallClockGrant (host: Host) : bool =
+    not host.Revoked && host.AllowWallClock
+
+let hasRandomGrant (host: Host) : bool =
+    not host.Revoked && host.AllowRandom
+
+let revokeClocks (host: Host) : unit =
+    host.AllowMonotonicClock <- false
+    host.AllowWallClock <- false
+
+let revokeRandom (host: Host) : unit =
+    host.AllowRandom <- false
+
+/// Allocate a fresh monotonic guest resource type ID scoped to this Host.
+let allocGuestResourceType (host: Host) : WasiResult<int> =
+    if host.Revoked then Err Perm
+    elif host.NextGuestResourceTypeId <= 0 || host.NextGuestResourceTypeId >= 0x7FFFFFFF then Err Overflow
+    else
+        let id = host.NextGuestResourceTypeId
+        host.NextGuestResourceTypeId <- id + 1
+        Ok id
+
+/// Count all currently active guest-defined resource entries on this Host.
+let activeGuestResourceCount (host: Host) : int = host.GuestResourceCount
+
+/// Count active guest-defined resource entries owned by a specific `OwnerId`.
+let activeOwnedResourceCount (host: Host) (ownerId: int) : int =
+    if ownerId < 0 || ownerId >= host.NextOwnerId then 0
+    else
+        let mutable cnt = 0
+        for i = 0 to maxGuestResources - 1 do
+            let e = host.GuestResources.[i]
+            if e.Active && e.OwnerId = ownerId then cnt <- cnt + 1
+        cnt
+
+/// Create a guest resource entry under `(ownerId, resourceType)` with a strictly
+/// monotonic handle (> 0, never reused). Fails closed with `Err Perm` when
+/// host or owner is revoked.
+let guestResourceNew
+    (host: Host)
+    (ownerId: int)
+    (resourceType: int)
+    (rep: int64)
+    (dtor: GuestResourceDtor)
+    : WasiResult<int> =
+    if host.Revoked || not (isOwnerLive host ownerId) then Err Perm
+    elif resourceType <= 0 then Err Inval
+    elif host.GuestResourceCount >= maxGuestResources then Err NoSpc
+    elif host.NextGuestResourceHandle <= 0 || host.NextGuestResourceHandle >= 0x7FFFFFFF then Err Overflow
+    else
+        let mutable free = -1
+        let mutable i = 0
+        while i < maxGuestResources && free < 0 do
+            if not host.GuestResources.[i].Active then free <- i
+            i <- i + 1
+        if free < 0 then Err NoSpc
+        else
+            let h = host.NextGuestResourceHandle
+            host.NextGuestResourceHandle <- h + 1
+            let e = host.GuestResources.[free]
+            e.Active <- true
+            e.Handle <- h
+            e.OwnerId <- ownerId
+            e.ResourceType <- resourceType
+            e.Rep <- rep
+            e.Dtor <- dtor
+            host.GuestResourceCount <- host.GuestResourceCount + 1
+            Ok h
+
+/// Read the `rep` value of a live guest resource, enforcing exact
+/// `(ownerId, resourceType)` ownership isolation and rejecting stale/dropped handles.
+let guestResourceRep (host: Host) (ownerId: int) (resourceType: int) (handle: int) : WasiResult<int64> =
+    if host.Revoked || not (isOwnerLive host ownerId) then Err Perm
+    elif handle <= 0 then Err BadF
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while i < maxGuestResources && found < 0 do
+            let e = host.GuestResources.[i]
+            if e.Active && e.Handle = handle then found <- i
+            i <- i + 1
+        if found < 0 then Err BadF
+        else
+            let e = host.GuestResources.[found]
+            if e.OwnerId <> ownerId || e.ResourceType <> resourceType then Err Perm
+            else Ok e.Rep
+
+/// Atomically remove a live guest resource entry BEFORE invoking any destructor,
+/// preventing double-drop and use-after-drop.
+let private guestResourceTake
+    (host: Host)
+    (ownerId: int)
+    (resourceType: int)
+    (handle: int)
+    : WasiResult<struct (int64 * GuestResourceDtor)> =
+    if host.Revoked || not (isOwnerLive host ownerId) then Err Perm
+    elif handle <= 0 then Err BadF
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while i < maxGuestResources && found < 0 do
+            let e = host.GuestResources.[i]
+            if e.Active && e.Handle = handle then found <- i
+            i <- i + 1
+        if found < 0 then Err BadF
+        else
+            let e = host.GuestResources.[found]
+            if e.OwnerId <> ownerId || e.ResourceType <> resourceType then Err Perm
+            else
+                let rep = e.Rep
+                let dtor = e.Dtor
+                e.Active <- false
+                e.Handle <- 0
+                e.OwnerId <- 0
+                e.ResourceType <- 0
+                e.Rep <- 0L
+                e.Dtor <- ResDtorNone
+                host.GuestResourceCount <- host.GuestResourceCount - 1
+                Ok (struct (rep, dtor))
+
+let private enqueueCallbackDtor (host: Host) (rep: int64) (fn: int64 -> WasiResult<unit>) : WasiResult<unit> =
+    if host.PendingCbTail >= maxGuestResources then Err Overflow
+    else
+        host.PendingCbReps.[host.PendingCbTail] <- rep
+        host.PendingCbFns.[host.PendingCbTail] <- Some fn
+        host.PendingCbTail <- host.PendingCbTail + 1
+        Ok ()
+
+let private drainCallbackDtors (host: Host) : WasiResult<unit> =
+    if host.InCallbackDropDrain then Ok ()
+    else
+        host.InCallbackDropDrain <- true
+        let mutable firstErr : WasiErrno option = None
+        while host.PendingCbHead < host.PendingCbTail do
+            let idx = host.PendingCbHead
+            host.PendingCbHead <- idx + 1
+            let rep = host.PendingCbReps.[idx]
+            let fnOpt = host.PendingCbFns.[idx]
+            host.PendingCbFns.[idx] <- None
+            match fnOpt with
+            | Some fn ->
+                match fn rep with
+                | Ok () -> ()
+                | Err e -> if firstErr.IsNone then firstErr <- Some e
+            | None -> ()
+        host.PendingCbHead <- 0
+        host.PendingCbTail <- 0
+        host.InCallbackDropDrain <- false
+        match firstErr with
+        | Some e -> Err e
+        | None -> Ok ()
+
+/// Explicitly drop a guest resource handle owned by `(ownerId, resourceType)`
+/// and invoke its optional destructor iteratively (zero host recursion).
+let guestResourceDrop (host: Host) (ownerId: int) (resourceType: int) (handle: int) : WasiResult<unit> =
+    match guestResourceTake host ownerId resourceType handle with
+    | Err e -> Err e
+    | Ok (struct (rep, dtor)) ->
+        match dtor with
+        | ResDtorNone -> Ok ()
+        | ResDtorCallback fn ->
+            match enqueueCallbackDtor host rep fn with
+            | Err e -> Err e
+            | Ok () -> drainCallbackDtors host
+        | ResDtorWasm (instIdx, funcIdx) ->
+            match host.OwnerDtorHooks.[ownerId] with
+            | Some runner -> runner instIdx funcIdx rep
+            | None -> Err NoSys
 
 let createHost (caps: Capabilities) : Host =
     createHostWithMax defaultMaxHandles caps
@@ -1754,6 +2051,9 @@ let closeHandle (host: Host) (handle: Handle) : WasiResult<unit> =
 let revokeAll (host: Host) : unit =
     if not host.Revoked then
         host.Revoked <- true
+        host.AllowMonotonicClock <- false
+        host.AllowWallClock <- false
+        host.AllowRandom <- false
         for oid = 0 to host.NextOwnerId - 1 do
             host.OwnerRevoked.[oid] <- true
         let cleanups : (unit -> unit) option[] = Array.create host.MaxHandles None
@@ -1767,18 +2067,46 @@ let revokeAll (host: Host) : unit =
             s.Cleanup <- None
             s.OwnerId <- 0
         host.ActiveCount <- 0
+        let dtorReps = Array.zeroCreate<int64> maxGuestResources
+        let dtorKinds = Array.create maxGuestResources ResDtorNone
+        let mutable dtorCnt = 0
+        for i = 0 to maxGuestResources - 1 do
+            let e = host.GuestResources.[i]
+            if e.Active then
+                match e.Dtor with
+                | ResDtorCallback _ ->
+                    dtorReps.[dtorCnt] <- e.Rep
+                    dtorKinds.[dtorCnt] <- e.Dtor
+                    dtorCnt <- dtorCnt + 1
+                | _ -> ()
+                e.Active <- false
+                e.Handle <- 0
+                e.OwnerId <- 0
+                e.ResourceType <- 0
+                e.Rep <- 0L
+                e.Dtor <- ResDtorNone
+        host.GuestResourceCount <- 0
+        for oid = 0 to host.NextOwnerId - 1 do
+            host.OwnerDtorHooks.[oid] <- None
         for i = 0 to cleanups.Length - 1 do
             match cleanups.[i] with
             | Some fn -> fn ()
             | None -> ()
+        let mutable di = 0
+        while di < dtorCnt do
+            match dtorKinds.[di] with
+            | ResDtorCallback fn -> fn dtorReps.[di] |> ignore
+            | _ -> ()
+            di <- di + 1
         match host.Caps.Fs with Some fs -> fs.Revoke () | None -> ()
         match host.Caps.Net with Some net -> net.Revoked <- true | None -> ()
         match host.Caps.Fonts with Some f -> f.Revoke () | None -> ()
         match host.Caps.Kv with Some kv -> kv.Revoke () | None -> ()
 
 /// Revoke a single component resource owner scope and cascade iteratively to all
-/// child scopes, dropping ONLY handles owned by those scopes. Sibling and parent
-/// handles remain live and uncorrupted. Zero host recursion.
+/// child scopes, dropping ONLY handles and guest resources owned by those scopes
+/// and invoking their destructors iteratively (zero host recursion). Sibling and
+/// parent handles remain live and uncorrupted.
 let revokeOwner (host: Host) (ownerId: int) : unit =
     if ownerId = 0 then
         revokeAll host
@@ -1801,10 +2129,52 @@ let revokeOwner (host: Host) (ownerId: int) : unit =
                 s.Cleanup <- None
                 s.OwnerId <- 0
                 host.ActiveCount <- host.ActiveCount - 1
+        let dtorOwners = Array.zeroCreate<int> maxGuestResources
+        let dtorReps = Array.zeroCreate<int64> maxGuestResources
+        let dtorKinds = Array.create maxGuestResources ResDtorNone
+        let mutable dtorCnt = 0
+        for i = 0 to maxGuestResources - 1 do
+            let e = host.GuestResources.[i]
+            if e.Active && e.OwnerId >= 0 && e.OwnerId < host.NextOwnerId && host.OwnerRevoked.[e.OwnerId] then
+                match e.Dtor with
+                | ResDtorNone -> ()
+                | _ ->
+                    dtorOwners.[dtorCnt] <- e.OwnerId
+                    dtorReps.[dtorCnt] <- e.Rep
+                    dtorKinds.[dtorCnt] <- e.Dtor
+                    dtorCnt <- dtorCnt + 1
+                e.Active <- false
+                e.Handle <- 0
+                e.OwnerId <- 0
+                e.ResourceType <- 0
+                e.Rep <- 0L
+                e.Dtor <- ResDtorNone
+                host.GuestResourceCount <- host.GuestResourceCount - 1
         for i = 0 to cleanups.Length - 1 do
             match cleanups.[i] with
             | Some fn -> fn ()
             | None -> ()
+        // Drain collected guest resource destructors iteratively (zero host recursion).
+        let mutable di = 0
+        while di < dtorCnt do
+            match dtorKinds.[di] with
+            | ResDtorNone -> ()
+            | ResDtorCallback fn ->
+                match enqueueCallbackDtor host dtorReps.[di] fn with
+                | Ok () -> drainCallbackDtors host |> ignore
+                | Err _ -> ()
+            | ResDtorWasm (instIdx, funcIdx) ->
+                if not host.Revoked then
+                    let oid = dtorOwners.[di]
+                    if oid >= 0 && oid < host.NextOwnerId then
+                        match host.OwnerDtorHooks.[oid] with
+                        | Some runner -> runner instIdx funcIdx dtorReps.[di] |> ignore
+                        | None -> ()
+            di <- di + 1
+        // Clear destructor hooks for all revoked owners after cleanup drain.
+        for oid = ownerId to host.NextOwnerId - 1 do
+            if host.OwnerRevoked.[oid] then
+                host.OwnerDtorHooks.[oid] <- None
 
 // ============================================================================
 // Direct WASI Preview 2 Capability Operations
@@ -1835,46 +2205,31 @@ let readStderr (host: Host) : byte[] =
 // --- wasi:clocks ---
 
 let clockMonotonicNow (host: Host) : WasiResult<int64> =
-    if host.Revoked then Err Perm
-    else
-        match host.Caps.Clock with
-        | None -> Err NoSys
-        | Some clk -> Ok (clk.NowMonotonicNs ())
+    if host.Revoked || not host.AllowMonotonicClock then Err Perm
+    else host.MonotonicClock.NowNs ()
 
 let clockMonotonicResolution (host: Host) : WasiResult<int64> =
-    if host.Revoked then Err Perm
-    else
-        match host.Caps.Clock with
-        | None -> Err NoSys
-        | Some clk -> Ok (clk.ResolutionMonotonicNs ())
+    if host.Revoked || not host.AllowMonotonicClock then Err Perm
+    else host.MonotonicClock.ResolutionNs ()
 
 let clockWallNow (host: Host) : WasiResult<int64> =
-    if host.Revoked then Err Perm
-    else
-        match host.Caps.Clock with
-        | None -> Err NoSys
-        | Some clk -> Ok (clk.NowWallNs ())
+    if host.Revoked || not host.AllowWallClock then Err Perm
+    else host.WallClock.NowNs ()
 
 let clockWallResolution (host: Host) : WasiResult<int64> =
-    if host.Revoked then Err Perm
-    else
-        match host.Caps.Clock with
-        | None -> Err NoSys
-        | Some clk -> Ok (clk.ResolutionWallNs ())
+    if host.Revoked || not host.AllowWallClock then Err Perm
+    else host.WallClock.ResolutionNs ()
 
 // --- wasi:random ---
 
 let randomBytes (host: Host) (len: int) : WasiResult<byte[]> =
-    if host.Revoked then Err Perm
+    if host.Revoked || not host.AllowRandom then Err Perm
     elif len < 0 || len > maxRandomRequestBytes then Err Inval
     else
-        match host.Caps.Rng with
-        | None -> Err NoSys
-        | Some rng ->
-            let out = Array.zeroCreate<byte> len
-            match rng.FillBytes out 0 len with
-            | Ok () -> Ok out
-            | Err e -> Err e
+        let out = Array.zeroCreate<byte> len
+        match host.Rng.FillBytes out 0 len with
+        | Ok () -> Ok out
+        | Err e -> Err e
 
 let randomU64 (host: Host) : WasiResult<int64> =
     match randomBytes host 8 with
@@ -2382,33 +2737,34 @@ let ioSubscribeStream (host: Host) (streamHandle: Handle) : WasiResult<Handle> =
                 allocSlot host (ResPollable p) (Some p.Close)
             | _ -> Err BadF
 
-/// Monotonic timer pollable backed strictly by ClockCap (zero raw rdtsc).
+/// Monotonic timer pollable backed strictly by MonotonicClockCap (zero raw rdtsc).
 let ioClockSubscribeInstant (host: Host) (whenNs: int64) : WasiResult<Handle> =
     if host.Revoked then Err Perm
     elif whenNs < 0L then Err Inval
+    elif not host.AllowMonotonicClock then Err NoSys
     else
-        match host.Caps.Clock with
-        | None -> Err NoSys
-        | Some clk ->
-            let mutable closed = false
-            let p : IoPollable = {
-                Ready = fun () ->
-                    if closed || host.Revoked then false
-                    else clk.NowMonotonicNs () >= whenNs
-                IsLive = fun () -> not closed && not host.Revoked
-                Close = fun () -> closed <- true
-            }
-            allocSlot host (ResPollable p) (Some p.Close)
+        let mutable closed = false
+        let p : IoPollable = {
+            Ready = fun () ->
+                if closed || host.Revoked || not host.AllowMonotonicClock then false
+                else
+                    match host.MonotonicClock.NowNs () with
+                    | Ok cur -> cur >= whenNs
+                    | Err _ -> false
+            IsLive = fun () -> not closed && not host.Revoked && host.AllowMonotonicClock
+            Close = fun () -> closed <- true
+        }
+        allocSlot host (ResPollable p) (Some p.Close)
 
-/// Relative monotonic duration pollable backed strictly by ClockCap (overflow-free).
+/// Relative monotonic duration pollable backed strictly by MonotonicClockCap (overflow-free).
 let ioClockSubscribeDuration (host: Host) (durationNs: int64) : WasiResult<Handle> =
     if host.Revoked then Err Perm
     elif durationNs < 0L then Err Inval
+    elif not host.AllowMonotonicClock then Err NoSys
     else
-        match host.Caps.Clock with
-        | None -> Err NoSys
-        | Some clk ->
-            let now = clk.NowMonotonicNs ()
+        match host.MonotonicClock.NowNs () with
+        | Err e -> Err e
+        | Ok now ->
             let maxI64 = 0x7FFFFFFFFFFFFFFFL
             let deadline =
                 if durationNs > maxI64 - max 0L now then maxI64
@@ -3051,9 +3407,11 @@ let private isKnownImport (modName: string) (fieldName: string) : bool =
     | "wasi:cli/stderr", "write"
     | "wasi:cli/stderr", "get-stderr"
     | "wasi:clocks/monotonic-clock", "now"
+    | "wasi:clocks/monotonic-clock", "resolution"
     | "wasi:clocks/monotonic-clock", "subscribe-duration"
     | "wasi:clocks/monotonic-clock", "subscribe-instant"
     | "wasi:clocks/wall-clock", "now"
+    | "wasi:clocks/wall-clock", "resolution"
     | "wasi:io/poll", "poll-ready"
     | "wasi:io/poll", "poll"
     | "wasi:io/poll", "drop-pollable"
@@ -3217,6 +3575,10 @@ let private dispatchImport
             match clockMonotonicNow host with
             | Ok ns -> Ok (Some ns)
             | Err e -> Err e
+        | "wasi:clocks/monotonic-clock", "resolution" when args.Length = 0 ->
+            match clockMonotonicResolution host with
+            | Ok ns -> Ok (Some ns)
+            | Err e -> Err e
         | "wasi:clocks/monotonic-clock", "subscribe-duration" when args.Length = 1 ->
             match ioClockSubscribeDuration host args.[0] with
             | Ok ph -> Ok (Some (packHandle ph))
@@ -3227,6 +3589,10 @@ let private dispatchImport
             | Err e -> Ok (Some (int64 -(errnoToInt e)))
         | "wasi:clocks/wall-clock", "now" when args.Length = 0 ->
             match clockWallNow host with
+            | Ok ns -> Ok (Some ns)
+            | Err e -> Err e
+        | "wasi:clocks/wall-clock", "resolution" when args.Length = 0 ->
+            match clockWallResolution host with
             | Ok ns -> Ok (Some ns)
             | Err e -> Err e
 
@@ -3453,9 +3819,9 @@ let isGrantedComponentImport (host: Host) (importName: string) : bool =
         match iface with
         | "wasi:cli/stdout" -> host.Caps.Stdout.IsSome
         | "wasi:cli/stderr" -> host.Caps.Stderr.IsSome
-        | "wasi:clocks/monotonic-clock" -> host.Caps.Clock.IsSome
-        | "wasi:clocks/wall-clock" -> host.Caps.Clock.IsSome
-        | "wasi:random/random" -> host.Caps.Rng.IsSome
+        | "wasi:clocks/monotonic-clock" -> host.AllowMonotonicClock
+        | "wasi:clocks/wall-clock" -> host.AllowWallClock
+        | "wasi:random/random" -> host.AllowRandom
         | "wasi:filesystem/types" -> host.Caps.Fs.IsSome
         | "wasi:sockets/tcp" -> host.Caps.Net.IsSome
         | "wasi:io/poll" -> true
@@ -3474,8 +3840,8 @@ let isGrantedCoreImport (host: Host) (modName: string) (fieldName: string) : boo
             match stripped with
             | "wasi_snapshot_preview1" ->
                 match fieldName with
-                | "clock_time_get" -> host.Caps.Clock.IsSome
-                | "random_get" -> host.Caps.Rng.IsSome
+                | "clock_time_get" -> host.AllowMonotonicClock || host.AllowWallClock
+                | "random_get" -> host.AllowRandom
                 | "fd_write" | "fd_read" | "fd_close" | "proc_exit" -> true
                 | _ -> false
             | _ -> isGrantedComponentImport host stripped
@@ -3510,6 +3876,7 @@ type private LinkedImportBinding =
     | BindHost of modName: string * fieldName: string
     | BindCoreFunc of instIdx: int * funcIdx: int * isBridge: bool
     | BindTypedBridge of bridgeIdx: int
+    | BindResourceOp of op: ResourceOpKind * ownerId: int * resourceTypeId: int * dtor: GuestResourceDtor
 
 type private LinkedWasmInst = {
     OwnerId: int
@@ -3535,6 +3902,7 @@ type private ExecChunkState = {
 type private ExecOutcome =
     | ExecDone of result: WasmRunResult
     | ExecYieldBridge of bridgeIdx: int * args: int64[] * hasResult: bool * state: ExecChunkState
+    | ExecYieldResourceDrop of ownerId: int * resourceTypeId: int * rep: int64 * dtorInstIdx: int * dtorFuncIdx: int * state: ExecChunkState
     | ExecTrap of errno: WasiErrno
 
 type WasmInstance = private {
@@ -3590,7 +3958,7 @@ let instantiateModule
             let bindings = Array.zeroCreate<LinkedImportBinding> m.Imports.Length
             for i = 0 to m.Imports.Length - 1 do
                 let imp = m.Imports.[i]
-                if not (isKnownImport imp.Module imp.Name) then badImport <- true
+                if not (isGrantedCoreImport host imp.Module imp.Name) then badImport <- true
                 else bindings.[i] <- BindHost (imp.Module, imp.Name)
             if badImport then Err NoSys
             else
@@ -3605,7 +3973,7 @@ let instanceMemorySize (inst: WasmInstance) : int = inst.MemLen
 /// Shared zero-recursion multi-module Wasm execution loop.
 /// Dispatches cross-module core calls and canon lift/lower bridges on one
 /// bounded frame stack with a shared fuel budget and per-module memory/globals.
-let private initExecChunkState
+let private initExecChunkStateWithMode
     (host: Host)
     (wasmInsts: LinkedWasmInst[])
     (entryInstIdx: int)
@@ -3613,10 +3981,11 @@ let private initExecChunkState
     (entryArgs: int64[])
     (fuelLimit: int)
     (entryIsBridge: bool)
+    (allowRevokedOwner: bool)
     : WasiResult<ExecChunkState> =
     if host.Revoked then Err Perm
     elif entryInstIdx < 0 || entryInstIdx >= wasmInsts.Length then Err NoEnt
-    elif not (isOwnerLive host wasmInsts.[entryInstIdx].OwnerId) then Err Perm
+    elif not allowRevokedOwner && not (isOwnerLive host wasmInsts.[entryInstIdx].OwnerId) then Err Perm
     else
         let entryInst = wasmInsts.[entryInstIdx]
         let entryMod = entryInst.Mod
@@ -3677,14 +4046,26 @@ let private initExecChunkState
                              Steps = 0
                              EntryInstIdx = entryInstIdx }
 
+let private initExecChunkState
+    (host: Host)
+    (wasmInsts: LinkedWasmInst[])
+    (entryInstIdx: int)
+    (entryFunc: int)
+    (entryArgs: int64[])
+    (fuelLimit: int)
+    (entryIsBridge: bool)
+    : WasiResult<ExecChunkState> =
+    initExecChunkStateWithMode host wasmInsts entryInstIdx entryFunc entryArgs fuelLimit entryIsBridge false
+
 /// Shared zero-recursion multi-module Wasm execution loop.
-/// When `allowBridgeYield` is true, calling a `BindTypedBridge` yields control
-/// cleanly to the iterative outer trampoline without host recursion.
-let private execLinkedResume
+/// When `allowBridgeYield` is true, calling a `BindTypedBridge` or a `canon resource.drop`
+/// with a guest Wasm destructor yields control cleanly to the iterative outer trampoline.
+let private execLinkedResumeWithMode
     (host: Host)
     (wasmInsts: LinkedWasmInst[])
     (st: ExecChunkState)
     (allowBridgeYield: bool)
+    (allowRevokedOwner: bool)
     : ExecOutcome =
     if host.Revoked then ExecTrap Perm
     elif st.EntryInstIdx < 0 || st.EntryInstIdx >= wasmInsts.Length then ExecTrap NoEnt
@@ -3705,7 +4086,7 @@ let private execLinkedResume
 
         let setupFrame (depth: int) (instIdx: int) (funcIdx: int) (args: int64[]) (isBridge: bool) : WasiResult<CallFrame> =
             if instIdx < 0 || instIdx >= wasmInsts.Length then Err Inval
-            elif not (isOwnerLive host wasmInsts.[instIdx].OwnerId) then Err Perm
+            elif not allowRevokedOwner && not (isOwnerLive host wasmInsts.[instIdx].OwnerId) then Err Perm
             else
                 let cm = wasmInsts.[instIdx].Mod
                 let localIdx = funcIdx - cm.Imports.Length
@@ -3967,6 +4348,46 @@ let private execLinkedResume
                                         st.Fuel <- fuel
                                         st.Steps <- steps
                                         yielded <- Some (ExecYieldBridge (bridgeIdx, callArgs, fType.Results.Length > 0, st))
+                                | BindResourceOp (op, ownerId, resTypeId, dtor) ->
+                                    match op with
+                                    | ResOpNew ->
+                                        if callArgs.Length <> 1 then trapErr <- Some Inval
+                                        else
+                                            match guestResourceNew host ownerId resTypeId callArgs.[0] dtor with
+                                            | Ok h ->
+                                                if fType.Results.Length > 0 then push (int64 h)
+                                            | Err e -> trapErr <- Some e
+                                    | ResOpRep ->
+                                        if callArgs.Length <> 1 then trapErr <- Some Inval
+                                        else
+                                            match guestResourceRep host ownerId resTypeId (int callArgs.[0]) with
+                                            | Ok rep ->
+                                                if fType.Results.Length > 0 then push rep
+                                            | Err e -> trapErr <- Some e
+                                    | ResOpDrop ->
+                                        if callArgs.Length <> 1 then trapErr <- Some Inval
+                                        else
+                                            match guestResourceTake host ownerId resTypeId (int callArgs.[0]) with
+                                            | Err e -> trapErr <- Some e
+                                            | Ok (struct (rep, entryDtor)) ->
+                                                match entryDtor with
+                                                | ResDtorNone -> ()
+                                                | ResDtorCallback fn ->
+                                                    match enqueueCallbackDtor host rep fn with
+                                                    | Err e -> trapErr <- Some e
+                                                    | Ok () ->
+                                                        match drainCallbackDtors host with
+                                                        | Ok () -> ()
+                                                        | Err e -> trapErr <- Some e
+                                                | ResDtorWasm (di, df) ->
+                                                    if not allowBridgeYield then
+                                                        trapErr <- Some Loop
+                                                    else
+                                                        st.Sp <- sp
+                                                        st.CallDepth <- callDepth
+                                                        st.Fuel <- fuel
+                                                        st.Steps <- steps
+                                                        yielded <- Some (ExecYieldResourceDrop (ownerId, resTypeId, rep, di, df, st))
                         elif target < m.Imports.Length + m.FuncTypeIdxs.Length then
                             if callDepth + 1 >= maxCallDepth then trapErr <- Some Overflow
                             else
@@ -4167,6 +4588,14 @@ let private execLinkedResume
                            StepsUsed = steps
                            ExitCode = host.ExitCode }
 
+let private execLinkedResume
+    (host: Host)
+    (wasmInsts: LinkedWasmInst[])
+    (st: ExecChunkState)
+    (allowBridgeYield: bool)
+    : ExecOutcome =
+    execLinkedResumeWithMode host wasmInsts st allowBridgeYield false
+
 /// Execute a core Wasm entry point on a single bounded frame stack with no
 /// typed bridge yielding (strictly non-recursive; safe for cabi_realloc and post-return).
 let private execLinkedEntry
@@ -4184,7 +4613,7 @@ let private execLinkedEntry
         match execLinkedResume host wasmInsts st false with
         | ExecDone r -> Ok r
         | ExecTrap e -> Err e
-        | ExecYieldBridge _ -> Err Loop
+        | ExecYieldBridge _ | ExecYieldResourceDrop _ -> Err Loop
 
 /// Call an exported function on an already-instantiated WasmInstance.
 /// Zero host recursion, strict fuel metering, bounded stack/frames/memory.
@@ -6155,6 +6584,7 @@ type CompTypeDef =
     | CtDefFlags of labels: string[]
     | CtDefOwn of typeIdx: int
     | CtDefBorrow of typeIdx: int
+    | CtDefResource of rep: byte * dtorFuncIdx: int option
 
 type ComponentTypeKind =
     | CompTypePrim of tag: byte
@@ -6801,12 +7231,12 @@ let private parseComponentTypeEntry (r: Reader) : WasiResult<ComponentType> =
             // resourcetype ::= 0x3F rep:valtype dtor:opt(funcidx)
             match rdU8 r with
             | Err e -> Err e
-            | Ok _rep ->
+            | Ok rep ->
                 match rdU8 r with
-                | Ok 0x00 -> Ok { Kind = CompTypeResource; Def = CtDefNone }
+                | Ok 0x00 -> Ok { Kind = CompTypeResource; Def = CtDefResource (byte rep, None) }
                 | Ok 0x01 ->
                     match rdLebU32 r with
-                    | Ok _ -> Ok { Kind = CompTypeResource; Def = CtDefNone }
+                    | Ok dtorIdx -> Ok { Kind = CompTypeResource; Def = CtDefResource (byte rep, Some (int dtorIdx)) }
                     | Err e -> Err e
                 | _ -> Err Inval
         else
@@ -7229,6 +7659,8 @@ type private CompFuncSig = {
 type private CompTypeEntry = {
     CabiTy: CabiType option
     FuncSig: CompFuncSig option
+    ResourceId: int
+    ResourceDtor: GuestResourceDtor
 }
 
 type private LinkedCoreMem = {
@@ -7264,7 +7696,7 @@ type private LinkedCoreFunc =
         compFn: LinkedCompFunc *
         memOpt: LinkedCoreMem option *
         reallocOpt: (struct (int * int)) option
-    | LCoreFuncResourceOp of typeIdx: int
+    | LCoreFuncResourceOp of op: ResourceOpKind * ownerId: int * resourceTypeId: int * dtor: GuestResourceDtor
 
 type private LinkedCoreInstance =
     | LCoreInstModule of wasmInstIdx: int
@@ -7301,7 +7733,7 @@ type LinkedComponent = private {
 }
 
 let private emptyCompTypeEntry : CompTypeEntry =
-    { CabiTy = None; FuncSig = None }
+    { CabiTy = None; FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
 
 let private resolveValTypeFromTable (ctTable: CompTypeEntry[]) (ctCnt: int) (vt: CompValType) : CabiType option =
     match vt with
@@ -7371,18 +7803,18 @@ let private buildCompFuncSig (ctTable: CompTypeEntry[]) (ctCnt: int) (sigDef: Co
 
 let private resolveCompTypeDef (ctTable: CompTypeEntry[]) (ctCnt: int) (def: CompTypeDef) : CompTypeEntry =
     match def with
-    | CtDefNone | CtDefOwn _ | CtDefBorrow _ -> emptyCompTypeEntry
+    | CtDefNone | CtDefOwn _ | CtDefBorrow _ | CtDefResource _ -> emptyCompTypeEntry
     | CtDefPrim tag ->
-        { CabiTy = cabiPrimTagToType tag; FuncSig = None }
+        { CabiTy = cabiPrimTagToType tag; FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
     | CtDefFunc sigDef ->
-        { CabiTy = None; FuncSig = buildCompFuncSig ctTable ctCnt sigDef }
+        { CabiTy = None; FuncSig = buildCompFuncSig ctTable ctCnt sigDef; ResourceId = 0; ResourceDtor = ResDtorNone }
     | CtDefList elem ->
         match resolveValTypeFromTable ctTable ctCnt elem with
-        | Some et -> { CabiTy = Some (CabiList et); FuncSig = None }
+        | Some et -> { CabiTy = Some (CabiList et); FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
         | None -> emptyCompTypeEntry
     | CtDefOption inner ->
         match resolveValTypeFromTable ctTable ctCnt inner with
-        | Some it -> { CabiTy = Some (CabiOption it); FuncSig = None }
+        | Some it -> { CabiTy = Some (CabiOption it); FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
         | None -> emptyCompTypeEntry
     | CtDefResult (okVt, errVt) ->
         let mutable ok = true
@@ -7400,7 +7832,7 @@ let private resolveCompTypeDef (ctTable: CompTypeEntry[]) (ctCnt: int) (def: Com
                 match resolveValTypeFromTable ctTable ctCnt vt with
                 | Some t -> Some t
                 | None -> ok <- false; None
-        if ok then { CabiTy = Some (CabiResult (okT, errT)); FuncSig = None }
+        if ok then { CabiTy = Some (CabiResult (okT, errT)); FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
         else emptyCompTypeEntry
     | CtDefTuple elems ->
         if elems.Length = 0 || elems.Length > maxCabiRecordFields then emptyCompTypeEntry
@@ -7413,7 +7845,7 @@ let private resolveCompTypeDef (ctTable: CompTypeEntry[]) (ctCnt: int) (def: Com
                 | Some t -> arr.[i] <- t
                 | None -> ok <- false
                 i <- i + 1
-            if ok then { CabiTy = Some (CabiTuple arr); FuncSig = None }
+            if ok then { CabiTy = Some (CabiTuple arr); FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
             else emptyCompTypeEntry
     | CtDefRecord fields ->
         if fields.Length = 0 || fields.Length > maxCabiRecordFields then emptyCompTypeEntry
@@ -7426,7 +7858,7 @@ let private resolveCompTypeDef (ctTable: CompTypeEntry[]) (ctCnt: int) (def: Com
                 | Some t -> arr.[i] <- { Name = fields.[i].FieldName; Ty = t }
                 | None -> ok <- false
                 i <- i + 1
-            if ok then { CabiTy = Some (CabiRecord arr); FuncSig = None }
+            if ok then { CabiTy = Some (CabiRecord arr); FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
             else emptyCompTypeEntry
     | CtDefVariant cases ->
         if cases.Length = 0 || cases.Length > maxCabiVariantCases then emptyCompTypeEntry
@@ -7442,14 +7874,14 @@ let private resolveCompTypeDef (ctTable: CompTypeEntry[]) (ctCnt: int) (def: Com
                     | Some pt -> arr.[i] <- { Name = cases.[i].CaseName; Payload = Some pt }
                     | None -> ok <- false
                 i <- i + 1
-            if ok then { CabiTy = Some (CabiVariant arr); FuncSig = None }
+            if ok then { CabiTy = Some (CabiVariant arr); FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
             else emptyCompTypeEntry
     | CtDefEnum labels ->
         if labels.Length = 0 || labels.Length > maxCabiEnumCases then emptyCompTypeEntry
-        else { CabiTy = Some (CabiEnum labels); FuncSig = None }
+        else { CabiTy = Some (CabiEnum labels); FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
     | CtDefFlags labels ->
         if labels.Length = 0 || labels.Length > maxCabiFlags then emptyCompTypeEntry
-        else { CabiTy = Some (CabiFlags labels); FuncSig = None }
+        else { CabiTy = Some (CabiFlags labels); FuncSig = None; ResourceId = 0; ResourceDtor = ResDtorNone }
 
 let private expectedCoreSig (fs: CompFuncSig) (isLowered: bool) : WasmFuncType =
     let prms =
@@ -7524,7 +7956,7 @@ let private checkCoreCallGraphAcyclic (wasmInsts: LinkedWasmInst[]) (bridges: Ty
                     stackEdge.[top] <- eIdx + 1
                     let targetOpt =
                         match bindings.[eIdx] with
-                        | BindHost _ -> None
+                        | BindHost _ | BindResourceOp _ -> None
                         | BindCoreFunc (v, _, _) -> Some v
                         | BindTypedBridge bIdx ->
                             if bIdx >= 0 && bIdx < bridges.Length then Some bridges.[bIdx].CalleeInstIdx
@@ -7552,6 +7984,10 @@ type private BridgeFrame = {
     CallerHasResult: bool
     ResumeState: ExecChunkState
 }
+
+type private TrampolineFrame =
+    | TfBridge of BridgeFrame
+    | TfResourceDtor of dtorInstIdx: int * dtorFuncIdx: int * resumeState: ExecChunkState
 
 let private memViewOfLinked (wasmInsts: LinkedWasmInst[]) (memOpt: LinkedCoreMem option) : (struct (byte[] * int)) option =
     match memOpt with
@@ -7652,9 +8088,10 @@ let private liftCallResult
             | Err e -> Err e
 
 /// Iterative trampoline executing a core entry point across any number of
-/// typed `canon lift`/`canon lower` bridges with ZERO host recursion,
-/// shared fuel metering, runtime cycle detection, and strict bounds/alignment.
-let private runWithTypedBridges
+/// typed `canon lift`/`canon lower` bridges and `canon resource.drop` guest
+/// destructors with ZERO host recursion, shared fuel metering, runtime cycle
+/// detection, and strict bounds/alignment.
+let private runWithTypedBridgesWithMode
     (host: Host)
     (wasmInsts: LinkedWasmInst[])
     (bridges: TypedBridge[])
@@ -7663,17 +8100,18 @@ let private runWithTypedBridges
     (entryArgs: int64[])
     (fuelLimit: int)
     (entryIsBridge: bool)
+    (allowRevokedOwner: bool)
     : WasiResult<WasmRunResult> =
     if host.Revoked then Err Perm
     elif entryInstIdx < 0 || entryInstIdx >= wasmInsts.Length then Err NoEnt
-    elif not (isOwnerLive host wasmInsts.[entryInstIdx].OwnerId) then Err Perm
+    elif not allowRevokedOwner && not (isOwnerLive host wasmInsts.[entryInstIdx].OwnerId) then Err Perm
     else
-        match initExecChunkState host wasmInsts entryInstIdx entryFunc entryArgs fuelLimit entryIsBridge with
+        match initExecChunkStateWithMode host wasmInsts entryInstIdx entryFunc entryArgs fuelLimit entryIsBridge allowRevokedOwner with
         | Err e -> Err e
         | Ok initial ->
             let remFuelRef = [| max 1 fuelLimit |]
             let totalStepsRef = [| 0 |]
-            let pending = Array.zeroCreate<BridgeFrame> maxCallDepth
+            let pending = Array.zeroCreate<TrampolineFrame> maxCallDepth
             let mutable bsp = 0
             let mutable curState = initial
             let mutable curOwnerInstIdx = entryInstIdx
@@ -7683,9 +8121,25 @@ let private runWithTypedBridges
 
             while doneRes.IsNone && err.IsNone do
                 curState.Fuel <- remFuelRef.[0]
-                match execLinkedResume host wasmInsts curState true with
+                match execLinkedResumeWithMode host wasmInsts curState true allowRevokedOwner with
                 | ExecTrap e ->
                     err <- Some e
+                | ExecYieldResourceDrop (_ownerId, _resTypeId, rep, di, df, resumeState) ->
+                    totalStepsRef.[0] <- totalStepsRef.[0] + (resumeState.Steps - curState.Steps)
+                    remFuelRef.[0] <- resumeState.Fuel
+                    if di < 0 || di >= wasmInsts.Length then err <- Some Inval
+                    elif bsp >= maxCallDepth then err <- Some Overflow
+                    elif not allowRevokedOwner && not (isOwnerLive host wasmInsts.[di].OwnerId) then err <- Some Perm
+                    elif remFuelRef.[0] <= 0 then err <- Some NoSpc
+                    else
+                        match initExecChunkStateWithMode host wasmInsts di df [| rep |] remFuelRef.[0] false allowRevokedOwner with
+                        | Err e -> err <- Some e
+                        | Ok dtorState ->
+                            pending.[bsp] <- TfResourceDtor (di, df, resumeState)
+                            bsp <- bsp + 1
+                            curState <- dtorState
+                            curOwnerInstIdx <- di
+                            curOwnerFuncIdx <- df
                 | ExecYieldBridge (bIdx, callArgs, hasRes, resumeState) ->
                     totalStepsRef.[0] <- totalStepsRef.[0] + (resumeState.Steps - curState.Steps)
                     remFuelRef.[0] <- resumeState.Fuel
@@ -7693,15 +8147,18 @@ let private runWithTypedBridges
                     elif bsp >= maxCallDepth then err <- Some Overflow
                     else
                         let br = bridges.[bIdx]
-                        if not (isOwnerLive host wasmInsts.[br.CalleeInstIdx].OwnerId) then
+                        if not allowRevokedOwner && not (isOwnerLive host wasmInsts.[br.CalleeInstIdx].OwnerId) then
                             err <- Some Perm
                         else
                             // Runtime cycle check on active typed bridge stack
                             let mutable cycle = false
                             for ci = 0 to bsp - 1 do
-                                let pb = bridges.[pending.[ci].BridgeIdx]
-                                if pb.CalleeInstIdx = br.CalleeInstIdx && pb.CalleeFuncIdx = br.CalleeFuncIdx then
-                                    cycle <- true
+                                match pending.[ci] with
+                                | TfBridge bf ->
+                                    let pb = bridges.[bf.BridgeIdx]
+                                    if pb.CalleeInstIdx = br.CalleeInstIdx && pb.CalleeFuncIdx = br.CalleeFuncIdx then
+                                        cycle <- true
+                                | TfResourceDtor _ -> ()
                             if curOwnerInstIdx = br.CalleeInstIdx && curOwnerFuncIdx = br.CalleeFuncIdx && bsp > 0 then
                                 cycle <- true
                             if cycle then err <- Some Loop
@@ -7731,10 +8188,10 @@ let private runWithTypedBridges
                                     | Ok calleeFlatArgs ->
                                         if remFuelRef.[0] <= 0 then err <- Some NoSpc
                                         else
-                                            match initExecChunkState host wasmInsts br.CalleeInstIdx br.CalleeFuncIdx calleeFlatArgs remFuelRef.[0] true with
+                                            match initExecChunkStateWithMode host wasmInsts br.CalleeInstIdx br.CalleeFuncIdx calleeFlatArgs remFuelRef.[0] true allowRevokedOwner with
                                             | Err e -> err <- Some e
                                             | Ok calleeState ->
-                                                pending.[bsp] <- {
+                                                pending.[bsp] <- TfBridge {
                                                     BridgeIdx = bIdx
                                                     CallerRetOff = callerRetOff
                                                     CallerHasResult = hasRes
@@ -7751,87 +8208,103 @@ let private runWithTypedBridges
                         doneRes <- Some { res with StepsUsed = totalStepsRef.[0]; ExitCode = host.ExitCode }
                     else
                         bsp <- bsp - 1
-                        let bf = pending.[bsp]
-                        let br = bridges.[bf.BridgeIdx]
-                        let fs = br.Sig
-                        let calleeMemView = memViewOfLinked wasmInsts br.CalleeMem
-                        let callerMemView = memViewOfLinked wasmInsts br.CallerMem
-                        match liftCallResult calleeMemView fs res.ReturnValue with
-                        | Err e -> err <- Some e
-                        | Ok resValOpt ->
-                            // Invoke callee post-return hook (if configured) strictly non-recursively.
-                            match br.CalleePostReturn with
-                            | None -> ()
-                            | Some (struct (prInst, prFunc)) ->
-                                if remFuelRef.[0] <= 0 then err <- Some NoSpc
-                                else
-                                    let prMod = wasmInsts.[prInst].Mod
-                                    let prLocal = prFunc - prMod.Imports.Length
-                                    let prArgs =
-                                        if prLocal >= 0 && prLocal < prMod.FuncTypeIdxs.Length then
-                                            let pt = prMod.Types.[prMod.FuncTypeIdxs.[prLocal]]
-                                            if pt.Params.Length = 1 then [| res.ReturnValue |] else [||]
-                                        else [||]
-                                    match execLinkedEntry host wasmInsts prInst prFunc prArgs remFuelRef.[0] false with
-                                    | Err e -> err <- Some e
-                                    | Ok prRes ->
-                                        remFuelRef.[0] <- max 0 (remFuelRef.[0] - prRes.StepsUsed)
-                                        totalStepsRef.[0] <- totalStepsRef.[0] + prRes.StepsUsed
-                            if err.IsNone then
-                                let rs = bf.ResumeState
-                                match fs.Result, resValOpt with
-                                | None, _ ->
-                                    curState <- rs
-                                    curOwnerInstIdx <- rs.EntryInstIdx
-                                | Some rt, Some rv ->
-                                    if fs.IsIndirectResult then
-                                        match bf.CallerRetOff, callerMemView with
-                                        | None, _ | _, None -> err <- Some Inval
-                                        | Some retOff, Some (struct (cMem, _)) ->
+                        match pending.[bsp] with
+                        | TfResourceDtor (_, _, rs) ->
+                            curState <- rs
+                            curOwnerInstIdx <- rs.EntryInstIdx
+                        | TfBridge bf ->
+                            let br = bridges.[bf.BridgeIdx]
+                            let fs = br.Sig
+                            let calleeMemView = memViewOfLinked wasmInsts br.CalleeMem
+                            let callerMemView = memViewOfLinked wasmInsts br.CallerMem
+                            match liftCallResult calleeMemView fs res.ReturnValue with
+                            | Err e -> err <- Some e
+                            | Ok resValOpt ->
+                                // Invoke callee post-return hook (if configured) strictly non-recursively.
+                                match br.CalleePostReturn with
+                                | None -> ()
+                                | Some (struct (prInst, prFunc)) ->
+                                    if remFuelRef.[0] <= 0 then err <- Some NoSpc
+                                    else
+                                        let prMod = wasmInsts.[prInst].Mod
+                                        let prLocal = prFunc - prMod.Imports.Length
+                                        let prArgs =
+                                            if prLocal >= 0 && prLocal < prMod.FuncTypeIdxs.Length then
+                                                let pt = prMod.Types.[prMod.FuncTypeIdxs.[prLocal]]
+                                                if pt.Params.Length = 1 then [| res.ReturnValue |] else [||]
+                                            else [||]
+                                        match execLinkedEntry host wasmInsts prInst prFunc prArgs remFuelRef.[0] false with
+                                        | Err e -> err <- Some e
+                                        | Ok prRes ->
+                                            remFuelRef.[0] <- max 0 (remFuelRef.[0] - prRes.StepsUsed)
+                                            totalStepsRef.[0] <- totalStepsRef.[0] + prRes.StepsUsed
+                                if err.IsNone then
+                                    let rs = bf.ResumeState
+                                    match fs.Result, resValOpt with
+                                    | None, _ ->
+                                        curState <- rs
+                                        curOwnerInstIdx <- rs.EntryInstIdx
+                                    | Some rt, Some rv ->
+                                        if fs.IsIndirectResult then
+                                            match bf.CallerRetOff, callerMemView with
+                                            | None, _ | _, None -> err <- Some Inval
+                                            | Some retOff, Some (struct (cMem, _)) ->
+                                                let callerAlloc =
+                                                    match br.CallerRealloc with
+                                                    | Some (struct (ri, rf)) -> Some (cabiAllocOfLinked host wasmInsts ri rf remFuelRef totalStepsRef)
+                                                    | None -> None
+                                                match callerAlloc with
+                                                | None when cabiNeedsMem rt -> err <- Some Inval
+                                                | _ ->
+                                                    let allocToUse =
+                                                        match callerAlloc with
+                                                        | Some a -> a
+                                                        | None ->
+                                                            { Realloc = fun _ _ _ _ _ sz -> if sz = 0 then Ok 0 else Err Inval
+                                                              MemLen = fun fb -> fb }
+                                                    let curML =
+                                                        match br.CallerMem with
+                                                        | Some cm -> wasmInsts.[cm.InstIdx].MemLen
+                                                        | None -> cMem.Length
+                                                    match cabiLower allocToUse cMem curML rt rv retOff with
+                                                    | Err e -> err <- Some e
+                                                    | Ok () ->
+                                                        curState <- rs
+                                                        curOwnerInstIdx <- rs.EntryInstIdx
+                                        else
+                                            let outFlat = [| 0L |]
                                             let callerAlloc =
                                                 match br.CallerRealloc with
                                                 | Some (struct (ri, rf)) -> Some (cabiAllocOfLinked host wasmInsts ri rf remFuelRef totalStepsRef)
                                                 | None -> None
-                                            match callerAlloc with
-                                            | None when cabiNeedsMem rt -> err <- Some Inval
-                                            | _ ->
-                                                let allocToUse =
-                                                    match callerAlloc with
-                                                    | Some a -> a
-                                                    | None ->
-                                                        { Realloc = fun _ _ _ _ _ sz -> if sz = 0 then Ok 0 else Err Inval
-                                                          MemLen = fun fb -> fb }
-                                                let curML =
-                                                    match br.CallerMem with
-                                                    | Some cm -> wasmInsts.[cm.InstIdx].MemLen
-                                                    | None -> cMem.Length
-                                                match cabiLower allocToUse cMem curML rt rv retOff with
-                                                | Err e -> err <- Some e
-                                                | Ok () ->
+                                            match cabiLowerFlatValue callerAlloc callerMemView rt rv outFlat 0 with
+                                            | Err e -> err <- Some e
+                                            | Ok _ ->
+                                                if bf.CallerHasResult then
+                                                    if rs.Sp >= maxStackDepth then err <- Some Overflow
+                                                    else
+                                                        rs.Stack.[rs.Sp] <- outFlat.[0]
+                                                        rs.Sp <- rs.Sp + 1
+                                                if err.IsNone then
                                                     curState <- rs
                                                     curOwnerInstIdx <- rs.EntryInstIdx
-                                    else
-                                        let outFlat = [| 0L |]
-                                        let callerAlloc =
-                                            match br.CallerRealloc with
-                                            | Some (struct (ri, rf)) -> Some (cabiAllocOfLinked host wasmInsts ri rf remFuelRef totalStepsRef)
-                                            | None -> None
-                                        match cabiLowerFlatValue callerAlloc callerMemView rt rv outFlat 0 with
-                                        | Err e -> err <- Some e
-                                        | Ok _ ->
-                                            if bf.CallerHasResult then
-                                                if rs.Sp >= maxStackDepth then err <- Some Overflow
-                                                else
-                                                    rs.Stack.[rs.Sp] <- outFlat.[0]
-                                                    rs.Sp <- rs.Sp + 1
-                                            if err.IsNone then
-                                                curState <- rs
-                                                curOwnerInstIdx <- rs.EntryInstIdx
-                                | Some _, None -> err <- Some Inval
+                                    | Some _, None -> err <- Some Inval
             match err, doneRes with
             | Some e, _ -> Err e
             | None, Some r -> Ok r
             | None, None -> Err Inval
+
+let private runWithTypedBridges
+    (host: Host)
+    (wasmInsts: LinkedWasmInst[])
+    (bridges: TypedBridge[])
+    (entryInstIdx: int)
+    (entryFunc: int)
+    (entryArgs: int64[])
+    (fuelLimit: int)
+    (entryIsBridge: bool)
+    : WasiResult<WasmRunResult> =
+    runWithTypedBridgesWithMode host wasmInsts bridges entryInstIdx entryFunc entryArgs fuelLimit entryIsBridge false
 
 let private execLinkedCompFunc
     (host: Host)
@@ -8042,6 +8515,16 @@ let instantiateComponent
                 let mutable wasmInstCnt = 0
                 let bridges = Array.zeroCreate<TypedBridge> (maxComponentCanons * 2)
                 let mutable bridgeCnt = 0
+                let dtorFuel = max 1 fuelLimit
+                let runOwnerDtor (instIdx: int) (funcIdx: int) (rep: int64) : WasiResult<unit> =
+                    if instIdx < 0 || instIdx >= wasmInstCnt then Err Inval
+                    else
+                        let activeInsts = Array.sub wasmInsts 0 wasmInstCnt
+                        let activeBridges = Array.sub bridges 0 bridgeCnt
+                        match runWithTypedBridgesWithMode host activeInsts activeBridges instIdx funcIdx [| rep |] dtorFuel false true with
+                        | Ok _ -> Ok ()
+                        | Err e -> Err e
+                host.OwnerDtorHooks.[rootOwnerId] <- Some runOwnerDtor
                 let frameStack = Array.zeroCreate<LinkFrame> (maxComponentDepth + 1)
                 frameStack.[0] <- newLinkFrame rootComp 0 rootOwnerId -1 [||]
                 let mutable fsp = 0
@@ -8140,7 +8623,20 @@ let instantiateComponent
                             if localIdx < 0 || localIdx >= tMod.FuncTypeIdxs.Length then Err Inval
                             elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then Err Inval
                             else Ok (BindCoreFunc (wIdx, fIdx, true))
-                    | LCoreFuncResourceOp _ -> Err NoSys
+                    | LCoreFuncResourceOp (op, ownerId, resTypeId, dtor) ->
+                        let sigOk =
+                            match op with
+                            | ResOpNew ->
+                                impType.Params.Length = 1 && impType.Params.[0] = 0x7Fuy
+                                && impType.Results.Length = 1 && impType.Results.[0] = 0x7Fuy
+                            | ResOpRep ->
+                                impType.Params.Length = 1 && impType.Params.[0] = 0x7Fuy
+                                && impType.Results.Length = 1 && impType.Results.[0] = 0x7Fuy
+                            | ResOpDrop ->
+                                impType.Params.Length = 1 && impType.Params.[0] = 0x7Fuy
+                                && impType.Results.Length = 0
+                        if not sigOk then Err Inval
+                        else Ok (BindResourceOp (op, ownerId, resTypeId, dtor))
 
                 while fsp >= 0 && linkErr.IsNone do
                     let fr = frameStack.[fsp]
@@ -8191,9 +8687,44 @@ let instantiateComponent
                         | DeclType tIdx ->
                             if fr.CompTypeCnt >= fr.CompTypes.Length then linkErr <- Some NoSpc
                             else
-                                let entry = resolveCompTypeDef fr.CompTypes fr.CompTypeCnt fr.Comp.Types.[tIdx].Def
-                                fr.CompTypes.[fr.CompTypeCnt] <- entry
-                                fr.CompTypeCnt <- fr.CompTypeCnt + 1
+                                let tDef = fr.Comp.Types.[tIdx].Def
+                                match tDef with
+                                | CtDefResource (_, dtorOpt) ->
+                                    match allocGuestResourceType host with
+                                    | Err e -> linkErr <- Some e
+                                    | Ok resTypeId ->
+                                        let mutable dtorResolved = ResDtorNone
+                                        match dtorOpt with
+                                        | None -> ()
+                                        | Some dtorCoreFnIdx ->
+                                            if dtorCoreFnIdx < 0 || dtorCoreFnIdx >= fr.CoreFuncCnt then
+                                                linkErr <- Some Inval
+                                            else
+                                                match fr.CoreFuncs.[dtorCoreFnIdx] with
+                                                | LCoreFuncExport (wIdx, fIdx) ->
+                                                    let tMod = wasmInsts.[wIdx].Mod
+                                                    let localIdx = fIdx - tMod.Imports.Length
+                                                    if localIdx < 0 || localIdx >= tMod.FuncTypeIdxs.Length then
+                                                        linkErr <- Some Inval
+                                                    else
+                                                        let ft = tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]
+                                                        if ft.Params.Length <> 1 || ft.Params.[0] <> 0x7Fuy || ft.Results.Length <> 0 then
+                                                            linkErr <- Some Inval
+                                                        else
+                                                            dtorResolved <- ResDtorWasm (wIdx, fIdx)
+                                                | _ -> linkErr <- Some Inval
+                                        if linkErr.IsNone then
+                                            fr.CompTypes.[fr.CompTypeCnt] <- {
+                                                CabiTy = None
+                                                FuncSig = None
+                                                ResourceId = resTypeId
+                                                ResourceDtor = dtorResolved
+                                            }
+                                            fr.CompTypeCnt <- fr.CompTypeCnt + 1
+                                | _ ->
+                                    let entry = resolveCompTypeDef fr.CompTypes fr.CompTypeCnt tDef
+                                    fr.CompTypes.[fr.CompTypeCnt] <- entry
+                                    fr.CompTypeCnt <- fr.CompTypeCnt + 1
                         | DeclNestedComponent ->
                             if fr.NestedDeclIdx >= fr.Comp.NestedComponents.Length then linkErr <- Some Inval
                             elif fr.NestedCompCnt >= fr.NestedComps.Length then linkErr <- Some NoSpc
@@ -8351,7 +8882,7 @@ let instantiateComponent
                                                                 | BindHost (hm, hf) ->
                                                                     if not (isGrantedCoreImport host hm hf) then linkErr <- Some NoSys
                                                                     else bindings.[ii] <- b
-                                                                | BindCoreFunc _ | BindTypedBridge _ -> bindings.[ii] <- b
+                                                                | BindCoreFunc _ | BindTypedBridge _ | BindResourceOp _ -> bindings.[ii] <- b
                                                             else linkErr <- Some Inval
                                                         elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then
                                                             linkErr <- Some Inval
@@ -8444,6 +8975,7 @@ let instantiateComponent
                                             match createChildOwner host fr.OwnerId with
                                             | Err e -> linkErr <- Some e
                                             | Ok childOwnerId ->
+                                                host.OwnerDtorHooks.[childOwnerId] <- Some runOwnerDtor
                                                 let childFrame = newLinkFrame childParsed (fr.Depth + 1) childOwnerId fsp resolvedArgs
                                                 fsp <- fsp + 1
                                                 frameStack.[fsp] <- childFrame
@@ -8473,6 +9005,9 @@ let instantiateComponent
                                                     | BindTypedBridge bIdx ->
                                                         let br = bridges.[bIdx]
                                                         fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncExport (br.CalleeInstIdx, br.CalleeFuncIdx)
+                                                        fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
+                                                    | BindResourceOp (op, oid, rtid, dtor) ->
+                                                        fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncResourceOp (op, oid, rtid, dtor)
                                                         fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
                                                 else
                                                     fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncExport (wIdx, fIdx)
@@ -8708,11 +9243,29 @@ let instantiateComponent
                                             else
                                                 fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncLowered (targetCf, memOpt, reallocOpt)
                                                 fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
-                            | CanonResourceNew tIdx | CanonResourceDrop tIdx | CanonResourceRep tIdx ->
+                            | CanonResourceNew tIdx ->
                                 if tIdx < 0 || tIdx >= fr.CompTypeCnt then linkErr <- Some Inval
+                                elif fr.CompTypes.[tIdx].ResourceId <= 0 then linkErr <- Some Inval
                                 elif fr.CoreFuncCnt >= fr.CoreFuncs.Length then linkErr <- Some NoSpc
                                 else
-                                    fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncResourceOp tIdx
+                                    let ct = fr.CompTypes.[tIdx]
+                                    fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncResourceOp (ResOpNew, fr.OwnerId, ct.ResourceId, ct.ResourceDtor)
+                                    fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
+                            | CanonResourceDrop tIdx ->
+                                if tIdx < 0 || tIdx >= fr.CompTypeCnt then linkErr <- Some Inval
+                                elif fr.CompTypes.[tIdx].ResourceId <= 0 then linkErr <- Some Inval
+                                elif fr.CoreFuncCnt >= fr.CoreFuncs.Length then linkErr <- Some NoSpc
+                                else
+                                    let ct = fr.CompTypes.[tIdx]
+                                    fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncResourceOp (ResOpDrop, fr.OwnerId, ct.ResourceId, ct.ResourceDtor)
+                                    fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
+                            | CanonResourceRep tIdx ->
+                                if tIdx < 0 || tIdx >= fr.CompTypeCnt then linkErr <- Some Inval
+                                elif fr.CompTypes.[tIdx].ResourceId <= 0 then linkErr <- Some Inval
+                                elif fr.CoreFuncCnt >= fr.CoreFuncs.Length then linkErr <- Some NoSpc
+                                else
+                                    let ct = fr.CompTypes.[tIdx]
+                                    fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncResourceOp (ResOpRep, fr.OwnerId, ct.ResourceId, ct.ResourceDtor)
                                     fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
                         | DeclExport expIdx ->
                             let ex = fr.Comp.Exports.[expIdx]
@@ -8801,11 +9354,41 @@ let callComponentExport
                 if ex.Index < 0 || ex.Index >= lc.CoreFuncs.Length then Err Inval
                 else
                     match lc.CoreFuncs.[ex.Index] with
+                    | LCoreFuncHost _ -> Err NoSys
                     | LCoreFuncExport (wIdx, fIdx) ->
                         runWithTypedBridges lc.Host lc.WasmInstances lc.Bridges wIdx fIdx args fuelLimit false
                     | LCoreFuncLowered (cf, _, _) ->
                         execLinkedCompFunc lc.Host lc.WasmInstances lc.Bridges cf args fuelLimit
-                    | _ -> Err NoSys
+                    | LCoreFuncResourceOp (op, ownerId, resTypeId, dtor) ->
+                        if args.Length <> 1 then Err Inval
+                        else
+                            match op with
+                            | ResOpNew ->
+                                match guestResourceNew lc.Host ownerId resTypeId args.[0] dtor with
+                                | Ok h -> Ok { ReturnValue = int64 h; Memory = [||]; MemorySize = 0; StepsUsed = 1; ExitCode = lc.Host.ExitCode }
+                                | Err e -> Err e
+                            | ResOpRep ->
+                                match guestResourceRep lc.Host ownerId resTypeId (int args.[0]) with
+                                | Ok rep -> Ok { ReturnValue = rep; Memory = [||]; MemorySize = 0; StepsUsed = 1; ExitCode = lc.Host.ExitCode }
+                                | Err e -> Err e
+                            | ResOpDrop ->
+                                match guestResourceTake lc.Host ownerId resTypeId (int args.[0]) with
+                                | Err e -> Err e
+                                | Ok (struct (rep, entryDtor)) ->
+                                    match entryDtor with
+                                    | ResDtorNone ->
+                                        Ok { ReturnValue = 0L; Memory = [||]; MemorySize = 0; StepsUsed = 1; ExitCode = lc.Host.ExitCode }
+                                    | ResDtorCallback fn ->
+                                        match enqueueCallbackDtor lc.Host rep fn with
+                                        | Err e -> Err e
+                                        | Ok () ->
+                                            match drainCallbackDtors lc.Host with
+                                            | Ok () -> Ok { ReturnValue = 0L; Memory = [||]; MemorySize = 0; StepsUsed = 1; ExitCode = lc.Host.ExitCode }
+                                            | Err e -> Err e
+                                    | ResDtorWasm (di, df) ->
+                                        match runWithTypedBridges lc.Host lc.WasmInstances lc.Bridges di df [| rep |] fuelLimit false with
+                                        | Ok r -> Ok { r with ReturnValue = 0L }
+                                        | Err e -> Err e
             else Err NoEnt
 
 /// Execute a named component function export with automatic Canonical ABI
@@ -9141,6 +9724,8 @@ let bootProbe () : int =
             Stdout = Some (createCaptureSink 256)
             Stderr = Some (createCaptureSink 256)
             Clock = Some clock
+            MonotonicClock = None
+            WallClock = None
             Rng = Some (deterministicRng 0x51A7BEEF12345678UL)
             Fs = Some fs
             Net = Some net
