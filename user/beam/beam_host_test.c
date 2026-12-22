@@ -2251,6 +2251,140 @@ static int test_w9_maps_extra(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int test_w10_maps_lists(const uint8_t *beam, size_t len) {
+    static beam_vm_t vm;
+    host_alloc_ctx_t actx = {0};
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {0};
+    uint32_t mod_idx = 0U;
+    beam_term_t root = 0, reason = 0, res = 0, detail = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+
+    /* 1. main/0: maps:{update/3,with/2,without/2}, lists:{reverse/1,reverse/2,member/2,keyfind/3}
+     * on heap + z=4 literals, immutability, early-match improper tails, GC survival. */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w10_maps_lists.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w10_maps_lists:main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w10_maps_lists:main");
+    CHECK(reason == beam_make_atom(vm.a_normal), "w10_maps_lists:main exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 932),
+          "w10_maps_lists:main returned {ok, 932}");
+    CHECK(vm.stats.gc_runs >= 1U, "w10_maps_lists:main survived GC cycle");
+    uint64_t gc_runs = vm.stats.gc_runs;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2-5. {badmap, M} and {badkey, K} traces */
+    struct {
+        const char *fun;
+        const char *tag;
+        const char *detail_atom;
+    } detail_cases[] = {
+        { "badmap_update",  "badmap", "bad_u" },
+        { "badkey_update",  "badkey", "missing_u" },
+        { "badmap_with",    "badmap", "bad_w" },
+        { "badmap_without", "badmap", "bad_wo" },
+    };
+    for (size_t i = 0; i < sizeof(detail_cases) / sizeof(detail_cases[0]); i++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w10_maps_lists");
+        CHECK(beam_vm_spawn(&vm, mod_idx, detail_cases[i].fun, 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+              "spawn w10 detail case");
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+              "run w10 detail case");
+        CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, detail_cases[i].tag,
+                                 "w10_maps_lists", detail_cases[i].fun, 0, &detail) &&
+              atom_eq_cstr(&vm, detail, detail_cases[i].detail_atom),
+              "w10 detail crash trace");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 6-21. {badarg, Trace} cases for maps:{with,without}/2 and lists:* */
+    const char *badarg_funs[] = {
+        "badarg_with_improper",
+        "badarg_with_empty_improper",
+        "badarg_with_nonlist",
+        "badarg_without_improper",
+        "badarg_without_empty_improper",
+        "badarg_without_nonlist",
+        "badarg_rev1_nonlist",
+        "badarg_rev1_improper",
+        "badarg_rev2_improper",
+        "badarg_member_nonlist",
+        "badarg_member_improper",
+        "badarg_keyfind_pos0",
+        "badarg_keyfind_pos_neg",
+        "badarg_keyfind_pos_atom",
+        "badarg_keyfind_improper",
+        "badarg_keyfind_nonlist",
+    };
+    for (size_t i = 0; i < sizeof(badarg_funs) / sizeof(badarg_funs[0]); i++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w10_maps_lists");
+        CHECK(beam_vm_spawn(&vm, mod_idx, badarg_funs[i], 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+              "spawn w10 badarg case");
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+              "run w10 badarg case");
+        CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badarg",
+                                     "w10_maps_lists", badarg_funs[i], 0),
+              "w10 badarg trace");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 22-23. Unknown maps:* and lists:* fail closed with cap_denied */
+    const char *denied_funs[] = { "maps_unknown", "lists_unknown" };
+    for (size_t i = 0; i < sizeof(denied_funs) / sizeof(denied_funs[0]); i++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w10_maps_lists");
+        CHECK(beam_vm_spawn(&vm, mod_idx, denied_funs[i], 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+              "spawn w10 denied case");
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+              "run w10 denied case");
+        CHECK(reason == beam_make_atom(vm.a_cap_denied) && vm.stats.cap_denials == 1U,
+              "unknown maps/lists denied with cap_denied");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 24. grow_test/0: dynamic arena growth (3p -> 4p) + exit shrink */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w10_maps_lists");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_test", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn grow_test");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run grow_test");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 111) &&
+          vm.stats.heap_growths >= 1U && vm.stats.heap_shrinks == 1U,
+          "w10 grow_test survived 3p->4p growth and shrank on exit");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 25. gcbif_gc/0: gc_bif1/2/3 live=0 stack-root path */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w10_maps_lists");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "gcbif_gc", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn gcbif_gc");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run gcbif_gc");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 72) &&
+          vm.stats.gc_runs >= 1U,
+          "w10 gcbif_gc survived gc_bif1/2/3 live=0 path");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_w10_maps_lists (maps:{update,with,without}, lists:{reverse/1,reverse/2,member,keyfind}, badmap, badkey, badarg, cap_denied, GC=%llu, grow)\n",
+           (unsigned long long)gc_runs);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -2260,7 +2394,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
-    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0;
+    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -2296,11 +2430,13 @@ int main(int argc, char **argv) {
     uint8_t *w7m = load_file(path, &w7m_len);
     snprintf(path, sizeof(path), "%s/w9_maps_extra.beam", argv[1]);
     uint8_t *w9m = load_file(path, &w9m_len);
+    snprintf(path, sizeof(path), "%s/w10_maps_lists.beam", argv[1]);
+    uint8_t *w10 = load_file(path, &w10_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10);
         return 2;
     }
 
@@ -2321,6 +2457,7 @@ int main(int argc, char **argv) {
     (void)test_w6_maps(w6m, w6m_len);
     (void)test_w7_maps_stdlib(w7m, w7m_len);
     (void)test_w9_maps_extra(w9m, w9m_len);
+    (void)test_w10_maps_lists(w10, w10_len);
 
     free(pp);
     free(sr);
@@ -2339,6 +2476,7 @@ int main(int argc, char **argv) {
     free(w6m);
     free(w7m);
     free(w9m);
+    free(w10);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);

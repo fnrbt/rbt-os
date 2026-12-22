@@ -587,10 +587,12 @@ typedef struct beam_vm {
     uint32_t a_trap_exit;
     uint32_t a_erlang;
     uint32_t a_maps;
+    uint32_t a_lists;
     uint32_t a_get;
     uint32_t a_find;
     uint32_t a_is_key;
     uint32_t a_put;
+    uint32_t a_update;
     uint32_t a_remove;
     uint32_t a_keys;
     uint32_t a_values;
@@ -598,6 +600,11 @@ typedef struct beam_vm {
     uint32_t a_to_list;
     uint32_t a_from_list;
     uint32_t a_take;
+    uint32_t a_with;
+    uint32_t a_without;
+    uint32_t a_reverse;
+    uint32_t a_member;
+    uint32_t a_keyfind;
     uint32_t a_size;
     uint32_t a_rbt_cap;
     uint32_t a_clock_ns;
