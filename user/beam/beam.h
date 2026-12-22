@@ -595,6 +595,9 @@ typedef struct beam_vm {
     uint32_t a_keys;
     uint32_t a_values;
     uint32_t a_merge;
+    uint32_t a_to_list;
+    uint32_t a_from_list;
+    uint32_t a_take;
     uint32_t a_size;
     uint32_t a_rbt_cap;
     uint32_t a_clock_ns;
