@@ -59,8 +59,20 @@ let mdDpPll19 : int[] =
 
 let mutable mdCalcCfg0 = 0
 let mutable mdCalcCfg1 = 0
+let mutable mdCalcIsHdmi = 0
+let mutable mdCalcDpRate = 0
 
 let mdCalcDpPll (rate: int) =
+    mdCalcIsHdmi <- 0
+    mdCalcDpRate <- rate
+    if mdHas featSklDpll = 1 then
+        let code = IntelScanout.sklDpLinkRateCode rate
+        if code < 0 then 0
+        else
+            mdCalcCfg0 <- code
+            mdCalcCfg1 <- 0
+            1
+    else
     let t = if mdRefKHz = 24000 then mdDpPll24 else mdDpPll19
     let mutable ok = 0
     let mutable i = 0
@@ -117,6 +129,16 @@ let mdPdivReg (p: int) = if p = 2 then 1 elif p = 3 then 2 elif p = 5 then 4 els
 let mdKdivReg (k: int) = if k = 1 then 1 elif k = 2 then 2 else 4
 
 let mdCalcWrpll (portClock: int) =
+    mdCalcIsHdmi <- 1
+    mdCalcDpRate <- 0
+    if mdHas featSklDpll = 1 then
+        let struct (ok, c1, c2) = IntelScanout.sklCalcWrpll portClock
+        if ok then
+            mdCalcCfg0 <- c1
+            mdCalcCfg1 <- c2
+            1
+        else 0
+    else
     let afe = portClock * 5
     let dcoMin = 7998000
     let dcoMax = 10000000
@@ -146,12 +168,13 @@ let mdCalcWrpll (portClock: int) =
 // Pick a DPLL for `slot` with the computed cfg: share one already running
 // with the same dividers (as intel_find_shared_dpll), else the lowest free.
 let mdPllAlloc (slot: int) =
+    let lo = if mdHas featSklDpll = 1 && mdCalcIsHdmi = 1 then 1 else 0
     let mutable pick = -1
-    let mutable i = 0
+    let mutable i = lo
     while i < mdPllCount () do
         if pick < 0 && mdPllUsers.[i] <> 0 && mdPllCfg0.[i] = mdCalcCfg0 && mdPllCfg1.[i] = mdCalcCfg1 then pick <- i
         i <- i + 1
-    i <- 0
+    i <- lo
     while i < mdPllCount () do
         if pick < 0 && mdPllUsers.[i] = 0 then pick <- i
         i <- i + 1
@@ -161,8 +184,41 @@ let mdPllAlloc (slot: int) =
         mdPllCfg1.[pick] <- mdCalcCfg1
     pick
 
+// SKL DPLL0..3 enable (LCPLL1/2, WRPLL1/2). DPLL0 drives CDCLK and is never
+// reprogrammed here; HDMI uses DPLL1..3 with CFGCR1/2 + DPLL_CTRL1.
+let mdSklPllOn (pll: int) =
+    let ctl = IntelScanout.sklDpllCtlReg pll
+    let lockBit = 1 <<< (pll * 8)
+    if ctl < 0 then 0
+    elif (intelRd (0x6C060 * 1<regoff>)) &&& lockBit <> 0 then 1
+    elif pll = 0 then 0
+    else
+    let ctrl1 =
+        if mdCalcIsHdmi = 1 then IntelScanout.sklDpllCtrl1Hdmi pll
+        else IntelScanout.sklDpllCtrl1Dp pll mdCalcDpRate false
+    if ctrl1 < 0 then 0
+    else
+    if mdCalcIsHdmi = 1 then
+        let c1Reg = IntelScanout.sklDpllCfgcr1Reg pll
+        let c2Reg = IntelScanout.sklDpllCfgcr2Reg pll
+        intelWr (c1Reg * 1<regoff>) mdPllCfg0.[pll]
+        intelWr (c2Reg * 1<regoff>) mdPllCfg1.[pll]
+        let _ = intelRd (c2Reg * 1<regoff>)
+        ()
+    mdRmw 0x6C058 (IntelScanout.sklDpllCtrl1Mask pll) ctrl1
+    mdRmw ctl 0 pllEnable
+    let l = mdWait 0x6C060 lockBit lockBit 500
+    putS "[MODESET] SKL DPLL"
+    putd pll
+    mdHex " CFGCR1=" mdPllCfg0.[pll]
+    mdHex " CFGCR2=" mdPllCfg1.[pll]
+    if l = 1 then putS " locked\n" else putS " LOCK TIMEOUT\n"
+    l
+
 // combo_pll_enable: power, dividers, enable, lock.
 let mdPllOn (pll: int) =
+    if mdHas featSklDpll = 1 then mdSklPllOn pll
+    else
     let en = mdPllEnRegs.[pll]
     if (intelRd (en * 1<regoff>)) &&& pllLock <> 0 then 1
     else
@@ -182,6 +238,14 @@ let mdPllOn (pll: int) =
 
 // icl_pll_disable: clear enable, wait unlock, power off.
 let mdPllOff (pll: int) =
+    if mdHas featSklDpll = 1 then
+        // Never turn off DPLL0 (LCPLL1 drives CDCLK on SKL/KBL).
+        if pll >= 1 && pll <= 3 then
+            let ctl = IntelScanout.sklDpllCtlReg pll
+            mdRmw ctl pllEnable 0
+            let _ = mdWait 0x6C060 (1 <<< (pll * 8)) 0 500
+            ()
+    else
     let en = mdPllEnRegs.[pll]
     mdRmw en pllEnable 0
     let _ = mdWait en pllLock 0 500
@@ -204,12 +268,19 @@ let mdDpclkaReg (phy: int) = if phy >= (mdI ()).DpclkaHiPhy then 0x1642BC else 0
 let mdDpclkaShift (phy: int) = (phy % (mdI ()).DpclkaMod) * 2
 
 let mdDdiClockOn (phy: int) (pll: int) =
+    if mdHas featSklDpll = 1 then
+        let v = IntelScanout.sklDpllCtrl2Port phy pll
+        if v >= 0 then mdRmw 0x6C05C (IntelScanout.sklDpllCtrl2Mask phy) v
+    else
     let r = mdDpclkaReg phy
     let sh = mdDpclkaShift phy
     mdRmw r (3 <<< sh) (pll <<< sh)
     mdRmw r (1 <<< mdClkOffBits.[phy]) 0
 
 let mdDdiClockOff (phy: int) =
+    if mdHas featSklDpll = 1 then
+        if phy >= 0 && phy <= 4 then mdRmw 0x6C05C 0 (1 <<< (15 + phy))
+    else
     mdRmw (mdDpclkaReg phy) 0 (1 <<< mdClkOffBits.[phy])
 
 // ----------------------------------------------------------------------------

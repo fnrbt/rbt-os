@@ -73,7 +73,43 @@ let dualRegs =
          0x71008, 0xC0000000; 0x61400, 0x90000006
          0x46144, 0x40000000; 0x64100, 0x80000000; 0x64140, 0]
 check (Some (struct (1, 0))) (externalRoute 1 (fun r -> dualRegs.[r]))
-printfn "PASS: 92 Gen9 idle-pipe start/fault cases; DDI B/C/D routes, MST rejection, lane faults, dual-pipe route and HPD debounce"
+
+// EDID 1.4 color depth, PIPE_MISC / MSA_MISC 6 bpc vs 8 bpc, and dpMnBpc math.
+check 6 (edidBpc 4 0x90) // EDID 1.4 digital, 6 bpc
+check 8 (edidBpc 4 0xA0) // EDID 1.4 digital, 8 bpc
+check 8 (edidBpc 4 0xB0) // EDID 1.4 digital, 10 bpc clamped to 8
+check 8 (edidBpc 4 0x80) // EDID 1.4 digital, undefined -> 8
+check 8 (edidBpc 4 0xF0) // EDID 1.4 digital, reserved -> 8
+check 8 (edidBpc 3 0x80) // EDID 1.3 digital -> 8
+check 0 (edidBpc 4 0x10) // analog -> 0
+check 0x50 (sklPipeMisc 6 true)
+check 0x40 (sklPipeMisc 6 false)
+check 0x00 (sklPipeMisc 8 false)
+check -1 (sklPipeMisc 10 false)
+check 0x01 (sklMsaMisc 6)
+check 0x21 (sklMsaMisc 8)
+check -1 (sklMsaMisc 12)
+let struct (dm8, dn8, lm8, ln8) = dpMn24 148500 270000 2
+let struct (dm6, dn6, lm6, ln6) = dpMnBpc 148500 270000 2 6
+check dn8 dn6
+check lm8 lm6
+check ln8 ln6
+check (int (148500L * 18L * 0x800000L / (270000L * 2L * 8L))) (dm6 &&& 0xFFFFFF)
+if abs (((dm8 &&& 0xFFFFFF) * 3 / 4) - (dm6 &&& 0xFFFFFF)) > 1 then failwith "dm6/dm8 ratio mismatch"
+
+// SKL DPLL0..3 register layout, WRPLL round-trip (even + odd dividers), and bounds.
+check true (checkSklDpll ())
+for clk in [25175; 74250; 138500; 148500; 241500; 297000; 594000] do
+    let struct (ok, c1, c2) = sklCalcWrpll clk
+    check true ok
+    let got = sklWrpllGetFreq c1 c2
+    if abs (got - clk) > 2 then failwithf "WRPLL round-trip %d Hz -> %d Hz" clk got
+check (struct (false, 0, 0)) (sklCalcWrpll 10000)
+check (struct (false, 0, 0)) (sklCalcWrpll 600000)
+
+// SKL 892-block DDB partitioning & WM encoding.
+check true (checkSklDdbWm ())
+printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM, routes, MST rejection, lane faults, dual-pipe route and HPD debounce"
 
 if fsi.CommandLineArgs.Length > 1 then
     let mutable mn = 0

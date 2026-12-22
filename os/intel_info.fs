@@ -23,6 +23,7 @@ let phyTypeMax = 6
 // Power-well layouts (names as fakegpu Platform.PowerWellMap).
 let pwTgl = 1       // tgl_power_wells_main: PW_1 (pipe A), PW_2, PW_3..PW_5 = pipes B..D
 let pwXelpd = 2     // xelpd_power_wells_main: PW_1, PW_2, PW_A..PW_D (idx 5..8) = pipes A..D
+let pwSkl = 3       // skl_power_wells_main: PW_1 (pipe A, DDI A/E), PW_2 (pipes B/C, DDI B..D)
 
 // Type-C register layout for each platform family.
 let tcfNone = 0
@@ -46,6 +47,9 @@ let featNoPcodeCdclk = 1 <<< 12      // no PCU CDCLK prepare / voltage handshake
 let featRawclkDg1 = 1 <<< 13         // 38.4 MHz rawclk: PCH_RAWCLK_FREQ num 2 / den 4 / div 37
 let featSnpsCal = 1 <<< 14           // wait for SNPS PHY calibration at core init
 let featDbufDg2 = 1 <<< 15           // dg2_allowed_dbufs slice map
+let featSklDpll = 1 <<< 16           // SKL/KBL shared DPLL0..3 (LCPLL1/2, WRPLL1/2, DPLL_CTRL1/2)
+let featSklDdb = 1 <<< 17            // SKL/KBL single-slice 892-block DDB
+let featSklCdclk = 1 <<< 18          // SKL/KBL CDCLK_CTL freq select (bits 27:26)
 
 // One output slot (connector) of a platform.
 type PortInfo =

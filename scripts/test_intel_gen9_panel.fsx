@@ -192,7 +192,16 @@ let struct (dropOnOk, dropOnGated) =
                      (fun r -> if r = 0xC7204 then 3 else sRead r) dropped (fun _ -> ())
 check false dropOnOk
 check true dropOnGated
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), lost route and failed posting reads"
+// T460 FHD panels frequently advertise EDID 1.4 6 bpc (inputDef 0x90).
+// Verify bpc decode and SKL PIPE_MISC / MSA_MISC encoding for 6 bpc + spatial dithering.
+check 6 (edidBpc 4 0x90)
+check 0x50 (sklPipeMisc 6 true)
+check 0x01 (sklMsaMisc 6)
+check 8 (edidBpc 4 0xA0)
+check 0x00 (sklPipeMisc 8 false)
+check 0x21 (sklMsaMisc 8)
+check 0 (edidBpc 4 0x10)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then

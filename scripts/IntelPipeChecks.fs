@@ -92,12 +92,144 @@ let checkPipe (bank: int[]) port fault =
                 get t = 0x0897077F && get (t + 12) = 0x04640437 && get 0x45270 = 119 && waits = 2
             | None -> false
 
+let checkPipeBpc (bank: int[]) port bpc dither clock w h ht vt lanes =
+    let t = if port = 0 then 0x6F000 else 0x60000
+    let conf = t + 0x10008
+    let get reg = bank.[reg / 4]
+    let put reg value = bank.[reg / 4] <- value
+    let mutable writes = 0
+    let surface = 0x200000
+    let pitch = ((w * 4 + 63) / 64) * 64
+    let read reg = get reg
+    let write reg value =
+        writes <- writes + 1
+        put reg value
+    let delay _ =
+        if get conf < 0 then
+            put conf 0xC0000000
+            put 0x70040 (get 0x70040 + 1)
+            put 0x701AC (get 0x7019C)
+    let buf = 0x64000 + port * 256
+    let pll = if port = 0 then 0 else 1
+    let widthField = (lanes - 1) <<< 1
+    put 0x45404 (0x50000001 ||| (4 <<< (port * 2)))
+    put 0x45008 0xC0000000
+    put 0x46010 0xC0000000
+    put 0x6C058 (3 ||| (3 <<< (pll * 6)))
+    put 0x6C05C ((1 + 2 * pll) <<< (port * 3))
+    put 0x6C060 (1 ||| (1 <<< (pll * 8)))
+    put 0x7027C (879 <<< 16)
+    put 0x70240 0x80000010
+    put 0xC7200 0x80000008
+    put 0xC7204 7
+    put 0xC4000 (if port = 0 then 0 else 1 <<< (port + 20))
+    put buf (0x80000000 ||| widthField)
+    put (buf + 64) 0x80040300
+    let m =
+        { Clock = clock; Width = w; HStart = w + 32; HEnd = w + 64; HTotal = ht
+          Height = h; VStart = h + 4; VEnd = h + 9; VTotal = vt; Flags = 3 }
+    let link = { Port = port; Rate = 270000; Lanes = lanes; Enhanced = true }
+    let bytes = int64 surface + int64 pitch * int64 h
+    let ok = startSklPipeBpc link m bpc dither surface pitch bytes read write delay
+    struct (ok, writes, get 0x70030, get (t + 0x410), get (t + 0x30), get (t + 0x40))
+
+let checkSklDpll () =
+    let struct (ok1, c1, c2) = sklCalcWrpll 148500
+    let struct (ok2, o1, o2) = sklCalcWrpll 594000
+    let struct (ok3, _, _) = sklCalcWrpll 0
+    let struct (ok4, _, _) = sklCalcWrpll 600000
+    let struct (ok5, _, _) = sklCalcWrpll 25175
+    let struct (ok6, _, _) = sklCalcWrpll 74250
+    let struct (ok7, _, _) = sklCalcWrpll 241500
+    let struct (ok8, _, _) = sklCalcWrpll 297000
+    let near target actual = actual >= target - 2 && actual <= target + 2
+    let struct (_, f5, g5) = sklCalcWrpll 25175
+    let struct (_, f6, g6) = sklCalcWrpll 74250
+    let struct (_, f7, g7) = sklCalcWrpll 241500
+    let struct (_, f8, g8) = sklCalcWrpll 297000
+    sklDpllCtlReg 0 = 0x46010 && sklDpllCtlReg 1 = 0x46014 &&
+    sklDpllCtlReg 2 = 0x46040 && sklDpllCtlReg 3 = 0x46044 && sklDpllCtlReg 4 = -1 &&
+    sklDpllCfgcr1Reg 0 = -1 && sklDpllCfgcr1Reg 1 = 0x6C040 && sklDpllCfgcr1Reg 3 = 0x6C050 &&
+    sklDpllCfgcr2Reg 1 = 0x6C044 && sklDpllCfgcr2Reg 3 = 0x6C054 && sklDpllCfgcr2Reg 4 = -1 &&
+    sklDpLinkRateCode 540000 = 0 && sklDpLinkRateCode 270000 = 1 && sklDpLinkRateCode 162000 = 2 &&
+    sklDpLinkRateCode 324000 = 3 && sklDpLinkRateCode 216000 = 4 && sklDpLinkRateCode 432000 = 5 &&
+    sklDpLinkRateCode 810000 = -1 &&
+    sklDpllCtrl1Dp 0 270000 false = 3 && sklDpllCtrl1Dp 1 540000 true = (17 <<< 6) &&
+    sklDpllCtrl1Dp 4 270000 false = -1 &&
+    sklDpllCtrl1Hdmi 0 = -1 && sklDpllCtrl1Hdmi 1 = (33 <<< 6) && sklDpllCtrl1Hdmi 3 = (33 <<< 18) &&
+    sklDpllCtrl2Port 0 0 = 1 && sklDpllCtrl2Port 1 2 = (5 <<< 3) && sklDpllCtrl2Port 5 0 = -1 &&
+    sklDpllCtrl2Mask 1 = ((7 <<< 3) ||| (1 <<< 16)) &&
+    ok1 && c1 < 0 && near 148500 (sklWrpllGetFreq c1 c2) &&
+    ok2 && o1 < 0 && near 594000 (sklWrpllGetFreq o1 o2) &&
+    not ok3 && not ok4 &&
+    ok5 && near 25175 (sklWrpllGetFreq f5 g5) &&
+    ok6 && near 74250 (sklWrpllGetFreq f6 g6) &&
+    ok7 && near 241500 (sklWrpllGetFreq f7 g7) &&
+    ok8 && near 297000 (sklWrpllGetFreq f8 g8) &&
+    sklWrpllGetFreq 0 c2 = 0
+
+let checkSklDdbWm () =
+    let struct (s0, e0) = sklDdbAlloc 0 1 1920 0 0
+    let struct (d0s, d0e) = sklDdbAlloc 0 3 1920 1920 0
+    let struct (d1s, d1e) = sklDdbAlloc 1 3 1920 1920 0
+    let struct (a0s, a0e) = sklDdbAlloc 0 3 1920 1280 0
+    let struct (a1s, a1e) = sklDdbAlloc 1 3 1920 1280 0
+    let struct (t0s, t0e) = sklDdbAlloc 0 7 1920 1920 1280
+    let struct (t1s, t1e) = sklDdbAlloc 1 7 1920 1920 1280
+    let struct (t2s, t2e) = sklDdbAlloc 2 7 1920 1920 1280
+    let struct (badS, badE) = sklDdbAlloc 1 1 1920 0 0
+    let struct (zS, zE) = sklDdbAlloc 0 3 1920 0 0
+    let w0 = sklWmBlocks 1920 148500 0
+    let w20 = sklWmBlocks 1920 148500 20
+    s0 = 0 && e0 = 892 &&
+    d0s = 0 && d0e = 446 && d1s = 446 && d1e = 892 &&
+    a0s = 0 && a0e = a1s && a1e = 892 &&
+    t0s = 0 && t0e = t1s && t1e = t2s && t2e = 892 &&
+    badS = 0 && badE = 0 && zS = 0 && zE = 0 &&
+    sklBufCfg 0 884 = (883 <<< 16) && sklBufCfg 884 892 = (884 ||| (891 <<< 16)) &&
+    sklBufCfg -1 10 = -1 && sklBufCfg 10 10 = -1 && sklBufCfg 0 893 = -1 &&
+    w0 = 16 && w20 = 25 &&
+    sklWmEncode true 1 w0 884 = ((1 <<< 31) ||| (1 <<< 14) ||| 16) &&
+    sklWmEncode true 1 884 884 = 0 && sklWmEncode true 1 0 884 = 0 &&
+    sklWmEncode true 32 16 884 = 0
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
+    let clear () =
+        for i = 0 to bank.Length - 1 do bank.[i] <- 0
     let mutable result = 42
     for port = 0 to 3 do
         for fault = 0 to 22 do
             if result = 42 then
                 if not (checkPipe bank port fault) then result <- 100 + port * 30 + fault
-                for i = 0 to bank.Length - 1 do bank.[i] <- 0
+                clear ()
+    // 6 bpc + spatial dithering across all ports (DDI A..D).
+    if result = 42 then
+        for port = 0 to 3 do
+            if result = 42 then
+                let struct (ok6, _, pm6, msa6, dm6, lm6) = checkPipeBpc bank port 6 true 148500 1920 1080 2200 1125 2
+                clear ()
+                let struct (ok6n, _, pm6n, msa6n, _, _) = checkPipeBpc bank port 6 false 148500 1920 1080 2200 1125 2
+                clear ()
+                let struct (ok8, _, pm8, msa8, dm8, lm8) = checkPipeBpc bank port 8 false 148500 1920 1080 2200 1125 2
+                clear ()
+                if not (ok6 && pm6 = 0x50 && msa6 = 0x01 && ok6n && pm6n = 0x40 && msa6n = 0x01 &&
+                        ok8 && pm8 = 0 && msa8 = 0x21 && dm6 < dm8 && lm6 = lm8) then
+                    result <- 300 + port
+    // Invalid bpc values must be rejected with zero register writes.
+    if result = 42 then
+        for badBpc in [| 0; 5; 7; 10; 12 |] do
+            if result = 42 then
+                let struct (ok, writes, _, _, _, _) = checkPipeBpc bank 0 badBpc false 148500 1920 1080 2200 1125 2
+                clear ()
+                if ok || writes <> 0 then result <- 320 + badBpc
+    // Bandwidth edge: 100 MHz on 1-lane HBR (270 MHz) fits at 6 bpc (18 bpp) but not 8 bpc (24 bpp).
+    if result = 42 then
+        let struct (ok8, w8, _, _, _, _) = checkPipeBpc bank 0 8 false 100000 1280 720 1600 1040 1
+        clear ()
+        let struct (ok6, _, pm6, msa6, _, _) = checkPipeBpc bank 0 6 true 100000 1280 720 1600 1040 1
+        clear ()
+        if ok8 || w8 <> 0 || not ok6 || pm6 <> 0x50 || msa6 <> 0x01 then result <- 340
+    if result = 42 && not (checkSklDpll ()) then result <- 350
+    if result = 42 && not (checkSklDdbWm ()) then result <- 360
     result
