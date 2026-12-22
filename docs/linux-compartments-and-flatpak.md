@@ -10,7 +10,7 @@ Every Linux workload belongs to exactly one of three runtime modes enforced by `
 
 | Mode | Lifecycle & Storage | Decoration Policy | Allowed Role |
 |---|---|---|---|
-| **`CoKernel`** | Singleton, immutable system service (`cokernel:immutable`); cannot be stopped, rolled back, or deleted via normal compartment RPCs | `ForceSsd = true`, `CO-KERNEL` (`#2F4858`) | **Podman + Flatpak only.** Hosts Flatpak desktop apps and doubles as the isolated Nix closure fetcher/builder. Rejects arbitrary shell sessions and `apt`/`dnf`/`apk`/`pacman`/`nix-env` mutations. |
+| **`CoKernel`** | Shared immutable service instance in the default composition (`cokernel:immutable`); not kernel-privileged—any domain with the VM capability can host its own co-kernel implementing the same interface; cannot be stopped, rolled back, or deleted via normal compartment RPCs | `ForceSsd = true`, `CO-KERNEL` (`#2F4858`) | **Podman + Flatpak only.** Hosts Flatpak desktop apps and doubles as the isolated Nix closure fetcher/builder. Rejects arbitrary shell sessions and `apt`/`dnf`/`apk`/`pacman`/`nix-env` mutations. |
 | **`Persistent`** | Dedicated Linux VM with durable disk ref (`disk:<id>`) | `ForceSsd = true` (mandatory; guest cannot disable) | Long-lived developer or project workspaces with explicit `VfsScope` mounts, `NetPolicy`, and optional read-only `/nix/store` closures. |
 | **`Ephemeral`** | Dedicated Linux VM with volatile `HvCow` overlay (`hvcow:<id>:gen<N>`) | `ForceSsd = true` (mandatory; disposable accent e.g. `#D97706`) | Disposable tasks (untrusted downloads, scratch builds, one-off browsing). Stopping or rolling back **automatically wipes** the overlay generation (`OverlayGen++`, `WipeCount++`) and revokes all ephemeral `VfsScope` grants. |
 
