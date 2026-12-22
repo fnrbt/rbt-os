@@ -2333,6 +2333,128 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 21: StringBuilder.<init>(CharSequence), trimToSize(), String.valueOf([C/[CII), toCharArray() ===== */
+    {
+        static jvm_class_t c_w21, c_w21_bad;
+        CHECK(load_class(&vm, &c_w21, g_class_Wave21Test, sizeof(g_class_Wave21Test)) == 0,
+              "load Wave21Test");
+        CHECK(load_class(&vm, &c_w21_bad, g_class_Wave21BadOps, sizeof(g_class_Wave21BadOps)) == 0,
+              "load Wave21BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave21Test", "sbInitCharSeqTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave21Test.sbInitCharSeqTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave21Test", "sbTrimToSizeTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave21Test.sbTrimToSizeTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave21Test", "stringCharArrayTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave21Test.stringCharArrayTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave21Test", "wave21ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 2047,
+              "Wave21Test.wave21ErrorsCaught() == 2047");
+
+        /* Direct raw-byte check: \u0000 must encode as MUTF-8 0xC0 0x80. */
+        rc = jvm_vm_invoke_static(&vm, "Wave21Test", "makeNulString", "()Ljava/lang/String;", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_REF && ret.v.ref != 0U && ret.v.ref <= JVM_MAX_OBJECTS,
+              "Wave21Test.makeNulString() returned valid String ref");
+        if (rc == JVM_OK && ret.kind == JVM_VAL_REF && ret.v.ref != 0U && ret.v.ref <= JVM_MAX_OBJECTS) {
+            const jvm_obj_t *sobj = &vm.objs[ret.v.ref - 1U];
+            static const uint8_t want_mutf8[4] = { 'a', 0xC0U, 0x80U, 'b' };
+            CHECK(sobj->kind == JVM_OBJ_STRING && sobj->count == 4U &&
+                  sobj->data.bytes != NULL &&
+                  jvm_memcmp(sobj->data.bytes, want_mutf8, 4U) == 0,
+                  "String.valueOf([C) encodes U+0000 as MUTF-8 0xC0 0x80");
+        }
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w21_bad_ops[] = {
+            { "sbInitCsWithInt",              JVM_ERR_VERIFY },
+            { "sbInitCsWithNonCsObj",         JVM_ERR_VERIFY },
+            { "sbInitCsOnNonSb",              JVM_ERR_VERIFY },
+            { "sbInitCsOnNull",               JVM_ERR_UNCAUGHT_EX },
+            { "sbInitCsUnsupported",          JVM_ERR_UNSUPPORTED_OP },
+            { "strValOfCharArrWithInt",       JVM_ERR_VERIFY },
+            { "strValOfCharArrWithByteArr",   JVM_ERR_VERIFY },
+            { "strValOfCharArrRangeWithObj",  JVM_ERR_VERIFY },
+            { "strValOfCharArrRangeWithByteArr", JVM_ERR_VERIFY },
+            { "strToCharArrOnNonStr",         JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w21_bad_ops) / sizeof(w21_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave21BadOps", w21_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave21BadOps.%s rejected with %d",
+                     w21_bad_ops[i].name, (int)w21_bad_ops[i].want);
+            CHECK(rc == w21_bad_ops[i].want, msg);
+            if (w21_bad_ops[i].want == JVM_ERR_UNCAUGHT_EX) {
+                snprintf(msg, sizeof(msg), "Wave21BadOps.%s threw NullPointerException",
+                         w21_bad_ops[i].name);
+                CHECK(strcmp(vm.last_exception, "java/lang/NullPointerException") == 0, msg);
+            }
+        }
+
+        /* Direct trimToSize() payload reclamation check + tight-arena GC stress. */
+        size_t w21_cap = 16384U;
+        uint8_t *w21_buf = (uint8_t *)malloc(w21_cap);
+        CHECK(w21_buf != NULL, "malloc w21 gc stress arena");
+        if (w21_buf != NULL) {
+            static jvm_vm_t w21vm;
+            static jvm_class_t w21c;
+            CHECK(jvm_vm_init(&w21vm, w21_buf, w21_cap, NULL) == JVM_OK, "w21vm init");
+            CHECK(load_class(&w21vm, &w21c, g_class_Wave21Test, sizeof(g_class_Wave21Test)) == 0,
+                  "w21vm load Wave21Test");
+
+            size_t used_before = w21vm.arena.used;
+            rc = jvm_vm_invoke_static(&w21vm, "Wave21Test", "sbTrimReclaimCheck", "()I", NULL, 0, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 8,
+                  "Wave21Test.sbTrimReclaimCheck() == 8");
+            CHECK(w21vm.gc_runs == 0U && w21vm.bytes_allocated == 520U &&
+                  w21vm.bytes_reclaimed == 504U && w21vm.free_count == 0U &&
+                  w21vm.arena.used == used_before + 16U,
+                  "trimToSize reclaimed 504 unused payload bytes and rolled back arena tail");
+
+            (void)jvm_vm_gc(&w21vm);
+            CHECK(w21vm.objs_used == 0U && w21vm.free_count == 0U &&
+                  w21vm.bytes_reclaimed == w21vm.bytes_allocated &&
+                  w21vm.arena.used == used_before,
+                  "w21vm reclaimed remaining 16 bytes after GC");
+
+            /* Mid-arena trimToSize puts unused tail into free_list and GC coalesces 100%. */
+            uint64_t alloc_before = w21vm.bytes_allocated;
+            uint64_t recl_before = w21vm.bytes_reclaimed;
+            rc = jvm_vm_invoke_static(&w21vm, "Wave21Test", "sbTrimMidArenaCheck", "()I", NULL, 0, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 8,
+                  "Wave21Test.sbTrimMidArenaCheck() == 8");
+            CHECK(w21vm.gc_runs == 1U &&
+                  w21vm.bytes_allocated - alloc_before == 520U &&
+                  w21vm.bytes_reclaimed - recl_before == 504U &&
+                  w21vm.free_count == 1U,
+                  "trimToSize mid-arena freed 504 bytes into free_list");
+
+            (void)jvm_vm_gc(&w21vm);
+            CHECK(w21vm.objs_used == 0U && w21vm.free_count == 0U &&
+                  w21vm.bytes_reclaimed == w21vm.bytes_allocated &&
+                  w21vm.arena.used == used_before,
+                  "w21vm mid-arena coalesced 100% after GC");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 200;
+            rc = jvm_vm_invoke_static(&w21vm, "Wave21Test", "wave21GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 20100,
+                  "wave21GcStress(200) == 20100");
+            CHECK(w21vm.gc_runs > 0U, "wave21GcStress triggered GC");
+            CHECK(w21vm.bytes_allocated > w21_cap, "wave21GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w21vm);
+            CHECK(w21vm.objs_used == 0U && w21vm.free_count == 0U &&
+                  w21vm.bytes_reclaimed == w21vm.bytes_allocated,
+                  "w21vm wave21GcStress reclaimed 100% of slots and payload bytes");
+            free(w21_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
