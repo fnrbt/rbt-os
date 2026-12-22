@@ -238,7 +238,7 @@ let mdGmbusWrite1 (addr: int) (v: int) =
 
 // Indexed read of 128 bytes from 0x50 at `index` into the slot.
 let mdGmbusRead128 (slot: int) (dst: int) (index: int) =
-    if slot < 0 || slot >= mdEdidLen.Length || dst < 0 || dst + 128 > mdEdidMax || index < 0 || index > 128 then 0
+    if slot < 0 || slot >= mdEdidLen.Length || dst < 0 || dst > mdEdidMax - 128 || index < 0 || index > 128 then 0
     else
     intelWr (regGmbus1 * 1<regoff>) (gmSwRdy ||| gmCycleIndex ||| gmCycleWait ||| (128 <<< 16) ||| (index <<< 8) ||| (0x50 <<< 1) ||| 1)
     let mutable ok = 1

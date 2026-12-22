@@ -300,6 +300,8 @@ let mdCdclkPllOff () =
     mdCdclkVco <- 0
 
 let mdCdclkPllOn (ratio: int) =
+    if ratio <= 0 || mdRefKHz <= 0 then 0
+    else
     intelWr (regCdclkPll * 1<regoff>) ratio
     intelWr (regCdclkPll * 1<regoff>) (ratio ||| (mdBit 31))
     let ok = mdWait regCdclkPll (mdBit 30) (mdBit 30) 1000
@@ -310,6 +312,8 @@ let mdCdclkPllOn (ratio: int) =
 // enable (bit 28, CDCLK_PLL_ENABLE_CRAWL), wait lock + crawl done (bit 27),
 // then clear the crawl enable.
 let mdCdclkCrawl (ratio: int) =
+    if ratio <= 0 || mdRefKHz <= 0 then 0
+    else
     intelWr (regCdclkPll * 1<regoff>) (ratio ||| (mdBit 31))
     intelWr (regCdclkPll * 1<regoff>) (ratio ||| (mdBit 31) ||| (mdBit 28))
     let ok = mdWait regCdclkPll ((mdBit 30) ||| (mdBit 27)) ((mdBit 30) ||| (mdBit 27)) 1000
@@ -505,7 +509,7 @@ let mdIrqReset (imr: int) (ier: int) (iir: int) =
 
 let mdIrqInit () =
     intelWr (regDispIntCtl * 1<regoff>) 0
-    let pipes = (mdI ()).Pipes
+    let pipes = gpuMin 4 (mdI ()).Pipes
     let mutable p = 0
     while p < pipes do
         mdIrqReset (0x44404 + p * 0x10) (0x4440C + p * 0x10) (0x44408 + p * 0x10)

@@ -95,7 +95,7 @@ let adEdid (s: int) (i: int) = mdEdidAt s i
 let adCtaBlock (s: int) =
     if s < 0 || s >= mdEdidLen.Length then -1
     else
-    let n = mdEdidLen.[s] / 128
+    let n = (gpuMin mdEdidMax mdEdidLen.[s]) / 128
     let mutable b = -1
     let mutable k = 1
     while k < n do

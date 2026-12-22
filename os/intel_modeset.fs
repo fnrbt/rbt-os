@@ -367,19 +367,20 @@ let mdPlaneOff (p: int) =
 // Pipe / transcoder.
 // ----------------------------------------------------------------------------
 let mdTimings (s: int) (p: int) (m: int) =
-    let ha = mdModeAt s m mfHact
-    let ht = mdModeAt s m mfHtot
-    let va = mdModeAt s m mfVact
-    let vt = mdModeAt s m mfVtot
-    if mdHas featSetCtxLatency = 1 then intelWr ((regTr 0x6007C p) * 1<regoff>) 0          // TRANS_SET_CONTEXT_LATENCY
-    intelWr ((mdTrReg s p 0x60028) * 1<regoff>) 0                           // VSYNCSHIFT
-    intelWr ((mdTrReg s p 0x60000) * 1<regoff>) (((ht - 1) <<< 16) ||| (ha - 1))
-    intelWr ((mdTrReg s p 0x60004) * 1<regoff>) (((ht - 1) <<< 16) ||| (ha - 1))
-    intelWr ((mdTrReg s p 0x60008) * 1<regoff>) (((mdModeAt s m mfHse - 1) <<< 16) ||| (mdModeAt s m mfHss - 1))
-    intelWr ((mdTrReg s p 0x6000C) * 1<regoff>) (((vt - 1) <<< 16) ||| (va - 1))
-    intelWr ((mdTrReg s p 0x60010) * 1<regoff>) (((vt - 1) <<< 16) ||| (if mdHas featVblankStartZero = 1 then 0 else va - 1))
-    intelWr ((mdTrReg s p 0x60014) * 1<regoff>) (((mdModeAt s m mfVse - 1) <<< 16) ||| (mdModeAt s m mfVss - 1))
-    if mdSlotIsEdpTrans s = 0 then intelWr ((regTr 0x6002C p) * 1<regoff>) 0 // TRANS_MULT (not on TRANSCODER_EDP)
+    if s >= 0 && s < moSlots () && p >= 0 && p < 4 then
+        let ha = mdModeAt s m mfHact
+        let ht = mdModeAt s m mfHtot
+        let va = mdModeAt s m mfVact
+        let vt = mdModeAt s m mfVtot
+        if mdHas featSetCtxLatency = 1 then intelWr ((regTr 0x6007C p) * 1<regoff>) 0          // TRANS_SET_CONTEXT_LATENCY
+        intelWr ((mdTrReg s p 0x60028) * 1<regoff>) 0                           // VSYNCSHIFT
+        intelWr ((mdTrReg s p 0x60000) * 1<regoff>) (((ht - 1) <<< 16) ||| (ha - 1))
+        intelWr ((mdTrReg s p 0x60004) * 1<regoff>) (((ht - 1) <<< 16) ||| (ha - 1))
+        intelWr ((mdTrReg s p 0x60008) * 1<regoff>) (((mdModeAt s m mfHse - 1) <<< 16) ||| (mdModeAt s m mfHss - 1))
+        intelWr ((mdTrReg s p 0x6000C) * 1<regoff>) (((vt - 1) <<< 16) ||| (va - 1))
+        intelWr ((mdTrReg s p 0x60010) * 1<regoff>) (((vt - 1) <<< 16) ||| (if mdHas featVblankStartZero = 1 then 0 else va - 1))
+        intelWr ((mdTrReg s p 0x60014) * 1<regoff>) (((mdModeAt s m mfVse - 1) <<< 16) ||| (mdModeAt s m mfVss - 1))
+        if mdSlotIsEdpTrans s = 0 then intelWr ((regTr 0x6002C p) * 1<regoff>) 0 // TRANS_MULT (not on TRANSCODER_EDP)
 
 // Output CSC for limited-range RGB: 219/255 gain (0x0DB0 in 1.3.12 form
 // = 0.8555), +16 post offset (0x100 in 0.12), as i915 ilk_csc_limited_range.
@@ -437,30 +438,33 @@ let mdFuncCtl (s: int) (m: int) =
     else bse ||| IntelScanout.hdmiScrambleBits ver true (moScramble.[s] = 1)
 
 let mdTransOn (s: int) (p: int) (m: int) =
-    intelWr ((mdTrReg s p 0x60404) * 1<regoff>) 0                           // FUNC_CTL2
-    intelWr ((mdTrReg s p 0x60400) * 1<regoff>) ((1 <<< 31) ||| (mdFuncCtl s m))
-    if mdHas featPipeArbCtl = 1 then intelWr ((regPipeArbCtl p) * 1<regoff>) (1 <<< 13)
-    let conf = mdTransConfReg s p
-    intelWr (conf * 1<regoff>) (1 <<< 31)
-    let _ = mdWait conf (1 <<< 30) (1 <<< 30) 100000
-    ()
+    if s >= 0 && s < moSlots () && p >= 0 && p < 4 then
+        intelWr ((mdTrReg s p 0x60404) * 1<regoff>) 0                           // FUNC_CTL2
+        intelWr ((mdTrReg s p 0x60400) * 1<regoff>) ((1 <<< 31) ||| (mdFuncCtl s m))
+        if mdHas featPipeArbCtl = 1 then intelWr ((regPipeArbCtl p) * 1<regoff>) (1 <<< 13)
+        let conf = mdTransConfReg s p
+        if conf >= 0 then
+            intelWr (conf * 1<regoff>) (1 <<< 31)
+            let _ = mdWait conf (1 <<< 30) (1 <<< 30) 100000
+            ()
 
 // DP M/N (intel_link_compute_m_n): data = pixel * 24 bpp : link * lanes * 8
 // with N = 0x8000000 reduced to 24 bits; link = pixel : link with N 0x80000.
 let mdDpMn (s: int) (p: int) =
-    let struct (dm, dn, linkM, linkN) = IntelScanout.dpMn24 mpClk.[p] moRate.[s] moLanes.[s]
-    intelWr ((mdTrReg s p 0x60030) * 1<regoff>) dm
-    intelWr ((mdTrReg s p 0x60034) * 1<regoff>) dn
-    intelWr ((mdTrReg s p 0x60040) * 1<regoff>) linkM
-    intelWr ((mdTrReg s p 0x60044) * 1<regoff>) linkN
-    // MSA MISC: synchronous clock, 8 bpc, CEA limited range flag
-    intelWr ((mdTrReg s p 0x60410) * 1<regoff>) (0x21 ||| (if moLimited.[s] = 1 then 8 else 0))
+    if s >= 0 && s < moSlots () && p >= 0 && p < 4 then
+        let struct (dm, dn, linkM, linkN) = IntelScanout.dpMn24 mpClk.[p] moRate.[s] moLanes.[s]
+        intelWr ((mdTrReg s p 0x60030) * 1<regoff>) dm
+        intelWr ((mdTrReg s p 0x60034) * 1<regoff>) dn
+        intelWr ((mdTrReg s p 0x60040) * 1<regoff>) linkM
+        intelWr ((mdTrReg s p 0x60044) * 1<regoff>) linkN
+        // MSA MISC: synchronous clock, 8 bpc, CEA limited range flag
+        intelWr ((mdTrReg s p 0x60410) * 1<regoff>) (0x21 ||| (if moLimited.[s] = 1 then 8 else 0))
 
 // Read-only check verifying DisplayAudio's cached DP link rate matches the
 // trained link rate (moRate.[s]) and yields a valid Maud/Naud pair.
 // Returns 1 when matched/valid (or not an active DP audio slot), 0 on mismatch.
 let mdDpAudioLinkCheck (audio: DisplayAudio) (s: int) (p: int) =
-    if p >= 0 && p < 4 && moIsDp s = 1 && audio.Slots.[p] = s then
+    if s >= 0 && s < moSlots () && p >= 0 && p < 4 && moIsDp s = 1 && audio.Slots.[p] = s then
         let struct (cachedRate, audioRate, maud, _) = mdAudioDpMaudCheck audio p
         let liveRate = moRate.[s]
         if cachedRate = liveRate && IntelScanout.isValidDpAudioLinkRate liveRate
@@ -694,13 +698,16 @@ let mdWriteAvi (t: int) =
             w <- w + 1
 
 let mdInfoframes (s: int) (p: int) =
-    if moKind.[s] = 2 then
-        intelWr ((0x60210 + p * 0x1000) * 1<regoff>) 0             // GCP data
-        intelWr ((regDipCtl p) * 1<regoff>) (1 <<< 16)              // GCP
-        mdAviBuild s
-        mdWriteAvi p
-        intelWr ((regDipCtl p) * 1<regoff>) ((1 <<< 16) ||| (1 <<< 12))
-    else intelWr ((mdTrReg s p 0x60200) * 1<regoff>) 0
+    if s >= 0 && s < moSlots () && p >= 0 && p < 4 then
+        if moKind.[s] = 2 then
+            intelWr ((0x60210 + p * 0x1000) * 1<regoff>) 0             // GCP data
+            intelWr ((regDipCtl p) * 1<regoff>) (1 <<< 16)              // GCP
+            mdAviBuild s
+            mdWriteAvi p
+            intelWr ((regDipCtl p) * 1<regoff>) ((1 <<< 16) ||| (1 <<< 12))
+        else
+            let dip = mdTrReg s p 0x60200
+            if dip >= 0 then intelWr (dip * 1<regoff>) 0
 
 // SCDC TMDS_Config (0x20): scrambling enable + 1/40 bit clock ratio.
 let mdScdcWrite (pin: int) (off: int) (v: int) =
@@ -792,20 +799,21 @@ let mdLogEnable (s: int) (p: int) (m: int) (ok: int) =
     if ok = 1 then putS " ON\n" else putS " FAILED\n"
 
 let mdEnableOn (s: int) (p: int) (m: int) =
-    mpSlot.[p] <- s
-    mpW.[p] <- mdModeAt s m mfHact
-    mpH.[p] <- mdModeAt s m mfVact
-    mpClk.[p] <- mdModeClk s m
-    moPipe.[s] <- p
-    moMode.[s] <- m
-    moVic.[s] <- mdFindVic s m
-    moLimited.[s] <- if moKind.[s] <> 3 && moKind.[s] <> 4 && moVic.[s] > 1 then 1 else 0
-    if moIsDp s = 0 then moRate.[s] <- mdModeClk s m
-    moScramble.[s] <- if moIsDp s = 0 && (mdI ()).DisplayVer >= 10 && moRate.[s] > 340000 then 1 else 0
-    let pw = mdPipeWellOn p
-    if pw = 0 then putS "[MODESET] pipe power well TIMEOUT\n"
-    mdEnsureCdclk mpClk.[p] moRate.[s]
-    mdDdbUpdate (mdActiveMask ()) p
+    if s >= 0 && s < moSlots () && p >= 0 && p < 4 then
+        mpSlot.[p] <- s
+        mpW.[p] <- mdModeAt s m mfHact
+        mpH.[p] <- mdModeAt s m mfVact
+        mpClk.[p] <- mdModeClk s m
+        moPipe.[s] <- p
+        moMode.[s] <- m
+        moVic.[s] <- mdFindVic s m
+        moLimited.[s] <- if moKind.[s] <> 3 && moKind.[s] <> 4 && moVic.[s] > 1 then 1 else 0
+        if moIsDp s = 0 then moRate.[s] <- mdModeClk s m
+        moScramble.[s] <- if moIsDp s = 0 && (mdI ()).DisplayVer >= 10 && moRate.[s] > 340000 then 1 else 0
+        let pw = mdPipeWellOn p
+        if pw = 0 then putS "[MODESET] pipe power well TIMEOUT\n"
+        mdEnsureCdclk mpClk.[p] moRate.[s]
+        mdDdbUpdate (mdActiveMask ()) p
 
 let private mdEnableDpAll (audio: DisplayAudio) (s: int) (p: int) (m: int) (retrain: bool) =
     if moKind.[s] = 4 then mdEdpPanelOn ()

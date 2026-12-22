@@ -32,8 +32,12 @@ let mdSinkScdc : int[] = Array.zeroCreate 8
 let mdSinkCta : int[] = Array.zeroCreate 8
 let mdSinkYcc : int[] = Array.zeroCreate 8
 
-let mdModeAt (slot: int) (m: int) (f: int) = mdModes.[(slot * mdModesMax + m) * mfN + f]
-let mdModeSet (slot: int) (m: int) (f: int) (v: int) = mdModes.[(slot * mdModesMax + m) * mfN + f] <- v
+let mdModeAt (slot: int) (m: int) (f: int) =
+    if slot < 0 || slot >= mdModeCount.Length || m < 0 || m >= mdModesMax || f < 0 || f >= mfN then 0
+    else mdModes.[(slot * mdModesMax + m) * mfN + f]
+let mdModeSet (slot: int) (m: int) (f: int) (v: int) =
+    if slot >= 0 && slot < mdModeCount.Length && m >= 0 && m < mdModesMax && f >= 0 && f < mfN then
+        mdModes.[(slot * mdModesMax + m) * mfN + f] <- v
 
 // Append a mode unless an identical one is already listed.
 let mdModeSame (slot: int) (m: int) (clk: int) (ha: int) (va: int) (ht: int) (vt: int) =
@@ -116,7 +120,7 @@ let mdAddVic (slot: int) (vic: int) =
 
 // Vendor-specific data block: HDMI 1.4 (00-0C-03) or HDMI Forum (C4-5D-D8).
 let mdParseVsdb (slot: int) (o: int) (len: int) =
-    if len >= 3 then
+    if slot >= 0 && slot < mdSinkHdmi.Length && o >= 0 && len >= 3 then
         let oui = (mdE slot (o + 1)) ||| ((mdE slot (o + 2)) <<< 8) ||| ((mdE slot (o + 3)) <<< 16)
         if oui = 0x000C03 then mdSinkHdmi.[slot] <- 1
         if oui = 0xC45DD8 && len >= 6 then
@@ -125,33 +129,34 @@ let mdParseVsdb (slot: int) (o: int) (len: int) =
 
 // CTA extension block at byte offset `b`.
 let mdParseCta (slot: int) (b: int) =
-    mdSinkCta.[slot] <- 1
-    let d = mdE slot (b + 2)
-    if d >= 4 && d <= 127 then
-        if (mdE slot (b + 3)) &&& 0x30 <> 0 then mdSinkYcc.[slot] <- 1
-        let dataEnd = b + d
-        let mutable o = b + 4
-        while o < dataEnd do
-            let hdr = mdE slot o
-            let tag = hdr >>> 5
-            let len = hdr &&& 0x1F
-            if o + 1 + len > dataEnd then
-                o <- dataEnd
-            else
-                if tag = 2 then
-                    let mutable k = 1
-                    while k <= len do
-                        let svd = mdE slot (o + k)
-                        let vic = if svd >= 129 && svd <= 192 then svd &&& 0x7F else svd
-                        mdAddVic slot vic
-                        k <- k + 1
-                if tag = 3 then mdParseVsdb slot o len
-                o <- o + 1 + len
-        // DTDs from offset d up to the checksum.
-        let mutable t = dataEnd
-        while t + 18 <= b + 127 do
-            mdParseDtd slot t 0
-            t <- t + 18
+    if slot >= 0 && slot < mdSinkCta.Length && b >= 0 then
+        mdSinkCta.[slot] <- 1
+        let d = mdE slot (b + 2)
+        if d >= 4 && d <= 127 then
+            if (mdE slot (b + 3)) &&& 0x30 <> 0 then mdSinkYcc.[slot] <- 1
+            let dataEnd = b + d
+            let mutable o = b + 4
+            while o < dataEnd do
+                let hdr = mdE slot o
+                let tag = hdr >>> 5
+                let len = hdr &&& 0x1F
+                if o + 1 + len > dataEnd then
+                    o <- dataEnd
+                else
+                    if tag = 2 then
+                        let mutable k = 1
+                        while k <= len do
+                            let svd = mdE slot (o + k)
+                            let vic = if svd >= 129 && svd <= 192 then svd &&& 0x7F else svd
+                            mdAddVic slot vic
+                            k <- k + 1
+                    if tag = 3 then mdParseVsdb slot o len
+                    o <- o + 1 + len
+            // DTDs from offset d up to the checksum.
+            let mutable t = dataEnd
+            while t + 18 <= b + 127 do
+                mdParseDtd slot t 0
+                t <- t + 18
 
 // DisplayID type I (0x03, 20 bytes) and type VII (0x22, 20 bytes) timings.
 let mdDid16 (slot: int) (o: int) = (mdE slot o) ||| (((mdE slot (o + 1)) &&& 0x7F) <<< 8)
@@ -177,23 +182,24 @@ let mdAddDid (slot: int) (o: int) (unitKHz: int) =
 // DisplayID extension (tag 0x70): section at b+1, data blocks after a
 // 5-byte section header.
 let mdParseDisplayId (slot: int) (b: int) =
-    let s = b + 1
-    let secLen = mdE slot (s + 1)
-    let mutable o = s + 4
-    let e = gpuMin (s + 4 + secLen) (b + 127)
-    while o + 3 <= e do
-        let tag = mdE slot o
-        let len = mdE slot (o + 2)
-        if o + 3 + len > e then
-            o <- e
-        else
-            if tag = 0x03 || tag = 0x22 then
-                let mutable k = 0
-                while k + 20 <= len do
-                    // type I pixel clock unit 10 kHz; type VII 1 kHz
-                    mdAddDid slot (o + 3 + k) (if tag = 0x03 then 10 else 1)
-                    k <- k + 20
-            o <- o + 3 + len
+    if slot >= 0 && slot < mdEdidLen.Length && b >= 0 then
+        let s = b + 1
+        let secLen = mdE slot (s + 1)
+        let mutable o = s + 4
+        let e = gpuMin (s + 4 + secLen) (b + 127)
+        while o + 3 <= e do
+            let tag = mdE slot o
+            let len = mdE slot (o + 2)
+            if o + 3 + len > e then
+                o <- e
+            else
+                if tag = 0x03 || tag = 0x22 then
+                    let mutable k = 0
+                    while k + 20 <= len do
+                        // type I pixel clock unit 10 kHz; type VII 1 kHz
+                        mdAddDid slot (o + 3 + k) (if tag = 0x03 then 10 else 1)
+                        k <- k + 20
+                o <- o + 3 + len
 
 let mdParseEdid (slot: int) =
     if slot >= 0 && slot < mdEdidLen.Length then
@@ -248,22 +254,23 @@ let mdLogMode (slot: int) (m: int) =
     putS "kHz"
 
 let mdLogModes (slot: int) =
-    putS "[MODESET] EDID "
-    putd mdEdidLen.[slot]
-    putS " bytes, "
-    putd mdModeCount.[slot]
-    putS " modes"
-    if mdSinkHdmi.[slot] = 1 then putS ", HDMI" else putS ""
-    if mdSinkMaxTmds.[slot] > 0 then
-        putS " max TMDS "
-        putd mdSinkMaxTmds.[slot]
-        putS "kHz"
-    if mdSinkScdc.[slot] = 1 then putS " SCDC" else putS ""
-    putS ":"
-    let mutable i = 0
-    while i < mdModeCount.[slot] do
-        putc 32
-        mdLogMode slot i
-        if (mdModeAt slot i mfFlags) &&& 4 <> 0 then putc 42
-        i <- i + 1
-    nl ()
+    if slot >= 0 && slot < mdEdidLen.Length then
+        putS "[MODESET] EDID "
+        putd mdEdidLen.[slot]
+        putS " bytes, "
+        putd mdModeCount.[slot]
+        putS " modes"
+        if mdSinkHdmi.[slot] = 1 then putS ", HDMI" else putS ""
+        if mdSinkMaxTmds.[slot] > 0 then
+            putS " max TMDS "
+            putd mdSinkMaxTmds.[slot]
+            putS "kHz"
+        if mdSinkScdc.[slot] = 1 then putS " SCDC" else putS ""
+        putS ":"
+        let mutable i = 0
+        while i < mdModeCount.[slot] do
+            putc 32
+            mdLogMode slot i
+            if (mdModeAt slot i mfFlags) &&& 4 <> 0 then putc 42
+            i <- i + 1
+        nl ()

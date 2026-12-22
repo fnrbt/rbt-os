@@ -48,7 +48,7 @@ let moRateSel : int[] = [| -1; -1; -1; -1; -1; -1; -1; -1 |]
 let moEdpRates : int[] = Array.zeroCreate (8 * 8)
 let moTrainFails : int[] = Array.zeroCreate 8
 
-let moIsDp (s: int) = if moKind.[s] = 1 || moKind.[s] = 4 then 1 else 0
+let moIsDp (s: int) = if s >= 0 && s < moKind.Length && (moKind.[s] = 1 || moKind.[s] = 4) then 1 else 0
 
 let mdPutSlot (s: int) =
     putS "port "
@@ -103,7 +103,8 @@ let mdReadDpcd (s: int) =
                 let aCtl = intelRd (0x64000 * 1<regoff>)
                 gpuMin l0 (IntelScanout.sklDdiAPortMaxLanes (mdI ()).DisplayVer port aCtl)
             else l0
-        if moIsTc s = 1 then gpuMin l1 tcLanes.[moTc s] else l1
+        let tc = moTc s
+        if moIsTc s = 1 && tc >= 0 && tc < tcLanes.Length then gpuMin l1 tcLanes.[tc] else l1
     if maxLanes < 1 then
         mdClearDpcd s
         0
@@ -139,8 +140,11 @@ let mdLogDpcd (s: int) =
 
 // Platform cap on combo PHY DP: HBR3 (ADL-S/ADL-P combo ports), HBR2 (Gen9 SKL/KBL/CFL/WHL/CML).
 let mdSinkMaxRate (s: int) =
+    if s < 0 || s >= moMaxRate.Length then 0
+    else
     let r = moMaxRate.[s]
-    let r = if moRateSel.[s] >= 0 then gpuMax r (moEdpRates.[s * 8 + moRateSel.[s]]) else r
+    let sel = moRateSel.[s]
+    let r = if sel >= 0 && sel < 8 then gpuMax r (moEdpRates.[s * 8 + sel]) else r
     if mdHas featSklDpll = 1 then gpuMin r 540000 else r
 
 // Link config for pixel clock `clk` at 24 bpp.  Returns 1 if one fits.
@@ -150,12 +154,14 @@ let mdFits (clk: int) (rate: int) (lanes: int) =
 // Select the next SST configuration in rate/width order. A failed tuple does
 // not rule out a higher rate on fewer lanes (a bad lane can block x4 or x2).
 let mdPickSstLinkAfter (s: int) (clk: int) (maxRate: int) (maxLanes: int) (rate: int) (lanes: int) =
+    if s < 0 || s >= moRate.Length || maxRate <= 0 || maxLanes <= 0 then 0
+    else
     let mutable found = 0
     let mutable i = 0
     while found = 0 && i < mdRates.Length && mdRates.[i] <= maxRate do
         let r = mdRates.[i]
         if r >= rate && mdRateOk r = 1 then
-            let mutable l = if r = rate then lanes * 2 else 1
+            let mutable l = if r = rate then (if lanes > 0 then lanes * 2 else 1) else 1
             while found = 0 && l <= maxLanes do
                 if mdFits clk r l = 1 then
                     moRate.[s] <- r
@@ -166,7 +172,8 @@ let mdPickSstLinkAfter (s: int) (clk: int) (maxRate: int) (maxLanes: int) (rate:
     found
 
 let mdPickLink (s: int) (clk: int) (maxRate: int) (maxLanes: int) =
-    if moKind.[s] <> 4 then mdPickSstLinkAfter s clk maxRate maxLanes 0 0
+    if s < 0 || s >= moKind.Length then 0
+    elif moKind.[s] <> 4 then mdPickSstLinkAfter s clk maxRate maxLanes 0 0
     elif mdFits clk maxRate maxLanes = 0 then 0
     else
         moRate.[s] <- maxRate
@@ -223,7 +230,7 @@ let mdWriteLaneSet (s: int) =
 // LANE0_1_STATUS .. ADJUST_REQUEST_LANE2_3 (0x202..0x207) into mdSt.
 let mdSt : int[] = Array.zeroCreate 6
 let mdReadStatus (s: int) =
-    let n = mdDpcdRead (moPort s) 0x202 6
+    let n = if s >= 0 && s < moSlots () then mdDpcdRead (moPort s) 0x202 6 else -1
     let mutable i = 0
     while i < 6 do
         mdSt.[i] <- if n = 6 then mdRx.[1 + i] else 0
@@ -248,17 +255,19 @@ let mdEqDone (s: int) = if mdAllLanes s 7 = 1 && (mdSt.[2] &&& 1) = 1 then 1 els
 // Highest requested swing / pre-emphasis over the active lanes (the PHY has
 // one setting for all lanes, as intel_dp_get_adjust_train).
 let mdAdjust (s: int) =
-    let mutable vs = 0
-    let mutable pe = 0
-    let mutable l = 0
-    while l < moLanes.[s] do
-        let a = (mdSt.[4 + l / 2] >>> (4 * (l % 2))) &&& 0xF
-        vs <- gpuMax vs (a &&& 3)
-        pe <- gpuMax pe ((a >>> 2) &&& 3)
-        l <- l + 1
-    // DP caps the swing at the voltage allowed for the requested pre-emphasis.
-    mdVs <- gpuMin vs (3 - pe)
-    mdPe <- pe
+    if s >= 0 && s < moLanes.Length then
+        let count = gpuMin 4 moLanes.[s]
+        let mutable vs = 0
+        let mutable pe = 0
+        let mutable l = 0
+        while l < count do
+            let a = (mdSt.[4 + l / 2] >>> (4 * (l % 2))) &&& 0xF
+            vs <- gpuMax vs (a &&& 3)
+            pe <- gpuMax pe ((a >>> 2) &&& 3)
+            l <- l + 1
+        // DP caps the swing at the voltage allowed for the requested pre-emphasis.
+        mdVs <- gpuMin vs (3 - pe)
+        mdPe <- pe
 
 let mdCrDelay (s: int) = delayUs 100
 let mdEqDelay (s: int) =
