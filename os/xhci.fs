@@ -494,6 +494,33 @@ let xhciPortReady (ps: int) (resetChange: int) : bool =
         let ready = 2 ||| 1 ||| resetChange
         (ps &&& ((1 <<< 17) ||| ready)) = ready
 
+// Pure bulk/class transfer-splitting helpers (64 KiB boundary and TD Size).
+let xhciBoundary64k (addr: int64) : int =
+    65536 - int (addr &&& 0xFFFFL)
+
+let xhciBulkTrbCount (addr: int64) (len: int) (zlp: bool) : int =
+    if len <= 0 then (if zlp then 1 else 0)
+    else
+        let room = xhciBoundary64k addr
+        let extra =
+            if len <= room then 0
+            else (len - room - 1) / 65536 + 1
+        1 + extra + (if zlp then 1 else 0)
+
+let xhciBulkChunkLen (addr: int64) (remaining: int) : int =
+    if remaining <= 0 then 0
+    else min remaining (xhciBoundary64k addr)
+
+let xhciTdSize (totalLen: int) (posAfter: int) (maxPacket: int) (last: bool) : int =
+    if last || maxPacket <= 0 || totalLen <= 0 then 0
+    else
+        let packets = (totalLen - 1) / maxPacket + 1
+        let donePkts = if posAfter <= 0 then 0 else posAfter / maxPacket
+        let rem = packets - donePkts
+        if rem <= 0 then 0
+        elif rem > 31 then 31
+        else rem
+
 // --- Ring management ---
 let private xhciCmdPut (hc: Controller) (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
     let index = hc.cmdIndex
@@ -1411,7 +1438,7 @@ let private usbClsStop (hc: Controller) (m: int) (slot: int) (dci: int) =
         if cc = CC_SUCCESS then usbCeFlush hc (slot * 32 + dci) USB_ECANCELED
         usbClsDone m (usbCcStatus cc)
 
-let private usbClsBoundary (a: DmaAddr) = 65536 - int (dmaRaw a &&& 0xFFFFL)
+let private usbClsBoundary (a: DmaAddr) = xhciBoundary64k (dmaRaw a)
 
 let private usbClsNormal (hc: Controller) (slot: int) (dci: int) (a: DmaAddr) (len: int) (tdSize: int) (flags: int) (owned: bool) =
     xhciTrPutOwned hc slot dci (dmaLo32 a) (dmaHi32 a) (len ||| (tdSize <<< 17)) ((TRB_NORMAL <<< 10) ||| flags) owned
@@ -1429,9 +1456,8 @@ let private usbClsBulk (hc: Controller) (m: int) (slot: int) (dci: int) (out: bo
         if kIsNull data then usbClsDone m USB_EBADREQ
         else
             let a = dmaOfKva data
-            let room = usbClsBoundary a
-            let zlp = out && (kRd64 p 64<bytes> &&& 1L) <> 0L && len % maxPacket = 0
-            let trbs = 1 + (max 0 (len - room) + 65535) / 65536 + (if zlp then 1 else 0)
+            let zlp = out && maxPacket > 0 && (kRd64 p 64<bytes> &&& 1L) <> 0L && len % maxPacket = 0
+            let trbs = xhciBulkTrbCount (dmaRaw a) len zlp
             if not out && trbs <> 1 then usbClsDone m USB_EBADREQ
             else
                 let cc = usbClsEpReady hc slot dci
@@ -1444,11 +1470,11 @@ let private usbClsBulk (hc: Controller) (m: int) (slot: int) (dci: int) (out: bo
                     let mutable pos = 0
                     while pos < len do
                         let addr = dmaAdd a (int64 pos * 1L<bytes>)
-                        let n = min (len - pos) (usbClsBoundary addr)
+                        let n = xhciBulkChunkLen (dmaRaw addr) (len - pos)
                         let owned = pos <> 0 || trbs = 1
                         pos <- pos + n
                         let last = pos = len && not zlp
-                        let tds = if last then 0 else min 31 ((len + maxPacket - 1) / maxPacket - pos / maxPacket)
+                        let tds = xhciTdSize len pos maxPacket last
                         let flags = if last then 32 ||| (if out then 0 else 4) else 16
                         usbClsNormal hc slot dci addr n tds flags owned
                     if zlp then usbClsNormal hc slot dci (dmaOfDevice 0L) 0 0 32 true
@@ -2426,16 +2452,14 @@ let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len:
         let start = ringSlotK (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc key 1)
         let phase = xhciTrGet hc key 2
         let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-        let mps = ep.maxPacketSize * 1<bytes>
-        let packets = (len + mps - 1<bytes>) / mps
         let mutable offset = 0<bytes>
         while offset < len do
             let next = dmaAdd addr (int64 offset * 1L<bytes>)
-            let size = min (len - offset) (usbClsBoundary next * 1<bytes>)
+            let size = xhciBulkChunkLen (dmaRaw next) (int (len - offset)) * 1<bytes>
             let owned = offset <> 0<bytes>
             offset <- offset + size
             let last = offset = len
-            let tdSize = if last then 0 else min 31 (packets - offset / mps)
+            let tdSize = xhciTdSize (int len) (int offset) ep.maxPacketSize last
             usbClsNormal hc slot dci next (int size) tdSize (if last then 32 else 16) owned
         // Publish the complete chain before the controller can fetch its head.
         let ctrl = kRd32 start 12<bytes>
@@ -2446,11 +2470,23 @@ let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len:
     if cc = 0 then
         // The client may release its buffer as soon as we reply. Until the
         // timed-out endpoint is halted or stopped, the controller owns it.
-        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-        if ep.epState = 1 then
-            let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
-            if stopped <> CC_SUCCESS && ep.epState = 1 then
-                kernelPanic "xhci: timed-out storage endpoint did not stop"
+        // If the controller vanished (all-ones USBSTS), commands cannot
+        // complete; mark the device failed instead.
+        if isOnes32 (regRd32 hc.xhciOpBase 4<regoff>) then
+            let mutable dev = xhciDevice hc slot
+            dev.failed <- 1
+            putS "[XHCI] controller disconnected during storage timeout cleanup\n"
+        else
+            let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+            if ep.epState = 1 then
+                let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+                if stopped <> CC_SUCCESS && ep.epState = 1 then
+                    if isOnes32 (regRd32 hc.xhciOpBase 4<regoff>) then
+                        let mutable dev = xhciDevice hc slot
+                        dev.failed <- 1
+                        putS "[XHCI] controller disconnected during storage stop\n"
+                    else
+                        kernelPanic "xhci: timed-out storage endpoint did not stop"
     cc
 
 let private usbMscFault (hc: Controller) slot stage cc =

@@ -261,15 +261,17 @@ let private hdaWaitGctl (d: HdaState) (want: int) =
 
 // Link reset, then out of reset; codecs announce themselves in STATESTS
 let private hdaResetLink (d: HdaState) () =
-    if isOnes32 (hdaR32 d hdaGctl) then 0
+    let gctl0 = hdaR32 d hdaGctl
+    if isOnes32 gctl0 then 0
     else
         hdaW16 d hdaStatests 0x7FFF
-        hdaW32 d hdaGctl (hdaR32 d hdaGctl &&& ~~~1)
+        hdaW32 d hdaGctl (gctl0 &&& ~~~1)
         let a = hdaWaitGctl d 0
         spinUs 100L<us>
-        if a = 0 then 0
+        let gctl1 = hdaR32 d hdaGctl
+        if a = 0 || isOnes32 gctl1 then 0
         else
-            hdaW32 d hdaGctl (hdaR32 d hdaGctl ||| 1)
+            hdaW32 d hdaGctl (gctl1 ||| 1)
             let b = hdaWaitGctl d 1
             syncUntil Never (deadlineInUs 1000L<us>) |> ignore                  // >= 521 us for codecs to request an address
             let st = hdaR16 d hdaStatests
@@ -320,21 +322,40 @@ let private hdaSetupCorbRirb (d: HdaState) () =
                     hdaW32 d hdaGctl (gctl ||| 0x100)
                     1
 
+// Pure 256-entry CORB/RIRB pointer wrap and RIRBSTS clear-mask helpers.
+let hdaCorbNext (wpos: int) : int =
+    (wpos + 1) &&& 0xFF
+
+// Returns next RIRB read index (0..255), -1 if empty, -2 if disconnected.
+let hdaRirbNext (rawWp: int) (rpos: int) : int =
+    if isOnes32 rawWp || rawWp = 0xFFFF then -2
+    else
+        let wp = rawWp &&& 0xFF
+        let rp = rpos &&& 0xFF
+        if wp = rp then -1 else (rp + 1) &&& 0xFF
+
+// W1C clear mask for HDA RIRBSTS (bit 0 = RINTFL, bit 2 = RIRBOIS); 0 on disconnect.
+let hdaRirbStsClear (sts: int) : int =
+    if isOnes32 sts || sts = 0xFF then 0 else sts &&& 5
+
+// Pure circular DMA ring delta (pos - prev mod size), or -1 on disconnect/out-of-range.
+let hdaRingDelta (cur: int) (prev: int) (size: int) : int =
+    if size <= 0 || isOnes32 cur || isOnes32 prev then -1
+    elif cur < 0 || cur >= size || prev < 0 || prev >= size then -1
+    else (cur - prev + size) % size
+
 // Next RIRB entry, or 0 (response in the driver state).
 let private hdaRirbTake (d: HdaState) () =
-    let raw = hdaR16 d hdaRirbWp
-    if raw = 0xFFFF then 0
+    let next = hdaRirbNext (hdaR16 d hdaRirbWp) d.RirbRpos
+    if next < 0 then 0
     else
-        let wp = raw &&& 0xFF
-        if wp = d.RirbRpos then 0
-        else
-            dmaRmb ()
-            d.RirbRpos <- (d.RirbRpos + 1) &&& 0xFF
-            let e = 2048<bytes> + d.RirbRpos * 8<bytes>
-            let corb = dmaBufK d.Corb
-            d.RespVal <- sx32 (int64 (kRd32 corb e))
-            d.RespEx <- kRd32 corb (e + 4<bytes>)
-            1
+        dmaRmb ()
+        d.RirbRpos <- next
+        let e = 2048<bytes> + next * 8<bytes>
+        let corb = dmaBufK d.Corb
+        d.RespVal <- sx32 (int64 (kRd32 corb e))
+        d.RespEx <- kRd32 corb (e + 4<bytes>)
+        1
 
 let private hdaQueueUnsol (d: HdaState) (v: int) (ex: int) =
     if d.UnsolN < 16 then
@@ -351,7 +372,7 @@ let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: in
         let cmd =
             if verb < 16 then (cad <<< 28) ||| (nid <<< 20) ||| (verb <<< 16) ||| (payload &&& 0xFFFF)
             else (cad <<< 28) ||| (nid <<< 20) ||| ((verb &&& 0xFFF) <<< 8) ||| (payload &&& 0xFF)
-        d.CorbWpos <- (d.CorbWpos + 1) &&& 0xFF
+        d.CorbWpos <- hdaCorbNext d.CorbWpos
         kWr32 (dmaBufK d.Corb) (d.CorbWpos * 4<bytes>) cmd
         dmaWmb ()
         hdaW16 d hdaCorbWp d.CorbWpos
@@ -368,7 +389,9 @@ let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: in
                     pending <- false
             else spinUs 1L<us>
         if pending then d.VerbTimeouts <- d.VerbTimeouts + 1
-        if not gone then hdaW8 d hdaRirbSts 5
+        if not gone then
+            let rsts = hdaRirbStsClear (regRd8 d.Bar hdaRirbSts)
+            if rsts <> 0 then hdaW8 d hdaRirbSts rsts
         result
 
 let private hdaParam (d: HdaState) (cad: int) (nid: int) (p: int) = hdaVerb d cad nid 0xF00 p
@@ -1017,12 +1040,14 @@ let private stTrack (d: HdaState) (s: int) =
     // LPIB first: it only trails posbuf, so read in this order pos >= lpib
     let lpib = regRd32 (stBase d s) sdLpib
     let pos = stPos d s
-    let delta = (pos - (tg d (568 + s)) + stRingBytes) % stRingBytes
-    tsL d (570 + s) (tgL d (570 + s) + int64 delta)
-    ts d (568 + s) pos
-    let delay = (pos - lpib + stRingBytes) % stRingBytes
-    if delay > stRingBytes / 2 then ts d (552 + s) ((tg d (552 + s)) + 1)
-    elif delay / 4 > (tg d (550 + s)) then ts d (550 + s) (delay / 4)
+    let delta = hdaRingDelta pos (tg d (568 + s)) stRingBytes
+    if delta >= 0 then
+        tsL d (570 + s) (tgL d (570 + s) + int64 delta)
+        ts d (568 + s) pos
+    let delay = hdaRingDelta pos lpib stRingBytes
+    if delay >= 0 then
+        if delay > stRingBytes / 2 then ts d (552 + s) ((tg d (552 + s)) + 1)
+        elif delay / 4 > (tg d (550 + s)) then ts d (550 + s) (delay / 4)
 
 let private stService (d: HdaState) (s: int) =
     if (tg d (564 + s)) = 1 then
@@ -1058,8 +1083,8 @@ let private stService (d: HdaState) (s: int) =
             // drained once the LINK has sent the last byte: posbuf (DMA)
             // runs ahead by what still sits in the controller FIFO (pos -
             // LPIB); stopping on posbuf alone cuts the last FIFO's worth
-            let fifo = (stPos d 0 - regRd32 (stBase d 0) sdLpib + stRingBytes) % stRingBytes
-            if fifo > stRingBytes / 2 || moved - int64 fifo >= tgL d 572 then
+            let fifo = hdaRingDelta (stPos d 0) (regRd32 (stBase d 0) sdLpib) stRingBytes
+            if fifo < 0 || fifo > stRingBytes / 2 || moved - int64 fifo >= tgL d 572 then
                 let stopped = stStop d 0
                 pcmAck d.Client.Ack (if stopped = 0 then audCmdDrain else stopped)
 
@@ -1068,7 +1093,8 @@ let private hdaService (d: HdaState) () =
     // RIRB: unsolicited responses outside a verb
     while hdaRirbTake d () = 1 do
         if (d.RespEx &&& 0x10) <> 0 then hdaQueueUnsol d d.RespVal d.RespEx
-    if hdaR16 d hdaRirbWp <> 0xFFFF then hdaW8 d hdaRirbSts 5
+    let rsts = hdaRirbStsClear (regRd8 d.Bar hdaRirbSts)
+    if rsts <> 0 then hdaW8 d hdaRirbSts rsts
     let mutable checkJack = d.HpSense && not d.HpUnsol && deadlinePassed d.HpPoll
     for i = 0 to d.UnsolN - 1 do
         let u = tgL d (528 + i)
@@ -1278,7 +1304,9 @@ let private hdaProc (ports, display, bar, irq) =
                 if r = 1 then d.Irqs <- d.Irqs + 1
                 if (r >= audCmdStart && r < 0x1000) || r >= pcmTimedStart then hdaCommand d r
                 let sts = hdaR32 d hdaIntsts
-                if not (isOnes32 sts) && sts <> 0 then hdaW8 d hdaRirbSts 5
+                if not (isOnes32 sts) && sts <> 0 then
+                    let rsts = hdaRirbStsClear (regRd8 d.Bar hdaRirbSts)
+                    if rsts <> 0 then hdaW8 d hdaRirbSts rsts
                 hdaService d ()
 
 let hdaBoot ports display bdf device =

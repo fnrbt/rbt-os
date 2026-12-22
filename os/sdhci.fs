@@ -45,16 +45,26 @@ let private sdStop host =
 
 // Clock divider encoding is half the divisor; zero bypasses the divider.
 // v1/v2 allow powers of two only. v3+ have two more bits and any even divisor.
-let private sdSetClock host version baseKhz targetKhz =
-    let mutable divisor = 1
-    while divisor * targetKhz < baseKhz do
-        if version < 2 then divisor <- divisor * 2
-        elif divisor = 1 then divisor <- 2
-        else divisor <- divisor + 2
-    if divisor > (if version < 2 then 256 else 2046) then false
+// Returns the encoded 16-bit Clock Control value (with Internal Clock Enable),
+// or -1 on invalid parameters or unsupported divisor.
+let sdClockEncode (version: int) (baseKhz: int) (targetKhz: int) : int =
+    if version < 0 || version > 5 || baseKhz <= 0 || targetKhz <= 0 then -1
     else
-        let half = divisor / 2
-        let clock = ((half &&& 255) <<< 8) ||| ((half >>> 8) <<< 6) ||| 1
+        let maxDiv = if version < 2 then 256 else 2046
+        let mutable divisor = 1
+        while divisor <= maxDiv && int64 divisor * int64 targetKhz < int64 baseKhz do
+            if version < 2 then divisor <- divisor * 2
+            elif divisor = 1 then divisor <- 2
+            else divisor <- divisor + 2
+        if divisor > maxDiv then -1
+        else
+            let half = divisor / 2
+            ((half &&& 255) <<< 8) ||| ((half >>> 8) <<< 6) ||| 1
+
+let private sdSetClock host version baseKhz targetKhz =
+    let clock = sdClockEncode version baseKhz targetKhz
+    if clock < 0 || isOnes32 (regRd32 host sdState) then false
+    else
         regWr16 host sdClock 0
         regWr16 host sdClock clock
         if waitMatched (regWait32 host sdClock 2 2 (deadlineInMs 20L<ms>)) then
@@ -62,16 +72,27 @@ let private sdSetClock host version baseKhz targetKhz =
             true
         else false
 
+// Classify an SDHCI Normal/Error Interrupt Status snapshot for `event`.
+// Returns 1 = event matched cleanly, 0 = still pending, -1 = error/removed/disconnect.
+// (sdError = 0x8000, sdRemoved = 0x80 -> 0x8080.)
+let sdWaitState (status: int) (event: int) : int =
+    if isOnes32 status then -1
+    else
+        let bits = status &&& (event ||| 0x8080)
+        if bits = 0 then 0
+        elif bits = event then 1
+        else -1
+
 // Interrupt status latches even though IRQ signalling is disabled. Only ack
 // the consumed event: data-ready can arrive with command-complete. Never ack
 // removal during I/O, even if the slot already contains another card.
 let private sdWait host event =
     let limit = deadlineInMs 500L<ms>
-    let mutable status = regRd32 host sdStatus
-    while status &&& (event ||| sdError ||| sdRemoved) = 0 && not (deadlinePassed limit) do
+    let mutable st = sdWaitState (regRd32 host sdStatus) event
+    while st = 0 && not (deadlinePassed limit) do
         cpuRelax ()
-        status <- regRd32 host sdStatus
-    if status &&& (event ||| sdError ||| sdRemoved) <> event then false
+        st <- sdWaitState (regRd32 host sdStatus) event
+    if st <> 1 then false
     else
         regWr16 host sdStatus event
         true
@@ -102,18 +123,34 @@ let private sdResetLines host =
             regWr32 host sdStatus 0x007F0033
             sdCardLive host && regRd32 host sdStatus &&& sdError = 0
 
+// SD/MMC OCR ready check: rejects disconnect (-1), busy (bit 31=0), or mismatched voltage window.
+let sdOcrReady (ocr: int) (window: int) : bool =
+    not (isOnes32 ocr) && ocr &&& 0x80000000 <> 0 && ocr &&& window <> 0
+
+// Retry only plain transport timeout/CRC/end-bit errors with no removal, ADMA/current, or disconnect bits.
+let sdReadRetryable (status: int) : bool =
+    not (isOnes32 status) && status &&& 0x00770000 <> 0 && status &&& 0xFF880080 = 0
+
 // SD ACMD41 or MMC CMD1: request high capacity without voltage switching.
 let private sdPowerUp host window mmc =
     let limit = deadlineInMs 1100L<ms>
     let mutable ocr = 0
     let mutable ok = true
     while ok && ocr &&& 0x80000000 = 0 && not (deadlinePassed limit) do
-        ok <- (mmc || (sdCardCommand host 55 0 sdR1 && regRd32 host sdResponse &&& 0x20 <> 0)) &&
-              sdCommand host (if mmc then 1 else 41) (0x40000000 ||| window) sdR3
+        let appOk =
+            if mmc then true
+            elif not (sdCardCommand host 55 0 sdR1) then false
+            else
+                let r1 = regRd32 host sdResponse
+                not (isOnes32 r1) && r1 &&& 0x20 <> 0
+        ok <- appOk && sdCommand host (if mmc then 1 else 41) (0x40000000 ||| window) sdR3
         if ok then
-            ocr <- regRd32 host sdResponse
-            if ocr &&& 0x80000000 = 0 then spinUs 10000L<us>
-    if ok && ocr &&& 0x80000000 <> 0 && ocr &&& window <> 0 then ocr else 0
+            let raw = regRd32 host sdResponse
+            if isOnes32 raw then ok <- false
+            else
+                ocr <- raw
+                if ocr &&& 0x80000000 = 0 then spinUs 10000L<us>
+    if ok && sdOcrReady ocr window then ocr else 0
 
 // Pure CSD/CID parsers over SDHCI 120-bit R2 words (SDHCI omits CRC7 + end bit,
 // so spec bit b sits at response bit b - 8).
@@ -255,7 +292,7 @@ let private sdTransfer host (card: SdCard) write lba data =
             // One retry only for transport timeout/CRC/end-bit errors on the
             // same selected card. No power cycle, reselect or write replay.
             let status = regRd32 host sdStatus
-            status &&& 0x00770000 <> 0 && status &&& 0xFF880080 = 0 &&
+            sdReadRetryable status &&
             sdPresent host && sdResetLines host && sdReady host card.Rca && sdReadBlock host 17 arg data
     elif not (sdCardCommand host 24 arg (sdR1 ||| sdData) && sdWait host sdWriteReady) then false
     else
