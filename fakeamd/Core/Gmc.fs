@@ -370,11 +370,18 @@ type internal TcAtomic(ctx: Ctx) =
         let size = if wide then 8 else 4
         let code = op &&& 0x1Fu
         if (code <> 7u && code <> 8u && (code < 0xFu || code > 0x19u)) ||
-           (command <> 0u && not (command = 1u && code = 8u)) ||
-           addr &&& uint64 (size - 1) <> 0UL then
+           (command <> 0u && not (command = 1u && code = 8u)) then
             ctx.Lint("tc_atomic", $"{op:x}:{command}", $"Invalid or unsupported TC atomic op 0x{op:x}, command {command}, address 0x{addr:x}")
             AtomicResult.Rejected
-        elif not (view.ReadBytes(addr, scratch, 0, size)) then AtomicResult.Rejected
+        elif addr > System.UInt64.MaxValue - uint64 (size - 1) then
+            ctx.Lint("tc_atomic_fault", $"{op:x}:overflow", $"TC atomic address overflow at 0x{addr:x} (op 0x{op:x}, {size} B, vmid {view.Vmid})")
+            AtomicResult.Rejected
+        elif addr &&& uint64 (size - 1) <> 0UL then
+            ctx.Lint("tc_atomic", $"{op:x}:{command}", $"Invalid or unsupported TC atomic op 0x{op:x}, command {command}, address 0x{addr:x}")
+            AtomicResult.Rejected
+        elif not (view.ReadBytes(addr, scratch, 0, size)) then
+            ctx.Lint("tc_atomic_fault", $"{view.Vmid}:read", $"TC atomic read fault at 0x{addr:x} (op 0x{op:x}, {size} B, vmid {view.Vmid})")
+            AtomicResult.Rejected
         else
             let old = if wide then System.BitConverter.ToUInt64(scratch, 0) else uint64 (System.BitConverter.ToUInt32(scratch, 0))
             let operand i = if wide then pair i else uint64 buf.[pos + i]
@@ -399,4 +406,6 @@ type internal TcAtomic(ctx: Ctx) =
                     | _ -> if old = 0UL || old > src then src else old - 1UL  // DEC
                 System.BitConverter.TryWriteBytes(System.Span scratch, value) |> ignore
                 if view.WriteBytes(addr, scratch, 0, size) then AtomicResult.Complete old
-                else AtomicResult.Rejected
+                else
+                    ctx.Lint("tc_atomic_fault", $"{view.Vmid}:write", $"TC atomic write fault at 0x{addr:x} (op 0x{op:x}, {size} B, vmid {view.Vmid})")
+                    AtomicResult.Rejected

@@ -236,19 +236,26 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     // ---- PM4
     let writeMem (q: CpQueue) (view: VmView) (a: uint64) (data: uint32[]) (oneAddr: bool) =
-        let ok =
-            if oneAddr then
-                let mutable allOk = true
-                for d in data do
-                    if allOk && not (tryWrite32 view a d) then allOk <- false
-                allOk
-            else
-                let b = Array.zeroCreate<byte> (data.Length * 4)
-                Buffer.BlockCopy(data, 0, b, 0, b.Length)
-                view.WriteBytes(a, b, 0, b.Length)
-        if not ok then
+        if data.Length > 0 && not oneAddr && a > UInt64.MaxValue - uint64 (data.Length * 4 - 1) then
             q.Faulted <- true
-            ctx.Lint("cp_write_data_fault", q.Name, $"CP {q.Name}: WRITE_DATA write fault at 0x{a:x} ({data.Length * 4} B, vmid {view.Vmid})")
+            ctx.Lint("cp_write_data_fault", $"{q.Name}:overflow", $"CP {q.Name}: WRITE_DATA address overflow at 0x{a:x} ({data.Length * 4} B, vmid {view.Vmid})")
+        elif data.Length > 0 && oneAddr && a > UInt64.MaxValue - 3UL then
+            q.Faulted <- true
+            ctx.Lint("cp_write_data_fault", $"{q.Name}:overflow", $"CP {q.Name}: WRITE_DATA address overflow at 0x{a:x} (4 B, vmid {view.Vmid})")
+        else
+            let ok =
+                if oneAddr then
+                    let mutable allOk = true
+                    for d in data do
+                        if allOk && not (tryWrite32 view a d) then allOk <- false
+                    allOk
+                else
+                    let b = Array.zeroCreate<byte> (data.Length * 4)
+                    Buffer.BlockCopy(data, 0, b, 0, b.Length)
+                    view.WriteBytes(a, b, 0, b.Length)
+            if not ok then
+                q.Faulted <- true
+                ctx.Lint("cp_write_data_fault", q.Name, $"CP {q.Name}: WRITE_DATA write fault at 0x{a:x} ({data.Length * 4} B, vmid {view.Vmid})")
 
     /// A type-3 packet with `cnt` = header count (body dwords - 1), complete in buf.
     let exec3 (q: CpQueue) (view: VmView) (buf: uint32[]) (p: int) (n: int) (h: uint32) (cnt: int) (op: uint32) (len: int) : Pm4Step =
@@ -309,12 +316,17 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let valOpt =
                     if memSpace = 1u then
                         let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)
-                        match tryRead32 view a with
-                        | Some v -> Some v
-                        | None ->
+                        if a > UInt64.MaxValue - 3UL then
                             q.Faulted <- true
-                            ctx.Lint("cp_wait_fault", $"{q.Name}:wrm", $"CP {q.Name}: WAIT_REG_MEM read fault at 0x{a:x} (vmid {view.Vmid})")
+                            ctx.Lint("cp_wait_fault", $"{q.Name}:wrm:overflow", $"CP {q.Name}: WAIT_REG_MEM address overflow at 0x{a:x} (vmid {view.Vmid})")
                             None
+                        else
+                            match tryRead32 view a with
+                            | Some v -> Some v
+                            | None ->
+                                q.Faulted <- true
+                                ctx.Lint("cp_wait_fault", $"{q.Name}:wrm", $"CP {q.Name}: WAIT_REG_MEM read fault at 0x{a:x} (vmid {view.Vmid})")
+                                None
                     elif op1 = 1u then Some (r.Read(int (dw 3 &&& 0x3FFFFu)))
                     else Some (r.Read(int (dw 2 &&& 0x3FFFFu)))
                 match valOpt with
@@ -338,15 +350,20 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     Ok len
                 else
                     let a = mc (dw 2 &&& 0xFFFFFFF8u) (dw 3)
-                    match tryRead64 view a with
-                    | None ->
+                    if a > UInt64.MaxValue - 7UL then
                         q.Faulted <- true
-                        ctx.Lint("cp_wait_fault", $"{q.Name}:wrm64", $"CP {q.Name}: WAIT_REG_MEM64 read fault at 0x{a:x} (vmid {view.Vmid})")
+                        ctx.Lint("cp_wait_fault", $"{q.Name}:wrm64:overflow", $"CP {q.Name}: WAIT_REG_MEM64 address overflow at 0x{a:x} (vmid {view.Vmid})")
                         Fault len
-                    | Some value ->
-                        let reference = mc (dw 4) (dw 5)
-                        let mask = mc (dw 6) (dw 7)
-                        if Cmp.test func (value &&& mask) reference then Ok len else Wait
+                    else
+                        match tryRead64 view a with
+                        | None ->
+                            q.Faulted <- true
+                            ctx.Lint("cp_wait_fault", $"{q.Name}:wrm64", $"CP {q.Name}: WAIT_REG_MEM64 read fault at 0x{a:x} (vmid {view.Vmid})")
+                            Fault len
+                        | Some value ->
+                            let reference = mc (dw 4) (dw 5)
+                            let mask = mc (dw 6) (dw 7)
+                            if Cmp.test func (value &&& mask) reference then Ok len else Wait
         | 0x1Eu ->                                                     // ATOMIC_MEM
             if len <> 9 then
                 q.Faulted <- true
@@ -375,11 +392,16 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     | 0u -> Some (if is64 then mc (r.Read(int (dw 2 &&& 0x3FFFFu))) (r.Read(int (dw 2 &&& 0x3FFFFu) + 1)) else uint64 (r.Read(int (dw 2 &&& 0x3FFFFu))))
                     | 1u | 2u ->
                         let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)
-                        let res = if is64 then tryRead64 view a else tryRead32 view a |> Option.map uint64
-                        if res.IsNone then
+                        if a > UInt64.MaxValue - (if is64 then 7UL else 3UL) then
                             q.Faulted <- true
-                            ctx.Lint("cp_copy_data_fault", $"{q.Name}:read", $"CP {q.Name}: COPY_DATA read fault at 0x{a:x} (vmid {view.Vmid})")
-                        res
+                            ctx.Lint("cp_copy_data_fault", $"{q.Name}:read:overflow", $"CP {q.Name}: COPY_DATA read address overflow at 0x{a:x} (vmid {view.Vmid})")
+                            None
+                        else
+                            let res = if is64 then tryRead64 view a else tryRead32 view a |> Option.map uint64
+                            if res.IsNone then
+                                q.Faulted <- true
+                                ctx.Lint("cp_copy_data_fault", $"{q.Name}:read", $"CP {q.Name}: COPY_DATA read fault at 0x{a:x} (vmid {view.Vmid})")
+                            res
                     | 5u -> Some (if is64 then mc (dw 2) (dw 3) else uint64 (dw 2))
                     | 6u -> Some q.AtomicReturn
                     | 9u -> Some (gpuClock ())
@@ -394,12 +416,17 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         Ok len
                     | 1u | 2u | 5u ->
                         let a = mc (dw 4 &&& 0xFFFFFFFCu) (dw 5)
-                        let ok = if is64 then tryWrite64 view a value else tryWrite32 view a (uint32 value)
-                        if not ok then
+                        if a > UInt64.MaxValue - (if is64 then 7UL else 3UL) then
                             q.Faulted <- true
-                            ctx.Lint("cp_copy_data_fault", $"{q.Name}:write", $"CP {q.Name}: COPY_DATA write fault at 0x{a:x} (vmid {view.Vmid})")
+                            ctx.Lint("cp_copy_data_fault", $"{q.Name}:write:overflow", $"CP {q.Name}: COPY_DATA write address overflow at 0x{a:x} (vmid {view.Vmid})")
                             Fault len
-                        else Ok len
+                        else
+                            let ok = if is64 then tryWrite64 view a value else tryWrite32 view a (uint32 value)
+                            if not ok then
+                                q.Faulted <- true
+                                ctx.Lint("cp_copy_data_fault", $"{q.Name}:write", $"CP {q.Name}: COPY_DATA write fault at 0x{a:x} (vmid {view.Vmid})")
+                                Fault len
+                            else Ok len
                     | d ->
                         ctx.Lint("pm4_copy_data_dst", string d, $"""CP {q.Name}: COPY_DATA DST_SEL {d} not modelled""")
                         Ok len

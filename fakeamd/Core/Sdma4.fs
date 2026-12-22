@@ -239,7 +239,10 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             match need 4 with
             | Done _ ->
                 let a = mc (dw 1 &&& 0xFFFFFFFCu) (dw 2)
-                if not (tryWrite32 view a (dw 3)) then
+                if a > UInt64.MaxValue - 3UL then
+                    faulted <- true
+                    ctx.Lint("sdma_fence_fault", $"{view.Vmid}:overflow", $"SDMA0: FENCE address overflow at 0x{a:x} (vmid {view.Vmid})")
+                elif not (tryWrite32 view a (dw 3)) then
                     faulted <- true
                     ctx.Lint("sdma_fence_fault", $"{view.Vmid}", $"SDMA0: FENCE write fault at 0x{a:x} (vmid {view.Vmid})")
                 Done 4
@@ -263,12 +266,17 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let valOpt =
                     if memPoll then
                         let a = mc (dw 1 &&& 0xFFFFFFFCu) (dw 2)
-                        match tryRead32 view a with
-                        | Some v -> Some v
-                        | None ->
+                        if a > UInt64.MaxValue - 3UL then
                             faulted <- true
-                            ctx.Lint("sdma_poll_fault", $"{view.Vmid}", $"SDMA0: POLL_REGMEM read fault at 0x{a:x} (vmid {view.Vmid})")
+                            ctx.Lint("sdma_poll_fault", $"{view.Vmid}:overflow", $"SDMA0: POLL_REGMEM address overflow at 0x{a:x} (vmid {view.Vmid})")
                             None
+                        else
+                            match tryRead32 view a with
+                            | Some v -> Some v
+                            | None ->
+                                faulted <- true
+                                ctx.Lint("sdma_poll_fault", $"{view.Vmid}", $"SDMA0: POLL_REGMEM read fault at 0x{a:x} (vmid {view.Vmid})")
+                                None
                     else Some (r.Read(int (dw 1 >>> 2)))
                 match valOpt with
                 | None -> Fault 6

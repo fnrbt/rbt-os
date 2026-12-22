@@ -179,6 +179,18 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         None
             let mutable res = Idle
             let mutable stop = false
+            // Pre-check the active ring span [rp, wp) for 64-bit wraparound overflow before any
+            // ReadBytes call, matching decRun/jpegRun so multi-dword commands cannot emit partial
+            // VM faults or normal read-fault lints before detecting overflow.
+            if rp <> wp then
+                let span = if wp >= rp then wp - rp else size - rp + wp
+                let first = min span (size - rp)
+                let rpOff = uint64 rp * 4UL
+                let firstOverflow = baseA > UInt64.MaxValue - rpOff || baseA + rpOff > UInt64.MaxValue - uint64 (first * 4 - 1)
+                let wrapOverflow = span > first && baseA > UInt64.MaxValue - uint64 ((span - first) * 4 - 1)
+                if firstOverflow || wrapOverflow then
+                    ctx.Lint("vcn_enc_ring_fault", $"enc{i}:overflow", $"VCN enc{i}: ring address overflow at 0x{baseA:x} (rp {rp}, {span} dw)")
+                    stop <- true
             while not stop && rp <> wp do
                 let avail = if wp >= rp then wp - rp else size - rp + wp
                 match tryRd 0u with
