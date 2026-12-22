@@ -555,20 +555,29 @@ let mdEdpAuxBlcSetDynamic (port: int) (enable: bool) =
         elif mdDpcdWrite1 port IntelScanout.edpDpcdBacklightModeSet nextMode = 1 then 1
         else 0
 
+// Preserve BIOS-programmed DP_EDP_BACKLIGHT_FREQ_SET (0x728) when
+// DP_EDP_BACKLIGHT_FREQ_AUX_SET_ENABLE (0x721[3]) is already set.
+// Mirrors gpu_intel.fs intelAuxBlcPreserveBiosFreq via edpAuxBlcBiosFreqAction.
 let mdEdpAuxBlcPreserveBiosFreq (port: int) (curMode: int) =
     if curMode < 0 || (curMode &&& IntelScanout.edpBlcFreqAuxSetEn) = 0 then false
     else
         let rawF = mdDpcdRead1 port IntelScanout.edpDpcdBacklightFreqSet
-        if rawF < 0 then true
-        elif IntelScanout.edpAuxBlcHasValidBiosFreq curMode rawF then
+        let act = IntelScanout.edpAuxBlcBiosFreqAction curMode rawF
+        if act = 2 then
             intelAuxBlcFreqSet <- IntelScanout.edpAuxBlcDecodeFreqSet rawF
             let rawPn = mdDpcdRead1 port IntelScanout.edpDpcdPwmgenBitCount
             if rawPn >= 0 then
                 let pn = rawPn &&& IntelScanout.edpPwmgenBitCountMask
                 if pn <= 16 then intelAuxBlcPwmPn <- pn
             true
+        elif act = 1 then true
         else false
 
+// Enable eDP AUX backlight.  Opt-in vblankSync (gated by 0x702[7]) is applied
+// on bring-up and on alreadyDpcd && alreadyOn when brightness readback fails
+// (pct < 0); a readable already-on backlight keeps firmware state with zero
+// DPCD writes.  When pct < 0, vbtBlcHz > 0 is re-applied or BIOS 0x721[3]/0x728
+// is preserved, matching gpu_intel.fs intelAuxBlcInit.
 let mdEdpAuxBlcOnEx (s: int) (vblankSync: bool) =
     if mdEdpAuxBlcProbe s = 1 then
         let port = moPort s
@@ -579,22 +588,16 @@ let mdEdpAuxBlcOnEx (s: int) (vblankSync: bool) =
         let alreadyDpcd = curMode >= 0 && (curMode &&& IntelScanout.edpBlcModeMask) = IntelScanout.edpBlcModeDpcd
         let alreadyOn = curCtl >= 0 && (intelAuxBlcEn = 0 || (curCtl &&& IntelScanout.edpBlcEnable) <> 0)
         let wantVblank = vblankSync && intelAuxBlcVblankCap = 1
-        if alreadyDpcd && alreadyOn then
-            let freqKeep =
-                if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz = 0 then
-                    mdEdpAuxBlcPreserveBiosFreq port curMode
-                else (curMode &&& IntelScanout.edpBlcFreqAuxSetEn) <> 0
-            let pct = mdEdpAuxBlcReadPct port (intelAuxBlcLsb = 1)
-            if pct >= 0 then
-                intelBlcPct <- pct
-                gpuBrightnessPct <- pct
-                1
-            elif mdEdpAuxBlcSetPct port 100 = 1 then
-                if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz = 0 then
-                    mdEdpAuxBlcEnableEx port true freqKeep wantVblank
-                else
-                    mdEdpAuxBlcEnable port true
-            else 0
+        let pct =
+            if alreadyDpcd && alreadyOn then mdEdpAuxBlcReadPct port (intelAuxBlcLsb = 1)
+            else -1
+        if alreadyDpcd && alreadyOn && pct >= 0 then
+            if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz = 0 then
+                let _ = mdEdpAuxBlcPreserveBiosFreq port curMode
+                ()
+            intelBlcPct <- pct
+            gpuBrightnessPct <- pct
+            1
         else
             let freqOk =
                 if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz > 0 then

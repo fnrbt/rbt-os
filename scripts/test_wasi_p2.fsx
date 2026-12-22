@@ -2162,12 +2162,12 @@ let testTypedCanonLiftLowerMarshaling () =
             //   6: func() -> u32
             compTypeSec [
                 cat [ [| 0x40uy; 0x01uy |]; wasmName "s"; [| 0x73uy; 0x00uy; 0x73uy |] ]
-                [| 0x70uy; 0x7Auy |]
-                cat [ [| 0x40uy; 0x01uy |]; wasmName "xs"; lebI32 1; [| 0x00uy; 0x7Auy |] ]
-                cat [ [| 0x72uy; 0x02uy |]; wasmName "count"; [| 0x7Auy |]; wasmName "label"; [| 0x73uy |] ]
-                cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x7Auy |]; wasmName "s"; [| 0x73uy; 0x00uy |]; lebI32 3 ]
+                [| 0x70uy; 0x79uy |]
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "xs"; lebI32 1; [| 0x00uy; 0x79uy |] ]
+                cat [ [| 0x72uy; 0x02uy |]; wasmName "count"; [| 0x79uy |]; wasmName "label"; [| 0x73uy |] ]
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x79uy |]; wasmName "s"; [| 0x73uy; 0x00uy |]; lebI32 3 ]
                 cat [ [| 0x40uy; 0x01uy |]; wasmName "c"; [| 0x74uy; 0x00uy; 0x74uy |] ]
-                [| 0x40uy; 0x00uy; 0x00uy; 0x7Auy |]
+                [| 0x40uy; 0x00uy; 0x00uy; 0x79uy |]
             ]
             // core:module 0 = svcMod, core:module 1 = clientMod
             compCoreModSec svcMod
@@ -2340,7 +2340,7 @@ let testTypedCanonLiftLowerMarshaling () =
 
     // Clean Err on missing CanonMemory / missing CanonRealloc / wrong realloc sig!
     let makeMissingOptsComp (opts: byte[] list) (resIsString: bool) (lowerOpts: byte[] list option) =
-        let retTag = if resIsString then 0x73uy else 0x7Auy
+        let retTag = if resIsString then 0x73uy else 0x79uy
         let parts = ResizeArray<byte * byte[]>()
         parts.Add(compTypeSec [ cat [ [| 0x40uy; 0x01uy |]; wasmName "s"; [| 0x73uy; 0x00uy; retTag |] ] ])
         parts.Add(compCoreModSec svcMod)
@@ -3344,13 +3344,13 @@ let testWave5OwnBorrow () =
         let lcOwner = componentOwnerId lc
         // 1. make returns own<R> transferred to Host (owner 0)
         let hostH =
-            match callComponentExportTyped lc "make" [| CValS32 777 |] 10000 with
+            match callComponentExportTyped lc "make" [| CValU32 777u |] 10000 with
             | Ok (Some (CValOwn hh)) -> hh
             | _ -> -1
         check "w5-ob-make-returns-own" (hostH > 0 && activeOwnedResourceCount hOB 0 = 1 && activeOwnedResourceCount hOB lcOwner = 0)
         // 2. Host peeks via borrow<R> -> callee reads rep, borrow count returns to 0
         check "w5-ob-peek-ok" (
-            callComponentExportTyped lc "peek" [| CValBorrow hostH |] 10000 = Ok (Some (CValS32 777))
+            callComponentExportTyped lc "peek" [| CValBorrow hostH |] 10000 = Ok (Some (CValU32 777u))
             && guestResourceBorrowCount hOB hostH = Ok 0)
         // 3. Host calls peek-trap via borrow<R> -> traps, STILL decrements borrow count to 0!
         check "w5-ob-peek-trap-releases-borrow" (
@@ -3358,7 +3358,7 @@ let testWave5OwnBorrow () =
             && guestResourceBorrowCount hOB hostH = Ok 0)
         // 4. Host transfers own<R> back into component via consume -> source invalidated, dtor invoked!
         check "w5-ob-consume-ok" (
-            callComponentExportTyped lc "consume" [| CValOwn hostH |] 10000 = Ok (Some (CValS32 777))
+            callComponentExportTyped lc "consume" [| CValOwn hostH |] 10000 = Ok (Some (CValU32 777u))
             && activeGuestResourceCount hOB = 0
             && (match callComponentExport lc "dtor-count" [||] 10000 with Ok r -> r.ReturnValue = 1L | _ -> false)
             && (match callComponentExport lc "dtor-val" [| 0L |] 10000 with Ok r -> r.ReturnValue = 777L | _ -> false))
@@ -3367,7 +3367,7 @@ let testWave5OwnBorrow () =
             callComponentExportTyped lc "consume" [| CValOwn hostH |] 10000 = Err BadF)
         // 6. make -> drop directly from Host (owner 0) still runs component's original Wasm dtor via DtorOwnerId!
         let hostH2 =
-            match callComponentExportTyped lc "make" [| CValS32 888 |] 10000 with
+            match callComponentExportTyped lc "make" [| CValU32 888u |] 10000 with
             | Ok (Some (CValOwn hh)) -> hh
             | _ -> -1
         let rTypeGuessed =
@@ -3659,7 +3659,921 @@ let testWave5OwnBorrow () =
             && guestResourceDrop hCross oParent rTypeP pHandle = Ok ())
 
 // ============================================================================
-// 23. Built-in bootProbe ()
+// 23. Wave 6: Spec s/u Tag Ordering, Compound own<T> Bridges, Multi-Hop Borrow
+// ============================================================================
+
+let testWave6 () =
+    let compExportCoreFunc (name: string) (idx: int) : byte[] =
+        cat [ [| 0x00uy |]; wasmName name; [| 0x00uy; 0x00uy |]; lebU32 (uint32 idx); [| 0x00uy |] ]
+    // --- A. Component Model binary spec s/u primitive tag ordering (0x7E..0x77) ---
+    let primIdMod =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ]; funcType [ i64t ] [ i64t ] ]
+            []
+            [ 0; 1 ] 0 0
+            [ expFunc "id32" 0; expFunc "id64" 1 ]
+            [ codeBody [] (opLocalGet 0)
+              codeBody [] (opLocalGet 0) ]
+            []
+    let primTagsComp =
+        buildComponent [
+            compCoreModSec primIdMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "id32" // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "id64" // coreFunc 1
+            ]
+            compTypeSec [
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x7Euy; 0x00uy; 0x7Euy |] ] // 0: (s8)->s8
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x7Duy; 0x00uy; 0x7Duy |] ] // 1: (u8)->u8
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x7Cuy; 0x00uy; 0x7Cuy |] ] // 2: (s16)->s16
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x7Buy; 0x00uy; 0x7Buy |] ] // 3: (u16)->u16
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x7Auy; 0x00uy; 0x7Auy |] ] // 4: (s32)->s32
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x79uy |] ] // 5: (u32)->u32
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x78uy; 0x00uy; 0x78uy |] ] // 6: (s64)->s64
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x77uy; 0x00uy; 0x77uy |] ] // 7: (u64)->u64
+            ]
+            compCanonSec [
+                compCanonLift 0 [] 0
+                compCanonLift 0 [] 1
+                compCanonLift 0 [] 2
+                compCanonLift 0 [] 3
+                compCanonLift 0 [] 4
+                compCanonLift 0 [] 5
+                compCanonLift 1 [] 6
+                compCanonLift 1 [] 7
+            ]
+            compExportSec [
+                compExport false "s8" 0x01uy 0
+                compExport false "u8" 0x01uy 1
+                compExport false "s16" 0x01uy 2
+                compExport false "u16" 0x01uy 3
+                compExport false "s32" 0x01uy 4
+                compExport false "u32" 0x01uy 5
+                compExport false "s64" 0x01uy 6
+                compExport false "u64" 0x01uy 7
+            ]
+        ]
+
+    let hPrim = createHost emptyCapabilities
+    match instantiateComponent hPrim primTagsComp 20000 1 with
+    | Err e -> check (sprintf "w6-prim-inst (%A)" e) false
+    | Ok lc ->
+        check "w6-tag-7E-s8" (callComponentExportTyped lc "s8" [| CValS8 -42 |] 5000 = Ok (Some (CValS8 -42)))
+        check "w6-tag-7E-s8-rejects-u8" (callComponentExportTyped lc "s8" [| CValU8 42uy |] 5000 = Err Inval)
+        check "w6-tag-7D-u8" (callComponentExportTyped lc "u8" [| CValU8 200uy |] 5000 = Ok (Some (CValU8 200uy)))
+        check "w6-tag-7D-u8-rejects-s8" (callComponentExportTyped lc "u8" [| CValS8 -1 |] 5000 = Err Inval)
+        check "w6-tag-7C-s16" (callComponentExportTyped lc "s16" [| CValS16 -1234 |] 5000 = Ok (Some (CValS16 -1234)))
+        check "w6-tag-7C-s16-rejects-u16" (callComponentExportTyped lc "s16" [| CValU16 1234 |] 5000 = Err Inval)
+        check "w6-tag-7B-u16" (callComponentExportTyped lc "u16" [| CValU16 50000 |] 5000 = Ok (Some (CValU16 50000)))
+        check "w6-tag-7B-u16-rejects-s16" (callComponentExportTyped lc "u16" [| CValS16 -1 |] 5000 = Err Inval)
+        check "w6-tag-7A-s32" (callComponentExportTyped lc "s32" [| CValS32 -123456 |] 5000 = Ok (Some (CValS32 -123456)))
+        check "w6-tag-7A-s32-rejects-u32" (callComponentExportTyped lc "s32" [| CValU32 1u |] 5000 = Err Inval)
+        check "w6-tag-79-u32" (callComponentExportTyped lc "u32" [| CValU32 0x80000005u |] 5000 = Ok (Some (CValU32 0x80000005u)))
+        check "w6-tag-79-u32-rejects-s32" (callComponentExportTyped lc "u32" [| CValS32 1 |] 5000 = Err Inval)
+        check "w6-tag-78-s64" (callComponentExportTyped lc "s64" [| CValS64 -9876543210L |] 5000 = Ok (Some (CValS64 -9876543210L)))
+        check "w6-tag-78-s64-rejects-u64" (callComponentExportTyped lc "s64" [| CValU64 1UL |] 5000 = Err Inval)
+        check "w6-tag-77-u64" (callComponentExportTyped lc "u64" [| CValU64 0xFEDCBA9876543210UL |] 5000 = Ok (Some (CValU64 0xFEDCBA9876543210UL)))
+        check "w6-tag-77-u64-rejects-s64" (callComponentExportTyped lc "u64" [| CValS64 1L |] 5000 = Err Inval)
+
+    // Helper: bump cabi_realloc body (mem[0] holds bump pointer)
+    let reallocBody =
+        codeBody [ (1, i32t) ] (cat [
+            opI32Const 0; opI32Load 0
+            opLocalGet 2; opI32Const 1; opI32Sub; opI32Add
+            opI32Const 0; opLocalGet 2; opI32Sub; [| 0x71uy |]
+            opLocalTee 4
+            opI32Const 0; opLocalGet 4; opLocalGet 3; opI32Add; opI32Store 0
+            opLocalGet 4
+        ])
+
+    // --- B. Compound own<T> across TypedBridge (list, option, result + indirect retptr) ---
+    let compoundChild =
+        let modC =
+            buildWasm
+                [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ]   // 0: cabi_realloc
+                  funcType [ i32t ] [ i32t ]                     // 1: (i32)->i32
+                  funcType [ i32t ] []                           // 2: (i32)->()
+                  funcType [ i32t; i32t ] [ i32t ]               // 3: (i32,i32)->i32
+                  funcType [ i32t; i32t; i32t ] [ i32t ] ]       // 4: (i32,i32,i32)->i32 (unused)
+                [ impFunc "r" "new" 1                            // fn 0
+                  impFunc "r" "rep" 1                            // fn 1
+                  impFunc "r" "drop" 2 ]                         // fn 2
+                [ 0; 3; 3; 3; 3; 3; 3; 3 ] 1 1
+                [ expMem "memory" 0
+                  expFunc "cabi_realloc" 3
+                  expFunc "take_list" 4
+                  expFunc "make_list" 5
+                  expFunc "take_opt" 6
+                  expFunc "make_opt" 7
+                  expFunc "take_res" 8
+                  expFunc "make_res" 9
+                  expFunc "make_bad_opt" 10 ]
+                [ // fn 3: cabi_realloc
+                  reallocBody
+                  // fn 4: take_list(ptr, len) -> sum of reps (drops every handle)
+                  codeBody [ (3, i32t) ] (cat [ // locals: 2=i, 3=sum, 4=h
+                      opI32Const 0; opLocalSet 2
+                      opI32Const 0; opLocalSet 3
+                      [| 0x02uy; 0x40uy |]       // block
+                      opLoopVoid                  // loop
+                      opLocalGet 2; opLocalGet 1; [| 0x4Fuy |] // i >=_u len
+                      [| 0x0Duy; 0x01uy |]        // br_if 1 (break)
+                      opLocalGet 0; opLocalGet 2; opI32Const 4; [| 0x6Cuy |]; opI32Add; opI32Load 0
+                      opLocalTee 4
+                      opCall 1; opLocalGet 3; opI32Add; opLocalSet 3
+                      opLocalGet 4; opCall 2
+                      opLocalGet 2; opI32Const 1; opI32Add; opLocalSet 2
+                      opBr 0
+                      opEnd; opEnd
+                      opLocalGet 3
+                  ])
+                  // fn 5: make_list(a, b) -> retptr (mem 512: ptr=528, len=2; mem 528: [h1, h2])
+                  codeBody [] (cat [
+                      opI32Const 528; opLocalGet 0; opCall 0; opI32Store 0
+                      opI32Const 532; opLocalGet 1; opCall 0; opI32Store 0
+                      opI32Const 512; opI32Const 528; opI32Store 0
+                      opI32Const 516; opI32Const 2; opI32Store 0
+                      opI32Const 512
+                  ])
+                  // fn 6: take_opt(tag, h) -> if tag=0 then 0 else rep(h) & drop(h)
+                  codeBody [ (1, i32t) ] (cat [ // local 2=rep
+                      opLocalGet 0; [| 0x45uy |]
+                      [| 0x04uy; 0x7Fuy |]        // if (result i32)
+                      opI32Const 0
+                      [| 0x05uy |]                // else
+                      opLocalGet 1; opCall 1; opLocalSet 2
+                      opLocalGet 1; opCall 2
+                      opLocalGet 2
+                      opEnd
+                  ])
+                  // fn 7: make_opt(flag, rep) -> retptr (mem 544)
+                  codeBody [] (cat [
+                      opLocalGet 0; [| 0x45uy |]
+                      [| 0x04uy; 0x40uy |]
+                      opI32Const 544; opI32Const 0; [| 0x3Auy; 0x00uy; 0x00uy |]
+                      [| 0x05uy |]
+                      opI32Const 544; opI32Const 1; [| 0x3Auy; 0x00uy; 0x00uy |]
+                      opI32Const 548; opLocalGet 1; opCall 0; opI32Store 0
+                      opEnd
+                      opI32Const 544
+                  ])
+                  // fn 8: take_res(tag, val) -> if tag=0 then rep(val)&drop(val) else 10000+val
+                  codeBody [ (1, i32t) ] (cat [
+                      opLocalGet 0; [| 0x45uy |]
+                      [| 0x04uy; 0x7Fuy |]
+                      opLocalGet 1; opCall 1; opLocalSet 2
+                      opLocalGet 1; opCall 2
+                      opLocalGet 2
+                      [| 0x05uy |]
+                      opI32Const 10000; opLocalGet 1; opI32Add
+                      opEnd
+                  ])
+                  // fn 9: make_res(is_err, v) -> retptr (mem 560)
+                  codeBody [] (cat [
+                      opLocalGet 0; [| 0x45uy |]
+                      [| 0x04uy; 0x40uy |]
+                      opI32Const 560; opI32Const 0; [| 0x3Auy; 0x00uy; 0x00uy |]
+                      opI32Const 564; opLocalGet 1; opCall 0; opI32Store 0
+                      [| 0x05uy |]
+                      opI32Const 560; opI32Const 1; [| 0x3Auy; 0x00uy; 0x00uy |]
+                      opI32Const 564; opLocalGet 1; opI32Store 0
+                      opEnd
+                      opI32Const 560
+                  ])
+                  // fn 10: make_bad_opt(flag, rep) -> invalid option tag 2 at mem 576
+                  codeBody [] (cat [
+                      opI32Const 576; opI32Const 2; [| 0x3Auy; 0x00uy; 0x00uy |]
+                      opI32Const 580; opI32Const 0; opI32Store 0
+                      opI32Const 576
+                  ]) ]
+                [ dataSeg 0 (BitConverter.GetBytes(1024u)) ]
+        buildComponent [
+            compImportSec [
+                cat [ compName false "r"; [| 0x03uy; 0x01uy |] ]                       // type 0: resource R
+            ]
+            compTypeSec [
+                [| 0x69uy; 0x00uy |]                                                   // type 1: own<R>
+                [| 0x70uy; 0x01uy |]                                                   // type 2: list<own<R>>
+                [| 0x6Buy; 0x01uy |]                                                   // type 3: option<own<R>>
+                [| 0x6Auy; 0x01uy; 0x01uy; 0x01uy; 0x79uy |]                           // type 4: result<own<R>, u32>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "xs"; [| 0x02uy; 0x00uy; 0x79uy |] ] // type 5: (list<own<R>>)->u32
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x79uy |]; wasmName "b"; [| 0x79uy; 0x00uy; 0x02uy |] ] // type 6: (u32,u32)->list<own<R>>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x03uy; 0x00uy; 0x79uy |] ] // type 7: (option<own<R>>)->u32
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "f"; [| 0x79uy |]; wasmName "r"; [| 0x79uy; 0x00uy; 0x03uy |] ] // type 8: (u32,u32)->option<own<R>>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x04uy; 0x00uy; 0x79uy |] ] // type 9: (result<own<R>,u32>)->u32
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "e"; [| 0x79uy |]; wasmName "v"; [| 0x79uy; 0x00uy; 0x04uy |] ] // type 10: (u32,u32)->result<own<R>,u32>
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                                 // coreFunc 0
+                compCanonResourceRep 0                                                 // coreFunc 1
+                compCanonResourceDrop 0                                                // coreFunc 2
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("new", 0x00uy, 0)
+                    ("rep", 0x00uy, 1)
+                    ("drop", 0x00uy, 2)
+                ]
+            ]
+            compCoreModSec modC
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("r", 0) ] ]                 // coreInst 1
+            compAliasSec [
+                compAliasCoreExport 0x02uy 1 "memory"                                  // coreMem 0
+                compAliasCoreExport 0x00uy 1 "cabi_realloc"                            // coreFunc 3
+                compAliasCoreExport 0x00uy 1 "take_list"                               // coreFunc 4
+                compAliasCoreExport 0x00uy 1 "make_list"                               // coreFunc 5
+                compAliasCoreExport 0x00uy 1 "take_opt"                                // coreFunc 6
+                compAliasCoreExport 0x00uy 1 "make_opt"                                // coreFunc 7
+                compAliasCoreExport 0x00uy 1 "take_res"                                // coreFunc 8
+                compAliasCoreExport 0x00uy 1 "make_res"                                // coreFunc 9
+                compAliasCoreExport 0x00uy 1 "make_bad_opt"                            // coreFunc 10
+            ]
+            compCanonSec [
+                compCanonLift 4 [ compCanonOptMem 0; compCanonOptRealloc 3 ] 5         // compFunc 0: take-list
+                compCanonLift 5 [ compCanonOptMem 0 ] 6                                // compFunc 1: make-list
+                compCanonLift 6 [] 7                                                   // compFunc 2: take-opt
+                compCanonLift 7 [ compCanonOptMem 0 ] 8                                // compFunc 3: make-opt
+                compCanonLift 8 [] 9                                                   // compFunc 4: take-res
+                compCanonLift 9 [ compCanonOptMem 0 ] 10                               // compFunc 5: make-res
+                compCanonLift 10 [ compCanonOptMem 0 ] 8                               // compFunc 6: make-bad-opt
+            ]
+            compExportSec [
+                compExport false "take-list" 0x01uy 0
+                compExport false "make-list" 0x01uy 1
+                compExport false "take-opt" 0x01uy 2
+                compExport false "make-opt" 0x01uy 3
+                compExport false "take-res" 0x01uy 4
+                compExport false "make-res" 0x01uy 5
+                compExport false "make-bad-opt" 0x01uy 6
+            ]
+        ]
+
+    let dtorMemModW6 =
+        buildWasm
+            [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ]   // 0: cabi_realloc
+              funcType [ i32t ] []                           // 1: dtor
+              funcType [] [ i32t ]                           // 2: dtor_count
+              funcType [ i32t ] [ i32t ]                     // 3: dtor_val / load32 / load8
+              funcType [ i32t; i32t ] [] ]                   // 4: store32
+            []
+            [ 0; 1; 2; 3; 3; 4; 3 ] 1 1
+            [ expMem "memory" 0
+              expFunc "cabi_realloc" 0
+              expFunc "dtor" 1
+              expFunc "dtor_count" 2
+              expFunc "dtor_val" 3
+              expFunc "load32" 4
+              expFunc "store32" 5
+              expFunc "load8" 6 ]
+            [ reallocBody
+              codeBody [ (1, i32t) ] (cat [
+                  opI32Const 4; opI32Load 0; opLocalSet 1
+                  opI32Const 8; opLocalGet 1; opI32Const 4; [| 0x6Cuy |]; opI32Add
+                  opLocalGet 0; opI32Store 0
+                  opI32Const 4; opLocalGet 1; opI32Const 1; opI32Add; opI32Store 0
+              ])
+              codeBody [] (cat [ opI32Const 4; opI32Load 0 ])
+              codeBody [] (cat [ opI32Const 8; opLocalGet 0; opI32Const 4; [| 0x6Cuy |]; opI32Add; opI32Load 0 ])
+              codeBody [] (cat [ opLocalGet 0; opI32Load 0 ])
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Store 0 ])
+              codeBody [] (cat [ opLocalGet 0; [| 0x2Duy; 0x00uy; 0x00uy |] ]) ]
+            [ dataSeg 0 (BitConverter.GetBytes(1024u)) ]
+
+    let callerCompoundMod =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ]                   // 0: (i32)->i32
+              funcType [ i32t ] []                         // 1: (i32)->()
+              funcType [ i32t; i32t ] [ i32t ]             // 2: (i32,i32)->i32
+              funcType [ i32t; i32t; i32t ] []             // 3: (i32,i32,i32)->()
+              funcType [ i32t; i32t ] [] ]                 // 4: (i32,i32)->()
+            [ impFunc "r" "new" 0                          // fn 0
+              impFunc "r" "rep" 0                          // fn 1
+              impFunc "r" "drop" 1                         // fn 2
+              impFunc "c" "take_list" 2                    // fn 3
+              impFunc "c" "make_list" 3                    // fn 4
+              impFunc "c" "take_opt" 2                     // fn 5
+              impFunc "c" "make_opt" 3                     // fn 6
+              impFunc "c" "take_res" 2                     // fn 7
+              impFunc "c" "make_res" 3                     // fn 8
+              impFunc "m" "load32" 0                       // fn 9
+              impFunc "m" "store32" 4                      // fn 10
+              impFunc "m" "load8" 0 ]                      // fn 11
+            [ 2; 2; 2; 2; 2; 2; 2; 2; 0; 0 ] 0 0
+            [ expFunc "call_take_list" 12
+              expFunc "call_make_list" 13
+              expFunc "call_take_opt_some" 14
+              expFunc "call_take_opt_none" 15
+              expFunc "call_make_opt" 16
+              expFunc "call_take_res_ok" 17
+              expFunc "call_take_res_err" 18
+              expFunc "call_make_res" 19
+              expFunc "call_take_list_dup" 20
+              expFunc "make_one" 21 ]
+            [ // fn 12: call_take_list(a, b) -> writes [new(a), new(b)] at mem 256, 260 via m.store32
+              codeBody [] (cat [
+                  opI32Const 256; opLocalGet 0; opCall 0; opCall 10
+                  opI32Const 260; opLocalGet 1; opCall 0; opCall 10
+                  opI32Const 256; opI32Const 2; opCall 3
+              ])
+              // fn 13: call_make_list(a, b) -> c.make_list(a, b, retptr=288); reads [h0, h1], sums reps, drops both
+              codeBody [ (4, i32t) ] (cat [ // 2=ptr, 3=h0, 4=h1, 5=sum
+                  opLocalGet 0; opLocalGet 1; opI32Const 288; opCall 4
+                  opI32Const 288; opCall 9; opLocalSet 2
+                  opLocalGet 2; opCall 9; opLocalTee 3; opCall 1
+                  opLocalGet 2; opI32Const 4; opI32Add; opCall 9; opLocalTee 4; opCall 1
+                  opI32Add; opLocalSet 5
+                  opLocalGet 3; opCall 2
+                  opLocalGet 4; opCall 2
+                  opLocalGet 5
+              ])
+              // fn 14: call_take_opt_some(a, _)
+              codeBody [] (cat [ opI32Const 1; opLocalGet 0; opCall 0; opCall 5 ])
+              // fn 15: call_take_opt_none(_, _)
+              codeBody [] (cat [ opI32Const 0; opI32Const 0; opCall 5 ])
+              // fn 16: call_make_opt(flag, rep) -> retptr=320; if tag=0 returns 0 else rep(h)&drop(h)
+              codeBody [ (2, i32t) ] (cat [ // 2=h, 3=rv
+                  opLocalGet 0; opLocalGet 1; opI32Const 320; opCall 6
+                  opI32Const 320; opCall 11; [| 0x45uy |]
+                  [| 0x04uy; 0x7Fuy |]
+                  opI32Const 0
+                  [| 0x05uy |]
+                  opI32Const 324; opCall 9; opLocalTee 2
+                  opCall 1; opLocalSet 3
+                  opLocalGet 2; opCall 2
+                  opLocalGet 3
+                  opEnd
+              ])
+              // fn 17: call_take_res_ok(a, _)
+              codeBody [] (cat [ opI32Const 0; opLocalGet 0; opCall 0; opCall 7 ])
+              // fn 18: call_take_res_err(code, _)
+              codeBody [] (cat [ opI32Const 1; opLocalGet 0; opCall 7 ])
+              // fn 19: call_make_res(is_err, v) -> retptr=352; if tag=0 rep(h)&drop(h) else 20000+v
+              codeBody [ (2, i32t) ] (cat [
+                  opLocalGet 0; opLocalGet 1; opI32Const 352; opCall 8
+                  opI32Const 352; opCall 11; [| 0x45uy |]
+                  [| 0x04uy; 0x7Fuy |]
+                  opI32Const 356; opCall 9; opLocalTee 2
+                  opCall 1; opLocalSet 3
+                  opLocalGet 2; opCall 2
+                  opLocalGet 3
+                  [| 0x05uy |]
+                  opI32Const 20000; opI32Const 356; opCall 9; opI32Add
+                  opEnd
+              ])
+              // fn 20: call_take_list_dup(a) -> writes [h, h] to mem 384, expects Err BadF
+              codeBody [ (1, i32t) ] (cat [
+                  opLocalGet 0; opCall 0; opLocalSet 1
+                  opI32Const 384; opLocalGet 1; opCall 10
+                  opI32Const 388; opLocalGet 1; opCall 10
+                  opI32Const 384; opI32Const 2; opCall 3
+              ])
+              // fn 21: make_one(rep) -> own<R>
+              codeBody [] (cat [ opLocalGet 0; opCall 0 ]) ]
+            []
+
+    let compoundParent =
+        buildComponent [
+            compCoreModSec dtorMemModW6                                            // coreMod 0
+            compCoreModSec callerCompoundMod                                       // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                       // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"                              // coreMem 0
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"                        // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "dtor"                                // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "dtor_count"                          // coreFunc 2
+                compAliasCoreExport 0x00uy 0 "dtor_val"                            // coreFunc 3
+                compAliasCoreExport 0x00uy 0 "load32"                              // coreFunc 4
+                compAliasCoreExport 0x00uy 0 "store32"                             // coreFunc 5
+                compAliasCoreExport 0x00uy 0 "load8"                               // coreFunc 6
+            ]
+            compTypeSec [
+                compTypeResource i32t (Some 1)                                     // type 0: R
+                [| 0x69uy; 0x00uy |]                                               // type 1: own<R>
+                [| 0x70uy; 0x01uy |]                                               // type 2: list<own<R>>
+                [| 0x6Buy; 0x01uy |]                                               // type 3: option<own<R>>
+                [| 0x6Auy; 0x01uy; 0x01uy; 0x01uy; 0x79uy |]                       // type 4: result<own<R>, u32>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "r"; [| 0x79uy; 0x00uy; 0x01uy |] ] // type 5: (u32)->own<R>
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                             // coreFunc 7
+                compCanonResourceRep 0                                             // coreFunc 8
+                compCanonResourceDrop 0                                            // coreFunc 9
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("new", 0x00uy, 7)
+                    ("rep", 0x00uy, 8)
+                    ("drop", 0x00uy, 9)
+                ]                                                                  // coreInst 1 (r)
+                compCoreInstFromExports [
+                    ("load32", 0x00uy, 4)
+                    ("store32", 0x00uy, 5)
+                    ("load8", 0x00uy, 6)
+                ]                                                                  // coreInst 2 (m)
+            ]
+            (0x04uy, compoundChild)                                                // nestedComp 0
+            compInstSec [
+                compInstInstantiate 0 [ ("r", 0x03uy, None, 0) ]                   // compInst 0: C
+            ]
+            compAliasSec [
+                compAliasExport 0x01uy 0 "take-list"                               // compFunc 0
+                compAliasExport 0x01uy 0 "make-list"                               // compFunc 1
+                compAliasExport 0x01uy 0 "take-opt"                                // compFunc 2
+                compAliasExport 0x01uy 0 "make-opt"                                // compFunc 3
+                compAliasExport 0x01uy 0 "take-res"                                // compFunc 4
+                compAliasExport 0x01uy 0 "make-res"                                // compFunc 5
+                compAliasExport 0x01uy 0 "make-bad-opt"                            // compFunc 6
+            ]
+            compCanonSec [
+                compCanonLower 0 [ compCanonOptMem 0 ]                             // coreFunc 10: take_list
+                compCanonLower 1 [ compCanonOptMem 0; compCanonOptRealloc 0 ]      // coreFunc 11: make_list
+                compCanonLower 2 []                                                // coreFunc 12: take_opt
+                compCanonLower 3 [ compCanonOptMem 0 ]                             // coreFunc 13: make_opt
+                compCanonLower 4 []                                                // coreFunc 14: take_res
+                compCanonLower 5 [ compCanonOptMem 0 ]                             // coreFunc 15: make_res
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("take_list", 0x00uy, 10)
+                    ("make_list", 0x00uy, 11)
+                    ("take_opt", 0x00uy, 12)
+                    ("make_opt", 0x00uy, 13)
+                    ("take_res", 0x00uy, 14)
+                    ("make_res", 0x00uy, 15)
+                ]                                                                  // coreInst 3 (c)
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 1 [ ("r", 1); ("c", 3); ("m", 2) ]         // coreInst 4 (caller)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 4 "call_take_list"                      // coreFunc 16
+                compAliasCoreExport 0x00uy 4 "call_make_list"                      // coreFunc 17
+                compAliasCoreExport 0x00uy 4 "call_take_opt_some"                  // coreFunc 18
+                compAliasCoreExport 0x00uy 4 "call_take_opt_none"                  // coreFunc 19
+                compAliasCoreExport 0x00uy 4 "call_make_opt"                       // coreFunc 20
+                compAliasCoreExport 0x00uy 4 "call_take_res_ok"                    // coreFunc 21
+                compAliasCoreExport 0x00uy 4 "call_take_res_err"                   // coreFunc 22
+                compAliasCoreExport 0x00uy 4 "call_make_res"                       // coreFunc 23
+                compAliasCoreExport 0x00uy 4 "call_take_list_dup"                  // coreFunc 24
+                compAliasCoreExport 0x00uy 4 "make_one"                            // coreFunc 25
+            ]
+            compCanonSec [
+                compCanonLift 25 [] 5                                              // compFunc 7: host make-one
+            ]
+            compExportSec [
+                compExport false "c" 0x05uy 0
+                compExport false "make-one" 0x01uy 7
+                compExportCoreFunc "call_take_list" 16
+                compExportCoreFunc "call_make_list" 17
+                compExportCoreFunc "call_take_opt_some" 18
+                compExportCoreFunc "call_take_opt_none" 19
+                compExportCoreFunc "call_make_opt" 20
+                compExportCoreFunc "call_take_res_ok" 21
+                compExportCoreFunc "call_take_res_err" 22
+                compExportCoreFunc "call_make_res" 23
+                compExportCoreFunc "call_take_list_dup" 24
+                compExportCoreFunc "dtor_count" 2
+                compExportCoreFunc "dtor_val" 3
+            ]
+        ]
+
+    let hCmp = createHost emptyCapabilities
+    match instantiateComponent hCmp compoundParent 100000 1 with
+    | Err e -> check (sprintf "w6-cmp-inst (%A)" e) false
+    | Ok lc ->
+        let dtorCount () = match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> int r.ReturnValue | _ -> -1
+        let dtorVal i = match callComponentExport lc "dtor_val" [| int64 i |] 10000 with Ok r -> int r.ReturnValue | _ -> -1
+        // 1. Cross-component list<own<R>> param across TypedBridge
+        check "w6-bridge-list-own-param" (
+            (match callComponentExport lc "call_take_list" [| 100L; 200L |] 50000 with Ok r -> r.ReturnValue = 300L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 2
+            && dtorVal 0 = 100 && dtorVal 1 = 200)
+        // 2. Duplicate handle in list<own<R>> fails closed with Err BadF and atomically rolls back transfer
+        let oParentCmp = componentOwnerId lc
+        let oChildCmp = match componentInstanceOwnerId lc "c" with Ok o -> o | Err _ -> -1
+        check "w6-bridge-list-own-dup-reject-atomic" (
+            (match callComponentExport lc "call_take_list_dup" [| 99L |] 50000 with Err BadF -> true | _ -> false)
+            && activeOwnedResourceCount hCmp oParentCmp = 1
+            && activeOwnedResourceCount hCmp oChildCmp = 0
+            && dtorCount () = 2)
+        // Drop the rolled-back parent handle cleanly so subsequent checks start from 0 live handles
+        let mutable dupH = 0
+        let mutable dupRt = 0
+        for rt = 1 to 16 do
+            for hh = 1 to 64 do
+                if dupH = 0 && (match guestResourceRep hCmp oParentCmp rt hh with Ok 99L -> true | _ -> false) then
+                    dupH <- hh; dupRt <- rt
+        check "w6-bridge-list-own-dup-rollback-droppable" (
+            dupH > 0 && guestResourceDrop hCmp oParentCmp dupRt dupH = Ok ()
+            && activeGuestResourceCount hCmp = 0 && dtorCount () = 3 && dtorVal 2 = 99)
+        // 3. Cross-component list<own<R>> indirect retptr result across TypedBridge
+        check "w6-bridge-list-own-retptr" (
+            (match callComponentExport lc "call_make_list" [| 300L; 400L |] 50000 with Ok r -> r.ReturnValue = 700L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 5
+            && dtorVal 3 = 300 && dtorVal 4 = 400)
+        // 4. Cross-component option<own<R>> flat param (Some + None) across TypedBridge
+        check "w6-bridge-opt-own-param-some" (
+            (match callComponentExport lc "call_take_opt_some" [| 501L; 0L |] 50000 with Ok r -> r.ReturnValue = 501L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 6 && dtorVal 5 = 501)
+        check "w6-bridge-opt-own-param-none" (
+            (match callComponentExport lc "call_take_opt_none" [| 0L; 0L |] 50000 with Ok r -> r.ReturnValue = 0L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 6)
+        // 5. Cross-component option<own<R>> indirect retptr result (Some + None) across TypedBridge
+        check "w6-bridge-opt-own-retptr-some" (
+            (match callComponentExport lc "call_make_opt" [| 1L; 601L |] 50000 with Ok r -> r.ReturnValue = 601L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 7 && dtorVal 6 = 601)
+        check "w6-bridge-opt-own-retptr-none" (
+            (match callComponentExport lc "call_make_opt" [| 0L; 602L |] 50000 with Ok r -> r.ReturnValue = 0L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 7)
+        // 6. Cross-component result<own<R>, u32> flat param (Ok + Err) across TypedBridge
+        check "w6-bridge-res-own-param-ok" (
+            (match callComponentExport lc "call_take_res_ok" [| 701L; 0L |] 50000 with Ok r -> r.ReturnValue = 701L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 8 && dtorVal 7 = 701)
+        check "w6-bridge-res-own-param-err" (
+            (match callComponentExport lc "call_take_res_err" [| 42L; 0L |] 50000 with Ok r -> r.ReturnValue = 10042L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 8)
+        // 7. Cross-component result<own<R>, u32> indirect retptr result (Ok + Err) across TypedBridge
+        check "w6-bridge-res-own-retptr-ok" (
+            (match callComponentExport lc "call_make_res" [| 0L; 801L |] 50000 with Ok r -> r.ReturnValue = 801L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 9 && dtorVal 8 = 801)
+        check "w6-bridge-res-own-retptr-err" (
+            (match callComponentExport lc "call_make_res" [| 1L; 55L |] 50000 with Ok r -> r.ReturnValue = 20055L | _ -> false)
+            && activeGuestResourceCount hCmp = 0
+            && dtorCount () = 9)
+        // 8. Host <-> Child direct typed compound calls (list / option / result) + invalid option tag rejection
+        let hh1 = match callComponentExportTyped lc "make-one" [| CValU32 91u |] 10000 with Ok (Some (CValOwn h)) -> h | _ -> -1
+        let hh2 = match callComponentExportTyped lc "make-one" [| CValU32 92u |] 10000 with Ok (Some (CValOwn h)) -> h | _ -> -1
+        check "w6-host-list-own-param" (
+            hh1 > 0 && hh2 > 0
+            && callComponentInstanceExportTyped lc "c" "take-list" [| CValList [| CValOwn hh1; CValOwn hh2 |] |] 50000 = Ok (Some (CValU32 183u))
+            && dtorCount () = 11)
+        check "w6-host-list-own-empty" (
+            callComponentInstanceExportTyped lc "c" "take-list" [| CValList [||] |] 20000 = Ok (Some (CValU32 0u)))
+        let hListRes = callComponentInstanceExportTyped lc "c" "make-list" [| CValU32 11u; CValU32 22u |] 50000
+        check "w6-host-list-own-retptr" (
+            match hListRes with
+            | Ok (Some (CValList [| CValOwn a; CValOwn b |])) ->
+                callComponentInstanceExportTyped lc "c" "take-list" [| CValList [| CValOwn a; CValOwn b |] |] 50000 = Ok (Some (CValU32 33u))
+                && dtorCount () = 13
+            | _ -> false)
+        check "w6-host-opt-own-retptr-and-param" (
+            match callComponentInstanceExportTyped lc "c" "make-opt" [| CValU32 1u; CValU32 333u |] 20000 with
+            | Ok (Some (CValOption (Some (CValOwn a)))) ->
+                callComponentInstanceExportTyped lc "c" "take-opt" [| CValOption (Some (CValOwn a)) |] 20000 = Ok (Some (CValU32 333u))
+                && callComponentInstanceExportTyped lc "c" "make-opt" [| CValU32 0u; CValU32 0u |] 20000 = Ok (Some (CValOption None))
+                && callComponentInstanceExportTyped lc "c" "take-opt" [| CValOption None |] 20000 = Ok (Some (CValU32 0u))
+                && dtorCount () = 14
+            | _ -> false)
+        check "w6-host-res-own-retptr-and-param" (
+            match callComponentInstanceExportTyped lc "c" "make-res" [| CValU32 0u; CValU32 444u |] 20000 with
+            | Ok (Some (CValResultOk (Some (CValOwn a)))) ->
+                callComponentInstanceExportTyped lc "c" "take-res" [| CValResultOk (Some (CValOwn a)) |] 20000 = Ok (Some (CValU32 444u))
+                && callComponentInstanceExportTyped lc "c" "make-res" [| CValU32 1u; CValU32 77u |] 20000 = Ok (Some (CValResultErr (Some (CValU32 77u))))
+                && callComponentInstanceExportTyped lc "c" "take-res" [| CValResultErr (Some (CValU32 77u)) |] 20000 = Ok (Some (CValU32 10077u))
+                && dtorCount () = 15
+            | _ -> false)
+        check "w6-host-opt-invalid-tag-reject" (
+            callComponentInstanceExportTyped lc "c" "make-bad-opt" [| CValU32 0u; CValU32 0u |] 20000 = Err Inval)
+
+    // --- C. Multi-hop re-borrowing (A -> B -> C where C traps / tries drop / revokes) ---
+    let leafC =
+        let modC =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ] ]
+                [ impFunc "r" "rep" 0; impFunc "cb" "try_drop" 0 ]
+                [ 0; 0; 0 ] 0 0
+                [ expFunc "leaf" 2; expFunc "leaf_trap" 3; expFunc "leaf_try_drop" 4 ]
+                [ codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 0; opI32Const 0; opI32DivS ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 1 ]) ]
+                []
+        buildComponent [
+            compImportSec [ cat [ compName false "r"; [| 0x03uy; 0x01uy |] ] ] // type 0: R
+            compTypeSec [
+                [| 0x68uy; 0x00uy |]                                           // type 1: borrow<R>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x01uy; 0x00uy; 0x79uy |] ] // type 2: (borrow<R>)->u32
+            ]
+            compImportSec [ compImportFunc false "try-drop" 2 ]                // compFunc 0
+            compCanonSec [ compCanonResourceRep 0; compCanonLower 0 [] ]       // coreFunc 0, 1
+            compCoreInstSec [
+                compCoreInstFromExports [ ("rep", 0x00uy, 0) ]                 // coreInst 0
+                compCoreInstFromExports [ ("try_drop", 0x00uy, 1) ]            // coreInst 1
+            ]
+            compCoreModSec modC
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("r", 0); ("cb", 1) ] ] // coreInst 2
+            compAliasSec [
+                compAliasCoreExport 0x00uy 2 "leaf"                            // coreFunc 2
+                compAliasCoreExport 0x00uy 2 "leaf_trap"                       // coreFunc 3
+                compAliasCoreExport 0x00uy 2 "leaf_try_drop"                   // coreFunc 4
+            ]
+            compCanonSec [
+                compCanonLift 2 [] 2                                           // compFunc 1
+                compCanonLift 3 [] 2                                           // compFunc 2
+                compCanonLift 4 [] 2                                           // compFunc 3
+            ]
+            compExportSec [
+                compExport false "leaf" 0x01uy 1
+                compExport false "leaf-trap" 0x01uy 2
+                compExport false "leaf-try-drop" 0x01uy 3
+            ]
+        ]
+
+    let midB =
+        let modB =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ] ]
+                [ impFunc "c" "leaf" 0; impFunc "c" "leaf_trap" 0; impFunc "c" "leaf_try_drop" 0 ]
+                [ 0; 0; 0 ] 0 0
+                [ expFunc "hop" 3; expFunc "hop_trap" 4; expFunc "hop_try_drop" 5 ]
+                [ codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 1 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 2 ]) ]
+                []
+        buildComponent [
+            compImportSec [ cat [ compName false "r"; [| 0x03uy; 0x01uy |] ] ] // type 0: R
+            compTypeSec [
+                [| 0x68uy; 0x00uy |]                                           // type 1: borrow<R>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x01uy; 0x00uy; 0x79uy |] ] // type 2: (borrow<R>)->u32
+            ]
+            compImportSec [
+                compImportFunc false "leaf" 2                                  // compFunc 0
+                compImportFunc false "leaf-trap" 2                             // compFunc 1
+                compImportFunc false "leaf-try-drop" 2                         // compFunc 2
+            ]
+            compCanonSec [
+                compCanonLower 0 []                                            // coreFunc 0
+                compCanonLower 1 []                                            // coreFunc 1
+                compCanonLower 2 []                                            // coreFunc 2
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("leaf", 0x00uy, 0)
+                    ("leaf_trap", 0x00uy, 1)
+                    ("leaf_try_drop", 0x00uy, 2)
+                ]                                                              // coreInst 0
+            ]
+            compCoreModSec modB
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("c", 0) ] ]         // coreInst 1
+            compAliasSec [
+                compAliasCoreExport 0x00uy 1 "hop"                             // coreFunc 3
+                compAliasCoreExport 0x00uy 1 "hop_trap"                        // coreFunc 4
+                compAliasCoreExport 0x00uy 1 "hop_try_drop"                    // coreFunc 5
+            ]
+            compCanonSec [
+                compCanonLift 3 [] 2                                           // compFunc 3
+                compCanonLift 4 [] 2                                           // compFunc 4
+                compCanonLift 5 [] 2                                           // compFunc 5
+            ]
+            compExportSec [
+                compExport false "hop" 0x01uy 3
+                compExport false "hop-trap" 0x01uy 4
+                compExport false "hop-try-drop" 0x01uy 5
+            ]
+        ]
+
+    let dtorModA =
+        buildWasm
+            [ funcType [ i32t ] []; funcType [] [ i32t ]; funcType [ i32t ] [ i32t ] ]
+            []
+            [ 0; 1; 2; 0; 1 ] 1 1
+            [ expMem "memory" 0
+              expFunc "dtor" 0
+              expFunc "dtor_count" 1
+              expFunc "dtor_val" 2
+              expFunc "save_h" 3
+              expFunc "load_h" 4 ]
+            [ codeBody [ (1, i32t) ] (cat [
+                  opI32Const 0; opI32Load 0; opLocalSet 1
+                  opI32Const 4; opLocalGet 1; opI32Const 4; [| 0x6Cuy |]; opI32Add
+                  opLocalGet 0; opI32Store 0
+                  opI32Const 0; opLocalGet 1; opI32Const 1; opI32Add; opI32Store 0
+              ])
+              codeBody [] (cat [ opI32Const 0; opI32Load 0 ])
+              codeBody [] (cat [ opI32Const 4; opLocalGet 0; opI32Const 4; [| 0x6Cuy |]; opI32Add; opI32Load 0 ])
+              codeBody [] (cat [ opI32Const 256; opLocalGet 0; opI32Store 0 ])
+              codeBody [] (cat [ opI32Const 256; opI32Load 0 ]) ]
+            []
+    let dropSavedModA =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ]; funcType [] [ i32t ]; funcType [ i32t ] [] ]
+            [ impFunc "mem" "load_h" 1; impFunc "r" "drop" 2 ]
+            [ 0 ] 0 0
+            [ expFunc "try_drop" 2 ]
+            [ codeBody [] (cat [ opCall 0; opCall 1; opI32Const 0 ]) ]
+            []
+    let callerModA =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ]; funcType [ i32t ] [] ]
+            [ impFunc "r" "new" 0
+              impFunc "r" "drop" 1
+              impFunc "b" "hop" 0
+              impFunc "b" "hop_trap" 0
+              impFunc "b" "hop_try_drop" 0
+              impFunc "mem" "save_h" 1 ]
+            [ 0; 0; 0; 0; 0 ] 0 0
+            [ expFunc "run_ok" 6
+              expFunc "run_trap" 7
+              expFunc "run_busy_deep" 8
+              expFunc "make_raw" 9
+              expFunc "drop_raw" 10 ]
+            [ codeBody [ (2, i32t) ] (cat [
+                  opLocalGet 0; opCall 0; opLocalSet 1
+                  opLocalGet 1; opCall 2; opLocalSet 2
+                  opLocalGet 1; opCall 1
+                  opLocalGet 2
+              ])
+              codeBody [ (1, i32t) ] (cat [
+                  opLocalGet 0; opCall 0; opLocalTee 1
+                  opCall 5
+                  opLocalGet 1; opCall 3
+              ])
+              codeBody [ (1, i32t) ] (cat [
+                  opLocalGet 0; opCall 0; opLocalTee 1
+                  opCall 5
+                  opLocalGet 1; opCall 4
+              ])
+              codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+              codeBody [] (cat [ opLocalGet 0; opCall 1; opI32Const 0 ]) ]
+            []
+
+    let multiHopComp =
+        buildComponent [
+            compCoreModSec dtorModA                                            // coreMod 0
+            compCoreModSec dropSavedModA                                       // coreMod 1
+            compCoreModSec callerModA                                          // coreMod 2
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                   // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "dtor"                            // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "dtor_count"                      // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "dtor_val"                        // coreFunc 2
+                compAliasCoreExport 0x00uy 0 "save_h"                          // coreFunc 3
+                compAliasCoreExport 0x00uy 0 "load_h"                          // coreFunc 4
+            ]
+            compTypeSec [
+                compTypeResource i32t (Some 0)                                 // type 0: R
+                [| 0x68uy; 0x00uy |]                                           // type 1: borrow<R>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "h"; [| 0x01uy; 0x00uy; 0x79uy |] ] // type 2: (borrow<R>)->u32
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                         // coreFunc 5
+                compCanonResourceDrop 0                                        // coreFunc 6
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("load_h", 0x00uy, 4) ]              // coreInst 1
+                compCoreInstFromExports [ ("new", 0x00uy, 5); ("drop", 0x00uy, 6) ] // coreInst 2
+                compCoreInstFromExports [ ("save_h", 0x00uy, 3) ]              // coreInst 3
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 1 [ ("mem", 1); ("r", 2) ]             // coreInst 4 (dropSavedModA)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 4 "try_drop"                        // coreFunc 7
+            ]
+            compCanonSec [
+                compCanonLift 7 [] 2                                           // compFunc 0: try-drop
+            ]
+            (0x04uy, leafC)                                                    // nestedComp 0: C
+            (0x04uy, midB)                                                     // nestedComp 1: B
+            compInstSec [
+                compInstInstantiate 0 [ ("r", 0x03uy, None, 0); ("try-drop", 0x01uy, None, 0) ] // compInst 0: C
+            ]
+            compAliasSec [
+                compAliasExport 0x01uy 0 "leaf"                                // compFunc 1
+                compAliasExport 0x01uy 0 "leaf-trap"                           // compFunc 2
+                compAliasExport 0x01uy 0 "leaf-try-drop"                       // compFunc 3
+            ]
+            compInstSec [
+                compInstInstantiate 1 [
+                    ("r", 0x03uy, None, 0)
+                    ("leaf", 0x01uy, None, 1)
+                    ("leaf-trap", 0x01uy, None, 2)
+                    ("leaf-try-drop", 0x01uy, None, 3)
+                ]                                                              // compInst 1: B
+            ]
+            compAliasSec [
+                compAliasExport 0x01uy 1 "hop"                                 // compFunc 4
+                compAliasExport 0x01uy 1 "hop-trap"                            // compFunc 5
+                compAliasExport 0x01uy 1 "hop-try-drop"                        // compFunc 6
+            ]
+            compCanonSec [
+                compCanonLower 4 []                                            // coreFunc 8
+                compCanonLower 5 []                                            // coreFunc 9
+                compCanonLower 6 []                                            // coreFunc 10
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("hop", 0x00uy, 8)
+                    ("hop_trap", 0x00uy, 9)
+                    ("hop_try_drop", 0x00uy, 10)
+                ]                                                              // coreInst 5 (b)
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 2 [ ("r", 2); ("b", 5); ("mem", 3) ]   // coreInst 6 (callerModA)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 6 "run_ok"                          // coreFunc 11
+                compAliasCoreExport 0x00uy 6 "run_trap"                        // coreFunc 12
+                compAliasCoreExport 0x00uy 6 "run_busy_deep"                   // coreFunc 13
+                compAliasCoreExport 0x00uy 6 "make_raw"                        // coreFunc 14
+                compAliasCoreExport 0x00uy 6 "drop_raw"                        // coreFunc 15
+            ]
+            compExportSec [
+                compExport false "c" 0x05uy 0
+                compExport false "b" 0x05uy 1
+                compExportCoreFunc "run_ok" 11
+                compExportCoreFunc "run_trap" 12
+                compExportCoreFunc "run_busy_deep" 13
+                compExportCoreFunc "make_raw" 14
+                compExportCoreFunc "drop_raw" 15
+                compExportCoreFunc "saved_h" 4
+                compExportCoreFunc "dtor_count" 1
+                compExportCoreFunc "dtor_val" 2
+            ]
+        ]
+
+    let hHop = createHost emptyCapabilities
+    match instantiateComponent hHop multiHopComp 100000 1 with
+    | Err e -> check (sprintf "w6-hop-inst (%A)" e) false
+    | Ok lc ->
+        let oA = componentOwnerId lc
+        let oC = match componentInstanceOwnerId lc "c" with Ok o -> o | Err _ -> -1
+        let oB = match componentInstanceOwnerId lc "b" with Ok o -> o | Err _ -> -1
+        check "w6-hop-distinct-owners" (oA > 0 && oC > oA && oB > oC)
+        // 1. A -> B -> C normal return unwinds both borrows and drops A cleanly
+        check "w6-hop-ok-and-drop" (
+            (match callComponentExport lc "run_ok" [| 1357L |] 30000 with Ok r -> r.ReturnValue = 1357L | _ -> false)
+            && activeGuestResourceCount hHop = 0
+            && (match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> r.ReturnValue = 1L | _ -> false)
+            && (match callComponentExport lc "dtor_val" [| 0L |] 10000 with Ok r -> r.ReturnValue = 1357L | _ -> false))
+        // 2. A -> B -> C where C TRAPS -> BOTH C and B borrows unwind cleanly -> A.LendCount = 0 -> A drops cleanly!
+        let trapRes = callComponentExport lc "run_trap" [| 9090L |] 30000
+        let hA1 = match callComponentExport lc "saved_h" [||] 10000 with Ok r -> int r.ReturnValue | _ -> -1
+        check "w6-hop-trap-unwinds-both" (
+            trapRes = Err Inval
+            && hA1 > 0
+            && activeGuestResourceCount hHop = 1
+            && guestResourceBorrowCount hHop hA1 = Ok 0)
+        check "w6-hop-drop-after-trap" (
+            (match callComponentExport lc "drop_raw" [| int64 hA1 |] 10000 with Ok _ -> true | _ -> false)
+            && activeGuestResourceCount hHop = 0
+            && (match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> r.ReturnValue = 2L | _ -> false)
+            && (match callComponentExport lc "dtor_val" [| 1L |] 10000 with Ok r -> r.ReturnValue = 9090L | _ -> false))
+        // 3. A -> B -> C -> A.try_drop_saved() returns Err Busy, unwinds both borrows cleanly, A drops afterward!
+        let busyRes = callComponentExport lc "run_busy_deep" [| 7070L |] 30000
+        let hA2 = match callComponentExport lc "saved_h" [||] 10000 with Ok r -> int r.ReturnValue | _ -> -1
+        check "w6-hop-deep-busy-unwinds-both" (
+            busyRes = Err Busy
+            && hA2 > 0
+            && activeGuestResourceCount hHop = 1
+            && guestResourceBorrowCount hHop hA2 = Ok 0
+            && (match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> r.ReturnValue = 2L | _ -> false))
+        check "w6-hop-drop-after-busy" (
+            (match callComponentExport lc "drop_raw" [| int64 hA2 |] 10000 with Ok _ -> true | _ -> false)
+            && activeGuestResourceCount hHop = 0
+            && (match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> r.ReturnValue = 3L | _ -> false)
+            && (match callComponentExport lc "dtor_val" [| 2L |] 10000 with Ok r -> r.ReturnValue = 7070L | _ -> false))
+        // 4. Direct multi-hop LendCount + cascading revoke (revoke C releases B's lend, revoke B releases A's lend)
+        let hA3 = match callComponentExport lc "make_raw" [| 5555L |] 10000 with Ok r -> int r.ReturnValue | _ -> -1
+        let rTypeA =
+            let mutable found = 0
+            for rt = 1 to 16 do
+                if found = 0 && (match guestResourceRep hHop oA rt hA3 with Ok 5555L -> true | _ -> false) then
+                    found <- rt
+            found
+        let hB3 = match guestResourceBorrowBegin hHop oA oB rTypeA hA3 with Ok x -> x | Err _ -> -1
+        let hC3 = match guestResourceBorrowBegin hHop oB oC rTypeA hB3 with Ok x -> x | Err _ -> -1
+        check "w6-hop-api-both-busy" (
+            hB3 > 0 && hC3 > 0
+            && guestResourceBorrowCount hHop hA3 = Ok 1
+            && guestResourceBorrowCount hHop hB3 = Ok 1
+            && guestResourceDrop hHop oA rTypeA hA3 = Err Busy
+            && guestResourceDrop hHop oB rTypeA hB3 = Err Busy
+            && guestResourceTransferOwn hHop oA oB rTypeA hA3 = Err Busy)
+        check "w6-hop-revoke-c-unwinds-b-only" (
+            revokeComponentInstance lc "c" = Ok ()
+            && guestResourceBorrowCount hHop hC3 = Err BadF
+            && guestResourceBorrowCount hHop hB3 = Ok 0
+            && guestResourceBorrowCount hHop hA3 = Ok 1
+            && guestResourceDrop hHop oA rTypeA hA3 = Err Busy)
+        check "w6-hop-revoke-b-unwinds-a-and-drops" (
+            revokeComponentInstance lc "b" = Ok ()
+            && guestResourceBorrowCount hHop hB3 = Err BadF
+            && guestResourceBorrowCount hHop hA3 = Ok 0
+            && guestResourceDrop hHop oA rTypeA hA3 = Ok ()
+            && activeGuestResourceCount hHop = 0)
+
+// ============================================================================
+// 24. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -3688,6 +4602,7 @@ testWave4ClocksAndRngGating ()
 testWave4CanonResources ()
 testWave5Floats ()
 testWave5OwnBorrow ()
+testWave6 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed

@@ -2018,8 +2018,7 @@ let intelAuxBlcEnable (enable: bool) =
 
 // Preserve BIOS-programmed DP_EDP_BACKLIGHT_FREQ_SET (0x728) when
 // DP_EDP_BACKLIGHT_FREQ_AUX_SET_ENABLE (0x721[3]) is already set.
-// Returns true to keep 0x721[3] (valid 0x728 recorded, or 0x728 unreadable),
-// false when 0x721[3] is clear or 0x728 is 0 (stale).
+// Mirrors intel_dp.fs mdEdpAuxBlcPreserveBiosFreq via edpAuxBlcBiosFreqAction.
 let intelAuxBlcPreserveBiosFreq (c721: int) =
     if c721 < 0 || (c721 &&& IntelScanout.edpBlcFreqAuxSetEn) = 0 then false
     else
@@ -2027,15 +2026,17 @@ let intelAuxBlcPreserveBiosFreq (c721: int) =
         let write reg value = intelWr (reg * 1<regoff>) value
         let struct (okF, rawF, _, _, _) =
             IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightFreqSet 1 read write delayUs
-        if not okF then true
-        elif IntelScanout.edpAuxBlcHasValidBiosFreq c721 rawF then
-            intelAuxBlcFreqSet <- IntelScanout.edpAuxBlcDecodeFreqSet rawF
+        let raw = if okF then rawF else -1
+        let act = IntelScanout.edpAuxBlcBiosFreqAction c721 raw
+        if act = 2 then
+            intelAuxBlcFreqSet <- IntelScanout.edpAuxBlcDecodeFreqSet raw
             let struct (okPn, rawPn, _, _, _) =
                 IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCount 1 read write delayUs
             if okPn && rawPn >= 0 then
                 let pn = rawPn &&& IntelScanout.edpPwmgenBitCountMask
                 if pn <= 16 then intelAuxBlcPwmPn <- pn
             true
+        elif act = 1 then true
         else false
 
 let intelAuxBlcEnableEx (enable: bool) (freqAuxEn: bool) =
@@ -2080,23 +2081,19 @@ let intelAuxBlcInit () =
             else struct (true, IntelScanout.edpBlcEnable, 0, 0, 0)
         let alreadyDpcd = okM && (c721 &&& IntelScanout.edpBlcModeMask) = IntelScanout.edpBlcModeDpcd
         let alreadyOn = okC && (intelAuxBlcEn = 0 || (c720 &&& IntelScanout.edpBlcEnable) <> 0)
-        if alreadyDpcd && alreadyOn then
-            let freqKeep =
-                if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz = 0 then
-                    intelAuxBlcPreserveBiosFreq c721
-                else (c721 &&& IntelScanout.edpBlcFreqAuxSetEn) <> 0
-            let pct = intelAuxBlcReadPct ()
-            if pct >= 0 then
-                intelBlcPct <- pct
-                gpuBrightnessPct <- pct
-                putS "[GPU-INTEL] eDP AUX backlight on (kept) "
-                putd pct
-                putS "%\n"
-            elif intelAuxBlcSetPct 100 = 1 then
-                let _ =
-                    if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz = 0 then intelAuxBlcEnableEx true freqKeep
-                    else intelAuxBlcEnable true
+        // If already on with readable brightness, keep firmware state (zero DPCD writes).
+        // If brightness readback fails (pct < 0), fall through to full restore so
+        // vbtBlcHz > 0 is re-applied or BIOS 0x721[3]/0x728 is preserved consistently.
+        let pct = if alreadyDpcd && alreadyOn then intelAuxBlcReadPct () else -1
+        if alreadyDpcd && alreadyOn && pct >= 0 then
+            if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz = 0 then
+                let _ = intelAuxBlcPreserveBiosFreq c721
                 ()
+            intelBlcPct <- pct
+            gpuBrightnessPct <- pct
+            putS "[GPU-INTEL] eDP AUX backlight on (kept) "
+            putd pct
+            putS "%\n"
         else
             let freqOk =
                 if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz > 0 then

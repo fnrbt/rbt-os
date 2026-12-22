@@ -1232,6 +1232,16 @@ let edpAuxBlcHasValidBiosFreq curMode rawFreqSet =
     if curMode < 0 || rawFreqSet < 0 then false
     else ((curMode &&& edpBlcFreqAuxSetEn) <> 0) && edpAuxBlcDecodeFreqSet rawFreqSet >= 1
 
+// Outcome of inspecting BIOS-programmed 0x721[3] and 0x728:
+//   0 = clear 0x721[3] (bit unset, unreadable 0x721, or stale 0x728 = 0)
+//   1 = keep 0x721[3] (0x728 unreadable; avoid clobbering firmware state)
+//   2 = keep 0x721[3] and record decoded 0x728 (and optional 0x724)
+let edpAuxBlcBiosFreqAction curMode rawFreqSet =
+    if curMode < 0 || (curMode &&& edpBlcFreqAuxSetEn) = 0 then 0
+    elif rawFreqSet < 0 then 1
+    elif edpAuxBlcHasValidBiosFreq curMode rawFreqSet then 2
+    else 0
+
 // Compute PWM frequency (Hz) from VESA eDP 1.4 27 MHz / (F * 2^Pn).
 // Returns 0 on invalid pre-divider or bit count.
 let edpAuxBlcFreqHzFromPreDivider f pn =

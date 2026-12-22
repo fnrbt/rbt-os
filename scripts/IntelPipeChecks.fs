@@ -3360,6 +3360,344 @@ let checkGen9Wave16 () =
 
     pureOk && adInitOnceOk && adRequestOk && blcParityOk
 
+// Wave 17:
+//  1. Pure edpAuxBlcBiosFreqAction assertions (0=clear, 1=keep unreadable, 2=keep+record).
+//  2. Mock-MMIO adOnCdclkChange + mdEnsureCdclkAudio hook on displayVer >= 13:
+//     uninitialized guard, runtime CDCLK transitions (172.8->652.8->307.2 MHz),
+//     <400 / 0 / -1 safety, displayVer < 13 gating, and unchanged/failed CDCLK skip.
+//  3. Mock-DPCD parity across intelAuxBlcInit and mdEdpAuxBlcOnEx for
+//     alreadyDpcd && alreadyOn: pct < 0 with vbtBlcHz > 0 (re-apply / out-of-range),
+//     vbtBlcHz = 0 (BIOS preserve/unreadable/stale), freqAuxCap = 0, and opt-in
+//     vblankSync (honored on bring-up and pct < 0 restore; zero writes when pct >= 0).
+let checkGen9Wave17 () =
+    // --- 1. Pure edpAuxBlcBiosFreqAction assertions ---
+    let pureOk =
+        edpAuxBlcBiosFreqAction 0x0A 0x05 = 2 &&
+        edpAuxBlcBiosFreqAction 0x08 0x01 = 2 &&
+        edpAuxBlcBiosFreqAction 0x08 0xFF = 2 &&
+        edpAuxBlcBiosFreqAction 0x0A -1 = 1 &&
+        edpAuxBlcBiosFreqAction 0x08 0x00 = 0 &&
+        edpAuxBlcBiosFreqAction 0x02 0x05 = 0 &&
+        edpAuxBlcBiosFreqAction -1 0x05 = 0
+
+    // --- 2. Mock-MMIO adOnCdclkChange + mdEnsureCdclkAudio ---
+    let regAudTsCdclkM = 0x65EA0
+    let regAudTsCdclkN = 0x65EA4
+    let regAudFreqCntrl = 0x65900
+    let regPwrCtl = 0x45404
+    let tsMVal = 60 ||| (1 <<< 31)
+    let mmio = System.Collections.Generic.Dictionary<int, int>()
+    let mutable curVer = 13
+    let mutable curWells = 2
+    let mutable curCdclk = 0
+    let mutable aInit = false
+    let mutable aFreqCntrl = -1
+    let mutable tsMWr = 0
+    let mutable tsNWr = 0
+    let mRd r = if mmio.ContainsKey r then mmio.[r] else 0
+    let mWr r v =
+        if r = regAudTsCdclkM then tsMWr <- tsMWr + 1
+        elif r = regAudTsCdclkN then tsNWr <- tsNWr + 1
+        mmio.[r] <- v
+    let adOnCdclkChange newCdclk =
+        if aInit && curVer >= 13 then
+            let tsN = audioTsCdclkN newCdclk
+            if tsN > 0 then
+                mWr regAudTsCdclkN tsN
+                mWr regAudTsCdclkM tsMVal
+    let adInitOnce () =
+        if not aInit then
+            let pwrCtl = if curVer >= 12 then 0 else mRd regPwrCtl
+            if audioFreqCntrlShouldCapture curVer pwrCtl curWells then
+                aInit <- true
+                let saved = if curVer >= 12 then audFreqGen12Val else mRd regAudFreqCntrl
+                aFreqCntrl <- audioFreqCntrlVal curVer saved
+                adOnCdclkChange curCdclk
+    let mdEnsureCdclkAudio targetCdclk failSet =
+        let prev = curCdclk
+        if not failSet && targetCdclk <> curCdclk then
+            curCdclk <- targetCdclk
+        if curCdclk <> prev then adOnCdclkChange curCdclk
+    let resetAud ver wells cdclk =
+        curVer <- ver; curWells <- wells; curCdclk <- cdclk
+        aInit <- false; aFreqCntrl <- -1; tsMWr <- 0; tsNWr <- 0
+        mmio.Clear()
+        mmio.[regPwrCtl] <- 0x0000000D
+        mmio.[regAudFreqCntrl] <- 0x00004010
+
+    // 2a. Uninitialized audio ignores adOnCdclkChange.
+    resetAud 13 2 172800
+    adOnCdclkChange 652800
+    let uninitSkip = not aInit && tsNWr = 0 && tsMWr = 0
+
+    // 2b. Runtime CDCLK transitions on displayVer 13 (172.8 -> 652.8 -> 307.2 MHz).
+    adInitOnce ()
+    let init172 = aInit && tsNWr = 1 && tsMWr = 1 && mRd regAudTsCdclkN = 432 && mRd regAudTsCdclkM = tsMVal
+    mdEnsureCdclkAudio 652800 false
+    let step652 = tsNWr = 2 && tsMWr = 2 && mRd regAudTsCdclkN = 1632 && mRd regAudTsCdclkM = tsMVal
+    mdEnsureCdclkAudio 307200 false
+    let step307 = tsNWr = 3 && tsMWr = 3 && mRd regAudTsCdclkN = 768 && mRd regAudTsCdclkM = tsMVal
+
+    // 2c. Safe no-op on unchanged CDCLK and failed mdSetCdclk.
+    mdEnsureCdclkAudio 307200 false
+    mdEnsureCdclkAudio 652800 true
+    let noopSameFail = tsNWr = 3 && tsMWr = 3 && curCdclk = 307200 && mRd regAudTsCdclkN = 768
+
+    // 2d. Safe no-op on invalid/too-small CDCLK (0, 399, 300, -1).
+    adOnCdclkChange 0
+    adOnCdclkChange 399
+    adOnCdclkChange 300
+    adOnCdclkChange -1
+    let invalidSkip = tsNWr = 3 && tsMWr = 3 && mRd regAudTsCdclkN = 768
+
+    // 2e. displayVer 12 and 9 skip TS_CDCLK updates even when initialized.
+    resetAud 12 1 172800
+    adInitOnce ()
+    mdEnsureCdclkAudio 652800 false
+    let ver12Skip = aInit && tsNWr = 0 && tsMWr = 0
+    resetAud 9 3 337500
+    adInitOnce ()
+    mdEnsureCdclkAudio 450000 false
+    let ver9Skip = aInit && tsNWr = 0 && tsMWr = 0
+
+    let cdclkHookOk = uninitSkip && init172 && step652 && step307 && noopSameFail && invalidSkip && ver12Skip && ver9Skip
+
+    // --- 3. Mock-DPCD parity: alreadyDpcd && alreadyOn, pct < 0, vbtBlcHz > 0, opt-in vblankSync ---
+    let auxData = 0x64014
+    let auxCtl = 0x64010
+    let dpcd = System.Collections.Generic.Dictionary<int, int>()
+    let mutable failReadAddr = -1
+    let mutable wr720 = 0
+    let mutable wr721 = 0
+    let mutable wr722 = 0
+    let mutable wr724 = 0
+    let mutable wr728 = 0
+    let mutable auxCtlReg = 0
+    let mutable pendingReply = Array.zeroCreate<byte> 20
+    let mutable txBuf = Array.zeroCreate<byte> 20
+    let noDelay (_: int) = ()
+    let dRead r =
+        if r = auxCtl then auxCtlReg
+        elif r >= auxData && r < auxData + 20 then
+            let off = r - auxData
+            (int pendingReply.[off] <<< 24) ||| (int pendingReply.[off + 1] <<< 16) |||
+            (int pendingReply.[off + 2] <<< 8) ||| int pendingReply.[off + 3]
+        else 0
+    let dWrite r v =
+        if r >= auxData && r < auxData + 20 then
+            let off = r - auxData
+            txBuf.[off] <- byte ((v >>> 24) &&& 0xFF)
+            txBuf.[off + 1] <- byte ((v >>> 16) &&& 0xFF)
+            txBuf.[off + 2] <- byte ((v >>> 8) &&& 0xFF)
+            txBuf.[off + 3] <- byte (v &&& 0xFF)
+        elif r = auxCtl then
+            if (v &&& 0x80000000) = 0 then auxCtlReg <- 0
+            else
+                let isRd = (int txBuf.[0] &&& 0xF0) = 0x90
+                let addr = ((int txBuf.[0] &&& 0x0F) <<< 16) ||| (int txBuf.[1] <<< 8) ||| int txBuf.[2]
+                let n = int txBuf.[3] + 1
+                for i = 0 to 19 do pendingReply.[i] <- 0uy
+                if isRd then
+                    if addr = failReadAddr then
+                        pendingReply.[0] <- 0x10uy
+                        auxCtlReg <- 0x40000000 ||| (1 <<< 20)
+                    else
+                        pendingReply.[0] <- 0uy
+                        for i = 0 to n - 1 do
+                            pendingReply.[i + 1] <- byte (if dpcd.ContainsKey (addr + i) then dpcd.[addr + i] else 0)
+                        auxCtlReg <- 0x40000000 ||| ((n + 1) <<< 20)
+                else
+                    for i = 0 to n - 1 do dpcd.[addr + i] <- int txBuf.[4 + i]
+                    if addr = 0x720 then wr720 <- wr720 + 1
+                    elif addr = 0x721 then wr721 <- wr721 + 1
+                    elif addr = 0x722 then wr722 <- wr722 + 1
+                    elif addr = 0x724 then wr724 <- wr724 + 1
+                    elif addr = 0x728 then wr728 <- wr728 + 1
+                    pendingReply.[0] <- 0uy
+                    auxCtlReg <- 0x40000000 ||| (1 <<< 20)
+    let dRead1 addr =
+        let struct (ok, b0, _, _, _) = edpAuxDpcdRead4 0 addr 1 dRead dWrite noDelay
+        if ok then b0 else -1
+    let dWrite1 addr v =
+        edpAuxDpcdWrite2 0 addr v 0 1 dRead dWrite noDelay
+    let mutable bLsb = 0
+    let mutable bEn = 0
+    let mutable bFreqCap = 0
+    let mutable bVbCap = 0
+    let mutable bFreqSet = 0
+    let mutable bPwmPn = 0
+    let mutable bPct = -1
+    let mutable gPct = -1
+    let mutable vbtHz = 0
+    let resetBlc () =
+        dpcd.Clear()
+        dpcd.[0x701] <- 0x05; dpcd.[0x702] <- 0xE6; dpcd.[0x703] <- 0x00; dpcd.[0x704] <- 0x00
+        dpcd.[0x720] <- 0x01; dpcd.[0x721] <- 0x0A
+        dpcd.[0x722] <- 0x80; dpcd.[0x723] <- 0x00
+        dpcd.[0x724] <- 0x0C; dpcd.[0x725] <- 0x08; dpcd.[0x726] <- 0x10; dpcd.[0x728] <- 0x05
+        dpcd.[0x72A] <- 0x00; dpcd.[0x72B] <- 0x00; dpcd.[0x72C] <- 0x00
+        dpcd.[0x72D] <- 0x00; dpcd.[0x72E] <- 0x00; dpcd.[0x72F] <- 0x00
+        failReadAddr <- -1
+        wr720 <- 0; wr721 <- 0; wr722 <- 0; wr724 <- 0; wr728 <- 0
+        bLsb <- 0; bEn <- 0; bFreqCap <- 0; bVbCap <- 0
+        bFreqSet <- 0; bPwmPn <- 0; bPct <- -1; gPct <- -1; vbtHz <- 0
+    let probeBlc () =
+        bLsb <- 0; bEn <- 0; bFreqCap <- 0; bVbCap <- 0; bFreqSet <- 0; bPwmPn <- 0
+        let struct (ok, c1, c2, c3, c4) = edpAuxDpcdRead4 0 edpDpcdGeneralCap1 4 dRead dWrite noDelay
+        if not ok then 0
+        else
+            let struct (auxSet, auxEn, lsb, _) = edpAuxBlcDecodeCaps c1 c2 c3 c4
+            let struct (fCap, _, vbCap, _, _, _) = edpAuxBlcDecodeFlags c1 c2
+            bFreqCap <- if fCap then 1 else 0
+            bVbCap <- if vbCap then 1 else 0
+            if not auxSet then 0
+            else bLsb <- (if lsb then 1 else 0); bEn <- (if auxEn then 1 else 0); 1
+    let preserveBiosFreq c721 =
+        if c721 < 0 || (c721 &&& edpBlcFreqAuxSetEn) = 0 then false
+        else
+            let rawF = dRead1 edpDpcdBacklightFreqSet
+            let act = edpAuxBlcBiosFreqAction c721 rawF
+            if act = 2 then
+                bFreqSet <- edpAuxBlcDecodeFreqSet rawF
+                let rawPn = dRead1 edpDpcdPwmgenBitCount
+                if rawPn >= 0 then
+                    let pn = rawPn &&& edpPwmgenBitCountMask
+                    if pn <= 16 then bPwmPn <- pn
+                true
+            elif act = 1 then true
+            else false
+    let setFreqHz targetHz =
+        let struct (okPn, rMin, rMax, _, _) = edpAuxDpcdRead4 0 edpDpcdPwmgenBitCountCapMin 2 dRead dWrite noDelay
+        let struct (pnOk, pnMin, pnMax) = if okPn then edpAuxBlcDecodePwmgenRange rMin rMax else struct (false, 0, 0)
+        if not pnOk then false
+        else
+            let struct (okLo, l0, l1, l2, _) = edpAuxDpcdRead4 0 edpDpcdBacklightFreqCapMinMsb 3 dRead dWrite noDelay
+            let struct (okHi, h0, h1, h2, _) = edpAuxDpcdRead4 0 edpDpcdBacklightFreqCapMaxMsb 3 dRead dWrite noDelay
+            let capMin = if okLo then edpAuxBlcDecodeFreqCap l0 l1 l2 else -1
+            let capMax = if okHi then edpAuxBlcDecodeFreqCap h0 h1 h2 else -1
+            if capMin < 0 || capMax < 0 then false
+            else
+                let struct (fitOk, pn, f) = edpAuxBlcCalcFreqPreDivider targetHz pnMin pnMax capMin capMax
+                let encF = if fitOk then edpAuxBlcEncodeFreqSet f else -1
+                if encF < 0 then false
+                elif not (dWrite1 edpDpcdPwmgenBitCount (pn &&& edpPwmgenBitCountMask)) then false
+                elif not (dWrite1 edpDpcdBacklightFreqSet encF) then false
+                else bFreqSet <- encF; bPwmPn <- pn; true
+    let readPct () =
+        let lsb = bLsb = 1
+        let nB = if lsb then 2 else 1
+        let struct (ok, msb, lo, _, _) = edpAuxDpcdRead4 0 edpDpcdBacklightBrightnessMsb nB dRead dWrite noDelay
+        if not ok then -1 else edpAuxBlcPctFromLevel (edpAuxBlcDecodeBrightness msb lo lsb) lsb
+    let setPct pct =
+        let lsb = bLsb = 1
+        let lv = edpAuxBlcLevelFromPct pct lsb
+        let struct (msb, lo, nB) = edpAuxBlcEncodeBrightness lv lsb
+        if edpAuxDpcdWrite2 0 edpDpcdBacklightBrightnessMsb msb lo nB dRead dWrite noDelay then
+            bPct <- pct; gPct <- pct; 1
+        else 0
+    // Mirrors both intelAuxBlcInit (useEx = false) and mdEdpAuxBlcOnEx (useEx = true).
+    let runBlc useEx vblankSync =
+        if probeBlc () = 1 then
+            let curMode = dRead1 edpDpcdBacklightModeSet
+            let curCtl = if bEn = 1 then dRead1 edpDpcdDisplayControl else edpBlcEnable
+            let alreadyDpcd = curMode >= 0 && (curMode &&& edpBlcModeMask) = edpBlcModeDpcd
+            let alreadyOn = curCtl >= 0 && (bEn = 0 || (curCtl &&& edpBlcEnable) <> 0)
+            let wantVb = vblankSync && bVbCap = 1
+            let pct = if alreadyDpcd && alreadyOn then readPct () else -1
+            if alreadyDpcd && alreadyOn && pct >= 0 then
+                if bFreqCap = 1 && vbtHz = 0 then
+                    let _ = preserveBiosFreq curMode
+                    ()
+                bPct <- pct; gPct <- pct; 1
+            else
+                let freqOk =
+                    if bFreqCap = 1 && vbtHz > 0 then setFreqHz vbtHz
+                    elif bFreqCap = 1 && curMode >= 0 then preserveBiosFreq curMode
+                    else false
+                if setPct 100 = 1 then
+                    if useEx then
+                        let m = dRead1 edpDpcdBacklightModeSet
+                        let nm = edpAuxBlcModeValEx m true (freqOk && bFreqCap = 1) false
+                        let mOk = nm >= 0 && (nm = (m &&& 0xFF) || dWrite1 edpDpcdBacklightModeSet nm)
+                        if not mOk then 0
+                        elif bEn = 0 then 1
+                        else
+                            let c = dRead1 edpDpcdDisplayControl
+                            let nc = edpAuxBlcDisplayCtlValEx c true wantVb
+                            if nc >= 0 && (nc = (c &&& 0xFF) || dWrite1 edpDpcdDisplayControl nc) then 1 else 0
+                    else
+                        let m = dRead1 edpDpcdBacklightModeSet
+                        let nm = if bFreqCap = 1 then edpAuxBlcModeValEx m true freqOk false else edpAuxBlcModeVal m true
+                        let mOk = nm >= 0 && (nm = (m &&& 0xFF) || dWrite1 edpDpcdBacklightModeSet nm)
+                        if not mOk then 0
+                        elif bEn = 0 then 1
+                        else
+                            let c = dRead1 edpDpcdDisplayControl
+                            let nc = edpAuxBlcDisplayCtlVal c true
+                            if nc >= 0 && (nc = (c &&& 0xFF) || dWrite1 edpDpcdDisplayControl nc) then 1 else 0
+                else 0
+        else 0
+
+    // 3a. alreadyDpcd && alreadyOn, pct < 0, vbtHz = 200 (27MHz / (2 * 2^16) = 206 Hz):
+    //     both intelAuxBlcInit & mdEdpAuxBlcOnEx re-apply vbtHz (pn=16, f=2), restore 100%, set 0x721[3].
+    resetBlc(); vbtHz <- 200; dpcd.[0x721] <- 0x02; dpcd.[0x728] <- 0x05; failReadAddr <- edpDpcdBacklightBrightnessMsb
+    let r3aGpu = runBlc false false
+    let ok3aGpu =
+        r3aGpu = 1 && bPct = 100 && gPct = 100 && bPwmPn = 16 && bFreqSet = 2 &&
+        dpcd.[0x724] = 16 && dpcd.[0x728] = 2 && dpcd.[0x721] = 0x0A && dpcd.[0x720] = 0x01 &&
+        wr724 = 1 && wr728 = 1
+    resetBlc(); vbtHz <- 200; dpcd.[0x721] <- 0x02; dpcd.[0x728] <- 0x05; failReadAddr <- edpDpcdBacklightBrightnessMsb
+    let r3aDpVb = runBlc true true
+    let ok3aDpVb =
+        r3aDpVb = 1 && bPct = 100 && gPct = 100 && bPwmPn = 16 && bFreqSet = 2 &&
+        dpcd.[0x724] = 16 && dpcd.[0x728] = 2 && dpcd.[0x721] = 0x0A && dpcd.[0x720] = 0x81 &&
+        wr724 = 1 && wr728 = 1
+
+    // 3b. Opt-in vblankSync gated by 0x702[7]: cap=0 keeps 0x720[7] clear; vblankSync=false clears stale 0x720[7].
+    resetBlc(); vbtHz <- 200; dpcd.[0x702] <- 0x66; failReadAddr <- edpDpcdBacklightBrightnessMsb
+    let ok3bNoCap =
+        runBlc true true = 1 && bVbCap = 0 && dpcd.[0x720] = 0x01 && dpcd.[0x724] = 16 && dpcd.[0x728] = 2
+    resetBlc(); vbtHz <- 200; dpcd.[0x720] <- 0x81; failReadAddr <- edpDpcdBacklightBrightnessMsb
+    let ok3bClrVb =
+        runBlc true false = 1 && dpcd.[0x720] = 0x01 && dpcd.[0x724] = 16 && dpcd.[0x728] = 2
+
+    // 3c. alreadyDpcd && alreadyOn, pct < 0, vbtHz out of range -> clears stale 0x721[3], still restores 100% + honors vblankSync.
+    resetBlc(); vbtHz <- 50000000; dpcd.[0x721] <- 0x0A; failReadAddr <- edpDpcdBacklightBrightnessMsb
+    let ok3cGpu =
+        runBlc false false = 1 && bPct = 100 && dpcd.[0x721] = 0x02 && dpcd.[0x720] = 0x01 && wr724 = 0 && wr728 = 0
+    resetBlc(); vbtHz <- 50000000; dpcd.[0x721] <- 0x0A; failReadAddr <- edpDpcdBacklightBrightnessMsb
+    let ok3cDp =
+        runBlc true true = 1 && bPct = 100 && dpcd.[0x721] = 0x02 && dpcd.[0x720] = 0x81 && wr724 = 0 && wr728 = 0
+
+    // 3d. alreadyDpcd && alreadyOn, pct < 0, freqAuxCap = 0 -> mdEdpAuxBlcOnEx clears stale 0x721[3] AND honors vblankSync.
+    resetBlc(); dpcd.[0x702] <- 0xC6; dpcd.[0x721] <- 0x0A; failReadAddr <- edpDpcdBacklightBrightnessMsb
+    let ok3dNoFreqCapVb =
+        runBlc true true = 1 && bFreqCap = 0 && bVbCap = 1 && dpcd.[0x721] = 0x02 && dpcd.[0x720] = 0x81 &&
+        wr724 = 0 && wr728 = 0
+
+    // 3e. alreadyDpcd && alreadyOn, pct >= 0 (50%) with vblankSync=true -> zero DPCD writes (keeps firmware 0x720).
+    resetBlc(); dpcd.[0x720] <- 0x01; dpcd.[0x721] <- 0x0A; dpcd.[0x722] <- 0x80; dpcd.[0x723] <- 0x00
+    let ok3eKeepZeroWr =
+        runBlc true true = 1 && bPct = 50 && gPct = 50 && bFreqSet = 5 && bPwmPn = 12 &&
+        dpcd.[0x720] = 0x01 && wr720 = 0 && wr721 = 0 && wr722 = 0 && wr724 = 0 && wr728 = 0
+
+    // 3f. alreadyDpcd && alreadyOn, pct < 0, vbtHz = 0 -> preserves valid BIOS freq & honors vblankSync; clears stale 0x728=0.
+    resetBlc(); dpcd.[0x721] <- 0x0A; failReadAddr <- edpDpcdBacklightBrightnessMsb
+    let ok3fPreserveVb =
+        runBlc true true = 1 && bFreqSet = 5 && bPwmPn = 12 && dpcd.[0x721] = 0x0A && dpcd.[0x720] = 0x81 &&
+        wr724 = 0 && wr728 = 0
+    resetBlc(); dpcd.[0x721] <- 0x0A; dpcd.[0x728] <- 0x00; failReadAddr <- edpDpcdBacklightBrightnessMsb
+    let ok3fStaleVb =
+        runBlc true true = 1 && bFreqSet = 0 && bPwmPn = 0 && dpcd.[0x721] = 0x02 && dpcd.[0x720] = 0x81 &&
+        wr724 = 0 && wr728 = 0
+
+    let blcW17Ok =
+        ok3aGpu && ok3aDpVb && ok3bNoCap && ok3bClrVb &&
+        ok3cGpu && ok3cDp && ok3dNoFreqCapVb && ok3eKeepZeroWr &&
+        ok3fPreserveVb && ok3fStaleVb
+
+    pureOk && cdclkHookOk && blcW17Ok
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -3417,4 +3755,5 @@ let main () =
     if result = 42 && not (checkGen9Wave14 ()) then result <- 520
     if result = 42 && not (checkGen9Wave15 ()) then result <- 530
     if result = 42 && not (checkGen9Wave16 ()) then result <- 540
+    if result = 42 && not (checkGen9Wave17 ()) then result <- 550
     result
