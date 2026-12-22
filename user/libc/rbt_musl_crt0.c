@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "rbt_musl_bridge.h"
+#include "rbt_musl_dl.h"
 
 extern int main(int argc, char **argv, char **envp);
 extern int __libc_start_main(
@@ -41,11 +42,89 @@ __attribute__((weak, noinline)) int rbt_musl_get_argv(const char *const **out_ar
 }
 
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+#define RBT_PKG_INDEX_HASH_HI 0x52504B3149445831ULL /* "RPK1IDX1" */
+#define RBT_PKG_INDEX_HASH_LO 0x0000000000000001ULL
+#define RBT_PKG_INDEX_MAX_BUF 16384U
+
 static rbt_posix_ctx_t        g_rbt_default_posix;
 static rbt_posix_sig_ctx_t    g_rbt_default_sig;
 static rbt_pal_vfs_adapter_t  g_rbt_default_vfs;
+static rbt_pal_pkg_adapter_t  g_rbt_default_pkg;
 static rbt_pal_log_sink_t     g_rbt_default_log;
+static uint8_t                g_rbt_pkg_idx_buf[RBT_PKG_INDEX_MAX_BUF];
 static int                    g_rbt_default_bound;
+
+static uint32_t rbt_crt_u32_le(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8U) |
+           ((uint32_t)p[2] << 16U) |
+           ((uint32_t)p[3] << 24U);
+}
+
+static uint64_t rbt_crt_u64_le(const uint8_t *p) {
+    return ((uint64_t)rbt_crt_u32_le(p)) |
+           ((uint64_t)rbt_crt_u32_le(p + 4U) << 32U);
+}
+
+static void rbt_crt_mount_pkg(rbt_posix_ctx_t *posix, const rbt_pal_backend_t *pal) {
+    if (rbt_pal_pkg_adapter_init(&g_rbt_default_pkg, pal, RBT_PAL_PKG_CAP_DEFAULT) != 0) {
+        return;
+    }
+
+    if (pal->pkg_open_asset != NULL && pal->pkg_read_asset != NULL && pal->pkg_close_asset != NULL) {
+        uint64_t idx_size = 0ULL;
+        int64_t h = pal->pkg_open_asset(pal->user, RBT_PAL_PKG_CAP_DEFAULT,
+                                        RBT_PKG_INDEX_HASH_HI, RBT_PKG_INDEX_HASH_LO,
+                                        &idx_size);
+        if (h > 0) {
+            if (idx_size >= 8ULL && idx_size <= (uint64_t)sizeof(g_rbt_pkg_idx_buf)) {
+                size_t got = 0U;
+                size_t want = (size_t)idx_size;
+                while (got < want) {
+                    int64_t n = pal->pkg_read_asset(pal->user, h, (uint64_t)got,
+                                                    g_rbt_pkg_idx_buf + got, want - got);
+                    if (n <= 0) {
+                        break;
+                    }
+                    got += (size_t)n;
+                }
+                if (got == want &&
+                    g_rbt_pkg_idx_buf[0] == (uint8_t)'R' &&
+                    g_rbt_pkg_idx_buf[1] == (uint8_t)'P' &&
+                    g_rbt_pkg_idx_buf[2] == (uint8_t)'K' &&
+                    g_rbt_pkg_idx_buf[3] == (uint8_t)'I') {
+                    uint32_t count = rbt_crt_u32_le(g_rbt_pkg_idx_buf + 4U);
+                    if (count <= RBT_PAL_PKG_MAX_ASSETS) {
+                        size_t pos = 8U;
+                        for (uint32_t i = 0U; i < count; i++) {
+                            if (pos + 4U > want) {
+                                break;
+                            }
+                            uint32_t plen = rbt_crt_u32_le(g_rbt_pkg_idx_buf + pos);
+                            pos += 4U;
+                            if (plen == 0U || plen >= RBT_POSIX_PATH_MAX || pos + plen + 24U > want) {
+                                break;
+                            }
+                            char rel_path[RBT_POSIX_PATH_MAX];
+                            for (uint32_t k = 0U; k < plen; k++) {
+                                rel_path[k] = (char)g_rbt_pkg_idx_buf[pos + k];
+                            }
+                            rel_path[plen] = '\0';
+                            pos += plen;
+                            uint64_t hi = rbt_crt_u64_le(g_rbt_pkg_idx_buf + pos);
+                            uint64_t lo = rbt_crt_u64_le(g_rbt_pkg_idx_buf + pos + 8U);
+                            pos += 24U; /* hi + lo + size */
+                            (void)rbt_pal_pkg_adapter_register(&g_rbt_default_pkg, rel_path, hi, lo);
+                        }
+                    }
+                }
+            }
+            (void)pal->pkg_close_asset(pal->user, h);
+        }
+    }
+
+    (void)rbt_posix_mount_pal_pkg(posix, "/pkg", &g_rbt_default_pkg);
+}
 #endif
 
 __attribute__((weak)) void rbt_musl_ring3_bind(void) {
@@ -98,6 +177,8 @@ __attribute__((weak)) void rbt_musl_ring3_bind(void) {
         if (rbt_pal_vfs_adapter_init(&g_rbt_default_vfs, pal, RBT_PAL_VFS_CAP_DEFAULT) == 0) {
             (void)rbt_posix_mount_pal_vfs(&g_rbt_default_posix, "/", false, &g_rbt_default_vfs);
         }
+        rbt_crt_mount_pkg(&g_rbt_default_posix, pal);
+        (void)rbt_musl_dl_bind(&g_rbt_default_posix, pal, NULL, NULL);
     }
 
     rbt_posix_sig_cfg_t scfg;
