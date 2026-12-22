@@ -1,6 +1,6 @@
 # Erlang / BEAM on `rbt-os`
 
-Design and Wave 1–17 implementation note for running Erlang/BEAM bytecode as an untrusted, capability-scoped ring-3 actor VM over [`UmSandbox`](../os/um_sandbox.fs) and the [`user/dotnet-pal/rbt_pal.h`](../user/dotnet-pal/rbt_pal.h) syscall ABI (`0x1001..0x1013`).
+Design and Wave 1–18 implementation note for running Erlang/BEAM bytecode as an untrusted, capability-scoped ring-3 actor VM over [`UmSandbox`](../os/um_sandbox.fs) and the [`user/dotnet-pal/rbt_pal.h`](../user/dotnet-pal/rbt_pal.h) syscall ABI (`0x1001..0x1013`).
 
 ## Why BEAM Fits `rbt-os`
 
@@ -205,9 +205,23 @@ Extended `user/beam/beam.h` (`a_split`, `a_seq`, `a_last`, `a_nthtail`, `a_nth`)
 - **Fail-closed safety:** unknown arities (`lists:split/1`, `lists:split/3`, `lists:seq/1`, `lists:seq/4`, `lists:last/2`, `lists:nth/1`, `lists:nthtail/3`) fail closed with `cap_denied`.
 - Verified by new fixture `w17_lists_util` (`test_w17_lists_util` in `beam_host_test.c`, Test 24 `main/0` returning `{ok, 1717}` in `beam_guest.c`): `seq/2,3` (forward/reverse/step/empty/zero-incr/61-bit extremes/`bif2`/`gc_bif3`), `split/2` (0/mid/full/empty/boxed/`bif2`), `last/1`/`nth/2`/`nthtail/2` (incl. OTP improper-tail cases and `bif1`/`bif2`), composition and `call_ext_only` tail calls, direct `proc->heap_top` zero-alloc checks (`last/1`, `nth/2`, `nthtail/2`, empty `seq/2,3`), `grow_main` (`grow peak=4p`, `heap_growths >= 1`, `heap_shrinks == 1`, `{ok, 861}`), 23 `badarg` traces (incl. 61-bit boundaries and non-tail `bif2`/`gc_bif3`), 21 `function_clause` traces (incl. non-tail `bif1`/`bif2`), 5 forged cyclic list tests (`split` x2 → `badarg`; `last`/`nth`/`nthtail` → `function_clause`), 5 tight 3-page `heap_limit`/overflow tests, and 7 unknown-arity `cap_denied` checks. Host ASan/UBSan/LSan (`-std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -pedantic`, `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1`) passed with zero errors and zero leaks.
 
+## Wave 18: `lists:{sum/1, duplicate/2, sublist/2, sublist/3, droplast/1}` and `maps:from_keys/2`
+
+Extended `user/beam/beam.h` (`a_from_keys`, `a_sum`, `a_duplicate`, `a_sublist`, `a_droplast`) and `user/beam/beam_vm.c` with 6 iterative helpers and `map_from_keys_collect` (preserving all `hello.txt` and `config.txt` checks unchanged):
+- **`lists:sum/1`:** zero-allocation iterative walk validated upfront via cycle-bounded `lists_validate_proper`. Accumulates using unsigned `uint64_t` addition and emits `(acc << 3) | BEAM_TT_INT` to match `beam_vm.c`'s 61-bit signed wrap arithmetic (`erlang:+/2`) with zero signed overflow UB. Raises `{badarg, Trace}` on non-list, improper tail, forged cycle, or non-integer element.
+- **`lists:duplicate/2`:** raises `{function_clause, Trace}` on non-integer or negative `N` (matching OTP `stdlib/src/lists.erl`). Returns `[]` with zero allocation when `N == 0` (including boxed `Elem`); enforces `(uint64_t)n > UINT32_MAX / 2U` → `heap_limit`; reserves `2 * len` words upfront via `bif_ensure_heap_saving_args` (preserving boxed `Elem` across GC/growth) and allocates the cons spine contiguously in forward order.
+- **`lists:sublist/2` and `lists:sublist/3`:** implements the exact OTP `stdlib/src/lists.erl` clauses, cycle-bounded by `(proc->heap_top / 2U) + 1U`:
+  - `sublist/2` tolerates an improper tail beyond `Len` (`sublist([1, 2 | bad], 2) -> [1, 2]`, `sublist([1, 2 | bad], 0) -> []`) and raises `{function_clause, Trace}` if `Len` is non-integer/negative, `List` is non-list (`sublist(bad, 0)`), an improper tail is reached before `Len`, or the cycle bound is hit.
+  - `sublist/3` matches `sublist([], S, _L) when is_integer(S), S >= 2 -> []` (even for negative/non-int `L` when the list ends before reaching `Start`), validates `L >= 0` and `is_list` once `Start` reaches `1`, tolerates improper tails past `Start + Len - 1`, and raises `{function_clause, Trace}` otherwise or on cycle bound.
+  - Both return `[]` with zero allocation when `actual == 0`, reserve `2 * actual` words via `bif_ensure_heap_saving_args` (re-skipping `Start - 1` from `saved[0]` if `did_gc`), and copy contiguously in forward order.
+- **`lists:droplast/1`:** validates proper list via `lists_validate_proper` and rejects `[]`, non-lists, improper tails, and forged cycles with `{function_clause, Trace}` (matching OTP). Returns `[]` with zero allocation for 1-element lists; otherwise reserves `2 * (len - 1)` words via `bif_ensure_heap_saving_args` and copies contiguously in forward order.
+- **`maps:from_keys/2`:** validates proper list of keys via cycle-bounded `map_from_keys_collect`, deduplicates keys via `term_eq` in **first-seen insertion order** matching existing `maps:from_list/1` / `maps:put/3` / `maps:merge/2` / `PUT_MAP_ASSOC` layout (`buf_alloc_map`; `beam_vm.c` does not yet have a general `term_cmp` sort comparator, and `term_eq` compares maps structurally regardless of order). Preserves `badarg` precedence over `system_limit` (`> BEAM_MAP_MAX_PAIRS` = 32 unique keys; duplicates beyond 32 list items succeed if unique count ≤ 32). Reserves `1 + 2 * out_cnt` words via `bif_ensure_heap_saving_args` and re-collects on `did_gc` (preserving boxed keys and boxed value).
+- **Fail-closed safety:** unknown arities (`lists:sum/0`, `lists:sum/2`, `lists:duplicate/1`, `lists:duplicate/3`, `lists:sublist/1`, `lists:sublist/4`, `lists:droplast/0`, `lists:droplast/2`, `maps:from_keys/1`, `maps:from_keys/3`) fail closed with `cap_denied`.
+- Verified by new fixture `w18_lists_maps` (`test_w18_lists_maps` in `beam_host_test.c`, Test 25 `main/0` returning `{ok, 1818}` in `beam_guest.c`): 61-bit signed wrap in `sum/1`, boxed sharing and `N = 0` in `duplicate/2`, `SMALL_MAX` / improper-tail / OTP `sublist([], 5, foo)` clauses in `sublist/2,3`, immutability in `droplast/1`, dedup + 32-unique-key-with-duplicates + `from_list/1` parity + boxed keys/values in `maps:from_keys/2`, non-tail `bif1`/`bif2`/`gc_bif3`, composition, direct `proc->heap_top` zero-alloc checks (`sum/1`, `duplicate(0, _)`, `sublist(L, 0)`, `sublist(L, past_end, _)`, `droplast([X])`), `grow_main` (`grow peak=4p`, `heap_growths >= 1`, `heap_shrinks == 1`, `{ok, 1899}`), 15 `badarg` traces (incl. `badarg` > `system_limit` precedence), 2 `system_limit` traces, 28 `function_clause` traces, 6 forged cyclic list tests (`sum`/`from_keys` → `badarg`; `sublist` x3/`droplast` → `function_clause`), 5 tight 3-page `heap_limit`/overflow tests, and 10 unknown-arity `cap_denied` checks. Host ASan/UBSan/LSan (`-std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -pedantic`, `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1`) passed with zero errors and zero leaks.
+
 ## Build & Verification
 
-Host test suite (assembles all 25 `.beam` fixtures, compiles with `-Wall -Wextra -Werror -pedantic`, verifies zero arena leaks):
+Host test suite (assembles all 26 `.beam` fixtures, compiles with `-Wall -Wextra -Werror -pedantic`, verifies zero arena leaks):
 
 ```bash
 bash user/beam/build_host.sh
@@ -221,15 +235,15 @@ readelf -h -S -l user/beam/beam_guest.elf
 nm -u user/beam/beam_guest.elf
 ```
 
-Expected ELF layout (Wave 17, `-Os`):
-- `ET_EXEC`, `x86-64`, entry `_start` inside RX segment (`0x80000121aa`).
-- `PT_LOAD` RX (`PF_R | PF_X`) at `0x8000010000` (`0x284e8` bytes: `.text` `0x19707`, `.rodata` `0xe4e8`; ~799 KiB headroom before `0x8000100000`).
-- `PT_LOAD` RW (`PF_R | PF_W`) at `0x8000100000` (`0x38368` memsz, `0` filesz: `.bss`/`.lbss` folded cleanly into `.bss`, ending at `0x8000138368`).
+Expected ELF layout (Wave 18, `-Os`):
+- `ET_EXEC`, `x86-64`, entry `_start` inside RX segment (`0x80000122e5`).
+- `PT_LOAD` RX (`PF_R | PF_X`) at `0x8000010000` (`0x2a488` bytes: `.text` `0x1ada7`, `.rodata` `0xf488`; ~791 KiB headroom before `0x8000100000`).
+- `PT_LOAD` RW (`PF_R | PF_W`) at `0x8000100000` (`0x38380` memsz, `0` filesz: `.bss`/`.lbss` folded cleanly into `.bss`, ending at `0x8000138380`).
 - Zero `RWX` segments, zero undefined symbols.
 
-## Recommended Wave 18 Increment
+## Recommended Wave 19 Increment
 
-1. **Live `vst` KVM run of `beam_guest.elf` (Tests 1–24):** boot the rebuilt `beam_guest.elf` under `pal-probe` on real KVM with PAL W4's 128-page pool and verify all 24 tests exit `0`, including concurrent `hello.txt` + `config.txt` multi-asset lookup (Test 23) and Wave 17 `lists:{split,seq,last,nthtail,nth}` (Test 24).
-2. **Real `erlc`-compiled OTP module smoke test (when `erlc` is available):** compile a small Erlang module with real `erlc` exercising compressed `LitT`, closures, maps, `erlang:length/1`, `maps:*`, `lists:{split,seq,last,nthtail,nth,zip,unzip,takewhile,dropwhile,flatmap,partition,map,filter,foldl,foldr,any,all,foreach,reverse,member,key*,append,flatten}`, `bs_create_bin`, and `bs_match`.
-3. **Additional common stdlib helpers:** `lists:{sum/1, duplicate/2, sublist/2, sublist/3, droplast/1, usort/1}` or `maps:from_keys/2` if demanded by real `erlc` fixtures.
+1. **Live `vst` KVM run of `beam_guest.elf` (Tests 1–25):** boot the rebuilt `beam_guest.elf` under `pal-probe` on real KVM with PAL W4's 128-page pool and verify all 25 tests exit `0`, including concurrent `hello.txt` + `config.txt` multi-asset lookup (Test 23), Wave 17 `lists:{split,seq,last,nthtail,nth}` (Test 24), and Wave 18 `lists:{sum,duplicate,sublist,droplast}` + `maps:from_keys` (Test 25).
+2. **Real `erlc`-compiled OTP module smoke test (when `erlc` is available):** compile a small Erlang module with real `erlc` exercising compressed `LitT`, closures, maps, `erlang:length/1`, `maps:*`, `lists:{sum,duplicate,sublist,droplast,split,seq,last,nthtail,nth,zip,unzip,takewhile,dropwhile,flatmap,partition,map,filter,foldl,foldr,any,all,foreach,reverse,member,key*,append,flatten}`, `bs_create_bin`, and `bs_match`.
+3. **General Erlang term ordering (`term_cmp`) + `lists:{sort/1, usort/1}` and canonical map key sorting:** add a bounded, iterative total-order comparator matching OTP term ordering (integers < atoms < refs < funs < pids < tuples < maps < lists < binaries), then optionally canonicalize map key storage order and add `lists:{sort/1, usort/1}` and `maps:{merge_with/3, intersect/2}`.
 4. **Explicit `log_cap` argument & multi-scheduler OS threads:** pass explicit `log_cap` into `beam_main(pkg_cap, log_cap)` from `UmSandbox` (instead of defaulting to `RBT_PAL_LOG_CAP_DEFAULT`), and map cooperative BEAM schedulers onto `rbt_pal_spawn_thread` + `rbt_pal_futex_wait`/`wake` with per-scheduler work-stealing queues and zero shared mutable Erlang heaps.

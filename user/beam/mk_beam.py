@@ -10178,6 +10178,504 @@ def build_w17_lists_util() -> bytes:
     return b.build()
 
 
+def build_w18_lists_maps() -> bytes:
+    """Wave 18: lists:{sum/1, duplicate/2, sublist/2, sublist/3, droplast/1}
+    and maps:from_keys/2."""
+    b = BeamBuilder("w18_lists_maps")
+    A = b.A
+    b.export("main", 0, 2)
+    b.export("grow_main", 0, 11)
+    b.export("badarg_case", 1, 31)
+    b.export("system_limit_case", 1, 51)
+    b.export("fc_case", 1, 71)
+    b.export("cycle_case", 2, 111)
+    b.export("heap_limit_case", 1, 131)
+    b.export("unknown_case", 1, 151)
+    b.export("tail_sum", 1, 171)
+    b.export("tail_dup", 2, 173)
+    b.export("tail_sub2", 2, 175)
+    b.export("tail_sub3", 3, 177)
+    b.export("tail_drop", 1, 179)
+
+    def make_list(elems: List[Op], dst: Op, live: int, tail: Op | None = None) -> None:
+        if tail is None:
+            b.move(NIL(), dst)
+        else:
+            b.move(tail, dst)
+        if not elems:
+            return
+        b.test_heap(2 * len(elems), live)
+        for e in reversed(elems):
+            b.put_list(e, dst, dst)
+
+    def make_tuple(elems: List[Op], dst: Op, live: int) -> None:
+        b.test_heap(len(elems) + 1, live)
+        b.put_tuple2(dst, elems)
+
+    def assert_eq(got: Op, exp: Op) -> None:
+        b.is_eq_exact(220, got, exp)
+
+    SMALL_MIN = -(1 << 60)
+    SMALL_MAX = (1 << 60) - 1
+
+    # main() -> {ok, 1818}
+    b.label(1); b.func_info("main", 0); b.label(2)
+    b.allocate(4, 0)
+
+    # --- lists:sum/1 ---
+    b.move(NIL(), X(0))
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(0))
+
+    make_list([I(42)], X(0), 0)
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(42))
+
+    make_list([I(1), I(2), I(3), I(4), I(5)], X(0), 0)
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(15))
+
+    make_list([I(-10), I(3), I(-5), I(12)], X(0), 0)
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(0))
+
+    # 61-bit signed wrap semantics (no UB, matches erlang:+/2)
+    make_list([I(SMALL_MAX), I(1)], X(0), 0)
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(SMALL_MIN))
+
+    make_list([I(SMALL_MIN), I(-1)], X(0), 0)
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(SMALL_MAX))
+
+    make_list([I(SMALL_MAX), I(SMALL_MIN)], X(0), 0)
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(-1))
+
+    # Non-tail bif1 for lists:sum/1
+    make_list([I(7), I(8), I(9)], X(1), 0)
+    b.bif1(0, "lists", "sum", X(1), X(0))
+    assert_eq(X(0), I(24))
+
+    # --- lists:duplicate/2 ---
+    b.move(I(0), X(0)); b.move(A("x"), X(1))
+    b.call_ext(2, "lists", "duplicate")
+    assert_eq(X(0), NIL())
+
+    # Boxed element with N=0 -> []
+    make_tuple([A("pair"), I(7)], X(1), 0)
+    b.move(X(1), Y(0))
+    b.move(I(0), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "duplicate")
+    assert_eq(X(0), NIL())
+
+    b.move(I(1), X(0)); b.move(A("z"), X(1))
+    b.call_ext(2, "lists", "duplicate")
+    make_list([A("z")], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(4), X(0)); b.move(I(9), X(1))
+    b.call_ext(2, "lists", "duplicate")
+    make_list([I(9), I(9), I(9), I(9)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # Boxed element shared across copies
+    b.move(I(3), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "duplicate")
+    make_list([Y(0), Y(0), Y(0)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # Non-tail bif2 for lists:duplicate/2
+    b.bif2(0, "lists", "duplicate", I(3), A("q"), X(0))
+    make_list([A("q"), A("q"), A("q")], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # --- lists:sublist/2 ---
+    b.move(NIL(), X(0)); b.move(I(0), X(1))
+    b.call_ext(2, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    b.move(NIL(), X(0)); b.move(I(5), X(1))
+    b.call_ext(2, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    # Save [10, 20, 30, 40] in Y(1)
+    make_list([I(10), I(20), I(30), I(40)], X(0), 0)
+    b.move(X(0), Y(1))
+
+    b.move(Y(1), X(0)); b.move(I(0), X(1))
+    b.call_ext(2, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    b.move(Y(1), X(0)); b.move(I(2), X(1))
+    b.call_ext(2, "lists", "sublist")
+    make_list([I(10), I(20)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(Y(1), X(0)); b.move(I(4), X(1))
+    b.call_ext(2, "lists", "sublist")
+    assert_eq(X(0), Y(1))
+
+    b.move(Y(1), X(0)); b.move(I(99), X(1))
+    b.call_ext(2, "lists", "sublist")
+    assert_eq(X(0), Y(1))
+
+    b.move(Y(1), X(0)); b.move(I(SMALL_MAX), X(1))
+    b.call_ext(2, "lists", "sublist")
+    assert_eq(X(0), Y(1))
+
+    # Improper tail tolerance matching OTP lists:sublist/2
+    make_list([I(1), I(2)], X(0), 0, tail=A("bad"))
+    b.move(X(0), Y(2))
+    b.move(Y(2), X(0)); b.move(I(0), X(1))
+    b.call_ext(2, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    b.move(Y(2), X(0)); b.move(I(2), X(1))
+    b.call_ext(2, "lists", "sublist")
+    make_list([I(1), I(2)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # Non-tail bif2 for lists:sublist/2
+    b.bif2(0, "lists", "sublist", Y(1), I(3), X(0))
+    make_list([I(10), I(20), I(30)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # --- lists:sublist/3 ---
+    b.move(Y(1), X(0)); b.move(I(1), X(1)); b.move(I(2), X(2))
+    b.call_ext(3, "lists", "sublist")
+    make_list([I(10), I(20)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(Y(1), X(0)); b.move(I(2), X(1)); b.move(I(2), X(2))
+    b.call_ext(3, "lists", "sublist")
+    make_list([I(20), I(30)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(Y(1), X(0)); b.move(I(3), X(1)); b.move(I(10), X(2))
+    b.call_ext(3, "lists", "sublist")
+    make_list([I(30), I(40)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(Y(1), X(0)); b.move(I(4), X(1)); b.move(I(0), X(2))
+    b.call_ext(3, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    b.move(Y(1), X(0)); b.move(I(5), X(1)); b.move(I(2), X(2))
+    b.call_ext(3, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    b.move(Y(1), X(0)); b.move(I(SMALL_MAX), X(1)); b.move(I(5), X(2))
+    b.call_ext(3, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    b.move(Y(1), X(0)); b.move(I(2), X(1)); b.move(I(SMALL_MAX), X(2))
+    b.call_ext(3, "lists", "sublist")
+    make_list([I(20), I(30), I(40)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # Exact OTP sublist([], S, _L) when S >= 2 -> []
+    b.move(NIL(), X(0)); b.move(I(5), X(1)); b.move(A("foo"), X(2))
+    b.call_ext(3, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    b.move(Y(1), X(0)); b.move(I(6), X(1)); b.move(I(-1), X(2))
+    b.call_ext(3, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    # Improper tail tolerance in sublist/3
+    b.move(Y(2), X(0)); b.move(I(2), X(1)); b.move(I(0), X(2))
+    b.call_ext(3, "lists", "sublist")
+    assert_eq(X(0), NIL())
+
+    b.move(Y(2), X(0)); b.move(I(2), X(1)); b.move(I(1), X(2))
+    b.call_ext(3, "lists", "sublist")
+    make_list([I(2)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # Non-tail gc_bif3 for lists:sublist/3
+    b.gc_bif3(0, 0, "lists", "sublist", Y(1), I(2), I(3), X(0))
+    make_list([I(20), I(30), I(40)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # --- lists:droplast/1 ---
+    make_list([I(99)], X(0), 0)
+    b.call_ext(1, "lists", "droplast")
+    assert_eq(X(0), NIL())
+
+    b.move(Y(1), X(0))
+    b.call_ext(1, "lists", "droplast")
+    make_list([I(10), I(20), I(30)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # Verify Y(1) immutability
+    make_list([I(10), I(20), I(30), I(40)], X(1), 0)
+    assert_eq(Y(1), X(1))
+
+    # Non-tail bif1 for lists:droplast/1
+    b.bif1(0, "lists", "droplast", Y(1), X(0))
+    make_list([I(10), I(20), I(30)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # --- maps:from_keys/2 ---
+    b.move(NIL(), X(0)); b.move(I(7), X(1))
+    b.call_ext(2, "maps", "from_keys")
+    b.call_ext(1, "maps", "size")
+    assert_eq(X(0), I(0))
+
+    # Dedup keys [a, b, a, c, b] -> #{a => 42, b => 42, c => 42}
+    make_list([A("a"), A("b"), A("a"), A("c"), A("b")], X(0), 0)
+    b.move(I(42), X(1))
+    b.call_ext(2, "maps", "from_keys")
+    b.move(X(0), Y(3))
+    b.move(Y(3), X(0))
+    b.call_ext(1, "maps", "size")
+    assert_eq(X(0), I(3))
+
+    # Key order matches maps:from_list/1 / insertion order: [a, b, c]
+    b.move(Y(3), X(0))
+    b.call_ext(1, "maps", "keys")
+    make_list([A("a"), A("b"), A("c")], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(A("b"), X(0)); b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    assert_eq(X(0), I(42))
+
+    # Compare equality against maps:from_list/1
+    make_tuple([A("a"), I(42)], X(0), 0)
+    make_tuple([A("b"), I(42)], X(1), 1)
+    make_tuple([A("c"), I(42)], X(2), 2)
+    make_list([X(0), X(1), X(2)], X(3), 3)
+    b.move(X(3), X(0))
+    b.call_ext(1, "maps", "from_list")
+    assert_eq(X(0), Y(3))
+
+    # Exact 32 unique keys + duplicates (>32 list items total, 32 unique -> OK)
+    b.move(I(1), X(0)); b.move(I(32), X(1))
+    b.call_ext(2, "lists", "seq")
+    make_list([I(1), I(5), I(10), I(32)], X(1), 1)
+    b.call_ext(2, "lists", "append")
+    b.move(I(9), X(1))
+    b.call_ext(2, "maps", "from_keys")
+    b.move(X(0), Y(3))
+    b.move(Y(3), X(0))
+    b.call_ext(1, "maps", "size")
+    assert_eq(X(0), I(32))
+    b.move(I(32), X(0)); b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    assert_eq(X(0), I(9))
+
+    # Boxed key and boxed value via non-tail bif2
+    make_list([Y(0), I(1)], X(1), 0)
+    b.bif2(0, "maps", "from_keys", X(1), Y(0), X(0))
+    b.move(X(0), Y(3))
+    b.move(Y(0), X(0)); b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    assert_eq(X(0), Y(0))
+
+    # Round-trip composition
+    b.move(I(5), X(0)); b.move(I(10), X(1))
+    b.call_ext(2, "lists", "duplicate")
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(50))
+
+    b.move(I(1), X(0)); b.move(I(10), X(1))
+    b.call_ext(2, "lists", "seq")
+    b.call_ext(1, "lists", "droplast")
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(45))
+
+    b.move(I(1), X(0)); b.move(I(10), X(1))
+    b.call_ext(2, "lists", "seq")
+    b.move(I(4), X(1)); b.move(I(3), X(2))
+    b.call_ext(3, "lists", "sublist")
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(15))
+
+    b.move(I(10), X(0)); b.move(A("k"), X(1))
+    b.call_ext(2, "lists", "duplicate")
+    b.move(I(7), X(1))
+    b.call_ext(2, "maps", "from_keys")
+    b.call_ext(1, "maps", "size")
+    assert_eq(X(0), I(1))
+
+    make_tuple([A("ok"), I(1818)], X(0), 0)
+    b.deallocate(4); b.ret()
+
+    # grow_main() -> {ok, 1899} (forces GC + dynamic growth 3p->4p+ + exit shrink)
+    b.label(10); b.func_info("grow_main", 0); b.label(11)
+    b.allocate(2, 0)
+    make_tuple([A("box"), I(1899)], X(0), 0)
+    b.move(X(0), Y(0))
+    b.move(I(160), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "duplicate")
+    b.move(X(0), Y(1))
+    b.move(Y(1), X(0)); b.move(I(20), X(1)); b.move(I(120), X(2))
+    b.call_ext(3, "lists", "sublist")
+    b.call_ext(1, "lists", "droplast")
+    b.call_ext(1, "erlang", "length")
+    assert_eq(X(0), I(119))
+    b.move(I(1), X(0)); b.move(I(20), X(1))
+    b.call_ext(2, "lists", "seq")
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "from_keys")
+    b.move(X(0), X(1)); b.move(I(20), X(0))
+    b.call_ext(2, "maps", "get")
+    assert_eq(X(0), Y(0))
+    b.get_tuple_element(Y(0), 1, X(1))
+    make_tuple([A("ok"), X(1)], X(0), 2)
+    b.deallocate(2); b.ret()
+
+    # badarg_case(1..15) -> {badarg, Trace}
+    b.label(30); b.func_info("badarg_case", 1); b.label(31)
+    b.select_val(
+        X(0), 220,
+        [(I(i), 31 + i) for i in range(1, 16)]
+    )
+    # lists:sum/1 badarg
+    b.label(32); b.move(A("atom"), X(0)); b.call_ext_only(1, "lists", "sum")
+    b.label(33); b.move(I(7), X(0)); b.call_ext_only(1, "lists", "sum")
+    b.label(34); make_tuple([I(1)], X(0), 0); b.call_ext_only(1, "lists", "sum")
+    b.label(35); make_list([I(1)], X(0), 0, tail=I(2)); b.call_ext_only(1, "lists", "sum")
+    b.label(36); make_list([A("a")], X(0), 0); b.call_ext_only(1, "lists", "sum")
+    b.label(37); make_list([I(1), A("b"), I(3)], X(0), 0); b.call_ext_only(1, "lists", "sum")
+    b.label(38); make_list([NIL()], X(0), 0); b.call_ext_only(1, "lists", "sum")
+    b.label(39); make_tuple([I(1)], X(1), 0); make_list([X(1)], X(0), 2); b.call_ext_only(1, "lists", "sum")
+    b.label(40); b.allocate(1, 0); make_list([I(1), A("x")], X(1), 0); b.bif1(0, "lists", "sum", X(1), X(0)); b.deallocate(1); b.ret()
+    # maps:from_keys/2 badarg
+    b.label(41); b.move(A("atom"), X(0)); b.move(I(1), X(1)); b.call_ext_only(2, "maps", "from_keys")
+    b.label(42); b.move(I(9), X(0)); b.move(I(1), X(1)); b.call_ext_only(2, "maps", "from_keys")
+    b.label(43)
+    b.allocate(1, 0)
+    b.move(NIL(), X(0)); b.move(I(1), X(1)); b.call_ext(2, "maps", "from_keys")
+    b.move(I(1), X(1)); b.call_ext(2, "maps", "from_keys")
+    b.deallocate(1); b.ret()
+    b.label(44); make_list([A("a")], X(0), 0, tail=A("b")); b.move(I(1), X(1)); b.call_ext_only(2, "maps", "from_keys")
+    # >32 unique keys ending in improper tail -> badarg takes precedence over system_limit
+    b.label(45)
+    b.allocate(1, 0)
+    b.move(I(1), X(0)); b.move(I(33), X(1)); b.call_ext(2, "lists", "seq")
+    b.move(X(0), Y(0))
+    make_list([I(99)], X(1), 0, tail=A("bad"))
+    b.move(Y(0), X(0)); b.call_ext(2, "lists", "append")
+    b.move(I(1), X(1)); b.call_ext(2, "maps", "from_keys")
+    b.deallocate(1); b.ret()
+    b.label(46); b.allocate(1, 0); b.bif2(0, "maps", "from_keys", A("bad"), I(1), X(0)); b.deallocate(1); b.ret()
+
+    # system_limit_case(1..2) -> {system_limit, Trace}
+    b.label(50); b.func_info("system_limit_case", 1); b.label(51)
+    b.select_val(X(0), 220, [(I(1), 52), (I(2), 53)])
+    b.label(52)
+    b.allocate(1, 0)
+    b.move(I(1), X(0)); b.move(I(33), X(1)); b.call_ext(2, "lists", "seq")
+    b.move(I(1), X(1)); b.call_ext(2, "maps", "from_keys")
+    b.deallocate(1); b.ret()
+    b.label(53)
+    b.allocate(1, 0)
+    b.move(I(1), X(0)); b.move(I(33), X(1)); b.call_ext(2, "lists", "seq")
+    b.bif2(0, "maps", "from_keys", X(0), I(1), X(0))
+    b.deallocate(1); b.ret()
+
+    # fc_case(1..28) -> {function_clause, Trace}
+    b.label(70); b.func_info("fc_case", 1); b.label(71)
+    b.select_val(
+        X(0), 220,
+        [(I(i), 71 + i) for i in range(1, 29)]
+    )
+    # duplicate/2
+    b.label(72); b.move(I(-1), X(0)); b.move(A("a"), X(1)); b.call_ext_only(2, "lists", "duplicate")
+    b.label(73); b.move(A("n"), X(0)); b.move(A("a"), X(1)); b.call_ext_only(2, "lists", "duplicate")
+    b.label(74); b.allocate(1, 0); b.bif2(0, "lists", "duplicate", I(-2), A("a"), X(0)); b.deallocate(1); b.ret()
+    b.label(75); b.allocate(1, 0); b.bif2(0, "lists", "duplicate", A("foo"), I(1), X(0)); b.deallocate(1); b.ret()
+    # sublist/2
+    b.label(76); make_list([I(1)], X(0), 0); b.move(I(-1), X(1)); b.call_ext_only(2, "lists", "sublist")
+    b.label(77); make_list([I(1)], X(0), 0); b.move(A("a"), X(1)); b.call_ext_only(2, "lists", "sublist")
+    b.label(78); b.move(A("bad"), X(0)); b.move(I(1), X(1)); b.call_ext_only(2, "lists", "sublist")
+    b.label(79); b.move(I(9), X(0)); b.move(I(0), X(1)); b.call_ext_only(2, "lists", "sublist")
+    b.label(80); b.move(A("bad"), X(0)); b.move(I(0), X(1)); b.call_ext_only(2, "lists", "sublist")
+    b.label(81); make_list([I(1), I(2)], X(0), 0, tail=A("bad")); b.move(I(3), X(1)); b.call_ext_only(2, "lists", "sublist")
+    b.label(82); b.allocate(1, 0); b.bif2(0, "lists", "sublist", NIL(), I(-1), X(0)); b.deallocate(1); b.ret()
+    b.label(83); b.allocate(1, 0); b.bif2(0, "lists", "sublist", A("foo"), I(0), X(0)); b.deallocate(1); b.ret()
+    # sublist/3
+    b.label(84); make_list([I(1)], X(0), 0); b.move(I(0), X(1)); b.move(I(1), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(85); make_list([I(1)], X(0), 0); b.move(I(-1), X(1)); b.move(I(1), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(86); make_list([I(1)], X(0), 0); b.move(A("s"), X(1)); b.move(I(1), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(87); make_list([I(1)], X(0), 0); b.move(I(1), X(1)); b.move(I(-1), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(88); make_list([I(1)], X(0), 0); b.move(I(1), X(1)); b.move(A("l"), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(89); make_list([I(1), I(2)], X(0), 0); b.move(I(2), X(1)); b.move(I(-1), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(90); make_list([I(1)], X(0), 0); b.move(I(2), X(1)); b.move(A("foo"), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(91); b.move(A("bad"), X(0)); b.move(I(1), X(1)); b.move(I(0), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(92); b.move(A("bad"), X(0)); b.move(I(2), X(1)); b.move(I(0), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(93); make_list([I(1)], X(0), 0, tail=A("bad")); b.move(I(3), X(1)); b.move(I(0), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(94); make_list([I(1), I(2)], X(0), 0, tail=A("bad")); b.move(I(2), X(1)); b.move(I(2), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(95); b.allocate(1, 0); b.gc_bif3(0, 0, "lists", "sublist", NIL(), I(0), I(1), X(0)); b.deallocate(1); b.ret()
+    # droplast/1
+    b.label(96); b.move(NIL(), X(0)); b.call_ext_only(1, "lists", "droplast")
+    b.label(97); b.move(A("bad"), X(0)); b.call_ext_only(1, "lists", "droplast")
+    b.label(98); make_list([I(1)], X(0), 0, tail=A("bad")); b.call_ext_only(1, "lists", "droplast")
+    b.label(99); b.allocate(1, 0); b.bif1(0, "lists", "droplast", NIL(), X(0)); b.deallocate(1); b.ret()
+
+    # cycle_case(CyclicList, 1..6)
+    b.label(110); b.func_info("cycle_case", 2); b.label(111)
+    b.select_val(X(1), 220, [(I(i), 111 + i) for i in range(1, 7)])
+    b.label(112); b.call_ext_only(1, "lists", "sum")
+    b.label(113); b.move(I(1), X(1)); b.call_ext_only(2, "maps", "from_keys")
+    b.label(114); b.move(I(10), X(1)); b.call_ext_only(2, "lists", "sublist")
+    b.label(115); b.move(I(10), X(1)); b.move(I(1), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(116); b.move(I(1), X(1)); b.move(I(10), X(2)); b.call_ext_only(3, "lists", "sublist")
+    b.label(117); b.call_ext_only(1, "lists", "droplast")
+
+    # heap_limit_case(1..5) under tight 3-page cap
+    b.label(130); b.func_info("heap_limit_case", 1); b.label(131)
+    b.select_val(X(0), 220, [(I(i), 131 + i) for i in range(1, 6)])
+    b.label(132); b.move(I(300), X(0)); b.move(A("a"), X(1)); b.call_ext_only(2, "lists", "duplicate")
+    b.label(133); b.move(I(SMALL_MAX), X(0)); b.move(A("a"), X(1)); b.call_ext_only(2, "lists", "duplicate")
+    b.label(134)
+    b.allocate(1, 0)
+    b.move(I(1), X(0)); b.move(I(180), X(1)); b.call_ext(2, "lists", "seq")
+    b.move(I(180), X(1)); b.call_ext(2, "lists", "sublist")
+    b.deallocate(1); b.ret()
+    b.label(135)
+    b.allocate(1, 0)
+    b.move(I(1), X(0)); b.move(I(180), X(1)); b.call_ext(2, "lists", "seq")
+    b.move(I(2), X(1)); b.move(I(179), X(2)); b.call_ext(3, "lists", "sublist")
+    b.deallocate(1); b.ret()
+    b.label(136)
+    b.allocate(1, 0)
+    b.move(I(1), X(0)); b.move(I(180), X(1)); b.call_ext(2, "lists", "seq")
+    b.call_ext(1, "lists", "droplast")
+    b.deallocate(1); b.ret()
+
+    # unknown_case(1..10) -> cap_denied
+    b.label(150); b.func_info("unknown_case", 1); b.label(151)
+    b.select_val(X(0), 220, [(I(i), 151 + i) for i in range(1, 11)])
+    b.label(152); b.call_ext_only(0, "lists", "sum")
+    b.label(153); b.move(NIL(), X(0)); b.move(I(0), X(1)); b.call_ext_only(2, "lists", "sum")
+    b.label(154); b.move(I(1), X(0)); b.call_ext_only(1, "lists", "duplicate")
+    b.label(155); b.move(I(1), X(0)); b.move(A("a"), X(1)); b.move(A("b"), X(2)); b.call_ext_only(3, "lists", "duplicate")
+    b.label(156); b.move(NIL(), X(0)); b.call_ext_only(1, "lists", "sublist")
+    b.label(157); b.move(NIL(), X(0)); b.move(I(1), X(1)); b.move(I(1), X(2)); b.move(I(0), X(3)); b.call_ext_only(4, "lists", "sublist")
+    b.label(158); b.call_ext_only(0, "lists", "droplast")
+    b.label(159); b.move(NIL(), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "droplast")
+    b.label(160); b.move(NIL(), X(0)); b.call_ext_only(1, "maps", "from_keys")
+    b.label(161); b.move(NIL(), X(0)); b.move(I(1), X(1)); b.move(I(2), X(2)); b.call_ext_only(3, "maps", "from_keys")
+
+    # Tail-position wrappers
+    b.label(170); b.func_info("tail_sum", 1); b.label(171); b.call_ext_only(1, "lists", "sum")
+    b.label(172); b.func_info("tail_dup", 2); b.label(173); b.call_ext_only(2, "lists", "duplicate")
+    b.label(174); b.func_info("tail_sub2", 2); b.label(175); b.call_ext_only(2, "lists", "sublist")
+    b.label(176); b.func_info("tail_sub3", 3); b.label(177); b.call_ext_only(3, "lists", "sublist")
+    b.label(178); b.func_info("tail_drop", 1); b.label(179); b.call_ext_only(1, "lists", "droplast")
+
+    # Assert trap
+    b.label(220)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -10204,6 +10702,7 @@ FIXTURES = {
     "w15_hof_extra": build_w15_hof_extra,
     "w16_lists_more": build_w16_lists_more,
     "w17_lists_util": build_w17_lists_util,
+    "w18_lists_maps": build_w18_lists_maps,
 }
 
 
