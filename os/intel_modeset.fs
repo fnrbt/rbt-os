@@ -661,11 +661,13 @@ let mdInfoframes (s: int) (p: int) =
 
 // SCDC TMDS_Config (0x20): scrambling enable + 1/40 bit clock ratio.
 let mdScdcWrite (pin: int) (off: int) (v: int) =
+    if pin <= 0 || off < 0 || off > 0xFF || v < 0 || v > 0xFF then -1
+    else
     intelWr (regGmbus0 * 1<regoff>) pin
     intelWr (regGmbus3 * 1<regoff>) (off ||| (v <<< 8))
     intelWr (regGmbus1 * 1<regoff>) (gmSwRdy ||| gmCycleWait ||| (2 <<< 16) ||| (0x54 <<< 1))
-    let r = mdGmbusWaitRdy ()
-    let _ = mdWait regGmbus2 (gmHwWaitPhase ||| gmSatoer) gmHwWaitPhase 10000
+    let w = mdGmbusWaitRdy ()
+    let r = if w <> 1 then w else mdGmbusWaitPhase ()
     if r = 1 then mdGmbusStop () else mdGmbusClear ()
     r
 

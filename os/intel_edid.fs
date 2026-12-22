@@ -42,26 +42,29 @@ let mdModeSame (slot: int) (m: int) (clk: int) (ha: int) (va: int) (ht: int) (vt
 
 let mdModeAdd (slot: int) (clk: int) (ha: int) (hss: int) (hse: int) (ht: int)
               (va: int) (vss: int) (vse: int) (vt: int) (flags: int) =
-    let n = mdModeCount.[slot]
-    let mutable dup = 0
-    let mutable i = 0
-    while i < n do
-        if mdModeSame slot i clk ha va ht vt = 1 then
-            dup <- 1
-            if flags &&& 4 <> 0 then mdModeSet slot i mfFlags ((mdModeAt slot i mfFlags) ||| 4)
-        i <- i + 1
-    if dup = 0 && n < mdModesMax && clk > 0 && ha > 0 && va > 0 && ht > ha && vt > va then
-        mdModeSet slot n mfClock clk
-        mdModeSet slot n mfHact ha
-        mdModeSet slot n mfHss hss
-        mdModeSet slot n mfHse hse
-        mdModeSet slot n mfHtot ht
-        mdModeSet slot n mfVact va
-        mdModeSet slot n mfVss vss
-        mdModeSet slot n mfVse vse
-        mdModeSet slot n mfVtot vt
-        mdModeSet slot n mfFlags flags
-        mdModeCount.[slot] <- n + 1
+    if slot >= 0 && slot < mdModeCount.Length
+       && clk > 0 && ha > 0 && va > 0 && ht > ha && vt > va
+       && hss >= ha && hse > hss && hse <= ht && vss >= va && vse > vss && vse <= vt then
+        let n = mdModeCount.[slot]
+        let mutable dup = 0
+        let mutable i = 0
+        while i < n do
+            if mdModeSame slot i clk ha va ht vt = 1 then
+                dup <- 1
+                if flags &&& 4 <> 0 then mdModeSet slot i mfFlags ((mdModeAt slot i mfFlags) ||| 4)
+            i <- i + 1
+        if dup = 0 && n < mdModesMax then
+            mdModeSet slot n mfClock clk
+            mdModeSet slot n mfHact ha
+            mdModeSet slot n mfHss hss
+            mdModeSet slot n mfHse hse
+            mdModeSet slot n mfHtot ht
+            mdModeSet slot n mfVact va
+            mdModeSet slot n mfVss vss
+            mdModeSet slot n mfVse vse
+            mdModeSet slot n mfVtot vt
+            mdModeSet slot n mfFlags flags
+            mdModeCount.[slot] <- n + 1
 
 let mdE (slot: int) (i: int) = mdEdidAt slot i
 
@@ -215,6 +218,8 @@ let mdParseEdid (slot: int) =
 
 // Preferred mode index, or -1.
 let mdPreferred (slot: int) =
+    if slot < 0 || slot >= mdModeCount.Length then -1
+    else
     let mutable best = -1
     let mutable i = 0
     while i < mdModeCount.[slot] do
@@ -224,6 +229,8 @@ let mdPreferred (slot: int) =
     best
 
 let mdRefreshMilliHz (slot: int) (m: int) =
+    if slot < 0 || slot >= mdModeCount.Length || m < 0 || m >= mdModeCount.[slot] then 0
+    else
     let tot = int64 (mdModeAt slot m mfHtot) * int64 (mdModeAt slot m mfVtot)
     if tot = 0L then 0 else int (int64 (mdModeAt slot m mfClock) * 1000000L / tot)
 
