@@ -237,6 +237,93 @@ int64_t rbt_pal_pkg_open_asset(uint64_t pkg_cap, uint64_t hash_hi, uint64_t hash
     return res;
 }
 
+int64_t rbt_pal_pkg_read_asset(int64_t asset_handle, uint64_t offset, void *dst, size_t len) {
+    if (asset_handle <= 0 ||
+        (len > 0 && dst == NULL) ||
+        offset > (uint64_t)INT64_MAX ||
+        len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall4(
+        RBT_SYS_PKG_READ_ASSET,
+        asset_handle,
+        (int64_t)offset,
+        (int64_t)(uintptr_t)dst,
+        (int64_t)len);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int rbt_pal_pkg_close_asset(int64_t asset_handle) {
+    if (asset_handle <= 0) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall1(RBT_SYS_PKG_CLOSE_ASSET, asset_handle));
+}
+
+int64_t rbt_pal_alloc_dual_code(uint64_t hint_va, size_t page_count, uint64_t *out_va) {
+    if (page_count == 0 || page_count > (size_t)INT64_MAX || out_va == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall3(
+        RBT_SYS_ALLOC_DUAL_CODE,
+        (int64_t)hint_va,
+        (int64_t)page_count,
+        (int64_t)(uintptr_t)out_va);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int rbt_pal_write_dual_code(int64_t region_id, uint64_t offset, const void *src, size_t len) {
+    if (region_id < 0 ||
+        (len > 0 && src == NULL) ||
+        offset > (uint64_t)INT64_MAX ||
+        len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall4(
+        RBT_SYS_WRITE_DUAL_CODE,
+        region_id,
+        (int64_t)offset,
+        (int64_t)(uintptr_t)src,
+        (int64_t)len));
+}
+
+int rbt_pal_seal_code_rx(int64_t region_id) {
+    if (region_id < 0) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall1(RBT_SYS_SEAL_CODE_RX, region_id));
+}
+
+int64_t rbt_pal_write_log(uint64_t log_cap, const void *buf, size_t len) {
+    if ((len > 0 && buf == NULL) || len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall3(
+        RBT_SYS_WRITE_LOG,
+        (int64_t)log_cap,
+        (int64_t)(uintptr_t)buf,
+        (int64_t)len);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
 _Noreturn void rbt_pal_exit(int64_t code) {
     (void)rbt_syscall1(RBT_SYS_EXIT, code);
     for (;;) {
