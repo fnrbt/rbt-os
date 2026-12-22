@@ -29,6 +29,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let mutable ib : (uint32[] * int * int) option = None   // dwords, pos, vmid
     let mutable executed = 0L
     let mutable traps = 0L
+    let mutable faulted = false
     let unknownOps = Collections.Generic.HashSet<uint32>()
     let mutable runner : Runner = Unchecked.defaultof<_>
 
@@ -237,19 +238,27 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             if unknownOps.Add h then ctx.Lint("sdma_packet", h.ToString("x"), $"""SDMA0: unsupported packet header 0x{h:x8} (skipped one dword)""")
             Done 1
 
-    let fetchRing () =
+    let fetchRing () : uint32[] option =
         let size = rbSizeBytes ()
-        let avail = int (((wptr % size) + size - (rptr % size)) % size / 4UL)
-        let buf = Array.zeroCreate<uint32> avail
-        let view = views.[rbVmid ()]
-        let baseA = rbBase ()
-        // up to two contiguous pieces
-        let first = min avail (int ((size - rptr % size) / 4UL))
-        let tmp = Array.zeroCreate<byte> (avail * 4)
-        view.ReadBytes(baseA + rptr % size, tmp, 0, first * 4) |> ignore
-        if avail > first then view.ReadBytes(baseA, tmp, first * 4, (avail - first) * 4) |> ignore
-        Buffer.BlockCopy(tmp, 0, buf, 0, tmp.Length)
-        buf
+        let rp = rptr % size
+        let avail = int (((wptr % size) + size - rp) % size / 4UL)
+        if avail = 0 then Some [||]
+        else
+            let view = views.[rbVmid ()]
+            let baseA = rbBase ()
+            // up to two contiguous pieces
+            let first = min avail (int ((size - rp) / 4UL))
+            let tmp = Array.zeroCreate<byte> (avail * 4)
+            let firstOk = view.ReadBytes(baseA + rp, tmp, 0, first * 4)
+            let wrapOk = avail <= first || view.ReadBytes(baseA, tmp, first * 4, (avail - first) * 4)
+            if not firstOk || not wrapOk then
+                let faultAddr = if not firstOk then baseA + rp else baseA
+                ctx.Lint("sdma_ring_fault", $"{rbVmid ()}", $"SDMA0: ring read fault at 0x{faultAddr:x}")
+                None
+            else
+                let buf = Array.zeroCreate<uint32> avail
+                Buffer.BlockCopy(tmp, 0, buf, 0, tmp.Length)
+                Some buf
 
     /// Run the current IB to completion or to a block.
     let runIb () =
@@ -279,35 +288,42 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             Idle
         elif not (runIb ()) then Waiting 2000L
         else
-            let buf = fetchRing ()
-            let mutable p = 0
-            let mutable result = Idle
-            let mutable stop = false
-            while not stop && p < buf.Length do
-                match exec views.[rbVmid ()] buf p (buf.Length - p) with
-                | Done k -> p <- p + k; executed <- executed + 1L
-                | Block -> result <- Waiting 2000L; stop <- true
-                | Incomplete -> stop <- true
-                | Indirect (a, sz, vmid, len) ->
-                    p <- p + len
-                    if ibEnabled () then
-                        let b = Array.zeroCreate<byte> (sz * 4)
-                        if views.[vmid].ReadBytes(a, b, 0, b.Length) then
-                            let d = Array.zeroCreate<uint32> sz
-                            Buffer.BlockCopy(b, 0, d, 0, b.Length)
-                            ib <- Some (d, 0, vmid)
-                            if not (runIb ()) then
-                                result <- Waiting 2000L
-                                stop <- true
-            rptr <- (rptr + uint64 (p * 4)) % size
-            writeRptr ()
-            result
+            match fetchRing () with
+            | None ->
+                faulted <- true
+                Idle
+            | Some [||] -> Idle
+            | Some buf ->
+                faulted <- false
+                let mutable p = 0
+                let mutable result = Idle
+                let mutable stop = false
+                while not stop && p < buf.Length do
+                    match exec views.[rbVmid ()] buf p (buf.Length - p) with
+                    | Done k -> p <- p + k; executed <- executed + 1L
+                    | Block -> result <- Waiting 2000L; stop <- true
+                    | Incomplete -> stop <- true
+                    | Indirect (a, sz, vmid, len) ->
+                        p <- p + len
+                        if ibEnabled () then
+                            let b = Array.zeroCreate<byte> (sz * 4)
+                            if views.[vmid].ReadBytes(a, b, 0, b.Length) then
+                                let d = Array.zeroCreate<uint32> sz
+                                Buffer.BlockCopy(b, 0, d, 0, b.Length)
+                                ib <- Some (d, 0, vmid)
+                                if not (runIb ()) then
+                                    result <- Waiting 2000L
+                                    stop <- true
+                rptr <- (rptr + uint64 (p * 4)) % size
+                writeRptr ()
+                result
 
     do runner <- Runner(ctx.Clock, run)
 
     member _.Firmware = fw
     member _.Executed = executed
     member _.Traps = traps
+    member _.Faulted = faulted
     /// Doorbell (BIF_SDMA0_DOORBELL_RANGE): 64-bit wptr in bytes.
     member _.Doorbell(index: int, value: uint64) =
         let off = int ((r.[Sdma0.SDMA0_GFX_DOORBELL_OFFSET] >>> 2) &&& 0x3FFFFFFu)
@@ -320,7 +336,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     override _.Reset() =
         runner.Cancel()
-        rptr <- 0UL; wptr <- 0UL; ib <- None; fw.Clear()
+        rptr <- 0UL; wptr <- 0UL; ib <- None; faulted <- false; fw.Clear()
         for a in Sdma0.SDMA0_UCODE_ADDR .. Sdma0.SDMA0_UCODE_ADDR + 0x1FF do r.Claim a
         r.Plain(Sdma0.SDMA0_POWER_CNTL, 0x4003C050u)
         r.Plain(Sdma0.SDMA0_F32_CNTL, 1u)                    // halted until the driver starts it
@@ -330,7 +346,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let idle = ib.IsNone && (size < 64UL || rptr % size = wptr % size)
             if idle then 0x46DEE567u else 0x46DEE566u)       // reset value of an idle SDMA (IDLE bit0)
         r.OnWrite(Sdma0.SDMA0_UCODE_DATA, fun a v -> r.[a] <- v; fw.Load())
-        r.OnWrite(Sdma0.SDMA0_GFX_RB_BASE, fun a v -> r.[a] <- v; rptr <- 0UL)
+        r.OnWrite(Sdma0.SDMA0_GFX_RB_BASE, fun a v -> r.[a] <- v; rptr <- 0UL; faulted <- false)
         r.OnWrite(Sdma0.SDMA0_GFX_RB_RPTR, fun a v ->
             r.[a] <- v
             if r.[Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE] &&& 1u <> 0u then rptr <- (rptr &&& 0xFFFFFFFF00000000UL) ||| uint64 v)

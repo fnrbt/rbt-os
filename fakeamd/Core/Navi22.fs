@@ -1392,8 +1392,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         | _ -> None
     let sdmaReg inst rel = gcReg (rel + inst * Navi22Regs.SDMA_INSTANCE_STRIDE)
     let sdmaRbSize inst =
-        let cntl = sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_CNTL]
-        4UL <<< int ((cntl >>> 1) &&& 0x1Fu)
+        // Require ring size in [64 B, 4 MiB] (parity with Sdma4.rbSizeBytes / maxHqdRingDw).
+        let bits = int ((sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_CNTL] >>> 1) &&& 0x1Fu)
+        if bits < 4 || bits > 20 then 0UL else 4UL <<< bits
     let sdmaRbVmid inst =
         int ((sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_CNTL] >>> 24) &&& 0xFu)
     let sdmaWriteRptr inst vmid =
@@ -1786,7 +1787,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             s.Blocked <- false
     // Minimal GC 10.3.2 GFX10 ring 0 / CP stub (gfx_v10_0.c, nvd.h).
     let cpRbSizeDw () =
-        2UL <<< int (cpRegs.[gcReg Navi22Regs.CP_RB0_CNTL] &&& 0x3Fu)
+        // Require ring size in [16 dw (64 B), 0x100000 dw (4 MiB)] (parity with Gfx9.sizeDwOf / maxHqdRingDw;
+        // avoids 2UL <<< 63 = 0UL divide-by-zero and huge allocations).
+        let bits = int (cpRegs.[gcReg Navi22Regs.CP_RB0_CNTL] &&& 0x3Fu)
+        if bits < 3 || bits > 19 then 0UL else 2UL <<< bits
     let cpWptrPollAddr () =
         mcPair (cpRegs.[gcReg Navi22Regs.CP_RB_WPTR_POLL_ADDR_LO] &&& 0xFFFFFFFCu)
                cpRegs.[gcReg Navi22Regs.CP_RB_WPTR_POLL_ADDR_HI]
@@ -2890,13 +2894,13 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             elif off = fbBase || off = fbOffset then () // VRAM starts at GPU physical address zero.
             elif enableMailboxStubs && off = sdmaReg 0 Navi22Regs.SDMA0_STATUS_REG then
                 let s = sdmaState.[0]
-                let size = max 4UL (sdmaRbSize 0)
-                let idle = s.Ib.IsNone && not s.Blocked && s.Rptr % size = s.Wptr % size
+                let size = sdmaRbSize 0
+                let idle = s.Ib.IsNone && not s.Blocked && (size < 64UL || s.Rptr % size = s.Wptr % size)
                 read (if idle then 1u else 0u)
             elif enableMailboxStubs && off = sdmaReg 1 Navi22Regs.SDMA0_STATUS_REG then
                 let s = sdmaState.[1]
-                let size = max 4UL (sdmaRbSize 1)
-                let idle = s.Ib.IsNone && not s.Blocked && s.Rptr % size = s.Wptr % size
+                let size = sdmaRbSize 1
+                let idle = s.Ib.IsNone && not s.Blocked && (size < 64UL || s.Rptr % size = s.Wptr % size)
                 read (if idle then 1u else 0u)
             elif off = ihRings.[0].WptrReg then read (ihWptrRegOf ihRings.[0])
             elif off = ihRings.[1].WptrReg then read (ihWptrRegOf ihRings.[1])
