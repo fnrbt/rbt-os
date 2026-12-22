@@ -225,6 +225,72 @@ let run (outDir: string option) =
     check "bulk frames" (frames.Count = 2 && frames |> Seq.forall (fun (_, b, _) -> b.Length = 160 * 120 * 2))
     check "bulk wakeup used" (host3.Wakes.Count > 0)
     check "no lint" (m.Lint = 0 && m2.Lint = 0 && m3.Lint = 0)
+    // ---------------------------------------------------------------- W15 disconnect + bounds + DescParse
+    check "w15: c270 remoteWakeup cleared on unplug"
+        (ctrlOut m 0x00 0x03 1 0 [||] = 0 &&
+         (snd (ctrlIn m 0x80 0x00 0 0 2)).[0] &&& 2uy <> 0uy &&
+         (m.Attached -1;
+          m.Configuration = 0 && m.Address = 0 &&
+          (snd (ctrlIn m 0x80 0x00 0 0 2)).[0] &&& 2uy = 0uy &&
+          m.DataIn(0x87, Array.zeroCreate 16, 16) = UsbRc.STALL))
+    check "w15: c270 bounds guards reject short setup and invalid lengths"
+        (m.Control([| 0x80uy; 0x06uy |], Array.zeroCreate 8, 8) = UsbRc.STALL &&
+         m.Control(setup 0x80 0x06 0x0100 0 18, Array.zeroCreate 4, 18) = UsbRc.STALL &&
+         m.Control(setup 0x80 0x06 0x0100 0 18, Array.zeroCreate 18, -1) = UsbRc.STALL &&
+         m.DataIn(0x87, Array.zeroCreate 4, 16) = UsbRc.STALL &&
+         m.DataIn(0x87, Array.zeroCreate 4, -1) = UsbRc.STALL)
+    check "w15: b751 unplug clears queued status interrupts"
+        (m2.Command "shutter close" |> ignore
+         m2.Attached -1
+         m2.Attached 2
+         enumerate m2
+         m2.DataIn(0x83, Array.zeroCreate 32, 32) = UsbRc.NAK &&
+         m2.DataIn(0x85, Array.zeroCreate 32, 32) = UsbRc.NAK)
+    let badDescCases : (string * byte[]) list =
+        [ "empty", [||]
+          "short-cfg", [| 5uy; 2uy; 5uy; 0uy; 1uy |]
+          "zero-len-loop", [| 9uy; 2uy; 11uy; 0uy; 0uy; 1uy; 0uy; 0x80uy; 50uy; 0uy; 4uy |]
+          "one-len-loop", [| 9uy; 2uy; 11uy; 0uy; 0uy; 1uy; 0uy; 0x80uy; 50uy; 1uy; 4uy |]
+          "len-past-end", [| 9uy; 2uy; 20uy; 0uy; 0uy; 1uy; 0uy; 0x80uy; 50uy; 10uy; 4uy; 0uy |]
+          "vc-missing-hdr", [| 9uy; 2uy; 18uy; 0uy; 1uy; 1uy; 0uy; 0x80uy; 50uy; 9uy; 4uy; 0uy; 0uy; 0uy; 14uy; 1uy; 0uy; 0uy |]
+          "vc-trunc-hdr", [| 9uy; 2uy; 23uy; 0uy; 1uy; 1uy; 0uy; 0x80uy; 50uy; 9uy; 4uy; 0uy; 0uy; 0uy; 14uy; 1uy; 0uy; 0uy; 5uy; 0x24uy; 1uy; 0uy; 1uy |]
+          "vc-bad-vs-count", [| 9uy; 2uy; 30uy; 0uy; 1uy; 1uy; 0uy; 0x80uy; 50uy; 9uy; 4uy; 0uy; 0uy; 0uy; 14uy; 1uy; 0uy; 0uy;
+                                12uy; 0x24uy; 1uy; 0uy; 1uy; 12uy; 0uy; 0uy; 0uy; 0uy; 0uy; 9uy |]
+          "vc-trunc-entities", [| 9uy; 2uy; 76uy; 0uy; 1uy; 1uy; 0uy; 0x80uy; 50uy; 9uy; 4uy; 0uy; 0uy; 0uy; 14uy; 1uy; 0uy; 0uy;
+                                  12uy; 0x24uy; 1uy; 0uy; 1uy; 12uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy;
+                                  5uy; 0x24uy; 2uy; 1uy; 1uy;          // IT < 6
+                                  16uy; 0x24uy; 2uy; 2uy; 1uy; 2uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 20uy; 0uy; // CT bControlSize=20 past end
+                                  5uy; 0x24uy; 3uy; 3uy; 1uy;          // OT < 8
+                                  5uy; 0x24uy; 5uy; 4uy; 1uy;          // PU < 8
+                                  23uy; 0x24uy; 6uy; 5uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 1uy; 99uy; 1uy; // XU bNrInPins=99
+                                  5uy; 0x24uy; 7uy; 6uy; 1uy |]        // EU < 7
+          "vs-trunc-all", [| 9uy; 2uy; 88uy; 0uy; 2uy; 1uy; 0uy; 0x80uy; 50uy;
+                             9uy; 4uy; 0uy; 0uy; 0uy; 14uy; 1uy; 0uy; 0uy;
+                             13uy; 0x24uy; 1uy; 0uy; 1uy; 13uy; 0uy; 0uy; 0uy; 0uy; 0uy; 1uy; 1uy;
+                             9uy; 4uy; 1uy; 0uy; 0uy; 14uy; 2uy; 0uy; 0uy;
+                             12uy; 0x24uy; 1uy; 1uy; 0uy; 0uy; 0x81uy; 0uy; 0uy; 0uy; 0uy; 0uy;
+                             6uy; 0x24uy; 4uy; 1uy; 0uy; 0uy;          // FORMAT_UNCOMPRESSED < 23
+                             5uy; 0x24uy; 6uy; 2uy; 0uy;               // FORMAT_MJPEG < 7
+                             7uy; 0x24uy; 6uy; 3uy; 1uy; 0uy; 1uy;     // valid MJPEG fmt 3
+                             26uy; 0x24uy; 7uy; 1uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; // continuous missing 12 bytes
+                             6uy; 0x24uy; 3uy; 1uy; 5uy; 0uy |] ]      // STILL_IMAGE_FRAME count=5 past end
+    let descSafe =
+        badDescCases |> List.forall (fun (label, buf) ->
+            try
+                let _ = DescParse.parse buf
+                let _ = Profile.toBulk buf
+                true
+            with ex ->
+                printfn "  descParse %s threw: %s" label ex.Message
+                false)
+    check "w15: DescParse & toBulk survive malformed/truncated descriptors" descSafe
+    let vsTruncParsed = DescParse.parse (snd (List.last badDescCases))
+    check "w15: DescParse keeps valid MJPEG fmt 3 while dropping truncated frames/still sizes"
+        (vsTruncParsed.Video.Length = 1 &&
+         vsTruncParsed.Video.Head.Streams.Length = 1 &&
+         vsTruncParsed.Video.Head.Streams.Head.Formats.Length = 1 &&
+         vsTruncParsed.Video.Head.Streams.Head.Formats.Head.Frames.IsEmpty &&
+         vsTruncParsed.Video.Head.Streams.Head.Formats.Head.StillSizes.IsEmpty)
     // UAC2 dock audio (track A)
     Uac2Tests.run check
     for l in logs |> Seq.truncate 20 do printfn "  log: %s" l

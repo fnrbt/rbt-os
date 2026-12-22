@@ -215,4 +215,34 @@ let run (check: string -> bool -> unit) =
     m.PortReset()
     check "uac2: double PortReset leaves class requests stalled"
         (fst (ctrlIn 0xa1 1 0x0100 (40 <<< 8) 4) = UsbRc.STALL)
+    // W15: unplug clears queued HID/status packets, stalls class requests, and bounds checks.
+    check "uac2: W15 re-configure; remote wakeup stalls (bmAttributes 0x80)"
+        (ctrlOut 0x00 0x09 1 0 [||] = 0 &&
+         ctrlOut 0x00 0x03 1 0 [||] = UsbRc.STALL &&
+         (snd (ctrlIn 0x80 0x00 0 0 2)).[0] &&& 2uy = 0uy)
+    m.Command "button vol-up" |> ignore
+    m.Command "jack headphone" |> ignore
+    check "uac2: W15 report-only HID stalls SET_PROTOCOL"
+        (ctrlOut 0x21 0x0b 0 3 [||] = UsbRc.STALL)
+    m.Attached -1
+    check "uac2: W15 unplug clears config, HID/status, stalls SET_IDLE/SET_PROTOCOL and intr EPs"
+        (m.Configuration = 0 &&
+         ctrlOut 0x21 0x0a 0 3 [||] = UsbRc.STALL &&
+         ctrlOut 0x21 0x0b 0 3 [||] = UsbRc.STALL &&
+         (snd (ctrlIn 0x80 0x00 0 0 2)).[0] &&& 2uy = 0uy &&
+         m.DataIn(0x82, msg, 6) = UsbRc.STALL &&
+         m.DataIn(0x84, Array.zeroCreate 35, 35) = UsbRc.STALL)
+    m.Attached 1
+    ctrlOut 0x00 0x09 1 0 [||] |> ignore
+    check "uac2: W15 no stale HID/status reports after replug"
+        (m.DataIn(0x82, msg, 6) = UsbRc.NAK &&
+         m.DataIn(0x84, Array.zeroCreate 35, 35) = UsbRc.NAK)
+    check "uac2: W15 bounds guards reject short setup and invalid lengths"
+        (m.Control([| 0x80uy; 0x06uy |], Array.zeroCreate 8, 8) = UsbRc.STALL &&
+         m.Control(setup 0x80 0x06 0x0100 0 18, Array.zeroCreate 4, 18) = UsbRc.STALL &&
+         m.Control(setup 0x80 0x06 0x0100 0 18, Array.zeroCreate 18, -1) = UsbRc.STALL &&
+         m.DataIn(0x84, Array.zeroCreate 4, 16) = UsbRc.STALL &&
+         m.DataIn(0x84, Array.zeroCreate 4, -1) = UsbRc.STALL &&
+         m.DataOut(0x01, Array.zeroCreate 4, 16) = UsbRc.STALL &&
+         m.DataOut(0x01, Array.zeroCreate 4, -1) = UsbRc.STALL)
     for l in logs |> Seq.filter (fun l -> l.StartsWith "uac2: playback") do printfn "  log: %s" l

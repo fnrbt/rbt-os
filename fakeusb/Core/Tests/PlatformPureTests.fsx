@@ -2277,5 +2277,227 @@ check "xhci W14 composition: usbClsProbe gone skips builtin probe and stops sibl
     simulateScan [| CC_SUCCESS; XHCI_CC_GONE; CC_SUCCESS; CC_SUCCESS |] = struct (true, 2) &&
     simulateScan [| 0; CC_SUCCESS; 0 |] = struct (false, 3))
 
+// ---- Wave 15: stateful disconnect/stall simulation matching W13/W14 os/xhci.fs invariants ----
+type private SimState =
+    { mutable SlotFailed: bool
+      mutable HidBound: bool
+      mutable HidKind: int
+      mutable MscReady: bool
+      mutable HubReady: bool
+      mutable Claimed: bool
+      mutable AllocCount: int
+      mutable FreeCount: int
+      mutable Ep0Resets: int }
+
+let private newSimState () =
+    { SlotFailed = false; HidBound = false; HidKind = 0; MscReady = false
+      HubReady = false; Claimed = false; AllocCount = 0; FreeCount = 0; Ep0Resets = 0 }
+
+let private simBuiltin (st: SimState) (kind: int) (setCfgCc: int) (setCfgDisc: bool)
+                       (reportCc: int) (reportDisc: bool) (reportResetCc: int) (reportValid: bool)
+                       (cfgEpCc: int) (cfgEpDisc: bool)
+                       (protoCc: int) (protoDisc: bool)
+                       (idleCc: int) (idleDisc: bool) (idleResetCc: int) (postDisc: bool) : int =
+    let mutable configured = false
+    let mutable gone = false
+    let mutable selected = true
+    let mutable hasTablet = false
+    if kind = 5 then
+        // Tablet: SET_CONFIGURATION before GET_DESCRIPTOR(HID_REPORT)
+        if setCfgCc = XHCI_CC_GONE || setCfgDisc then
+            gone <- true
+            st.SlotFailed <- true
+        else
+            configured <- (setCfgCc = CC_SUCCESS)
+        if not gone && configured then
+            let action = xhciHidCtrlAction reportCc reportDisc
+            if action = XHCI_CC_GONE then
+                st.SlotFailed <- true
+                gone <- true
+            elif action = 1 then
+                hasTablet <- reportValid
+                if not reportValid then selected <- false
+            elif action = 2 then
+                st.Ep0Resets <- st.Ep0Resets + 1
+                let finalCc = xhciHubControlResult reportCc reportResetCc
+                if finalCc = XHCI_CC_GONE || reportDisc then
+                    st.SlotFailed <- true
+                    gone <- true
+                else
+                    selected <- false
+            else
+                selected <- false
+        else
+            selected <- false
+    if gone then XHCI_CC_GONE
+    elif not selected then 0
+    else
+        let cfgOk =
+            if configured then true
+            elif setCfgCc = XHCI_CC_GONE || setCfgDisc then
+                gone <- true
+                st.SlotFailed <- true
+                false
+            else setCfgCc = CC_SUCCESS
+        if gone then XHCI_CC_GONE
+        elif not cfgOk then 0
+        else
+            let cfgEpRes = xhciConfigureEpResult cfgEpCc cfgEpDisc
+            if cfgEpRes = XHCI_CC_GONE then
+                st.SlotFailed <- true
+                XHCI_CC_GONE
+            elif cfgEpRes <> CC_SUCCESS then 0
+            elif kind = 4 then
+                st.HubReady <- true
+                CC_SUCCESS
+            elif kind = 3 then
+                if postDisc || st.SlotFailed then
+                    st.SlotFailed <- true
+                    XHCI_CC_GONE
+                else
+                    st.MscReady <- true
+                    CC_SUCCESS
+            else
+                let effProto =
+                    if kind = 5 then CC_SUCCESS
+                    elif protoDisc then XHCI_CC_GONE
+                    else protoCc
+                let effIdle =
+                    if kind = 1 && effProto = CC_SUCCESS && not protoDisc then
+                        let idleAct = xhciHidCtrlAction idleCc idleDisc
+                        if idleAct = XHCI_CC_GONE then XHCI_CC_GONE
+                        elif idleAct = 2 then
+                            st.Ep0Resets <- st.Ep0Resets + 1
+                            xhciHubControlResult idleCc idleResetCc
+                        else idleCc
+                    else CC_SUCCESS
+                let disc = postDisc || protoDisc || (kind = 1 && effProto = CC_SUCCESS && idleDisc)
+                if disc || effProto = XHCI_CC_GONE || effIdle = XHCI_CC_GONE then
+                    st.SlotFailed <- true
+                    XHCI_CC_GONE
+                elif xhciHidBindAllowed kind effProto effIdle disc && (kind <> 5 || hasTablet) then
+                    st.HidBound <- true
+                    st.HidKind <- kind
+                    CC_SUCCESS
+                else 0
+
+let private simClsProbe (st: SimState) (hdrCc: int) (hdrDisc: bool) (cfgLen: int)
+                        (cfgCc: int) (cfgDisc: bool) (matched: bool)
+                        (setCfgCc: int) (setCfgDisc: bool) : int =
+    st.AllocCount <- st.AllocCount + 1
+    let hAction = xhciUsbClsProbeAction hdrCc hdrDisc true
+    if hAction <> 1 || cfgLen < 9 then
+        st.FreeCount <- st.FreeCount + 1
+        if hAction = XHCI_CC_GONE then
+            st.SlotFailed <- true
+            XHCI_CC_GONE
+        else 0
+    else
+        let ccAction = xhciUsbClsProbeAction cfgCc cfgDisc true
+        if ccAction = XHCI_CC_GONE then
+            st.FreeCount <- st.FreeCount + 1
+            st.SlotFailed <- true
+            XHCI_CC_GONE
+        elif ccAction <> 1 || not matched then
+            st.FreeCount <- st.FreeCount + 1
+            0
+        else
+            let setAction = xhciUsbClsProbeAction setCfgCc setCfgDisc false
+            if setAction <> 1 then
+                st.FreeCount <- st.FreeCount + 1
+                if setAction = XHCI_CC_GONE then
+                    st.SlotFailed <- true
+                    XHCI_CC_GONE
+                else 0
+            else
+                st.Claimed <- true
+                1
+
+check "w15 sim: tablet report fetch disconnect, stall+reset-gone, stall+reset-ok, and controller gone" (
+    let s1 = newSimState ()
+    let r1 = simBuiltin s1 5 CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let s2 = newSimState ()
+    let r2 = simBuiltin s2 5 CC_SUCCESS false CC_SUCCESS true CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let s3 = newSimState ()
+    let r3 = simBuiltin s3 5 CC_SUCCESS false 6 false XHCI_CC_GONE true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let s4 = newSimState ()
+    let r4 = simBuiltin s4 5 CC_SUCCESS false 6 false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let s5 = newSimState ()
+    let r5 = simBuiltin s5 5 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let s6 = newSimState ()
+    let r6 = simBuiltin s6 5 CC_SUCCESS false CC_SHORT_PACKET false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    r1 = XHCI_CC_GONE && s1.SlotFailed && not s1.HidBound &&
+    r2 = XHCI_CC_GONE && s2.SlotFailed && not s2.HidBound &&
+    r3 = XHCI_CC_GONE && s3.SlotFailed && not s3.HidBound && s3.Ep0Resets = 1 &&
+    r4 = 0 && not s4.SlotFailed && not s4.HidBound && s4.Ep0Resets = 1 &&
+    r5 = CC_SUCCESS && not s5.SlotFailed && s5.HidBound && s5.HidKind = 5 &&
+    r6 = CC_SUCCESS && not s6.SlotFailed && s6.HidBound && s6.HidKind = 5)
+
+check "w15 sim: SET_IDLE disconnect, stall+reset-gone, stall+reset-ok, and controller gone" (
+    let s1 = newSimState ()
+    let r1 = simBuiltin s1 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS false
+    let s2 = newSimState ()
+    let r2 = simBuiltin s2 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false
+    let s3 = newSimState ()
+    let r3 = simBuiltin s3 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false XHCI_CC_GONE false
+    let s4 = newSimState ()
+    let r4 = simBuiltin s4 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false CC_SUCCESS false
+    r1 = XHCI_CC_GONE && s1.SlotFailed && not s1.HidBound &&
+    r2 = XHCI_CC_GONE && s2.SlotFailed && not s2.HidBound &&
+    r3 = XHCI_CC_GONE && s3.SlotFailed && not s3.HidBound && s3.Ep0Resets = 1 &&
+    r4 = CC_SUCCESS && not s4.SlotFailed && s4.HidBound && s4.HidKind = 1 && s4.Ep0Resets = 1)
+
+check "w15 sim: SET_PROTOCOL disconnect, controller gone, and stall leave zero stale ready state" (
+    let s1 = newSimState ()
+    let r1 = simBuiltin s1 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS false
+    let s2 = newSimState ()
+    let r2 = simBuiltin s2 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false
+    let s3 = newSimState ()
+    let r3 = simBuiltin s3 1 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false CC_SUCCESS false CC_SUCCESS false
+    let s4 = newSimState ()
+    let r4 = simBuiltin s4 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false 6 false CC_SUCCESS false CC_SUCCESS false
+    let s5 = newSimState ()
+    let r5 = simBuiltin s5 2 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    r1 = XHCI_CC_GONE && s1.SlotFailed && not s1.HidBound &&
+    r2 = XHCI_CC_GONE && s2.SlotFailed && not s2.HidBound &&
+    r3 = 0 && not s3.HidBound && s3.Ep0Resets = 0 &&
+    r4 = 0 && not s4.HidBound && s4.Ep0Resets = 0 &&
+    r5 = CC_SUCCESS && s5.HidBound && s5.HidKind = 2)
+
+check "w15 sim: SET_CONFIGURATION disconnect across tablet, keyboard, mouse, MSC, hub, and usbClsProbe" (
+    let sTab = newSimState ()
+    let rTab = simBuiltin sTab 5 XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let sKbd = newSimState ()
+    let rKbd = simBuiltin sKbd 1 CC_SUCCESS true CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let sMsc = newSimState ()
+    let rMsc = simBuiltin sMsc 3 XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let sMscPost = newSimState ()
+    let rMscPost = simBuiltin sMscPost 3 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS true
+    let sHub = newSimState ()
+    let rHub = simBuiltin sHub 4 CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false XHCI_CC_GONE false CC_SUCCESS false CC_SUCCESS false CC_SUCCESS false
+    let p1 = newSimState ()
+    let pr1 = simClsProbe p1 XHCI_CC_GONE false 32 CC_SUCCESS false true CC_SUCCESS false
+    let p2 = newSimState ()
+    let pr2 = simClsProbe p2 CC_SUCCESS false 32 CC_SUCCESS true true CC_SUCCESS false
+    let p3 = newSimState ()
+    let pr3 = simClsProbe p3 CC_SUCCESS false 32 CC_SUCCESS false true XHCI_CC_GONE false
+    let p4 = newSimState ()
+    let pr4 = simClsProbe p4 CC_SUCCESS false 32 CC_SUCCESS false true CC_SUCCESS true
+    let p5 = newSimState ()
+    let pr5 = simClsProbe p5 CC_SUCCESS false 32 CC_SUCCESS false true CC_SHORT_PACKET false
+    let p6 = newSimState ()
+    let pr6 = simClsProbe p6 CC_SUCCESS false 32 CC_SUCCESS false true CC_SUCCESS false
+    rTab = XHCI_CC_GONE && sTab.SlotFailed && not sTab.HidBound &&
+    rKbd = XHCI_CC_GONE && sKbd.SlotFailed && not sKbd.HidBound &&
+    rMsc = XHCI_CC_GONE && sMsc.SlotFailed && not sMsc.MscReady &&
+    rMscPost = XHCI_CC_GONE && sMscPost.SlotFailed && not sMscPost.MscReady &&
+    rHub = XHCI_CC_GONE && sHub.SlotFailed && not sHub.HubReady &&
+    pr1 = XHCI_CC_GONE && p1.SlotFailed && not p1.Claimed && p1.AllocCount = p1.FreeCount &&
+    pr2 = XHCI_CC_GONE && p2.SlotFailed && not p2.Claimed && p2.AllocCount = p2.FreeCount &&
+    pr3 = XHCI_CC_GONE && p3.SlotFailed && not p3.Claimed && p3.AllocCount = p3.FreeCount &&
+    pr4 = XHCI_CC_GONE && p4.SlotFailed && not p4.Claimed && p4.AllocCount = p4.FreeCount &&
+    pr5 = 0 && not p5.SlotFailed && not p5.Claimed && p5.AllocCount = p5.FreeCount &&
+    pr6 = 1 && not p6.SlotFailed && p6.Claimed && p6.AllocCount = 1 && p6.FreeCount = 0)
+
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

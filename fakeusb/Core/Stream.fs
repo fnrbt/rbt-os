@@ -277,7 +277,7 @@ type VsStream(vs: VsInterface, bcdUvc: int, clockHz: int64, opts: CamOptions, bu
         | 0x01 | 0x02 ->     // VS_PROBE_CONTROL / VS_COMMIT_CONTROL
             let isProbe = sel = 0x01
             if req = Uvc.SET_CUR then
-                if len <> ctrlLen then Error Uvc.ERR_INVALID_REQUEST
+                if len <> ctrlLen || data.Length < ctrlLen then Error Uvc.ERR_INVALID_REQUEST
                 elif not isProbe && streaming && not bulk then Error Uvc.ERR_WRONG_STATE
                 else
                     let n = negotiate data
@@ -316,7 +316,9 @@ type VsStream(vs: VsInterface, bcdUvc: int, clockHz: int64, opts: CamOptions, bu
 
     /// IN transfer on the streaming endpoint (len = TD / transfer size).
     member _.DataIn(buf: byte[], len: int) : int =
+        let effLen = min len buf.Length
         if not streaming then (if bulk then -2 else 0)
+        elif effLen <= 0 then 0
         else
             let now = clock.NowNs()
             if isNull tx then pickFrame now
@@ -336,6 +338,8 @@ type VsStream(vs: VsInterface, bcdUvc: int, clockHz: int64, opts: CamOptions, bu
                 // size; it ends at the max size or with a short packet.  The
                 // device does not know the host's transfer size, so a payload
                 // may span several transfers and is never mixed with the next.
+                if maxPayload <= 12 then 0
+                else
                 if bulkPayOff >= bulkPayLen then
                     let n = min (maxPayload - 12) (tx.Length - txOff)
                     let eof = txOff + n >= tx.Length
@@ -347,7 +351,7 @@ type VsStream(vs: VsInterface, bcdUvc: int, clockHz: int64, opts: CamOptions, bu
                     bulkEof <- eof
                     stats.Payloads <- stats.Payloads + 1L
                     stats.Bytes <- stats.Bytes + int64 n
-                let k = min len (bulkPayLen - bulkPayOff)
+                let k = min effLen (bulkPayLen - bulkPayOff)
                 Buffer.BlockCopy(bulkPay, bulkPayOff, buf, 0, k)
                 bulkPayOff <- bulkPayOff + k
                 if bulkPayOff >= bulkPayLen && bulkEof then
@@ -358,7 +362,7 @@ type VsStream(vs: VsInterface, bcdUvc: int, clockHz: int64, opts: CamOptions, bu
                     wakeTimer.ArmNoLaterThan (t0 + (lastStarted + 1L) * periodNs)
                 k
             else
-                let room = (min len maxPayload) - 12
+                let room = (min effLen maxPayload) - 12
                 if room <= 0 then 0
                 else
                     let n = min room (tx.Length - txOff)

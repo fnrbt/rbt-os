@@ -98,21 +98,29 @@ module DescParse =
         flush ()
         List.ofSeq out
 
-    let private parseFrame (d: byte[]) : FrameDesc =
+    let private parseFrame (d: byte[]) : FrameDesc option =
         // FRAME_UNCOMPRESSED (5) / FRAME_MJPEG (7): same layout
-        let n = int d.[25]
-        let ivs = if n = 0 then [ for i in 0 .. 2 -> int (u32 d (26 + 4 * i)) ]
-                  else [ for i in 0 .. n - 1 -> int (u32 d (26 + 4 * i)) ]
-        { Index = int d.[3]; Caps = int d.[4]; Width = u16 d 5; Height = u16 d 7
-          MinBitRate = u32 d 9; MaxBitRate = u32 d 13; MaxBufferSize = int (u32 d 17)
-          DefaultInterval = int (u32 d 21); Intervals = ivs; Continuous = (n = 0) }
+        if d.Length < 26 then None
+        else
+            let n = int d.[25]
+            let ivs =
+                if n = 0 then
+                    if d.Length < 38 then None
+                    else Some [ for i in 0 .. 2 -> int (u32 d (26 + 4 * i)) ]
+                elif n <= (d.Length - 26) / 4 then
+                    Some [ for i in 0 .. n - 1 -> int (u32 d (26 + 4 * i)) ]
+                else None
+            ivs |> Option.map (fun intervals ->
+                { Index = int d.[3]; Caps = int d.[4]; Width = u16 d 5; Height = u16 d 7
+                  MinBitRate = u32 d 9; MaxBitRate = u32 d 13; MaxBufferSize = int (u32 d 17)
+                  DefaultInterval = int (u32 d 21); Intervals = intervals; Continuous = (n = 0) })
 
     let private parseVs (alts: InterfaceDesc list) : VsInterface option =
         match alts |> List.tryFind (fun i -> i.Alt = 0) with
         | None -> None
         | Some a0 ->
             let ex = a0.Extra |> List.filter (fun d -> d.Length >= 3 && d.[1] = 0x24uy)
-            match ex |> List.tryFind (fun d -> d.[2] = 1uy) with
+            match ex |> List.tryFind (fun d -> d.Length >= 12 && d.[2] = 1uy) with
             | None -> None
             | Some hdr ->
                 let formats = Collections.Generic.List<FormatDesc>()
@@ -120,23 +128,27 @@ module DescParse =
                 let push () = cur |> Option.iter (fun f -> formats.Add { f with Frames = List.rev f.Frames })
                 for d in ex do
                     match int d.[2] with
-                    | 4 ->
+                    | 4 when d.Length >= 23 ->
                         push ()
                         cur <- Some { Index = int d.[3]; Kind = Uncompressed(d.[5 .. 20], int d.[21])
                                       DefaultFrame = int d.[22]; Frames = []; StillSizes = [] }
-                    | 6 ->
+                    | 6 when d.Length >= 7 ->
                         push ()
                         cur <- Some { Index = int d.[3]; Kind = Mjpeg(int d.[5]); DefaultFrame = int d.[6]
                                       Frames = []; StillSizes = [] }
-                    | 0x10 | 0x0c | 0x12 ->
+                    | (0x10 | 0x0c | 0x12) when d.Length >= 4 ->
                         push ()
                         cur <- Some { Index = int d.[3]; Kind = OtherFormat(int d.[2]); DefaultFrame = 1
                                       Frames = []; StillSizes = [] }
-                    | 5 | 7 -> cur <- cur |> Option.map (fun f -> { f with Frames = parseFrame d :: f.Frames })
-                    | 3 ->
+                    | 5 | 7 ->
+                        match parseFrame d with
+                        | Some fr -> cur <- cur |> Option.map (fun f -> { f with Frames = fr :: f.Frames })
+                        | None -> ()
+                    | 3 when d.Length >= 5 ->
                         let n = int d.[4]
-                        let sizes = [ for i in 0 .. n - 1 -> (u16 d (5 + 4 * i), u16 d (7 + 4 * i)) ]
-                        cur <- cur |> Option.map (fun f -> { f with StillSizes = sizes })
+                        if n <= (d.Length - 5) / 4 then
+                            let sizes = [ for i in 0 .. n - 1 -> (u16 d (5 + 4 * i), u16 d (7 + 4 * i)) ]
+                            cur <- cur |> Option.map (fun f -> { f with StillSizes = sizes })
                     | _ -> ()
                 push ()
                 Some { Number = a0.Number; EndpointAddr = int hdr.[6]; Info = int hdr.[7]; TerminalLink = int hdr.[8]
@@ -145,25 +157,29 @@ module DescParse =
                        Alts = [ for i in alts do for e in i.Endpoints -> (i.Alt, e) ] |> List.sortBy fst }
 
     let private parseEntities (vc: InterfaceDesc) =
+        let sliceLen (d: byte[]) off count =
+            if off >= d.Length || count <= 0 then [||]
+            else
+                let n = min count (d.Length - off)
+                d.[off .. off + n - 1]
         [ for d in vc.Extra do
             if d.Length >= 4 && d.[1] = 0x24uy then
                 match int d.[2] with
-                | 2 ->
+                | 2 when d.Length >= 6 ->
                     let tt = u16 d 4
                     if tt = 0x0201 && d.Length >= 15 then
-                        let n = int d.[14]
-                        yield { Id = int d.[3]; Kind = CameraTerminal(d.[15 .. 15 + n - 1]) }
+                        yield { Id = int d.[3]; Kind = CameraTerminal(sliceLen d 15 (int d.[14])) }
                     else yield { Id = int d.[3]; Kind = InputTerminal tt }
-                | 3 -> yield { Id = int d.[3]; Kind = OutputTerminal(u16 d 4, int d.[7]) }
+                | 3 when d.Length >= 8 -> yield { Id = int d.[3]; Kind = OutputTerminal(u16 d 4, int d.[7]) }
                 | 4 -> yield { Id = int d.[3]; Kind = SelectorUnit }
-                | 5 ->
-                    let n = int d.[7]
-                    yield { Id = int d.[3]; Kind = ProcessingUnit(d.[8 .. min (d.Length - 1) (8 + n - 1)], u16 d 5) }
-                | 6 ->
+                | 5 when d.Length >= 8 ->
+                    yield { Id = int d.[3]; Kind = ProcessingUnit(sliceLen d 8 (int d.[7]), u16 d 5) }
+                | 6 when d.Length >= 23 ->
                     let p = int d.[21]
-                    let n = int d.[22 + p]
-                    yield { Id = int d.[3]; Kind = ExtensionUnit(d.[4 .. 19], int d.[20], d.[23 + p .. 23 + p + n - 1]) }
-                | 7 -> yield { Id = int d.[3]; Kind = EncodingUnit(d.[7 .. 7 + int d.[6] - 1]) }
+                    if p <= d.Length - 23 then
+                        yield { Id = int d.[3]; Kind = ExtensionUnit(d.[4 .. 19], int d.[20], sliceLen d (23 + p) (int d.[22 + p])) }
+                | 7 when d.Length >= 7 ->
+                    yield { Id = int d.[3]; Kind = EncodingUnit(sliceLen d 7 (int d.[6])) }
                 | _ -> () ]
 
     let parse (cfg: byte[]) : ConfigInfo =
@@ -172,14 +188,19 @@ module DescParse =
         let video =
             [ for i in ifs do
                 if i.Class = 14 && i.SubClass = 1 && i.Alt = 0 then
-                    let hdr = i.Extra |> List.find (fun d -> d.[1] = 0x24uy && d.[2] = 1uy)
-                    let n = int hdr.[11]
-                    let vsNums = [ for k in 0 .. n - 1 -> int hdr.[12 + k] ]
-                    yield { VcInterface = i.Number; BcdUvc = u16 hdr 3; ClockHz = u32 hdr 7
-                            Entities = parseEntities i
-                            StatusEndpoint = i.Endpoints |> List.tryFind (fun e -> e.Type = 3)
-                            Streams = [ for v in vsNums do
-                                          match byNum |> List.tryFind (fun (k, _) -> k = v) with
-                                          | Some (_, alts) -> yield! Option.toList (parseVs alts)
-                                          | None -> () ] } ]
-        { Value = int cfg.[5]; Attributes = int cfg.[7]; MaxPower = int cfg.[8]; Interfaces = ifs; Video = video }
+                    match i.Extra |> List.tryFind (fun d -> d.Length >= 12 && d.[1] = 0x24uy && d.[2] = 1uy) with
+                    | None -> ()
+                    | Some hdr ->
+                        let n = min (int hdr.[11]) (hdr.Length - 12)
+                        let vsNums = [ for k in 0 .. n - 1 -> int hdr.[12 + k] ]
+                        yield { VcInterface = i.Number; BcdUvc = u16 hdr 3; ClockHz = u32 hdr 7
+                                Entities = parseEntities i
+                                StatusEndpoint = i.Endpoints |> List.tryFind (fun e -> e.Type = 3)
+                                Streams = [ for v in vsNums do
+                                              match byNum |> List.tryFind (fun (k, _) -> k = v) with
+                                              | Some (_, alts) -> yield! Option.toList (parseVs alts)
+                                              | None -> () ] } ]
+        { Value = (if cfg.Length >= 9 then int cfg.[5] else 0)
+          Attributes = (if cfg.Length >= 9 then int cfg.[7] else 0)
+          MaxPower = (if cfg.Length >= 9 then int cfg.[8] else 0)
+          Interfaces = ifs; Video = video }
