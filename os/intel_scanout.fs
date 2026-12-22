@@ -1400,16 +1400,22 @@ let private edpAuxXfer port tx0 tx1 nTx minRx read write delay =
             else
                 write ctl st
                 let rxLen = (st >>> 20) &&& 0x1F
-                if (st &&& (auxDone ||| auxTimeout ||| auxRxErr)) <> auxDone || rxLen < minRx || rxLen > 20 then
+                if (st &&& (auxDone ||| auxTimeout ||| auxRxErr)) <> auxDone || rxLen < 1 || rxLen > 20 then
                     delay 400
                     if tries >= 4 then doneFlag <- true
                 else
+                    // Inspect DP 1.4 AUX reply byte before enforcing minRx so a
+                    // 1-byte NACK (native 0x10 / I2C 0x40) fails immediately and
+                    // a 1-byte DEFER (native 0x20 / I2C 0x80) retries properly.
                     let d0 = read data0
                     let code = (d0 >>> 24) &&& 0xFF
                     if code = 0x20 || code = 0x80 then
                         delay 500
                     elif code <> 0 then
                         doneFlag <- true
+                    elif rxLen < minRx then
+                        delay 400
+                        if tries >= 4 then doneFlag <- true
                     else
                         r0 <- d0
                         if minRx > 4 then r1 <- read (data0 + 4)
