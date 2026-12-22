@@ -139,7 +139,8 @@ end=$(date +%s.%N)
 elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
 kill $PEER $IPERF 2>/dev/null; wait $PEER 2>/dev/null
 echo "workdir=$W machine=$MACHINE smp=$SMP msix=$MSIX icount=${ICOUNT:-off} append='${APPEND:-}' qemu_rc=$qrc elapsed=${elapsed}s"
-python3 -I "$H/igc_verdict.py" "$W" --tests "$TESTS" --json "$W/verdict.json" | tee "$W/verdict.txt"
+IRQ=msix; [[ "$MSIX" = 0 ]] && IRQ=msi; [[ " ${APPEND:-} " == *" pci=nomsi "* ]] && IRQ=intx
+python3 -I "$H/igc_verdict.py" "$W" --irq "$IRQ" --tests "$TESTS" --json "$W/verdict.json" | tee "$W/verdict.txt"
 rc=${PIPESTATUS[0]}
 echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
 echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"

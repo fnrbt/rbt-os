@@ -107,14 +107,18 @@ def judge(guest, dmesg, peer, model, hostctl, tests, speed, irq, machine, bdf=No
 
     # ---- strict dmesg
     problems, advisories = [], []
+    seen_up = False
     for lvl, msg in lines:
+        # phylib reports the initial state on open: "Link is Down" while the
+        # first autonegotiation runs.  Only a drop after a link-up is a flap.
+        seen_up = seen_up or bool(is_ours(msg) and re.search(LINK_UP, msg))
         if any(re.search(a, msg) for a in ADVISORY):
             if machine == "pc":
                 advisories.append(msg)
                 continue
             problems.append(f"csi-fallback-on-{machine}: {msg}")
             continue
-        if expect_down and re.search(r"Link is Down", msg):
+        if (expect_down or not seen_up) and is_ours(msg) and re.search(r"Link is Down", msg):
             continue
         cat = None
         for rx, c in KERNEL_BAD:

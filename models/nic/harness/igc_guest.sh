@@ -87,8 +87,25 @@ if has rss; then
     ethtool -l $IF | sed 's/^/[rss-l] /'
     ethtool -x $IF 2>&1 | sed 's/^/[rss-x] /'
     ethtool -n $IF rx-flow-hash tcp4 2>&1 | sed 's/^/[rss-n] /'
+    rssq() { ethtool -S $IF | sed -n 's/^ *\(rx_queue_[0-9]*\)_packets: /\1 /p'; }
     ethtool -S $IF | grep -E 'rx_queue_[0-9]+_packets' | sed 's/^/[rss-q0] /'
+    rssq >/tmp/rss0
     iperf iperf-rss -R -P 4
+    # The RSS key is random per boot, so 4 flows with nearby ports can all hash
+    # to one queue.  Add flows from distant ports until two queues have traffic;
+    # broken steering still leaves every flow on one queue.
+    rss_used() {
+        rssq | while read -r q n; do
+            n0=$(sed -n "s/^$q //p" /tmp/rss0); [ $((n - n0)) -gt 50 ] && echo "$q"
+        done | wc -l
+    }
+    if [ "$(wc -l </tmp/rss0)" -ge 2 ]; then
+        for cport in 20011 24593 30223 37337 42043 47657 53987 61001; do
+            [ "$(rss_used)" -ge 2 ] && break
+            say "rss retry cport=$cport"
+            IPERF_S=1 iperf iperf-rss-retry -R --cport $cport
+        done
+    fi
     ethtool -S $IF | grep -E 'rx_queue_[0-9]+_packets' | sed 's/^/[rss-q1] /'
     grep -E "$IF" /proc/interrupts | sed 's/^/[rss-irq] /'
 fi

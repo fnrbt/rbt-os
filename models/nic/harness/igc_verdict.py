@@ -77,7 +77,7 @@ class V:
         return [c for c in self.checks if c["status"] == "FAIL"]
 
 
-def judge(guest, dmesg, peer, model, tests, speed, bdf=None):
+def judge(guest, dmesg, peer, model, tests, speed, bdf=None, irq="msix"):
     v = V()
     has = lambda t: t in tests
     lines = dmesg_lines(dmesg)
@@ -207,7 +207,8 @@ def judge(guest, dmesg, peer, model, tests, speed, bdf=None):
     else:
         v.add("offload", None, "not run")
 
-    # ---- RSS: >= 2 RX queues carried the 4 parallel host -> guest flows
+    # ---- RSS: >= 2 RX queues carried the 4 parallel host -> guest flows.
+    # Without MSI-X igc_set_interrupt_capability() falls back to one queue.
     if has("rss"):
         cpus = re.search(r"\[igc\] iface \S+ pci \S+ driver=\S+ cpus=(\d+)", guest)
         ncpu = int(cpus.group(1)) if cpus else 1
@@ -220,7 +221,10 @@ def judge(guest, dmesg, peer, model, tests, speed, bdf=None):
             v.add("rss", None, f"guest has {ncpu} CPU: igc runs one queue")
         else:
             notes = []
-            if len(used) < 2: notes.append(f"flows on {len(used)} queue(s) {used}")
+            if irq == "msix":
+                if len(used) < 2: notes.append(f"flows on {len(used)} queue(s) {used}")
+            elif used != ["rx_queue_0"] or not reta or reta.group(1) != "1":
+                notes.append(f"want one ring with {irq}, flows on {used}")
             if not reta: notes.append("no RSS indirection table (ethtool -x)")
             if not rate: notes.append("iperf3 -P 4 no result")
             if mc and int(mc.get("rxhash", 0)) <= 0: notes.append("model hashed no frame")
@@ -310,6 +314,7 @@ def main():
     ap.add_argument("--json")
     ap.add_argument("--guest-log"); ap.add_argument("--dmesg"); ap.add_argument("--peer-log")
     ap.add_argument("--model-log"); ap.add_argument("--speed", type=int, default=2500); ap.add_argument("--bdf")
+    ap.add_argument("--irq", choices=("msix", "msi", "intx"), default="msix")
     a = ap.parse_args()
     if a.rundir:
         serial = read(os.path.join(a.rundir, "serial.log"))
@@ -321,7 +326,7 @@ def main():
     else:
         guest, dmesg = read(a.guest_log), read(a.dmesg)
         peer, model = read(a.peer_log or ""), read(a.model_log or "")
-    v = judge(guest, dmesg, peer, model, set(a.tests.split()), a.speed, a.bdf)
+    v = judge(guest, dmesg, peer, model, set(a.tests.split()), a.speed, a.bdf, a.irq)
     for c in v.checks:
         print(f"{c['status']:4}  {c['check']:17} {c['detail']}")
     ok = not v.failed
