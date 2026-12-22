@@ -2810,6 +2810,159 @@ let private testMt7922ActivatedAndQuarantineGuards () =
         (bootCmdsAllowed && inactiveCmdBlocked && inactiveSetKey && inactiveTxMgmt && quarCmdBlocked && quarSetKey && quarTxMgmt && activeOk)
         $"boot={bootCmdsAllowed} iCmd={inactiveCmdBlocked} iKey={inactiveSetKey} iTx={inactiveTxMgmt} qCmd={quarCmdBlocked} qKey={quarSetKey} qTx={quarTxMgmt} act={activeOk}"
 
+let private testMt7922TxMgmtSeqGuard () =
+    // Deterministic mirror of Wave 13 os/mt7922.fs:mtTxMgmt guard:
+    // not activated || mcuQuarantined must release buffer and return 0 before
+    // incrementing TxSeq or writing sequence bytes into frame buffer f.
+    let mutable activated = false
+    let mutable mcuQuarantined = false
+    let mutable txSeq = 7
+    let mutable frameSeqWord = 0xBEEF
+    let mutable releases = 0
+    let mutable txFrameCalls = 0
+    let mtTxMgmt (h: int) =
+        if not activated || mcuQuarantined then
+            if h > 0 then releases <- releases + 1
+            0
+        else
+            frameSeqWord <- (txSeq &&& 0xFFF) <<< 4
+            txSeq <- txSeq + 1
+            txFrameCalls <- txFrameCalls + 1
+            1
+    let inactiveOk =
+        mtTxMgmt 13 = 0 && releases = 1 && txSeq = 7 && frameSeqWord = 0xBEEF && txFrameCalls = 0
+    let inactiveNoBufOk =
+        mtTxMgmt 0 = 0 && releases = 1 && txSeq = 7 && frameSeqWord = 0xBEEF && txFrameCalls = 0
+    activated <- true
+    mcuQuarantined <- true
+    let quarOk =
+        mtTxMgmt 14 = 0 && releases = 2 && txSeq = 7 && frameSeqWord = 0xBEEF && txFrameCalls = 0
+    mcuQuarantined <- false
+    let activeOk =
+        mtTxMgmt 15 = 1 && releases = 2 && txSeq = 8 && frameSeqWord = (7 <<< 4) && txFrameCalls = 1
+    check "mt7922-txmgmt-seq-guard"
+        (inactiveOk && inactiveNoBufOk && quarOk && activeOk)
+        $"inact={inactiveOk} noBuf={inactiveNoBufOk} quar={quarOk} act={activeOk} seq={txSeq} fseq={frameSeqWord:X}"
+
+let private testWlanPostConnectGtkRekeyFailure () =
+    // Deterministic mirror of Wave 13 os/wlan.fs post-connect GTK/IGTK rekey
+    // failure handling (wlRekeyFail, wlOnDone, wlOnSupp).
+    let wlSConnected = 15
+    let wlIdle = 0
+    let wfCipherCcmp = 1
+    let wfCipherBipCmac = 2
+    let wfKeyPairwise = 1
+    let wfKeyGroup = 2
+    let wfKeyIgtk = 4
+    let mutable state = wlSConnected
+    let mutable waitCookie = 200
+    let mutable cookie = 201
+    let mutable want = 1
+    let mutable mfp = 1
+    let mutable logs = List<string>()
+    let mutable deauths = List<int>()
+    let mutable lostReasons = List<int>()
+    let mutable events = List<string>()
+    let mutable rescans = 0
+    let mutable setKeySent = 0
+    let mutable igtkInstalled = 0
+    let reset () =
+        state <- wlSConnected
+        waitCookie <- 200
+        cookie <- 201
+        want <- 1
+        mfp <- 1
+        logs.Clear()
+        deauths.Clear()
+        lostReasons.Clear()
+        events.Clear()
+        rescans <- 0
+        setKeySent <- 0
+        igtkInstalled <- 0
+    let wlRekeyFail (st: int) =
+        logs.Add($"GTK rekey failed status {st}")
+        deauths.Add(16)
+        lostReasons.Add(16)
+        state <- wlIdle
+        waitCookie <- 0
+        if want = 1 then
+            events.Add("roaming:16")
+            rescans <- rescans + 1
+        else
+            events.Add("disconnected:16")
+    let wlOnDoneSetKey (msgCookie: int) (st: int) =
+        if state = wlSConnected && msgCookie > waitCookie then
+            if st <> 0 then wlRekeyFail st
+    let wlOnSuppSetKey (keyLen: int) (cipher: int) (flags: int) (keyIdx: int) (allocOk: bool) (sendOk: bool) =
+        if state = wlSConnected then
+            let handshake = false
+            if keyLen = 16 then
+                if flags = wfKeyIgtk && cipher = wfCipherBipCmac && keyIdx >= 4 && keyIdx <= 5 && mfp > 0 then
+                    igtkInstalled <- igtkInstalled + 1
+                elif cipher = wfCipherCcmp && (flags = wfKeyGroup || (handshake && flags = wfKeyPairwise)) then
+                    if allocOk then
+                        cookie <- cookie + 1
+                        if sendOk then setKeySent <- setKeySent + 1
+                        else wlRekeyFail 11
+                    else wlRekeyFail 12
+                elif flags = wfKeyGroup || (flags = wfKeyIgtk && mfp > 0) then
+                    wlRekeyFail 22
+            elif flags = wfKeyGroup || (flags = wfKeyIgtk && mfp > 0) then
+                wlRekeyFail 22
+
+    // 1. Normal post-connect GTK rekey (valid send + st=0) stays connected silently.
+    reset ()
+    wlOnSuppSetKey 16 wfCipherCcmp wfKeyGroup 1 true true
+    let rekeyCookie = cookie
+    wlOnDoneSetKey rekeyCookie 0
+    let normalOk =
+        state = wlSConnected && setKeySent = 1 && logs.Count = 0 &&
+        deauths.Count = 0 && lostReasons.Count = 0 && events.Count = 0 && rescans = 0
+
+    // 2. Stale pre-connect wfkSetKey failure (cookie <= waitCookie) is ignored.
+    reset ()
+    wlOnDoneSetKey waitCookie 5
+    let staleOk =
+        state = wlSConnected && logs.Count = 0 && deauths.Count = 0 && lostReasons.Count = 0
+
+    // 3. Post-connect wfkSetKey failure (st=5, cookie > waitCookie) logs, deauths(16), drops via wlLost(16), rescans.
+    reset ()
+    wlOnDoneSetKey (waitCookie + 1) 5
+    wlOnDoneSetKey (waitCookie + 2) 5 // duplicate after state left wlSConnected must not re-fire
+    let doneFailOk =
+        state = wlIdle && logs.Count = 1 && logs.[0] = "GTK rekey failed status 5" &&
+        deauths.Count = 1 && deauths.[0] = 16 && lostReasons.Count = 1 && lostReasons.[0] = 16 &&
+        events.Count = 1 && events.[0] = "roaming:16" && rescans = 1
+
+    // 4. Send failure (11), alloc failure (12), bad GTK params (22), bad IGTK w/ MFP (22).
+    reset ()
+    wlOnSuppSetKey 16 wfCipherCcmp wfKeyGroup 1 true false
+    let sendFailOk = state = wlIdle && logs.Count = 1 && logs.[0] = "GTK rekey failed status 11" && deauths.[0] = 16
+    reset ()
+    want <- 0
+    wlOnSuppSetKey 16 wfCipherCcmp wfKeyGroup 1 false true
+    let allocFailOk =
+        state = wlIdle && logs.Count = 1 && logs.[0] = "GTK rekey failed status 12" &&
+        events.Count = 1 && events.[0] = "disconnected:16" && rescans = 0
+    reset ()
+    wlOnSuppSetKey 15 wfCipherCcmp wfKeyGroup 1 true true
+    let badGtkLenOk = state = wlIdle && logs.Count = 1 && logs.[0] = "GTK rekey failed status 22"
+    reset ()
+    wlOnSuppSetKey 16 wfCipherBipCmac wfKeyIgtk 6 true true
+    let badIgtkIdxOk = state = wlIdle && logs.Count = 1 && logs.[0] = "GTK rekey failed status 22"
+
+    // 5. Unsolicited IGTK when MFP=0 and unexpected pairwise key do not tear down link.
+    reset ()
+    mfp <- 0
+    wlOnSuppSetKey 16 wfCipherBipCmac wfKeyIgtk 4 true true
+    wlOnSuppSetKey 16 wfCipherCcmp wfKeyPairwise 0 true true
+    let benignIgnoreOk =
+        state = wlSConnected && igtkInstalled = 0 && setKeySent = 0 && logs.Count = 0 && deauths.Count = 0
+
+    check "wlan-post-connect-gtk-rekey-failure"
+        (normalOk && staleOk && doneFailOk && sendFailOk && allocFailOk && badGtkLenOk && badIgtkIdxOk && benignIgnoreOk)
+        $"norm={normalOk} stale={staleOk} doneF={doneFailOk} sendF={sendFailOk} allocF={allocFailOk} gtkLen={badGtkLenOk} igtkIdx={badIgtkIdxOk} ign={benignIgnoreOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -2845,6 +2998,8 @@ let main _ =
         testMt7922RecoverMcuResumeFailedGuard ()
         testIwlCmdActivatedGuard ()
         testMt7922ActivatedAndQuarantineGuards ()
+        testMt7922TxMgmtSeqGuard ()
+        testWlanPostConnectGtkRekeyFailure ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

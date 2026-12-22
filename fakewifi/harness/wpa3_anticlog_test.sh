@@ -60,13 +60,6 @@ for mode in $modes; do
 done
 
 bssid="02:f5:c0:00:00:03"
-steps="scan connect:fsc-wpa3:fsc-sae-password dhcp ping:3 status"
-
-# os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<chip>.
-if (( ${#steps} >= 2000 )); then
-    echo "WIFI_STEPS exceeds wifitest 2000-byte limit (${#steps} bytes)" >&2
-    exit 2
-fi
 
 mkdir -p "$ROOT/.cache"
 W_BASE=$(mktemp -d "$ROOT/.cache/wpa3-anticlog.XXXXXXXX")
@@ -74,26 +67,34 @@ echo "=== wpa3_anticlog_test: chip=$chip platform=${iwl_plat} modes=($modes) wor
 
 run_mode() {
     local mode=$1
-    local pwe=0 h2e_flag=false ch="149" mode_bssid="$bssid"
+    local ssid="fsc-wpa3" pwe=0 h2e_flag="False" ch="149" mode_bssid="$bssid"
     if [[ $mode == h2e ]]; then
         pwe=1
-        h2e_flag=true
+        h2e_flag="True"
     elif [[ $mode == h2e-6g ]]; then
+        ssid="fsc-6g"
         pwe=1
-        h2e_flag=true
+        h2e_flag="True"
         ch="6g:37"
         mode_bssid="02:f5:c0:00:00:04"
     fi
-    local env_spec="ssid=fsc-wpa3,ch=$ch,sec=wpa3:fsc-sae-password,bssid=$mode_bssid,pwe=$pwe,anticlog"
+    local steps="scan connect:$ssid:fsc-sae-password dhcp ping:3 status"
+    # os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/<chip>.
+    if (( ${#steps} >= 2000 )); then
+        echo "WIFI_STEPS exceeds wifitest 2000-byte limit (${#steps} bytes)" >&2
+        exit 2
+    fi
+    local env_spec="ssid=$ssid,ch=$ch,sec=wpa3:fsc-sae-password,bssid=$mode_bssid,pwe=$pwe,anticlog"
     local W="$W_BASE/$mode"
     mkdir -p "$W/os"
-    echo "--- wpa3_anticlog_test [$chip/$mode]: ch=$ch pwe=$pwe anticlog=1 workdir=$W ---"
+    echo "--- wpa3_anticlog_test [$chip/$mode]: ssid=$ssid ch=$ch pwe=$pwe anticlog=1 workdir=$W ---"
 
     if [[ $chip == iwl ]]; then
         IWL_PLATFORM="$iwl_plat" \
         IWL_MODEL_ARGS="--verbose ${IWL_MODEL_ARGS:-}" \
         WIFI_ENV_SPEC="$env_spec" \
         WIFI_SECURITY=wpa3 \
+        WIFI_SSID="$ssid" \
         WIFI_STEPS="$steps" \
         WORKDIR="$W" \
         OS_EFI="$efi_abs" \
@@ -102,6 +103,7 @@ run_mode() {
         MT7922_MODEL_ARGS="--verbose ${MT7922_MODEL_ARGS:-}" \
         WIFI_ENV_SPEC="$env_spec" \
         WIFI_SECURITY=wpa3 \
+        WIFI_SSID="$ssid" \
         WIFI_STEPS="$steps" \
         WORKDIR="$W" \
         OS_EFI="$efi_abs" \
@@ -111,9 +113,9 @@ run_mode() {
     rm -f "$W/os/$chip/fw.img" "$W/os/$chip/model.so" "$W/os/$chip/"*.ucode
     rm -rf "$W/os/$chip/fwdisk" "$W/os/esp"
 
-    python3 -I - "$W/os/serial.log" "$W/os/$chip/model.log" "$chip" "$mode" "$h2e_flag" "$net" <<'PY'
+    python3 -I - "$W/os/serial.log" "$W/os/$chip/model.log" "$chip" "$mode" "$ssid" "$h2e_flag" "$net" <<'PY'
 import re, sys
-serial_path, model_path, chip, mode, h2e_flag, net = sys.argv[1:7]
+serial_path, model_path, chip, mode, ssid, h2e_flag, net = sys.argv[1:8]
 serial = open(serial_path, "r", encoding="utf-8", errors="replace").read()
 model = open(model_path, "r", encoding="utf-8", errors="replace").read()
 errors = []
@@ -124,16 +126,17 @@ if challenge_marker not in model:
     errors.append(f"model.log missing {challenge_marker!r}")
 if accepted_marker not in model:
     errors.append(f"model.log missing {accepted_marker!r}")
-if not re.search(r"ap\[fsc-wpa3\]: [0-9a-f:]+: 4-way handshake complete", model):
-    errors.append("model.log missing fsc-wpa3 4-way handshake complete")
+ssid_re = re.escape(ssid)
+if not re.search(rf"ap\[{ssid_re}\]: [0-9a-f:]+: 4-way handshake complete", model):
+    errors.append(f"model.log missing {ssid} 4-way handshake complete")
 
 if mode in ("h2e", "h2e-6g"):
     if "[WPA] SAE commit (H2E)" not in serial:
         errors.append("serial.log missing '[WPA] SAE commit (H2E)'")
     if "[WPA] SAE anti-clog retry (H2E)" not in serial:
         errors.append("serial.log missing '[WPA] SAE anti-clog retry (H2E)'")
-    if mode == "h2e-6g" and not re.search(r"\[WIFITEST\] bss 'fsc-wpa3' [0-9a-f:]+ band 2 ch 37 .* sec wpa3 .* h2e 1", serial):
-        errors.append("serial.log missing 6 GHz H2E BSS (band 2 ch 37 h2e 1)")
+    if mode == "h2e-6g" and not re.search(rf"\[WIFITEST\] bss '{ssid_re}' [0-9a-f:]+ band 2 ch 37 .* sec wpa3 .* h2e 1", serial):
+        errors.append(f"serial.log missing 6 GHz H2E BSS ({ssid} band 2 ch 37 h2e 1)")
 else:
     if re.search(r"\[WPA\] SAE commit\r?$", serial, re.M) is None:
         errors.append("serial.log missing HnP '[WPA] SAE commit'")
@@ -146,7 +149,7 @@ for marker in (
     "[WPA] SAE authenticated",
     "[WPA] IGTK id ",
     "[WPA] handshake complete",
-    "[WIFITEST] connected 'fsc-wpa3'",
+    f"[WIFITEST] connected '{ssid}'",
     "[WIFITEST] ping 3/3",
 ):
     if marker not in serial:
@@ -166,8 +169,13 @@ elif int(m.group(2)) != 0:
 
 if re.search(r"(^|\] )(error|lint)[: ]", model, re.I | re.M):
     errors.append("model.log contains protocol error/lint line(s)")
-if re.search(r" (PASS|FAIL) fw=", model) and not re.search(r" PASS fw=.*protoErr=0 .*lint=0 ", model):
-    errors.append("model.log exit summary did not report PASS protoErr=0 lint=0")
+if re.search(r" (PASS|FAIL) fw=", model):
+    if chip == "iwl":
+        if not re.search(r" PASS fw=True .* errors=0 warns=0 .* fw_errors=0 fw_warns=0", model):
+            errors.append("iwl model.log exit summary did not report PASS fw=True errors=0 warns=0 fw_errors=0 fw_warns=0")
+    else:
+        if not re.search(r" PASS fw=.*protoErr=0 .*lint=0 ", model):
+            errors.append("mt7922 model.log exit summary did not report PASS protoErr=0 lint=0")
 
 if errors:
     for e in errors:

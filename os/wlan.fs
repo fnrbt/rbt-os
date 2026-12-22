@@ -743,6 +743,14 @@ let wlOnScanDone (state0: WlanState) (scan: int) (status: int) =
             state0.Tries <- state0.Tries + 1
             if state0.Tries >= 3 then wlGiveUp state0 1 else wlRescan state0
 
+let private wlRekeyFail (state0: WlanState) (st: int) =
+    wlTag ()
+    putS "GTK rekey failed status "
+    putd st
+    nl ()
+    wlSendDeauth state0 16
+    wlLost state0 16
+
 let wlOnDone (state0: WlanState) (h: int) =
     let m = kStruct<WfDone> (wfBody h)
     let op = m.op
@@ -764,6 +772,8 @@ let wlOnDone (state0: WlanState) (h: int) =
             state0.KeysPending <- state0.KeysPending - 1
             state0.KeysInstalled <- state0.KeysInstalled ||| m.arg
             wlFinishHandshake state0
+    elif op = wfkSetKey && state0.State = wlSConnected && m.cookie > state0.WaitCookie then
+        if st <> 0 then wlRekeyFail state0 st
     elif op = wfkPort && state0.State = wlSPort && m.cookie = state0.WaitCookie then
         if st = 0 then wlConnected state0 else wlFailBss state0
 
@@ -980,9 +990,13 @@ let wlOnSupp (state0: WlanState) (h: int) =
                         if handshake then
                             if sent = 1 then state0.KeysPending <- state0.KeysPending + 1
                             else wlFailBss state0
+                        elif sent <> 1 then wlRekeyFail state0 11
                     elif handshake then wlFailBss state0
+                    else wlRekeyFail state0 12
                 elif handshake then wlFailBss state0
+                elif m.flags = wfKeyGroup || (m.flags = wfKeyIgtk && state0.Mfp > 0) then wlRekeyFail state0 22
             elif handshake then wlFailBss state0
+            elif m.flags = wfKeyGroup || (m.flags = wfKeyIgtk && state0.Mfp > 0) then wlRekeyFail state0 22
         elif k = wskDone then
             let m = kStruct<WsData> (wfBody h)
             if m.status <> 0 && (state0.State = wlSAssocDone || state0.State = wlSHandshake) then

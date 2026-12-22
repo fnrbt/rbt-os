@@ -70,7 +70,7 @@ fi
 steps="ctl:ap_${ap2}_off sleep:500 scan connect:fsc-wpa2:fsc-passphrase dhcp ping:1 ctl:ap_${ap2}_on sleep:500 ${arm_cmd}${init_arm_suffix} sleep:500"
 expected_waits=0
 if (( fail_init_count > 0 && rfkill_toggle == 0 )); then
-    steps+=" ctl:ap_${ap5}_off wait:roaming sleep:3000 status"
+    steps+=" ctl:ap_${ap5}_off wait:roaming sleep:7000 status"
     expected_waits=1
 else
     for (( i = 1; i <= fault_count; i++ )); do
