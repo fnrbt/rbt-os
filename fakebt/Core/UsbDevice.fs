@@ -133,6 +133,12 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
         clearSco ()
 
     member this.Detached() =
+        address <- 0
+        config <- 0
+        altSetting.Clear()
+        halted.Clear()
+        remoteWakeup <- false
+        outBuf.Clear()
         evq.Clear(); aclq.Clear(); evHead <- null
         scoPacket <- 0
         clearSco ()

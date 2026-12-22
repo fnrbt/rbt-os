@@ -748,39 +748,55 @@ let private xhciWriteEpCtx (hc: Controller) (inCtx: KPtr) (dci: int) (epTy: int)
 // emulation). Take ownership and switch its SMIs off before resetting it;
 // QEMU's xHCI has no such capability, so this is a no-op there.
 let xhciBiosHandoff (bar: MmioBase) =
-    let first = (((regRd32 bar 0x10<regoff> >>> 16) &&& 0xFFFF) * 4) * 1<regoff>
-    let capOff = regFindExtCap bar first 1
-    if capOff <> 0<regoff> then
-        let cap = regSub bar capOff
-        regWr8 cap 3<regoff> 1                       // HC OS Owned Semaphore
-        let deadline = deadlineInMs 5000L<ms>
-        while not (deadlinePassed deadline) && (regRd8 cap 2<regoff> &&& 1) <> 0 do
-            cpuRelax ()
-        let biosStill = regRd8 cap 2<regoff> &&& 1
-        if biosStill <> 0 then regWr8 cap 2<regoff> 0  // firmware never let go: take it
-        // USBLEGCTLSTS: SMI enables off, write-1-to-clear the SMI events
-        let ctl = regRd32 cap 4<regoff>
-        let keep = ctl &&& ((7 <<< 1) ||| (0xFF <<< 5) ||| (7 <<< 17))
-        regWr32 cap 4<regoff> (keep ||| (7 <<< 29))
-        putS "[XHCI] BIOS handoff"
-        if biosStill <> 0 then putS " (forced)"
-        nl ()
+    let hcc = regRd32 bar 0x10<regoff>
+    if not (isOnes32 hcc) then
+        let first = (((hcc >>> 16) &&& 0xFFFF) * 4) * 1<regoff>
+        let capOff = regFindExtCap bar first 1
+        if capOff <> 0<regoff> then
+            let cap = regSub bar capOff
+            regWr8 cap 3<regoff> 1                       // HC OS Owned Semaphore
+            let deadline = deadlineInMs 5000L<ms>
+            while not (deadlinePassed deadline) && (regRd8 cap 2<regoff> &&& 1) <> 0 do
+                cpuRelax ()
+            let biosStill = regRd8 cap 2<regoff> &&& 1
+            if biosStill <> 0 then regWr8 cap 2<regoff> 0  // firmware never let go: take it
+            // USBLEGCTLSTS: SMI enables off, write-1-to-clear the SMI events
+            let ctl = regRd32 cap 4<regoff>
+            let keep = ctl &&& ((7 <<< 1) ||| (0xFF <<< 5) ||| (7 <<< 17))
+            regWr32 cap 4<regoff> (keep ||| (7 <<< 29))
+            putS "[XHCI] BIOS handoff"
+            if biosStill <> 0 then putS " (forced)"
+            nl ()
 
 let private xhciStop (hc: Controller) =
     let op = hc.xhciOpBase
-    regWr32 op 0<regoff> (regRd32 op 0<regoff> &&& ~~~5)
-    let deadline = deadlineInMs 100L<ms>
-    while regRd32 op 0x04<regoff> &&& 1 = 0 && not (deadlinePassed deadline) do cpuPause ()
-    regRd32 op 0x04<regoff> &&& 1 <> 0
+    let cmd = regRd32 op 0<regoff>
+    if isOnes32 cmd then false
+    else
+        regWr32 op 0<regoff> (cmd &&& ~~~5)
+        let deadline = deadlineInMs 100L<ms>
+        let mutable sts = regRd32 op 0x04<regoff>
+        while not (isOnes32 sts) && sts &&& 1 = 0 && not (deadlinePassed deadline) do
+            cpuPause ()
+            sts <- regRd32 op 0x04<regoff>
+        not (isOnes32 sts) && sts &&& 1 <> 0
 
 let private xhciReset (hc: Controller) =
     let op = hc.xhciOpBase
-    // HCRST is legal only after HCHalted. Don't retire DMA on a timeout.
-    regWr32 op 0<regoff> 2
-    let deadline = deadlineInMs 1000L<ms>
-    let pending () = regRd32 op 0<regoff> &&& 2 <> 0 || regRd32 op 4<regoff> &&& 0x0800 <> 0
-    while pending () && not (deadlinePassed deadline) do cpuPause ()
-    not (pending ())
+    if isOnes32 (regRd32 op 0<regoff>) then false
+    else
+        // HCRST is legal only after HCHalted. Don't retire DMA on a timeout.
+        regWr32 op 0<regoff> 2
+        let deadline = deadlineInMs 1000L<ms>
+        let mutable cmd = regRd32 op 0<regoff>
+        let mutable sts = regRd32 op 0x04<regoff>
+        let mutable gone = isOnes32 cmd || isOnes32 sts
+        while not gone && (cmd &&& 2 <> 0 || sts &&& 0x0800 <> 0) && not (deadlinePassed deadline) do
+            cpuPause ()
+            cmd <- regRd32 op 0<regoff>
+            sts <- regRd32 op 0x04<regoff>
+            gone <- isOnes32 cmd || isOnes32 sts
+        not gone && cmd &&& 2 = 0 && sts &&& 0x0800 = 0
 
 let private xhciRun (hc: Controller) =
     let op = hc.xhciOpBase
@@ -817,8 +833,11 @@ let private xhciRun (hc: Controller) =
     intr0.iman <- 1
     regWr32 op 0<regoff> 1
     let deadline = deadlineInMs 100L<ms>
-    while regRd32 op 4<regoff> &&& 1 <> 0 && not (deadlinePassed deadline) do cpuPause ()
-    let running = regRd32 op 4<regoff> &&& 1 = 0
+    let mutable sts = regRd32 op 4<regoff>
+    while not (isOnes32 sts) && sts &&& 1 <> 0 && not (deadlinePassed deadline) do
+        cpuPause ()
+        sts <- regRd32 op 4<regoff>
+    let running = not (isOnes32 sts) && sts &&& 1 = 0
     if running then putS "[XHCI] Running\n"
     running
 
@@ -842,6 +861,8 @@ let private xhciInit (hc: Controller) () =
     let hccParams1 = regRd32 bar 0x10<regoff>
     let dbOff = regRd32 bar 0x14<regoff>
     let rtsOff = regRd32 bar 0x18<regoff>
+    if isOnes32 hcsParams1 || isOnes32 hcsParams2 || isOnes32 hccParams1 then
+        failwith "xhci: controller disconnected"
 
     hc.xhciOpBase <- regSub bar (capLen * 1<regoff>)
     hc.xhciDbBase <- regSub bar ((dbOff &&& ~~~3) * 1<regoff>)
@@ -958,6 +979,8 @@ let private xhciFreeSlot (hc: Controller) slot =
         let key = slot * 32 + dci
         dmaFree (xhciTrGet hc key 0 * 1<dmabuf>)
         xhciTrSet hc key 0 0
+        xhciTrSet hc key 1 0
+        xhciTrSet hc key 2 0
     dmaFree (xhciInputBuf hc slot)
     dmaFree (xhciOutputBuf hc slot)
     dmaFree ((xhciDevice hc slot).hubBuffer * 1<dmabuf>)
@@ -974,6 +997,12 @@ let private xhciAddressDevice (hc: Controller) parent port spd =
         0
     else
         let slot = trbSlotId hc.xEvtControl
+        if slot <= 0 || slot > hc.xhciMaxSlots then
+            putS "[XHCI] EnableSlot invalid slot="
+            putd slot
+            nl ()
+            0
+        else
         let mutable dev = xhciDevice hc slot
         dev.parent <- parent
         dev.port <- port
@@ -2254,6 +2283,8 @@ let private xhciRootNeutral status = status &&& 0x0E00C200
 let private xhciScanRoot (hc: Controller) boot port =
     let reg = (0x400 + (port - 1) * 16) * 1<regoff>
     let status = regRd32 hc.xhciOpBase reg
+    if isOnes32 status then ()
+    else
     let child = xhciChild hc 0 port
     let connected = status &&& usbPortConnected <> 0
     let changed = status &&& xhciRootConnectionChange <> 0
@@ -2638,6 +2669,7 @@ let private xhciRebuild (hc: Controller) =
         for slot = hc.xhciMaxSlots downto 1 do
             if (xhciDevice hc slot).port <> 0 then xhciRetireSlot hc slot
         if not (kIsNull hc.usbCeTable) then kZero hc.usbCeTable (usbCeAltStart + 128 * 256<bytes>)
+        hc.hidPending <- false
         xhciHidService hc ()
         if not (xhciRun hc) then false
         else

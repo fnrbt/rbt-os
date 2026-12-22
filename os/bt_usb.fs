@@ -432,12 +432,14 @@ let private receive s d (p: Pipe) (m: MsgH) =
             elif n > 0<bytes> then
                 if p.Op = bulkInOp && d.Booted then consumeAcl d p (bufAddrK p.Data.[i]) n
                 else consume d p (bufAddrK p.Data.[i]) n
-                match d.Hid with
-                | Some h when h.Reconnect -> s.ScanReconnect <- true
-                | _ ->
-                    match d.Voice with
-                    | Some v when v.Active && (v.Handle = 0 || d.Error <> 0) -> s.ScanReconnect <- true
-                    | _ -> ()
+                if d.Error <> 0 && d.Error <> USB_EGONE then s.ScanReconnect <- true
+                else
+                    match d.Hid with
+                    | Some h when h.Reconnect -> s.ScanReconnect <- true
+                    | _ ->
+                        match d.Voice with
+                        | Some v when v.Active && v.Handle = 0 -> s.ScanReconnect <- true
+                        | _ -> ()
         // Release the returned message before allocating its replacement.
         msgRelease (int m)
         if p.Armed && d.Error = 0 then arm d p i
@@ -599,7 +601,9 @@ let private command s d bulk op (n: int<bytes>) =
         d.Status <- 0
         d.Received <- 0<bytes>
         let rc = sendCommand s d bulk op n
-        if rc < 0 then rc
+        if rc < 0 then
+            d.Expected <- 0
+            rc
         else
             let status = waitEvent s d 0 (deadlineInMs 3000L<ms>)
             if status <> 0 then status

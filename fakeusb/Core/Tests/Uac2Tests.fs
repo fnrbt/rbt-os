@@ -123,6 +123,33 @@ let run (check: string -> bool -> unit) =
     check "uac2: no mic -> silence" (n = 96 && cap |> Array.forall ((=) 0uy))
     ctrlOut 0x01 0x0b 0 1 [||] |> ignore
     check "uac2: iso IN at alt 0 is a lint" (m.DataIn(0x81, cap, 96) = UsbRc.STALL && m.Lint = 1)
+    check "uac2: iso OUT at alt 0 is a lint" (m.DataOut(0x01, Array.zeroCreate 192, 192) = UsbRc.STALL && m.Lint = 2)
+    // ---------------------------------------------------------------- mute + reset + unplug/replug
+    m.Command "jack headset" |> ignore
+    m.DataIn(0x82, msg, 6) |> ignore
+    m.DataIn(0x82, msg, 6) |> ignore
+    check "uac2: FU 34 (mic) mute set" (ctrlOut 0x21 1 0x0100 (34 <<< 8) [| 1uy |] = 0)
+    check "uac2: capture alt 1 (muted)" (ctrlOut 0x01 0x0b 1 1 [||] = 0)
+    clock.Advance 1_000_000L
+    let nm = m.DataIn(0x81, cap, 96)
+    check "uac2: muted mic -> silence" (nm = 96 && cap |> Array.forall ((=) 0uy))
+    ctrlOut 0x21 1 0x0100 (34 <<< 8) [| 0uy |] |> ignore
+    // PortReset clears configuration, active alts, and stalls class requests.
+    check "uac2: playback alt 1 before reset" (ctrlOut 0x01 0x0b 1 2 [||] = 0)
+    m.PortReset()
+    check "uac2: class request after PortReset stalls" (fst (ctrlIn 0xa1 1 0x0100 (40 <<< 8) 4) = UsbRc.STALL)
+    check "uac2: iso OUT after PortReset stalls" (m.DataOut(0x01, Array.zeroCreate 192, 192) = UsbRc.STALL)
+    check "uac2: iso IN after PortReset stalls" (m.DataIn(0x81, cap, 96) = UsbRc.STALL)
+    // Unplug/replug clears configuration and allows clean re-enumeration.
+    check "uac2: re-configure after reset" (ctrlOut 0x00 0x09 1 0 [||] = 0)
+    m.Attached -1
+    check "uac2: class request while unplugged stalls" (fst (ctrlIn 0xa1 1 0x0100 (40 <<< 8) 4) = UsbRc.STALL)
+    m.Attached 1
+    check "uac2: re-configure after replug" (ctrlOut 0x00 0x09 1 0 [||] = 0)
+    check "uac2: status EP NAKs after replug" (m.DataIn(0x82, msg, 6) = UsbRc.NAK)
+    play 1 2 480
+    let lineAfter = logs |> Seq.tryFindBack (fun l -> l.StartsWith "uac2: playback")
+    check "uac2: playback after replug exact" (lineAfter |> Option.exists (fun l -> l.Contains "pattern ok 480 bad 0"))
     // ---------------------------------------------------------------- HID
     let _, hd = ctrlIn 0x81 0x06 0x2100 3 9
     let rlen = int hd.[7] ||| (int hd.[8] <<< 8)

@@ -252,22 +252,29 @@ let hdaSelect () =
 // ---------------------------------------------------------------- controller
 let private hdaWaitGctl (d: HdaState) (want: int) =
     let mutable i = 0
-    while i < 1000 && (hdaR32 d hdaGctl &&& 1) <> want do
+    let mutable v = hdaR32 d hdaGctl
+    while i < 1000 && not (isOnes32 v) && (v &&& 1) <> want do
         spinUs 10L<us>
+        v <- hdaR32 d hdaGctl
         i <- i + 1
-    if (hdaR32 d hdaGctl &&& 1) = want then 1 else 0
+    if not (isOnes32 v) && (v &&& 1) = want then 1 else 0
 
 // Link reset, then out of reset; codecs announce themselves in STATESTS
 let private hdaResetLink (d: HdaState) () =
-    hdaW16 d hdaStatests 0x7FFF
-    hdaW32 d hdaGctl (hdaR32 d hdaGctl &&& ~~~1)
-    let a = hdaWaitGctl d 0
-    spinUs 100L<us>
-    hdaW32 d hdaGctl (hdaR32 d hdaGctl ||| 1)
-    let b = hdaWaitGctl d 1
-    syncUntil Never (deadlineInUs 1000L<us>) |> ignore                  // >= 521 us for codecs to request an address
-    d.CodecMask <- hdaR16 d hdaStatests
-    a &&& b
+    if isOnes32 (hdaR32 d hdaGctl) then 0
+    else
+        hdaW16 d hdaStatests 0x7FFF
+        hdaW32 d hdaGctl (hdaR32 d hdaGctl &&& ~~~1)
+        let a = hdaWaitGctl d 0
+        spinUs 100L<us>
+        if a = 0 then 0
+        else
+            hdaW32 d hdaGctl (hdaR32 d hdaGctl ||| 1)
+            let b = hdaWaitGctl d 1
+            syncUntil Never (deadlineInUs 1000L<us>) |> ignore                  // >= 521 us for codecs to request an address
+            let st = hdaR16 d hdaStatests
+            d.CodecMask <- if st = 0xFFFF then 0 else st
+            a &&& b
 
 let private hdaSetupCorbRirb (d: HdaState) () =
     let p = dmaBufDma d.Corb
@@ -278,13 +285,17 @@ let private hdaSetupCorbRirb (d: HdaState) () =
     hdaW8 d hdaCorbSize 2
     hdaW16 d hdaCorbRp 0x8000
     let mutable i = 0
-    while i < 100 && (hdaR16 d hdaCorbRp &&& 0x8000) = 0 do
+    let mutable rp = hdaR16 d hdaCorbRp
+    while i < 100 && rp <> 0xFFFF && (rp &&& 0x8000) = 0 do
         spinUs 10L<us>
+        rp <- hdaR16 d hdaCorbRp
         i <- i + 1
     hdaW16 d hdaCorbRp 0
     i <- 0
-    while i < 100 && (hdaR16 d hdaCorbRp &&& 0x8000) <> 0 do
+    rp <- hdaR16 d hdaCorbRp
+    while i < 100 && rp <> 0xFFFF && (rp &&& 0x8000) <> 0 do
         spinUs 10L<us>
+        rp <- hdaR16 d hdaCorbRp
         i <- i + 1
     hdaW16 d hdaCorbWp 0
     d.CorbWpos <- 0
@@ -301,16 +312,19 @@ let private hdaSetupCorbRirb (d: HdaState) () =
 
 // Next RIRB entry, or 0 (response in the driver state).
 let private hdaRirbTake (d: HdaState) () =
-    let wp = hdaR16 d hdaRirbWp &&& 0xFF
-    if wp = d.RirbRpos then 0
+    let raw = hdaR16 d hdaRirbWp
+    if raw = 0xFFFF then 0
     else
-        dmaRmb ()
-        d.RirbRpos <- (d.RirbRpos + 1) &&& 0xFF
-        let e = 2048<bytes> + d.RirbRpos * 8<bytes>
-        let corb = dmaBufK d.Corb
-        d.RespVal <- sx32 (int64 (kRd32 corb e))
-        d.RespEx <- kRd32 corb (e + 4<bytes>)
-        1
+        let wp = raw &&& 0xFF
+        if wp = d.RirbRpos then 0
+        else
+            dmaRmb ()
+            d.RirbRpos <- (d.RirbRpos + 1) &&& 0xFF
+            let e = 2048<bytes> + d.RirbRpos * 8<bytes>
+            let corb = dmaBufK d.Corb
+            d.RespVal <- sx32 (int64 (kRd32 corb e))
+            d.RespEx <- kRd32 corb (e + 4<bytes>)
+            1
 
 let private hdaQueueUnsol (d: HdaState) (v: int) (ex: int) =
     if d.UnsolN < 16 then
@@ -404,15 +418,16 @@ let private hdaScanCodec (d: HdaState) (cad: int) =
         hdaVerb d cad afg 0x705 0 |> ignore            // AFG -> D0
         syncUntil Never (deadlineInUs 1000L<us>) |> ignore
         let ws = hdaParam d cad afg 0x04
-        ts d (520 + cad) ((ws >>> 16) &&& 0xFF)
-        ts d (524 + cad) (ws &&& 0xFF)
-        let mutable w = (tg d (520 + cad))
-        while w < (tg d (520 + cad)) + (tg d (524 + cad)) && w < 64 do
-            ts d (0 + cad * 64 + w) (hdaParam d cad w 0x09)
-            // widget power control (caps bit 10): D0, as the AFG
-            if ((tg d (0 + cad * 64 + w)) &&& 0x400) <> 0 then hdaVerb d cad w 0x705 0 |> ignore
-            if hdaWType d cad w = 4 then ts d (256 + cad * 64 + w) (hdaVerb d cad w 0xF1C 0)
-            w <- w + 1
+        if ws <> -1 then
+            ts d (520 + cad) ((ws >>> 16) &&& 0xFF)
+            ts d (524 + cad) (ws &&& 0xFF)
+            let mutable w = (tg d (520 + cad))
+            while w < (tg d (520 + cad)) + (tg d (524 + cad)) && w < 64 do
+                ts d (0 + cad * 64 + w) (hdaParam d cad w 0x09)
+                // widget power control (caps bit 10): D0, as the AFG
+                if ((tg d (0 + cad * 64 + w)) &&& 0x400) <> 0 then hdaVerb d cad w 0x705 0 |> ignore
+                if hdaWType d cad w = 4 then ts d (256 + cad * 64 + w) (hdaVerb d cad w 0xF1C 0)
+                w <- w + 1
 
 let private hdaPinDev (d: HdaState) (cad: int) (nid: int) = ((tg d (256 + cad * 64 + nid)) >>> 20) &&& 0xF
 let private hdaPinConn (d: HdaState) (cad: int) (nid: int) = ((tg d (256 + cad * 64 + nid)) >>> 30) &&& 3
@@ -512,7 +527,8 @@ let private hdaSetupPin (d: HdaState) pin avoid =
         if tg d (cad * 64 + pin) &&& 4 <> 0 then hdaAmpOut d cad pin 0
         if caps <> -1 && caps &&& 0x10000 <> 0 then hdaVerb d cad pin 0x70C 2 |> ignore
         if tg d (cad * 64 + dac) &&& 4 <> 0 then
-            hdaAmpOut d cad dac (hdaOutAmpCaps d cad dac &&& 0x7F)
+            let ampCaps = hdaOutAmpCaps d cad dac
+            if ampCaps <> -1 then hdaAmpOut d cad dac (ampCaps &&& 0x7F)
         if pin = d.AnHp then
             let cfg = tg d (256 + cad * 64 + pin)
             d.HpSense <- caps <> -1 && caps &&& 4 <> 0 && cfg &&& 0x100 = 0
@@ -537,7 +553,9 @@ let private hdaSetupAnalogIn (d: HdaState) () =
             else
                 let pinCaps = hdaParam d cad d.AnMic 0x0C
                 if pinCaps = -1 then 0
-                elif pinCaps &&& 0x1000 <> 0 && hdaVerb d cad d.AnMic 0xF07 0 <> 0x21 then 4
+                elif pinCaps &&& 0x1000 <> 0 then
+                    let cur = hdaVerb d cad d.AnMic 0xF07 0
+                    if cur <> -1 && cur <> 0x21 then 4 else 0
                 elif pinCaps &&& 0x0200 <> 0 then 1
                 elif pinCaps &&& 0x2000 <> 0 then 5
                 elif pinCaps &&& 0x0400 <> 0 then 2
@@ -554,8 +572,8 @@ let private hdaSetupAnalogIn (d: HdaState) () =
         let caps = tg d (cad * 64 + d.AnAdc)
         if caps &&& 2 <> 0 then
             let source = if caps &&& 8 <> 0 then d.AnAdc else tg d (512 + cad)
-            let ofs = hdaParam d cad source 0x0D &&& 0x7F
-            hdaAmpIn d cad d.AnAdc 0 0 ofs
+            let inCaps = hdaParam d cad source 0x0D
+            if inCaps <> -1 then hdaAmpIn d cad d.AnAdc 0 0 (inCaps &&& 0x7F)
         d.InPresent <- 1
 
 let private hdaSetupAnalog (d: HdaState) (cad: int) =
@@ -587,8 +605,9 @@ let private hdaSetupHdmi (d: HdaState) (cad: int) =
         if hdaWType d cad w = 4 && ((tg d (0 + cad * 64 + w)) &&& 0x200) <> 0 then
             pins <- pins + 1
             let s = hdaVerb d cad w 0xF09 0
-            if (s >>> 31) &&& 1 = 1 then present <- present + 1
-            if (s >>> 30) &&& 1 = 1 then eldv <- eldv + 1
+            if s <> -1 then
+                if (s >>> 31) &&& 1 = 1 then present <- present + 1
+                if (s >>> 30) &&& 1 = 1 then eldv <- eldv + 1
         w <- w + 1
     d.HdmiPins <- d.HdmiPins + pins
     d.HdmiPresent <- d.HdmiPresent + present
@@ -816,9 +835,19 @@ let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
     let b = stBase d s
     regWr8 b sdCtl 0
     regWr8 b sdCtl 1                           // SRST
-    spinUs 10L<us>
+    let mutable sr = 0
+    let mutable ctl = regRd8 b sdCtl
+    while sr < 100 && ctl <> 0xFF && (ctl &&& 1) = 0 do
+        spinUs 10L<us>
+        ctl <- regRd8 b sdCtl
+        sr <- sr + 1
     regWr8 b sdCtl 0
-    spinUs 10L<us>
+    sr <- 0
+    ctl <- regRd8 b sdCtl
+    while sr < 100 && ctl <> 0xFF && (ctl &&& 1) <> 0 do
+        spinUs 10L<us>
+        ctl <- regRd8 b sdCtl
+        sr <- sr + 1
     regWr8 b sdSts 0x1C
     regWrDmaHalves b sdBdlLo (dmaBufDma (stBdl d s))
     regWr32 b sdCbl stRingBytes
@@ -857,10 +886,20 @@ let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
         else pcmCancel d.Capture
         if connected then -110 else -125
     else
-        regWr8 b sdCtl 0x1E                   // RUN | IOCE | FEIE | DEIE
-        if Option.isSome epoch then pcmReportStart "[HDA] clock-start us="
-        ts d (564 + s) 1
-        0
+        let ctl = regRd8 b sdCtl
+        if ctl = 0xFF then
+            hdaW32 d hdaIntctl (hdaR32 d hdaIntctl &&& ~~~(1 <<< stIndex d s))
+            stCodecOn d s 0
+            if s = 0 then
+                pcmResetPlayback d.Play
+                pcmResetPlayback d.Mix
+            else pcmCancel d.Capture
+            -19
+        else
+            regWr8 b sdCtl 0x1E                   // RUN | IOCE | FEIE | DEIE
+            if Option.isSome epoch then pcmReportStart "[HDA] clock-start us="
+            ts d (564 + s) 1
+            0
 
 let private stFlushFill (d: HdaState) (s: int) =
     if s = 0 then
@@ -1072,6 +1111,10 @@ let private hdaWireInterrupt (b: Bdf) =
 
 let private hdaInit (d: HdaState) () =
     let gcap = hdaR16 d hdaGcap
+    if gcap = 0xFFFF then
+        putS "[HDA] FAIL: controller disconnected\n"
+        0
+    else
     d.Iss <- (gcap >>> 8) &&& 0xF
     d.Oss <- (gcap >>> 12) &&& 0xF
     d.Corb <- dmaPages 1<pages>
@@ -1139,7 +1182,7 @@ let private hdaProc (ports, display, bar, irq) =
                 if r = 1 then d.Irqs <- d.Irqs + 1
                 if (r >= audCmdStart && r < 0x1000) || r >= pcmTimedStart then hdaCommand d r
                 let sts = hdaR32 d hdaIntsts
-                if sts <> 0 then hdaW8 d hdaRirbSts 5
+                if not (isOnes32 sts) && sts <> 0 then hdaW8 d hdaRirbSts 5
                 hdaService d ()
 
 let hdaBoot ports display bdf device =

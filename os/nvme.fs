@@ -67,6 +67,7 @@ let private NC_ADMIN_BAD = 376
 let private NC_IDENTITY = 384<bytes> // VID, SSVID, serial and model
 let private NC_NAMESPACES = 448<bytes>
 let private nvmeNsOffset i = NC_NAMESPACES + i * 48<bytes>
+let private nvmeMaxNs = (4096 - 448) / 48
 
 let ncGet (c: KPtr) (off: int) = int (kRd64 c (off * 1<bytes>))
 let ncSet (c: KPtr) (off: int) (v: int) = kWr64 c (off * 1<bytes>) (int64 v)
@@ -206,13 +207,17 @@ let nvmeAllocQueues (c: KPtr) =
 // RDY=0 is the point at which the old queues and request DMA are quiescent.
 let nvmeDisable (c: KPtr) =
     let cc = nvmeR32 c 0x14
-    if (cc &&& 1) = 1 then
-        // A controller mid-enable must reach RDY=1 before EN may be cleared.
-        let _ = nvmeWaitRdy c 1
-        nvmeW32 c 0x14 (cc &&& ~~~1)
-    let stopped = nvmeWaitRdy c 0
-    if stopped = 0 then nvmeLog c "timeout waiting for RDY=0\n"
-    stopped
+    if isOnes32 cc then
+        nvmeLog c "controller disconnected during disable\n"
+        0
+    else
+        if (cc &&& 1) = 1 then
+            // A controller mid-enable must reach RDY=1 before EN may be cleared.
+            let _ = nvmeWaitRdy c 1
+            nvmeW32 c 0x14 (cc &&& ~~~1)
+        let stopped = nvmeWaitRdy c 0
+        if stopped = 0 then nvmeLog c "timeout waiting for RDY=0\n"
+        stopped
 
 let nvmeEnable (c: KPtr) =
     // Old CQEs must not match the initial phase of the new queues.
@@ -333,6 +338,10 @@ let nvmeAddNs (c: KPtr) (nsid: int) =
             nvmeLog c "ns "
             putd nsid
             putS " unsupported format\n"
+        elif ncGet c NC_NSCOUNT >= nvmeMaxNs then
+            nvmeLog c "ns "
+            putd nsid
+            putS " skipped (namespace table full)\n"
         else
             let maxBlk = ncGet c NC_MAXB / bs
             let d = bdevRegister64 BDEV_NVME (ncGet c NC_RING) nsid bs nsze maxBlk (ncGet c NC_IDX) (ncGet c NC_VWC)
@@ -522,7 +531,10 @@ let nvmeStart (c: KPtr) (test: bool) =
         if nvmeTranslated c then
             nvmeTranslate c
             pciEnable b true false true
-        if nvmeEnable c = 0 || nvmeIdCtrl c = 0 then 0
+        if nvmeEnable c = 0 then 0
+        elif nvmeIdCtrl c = 0 then
+            nvmeDisable c |> ignore
+            0
         else
             if nvmeTranslated c then
                 putS (if ioDomainAmd (nvmeDmaDomain c) then "[IOMMU] AMD-Vi translated NVMe\n" else "[IOMMU] VT-d translated NVMe\n")
@@ -725,7 +737,9 @@ let nvmeSubmit (c: KPtr) (m: int) (cid: int) =
         kWr32 sqe 44<bytes> (sx32 (lba >>> 32))
         kWr32 sqe 48<bytes> (int (cnt - 1L))
     if ok < 0 then bdevComplete m BDEV_ENOMEM
-    elif ok = 0 then bdevComplete m BDEV_EINVAL
+    elif ok = 0 then
+        if nvmeTranslated c then nvmeReleaseData c cid m false
+        bdevComplete m BDEV_EINVAL
     else
         let e = nvmeCidEnt c cid
         kWr64 e 0<bytes> (int64 m)
