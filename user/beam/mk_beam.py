@@ -13,6 +13,7 @@ import argparse
 import os
 import struct
 import sys
+import zlib
 from typing import List, Tuple, Union
 
 # Standard OTP compact-term operand tags
@@ -75,14 +76,30 @@ OP_MOVE = 64
 OP_GET_LIST = 65
 OP_GET_TUPLE_ELEMENT = 66
 OP_PUT_LIST = 69
+OP_CALL_FUN = 75
 OP_CALL_EXT_ONLY = 78
 OP_BADMATCH = 103
 OP_IF_END = 104
 OP_CASE_END = 105
+OP_BS_START_MATCH2 = 116
+OP_BS_GET_INTEGER2 = 117
+OP_BS_GET_BINARY2 = 119
+OP_BS_SKIP_BITS2 = 120
+OP_BS_TEST_TAIL2 = 121
 OP_GC_BIF1 = 124
 OP_GC_BIF2 = 125
 OP_GC_BIF3 = 152
 OP_PUT_TUPLE2 = 164
+OP_BS_START_MATCH3 = 166
+OP_SWAP = 169
+OP_BS_START_MATCH4 = 170
+OP_MAKE_FUN3 = 171
+OP_CALL_FUN2 = 178
+OP_BS_MATCH = 182
+
+# Bit-syntax field flags (OTP erl_bits.h)
+BSF_LITTLE = 0x02
+BSF_SIGNED = 0x04
 
 
 def enc_unsigned(tag: int, val: int) -> bytes:
@@ -218,14 +235,21 @@ class BeamBuilder:
         self.imports: List[Tuple[int, int, int]] = []
         self.import_map: dict[Tuple[str, str, int], int] = {}
         self.exports: List[Tuple[int, int, int]] = []
+        self.funs: List[Tuple[int, int, int, int, int, int]] = []
         self.literals: List[bytes] = []
         self.code = bytearray()
         self.max_opcode = 0
         self.max_label = 0
         self.func_count = 0
         self.strt = b""
+        self.litt_compress: str | None = None  # None | "stored" | "fixed" | "dynamic"
         # Module name is always atom 1 in BEAM.
         self.atom(module_name)
+
+    def fun_entry(self, name: str, arity: int, label: int, num_free: int, old_uniq: int = 0) -> int:
+        idx = len(self.funs)
+        self.funs.append((self.atom(name), arity, label, idx, num_free, old_uniq))
+        return idx
 
     def lit(self, val: object) -> Op:
         raw = etf_encode(val)
@@ -399,6 +423,42 @@ class BeamBuilder:
     def get_list(self, src: Op, hd: Op, tl: Op) -> None:
         self.emit(OP_GET_LIST, src, hd, tl)
 
+    def swap(self, r1: Op, r2: Op) -> None:
+        self.emit(OP_SWAP, r1, r2)
+
+    def make_fun3(self, fun_idx: int, dst: Op, env: List[Op]) -> None:
+        self.emit(OP_MAKE_FUN3, U(fun_idx), dst, env)
+
+    def call_fun(self, arity: int) -> None:
+        self.emit(OP_CALL_FUN, U(arity))
+
+    def call_fun2(self, tag: Op, arity: int, fun_reg: Op) -> None:
+        self.emit(OP_CALL_FUN2, tag, U(arity), fun_reg)
+
+    def bs_start_match2(self, fail: int, bin_op: Op, live: int, slots: int, dst: Op) -> None:
+        self.emit(OP_BS_START_MATCH2, F(fail), bin_op, U(live), U(slots), dst)
+
+    def bs_start_match3(self, fail: int, bin_op: Op, live: int, dst: Op) -> None:
+        self.emit(OP_BS_START_MATCH3, F(fail), bin_op, U(live), dst)
+
+    def bs_start_match4(self, fail: Op, live: int, src: Op, dst: Op) -> None:
+        self.emit(OP_BS_START_MATCH4, fail, U(live), src, dst)
+
+    def bs_get_integer2(self, fail: int, ctx: Op, live: int, size: Op, unit: int, flags: int, dst: Op) -> None:
+        self.emit(OP_BS_GET_INTEGER2, F(fail), ctx, U(live), size, U(unit), U(flags), dst)
+
+    def bs_get_binary2(self, fail: int, ctx: Op, live: int, size: Op, unit: int, flags: int, dst: Op) -> None:
+        self.emit(OP_BS_GET_BINARY2, F(fail), ctx, U(live), size, U(unit), U(flags), dst)
+
+    def bs_skip_bits2(self, fail: int, ctx: Op, size: Op, unit: int, flags: int) -> None:
+        self.emit(OP_BS_SKIP_BITS2, F(fail), ctx, size, U(unit), U(flags))
+
+    def bs_test_tail2(self, fail: int, ctx: Op, bits: int) -> None:
+        self.emit(OP_BS_TEST_TAIL2, F(fail), ctx, U(bits))
+
+    def bs_match(self, fail: int, ctx: Op, cmds: List[Op]) -> None:
+        self.emit(OP_BS_MATCH, F(fail), ctx, cmds)
+
     def badmatch(self, val: Op) -> None:
         self.emit(OP_BADMATCH, val)
 
@@ -437,12 +497,34 @@ class BeamBuilder:
         body.extend(self._chunk(b"StrT", self.strt))
         body.extend(self._chunk(b"ImpT", bytes(impt)))
         body.extend(self._chunk(b"ExpT", bytes(expt)))
+        if self.funs:
+            funt = bytearray(struct.pack(">I", len(self.funs)))
+            for atom_idx, ar, lbl, idx, nfree, old_uniq in self.funs:
+                funt.extend(struct.pack(">IIIIII", atom_idx, ar, lbl, idx, nfree, old_uniq))
+            body.extend(self._chunk(b"FunT", bytes(funt)))
         if self.literals:
-            litt = bytearray(struct.pack(">II", 0, len(self.literals)))
+            lit_table = bytearray(struct.pack(">I", len(self.literals)))
             for raw in self.literals:
-                litt.extend(struct.pack(">I", len(raw)))
-                litt.extend(raw)
-            body.extend(self._chunk(b"LitT", bytes(litt)))
+                lit_table.extend(struct.pack(">I", len(raw)))
+                lit_table.extend(raw)
+            if self.litt_compress is None:
+                litt = struct.pack(">I", 0) + bytes(lit_table)
+            elif self.litt_compress == "stored":
+                z = zlib.compress(bytes(lit_table), level=0)
+                assert ((z[2] >> 1) & 3) == 0, f"expected stored btype=0, got {(z[2] >> 1) & 3}"
+                litt = struct.pack(">I", len(lit_table)) + z
+            elif self.litt_compress == "fixed":
+                co = zlib.compressobj(level=6, strategy=zlib.Z_FIXED)
+                z = co.compress(bytes(lit_table)) + co.flush()
+                assert ((z[2] >> 1) & 3) == 1, f"expected fixed btype=1, got {(z[2] >> 1) & 3}"
+                litt = struct.pack(">I", len(lit_table)) + z
+            elif self.litt_compress == "dynamic":
+                z = zlib.compress(bytes(lit_table), level=9)
+                assert ((z[2] >> 1) & 3) == 2, f"expected dynamic btype=2, got {(z[2] >> 1) & 3}"
+                litt = struct.pack(">I", len(lit_table)) + z
+            else:
+                raise ValueError(f"Unknown litt_compress mode: {self.litt_compress!r}")
+            body.extend(self._chunk(b"LitT", litt))
 
         return b"FOR1" + struct.pack(">I", len(body)) + bytes(body)
 
@@ -1385,6 +1467,285 @@ def build_gc_stress() -> bytes:
     return b.build()
 
 
+def _build_w3_litt_module(mod_name: str, mode: str) -> bytes:
+    """Emit a module with RFC 1950/1951 zlib-compressed LitT (stored/fixed/dynamic)."""
+    b = BeamBuilder(mod_name)
+    b.litt_compress = mode
+    b.export("main", 0, 2)
+
+    # High-order byte values (0xC0..0xF0) cost 9 bits in fixed Huffman vs 3 bits in
+    # dynamic Huffman, so zlib level=9 genuinely emits btype=2 while keeping the entire
+    # decoded literal table well inside BEAM_MAX_LIT_WORDS (128 words).
+    big_bin = b.lit(b"rbt-os-beam-wave3-zlib-inflate--" * 2)  # 64 bytes
+    tup_lit = b.lit((AtomRef("zlib_ok"), 314, [10, 20, 30], AtomRef(mode)))
+    alpha = [0xC0, 0xC1, 0xC2, 0xC3, 0xD0, 0xD1, 0xE0, 0xF0]
+    for k in range(8):
+        s = bytes(alpha[(i * i * 3 + i * 5 + k * 7) % len(alpha)] for i in range(64))
+        b.lit(s)
+
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(1, 0)
+    b.move(big_bin, X(0))
+    b.bif1(9, "erlang", "byte_size", X(0), Y(0))  # 64
+    b.move(tup_lit, X(0))
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(9, X(1), b.A("zlib_ok"))
+    b.get_tuple_element(X(0), 1, X(1))            # 314
+    b.gc_bif2(9, 2, "erlang", "+", Y(0), X(1), X(1))  # 378
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])         # {ok, 378}
+    b.deallocate(1)
+    b.ret()
+
+    b.label(9)
+    b.badmatch(X(0))
+    b.int_code_end()
+    return b.build()
+
+
+def build_w3_litt_stored() -> bytes:
+    return _build_w3_litt_module("w3_litt_stored", "stored")
+
+
+def build_w3_litt_fixed() -> bytes:
+    return _build_w3_litt_module("w3_litt_fixed", "fixed")
+
+
+def build_w3_litt_dynamic() -> bytes:
+    return _build_w3_litt_module("w3_litt_dynamic", "dynamic")
+
+
+def build_w3_features() -> bytes:
+    """Wave 3 opcode fixture: swap, make_fun3/call_fun/call_fun2 closures + GC,
+    and binary matching (bs_start_match2/3/4, bs_get_integer2, bs_get_binary2,
+    bs_skip_bits2, bs_test_tail2, bs_match).
+    """
+    b = BeamBuilder("w3_features")
+    b.export("main", 0, 2)
+    b.export("swap_test", 0, 10)
+    b.export("closure_gc", 0, 20)
+    b.export("bad_arity", 0, 40)
+    b.export("bad_fun", 0, 44)
+    b.export("bin_match", 0, 50)
+    b.export("bin_match_v27", 0, 70)
+    b.export("gc_trash_loop", 1, 90)
+
+    # Frame binary for bs_start_match* / bs_get_* / bs_match:
+    # magic=0xCAFE (16b BE), ver=3 (8b), flags=0b101_00010 (5b=20, 3b=2),
+    # le16=0x1234 (16b LE -> 0x34, 0x12), s16=-123 (16b BE signed),
+    # skip=0xAA,0xBB, payload=b"rbt!" (4 bytes)
+    frame_bytes = struct.pack(">HBB", 0xCAFE, 3, (20 << 3) | 2)
+    frame_bytes += struct.pack("<H", 0x1234)
+    frame_bytes += struct.pack(">h", -123)
+    frame_bytes += b"\xAA\xBB" + b"rbt!"
+    frame_lit = b.lit(frame_bytes)
+    payload_lit = b.lit(b"rbt!")
+    tag_bin_lit = b.lit(b"\x5A\x01\x02\x03\x04\x99\x88ok")
+    ok_tail_lit = b.lit(b"ok")
+
+    # Fun 0: add_env(X) -> X + Base + Extra (Base = integer, Extra = {tag, N})
+    f_add_idx = b.fun_entry("-closure_gc/0-fun-0-", 1, 30, 2)
+    # Fun 1: scale(X) -> X * Factor (Factor = integer)
+    f_scale_idx = b.fun_entry("-closure_gc/0-fun-1-", 1, 34, 1)
+
+    # main/0: runs swap_test + closure_gc + bin_match + bin_match_v27 -> {ok, sum}
+    # swap_test = 100, closure_gc = 246, bin_match = 1000, bin_match_v27 = 200 -> 1546
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(1, 0)
+    b.call(0, 10)
+    b.move(X(0), Y(0))
+    b.call(0, 20)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))
+    b.call(0, 50)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))
+    b.call(0, 70)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), X(1))
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(1)
+    b.ret()
+
+    # swap_test/0 -> 100
+    b.label(9)
+    b.func_info("swap_test", 0)
+    b.label(10)
+    b.allocate(1, 0)
+    b.move(I(10), X(0))
+    b.move(I(90), X(1))
+    b.swap(X(0), X(1))                         # X0=90, X1=10
+    b.move(I(7), Y(0))
+    b.swap(X(1), Y(0))                         # X1=7, Y0=10
+    b.is_eq_exact(99, X(0), I(90))
+    b.is_eq_exact(99, X(1), I(7))
+    b.is_eq_exact(99, Y(0), I(10))
+    b.gc_bif2(99, 1, "erlang", "+", X(0), Y(0), X(0))  # 100
+    b.deallocate(1)
+    b.ret()
+
+    # closure_gc/0: builds closures capturing boxed tuple+list+binary, runs heavy GC,
+    # verifies is_tuple(Fun) == false, calls via call_fun AND call_fun2 -> 246
+    b.label(19)
+    b.func_info("closure_gc", 0)
+    b.label(20)
+    b.allocate(2, 0)
+    b.put_list(I(11), NIL(), X(2))
+    b.put_list(I(22), X(2), X(2))
+    b.put_tuple2(X(1), [b.A("cap"), I(100), X(2)])   # boxed env term {cap, 100, [22, 11]}
+    b.move(I(20), X(0))
+    b.make_fun3(f_add_idx, Y(0), [X(0), X(1)])       # Y0 = fun(X) -> X + 20 + 100
+    # Ensure closure is NOT misidentified as a tuple
+    b.is_tuple(21, Y(0))
+    b.jump(99)
+    b.label(21)
+    # Build second closure: fun(X) -> X * 2
+    b.move(I(2), X(3))
+    b.make_fun3(f_scale_idx, Y(1), [X(3)])
+    # Run heavy GC trash loop while both closures live in Y0, Y1
+    b.move(I(120), X(0))
+    b.call(1, 90)
+    # Call Y0(3) via call_fun(1): 3 + 20 + 100 = 123
+    b.move(I(3), X(0))
+    b.move(Y(0), X(1))
+    b.call_fun(1)
+    # Call Y1(123) via call_fun2(safe, 1, Y1): 123 * 2 = 246
+    b.call_fun2(b.A("safe"), 1, Y(1))
+    b.deallocate(2)
+    b.ret()
+
+    # fun 0 body: add_env(X0, Base=X1, EnvTuple=X2) -> X0 + Base + elem(1, EnvTuple)
+    b.label(29)
+    b.func_info("-closure_gc/0-fun-0-", 3)
+    b.label(30)
+    b.is_tuple(99, X(2))
+    b.test_arity(99, X(2), 3)
+    b.get_tuple_element(X(2), 0, X(3))
+    b.is_eq_exact(99, X(3), b.A("cap"))
+    b.get_tuple_element(X(2), 1, X(3))         # 100
+    b.get_tuple_element(X(2), 2, X(4))         # [22, 11]
+    b.get_list(X(4), X(5), X(4))
+    b.is_eq_exact(99, X(5), I(22))
+    b.gc_bif2(99, 4, "erlang", "+", X(0), X(1), X(0))
+    b.gc_bif2(99, 4, "erlang", "+", X(0), X(3), X(0))
+    b.ret()
+
+    # fun 1 body: scale(X0, Factor=X1) -> X0 * Factor
+    b.label(33)
+    b.func_info("-closure_gc/0-fun-1-", 2)
+    b.label(34)
+    b.gc_bif2(99, 2, "erlang", "*", X(0), X(1), X(0))
+    b.ret()
+
+    # bad_arity/0: calls 1-arg fun with 2 args -> exits {badarity, _}
+    b.label(39)
+    b.func_info("bad_arity", 0)
+    b.label(40)
+    b.move(I(5), X(0))
+    b.make_fun3(f_scale_idx, X(2), [X(0)])
+    b.move(I(1), X(0))
+    b.move(I(2), X(1))
+    b.call_fun(2)
+    b.ret()
+
+    # bad_fun/0: calls atom via call_fun -> exits {badfun, _}
+    b.label(43)
+    b.func_info("bad_fun", 0)
+    b.label(44)
+    b.move(b.A("not_a_fun"), X(0))
+    b.call_fun(0)
+    b.ret()
+
+    # bin_match/0: exercises bs_start_match3, bs_get_integer2 (BE/LE/signed/unaligned),
+    # bs_skip_bits2, bs_get_binary2 (fixed & all), bs_test_tail2 -> 1000
+    b.label(49)
+    b.func_info("bin_match", 0)
+    b.label(50)
+    b.allocate(1, 0)
+    b.move(frame_lit, X(0))
+    b.bs_start_match3(99, X(0), 1, X(1))
+    # Match context must NOT look like a tuple
+    b.is_tuple(51, X(1))
+    b.jump(99)
+    b.label(51)
+    b.bs_get_integer2(99, X(1), 2, I(16), 1, 0, X(2))                   # 0xCAFE
+    b.is_eq_exact(99, X(2), I(0xCAFE))
+    b.bs_get_integer2(99, X(1), 2, I(8), 1, 0, X(2))                    # 3
+    b.is_eq_exact(99, X(2), I(3))
+    b.bs_get_integer2(99, X(1), 2, I(5), 1, 0, X(2))                    # 20 (unaligned)
+    b.is_eq_exact(99, X(2), I(20))
+    b.bs_get_integer2(99, X(1), 2, I(3), 1, 0, X(2))                    # 2 (unaligned)
+    b.is_eq_exact(99, X(2), I(2))
+    b.bs_get_integer2(99, X(1), 2, I(16), 1, BSF_LITTLE, X(2))          # 0x1234
+    b.is_eq_exact(99, X(2), I(0x1234))
+    b.bs_get_integer2(99, X(1), 2, I(16), 1, BSF_SIGNED, X(2))          # -123
+    b.is_eq_exact(99, X(2), I(-123))
+    b.bs_skip_bits2(99, X(1), I(2), 8, 0)                               # skip 0xAA, 0xBB
+    b.bs_get_binary2(99, X(1), 2, I(4), 8, 0, X(3))                     # b"rbt!"
+    b.is_eq_exact(99, X(3), payload_lit)
+    b.bs_test_tail2(99, X(1), 0)
+    # Also test bs_get_binary2(all) + bs_start_match2 on payload
+    b.bs_start_match2(99, X(3), 4, 0, X(4))
+    b.bs_skip_bits2(99, X(4), I(1), 8, 0)
+    b.bs_get_binary2(99, X(4), 5, b.A("all"), 8, 0, X(5))
+    b.bif1(99, "erlang", "byte_size", X(5), X(6))
+    b.is_eq_exact(99, X(6), I(3))
+    b.move(I(1000), X(0))
+    b.deallocate(1)
+    b.ret()
+
+    # bin_match_v27/0: exercises bs_start_match4(no_fail) + OTP 27+ bs_match commands
+    # including rollback check on failed match -> 200
+    b.label(69)
+    b.func_info("bin_match_v27", 0)
+    b.label(70)
+    b.move(tag_bin_lit, X(0))
+    b.bs_start_match4(b.A("no_fail"), 1, X(0), X(1))
+    # First attempt fails on =:= 0xFF and must roll back bit_pos to 0!
+    b.bs_match(71, X(1), [
+        b.A("ensure_at_least"), U(8), U(8),
+        b.A("=:="), U(2), U(8), U(0xFF),
+    ])
+    b.jump(99)
+    b.label(71)
+    # Second attempt matches 0x5A, 4-byte binary, skips 16 bits, extracts tail "ok"
+    b.bs_match(99, X(1), [
+        b.A("ensure_at_least"), U(64), U(8),
+        b.A("=:="), U(2), U(8), U(0x5A),
+        b.A("integer"), U(2), U(0), U(32), U(1), X(2),
+        b.A("skip"), U(16),
+        b.A("get_tail"), U(3), U(8), X(3),
+    ])
+    b.is_eq_exact(99, X(2), I(0x01020304))
+    b.is_eq_exact(99, X(3), ok_tail_lit)
+    b.move(I(200), X(0))
+    b.ret()
+
+    # gc_trash_loop/1: allocates short-lived tuples/lists to force multiple GC cycles
+    b.label(89)
+    b.func_info("gc_trash_loop", 1)
+    b.label(90)
+    b.select_val(X(0), 92, [(I(0), 91)])
+    b.label(91)
+    b.move(b.A("ok"), X(0))
+    b.ret()
+    b.label(92)
+    b.test_heap(12, 1)
+    b.put_list(X(0), NIL(), X(2))
+    b.put_list(I(99), X(2), X(2))
+    b.put_tuple2(X(3), [b.A("junk"), X(0), X(2), payload_lit])
+    b.move(NIL(), X(2))
+    b.move(NIL(), X(3))
+    b.gc_bif2(99, 1, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(1, 90)
+
+    b.label(99)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -1392,6 +1753,10 @@ FIXTURES = {
     "caps": build_caps,
     "w2_features": build_w2_features,
     "gc_stress": build_gc_stress,
+    "w3_litt_stored": build_w3_litt_stored,
+    "w3_litt_fixed": build_w3_litt_fixed,
+    "w3_litt_dynamic": build_w3_litt_dynamic,
+    "w3_features": build_w3_features,
 }
 
 

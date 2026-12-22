@@ -41,10 +41,39 @@ static int term_eq(const beam_term_t *heap_a, uint32_t len_a, beam_term_t a,
         return 0;
     }
     if (ta == BEAM_TT_TUPLE) {
-        uint64_t ar = heap_a[oa];
-        if (ar != heap_b[ob]) {
+        uint64_t ha = heap_a[oa];
+        uint64_t hb = heap_b[ob];
+        if (ha != hb) {
             return 0;
         }
+        if (beam_is_fun_hdr(ha)) {
+            uint32_t nfree = (uint32_t)(ha & 0xFFFFFFFFULL);
+            if (nfree > BEAM_FUN_MAX_FREE ||
+                3U + nfree > len_a - oa || 3U + nfree > len_b - ob) {
+                return 0;
+            }
+            if (heap_a[oa + 1U] != heap_b[ob + 1U] ||
+                heap_a[oa + 2U] != heap_b[ob + 2U]) {
+                return 0;
+            }
+            for (uint32_t i = 0; i < nfree; i++) {
+                if (!term_eq(heap_a, len_a, heap_a[oa + 3U + i],
+                             heap_b, len_b, heap_b[ob + 3U + i], depth + 1U)) {
+                    return 0;
+                }
+            }
+            return 1;
+        }
+        if (beam_is_ms_hdr(ha)) {
+            if (4U > len_a - oa || 4U > len_b - ob) {
+                return 0;
+            }
+            return heap_a[oa + 2U] == heap_b[ob + 2U] &&
+                   heap_a[oa + 3U] == heap_b[ob + 3U] &&
+                   term_eq(heap_a, len_a, heap_a[oa + 1U],
+                           heap_b, len_b, heap_b[ob + 1U], depth + 1U);
+        }
+        uint64_t ar = ha;
         if (ar > len_a - oa - 1U || ar > len_b - ob - 1U) {
             return 0;
         }
@@ -104,7 +133,55 @@ static int term_copy(const beam_term_t *src, uint32_t src_len, beam_term_t t,
     }
 
     if (tag == BEAM_TT_TUPLE) {
-        uint64_t ar = src[off];
+        uint64_t hdr = src[off];
+        if (beam_is_fun_hdr(hdr)) {
+            uint32_t nfree = (uint32_t)(hdr & 0xFFFFFFFFULL);
+            if (nfree > BEAM_FUN_MAX_FREE || 3U + nfree > src_len - off) {
+                return BEAM_ERR_OVERFLOW;
+            }
+            if (dst_cap - *dst_top < 3U + nfree) {
+                return BEAM_ERR_HEAP_FULL;
+            }
+            uint32_t d_off = *dst_top;
+            *dst_top += 3U + nfree;
+            dst[d_off] = hdr;
+            dst[d_off + 1U] = src[off + 1U];
+            dst[d_off + 2U] = src[off + 2U];
+            for (uint32_t i = 0; i < nfree; i++) {
+                beam_term_t elem = BEAM_TERM_NIL;
+                int rc = term_copy(src, src_len, src[off + 3U + i],
+                                   dst, dst_cap, dst_top, &elem, depth + 1U);
+                if (rc != BEAM_OK) {
+                    return rc;
+                }
+                dst[d_off + 3U + i] = elem;
+            }
+            *out = beam_make_boxed(BEAM_TT_TUPLE, d_off);
+            return BEAM_OK;
+        }
+        if (beam_is_ms_hdr(hdr)) {
+            if (4U > src_len - off) {
+                return BEAM_ERR_OVERFLOW;
+            }
+            if (dst_cap - *dst_top < 4U) {
+                return BEAM_ERR_HEAP_FULL;
+            }
+            uint32_t d_off = *dst_top;
+            *dst_top += 4U;
+            dst[d_off] = hdr;
+            dst[d_off + 2U] = src[off + 2U];
+            dst[d_off + 3U] = src[off + 3U];
+            beam_term_t bin_copy = BEAM_TERM_NIL;
+            int rc = term_copy(src, src_len, src[off + 1U],
+                               dst, dst_cap, dst_top, &bin_copy, depth + 1U);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            dst[d_off + 1U] = bin_copy;
+            *out = beam_make_boxed(BEAM_TT_TUPLE, d_off);
+            return BEAM_OK;
+        }
+        uint64_t ar = hdr;
         if (ar > src_len - off - 1U) {
             return BEAM_ERR_OVERFLOW;
         }
@@ -230,6 +307,9 @@ int beam_buf_tuple_arity(const beam_term_t *buf, uint32_t buf_words,
     uint32_t off = beam_boxed_off(t);
     if (off >= buf_words) {
         return BEAM_ERR_OVERFLOW;
+    }
+    if (beam_is_special_hdr(buf[off])) {
+        return BEAM_ERR_BAD_ARG;
     }
     *out_arity = (uint32_t)buf[off];
     return BEAM_OK;
@@ -359,6 +439,8 @@ void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps) {
     vm->a_noproc = must_intern(vm, "noproc");
     vm->a_badarg = must_intern(vm, "badarg");
     vm->a_badarith = must_intern(vm, "badarith");
+    vm->a_badarity = must_intern(vm, "badarity");
+    vm->a_badfun = must_intern(vm, "badfun");
     vm->a_badmatch = must_intern(vm, "badmatch");
     vm->a_if_clause = must_intern(vm, "if_clause");
     vm->a_case_clause = must_intern(vm, "case_clause");
@@ -366,6 +448,9 @@ void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps) {
     vm->a_undef = must_intern(vm, "undef");
     vm->a_function_clause = must_intern(vm, "function_clause");
     vm->a_cap_denied = must_intern(vm, "cap_denied");
+    vm->a_all = must_intern(vm, "all");
+    vm->a_no_fail = must_intern(vm, "no_fail");
+    vm->a_resume = must_intern(vm, "resume");
     vm->a_EXIT = must_intern(vm, "EXIT");
     vm->a_DOWN = must_intern(vm, "DOWN");
     vm->a_process = must_intern(vm, "process");
@@ -823,7 +908,48 @@ static int gc_evacuate_term(beam_vm_t *vm, const beam_proc_t *proc, uint32_t old
         return BEAM_OK;
     }
     if (tag == BEAM_TT_TUPLE) {
-        uint64_t ar = proc->heap[off];
+        uint64_t hdr = proc->heap[off];
+        if (beam_is_fun_hdr(hdr)) {
+            uint32_t nfree = (uint32_t)(hdr & 0xFFFFFFFFULL);
+            if (nfree > BEAM_FUN_MAX_FREE || 3U + nfree > old_top - off) {
+                return BEAM_ERR_OVERFLOW;
+            }
+            uint32_t need = 3U + nfree;
+            if (BEAM_PROC_HEAP_WORDS - *to_top < need || *wq_tail >= BEAM_PROC_HEAP_WORDS) {
+                return BEAM_ERR_HEAP_FULL;
+            }
+            uint32_t d_off = *to_top;
+            *to_top += need;
+            for (uint32_t i = 0; i < need; i++) {
+                vm->gc_to[d_off + i] = proc->heap[off + i];
+            }
+            vm->gc_fwd[off] = (int16_t)d_off;
+            vm->gc_wq_off[*wq_tail] = (uint16_t)d_off;
+            vm->gc_wq_tag[*wq_tail] = (uint8_t)BEAM_TT_TUPLE;
+            (*wq_tail)++;
+            *out = beam_make_boxed(BEAM_TT_TUPLE, d_off);
+            return BEAM_OK;
+        }
+        if (beam_is_ms_hdr(hdr)) {
+            if (4U > old_top - off) {
+                return BEAM_ERR_OVERFLOW;
+            }
+            if (BEAM_PROC_HEAP_WORDS - *to_top < 4U || *wq_tail >= BEAM_PROC_HEAP_WORDS) {
+                return BEAM_ERR_HEAP_FULL;
+            }
+            uint32_t d_off = *to_top;
+            *to_top += 4U;
+            for (uint32_t i = 0; i < 4U; i++) {
+                vm->gc_to[d_off + i] = proc->heap[off + i];
+            }
+            vm->gc_fwd[off] = (int16_t)d_off;
+            vm->gc_wq_off[*wq_tail] = (uint16_t)d_off;
+            vm->gc_wq_tag[*wq_tail] = (uint8_t)BEAM_TT_TUPLE;
+            (*wq_tail)++;
+            *out = beam_make_boxed(BEAM_TT_TUPLE, d_off);
+            return BEAM_OK;
+        }
+        uint64_t ar = hdr;
         if (ar > old_top - off - 1U) {
             return BEAM_ERR_OVERFLOW;
         }
@@ -936,15 +1062,37 @@ static int gc_collect_proc(beam_vm_t *vm, beam_proc_t *proc, uint32_t live_x) {
         uint8_t tag = vm->gc_wq_tag[wq_head];
         wq_head++;
         if (tag == BEAM_TT_TUPLE) {
-            uint64_t ar = vm->gc_to[d_off];
-            for (uint64_t j = 0; j < ar; j++) {
+            uint64_t hdr = vm->gc_to[d_off];
+            if (beam_is_fun_hdr(hdr)) {
+                uint32_t nfree = (uint32_t)(hdr & 0xFFFFFFFFULL);
+                for (uint32_t j = 0; j < nfree; j++) {
+                    beam_term_t moved = BEAM_TERM_NIL;
+                    int rc = gc_evacuate_term(vm, proc, old_top, vm->gc_to[d_off + 3U + j],
+                                              &to_top, &wq_tail, &moved);
+                    if (rc != BEAM_OK) {
+                        return rc;
+                    }
+                    vm->gc_to[d_off + 3U + j] = moved;
+                }
+            } else if (beam_is_ms_hdr(hdr)) {
                 beam_term_t moved = BEAM_TERM_NIL;
-                int rc = gc_evacuate_term(vm, proc, old_top, vm->gc_to[d_off + 1U + j],
+                int rc = gc_evacuate_term(vm, proc, old_top, vm->gc_to[d_off + 1U],
                                           &to_top, &wq_tail, &moved);
                 if (rc != BEAM_OK) {
                     return rc;
                 }
-                vm->gc_to[d_off + 1U + j] = moved;
+                vm->gc_to[d_off + 1U] = moved;
+            } else {
+                uint64_t ar = hdr;
+                for (uint64_t j = 0; j < ar; j++) {
+                    beam_term_t moved = BEAM_TERM_NIL;
+                    int rc = gc_evacuate_term(vm, proc, old_top, vm->gc_to[d_off + 1U + j],
+                                              &to_top, &wq_tail, &moved);
+                    if (rc != BEAM_OK) {
+                        return rc;
+                    }
+                    vm->gc_to[d_off + 1U + j] = moved;
+                }
             }
         } else if (tag == BEAM_TT_LIST) {
             beam_term_t hd = BEAM_TERM_NIL;
@@ -2041,6 +2189,265 @@ static bif_status_t dispatch_bif(beam_vm_t *vm, beam_proc_t *proc,
     return BIF_FAIL_EXIT;
 }
 
+static int buf_alloc_fun(beam_term_t *heap, uint32_t cap, uint32_t *top,
+                         uint32_t mod_idx, uint32_t fun_idx,
+                         uint32_t arity, uint32_t label,
+                         const beam_term_t *env, uint32_t num_free,
+                         beam_term_t *out) {
+    if (num_free > BEAM_FUN_MAX_FREE) {
+        return BEAM_ERR_OVERFLOW;
+    }
+    uint32_t need = 3U + num_free;
+    if (cap - *top < need) {
+        return BEAM_ERR_HEAP_FULL;
+    }
+    uint32_t off = *top;
+    heap[off] = BEAM_HDR_FUN_MAGIC | (uint64_t)num_free;
+    heap[off + 1U] = ((uint64_t)mod_idx << 32) | (uint64_t)fun_idx;
+    heap[off + 2U] = ((uint64_t)arity << 32) | (uint64_t)label;
+    for (uint32_t i = 0; i < num_free; i++) {
+        heap[off + 3U + i] = env[i];
+    }
+    *top += need;
+    *out = beam_make_boxed(BEAM_TT_TUPLE, off);
+    return BEAM_OK;
+}
+
+static int buf_alloc_ms(beam_term_t *heap, uint32_t cap, uint32_t *top,
+                        beam_term_t src_bin, uint64_t bit_pos,
+                        beam_term_t *out) {
+    if (cap - *top < 4U) {
+        return BEAM_ERR_HEAP_FULL;
+    }
+    uint32_t off = *top;
+    heap[off] = BEAM_HDR_MS_MAGIC;
+    heap[off + 1U] = src_bin;
+    heap[off + 2U] = bit_pos;
+    heap[off + 3U] = bit_pos;
+    *top += 4U;
+    *out = beam_make_boxed(BEAM_TT_TUPLE, off);
+    return BEAM_OK;
+}
+
+static int term_is_fun(const beam_term_t *heap, uint32_t heap_len, beam_term_t t,
+                       uint32_t *out_off, uint32_t *out_nfree) {
+    if (beam_term_tag(t) != BEAM_TT_TUPLE || heap == NULL) {
+        return 0;
+    }
+    uint32_t off = beam_boxed_off(t);
+    if (off >= heap_len || !beam_is_fun_hdr(heap[off])) {
+        return 0;
+    }
+    uint32_t nfree = (uint32_t)(heap[off] & 0xFFFFFFFFULL);
+    if (nfree > BEAM_FUN_MAX_FREE || 3U + nfree > heap_len - off) {
+        return 0;
+    }
+    if (out_off != NULL) *out_off = off;
+    if (out_nfree != NULL) *out_nfree = nfree;
+    return 1;
+}
+
+static int term_is_ms(const beam_term_t *heap, uint32_t heap_len, beam_term_t t,
+                      uint32_t *out_off) {
+    if (beam_term_tag(t) != BEAM_TT_TUPLE || heap == NULL) {
+        return 0;
+    }
+    uint32_t off = beam_boxed_off(t);
+    if (off >= heap_len || 4U > heap_len - off || !beam_is_ms_hdr(heap[off])) {
+        return 0;
+    }
+    if (out_off != NULL) *out_off = off;
+    return 1;
+}
+
+/* Extract up to 60 bits from a binary at bit_pos (big- or little-endian, signed/unsigned). */
+static int bs_extract_int(const uint8_t *bytes, uint32_t blen,
+                          uint64_t bit_pos, uint64_t total_bits,
+                          uint32_t flags, int64_t *out_val) {
+    uint64_t total_bin_bits = (uint64_t)blen * 8ULL;
+    if (bit_pos > total_bin_bits || total_bits > total_bin_bits - bit_pos) {
+        return BEAM_ERR_TRUNCATED;
+    }
+    if (total_bits > 60ULL) {
+        return BEAM_ERR_OVERFLOW;
+    }
+    if (total_bits == 0ULL) {
+        *out_val = 0;
+        return BEAM_OK;
+    }
+    uint64_t raw = 0ULL;
+    if ((flags & BEAM_BSF_LITTLE) != 0U) {
+        uint64_t full_bytes = total_bits / 8ULL;
+        uint64_t rem_bits = total_bits % 8ULL;
+        for (uint64_t i = 0; i < full_bytes; i++) {
+            uint64_t bp = bit_pos + i * 8ULL;
+            uint64_t bv = 0ULL;
+            for (uint64_t j = 0; j < 8ULL; j++) {
+                uint64_t bpi = bp + j;
+                bv = (bv << 1) | (uint64_t)((bytes[bpi >> 3] >> (7U - (bpi & 7U))) & 1U);
+            }
+            raw |= bv << (i * 8ULL);
+        }
+        if (rem_bits > 0ULL) {
+            uint64_t bp = bit_pos + full_bytes * 8ULL;
+            uint64_t bv = 0ULL;
+            for (uint64_t j = 0; j < rem_bits; j++) {
+                uint64_t bpi = bp + j;
+                bv = (bv << 1) | (uint64_t)((bytes[bpi >> 3] >> (7U - (bpi & 7U))) & 1U);
+            }
+            raw |= bv << (full_bytes * 8ULL);
+        }
+    } else {
+        for (uint64_t i = 0; i < total_bits; i++) {
+            uint64_t bp = bit_pos + i;
+            uint8_t bit = (uint8_t)((bytes[bp >> 3] >> (7U - (bp & 7U))) & 1U);
+            raw = (raw << 1) | (uint64_t)bit;
+        }
+    }
+    if ((flags & BEAM_BSF_SIGNED) != 0U) {
+        uint64_t sign_bit = 1ULL << (total_bits - 1U);
+        if ((raw & sign_bit) != 0ULL) {
+            uint64_t mask = (sign_bit << 1) - 1ULL;
+            *out_val = (int64_t)(raw | ~mask);
+            return BEAM_OK;
+        }
+    }
+    *out_val = (int64_t)raw;
+    return BEAM_OK;
+}
+
+/* Resolve a match context register operand to its backing binary view. */
+static int bs_resolve_ctx(const beam_module_t *mod, const beam_proc_t *proc,
+                          const beam_operand_t *ctx_op,
+                          uint32_t *out_ctx_off, const uint8_t **out_bytes,
+                          uint32_t *out_blen, uint64_t *out_bit_pos) {
+    beam_term_t ctx_term = BEAM_TERM_NIL;
+    const beam_term_t *h = NULL;
+    uint32_t hlen = 0U;
+    int rc = read_op_view(mod, proc, ctx_op, &ctx_term, &h, &hlen);
+    if (rc != BEAM_OK || h != proc->heap) {
+        return BEAM_ERR_BAD_ARG;
+    }
+    uint32_t ctx_off = 0U;
+    if (!term_is_ms(proc->heap, proc->heap_top, ctx_term, &ctx_off)) {
+        return BEAM_ERR_BAD_ARG;
+    }
+    beam_term_t bin_term = proc->heap[ctx_off + 1U];
+    const uint8_t *bytes = NULL;
+    uint32_t blen = 0U;
+    rc = beam_buf_bin_bytes(proc->heap, proc->heap_top, bin_term, &bytes, &blen);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+    *out_ctx_off = ctx_off;
+    *out_bytes = bytes;
+    *out_blen = blen;
+    *out_bit_pos = proc->heap[ctx_off + 2U];
+    return BEAM_OK;
+}
+
+static int bs_fail_or_crash(beam_vm_t *vm, const beam_module_t *mod, beam_proc_t *proc,
+                            int64_t fail_lbl, uint32_t root_slot, uint32_t root_gen) {
+    if (fail_lbl != 0) {
+        return jump_label(mod, proc, fail_lbl);
+    }
+    terminate_proc_crash(vm, proc, vm->a_badmatch, NULL, root_slot, root_gen);
+    return BEAM_OK;
+}
+
+static int bs_start_match_exec(beam_vm_t *vm, const beam_module_t *mod, beam_proc_t *proc,
+                               const beam_operand_t *fail_op,
+                               const beam_operand_t *bin_op,
+                               uint32_t live_x,
+                               const beam_operand_t *dst_op,
+                               uint32_t next_pc,
+                               uint32_t root_slot, uint32_t root_gen) {
+    int64_t fail_lbl = 0;
+    if (fail_op->tag == BEAM_TAG_F) {
+        fail_lbl = fail_op->val;
+    } else if (fail_op->tag == BEAM_TAG_A && fail_op->val >= 1 &&
+               (uint32_t)fail_op->val <= mod->atom_count) {
+        uint32_t ga = mod->global_atoms[(uint32_t)fail_op->val];
+        if (ga != vm->a_no_fail && ga != vm->a_resume) {
+            return BEAM_ERR_BAD_OPERAND;
+        }
+        fail_lbl = 0;
+    } else {
+        return BEAM_ERR_BAD_OPERAND;
+    }
+
+    uint32_t lit_need = lit_op_words(mod, bin_op);
+    int rc = ensure_heap_space(vm, proc, 4U + lit_need, live_x);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+    beam_term_t src_val = BEAM_TERM_NIL;
+    rc = read_op_val(vm, mod, proc, bin_op, &src_val);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+    beam_term_t backing_bin = BEAM_TERM_NIL;
+    uint64_t start_bit = 0ULL;
+    uint32_t ms_off = 0U;
+    if (beam_term_tag(src_val) == BEAM_TT_BIN) {
+        backing_bin = src_val;
+        start_bit = 0ULL;
+    } else if (term_is_ms(proc->heap, proc->heap_top, src_val, &ms_off)) {
+        backing_bin = proc->heap[ms_off + 1U];
+        start_bit = proc->heap[ms_off + 2U];
+    } else {
+        return bs_fail_or_crash(vm, mod, proc, fail_lbl, root_slot, root_gen);
+    }
+    beam_term_t ms = BEAM_TERM_NIL;
+    rc = buf_alloc_ms(proc->heap, BEAM_PROC_HEAP_WORDS, &proc->heap_top,
+                      backing_bin, start_bit, &ms);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+    rc = write_op_reg(proc, dst_op, ms);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+    proc->pc = next_pc;
+    return BEAM_OK;
+}
+
+static int invoke_fun_term(beam_vm_t *vm, beam_proc_t *proc,
+                           beam_term_t closure, uint32_t arity,
+                           uint32_t ret_pc,
+                           uint32_t root_slot, uint32_t root_gen) {
+    uint32_t off = 0U, nfree = 0U;
+    if (!term_is_fun(proc->heap, proc->heap_top, closure, &off, &nfree)) {
+        terminate_proc_crash(vm, proc, vm->a_badfun, NULL, root_slot, root_gen);
+        return BEAM_OK;
+    }
+    uint64_t w1 = proc->heap[off + 1U];
+    uint64_t w2 = proc->heap[off + 2U];
+    uint32_t f_mod = (uint32_t)(w1 >> 32);
+    uint32_t f_arity = (uint32_t)(w2 >> 32);
+    uint32_t f_lbl = (uint32_t)(w2 & 0xFFFFFFFFULL);
+    if (f_arity != arity) {
+        terminate_proc_crash(vm, proc, vm->a_badarity, NULL, root_slot, root_gen);
+        return BEAM_OK;
+    }
+    if (f_mod >= vm->module_count || !vm->modules[f_mod].loaded ||
+        arity + nfree > BEAM_NUM_X_REGS) {
+        return BEAM_ERR_BAD_OPERAND;
+    }
+    const beam_module_t *tmod = &vm->modules[f_mod];
+    if (f_lbl < 1U || f_lbl > tmod->label_count || tmod->label_off[f_lbl] == 0U) {
+        return BEAM_ERR_BAD_LABEL;
+    }
+    for (uint32_t i = 0; i < nfree; i++) {
+        proc->x[arity + i] = proc->heap[off + 3U + i];
+    }
+    proc->cp_mod = proc->mod_idx;
+    proc->cp_pc = ret_pc;
+    proc->mod_idx = f_mod;
+    proc->pc = tmod->label_off[f_lbl];
+    return BEAM_OK;
+}
+
 /* ========================================================================= */
 /* Single-instruction execution engine                                       */
 /* ========================================================================= */
@@ -2720,7 +3127,10 @@ static int step_proc(beam_vm_t *vm, beam_proc_t *proc, uint32_t root_slot, uint3
         else if (op == BEAM_OP_IS_BINARY) ok = (t == BEAM_TT_BIN);
         else if (op == BEAM_OP_IS_LIST) ok = (t == BEAM_TT_NIL || t == BEAM_TT_LIST);
         else if (op == BEAM_OP_IS_NONEMPTY_LIST) ok = (t == BEAM_TT_LIST);
-        else if (op == BEAM_OP_IS_TUPLE) ok = (t == BEAM_TT_TUPLE);
+        else if (op == BEAM_OP_IS_TUPLE) {
+            uint32_t dummy_ar = 0U;
+            ok = (beam_buf_tuple_arity(proc->heap, proc->heap_top, v, &dummy_ar) == BEAM_OK);
+        }
         if (!ok) {
             return jump_label(mod, proc, fail.val);
         }
@@ -2922,6 +3332,529 @@ static int step_proc(beam_vm_t *vm, beam_proc_t *proc, uint32_t root_slot, uint3
         if (rc != BEAM_OK) return rc;
         rc = write_op_reg(proc, &tl_op, proc->heap[off + 1U]);
         if (rc != BEAM_OK) return rc;
+        proc->pc = (uint32_t)pos;
+        return BEAM_OK;
+    }
+
+    case BEAM_OP_SWAP: {
+        beam_operand_t r1, r2;
+        int rc = fetch_op(mod, &pos, &r1);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &r2);
+        if (rc != BEAM_OK) return rc;
+        beam_term_t v1 = BEAM_TERM_NIL, v2 = BEAM_TERM_NIL;
+        rc = read_op_val(vm, mod, proc, &r1, &v1);
+        if (rc != BEAM_OK) return rc;
+        rc = read_op_val(vm, mod, proc, &r2, &v2);
+        if (rc != BEAM_OK) return rc;
+        rc = write_op_reg(proc, &r1, v2);
+        if (rc != BEAM_OK) return rc;
+        rc = write_op_reg(proc, &r2, v1);
+        if (rc != BEAM_OK) return rc;
+        proc->pc = (uint32_t)pos;
+        return BEAM_OK;
+    }
+
+    case BEAM_OP_MAKE_FUN3: {
+        beam_operand_t idx_op, dst_op, list_hdr;
+        int rc = fetch_op(mod, &pos, &idx_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &dst_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &list_hdr);
+        if (rc != BEAM_OK) return rc;
+        if (idx_op.tag != BEAM_TAG_U || idx_op.val < 0 ||
+            (uint32_t)idx_op.val >= mod->lambda_count) {
+            return BEAM_ERR_BAD_OPERAND;
+        }
+        const beam_fun_entry_t *fe = &mod->lambdas[(uint32_t)idx_op.val];
+        if (list_hdr.tag != BEAM_TAG_Z || list_hdr.z_subtag != BEAM_Z_LIST ||
+            list_hdr.val < 0 || (uint32_t)list_hdr.val != fe->num_free ||
+            fe->num_free > BEAM_FUN_MAX_FREE) {
+            return BEAM_ERR_BAD_OPERAND;
+        }
+        beam_operand_t env_ops[BEAM_FUN_MAX_FREE];
+        uint32_t need = 3U + fe->num_free;
+        for (uint32_t i = 0; i < fe->num_free; i++) {
+            rc = fetch_op(mod, &pos, &env_ops[i]);
+            if (rc != BEAM_OK) return rc;
+            need += lit_op_words(mod, &env_ops[i]);
+        }
+        rc = ensure_heap_space(vm, proc, need, BEAM_NUM_X_REGS);
+        if (rc != BEAM_OK) return rc;
+        beam_term_t env_vals[BEAM_FUN_MAX_FREE];
+        for (uint32_t i = 0; i < fe->num_free; i++) {
+            rc = read_op_val(vm, mod, proc, &env_ops[i], &env_vals[i]);
+            if (rc != BEAM_OK) return rc;
+        }
+        beam_term_t fun_term = BEAM_TERM_NIL;
+        rc = buf_alloc_fun(proc->heap, BEAM_PROC_HEAP_WORDS, &proc->heap_top,
+                           proc->mod_idx, (uint32_t)idx_op.val,
+                           fe->arity, fe->label, env_vals, fe->num_free,
+                           &fun_term);
+        if (rc != BEAM_OK) return rc;
+        rc = write_op_reg(proc, &dst_op, fun_term);
+        if (rc != BEAM_OK) return rc;
+        proc->pc = (uint32_t)pos;
+        return BEAM_OK;
+    }
+
+    case BEAM_OP_CALL_FUN: {
+        beam_operand_t ar_op;
+        int rc = fetch_op(mod, &pos, &ar_op);
+        if (rc != BEAM_OK) return rc;
+        if (ar_op.tag != BEAM_TAG_U || ar_op.val < 0 ||
+            (uint32_t)ar_op.val >= BEAM_NUM_X_REGS) {
+            return BEAM_ERR_BAD_OPERAND;
+        }
+        uint32_t arity = (uint32_t)ar_op.val;
+        beam_term_t closure = proc->x[arity];
+        return invoke_fun_term(vm, proc, closure, arity, (uint32_t)pos,
+                               root_slot, root_gen);
+    }
+
+    case BEAM_OP_CALL_FUN2: {
+        beam_operand_t tag_op, ar_op, fun_op;
+        int rc = fetch_op(mod, &pos, &tag_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &ar_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &fun_op);
+        if (rc != BEAM_OK) return rc;
+        if (ar_op.tag != BEAM_TAG_U || ar_op.val < 0 ||
+            (uint32_t)ar_op.val >= BEAM_NUM_X_REGS) {
+            return BEAM_ERR_BAD_OPERAND;
+        }
+        beam_term_t closure = BEAM_TERM_NIL;
+        rc = read_op_val(vm, mod, proc, &fun_op, &closure);
+        if (rc != BEAM_OK) return rc;
+        return invoke_fun_term(vm, proc, closure, (uint32_t)ar_op.val,
+                               (uint32_t)pos, root_slot, root_gen);
+    }
+
+    case BEAM_OP_BS_START_MATCH2: {
+        beam_operand_t fail_op, bin_op, live_op, slots_op, dst_op;
+        int rc = fetch_op(mod, &pos, &fail_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &bin_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &live_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &slots_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &dst_op);
+        if (rc != BEAM_OK) return rc;
+        uint32_t live_x = (live_op.val >= 0) ? (uint32_t)live_op.val : BEAM_NUM_X_REGS;
+        return bs_start_match_exec(vm, mod, proc, &fail_op, &bin_op, live_x,
+                                   &dst_op, (uint32_t)pos, root_slot, root_gen);
+    }
+
+    case BEAM_OP_BS_START_MATCH3: {
+        beam_operand_t fail_op, bin_op, live_op, dst_op;
+        int rc = fetch_op(mod, &pos, &fail_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &bin_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &live_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &dst_op);
+        if (rc != BEAM_OK) return rc;
+        uint32_t live_x = (live_op.val >= 0) ? (uint32_t)live_op.val : BEAM_NUM_X_REGS;
+        return bs_start_match_exec(vm, mod, proc, &fail_op, &bin_op, live_x,
+                                   &dst_op, (uint32_t)pos, root_slot, root_gen);
+    }
+
+    case BEAM_OP_BS_START_MATCH4: {
+        beam_operand_t fail_op, live_op, src_op, dst_op;
+        int rc = fetch_op(mod, &pos, &fail_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &live_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &src_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &dst_op);
+        if (rc != BEAM_OK) return rc;
+        uint32_t live_x = (live_op.val >= 0) ? (uint32_t)live_op.val : BEAM_NUM_X_REGS;
+        return bs_start_match_exec(vm, mod, proc, &fail_op, &src_op, live_x,
+                                   &dst_op, (uint32_t)pos, root_slot, root_gen);
+    }
+
+    case BEAM_OP_BS_GET_INTEGER2: {
+        beam_operand_t fail_op, ctx_op, live_op, size_op, unit_op, flags_op, dst_op;
+        int rc = fetch_op(mod, &pos, &fail_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &ctx_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &live_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &size_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &unit_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &flags_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &dst_op);
+        if (rc != BEAM_OK) return rc;
+        (void)live_op;
+
+        beam_term_t sz_val = BEAM_TERM_NIL;
+        rc = read_op_val(vm, mod, proc, &size_op, &sz_val);
+        if (rc != BEAM_OK || beam_term_tag(sz_val) != BEAM_TT_INT ||
+            unit_op.val < 0 || flags_op.val < 0) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        int64_t sz = beam_get_int(sz_val);
+        if (sz < 0 || (uint64_t)sz > 64ULL || (uint64_t)unit_op.val > 64ULL) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        uint64_t total_bits = (uint64_t)sz * (uint64_t)unit_op.val;
+
+        uint32_t ctx_off = 0U, blen = 0U;
+        const uint8_t *bytes = NULL;
+        uint64_t bit_pos = 0ULL;
+        rc = bs_resolve_ctx(mod, proc, &ctx_op, &ctx_off, &bytes, &blen, &bit_pos);
+        if (rc != BEAM_OK) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        int64_t extracted = 0;
+        rc = bs_extract_int(bytes, blen, bit_pos, total_bits,
+                            (uint32_t)flags_op.val, &extracted);
+        if (rc == BEAM_ERR_TRUNCATED) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        proc->heap[ctx_off + 2U] = bit_pos + total_bits;
+        rc = write_op_reg(proc, &dst_op, beam_make_int(extracted));
+        if (rc != BEAM_OK) return rc;
+        proc->pc = (uint32_t)pos;
+        return BEAM_OK;
+    }
+
+    case BEAM_OP_BS_GET_BINARY2: {
+        beam_operand_t fail_op, ctx_op, live_op, size_op, unit_op, flags_op, dst_op;
+        int rc = fetch_op(mod, &pos, &fail_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &ctx_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &live_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &size_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &unit_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &flags_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &dst_op);
+        if (rc != BEAM_OK) return rc;
+        (void)flags_op;
+
+        uint32_t live_x = (live_op.val >= 0) ? (uint32_t)live_op.val : BEAM_NUM_X_REGS;
+        uint32_t ctx_off = 0U, blen = 0U;
+        const uint8_t *bytes = NULL;
+        uint64_t bit_pos = 0ULL;
+        rc = bs_resolve_ctx(mod, proc, &ctx_op, &ctx_off, &bytes, &blen, &bit_pos);
+        if (rc != BEAM_OK || unit_op.val <= 0) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        uint64_t total_bin_bits = (uint64_t)blen * 8ULL;
+        uint64_t rem_bits = (bit_pos <= total_bin_bits) ? (total_bin_bits - bit_pos) : 0ULL;
+        uint64_t take_bits = 0ULL;
+        beam_term_t sz_val = BEAM_TERM_NIL;
+        const beam_term_t *sz_h = NULL;
+        uint32_t sz_l = 0U;
+        rc = read_op_view(mod, proc, &size_op, &sz_val, &sz_h, &sz_l);
+        if (rc != BEAM_OK) return rc;
+
+        if (sz_val == beam_make_atom(vm->a_all)) {
+            if ((rem_bits % (uint64_t)unit_op.val) != 0ULL) {
+                return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+            }
+            take_bits = rem_bits;
+        } else if (beam_term_tag(sz_val) == BEAM_TT_INT && beam_get_int(sz_val) >= 0) {
+            uint64_t sz = (uint64_t)beam_get_int(sz_val);
+            if (sz > total_bin_bits / (uint64_t)unit_op.val) {
+                return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+            }
+            take_bits = sz * (uint64_t)unit_op.val;
+            if (take_bits > rem_bits) {
+                return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+            }
+        } else {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+
+        if ((bit_pos & 7ULL) != 0ULL || (take_bits & 7ULL) != 0ULL) {
+            return BEAM_ERR_UNSUPPORTED;
+        }
+        uint32_t sub_bytes = (uint32_t)(take_bits >> 3);
+        uint32_t need = (sub_bytes + 7U) / 8U + 1U;
+        rc = ensure_heap_space(vm, proc, need, live_x);
+        if (rc != BEAM_OK) return rc;
+        /* Re-resolve context & source binary after potential GC compaction. */
+        rc = bs_resolve_ctx(mod, proc, &ctx_op, &ctx_off, &bytes, &blen, &bit_pos);
+        if (rc != BEAM_OK) return rc;
+        beam_term_t sub_bin = BEAM_TERM_NIL;
+        rc = buf_alloc_bin(proc->heap, BEAM_PROC_HEAP_WORDS, &proc->heap_top,
+                           bytes + (bit_pos >> 3), sub_bytes, &sub_bin);
+        if (rc != BEAM_OK) return rc;
+        proc->heap[ctx_off + 2U] = bit_pos + take_bits;
+        rc = write_op_reg(proc, &dst_op, sub_bin);
+        if (rc != BEAM_OK) return rc;
+        proc->pc = (uint32_t)pos;
+        return BEAM_OK;
+    }
+
+    case BEAM_OP_BS_SKIP_BITS2: {
+        beam_operand_t fail_op, ctx_op, size_op, unit_op, flags_op;
+        int rc = fetch_op(mod, &pos, &fail_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &ctx_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &size_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &unit_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &flags_op);
+        if (rc != BEAM_OK) return rc;
+        (void)flags_op;
+
+        uint32_t ctx_off = 0U, blen = 0U;
+        const uint8_t *bytes = NULL;
+        uint64_t bit_pos = 0ULL;
+        rc = bs_resolve_ctx(mod, proc, &ctx_op, &ctx_off, &bytes, &blen, &bit_pos);
+        beam_term_t sz_val = BEAM_TERM_NIL;
+        if (rc != BEAM_OK || read_op_val(vm, mod, proc, &size_op, &sz_val) != BEAM_OK ||
+            beam_term_tag(sz_val) != BEAM_TT_INT || beam_get_int(sz_val) < 0 ||
+            unit_op.val < 0) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        uint64_t total_bin_bits = (uint64_t)blen * 8ULL;
+        uint64_t sz = (uint64_t)beam_get_int(sz_val);
+        uint64_t unit = (uint64_t)unit_op.val;
+        if (unit > 0ULL && sz > total_bin_bits / unit) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        uint64_t skip = sz * unit;
+        if (bit_pos > total_bin_bits || skip > total_bin_bits - bit_pos) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        proc->heap[ctx_off + 2U] = bit_pos + skip;
+        proc->pc = (uint32_t)pos;
+        return BEAM_OK;
+    }
+
+    case BEAM_OP_BS_TEST_TAIL2: {
+        beam_operand_t fail_op, ctx_op, bits_op;
+        int rc = fetch_op(mod, &pos, &fail_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &ctx_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &bits_op);
+        if (rc != BEAM_OK) return rc;
+
+        uint32_t ctx_off = 0U, blen = 0U;
+        const uint8_t *bytes = NULL;
+        uint64_t bit_pos = 0ULL;
+        rc = bs_resolve_ctx(mod, proc, &ctx_op, &ctx_off, &bytes, &blen, &bit_pos);
+        if (rc != BEAM_OK || bits_op.val < 0) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        uint64_t total_bin_bits = (uint64_t)blen * 8ULL;
+        uint64_t rem = (bit_pos <= total_bin_bits) ? (total_bin_bits - bit_pos) : 0ULL;
+        if (rem != (uint64_t)bits_op.val) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+        proc->pc = (uint32_t)pos;
+        return BEAM_OK;
+    }
+
+    case BEAM_OP_BS_MATCH: {
+        beam_operand_t fail_op, ctx_op, list_hdr;
+        int rc = fetch_op(mod, &pos, &fail_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &ctx_op);
+        if (rc != BEAM_OK) return rc;
+        rc = fetch_op(mod, &pos, &list_hdr);
+        if (rc != BEAM_OK) return rc;
+        if (list_hdr.tag != BEAM_TAG_Z || list_hdr.z_subtag != BEAM_Z_LIST ||
+            list_hdr.val < 0 || list_hdr.val > (int64_t)BEAM_BS_MATCH_MAX_WORDS) {
+            return BEAM_ERR_BAD_OPERAND;
+        }
+        beam_operand_t cmds[BEAM_BS_MATCH_MAX_WORDS];
+        uint32_t nwords = (uint32_t)list_hdr.val;
+        for (uint32_t i = 0; i < nwords; i++) {
+            rc = fetch_op(mod, &pos, &cmds[i]);
+            if (rc != BEAM_OK) return rc;
+        }
+
+        uint32_t ctx_off = 0U, blen = 0U;
+        const uint8_t *bytes = NULL;
+        uint64_t orig_bit_pos = 0ULL;
+        rc = bs_resolve_ctx(mod, proc, &ctx_op, &ctx_off, &bytes, &blen, &orig_bit_pos);
+        if (rc != BEAM_OK) {
+            return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+        }
+
+        uint32_t ci = 0U;
+        while (ci < nwords) {
+            if (cmds[ci].tag != BEAM_TAG_A || cmds[ci].val < 1 ||
+                (uint32_t)cmds[ci].val > mod->atom_count) {
+                return BEAM_ERR_BAD_OPERAND;
+            }
+            const beam_atom_entry_t *ca = &mod->atoms[(uint32_t)cmds[ci].val - 1U];
+            ci++;
+
+            uint64_t bit_pos = 0ULL;
+            rc = bs_resolve_ctx(mod, proc, &ctx_op, &ctx_off, &bytes, &blen, &bit_pos);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            uint64_t total_bin_bits = (uint64_t)blen * 8ULL;
+            uint64_t rem_bits = (bit_pos <= total_bin_bits) ? (total_bin_bits - bit_pos) : 0ULL;
+
+            if (beam_bytes_eq(ca->text, ca->len, "ensure_at_least", 15U)) {
+                if (nwords - ci < 2U) return BEAM_ERR_BAD_OPERAND;
+                if (cmds[ci].val < 0 || cmds[ci + 1U].val < 0) return BEAM_ERR_BAD_OPERAND;
+                uint64_t stride = (uint64_t)cmds[ci].val;
+                uint64_t unit = (uint64_t)cmds[ci + 1U].val;
+                ci += 2U;
+                if (rem_bits < stride || (unit > 1ULL && (rem_bits % unit) != 0ULL)) {
+                    proc->heap[ctx_off + 2U] = orig_bit_pos;
+                    return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+                }
+            } else if (beam_bytes_eq(ca->text, ca->len, "ensure_exactly", 14U)) {
+                if (nwords - ci < 1U) return BEAM_ERR_BAD_OPERAND;
+                if (cmds[ci].val < 0) return BEAM_ERR_BAD_OPERAND;
+                uint64_t stride = (uint64_t)cmds[ci].val;
+                ci += 1U;
+                if (rem_bits != stride) {
+                    proc->heap[ctx_off + 2U] = orig_bit_pos;
+                    return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+                }
+            } else if (beam_bytes_eq(ca->text, ca->len, "skip", 4U)) {
+                if (nwords - ci < 1U) return BEAM_ERR_BAD_OPERAND;
+                if (cmds[ci].val < 0) return BEAM_ERR_BAD_OPERAND;
+                uint64_t stride = (uint64_t)cmds[ci].val;
+                ci += 1U;
+                if (stride > rem_bits) {
+                    proc->heap[ctx_off + 2U] = orig_bit_pos;
+                    return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+                }
+                proc->heap[ctx_off + 2U] = bit_pos + stride;
+            } else if (beam_bytes_eq(ca->text, ca->len, "integer", 7U)) {
+                if (nwords - ci < 5U) return BEAM_ERR_BAD_OPERAND;
+                /* Live, Flags, Size, Unit, Dst */
+                if (cmds[ci + 1U].val < 0 || cmds[ci + 2U].val < 0 || cmds[ci + 3U].val < 0) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                uint32_t flags = (uint32_t)cmds[ci + 1U].val;
+                uint64_t sz = (uint64_t)cmds[ci + 2U].val;
+                uint64_t unit = (uint64_t)cmds[ci + 3U].val;
+                const beam_operand_t *dst_op = &cmds[ci + 4U];
+                ci += 5U;
+                if (sz > 64ULL || unit > 64ULL) {
+                    proc->heap[ctx_off + 2U] = orig_bit_pos;
+                    return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+                }
+                uint64_t total_bits = sz * unit;
+                int64_t extracted = 0;
+                rc = bs_extract_int(bytes, blen, bit_pos, total_bits, flags, &extracted);
+                if (rc == BEAM_ERR_TRUNCATED) {
+                    proc->heap[ctx_off + 2U] = orig_bit_pos;
+                    return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+                }
+                if (rc != BEAM_OK) return rc;
+                proc->heap[ctx_off + 2U] = bit_pos + total_bits;
+                rc = write_op_reg(proc, dst_op, beam_make_int(extracted));
+                if (rc != BEAM_OK) return rc;
+            } else if (beam_bytes_eq(ca->text, ca->len, "binary", 6U)) {
+                if (nwords - ci < 5U) return BEAM_ERR_BAD_OPERAND;
+                /* Live, Flags, Size, Unit, Dst */
+                if (cmds[ci + 2U].val < 0 || cmds[ci + 3U].val < 0) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                uint32_t live_x = (cmds[ci].val >= 0) ? (uint32_t)cmds[ci].val : BEAM_NUM_X_REGS;
+                uint64_t sz = (uint64_t)cmds[ci + 2U].val;
+                uint64_t unit = (uint64_t)cmds[ci + 3U].val;
+                const beam_operand_t *dst_op = &cmds[ci + 4U];
+                ci += 5U;
+                if (unit == 0ULL || sz > total_bin_bits / unit) {
+                    proc->heap[ctx_off + 2U] = orig_bit_pos;
+                    return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+                }
+                uint64_t take_bits = sz * unit;
+                if (take_bits > rem_bits) {
+                    proc->heap[ctx_off + 2U] = orig_bit_pos;
+                    return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+                }
+                if ((bit_pos & 7ULL) != 0ULL || (take_bits & 7ULL) != 0ULL) {
+                    return BEAM_ERR_UNSUPPORTED;
+                }
+                uint32_t sub_bytes = (uint32_t)(take_bits >> 3);
+                rc = ensure_heap_space(vm, proc, (sub_bytes + 7U) / 8U + 1U, live_x);
+                if (rc != BEAM_OK) return rc;
+                rc = bs_resolve_ctx(mod, proc, &ctx_op, &ctx_off, &bytes, &blen, &bit_pos);
+                if (rc != BEAM_OK) return rc;
+                beam_term_t sub_bin = BEAM_TERM_NIL;
+                rc = buf_alloc_bin(proc->heap, BEAM_PROC_HEAP_WORDS, &proc->heap_top,
+                                   bytes + (bit_pos >> 3), sub_bytes, &sub_bin);
+                if (rc != BEAM_OK) return rc;
+                proc->heap[ctx_off + 2U] = bit_pos + take_bits;
+                rc = write_op_reg(proc, dst_op, sub_bin);
+                if (rc != BEAM_OK) return rc;
+            } else if (beam_bytes_eq(ca->text, ca->len, "get_tail", 8U)) {
+                if (nwords - ci < 3U) return BEAM_ERR_BAD_OPERAND;
+                /* Live, Unit, Dst */
+                if (cmds[ci + 1U].val <= 0) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                uint32_t live_x = (cmds[ci].val >= 0) ? (uint32_t)cmds[ci].val : BEAM_NUM_X_REGS;
+                uint64_t unit = (uint64_t)cmds[ci + 1U].val;
+                const beam_operand_t *dst_op = &cmds[ci + 2U];
+                ci += 3U;
+                if ((rem_bits % unit) != 0ULL) {
+                    proc->heap[ctx_off + 2U] = orig_bit_pos;
+                    return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+                }
+                if ((bit_pos & 7ULL) != 0ULL || (rem_bits & 7ULL) != 0ULL) {
+                    return BEAM_ERR_UNSUPPORTED;
+                }
+                uint32_t sub_bytes = (uint32_t)(rem_bits >> 3);
+                rc = ensure_heap_space(vm, proc, (sub_bytes + 7U) / 8U + 1U, live_x);
+                if (rc != BEAM_OK) return rc;
+                rc = bs_resolve_ctx(mod, proc, &ctx_op, &ctx_off, &bytes, &blen, &bit_pos);
+                if (rc != BEAM_OK) return rc;
+                beam_term_t sub_bin = BEAM_TERM_NIL;
+                rc = buf_alloc_bin(proc->heap, BEAM_PROC_HEAP_WORDS, &proc->heap_top,
+                                   bytes + (bit_pos >> 3), sub_bytes, &sub_bin);
+                if (rc != BEAM_OK) return rc;
+                proc->heap[ctx_off + 2U] = bit_pos + rem_bits;
+                rc = write_op_reg(proc, dst_op, sub_bin);
+                if (rc != BEAM_OK) return rc;
+            } else if (beam_bytes_eq(ca->text, ca->len, "=:=", 3U)) {
+                if (nwords - ci < 3U) return BEAM_ERR_BAD_OPERAND;
+                /* Live, Size, Value */
+                if (cmds[ci + 1U].val < 0) return BEAM_ERR_BAD_OPERAND;
+                uint64_t sz = (uint64_t)cmds[ci + 1U].val;
+                const beam_operand_t *val_op = &cmds[ci + 2U];
+                ci += 3U;
+                if (val_op->tag != BEAM_TAG_U && val_op->tag != BEAM_TAG_I) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                int64_t got = 0;
+                rc = bs_extract_int(bytes, blen, bit_pos, sz, 0U, &got);
+                if (rc == BEAM_ERR_TRUNCATED || got != val_op->val) {
+                    proc->heap[ctx_off + 2U] = orig_bit_pos;
+                    return bs_fail_or_crash(vm, mod, proc, fail_op.val, root_slot, root_gen);
+                }
+                if (rc != BEAM_OK) return rc;
+                proc->heap[ctx_off + 2U] = bit_pos + sz;
+            } else {
+                return BEAM_ERR_UNSUPPORTED;
+            }
+        }
         proc->pc = (uint32_t)pos;
         return BEAM_OK;
     }
