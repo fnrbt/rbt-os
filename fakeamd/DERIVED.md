@@ -310,6 +310,54 @@ SDMA/CP/MEC execution) so `aperture`, `discovery` and `rom` remain unchanged:
   `MP0_C2PMSG_81` without writing PCI/MMIO registers, calling `barBytes`,
   adding module mutables, or altering Vega/DCN paths.
 
+Wave 6 extends `fakeamd/Core/Navi22.fs` while keeping the default 3-arg
+`Navi22` constructor and default `--chip navi22` native invocation cold
+(`C2PMSG_81 = 0`, `CP_MEC_CNTL` halted, no doorbell/IH/PSP/SDMA/CP/MEC
+execution) so `aperture`, `discovery` and `rom` remain unchanged:
+- **GFX10 CP & MEC/KIQ PM4 extensions** (`nvd.h`, `gfx_v10_0.c`,
+  `v10_structs.h`):
+  - `SET_SH_REG` (`0x76`): writes SH registers in `[0x2C00, 0x3000)`
+    (`PACKET3_SET_SH_REG_START = 0x2C00`, `END = 0x3000`), exposed via
+    `ReadShReg`, `BarRead`, and `readRegByByteOff`/`writeRegByByteOff` (for
+    `COPY_DATA` / `WRITE_DATA` interop). Rejects `cnt = 0` and out-of-range
+    writes; cleared on `Reset()`.
+  - `COND_EXEC` (`0x22`, 5 dwords — note `0x44` is `PACKET3_ME_INITIALIZE` in
+    Linux v7.0 `nvd.h`): skips `dw4 & 0x3FFF` dwords when `*addr == 0`,
+    executes when nonzero. At ring level (`ibDepth = 0`), a partial skip block
+    waits without advancing `rptr`; inside an IB (`ibDepth > 0`), a skip
+    extending past IB end faults cleanly.
+  - `DMA_DATA` (`0x50`, 7 dwords): supports `SRC_SEL` `0`/`3` (memory/L2
+    coherent) and `2` (immediate 32-bit pattern fill) to `DST_SEL` `0`/`3`,
+    chunked through a reusable 4 KiB staging buffer with `uint64` wraparound
+    guards and GFXHUB fault latching.
+  - `COND_INDIRECT_BUFFER` (14-dword packet sharing opcode `0x3F` with
+    4-dword `INDIRECT_BUFFER` — note `0x39` is `PACKET3_MEM_SEMAPHORE` in
+    Linux v7.0 `nvd.h`): supports PAL `mode = 1` (if) and `mode = 2` (if/else),
+    masked 64-bit dword-aligned comparison (`func != 7`), bounded nesting depth
+    4, and full IB pause/resume integration on both ring 0 and MEC/KIQ queues.
+  - `CP_HQD_PQ_WPTR_POLL_ADDR` (`0x1FB6`/`0x1FB7`): falls back from
+    `MAP_QUEUES` dw5/dw6 to MQD `CP_HQD_PQ_WPTR_POLL_ADDR{,_HI}`, initializes
+    `wptr` on MMIO `CP_HQD_ACTIVE` activation, and polls via `hqdVmid` inside
+    `PollMec()` using `LastPolledWptr` change tracking so unchanged poll memory
+    never clobbers an interleaved BAR 2 doorbell write.
+- **SDMA v5.2 `COPY_LINEAR_SUBWIN` and `ATOMIC`** (`navi10_sdma_pkt_open.h`,
+  `sdma_v5_2.c`, `vega10_enum.h`):
+  - `COPY_LINEAR_SUBWIN` (`op = 1, sub = 4`, 13 dwords): element sizes
+    `1..16` bytes (`shift = 0..4`), minus-one pitches/slices/extents, 3D
+    cross-page VMID-translated blits, waiting on incomplete packets (`< 13`
+    dwords), rejecting TMZ (`bit 18`), byte-swap (`dw12 & 0x03030000`),
+    `shift > 4`, and `uint64` address/pitch/slice overflow.
+  - `ATOMIC` (`op = 10`, 8 dwords): shares `computeAtomicOp` with GFX10 CP
+    for 32/64-bit integer TC ops (`SWAP`, `CMPSWAP`, `ADD`, `SUB`, `SMIN`,
+    `UMIN`, `SMAX`, `UMAX`, `AND`, `OR`, `XOR`, `INC`, `DEC`), returning and
+    non-returning (`bit 31`), single-pass and looping (`bit 16`) `CMPSWAP`
+    with `PollSdma()` resume at both ring and IB level. Rejects TMZ,
+    misaligned addresses, `loop = 1` on non-CAS ops, invalid opcodes, and
+    `uint64` wraparound.
+  - Fixes `runSdma` incomplete-packet handling so `consumed = 0, blocked = false`
+    leaves `rptr` positioned before the partial packet instead of advancing past
+    it (matching `Sdma4.fs`).
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
