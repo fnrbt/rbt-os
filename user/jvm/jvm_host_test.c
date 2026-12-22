@@ -2999,6 +2999,67 @@ int main(void) {
               "java/lang/System.arraycopy remains strictly denied in W29");
     }
 
+    /* Wave 30: boxed primitives (Integer, Long, Boolean, Byte, Short, Character, Number). */
+    {
+        static jvm_class_t c_w30, c_w30_bad;
+        CHECK(load_class(&vm, &c_w30, g_class_Wave30Test, sizeof(g_class_Wave30Test)) == 0,
+              "load Wave30Test");
+        CHECK(load_class(&vm, &c_w30_bad, g_class_Wave30BadOps, sizeof(g_class_Wave30BadOps)) == 0,
+              "load Wave30BadOps");
+        CHECK(vm.class_count == 74U, "host VM loaded 74/96 classes");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave30Test", "integerBoxingTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave30Test.integerBoxingTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave30Test", "longBoxingTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave30Test.longBoxingTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave30Test", "smallBoxingTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave30Test.smallBoxingTest() == 1");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w30_bad_ops[] = {
+            { "intValueOfLongArg",       JVM_ERR_VERIFY },
+            { "longValueOfIntArg",       JVM_ERR_VERIFY },
+            { "boolValueOfStrArg",       JVM_ERR_VERIFY },
+            { "byteValueOfLongArg",      JVM_ERR_VERIFY },
+            { "shortValueOfStrArg",      JVM_ERR_VERIFY },
+            { "charValueOfLongArg",      JVM_ERR_VERIFY },
+            { "intValueOfStrIntArg",     JVM_ERR_VERIFY },
+            { "intValueOfStrNonStr",     JVM_ERR_VERIFY },
+            { "intValueOfStrBadRadix",   JVM_ERR_VERIFY },
+            { "longValueOfStrIntArg",    JVM_ERR_VERIFY },
+            { "longValueOfStrNonStr",    JVM_ERR_VERIFY },
+            { "longValueOfStrBadRadix",  JVM_ERR_VERIFY },
+            { "intEqualsIntArg",         JVM_ERR_VERIFY },
+            { "forgedIntValueOnLong",    JVM_ERR_NOT_FOUND },
+            { "forgedBoolValueOnInt",    JVM_ERR_NOT_FOUND },
+            { "forgedNumberValueOnBool", JVM_ERR_NOT_FOUND },
+            { "forgedCharValueOnShort",  JVM_ERR_NOT_FOUND },
+            { "unknownIntValueOfBadRet", JVM_ERR_NOT_FOUND },
+            { "unknownBoolValueOfStr",   JVM_ERR_NOT_FOUND },
+            { "newIntegerUnsupported",   JVM_ERR_NOT_FOUND },
+            { "newNumberUnsupported",    JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w30_bad_ops) / sizeof(w30_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave30BadOps", w30_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave30BadOps.%s rejected with %d",
+                     w30_bad_ops[i].name, (int)w30_bad_ops[i].want);
+            CHECK(rc == w30_bad_ops[i].want, msg);
+        }
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W30");
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);

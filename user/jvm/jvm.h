@@ -196,13 +196,14 @@ typedef enum jvm_obj_kind {
     JVM_OBJ_STRINGBUILDER = 7,
     JVM_OBJ_CHAR_ARRAY = 8,
     JVM_OBJ_SHORT_ARRAY = 9,
-    JVM_OBJ_LONG_ARRAY = 10
+    JVM_OBJ_LONG_ARRAY = 10,
+    JVM_OBJ_BOXED = 11
 } jvm_obj_kind_t;
 
 typedef struct jvm_obj {
     uint8_t kind;
     uint8_t marked;
-    uint8_t elem_atype; /* JVM_T_BYTE or JVM_T_BOOLEAN for JVM_OBJ_BYTE_ARRAY */
+    uint8_t elem_atype; /* JVM_T_* for JVM_OBJ_BYTE_ARRAY and JVM_OBJ_BOXED */
     const jvm_class_t *cls;
     char builtin_class[JVM_MAX_NAME_LEN]; /* class name, or element type name for REF_ARRAY */
     uint32_t count; /* field count, array length, or string byte length */
@@ -216,6 +217,7 @@ typedef struct jvm_obj {
         int16_t *shorts;
         int64_t *longs;
         uint32_t *refs;
+        int64_t boxed_val;
     } data;
 } jvm_obj_t;
 
