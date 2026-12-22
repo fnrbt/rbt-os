@@ -918,6 +918,52 @@ let backlightPwmPeriod rawclkHz hz =
     let period = (int64 clk + int64 (targetHz / 2)) / int64 targetHz
     if period > 0L then int period else 1
 
+// Backlight PWM register layout (Linux v7.0 intel_backlight.c):
+//   blcLayoutSptPch (1): SPT/KBP/CMP-V PCH — SBLC_PWM_PCH_CTL1 (0xC8250) +
+//                        packed SBLC_PWM_PCH_CTL2 (0xC8254, period[31:16] | duty[15:0]),
+//                        single controller 0, no 0xC8258 duty register.
+//   blcLayoutBxt    (2): CNP+/CMP, BXT/GLK, and DisplayVer >= 10 —
+//                        BXT_BLC_PWM_CTL/FREQ/DUTY at 0xC8250/54/58 + c*0x100.
+let blcLayoutSptPch = 1
+let blcLayoutBxt = 2
+
+let isGen9LpDid did =
+    match did with
+    | 0x0A84 | 0x1A84 | 0x1A85 | 0x5A84 | 0x5A85 | 0x3184 | 0x3185 -> true
+    | _ -> false
+
+let backlightLayout displayVer isCnpPch =
+    if displayVer >= 10 || isCnpPch then blcLayoutBxt
+    else blcLayoutSptPch
+
+let backlightLayoutOf did displayVer isCnpPch =
+    if displayVer >= 10 || isCnpPch || isGen9LpDid did then blcLayoutBxt
+    else blcLayoutSptPch
+
+// SOUTH_CHICKEN1 (0xC2000) bit 0 (SPT_PWM_GRANULARITY): 1 -> 16, 0 -> 128.
+let sptBacklightIncrement southChicken1 =
+    if (southChicken1 &&& 1) <> 0 then 16 else 128
+
+// Packed SBLC_PWM_PCH_CTL2 period = DIV_ROUND_CLOSEST(rawclk_hz, hz * inc),
+// clamped to the 16-bit hardware field [1, 0xFFFF].
+let sptBacklightPwmPeriod rawclkHz hz inc =
+    let targetHz = if hz > 0 then hz else 200
+    let clk = if rawclkHz > 0 then rawclkHz else 24000000
+    let step = if inc > 0 then inc else 128
+    let denom = int64 targetHz * int64 step
+    let period = (int64 clk + denom / 2L) / denom
+    if period < 1L then 1
+    elif period > 0xFFFFL then 0xFFFF
+    else int period
+
+let sptBacklightCtl2Freq ctl2 = (ctl2 >>> 16) &&& 0xFFFF
+let sptBacklightCtl2Duty ctl2 = ctl2 &&& 0xFFFF
+
+let sptBacklightCtl2Val period duty =
+    let p = if period < 1 then 1 elif period > 0xFFFF then 0xFFFF else period
+    let d = if duty < 0 then 0 elif duty > p then p else duty
+    (p <<< 16) ||| d
+
 // MBUS_ABOX*, BW_BUDDY*, and GEN11_CHICKEN_DCPR_2 exist only on ICL+ (DisplayVer >= 11).
 let hasMbusInit displayVer = displayVer >= 11
 
@@ -963,12 +1009,26 @@ let audioPowerWellIdx powerWells =
 let audioNeedsPowerWell powerWells pipe =
     powerWells = 3 && pipe = 0
 
+// Whether the platform's audio power well state bit is set in HSW_PWR_WELL_CTL2.
+// Returns false on unreadable MMIO (-1).
+let audioWellIsOn pwrCtl2 powerWells =
+    if pwrCtl2 = -1 then false
+    else ((pwrCtl2 >>> (2 * audioPowerWellIdx powerWells)) &&& 1) <> 0
+
+// Whether AUD_* register accesses (mdAudioOff / adSyncRate) are safe given
+// HSW_PWR_WELL_CTL2: rejects unreadable MMIO (-1) on all platforms and
+// requires PW_2 to be powered on pwSkl (3, Gen9).
+let audioWellReady pwrCtl2 powerWells =
+    if pwrCtl2 = -1 then false
+    elif powerWells = 3 then audioWellIsOn pwrCtl2 powerWells
+    else true
+
 // On Gen9..11, AUD_FREQ_CNTRL lives in the audio power well (PW_2 on SKL/KBL/CFL/CML,
 // PW_3 on TGL). Only capture BIOS AUD_FREQ_CNTRL while that well is powered and readable.
 let audioFreqCntrlShouldCapture displayVer pwrCtl2 powerWells =
     if displayVer >= 12 then true
-    elif displayVer < 9 || pwrCtl2 = -1 then false
-    else ((pwrCtl2 >>> (2 * audioPowerWellIdx powerWells)) &&& 1) <> 0
+    elif displayVer < 9 then false
+    else audioWellIsOn pwrCtl2 powerWells
 
 // AUD_FREQ_CNTRL (0x65900): Gen12+ uses AUD_FREQ_GEN12 (8T, PULLCLKS 0, BCLK 96 MHz).
 // Gen9..11 preserves and restores the firmware-initialized value (-1 = skip write).
@@ -1040,6 +1100,60 @@ let hdmiAudioCfgVal curCfg clk rate tmds =
     if n <> 0 then
         (v0 &&& ~~~nMask) ||| ((n >>> 12) <<< 20) ||| ((n &&& 0xFFF) <<< 4) ||| nProgEn
     else v0
+
+// Encode AUD_M_CTS_ENABLE (0x65028 + t*0x100) for HDMI (auto CTS, index = 0).
+let hdmiAudioMCtsVal curMCts =
+    let mProgEn = 1 <<< 20
+    let mValIndex = 1 <<< 21
+    curMCts &&& ~~~(mProgEn ||| mValIndex)
+
+// DisplayPort Audio Time Stamp (Maud/Naud) helpers (DP 1.2/1.4 section 2.2.5.3,
+// Linux v7.0 intel_audio.c hsw_audio_config_update):
+//   Maud / Naud = (512 * f_audio) / f_link_symbol_clock
+//   linkRateKHz is the 8b/10b symbol clock in kHz (162000/270000/540000/810000).
+let dpAudioNaudDefault = 32768
+
+let dpAudioMaud rate linkRateKHz naud =
+    if rate <= 0 || linkRateKHz <= 0 || naud <= 0 then 0
+    else
+        let denom = int64 linkRateKHz * 1000L
+        let m = (512L * int64 rate * int64 naud + denom / 2L) / denom
+        if m > 0L && m <= 0xFFFFFL then int m else 0
+
+// Encode AUD_CONFIG (0x65000 + t*0x100) for DP hardware Naud/Maud mode.
+let dpAudioCfgVal curCfg =
+    let nValIndex = 1 <<< 29
+    let nProgEn = 1 <<< 28
+    let nMask = (0xFF <<< 20) ||| (0xFFF <<< 4)
+    let pixMask = 0xF <<< 16
+    (curCfg &&& ~~~(nValIndex ||| pixMask ||| nMask ||| nProgEn)) ||| nValIndex
+
+// Encode AUD_CONFIG for DP with an optional software 20-bit Naud value.
+let dpAudioCfgValWithNaud curCfg naud =
+    let v0 = dpAudioCfgVal curCfg
+    if naud > 0 && naud <= 0xFFFFF then
+        v0 ||| (1 <<< 28) ||| ((naud >>> 12) <<< 20) ||| ((naud &&& 0xFFF) <<< 4)
+    else v0
+
+// Encode AUD_M_CTS_ENABLE (0x65028 + t*0x100) for DP hardware Maud mode:
+// set M_VALUE_INDEX (bit 21), clear M_PROG_ENABLE (bit 20) and stale CTS/Maud bits [19:0].
+let dpAudioMCtsVal curMCts =
+    let mMask = (1 <<< 21) ||| (1 <<< 20) ||| 0xFFFFF
+    (curMCts &&& ~~~mMask) ||| (1 <<< 21)
+
+// Encode AUD_M_CTS_ENABLE for DP with an optional software 20-bit Maud value.
+let dpAudioMCtsValWithMaud curMCts maud =
+    if maud > 0 && maud <= 0xFFFFF then
+        (dpAudioMCtsVal curMCts) ||| (1 <<< 20) ||| maud
+    else dpAudioMCtsVal curMCts
+
+// Encode AUD_CONFIG on codec disable: preserve HDMI (0) vs DP (1) index bit,
+// program N/Naud = 0 with N_PROG_ENABLE = 1 to halt audio timestamp generation.
+let audioOffCfgVal curCfg isDp =
+    let nValIndex = 1 <<< 29
+    let nProgEn = 1 <<< 28
+    let nMask = (0xFF <<< 20) ||| (0xFFF <<< 4)
+    (curCfg &&& ~~~(nValIndex ||| nMask)) ||| nProgEn ||| (if isDp then nValIndex else 0)
 
 let sklDdiBufTransSelect level = (level &&& 0xF) <<< 24
 let sklBalanceLegShift port = 8 + 3 * port

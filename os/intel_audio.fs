@@ -190,13 +190,27 @@ let adHdmiN (rate: int) (tmds: int) = IntelScanout.hdmiAudioN rate tmds
 // hsw_audio_config_update
 let private adConfigUpdate (a: DisplayAudio) (s: int) (t: int) =
     if moIsDp s = 1 then
-        // DP: time stamps, hardware Maud/Naud
-        mdRmw (regAudCfg t) (audCfgNValueIndex ||| audCfgPixClkMask ||| audCfgNMask ||| audCfgNProgEnable) audCfgNValueIndex
+        // DP: time stamps, hardware Maud/Naud (AUD_M_CTS_M_VALUE_INDEX = 1, M_PROG_ENABLE = 0)
+        let curCfg = intelRd ((regAudCfg t) * 1<regoff>)
+        if curCfg <> -1 then
+            intelWr ((regAudCfg t) * 1<regoff>) (IntelScanout.dpAudioCfgVal curCfg)
+            let curM = intelRd ((regAudMCts t) * 1<regoff>)
+            if curM <> -1 then
+                intelWr ((regAudMCts t) * 1<regoff>) (IntelScanout.dpAudioMCtsVal curM)
     else
         let cur = intelRd ((regAudCfg t) * 1<regoff>)
-        let v = IntelScanout.hdmiAudioCfgVal cur a.Clocks.[t] a.Rates.[t] a.Tmds.[t]
-        intelWr ((regAudCfg t) * 1<regoff>) v
-        mdRmw (regAudMCts t) (audMCtsProgEnable ||| audMCtsValueIndex) 0
+        if cur <> -1 then
+            let v = IntelScanout.hdmiAudioCfgVal cur a.Clocks.[t] a.Rates.[t] a.Tmds.[t]
+            intelWr ((regAudCfg t) * 1<regoff>) v
+            let curM = intelRd ((regAudMCts t) * 1<regoff>)
+            if curM <> -1 then
+                intelWr ((regAudMCts t) * 1<regoff>) (IntelScanout.hdmiAudioMCtsVal curM)
+
+// Guard AUD_* accesses on mdAudioOff / adSyncRate when HSW_PWR_WELL_CTL2 is
+// unreadable (-1) or when pwSkl PW_2 is powered down.
+let private adWellReady () =
+    let pwrCtl = intelRd (regPwrCtl * 1<regoff>)
+    IntelScanout.audioWellReady pwrCtl (mdI ()).PowerWells
 
 let private adNotify (a: DisplayAudio) (port: int) =
     endpointTrySend a.Wire.Send (adEvNotify ||| (port <<< 8)) |> ignore
@@ -264,12 +278,20 @@ let mdAudioOff (a: DisplayAudio) (s: int) =
     let mutable t = 0
     while t < 4 do
         if a.Slots.[t] = s then
-            mdRmw (regAudCfg t) (audCfgNValueIndex ||| audCfgNMask)
-                (audCfgNProgEnable ||| (if moIsDp s = 1 then audCfgNValueIndex else 0))
-            mdRmw regAudPinEldCpVld (audEldValid t) 0
-            adWaitVblank t
-            adWaitVblank t
-            mdRmw regAudPinEldCpVld (audOutEn t) 0
+            if adWellReady () then
+                let curCfg = intelRd ((regAudCfg t) * 1<regoff>)
+                if curCfg <> -1 then
+                    intelWr ((regAudCfg t) * 1<regoff>) (IntelScanout.audioOffCfgVal curCfg (moIsDp s = 1))
+                let curVld = intelRd (regAudPinEldCpVld * 1<regoff>)
+                if curVld <> -1 then
+                    intelWr (regAudPinEldCpVld * 1<regoff>) (curVld &&& ~~~(audEldValid t))
+                adWaitVblank t
+                adWaitVblank t
+                let curVld2 = intelRd (regAudPinEldCpVld * 1<regoff>)
+                if curVld2 <> -1 then
+                    intelWr (regAudPinEldCpVld * 1<regoff>) (curVld2 &&& ~~~(audOutEn t))
+            else
+                putS "[AUDIO] power well off, skipping AUD_* disable writes\n"
             a.Slots.[t] <- -1
             a.EldLength.[t] <- 0
             putS "[AUDIO] "
@@ -329,7 +351,8 @@ let private adRequest (a: DisplayAudio) (m: int) =
         let t = adTrOfPort a port
         if t >= 0 then
             a.Rates.[t] <- m >>> 12
-            adConfigUpdate a a.Slots.[t] t
+            if adWellReady () then
+                adConfigUpdate a a.Slots.[t] t
     elif kind = adGetEld then adReply a port (adTrOfPort a port)
 
 let mdAudioService (a: DisplayAudio) =
