@@ -647,6 +647,11 @@ void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps) {
     vm->a_unzip = must_intern(vm, "unzip");
     vm->a_takewhile = must_intern(vm, "takewhile");
     vm->a_dropwhile = must_intern(vm, "dropwhile");
+    vm->a_split = must_intern(vm, "split");
+    vm->a_seq = must_intern(vm, "seq");
+    vm->a_last = must_intern(vm, "last");
+    vm->a_nthtail = must_intern(vm, "nthtail");
+    vm->a_nth = must_intern(vm, "nth");
     vm->a_filtermap = must_intern(vm, "filtermap");
     vm->a_map = must_intern(vm, "map");
     vm->a_filter = must_intern(vm, "filter");
@@ -2832,6 +2837,45 @@ static int lists_validate_proper(const beam_term_t *heap, uint32_t heap_len,
         *out_len = len;
     }
     return BEAM_OK;
+}
+
+/* Overflow-safe element count for lists:seq(First, Last, Inc).
+ * Uses purely unsigned differences so signed 61-bit extremes never trigger UB. */
+static int lists_seq_count(int64_t first, int64_t last, int64_t inc,
+                           uint64_t *out_count) {
+    if (inc > 0) {
+        uint64_t step = (uint64_t)inc;
+        if (last >= first) {
+            uint64_t span = (uint64_t)last - (uint64_t)first;
+            *out_count = (span / step) + 1ULL;
+            return BEAM_OK;
+        }
+        uint64_t neg_span = (uint64_t)first - (uint64_t)last;
+        if (neg_span <= step) {
+            *out_count = 0ULL;
+            return BEAM_OK;
+        }
+        return BEAM_ERR_BAD_ARG;
+    }
+    if (inc < 0) {
+        uint64_t step = (uint64_t)(-(inc + 1)) + 1ULL;
+        if (first >= last) {
+            uint64_t span = (uint64_t)first - (uint64_t)last;
+            *out_count = (span / step) + 1ULL;
+            return BEAM_OK;
+        }
+        uint64_t neg_span = (uint64_t)last - (uint64_t)first;
+        if (neg_span <= step) {
+            *out_count = 0ULL;
+            return BEAM_OK;
+        }
+        return BEAM_ERR_BAD_ARG;
+    }
+    if (first == last) {
+        *out_count = 1ULL;
+        return BEAM_OK;
+    }
+    return BEAM_ERR_BAD_ARG;
 }
 
 /* Reverses a strictly private, freshly allocated cons spine in-place (zero
@@ -5198,6 +5242,252 @@ static bif_status_t dispatch_bif(beam_vm_t *vm, beam_proc_t **proc_io,
             proc->heap_top = base + need;
             *out_res = beam_make_boxed(BEAM_TT_TUPLE, tup_base);
             return BIF_DONE;
+        }
+        if (fun_atom == vm->a_split && arity == 2U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t n = beam_get_int(args[0]);
+            if (n < 0) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            beam_term_t saved[2] = { args[0], args[1] };
+            uint32_t len = 0U;
+            if (lists_validate_proper(proc->heap, proc->heap_top, saved[1], &len) != BEAM_OK ||
+                (uint64_t)n > (uint64_t)len) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            uint32_t k = (uint32_t)n;
+            if (k > (UINT32_MAX - 3U) / 2U) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            uint32_t need = 3U + 2U * k;
+            bif_status_t hst = bif_ensure_heap_saving_args(
+                vm, proc_io, args, 2U, saved, need, live_x, NULL,
+                out_exit_reason, out_is_crash);
+            if (hst != BIF_DONE) {
+                return hst;
+            }
+            proc = *proc_io;
+            uint32_t base = proc->heap_top;
+            if (base > proc->heap_cap || proc->heap_cap - base < need) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            beam_term_t cur = saved[1];
+            for (uint32_t i = 0U; i < k; i++) {
+                beam_term_t hd = BEAM_TERM_NIL, tl = BEAM_TERM_NIL;
+                if (beam_buf_list_hd(proc->heap, base, cur, &hd) != BEAM_OK ||
+                    beam_buf_list_tl(proc->heap, base, cur, &tl) != BEAM_OK) {
+                    *out_exit_reason = beam_make_atom(vm->a_badarg);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+                proc->heap[base + 2U * i] = hd;
+                proc->heap[base + 2U * i + 1U] =
+                    (i + 1U < k)
+                        ? beam_make_boxed(BEAM_TT_LIST, base + 2U * (i + 1U))
+                        : BEAM_TERM_NIL;
+                cur = tl;
+            }
+            uint32_t tup_base = base + 2U * k;
+            proc->heap[tup_base + 0U] = 2ULL;
+            proc->heap[tup_base + 1U] =
+                (k > 0U) ? beam_make_boxed(BEAM_TT_LIST, base) : BEAM_TERM_NIL;
+            proc->heap[tup_base + 2U] = cur;
+            proc->heap_top = base + need;
+            *out_res = beam_make_boxed(BEAM_TT_TUPLE, tup_base);
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_seq && (arity == 2U || arity == 3U)) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT ||
+                beam_term_tag(args[1]) != BEAM_TT_INT ||
+                (arity == 3U && beam_term_tag(args[2]) != BEAM_TT_INT)) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t first = beam_get_int(args[0]);
+            int64_t last = beam_get_int(args[1]);
+            int64_t inc = (arity == 3U) ? beam_get_int(args[2]) : 1LL;
+            uint64_t count = 0ULL;
+            if (lists_seq_count(first, last, inc, &count) != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (count == 0ULL) {
+                *out_res = BEAM_TERM_NIL;
+                return BIF_DONE;
+            }
+            if (count > (uint64_t)(UINT32_MAX / 2U)) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            uint32_t len = (uint32_t)count;
+            uint32_t need = 2U * len;
+            beam_term_t saved[3] = {
+                args[0],
+                args[1],
+                (arity == 3U) ? args[2] : beam_make_int(1)
+            };
+            bif_status_t hst = bif_ensure_heap_saving_args(
+                vm, proc_io, args, arity, saved, need, live_x, NULL,
+                out_exit_reason, out_is_crash);
+            if (hst != BIF_DONE) {
+                return hst;
+            }
+            proc = *proc_io;
+            uint32_t base = proc->heap_top;
+            if (base > proc->heap_cap || proc->heap_cap - base < need) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t cur = first;
+            for (uint32_t i = 0U; i < len; i++) {
+                proc->heap[base + 2U * i] = beam_make_int(cur);
+                proc->heap[base + 2U * i + 1U] =
+                    (i + 1U < len)
+                        ? beam_make_boxed(BEAM_TT_LIST, base + 2U * (i + 1U))
+                        : BEAM_TERM_NIL;
+                if (i + 1U < len) {
+                    cur = (int64_t)((uint64_t)cur + (uint64_t)inc);
+                }
+            }
+            proc->heap_top = base + need;
+            *out_res = beam_make_boxed(BEAM_TT_LIST, base);
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_last && arity == 1U) {
+            beam_term_t cur = args[0];
+            if (beam_term_tag(cur) != BEAM_TT_LIST) {
+                *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            uint32_t steps = 0U;
+            uint32_t max_steps = (proc->heap_top / 2U) + 1U;
+            beam_term_t hd = BEAM_TERM_NIL;
+            beam_term_t tl = BEAM_TERM_NIL;
+            for (;;) {
+                if (beam_term_tag(cur) != BEAM_TT_LIST || steps >= max_steps) {
+                    *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+                if (beam_buf_list_hd(proc->heap, proc->heap_top, cur, &hd) != BEAM_OK ||
+                    beam_buf_list_tl(proc->heap, proc->heap_top, cur, &tl) != BEAM_OK) {
+                    *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+                if (tl == BEAM_TERM_NIL) {
+                    *out_res = hd;
+                    return BIF_DONE;
+                }
+                cur = tl;
+                steps++;
+            }
+        }
+        if (fun_atom == vm->a_nthtail && arity == 2U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t n = beam_get_int(args[0]);
+            if (n < 0) {
+                *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            beam_term_t cur = args[1];
+            if (n == 0) {
+                if (cur == BEAM_TERM_NIL || beam_term_tag(cur) == BEAM_TT_LIST) {
+                    *out_res = cur;
+                    return BIF_DONE;
+                }
+                *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            uint32_t steps = 0U;
+            uint32_t max_steps = (proc->heap_top / 2U) + 1U;
+            while (n > 0) {
+                if (beam_term_tag(cur) != BEAM_TT_LIST || steps >= max_steps) {
+                    *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+                beam_term_t tl = BEAM_TERM_NIL;
+                if (beam_buf_list_tl(proc->heap, proc->heap_top, cur, &tl) != BEAM_OK) {
+                    *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+                cur = tl;
+                n--;
+                steps++;
+            }
+            *out_res = cur;
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_nth && arity == 2U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t n = beam_get_int(args[0]);
+            if (n < 1) {
+                *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            beam_term_t cur = args[1];
+            uint32_t steps = 0U;
+            uint32_t max_steps = (proc->heap_top / 2U) + 1U;
+            for (;;) {
+                if (beam_term_tag(cur) != BEAM_TT_LIST || steps >= max_steps) {
+                    *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+                if (n == 1) {
+                    beam_term_t hd = BEAM_TERM_NIL;
+                    if (beam_buf_list_hd(proc->heap, proc->heap_top, cur, &hd) != BEAM_OK) {
+                        *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                        *out_is_crash = 1;
+                        return BIF_FAIL_EXIT;
+                    }
+                    *out_res = hd;
+                    return BIF_DONE;
+                }
+                beam_term_t tl = BEAM_TERM_NIL;
+                if (beam_buf_list_tl(proc->heap, proc->heap_top, cur, &tl) != BEAM_OK) {
+                    *out_exit_reason = beam_make_atom(vm->a_function_clause);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+                cur = tl;
+                n--;
+                steps++;
+            }
         }
         /* Unknown lists:* function -> fail closed with cap_denied. */
         vm->stats.cap_denials++;
