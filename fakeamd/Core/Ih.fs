@@ -39,18 +39,22 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
     let mutable dropped = 0L
     let cntl () = r.[Osssys.IH_RB_CNTL]
     let enabled () = cntl () &&& 1u <> 0u && cntl () &&& (1u <<< 17) <> 0u
-    let ringSize () = 4u <<< int ((cntl () >>> 1) &&& 0x1Fu)        // RB_SIZE = log2(dwords)
+    let ringSize () =
+        // Offset fields use mask 0x3FFFC (max 256 KiB); require power-of-two size in [64 B, 256 KiB].
+        let bits = int ((cntl () >>> 1) &&& 0x1Fu)
+        if bits < 4 || bits > 16 then 0u else 4u <<< bits
     let ringBase () = (uint64 r.[Osssys.IH_RB_BASE] <<< 8) ||| (uint64 (r.[Osssys.IH_RB_BASE_HI] &&& 0xFFu) <<< 40)
     let wbAddr () = uint64 (r.[Osssys.IH_RB_WPTR_ADDR_LO] &&& 0xFFFFFFFCu) ||| (uint64 (r.[Osssys.IH_RB_WPTR_ADDR_HI] &&& 0xFFFFu) <<< 32)
     let rptr () = r.[Osssys.IH_RB_RPTR] &&& 0x3FFFCu
     let ihUnread (rptrVal: uint32) =
         let size = ringSize ()
-        if size >= 64u then ((rptrVal &&& 0x3FFFCu) % size) <> (wptr % size)
-        else (rptrVal &&& 0x3FFFCu) <> wptr
+        size >= 64u && ((rptrVal &&& 0x3FFFCu) % size) <> (wptr % size)
     let wptrReg () = wptr ||| (if overflow then 1u else 0u)
     let raise () = ctx.Host.RaiseVector 0
     let writeback () =
-        if cntl () &&& (1u <<< 8) <> 0u then mem.Write32(wbAddr (), wptrReg ())
+        if cntl () &&& (1u <<< 8) <> 0u then
+            let wb = wbAddr ()
+            if wb <> 0UL then mem.Write32(wb, wptrReg ())
     let entry = Array.zeroCreate<byte> 32
 
     member _.Posted = posted
@@ -61,32 +65,34 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
         if not (enabled ()) then dropped <- dropped + 1L
         else
             let size = ringSize ()
-            let rptrMod = if size >= 64u then rptr () % size else rptr ()
-            let cur = if size >= 64u then wptr % size else wptr
-            let next = (cur + 32u) % size
-            if next = rptrMod then
-                // ring full: set RB_OVERFLOW (if WPTR_OVERFLOW_ENABLE) and drops
-                if cntl () &&& (1u <<< 16) <> 0u then overflow <- true
-                dropped <- dropped + 1L
-                writeback ()
-                raise ()
+            if size < 64u then dropped <- dropped + 1L
             else
-                let ts = uint64 (ctx.Clock.NowNs() / 40L)        // 25 MHz GPU timestamp
-                let s = Span(entry)
-                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(0), uint32 (iv.Client &&& 0xFF) ||| (uint32 (iv.Src &&& 0xFF) <<< 8) ||| (uint32 (iv.RingId &&& 0xFF) <<< 16) ||| (uint32 (iv.Vmid &&& 0xF) <<< 24) ||| (uint32 (iv.VmidSrc &&& 1) <<< 31))
-                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(4), uint32 ts)
-                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(8), uint32 (ts >>> 32) &&& 0xFFFFu)
-                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(12), uint32 (iv.Pasid &&& 0xFFFF))
-                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(16), iv.Data0)
-                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(20), iv.Data1)
-                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(24), iv.Data2)
-                BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(28), iv.Data3)
-                mem.Write(ringBase () + uint64 cur, entry, 0, 32) |> ignore
-                wptr <- next
-                r.[Osssys.IH_RB_WPTR] <- wptrReg ()
-                posted <- posted + 1L
-                writeback ()
-                raise ()
+                let rptrMod = rptr () % size
+                let cur = wptr % size
+                let next = (cur + 32u) % size
+                if next = rptrMod then
+                    // ring full: set RB_OVERFLOW (if WPTR_OVERFLOW_ENABLE) and drops
+                    if cntl () &&& (1u <<< 16) <> 0u then overflow <- true
+                    dropped <- dropped + 1L
+                    writeback ()
+                    raise ()
+                else
+                    let ts = uint64 (ctx.Clock.NowNs() / 40L)        // 25 MHz GPU timestamp
+                    let s = Span(entry)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(0), uint32 (iv.Client &&& 0xFF) ||| (uint32 (iv.Src &&& 0xFF) <<< 8) ||| (uint32 (iv.RingId &&& 0xFF) <<< 16) ||| (uint32 (iv.Vmid &&& 0xF) <<< 24) ||| (uint32 (iv.VmidSrc &&& 1) <<< 31))
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(4), uint32 ts)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(8), uint32 (ts >>> 32) &&& 0xFFFFu)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(12), uint32 (iv.Pasid &&& 0xFFFF))
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(16), iv.Data0)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(20), iv.Data1)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(24), iv.Data2)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(28), iv.Data3)
+                    mem.Write(ringBase () + uint64 cur, entry, 0, 32) |> ignore
+                    wptr <- next
+                    r.[Osssys.IH_RB_WPTR] <- wptrReg ()
+                    posted <- posted + 1L
+                    writeback ()
+                    raise ()
 
     /// The PASID the driver bound to (vmid, hub) through IH_VMID_n_LUT[_MM].
     member _.PasidOf(vmid: int, mmhub: bool) =

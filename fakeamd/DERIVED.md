@@ -729,6 +729,38 @@ Wave 15 extends `fakeamd/Core/Navi22.fs`, `fakeamd/Tests/Program.fs` and
     and unmapped poll deferral) across paused `runSdmaIb` and nested
     `resumeIbStack`, `Reset()`, and cold 3-arg silence.
 
+Wave 16 extends `fakeamd/Core/Ih.fs`, `fakeamd/Tests/Program.fs` and
+`fakeamd/DERIVED.md` while keeping the default 3-arg `Navi22` constructor and
+`--chip navi22` invocation cold:
+- **`Ih4` `RB_SIZE` bounds clamping & `wbAddr <> 0UL` safety guard (`fakeamd/Core/Ih.fs`)**:
+  - Audited `Ih4` against `Navi22.ihRingSizeOf`, `ihUnread`, `ihWriteback` and
+    `postIvToRing` (all already guarded in `Navi22.fs`).
+  - Clamped `Ih4.ringSize ()` to `[4..16]` (returning `0u` outside `[64 B, 256 KiB]`,
+    preventing sub-64B ring corruption and the `RB_SIZE = 30` divide-by-zero),
+    required `size >= 64u` in `ihUnread` (suppressing spurious `RPTR_REARM` on
+    invalid `RB_SIZE`), dropped IVs cleanly in `Ih4.Post` when `size < 64u`,
+    and added `wb <> 0UL` guard in `Ih4.writeback ()` so `WPTR_WRITEBACK_ENABLE`
+    with a zero writeback address cannot clobber physical address `0`.
+  - Extended `testVegaWraparoundRegressions` (run for both `raven` and `picasso`)
+    to cover `wbAddr = 0UL` safety, invalid `RB_SIZE` shifts
+    `{0, 3, 17, 30, 31}` (drop + silent `RPTR_REARM`), and valid boundary sizes
+    `4` (64B wrap/overflow/rearm) and `16` (256 KiB top-slot wrap to 0 & rearm).
+- **Simultaneous fault & `CRASH_ON_RETRY` stress (`fakeamd/Tests/Program.fs`)**:
+  - Added `testNavi22SimultaneousFaultAndCrashOnRetryStress` covering:
+    - `CP_HQD_ACTIVE` (`0 -> 1`, empty ring, paused-IB clear, remap recovery)
+      and `KIQ` `MAP_QUEUES` / `UNMAP_QUEUES` re-map with unmapped
+      `CP_HQD_PQ_RPTR_REPORT_ADDR` (VMID 4), keeping KIQ itself unfaulted.
+    - Simultaneous `SDMA0` (VMID 1) and `CP` (VMID 3 IB + VMID 0 GART
+      `CP_RB0_RPTR_ADDR`) unmapped `RPTR` writeback combined with an IB packet
+      fault: verifies first-fault address preservation, `MORE_FAULTS` bit 0
+      latching on the second fault IV, halted trailing packets, remap +
+      `GCVM_INVALIDATE_ENG0_REQ` + fault-latch clear recovery.
+    - `GCVM_L2_PROTECTION_FAULT_CNTL.CRASH_ON_RETRY = 1` across `SDMA0`, `CP`,
+      and `MEC` HQD `RPTR` writeback and `WPTR_POLL_ADDR` read faults: verifies
+      routing to IH ring 0 (without `RETRY`/`RW` source-data bits), IH ring 1
+      silence, `MORE_FAULTS` bit 0 latching, dynamic flip back to
+      `CRASH_ON_RETRY = 0` restoring IH ring 1 retry routing, and `Reset()`.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
