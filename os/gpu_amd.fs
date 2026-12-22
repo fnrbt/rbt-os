@@ -223,3 +223,117 @@ let amdProbeNavi22 bdf regs (bar0Bytes: int64<bytes>) (bar2Bytes: int64<bytes>) 
             else
                 let vramBytes = u32ToI64 vramMiB * 1048576L<bytes>
                 struct (true, vramBytes, vramBytes - 65536L<bytes>, c2p81 <> 0)
+
+// Pure read-only amdgpu_discovery binary checksum and IP table validator for
+// Navi 22 VRAM TMR (Linux discovery.h v4 / amdgpu_discovery.c). No writes and
+// zero module-level mutables.
+let private amdDiscoveryChecksum (baseP: KPtr) off len =
+    let mutable sum = 0
+    let mutable i = 0
+    while i < len do
+        sum <- sum + (kRd8 baseP ((off + i) * 1<bytes>) &&& 0xFF)
+        i <- i + 1
+    sum &&& 0xFFFF
+
+let private amdDiscoveryOptTable (baseP: KPtr) size entry signature minSize fixedSize =
+    let off = kRd16 baseP (entry * 1<bytes>) &&& 0xFFFF
+    if off = 0 then struct (true, 0, 0)
+    elif off < 60 || off > size || minSize > size - off || kRd32 baseP (off * 1<bytes>) <> signature then
+        struct (false, 0, 0)
+    else
+        let len = if fixedSize > 0 then fixedSize else kRd32 baseP ((off + 8) * 1<bytes>)
+        let expected = kRd16 baseP ((entry + 2) * 1<bytes>) &&& 0xFFFF
+        if len < minSize || len > size - off || expected <> amdDiscoveryChecksum baseP off len then
+            struct (false, 0, 0)
+        else
+            struct (true, off, off + len)
+
+let private amdDiscoveryRangesOverlap aStart aStop bStart bStop =
+    aStart < bStop && bStart < aStop
+
+/// Validates a Navi 22 amdgpu_discovery binary in VRAM at baseP (bounded by
+/// min(maxLen, 10240)). Returns struct (valid, ipCount).
+let amdValidateNavi22DiscoveryTable (baseP: KPtr) (maxLen: int) =
+    let cap = if maxLen > 10240 then 10240 else maxLen
+    if kIsNull baseP || cap < 60 || kRd32 baseP 0<bytes> <> 0x28211407 then
+        struct (false, 0)
+    else
+        let size = kRd16 baseP 10<bytes> &&& 0xFFFF
+        let binSum = kRd16 baseP 8<bytes> &&& 0xFFFF
+        if size < 60 || size > cap || binSum <> amdDiscoveryChecksum baseP 10 (size - 10) then
+            struct (false, 0)
+        else
+            let table = kRd16 baseP 12<bytes> &&& 0xFFFF
+            if table < 60 || table + 80 > size || kRd32 baseP (table * 1<bytes>) <> 0x53445049 then
+                struct (false, 0)
+            else
+                let version = kRd16 baseP ((table + 4) * 1<bytes>) &&& 0xFFFF
+                let length = kRd16 baseP ((table + 6) * 1<bytes>) &&& 0xFFFF
+                let numDies = kRd16 baseP ((table + 12) * 1<bytes>) &&& 0xFFFF
+                let ipSum = kRd16 baseP 14<bytes> &&& 0xFFFF
+                let limit = table + length
+                if version < 1 || version > 4 || length < 84 || length > size - table ||
+                   numDies <> 1 || ipSum <> amdDiscoveryChecksum baseP table length then
+                    struct (false, 0)
+                else
+                    let struct (gcOk, gcStart, gcStop) = amdDiscoveryOptTable baseP size 20 0x4347 12 0
+                    let struct (hvOk, hvStart, hvStop) = amdDiscoveryOptTable baseP size 28 0x56524148 136 136
+                    let struct (vcnOk, vcnStart, vcnStop) = amdDiscoveryOptTable baseP size 36 0x004E4356 12 0
+                    let noOverlap =
+                        not (amdDiscoveryRangesOverlap table limit gcStart gcStop ||
+                             amdDiscoveryRangesOverlap table limit hvStart hvStop ||
+                             amdDiscoveryRangesOverlap table limit vcnStart vcnStop ||
+                             amdDiscoveryRangesOverlap gcStart gcStop hvStart hvStop ||
+                             amdDiscoveryRangesOverlap gcStart gcStop vcnStart vcnStop ||
+                             amdDiscoveryRangesOverlap hvStart hvStop vcnStart vcnStop)
+                    if not (gcOk && hvOk && vcnOk && noOverlap) then struct (false, 0)
+                    else
+                        let die = kRd16 baseP ((table + 16) * 1<bytes>) &&& 0xFFFF
+                        if die < table + 80 || die + 4 > limit || (kRd16 baseP (die * 1<bytes>) &&& 0xFFFF) <> 0 then
+                            struct (false, 0)
+                        else
+                            let stride = if version = 4 && (kRd8 baseP ((table + 78) * 1<bytes>) &&& 1) <> 0 then 8 else 4
+                            let ipCount = kRd16 baseP ((die + 2) * 1<bytes>) &&& 0xFFFF
+                            let mutable pos = die + 4
+                            let mutable idx = 0
+                            let mutable ok = true
+                            let mutable seenGc = false
+                            let mutable seenMp0 = false
+                            while ok && idx < ipCount do
+                                if pos + 8 > limit then ok <- false
+                                else
+                                    let numBase = kRd8 baseP ((pos + 3) * 1<bytes>) &&& 0xFF
+                                    let next = pos + 8 + stride * numBase
+                                    if next > limit then ok <- false
+                                    else
+                                        let inst = kRd8 baseP ((pos + 2) * 1<bytes>) &&& 0xFF
+                                        if inst = 0 then
+                                            let hwId = kRd16 baseP (pos * 1<bytes>) &&& 0xFFFF
+                                            let maj = kRd8 baseP ((pos + 4) * 1<bytes>) &&& 0xFF
+                                            let minv = kRd8 baseP ((pos + 5) * 1<bytes>) &&& 0xFF
+                                            let rev = kRd8 baseP ((pos + 6) * 1<bytes>) &&& 0xFF
+                                            if hwId = 11 then
+                                                if seenGc || numBase = 0 || maj <> 10 || minv <> 3 || rev <> 2 then ok <- false
+                                                else seenGc <- true
+                                            elif hwId = 255 then
+                                                if seenMp0 || numBase = 0 || maj <> 11 || minv <> 0 || rev <> 11 then ok <- false
+                                                else
+                                                    let first = kRd32 baseP ((pos + 8) * 1<bytes>)
+                                                    let base0 = if stride = 8 then first &&& 0x3FFFFFFF else first
+                                                    if base0 <> 0x16000 then ok <- false
+                                                    else seenMp0 <- true
+                                        pos <- next
+                                idx <- idx + 1
+                            if ok && seenGc && seenMp0 then struct (true, ipCount)
+                            else struct (false, 0)
+
+/// Read-only Navi 22 probe including VRAM amdgpu_discovery checksum/IP table
+/// validation at caller-supplied mapped TMR address tmrKva.
+/// Returns struct (valid, vramBytes, tmrOffsetBytes, sosAlive, ipCount).
+let amdProbeNavi22Table bdf regs (tmrKva: KPtr) (bar0Bytes: int64<bytes>) (bar2Bytes: int64<bytes>) (bar5Bytes: int64<bytes>) =
+    let struct (ok, vramBytes, tmrOff, sosAlive) = amdProbeNavi22 bdf regs bar0Bytes bar2Bytes bar5Bytes
+    if not ok || kIsNull tmrKva then struct (false, 0L<bytes>, 0L<bytes>, false, 0)
+    else
+        let struct (tblOk, ipCount) = amdValidateNavi22DiscoveryTable tmrKva 10240
+        if not tblOk then struct (false, 0L<bytes>, 0L<bytes>, false, 0)
+        else struct (true, vramBytes, tmrOff, sosAlive, ipCount)

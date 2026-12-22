@@ -448,6 +448,43 @@ Wave 8 extends `fakeamd/Core/Navi22.fs` while preserving the cold default 3-arg
     (`GCVM_L2_STATUS`, `GRBM_STATUS`, `CP_STAT`). `Reset()` clears
     `configRegs`, `contextRegs`, and `CpDispatches`.
 
+Wave 9 extends `fakeamd/Core/Navi22.fs` and `os/gpu_amd.fs` while preserving
+the cold default 3-arg `Navi22` constructor and default `--chip navi22` native
+invocation:
+- **GFX10 CP `Gfx9.fs` / `nvd.h` parity**:
+  - `SET_UCONFIG_REG` (`0x79`, base `0xC000`): added upper-bound validation
+    against `PACKET3_SET_UCONFIG_REG_END` (`0xC400` in `nvd.h`), reporting and
+    faulting on `regBase + cnt > 0xC400` as well as `cnt = 0`.
+  - `COND_WRITE` (`0x45`, 9 dwords): evaluates unsigned comparison `func`
+    (`dw1[2:0]`, rejecting `func = 7`) on `(polled & mask)` vs `(ref & mask)`
+    from register (`poll_space = 0`) or memory (`poll_space = 1`, `dw1` bit 4),
+    and writes `dw8` to register (`write_space = 0`) or memory
+    (`write_space = 1`, `dw1` bit 8) only when the test succeeds (never stalls
+    when false; faults on invalid length/func or GFXHUB read/write faults).
+  - `PFP_SYNC_ME` (`0x42`) and cache-sync no-op parity with `Gfx9.fs`: accepts
+    opcodes `0x11`, `0x12`, `0x42`, `0x43`, `0x46`, `0x4A`, `0x58`, `0x80`,
+    `0x81`, `0x83`, `0x84`, `0x85`, `0x86`, `0x88`, `0x8B`, `0x90`, `0x98`,
+    `0xA0`, and `0xD7` as in-order coherent no-ops without faulting or logging
+    unsupported opcodes.
+- **SDMA v5.2 `Sdma4.fs` parity**:
+  - `SDMA_OP_DUMMY_TRAP` (`16u`, 1 dword): consumes 1 dword cleanly without
+    incrementing `SdmaTraps` or posting an IH interrupt.
+  - `SDMA_OP_POLL_REGMEM` (`8u`) `HDP_FLUSH` (header bit 26): in register-poll
+    mode (`memPoll = 0`), writes `refv` (`dw3`) to byte offset `dw2 & ~3`
+    before reading `dw1 & ~3`; in memory-poll mode (`memPoll = 1`), ignores
+    bit 26 (matching `Sdma4.fs`).
+  - Verified `SDMA1` (instance 1) ring/doorbell/trap smoke parity including
+    independent `SDMA1_UCODE_DATA` gating, `IH_CLIENTID_SDMA1` (`0x09`) /
+    `SDMA1_5_0_SRCID_SDMA_TRAP` (`224`) IV delivery, `SDMA1` idle status bit,
+    and isolation from `SDMA0`.
+- **rbt-os read-only Navi 22 discovery table validator (`os/gpu_amd.fs`)**:
+  - Added `amdValidateNavi22DiscoveryTable` and `amdProbeNavi22Table` with zero
+    new module-level mutables and strictly read-only `kRd8`/`kRd16`/`kRd32`
+    accesses validating the `amdgpu_discovery` binary header, 16-bit byte
+    checksum, single-die IP table checksum, optional GC/harvest/VCN table
+    signatures/checksums/non-overlap, and Navi 22 GC `10.3.2` + MP0 `11.0.11`
+    (`base0 = 0x16000`) entries (matching `DiscoveryBinary.validateNavi22`).
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
