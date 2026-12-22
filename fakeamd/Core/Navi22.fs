@@ -852,6 +852,16 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             host.DmaRead(phys, dst, dstOff, len)
         else
             false
+    let canWritePhys (phys: uint64) (len: int) =
+        if len = 0 then true
+        elif phys < vramSize && uint64 len <= vramSize - phys then
+            match vram with
+            | Some m -> phys <= m.Size && uint64 len <= m.Size - phys
+            | None -> false
+        elif phys >= vramSize then
+            true
+        else
+            false
     let writePhysBytes (phys: uint64) (src: byte[]) (srcOff: int) (len: int) =
         if len = 0 then true
         elif phys < vramSize && uint64 len <= vramSize - phys then
@@ -892,10 +902,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         size >= 64u && ((rptrVal &&& 0x3FFFCu) % size) <> (r.Wptr % size)
     let ihPasidOf (vmid: int) =
         int (ihRegs.[ossReg (Navi22Regs.IH_VMID_0_LUT + (vmid &&& 0xF))] &&& 0xFFFFu)
-    let ihWriteback (r: IhRingState) =
+    let ihWriteback (ringIdx: int) (r: IhRingState) =
         if r.HasWptrWb && (ihCntlOf r &&& (1u <<< 8)) <> 0u then
             let wb = ihWbAddr ()
-            if wb <> 0UL then writePhysU32 wb (ihWptrRegOf r) |> ignore
+            if wb <> 0UL && not (writePhysU32 wb (ihWptrRegOf r)) then
+                report ($"IH ring {ringIdx} wptr writeback fault addr=0x{wb:x}")
     let postIvToRing (ringIdx: int) (client: int) (src: int) (ringId: int) (vmid: int) (d0: uint32) (d1: uint32) (d2: uint32) (d3: uint32) =
         if ringIdx < 0 || ringIdx >= ihRings.Length then false
         else
@@ -918,7 +929,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         if ihCntlOf r &&& (1u <<< 16) <> 0u then r.Overflow <- true
                         r.Dropped <- r.Dropped + 1L
                         ihRegs.[r.WptrReg] <- ihWptrRegOf r
-                        ihWriteback r
+                        ihWriteback ringIdx r
                         host.RaiseVector 0
                         true
                     else
@@ -945,7 +956,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             r.Wptr <- next
                             ihRegs.[r.WptrReg] <- ihWptrRegOf r
                             r.Posted <- r.Posted + 1L
-                            ihWriteback r
+                            ihWriteback ringIdx r
                             host.RaiseVector 0
                             true
     let notifyIrq (client: int) (src: int) (ringId: int) (vmid: int) (d0: uint32) (d1: uint32) (d2: uint32) (d3: uint32) =
@@ -1103,7 +1114,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 | Some phys -> writePhysBytes phys src srcOff len
                 | None -> false
             else
-                // Two-phase translate-then-write so a fault on a later page leaves earlier pages untouched.
+                // Two-phase translate/bounds-check then write (with rollback on phys-write failure)
+                // so a fault or failed write on a later page leaves earlier pages untouched.
                 let pageCount = int ((int64 firstOff + int64 len + 4095L) >>> 12)
                 let segs = Array.zeroCreate<struct (uint64 * int * int)> pageCount
                 let mutable left = len
@@ -1114,18 +1126,29 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 while ok && left > 0 do
                     let chunk = min left (4096 - int (cur &&& 0xFFFUL))
                     match translateVmid vmid cur true latchFault with
-                    | Some phys ->
+                    | Some phys when canWritePhys phys chunk ->
                         segs.[i] <- struct (phys, off, chunk)
                         i <- i + 1
                         cur <- cur + uint64 chunk
                         off <- off + chunk
                         left <- left - chunk
-                    | None -> ok <- false
+                    | _ -> ok <- false
                 if ok then
+                    let backups = Array.zeroCreate<byte[]> (i - 1)
                     let mutable j = 0
                     while ok && j < i do
                         let struct (phys, sOff, chunk) = segs.[j]
+                        if j < i - 1 then
+                            let prev = Array.zeroCreate<byte> chunk
+                            if readPhysBytes phys prev 0 chunk then
+                                backups.[j] <- prev
                         ok <- writePhysBytes phys src sOff chunk
+                        if not ok then
+                            for k = j - 1 downto 0 do
+                                let prev = backups.[k]
+                                if not (isNull prev) then
+                                    let struct (pPhys, _, pChunk) = segs.[k]
+                                    writePhysBytes pPhys prev 0 pChunk |> ignore
                         j <- j + 1
                 ok
     let readMcU32V (vmid: int) (mcAddr: uint64) (latchFault: bool) =

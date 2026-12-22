@@ -283,20 +283,43 @@ type VmView(hub: VmHub, mem: PhysMem, vmid: int) =
     member this.WriteBytes(va: uint64, buf: byte[], off: int, len: int) : bool =
         if len < 0 || off < 0 || off > buf.Length || len > buf.Length - off || (len > 0 && va > System.UInt64.MaxValue - uint64 (len - 1)) then
             false
+        elif len = 0 then
+            true
         else
-            let mutable ok = true
-            let mutable done' = 0
-            while done' < len do
-                let a = va + uint64 done'
-                let n = min (len - done') (int (0x1000UL - (a &&& 0xFFFUL)))
-                match hub.Translate(vmid, a, true) with
-                | Phys p -> if not (mem.Write(p, buf, off + done', n)) then ok <- false
+            let firstOff = int (va &&& 0xFFFUL)
+            if len <= 4096 - firstOff then
+                match hub.Translate(vmid, va, true) with
+                | Phys p -> mem.Write(p, buf, off, len)
                 | Fault why ->
                     lastFault <- why
-                    hub.LatchFault(vmid, a, true)
-                    ok <- false
-                done' <- done' + n
-            ok
+                    hub.LatchFault(vmid, va, true)
+                    false
+            else
+                // Two-phase translate-then-write so a fault on a later page leaves earlier pages untouched.
+                let pageCount = int ((int64 firstOff + int64 len + 4095L) >>> 12)
+                let segs = Array.zeroCreate<struct (uint64 * int * int)> pageCount
+                let mutable done' = 0
+                let mutable i = 0
+                let mutable ok = true
+                while ok && done' < len do
+                    let a = va + uint64 done'
+                    let n = min (len - done') (int (0x1000UL - (a &&& 0xFFFUL)))
+                    match hub.Translate(vmid, a, true) with
+                    | Phys p ->
+                        segs.[i] <- struct (p, off + done', n)
+                        i <- i + 1
+                        done' <- done' + n
+                    | Fault why ->
+                        lastFault <- why
+                        hub.LatchFault(vmid, a, true)
+                        ok <- false
+                if ok then
+                    let mutable j = 0
+                    while ok && j < i do
+                        let struct (p, sOff, n) = segs.[j]
+                        ok <- mem.Write(p, buf, sOff, n)
+                        j <- j + 1
+                ok
     member this.Read32(va: uint64) =
         let b = Array.zeroCreate<byte> 4
         this.ReadBytes(va, b, 0, 4) |> ignore
