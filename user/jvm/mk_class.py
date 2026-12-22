@@ -8075,6 +8075,336 @@ def build_wave19_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave20_test() -> bytes:
+    """Wave 20: StringBuilder.<init>(String), <init>(I), capacity(), ensureCapacity(I)."""
+    cb = ClassBuilder("Wave20Test")
+
+    def emit_str_chars(c: CodeBuilder, code_units: list[int]) -> None:
+        c.new("java/lang/StringBuilder").op(OP_DUP)
+        c.invokespecial("java/lang/StringBuilder", "<init>", "()V")
+        for cu in code_units:
+            c.ldc_int(cu).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+        c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+
+    def emit_build_4096_str(c: CodeBuilder, local_idx: int, label_prefix: str) -> None:
+        c.ldc_str("a").u1(OP_ASTORE, local_idx)
+        c.iconst(0).u1(OP_ISTORE, local_idx + 1)
+        c.label(f"{label_prefix}_dbl")
+        c.u1(OP_ILOAD, local_idx + 1).ldc_int(12).branch(OP_IF_ICMPGE, f"{label_prefix}_done")
+        c.u1(OP_ALOAD, local_idx).u1(OP_ALOAD, local_idx)
+        c.invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;")
+        c.u1(OP_ASTORE, local_idx)
+        c.iinc(local_idx + 1, 1)
+        c.branch(OP_GOTO, f"{label_prefix}_dbl")
+        c.label(f"{label_prefix}_done")
+
+    # 1. sbInitStringTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    # Empty string: lazy 0 capacity, length 0, append grows to 64
+    c.new("java/lang/StringBuilder").op(OP_DUP).ldc_str("")
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V")
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I").branch(OP_IFNE, "fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").branch(OP_IFNE, "fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).ldc_str("ok")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I")
+    c.ldc_int(64).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("ok").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+
+    # Non-empty string + mutation does not alias original String
+    c.ldc_str("hello").op(OP_ASTORE_1)
+    c.new("java/lang/StringBuilder").op(OP_DUP).op(OP_ALOAD_1)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V")
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I")
+    c.iconst(5).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I")
+    c.ldc_int(64).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).ldc_str("!")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.op(OP_ALOAD_0).iconst(0).ldc_int(ord('H'))
+    c.invokevirtual("java/lang/StringBuilder", "setCharAt", "(IC)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("Hello!").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_1).ldc_str("hello")
+    c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+
+    # Multibyte MUTF-8 string ("a\u00e9\u20ac": 6 bytes, 3 UTF-16 code units)
+    emit_str_chars(c, [ord('a'), 0x00E9, 0x20AC])
+    c.op(OP_ASTORE_1)
+    c.new("java/lang/StringBuilder").op(OP_DUP).op(OP_ALOAD_1)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V")
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I")
+    c.iconst(3).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I")
+    c.ldc_int(64).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(1).invokevirtual("java/lang/StringBuilder", "charAt", "(I)C")
+    c.ldc_int(0x00E9).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(2).invokevirtual("java/lang/StringBuilder", "charAt", "(I)C")
+    c.ldc_int(0x20AC).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.op(OP_ALOAD_1).invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+
+    # Exact max 4096-byte string
+    emit_build_4096_str(c, 2, "w20_s4k")
+    c.new("java/lang/StringBuilder").op(OP_DUP).op(OP_ALOAD_2)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V")
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I")
+    c.ldc_int(4096).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I")
+    c.ldc_int(4096).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(0).invokevirtual("java/lang/StringBuilder", "charAt", "(I)C")
+    c.ldc_int(ord('a')).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).ldc_int(4095).invokevirtual("java/lang/StringBuilder", "charAt", "(I)C")
+    c.ldc_int(ord('a')).branch(OP_IF_ICMPNE, "fail")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail")
+    c.iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInitStringTest", "()I", 6, 4, c)
+
+    # 2. sbInitCapTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    # Default ctor
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokevirtual("java/lang/StringBuilder", "capacity", "()I").branch(OP_IFNE, "c_fail")
+    # (0) -> cap 0, len 0
+    c.new("java/lang/StringBuilder").op(OP_DUP).iconst(0)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").branch(OP_IFNE, "c_fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I").branch(OP_IFNE, "c_fail")
+    # (1) -> cap 64 (>= 1)
+    c.new("java/lang/StringBuilder").op(OP_DUP).iconst(1)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V")
+    c.invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(64).branch(OP_IF_ICMPNE, "c_fail")
+    # (16) -> cap 64, append "xyz" keeps cap 64
+    c.new("java/lang/StringBuilder").op(OP_DUP).ldc_int(16)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(64).branch(OP_IF_ICMPNE, "c_fail")
+    c.op(OP_ALOAD_0).ldc_str("xyz")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I").iconst(3).branch(OP_IF_ICMPNE, "c_fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(64).branch(OP_IF_ICMPNE, "c_fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("xyz").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "c_fail")
+    # (64) -> cap 64
+    c.new("java/lang/StringBuilder").op(OP_DUP).ldc_int(64)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V")
+    c.invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(64).branch(OP_IF_ICMPNE, "c_fail")
+    # (65) -> cap 128
+    c.new("java/lang/StringBuilder").op(OP_DUP).ldc_int(65)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V")
+    c.invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(128).branch(OP_IF_ICMPNE, "c_fail")
+    # (4096) -> cap 4096
+    c.new("java/lang/StringBuilder").op(OP_DUP).ldc_int(4096)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(4096).branch(OP_IF_ICMPNE, "c_fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "length", "()I").branch(OP_IFNE, "c_fail")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("c_fail")
+    c.iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInitCapTest", "()I", 5, 1, c)
+
+    # 3. sbCapacityEnsureTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.op(OP_ASTORE_0)
+    # Ignore <= 0 on unallocated SB
+    c.op(OP_ALOAD_0).iconst(0).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).iconst(-5).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).ldc_int(-2147483648).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").branch(OP_IFNE, "e_fail")
+    # Grow to init cap 64
+    c.op(OP_ALOAD_0).ldc_int(10).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(64).branch(OP_IF_ICMPNE, "e_fail")
+    # Populate and verify no-op calls never shrink or corrupt
+    c.op(OP_ALOAD_0).ldc_str("hello")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.op(OP_ALOAD_0).ldc_int(64).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).ldc_int(32).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).iconst(0).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).ldc_int(-100).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(64).branch(OP_IF_ICMPNE, "e_fail")
+    # Doubling 64 -> 128 -> 256 -> 4096
+    c.op(OP_ALOAD_0).ldc_int(65).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(128).branch(OP_IF_ICMPNE, "e_fail")
+    c.op(OP_ALOAD_0).ldc_int(250).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(256).branch(OP_IF_ICMPNE, "e_fail")
+    c.op(OP_ALOAD_0).ldc_int(4096).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(4096).branch(OP_IF_ICMPNE, "e_fail")
+    # Oversized ensureCapacity caps cleanly at 4096 without throwing
+    c.op(OP_ALOAD_0).ldc_int(5000).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(4096).branch(OP_IF_ICMPNE, "e_fail")
+    c.op(OP_ALOAD_0).ldc_int(2147483647).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(4096).branch(OP_IF_ICMPNE, "e_fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("hello").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "e_fail")
+    # Direct jump from small SB to capped 4096 preserves content
+    c.new("java/lang/StringBuilder").op(OP_DUP).ldc_str("ab")
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).ldc_int(99999).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "capacity", "()I").ldc_int(4096).branch(OP_IF_ICMPNE, "e_fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("ab").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "e_fail")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("e_fail")
+    c.iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbCapacityEnsureTest", "()I", 5, 1, c)
+
+    # 4. wave20ErrorsCaught()I -> 255 (bits 0..7)
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+
+    def catch_exc(tag: str, bit: int, exc_cls: str, body) -> None:
+        c.label(f"{tag}_s")
+        body()
+        c.label(f"{tag}_e")
+        c.branch(OP_GOTO, f"{tag}_d")
+        c.label(f"{tag}_h")
+        c.op(OP_POP)
+        c.op(OP_ILOAD_0).ldc_int(bit).op(OP_IOR).op(OP_ISTORE_0)
+        c.label(f"{tag}_d")
+        c.catch(f"{tag}_s", f"{tag}_e", f"{tag}_h", exc_cls)
+
+    # bit 0: new StringBuilder((String)null) -> NPE
+    catch_exc("w20_0", 1, "java/lang/NullPointerException", lambda: (
+        c.new("java/lang/StringBuilder").op(OP_DUP).op(OP_ACONST_NULL)
+        .invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V").op(OP_POP)
+    ))
+    # bit 1: new StringBuilder(-1) -> NegativeArraySizeException
+    catch_exc("w20_1", 2, "java/lang/NegativeArraySizeException", lambda: (
+        c.new("java/lang/StringBuilder").op(OP_DUP).iconst(-1)
+        .invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_POP)
+    ))
+    # bit 2: new StringBuilder(INT32_MIN) -> NegativeArraySizeException
+    catch_exc("w20_2", 4, "java/lang/NegativeArraySizeException", lambda: (
+        c.new("java/lang/StringBuilder").op(OP_DUP).ldc_int(-2147483648)
+        .invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_POP)
+    ))
+    # bit 3: new StringBuilder(4097) -> OutOfMemoryError
+    catch_exc("w20_3", 8, "java/lang/OutOfMemoryError", lambda: (
+        c.new("java/lang/StringBuilder").op(OP_DUP).ldc_int(4097)
+        .invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_POP)
+    ))
+    # bit 4: new StringBuilder(INT32_MAX) -> OutOfMemoryError
+    catch_exc("w20_4", 16, "java/lang/OutOfMemoryError", lambda: (
+        c.new("java/lang/StringBuilder").op(OP_DUP).ldc_int(2147483647)
+        .invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_POP)
+    ))
+    # bit 5: new StringBuilder(4097-byte String) -> OutOfMemoryError
+    emit_build_4096_str(c, 1, "w20_e4k")
+    c.op(OP_ALOAD_1).ldc_str("z")
+    c.invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;").op(OP_ASTORE_1)
+    catch_exc("w20_5", 32, "java/lang/OutOfMemoryError", lambda: (
+        c.new("java/lang/StringBuilder").op(OP_DUP).op(OP_ALOAD_1)
+        .invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V").op(OP_POP)
+    ))
+    # bit 6: null.capacity() -> NPE
+    catch_exc("w20_6", 64, "java/lang/NullPointerException", lambda: (
+        c.op(OP_ACONST_NULL).invokevirtual("java/lang/StringBuilder", "capacity", "()I").op(OP_POP)
+    ))
+    # bit 7: null.ensureCapacity(10) -> NPE
+    catch_exc("w20_7", 128, "java/lang/NullPointerException", lambda: (
+        c.op(OP_ACONST_NULL).ldc_int(10).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    ))
+
+    c.op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "wave20ErrorsCaught", "()I", 5, 3, c)
+
+    # 5. wave20GcStress(I)I -> returns n*(n+1)/2
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_1)
+    c.iconst(1).op(OP_ISTORE_2)
+    c.label("g20_loop")
+    c.op(OP_ILOAD_2).op(OP_ILOAD_0).branch(OP_IF_ICMPGT, "g20_done")
+    c.ldc_str("hello-").ldc_str("w20")
+    c.invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;").op(OP_ASTORE_3)
+    c.new("java/lang/StringBuilder").op(OP_DUP).op(OP_ALOAD_3)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V").op(OP_ASTORE_3)
+    c.op(OP_ALOAD_3).ldc_int(300).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_3).invokevirtual("java/lang/StringBuilder", "capacity", "()I")
+    c.ldc_int(300).branch(OP_IF_ICMPLT, "g20_bad")
+    c.op(OP_ALOAD_3).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("hello-w20").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "g20_bad")
+    c.new("java/lang/StringBuilder").op(OP_DUP).ldc_int(200)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_ASTORE_3)
+    c.op(OP_ALOAD_3).ldc_str("ok")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.op(OP_ALOAD_3).ldc_int(500).invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V")
+    c.op(OP_ALOAD_3).invokevirtual("java/lang/StringBuilder", "capacity", "()I")
+    c.ldc_int(500).branch(OP_IF_ICMPLT, "g20_bad")
+    c.op(OP_ALOAD_3).invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("ok").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "g20_bad")
+    c.op(OP_ILOAD_1).op(OP_ILOAD_2).op(OP_IADD).op(OP_ISTORE_1)
+    c.iinc(2, 1)
+    c.branch(OP_GOTO, "g20_loop")
+    c.label("g20_bad")
+    c.iconst(-1).op(OP_IRETURN)
+    c.label("g20_done")
+    c.op(OP_ILOAD_1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "wave20GcStress", "(I)I", 5, 4, c)
+
+    return cb.build()
+
+
+def build_wave20_malformed_ops() -> bytes:
+    """Malformed operand checks for Wave 20."""
+    cb = ClassBuilder("Wave20BadOps")
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).ldc_str("16")
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInitCapWithObj", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("x").ldc_int(16)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInitCapOnNonSb", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.op(OP_ACONST_NULL).ldc_int(16)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(I)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInitCapOnNull", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).ldc_int(42)
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInitStrWithInt", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInitStrWithNonStrObj", "()V", 5, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").ldc_str("b")
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInitStrOnNonSb", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.op(OP_ACONST_NULL).ldc_str("a")
+    c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbInitStrOnNull", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.ldc_str("16").invokevirtual("java/lang/StringBuilder", "ensureCapacity", "(I)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sbEnsureCapWithObj", "()V", 4, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -8284,6 +8614,8 @@ def main() -> int:
         "Wave18BadOps": build_wave18_malformed_ops(),
         "Wave19Test": build_wave19_test(),
         "Wave19BadOps": build_wave19_malformed_ops(),
+        "Wave20Test": build_wave20_test(),
+        "Wave20BadOps": build_wave20_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }

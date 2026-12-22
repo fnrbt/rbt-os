@@ -2259,6 +2259,80 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 20: StringBuilder.<init>(String), <init>(I), capacity(), ensureCapacity(I) ===== */
+    {
+        static jvm_class_t c_w20, c_w20_bad;
+        CHECK(load_class(&vm, &c_w20, g_class_Wave20Test, sizeof(g_class_Wave20Test)) == 0,
+              "load Wave20Test");
+        CHECK(load_class(&vm, &c_w20_bad, g_class_Wave20BadOps, sizeof(g_class_Wave20BadOps)) == 0,
+              "load Wave20BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave20Test", "sbInitStringTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave20Test.sbInitStringTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave20Test", "sbInitCapTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave20Test.sbInitCapTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave20Test", "sbCapacityEnsureTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave20Test.sbCapacityEnsureTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave20Test", "wave20ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 255,
+              "Wave20Test.wave20ErrorsCaught() == 255");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w20_bad_ops[] = {
+            { "sbInitCapWithObj",      JVM_ERR_VERIFY },
+            { "sbInitCapOnNonSb",      JVM_ERR_VERIFY },
+            { "sbInitCapOnNull",       JVM_ERR_UNCAUGHT_EX },
+            { "sbInitStrWithInt",      JVM_ERR_VERIFY },
+            { "sbInitStrWithNonStrObj", JVM_ERR_VERIFY },
+            { "sbInitStrOnNonSb",      JVM_ERR_VERIFY },
+            { "sbInitStrOnNull",       JVM_ERR_UNCAUGHT_EX },
+            { "sbEnsureCapWithObj",    JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w20_bad_ops) / sizeof(w20_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave20BadOps", w20_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave20BadOps.%s rejected with %d",
+                     w20_bad_ops[i].name, (int)w20_bad_ops[i].want);
+            CHECK(rc == w20_bad_ops[i].want, msg);
+            if (w20_bad_ops[i].want == JVM_ERR_UNCAUGHT_EX) {
+                snprintf(msg, sizeof(msg), "Wave20BadOps.%s threw NullPointerException",
+                         w20_bad_ops[i].name);
+                CHECK(strcmp(vm.last_exception, "java/lang/NullPointerException") == 0, msg);
+            }
+        }
+
+        /* Tight-arena GC stress for <init>(String), <init>(I), capacity(), ensureCapacity(I). */
+        size_t w20_cap = 16384U;
+        uint8_t *w20_buf = (uint8_t *)malloc(w20_cap);
+        CHECK(w20_buf != NULL, "malloc w20 gc stress arena");
+        if (w20_buf != NULL) {
+            static jvm_vm_t w20vm;
+            static jvm_class_t w20c;
+            CHECK(jvm_vm_init(&w20vm, w20_buf, w20_cap, NULL) == JVM_OK, "w20vm init");
+            CHECK(load_class(&w20vm, &w20c, g_class_Wave20Test, sizeof(g_class_Wave20Test)) == 0,
+                  "w20vm load Wave20Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 200;
+            rc = jvm_vm_invoke_static(&w20vm, "Wave20Test", "wave20GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 20100,
+                  "wave20GcStress(200) == 20100");
+            CHECK(w20vm.gc_runs > 0U, "wave20GcStress triggered GC");
+            CHECK(w20vm.bytes_allocated > w20_cap, "wave20GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w20vm);
+            CHECK(w20vm.objs_used == 0U && w20vm.free_count == 0U &&
+                  w20vm.bytes_reclaimed == w20vm.bytes_allocated,
+                  "w20vm wave20GcStress reclaimed 100% of slots and payload bytes");
+            free(w20_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
