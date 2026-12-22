@@ -1344,11 +1344,7 @@ let private xhciDisableSlot (hc: Controller) slot =
 let private xhciFreeSlot (hc: Controller) slot =
     dmaWrAddrAt hc.xhciDcbaap slot (dmaOfDevice 0L)
     for dci = 1 to 31 do
-        let key = slot * 32 + dci
-        dmaFree (xhciTrGet hc key 0 * 1<dmabuf>)
-        xhciTrSet hc key 0 0
-        xhciTrSet hc key 1 0
-        xhciTrSet hc key 2 0
+        xhciFreeTrRing hc slot dci
     dmaFree (xhciInputBuf hc slot)
     dmaFree (xhciOutputBuf hc slot)
     dmaFree ((xhciDevice hc slot).hubBuffer * 1<dmabuf>)
@@ -1358,6 +1354,11 @@ let private xhciFreeSlot (hc: Controller) slot =
         pageFreeK debounce
     hc.hubInitPending.[slot] <- false
     kZero (xhciDevicePtr hc slot) 64<bytes>
+
+// xHCI 1.2 §6.2.2: route string encodes up to 5 hub tiers (4 bits each), ports >= 1.
+let xhciRouteString (parentRoute: int) (parentDepth: int) (port: int) : int =
+    if parentDepth < 0 || parentDepth >= 5 || port <= 0 then -1
+    else parentRoute ||| ((min port 15) <<< (parentDepth * 4))
 
 let private xhciAddressDevice (hc: Controller) parent port spd =
     let cc = xhciCommand hc 0 0 0 TRB_ENABLE_SLOT 0
@@ -1380,12 +1381,23 @@ let private xhciAddressDevice (hc: Controller) parent port spd =
         dev.port <- port
         dev.speed <- spd
         dev.rootPort <- port
+        let mutable routeOk = true
         if parent <> 0 then
             let hub = xhciDevice hc parent
-            dev.rootPort <- hub.rootPort
-            dev.depth <- hub.depth + 1
-            dev.route <- hub.route ||| ((min port 15) <<< (hub.depth * 4))
+            let route = xhciRouteString hub.route hub.depth port
+            if route < 0 then
+                putS "[XHCI] Hub tier overflow port="
+                putd port
+                nl ()
+                if xhciDisableSlot hc slot then kZero (xhciDevicePtr hc slot) 64<bytes>
+                routeOk <- false
+            else
+                dev.rootPort <- hub.rootPort
+                dev.depth <- hub.depth + 1
+                dev.route <- route
 
+        if not routeOk then 0
+        else
         let outCtx = dmaPagesTry 1<pages>
         let inCtxBuf = dmaPagesTry 1<pages>
         let ep0Ring = if dmaBufValid outCtx && dmaBufValid inCtxBuf then xhciAllocTrRing hc slot 1 else 0<dmabuf>
@@ -1505,7 +1517,7 @@ let private usbClsIsoTd (e: KPtr) (q: KPtr) (p: KPtr) (ring: DmaBuf) (cc: int) (
 
 let private usbClsCompleteEvent (hc: Controller) (key: int) (trb: int) (status: int) =
     let e = usbCeFind hc key
-    if not (kIsNull e) then
+    if not (kIsNull e) && kRd32 e 8<bytes> > 0 then
         let q = usbCeHead e
         let p = msgPayloadK (kRd32 q 0<bytes>)
         let op = kRd64 p 0<bytes>
@@ -1917,6 +1929,8 @@ let private usbClsAsync (hc: Controller) (m: int) (slot: int) (dci: int) (op: in
 // A control Data Stage TRB must not cross a 64 KiB boundary. Reserve enough
 // contiguous pages to select such a span, returning the unused pages.
 let usbClsCfgAlloc (len: int) =
+    if len <= 0 || len > 65535 then kptrNull
+    else
     let pages = (len + 4095) / 4096
     let extra = if pages > 1 then 15 else 0
     let raw = pageAllocContiguousK (pages + extra)
@@ -1931,10 +1945,11 @@ let usbClsCfgAlloc (len: int) =
         kAdd raw ((skip * 4096) * 1<bytes>)
 
 let usbClsCfgFree (cfg: KPtr) (len: int) =
-    let mutable i = 0
-    while i < (len + 4095) / 4096 do
-        pageFreeK (kAdd cfg ((i * 4096) * 1<bytes>))
-        i <- i + 1
+    if not (kIsNull cfg) && len > 0 then
+        let mutable i = 0
+        while i < (len + 4095) / 4096 do
+            pageFreeK (kAdd cfg ((i * 4096) * 1<bytes>))
+            i <- i + 1
 
 // Probe registered interfaces before handing an unclaimed device to the
 // built-in HID/MSC paths. Keep the complete descriptor in kernel memory until
@@ -2041,6 +2056,10 @@ let private usbClsNotice (hc: Controller) slot kind =
         if buf = 0 then false
         else
             let ptr = bufAtK (bufH buf) 0 n
+            if kIsNull ptr then
+                bufRelease buf
+                false
+            else
             if kind = 1 then kCopy ptr (usbClsCfgPtr hc slot) (len * 1<bytes>)
             let p = kAdd ptr (len * 1<bytes>)
             kWr32 p 0<bytes> kind
@@ -3171,8 +3190,15 @@ let private usbMscFault (hc: Controller) slot stage cc =
     nl ()
     if cc = XHCI_CC_GONE then USB_EGONE else -1
 
+// MSC BOT transfer bounds: non-negative up to maxLen, and non-null buffer when len > 0.
+let xhciMscTransferValid (len: int) (hasBuf: bool) (maxLen: int) : bool =
+    maxLen > 0 && len >= 0 && len <= maxLen && (len = 0 || hasBuf)
+
 let private usbMscBot (hc: Controller) opcode (block: int64<blk>) (count: int<blk>) cdbLen input (dataBuf: KPtr) (len: int<bytes>) =
     let slot = hc.mscSlot
+    if not (xhciMscTransferValid (int len) (not (kIsNull dataBuf)) (int usbMscMaxTransfer)) then
+        usbMscFault hc slot 1 17
+    else
     let dciIn = hc.mscIn
     let dciOut = hc.mscOut
     let cbw = hc.mscScratch
@@ -3278,7 +3304,7 @@ let private usbMscRequest (hc: Controller) =
     let length = f.[6]
     let held = handle <> 0 && bufTakeFrom handle (endpointSenderForRecv hc.mscRequests) = 1
     let mutable status = 1
-    if f.[1] > 0 && f.[1] = usbMscMedia hc && f.[3] <= 1 && f.[7] = 0 then
+    if f.[1] > 0 && f.[1] = usbMscMedia hc && f.[2] >= 0 && f.[3] >= 0 && f.[3] <= 1 && f.[7] = 0 then
         if op = 4 && handle = 0 && off = 0 && length = 0 then
             status <- usbMscBot hc 0x35 0L<blk> 0<blk> 10 false kptrNull 0<bytes>
         elif held && bufIsContig handle = 1 then
@@ -3287,7 +3313,7 @@ let private usbMscRequest (hc: Controller) =
                 if not (kIsNull data) then
                     kCopy data (kAdd hc.mscScratch 128<bytes>) 8<bytes>
                     status <- 0
-            elif (op = 2 || op = 3) && length > 0 && length <= int usbMscMaxTransfer && lba < hc.blocks then
+            elif (op = 2 || op = 3) && length > 0 && length <= int usbMscMaxTransfer && lba < hc.blocks && hc.blockSize > 0<bytes/blk> then
                 let size = hc.blockSize
                 let bytes = length * 1<bytes>
                 let count = bytes / size

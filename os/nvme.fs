@@ -165,6 +165,14 @@ let nvmeQueueBaseValid (addr: int64) : bool =
 let nvmeNsidValid (nsid: int) : bool =
     nsid <> 0 && not (isOnes32 nsid)
 
+// Valid NVMe I/O queue depth allocated by this driver (matches 64-page PRP pool).
+let nvmeQueueDepthValid (qd: int) : bool =
+    qd >= 2 && qd <= 64
+
+// Validate NVMe I/O block count against 16-bit NLB field and controller max transfer bytes.
+let nvmeIoCountValid (count: int64) (maxB: int) (bs: int) : bool =
+    bs > 0 && maxB >= bs && count >= 1L && count <= 65536L && count <= int64 (maxB / bs)
+
 let nvmeRdy (c: KPtr) =
     let st = nvmeR32 c 0x1C
     if isOnes32 st then 0 else st &&& 1
@@ -323,6 +331,9 @@ let nvmeEnable (c: KPtr) =
          not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_ACQ_DMA))) then
         nvmeLog c "invalid admin queue DMA base\n"
         0
+    elif not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IDBUF_DMA))) then
+        nvmeLog c "invalid identify buffer DMA base\n"
+        0
     else
         // Old CQEs must not match the initial phase of the new queues.
         kZero (ncPtr c NC_ACQ) 4096<bytes>
@@ -412,6 +423,9 @@ let nvmeCreateIoQueues (c: KPtr) =
     if not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOCQ_DMA))) ||
        not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOSQ_DMA))) then
         nvmeLog c "invalid I/O queue DMA base\n"
+        0
+    elif not (nvmeQueueDepthValid qd) || not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_PRP_DMA))) then
+        nvmeLog c "invalid I/O queue depth or PRP pool DMA base\n"
         0
     else
     // Create I/O CQ: QID 1, size qd, PC | IEN, IV 0
@@ -925,6 +939,7 @@ let nvmeReleaseData (c: KPtr) (cid: int) (m: int) (success: bool) =
                 kCopy (bdevReqAddrK m) (dmaBufK bounce) size
             dmaFree bounce
         kWr32 e 16<bytes> 0
+        kWr32 e 20<bytes> 0
         if ncGet c NC_UNMAPPED = 0 then
             ncSet c NC_UNMAPPED 1
             putS "[IOMMU] payload unmapped\n"
@@ -980,7 +995,7 @@ let nvmeSubmit (c: KPtr) (m: int) (cid: int) =
     let mutable ok = 1
     if rop <> BDEV_FLUSH then
         let bs = kRd64 p (REQ_AUX * 1<bytes>)
-        if bs <= 0L || cnt < 1L || cnt > 65536L || cnt > int64 (ncGet c NC_MAXB) / bs then ok <- 0
+        if bs <= 0L || bs > 2147483647L || not (nvmeIoCountValid cnt (ncGet c NC_MAXB) (int bs)) then ok <- 0
         else
             let size = int (cnt * bs)
             let addr = if nvmeTranslated c then nvmeMapData c cid buf (size * 1<bytes>) (rop = BDEV_READ) else dmaOfKva buf
@@ -1029,7 +1044,7 @@ let private nvmeAccept (c: KPtr) (m: int) =
     elif rop = BDEV_FLUSH && (count <> 0L || lba <> 0L || kRd64 p (REQ_BUF * 1<bytes>) <> 0L ||
                               kRd64 p (REQ_BOFF * 1<bytes>) <> 0L) then bdevComplete m BDEV_EINVAL
     elif lba < 0L || count < 0L || lba > blocks || count > blocks - lba then bdevComplete m BDEV_EBOUNDS
-    elif rop <> BDEV_FLUSH && (count = 0L || count > int64 (ncGet c NC_MAXB / bs)) then bdevComplete m BDEV_EINVAL
+    elif rop <> BDEV_FLUSH && not (nvmeIoCountValid count (ncGet c NC_MAXB) bs) then bdevComplete m BDEV_EINVAL
     elif cid < 0 then bdevComplete m BDEV_ENOMEM
     else
         let a = bdevAccept m (int count * bs)
