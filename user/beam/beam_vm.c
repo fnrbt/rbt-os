@@ -1134,6 +1134,7 @@ void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps) {
     vm->alloc = alloc;
     vm->caps = caps;
     vm->next_ref = 1ULL;
+    vm->next_vfs_handle = 1ULL;
 
     vm->a_ok = must_intern(vm, "ok");
     vm->a_error = must_intern(vm, "error");
@@ -1241,6 +1242,22 @@ void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps) {
     vm->a_eagain = must_intern(vm, "eagain");
     vm->a_revoked = must_intern(vm, "revoked");
     vm->a_too_large = must_intern(vm, "too_large");
+    vm->a_rbt_vfs = must_intern(vm, "rbt_vfs");
+    vm->a_open = must_intern(vm, "open");
+    vm->a_read = must_intern(vm, "read");
+    vm->a_write = must_intern(vm, "write");
+    vm->a_stat = must_intern(vm, "stat");
+    vm->a_close = must_intern(vm, "close");
+    vm->a_unlink = must_intern(vm, "unlink");
+    vm->a_mkdir = must_intern(vm, "mkdir");
+    vm->a_list = must_intern(vm, "list");
+    vm->a_revoke = must_intern(vm, "revoke");
+    vm->a_rename = must_intern(vm, "rename");
+    vm->a_truncate = must_intern(vm, "truncate");
+    vm->a_file = must_intern(vm, "file");
+    vm->a_dir = must_intern(vm, "dir");
+    vm->a_eperm = must_intern(vm, "eperm");
+    vm->a_ebadf = must_intern(vm, "ebadf");
     vm->max_proc_pages = BEAM_MAX_PROC_PAGES;
 }
 
@@ -1363,6 +1380,13 @@ void beam_vm_reset(beam_vm_t *vm) {
     }
     for (uint32_t i = 0; i < BEAM_MAX_PROCS; i++) {
         free_proc_slot(vm, i);
+    }
+    for (uint32_t i = 0; i < BEAM_VFS_MAX_OPEN_FDS; i++) {
+        if (vm->vfs_fds[i].used && vm->caps.vfs_close != NULL) {
+            (void)vm->caps.vfs_close(vm->caps.ctx, vm->vfs_fds[i].vfs_cap,
+                                     vm->vfs_fds[i].pal_fd);
+        }
+        beam_zero(&vm->vfs_fds[i], sizeof(vm->vfs_fds[i]));
     }
     beam_zero(vm->links, sizeof(vm->links));
     beam_zero(vm->monitors, sizeof(vm->monitors));
@@ -3029,6 +3053,153 @@ static int flatten_log_iodata(const beam_term_t *heap, uint32_t heap_len,
     return -1;
 }
 
+static uint32_t vfs_err_atom(const beam_vm_t *vm, int rc) {
+    if (rc == -BEAM_CAP_ERR_PERM || rc == -BEAM_CAP_ERR_ACCES) {
+        return vm->a_eperm;
+    }
+    if (rc == -BEAM_CAP_ERR_NOENT) {
+        return vm->a_enoent;
+    }
+    if (rc == -BEAM_CAP_ERR_BADF) {
+        return vm->a_ebadf;
+    }
+    if (rc == -BEAM_CAP_ERR_NOMEM) {
+        return vm->a_enomem;
+    }
+    if (rc == -BEAM_CAP_ERR_AGAIN) {
+        return vm->a_eagain;
+    }
+    if (rc == -BEAM_CAP_ERR_INVAL) {
+        return vm->a_einval;
+    }
+    if (rc == -BEAM_CAP_ERR_NOSYS) {
+        return vm->a_enosys;
+    }
+    if (rc == -BEAM_CAP_ERR_REVOKED) {
+        return vm->a_revoked;
+    }
+    return vm->a_eperm;
+}
+
+/* Flatten arbitrary binary or byte-list iodata (0x00..0xFF) into dst[0..max_len].
+ * Returns 0 on success, 1 if length exceeds max_len (enomem/too_large), -1 on badarg.
+ */
+static int flatten_vfs_iodata(const beam_term_t *heap, uint32_t heap_len,
+                              beam_term_t t, uint8_t *dst, size_t max_len,
+                              size_t *out_len, uint32_t depth) {
+    if (depth > BEAM_COPY_MAX_DEPTH) {
+        return -1;
+    }
+    uint64_t tag = beam_term_tag(t);
+    if (tag == BEAM_TT_NIL) {
+        return 0;
+    }
+    if (tag == BEAM_TT_BIN) {
+        const uint8_t *bytes = NULL;
+        uint32_t blen = 0U;
+        if (beam_buf_bin_bytes(heap, heap_len, t, &bytes, &blen) != BEAM_OK) {
+            return -1;
+        }
+        if ((size_t)blen > max_len - *out_len) {
+            return 1;
+        }
+        if (blen > 0U && bytes != NULL) {
+            beam_copy(dst + *out_len, bytes, blen);
+            *out_len += blen;
+        }
+        return 0;
+    }
+    if (tag != BEAM_TT_LIST) {
+        return -1;
+    }
+    beam_term_t cur = t;
+    uint32_t steps = 0U;
+    while (beam_term_tag(cur) == BEAM_TT_LIST) {
+        if (++steps > max_len + 1U) {
+            return 1;
+        }
+        beam_term_t hd = BEAM_TERM_NIL, tl = BEAM_TERM_NIL;
+        if (beam_buf_list_hd(heap, heap_len, cur, &hd) != BEAM_OK ||
+            beam_buf_list_tl(heap, heap_len, cur, &tl) != BEAM_OK) {
+            return -1;
+        }
+        uint64_t htag = beam_term_tag(hd);
+        if (htag == BEAM_TT_INT) {
+            int64_t ch = beam_get_int(hd);
+            if (ch < 0 || ch > 255) {
+                return -1;
+            }
+            if (*out_len >= max_len) {
+                return 1;
+            }
+            dst[(*out_len)++] = (uint8_t)ch;
+        } else if (htag == BEAM_TT_BIN || htag == BEAM_TT_LIST || htag == BEAM_TT_NIL) {
+            int rc = flatten_vfs_iodata(heap, heap_len, hd, dst, max_len, out_len, depth + 1U);
+            if (rc != 0) {
+                return rc;
+            }
+        } else {
+            return -1;
+        }
+        cur = tl;
+    }
+    if (beam_term_tag(cur) == BEAM_TT_NIL) {
+        return 0;
+    }
+    if (beam_term_tag(cur) == BEAM_TT_BIN) {
+        return flatten_vfs_iodata(heap, heap_len, cur, dst, max_len, out_len, depth + 1U);
+    }
+    return -1;
+}
+
+static int vfs_find_free_slot(const beam_vm_t *vm) {
+    for (uint32_t i = 0; i < BEAM_VFS_MAX_OPEN_FDS; i++) {
+        if (!vm->vfs_fds[i].used) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int vfs_find_fd_slot(const beam_vm_t *vm, uint64_t handle_id) {
+    if (handle_id == 0ULL) {
+        return -1;
+    }
+    for (uint32_t i = 0; i < BEAM_VFS_MAX_OPEN_FDS; i++) {
+        if (vm->vfs_fds[i].used && vm->vfs_fds[i].handle_id == handle_id) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static bif_status_t cap_make_ok_tuple(beam_vm_t *vm, beam_proc_t **proc_io,
+                                      beam_term_t val, uint32_t live_x,
+                                      beam_term_t *out_res,
+                                      beam_term_t *out_exit_reason,
+                                      int *out_is_crash) {
+    beam_term_t elems[2] = {
+        beam_make_atom(vm->a_ok),
+        val
+    };
+    int hrc = ensure_heap_space(vm, proc_io, 3U, live_x);
+    beam_proc_t *proc = *proc_io;
+    if (hrc == BEAM_ERR_HEAP_FULL) {
+        vm->stats.heap_limit_kills++;
+        *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+        *out_is_crash = 1;
+        return BIF_FAIL_EXIT;
+    }
+    if (hrc != BEAM_OK ||
+        buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                        2U, elems, out_res) != BEAM_OK) {
+        *out_exit_reason = beam_make_atom(vm->a_badarg);
+        *out_is_crash = 1;
+        return BIF_FAIL_EXIT;
+    }
+    return BIF_DONE;
+}
+
 static bif_status_t bif_ensure_heap_saving_args(beam_vm_t *vm, beam_proc_t **proc_io,
                                                  const beam_term_t *args, uint32_t argc,
                                                  beam_term_t *saved_args, uint32_t need,
@@ -4424,6 +4595,603 @@ static bif_status_t dispatch_bif(beam_vm_t *vm, beam_proc_t **proc_io,
             return BIF_DONE;
         }
         /* Unknown rbt_cap function -> fail closed. */
+        vm->stats.cap_denials++;
+        *out_exit_reason = beam_make_atom(vm->a_cap_denied);
+        return BIF_FAIL_EXIT;
+    }
+
+    /* --------------------------------------------------------------------- */
+    /* Capability-only `rbt_vfs` module (VfsScope 0x1014..0x101E)            */
+    /* --------------------------------------------------------------------- */
+    if (mod_atom == vm->a_rbt_vfs) {
+        if (fun_atom == vm->a_open && arity == 3U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT ||
+                beam_term_tag(args[2]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t cap_i = beam_get_int(args[0]);
+            int64_t rights_i = beam_get_int(args[2]);
+            uint8_t path[BEAM_VFS_MAX_PATH_BYTES];
+            size_t path_len = 0U;
+            int prc = flatten_vfs_iodata(proc->heap, proc->heap_top, args[1],
+                                         path, BEAM_VFS_MAX_PATH_BYTES, &path_len, 0U);
+            if (prc < 0) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (prc == 1) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (cap_i <= 0) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (rights_i <= 0 ||
+                ((uint64_t)rights_i & ~(uint64_t)(BEAM_VFS_RIGHT_READ | BEAM_VFS_RIGHT_WRITE)) != 0ULL) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (vm->caps.vfs_open == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int slot = vfs_find_free_slot(vm);
+            if (slot < 0) {
+                return cap_make_error(vm, proc_io, vm->a_enomem, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int64_t pal_fd = 0;
+            int orc = vm->caps.vfs_open(vm->caps.ctx, (uint64_t)cap_i,
+                                        (const char *)path, path_len,
+                                        (uint32_t)rights_i, &pal_fd);
+            if (orc != 0 || pal_fd <= 0) {
+                if (orc == 0) {
+                    orc = -BEAM_CAP_ERR_INVAL;
+                }
+                if (cap_err_is_denial(orc)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, orc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            uint64_t handle_id = vm->next_vfs_handle++;
+            if (vm->next_vfs_handle == 0ULL ||
+                vm->next_vfs_handle > 0x0FFFFFFFFFFFFFFFULL) {
+                vm->next_vfs_handle = 1ULL;
+            }
+            vm->vfs_fds[slot].used = 1U;
+            vm->vfs_fds[slot].rights = (uint32_t)rights_i;
+            vm->vfs_fds[slot].handle_id = handle_id;
+            vm->vfs_fds[slot].vfs_cap = (uint64_t)cap_i;
+            vm->vfs_fds[slot].pal_fd = pal_fd;
+            vm->vfs_fds[slot].offset = 0ULL;
+            vm->stats.vfs_open_calls++;
+            return cap_make_ok_tuple(vm, proc_io, beam_make_int((int64_t)handle_id),
+                                     live_x, out_res, out_exit_reason, out_is_crash);
+        }
+        if (fun_atom == vm->a_read && arity == 2U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT ||
+                beam_term_tag(args[1]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t h_i = beam_get_int(args[0]);
+            int64_t max_len = beam_get_int(args[1]);
+            int slot = (h_i > 0) ? vfs_find_fd_slot(vm, (uint64_t)h_i) : -1;
+            if (slot < 0) {
+                return cap_make_error(vm, proc_io, vm->a_ebadf, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (max_len < 0 || max_len > (int64_t)BEAM_VFS_MAX_READ_BYTES) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (vm->caps.vfs_read == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            uint8_t tmp[BEAM_VFS_MAX_READ_BYTES];
+            beam_zero(tmp, sizeof(tmp));
+            int64_t nread = 0;
+            int rrc = vm->caps.vfs_read(vm->caps.ctx, vm->vfs_fds[slot].vfs_cap,
+                                        vm->vfs_fds[slot].pal_fd,
+                                        vm->vfs_fds[slot].offset,
+                                        tmp, (size_t)max_len, &nread);
+            if (rrc != 0) {
+                if (cap_err_is_denial(rrc)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, rrc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (nread < 0 || nread > max_len) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            vm->vfs_fds[slot].offset += (uint64_t)nread;
+            vm->stats.vfs_read_calls++;
+            uint32_t bin_words = (uint32_t)(((uint32_t)nread + 7U) / 8U + 1U);
+            int hrc = ensure_heap_space(vm, proc_io, bin_words + 3U, live_x);
+            proc = *proc_io;
+            if (hrc == BEAM_ERR_HEAP_FULL) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            beam_term_t bin_term = BEAM_TERM_NIL;
+            if (hrc != BEAM_OK ||
+                buf_alloc_bin(proc->heap, proc->heap_cap, &proc->heap_top,
+                              tmp, (uint32_t)nread, &bin_term) != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            beam_term_t elems[2] = { beam_make_atom(vm->a_ok), bin_term };
+            if (buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                                2U, elems, out_res) != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_write && arity == 2U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t h_i = beam_get_int(args[0]);
+            uint8_t data[BEAM_VFS_MAX_WRITE_BYTES];
+            size_t data_len = 0U;
+            int drc = flatten_vfs_iodata(proc->heap, proc->heap_top, args[1],
+                                         data, BEAM_VFS_MAX_WRITE_BYTES, &data_len, 0U);
+            if (drc < 0) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (drc == 1) {
+                return cap_make_error(vm, proc_io, vm->a_enomem, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int slot = (h_i > 0) ? vfs_find_fd_slot(vm, (uint64_t)h_i) : -1;
+            if (slot < 0) {
+                return cap_make_error(vm, proc_io, vm->a_ebadf, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (vm->caps.vfs_write == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int64_t written = 0;
+            int wrc = vm->caps.vfs_write(vm->caps.ctx, vm->vfs_fds[slot].vfs_cap,
+                                         vm->vfs_fds[slot].pal_fd,
+                                         vm->vfs_fds[slot].offset,
+                                         data, data_len, &written);
+            if (wrc != 0) {
+                if (cap_err_is_denial(wrc)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, wrc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (written < 0 || (size_t)written > data_len) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            vm->vfs_fds[slot].offset += (uint64_t)written;
+            vm->stats.vfs_write_calls++;
+            return cap_make_ok_tuple(vm, proc_io, beam_make_int(written),
+                                     live_x, out_res, out_exit_reason, out_is_crash);
+        }
+        if (fun_atom == vm->a_stat && arity == 2U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t cap_i = beam_get_int(args[0]);
+            uint8_t path[BEAM_VFS_MAX_PATH_BYTES];
+            size_t path_len = 0U;
+            int prc = flatten_vfs_iodata(proc->heap, proc->heap_top, args[1],
+                                         path, BEAM_VFS_MAX_PATH_BYTES, &path_len, 0U);
+            if (prc < 0) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (prc == 1) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (cap_i <= 0 || vm->caps.vfs_stat == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            beam_vfs_stat_t st;
+            beam_zero(&st, sizeof(st));
+            int src = vm->caps.vfs_stat(vm->caps.ctx, (uint64_t)cap_i,
+                                        (const char *)path, path_len, &st);
+            if (src != 0) {
+                if (cap_err_is_denial(src)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, src), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            vm->stats.vfs_stat_calls++;
+            int hrc = ensure_heap_space(vm, proc_io, 6U, live_x);
+            proc = *proc_io;
+            if (hrc == BEAM_ERR_HEAP_FULL) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            beam_term_t inner[2] = {
+                beam_make_atom(st.is_dir ? vm->a_dir : vm->a_file),
+                beam_make_int(st.size & 0x0FFFFFFFFFFFFFFFULL)
+            };
+            beam_term_t inner_t = BEAM_TERM_NIL;
+            if (hrc != BEAM_OK ||
+                buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                                2U, inner, &inner_t) != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            beam_term_t outer[2] = { beam_make_atom(vm->a_ok), inner_t };
+            if (buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                                2U, outer, out_res) != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_close && arity == 1U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t h_i = beam_get_int(args[0]);
+            int slot = (h_i > 0) ? vfs_find_fd_slot(vm, (uint64_t)h_i) : -1;
+            if (slot < 0) {
+                return cap_make_error(vm, proc_io, vm->a_ebadf, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (vm->caps.vfs_close == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            uint64_t cap = vm->vfs_fds[slot].vfs_cap;
+            int64_t pal_fd = vm->vfs_fds[slot].pal_fd;
+            int crc = vm->caps.vfs_close(vm->caps.ctx, cap, pal_fd);
+            if (crc != 0) {
+                if (cap_err_is_denial(crc)) {
+                    vm->stats.cap_denials++;
+                }
+                if (crc == -BEAM_CAP_ERR_REVOKED) {
+                    beam_zero(&vm->vfs_fds[slot], sizeof(vm->vfs_fds[slot]));
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, crc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            beam_zero(&vm->vfs_fds[slot], sizeof(vm->vfs_fds[slot]));
+            vm->stats.vfs_close_calls++;
+            *out_res = beam_make_atom(vm->a_ok);
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_unlink && arity == 2U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t cap_i = beam_get_int(args[0]);
+            uint8_t path[BEAM_VFS_MAX_PATH_BYTES];
+            size_t path_len = 0U;
+            int prc = flatten_vfs_iodata(proc->heap, proc->heap_top, args[1],
+                                         path, BEAM_VFS_MAX_PATH_BYTES, &path_len, 0U);
+            if (prc < 0) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (prc == 1) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (cap_i <= 0 || vm->caps.vfs_unlink == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int urc = vm->caps.vfs_unlink(vm->caps.ctx, (uint64_t)cap_i,
+                                          (const char *)path, path_len);
+            if (urc != 0) {
+                if (cap_err_is_denial(urc)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, urc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            vm->stats.vfs_unlink_calls++;
+            *out_res = beam_make_atom(vm->a_ok);
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_mkdir && arity == 2U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t cap_i = beam_get_int(args[0]);
+            uint8_t path[BEAM_VFS_MAX_PATH_BYTES];
+            size_t path_len = 0U;
+            int prc = flatten_vfs_iodata(proc->heap, proc->heap_top, args[1],
+                                         path, BEAM_VFS_MAX_PATH_BYTES, &path_len, 0U);
+            if (prc < 0) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (prc == 1) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (cap_i <= 0 || vm->caps.vfs_mkdir == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int mrc = vm->caps.vfs_mkdir(vm->caps.ctx, (uint64_t)cap_i,
+                                         (const char *)path, path_len);
+            if (mrc != 0) {
+                if (cap_err_is_denial(mrc)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, mrc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            vm->stats.vfs_mkdir_calls++;
+            *out_res = beam_make_atom(vm->a_ok);
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_list && arity == 2U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t cap_i = beam_get_int(args[0]);
+            uint8_t path[BEAM_VFS_MAX_PATH_BYTES];
+            size_t path_len = 0U;
+            int prc = flatten_vfs_iodata(proc->heap, proc->heap_top, args[1],
+                                         path, BEAM_VFS_MAX_PATH_BYTES, &path_len, 0U);
+            if (prc < 0) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (prc == 1) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (cap_i <= 0 || vm->caps.vfs_list == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            beam_zero(vm->vfs_list_scratch, sizeof(vm->vfs_list_scratch));
+            uint64_t count = 0ULL;
+            uint64_t total = 0ULL;
+            int lrc = vm->caps.vfs_list(vm->caps.ctx, (uint64_t)cap_i,
+                                        (const char *)path, path_len,
+                                        vm->vfs_list_scratch, BEAM_VFS_MAX_LIST_ENTRIES,
+                                        &count, &total);
+            if (lrc != 0) {
+                if (cap_err_is_denial(lrc)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, lrc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (count > BEAM_VFS_MAX_LIST_ENTRIES) {
+                count = BEAM_VFS_MAX_LIST_ENTRIES;
+            }
+            vm->stats.vfs_list_calls++;
+            uint32_t need = 3U;
+            for (uint64_t i = 0ULL; i < count; i++) {
+                uint32_t nlen = vm->vfs_list_scratch[i].name_len;
+                if (nlen > BEAM_VFS_NAME_MAX) {
+                    nlen = BEAM_VFS_NAME_MAX;
+                }
+                need += ((nlen + 7U) / 8U) + 1U + 4U + 2U;
+            }
+            int hrc = ensure_heap_space(vm, proc_io, need, live_x);
+            proc = *proc_io;
+            if (hrc == BEAM_ERR_HEAP_FULL) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (hrc != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            beam_term_t list_acc = BEAM_TERM_NIL;
+            for (uint64_t i = count; i > 0ULL; i--) {
+                const beam_vfs_dirent_t *de = &vm->vfs_list_scratch[i - 1ULL];
+                uint32_t nlen = de->name_len;
+                if (nlen > BEAM_VFS_NAME_MAX) {
+                    nlen = BEAM_VFS_NAME_MAX;
+                }
+                beam_term_t name_bin = BEAM_TERM_NIL;
+                if (buf_alloc_bin(proc->heap, proc->heap_cap, &proc->heap_top,
+                                  (const uint8_t *)de->name, nlen, &name_bin) != BEAM_OK) {
+                    *out_exit_reason = beam_make_atom(vm->a_badarg);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+                beam_term_t entry_elems[3] = {
+                    name_bin,
+                    beam_make_atom(de->is_dir ? vm->a_dir : vm->a_file),
+                    beam_make_int(de->size & 0x0FFFFFFFFFFFFFFFULL)
+                };
+                beam_term_t entry_t = BEAM_TERM_NIL;
+                if (buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                                    3U, entry_elems, &entry_t) != BEAM_OK ||
+                    buf_alloc_cons(proc->heap, proc->heap_cap, &proc->heap_top,
+                                   entry_t, list_acc, &list_acc) != BEAM_OK) {
+                    *out_exit_reason = beam_make_atom(vm->a_badarg);
+                    *out_is_crash = 1;
+                    return BIF_FAIL_EXIT;
+                }
+            }
+            beam_term_t outer[2] = { beam_make_atom(vm->a_ok), list_acc };
+            if (buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                                2U, outer, out_res) != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_revoke && arity == 1U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t cap_i = beam_get_int(args[0]);
+            if (cap_i <= 0 || vm->caps.vfs_revoke == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int rrc = vm->caps.vfs_revoke(vm->caps.ctx, (uint64_t)cap_i);
+            if (rrc != 0) {
+                if (cap_err_is_denial(rrc)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, rrc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            vm->stats.vfs_revoke_calls++;
+            *out_res = beam_make_atom(vm->a_ok);
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_rename && arity == 3U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t cap_i = beam_get_int(args[0]);
+            uint8_t old_path[BEAM_VFS_MAX_PATH_BYTES];
+            uint8_t new_path[BEAM_VFS_MAX_PATH_BYTES];
+            size_t old_len = 0U, new_len = 0U;
+            int orc = flatten_vfs_iodata(proc->heap, proc->heap_top, args[1],
+                                         old_path, BEAM_VFS_MAX_PATH_BYTES, &old_len, 0U);
+            int nrc = flatten_vfs_iodata(proc->heap, proc->heap_top, args[2],
+                                         new_path, BEAM_VFS_MAX_PATH_BYTES, &new_len, 0U);
+            if (orc < 0 || nrc < 0) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            if (orc == 1 || nrc == 1) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (cap_i <= 0 || vm->caps.vfs_rename == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int rrc = vm->caps.vfs_rename(vm->caps.ctx, (uint64_t)cap_i,
+                                          (const char *)old_path, old_len,
+                                          (const char *)new_path, new_len);
+            if (rrc != 0) {
+                if (cap_err_is_denial(rrc)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, rrc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            vm->stats.vfs_rename_calls++;
+            *out_res = beam_make_atom(vm->a_ok);
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_truncate && arity == 3U) {
+            if (beam_term_tag(args[0]) != BEAM_TT_INT ||
+                beam_term_tag(args[1]) != BEAM_TT_INT ||
+                beam_term_tag(args[2]) != BEAM_TT_INT) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            int64_t cap_i = beam_get_int(args[0]);
+            int64_t h_i = beam_get_int(args[1]);
+            int64_t new_size = beam_get_int(args[2]);
+            if (cap_i <= 0) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int slot = (h_i > 0) ? vfs_find_fd_slot(vm, (uint64_t)h_i) : -1;
+            if (slot < 0) {
+                return cap_make_error(vm, proc_io, vm->a_ebadf, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if ((uint64_t)cap_i != vm->vfs_fds[slot].vfs_cap) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (new_size < 0) {
+                return cap_make_error(vm, proc_io, vm->a_einval, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (vm->caps.vfs_truncate == NULL) {
+                vm->stats.cap_denials++;
+                return cap_make_error(vm, proc_io, vm->a_eperm, live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            int trc = vm->caps.vfs_truncate(vm->caps.ctx, (uint64_t)cap_i,
+                                            vm->vfs_fds[slot].pal_fd, (uint64_t)new_size);
+            if (trc != 0) {
+                if (cap_err_is_denial(trc)) {
+                    vm->stats.cap_denials++;
+                }
+                return cap_make_error(vm, proc_io, vfs_err_atom(vm, trc), live_x,
+                                      out_res, out_exit_reason, out_is_crash);
+            }
+            if (vm->vfs_fds[slot].offset > (uint64_t)new_size) {
+                vm->vfs_fds[slot].offset = (uint64_t)new_size;
+            }
+            vm->stats.vfs_truncate_calls++;
+            *out_res = beam_make_atom(vm->a_ok);
+            return BIF_DONE;
+        }
+        /* Unknown rbt_vfs function -> fail closed. */
         vm->stats.cap_denials++;
         *out_exit_reason = beam_make_atom(vm->a_cap_denied);
         return BIF_FAIL_EXIT;
