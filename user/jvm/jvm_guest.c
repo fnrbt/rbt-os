@@ -73,6 +73,7 @@ static jvm_class_t g_c_w4;
 static jvm_class_t g_c_w5;
 static jvm_class_t g_c_w6;
 static jvm_class_t g_c_w7;
+static jvm_class_t g_c_w8;
 static jvm_class_t g_c_bad;
 static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
 static jvm_pkg_asset_adapter_t g_pkg_adapter;
@@ -237,7 +238,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_w4, g_class_Wave4Test, sizeof(g_class_Wave4Test)) != 0 ||
         load_cls(&g_c_w5, g_class_Wave5Test, sizeof(g_class_Wave5Test)) != 0 ||
         load_cls(&g_c_w6, g_class_Wave6Test, sizeof(g_class_Wave6Test)) != 0 ||
-        load_cls(&g_c_w7, g_class_Wave7Test, sizeof(g_class_Wave7Test)) != 0) {
+        load_cls(&g_c_w7, g_class_Wave7Test, sizeof(g_class_Wave7Test)) != 0 ||
+        load_cls(&g_c_w8, g_class_Wave8Test, sizeof(g_class_Wave8Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -478,6 +480,27 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave7Test", "integerParseIntErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 65535) {
         exit_code = 29;
+        goto done;
+    }
+
+    /* Wave 8 Arrays.equals/fill([C/[S/[J), Long.parseLong, String.replace/toUpperCase/toLowerCase. */
+    if (jvm_vm_invoke_static(&g_vm, "Wave8Test", "arraysEqualsExtraTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave8Test", "arraysFillExtraTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave8Test", "arraysFillExtraErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 7 ||
+        jvm_vm_invoke_static(&g_vm, "Wave8Test", "longParseLongTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave8Test", "longParseLongErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 65535 ||
+        jvm_vm_invoke_static(&g_vm, "Wave8Test", "stringReplaceTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave8Test", "stringCaseTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave8Test", "stringW8ErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 7) {
+        exit_code = 30;
         goto done;
     }
 
