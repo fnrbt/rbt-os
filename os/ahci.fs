@@ -178,7 +178,7 @@ let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (byte
     kWr8 ct 13<bytes> ((cnt >>> 8) &&& 255)
     if bytes > 0<bytes> then
         let dbc = ahciPrdDbc (int bytes)
-        if dbc < 0 then kernelPanic "AHCI: invalid PRD byte count"
+        if dbc = -1 then kernelPanic "AHCI: invalid PRD byte count"
         kWrDma ct 128<bytes> buf
         kWr32 ct 136<bytes> 0
         kWr32 ct 140<bytes> dbc
