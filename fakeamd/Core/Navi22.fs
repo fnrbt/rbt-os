@@ -527,6 +527,7 @@ type private Navi22HqdQueue =
       mutable Wptr: uint64
       mutable WptrPollAddr: uint64
       mutable LastPolledWptr: uint64
+      mutable PollForce: bool
       mutable AtomicReturn: uint64
       mutable IbStack: (uint32[] * int * int * int) list
       mutable Executed: int64
@@ -1404,7 +1405,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let wbAddr =
                 uint64 (sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_LO] &&& 0xFFFFFFFCu) |||
                 (uint64 sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_HI] <<< 32)
-            if wbAddr <> 0UL then writeMcU64V vmid wbAddr s.Rptr true |> ignore
+            if wbAddr <> 0UL then writeMcU64V vmid wbAddr s.Rptr true else true
+        else true
     let rec execSdmaPacket inst (inIb: bool) (vmid: int) (buf: uint32[]) (p: int) (n: int) : int * bool * bool =
         // Returns (consumedDwords, blocked, faulted). consumedDwords = 0 means incomplete/blocked.
         let s = sdmaState.[inst]
@@ -1734,7 +1736,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     let ibBlocked, ibFaulted = runSdmaIb inst
                     if ibBlocked || ibFaulted then
                         s.Blocked <- ibBlocked
-                        s.Faulted <- ibFaulted
+                        s.Faulted <- (if ibBlocked then s.Faulted || ibFaulted else ibFaulted)
                     elif not (pollSdmaWptr inst rbVmid) then
                         s.Faulted <- true
                         s.Blocked <- false
@@ -1777,9 +1779,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                             if ibB then blocked <- true
                                             if ibF then faulted <- true
                                 s.Blocked <- blocked
-                                s.Faulted <- faulted
                                 s.Rptr <- (rMod + uint64 (p * 4)) % rbSize
-                                sdmaWriteRptr inst rbVmid
+                                let wbOk = sdmaWriteRptr inst rbVmid
+                                s.Faulted <- faulted || not wbOk
                         else
                             s.Blocked <- false
     // Minimal GC 10.3.2 GFX10 ring 0 / CP stub (gfx_v10_0.c, nvd.h).
@@ -1809,7 +1811,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let wb =
                 mcPair (cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR_ADDR] &&& 0xFFFFFFFCu)
                        cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR_ADDR_HI]
-            if wb <> 0UL then writeMcU32V 0 wb rp true |> ignore
+            if wb <> 0UL then writeMcU32V 0 wb rp true else true
+        else true
     // GC 10.3.2 GFX10 MEC / KIQ / HQD helpers (gfx_v10_0.c, v10_structs.h, nvd.h).
     let mecSel () =
         let g = cpRegs.[gcReg Navi22Regs.GRBM_GFX_CNTL]
@@ -1828,6 +1831,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                   Wptr = 0UL
                   WptrPollAddr = 0UL
                   LastPolledWptr = 0UL
+                  PollForce = false
                   AtomicReturn = 0UL
                   IbStack = []
                   Executed = 0L
@@ -1872,7 +1876,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         if pollAddr <> 0UL then
             match readMcU64V (hqdVmid q) pollAddr true with
             | Some w ->
-                if force || w <> q.LastPolledWptr then
+                if force || q.PollForce || w <> q.LastPolledWptr then
+                    q.PollForce <- false
                     q.LastPolledWptr <- w
                     setHqdWptr q w
                 true
@@ -1884,7 +1889,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         let wb =
             mcPair (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR] &&& 0xFFFFFFFCu)
                    q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR_HI]
-        if wb <> 0UL then writeMcU32V (hqdVmid q) wb rp true |> ignore
+        if wb <> 0UL then writeMcU32V (hqdVmid q) wb rp true else true
     let mapHqdQueue (vmid: int) (me: int) (pipe: int) (queue: int) (doorbell: int) (mqdAddr: uint64) (wptrAddr: uint64) =
         let mqdStart = mqdAddr + 128UL * 4UL
         if mqdAddr = 0UL || (mqdAddr &&& 3UL) <> 0UL || mqdAddr > UInt64.MaxValue - uint64 ((128 + hqdCount) * 4 - 1) then
@@ -1906,6 +1911,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let effectivePoll = if wptrAddr <> 0UL then wptrAddr else hqdMqdPollAddr q
                 q.WptrPollAddr <- effectivePoll
                 q.LastPolledWptr <- 0UL
+                q.PollForce <- false
                 q.IbStack <- []
                 q.Blocked <- false
                 q.Faulted <- false
@@ -1925,6 +1931,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] <- uint32 q.Wptr
         q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI] <- uint32 (q.Wptr >>> 32)
         q.LastPolledWptr <- 0UL
+        q.PollForce <- false
         q.IbStack <- []
         q.Blocked <- false
         let mqd = mcPair q.Hqd.[hqdIdx Navi22Regs.CP_MQD_BASE_ADDR] q.Hqd.[hqdIdx Navi22Regs.CP_MQD_BASE_ADDR_HI]
@@ -2550,7 +2557,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let rbVmid = int (cpRegs.[gcReg Navi22Regs.CP_RB_VMID] &&& 0xFu)
                 if ibBlocked || ibFaulted then
                     cpBlocked <- ibBlocked
-                    cpFaulted <- ibFaulted
+                    cpFaulted <- (if ibBlocked then cpFaulted || ibFaulted else ibFaulted)
                 elif not (pollCpWptr rbVmid) then
                     cpFaulted <- true
                     cpBlocked <- false
@@ -2576,9 +2583,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let consumed, blocked, faulted, _, _, paused = execCpBuf None rbVmid 0 dws 0 availDw maxCpSteps
                             cpIbStack <- paused
                             cpBlocked <- blocked
-                            cpFaulted <- faulted
                             cpRptr <- (rMod + uint64 consumed) % sizeDw
-                            cpWriteRptr ()
+                            let wbOk = cpWriteRptr ()
+                            cpFaulted <- faulted || not wbOk
                     else
                         cpBlocked <- false
     let runHqdQueue (q: Navi22HqdQueue) =
@@ -2589,7 +2596,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 q.IbStack <- nextStack
                 if ibBlocked || ibFaulted then
                     q.Blocked <- ibBlocked
-                    q.Faulted <- ibFaulted
+                    q.Faulted <- (if ibBlocked then q.Faulted || ibFaulted else ibFaulted)
                 elif not (pollHqdWptr q false) then
                     q.Faulted <- true
                     q.Blocked <- false
@@ -2614,9 +2621,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let consumed, blocked, faulted, _, _, paused = execCpBuf (Some q) vmid 0 dws 0 availDw maxCpSteps
                             q.IbStack <- paused
                             q.Blocked <- blocked
-                            q.Faulted <- faulted
                             q.Rptr <- (rMod + uint64 consumed) % sizeDw
-                            writeHqdRptr q
+                            let wbOk = writeHqdRptr q
+                            q.Faulted <- faulted || not wbOk
                     else
                         q.Blocked <- false
     let runMec () =
@@ -3063,6 +3070,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     q.Rptr <- uint64 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR]
                     q.WptrPollAddr <- hqdMqdPollAddr q
                     q.LastPolledWptr <- 0UL
+                    q.PollForce <- false
                     if q.WptrPollAddr <> 0UL then
                         if not (pollHqdWptr q true) then
                             q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
@@ -3076,6 +3084,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         if isKiq q then runMec () else runHqdQueue q
                 elif reg = Navi22Regs.CP_HQD_DEQUEUE_REQUEST && value &&& 7u <> 0u && hqdActive q then
                     unmapHqdQueue q
+                elif reg = Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR || reg = Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR_HI then
+                    q.WptrPollAddr <- hqdMqdPollAddr q
+                    q.LastPolledWptr <- 0UL
+                    q.PollForce <- true
                 elif reg = Navi22Regs.CP_HQD_PQ_RPTR then q.Rptr <- uint64 value
                 elif reg = Navi22Regs.CP_HQD_PQ_WPTR_LO then q.Wptr <- (q.Wptr &&& 0xFFFFFFFF00000000UL) ||| uint64 value
                 elif reg = Navi22Regs.CP_HQD_PQ_WPTR_HI then q.Wptr <- (q.Wptr &&& 0xFFFFFFFFUL) ||| (uint64 value <<< 32)
