@@ -1,20 +1,24 @@
 module AppStoreApp
 
 // ============================================================================
-// Modern Dinah/Wisp App Store + Interactive Launched Flatpak Runner
+// Classic Tk 8.6 App Store (Flathub + Packages/1)
 //
 // - Pure Model / UiEvent / UiAction / RenderCmd / HitTest core with zero BCL
 //   calls and zero module-level mutables. Compiles cleanly under both
 //   `dotnet fsi --define:HOST_TEST` and `rbtc --kernel --define ADDR64 --define RBT`.
+// - Visual chrome mirrors os/dinah_wisp_app.fs and os/dinah_repl_app.fs
+//   (#D9D9D9 gray chrome, #E2E2E2 header band with etched rule, 3D raised
+//   #E4E4E4 buttons, sunken #FFFFFF entry/list panes, etched sunken status
+//   bar cells, restrained neutral ink, crisp 12px-13px typography).
 // - Window size: 860x580 (origin 210, 70).
 // - Capability-scoped: talks strictly through injected CapRpc ("LinuxRun/1")
 //   and AppManager/1 channels. Zero ambient sockets, files, or globals.
-// - Also includes FlatpakRunnerApp: interactive GNOME Calculator (360x440 at
-//   520, 140) and generic sandboxed Flatpak window (480x360 at 460, 150).
+// - Zero fake/stub apps: clicking Open on a Flathub app sends `flatpak_run`
+//   over LinuxRun/1 CapRpc and displays the real reply or error.
 // ============================================================================
 
 // ============================================================================
-// Constants & Modern Slate Palette (0xRRGGBB)
+// Constants & Classic Tk 8.6 Palette (0xRRGGBB)
 // ============================================================================
 
 [<Literal>]
@@ -27,24 +31,6 @@ let StoreOriginX = 210
 let StoreOriginY = 70
 
 [<Literal>]
-let CalcWinW = 360
-[<Literal>]
-let CalcWinH = 440
-[<Literal>]
-let CalcOriginX = 520
-[<Literal>]
-let CalcOriginY = 140
-
-[<Literal>]
-let SandboxWinW = 480
-[<Literal>]
-let SandboxWinH = 360
-[<Literal>]
-let SandboxOriginX = 460
-[<Literal>]
-let SandboxOriginY = 150
-
-[<Literal>]
 let FilterAll = 0
 [<Literal>]
 let FilterFlatpak = 1
@@ -54,17 +40,19 @@ let FilterNative = 2
 let FilterInstalled = 3
 
 [<Literal>]
-let private SidebarW = 172
+let private HeaderH = 46
 [<Literal>]
-let private HeaderH = 60
+let private ToolbarHDesktop = 38
 [<Literal>]
-let private FooterH = 30
+let private ToolbarHCompact = 72
+[<Literal>]
+let private FooterH = 28
+[<Literal>]
+let private ColHdrH = 28
+[<Literal>]
+let private RowH = 70
 [<Literal>]
 let private MaxQueryLen = 48
-[<Literal>]
-let private CardH = 88
-[<Literal>]
-let private CardGap = 10
 
 // Linux evdev key codes (0x01010000 | code)
 [<Literal>]
@@ -73,78 +61,72 @@ let KeyEsc = 1
 let KeyBackspace = 14
 [<Literal>]
 let KeyEnter = 28
+[<Literal>]
+let KeyUp = 103
+[<Literal>]
+let KeyDown = 108
 
-// Modern palette
+// Classic Tk 8.6 palette (aligned with os/dinah_wisp_app.fs / os/dinah_repl_app.fs)
 [<Literal>]
-let ColSidebarBg = 0x0F172A      // Dark slate 900
+let ColWinBg = 0xD9D9D9
 [<Literal>]
-let ColSidebarHover = 0x1E293B   // Slate 800
+let ColHeaderBg = 0xE2E2E2
 [<Literal>]
-let ColSidebarActive = 0x1E293B  // Slate 800
+let ColBadgeBg = 0xDCDCDC
 [<Literal>]
-let ColSidebarText = 0xCBD5E1    // Slate 300
+let ColPaneBg = 0xFFFFFF
 [<Literal>]
-let ColSidebarMuted = 0x64748B   // Slate 500
+let ColColHdrBg = 0xE4E4E4
 [<Literal>]
-let ColAccent = 0x2563EB         // Blue 600
+let ColColHdrRule = 0xA8A8A8
 [<Literal>]
-let ColAccentHover = 0x1D4ED8    // Blue 700
+let ColRule = 0xC8C8C8
+
 [<Literal>]
-let ColAccentLight = 0x3B82F6    // Blue 500
+let ColBtnFace = 0xE4E4E4
 [<Literal>]
-let ColAccentTint = 0xEFF6FF     // Blue 50
+let ColBtnHover = 0xEFEFEF
 [<Literal>]
-let ColCanvasBg = 0xF1F5F9       // Slate 100
+let ColBtnActive = 0xCCCCCC
 [<Literal>]
-let ColHeaderBg = 0xFFFFFF       // White
+let ColBtnOuter = 0x555555
 [<Literal>]
-let ColCardBg = 0xFFFFFF         // White
+let ColBevelHi = 0xFFFFFF
 [<Literal>]
-let ColBorder = 0xE2E8F0         // Slate 200
+let ColBevelSh = 0x707070
+
 [<Literal>]
-let ColBorderStrong = 0xCBD5E1   // Slate 300
+let ColSunkenOuterTL = 0x6A6A6A
 [<Literal>]
-let ColInk = 0x0F172A            // Slate 900
+let ColSunkenInnerTL = 0xA4A4A4
 [<Literal>]
-let ColText = 0x334155           // Slate 700
+let ColSunkenInnerBR = 0xEAEAEA
 [<Literal>]
-let ColMuted = 0x64748B          // Slate 500
+let ColSunkenOuterBR = 0xFFFFFF
+[<Literal>]
+let ColCellShadow = 0x808080
+
+[<Literal>]
+let ColInk = 0x111111
+[<Literal>]
+let ColText = 0x333333
+[<Literal>]
+let ColMuted = 0x555555
 [<Literal>]
 let ColWhite = 0xFFFFFF
+
 [<Literal>]
-let ColGreen = 0x16A34A          // Green 600
+let ColTagBg = 0xEFEFEF
 [<Literal>]
-let ColGreenHover = 0x15803D     // Green 700
+let ColTagBorder = 0xA0A0A0
 [<Literal>]
-let ColGreenBg = 0xDCFCE7        // Green 100
+let ColInstBg = 0xE8F5E9
 [<Literal>]
-let ColGreenFg = 0x166534        // Green 800
+let ColInstBorder = 0x1B5E20
 [<Literal>]
-let ColAmberBg = 0xFEF3C7        // Amber 100
+let ColInstFg = 0x1B5E20
 [<Literal>]
-let ColAmberFg = 0x92400E        // Amber 800
-[<Literal>]
-let ColSlatePillBg = 0xE2E8F0    // Slate 200
-[<Literal>]
-let ColSlatePillFg = 0x334155    // Slate 700
-[<Literal>]
-let ColDangerBg = 0xFEE2E2       // Red 100
-[<Literal>]
-let ColDangerBorder = 0xFCA5A5   // Red 300
-[<Literal>]
-let ColDangerFg = 0xB91C1C       // Red 700
-[<Literal>]
-let ColCalcDisplay = 0x0F172A    // Slate 900
-[<Literal>]
-let ColCalcKeyNum = 0xFFFFFF
-[<Literal>]
-let ColCalcKeyOp = 0xE0E7FF      // Indigo 100
-[<Literal>]
-let ColCalcKeyOpFg = 0x3730A3    // Indigo 800
-[<Literal>]
-let ColCalcKeyEq = 0x2563EB      // Blue 600
-[<Literal>]
-let ColCalcKeyClr = 0xFEE2E2     // Red 100
+let ColDangerFg = 0x991B1B
 
 // ============================================================================
 // Pure Domain Types
@@ -170,8 +152,11 @@ type StoreItem =
 type HitTarget =
     | HitFilter of int
     | HitSearchBox
+    | HitSearchBtn
     | HitSearchClear
     | HitUpdateAll
+    | HitScrollPrev
+    | HitScrollNext
     | HitInstall of string
     | HitOpen of string
     | HitUninstall of string
@@ -184,12 +169,17 @@ type HitBox =
 type RenderCmd =
     | Clear of color: int
     | FillRect of rect: Rect * color: int
-    | RoundBox of rect: Rect * fill: int * border: int * borderW: int
+    | BevelButton of rect: Rect * fill: int * tl: int * br: int * outer: int
+    | SunkenBevel of rect: Rect * fill: int
+    | SunkenCell of rect: Rect * fill: int
+    | EtchedHLine of x: int * y: int * w: int
+    | BorderBox of rect: Rect * fill: int * border: int
     | Text of x: int * y: int * size: int * bold: bool * color: int * text: string
 
 type UiEvent =
     | Click of x: int * y: int
     | PointerMove of x: int * y: int
+    | PointerUp
     | TypeChar of char
     | Backspace
     | ClearSearch
@@ -213,6 +203,7 @@ type Model =
       Query: string
       SearchFocused: bool
       HoverTarget: HitTarget option
+      PressedTarget: HitTarget option
       StatusText: string
       StatusOk: bool
       RpcConnected: bool
@@ -226,7 +217,7 @@ let private mkRect (x: int) (y: int) (w: int) (h: int) : Rect =
     { X = x; Y = y; W = (if w < 0 then 0 else w); H = (if h < 0 then 0 else h) }
 
 let private pointInRect (r: Rect) (x: int) (y: int) : bool =
-    x >= r.X && x < r.X + r.W && y >= r.Y && y < r.Y + r.H
+    r.W > 0 && r.H > 0 && x >= r.X && x < r.X + r.W && y >= r.Y && y < r.Y + r.H
 
 let private toLowerAscii (s: string) : string =
     let n = s.Length
@@ -331,41 +322,13 @@ let private intToStr (v: int) : string =
             w <- w + 1
         System.String(out)
 
-let private iconColorFor (appId: string) (origin: string) : int =
-    if appId = "org.gnome.Calculator" then 0x2563EB
-    elif appId = "org.gimp.GIMP" then 0x7C3AED
-    elif appId = "org.mozilla.firefox" then 0xEA580C
-    elif appId = "org.videolan.VLC" then 0xD97706
-    elif appId = "org.libreoffice.LibreOffice" then 0x0D9488
-    elif appId = "md.obsidian.Obsidian" then 0x6D28D9
-    elif appId = "com.visualstudio.code" then 0x0284C7
-    elif appId = "org.gnome.TextEditor" then 0x475569
-    elif origin = "Packages/1" then 0x0F766E
-    else 0x334155
-
-let private indexOfSpace (s: string) : int =
-    let mutable found = -1
-    let mutable i = 0
-    while found < 0 && i < s.Length do
-        if s.[i] = ' ' then found <- i
-        i <- i + 1
-    found
-
-let private monogramFor (name: string) : string =
-    if name.Length = 0 then "?"
-    elif name.Length = 1 then name
+let private joinCaps (caps: string[]) : string =
+    if caps.Length = 0 then ""
     else
-        let sp = indexOfSpace name
-        if sp > 0 && sp + 1 < name.Length then
-            name.Substring(0, 1) + name.Substring(sp + 1, 1)
-        else
-            name.Substring(0, 2)
-
-let private capPillColors (cap: string) : int * int =
-    if cap = "No Net" || cap = "No Ambient FS" then ColGreenBg, ColGreenFg
-    elif cap = "Net" || cap = "Audio" then ColAmberBg, ColAmberFg
-    elif containsSubstr cap "Portal:" || cap = "Scoped Storage" then ColAccentTint, ColAccent
-    else ColSlatePillBg, ColSlatePillFg
+        let mutable acc = caps.[0]
+        for i = 1 to caps.Length - 1 do
+            acc <- acc + ", " + caps.[i]
+        acc
 
 let private isAllowedQueryChar (c: char) : bool =
     let code = int c
@@ -375,7 +338,7 @@ let private isAllowedQueryChar (c: char) : bool =
     || code = 45 || code = 46 || code = 95 || code = 32
 
 // ============================================================================
-// Default Fallback Catalog & LinuxRun/1 Catalog Parser
+// Default Catalog & LinuxRun/1 Catalog Parser
 // ============================================================================
 
 let defaultItems () : StoreItem[] =
@@ -527,7 +490,7 @@ let appManagerProfileFor (appId: string) (origin: string) : string =
         elif appId = "rbt.os.LinuxMgr" then "linux-mgr"
         else "app-store"
     else
-        "flatpak:" + appId
+        ""
 
 let initialModel (w: int) (h: int) : Model =
     { WinW = (if w < 480 then 480 else w)
@@ -537,7 +500,8 @@ let initialModel (w: int) (h: int) : Model =
       Query = ""
       SearchFocused = false
       HoverTarget = None
-      StatusText = "Flathub + Packages/1 catalog ready"
+      PressedTarget = None
+      StatusText = "Flathub + Packages/1 catalog"
       StatusOk = true
       RpcConnected = false
       ScrollRow = 0 }
@@ -571,10 +535,9 @@ let filteredItems (m: Model) : StoreItem[] =
         else Array.sub buf 0 count
 
 let private setItemInstalled (items: StoreItem[]) (appId: string) (installed: bool) : StoreItem[] =
-    let out = Array.init items.Length (fun i ->
+    Array.init items.Length (fun i ->
         let it = items.[i]
         if it.AppId = appId then { it with Installed = installed } else it)
-    out
 
 let private findItem (items: StoreItem[]) (appId: string) : StoreItem option =
     let mutable found = None
@@ -584,202 +547,347 @@ let private findItem (items: StoreItem[]) (appId: string) : StoreItem option =
         i <- i + 1
     found
 
+// Honest RPC reply application helpers (never fake success on error/offline)
+let applyCatalogReply (m: Model) (raw: string) : Model =
+    let parsed = parseCatalogResponse raw
+    { m with
+        Items = parsed
+        RpcConnected = true
+        StatusText = intToStr parsed.Length + " apps loaded from LinuxRun/1"
+        StatusOk = true }
+
+let applyRpcError (m: Model) (verb: string) (code: int) : Model =
+    { m with
+        StatusText = verb + " error (" + intToStr code + ")"
+        StatusOk = false }
+
+let applyRpcDisconnected (m: Model) (verb: string) : Model =
+    { m with
+        RpcConnected = false
+        StatusText = verb + " unavailable: LinuxRun/1 disconnected"
+        StatusOk = false }
+
+let applyInstallReply (m: Model) (appId: string) (reply: string) : Model =
+    let msg = if reply.Length > 0 then reply else "Installed " + appId
+    { m with
+        Items = setItemInstalled m.Items appId true
+        RpcConnected = true
+        StatusText = msg
+        StatusOk = true }
+
+let applyUninstallReply (m: Model) (appId: string) (reply: string) : Model =
+    let msg = if reply.Length > 0 then reply else "Removed " + appId
+    { m with
+        Items = setItemInstalled m.Items appId false
+        RpcConnected = true
+        StatusText = msg
+        StatusOk = true }
+
+let applyUpdateReply (m: Model) (reply: string) : Model =
+    let msg = if reply.Length > 0 then reply else "Update complete"
+    { m with
+        RpcConnected = true
+        StatusText = msg
+        StatusOk = true }
+
+let applyOpenReply (m: Model) (appId: string) (reply: string) : Model =
+    let msg = if reply.Length > 0 then reply else "flatpak_run ok: " + appId
+    { m with
+        RpcConnected = true
+        StatusText = msg
+        StatusOk = true }
+
 // ============================================================================
-// Pure Layout & Render Command Generation (Modern Slate + Crisp White Cards)
+// Pure Layout & Classic Tk 8.6 Render Command Generation
 // ============================================================================
 
+let private maxInt (a: int) (b: int) : int = if a >= b then a else b
+let private minInt (a: int) (b: int) : int = if a <= b then a else b
+
+let private drawTkButton
+    (hits: HitBox list)
+    (cmds: RenderCmd list)
+    (hover: HitTarget option)
+    (pressed: HitTarget option)
+    (target: HitTarget)
+    (r: Rect)
+    (isActive: bool)
+    (fg: int)
+    (bold: bool)
+    (fontSize: int)
+    (label: string)
+    (hitLabel: string)
+    : HitBox list * RenderCmd list =
+    if r.W <= 0 || r.H <= 0 then hits, cmds
+    else
+        let isSunken = isActive || pressed = Some target
+        let isHovered = (not isSunken) && hover = Some target
+        let face =
+            if isSunken then ColBtnActive
+            elif isHovered then ColBtnHover
+            else ColBtnFace
+        let tl = if isSunken then ColBevelSh else ColBevelHi
+        let br = if isSunken then ColBevelHi else ColBevelSh
+        let off = if isSunken then 1 else 0
+        let approxW = label.Length * ((fontSize * 56) / 100)
+        let tx = r.X + maxInt 5 ((r.W - approxW) / 2) + off
+        let ty = r.Y + (r.H * 66) / 100 + off
+        let hb = { Target = target; Rect = r; Label = hitLabel }
+        let c1 = BevelButton(r, face, tl, br, ColBtnOuter)
+        let c2 = Text(tx, ty, fontSize, bold, fg, label)
+        hb :: hits, c2 :: c1 :: cmds
+
+let private drawBadge
+    (cmds: RenderCmd list)
+    (r: Rect)
+    (bg: int)
+    (border: int)
+    (fg: int)
+    (bold: bool)
+    (label: string)
+    : RenderCmd list =
+    if r.W <= 4 || r.H <= 4 then cmds
+    else
+        let approxW = label.Length * 7
+        let tx = r.X + maxInt 5 ((r.W - approxW) / 2)
+        let ty = r.Y + (r.H * 72) / 100
+        Text(tx, ty, 12, bold, fg, label)
+        :: BorderBox(r, bg, border)
+        :: cmds
+
+let private visibleRowCapacity (winW: int) (winH: int) : int =
+    let w = maxInt 480 winW
+    let h = maxInt 360 winH
+    let toolbarH = if w < 640 then ToolbarHCompact else ToolbarHDesktop
+    let footerY = h - FooterH
+    let paneY = HeaderH + toolbarH + 6
+    let paneH = maxInt 80 (footerY - paneY - 8)
+    let listH = maxInt RowH (paneH - 4 - ColHdrH)
+    maxInt 1 (listH / RowH)
+
 let layoutAndRender (m: Model) : HitBox list * RenderCmd list =
-    let w = m.WinW
-    let h = m.WinH
+    let w = maxInt 480 m.WinW
+    let h = maxInt 360 m.WinH
+    let pad = 10
+    let compact = w < 640
+    let toolbarH = if compact then ToolbarHCompact else ToolbarHDesktop
+    let footerY = h - FooterH
+
     let mutable hits : HitBox list = []
     let mutable cmds : RenderCmd list = []
 
-    cmds <- Clear ColCanvasBg :: cmds
+    // Window background (#D9D9D9)
+    cmds <- Clear ColWinBg :: cmds
 
-    // Left dark slate sidebar
-    cmds <- FillRect(mkRect 0 0 SidebarW h, ColSidebarBg) :: cmds
-    cmds <- FillRect(mkRect (SidebarW - 1) 0 1 h, 0x1E293B) :: cmds
+    // ------------------------------------------------------------------------
+    // Header band (#E2E2E2) with etched horizontal rule
+    // ------------------------------------------------------------------------
+    cmds <- FillRect(mkRect 0 0 w HeaderH, ColHeaderBg) :: cmds
+    cmds <- EtchedHLine(0, HeaderH - 2, w) :: cmds
+    cmds <- Text(pad + 2, 28, 13, true, ColInk, "App Store") :: cmds
 
-    // Brand mark
-    cmds <- RoundBox(mkRect 16 14 32 32, ColAccent, ColAccentLight, 1) :: cmds
-    cmds <- Text(25, 35, 13, true, ColWhite, "RS") :: cmds
-    cmds <- Text(56, 28, 13, true, ColWhite, "App Store") :: cmds
-    cmds <- Text(56, 43, 9, false, ColSidebarMuted, "Flathub + rbt-os") :: cmds
+    let updW = 96
+    let updH = 28
+    let updR = mkRect (w - pad - updW) 8 updW updH
+    let badgeX = pad + 88
+    let badgeW = if compact then 156 else 224
+    if badgeX + badgeW + 10 <= updR.X then
+        let bTxt = if compact then "Flathub + Pkg/1" else "Flathub + Packages/1 · Tk 8.6"
+        cmds <- SunkenCell(mkRect badgeX 10 badgeW 24, ColBadgeBg) :: cmds
+        cmds <- Text(badgeX + 8, 27, 12, false, ColText, bTxt) :: cmds
 
-    // Sidebar section title
-    cmds <- Text(16, 78, 9, true, ColSidebarMuted, "DISCOVER") :: cmds
+    let h1, c1 =
+        drawTkButton hits cmds m.HoverTarget m.PressedTarget HitUpdateAll updR false ColInk true 12 "Update All" "update_all"
+    hits <- h1
+    cmds <- c1
 
-    let navItems =
-        [| (FilterAll, "All Apps", m.Items.Length)
-           (FilterFlatpak, "Flatpak", (let mutable c = 0 in (for i = 0 to m.Items.Length - 1 do if m.Items.[i].Origin = "Flathub" then c <- c + 1); c))
-           (FilterNative, "Native", (let mutable c = 0 in (for i = 0 to m.Items.Length - 1 do if m.Items.[i].Origin = "Packages/1" then c <- c + 1); c))
-           (FilterInstalled, "Installed", (let mutable c = 0 in (for i = 0 to m.Items.Length - 1 do if m.Items.[i].Installed then c <- c + 1); c)) |]
+    // ------------------------------------------------------------------------
+    // Toolbar row: classic Tk 3D filter tabs + sunken white search entry
+    // ------------------------------------------------------------------------
+    let barY = HeaderH + 6
+    let ctrlH = 28
+    let tabWidths =
+        if compact then [| 44; 66; 60; 76 |]
+        else [| 54; 76; 70; 88 |]
+    let tabLabels = [| "All"; "Flatpak"; "Native"; "Installed" |]
+    let tabIds = [| FilterAll; FilterFlatpak; FilterNative; FilterInstalled |]
+    let mutable tx = pad
+    for i = 0 to 3 do
+        let tr = mkRect tx barY tabWidths.[i] ctrlH
+        let isActive = m.Filter = tabIds.[i]
+        let ht, ct =
+            drawTkButton hits cmds m.HoverTarget m.PressedTarget (HitFilter tabIds.[i]) tr isActive ColInk isActive 12 tabLabels.[i] tabLabels.[i]
+        hits <- ht
+        cmds <- ct
+        tx <- tx + tabWidths.[i] + 4
 
-    for ni = 0 to navItems.Length - 1 do
-        let (fid, label, cnt) = navItems.[ni]
-        let ny = 90 + ni * 38
-        let nr = mkRect 10 ny (SidebarW - 20) 32
-        let isActive = m.Filter = fid
-        let isHover = m.HoverTarget = Some (HitFilter fid)
-        if isActive then
-            cmds <- RoundBox(nr, ColSidebarActive, ColAccentLight, 1) :: cmds
-            cmds <- FillRect(mkRect 10 (ny + 6) 3 20, ColAccentLight) :: cmds
-        elif isHover then
-            cmds <- RoundBox(nr, ColSidebarHover, ColSidebarHover, 0) :: cmds
-        let fg = if isActive then ColWhite else ColSidebarText
-        cmds <- Text(24, ny + 21, 11, isActive, fg, label) :: cmds
-        let badgeTxt = intToStr cnt
-        let badgeR = mkRect (SidebarW - 44) (ny + 8) 26 16
-        cmds <- RoundBox(badgeR, (if isActive then ColAccent else 0x1E293B), (if isActive then ColAccent else 0x334155), 1) :: cmds
-        cmds <- Text(badgeR.X + (if cnt >= 10 then 6 else 9), badgeR.Y + 12, 9, true, ColWhite, badgeTxt) :: cmds
-        hits <- { Target = HitFilter fid; Rect = nr; Label = label } :: hits
+    // Search bar + Search & Clear raised buttons (same row on desktop, second row on compact)
+    let sBarY = if compact then barY + ctrlH + 6 else barY
+    let clrW = 58
+    let sBtnW = 68
+    let clrR = mkRect (w - pad - clrW) sBarY clrW ctrlH
+    let sBtnR = mkRect (clrR.X - 4 - sBtnW) sBarY sBtnW ctrlH
+    let searchX = if compact then pad else tx + 8
+    let searchW = maxInt 72 (sBtnR.X - 6 - searchX)
+    let searchR = mkRect searchX sBarY searchW ctrlH
 
-    // Sandbox info panel at bottom of sidebar
-    let infoR = mkRect 12 (h - FooterH - 86) (SidebarW - 24) 74
-    cmds <- RoundBox(infoR, 0x1E293B, 0x334155, 1) :: cmds
-    cmds <- Text(infoR.X + 10, infoR.Y + 20, 9, true, ColAccentLight, "SANDBOX ISOLATION") :: cmds
-    cmds <- Text(infoR.X + 10, infoR.Y + 36, 9, false, ColSidebarText, "Co-kernel Flatpak") :: cmds
-    cmds <- Text(infoR.X + 10, infoR.Y + 50, 9, false, ColSidebarMuted, "No ambient FS") :: cmds
-    cmds <- Text(infoR.X + 10, infoR.Y + 63, 9, false, ColSidebarMuted, "Signed Packages/1") :: cmds
-
-    // Main area header
-    let mainX = SidebarW
-    let mainW = w - SidebarW
-    cmds <- FillRect(mkRect mainX 0 mainW HeaderH, ColHeaderBg) :: cmds
-    cmds <- FillRect(mkRect mainX (HeaderH - 1) mainW 1, ColBorder) :: cmds
-
-    // Search bar
-    let searchX = mainX + 18
-    let searchY = 13
-    let updW = 92
-    let searchW = mainW - 18 - 18 - updW - 12
-    let searchH = 34
-    let searchR = mkRect searchX searchY searchW searchH
-    let sBorder = if m.SearchFocused then ColAccent else ColBorderStrong
-    let sBorderW = if m.SearchFocused then 2 else 1
-    cmds <- RoundBox(searchR, ColWhite, sBorder, sBorderW) :: cmds
+    cmds <- SunkenBevel(searchR, ColPaneBg) :: cmds
+    let maxQueryChars = maxInt 8 ((searchW - 18) / 7)
     if m.Query.Length = 0 then
-        let placeholder = if m.SearchFocused then "Type to search Flathub & Packages/1..." else "Search apps (e.g. calc, gimp, notes)..."
-        cmds <- Text(searchX + 14, searchY + 21, 11, false, ColMuted, placeholder) :: cmds
+        let placeholder = if m.SearchFocused then "|" else (if compact then "Search..." else "Search apps (e.g. calc, gimp)...")
+        let pCol = if m.SearchFocused then ColInk else ColMuted
+        cmds <- Text(searchR.X + 8, searchR.Y + 19, 12, false, pCol, truncateText placeholder maxQueryChars) :: cmds
     else
         let shown = m.Query + (if m.SearchFocused then "|" else "")
-        cmds <- Text(searchX + 14, searchY + 21, 11, false, ColInk, truncateText shown 52) :: cmds
+        cmds <- Text(searchR.X + 8, searchR.Y + 19, 12, false, ColInk, truncateText shown maxQueryChars) :: cmds
     hits <- { Target = HitSearchBox; Rect = searchR; Label = "search" } :: hits
 
-    // Search clear button (always hit-mapped at right edge of search box for deterministic coords)
-    let clearR = mkRect (searchX + searchW - 28) (searchY + 6) 22 22
-    if m.Query.Length > 0 then
-        cmds <- RoundBox(clearR, ColSlatePillBg, ColBorderStrong, 1) :: cmds
-        cmds <- Text(clearR.X + 7, clearR.Y + 15, 11, true, ColText, "x") :: cmds
-    hits <- { Target = HitSearchClear; Rect = clearR; Label = "clear" } :: hits
+    let hs, cs =
+        drawTkButton hits cmds m.HoverTarget m.PressedTarget HitSearchBtn sBtnR false ColInk true 12 "Search" "search_btn"
+    hits <- hs
+    cmds <- cs
+    let hc, cc =
+        drawTkButton hits cmds m.HoverTarget m.PressedTarget HitSearchClear clrR false ColInk false 12 "Clear" "clear"
+    hits <- hc
+    cmds <- cc
 
-    // Update All button
-    let updR = mkRect (searchX + searchW + 12) searchY updW searchH
-    let updBg = if m.HoverTarget = Some HitUpdateAll then ColSlatePillBg else ColHeaderBg
-    cmds <- RoundBox(updR, updBg, ColBorderStrong, 1) :: cmds
-    cmds <- Text(updR.X + 14, updR.Y + 21, 11, true, ColText, "Update All") :: cmds
-    hits <- { Target = HitUpdateAll; Rect = updR; Label = "update_all" } :: hits
+    // ------------------------------------------------------------------------
+    // Application list pane (sunken white #FFFFFF)
+    // ------------------------------------------------------------------------
+    let paneX = pad
+    let paneY = HeaderH + toolbarH + 6
+    let paneW = w - pad * 2
+    let paneH = maxInt 80 (footerY - paneY - 8)
+    cmds <- SunkenBevel(mkRect paneX paneY paneW paneH, ColPaneBg) :: cmds
 
-    // Main list header strip
+    let inX = paneX + 2
+    let inY = paneY + 2
+    let inW = paneW - 4
+    let inH = paneH - 4
+
     let visible = filteredItems m
-    let listTitle =
-        if m.Filter = FilterFlatpak then "Flatpak Apps (Flathub)"
-        elif m.Filter = FilterNative then "Native rbt-os Apps (Packages/1)"
-        elif m.Filter = FilterInstalled then "Installed Applications"
-        else "All Applications"
-    cmds <- Text(mainX + 18, HeaderH + 22, 12, true, ColInk, listTitle) :: cmds
-    cmds <- Text(mainX + mainW - 92, HeaderH + 22, 10, false, ColMuted, intToStr visible.Length + " shown") :: cmds
+    let visCap = visibleRowCapacity w h
+    let maxScroll = maxInt 0 (visible.Length - visCap)
+    let startIdx =
+        if m.ScrollRow < 0 then 0
+        elif m.ScrollRow > maxScroll then maxScroll
+        else m.ScrollRow
 
-    // App cards
-    let cardsTopY = HeaderH + 34
-    let cardsBottomY = h - FooterH - 8
-    let cardX = mainX + 18
-    let cardW = mainW - 36
-    let mutable cy = cardsTopY
-    let startIdx = if m.ScrollRow < 0 then 0 else m.ScrollRow
+    // Column header strip
+    cmds <- FillRect(mkRect inX inY inW ColHdrH, ColColHdrBg) :: cmds
+    cmds <- FillRect(mkRect inX inY inW 1, ColWhite) :: cmds
+    cmds <- FillRect(mkRect inX (inY + ColHdrH - 1) inW 1, ColColHdrRule) :: cmds
+
+    let endIdx = minInt visible.Length (startIdx + visCap)
+    let countTxt =
+        if visible.Length = 0 then "0 shown"
+        else intToStr (startIdx + 1) + "-" + intToStr endIdx + " of " + intToStr visible.Length
+    cmds <- Text(inX + 12, inY + 18, 12, true, ColText, "APPLICATION · ORIGIN · SUMMARY") :: cmds
+    if visible.Length > visCap then
+        let nextR = mkRect (inX + inW - 56) (inY + 3) 48 22
+        let prevR = mkRect (nextR.X - 52) (inY + 3) 48 22
+        let hp, cp = drawTkButton hits cmds m.HoverTarget m.PressedTarget HitScrollPrev prevR false ColInk false 12 "Prev" "prev"
+        hits <- hp; cmds <- cp
+        let hn, cn = drawTkButton hits cmds m.HoverTarget m.PressedTarget HitScrollNext nextR false ColInk false 12 "Next" "next"
+        hits <- hn; cmds <- cn
+        cmds <- Text(prevR.X - 98, inY + 18, 12, false, ColMuted, countTxt) :: cmds
+    else
+        cmds <- Text(inX + inW - 92, inY + 18, 12, false, ColMuted, countTxt) :: cmds
+
+    // Rows
+    let rowStartY = inY + ColHdrH
+    let rowLimitY = inY + inH
 
     if visible.Length = 0 then
-        let emptyR = mkRect cardX cy cardW 84
-        cmds <- RoundBox(emptyR, ColCardBg, ColBorder, 1) :: cmds
-        cmds <- Text(cardX + 24, cy + 38, 12, true, ColInk, "No matching applications") :: cmds
-        cmds <- Text(cardX + 24, cy + 58, 10, false, ColMuted, "Try clearing the search query or switching filter tabs.") :: cmds
+        cmds <- Text(inX + 16, rowStartY + 34, 13, true, ColInk, "No matching applications") :: cmds
+        cmds <- Text(inX + 16, rowStartY + 56, 12, false, ColMuted, "Try clearing the search query or switching filter tabs.") :: cmds
     else
+        let mutable cy = rowStartY
         let mutable i = startIdx
-        while i < visible.Length && cy + CardH <= cardsBottomY do
+        while i < visible.Length && cy + RowH <= rowLimitY + 2 do
             let it = visible.[i]
-            let cr = mkRect cardX cy cardW CardH
-            cmds <- RoundBox(cr, ColCardBg, ColBorder, 1) :: cmds
-
-            // Icon monogram tile
-            let iconR = mkRect (cardX + 14) (cy + 20) 48 48
-            cmds <- RoundBox(iconR, iconColorFor it.AppId it.Origin, iconColorFor it.AppId it.Origin, 0) :: cmds
-            cmds <- Text(iconR.X + 13, iconR.Y + 30, 15, true, ColWhite, monogramFor it.Name) :: cmds
-
-            // Title + Origin badge + Version/Size
-            let tx = cardX + 74
-            cmds <- Text(tx, cy + 25, 13, true, ColInk, truncateText it.Name 28) :: cmds
-            let originX = tx + min 190 (it.Name.Length * 7 + 18)
             let isFlatpak = it.Origin = "Flathub"
-            let origW = if isFlatpak then 58 else 72
-            let origR = mkRect originX (cy + 12) origW 16
-            cmds <- RoundBox(origR, (if isFlatpak then ColAccentTint else ColGreenBg), (if isFlatpak then 0xBFDBFE else 0x86EFAC), 1) :: cmds
-            cmds <- Text(origR.X + 7, origR.Y + 12, 9, true, (if isFlatpak then ColAccent else ColGreenFg), it.Origin) :: cmds
-            if it.Installed then
-                let instR = mkRect (originX + origW + 6) (cy + 12) 56 16
-                cmds <- RoundBox(instR, ColGreenBg, 0x86EFAC, 1) :: cmds
-                cmds <- Text(instR.X + 7, instR.Y + 12, 9, true, ColGreenFg, "Installed") :: cmds
 
-            // Summary line
-            cmds <- Text(tx, cy + 44, 10, false, ColText, truncateText it.Summary 56) :: cmds
+            // Crisp hairline separator rule
+            cmds <- FillRect(mkRect inX (cy + RowH - 1) inW 1, ColRule) :: cmds
 
-            // Capability pills + metadata
-            let mutable px = tx
-            let py = cy + 56
-            let maxPillX = cardX + cardW - 186
-            for ci = 0 to it.Capabilities.Length - 1 do
-                let cap = it.Capabilities.[ci]
-                let pw = cap.Length * 6 + 14
-                if px + pw <= maxPillX then
-                    let pBg, pFg = capPillColors cap
-                    cmds <- RoundBox(mkRect px py pw 18, pBg, pBg, 0) :: cmds
-                    cmds <- Text(px + 7, py + 13, 9, true, pFg, cap) :: cmds
-                    px <- px + pw + 6
-            let metaTxt = "v" + it.Version + " · " + intToStr it.SizeMb + " MB"
-            if px + 84 <= maxPillX + 12 then
-                cmds <- Text(px + 4, py + 13, 9, false, ColMuted, metaTxt) :: cmds
+            // Right-side 3D raised Tk 8.6 action buttons
+            let btnH = 28
+            let by = cy + (RowH - btnH) / 2
+            let rightEdge = inX + inW - 12
+            let textLimitX =
+                if not it.Installed then rightEdge - 92
+                elif isFlatpak then rightEdge - 170
+                else rightEdge - 88
+            let maxTextW = maxInt 120 (textLimitX - (inX + 12))
 
-            // Right-side action button(s)
             if not it.Installed then
-                let btnR = mkRect (cardX + cardW - 110) (cy + 27) 94 34
-                let bg = if m.HoverTarget = Some (HitInstall it.AppId) then ColAccentHover else ColAccent
-                cmds <- RoundBox(btnR, bg, bg, 0) :: cmds
-                cmds <- Text(btnR.X + 27, btnR.Y + 21, 11, true, ColWhite, "Install") :: cmds
-                hits <- { Target = HitInstall it.AppId; Rect = btnR; Label = "install:" + it.AppId } :: hits
+                let instR = mkRect (rightEdge - 80) by 80 btnH
+                let hBtn, cBtn =
+                    drawTkButton hits cmds m.HoverTarget m.PressedTarget (HitInstall it.AppId) instR false ColInk true 12 "Install" ("install:" + it.AppId)
+                hits <- hBtn; cmds <- cBtn
             else
-                let openR = mkRect (cardX + cardW - 102) (cy + 27) 86 34
-                let openBg = if m.HoverTarget = Some (HitOpen it.AppId) then ColGreenHover else ColGreen
-                cmds <- RoundBox(openR, openBg, openBg, 0) :: cmds
-                cmds <- Text(openR.X + 26, openR.Y + 21, 11, true, ColWhite, "Open") :: cmds
-                hits <- { Target = HitOpen it.AppId; Rect = openR; Label = "open:" + it.AppId } :: hits
+                let openR = mkRect (rightEdge - 74) by 74 btnH
+                let hOpen, cOpen =
+                    drawTkButton hits cmds m.HoverTarget m.PressedTarget (HitOpen it.AppId) openR false ColInk true 12 "Open" ("open:" + it.AppId)
+                hits <- hOpen; cmds <- cOpen
                 if isFlatpak then
-                    let unR = mkRect (cardX + cardW - 178) (cy + 27) 68 34
-                    let unBg = if m.HoverTarget = Some (HitUninstall it.AppId) then ColDangerBg else ColWhite
-                    cmds <- RoundBox(unR, unBg, ColDangerBorder, 1) :: cmds
-                    cmds <- Text(unR.X + 9, unR.Y + 21, 10, true, ColDangerFg, "Remove") :: cmds
-                    hits <- { Target = HitUninstall it.AppId; Rect = unR; Label = "uninstall:" + it.AppId } :: hits
+                    let remR = mkRect (openR.X - 6 - 80) by 80 btnH
+                    let hRem, cRem =
+                        drawTkButton hits cmds m.HoverTarget m.PressedTarget (HitUninstall it.AppId) remR false ColDangerFg true 12 "Remove" ("uninstall:" + it.AppId)
+                    hits <- hRem; cmds <- cRem
 
-            cy <- cy + CardH + CardGap
+            // Line 1: App Name + subtle bordered Origin tag + INSTALLED badge + Version/Size
+            let tx0 = inX + 12
+            cmds <- Text(tx0, cy + 22, 13, true, ColInk, truncateText it.Name 28) :: cmds
+            let originX = tx0 + minInt 190 (it.Name.Length * 8 + 14)
+            let origW = if isFlatpak then 66 else 88
+            if originX + origW <= textLimitX then
+                cmds <- drawBadge cmds (mkRect originX (cy + 7) origW 20) ColTagBg ColTagBorder ColText false it.Origin
+            let afterOrigX = originX + origW + 6
+            let instW = 86
+            let afterBadgesX =
+                if it.Installed && afterOrigX + instW <= textLimitX then
+                    cmds <- drawBadge cmds (mkRect afterOrigX (cy + 7) instW 20) ColInstBg ColInstBorder ColInstFg true "INSTALLED"
+                    afterOrigX + instW + 8
+                else
+                    afterOrigX + 2
+            let metaTxt = "v" + it.Version + " · " + intToStr it.SizeMb + " MB"
+            let metaW = metaTxt.Length * 7
+            if afterBadgesX + metaW <= textLimitX then
+                cmds <- Text(afterBadgesX, cy + 22, 12, false, ColMuted, metaTxt) :: cmds
+
+            // Line 2: Summary
+            let sumMaxChars = maxInt 18 (maxTextW / 7)
+            cmds <- Text(tx0, cy + 43, 12, false, ColText, truncateText it.Summary sumMaxChars) :: cmds
+
+            // Line 3: App ID + capabilities in restrained neutral ink
+            let capStr = joinCaps it.Capabilities
+            let detailLine = if capStr.Length > 0 then it.AppId + "  ·  " + capStr else it.AppId
+            cmds <- Text(tx0, cy + 61, 12, false, ColMuted, truncateText detailLine sumMaxChars) :: cmds
+
+            cy <- cy + RowH
             i <- i + 1
 
-    // Footer status bar
-    let fy = h - FooterH
-    cmds <- FillRect(mkRect mainX fy mainW FooterH, ColHeaderBg) :: cmds
-    cmds <- FillRect(mkRect mainX fy mainW 1, ColBorder) :: cmds
-    let dotCol = if m.StatusOk then ColGreen else ColDangerFg
-    cmds <- RoundBox(mkRect (mainX + 16) (fy + 11) 8 8, dotCol, dotCol, 0) :: cmds
-    cmds <- Text(mainX + 30, fy + 19, 10, false, ColText, truncateText m.StatusText 64) :: cmds
-    let rpcLabel = if m.RpcConnected then "LinuxRun/1 live" else "Local catalog"
-    cmds <- Text(mainX + mainW - 104, fy + 19, 10, true, (if m.RpcConnected then ColGreenFg else ColMuted), rpcLabel) :: cmds
+    // ------------------------------------------------------------------------
+    // Etched sunken status bar at bottom
+    // ------------------------------------------------------------------------
+    cmds <- FillRect(mkRect 0 footerY w FooterH, ColWinBg) :: cmds
+    cmds <- EtchedHLine(0, footerY, w) :: cmds
+    let cellY = footerY + 4
+    let cellH = FooterH - 7
+    let rightW = if compact then 132 else 166
+    let leftW = maxInt 100 (w - rightW - 12)
+    cmds <- SunkenCell(mkRect 4 cellY leftW cellH, ColWinBg) :: cmds
+    let stFg = if m.StatusOk then ColText else ColDangerFg
+    let stMaxChars = maxInt 16 ((leftW - 14) / 7)
+    cmds <- Text(11, cellY + 15, 12, false, stFg, truncateText m.StatusText stMaxChars) :: cmds
+
+    let rx = 4 + leftW + 4
+    cmds <- SunkenCell(mkRect rx cellY rightW cellH, ColWinBg) :: cmds
+    let rpcLbl = if m.RpcConnected then "LinuxRun/1 live" else "Offline (no RPC)"
+    let rpcFg = if m.RpcConnected then ColInstFg else ColMuted
+    cmds <- Text(rx + 8, cellY + 15, 12, true, rpcFg, rpcLbl) :: cmds
 
     List.rev hits, List.rev cmds
 
@@ -799,21 +907,31 @@ let private applyTarget (m: Model) (target: HitTarget) : Model * UiAction list =
         { m with Filter = fid; ScrollRow = 0; StatusText = "Filter updated"; StatusOk = true }, []
     | HitSearchBox ->
         { m with SearchFocused = true }, []
+    | HitSearchBtn ->
+        { m with ScrollRow = 0; StatusText = "Searching: " + m.Query; StatusOk = true },
+        [ SearchStore m.Query ]
     | HitSearchClear ->
         { m with Query = ""; ScrollRow = 0; SearchFocused = true; StatusText = "Search cleared"; StatusOk = true },
         [ SearchStore "" ]
     | HitUpdateAll ->
         { m with StatusText = "Checking Flatpak updates..."; StatusOk = true },
         [ UpdateAllApps ]
+    | HitScrollPrev ->
+        let nextRow = maxInt 0 (m.ScrollRow - 1)
+        { m with ScrollRow = nextRow }, []
+    | HitScrollNext ->
+        let vis = filteredItems m
+        let cap = visibleRowCapacity m.WinW m.WinH
+        let maxScroll = maxInt 0 (vis.Length - cap)
+        let nextRow = minInt maxScroll (m.ScrollRow + 1)
+        { m with ScrollRow = nextRow }, []
     | HitInstall appId ->
-        let nextItems = setItemInstalled m.Items appId true
         let name = match findItem m.Items appId with Some it -> it.Name | None -> appId
-        { m with Items = nextItems; StatusText = "Installed " + name; StatusOk = true },
+        { m with StatusText = "Installing " + name + "..."; StatusOk = true },
         [ InstallApp appId ]
     | HitUninstall appId ->
-        let nextItems = setItemInstalled m.Items appId false
         let name = match findItem m.Items appId with Some it -> it.Name | None -> appId
-        { m with Items = nextItems; StatusText = "Removed " + name; StatusOk = true },
+        { m with StatusText = "Removing " + name + "..."; StatusOk = true },
         [ UninstallApp appId ]
     | HitOpen appId ->
         let origin = match findItem m.Items appId with Some it -> it.Origin | None -> "Flathub"
@@ -825,12 +943,12 @@ let update (m: Model) (ev: UiEvent) : Model * UiAction list =
     match ev with
     | Click(x, y) ->
         match hitTest m x y with
-        | None -> { m with SearchFocused = false }, []
+        | None -> { m with SearchFocused = false; PressedTarget = None }, []
         | Some hb ->
             let m0 =
                 match hb.Target with
-                | HitSearchBox | HitSearchClear -> m
-                | _ -> { m with SearchFocused = false }
+                | HitSearchBox | HitSearchClear | HitSearchBtn -> { m with PressedTarget = Some hb.Target }
+                | _ -> { m with SearchFocused = false; PressedTarget = Some hb.Target }
             applyTarget m0 hb.Target
     | PointerMove(x, y) ->
         let hv =
@@ -839,6 +957,9 @@ let update (m: Model) (ev: UiEvent) : Model * UiAction list =
             | None -> None
         if hv = m.HoverTarget then m, []
         else { m with HoverTarget = hv }, []
+    | PointerUp ->
+        if m.PressedTarget.IsNone then m, []
+        else { m with PressedTarget = None }, []
     | TypeChar ch ->
         if m.Query.Length < MaxQueryLen && isAllowedQueryChar ch then
             let nq = m.Query + string ch
@@ -875,6 +996,10 @@ let update (m: Model) (ev: UiEvent) : Model * UiAction list =
             else m, []
         elif code = KeyEnter && m.SearchFocused then
             m, [ SearchStore m.Query ]
+        elif code = KeyUp then
+            applyTarget m HitScrollPrev
+        elif code = KeyDown then
+            applyTarget m HitScrollNext
         else m, []
 
 let private findHitRect (hits: HitBox list) (pred: HitTarget -> bool) : Rect option =
@@ -890,177 +1015,6 @@ let searchBoxRect (m: Model) : Rect option =
 let card0ActionRect (m: Model) : Rect option =
     let hits, _ = layoutAndRender m
     findHitRect hits (function HitInstall _ | HitOpen _ -> true | _ -> false)
-
-// ============================================================================
-// Pure Interactive GNOME Calculator Model (launched via FlatpakRunnerApp)
-// ============================================================================
-
-type CalcModel =
-    { WinW: int
-      WinH: int
-      Display: string
-      Acc: int64
-      PendingOp: string     // "" | "+" | "-" | "*" | "/"
-      FreshInput: bool
-      HasError: bool
-      HoverKey: string }
-
-type CalcHit =
-    { Key: string
-      Rect: Rect }
-
-let calcInitialModel () : CalcModel =
-    { WinW = CalcWinW
-      WinH = CalcWinH
-      Display = "0"
-      Acc = 0L
-      PendingOp = ""
-      FreshInput = true
-      HasError = false
-      HoverKey = "" }
-
-let private int64ToStr (v: int64) : string =
-    if v = 0L then "0"
-    else
-        let neg = v < 0L
-        let mutable n = if neg then -v else v
-        let digits = Array.zeroCreate<char> 24
-        let mutable count = 0
-        while n > 0L do
-            digits.[count] <- char (48 + int (n % 10L))
-            count <- count + 1
-            n <- n / 10L
-        let out = Array.zeroCreate<char> (count + (if neg then 1 else 0))
-        let mutable w = 0
-        if neg then
-            out.[0] <- '-'
-            w <- 1
-        for i = count - 1 downto 0 do
-            out.[w] <- digits.[i]
-            w <- w + 1
-        System.String(out)
-
-let private parseDisplayInt64 (s: string) : int64 =
-    let mutable v = 0L
-    let mutable neg = false
-    let mutable i = 0
-    if s.Length > 0 && s.[0] = '-' then
-        neg <- true
-        i <- 1
-    while i < s.Length do
-        let c = int s.[i]
-        if c >= 48 && c <= 57 then
-            v <- v * 10L + int64 (c - 48)
-        i <- i + 1
-    if neg then -v else v
-
-let private applyCalcOp (op: string) (a: int64) (b: int64) : int64 * bool =
-    if op = "+" then a + b, false
-    elif op = "-" then a - b, false
-    elif op = "*" then a * b, false
-    elif op = "/" then
-        if b = 0L then 0L, true
-        else a / b, false
-    else b, false
-
-let calcPress (m: CalcModel) (key: string) : CalcModel =
-    if key = "C" then
-        { m with Display = "0"; Acc = 0L; PendingOp = ""; FreshInput = true; HasError = false }
-    elif m.HasError then
-        if key.Length = 1 && key.[0] >= '0' && key.[0] <= '9' then
-            { m with Display = key; Acc = 0L; PendingOp = ""; FreshInput = false; HasError = false }
-        else m
-    elif key.Length = 1 && key.[0] >= '0' && key.[0] <= '9' then
-        let next =
-            if m.FreshInput || m.Display = "0" then key
-            elif m.Display.Length >= 12 then m.Display
-            else m.Display + key
-        { m with Display = next; FreshInput = false }
-    elif key = "+" || key = "-" || key = "*" || key = "/" then
-        let cur = parseDisplayInt64 m.Display
-        if m.PendingOp.Length > 0 && not m.FreshInput then
-            let res, err = applyCalcOp m.PendingOp m.Acc cur
-            if err then { m with Display = "Err"; HasError = true; PendingOp = ""; FreshInput = true }
-            else { m with Display = int64ToStr res; Acc = res; PendingOp = key; FreshInput = true }
-        else
-            { m with Acc = cur; PendingOp = key; FreshInput = true }
-    elif key = "=" then
-        if m.PendingOp.Length = 0 then m
-        else
-            let cur = parseDisplayInt64 m.Display
-            let res, err = applyCalcOp m.PendingOp m.Acc cur
-            if err then { m with Display = "Err"; HasError = true; PendingOp = ""; FreshInput = true }
-            else { m with Display = int64ToStr res; Acc = res; PendingOp = ""; FreshInput = true }
-    else m
-
-let calcLayoutAndRender (m: CalcModel) : CalcHit list * RenderCmd list =
-    let w = m.WinW
-    let h = m.WinH
-    let mutable hits : CalcHit list = []
-    let mutable cmds : RenderCmd list = []
-
-    cmds <- Clear ColCanvasBg :: cmds
-
-    // Flatpak capability badge header
-    cmds <- FillRect(mkRect 0 0 w 52, ColSidebarBg) :: cmds
-    cmds <- Text(14, 21, 11, true, ColWhite, "GNOME Calculator") :: cmds
-    cmds <- Text(14, 38, 9, false, ColSidebarText, "Flatpak · org.gnome.Calculator") :: cmds
-    cmds <- RoundBox(mkRect (w - 134) 10 50 16, ColGreenBg, 0x86EFAC, 1) :: cmds
-    cmds <- Text(w - 127, 22, 9, true, ColGreenFg, "No Net") :: cmds
-    cmds <- RoundBox(mkRect (w - 78) 10 66 16, ColGreenBg, 0x86EFAC, 1) :: cmds
-    cmds <- Text(w - 71, 22, 9, true, ColGreenFg, "No Amb FS") :: cmds
-
-    // Display readout
-    let dispR = mkRect 14 66 (w - 28) 76
-    cmds <- RoundBox(dispR, ColCalcDisplay, 0x334155, 1) :: cmds
-    if m.PendingOp.Length > 0 then
-        cmds <- Text(dispR.X + 14, dispR.Y + 24, 11, false, ColSidebarMuted, int64ToStr m.Acc + " " + m.PendingOp) :: cmds
-    let dW = m.Display.Length * 19
-    let dx = max (dispR.X + 14) (dispR.X + dispR.W - 18 - dW)
-    cmds <- Text(dx, dispR.Y + 56, 30, true, ColWhite, m.Display) :: cmds
-
-    // 4x4 Button grid
-    let keys =
-        [| "7"; "8"; "9"; "/"
-           "4"; "5"; "6"; "*"
-           "1"; "2"; "3"; "-"
-           "C"; "0"; "="; "+" |]
-    let gap = 10
-    let gridX = 14
-    let gridY = 158
-    let btnW = (w - 28 - gap * 3) / 4
-    let btnH = (h - gridY - 18 - gap * 3) / 4
-    for r = 0 to 3 do
-        for c = 0 to 3 do
-            let k = keys.[r * 4 + c]
-            let bx = gridX + c * (btnW + gap)
-            let by = gridY + r * (btnH + gap)
-            let br = mkRect bx by btnW btnH
-            let bg, fg, bdr =
-                if k = "=" then ColCalcKeyEq, ColWhite, ColAccentHover
-                elif k = "C" then ColCalcKeyClr, ColDangerFg, ColDangerBorder
-                elif k = "+" || k = "-" || k = "*" || k = "/" then ColCalcKeyOp, ColCalcKeyOpFg, 0xC7D2FE
-                else ColCalcKeyNum, ColInk, ColBorderStrong
-            let effBg = if m.HoverKey = k && k <> "=" then ColSlatePillBg else bg
-            cmds <- RoundBox(br, effBg, bdr, 1) :: cmds
-            cmds <- Text(bx + btnW / 2 - 6, by + btnH / 2 + 7, 18, true, fg, k) :: cmds
-            hits <- { Key = k; Rect = br } :: hits
-
-    List.rev hits, List.rev cmds
-
-let calcHitTest (m: CalcModel) (x: int) (y: int) : string option =
-    let hits, _ = calcLayoutAndRender m
-    let mutable found = None
-    for h in hits do
-        if pointInRect h.Rect x y then found <- Some h.Key
-    found
-
-let calcKeyRect (m: CalcModel) (key: string) : Rect option =
-    let hits, _ = calcLayoutAndRender m
-    let mutable found = None
-    for h in hits do
-        if found.IsNone && h.Key = key then found <- Some h.Rect
-    found
 
 // ============================================================================
 // Kernel / Dinah-Wisp Adapter (#if !HOST_TEST)
@@ -1087,6 +1041,8 @@ type Env =
 let private BtnLeftDown = 0x03010110
 [<Literal>]
 let private BtnLeftUp = 0x03000110
+[<Literal>]
+let private FocusOut = 0x05000000
 
 let private toColor (hex: int) : Color =
     Color.rgb (byte ((hex >>> 16) &&& 0xFF)) (byte ((hex >>> 8) &&& 0xFF)) (byte (hex &&& 0xFF))
@@ -1103,13 +1059,40 @@ let private toRendererCmds (regFonts: Text.FontData list) (boldFonts: Text.FontD
         | RenderCmd.FillRect(r, hex) ->
             if r.W > 0 && r.H > 0 then
                 out <- rectCmd r hex :: out
-        | RenderCmd.RoundBox(r, fill, border, borderW) ->
-            if r.W > 0 && r.H > 0 then
-                if borderW > 0 && r.W > borderW * 2 && r.H > borderW * 2 then
-                    out <- rectCmd r border :: out
-                    out <- rectCmd (mkRect (r.X + borderW) (r.Y + borderW) (r.W - borderW * 2) (r.H - borderW * 2)) fill :: out
-                else
-                    out <- rectCmd r fill :: out
+        | RenderCmd.BevelButton(r, fill, tl, br, outer) ->
+            if r.W >= 4 && r.H >= 4 then
+                out <- rectCmd r outer :: out
+                out <- rectCmd (mkRect (r.X + 1) (r.Y + 1) (r.W - 2) (r.H - 2)) fill :: out
+                out <- rectCmd (mkRect (r.X + 1) (r.Y + 1) (r.W - 2) 1) tl :: out
+                out <- rectCmd (mkRect (r.X + 1) (r.Y + 1) 1 (r.H - 2)) tl :: out
+                out <- rectCmd (mkRect (r.X + 1) (r.Y + r.H - 2) (r.W - 2) 1) br :: out
+                out <- rectCmd (mkRect (r.X + r.W - 2) (r.Y + 1) 1 (r.H - 2)) br :: out
+        | RenderCmd.SunkenBevel(r, fill) ->
+            if r.W >= 6 && r.H >= 6 then
+                out <- rectCmd r fill :: out
+                out <- rectCmd (mkRect r.X r.Y r.W 1) ColSunkenOuterTL :: out
+                out <- rectCmd (mkRect r.X r.Y 1 r.H) ColSunkenOuterTL :: out
+                out <- rectCmd (mkRect (r.X + 1) (r.Y + 1) (r.W - 2) 1) ColSunkenInnerTL :: out
+                out <- rectCmd (mkRect (r.X + 1) (r.Y + 1) 1 (r.H - 2)) ColSunkenInnerTL :: out
+                out <- rectCmd (mkRect r.X (r.Y + r.H - 1) r.W 1) ColSunkenOuterBR :: out
+                out <- rectCmd (mkRect (r.X + r.W - 1) r.Y 1 r.H) ColSunkenOuterBR :: out
+                out <- rectCmd (mkRect (r.X + 1) (r.Y + r.H - 2) (r.W - 2) 1) ColSunkenInnerBR :: out
+                out <- rectCmd (mkRect (r.X + r.W - 2) (r.Y + 1) 1 (r.H - 2)) ColSunkenInnerBR :: out
+        | RenderCmd.SunkenCell(r, fill) ->
+            if r.W >= 4 && r.H >= 4 then
+                out <- rectCmd r fill :: out
+                out <- rectCmd (mkRect r.X r.Y r.W 1) ColCellShadow :: out
+                out <- rectCmd (mkRect r.X r.Y 1 r.H) ColCellShadow :: out
+                out <- rectCmd (mkRect r.X (r.Y + r.H - 1) r.W 1) ColWhite :: out
+                out <- rectCmd (mkRect (r.X + r.W - 1) r.Y 1 r.H) ColWhite :: out
+        | RenderCmd.EtchedHLine(x, y, lw) ->
+            if lw > 0 then
+                out <- rectCmd (mkRect x y lw 1) ColCellShadow :: out
+                out <- rectCmd (mkRect x (y + 1) lw 1) ColWhite :: out
+        | RenderCmd.BorderBox(r, fill, border) ->
+            if r.W >= 4 && r.H >= 4 then
+                out <- rectCmd r border :: out
+                out <- rectCmd (mkRect (r.X + 1) (r.Y + 1) (r.W - 2) (r.H - 2)) fill :: out
         | RenderCmd.Text(x, y, size, bold, hex, txt) ->
             if txt.Length > 0 then
                 let fonts = if bold then boldFonts else regFonts
@@ -1117,44 +1100,45 @@ let private toRendererCmds (regFonts: Text.FontData list) (boldFonts: Text.FontD
                 out <- Cmd.DrawGlyphs(vec2 (float x) (float y), runs, Solid(toColor hex)) :: out
     List.rev out
 
-let private readFrozenBytes (fb: FrozenBuf) : byte[] option =
-    let total = bufFrozenLength fb
-    if total <= 0 then None
-    else
-        let scratch = pageAllocK ()
-        if kIsNull scratch then None
-        else
-            let bytes = Array.zeroCreate<byte> total
-            let mutable off = 0
-            let mutable ok = true
-            while ok && off < total do
-                let chunk = min (int pageBytes) (total - off)
-                if not (bufFrozenCopyOut fb (off * 1<bytes>) scratch (chunk * 1<bytes>)) then
-                    ok <- false
-                else
-                    for i = 0 to chunk - 1 do
-                        bytes.[off + i] <- byte (kRd8 scratch (i * 1<bytes>))
-                    off <- off + chunk
-            pageFreeK scratch
-            if ok then Some bytes else None
-
 let private loadUiFonts (fontsBuf: FrozenBuf) : Text.FontData list * Text.FontData list =
-    let notoReg = NotoSans.regular ()
-    let notoBold = NotoSans.bold ()
-    if fontsBuf = noFrozenBuf || not (bufFrozenTake fontsBuf) then
+    let fallback () =
+        let notoReg = NotoSans.regular ()
+        let notoBold = NotoSans.bold ()
         [ notoReg; notoBold ], [ notoBold; notoReg ]
+    if fontsBuf = noFrozenBuf || not (bufFrozenTake fontsBuf) then
+        fallback ()
     else
-        let regOut, boldOut =
-            match readFrozenBytes fontsBuf with
-            | None -> [ notoReg; notoBold ], [ notoBold; notoReg ]
-            | Some bytes ->
-                let registry = WebFont.create ()
-                let h = WebFont.register registry bytes
-                match (if h >= 3 then WebFont.scalableFace registry h else None) with
-                | Some f -> [ f; notoReg ], [ f; notoBold ]
-                | None -> [ notoReg; notoBold ], [ notoBold; notoReg ]
+        let result =
+            match Fonts.openCatalog fontsBuf with
+            | None -> fallback ()
+            | Some cat ->
+                let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
+                match Fonts.defaultFace view with
+                | None -> fallback ()
+                | Some regInfo ->
+                    match Fonts.readFace view regInfo.Handle with
+                    | None -> fallback ()
+                    | Some regBytes ->
+                        let registry = WebFont.create ()
+                        let rh = WebFont.register registry regBytes
+                        if rh < 3 then fallback ()
+                        else
+                            match WebFont.scalableFace registry rh with
+                            | None -> fallback ()
+                            | Some regFace ->
+                                let boldFace =
+                                    match Fonts.matchQuery view regInfo.Family 700 false with
+                                    | Some bi ->
+                                        match Fonts.readFace view bi.Handle with
+                                        | Some bb ->
+                                            let bh = WebFont.register registry bb
+                                            if bh >= 3 then WebFont.scalableFace registry bh |> Option.defaultValue regFace
+                                            else regFace
+                                        | None -> regFace
+                                    | None -> regFace
+                                [ regFace; boldFace ], [ boldFace; regFace ]
         bufFrozenRelease fontsBuf
-        regOut, boldOut
+        result
 
 let private evdevToAscii (code: int) (shift: bool) : char option =
     match code with
@@ -1225,15 +1209,16 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
             | Some rpc ->
                 match CapRpc.byName rpc "store_search" (CapRpc.Text query) with
                 | CapRpc.Text raw ->
-                    let parsed = parseCatalogResponse raw
-                    model <- { model with Items = parsed; RpcConnected = true }
-                    putS "[APP-STORE] search="; putS query; putS " count="; putd parsed.Length; nl ()
+                    model <- applyCatalogReply model raw
+                    putS "[APP-STORE] search="; putS query; putS " count="; putd model.Items.Length; nl ()
                 | CapRpc.Error code ->
                     putS "[APP-STORE] store_search err="; putd code; nl ()
-                    model <- { model with StatusText = "Search error " + intToStr code; StatusOk = false }
-                | _ -> ()
+                    model <- applyRpcError model "store_search" code
+                | _ ->
+                    model <- { model with StatusText = "store_search unexpected reply"; StatusOk = false }
             | None ->
-                putS "[APP-STORE] search="; putS query; putS " count="; putd (filteredItems model).Length; nl ()
+                putS "[APP-STORE] search="; putS query; putS " (offline)\n"
+                model <- applyRpcDisconnected model "store_search"
 
         refreshCatalog ""
 
@@ -1281,10 +1266,16 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                 model <- m1
                 actions <- a1
                 dirty <- true
+            | BtnLeftUp | FocusOut ->
+                let hadPressed = model.PressedTarget.IsSome
+                let m1, a1 = update model PointerUp
+                model <- m1
+                actions <- a1
+                if hadPressed then dirty <- true
             | key when key >>> 16 = 0x0101 ->
                 let code = key &&& 0xFFFF
                 let shift = (ev.Mods &&& 0x22) <> 0
-                if code = KeyEsc || code = KeyEnter || code = KeyBackspace then
+                if code = KeyEsc || code = KeyEnter || code = KeyBackspace || code = KeyUp || code = KeyDown then
                     let m1, a1 = update model (Key(code, shift))
                     model <- m1
                     actions <- a1
@@ -1308,56 +1299,74 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                     match rpcOpt with
                     | Some rpc ->
                         match CapRpc.byName rpc "store_install" (CapRpc.Text appId) with
-                        | CapRpc.Text _ ->
+                        | CapRpc.Text reply ->
                             putS "[APP-STORE] installed "; putS appId; nl ()
                             refreshCatalog model.Query
-                            model <- { model with StatusText = "Installed " + appId; StatusOk = true }
+                            model <- applyInstallReply model appId reply
                         | CapRpc.Error code ->
                             putS "[APP-STORE] install ERR "; putS appId; putS " code="; putd code; nl ()
-                            model <- { model with StatusText = "Install failed (" + intToStr code + ")"; StatusOk = false }
-                        | _ -> ()
+                            model <- applyRpcError model "store_install" code
+                        | _ ->
+                            model <- { model with StatusText = "store_install unexpected reply"; StatusOk = false }
                     | None ->
-                        putS "[APP-STORE] installed "; putS appId; nl ()
+                        model <- applyRpcDisconnected model "store_install"
                     dirty <- true
                 | UninstallApp appId ->
                     match rpcOpt with
                     | Some rpc ->
                         match CapRpc.byName rpc "store_uninstall" (CapRpc.Text appId) with
-                        | CapRpc.Text _ ->
+                        | CapRpc.Text reply ->
                             putS "[APP-STORE] uninstalled "; putS appId; nl ()
                             refreshCatalog model.Query
-                            model <- { model with StatusText = "Removed " + appId; StatusOk = true }
+                            model <- applyUninstallReply model appId reply
                         | CapRpc.Error code ->
-                            model <- { model with StatusText = "Uninstall failed (" + intToStr code + ")"; StatusOk = false }
-                        | _ -> ()
+                            putS "[APP-STORE] uninstall ERR "; putS appId; putS " code="; putd code; nl ()
+                            model <- applyRpcError model "store_uninstall" code
+                        | _ ->
+                            model <- { model with StatusText = "store_uninstall unexpected reply"; StatusOk = false }
                     | None ->
-                        putS "[APP-STORE] uninstalled "; putS appId; nl ()
+                        model <- applyRpcDisconnected model "store_uninstall"
                     dirty <- true
                 | UpdateAllApps ->
                     match rpcOpt with
                     | Some rpc ->
                         match CapRpc.byName rpc "store_update" (CapRpc.Text "all") with
-                        | CapRpc.Text msg ->
-                            putS "[APP-STORE] updated "; putS msg; nl ()
-                            model <- { model with StatusText = "All Flatpak apps up to date"; StatusOk = true }
+                        | CapRpc.Text reply ->
+                            putS "[APP-STORE] updated "; putS reply; nl ()
+                            model <- applyUpdateReply model reply
                         | CapRpc.Error code ->
-                            model <- { model with StatusText = "Update failed (" + intToStr code + ")"; StatusOk = false }
-                        | _ -> ()
-                    | None -> ()
+                            putS "[APP-STORE] update ERR code="; putd code; nl ()
+                            model <- applyRpcError model "store_update" code
+                        | _ ->
+                            model <- { model with StatusText = "store_update unexpected reply"; StatusOk = false }
+                    | None ->
+                        model <- applyRpcDisconnected model "store_update"
                     dirty <- true
                 | OpenApp(appId, origin) ->
                     if origin = "Flathub" then
                         match rpcOpt with
                         | Some rpc ->
-                            CapRpc.byName rpc "flatpak_run" (CapRpc.Text appId) |> ignore
-                        | None -> ()
-                    let targetProfile = appManagerProfileFor appId origin
-                    if AppManager.clientAvailable appMgr && AppManager.activate appMgr targetProfile 1 then
-                        putS "[APP-STORE] opened "; putS appId; nl ()
-                        model <- { model with StatusText = "Launched " + appId; StatusOk = true }
+                            match CapRpc.byName rpc "flatpak_run" (CapRpc.Text appId) with
+                            | CapRpc.Text reply ->
+                                putS "[APP-STORE] flatpak_run "; putS appId; putS " => "; putS reply; nl ()
+                                model <- applyOpenReply model appId reply
+                            | CapRpc.Error code ->
+                                putS "[APP-STORE] flatpak_run ERR "; putS appId; putS " code="; putd code; nl ()
+                                model <- applyRpcError model "flatpak_run" code
+                            | _ ->
+                                model <- { model with StatusText = "flatpak_run unexpected reply"; StatusOk = false }
+                        | None ->
+                            putS "[APP-STORE] flatpak_run unavailable "; putS appId; nl ()
+                            model <- applyRpcDisconnected model "flatpak_run"
                     else
-                        putS "[APP-STORE] open unavailable "; putS targetProfile; nl ()
-                        model <- { model with StatusText = "Launch unavailable: " + targetProfile; StatusOk = false }
+                        let targetProfile = appManagerProfileFor appId origin
+                        if targetProfile.Length > 0 && AppManager.clientAvailable appMgr && AppManager.activate appMgr targetProfile 1 then
+                            putS "[APP-STORE] opened "; putS appId; nl ()
+                            model <- { model with StatusText = "Launched " + appId; StatusOk = true }
+                        else
+                            let missing = if targetProfile.Length > 0 then targetProfile else appId
+                            putS "[APP-STORE] open unavailable "; putS missing; nl ()
+                            model <- { model with StatusText = "Launch unavailable: " + missing; StatusOk = false }
                     dirty <- true
 
             if dirty then
@@ -1401,198 +1410,4 @@ let start (gpuPort: GpuPort) (winW: int) (winH: int) (env: Env) : ProcIdentity =
         | None -> ()
         putS "[APP-STORE] FAIL spawn\n"
     id
-
-// ============================================================================
-// Interactive Flatpak Runner Window (Calculator + generic sandbox apps)
-// ============================================================================
-
-let private runCalculator (gpuPort: GpuPort, winW: int, winH: int, fontsBuf: FrozenBuf) =
-    bufCapStrict ()
-    let safeW = max 280 winW
-    let safeH = max 340 winH
-    let (regFonts, boldFonts) = loadUiFonts fontsBuf
-    match RawSurface.openClient gpuPort safeW safeH with
-    | None -> putS "[CALC] FAIL window open\n"
-    | Some surface ->
-        let raster = Raster.create ()
-        let mutable model = { calcInitialModel () with WinW = safeW; WinH = safeH }
-        let present () =
-            let _, cmds = calcLayoutAndRender model
-            let rcmds = toRendererCmds regFonts boldFonts cmds
-            raster.Init safeW safeH
-            raster.Submit rcmds
-            let frame = raster.Finish ()
-            RawSurface.presentWith surface (fun h _len ->
-                let dst = bufAddrPtr h
-                if kIsNull dst then false
-                else
-                    let px = frame.Px
-                    let count = min (safeW * safeH) px.Length
-                    for i = 0 to count - 1 do
-                        kWr32 dst (i * 4<bytes>) (int px.[i])
-                    true) |> ignore
-
-        present ()
-        putS "[CALC] ready"
-        putRect "btn7" (calcKeyRect model "7")
-        putRect "btn_add" (calcKeyRect model "+")
-        putRect "btn5" (calcKeyRect model "5")
-        putRect "btn_eq" (calcKeyRect model "=")
-        putRect "btn_c" (calcKeyRect model "C")
-        nl ()
-
-        let mutable pointerX = 0
-        let mutable pointerY = 0
-        let mutable running = true
-        while running do
-            let ev = RawSurface.poll surface
-            let mutable dirty = false
-            match ev.Scalar with
-            | -1 | 0x06000000 -> running <- false
-            | s when (s >>> 24) = 0x02 ->
-                pointerX <- s &&& 0xFFF
-                pointerY <- (s >>> 12) &&& 0xFFF
-                let hk = match calcHitTest model pointerX pointerY with Some k -> k | None -> ""
-                if hk <> model.HoverKey then
-                    model <- { model with HoverKey = hk }
-                    dirty <- true
-            | BtnLeftDown ->
-                match calcHitTest model pointerX pointerY with
-                | Some k ->
-                    model <- calcPress model k
-                    putS "[CALC] display="; putS model.Display; nl ()
-                    dirty <- true
-                | None -> ()
-            | key when key >>> 16 = 0x0101 ->
-                let code = key &&& 0xFFFF
-                let shift = (ev.Mods &&& 0x22) <> 0
-                if code = 28 then
-                    model <- calcPress model "="
-                    putS "[CALC] display="; putS model.Display; nl ()
-                    dirty <- true
-                elif code = 1 || code = 46 then
-                    model <- calcPress model "C"
-                    putS "[CALC] display="; putS model.Display; nl ()
-                    dirty <- true
-                elif code = 13 && shift then
-                    model <- calcPress model "+"
-                    dirty <- true
-                elif code = 12 then
-                    model <- calcPress model "-"
-                    dirty <- true
-                elif code = 9 && shift then
-                    model <- calcPress model "*"
-                    dirty <- true
-                elif code = 53 then
-                    model <- calcPress model "/"
-                    dirty <- true
-                elif code >= 2 && code <= 11 then
-                    let digit = if code = 11 then "0" else intToStr (code - 1)
-                    model <- calcPress model digit
-                    putS "[CALC] display="; putS model.Display; nl ()
-                    dirty <- true
-            | _ -> ()
-            if dirty then present ()
-        RawSurface.retire surface
-
-let private runGenericFlatpak (gpuPort: GpuPort, winW: int, winH: int, appId: string, fontsBuf: FrozenBuf) =
-    bufCapStrict ()
-    let safeW = max 320 winW
-    let safeH = max 240 winH
-    let (regFonts, boldFonts) = loadUiFonts fontsBuf
-    match RawSurface.openClient gpuPort safeW safeH with
-    | None -> putS "[FLATPAK] FAIL window open\n"
-    | Some surface ->
-        let raster = Raster.create ()
-        let itemOpt = findItem (defaultItems ()) appId
-        let appName = match itemOpt with Some it -> it.Name | None -> appId
-        let version = match itemOpt with Some it -> it.Version | None -> "latest"
-        let caps = match itemOpt with Some it -> it.Capabilities | None -> [| "Display"; "No Net"; "No Ambient FS" |]
-        let mutable pingCount = 0
-        let present () =
-            let mutable cmds : RenderCmd list = []
-            cmds <- RenderCmd.Clear ColCanvasBg :: cmds
-            cmds <- RenderCmd.FillRect(mkRect 0 0 safeW 56, ColSidebarBg) :: cmds
-            cmds <- RenderCmd.Text(18, 25, 14, true, ColWhite, appName) :: cmds
-            cmds <- RenderCmd.Text(18, 43, 10, false, ColSidebarText, "Flatpak · " + appId + " · v" + version) :: cmds
-            let cardR = mkRect 18 74 (safeW - 36) (safeH - 134)
-            cmds <- RenderCmd.RoundBox(cardR, ColWhite, ColBorder, 1) :: cmds
-            cmds <- RenderCmd.Text(cardR.X + 18, cardR.Y + 28, 12, true, ColInk, "Sandboxed Flatpak Session") :: cmds
-            cmds <- RenderCmd.Text(cardR.X + 18, cardR.Y + 50, 10, false, ColText, "Profile: default   ·   Co-kernel isolation active") :: cmds
-            let mutable px = cardR.X + 18
-            let py = cardR.Y + 68
-            for ci = 0 to caps.Length - 1 do
-                let cap = caps.[ci]
-                let pw = cap.Length * 6 + 14
-                let pBg, pFg = capPillColors cap
-                cmds <- RenderCmd.RoundBox(mkRect px py pw 20, pBg, pBg, 0) :: cmds
-                cmds <- RenderCmd.Text(px + 7, py + 14, 9, true, pFg, cap) :: cmds
-                px <- px + pw + 8
-            cmds <- RenderCmd.Text(cardR.X + 18, cardR.Y + 118, 10, false, ColMuted, "Sandbox heartbeats: " + intToStr pingCount) :: cmds
-            let btnR = mkRect 18 (safeH - 46) 136 32
-            cmds <- RenderCmd.RoundBox(btnR, ColAccent, ColAccentHover, 0) :: cmds
-            cmds <- RenderCmd.Text(btnR.X + 20, btnR.Y + 20, 11, true, ColWhite, "Ping Sandbox") :: cmds
-            let rcmds = toRendererCmds regFonts boldFonts (List.rev cmds)
-            raster.Init safeW safeH
-            raster.Submit rcmds
-            let frame = raster.Finish ()
-            RawSurface.presentWith surface (fun h _len ->
-                let dst = bufAddrPtr h
-                if kIsNull dst then false
-                else
-                    let px = frame.Px
-                    let count = min (safeW * safeH) px.Length
-                    for i = 0 to count - 1 do
-                        kWr32 dst (i * 4<bytes>) (int px.[i])
-                    true) |> ignore
-
-        present ()
-        putS "[FLATPAK] ready "; putS appId; nl ()
-        let mutable pointerX = 0
-        let mutable pointerY = 0
-        let mutable running = true
-        while running do
-            let ev = RawSurface.poll surface
-            match ev.Scalar with
-            | -1 | 0x06000000 -> running <- false
-            | s when (s >>> 24) = 0x02 ->
-                pointerX <- s &&& 0xFFF
-                pointerY <- (s >>> 12) &&& 0xFFF
-            | BtnLeftDown ->
-                if pointerX >= 18 && pointerX < 154 && pointerY >= safeH - 46 && pointerY < safeH - 14 then
-                    pingCount <- pingCount + 1
-                    present ()
-            | _ -> ()
-        RawSurface.retire surface
-
-let startFlatpak (gpuPort: GpuPort) (winW: int) (winH: int) (appId: string) (fontsBuf: FrozenBuf) : ProcIdentity =
-    let abort child =
-        endpointAbort child
-        if fontsBuf <> noFrozenBuf then bufFrozenReclaim fontsBuf child
-    if appId = "org.gnome.Calculator" then
-        let id =
-            spawnWithWiring "flatpak-calc" 0 (heapSize 16777216L<bytes>) 524288L<bytes>
-                (fun child ->
-                    let boundGpu = gpuBindPort gpuPort child
-                    if not (gpuPortAvailable boundGpu) then None
-                    elif fontsBuf <> noFrozenBuf && not (bufFrozenShare fontsBuf child) then None
-                    else Some (boundGpu, winW, winH, fontsBuf))
-                runCalculator abort
-        if int64 id = 0L then
-            gpuClosePort gpuPort
-            putS "[CALC] FAIL spawn\n"
-        id
-    else
-        let id =
-            spawnWithWiring "flatpak-app" 0 (heapSize 16777216L<bytes>) 524288L<bytes>
-                (fun child ->
-                    let boundGpu = gpuBindPort gpuPort child
-                    if not (gpuPortAvailable boundGpu) then None
-                    elif fontsBuf <> noFrozenBuf && not (bufFrozenShare fontsBuf child) then None
-                    else Some (boundGpu, winW, winH, appId, fontsBuf))
-                runGenericFlatpak abort
-        if int64 id = 0L then
-            gpuClosePort gpuPort
-            putS "[FLATPAK] FAIL spawn\n"
-        id
 #endif

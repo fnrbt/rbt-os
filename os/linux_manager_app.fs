@@ -1788,44 +1788,45 @@ let private toRendererCmds (regFonts: Text.FontData list) (boldFonts: Text.FontD
                 out <- out @ [ Cmd.DrawGlyphs(vec2 (float x) (float y), runs, Solid(toColor hex)) ]
     out
 
-let private readFrozenBytes (fb: FrozenBuf) : byte[] option =
-    let total = bufFrozenLength fb
-    if total <= 0 then None
-    else
-        let scratch = pageAllocK ()
-        if kIsNull scratch then None
-        else
-            let bytes = Array.zeroCreate<byte> total
-            let mutable off = 0
-            let mutable ok = true
-            while ok && off < total do
-                let chunk = min (int pageBytes) (total - off)
-                if not (bufFrozenCopyOut fb (off * 1<bytes>) scratch (chunk * 1<bytes>)) then
-                    ok <- false
-                else
-                    for i = 0 to chunk - 1 do
-                        bytes.[off + i] <- byte (kRd8 scratch (i * 1<bytes>))
-                    off <- off + chunk
-            pageFreeK scratch
-            if ok then Some bytes else None
-
 let private loadUiFonts (fontsBuf: FrozenBuf) : Text.FontData list * Text.FontData list =
-    let notoReg = NotoSans.regular ()
-    let notoBold = NotoSans.bold ()
-    if fontsBuf = noFrozenBuf || not (bufFrozenTake fontsBuf) then
+    let fallback () =
+        let notoReg = NotoSans.regular ()
+        let notoBold = NotoSans.bold ()
         [ notoReg; notoBold ], [ notoBold; notoReg ]
+    if fontsBuf = noFrozenBuf || not (bufFrozenTake fontsBuf) then
+        fallback ()
     else
-        let regOut, boldOut =
-            match readFrozenBytes fontsBuf with
-            | None -> [ notoReg; notoBold ], [ notoBold; notoReg ]
-            | Some bytes ->
-                let registry = WebFont.create ()
-                let h = WebFont.register registry bytes
-                match (if h >= 3 then WebFont.scalableFace registry h else None) with
-                | Some f -> [ f; notoReg ], [ f; notoBold ]
-                | None -> [ notoReg; notoBold ], [ notoBold; notoReg ]
+        let result =
+            match Fonts.openCatalog fontsBuf with
+            | None -> fallback ()
+            | Some cat ->
+                let view = Fonts.grant cat (Fonts.filterByGenerics [Fonts.SansSerif])
+                match Fonts.defaultFace view with
+                | None -> fallback ()
+                | Some regInfo ->
+                    match Fonts.readFace view regInfo.Handle with
+                    | None -> fallback ()
+                    | Some regBytes ->
+                        let registry = WebFont.create ()
+                        let rh = WebFont.register registry regBytes
+                        if rh < 3 then fallback ()
+                        else
+                            match WebFont.scalableFace registry rh with
+                            | None -> fallback ()
+                            | Some regFace ->
+                                let boldFace =
+                                    match Fonts.matchQuery view regInfo.Family 700 false with
+                                    | Some bi ->
+                                        match Fonts.readFace view bi.Handle with
+                                        | Some bb ->
+                                            let bh = WebFont.register registry bb
+                                            if bh >= 3 then WebFont.scalableFace registry bh |> Option.defaultValue regFace
+                                            else regFace
+                                        | None -> regFace
+                                    | None -> regFace
+                                [ regFace; boldFace ], [ boldFace; regFace ]
         bufFrozenRelease fontsBuf
-        regOut, boldOut
+        result
 
 let private invokeLinuxRun (rpcOpt: CapRpc.Value option) (prevModel: Model) (nextModel: Model) (action: UiAction) : string * bool =
     match rpcOpt with
