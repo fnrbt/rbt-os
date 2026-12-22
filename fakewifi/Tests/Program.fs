@@ -4634,6 +4634,286 @@ let private testWpaPsk256BipCmacBroadcastDeauthReject () =
         (hsOk && invalidMmieOk && staleIpn4Ok && slot5Ok)
         $"hs={hsOk} badMmie={invalidMmieOk} staleIpn4={staleIpn4Ok} slot5={slot5Ok} ignored={ignored} disc={disconnects}"
 
+let private testApBcastDeauthFaultControls (tmp: string) =
+    let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
+    let runScenario (label: string) (useWpa3: bool) (ssid: string) (pass: string) (bssidStr: string) (staMac: byte[]) =
+        let clock = TestClock()
+        let logs = List<string>()
+        let mlog = { new IMediumLog with member _.Log(_, m) = logs.Add m }
+        let uplink = { new IUplink with member _.Send _ = true }
+        let spec =
+            if useWpa3 then $"ssid={ssid},ch=36,sec=wpa3:{pass},bssid={bssidStr}"
+            else $"ssid={ssid},ch=36,sec=wpa2:{pass},pmf=2,bssid={bssidStr}"
+        let env = Environment(clock, mlog, uplink, spec)
+        env.Build()
+        let ap = env.Find ssid |> Option.get
+        let rxFrames = List<byte[]>()
+        let radio =
+            { new IRadio with
+                member _.Name = "sta-" + label
+                member _.WouldAck(ra) = ra.SequenceEqual(ReadOnlySpan staMac)
+                member _.Receive(frame, _) = rxFrames.Add(Array.copy frame) }
+        let port = env.AttachDevice(radio, staMac)
+        port.Tune(Some (Channel.make Band.B5G 36))
+        let txReq : TxRequest = { Rate = Legacy 6000; PowerDbm = 20; MaxAttempts = 1; NoAck = false }
+        let sendMgmt fc0 body =
+            port.Transmit(Array.append (Mgmt.header fc0 ap.Bssid staMac ap.Bssid 1) body, txReq) |> ignore
+            clock.Advance 50_000_000L
+
+        // Idle (no PMF STA): both commands (global and per-AP) must refuse.
+        let idleOk =
+            env.Control "deauth-bcast-bad-mmie" = "no associated PMF STA" &&
+            env.Control "deauth-bcast-stale-ipn" = "no associated PMF STA" &&
+            env.Control $"ap {ssid} deauth-bcast-bad-mmie" = "no associated PMF STA" &&
+            env.Control $"ap {ssid} deauth-bcast-stale-ipn" = "no associated PMF STA" &&
+            env.Control "deauth-bcast-bad-mmie nope" = "bad reason" &&
+            env.Control "deauth-bcast-stale-ipn 99999" = "bad reason" &&
+            env.Control $"ap {ssid} deauth-bcast-bad-mmie -1" = "bad reason" &&
+            env.Control $"ap {ssid} deauth-bcast-stale-ipn nope" = "bad reason"
+
+        // Authenticate (open for wpa2-pmf2, real SAE HnP for wpa3) and associate.
+        clock.Advance 200_000_000L
+        let pmk, akm, keyVer =
+            if useWpa3 then
+                let pwe = SaeCore.pweHnP (Text.Encoding.UTF8.GetBytes pass) staMac ap.Bssid
+                let peer = SaeInstance(pwe, false)
+                sendMgmt Fc.AUTH (Mgmt.auth 3 1 0 peer.CommitBody)
+                let apCommit =
+                    rxFrames |> Seq.choose (fun r ->
+                        let f = Frame r
+                        if f.IsMgmt && f.Subtype = 11 && f.Bytes.Length >= 32 && Le.u16 f.Bytes 26 = 1 then Some f.Bytes.[30..]
+                        else None) |> Seq.tryLast
+                match apCommit with
+                | Some body when body.Length >= 98 && peer.PeerCommit(body.[2..33], body.[34..97]) ->
+                    rxFrames.Clear()
+                    sendMgmt Fc.AUTH (Mgmt.auth 3 2 0 (Array.append [| 1uy; 0uy |] (peer.OwnConfirm())))
+                    peer.Pmk, Suite.AKM_SAE, 0
+                | _ -> [||], Suite.AKM_SAE, 0
+            else
+                sendMgmt Fc.AUTH (Mgmt.auth 0 1 0 [||])
+                Kdf.pskPmk pass (Text.Encoding.UTF8.GetBytes ssid), Suite.AKM_PSK256, 3
+
+        let ownRsne = Ie.make Ie.RSN (Suite.rsne Suite.CCMP [ Suite.CCMP ] [ akm ] 0xC0 None)
+        let assocBody =
+            Array.concat [
+                [| 0x01uy; 0x04uy; 0x0Auy; 0x00uy |]
+                Ie.make Ie.SSID (Text.Encoding.UTF8.GetBytes ssid)
+                Ie.make Ie.SUPP_RATES [| 0x8Cuy; 0x12uy; 0x98uy; 0x24uy |]
+                ownRsne
+            ]
+        rxFrames.Clear()
+        sendMgmt Fc.ASSOC_REQ assocBody
+
+        let extractEapol (raw: byte[]) (decrypt: bool) (tk: byte[]) =
+            let f = Frame raw
+            if not f.IsData || f.Bytes.Length < 32 then None
+            else
+                let hl = f.HdrLen
+                let payload =
+                    if decrypt && f.Protected then
+                        let ok, _, pt = Ccmp.decrypt f.Bytes.[0 .. hl - 1] f.Bytes.[hl..] tk
+                        if ok then pt else [||]
+                    elif not decrypt && not f.Protected then f.Bytes.[hl..]
+                    else [||]
+                if payload.Length >= 8 && payload.[6] = 0x88uy && payload.[7] = 0x8Euy then
+                    Eapol.parse 16 payload.[8..] |> Option.map (fun k -> k, payload.[8..])
+                else None
+        let sendStaEapol (kck: byte[]) (tk: byte[]) (k: EapolKey) (protect: bool) (pn: uint64) =
+            let raw = Eapol.build k
+            let raw = if k.Info &&& KeyInfo.MIC <> 0 then Eapol.setMic 16 raw (Kdf.eapolMic kck keyVer raw) else raw
+            let eth = Array.concat [ ap.Bssid; staMac; [| 0x88uy; 0x8Euy |]; raw ]
+            let f = Data.to80211 eth ap.Bssid true None 2
+            let frame =
+                if protect then
+                    let hdr = f.[0..23]
+                    hdr.[1] <- hdr.[1] ||| Fc.PROTECTED
+                    Array.append hdr (Ccmp.encrypt hdr f.[24..] tk pn 0)
+                else f
+            port.Transmit(frame, txReq) |> ignore
+            clock.Advance 50_000_000L
+
+        let igtkKeys : byte[] array = [| null; null |]
+        let igtkIpns = [| 0UL; 0UL |]
+        let mutable igtkMask = 0
+        let installIgtk (kd: byte[]) =
+            let mutable o = 0
+            while o + 2 <= kd.Length do
+                let id, l = int kd.[o], int kd.[o + 1]
+                if id = 0 && l = 0 then o <- kd.Length
+                elif o + 2 + l <= kd.Length then
+                    if id = 0xDD && l = 28 && kd.[o+2] = 0uy && kd.[o+3] = 0x0Fuy && kd.[o+4] = 0xACuy && kd.[o+5] = 9uy then
+                        let kid = int kd.[o+6] ||| (int kd.[o+7] <<< 8)
+                        let idx = kid - 4
+                        if idx >= 0 && idx <= 1 then
+                            let mutable ipn = 0UL
+                            for i in 0 .. 5 do ipn <- ipn ||| (uint64 kd.[o + 8 + i] <<< (8 * i))
+                            igtkKeys.[idx] <- Array.copy kd.[o+14 .. o+29]
+                            igtkIpns.[idx] <- ipn
+                            igtkMask <- igtkMask ||| (1 <<< idx)
+                    o <- o + 2 + l
+                else o <- kd.Length
+
+        let snonce = Array.init 32 (fun i -> byte (0xD1 + i))
+        let mutable tk = Array.zeroCreate<byte> 16
+        let mutable kek = Array.zeroCreate<byte> 16
+        let hsOk =
+            if pmk.Length = 0 then false
+            else
+                match rxFrames |> Seq.choose (fun r -> extractEapol r false [||]) |> Seq.tryLast with
+                | None -> false
+                | Some (m1, _) ->
+                    let ptk = Kdf.ptk (keyVer <> 2) pmk ap.Bssid staMac m1.Nonce snonce 384
+                    let kck = ptk.[0..15]
+                    kek <- ptk.[16..31]
+                    tk <- ptk.[32..47]
+                    rxFrames.Clear()
+                    sendStaEapol kck tk { Info = keyVer ||| KeyInfo.PAIRWISE ||| KeyInfo.MIC; KeyLen = 0; Replay = m1.Replay
+                                          Nonce = snonce; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                                          Mic = Array.zeroCreate 16; Data = ownRsne } false 0UL
+                    match rxFrames |> Seq.choose (fun r -> extractEapol r false tk) |> Seq.tryLast with
+                    | None -> false
+                    | Some (m3, _) ->
+                        match KeyWrap.unwrap kek m3.Data with
+                        | None -> false
+                        | Some kd ->
+                            installIgtk kd
+                            sendStaEapol kck tk { Info = keyVer ||| KeyInfo.PAIRWISE ||| KeyInfo.MIC ||| KeyInfo.SECURE; KeyLen = 0; Replay = m3.Replay
+                                                  Nonce = Array.zeroCreate 32; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                                                  Mic = Array.zeroCreate 16; Data = [||] } false 0UL
+                            (igtkMask &&& 1) <> 0 && ap.Stations.Length = 1 && ap.IgtkId = 4 && ap.Ipn = 0UL
+
+        // Mirror of os/wlan.fs:wlVerifyGroupMgmt for broadcast deauth verification.
+        let verifyGroupMgmt (f: byte[]) =
+            if f.Length < 44 then false, "short"
+            else
+                let mOff = f.Length - 18
+                let eid, elen = int f.[mOff], int f.[mOff + 1]
+                let kid = int f.[mOff + 2] ||| (int f.[mOff + 3] <<< 8)
+                let idx = kid - 4
+                if eid <> 76 || elen <> 16 || idx < 0 || idx > 1 || (igtkMask &&& (1 <<< idx) = 0) then false, "mmie"
+                else
+                    let mutable ipn = 0UL
+                    for i in 0 .. 5 do ipn <- ipn ||| (uint64 f.[mOff + 4 + i] <<< (8 * i))
+                    if ipn <= igtkIpns.[idx] then false, "replay"
+                    else
+                        let input = Array.zeroCreate<byte> (f.Length - 4)
+                        let fc = (int f.[0] ||| (int f.[1] <<< 8)) &&& ~~~0x3800
+                        input.[0] <- byte fc
+                        input.[1] <- byte (fc >>> 8)
+                        Array.blit f 4 input 2 18
+                        Array.blit f 24 input 20 (f.Length - 32)
+                        Array.fill input (f.Length - 12) 8 0uy
+                        let mac = (Cmac.compute igtkKeys.[idx] input).[0 .. 7]
+                        let ok = eqBytes mac f.[mOff + 10 .. mOff + 17]
+                        if ok then igtkIpns.[idx] <- ipn
+                        ok, (if ok then "ok" else "mic")
+
+        let captureSingleBcastDeauth (cmd: string) =
+            rxFrames.Clear()
+            let ctlRes = env.Control cmd
+            clock.Advance 5_000_000L
+            let frames = rxFrames |> Seq.filter (fun r -> r.Length >= 26 && r.[0] = Fc.DEAUTH) |> List.ofSeq
+            ctlRes, frames
+
+        let checkFrame (cmd: string) (expectedReason: int) (expectedKeyId: int) (expectedIpn: uint64) (expectValidMic: bool) (expectedReject: string) =
+            let ipnBefore = ap.Ipn
+            let staCountBefore = ap.Stations.Length
+            let slotIdx = expectedKeyId - 4
+            let staIpnBefore = igtkIpns.[slotIdx]
+            let ctlRes, frames = captureSingleBcastDeauth cmd
+            match ctlRes, frames with
+            | "ok", [ f ] ->
+                let hdrOk =
+                    f.Length = 44 &&
+                    f.[0] = Fc.DEAUTH &&
+                    (f.[1] &&& Fc.PROTECTED) = 0uy &&
+                    eqBytes f.[4..9] Mac.broadcast &&
+                    eqBytes f.[10..15] ap.Bssid &&
+                    eqBytes f.[16..21] ap.Bssid
+                let reasonOk = Le.u16 f 24 = expectedReason
+                let mmieHdrOk = f.[26] = 76uy && f.[27] = 16uy
+                let bipOk, kid, fIpn = Bip.verify f.[0..23] f.[24..] igtkKeys.[slotIdx]
+                let vOk, vReason = verifyGroupMgmt f
+                let stateUnchanged = ap.Ipn = ipnBefore && ap.Stations.Length = staCountBefore && igtkIpns.[slotIdx] = staIpnBefore
+                hdrOk && reasonOk && mmieHdrOk && kid = expectedKeyId && fIpn = expectedIpn &&
+                bipOk = expectValidMic && not vOk && vReason = expectedReject && stateUnchanged
+            | _ -> false
+
+        let slot4BadOk =
+            checkFrame "deauth-bcast-bad-mmie" 7 4 1UL false "mic" &&
+            checkFrame $"ap {ssid} deauth-bcast-bad-mmie 9" 9 4 1UL false "mic"
+        let slot4StaleOk =
+            checkFrame "deauth-bcast-stale-ipn" 7 4 0UL true "replay" &&
+            checkFrame $"ap {ssid} deauth-bcast-stale-ipn 5" 5 4 0UL true "replay"
+
+        // Rotate IGTK (4 -> 5) and verify both fault controls track the active IGTK slot 5.
+        rxFrames.Clear()
+        let rekeyOk = env.Control "igtk-rekey" = "ok"
+        clock.Advance 50_000_000L
+        let gotSlot5 =
+            match rxFrames |> Seq.choose (fun r -> extractEapol r true tk) |> Seq.tryLast with
+            | Some (g1, _) ->
+                match KeyWrap.unwrap kek g1.Data with
+                | Some gkd -> installIgtk gkd; (igtkMask &&& 2) <> 0 && ap.IgtkId = 5 && ap.Ipn = 0UL
+                | None -> false
+            | None -> false
+        let slot5BadOk = checkFrame "deauth-bcast-bad-mmie" 7 5 1UL false "mic"
+        let slot5StaleOk = checkFrame "deauth-bcast-stale-ipn" 7 5 0UL true "replay"
+
+        env.Aps |> Seq.iter (fun a -> a.Stop())
+        let ok = idleOk && hsOk && slot4BadOk && slot4StaleOk && rekeyOk && gotSlot5 && slot5BadOk && slot5StaleOk
+        ok, $"idle={idleOk} hs={hsOk} s4Bad={slot4BadOk} s4Stale={slot4StaleOk} rekey={rekeyOk && gotSlot5} s5Bad={slot5BadOk} s5Stale={slot5StaleOk}"
+
+    let wpa2Ok, wpa2Msg =
+        runScenario "wpa2-pmf2" false "fsc-pmf2-fault" "fsc-pmf2-pass" "02:f5:c0:00:00:11" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x11uy |]
+    let wpa3Ok, wpa3Msg =
+        runScenario "wpa3" true "fsc-wpa3-fault" "fsc-wpa3-pass" "02:f5:c0:00:00:12" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x12uy |]
+
+    // Verify Device.Control dispatch on both Intel and MT7922 device models when no PMF STA is attached.
+    let ccPath = Path.Combine(tmp, "syn-cc-bcast-deauth-ctl.ucode")
+    writeSyntheticUcode ccPath false true
+    let iwlHost =
+        { new IWifiHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, _) = ()
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let iwlDev = WifiDevice({ WifiOptions.defaults with DeviceId = 0x2723; Firmware = ccPath }, iwlHost, TestClock(), Some [| 0x02uy; 0x00uy; 0x27uy; 0x23uy; 0x00uy; 0x19uy |])
+    let iwlCtlOk =
+        iwlDev.Control "deauth-bcast-bad-mmie" = 1 &&
+        iwlDev.Control "deauth-bcast-bad-mmie 9" = 1 &&
+        iwlDev.Control "deauth-bcast-stale-ipn" = 1 &&
+        iwlDev.Control "deauth-bcast-stale-ipn 5" = 1
+
+    let mtHost =
+        { new IMtHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, _) = ()
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let mtDev = MtDevice(FakeWifi.Mt7922.MtOptions.defaults, mtHost, TestClock(), Some [| 0x02uy; 0x79uy; 0x22uy; 0x00uy; 0x00uy; 0x19uy |])
+    let mtCtlOk =
+        mtDev.Control "deauth-bcast-bad-mmie" = 1 &&
+        mtDev.Control "deauth-bcast-bad-mmie 9" = 1 &&
+        mtDev.Control "deauth-bcast-stale-ipn" = 1 &&
+        mtDev.Control "deauth-bcast-stale-ipn 5" = 1
+
+    check "ap-bcast-deauth-fault-controls"
+        (wpa2Ok && wpa3Ok && iwlCtlOk && mtCtlOk)
+        $"wpa2=({wpa2Msg}) wpa3=({wpa3Msg}) iwlCtl={iwlCtlOk} mtCtl={mtCtlOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -4682,6 +4962,7 @@ let main _ =
         testWpaAkmPsk256EndToEndAndMicReject ()
         testWpaMixedAkm2And6Selection ()
         testWpaPsk256BipCmacBroadcastDeauthReject ()
+        testApBcastDeauthFaultControls tmp
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
