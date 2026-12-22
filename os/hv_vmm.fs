@@ -2676,6 +2676,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                     elif x >= 0 && (x &&& 0xFFFF0000) = ckBridgeReqTag then
                         if paused = 0 then
                             hvVsockPumpBridge mux svc
+                            HvVsock.pollCreditUpdate mux |> ignore
                             let mutable used = 0
                             if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
                                 if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
@@ -2685,6 +2686,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                             if used <> 0 then vioBackendQueuesUsed vmmRing slot used
                     elif paused = 0 && wlInputRing <> 0 && ((x >>> 24) &&& 0xFF) >= 1 && ((x >>> 24) &&& 0xFF) <= 6 then
                         hvVsockPumpWaylandInput mux svc x
+                        HvVsock.pollCreditUpdate mux |> ignore
                         let mutable used = 0
                         if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
                             if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
@@ -2732,6 +2734,7 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                                 inEv <- ringTryRead wlInputRing
                         hvVsockPumpServices mux svc svcBuf
                         hvVsockPumpBridge mux svc
+                        HvVsock.pollCreditUpdate mux |> ignore
                         if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
                             if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
                             rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0
