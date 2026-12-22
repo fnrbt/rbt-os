@@ -83,7 +83,7 @@ static int64_t mock_pkg_open(
     if (pkg_cap != m->expected_pkg_cap) {
         return -1;
     }
-    if (hash_hi == 0x0123456789ABCDEFULL && hash_lo == 0xFEDCBA9876543210ULL) {
+    if (hash_hi == 0xF694CE8DD5ED3057ULL && hash_lo == 0x69B458AD8C5C2657ULL) {
         *out_size = 15ULL;
         return 77;
     }
@@ -479,9 +479,9 @@ int main(void) {
           "rbt/cap/Random.nextBytes(byte[16]) fills buffer");
     rc = jvm_vm_invoke_static(&vm, "CapTest", "callPkgOpen", "()J", NULL, 0, &ret);
     CHECK(rc == JVM_OK && ret.kind == JVM_VAL_LONG && ret.v.l == 77LL &&
-          cap_ctx.last_hash_hi == 0x0123456789ABCDEFULL &&
-          cap_ctx.last_hash_lo == 0xFEDCBA9876543210ULL,
-          "rbt/cap/Pkg.openAsset(long,long) matches content hash");
+          cap_ctx.last_hash_hi == 0xF694CE8DD5ED3057ULL &&
+          cap_ctx.last_hash_lo == 0x69B458AD8C5C2657ULL,
+          "rbt/cap/Pkg.openAsset(long,long) matches pal-test hello.txt hash");
     rc = jvm_vm_invoke_static(&vm, "CapTest", "callPkgSize", "()J", NULL, 0, &ret);
     CHECK(rc == JVM_OK && ret.v.l == 15LL, "rbt/cap/Pkg.lastAssetSize() == 15");
 
