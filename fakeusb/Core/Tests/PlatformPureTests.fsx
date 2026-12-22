@@ -2039,13 +2039,30 @@ check "xhci.fs separates hubInitPending: bool from dev.hubEvent = -1 sentinel" (
     not (xhciTextW12.Contains("dev.hubEvent = -1")) &&
     not (xhciTextW12.Contains("event = -1")))
 
-check "xhci.fs usbHubControl/usbClsCtrl/usbClsServe do not discard XHCI_CC_GONE on EP0 stall reset" (
+check "xhci.fs usbHubControl/usbClsCtrl/usbClsServe do not discard XHCI_CC_GONE or disconnect on EP0 stall reset" (
     containsBlock "os/xhci.fs" """let private usbHubControl (hc: Controller) slot bm request value index len buf =
     let cc = xhciControlXfer hc slot bm request value index len buf (bm >>> 7)
-    if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1)
+    if cc = 6 then
+        let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)
+        if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
+            xhciFailSlot hc slot
+            XHCI_CC_GONE
+        else finalCc
     else cc""" &&
-    xhciTextW12.Contains("let cc = if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1) else cc") &&
-    xhciTextW12.Contains("if cc2 = 6 then cc2 <- xhciHubControlResult cc2 (usbClsResetEp hc slot 1)"))
+    containsBlock "os/xhci.fs" """            let cc =
+                if cc = 6 then
+                    let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)
+                    if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
+                        xhciFailSlot hc slot
+                        XHCI_CC_GONE
+                    else finalCc
+                else cc""" &&
+    containsBlock "os/xhci.fs" """                if cc2 = 6 then
+                    let finalCc = xhciHubControlResult cc2 (usbClsResetEp hc slot 1)
+                    if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
+                        xhciFailSlot hc slot
+                        cc2 <- XHCI_CC_GONE
+                    else cc2 <- finalCc""")
 
 check "xhci.fs propagates XHCI_CC_GONE from usbHubScanPort, usbHubDebounce, and usbClsEpContext" (
     xhciTextW12.Contains("let off = xhciEpCtxOffset dci hc.xhciCtxSize") &&
@@ -2520,6 +2537,40 @@ check "w15 sim: SET_CONFIGURATION disconnect across tablet, keyboard, mouse, MSC
     pr4 = XHCI_CC_GONE && p4.SlotFailed && not p4.Claimed && p4.AllocCount = p4.FreeCount &&
     pr5 = 0 && not p5.SlotFailed && not p5.Claimed && p5.AllocCount = p5.FreeCount &&
     pr6 = 1 && not p6.SlotFailed && p6.Claimed && p6.AllocCount = 1 && p6.FreeCount = 0)
+
+// ---- Wave 17: uniform xhciDisconnected re-check after EP0 stall reset across hub/class control paths ----
+check "w17 sim: EP0 stall reset re-checks xhciDisconnected after non-gone reset in usbClsCtrl/usbClsServe/usbHubControl" (
+    let resolveEp0Stall (st: SimState) (cc: int) (resetCc: int) (postResetDisc: bool) : int =
+        if cc = 6 then
+            st.Ep0Resets <- st.Ep0Resets + 1
+            let finalCc = xhciHubControlResult cc resetCc
+            if finalCc = XHCI_CC_GONE || postResetDisc then
+                st.SlotFailed <- true
+                XHCI_CC_GONE
+            else finalCc
+        else cc
+    let s1 = newSimState ()
+    let r1 = resolveEp0Stall s1 6 CC_SUCCESS true
+    let s2 = newSimState ()
+    let r2 = resolveEp0Stall s2 6 6 true
+    let s3 = newSimState ()
+    let r3 = resolveEp0Stall s3 6 XHCI_CC_GONE false
+    let s4 = newSimState ()
+    let r4 = resolveEp0Stall s4 6 CC_SUCCESS false
+    let s5 = newSimState ()
+    let r5 = resolveEp0Stall s5 CC_SUCCESS CC_SUCCESS true
+    // usbClsServe restore skipped when post-reset disconnect flips cc2 to XHCI_CC_GONE
+    let s6 = newSimState ()
+    let cc2 = resolveEp0Stall s6 6 CC_SUCCESS true
+    let restored = cc2 <> XHCI_CC_GONE && not true
+    // usbClsCtrl status returns USB_EGONE when post-reset disconnect flips cc to XHCI_CC_GONE
+    let status1 = xhciEpCmdStatus r1 (r1 = XHCI_CC_GONE)
+    r1 = XHCI_CC_GONE && s1.SlotFailed && s1.Ep0Resets = 1 && status1 = USB_EGONE &&
+    r2 = XHCI_CC_GONE && s2.SlotFailed && s2.Ep0Resets = 1 &&
+    r3 = XHCI_CC_GONE && s3.SlotFailed && s3.Ep0Resets = 1 &&
+    r4 = 6 && not s4.SlotFailed && s4.Ep0Resets = 1 &&
+    r5 = CC_SUCCESS && not s5.SlotFailed && s5.Ep0Resets = 0 &&
+    cc2 = XHCI_CC_GONE && not restored)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

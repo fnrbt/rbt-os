@@ -610,6 +610,41 @@ let malformedDescriptors () =
     check "bad-desc valid 2-byte unknown descriptor at tail accepted cleanly"
         (configure dTail2 && setAlt dTail2 1 1 = 0) ""
 
+    // Short / invalid config descriptor headers (< 9B, wrong bDescriptorType, wTotalLength < bLength, bLength > Length)
+    // guard ConfigDescriptor, SET_CONFIGURATION, and GET_STATUS device path without throwing.
+    let getStatusDev (dev: BtUsbDevice) =
+        let buf = Array.zeroCreate<byte> 2
+        let n = dev.Control(setup 0x80 0x00 0 0 2, buf, 2)
+        n, buf
+    let setConfig (dev: BtUsbDevice) v =
+        dev.Control(setup 0x00 0x09 v 0 0, [||], 0)
+    let short8 = [| 0x09uy; 0x02uy; 0x09uy; 0x00uy; 0x01uy; 0x01uy; 0x00uy; 0xE0uy |]
+    let badType = [| 0x09uy; 0x04uy; 0x09uy; 0x00uy; 0x01uy; 0x01uy; 0x00uy; 0xE0uy; 0x32uy |]
+    let badTotal = [| 0x09uy; 0x02uy; 0x08uy; 0x00uy; 0x01uy; 0x01uy; 0x00uy; 0xE0uy; 0x32uy |]
+    let badBLen = [| 0x0Cuy; 0x02uy; 0x0Cuy; 0x00uy; 0x01uy; 0x01uy; 0x00uy; 0xE0uy; 0x32uy |]
+    let shortBLen = [| 0x08uy; 0x02uy; 0x09uy; 0x00uy; 0x01uy; 0x01uy; 0x00uy; 0xE0uy; 0x32uy |]
+    for name, cfg in [ "empty", [||]; "1B", [| 0x09uy |]; "8B", short8; "bDescType=4", badType; "wTotalLength<bLen", badTotal; "bLen>Length", badBLen; "bLen<9", shortBLen ] do
+        let d = makeDev cfg
+        let n, st = getStatusDev d
+        check ($"bad-cfg {name}: ConfigDescriptor empty, SET_CONFIG 1 stalls, SET_CONFIG 0 ok, GET_STATUS safe")
+            ((d.ConfigDescriptor 1).Length = 0 &&
+             setConfig d 1 = UsbRc.STALL &&
+             setConfig d 0 = 0 &&
+             n = 2 && st = [| 0uy; 0uy |]) ""
+    // GET_STATUS still reports remoteWakeup bit 1 even when config header is invalid/truncated
+    let nWake, stWake =
+        dEmpty.Control(setup 0x00 0x03 1 0 0, [||], 0) |> ignore
+        getStatusDev dEmpty
+    check "bad-cfg empty: GET_STATUS still reflects remoteWakeup bit 1 without self-powered"
+        (nWake = 2 && stWake = [| 0x02uy; 0uy |]) ""
+    // wTotalLength smaller than buffer length bounds constructor walk and ignores trailing bytes
+    let cfgLen25 = [| 0x09uy; 0x02uy; 25uy; 0x00uy; 0x02uy; 0x01uy; 0x00uy; 0xE0uy; 0x32uy |]
+    let if1Alt2 = [| 0x09uy; 0x04uy; 0x01uy; 0x02uy; 0x01uy; 0xE0uy; 0x01uy; 0x01uy; 0x00uy |]
+    let dBounded = makeDev (Array.concat [ cfgLen25; if1Alt1; ep83Pkt9; if1Alt2 ])
+    check "bad-cfg wTotalLength bounds walk and ignores trailing interface (1,2)"
+        (configure dBounded && (dBounded.ConfigDescriptor 1).Length = 34 &&
+         setAlt dBounded 1 1 = 0 && setAlt dBounded 1 2 = UsbRc.STALL) ""
+
 [<EntryPoint>]
 let main _ =
     crypto ()
