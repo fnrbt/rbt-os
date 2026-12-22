@@ -1,0 +1,65 @@
+# Podman Containerfile for the rbt-posix-sdk cross-compilation environment.
+#
+# Build from the repository root:
+#   podman build -f tools/rbt-posix-sdk/Containerfile -t rbt-posix-sdk .
+#
+# Linux build tooling (gcc/clang/lld/make/cmake/pkgconf) stays inside this
+# container and emits freestanding strict-W^X ring-3 ET_EXEC ELF64 binaries
+# targeting rbt-posix-libc and the rbt-os UmSandbox capability PAL.
+
+FROM alpine:3.21
+
+RUN apk add --no-cache \
+    gcc \
+    clang \
+    lld \
+    binutils \
+    make \
+    cmake \
+    pkgconf \
+    musl-dev
+
+WORKDIR /src
+
+COPY user/dotnet-pal/rbt_pal.h user/dotnet-pal/rbt_pal.c /src/user/dotnet-pal/
+COPY user/libc/ /src/user/libc/
+COPY tools/rbt-posix-sdk/rbt-posix.ld tools/rbt-posix-sdk/rbt-cc /src/tools/rbt-posix-sdk/
+
+RUN set -eu; \
+    SDK=/opt/rbt-posix-sdk; \
+    mkdir -p "$SDK/bin" "$SDK/lib" "$SDK/include" "$SDK/dotnet-pal"; \
+    cp /src/user/libc/*.h "$SDK/include/"; \
+    cp /src/user/dotnet-pal/rbt_pal.h "$SDK/include/rbt_pal.h"; \
+    cp /src/user/dotnet-pal/rbt_pal.h "$SDK/dotnet-pal/rbt_pal.h"; \
+    cp /src/tools/rbt-posix-sdk/rbt-posix.ld "$SDK/rbt-posix.ld"; \
+    install -m 0755 /src/tools/rbt-posix-sdk/rbt-cc "$SDK/bin/rbt-cc"; \
+    ln -sf "$SDK/bin/rbt-cc" /usr/local/bin/rbt-cc; \
+    BUILD=/tmp/rbt-sdk-build; \
+    mkdir -p "$BUILD"; \
+    CFLAGS="-std=c11 -O2 -Wall -Wextra -Werror -pedantic -ffreestanding -fno-builtin -fno-pic -fno-pie -mcmodel=large -mno-red-zone -fno-stack-protector -fno-asynchronous-unwind-tables -U__linux__ -U__unix__ -D_FORTIFY_SOURCE=0"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_crt0.c -o "$SDK/lib/crt0.o"; \
+    gcc $CFLAGS -c /src/user/dotnet-pal/rbt_pal.c -o "$BUILD/rbt_pal.o"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_freestanding.c -o "$BUILD/rbt_freestanding.o"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_posix.c -o "$BUILD/rbt_posix.o"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_posix_pal_adapter.c -o "$BUILD/rbt_posix_pal_adapter.o"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_posix_net.c -o "$BUILD/rbt_posix_net.o"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_dl.c -o "$BUILD/rbt_dl.o"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_dl_pal.c -o "$BUILD/rbt_dl_pal.o"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_posix_sig.c -o "$BUILD/rbt_posix_sig.o"; \
+    ar rcs "$SDK/lib/librbt_posix.a" \
+        "$BUILD/rbt_pal.o" \
+        "$BUILD/rbt_freestanding.o" \
+        "$BUILD/rbt_posix.o" \
+        "$BUILD/rbt_posix_pal_adapter.o" \
+        "$BUILD/rbt_posix_net.o" \
+        "$BUILD/rbt_dl.o" \
+        "$BUILD/rbt_dl_pal.o" \
+        "$BUILD/rbt_posix_sig.o"; \
+    rm -rf "$BUILD" /src
+
+ENV RBT_SDK_DIR=/opt/rbt-posix-sdk
+ENV CC=/opt/rbt-posix-sdk/bin/rbt-cc
+ENV PATH=/opt/rbt-posix-sdk/bin:${PATH}
+
+WORKDIR /work
+CMD ["/bin/sh"]

@@ -1,0 +1,253 @@
+#!/bin/sh
+# POSIX C compiler/linker wrapper for rbt-os ring-3 ELF64 ET_EXEC binaries.
+# Targets the freestanding rbt-posix-libc + UmSandbox capability PAL ABI with
+# strict W^X PT_LOAD segments (RX + RW, zero RWE).
+set -eu
+
+SDK_DIR=${RBT_SDK_DIR:-/opt/rbt-posix-sdk}
+LD_SCRIPT="$SDK_DIR/rbt-posix.ld"
+CRT0="$SDK_DIR/lib/crt0.o"
+LIBPOSIX="$SDK_DIR/lib/librbt_posix.a"
+
+if [ -n "${RBT_CC:-}" ]; then
+    CC_BIN=$RBT_CC
+elif command -v gcc >/dev/null 2>&1; then
+    CC_BIN=gcc
+elif command -v clang >/dev/null 2>&1; then
+    CC_BIN=clang
+else
+    echo "rbt-cc: error: no C compiler found (set RBT_CC)" >&2
+    exit 1
+fi
+
+if [ -n "${RBT_LD:-}" ]; then
+    LD_BIN=$RBT_LD
+elif command -v ld >/dev/null 2>&1; then
+    LD_BIN=ld
+elif command -v ld.lld >/dev/null 2>&1; then
+    LD_BIN=ld.lld
+else
+    echo "rbt-cc: error: no linker found (set RBT_LD)" >&2
+    exit 1
+fi
+
+compile_only=0
+out_path=""
+has_opt=0
+user_std=""
+tmp_dir=""
+
+cleanup() {
+    if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+        rm -rf "$tmp_dir"
+    fi
+}
+trap cleanup EXIT INT TERM
+
+# Store argument lists safely as newline-delimited files in a temp dir
+# (strict POSIX sh has no arrays).
+tmp_dir=$(mktemp -d)
+cflags_f="$tmp_dir/cflags"
+srcs_f="$tmp_dir/srcs"
+objs_f="$tmp_dir/objs"
+ldlibs_f="$tmp_dir/ldlibs"
+: > "$cflags_f"
+: > "$srcs_f"
+: > "$objs_f"
+: > "$ldlibs_f"
+
+append_line() {
+    printf '%s\n' "$2" >> "$1"
+}
+
+end_opts=0
+while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    if [ "$end_opts" -eq 0 ]; then
+        case "$arg" in
+            --)
+                end_opts=1
+                continue
+                ;;
+            -c)
+                compile_only=1
+                continue
+                ;;
+            -o)
+                if [ "$#" -eq 0 ]; then
+                    echo "rbt-cc: error: missing filename after -o" >&2
+                    exit 1
+                fi
+                out_path=$1
+                shift
+                continue
+                ;;
+            -o*)
+                out_path=${arg#-o}
+                continue
+                ;;
+            -I|-D|-U|-L|-l|-x)
+                if [ "$#" -eq 0 ]; then
+                    echo "rbt-cc: error: missing argument after $arg" >&2
+                    exit 1
+                fi
+                val=$1
+                shift
+                case "$arg" in
+                    -L|-l)
+                        append_line "$ldlibs_f" "$arg"
+                        append_line "$ldlibs_f" "$val"
+                        ;;
+                    *)
+                        append_line "$cflags_f" "$arg"
+                        append_line "$cflags_f" "$val"
+                        ;;
+                esac
+                continue
+                ;;
+            -I*|-D*|-U*|-g|-g*|-f*|-m*)
+                append_line "$cflags_f" "$arg"
+                continue
+                ;;
+            -O*)
+                has_opt=1
+                append_line "$cflags_f" "$arg"
+                continue
+                ;;
+            -W*)
+                append_line "$cflags_f" "$arg"
+                continue
+                ;;
+            -std=*)
+                user_std=$arg
+                continue
+                ;;
+            -L*|-l*)
+                append_line "$ldlibs_f" "$arg"
+                continue
+                ;;
+            -*)
+                append_line "$cflags_f" "$arg"
+                continue
+                ;;
+        esac
+    fi
+
+    case "$arg" in
+        *.c|*.s|*.S)
+            append_line "$srcs_f" "$arg"
+            ;;
+        *.o|*.a)
+            append_line "$objs_f" "$arg"
+            ;;
+        *)
+            append_line "$srcs_f" "$arg"
+            ;;
+    esac
+done
+
+src_count=$(wc -l < "$srcs_f" | tr -d ' ')
+obj_count=$(wc -l < "$objs_f" | tr -d ' ')
+if [ "$src_count" -eq 0 ] && [ "$obj_count" -eq 0 ]; then
+    echo "rbt-cc: error: no input files" >&2
+    exit 1
+fi
+
+if [ "$compile_only" -eq 1 ] && [ -n "$out_path" ] && [ "$src_count" -gt 1 ]; then
+    echo "rbt-cc: error: cannot specify -o with -c and multiple source files" >&2
+    exit 1
+fi
+
+# Build base freestanding compiler flags matching user/dotnet-pal/build_gcc.sh.
+base_cflags_f="$tmp_dir/base_cflags"
+: > "$base_cflags_f"
+if [ -n "$user_std" ]; then
+    append_line "$base_cflags_f" "$user_std"
+else
+    append_line "$base_cflags_f" "-std=c11"
+fi
+if [ "$has_opt" -eq 0 ]; then
+    append_line "$base_cflags_f" "-O2"
+fi
+for f in \
+    -ffreestanding \
+    -fno-builtin \
+    -fno-pic \
+    -fno-pie \
+    -mcmodel=large \
+    -mno-red-zone \
+    -fno-stack-protector \
+    -fno-asynchronous-unwind-tables \
+    -U__linux__ \
+    -U__unix__ \
+    -D_FORTIFY_SOURCE=0 \
+    "-I$SDK_DIR/include"
+do
+    append_line "$base_cflags_f" "$f"
+done
+
+run_cc_compile() {
+    src=$1
+    dst=$2
+    set --
+    while IFS= read -r line; do
+        set -- "$@" "$line"
+    done < "$base_cflags_f"
+    while IFS= read -r line; do
+        set -- "$@" "$line"
+    done < "$cflags_f"
+    "$CC_BIN" "$@" -c "$src" -o "$dst"
+}
+
+if [ "$compile_only" -eq 1 ]; then
+    while IFS= read -r src; do
+        if [ -n "$out_path" ]; then
+            dst=$out_path
+        else
+            base=$(basename "$src")
+            case "$base" in
+                *.c) dst="${base%.c}.o" ;;
+                *.S) dst="${base%.S}.o" ;;
+                *.s) dst="${base%.s}.o" ;;
+                *)   dst="${base}.o" ;;
+            esac
+        fi
+        run_cc_compile "$src" "$dst"
+    done < "$srcs_f"
+    exit 0
+fi
+
+# Link mode: compile each source into a temporary object file first.
+link_objs_f="$tmp_dir/link_objs"
+cp "$objs_f" "$link_objs_f"
+idx=0
+while IFS= read -r src; do
+    idx=$((idx + 1))
+    obj="$tmp_dir/unit_${idx}.o"
+    run_cc_compile "$src" "$obj"
+    append_line "$link_objs_f" "$obj"
+done < "$srcs_f"
+
+if [ -z "$out_path" ]; then
+    out_path="a.out"
+fi
+
+for req in "$LD_SCRIPT" "$CRT0" "$LIBPOSIX"; do
+    if [ ! -f "$req" ]; then
+        echo "rbt-cc: error: missing SDK artifact: $req (check RBT_SDK_DIR=$SDK_DIR)" >&2
+        exit 1
+    fi
+done
+
+set -- -static -z max-page-size=4096 -T "$LD_SCRIPT" -o "$out_path" "$CRT0"
+while IFS= read -r obj; do
+    set -- "$@" "$obj"
+done < "$link_objs_f"
+set -- "$@" --start-group "$LIBPOSIX"
+while IFS= read -r arg; do
+    set -- "$@" "$arg"
+done < "$ldlibs_f"
+set -- "$@" --end-group
+
+"$LD_BIN" "$@"
