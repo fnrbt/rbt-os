@@ -64,6 +64,7 @@ OP_IS_ATOM = 48
 OP_IS_PID = 49
 OP_IS_REFERENCE = 50
 OP_IS_NIL = 52
+OP_IS_FUNCTION = 53
 OP_IS_BINARY = 54
 OP_IS_LIST = 55
 OP_IS_NONEMPTY_LIST = 56
@@ -88,13 +89,19 @@ OP_BS_SKIP_BITS2 = 120
 OP_BS_TEST_TAIL2 = 121
 OP_GC_BIF1 = 124
 OP_GC_BIF2 = 125
+OP_TRIM = 136
 OP_GC_BIF3 = 152
+OP_IS_FUNCTION2 = 153
+OP_GET_HD = 162
+OP_GET_TL = 163
 OP_PUT_TUPLE2 = 164
 OP_BS_START_MATCH3 = 166
 OP_SWAP = 169
 OP_BS_START_MATCH4 = 170
 OP_MAKE_FUN3 = 171
+OP_INIT_YREGS = 172
 OP_CALL_FUN2 = 178
+OP_BS_CREATE_BIN = 179
 OP_BS_MATCH = 182
 
 # Bit-syntax field flags (OTP erl_bits.h)
@@ -385,6 +392,12 @@ class BeamBuilder:
     def is_nil(self, fail: int, a: Op) -> None:
         self.emit(OP_IS_NIL, F(fail), a)
 
+    def is_function(self, fail: int, a: Op) -> None:
+        self.emit(OP_IS_FUNCTION, F(fail), a)
+
+    def is_function2(self, fail: int, a: Op, arity: Op) -> None:
+        self.emit(OP_IS_FUNCTION2, F(fail), a, arity)
+
     def is_tuple(self, fail: int, a: Op) -> None:
         self.emit(OP_IS_TUPLE, F(fail), a)
 
@@ -423,6 +436,18 @@ class BeamBuilder:
     def get_list(self, src: Op, hd: Op, tl: Op) -> None:
         self.emit(OP_GET_LIST, src, hd, tl)
 
+    def get_hd(self, src: Op, dst: Op) -> None:
+        self.emit(OP_GET_HD, src, dst)
+
+    def get_tl(self, src: Op, dst: Op) -> None:
+        self.emit(OP_GET_TL, src, dst)
+
+    def trim(self, n: int, remaining: int) -> None:
+        self.emit(OP_TRIM, U(n), U(remaining))
+
+    def init_yregs(self, yregs: List[Op]) -> None:
+        self.emit(OP_INIT_YREGS, yregs)
+
     def swap(self, r1: Op, r2: Op) -> None:
         self.emit(OP_SWAP, r1, r2)
 
@@ -458,6 +483,10 @@ class BeamBuilder:
 
     def bs_match(self, fail: int, ctx: Op, cmds: List[Op]) -> None:
         self.emit(OP_BS_MATCH, F(fail), ctx, cmds)
+
+    def bs_create_bin(self, fail: Op, alloc: int, live: int, unit: int,
+                      dst: Op, segs: List[Op]) -> None:
+        self.emit(OP_BS_CREATE_BIN, fail, U(alloc), U(live), U(unit), dst, segs)
 
     def badmatch(self, val: Op) -> None:
         self.emit(OP_BADMATCH, val)
@@ -1746,6 +1775,355 @@ def build_w3_features() -> bytes:
     return b.build()
 
 
+def build_w4_features() -> bytes:
+    """Wave 4 opcode fixture: get_hd/get_tl, trim/init_yregs,
+    is_function/is_function2, and bs_create_bin (integer/binary/utf8/append)
+    round-tripping with bs_match and GC safety.
+    """
+    b = BeamBuilder("w4_features")
+    b.export("main", 0, 2)
+    b.export("list_ops", 0, 10)
+    b.export("stack_ops", 0, 20)
+    b.export("fun_preds", 0, 30)
+    b.export("bs_roundtrip", 0, 50)
+    b.export("bs_bad_utf8", 0, 70)
+    b.export("bs_short_bin", 0, 74)
+    b.export("bs_private_append", 0, 80)
+
+    lit_list = b.lit([10, 20, 30])
+    rbt_lit = b.lit(b"rbt")
+    xyz_lit = b.lit(b"XYZ!!")
+    expected_utf8 = "A\u00e9\u20ac\U0001f600".encode("utf-8")  # 1+2+3+4 = 10 bytes
+    utf8_lit = b.lit(expected_utf8)
+    tail_expected = b.lit(b"rbtXYZ" + expected_utf8)
+
+    f1_idx = b.fun_entry("-fun_preds/0-fun-0-", 1, 40, 1)
+    f2_idx = b.fun_entry("-fun_preds/0-fun-1-", 2, 42, 0)
+
+    # main/0 -> list_ops(60) + stack_ops(300) + fun_preds(100) + bs_roundtrip(1000) + bs_private_append(7) = 1467
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(1, 0)
+    b.call(0, 10)
+    b.move(X(0), Y(0))
+    b.call(0, 20)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))
+    b.call(0, 30)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))
+    b.call(0, 50)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))
+    b.call(0, 80)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), X(1))
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(1)
+    b.ret()
+
+    # list_ops/0: get_hd/get_tl on both heap list and LitT literal list -> 60
+    b.label(9)
+    b.func_info("list_ops", 0)
+    b.label(10)
+    b.get_hd(lit_list, X(0))                    # 10
+    b.get_tl(lit_list, X(1))                    # [20, 30]
+    b.get_hd(X(1), X(2))                        # 20
+    b.get_tl(X(1), X(3))                        # [30]
+    b.get_hd(X(3), X(4))                        # 30
+    b.get_tl(X(3), X(5))                        # []
+    b.is_nil(99, X(5))
+    b.gc_bif2(99, 5, "erlang", "+", X(0), X(2), X(0))  # 30
+    b.gc_bif2(99, 5, "erlang", "+", X(0), X(4), X(0))  # 60
+    b.ret()
+
+    # stack_ops/0: allocate(3), init_yregs, store Y0/Y1/Y2, trim(1, 2), verify shifted Y0/Y1 & CP -> 300
+    b.label(19)
+    b.func_info("stack_ops", 0)
+    b.label(20)
+    b.allocate(3, 0)
+    b.move(I(999), Y(0))
+    b.move(I(888), Y(1))
+    b.move(I(200), Y(2))
+    b.init_yregs([Y(0), Y(1)])
+    b.is_nil(99, Y(0))
+    b.is_nil(99, Y(1))
+    b.move(I(100), Y(1))                        # Y0=nil, Y1=100, Y2=200
+    b.trim(1, 2)                                # drops Y0; new Y0=100, new Y1=200
+    b.is_eq_exact(99, Y(0), I(100))
+    b.is_eq_exact(99, Y(1), I(200))
+    b.call(0, 22)                               # verify CP stays intact across call
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), Y(1), X(0))  # 300
+    b.deallocate(2)
+    b.ret()
+
+    b.label(21)
+    b.func_info("stack_leaf", 0)
+    b.label(22)
+    b.move(I(0), X(0))
+    b.ret()
+
+    # fun_preds/0: is_function and is_function2 positive & negative checks -> 100
+    b.label(29)
+    b.func_info("fun_preds", 0)
+    b.label(30)
+    b.allocate(2, 0)
+    b.move(I(42), X(0))
+    b.make_fun3(f1_idx, Y(0), [X(0)])           # arity 1
+    b.make_fun3(f2_idx, Y(1), [])               # arity 2
+    b.put_tuple2(X(2), [b.A("not_fun"), I(1)])
+    # Positive checks
+    b.is_function(99, Y(0))
+    b.is_function(99, Y(1))
+    b.is_function2(99, Y(0), U(1))
+    b.is_function2(99, Y(1), U(2))
+    # Negative checks (must jump to next label!)
+    b.is_function(31, X(2))
+    b.jump(99)
+    b.label(31)
+    b.is_function(32, I(77))
+    b.jump(99)
+    b.label(32)
+    b.is_function2(33, Y(0), U(2))
+    b.jump(99)
+    b.label(33)
+    b.is_function2(34, Y(1), U(1))
+    b.jump(99)
+    b.label(34)
+    b.is_function2(35, Y(0), I(-1))
+    b.jump(99)
+    b.label(35)
+    b.is_function2(36, X(2), U(1))
+    b.jump(99)
+    b.label(36)
+    b.move(I(100), X(0))
+    b.deallocate(2)
+    b.ret()
+
+    b.label(39)
+    b.func_info("-fun_preds/0-fun-0-", 1)
+    b.label(40)
+    b.gc_bif2(99, 2, "erlang", "+", X(0), X(1), X(0))
+    b.ret()
+
+    b.label(41)
+    b.func_info("-fun_preds/0-fun-1-", 2)
+    b.label(42)
+    b.gc_bif2(99, 2, "erlang", "+", X(0), X(1), X(0))
+    b.ret()
+
+    # bs_roundtrip/0: construct binary with integer (BE/LE/signed), binary (all & sliced),
+    # and UTF-8 (1/2/3/4 byte scalar values), then round-trip with bs_match -> 1000
+    b.label(49)
+    b.func_info("bs_roundtrip", 0)
+    b.label(50)
+    b.allocate(1, 0)
+    b.move(rbt_lit, X(0))                       # heap binary copy
+    b.move(xyz_lit, X(1))                       # heap binary copy
+    b.bs_create_bin(b.A("no_fail"), 0, 2, 8, X(2), [
+        b.A("integer"), U(0), U(1), U(0), I(0xB10C), U(16),
+        b.A("integer"), U(1), U(1), U(BSF_LITTLE), I(0x1234), U(16),
+        b.A("integer"), U(2), U(1), U(BSF_SIGNED), I(-7), U(8),
+        b.A("binary"),  U(3), U(8), U(0), X(0), b.A("all"),
+        b.A("binary"),  U(4), U(8), U(0), X(1), U(3),
+        b.A("utf8"),    U(5), U(0), U(0), I(0x41), b.A("undefined"),
+        b.A("utf8"),    U(6), U(0), U(0), I(0x00E9), b.A("undefined"),
+        b.A("utf8"),    U(7), U(0), U(0), I(0x20AC), b.A("undefined"),
+        b.A("utf8"),    U(8), U(0), U(0), I(0x1F600), b.A("undefined"),
+    ])
+    # Expected total length: 2 + 2 + 1 + 3 + 3 + 10 = 21 bytes
+    b.bif1(99, "erlang", "byte_size", X(2), X(3))
+    b.is_eq_exact(99, X(3), I(21))
+    b.bs_start_match4(b.A("no_fail"), 3, X(2), X(3))
+    b.bs_match(99, X(3), [
+        b.A("integer"), U(4), U(0), U(16), U(1), X(4),
+        b.A("integer"), U(5), U(BSF_LITTLE), U(16), U(1), X(5),
+        b.A("integer"), U(6), U(BSF_SIGNED), U(8), U(1), X(6),
+        b.A("binary"),  U(7), U(0), U(3), U(8), X(7),
+        b.A("binary"),  U(8), U(0), U(3), U(8), X(8),
+        b.A("get_tail"), U(9), U(8), X(9),
+    ])
+    b.is_eq_exact(99, X(4), I(0xB10C))
+    b.is_eq_exact(99, X(5), I(0x1234))
+    b.is_eq_exact(99, X(6), I(-7))
+    b.is_eq_exact(99, X(7), rbt_lit)
+    b.is_eq_exact(99, X(8), b.lit(b"XYZ"))
+    b.is_eq_exact(99, X(9), utf8_lit)
+    # Also verify full tail concat matches
+    b.bs_match(99, X(3), [])
+    b.bs_start_match4(b.A("no_fail"), 3, X(2), X(3))
+    b.bs_match(99, X(3), [
+        b.A("skip"), U(40),
+        b.A("get_tail"), U(4), U(8), X(4),
+    ])
+    b.is_eq_exact(99, X(4), tail_expected)
+    b.move(I(1000), X(0))
+    b.deallocate(1)
+    b.ret()
+
+    # bs_bad_utf8/0: surrogate 0xD800 rejected with {badarg, [{w4_features, bs_bad_utf8, 0}]}
+    b.label(69)
+    b.func_info("bs_bad_utf8", 0)
+    b.label(70)
+    b.bs_create_bin(b.A("no_fail"), 0, 0, 8, X(0), [
+        b.A("utf8"), U(0), U(0), U(0), I(0xD800), b.A("undefined"),
+    ])
+    b.ret()
+
+    # bs_short_bin/0: requesting 10 bytes from 3-byte binary jumps to fail label -> {ok, fail_ok}
+    b.label(73)
+    b.func_info("bs_short_bin", 0)
+    b.label(74)
+    b.move(rbt_lit, X(0))
+    b.bs_create_bin(F(75), 0, 1, 8, X(1), [
+        b.A("binary"), U(0), U(8), U(0), X(0), U(10),
+    ])
+    b.jump(99)
+    b.label(75)
+    b.put_tuple2(X(0), [b.A("ok"), b.A("fail_ok")])
+    b.ret()
+
+    # bs_private_append/0: appends byte 7 to heap binary -> verifies exact binary -> returns 7
+    b.label(79)
+    b.func_info("bs_private_append", 0)
+    b.label(80)
+    b.move(rbt_lit, X(0))
+    b.bs_create_bin(b.A("no_fail"), 0, 1, 8, X(1), [
+        b.A("private_append"), U(0), U(8), U(0), X(0), b.A("all"),
+        b.A("integer"), U(1), U(1), U(0), I(7), U(8),
+    ])
+    b.is_eq_exact(99, X(1), b.lit(b"rbt\x07"))
+    b.move(I(7), X(0))
+    b.ret()
+
+    b.label(99)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
+def build_w4_arena_grow() -> bytes:
+    """Wave 4 dynamic arena growth & capability cap enforcement fixture.
+    Each list element is {Idx, Bin16} (~8 words live including cons cell):
+      - grow_ok/0: N=90 (~720 live words -> grows 3p -> 4p, returns {ok, 4005})
+      - grow_multi/0: N=160 (~1280 live words -> grows 3p -> 4p -> 6p, returns {ok, 12720})
+      - grow_overflow/0: N=300 (~2400 live words -> exceeds 6p/2048w cap -> heap_limit)
+      - supervised_oom/0: monitors grow_overflow child and returns {'DOWN' Reason}
+    """
+    b = BeamBuilder("w4_arena_grow")
+    b.export("grow_ok", 0, 2)
+    b.export("grow_multi", 0, 6)
+    b.export("grow_overflow", 0, 10)
+    b.export("supervised_oom", 0, 14)
+    b.export("build_live", 2, 22)
+    b.export("sum_live", 2, 32)
+
+    bin16 = b.lit(bytes(range(16)))  # 3 words per heap copy
+
+    # grow_ok/0
+    b.label(1)
+    b.func_info("grow_ok", 0)
+    b.label(2)
+    b.allocate(0, 0)
+    b.move(I(90), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 22)
+    b.move(I(0), X(1))
+    b.call(2, 32)
+    b.put_tuple2(X(0), [b.A("ok"), X(0)])
+    b.deallocate(0)
+    b.ret()
+
+    # grow_multi/0
+    b.label(5)
+    b.func_info("grow_multi", 0)
+    b.label(6)
+    b.allocate(0, 0)
+    b.move(I(160), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 22)
+    b.move(I(0), X(1))
+    b.call(2, 32)
+    b.put_tuple2(X(0), [b.A("ok"), X(0)])
+    b.deallocate(0)
+    b.ret()
+
+    # grow_overflow/0
+    b.label(9)
+    b.func_info("grow_overflow", 0)
+    b.label(10)
+    b.move(I(300), X(0))
+    b.move(NIL(), X(1))
+    b.call_only(2, 22)
+
+    # supervised_oom/0: spawns monitored grow_overflow/0, returns DOWN Reason
+    b.label(13)
+    b.func_info("supervised_oom", 0)
+    b.label(14)
+    b.allocate(1, 0)
+    b.move(b.A("w4_arena_grow"), X(0))
+    b.move(b.A("grow_overflow"), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "erlang", "spawn_monitor")
+    b.get_tuple_element(X(0), 1, Y(0))          # Ref
+    b.label(15)
+    b.loop_rec(17, X(0))
+    b.is_tuple(16, X(0))
+    b.test_arity(16, X(0), 5)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(16, X(1), b.A("DOWN"))
+    b.get_tuple_element(X(0), 1, X(1))
+    b.is_eq_exact(16, X(1), Y(0))
+    b.get_tuple_element(X(0), 4, X(0))          # Reason
+    b.remove_message()
+    b.deallocate(1)
+    b.ret()
+    b.label(16)
+    b.loop_rec_end(15)
+    b.label(17)
+    b.wait(15)
+
+    # build_live(N, Acc): prepends {N-1, Bin16} onto Acc until N == 0
+    b.label(21)
+    b.func_info("build_live", 2)
+    b.label(22)
+    b.select_val(X(0), 24, [(I(0), 23)])
+    b.label(23)
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(24)
+    b.gc_bif2(99, 2, "erlang", "-", X(0), I(1), X(0))
+    b.move(bin16, X(2))
+    b.put_tuple2(X(3), [X(0), X(2)])
+    b.put_list(X(3), X(1), X(1))
+    b.move(NIL(), X(2))
+    b.move(NIL(), X(3))
+    b.call_only(2, 22)
+
+    # sum_live(List, Acc): verifies every element's binary byte_size == 16 and sums indices
+    b.label(31)
+    b.func_info("sum_live", 2)
+    b.label(32)
+    b.is_nil(34, X(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(34)
+    b.get_hd(X(0), X(2))
+    b.get_tl(X(0), X(0))
+    b.is_tuple(99, X(2))
+    b.test_arity(99, X(2), 2)
+    b.get_tuple_element(X(2), 0, X(3))
+    b.get_tuple_element(X(2), 1, X(4))
+    b.bif1(99, "erlang", "byte_size", X(4), X(4))
+    b.is_eq_exact(99, X(4), I(16))
+    b.gc_bif2(99, 4, "erlang", "+", X(1), X(3), X(1))
+    b.call_only(2, 32)
+
+    b.label(99)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -1757,6 +2135,8 @@ FIXTURES = {
     "w3_litt_fixed": build_w3_litt_fixed,
     "w3_litt_dynamic": build_w3_litt_dynamic,
     "w3_features": build_w3_features,
+    "w4_features": build_w4_features,
+    "w4_arena_grow": build_w4_arena_grow,
 }
 
 
