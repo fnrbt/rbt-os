@@ -11,7 +11,8 @@
 ///     yet", like the real chip;
 ///   - PATCH_DWNLD: per section a flag-0 header (the 52 section-map bytes
 ///     after the common part) answered "undone" (flag 0) or "done" (flag 2,
-///     already in RAM), then dlsize bytes in flag 1/2/3 blocks of <= 250;
+///     already in RAM), then dlsize bytes in flag 1/2/3 blocks of <= 250
+///     (single-chunk sections <= 250 use flag 1 per btmtk_setup_firmware_79xx);
 ///   - FUNC_CTRL (op 6) param 1 turns the BT function on (status 0x404);
 ///     HCI is only served while the function is on;
 ///   - MSFT 0xFD30, AOSP 0xFD53 (v1.00, quality report), TCI sleep 0xFC7A.
@@ -73,28 +74,41 @@ type MtkVendor(cfg: MtkConfig, ctl: Controller, log: int -> string -> unit) =
         if data.Length <> dlen then hw ($"WMT dlen {dlen} but {data.Length} data bytes")
         match op with
         | 0x01 when flag = 0 ->
-            if data.Length < 9 || data.[0] <> 0uy then hw "PATCH_DWNLD section header malformed"
-            let addr = Le.u32 data 1
-            let size = int (Le.u32 data 5)
-            if sectionLeft > 0 then hw ($"new section while {sectionLeft} bytes of the last are missing")
-            if loadedSections.Contains addr then
-                sectionLeft <- -1
-                wmtEvent 1 2 [||]
+            if data.Length < 9 || data.[0] <> 0uy then
+                hw "PATCH_DWNLD section header malformed"
+                wmtEvent 1 1 [||]
             else
-                sectionAddr <- addr
-                sectionLeft <- size
-                expectFlag <- 1
-                wmtEvent 1 0 [||]
+                let addr = Le.u32 data 1
+                let size = int (Le.u32 data 5)
+                if sectionLeft > 0 then hw ($"new section while {sectionLeft} bytes of the last are missing")
+                if size <= 0 then
+                    hw ($"PATCH_DWNLD invalid section size {size}")
+                    sectionLeft <- -1
+                    expectFlag <- -1
+                    wmtEvent 1 1 [||]
+                elif loadedSections.Contains addr then
+                    sectionLeft <- -1
+                    expectFlag <- -1
+                    wmtEvent 1 2 [||]
+                else
+                    sectionAddr <- addr
+                    sectionLeft <- size
+                    expectFlag <- 1
+                    wmtEvent 1 0 [||]
         | 0x01 ->
             if sectionLeft <= 0 then hw "PATCH_DWNLD data without a section header"
             elif flag <> expectFlag && not (expectFlag = 2 && flag = 3) then
                 hw ($"PATCH_DWNLD block flag {flag}, expected {expectFlag}")
             else
                 sectionLeft <- sectionLeft - data.Length
-                if data.Length > 250 then hw "PATCH_DWNLD block over 250 bytes"
+                let over = data.Length > 250
+                if over then hw "PATCH_DWNLD block over 250 bytes"
                 if flag = 3 || sectionLeft <= 0 then
-                    if sectionLeft <> 0 || flag <> 3 then hw ($"section ends with flag {flag}, {sectionLeft} bytes left")
-                    else
+                    // btmtk_setup_firmware_79xx checks first_block before end-of-section,
+                    // so a single-chunk section (<= 250 B) is sent with flag 1.
+                    let endOk = sectionLeft = 0 && (flag = 3 || (expectFlag = 1 && flag = 1))
+                    if not endOk then hw ($"section ends with flag {flag}, {sectionLeft} bytes left")
+                    elif not over then
                         loadedSections.Add sectionAddr |> ignore
                         log 0 ($"mtk: patch section 0x{sectionAddr:x8} loaded")
                     sectionLeft <- -1

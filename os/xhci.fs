@@ -727,6 +727,35 @@ let usbMscCswValid (cswCc: int) (sigVal: int) (cswTag: int) (expectedTag: int) (
 let xhciMscCapacityValid (lastLba: int64) (blockSize: int) : bool =
     lastLba >= 0L && lastLba < 4294967295L && blockSize >= 512 && blockSize <= 65536 && blockSize % 512 = 0
 
+let xhciHidItemLen (prefix: int) (pos: int) (length: int) : int =
+    let bytes = prefix &&& 3
+    if prefix = 0xFE || bytes = 3 || pos < 0 || length < 0 || pos >= length || bytes > length - pos - 1 then -1
+    else bytes
+
+let xhciHidSignExtend (value: int) (bytes: int) : int =
+    if bytes > 0 && bytes <= 2 && value >= (1 <<< (8 * bytes - 1)) then value - (1 <<< (8 * bytes))
+    else value
+
+let xhciHidInputValid (depth: int) (width: int) (count: int) (bits: int) (packet: int) : bool =
+    depth > 0 && width > 0 && width <= 16 && count > 0 && packet > 0 && packet <= 0x0FFFFFFF &&
+    bits >= 0 && bits <= 8 * packet && count <= (8 * packet - bits) / width
+
+let xhciHidUsageAt (i: int) (locals: int) (usageAtI: int) (usageLast: int) (usageMin: int) (usageMax: int) : int =
+    if i < locals then usageAtI
+    elif i >= 0 && usageMin >= 0 && usageMax >= usageMin then
+        if i >= usageMax - usageMin then usageMax else usageMin + i
+    elif locals > 0 then usageLast
+    else -1
+
+let xhciHidFieldIndex (page: int) (inputFlags: int) (low: int) (high: int) (width: int) (usage: int) : int =
+    if page = 1 && (inputFlags &&& 4) = 0 && high > low && (usage = 0x30 || usage = 0x31) then usage - 0x30
+    elif page = 1 && (inputFlags &&& 4) <> 0 && usage = 0x38 && low < 0 then 2
+    elif page = 9 && width = 1 && usage >= 1 && usage <= 5 then usage + 2
+    else -1
+
+let xhciHidReportIdValid (bits: int) (value: int) : bool =
+    bits = 0 && value > 0 && value <= 255
+
 let private xhciDisconnected (hc: Controller) =
     isOnes32 (regRd32 hc.xhciOpBase 4<regoff>)
 
@@ -1219,7 +1248,8 @@ let private xhciAddressDevice (hc: Controller) parent port spd =
             putS "[XHCI] Addr fail cc="
             putd addrCc
             nl ()
-            if xhciDisableSlot hc slot then xhciFreeSlot hc slot
+            if addrCc = XHCI_CC_GONE then xhciFailSlot hc slot
+            elif xhciDisableSlot hc slot then xhciFreeSlot hc slot
             0
         else
             putS "[XHCI] Addressed slot="
@@ -1455,7 +1485,8 @@ let private usbClsConfigure (hc: Controller) (slot: int) (ifNum: int) (alt: int)
             sc.ctxEntries <- highest
             let dma = dmaBufDma inBuf
             cc <- xhciCommand hc (dmaLo32 dma) (dmaHi32 dma) 0 TRB_CONFIGURE_EP (slot <<< 24)
-            usbClsDrainEvents hc ()
+            if cc = XHCI_CC_GONE then xhciFailSlot hc slot
+            else usbClsDrainEvents hc ()
         for dci = 2 to 31 do
             let flag = 1 <<< dci
             let key = slot * 32 + dci
@@ -2060,12 +2091,12 @@ let private usbTabletLayout (desc: KPtr) length packet =
     let mutable usageMax = -1
     while valid && pos < length do
         let prefix = kRd8 desc (pos * 1<bytes>)
-        let bytes = prefix &&& 3
-        if prefix = 0xFE || bytes = 3 || pos + 1 + bytes > length then valid <- false
+        let bytes = xhciHidItemLen prefix pos length
+        if bytes < 0 then valid <- false
         else
             let payload = (pos + 1) * 1<bytes>
             let value = if bytes = 2 then kRd16 desc payload elif bytes = 1 then kRd8 desc payload else 0
-            let signedValue = if bytes > 0 && value >= (1 <<< (8 * bytes - 1)) then value - (1 <<< (8 * bytes)) else value
+            let signedValue = xhciHidSignExtend value bytes
             let tag = prefix >>> 4
             match (prefix >>> 2) &&& 3 with
             | 0 ->
@@ -2078,22 +2109,14 @@ let private usbTabletLayout (desc: KPtr) length packet =
                     depth <- depth - 1
                     valid <- depth >= 0
                 elif tag = 8 then
-                    valid <- depth > 0 && width > 0 && width <= 16 && count > 0 &&
-                             count <= (8 * packet - bits) / width
+                    valid <- xhciHidInputValid depth width count bits packet
                     if valid then
                         if value &&& 3 = 2 then
                             for i = 0 to count - 1 do
-                                let usage =
-                                    if i < locals then usages.[i]
-                                    elif usageMin >= 0 && usageMax >= usageMin then min usageMax (usageMin + i)
-                                    elif locals > 0 then usages.[locals - 1]
-                                    else -1
-                                let field =
-                                    if page = 1 && value &&& 4 = 0 && high > low &&
-                                       (usage = 0x30 || usage = 0x31) then usage - 0x30
-                                    elif page = 1 && value &&& 4 <> 0 && usage = 0x38 && low < 0 then 2
-                                    elif page = 9 && width = 1 && usage >= 1 && usage <= 5 then usage + 2
-                                    else -1
+                                let usageAtI = if i < locals then usages.[i] else -1
+                                let usageLast = if locals > 0 then usages.[locals - 1] else -1
+                                let usage = xhciHidUsageAt i locals usageAtI usageLast usageMin usageMax
+                                let field = xhciHidFieldIndex page value low high width usage
                                 if field >= 0 then
                                     if fields.[field].Width <> 0 then valid <- false
                                     else fields.[field] <- { Bit = bits + i * width; Width = width; Min = low; Max = high }
@@ -2108,7 +2131,7 @@ let private usbTabletLayout (desc: KPtr) length packet =
                 | 2 -> high <- if low < 0 then signedValue else value
                 | 7 -> width <- value
                 | 8 ->
-                    valid <- bits = 0 && value > 0 && value <= 255
+                    valid <- xhciHidReportIdValid bits value
                     id <- value
                     bits <- 8
                 | 9 -> count <- value
@@ -2467,36 +2490,45 @@ let private usbHubService (hc: Controller) boot slot =
             let bitmap = dev.hubBuffer * 1<dmabuf>
             let buf = dmaBufK bitmap
             let changed = usbTransferOk event
+            let mutable gone = false
             if changed && kRd8 buf 0<bytes> &&& 1 <> 0 then
-                if usbHubControl hc slot 0xA0 0 0 0 4 hc.xhciDescBuf = CC_SUCCESS then
+                let hubCc = usbHubControl hc slot 0xA0 0 0 0 4 hc.xhciDescBuf
+                if hubCc = XHCI_CC_GONE then gone <- true
+                elif hubCc = CC_SUCCESS then
                     let changes = kRd16 hc.xhciDescBuf 2<bytes>
                     for feature = 0 to 1 do
-                        if changes &&& (1 <<< feature) <> 0 then
-                            usbHubControl hc slot 0x20 1 feature 0 0 kptrNull |> ignore
-            let sampleOffset = 0<bytes>
-            let mutable earliestHubSample = deadlineNever
-            for port = 1 to dev.hubPorts do
-                let p = usbHubPortState state port
-                if deadlinePassed (kRdDeadline p sampleOffset) then usbHubDebounce hc slot port p
-                elif event = -1 || (changed && kRd8 buf ((port / 8) * 1<bytes>) &&& (1 <<< (port &&& 7)) <> 0) then
-                    usbHubScanPort hc boot slot port
-                earliestHubSample <- deadlineEarliest earliestHubSample (kRdDeadline p sampleOffset)
-            kWrDeadline state sampleOffset earliestHubSample
-            if event = -1 || changed then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
-            elif event <> 0 then
-                if xhciDisconnected hc then dev.failed <- 1
-                else
-                    let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-                    let flags = (slot <<< 24) ||| (dci <<< 16)
-                    let key = slot * 32 + dci
-                    let ring = usbCeRing hc slot dci
-                    let mutable ready = ep.epState = 1
-                    if ep.epState = 2 && dmaBufValid ring && xhciCommand hc 0 0 0 TRB_RESET_EP flags = CC_SUCCESS then
-                        if not (xhciDisconnected hc) then
-                            let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
-                            ready <- xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags = CC_SUCCESS
-                    if ready && not (xhciDisconnected hc) then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
-                    else dev.failed <- 1
+                        if not gone && changes &&& (1 <<< feature) <> 0 then
+                            if usbHubControl hc slot 0x20 1 feature 0 0 kptrNull = XHCI_CC_GONE then gone <- true
+            if gone then dev.failed <- 1
+            else
+                let sampleOffset = 0<bytes>
+                let mutable earliestHubSample = deadlineNever
+                for port = 1 to dev.hubPorts do
+                    let p = usbHubPortState state port
+                    if deadlinePassed (kRdDeadline p sampleOffset) then usbHubDebounce hc slot port p
+                    elif event = -1 || (changed && kRd8 buf ((port / 8) * 1<bytes>) &&& (1 <<< (port &&& 7)) <> 0) then
+                        usbHubScanPort hc boot slot port
+                    earliestHubSample <- deadlineEarliest earliestHubSample (kRdDeadline p sampleOffset)
+                kWrDeadline state sampleOffset earliestHubSample
+                if event = -1 || changed then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
+                elif event <> 0 then
+                    if xhciDisconnected hc then dev.failed <- 1
+                    else
+                        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+                        let flags = (slot <<< 24) ||| (dci <<< 16)
+                        let key = slot * 32 + dci
+                        let ring = usbCeRing hc slot dci
+                        let mutable ready = ep.epState = 1
+                        if ep.epState = 2 && dmaBufValid ring then
+                            let resetCc = xhciCommand hc 0 0 0 TRB_RESET_EP flags
+                            if resetCc = XHCI_CC_GONE then gone <- true
+                            elif resetCc = CC_SUCCESS then
+                                let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
+                                let deqCc = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags
+                                if deqCc = XHCI_CC_GONE then gone <- true
+                                else ready <- deqCc = CC_SUCCESS
+                        if ready && not gone then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
+                        else dev.failed <- 1
 
 let private xhciRootChanges = 0x00FE0000
 let private xhciRootConnectionChange = 1 <<< 17
@@ -2862,7 +2894,7 @@ let private usbClsBindSlot (hc: Controller) slot =
     if req <> 0 then
         if usbClsGet hc slot 7 = 0 then
             let cc = usbClsConfigure hc slot (-1) 0
-            usbClsDrainEvents hc ()
+            if cc <> XHCI_CC_GONE then usbClsDrainEvents hc ()
             if cc = CC_SUCCESS then usbClsSet hc slot 7 1
             else
                 putS "[USB] class endpoint configuration failed slot="

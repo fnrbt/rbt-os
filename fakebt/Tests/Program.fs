@@ -381,11 +381,165 @@ let negativeFraming () =
     ctl.Command [| 0x03uy; 0x0Cuy; 0x05uy |]
     check "neg short HCI command completes without exception" (dev.DataIn(0x81, rx, rx.Length) = 6) ""
 
+let mtkWmtPatch () =
+    let clock = ManualClock()
+    let logs = Collections.Generic.List<string>()
+    let log _ (m: string) = logs.Add m
+    let medium = AirMedium(clock, { new IAirLog with member _.Log(_, m) = logs.Add m })
+    let ctl = Controller("MTK", Chips.ax211Ident, Addr.parse "00:1B:DC:00:00:0E", clock, medium, log)
+    medium.Attach ctl
+    let mtk = MtkVendor(MtkConfig.mt7922, ctl, log)
+    let vendor = mtk :> IUsbVendor
+    let setup bm req v i l =
+        [| byte bm; byte req; byte v; byte (v >>> 8); byte i; byte (i >>> 8); byte l; byte (l >>> 8) |]
+    let pollWmt () =
+        let buf = Array.zeroCreate<byte> 64
+        match vendor.Control(setup 0xC0 0x01 48 0 64, buf, 64) with
+        | Some n -> buf.[0 .. n - 1]
+        | None -> [||]
+    let sendWmt op flag (data: byte[]) =
+        let dlen = 1 + data.Length
+        let pkt = Array.concat [ [| 0x6Fuy; 0xFCuy; byte (4 + dlen); 1uy; byte op |]; Le.b16 dlen; [| byte flag |]; data ]
+        check ($"mtk WMT op={op:x2} flag={flag} intercepted") (vendor.HciCommand pkt) ""
+    let secHdr (addr: uint32) (size: int) =
+        Array.concat [ [| 0uy |]; Le.b32 addr; Le.b32 (uint32 size); Array.zeroCreate 44 ]
+    let evStatus (ev: byte[]) = if ev.Length >= 7 && ev.[0] = 0xE4uy && ev.[2] = 2uy then int ev.[6] else -1
+
+    // Empty WMT event poll returns 0 bytes ("not yet")
+    check "mtk empty WMT poll returns 0" ((pollWmt ()).Length = 0) ""
+
+    // HCI command while BT function is off lints and is intercepted
+    let l0 = mtk.Lint
+    check "mtk HCI while func off lints" (vendor.HciCommand [| 0x03uy; 0x0Cuy; 0x00uy |] && mtk.Lint = l0 + 1) ""
+
+    // FUNC_CTRL on before patches are loaded lints
+    let l1 = mtk.Lint
+    sendWmt 0x06 0 [| 1uy |]
+    let fev = pollWmt ()
+    check "mtk FUNC_CTRL before patch lints and returns status"
+        (mtk.Lint = l1 + 1 && fev.Length = 9 && fev.[0] = 0xE4uy && fev.[3] = 6uy && fev.[7] = 4uy && fev.[8] = 4uy) ""
+    mtk.PowerOn()
+    check "mtk PowerOn resets funcOn and queued events" (not mtk.FunctionOn && (pollWmt ()).Length = 0) ""
+
+    // Negative: malformed / short WMT commands and headers do not throw
+    let l2 = mtk.Lint
+    check "mtk short WMT command lints" (vendor.HciCommand [| 0x6Fuy; 0xFCuy; 0x02uy; 1uy; 1uy |] && mtk.Lint = l2 + 1) ""
+    let l3 = mtk.Lint
+    check "mtk WMT dir!=1 lints" (vendor.HciCommand [| 0x6Fuy; 0xFCuy; 0x05uy; 2uy; 1uy; 1uy; 0uy; 0uy |] && mtk.Lint = l3 + 1) ""
+    let l4 = mtk.Lint
+    let badDlen = [| 0x6Fuy; 0xFCuy; 0x05uy; 1uy; 0x17uy; 5uy; 0uy; 0uy |]
+    check "mtk WMT dlen mismatch lints" (vendor.HciCommand badDlen && mtk.Lint = l4 + 1) ""
+    let _ = pollWmt ()
+    let l5 = mtk.Lint
+    sendWmt 0x01 0 [| 0uy; 1uy; 2uy |]
+    check "mtk short PATCH_DWNLD header lints without throwing" (mtk.Lint = l5 + 1 && evStatus (pollWmt ()) = 1) ""
+    let l6 = mtk.Lint
+    sendWmt 0x01 0 (secHdr 0x1000u 0)
+    check "mtk zero-size PATCH_DWNLD header lints" (mtk.Lint = l6 + 1 && evStatus (pollWmt ()) = 1) ""
+    let l7 = mtk.Lint
+    sendWmt 0x01 0 (secHdr 0x1000u -4)
+    check "mtk negative-size PATCH_DWNLD header lints" (mtk.Lint = l7 + 1 && evStatus (pollWmt ()) = 1) ""
+
+    // Negative: data block without section header
+    let l8 = mtk.Lint
+    sendWmt 0x01 1 (Array.zeroCreate 16)
+    check "mtk PATCH_DWNLD data without header lints" (mtk.Lint = l8 + 1) ""
+    let _ = pollWmt ()
+
+    // Negative: wrong flag on first block (flag 3 and flag 2 instead of 1)
+    sendWmt 0x01 0 (secHdr 0x2000u 100)
+    check "mtk header 0x2000 undone (status 0)" (evStatus (pollWmt ()) = 0) ""
+    let l9 = mtk.Lint
+    sendWmt 0x01 3 (Array.zeroCreate 100)
+    check "mtk first block flag=3 lints" (mtk.Lint = l9 + 1) ""
+    let _ = pollWmt ()
+    let l10 = mtk.Lint
+    sendWmt 0x01 2 (Array.zeroCreate 100)
+    check "mtk first block flag=2 lints" (mtk.Lint = l10 + 1) ""
+    let _ = pollWmt ()
+
+    // Negative: new section header while previous section incomplete
+    let l11 = mtk.Lint
+    sendWmt 0x01 0 (secHdr 0x2100u 300)
+    check "mtk overlapping section header lints" (mtk.Lint = l11 + 1 && evStatus (pollWmt ()) = 0) ""
+
+    // Negative: premature flag=3 with bytes remaining in multi-chunk section
+    sendWmt 0x01 1 (Array.zeroCreate 250)
+    let _ = pollWmt ()
+    let l12 = mtk.Lint
+    sendWmt 0x01 3 (Array.zeroCreate 10)
+    check "mtk premature flag=3 with bytes left lints" (mtk.Lint = l12 + 1) ""
+    let _ = pollWmt ()
+
+    // Negative: multi-chunk ending with flag=2 instead of flag=3
+    sendWmt 0x01 0 (secHdr 0x2200u 300)
+    let _ = pollWmt ()
+    sendWmt 0x01 1 (Array.zeroCreate 250)
+    let _ = pollWmt ()
+    let l13 = mtk.Lint
+    sendWmt 0x01 2 (Array.zeroCreate 50)
+    check "mtk multi-chunk ending with flag=2 lints" (mtk.Lint = l13 + 1) ""
+    let _ = pollWmt ()
+
+    // Negative: oversized single chunk (> 250 bytes) lints and does NOT load section
+    sendWmt 0x01 0 (secHdr 0x2300u 251)
+    let _ = pollWmt ()
+    let l14 = mtk.Lint
+    sendWmt 0x01 1 (Array.zeroCreate 251)
+    check "mtk oversized 251B chunk lints" (mtk.Lint = l14 + 1) ""
+    let _ = pollWmt ()
+    sendWmt 0x01 0 (secHdr 0x2300u 251)
+    check "mtk rejected oversized section not marked loaded" (evStatus (pollWmt ()) = 0) ""
+
+    // Negative: over-delivery on single-chunk section (header says 50, chunk sends 60)
+    mtk.PowerOn()
+    sendWmt 0x01 0 (secHdr 0x2400u 50)
+    let _ = pollWmt ()
+    let l15 = mtk.Lint
+    sendWmt 0x01 1 (Array.zeroCreate 60)
+    check "mtk single-chunk over-delivery lints" (mtk.Lint = l15 + 1) ""
+    let _ = pollWmt ()
+
+    // Positive: single-chunk section (<= 250B) with flag=1 (btmtk_setup_firmware_79xx convention)
+    mtk.PowerOn()
+    let lp = mtk.Lint
+    sendWmt 0x01 0 (secHdr 0x3000u 100)
+    check "mtk single-chunk header returns 0" (evStatus (pollWmt ()) = 0) ""
+    sendWmt 0x01 1 (Array.zeroCreate 100)
+    check "mtk single-chunk flag=1 accepted with zero lint" (mtk.Lint = lp && evStatus (pollWmt ()) = 0) ""
+    sendWmt 0x01 0 (secHdr 0x3000u 100)
+    check "mtk single-chunk section marked loaded (status 2)" (mtk.Lint = lp && evStatus (pollWmt ()) = 2) ""
+
+    // Positive: multi-chunk section (600B -> 250 flag=1, 250 flag=2, 100 flag=3)
+    sendWmt 0x01 0 (secHdr 0x4000u 600)
+    check "mtk multi-chunk header returns 0" (evStatus (pollWmt ()) = 0) ""
+    sendWmt 0x01 1 (Array.zeroCreate 250)
+    let _ = pollWmt ()
+    sendWmt 0x01 2 (Array.zeroCreate 250)
+    let _ = pollWmt ()
+    sendWmt 0x01 3 (Array.zeroCreate 100)
+    check "mtk multi-chunk flag=1/2/3 accepted with zero lint" (mtk.Lint = lp && evStatus (pollWmt ()) = 0) ""
+    sendWmt 0x01 0 (secHdr 0x4000u 600)
+    check "mtk multi-chunk section marked loaded (status 2)" (mtk.Lint = lp && evStatus (pollWmt ()) = 2) ""
+
+    // Positive: FUNC_CTRL on after both sections loaded succeeds and enables HCI
+    sendWmt 0x06 0 [| 1uy |]
+    let onEv = pollWmt ()
+    check "mtk FUNC_CTRL on after patch succeeds with zero lint"
+        (mtk.Lint = lp && mtk.FunctionOn && onEv.Length = 9 && onEv.[7] = 4uy && onEv.[8] = 4uy) ""
+    check "mtk normal HCI passes through when function on" (not (vendor.HciCommand [| 0x03uy; 0x0Cuy; 0x00uy |])) ""
+
+    // Negative: PowerOn clears loaded sections
+    mtk.PowerOn()
+    sendWmt 0x01 0 (secHdr 0x3000u 100)
+    check "mtk PowerOn clears loaded sections (status 0)" (evStatus (pollWmt ()) = 0) ""
+
 [<EntryPoint>]
 let main _ =
     crypto ()
     (try radio () with ex -> check "radio" false (ex.ToString()))
     (try usbDevice () with ex -> check "usbDevice" false (ex.ToString()))
     (try negativeFraming () with ex -> check "negativeFraming" false (ex.ToString()))
+    (try mtkWmtPatch () with ex -> check "mtkWmtPatch" false (ex.ToString()))
     Console.WriteLine(if failures = 0 then "ALL PASS" else $"{failures} FAILED")
     if failures = 0 then 0 else 1
