@@ -92,6 +92,9 @@ OP_GC_BIF2 = 125
 OP_TRIM = 136
 OP_GC_BIF3 = 152
 OP_IS_FUNCTION2 = 153
+OP_PUT_MAP_ASSOC = 154
+OP_IS_MAP = 156
+OP_GET_MAP_ELEMENTS = 157
 OP_GET_HD = 162
 OP_GET_TL = 163
 OP_PUT_TUPLE2 = 164
@@ -225,6 +228,12 @@ def etf_encode_term(val: object) -> bytes:
             out.extend(etf_encode_term(elem))
         out.append(106)
         return bytes(out)
+    if isinstance(val, dict):
+        out = bytearray([116]) + struct.pack(">I", len(val))
+        for k, v in val.items():
+            out.extend(etf_encode_term(k))
+            out.extend(etf_encode_term(v))
+        return bytes(out)
     raise TypeError(f"Unsupported ETF literal type: {type(val)!r}")
 
 
@@ -344,6 +353,9 @@ class BeamBuilder:
     def gc_bif2(self, fail: int, live: int, mod: str, fun: str, a1: Op, a2: Op, dst: Op) -> None:
         self.emit(OP_GC_BIF2, F(fail), U(live), self.imp(mod, fun, 2), a1, a2, dst)
 
+    def gc_bif3(self, fail: int, live: int, mod: str, fun: str, a1: Op, a2: Op, a3: Op, dst: Op) -> None:
+        self.emit(OP_GC_BIF3, F(fail), U(live), self.imp(mod, fun, 3), a1, a2, a3, dst)
+
     def allocate(self, need: int, live: int) -> None:
         self.emit(OP_ALLOCATE, U(need), U(live))
 
@@ -400,6 +412,23 @@ class BeamBuilder:
 
     def is_tuple(self, fail: int, a: Op) -> None:
         self.emit(OP_IS_TUPLE, F(fail), a)
+
+    def is_map(self, fail: int, a: Op) -> None:
+        self.emit(OP_IS_MAP, F(fail), a)
+
+    def put_map_assoc(self, fail: int, src: Op, dst: Op, live: int, pairs: List[tuple[Op, Op]]) -> None:
+        flat: List[Op] = []
+        for k, v in pairs:
+            flat.append(k)
+            flat.append(v)
+        self.emit(OP_PUT_MAP_ASSOC, F(fail), src, dst, U(live), flat)
+
+    def get_map_elements(self, fail: int, src: Op, pairs: List[tuple[Op, Op]]) -> None:
+        flat: List[Op] = []
+        for k, d in pairs:
+            flat.append(k)
+            flat.append(d)
+        self.emit(OP_GET_MAP_ELEMENTS, F(fail), src, flat)
 
     def test_arity(self, fail: int, a: Op, arity: int) -> None:
         self.emit(OP_TEST_ARITY, F(fail), a, U(arity))
@@ -2124,6 +2153,362 @@ def build_w4_arena_grow() -> bytes:
     return b.build()
 
 
+def build_w5_maps() -> bytes:
+    """Wave 5 fixture: put_map_assoc (154), is_map (156), get_map_elements (157),
+    MAP_EXT literal maps, GC survival, dynamic arena growth survival, badmap."""
+    b = BeamBuilder("w5_maps")
+    b.export("main", 0, 2)
+    b.export("badmap_put", 0, 22)
+    b.export("badmap_get", 0, 26)
+    b.export("badmap_fail", 0, 30)
+    b.export("map_grow", 0, 36)
+
+    lit_empty_map = b.lit({})
+    lit_const_map = b.lit({AtomRef("x"): 40, AtomRef("y"): b"ok"})
+    lit_hi = b.lit(b"hi")
+    lit_tuple_key = b.lit((AtomRef("k"), 1))
+    lit_16b = b.lit(b"0123456789abcdef")
+
+    # main/0 -> {ok, 279}
+    #   a=100, b=20, c=7, sz_hi=2, msz=4, n=4, sentinel_bonus=100, lx=40, lsz_ok=2 -> 279
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(4, 0)
+
+    # M0 = #{a => 10, b => 20, {k, 1} => <<"hi">>}
+    b.put_map_assoc(0, lit_empty_map, X(0), 0, [
+        (b.A("a"), I(10)),
+        (b.A("b"), I(20)),
+        (lit_tuple_key, lit_hi),
+    ])
+    # Verify is_map(M0) true, is_tuple(M0) false, is_map({1,2}) false
+    b.is_map(99, X(0))
+    b.is_tuple(4, X(0))
+    b.jump(99)
+    b.label(4)
+    b.put_tuple2(X(1), [I(1), I(2)])
+    b.is_map(5, X(1))
+    b.jump(99)
+    b.label(5)
+    b.bif1(99, "erlang", "is_map", X(0), X(2))
+    b.is_eq_exact(99, X(2), b.A("true"))
+    b.bif1(99, "erlang", "is_map", X(1), X(2))
+    b.is_eq_exact(99, X(2), b.A("false"))
+
+    # M1 = M0#{a => 100, c => 5, c => 7}  (overwrite + duplicate key in same list)
+    b.put_map_assoc(0, X(0), Y(0), 1, [
+        (b.A("a"), I(100)),
+        (b.A("c"), I(5)),
+        (b.A("c"), I(7)),
+    ])
+    b.bif1(99, "erlang", "map_size", Y(0), Y(1))
+    b.is_eq_exact(99, Y(1), I(4))
+
+    # Build nested map inside Y(0) and run gc_churn to trigger multiple Cheney GCs
+    b.put_map_assoc(0, lit_empty_map, X(0), 0, [(b.A("n"), I(4))])
+    b.put_map_assoc(0, Y(0), Y(0), 1, [(b.A("sub"), X(0))])
+    b.move(I(250), X(0))
+    b.call(1, 16)  # gc_churn(250) -> forces multiple GC runs while Y(0) is live
+
+    # Extract multiple elements from GC-survived map Y(0)
+    b.get_map_elements(99, Y(0), [
+        (b.A("a"), X(1)),
+        (b.A("b"), X(2)),
+        (b.A("c"), X(3)),
+        (lit_tuple_key, X(4)),
+        (b.A("sub"), X(5)),
+    ])
+    b.bif1(99, "erlang", "byte_size", X(4), X(4))
+    b.get_map_elements(99, X(5), [(b.A("n"), X(5))])
+    b.gc_bif2(99, 6, "erlang", "+", X(1), X(2), X(6))
+    b.gc_bif2(99, 7, "erlang", "+", X(6), X(3), X(6))
+    b.gc_bif2(99, 7, "erlang", "+", X(6), X(4), X(6))
+    b.gc_bif2(99, 7, "erlang", "+", X(6), X(5), X(6))
+    b.gc_bif2(99, 7, "erlang", "+", X(6), Y(1), Y(2))
+
+    # Atomic non-clobber check: missing key must NOT overwrite X(7) sentinel 999
+    b.move(I(999), X(7))
+    b.get_map_elements(6, Y(0), [
+        (b.A("a"), X(7)),
+        (b.A("missing"), X(8)),
+    ])
+    b.jump(99)
+    b.label(6)
+    b.is_eq_exact(99, X(7), I(999))
+    b.gc_bif2(99, 0, "erlang", "+", Y(2), I(100), Y(2))
+
+    # Extract directly from z=4 literal MAP_EXT map
+    b.get_map_elements(99, lit_const_map, [
+        (b.A("x"), X(1)),
+        (b.A("y"), X(2)),
+    ])
+    b.bif1(99, "erlang", "byte_size", X(2), X(2))
+    b.gc_bif2(99, 3, "erlang", "+", X(1), X(2), X(3))
+    b.gc_bif2(99, 4, "erlang", "+", Y(2), X(3), X(1))
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(4)
+    b.ret()
+
+    # gc_churn(N): allocates short-lived 4-word tuples until N == 0
+    b.label(15)
+    b.func_info("gc_churn", 1)
+    b.label(16)
+    b.is_eq_exact(18, X(0), I(0))
+    b.move(b.A("ok"), X(0))
+    b.ret()
+    b.label(18)
+    b.test_heap(8, 1)
+    b.put_tuple2(X(1), [X(0), I(1), I(2), I(3)])
+    b.gc_bif2(99, 1, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(1, 16)
+
+    # badmap_put/0: put_map_assoc with Fail=0 on non-map integer 42
+    b.label(21)
+    b.func_info("badmap_put", 0)
+    b.label(22)
+    b.move(I(42), X(0))
+    b.put_map_assoc(0, X(0), X(0), 1, [(b.A("a"), I(1))])
+    b.ret()
+
+    # badmap_get/0: get_map_elements with Fail=0 on non-map tuple {1,2}
+    b.label(25)
+    b.func_info("badmap_get", 0)
+    b.label(26)
+    b.put_tuple2(X(0), [I(1), I(2)])
+    b.get_map_elements(0, X(0), [(b.A("a"), X(1))])
+    b.ret()
+
+    # badmap_fail/0: put_map_assoc with Fail label on atom not_a_map -> {ok, caught}
+    b.label(29)
+    b.func_info("badmap_fail", 0)
+    b.label(30)
+    b.put_map_assoc(32, b.A("not_a_map"), X(0), 0, [(b.A("a"), I(1))])
+    b.jump(99)
+    b.label(32)
+    b.put_tuple2(X(0), [b.A("ok"), b.A("caught")])
+    b.ret()
+
+    # map_grow/0: holds a live map while building a 100-item list forcing 3p -> 4p growth
+    # Returns {ok, 107} (val 7 from map + 100 list items)
+    b.label(35)
+    b.func_info("map_grow", 0)
+    b.label(36)
+    b.allocate(2, 0)
+    b.put_map_assoc(0, lit_empty_map, Y(0), 0, [(b.A("v"), I(7)), (b.A("tag"), lit_16b)])
+    b.move(I(100), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 42)  # build_big(100, [])
+    b.move(X(0), Y(1))
+    b.get_map_elements(99, Y(0), [(b.A("v"), X(1)), (b.A("tag"), X(2))])
+    b.bif1(99, "erlang", "byte_size", X(2), X(2))
+    b.is_eq_exact(99, X(2), I(16))
+    b.gc_bif2(99, 2, "erlang", "+", X(1), I(100), X(1))
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(2)
+    b.ret()
+
+    # build_big(N, Acc): retains N 2-tuples + 16B binary (forces arena growth 3p -> 4p)
+    b.label(41)
+    b.func_info("build_big", 2)
+    b.label(42)
+    b.is_eq_exact(44, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(44)
+    b.test_heap(8, 2)
+    b.put_tuple2(X(2), [X(0), lit_16b])
+    b.put_list(X(2), X(1), X(1))
+    b.gc_bif2(99, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 42)
+
+    b.label(99)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
+def build_w5_caps() -> bytes:
+    """Wave 5 fixture: rbt_cap:pkg_read/3, pkg_close/1, log/1."""
+    b = BeamBuilder("w5_caps")
+    b.export("main", 0, 2)
+    b.export("smoke", 0, 22)
+    b.export("badarg_read", 0, 32)
+    b.export("badarg_log", 0, 36)
+    b.export("revoked_read", 0, 40)
+    b.export("revoked_close", 0, 44)
+    b.export("revoked_log", 0, 48)
+
+    lit_chunk1 = b.lit(b"RBT-BEAM")
+    lit_chunk2 = b.lit(b"-W5-STREAM!")
+    lit_hello = b.lit(b"hello")
+    lit_part = b.lit(b"beam")
+    lit_bad_ctrl = b.lit(bytes([1, 2]))
+    lit_big_257 = b.lit(b"A" * 257)
+    lit_smoke_log = b.lit(b"beam w5 ok\n")
+    lit_ctrl7 = b.lit(bytes([7]))
+
+    # main/0 -> {ok, verified}
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(2, 0)
+    # Open asset (0x11223344, 0x55667788) -> {ok, H, Sz} (Sz = 19)
+    b.bif2(99, "rbt_cap", "pkg_open", I(0x11223344), I(0x55667788), X(0))
+    b.is_tuple(99, X(0))
+    b.test_arity(99, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(99, X(1), b.A("ok"))
+    b.get_tuple_element(X(0), 1, Y(0))  # handle
+    b.get_tuple_element(X(0), 2, Y(1))  # size (19)
+
+    # Chunk 1: offset=0, max_len=8 -> <<"RBT-BEAM">>
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(0), I(8), X(0))
+    b.is_eq_exact(99, X(0), lit_chunk1)
+
+    # Chunk 2: offset=8, max_len=16 -> <<"-W5-STREAM!">> (11 bytes, partial at EOF)
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(8), I(16), X(0))
+    b.is_eq_exact(99, X(0), lit_chunk2)
+
+    # Read at EOF -> <<>>
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), Y(1), I(8), X(0))
+    b.bif1(99, "erlang", "byte_size", X(0), X(0))
+    b.is_eq_exact(99, X(0), I(0))
+
+    # Bad handle / negative offset / oversized max_len -> {error, einval}
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", I(0), I(0), I(4), X(0))
+    b.test_arity(99, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(99, X(1), b.A("error"))
+    b.is_eq_exact(99, X(2), b.A("einval"))
+
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(-1), I(4), X(0))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(99, X(2), b.A("einval"))
+
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(0), I(257), X(0))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(99, X(2), b.A("einval"))
+
+    # Close handle -> ok
+    b.bif1(99, "rbt_cap", "pkg_close", Y(0), X(0))
+    b.is_eq_exact(99, X(0), b.A("ok"))
+
+    # Stale handle read & close -> {error, enoent}
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(0), I(4), X(0))
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(99, X(1), b.A("error"))
+    b.is_eq_exact(99, X(2), b.A("enoent"))
+
+    b.bif1(99, "rbt_cap", "pkg_close", Y(0), X(0))
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(99, X(1), b.A("error"))
+    b.is_eq_exact(99, X(2), b.A("enoent"))
+
+    # Log binary -> ok
+    b.bif1(99, "rbt_cap", "log", lit_hello, X(0))
+    b.is_eq_exact(99, X(0), b.A("ok"))
+
+    # Log nested printable iodata: [<<"beam">>, 32, [119, 53], 10]
+    b.put_list(I(53), NIL(), X(1))
+    b.put_list(I(119), X(1), X(1))
+    b.put_list(I(10), NIL(), X(2))
+    b.put_list(X(1), X(2), X(2))
+    b.put_list(I(32), X(2), X(2))
+    b.put_list(lit_part, X(2), X(2))
+    b.bif1(99, "rbt_cap", "log", X(2), X(0))
+    b.is_eq_exact(99, X(0), b.A("ok"))
+
+    # Non-printable byte -> {error, einval}
+    b.bif1(99, "rbt_cap", "log", lit_bad_ctrl, X(0))
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(99, X(1), b.A("error"))
+    b.is_eq_exact(99, X(2), b.A("einval"))
+
+    # Oversized (> 256 bytes) -> {error, too_large}
+    b.bif1(99, "rbt_cap", "log", lit_big_257, X(0))
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(99, X(1), b.A("error"))
+    b.is_eq_exact(99, X(2), b.A("too_large"))
+
+    b.put_tuple2(X(0), [b.A("ok"), b.A("verified")])
+    b.deallocate(2)
+    b.ret()
+
+    # smoke/0: freestanding-safe smoke check (no hard-coded asset bytes required)
+    b.label(21)
+    b.func_info("smoke", 0)
+    b.label(22)
+    b.bif1(99, "rbt_cap", "log", lit_smoke_log, X(0))
+    # Accept ok or {error, _} (must not crash scheduler)
+    b.is_eq_exact(24, X(0), b.A("ok"))
+    b.jump(26)
+    b.label(24)
+    b.is_tuple(99, X(0))
+    b.test_arity(99, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(99, X(1), b.A("error"))
+    b.label(26)
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", I(0), I(0), I(8), X(0))
+    b.get_tuple_element(X(0), 1, X(1))
+    b.is_eq_exact(99, X(1), b.A("einval"))
+    b.bif1(99, "rbt_cap", "pkg_close", I(0), X(0))
+    b.get_tuple_element(X(0), 1, X(1))
+    b.is_eq_exact(99, X(1), b.A("einval"))
+    b.bif1(99, "rbt_cap", "log", lit_ctrl7, X(0))
+    b.get_tuple_element(X(0), 1, X(1))
+    b.is_eq_exact(99, X(1), b.A("einval"))
+    b.put_tuple2(X(0), [b.A("ok"), b.A("smoke_ok")])
+    b.ret()
+
+    # badarg_read/0: non-integer handle -> crashes badarg
+    b.label(31)
+    b.func_info("badarg_read", 0)
+    b.label(32)
+    b.gc_bif3(0, 0, "rbt_cap", "pkg_read", b.A("bad"), I(0), I(4), X(0))
+    b.ret()
+
+    # badarg_log/0: non-iodata integer -> crashes badarg
+    b.label(35)
+    b.func_info("badarg_log", 0)
+    b.label(36)
+    b.bif1(0, "rbt_cap", "log", I(12345), X(0))
+    b.ret()
+
+    # revoked_read/0: returns {error, Reason} without crashing
+    b.label(39)
+    b.func_info("revoked_read", 0)
+    b.label(40)
+    b.gc_bif3(0, 0, "rbt_cap", "pkg_read", I(7), I(0), I(4), X(0))
+    b.ret()
+
+    # revoked_close/0: returns {error, Reason} without crashing
+    b.label(43)
+    b.func_info("revoked_close", 0)
+    b.label(44)
+    b.bif1(0, "rbt_cap", "pkg_close", I(7), X(0))
+    b.ret()
+
+    # revoked_log/0: returns {error, Reason} without crashing
+    b.label(47)
+    b.func_info("revoked_log", 0)
+    b.label(48)
+    b.bif1(0, "rbt_cap", "log", lit_hello, X(0))
+    b.ret()
+
+    b.label(99)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -2137,6 +2522,8 @@ FIXTURES = {
     "w3_features": build_w3_features,
     "w4_features": build_w4_features,
     "w4_arena_grow": build_w4_arena_grow,
+    "w5_maps": build_w5_maps,
+    "w5_caps": build_w5_caps,
 }
 
 
