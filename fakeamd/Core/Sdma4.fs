@@ -33,6 +33,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let mutable faulted = false
     let mutable retrying = false
     let unknownOps = Collections.Generic.HashSet<uint32>()
+    let maxIbDwords = 0x40000 // 1 MiB sanity bound for INDIRECT fetches (parity with Navi22).
     let mutable runner : Runner = Unchecked.defaultof<_>
 
     let rbCntl () = r.[Sdma0.SDMA0_GFX_RB_CNTL]
@@ -363,7 +364,9 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         | 13u -> // TIMESTAMP (SET 3, GET 3, GET_GLOBAL 3)
             match need 3 with
             | Done _ ->
-                if sub = 1u || sub = 2u then
+                if sub = 0u then
+                    ()
+                elif sub = 1u || sub = 2u then
                     let a = mc (dw 1 &&& 0xFFFFFFF8u) (dw 2)
                     if a > UInt64.MaxValue - 7UL then
                         faulted <- true
@@ -371,6 +374,9 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     elif not (tryWrite64 view a (uint64 (ctx.Clock.NowNs() / 10L))) then
                         faulted <- true
                         ctx.Lint("sdma_timestamp_fault", $"{view.Vmid}", $"SDMA0: TIMESTAMP write fault at 0x{a:x} (vmid {view.Vmid})")
+                else
+                    faulted <- true
+                    ctx.Lint("sdma_timestamp_fault", $"{view.Vmid}:subop_{sub}", $"SDMA0: unsupported TIMESTAMP subop {sub} (vmid {view.Vmid})")
                 Done 3
             | s -> s
         | 14u -> // SRBM_WRITE
@@ -464,7 +470,10 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         p <- p + len
                         if ibEnabled () && sz > 0 then
                             let bytes = uint64 sz * 4UL
-                            if a > UInt64.MaxValue - (bytes - 1UL) then
+                            if sz > maxIbDwords then
+                                faulted <- true
+                                ctx.Lint("sdma_ib_fault", $"{vmid}:size", $"SDMA0: IB size {sz} dwords exceeds bound (vmid {vmid})")
+                            elif a > UInt64.MaxValue - (bytes - 1UL) then
                                 faulted <- true
                                 ctx.Lint("sdma_ib_fault", $"{vmid}:overflow", $"SDMA0: IB address overflow at 0x{a:x} ({sz} dw, vmid {vmid})")
                             else

@@ -491,6 +491,10 @@ type Uac2Model(opts: CamOptions, clock: IDeviceClock, log: string -> unit, host:
 
     member _.Control(setup: byte[], data: byte[], len: int) : int =
         ctrlCount <- ctrlCount + 1L
+        if setup.Length < 8 || len < 0 || len > data.Length then
+            stalls <- stalls + 1L
+            UsbRc.STALL
+        else
         let bmReq = int setup.[0]
         let bReq = int setup.[1]
         let wValue = int setup.[2] ||| (int setup.[3] <<< 8)
@@ -512,7 +516,7 @@ type Uac2Model(opts: CamOptions, clock: IDeviceClock, log: string -> unit, host:
         rc
 
     member _.DataIn(ep: int, buf: byte[], len: int) : int =
-        if config = 0 || halted.Contains ep then UsbRc.STALL
+        if config = 0 || len < 0 || len > buf.Length || halted.Contains ep then UsbRc.STALL
         elif ep = statusEp then
             if status.Count = 0 then UsbRc.NAK
             else
@@ -538,7 +542,7 @@ type Uac2Model(opts: CamOptions, clock: IDeviceClock, log: string -> unit, host:
             | None -> UsbRc.STALL
 
     member _.DataOut(ep: int, buf: byte[], len: int) : int =
-        if config = 0 || halted.Contains ep then UsbRc.STALL
+        if config = 0 || len < 0 || len > buf.Length || halted.Contains ep then UsbRc.STALL
         else
             match streamOfEp ep with
             | Some s when s.Alt = 0 ->
@@ -559,6 +563,7 @@ type Uac2Model(opts: CamOptions, clock: IDeviceClock, log: string -> unit, host:
         if sp < 0 then
             address <- 0
             config <- 0
+            remoteWakeup <- false
             resetFunctions ()
         log (if sp < 0 then "cable unplugged" else "cable plugged, speed " + string sp)
 

@@ -256,7 +256,7 @@ type CameraModel(opts: CamOptions, clock: IDeviceClock, log: string -> unit, hos
         let c = Array.copy profile.Config
         c.[1] <- 7uy
         let mutable o = 0
-        while o + 2 <= c.Length && c.[o] >= 2uy do
+        while o + 2 <= c.Length && c.[o] >= 2uy && o + int c.[o] <= c.Length do
             if c.[o + 1] = 5uy && c.[o] >= 7uy then
                 let mps = int c.[o + 4] ||| (int c.[o + 5] <<< 8)
                 let size = min 1023 (mps &&& 0x7ff)
@@ -395,6 +395,10 @@ type CameraModel(opts: CamOptions, clock: IDeviceClock, log: string -> unit, hos
     /// EP0 request.  setup = 8 raw bytes; data = wLength buffer.
     member this.Control(setup: byte[], data: byte[], len: int) : int =
         ctrlCount <- ctrlCount + 1L
+        if setup.Length < 8 || len < 0 || len > data.Length then
+            stalls <- stalls + 1L
+            UsbRc.STALL
+        else
         let bmReq = int setup.[0]
         let bReq = int setup.[1]
         let wValue = int setup.[2] ||| (int setup.[3] <<< 8)
@@ -425,7 +429,7 @@ type CameraModel(opts: CamOptions, clock: IDeviceClock, log: string -> unit, hos
 
     /// Non-zero endpoint, IN direction.
     member _.DataIn(ep: int, buf: byte[], len: int) : int =
-        if config = 0 then UsbRc.STALL
+        if config = 0 || len < 0 || len > buf.Length then UsbRc.STALL
         elif halted.Contains ep then UsbRc.STALL
         else
             let st = functions |> List.tryFind (fun f -> f.StatusEp = Some ep)
@@ -458,6 +462,7 @@ type CameraModel(opts: CamOptions, clock: IDeviceClock, log: string -> unit, hos
         if sp < 0 then
             address <- 0
             config <- 0
+            remoteWakeup <- false
             resetFunctions ()
         log (if sp < 0 then "cable unplugged" else "cable plugged, speed " + string sp)
 

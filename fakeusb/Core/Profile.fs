@@ -50,10 +50,10 @@ module Profile =
         let mutable curIf = -1
         let mutable curSub = -1
         for d in ds do
-            if d.[1] = 4uy then
+            if d.[1] = 4uy && d.Length >= 7 then
                 curIf <- int d.[2]
                 curSub <- (if d.[5] = 14uy then int d.[6] else -1)
-            elif d.[1] = 5uy && curSub = 2 && (d.[3] &&& 3uy) = 1uy then isoAddr.[curIf] <- int d.[2]
+            elif d.[1] = 5uy && d.Length >= 4 && curSub = 2 && (d.[3] &&& 3uy) = 1uy then isoAddr.[curIf] <- int d.[2]
         let flushEp () =
             match vsAlt0Pending with
             | Some n when isoAddr.ContainsKey n ->
@@ -61,7 +61,7 @@ module Profile =
                 vsAlt0Pending <- None
             | _ -> vsAlt0Pending <- None
         for d in ds do
-            if d.[1] = 4uy || d.[1] = 11uy then
+            if (d.[1] = 4uy && d.Length >= 7) || d.[1] = 11uy then
                 flushEp ()
                 let isVs = d.[1] = 4uy && d.[5] = 14uy && d.[6] = 2uy
                 skipping <- isVs && d.[3] <> 0uy
@@ -75,8 +75,9 @@ module Profile =
             elif not skipping then out.AddRange d
         flushEp ()
         let b = out.ToArray()
-        b.[2] <- byte b.Length
-        b.[3] <- byte (b.Length >>> 8)
+        if b.Length >= 4 then
+            b.[2] <- byte b.Length
+            b.[3] <- byte (b.Length >>> 8)
         b
 
     /// Controls of one video function from its entity bitmaps, with values
