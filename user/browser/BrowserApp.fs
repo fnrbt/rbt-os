@@ -3756,7 +3756,7 @@ let spawnShell gate epoch port netFactory caBuf fontPack vmImage (spec: ShellSpa
         if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
         if fontPack <> noFrozenBuf then bufFrozenReclaim fontPack child
     let id =
-        spawnWithWiring "browser-vm" 0 (heapSize 67108864L<bytes>) 524288L<bytes>
+        spawnWithWiring "browser-vm" 0 (heapSize 268435456L<bytes>) 524288L<bytes>
             (fun child ->
                 let bound = gpuBindPort port child
                 let ep = netWebDelegate netFactory child

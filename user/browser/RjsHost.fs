@@ -27,7 +27,7 @@ let private pageSize = 4096
 let private rjsRoDataBaseVa = 0x5600D0000000L
 
 [<Literal>]
-let private rjsRoDataPages = 256 // 1 MiB RW JIT RoData
+let private rjsRoDataPages = 1024 // 4 MiB RW JIT RoData
 
 [<Literal>]
 let private rjsGlobalsBaseVa = 0x5600E0000000L
@@ -36,7 +36,7 @@ let private rjsGlobalsBaseVa = 0x5600E0000000L
 let private rjsGlobalsPages = 16 // 64 KiB RW JIT globals (GlobalLexicalEpoch = 1L at +0)
 
 [<Literal>]
-let private rjsExtraPages = 2048 // 8 MiB headroom: JIT RoData/globals + DualCodeWx slabs
+let private rjsExtraPages = 16384 // 64 MiB headroom: JIT RoData/globals + DualCodeWx slabs
 
 [<Literal>]
 let private rjsWorkerMaxPages = 4096 // 16 MiB boot object cap
@@ -163,16 +163,21 @@ let openSession
                 writeGuestI64 sess.Sandbox (0x500000000000L + 416L) 24576L |> ignore
             logFn ("[RJS1] enabled via MemPipe (builtins=" + string seedReq.Builtins.Length + " syms=" + string seedReq.NameSymbols.Length + " worker=" + string workerElf.Length + "B)")
             let mutable workerOpt : MemPipeWorkerSession option = None
+            let mutable workerElfRef : byte[] option = Some workerElf
             let ensureWorker () =
                 match workerOpt with
                 | Some w -> Ok w
                 | None ->
-                    logFn "[RJS1] lazy-starting rbt-js-compiler.elf over RMP1 MemPipe..."
-                    match openMemPipeWorker gate workerElf rjsPipeChunkSize rjsPipeChunkCount with
-                    | Ok w ->
-                        workerOpt <- Some w
-                        Ok w
-                    | Error e -> Error e
+                    match workerElfRef with
+                    | None -> Error "rjs worker ELF already released"
+                    | Some elfBytes ->
+                        logFn "[RJS1] lazy-starting rbt-js-compiler.elf over RMP1 MemPipe..."
+                        match openMemPipeWorker gate elfBytes rjsPipeChunkSize rjsPipeChunkCount with
+                        | Ok w ->
+                            workerElfRef <- None
+                            workerOpt <- Some w
+                            Ok w
+                        | Error e -> Error e
             let ops : RjsHostOps = {
                 ReadGuest = fun va dst dstOff len ->
                     match readGuest sess.Sandbox va dst dstOff len with
