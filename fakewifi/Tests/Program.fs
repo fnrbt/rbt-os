@@ -2402,6 +2402,86 @@ let private testSaeAntiClogChallenge () =
         (parseOk && defHnp && defH2e && acHnp && acH2e)
         $"parse={parseOk} defHnp={defHnp} defH2e={defH2e} acHnp={acHnp} acH2e={acH2e}"
 
+let private testIwlOnScanActivatedResumeFailedGuard () =
+    // Deterministic mirror of os/iwl.fs:iwlOnScan guard ordering (Wave 10).
+    let mutable scanStarts = 0
+    let mutable scanCookie = 0
+    let runScan (fits: bool) (ssidLen: int) (rfkill: int) (activated: bool) (resumeFailed: bool) (scanning: int) (bands: int) (startOk: bool) =
+        let cookie = 42
+        if not fits || ssidLen > 32 then 22
+        elif rfkill = 1 then 132
+        elif not activated || resumeFailed then 5
+        elif scanning = 1 then 16
+        else
+            scanCookie <- cookie
+            if bands = 0 then 22
+            elif not startOk then 5
+            else
+                scanStarts <- scanStarts + 1
+                0
+    let badLen = runScan false 0 0 true false 0 3 true = 22 && runScan true 33 0 true false 0 3 true = 22
+    let rfkillWins =
+        runScan true 4 1 false true 1 3 true = 132 &&
+        runScan true 4 1 true false 1 3 true = 132
+    let inactiveEio =
+        runScan true 4 0 false false 0 3 true = 5 &&
+        runScan true 4 0 false false 1 3 true = 5
+    let resumeFailedEio =
+        runScan true 4 0 true true 0 3 true = 5 &&
+        runScan true 4 0 true true 1 3 true = 5
+    let busyEbusy = runScan true 4 0 true false 1 3 true = 16
+    let noBands = runScan true 4 0 true false 0 0 true = 22
+    let startFail = runScan true 4 0 true false 0 3 false = 5
+    let noPrematureStart = scanStarts = 0
+    let okStart = runScan true 4 0 true false 0 3 true = 0 && scanStarts = 1 && scanCookie = 42
+    check "iwl-onscan-activated-resumefailed-guard"
+        (badLen && rfkillWins && inactiveEio && resumeFailedEio && busyEbusy && noBands && startFail && noPrematureStart && okStart)
+        $"bad={badLen} rf={rfkillWins} inact={inactiveEio} rfail={resumeFailedEio} busy={busyEbusy} bands={noBands} sfail={startFail} noPre={noPrematureStart} ok={okStart}"
+
+let private testMt7922RecoverMcuResumeFailedGuard () =
+    // Deterministic mirror of os/mt7922.fs:mtRecoverMcu defensive ResumeFailed guard (Wave 10).
+    let maxRecovery = 2
+    let mutable mcuQuarantined = false
+    let mutable resumeFailed = false
+    let mutable rfkill = 0
+    let mutable attempts = 0
+    let mutable powerDowns = 0
+    let mutable restarts = 0
+    let mtRecoverMcu () =
+        if not mcuQuarantined then true
+        elif resumeFailed || attempts >= maxRecovery then false
+        else
+            attempts <- attempts + 1
+            powerDowns <- powerDowns + 1
+            restarts <- restarts + 1
+            mcuQuarantined <- false
+            true
+    let callerRc () =
+        if mcuQuarantined && not (mtRecoverMcu ()) then
+            if rfkill = 1 then 132 else 5
+        else 0
+    // 1. Not quarantined -> returns true even when ResumeFailed=true (no restart)
+    resumeFailed <- true
+    let notQOk = mtRecoverMcu () && powerDowns = 0 && restarts = 0 && attempts = 0
+    // 2. Quarantined + ResumeFailed=true -> blocked without restarting or incrementing attempts
+    mcuQuarantined <- true
+    let rcBlocked = callerRc ()
+    let blockedEio = rcBlocked = 5 && mcuQuarantined && attempts = 0 && powerDowns = 0 && restarts = 0
+    // 3. Same with rfkill=1 -> caller returns 132
+    rfkill <- 1
+    let blockedRfkill = callerRc () = 132 && attempts = 0 && restarts = 0
+    // 4. Clearing ResumeFailed allows bounded recovery (< mtMaxMcuRecovery)
+    rfkill <- 0
+    resumeFailed <- false
+    let recOk = callerRc () = 0 && not mcuQuarantined && attempts = 1 && powerDowns = 1 && restarts = 1
+    // 5. Exhausted attempts blocks recovery
+    mcuQuarantined <- true
+    attempts <- maxRecovery
+    let exhaustedOk = callerRc () = 5 && mcuQuarantined && attempts = maxRecovery && restarts = 1
+    check "mt7922-recover-mcu-resumefailed-guard"
+        (notQOk && blockedEio && blockedRfkill && recOk && exhaustedOk)
+        $"notQ={notQOk} eio={blockedEio} rf={blockedRfkill} rec={recOk} exh={exhaustedOk} attempts={attempts} restarts={restarts}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -2432,6 +2512,8 @@ let main _ =
         testMt7922DmaInitResetsDrxPtr ()
         testIwlResumeFailedLatchSymmetry ()
         testSaeAntiClogChallenge ()
+        testIwlOnScanActivatedResumeFailedGuard ()
+        testMt7922RecoverMcuResumeFailedGuard ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

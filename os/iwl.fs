@@ -2321,8 +2321,9 @@ let iwlOnScan (state0: IwlState) (h: int) =
     let m = kStruct<WfScan> (wfBody h)
     let cookie = m.cookie
     if not (wfFits h m.ssidLen) || m.ssidLen > 32 then wfDrvDone state0.Ports.Events cookie wfkScan 22 0
-    elif state0.Scanning = 1 then wfDrvDone state0.Ports.Events cookie wfkScan 16 0
     elif state0.Rfkill = 1 then wfDrvDone state0.Ports.Events cookie wfkScan 132 0
+    elif not state0.Activated || state0.ResumeFailed then wfDrvDone state0.Ports.Events cookie wfkScan 5 0
+    elif state0.Scanning = 1 then wfDrvDone state0.Ports.Events cookie wfkScan 16 0
     else
         state0.ScanCookie <- cookie
         let bands = if m.bands = 0 then iwlBands state0 else m.bands &&& iwlBands state0

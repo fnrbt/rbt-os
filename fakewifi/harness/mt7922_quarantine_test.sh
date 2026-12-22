@@ -55,13 +55,13 @@ fi
 prefix="ctl:ap_${ap2}_off sleep:500 scan connect:fsc-wpa2:fsc-passphrase dhcp ping:1 ctl:ap_${ap2}_on sleep:500 ${arm_cmd} sleep:500 ctl:ap_${ap5}_off wait:roaming"
 if (( fault_count >= 2 )); then
     if (( rfkill_toggle == 1 )); then
-        steps="${prefix} sleep:3000 ctl:rfkill_on sleep:500 ctl:rfkill_off sleep:500 status"
+        steps="${prefix} sleep:3000 ctl:rfkill_off sleep:500 ctl:rfkill_on sleep:500 status"
     else
         steps="${prefix} sleep:3000 status"
     fi
     expected_waits=1
 elif (( rfkill_toggle == 1 )); then
-    steps="${prefix} ctl:rfkill_on wait:rfkill sleep:500 ctl:rfkill_off wait:rfkill-off wait:connected dhcp ping:3 status"
+    steps="${prefix} ctl:rfkill_off wait:rfkill sleep:500 ctl:rfkill_on wait:rfkill-off wait:connected dhcp ping:3 status"
     expected_waits=4
 else
     steps="${prefix} wait:connected dhcp ping:3 status"
