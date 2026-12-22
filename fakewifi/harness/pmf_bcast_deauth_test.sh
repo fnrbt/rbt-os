@@ -36,6 +36,15 @@
 #     that path is covered in `FakeWifi.Tests` (`ap-bcast-deauth-fault-controls`,
 #     `ap-bcast-disassoc-fault-controls`, `ap-bcast-cross-subtype-ipn-sharing`).
 #
+#   UNPROT_UNICAST=1:
+#     Fires `ctl:deauth-unprot` (reason 7) and `ctl:disassoc-unprot` (reason 8)
+#     against the PMF-protected STA (`wpa3` / `wpa2-pmf2` / `wpa2`), asserts the
+#     model logs both unprotected fault-inject transmissions with `pmf=True`, the
+#     guest logs `[WLAN] unauthenticated deauth ignored (PMF)` for both frames,
+#     stays connected (no `link lost (`), and passes `ping 3/3` with `fail=0`,
+#     0 model errors, and 0 `(hw-)?lint:` warnings.
+#     Cannot be combined with POSITIVE_DEAUTH=1 or SLOT5_ROTATE=1.
+#
 # Usage:
 #   pmf_bcast_deauth_test.sh [EFI_PATH]
 #
@@ -48,6 +57,7 @@
 #   FRAME=deauth                        (deauth | disassoc; disassoc uses 0xA0 / reason 8)
 #   POSITIVE_DEAUTH=0                   (0 | 1; 1 tests valid broadcast frame + roam)
 #   SLOT5_ROTATE=0                      (0 | 1; 1 rotates IGTK 4 -> 5 before frames)
+#   UNPROT_UNICAST=0                    (0 | 1; 1 tests unprotected unicast deauth+disassoc)
 set -euo pipefail
 H=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$H/../.." && pwd)
@@ -66,6 +76,7 @@ security=${SECURITY:-wpa3}
 frame=${FRAME:-deauth}
 positive_deauth=${POSITIVE_DEAUTH:-0}
 slot5_rotate=${SLOT5_ROTATE:-0}
+unprot_unicast=${UNPROT_UNICAST:-0}
 
 if [[ $security != wpa2 && $security != wpa2-pmf2 && $security != wpa3 ]]; then
     echo "INVALID SECURITY='$security': expected wpa2, wpa2-pmf2, or wpa3" >&2
@@ -81,6 +92,18 @@ if [[ $positive_deauth != 0 && $positive_deauth != 1 ]]; then
 fi
 if [[ $slot5_rotate != 0 && $slot5_rotate != 1 ]]; then
     echo "INVALID SLOT5_ROTATE='$slot5_rotate': expected 0 or 1" >&2
+    exit 2
+fi
+if [[ $unprot_unicast != 0 && $unprot_unicast != 1 ]]; then
+    echo "INVALID UNPROT_UNICAST='$unprot_unicast': expected 0 or 1" >&2
+    exit 2
+fi
+if [[ $unprot_unicast == 1 && $positive_deauth == 1 ]]; then
+    echo "INVALID COMBINATION: UNPROT_UNICAST=1 cannot be combined with POSITIVE_DEAUTH=1" >&2
+    exit 2
+fi
+if [[ $unprot_unicast == 1 && $slot5_rotate == 1 ]]; then
+    echo "INVALID COMBINATION: UNPROT_UNICAST=1 cannot be combined with SLOT5_ROTATE=1" >&2
     exit 2
 fi
 
@@ -117,7 +140,10 @@ else
 fi
 env_spec="ssid=${ssid},ch=36,sec=${sec_spec}${pmf_opt},bssid=${ap5};ssid=${ssid},ch=1,sec=${sec_spec}${pmf_opt},bssid=${ap2}"
 
-if (( positive_deauth == 0 && slot5_rotate == 0 )); then
+if (( unprot_unicast == 1 )); then
+    steps="ctl:ap_${ap2}_off sleep:500 scan connect:${ssid}:${pw} dhcp ping:1 sleep:500 ctl:deauth-unprot sleep:1000 ctl:disassoc-unprot sleep:1000 ping:3 status"
+    expected_waits=0
+elif (( positive_deauth == 0 && slot5_rotate == 0 )); then
     steps="ctl:ap_${ap2}_off sleep:500 scan connect:${ssid}:${pw} dhcp ping:1 sleep:500 ctl:${ctl_prefix}-bad-mmie sleep:1000 ctl:${ctl_prefix}-stale-ipn sleep:1000 ping:3 status"
     expected_waits=0
 elif (( positive_deauth == 0 && slot5_rotate == 1 )); then
@@ -149,11 +175,16 @@ run_one() {
         label="${drv}-${plat}"
     fi
     local W mon ctl=
-    W=$(mktemp -d "$ROOT/.cache/pmf-bcast-${frame}-${label}.XXXXXXXX")
-    if [[ $frame == deauth ]]; then
-        echo "=== pmf_bcast_deauth_test: target=$label security=$security positive_deauth=$positive_deauth slot5_rotate=$slot5_rotate workdir=$W ==="
+    if (( unprot_unicast == 1 )); then
+        W=$(mktemp -d "$ROOT/.cache/pmf-unprot-unicast-${label}.XXXXXXXX")
+        echo "=== pmf_bcast_deauth_test: target=$label security=$security unprot_unicast=1 workdir=$W ==="
     else
-        echo "=== pmf_bcast_deauth_test: target=$label frame=$frame security=$security positive_deauth=$positive_deauth slot5_rotate=$slot5_rotate workdir=$W ==="
+        W=$(mktemp -d "$ROOT/.cache/pmf-bcast-${frame}-${label}.XXXXXXXX")
+        if [[ $frame == deauth ]]; then
+            echo "=== pmf_bcast_deauth_test: target=$label security=$security positive_deauth=$positive_deauth slot5_rotate=$slot5_rotate workdir=$W ==="
+        else
+            echo "=== pmf_bcast_deauth_test: target=$label frame=$frame security=$security positive_deauth=$positive_deauth slot5_rotate=$slot5_rotate workdir=$W ==="
+        fi
     fi
     mkdir -p "$W/os"
     mon="$(sock_dir "$W")/${drv}.sock"
@@ -192,14 +223,15 @@ run_one() {
             bash "$ROOT/harness/multi/multi.sh" --mode os --require-all mt7922
     fi
 
-    python3 -I - "$W/os/serial.log" "$W/os/${drv}/model.log" "$label" "$drv" "$security" "$frame" "$default_reason" "$positive_deauth" "$slot5_rotate" "$expected_waits" "$ap5" "$ap2" <<'PY'
+    python3 -I - "$W/os/serial.log" "$W/os/${drv}/model.log" "$label" "$drv" "$security" "$frame" "$default_reason" "$positive_deauth" "$slot5_rotate" "$unprot_unicast" "$expected_waits" "$ap5" "$ap2" <<'PY'
 import re, sys
 serial_path, model_path, label, drv, security, frame = sys.argv[1:7]
 default_reason = int(sys.argv[7])
 positive_deauth = int(sys.argv[8])
 slot5_rotate = int(sys.argv[9])
-expected_waits = int(sys.argv[10])
-ap5, ap2 = sys.argv[11], sys.argv[12]
+unprot_unicast = int(sys.argv[10])
+expected_waits = int(sys.argv[11])
+ap5, ap2 = sys.argv[12], sys.argv[13]
 
 serial = open(serial_path, "r", encoding="utf-8", errors="replace").read()
 model = open(model_path, "r", encoding="utf-8", errors="replace").read()
@@ -225,32 +257,46 @@ if slot5_rotate == 1:
 
 ignored_msg = "[WLAN] unauthenticated deauth ignored (PMF)"
 ignored_count = serial.count(ignored_msg)
-if positive_deauth == 0 or slot5_rotate == 1:
-    bad_mmie_marker = f"fault-inject: broadcast {frame} reason={default_reason} with corrupted MMIE MIC (key id {active_kid}, ipn 1)"
-    stale_ipn_marker = f"fault-inject: broadcast {frame} reason={default_reason} with stale IPN (key id {active_kid}, ipn 0)"
-    if bad_mmie_marker not in model:
-        errors.append(f"model.log missing bad-MMIE broadcast {frame} fault-inject marker (key id {active_kid}, ipn 1)")
-    if stale_ipn_marker not in model:
-        errors.append(f"model.log missing stale-IPN broadcast {frame} fault-inject marker (key id {active_kid}, ipn 0)")
+if unprot_unicast == 1:
+    if "env: deauth-unprot -> ok" not in model:
+        errors.append("model.log missing 'env: deauth-unprot -> ok'")
+    if "env: disassoc-unprot -> ok" not in model:
+        errors.append("model.log missing 'env: disassoc-unprot -> ok'")
+    if not re.search(r"fault-inject: unprotected deauth reason=7 to [0-9a-f:]+ \(pmf=True\)", model):
+        errors.append("model.log missing unprotected deauth fault-inject marker (reason=7, pmf=True)")
+    if not re.search(r"fault-inject: unprotected disassoc reason=8 to [0-9a-f:]+ \(pmf=True\)", model):
+        errors.append("model.log missing unprotected disassoc fault-inject marker (reason=8, pmf=True)")
     if ignored_count < 2:
-        errors.append(f"expected >=2 '{ignored_msg}' lines in serial.log (bad-mmie + stale-ipn on slot {active_kid}), got {ignored_count}")
-
-if positive_deauth == 0:
+        errors.append(f"expected >=2 '{ignored_msg}' lines in serial.log (deauth-unprot + disassoc-unprot), got {ignored_count}")
     if "link lost (" in serial:
-        errors.append(f"unexpected 'link lost (' in serial.log; STA must stay connected after forged/replayed broadcast {frame}")
+        errors.append("unexpected 'link lost (' in serial.log; STA must stay connected after unprotected unicast deauth/disassoc")
 else:
-    if not re.search(rf"(^|\] )ap\[[^\]]+\]: broadcast {frame} reason={default_reason} \(key id {active_kid}, ipn 1\)", model, re.M):
-        errors.append(f"model.log missing valid broadcast {frame} marker (key id {active_kid}, ipn 1)")
-    if slot5_rotate == 0 and ignored_count != 0:
-        errors.append(f"unexpected '{ignored_msg}' ({ignored_count}x) on valid broadcast {frame}")
-    lost_marker = f"[WLAN] link lost ({default_reason}) from {ap5}"
-    roam_marker = f"[WLAN] connected to {ap2}"
-    lost_pos = serial.find(lost_marker)
-    roam_pos = serial.find(roam_marker, lost_pos if lost_pos >= 0 else 0)
-    if lost_pos < 0:
-        errors.append(f"serial.log missing '{lost_marker}' after valid broadcast {frame}")
-    if roam_pos < 0:
-        errors.append(f"serial.log missing '{roam_marker}' after '{lost_marker}'")
+    if positive_deauth == 0 or slot5_rotate == 1:
+        bad_mmie_marker = f"fault-inject: broadcast {frame} reason={default_reason} with corrupted MMIE MIC (key id {active_kid}, ipn 1)"
+        stale_ipn_marker = f"fault-inject: broadcast {frame} reason={default_reason} with stale IPN (key id {active_kid}, ipn 0)"
+        if bad_mmie_marker not in model:
+            errors.append(f"model.log missing bad-MMIE broadcast {frame} fault-inject marker (key id {active_kid}, ipn 1)")
+        if stale_ipn_marker not in model:
+            errors.append(f"model.log missing stale-IPN broadcast {frame} fault-inject marker (key id {active_kid}, ipn 0)")
+        if ignored_count < 2:
+            errors.append(f"expected >=2 '{ignored_msg}' lines in serial.log (bad-mmie + stale-ipn on slot {active_kid}), got {ignored_count}")
+
+    if positive_deauth == 0:
+        if "link lost (" in serial:
+            errors.append(f"unexpected 'link lost (' in serial.log; STA must stay connected after forged/replayed broadcast {frame}")
+    else:
+        if not re.search(rf"(^|\] )ap\[[^\]]+\]: broadcast {frame} reason={default_reason} \(key id {active_kid}, ipn 1\)", model, re.M):
+            errors.append(f"model.log missing valid broadcast {frame} marker (key id {active_kid}, ipn 1)")
+        if slot5_rotate == 0 and ignored_count != 0:
+            errors.append(f"unexpected '{ignored_msg}' ({ignored_count}x) on valid broadcast {frame}")
+        lost_marker = f"[WLAN] link lost ({default_reason}) from {ap5}"
+        roam_marker = f"[WLAN] connected to {ap2}"
+        lost_pos = serial.find(lost_marker)
+        roam_pos = serial.find(roam_marker, lost_pos if lost_pos >= 0 else 0)
+        if lost_pos < 0:
+            errors.append(f"serial.log missing '{lost_marker}' after valid broadcast {frame}")
+        if roam_pos < 0:
+            errors.append(f"serial.log missing '{roam_marker}' after '{lost_marker}'")
 
 if "[WIFITEST] FAIL" in serial:
     errors.append("found [WIFITEST] FAIL in serial.log")
@@ -263,7 +309,8 @@ waits = serial.count("[WIFITEST] wait ok")
 if waits != expected_waits:
     errors.append(f"expected {expected_waits} wait ok events, got {waits}")
 if "[WIFITEST] ping 3/3" not in serial:
-    errors.append(f"missing '[WIFITEST] ping 3/3' after broadcast {frame} sequence")
+    ctx = "unprotected unicast deauth/disassoc" if unprot_unicast == 1 else f"broadcast {frame}"
+    errors.append(f"missing '[WIFITEST] ping 3/3' after {ctx} sequence")
 
 if re.search(r"(^|\] )error:", model, re.I | re.M):
     errors.append("model.log contains protocol error(s)")
@@ -276,7 +323,9 @@ if errors:
     sys.exit(1)
 
 frame_tag = "" if frame == "deauth" else f"frame={frame} "
-if positive_deauth == 1:
+if unprot_unicast == 1:
+    print(f"PASS pmf_bcast_deauth_test [{label} security={security} unprot_unicast=1]: unprotected deauth(7)+disassoc(8) ignored ({ignored_count}x), stayed connected, ping 3/3 ok")
+elif positive_deauth == 1:
     extra = f"slot {active_kid} bad-mmie+stale-ipn ignored ({ignored_count}x) then " if slot5_rotate == 1 else f"slot {active_kid} "
     print(f"PASS pmf_bcast_deauth_test [{label} {frame_tag}security={security} positive_deauth=1 slot5_rotate={slot5_rotate}]: {extra}valid {frame}({default_reason}) -> link lost ({default_reason}) -> roam to {ap2} + DHCP + ping 3/3 ok")
 else:

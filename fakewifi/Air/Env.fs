@@ -113,7 +113,8 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
     /// Runtime control: "gtk-rekey", "igtk-rekey", "deauth-bcast [reason]",
     /// "deauth-bcast-bad-mmie [reason]", "deauth-bcast-stale-ipn [reason]",
     /// "disassoc-bcast [reason]", "disassoc-bcast-bad-mmie [reason]",
-    /// "disassoc-bcast-stale-ipn [reason]", "disassoc-unprot [reason]", or
+    /// "disassoc-bcast-stale-ipn [reason]", "deauth-unprot [reason]",
+    /// "disassoc-unprot [reason]", or
     /// "ap <ssid|bssid> off|on|loss N|power N|chan C|deauth [reason]|disassoc [reason]|
     /// deauth-unprot [reason]|disassoc-unprot [reason]|gtk-rekey|igtk-rekey|deauth-bcast [reason]|
     /// deauth-bcast-bad-mmie [reason]|deauth-bcast-stale-ipn [reason]|
@@ -165,6 +166,10 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
             runAll (fun ap -> ap.DisassocBcastStaleIpn 8) "no associated PMF STA"
         | [ "disassoc-bcast-stale-ipn"; r ] ->
             runAllWithReason r (fun ap reason -> ap.DisassocBcastStaleIpn reason) "no associated PMF STA"
+        | [ "deauth-unprot" ] ->
+            runAll (fun ap -> ap.DeauthUnprotected 7) "no associated STA"
+        | [ "deauth-unprot"; r ] ->
+            runAllWithReason r (fun ap reason -> ap.DeauthUnprotected reason) "no associated STA"
         | [ "disassoc-unprot" ] ->
             runAll (fun ap -> ap.DisassocUnprotected 8) "no associated STA"
         | [ "disassoc-unprot"; r ] ->
@@ -186,8 +191,8 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
                 | [ "deauth"; r ] -> ap.DeauthAll(int r); "ok"
                 | [ "disassoc" ] -> ap.DisassocAll 8; "ok"
                 | [ "disassoc"; r ] -> ap.DisassocAll(int r); "ok"
-                | [ "deauth-unprot" ] -> ap.DeauthUnprotected 7; "ok"
-                | [ "deauth-unprot"; r ] -> ap.DeauthUnprotected(int r); "ok"
+                | [ "deauth-unprot" ] -> if ap.DeauthUnprotected 7 > 0 then "ok" else "no associated STA"
+                | [ "deauth-unprot"; r ] -> runApWithReason r ap.DeauthUnprotected "no associated STA"
                 | [ "disassoc-unprot" ] -> if ap.DisassocUnprotected 8 > 0 then "ok" else "no associated STA"
                 | [ "disassoc-unprot"; r ] -> runApWithReason r ap.DisassocUnprotected "no associated STA"
                 | [ "gtk-rekey" ] -> if ap.RekeyGtk() > 0 then "ok" else "no associated STA"

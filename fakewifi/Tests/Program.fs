@@ -4974,6 +4974,7 @@ let private testApBcastDeauthFaultControls (tmp: string) =
     // Verify Device.Control dispatch on both Intel and MT7922 device models when no PMF STA is attached.
     let ccPath = Path.Combine(tmp, "syn-cc-bcast-deauth-ctl.ucode")
     writeSyntheticUcode ccPath false true
+    let iwlLogs = List<string>()
     let iwlHost =
         { new IWifiHost with
             member _.DmaRead(_, _, _, _) = false
@@ -4981,7 +4982,7 @@ let private testApBcastDeauthFaultControls (tmp: string) =
             member _.IrqMode() = 1
             member _.RaiseVector _ = ()
             member _.SetIntx _ = ()
-            member _.Log(_, _) = ()
+            member _.Log(_, m) = iwlLogs.Add m
             member _.Send(_, _) = true
             member _.RxReady() = ()
             member _.HasBackend = true
@@ -4994,10 +4995,24 @@ let private testApBcastDeauthFaultControls (tmp: string) =
         [ "disassoc-bcast"; "disassoc-bcast 3"; "disassoc-bcast-bad-mmie"; "disassoc-bcast-bad-mmie 9"
           "disassoc-bcast-stale-ipn"; "disassoc-bcast-stale-ipn 5" ]
     let disUnprotCmds = [ "disassoc-unprot"; "disassoc-unprot 3" ]
+    let deauthUnprotCmds =
+        [ "deauth-unprot", "no associated STA"
+          "deauth-unprot 3", "no associated STA"
+          "deauth-unprot nope", "bad reason"
+          "deauth-unprot 99999", "bad reason"
+          "deauth-unprot -1", "bad reason" ]
+    let checkDevDispatch (control: string -> int) (logs: List<string>) (cmds: (string * string) list) =
+        cmds |> List.forall (fun (cmd, expectedReply) ->
+            let start = logs.Count
+            let rc = control cmd
+            let added = logs |> Seq.skip start |> List.ofSeq
+            rc = 1 && added |> List.exists (fun m -> m = $"env: {cmd} -> {expectedReply}"))
     let iwlCtlOk = bcastCmds |> List.forall (fun c -> iwlDev.Control c = 1)
     let iwlDisCtlOk = disBcastCmds |> List.forall (fun c -> iwlDev.Control c = 1)
     let iwlDisUnprotCtlOk = disUnprotCmds |> List.forall (fun c -> iwlDev.Control c = 1)
+    let iwlDeauthUnprotCtlOk = checkDevDispatch iwlDev.Control iwlLogs deauthUnprotCmds
 
+    let mtLogs = List<string>()
     let mtHost =
         { new IMtHost with
             member _.DmaRead(_, _, _, _) = false
@@ -5005,7 +5020,7 @@ let private testApBcastDeauthFaultControls (tmp: string) =
             member _.IrqMode() = 1
             member _.RaiseVector _ = ()
             member _.SetIntx _ = ()
-            member _.Log(_, _) = ()
+            member _.Log(_, m) = mtLogs.Add m
             member _.Send(_, _) = true
             member _.RxReady() = ()
             member _.HasBackend = true
@@ -5014,6 +5029,7 @@ let private testApBcastDeauthFaultControls (tmp: string) =
     let mtCtlOk = bcastCmds |> List.forall (fun c -> mtDev.Control c = 1)
     let mtDisCtlOk = disBcastCmds |> List.forall (fun c -> mtDev.Control c = 1)
     let mtDisUnprotCtlOk = disUnprotCmds |> List.forall (fun c -> mtDev.Control c = 1)
+    let mtDeauthUnprotCtlOk = checkDevDispatch mtDev.Control mtLogs deauthUnprotCmds
 
     check "ap-bcast-deauth-fault-controls"
         (wpa2Ok && wpa3Ok && iwlCtlOk && mtCtlOk)
@@ -5025,8 +5041,9 @@ let private testApBcastDeauthFaultControls (tmp: string) =
         (wpa2CrossOk && wpa3CrossOk && disWpa2CrossOk && disWpa3CrossOk)
         $"deauth->disassoc wpa2=({wpa2CrossMsg}) wpa3=({wpa3CrossMsg}) disassoc->deauth wpa2=({disWpa2CrossMsg}) wpa3=({disWpa3CrossMsg})"
 
-    // Verify disassoc-unprot fault-inject control (PMF STA retained, non-MFP STA demoted to state 1).
-    let runDisassocUnprot (label: string) (usePmf: bool) (ssid: string) (bssidStr: string) (staMac: byte[]) =
+    // Verify deauth-unprot and disassoc-unprot fault-inject controls (PMF STA retained;
+    // non-MFP STA removed on deauth or demoted to state 1 on disassoc).
+    let runUnprot (label: string) (op: string) (kind: string) (fc: byte) (defaultReason: int) (usePmf: bool) (ssid: string) (bssidStr: string) (staMac: byte[]) =
         let clock = TestClock()
         let logs = List<string>()
         let mlog = { new IMediumLog with member _.Log(_, m) = logs.Add m }
@@ -5051,11 +5068,13 @@ let private testApBcastDeauthFaultControls (tmp: string) =
             clock.Advance 50_000_000L
 
         let idleOk =
-            env.Control "disassoc-unprot" = "no associated STA" &&
-            env.Control $"ap {ssid} disassoc-unprot" = "no associated STA" &&
-            env.Control "disassoc-unprot nope" = "bad reason" &&
-            env.Control "disassoc-unprot 99999" = "bad reason" &&
-            env.Control $"ap {ssid} disassoc-unprot -1" = "bad reason"
+            env.Control op = "no associated STA" &&
+            env.Control $"ap {ssid} {op}" = "no associated STA" &&
+            env.Control $"{op} nope" = "bad reason" &&
+            env.Control $"{op} 99999" = "bad reason" &&
+            env.Control $"{op} 65536" = "bad reason" &&
+            env.Control $"ap {ssid} {op} -1" = "bad reason" &&
+            env.Control $"ap {ssid} {op} nope" = "bad reason"
 
         clock.Advance 200_000_000L
         if usePmf then
@@ -5124,12 +5143,12 @@ let private testApBcastDeauthFaultControls (tmp: string) =
                 ]
             sendMgmt Fc.ASSOC_REQ assocBody
 
-        let checkDisassocUnprot (cmd: string) (expectedReason: int) =
+        let checkUnprot (cmd: string) (expectedReason: int) =
             let logStart = logs.Count
             rxFrames.Clear()
             let ctlRes = env.Control cmd
             clock.Advance 5_000_000L
-            let frames = rxFrames |> Seq.filter (fun r -> r.Length >= 26 && r.[0] = Fc.DISASSOC) |> List.ofSeq
+            let frames = rxFrames |> Seq.filter (fun r -> r.Length >= 26 && r.[0] = fc) |> List.ofSeq
             let newLogs = logs |> Seq.skip logStart |> List.ofSeq
             match ctlRes, frames with
             | "ok", [ f ] ->
@@ -5139,26 +5158,38 @@ let private testApBcastDeauthFaultControls (tmp: string) =
                 eqBytes f.[10..15] ap.Bssid &&
                 eqBytes f.[16..21] ap.Bssid &&
                 Le.u16 f 24 = expectedReason &&
-                newLogs |> List.exists (fun m -> m.Contains($"fault-inject: unprotected disassoc reason={expectedReason} to {Mac.str staMac} (pmf={usePmf})"))
+                newLogs |> List.exists (fun m -> m.Contains($"fault-inject: unprotected {kind} reason={expectedReason} to {Mac.str staMac} (pmf={usePmf})"))
             | _ -> false
 
         let assocOk = ap.Stations.Length = 1 && ap.Stations.[0].State >= 2
-        let txOk = checkDisassocUnprot "disassoc-unprot" 8
+        let txOk = checkUnprot op defaultReason
         let afterOk =
             if usePmf then
-                let txCustomOk = checkDisassocUnprot $"ap {ssid} disassoc-unprot 3" 3
-                txCustomOk && ap.Stations.Length = 1 && ap.Stations.[0].State >= 3 && not (isNull ap.Stations.[0].Tk) && ap.Ipn = 0UL
+                let txCustomOk = checkUnprot $"ap {ssid} {op} 3" 3
+                let txMinOk = checkUnprot $"{op} 0" 0
+                let txMaxOk = checkUnprot $"ap {ssid} {op} 65535" 65535
+                txCustomOk && txMinOk && txMaxOk && ap.Stations.Length = 1 && ap.Stations.[0].State >= 3 && not (isNull ap.Stations.[0].Tk) && ap.Ipn = 0UL
+            else if fc = Fc.DEAUTH then
+                ap.Stations.Length = 0 &&
+                env.Control op = "no associated STA" &&
+                env.Control $"ap {ssid} {op}" = "no associated STA"
             else
                 ap.Stations.Length = 1 && ap.Stations.[0].State = 1 && isNull ap.Stations.[0].Tk &&
-                env.Control "disassoc-unprot" = "no associated STA"
+                env.Control op = "no associated STA"
         env.Aps |> Seq.iter (fun a -> a.Stop())
         idleOk && assocOk && txOk && afterOk, $"idle={idleOk} assoc={assocOk} tx={txOk} after={afterOk}"
 
-    let unprotPmfOk, unprotPmfMsg = runDisassocUnprot "pmf" true "fsc-unprot-pmf" "02:f5:c0:00:00:15" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x15uy |]
-    let unprotOpenOk, unprotOpenMsg = runDisassocUnprot "open" false "fsc-unprot-open" "02:f5:c0:00:00:16" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x16uy |]
+    let unprotPmfOk, unprotPmfMsg = runUnprot "pmf" "disassoc-unprot" "disassoc" Fc.DISASSOC 8 true "fsc-unprot-pmf" "02:f5:c0:00:00:15" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x15uy |]
+    let unprotOpenOk, unprotOpenMsg = runUnprot "open" "disassoc-unprot" "disassoc" Fc.DISASSOC 8 false "fsc-unprot-open" "02:f5:c0:00:00:16" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x16uy |]
     check "ap-disassoc-unprot-control"
         (unprotPmfOk && unprotOpenOk && iwlDisUnprotCtlOk && mtDisUnprotCtlOk)
         $"pmf=({unprotPmfMsg}) open=({unprotOpenMsg}) iwlCtl={iwlDisUnprotCtlOk} mtCtl={mtDisUnprotCtlOk}"
+
+    let deauthUnprotPmfOk, deauthUnprotPmfMsg = runUnprot "deauth-pmf" "deauth-unprot" "deauth" Fc.DEAUTH 7 true "fsc-deauth-unprot-pmf" "02:f5:c0:00:00:17" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x17uy |]
+    let deauthUnprotOpenOk, deauthUnprotOpenMsg = runUnprot "deauth-open" "deauth-unprot" "deauth" Fc.DEAUTH 7 false "fsc-deauth-unprot-open" "02:f5:c0:00:00:18" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x18uy |]
+    check "ap-deauth-unprot-control"
+        (deauthUnprotPmfOk && deauthUnprotOpenOk && iwlDeauthUnprotCtlOk && mtDeauthUnprotCtlOk)
+        $"pmf=({deauthUnprotPmfMsg}) open=({deauthUnprotOpenMsg}) iwlCtl={iwlDeauthUnprotCtlOk} mtCtl={mtDeauthUnprotCtlOk}"
 
 let private testRadioBcastMgmtDelivery (tmp: string) (checkName: string) (subtype: byte) (reason: int) =
     let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
