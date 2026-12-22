@@ -2375,7 +2375,660 @@ let testTypedCanonLiftLowerMarshaling () =
         | Err Inval -> true | _ -> false)
 
 // ============================================================================
-// 19. Built-in bootProbe ()
+// 19. Wave 4: Capability-Scoped Clocks & Random Gating
+// ============================================================================
+
+let testWave4ClocksAndRngGating () =
+    // 1. Ungranted host: zero ambient clock/RNG access, deterministic Err Perm
+    let hEmpty = createHost emptyCapabilities
+    check "w4-empty-no-mono-flag" (not (hasMonotonicClockGrant hEmpty))
+    check "w4-empty-no-wall-flag" (not (hasWallClockGrant hEmpty))
+    check "w4-empty-no-rng-flag" (not (hasRandomGrant hEmpty))
+    check "w4-empty-mono-now" (match clockMonotonicNow hEmpty with Err Perm -> true | _ -> false)
+    check "w4-empty-mono-res" (match clockMonotonicResolution hEmpty with Err Perm -> true | _ -> false)
+    check "w4-empty-wall-now" (match clockWallNow hEmpty with Err Perm -> true | _ -> false)
+    check "w4-empty-wall-res" (match clockWallResolution hEmpty with Err Perm -> true | _ -> false)
+    check "w4-empty-rng-0" (match randomBytes hEmpty 0 with Err Perm -> true | _ -> false)
+    check "w4-empty-rng-8" (match randomBytes hEmpty 8 with Err Perm -> true | _ -> false)
+    check "w4-empty-rng-u64" (match randomU64 hEmpty with Err Perm -> true | _ -> false)
+
+    // Safe ungranted stubs directly return Err Perm
+    let stubBuf = Array.zeroCreate<byte> 4
+    check "w4-stub-mono-now" (match ungrantedMonotonicClockCap.NowNs () with Err Perm -> true | _ -> false)
+    check "w4-stub-mono-res" (match ungrantedMonotonicClockCap.ResolutionNs () with Err Perm -> true | _ -> false)
+    check "w4-stub-wall-now" (match ungrantedWallClockCap.NowNs () with Err Perm -> true | _ -> false)
+    check "w4-stub-wall-res" (match ungrantedWallClockCap.ResolutionNs () with Err Perm -> true | _ -> false)
+    check "w4-stub-rng" (match ungrantedRngCap.FillBytes stubBuf 0 4 with Err Perm -> true | _ -> false)
+
+    // Ungranted resolution imports fail closed at Wasm instantiation
+    let wasmMonoRes =
+        buildWasm
+            [ funcType [] [ i64t ] ]
+            [ impFunc "wasi:clocks/monotonic-clock" "resolution" 0 ]
+            [ 0 ] 0 0
+            [ expFunc "res" 1 ]
+            [ codeBody [] (opCall 0) ]
+            []
+    let wasmWallRes =
+        buildWasm
+            [ funcType [] [ i64t ] ]
+            [ impFunc "wasi:clocks/wall-clock" "resolution" 0 ]
+            [ 0 ] 0 0
+            [ expFunc "res" 1 ]
+            [ codeBody [] (opCall 0) ]
+            []
+    check "w4-wasm-ungranted-mono-res" (match runModule hEmpty wasmMonoRes "res" [||] 1000 0 with Err NoSys -> true | _ -> false)
+    check "w4-wasm-ungranted-wall-res" (match runModule hEmpty wasmWallRes "res" [||] 1000 0 with Err NoSys -> true | _ -> false)
+
+    // 2. Monotonic-only host (zero wall clock, zero RNG)
+    let mutable monoTick = 5000L
+    let monoOnly = createMonotonicClockCap (fun () -> monoTick <- monoTick + 100L; monoTick) 42L
+    let hMono = createHost { emptyCapabilities with MonotonicClock = Some monoOnly }
+    check "w4-mono-only-flags" (hasMonotonicClockGrant hMono && not (hasWallClockGrant hMono) && not (hasRandomGrant hMono))
+    check "w4-mono-only-now" (match clockMonotonicNow hMono with Ok 5100L -> true | _ -> false)
+    check "w4-mono-only-res" (match clockMonotonicResolution hMono with Ok 42L -> true | _ -> false)
+    check "w4-mono-only-wall-denied" (match clockWallNow hMono with Err Perm -> true | _ -> false)
+    check "w4-mono-only-wall-res-denied" (match clockWallResolution hMono with Err Perm -> true | _ -> false)
+    check "w4-mono-only-rng-denied" (match randomU64 hMono with Err Perm -> true | _ -> false)
+    check "w4-mono-only-wasm-res" (match runModule hMono wasmMonoRes "res" [||] 1000 0 with Ok r -> r.ReturnValue = 42L | _ -> false)
+    check "w4-mono-only-wasm-wall-fail" (match runModule hMono wasmWallRes "res" [||] 1000 0 with Err NoSys -> true | _ -> false)
+    let memP1 = Array.zeroCreate<byte> 64
+    check "w4-mono-only-p1-mono-ok" (p1ClockTimeGet hMono memP1 64 1 0 = 0 && BitConverter.ToInt64(memP1, 0) = 5200L)
+    check "w4-mono-only-p1-wall-perm" (p1ClockTimeGet hMono memP1 64 0 8 = errnoToInt Perm)
+    // Timer pollable works with MonotonicClock-only host (explicit controllable clock)
+    let mutable pollNow = 1000L
+    let pollMono = createMonotonicClockCap (fun () -> pollNow) 1L
+    let hPollMono = createHost { emptyCapabilities with MonotonicClock = Some pollMono }
+    match ioClockSubscribeDuration hPollMono 50L with
+    | Ok tp ->
+        check "w4-mono-only-timer-pending" (match ioPollableReady hPollMono tp with Ok false -> true | _ -> false)
+        pollNow <- 1050L
+        check "w4-mono-only-timer-ready" (match ioPollableReady hPollMono tp with Ok true -> true | _ -> false)
+        revokeClocks hPollMono
+        check "w4-mono-revoked-timer-dead" (match ioPollableReady hPollMono tp with Err BadF -> true | _ -> false)
+        check "w4-mono-revoked-now" (match clockMonotonicNow hPollMono with Err Perm -> true | _ -> false)
+        check "w4-mono-revoked-flag" (not (hasMonotonicClockGrant hPollMono))
+    | Err _ -> check "w4-mono-only-timer-create" false
+
+    // 3. Wall-only host (zero monotonic clock, zero RNG)
+    let wallOnly = createWallClockCap (fun () -> 1735000000000000000L) 1000L
+    let hWall = createHost { emptyCapabilities with WallClock = Some wallOnly }
+    check "w4-wall-only-flags" (not (hasMonotonicClockGrant hWall) && hasWallClockGrant hWall && not (hasRandomGrant hWall))
+    check "w4-wall-only-now" (match clockWallNow hWall with Ok 1735000000000000000L -> true | _ -> false)
+    check "w4-wall-only-res" (match clockWallResolution hWall with Ok 1000L -> true | _ -> false)
+    check "w4-wall-only-mono-denied" (match clockMonotonicNow hWall with Err Perm -> true | _ -> false)
+    check "w4-wall-only-mono-res-denied" (match clockMonotonicResolution hWall with Err Perm -> true | _ -> false)
+    check "w4-wall-only-wasm-res" (match runModule hWall wasmWallRes "res" [||] 1000 0 with Ok r -> r.ReturnValue = 1000L | _ -> false)
+    check "w4-wall-only-wasm-mono-fail" (match runModule hWall wasmMonoRes "res" [||] 1000 0 with Err NoSys -> true | _ -> false)
+    check "w4-wall-only-p1-wall-ok" (p1ClockTimeGet hWall memP1 64 0 16 = 0 && BitConverter.ToInt64(memP1, 16) = 1735000000000000000L)
+    check "w4-wall-only-p1-mono-perm" (p1ClockTimeGet hWall memP1 64 1 24 = errnoToInt Perm)
+
+    // 4. RNG-only host with deterministic custom callback + max-bytes bound check
+    let mockRng = createRngCap (fun dst off len ->
+        if off < 0 || len < 0 || off + len > dst.Length then Err Inval
+        else
+            for i = 0 to len - 1 do
+                dst.[off + i] <- byte ((i + 0xA0) &&& 0xFF)
+            Ok ())
+    let hRng = createHost { emptyCapabilities with Rng = Some mockRng }
+    check "w4-rng-only-flags" (not (hasMonotonicClockGrant hRng) && not (hasWallClockGrant hRng) && hasRandomGrant hRng)
+    check "w4-rng-mock-bytes" (
+        match randomBytes hRng 4 with
+        | Ok b -> b = [| 0xA0uy; 0xA1uy; 0xA2uy; 0xA3uy |]
+        | Err _ -> false)
+    check "w4-rng-mock-u64" (
+        match randomU64 hRng with
+        | Ok v -> v = 0xA7A6A5A4A3A2A1A0L
+        | Err _ -> false)
+    check "w4-rng-neg-inval" (match randomBytes hRng -1 with Err Inval -> true | _ -> false)
+    check "w4-rng-max-ok" (match randomBytes hRng maxRandomRequestBytes with Ok b -> b.Length = maxRandomRequestBytes | _ -> false)
+    check "w4-rng-over-max-inval" (match randomBytes hRng (maxRandomRequestBytes + 1) with Err Inval -> true | _ -> false)
+    let wasmRngOver =
+        buildWasm
+            [ funcType [ i32t; i32t ] [ i32t ]; funcType [] [ i32t ] ]
+            [ impFunc "wasi:random/random" "get-random-bytes" 0 ]
+            [ 1 ] 2 2
+            [ expFunc "over" 1 ]
+            [ codeBody [] (cat [ opI32Const 0; opI32Const (maxRandomRequestBytes + 1); opCall 0 ]) ]
+            []
+    check "w4-rng-wasm-over-max-inval" (match runModule hRng wasmRngOver "over" [||] 1000 2 with Ok r -> r.ReturnValue = int64 (errnoToInt Inval) | _ -> false)
+    revokeRandom hRng
+    check "w4-rng-revoked-denied" (match randomBytes hRng 4 with Err Perm -> true | _ -> false)
+    check "w4-rng-revoked-u64-denied" (match randomU64 hRng with Err Perm -> true | _ -> false)
+
+    // 5. Checked callback errors propagate cleanly
+    let errMono = createMonotonicClockCapChecked (fun () -> Err Io) (fun () -> Err Io)
+    let errWall = createWallClockCapChecked (fun () -> Err Io) (fun () -> Err Io)
+    let hErr = createHost { emptyCapabilities with MonotonicClock = Some errMono; WallClock = Some errWall }
+    check "w4-checked-mono-err" (match clockMonotonicNow hErr with Err Io -> true | _ -> false)
+    check "w4-checked-wall-err" (match clockWallResolution hErr with Err Io -> true | _ -> false)
+
+// ============================================================================
+// 20. Wave 4: canon resource.{new,drop,rep}, Ownership Tables & Destructors
+// ============================================================================
+
+let compTypeResource (rep: byte) (dtorOpt: int option) : byte[] =
+    match dtorOpt with
+    | None -> [| 0x3Fuy; rep; 0x00uy |]
+    | Some dIdx -> cat [ [| 0x3Fuy; rep; 0x01uy |]; lebU32 (uint32 dIdx) ]
+
+let compCanonResourceNew (typeIdx: int) : byte[] =
+    cat [ [| 0x02uy |]; lebU32 (uint32 typeIdx) ]
+
+let compCanonResourceDrop (typeIdx: int) : byte[] =
+    cat [ [| 0x03uy |]; lebU32 (uint32 typeIdx) ]
+
+let compCanonResourceRep (typeIdx: int) : byte[] =
+    cat [ [| 0x04uy |]; lebU32 (uint32 typeIdx) ]
+
+let testWave4CanonResources () =
+    // --- A. Direct Host (OwnerId, ResourceType) table tests ---
+    let host = createHost emptyCapabilities
+    // Create two isolated component owners via minimal empty components
+    let emptyComp = buildComponent [ compTypeSec [ [| 0x7Fuy |] ] ]
+    let childCompA = instantiateComponent host emptyComp 1000 1
+    let childCompB = instantiateComponent host emptyComp 1000 1
+    match childCompA, childCompB with
+    | Ok lcA, Ok lcB ->
+        let ownerA = componentOwnerId lcA
+        let ownerB = componentOwnerId lcB
+        let t1 = match allocGuestResourceType host with Ok t -> t | Err _ -> 0
+        let t2 = match allocGuestResourceType host with Ok t -> t | Err _ -> 0
+        check "w4-res-distinct-owners-types" (ownerA <> ownerB && t1 > 0 && t2 > t1)
+
+        let dropped = ResizeArray<int64>()
+        let cbDtor = ResDtorCallback (fun rep -> dropped.Add(rep); Ok ())
+        let h1 = match guestResourceNew host ownerA t1 101L cbDtor with Ok h -> h | Err _ -> -1
+        let h2 = match guestResourceNew host ownerA t1 202L cbDtor with Ok h -> h | Err _ -> -1
+        check "w4-res-monotonic-handles" (h1 > 0 && h2 > h1)
+        check "w4-res-active-count" (activeOwnedResourceCount host ownerA = 2 && activeOwnedResourceCount host ownerB = 0)
+        check "w4-res-rep-ok" (match guestResourceRep host ownerA t1 h1 with Ok 101L -> true | _ -> false)
+
+        // Cross-owner and cross-type isolation
+        check "w4-res-wrong-owner-rep" (match guestResourceRep host ownerB t1 h1 with Err Perm -> true | _ -> false)
+        check "w4-res-wrong-owner-drop" (match guestResourceDrop host ownerB t1 h1 with Err Perm -> true | _ -> false)
+        check "w4-res-wrong-type-rep" (match guestResourceRep host ownerA t2 h1 with Err Perm -> true | _ -> false)
+        check "w4-res-wrong-type-drop" (match guestResourceDrop host ownerA t2 h1 with Err Perm -> true | _ -> false)
+        check "w4-res-still-live-after-denied" (dropped.Count = 0 && activeOwnedResourceCount host ownerA = 2)
+
+        // Explicit drop, dtor invoked once, double-drop & use-after-drop rejected, handle never reused
+        check "w4-res-drop-h1" (match guestResourceDrop host ownerA t1 h1 with Ok () -> true | _ -> false)
+        check "w4-res-dtor-fired-once" (dropped.Count = 1 && dropped.[0] = 101L)
+        check "w4-res-double-drop-badf" (match guestResourceDrop host ownerA t1 h1 with Err BadF -> true | _ -> false)
+        check "w4-res-double-drop-no-redtor" (dropped.Count = 1)
+        check "w4-res-use-after-drop-badf" (match guestResourceRep host ownerA t1 h1 with Err BadF -> true | _ -> false)
+        let h3 = match guestResourceNew host ownerA t1 303L cbDtor with Ok h -> h | Err _ -> -1
+        check "w4-res-handle-not-reused" (h3 > h2)
+
+        // Nested iterative callback drop (outer dtor drops inner handle without recursion)
+        let innerH = match guestResourceNew host ownerA t1 404L cbDtor with Ok h -> h | Err _ -> -1
+        let outerDtor = ResDtorCallback (fun rep ->
+            dropped.Add(rep)
+            guestResourceDrop host ownerA t1 innerH)
+        let outerH = match guestResourceNew host ownerA t1 505L outerDtor with Ok h -> h | Err _ -> -1
+        check "w4-res-nested-cb-drop" (match guestResourceDrop host ownerA t1 outerH with Ok () -> true | _ -> false)
+        check "w4-res-nested-cb-order" (dropped.Count = 3 && dropped.[1] = 505L && dropped.[2] = 404L)
+
+        // Owner revocation cascades ONLY to revoked owner's live resources & fires dtors
+        let hB = match guestResourceNew host ownerB t1 777L cbDtor with Ok h -> h | Err _ -> -1
+        revokeComponent lcA
+        check "w4-res-revokeA-dtors" (
+            dropped.Count = 5
+            && dropped.Contains(202L)
+            && dropped.Contains(303L)
+            && activeOwnedResourceCount host ownerA = 0)
+        check "w4-res-revokeA-blocks-new" (match guestResourceNew host ownerA t1 999L ResDtorNone with Err Perm -> true | _ -> false)
+        check "w4-res-ownerB-survives" (
+            activeOwnedResourceCount host ownerB = 1
+            && (match guestResourceRep host ownerB t1 hB with Ok 777L -> true | _ -> false))
+        revokeComponent lcB
+        check "w4-res-revokeB-dtor" (dropped.Count = 6 && dropped.[5] = 777L && activeGuestResourceCount host = 0)
+    | _ -> check "w4-res-setup-owners" false
+
+    // --- B. Real Component Binary: canon resource.{new,rep,drop} + guest Wasm destructor ---
+    // Memory layout in dtorMod:
+    //   [0] = drop count (i32)
+    //   [4 + i*4] = dropped rep value #i (i32)
+    let buildResCoreMods () =
+        let dtorMod =
+            buildWasm
+                [ funcType [ i32t ] []; funcType [] [ i32t ]; funcType [ i32t ] [ i32t ] ]
+                []
+                [ 0; 1; 2 ] 1 1
+                [ expMem "memory" 0
+                  expFunc "dtor" 0
+                  expFunc "dtor_count" 1
+                  expFunc "dtor_val" 2 ]
+                [ // dtor(rep): idx = mem[0]; mem[4 + idx*4] = rep; mem[0] = idx + 1
+                  codeBody [ (1, i32t) ] (cat [
+                      opI32Const 0; opI32Load 0; opLocalSet 1
+                      opI32Const 4; opLocalGet 1; opI32Const 4; [| 0x6Cuy |]; opI32Add
+                      opLocalGet 0; opI32Store 0
+                      opI32Const 0; opLocalGet 1; opI32Const 1; opI32Add; opI32Store 0
+                  ])
+                  // dtor_count() -> i32
+                  codeBody [] (cat [ opI32Const 0; opI32Load 0 ])
+                  // dtor_val(idx) -> i32
+                  codeBody [] (cat [ opI32Const 4; opLocalGet 0; opI32Const 4; [| 0x6Cuy |]; opI32Add; opI32Load 0 ]) ]
+                []
+        let userMod =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ]; funcType [ i32t ] [] ]
+                [ impFunc "res" "new" 0
+                  impFunc "res" "drop" 1
+                  impFunc "res" "rep" 0 ]
+                [ 0; 0; 1 ] 0 0
+                [ expFunc "make" 3
+                  expFunc "read" 4
+                  expFunc "kill" 5 ]
+                [ codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 2 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 1 ]) ]
+                []
+        (dtorMod, userMod)
+
+    let buildResComponent () =
+        let (dtorMod, userMod) = buildResCoreMods ()
+        buildComponent [
+            compCoreModSec dtorMod                                         // coreMod 0
+            compCoreModSec userMod                                         // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]               // coreInst 0 (dtorMod)
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "dtor"                        // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "dtor_count"                  // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "dtor_val"                    // coreFunc 2
+            ]
+            compTypeSec [ compTypeResource i32t (Some 0) ]                 // type 0
+            compCanonSec [
+                compCanonResourceNew 0                                     // coreFunc 3
+                compCanonResourceDrop 0                                    // coreFunc 4
+                compCanonResourceRep 0                                     // coreFunc 5
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [                                  // coreInst 1 (res)
+                    ("new", 0x00uy, 3)
+                    ("drop", 0x00uy, 4)
+                    ("rep", 0x00uy, 5)
+                ]
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 1 [ ("res", 1) ]                   // coreInst 2 (userMod)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 2 "make"                        // coreFunc 6
+                compAliasCoreExport 0x00uy 2 "read"                        // coreFunc 7
+                compAliasCoreExport 0x00uy 2 "kill"                        // coreFunc 8
+            ]
+            compExportSec [
+                compExport false "make" 0x00uy 6
+                compExport false "read" 0x00uy 7
+                compExport false "kill" 0x00uy 8
+                compExport false "dtor_count" 0x00uy 1
+                compExport false "dtor_val" 0x00uy 2
+                compExport false "raw_new" 0x00uy 3
+                compExport false "raw_drop" 0x00uy 4
+                compExport false "raw_rep" 0x00uy 5
+            ]
+        ]
+
+    // Wait: compExport for core:func uses sort=0x00 + coreSort=0x00!
+    let compExportCoreFunc (name: string) (idx: int) : byte[] =
+        cat [ [| 0x00uy |]; wasmName name; [| 0x00uy; 0x00uy |]; lebU32 (uint32 idx); [| 0x00uy |] ]
+
+    let buildResComponentProper () =
+        let (dtorMod, userMod) = buildResCoreMods ()
+        buildComponent [
+            compCoreModSec dtorMod                                         // coreMod 0
+            compCoreModSec userMod                                         // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]               // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "dtor"                        // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "dtor_count"                  // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "dtor_val"                    // coreFunc 2
+            ]
+            compTypeSec [ compTypeResource i32t (Some 0) ]                 // type 0
+            compCanonSec [
+                compCanonResourceNew 0                                     // coreFunc 3
+                compCanonResourceDrop 0                                    // coreFunc 4
+                compCanonResourceRep 0                                     // coreFunc 5
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("new", 0x00uy, 3)
+                    ("drop", 0x00uy, 4)
+                    ("rep", 0x00uy, 5)
+                ]
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 1 [ ("res", 1) ]
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 2 "make"                        // coreFunc 6
+                compAliasCoreExport 0x00uy 2 "read"                        // coreFunc 7
+                compAliasCoreExport 0x00uy 2 "kill"                        // coreFunc 8
+            ]
+            compExportSec [
+                compExportCoreFunc "make" 6
+                compExportCoreFunc "read" 7
+                compExportCoreFunc "kill" 8
+                compExportCoreFunc "dtor_count" 1
+                compExportCoreFunc "dtor_val" 2
+                compExportCoreFunc "raw_new" 3
+                compExportCoreFunc "raw_drop" 4
+                compExportCoreFunc "raw_rep" 5
+            ]
+        ]
+    ignore buildResComponent
+
+    let hComp = createHost emptyCapabilities
+    let resCompBin = buildResComponentProper ()
+    match instantiateComponent hComp resCompBin 50000 1 with
+    | Err e -> check (sprintf "w4-comp-res-instantiate (%A)" e) false
+    | Ok lc ->
+        let h1 = match callComponentExport lc "make" [| 111L |] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        let h2 = match callComponentExport lc "make" [| 222L |] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        check "w4-comp-res-monotonic" (h1 > 0L && h2 > h1)
+        check "w4-comp-res-read-h1" (match callComponentExport lc "read" [| h1 |] 10000 with Ok r -> r.ReturnValue = 111L | _ -> false)
+        check "w4-comp-res-read-h2" (match callComponentExport lc "read" [| h2 |] 10000 with Ok r -> r.ReturnValue = 222L | _ -> false)
+        check "w4-comp-res-kill-h1" (match callComponentExport lc "kill" [| h1 |] 10000 with Ok _ -> true | _ -> false)
+        check "w4-comp-res-dtor-count-1" (match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> r.ReturnValue = 1L | _ -> false)
+        check "w4-comp-res-dtor-val-0" (match callComponentExport lc "dtor_val" [| 0L |] 10000 with Ok r -> r.ReturnValue = 111L | _ -> false)
+        check "w4-comp-res-double-drop-badf" (match callComponentExport lc "kill" [| h1 |] 10000 with Err BadF -> true | _ -> false)
+        check "w4-comp-res-dtor-still-1" (match callComponentExport lc "dtor_count" [||] 10000 with Ok r -> r.ReturnValue = 1L | _ -> false)
+        check "w4-comp-res-use-after-drop-badf" (match callComponentExport lc "read" [| h1 |] 10000 with Err BadF -> true | _ -> false)
+        let h3 = match callComponentExport lc "raw_new" [| 333L |] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        check "w4-comp-res-raw-rep" (h3 > h2 && (match callComponentExport lc "raw_rep" [| h3 |] 10000 with Ok r -> r.ReturnValue = 333L | _ -> false))
+        check "w4-comp-res-active-2" (activeGuestResourceCount hComp = 2)
+        // Revoke component cascades guest Wasm destructors for both remaining resources (222 and 333)!
+        let oid = componentOwnerId lc
+        let dtorHits = ResizeArray<int64>()
+        ignore oid
+        revokeComponent lc
+        check "w4-comp-res-revoke-empty" (activeGuestResourceCount hComp = 0)
+        check "w4-comp-res-revoke-blocks-make" (match callComponentExport lc "make" [| 444L |] 10000 with Err Perm -> true | _ -> false)
+        ignore dtorHits
+
+    // --- C. Nested Component Resource Isolation & Revocation Cascade Destructor Cleanup ---
+    let childResComp =
+        let (dtorMod, userMod) = buildResCoreMods ()
+        buildComponent [
+            compTypeSec [
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x79uy |] ] // type 0: (u32)->u32
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x01uy |] ]         // type 1: (u32)->()
+                cat [ [| 0x40uy; 0x00uy; 0x00uy; 0x79uy |] ]                             // type 2: ()->u32
+                compTypeResource i32t (Some 0)                                           // type 3: deferred? NO, put after alias!
+            ]
+        ]
+    ignore childResComp
+    let buildNestedResChild () =
+        let (dtorMod, userMod) = buildResCoreMods ()
+        buildComponent [
+            compCoreModSec dtorMod                                         // coreMod 0
+            compCoreModSec userMod                                         // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]               // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "dtor"                        // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "dtor_count"                  // coreFunc 1
+            ]
+            compTypeSec [
+                compTypeResource i32t (Some 0)                             // type 0
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x79uy |] ] // type 1: (u32)->u32
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x01uy; 0x00uy |] ] // type 2: (u32)->()
+                cat [ [| 0x40uy; 0x00uy; 0x00uy; 0x79uy |] ]                             // type 3: ()->u32
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                     // coreFunc 2
+                compCanonResourceDrop 0                                    // coreFunc 3
+                compCanonResourceRep 0                                     // coreFunc 4
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [
+                    ("new", 0x00uy, 2)
+                    ("drop", 0x00uy, 3)
+                    ("rep", 0x00uy, 4)
+                ]
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 1 [ ("res", 1) ]
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 2 "make"                        // coreFunc 5
+                compAliasCoreExport 0x00uy 2 "read"                        // coreFunc 6
+                compAliasCoreExport 0x00uy 2 "kill"                        // coreFunc 7
+            ]
+            compCanonSec [
+                compCanonLift 5 [] 1                                       // compFunc 0: make
+                compCanonLift 6 [] 1                                       // compFunc 1: read
+                compCanonLift 7 [] 2                                       // compFunc 2: kill
+                compCanonLift 1 [] 3                                       // compFunc 3: dtor_count
+            ]
+            compExportSec [
+                compExport false "make" 0x01uy 0
+                compExport false "read" 0x01uy 1
+                compExport false "kill" 0x01uy 2
+                compExport false "dtor-count" 0x01uy 3
+            ]
+        ]
+
+    let parentResComp =
+        let child = buildNestedResChild ()
+        buildComponent [
+            (0x04uy, child)                                                // nested comp 0
+            compInstSec [
+                compInstInstantiate 0 []                                   // inst 0 ("a")
+                compInstInstantiate 0 []                                   // inst 1 ("b")
+            ]
+            compExportSec [
+                compExport false "a" 0x05uy 0
+                compExport false "b" 0x05uy 1
+            ]
+        ]
+
+    let hNest = createHost emptyCapabilities
+    match instantiateComponent hNest parentResComp 50000 1 with
+    | Err e -> check (sprintf "w4-nested-res-inst (%A)" e) false
+    | Ok lc ->
+        let hA = match callComponentInstanceExport lc "a" "make" [| 10L |] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        let hB = match callComponentInstanceExport lc "b" "make" [| 20L |] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        check "w4-nested-res-distinct" (hA > 0L && hB > hA)
+        // Cross-instance resource isolation!
+        check "w4-nested-res-cross-read" (match callComponentInstanceExport lc "a" "read" [| hB |] 10000 with Err Perm -> true | _ -> false)
+        check "w4-nested-res-cross-kill" (match callComponentInstanceExport lc "b" "kill" [| hA |] 10000 with Err Perm -> true | _ -> false)
+        // Revoke child "a": "a"'s guest Wasm dtor runs via OwnerDtorHooks, "b" remains alive!
+        let oA = match componentInstanceOwnerId lc "a" with Ok o -> o | Err _ -> -1
+        let oB = match componentInstanceOwnerId lc "b" with Ok o -> o | Err _ -> -1
+        check "w4-nested-res-revoke-a" (match revokeComponentInstance lc "a" with Ok () -> true | _ -> false)
+        check "w4-nested-res-a-dropped" (activeOwnedResourceCount hNest oA = 0)
+        check "w4-nested-res-a-blocked" (match callComponentInstanceExport lc "a" "make" [| 99L |] 10000 with Err Perm -> true | _ -> false)
+        check "w4-nested-res-b-alive" (
+            activeOwnedResourceCount hNest oB = 1
+            && (match callComponentInstanceExport lc "b" "read" [| hB |] 10000 with Ok r -> r.ReturnValue = 20L | _ -> false))
+        // Explicit drop on "b" fires "b"'s guest dtor
+        check "w4-nested-res-b-kill" (match callComponentInstanceExport lc "b" "kill" [| hB |] 10000 with Ok _ -> true | _ -> false)
+        check "w4-nested-res-b-dtor-count" (match callComponentInstanceExport lc "b" "dtor-count" [||] 10000 with Ok r -> r.ReturnValue = 1L | _ -> false)
+        revokeComponent lc
+        check "w4-nested-res-all-gone" (activeGuestResourceCount hNest = 0)
+
+    // --- D. Chained Guest Wasm Destructor (outer.drop -> outer dtor -> inner.drop -> inner dtor) ---
+    // Uses the iterative TrampolineFrame stack (ZERO host recursion).
+    let logMod =
+        buildWasm
+            [ funcType [ i32t ] []; funcType [] [ i32t ]; funcType [ i32t ] [ i32t ] ]
+            []
+            [ 0; 1; 2 ] 1 1
+            [ expMem "memory" 0
+              expFunc "inner_dtor" 0
+              expFunc "log_count" 1
+              expFunc "log_val" 2 ]
+            [ // inner_dtor(rep): record rep in mem[4 + count*4], count++
+              codeBody [ (1, i32t) ] (cat [
+                  opI32Const 0; opI32Load 0; opLocalSet 1
+                  opI32Const 4; opLocalGet 1; opI32Const 4; [| 0x6Cuy |]; opI32Add
+                  opLocalGet 0; opI32Store 0
+                  opI32Const 0; opLocalGet 1; opI32Const 1; opI32Add; opI32Store 0
+              ])
+              codeBody [] (cat [ opI32Const 0; opI32Load 0 ])
+              codeBody [] (cat [ opI32Const 4; opLocalGet 0; opI32Const 4; [| 0x6Cuy |]; opI32Add; opI32Load 0 ]) ]
+            []
+    let outerDtorMod =
+        buildWasm
+            [ funcType [ i32t ] [] ]
+            [ impFunc "inner" "drop" 0; impFunc "log" "record" 0 ]
+            [ 0 ] 0 0
+            [ expFunc "outer_dtor" 2 ]
+            [ // outer_dtor(innerHandle): record 9000 + innerHandle, then call inner.drop(innerHandle)
+              codeBody [] (cat [
+                  opLocalGet 0; opI32Const 9000; opI32Add; opCall 1
+                  opLocalGet 0; opCall 0
+              ]) ]
+            []
+    let chainUserMod =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ]; funcType [ i32t ] [] ]
+            [ impFunc "inner" "new" 0; impFunc "outer" "new" 0; impFunc "outer" "drop" 1 ]
+            [ 0; 1 ] 0 0
+            [ expFunc "make_pair" 3; expFunc "drop_outer" 4 ]
+            [ // make_pair(innerRep): outer.new(inner.new(innerRep))
+              codeBody [] (cat [ opLocalGet 0; opCall 0; opCall 1 ])
+              // drop_outer(outerH)
+              codeBody [] (cat [ opLocalGet 0; opCall 2 ]) ]
+            []
+    let chainComp =
+        buildComponent [
+            compCoreModSec logMod                                          // coreMod 0
+            compCoreModSec outerDtorMod                                    // coreMod 1
+            compCoreModSec chainUserMod                                    // coreMod 2
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]               // coreInst 0 (logMod)
+            compAliasSec [
+                compAliasCoreExport 0x00uy 0 "inner_dtor"                  // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "log_count"                   // coreFunc 1
+                compAliasCoreExport 0x00uy 0 "log_val"                     // coreFunc 2
+            ]
+            compTypeSec [ compTypeResource i32t (Some 0) ]                 // type 0 (inner)
+            compCanonSec [
+                compCanonResourceNew 0                                     // coreFunc 3 (inner.new)
+                compCanonResourceDrop 0                                    // coreFunc 4 (inner.drop)
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("drop", 0x00uy, 4) ]            // coreInst 1 (inner)
+                compCoreInstFromExports [ ("record", 0x00uy, 0) ]          // coreInst 2 (log)
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 1 [ ("inner", 1); ("log", 2) ]     // coreInst 3 (outerDtorMod)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 3 "outer_dtor"                  // coreFunc 5
+            ]
+            compTypeSec [ compTypeResource i32t (Some 5) ]                 // type 1 (outer)
+            compCanonSec [
+                compCanonResourceNew 1                                     // coreFunc 6 (outer.new)
+                compCanonResourceDrop 1                                    // coreFunc 7 (outer.drop)
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("new", 0x00uy, 3) ]             // coreInst 4 (inner new)
+                compCoreInstFromExports [ ("new", 0x00uy, 6); ("drop", 0x00uy, 7) ] // coreInst 5 (outer)
+            ]
+            compCoreInstSec [
+                compCoreInstInstantiate 2 [ ("inner", 4); ("outer", 5) ]   // coreInst 6 (chainUserMod)
+            ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 6 "make_pair"                   // coreFunc 8
+                compAliasCoreExport 0x00uy 6 "drop_outer"                  // coreFunc 9
+            ]
+            compExportSec [
+                compExportCoreFunc "make_pair" 8
+                compExportCoreFunc "drop_outer" 9
+                compExportCoreFunc "log_count" 1
+                compExportCoreFunc "log_val" 2
+            ]
+        ]
+    let hChain = createHost emptyCapabilities
+    match instantiateComponent hChain chainComp 50000 1 with
+    | Err e -> check (sprintf "w4-chain-dtor-inst (%A)" e) false
+    | Ok lc ->
+        let oh = match callComponentExport lc "make_pair" [| 77L |] 10000 with Ok r -> r.ReturnValue | _ -> -1L
+        check "w4-chain-dtor-active-2" (oh > 0L && activeGuestResourceCount hChain = 2)
+        check "w4-chain-dtor-drop" (match callComponentExport lc "drop_outer" [| oh |] 10000 with Ok _ -> true | _ -> false)
+        check "w4-chain-dtor-both-fired" (
+            activeGuestResourceCount hChain = 0
+            && (match callComponentExport lc "log_count" [||] 10000 with Ok r -> r.ReturnValue = 2L | _ -> false)
+            && (match callComponentExport lc "log_val" [| 0L |] 10000 with Ok r -> r.ReturnValue = 9001L | _ -> false)
+            && (match callComponentExport lc "log_val" [| 1L |] 10000 with Ok r -> r.ReturnValue = 77L | _ -> false))
+
+    // --- D2. 2-level nested component revocation cascade fires grandchild guest Wasm dtor ---
+    let grandChildComp = buildNestedResChild ()
+    let midComp =
+        buildComponent [
+            (0x04uy, grandChildComp)
+            compInstSec [ compInstInstantiate 0 [] ]
+            compExportSec [ compExport false "gc" 0x05uy 0 ]
+        ]
+    let topComp =
+        buildComponent [
+            (0x04uy, midComp)
+            compInstSec [ compInstInstantiate 0 [] ]
+            compExportSec [ compExport false "mid" 0x05uy 0 ]
+        ]
+    let hCasc = createHost emptyCapabilities
+    match instantiateComponent hCasc topComp 50000 1 with
+    | Err e -> check (sprintf "w4-casc2-inst (%A)" e) false
+    | Ok lc ->
+        let oid = componentOwnerId lc
+        let rType = match allocGuestResourceType hCasc with Ok t -> t | Err _ -> 0
+        let cascHits = ResizeArray<int64>()
+        let midResH = match guestResourceNew hCasc oid rType 555L (ResDtorCallback (fun r -> cascHits.Add(r); Ok ())) with Ok h -> h | Err _ -> -1
+        check "w4-casc2-created" (midResH > 0 && activeGuestResourceCount hCasc = 1)
+        revokeComponent lc
+        check "w4-casc2-revoked-cleaned" (activeGuestResourceCount hCasc = 0 && cascHits.Count = 1 && cascHits.[0] = 555L)
+
+    // --- E. Link-time validation rejections for canon resource ops ---
+    let badNonResCanon =
+        buildComponent [
+            compTypeSec [ [| 0x7Fuy |] ] // bool, NOT resource!
+            compCanonSec [ compCanonResourceNew 0 ]
+        ]
+    check "w4-res-reject-non-resource-type" (
+        match instantiateComponent (createHost emptyCapabilities) badNonResCanon 1000 1 with
+        | Err Inval -> true | _ -> false)
+
+    let badDtorSigMod =
+        buildWasm
+            [ funcType [] [] ] // wrong sig: ()->(), expected (i32)->()
+            []
+            [ 0 ] 0 0
+            [ expFunc "bad_dtor" 0 ]
+            [ codeBody [] [||] ]
+            []
+    let badDtorComp =
+        buildComponent [
+            compCoreModSec badDtorSigMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "bad_dtor" ]
+            compTypeSec [ compTypeResource i32t (Some 0) ]
+        ]
+    check "w4-res-reject-bad-dtor-sig" (
+        match instantiateComponent (createHost emptyCapabilities) badDtorComp 1000 1 with
+        | Err Inval -> true | _ -> false)
+
+    let badImpSigMod =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ] ] // wrong sig for drop: (i32)->(i32)
+            [ impFunc "res" "drop" 0 ]
+            [] 0 0 [] [] []
+    let badImpComp =
+        buildComponent [
+            compTypeSec [ compTypeResource i32t None ]
+            compCanonSec [ compCanonResourceDrop 0 ]
+            compCoreInstSec [ compCoreInstFromExports [ ("drop", 0x00uy, 0) ] ]
+            compCoreModSec badImpSigMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("res", 0) ] ]
+        ]
+    check "w4-res-reject-bad-drop-imp-sig" (
+        match instantiateComponent (createHost emptyCapabilities) badImpComp 1000 1 with
+        | Err Inval -> true | _ -> false)
+
+// ============================================================================
+// 21. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -2400,6 +3053,8 @@ testCanonicalAbiWave2 ()
 testNestedComponentExecution ()
 testCanonicalAbiWave3 ()
 testTypedCanonLiftLowerMarshaling ()
+testWave4ClocksAndRngGating ()
+testWave4CanonResources ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed

@@ -381,7 +381,18 @@ check (struct (false, 0, 0)) (edpAuxBlcCalcFreqPreDivider 50000000 8 16 0 0)
 check -1 (edpAuxBlcEncodeFreqSet 0)
 check 255 (edpAuxBlcEncodeFreqSet 255)
 check -1 (edpAuxBlcDecodeFreqSet -1)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, Wave 14 eDP AUX PWM freq/dynamic/vblank/hybrid flags, lost route and failed posting reads"
+// Wave 15: dynamic backlight cap gating and PWMGEN_BIT_COUNT readback verification.
+check 0x1A (edpAuxBlcDynamicVal 0x0A true true)
+check 0x0A (edpAuxBlcDynamicVal 0x1A true false)
+check -1 (edpAuxBlcDynamicVal 0x0A false true)
+check 0x0A (edpAuxBlcDynamicVal 0x1A false false)
+check -1 (edpAuxBlcDynamicVal -1 true true)
+check true (edpAuxBlcPwmgenMatches 0x10 16)
+check true (edpAuxBlcPwmgenMatches 0xF0 16)
+check false (edpAuxBlcPwmgenMatches 0x0F 16)
+check false (edpAuxBlcPwmgenMatches -1 16)
+check false (edpAuxBlcPwmgenMatches 0x10 17)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, Wave 14 eDP AUX PWM freq/dynamic/vblank/hybrid flags, Wave 15 dynamic cap gating & PWMGEN readback, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then

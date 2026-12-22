@@ -1150,6 +1150,17 @@ let edpAuxBlcFreqEnVal curMode enable =
         let v = curMode &&& 0xFF
         if enable then v ||| edpBlcFreqAuxSetEn else v &&& ~~~edpBlcFreqAuxSetEn
 
+// Encode 0x721 toggling DP_EDP_DYNAMIC_BACKLIGHT_ENABLE (bit 4), gated on
+// DP_EDP_DYNAMIC_BACKLIGHT_CAP (0x702[6]) when enabling. Disabling always
+// clears bit 4 safely so sticky BIOS state can be turned off. Returns -1 on
+// unreadable curMode or when enabling without capability.
+let edpAuxBlcDynamicVal curMode dynamicCap enable =
+    if curMode < 0 then -1
+    elif enable && not dynamicCap then -1
+    else
+        let v = curMode &&& 0xFF
+        if enable then v ||| edpBlcDynamicEn else v &&& ~~~edpBlcDynamicEn
+
 // Encode 0x721 with mode, FREQ_AUX_SET_ENABLE (bit 3), and DYNAMIC_ENABLE (bit 4).
 // Returns -1 on unreadable curMode.
 let edpAuxBlcModeValEx curMode useDpcd freqAuxEn dynamicEn =
@@ -1194,6 +1205,12 @@ let edpAuxBlcDecodePwmgenRange capMin capMax =
         let pnMax = capMax &&& edpPwmgenBitCountMask
         if pnMin > pnMax || pnMax > 16 then struct (false, 0, 0)
         else struct (true, pnMin, pnMax)
+
+// Verify DP_EDP_PWMGEN_BIT_COUNT (0x724) readback matches the requested bit
+// count (bits [4:0]). Rejects negative readback or out-of-range expectedPn.
+let edpAuxBlcPwmgenMatches readback expectedPn =
+    if readback < 0 || expectedPn < 0 || expectedPn > 16 then false
+    else (readback &&& edpPwmgenBitCountMask) = (expectedPn &&& edpPwmgenBitCountMask)
 
 // Validate and mask DP_EDP_BACKLIGHT_FREQ_SET (0x728) pre-divider (1..255).
 // Returns -1 for out-of-range values.

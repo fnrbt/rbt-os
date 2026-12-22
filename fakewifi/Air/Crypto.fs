@@ -280,7 +280,7 @@ module Kdf =
     ///   ver 2 (AKM 1/2, PSK-SHA1): HMAC-SHA1-128
     ///   ver 3 (AKM 6, PSK-SHA256 / FT): AES-128-CMAC (16-byte KCK)
     ///   ver 0 (AKM-defined, e.g. AKM 8 SAE with CCMP/GCMP-128): AES-128-CMAC (16-byte KCK)
-    /// Matches os/wpa.fs:wpKeyVer (2 for AKM 2, 0 for AKM 8) and wpMic.
+    /// Matches os/wpa.fs:wpKeyVer (2 for AKM 2, 3 for AKM 6, 0 for AKM 8) and wpMic.
     let eapolMic (kck: byte[]) (ver: int) (frame: byte[]) : byte[] =
         match ver with
         | 1 -> HMACMD5.HashData(kck, frame)

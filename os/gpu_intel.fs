@@ -1929,30 +1929,63 @@ let intelAuxBlcSetFreq (targetHz: int) =
                     putS "[GPU-INTEL] eDP AUX freq no divider for target Hz\n"
                     0
                 else
-                    let wrPn = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCount (pn &&& IntelScanout.edpPwmgenBitCountMask) 0 1 read write delayUs
-                    let wrF = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdBacklightFreqSet encF 0 1 read write delayUs
-                    if not (wrPn && wrF) then
-                        putS "[GPU-INTEL] eDP AUX freq write FAILED\n"
+                    let struct (okPrevPn, prevPn, _, _, _) =
+                        IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCount 1 read write delayUs
+                    let struct (okPrevF, prevFreq, _, _, _) =
+                        IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightFreqSet 1 read write delayUs
+                    if not (okPrevPn && okPrevF) then
+                        intelAuxBlcFreqSet <- 0
+                        intelAuxBlcPwmPn <- 0
+                        putS "[GPU-INTEL] eDP AUX freq pre-read FAILED\n"
                         0
                     else
-                        let struct (okM, c721, _, _, _) =
-                            IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet 1 read write delayUs
-                        let nextMode = if okM then IntelScanout.edpAuxBlcFreqEnVal c721 true else -1
-                        if nextMode < 0 then 0
-                        elif nextMode <> (c721 &&& 0xFF) &&
-                             not (IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet nextMode 0 1 read write delayUs) then
+                        let oldPn = prevPn &&& IntelScanout.edpPwmgenBitCountMask
+                        let oldF = prevFreq &&& 0xFF
+                        let targetPn = pn &&& IntelScanout.edpPwmgenBitCountMask
+                        let wrPn = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCount targetPn 0 1 read write delayUs
+                        if not wrPn then
+                            intelAuxBlcFreqSet <- 0
+                            intelAuxBlcPwmPn <- 0
+                            putS "[GPU-INTEL] eDP AUX freq PWMGEN write FAILED\n"
                             0
                         else
-                            intelAuxBlcFreqSet <- encF
-                            intelAuxBlcPwmPn <- pn
-                            putS "[GPU-INTEL] eDP AUX freq set: pn="
-                            putd pn
-                            putS " f="
-                            putd encF
-                            putS " ("
-                            putd (IntelScanout.edpAuxBlcFreqHzFromPreDivider encF pn)
-                            putS " Hz)\n"
-                            1
+                            let struct (okRbPn, rbPn, _, _, _) =
+                                IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCount 1 read write delayUs
+                            if not (okRbPn && IntelScanout.edpAuxBlcPwmgenMatches rbPn pn) then
+                                let _ = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCount oldPn 0 1 read write delayUs
+                                intelAuxBlcFreqSet <- 0
+                                intelAuxBlcPwmPn <- 0
+                                putS "[GPU-INTEL] eDP AUX freq PWMGEN readback mismatch\n"
+                                0
+                            elif not (IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdBacklightFreqSet encF 0 1 read write delayUs) then
+                                let _ = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCount oldPn 0 1 read write delayUs
+                                intelAuxBlcFreqSet <- 0
+                                intelAuxBlcPwmPn <- 0
+                                putS "[GPU-INTEL] eDP AUX freq write FAILED\n"
+                                0
+                            else
+                                let struct (okM, c721, _, _, _) =
+                                    IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet 1 read write delayUs
+                                let nextMode = if okM then IntelScanout.edpAuxBlcFreqEnVal c721 true else -1
+                                if nextMode < 0 ||
+                                   (nextMode <> (c721 &&& 0xFF) &&
+                                    not (IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet nextMode 0 1 read write delayUs)) then
+                                    let _ = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdBacklightFreqSet oldF 0 1 read write delayUs
+                                    let _ = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCount oldPn 0 1 read write delayUs
+                                    intelAuxBlcFreqSet <- 0
+                                    intelAuxBlcPwmPn <- 0
+                                    0
+                                else
+                                    intelAuxBlcFreqSet <- encF
+                                    intelAuxBlcPwmPn <- pn
+                                    putS "[GPU-INTEL] eDP AUX freq set: pn="
+                                    putd pn
+                                    putS " f="
+                                    putd encF
+                                    putS " ("
+                                    putd (IntelScanout.edpAuxBlcFreqHzFromPreDivider encF pn)
+                                    putS " Hz)\n"
+                                    1
 
 let intelAuxBlcEnable (enable: bool) =
     if intelAuxBlcReady = 0 then 0
