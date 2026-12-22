@@ -40,7 +40,7 @@ RUN set -eu; \
     ln -sf "$SDK/bin/rbt-cc" /usr/local/bin/rbt-cc; \
     BUILD=/tmp/rbt-sdk-build; \
     mkdir -p "$BUILD"; \
-    CFLAGS="-std=c11 -O2 -Wall -Wextra -Werror -pedantic -ffreestanding -fno-builtin -fno-pic -fno-pie -mcmodel=large -mno-red-zone -fno-stack-protector -fno-asynchronous-unwind-tables -U__linux__ -U__unix__ -D_FORTIFY_SOURCE=0"; \
+    CFLAGS="-std=c11 -O2 -Wall -Wextra -Werror -pedantic -ffreestanding -fno-builtin -fno-pic -fno-pie -mcmodel=large -mno-red-zone -fno-stack-protector -fno-asynchronous-unwind-tables -U__linux__ -U__unix__ -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"; \
     gcc $CFLAGS -c /src/user/libc/rbt_crt0.c -o "$SDK/lib/crt0.o"; \
     gcc $CFLAGS -c /src/user/dotnet-pal/rbt_pal.c -o "$BUILD/rbt_pal.o"; \
     gcc $CFLAGS -c /src/user/libc/rbt_freestanding.c -o "$BUILD/rbt_freestanding.o"; \
