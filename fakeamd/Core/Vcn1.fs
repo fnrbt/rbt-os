@@ -24,6 +24,7 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let mutable fences = 0L
     let mutable msgs = 0L
     let unknown = Collections.Generic.HashSet<string>()
+    let maxIbDwords = 0x40000 // 1 MiB sanity bound (matches Navi22.maxIbDwords)
     let mc (lo: uint32) (hi: uint32) = uint64 lo ||| (uint64 hi <<< 32)
     let lint key detail = if unknown.Add key then ctx.Lint("vcn", key, detail)
 
@@ -73,15 +74,19 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         r.[a] <- v
                         let ib = mc r.[Vcn.UVD_LMI_RBC_IB_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_RBC_IB_64BIT_BAR_HIGH]
                         let ibVmid = int (r.[Vcn.UVD_LMI_RBC_IB_VMID] &&& 0xFu)
-                        let ibDw = int v
-                        let raw = Array.zeroCreate<byte> (ibDw * 4)
-                        if not (views.[ibVmid].ReadBytes(ib, raw, 0, raw.Length)) then
-                            ctx.Lint("vcn_ib_fault", $"{ibVmid}", $"VCN dec: IB read fault at 0x{ib:x} ({ibDw} dw, vmid {ibVmid})")
+                        if v = 0u then ()
+                        elif v > uint32 maxIbDwords then
+                            ctx.Lint("vcn_ib_size", $"{ibVmid}", $"VCN dec: invalid IB size {v} dw at 0x{ib:x} (vmid {ibVmid}, max {maxIbDwords})")
                         else
-                            let ibBuf = Array.zeroCreate<uint32> ibDw
-                            Buffer.BlockCopy(raw, 0, ibBuf, 0, raw.Length)
-                            let _, b = runPacket0 true ibVmid ibBuf
-                            if b then lint "dec_ib_wait" "VCN dec: REG_READ_COND_WAIT inside an IB never satisfied (dropped)"
+                            let ibDw = int v
+                            let raw = Array.zeroCreate<byte> (ibDw * 4)
+                            if not (views.[ibVmid].ReadBytes(ib, raw, 0, raw.Length)) then
+                                ctx.Lint("vcn_ib_fault", $"{ibVmid}", $"VCN dec: IB read fault at 0x{ib:x} ({ibDw} dw, vmid {ibVmid})")
+                            else
+                                let ibBuf = Array.zeroCreate<uint32> ibDw
+                                Buffer.BlockCopy(raw, 0, ibBuf, 0, raw.Length)
+                                let _, b = runPacket0 true ibVmid ibBuf
+                                if b then lint "dec_ib_wait" "VCN dec: REG_READ_COND_WAIT inside an IB never satisfied (dropped)"
                     elif a = 0 || a = Vcn.UVD_NO_OP then ()
                     else r.Write(a, v)
                     if not blocked then i <- i + 1
@@ -100,10 +105,20 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             else
                 let n = (wp - rp + sizeDw) % sizeDw
                 let baseA = mc r.[Vcn.UVD_LMI_RBC_RB_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_RBC_RB_64BIT_BAR_HIGH]
-                let buf = Array.init n (fun i -> views.[0].Read32(baseA + uint64 (((rp + i) % sizeDw) * 4)))
-                let used, blocked = runPacket0 false 0 buf
-                r.[Vcn.UVD_RBC_RB_RPTR] <- uint32 ((rp + used) % sizeDw)
-                if blocked then Waiting 10000L else Idle
+                let raw = Array.zeroCreate<byte> (n * 4)
+                let first = min n (sizeDw - rp)
+                let firstOk = views.[0].ReadBytes(baseA + uint64 rp * 4UL, raw, 0, first * 4)
+                let wrapOk = n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
+                if not firstOk || not wrapOk then
+                    let faultAddr = if not firstOk then baseA + uint64 rp * 4UL else baseA
+                    ctx.Lint("vcn_dec_ring_fault", "dec", $"VCN dec: ring read fault at 0x{faultAddr:x} ({n} dw)")
+                    Idle
+                else
+                    let buf = Array.zeroCreate<uint32> n
+                    Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
+                    let used, blocked = runPacket0 false 0 buf
+                    r.[Vcn.UVD_RBC_RB_RPTR] <- uint32 ((rp + used) % sizeDw)
+                    if blocked then Waiting 10000L else Idle
 
     // ---------------------------------------------------------------- encode rings
     let encRegs i =
@@ -113,40 +128,58 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let encRun (i: int) =
         let lo, hi, sz, rpR, wpR = encRegs i
         let size = int r.[sz]
-        if not (vcpuRunning ()) || size = 0 then Idle
+        if not (vcpuRunning ()) || size <= 0 then Idle
         else
             let baseA = mc r.[lo] r.[hi]
-            let rd k = views.[0].Read32(baseA + uint64 ((k % size) * 4))
+            let tmp = Array.zeroCreate<byte> 4
+            let mutable faulted = false
+            let tryRd k =
+                let addr = baseA + uint64 ((k % size) * 4)
+                if views.[0].ReadBytes(addr, tmp, 0, 4) then
+                    Some (BitConverter.ToUInt32(tmp, 0))
+                else
+                    ctx.Lint("vcn_enc_ring_fault", $"enc{i}", $"VCN enc{i}: ring read fault at 0x{addr:x}")
+                    faulted <- true
+                    None
             let mutable rp = int r.[rpR] % size
             let wp = int r.[wpR] % size
             let mutable res = Idle
             let mutable stop = false
             while not stop && rp <> wp do
                 let avail = (wp - rp + size) % size
-                let cmd = rd rp
-                let len =
-                    match cmd with
-                    | 0u | 1u | 4u -> 1
-                    | 2u -> 5
-                    | 3u -> 4
-                    | 0xBu -> 3
-                    | 0xCu -> 4
-                    | c -> lint ($"""enc_cmd_{c:x}""") ($"""VCN enc{i}: command 0x{c:x} not modelled"""); 1
-                if len > avail then stop <- true
-                else
-                    let arg k = rd (rp + k)
-                    let mutable ok = true
-                    match cmd with
-                    | 2u -> msgs <- msgs + 1L          // session IB (create/destroy/encode): accepted
-                    | 3u -> views.[0].Write32(mc (arg 1) (arg 2), arg 3); fences <- fences + 1L
-                    | 4u -> trap (if i = 0 then 119 else 120)
-                    | 0xBu -> r.Write(int (arg 1 >>> 2), arg 2)
-                    | 0xCu -> ok <- (r.Read(int (arg 1 >>> 2)) &&& arg 2) = arg 3
-                    | _ -> ()
-                    if ok then rp <- (rp + len) % size
+                match tryRd rp with
+                | None -> stop <- true
+                | Some cmd ->
+                    let len =
+                        match cmd with
+                        | 0u | 1u | 4u -> 1
+                        | 2u -> 5
+                        | 3u -> 4
+                        | 0xBu -> 3
+                        | 0xCu -> 4
+                        | c -> lint ($"""enc_cmd_{c:x}""") ($"""VCN enc{i}: command 0x{c:x} not modelled"""); 1
+                    if len > avail then stop <- true
                     else
-                        res <- Waiting 10000L
-                        stop <- true
+                        let args = Array.zeroCreate<uint32> len
+                        args.[0] <- cmd
+                        let mutable k = 1
+                        while not faulted && k < len do
+                            match tryRd (rp + k) with
+                            | Some v -> args.[k] <- v; k <- k + 1
+                            | None -> stop <- true
+                        if not faulted then
+                            let mutable ok = true
+                            match cmd with
+                            | 2u -> msgs <- msgs + 1L          // session IB (create/destroy/encode): accepted
+                            | 3u -> views.[0].Write32(mc args.[1] args.[2], args.[3]); fences <- fences + 1L
+                            | 4u -> trap (if i = 0 then 119 else 120)
+                            | 0xBu -> r.Write(int (args.[1] >>> 2), args.[2])
+                            | 0xCu -> ok <- (r.Read(int (args.[1] >>> 2)) &&& args.[2]) = args.[3]
+                            | _ -> ()
+                            if ok then rp <- (rp + len) % size
+                            else
+                                res <- Waiting 10000L
+                                stop <- true
             r.[rpR] <- uint32 rp
             res
 
@@ -178,15 +211,31 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     r.[reg] <- v
                     let ib = mc r.[Vcn.UVD_LMI_JRBC_IB_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_JRBC_IB_64BIT_BAR_HIGH]
                     let ibVmid = int (r.[Vcn.UVD_LMI_JPEG_VMID] &&& 0xFu)
-                    let ibBuf = Array.init (int v) (fun k -> views.[ibVmid].Read32(ib + uint64 (k * 4)))
-                    let _, b = runPacketJ true ibVmid ibBuf
-                    if b then lint "jpeg_ib_wait" "JPEG: conditional wait inside an IB never satisfied (dropped)"
-                    r.[Vcn.UVD_JRBC_STATUS] <- r.[Vcn.UVD_JRBC_STATUS] ||| 2u     // IB_JOB_DONE
+                    if v = 0u then
+                        r.[Vcn.UVD_JRBC_STATUS] <- r.[Vcn.UVD_JRBC_STATUS] ||| 2u     // IB_JOB_DONE
+                    elif v > uint32 maxIbDwords then
+                        ctx.Lint("vcn_jpeg_ib_size", $"{ibVmid}", $"JPEG: invalid IB size {v} dw at 0x{ib:x} (vmid {ibVmid}, max {maxIbDwords})")
+                    else
+                        let ibDw = int v
+                        let raw = Array.zeroCreate<byte> (ibDw * 4)
+                        if not (views.[ibVmid].ReadBytes(ib, raw, 0, raw.Length)) then
+                            ctx.Lint("vcn_jpeg_ib_fault", $"{ibVmid}", $"JPEG: IB read fault at 0x{ib:x} ({ibDw} dw, vmid {ibVmid})")
+                        else
+                            let ibBuf = Array.zeroCreate<uint32> ibDw
+                            Buffer.BlockCopy(raw, 0, ibBuf, 0, raw.Length)
+                            let _, b = runPacketJ true ibVmid ibBuf
+                            if b then lint "jpeg_ib_wait" "JPEG: conditional wait inside an IB never satisfied (dropped)"
+                            r.[Vcn.UVD_JRBC_STATUS] <- r.[Vcn.UVD_JRBC_STATUS] ||| 2u     // IB_JOB_DONE
                 else jpegWrite reg v inIb
             | 2u ->
                 if cond = 3u then
                     let a = mc r.[Vcn.UVD_LMI_JRBC_RB_MEM_RD_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_JRBC_RB_MEM_RD_64BIT_BAR_HIGH]
-                    if (views.[0].Read32 a &&& v) <> r.[Vcn.UVD_JRBC_RB_REF_DATA] then blocked <- true
+                    let tmp = Array.zeroCreate<byte> 4
+                    if not (views.[0].ReadBytes(a, tmp, 0, 4)) then
+                        ctx.Lint("vcn_jpeg_mem_fault", "jpeg", $"JPEG: PACKETJ mem read fault at 0x{a:x}")
+                        blocked <- true
+                    elif (BitConverter.ToUInt32(tmp, 0) &&& v) <> r.[Vcn.UVD_JRBC_RB_REF_DATA] then
+                        blocked <- true
             | 3u ->
                 if cond = 3u then
                     let target = if reg = 0 then int (r.[Vcn.UVD_JRBC_EXTERNAL_REG_BASE] >>> 2) else reg
@@ -209,10 +258,20 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             else
                 let n = (wp - rp + size) % size
                 let baseA = mc r.[Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_HIGH]
-                let buf = Array.init n (fun i -> views.[0].Read32(baseA + uint64 (((rp + i) % size) * 4)))
-                let used, blocked = runPacketJ false 0 buf
-                jpegRptr <- uint32 ((rp + used) % size)
-                if blocked then Waiting 10000L else Idle
+                let raw = Array.zeroCreate<byte> (n * 4)
+                let first = min n (size - rp)
+                let firstOk = views.[0].ReadBytes(baseA + uint64 rp * 4UL, raw, 0, first * 4)
+                let wrapOk = n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
+                if not firstOk || not wrapOk then
+                    let faultAddr = if not firstOk then baseA + uint64 rp * 4UL else baseA
+                    ctx.Lint("vcn_jpeg_ring_fault", "jpeg", $"JPEG: ring read fault at 0x{faultAddr:x} ({n} dw)")
+                    Idle
+                else
+                    let buf = Array.zeroCreate<uint32> n
+                    Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
+                    let used, blocked = runPacketJ false 0 buf
+                    jpegRptr <- uint32 ((rp + used) % size)
+                    if blocked then Waiting 10000L else Idle
 
     let run () =
         if not fw.Present then

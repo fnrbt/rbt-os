@@ -95,10 +95,16 @@ type Smu10(ctx: Ctx, gmc: Gmc9) =
         | 0x1Cu ->
             if arg = Smu10Tables.TABLE_DPMCLOCKS then
                 let t = Smu10Tables.dpmClocks ()
-                view.WriteBytes(dramAddr, t, 0, t.Length) |> ignore
+                if view.WriteBytes(dramAddr, t, 0, t.Length) then ok 0u
+                else
+                    ctx.Lint("smu_table_fault", $"write_{arg}", $"SMU: TABLE_DPMCLOCKS write fault at 0x{dramAddr:x} ({t.Length} bytes)")
+                    Ppsmc.Result_Failed, 0u
             elif arg = Smu10Tables.TABLE_WATERMARKS && not (isNull watermarks) then
-                view.WriteBytes(dramAddr, watermarks, 0, watermarks.Length) |> ignore
-            ok 0u
+                if view.WriteBytes(dramAddr, watermarks, 0, watermarks.Length) then ok 0u
+                else
+                    ctx.Lint("smu_table_fault", $"write_{arg}", $"SMU: TABLE_WATERMARKS write fault at 0x{dramAddr:x} ({watermarks.Length} bytes)")
+                    Ppsmc.Result_Failed, 0u
+            else ok 0u
         | 0x1Du ->
             if arg = Smu10Tables.TABLE_WATERMARKS then
                 let tmp = Array.zeroCreate<byte> 124

@@ -56,8 +56,14 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
     let cmdBuf = Array.zeroCreate<byte> 1024
     let fwSlots = Dictionary<int, FwSlot>()
     let frame = Array.zeroCreate<byte> 64
+    let tmp4 = Array.zeroCreate<byte> 4
     let rd32 (b: byte[]) o = BitConverter.ToUInt32(b, o)
     let wr32 (b: byte[]) o (v: uint32) = BitConverter.TryWriteBytes(Span(b, o, 4), v) |> ignore
+    let tryRead32 (va: uint64) =
+        if view.ReadBytes(va, tmp4, 0, 4) then Some (rd32 tmp4 0) else None
+    let tryWrite32 (va: uint64) (v: uint32) =
+        wr32 tmp4 0 v
+        view.WriteBytes(va, tmp4, 0, 4)
     let mc lo hi = uint64 lo ||| (uint64 hi <<< 32)
 
     /// Copy `len` bytes at MC `src` into the TMR; return the TMR MC address used
@@ -159,29 +165,52 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                         stop <- true
                     else
                         let id = rd32 cmdBuf 8
-                        execute ()
-                        // TA protocol responses written into the TA's shared buffer
-                        if id = 1u then
-                            let sid = rd32 cmdBuf 868
-                            taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))
-                        elif id = 3u then
+                        // Validate/update TA shared buffer before committing command state.
+                        let mutable taOk = true
+                        if id = 3u then
                             let sid = rd32 cmdBuf 28
                             match taShared.TryGetValue sid with
                             | true, shm when shm <> 0UL ->
                                 let taCmd = rd32 cmdBuf 32
-                                let name = match sessions.TryGetValue sid with | true, n -> n | _ -> "?"
+                                let taFault op (va: uint64) =
+                                    ctx.Lint("psp_ta_fault", $"0x{va:x}", $"PSP: TA shared buffer {op} fault at 0x{va:x} (session {sid})")
+                                    taOk <- false
                                 // SECUREDISPLAY QUERY_TA: status 0, query_cmd_ret 0xAB.
                                 // DTM topology (2/3/4): dtm_status (+8) = 0.  Others: status 0.
-                                if taCmd = 1u && view.Read32 shm = 1u && view.Read32(shm + 4UL) = 1u && view.Read32(shm + 8UL) = 0u then
-                                    view.Write32(shm + 4UL, 0u)
-                                    view.Write32(shm + 32UL, 0xABu)
-                                else
-                                    view.Write32(shm + 8UL, 0u)
-                                ignore name
+                                let isQueryTa =
+                                    if taCmd <> 1u then Some false
+                                    else
+                                        match tryRead32 shm with
+                                        | None -> taFault "read" shm; None
+                                        | Some w0 when w0 <> 1u -> Some false
+                                        | Some _ ->
+                                            match tryRead32 (shm + 4UL) with
+                                            | None -> taFault "read" (shm + 4UL); None
+                                            | Some w1 when w1 <> 1u -> Some false
+                                            | Some _ ->
+                                                match tryRead32 (shm + 8UL) with
+                                                | None -> taFault "read" (shm + 8UL); None
+                                                | Some w2 -> Some (w2 = 0u)
+                                match isQueryTa with
+                                | None -> ()
+                                | Some true ->
+                                    if not (tryWrite32 (shm + 4UL) 0u) then taFault "write" (shm + 4UL)
+                                    elif not (tryWrite32 (shm + 32UL) 0xABu) then taFault "write" (shm + 32UL)
+                                | Some false ->
+                                    if not (tryWrite32 (shm + 8UL) 0u) then taFault "write" (shm + 8UL)
                             | _ -> ()
-                        view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96) |> ignore   // response first
-                        view.Write32(fenceMc, fenceVal)                       // then the fence
-                        rptr <- (rptr + 16u) % sizeDw
+                        if not taOk then
+                            failures <- failures + 1
+                            stop <- true
+                        else
+                            execute ()
+                            // Record TA shared buffer registered at LOAD_TA
+                            if id = 1u then
+                                let sid = rd32 cmdBuf 868
+                                taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))
+                            view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96) |> ignore   // response first
+                            view.Write32(fenceMc, fenceVal)                       // then the fence
+                            rptr <- (rptr + 16u) % sizeDw
 
     member _.Loaded(t: int) = loaded.ContainsKey t
     /// An engine's firmware slot, filled when LOAD_IP_FW delivers that type.
