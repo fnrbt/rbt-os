@@ -4912,12 +4912,36 @@ let private testApBcastDeauthFaultControls (tmp: string) =
         let slot5ValidOk = checkValidFrame "deauth-bcast" 7 5 1UL
         let slot5NonZeroStaleOk = checkFrame "deauth-bcast-stale-ipn" 7 5 1UL true "replay"
 
+        // Rotate IGTK back (5 -> 4) and verify slot 4 key rotates and IPN resets to 0
+        // (while slot 5 IPN stays intact at 1UL), then valid deauth uses ipn=1 again.
+        let key4Old = Array.copy igtkKeys.[0]
+        let slot5IpnBefore = igtkIpns.[1]
+        rxFrames.Clear()
+        let rekeyBackOk = env.Control "igtk-rekey" = "ok"
+        clock.Advance 50_000_000L
+        let gotSlot4Reset =
+            match rxFrames |> Seq.choose (fun r -> extractEapol r true tk) |> Seq.tryLast with
+            | Some (g1, _) ->
+                match KeyWrap.unwrap kek g1.Data with
+                | Some gkd ->
+                    installIgtk gkd
+                    ap.IgtkId = 4 && ap.Ipn = 0UL && igtkIpns.[0] = 0UL &&
+                    igtkIpns.[1] = slot5IpnBefore && not (eqBytes key4Old igtkKeys.[0])
+                | None -> false
+            | None -> false
+        let slot4ResetBadOk = checkFrame "deauth-bcast-bad-mmie" 7 4 1UL false "mic"
+        let slot4ResetStaleOk = checkFrame "deauth-bcast-stale-ipn" 7 4 0UL true "replay"
+        let slot4ResetValidOk = checkValidFrame "deauth-bcast" 7 4 1UL
+        let slot4ResetNonZeroStaleOk = checkFrame "deauth-bcast-stale-ipn" 7 4 1UL true "replay"
+
         env.Aps |> Seq.iter (fun a -> a.Stop())
         let ok =
             idleOk && hsOk && slot4BadOk && slot4StaleOk && slot4ValidOk &&
             slot4NonZeroStaleOk && slot4PostValidBadOk && rekeyOk && gotSlot5 &&
-            slot5BadOk && slot5StaleOk && slot5ValidOk && slot5NonZeroStaleOk
-        ok, $"idle={idleOk} hs={hsOk} s4Bad={slot4BadOk} s4Stale={slot4StaleOk} s4Valid={slot4ValidOk} s4StaleNz={slot4NonZeroStaleOk} s4PostBad={slot4PostValidBadOk} rekey={rekeyOk && gotSlot5} s5Bad={slot5BadOk} s5Stale={slot5StaleOk} s5Valid={slot5ValidOk} s5StaleNz={slot5NonZeroStaleOk}"
+            slot5BadOk && slot5StaleOk && slot5ValidOk && slot5NonZeroStaleOk &&
+            rekeyBackOk && gotSlot4Reset && slot4ResetBadOk && slot4ResetStaleOk &&
+            slot4ResetValidOk && slot4ResetNonZeroStaleOk
+        ok, $"idle={idleOk} hs={hsOk} s4Bad={slot4BadOk} s4Stale={slot4StaleOk} s4Valid={slot4ValidOk} s4StaleNz={slot4NonZeroStaleOk} s4PostBad={slot4PostValidBadOk} rekey={rekeyOk && gotSlot5} s5Bad={slot5BadOk} s5Stale={slot5StaleOk} s5Valid={slot5ValidOk} s5StaleNz={slot5NonZeroStaleOk} rekeyBack={rekeyBackOk && gotSlot4Reset} s4ResetBad={slot4ResetBadOk} s4ResetStale={slot4ResetStaleOk} s4ResetValid={slot4ResetValidOk} s4ResetStaleNz={slot4ResetNonZeroStaleOk}"
 
     let wpa2Ok, wpa2Msg =
         runScenario "wpa2-pmf2" false "fsc-pmf2-fault" "fsc-pmf2-pass" "02:f5:c0:00:00:11" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x11uy |]
@@ -4973,6 +4997,202 @@ let private testApBcastDeauthFaultControls (tmp: string) =
         (wpa2Ok && wpa3Ok && iwlCtlOk && mtCtlOk)
         $"wpa2=({wpa2Msg}) wpa3=({wpa3Msg}) iwlCtl={iwlCtlOk} mtCtl={mtCtlOk}"
 
+let private testRadioBcastDeauthDelivery (tmp: string) =
+    let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
+    let bssid = [| 0x02uy; 0xF5uy; 0xC0uy; 0x00uy; 0x00uy; 0x02uy |]
+    let foreignBssid = [| 0x02uy; 0xF5uy; 0xC0uy; 0x00uy; 0x09uy; 0x99uy |]
+    let staMac = [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x21uy |]
+    let igtk = Array.init 16 (fun i -> byte (0x41 + i))
+    let mkBcastDeauth (src: byte[]) (seq: int) (reason: int) (kid: int) (ipn: uint64) =
+        let hdr = Mgmt.header Fc.DEAUTH Mac.broadcast src src seq
+        Array.append hdr (Bip.protect hdr (Mgmt.reason reason) igtk kid ipn)
+    let bcastFrame = mkBcastDeauth bssid 1 7 4 1UL
+    let foreignFrame = mkBcastDeauth foreignBssid 2 7 4 1UL
+    let ch = Channel.make Band.B5G 36
+    let rxInfo : RxInfo =
+        { Channel = ch; Rate = Legacy 6000; RssiDbm = -50; ChainRssiDbm = [| -50; -50 |]
+          NoiseDbm = -95; StartNs = 1_000_000L; AirtimeNs = 100_000L }
+
+    // 1. Intel Core/Radio.fs + Core/Sta.fs (both CC/AX FhBoot=false and FH FhBoot=true)
+    let checkIwl (label: string) (fh: bool) (cc: bool) (devId: int) =
+        let fwPath = Path.Combine(tmp, $"syn-bcast-deauth-{label}.ucode")
+        writeSyntheticUcode fwPath fh cc
+        let clock = TestClock()
+        let dma = MemDma(0x80000)
+        let host, _ = mkIwlHost dma
+        let opts = { WifiOptions.defaults with DeviceId = devId; Firmware = fwPath }
+        let ucode = Ucode.parse fwPath
+        let trans = Transport(opts, host, clock, ucode)
+        let fw = Firmware(opts, trans, ucode, fun _ _ -> ())
+        let env = Environment(clock, { new IMediumLog with member _.Log(_, _) = () }, { new IUplink with member _.Send _ = true }, "")
+        let radio = Radio(fw, env, staMac)
+        Ops.register fw radio
+        Sta.register fw radio
+        let rxQueueBase = 0x2000
+        let rxBufBase = 0x10000
+        trans.ConfigureRxQueue(0, uint64 rxQueueBase, 0x3000UL, 0x4000UL, 16)
+        for i in 0 .. 15 do Le.put64 dma.Mem (rxQueueBase + i * 8) (uint64 (rxBufBase + i * 4096))
+        trans.RxQueue(0).Widx <- 15
+        fw.Start()
+        let closedBefore = trans.RxQueue(0).Closed
+        let delivered = List<byte[] * int>()
+        let prevOnFrame = radio.OnFrame
+        radio.OnFrame <- fun (fr, info, macId) ->
+            delivered.Add(Array.copy fr, macId)
+            prevOnFrame (fr, info, macId)
+        radio.Vifs.[0] <- { Id = 0; Type = 2; Addr = staMac; FilterFlags = 0u; Assoc = true; Aid = 1; Bssid = bssid }
+        radio.Home <- Some ch
+        let ir = radio.Port.Radio
+        let noAckBcast = not (ir.WouldAck(ReadOnlySpan Mac.broadcast))
+        // Receive matching BSS broadcast DEAUTH outside scan
+        ir.Receive(bcastFrame, rxInfo)
+        let directOk =
+            delivered.Count = 1 &&
+            snd delivered.[0] = 0 &&
+            eqBytes (fst delivered.[0]) bcastFrame
+        // Verify STA RX descriptor in queue 0 carries the intact 44-byte MPDU (un-decrypted)
+        let rxqOk =
+            if fh then trans.RxQueue(0).Closed >= closedBefore + 1
+            else
+                let slotOff = rxBufBase + (closedBefore % 16) * 4096
+                let buf = dma.Mem.[slotOff .. slotOff + 4095]
+                let descOff = if cc then 48 else 64
+                let cmdId = int buf.[4]
+                let mpduLen = int (Le.u16 buf 8)
+                let status = Le.u32 buf 20
+                trans.RxQueue(0).Closed = closedBefore + 1 &&
+                cmdId = 0xc1 &&
+                mpduLen = bcastFrame.Length &&
+                (status &&& RxDesc.CRC_OK) <> 0u &&
+                (status &&& RxDesc.DECRYPTED) = 0u &&
+                eqBytes buf.[8 + descOff .. 8 + descOff + bcastFrame.Length - 1] bcastFrame
+        // Foreign BSS broadcast DEAUTH must be filtered out
+        delivered.Clear()
+        ir.Receive(foreignFrame, rxInfo)
+        let foreignDropped = delivered.Count = 0
+        // Matching BSS broadcast DEAUTH must still pass during an active scan on the same channel
+        let job : ScanJob =
+            { Uid = 1u; Channels = [ ch, 0u ]; Ssids = [ [||] ]
+              Template = ([||], (0, 0), [| (0, 0); (0, 0); (0, 0) |], (0, 0))
+              ActiveDwellMs = 20; PassiveDwellMs = 20; ForcePassive = true; MacId = 0 }
+        radio.StartScan job
+        ir.Receive(bcastFrame, rxInfo)
+        let duringScanOk = delivered.Count = 1 && eqBytes (fst delivered.[0]) bcastFrame
+        radio.AbortScan() |> ignore
+        noAckBcast && directOk && rxqOk && foreignDropped && duringScanOk
+
+    let iwlCcOk = checkIwl "cc" false true 0x2723
+    let iwlFhOk = checkIwl "fh" true false 0x24F3
+
+    // 2. MediaTek MT7922 Mt7922/Core/Radio.fs + DataPath + StaPm -> WFDMA RX ring 2
+    let mtResult =
+        let clock = TestClock()
+        let dma = MemDma(0x80000)
+        let dmaPort =
+            { new IDmaPort with
+                member _.Read(a, b, o, l) = dma.Read(a, b, o, l)
+                member _.Write(a, b, o, l) = dma.Write(a, b, o, l) }
+        let wfdma = MtWfdma(dmaPort, (fun _ _ -> ()), (fun _ -> ()))
+        let opts = FakeWifi.Mt7922.MtOptions.defaults
+        let fw = MtFirmware(opts, clock, wfdma, staMac, (fun _ _ -> ()), (fun _ -> ()), ignore)
+        let radio = MtRadio(opts, clock, wfdma, fw, staMac, (fun _ _ -> ()), (fun _ -> ()))
+        let data = MtDataPath(opts, clock, wfdma, dmaPort, fw, radio, (fun _ _ -> ()), (fun _ -> ()))
+        let pm = MtStaPm(opts, clock, fw, radio, staMac, (fun _ _ -> ()), (fun _ -> ()))
+        radio.RxIntercept <- (fun f w a -> match data.Plain(f, w, a) with Some p -> pm.RxIntercept(p, (fun r -> data.Protect(r, w))) | None -> false)
+        radio.RxData <- data.RxData
+        let env = Environment(clock, { new IMediumLog with member _.Log(_, _) = () }, { new IUplink with member _.Send _ = true }, "")
+        radio.Attach env
+        // Setup WFDMA RX ring 0 (MCU events) and RX ring 2 (data/mgmt RXD)
+        let setupRxRing (ring: int) (descBase: int) (bufBase: int) (count: int) =
+            for i in 0 .. count - 1 do
+                let d = descBase + i * 16
+                Le.put32 dma.Mem d (uint32 (bufBase + i * 2048))
+                Le.put32 dma.Mem (d + 4) (2048u <<< 16)
+                Le.put32 dma.Mem (d + 8) 0u
+                Le.put32 dma.Mem (d + 12) 0u
+            let reg = 0x7c024500u + uint32 (0x10 * ring)
+            wfdma.Write(reg, uint32 descBase) |> ignore
+            wfdma.Write(reg + 4u, uint32 count) |> ignore
+            wfdma.Write(reg + 8u, uint32 (count - 1)) |> ignore
+        setupRxRing 0 0x1000 0x10000 8
+        setupRxRing 2 0x2000 0x20000 8
+        wfdma.Write(0x7c024208u, 5u) |> ignore
+        // Boot MT7922 firmware into Running via minimal ROM command sequence
+        let mkLegacy (cid: int) (extCid: int) (setQ: int) (seq: int) (payload: byte[]) =
+            let total = 64 + payload.Length
+            let p = Array.zeroCreate<byte> total
+            Le.put32 p 0 (uint32 total ||| (2u <<< 23) ||| (0x20u <<< 25))
+            Le.put32 p 4 (1u <<< 16)
+            Le.put16 p 32 (total - 32)
+            Le.put16 p 34 0x8000
+            p.[36] <- byte cid
+            p.[37] <- 0xa0uy
+            p.[38] <- byte setQ
+            p.[39] <- byte seq
+            p.[41] <- byte extCid
+            Buffer.BlockCopy(payload, 0, p, 64, payload.Length)
+            p
+        let dlReq = IwlLe().U32(0x00200000u).U32(64u).U32(0x80000000u).ToArray()
+        fw.WfsysReset true
+        fw.OnMcuPacket(17, mkLegacy 0x01 0 3 1 dlReq)
+        fw.OnMcuPacket(16, Array.zeroCreate 64)
+        fw.OnMcuPacket(17, mkLegacy 0x02 0 3 2 (IwlLe().U32(1u).U32(0x00200000u).ToArray()))
+        clock.Advance(200_000_000L)
+        // Enable MAC radio (EXT MAC_INIT_CTRL 0x46) so Retune() tunes to the BSS channel.
+        fw.OnMcuPacket(17, mkLegacy 0xed 0x46 1 3 [| 1uy; 0uy; 0uy; 0uy |])
+        clock.Advance(10_000_000L)
+        // Configure connected BSS with beacon filter active and rxFilter = 0 (no otherBss, no control)
+        // plus RFCR DROP_OTHER_BEACON (bit 11) set.
+        let b = fw.Bss.[0]
+        b.Active <- true
+        b.ConnState <- 0
+        b.Bssid <- Array.copy bssid
+        b.Band <- 1
+        b.Channel <- 36
+        b.BcnFilter <- true
+        fw.Owns.[0].Active <- true
+        fw.Owns.[0].Addr <- Array.copy staMac
+        let rfcrCmd : MtCmd =
+            { Uni = false; Cid = 0x0a; ExtCid = 0; Seq = 3; SetQuery = 1; S2d = 0; Option = 0
+              Payload = IwlLe().Zero(4).U8(2).Zero(3).U32(0u).U32(1u <<< 11).U8(1).ToArray() }
+        radio.OnCe rfcrCmd |> ignore
+        radio.Retune()
+        let ir = radio :> IRadio
+        let noAckBcast = not (ir.WouldAck(ReadOnlySpan Mac.broadcast))
+        let didxBefore = int wfdma.Rx.[2].Didx
+        ir.Receive(bcastFrame, rxInfo)
+        let didxAfter = int wfdma.Rx.[2].Didx
+        // Read pushed RXD from RX ring 2 buffer 0
+        let bufOff = 0x20000 + didxBefore * 2048
+        let d0 = Le.u32 dma.Mem bufOff
+        let d1 = Le.u32 dma.Mem (bufOff + 4)
+        let d3 = Le.u32 dma.Mem (bufOff + 12)
+        let pktType = (d0 >>> 27) &&& 0x1Fu
+        let totalLen = int (d0 &&& 0xFFFFu)
+        let secMode = (d1 >>> 16) &&& 0x1Fu
+        let secDone = (d1 &&& (1u <<< 31)) <> 0u
+        let hasG1 = (d1 &&& (1u <<< 11)) <> 0u
+        let hasG4 = (d1 &&& (1u <<< 14)) <> 0u
+        let addrType = (d3 >>> 16) &&& 3u
+        let rxdLen = 24 + 8 + 8
+        let payloadOk =
+            totalLen = rxdLen + bcastFrame.Length &&
+            eqBytes dma.Mem.[bufOff + rxdLen .. bufOff + totalLen - 1] bcastFrame
+        let rxRingOk =
+            fw.Running && didxAfter = didxBefore + 1 &&
+            pktType = 2u && addrType = 3u && secMode = 0u &&
+            not secDone && not hasG1 && not hasG4 && payloadOk
+        // Foreign BSS broadcast DEAUTH must be dropped when otherBss=false and connected
+        ir.Receive(foreignFrame, rxInfo)
+        let foreignDropped = int wfdma.Rx.[2].Didx = didxAfter
+        (noAckBcast && rxRingOk && foreignDropped),
+            $"fwRun={fw.Running} tuned={radio.Tuned.IsSome} didx={didxBefore}->{didxAfter} pkt={pktType} at={addrType} sec={secMode} len={totalLen} pay={payloadOk} noAck={noAckBcast} forDrop={foreignDropped}"
+
+    let mtOk, mtMsg = mtResult
+    check "radio-bcast-deauth-delivery"
+        (iwlCcOk && iwlFhOk && mtOk)
+        $"iwlCc={iwlCcOk} iwlFh={iwlFhOk} mt7922=({mtMsg})"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -5022,6 +5242,7 @@ let main _ =
         testWpaMixedAkm2And6Selection ()
         testWpaPsk256BipCmacBroadcastDeauthReject ()
         testApBcastDeauthFaultControls tmp
+        testRadioBcastDeauthDelivery tmp
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
