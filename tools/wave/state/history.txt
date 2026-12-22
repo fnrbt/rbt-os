@@ -47,7 +47,7 @@ LANDED    J2-4K/1214-224324-3235655
 LANDED    G1b/1214-224357-3248882
 LANDED    R/1214-224529-3277285
 LANDED    G2/1214-224850-3331594
-REJECTED  G5/1214-224148-3210211  conflict (applied after earlier sets): fakegpu/harness/linux_verdict.py: 3-way merge conflict  [/home/dave/Dev/fsc/.cache/wave/waves/1214-225210/conflicts/G5]
+REJECTED  G5/1214-224148-3210211  conflict (applied after earlier sets): models/gpu/harness/linux_verdict.py: 3-way merge conflict  [/home/dave/Dev/fsc/.cache/wave/waves/1214-225210/conflicts/G5]
 
 == 1214-233440
 wave 1214-233440   2026-12-15 00:41:41   67.0 min   baseline acb75bf036870646 -> f1eceae3d5cb58d4

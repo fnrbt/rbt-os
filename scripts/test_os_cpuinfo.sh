@@ -4,7 +4,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 EFI=${OS_EFI:-${B_PIN_EFI:?run with a pinned native EFI or set OS_EFI}}
-QEMU=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 WORKDIR=${WORKDIR:-$ROOT/.cache/cpuinfo-$$}
 source "$ROOT/scripts/hostfiles.sh"
 mkdir -p "$WORKDIR/esp/EFI/BOOT"

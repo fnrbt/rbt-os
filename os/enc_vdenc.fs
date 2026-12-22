@@ -3,7 +3,7 @@ module EncVdenc
 
 // Gen12 ADL-S low-power AVC: one CABAC slice per picture, constant QP,
 // one short-term reference. Packet layout/order from Gen12 iHD CQP I/P
-// programming and fakegpu/Core/Media/Vdbox.fs. No HuC BRC or SFC needed.
+// programming and models/gpu/Core/Media/Vdbox.fs. No HuC BRC or SFC needed.
 // CPU writes only NV12 pixels and AVC headers; VCS writes all slice data.
 [<Struct; RawOverlay>]
 type private VdSession =

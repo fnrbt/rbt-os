@@ -7,7 +7,7 @@ mode=${1:-linux}
 : "${B_PIN_DIR:?use tools/build/b run}" "${MODROOT:?}" "${VMLINUZ:?}"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
-qemu=${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 [[ -x $qemu ]]
 scratch=${WORKDIR:-$root/.cache}
 mkdir -p "$scratch"

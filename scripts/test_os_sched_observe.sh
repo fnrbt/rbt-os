@@ -4,7 +4,7 @@ set -euo pipefail
 export LC_ALL=C
 R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${B_PIN_DIR:?run this test under tools/build/b run}"
-qemu=${QEMU_BIN:-$R/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$R/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 source "$R/scripts/hostfiles.sh"
 source "$R/scripts/rbt_stress_efi.sh"
 work=$(mktemp -d "$B_PIN_DIR/sched-observe.XXXXXX")

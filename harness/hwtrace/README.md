@@ -20,7 +20,7 @@ template for the next device, for example an Intel GPU on a future test machine.
 ## How a trace is taken
 
 1. **Guest.** Use the same kernel and modules as the matching model oracle (here
-   the host's 7.0 kernel, as in `fakewifi/harness/run_iwl.sh`), so the real and
+   the host's 7.0 kernel, as in `models/wifi/harness/run_iwl.sh`), so the real and
    emulated traces come from the same driver code:
    ```
    bash harness/hwtrace/mk_initrd.sh ax200.cpio.gz harness/hwtrace/guest/iwlwifi.profile 7.0.0-48-generic
@@ -128,7 +128,7 @@ on those shared mechanisms:
 | 9 | CSR_GIO_REG | 0x001f0046 (link/L0s state) | 0 | open: should follow the PCIe link state |
 | 10 | CSR_MAC_SHADOW_REG_CTRL reset value | 0x802fffff | 0 | open |
 | 11 | CSR_MAC_ADDR*_STRAP | 0xd55555d5 (unprogrammed) | 0 | open (both are rejected by the driver, so it falls back to OTP either way) |
-| 12 | ALIVE latency | 45.6 ms (cc-a0, no IML) | IML 2 ms + ALIVE 15 ms | **changed (derived)**: IML 25 ms (the driver's AX210 comment says 20-30 ms) + 20 ms, so ALIVE comes ~45 ms after CPU_INIT_RUN (see fakewifi/DERIVED.md) |
+| 12 | ALIVE latency | 45.6 ms (cc-a0, no IML) | IML 2 ms + ALIVE 15 ms | **changed (derived)**: IML 25 ms (the driver's AX210 comment says 20-30 ms) + 20 ms, so ALIVE comes ~45 ms after CPU_INIT_RUN (see models/wifi/DERIVED.md) |
 | 13 | IML spin | n/a (no IML) | the driver's time-bounded spin on HW_INT_CAUSES + LTR_LAST_MSG | driver behaviour: the read count scales with IML time and guest speed; LTR_LAST_MSG before IML is unsampled |
 
 Rows 4-11 are reset values. They do not change the driver's decisions today:

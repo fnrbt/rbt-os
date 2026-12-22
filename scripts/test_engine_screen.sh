@@ -15,7 +15,7 @@ fi
 [[ -s $ENGINE_PAGES ]] || { printf 'Missing engine pages: %s\n' "$ENGINE_PAGES" >&2; exit 2; }
 pages=$(realpath -- "$ENGINE_PAGES")
 source "$ROOT/scripts/hostfiles.sh"
-qemu=$(realpath -- "${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}")
+qemu=$(realpath -- "${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}")
 seconds=${TIMEOUT:-120}
 memory=${MEMORY:-512}
 

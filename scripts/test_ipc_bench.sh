@@ -43,7 +43,7 @@ fi
 efi=${OS_EFI:-${B_PIN_EFI:-}}
 [[ -s $efi ]] || fail "native EFI missing: $efi"
 [[ -r /dev/kvm && -w /dev/kvm ]] || fail 'KVM required for IPC samples (/dev/kvm not accessible)'
-qemu=${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 limit=${TIMEOUT:-90}
 [[ $limit =~ ^[1-9][0-9]*$ ]] || fail 'TIMEOUT must be a positive integer (seconds)'
 scratch=${WORKDIR:-$root/.cache}

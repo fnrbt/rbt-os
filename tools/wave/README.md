@@ -33,10 +33,10 @@ tools/wave/w rebase <overlay>               # 3-way update of the overlay to the
   count). New files are simply present. To delete a file, list its path in
   `<overlay>/.wave/delete`. `w checkout` copies files from the current baseline
   and records that baseline in `.wave/base`.
-* **Scope.** `os/`, `user/`, `fake*/`, `harness/`, `scripts/`, `tools/` except
+* **Scope.** `os/`, `user/`, `models/*/`, `harness/`, `scripts/`, `tools/` except
   `tools/wave/`, `gpu/`, `docs/`, `examples/` and root F# sources are in scope.
   Build output (`bin obj out __pycache__`), run and artifact dirs
-  (`runs dl build prefix prefixes`, `fakegpu/qemu/src`, `fakegpu/native/*`),
+  (`runs dl build prefix prefixes`, `models/gpu/qemu/src`, `models/gpu/native/*`),
   binaries (`.img .EFI .so .dll .o`) and files over 8 MB are not tracked.
   `submit` ignores out-of-scope files and lists them.
 * **Submission.** A submission stores each changed file as a (base sha, new sha)
@@ -79,7 +79,7 @@ changed.
 
 ## Submitting without a repo-rooted overlay
 
-    w submit T DIR --prefix fakegpu/Core     DIR mirrors fakegpu/Core/
+    w submit T DIR --prefix models/gpu/Core     DIR mirrors models/gpu/Core/
     w submit T - --patch my.patch            unified diff (-p1, a/ b/) against the shared tree
     w submit T DIR --patch extra.patch       both: the patch applies on top of DIR's files
 

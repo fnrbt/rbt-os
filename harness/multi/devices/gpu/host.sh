@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# gpu: the emulated Intel GPU (fsc-intel-gpu + fakegpu/Native model .so) at
+# gpu: the emulated Intel GPU (fsc-intel-gpu + models/gpu/Native model .so) at
 # 00:02.0 like a real iGPU.  DEV_ARG = a seed (stem of
-# fakegpu/harness/reference/seed_<stem>.json, or a path); empty = unseeded
+# models/gpu/harness/reference/seed_<stem>.json, or a path); empty = unseeded
 # (Linux) / gop_1024x768 (OS: the OS takes over a firmware handoff).
 # The seed's sink config and stolen size are applied; stolen memory goes at
 # the top of RAM below 4G (LOW_RAM_MB).
@@ -11,13 +11,13 @@ DEV_SLOT=02.0
 GPU_PLAT=""
 case "$DEV_ARG" in dg2|dg2:*) GPU_PLAT=dg2; DEV_ARG=${DEV_ARG#dg2}; DEV_ARG=${DEV_ARG#:} ;; esac
 DEV_KSITE='i915|drm|gpu/drm'
-GPU_MODEL_SO="${GPU_MODEL_SO:-$ROOT/fakegpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so}"
+GPU_MODEL_SO="${GPU_MODEL_SO:-$ROOT/models/gpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so}"
 
 gpu_seed() {
     local a=$DEV_ARG
     [[ -z "$a" && $MODE = os ]] && a=gop_1024x768
     [[ -z "$a" ]] && return 0
-    if [[ -r "$a" ]]; then echo "$a"; else echo "$ROOT/fakegpu/harness/reference/seed_$a.json"; fi
+    if [[ -r "$a" ]]; then echo "$a"; else echo "$ROOT/models/gpu/harness/reference/seed_$a.json"; fi
 }
 
 dev_check_available() {
@@ -33,7 +33,7 @@ dev_prepare() {
 
 dev_files() { [[ $MODE = linux ]] && echo "$DEV_DIR/drm_kms_probe bin/drm_kms_probe"; return 0; }
 dev_kmods() { echo i915; }
-# The canonical probe's i915 options (fakegpu/harness/run_linux_probe.sh).
+# The canonical probe's i915 options (models/gpu/harness/run_linux_probe.sh).
 # i915 module options.  Default: none -- i915 runs fully at its defaults
 # (GuC submission + SLPC, DMC, DC states, PSR, FBC, SAGV, reset policy as on
 # real hardware).  I915_ARGS_MODE=legacy restores the old workaround set
@@ -89,7 +89,7 @@ dev_qemu_args() {
 # (others are judged by the boot-wide kernel check); model lines only.
 dev_linux_check() {
     grep -a '\[vfio-fakegpu\]\|fsc-intel-gpu' "$QEMU_STDERR" >"$DEV_DIR/backend.log"
-    python3 "$ROOT/fakegpu/harness/linux_verdict.py" --qemu-log "$SERIAL_LOG" \
+    python3 "$ROOT/models/gpu/harness/linux_verdict.py" --qemu-log "$SERIAL_LOG" \
         --backend-log "$DEV_DIR/backend.log" --warn-filter "$DEV_KSITE" --json "$DEV_DIR/verdict.json"
 }
 

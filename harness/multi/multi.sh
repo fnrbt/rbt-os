@@ -6,7 +6,7 @@
 #
 # Each DEV is a hook directory (see harness/multi/README.md), looked up as
 #   harness/multi/devices/DEV/host.sh   (stock QEMU devices, the GPU)
-#   <ROOT>/*/multi/DEV/host.sh          (device tracks: fakenic/multi/nic, ...)
+#   <ROOT>/*/multi/DEV/host.sh          (device tracks: models/nic/multi/nic, ...)
 # The hooks are copied into the run dir first (runs never see a half-edited
 # hook).  For every device multi.sh asks its hook for QEMU args (at the
 # device's fixed PCI slot), guest kernel modules, initrd files and checks, then:
@@ -26,7 +26,7 @@
 # Exit: 0 all ran devices PASS (SKIPs allowed by default), 1 any FAIL, 77 nothing ran
 # (every device skipped), 2 usage.
 #
-# Env: WORKDIR (default fakegpu/runs/multi-<ts>-<pid>), MODE, MACHINE,
+# Env: WORKDIR (default models/gpu/runs/multi-<ts>-<pid>), MODE, MACHINE,
 #   MEMORY (MiB, default 1024), TIMEOUT (Linux, default 300), OS_TIMEOUT
 #   (default 90; a backstop: the OS phase stops 2 s (DONE_GRACE) after every
 #   device's dev_os_done regex -- defaults to OS_READY_RE (RBT dispatch) --
@@ -107,7 +107,7 @@ case "$MODE" in linux|os|both) ;; *) echo "multi: --mode linux|os|both" >&2; exi
 case "$MACHINE" in q35|pc) ;; *) echo "multi: --machine q35|pc" >&2; exit 2 ;; esac
 (( ${#DEVS[@]} )) || { echo "usage: $0 [--mode linux|os|both] [--machine q35|pc] DEV[:ARG]..." >&2; exit 2; }
 
-RUNS="${ROOT:?}/fakegpu/runs"
+RUNS="${ROOT:?}/models/gpu/runs"
 RUN="${WORKDIR:-$RUNS/multi-$(date +%m%d-%H%M%S)-$$}"
 mkdir -p -- "$RUN" || exit 2
 RUN="$(cd -- "$RUN" && pwd -P)" || exit 2
@@ -134,7 +134,7 @@ STOP_NOW_RE="${STOP_NOW_RE:-KERNEL PANIC|\[PANIC\]|\*\*\* system halted}"
 DONE_GRACE="${DONE_GRACE:-2}"
 POST_READY_MAX="${POST_READY_MAX:-10}"
 ICOUNT="${ICOUNT:-shift=1,sleep=off}"; [[ "$ICOUNT" = off ]] && ICOUNT=
-QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+QEMU_BIN="${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}"
 if [[ -z "${KVER:-}" ]]; then
     KVER=7.0.0-48-generic
     [[ -e /boot/vmlinuz-6.17.0-22-generic ]] && KVER=6.17.0-22-generic

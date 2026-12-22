@@ -23,8 +23,8 @@ fi
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 source "$ROOT/scripts/hostfiles.sh"
 : "${B_PIN_EFI:?run with tools/build/b run bash harness/hv/hv_fb.sh}"
-_hf VMLINUZ "$ROOT/fakegpu/runs/.kernel/vmlinuz-$KVER"
-W=${WORKDIR:-$ROOT/fakegpu/runs/hv-fb-$$}
+_hf VMLINUZ "$ROOT/models/gpu/runs/.kernel/vmlinuz-$KVER"
+W=${WORKDIR:-$ROOT/models/gpu/runs/hv-fb-$$}
 mkdir -p "$W/esp/EFI/BOOT"
 W=$(cd "$W" && pwd)
 rm -f "$W/boot-fb.ppm"
@@ -62,7 +62,7 @@ HV_TEST_SCRIPT="$W/draw.sh" bash "$ROOT/harness/hv/mkinitrd.sh" "$W/initrd.gz"
 sock="$(sock_dir "$W")/qmp.sock"
 log="$W/serial.log"
 : >"$log"
-qemu=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 B_VM_MEM=1024 "$ROOT/tools/build/b" vm --kvm --max 45 --tag hv-fb -- \
     "$qemu" -machine q35,accel=kvm -cpu host -m 1024 -smp 1 \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \

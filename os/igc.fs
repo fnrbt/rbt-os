@@ -4,7 +4,7 @@ module Igc
 // ============================================================================
 // Intel I225/I226 (igc) 2.5GbE driver.
 //
-// Register names: fakenic/regs/igc_regs.fs (shared with the emulated I226-V).
+// Register names: models/nic/regs/igc_regs.fs (shared with the emulated I226-V).
 // Init order follows Linux igc (igc_reset_hw_base, igc_init_hw_base,
 // igc_setup_copper_link, igc_configure_rx/tx, igc_configure_msix).
 //

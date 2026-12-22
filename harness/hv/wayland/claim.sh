@@ -46,7 +46,7 @@ while IFS= read -r module; do
     echo "$name" >> "$r/modules/load"
 done < "$work/modules"
 (cd "$r"; find . -print0 | cpio --null -o -H newc --quiet | gzip -n) > "$work/initrd.gz"
-qemu=${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 [[ -x $qemu ]] || { echo "missing pinned QEMU: $qemu" >&2; exit 1; }
 "$root/tools/build/b" vm --kvm --weight 1 --tag wayland-oracle -- \
     python3 -I "$dir/guest_oracle.py" "$qemu" "$VMLINUZ" "$work/initrd.gz" "$B_SOCK_DIR/wayland.sock" "$work/out"

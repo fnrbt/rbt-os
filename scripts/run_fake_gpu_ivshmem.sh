@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 OVMF="$OVMF_CODE"
-WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/fsc-ivshmem}"
+WORKDIR="${WORKDIR:-$ROOT/models/gpu/runs/fsc-ivshmem}"
 mkdir -p "$WORKDIR"
 EFI="$WORKDIR/fsc-fakegpu-ivshmem-BOOTX64.EFI"
 ESP="$WORKDIR/fsc-fakegpu-esp"

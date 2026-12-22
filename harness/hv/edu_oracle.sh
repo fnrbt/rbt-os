@@ -50,7 +50,7 @@ EOF
 chmod +x "$r/init"
 (cd "$r"; find . -print0 | cpio --null -o -H newc --quiet | gzip -n) > "$out/initrd.gz"
 trap 'rm -rf "$r" "$out/initrd.gz"' EXIT
-"$root/tools/build/b" vm --mem 512 --kvm --max 60 --tag edu-vfio -- timeout 60 "${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}" \
+"$root/tools/build/b" vm --mem 512 --kvm --max 60 --tag edu-vfio -- timeout 60 "${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}" \
     -machine q35,accel=kvm,kernel-irqchip=split -cpu host -smp 1 -m 512 -nodefaults \
     -no-reboot -display none -monitor none -serial "file:$out/serial.log" \
     -device "$unit" -device edu,addr=06.0,dma_mask=0xffffffffffffffff \

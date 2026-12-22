@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 source "$root/scripts/hostfiles.sh"
 efi=${OS_EFI:-${B_PIN_EFI:?run under tools/build/b with the EFI pin}}
-qemu=${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 work=${WORKDIR:?set WORKDIR to a unique absolute directory}
 mkdir -p "$work/esp/EFI/BOOT"
 install -m 0644 "$efi" "$work/esp/EFI/BOOT/BOOTX64.EFI"
@@ -30,7 +30,7 @@ if [[ ${B_KVM:-0} = 1 ]]; then accel=(-accel kvm -cpu host); fi
 # between selecting a free port and starting the listener.
 peerlog=$work/bulk_peer.log
 : > "$peerlog"
-python3 -I "$root/fakenic/harness/bulk_peer.py" 0 "$peerlog" &
+python3 -I "$root/models/nic/harness/bulk_peer.py" 0 "$peerlog" &
 peer=$!
 cleanup() {
     if [[ -n ${vm:-} ]]; then kill "$vm" 2>/dev/null || :; wait "$vm" 2>/dev/null || :; fi

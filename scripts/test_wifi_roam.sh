@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux driver oracle, followed by FSC association and real peer traffic.
-# B_PINS='efi qemu native:fakewifi/Native native:fakewifi/NativeMt7922 nonative' \
+# B_PINS='efi qemu native:models/wifi/Native native:models/wifi/NativeMt7922 nonative' \
 #     tools/build/b run bash scripts/test_wifi_roam.sh [oracle|native|all]
 set -euo pipefail
 R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -35,8 +35,8 @@ oracle() {
         grep -aqE "roam (PASS|OK) $strong -> $weak" "$W/linux-$dev/serial.log"
 }
 if [[ $phase != native ]]; then
-    oracle iwl fakewifi/harness/run_iwl.sh 'probe up scan wpa3 roam' & a=$!
-    oracle mt7922 fakewifi/Mt7922/harness/run_mt7922.sh 'probe up scan wpa2 wpa3 roam' & b=$!
+    oracle iwl models/wifi/harness/run_iwl.sh 'probe up scan wpa3 roam' & a=$!
+    oracle mt7922 models/wifi/Mt7922/harness/run_mt7922.sh 'probe up scan wpa2 wpa3 roam' & b=$!
     rc=0; wait "$a" || rc=1; wait "$b" || rc=1
     (( rc == 0 )) || exit "$rc"
 fi
@@ -49,11 +49,11 @@ native() (
     mkdir -p "$folder/os"
     log="$folder/os/serial.log"
     mon="$(sock_dir "$folder")/wifi-monitor.sock"
-    coproc PEER { exec python3 -I "$R/fakewifi/harness/wifi_peer.py" 0 "$folder/peer.log"; }
+    coproc PEER { exec python3 -I "$R/models/wifi/harness/wifi_peer.py" 0 "$folder/peer.log"; }
     local peer=$PEER_PID
     trap 'if [[ -n $ctl ]]; then kill "$ctl" 2>/dev/null || :; wait "$ctl" 2>/dev/null || :; fi; kill "$peer" 2>/dev/null || :; wait "$peer" 2>/dev/null || :; rm -f "$mon"' EXIT
     read -r port <&"${PEER[0]}"
-    WIFI_CTL_WAIT_FOR_VM=1 python3 -I "$R/fakewifi/Mt7922/harness/mt7922_ctl.py" "$folder/os/serial.raw" "$mon" "wifi_$dev" "$folder/ctl.log" & ctl=$!
+    WIFI_CTL_WAIT_FOR_VM=1 python3 -I "$R/models/wifi/Mt7922/harness/mt7922_ctl.py" "$folder/os/serial.raw" "$mon" "wifi_$dev" "$folder/ctl.log" & ctl=$!
     local steps="scan connect:fsc-wpa2:fsc-passphrase dhcp tcp:$port disconnect connect:fsc-wpa3:fsc-sae-password dhcp ping:3"
     steps+=" ctl:ap_fsc-wpa3_deauth-unprot sleep:600 tcp:$port disconnect"
     steps+=" connect:fsc-roam:fsc-sae-password dhcp status tcp:$port ctl:ap_${strong}_off wait:roaming wait:connected status tcp:$port"

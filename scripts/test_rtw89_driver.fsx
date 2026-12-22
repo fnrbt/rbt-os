@@ -1,8 +1,8 @@
-#load "../fakertw89/Core/Rtw89Regs.fs"
-#load "../fakertw89/Core/Rtw89Pci.fs"
-#load "../fakertw89/Core/Rtw89Mac.fs"
-#load "../fakertw89/Core/Rtw89Fw.fs"
-#load "../fakertw89/Core/Rtw89Device.fs"
+#load "../models/rtw89/Core/Rtw89Regs.fs"
+#load "../models/rtw89/Core/Rtw89Pci.fs"
+#load "../models/rtw89/Core/Rtw89Mac.fs"
+#load "../models/rtw89/Core/Rtw89Fw.fs"
+#load "../models/rtw89/Core/Rtw89Device.fs"
 #load "../os/rtw89.fs"
 
 open System

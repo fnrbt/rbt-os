@@ -5,7 +5,7 @@
   "tests": [
    "bash harness/multi/multi.sh --mode linux gem",
    "bash harness/multi/multi.sh --mode linux gem:adlp",
-   "env MEMORY=6144 TIMEOUT=1500 bash harness/multi/multi.sh --mode linux igt:fakegpu/multi/gem/igt_bigmem.txt"
+   "env MEMORY=6144 TIMEOUT=1500 bash harness/multi/multi.sh --mode linux igt:models/gpu/multi/gem/igt_bigmem.txt"
   ]
  },
  "L": {
@@ -26,14 +26,14 @@
   "id": "1214-225905-3532984",
   "wave": "1214-233440",
   "tests": [
-   "bash fakegpu/harness/tc_hotplug.sh"
+   "bash models/gpu/harness/tc_hotplug.sh"
   ]
  },
  "I": {
   "id": "1214-224036-3191105",
   "wave": "1214-225210",
   "tests": [
-   "fakenic/multi/nic/os_gate.sh"
+   "models/nic/multi/nic/os_gate.sh"
   ]
  },
  "P": {
@@ -57,31 +57,31 @@
   "id": "1214-235015-4149470",
   "wave": "1215-005724",
   "tests": [
-   "fakehid/osdev/wave_test.sh",
-   "fakehid/multi/ec/wave_test.sh"
+   "models/hid/osdev/wave_test.sh",
+   "models/hid/multi/ec/wave_test.sh"
   ]
  },
  "Q": {
   "id": "1214-231423-3780961",
   "wave": "1214-233440",
   "tests": [
-   "bash fakegpu/qemu/test/gate_smokes.sh"
+   "bash models/gpu/qemu/test/gate_smokes.sh"
   ]
  },
  "W": {
   "id": "1214-231435-3782561",
   "wave": "1214-233440",
   "tests": [
-   "bash fakeusb/harness/wave_test.sh"
+   "bash models/usb/harness/wave_test.sh"
   ]
  },
  "G1": {
   "id": "1214-224346-3244588",
   "wave": "1214-225210",
   "tests": [
-   "bash fakegpu/harness/sink_roundtrip.sh",
-   "WORKDIR=fakegpu/runs/wave-G1-kms-hp-$$ TIMEOUT=600 GUEST_TIMEOUT=500 harness/multi/multi.sh --mode linux kms:hotplug,sink=dp:3840x2160,swap=dp:1280x720",
-   "WORKDIR=fakegpu/runs/wave-G1-kms-mx-$$ TIMEOUT=600 GUEST_TIMEOUT=500 harness/multi/multi.sh --mode linux kms:matrix,sink=hdmi:3840x2160"
+   "bash models/gpu/harness/sink_roundtrip.sh",
+   "WORKDIR=models/gpu/runs/wave-G1-kms-hp-$$ TIMEOUT=600 GUEST_TIMEOUT=500 harness/multi/multi.sh --mode linux kms:hotplug,sink=dp:3840x2160,swap=dp:1280x720",
+   "WORKDIR=models/gpu/runs/wave-G1-kms-mx-$$ TIMEOUT=600 GUEST_TIMEOUT=500 harness/multi/multi.sh --mode linux kms:matrix,sink=hdmi:3840x2160"
   ]
  },
  "A": {
@@ -97,7 +97,7 @@
   "id": "1214-231607-3805516",
   "wave": "1214-233440",
   "tests": [
-   "bash fakegpu/harness/linux_verdict_allow_hang_test.sh"
+   "bash models/gpu/harness/linux_verdict_allow_hang_test.sh"
   ]
  },
  "V": {
@@ -111,33 +111,33 @@
   "id": "1214-224250-3228496",
   "wave": "1214-225210",
   "tests": [
-   "NAME=s-dp1080 EXTRA_MODEL_ARGS=\"--ext-sink dp:1920x1080\" bash fakegpu/harness/accept_modeset.sh",
-   "NAME=p-tc1 EXTRA_MODEL_ARGS=\"--platform adl-p --ext-sink dp:1920x1080 --ext-port tc1 --tc-mode dp-alt\" bash fakegpu/harness/accept_modeset.sh",
-   "NAME=hp-s EXTRA_MODEL_ARGS=\"--ext-sink dp:1920x1080\" CTL_SCRIPT=fakegpu/harness/reference/j2/hp2.ctl DONE_RE_CTL=\"plugged: pipe B lit \\\\(#5\\\\)|KERNEL PANIC\" TIMEOUT=150 bash fakegpu/harness/accept_modeset.sh",
-   "NAME=hp-p-tc1 EXTRA_MODEL_ARGS=\"--platform adl-p --ext-sink dp:1920x1080 --ext-port tc1 --tc-mode dp-alt\" CTL_SCRIPT=fakegpu/harness/reference/j2/hp-tc.ctl DONE_RE_CTL=\"retrained \\\\(#3\\\\)|FAILED|KERNEL PANIC\" TIMEOUT=150 bash fakegpu/harness/accept_modeset.sh"
+   "NAME=s-dp1080 EXTRA_MODEL_ARGS=\"--ext-sink dp:1920x1080\" bash models/gpu/harness/accept_modeset.sh",
+   "NAME=p-tc1 EXTRA_MODEL_ARGS=\"--platform adl-p --ext-sink dp:1920x1080 --ext-port tc1 --tc-mode dp-alt\" bash models/gpu/harness/accept_modeset.sh",
+   "NAME=hp-s EXTRA_MODEL_ARGS=\"--ext-sink dp:1920x1080\" CTL_SCRIPT=models/gpu/harness/reference/j2/hp2.ctl DONE_RE_CTL=\"plugged: pipe B lit \\\\(#5\\\\)|KERNEL PANIC\" TIMEOUT=150 bash models/gpu/harness/accept_modeset.sh",
+   "NAME=hp-p-tc1 EXTRA_MODEL_ARGS=\"--platform adl-p --ext-sink dp:1920x1080 --ext-port tc1 --tc-mode dp-alt\" CTL_SCRIPT=models/gpu/harness/reference/j2/hp-tc.ctl DONE_RE_CTL=\"retrained \\\\(#3\\\\)|FAILED|KERNEL PANIC\" TIMEOUT=150 bash models/gpu/harness/accept_modeset.sh"
   ]
  },
  "J2-4K": {
   "id": "1214-224324-3235655",
   "wave": "1214-225210",
   "tests": [
-   "bash fakegpu/harness/reference/j2/claim_hdmi4k.sh"
+   "bash models/gpu/harness/reference/j2/claim_hdmi4k.sh"
   ]
  },
  "G1b": {
   "id": "1214-224357-3248882",
   "wave": "1214-225210",
   "tests": [
-   "WORKDIR=fakegpu/runs/wave-G1b-cp-dp-$$ TIMEOUT=900 GUEST_TIMEOUT=800 harness/multi/multi.sh --mode linux igt:kms_content_protection@legacy+kms_content_protection@atomic+kms_content_protection@atomic-dpms+kms_content_protection@lic-type-0+kms_content_protection@legacy-hdcp14+kms_content_protection@atomic-hdcp14+kms_content_protection@srm+kms_content_protection@uevent,sink=dp:1920x1080",
-   "WORKDIR=fakegpu/runs/wave-G1b-cp-hdmi-$$ TIMEOUT=900 GUEST_TIMEOUT=800 harness/multi/multi.sh --mode linux igt:kms_content_protection@legacy+kms_content_protection@atomic+kms_content_protection@atomic-dpms+kms_content_protection@lic-type-0+kms_content_protection@legacy-hdcp14+kms_content_protection@atomic-hdcp14+kms_content_protection@srm+kms_content_protection@uevent,sink=hdmi:1920x1080",
-   "WORKDIR=fakegpu/runs/wave-G1b-dsc-$$ TIMEOUT=900 GUEST_TIMEOUT=800 harness/multi/multi.sh --mode linux igt:kms_dsc@dsc-basic+kms_dsc@dsc-with-bpc+kms_dsc@dsc-with-formats,platform=adl-p,sink=dp:3840x2160,knobs=dsc=1"
+   "WORKDIR=models/gpu/runs/wave-G1b-cp-dp-$$ TIMEOUT=900 GUEST_TIMEOUT=800 harness/multi/multi.sh --mode linux igt:kms_content_protection@legacy+kms_content_protection@atomic+kms_content_protection@atomic-dpms+kms_content_protection@lic-type-0+kms_content_protection@legacy-hdcp14+kms_content_protection@atomic-hdcp14+kms_content_protection@srm+kms_content_protection@uevent,sink=dp:1920x1080",
+   "WORKDIR=models/gpu/runs/wave-G1b-cp-hdmi-$$ TIMEOUT=900 GUEST_TIMEOUT=800 harness/multi/multi.sh --mode linux igt:kms_content_protection@legacy+kms_content_protection@atomic+kms_content_protection@atomic-dpms+kms_content_protection@lic-type-0+kms_content_protection@legacy-hdcp14+kms_content_protection@atomic-hdcp14+kms_content_protection@srm+kms_content_protection@uevent,sink=hdmi:1920x1080",
+   "WORKDIR=models/gpu/runs/wave-G1b-dsc-$$ TIMEOUT=900 GUEST_TIMEOUT=800 harness/multi/multi.sh --mode linux igt:kms_dsc@dsc-basic+kms_dsc@dsc-with-bpc+kms_dsc@dsc-with-formats,platform=adl-p,sink=dp:3840x2160,knobs=dsc=1"
   ]
  },
  "R": {
   "id": "1215-002954-438467",
   "wave": "1215-005724",
   "tests": [
-   "WORKDIR=$PWD/fakegpu/runs/R-prov bash harness/multi/multi.sh --mode linux nosuchdev; grep -q \"kind       wave-candidate\" fakegpu/runs/R-prov/provenance.txt",
+   "WORKDIR=$PWD/models/gpu/runs/R-prov bash harness/multi/multi.sh --mode linux nosuchdev; grep -q \"kind       wave-candidate\" models/gpu/runs/R-prov/provenance.txt",
    "bash harness/multi/multi.sh --mode linux gpu",
    "OS_KVM_WHERE=local SMP=1 bash scripts/os_kvm.sh; test $? -le 1"
   ]
@@ -177,9 +177,9 @@
   "id": "1215-005058-582173",
   "wave": "1215-005724",
   "tests": [
-   "env NAME=claim-r8125-msix BULK_MB=4 tools/build/b run bash fakenic/rtl8125/harness/run_r8125.sh",
-   "env NAME=claim-r8125-q35-msi MACHINE=q35 IRQ=msi BULK_MB=4 tools/build/b run bash fakenic/rtl8125/harness/run_r8125.sh",
-   "env NAME=claim-r8125-intx IRQ=intx BULK_MB=4 tools/build/b run bash fakenic/rtl8125/harness/run_r8125.sh"
+   "env NAME=claim-r8125-msix BULK_MB=4 tools/build/b run bash models/nic/rtl8125/harness/run_r8125.sh",
+   "env NAME=claim-r8125-q35-msi MACHINE=q35 IRQ=msi BULK_MB=4 tools/build/b run bash models/nic/rtl8125/harness/run_r8125.sh",
+   "env NAME=claim-r8125-intx IRQ=intx BULK_MB=4 tools/build/b run bash models/nic/rtl8125/harness/run_r8125.sh"
   ]
  },
  "K2": {
@@ -194,7 +194,7 @@
   "id": "1214-233513-3985853",
   "wave": "1215-005724",
   "tests": [
-   "bash fakewifi/harness/claim_ab.sh"
+   "bash models/wifi/harness/claim_ab.sh"
   ]
  },
  "J3": {
@@ -208,9 +208,9 @@
   "id": "1215-000629-153804",
   "wave": "1215-005724",
   "tests": [
-   "WORKDIR=fakegpu/runs/wave-G1c-kmss-$$ harness/multi/multi.sh --mode linux --machine q35 igt:kms",
-   "WORKDIR=fakegpu/runs/wave-G1c-kmsp-$$ harness/multi/multi.sh --mode linux --machine q35 igt:kms,platform=adl-p",
-   "WORKDIR=fakegpu/runs/wave-G1c-susp-$$ harness/multi/multi.sh --mode linux --machine q35 igt:kms_pipe_crc_basic@suspend-read-crc,sink=dp:1920x1080"
+   "WORKDIR=models/gpu/runs/wave-G1c-kmss-$$ harness/multi/multi.sh --mode linux --machine q35 igt:kms",
+   "WORKDIR=models/gpu/runs/wave-G1c-kmsp-$$ harness/multi/multi.sh --mode linux --machine q35 igt:kms,platform=adl-p",
+   "WORKDIR=models/gpu/runs/wave-G1c-susp-$$ harness/multi/multi.sh --mode linux --machine q35 igt:kms_pipe_crc_basic@suspend-read-crc,sink=dp:1920x1080"
   ]
  },
  "B2": {
@@ -238,7 +238,7 @@
   "id": "1215-004907-565017",
   "wave": "1215-005724",
   "tests": [
-   "TESTS=\"probe up scan scan6g reload\" NAME=wave bash fakewifi/Mt7922/harness/run_mt7922.sh"
+   "TESTS=\"probe up scan scan6g reload\" NAME=wave bash models/wifi/Mt7922/harness/run_mt7922.sh"
   ]
  }
 }

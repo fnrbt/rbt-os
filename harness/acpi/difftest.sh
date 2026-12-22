@@ -7,7 +7,7 @@
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$H/../.." && pwd)
-W=${WORKDIR:-$ROOT/fakegpu/runs/acpi-diff-$$}
+W=${WORKDIR:-$ROOT/models/gpu/runs/acpi-diff-$$}
 mkdir -p "$W/tmp"
 export H ROOT W
 export TMPDIR="$(cd "$W/tmp" && pwd)"

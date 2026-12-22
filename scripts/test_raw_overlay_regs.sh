@@ -3,9 +3,9 @@
 # The host prelude must supply the marker exactly once, even after merging sets.
 set -u
 R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-F=$R/fakegpu/regs/intel_regs.fs
+F=$R/models/gpu/regs/intel_regs.fs
 fail=0
-if [[ $(grep -c '^type RawOverlayAttribute(' "$R/fakegpu/regs/HostPrelude.fs") != 1 ]]; then
+if [[ $(grep -c '^type RawOverlayAttribute(' "$R/models/gpu/regs/HostPrelude.fs") != 1 ]]; then
     echo "FAIL: expected exactly one RawOverlayAttribute in HostPrelude.fs"
     fail=1
 fi

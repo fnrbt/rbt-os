@@ -19,7 +19,7 @@ EFI=$(B_ROOT="$R" B_EFI_COMPILER=rbt "$B" path efi --files-from "$W/files.txt")
 mkdir -p "$W/esp/EFI/BOOT"
 cp "$EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
 source "$R/scripts/hostfiles.sh"
-QEMU=${QEMU_BIN:-$R/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$R/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 limit=${TIMEOUT:-30}
 rc=0
 # Time only the VM, not pin/build or slot acquisition. -cpu max exposes RDRAND.

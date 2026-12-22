@@ -19,7 +19,7 @@ tools/build/b build rbtc so efi    # several at once ("comp key path" per line)
 tools/build/b warm                # background build of rbtc efi coretests regscheck; returns at once
 tools/build/b run CMD ARGS...     # pinned run (below)
 tools/build/b publish so          # build the .so from source, then atomically replace the legacy .so
-tools/build/b publish qemu        # build QEMU from source, then point fakegpu/qemu/prefix at it (symlink swap)
+tools/build/b publish qemu        # build QEMU from source, then point models/gpu/qemu/prefix at it (symlink swap)
 tools/build/b status              # current keys, builds in progress, running pinned runs
 tools/build/b gc [--keep N] [--dry-run] [--runs-older-than DAYS]
 ```
@@ -30,12 +30,12 @@ Components:
 |---|---|---|---|
 | `rbtc` | pinned compiler revision and build recipe | .NET build | RBT compiler |
 | `osimg` | linker project and encoder sources | .NET build | `osimg.dll` |
-| `so` | `fakegpu/Core` (not Tests/Replay), `fakegpu/Native` sources | `dotnet publish -c Release -r linux-x64` (NativeAOT) | `libfakegpu_model.so` |
-| `coretests` | `fakegpu/Core` incl. Tests | `dotnet build` | `out/FakeGpu.Core.Tests.dll` |
-| `regscheck` | `fakegpu/regs` | `dotnet build` | `out/RegsCheck.dll` |
-| `qemu` | `fakegpu/qemu/{build.sh,qemu-version.sh,patches,device,abi,stub}`, ABI header, gcc version | a snapshot of **the owner's `build.sh`**, run in a private incremental work tree (`KEEP_SRC=1` when version, patches and build.sh are unchanged) | `prefix/bin/qemu-system-x86_64` |
-| `native:<dir>` | any NativeAOT shared-library project in `<dir>` (e.g. `native:fakenic/Native`, `native:fakehid/Native`): its sources, its `ProjectReference`s (followed, with `$(Prop)` defaults resolved), and out-of-dir `<Compile Include="../x.fs">` items; sub-projects such as Tests/ are excluded | `dotnet publish -c Release -r linux-x64` | `<AssemblyName>.so` |
-| `igt` | everything in `fakegpu/igt/` except `work/` (G1's `build.sh` pins the IGT tag and .deb versions itself), gcc and dpkg arch | `fakegpu/igt/build.sh WORK OUT`; WORK is a persistent private sysroot at `.cache/b/work/igt` (locked; `gc --drop-work` drops it) | `out/MANIFEST.txt` (OUT = the initrd overlay: `usr/libexec/igt-gpu-tools/`, libs, data) |
+| `so` | `models/gpu/Core` (not Tests/Replay), `models/gpu/Native` sources | `dotnet publish -c Release -r linux-x64` (NativeAOT) | `libfakegpu_model.so` |
+| `coretests` | `models/gpu/Core` incl. Tests | `dotnet build` | `out/FakeGpu.Core.Tests.dll` |
+| `regscheck` | `models/gpu/regs` | `dotnet build` | `out/RegsCheck.dll` |
+| `qemu` | `models/gpu/qemu/{build.sh,qemu-version.sh,patches,device,abi,stub}`, ABI header, gcc version | a snapshot of **the owner's `build.sh`**, run in a private incremental work tree (`KEEP_SRC=1` when version, patches and build.sh are unchanged) | `prefix/bin/qemu-system-x86_64` |
+| `native:<dir>` | any NativeAOT shared-library project in `<dir>` (e.g. `native:models/nic/Native`, `native:models/hid/Native`): its sources, its `ProjectReference`s (followed, with `$(Prop)` defaults resolved), and out-of-dir `<Compile Include="../x.fs">` items; sub-projects such as Tests/ are excluded | `dotnet publish -c Release -r linux-x64` | `<AssemblyName>.so` |
+| `igt` | everything in `models/gpu/igt/` except `work/` (G1's `build.sh` pins the IGT tag and .deb versions itself), gcc and dpkg arch | `models/gpu/igt/build.sh WORK OUT`; WORK is a persistent private sysroot at `.cache/b/work/igt` (locked; `gc --drop-work` drops it) | `out/MANIFEST.txt` (OUT = the initrd overlay: `usr/libexec/igt-gpu-tools/`, libs, data) |
 | `efi` | compiler and linker keys, native prelude and ordered source manifest | `rbtc --kernel` then `osimg` | `BOOTX64.EFI` |
 
 **Project references.** The inputs of `so`, `coretests`, `regscheck` and
@@ -43,7 +43,7 @@ Components:
 `bin obj out test` and sub-projects such as Tests/ that have their own
 `.fsproj`), plus every explicit `Include` item, plus the same again for each
 `ProjectReference`, followed transitively. This includes references outside the
-repo, one level up, such as `fakegpu/Core` referencing
+repo, one level up, such as `models/gpu/Core` referencing
 `/home/dave/Dev/gpu/src/Intel/Gpu.Intel.fsproj`. Those files are part of the key
 and are copied into the build snapshot at the matching relative place. Absolute
 `Include` paths are rewritten to relative ones in the snapshot, so a build never
@@ -52,7 +52,7 @@ outside the repo with its hash; for published binaries it lists the current
 sources and their key.
 
 Not cached, because it is cheap: the Linux probe initrd (0.5 s to build) and the guest
-kernel, which `run_linux_probe.sh` already caches in `fakegpu/runs/.kernel`.
+kernel, which `run_linux_probe.sh` already caches in `models/gpu/runs/.kernel`.
 
 ## Layout (`.cache/b/`, gitignored)
 
@@ -62,7 +62,7 @@ builds/<comp>/current       symlink to the newest key (replaced atomically: syml
 builds/<comp>/.staging-*    in-progress builds; os.rename() into <key> publishes atomically
 builds/<comp>/.failed/<key>.log   failure log; same key fails fast for 10 min (B_RETRY_FAILED=1 forces a retry)
 locks/<comp>-<key>.lock     single-flight flock (holds the builder's pid); locks/slot.N = global job limit
-work/qemu/                  private QEMU src/build tree (incremental); never touches fakegpu/qemu/{src,build,prefix}
+work/qemu/                  private QEMU src/build tree (incremental); never touches models/gpu/qemu/{src,build,prefix}
 pins/<id>/                  pinned runs: pins.txt, pins.json, root/ (the shadow tree)
 used/<comp>/<key>           last-use stamps (gc order)
 ```
@@ -78,24 +78,24 @@ machine), QEMU `make -j$B_JOBS` (default nproc/2), and dotnet builds use
 
 ## Pinned runs: `b run`
 
-`tools/build/b run fakegpu/harness/accept_os.sh` (or any command):
+`tools/build/b run models/gpu/harness/accept_os.sh` (or any command):
 
 1. Builds `.cache/b/pins/<id>/root/`, a *shadow* of the repo. Every
    top-level entry is a symlink to the real tree, except the snapshot roots,
-   which are **copied recursively**: `scripts/`, every `fake*/harness/` and
-   `fake*/multi/` (subdirectories included, such as `harness/multi/hooks`), plus
+   which are **copied recursively**: `scripts/`, every `models/*/harness/` and
+   `models/*/multi/` (subdirectories included, such as `harness/multi/hooks`), plus
    anything in `B_SNAPSHOT="dir1 dir2"`. Files over 2 MiB, and dirs named
    `reference runs bin obj out __pycache__`, stay symlinked as data. The
    harness therefore runs private copies.
 2. Pins the artifacts and overlays them at their legacy paths inside the
    shadow, so the scripts' defaults pick them up unchanged:
    * `RBTC` and `OSIMG` point to the pinned native compiler and EFI linker.
-   * `fakegpu/Native/.../libfakegpu_model.so` points to a snapshot of the published `.so` (`B_SO=source` builds it from source instead).
-   * `fakegpu/qemu/prefix` points to a snapshot of the published QEMU prefix (`B_QEMU=source` builds it).
-   * Every other NativeAOT model (`fake*/Native` with `PublishAot` + `NativeLib=Shared`, e.g. the NIC
+   * `models/gpu/Native/.../libfakegpu_model.so` points to a snapshot of the published `.so` (`B_SO=source` builds it from source instead).
+   * `models/gpu/qemu/prefix` points to a snapshot of the published QEMU prefix (`B_QEMU=source` builds it).
+   * Every other NativeAOT model (`models/*/Native` with `PublishAot` + `NativeLib=Shared`, e.g. the NIC
      and HID models) points to a snapshot of its published `.so`, overlaid at **both** conventional
      paths, `<dir>/bin/Release/net10.0/linux-x64/publish/` and `<dir>/out/` (`B_NATIVE=source` builds them).
-   * `fakegpu/igt/out` points to the `igt` build, but only when the run uses the `igt` device (named in
+   * `models/gpu/igt/out` points to the `igt` build, but only when the run uses the `igt` device (named in
      the args or `DEVICES`, or in the multi lines of the command script, such as check_all's `MULTI_*`
      sets). Its path is also in `B_PIN_IGT`.
    * `B_PIN_EFI` is the canonical RBT OS image. Custom manifests have distinct keys.
@@ -120,7 +120,7 @@ output and check-dir location are unchanged.
 use. It also keeps `current` and anything pinned by a run that is still alive or
 started in the last 24 h. It removes old pin dirs, abandoned staging dirs, failure
 logs older than a day, and `trash/`. With `--runs-older-than DAYS` it also deletes
-`fakegpu/runs/*` dirs older than that, unless a process has its cwd inside one.
+`models/gpu/runs/*` dirs older than that, unless a process has its cwd inside one.
 `--dry-run` shows what it would remove.
 
 ## Run retention and the disk guard
@@ -131,7 +131,7 @@ Without these, runs refill the disk in hours: a 4K OS run keeps 185 MB, a full c
   * **On PASS** it removes the DMA/GGTT `*.bin` dumps (64 KiB or more), frame dumps (`frames/`,
     `linux-frames/`), ESP copies (`esp/`, `*-esp/`), initrd trees and `*.cpio.gz`, and
     scratch `*.img` disks. Any other file of 512 KiB or more whose sha256 matches a store artifact
-    (EFI, model `.so`, QEMU) or a cached kernel (`fake*/runs/.kernel`) becomes a symlink to it.
+    (EFI, model `.so`, QEMU) or a cached kernel (`models/*/runs/.kernel`) becomes a symlink to it.
     `scanout*.png` files that passed the golden compare become symlinks to their golden.
     Each action is listed in `DIR/RETENTION.txt`.
   * **On FAIL**, or with `KEEP_ARTIFACTS=1` (which writes a `.keep` marker that later prunes
@@ -140,7 +140,7 @@ Without these, runs refill the disk in hours: a 4K OS run keeps 185 MB, a full c
 * The harnesses call it themselves. `check_all.sh` slims each passing item, `accept_os.sh` and
   `run_linux_probe.sh` slim their WORKDIR on PASS, and `run_linux_probe.sh` also honours `KEEP_INITRD=1`.
 * `b prune [--older-than H] [--dry-run]` slims every PASS run (and every passing item of a failed
-  check) older than H hours (default 2) in **every `fake*/runs/`**, skipping dirs that a process
+  check) older than H hours (default 2) in **every `models/*/runs/`**, skipping dirs that a process
   is using. The hourly background `b gc --prune` runs it.
 * **Disk guard:** `b run` (so also `check_all.sh` and `multi.sh`) checks free space first. Below
   `B_MIN_FREE_GB` (default 8) it runs `b gc` plus `b prune`. If that's not enough, it refuses
@@ -149,7 +149,7 @@ Without these, runs refill the disk in hours: a 4K OS run keeps 185 MB, a full c
 ## Env
 
 `B_SLOTS B_JOBS B_KEEP` (limits); `B_SO B_QEMU` = `source|published` (pin
-modes); `B_NATIVE=source|published` (all `native:` models); `B_PINS="so qemu efi native:fakenic/Native ..."`
+modes); `B_NATIVE=source|published` (all `native:` models); `B_PINS="so qemu efi native:models/nic/Native ..."`
 (what `b run` pins; default = all, models auto-discovered); `B_SNAPSHOT` (extra snapshot roots); `B_SALT=x` (extra
 key input, e.g. to force a fresh build for a test); `B_RETRY_FAILED=1`;
 `B_FAIL_TTL` (s); `B_STORE`, `B_ROOT` (tests).
@@ -176,8 +176,8 @@ Scripts call `vm hold --pid $BASHPID --max $TIMEOUT` right before they start
 the backend/QEMU and their `timeout`, so queueing never eats into a timeout.
 Wired: scripts/run_fake_gpu_vfio_user.sh, scripts/probe_linux_gpu_vfio_user.sh,
 scripts/run_fake_gpu_ivshmem.sh, harness/multi/multi.sh (per phase),
-fakehid/harness/run_linux.sh, fakenic/harness/run_igc.sh,
-fakegpu/Native/run_linux_probe.sh.  A nested hold under a holder is a no-op.
+models/hid/harness/run_linux.sh, models/nic/harness/run_igc.sh,
+models/gpu/Native/run_linux_probe.sh.  A nested hold under a holder is a no-op.
 Reaper: qemu-system processes still alive under the holder `--max`+60 s
 after acquisition (default 2 h) are SIGKILLed.  Builds yield (up to 15 min)
 while VM runs are queued and load > 1.5 x nproc.

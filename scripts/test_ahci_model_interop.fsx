@@ -1,5 +1,5 @@
 // End-to-end interop test between the REAL unmodified kernel driver `os/ahci.fs`
-// and the `fakeahci/Core/AhciController.fs` AHCI 1.3.1 hardware model.
+// and the `models/ahci/Core/AhciController.fs` AHCI 1.3.1 hardware model.
 //
 // Run:
 //   dotnet fsi --define:HOST_TEST scripts/test_ahci_model_interop.fsx
@@ -9,7 +9,7 @@ open System.Diagnostics
 open System.IO
 
 let private repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
-let private coreDir = Path.Combine(repoRoot, "fakeahci", "Core")
+let private coreDir = Path.Combine(repoRoot, "models", "ahci", "Core")
 let private osAhciPath = Path.Combine(repoRoot, "os", "ahci.fs")
 
 let private hostShimCode = """

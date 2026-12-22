@@ -22,11 +22,11 @@
     tools/build/b selftest [--quick]           real RBT toolchain + qemu (build.sh/make) builds through THIS file
                                               under a fresh B_SALT; run on a candidate before installing:
                                               B_ROOT=<repo> python3 -I CANDIDATE selftest
-    tools/build/b prune [--older-than HOURS] [--trim] [--dry-run]   slim old PASS runs in fake*/runs;
+    tools/build/b prune [--older-than HOURS] [--trim] [--dry-run]   slim old PASS runs in models/*/runs;
                                               --trim: also drop bulk (images, dumps, traces, non-golden PNGs) of ANY old run
 
 Components: rbtc osimg so qemu efi coretests regscheck, and native:<dir> for any
-NativeAOT shared-library project (e.g. native:fakenic/Native).  See tools/build/README.md.
+NativeAOT shared-library project (e.g. native:models/nic/Native).  See tools/build/README.md.
 EFI always uses the pinned RBT compiler and osimg linker. A custom --files-from
 list uses the same format as os/files.txt, regardless of its filename.
 """
@@ -61,12 +61,12 @@ RC_SETUP = 97                  # `b run` could not set up (callers fall back)
 RC_DISK = 98                   # `b run` refused: disk too full (callers must not fall back)
 
 LEGACY = {
-    "so": ROOT / "fakegpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so",
-    "qemu": ROOT / "fakegpu/qemu/prefix",
+    "so": ROOT / "models/gpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so",
+    "qemu": ROOT / "models/gpu/qemu/prefix",
 }
 OVERLAY = {  # shadow-root path -> what the pin puts there (dir or file)
-    "so": "fakegpu/Native/bin/Release/net10.0/linux-x64/publish",
-    "qemu": "fakegpu/qemu/prefix",
+    "so": "models/gpu/Native/bin/Release/net10.0/linux-x64/publish",
+    "qemu": "models/gpu/qemu/prefix",
 }
 
 
@@ -216,12 +216,12 @@ def efi_extra(ctx):
 
 
 def qemu_inputs(ctx):
-    q = "fakegpu/qemu"
+    q = "models/gpu/qemu"
     ins = [f"{q}/qemu-version.sh", f"{q}/build.sh"]
     for sub in ("patches", "device", "abi", "stub"):
         ins += walk(f"{q}/{sub}")
-    if (ROOT / "fakegpu/Native/fakegpu_model.h").exists():
-        ins.append("fakegpu/Native/fakegpu_model.h")
+    if (ROOT / "models/gpu/Native/fakegpu_model.h").exists():
+        ins.append("models/gpu/Native/fakegpu_model.h")
     return ins
 
 
@@ -229,7 +229,7 @@ def qemu_base_extra():
     return f"gcc={tool_version('gcc --version')} recipe=build.sh"
 
 
-# ---- generic NativeAOT projects: component "native:<dir>", e.g. native:fakenic/Native
+# ---- generic NativeAOT projects: component "native:<dir>", e.g. native:models/nic/Native
 NATIVE_EXTS = (".fs", ".fsi", ".fsproj", ".h", ".c", ".props", ".targets")
 
 
@@ -321,9 +321,9 @@ def native_legacy_candidates(comp):
 def native_discover():
     """NativeAOT shared-library projects other than the GPU model ("so")."""
     out = []
-    for proj in sorted(ROOT.glob("fake*/Native*/*.fsproj")):   # Native, NativeEc, ...
+    for proj in sorted(ROOT.glob("models/*/Native*/*.fsproj")):   # Native, NativeEc, ...
         t = proj.read_text()
-        if "<PublishAot>true" in t and "<NativeLib>Shared" in t and proj.parent != ROOT / "fakegpu/Native":
+        if "<PublishAot>true" in t and "<NativeLib>Shared" in t and proj.parent != ROOT / "models/gpu/Native":
             out.append("native:" + str(proj.parent.relative_to(ROOT)))
     return out
 
@@ -360,13 +360,13 @@ def legacy_path(comp):
 
 
 def igt_inputs(ctx):
-    if not (ROOT / "fakegpu/igt/build.sh").exists():
-        raise BuildError("no fakegpu/igt/build.sh")
-    return [f for f in walk("fakegpu/igt", skip=("fakegpu/igt/work",))]
+    if not (ROOT / "models/gpu/igt/build.sh").exists():
+        raise BuildError("no models/gpu/igt/build.sh")
+    return [f for f in walk("models/gpu/igt", skip=("models/gpu/igt/work",))]
 
 
 def recipe_igt(ctx, stage, logf):
-    """G1's fakegpu/igt/build.sh WORK OUT: pins IGT + .debs itself, private
+    """G1's models/gpu/igt/build.sh WORK OUT: pins IGT + .debs itself, private
     sysroot in WORK (persistent, locked), initrd overlay into OUT."""
     W = STORE / "work/igt"
     W.mkdir(parents=True, exist_ok=True)
@@ -376,7 +376,7 @@ def recipe_igt(ctx, stage, logf):
     try:
         env = build_env(stage)
         env["JOBS"] = str(JOBS)
-        run_logged(["bash", stage / "src/fakegpu/igt/build.sh", W, stage / "out"], logf,
+        run_logged(["bash", stage / "src/models/gpu/igt/build.sh", W, stage / "out"], logf,
                    cwd=stage / "src", env=env)
     finally:
         unlock(wfd)
@@ -385,13 +385,13 @@ def recipe_igt(ctx, stage, logf):
 
 
 def media_inputs(ctx):
-    if not (ROOT / "fakegpu/media/build.sh").exists():
-        raise BuildError("no fakegpu/media/build.sh")
-    return [f for f in walk("fakegpu/media", skip=("fakegpu/media/work", "fakegpu/media/out"))]
+    if not (ROOT / "models/gpu/media/build.sh").exists():
+        raise BuildError("no models/gpu/media/build.sh")
+    return [f for f in walk("models/gpu/media", skip=("models/gpu/media/work", "models/gpu/media/out"))]
 
 
 def recipe_media(ctx, stage, logf):
-    """G7's fakegpu/media/build.sh WORK OUT: iHD + libva from pinned debs and a
+    """G7's models/gpu/media/build.sh WORK OUT: iHD + libva from pinned debs and a
     pinned ffmpeg tarball; persistent work tree (downloads, sysroot, ffmpeg
     build) in STORE/work/media, locked; the guest-root overlay into out/."""
     W = STORE / "work/media"
@@ -402,7 +402,7 @@ def recipe_media(ctx, stage, logf):
     try:
         env = build_env(stage)
         env["JOBS"] = str(JOBS)
-        run_logged(["bash", stage / "src/fakegpu/media/build.sh", W, stage / "out"], logf,
+        run_logged(["bash", stage / "src/models/gpu/media/build.sh", W, stage / "out"], logf,
                    cwd=stage / "src", env=env)
     finally:
         unlock(wfd)
@@ -524,11 +524,11 @@ COMPONENTS = {
     "osimg": dict(inputs=lambda c: proj_closure(ROOT / "tools/osimg/osimg.fsproj"),
                   extra=lambda c: dotnet_tc() + " cfg=Release", art="out/osimg.dll"),
     # name: inputs(ctx) -> [rel], extra(ctx) -> str, artifact (relative to build dir)
-    "so": dict(inputs=lambda c: proj_closure(ROOT / "fakegpu/Native/FakeGpu.Native.fsproj"),
+    "so": dict(inputs=lambda c: proj_closure(ROOT / "models/gpu/Native/FakeGpu.Native.fsproj"),
                extra=lambda c: dotnet_tc() + " cfg=Release rid=linux-x64", art="libfakegpu_model.so"),
-    "coretests": dict(inputs=lambda c: proj_closure(ROOT / "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj"),
+    "coretests": dict(inputs=lambda c: proj_closure(ROOT / "models/gpu/Core/Tests/FakeGpu.Core.Tests.fsproj"),
                       extra=lambda c: dotnet_tc() + " cfg=Release", art="out/FakeGpu.Core.Tests.dll"),
-    "regscheck": dict(inputs=lambda c: proj_closure(ROOT / "fakegpu/regs/RegsCheck/RegsCheck.fsproj"),
+    "regscheck": dict(inputs=lambda c: proj_closure(ROOT / "models/gpu/regs/RegsCheck/RegsCheck.fsproj"),
                       extra=lambda c: dotnet_tc() + " cfg=Release", art="out/RegsCheck.dll"),
     "qemu": dict(inputs=qemu_inputs, extra=lambda c: qemu_base_extra(),
                  art="prefix/bin/qemu-system-x86_64"),
@@ -1851,7 +1851,7 @@ def recipe_osimg(ctx, stage, logf):
 
 
 def recipe_so(ctx, stage, logf):
-    run_logged(mem_scope(["dotnet", "publish", stage / "src/fakegpu/Native/FakeGpu.Native.fsproj", "-c", "Release",
+    run_logged(mem_scope(["dotnet", "publish", stage / "src/models/gpu/Native/FakeGpu.Native.fsproj", "-c", "Release",
                           "-r", "linux-x64", "-o", stage / "pub", "-nologo", "-v", "q", "-nodeReuse:false"],
                          SCOPE_DOTNET_MB, "dotnet publish so"),
                logf, env=build_env(stage))
@@ -1862,11 +1862,11 @@ def recipe_so(ctx, stage, logf):
 
 
 def recipe_coretests(ctx, stage, logf):
-    dotnet(stage, "build", "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj", logf)
+    dotnet(stage, "build", "models/gpu/Core/Tests/FakeGpu.Core.Tests.fsproj", logf)
 
 
 def recipe_regscheck(ctx, stage, logf):
-    dotnet(stage, "build", "fakegpu/regs/RegsCheck/RegsCheck.fsproj", logf)
+    dotnet(stage, "build", "models/gpu/regs/RegsCheck/RegsCheck.fsproj", logf)
 
 
 PE_PAR = int(os.environ.get("B_PE_PAR") or os.environ.get("B_EFI_PAR") or 4)
@@ -2103,7 +2103,7 @@ def _qemu_download_cache(link):
     """Prepare the shared download directory under the QEMU work lock."""
     if link.exists():
         return
-    target = ROOT / "fakegpu/qemu/dl"
+    target = ROOT / "models/gpu/qemu/dl"
     target.mkdir(parents=True, exist_ok=True)
     if link.is_symlink():
         if link.exists():  # creating the target repaired a first-run link
@@ -2113,12 +2113,12 @@ def _qemu_download_cache(link):
 
 
 def recipe_qemu(ctx, stage, logf):
-    """Run a snapshot of the owner's fakegpu/qemu/build.sh in a private work
-    tree (STORE/work/qemu/fakegpu/qemu), never fakegpu/qemu/{src,build,prefix}.
+    """Run a snapshot of the owner's models/gpu/qemu/build.sh in a private work
+    tree (STORE/work/qemu/models/gpu/qemu), never models/gpu/qemu/{src,build,prefix}.
     build.sh is an input, so the recipe can't drift from it."""
-    S = stage / "src/fakegpu/qemu"
+    S = stage / "src/models/gpu/qemu"
     W = STORE / "work/qemu"
-    Q = W / "fakegpu/qemu"
+    Q = W / "models/gpu/qemu"
     Q.mkdir(parents=True, exist_ok=True)
     wfd = lock(STORE / "locks/work-qemu.lock", "qemu work tree")
     try:
@@ -2141,10 +2141,10 @@ def recipe_qemu(ctx, stage, logf):
                 shutil.copytree(S / sub, Q / sub)
         for f in ("build.sh", "qemu-version.sh"):
             shutil.copy2(S / f, Q / f)
-        nat = W / "fakegpu/Native"
+        nat = W / "models/gpu/Native"
         nat.mkdir(parents=True, exist_ok=True)
-        if (stage / "src/fakegpu/Native/fakegpu_model.h").exists():
-            shutil.copy2(stage / "src/fakegpu/Native/fakegpu_model.h", nat / "fakegpu_model.h")
+        if (stage / "src/models/gpu/Native/fakegpu_model.h").exists():
+            shutil.copy2(stage / "src/models/gpu/Native/fakegpu_model.h", nat / "fakegpu_model.h")
         else:
             (nat / "fakegpu_model.h").unlink(missing_ok=True)
         _qemu_download_cache(Q / "dl")
@@ -2387,8 +2387,8 @@ def import_published(comp):
         raise BuildError(f"{comp} has no published artifact")
     # build.sh swaps prefix -> prefixes/<stamp> atomically; an old-style real
     # directory may be half-installed while it runs.
-    if comp == "qemu" and not src.is_symlink() and build_running("fakegpu/qemu/build.sh"):
-        raise BuildError("fakegpu/qemu/build.sh is running; prefix may be partial")
+    if comp == "qemu" and not src.is_symlink() and build_running("models/gpu/qemu/build.sh"):
+        raise BuildError("models/gpu/qemu/build.sh is running; prefix may be partial")
     if not src.exists():
         raise BuildError(f"{src} missing")
     for attempt in range(3):
@@ -2570,7 +2570,7 @@ def dev_used(dev, argv, shadow):
     """The run uses the multi device DEV (igt, media): named in the args or
     DEVICES, or the (snapshotted) command script lists it (check_all's MULTI_*
     sets, multi.sh lines)."""
-    if not (ROOT / f"fakegpu/{dev}/build.sh").exists():
+    if not (ROOT / f"models/gpu/{dev}/build.sh").exists():
         return False
     word = re.compile(r"(?<![\w-])" + dev + r"(?![\w-])")
     if word.search(" ".join(argv[1:]) + " " + os.environ.get("DEVICES", "")):
@@ -2874,10 +2874,10 @@ def cmd_run(argv):
         if "qemu" in pins:
             overlay_qemu(shadow, Path(pins["qemu"][1]).parent.parent, P / "efi-boots.txt")
         if "igt" in pins:
-            overlay(shadow, "fakegpu/igt/out", Path(pins["igt"][1]).parent)
+            overlay(shadow, "models/gpu/igt/out", Path(pins["igt"][1]).parent)
             env["B_PIN_IGT"] = str(Path(pins["igt"][1]).parent)
         if "media" in pins:
-            overlay(shadow, "fakegpu/media/out", Path(pins["media"][1]).parent)
+            overlay(shadow, "models/gpu/media/out", Path(pins["media"][1]).parent)
             env["B_PIN_MEDIA"] = env["MEDIA_ROOT"] = str(Path(pins["media"][1]).parent)
         for c in pins:
             if is_native(c):  # every place a consumer may look for it
@@ -3106,7 +3106,7 @@ def load_watch(root_pid, P, expect, rid, workdir, mode):
                     continue
                 seen.add((q, path))
                 comp, pinned, want = expect[base]
-                if comp == "qemu" and not any(t in path for t in ("/fakegpu/qemu/", "/builds/qemu/", "/prefixes/")):
+                if comp == "qemu" and not any(t in path for t in ("/models/gpu/qemu/", "/builds/qemu/", "/prefixes/")):
                     continue          # a system/distro QEMU some harnesses use on purpose: not ours to pin
                 got = sha_of(path)
                 try:
@@ -3495,7 +3495,7 @@ def host_pin(kver=None):
         (tmp / "kernel").mkdir(parents=True)
         (tmp / "ovmf").mkdir()
         (tmp / "modroot/lib/modules").mkdir(parents=True)
-        k = next((p for p in [ROOT / "fakegpu/runs/.kernel" / f"vmlinuz-{kver}", Path(f"/boot/vmlinuz-{kver}")]
+        k = next((p for p in [ROOT / "models/gpu/runs/.kernel" / f"vmlinuz-{kver}", Path(f"/boot/vmlinuz-{kver}")]
                   if p.is_file() and os.access(p, os.R_OK)), None)
         if k:
             shutil.copy2(k, tmp / "kernel" / f"vmlinuz-{kver}")
@@ -3550,7 +3550,7 @@ def remote_host_files(kver, ovmf):
             for f in sorted(Path(d).glob("*.conf")) if Path(d).is_dir() else []:
                 if f.is_file():
                     shutil.copy2(f, s / "modprobe.d" / f.name)
-        k = next((p for p in [ROOT / "fakegpu/runs/.kernel" / f"vmlinuz-{kver}", Path(f"/boot/vmlinuz-{kver}")]
+        k = next((p for p in [ROOT / "models/gpu/runs/.kernel" / f"vmlinuz-{kver}", Path(f"/boot/vmlinuz-{kver}")]
                   if p.is_file() and os.access(p, os.R_OK)), None)
         if not k:
             raise BuildError(f"remote: no readable guest kernel vmlinuz-{kver}")
@@ -3650,7 +3650,7 @@ def remote_needs_rtcwake(argv, shadow):
     files = []
     for m in re.finditer(r"igt:([^\s,\"']+)", txt):
         for x in m.group(1).split("+"):
-            files += [shadow / x, shadow / "fakegpu/multi/igt/lists" / f"{x}.txt"]
+            files += [shadow / x, shadow / "models/gpu/multi/igt/lists" / f"{x}.txt"]
     for d in set(re.findall(r"(?:^|[\s\"'])([a-z][a-z0-9_-]*)(?::|(?=[\s\"']|$))", txt)):
         files += [shadow / "harness/multi/devices" / d / "guest.sh"] + list(shadow.glob(f"*/multi/{d}/guest.sh"))
     for f in files:
@@ -3669,7 +3669,7 @@ REMOTE_LOCAL_ONLY = re.compile(os.environ.get("B_REMOTE_LOCAL_ONLY") or
                                r"smp_|_stress|lat(?:ency)?[_.-]|\blat\b|console|mbench|os_kvm|timing|bench|B_LOCAL_ONLY")
 # what a VM run looks like (OS / Linux boots under the pinned QEMU)
 REMOTE_VM_RUN = re.compile(r"(?:^|[\s/])(?:harness/multi/multi\.sh|scripts/test_os_\w+\.sh|scripts/run_fake_gpu_\w+\.sh|"
-                           r"fakegpu/harness/accept_\w+\.sh|harness/acpi/os_test\.sh|scripts/storage/test_storage\.sh)\b")
+                           r"models/gpu/harness/accept_\w+\.sh|harness/acpi/os_test\.sh|scripts/storage/test_storage\.sh)\b")
 
 
 def remote_outside_paths(argv):
@@ -3787,7 +3787,7 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
                         overl.append((rel, t))
                         skip.append("/" + rel)
         exf = P / "remote-exclude.txt"
-        exf.write_text("\n".join(["/.cache", "/.git", "/bin", "/obj", "runs/", "/fakegpu/qemu", "/fakegpu/igt", "/fakegpu/media/work", "/fakegpu/media/out",
+        exf.write_text("\n".join(["/.cache", "/.git", "/bin", "/obj", "runs/", "/models/gpu/qemu", "/models/gpu/igt", "/models/gpu/media/work", "/models/gpu/media/out",
                                   "bin/Debug/", "bin/Release/", "obj/", "*.img", "*.qcow2", "/.wave/tmp"] + skip) + "\n")
         rsync(["-a", "-L", "--max-size", REMOTE_MAXFILE, "--exclude-from", str(exf), f"{shadow}/", f"{host}:{rr}/"])
         rsync(["-a", f"{P}/", f"{host}:{run}/pin/", "--exclude", "root", "--exclude", "remote-*"])
@@ -3841,8 +3841,8 @@ def remote_run(host, P, shadow, pins, env, cmd, cwd):
                            {str(p.relative_to(ROOT)) for p in ROOT.glob("*/*/runs")})
         for rdn in runs_dirs:
             lines.append(f"mkdir -p {rr}/{rdn}")
-        lines.append(f"mkdir -p {rr}/fakegpu/runs/.kernel && ln -sf {hc}/kernel/vmlinuz-{kver} "
-                     f"{rr}/fakegpu/runs/.kernel/vmlinuz-{kver}")
+        lines.append(f"mkdir -p {rr}/models/gpu/runs/.kernel && ln -sf {hc}/kernel/vmlinuz-{kver} "
+                     f"{rr}/models/gpu/runs/.kernel/vmlinuz-{kver}")
         rssh(host, "\n".join(lines) + "\n")
         # environment
         drop = {"PATH", "HOME", "TMPDIR", "DISPLAY", "WAYLAND_DISPLAY", "SHELL", "OLDPWD", "PWD", "LS_COLORS",
@@ -3956,8 +3956,8 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
 # runs/build-<id> (deleted after; all of it goes with the idle clean).
 # NativeAOT (so, native:*) needs clang and qemu needs meson/ninja + dev
 # headers, which the host lacks: those stay local.
-REMOTE_BUILD_COMPS = {"coretests": "fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj",
-                      "regscheck": "fakegpu/regs/RegsCheck/RegsCheck.fsproj"}
+REMOTE_BUILD_COMPS = {"coretests": "models/gpu/Core/Tests/FakeGpu.Core.Tests.fsproj",
+                      "regscheck": "models/gpu/regs/RegsCheck/RegsCheck.fsproj"}
 REMOTE_BUILD_AFTER = int(os.environ.get("B_REMOTE_BUILD_AFTER") or 0)   # 12-16: pool first when local slots are busy
 REMOTE_BUILD_MEM = int(os.environ.get("B_REMOTE_BUILD_MEM") or 3072)
 
@@ -4014,7 +4014,7 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
             remote_ship(host, rb, have, trel, tb)
             tc = f"{rb}/cache/{trel}"
             envs = envs.replace(f"PATH={sdk}:", f"PATH={tc}/bin:{sdk}:")
-            proj = "fakegpu/Native/FakeGpu.Native.fsproj" if comp == "so" else \
+            proj = "models/gpu/Native/FakeGpu.Native.fsproj" if comp == "so" else \
                 str(native_proj(native_rel(comp)).relative_to(ROOT))
             cmd = (f"cd {d} && timeout 3000 dotnet publish src/{proj} -c Release -r linux-x64 -o {d}/pub -nologo "
                    f"-v q -nodeReuse:false")
@@ -4050,8 +4050,8 @@ rm -f dotnet-install.sh; ./dotnet --version""", timeout=1800)
         rssh(host, f"rm -rf {d}; pkill -KILL -u \"$USER\" -f -- '[{d[0]}]{d[1:]}/' ; true", check=False)
 
 
-SHIP_EXCLUDES = [".git/", ".cache/", "runs/", "obj/", "/fakegpu/qemu/src/", "/fakegpu/qemu/build/",
-                 "/fakegpu/qemu/prefix*/", "/fakegpu/qemu/dl/", "/fakegpu/igt/work/", "*.img", "*.qcow2"]
+SHIP_EXCLUDES = [".git/", ".cache/", "runs/", "obj/", "/models/gpu/qemu/src/", "/models/gpu/qemu/build/",
+                 "/models/gpu/qemu/prefix*/", "/models/gpu/qemu/dl/", "/models/gpu/igt/work/", "*.img", "*.qcow2"]
 BACK_EXCLUDES = [".git/", ".cache/", "runs/", "obj/"]
 
 
@@ -4439,7 +4439,7 @@ def remote_choice(argv=()):
 
 
 # ------------------------------------------------------------------ retention (slim / prune)
-RUN_BASES = "fake*/runs"
+RUN_BASES = "models/*/runs"
 SLIM_MIN = 512 << 10
 SLIM_DEL_DIRS = {"frames", "linux-frames", "initrd", "esp"}
 SLIM_DEL_EXT = (".cpio.gz", ".img")
@@ -4630,7 +4630,7 @@ def run_dir_in_use(d, busy, older_h, now):
 
 
 def prune(older_h=2.0, dry=False):
-    """slim() every PASS run (or PASS check item) older than older_h hours in fake*/runs."""
+    """slim() every PASS run (or PASS check item) older than older_h hours in models/*/runs."""
     now, freed, busy = time.time(), 0, busy_paths()
     for base in sorted(ROOT.glob(RUN_BASES)):
         for d in sorted(base.iterdir()):
@@ -4661,7 +4661,7 @@ TRIM_DIRS = {"frames", "linux-frames", "initrd", "esp"}
 
 
 def trim(older_h=2.0, dry=False):
-    """Any verdict: in fake*/runs, delete bulk files not modified for older_h hours:
+    """Any verdict: in models/*/runs, delete bulk files not modified for older_h hours:
     disk images, initrds/.gz, raw dumps (.bin >= 64 KiB), record/replay traces,
     kernel/module/EFI/.so copies, frame dirs, and PNGs that are not goldens.
     Logs, verdicts and text stay.  Skips .kernel/, .keep runs and busy runs."""
@@ -4843,7 +4843,7 @@ def _strip_to_logs(d, dry=False):
 
 
 def autoprune(dry=False):
-    """One pass of the disk policy (coordinator 12-16): in fake*/runs and pinned
+    """One pass of the disk policy (coordinator 12-16): in models/*/runs and pinned
     run roots, b's own work dirs and the wave trees --
       bulk (images, qcow, .efi copies, raw dumps, frames) of any run older than 1 h;
       PASS runs older than 2 h: only the text logs/verdicts stay;
@@ -4857,7 +4857,7 @@ def autoprune(dry=False):
     free0 = shutil.disk_usage(ROOT).free
     freed += trim(1.0, dry)
     bases = sorted(ROOT.glob(RUN_BASES)) + [ROOT / ".cache" / "storage-test"] \
-        + sorted((STORE / "pins").glob("*/root/fake*/runs"))
+        + sorted((STORE / "pins").glob("*/root/models/*/runs"))
     for base in bases:
         if not base.is_dir() or base.is_symlink():
             continue
@@ -4897,7 +4897,7 @@ def autoprune(dry=False):
         if age < 1 or pid_alive(j.get("pid", 0) or int((pd.name.split("-") + ["0"])[2] or 0)) \
                 or run_dir_in_use(pd, busy, 1.0, now):
             continue
-        fail = any(run_verdict(d) is False for b_ in rt.glob("fake*/runs") if b_.is_dir() and not b_.is_symlink()
+        fail = any(run_verdict(d) is False for b_ in rt.glob("models/*/runs") if b_.is_dir() and not b_.is_symlink()
                    for d in b_.iterdir() if d.is_dir() and not d.is_symlink())
         if fail and age < 24:
             continue
@@ -5002,7 +5002,7 @@ def disk_guard():
             "  gc and the automatic prune were not enough.  Free space by hand, e.g.\n"
             "    tools/build/b prune --older-than 0     (slim every finished PASS run now)\n"
             "    tools/build/b gc --runs-older-than 1   (delete run dirs older than a day)\n"
-            "    du -sh fake*/runs/* | sort -h | tail   (find the big ones)")
+            "    du -sh models/*/runs/* | sort -h | tail   (find the big ones)")
         sys.exit(RC_DISK)
 
 
@@ -5089,7 +5089,7 @@ def cmd_gc(args):
         if now - t.stat().st_mtime > REF_AGE:
             rm(t, "trash older than a day")
     if runs_days is not None:
-        runs = ROOT / "fakegpu/runs"
+        runs = ROOT / "models/gpu/runs"
         busy = subprocess.run(["bash", "-c", "ls -l /proc/[0-9]*/cwd 2>/dev/null"], capture_output=True,
                               text=True).stdout
         for r in runs.iterdir():
@@ -5467,7 +5467,7 @@ def warn_private_tree():
     if d == STORE or STORE in d.parents or d == ROOT or ROOT in d.parents:
         return                                  # the shared tree itself / b's pinned run roots
     for t in [d, *d.parents]:
-        if (t / OS_MANIFEST).is_file() and (t / "tools/build/rbt.pin").is_file() and (t / "fakegpu").is_dir():
+        if (t / OS_MANIFEST).is_file() and (t / "tools/build/rbt.pin").is_file() and (t / "models/gpu").is_dir():
             if t != ROOT:
                 bar = "!" * 78
                 print(f"{bar}\n[b] WARNING: the current directory is inside the tree {t}\n"

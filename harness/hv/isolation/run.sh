@@ -15,7 +15,7 @@ if [[ ${2:-} != --vm ]]; then
     exec tools/build/b vm --kvm --tag "hv-isolation-$mode" -- bash harness/hv/isolation/run.sh "$mode" --vm
 fi
 : "${VMLINUZ:?missing pinned Linux image}"
-QEMU_BIN=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU_BIN=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 [[ -x $QEMU_BIN ]]
 mkdir -p -- "$WORKDIR"
 export TMPDIR=$WORKDIR

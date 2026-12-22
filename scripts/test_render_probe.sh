@@ -10,7 +10,7 @@ fail() { echo "RENDER-PROBE: FAIL: $*" >&2; exit 1; }
 EFI="${B_PIN_EFI:?run scripts/test_render_probe.sh with tools/build/b run}"
 [[ -s "$EFI" ]] || fail "missing pinned EFI: $EFI"
 source "$HERE/hostfiles.sh"
-QEMU="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+QEMU="${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}"
 command -v "$QEMU" >/dev/null || fail "QEMU not found: $QEMU"
 [[ -r /dev/kvm && -w /dev/kvm ]] || fail "KVM requires read/write access to /dev/kvm"
 limit="${TIMEOUT:-120}"
@@ -129,7 +129,7 @@ if [[ -n ${RENDER_BOX:-} ]]; then
     [[ $mode = software && -s $RENDER_BOX ]] || fail "RENDER_BOX requires GL=0 and a packaged blend image"
     extra=(-fw_cfg "name=opt/fsc/render-box,file=$RENDER_BOX")
 fi
-base="${WORKDIR:-$ROOT/fakegpu/runs/render-probe}"
+base="${WORKDIR:-$ROOT/models/gpu/runs/render-probe}"
 mkdir -p "$base"
 base="$(cd "$base" && pwd)"
 work="$(mktemp -d "$base/$mode.XXXXXX")"

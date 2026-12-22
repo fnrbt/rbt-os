@@ -15,7 +15,7 @@ esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 OS_EFI=$(realpath -e -- "$1")
 export OS_EFI
-work=${WORKDIR:-$root/fakegpu/runs/rbt-vega-$(date +%m%d-%H%M%S)-$$}
+work=${WORKDIR:-$root/models/gpu/runs/rbt-vega-$(date +%m%d-%H%M%S)-$$}
 work=$(realpath -m -- "$work")
 cd "$root"
 

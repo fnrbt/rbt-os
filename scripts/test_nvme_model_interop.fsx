@@ -1,5 +1,5 @@
 // End-to-end interop test between the REAL unmodified kernel driver `os/nvme.fs`
-// and the `fakenvme/Core/NvmeController.fs` hardware model.
+// and the `models/nvme/Core/NvmeController.fs` hardware model.
 //
 // Run:
 //   dotnet fsi scripts/test_nvme_model_interop.fsx
@@ -7,7 +7,7 @@
 // Note: `os/nvme.fs` expects kernel MMIO/PCI/DMA/bdev/ring/IRQ primitives to be in scope
 // before it is loaded. Because FSI evaluates `#load`ed files before script body code,
 // this script writes a temporary host shim + runner under a scratch temp directory
-// (always cleaned up in `finally`), loads the REAL unmodified `fakenvme/Core/*.fs`
+// (always cleaned up in `finally`), loads the REAL unmodified `models/nvme/Core/*.fs`
 // and `os/nvme.fs`, and runs all interop checks against real `NvmeController` instances.
 
 open System
@@ -15,7 +15,7 @@ open System.Diagnostics
 open System.IO
 
 let private repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
-let private coreDir = Path.Combine(repoRoot, "fakenvme", "Core")
+let private coreDir = Path.Combine(repoRoot, "models", "nvme", "Core")
 let private osNvmePath = Path.Combine(repoRoot, "os", "nvme.fs")
 
 let private hostShimCode = """

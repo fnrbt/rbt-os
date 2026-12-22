@@ -10,11 +10,11 @@
 set -u
 ROOT=${ROOT:-$(pwd)}   # run from the repo root
 SW_S=${SW_S:-90}
-W="$ROOT/fakegpu/runs/test-os-sync-wrap-$$"
+W="$ROOT/models/gpu/runs/test-os-sync-wrap-$$"
 rm -rf "$W"; mkdir -p "$W"
 WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=$((SW_S + 60)) SMP=4 MACHINE=q35 MEMORY=2048 \
   FW_CFG="name=opt/fsc/syncwrap,string=2" \
-  SEED_STATE=$ROOT/fakegpu/harness/reference/seed_gop_1024x768.json \
+  SEED_STATE=$ROOT/models/gpu/harness/reference/seed_gop_1024x768.json \
   bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1 || true
 log=$W/fsc-fakegpu-vfio-qemu.log
 if [ ! -s "$log" ]; then tail -5 "$W/run.out"; echo "FAIL: no OS log"; exit 1; fi

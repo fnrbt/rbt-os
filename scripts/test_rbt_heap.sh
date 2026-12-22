@@ -10,7 +10,7 @@ mkdir -p "$W"
 W=$(realpath "$W")
 "$R/tools/build/b" vm hold --pid "$BASHPID" --mem 1024 --max "${HEAP_TIMEOUT:-180}" --tag rbt-heap || exit $?
 source "$R/scripts/hostfiles.sh"
-QEMU=${QEMU_BIN:-$R/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$R/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 mkdir -p "$W/esp/EFI/BOOT"
 cp "$EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
 printf 'EFI '; sha256sum "$EFI"

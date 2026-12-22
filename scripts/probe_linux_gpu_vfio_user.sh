@@ -41,12 +41,12 @@ COPY_FIRMWARE="${COPY_FIRMWARE:-1}"
 FIRMWARE_FILTER="${FIRMWARE_FILTER:-}"
 # Harness hooks (all default-off):
 #   WORKDIR      directory every run file goes under (socket, initrd, kernel
-#                copy, logs, rom); default $ROOT/fakegpu/runs/probe
+#                copy, logs, rom); default $ROOT/models/gpu/runs/probe
 #   BACKEND_CMD  backend executable to run instead of the python backend; it
 #                receives the identical argument list (word-split on spaces)
 #   TRACE_JSONL  passed through as --trace-jsonl PATH (lossless event trace)
 #   DMA_SNAPSHOT_DIR passed through as --dma-snapshot-dir DIR
-WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/probe}"
+WORKDIR="${WORKDIR:-$ROOT/models/gpu/runs/probe}"
 #   KMS_HOLD      seconds drm_kms_probe holds its fb after SETCRTC (default 5)
 #   PROBE_PRE_KMS_DIR   optional guest payload directory; /bin/sh runs its
 #                `run` script before starting the canonical KMS probe. Other
@@ -63,7 +63,7 @@ WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/probe}"
 #                dlopens MODEL_SO; same flags minus --socket via args=; the
 #                model's stderr -- i.e. QEMU's stderr -- becomes BACKEND_LOG)
 #   QEMU_BIN     QEMU binary (default qemu-system-x86_64, or
-#                fakegpu/qemu/prefix/bin/qemu-system-x86_64 when inqemu)
+#                models/gpu/qemu/prefix/bin/qemu-system-x86_64 when inqemu)
 #   MODEL_SO     model .so for inqemu
 #   INQEMU_ARGS_OVERRIDE  replace the model arg list (e.g. for the stub model)
 #   ICOUNT       if set, passed as "-icount $ICOUNT" (TCG only), e.g. shift=auto
@@ -177,18 +177,18 @@ if [[ " $EXTRA_MODEL_ARGS " =~ \ --stolen-mb[\ =]+([0-9]+) ]]; then
 fi
 REPRODUCIBLE_INITRD="${REPRODUCIBLE_INITRD:-0}"
 if [[ "$BACKEND_MODE" = "inqemu" ]]; then
-    QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+    QEMU_BIN="${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}"
     if [[ -z "${MODEL_SO:-}" ]]; then
         # Track N's published NativeAOT model first.
-        for cand in "$ROOT/fakegpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so" \
-                    "$ROOT/fakegpu/Native/out/libfakegpu_model.so" \
-                    "$ROOT/fakegpu/Native/out/libfakegpu.so"; do
+        for cand in "$ROOT/models/gpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so" \
+                    "$ROOT/models/gpu/Native/out/libfakegpu_model.so" \
+                    "$ROOT/models/gpu/Native/out/libfakegpu.so"; do
             if [[ -r "$cand" ]]; then MODEL_SO="$cand"; break; fi
         done
     fi
     if [[ ! -x "$QEMU_BIN" ]]; then
         mkdir -p "$WORKDIR"
-        echo "BACKEND_MODE=inqemu: QEMU binary missing: $QEMU_BIN (fakegpu/qemu/build.sh)" | tee -a "$WORKDIR/backend.log" >&2
+        echo "BACKEND_MODE=inqemu: QEMU binary missing: $QEMU_BIN (models/gpu/qemu/build.sh)" | tee -a "$WORKDIR/backend.log" >&2
         exit 3
     fi
     if [[ -z "${MODEL_SO:-}" || ! -r "$MODEL_SO" ]]; then

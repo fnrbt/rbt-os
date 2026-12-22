@@ -15,7 +15,7 @@ if [[ $mode == --run ]]; then
     shift 2
     out=$work/$name
     mkdir -p "$out"
-    python3 -I scripts/tcp6_wire.py --qemu "${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}" \
+    python3 -I scripts/tcp6_wire.py --qemu "${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}" \
         --kernel "${VMLINUZ:?requires pinned Linux}" --ovmf "$OVMF_CODE" --initrd "$work/oracle.cpio.gz" \
         --out "$out" --sockdir "$(sock_dir "$out")" "$@" || {
         tail -n 25 "$out"/{client,peer,wire}.log "$out"/*.qemu >&2

@@ -7,7 +7,7 @@ if (( $# > 1 )) || [[ ${1:-} != '' && $1 != --boot-only ]]; then
     exit 2
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
-work=${WORKDIR:-$root/fakegpu/runs/rbt-usermode-$(date +%m%d-%H%M%S)-$$}
+work=${WORKDIR:-$root/models/gpu/runs/rbt-usermode-$(date +%m%d-%H%M%S)-$$}
 if [[ -n ${OS_EFI:-} ]]; then
     efi=$OS_EFI
 elif [[ ${B_PIN_EFI_COMPILER:-} = rbt ]]; then

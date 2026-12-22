@@ -4,7 +4,7 @@ module HdaTest
 // ============================================================================
 // Audio test client: talks to HDA through its delegated PCM, command and
 // event endpoints, from its own process. Prints "[HDA] ..." lines for the multi harness
-// (fakegpu/multi/audio, OS mode); the codec model checks every played frame
+// (models/gpu/multi/audio, OS mode); the codec model checks every played frame
 // on its side and logs where it went.
 //   duplex     two playback inputs mix into 94 periods of the pcmpat pattern
 //              while 48 internal-mic periods are checked in the client
@@ -13,7 +13,7 @@ module HdaTest
 //   xrun       the client stalls 600 ms mid-stream: the driver must count
 //              underruns, keep the DMA running and play silence
 //   overrun    capture with no empty bufs for 400 ms: overruns counted
-// Pattern (shared with fakegpu/multi/audio/pcmpat.c and the codec model):
+// Pattern (shared with models/gpu/multi/audio/pcmpat.c and the codec model):
 //   frame n: L = n*3 + 0x1234, R = L ^ 0x5a5a (16 bit)
 // ============================================================================
 

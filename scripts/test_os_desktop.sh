@@ -27,8 +27,8 @@ QEMU="${QEMU:-/usr/bin/qemu-system-x86_64}"
 source "$HERE/hostfiles.sh" || exit 1
 OVMF="${OVMF:-$OVMF_CODE}"
 DEVICES="${DEVICES:-virtio bochs virtio-lowmem virtio-resize}"
-REF="${REF:-$ROOT/fakegpu/harness/reference}"
-W="${WORKDIR:-$ROOT/fakegpu/runs/os-desktop-$(date +%m%d-%H%M%S)-$$}"
+REF="${REF:-$ROOT/models/gpu/harness/reference}"
+W="${WORKDIR:-$ROOT/models/gpu/runs/os-desktop-$(date +%m%d-%H%M%S)-$$}"
 mkdir -p "$W"
 EFI="${EFI:-${B_PIN_EFI:-}}"
 if [[ -z "$EFI" && -z "${B_PINNED:-}" ]]; then
@@ -59,7 +59,7 @@ for dev in $DEVICES; do
         *) echo "unknown device $dev"; exit 2 ;;
     esac
     # QMP socket: a UNIX socket path is limited to 107 bytes, which a gate pin
-    # root (.cache/b/pins/<id>/root/fakegpu/runs/...) exceeds; use a short
+    # root (.cache/b/pins/<id>/root/models/gpu/runs/...) exceeds; use a short
     # per-run path under $HOME/.cache then.
     sock="$d/qmp.sock"
     if (( ${#sock} > 100 )); then

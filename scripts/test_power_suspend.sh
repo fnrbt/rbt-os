@@ -14,7 +14,7 @@ source scripts/hostfiles.sh
 mkdir -p .cache
 work=$(mktemp -d "$PWD/.cache/power-suspend.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-qemu=${QEMU_BIN:-$PWD/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$PWD/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 truncate -s 1M "$work/disk"
 for sector in 0 1 2 3; do
     printf 'FSC-S3 sector %s\n' "$sector" | dd of="$work/disk" bs=512 seek="$sector" conv=notrunc status=none

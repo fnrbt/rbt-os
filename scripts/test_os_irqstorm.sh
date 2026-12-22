@@ -7,11 +7,11 @@
 # dispatcher now panics on a clobbered slot. -smp 1 on pc, like the soak.
 set -u
 ROOT=${ROOT:-$(pwd)}
-W="$ROOT/fakegpu/runs/test-os-irqstorm-$$"
+W="$ROOT/models/gpu/runs/test-os-irqstorm-$$"
 rm -rf "$W"; mkdir -p "$W"
 WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=${STORM_S:-240} SMP=1 MEMORY=2048 \
   QEMU_EXTRA="-fw_cfg name=opt/fsc/irqstorm,string=9 -fw_cfg name=opt/fsc/churn,string=1" \
-  SEED_STATE=$ROOT/fakegpu/harness/reference/seed_gop_1024x768.json \
+  SEED_STATE=$ROOT/models/gpu/harness/reference/seed_gop_1024x768.json \
   bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1 || true
 log=$W/fsc-fakegpu-vfio-qemu.log
 if [ ! -s "$log" ]; then tail -5 "$W/run.out"; echo "FAIL: no OS log"; exit 1; fi

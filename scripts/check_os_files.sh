@@ -12,7 +12,7 @@ mapfile -t L < <(bash scripts/os_files.sh)
 for f in "${L[@]}"; do [[ -f "$f" ]] || { echo "FAIL: listed file missing: $f"; exit 1; }; done
 echo "list: ${#L[@]} files, all present"
 copies=""
-for f in scripts/*.sh os/*.sh fakehid/osdev/*.sh fakenic/multi/nic/*.sh harness/multi/*.sh; do
+for f in scripts/*.sh os/*.sh models/hid/osdev/*.sh models/nic/multi/nic/*.sh harness/multi/*.sh; do
     [[ -f "$f" && "$f" != scripts/check_os_files.sh ]] || continue
     if grep -q 'os/xhci\.fs' "$f" && grep -q 'os/tcp\.fs' "$f"; then copies="$copies $f"; fi
 done

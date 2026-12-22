@@ -1,6 +1,6 @@
 """Linux net/bluetooth/{smp.c,selftest.c} sample vectors -> JSON (bytes as the
 kernel stores them: little endian / PDU order). Rules ported from track BT's
-fakebt/harness/kvectors2fs.py. usage: kvec2json.py <linux>/net/bluetooth OUT.json"""
+models/bt/harness/kvectors2fs.py. usage: kvec2json.py <linux>/net/bluetooth OUT.json"""
 import re, sys, json, hashlib, os
 src, out = sys.argv[1], sys.argv[2]
 def arrays(text):

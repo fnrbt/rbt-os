@@ -5,7 +5,7 @@ module NdTest
 // netdev test client (track N2): an APP of the network stack proc
 // (netsvc.fs), talking to it only through its own request/response rings.
 // Per NIC the stack brought up: link -> DHCP lease -> gateway ARP -> 4 pings
-// -> TCP bulk to the host peer (fakenic/harness/bulk_peer.py, port from
+// -> TCP bulk to the host peer (models/nic/harness/bulk_peer.py, port from
 // fw_cfg opt/fsc/nd_port[_<kind>]): 16-hex-digit length + deterministic
 // bytes out, the same bytes XOR 0x5A back, every byte checked; optional soak
 // (opt/fsc/nd_soak seconds); driver stats; then a route check across devices.

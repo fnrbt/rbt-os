@@ -11,7 +11,7 @@ if [[ ${1:-} != --vm ]]; then
     exec "$ROOT/tools/build/b" vm --kvm --mem 2048 --weight 3 --tag hv-perf -- bash "$0" --vm
 fi
 W=$WORKDIR
-qemu=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 TMPDIR=$W cc -static -O2 -Wall -Wextra -Werror harness/hv/perf/guest.c -o "$W/guest"
 HV_INIT_SCRIPT=$ROOT/harness/hv/perf/init.sh HV_EGRESS_PEER=$W/guest bash harness/hv/mkinitrd.sh "$W/initrd.gz"
 truncate -s 8M "$W/oracle-disk.img"

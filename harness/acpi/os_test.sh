@@ -6,7 +6,7 @@
 # and requires a guest-requested QEMU shutdown.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-W=${WORKDIR:-$ROOT/fakegpu/runs/acpi-os-$$}
+W=${WORKDIR:-$ROOT/models/gpu/runs/acpi-os-$$}
 mkdir -p "$W"
 W=$(cd "$W" && pwd -P)
 machines=("$@")
@@ -34,7 +34,7 @@ if [[ -n ${ACPI_POWEROFF_TEST:-} ]]; then
     devs=(acpi)
     # b stages every source from a repo-relative path. Keep the generated
     # kernel under the repo even when WORKDIR is elsewhere.
-    src=$(mktemp -d fakegpu/runs/acpi-efi-XXXXXXXX)
+    src=$(mktemp -d models/gpu/runs/acpi-efi-XXXXXXXX)
     trap 'rm -f "$src/kernel.fs"; rmdir "$src"' EXIT
     if ! awk -v hook=harness/acpi/poweroff_hook.fs '
         { print }

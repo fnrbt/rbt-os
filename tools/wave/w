@@ -47,11 +47,11 @@ BTOOL = HERE.parent / "build" / "b"
 NPROC = os.cpu_count() or 4
 
 # ------------------------------------------------------------------ scope
-SCOPE_TOP_DIRS = ("os", "user", "harness", "scripts", "tools", "compiler", "gpu", "docs", "examples")   # plus fake*/ (tools/wave itself excluded)
+SCOPE_TOP_DIRS = ("os", "user", "harness", "scripts", "tools", "compiler", "gpu", "docs", "examples")   # plus models/*/ (tools/wave itself excluded)
 WALK_PATHS = {"tools/build"}                                   # a scope dir whose name is in LINK_DIRS
 SKIP_DIRS = {"bin", "obj", "out", "__pycache__", ".vs", "node_modules"}   # build output: absent in candidates
 LINK_DIRS = {"runs", "dl", "build", "prefix", "prefixes"}                 # data/artifacts: symlink to the shared tree
-LINK_PATHS = {"tools/wave", "fakegpu/qemu/src", "fakegpu/native/src", "fakegpu/native/meson", "fakegpu/native/deps"}
+LINK_PATHS = {"tools/wave", "models/gpu/qemu/src", "models/gpu/native/src", "models/gpu/native/meson", "models/gpu/native/deps"}
 SKIP_EXT = (".img", ".EFI", ".efi", ".so", ".dll", ".o", ".a", ".pdb", ".dbg", ".blink")
 GENERATED = {"user/hello.elf"}  # regenerated alongside the checked-in os/user_blobs.fs
 MAX_FILE = 8 << 20
@@ -1452,7 +1452,7 @@ def private_runs(shared, d):
 
 def link_siblings(dest):
     """Project references outside the repo (e.g. ../../../gpu/src/... from
-    fakegpu/Core -> /home/.../gpu): give the candidate the same neighbours by
+    models/gpu/Core -> /home/.../gpu): give the candidate the same neighbours by
     symlinking <dest>/../X -> <ROOT>/../X for every such top-level sibling X
     (b hashes their contents into keys, so this stays honest)."""
     for proj in list(dest.glob("**/*.fsproj")) + list(dest.glob("**/*.csproj")):
@@ -1503,7 +1503,7 @@ KEEP_FAILED_H = 24        # failed variants keep their tree's .cache (run work d
 def drop_tree(t):
     """Remove a candidate tree.  If its variant failed anything (failed.txt), keep
     the run work dirs -- tree/.cache (pinned runs' work dirs) and every runs/ dir
-    (fake*/runs, ... : serial logs, dmesg, verdicts of failed claims; the pinned
+    (models/*/runs, ... : serial logs, dmesg, verdicts of failed claims; the pinned
     roots' runs symlinks resolve here) -- minus bulk images, for KEEP_FAILED_H hours
     (purged by purge_kept_trees / b autoprune)."""
     t = Path(t)
@@ -1688,11 +1688,11 @@ class Wave:
             env.pop(k, None)
         results = {}
         # build every component once against this tree (b caches by content)
-        natives = [f"native:{p.parent.relative_to(tree)}" for p in sorted(tree.glob("fake*/Native*/*.fsproj"))
+        natives = [f"native:{p.parent.relative_to(tree)}" for p in sorted(tree.glob("models/*/Native*/*.fsproj"))
                    if "<PublishAot>true" in p.read_text() and "<NativeLib>Shared" in p.read_text()
-                   and not str(p).startswith(str(tree / "fakegpu/"))]
+                   and not str(p).startswith(str(tree / "models/gpu/"))]
         comps = ["so", "coretests", "regscheck", "efi", *natives] + (["qemu"] if qemu == "source" else []) \
-            + (["igt"] if (tree / "fakegpu/igt/build.sh").exists() else [])
+            + (["igt"] if (tree / "models/gpu/igt/build.sh").exists() else [])
         bt = tree / "tools/build/b" if (tree / "tools/build/b").is_file() else BTOOL
         driver = bt.read_bytes()
         for component, source in (("rbtc", "tools/build/rbt.pin"), ("osimg", "tools/osimg/osimg.fsproj")):
@@ -1721,7 +1721,7 @@ class Wave:
             if check_items:
                 e["ONLY"] = "^(" + "|".join(map(re.escape, check_items)) + ")$"
             with open(vd / "check_all.out", "w") as co:
-                r = subprocess.run([str(tree / "fakegpu/harness/check_all.sh"), self.tier], cwd=tree, env=e,
+                r = subprocess.run([str(tree / "models/gpu/harness/check_all.sh"), self.tier], cwd=tree, env=e,
                                    stdout=co, stderr=subprocess.STDOUT)
             out = (vd / "check_all.out").read_text(errors="replace")
             if r.returncode == 98:
@@ -2091,7 +2091,7 @@ def run_wave(tier="full", land=True, batch=None, only=None):
     if not subs:
         print("no pending sets")
         return 0
-    for c in (["gc"], ["prune", "--trim"]):   # retention before every wave: b gc + 2 h bulk trim of fake*/runs
+    for c in (["gc"], ["prune", "--trim"]):   # retention before every wave: b gc + 2 h bulk trim of models/*/runs
         subprocess.run([str(BTOOL), *c], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.run([str(BTOOL), "floor-wait", "wave"], stdout=subprocess.DEVNULL)   # disk floor (prunes, waits)
     wid = time.strftime("%m%d-%H%M%S")
@@ -2806,14 +2806,14 @@ CO_AUTHOR = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 
 def publish_models(W, landed):
-    """A landed wave that touches the GPU model (fakegpu/, gpu/) republishes the
-    published .so (and the QEMU prefix when fakegpu/qemu/ changed) from the new
+    """A landed wave that touches the GPU model (models/gpu/, gpu/) republishes the
+    published .so (and the QEMU prefix when models/gpu/qemu/ changed) from the new
     baseline, so nothing outside pinned runs tests a stale model."""
     paths = {r for s in landed for r, *_ in s["changes"]}
     comps = []
-    if any(r.startswith(("fakegpu/", "gpu/")) and not r.startswith("fakegpu/qemu/") for r in paths):
+    if any(r.startswith(("models/gpu/", "gpu/")) and not r.startswith("models/gpu/qemu/") for r in paths):
         comps.append("so")
-    if any(r.startswith("fakegpu/qemu/") for r in paths):
+    if any(r.startswith("models/gpu/qemu/") for r in paths):
         comps.append("qemu")
     env = dict(os.environ, B_ROOT=str(ROOT))
     for c in comps:

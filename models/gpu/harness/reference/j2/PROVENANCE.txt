@@ -1,0 +1,15 @@
+J2 display goldens (accept_modeset.sh NAME -> <NAME>_pipe<P>.png)
+
+Pre-existing (landed with J2/1214-224250, reviewed since):
+  s-dp1080, s-hdmi1080
+
+Blessed fresh 2026-12-15 (no prior history), each only from a run that was
+Linux strict PASS + HWLINT 0 AND passed models/gpu/harness/j2_content_check.py
+(pipe A pixel-equal to the reviewed s-dp1080 demo scene outside the console
+band; pipe B exactly the mode's resolution, mirror of pipe A in its top-left
+box, black elsewhere):
+  s-dp1440 s-dp4k s-hdmi4k                         (ADL-S, port F / TC3)
+  p-b-dp1080 p-b-hdmi1080 p-b-hdmi4k               (ADL-P, DDI B)
+  p-tc1 p-tc2-x2 p-tc3-hdmi p-tc4-4k p-tc3-tbt     (ADL-P Type-C: DP-alt x4,
+                                                    DP-alt x2, legacy HDMI,
+                                                    DP-alt 4K, Thunderbolt)

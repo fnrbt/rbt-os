@@ -92,11 +92,11 @@ case $ACCEL in
     tcg) ACC=(-accel tcg -cpu max) ;;
     *) fail "unknown accelerator $ACCEL" ;;
 esac
-W=${WORKDIR:-$ROOT/fakegpu/runs/hv-$MODE-$$}
+W=${WORKDIR:-$ROOT/models/gpu/runs/hv-$MODE-$$}
 EFI=${EFI:-${B_PIN_EFI:-}}
 [[ -n $EFI ]] || EFI=$("$ROOT/tools/build/b" path efi)
 [[ -s $EFI ]] || fail 'no EFI'
-QEMU=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 if [[ ! -x $QEMU && -z ${QEMU_BIN:-}${B_PIN_DIR:-} ]]; then QEMU=qemu-system-x86_64; fi
 OVMF=${OVMF:-$OVMF_CODE}
 [[ -s $OVMF && -r $OVMF ]] || fail "no readable firmware $OVMF"
@@ -192,7 +192,7 @@ LASTBOOT=1 SOAK=0
 if [[ $MODE == linux ]]; then
     [[ -z ${GUEST_RAM_MIB:-} ]] || FW+=(-fw_cfg "name=opt/fsc/hv/ram-mib,string=$GRAM")
     if [[ -z ${KERNEL:-} ]]; then
-        _hf VMLINUZ "$ROOT/fakegpu/runs/.kernel/vmlinuz-$KVER"
+        _hf VMLINUZ "$ROOT/models/gpu/runs/.kernel/vmlinuz-$KVER"
         KERNEL=$VMLINUZ
     fi
     [[ -s $KERNEL && -r $KERNEL ]] || fail "no readable kernel $KERNEL"

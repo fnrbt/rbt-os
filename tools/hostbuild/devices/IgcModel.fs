@@ -1,4 +1,4 @@
-/// Host build: fakenic's I226 model (fakenic/Core, compiled from its own files) on the host PCI bus.
+/// Host build: fakenic's I226 model (models/nic/Core, compiled from its own files) on the host PCI bus.
 /// The model leaves 0x50/0x70 for host-built MSI/MSI-X (as under QEMU); the bus puts its capabilities there
 /// and chains them to the model's own (PM at 0x40 -> PCIe at 0xA0 -> extended caps). DMA, interrupts and
 /// the clock are the bus's; frames the driver transmits are captured (and can be looped back).

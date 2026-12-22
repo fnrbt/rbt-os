@@ -1,8 +1,8 @@
 WAVE PROTOCOL (live 2026-12-14). Full docs: /home/dave/Dev/fsc/tools/wave/README.md, tools/build/README.md
 - Don't land into the shared tree yourself. Submit a set; the integrator lands it.
-- Submit: tools/wave/w submit <TRACK> <overlay-dir> [--prefix fakegpu/Core] [--patch x.patch] --desc "..." [--test 'CMD']...
+- Submit: tools/wave/w submit <TRACK> <overlay-dir> [--prefix models/gpu/Core] [--patch x.patch] --desc "..." [--test 'CMD']...
   * The overlay mirrors repo paths and holds ONLY the files you changed (or use --patch: -p1 unified diff against the shared tree). Deletions go in <overlay>/.wave/delete.
-  * Allowed: root *.fs, fsc.fsproj, test_*.fsx, os/, harness/, scripts/, fake*/ (build output is ignored).
+  * Allowed: root *.fs, fsc.fsproj, test_*.fsx, os/, harness/, scripts/, models/*/ (build output is ignored).
   * --test = a claimed test: a command run from the repo root inside the gate that must exit 0. Add one that proves your change.
   * Resubmitting replaces your pending set; `tools/wave/w withdraw <TRACK>` drops it.
   * The stale-copy guard refuses overlay files that differ from the shared tree and are older than it (a stale full copy that would revert other tracks). Submit only the files you changed, or a diff.
@@ -17,7 +17,7 @@ WAVE PROTOCOL (live 2026-12-14). Full docs: /home/dave/Dev/fsc/tools/wave/README
 - check_all on your own tree now builds the .so/natives/QEMU from YOUR tree's sources (it used to test the shared pinned ones).
 - Waves run on a schedule (R runs them). Wave 1 cutoff: ~45 min from this message.
 - BUILDS: no bare dotnet/fsc builds. Use tools/build/dn build|test|run|publish ... (= dotnet under a host-wide build slot) or tools/build/b slot -- CMD... for anything heavy (make, fsc compiles: b slot -- dotnet bin/Debug/net10.0/fsc.dll ...). Add -nodeReuse:false to dotnet build. Builds yield to queued VMs when load is high; B_VM_PRIO=1 only for genuinely urgent work.
-- NO DIRECT EDITS to the shared tree at all, including your own fake*/ directories, harness hooks and scripts. Work in an overlay and submit. Read-only use of the shared tree (running tests, b builds) is fine.
+- NO DIRECT EDITS to the shared tree at all, including your own models/*/ directories, harness hooks and scripts. Work in an overlay and submit. Read-only use of the shared tree (running tests, b builds) is fine.
 - KERNEL.FS HOOKS (approved by L, owner): each track adds its own one-line hook in its set, at these spots:
   * I: `igcBoot ()` right before "// --- Spawn the ring-3 isolated proc"
   * T: `tpdStart ()` and `ecStart ()` right after "mprocHook ()" (end of the console spawn block; that line comes with L's wave-1 set)

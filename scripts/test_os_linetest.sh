@@ -10,11 +10,11 @@
 set -u
 ROOT=${ROOT:-$(pwd)}   # run from the repo root
 N=${N:-3}
-W="$ROOT/fakegpu/runs/test-os-linetest-$$"
+W="$ROOT/models/gpu/runs/test-os-linetest-$$"
 rm -rf "$W"; mkdir -p "$W"
 WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=${TIMEOUT:-150} SMP=4 MACHINE=q35 MEMORY=2048 \
   QEMU_EXTRA="-fw_cfg name=opt/fsc/linetest,string=$N" \
-  SEED_STATE=$ROOT/fakegpu/harness/reference/seed_gop_1024x768.json \
+  SEED_STATE=$ROOT/models/gpu/harness/reference/seed_gop_1024x768.json \
   bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1 || true
 log=$W/fsc-fakegpu-vfio-qemu.log
 if [ ! -s "$log" ]; then tail -5 "$W/run.out"; echo "FAIL: no OS log"; exit 1; fi

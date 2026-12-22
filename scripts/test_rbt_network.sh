@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-work=${WORKDIR:-$root/fakegpu/runs/rbt-net-$(date +%m%d-%H%M%S)-$$}
+work=${WORKDIR:-$root/models/gpu/runs/rbt-net-$(date +%m%d-%H%M%S)-$$}
 if [[ $# = 0 ]]; then
     bash "$root/scripts/build_rbt_kernel.sh" "$work/image" net
     OS_EFI=$work/image/esp/EFI/BOOT/BOOTX64.EFI
@@ -12,8 +12,8 @@ export OS_EFI
 # b run pins the device models independently of the source tree, including
 # when this script is run from a composed checkout.
 if [[ -n ${B_PIN_DIR:-} ]]; then
-    : "${FAKENIC_SO:=$B_PIN_DIR/root/fakenic/Native/out/libfakenic_igc.so}"
-    : "${FAKENIC_RTL_SO:=$B_PIN_DIR/root/fakenic/NativeRtl8125/out/libfakenic_rtl8125.so}"
+    : "${FAKENIC_SO:=$B_PIN_DIR/root/models/nic/Native/out/libfakenic_igc.so}"
+    : "${FAKENIC_RTL_SO:=$B_PIN_DIR/root/models/nic/NativeRtl8125/out/libfakenic_rtl8125.so}"
     export FAKENIC_SO FAKENIC_RTL_SO
 fi
 export OS_READY_RE='\[RBT\] dispatch'

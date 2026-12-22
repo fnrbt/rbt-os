@@ -20,7 +20,7 @@ module GpuIntel
 // plane programming of step 3-4 is still exercised against pipe A, so the
 // backend trace can verify the register writes (intelDbgExercise).
 //
-// Register definitions: fakegpu/regs/intel_regs.fs (module IntelRegs).
+// Register definitions: models/gpu/regs/intel_regs.fs (module IntelRegs).
 // ============================================================================
 
 // --- Registers missing from intel_regs.fs (defined locally) ---

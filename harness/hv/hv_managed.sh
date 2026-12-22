@@ -264,7 +264,7 @@ else
     cow_drive=(-drive "file=$W/cow-base.img,if=none,id=cowbase,format=raw,readonly=on"
                -device nvme,serial=cowbase,drive=cowbase)
 fi
-qemu=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 if [[ $mode == oracle ]]; then
     if ((${#lifecycle[@]})); then
         python3 -I harness/hv/lifecycle/measure.py oracle "$W" "$qemu" "$(sock_dir "$W")"

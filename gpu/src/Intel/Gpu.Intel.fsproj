@@ -3,7 +3,7 @@
   <!-- Intel Gen12 (Xe-LP) EU ISA: decoder, Mesa-identical disassembler,
        encoder and EU emulator. Standalone library with no dependencies
        beyond FSharp.Core, kept NativeAOT-safe (no reflection, no printf
-       with value-type holes) so fakegpu/Core can reference it. -->
+       with value-type holes) so models/gpu/Core can reference it. -->
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>

@@ -1,0 +1,15 @@
+# track A: libvfio-user build products (reproduce with native/build.sh)
+native/src/
+native/meson/
+native/deps/
+native/build/
+native/prefix/
+# .NET build output
+Vfu/bin/
+Vfu/obj/
+# track N: NativeAOT model library (models/gpu/Native)
+Native/bin/
+Native/obj/
+Native/publish/
+Native/test/host_test
+Native/test/*.o

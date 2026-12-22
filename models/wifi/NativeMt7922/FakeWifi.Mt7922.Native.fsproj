@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    NativeAOT shared library: the MT7922 (mt7921e) Wi-Fi model behind the fsc-pci-model C ABI
+    (models/gpu/qemu/abi/fakegpu_model.h + fsc_pci_model.h, incl. the network part).
+    Build:  dotnet publish -c Release -r linux-x64 -o out
+    Output: out/libfakewifi_mt7922.so
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libfakewifi_mt7922</AssemblyName>
+    <RootNamespace>FakeWifi.Mt7922.Native</RootNamespace>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <SelfContained>true</SelfContained>
+    <NoWarn>$(NoWarn);9;202</NoWarn>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Host.fs" />
+    <Compile Include="Exports.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <DirectPInvoke Include="libc" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Mt7922/Core/FakeWifi.Mt7922.fsproj" />
+  </ItemGroup>
+</Project>

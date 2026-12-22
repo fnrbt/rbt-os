@@ -1,5 +1,5 @@
 // End-to-end interop test between the REAL unmodified kernel driver `os/sdhci.fs`
-// and the `fakestorage/Core/SdhciController.fs` hardware model for BOTH SDHC and eMMC.
+// and the `models/storage/Core/SdhciController.fs` hardware model for BOTH SDHC and eMMC.
 //
 // Run:
 //   dotnet fsi --define:HOST_TEST scripts/test_sdhci_model_interop.fsx
@@ -7,7 +7,7 @@
 // Note: `os/sdhci.fs` expects kernel MMIO/PCI/bdev/memory primitives to be in scope
 // before it is loaded. Because FSI evaluates `#load`ed files before script body code,
 // this script writes a temporary host shim + runner under a scratch temp directory
-// (always cleaned up in `finally`), loads the REAL unmodified `fakestorage/Core/*.fs`
+// (always cleaned up in `finally`), loads the REAL unmodified `models/storage/Core/*.fs`
 // and `os/sdhci.fs`, and runs all interop checks against real `SdhciController` instances.
 
 open System
@@ -15,7 +15,7 @@ open System.Diagnostics
 open System.IO
 
 let private repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
-let private coreDir = Path.Combine(repoRoot, "fakestorage", "Core")
+let private coreDir = Path.Combine(repoRoot, "models", "storage", "Core")
 let private osSdhciPath = Path.Combine(repoRoot, "os", "sdhci.fs")
 
 let private hostShimCode = """

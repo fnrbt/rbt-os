@@ -20,7 +20,7 @@ efi=$(B_ROOT="$ROOT" B_EFI_COMPILER=rbt "$B" path efi --files-from "$W/files.txt
 mkdir -p "$W/esp/EFI/BOOT"
 cp "$efi" "$W/esp/EFI/BOOT/BOOTX64.EFI"
 
-qemu=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 if [[ ! -x $qemu ]]; then
     qemu=$("$B" path qemu | tail -1) || fail 'QEMU build failed'
 fi

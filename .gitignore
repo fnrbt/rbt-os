@@ -14,7 +14,7 @@ __pycache__/
 # ---- Run directories / logs (harness output) -------------------------------
 runs/
 *.log
-!fakegpu/harness/reference/*.log
+!models/gpu/harness/reference/*.log
 
 # ---- Disk images, VM state, firmware stores -------------------------------
 *.img
@@ -28,33 +28,33 @@ NvVars
 
 # ---- fakegpu generated trees ----------------------------------------------
 # QEMU: pristine release tarball, extracted+patched source, build, installs
-fakegpu/qemu/dl/
-fakegpu/qemu/src/
-fakegpu/qemu/build/
-fakegpu/qemu/prefixes/
-fakegpu/qemu/prefix
-fakegpu/qemu/.prefix-new-*
-# libvfio-user build products (fakegpu/native/build.sh)
-fakegpu/native/src/
-fakegpu/native/meson/
-fakegpu/native/deps/
-fakegpu/native/build/
-fakegpu/native/prefix/
-# IGT build (fakegpu/igt/build.sh WORK OUT): binaries + shared-lib closure
-fakegpu/igt/out/
-fakegpu/igt/work/
+models/gpu/qemu/dl/
+models/gpu/qemu/src/
+models/gpu/qemu/build/
+models/gpu/qemu/prefixes/
+models/gpu/qemu/prefix
+models/gpu/qemu/.prefix-new-*
+# libvfio-user build products (models/gpu/native/build.sh)
+models/gpu/native/src/
+models/gpu/native/meson/
+models/gpu/native/deps/
+models/gpu/native/build/
+models/gpu/native/prefix/
+# IGT build (models/gpu/igt/build.sh WORK OUT): binaries + shared-lib closure
+models/gpu/igt/out/
+models/gpu/igt/work/
 # NativeAOT outputs
 **/Native*/out/
 **/Native*/publish/
-fakegpu/Native/test/host_test
-fakegpu/Native/test/*.o
+models/gpu/Native/test/host_test
+models/gpu/Native/test/*.o
 
 # ---- other generated ------------------------------------------------------
-fakehid/dl/
-fakehid/tools/
-fakehid/osdev/gen/
+models/hid/dl/
+models/hid/tools/
+models/hid/osdev/gen/
 user/hello.elf
 
-# ---- large reference captures: committed as *.zst (unpack: fakegpu/harness/reference/unpack.sh) ----
-fakegpu/harness/reference/linux_i915.jsonl
-fakegpu/harness/reference/dma/*.bin
+# ---- large reference captures: committed as *.zst (unpack: models/gpu/harness/reference/unpack.sh) ----
+models/gpu/harness/reference/linux_i915.jsonl
+models/gpu/harness/reference/dma/*.bin

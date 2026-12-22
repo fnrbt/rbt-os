@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- AMD FCH platform model (track AP).  Reuses models/hid/Core for the
+       DesignWare I2C controller, the I2C bus and the I2C-HID touchpad. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <Nullable>disable</Nullable>
+    <WarningLevel>3</WarningLevel>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <IsAotCompatible>true</IsAotCompatible>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Tests/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="AmdGpio.fs" />
+    <Compile Include="AmdPmc.fs" />
+    <Compile Include="Model.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../hid/Core/FakeHid.Core.fsproj" />
+  </ItemGroup>
+</Project>

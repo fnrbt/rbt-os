@@ -12,7 +12,7 @@ case $MODE in
 esac
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
-export WORKDIR=${WORKDIR:-$ROOT/fakegpu/runs/hv-claim-$MODE-$$}
+export WORKDIR=${WORKDIR:-$ROOT/models/gpu/runs/hv-claim-$MODE-$$}
 export B_VM_MEM=${MEMORY:-2048} B_KVM=1
 remote=${HV_REMOTE:-local}
 pins='qemu efi nonative'

@@ -12,7 +12,7 @@ if printf '%s\n' "$body" | grep -qE '\[\||let mutable'; then
   echo "FAIL: putx* allocates (array literal or mutable local):"
   printf '%s\n' "$body" | grep -nE '\[\||let mutable'; exit 1
 fi
-W="$ROOT/fakegpu/runs/test-os-putx-$$"
+W="$ROOT/models/gpu/runs/test-os-putx-$$"
 rm -rf "$W"; mkdir -p "$W"
 WORKDIR=$W SMP=1 OS_KVM_WHERE=local bash "$ROOT/scripts/os_kvm.sh" || exit 1
 log=$W/serial.log

@@ -15,14 +15,14 @@
 # Env: TIMEOUT (60 s), WORKDIR, QEMU_BIN, OVMF_CODE, KEEP=1.
 set -u
 ROOT=${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
-W=${WORKDIR:-$ROOT/fakegpu/runs/test-rbt-div-trap-$(date +%m%d-%H%M%S)-$$}
+W=${WORKDIR:-$ROOT/models/gpu/runs/test-rbt-div-trap-$(date +%m%d-%H%M%S)-$$}
 TIMEOUT=${TIMEOUT:-60}
 rm -rf "$W"; mkdir -p "$W"
 fail() { echo "FAIL: $*"; exit 1; }
 bash "$ROOT/scripts/build_rbt_kernel.sh" "$W" trap || exit $?
 EFI=$W/esp/EFI/BOOT/BOOTX64.EFI
 
-QEMU=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 [[ -x $QEMU || ! -x $ROOT/tools/build/b ]] || QEMU=$("$ROOT/tools/build/b" path qemu 2>/dev/null | tail -1)
 [[ -x $QEMU ]] || fail "no QEMU ($QEMU)"
 source "$ROOT/scripts/hostfiles.sh" || fail "host files unavailable"

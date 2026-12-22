@@ -54,7 +54,7 @@ chmod +x "$r/init"
 (cd "$r"; find . -print0 | cpio --null -o -H newc --quiet | gzip -n) > "$w/initrd.gz"
 for id in one two; do printf '%s\n' "$id" > "$w/$id/id"; touch "$w/$id/$id"; done
 for id in one two; do
-    timeout 45 "${QEMU_BIN:-$PWD/fakegpu/qemu/prefix/bin/qemu-system-x86_64}" \
+    timeout 45 "${QEMU_BIN:-$PWD/models/gpu/qemu/prefix/bin/qemu-system-x86_64}" \
         -machine q35,accel=kvm -cpu host -m 384 -nodefaults -no-reboot -display none -monitor none \
         -kernel "$VMLINUZ" -initrd "$w/initrd.gz" -append "console=ttyS0 rdinit=/init quiet guest=$id" \
         -fsdev "local,id=p,path=$w/$id,security_model=none,readonly=on" -device virtio-9p-pci,fsdev=p,mount_tag=private \

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/fsc-vfio}"
+WORKDIR="${WORKDIR:-$ROOT/models/gpu/runs/fsc-vfio}"
 mkdir -p "$WORKDIR"
 WORKDIR="$(cd "$WORKDIR" && pwd)"
 EFI="$WORKDIR/fsc-fakegpu-vfio-BOOTX64.EFI"
@@ -60,7 +60,7 @@ ESP="$WORKDIR/fsc-fakegpu-vfio-esp"
 SOCK="$(sock_dir "$WORKDIR")/fsc-fakegpu-vfio.sock"   # 108-byte socket path limit
 REQUIRE_FLUSH="${REQUIRE_FLUSH:-0}"
 # BACKEND_CMD: backend executable (empty = python3 scripts/fake_gpu_vfio_user.py),
-#   e.g. BACKEND_CMD=fakegpu/Vfu/bin/Release/net10.0/FakeGpu.Vfu (same CLI flags).
+#   e.g. BACKEND_CMD=models/gpu/Vfu/bin/Release/net10.0/FakeGpu.Vfu (same CLI flags).
 # I915=1 (default): emulate the i915 register model (GGC, forcewake ack,
 #   virtual eDP, GGTT/plane sniffing) with the flags run_linux_probe.sh uses.
 # TRACE=1 (default): --trace-access --trace-bar-all, TRACE_LIMIT lines.
@@ -71,11 +71,11 @@ TRACE="${TRACE:-1}"
 TRACE_LIMIT="${TRACE_LIMIT:-4000}"
 SHARED_MEMORY="${SHARED_MEMORY:-1}"
 # SEED_STATE=FILE: start the model from a saved device state (e.g. the GOP
-#   handoff fakegpu/harness/reference/seed_gop_1024x768.json).
+#   handoff models/gpu/harness/reference/seed_gop_1024x768.json).
 # DUMP_STATE=FILE: save the device state the OS leaves behind at exit.
 # DMA_SNAPSHOT_DIR=DIR: dump GGTT-mapped guest pages + scanout at exit.
 # BACKEND_MODE=vfio-user (default): external backend over a vfio-user socket.
-# BACKEND_MODE=inqemu: QEMU_BIN (default fakegpu/qemu/prefix/bin/...) with the
+# BACKEND_MODE=inqemu: QEMU_BIN (default models/gpu/qemu/prefix/bin/...) with the
 #   built-in fsc-intel-gpu device dlopen()ing MODEL_SO; same model flags
 #   (minus --socket) via args=.  Model log lines come from QEMU's stderr.
 # ICOUNT=..., QEMU_RTC=...: passed as -icount / -rtc (reproducible runs, e.g.
@@ -163,7 +163,7 @@ if [[ "$REQUIRE_FLUSH" = "1" ]]; then
     BACKEND_ARGS+=(--require-flush)
 fi
 if [[ "$I915" = "1" ]]; then
-    # Same i915 flags/BAR sizes as fakegpu/harness/run_linux_probe.sh.
+    # Same i915 flags/BAR sizes as models/gpu/harness/run_linux_probe.sh.
     BACKEND_ARGS+=(
         --size 0x1000000
         --bar2-size 0x10000000
@@ -267,8 +267,8 @@ vm_mem="$MEMORY"
 if (( VM_LMEM_TOUCH > 0 )); then vm_mem=$(( MEMORY + VM_LMEM_TOUCH )); fi
 if [[ -x "$ROOT/tools/build/b" ]]; then "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --mem "$vm_mem" --max "$TIMEOUT" --tag "run_fake_gpu_vfio_user $WORKDIR" || true; fi
 if [[ "$BACKEND_MODE" = "inqemu" ]]; then
-    QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
-    MODEL_SO="${MODEL_SO:-$ROOT/fakegpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so}"
+    QEMU_BIN="${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}"
+    MODEL_SO="${MODEL_SO:-$ROOT/models/gpu/Native/bin/Release/net10.0/linux-x64/publish/libfakegpu_model.so}"
     if [[ ! -r "$MODEL_SO" ]]; then
         echo "BACKEND_MODE=inqemu: no model .so at $MODEL_SO (set MODEL_SO)" >&2
         exit 2

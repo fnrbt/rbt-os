@@ -11,8 +11,8 @@ ROOT="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$ROOT" || exit 2
 bad=$(grep -rnE "(^|[[:space:]\"'=(:-])(/usr/share/OVMF|/usr/share/ovmf|/lib/firmware|/lib/modules)" \
         --include='*.sh' --include='*.py' --include='*.bash' \
-        scripts harness fakegpu/harness fakegpu/multi fakegpu/qemu/test fakenic fakehid fakewifi fakeaudio fakefch \
-        fake*/harness fake*/multi os 2>/dev/null \
+        scripts harness models/gpu/harness models/gpu/multi models/gpu/qemu/test fakenic fakehid fakewifi fakeaudio fakefch \
+        models/*/harness models/*/multi os 2>/dev/null \
       | grep -v '/runs/' | grep -v '^scripts/hostfiles\.sh:' | grep -v '^scripts/lint_hostpaths\.sh:' \
       | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | grep -v 'hostpath-ok:' | sort -u)
 if [[ -n "$bad" ]]; then

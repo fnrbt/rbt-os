@@ -16,7 +16,7 @@ if [[ -z ${OS_EFI:-} ]]; then
     export OS_EFI="$B_PIN_EFI"
 fi
 
-export WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/app-probe-$$}"
+export WORKDIR="${WORKDIR:-$ROOT/models/gpu/runs/app-probe-$$}"
 OS_KVM_WHERE="${OS_KVM_WHERE:-local}" OS_KVM_APP_PROBE=1 \
     OS_KVM_HELLO='[APP-PROBE] shared-rva=' \
     OS_KVM_ALIVE='^\[APP-PROBE\] PASS 8192 paragraphs; widths 20/32; cursors 2/3; restart reset; forced GC[[:space:]]*$' \

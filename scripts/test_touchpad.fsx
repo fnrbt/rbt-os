@@ -1,6 +1,6 @@
 #load "../os/units.fs"
 #load "../os/touchpad_gesture.fs"
-#load "../fakehid/Core/Gesture.fs"
+#load "../models/hid/Core/Gesture.fs"
 
 open FakeHid
 open TouchpadGesture
@@ -43,7 +43,7 @@ let run res (script: Script) =
         x,y,h,w,List.ofSeq events)
 
 let laptop name res dx dy =
-    let trace = Gesture.load (__SOURCE_DIRECTORY__ + "/../fakehid/harness/gestures/" + name + ".gesture")
+    let trace = Gesture.load (__SOURCE_DIRECTORY__ + "/../models/hid/harness/gestures/" + name + ".gesture")
     check name [ (0,0,0,0,["tap",0]); (0,0,0,-8,[]); (dx,dy,0,0,[]); (0,0,0,0,["button",1;"button",0]) ] (run res trace)
 
 laptop "basic" 12 933 -266
@@ -164,7 +164,7 @@ printfn "PASS: touchpad gestures"
 // or discrete wheel ticks against accelerated continuous distances.
 let exportLinux path =
     use output = System.IO.File.CreateText path
-    for trace in [Gesture.load (__SOURCE_DIRECTORY__ + "/../fakehid/harness/gestures/basic.gesture"); extra; scrolls] do
+    for trace in [Gesture.load (__SOURCE_DIRECTORY__ + "/../models/hid/harness/gestures/basic.gesture"); extra; scrolls] do
         for (label,frames),(x,y,h,w,events) in List.zip (List.groupBy (fun f -> f.Gesture) trace.Frames) (run 12 trace) do
             let edges =
                 events |> List.map (function

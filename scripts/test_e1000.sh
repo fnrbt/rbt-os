@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Same NIC, subnet, MAC, and content-checked TCP transfer in both guests.
 # E1000_MODEL=e1000 (82540EM), e1000-82544gc, e1000-82545em, e1000e (82574L).
-# i219-lm / i219-v: set I219_SO to the published fakenic/NativeI219
+# i219-lm / i219-v: set I219_SO to the published models/nic/NativeI219
 # libfakenic_i219.so and QEMU_BIN to QEMU with fsc-pci-model.
 #   bash scripts/test_e1000.sh linux VMLINUZ DRIVER.KO[.zst] STATIC_BUSYBOX
 #   OVMF_CODE=... OVMF_VARS=... bash scripts/test_e1000.sh os BOOTX64.EFI
@@ -132,7 +132,7 @@ PY
 # Let the peer reserve the ephemeral port. Its first log record is the ready signal.
 mkfifo "$work/peer"
 exec {peer_fd}<>"$work/peer"
-python3 -I "$root/fakenic/harness/bulk_peer.py" 0 "$work/peer" &
+python3 -I "$root/models/nic/harness/bulk_peer.py" 0 "$work/peer" &
 peer_pid=$!
 read -r -t 5 -u "$peer_fd" state address
 [[ $state = listening ]]

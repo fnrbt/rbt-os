@@ -10,7 +10,7 @@ if [[ -z ${B_PIN_DIR:-} ]]; then
 fi
 source scripts/hostfiles.sh
 : "${B_PIN_EFI:?missing pinned EFI}" "${VMLINUZ:?missing Linux kernel}"
-W=${WORKDIR:-$ROOT/fakegpu/runs/hv-desktop-$$}
+W=${WORKDIR:-$ROOT/models/gpu/runs/hv-desktop-$$}
 mkdir -p "$W/esp/EFI/BOOT"
 W=$(realpath "$W")
 cp "$B_PIN_EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
@@ -48,7 +48,7 @@ if [[ $INTERACTIVE = 1 ]]; then
 fi
 export PERSIST RECORD INTERACTIVE B_VM_MEM=$MEMORY
 printf 'Desktop run: %s\n' "$W"
-QEMU=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 B_KVM=0 tools/build/b vm --kvm --weight "$HOST_SMP" --tag 'hv desktop' -- \
     python3 -I harness/hv/desktop_session.py "$W" "$TIMEOUT" "$QEMU" \
     -machine q35 -enable-kvm -cpu host -m "$MEMORY" -smp "$HOST_SMP" \

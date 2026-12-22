@@ -5,7 +5,7 @@ module Rtl8125
 // Realtek RTL8125B 2.5GbE and RTL8168H/8111H/8168M GbE on the netdev API.
 // They share one stack registration kind; the PCI ID and XID select the MAC.
 //
-// Register names: fakenic/regs/rtl8125_regs.fs (shared with the emulated
+// Register names: models/nic/regs/rtl8125_regs.fs (shared with the emulated
 // controllers). Init order follows Linux r8169 v7.0 (MAC versions 46 and
 // 63, rtl_hw_init_8168g/8125, rtl_hw_start_*); the PHY firmware patch is not
 // loaded (r8169 runs without it too; the chip falls back to its ROM code).

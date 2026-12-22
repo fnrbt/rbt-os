@@ -49,7 +49,7 @@ done
 EOF
 chmod +x "$r/init"
 (cd "$r"; find . -print0 | cpio --null -o -H newc --quiet | gzip -n) > "$work/initrd.gz"
-qemu=${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 if [[ ( ${1:-} == nested || ${1:-} == enumerate ) && $# -le 2 ]]; then
     efi=${2:-${B_PIN_EFI:?missing pinned EFI}}
     : "${OVMF_CODE:?missing pinned OVMF}"

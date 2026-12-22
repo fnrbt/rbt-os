@@ -9,7 +9,7 @@ harness/multi/multi.sh --mode both gpu:gop_1024x768 nvme ahci xhci-kbd nic touch
 listed device at its fixed PCI slot. It then runs two boots:
 
 * **linux**: boots the host's kernel (`/boot/vmlinuz-$KVER`, cached in
-  `fakegpu/runs/.kernel/`) with one busybox initrd. The initrd holds the
+  `models/gpu/runs/.kernel/`) with one busybox initrd. The initrd holds the
   modules (with their dependencies and firmware) and the `guest.sh` of every
   device. Each `guest.sh` runs in turn, then the full dmesg is dumped.
 * **os**: boots the OS on the same devices. Pass `OS_EFI` or use the build
@@ -39,7 +39,7 @@ output: each device hook still defines the evidence it checks. Omit
 Results are in `<run>/summary.txt`: one PASS / FAIL / SKIP line per mode and
 device, then `MULTI: PASS|FAIL|SKIP`. The exit status is 0 for PASS (SKIPs
 allowed), 1 for any FAIL, and 77 if no device ran. The run directory
-(`WORKDIR`, default `fakegpu/runs/multi-<ts>-<pid>`) has this layout:
+(`WORKDIR`, default `models/gpu/runs/multi-<ts>-<pid>`) has this layout:
 
 ```
 summary.txt  hooks/ (snapshot of the hooks used, sources.txt)
@@ -64,7 +64,7 @@ Env:
 | `GUEST_TIMEOUT` | 150 | guest time limit for each `guest.sh`, in seconds |
 | `ICOUNT` | `shift=1,sleep=off` | QEMU icount setting; `off` disables it |
 | `KVER` | | guest kernel version |
-| `QEMU_BIN` | `fakegpu/qemu/prefix` | QEMU binary |
+| `QEMU_BIN` | `models/gpu/qemu/prefix` | QEMU binary |
 | `OS_EFI` | | OS EFI to boot |
 | `EXTRA_QEMU_ARGS` | | extra QEMU arguments |
 | `KERNEL_APPEND` | | extra kernel command line |
@@ -82,11 +82,11 @@ Nothing goes to `/tmp`.
 |---|---|---|
 | 00:02.0 | Intel GPU (`fsc-intel-gpu`) | `harness/multi/devices/gpu` |
 | 00:04.0 | NVMe (QEMU `nvme`) | `harness/multi/devices/nvme` |
-| 00:05.0 | reserved: I226 NIC (track I) | `fakenic/multi/nic` |
-| 00:06.0 | virtio-net (QEMU `virtio-net-pci`, own user-net 10.0.4.0/24; OS driver os/vnet.fs, track N2) | `fakenic/multi/vnet` |
-| 00:07.0 | RTL8125B 2.5GbE NIC (fakenic rtl8125 model, own user-net 10.0.3.0/24; track N2) | `fakenic/multi/nic2` |
+| 00:05.0 | reserved: I226 NIC (track I) | `models/nic/multi/nic` |
+| 00:06.0 | virtio-net (QEMU `virtio-net-pci`, own user-net 10.0.4.0/24; OS driver os/vnet.fs, track N2) | `models/nic/multi/vnet` |
+| 00:07.0 | RTL8125B 2.5GbE NIC (fakenic rtl8125 model, own user-net 10.0.3.0/24; track N2) | `models/nic/multi/nic2` |
 | 00:14.0 | xHCI + USB keyboard (QEMU `qemu-xhci`, `usb-kbd`) | `harness/multi/devices/xhci-kbd` |
-| 00:15.0 | reserved: LPSS I2C controller + touchpad (track T) | `fakehid/multi/touchpad` |
+| 00:15.0 | reserved: LPSS I2C controller + touchpad (track T) | `models/hid/multi/touchpad` |
 | 00:1f.2 | ICH9 AHCI (built into q35; on pc an `ich9-ahci` at 00:1f.0) | `harness/multi/devices/ahci` |
 
 A device that is not in the table picks a free slot and adds it here. Two
@@ -124,7 +124,7 @@ two places:
 
 * `harness/multi/devices/DEV/` for the stock QEMU devices and the GPU
 * `<top-level dir>/multi/DEV/` for track-owned hooks, for example
-  `fakenic/multi/nic/` and `fakehid/multi/touchpad/`
+  `models/nic/multi/nic/` and `models/hid/multi/touchpad/`
 
 Exactly one match is allowed. The hook directory, plus any `_*.sh` helpers
 next to it, is copied into the run directory before use. The hook needs two
@@ -190,13 +190,13 @@ to settle. The devices run one at a time, in command-line order, each under
 * Do not power off the guest or leave the console unusable. A background
   process may keep running; the GPU's KMS hold does this.
 
-### Minimal example (`fakenic/multi/nic/`)
+### Minimal example (`models/nic/multi/nic/`)
 
 ```bash
 # host.sh
 DEV_SLOT=05.0
 DEV_KSITE='igc'
-NIC_SO="$ROOT/fakenic/bin/libfakenic_model.so"
+NIC_SO="$ROOT/models/nic/bin/libfakenic_model.so"
 dev_check_available() { [[ -r $NIC_SO ]] || { echo "no $NIC_SO"; return 1; }; }
 dev_qemu_args() {
     printf '%s\n' -netdev user,id=mnic0 -device

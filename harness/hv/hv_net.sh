@@ -11,8 +11,8 @@ case $HV_NET_GUESTS in 1|2) ;; *) echo 'HV_NET_GUESTS must be 1 or 2' >&2; exit 
 if [[ ${1:-} != --vm && ${1:-} != --check ]]; then
     export EFI=${EFI:-${B_PIN_EFI:-}}
     [[ -n $EFI ]] || EFI=$(tools/build/b path efi)
-    export KERNEL=${KERNEL:-${VMLINUZ:-$ROOT/fakegpu/runs/.kernel/vmlinuz-$KVER}}
-    export WORKDIR=${WORKDIR:-$ROOT/fakegpu/runs/hv-net-$$}
+    export KERNEL=${KERNEL:-${VMLINUZ:-$ROOT/models/gpu/runs/.kernel/vmlinuz-$KVER}}
+    export WORKDIR=${WORKDIR:-$ROOT/models/gpu/runs/hv-net-$$}
     if [[ $HV_NET_GUESTS == 2 ]]; then
         # Use the production two-manager graph, not a second VMM launcher.
         PCI=0 GUEST_RAM_MIB=${HV_NET_RAM_MIB:-256} bash harness/hv/hv_managed.sh nested

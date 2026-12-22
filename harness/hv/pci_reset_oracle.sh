@@ -7,8 +7,8 @@ cd "$root"
 source scripts/hostfiles.sh
 rounds=${PCI_RESET:-3}
 [[ $rounds =~ ^[1-9][0-9]?$ ]] || { echo 'PCI_RESET must be 1..99' >&2; exit 1; }
-_hf VMLINUZ "$root/fakegpu/runs/.kernel/vmlinuz-$KVER"
-qemu=${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+_hf VMLINUZ "$root/models/gpu/runs/.kernel/vmlinuz-$KVER"
+qemu=${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 mkdir -p "${WORKDIR:-$root/.cache}"
 w=$(mktemp -d "${WORKDIR:-$root/.cache}/pci-reset.XXXXXXXX")
 echo "Linux PCI reset logs: $w"

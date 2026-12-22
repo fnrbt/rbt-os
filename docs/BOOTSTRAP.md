@@ -13,9 +13,9 @@ device-model `.so`s, QEMU, and the Linux-guest harnesses. Everything listed as
 | `../rbt-composit/` | Required sibling checkout. The desktop and OS compile the same `src/ResizeGeometry.fs` for edge and corner drags. The OS links it into the native EFI; it does not load a desktop assembly. |
 | `../rbt-renderer/`, `../rbt-wisp/` | Required sibling checkouts. `PixelRaster.fs` and `Checkbox.fs` compile into the same EFI. Boot with `-fw_cfg name=opt/fsc/render-probe,string=software` and click **Tint** in the nested window. |
 | `os/` | the hobby OS (UEFI kernel, drivers, procs). Build list in compile order: `os/files.txt`. `user/`: ring-3 C demo, whose bytes are generated into `os/user_blobs.fs` (committed). |
-| `gpu/` | F# GPU kernel compiler (AMD GCN3, Intel Gen12, SPIR-V/GLSL backends + emulators), imported with history from the former `../gpu` repo. `gpu/src/Intel/Gpu.Intel.fsproj` is referenced by `fakegpu/Core`. |
-| `fakegpu/` | emulated Intel Gen12 GPU: `Core/` (F# model + Tests), `Native/` (NativeAOT C-ABI `.so`), `Vfu/` (vfio-user frontend), `qemu/` (in-QEMU `fsc-pci-model` device: `device/` sources, `patches/`, `build.sh`, pinned version), `harness/` (Linux i915 verdict harness, reference seeds), `igt/build.sh`, `multi/` hooks, `regs/`, `native/build.sh` (libvfio-user). |
-| `fakenic/`, `fakehid/`, `fakeusb/`, `fakewifi/` | other device models (I226 + RTL8125 NICs; I2C-HID touchpad/LPSS/GPIO/EC; UVC webcam; iwlwifi AX211 + MT7922 + air medium), same Core/Native/harness/multi pattern. |
+| `gpu/` | F# GPU kernel compiler (AMD GCN3, Intel Gen12, SPIR-V/GLSL backends + emulators), imported with history from the former `../gpu` repo. `gpu/src/Intel/Gpu.Intel.fsproj` is referenced by `models/gpu/Core`. |
+| `models/gpu/` | emulated Intel Gen12 GPU: `Core/` (F# model + Tests), `Native/` (NativeAOT C-ABI `.so`), `Vfu/` (vfio-user frontend), `qemu/` (in-QEMU `fsc-pci-model` device: `device/` sources, `patches/`, `build.sh`, pinned version), `harness/` (Linux i915 verdict harness, reference seeds), `igt/build.sh`, `multi/` hooks, `regs/`, `native/build.sh` (libvfio-user). |
+| `models/nic/`, `models/hid/`, `models/usb/`, `models/wifi/` | other device models (I226 + RTL8125 NICs; I2C-HID touchpad/LPSS/GPIO/EC; UVC webcam; iwlwifi AX211 + MT7922 + air medium), same Core/Native/harness/multi pattern. |
 | `harness/` | cross-device harnesses: `multi/multi.sh` (one VM, many devices), `acpi/` difftest, `cryptotest/`, `noalloc/`, `rbt/` (compiler regression and reproducibility checks). |
 | `scripts/` | OS build/run helpers (`run_fake_gpu_vfio_user.sh` = the main OS-in-QEMU launcher), Python vfio-user GPU backend (Intel + AMD), Linux probe scripts, storage/test scripts. |
 | `tools/build/` | `b`: content-addressed build store + VM/build slot service; `dn` = dotnet through a build slot. |
@@ -32,18 +32,18 @@ All of it is generated or downloaded, and reproducible from the steps below:
 
 - `bin/`, `obj/` at any depth: .NET build output (old commits tracked root `bin/`/`obj/` by mistake; untracked since 6b0ea00).
 - `/.cache/`: `b`'s build store (`.cache/b`, ~8 GB), wave state (`.cache/wave`), test caches.
-- `runs/` at any depth, `*.log` (except `fakegpu/harness/reference/*.log`): harness run output.
+- `runs/` at any depth, `*.log` (except `models/gpu/harness/reference/*.log`): harness run output.
 - `*.img *.qcow2 *.raw *.iso`, `os/esp/EFI/`, `os/esp/NvVars`: disk images, built EFI, OVMF var store.
-- `fakegpu/qemu/{dl,src,build,prefixes}/` and the `fakegpu/qemu/prefix` symlink: QEMU tarball, patched source, installs.
-- `fakegpu/native/{src,meson,deps,build,prefix}/`: libvfio-user build.
-- `fakegpu/igt/out/`, `fakegpu/igt/work/`: IGT build (binaries + Ubuntu shared-lib closure).
+- `models/gpu/qemu/{dl,src,build,prefixes}/` and the `models/gpu/qemu/prefix` symlink: QEMU tarball, patched source, installs.
+- `models/gpu/native/{src,meson,deps,build,prefix}/`: libvfio-user build.
+- `models/gpu/igt/out/`, `models/gpu/igt/work/`: IGT build (binaries + Ubuntu shared-lib closure).
 - `**/Native*/out/`, `**/Native*/publish/`: NativeAOT outputs.
-- `fakehid/{dl,tools,osdev/gen}/`, `user/hello.elf`, `__pycache__/`.
-- **Committed compressed:** `fakegpu/harness/reference/linux_i915.jsonl` (43 MB) and
-  `fakegpu/harness/reference/dma/*.bin` (13 MB) are in git as `*.zst` (zstd -19); the uncompressed files
-  stay gitignored. Unpack: `bash fakegpu/harness/reference/unpack.sh` (needs `zstd`);
-  `fakegpu/harness/tracediff.py` also unpacks the trace on demand. They are a Linux i915 reference capture
-  (register trace + GGTT/scanout dumps); recapture per `fakegpu/harness/reference/README.md`.
+- `models/hid/{dl,tools,osdev/gen}/`, `user/hello.elf`, `__pycache__/`.
+- **Committed compressed:** `models/gpu/harness/reference/linux_i915.jsonl` (43 MB) and
+  `models/gpu/harness/reference/dma/*.bin` (13 MB) are in git as `*.zst` (zstd -19); the uncompressed files
+  stay gitignored. Unpack: `bash models/gpu/harness/reference/unpack.sh` (needs `zstd`);
+  `models/gpu/harness/tracediff.py` also unpacks the trace on demand. They are a Linux i915 reference capture
+  (register trace + GGTT/scanout dumps); recapture per `models/gpu/harness/reference/README.md`.
 
 ## Host requirements
 
@@ -63,47 +63,47 @@ All builds go through `tools/build/b` / `tools/build/dn` (host build slots); out
    sibling `rbt-compiler` checkout (or set `B_RBT_DIR` to its location). Run
    `tools/build/b path rbtc` for the built compiler and `tools/build/b path osimg`
    for the OS linker. Run compiler regressions with `tools/build/b run bash harness/rbt/regress.sh`
-   or the `rbt-tests` item of `fakegpu/harness/check_all.sh`.
+   or the `rbt-tests` item of `models/gpu/harness/check_all.sh`.
 2. **OS EFI**: `tools/build/b path efi` (file list = `os/files.txt`).
    For a custom OS source list, run `tools/build/b path efi --files-from PATH`.
    Boot under QEMU: `scripts/run_fake_gpu_vfio_user.sh` (with the fake GPU) or `os/run.sh` (virtio devices).
-3. **fakegpu model .so**: `tools/build/b path so` (NativeAOT publish of `fakegpu/Native`, pulls in `fakegpu/Core` and `gpu/src/Intel`).
-   Other models: `tools/build/b path native:fakenic/Native` (likewise `fakenic/NativeRtl8125`, `fakehid/Native`, `fakehid/NativeEc`, `fakeusb/Native`, `fakewifi/Native`, `fakewifi/NativeMt7922`).
-   Core unit tests: `tools/build/dn run -c Release --project fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj` (an Exe runner, not a `dotnet test` project; `dn test` runs nothing). Built copy: `b path coretests`.
+3. **fakegpu model .so**: `tools/build/b path so` (NativeAOT publish of `models/gpu/Native`, pulls in `models/gpu/Core` and `gpu/src/Intel`).
+   Other models: `tools/build/b path native:models/nic/Native` (likewise `models/nic/NativeRtl8125`, `models/hid/Native`, `models/hid/NativeEc`, `models/usb/Native`, `models/wifi/Native`, `models/wifi/NativeMt7922`).
+   Core unit tests: `tools/build/dn run -c Release --project models/gpu/Core/Tests/FakeGpu.Core.Tests.fsproj` (an Exe runner, not a `dotnet test` project; `dn test` runs nothing). Built copy: `b path coretests`.
 4. **QEMU** (with the `fsc-pci-model` / `fsc-platform-model` devices): `tools/build/b publish qemu`.
    Downloads QEMU **11.1.4** (`https://download.qemu.org/qemu-11.1.4.tar.xz`, sha256
    `2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458`, signing key
-   `CEACC9E15534EBABB82D3FA03353C9CEF108B584`), applies `fakegpu/qemu/patches/`, builds x86_64-softmmu,
-   swaps `fakegpu/qemu/prefix`. Regenerate the patch after editing `fakegpu/qemu/device/`: `fakegpu/qemu/mkpatch.sh`.
-5. **libvfio-user** (only for the out-of-process `fakegpu/Vfu` path): `fakegpu/native/build.sh` (clones meson, json-c, cmocka, libvfio-user at the refs pinned in the script).
-6. **IGT**: `tools/build/b path igt` (= `fakegpu/igt/build.sh WORK OUT`; IGT tag **v2.6** from the upstream git, plus pinned Ubuntu .debs fetched with `apt-get download`, no root).
+   `CEACC9E15534EBABB82D3FA03353C9CEF108B584`), applies `models/gpu/qemu/patches/`, builds x86_64-softmmu,
+   swaps `models/gpu/qemu/prefix`. Regenerate the patch after editing `models/gpu/qemu/device/`: `models/gpu/qemu/mkpatch.sh`.
+5. **libvfio-user** (only for the out-of-process `models/gpu/Vfu` path): `models/gpu/native/build.sh` (clones meson, json-c, cmocka, libvfio-user at the refs pinned in the script).
+6. **IGT**: `tools/build/b path igt` (= `models/gpu/igt/build.sh WORK OUT`; IGT tag **v2.6** from the upstream git, plus pinned Ubuntu .debs fetched with `apt-get download`, no root).
 7. **Warm everything**: `tools/build/b warm`; status: `tools/build/b status`.
-8. **Gate**: `fakegpu/harness/check_all.sh quick|full` (what the wave gate runs); integration via `tools/wave/w` (see `tools/wave/README.md`).
+8. **Gate**: `models/gpu/harness/check_all.sh quick|full` (what the wave gate runs); integration via `tools/wave/w` (see `tools/wave/README.md`).
 
 ## External inputs not in git
 
 | input | used by | where it comes from |
 |---|---|---|
-| Linux guest kernel + modules | every Linux-oracle harness (`fakegpu/harness/run_linux_probe.sh`, `harness/multi/multi.sh`, NIC/HID/USB/Wi-Fi harnesses) | the **host's** `/boot/vmlinuz-$KVER` and `/lib/modules/$KVER`; default `KVER=7.0.0-48-generic` (6.17.0-22-generic if present). Cached copy in `fakegpu/runs/.kernel`. Remote pool: `MODROOT` shims. |
+| Linux guest kernel + modules | every Linux-oracle harness (`models/gpu/harness/run_linux_probe.sh`, `harness/multi/multi.sh`, NIC/HID/USB/Wi-Fi harnesses) | the **host's** `/boot/vmlinuz-$KVER` and `/lib/modules/$KVER`; default `KVER=7.0.0-48-generic` (6.17.0-22-generic if present). Cached copy in `models/gpu/runs/.kernel`. Remote pool: `MODROOT` shims. |
 | linux-firmware | i915 (DMC/GuC/HuC), iwlwifi (`iwlwifi-so-a0-gf-a0-89.ucode` etc.), MT7922, r8125 | host `/lib/firmware` (`${MODROOT:-}/lib/firmware`); the Ubuntu `linux-firmware` package matching the kernel. Never committed (redistribution not confirmed). |
 | busybox | guest initrds | host `/usr/bin/busybox` (`${BUSYBOX:-...}`) |
 | OVMF | OS boots, q35 runs | host `/usr/share/OVMF/` |
-| QEMU 11.1.4 tarball | step 4 | download.qemu.org, sha256 pinned in `fakegpu/qemu/qemu-version.sh` |
-| IGT v2.6 + Ubuntu .debs | step 6 | pinned in `fakegpu/igt/build.sh` |
+| QEMU 11.1.4 tarball | step 4 | download.qemu.org, sha256 pinned in `models/gpu/qemu/qemu-version.sh` |
+| IGT v2.6 + Ubuntu .debs | step 6 | pinned in `models/gpu/igt/build.sh` |
 | Mesa source/build (`-Dtools=intel`) | `gpu/tools/intel/build_brwc.sh`, corpus regeneration (`gpu/tests/intel/corpus`, committed) and G5's iris scenes | mesa 26.3.2 tarball from mesa3d.org (track G4/G5 notes); only needed to regenerate, not to build |
 | LLVM (`llc`, `ld.lld`) | `gpu/tools/llvm_roundtrip.sh` (AMD gfx803 test vectors, committed) | distro LLVM; only to regenerate |
 | Wycheproof vectors | `harness/cryptotest/vectors` | committed (Apache-2.0) |
 | NuGet packages | all .NET builds | nuget.org |
 
 Paths that still encode the old host: the scratch dirs `/home/dave/.cache/tmp/claude-1000/...` appear in a few
-track scripts as defaults for `TMPDIR` (e.g. `fakewifi/Mt7922/harness/run_mt7922.sh`); override via env on a new host.
+track scripts as defaults for `TMPDIR` (e.g. `models/wifi/Mt7922/harness/run_mt7922.sh`); override via env on a new host.
 
 ## Verifying a fresh clone
 
 ```sh
 tools/build/b build rbtc osimg efi so coretests
-tools/build/dn run -c Release --project fakegpu/Core/Tests/FakeGpu.Core.Tests.fsproj
+tools/build/dn run -c Release --project models/gpu/Core/Tests/FakeGpu.Core.Tests.fsproj
 tools/build/b run bash harness/rbt/repro.sh      # deterministic output across dirs
 tools/build/b run bash harness/noalloc/run.sh
-tools/build/b publish qemu && fakegpu/harness/check_all.sh quick
+tools/build/b publish qemu && models/gpu/harness/check_all.sh quick
 ```

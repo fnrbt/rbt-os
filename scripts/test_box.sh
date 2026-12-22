@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export WORKDIR=${WORKDIR:-$PWD/fakegpu/runs/box-$$}
+export WORKDIR=${WORKDIR:-$PWD/models/gpu/runs/box-$$}
 mkdir -p "$WORKDIR"
 if [[ -z ${OS_KVM_BOX:-} ]]; then
     export OS_KVM_BOX=$WORKDIR/blend.rbx

@@ -17,7 +17,7 @@ fi
 w=$4
 source scripts/hostfiles.sh
 : "${VMLINUZ:?missing pinned Linux kernel}" "${BUSYBOX:?missing pinned BusyBox}"
-qemu=${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 [[ -x $qemu && -s $VMLINUZ && -x $BUSYBOX ]]
 trap 'rm -f -- "$w/disk.img" "$w/initrd.cpio.gz" "$w/root.ext4"; rm -rf -- "$w/esp"' EXIT
 bash harness/hv/desktop_disk_initrd.sh "$w/initrd.cpio.gz"

@@ -65,7 +65,7 @@ os/usb_r8152.fs
 os/gpu_out.fs
 os/intel_scanout.fs
 os/gpu_drv.fs
-fakegpu/regs/intel_regs.fs
+models/gpu/regs/intel_regs.fs
 os/font.fs
 ../rbt-renderer/PixelRaster.fs
 ../rbt-renderer/Virgl.fs
@@ -104,7 +104,7 @@ os/tcp.fs
 os/netsvc.fs
 user/browser/WebNet.fs
 # RTL8125B 2.5GbE driver + generic netdev test client (track N2)
-fakenic/regs/rtl8125_regs.fs
+models/nic/regs/rtl8125_regs.fs
 os/rtl8125.fs
 os/e1000.fs
 os/vnet.fs
@@ -191,7 +191,7 @@ user/boxes/WasmQr.fs
 user/apps/WasmApp.fs
 os/app_host.fs
 os/gpu_main.fs
-fakenic/regs/igc_regs.fs
+models/nic/regs/igc_regs.fs
 os/igc.fs
 os/hda.fs
 os/hda_test.fs

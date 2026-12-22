@@ -6,7 +6,7 @@
 # boots in the failing case; the passing case only checks the id line.
 set -u
 ROOT=${ROOT:-$(pwd)}
-W="$ROOT/fakegpu/runs/test-multi-efi-missing-$$"
+W="$ROOT/models/gpu/runs/test-multi-efi-missing-$$"
 rm -rf "$W"; mkdir -p "$W"
 USE_BUILD_SERVICE=0 B_PIN_EFI="$W/no-such.efi" OS_EFI= WORKDIR="$W/run" \
   bash "$ROOT/harness/multi/multi.sh" --mode os nvme >"$W/out.txt" 2>&1

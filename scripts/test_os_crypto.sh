@@ -10,10 +10,10 @@
 # matter here; only the [CRYPTO] lines and a panic are judged.
 set -u
 ROOT=${ROOT:-$(pwd)}   # run from the repo root
-REAL_QEMU=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+REAL_QEMU=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 rc=0
 for mode in default max kvm; do
-    W="$ROOT/fakegpu/runs/test-os-crypto-$mode-$$"
+    W="$ROOT/models/gpu/runs/test-os-crypto-$mode-$$"
     rm -rf "$W"; mkdir -p "$W"
     cpu=""; extra=()
     case $mode in
@@ -32,7 +32,7 @@ WRAP
             cpu=host; extra=(QEMU_BIN="$W/qemu-kvm" ICOUNT=off B_KVM=1) ;;
     esac
     env WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=${TIMEOUT:-120} QEMU_CPU=$cpu "${extra[@]}" \
-      SEED_STATE=$ROOT/fakegpu/harness/reference/seed_gop_1024x768.json \
+      SEED_STATE=$ROOT/models/gpu/harness/reference/seed_gop_1024x768.json \
       bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1
     log=$W/fsc-fakegpu-vfio-qemu.log
     echo "== mode=$mode cpu=${cpu:-default}"

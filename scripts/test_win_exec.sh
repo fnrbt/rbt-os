@@ -10,7 +10,7 @@ source "$ROOT/scripts/hostfiles.sh"
 mkdir -p "$WORKDIR/esp/EFI/BOOT"
 W=$(cd "$WORKDIR" && pwd)
 install -m 0644 "$B_PIN_EFI" "$W/esp/EFI/BOOT/BOOTX64.EFI"
-qemu=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 seconds=${TIMEOUT:-120}
 memory=${MEMORY:-512}
 smp=${SMP:-2}

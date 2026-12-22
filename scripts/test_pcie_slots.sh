@@ -8,7 +8,7 @@ mode=${1:-}
 case $mode in linux|native|focused) ;; *) echo "usage: $0 linux|native|focused" >&2; exit 2;; esac
 : "${B_PIN_DIR:?run under tools/build/b run with qemu nonative; add efi for native or rbtc osimg for focused}"
 source "$ROOT/scripts/hostfiles.sh"
-qemu=$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64
+qemu=$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64
 [[ -x $qemu ]] || { echo 'missing pinned QEMU' >&2; exit 2; }
 base=${WORKDIR:-$ROOT/.cache}
 mkdir -p "$base"

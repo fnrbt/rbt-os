@@ -10,7 +10,7 @@ if [[ -z ${B_PIN_DIR:-} ]]; then
     B_PINS='qemu rbtc osimg nonative' exec "$B" run bash scripts/test_pcie_flr.sh "$mode"
 fi
 source "$ROOT/scripts/hostfiles.sh"
-qemu=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 [[ -x $qemu ]] || { echo "FAIL: missing pinned QEMU: $qemu" >&2; exit 2; }
 base=${WORKDIR:-$ROOT/.cache}
 mkdir -p "$base"

@@ -60,7 +60,7 @@ elif [[ $# == 0 ]]; then
     package=$(realpath -e -- "${COMPOSIT_RBO:-${home%/*}/Composit.rbo}")
     browser=$(realpath -e -- "${BROWSER_IMAGE:?supply the --live browser image}")
     ca=$(realpath -e -- "${BROWSER_CA_BUNDLE:-$work/ca.pem}")
-    qemu=$(realpath -e -- "${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}")
+    qemu=$(realpath -e -- "${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}")
     seconds=${TIMEOUT:-240}
     install -Dm644 "$efi" "$work/esp/EFI/BOOT/BOOTX64.EFI"
     if [[ -x "$root/tools/build/b" || -n ${B_PIN_DIR:-} ]]; then

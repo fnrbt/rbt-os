@@ -4,10 +4,10 @@
 # (it panics on failure); this boots the OS and requires both PASS lines.
 set -u
 ROOT=${ROOT:-$(pwd)}   # run from the repo root
-W="$ROOT/fakegpu/runs/test-os-sleep-$$"
+W="$ROOT/models/gpu/runs/test-os-sleep-$$"
 rm -rf "$W"; mkdir -p "$W"
 WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=${TIMEOUT:-120} \
-  SEED_STATE=$ROOT/fakegpu/harness/reference/seed_gop_1024x768.json \
+  SEED_STATE=$ROOT/models/gpu/harness/reference/seed_gop_1024x768.json \
   bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1
 log=$W/fsc-fakegpu-vfio-qemu.log
 if [ ! -s "$log" ]; then tail -5 "$W/run.out"; echo "FAIL: no OS log"; exit 1; fi

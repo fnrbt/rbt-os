@@ -9,7 +9,7 @@ source scripts/hostfiles.sh
 
 if [[ ${1:-} != --vm ]]; then
     [[ $# == 0 || ( $# == 1 && $1 == --oracle-only ) ]]
-    export WORKDIR=${WORKDIR:-$ROOT/fakegpu/runs/hv-egress-$$}
+    export WORKDIR=${WORKDIR:-$ROOT/models/gpu/runs/hv-egress-$$}
     export B_VM_MEM=2304
     # A separate process gets a separate systemd scope from the enclosing b run.
     tools/build/b vm --kvm --tag hv-egress -- bash harness/hv/hv_egress.sh --vm "$@"
@@ -18,8 +18,8 @@ fi
 shift
 oracle_only=${1:-}
 EFI=${EFI:-${B_PIN_EFI:-}}
-KERNEL=${KERNEL:-${VMLINUZ:-$ROOT/fakegpu/runs/.kernel/vmlinuz-$KVER}}
-QEMU=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+KERNEL=${KERNEL:-${VMLINUZ:-$ROOT/models/gpu/runs/.kernel/vmlinuz-$KVER}}
+QEMU=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 if [[ ! -x $QEMU && -z ${QEMU_BIN:-}${B_PIN_DIR:-} ]]; then QEMU=qemu-system-x86_64; fi
 [[ -s $KERNEL && -r $KERNEL ]]
 mkdir -p "$WORKDIR"

@@ -29,7 +29,7 @@ done <"$W/dependencies" >"$HV_MODULE_DIR/load"
 bash harness/hv/mkinitrd.sh "$W/initrd.gz"
 rm -r "$HV_MODULE_DIR"
 rm "$HV_TEST_SCRIPT"
-qemu=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 budget=${TIMEOUT:-80}
 cmd=(python3 -I "$ROOT/harness/hv/focus/drive.py" "$mode" "$W" "$budget")
 if [[ $mode == oracle ]]; then

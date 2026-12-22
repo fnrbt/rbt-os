@@ -10,7 +10,7 @@ if [[ -z ${B_PIN_DIR:-} ]]; then
     exec env B_PINS='qemu nonative' "$B" run bash scripts/test_rt_str.sh
 fi
 source "$R/scripts/hostfiles.sh"
-QEMU=${QEMU_BIN:-$R/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$R/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 TIMEOUT=${TIMEOUT:-30}
 mkdir -p "$R/.cache"
 W=$(mktemp -d "$R/.cache/rtstr.XXXXXX")

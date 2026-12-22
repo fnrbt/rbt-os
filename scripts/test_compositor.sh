@@ -14,9 +14,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${ROOT:-$(cd "$HERE/.." && pwd)}"
 mode="${COMPOSITOR_MODE:-both}"
 case "$mode" in both|native|intel) ;; *) echo "COMPOSITOR: unknown mode '$mode'" >&2; exit 2 ;; esac
-export WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/compositor-$(date +%m%d-%H%M%S)-$$}"
-export SEED_STATE="${SEED_STATE:-$ROOT/fakegpu/harness/reference/seed_laptop_edp_1920x1080.json}"
-export GOLDEN="${GOLDEN:-$ROOT/fakegpu/harness/reference/os_compositor_laptop_edp_1920x1080.png}"
+export WORKDIR="${WORKDIR:-$ROOT/models/gpu/runs/compositor-$(date +%m%d-%H%M%S)-$$}"
+export SEED_STATE="${SEED_STATE:-$ROOT/models/gpu/harness/reference/seed_laptop_edp_1920x1080.json}"
+export GOLDEN="${GOLDEN:-$ROOT/models/gpu/harness/reference/os_compositor_laptop_edp_1920x1080.png}"
 export FW_CFG="name=opt/fsc/compdemo,string=1"
 export DONE_RE='compositor client done|KERNEL PANIC|\*\*\* system halted'
 export DONE_GRACE="${DONE_GRACE:-3}"
@@ -143,7 +143,7 @@ run_native() (
 rc=0
 if [[ "$mode" != intel ]]; then run_native || rc=1; fi
 if [[ "$mode" != native ]]; then
-    "$ROOT/fakegpu/harness/accept_os.sh" || rc=1
+    "$ROOT/models/gpu/harness/accept_os.sh" || rc=1
     check_demo_log intel "$WORKDIR/fsc-fakegpu-vfio-qemu.log" || rc=1
 fi
 if (( rc == 0 )); then echo "COMPOSITOR: PASS ($mode)"; exit 0; fi

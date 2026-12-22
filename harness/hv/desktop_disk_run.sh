@@ -13,7 +13,7 @@ case $mode in
 esac
 : "${B_PIN_DIR:?use tools/build/b run}"
 if [[ ${2:-} != --vm ]]; then
-    parent=${WORKDIR:-$ROOT/fakegpu/runs}
+    parent=${WORKDIR:-$ROOT/models/gpu/runs}
     mkdir -p "$parent"
     work=$(mktemp -d "$(realpath "$parent")/desktop-root-$mode.XXXXXXXX")
     echo "Desktop root $mode artifacts: $work"
@@ -22,7 +22,7 @@ if [[ ${2:-} != --vm ]]; then
 fi
 source scripts/hostfiles.sh
 w=$3
-qemu=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 [[ -x $qemu && -s ${VMLINUZ:?missing pinned Linux kernel} && -x ${BUSYBOX:?missing pinned BusyBox} ]]
 stage=$w/root
 image=$w/desktop.img

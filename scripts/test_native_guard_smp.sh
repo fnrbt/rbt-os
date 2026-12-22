@@ -7,7 +7,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 : "${WORKDIR:?set WORKDIR to a unique absolute run directory}"
 [[ $OS_EFI = /* && $WORKDIR = /* && -s $OS_EFI ]] || { echo 'FAIL: absolute OS_EFI and WORKDIR required' >&2; exit 2; }
 source "$ROOT/scripts/hostfiles.sh"
-QEMU=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 [[ -x $QEMU && -f $OVMF_CODE ]] || { echo 'FAIL: missing pinned QEMU or OVMF' >&2; exit 2; }
 mkdir -p "$WORKDIR/esp/EFI/BOOT"
 cp "$OS_EFI" "$WORKDIR/esp/EFI/BOOT/BOOTX64.EFI"

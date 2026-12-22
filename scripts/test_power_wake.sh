@@ -13,7 +13,7 @@ source scripts/hostfiles.sh
 mkdir -p .cache
 work=$(mktemp -d "$PWD/.cache/power-wake.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-qemu=${QEMU_BIN:-$PWD/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$PWD/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 common=(-machine q35,accel=tcg,hpet=off -cpu max -smp 1 -m 512 -rtc base=utc,clock=vm
         -nodefaults -display none -monitor none -serial stdio -no-reboot)
 

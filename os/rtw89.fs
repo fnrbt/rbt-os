@@ -5,7 +5,7 @@ module Rtw89
 //
 // Spec / hardware basis: upstream Linux
 //   drivers/net/wireless/realtek/rtw89/{reg.h,pci.h,fw.h,txrx.h}
-// and verified end-to-end against fakertw89/Core/Rtw89Device.fs.
+// and verified end-to-end against models/rtw89/Core/Rtw89Device.fs.
 //
 // Purity & kernel-compatibility invariants:
 //   - ZERO module-level mutable state; all mutable driver state lives inside

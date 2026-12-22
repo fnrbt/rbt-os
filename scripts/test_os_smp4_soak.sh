@@ -14,7 +14,7 @@ CHURN=${CHURN:-4}
 workers=$((2 * CHURN))
 source "$R/scripts/hostfiles.sh"
 source "$R/scripts/rbt_stress_efi.sh"
-QEMU=${QEMU_BIN:-$R/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$R/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 scratch=${WORKDIR:-$R/.cache}
 mkdir -p "$scratch"
 W=$(mktemp -d "$(realpath "$scratch")/smp4-gc.XXXXXX")

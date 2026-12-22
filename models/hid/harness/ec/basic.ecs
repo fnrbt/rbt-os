@@ -1,0 +1,34 @@
+# fakehid EC platform script (see models/hid/Core/Ec.fs, EcScript).
+# The guest observer (harness/ecmon.c) starts it once its listeners run.
+# Battery events are >1 s apart: Linux's battery driver caches _BST/_BIX for
+# cache_time (1000 ms), so a notify inside that window reports stale values.
+start guest
+wait 800
+lid close
+wait 600
+lid open
+wait 600
+ac off
+wait 1200
+battery 45
+wait 1200
+key brightup
+wait 400
+key brightdown
+wait 400
+key power
+wait 600
+key volup
+wait 400
+key voldown
+wait 400
+key mute
+wait 600
+battery remove
+wait 1200
+battery insert
+wait 1200
+battery 3
+wait 1200
+ac on
+wait 1200

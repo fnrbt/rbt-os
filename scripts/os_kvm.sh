@@ -14,7 +14,7 @@
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SMP="${SMP:-1}"; TIMEOUT="${TIMEOUT:-120}"; MEMORY="${MEMORY:-2048}"
-WORKDIR="${WORKDIR:-$ROOT/fakegpu/runs/os-kvm-smp$SMP-$(date +%m%d-%H%M%S)-$$}"
+WORKDIR="${WORKDIR:-$ROOT/models/gpu/runs/os-kvm-smp$SMP-$(date +%m%d-%H%M%S)-$$}"
 READY="${OS_KVM_READY:-[RBT] Ready.}"
 HELLO="${OS_KVM_HELLO:-Hello from C in ring 3!}"
 ALIVE="${OS_KVM_ALIVE:-isolated proc preempted n=3|\.\.\.\.\.}"
@@ -80,7 +80,7 @@ if [[ -x "$ROOT/tools/build/b" ]]; then
     "$ROOT/tools/build/b" vm hold --pid "$BASHPID" --kvm --mem "$MEMORY" --max "$TIMEOUT" --tag "os-kvm smp=$SMP" || true
 fi
 
-QEMU="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+QEMU="${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}"
 source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF / firmware / modules (b run)
 OVMF="$OVMF_CODE"
 mkdir -p "$WORKDIR/esp/EFI/BOOT"; install -m 0644 "$EFI" "$WORKDIR/esp/EFI/BOOT/BOOTX64.EFI"

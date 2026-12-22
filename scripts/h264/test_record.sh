@@ -60,7 +60,7 @@ if [[ $DEV == intel ]]; then
   MODE=os DEV_ARG=gop_1024x768 DEV_DIR="$W" DEV_ADDR=02.0 LOW_RAM_MB=$MEM
   source "$ROOT/harness/multi/devices/gpu/host.sh"
   dev_check_available || fail "run the Intel test via tools/build/b run"
-  export QEMU_BIN="${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}"
+  export QEMU_BIN="${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}"
   [[ -x $QEMU_BIN ]] || fail "missing model-capable QEMU; run via tools/build/b run"
   mapfile -t GPU < <(dev_qemu_args)
   GPU+=(-icount shift=1,sleep=off)
@@ -124,7 +124,7 @@ SCREEN=()
 WIDTH=320 HEIGHT=240
 if [[ $SOURCE == live ]]; then
   if [[ $DEV == intel ]]; then
-    python3 -I "$ROOT/fakegpu/harness/scanout_png.py" "$W/dma/scanout_A1.bin" "$IMAGE"
+    python3 -I "$ROOT/models/gpu/harness/scanout_png.py" "$W/dma/scanout_A1.bin" "$IMAGE"
   fi
   IFS=x read -r WIDTH HEIGHT < <(ffprobe -v error -select_streams v:0 \
     -show_entries stream=width,height -of csv=p=0:s=x "$IMAGE")

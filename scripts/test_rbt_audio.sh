@@ -10,7 +10,7 @@ fi
 OS_EFI=$(realpath -e "$1")
 export OS_EFI
 export OS_READY_RE='\[RBT\] dispatch'
-work=${WORKDIR:-$PWD/fakegpu/runs/rbt-audio-$(date +%m%d-%H%M%S)-$$}
+work=${WORKDIR:-$PWD/models/gpu/runs/rbt-audio-$(date +%m%d-%H%M%S)-$$}
 
 run_leg() {
     local dir=$work/$1

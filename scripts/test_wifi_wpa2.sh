@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # WPA2-PSK/CCMP on the simulated AX211 and MT7922, Linux oracle before FSC.
-# B_PINS='efi qemu native:fakewifi/Native native:fakewifi/NativeMt7922 nonative' \
+# B_PINS='efi qemu native:models/wifi/Native native:models/wifi/NativeMt7922 nonative' \
 #     tools/build/b run scripts/test_wifi_wpa2.sh
 set -euo pipefail
 R=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -20,8 +20,8 @@ oracle() {
     env WORKDIR="$W/linux-$dev" NAME="wpa2-$dev" TESTS='probe up scan wpa2' \
         MACHINE=pc SMP=1 ICOUNT=off TIMEOUT=180 ENV_SPEC= MODEL_ARGS= bash "$R/$harness"
 }
-oracle iwl fakewifi/harness/run_iwl.sh & iwl_oracle=$!
-oracle mt7922 fakewifi/Mt7922/harness/run_mt7922.sh & mt_oracle=$!
+oracle iwl models/wifi/harness/run_iwl.sh & iwl_oracle=$!
+oracle mt7922 models/wifi/Mt7922/harness/run_mt7922.sh & mt_oracle=$!
 rc=0
 wait "$iwl_oracle" || rc=1
 wait "$mt_oracle" || rc=1

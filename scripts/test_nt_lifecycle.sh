@@ -21,7 +21,7 @@ case ${1:-pair} in
     *) echo 'usage: test_nt_lifecycle.sh pair|home' >&2; exit 2 ;;
 esac
 source "$root/scripts/hostfiles.sh"
-qemu=$(realpath -e -- "${QEMU_BIN:-$root/fakegpu/qemu/prefix/bin/qemu-system-x86_64}")
+qemu=$(realpath -e -- "${QEMU_BIN:-$root/models/gpu/qemu/prefix/bin/qemu-system-x86_64}")
 seconds=${TIMEOUT:-120}
 mem=${MEMORY:-2048}
 work=$(mktemp -d -p "${WORKDIR:-$root/.cache}" "nt-$mode.XXXXXXXX")

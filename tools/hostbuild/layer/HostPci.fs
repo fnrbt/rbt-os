@@ -1,5 +1,5 @@
 /// Host build: a PCI bus for device models with fakegpu's frozen IPciDeviceModel contract
-/// (fakegpu/Core/Interfaces.fs, compiled into Layer.Host from that file). The bus owns what a frontend
+/// (models/gpu/Core/Interfaces.fs, compiled into Layer.Host from that file). The bus owns what a frontend
 /// owns there: the standard header (0x00-0x3F), BAR placement and sizing, an MSI capability at 0x80 and an
 /// MSI-X capability at 0x98 (table at offset 0 and PBA at 0x800 of a bus-owned BAR). Other config space is
 /// the model's, and every config write is passed on to the model. Config space is reachable through ports

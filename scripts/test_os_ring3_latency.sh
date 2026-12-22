@@ -9,11 +9,11 @@
 # cut is off, so this only asserts native procs still run under ring 3).
 set -u
 ROOT=${ROOT:-$(pwd)}   # run from the repo root
-W="$ROOT/fakegpu/runs/test-os-ring3-latency-$$"
+W="$ROOT/models/gpu/runs/test-os-ring3-latency-$$"
 rm -rf "$W"; mkdir -p "$W"
 WORKDIR=$W BACKEND_MODE=inqemu TRACE=0 TIMEOUT=${TIMEOUT:-150} SMP=1 MEMORY=2048 \
   DONE_RE='\[LAT\] wake|KERNEL PANIC' \
-  SEED_STATE=$ROOT/fakegpu/harness/reference/seed_gop_1024x768.json \
+  SEED_STATE=$ROOT/models/gpu/harness/reference/seed_gop_1024x768.json \
   bash "$ROOT/scripts/run_fake_gpu_vfio_user.sh" > "$W/run.out" 2>&1 || true
 log=$W/fsc-fakegpu-vfio-qemu.log
 if [ ! -s "$log" ]; then tail -5 "$W/run.out"; echo "FAIL: no OS log"; exit 1; fi

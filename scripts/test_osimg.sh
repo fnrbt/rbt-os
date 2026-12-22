@@ -16,7 +16,7 @@
 set -u
 ROOT=${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 source "$ROOT/scripts/hostfiles.sh"   # pinned OVMF under tools/build/b
-W=${WORKDIR:-$ROOT/fakegpu/runs/test-osimg-$(date +%m%d-%H%M%S)-$$}
+W=${WORKDIR:-$ROOT/models/gpu/runs/test-osimg-$(date +%m%d-%H%M%S)-$$}
 TIMEOUT=${TIMEOUT:-60}
 rm -rf "$W"; mkdir -p "$W"
 fail() { echo "FAIL: $*"; exit 1; }
@@ -54,7 +54,7 @@ base64 -d "$ROOT/tools/osimg/test/fib.rbo.b64" > "$W/fib/fib.rbo" || fail "fixtu
 mkimg fib "$W/fib/minirt.rbo" "$W/fib/fib.rbo"
 
 # 4. boot both
-QEMU=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+QEMU=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 [[ -x $QEMU || ! -x $ROOT/tools/build/b ]] || QEMU=$("$ROOT/tools/build/b" path qemu 2>/dev/null | tail -1)
 [[ -x $QEMU ]] || fail "no QEMU ($QEMU)"
 [[ -f $OVMF_CODE ]] || fail "no OVMF ($OVMF_CODE)"

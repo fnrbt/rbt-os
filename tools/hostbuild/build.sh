@@ -63,7 +63,7 @@ src() { lyrcopy "$(srcOrig $1)"; }
 host_layer() {  # the host machine and host Raw, ahead of any layer files
   for f in HostMem VirtualClock OverlayAccess HostIrq; do echo "<Compile Include=\"$HB/layer/$f.fs\" />"; done
   # device models plug in through fakegpu's frozen contract, compiled from its own files
-  echo "<Compile Include=\"$TREE/fakegpu/Core/Interfaces.fs\" /><Compile Include=\"$TREE/fakegpu/Core/Extensions.fs\" />"
+  echo "<Compile Include=\"$TREE/models/gpu/Core/Interfaces.fs\" /><Compile Include=\"$TREE/models/gpu/Core/Extensions.fs\" />"
   for f in HostPci HostMachine Raw HostPrelude; do echo "<Compile Include=\"$HB/layer/$f.fs\" />"; done
 }
 lib_head() {
@@ -115,7 +115,7 @@ dotnet build "$HB/gen/Gen.fsproj" -c Release -nodeReuse:false -v:q -nologo --art
 # the layer files come first: they declare the abbreviations overlay fields use (KPtr, DmaAddr, ...)
 (cd "$HB" && dotnet "$OUT/genbin/Gen.dll" "$OUT/gen" $(for f in $LAYER_FILES; do srcOrig $f; done) tests/OverlaySample.fs tests/DriverTests.fs)
 # device models from their own trees (compiled into the tests, never built in place): fakenic's I226
-FAKENIC_SRC=$(sed -n 's#.*<Compile Include="\([^"]*\)".*#\1#p' "$TREE/fakenic/Core/FakeNic.Core.fsproj" | sed "s#^#$TREE/fakenic/Core/#")
+FAKENIC_SRC=$(sed -n 's#.*<Compile Include="\([^"]*\)".*#\1#p' "$TREE/models/nic/Core/FakeNic.Core.fsproj" | sed "s#^#$TREE/models/nic/Core/#")
 proj Tests.Host tests "$HB/tests/Check.fs" "$HB/tests/MachineTests.fs" "$HB/tests/MemTests.fs" \
   "$OUT/gen/tests/OverlaySample.fs" "$HB/tests/OverlayTests.fs" "$HB/tests/PciTests.fs" "$OUT/gen/tests/DriverTests.fs" "$HB/tests/RtTests.fs" \
   $FAKENIC_SRC "$HB/devices/IgcModel.fs" "$HB/tests/IgcModelTests.fs" \

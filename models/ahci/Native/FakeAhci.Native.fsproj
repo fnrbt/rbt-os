@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    NativeAOT shared library exporting the C ABI in models/ahci/Native/fakeahci.h.
+    Build:   dotnet build models/ahci/Native/FakeAhci.Native.fsproj
+    Publish: dotnet publish models/ahci/Native/FakeAhci.Native.fsproj -c Release -r linux-x64
+    Output:  bin/Release/net10.0/linux-x64/publish/libfakeahci.so
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libfakeahci</AssemblyName>
+    <RootNamespace>FakeAhci.Native</RootNamespace>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <SelfContained>true</SelfContained>
+    <Nullable>disable</Nullable>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- 9 = unverifiable IL (NativePtr) at the C ABI boundary.
+         202 = UnmanagedCallersOnly attribute warning in fsc (ILC validates & exports them). -->
+    <NoWarn>$(NoWarn);9;202</NoWarn>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Exports.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <DirectPInvoke Include="libc" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/FakeAhci.Core.fsproj" />
+  </ItemGroup>
+</Project>

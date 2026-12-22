@@ -36,7 +36,7 @@ for path in "$efi" "$WIN_APP_LEFT" "$WIN_APP_RIGHT" "$sprites/"{mines,faces,leds
 done
 source "$ROOT/scripts/hostfiles.sh"
 
-qemu=${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}
+qemu=${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}
 qemu=$(realpath -- "$qemu")
 seconds=${TIMEOUT:-120}
 memory=${MEMORY:-512}

@@ -10,7 +10,7 @@ home=$(realpath "${HOME_RBO:?supply a compiled Home application}")
 package=$(realpath -e -- "${COMPOSIT_RBO:-${home%/*}/Composit.rbo}")
 kernel=$(realpath "${VMLINUZ:?supply a Linux kernel}")
 efi=${OS_EFI:-${B_PIN_EFI:?supply an EFI or run with b}}
-qemu=$(realpath "${QEMU_BIN:-$ROOT/fakegpu/qemu/prefix/bin/qemu-system-x86_64}")
+qemu=$(realpath "${QEMU_BIN:-$ROOT/models/gpu/qemu/prefix/bin/qemu-system-x86_64}")
 base=${WORKDIR:-$ROOT/.cache}
 mkdir -p "$base"
 work=$(mktemp -d "$(realpath "$base")/home-linux.XXXXXXXX")

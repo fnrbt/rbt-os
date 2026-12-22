@@ -3,14 +3,14 @@
 set -u
 cd "$(dirname "$0")/.."
 rc=0
-for f in scripts/hostfiles.sh harness/multi/multi.sh fakegpu/multi/_fgpu.sh harness/multi/devices/acpi/host.sh \
-         scripts/run_fake_gpu_vfio_user.sh scripts/probe_linux_gpu_vfio_user.sh fakenic/rtl8125/harness/run_r8125.sh \
-         fakenic/harness/os_soak.sh; do
+for f in scripts/hostfiles.sh harness/multi/multi.sh models/gpu/multi/_fgpu.sh harness/multi/devices/acpi/host.sh \
+         scripts/run_fake_gpu_vfio_user.sh scripts/probe_linux_gpu_vfio_user.sh models/nic/rtl8125/harness/run_r8125.sh \
+         models/nic/harness/os_soak.sh; do
     bash -n "$f" || { echo "FAIL: syntax $f"; rc=1; }
 done
 # shellcheck disable=SC1091
 source scripts/hostfiles.sh
-deep="$PWD/fakegpu/runs/multi-1216-000000-1234567/linux/fgpu0/a/very/deep/directory/for/testing"
+deep="$PWD/models/gpu/runs/multi-1216-000000-1234567/linux/fgpu0/a/very/deep/directory/for/testing"
 d=$(sock_dir "$deep")
 echo "B_SOCK_DIR=${B_SOCK_DIR:-unset} sock_dir -> $d (${#d} bytes)"
 [[ -d "$d" ]] || { echo "FAIL: $d not created"; rc=1; }
