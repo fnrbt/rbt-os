@@ -1280,6 +1280,7 @@ let mtTxMgmt (state0: MtState) (h: int) (f: KPtr) (len: int) (cookie: int) (prot
         if h > 0 then bufRelease h
         0
     else
+        if protect = 1 then kWr8 f 1<bytes> (kRd8 f 1<bytes> ||| 0x40)
         // the model numbers only QoS data: give non-QoS frames a sequence number
         kWr16 f 22<bytes> ((state0.TxSeq &&& 0xFFF) <<< 4)
         state0.TxSeq <- state0.TxSeq + 1
@@ -1335,7 +1336,6 @@ let mtOnCmd (state0: MtState) (h: int) =
         else
             let f = wfTailAddr h
             let prot = if t.protect = 1 && state0.Ptk = 1 then 1 else 0
-            if prot = 1 then kWr8 f 1<bytes> (kRd8 f 1<bytes> ||| 0x40)
             if mtTxMgmt state0 h f len cookie prot = 0 then
                 wfDrvEvent state0.Ports.Events wfkTxStatus cookie 0
     elif k = wfkTxEapol then

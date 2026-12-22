@@ -333,11 +333,15 @@ module Sta =
                 let flags = Le.u16 c.Data 2
                 let id = (flags >>> 8) &&& 3
                 let group = if flags &&& 0x4000 <> 0 then 0x40u else 0u
-                keys.RemoveAll(fun k -> k.KeyId = id && k.StaMask = mask && k.Flags &&& 0x40u = group) |> ignore
-                if flags &&& 0x800 = 0 then
-                    if not (stas.ContainsKey (Le.u8 c.Data 0)) then fw.Error "ADD_STA_KEY: station is missing"
-                    keys.Add { StaMask = mask; KeyId = id; Flags = group ||| uint32 (flags &&& 7); Key = c.Data.[4..19]; TxPn = 0UL }
-                Mvm.status 1u)
+                if flags &&& 0x800 = 0 && fw.TakeFailKeyCmd() then
+                    fw.Log 0 ($"fault-inject: rejecting ADD_STA_KEY (status 0) ({fw.FailKeyCmdCount} remaining)")
+                    Mvm.status 0u
+                else
+                    keys.RemoveAll(fun k -> k.KeyId = id && k.StaMask = mask && k.Flags &&& 0x40u = group) |> ignore
+                    if flags &&& 0x800 = 0 then
+                        if not (stas.ContainsKey (Le.u8 c.Data 0)) then fw.Error "ADD_STA_KEY: station is missing"
+                        keys.Add { StaMask = mask; KeyId = id; Flags = group ||| uint32 (flags &&& 7); Key = c.Data.[4..19]; TxPn = 0UL }
+                    Mvm.status 1u)
             fw.On(Grp.LONG, 0x1f, fun c ->
                 expect c 68
                 let mask, id = 1u <<< Le.i32 c.Data 56, Le.i32 c.Data 52
@@ -373,21 +377,29 @@ module Sta =
             match action with
             | 1u ->
                 expect c 80
-                let flags = Le.u32 c.Data 12
-                let keyLen = if flags &&& 0x10u <> 0u then 32 else 16
-                keys.RemoveAll(fun k -> k.KeyId = int (Le.u32 c.Data 8) && k.StaMask = Le.u32 c.Data 4) |> ignore
-                keys.Add { StaMask = Le.u32 c.Data 4; KeyId = int (Le.u32 c.Data 8); Flags = flags; Key = c.Data.[16 .. 15 + keyLen]; TxPn = Le.u64 c.Data 72 }
-                if trans.Opts.Verbose then fw.Log 0 ($"key add sta_mask 0x{Le.u32 c.Data 4:x} id {Le.u32 c.Data 8} flags 0x{flags:x}")
+                if fw.TakeFailKeyCmd() then
+                    fw.Log 0 ($"fault-inject: rejecting SEC_KEY_CMD add (status 1) ({fw.FailKeyCmdCount} remaining)")
+                    Mvm.status 1u
+                else
+                    let flags = Le.u32 c.Data 12
+                    let keyLen = if flags &&& 0x10u <> 0u then 32 else 16
+                    keys.RemoveAll(fun k -> k.KeyId = int (Le.u32 c.Data 8) && k.StaMask = Le.u32 c.Data 4) |> ignore
+                    keys.Add { StaMask = Le.u32 c.Data 4; KeyId = int (Le.u32 c.Data 8); Flags = flags; Key = c.Data.[16 .. 15 + keyLen]; TxPn = Le.u64 c.Data 72 }
+                    if trans.Opts.Verbose then fw.Log 0 ($"key add sta_mask 0x{Le.u32 c.Data 4:x} id {Le.u32 c.Data 8} flags 0x{flags:x}")
+                    ok
             | 3u ->
                 let mask = Le.u32 c.Data 4
                 let kid = int (Le.u32 c.Data 8)
                 keys.RemoveAll(fun k -> k.KeyId = kid && k.StaMask &&& mask <> 0u) |> ignore
+                ok
             | 2u ->
                 let o, n, kid = Le.u32 c.Data 4, Le.u32 c.Data 8, int (Le.u32 c.Data 12)
                 for i in 0 .. keys.Count - 1 do
                     if keys.[i].KeyId = kid && keys.[i].StaMask = o then keys.[i] <- { keys.[i] with StaMask = n }
-            | a -> fw.Error($"SEC_KEY: action {a}")
-            ok)
+                ok
+            | a ->
+                fw.Error($"SEC_KEY: action {a}")
+                ok)
 
         // SCD_QUEUE_CONFIG_CMD v3: operation ADD/REMOVE/MODIFY
         fw.On(Grp.DATA_PATH, 0x17, fun c ->

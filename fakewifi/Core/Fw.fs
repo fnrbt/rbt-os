@@ -47,6 +47,7 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     let mutable alive = false
     let mutable failScdRemoveCount = 0
     let mutable failInitCmdCount = 0
+    let mutable failKeyCmdCount = 0
     let pnvm = opts.Pnvm |> Option.map (Ucode.pnvmPayloads opts)
     do
         if opts.FhBoot then
@@ -87,6 +88,20 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     member _.TakeFailInitCmd() =
         if failInitCmdCount > 0 then
             failInitCmdCount <- failInitCmdCount - 1
+            true
+        else false
+    /// fault injection: reject the next N key-install commands
+    /// (SEC_KEY_CMD add on unified devices; ADD_STA_KEY add on FH split boot)
+    member _.FailKeyCmd
+        with get () = failKeyCmdCount > 0
+        and set v = failKeyCmdCount <- if v then 1 else 0
+    member _.FailKeyCmdCount
+        with get () = failKeyCmdCount
+        and set v = failKeyCmdCount <- max 0 v
+    /// Consume one armed key-install fault if present.
+    member _.TakeFailKeyCmd() =
+        if failKeyCmdCount > 0 then
+            failKeyCmdCount <- failKeyCmdCount - 1
             true
         else false
     member _.Errors = errors

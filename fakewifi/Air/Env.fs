@@ -110,10 +110,15 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
                     | _ -> false
             if not forwarded then
                 for ap in aps do ap.FromUplink eth |> ignore
-    /// Runtime control: "ap <ssid|bssid> off|on|loss N|power N|chan C|deauth [reason]|
-    /// disassoc [reason]|deauth-unprot [reason]".
+    /// Runtime control: "gtk-rekey" or "ap <ssid|bssid> off|on|loss N|power N|chan C|
+    /// deauth [reason]|disassoc [reason]|deauth-unprot [reason]|gtk-rekey".
     member this.Control(cmd: string) : string =
         match cmd.Split(' ', StringSplitOptions.RemoveEmptyEntries) |> List.ofArray with
+        | [ "gtk-rekey" ] ->
+            let mutable total = 0
+            for ap in aps do
+                if ap.Enabled then total <- total + ap.RekeyGtk()
+            if total > 0 then "ok" else "no associated STA"
         | "ap" :: key :: rest ->
             match this.Find key with
             | None -> $"no AP '{key}'"
@@ -133,6 +138,7 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
                 | [ "disassoc"; r ] -> ap.DisassocAll(int r); "ok"
                 | [ "deauth-unprot" ] -> ap.DeauthUnprotected 7; "ok"
                 | [ "deauth-unprot"; r ] -> ap.DeauthUnprotected(int r); "ok"
+                | [ "gtk-rekey" ] -> if ap.RekeyGtk() > 0 then "ok" else "no associated STA"
                 | _ -> "bad ap command"
         | [ "aps" ] ->
             String.Join("; ", aps |> Seq.map (fun a -> $"{a.Ssid} {Mac.str a.Bssid} {a.Channel} on={a.Enabled} stas={a.Stations.Length} beacons={a.Beacons}"))

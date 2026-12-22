@@ -84,9 +84,9 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     let tsfOffset = int64 (BitConverter.ToUInt16(spec0.Bssid, 4)) * 1_000_003L
     let rng = RandomNumberGenerator.Create()
     let random (n: int) = (let b = Array.zeroCreate<byte> n in rng.GetBytes b; b)
-    let gtk = random 16
+    let mutable gtk = random 16
     let igtk = random 16
-    let gtkId = 1
+    let mutable gtkId = 1
     let igtkId = 4
     let mutable groupPn = 0UL
     let mutable ipn = 0UL
@@ -291,6 +291,15 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
         // EAPOL goes out unprotected until the PTK is installed (Tk set after msg 4)
         sendData sta eth 7
 
+    let sendGroup1 (sta: ApSta) =
+        sta.Replay <- sta.Replay + 1UL
+        let kd = Eapol.gtkKde gtkId gtk
+        let wrapped = KeyWrap.wrap sta.Kek (Eapol.pad kd)
+        let rsc = Array.init 8 (fun i -> if i < 6 then byte (groupPn >>> (8 * i)) else 0uy)
+        // IEEE 802.11-2020 12.7.7.2: Group Key M1 has pairwise=0, install=0, keyLen=0, nonce=0.
+        sendEapol sta { Info = keyVer sta ||| KeyInfo.ACK ||| KeyInfo.MIC ||| KeyInfo.SECURE ||| KeyInfo.ENC_DATA
+                        KeyLen = 0; Replay = sta.Replay; Nonce = Array.zeroCreate 32; Iv = Array.zeroCreate 16; Rsc = rsc
+                        Mic = Array.zeroCreate micLen; Data = wrapped }
     let rec startHandshake (sta: ApSta) =
         sta.Anonce <- random 32
         sta.HsStep <- 1
@@ -353,6 +362,11 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
                 sta.State <- 3
                 log 0 ($"{Mac.str sta.Mac}: 4-way handshake complete (AKM {sta.Akm}, PMF {sta.Mfp})")
             else log 1 ($"{Mac.str sta.Mac}: msg 4 MIC mismatch")
+        | Some k when sta.State >= 3 && sta.HsStep = 4 && k.Info &&& KeyInfo.PAIRWISE = 0 && k.Info &&& KeyInfo.MIC <> 0 && k.Info &&& KeyInfo.SECURE <> 0 && k.Replay = sta.Replay ->
+            let mic = Kdf.eapolMic sta.Kck (keyVer sta) (Eapol.zeroMic micLen frame)
+            if CryptographicOperations.FixedTimeEquals(ReadOnlySpan mic.[0..15], ReadOnlySpan k.Mic) then
+                log 0 ($"{Mac.str sta.Mac}: GTK rekey complete (key id {gtkId})")
+            else log 1 ($"{Mac.str sta.Mac}: group key msg 2 MIC mismatch")
         | Some k -> log 1 ($"{Mac.str sta.Mac}: unexpected EAPOL-Key info 0x{k.Info:x4} at step {sta.HsStep}")
 
     let pendingTk = Dictionary<string, byte[]>()
@@ -640,7 +654,25 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
         with get () = spec.Channel
         and set (c: Channel) = spec <- { spec with Channel = c }; port.Tune(Some c); log 0 ($"moved to {c}")
     member _.Gtk = gtk
+    member _.GtkId = gtkId
     member _.Igtk = igtk
+
+    /// Initiate an AP-driven Group Key handshake (GTK rekey) with every connected
+    /// RSNA station (state >= 3). Returns the number of stations signalled.
+    member _.RekeyGtk() : int =
+        let targets =
+            stas.Values
+            |> Seq.filter (fun s -> s.State >= 3 && not (isNull s.Kck) && not (isNull s.Kek) && not (isNull s.Tk))
+            |> List.ofSeq
+        if spec.Security = Open || targets.IsEmpty then 0
+        else
+            gtk <- random 16
+            gtkId <- (if gtkId = 1 then 2 else 1)
+            groupPn <- 0UL
+            for sta in targets do
+                sendGroup1 sta
+            log 0 ($"GTK rekey initiated (key id {gtkId}) for {targets.Length} STA(s)")
+            targets.Length
 
     member internal _.PendingTk(sta: ApSta, tk: byte[]) = pendingTk.[staKey sta.Mac] <- tk
     member internal _.InstallTk(sta: ApSta) =

@@ -2811,38 +2811,42 @@ let private testMt7922ActivatedAndQuarantineGuards () =
         $"boot={bootCmdsAllowed} iCmd={inactiveCmdBlocked} iKey={inactiveSetKey} iTx={inactiveTxMgmt} qCmd={quarCmdBlocked} qKey={quarSetKey} qTx={quarTxMgmt} act={activeOk}"
 
 let private testMt7922TxMgmtSeqGuard () =
-    // Deterministic mirror of Wave 13 os/mt7922.fs:mtTxMgmt guard:
+    // Deterministic mirror of Wave 13/14 os/mt7922.fs:mtTxMgmt guard:
     // not activated || mcuQuarantined must release buffer and return 0 before
-    // incrementing TxSeq or writing sequence bytes into frame buffer f.
+    // setting the 0x40 protected bit, incrementing TxSeq, or writing sequence bytes.
     let mutable activated = false
     let mutable mcuQuarantined = false
     let mutable txSeq = 7
+    let mutable frameFc1 = 0x00
     let mutable frameSeqWord = 0xBEEF
     let mutable releases = 0
     let mutable txFrameCalls = 0
-    let mtTxMgmt (h: int) =
+    let mtTxMgmt (h: int) (protect: int) =
         if not activated || mcuQuarantined then
             if h > 0 then releases <- releases + 1
             0
         else
+            if protect = 1 then frameFc1 <- frameFc1 ||| 0x40
             frameSeqWord <- (txSeq &&& 0xFFF) <<< 4
             txSeq <- txSeq + 1
             txFrameCalls <- txFrameCalls + 1
             1
     let inactiveOk =
-        mtTxMgmt 13 = 0 && releases = 1 && txSeq = 7 && frameSeqWord = 0xBEEF && txFrameCalls = 0
+        mtTxMgmt 13 1 = 0 && releases = 1 && txSeq = 7 && frameFc1 = 0x00 && frameSeqWord = 0xBEEF && txFrameCalls = 0
     let inactiveNoBufOk =
-        mtTxMgmt 0 = 0 && releases = 1 && txSeq = 7 && frameSeqWord = 0xBEEF && txFrameCalls = 0
+        mtTxMgmt 0 1 = 0 && releases = 1 && txSeq = 7 && frameFc1 = 0x00 && frameSeqWord = 0xBEEF && txFrameCalls = 0
     activated <- true
     mcuQuarantined <- true
     let quarOk =
-        mtTxMgmt 14 = 0 && releases = 2 && txSeq = 7 && frameSeqWord = 0xBEEF && txFrameCalls = 0
+        mtTxMgmt 14 1 = 0 && releases = 2 && txSeq = 7 && frameFc1 = 0x00 && frameSeqWord = 0xBEEF && txFrameCalls = 0
     mcuQuarantined <- false
-    let activeOk =
-        mtTxMgmt 15 = 1 && releases = 2 && txSeq = 8 && frameSeqWord = (7 <<< 4) && txFrameCalls = 1
+    let activeUnprotOk =
+        mtTxMgmt 15 0 = 1 && releases = 2 && txSeq = 8 && frameFc1 = 0x00 && frameSeqWord = (7 <<< 4) && txFrameCalls = 1
+    let activeProtOk =
+        mtTxMgmt 16 1 = 1 && releases = 2 && txSeq = 9 && frameFc1 = 0x40 && frameSeqWord = (8 <<< 4) && txFrameCalls = 2
     check "mt7922-txmgmt-seq-guard"
-        (inactiveOk && inactiveNoBufOk && quarOk && activeOk)
-        $"inact={inactiveOk} noBuf={inactiveNoBufOk} quar={quarOk} act={activeOk} seq={txSeq} fseq={frameSeqWord:X}"
+        (inactiveOk && inactiveNoBufOk && quarOk && activeUnprotOk && activeProtOk)
+        $"inact={inactiveOk} noBuf={inactiveNoBufOk} quar={quarOk} unprot={activeUnprotOk} prot={activeProtOk} seq={txSeq} fc1={frameFc1:X} fseq={frameSeqWord:X}"
 
 let private testWlanPostConnectGtkRekeyFailure () =
     // Deterministic mirror of Wave 13 os/wlan.fs post-connect GTK/IGTK rekey
@@ -2963,6 +2967,371 @@ let private testWlanPostConnectGtkRekeyFailure () =
         (normalOk && staleOk && doneFailOk && sendFailOk && allocFailOk && badGtkLenOk && badIgtkIdxOk && benignIgnoreOk)
         $"norm={normalOk} stale={staleOk} doneF={doneFailOk} sendF={sendFailOk} allocF={allocFailOk} gtkLen={badGtkLenOk} igtkIdx={badIgtkIdxOk} ign={benignIgnoreOk}"
 
+let private testApGtkRekeyControl () =
+    let clock = TestClock()
+    let logs = List<string>()
+    let mlog = { new IMediumLog with member _.Log(_, m) = logs.Add m }
+    let uplink = { new IUplink with member _.Send _ = true }
+    let spec = "ssid=fsc-wpa2,ch=36,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:00:02;ssid=fsc-open,ch=6,sec=open,bssid=02:f5:c0:00:00:01"
+    let env = Environment(clock, mlog, uplink, spec)
+    env.Build()
+    let wpa2Ap = env.Find "fsc-wpa2" |> Option.get
+    let staMac = [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x00uy; 0x01uy |]
+    let rxFrames = List<byte[]>()
+    let staRadio =
+        { new IRadio with
+            member _.Name = "sta"
+            member _.WouldAck(ra) = ra.SequenceEqual(ReadOnlySpan staMac)
+            member _.Receive(frame, _) = rxFrames.Add(Array.copy frame) }
+    let staPort = env.AttachDevice(staRadio, staMac)
+    staPort.Tune(Some(Channel.make Band.B5G 36))
+    let idleGlobal = env.Control "gtk-rekey" = "no associated STA"
+    let idleAp = env.Control "ap fsc-wpa2 gtk-rekey" = "no associated STA"
+    let txReq : TxRequest = { Rate = Legacy 6000; PowerDbm = 20; MaxAttempts = 1; NoAck = false }
+
+    let sendMgmt fc0 body =
+        let hdr = Mgmt.header fc0 wpa2Ap.Bssid staMac wpa2Ap.Bssid 1
+        staPort.Transmit(Array.append hdr body, txReq) |> ignore
+        clock.Advance 50_000_000L
+    // Open Auth + Assoc Req
+    sendMgmt Fc.AUTH (Mgmt.auth 0 1 0 [||])
+    let rsne = Ie.make Ie.RSN (Suite.rsne Suite.CCMP [ Suite.CCMP ] [ Suite.AKM_PSK ] 0 None)
+    let assocBody = Array.concat [ [| 0x01uy; 0x04uy; 0x0Auy; 0x00uy |]; Ie.make Ie.SSID (Text.Encoding.UTF8.GetBytes "fsc-wpa2"); Ie.make Ie.SUPP_RATES [| 0x8Cuy; 0x12uy; 0x98uy; 0x24uy |]; rsne ]
+    sendMgmt Fc.ASSOC_REQ assocBody
+    let pmk = Kdf.pskPmk "fsc-passphrase" (Text.Encoding.UTF8.GetBytes "fsc-wpa2")
+    let mutable kck = Array.zeroCreate<byte> 16
+    let mutable kek = Array.zeroCreate<byte> 16
+    let mutable tk = Array.zeroCreate<byte> 16
+    let mutable lastReplay = 0UL
+    let extractEapol (raw: byte[]) (decrypt: bool) =
+        let f = Frame raw
+        if not f.IsData || f.Bytes.Length < 32 then None
+        else
+            let hl = f.HdrLen
+            let payload =
+                if decrypt && f.Protected then
+                    let ok, _, pt = Ccmp.decrypt f.Bytes.[0 .. hl - 1] f.Bytes.[hl..] tk
+                    if ok then pt else [||]
+                elif not decrypt && not f.Protected then f.Bytes.[hl..]
+                else [||]
+            if payload.Length >= 8 && payload.[6] = 0x88uy && payload.[7] = 0x8Euy then
+                Eapol.parse 16 payload.[8..] |> Option.map (fun k -> k, payload.[8..])
+            else None
+    let sendStaEapol (k: EapolKey) (protect: bool) =
+        let raw = Eapol.build k
+        let raw = if k.Info &&& KeyInfo.MIC <> 0 then Eapol.setMic 16 raw (Kdf.eapolMic kck 2 raw) else raw
+        let eth = Array.concat [ wpa2Ap.Bssid; staMac; [| 0x88uy; 0x8Euy |]; raw ]
+        let f = Data.to80211 eth wpa2Ap.Bssid true None 2
+        let frame =
+            if protect then
+                let hdr = f.[0..23]
+                hdr.[1] <- hdr.[1] ||| Fc.PROTECTED
+                Array.append hdr (Ccmp.encrypt hdr f.[24..] tk 1UL 0)
+            else f
+        staPort.Transmit(frame, txReq) |> ignore
+        clock.Advance 50_000_000L
+    // Handle M1 -> send M2
+    let m1 = rxFrames |> Seq.choose (fun r -> extractEapol r false) |> Seq.tryLast
+    let snonce = Array.init 32 (fun i -> byte (i + 0x31))
+    let m1Ok =
+        match m1 with
+        | Some (k, _) ->
+            lastReplay <- k.Replay
+            let ptk = Kdf.ptk false pmk wpa2Ap.Bssid staMac k.Nonce snonce 384
+            kck <- ptk.[0..15]; kek <- ptk.[16..31]; tk <- ptk.[32..47]
+            rxFrames.Clear()
+            sendStaEapol { Info = 2 ||| KeyInfo.PAIRWISE ||| KeyInfo.MIC; KeyLen = 0; Replay = k.Replay
+                           Nonce = snonce; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                           Mic = Array.zeroCreate 16; Data = rsne } false
+            true
+        | None -> false
+    // Handle M3 -> send M4
+    let m3 = rxFrames |> Seq.choose (fun r -> extractEapol r false) |> Seq.tryLast
+    let m3Ok =
+        match m3 with
+        | Some (k, _) ->
+            lastReplay <- k.Replay
+            rxFrames.Clear()
+            sendStaEapol { Info = 2 ||| KeyInfo.PAIRWISE ||| KeyInfo.MIC ||| KeyInfo.SECURE; KeyLen = 0; Replay = k.Replay
+                           Nonce = Array.zeroCreate 32; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                           Mic = Array.zeroCreate 16; Data = [||] } false
+            true
+        | None -> false
+    let gtkBefore = Array.copy wpa2Ap.Gtk
+    let gtkIdBefore = wpa2Ap.GtkId
+    let openCtl = env.Control "ap fsc-open gtk-rekey" = "no associated STA"
+    let rekeyCtl = env.Control "gtk-rekey" = "ok"
+    clock.Advance 50_000_000L
+    let gtkAfter = Array.copy wpa2Ap.Gtk
+    let gtkIdAfter = wpa2Ap.GtkId
+    let rotated = gtkIdBefore = 1 && gtkIdAfter = 2 && not (gtkBefore.AsSpan().SequenceEqual(ReadOnlySpan gtkAfter))
+    let g1 = rxFrames |> Seq.choose (fun r -> extractEapol r true) |> Seq.tryLast
+    let g1Valid =
+        match g1 with
+        | Some (k, raw) ->
+            let micCalc = Kdf.eapolMic kck 2 (Eapol.zeroMic 16 raw)
+            let micOk = micCalc.[0..15].AsSpan().SequenceEqual(ReadOnlySpan k.Mic)
+            let expectedInfo = 2 ||| KeyInfo.ACK ||| KeyInfo.MIC ||| KeyInfo.SECURE ||| KeyInfo.ENC_DATA
+            let infoOk = k.Info = expectedInfo && k.KeyLen = 0 && k.Replay > lastReplay && Array.forall ((=) 0uy) k.Nonce
+            let unwrapped = KeyWrap.unwrap kek k.Data
+            let kdeOk =
+                match unwrapped with
+                | Some kd ->
+                    kd.Length >= 24 && kd.[0] = 0xDDuy && kd.[1] = 22uy &&
+                    kd.[2] = 0x00uy && kd.[3] = 0x0Fuy && kd.[4] = 0xACuy && kd.[5] = 1uy &&
+                    int (kd.[6] &&& 3uy) = gtkIdAfter &&
+                    kd.[8..23].AsSpan().SequenceEqual(ReadOnlySpan gtkAfter)
+                | None -> false
+            if micOk && infoOk && kdeOk then
+                rxFrames.Clear()
+                sendStaEapol { Info = 2 ||| KeyInfo.MIC ||| KeyInfo.SECURE; KeyLen = 0; Replay = k.Replay
+                               Nonce = Array.zeroCreate 32; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                               Mic = Array.zeroCreate 16; Data = [||] } true
+                true
+            else false
+        | None -> false
+    let rekeyCompleteLogged = logs |> Seq.exists (fun l -> l.Contains "GTK rekey complete (key id 2)")
+    let rekey2Ctl = env.Control "ap fsc-wpa2 gtk-rekey" = "ok"
+    let flippedBack = wpa2Ap.GtkId = 1
+    env.Aps |> Seq.iter (fun a -> a.Stop())
+    check "ap-gtk-rekey-control"
+        (idleGlobal && idleAp && m1Ok && m3Ok && openCtl && rekeyCtl && rotated && g1Valid && rekeyCompleteLogged && rekey2Ctl && flippedBack)
+        $"idleG={idleGlobal} idleAp={idleAp} m1={m1Ok} m3={m3Ok} open={openCtl} rekey={rekeyCtl} rot={rotated} g1={g1Valid} doneLog={rekeyCompleteLogged} flip={flippedBack}"
+
+let private testIwlFailKeyCmdControl (tmp: string) =
+    // 1. Unified (CC / AX200): SEC_KEY_CMD (Grp.DATA_PATH 0x18) action 1 ADD
+    let ccPath = Path.Combine(tmp, "syn-cc-fail-key.ucode")
+    writeSyntheticUcode ccPath false true
+    let clock = TestClock()
+    let dma = MemDma(0x80000)
+    let logs = List<string>()
+    let host =
+        { new IWifiHost with
+            member _.DmaRead(a, b, o, l) = dma.Read(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = dma.Write(a, b, o, l)
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let opts = { WifiOptions.defaults with DeviceId = 0x2723; Firmware = ccPath }
+    let dev = WifiDevice(opts, host, clock, Some [| 0x02uy; 0x00uy; 0x27uy; 0x23uy; 0x00uy; 0x01uy |])
+    dev.Trans.ConfigureRxQueue(0, 0x2000UL, 0x3000UL, 0x4000UL, 16)
+    for i in 0 .. 15 do Le.put64 dma.Mem (0x2000 + i * 8) (uint64 (0x10000 + i * 4096))
+    dev.Trans.RxQueue(0).Widx <- 15
+    let readLastRespStatus () =
+        let closed = dev.Trans.RxQueue(0).Closed
+        let slot = (closed - 1) &&& 15
+        let rb = 0x10000 + slot * 4096
+        Le.u32 dma.Mem (rb + 8)
+    let ctlUnknown = dev.Control "fail-key-cmd bogus"
+    let ctlArm = dev.Control "fail-key-cmd"
+    let armed1 = dev.Fw.FailKeyCmd
+    let ctlDisarm = dev.Control "fail-key-cmd off"
+    let disarmed = not dev.Fw.FailKeyCmd
+    let ctlArm2 = dev.Control "fail-key-cmd:2"
+    let armed2 = dev.Fw.FailKeyCmdCount = 2
+    let ctlDisarm0 = dev.Control "fail-key-cmd:0"
+    let disarmed0 = dev.Fw.FailKeyCmdCount = 0
+    let ctlRekeyIdle = dev.Control "gtk-rekey"
+    let addKey = LeWriter().U32(1u).U32(1u).U32(1u).U32(0x42u).Zero(64).ToArray()
+    let rmKey = LeWriter().U32(3u).U32(1u).U32(1u).U32(0x42u).Zero(64).ToArray()
+    // Armed one-shot fault must NOT trigger on REMOVE, only on ADD (status 1u)
+    let ctlArmOn = dev.Control "fail-key-cmd on"
+    dev.Fw.HostCommand Grp.DATA_PATH 0x18 1 1 rmKey
+    let rmStatus = readLastRespStatus ()
+    let stillArmedAfterRm = dev.Fw.FailKeyCmd && rmStatus = 0u
+    dev.Fw.HostCommand Grp.DATA_PATH 0x18 1 2 addKey
+    let addFailStatus = readLastRespStatus ()
+    let disarmedAfterAdd = not dev.Fw.FailKeyCmd && addFailStatus = 1u
+    dev.Fw.HostCommand Grp.DATA_PATH 0x18 1 3 addKey
+    let addOkStatus = readLastRespStatus ()
+    let rejectLogged = logs |> Seq.exists (fun l -> l.Contains "fault-inject: rejecting SEC_KEY_CMD add (status 1)")
+    let ccOk =
+        ctlUnknown = 1 && ctlArm = 0 && armed1 && ctlDisarm = 0 && disarmed &&
+        ctlArm2 = 0 && armed2 && ctlDisarm0 = 0 && disarmed0 && ctlRekeyIdle = 1 &&
+        ctlArmOn = 0 && stillArmedAfterRm && disarmedAfterAdd && addOkStatus = 0u && rejectLogged && dev.Passed
+
+    // 2. FH (8260 / API 36): ADD_STA_KEY (Grp.LONG 0x17) returns status 0u on fault, 1u on success
+    let fhPath = Path.Combine(tmp, "syn-fh-fail-key.ucode")
+    writeSyntheticUcode fhPath true false
+    let fhClock = TestClock()
+    let fhDma = MemDma(0x80000)
+    let fhLogs = List<string>()
+    let fhHost =
+        { new IWifiHost with
+            member _.DmaRead(a, b, o, l) = fhDma.Read(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = fhDma.Write(a, b, o, l)
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = fhLogs.Add msg
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let fhOpts = { WifiOptions.defaults with DeviceId = 0x24F3; Firmware = fhPath }
+    let fhDev = WifiDevice(fhOpts, fhHost, fhClock, Some [| 0x02uy; 0x00uy; 0x24uy; 0xf3uy; 0x00uy; 0x01uy |])
+    let rxFree, rxStts, rbBase = 0x2000, 0x3000, 0x10000
+    for i in 0 .. 15 do Le.put32 fhDma.Mem (rxFree + i * 4) (uint32 ((rbBase + i * 4096) >>> 8))
+    fhDev.Trans.Write32(0x1bc4, uint32 (rxFree >>> 8))
+    fhDev.Trans.Write32(0x1bc0, uint32 (rxStts >>> 4))
+    fhDev.Trans.Write32(0x1c00, 0x80401114u)
+    fhDev.Trans.Write32(0x1bc8, 12u)
+    let fhReadStatus () =
+        let closed = Le.u16 fhDma.Mem rxStts &&& 0xFFF
+        let rb = rbBase + ((closed - 1) &&& 15) * 4096
+        Le.u32 fhDma.Mem (rb + 8)
+    // Add station 0 so normal ADD_STA_KEY succeeds without missing-station error
+    let addSta = LeWriter().U8(0).U8(0).U16(0xffff).Zero(44).ToArray()
+    fhDev.Fw.HostCommand Grp.LONG 0x18 1 1 addSta
+    let fhAddKey = LeWriter().U8(0).U8(2).U16(0x410A).Zero(60).ToArray()
+    let fhRmKey = LeWriter().U8(0).U8(2).U16(0x4908).Zero(60).ToArray()
+    let fhArm = fhDev.Control "fail-key-cmd"
+    fhDev.Fw.HostCommand Grp.LONG 0x17 1 2 fhRmKey
+    let fhStillArmed = fhDev.Fw.FailKeyCmd && fhReadStatus () = 1u
+    fhDev.Fw.HostCommand Grp.LONG 0x17 1 3 fhAddKey
+    let fhFailSt = fhReadStatus ()
+    let fhDisarmed = not fhDev.Fw.FailKeyCmd
+    fhDev.Fw.HostCommand Grp.LONG 0x17 1 4 fhAddKey
+    let fhOkSt = fhReadStatus ()
+    let fhRejectLogged = fhLogs |> Seq.exists (fun l -> l.Contains "fault-inject: rejecting ADD_STA_KEY (status 0)")
+    let fhOk = fhArm = 0 && fhStillArmed && fhFailSt = 0u && fhDisarmed && fhOkSt = 1u && fhRejectLogged && fhDev.Passed
+    check "iwl-fail-key-cmd-control" (ccOk && fhOk) $"cc={ccOk} fh={fhOk} addFail={addFailStatus} fhFail={fhFailSt} fhOk={fhOkSt}"
+
+let private testMt7922FailKeyCmdControl () =
+    let clock = TestClock()
+    let dma = MemDma(0x80000)
+    let logs = List<string>()
+    let host =
+        { new IMtHost with
+            member _.DmaRead(a, b, o, l) = dma.Read(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = dma.Write(a, b, o, l)
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let opts = { FakeWifi.Mt7922.MtOptions.defaults with Env = "" }
+    let mac = [| 0x02uy; 0x00uy; 0x79uy; 0x22uy; 0x00uy; 0x01uy |]
+    let dev = MtDevice(opts, host, clock, Some mac)
+    let barWr (off: uint64) (v: uint32) =
+        let buf = Array.zeroCreate<byte> 4
+        Le.put32 buf 0 v
+        dev.BarWrite(0, off, buf, 4)
+    let setupRxRing (ring: int) (descBase: int) (bufBase: int) (count: int) =
+        for i in 0 .. count - 1 do
+            let d = descBase + i * 16
+            Le.put32 dma.Mem d (uint32 (bufBase + i * 2048))
+            Le.put32 dma.Mem (d + 4) (2048u <<< 16)
+            Le.put32 dma.Mem (d + 8) 0u
+            Le.put32 dma.Mem (d + 12) 0u
+        let reg = uint64 (0xd4500 + 0x10 * ring)
+        barWr reg (uint32 descBase)
+        barWr (reg + 4UL) (uint32 count)
+        barWr (reg + 8UL) (uint32 (count - 1))
+    setupRxRing 0 0x1000 0x10000 8
+    setupRxRing 4 0x2000 0x20000 16
+    barWr 0xd4208UL 5u
+    dev.PowerOn()
+    // Build UNI STA_REC_UPDATE with KEY_V2 TLV (tag 17)
+    let mkLegacy (cid: int) (extCid: int) (setQ: int) (seq: int) (payload: byte[]) =
+        let total = 64 + payload.Length
+        let p = Array.zeroCreate<byte> total
+        Le.put32 p 0 (uint32 total ||| (2u <<< 23) ||| (0x20u <<< 25))
+        Le.put32 p 4 (1u <<< 16)
+        Le.put16 p 32 (total - 32)
+        Le.put16 p 34 0x8000
+        p.[36] <- byte cid
+        p.[37] <- 0xa0uy
+        p.[38] <- byte setQ
+        p.[39] <- byte seq
+        p.[41] <- byte extCid
+        Buffer.BlockCopy(payload, 0, p, 64, payload.Length)
+        p
+    let mkStaRecKey (cmdByte: byte) (seq: int) =
+        let keyTlv = Array.zeroCreate<byte> (8 + 36)
+        Le.put16 keyTlv 0 17
+        Le.put16 keyTlv 2 keyTlv.Length
+        keyTlv.[4] <- cmdByte // 0 = SET_KEY, 1 = DISABLE_KEY
+        keyTlv.[5] <- 1uy     // n_cipher
+        keyTlv.[8] <- 5uy     // CCMP
+        keyTlv.[10] <- 2uy    // key id 2
+        keyTlv.[11] <- 16uy   // key len
+        for i in 0 .. 15 do keyTlv.[12 + i] <- byte (0xA0 + i)
+        let payload = Array.concat [ [| 0uy; 1uy; 0uy; 1uy; 0uy; 0uy; 0uy; 0uy |]; keyTlv ]
+        let total = 48 + payload.Length
+        let p = Array.zeroCreate<byte> total
+        Le.put32 p 0 (uint32 total ||| (2u <<< 23) ||| (0x20u <<< 25))
+        Le.put32 p 4 (1u <<< 16)
+        Le.put16 p 32 (total - 32)
+        Le.put16 p 34 0x03 // UNI_STA_REC_UPDATE
+        p.[37] <- 0xa0uy
+        p.[39] <- byte seq
+        p.[43] <- 3uy      // MCU_UNI_CMD_OPT_BIT_ACK (1) | UNI_CMD (2)
+        Buffer.BlockCopy(payload, 0, p, 48, payload.Length)
+        p
+    let sendMcu (ring: int) (pkt: byte[]) =
+        dev.Firmware.OnMcuPacket(ring, pkt)
+        clock.Advance(10_000_000L)
+    let dlReq (addr: uint32) (len: uint32) =
+        IwlLe().U32(addr).U32(len).U32(0x80000000u).ToArray()
+    // Boot firmware to Running state
+    sendMcu 17 (mkLegacy 0x10 0 3 1 (IwlLe().U32(1u).ToArray()))
+    sendMcu 17 (mkLegacy 0x05 0 3 2 (dlReq 0x00100000u 16u))
+    sendMcu 16 (Array.zeroCreate<byte> 16)
+    sendMcu 17 (mkLegacy 0x07 0 3 3 (IwlLe().U32(0u).ToArray()))
+    sendMcu 17 (mkLegacy 0x10 0 3 4 (IwlLe().U32(0u).ToArray()))
+    sendMcu 17 (mkLegacy 0x01 0 3 5 (dlReq 0x00200000u 32u))
+    sendMcu 16 (Array.zeroCreate<byte> 32)
+    sendMcu 17 (mkLegacy 0x02 0 3 6 (IwlLe().U32(1u).U32(0x00200000u).ToArray()))
+    clock.Advance(200_000_000L)
+    let readRing4Status (idx: int) =
+        let buf = 0x20000 + (idx &&& 15) * 2048
+        Le.u32 dma.Mem (buf + 40)
+    // Count current DMADONE entries on ring 4
+    let countRing4Done () =
+        let mutable n = 0
+        for i in 0 .. 15 do
+            if Le.u32 dma.Mem (0x2000 + i * 16 + 4) &&& 0x80000000u <> 0u then n <- n + 1
+        n
+    let baseDone = countRing4Done ()
+    let ctlBad = dev.Control "fail-key-cmd bogus"
+    let ctlArm = dev.Control "fail-key-cmd"
+    let armed1 = dev.Firmware.FailKeyCmd
+    let ctlDisarm = dev.Control "fail-key-cmd off"
+    let disarmed = not dev.Firmware.FailKeyCmd
+    let ctlArm2 = dev.Control "fail-key-cmd:2"
+    let armed2 = dev.Firmware.FailKeyCmdCount = 2
+    let ctlDisarm0 = dev.Control "fail-key-cmd:0"
+    let disarmed0 = dev.Firmware.FailKeyCmdCount = 0
+    let ctlRekeyIdle = dev.Control "gtk-rekey"
+    let ctlArmOn = dev.Control "fail-key-cmd on"
+    // DISABLE_KEY must NOT consume the fault
+    sendMcu 17 (mkStaRecKey 1uy 1)
+    let stRm = readRing4Status baseDone
+    let stillArmedAfterRm = dev.Firmware.FailKeyCmd && stRm = 0u
+    // SET_KEY while armed must return UNI_EVENT_RESULT status = 1
+    sendMcu 17 (mkStaRecKey 0uy 2)
+    let stFail = readRing4Status (baseDone + 1)
+    let disarmedAfterFail = not dev.Firmware.FailKeyCmd && stFail = 1u
+    // SET_KEY while unarmed must return status = 0
+    sendMcu 17 (mkStaRecKey 0uy 3)
+    let stOk = readRing4Status (baseDone + 2)
+    let rejectLogged = logs |> Seq.exists (fun l -> l.Contains "fault-inject: rejecting STA_REC_UPDATE KEY_V2")
+    let ok =
+        ctlBad = 1 && ctlArm = 0 && armed1 && ctlDisarm = 0 && disarmed &&
+        ctlArm2 = 0 && armed2 && ctlDisarm0 = 0 && disarmed0 && ctlRekeyIdle = 1 &&
+        ctlArmOn = 0 && stillArmedAfterRm && disarmedAfterFail && stOk = 0u && rejectLogged && dev.Passed
+    check "mt7922-fail-key-cmd-control" ok
+        $"bad={ctlBad} rmSt={stRm} failSt={stFail} okSt={stOk} rejLog={rejectLogged} passed={dev.Passed}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -3000,6 +3369,9 @@ let main _ =
         testMt7922ActivatedAndQuarantineGuards ()
         testMt7922TxMgmtSeqGuard ()
         testWlanPostConnectGtkRekeyFailure ()
+        testApGtkRekeyControl ()
+        testIwlFailKeyCmdControl tmp
+        testMt7922FailKeyCmdControl ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
