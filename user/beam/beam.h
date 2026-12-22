@@ -626,6 +626,8 @@ typedef struct beam_vm {
     uint32_t a_duplicate;
     uint32_t a_sublist;
     uint32_t a_droplast;
+    uint32_t a_sort;
+    uint32_t a_usort;
     uint32_t a_filtermap;
     uint32_t a_map;
     uint32_t a_filter;
@@ -760,6 +762,10 @@ int beam_buf_map_size(const beam_term_t *buf, uint32_t buf_words,
                       beam_term_t t, uint32_t *out_size);
 int beam_buf_map_get(const beam_term_t *buf, uint32_t buf_words,
                      beam_term_t map, beam_term_t key, beam_term_t *out_val);
+int beam_term_cmp(const beam_vm_t *vm,
+                  const beam_term_t *heap_a, uint32_t len_a, beam_term_t a,
+                  const beam_term_t *heap_b, uint32_t len_b, beam_term_t b,
+                  int *out_cmp);
 
 #ifdef __cplusplus
 }

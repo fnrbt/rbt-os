@@ -10676,6 +10676,258 @@ def build_w18_lists_maps() -> bytes:
     return b.build()
 
 
+def build_w19_sort() -> bytes:
+    """Wave 19: iterative OTP term_cmp + lists:{sort/1, usort/1}."""
+    b = BeamBuilder("w19_sort")
+    A = b.A
+    b.export("main", 0, 2)
+    b.export("grow_main", 0, 11)
+    b.export("badarg_case", 1, 31)
+    b.export("cycle_case", 2, 51)
+    b.export("heap_limit_case", 1, 71)
+    b.export("unknown_case", 1, 91)
+    b.export("tail_sort", 1, 111)
+    b.export("tail_usort", 1, 113)
+
+    f_ok = b.fun_entry("-main/0-fun-0-", 0, 131, 0, old_uniq=1901)
+
+    lit_empty_map = b.lit({})
+    lit_bin_empty = b.lit(b"")
+    lit_bin_0 = b.lit(b"\x00")
+    lit_bin_01 = b.lit(b"\x00\x01")
+    lit_bin_1 = b.lit(b"\x01")
+    lit_bin_ff = b.lit(b"\xff")
+
+    def make_list(elems: List[Op], dst: Op, live: int, tail: Op | None = None) -> None:
+        if tail is None:
+            b.move(NIL(), dst)
+        else:
+            b.move(tail, dst)
+        if not elems:
+            return
+        b.test_heap(2 * len(elems), live)
+        for e in reversed(elems):
+            b.put_list(e, dst, dst)
+
+    def make_tuple(elems: List[Op], dst: Op, live: int) -> None:
+        b.test_heap(len(elems) + 1, live)
+        b.put_tuple2(dst, elems)
+
+    def assert_eq(got: Op, exp: Op) -> None:
+        b.is_eq_exact(220, got, exp)
+
+    SMALL_MIN = -(1 << 60)
+    SMALL_MAX = (1 << 60) - 1
+
+    # main() -> {ok, 1919}
+    b.label(1); b.func_info("main", 0); b.label(2)
+    b.allocate(6, 0)
+    b.init_yregs([Y(0), Y(1), Y(2), Y(3), Y(4), Y(5)])
+
+    # 1. Empty and singleton lists
+    b.move(NIL(), X(0))
+    b.call_ext(1, "lists", "sort")
+    assert_eq(X(0), NIL())
+
+    b.move(NIL(), X(0))
+    b.call_ext(1, "lists", "usort")
+    assert_eq(X(0), NIL())
+
+    make_list([I(42)], X(0), 0)
+    b.call_ext(1, "lists", "sort")
+    make_list([I(42)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    make_list([I(42)], X(0), 0)
+    b.call_ext(1, "lists", "usort")
+    make_list([I(42)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # 2. Integer sorting incl. negatives, duplicates, 61-bit extremes
+    make_list([I(3), I(-1), I(SMALL_MAX), I(0), I(SMALL_MIN), I(3), I(1), I(-1)], X(0), 0)
+    b.call_ext(1, "lists", "sort")
+    make_list([I(SMALL_MIN), I(-1), I(-1), I(0), I(1), I(3), I(3), I(SMALL_MAX)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    make_list([I(3), I(-1), I(SMALL_MAX), I(0), I(SMALL_MIN), I(3), I(1), I(-1)], X(0), 0)
+    b.call_ext(1, "lists", "usort")
+    make_list([I(SMALL_MIN), I(-1), I(0), I(1), I(3), I(SMALL_MAX)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # 3. Non-tail bif1 for lists:sort/1 and lists:usort/1
+    make_list([I(9), I(2), I(5), I(2)], X(1), 0)
+    b.bif1(0, "lists", "sort", X(1), X(0))
+    make_list([I(2), I(2), I(5), I(9)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    make_list([I(9), I(2), I(5), I(2)], X(1), 0)
+    b.bif1(0, "lists", "usort", X(1), X(0))
+    make_list([I(2), I(5), I(9)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # 4. Atoms lexicographically ('' < a < ab < b < z)
+    make_list([A("z"), A("ab"), A(""), A("b"), A("a"), A("ab")], X(0), 0)
+    b.call_ext(1, "lists", "sort")
+    make_list([A(""), A("a"), A("ab"), A("ab"), A("b"), A("z")], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    make_list([A("z"), A("ab"), A(""), A("b"), A("a"), A("ab")], X(0), 0)
+    b.call_ext(1, "lists", "usort")
+    make_list([A(""), A("a"), A("ab"), A("b"), A("z")], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # 5. Binaries lexicographically (<<>> < <<0>> < <<0,1>> < <<1>> < <<255>>)
+    make_list([lit_bin_ff, lit_bin_01, lit_bin_empty, lit_bin_1, lit_bin_0, lit_bin_01], X(0), 0)
+    b.call_ext(1, "lists", "usort")
+    make_list([lit_bin_empty, lit_bin_0, lit_bin_01, lit_bin_1, lit_bin_ff], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # 6. Map ordering: size first, then sorted keys BEFORE values
+    # #{a => 2, b => 1} < #{a => 1, c => 0} < #{a => 1, b => 2, c => 3}
+    b.put_map_assoc(0, lit_empty_map, Y(0), 0, [(A("a"), I(2)), (A("b"), I(1))])
+    b.put_map_assoc(0, lit_empty_map, Y(1), 0, [(A("a"), I(1)), (A("c"), I(0))])
+    b.put_map_assoc(0, lit_empty_map, Y(2), 0, [(A("a"), I(1)), (A("b"), I(2)), (A("c"), I(3))])
+    b.put_map_assoc(0, lit_empty_map, Y(3), 0, [(A("b"), I(1)), (A("a"), I(2))]) # equal to Y(0)
+    make_list([Y(2), Y(1), Y(3), lit_empty_map, Y(0)], X(0), 0)
+    b.call_ext(1, "lists", "usort")
+    make_list([lit_empty_map, Y(0), Y(1), Y(2)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # Nested map keys with different insertion order deduplicate in usort
+    b.put_map_assoc(0, lit_empty_map, X(1), 0, [(A("a"), I(1)), (A("b"), I(2))])
+    b.put_map_assoc(0, lit_empty_map, Y(0), 1, [(X(1), A("x"))])
+    b.put_map_assoc(0, lit_empty_map, X(1), 0, [(A("b"), I(2)), (A("a"), I(1))])
+    b.put_map_assoc(0, lit_empty_map, Y(1), 1, [(X(1), A("x"))])
+    b.put_map_assoc(0, lit_empty_map, X(1), 0, [(A("a"), I(1))])
+    b.put_map_assoc(0, lit_empty_map, Y(2), 1, [(X(1), A("y"))])
+    make_list([Y(0), Y(1), Y(2)], X(0), 0)
+    b.call_ext(1, "lists", "usort")
+    make_list([Y(2), Y(0)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # 7. Full OTP cross-type ordering:
+    # number < atom < ref < fun < pid < tuple < map < nil < list < bitstring
+    b.bif0("erlang", "self", Y(2))
+    b.move(A("process"), X(0)); b.move(Y(2), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(0))
+    b.make_fun3(f_ok, Y(1), [])
+    make_tuple([], Y(3), 0)
+    make_tuple([I(2), I(2)], Y(4), 0)
+    make_tuple([I(0), I(0), I(0)], Y(5), 0)
+    make_list([I(1)], X(2), 0)
+    make_list([
+        lit_bin_empty, X(2), NIL(), lit_empty_map, Y(5), Y(4), Y(3),
+        Y(2), Y(1), Y(0), A("a"), I(999),
+        A("a"), I(999), Y(0)
+    ], X(0), 3)
+    b.call_ext(1, "lists", "usort")
+    make_list([I(1)], X(2), 1)
+    make_list([
+        I(999), A("a"), Y(0), Y(1), Y(2), Y(3), Y(4), Y(5),
+        lit_empty_map, NIL(), X(2), lit_bin_empty
+    ], X(1), 3)
+    assert_eq(X(0), X(1))
+
+    # 8. Improper lists as elements of a proper outer list:
+    # [1|1] < [1|2] < [1|a] < [1] < [1,2]
+    make_list([I(1)], Y(0), 0, tail=I(1))
+    make_list([I(1)], Y(1), 0, tail=I(2))
+    make_list([I(1)], Y(2), 0, tail=A("a"))
+    make_list([I(1)], Y(3), 0)
+    make_list([I(1), I(2)], Y(4), 0)
+    make_list([Y(4), Y(2), Y(3), Y(1), Y(0)], X(0), 0)
+    b.call_ext(1, "lists", "sort")
+    make_list([Y(0), Y(1), Y(2), Y(3), Y(4)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    make_tuple([A("ok"), I(1919)], X(0), 0)
+    b.deallocate(6)
+    b.ret()
+
+    # grow_main() -> {ok, 1999} (forces GC + arena growth 3p -> 4p+ + exit shrink)
+    b.label(10); b.func_info("grow_main", 0); b.label(11)
+    b.allocate(1, 0)
+    b.move(I(200), X(0)); b.move(I(1), X(1)); b.move(I(-1), X(2))
+    b.call_ext(3, "lists", "seq")
+    b.move(X(0), Y(0))
+    b.call_ext(1, "lists", "sort")
+    b.move(Y(0), X(0))
+    b.call_ext(1, "lists", "usort")
+    b.call_ext(1, "lists", "sum")
+    assert_eq(X(0), I(20100)) # 200 * 201 / 2
+    make_tuple([A("ok"), I(1999)], X(0), 0)
+    b.deallocate(1)
+    b.ret()
+
+    # badarg_case(1..8)
+    b.label(30); b.func_info("badarg_case", 1); b.label(31)
+    b.select_val(X(0), 220, [
+        (I(1), 32), (I(2), 33), (I(3), 34), (I(4), 35),
+        (I(5), 36), (I(6), 37), (I(7), 38), (I(8), 39),
+    ])
+    b.label(32); b.move(A("bad"), X(0)); b.call_ext_only(1, "lists", "sort")
+    b.label(33); b.move(I(42), X(0)); b.call_ext_only(1, "lists", "sort")
+    b.label(34); make_list([I(1)], X(0), 0, tail=I(2)); b.call_ext_only(1, "lists", "sort")
+    b.label(35); make_list([I(1), I(2)], X(0), 0, tail=A("bad")); b.call_ext_only(1, "lists", "sort")
+    b.label(36); b.move(A("bad"), X(0)); b.call_ext_only(1, "lists", "usort")
+    b.label(37); make_list([I(1)], X(0), 0, tail=I(2)); b.call_ext_only(1, "lists", "usort")
+    b.label(38); b.move(A("bad"), X(1)); b.bif1(0, "lists", "sort", X(1), X(0)); b.ret()
+    b.label(39); make_list([I(1)], X(1), 0, tail=I(2)); b.bif1(0, "lists", "usort", X(1), X(0)); b.ret()
+
+    # cycle_case(Term, Id) (host injects cyclic Term into X(0))
+    b.label(50); b.func_info("cycle_case", 2); b.label(51)
+    b.select_val(X(1), 220, [
+        (I(1), 52), (I(2), 53), (I(3), 54), (I(4), 55), (I(5), 56), (I(6), 57),
+    ])
+    b.label(52); b.call_ext_only(1, "lists", "sort")
+    b.label(53); b.call_ext_only(1, "lists", "usort")
+    b.label(54); b.call_ext_only(1, "lists", "sort")
+    b.label(55); b.call_ext_only(1, "lists", "usort")
+    b.label(56); b.call_ext_only(1, "lists", "sort")
+    b.label(57); b.call_ext_only(1, "lists", "usort")
+
+    # heap_limit_case(1..2) under tight 3-page cap (512 words)
+    b.label(70); b.func_info("heap_limit_case", 1); b.label(71)
+    b.select_val(X(0), 220, [(I(1), 72), (I(2), 73)])
+    b.label(72)
+    b.allocate(0, 0)
+    b.move(I(200), X(0)); b.move(I(1), X(1)); b.move(I(-1), X(2))
+    b.call_ext(3, "lists", "seq")
+    b.call_ext(1, "lists", "sort")
+    b.deallocate(0); b.ret()
+    b.label(73)
+    b.allocate(0, 0)
+    b.move(I(200), X(0)); b.move(I(1), X(1)); b.move(I(-1), X(2))
+    b.call_ext(3, "lists", "seq")
+    b.call_ext(1, "lists", "usort")
+    b.deallocate(0); b.ret()
+
+    # unknown_case(1..4) -> cap_denied
+    b.label(90); b.func_info("unknown_case", 1); b.label(91)
+    b.select_val(X(0), 220, [(I(1), 92), (I(2), 93), (I(3), 94), (I(4), 95)])
+    b.label(92); b.move(NIL(), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "sort")
+    b.label(93); b.move(NIL(), X(0)); b.move(NIL(), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "sort")
+    b.label(94); b.move(NIL(), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "usort")
+    b.label(95); b.move(NIL(), X(0)); b.move(NIL(), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "usort")
+
+    # Zero-alloc / tail wrappers
+    b.label(110); b.func_info("tail_sort", 1); b.label(111); b.call_ext_only(1, "lists", "sort")
+    b.label(112); b.func_info("tail_usort", 1); b.label(113); b.call_ext_only(1, "lists", "usort")
+
+    # Helper fun () -> ok
+    b.label(130); b.func_info("-main/0-fun-0-", 0); b.label(131)
+    b.move(A("ok"), X(0))
+    b.ret()
+
+    # Assert trap
+    b.label(220)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -10703,6 +10955,7 @@ FIXTURES = {
     "w16_lists_more": build_w16_lists_more,
     "w17_lists_util": build_w17_lists_util,
     "w18_lists_maps": build_w18_lists_maps,
+    "w19_sort": build_w19_sort,
 }
 
 

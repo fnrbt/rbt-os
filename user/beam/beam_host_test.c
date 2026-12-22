@@ -4519,6 +4519,515 @@ static int test_w18_lists_maps(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int test_term_cmp_direct(void) {
+    static beam_vm_t vm;
+    host_alloc_ctx_t actx = {0};
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {0};
+    beam_vm_init(&vm, aops, cops);
+
+    uint32_t a_empty = 0U, a_a = 0U, a_ab = 0U, a_b = 0U, a_hi = 0U, a_c = 0U;
+    CHECK(beam_vm_intern_atom(&vm, "", 0U, &a_empty) == BEAM_OK, "intern ''");
+    CHECK(beam_vm_intern_atom(&vm, "a", 1U, &a_a) == BEAM_OK, "intern a");
+    CHECK(beam_vm_intern_atom(&vm, "ab", 2U, &a_ab) == BEAM_OK, "intern ab");
+    CHECK(beam_vm_intern_atom(&vm, "b", 1U, &a_b) == BEAM_OK, "intern b");
+    CHECK(beam_vm_intern_atom(&vm, "c", 1U, &a_c) == BEAM_OK, "intern c");
+    CHECK(beam_vm_intern_atom(&vm, "\x80", 1U, &a_hi) == BEAM_OK, "intern 0x80");
+
+    beam_term_t ha[1024];
+    beam_term_t hb[1024];
+    uint32_t ta = 0U, tb = 0U;
+    int c = 0;
+
+    /* Helper macros for building boxed terms in ha/hb */
+    uint32_t fun_a_off = ta;
+    ha[ta++] = BEAM_HDR_FUN_MAGIC | 1ULL;
+    ha[ta++] = ((uint64_t)1U << 32) | 0U;
+    ha[ta++] = ((uint64_t)1U << 32) | 10U;
+    ha[ta++] = beam_make_int(5);
+    beam_term_t fun_a = beam_make_boxed(BEAM_TT_TUPLE, fun_a_off);
+
+    uint32_t fun_b_off = ta;
+    ha[ta++] = BEAM_HDR_FUN_MAGIC | 1ULL;
+    ha[ta++] = ((uint64_t)1U << 32) | 0U;
+    ha[ta++] = ((uint64_t)1U << 32) | 10U;
+    ha[ta++] = beam_make_int(9);
+    beam_term_t fun_b = beam_make_boxed(BEAM_TT_TUPLE, fun_b_off);
+
+    uint32_t fun_ar2_off = ta;
+    ha[ta++] = BEAM_HDR_FUN_MAGIC | 0ULL;
+    ha[ta++] = ((uint64_t)1U << 32) | 0U;
+    ha[ta++] = ((uint64_t)2U << 32) | 1U;
+    beam_term_t fun_ar2 = beam_make_boxed(BEAM_TT_TUPLE, fun_ar2_off);
+
+    uint32_t tup0_off = ta;
+    ha[ta++] = 0ULL;
+    beam_term_t tup0 = beam_make_boxed(BEAM_TT_TUPLE, tup0_off);
+
+    uint32_t tup1_off = ta;
+    ha[ta++] = 1ULL;
+    ha[ta++] = beam_make_int(99);
+    beam_term_t tup1 = beam_make_boxed(BEAM_TT_TUPLE, tup1_off);
+
+    uint32_t tup2a_off = ta;
+    ha[ta++] = 2ULL;
+    ha[ta++] = beam_make_int(1);
+    ha[ta++] = beam_make_int(2);
+    beam_term_t tup2a = beam_make_boxed(BEAM_TT_TUPLE, tup2a_off);
+
+    uint32_t tup2b_off = ta;
+    ha[ta++] = 2ULL;
+    ha[ta++] = beam_make_int(1);
+    ha[ta++] = beam_make_int(3);
+    beam_term_t tup2b = beam_make_boxed(BEAM_TT_TUPLE, tup2b_off);
+
+    uint32_t map0_off = ta;
+    ha[ta++] = BEAM_HDR_MAP_MAGIC | 0ULL;
+    beam_term_t map0 = beam_make_boxed(BEAM_TT_TUPLE, map0_off);
+
+    /* #{a => 2, b => 1} vs #{a => 1, c => 0} (OTP: keys compared before values!) */
+    uint32_t map_ab_off = ta;
+    ha[ta++] = BEAM_HDR_MAP_MAGIC | 2ULL;
+    ha[ta++] = beam_make_atom(a_b); ha[ta++] = beam_make_int(1);
+    ha[ta++] = beam_make_atom(a_a); ha[ta++] = beam_make_int(2);
+    beam_term_t map_ab = beam_make_boxed(BEAM_TT_TUPLE, map_ab_off);
+
+    uint32_t map_ac_off = ta;
+    ha[ta++] = BEAM_HDR_MAP_MAGIC | 2ULL;
+    ha[ta++] = beam_make_atom(a_a); ha[ta++] = beam_make_int(1);
+    ha[ta++] = beam_make_atom(a_c); ha[ta++] = beam_make_int(0);
+    beam_term_t map_ac = beam_make_boxed(BEAM_TT_TUPLE, map_ac_off);
+
+    /* Cross-heap copy of map_ab with reversed insertion order in hb */
+    uint32_t map_ab_b_off = tb;
+    hb[tb++] = BEAM_HDR_MAP_MAGIC | 2ULL;
+    hb[tb++] = beam_make_atom(a_a); hb[tb++] = beam_make_int(2);
+    hb[tb++] = beam_make_atom(a_b); hb[tb++] = beam_make_int(1);
+    beam_term_t map_ab_b = beam_make_boxed(BEAM_TT_TUPLE, map_ab_b_off);
+
+    /* Deeply nested map key in BOTH ha and hb */
+    uint32_t nkey_a_off = ta;
+    ha[ta++] = BEAM_HDR_MAP_MAGIC | 2ULL;
+    ha[ta++] = beam_make_atom(a_b); ha[ta++] = beam_make_int(20);
+    ha[ta++] = beam_make_atom(a_a); ha[ta++] = beam_make_int(10);
+    beam_term_t nkey_a = beam_make_boxed(BEAM_TT_TUPLE, nkey_a_off);
+
+    uint32_t nkey_b_off = tb;
+    hb[tb++] = BEAM_HDR_MAP_MAGIC | 2ULL;
+    hb[tb++] = beam_make_atom(a_a); hb[tb++] = beam_make_int(10);
+    hb[tb++] = beam_make_atom(a_b); hb[tb++] = beam_make_int(20);
+    beam_term_t nkey_b = beam_make_boxed(BEAM_TT_TUPLE, nkey_b_off);
+
+    uint32_t outer_a_off = ta;
+    ha[ta++] = BEAM_HDR_MAP_MAGIC | 2ULL;
+    ha[ta++] = nkey_a; ha[ta++] = beam_make_int(1);
+    ha[ta++] = beam_make_atom(a_a); ha[ta++] = beam_make_int(2);
+    beam_term_t outer_a = beam_make_boxed(BEAM_TT_TUPLE, outer_a_off);
+
+    uint32_t outer_b_off = tb;
+    hb[tb++] = BEAM_HDR_MAP_MAGIC | 2ULL;
+    hb[tb++] = beam_make_atom(a_a); hb[tb++] = beam_make_int(2);
+    hb[tb++] = nkey_b; hb[tb++] = beam_make_int(1);
+    beam_term_t outer_b = beam_make_boxed(BEAM_TT_TUPLE, outer_b_off);
+
+    uint32_t list1_off = ta;
+    ha[ta++] = beam_make_int(1);
+    ha[ta++] = BEAM_TERM_NIL;
+    beam_term_t list1 = beam_make_boxed(BEAM_TT_LIST, list1_off);
+
+    uint32_t bin0_off = ta;
+    ha[ta++] = 0ULL;
+    beam_term_t bin0 = beam_make_boxed(BEAM_TT_BIN, bin0_off);
+
+    uint32_t bin_ff_off = ta;
+    ha[ta++] = 1ULL;
+    ha[ta++] = 0xFFULL;
+    beam_term_t bin_ff = beam_make_boxed(BEAM_TT_BIN, bin_ff_off);
+
+    /* Full 10-rank OTP matrix: reflexivity, strict ordering, antisymmetry, transitivity */
+    beam_term_t ordered[] = {
+        beam_make_int(-(1LL << 60)),
+        beam_make_int(-1),
+        beam_make_int(0),
+        beam_make_int((1LL << 60) - 1),
+        beam_make_atom(a_empty),
+        beam_make_atom(a_a),
+        beam_make_atom(a_ab),
+        beam_make_atom(a_b),
+        beam_make_atom(a_hi),
+        beam_make_ref(1ULL),
+        beam_make_ref(2ULL),
+        fun_a,
+        fun_b,
+        fun_ar2,
+        beam_make_pid(1U, 1U),
+        beam_make_pid(2U, 1U),
+        beam_make_pid(0U, 2U),
+        tup0,
+        tup1,
+        tup2a,
+        tup2b,
+        map0,
+        map_ab,
+        map_ac,
+        BEAM_TERM_NIL,
+        list1,
+        bin0,
+        bin_ff
+    };
+    size_t n_ord = sizeof(ordered) / sizeof(ordered[0]);
+    for (size_t i = 0U; i < n_ord; i++) {
+        CHECK(beam_term_cmp(&vm, ha, ta, ordered[i], ha, ta, ordered[i], &c) == BEAM_OK && c == 0,
+              "term_cmp reflexivity");
+        for (size_t j = i + 1U; j < n_ord; j++) {
+            int c1 = 0, c2 = 0;
+            CHECK(beam_term_cmp(&vm, ha, ta, ordered[i], ha, ta, ordered[j], &c1) == BEAM_OK && c1 == -1,
+                  "term_cmp strict OTP ascending order");
+            CHECK(beam_term_cmp(&vm, ha, ta, ordered[j], ha, ta, ordered[i], &c2) == BEAM_OK && c2 == 1,
+                  "term_cmp antisymmetry");
+        }
+    }
+
+    /* Cross-heap map equality & nested-key map equality */
+    CHECK(beam_term_cmp(&vm, ha, ta, map_ab, hb, tb, map_ab_b, &c) == BEAM_OK && c == 0,
+          "cross-heap map insertion-order equality");
+    CHECK(beam_term_cmp(&vm, ha, ta, outer_a, hb, tb, outer_b, &c) == BEAM_OK && c == 0,
+          "cross-heap nested map-key equality");
+    CHECK(beam_term_cmp(&vm, ha, ta, map_ab, ha, ta, map_ac, &c) == BEAM_OK && c == -1,
+          "OTP map ordering compares sorted keys before values");
+
+    /* Long proper list (120 elements) — tail chasing must NOT hit depth limit 16 */
+    {
+        beam_term_t cur_a = BEAM_TERM_NIL;
+        beam_term_t cur_b = BEAM_TERM_NIL;
+        for (int i = 119; i >= 0; i--) {
+            uint32_t oa = ta;
+            ha[ta++] = beam_make_int(i);
+            ha[ta++] = cur_a;
+            cur_a = beam_make_boxed(BEAM_TT_LIST, oa);
+            uint32_t ob = tb;
+            hb[tb++] = beam_make_int(i == 119 ? i + 1 : i);
+            hb[tb++] = cur_b;
+            cur_b = beam_make_boxed(BEAM_TT_LIST, ob);
+        }
+        CHECK(beam_term_cmp(&vm, ha, ta, cur_a, hb, tb, cur_b, &c) == BEAM_OK && c == -1,
+              "120-element list comparison succeeds without hitting depth bound");
+    }
+
+    /* Wide tuple (60 elements) — uses O(1) work stack slot */
+    {
+        uint32_t wa = ta;
+        ha[ta++] = 60ULL;
+        for (int i = 0; i < 60; i++) ha[ta++] = beam_make_int(i);
+        uint32_t wb = tb;
+        hb[tb++] = 60ULL;
+        for (int i = 0; i < 60; i++) hb[tb++] = beam_make_int(i == 59 ? 99 : i);
+        CHECK(beam_term_cmp(&vm, ha, ta, beam_make_boxed(BEAM_TT_TUPLE, wa),
+                            hb, tb, beam_make_boxed(BEAM_TT_TUPLE, wb), &c) == BEAM_OK && c == -1,
+              "60-element wide tuple comparison succeeds");
+    }
+
+    /* Forged cycles and DAG blowup must fail closed with BEAM_ERR_OVERFLOW */
+    {
+        beam_term_t cyc_l = beam_make_boxed(BEAM_TT_LIST, ta);
+        ha[ta++] = beam_make_int(1);
+        ha[ta++] = cyc_l;
+        CHECK(beam_term_cmp(&vm, ha, ta, cyc_l, ha, ta, cyc_l, &c) == BEAM_ERR_OVERFLOW,
+              "forged cyclic list fails closed");
+
+        beam_term_t cyc_nl = beam_make_boxed(BEAM_TT_LIST, ta);
+        ha[ta++] = cyc_nl;
+        ha[ta++] = BEAM_TERM_NIL;
+        CHECK(beam_term_cmp(&vm, ha, ta, cyc_nl, ha, ta, cyc_nl, &c) == BEAM_ERR_OVERFLOW,
+              "forged nested cyclic list fails closed");
+
+        beam_term_t cyc_t = beam_make_boxed(BEAM_TT_TUPLE, ta);
+        ha[ta++] = 1ULL;
+        ha[ta++] = cyc_t;
+        CHECK(beam_term_cmp(&vm, ha, ta, cyc_t, ha, ta, cyc_t, &c) == BEAM_ERR_OVERFLOW,
+              "forged cyclic tuple fails closed");
+
+        beam_term_t cyc_mk = beam_make_boxed(BEAM_TT_TUPLE, ta);
+        ha[ta++] = BEAM_HDR_MAP_MAGIC | 1ULL;
+        ha[ta++] = cyc_mk;
+        ha[ta++] = beam_make_int(1);
+        CHECK(beam_term_cmp(&vm, ha, ta, cyc_mk, ha, ta, cyc_mk, &c) == BEAM_ERR_OVERFLOW,
+              "forged cyclic map key fails closed");
+
+        beam_term_t dag = beam_make_boxed(BEAM_TT_TUPLE, ta);
+        ha[ta++] = 2ULL; ha[ta++] = beam_make_int(1); ha[ta++] = beam_make_int(1);
+        for (int i = 0; i < 18; i++) {
+            beam_term_t next = beam_make_boxed(BEAM_TT_TUPLE, ta);
+            ha[ta++] = 2ULL; ha[ta++] = dag; ha[ta++] = dag;
+            dag = next;
+        }
+        CHECK(beam_term_cmp(&vm, ha, ta, dag, ha, ta, dag, &c) == BEAM_ERR_OVERFLOW,
+              "deep DAG blowup fails closed");
+    }
+
+    /* Corrupt offsets, headers, atom IDs fail closed */
+    {
+        CHECK(beam_term_cmp(&vm, ha, ta, beam_make_int(1), ha, ta,
+                            beam_make_boxed(BEAM_TT_TUPLE, ta + 5U), &c) == BEAM_ERR_OVERFLOW,
+              "oob tuple offset fails closed");
+        CHECK(beam_term_cmp(&vm, ha, ta, beam_make_atom(999U), ha, ta,
+                            beam_make_atom(a_a), &c) == BEAM_ERR_BAD_ARG,
+              "invalid atom id fails closed");
+        uint32_t bad_bin = ta;
+        ha[ta++] = UINT64_MAX;
+        CHECK(beam_term_cmp(&vm, ha, ta, beam_make_boxed(BEAM_TT_BIN, bad_bin),
+                            ha, ta, beam_make_boxed(BEAM_TT_BIN, bad_bin), &c) == BEAM_ERR_OVERFLOW,
+              "corrupt UINT64_MAX bin length fails closed");
+        uint32_t bad_tup = ta;
+        ha[ta++] = UINT64_MAX;
+        CHECK(beam_term_cmp(&vm, ha, ta, beam_make_boxed(BEAM_TT_TUPLE, bad_tup),
+                            ha, ta, beam_make_boxed(BEAM_TT_TUPLE, bad_tup), &c) == BEAM_ERR_OVERFLOW,
+              "corrupt UINT64_MAX tuple arity fails closed");
+        uint32_t bad_map = ta;
+        ha[ta++] = BEAM_HDR_MAP_MAGIC | (BEAM_MAP_MAX_PAIRS + 1ULL);
+        CHECK(beam_term_cmp(&vm, ha, ta, beam_make_boxed(BEAM_TT_TUPLE, bad_map),
+                            ha, ta, beam_make_boxed(BEAM_TT_TUPLE, bad_map), &c) == BEAM_ERR_OVERFLOW,
+              "corrupt map pair count fails closed");
+        uint32_t bad_ms = ta;
+        ha[ta++] = BEAM_HDR_MS_MAGIC;
+        CHECK(beam_term_cmp(&vm, ha, ta, beam_make_boxed(BEAM_TT_TUPLE, bad_ms),
+                            ha, ta, beam_make_int(1), &c) == BEAM_ERR_BAD_ARG,
+              "match-state header fails closed");
+        uint32_t bad_fun = ta;
+        ha[ta++] = BEAM_HDR_FUN_MAGIC | (BEAM_FUN_MAX_FREE + 1ULL);
+        ha[ta++] = 0ULL; ha[ta++] = 0ULL;
+        CHECK(beam_term_cmp(&vm, ha, ta, beam_make_boxed(BEAM_TT_TUPLE, bad_fun),
+                            ha, ta, beam_make_boxed(BEAM_TT_TUPLE, bad_fun), &c) == BEAM_ERR_OVERFLOW,
+              "corrupt fun nfree fails closed");
+    }
+
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    printf("PASS: test_term_cmp_direct (10-rank OTP matrix, antisymmetry, cross-heap maps, 120-elem list, 60-elem tuple, cycles/DAG, corrupt headers)\n");
+    return 0;
+}
+
+static int test_w19_sort(const uint8_t *beam, size_t len) {
+    static beam_vm_t vm;
+    host_alloc_ctx_t actx = {0};
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {0};
+    beam_term_t root = 0, reason = 0, res = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0U;
+
+    /* 1. main/0 -> {ok, 1919} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w19_sort");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 1919),
+          "w19_sort:main returns {ok, 1919}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. Zero-alloc checks for [] and [X] in both sort/1 and usort/1 */
+    {
+        const char *funs[2] = { "tail_sort", "tail_usort" };
+        beam_term_t single_heap[2] = { beam_make_int(77), BEAM_TERM_NIL };
+        for (int f = 0; f < 2; f++) {
+            /* [] */
+            beam_vm_init(&vm, aops, cops);
+            CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w19_sort");
+            beam_term_t arg = BEAM_TERM_NIL;
+            CHECK(beam_vm_spawn(&vm, mod_idx, funs[f], 1U, &arg, NULL, 0U, &root) == BEAM_OK,
+                  "spawn zero-alloc nil");
+            beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+            uint32_t before = p->heap_top;
+            CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+                  reason == beam_make_atom(vm.a_normal) &&
+                  res == BEAM_TERM_NIL && p->heap_top == before,
+                  "sort/usort([]) is zero-alloc");
+            beam_vm_reset(&vm);
+            CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+            /* [77] */
+            beam_vm_init(&vm, aops, cops);
+            CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w19_sort");
+            arg = beam_make_boxed(BEAM_TT_LIST, 0U);
+            CHECK(beam_vm_spawn(&vm, mod_idx, funs[f], 1U, &arg, single_heap, 2U, &root) == BEAM_OK,
+                  "spawn zero-alloc singleton");
+            p = vm.procs[beam_pid_slot(root)];
+            before = p->heap_top;
+            beam_term_t hd = 0, tl = 0;
+            CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+                  reason == beam_make_atom(vm.a_normal) &&
+                  p->heap_top == before &&
+                  beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, res, &hd) == BEAM_OK &&
+                  beam_buf_list_tl(buf, BEAM_MSG_MAX_WORDS, res, &tl) == BEAM_OK &&
+                  hd == beam_make_int(77) && tl == BEAM_TERM_NIL,
+                  "sort/usort([X]) is zero-alloc");
+            beam_vm_reset(&vm);
+            CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+        }
+    }
+
+    /* 3. Tight-heap usort dedup: 200 duplicates collapse to [7] (2 words) under 3p cap */
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_set_max_proc_pages(&vm, 3U) == BEAM_OK, "set 3p cap");
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w19_sort");
+        beam_term_t arg = BEAM_TERM_NIL;
+        CHECK(beam_vm_spawn(&vm, mod_idx, "tail_usort", 1U, &arg, NULL, 0U, &root) == BEAM_OK,
+              "spawn tight-heap usort");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        CHECK(p != NULL && p->heap_cap >= 400U, "valid proc heap for tight-heap usort");
+        for (uint32_t i = 0U; i < 200U; i++) {
+            p->heap[2U * i] = beam_make_int(7);
+            p->heap[2U * i + 1U] = (i + 1U < 200U)
+                                       ? beam_make_boxed(BEAM_TT_LIST, 2U * (i + 1U))
+                                       : BEAM_TERM_NIL;
+        }
+        p->heap_top = 400U;
+        p->x[0] = beam_make_boxed(BEAM_TT_LIST, 0U);
+        beam_term_t hd = 0, tl = 0;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal) &&
+              beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, res, &hd) == BEAM_OK &&
+              beam_buf_list_tl(buf, BEAM_MSG_MAX_WORDS, res, &tl) == BEAM_OK &&
+              hd == beam_make_int(7) && tl == BEAM_TERM_NIL,
+              "usort reserves only deduplicated output words on tight 3p heap");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 4. grow_main/0 -> {ok, 1999}, exercises GC + 3p->4p+ growth + exit shrink */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w19_sort");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_main", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 1999) &&
+          vm.stats.heap_growths >= 1U &&
+          vm.stats.heap_shrinks == 1U &&
+          vm.stats.heap_peak_pages >= 4U,
+          "w19 grow_main exercises GC + 3p->4p+ growth + exit shrink");
+    uint64_t peak_pages = vm.stats.heap_peak_pages;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 5. 8 badarg traces (non-list, improper, non-tail bif1) */
+    for (int i = 1; i <= 8; i++) {
+        beam_term_t arg = beam_make_int(i);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w19_sort");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "badarg_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badarg",
+                                     "w19_sort", "badarg_case", 1),
+              "w19 badarg_case trace");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 6. 6 forged cycle cases (outer cyclic list + nested cycles inside proper outer list) */
+    for (int i = 1; i <= 6; i++) {
+        beam_term_t args[2] = { BEAM_TERM_NIL, beam_make_int(i) };
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w19_sort");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "cycle_case", 2U, args, NULL, 0U, &root) == BEAM_OK,
+              "spawn w19 cycle_case");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        CHECK(p != NULL && p->heap_cap >= 8U, "valid proc heap for cycle injection");
+        beam_term_t injected = BEAM_TERM_NIL;
+        if (i <= 2) {
+            /* C = [1 | C] */
+            beam_term_t cyc = beam_make_boxed(BEAM_TT_LIST, 0U);
+            p->heap[0] = beam_make_int(1);
+            p->heap[1] = cyc;
+            p->heap_top = 2U;
+            injected = cyc;
+        } else if (i == 3) {
+            /* [C, C] where C = [1 | C] */
+            beam_term_t cyc = beam_make_boxed(BEAM_TT_LIST, 0U);
+            p->heap[0] = beam_make_int(1);
+            p->heap[1] = cyc;
+            p->heap[2] = cyc; p->heap[3] = beam_make_boxed(BEAM_TT_LIST, 4U);
+            p->heap[4] = cyc; p->heap[5] = BEAM_TERM_NIL;
+            p->heap_top = 6U;
+            injected = beam_make_boxed(BEAM_TT_LIST, 2U);
+        } else if (i == 4) {
+            /* [T, T] where T = {T} */
+            beam_term_t cyc = beam_make_boxed(BEAM_TT_TUPLE, 0U);
+            p->heap[0] = 1ULL;
+            p->heap[1] = cyc;
+            p->heap[2] = cyc; p->heap[3] = beam_make_boxed(BEAM_TT_LIST, 4U);
+            p->heap[4] = cyc; p->heap[5] = BEAM_TERM_NIL;
+            p->heap_top = 6U;
+            injected = beam_make_boxed(BEAM_TT_LIST, 2U);
+        } else if (i == 5) {
+            /* [M, M] where M = #{M => 1} */
+            beam_term_t cyc = beam_make_boxed(BEAM_TT_TUPLE, 0U);
+            p->heap[0] = BEAM_HDR_MAP_MAGIC | 1ULL;
+            p->heap[1] = cyc;
+            p->heap[2] = beam_make_int(1);
+            p->heap[3] = cyc; p->heap[4] = beam_make_boxed(BEAM_TT_LIST, 5U);
+            p->heap[5] = cyc; p->heap[6] = BEAM_TERM_NIL;
+            p->heap_top = 7U;
+            injected = beam_make_boxed(BEAM_TT_LIST, 3U);
+        } else {
+            /* [M, M] where M = #{1 => M} */
+            beam_term_t cyc = beam_make_boxed(BEAM_TT_TUPLE, 0U);
+            p->heap[0] = BEAM_HDR_MAP_MAGIC | 1ULL;
+            p->heap[1] = beam_make_int(1);
+            p->heap[2] = cyc;
+            p->heap[3] = cyc; p->heap[4] = beam_make_boxed(BEAM_TT_LIST, 5U);
+            p->heap[5] = cyc; p->heap[6] = BEAM_TERM_NIL;
+            p->heap_top = 7U;
+            injected = beam_make_boxed(BEAM_TT_LIST, 3U);
+        }
+        p->x[0] = injected;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badarg",
+                                     "w19_sort", "cycle_case", 2),
+              "w19 forged cycle rejected with badarg");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 7. 2 heap_limit cases under tight 3-page cap */
+    for (int i = 1; i <= 2; i++) {
+        beam_term_t arg = beam_make_int(i);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_set_max_proc_pages(&vm, 3U) == BEAM_OK, "set tight 3p cap");
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w19_sort");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "heap_limit_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "heap_limit",
+                                     "w19_sort", "heap_limit_case", 1) &&
+              vm.stats.heap_limit_kills == 1U,
+              "w19 heap_limit_case enforces 3p cap");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 8. 4 unknown arities fail closed with cap_denied */
+    for (int i = 1; i <= 4; i++) {
+        beam_term_t arg = beam_make_int(i);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w19_sort");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "unknown_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_cap_denied) && vm.stats.cap_denials == 1U,
+              "w19 unknown lists arity denied with cap_denied");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    printf("PASS: test_w19_sort (lists:{sort/1,usort/1}, OTP term order, 0-alloc []/[X], tight-heap dedup, grow peak=%llup, 8 badarg, 6 cyclic, 2 heap_limit, 4 cap_denied)\n",
+           (unsigned long long)peak_pages);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -4528,7 +5037,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
-    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0, w16_len = 0, w17_len = 0, w18_len = 0;
+    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0, w16_len = 0, w17_len = 0, w18_len = 0, w19_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -4582,11 +5091,13 @@ int main(int argc, char **argv) {
     uint8_t *w17 = load_file(path, &w17_len);
     snprintf(path, sizeof(path), "%s/w18_lists_maps.beam", argv[1]);
     uint8_t *w18 = load_file(path, &w18_len);
+    snprintf(path, sizeof(path), "%s/w19_sort.beam", argv[1]);
+    uint8_t *w19 = load_file(path, &w19_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15 || !w16 || !w17 || !w18) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15 || !w16 || !w17 || !w18 || !w19) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15); free(w16); free(w17); free(w18);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15); free(w16); free(w17); free(w18); free(w19);
         return 2;
     }
 
@@ -4616,6 +5127,8 @@ int main(int argc, char **argv) {
     (void)test_w16_lists_more(w16, w16_len);
     (void)test_w17_lists_util(w17, w17_len);
     (void)test_w18_lists_maps(w18, w18_len);
+    (void)test_term_cmp_direct();
+    (void)test_w19_sort(w19, w19_len);
 
     free(pp);
     free(sr);
@@ -4643,6 +5156,7 @@ int main(int argc, char **argv) {
     free(w16);
     free(w17);
     free(w18);
+    free(w19);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
