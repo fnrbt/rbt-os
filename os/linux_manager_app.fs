@@ -503,17 +503,17 @@ let initialModel (winW: int) (winH: int) : Model =
     let flatpaks =
         [| { AppId = "org.mozilla.firefox"
              Name = "Firefox"
-             ProfileId = "fp-firefox-1"
+             ProfileId = "default"
              PortalGrants = 3
              ProfileSeq = 1 }
            { AppId = "org.libreoffice.LibreOffice"
              Name = "LibreOffice"
-             ProfileId = "fp-LibreOffice-1"
+             ProfileId = "default"
              PortalGrants = 2
              ProfileSeq = 1 }
            { AppId = "org.gimp.GIMP"
              Name = "GIMP"
-             ProfileId = "fp-GIMP-1"
+             ProfileId = "default"
              PortalGrants = 1
              ProfileSeq = 1 } |]
     { WinW = max 320 winW
@@ -1556,6 +1556,148 @@ let update (m: Model) (ev: UiEvent) : Model * UiAction list =
         else m, []
 
 // ============================================================================
+// Pure LinuxRun/1 CapRpc Encoder (UiAction -> methodName, tab-delimited args)
+// Zero BCL dependencies; shared by the kernel IPC adapter and FSI tests.
+// ============================================================================
+
+let private hexDigitLower (n: int) : char =
+    if n < 10 then char (48 + n) else char (87 + n)
+
+let private rgbToHex6 (hex: int) : string =
+    let masked = hex &&& 0xFFFFFF
+    let mutable out = "0x"
+    let mutable sh = 20
+    while sh >= 0 do
+        out <- out + string (hexDigitLower ((masked >>> sh) &&& 0xF))
+        sh <- sh - 4
+    out
+
+let private compWireId (c: Compartment) : string =
+    if c.Mode = CoKernel then "cokernel" else c.Label
+
+let private enabledToolchainsCsv (c: Compartment) : string =
+    let mutable acc = ""
+    for i = 0 to c.Toolchains.Length - 1 do
+        if c.Toolchains.[i].Enabled then
+            acc <- if acc.Length = 0 then c.Toolchains.[i].Id else acc + "," + c.Toolchains.[i].Id
+    if acc.Length = 0 then "-" else acc
+
+let private pendingEnabledToolchainsCsv (c: Compartment) : string =
+    let mutable acc = ""
+    for i = 0 to c.Toolchains.Length - 1 do
+        if c.Toolchains.[i].Enabled && c.Toolchains.[i].Cache = FetchViaPodman then
+            acc <- if acc.Length = 0 then c.Toolchains.[i].Id else acc + "," + c.Toolchains.[i].Id
+    if acc.Length = 0 then "all" else acc
+
+let private findCompartmentOpt (m: Model) (id: int) : Compartment option =
+    let idx = findCompartmentIndex m id
+    if idx >= 0 then Some m.Compartments.[idx] else None
+
+let private findFlatpakByAppId (m: Model) (appId: string) : FlatpakApp option =
+    let mutable found = None
+    let mutable i = 0
+    while found.IsNone && i < m.Flatpaks.Length do
+        if m.Flatpaks.[i].AppId = appId then found <- Some m.Flatpaks.[i]
+        i <- i + 1
+    found
+
+let private boolWire (v: bool) : string =
+    if v then "true" else "false"
+
+let private netPolicyWire (p: NetPolicy) : string =
+    match p with
+    | NetOff -> "off"
+    | NetAllowlist -> "allowlist:localhost"
+    | NetFull -> "full"
+
+let isEmptyArgMethod (methodName: string) : bool =
+    methodName = "list" || methodName = "list_toolchains" || methodName = "list_flatpaks"
+
+let encodeLinuxRunAction (prevModel: Model) (nextModel: Model) (action: UiAction) : (string * string) option =
+    match action with
+    | CreatePersistent ->
+        if nextModel.Compartments.Length = 0 then None
+        else
+            let nc = nextModel.Compartments.[nextModel.Compartments.Length - 1]
+            let payload =
+                nc.Label + "\t" + nc.Label + "\t" + nc.Label + "\t"
+                + rgbToHex6 (colorHex nc.Color) + "\t" + boolWire nc.ShareNix + "\t"
+                + enabledToolchainsCsv nc
+            Some ("create_persistent", payload)
+    | CreateEphemeral ->
+        if nextModel.Compartments.Length = 0 then None
+        else
+            let nc = nextModel.Compartments.[nextModel.Compartments.Length - 1]
+            let payload =
+                nc.Label + "\t" + nc.Label + "\t" + nc.Label + "\t"
+                + rgbToHex6 (colorHex nc.Color) + "\t" + boolWire nc.ShareNix + "\t"
+                + enabledToolchainsCsv nc
+            Some ("create_ephemeral", payload)
+    | StartCompartment id ->
+        match findCompartmentOpt nextModel id with
+        | Some c -> Some ("start", compWireId c)
+        | None -> None
+    | StopCompartment id ->
+        match findCompartmentOpt nextModel id with
+        | Some c -> Some ("stop", compWireId c)
+        | None -> None
+    | RollbackCompartment id ->
+        match findCompartmentOpt nextModel id with
+        | Some c -> Some ("rollback", compWireId c)
+        | None -> None
+    | DeleteCompartment id ->
+        match findCompartmentOpt prevModel id with
+        | Some c -> Some ("delete", compWireId c)
+        | None -> None
+    | SetMarkingColor (id, col) ->
+        match findCompartmentOpt nextModel id with
+        | Some c ->
+            Some ("set_marking", compWireId c + "\t" + c.Label + "\t" + rgbToHex6 (colorHex col) + "\ttrue")
+        | None -> None
+    | ToggleShareNix (id, enabled) ->
+        match findCompartmentOpt nextModel id with
+        | Some c ->
+            Some ("set_toolchains", compWireId c + "\t" + boolWire enabled + "\t" + enabledToolchainsCsv c)
+        | None -> None
+    | ToggleToolchain (id, _, _) ->
+        match findCompartmentOpt nextModel id with
+        | Some c ->
+            Some ("set_toolchains", compWireId c + "\t" + boolWire c.ShareNix + "\t" + enabledToolchainsCsv c)
+        | None -> None
+    | SyncNixClosures id ->
+        match findCompartmentOpt prevModel id with
+        | Some c -> Some ("sync_nix_closures", pendingEnabledToolchainsCsv c)
+        | None -> Some ("sync_nix_closures", "all")
+    | SetNetPolicy (id, pol) ->
+        match findCompartmentOpt nextModel id with
+        | Some c -> Some ("set_net", compWireId c + "\t" + netPolicyWire pol)
+        | None -> None
+    | GrantVfs (id, path, rw) ->
+        match findCompartmentOpt nextModel id with
+        | Some c when c.VfsGrants.Length > 0 ->
+            let g = c.VfsGrants.[c.VfsGrants.Length - 1]
+            let mode = if rw then "rw" else "ro"
+            Some ("grant_vfs", compWireId c + "\tg" + string g.Id + "\t" + path + "\t" + mode)
+        | _ -> None
+    | RevokeVfs (id, grantId) ->
+        match findCompartmentOpt prevModel id with
+        | Some c -> Some ("revoke_vfs", compWireId c + "\tg" + string grantId)
+        | None -> None
+    | LaunchFlatpak (appId, profileId) ->
+        Some ("launch_flatpak", appId + "\t" + profileId)
+    | NewFlatpakProfile appId ->
+        match findFlatpakByAppId nextModel appId with
+        | Some app -> Some ("new_flatpak_profile", appId + "\t" + app.ProfileId + "\t" + app.ProfileId)
+        | None -> None
+    | ResetFlatpakProfile (appId, profileId) ->
+        Some ("reset_flatpak_profile", appId + "\t" + profileId)
+    | OpenContainersApp ->
+        Some ("list_flatpaks", "")
+    | ToggleAudio _
+    | ToggleClipboard _ ->
+        None
+
+// ============================================================================
 // Kernel / Dinah-Wisp Adapter (#if !HOST_TEST)
 // ============================================================================
 
@@ -1573,6 +1715,7 @@ open Rbt.Renderer.Types
 
 type Env =
     { DispatchAction: UiAction -> unit
+      RpcClient: CapRpc.Channel option
       FontsBuf: FrozenBuf }
 
 [<Literal>]
@@ -1684,17 +1827,51 @@ let private loadUiFonts (fontsBuf: FrozenBuf) : Text.FontData list * Text.FontDa
         bufFrozenRelease fontsBuf
         regOut, boldOut
 
-let private run (gpuPort: GpuPort, winW: int, winH: int, dispatch: UiAction -> unit, fontsBuf: FrozenBuf) =
+let private invokeLinuxRun (rpcOpt: CapRpc.Value option) (prevModel: Model) (nextModel: Model) (action: UiAction) : string * bool =
+    match rpcOpt with
+    | None -> nextModel.StatusText, nextModel.StatusOk
+    | Some rpc ->
+        match encodeLinuxRunAction prevModel nextModel action with
+        | None -> nextModel.StatusText, nextModel.StatusOk
+        | Some (methodName, payload) ->
+            let argVal =
+                if isEmptyArgMethod methodName then CapRpc.Empty
+                else CapRpc.Text payload
+            match CapRpc.byName rpc methodName argVal with
+            | CapRpc.Text _ ->
+                putS "[LINUX-MGR] LinuxRun/1 "; putS methodName; putS " OK\n"
+                nextModel.StatusText, true
+            | CapRpc.Error code ->
+                putS "[LINUX-MGR] LinuxRun/1 "; putS methodName; putS " ERR="; putd code; nl ()
+                methodName + " err=" + string code, false
+            | _ ->
+                putS "[LINUX-MGR] LinuxRun/1 "; putS methodName; putS " unexpected reply\n"
+                methodName + " failed", false
+
+let private run (gpuPort: GpuPort, winW: int, winH: int, dispatch: UiAction -> unit, rpcChannelOpt: CapRpc.Channel option, fontsBuf: FrozenBuf) =
     bufCapStrict ()
     let safeW = max 320 winW
     let safeH = max 240 winH
     let (regFonts, boldFonts) = loadUiFonts fontsBuf
+    let rpcOpt = Option.map CapRpc.root rpcChannelOpt
     match RawSurface.openClient gpuPort safeW safeH with
     | None ->
         putS "[LINUX-MGR] FAIL window open\n"
+        Option.iter (fun rpc -> CapRpc.release rpc |> ignore) rpcOpt
     | Some surface ->
         let raster = Raster.create ()
         let mutable model = initialModel safeW safeH
+        match rpcOpt with
+        | Some rpc ->
+            match CapRpc.byName rpc "list" CapRpc.Empty with
+            | CapRpc.Text _ ->
+                putS "[LINUX-MGR] LinuxRun/1 connected\n"
+                model <- { model with StatusText = "LinuxRun/1 ready"; StatusOk = true }
+            | CapRpc.Error code ->
+                putS "[LINUX-MGR] WARN LinuxRun/1 list err="; putd code; nl ()
+                model <- { model with StatusText = "LinuxRun/1 err=" + string code; StatusOk = false }
+            | _ -> ()
+        | None -> ()
         let mutable dirty = true
         let mutable pointerX = 0
         let mutable pointerY = 0
@@ -1721,6 +1898,7 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, dispatch: UiAction -> u
 
         while running do
             let ev = RawSurface.poll surface
+            let prevModel = model
             let mutable actions : UiAction list = []
             match ev.Scalar with
             | -1 | 0x06000000 -> running <- false
@@ -1753,11 +1931,16 @@ let private run (gpuPort: GpuPort, winW: int, winH: int, dispatch: UiAction -> u
 
             for a in actions do
                 dispatch a
+                let statusText, statusOk = invokeLinuxRun rpcOpt prevModel model a
+                if statusText <> model.StatusText || statusOk <> model.StatusOk then
+                    model <- { model with StatusText = statusText; StatusOk = statusOk }
+                    dirty <- true
 
             if dirty then
                 present ()
 
         RawSurface.retire surface
+        Option.iter (fun rpc -> CapRpc.release rpc |> ignore) rpcOpt
 
 let start (gpuPort: GpuPort) (winW: int) (winH: int) (env: Env) : ProcIdentity =
     let abort child =
@@ -1767,12 +1950,26 @@ let start (gpuPort: GpuPort) (winW: int) (winH: int) (env: Env) : ProcIdentity =
         spawnWithWiring "linux-manager" 0 (heapSize 16777216L<bytes>) 524288L<bytes>
             (fun child ->
                 let boundGpu = gpuBindPort gpuPort child
+                let movedRpc =
+                    match env.RpcClient with
+                    | None -> Some None
+                    | Some ch ->
+                        let tx = endpointMoveSend ch.Send child false
+                        let rx = endpointMoveRecv ch.Receive child false
+                        if int64 tx <> 0L && int64 rx <> 0L then Some (Some { CapRpc.Send = tx; CapRpc.Receive = rx })
+                        else None
                 if not (gpuPortAvailable boundGpu) then None
+                elif movedRpc.IsNone then None
                 elif env.FontsBuf <> noFrozenBuf && not (bufFrozenShare env.FontsBuf child) then None
-                else Some (boundGpu, winW, winH, env.DispatchAction, env.FontsBuf))
+                else Some (boundGpu, winW, winH, env.DispatchAction, movedRpc.Value, env.FontsBuf))
             run abort
     if int64 id = 0L then
         gpuClosePort gpuPort
+        match env.RpcClient with
+        | Some ch ->
+            if int64 ch.Send <> 0L then endpointCloseSend ch.Send |> ignore
+            if int64 ch.Receive <> 0L then endpointCloseRecv ch.Receive |> ignore
+        | None -> ()
         putS "[LINUX-MGR] FAIL spawn\n"
     id
 #endif

@@ -1456,31 +1456,41 @@ let vmDownAll (vm: KPtr) (x: int) =
 
 // Track each successful spawn before waiting for startup. FAILED and a
 // startup timeout both leave ring ownership with the teardown path.
-let private vmStartBackendWired (vm: KPtr) (slot: int) (devId: int) (irq: int) (nq: int) (features: int64)
-                   (name: string) (wire: ProcIdentity -> 'R option) ([<HeapEntry>] entry: int * int * 'R -> unit) =
-    let mutable ring = 0
-    let mutable up = 0
-    let identity =
-        spawnWithEndpointWiring name 0 (heapSize 262144L<bytes>) 0L<bytes> (fun worker ->
-            let struct (down, back) = vmWorkerChannels worker
-            ring <- down
-            up <- back
-            if up = 0 || not (hvGuestMemBindDma vm worker slot GuestDmaDirection.GuestDmaReadWrite) then None
-            else
-                match wire worker with
-                | Some root -> Some (ring, up, root)
-                | None -> None) entry
-    let result =
-        if identity = 0L<procidentity> then VIO_CODE_FAILED
-        else
-            vmAddWorker vm identity up ring slot
-            vioAwaitBackend up slot VIO_CODE_READY (deadlineInMs 5000L<ms>)
-    if result = VIO_CODE_READY then vioAdd vm slot devId irq nq features ring up
-    if result <> VIO_CODE_READY then
-        putS "[HV] backend startup failed: "
+let private vmStartBackendSized (vm: KPtr) (slot: int) (devId: int) (irq: int) (nq: int) (features: int64)
+                   (name: string) (heapBytes: int64<bytes>) (wire: ProcIdentity -> 'R option) ([<HeapEntry>] entry: int * int * 'R -> unit) =
+    if int (kRd64 vm (VM_NUP * 1<bytes>)) >= 16 then
+        putS "[HV] backend worker table full: "
         putS name
         nl ()
-    result = VIO_CODE_READY
+        false
+    else
+        let mutable ring = 0
+        let mutable up = 0
+        let identity =
+            spawnWithEndpointWiring name 0 (heapSize heapBytes) 0L<bytes> (fun worker ->
+                let struct (down, back) = vmWorkerChannels worker
+                ring <- down
+                up <- back
+                if up = 0 || not (hvGuestMemBindDma vm worker slot GuestDmaDirection.GuestDmaReadWrite) then None
+                else
+                    match wire worker with
+                    | Some root -> Some (ring, up, root)
+                    | None -> None) entry
+        let result =
+            if identity = 0L<procidentity> then VIO_CODE_FAILED
+            else
+                vmAddWorker vm identity up ring slot
+                vioAwaitBackend up slot VIO_CODE_READY (deadlineInMs 5000L<ms>)
+        if result = VIO_CODE_READY then vioAdd vm slot devId irq nq features ring up
+        if result <> VIO_CODE_READY then
+            putS "[HV] backend startup failed: "
+            putS name
+            nl ()
+        result = VIO_CODE_READY
+
+let private vmStartBackendWired (vm: KPtr) (slot: int) (devId: int) (irq: int) (nq: int) (features: int64)
+                   (name: string) (wire: ProcIdentity -> 'R option) ([<HeapEntry>] entry: int * int * 'R -> unit) =
+    vmStartBackendSized vm slot devId irq nq features name 262144L<bytes> wire entry
 
 let vmStartBackend vm slot devId irq nq features name root ([<HeapEntry>] entry: int * int * 'R -> unit) =
     vmStartBackendWired vm slot devId irq nq features name (fun _ -> Some root) entry
@@ -1588,6 +1598,300 @@ let private vmAddViommu (vm: KPtr) =
         viommuConfigure vm
         true
     else false
+
+// ============================================================================
+// virtio-vsock (slot 8, dev 19, 3 queues: rx=0, tx=1, event=2) and
+// virtio-fs (slot 9, dev 26, 2 queues: hiprio=0, request=1) worker loops.
+// Zero module-level mutables; all mux/mount state stays local to the worker.
+// ============================================================================
+
+type HvVsockSpec =
+    { GuestCid: uint64
+      ListenPorts: uint32[] }
+
+type HvFsSpec =
+    { Tag: string
+      ReadOnly: bool
+      Paths: string[] }
+
+let private hvVsockBounceOff = 512<bytes>
+let private hvVsockBounceCap = 3584
+
+let private hvVsockApplyListenPorts (mux: HvVsock.VsockMux) (ports: uint32[]) =
+    for i = 0 to ports.Length - 1 do
+        HvVsock.listenPort mux ports.[i] |> ignore
+
+let private hvVsockDrainTx (txq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (scratch: byte[]) =
+    let mutable used = false
+    let mutable left = 64
+    let maxFrame = HvVsock.hdrSize + HvVsock.maxPayloadBytes
+    bqNoNotify txq 1
+    while left > 0 do
+        let head = bqPop txq
+        if head < 0 then left <- 0
+        else
+            let n = vioReadChainBytes txq head bounce hvVsockBounceCap scratch maxFrame
+            if n >= HvVsock.hdrSize then
+                HvVsock.handleGuestFrame mux scratch 0 n |> ignore
+            used <- bqPush txq head 0 || used
+            left <- left - 1
+    bqNoNotify txq 0
+    used
+
+let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (scratch: byte[]) =
+    HvVsock.pollCreditUpdate mux |> ignore
+    let mutable used = false
+    let mutable go = true
+    let mutable left = 64
+    while go && left > 0 && HvVsock.txQueueCount mux > 0 do
+        let head = bqPop rxq
+        if head < 0 then go <- false
+        else
+            match HvVsock.nextTxPacket mux with
+            | None -> go <- false
+            | Some pkt ->
+                let payloadLen = pkt.Payload.Length
+                let totalLen = HvVsock.hdrSize + payloadLen
+                if totalLen <= scratch.Length && HvVsock.encodeHdr pkt.Hdr scratch 0 then
+                    for i = 0 to payloadLen - 1 do
+                        scratch.[HvVsock.hdrSize + i] <- pkt.Payload.[i]
+                    let written = vioWriteChainBytes rxq head bounce hvVsockBounceCap scratch totalLen
+                    used <- bqPush rxq head written || used
+                else
+                    used <- bqPush rxq head 0 || used
+            left <- left - 1
+    used
+
+let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpec) =
+    if spec.GuestCid <= HvVsock.VSOCK_CID_HOST then
+        vioBackendSend vmmRing slot VIO_CODE_FAILED
+    else
+        let page = pageAllocK ()
+        if kIsNull page then
+            vioBackendSend vmmRing slot VIO_CODE_FAILED
+        else
+            kZero page 4096<bytes>
+            let rxq = page
+            let txq = kAdd page (BQ_SIZE * 1<bytes>)
+            let evq = kAdd page ((BQ_SIZE * 2) * 1<bytes>)
+            let bounce = kAdd page hvVsockBounceOff
+            let mux = HvVsock.createMux spec.GuestCid
+            hvVsockApplyListenPorts mux spec.ListenPorts
+            let scratch = Array.zeroCreate<byte> (HvVsock.hdrSize + HvVsock.maxPayloadBytes)
+            let command = Recv ring
+            let work = Choose (command, Always 0)
+            let mutable rxPending = false
+            let mutable txPending = false
+            let mutable paused = 0
+            let mutable running = true
+            vioBackendSend vmmRing slot VIO_CODE_READY
+            while running do
+                let busy = paused = 0 && (txPending || (rxPending && HvVsock.txQueueCount mux > 0))
+                let x = syncUntil (if busy then work else command) deadlineNever
+                let m = hvRingUnpack x
+                if m <> 0 then
+                    let q = msgReadI64 m 0
+                    if q = 0 then
+                        bqSetup rxq m
+                        rxPending <- true
+                    elif q = 1 then
+                        bqSetup txq m
+                        txPending <- true
+                    elif q = 2 then
+                        bqSetup evq m
+                    msgRelease m
+                elif vioIsPauseControl x then
+                    paused <- vioBackendPause vmmRing slot paused x
+                elif x &&& 0xF000 = VIO_CODE_RESET then
+                    rxPending <- false
+                    txPending <- false
+                    HvVsock.resetAll mux
+                    hvVsockApplyListenPorts mux spec.ListenPorts
+                    kZero page 4096<bytes>
+                    paused <- paused &&& ~~~VIO_PAUSE_VM
+                    vioBackendSend vmmRing slot VIO_CODE_RESET_DONE
+                elif x &&& 0xF000 = VIO_CODE_DISABLE then
+                    let q = x &&& 0xFF
+                    if q = 0 then
+                        kZero rxq (BQ_SIZE * 1<bytes>)
+                        rxPending <- false
+                    elif q = 1 then
+                        kZero txq (BQ_SIZE * 1<bytes>)
+                        txPending <- false
+                    elif q = 2 then
+                        kZero evq (BQ_SIZE * 1<bytes>)
+                    vioBackendSend vmmRing slot (VIO_CODE_DISABLED ||| (q <<< 4))
+                elif x = RING_CLOSED || x &&& 0xF000 = VIO_CODE_EXIT then
+                    running <- false
+                elif x = VIO_CODE_NOTIFY then
+                    rxPending <- true
+                elif x = (VIO_CODE_NOTIFY ||| 1) then
+                    txPending <- true
+                elif x = 0 && paused = 0 then
+                    let mutable used = 0
+                    if txPending then
+                        if hvVsockDrainTx txq bounce mux scratch then used <- used ||| 2
+                        txPending <- bqHasWork txq = 1
+                    if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
+                        if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
+                        rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0
+                    else
+                        rxPending <- false
+                    vioBackendQueuesUsed vmmRing slot used
+                    yield_ ()
+            HvVsock.resetAll mux
+            pageFreeK page
+            vioBackendSend vmmRing slot VIO_CODE_GONE
+
+let private hvFsMakeMount (spec: HvFsSpec) : HvFs.Mount option =
+    if spec.ReadOnly then
+        let entries =
+            Array.init spec.Paths.Length (fun i ->
+                HvFs.closureEntryBytes spec.Paths.[i] (Array.zeroCreate<byte> 0))
+        HvFs.tryCreateClosureRoMount entries
+    else
+        let provider = VfsScope.createMemProvider ()
+        match VfsScope.issueRootGrant provider 1L "" VfsScope.ReadWrite (1024L * 1024L) 256 with
+        | VfsScope.Ok grant -> Some (HvFs.createVfsScopeMount grant)
+        | VfsScope.Err _ -> None
+
+let private hvFsDrainQueue (q: KPtr) (bounce: KPtr) (mount: HvFs.Mount) (reqBuf: byte[]) (maxBatch: int) : bool =
+    let mutable used = false
+    let mutable left = maxBatch
+    bqNoNotify q 1
+    while left > 0 do
+        let head = bqPop q
+        if head < 0 then left <- 0
+        else
+            let struct (ok, reqLen, writeStart, writeWalked) =
+                vioReadChainPrefix q head bounce hvVsockBounceCap reqBuf HvFs.maxRequestBytes
+            if not ok || reqLen < HvFs.FUSE_IN_HEADER_SIZE then
+                used <- bqPush q head 0 || used
+            else
+                // Copy exact slice length so HvFs sees the true chain size (no stale tail).
+                let reqSlice = Array.sub reqBuf 0 reqLen
+                match HvFs.dispatch mount reqSlice with
+                | None ->
+                    used <- bqPush q head 0 || used
+                | Some reply ->
+                    let written =
+                        if writeStart < 0 then 0
+                        else vioWriteChainFrom q writeStart writeWalked bounce hvVsockBounceCap reply reply.Length
+                    used <- bqPush q head written || used
+            left <- left - 1
+    bqNoNotify q 0
+    used
+
+let private hvFsProc (ring: int) (vmmRing: int) (slot: int) (spec: HvFsSpec) =
+    match hvFsMakeMount spec with
+    | None ->
+        vioBackendSend vmmRing slot VIO_CODE_FAILED
+    | Some initialMount ->
+        let page = pageAllocK ()
+        if kIsNull page then
+            vioBackendSend vmmRing slot VIO_CODE_FAILED
+        else
+            kZero page 4096<bytes>
+            let hpq = page
+            let reqQ = kAdd page (BQ_SIZE * 1<bytes>)
+            let bounce = kAdd page hvVsockBounceOff
+            let reqBuf = Array.zeroCreate<byte> HvFs.maxRequestBytes
+            let mutable mount = initialMount
+            let command = Recv ring
+            let work = Choose (command, Always 0)
+            let mutable hpPending = false
+            let mutable reqPending = false
+            let mutable paused = 0
+            let mutable running = true
+            vioBackendSend vmmRing slot VIO_CODE_READY
+            while running do
+                let busy = paused = 0 && (hpPending || reqPending)
+                let x = syncUntil (if busy then work else command) deadlineNever
+                let m = hvRingUnpack x
+                if m <> 0 then
+                    let q = msgReadI64 m 0
+                    if q = 0 then
+                        bqSetup hpq m
+                        hpPending <- true
+                    elif q = 1 then
+                        bqSetup reqQ m
+                        reqPending <- true
+                    msgRelease m
+                elif vioIsPauseControl x then
+                    paused <- vioBackendPause vmmRing slot paused x
+                elif x &&& 0xF000 = VIO_CODE_RESET then
+                    hpPending <- false
+                    reqPending <- false
+                    match hvFsMakeMount spec with
+                    | Some fresh -> mount <- fresh
+                    | None -> ()
+                    kZero page 4096<bytes>
+                    paused <- paused &&& ~~~VIO_PAUSE_VM
+                    vioBackendSend vmmRing slot VIO_CODE_RESET_DONE
+                elif x &&& 0xF000 = VIO_CODE_DISABLE then
+                    let q = x &&& 0xFF
+                    if q = 0 then
+                        kZero hpq (BQ_SIZE * 1<bytes>)
+                        hpPending <- false
+                    elif q = 1 then
+                        kZero reqQ (BQ_SIZE * 1<bytes>)
+                        reqPending <- false
+                    vioBackendSend vmmRing slot (VIO_CODE_DISABLED ||| (q <<< 4))
+                elif x = RING_CLOSED || x &&& 0xF000 = VIO_CODE_EXIT then
+                    running <- false
+                elif x = VIO_CODE_NOTIFY then
+                    hpPending <- true
+                elif x = (VIO_CODE_NOTIFY ||| 1) then
+                    reqPending <- true
+                elif x = 0 && paused = 0 then
+                    let mutable used = 0
+                    // Always drain hiprio queue (e.g. FUSE_FORGET) before request queue.
+                    if hpPending then
+                        if hvFsDrainQueue hpq bounce mount reqBuf 32 then used <- used ||| 1
+                        hpPending <- bqHasWork hpq = 1
+                    if reqPending then
+                        if hvFsDrainQueue reqQ bounce mount reqBuf 32 then used <- used ||| 2
+                        reqPending <- bqHasWork reqQ = 1
+                    vioBackendQueuesUsed vmmRing slot used
+                    yield_ ()
+            pageFreeK page
+            vioBackendSend vmmRing slot VIO_CODE_GONE
+
+let private vmAddVsock (vm: KPtr) (spec: HvVsockSpec) =
+    if spec.GuestCid <= HvVsock.VSOCK_CID_HOST then
+        putS "[HV] virtio-vsock: invalid guest CID\n"
+        false
+    elif not (vmStartBackendSized vm hvVsockSlot hvVsockId hvVsockIrq 3 0L "hv-vsock" 4194304L<bytes> (fun _ -> Some spec)
+                (fun (r, up, s) -> hvVsockProc r up hvVsockSlot s)) then false
+    else
+        let s = vioSlot vm hvVsockSlot
+        let ring = int (kRd64 s (VIO_RING * 1<bytes>))
+        let up = int (kRd64 s (VIO_UPRING * 1<bytes>))
+        vioAddVsock vm hvVsockSlot hvVsockIrq spec.GuestCid ring up
+        putS "[HV] virtio-vsock slot=8 cid="; putd (int spec.GuestCid); nl ()
+        true
+
+let private vmAddFs (vm: KPtr) (spec: HvFsSpec) =
+    match HvFs.tryEncodeFsConfig spec.Tag 1u with
+    | None ->
+        putS "[HV] virtio-fs: invalid tag\n"
+        false
+    | Some _ ->
+        match hvFsMakeMount spec with
+        | None ->
+            putS "[HV] virtio-fs: invalid backing allowlist\n"
+            false
+        | Some _ ->
+            if not (vmStartBackendSized vm hvFsSlot hvFsId hvFsIrq 2 0L "hv-fs" 1048576L<bytes> (fun _ -> Some spec)
+                        (fun (r, up, s) -> hvFsProc r up hvFsSlot s)) then false
+            else
+                let s = vioSlot vm hvFsSlot
+                let ring = int (kRd64 s (VIO_RING * 1<bytes>))
+                let up = int (kRd64 s (VIO_UPRING * 1<bytes>))
+                if vioAddFs vm hvFsSlot hvFsIrq spec.Tag ring up then
+                    putS "[HV] virtio-fs slot=9 tag="; putS spec.Tag; nl ()
+                    true
+                else false
 
 // Composition runs after the backend slots are installed, before guest entry.
 let vmInitPci (vm: KPtr) (bridgeXhci: bool) =
@@ -2842,9 +3146,10 @@ let private vmServiceControl (control: VmControl) lifeInput crashed (vm: KPtr) =
     if control.Abandoned then kWr64 vm (VM_STATE * 1<bytes>) 1L
 
 // mode: 1 = test guest, 2 = Linux
-let hvVmmProc (boot: HvBootInput) (placement: int array) (disk: HvDiskPort option) (record: int)
-              (network: NdPort) (graphics: GpuPort) (display: HvFbDisplay option) (edu: EduGrant option)
-              (sound: HvSoundPort option) (control: VmControl option) (agent: (HvAgentGrant * VmServer option) option) =
+let hvVmmProcEx (boot: HvBootInput) (placement: int array) (disk: HvDiskPort option) (record: int)
+                (network: NdPort) (graphics: GpuPort) (display: HvFbDisplay option) (edu: EduGrant option)
+                (sound: HvSoundPort option) (control: VmControl option) (agent: (HvAgentGrant * VmServer option) option)
+                (vsock: HvVsockSpec option) (fs: HvFsSpec option) =
     let mode = boot.Mode
     let ncpu = boot.CpuCount
     let maxBoots = boot.MaxBoots
@@ -2919,6 +3224,8 @@ let hvVmmProc (boot: HvBootInput) (placement: int array) (disk: HvDiskPort optio
                   (not desktop || vmAddDesktop vm graphics width height boot.PciProfile) &&
                   (not boot.Viommu || vmAddViommu vm) &&
                   (match sound with Some port -> vmAddSound vm port | None -> true) &&
+                  (boot.PciProfile || (match vsock with Some spec -> vmAddVsock vm spec | None -> true)) &&
+                  (boot.PciProfile || (match fs with Some spec -> vmAddFs vm spec | None -> true)) &&
                   hvAttachEdu vm edu boot.EduProbe) then
                 if boot.PciProfile then
                     vmInitPci vm boot.BridgeXhci
@@ -3008,4 +3315,9 @@ let hvVmmProc (boot: HvBootInput) (placement: int array) (disk: HvDiskPort optio
                 putS (if reclaimed then " OK\n" else " LEAK\n")
                 ready && reclaimed
     else false
+
+let hvVmmProc (boot: HvBootInput) (placement: int array) (disk: HvDiskPort option) (record: int)
+              (network: NdPort) (graphics: GpuPort) (display: HvFbDisplay option) (edu: EduGrant option)
+              (sound: HvSoundPort option) (control: VmControl option) (agent: (HvAgentGrant * VmServer option) option) =
+    hvVmmProcEx boot placement disk record network graphics display edu sound control agent None None
 

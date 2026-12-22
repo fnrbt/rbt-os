@@ -1,4 +1,5 @@
 #load "../os/linux_compartments.fs"
+#load "../os/hv_vsock.fs"
 
 open System
 open System.Security.Cryptography
@@ -409,6 +410,115 @@ let isoB = createStore ()
 expectOk "isoA create" (createEphemeral isoA "onlyA" "only-a" "A" 0x111111u false [||]) |> ignore
 checkEq "isoA has 2 compartments" (listCompartments isoA).Length 2
 checkEq "isoB unaffected (1 compartment)" (listCompartments isoB).Length 1
+
+// ---------------------------------------------------------------------------
+// 10. seedDefaultCompartments (profiles-provider bootstrap parity)
+// ---------------------------------------------------------------------------
+let seeded = createStore ()
+seedDefaultCompartments seeded
+checkEq "seeded has 3 compartments" (listCompartments seeded).Length 3
+match getCompartment seeded "dev-work" with
+| Some dw ->
+    checkEq "dev-work mode Persistent" dw.Mode Persistent
+    checkEq "dev-work state Running" dw.State Running
+    check "dev-work force_ssd" dw.Marking.ForceSsd
+    check "dev-work shareNix" dw.ShareNix
+    checkEq "dev-work toolchains count" dw.Toolchains.Length 4
+    checkEq "dev-work vfs grants count" dw.VfsGrants.Length 2
+    checkEq "dev-work g1 path" dw.VfsGrants.[0].Path "/shared/code"
+    check "dev-work g1 rw" (not dw.VfsGrants.[0].ReadOnly)
+    checkEq "dev-work g2 path" dw.VfsGrants.[1].Path "/shared/docs"
+    check "dev-work g2 ro" dw.VfsGrants.[1].ReadOnly
+| None ->
+    check "dev-work seeded" false
+match getCompartment seeded "scratch-browse" with
+| Some sb ->
+    checkEq "scratch-browse mode Ephemeral" sb.Mode Ephemeral
+    checkEq "scratch-browse state Stopped" sb.State Stopped
+    check "scratch-browse force_ssd" sb.Marking.ForceSsd
+    checkEq "scratch-browse net Full" sb.NetPolicy Full
+    checkEq "scratch-browse vfs grants count" sb.VfsGrants.Length 1
+    checkEq "scratch-browse g3 path" sb.VfsGrants.[0].Path "/shared/downloads"
+| None ->
+    check "scratch-browse seeded" false
+// Calling seedDefaultCompartments again is idempotent.
+seedDefaultCompartments seeded
+checkEq "seedDefaultCompartments idempotent" (listCompartments seeded).Length 3
+// Delete on running dev-work fails closed; stopping then deleting succeeds.
+expectErrContains "cannot delete running dev-work" "stopped" (dispatchArgs seeded "delete" [| "dev-work" |])
+expectOk "stop dev-work" (dispatchArgs seeded "stop" [| "dev-work" |]) |> ignore
+expectOk "delete stopped dev-work" (dispatchArgs seeded "delete" [| "dev-work" |]) |> ignore
+checkEq "seeded after delete has 2 compartments" (listCompartments seeded).Length 2
+
+// ---------------------------------------------------------------------------
+// 11. Slot 8 (virtio-vsock, dev 19) worker bridge contract
+// ---------------------------------------------------------------------------
+let guestCid = 3UL
+let linuxPorts = [| 5000u; 5001u; 5002u |]
+let mux = HvVsock.createMux guestCid
+for p in linuxPorts do
+    check (sprintf "vsock listen port %u" p) (HvVsock.listenPort mux p)
+
+// Helper matching hvVsockDrainTx / hvVsockFlushRx framing (44B hdr + payload).
+let makeGuestVsockFrame (srcPort: uint32) (dstPort: uint32) (op: int) (payload: byte[]) : byte[] =
+    let frame = Array.zeroCreate<byte> (HvVsock.hdrSize + payload.Length)
+    let hdr : HvVsock.VsockHdr =
+        { SrcCid = guestCid
+          DstCid = HvVsock.VSOCK_CID_HOST
+          SrcPort = srcPort
+          DstPort = dstPort
+          Len = uint32 payload.Length
+          Type = uint16 HvVsock.VIRTIO_VSOCK_TYPE_STREAM
+          Op = uint16 op
+          Flags = 0u
+          BufAlloc = uint32 HvVsock.streamBufBytes
+          FwdCnt = 0u }
+    check "encode guest vsock hdr" (HvVsock.encodeHdr hdr frame 0)
+    Array.blit payload 0 frame HvVsock.hdrSize payload.Length
+    frame
+
+// Connect to ungranted port 9999 -> fail-closed OP_RST
+let reqBad = makeGuestVsockFrame 40001u 9999u HvVsock.OP_REQUEST [||]
+checkEq "vsock ungranted port rejected" (HvVsock.handleGuestFrame mux reqBad 0 reqBad.Length) -1
+match HvVsock.nextTxPacket mux with
+| Some pkt -> checkEq "vsock replies OP_RST for ungranted port" (int pkt.Hdr.Op) HvVsock.OP_RST
+| None -> check "vsock emitted OP_RST" false
+
+// Connect to Wayland port 5000 -> OP_RESPONSE, then RW round-trip
+let reqWl = makeGuestVsockFrame 40002u 5000u HvVsock.OP_REQUEST [||]
+let wlSlot = HvVsock.handleGuestFrame mux reqWl 0 reqWl.Length
+check "vsock port 5000 accepted" (wlSlot >= 0)
+match HvVsock.nextTxPacket mux with
+| Some pkt ->
+    checkEq "vsock replies OP_RESPONSE" (int pkt.Hdr.Op) HvVsock.OP_RESPONSE
+    checkEq "vsock response dstPort" pkt.Hdr.DstPort 40002u
+    checkEq "vsock response srcPort" pkt.Hdr.SrcPort 5000u
+| None -> check "vsock emitted OP_RESPONSE" false
+
+let rwData = Encoding.ASCII.GetBytes("RWL1-ping")
+let rwFrame = makeGuestVsockFrame 40002u 5000u HvVsock.OP_RW rwData
+checkEq "vsock RW accepted on slot" (HvVsock.handleGuestFrame mux rwFrame 0 rwFrame.Length) wlSlot
+let rxOut = Array.zeroCreate<byte> 32
+let gotBytes = HvVsock.hostRecv mux wlSlot rxOut 0 rxOut.Length
+checkEq "vsock hostRecv length" gotBytes rwData.Length
+checkEq "vsock hostRecv payload" (Encoding.ASCII.GetString(rxOut, 0, gotBytes)) "RWL1-ping"
+
+// Simulate VIO_CODE_RESET: resetAll + re-apply listenPorts (as hvVsockProc does)
+HvVsock.resetAll mux
+checkEq "vsock reset clears active streams" (HvVsock.activeStreamCount mux) 0
+for p in linuxPorts do
+    check (sprintf "vsock re-listen port %u after reset" p) (HvVsock.listenPort mux p)
+let reqPortal = makeGuestVsockFrame 40003u 5001u HvVsock.OP_REQUEST [||]
+check "vsock port 5001 accepts after reset" (HvVsock.handleGuestFrame mux reqPortal 0 reqPortal.Length >= 0)
+match HvVsock.nextTxPacket mux with
+| Some pkt -> checkEq "vsock post-reset OP_RESPONSE" (int pkt.Hdr.Op) HvVsock.OP_RESPONSE
+| None -> check "vsock emitted post-reset OP_RESPONSE" false
+
+// Config space 8-byte LE guest_cid matches vioAddVsock layout
+let cidCfg = HvVsock.encodeGuestCidConfig guestCid
+checkEq "vsock config len" cidCfg.Length 8
+checkEq "vsock config LE cid byte 0" cidCfg.[0] 3uy
+checkEq "vsock config LE cid bytes 1..7 zero" (cidCfg.[1..7] |> Array.forall ((=) 0uy)) true
 
 printfn "test_linux_compartments: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

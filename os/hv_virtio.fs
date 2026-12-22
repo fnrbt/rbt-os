@@ -62,6 +62,14 @@ let VIO_DMA_BLOCKED = 0x7C    // PCI fences worker DMA without retiring virtqueu
 let VIRTIO_MMIO_BASE = 0xD000L <<< 16
 let VIRTIO_NSLOTS = 10
 
+// Dedicated MMIO slots for virtio-vsock (dev 19) and virtio-fs (dev 26).
+let hvVsockSlot = 8
+let hvVsockId = 19
+let hvVsockIrq = 14
+let hvFsSlot = 9
+let hvFsId = 26
+let hvFsIrq = 15
+
 // Copy a string literal's bytes to host address h; returns the length
 let vmPutStrAtRaw (h: KPtr) (str: string) : int =
     int (strCopyBytes str h (strByteLen str))
@@ -752,6 +760,142 @@ let bqHasWork (bq: KPtr) : int =
         let struct (ok, idx) = bqRead bq (guestIOVA (kRd64 bq 16<bytes> + 2L)) 2
         let pending = (int idx - int (kRd64 bq 32<bytes>)) &&& 0xFFFF
         if ok && pending > 0 && pending <= bqNum bq then 1 else 0
+
+// Bounded descriptor-chain byte gather/scatter helpers using a caller-owned
+// DMA bounce buffer (no host pointers retained, strict direction ordering,
+// cycle limit = bqNum, and total byte cap prevents guest-driven OOM).
+let private vioCopyOutChunked (bq: KPtr) (iova: GuestIOVA) (len: int) (bounce: KPtr) (bounceCap: int) (dst: byte[]) (dstOff: int) : bool =
+    let mutable done_ = 0
+    let mutable ok = true
+    while ok && done_ < len do
+        let take = min (len - done_) bounceCap
+        if not (bqCopy bq (iova + int64 done_ * 1L<guestiova>) bounce (take * 1<bytes>) dmaRead) then
+            ok <- false
+        else
+            for i = 0 to take - 1 do
+                dst.[dstOff + done_ + i] <- byte (kRd8 bounce (i * 1<bytes>))
+            done_ <- done_ + take
+    ok
+
+let private vioCopyInChunked (bq: KPtr) (iova: GuestIOVA) (len: int) (bounce: KPtr) (bounceCap: int) (src: byte[]) (srcOff: int) : bool =
+    let mutable done_ = 0
+    let mutable ok = true
+    while ok && done_ < len do
+        let take = min (len - done_) bounceCap
+        for i = 0 to take - 1 do
+            kWr8 bounce (i * 1<bytes>) (int src.[srcOff + done_ + i])
+        if not (bqCopy bq (iova + int64 done_ * 1L<guestiova>) bounce (take * 1<bytes>) dmaWrite) then
+            ok <- false
+        else
+            done_ <- done_ + take
+    ok
+
+// Gather a purely readable descriptor chain (e.g. virtio-vsock TX).
+// Returns total bytes copied, or -1 on malformed/oversized/mixed chain.
+let vioReadChainBytes (bq: KPtr) (head: int) (bounce: KPtr) (bounceCap: int) (dst: byte[]) (maxBytes: int) : int =
+    if bounceCap <= 0 || maxBytes < 0 || maxBytes > dst.Length then -1
+    else
+        let limit = min 256 (bqNum bq)
+        let mutable d = head
+        let mutable walked = 0
+        let mutable copied = 0
+        let mutable ok = true
+        while ok && d >= 0 && walked < limit do
+            let struct (valid, iova, len, flags, next) = bqDesc bq d
+            let n = int len
+            if not valid || flags &&& ~~~3 <> 0 || flags &&& 2 <> 0 || n < 0 || n > maxBytes - copied then
+                ok <- false
+            elif n > 0 && not (vioCopyOutChunked bq iova n bounce bounceCap dst copied) then
+                ok <- false
+            else
+                copied <- copied + n
+                walked <- walked + 1
+                if flags &&& 1 = 0 then d <- -1
+                else
+                    d <- next
+                    if d >= bqNum bq then ok <- false
+        if ok && d < 0 then copied else -1
+
+// Gather the readable prefix of a bidirectional chain (e.g. virtio-fs FUSE).
+// Returns struct (ok, reqLen, writeStartDesc, walkedSoFar). If there are no
+// writable descriptors (e.g. FUSE_FORGET), writeStartDesc is -1.
+let vioReadChainPrefix (bq: KPtr) (head: int) (bounce: KPtr) (bounceCap: int) (dst: byte[]) (maxBytes: int) =
+    if bounceCap <= 0 || maxBytes < 0 || maxBytes > dst.Length then struct (false, 0, -1, 0)
+    else
+        let limit = min 256 (bqNum bq)
+        let mutable d = head
+        let mutable walked = 0
+        let mutable copied = 0
+        let mutable writeStart = -1
+        let mutable ok = true
+        let mutable reading = true
+        while ok && reading && d >= 0 && walked < limit do
+            let struct (valid, iova, len, flags, next) = bqDesc bq d
+            let n = int len
+            if not valid || flags &&& ~~~3 <> 0 || n < 0 then
+                ok <- false
+            elif flags &&& 2 <> 0 then
+                writeStart <- d
+                reading <- false
+            elif n > maxBytes - copied then
+                ok <- false
+            else
+                if n > 0 && not (vioCopyOutChunked bq iova n bounce bounceCap dst copied) then
+                    ok <- false
+                else
+                    copied <- copied + n
+                    walked <- walked + 1
+                    if flags &&& 1 = 0 then d <- -1
+                    else
+                        d <- next
+                        if d >= bqNum bq then ok <- false
+        if ok && (not reading || d < 0) then struct (true, copied, writeStart, walked)
+        else struct (false, 0, -1, walked)
+
+// Scatter src[0..len-1] into a purely writable descriptor chain starting at
+// startDesc. Preflights full capacity so a short or mixed chain never writes
+// partial/truncated frames. Returns bytes written, or 0 on rejection.
+let vioWriteChainFrom (bq: KPtr) (startDesc: int) (startWalked: int) (bounce: KPtr) (bounceCap: int) (src: byte[]) (len: int) : int =
+    if startDesc < 0 || bounceCap <= 0 || len < 0 || len > src.Length then 0
+    else
+        let limit = min 256 (bqNum bq)
+        // Preflight pass: validate writable-only, no cycles, and capacity >= len.
+        let mutable d = startDesc
+        let mutable walked = startWalked
+        let mutable cap = 0L
+        let mutable ok = true
+        while ok && d >= 0 && walked < limit do
+            let struct (valid, iova, dlen, flags, next) = bqDesc bq d
+            if not valid || flags &&& ~~~3 <> 0 || flags &&& 2 = 0 || dlen < 0<bytes> ||
+               not (bqRange bq dmaWrite iova (int64 dlen * 1L<bytes>)) then
+                ok <- false
+            else
+                cap <- cap + int64 dlen
+                walked <- walked + 1
+                if flags &&& 1 = 0 then d <- -1
+                else
+                    d <- next
+                    if d >= bqNum bq then ok <- false
+        if not ok || d >= 0 || cap < int64 len then 0
+        else
+            let mutable cur = startDesc
+            let mutable written = 0
+            let mutable step = startWalked
+            while ok && cur >= 0 && written < len && step < limit do
+                let struct (valid, iova, dlen, flags, next) = bqDesc bq cur
+                if not valid then ok <- false
+                else
+                    let take = min (int dlen) (len - written)
+                    if take > 0 && not (vioCopyInChunked bq iova take bounce bounceCap src written) then
+                        ok <- false
+                    else
+                        written <- written + take
+                        step <- step + 1
+                        cur <- if flags &&& 1 = 0 then -1 else next
+            if ok && written = len then written else 0
+
+let vioWriteChainBytes (bq: KPtr) (head: int) (bounce: KPtr) (bounceCap: int) (src: byte[]) (len: int) : int =
+    vioWriteChainFrom bq head 0 bounce bounceCap src len
 
 // ============================================================================
 // virtio-console backend proc (device 3, single port: rx q0, tx q1)

@@ -832,9 +832,10 @@ let hvGuestDmaWriteView (p: KPtr) (offset: int<bytes>) (view: GuestDmaView) =
 // cleared by the scheduler before the PID is reused. Neither a VM pointer
 // nor an NPT root goes in a startup or queue message.
 let private vmCpuGrants = 0x3280<bytes>  // 8 exact spawn identities
-let private vmDmaGrants = 0x32C0<bytes>  // 8 exact spawn identities
-let private vmDmaStop = 0x3300<bytes>
-let private vmDmaIommu = 0x3308<bytes>
+let private vmDmaSlotCount = 10
+let private vmDmaGrants = 0x32C0<bytes>  // 10 exact spawn identities (0..9)
+let private vmDmaStop = 0x3310<bytes>
+let private vmDmaIommu = 0x3318<bytes>
 let private iommuCompartment = 0x9000<bytes>
 let private guestBindingOff = 0x700<bytes> // in the 4 KiB scheduler proc block
 let private bindingTicket = 0<bytes>
@@ -863,8 +864,8 @@ let hvGuestMemEnableIommu (vm: KPtr) =
     if not (vmRamOwner vm) || kRd64 vm vmDmaStop <> 0L then false
     else
         let mutable i = 0
-        while i < 8 && kRd64 vm (vmDmaGrants + i * 8<bytes>) = 0L do i <- i + 1
-        if i <> 8 then false
+        while i < vmDmaSlotCount && kRd64 vm (vmDmaGrants + i * 8<bytes>) = 0L do i <- i + 1
+        if i <> vmDmaSlotCount then false
         else
             kWr64 vm vmDmaIommu 1L
             true
@@ -905,13 +906,13 @@ let hvGuestMemBindCpu (vm: KPtr) (worker: ProcIdentity) (index: int) =
 
 let hvGuestMemBindDma (vm: KPtr) (worker: ProcIdentity) (slot: int) (direction: GuestDmaDirection) =
     let rights = int direction
-    slot >= 0 && slot < 8 && slot <> 6 && rights > 0 && rights <= 3 &&
+    slot >= 0 && slot < vmDmaSlotCount && slot <> 6 && rights > 0 && rights <= 3 &&
     kRd64 vm vmDmaStop = 0L && guestBind vm worker (vmDmaGrants + slot * 8<bytes>) slot rights
 
 // A replacement may reuse a lane only after the scheduler retired its old
 // identity. The new process gets a different ticket even if it reuses the PID.
 let hvGuestMemReleaseDma (vm: KPtr) (slot: int) =
-    if slot < 0 || slot >= 8 || not (vmRamOwner vm) then false
+    if slot < 0 || slot >= vmDmaSlotCount || not (vmRamOwner vm) then false
     else
         let off = vmDmaGrants + slot * 8<bytes>
         let ticket = kRd64 vm off
@@ -921,7 +922,7 @@ let hvGuestMemReleaseDma (vm: KPtr) (slot: int) =
             true
 
 let hvGuestDmaForSlot (vm: KPtr) (slot: int) =
-    if slot < 0 || slot >= 8 || not (vmRamOwner vm) || kRd64 vm vmDmaStop <> 0L then noGuestDmaView
+    if slot < 0 || slot >= vmDmaSlotCount || not (vmRamOwner vm) || kRd64 vm vmDmaStop <> 0L then noGuestDmaView
     else hvGuestDmaReadView vm (vmDmaGrants + slot * 8<bytes>)
 
 let hvGuestDmaView (slot: int) =
@@ -941,7 +942,7 @@ let hvGuestMemRetire (vm: KPtr) =
         hvGuestMemStopDma vm
         let mutable i = 0
         let mutable retired = true
-        while retired && i < 16 do
+        while retired && i < 8 + vmDmaSlotCount do
             let ticket = kRd64 vm (vmCpuGrants + i * 8<bytes>)
             retired <- ticket = 0L || rtProcRetired (ticket * 1L<procidentity>)
             i <- i + 1
