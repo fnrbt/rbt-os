@@ -5965,6 +5965,456 @@ let private testWpaAesCryptoReturnChecksAndSourceSync () =
             (noIgnoreOnInit && noIgnoreOnCmac && micOk && sendOkSrc && checkOkSrc && m1OkSrc && m3OkSrc && g1OkSrc)
             $"init3={noIgnoreOnInit}({aesInitLines.Length}) cmac1={noIgnoreOnCmac}({aesCmacLines.Length}) mic={micOk} send={sendOkSrc} chk={checkOkSrc} m1={m1OkSrc} m3={m3OkSrc} g1={g1OkSrc}"
 
+let private testWpaKeyDerivCryptoReturnChecksAndSourceSync () =
+    let eqBytes (a: byte[]) (b: byte[]) =
+        a.Length = b.Length && Array.forall2 (=) a b
+    let isZeroRange (buf: byte[]) (off: int) (len: int) =
+        let mutable z = true
+        for i in off .. off + len - 1 do
+            if buf.[i] <> 0uy then z <- false
+        z
+
+    // Model state mirroring os/wpa.fs page layout and fail-closed contracts.
+    let tmp = Array.zeroCreate<byte> 1024
+    let tmp2 = Array.zeroCreate<byte> 1024
+    let frameBuf = Array.zeroCreate<byte> 2048
+    let pmk = Array.zeroCreate<byte> 32
+    let ptk = Array.zeroCreate<byte> 64
+    let kck = Array.zeroCreate<byte> 32
+    let ownScalar = Array.create 32 0x11uy
+    let ownElem = Array.create 64 0x22uy
+    let peerScalar = Array.zeroCreate<byte> 32
+    let peerElem = Array.zeroCreate<byte> 64
+    let inPeerScalar = Array.create 32 0x33uy
+    let inPeerElem = Array.create 64 0x44uy
+
+    let mutable active = 0
+    let mutable saeState = 0
+    let mutable sendConfirm = 0
+    let mutable ptkOk = 0
+    let mutable finishStatus = -1
+    let mutable saeDoneCount = 0
+    let mutable saeDoneStatus = -1
+    let mutable sentSaeConfirms = 0
+    let mutable sentM2 = 0
+    let mutable hmac3Calls = 0
+    let mutable kdfCalls = 0
+    let mutable prfCalls = 0
+    let mutable pbkdf2Calls = 0
+    let mutable ctEqCalls = 0
+
+    let mutable hmac3RcQueue = Queue<int>()
+    let mutable nextKdfRc = 64
+    let mutable nextPrfRc = 48
+    let mutable nextPbkdf2Rc = 32
+    let mutable failNextSendKey = false
+    let mutable sha1Akm = false
+
+    let reset () =
+        Array.Clear(tmp, 0, tmp.Length)
+        Array.Clear(tmp2, 0, tmp2.Length)
+        Array.Clear(frameBuf, 0, frameBuf.Length)
+        Array.Clear(pmk, 0, pmk.Length)
+        Array.Clear(ptk, 0, ptk.Length)
+        Array.Clear(kck, 0, kck.Length)
+        Array.Clear(peerScalar, 0, peerScalar.Length)
+        Array.Clear(peerElem, 0, peerElem.Length)
+        active <- 1
+        saeState <- 1
+        sendConfirm <- 0
+        ptkOk <- 0
+        finishStatus <- -1
+        saeDoneCount <- 0
+        saeDoneStatus <- -1
+        sentSaeConfirms <- 0
+        sentM2 <- 0
+        hmac3Calls <- 0
+        kdfCalls <- 0
+        prfCalls <- 0
+        pbkdf2Calls <- 0
+        ctEqCalls <- 0
+        hmac3RcQueue <- Queue<int>()
+        nextKdfRc <- 64
+        nextPrfRc <- 48
+        nextPbkdf2Rc <- 32
+        failNextSendKey <- false
+        sha1Akm <- false
+
+    let nextHmac3Rc () =
+        if hmac3RcQueue.Count > 0 then hmac3RcQueue.Dequeue() else 32
+
+    let simHmacSha256 (outBuf: byte[]) (outOff: int) (key: byte[]) (msg: byte[]) (msgOff: int) (msgLen: int) =
+        hmac3Calls <- hmac3Calls + 1
+        use h = new System.Security.Cryptography.HMACSHA256(key)
+        let d = h.ComputeHash(msg, msgOff, msgLen)
+        Array.blit d 0 outBuf outOff 32
+        nextHmac3Rc ()
+
+    let simKdf (outBuf: byte[]) (outOff: int) (outBits: int) =
+        kdfCalls <- kdfCalls + 1
+        let nbytes = (outBits + 7) / 8
+        Array.fill outBuf outOff nbytes 0x7Auy
+        nextKdfRc
+
+    let simPrf (outBuf: byte[]) (outOff: int) (outLen: int) =
+        prfCalls <- prfCalls + 1
+        Array.fill outBuf outOff outLen 0x6Buy
+        nextPrfRc
+
+    let simPbkdf2 (outBuf: byte[]) (outOff: int) (outLen: int) =
+        pbkdf2Calls <- pbkdf2Calls + 1
+        Array.fill outBuf outOff outLen 0x5Cuy
+        nextPbkdf2Rc
+
+    let simCtEq (a: byte[]) (aOff: int) (b: byte[]) (bOff: int) (len: int) =
+        ctEqCalls <- ctEqCalls + 1
+        if eqBytes a.[aOff .. aOff + len - 1] b.[bOff .. bOff + len - 1] then 1 else 0
+
+    let wpFinish (status: int) =
+        finishStatus <- status
+        if status <> 0 && saeState < 3 then
+            saeDoneCount <- saeDoneCount + 1
+            saeDoneStatus <- status
+
+    let wpStop () =
+        active <- 0
+        Array.Clear(pmk, 0, pmk.Length)
+        Array.Clear(ptk, 0, ptk.Length)
+        Array.Clear(kck, 0, kck.Length)
+        Array.Clear(tmp, 0, tmp.Length)
+        Array.Clear(tmp2, 0, tmp2.Length)
+
+    let wpConfirm (outBuf: byte[]) (outOff: int) (sc: int) (s1: byte[]) (e1: byte[]) (s2: byte[]) (e2: byte[]) =
+        tmp2.[0] <- byte sc
+        tmp2.[1] <- byte (sc >>> 8)
+        Array.blit s1 0 tmp2 2 32
+        Array.blit e1 0 tmp2 34 64
+        Array.blit s2 0 tmp2 98 32
+        Array.blit e2 0 tmp2 130 64
+        let ok = simHmacSha256 outBuf outOff kck tmp2 0 194 = 32
+        Array.fill tmp2 0 194 0uy
+        if ok then 1
+        else
+            Array.fill outBuf outOff 32 0uy
+            0
+
+    let wpOnPeerCommit () =
+        // Place peer scalar/element and secret k in tmp matching os/wpa.fs offsets.
+        Array.fill tmp 128 32 0x99uy
+        Array.blit inPeerScalar 0 tmp 640 32
+        Array.blit inPeerElem 0 tmp 672 64
+        Array.fill tmp 256 32 0uy
+        let z = Array.zeroCreate<byte> 32
+        let ksOk = simHmacSha256 tmp 320 z tmp 128 32 = 32
+        let kdfOk =
+            if ksOk then
+                Array.fill tmp 384 32 0x88uy
+                Array.fill tmp 448 15 0x41uy
+                simKdf tmp 512 512 = 64
+            else false
+        if kdfOk then
+            Array.blit tmp 640 peerScalar 0 32
+            Array.blit tmp 672 peerElem 0 64
+            Array.blit tmp 512 kck 0 32
+            Array.blit tmp 544 pmk 0 32
+            Array.fill tmp 0 1024 0uy
+            let nextSc = 1
+            frameBuf.[0] <- byte nextSc
+            frameBuf.[1] <- byte (nextSc >>> 8)
+            if wpConfirm frameBuf 2 nextSc ownScalar ownElem peerScalar peerElem = 1 then
+                sendConfirm <- nextSc
+                saeState <- 2
+                sentSaeConfirms <- sentSaeConfirms + 1
+            else
+                Array.fill frameBuf 0 34 0uy
+                Array.fill kck 0 32 0uy
+                Array.fill pmk 0 32 0uy
+                Array.fill peerScalar 0 32 0uy
+                Array.fill peerElem 0 64 0uy
+                wpFinish 1
+        else
+            Array.fill tmp 0 1024 0uy
+            wpFinish 1
+
+    let wpOnPeerConfirm (p: byte[]) =
+        let sc = int p.[0] ||| (int p.[1] <<< 8)
+        if sc > 0 then
+            if wpConfirm tmp 0 sc peerScalar peerElem ownScalar ownElem = 1 &&
+               simCtEq tmp 0 p 2 32 = 1 then
+                saeState <- 3
+                saeDoneCount <- saeDoneCount + 1
+                saeDoneStatus <- 0
+            Array.fill tmp 0 32 0uy
+
+    let wpDerivePtk () =
+        Array.fill tmp 0 76 0x3Cuy
+        Array.fill tmp 128 22 0x4Duy
+        let ok =
+            if sha1Akm then simPrf ptk 0 48 = 48
+            else simKdf ptk 0 384 = 48
+        Array.fill tmp 0 76 0uy
+        Array.fill tmp 128 22 0uy
+        if ok then 1
+        else
+            Array.fill ptk 0 64 0uy
+            0
+
+    let wpOnM1 () =
+        if wpDerivePtk () = 1 then
+            ptkOk <- 1
+            if failNextSendKey then
+                ptkOk <- 0
+                Array.fill ptk 0 64 0uy
+                wpFinish 1
+            else
+                sentM2 <- sentM2 + 1
+        else
+            ptkOk <- 0
+            wpFinish 1
+
+    let wpStartPsk (ssidLen: int) =
+        Array.fill tmp 0 ssidLen 0x55uy
+        let ok = simPbkdf2 pmk 0 32 = 32
+        Array.fill tmp 0 ssidLen 0uy
+        if not ok then
+            Array.fill pmk 0 32 0uy
+            wpFinish 1
+            wpStop ()
+
+    // 1. wpConfirm HMAC-SHA256 contract: = 32 succeeds, 0 or 20 fails and wipes out + scratch.
+    reset ()
+    Array.fill kck 0 32 0xABuy
+    let out32 = Array.create 32 0xEEuy
+    let msg194 = Array.zeroCreate<byte> 194
+    msg194.[0] <- 1uy
+    Array.blit ownScalar 0 msg194 2 32
+    Array.blit ownElem 0 msg194 34 64
+    Array.blit inPeerScalar 0 msg194 98 32
+    Array.blit inPeerElem 0 msg194 130 64
+    use h256 = new System.Security.Cryptography.HMACSHA256(kck)
+    let expConfirm = h256.ComputeHash(msg194)
+    let cOk = wpConfirm out32 0 1 ownScalar ownElem inPeerScalar inPeerElem = 1 && eqBytes out32 expConfirm && isZeroRange tmp2 0 194
+    hmac3RcQueue.Enqueue 0
+    Array.fill out32 0 32 0xDDuy
+    let cFail0 = wpConfirm out32 0 1 ownScalar ownElem inPeerScalar inPeerElem = 0 && isZeroRange out32 0 32 && isZeroRange tmp2 0 194
+    hmac3RcQueue.Enqueue 20
+    Array.fill out32 0 32 0xCCuy
+    let cFail20 = wpConfirm out32 0 1 ownScalar ownElem inPeerScalar inPeerElem = 0 && isZeroRange out32 0 32 && isZeroRange tmp2 0 194
+
+    // 2. wpOnPeerCommit: happy path, keyseed fail (0/20), KDF fail (0/48), confirm fail (0/20).
+    reset ()
+    wpOnPeerCommit ()
+    let pcHappy =
+        saeState = 2 && sendConfirm = 1 && sentSaeConfirms = 1 && finishStatus = -1 &&
+        isZeroRange tmp 0 1024 && not (isZeroRange kck 0 32) && not (isZeroRange pmk 0 32) &&
+        eqBytes peerScalar inPeerScalar && eqBytes peerElem inPeerElem
+
+    reset ()
+    hmac3RcQueue.Enqueue 0
+    wpOnPeerCommit ()
+    let pcKs0 =
+        saeState = 1 && sendConfirm = 0 && sentSaeConfirms = 0 && finishStatus = 1 && saeDoneStatus = 1 &&
+        kdfCalls = 0 && isZeroRange tmp 0 1024 && isZeroRange kck 0 32 && isZeroRange pmk 0 32 &&
+        isZeroRange peerScalar 0 32 && isZeroRange peerElem 0 64
+
+    reset ()
+    hmac3RcQueue.Enqueue 20
+    wpOnPeerCommit ()
+    let pcKs20 =
+        saeState = 1 && sendConfirm = 0 && sentSaeConfirms = 0 && finishStatus = 1 &&
+        kdfCalls = 0 && isZeroRange tmp 0 1024 && isZeroRange kck 0 32 && isZeroRange pmk 0 32
+
+    reset ()
+    nextKdfRc <- 0
+    wpOnPeerCommit ()
+    let pcKdf0 =
+        saeState = 1 && sendConfirm = 0 && sentSaeConfirms = 0 && finishStatus = 1 && saeDoneStatus = 1 &&
+        hmac3Calls = 1 && isZeroRange tmp 0 1024 && isZeroRange kck 0 32 && isZeroRange pmk 0 32 &&
+        isZeroRange peerScalar 0 32 && isZeroRange peerElem 0 64
+
+    reset ()
+    nextKdfRc <- 48
+    wpOnPeerCommit ()
+    let pcKdf48 =
+        saeState = 1 && sendConfirm = 0 && sentSaeConfirms = 0 && finishStatus = 1 &&
+        hmac3Calls = 1 && isZeroRange tmp 0 1024 && isZeroRange kck 0 32 && isZeroRange pmk 0 32
+
+    reset ()
+    hmac3RcQueue.Enqueue 32 // keyseed ok
+    hmac3RcQueue.Enqueue 0  // confirm fail
+    wpOnPeerCommit ()
+    let pcConfirmFail =
+        saeState = 1 && sendConfirm = 0 && sentSaeConfirms = 0 && finishStatus = 1 && saeDoneStatus = 1 &&
+        isZeroRange frameBuf 0 34 && isZeroRange kck 0 32 && isZeroRange pmk 0 32 &&
+        isZeroRange peerScalar 0 32 && isZeroRange peerElem 0 64
+
+    // 3. wpOnPeerConfirm: fails closed even when peer sends 32 zero bytes.
+    reset ()
+    saeState <- 2
+    Array.fill kck 0 32 0xABuy
+    Array.blit inPeerScalar 0 peerScalar 0 32
+    Array.blit inPeerElem 0 peerElem 0 64
+    let peerConfirmOk = Array.zeroCreate<byte> 34
+    peerConfirmOk.[0] <- 1uy
+    let mPeer = Array.zeroCreate<byte> 194
+    mPeer.[0] <- 1uy
+    Array.blit peerScalar 0 mPeer 2 32
+    Array.blit peerElem 0 mPeer 34 64
+    Array.blit ownScalar 0 mPeer 98 32
+    Array.blit ownElem 0 mPeer 130 64
+    let expPeer = h256.ComputeHash(mPeer)
+    Array.blit expPeer 0 peerConfirmOk 2 32
+    wpOnPeerConfirm peerConfirmOk
+    let pconfHappy = saeState = 3 && saeDoneCount = 1 && saeDoneStatus = 0 && ctEqCalls = 1 && isZeroRange tmp 0 32
+
+    reset ()
+    saeState <- 2
+    let zeroConfirm = Array.zeroCreate<byte> 34
+    zeroConfirm.[0] <- 1uy
+    hmac3RcQueue.Enqueue 0
+    wpOnPeerConfirm zeroConfirm
+    let pconfZeroRej = saeState = 2 && saeDoneCount = 0 && ctEqCalls = 0 && isZeroRange tmp 0 32
+
+    // 4. wpDerivePtk: PRF (= 48) and KDF-384 (= 48) contracts.
+    reset ()
+    sha1Akm <- true
+    nextPrfRc <- 48
+    let ptkSha1Ok = wpDerivePtk () = 1 && isZeroRange tmp 0 76 && isZeroRange tmp 128 22 && not (isZeroRange ptk 0 48)
+    reset ()
+    sha1Akm <- true
+    nextPrfRc <- 32
+    Array.fill ptk 0 64 0xFFuy
+    let ptkSha1Fail = wpDerivePtk () = 0 && isZeroRange ptk 0 64 && isZeroRange tmp 0 76 && isZeroRange tmp 128 22
+    reset ()
+    sha1Akm <- false
+    nextKdfRc <- 48
+    let ptkKdfOk = wpDerivePtk () = 1 && isZeroRange tmp 0 76 && isZeroRange tmp 128 22 && not (isZeroRange ptk 0 48)
+    reset ()
+    sha1Akm <- false
+    nextKdfRc <- 64
+    Array.fill ptk 0 64 0xFFuy
+    let ptkKdfFail = wpDerivePtk () = 0 && isZeroRange ptk 0 64 && isZeroRange tmp 0 76 && isZeroRange tmp 128 22
+
+    // 5. wpOnM1: resets PtkOk and wipes PTK on derivation or M2 send failure.
+    reset ()
+    nextKdfRc <- 48
+    wpOnM1 ()
+    let m1Happy = ptkOk = 1 && sentM2 = 1 && finishStatus = -1
+    reset ()
+    ptkOk <- 1
+    Array.fill ptk 0 64 0xEEuy
+    nextKdfRc <- 0
+    wpOnM1 ()
+    let m1DeriveFail = ptkOk = 0 && sentM2 = 0 && finishStatus = 1 && isZeroRange ptk 0 64
+    reset ()
+    nextKdfRc <- 48
+    failNextSendKey <- true
+    wpOnM1 ()
+    let m1SendFail = ptkOk = 0 && sentM2 = 0 && finishStatus = 1 && isZeroRange ptk 0 64
+
+    // 6. wpStart PBKDF2 (= 32): happy path, 0, and 20 failure paths.
+    reset ()
+    nextPbkdf2Rc <- 32
+    wpStartPsk 10
+    let pbkOk = active = 1 && not (isZeroRange pmk 0 32) && isZeroRange tmp 0 10 && finishStatus = -1
+    reset ()
+    nextPbkdf2Rc <- 0
+    wpStartPsk 10
+    let pbk0 = active = 0 && isZeroRange pmk 0 32 && isZeroRange tmp 0 10 && finishStatus = 1
+    reset ()
+    nextPbkdf2Rc <- 20
+    wpStartPsk 10
+    let pbk20 = active = 0 && isZeroRange pmk 0 32 && isZeroRange tmp 0 10 && finishStatus = 1
+
+    check "wpa-key-deriv-crypto-return-checks-behavior"
+        (cOk && cFail0 && cFail20 &&
+         pcHappy && pcKs0 && pcKs20 && pcKdf0 && pcKdf48 && pcConfirmFail &&
+         pconfHappy && pconfZeroRej &&
+         ptkSha1Ok && ptkSha1Fail && ptkKdfOk && ptkKdfFail &&
+         m1Happy && m1DeriveFail && m1SendFail &&
+         pbkOk && pbk0 && pbk20)
+        $"c={cOk}/{cFail0}/{cFail20} pc={pcHappy}/{pcKs0}/{pcKs20}/{pcKdf0}/{pcKdf48}/{pcConfirmFail} pconf={pconfHappy}/{pconfZeroRej} ptk={ptkSha1Ok}/{ptkSha1Fail}/{ptkKdfOk}/{ptkKdfFail} m1={m1Happy}/{m1DeriveFail}/{m1SendFail} pbk={pbkOk}/{pbk0}/{pbk20}"
+
+    // Source-sync guard against os/wpa.fs.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "wpa-key-deriv-crypto-source-sync" false "could not locate os/wpa.fs"
+    | Some root ->
+        let src = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
+        let noIgnoreRegex =
+            not (System.Text.RegularExpressions.Regex.IsMatch(src, @"(cryptoHmacK|cryptoWlanKdfK|cryptoWlanPrfK|cryptoPbkdf2K)[^\n;]*(\r?\n\s*)?\|>\s*ignore"))
+        let lines = src.Replace("\r\n", "\n").Split('\n')
+        let hmacLines = lines |> Array.filter (fun l -> l.Contains("cryptoHmacK"))
+        let kdfLines = lines |> Array.filter (fun l -> l.Contains("cryptoWlanKdfK"))
+        let prfLines = lines |> Array.filter (fun l -> l.Contains("cryptoWlanPrfK"))
+        let pbkLines = lines |> Array.filter (fun l -> l.Contains("cryptoPbkdf2K"))
+        let countsAndNoIgnore =
+            noIgnoreRegex &&
+            hmacLines.Length = 3 && (hmacLines |> Array.forall (fun l -> not (l.Contains("ignore")))) &&
+            kdfLines.Length = 2 && (kdfLines |> Array.forall (fun l -> not (l.Contains("ignore")))) &&
+            prfLines.Length = 1 && (prfLines |> Array.forall (fun l -> not (l.Contains("ignore")))) &&
+            pbkLines.Length = 1 && (pbkLines |> Array.forall (fun l -> not (l.Contains("ignore"))))
+        let sliceFn (startTok: string) (endTok: string) =
+            let s = src.IndexOf(startTok, StringComparison.Ordinal)
+            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
+            if s >= 0 && e > s then src.Substring(s, e - s) else ""
+        let confirmBody = sliceFn "let wpConfirm " "let private wpMaxAntiClog "
+        let peerCommitBody = sliceFn "let wpOnPeerCommit " "let wpOnPeerConfirm "
+        let peerConfirmBody = sliceFn "let wpOnPeerConfirm " "let wpOnSae "
+        let derivePtkBody = sliceFn "let wpDerivePtk " "let wpMic "
+        let m1Body = sliceFn "let wpOnM1 " "let wpOnM3 "
+        let startBody = sliceFn "let wpStart " "let private wpOnMsg "
+        let confirmOk =
+            confirmBody.Contains("cryptoHmacK 3 out (wpA state0 wpKck) 32<bytes> m 194<bytes> state0.Feat = 32") &&
+            confirmBody.Contains("kZero m 194<bytes>") &&
+            confirmBody.Contains("kZero out 32<bytes>")
+        let peerCommitOk =
+            peerCommitBody.Contains("cryptoHmacK 3 ks z 32<bytes> (kAdd t 128<bytes>) 32<bytes> state0.Feat = 32") &&
+            peerCommitBody.Contains("cryptoWlanKdfK 3 kp 512 ks 32<bytes> lbl (label.Length * 1<bytes>) ctx 32<bytes> state0.Feat = 64") &&
+            peerCommitBody.Contains("if wpConfirm state0 (kAdd b 2<bytes>) nextSc") &&
+            peerCommitBody.Contains("= 1 then") &&
+            peerCommitBody.Contains("kZero b 34<bytes>") &&
+            peerCommitBody.Contains("kZero (wpA state0 wpKck) 32<bytes>") &&
+            peerCommitBody.Contains("kZero (wpA state0 wpPmk) 32<bytes>") &&
+            peerCommitBody.Contains("kZero (wpA state0 wpPScalar) 32<bytes>") &&
+            peerCommitBody.Contains("kZero (wpA state0 wpPElem) 64<bytes>") &&
+            peerCommitBody.Contains("kZero t 1024<bytes>") &&
+            peerCommitBody.Contains("wpFinish state0 1")
+        let peerConfirmOk =
+            peerConfirmBody.Contains("if wpConfirm state0 exp sc") &&
+            peerConfirmBody.Contains("= 1 &&") &&
+            peerConfirmBody.Contains("cryptoCtEqK exp (kAdd p 2<bytes>) 32<bytes> = 1 then") &&
+            peerConfirmBody.Contains("kZero exp 32<bytes>")
+        let derivePtkOk =
+            derivePtkBody.Contains("cryptoWlanPrfK ptk 48<bytes> (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat = 48") &&
+            derivePtkBody.Contains("cryptoWlanKdfK 3 ptk 384 (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat = 48") &&
+            derivePtkBody.Contains("kZero d 76<bytes>") &&
+            derivePtkBody.Contains("kZero lbl 22<bytes>") &&
+            derivePtkBody.Contains("kZero ptk 64<bytes>")
+        let m1Ok =
+            m1Body.Contains("if wpDerivePtk state0 = 1 then") &&
+            m1Body.Contains("state0.PtkOk <- 0") &&
+            m1Body.Contains("kZero (wpA state0 wpPtk) 64<bytes>") &&
+            m1Body.Contains("wpFinish state0 1")
+        let startOk =
+            startBody.Contains("cryptoPbkdf2K 1 pmk 32<bytes> (wpA state0 wpPw) (state0.PwLen * 1<bytes>) ss (state0.SsidLen * 1<bytes>) 4096 state0.Feat = 32") &&
+            startBody.Contains("kZero ss (state0.SsidLen * 1<bytes>)") &&
+            startBody.Contains("kZero pmk 32<bytes>") &&
+            startBody.Contains("wpFinish state0 1") &&
+            startBody.Contains("wpStop state0")
+        check "wpa-key-deriv-crypto-source-sync"
+            (countsAndNoIgnore && confirmOk && peerCommitOk && peerConfirmOk && derivePtkOk && m1Ok && startOk)
+            $"counts={countsAndNoIgnore}(h={hmacLines.Length},k={kdfLines.Length},p={prfLines.Length},pb={pbkLines.Length}) c={confirmOk} pc={peerCommitOk} pconf={peerConfirmOk} dptk={derivePtkOk} m1={m1Ok} start={startOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -6018,6 +6468,7 @@ let main _ =
         testRadioBcastMgmtDelivery tmp "radio-bcast-disassoc-delivery" Fc.DISASSOC 8
         testWlVerifyGroupMgmtBipCmacParityAndSourceSync ()
         testWpaAesCryptoReturnChecksAndSourceSync ()
+        testWpaKeyDerivCryptoReturnChecksAndSourceSync ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
