@@ -88,25 +88,33 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
     let writeLe (b: byte[]) len (v: uint64) =
         for i in 0 .. len - 1 do b.[i] <- byte (v >>> (8 * i))
 
+    let mmioAddr (off: uint64) =
+        let dw = off >>> 2
+        if dw < uint64 regs.Size then int dw else -1
     let mmioRead (off: uint64) (buf: byte[]) (len: int) =
         // dword granular; sub-dword reads pick bytes, 8-byte reads take two dwords
-        let a = int (off >>> 2)
-        let sh = int (off &&& 3UL) * 8
-        if len = 8 then writeLe buf 8 (uint64 (regs.Read a) ||| (uint64 (regs.Read(a + 1)) <<< 32))
-        else writeLe buf len (uint64 (regs.Read a) >>> sh)
-    let mmioWrite (off: uint64) (buf: byte[]) (len: int) =
-        let a = int (off >>> 2)
-        let v = readLe buf len
-        match len with
-        | 4 -> regs.Write(a, uint32 v)
-        | 8 -> regs.Write(a, uint32 v); regs.Write(a + 1, uint32 (v >>> 32))
-        | _ ->
-            if len > 0 && len < 4 && a >= 0 && a < regs.Size then
-                // sub-dword: read-modify-write of the backing value
+        if len > 0 then
+            let a = mmioAddr off
+            if a < 0 then
+                System.Array.Clear(buf, 0, min len buf.Length)
+            else
                 let sh = int (off &&& 3UL) * 8
-                let mask = ((1UL <<< (len * 8)) - 1UL) <<< sh
-                let old = uint64 regs.[a]
-                regs.Write(a, uint32 ((old &&& ~~~mask) ||| ((v <<< sh) &&& mask)))
+                if len = 8 then writeLe buf 8 (uint64 (regs.Read a) ||| (uint64 (regs.Read(a + 1)) <<< 32))
+                else writeLe buf len (uint64 (regs.Read a) >>> sh)
+    let mmioWrite (off: uint64) (buf: byte[]) (len: int) =
+        let a = mmioAddr off
+        if a >= 0 then
+            let v = readLe buf len
+            match len with
+            | 4 -> regs.Write(a, uint32 v)
+            | 8 -> regs.Write(a, uint32 v); regs.Write(a + 1, uint32 (v >>> 32))
+            | _ ->
+                if len > 0 && len < 4 then
+                    // sub-dword: read-modify-write of the backing value
+                    let sh = int (off &&& 3UL) * 8
+                    let mask = ((1UL <<< (len * 8)) - 1UL) <<< sh
+                    let old = uint64 regs.[a]
+                    regs.Write(a, uint32 ((old &&& ~~~mask) ||| ((v <<< sh) &&& mask)))
 
     let mutable ioIndex = 0u
     let mutable ioIndexHi = 0u

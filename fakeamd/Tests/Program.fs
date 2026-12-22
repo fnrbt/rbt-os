@@ -17787,6 +17787,238 @@ let private testNavi22W46Guards () =
         oobOk
         ($"oobLogs={oobLogs}")
 
+let private testVegaW47Guards (chipName: string) =
+    let logMsgs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let clock = ManualClock()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let dev = AmdApu(opts, host, clock)
+    let wrBuf = Array.zeroCreate<byte> 4
+    let rdBuf = Array.zeroCreate<byte> 4
+    let wr reg (v: uint32) =
+        BitConverter.TryWriteBytes(Span(wrBuf, 0, 4), v) |> ignore
+        dev.BarWrite(5, uint64 reg * 4UL, wrBuf, 4)
+    let rd bar (off: uint64) =
+        Array.Fill(rdBuf, 0xA5uy)
+        dev.BarRead(bar, off, rdBuf, 4)
+        BitConverter.ToUInt32(rdBuf, 0)
+
+    // --- 1. Device.fs BAR5 mmioRead/mmioWrite reject out-of-range offsets without wrapping int.
+    let origReg0 = 0x2468_1357u
+    dev.Regs.[0] <- origReg0
+    let wrapOff = 1UL <<< 34 // (wrapOff >>> 2) = 0x1_0000_0000UL -> truncates to int 0
+    let wrapRd = rd 5 wrapOff
+    BitConverter.TryWriteBytes(Span(wrBuf, 0, 4), 0xDEAD_BEEFu) |> ignore
+    dev.BarWrite(5, wrapOff, wrBuf, 4)
+    let mmioBoundsOk = wrapRd = 0u && dev.Regs.[0] = origReg0
+
+    // --- 2. Mmio.fs RegFile.Reset() resets UnclaimedCount.
+    dev.Regs.Read(0x1F000) |> ignore
+    let hadUnclaimed = dev.Regs.UnclaimedCount > 0
+    dev.Reset()
+    let unclaimedResetOk = hadUnclaimed && dev.Regs.UnclaimedCount = 0
+
+    // --- 3. Gmc.fs VmHub.Reset() avoids SysHigh underflow when VramSize = 0UL.
+    let zeroVramOpts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "0"; "--low-ram-mb"; "64" |]
+    let zeroDev = AmdApu(zeroVramOpts, rawHost, clock)
+    let sysLow = zeroDev.Regs.[Gc.MC_VM_SYSTEM_APERTURE_LOW_ADDR]
+    let sysHigh = zeroDev.Regs.[Gc.MC_VM_SYSTEM_APERTURE_HIGH_ADDR]
+    let gmcZeroVramOk = sysHigh >= sysLow
+
+    let setupMmGart (entries: (int * uint64) list) =
+        let pt = 0x08000UL
+        for i in 0 .. 63 do rawHost.W64(pt + uint64 (i * 8), 0UL)
+        for idx, phys in entries do rawHost.W64(pt + uint64 (idx * 8), phys ||| 1UL)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 pt)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x3Fu
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_CNTL 1u
+
+    let setupGfxGart (entries: (int * uint64) list) =
+        let pt = 0x09000UL
+        for i in 0 .. 63 do rawHost.W64(pt + uint64 (i * 8), 0UL)
+        for idx, phys in entries do rawHost.W64(pt + uint64 (idx * 8), phys ||| 1UL)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 pt)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x3Fu
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_CNTL 1u
+
+    // --- 4. Sdma4 clears retrying on resumed IB fault so a later valid batch clears Faulted.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let sRing, sIb, sFlag, sFence = 0x30000UL, 0x31000UL, 0x32000UL, 0x33000UL
+    setupMmGart [ (0x10, sRing); (0x11, sIb); (0x12, sFlag); (0x13, sFence) ]
+    rawHost.W32(sFlag, 0u)
+    rawHost.W32(sFence, 0u)
+    let sdmaIb =
+        [| (1u <<< 31) ||| (3u <<< 28) ||| 8u; 0x12000u; 0u; 1u; 1u; 1u
+           5u; 0x15000u; 0u; 0xBAD0_0047u |] // FENCE fault on unmapped 0x15000
+    sdmaIb |> Array.iteri (fun i d -> rawHost.W32(sIb + uint64 (i * 4), d))
+    let sdmaRing1 = [| 4u; 0x11000u; 0u; uint32 sdmaIb.Length; 0u; 0u |]
+    sdmaRing1 |> Array.iteri (fun i d -> rawHost.W32(sRing + uint64 (i * 4), d))
+    wr Sdma0.SDMA0_UCODE_DATA 1u
+    wr Sdma0.SDMA0_GFX_RB_BASE (uint32 (0x10000UL >>> 8))
+    wr Sdma0.SDMA0_GFX_RB_BASE_HI 0u
+    wr Sdma0.SDMA0_GFX_IB_CNTL 1u
+    wr Sdma0.SDMA0_GFX_RB_CNTL ((10u <<< 1) ||| 1u)
+    wr Sdma0.SDMA0_F32_CNTL 0u
+    wr Sdma0.SDMA0_GFX_RB_WPTR_HI 0u
+    wr Sdma0.SDMA0_GFX_RB_WPTR (uint32 (sdmaRing1.Length * 4))
+    clock.Advance(20_000L)
+    rawHost.W32(sFlag, 1u)
+    clock.Advance(20_000L)
+    let sdmaFaultedAfterIb = dev.Sdma.Faulted
+    let sdmaRing2 = [| 5u; 0x13000u; 0u; 0x4747_1111u |]
+    let off2 = sdmaRing1.Length * 4
+    sdmaRing2 |> Array.iteri (fun i d -> rawHost.W32(sRing + uint64 (off2 + i * 4), d))
+    wr Sdma0.SDMA0_GFX_RB_WPTR (uint32 (off2 + sdmaRing2.Length * 4))
+    clock.Advance(20_000L)
+    let sdmaRecoveredOk = sdmaFaultedAfterIb && not dev.Sdma.Faulted && rawHost.R32 sFence = 0x4747_1111u
+
+    // --- 5. Gfx9 resumed IB fault stops runQueue (does not execute trailing ring packet) & CP_RB0_BASE clears AtomicReturn.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let gRing, gIb, gFlag, gFence, gAtom, gCopy = 0x40000UL, 0x41000UL, 0x42000UL, 0x43000UL, 0x44000UL, 0x45000UL
+    setupGfxGart [ (0x10, gRing); (0x11, gIb); (0x12, gFlag); (0x13, gFence); (0x14, gAtom); (0x15, gCopy) ]
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    rawHost.W32(gFlag, 0u)
+    rawHost.W32(gFence, 0u)
+    rawHost.W32(gAtom, 0x55u)
+    rawHost.W32(gCopy, 0x99u)
+    let gfxIb =
+        [| pm4 0x3Cu 4; (1u <<< 4) ||| 3u; 0x12000u; 0u; 1u; 1u // WAIT_REG_MEM mem EQ
+           pm4 0x37u 3; (1u <<< 8); 0x19000u; 0u; 0xBAD0_0047u |] // WRITE_DATA to unmapped 0x19000
+    gfxIb |> Array.iteri (fun i d -> rawHost.W32(gIb + uint64 (i * 4), d))
+    let gfxRing1 =
+        [| pm4 0x1Eu 7; 0x0Fu; 0x14000u; 0u; 1u; 0u; 0u; 0u; 0u // ATOMIC_MEM ADD -> AtomicReturn = 0x55
+           pm4 0x3Fu 2; 0x11000u; 0u; uint32 gfxIb.Length        // INDIRECT_BUFFER
+           pm4 0x37u 3; (1u <<< 8); 0x13000u; 0u; 0x4747_2222u |] // trailing ring write (must NOT run on IB resume fault)
+    gfxRing1 |> Array.iteri (fun i d -> rawHost.W32(gRing + uint64 (i * 4), d))
+    wr Gc.CP_ME_RAM_DATA 1u
+    wr Gc.CP_PFP_UCODE_DATA 1u
+    wr Gc.CP_RB_VMID 0u
+    wr Gc.CP_RB0_BASE (uint32 (0x10000UL >>> 8))
+    wr Gc.CP_RB0_BASE_HI 0u
+    wr Gc.CP_RB0_CNTL 9u // 1024 dw
+    wr Gc.CP_ME_CNTL 0u
+    wr Gc.CP_RB0_WPTR_HI 0u
+    wr Gc.CP_RB0_WPTR (uint32 gfxRing1.Length)
+    clock.Advance(20_000L)
+    let gfxBlockedOk = not dev.Gfx.GfxFaulted && rawHost.R32 gFence = 0u
+    rawHost.W32(gFlag, 1u)
+    clock.Advance(20_000L)
+    let gfxResumeFaultOk = dev.Gfx.GfxFaulted && rawHost.R32 gFence = 0u
+    // Write CP_RB0_BASE to reset ring 0; AtomicReturn must be cleared to 0.
+    wr Gc.CP_RB0_BASE (uint32 (0x10000UL >>> 8))
+    let gfxRing2 =
+        [| pm4 0x40u 4; 6u ||| (2u <<< 8); 0u; 0u; 0x15000u; 0u |] // COPY_DATA AtomicReturn -> gCopy
+    gfxRing2 |> Array.iteri (fun i d -> rawHost.W32(gRing + uint64 (i * 4), d))
+    wr Gc.CP_RB0_WPTR (uint32 gfxRing2.Length)
+    clock.Advance(20_000L)
+    let gfxAtomicResetOk = not dev.Gfx.GfxFaulted && rawHost.R32 gCopy = 0u
+
+    // --- 6. Vcn1.Reset() clears per-instance unknown lint dedup set.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let vRing = 0x50000UL
+    setupMmGart [ (0x10, vRing) ]
+    rawHost.W32(vRing, 0x0000_0099u) // unmodelled VCN enc command 0x99
+    let runVcnUnknown () =
+        wr Vcn.UVD_SOFT_RESET 0u
+        wr Vcn.UVD_VCPU_CNTL 0x200u
+        wr Vcn.UVD_RB_BASE_LO 0x10000u
+        wr Vcn.UVD_RB_BASE_HI 0u
+        wr Vcn.UVD_RB_SIZE 16u
+        wr Vcn.UVD_RB_RPTR 0u
+        dev.Vcn.Firmware.Load()
+        wr Vcn.UVD_RB_WPTR 1u
+        clock.Advance(20_000L)
+    runVcnUnknown ()
+    let vcnLint1 = logMsgs |> Seq.filter (fun m -> m.Contains "enc_cmd_99" || m.Contains "command 0x99 not modelled") |> Seq.length
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    setupMmGart [ (0x10, vRing) ]
+    runVcnUnknown ()
+    let vcnLint2 = logMsgs |> Seq.filter (fun m -> m.Contains "enc_cmd_99" || m.Contains "command 0x99 not modelled") |> Seq.length
+    let vcnResetOk = vcnLint1 > 0 && vcnLint2 > 0
+
+    check (chipName + " Vega W47 BAR5 bounds, RegFile reset, GMC 0-VRAM, SDMA/GFX9 IB resume & VCN1 reset")
+        (mmioBoundsOk && unclaimedResetOk && gmcZeroVramOk && sdmaRecoveredOk && gfxBlockedOk && gfxResumeFaultOk && gfxAtomicResetOk && vcnResetOk)
+        ($"mmio={mmioBoundsOk} unclaimed={unclaimedResetOk} gmc0={gmcZeroVramOk} sdma={sdmaRecoveredOk} (afterIb={sdmaFaultedAfterIb},f={dev.Sdma.Faulted},fence=0x{rawHost.R32 sFence:x}) gfx=({gfxBlockedOk},{gfxResumeFaultOk},{gfxAtomicResetOk},copy=0x{rawHost.R32 gCopy:x}) vcn={vcnResetOk} ({vcnLint1},{vcnLint2})")
+
+let private testNavi22W47Guards () =
+    let mem = SparseNavi22Memory(12UL <<< 30)
+    let logs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logs.Add msg }
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    dev.AttachMemory(mem)
+    let wrBuf = Array.zeroCreate<byte> 4
+    let rdBuf = Array.zeroCreate<byte> 4
+    let wr5 off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(wrBuf, 0, 4), v) |> ignore
+        dev.BarWrite(5, off, wrBuf, 4)
+    let rd5 off =
+        Array.Fill(rdBuf, 0xA5uy)
+        dev.BarRead(5, off, rdBuf, 4)
+        BitConverter.ToUInt32(rdBuf, 0)
+    let gcReg r = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 r) * 4UL
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+
+    // Setup GFX10 ring 0 and run SET_CONFIG_REG + SET_PREDICATION(false) + ATOMIC_MEM.
+    let cpRb = 0x400000UL
+    let predAddr = 0x402000UL
+    let atomAddr = 0x402100UL
+    mem.Write32(predAddr, 0u)
+    mem.Write32(atomAddr, 0x77u)
+    let cfgOff = Navi22Regs.PACKET3_SET_CONFIG_REG_START + 0x10
+    let ringDws =
+        [| pm4 Navi22Regs.PACKET3_SET_CONFIG_REG 1; 0x10u; 0xCAFE_1234u
+           pm4 Navi22Regs.PACKET3_ATOMIC_MEM 7; 0x0Fu; uint32 atomAddr; uint32 (atomAddr >>> 32); 1u; 0u; 0u; 0u; 0u
+           pm4 Navi22Regs.PACKET3_SET_PREDICATION 2; (4u <<< 16) ||| 0x100u; uint32 predAddr; uint32 (predAddr >>> 32) |]
+    ringDws |> Array.iteri (fun i d -> mem.Write32(cpRb + uint64 (i * 4), d))
+    wr5 (gcReg Navi22Regs.CP_RB_VMID) 0u
+    wr5 (gcReg Navi22Regs.CP_RB0_BASE) (uint32 (cpRb >>> 8))
+    wr5 (gcReg Navi22Regs.CP_RB0_BASE_HI) 0u
+    wr5 (gcReg Navi22Regs.CP_RB0_CNTL) 9u
+    wr5 (gcReg Navi22Regs.CP_RB_ACTIVE) 1u
+    wr5 (gcReg Navi22Regs.CP_ME_CNTL) 0u
+    wr5 (gcReg Navi22Regs.CP_RB0_WPTR_HI) 0u
+    wr5 (gcReg Navi22Regs.CP_RB0_WPTR) (uint32 ringDws.Length)
+
+    // 1. Aligned BAR5 read hits configRegs; unaligned (+2) and truncated (1UL<<34) must NOT alias.
+    let cfgByteOff = uint64 cfgOff * 4UL
+    let alignedRd = rd5 cfgByteOff
+    let unalignedRd = rd5 (cfgByteOff + 2UL)
+    let truncRd = rd5 ((1UL <<< 34) + cfgByteOff)
+    let bar5AliasOk = alignedRd = 0xCAFE_1234u && unalignedRd = 0u && truncRd = 0u
+
+    // 2. Writing CP_RB0_BASE resets CpGfxPredicate and CpAtomicReturn.
+    let beforeResetOk = not dev.CpGfxPredicate && dev.CpAtomicReturn = 0x77UL
+    wr5 (gcReg Navi22Regs.CP_RB0_BASE) (uint32 (cpRb >>> 8))
+    let afterResetOk = dev.CpGfxPredicate && dev.CpAtomicReturn = 0UL
+
+    check "Navi22 W47 BAR5 indirect alignment/truncation & CP_RB0_BASE reset"
+        (bar5AliasOk && beforeResetOk && afterResetOk)
+        ($"alias=({alignedRd:x},{unalignedRd:x},{truncRd:x}) before={beforeResetOk} after={afterResetOk}")
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -17852,6 +18084,7 @@ let main argv =
             testNavi22W44Guards ()
             testNavi22W45Guards ()
             testNavi22W46Guards ()
+            testNavi22W47Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -17882,5 +18115,6 @@ let main argv =
             testVegaW44Guards c
             testVegaW45Guards c
             testVegaW46Guards c
+            testVegaW47Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

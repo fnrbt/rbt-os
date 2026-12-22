@@ -3160,10 +3160,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             elif ihRegs.TryGetValue(off, &v) then read v
             elif cpRegs.TryGetValue(off, &v) then read v
             elif nbioRegs.TryGetValue(off, &v) then read v
-            elif shRegs.TryGetValue(int (off >>> 2), &v) then read v
-            elif uconfigRegs.TryGetValue(int (off >>> 2), &v) then read v
-            elif configRegs.TryGetValue(int (off >>> 2), &v) then read v
-            elif contextRegs.TryGetValue(int (off >>> 2), &v) then read v
+            elif off &&& 3UL = 0UL && off < uint64 chip.MmioBarSize && shRegs.TryGetValue(int (off >>> 2), &v) then read v
+            elif off &&& 3UL = 0UL && off < uint64 chip.MmioBarSize && uconfigRegs.TryGetValue(int (off >>> 2), &v) then read v
+            elif off &&& 3UL = 0UL && off < uint64 chip.MmioBarSize && configRegs.TryGetValue(int (off >>> 2), &v) then read v
+            elif off &&& 3UL = 0UL && off < uint64 chip.MmioBarSize && contextRegs.TryGetValue(int (off >>> 2), &v) then read v
             elif off = 4UL && mmIndex &&& 0x80000000u <> 0u then
                 let pos = (uint64 mmIndexHi <<< 31) ||| uint64 (mmIndex &&& 0x7fffffffu)
                 match vram with
@@ -3365,6 +3365,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         cpRptr <- 0UL
                         cpLastPolledWptr <- 0UL
                         cpPollForce <- false
+                        cpAtomicReturn <- 0UL
+                        cpGfxPredicate <- true
                         cpFaulted <- false
                         cpBlocked <- false
                         cpIbStack <- []

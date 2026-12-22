@@ -787,8 +787,13 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 ctx.Lint("engine_without_firmware", slot.Name, $"""CP {q.Name} kicked but {slot.Name} firmware was never loaded""")
             Idle
         else
+            let hadIbs = not q.Ibs.IsEmpty
+            let prevFault = q.Faulted
             let pending = runIbs q ibBudget
             if pending <> Idle then pending
+            elif hadIbs && not prevFault && q.Faulted then
+                q.Retrying <- false
+                Idle
             else
                 let rp = q.Rptr % size
                 let avail = int ((q.Wptr % size + size - rp) % size)
@@ -967,7 +972,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         r.OnWrite(Gc.CP_ME_CNTL, fun a v -> r.[a] <- v; runner.Kick())
         r.Plain(Gc.CP_MEC_CNTL, (1u <<< 28) ||| (1u <<< 30))
         r.OnWrite(Gc.CP_MEC_CNTL, fun a v -> r.[a] <- v; runner.Kick())
-        r.OnWrite(Gc.CP_RB0_BASE, fun a v -> r.[a] <- v; gfxQ.Rptr <- 0UL; gfxQ.Ibs <- []; gfxQ.Faulted <- false; gfxQ.Retrying <- false; gfxPredicate <- true)
+        r.OnWrite(Gc.CP_RB0_BASE, fun a v -> r.[a] <- v; gfxQ.Rptr <- 0UL; gfxQ.Ibs <- []; gfxQ.AtomicReturn <- 0UL; gfxQ.Faulted <- false; gfxQ.Retrying <- false; gfxPredicate <- true)
         r.OnRead(Gc.CP_RB0_RPTR, fun _ -> uint32 gfxQ.Rptr)
         r.OnWrite(Gc.CP_RB0_WPTR, fun a v ->
             r.[a] <- v

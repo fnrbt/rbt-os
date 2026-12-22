@@ -343,7 +343,7 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     override _.Reset() =
         runner.Cancel()
-        decPos <- 0; encRptr <- [| 0u; 0u |]; jpegRptr <- 0u; fw.Clear()
+        decPos <- 0; encRptr <- [| 0u; 0u |]; jpegRptr <- 0u; unknown.Clear(); fw.Clear()
         // all UVD/JPEG registers are storage unless claimed below
         for a in 0x7800 .. 0x7FFF do r.Claim a
         for a in 0x8000 .. 0x85FF do r.Claim a
