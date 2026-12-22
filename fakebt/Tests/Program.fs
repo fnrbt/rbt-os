@@ -139,9 +139,62 @@ let radio () =
     check "LE conn complete peripheral" (leOk b) ""
     check "Data Length Change" (a.HasLe 0x07 && b.HasLe 0x07) ""
 
+let usbDevice () =
+    let clock = ManualClock()
+    let logs = Collections.Generic.List<string>()
+    let log _ (m: string) = logs.Add m
+    let medium = AirMedium(clock, { new IAirLog with member _.Log(_, m) = logs.Add m })
+    let ctl = Controller("USB", Chips.ax211Ident, Addr.parse "00:1B:DC:00:00:0C", clock, medium, log)
+    medium.Attach ctl
+    let wakes = Collections.Generic.List<int>()
+    let host =
+        { new IUsbHost with
+            member _.Wakeup ep = wakes.Add ep
+            member _.SetAttached _ = ()
+            member _.RemoteWakeup() = () }
+    let desc : Descriptors =
+        { Device = FakeBt.Profiles.Ax211Bt.device
+          Config = FakeBt.Profiles.Ax211Bt.config
+          Bos = FakeBt.Profiles.Ax211Bt.bos
+          Strings = []
+          Speedmask = 1 <<< 1 }
+    let dev = BtUsbDevice(desc, ctl, host, log)
+    let setup bm req v i l =
+        [| byte bm; byte req; byte v; byte (v >>> 8); byte i; byte (i >>> 8); byte l; byte (l >>> 8) |]
+    let ctrl bm req v i (data: byte[]) = dev.Control(setup bm req v i data.Length, data, data.Length)
+    // Standard GET_DESCRIPTOR + invalid SET_CONFIGURATION / SET_INTERFACE
+    let descBuf = Array.zeroCreate<byte> 18
+    check "usb GET_DESCRIPTOR device" (dev.Control(setup 0x80 0x06 0x0100 0 18, descBuf, 18) = 18 && descBuf.[0] = 18uy) ""
+    check "usb invalid SET_CONFIGURATION stalls" (ctrl 0x00 0x09 9 0 [||] = UsbRc.STALL) ""
+    check "usb SET_INTERFACE before config stalls" (ctrl 0x01 0x0B 0 1 [||] = UsbRc.STALL) ""
+    check "usb SET_CONFIGURATION 1" (ctrl 0x00 0x09 1 0 [||] = 0 && dev.Configuration = 1) ""
+    // Valid HCI Reset over EP0 class request delivers Command Complete on intr IN
+    check "usb HCI Reset over EP0" (ctrl 0x20 0x00 0 0 [| 0x03uy; 0x0Cuy; 0x00uy |] = 0) ""
+    let ev = Array.zeroCreate<byte> 64
+    let en = dev.DataIn(0x81, ev, ev.Length)
+    check "usb intr IN returns Command Complete" (en = 6 && ev.[0] = 0x0Euy && ev.[3] = 0x03uy && ev.[4] = 0x0Cuy && ev.[5] = 0uy) ""
+    // Halt endpoint -> DataIn/DataOut stall; PortReset clears halt and config
+    check "usb SET_FEATURE ENDPOINT_HALT" (ctrl 0x02 0x03 0 0x81 [||] = 0) ""
+    check "usb halted EP stalls" (dev.DataIn(0x81, ev, ev.Length) = UsbRc.STALL) ""
+    dev.PortReset()
+    check "usb PortReset clears config" (dev.Configuration = 0) ""
+    check "usb PortReset clears halt (NAKs idle)" (dev.DataIn(0x81, ev, ev.Length) = UsbRc.NAK) ""
+    // Reconfigure, feed partial ACL fragment, detach, verify clean state
+    check "usb reconfigure after reset" (ctrl 0x00 0x09 1 0 [||] = 0) ""
+    check "usb SET_FEATURE remote wakeup" (ctrl 0x00 0x03 1 0 [||] = 0) ""
+    check "usb partial ACL OUT accepted" (dev.DataOut(0x02, [| 0x01uy; 0x00uy |], 2) = 2) ""
+    check "usb HCI Reset queues event before detach" (ctrl 0x20 0x00 0 0 [| 0x03uy; 0x0Cuy; 0x00uy |] = 0) ""
+    dev.Detached()
+    check "usb Detached clears config" (dev.Configuration = 0) ""
+    check "usb Detached clears queued events" (dev.DataIn(0x81, ev, ev.Length) = UsbRc.NAK) ""
+    // Malformed HCI command increments lint counter
+    let lint0 = dev.Lint
+    check "usb malformed HCI command lints" (ctrl 0x20 0x00 0 0 [| 0x03uy; 0x0Cuy; 0x05uy |] = 0 && dev.Lint = lint0 + 1) ""
+
 [<EntryPoint>]
 let main _ =
     crypto ()
     (try radio () with ex -> check "radio" false (ex.ToString()))
+    (try usbDevice () with ex -> check "usbDevice" false (ex.ToString()))
     Console.WriteLine(if failures = 0 then "ALL PASS" else $"{failures} FAILED")
     if failures = 0 then 0 else 1

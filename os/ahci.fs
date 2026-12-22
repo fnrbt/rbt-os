@@ -117,16 +117,21 @@ let ahciPortWait (ps: KPtr) (off: int<regoff>) (mask: int) (want: int) (timeout:
 // Stop command engine + FIS receive (PxCMD.ST, FRE; wait CR, FR clear)
 let ahciPortStop (ps: KPtr) =
     let cmd = portR ps 0x18<regoff>
-    portW ps 0x18<regoff> (cmd &&& ~~~1)
-    let a = ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us>
-    let cmd2 = portR ps 0x18<regoff>
-    portW ps 0x18<regoff> (cmd2 &&& ~~~0x10)
-    let b = ahciPortWait ps 0x18<regoff> 0x4000 0 500000L<us>
-    a &&& b
+    if isOnes32 cmd then 0
+    else
+        portW ps 0x18<regoff> (cmd &&& ~~~1)
+        let a = ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us>
+        let cmd2 = portR ps 0x18<regoff>
+        if isOnes32 cmd2 then 0
+        else
+            portW ps 0x18<regoff> (cmd2 &&& ~~~0x10)
+            let b = ahciPortWait ps 0x18<regoff> 0x4000 0 500000L<us>
+            a &&& b
 
 let ahciPortStart (ps: KPtr) =
     let _ = ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us>
-    portW ps 0x18<regoff> (portR ps 0x18<regoff> ||| 0x10 ||| 1)
+    let cmd = portR ps 0x18<regoff>
+    if not (isOnes32 cmd) then portW ps 0x18<regoff> (cmd ||| 0x10 ||| 1)
 
 // Command header slot 0 + FIS + one PRD. write: 1 = host->device
 let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (bytes: int<bytes>) (write: int) =
@@ -171,9 +176,12 @@ let ahciPoll (ps: KPtr) =
 
 // Clear port + HBA interrupt status for this port
 let ahciAck (ps: KPtr) =
-    portW ps 0x10<regoff> (portR ps 0x10<regoff>)
-    let h = ahGetPtr ps AP_HBA
-    hbaW h 0x08<regoff> (1 <<< ahGet ps AP_NUM)
+    let is = portR ps 0x10<regoff>
+    if not (isOnes32 is) then
+        portW ps 0x10<regoff> is
+        let h = ahGetPtr ps AP_HBA
+        if not (isOnes32 (hbaR h 0x08<regoff>)) then
+            hbaW h 0x08<regoff> (1 <<< ahGet ps AP_NUM)
 
 // Stop DMA and reset the SATA link before reusing slot 0 or returning its buffer.
 let ahciRecover (ps: KPtr) =
@@ -428,23 +436,33 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
 
 // BIOS/OS handoff (CAP2.BOH): request ownership, wait for BIOS to release
 let ahciHandoff (h: KPtr) =
-    if (hbaR h 0x24<regoff> &&& 1) <> 0 then
-        hbaW h 0x28<regoff> (hbaR h 0x28<regoff> ||| 2)
-        let dl = deadlineInUs 2000000L<us>
-        while (hbaR h 0x28<regoff> &&& 1) <> 0 && not (deadlinePassed dl) do
-            spinUs 100L<us>
+    let cap2 = hbaR h 0x24<regoff>
+    if not (isOnes32 cap2) && (cap2 &&& 1) <> 0 then
+        let bohc = hbaR h 0x28<regoff>
+        if not (isOnes32 bohc) then
+            hbaW h 0x28<regoff> (bohc ||| 2)
+            let dl = deadlineInUs 2000000L<us>
+            let mutable cur = hbaR h 0x28<regoff>
+            while not (isOnes32 cur) && (cur &&& 1) <> 0 && not (deadlinePassed dl) do
+                spinUs 100L<us>
+                cur <- hbaR h 0x28<regoff>
 
 // HBA reset; returns 1 ok
 let ahciReset (h: KPtr) =
-    hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| bit31)
-    hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| 1)
-    let dl = deadlineInUs 1000000L<us>
-    while (hbaR h 0x04<regoff> &&& 1) <> 0 && not (deadlinePassed dl) do
-        spinUs 100L<us>
-    if (hbaR h 0x04<regoff> &&& 1) <> 0 then 0
+    let ghc = hbaR h 0x04<regoff>
+    if isOnes32 ghc then 0
     else
-        hbaW h 0x04<regoff> (hbaR h 0x04<regoff> ||| bit31)
-        1
+        hbaW h 0x04<regoff> (ghc ||| bit31)
+        hbaW h 0x04<regoff> (ghc ||| bit31 ||| 1)
+        let dl = deadlineInUs 1000000L<us>
+        let mutable cur = hbaR h 0x04<regoff>
+        while not (isOnes32 cur) && (cur &&& 1) <> 0 && not (deadlinePassed dl) do
+            spinUs 100L<us>
+            cur <- hbaR h 0x04<regoff>
+        if isOnes32 cur || (cur &&& 1) <> 0 then 0
+        else
+            hbaW h 0x04<regoff> (cur ||| bit31)
+            1
 
 // 0 = no MSI, poll only (diagnostics)
 let ahciIrqEnable = 1
@@ -467,13 +485,24 @@ let ahciPorts (h: KPtr) (test: bool) =
         if ((pi >>> p) &&& 1) = 1 then
             let ps = ahciPortInit h p test true
             if not (kIsNull ps) then
-                ahSetPtr h (AH_PORTS + p * 8) ps
                 let d = bdevRegister64 BDEV_AHCI (ahGet h AH_RING) p (int ahciSectorBytes) (kRd64 ps (AP_NBLK * 1<bytes>)) ahciMaxSectors (ahGet h AH_IDX) 1
-                ahSet ps AP_DEVIDX d
-                ahciPortLog ps "-> bdev"
-                putd d
-                nl ()
-                n <- n + 1
+                if d >= 0 then
+                    ahSetPtr h (AH_PORTS + p * 8) ps
+                    ahSet ps AP_DEVIDX d
+                    ahciPortLog ps "-> bdev"
+                    putd d
+                    nl ()
+                    n <- n + 1
+                else
+                    ahciPortLog ps "bdev registration failed\n"
+                    portW ps 0x14<regoff> 0
+                    if ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unregistered port"
+                    let dom = ahciPortDomain ps
+                    if ioDomainPresent dom then ioDomainRevoke dom (ioSlot (ahciPortSlot ps)) 3<pages>
+                    let fifo = ahGet ps AP_FIFO
+                    if fifo <> 0 then ringFree fifo
+                    dmaFree (ahGet ps AP_DESCRIPTORS * 1<dmabuf>)
+                    pageFreeK ps
         p <- p + 1
     n
 

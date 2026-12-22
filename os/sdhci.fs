@@ -312,7 +312,7 @@ let private sdAuthorize host (card: SdCard) ctrl =
                          Rca = card.Rca; Mmc = card.Mmc; Writable = writable } ctrl
     if kIsNull page then publish false
     else
-        let read = sdTransfer host card false 1L page
+        let read = card.Blocks > 1L && sdTransfer host card false 1L page
         let authorized = read && sdTestMedia key page card.Blocks
         pageFreeK page
         read && publish authorized
