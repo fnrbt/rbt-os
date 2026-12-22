@@ -37,11 +37,24 @@ static uint32_t g_futex_word;
 static uint32_t g_fault_done_futex;
 static pal_mutex_t g_sync_mutex = PAL_MUTEX_INITIALIZER;
 static pal_cond_t g_sync_cond = PAL_COND_INITIALIZER;
+static pal_event_t g_manual_event = PAL_EVENT_INITIALIZER(1);
+static pal_event_t g_auto_event = PAL_EVENT_INITIALIZER(0);
 static uint32_t g_sync_ready;
+static uint32_t g_test_tls_slot = PAL_TLS_INVALID_INDEX;
+static volatile uint32_t g_worker_tls_ok;
+static volatile uint32_t g_sync_tls_ok;
 static volatile uint32_t g_fault_recovered;
 static volatile uint64_t g_last_fault_va;
 static volatile uint64_t g_last_fault_err;
 static void *volatile g_guard_page;
+
+/* Real SHA-256 first-128-bit prefixes for the two provisioned Packages/1 assets. */
+#define PKG_HELLO_HASH_HI   0xF694CE8DD5ED3057ULL  /* sha256("from-packages-1") */
+#define PKG_HELLO_HASH_LO   0x69B458AD8C5C2657ULL
+#define PKG_CONFIG_HASH_HI  0xFB7E1B4715060B78ULL  /* sha256("rbt-pal-w2-config") */
+#define PKG_CONFIG_HASH_LO  0xBAF03003C07846C4ULL
+#define PKG_BOGUS_HASH_HI   0xDEADBEEFCAFEBABEULL
+#define PKG_BOGUS_HASH_LO   0x0123456789ABCDEFULL
 
 /* Called by fault_upcall_trampoline with (rdi = fault_va, rsi = error_code)
  * under an aligned SysV stack frame. Restores the guard page to READWRITE,
@@ -78,6 +91,19 @@ static void worker_entry(uint64_t arg0) {
     if (*rbt_pal_errno() != 42) {
         rbt_pal_exit_thread(11);
     }
+    /* Verify per-thread PalTls* slot isolation (must start NULL despite main's value). */
+    if (g_test_tls_slot != PAL_TLS_INVALID_INDEX) {
+        if (PalTlsGet(g_test_tls_slot) != NULL) {
+            rbt_pal_exit_thread(12);
+        }
+        if (PalTlsSet(g_test_tls_slot, (void *)(uintptr_t)0x22222222ULL) != 0) {
+            rbt_pal_exit_thread(13);
+        }
+        if (PalTlsGet(g_test_tls_slot) != (void *)(uintptr_t)0x22222222ULL) {
+            rbt_pal_exit_thread(14);
+        }
+        __atomic_store_n(&g_worker_tls_ok, 1U, __ATOMIC_RELEASE);
+    }
     /* Signal main thread that worker completed TLS setup. */
     __atomic_store_n(&g_futex_word, 1U, __ATOMIC_RELEASE);
     (void)rbt_pal_futex_wake(&g_futex_word, 1U);
@@ -99,6 +125,18 @@ static void sync_worker_entry(uint64_t arg0) {
     if (rbt_pal_init_tls(&g_sync_tls) != RBT_OK) {
         rbt_pal_exit_thread(30);
     }
+    if (g_test_tls_slot != PAL_TLS_INVALID_INDEX) {
+        if (PalTlsGet(g_test_tls_slot) != NULL) {
+            rbt_pal_exit_thread(34);
+        }
+        if (PalTlsSet(g_test_tls_slot, (void *)(uintptr_t)0x33333333ULL) != 0) {
+            rbt_pal_exit_thread(35);
+        }
+        if (PalTlsGet(g_test_tls_slot) != (void *)(uintptr_t)0x33333333ULL) {
+            rbt_pal_exit_thread(36);
+        }
+        __atomic_store_n(&g_sync_tls_ok, 1U, __ATOMIC_RELEASE);
+    }
     if (pal_mutex_lock(&g_sync_mutex) != 0) {
         rbt_pal_exit_thread(31);
     }
@@ -110,6 +148,8 @@ static void sync_worker_entry(uint64_t arg0) {
     if (pal_mutex_unlock(&g_sync_mutex) != 0) {
         rbt_pal_exit_thread(33);
     }
+    (void)pal_event_set(&g_manual_event);
+    (void)pal_event_set(&g_auto_event);
     rbt_pal_exit_thread(0);
 }
 
@@ -125,7 +165,7 @@ static int pal_bytes_eq(const uint8_t *a, const char *b, size_t n) {
 typedef int32_t (*jit_add41_fn_t)(int32_t x);
 
 void __attribute__((used)) pal_main(uint64_t pkg_cap) {
-    /* 1. %fs TLS & errno slot. */
+    /* 1. %fs TLS, errno slot & PalTls* slot allocation. */
     if (rbt_pal_init_tls(&g_main_tls) != RBT_OK) {
         rbt_pal_exit(1);
     }
@@ -133,6 +173,15 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     if (*rbt_pal_errno() != 7) {
         rbt_pal_exit(2);
     }
+    g_test_tls_slot = PalTlsAlloc();
+    if (g_test_tls_slot == PAL_TLS_INVALID_INDEX ||
+        PalTlsGet(g_test_tls_slot) != NULL ||
+        PalTlsSet(g_test_tls_slot, (void *)(uintptr_t)0x11111111ULL) != 0 ||
+        PalTlsGet(g_test_tls_slot) != (void *)(uintptr_t)0x11111111ULL) {
+        rbt_pal_exit(49);
+    }
+    __atomic_store_n(&g_worker_tls_ok, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sync_tls_ok, 0U, __ATOMIC_RELEASE);
 
     /* 2. Page alloc, write/readback, protect (strict no RWX), RO, free. */
     void *page = rbt_pal_alloc_pages(0, 1, RBT_PROT_READWRITE);
@@ -187,9 +236,13 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
             rbt_pal_exit(11);
         }
     }
-    /* Main thread's %fs errno must be untouched by worker thread's TLS write. */
+    /* Main thread's %fs errno and PalTls* slot must be untouched by worker thread. */
     if (*rbt_pal_errno() != RBT_EINVAL) {
         rbt_pal_exit(12);
+    }
+    if (__atomic_load_n(&g_worker_tls_ok, __ATOMIC_ACQUIRE) != 1U ||
+        PalTlsGet(g_test_tls_slot) != (void *)(uintptr_t)0x11111111ULL) {
+        rbt_pal_exit(50);
     }
 
     /* 6. Guard page NoAccess -> hardware #PF upcall -> restore READWRITE -> verify data. */
@@ -230,17 +283,27 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_exit(22);
     }
 
-    /* 7. Open, read (full + slice + EOF + OOB), and close a Packages/1 FrozenBuf asset. */
+    /* 7. Multi-asset Packages/1 hash lookup (hello.txt + config.txt), unknown hash, wrong cap. */
     uint64_t asset_size = 0;
+    /* Unknown hash must fail with -RBT_ENOENT. */
+    if (rbt_pal_pkg_open_asset(pkg_cap, PKG_BOGUS_HASH_HI, PKG_BOGUS_HASH_LO, &asset_size) != -1 ||
+        *rbt_pal_errno() != RBT_ENOENT) {
+        rbt_pal_exit(51);
+    }
+    /* Wrong capability handle must fail with -RBT_EPERM. */
+    if (rbt_pal_pkg_open_asset(0x99ULL, PKG_HELLO_HASH_HI, PKG_HELLO_HASH_LO, &asset_size) != -1 ||
+        *rbt_pal_errno() != RBT_EPERM) {
+        rbt_pal_exit(52);
+    }
     int64_t asset_handle = rbt_pal_pkg_open_asset(
         pkg_cap,
-        0x0123456789ABCDEFULL,
-        0xFEDCBA9876543210ULL,
+        PKG_HELLO_HASH_HI,
+        PKG_HELLO_HASH_LO,
         &asset_size);
     if (asset_handle <= 0 || asset_size != 15ULL) {
         rbt_pal_exit(13);
     }
-    uint8_t asset_buf[16];
+    uint8_t asset_buf[20];
     for (size_t i = 0; i < sizeof(asset_buf); i++) {
         asset_buf[i] = 0U;
     }
@@ -273,8 +336,24 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         (*rbt_pal_errno() != RBT_ENOENT && *rbt_pal_errno() != RBT_EINVAL)) {
         rbt_pal_exit(29);
     }
+    /* Second provisioned asset ("config.txt") via PalPkg* helpers. */
+    uint64_t cfg_size = 0;
+    int64_t cfg_handle = PalPkgOpen(pkg_cap, PKG_CONFIG_HASH_HI, PKG_CONFIG_HASH_LO, &cfg_size);
+    if (cfg_handle <= 0 || cfg_size != 17ULL) {
+        rbt_pal_exit(53);
+    }
+    for (size_t i = 0; i < sizeof(asset_buf); i++) {
+        asset_buf[i] = 0U;
+    }
+    if (PalPkgRead(cfg_handle, 0ULL, asset_buf, sizeof(asset_buf)) != 17 ||
+        !pal_bytes_eq(asset_buf, "rbt-pal-w2-config", 17U)) {
+        rbt_pal_exit(54);
+    }
+    if (PalPkgClose(cfg_handle) != 0) {
+        rbt_pal_exit(55);
+    }
 
-    /* 8. Phase-2 W^X JIT: alloc DualCodeWx -> write x86-64 code -> seal RX -> execute -> reject write. */
+    /* 8. Phase-2 W^X JIT: alloc DualCodeWx -> write x86-64 code -> seal RX -> execute -> reject write/free. */
     uint64_t code_va = 0;
     int64_t code_rid = rbt_pal_alloc_dual_code(0ULL, 1U, &code_va);
     if (code_rid < 0 || code_va == 0ULL || (code_va & 0xFFFULL) != 0ULL) {
@@ -298,26 +377,58 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         (*rbt_pal_errno() != RBT_EACCES && *rbt_pal_errno() != RBT_EPERM)) {
         rbt_pal_exit(34);
     }
-    /* Upgrading sealed CodeRx to ReadWrite must fail with RBT_EACCES. */
-    if (rbt_pal_protect_pages((void *)(uintptr_t)code_va, 1U, RBT_PROT_READWRITE) != -1 ||
-        *rbt_pal_errno() != RBT_EACCES) {
+    /* Upgrading sealed CodeRx to ReadWrite must fail with RBT_EACCES and preserve old_prot sentinel. */
+    uint32_t sealed_old = 0x5A5AA5A5U;
+    if (rbt_pal_protect_pages_ex((void *)(uintptr_t)code_va, 1U, RBT_PROT_READWRITE, &sealed_old) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES ||
+        sealed_old != 0x5A5AA5A5U) {
         rbt_pal_exit(35);
+    }
+    /* Sealed CodeRx pages can never be freed or recycled into writable pools. */
+    if (rbt_pal_free_pages((void *)(uintptr_t)code_va, 1U) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES) {
+        rbt_pal_exit(56);
     }
     if (jit_fn(1) != 42) {
         rbt_pal_exit(36);
     }
+    /* Unsealed DualCodeWx deallocation and reuse accounting. */
+    uint64_t reuse_va1 = 0;
+    int64_t reuse_rid1 = rbt_pal_alloc_dual_code(0ULL, 1U, &reuse_va1);
+    if (reuse_rid1 < 0 || reuse_va1 == 0ULL || reuse_va1 == code_va) {
+        rbt_pal_exit(57);
+    }
+    if (rbt_pal_write_dual_code(reuse_rid1, 0ULL, jit_code, sizeof(jit_code)) != 0) {
+        rbt_pal_exit(58);
+    }
+    if (rbt_pal_free_pages((void *)(uintptr_t)reuse_va1, 1U) != 0) {
+        rbt_pal_exit(59);
+    }
+    /* Writing to a freed/recycled DualCodeWx region must be rejected. */
+    if (rbt_pal_write_dual_code(reuse_rid1, 0ULL, patch, sizeof(patch)) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES) {
+        rbt_pal_exit(60);
+    }
+    uint64_t reuse_va2 = 0;
+    int64_t reuse_rid2 = rbt_pal_alloc_dual_code(0ULL, 1U, &reuse_va2);
+    if (reuse_rid2 < 0 || reuse_va2 != reuse_va1) {
+        rbt_pal_exit(61);
+    }
+    if (rbt_pal_free_pages((void *)(uintptr_t)reuse_va2, 1U) != 0) {
+        rbt_pal_exit(62);
+    }
 
-    /* 9. Bounded capability log write (reject zero cap, emit verified message). */
-    static const char log_msg[] = "dotnet-pal W1: JIT sealed, asset read/closed\n";
-    if (rbt_pal_write_log(0ULL, log_msg, 4U) != -1 || *rbt_pal_errno() != RBT_EPERM) {
+    /* 9. Bounded capability log write via PalWriteLog (reject zero cap, emit verified message). */
+    static const char log_msg[] = "dotnet-pal W2: lpflOldProtect, hash-lookup, TLS, atomics OK\n";
+    if (PalWriteLog(0ULL, log_msg, 4U) != -1 || *rbt_pal_errno() != RBT_EPERM) {
         rbt_pal_exit(37);
     }
-    if (rbt_pal_write_log(RBT_PAL_LOG_CAP_DEFAULT, log_msg, sizeof(log_msg) - 1U) !=
+    if (PalWriteLog(RBT_PAL_LOG_CAP_DEFAULT, log_msg, sizeof(log_msg) - 1U) !=
         (int64_t)(sizeof(log_msg) - 1U)) {
         rbt_pal_exit(38);
     }
 
-    /* 10. System.Native + CoreCLR PAL foundation smoke checks. */
+    /* 10. System.Native + CoreCLR PAL Wave 2 checks. */
     uint8_t sys_rand[32];
     if (SystemNative_GetCryptographicallySecureRandomBytes(sys_rand, (int32_t)sizeof(sys_rand)) != 0) {
         rbt_pal_exit(39);
@@ -327,6 +438,7 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     if (ts1 < ts0 || SystemNative_GetTimestampResolution() != 1000000000LL) {
         rbt_pal_exit(40);
     }
+    /* lpflOldProtect transitions: RW -> RO -> RW, RW -> NoAccess -> RW. */
     void *vm = PalVirtualAlloc(NULL, PAL_PAGE_SIZE, PAL_PAGE_READWRITE);
     if (vm == NULL) {
         rbt_pal_exit(41);
@@ -334,14 +446,74 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     *(volatile uint32_t *)vm = 0x12345678U;
     uint32_t old_prot = 0xFFFFFFFFU;
     if (PalVirtualProtect(vm, PAL_PAGE_SIZE, PAL_PAGE_READONLY, &old_prot) != 0 ||
-        old_prot != 0U ||
+        old_prot != PAL_PAGE_READWRITE ||
         *(volatile uint32_t *)vm != 0x12345678U) {
         rbt_pal_exit(42);
+    }
+    if (PalVirtualProtect(vm, PAL_PAGE_SIZE, PAL_PAGE_READWRITE, &old_prot) != 0 ||
+        old_prot != PAL_PAGE_READONLY) {
+        rbt_pal_exit(63);
+    }
+    *(volatile uint32_t *)vm = 0x87654321U;
+    if (PalVirtualProtect(vm, PAL_PAGE_SIZE, PAL_PAGE_NOACCESS, &old_prot) != 0 ||
+        old_prot != PAL_PAGE_READWRITE) {
+        rbt_pal_exit(64);
+    }
+    if (PalVirtualProtect(vm, PAL_PAGE_SIZE, PAL_PAGE_READWRITE, &old_prot) != 0 ||
+        old_prot != PAL_PAGE_NOACCESS ||
+        *(volatile uint32_t *)vm != 0x87654321U) {
+        rbt_pal_exit(65);
     }
     if (PalVirtualFree(vm, PAL_PAGE_SIZE) != 0) {
         rbt_pal_exit(43);
     }
-    if (pal_mutex_init(&g_sync_mutex) != 0 || pal_cond_init(&g_sync_cond) != 0) {
+    /* Dedicated page: RW -> RX succeeds (old_prot == RW), reject-upgrade back to RW & free. */
+    void *vm_rx = PalVirtualAlloc(NULL, PAL_PAGE_SIZE, PAL_PAGE_READWRITE);
+    if (vm_rx == NULL) {
+        rbt_pal_exit(66);
+    }
+    if (PalVirtualProtect(vm_rx, PAL_PAGE_SIZE, PAL_PAGE_EXECUTE_READ, &old_prot) != 0 ||
+        old_prot != PAL_PAGE_READWRITE) {
+        rbt_pal_exit(67);
+    }
+    old_prot = 0xCAFEBABEU;
+    if (PalVirtualProtect(vm_rx, PAL_PAGE_SIZE, PAL_PAGE_READWRITE, &old_prot) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES ||
+        old_prot != 0xCAFEBABEU) {
+        rbt_pal_exit(68);
+    }
+    if (PalVirtualFree(vm_rx, PAL_PAGE_SIZE) != -1 ||
+        *rbt_pal_errno() != RBT_EACCES) {
+        rbt_pal_exit(69);
+    }
+
+    /* Full-barrier Interlocked* 32-bit and 64-bit atomics. */
+    volatile int32_t a32 = 10;
+    if (PalInterlockedIncrement32(&a32) != 11 ||
+        PalInterlockedDecrement32(&a32) != 10 ||
+        PalInterlockedAdd32(&a32, 5) != 15 ||
+        PalInterlockedExchange32(&a32, 20) != 15 ||
+        PalInterlockedCompareExchange32(&a32, 99, 15) != 20 ||
+        PalInterlockedCompareExchange32(&a32, 42, 20) != 20 ||
+        a32 != 42) {
+        rbt_pal_exit(70);
+    }
+    volatile int64_t a64 = 100LL;
+    if (PalInterlockedIncrement64(&a64) != 101LL ||
+        PalInterlockedDecrement64(&a64) != 100LL ||
+        PalInterlockedAdd64(&a64, 25LL) != 125LL ||
+        PalInterlockedExchange64(&a64, 200LL) != 125LL ||
+        PalInterlockedCompareExchange64(&a64, 999LL, 125LL) != 200LL ||
+        PalInterlockedCompareExchange64(&a64, 420LL, 200LL) != 200LL ||
+        a64 != 420LL) {
+        rbt_pal_exit(71);
+    }
+
+    /* Futex mutex, condvar, manual/auto-reset events & sync worker TLS isolation. */
+    if (pal_mutex_init(&g_sync_mutex) != 0 ||
+        pal_cond_init(&g_sync_cond) != 0 ||
+        pal_event_init(&g_manual_event, 1, 0) != 0 ||
+        pal_event_init(&g_auto_event, 0, 0) != 0) {
         rbt_pal_exit(44);
     }
     g_sync_ready = 0U;
@@ -358,6 +530,31 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     }
     if (g_sync_ready != 99U || pal_mutex_unlock(&g_sync_mutex) != 0) {
         rbt_pal_exit(48);
+    }
+    if (pal_event_wait(&g_manual_event) != 0 ||
+        pal_event_wait(&g_manual_event) != 0 ||   /* manual-reset stays signaled */
+        pal_event_reset(&g_manual_event) != 0 ||
+        pal_event_wait(&g_auto_event) != 0) {
+        rbt_pal_exit(72);
+    }
+    if (__atomic_load_n(&g_sync_tls_ok, __ATOMIC_ACQUIRE) != 1U ||
+        PalTlsGet(g_test_tls_slot) != (void *)(uintptr_t)0x11111111ULL) {
+        rbt_pal_exit(73);
+    }
+    /* Free TLS slot, verify invalid-slot rejection, and verify generation reset on reuse. */
+    if (PalTlsFree(g_test_tls_slot) != 0) {
+        rbt_pal_exit(74);
+    }
+    if (PalTlsGet(g_test_tls_slot) != NULL || *rbt_pal_errno() != RBT_EINVAL ||
+        PalTlsSet(g_test_tls_slot, (void *)(uintptr_t)1ULL) != -1 || *rbt_pal_errno() != RBT_EINVAL) {
+        rbt_pal_exit(75);
+    }
+    uint32_t reused_slot = PalTlsAlloc();
+    if (reused_slot == PAL_TLS_INVALID_INDEX || PalTlsGet(reused_slot) != NULL) {
+        rbt_pal_exit(76);
+    }
+    if (PalTlsFree(reused_slot) != 0) {
+        rbt_pal_exit(77);
     }
 
     (void)entropy;

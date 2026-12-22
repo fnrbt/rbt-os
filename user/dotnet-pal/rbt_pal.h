@@ -58,15 +58,21 @@ extern "C" {
 #define RBT_ENOSYS                    38
 #define RBT_EREVOKED                  130
 
+/* Maximum per-thread TLS slots stored inline inside rbt_pal_tls_t. */
+#define RBT_PAL_TLS_SLOTS             32U
+
 /* Minimal x86-64 thread-local control block pointed to by %fs base (MSR 0xC0000100).
  * Offset 0 holds the SysV self-pointer so `%fs:0` yields `rbt_pal_tls_t *`.
  * Offset 8 holds the thread-local errno slot accessible via `%fs:8`.
+ * Inline `slots[]` / `slot_gen[]` back PalTlsAlloc/Get/Set without heap allocations.
  */
 typedef struct rbt_pal_tls {
     struct rbt_pal_tls *self;
     int32_t err;
     uint32_t reserved;
     uint64_t user_data;
+    void *slots[RBT_PAL_TLS_SLOTS];
+    uint32_t slot_gen[RBT_PAL_TLS_SLOTS];
 } rbt_pal_tls_t;
 
 typedef void (*rbt_pal_thread_entry_t)(uint64_t arg0);
@@ -74,6 +80,9 @@ typedef void (*rbt_pal_fault_upcall_t)(uint64_t fault_va, uint64_t error_code);
 
 /* Thread-local errno accessor backed by `%fs:0`. */
 int *rbt_pal_errno(void);
+
+/* Return the current thread's `%fs:0` control block pointer. */
+rbt_pal_tls_t *rbt_pal_current_tls(void);
 
 /* Bind `tls` as the current thread's `%fs` base and initialize self-pointer. */
 int rbt_pal_init_tls(rbt_pal_tls_t *tls);
@@ -85,6 +94,11 @@ int rbt_pal_set_fs_base(uint64_t fs_base);
 void *rbt_pal_alloc_pages(uint64_t hint_va, size_t page_count, uint32_t prot);
 int rbt_pal_free_pages(void *addr, size_t page_count);
 int rbt_pal_protect_pages(void *addr, size_t page_count, uint32_t prot);
+/* Extended variant writing the prior protection of the first page into
+ * `*out_old_prot` when non-NULL (optional r10 parameter on RBT_SYS_PROTECT_PAGES).
+ * `*out_old_prot` is preserved unchanged if protection fails.
+ */
+int rbt_pal_protect_pages_ex(void *addr, size_t page_count, uint32_t prot, uint32_t *out_old_prot);
 
 /* Multi-thread shared-CR3 lifecycle and futex synchronization. */
 int64_t rbt_pal_spawn_thread(rbt_pal_thread_entry_t entry, void *stack_top, uint64_t arg0);

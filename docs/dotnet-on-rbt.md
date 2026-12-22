@@ -32,8 +32,8 @@ All 19 ring-3 capability syscalls (`0x1001`..`0x1013`) match byte-for-byte betwe
 | Number | Symbol | Backing primitive / contract |
 | --- | --- | --- |
 | `0x1001` | `RBT_SYS_ALLOC_PAGES` | Allocate anonymous pages (`NoAccess`/`ReadOnly`/`ReadWrite`/`ExecRead`, no `RWX`). |
-| `0x1002` | `RBT_SYS_FREE_PAGES` | Return heap pool pages to `NoAccess`. |
-| `0x1003` | `RBT_SYS_PROTECT_PAGES` | `UmSandbox.protectPages` (rejects `CodeRx`/`DualCodeWx` → `ReadWrite`). |
+| `0x1002` | `RBT_SYS_FREE_PAGES` | Scrub and return anonymous heap pool pages or unsealed `DualCodeWx` regions to `NoAccess` for reuse (sealed `CodeRx` and latched-exec pages permanently rejected with `-RBT_EACCES`). |
+| `0x1003` | `RBT_SYS_PROTECT_PAGES` | `UmSandbox.protectPages` with per-page VMA tracking and optional `r10` `out_old_prot` out-param (backwards-compatible; rejects `CodeRx`, `DualCodeWx`, and latched-exec → `ReadWrite` with `-RBT_EACCES` without clobbering `out_old_prot`). |
 | `0x1004` | `RBT_SYS_SPAWN_THREAD` | `UmSandbox.spawnThread` (shared CR3, RX entry, 16-byte-aligned RW stack). |
 | `0x1005` | `RBT_SYS_EXIT_THREAD` | `UmSandbox.exitThread` (completes active `#PF` upcall when applicable). |
 | `0x1006` | `RBT_SYS_FUTEX_WAIT` | `UmSandbox.futexWait` (4-byte-aligned readable guest word). |
@@ -42,7 +42,7 @@ All 19 ring-3 capability syscalls (`0x1001`..`0x1013`) match byte-for-byte betwe
 | `0x1009` | `RBT_SYS_REGISTER_FAULT_UPCALL` | `UmSandbox.registerFaultUpcall` (RX ring-3 `#PF` trampoline). |
 | `0x100A` | `RBT_SYS_CLOCK_NOW_NS` | Monotonic nanosecond clock read into validated guest pointer. |
 | `0x100B` | `RBT_SYS_GET_RANDOM` | Bounded entropy fill (`<= 4096` bytes per call). |
-| `0x100C` | `RBT_SYS_PKG_OPEN_ASSET` | Open `Packages/1` asset into a real kernel `FrozenBuf` handle (zero paths). |
+| `0x100C` | `RBT_SYS_PKG_OPEN_ASSET` | Content-addressed SHA-256 `(hash_hi, hash_lo)` lookup over provisioned `Packages/1` assets into a real kernel `FrozenBuf` handle (zero paths; unknown hash → `-RBT_ENOENT`, wrong cap → `-RBT_EPERM`). |
 | `0x100D` | `RBT_SYS_EXIT` | Terminate sandbox with exit code. |
 | `0x100E` | `RBT_SYS_ALLOC_DUAL_CODE` | `UmSandbox.allocDualRegion` (returns non-negative `regionId`, writes RX VA to pre-validated `out_va`). |
 | `0x100F` | `RBT_SYS_WRITE_DUAL_CODE` | `UmSandbox.writeDualCode` on guest-owned tracked `DualCodeWx` regions only (overflow-free bounds checks). |
@@ -55,7 +55,9 @@ All 19 ring-3 capability syscalls (`0x1001`..`0x1013`) match byte-for-byte betwe
 
 1. **CoreCLR PAL (`user/dotnet-pal/sys_native_rbt.{h,c}`)**
    - Freestanding (`-ffreestanding -nostdlib`, zero Linux syscalls, zero libc dependency) foundation layered over `rbt_pal.h`.
-   - Implements `PalVirtualAlloc` / `PalVirtualProtect` / `PalVirtualFree` (strict W^X; `lpflOldProtect` is cleared to `0` pending VMA tracking in Wave 2), `PalCreateThread` (16-byte-aligned SysV stack top), and race-free futex-backed 3-state mutex (`pal_mutex_t`) and sequence-counted condvar (`pal_cond_t`).
+   - Implements `PalVirtualAlloc` / `PalVirtualProtect` (real `lpflOldProtect` via backwards-compatible `rbt_pal_protect_pages_ex` `r10` out-param; strict W^X with one-way exec latch) / `PalVirtualFree` (bounded reuse accounting for anonymous heap and unsealed `DualCodeWx` regions; sealed `CodeRx` permanently protected from free/reuse), `PalCreateThread` (16-byte-aligned SysV stack top), and race-free futex-backed 3-state mutex (`pal_mutex_t`), sequence-counted condvar (`pal_cond_t`), and manual/auto-reset events (`pal_event_t`).
+   - Implements inline per-thread TLS slots (`PalTlsAlloc` / `PalTlsFree` / `PalTlsGet` / `PalTlsSet`) backed by `rbt_pal_tls_t.slots[]` with lock-free bitmap allocation and generation counters preventing stale reads on slot reuse.
+   - Implements full-barrier `PalInterlocked{Increment,Decrement,Exchange,CompareExchange,Add}{32,64}` atomics, capability-only `PalPkgOpen`/`Read`/`Close` (no `PalGetModuleFileName` / ambient paths), and `PalWriteLog`.
    - Implements threads, `%fs` TLS, virtual memory (`NoAccess` guard/reserve, `ReadWrite` commit, `ReadOnly` write-watch/freeze), `futex`-backed synchronization primitives, and `#PF` hardware exception translation (null reference, stack overflow guard, GC safepoint traps).
    - Zero Linux syscall emulation and zero ambient `/proc`, `/sys`, or global `/tmp` assumptions.
 2. **Capability-backed `System.Native` & package loading**
@@ -82,5 +84,6 @@ Building on the existing freestanding musl subset in [`user/libc/`](../user/libc
     3. `rbt_pal_seal_code_rx` performs the one-way transition to immutable `CodeRx`.
     4. The guest calls `code_va` directly and asserts `fn(1) == 42` and `fn(100) == 141`.
     5. Post-seal `rbt_pal_write_dual_code` must return `-RBT_EACCES` / `-RBT_EPERM`, and `rbt_pal_protect_pages(..., RBT_PROT_READWRITE)` must fail with `-RBT_EACCES`.
-    6. `Packages/1` asset open → full/slice/EOF/OOB read → close → stale read/double-close rejection and bounded capability `rbt_pal_write_log` (including zero-cap `-RBT_EPERM` rejection) are verified alongside `sys_native_rbt.c` RNG, timestamp, virtual memory, and futex mutex/condvar worker handshake.
-    7. Note: live QEMU execution of the updated `pal_probe.fs` + `test_pal_guest.elf` is deferred out of this Wave 1 offline environment; compilation and static/ABI audits are verified locally.
+    6. Multi-asset `Packages/1` SHA-256 content-hash lookup (`hello.txt` + `config.txt`), unknown-hash `-RBT_ENOENT`, wrong-capability `-RBT_EPERM`, full/slice/EOF/OOB read → close → stale read/double-close rejection, and bounded capability `PalWriteLog` (including zero-cap `-RBT_EPERM` rejection).
+    7. Wave 2 checks: `lpflOldProtect` transitions (`RW -> RO -> RW`, `RW -> NoAccess -> RW`, `RW -> RX` reject-upgrade back to `RW` preserving sentinel and rejecting free), unsealed `DualCodeWx` scrub/free/reuse (same VA recycled) vs sealed `CodeRx` permanent non-freeability, `PalTls*` per-thread isolation and generation-safe reuse across worker threads, `PalInterlocked*` 32/64-bit atomics, and manual/auto-reset `pal_event_t` primitives.
+    8. Note: live QEMU execution of the updated `pal_probe.fs` + `test_pal_guest.elf` is deferred out of this offline environment; compilation, static/ABI audits, and full `rbtc --kernel` type/codegen verification are run locally.
