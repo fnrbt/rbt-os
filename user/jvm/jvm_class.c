@@ -209,15 +209,15 @@ static int is_long_or_double_desc(const uint8_t *desc, uint16_t len) {
     return len == 1U && (desc[0] == 'J' || desc[0] == 'D');
 }
 
-static int validate_field_desc(const uint8_t *desc, uint16_t len) {
-    if (len == 0U) {
+int jvm_validate_field_desc(const uint8_t *desc, uint16_t len) {
+    if (desc == NULL || len == 0U) {
         return 0;
     }
     size_t i = 0;
     while (i < len && desc[i] == '[') {
         i++;
     }
-    if (i >= len) {
+    if (i >= len || i > 255U) {
         return 0;
     }
     switch (desc[i]) {
@@ -346,7 +346,7 @@ int jvm_parse_method_desc(
         }
         ret_kind = JVM_RET_VOID;
     } else {
-        if (!validate_field_desc(desc + i, (uint16_t)(desc_len - i))) {
+        if (!jvm_validate_field_desc(desc + i, (uint16_t)(desc_len - i))) {
             return JVM_ERR_BAD_DESC;
         }
         if (desc[i] == 'J') {
@@ -680,7 +680,7 @@ jvm_status_t jvm_class_parse(
             }
             desc = out->cp[f->desc_index].u.utf8.bytes;
             desc_len = out->cp[f->desc_index].u.utf8.len;
-            if (!validate_field_desc(desc, desc_len)) {
+            if (!jvm_validate_field_desc(desc, desc_len)) {
                 return JVM_ERR_BAD_DESC;
             }
             f->is_static = (uint8_t)((f->access_flags & JVM_ACC_STATIC) != 0U);

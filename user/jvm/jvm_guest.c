@@ -54,6 +54,7 @@ static jvm_class_t g_c_ctrl;
 static jvm_class_t g_c_myex;
 static jvm_class_t g_c_ex;
 static jvm_class_t g_c_cap;
+static jvm_class_t g_c_w2;
 static jvm_class_t g_c_bad;
 
 static int pal_clock_cb(void *ctx, uint64_t *out_ns) {
@@ -135,7 +136,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_ctrl, g_class_ControlTest, sizeof(g_class_ControlTest)) != 0 ||
         load_cls(&g_c_myex, g_class_MyAppException, sizeof(g_class_MyAppException)) != 0 ||
         load_cls(&g_c_ex, g_class_ExceptionTest, sizeof(g_class_ExceptionTest)) != 0 ||
-        load_cls(&g_c_cap, g_class_CapTest, sizeof(g_class_CapTest)) != 0) {
+        load_cls(&g_c_cap, g_class_CapTest, sizeof(g_class_CapTest)) != 0 ||
+        load_cls(&g_c_w2, g_class_Wave2Test, sizeof(g_class_Wave2Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -211,6 +213,32 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
             exit_code = 19;
             goto done;
         }
+    }
+
+    /* Wave 2 opcodes & GC reclamation smoke checks. */
+    if (jvm_vm_invoke_static(&g_vm, "Wave2Test", "refArrayBasics", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 44 ||
+        jvm_vm_invoke_static(&g_vm, "Wave2Test", "refArrayStoreCheck", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 31 ||
+        jvm_vm_invoke_static(&g_vm, "Wave2Test", "castAndInstanceof", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave2Test", "swapDup2Test", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 107) {
+        exit_code = 20;
+        goto done;
+    }
+    arg.kind = JVM_VAL_INT;
+    arg.v.i = -2;
+    if (jvm_vm_invoke_static(&g_vm, "Wave2Test", "tableSwitchTest", "(I)I", &arg, 1, &ret) != JVM_OK ||
+        ret.v.i != 200) {
+        exit_code = 21;
+        goto done;
+    }
+    arg.v.i = (-2147483647 - 1);
+    if (jvm_vm_invoke_static(&g_vm, "Wave2Test", "lookupSwitchTest", "(I)I", &arg, 1, &ret) != JVM_OK ||
+        ret.v.i != 999) {
+        exit_code = 22;
+        goto done;
     }
 
     (void)jvm_vm_gc(&g_vm);
