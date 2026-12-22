@@ -32,7 +32,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 clang "${flags[@]}" -c "$here/rbt_pal.c" -o "$tmp/rbt_pal.o"
+clang "${flags[@]}" -c "$here/sys_native_rbt.c" -o "$tmp/sys_native_rbt.o"
 clang "${flags[@]}" -c "$here/test_pal_guest.c" -o "$tmp/test_pal_guest.o"
 ld.lld -static -s --gc-sections --no-relax -z max-page-size=4096 \
-    -e _start -o "$tmp/test_pal_guest.elf" "$tmp/test_pal_guest.o" "$tmp/rbt_pal.o"
+    -e _start -o "$tmp/test_pal_guest.elf" "$tmp/test_pal_guest.o" "$tmp/sys_native_rbt.o" "$tmp/rbt_pal.o"
 install -m 0755 "$tmp/test_pal_guest.elf" "$out"

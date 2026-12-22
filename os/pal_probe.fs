@@ -10,7 +10,7 @@ open UmSandbox
 // from kernel boot, maps RX/RW PT_LOAD segments into an UmSandbox domain with
 // strict W^X, provisions a RAM-backed Packages/1 store, and runs a cooperative
 // round-robin multi-thread scheduler over UmSandbox.resumeThreadWithGate
-// servicing all 13 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h).
+// servicing all 19 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h).
 // ============================================================================
 
 // Syscall numbers matching user/dotnet-pal/rbt_pal.h byte-for-byte.
@@ -40,6 +40,18 @@ let private sysGetRandom = 0x100BL
 let private sysPkgOpenAsset = 0x100CL
 [<Literal>]
 let private sysExit = 0x100DL
+[<Literal>]
+let private sysAllocDualCode = 0x100EL
+[<Literal>]
+let private sysWriteDualCode = 0x100FL
+[<Literal>]
+let private sysSealCodeRx = 0x1010L
+[<Literal>]
+let private sysPkgReadAsset = 0x1011L
+[<Literal>]
+let private sysPkgCloseAsset = 0x1012L
+[<Literal>]
+let private sysWriteLog = 0x1013L
 
 // Negated error codes matching user/dotnet-pal/rbt_pal.h.
 [<Literal>]
@@ -85,6 +97,18 @@ let private dualHeadroomPages = 16  // dynamic DualCodeWx headroom
 let private maxSchedulerSteps = 4096
 [<Literal>]
 let private pkgCapHandle = 1L
+[<Literal>]
+let private logCapHandle = 2L
+[<Literal>]
+let private maxOpenAssets = 16
+[<Literal>]
+let private maxAssetReadBytes = 65536L
+[<Literal>]
+let private maxLogWriteBytes = 256L
+[<Literal>]
+let private allSyscallsMask = 0x7FFFF
+[<Literal>]
+let private maxCanonicalUserEnd = 0x0000800000000000L
 
 let private getU16LE (buf: byte[]) (off: int) : int =
     int buf.[off] ||| (int buf.[off + 1] <<< 8)
@@ -301,6 +325,44 @@ let private fillRandomBytes (dst: byte[]) (len: int) (rng: RngFallback) : bool =
     else
         false
 
+let private freezeAssetBytes (data: byte[]) : FrozenBuf =
+    let len = data.Length
+    let h = bufAllocPrivate (len * 1<bytes>)
+    if h = 0 then noFrozenBuf
+    else
+        let mutable off = 0
+        while off < len do
+            let n = min (len - off) (bufSpan h off)
+            let p = bufAtPtr h off n
+            let mutable i = 0
+            while i < n do
+                kWr8 p (i * 1<bytes>) (int data.[off + i])
+                i <- i + 1
+            off <- off + n
+        bufSetLen h len
+        let frozen = bufFreeze h
+        if frozen = noFrozenBuf then bufRelease h
+        frozen
+
+let private emitSanitizedLog (data: byte[]) (len: int) : unit =
+    putS "[PAL-LOG] "
+    let mutable lastWasNl = false
+    let mutable i = 0
+    while i < len do
+        let b = int data.[i]
+        if b = 10 then
+            putc 13
+            putc 10
+            lastWasNl <- true
+        elif b = 13 || b = 9 || (b >= 32 && b <= 126) then
+            putc b
+            lastWasNl <- false
+        else
+            putc 46 // '.'
+            lastWasNl <- false
+        i <- i + 1
+    if not lastWasNl then nl ()
+
 let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
     let grantLen = bufFrozenLength elfGrant
     if elfGrant = noFrozenBuf || int elfSize < 64 || grantLen < int elfSize then
@@ -324,7 +386,8 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                 let mainStackVa = userWindowBase + 0x30000L
                 let mainStackTop = mainStackVa + int64 mainStackPages * pageBytes64 - 16L
                 let heapPoolVa = userWindowBase + 0x40000L
-                let mutable nextDualVa = userWindowBase + 0x60000L
+                let dualVaBase = userWindowBase + 0x60000L
+                let mutable nextDualVa = dualVaBase
 
                 let mutable overlap = false
                 let mutable elfPages = 0
@@ -333,11 +396,12 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                     let s = elfSegs.[si]
                     elfPages <- elfPages + s.Pages
                     if rangesOverlap s.UserVa s.Pages mainStackVa mainStackPages ||
-                       rangesOverlap s.UserVa s.Pages heapPoolVa heapPoolPages then
+                       rangesOverlap s.UserVa s.Pages heapPoolVa heapPoolPages ||
+                       rangesOverlap s.UserVa s.Pages dualVaBase dualHeadroomPages then
                         overlap <- true
                     si <- si + 1
                 if overlap then
-                    fail "ELF segment overlaps probe stack or heap pool"
+                    fail "ELF segment overlaps probe stack, heap pool, or dual JIT window"
                 else
                     match provisionTestPackage () with
                     | Error msg -> fail msg
@@ -385,12 +449,20 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         failCode "main spawnThread failed" (mapSandboxErr e)
                                     | Ok mainThread ->
                                         let poolUsed = Array.zeroCreate<bool> heapPoolPages
+                                        let dualRegionIds = ResizeArray<int>()
+                                        let mutable dualPagesUsed = 0
+                                        let assetIds = Array.create maxOpenAssets 0L
+                                        let assetBufs = Array.create maxOpenAssets noFrozenBuf
+                                        let mutable nextAssetId = 1L
                                         let threads = ResizeArray<SandboxThread>()
                                         threads.Add mainThread
 
                                         let mutable seenMask = 0
                                         let mutable sawFaultUpcall = false
                                         let mutable sawPkgVerified = false
+                                        let mutable sawPkgReadClosed = false
+                                        let mutable sawDualJitSealed = false
+                                        let mutable sawLogWrite = false
                                         let mutable guestExited = false
                                         let mutable exitCode = -1L
                                         let mutable lastSyscall = 0L
@@ -401,19 +473,74 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
 
                                         let markSeen (nr: int64) =
                                             let idx = int (nr - sysAllocPages)
-                                            if idx >= 0 && idx < 13 then
+                                            if idx >= 0 && idx < 19 then
                                                 seenMask <- seenMask ||| (1 <<< idx)
+
+                                        let isTrackedDualRegion (rid: int) : bool =
+                                            let mutable found = false
+                                            let mutable i = 0
+                                            while i < dualRegionIds.Count && not found do
+                                                if dualRegionIds.[i] = rid then found <- true
+                                                i <- i + 1
+                                            found
+
+                                        let findAssetSlot (handle: int64) : int =
+                                            if handle <= 0L then -1
+                                            else
+                                                let mutable found = -1
+                                                let mutable i = 0
+                                                while i < maxOpenAssets && found < 0 do
+                                                    if assetIds.[i] = handle && assetBufs.[i] <> noFrozenBuf then
+                                                        found <- i
+                                                    i <- i + 1
+                                                found
+
+                                        let findFreeAssetSlot () : int =
+                                            let mutable found = -1
+                                            let mutable i = 0
+                                            while i < maxOpenAssets && found < 0 do
+                                                if assetIds.[i] = 0L && assetBufs.[i] = noFrozenBuf then
+                                                    found <- i
+                                                i <- i + 1
+                                            found
+
+                                        let releaseAllAssets () : unit =
+                                            let mutable i = 0
+                                            while i < maxOpenAssets do
+                                                if assetBufs.[i] <> noFrozenBuf then
+                                                    bufFrozenRelease assetBufs.[i]
+                                                    assetBufs.[i] <- noFrozenBuf
+                                                assetIds.[i] <- 0L
+                                                i <- i + 1
+
+                                        let allocDualChecked (hintVa: int64) (pageCount: int) : Result<struct (int * int64), int64> =
+                                            if pageCount <= 0 || pageCount > dualHeadroomPages then
+                                                Error errInval
+                                            elif dualPagesUsed + pageCount > dualHeadroomPages then
+                                                Error errNoMem
+                                            else
+                                                let bytes = int64 pageCount * pageBytes64
+                                                let va = if hintVa = 0L then nextDualVa else hintVa
+                                                if (va &&& 4095L) <> 0L || va < 0L || va > maxCanonicalUserEnd - bytes then
+                                                    Error errInval
+                                                else
+                                                    match allocDualRegion sb va pageCount with
+                                                    | Error e -> Error (mapSandboxErr e)
+                                                    | Ok regionId ->
+                                                        dualRegionIds.Add regionId
+                                                        dualPagesUsed <- dualPagesUsed + pageCount
+                                                        let allocEnd = va + bytes
+                                                        if allocEnd > nextDualVa then
+                                                            nextDualVa <- allocEnd
+                                                        Ok (struct (regionId, va))
 
                                         let allocHeap (pageCount: int) (perm: PagePerm) : int64 =
                                             if pageCount <= 0 || pageCount > heapPoolPages then
                                                 errInval
                                             elif perm = ExecRead then
-                                                let va = nextDualVa
-                                                match allocDualRegion sb va pageCount with
-                                                | Ok _ ->
-                                                    nextDualVa <- va + int64 pageCount * pageBytes64
-                                                    va
-                                                | Error e -> mapSandboxErr e
+                                                match allocDualChecked 0L pageCount with
+                                                | Ok (struct (_, va)) -> va
+                                                | Error err -> err
                                             else
                                                 let mutable found = -1
                                                 let mutable start = 0
@@ -542,26 +669,167 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                 elif rax = sysPkgOpenAsset then
                                                     if rdi <> pkgCapHandle then
                                                         errPerm
+                                                    elif r10 = 0L then
+                                                        errInval
                                                     else
-                                                        match Packages.resolve pkgGrant "pal-test" with
-                                                        | Packages.Err Packages.Revoked -> errRevoked
-                                                        | Packages.Err _ -> errNoEnt
-                                                        | Packages.Ok view ->
-                                                            match Packages.openAsset view "hello.txt" with
+                                                        let slot = findFreeAssetSlot ()
+                                                        if slot < 0 then
+                                                            errNoMem
+                                                        else
+                                                            match Packages.resolve pkgGrant "pal-test" with
                                                             | Packages.Err Packages.Revoked -> errRevoked
                                                             | Packages.Err _ -> errNoEnt
-                                                            | Packages.Ok data ->
-                                                                if not (bytesEqual data expectedAsset) then
-                                                                    errNoEnt
+                                                            | Packages.Ok view ->
+                                                                match Packages.openAsset view "hello.txt" with
+                                                                | Packages.Err Packages.Revoked -> errRevoked
+                                                                | Packages.Err _ -> errNoEnt
+                                                                | Packages.Ok data ->
+                                                                    if not (bytesEqual data expectedAsset) then
+                                                                        errNoEnt
+                                                                    else
+                                                                        let frozen = freezeAssetBytes data
+                                                                        if frozen = noFrozenBuf then
+                                                                            errNoMem
+                                                                        else
+                                                                            let szBuf = Array.zeroCreate<byte> 8
+                                                                            putI64LE szBuf 0 (int64 data.Length)
+                                                                            match writeGuest sb r10 szBuf 0 8 with
+                                                                            | Error e ->
+                                                                                bufFrozenRelease frozen
+                                                                                mapSandboxErr e
+                                                                            | Ok () ->
+                                                                                let handle = nextAssetId
+                                                                                if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
+                                                                                    nextAssetId <- nextAssetId + 1L
+                                                                                assetIds.[slot] <- handle
+                                                                                assetBufs.[slot] <- frozen
+                                                                                sawPkgVerified <- true
+                                                                                putS "[PAL-PROBE] Packages/1 hello.txt opened as FrozenBuf\n"
+                                                                                handle
+                                                elif rax = sysPkgReadAsset then
+                                                    if rdi <= 0L || rsi < 0L || r10 < 0L || r10 > maxAssetReadBytes then
+                                                        errInval
+                                                    elif r10 > 0L && rdx = 0L then
+                                                        errInval
+                                                    else
+                                                        let slot = findAssetSlot rdi
+                                                        if slot < 0 then
+                                                            errNoEnt
+                                                        else
+                                                            let fb = assetBufs.[slot]
+                                                            let total = bufFrozenLength fb
+                                                            if total < 0 then
+                                                                errNoEnt
+                                                            elif rsi > int64 total then
+                                                                errInval
+                                                            else
+                                                                let avail = int64 total - rsi
+                                                                let toRead = if r10 < avail then int r10 else int avail
+                                                                if toRead = 0 then
+                                                                    0L
                                                                 else
-                                                                    let szBuf = Array.zeroCreate<byte> 8
-                                                                    putI64LE szBuf 0 (int64 data.Length)
-                                                                    match writeGuest sb r10 szBuf 0 8 with
-                                                                    | Error e -> mapSandboxErr e
-                                                                    | Ok () ->
-                                                                        sawPkgVerified <- true
-                                                                        putS "[PAL-PROBE] Packages/1 hello.txt verified (from-packages-1)\n"
-                                                                        1L
+                                                                    let outBuf = Array.zeroCreate<byte> toRead
+                                                                    let mutable copyOk = true
+                                                                    let mutable k = 0
+                                                                    while k < toRead && copyOk do
+                                                                        let v = bufFrozenRd8 fb ((int rsi + k) * 1<bytes>)
+                                                                        if v < 0 then
+                                                                            copyOk <- false
+                                                                        else
+                                                                            outBuf.[k] <- byte (v &&& 0xFF)
+                                                                            k <- k + 1
+                                                                    if not copyOk then
+                                                                        errNoEnt
+                                                                    else
+                                                                        match writeGuest sb rdx outBuf 0 toRead with
+                                                                        | Error e -> mapSandboxErr e
+                                                                        | Ok () -> int64 toRead
+                                                elif rax = sysPkgCloseAsset then
+                                                    if rdi <= 0L then
+                                                        errInval
+                                                    else
+                                                        let slot = findAssetSlot rdi
+                                                        if slot < 0 then
+                                                            errNoEnt
+                                                        else
+                                                            bufFrozenRelease assetBufs.[slot]
+                                                            assetBufs.[slot] <- noFrozenBuf
+                                                            assetIds.[slot] <- 0L
+                                                            sawPkgReadClosed <- true
+                                                            0L
+                                                elif rax = sysAllocDualCode then
+                                                    if rsi <= 0L || rsi > int64 dualHeadroomPages || rdx = 0L then
+                                                        errInval
+                                                    else
+                                                        let zeroBuf = Array.zeroCreate<byte> 8
+                                                        match writeGuest sb rdx zeroBuf 0 8 with
+                                                        | Error e -> mapSandboxErr e
+                                                        | Ok () ->
+                                                            match allocDualChecked rdi (int rsi) with
+                                                            | Error err -> err
+                                                            | Ok (struct (regionId, va)) ->
+                                                                let vaBuf = Array.zeroCreate<byte> 8
+                                                                putI64LE vaBuf 0 va
+                                                                match writeGuest sb rdx vaBuf 0 8 with
+                                                                | Error e -> mapSandboxErr e
+                                                                | Ok () -> int64 regionId
+                                                elif rax = sysWriteDualCode then
+                                                    let maxDualBytes = int64 dualHeadroomPages * pageBytes64
+                                                    if rdi < 0L || rdi > 0x7FFFFFFFL || rsi < 0L || r10 < 0L then
+                                                        errInval
+                                                    elif r10 > maxDualBytes || rsi > maxDualBytes - r10 then
+                                                        errInval
+                                                    elif r10 > 0L && rdx = 0L then
+                                                        errInval
+                                                    else
+                                                        let rid = int rdi
+                                                        if not (isTrackedDualRegion rid) then
+                                                            errAcces
+                                                        elif r10 = 0L then
+                                                            match writeDualCode sb rid (int rsi) [||] with
+                                                            | Ok () -> 0L
+                                                            | Error e -> mapSandboxErr e
+                                                        else
+                                                            let codeLen = int r10
+                                                            let codeBuf = Array.zeroCreate<byte> codeLen
+                                                            match readGuest sb rdx codeBuf 0 codeLen with
+                                                            | Error e -> mapSandboxErr e
+                                                            | Ok () ->
+                                                                match writeDualCode sb rid (int rsi) codeBuf with
+                                                                | Ok () -> 0L
+                                                                | Error e -> mapSandboxErr e
+                                                elif rax = sysSealCodeRx then
+                                                    if rdi < 0L || rdi > 0x7FFFFFFFL then
+                                                        errInval
+                                                    else
+                                                        let rid = int rdi
+                                                        if not (isTrackedDualRegion rid) then
+                                                            errAcces
+                                                        else
+                                                            match sealRegionRx sb rid with
+                                                            | Ok () ->
+                                                                sawDualJitSealed <- true
+                                                                putS "[PAL-PROBE] DualCodeWx region sealed to immutable CodeRx\n"
+                                                                0L
+                                                            | Error e -> mapSandboxErr e
+                                                elif rax = sysWriteLog then
+                                                    if rdi <> logCapHandle then
+                                                        errPerm
+                                                    elif rdx < 0L || rdx > maxLogWriteBytes then
+                                                        errInval
+                                                    elif rdx = 0L then
+                                                        0L
+                                                    elif rsi = 0L then
+                                                        errInval
+                                                    else
+                                                        let logLen = int rdx
+                                                        let logBuf = Array.zeroCreate<byte> logLen
+                                                        match readGuest sb rsi logBuf 0 logLen with
+                                                        | Error e -> mapSandboxErr e
+                                                        | Ok () ->
+                                                            emitSanitizedLog logBuf logLen
+                                                            sawLogWrite <- true
+                                                            rdx
                                                 elif rax = sysExit then
                                                     guestExited <- true
                                                     exitCode <- rdi
@@ -599,6 +867,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                 | Killed ->
                                                     killedInfo <- true
 
+                                        releaseAllAssets ()
                                         revokeDomain root
 
                                         match faultInfo with
@@ -620,7 +889,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             failCode "step limit reached lastSys" lastSyscall
                                         | None when exitCode <> 0L ->
                                             failCode "guest exited non-zero" exitCode
-                                        | None when seenMask <> 0x1FFF ->
+                                        | None when seenMask <> allSyscallsMask ->
                                             putS "[PAL-PROBE] FAIL: missing syscalls mask=0x"
                                             putxL (int64 seenMask)
                                             nl ()
@@ -628,8 +897,14 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             fail "#PF upcall was not triggered"
                                         | None when not sawPkgVerified ->
                                             fail "Packages/1 asset verification did not run"
+                                        | None when not sawPkgReadClosed ->
+                                            fail "Packages/1 asset handle close did not run"
+                                        | None when not sawDualJitSealed ->
+                                            fail "DualCodeWx seal to CodeRx did not run"
+                                        | None when not sawLogWrite ->
+                                            fail "capability log write did not run"
                                         | None ->
-                                            putS "[PAL-PROBE] ALL 13 syscalls exercised in "
+                                            putS "[PAL-PROBE] ALL 19 syscalls exercised in "
                                             putd steps
                                             putS " steps\n"
                                             putS "[PAL-PROBE] ALL PASS\n"

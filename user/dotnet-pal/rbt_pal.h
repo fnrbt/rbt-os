@@ -28,6 +28,16 @@ extern "C" {
 #define RBT_SYS_GET_RANDOM            0x100BL
 #define RBT_SYS_PKG_OPEN_ASSET        0x100CL
 #define RBT_SYS_EXIT                  0x100DL
+#define RBT_SYS_ALLOC_DUAL_CODE       0x100EL
+#define RBT_SYS_WRITE_DUAL_CODE       0x100FL
+#define RBT_SYS_SEAL_CODE_RX          0x1010L
+#define RBT_SYS_PKG_READ_ASSET        0x1011L
+#define RBT_SYS_PKG_CLOSE_ASSET       0x1012L
+#define RBT_SYS_WRITE_LOG             0x1013L
+
+/* Default initial capability handles passed to the guest sandbox. */
+#define RBT_PAL_PKG_CAP_DEFAULT       1ULL
+#define RBT_PAL_LOG_CAP_DEFAULT       2ULL
 
 /* Per-page protection flags matching UmSandbox.PagePerm (strictly NO RWX). */
 #define RBT_PROT_NOACCESS             0U
@@ -93,6 +103,29 @@ int rbt_pal_get_random(void *buf, size_t len);
  * Never accepts ambient filesystem paths.
  */
 int64_t rbt_pal_pkg_open_asset(uint64_t pkg_cap, uint64_t hash_hi, uint64_t hash_lo, uint64_t *out_size);
+
+/* Read a slice from an opened Packages/1 FrozenBuf asset handle with
+ * overflow-free bounds checks. Returns bytes read (0 at EOF) or -1 on error.
+ */
+int64_t rbt_pal_pkg_read_asset(int64_t asset_handle, uint64_t offset, void *dst, size_t len);
+
+/* Close an opened Packages/1 asset handle and release its FrozenBuf grant.
+ * Subsequent reads/closes on the stale handle fail with RBT_ENOENT/RBT_EINVAL.
+ */
+int rbt_pal_pkg_close_asset(int64_t asset_handle);
+
+/* Dynamic W^X JIT code generation (backed by UmSandbox dual-view regions).
+ * Ring-3 PTEs remain strictly RX; writes go through the kernel RW alias until
+ * rbt_pal_seal_code_rx performs a one-way transition to immutable CodeRx.
+ */
+int64_t rbt_pal_alloc_dual_code(uint64_t hint_va, size_t page_count, uint64_t *out_va);
+int rbt_pal_write_dual_code(int64_t region_id, uint64_t offset, const void *src, size_t len);
+int rbt_pal_seal_code_rx(int64_t region_id);
+
+/* Bounded capability log write (zero ambient stdout).
+ * Returns bytes written on success, or -1 with errno set on error.
+ */
+int64_t rbt_pal_write_log(uint64_t log_cap, const void *buf, size_t len);
 
 /* Terminate the current sandbox. */
 _Noreturn void rbt_pal_exit(int64_t code);

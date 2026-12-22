@@ -31,7 +31,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 gcc "${flags[@]}" -c "$here/rbt_pal.c" -o "$tmp/rbt_pal.o"
+gcc "${flags[@]}" -c "$here/sys_native_rbt.c" -o "$tmp/sys_native_rbt.o"
 gcc "${flags[@]}" -c "$here/test_pal_guest.c" -o "$tmp/test_pal_guest.o"
 ld -static -z max-page-size=4096 -T "$here/pal.ld" \
-    -o "$tmp/test_pal_guest.elf" "$tmp/test_pal_guest.o" "$tmp/rbt_pal.o"
+    -o "$tmp/test_pal_guest.elf" "$tmp/test_pal_guest.o" "$tmp/sys_native_rbt.o" "$tmp/rbt_pal.o"
 install -m 0755 "$tmp/test_pal_guest.elf" "$out"
