@@ -3946,5 +3946,213 @@ check "w25 sim: usbMscBulk fails slot with XHCI_CC_GONE on null epCtx or invalid
     r2 = XHCI_CC_GONE && f2.Value &&
     r3 = CC_SUCCESS && not f3.Value)
 
+// ---- Wave 26: AHCI sector/S3/COMRESET, NVMe torn-CAP/admin, HDA ring-stop/GCAP, xHCI handoff/cap/EP0 hardening ----
+let private ahciLogicalSectorSize (w106: int) (wordsPerSec: int) : int =
+    if (w106 &&& 0xC000) = 0x4000 && (w106 &&& 0x1000) <> 0 then
+        if wordsPerSec <= 0 || wordsPerSec > 0x3FFFFFFF then 0 else wordsPerSec * 2
+    else 512
+
+let private nvmeCapDisconnected (cap: int64) : bool =
+    isOnes32 (int cap) || isOnes32 (int (cap >>> 32))
+
+let private hdaRingStopped (ctl: int) : bool =
+    ctl <> 0xFF && not (isOnes32 ctl) && (ctl &&& 2) = 0
+
+let private hdaGcapValid (gcap: int) : bool =
+    gcap <> 0xFFFF && not (isOnes32 gcap) && ((gcap >>> 8) &&& 0xFF) <> 0
+
+let private xhciCapHeaderValid (capLen: int) (hcsParams1: int) (dbOff: int) (rtsOff: int) : bool =
+    let maxSlots = hcsParams1 &&& 0xFF
+    let maxPorts = (hcsParams1 >>> 24) &&& 0xFF
+    capLen >= 0x20 && maxSlots > 0 && maxPorts > 0 &&
+    (dbOff &&& ~~~3) >= capLen && (rtsOff &&& ~~~0x1F) >= capLen
+
+check "w26 source sync: ahciLogicalSectorSize and ahciIdentify" (
+    containsBlock "os/ahci.fs" """let ahciLogicalSectorSize (w106: int) (wordsPerSec: int) : int =
+    if (w106 &&& 0xC000) = 0x4000 && (w106 &&& 0x1000) <> 0 then
+        if wordsPerSec <= 0 || wordsPerSec > 0x3FFFFFFF then 0 else wordsPerSec * 2
+    else 512""" &&
+    containsBlock "os/ahci.fs" "            let lss = ahciLogicalSectorSize w106 (kRd32 buf 234<bytes>)")
+
+check "w26 source sync: ahciRecover guards PxSERR write on disconnect" (
+    containsBlock "os/ahci.fs" "        if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)")
+
+check "w26 source sync: ahciPowerStart guards CAP and PI disconnect" (
+    containsBlock "os/ahci.fs" """    let cap = hbaR h 0<regoff>
+    if isOnes32 cap then kernelPanic "S3 AHCI controller disconnected"
+    ahSet h AH_S64 ((cap >>> 31) &&& 1)""" &&
+    containsBlock "os/ahci.fs" """    let pi = hbaR h 0x0C<regoff>
+    if isOnes32 pi then kernelPanic "S3 AHCI controller disconnected"
+    ahSet h AH_PI pi""")
+
+check "w26 source sync: nvmeCapDisconnected used in nvmeIdCtrl and nvmeInitCtrl" (
+    containsBlock "os/nvme.fs" """let nvmeCapDisconnected (cap: int64) : bool =
+    isOnes32 (int cap) || isOnes32 (int (cap >>> 32))""" &&
+    containsBlock "os/nvme.fs" """        let cap = nvmeR64 c 0
+        if nvmeCapDisconnected cap then
+            nvmeLog c "controller disconnected during Identify Controller\n"
+            0""" &&
+    containsBlock "os/nvme.fs" """let nvmeInitCtrl (c: KPtr) (test: bool) =
+    let cap = nvmeR64 c 0
+    if nvmeCapDisconnected cap then
+        nvmeLog c "controller disconnected\n"
+        0""")
+
+check "w26 source sync: nvmeAdmin short-circuits on CFS or disconnect" (
+    containsBlock "os/nvme.fs" """let nvmeAdmin (c: KPtr) (opc: int) (nsid: int) (prp1: DmaAddr) (cdw10: int) (cdw11: int) =
+    if nvmeCfs c <> 0 then
+        ncSet c NC_ADMIN_BAD 1
+        -1""")
+
+check "w26 source sync: hdaRingStopped and hdaGcapValid helpers and call sites" (
+    containsBlock "os/hda.fs" """let hdaRingStopped (ctl: int) : bool =
+    ctl <> 0xFF && not (isOnes32 ctl) && (ctl &&& 2) = 0""" &&
+    containsBlock "os/hda.fs" """let hdaGcapValid (gcap: int) : bool =
+    gcap <> 0xFFFF && not (isOnes32 gcap) && ((gcap >>> 8) &&& 0xFF) <> 0""" &&
+    containsBlock "os/hda.fs" "        if not (hdaRingStopped cctl) then 0" &&
+    containsBlock "os/hda.fs" "                if not (hdaRingStopped rctl) then 0" &&
+    containsBlock "os/hda.fs" "            let stopped = hdaRingStopped ctl" &&
+    containsBlock "os/hda.fs" "    if not (hdaGcapValid gcap) then")
+
+check "w26 source sync: xhciBiosHandoff guards 0xFF wait and all-ones USBLEGCTLSTS" (
+    containsBlock "os/xhci.fs" """            let mutable owned = regRd8 cap 2<regoff>
+            while not (deadlinePassed deadline) && owned <> 0xFF && (owned &&& 1) <> 0 do
+                cpuRelax ()
+                owned <- regRd8 cap 2<regoff>
+            if owned <> 0xFF then""" &&
+    containsBlock "os/xhci.fs" """                let ctl = regRd32 cap 4<regoff>
+                if not (isOnes32 ctl) then
+                    let keep = ctl &&& ((7 <<< 1) ||| (0xFF <<< 5) ||| (7 <<< 17))
+                    regWr32 cap 4<regoff> (keep ||| (7 <<< 29))""")
+
+check "w26 source sync: xhciCapHeaderValid and xhciInit check" (
+    containsBlock "os/xhci.fs" """let xhciCapHeaderValid (capLen: int) (hcsParams1: int) (dbOff: int) (rtsOff: int) : bool =
+    let maxSlots = hcsParams1 &&& 0xFF
+    let maxPorts = (hcsParams1 >>> 24) &&& 0xFF
+    capLen >= 0x20 && maxSlots > 0 && maxPorts > 0 &&
+    (dbOff &&& ~~~3) >= capLen && (rtsOff &&& ~~~0x1F) >= capLen""" &&
+    containsBlock "os/xhci.fs" "    if not (xhciCapHeaderValid capLen hcsParams1 dbOff rtsOff) then\n        failwith \"xhci: invalid capability header\"")
+
+check "w26 source sync: xhciControlXfer validates EP0 ring before submit" (
+    containsBlock "os/xhci.fs" """    let dci = 1
+    let ring0 = usbCeRing hc slot dci
+    if not (dmaBufValid ring0) then
+        xhciFailSlot hc slot
+        putS "[XHCI] controller disconnected during control submit\n"
+        XHCI_CC_GONE""")
+
+check "w26 pure: ahciLogicalSectorSize rejects overflow and non-positive values" (
+    ahciLogicalSectorSize 0 0 = 512 &&
+    ahciLogicalSectorSize 0x4000 0 = 512 &&
+    ahciLogicalSectorSize 0x5000 256 = 512 &&
+    ahciLogicalSectorSize 0x5000 2048 = 4096 &&
+    ahciLogicalSectorSize 0x5000 0 = 0 &&
+    ahciLogicalSectorSize 0x5000 -1 = 0 &&
+    ahciLogicalSectorSize 0x5000 (int 0x80000100u) = 0 &&
+    ahciLogicalSectorSize 0x5000 0x40000100 = 0 &&
+    ahciLogicalSectorSize 0x5000 0x3FFFFFFF = 0x7FFFFFFE)
+
+check "w26 pure: nvmeCapDisconnected catches full and torn all-ones reads" (
+    nvmeCapDisconnected -1L &&
+    nvmeCapDisconnected 0x00000000FFFFFFFFL &&
+    nvmeCapDisconnected -4294967296L &&
+    nvmeCapDisconnected 0x00002001FFFFFFFFL &&
+    nvmeCapDisconnected (0xFFFFFFFFL <<< 32 ||| 0x0000003FL) &&
+    not (nvmeCapDisconnected 0x00000020000103FFL) &&
+    not (nvmeCapDisconnected 0L))
+
+check "w26 pure: hdaRingStopped and hdaGcapValid handle disconnect and invalid values" (
+    hdaRingStopped 0x00 &&
+    hdaRingStopped 0x01 &&
+    not (hdaRingStopped 0x02) &&
+    not (hdaRingStopped 0x03) &&
+    not (hdaRingStopped 0xFF) &&
+    not (hdaRingStopped -1) &&
+    not (hdaGcapValid 0xFFFF) &&
+    not (hdaGcapValid -1) &&
+    not (hdaGcapValid 0x0001) &&
+    hdaGcapValid 0x4401 &&
+    hdaGcapValid 0x0100 &&
+    hdaGcapValid 0x1000)
+
+check "w26 pure: xhciCapHeaderValid rejects short caplen, zero slots/ports, and overlapping offsets" (
+    xhciCapHeaderValid 0x40 ((8 <<< 24) ||| 64) 0x2000 0x1000 &&
+    xhciCapHeaderValid 0x20 ((1 <<< 24) ||| 1) 0x20 0x20 &&
+    not (xhciCapHeaderValid 0x1F ((8 <<< 24) ||| 64) 0x2000 0x1000) &&
+    not (xhciCapHeaderValid 0x40 ((8 <<< 24) ||| 0) 0x2000 0x1000) &&
+    not (xhciCapHeaderValid 0x40 ((0 <<< 24) ||| 64) 0x2000 0x1000) &&
+    not (xhciCapHeaderValid 0x40 ((8 <<< 24) ||| 64) 0x3F 0x1000) &&
+    not (xhciCapHeaderValid 0x40 ((8 <<< 24) ||| 64) 0x2000 0x3F) &&
+    not (xhciCapHeaderValid 0x40 ((8 <<< 24) ||| 64) -2147483648 0x1000) &&
+    not (xhciCapHeaderValid 0x40 ((8 <<< 24) ||| 64) 0x2000 -2147483648))
+
+check "w26 sim: ahciRecover skips PxSERR write on disconnect" (
+    let simSerr (serr: int) =
+        not (isOnes32 serr)
+    not (simSerr -1) && simSerr 0 && simSerr 0x04050002)
+
+check "w26 sim: ahciPowerStart rejects all-ones CAP and PI" (
+    let simPowerStart (cap: int) (pi: int) (port: int) =
+        if isOnes32 cap then -1
+        elif ((cap >>> 31) &&& 1) = 0 then -2
+        elif isOnes32 pi then -3
+        elif port < 0 || port >= 32 || (pi &&& (1 <<< port)) = 0 then -4
+        else 0
+    simPowerStart -1 1 0 = -1 &&
+    simPowerStart 0x00000000 1 0 = -2 &&
+    simPowerStart 0x80000000 -1 0 = -3 &&
+    simPowerStart 0x80000000 0x01 1 = -4 &&
+    simPowerStart 0x80000000 0x01 0 = 0)
+
+check "w26 sim: nvmeAdmin short-circuits without doorbell on CFS or disconnect" (
+    let simAdmin (csts: int) =
+        if isOnes32 csts || (csts &&& 2) <> 0 then struct (-1, true, false)
+        else struct (0, false, true)
+    simAdmin -1 = struct (-1, true, false) &&
+    simAdmin 2 = struct (-1, true, false) &&
+    simAdmin 3 = struct (-1, true, false) &&
+    simAdmin 1 = struct (0, false, true))
+
+check "w26 sim: hdaSetupCorbRirb fails closed if CORB or RIRB fails to stop" (
+    let simCorbRirb (cctl: int) (rp1: int) (rp2: int) (rctl: int) (gctl: int) =
+        if not (hdaRingStopped cctl) then 0
+        elif not (hdaCorbRstOk rp1 true) then 0
+        elif not (hdaCorbRstOk rp2 false) then 0
+        elif not (hdaRingStopped rctl) then 0
+        elif isOnes32 gctl then 0
+        else 1
+    simCorbRirb 0x02 0x8000 0 0 0 = 0 &&
+    simCorbRirb 0xFF 0x8000 0 0 0 = 0 &&
+    simCorbRirb 0 0x8000 0 0x02 0 = 0 &&
+    simCorbRirb 0 0x8000 0 0xFF 0 = 0 &&
+    simCorbRirb 0 0x8000 0 0 -1 = 0 &&
+    simCorbRirb 0 0x8000 0 0 0x101 = 1)
+
+check "w26 sim: xhciBiosHandoff aborts cleanly on 0xFF owned or all-ones ctl" (
+    let simHandoff (owned: int) (ctl: int) =
+        if owned = 0xFF then struct (false, false)
+        else
+            let wroteForce = (owned &&& 1) <> 0
+            let wroteCtl = not (isOnes32 ctl)
+            struct (wroteForce, wroteCtl)
+    simHandoff 0xFF 0 = struct (false, false) &&
+    simHandoff 0x01 -1 = struct (true, false) &&
+    simHandoff 0x01 0 = struct (true, true) &&
+    simHandoff 0x00 -1 = struct (false, false) &&
+    simHandoff 0x00 0 = struct (false, true))
+
+check "w26 sim: xhciControlXfer fails slot with XHCI_CC_GONE on invalid EP0 ring" (
+    let simCtrlSubmit (slotFailed: bool ref) (ringValid: bool) =
+        if not ringValid then
+            slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let f1 = ref false
+    let r1 = simCtrlSubmit f1 false
+    let f2 = ref false
+    let r2 = simCtrlSubmit f2 true
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = CC_SUCCESS && not f2.Value)
+
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

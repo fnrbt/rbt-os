@@ -117,6 +117,10 @@ let nvmeCstsState (st: int) (want: int) : int =
 let nvmeCstsFatal (st: int) : bool =
     isOnes32 st || (st &&& 2) <> 0
 
+// Detect full or torn (half all-ones) disconnect on 64-bit NVMe CAP reads.
+let nvmeCapDisconnected (cap: int64) : bool =
+    isOnes32 (int cap) || isOnes32 (int (cap >>> 32))
+
 // CC transition check for disable: -1 = disconnected, 1 = clear CC.EN, 0 = already disabled
 let nvmeCcDisableAction (cc: int) : int =
     if isOnes32 cc then -1
@@ -187,16 +191,20 @@ let nvmeAdminWait (c: KPtr) =
 
 // Submit one admin command and wait. cdw10..12 given; returns status.
 let nvmeAdmin (c: KPtr) (opc: int) (nsid: int) (prp1: DmaAddr) (cdw10: int) (cdw11: int) =
-    let tail = ncGet c NC_ASQT
-    let sqe = kAdd (ncPtr c NC_ASQ) ((tail * 64) * 1<bytes>)
-    nvmeSqeFill sqe opc tail nsid prp1 (dmaOfDevice 0L)
-    kWr32 sqe 40<bytes> cdw10
-    kWr32 sqe 44<bytes> cdw11
-    let nt = nvmeNextIdx tail nvmeAqDepth
-    ncSet c NC_ASQT nt
-    dmaWmb ()
-    nvmeW32 c (nvmeSqDb c 0) nt
-    nvmeAdminWait c
+    if nvmeCfs c <> 0 then
+        ncSet c NC_ADMIN_BAD 1
+        -1
+    else
+        let tail = ncGet c NC_ASQT
+        let sqe = kAdd (ncPtr c NC_ASQ) ((tail * 64) * 1<bytes>)
+        nvmeSqeFill sqe opc tail nsid prp1 (dmaOfDevice 0L)
+        kWr32 sqe 40<bytes> cdw10
+        kWr32 sqe 44<bytes> cdw11
+        let nt = nvmeNextIdx tail nvmeAqDepth
+        ncSet c NC_ASQT nt
+        dmaWmb ()
+        nvmeW32 c (nvmeSqDb c 0) nt
+        nvmeAdminWait c
 
 let nvmeIdentify (c: KPtr) (cns: int) (nsid: int) =
     nvmeAdmin c 0x06 nsid (ncDma c NC_IDBUF_DMA) cns 0
@@ -319,7 +327,7 @@ let nvmeIdCtrl (c: KPtr) =
         0
     else
         let cap = nvmeR64 c 0
-        if cap = -1L then
+        if nvmeCapDisconnected cap then
             nvmeLog c "controller disconnected during Identify Controller\n"
             0
         else
@@ -713,7 +721,7 @@ let nvmeStart (c: KPtr) (test: bool) =
 // Full controller init. Returns 1 if usable.
 let nvmeInitCtrl (c: KPtr) (test: bool) =
     let cap = nvmeR64 c 0
-    if cap = -1L then
+    if nvmeCapDisconnected cap then
         nvmeLog c "controller disconnected\n"
         0
     else

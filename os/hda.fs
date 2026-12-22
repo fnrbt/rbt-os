@@ -286,17 +286,33 @@ let hdaCorbRstOk (rp: int) (wantSet: bool) : bool =
 let hdaSdSrstOk (ctl: int) (wantSet: bool) : bool =
     ctl <> 0xFF && not (isOnes32 ctl) && ((ctl &&& 1) <> 0) = wantSet
 
+// Pure HDA stop check for CORBCTL.CORBRUN / RIRBCTL.RIRBDMAEN / SDnCTL.RUN (bit 1): 0xFF = disconnected.
+let hdaRingStopped (ctl: int) : bool =
+    ctl <> 0xFF && not (isOnes32 ctl) && (ctl &&& 2) = 0
+
+// Pure HDA GCAP check: rejects 0xFFFF/all-ones disconnect and controllers with zero ISS+OSS streams.
+let hdaGcapValid (gcap: int) : bool =
+    gcap <> 0xFFFF && not (isOnes32 gcap) && ((gcap >>> 8) &&& 0xFF) <> 0
+
 let private hdaSetupCorbRirb (d: HdaState) () =
     if isOnes32 (hdaR32 d hdaGctl) then 0
     else
         let p = dmaBufDma d.Corb
         let r = dmaBufAt d.Corb 2048L<bytes>
-        // CORB: stop, 256 entries, reset RP
+        // CORB: stop, wait CORBRUN=0, 256 entries, reset RP
         hdaW8 d hdaCorbCtl 0
+        let mutable i = 0
+        let mutable cctl = regRd8 d.Bar hdaCorbCtl
+        while i < 100 && cctl <> 0xFF && (cctl &&& 2) <> 0 do
+            spinUs 10L<us>
+            cctl <- regRd8 d.Bar hdaCorbCtl
+            i <- i + 1
+        if not (hdaRingStopped cctl) then 0
+        else
         regWrDmaHalves d.Bar hdaCorbLo p
         hdaW8 d hdaCorbSize 2
         hdaW16 d hdaCorbRp 0x8000
-        let mutable i = 0
+        i <- 0
         let mutable rp = hdaR16 d hdaCorbRp
         while i < 100 && rp <> 0xFFFF && (rp &&& 0x8000) = 0 do
             spinUs 10L<us>
@@ -316,19 +332,27 @@ let private hdaSetupCorbRirb (d: HdaState) () =
                 hdaW16 d hdaCorbWp 0
                 d.CorbWpos <- 0
                 hdaW8 d hdaCorbCtl 2
-                // RIRB: 256 entries, reset WP, interrupt after every response
+                // RIRB: stop, wait RIRBDMAEN=0, 256 entries, reset WP, interrupt after every response
                 hdaW8 d hdaRirbCtl 0
-                regWrDmaHalves d.Bar hdaRirbLo r
-                hdaW16 d hdaRirbWp 0x8000
-                d.RirbRpos <- 0
-                hdaW16 d hdaRintCnt 1
-                hdaW8 d hdaRirbCtl 3
-                // GCTL.UNSOL gates the entire link, independently of each pin's tag.
-                let gctl = hdaR32 d hdaGctl
-                if isOnes32 gctl then 0
+                i <- 0
+                let mutable rctl = regRd8 d.Bar hdaRirbCtl
+                while i < 100 && rctl <> 0xFF && (rctl &&& 2) <> 0 do
+                    spinUs 10L<us>
+                    rctl <- regRd8 d.Bar hdaRirbCtl
+                    i <- i + 1
+                if not (hdaRingStopped rctl) then 0
                 else
-                    hdaW32 d hdaGctl (gctl ||| 0x100)
-                    1
+                    regWrDmaHalves d.Bar hdaRirbLo r
+                    hdaW16 d hdaRirbWp 0x8000
+                    d.RirbRpos <- 0
+                    hdaW16 d hdaRintCnt 1
+                    hdaW8 d hdaRirbCtl 3
+                    // GCTL.UNSOL gates the entire link, independently of each pin's tag.
+                    let gctl = hdaR32 d hdaGctl
+                    if isOnes32 gctl then 0
+                    else
+                        hdaW32 d hdaGctl (gctl ||| 0x100)
+                        1
 
 // Pure 256-entry CORB/RIRB pointer wrap and RIRBSTS clear-mask helpers.
 let hdaCorbNext (wpos: int) : int =
@@ -1044,7 +1068,7 @@ let private stStop (d: HdaState) (s: int) =
             let intctl = hdaR32 d hdaIntctl
             if not (isOnes32 intctl) then hdaW32 d hdaIntctl (intctl &&& ~~~(1 <<< stIndex d s))
             regWr8 b sdSts 0x1C
-            let stopped = (ctl &&& 2) = 0
+            let stopped = hdaRingStopped ctl
             if stopped then stCodecOn d s 0
             ts d (564 + s) (if stopped then 0 else 2)
             stFlushFill d s
@@ -1245,8 +1269,8 @@ let private hdaWireInterrupt (b: Bdf) =
 
 let private hdaInit (d: HdaState) () =
     let gcap = hdaR16 d hdaGcap
-    if gcap = 0xFFFF then
-        putS "[HDA] FAIL: controller disconnected\n"
+    if not (hdaGcapValid gcap) then
+        putS (if gcap = 0xFFFF then "[HDA] FAIL: controller disconnected\n" else "[HDA] FAIL: invalid GCAP (no streams)\n")
         0
     else
     d.Iss <- (gcap >>> 8) &&& 0xF
