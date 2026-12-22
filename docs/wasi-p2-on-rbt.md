@@ -6,10 +6,12 @@
 
 | WASI Interface | rbt-os Capability | Adapter / Backing | Enforcement |
 | :--- | :--- | :--- | :--- |
-| `wasi:cli/stdout` | `OutputSink` | `createCaptureSink` / `createCallbackSink` | Bounded byte quota (`Err NoSpc`), explicit grant required (`Err NoSys` when omitted) |
-| `wasi:cli/stderr` | `OutputSink` | `createCaptureSink` / `createCallbackSink` | Bounded byte quota (`Err NoSpc`), explicit grant required |
-| `wasi:clocks/monotonic-clock` | `ClockCap` | `Time.nowUs () * 1000L` (`kernelClockCap`) or injected callback | Read-only monotonic nanoseconds, zero raw `rdtsc` in guest or runtime |
+| `wasi:cli/stdout` | `OutputSink` | `createCaptureSink` / `createCallbackSink` / `ioGetStdoutStream` | Bounded byte quota (`Err NoSpc`), explicit grant required (`Err NoSys` when omitted) |
+| `wasi:cli/stderr` | `OutputSink` | `createCaptureSink` / `createCallbackSink` / `ioGetStderrStream` | Bounded byte quota (`Err NoSpc`), explicit grant required |
+| `wasi:clocks/monotonic-clock` | `ClockCap` | `Time.nowUs () * 1000L` (`kernelClockCap`) or injected callback; `ioClockSubscribeDuration` / `ioClockSubscribeInstant` | Read-only monotonic nanoseconds and overflow-free timer pollables, zero raw `rdtsc` in guest or runtime |
 | `wasi:clocks/wall-clock` | `ClockCap` | Explicit `wallBaseNs + monotonic` or injected callback | Explicit grant; no ambient RTC read |
+| `wasi:io/poll` | `IoPollable` | `ioSubscribeStream`, `ioClockSubscribeDuration`, `ioClockSubscribeInstant`, `ioPollableReady`, `ioPoll` | Generation-tagged pollable handles, bounded non-blocking `poll` (`1..maxPollables`), rejects stale handles/closed streams (`Err BadF`) and empty/oversized lists (`Err Inval`), cascading revocation on `revokeAll` |
+| `wasi:io/streams` | `IoInputStream` / `IoOutputStream` | `createMemInputStream`, `createSinkOutputStream`, `createRingPipe` | Generation-tagged stream handles, bounded chunk size (`maxStreamChunkBytes = 65536`), non-blocking read/write/skip/check-write/flush, stale use-after-close rejected (`Err BadF`), stream close invalidates derived pollables |
 | `wasi:random/random` | `RngCap` | Injected callback or explicit `deterministicRng seed` (SplitMix64) | Single-request cap (`maxRandomRequestBytes = 65536`), zero global entropy state |
 | `wasi:filesystem/types` | `FsCap` | `fsCapOfVfsScope` (`VfsScope.Grant`) or `createMemFsCap` | Strict subtree containment, rejects `..` / leading `/` / trailing `/` / `//` / `\` / NUL / control chars / segment > 56B / depth > 32, rejects symlinks (`Err Loop`), read-only attenuation (`Err Rofs`), byte + entry quotas (`Err NoSpc`), generation revocation (`Err Perm`) |
 | `wasi:sockets/tcp` | `NetCap` | Explicit `TcpSocketOps` + `TcpAllowRule[]` | Exact case-insensitive `host:port` allowlist checked *before* connect (`Err ConnRefused`), connection count + TX/RX byte quotas (`Err NoSpc`), cleanup callback on close/revoke |
@@ -47,18 +49,53 @@ Modern toolchains increasingly target WASI Preview 2 directly because Preview 2 
 - **Zig** (`-Dtarget=wasm32-wasi`): Zig's `std.fs.Dir` is already capability-oriented (`dir.openFile(...)` relative to a preopened handle), matching `fsOpen` 1-to-1.
 - **C# / NativeAOT-LLVM** (`wasi-wasm`): .NET's BCL WASI PAL maps `Console.Out`, `Stopwatch`, `RandomNumberGenerator`, and `FileStream` onto the same `Host` capabilities, while `rbt:cap/fonts` and `rbt:cap/kv` expose native `rbt-os` services cleanly without smuggling them through fake `/dev/*` files.
 
-## Future WIT Component-Model Canonical ABI Work
+## Component-Model Binary Parser (Layer `0x0d`)
 
-The current `os/wasi_p2.fs` implements a direct core-Wasm ABI (packed 64-bit generation handles, explicit `(offset, len)` slices, and `i32`/`i64` scalar returns) suitable for freestanding bare-metal execution in `rbtc --kernel`. Planned next steps for full `wasm32-wasip2` component binaries:
+`os/wasi_p2.fs` detects and parses WebAssembly Component Model binaries directly without external dependencies or host recursion:
 
-1. **Component binary parser (layer `0x0d`)**: Decode nested core modules, component type/instance sections, and `canon lift` / `canon lower` declarations.
-2. **Canonical ABI memory adapter**: Support guest-exported `cabi_realloc`, `retptr` multi-value lowering, UTF-8 string validation, and typed `list<T>` / `result<T, E>` / `variant` lifting/lowering.
-3. **`wasi:io/poll` & streams**: Connect `input-stream` / `output-stream` / `pollable` resources directly to `rbt-os` ring events and `Time.Deadline` without busy-polling or POSIX `select`/`epoll`.
-4. **TCP kernel backend**: Wire `NetCap.Ops` to `os/tcp.fs` / `os/netsvc.fs` via scoped IPC channels once an app manifest grants explicit `host:port` rules.
-5. **AOT compilation**: Lower validated core Wasm modules into native x86-64 RBO images (extending `user/wasm/lower.mjs`) for hot-path guests running inside ring-3 `UmSandbox` or ring-0 isolated `Box` slots.
+- **Preamble**: `0x00 0x61 0x73 0x6d 0x0d 0x00 0x01 0x00` (`isComponentBinary`).
+- **Sections decoded**:
+  - `0` (`custom`): bounded skipping (`maxCustomSectionBytes = 65536`) with strict UTF-8 name validation.
+  - `1` (`core:module`): validated via `parseWasmModule` (`maxComponentCoreModules = 8`).
+  - `4` (`component`): nested component binaries traversed with an explicit bounded stack (`maxComponentDepth = 4`, zero host recursion; deeper nesting fails closed with `Err Overflow`).
+  - `7` (`type`): primitives, `func` (`0x40`), `list` (`0x70`), `option` (`0x6B`), `result` (`0x6A`), `own` (`0x69`), `borrow` (`0x68`), `tuple` (`0x6E`), `record` (`0x72`), `flags` (`0x6D`), `enum` (`0x6C`), `variant` (`0x71`), and `resource` (`0x3F`).
+  - `8` (`canon`): `canon lift` (`0x00 0x00`), `canon lower` (`0x01 0x00`), `resource.new` (`0x02`), `resource.drop` (`0x03`), `resource.rep` (`0x04`), and canonical options (`utf8`, `utf16`, `compact-utf16`, `memory`, `realloc`, `post-return`).
+  - `10` (`import`) & `11` (`export`): plain and interface names (with `@version` stripping during capability matching), strict UTF-8 validation, and exact section boundary checks (trailing garbage rejected).
+- **Fail-closed pre-execution checks (`parseComponent`, `validateComponentForHost`, `runComponent`)**:
+  - Rejects malformed section lengths, overflowing LEB128 encodings (including 5th-byte `u32` overflow bits), truncation, invalid UTF-8 names, unsupported structural sections (`Err NoSys`), and excessive nesting depth (`Err Overflow`).
+  - Validates every component import and every embedded core-module import against the `Host`'s explicit capability grants (`isGrantedComponentImport`, `isGrantedCoreImport`) *before* executing a single core module instruction.
+
+## Canonical ABI Memory Adapter
+
+`os/wasi_p2.fs` implements a pure-F#, zero-host-recursion Canonical ABI memory adapter with overflow-free `int64` pointer arithmetic:
+
+- **`cabi_realloc`**:
+  - `cabiAllocOfInstance`: invokes a guest module's real exported `cabi_realloc(oldPtr, oldSize, align, newSize) -> ptr` via `instantiateModule` / `callInstanceFunc`, enforcing power-of-2 alignment (`1..16`), bounded fuel, and overflow-free slice validation (`cabiAllocValidatePtr`) on every returned pointer.
+  - `createCabiBump` / `cabiBumpRealloc` / `cabiAllocOfBump`: explicit bounded bump-adapter inside a guest memory region with overflow-free `int64` checks and grow-and-copy semantics.
+- **Strict RFC 3629 UTF-8** (`validateUtf8`, `decodeUtf8Strict`, `encodeUtf8Strict`):
+  - Rejects overlong 2/3/4-byte encodings, UTF-16 surrogates (`U+D800..U+DFFF`), code points `> U+10FFFF`, stray continuation bytes, truncated sequences, and lone UTF-16 surrogates on encode.
+- **Typed `list<T>`, `option<T>`, `result<T, E>` & `retptr` multi-value lowering**:
+  - `cabiLayout` computes `(align, byteSize)` iteratively (bounded by `maxCabiDepth = 8`).
+  - `cabiLift` / `cabiLower` use explicit work stacks (bounded by `maxCabiWorkItems = 8192`) with strict discriminant validation (`0`/`1` only), element alignment checks, `maxListElems = 4096`, and overflow-free `int64` bounds checks (`ptr + count * elemSize <= memLen`).
+  - `cabiTupleLayout`, `cabiLowerRetPtr`, and `cabiLiftRetPtr` implement canonical aligned multi-value `retptr` lowering/lifting.
+
+## `wasi:io/poll` & `wasi:io/streams` Resources
+
+- `IoInputStream`, `IoOutputStream`, and `IoPollable` live inside the same monotonic generation-tagged `Host` descriptor table (`ResInputStream`, `ResOutputStream`, `ResPollable`).
+- Backings include `createMemInputStream`, `createSinkOutputStream` (`ioGetStdoutStream` / `ioGetStderrStream`), and bounded non-blocking `createRingPipe`.
+- `ioClockSubscribeInstant` and `ioClockSubscribeDuration` create monotonic timer pollables backed exclusively by `ClockCap` (zero raw `rdtsc`, overflow-free deadline clamping to `Int64.MaxValue`).
+- `ioSubscribeStream` tracks the backing stream's generation token, so closing a stream immediately invalidates derived pollables even if the slot is later reused (`Err BadF`).
+- `ioPoll` is bounded (`1..maxPollables = 32`), non-blocking, fail-closed on any revoked/stale/closed handle, and returns indices of all currently ready pollables. `revokeAll` closes and invalidates every stream and pollable immediately.
+
+## Remaining Future Component-Model Work
+
+1. **Component instance & alias graph execution**: Wire section `2`/`3`/`5`/`6`/`9` (`core:instance`, `core:type`, `instance`, `alias`, `start`) to link full multi-module `wasm32-wasip2` components automatically via `canon lift` / `canon lower`.
+2. **Async/kernel-event pollable backends**: Wire `IoPollable` / `IoInputStream` / `IoOutputStream` directly to `rbt-os` IPC rings and `Time.Deadline` wakeups without busy-polling or POSIX `select`/`epoll`.
+3. **TCP kernel backend**: Wire `NetCap.Ops` to `os/tcp.fs` / `os/netsvc.fs` via scoped IPC channels once an app manifest grants explicit `host:port` rules.
+4. **AOT compilation**: Lower validated core Wasm modules into native x86-64 RBO images (extending `user/wasm/lower.mjs`) for hot-path guests running inside ring-3 `UmSandbox` or ring-0 isolated `Box` slots.
 
 ## Verification
 
-- Host test suite (`dotnet fsi --define:HOST_TEST --define:VFS_SCOPE_HOST --exec scripts/test_wasi_p2.fsx`): executes real assembled `.wasm` v1 bytecode modules exercising CLI stdout/stderr, clocks, RNG, filesystem R/W + traversal/symlink/RO/quota/revoke + `VfsScope.Grant` bridge, TCP allowlist + quotas + revoke, stale handle rejection across slot reuse, `rbt:cap/fonts` attenuation, `rbt:cap/kv` RO attenuation + parent revocation, WASI P1 linear-memory shims, fail-closed import rejection, fuel exhaustion, OOB/div0 traps, `WasmMemory.run` adapter, and `bootProbe ()`.
+- Host test suite (`dotnet fsi --define:HOST_TEST --define:VFS_SCOPE_HOST --exec scripts/test_wasi_p2.fsx`): executes real assembled `.wasm` v1 modules and layer-`0x0d` component binaries exercising CLI stdout/stderr, clocks, RNG, filesystem R/W + traversal/symlink/RO/quota/revoke + `VfsScope.Grant` bridge, TCP allowlist + quotas + revoke, stale handle rejection across slot reuse, `rbt:cap/fonts` attenuation, `rbt:cap/kv` RO attenuation + parent revocation, WASI P1 linear-memory shims, fail-closed import rejection, fuel exhaustion, OOB/div0 traps, `WasmMemory.run` adapter, component parser (valid + nested + malformed/truncated/LEB128/depth/ungranted imports), Canonical ABI (`cabi_realloc` bump + real guest export, `retptr`, strict UTF-8 rejection, `list`/`option`/`result` round-trips & OOB/discriminant traps), `wasi:io/{poll,streams}` + monotonic timer pollables + stale stream pollable invalidation + `revokeAll`, and `bootProbe ()`.
 - Architecture lint: `python3 scripts/check_architecture.py --report . os/wasi_p2.fs` reports `0 candidates`.
-- Kernel-mode compile: `rbtc --kernel --define ADDR64 --define RBT` compiles `os/wasi_p2.fs` + `WasiP2.bootProbe ()` cleanly.
+- Kernel-mode compile: full `os/files.txt` compile via `rbtc --kernel --entry main --define ADDR64 --define RBT`.

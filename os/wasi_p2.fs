@@ -88,6 +88,51 @@ let maxLocalsPerFunc = 64
 [<Literal>]
 let maxControlDepth = 32
 
+[<Literal>]
+let maxPollables = 32
+
+[<Literal>]
+let maxStreamChunkBytes = 65536
+
+[<Literal>]
+let maxUtf8Bytes = 65536
+
+[<Literal>]
+let maxListElems = 4096
+
+[<Literal>]
+let maxCabiDepth = 8
+
+[<Literal>]
+let maxComponentDepth = 4
+
+[<Literal>]
+let maxComponentBytes = 1048576
+
+[<Literal>]
+let maxComponentSections = 128
+
+[<Literal>]
+let maxComponentCoreModules = 8
+
+[<Literal>]
+let maxComponentTypes = 64
+
+[<Literal>]
+let maxComponentImports = 64
+
+[<Literal>]
+let maxComponentExports = 64
+
+[<Literal>]
+let maxComponentCanons = 64
+
+[<Literal>]
+let maxComponentNameLen = 256
+
+[<Literal>]
+let maxCustomSectionBytes = 65536
+
 // ============================================================================
 // WASI Preview 1 & Preview 2 Error Codes (exact WASI Preview 1 values)
 // ============================================================================
@@ -294,6 +339,154 @@ let private memWriteI64 (mem: byte[]) (memLen: int) (off: int) (v: int64) : Wasi
 let private memReadI64 (mem: byte[]) (memLen: int) (off: int) : WasiResult<int64> =
     if not (memRangeOk memLen off 8) then Err Fault
     else Ok (readI64LE mem off)
+
+// Strict RFC 3629 UTF-8 validation (zero System.* imports).
+// Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF),
+// code points > U+10FFFF, stray continuation bytes, and truncated sequences.
+let validateUtf8 (src: byte[]) (off: int) (len: int) : WasiResult<unit> =
+    if not (memRangeOk src.Length off len) then Err Fault
+    elif len > maxUtf8Bytes then Err NoSpc
+    else
+        let stop = off + len
+        let mutable i = off
+        let mutable ok = true
+        while ok && i < stop do
+            let b0 = int src.[i]
+            if b0 <= 0x7F then
+                i <- i + 1
+            elif b0 >= 0xC2 && b0 <= 0xDF then
+                if i + 1 >= stop then ok <- false
+                else
+                    let b1 = int src.[i + 1]
+                    if b1 < 0x80 || b1 > 0xBF then ok <- false
+                    else i <- i + 2
+            elif b0 = 0xE0 then
+                if i + 2 >= stop then ok <- false
+                else
+                    let b1 = int src.[i + 1]
+                    let b2 = int src.[i + 2]
+                    if b1 < 0xA0 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF then ok <- false
+                    else i <- i + 3
+            elif (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) then
+                if i + 2 >= stop then ok <- false
+                else
+                    let b1 = int src.[i + 1]
+                    let b2 = int src.[i + 2]
+                    if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF then ok <- false
+                    else i <- i + 3
+            elif b0 = 0xED then
+                if i + 2 >= stop then ok <- false
+                else
+                    let b1 = int src.[i + 1]
+                    let b2 = int src.[i + 2]
+                    if b1 < 0x80 || b1 > 0x9F || b2 < 0x80 || b2 > 0xBF then ok <- false
+                    else i <- i + 3
+            elif b0 = 0xF0 then
+                if i + 3 >= stop then ok <- false
+                else
+                    let b1 = int src.[i + 1]
+                    let b2 = int src.[i + 2]
+                    let b3 = int src.[i + 3]
+                    if b1 < 0x90 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF then ok <- false
+                    else i <- i + 4
+            elif b0 >= 0xF1 && b0 <= 0xF3 then
+                if i + 3 >= stop then ok <- false
+                else
+                    let b1 = int src.[i + 1]
+                    let b2 = int src.[i + 2]
+                    let b3 = int src.[i + 3]
+                    if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF then ok <- false
+                    else i <- i + 4
+            elif b0 = 0xF4 then
+                if i + 3 >= stop then ok <- false
+                else
+                    let b1 = int src.[i + 1]
+                    let b2 = int src.[i + 2]
+                    let b3 = int src.[i + 3]
+                    if b1 < 0x80 || b1 > 0x8F || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF then ok <- false
+                    else i <- i + 4
+            else
+                ok <- false
+        if ok then Ok () else Err Inval
+
+let decodeUtf8Strict (src: byte[]) (off: int) (len: int) : WasiResult<string> =
+    match validateUtf8 src off len with
+    | Err e -> Err e
+    | Ok () ->
+        let stop = off + len
+        let mutable i = off
+        let mutable s = ""
+        while i < stop do
+            let b0 = int src.[i]
+            if b0 <= 0x7F then
+                s <- s + string (char b0)
+                i <- i + 1
+            elif b0 <= 0xDF then
+                let b1 = int src.[i + 1]
+                let cp = ((b0 &&& 0x1F) <<< 6) ||| (b1 &&& 0x3F)
+                s <- s + string (char cp)
+                i <- i + 2
+            elif b0 <= 0xEF then
+                let b1 = int src.[i + 1]
+                let b2 = int src.[i + 2]
+                let cp = ((b0 &&& 0x0F) <<< 12) ||| ((b1 &&& 0x3F) <<< 6) ||| (b2 &&& 0x3F)
+                s <- s + string (char cp)
+                i <- i + 3
+            else
+                let b1 = int src.[i + 1]
+                let b2 = int src.[i + 2]
+                let b3 = int src.[i + 3]
+                let cp = ((b0 &&& 0x07) <<< 18) ||| ((b1 &&& 0x3F) <<< 12) ||| ((b2 &&& 0x3F) <<< 6) ||| (b3 &&& 0x3F)
+                let u = cp - 0x10000
+                let hi = 0xD800 + (u >>> 10)
+                let lo = 0xDC00 + (u &&& 0x3FF)
+                s <- s + string (char hi) + string (char lo)
+                i <- i + 4
+        Ok s
+
+let encodeUtf8Strict (s: string) : WasiResult<byte[]> =
+    let n = s.Length
+    if n > maxUtf8Bytes then Err NoSpc
+    else
+        let tmp = Array.zeroCreate<byte> (n * 4)
+        let mutable outLen = 0
+        let mutable i = 0
+        let mutable ok = true
+        while ok && i < n do
+            let c = int s.[i]
+            if c <= 0x7F then
+                tmp.[outLen] <- byte c
+                outLen <- outLen + 1
+                i <- i + 1
+            elif c <= 0x7FF then
+                tmp.[outLen] <- byte (0xC0 ||| (c >>> 6))
+                tmp.[outLen + 1] <- byte (0x80 ||| (c &&& 0x3F))
+                outLen <- outLen + 2
+                i <- i + 1
+            elif c >= 0xD800 && c <= 0xDBFF then
+                if i + 1 >= n then ok <- false
+                else
+                    let lo = int s.[i + 1]
+                    if lo < 0xDC00 || lo > 0xDFFF then ok <- false
+                    else
+                        let cp = 0x10000 + (((c - 0xD800) <<< 10) ||| (lo - 0xDC00))
+                        tmp.[outLen] <- byte (0xF0 ||| (cp >>> 18))
+                        tmp.[outLen + 1] <- byte (0x80 ||| ((cp >>> 12) &&& 0x3F))
+                        tmp.[outLen + 2] <- byte (0x80 ||| ((cp >>> 6) &&& 0x3F))
+                        tmp.[outLen + 3] <- byte (0x80 ||| (cp &&& 0x3F))
+                        outLen <- outLen + 4
+                        i <- i + 2
+            elif c >= 0xDC00 && c <= 0xDFFF then
+                ok <- false // lone low surrogate
+            else
+                tmp.[outLen] <- byte (0xE0 ||| (c >>> 12))
+                tmp.[outLen + 1] <- byte (0x80 ||| ((c >>> 6) &&& 0x3F))
+                tmp.[outLen + 2] <- byte (0x80 ||| (c &&& 0x3F))
+                outLen <- outLen + 3
+                i <- i + 1
+        if not ok then Err Inval
+        elif outLen > maxUtf8Bytes then Err NoSpc
+        else Ok (sliceBytes tmp 0 outLen)
 
 let private splitMix64Next (state: uint64) : struct (uint64 * uint64) =
     let s = state + 0x9E3779B97F4A7C15UL
@@ -1187,6 +1380,140 @@ let unpackHandle (raw: int64) : Handle =
     let gen = int64 ((uint64 raw) >>> 16)
     { Id = id; Generation = gen }
 
+// --- wasi:io/poll & wasi:io/streams resource interfaces ---
+
+type IoInputStream = {
+    Read: int -> WasiResult<byte[]>
+    Skip: int -> WasiResult<int>
+    IsReady: unit -> bool
+    IsClosed: unit -> bool
+    Close: unit -> unit
+}
+
+type IoOutputStream = {
+    CheckWrite: unit -> WasiResult<int>
+    Write: byte[] -> WasiResult<int>
+    Flush: unit -> WasiResult<unit>
+    IsReady: unit -> bool
+    IsClosed: unit -> bool
+    Close: unit -> unit
+}
+
+type IoPollable = {
+    Ready: unit -> bool
+    IsLive: unit -> bool
+    Close: unit -> unit
+}
+
+/// Pure in-memory input stream backed by a cloned byte slice.
+let createMemInputStream (data: byte[]) : IoInputStream =
+    let buf = cloneBytes data
+    let mutable pos = 0
+    let mutable closed = false
+    { Read = fun maxLen ->
+        if closed then Err BadF
+        elif maxLen < 0 || maxLen > maxStreamChunkBytes then Err Inval
+        else
+            let avail = buf.Length - pos
+            if avail <= 0 then Ok [||]
+            else
+                let take = min maxLen avail
+                let out = sliceBytes buf pos take
+                pos <- pos + take
+                Ok out
+      Skip = fun maxLen ->
+        if closed then Err BadF
+        elif maxLen < 0 || maxLen > maxStreamChunkBytes then Err Inval
+        else
+            let avail = buf.Length - pos
+            let take = if avail <= 0 then 0 else min maxLen avail
+            pos <- pos + take
+            Ok take
+      IsReady = fun () -> not closed && pos < buf.Length
+      IsClosed = fun () -> closed
+      Close = fun () -> closed <- true }
+
+/// Output stream backed by an existing capability-scoped OutputSink.
+let createSinkOutputStream (sink: OutputSink) : IoOutputStream =
+    let mutable closed = false
+    { CheckWrite = fun () ->
+        if closed then Err BadF
+        else
+            let rem = sink.MaxBytes - sink.BytesWritten ()
+            if rem <= 0 then Ok 0
+            else Ok (min rem maxStreamChunkBytes)
+      Write = fun data ->
+        if closed then Err BadF
+        elif data.Length > maxStreamChunkBytes then Err Inval
+        else sink.Write data 0 data.Length
+      Flush = fun () ->
+        if closed then Err BadF else Ok ()
+      IsReady = fun () -> not closed && sink.BytesWritten () < sink.MaxBytes
+      IsClosed = fun () -> closed
+      Close = fun () -> closed <- true }
+
+/// Bounded non-blocking ring-buffer pipe returning (input-stream, output-stream).
+let createRingPipe (capacity: int) : struct (IoInputStream * IoOutputStream) =
+    let cap = max 1 (min maxStreamChunkBytes capacity)
+    let buf = Array.zeroCreate<byte> cap
+    let mutable head = 0
+    let mutable tail = 0
+    let mutable used = 0
+    let mutable rdClosed = false
+    let mutable wrClosed = false
+    let inStream : IoInputStream = {
+        Read = fun maxLen ->
+            if rdClosed then Err BadF
+            elif maxLen < 0 || maxLen > maxStreamChunkBytes then Err Inval
+            elif used = 0 then Ok [||]
+            else
+                let take = min maxLen used
+                let out = Array.zeroCreate<byte> take
+                let mutable i = 0
+                while i < take do
+                    out.[i] <- buf.[head]
+                    head <- (head + 1) % cap
+                    i <- i + 1
+                used <- used - take
+                Ok out
+        Skip = fun maxLen ->
+            if rdClosed then Err BadF
+            elif maxLen < 0 || maxLen > maxStreamChunkBytes then Err Inval
+            else
+                let take = min maxLen used
+                head <- (head + take) % cap
+                used <- used - take
+                Ok take
+        IsReady = fun () -> not rdClosed && (used > 0 || wrClosed)
+        IsClosed = fun () -> rdClosed
+        Close = fun () -> rdClosed <- true
+    }
+    let outStream : IoOutputStream = {
+        CheckWrite = fun () ->
+            if wrClosed || rdClosed then Err BadF
+            else Ok (cap - used)
+        Write = fun data ->
+            if wrClosed || rdClosed then Err BadF
+            elif data.Length > maxStreamChunkBytes then Err Inval
+            else
+                let space = cap - used
+                if data.Length > space then Err NoSpc
+                else
+                    let mutable i = 0
+                    while i < data.Length do
+                        buf.[tail] <- data.[i]
+                        tail <- (tail + 1) % cap
+                        i <- i + 1
+                    used <- used + data.Length
+                    Ok data.Length
+        Flush = fun () ->
+            if wrClosed || rdClosed then Err BadF else Ok ()
+        IsReady = fun () -> not wrClosed && not rdClosed && used < cap
+        IsClosed = fun () -> wrClosed
+        Close = fun () -> wrClosed <- true
+    }
+    struct (inStream, outStream)
+
 type DescResource =
     | ResNone
     | ResStdout
@@ -1194,6 +1521,9 @@ type DescResource =
     | ResDir of path: string
     | ResFile of path: string * canWrite: bool * append: bool * mutablePos: int * mutableData: byte[] * dirty: bool
     | ResTcp of sockId: int * host: string * port: int
+    | ResInputStream of stream: IoInputStream
+    | ResOutputStream of stream: IoOutputStream
+    | ResPollable of pollable: IoPollable
 
 type private DescSlot = {
     mutable Active: bool
@@ -1801,6 +2131,202 @@ let kvKeys (host: Host) : WasiResult<string[]> =
         | None -> Err NoSys
         | Some kv -> kv.ListKeys ()
 
+// --- wasi:io/streams & wasi:io/poll ---
+
+let ioCreateInputStream (host: Host) (stream: IoInputStream) : WasiResult<Handle> =
+    if host.Revoked then Err Perm
+    else
+        let cleanup () = stream.Close ()
+        match allocSlot host (ResInputStream stream) (Some cleanup) with
+        | Ok h -> Ok h
+        | Err e ->
+            stream.Close ()
+            Err e
+
+let ioCreateOutputStream (host: Host) (stream: IoOutputStream) : WasiResult<Handle> =
+    if host.Revoked then Err Perm
+    else
+        let cleanup () = stream.Close ()
+        match allocSlot host (ResOutputStream stream) (Some cleanup) with
+        | Ok h -> Ok h
+        | Err e ->
+            stream.Close ()
+            Err e
+
+let ioGetStdoutStream (host: Host) : WasiResult<Handle> =
+    if host.Revoked then Err Perm
+    else
+        match host.Caps.Stdout with
+        | None -> Err NoSys
+        | Some sink -> ioCreateOutputStream host (createSinkOutputStream sink)
+
+let ioGetStderrStream (host: Host) : WasiResult<Handle> =
+    if host.Revoked then Err Perm
+    else
+        match host.Caps.Stderr with
+        | None -> Err NoSys
+        | Some sink -> ioCreateOutputStream host (createSinkOutputStream sink)
+
+let ioInputStreamRead (host: Host) (handle: Handle) (maxLen: int) : WasiResult<byte[]> =
+    if host.Revoked then Err Perm
+    elif maxLen < 0 || maxLen > maxStreamChunkBytes then Err Inval
+    else
+        match lookupSlot host handle with
+        | Err e -> Err e
+        | Ok s ->
+            match s.Resource with
+            | ResInputStream st -> st.Read maxLen
+            | _ -> Err BadF
+
+let ioInputStreamSkip (host: Host) (handle: Handle) (maxLen: int) : WasiResult<int> =
+    if host.Revoked then Err Perm
+    elif maxLen < 0 || maxLen > maxStreamChunkBytes then Err Inval
+    else
+        match lookupSlot host handle with
+        | Err e -> Err e
+        | Ok s ->
+            match s.Resource with
+            | ResInputStream st -> st.Skip maxLen
+            | _ -> Err BadF
+
+let ioOutputStreamCheckWrite (host: Host) (handle: Handle) : WasiResult<int> =
+    if host.Revoked then Err Perm
+    else
+        match lookupSlot host handle with
+        | Err e -> Err e
+        | Ok s ->
+            match s.Resource with
+            | ResOutputStream st -> st.CheckWrite ()
+            | _ -> Err BadF
+
+let ioOutputStreamWrite (host: Host) (handle: Handle) (data: byte[]) : WasiResult<int> =
+    if host.Revoked then Err Perm
+    elif data.Length > maxStreamChunkBytes then Err Inval
+    else
+        match lookupSlot host handle with
+        | Err e -> Err e
+        | Ok s ->
+            match s.Resource with
+            | ResOutputStream st -> st.Write data
+            | _ -> Err BadF
+
+let ioOutputStreamFlush (host: Host) (handle: Handle) : WasiResult<unit> =
+    if host.Revoked then Err Perm
+    else
+        match lookupSlot host handle with
+        | Err e -> Err e
+        | Ok s ->
+            match s.Resource with
+            | ResOutputStream st -> st.Flush ()
+            | _ -> Err BadF
+
+let ioSubscribeStream (host: Host) (streamHandle: Handle) : WasiResult<Handle> =
+    if host.Revoked then Err Perm
+    else
+        match lookupSlot host streamHandle with
+        | Err e -> Err e
+        | Ok s ->
+            match s.Resource with
+            | ResInputStream _ | ResOutputStream _ ->
+                let mutable closed = false
+                let checkLive () =
+                    if closed || host.Revoked then false
+                    else
+                        match lookupSlot host streamHandle with
+                        | Ok slot ->
+                            match slot.Resource with
+                            | ResInputStream ist -> not (ist.IsClosed ())
+                            | ResOutputStream ost -> not (ost.IsClosed ())
+                            | _ -> false
+                        | Err _ -> false
+                let p : IoPollable = {
+                    Ready = fun () ->
+                        if not (checkLive ()) then false
+                        else
+                            match lookupSlot host streamHandle with
+                            | Ok slot ->
+                                match slot.Resource with
+                                | ResInputStream ist -> ist.IsReady ()
+                                | ResOutputStream ost -> ost.IsReady ()
+                                | _ -> false
+                            | Err _ -> false
+                    IsLive = checkLive
+                    Close = fun () -> closed <- true
+                }
+                allocSlot host (ResPollable p) (Some p.Close)
+            | _ -> Err BadF
+
+/// Monotonic timer pollable backed strictly by ClockCap (zero raw rdtsc).
+let ioClockSubscribeInstant (host: Host) (whenNs: int64) : WasiResult<Handle> =
+    if host.Revoked then Err Perm
+    elif whenNs < 0L then Err Inval
+    else
+        match host.Caps.Clock with
+        | None -> Err NoSys
+        | Some clk ->
+            let mutable closed = false
+            let p : IoPollable = {
+                Ready = fun () ->
+                    if closed || host.Revoked then false
+                    else clk.NowMonotonicNs () >= whenNs
+                IsLive = fun () -> not closed && not host.Revoked
+                Close = fun () -> closed <- true
+            }
+            allocSlot host (ResPollable p) (Some p.Close)
+
+/// Relative monotonic duration pollable backed strictly by ClockCap (overflow-free).
+let ioClockSubscribeDuration (host: Host) (durationNs: int64) : WasiResult<Handle> =
+    if host.Revoked then Err Perm
+    elif durationNs < 0L then Err Inval
+    else
+        match host.Caps.Clock with
+        | None -> Err NoSys
+        | Some clk ->
+            let now = clk.NowMonotonicNs ()
+            let maxI64 = 0x7FFFFFFFFFFFFFFFL
+            let deadline =
+                if durationNs > maxI64 - max 0L now then maxI64
+                else now + durationNs
+            ioClockSubscribeInstant host deadline
+
+let ioPollableReady (host: Host) (pollHandle: Handle) : WasiResult<bool> =
+    if host.Revoked then Err Perm
+    else
+        match lookupSlot host pollHandle with
+        | Err e -> Err e
+        | Ok s ->
+            match s.Resource with
+            | ResPollable p ->
+                if not (p.IsLive ()) then Err BadF
+                else Ok (p.Ready ())
+            | _ -> Err BadF
+
+/// Bounded non-blocking poll returning indices of all ready pollables.
+/// Rejects empty/oversized lists, revoked hosts, stale handles, and closed streams.
+let ioPoll (host: Host) (handles: Handle[]) : WasiResult<int[]> =
+    if host.Revoked then Err Perm
+    elif handles.Length = 0 || handles.Length > maxPollables then Err Inval
+    else
+        let readyTmp = Array.zeroCreate<int> handles.Length
+        let mutable readyCount = 0
+        let mutable pollErr : WasiErrno option = None
+        let mutable i = 0
+        while i < handles.Length && pollErr.IsNone do
+            match lookupSlot host handles.[i] with
+            | Err e -> pollErr <- Some e
+            | Ok s ->
+                match s.Resource with
+                | ResPollable p ->
+                    if not (p.IsLive ()) then pollErr <- Some BadF
+                    elif p.Ready () then
+                        readyTmp.[readyCount] <- i
+                        readyCount <- readyCount + 1
+                | _ -> pollErr <- Some BadF
+            i <- i + 1
+        match pollErr with
+        | Some e -> Err e
+        | None -> Ok (Array.sub readyTmp 0 readyCount)
+
 // ============================================================================
 // WASI Preview 1 Linear-Memory ABI Shims
 // ============================================================================
@@ -1995,9 +2521,11 @@ let private rdLebU32 (r: Reader) : WasiResult<uint32> =
         else
             let b = uint32 r.Bytes.[r.Pos]
             r.Pos <- r.Pos + 1
-            result <- result ||| ((b &&& 0x7Fu) <<< shift)
-            if (b &&& 0x80u) = 0u then doneRead <- true
-            else shift <- shift + 7
+            if shift = 28 && (b &&& 0xF0u) <> 0u then err <- true
+            else
+                result <- result ||| ((b &&& 0x7Fu) <<< shift)
+                if (b &&& 0x80u) = 0u then doneRead <- true
+                else shift <- shift + 7
     if err then Err Inval else Ok result
 
 let private rdLebI32 (r: Reader) : WasiResult<int> =
@@ -2042,13 +2570,26 @@ let private rdLebI64 (r: Reader) : WasiResult<int64> =
             result <- result ||| ((-1L) <<< shift)
         Ok result
 
+let private rdNameWithLimit (r: Reader) (maxLen: int) : WasiResult<string> =
+    match rdLebU32 r with
+    | Err e -> Err e
+    | Ok ulen ->
+        if int64 ulen > int64 maxLen || int64 r.Pos + int64 ulen > int64 r.Limit then Err Inval
+        else
+            let len = int ulen
+            match decodeUtf8Strict r.Bytes r.Pos len with
+            | Err e -> Err e
+            | Ok s ->
+                r.Pos <- r.Pos + len
+                Ok s
+
 let private rdName (r: Reader) : WasiResult<string> =
     match rdLebU32 r with
     | Err e -> Err e
     | Ok ulen ->
-        let len = int ulen
-        if len < 0 || len > 256 || int64 r.Pos + int64 len > int64 r.Limit then Err Inval
+        if int64 ulen > 256L || int64 r.Pos + int64 ulen > int64 r.Limit then Err Inval
         else
+            let len = int ulen
             let s = decodeAscii r.Bytes r.Pos len
             r.Pos <- r.Pos + len
             Ok s
@@ -2101,10 +2642,10 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
                 match rdLebU32 r with
                 | Err e -> parseErr <- Some e
                 | Ok secLenU ->
-                    let secLen = int secLenU
-                    if secLen < 0 || int64 r.Pos + int64 secLen > int64 r.Limit then
+                    if int64 r.Pos + int64 secLenU > int64 r.Limit then
                         parseErr <- Some Inval
                     else
+                        let secLen = int secLenU
                         let secEnd = r.Pos + secLen
                         let sr = { Bytes = wasm; Pos = r.Pos; Limit = secEnd }
                         match secId with
@@ -2380,9 +2921,24 @@ let private isKnownImport (modName: string) (fieldName: string) : bool =
     | "wasi_snapshot_preview1", "random_get"
     | "wasi_snapshot_preview1", "proc_exit"
     | "wasi:cli/stdout", "write"
+    | "wasi:cli/stdout", "get-stdout"
     | "wasi:cli/stderr", "write"
+    | "wasi:cli/stderr", "get-stderr"
     | "wasi:clocks/monotonic-clock", "now"
+    | "wasi:clocks/monotonic-clock", "subscribe-duration"
+    | "wasi:clocks/monotonic-clock", "subscribe-instant"
     | "wasi:clocks/wall-clock", "now"
+    | "wasi:io/poll", "poll-ready"
+    | "wasi:io/poll", "poll"
+    | "wasi:io/poll", "drop-pollable"
+    | "wasi:io/streams", "read"
+    | "wasi:io/streams", "skip"
+    | "wasi:io/streams", "check-write"
+    | "wasi:io/streams", "write"
+    | "wasi:io/streams", "flush"
+    | "wasi:io/streams", "subscribe"
+    | "wasi:io/streams", "drop-input-stream"
+    | "wasi:io/streams", "drop-output-stream"
     | "wasi:random/random", "get-random-bytes"
     | "wasi:random/random", "get-random-u64"
     | "wasi:filesystem/types", "preopen-dir"
@@ -2446,12 +3002,103 @@ let private dispatchImport
                 match cliStderrWrite host data with
                 | Ok n -> Ok (Some (int64 n))
                 | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:cli/stdout", "get-stdout" when args.Length = 0 ->
+            match ioGetStdoutStream host with
+            | Ok h -> Ok (Some (packHandle h))
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:cli/stderr", "get-stderr" when args.Length = 0 ->
+            match ioGetStderrStream host with
+            | Ok h -> Ok (Some (packHandle h))
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+
+        // --- wasi:io/poll & wasi:io/streams ---
+        | "wasi:io/poll", "poll-ready" when args.Length = 1 ->
+            match ioPollableReady host (unpackHandle args.[0]) with
+            | Ok true -> Ok (Some 1L)
+            | Ok false -> Ok (Some 0L)
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:io/poll", "poll" when args.Length = 4 ->
+            // (handlesOff: i32, count: i32, outOff: i32, outCap: i32) -> i32 readyCount or -errno
+            let hOff = int args.[0]
+            let cnt = int args.[1]
+            let oOff = int args.[2]
+            let oCap = int args.[3]
+            if cnt <= 0 || cnt > maxPollables || oCap < 0 then Ok (Some (int64 -(errnoToInt Inval)))
+            elif not (memRangeOk memLen hOff (cnt * 8)) || not (memRangeOk memLen oOff (oCap * 4)) then
+                Ok (Some (int64 -(errnoToInt Fault)))
+            else
+                let hs = Array.zeroCreate<Handle> cnt
+                for i = 0 to cnt - 1 do
+                    hs.[i] <- unpackHandle (readI64LE mem (hOff + i * 8))
+                match ioPoll host hs with
+                | Err e -> Ok (Some (int64 -(errnoToInt e)))
+                | Ok ready ->
+                    if ready.Length > oCap then Ok (Some (int64 -(errnoToInt NoSpc)))
+                    else
+                        for i = 0 to ready.Length - 1 do
+                            writeI32LE mem (oOff + i * 4) ready.[i]
+                        Ok (Some (int64 ready.Length))
+        | "wasi:io/poll", "drop-pollable" when args.Length = 1 ->
+            match closeHandle host (unpackHandle args.[0]) with
+            | Ok () -> Ok (Some 0L)
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:io/streams", "read" when args.Length = 3 ->
+            let h = unpackHandle args.[0]
+            let oOff = int args.[1]
+            let maxL = int args.[2]
+            if not (memRangeOk memLen oOff maxL) then Ok (Some (int64 -(errnoToInt Fault)))
+            else
+                match ioInputStreamRead host h maxL with
+                | Err e -> Ok (Some (int64 -(errnoToInt e)))
+                | Ok data ->
+                    copyBytes data 0 mem oOff data.Length
+                    Ok (Some (int64 data.Length))
+        | "wasi:io/streams", "skip" when args.Length = 2 ->
+            match ioInputStreamSkip host (unpackHandle args.[0]) (int args.[1]) with
+            | Ok n -> Ok (Some (int64 n))
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:io/streams", "check-write" when args.Length = 1 ->
+            match ioOutputStreamCheckWrite host (unpackHandle args.[0]) with
+            | Ok n -> Ok (Some (int64 n))
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:io/streams", "write" when args.Length = 3 ->
+            let h = unpackHandle args.[0]
+            match memReadBytes mem memLen (int args.[1]) (int args.[2]) with
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+            | Ok data ->
+                match ioOutputStreamWrite host h data with
+                | Ok n -> Ok (Some (int64 n))
+                | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:io/streams", "flush" when args.Length = 1 ->
+            match ioOutputStreamFlush host (unpackHandle args.[0]) with
+            | Ok () -> Ok (Some 0L)
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:io/streams", "subscribe" when args.Length = 1 ->
+            match ioSubscribeStream host (unpackHandle args.[0]) with
+            | Ok ph -> Ok (Some (packHandle ph))
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:io/streams", "drop-input-stream" when args.Length = 1 ->
+            match closeHandle host (unpackHandle args.[0]) with
+            | Ok () -> Ok (Some 0L)
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:io/streams", "drop-output-stream" when args.Length = 1 ->
+            match closeHandle host (unpackHandle args.[0]) with
+            | Ok () -> Ok (Some 0L)
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
 
         // --- wasi:clocks ---
         | "wasi:clocks/monotonic-clock", "now" when args.Length = 0 ->
             match clockMonotonicNow host with
             | Ok ns -> Ok (Some ns)
             | Err e -> Err e
+        | "wasi:clocks/monotonic-clock", "subscribe-duration" when args.Length = 1 ->
+            match ioClockSubscribeDuration host args.[0] with
+            | Ok ph -> Ok (Some (packHandle ph))
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
+        | "wasi:clocks/monotonic-clock", "subscribe-instant" when args.Length = 1 ->
+            match ioClockSubscribeInstant host args.[0] with
+            | Ok ph -> Ok (Some (packHandle ph))
+            | Err e -> Ok (Some (int64 -(errnoToInt e)))
         | "wasi:clocks/wall-clock", "now" when args.Length = 0 ->
             match clockWallNow host with
             | Ok ns -> Ok (Some ns)
@@ -2688,16 +3335,21 @@ type private CallFrame = {
     mutable ResultCount: int
 }
 
-/// Execute an exported function of a real WebAssembly v1 (.wasm) binary module
-/// under strict capability isolation, fuel metering, and bounds checks.
-let runModule
+type WasmInstance = private {
+    Host: Host
+    Mod: WasmModule
+    Mem: byte[]
+    mutable MemLen: int
+    Globals: int64[]
+}
+
+/// Instantiate a WebAssembly v1 (.wasm) binary module with fail-closed import
+/// validation and bounded linear memory allocation (before running any code).
+let instantiateModule
     (host: Host)
     (wasm: byte[])
-    (entryExport: string)
-    (entryArgs: int64[])
-    (fuelLimit: int)
     (maxPagesCap: int)
-    : WasiResult<WasmRunResult> =
+    : WasiResult<WasmInstance> =
     if host.Revoked then Err Perm
     else
         match parseWasmModule wasm (max 1 maxPagesCap) with
@@ -2710,464 +3362,1855 @@ let runModule
                 if not (isKnownImport imp.Module imp.Name) then badImport <- true
             if badImport then Err NoSys
             else
-                // Find exported function.
-                let mutable entryFunc = -1
-                for i = 0 to m.Exports.Length - 1 do
-                    let ex = m.Exports.[i]
-                    if ex.Kind = 0x00uy && ex.Name = entryExport then entryFunc <- ex.Index
-                if entryFunc < m.Imports.Length || entryFunc >= m.Imports.Length + m.FuncTypeIdxs.Length then
-                    Err NoEnt
+                // Allocate linear memory (bounded).
+                let memPages = if m.HasMemory then m.MinPages else 0
+                let maxBytes = m.MaxPages * 65536
+                let mem = Array.zeroCreate<byte> maxBytes
+                let memLen = memPages * 65536
+                let mutable dataErr = false
+                for i = 0 to m.DataSegs.Length - 1 do
+                    let seg = m.DataSegs.[i]
+                    if not (memRangeOk memLen seg.Offset seg.Bytes.Length) then dataErr <- true
+                    else copyBytes seg.Bytes 0 mem seg.Offset seg.Bytes.Length
+                if dataErr then Err Fault
                 else
-                    // Allocate linear memory (bounded).
-                    let memPages = if m.HasMemory then m.MinPages else 0
-                    let maxBytes = m.MaxPages * 65536
-                    let mem = Array.zeroCreate<byte> maxBytes
-                    let mutable memLen = memPages * 65536
-                    let mutable dataErr = false
-                    for i = 0 to m.DataSegs.Length - 1 do
-                        let seg = m.DataSegs.[i]
-                        if not (memRangeOk memLen seg.Offset seg.Bytes.Length) then dataErr <- true
-                        else copyBytes seg.Bytes 0 mem seg.Offset seg.Bytes.Length
-                    if dataErr then Err Fault
+                    let globals = Array.zeroCreate<int64> m.GlobalInits.Length
+                    for i = 0 to m.GlobalInits.Length - 1 do globals.[i] <- m.GlobalInits.[i]
+                    Ok { Host = host; Mod = m; Mem = mem; MemLen = memLen; Globals = globals }
+
+let instanceMemory (inst: WasmInstance) : byte[] = inst.Mem
+let instanceMemorySize (inst: WasmInstance) : int = inst.MemLen
+
+/// Call an exported function on an already-instantiated WasmInstance.
+/// Zero host recursion, strict fuel metering, bounded stack/frames/memory.
+let callInstanceFunc
+    (inst: WasmInstance)
+    (entryExport: string)
+    (entryArgs: int64[])
+    (fuelLimit: int)
+    : WasiResult<WasmRunResult> =
+    let host = inst.Host
+    let m = inst.Mod
+    let mem = inst.Mem
+    let globals = inst.Globals
+    if host.Revoked then Err Perm
+    else
+        // Find exported function.
+        let mutable entryFunc = -1
+        for i = 0 to m.Exports.Length - 1 do
+            let ex = m.Exports.[i]
+            if ex.Kind = 0x00uy && ex.Name = entryExport then entryFunc <- ex.Index
+        if entryFunc < m.Imports.Length || entryFunc >= m.Imports.Length + m.FuncTypeIdxs.Length then
+            Err NoEnt
+        else
+            let mutable memLen = inst.MemLen
+            let stack = Array.zeroCreate<int64> maxStackDepth
+            let mutable sp = 0
+            let locals = Array.zeroCreate<int64> (maxCallDepth * maxLocalsPerFunc)
+            let ctrls = Array.zeroCreate<CtrlFrame> (maxCallDepth * maxControlDepth)
+            for i = 0 to ctrls.Length - 1 do
+                ctrls.[i] <- { IsLoop = false; StartPos = 0; EndPos = 0; StackHeight = 0; HasResult = false }
+            let frames : CallFrame[] = Array.zeroCreate<CallFrame> maxCallDepth
+
+            let setupFrame (depth: int) (funcIdx: int) (args: int64[]) : WasiResult<CallFrame> =
+                let localIdx = funcIdx - m.Imports.Length
+                let body = m.CodeBodies.[localIdx]
+                let fType = m.Types.[m.FuncTypeIdxs.[localIdx]]
+                if args.Length <> fType.Params.Length then Err Inval
+                else
+                    let br = { Bytes = body; Pos = 0; Limit = body.Length }
+                    match rdLebU32 br with
+                    | Err e -> Err e
+                    | Ok declCntU ->
+                        let mutable extraLocals = 0
+                        let mutable lErr = false
+                        let mutable di = 0u
+                        while di < declCntU && not lErr do
+                            match rdLebU32 br, rdU8 br with
+                            | Ok cU, Ok _vt -> extraLocals <- extraLocals + int cU
+                            | _ -> lErr <- true
+                            di <- di + 1u
+                        if lErr || fType.Params.Length + extraLocals > maxLocalsPerFunc then Err Inval
+                        else
+                            let lBase = depth * maxLocalsPerFunc
+                            for i = 0 to fType.Params.Length + extraLocals - 1 do locals.[lBase + i] <- 0L
+                            for i = 0 to args.Length - 1 do locals.[lBase + i] <- args.[i]
+                            let cBase = depth * maxControlDepth
+                            ctrls.[cBase].IsLoop <- false
+                            ctrls.[cBase].StartPos <- br.Pos
+                            ctrls.[cBase].EndPos <- body.Length
+                            ctrls.[cBase].StackHeight <- sp
+                            ctrls.[cBase].HasResult <- fType.Results.Length > 0
+                            Ok { FuncIdx = funcIdx
+                                 Body = body
+                                 BodyLen = body.Length
+                                 Pc = br.Pos
+                                 LocalBase = lBase
+                                 CtrlBase = cBase
+                                 CtrlDepth = 1
+                                 StackBase = sp
+                                 ResultCount = fType.Results.Length }
+
+            match setupFrame 0 entryFunc entryArgs with
+            | Err e -> Err e
+            | Ok f0 ->
+                frames.[0] <- f0
+                let mutable callDepth = 0
+                let mutable fuel = max 1 fuelLimit
+                let mutable steps = 0
+                let mutable halted = false
+                let mutable trapErr : WasiErrno option = None
+                let mutable retVal = 0L
+
+                let push v =
+                    if sp >= maxStackDepth then trapErr <- Some Overflow
                     else
-                        let globals = Array.zeroCreate<int64> m.GlobalInits.Length
-                        for i = 0 to m.GlobalInits.Length - 1 do globals.[i] <- m.GlobalInits.[i]
+                        stack.[sp] <- v
+                        sp <- sp + 1
 
-                        let stack = Array.zeroCreate<int64> maxStackDepth
-                        let mutable sp = 0
-                        let locals = Array.zeroCreate<int64> (maxCallDepth * maxLocalsPerFunc)
-                        let ctrls = Array.zeroCreate<CtrlFrame> (maxCallDepth * maxControlDepth)
-                        for i = 0 to ctrls.Length - 1 do
-                            ctrls.[i] <- { IsLoop = false; StartPos = 0; EndPos = 0; StackHeight = 0; HasResult = false }
-                        let frames : CallFrame[] = Array.zeroCreate<CallFrame> maxCallDepth
+                let pop () =
+                    if sp <= 0 then
+                        trapErr <- Some Inval
+                        0L
+                    else
+                        sp <- sp - 1
+                        stack.[sp]
 
-                        let setupFrame (depth: int) (funcIdx: int) (args: int64[]) : WasiResult<CallFrame> =
-                            let localIdx = funcIdx - m.Imports.Length
-                            let body = m.CodeBodies.[localIdx]
-                            let fType = m.Types.[m.FuncTypeIdxs.[localIdx]]
-                            if args.Length <> fType.Params.Length then Err Inval
+                let readUImm (fr: CallFrame) : uint32 =
+                    let rr = { Bytes = fr.Body; Pos = fr.Pc; Limit = fr.BodyLen }
+                    match rdLebU32 rr with
+                    | Ok v ->
+                        fr.Pc <- rr.Pos
+                        v
+                    | Err _ ->
+                        trapErr <- Some Inval
+                        0u
+
+                let readI32Imm (fr: CallFrame) : int =
+                    let rr = { Bytes = fr.Body; Pos = fr.Pc; Limit = fr.BodyLen }
+                    match rdLebI32 rr with
+                    | Ok v ->
+                        fr.Pc <- rr.Pos
+                        v
+                    | Err _ ->
+                        trapErr <- Some Inval
+                        0
+
+                let readI64Imm (fr: CallFrame) : int64 =
+                    let rr = { Bytes = fr.Body; Pos = fr.Pc; Limit = fr.BodyLen }
+                    match rdLebI64 rr with
+                    | Ok v ->
+                        fr.Pc <- rr.Pos
+                        v
+                    | Err _ ->
+                        trapErr <- Some Inval
+                        0L
+
+                let doBranch (fr: CallFrame) (relDepth: int) =
+                    let targetIdx = fr.CtrlDepth - 1 - relDepth
+                    if targetIdx < 0 then trapErr <- Some Inval
+                    else
+                        let cf = ctrls.[fr.CtrlBase + targetIdx]
+                        let carry = cf.HasResult && not cf.IsLoop
+                        let carryVal = if carry then pop () else 0L
+                        sp <- cf.StackHeight
+                        if carry then push carryVal
+                        if cf.IsLoop then
+                            fr.CtrlDepth <- targetIdx + 1
+                            fr.Pc <- cf.StartPos
+                        elif targetIdx = 0 then
+                            // Return from function
+                            let hasRet = fr.ResultCount > 0
+                            let rv = if hasRet then carryVal else 0L
+                            if callDepth = 0 then
+                                retVal <- rv
+                                halted <- true
                             else
-                                let br = { Bytes = body; Pos = 0; Limit = body.Length }
-                                match rdLebU32 br with
-                                | Err e -> Err e
-                                | Ok declCntU ->
-                                    let mutable extraLocals = 0
-                                    let mutable lErr = false
-                                    let mutable di = 0u
-                                    while di < declCntU && not lErr do
-                                        match rdLebU32 br, rdU8 br with
-                                        | Ok cU, Ok _vt -> extraLocals <- extraLocals + int cU
-                                        | _ -> lErr <- true
-                                        di <- di + 1u
-                                    if lErr || fType.Params.Length + extraLocals > maxLocalsPerFunc then Err Inval
+                                sp <- fr.StackBase
+                                if hasRet then push rv
+                                callDepth <- callDepth - 1
+                        else
+                            fr.CtrlDepth <- targetIdx
+                            fr.Pc <- cf.EndPos
+
+                while not halted && trapErr.IsNone && fuel > 0 do
+                    fuel <- fuel - 1
+                    steps <- steps + 1
+                    let fr = frames.[callDepth]
+                    if fr.Pc >= fr.BodyLen then
+                        trapErr <- Some Inval
+                    else
+                        let op = int fr.Body.[fr.Pc]
+                        fr.Pc <- fr.Pc + 1
+                        match op with
+                        | 0x00 -> trapErr <- Some Inval // unreachable
+                        | 0x01 -> () // nop
+                        | 0x02 | 0x03 -> // block / loop
+                            if fr.Pc >= fr.BodyLen then trapErr <- Some Inval
+                            else
+                                let bt = int fr.Body.[fr.Pc]
+                                fr.Pc <- fr.Pc + 1
+                                if fr.CtrlDepth >= maxControlDepth then trapErr <- Some Overflow
+                                else
+                                    match findMatchingElseOrEnd fr.Body fr.Pc fr.BodyLen false with
+                                    | Err e -> trapErr <- Some e
+                                    | Ok (struct (endPos, _)) ->
+                                        let cf = ctrls.[fr.CtrlBase + fr.CtrlDepth]
+                                        cf.IsLoop <- (op = 0x03)
+                                        cf.StartPos <- fr.Pc
+                                        cf.EndPos <- endPos
+                                        cf.StackHeight <- sp
+                                        cf.HasResult <- (bt <> 0x40)
+                                        fr.CtrlDepth <- fr.CtrlDepth + 1
+                        | 0x04 -> // if
+                            if fr.Pc >= fr.BodyLen then trapErr <- Some Inval
+                            else
+                                let bt = int fr.Body.[fr.Pc]
+                                fr.Pc <- fr.Pc + 1
+                                let cond = pop ()
+                                if trapErr.IsNone then
+                                    match findMatchingElseOrEnd fr.Body fr.Pc fr.BodyLen true with
+                                    | Err e -> trapErr <- Some e
+                                    | Ok (struct (midPos, hasElse)) ->
+                                        let endPos =
+                                            if hasElse then
+                                                match findMatchingElseOrEnd fr.Body midPos fr.BodyLen false with
+                                                | Ok (struct (ep, _)) -> ep
+                                                | Err _ -> -1
+                                            else midPos
+                                        if endPos < 0 then trapErr <- Some Inval
+                                        elif fr.CtrlDepth >= maxControlDepth then trapErr <- Some Overflow
+                                        else
+                                            let cf = ctrls.[fr.CtrlBase + fr.CtrlDepth]
+                                            cf.IsLoop <- false
+                                            cf.StartPos <- fr.Pc
+                                            cf.EndPos <- endPos
+                                            cf.StackHeight <- sp
+                                            cf.HasResult <- (bt <> 0x40)
+                                            fr.CtrlDepth <- fr.CtrlDepth + 1
+                                            if cond = 0L then
+                                                if hasElse then fr.Pc <- midPos
+                                                else
+                                                    fr.CtrlDepth <- fr.CtrlDepth - 1
+                                                    fr.Pc <- endPos
+                        | 0x05 -> // else (reached at end of taken if branch -> jump to end)
+                            if fr.CtrlDepth <= 1 then trapErr <- Some Inval
+                            else
+                                let cf = ctrls.[fr.CtrlBase + fr.CtrlDepth - 1]
+                                fr.CtrlDepth <- fr.CtrlDepth - 1
+                                fr.Pc <- cf.EndPos
+                        | 0x0B -> // end
+                            if fr.CtrlDepth <= 0 then trapErr <- Some Inval
+                            elif fr.CtrlDepth = 1 then
+                                let hasRet = fr.ResultCount > 0
+                                let rv = if hasRet then pop () else 0L
+                                if trapErr.IsNone then
+                                    if callDepth = 0 then
+                                        retVal <- rv
+                                        halted <- true
                                     else
-                                        let lBase = depth * maxLocalsPerFunc
-                                        for i = 0 to fType.Params.Length + extraLocals - 1 do locals.[lBase + i] <- 0L
-                                        for i = 0 to args.Length - 1 do locals.[lBase + i] <- args.[i]
-                                        let cBase = depth * maxControlDepth
-                                        ctrls.[cBase].IsLoop <- false
-                                        ctrls.[cBase].StartPos <- br.Pos
-                                        ctrls.[cBase].EndPos <- body.Length
-                                        ctrls.[cBase].StackHeight <- sp
-                                        ctrls.[cBase].HasResult <- fType.Results.Length > 0
-                                        Ok { FuncIdx = funcIdx
-                                             Body = body
-                                             BodyLen = body.Length
-                                             Pc = br.Pos
-                                             LocalBase = lBase
-                                             CtrlBase = cBase
-                                             CtrlDepth = 1
-                                             StackBase = sp
-                                             ResultCount = fType.Results.Length }
-
-                        match setupFrame 0 entryFunc entryArgs with
-                        | Err e -> Err e
-                        | Ok f0 ->
-                            frames.[0] <- f0
-                            let mutable callDepth = 0
-                            let mutable fuel = max 1 fuelLimit
-                            let mutable steps = 0
-                            let mutable halted = false
-                            let mutable trapErr : WasiErrno option = None
-                            let mutable retVal = 0L
-
-                            let push v =
-                                if sp >= maxStackDepth then trapErr <- Some Overflow
+                                        sp <- fr.StackBase
+                                        if hasRet then push rv
+                                        callDepth <- callDepth - 1
+                            else
+                                fr.CtrlDepth <- fr.CtrlDepth - 1
+                        | 0x0C -> // br
+                            let depth = int (readUImm fr)
+                            if trapErr.IsNone then doBranch fr depth
+                        | 0x0D -> // br_if
+                            let depth = int (readUImm fr)
+                            let cond = pop ()
+                            if trapErr.IsNone && cond <> 0L then doBranch fr depth
+                        | 0x0F -> // return
+                            let hasRet = fr.ResultCount > 0
+                            let rv = if hasRet then pop () else 0L
+                            if trapErr.IsNone then
+                                if callDepth = 0 then
+                                    retVal <- rv
+                                    halted <- true
                                 else
-                                    stack.[sp] <- v
-                                    sp <- sp + 1
-
-                            let pop () =
-                                if sp <= 0 then
-                                    trapErr <- Some Inval
-                                    0L
-                                else
-                                    sp <- sp - 1
-                                    stack.[sp]
-
-                            let readUImm (fr: CallFrame) : uint32 =
-                                let rr = { Bytes = fr.Body; Pos = fr.Pc; Limit = fr.BodyLen }
-                                match rdLebU32 rr with
-                                | Ok v ->
-                                    fr.Pc <- rr.Pos
-                                    v
-                                | Err _ ->
-                                    trapErr <- Some Inval
-                                    0u
-
-                            let readI32Imm (fr: CallFrame) : int =
-                                let rr = { Bytes = fr.Body; Pos = fr.Pc; Limit = fr.BodyLen }
-                                match rdLebI32 rr with
-                                | Ok v ->
-                                    fr.Pc <- rr.Pos
-                                    v
-                                | Err _ ->
-                                    trapErr <- Some Inval
-                                    0
-
-                            let readI64Imm (fr: CallFrame) : int64 =
-                                let rr = { Bytes = fr.Body; Pos = fr.Pc; Limit = fr.BodyLen }
-                                match rdLebI64 rr with
-                                | Ok v ->
-                                    fr.Pc <- rr.Pos
-                                    v
-                                | Err _ ->
-                                    trapErr <- Some Inval
-                                    0L
-
-                            let doBranch (fr: CallFrame) (relDepth: int) =
-                                let targetIdx = fr.CtrlDepth - 1 - relDepth
-                                if targetIdx < 0 then trapErr <- Some Inval
-                                else
-                                    let cf = ctrls.[fr.CtrlBase + targetIdx]
-                                    let carry = cf.HasResult && not cf.IsLoop
-                                    let carryVal = if carry then pop () else 0L
-                                    sp <- cf.StackHeight
-                                    if carry then push carryVal
-                                    if cf.IsLoop then
-                                        fr.CtrlDepth <- targetIdx + 1
-                                        fr.Pc <- cf.StartPos
-                                    elif targetIdx = 0 then
-                                        // Return from function
-                                        let hasRet = fr.ResultCount > 0
-                                        let rv = if hasRet then carryVal else 0L
-                                        if callDepth = 0 then
-                                            retVal <- rv
+                                    sp <- fr.StackBase
+                                    if hasRet then push rv
+                                    callDepth <- callDepth - 1
+                        | 0x10 -> // call
+                            let target = int (readUImm fr)
+                            if trapErr.IsNone then
+                                if target < m.Imports.Length then
+                                    let imp = m.Imports.[target]
+                                    let fType = m.Types.[imp.TypeIdx]
+                                    let argc = fType.Params.Length
+                                    let callArgs = Array.zeroCreate<int64> argc
+                                    for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
+                                    if trapErr.IsNone then
+                                        match dispatchImport host mem memLen imp callArgs with
+                                        | Err e -> trapErr <- Some e
+                                        | Ok None ->
                                             halted <- true
-                                        else
-                                            sp <- fr.StackBase
-                                            if hasRet then push rv
-                                            callDepth <- callDepth - 1
+                                        | Ok (Some v) ->
+                                            if fType.Results.Length > 0 then push v
+                                elif target < m.Imports.Length + m.FuncTypeIdxs.Length then
+                                    if callDepth + 1 >= maxCallDepth then trapErr <- Some Overflow
                                     else
-                                        fr.CtrlDepth <- targetIdx
-                                        fr.Pc <- cf.EndPos
-
-                            while not halted && trapErr.IsNone && fuel > 0 do
-                                fuel <- fuel - 1
-                                steps <- steps + 1
-                                let fr = frames.[callDepth]
-                                if fr.Pc >= fr.BodyLen then
-                                    trapErr <- Some Inval
+                                        let fType = m.Types.[m.FuncTypeIdxs.[target - m.Imports.Length]]
+                                        let argc = fType.Params.Length
+                                        let callArgs = Array.zeroCreate<int64> argc
+                                        for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
+                                        if trapErr.IsNone then
+                                            match setupFrame (callDepth + 1) target callArgs with
+                                            | Err e -> trapErr <- Some e
+                                            | Ok nf ->
+                                                callDepth <- callDepth + 1
+                                                frames.[callDepth] <- nf
+                                else trapErr <- Some Inval
+                        | 0x1A -> pop () |> ignore // drop
+                        | 0x1B -> // select
+                            let c = pop ()
+                            let v2 = pop ()
+                            let v1 = pop ()
+                            if trapErr.IsNone then push (if c <> 0L then v1 else v2)
+                        | 0x20 -> // local.get
+                            let idx = int (readUImm fr)
+                            if idx < 0 || idx >= maxLocalsPerFunc then trapErr <- Some Inval
+                            else push locals.[fr.LocalBase + idx]
+                        | 0x21 -> // local.set
+                            let idx = int (readUImm fr)
+                            let v = pop ()
+                            if idx < 0 || idx >= maxLocalsPerFunc then trapErr <- Some Inval
+                            elif trapErr.IsNone then locals.[fr.LocalBase + idx] <- v
+                        | 0x22 -> // local.tee
+                            let idx = int (readUImm fr)
+                            if sp <= 0 || idx < 0 || idx >= maxLocalsPerFunc then trapErr <- Some Inval
+                            else locals.[fr.LocalBase + idx] <- stack.[sp - 1]
+                        | 0x23 -> // global.get
+                            let idx = int (readUImm fr)
+                            if idx < 0 || idx >= globals.Length then trapErr <- Some Inval
+                            else push globals.[idx]
+                        | 0x24 -> // global.set
+                            let idx = int (readUImm fr)
+                            let v = pop ()
+                            if idx < 0 || idx >= globals.Length then trapErr <- Some Inval
+                            elif trapErr.IsNone then globals.[idx] <- v
+                        | 0x28 | 0x29 | 0x2C | 0x2D | 0x2E | 0x2F -> // loads
+                            let _align = readUImm fr
+                            let memOff = int (readUImm fr)
+                            let baseOff = int (uint32 (pop ()))
+                            let width =
+                                if op = 0x28 then 4
+                                elif op = 0x29 then 8
+                                elif op = 0x2C || op = 0x2D then 1
+                                else 2
+                            if trapErr.IsNone then
+                                let at = int64 (uint32 baseOff) + int64 (uint32 memOff)
+                                if at < 0L || at + int64 width > int64 memLen then trapErr <- Some Fault
                                 else
-                                    let op = int fr.Body.[fr.Pc]
-                                    fr.Pc <- fr.Pc + 1
+                                    let p = int at
+                                    let v =
+                                        match op with
+                                        | 0x28 -> int64 (readI32LE mem p)
+                                        | 0x29 -> readI64LE mem p
+                                        | 0x2C -> (int64 mem.[p] <<< 56) >>> 56
+                                        | 0x2D -> int64 mem.[p]
+                                        | 0x2E -> (int64 (readU16LE mem p) <<< 48) >>> 48
+                                        | _ -> int64 (readU16LE mem p)
+                                    push v
+                        | 0x36 | 0x37 | 0x3A | 0x3B -> // stores
+                            let _align = readUImm fr
+                            let memOff = int (readUImm fr)
+                            let v = pop ()
+                            let baseOff = int (uint32 (pop ()))
+                            let width =
+                                if op = 0x36 then 4
+                                elif op = 0x37 then 8
+                                elif op = 0x3A then 1
+                                else 2
+                            if trapErr.IsNone then
+                                let at = int64 (uint32 baseOff) + int64 (uint32 memOff)
+                                if at < 0L || at + int64 width > int64 memLen then trapErr <- Some Fault
+                                else
+                                    let p = int at
                                     match op with
-                                    | 0x00 -> trapErr <- Some Inval // unreachable
-                                    | 0x01 -> () // nop
-                                    | 0x02 | 0x03 -> // block / loop
-                                        if fr.Pc >= fr.BodyLen then trapErr <- Some Inval
-                                        else
-                                            let bt = int fr.Body.[fr.Pc]
-                                            fr.Pc <- fr.Pc + 1
-                                            if fr.CtrlDepth >= maxControlDepth then trapErr <- Some Overflow
-                                            else
-                                                match findMatchingElseOrEnd fr.Body fr.Pc fr.BodyLen false with
-                                                | Err e -> trapErr <- Some e
-                                                | Ok (struct (endPos, _)) ->
-                                                    let cf = ctrls.[fr.CtrlBase + fr.CtrlDepth]
-                                                    cf.IsLoop <- (op = 0x03)
-                                                    cf.StartPos <- fr.Pc
-                                                    cf.EndPos <- endPos
-                                                    cf.StackHeight <- sp
-                                                    cf.HasResult <- (bt <> 0x40)
-                                                    fr.CtrlDepth <- fr.CtrlDepth + 1
-                                    | 0x04 -> // if
-                                        if fr.Pc >= fr.BodyLen then trapErr <- Some Inval
-                                        else
-                                            let bt = int fr.Body.[fr.Pc]
-                                            fr.Pc <- fr.Pc + 1
-                                            let cond = pop ()
-                                            if trapErr.IsNone then
-                                                match findMatchingElseOrEnd fr.Body fr.Pc fr.BodyLen true with
-                                                | Err e -> trapErr <- Some e
-                                                | Ok (struct (midPos, hasElse)) ->
-                                                    let endPos =
-                                                        if hasElse then
-                                                            match findMatchingElseOrEnd fr.Body midPos fr.BodyLen false with
-                                                            | Ok (struct (ep, _)) -> ep
-                                                            | Err _ -> -1
-                                                        else midPos
-                                                    if endPos < 0 then trapErr <- Some Inval
-                                                    elif fr.CtrlDepth >= maxControlDepth then trapErr <- Some Overflow
-                                                    else
-                                                        let cf = ctrls.[fr.CtrlBase + fr.CtrlDepth]
-                                                        cf.IsLoop <- false
-                                                        cf.StartPos <- fr.Pc
-                                                        cf.EndPos <- endPos
-                                                        cf.StackHeight <- sp
-                                                        cf.HasResult <- (bt <> 0x40)
-                                                        fr.CtrlDepth <- fr.CtrlDepth + 1
-                                                        if cond = 0L then
-                                                            if hasElse then fr.Pc <- midPos
-                                                            else
-                                                                fr.CtrlDepth <- fr.CtrlDepth - 1
-                                                                fr.Pc <- endPos
-                                    | 0x05 -> // else (reached at end of taken if branch -> jump to end)
-                                        if fr.CtrlDepth <= 1 then trapErr <- Some Inval
-                                        else
-                                            let cf = ctrls.[fr.CtrlBase + fr.CtrlDepth - 1]
-                                            fr.CtrlDepth <- fr.CtrlDepth - 1
-                                            fr.Pc <- cf.EndPos
-                                    | 0x0B -> // end
-                                        if fr.CtrlDepth <= 0 then trapErr <- Some Inval
-                                        elif fr.CtrlDepth = 1 then
-                                            let hasRet = fr.ResultCount > 0
-                                            let rv = if hasRet then pop () else 0L
-                                            if trapErr.IsNone then
-                                                if callDepth = 0 then
-                                                    retVal <- rv
-                                                    halted <- true
-                                                else
-                                                    sp <- fr.StackBase
-                                                    if hasRet then push rv
-                                                    callDepth <- callDepth - 1
-                                        else
-                                            fr.CtrlDepth <- fr.CtrlDepth - 1
-                                    | 0x0C -> // br
-                                        let depth = int (readUImm fr)
-                                        if trapErr.IsNone then doBranch fr depth
-                                    | 0x0D -> // br_if
-                                        let depth = int (readUImm fr)
-                                        let cond = pop ()
-                                        if trapErr.IsNone && cond <> 0L then doBranch fr depth
-                                    | 0x0F -> // return
-                                        let hasRet = fr.ResultCount > 0
-                                        let rv = if hasRet then pop () else 0L
-                                        if trapErr.IsNone then
-                                            if callDepth = 0 then
-                                                retVal <- rv
-                                                halted <- true
-                                            else
-                                                sp <- fr.StackBase
-                                                if hasRet then push rv
-                                                callDepth <- callDepth - 1
-                                    | 0x10 -> // call
-                                        let target = int (readUImm fr)
-                                        if trapErr.IsNone then
-                                            if target < m.Imports.Length then
-                                                let imp = m.Imports.[target]
-                                                let fType = m.Types.[imp.TypeIdx]
-                                                let argc = fType.Params.Length
-                                                let callArgs = Array.zeroCreate<int64> argc
-                                                for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
-                                                if trapErr.IsNone then
-                                                    match dispatchImport host mem memLen imp callArgs with
-                                                    | Err e -> trapErr <- Some e
-                                                    | Ok None ->
-                                                        halted <- true
-                                                    | Ok (Some v) ->
-                                                        if fType.Results.Length > 0 then push v
-                                            elif target < m.Imports.Length + m.FuncTypeIdxs.Length then
-                                                if callDepth + 1 >= maxCallDepth then trapErr <- Some Overflow
-                                                else
-                                                    let fType = m.Types.[m.FuncTypeIdxs.[target - m.Imports.Length]]
-                                                    let argc = fType.Params.Length
-                                                    let callArgs = Array.zeroCreate<int64> argc
-                                                    for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
-                                                    if trapErr.IsNone then
-                                                        match setupFrame (callDepth + 1) target callArgs with
-                                                        | Err e -> trapErr <- Some e
-                                                        | Ok nf ->
-                                                            callDepth <- callDepth + 1
-                                                            frames.[callDepth] <- nf
-                                            else trapErr <- Some Inval
-                                    | 0x1A -> pop () |> ignore // drop
-                                    | 0x1B -> // select
-                                        let c = pop ()
-                                        let v2 = pop ()
-                                        let v1 = pop ()
-                                        if trapErr.IsNone then push (if c <> 0L then v1 else v2)
-                                    | 0x20 -> // local.get
-                                        let idx = int (readUImm fr)
-                                        if idx < 0 || idx >= maxLocalsPerFunc then trapErr <- Some Inval
-                                        else push locals.[fr.LocalBase + idx]
-                                    | 0x21 -> // local.set
-                                        let idx = int (readUImm fr)
-                                        let v = pop ()
-                                        if idx < 0 || idx >= maxLocalsPerFunc then trapErr <- Some Inval
-                                        elif trapErr.IsNone then locals.[fr.LocalBase + idx] <- v
-                                    | 0x22 -> // local.tee
-                                        let idx = int (readUImm fr)
-                                        if sp <= 0 || idx < 0 || idx >= maxLocalsPerFunc then trapErr <- Some Inval
-                                        else locals.[fr.LocalBase + idx] <- stack.[sp - 1]
-                                    | 0x23 -> // global.get
-                                        let idx = int (readUImm fr)
-                                        if idx < 0 || idx >= globals.Length then trapErr <- Some Inval
-                                        else push globals.[idx]
-                                    | 0x24 -> // global.set
-                                        let idx = int (readUImm fr)
-                                        let v = pop ()
-                                        if idx < 0 || idx >= globals.Length then trapErr <- Some Inval
-                                        elif trapErr.IsNone then globals.[idx] <- v
-                                    | 0x28 | 0x29 | 0x2C | 0x2D | 0x2E | 0x2F -> // loads
-                                        let _align = readUImm fr
-                                        let memOff = int (readUImm fr)
-                                        let baseOff = int (uint32 (pop ()))
-                                        let width =
-                                            if op = 0x28 then 4
-                                            elif op = 0x29 then 8
-                                            elif op = 0x2C || op = 0x2D then 1
-                                            else 2
-                                        if trapErr.IsNone then
-                                            let at = int64 (uint32 baseOff) + int64 (uint32 memOff)
-                                            if at < 0L || at + int64 width > int64 memLen then trapErr <- Some Fault
-                                            else
-                                                let p = int at
-                                                let v =
-                                                    match op with
-                                                    | 0x28 -> int64 (readI32LE mem p)
-                                                    | 0x29 -> readI64LE mem p
-                                                    | 0x2C -> (int64 mem.[p] <<< 56) >>> 56
-                                                    | 0x2D -> int64 mem.[p]
-                                                    | 0x2E -> (int64 (readU16LE mem p) <<< 48) >>> 48
-                                                    | _ -> int64 (readU16LE mem p)
-                                                push v
-                                    | 0x36 | 0x37 | 0x3A | 0x3B -> // stores
-                                        let _align = readUImm fr
-                                        let memOff = int (readUImm fr)
-                                        let v = pop ()
-                                        let baseOff = int (uint32 (pop ()))
-                                        let width =
-                                            if op = 0x36 then 4
-                                            elif op = 0x37 then 8
-                                            elif op = 0x3A then 1
-                                            else 2
-                                        if trapErr.IsNone then
-                                            let at = int64 (uint32 baseOff) + int64 (uint32 memOff)
-                                            if at < 0L || at + int64 width > int64 memLen then trapErr <- Some Fault
-                                            else
-                                                let p = int at
-                                                match op with
-                                                | 0x36 -> writeI32LE mem p (int v)
-                                                | 0x37 -> writeI64LE mem p v
-                                                | 0x3A -> mem.[p] <- byte (v &&& 0xFFL)
-                                                | _ ->
-                                                    mem.[p] <- byte (v &&& 0xFFL)
-                                                    mem.[p + 1] <- byte ((v >>> 8) &&& 0xFFL)
-                                    | 0x3F -> // memory.size
-                                        let _z = readUImm fr
-                                        push (int64 (memLen >>> 16))
-                                    | 0x40 -> // memory.grow
-                                        let _z = readUImm fr
-                                        let delta = int (pop ())
-                                        let curPages = memLen >>> 16
-                                        if delta < 0 || curPages + delta > m.MaxPages then push -1L
-                                        else
-                                            memLen <- (curPages + delta) * 65536
-                                            push (int64 curPages)
-                                    | 0x41 -> // i32.const
-                                        let v = readI32Imm fr
-                                        if trapErr.IsNone then push (int64 v)
-                                    | 0x42 -> // i64.const
-                                        let v = readI64Imm fr
-                                        if trapErr.IsNone then push v
-                                    | 0x45 -> // i32.eqz
-                                        let v = int (pop ())
-                                        if trapErr.IsNone then push (if v = 0 then 1L else 0L)
-                                    | 0x46 | 0x47 | 0x48 | 0x49 | 0x4A | 0x4B | 0x4C | 0x4D | 0x4E | 0x4F ->
-                                        let b = int (pop ())
-                                        let a = int (pop ())
-                                        if trapErr.IsNone then
-                                            let r =
-                                                match op with
-                                                | 0x46 -> a = b
-                                                | 0x47 -> a <> b
-                                                | 0x48 -> a < b
-                                                | 0x49 -> uint32 a < uint32 b
-                                                | 0x4A -> a > b
-                                                | 0x4B -> uint32 a > uint32 b
-                                                | 0x4C -> a <= b
-                                                | 0x4D -> uint32 a <= uint32 b
-                                                | 0x4E -> a >= b
-                                                | _ -> uint32 a >= uint32 b
-                                            push (if r then 1L else 0L)
-                                    | 0x51 | 0x52 -> // i64.eq / i64.ne
-                                        let b = pop ()
-                                        let a = pop ()
-                                        if trapErr.IsNone then
-                                            push (if (if op = 0x51 then a = b else a <> b) then 1L else 0L)
-                                    | 0x6A | 0x6B | 0x6C | 0x6D | 0x6E | 0x6F | 0x70
-                                    | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 ->
-                                        let b = int (pop ())
-                                        let a = int (pop ())
-                                        if trapErr.IsNone then
-                                            if (op = 0x6D || op = 0x6E || op = 0x6F || op = 0x70) && b = 0 then
-                                                trapErr <- Some Inval
-                                            elif op = 0x6D && a = -2147483648 && b = -1 then
-                                                trapErr <- Some Overflow
-                                            else
-                                                let res =
-                                                    match op with
-                                                    | 0x6A -> a + b
-                                                    | 0x6B -> a - b
-                                                    | 0x6C -> a * b
-                                                    | 0x6D -> a / b
-                                                    | 0x6E -> int (uint32 a / uint32 b)
-                                                    | 0x6F -> a % b
-                                                    | 0x70 -> int (uint32 a % uint32 b)
-                                                    | 0x71 -> a &&& b
-                                                    | 0x72 -> a ||| b
-                                                    | 0x73 -> a ^^^ b
-                                                    | 0x74 -> a <<< (b &&& 31)
-                                                    | 0x75 -> a >>> (b &&& 31)
-                                                    | 0x76 -> int (uint32 a >>> (b &&& 31))
-                                                    | 0x77 -> (a <<< (b &&& 31)) ||| int (uint32 a >>> (-b &&& 31))
-                                                    | _ -> int (uint32 a >>> (b &&& 31)) ||| (a <<< (-b &&& 31))
-                                                push (int64 res)
-                                    | 0x7C | 0x7D | 0x83 | 0x84 | 0x85 | 0x86 | 0x88 -> // i64 binops
-                                        let b = pop ()
-                                        let a = pop ()
-                                        if trapErr.IsNone then
-                                            let res =
-                                                match op with
-                                                | 0x7C -> a + b
-                                                | 0x7D -> a - b
-                                                | 0x83 -> a &&& b
-                                                | 0x84 -> a ||| b
-                                                | 0x85 -> a ^^^ b
-                                                | 0x86 -> a <<< (int b &&& 63)
-                                                | _ -> int64 ((uint64 a) >>> (int b &&& 63))
-                                            push res
-                                    | 0xA7 -> // i32.wrap_i64
-                                        let v = pop ()
-                                        if trapErr.IsNone then push (int64 (int v))
-                                    | 0xAC -> // i64.extend_i32_s
-                                        let v = int (pop ())
-                                        if trapErr.IsNone then push (int64 v)
-                                    | 0xAD -> // i64.extend_i32_u
-                                        let v = uint32 (int (pop ()))
-                                        if trapErr.IsNone then push (int64 v)
-                                    | _ -> trapErr <- Some NoSys
+                                    | 0x36 -> writeI32LE mem p (int v)
+                                    | 0x37 -> writeI64LE mem p v
+                                    | 0x3A -> mem.[p] <- byte (v &&& 0xFFL)
+                                    | _ ->
+                                        mem.[p] <- byte (v &&& 0xFFL)
+                                        mem.[p + 1] <- byte ((v >>> 8) &&& 0xFFL)
+                        | 0x3F -> // memory.size
+                            let _z = readUImm fr
+                            push (int64 (memLen >>> 16))
+                        | 0x40 -> // memory.grow
+                            let _z = readUImm fr
+                            let delta = int (pop ())
+                            let curPages = memLen >>> 16
+                            if delta < 0 || curPages + delta > m.MaxPages then push -1L
+                            else
+                                memLen <- (curPages + delta) * 65536
+                                push (int64 curPages)
+                        | 0x41 -> // i32.const
+                            let v = readI32Imm fr
+                            if trapErr.IsNone then push (int64 v)
+                        | 0x42 -> // i64.const
+                            let v = readI64Imm fr
+                            if trapErr.IsNone then push v
+                        | 0x45 -> // i32.eqz
+                            let v = int (pop ())
+                            if trapErr.IsNone then push (if v = 0 then 1L else 0L)
+                        | 0x46 | 0x47 | 0x48 | 0x49 | 0x4A | 0x4B | 0x4C | 0x4D | 0x4E | 0x4F ->
+                            let b = int (pop ())
+                            let a = int (pop ())
+                            if trapErr.IsNone then
+                                let r =
+                                    match op with
+                                    | 0x46 -> a = b
+                                    | 0x47 -> a <> b
+                                    | 0x48 -> a < b
+                                    | 0x49 -> uint32 a < uint32 b
+                                    | 0x4A -> a > b
+                                    | 0x4B -> uint32 a > uint32 b
+                                    | 0x4C -> a <= b
+                                    | 0x4D -> uint32 a <= uint32 b
+                                    | 0x4E -> a >= b
+                                    | _ -> uint32 a >= uint32 b
+                                push (if r then 1L else 0L)
+                        | 0x51 | 0x52 -> // i64.eq / i64.ne
+                            let b = pop ()
+                            let a = pop ()
+                            if trapErr.IsNone then
+                                push (if (if op = 0x51 then a = b else a <> b) then 1L else 0L)
+                        | 0x6A | 0x6B | 0x6C | 0x6D | 0x6E | 0x6F | 0x70
+                        | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 ->
+                            let b = int (pop ())
+                            let a = int (pop ())
+                            if trapErr.IsNone then
+                                if (op = 0x6D || op = 0x6E || op = 0x6F || op = 0x70) && b = 0 then
+                                    trapErr <- Some Inval
+                                elif op = 0x6D && a = -2147483648 && b = -1 then
+                                    trapErr <- Some Overflow
+                                else
+                                    let res =
+                                        match op with
+                                        | 0x6A -> a + b
+                                        | 0x6B -> a - b
+                                        | 0x6C -> a * b
+                                        | 0x6D -> a / b
+                                        | 0x6E -> int (uint32 a / uint32 b)
+                                        | 0x6F -> a % b
+                                        | 0x70 -> int (uint32 a % uint32 b)
+                                        | 0x71 -> a &&& b
+                                        | 0x72 -> a ||| b
+                                        | 0x73 -> a ^^^ b
+                                        | 0x74 -> a <<< (b &&& 31)
+                                        | 0x75 -> a >>> (b &&& 31)
+                                        | 0x76 -> int (uint32 a >>> (b &&& 31))
+                                        | 0x77 -> (a <<< (b &&& 31)) ||| int (uint32 a >>> (-b &&& 31))
+                                        | _ -> int (uint32 a >>> (b &&& 31)) ||| (a <<< (-b &&& 31))
+                                    push (int64 res)
+                        | 0x7C | 0x7D | 0x83 | 0x84 | 0x85 | 0x86 | 0x88 -> // i64 binops
+                            let b = pop ()
+                            let a = pop ()
+                            if trapErr.IsNone then
+                                let res =
+                                    match op with
+                                    | 0x7C -> a + b
+                                    | 0x7D -> a - b
+                                    | 0x83 -> a &&& b
+                                    | 0x84 -> a ||| b
+                                    | 0x85 -> a ^^^ b
+                                    | 0x86 -> a <<< (int b &&& 63)
+                                    | _ -> int64 ((uint64 a) >>> (int b &&& 63))
+                                push res
+                        | 0xA7 -> // i32.wrap_i64
+                            let v = pop ()
+                            if trapErr.IsNone then push (int64 (int v))
+                        | 0xAC -> // i64.extend_i32_s
+                            let v = int (pop ())
+                            if trapErr.IsNone then push (int64 v)
+                        | 0xAD -> // i64.extend_i32_u
+                            let v = uint32 (int (pop ()))
+                            if trapErr.IsNone then push (int64 v)
+                        | _ -> trapErr <- Some NoSys
 
-                            match trapErr with
-                            | Some e -> Err e
-                            | None when not halted -> Err NoSpc // out of fuel
-                            | None ->
-                                Ok { ReturnValue = retVal
-                                     Memory = mem
-                                     MemorySize = memLen
-                                     StepsUsed = steps
-                                     ExitCode = host.ExitCode }
+                inst.MemLen <- memLen
+                match trapErr with
+                | Some e -> Err e
+                | None when not halted -> Err NoSpc // out of fuel
+                | None ->
+                    Ok { ReturnValue = retVal
+                         Memory = mem
+                         MemorySize = memLen
+                         StepsUsed = steps
+                         ExitCode = host.ExitCode }
+
+/// Execute an exported function of a real WebAssembly v1 (.wasm) binary module
+/// under strict capability isolation, fuel metering, and bounds checks.
+let runModule
+    (host: Host)
+    (wasm: byte[])
+    (entryExport: string)
+    (entryArgs: int64[])
+    (fuelLimit: int)
+    (maxPagesCap: int)
+    : WasiResult<WasmRunResult> =
+    match instantiateModule host wasm maxPagesCap with
+    | Err e -> Err e
+    | Ok inst -> callInstanceFunc inst entryExport entryArgs fuelLimit
+
+// ============================================================================
+// Canonical ABI Memory Adapter
+// (cabi_realloc, retptr multi-value lowering, strict UTF-8, list/option/result)
+//
+// Zero host recursion. All pointer arithmetic uses overflow-free int64 checks.
+// ============================================================================
+
+let private isPow2Align (a: int) : bool =
+    a = 1 || a = 2 || a = 4 || a = 8 || a = 16
+
+let private cabiAlignUp (n: int64) (a: int) : int64 =
+    let mask = int64 (a - 1)
+    (n + mask) &&& (~~~mask)
+
+/// Validate a guest linear-memory offset returned by cabi_realloc or passed in.
+let cabiAllocValidatePtr (memLen: int) (off: int) (align: int) (size: int) : WasiResult<int> =
+    if not (isPow2Align align) || off < 0 || size < 0 then Err Inval
+    elif size > 0 && (off % align) <> 0 then Err Inval
+    elif not (memRangeOk memLen off size) then Err Fault
+    else Ok off
+
+type CabiBumpAllocator = {
+    Base: int
+    Limit: int
+    mutable Cursor: int
+}
+
+/// Create an explicit bounded bump allocator inside guest linear memory.
+let createCabiBump (baseOff: int) (size: int) (memLen: int) : WasiResult<CabiBumpAllocator> =
+    if not (memRangeOk memLen baseOff size) then Err Fault
+    else Ok { Base = baseOff; Limit = baseOff + size; Cursor = baseOff }
+
+/// Bounded bump-adapter implementing canonical ABI cabi_realloc semantics
+/// with overflow-free int64 arithmetic.
+let cabiBumpRealloc
+    (alloc: CabiBumpAllocator)
+    (mem: byte[])
+    (memLen: int)
+    (oldOff: int)
+    (oldSize: int)
+    (align: int)
+    (newSize: int)
+    : WasiResult<int> =
+    if not (isPow2Align align) || oldOff < 0 || oldSize < 0 || newSize < 0 then Err Inval
+    elif oldSize > 0 && not (memRangeOk memLen oldOff oldSize) then Err Fault
+    elif newSize = 0 then
+        if align <= memLen then Ok align else Ok 0
+    else
+        let aligned = cabiAlignUp (int64 alloc.Cursor) align
+        let nextEnd = aligned + int64 newSize
+        if aligned < int64 alloc.Base || nextEnd > int64 alloc.Limit || nextEnd > int64 memLen then
+            Err NoSpc
+        else
+            let dst = int aligned
+            if oldSize > 0 then
+                let copyLen = min oldSize newSize
+                copyBytes mem oldOff mem dst copyLen
+            alloc.Cursor <- int nextEnd
+            Ok dst
+
+type CabiAlloc = {
+    Realloc: byte[] -> int -> int -> int -> int -> int -> WasiResult<int>
+    MemLen: int -> int
+}
+
+/// Wrap an explicit bounded bump allocator as a CabiAlloc.
+let cabiAllocOfBump (alloc: CabiBumpAllocator) : CabiAlloc =
+    { Realloc = fun mem memLen oldPtr oldSize align newSize ->
+        cabiBumpRealloc alloc mem memLen oldPtr oldSize align newSize
+      MemLen = fun fallback -> fallback }
+
+/// Wrap a guest-exported `cabi_realloc(i32, i32, i32, i32) -> i32` function on
+/// an instantiated core Wasm module as a CabiAlloc (bounded fuel, strict bounds).
+let cabiAllocOfInstance (inst: WasmInstance) (reallocExport: string) (fuelLimit: int) : CabiAlloc =
+    { Realloc = fun _mem _memLen oldPtr oldSize align newSize ->
+        if not (isPow2Align align) || oldPtr < 0 || oldSize < 0 || newSize < 0 then Err Inval
+        elif oldSize > 0 && not (memRangeOk inst.MemLen oldPtr oldSize) then Err Fault
+        else
+            let args = [| int64 oldPtr; int64 oldSize; int64 align; int64 newSize |]
+            match callInstanceFunc inst reallocExport args fuelLimit with
+            | Err e -> Err e
+            | Ok res ->
+                let ptr = int (uint32 res.ReturnValue)
+                if newSize = 0 then
+                    if ptr < 0 || ptr > inst.MemLen then Err Fault else Ok ptr
+                else
+                    cabiAllocValidatePtr inst.MemLen ptr align newSize
+      MemLen = fun _ -> inst.MemLen }
+
+type CabiType =
+    | CabiBool
+    | CabiU8
+    | CabiS8
+    | CabiU16
+    | CabiS16
+    | CabiU32
+    | CabiS32
+    | CabiU64
+    | CabiS64
+    | CabiString
+    | CabiList of elem: CabiType
+    | CabiOption of inner: CabiType
+    | CabiResult of okType: CabiType option * errType: CabiType option
+
+type CabiVal =
+    | CValBool of bool
+    | CValU8 of byte
+    | CValS8 of int
+    | CValU16 of int
+    | CValS16 of int
+    | CValU32 of uint32
+    | CValS32 of int
+    | CValU64 of uint64
+    | CValS64 of int64
+    | CValString of string
+    | CValList of CabiVal[]
+    | CValOption of CabiVal option
+    | CValResultOk of CabiVal option
+    | CValResultErr of CabiVal option
+
+type private LayoutWork =
+    | LWorkType of ty: CabiType * depth: int
+    | LWorkOption
+    | LWorkResult of hasOk: bool * hasErr: bool
+
+/// Compute canonical ABI (align, byteSize) iteratively (zero host recursion,
+/// bounded nesting depth maxCabiDepth, overflow-free int64 checks).
+let cabiLayout (ty: CabiType) : WasiResult<struct (int * int)> =
+    let maxW = maxCabiDepth * 4 + 8
+    let work = Array.zeroCreate<LayoutWork> maxW
+    let alignStack = Array.zeroCreate<int> maxW
+    let sizeStack = Array.zeroCreate<int64> maxW
+    let mutable wp = 0
+    let mutable vp = 0
+    let mutable err : WasiErrno option = None
+    work.[wp] <- LWorkType (ty, 0)
+    wp <- wp + 1
+    while wp > 0 && err.IsNone do
+        wp <- wp - 1
+        match work.[wp] with
+        | LWorkType (t, d) ->
+            if d > maxCabiDepth then err <- Some Inval
+            else
+                match t with
+                | CabiBool | CabiU8 | CabiS8 ->
+                    alignStack.[vp] <- 1; sizeStack.[vp] <- 1L; vp <- vp + 1
+                | CabiU16 | CabiS16 ->
+                    alignStack.[vp] <- 2; sizeStack.[vp] <- 2L; vp <- vp + 1
+                | CabiU32 | CabiS32 ->
+                    alignStack.[vp] <- 4; sizeStack.[vp] <- 4L; vp <- vp + 1
+                | CabiU64 | CabiS64 ->
+                    alignStack.[vp] <- 8; sizeStack.[vp] <- 8L; vp <- vp + 1
+                | CabiString | CabiList _ ->
+                    alignStack.[vp] <- 4; sizeStack.[vp] <- 8L; vp <- vp + 1
+                | CabiOption inner ->
+                    if wp + 2 > maxW then err <- Some Overflow
+                    else
+                        work.[wp] <- LWorkOption; wp <- wp + 1
+                        work.[wp] <- LWorkType (inner, d + 1); wp <- wp + 1
+                | CabiResult (okT, errT) ->
+                    let need = 1 + (if okT.IsSome then 1 else 0) + (if errT.IsSome then 1 else 0)
+                    if wp + need > maxW then err <- Some Overflow
+                    else
+                        work.[wp] <- LWorkResult (okT.IsSome, errT.IsSome); wp <- wp + 1
+                        match errT with
+                        | Some et -> work.[wp] <- LWorkType (et, d + 1); wp <- wp + 1
+                        | None -> ()
+                        match okT with
+                        | Some ot -> work.[wp] <- LWorkType (ot, d + 1); wp <- wp + 1
+                        | None -> ()
+        | LWorkOption ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                let ia = alignStack.[vp]
+                let isz = sizeStack.[vp]
+                let a = max 1 ia
+                let pOff = cabiAlignUp 1L ia
+                let total = cabiAlignUp (pOff + isz) a
+                if total > 0x7FFFFFFFL then err <- Some Overflow
+                else
+                    alignStack.[vp] <- a; sizeStack.[vp] <- total; vp <- vp + 1
+        | LWorkResult (hasOk, hasErr) ->
+            let mutable pa = 1
+            let mutable psz = 0L
+            if hasErr then
+                if vp < 1 then err <- Some Inval
+                else
+                    vp <- vp - 1
+                    pa <- max pa alignStack.[vp]
+                    psz <- max psz sizeStack.[vp]
+            if hasOk && err.IsNone then
+                if vp < 1 then err <- Some Inval
+                else
+                    vp <- vp - 1
+                    pa <- max pa alignStack.[vp]
+                    psz <- max psz sizeStack.[vp]
+            if err.IsNone then
+                let pOff = cabiAlignUp 1L pa
+                let total = cabiAlignUp (pOff + psz) pa
+                if total > 0x7FFFFFFFL then err <- Some Overflow
+                else
+                    alignStack.[vp] <- pa; sizeStack.[vp] <- total; vp <- vp + 1
+    match err with
+    | Some e -> Err e
+    | None when vp <> 1 -> Err Inval
+    | None -> Ok (struct (alignStack.[0], int sizeStack.[0]))
+
+let cabiAlign (ty: CabiType) : WasiResult<int> =
+    match cabiLayout ty with
+    | Ok (struct (a, _)) -> Ok a
+    | Err e -> Err e
+
+let cabiSize (ty: CabiType) : WasiResult<int> =
+    match cabiLayout ty with
+    | Ok (struct (_, sz)) -> Ok sz
+    | Err e -> Err e
+
+type private LiftTask =
+    | LtRead of ty: CabiType * off: int * depth: int
+    | LtWrapOption
+    | LtWrapResultOk
+    | LtWrapResultErr
+    | LtWrapList of count: int
+
+[<Literal>]
+let private maxCabiWorkItems = 8192
+
+/// Lift a typed Canonical ABI value from guest linear memory at `off`.
+/// Enforces strict UTF-8 validation, valid discriminants, alignment,
+/// overflow-free bounds checks, and zero host recursion.
+let cabiLift (mem: byte[]) (memLen: int) (ty: CabiType) (off: int) : WasiResult<CabiVal> =
+    let work = Array.zeroCreate<LiftTask> maxCabiWorkItems
+    let vals = Array.zeroCreate<CabiVal> maxCabiWorkItems
+    let mutable wp = 0
+    let mutable vp = 0
+    let mutable err : WasiErrno option = None
+    work.[wp] <- LtRead (ty, off, 0)
+    wp <- wp + 1
+    while wp > 0 && err.IsNone do
+        wp <- wp - 1
+        match work.[wp] with
+        | LtWrapOption ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                vals.[vp] <- CValOption (Some vals.[vp])
+                vp <- vp + 1
+        | LtWrapResultOk ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                vals.[vp] <- CValResultOk (Some vals.[vp])
+                vp <- vp + 1
+        | LtWrapResultErr ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                vals.[vp] <- CValResultErr (Some vals.[vp])
+                vp <- vp + 1
+        | LtWrapList count ->
+            if vp < count then err <- Some Inval
+            else
+                let arr = Array.zeroCreate<CabiVal> count
+                let mutable i = count - 1
+                while i >= 0 do
+                    vp <- vp - 1
+                    arr.[i] <- vals.[vp]
+                    i <- i - 1
+                vals.[vp] <- CValList arr
+                vp <- vp + 1
+        | LtRead (t, at, d) ->
+            if d > maxCabiDepth then err <- Some Inval
+            elif vp >= maxCabiWorkItems then err <- Some NoSpc
+            else
+                match t with
+                | CabiBool ->
+                    if not (memRangeOk memLen at 1) then err <- Some Fault
+                    else
+                        let b = mem.[at]
+                        if b = 0uy then vals.[vp] <- CValBool false; vp <- vp + 1
+                        elif b = 1uy then vals.[vp] <- CValBool true; vp <- vp + 1
+                        else err <- Some Inval
+                | CabiU8 ->
+                    if not (memRangeOk memLen at 1) then err <- Some Fault
+                    else vals.[vp] <- CValU8 mem.[at]; vp <- vp + 1
+                | CabiS8 ->
+                    if not (memRangeOk memLen at 1) then err <- Some Fault
+                    else
+                        let raw = int mem.[at]
+                        let sv = if raw >= 128 then raw - 256 else raw
+                        vals.[vp] <- CValS8 sv; vp <- vp + 1
+                | CabiU16 ->
+                    if not (memRangeOk memLen at 2) then err <- Some Fault
+                    elif (at % 2) <> 0 then err <- Some Inval
+                    else vals.[vp] <- CValU16 (readU16LE mem at); vp <- vp + 1
+                | CabiS16 ->
+                    if not (memRangeOk memLen at 2) then err <- Some Fault
+                    elif (at % 2) <> 0 then err <- Some Inval
+                    else
+                        let raw = readU16LE mem at
+                        let sv = if raw >= 32768 then raw - 65536 else raw
+                        vals.[vp] <- CValS16 sv; vp <- vp + 1
+                | CabiU32 ->
+                    if not (memRangeOk memLen at 4) then err <- Some Fault
+                    elif (at % 4) <> 0 then err <- Some Inval
+                    else vals.[vp] <- CValU32 (readU32LE mem at); vp <- vp + 1
+                | CabiS32 ->
+                    if not (memRangeOk memLen at 4) then err <- Some Fault
+                    elif (at % 4) <> 0 then err <- Some Inval
+                    else vals.[vp] <- CValS32 (readI32LE mem at); vp <- vp + 1
+                | CabiU64 ->
+                    if not (memRangeOk memLen at 8) then err <- Some Fault
+                    elif (at % 8) <> 0 then err <- Some Inval
+                    else vals.[vp] <- CValU64 (readU64LE mem at); vp <- vp + 1
+                | CabiS64 ->
+                    if not (memRangeOk memLen at 8) then err <- Some Fault
+                    elif (at % 8) <> 0 then err <- Some Inval
+                    else vals.[vp] <- CValS64 (readI64LE mem at); vp <- vp + 1
+                | CabiString ->
+                    if not (memRangeOk memLen at 8) then err <- Some Fault
+                    elif (at % 4) <> 0 then err <- Some Inval
+                    else
+                        let ptrU = uint64 (readU32LE mem at)
+                        let lenU = uint64 (readU32LE mem (at + 4))
+                        if lenU > uint64 maxUtf8Bytes then err <- Some NoSpc
+                        elif ptrU + lenU > uint64 memLen then err <- Some Fault
+                        else
+                            match decodeUtf8Strict mem (int ptrU) (int lenU) with
+                            | Err e -> err <- Some e
+                            | Ok s -> vals.[vp] <- CValString s; vp <- vp + 1
+                | CabiOption inner ->
+                    match cabiLayout t, cabiLayout inner with
+                    | Ok (struct (oa, osz)), Ok (struct (ia, _)) ->
+                        if not (memRangeOk memLen at osz) then err <- Some Fault
+                        elif (at % oa) <> 0 then err <- Some Inval
+                        else
+                            let tag = mem.[at]
+                            if tag = 0uy then
+                                vals.[vp] <- CValOption None; vp <- vp + 1
+                            elif tag = 1uy then
+                                if wp + 2 > maxCabiWorkItems then err <- Some NoSpc
+                                else
+                                    let pOff = int (cabiAlignUp (int64 at + 1L) ia)
+                                    work.[wp] <- LtWrapOption; wp <- wp + 1
+                                    work.[wp] <- LtRead (inner, pOff, d + 1); wp <- wp + 1
+                            else err <- Some Inval
+                    | Err e, _ | _, Err e -> err <- Some e
+                | CabiResult (okT, errT) ->
+                    match cabiLayout t with
+                    | Err e -> err <- Some e
+                    | Ok (struct (ra, rsz)) ->
+                        if not (memRangeOk memLen at rsz) then err <- Some Fault
+                        elif (at % ra) <> 0 then err <- Some Inval
+                        else
+                            let tag = mem.[at]
+                            let pOff = int (cabiAlignUp (int64 at + 1L) ra)
+                            if tag = 0uy then
+                                match okT with
+                                | None -> vals.[vp] <- CValResultOk None; vp <- vp + 1
+                                | Some ot ->
+                                    if wp + 2 > maxCabiWorkItems then err <- Some NoSpc
+                                    else
+                                        work.[wp] <- LtWrapResultOk; wp <- wp + 1
+                                        work.[wp] <- LtRead (ot, pOff, d + 1); wp <- wp + 1
+                            elif tag = 1uy then
+                                match errT with
+                                | None -> vals.[vp] <- CValResultErr None; vp <- vp + 1
+                                | Some et ->
+                                    if wp + 2 > maxCabiWorkItems then err <- Some NoSpc
+                                    else
+                                        work.[wp] <- LtWrapResultErr; wp <- wp + 1
+                                        work.[wp] <- LtRead (et, pOff, d + 1); wp <- wp + 1
+                            else err <- Some Inval
+                | CabiList elem ->
+                    if not (memRangeOk memLen at 8) then err <- Some Fault
+                    elif (at % 4) <> 0 then err <- Some Inval
+                    else
+                        let ptrU = uint64 (readU32LE mem at)
+                        let cntU = uint64 (readU32LE mem (at + 4))
+                        if cntU > uint64 maxListElems then err <- Some NoSpc
+                        else
+                            match cabiLayout elem with
+                            | Err e -> err <- Some e
+                            | Ok (struct (ea, esz)) ->
+                                let cnt = int cntU
+                                let totalBytes = int64 cntU * int64 esz
+                                if cnt = 0 then
+                                    if ptrU > uint64 memLen then err <- Some Fault
+                                    else vals.[vp] <- CValList [||]; vp <- vp + 1
+                                elif (ptrU % uint64 ea) <> 0UL then err <- Some Inval
+                                elif int64 ptrU + totalBytes > int64 memLen then err <- Some Fault
+                                elif wp + 1 + cnt > maxCabiWorkItems then err <- Some NoSpc
+                                else
+                                    work.[wp] <- LtWrapList cnt; wp <- wp + 1
+                                    let mutable i = cnt - 1
+                                    while i >= 0 do
+                                        let eOff = int (int64 ptrU + int64 i * int64 esz)
+                                        work.[wp] <- LtRead (elem, eOff, d + 1); wp <- wp + 1
+                                        i <- i - 1
+    match err with
+    | Some e -> Err e
+    | None when vp <> 1 -> Err Inval
+    | None -> Ok vals.[0]
+
+type private LowerTask = {
+    Ty: CabiType
+    Val: CabiVal
+    Off: int
+    Depth: int
+}
+
+/// Lower a typed Canonical ABI value into guest linear memory at `off` using
+/// `alloc` (guest cabi_realloc or bounded bump adapter).
+/// Zero host recursion, strict UTF-8 encoding, overflow-free bounds checks.
+let cabiLower (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (ty: CabiType) (value: CabiVal) (off: int) : WasiResult<unit> =
+    let work = Array.zeroCreate<LowerTask> maxCabiWorkItems
+    let mutable wp = 0
+    let mutable curMemLen = memLen
+    let mutable err : WasiErrno option = None
+    work.[wp] <- { Ty = ty; Val = value; Off = off; Depth = 0 }
+    wp <- wp + 1
+    while wp > 0 && err.IsNone do
+        wp <- wp - 1
+        let item = work.[wp]
+        let t = item.Ty
+        let v = item.Val
+        let at = item.Off
+        let d = item.Depth
+        if d > maxCabiDepth then err <- Some Inval
+        else
+            match t, v with
+            | CabiBool, CValBool b ->
+                if not (memRangeOk curMemLen at 1) then err <- Some Fault
+                else mem.[at] <- if b then 1uy else 0uy
+            | CabiU8, CValU8 b ->
+                if not (memRangeOk curMemLen at 1) then err <- Some Fault
+                else mem.[at] <- b
+            | CabiS8, CValS8 sv ->
+                if not (memRangeOk curMemLen at 1) then err <- Some Fault
+                elif sv < -128 || sv > 127 then err <- Some Inval
+                else mem.[at] <- byte (sv &&& 0xFF)
+            | CabiU16, CValU16 uv ->
+                if not (memRangeOk curMemLen at 2) then err <- Some Fault
+                elif (at % 2) <> 0 || uv < 0 || uv > 65535 then err <- Some Inval
+                else
+                    mem.[at] <- byte (uv &&& 0xFF)
+                    mem.[at + 1] <- byte ((uv >>> 8) &&& 0xFF)
+            | CabiS16, CValS16 sv ->
+                if not (memRangeOk curMemLen at 2) then err <- Some Fault
+                elif (at % 2) <> 0 || sv < -32768 || sv > 32767 then err <- Some Inval
+                else
+                    mem.[at] <- byte (sv &&& 0xFF)
+                    mem.[at + 1] <- byte ((sv >>> 8) &&& 0xFF)
+            | CabiU32, CValU32 uv ->
+                if not (memRangeOk curMemLen at 4) then err <- Some Fault
+                elif (at % 4) <> 0 then err <- Some Inval
+                else writeU32LE mem at uv
+            | CabiS32, CValS32 sv ->
+                if not (memRangeOk curMemLen at 4) then err <- Some Fault
+                elif (at % 4) <> 0 then err <- Some Inval
+                else writeI32LE mem at sv
+            | CabiU64, CValU64 uv ->
+                if not (memRangeOk curMemLen at 8) then err <- Some Fault
+                elif (at % 8) <> 0 then err <- Some Inval
+                else writeU64LE mem at uv
+            | CabiS64, CValS64 sv ->
+                if not (memRangeOk curMemLen at 8) then err <- Some Fault
+                elif (at % 8) <> 0 then err <- Some Inval
+                else writeI64LE mem at sv
+            | CabiString, CValString s ->
+                if not (memRangeOk curMemLen at 8) then err <- Some Fault
+                elif (at % 4) <> 0 then err <- Some Inval
+                else
+                    match encodeUtf8Strict s with
+                    | Err e -> err <- Some e
+                    | Ok bytes ->
+                        match alloc.Realloc mem curMemLen 0 0 1 bytes.Length with
+                        | Err e -> err <- Some e
+                        | Ok ptr ->
+                            curMemLen <- alloc.MemLen curMemLen
+                            match cabiAllocValidatePtr curMemLen ptr 1 bytes.Length with
+                            | Err e -> err <- Some e
+                            | Ok vptr ->
+                                if bytes.Length > 0 then copyBytes bytes 0 mem vptr bytes.Length
+                                writeU32LE mem at (uint32 vptr)
+                                writeU32LE mem (at + 4) (uint32 bytes.Length)
+            | CabiOption inner, CValOption optV ->
+                match cabiLayout t, cabiLayout inner with
+                | Ok (struct (oa, osz)), Ok (struct (ia, _)) ->
+                    if not (memRangeOk curMemLen at osz) then err <- Some Fault
+                    elif (at % oa) <> 0 then err <- Some Inval
+                    else
+                        match optV with
+                        | None -> mem.[at] <- 0uy
+                        | Some iv ->
+                            if wp >= maxCabiWorkItems then err <- Some NoSpc
+                            else
+                                mem.[at] <- 1uy
+                                let pOff = int (cabiAlignUp (int64 at + 1L) ia)
+                                work.[wp] <- { Ty = inner; Val = iv; Off = pOff; Depth = d + 1 }
+                                wp <- wp + 1
+                | Err e, _ | _, Err e -> err <- Some e
+            | CabiResult (okT, _), CValResultOk optV ->
+                match cabiLayout t with
+                | Err e -> err <- Some e
+                | Ok (struct (ra, rsz)) ->
+                    if not (memRangeOk curMemLen at rsz) then err <- Some Fault
+                    elif (at % ra) <> 0 then err <- Some Inval
+                    else
+                        mem.[at] <- 0uy
+                        let pOff = int (cabiAlignUp (int64 at + 1L) ra)
+                        match okT, optV with
+                        | None, None -> ()
+                        | Some ot, Some ov ->
+                            if wp >= maxCabiWorkItems then err <- Some NoSpc
+                            else
+                                work.[wp] <- { Ty = ot; Val = ov; Off = pOff; Depth = d + 1 }
+                                wp <- wp + 1
+                        | _ -> err <- Some Inval
+            | CabiResult (_, errT), CValResultErr optV ->
+                match cabiLayout t with
+                | Err e -> err <- Some e
+                | Ok (struct (ra, rsz)) ->
+                    if not (memRangeOk curMemLen at rsz) then err <- Some Fault
+                    elif (at % ra) <> 0 then err <- Some Inval
+                    else
+                        mem.[at] <- 1uy
+                        let pOff = int (cabiAlignUp (int64 at + 1L) ra)
+                        match errT, optV with
+                        | None, None -> ()
+                        | Some et, Some ev ->
+                            if wp >= maxCabiWorkItems then err <- Some NoSpc
+                            else
+                                work.[wp] <- { Ty = et; Val = ev; Off = pOff; Depth = d + 1 }
+                                wp <- wp + 1
+                        | _ -> err <- Some Inval
+            | CabiList elem, CValList elems ->
+                if not (memRangeOk curMemLen at 8) then err <- Some Fault
+                elif (at % 4) <> 0 then err <- Some Inval
+                elif elems.Length > maxListElems then err <- Some NoSpc
+                else
+                    match cabiLayout elem with
+                    | Err e -> err <- Some e
+                    | Ok (struct (ea, esz)) ->
+                        if elems.Length = 0 then
+                            let emptyPtr = if ea <= curMemLen then ea else 0
+                            writeU32LE mem at (uint32 emptyPtr)
+                            writeU32LE mem (at + 4) 0u
+                        else
+                            let totalBytes = int64 elems.Length * int64 esz
+                            if totalBytes > int64 curMemLen then err <- Some Fault
+                            elif wp + elems.Length > maxCabiWorkItems then err <- Some NoSpc
+                            else
+                                match alloc.Realloc mem curMemLen 0 0 ea (int totalBytes) with
+                                | Err e -> err <- Some e
+                                | Ok ptr ->
+                                    curMemLen <- alloc.MemLen curMemLen
+                                    match cabiAllocValidatePtr curMemLen ptr ea (int totalBytes) with
+                                    | Err e -> err <- Some e
+                                    | Ok vptr ->
+                                        writeU32LE mem at (uint32 vptr)
+                                        writeU32LE mem (at + 4) (uint32 elems.Length)
+                                        let mutable i = elems.Length - 1
+                                        while i >= 0 do
+                                            let eOff = int (int64 vptr + int64 i * int64 esz)
+                                            work.[wp] <- { Ty = elem; Val = elems.[i]; Off = eOff; Depth = d + 1 }
+                                            wp <- wp + 1
+                                            i <- i - 1
+            | _ -> err <- Some Inval
+    match err with
+    | Some e -> Err e
+    | None -> Ok ()
+
+/// Compute canonical tuple/retptr layout: (maxAlign, totalSize, fieldOffsets).
+let cabiTupleLayout (fields: CabiType[]) : WasiResult<struct (int * int * int[])> =
+    if fields.Length = 0 || fields.Length > 32 then Err Inval
+    else
+        let offs = Array.zeroCreate<int> fields.Length
+        let mutable maxA = 1
+        let mutable cur = 0L
+        let mutable err : WasiErrno option = None
+        let mutable i = 0
+        while i < fields.Length && err.IsNone do
+            match cabiLayout fields.[i] with
+            | Err e -> err <- Some e
+            | Ok (struct (a, sz)) ->
+                maxA <- max maxA a
+                cur <- cabiAlignUp cur a
+                if cur + int64 sz > 0x7FFFFFFFL then err <- Some Overflow
+                else
+                    offs.[i] <- int cur
+                    cur <- cur + int64 sz
+            i <- i + 1
+        match err with
+        | Some e -> Err e
+        | None ->
+            let total = cabiAlignUp cur maxA
+            if total > 0x7FFFFFFFL then Err Overflow
+            else Ok (struct (maxA, int total, offs))
+
+/// Multi-value `retptr` lowering: writes a tuple of Canonical ABI values into
+/// guest linear memory starting at `retptr` with canonical field alignment.
+let cabiLowerRetPtr
+    (alloc: CabiAlloc)
+    (mem: byte[])
+    (memLen: int)
+    (fieldTypes: CabiType[])
+    (values: CabiVal[])
+    (retOff: int)
+    : WasiResult<int> =
+    if fieldTypes.Length <> values.Length then Err Inval
+    else
+        match cabiTupleLayout fieldTypes with
+        | Err e -> Err e
+        | Ok (struct (maxA, totalSz, offs)) ->
+            match cabiAllocValidatePtr memLen retOff maxA totalSz with
+            | Err e -> Err e
+            | Ok _ ->
+                let mutable err : WasiErrno option = None
+                let mutable i = 0
+                while i < fieldTypes.Length && err.IsNone do
+                    let curLen = alloc.MemLen memLen
+                    match cabiLower alloc mem curLen fieldTypes.[i] values.[i] (retOff + offs.[i]) with
+                    | Ok () -> ()
+                    | Err e -> err <- Some e
+                    i <- i + 1
+                match err with
+                | Some e -> Err e
+                | None -> Ok totalSz
+
+/// Lift a multi-value `retptr` tuple back from guest linear memory.
+let cabiLiftRetPtr
+    (mem: byte[])
+    (memLen: int)
+    (fieldTypes: CabiType[])
+    (retOff: int)
+    : WasiResult<CabiVal[]> =
+    match cabiTupleLayout fieldTypes with
+    | Err e -> Err e
+    | Ok (struct (maxA, totalSz, offs)) ->
+        match cabiAllocValidatePtr memLen retOff maxA totalSz with
+        | Err e -> Err e
+        | Ok _ ->
+            let out = Array.zeroCreate<CabiVal> fieldTypes.Length
+            let mutable err : WasiErrno option = None
+            let mutable i = 0
+            while i < fieldTypes.Length && err.IsNone do
+                match cabiLift mem memLen fieldTypes.[i] (retOff + offs.[i]) with
+                | Ok v -> out.[i] <- v
+                | Err e -> err <- Some e
+                i <- i + 1
+            match err with
+            | Some e -> Err e
+            | None -> Ok out
+
+// Convenience typed lift/lower helpers
+let cabiLiftString (mem: byte[]) (memLen: int) (off: int) : WasiResult<string> =
+    match cabiLift mem memLen CabiString off with
+    | Ok (CValString s) -> Ok s
+    | Ok _ -> Err Inval
+    | Err e -> Err e
+
+let cabiLowerString (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (s: string) (off: int) : WasiResult<unit> =
+    cabiLower alloc mem memLen CabiString (CValString s) off
+
+let cabiLiftList (mem: byte[]) (memLen: int) (elemType: CabiType) (off: int) : WasiResult<CabiVal[]> =
+    match cabiLift mem memLen (CabiList elemType) off with
+    | Ok (CValList arr) -> Ok arr
+    | Ok _ -> Err Inval
+    | Err e -> Err e
+
+let cabiLowerList (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (elemType: CabiType) (elems: CabiVal[]) (off: int) : WasiResult<unit> =
+    cabiLower alloc mem memLen (CabiList elemType) (CValList elems) off
+
+let cabiLiftOption (mem: byte[]) (memLen: int) (innerType: CabiType) (off: int) : WasiResult<CabiVal option> =
+    match cabiLift mem memLen (CabiOption innerType) off with
+    | Ok (CValOption o) -> Ok o
+    | Ok _ -> Err Inval
+    | Err e -> Err e
+
+let cabiLowerOption (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (innerType: CabiType) (opt: CabiVal option) (off: int) : WasiResult<unit> =
+    cabiLower alloc mem memLen (CabiOption innerType) (CValOption opt) off
+
+let cabiLiftResult
+    (mem: byte[])
+    (memLen: int)
+    (okType: CabiType option)
+    (errType: CabiType option)
+    (off: int)
+    : WasiResult<CabiVal> =
+    cabiLift mem memLen (CabiResult (okType, errType)) off
+
+let cabiLowerResult
+    (alloc: CabiAlloc)
+    (mem: byte[])
+    (memLen: int)
+    (okType: CabiType option)
+    (errType: CabiType option)
+    (value: CabiVal)
+    (off: int)
+    : WasiResult<unit> =
+    cabiLower alloc mem memLen (CabiResult (okType, errType)) value off
+
+// ============================================================================
+// WebAssembly Component Model Binary Parser (Layer 0x0d)
+//
+// Preamble: 0x00 0x61 0x73 0x6d 0x0d 0x00 0x01 0x00
+// Sections: custom (0), core:module (1), component (4), type (7), canon (8),
+//           import (10), export (11).
+// Zero host recursion: nested components use an explicit bounded stack.
+// Fail-closed: rejects malformed LEB128/lengths/truncation, exceeded nesting
+// depth, invalid UTF-8 names, and unknown/ungranted imports BEFORE execution.
+// ============================================================================
+
+type ComponentExternKind =
+    | CompExtCoreModule
+    | CompExtFunc
+    | CompExtValue
+    | CompExtType
+    | CompExtComponent
+    | CompExtInstance
+
+type ComponentImport = {
+    IsInterface: bool
+    Name: string
+    Kind: ComponentExternKind
+    TypeIdx: int
+}
+
+type ComponentExport = {
+    IsInterface: bool
+    Name: string
+    Sort: byte
+    CoreSort: byte
+    Index: int
+}
+
+type ComponentCanonOpt =
+    | CanonUtf8
+    | CanonUtf16
+    | CanonCompactUtf16
+    | CanonMemory of memIdx: int
+    | CanonRealloc of funcIdx: int
+    | CanonPostReturn of funcIdx: int
+
+type ComponentCanonKind =
+    | CanonLift of coreFuncIdx: int * typeIdx: int
+    | CanonLower of funcIdx: int
+    | CanonResourceNew of typeIdx: int
+    | CanonResourceDrop of typeIdx: int
+    | CanonResourceRep of typeIdx: int
+
+type ComponentCanon = {
+    Kind: ComponentCanonKind
+    Options: ComponentCanonOpt[]
+}
+
+type ComponentTypeKind =
+    | CompTypePrim of tag: byte
+    | CompTypeFunc
+    | CompTypeDefined of tag: byte
+    | CompTypeResource
+    | CompTypeComponent
+    | CompTypeInstance
+
+type ComponentType = {
+    Kind: ComponentTypeKind
+}
+
+type ParsedComponent = {
+    CoreModules: byte[][]
+    Types: ComponentType[]
+    Imports: ComponentImport[]
+    Exports: ComponentExport[]
+    Canons: ComponentCanon[]
+    NestedCount: int
+    CustomSectionsSkipped: int
+    MaxDepthSeen: int
+}
+
+/// Detect WebAssembly Component Model binary preamble (layer 0x0d, version 0x0001).
+let isComponentBinary (bin: byte[]) : bool =
+    bin.Length >= 8
+    && bin.[0] = 0x00uy && bin.[1] = 0x61uy && bin.[2] = 0x73uy && bin.[3] = 0x6Duy
+    && bin.[4] = 0x0Duy && bin.[5] = 0x00uy && bin.[6] = 0x01uy && bin.[7] = 0x00uy
+
+let private rdComponentName (r: Reader) : WasiResult<struct (bool * string)> =
+    match rdU8 r with
+    | Ok tag when tag = 0x00 || tag = 0x01 ->
+        match rdNameWithLimit r maxComponentNameLen with
+        | Err e -> Err e
+        | Ok s ->
+            if s.Length = 0 then Err Inval
+            else Ok (struct (tag = 0x01, s))
+    | _ -> Err Inval
+
+let private skipValType (r: Reader) : WasiResult<unit> =
+    match rdU8 r with
+    | Err e -> Err e
+    | Ok tag ->
+        // Primitive value types: 0x73 (string), 0x74 (char), 0x75..0x76 (f32/f64),
+        // 0x77..0x7E (s64/u64/s32/u32/s16/u16/s8/u8), 0x7F (bool)
+        if tag >= 0x73 && tag <= 0x7F then Ok ()
+        else
+            // Type index (s33 encoded as LEB128 i64)
+            r.Pos <- r.Pos - 1
+            match rdLebI64 r with
+            | Ok v when v >= 0L -> Ok ()
+            | _ -> Err Inval
+
+let private skipExternDesc (r: Reader) : WasiResult<struct (ComponentExternKind * int)> =
+    match rdU8 r with
+    | Err e -> Err e
+    | Ok 0x00 ->
+        match rdU8 r, rdLebU32 r with
+        | Ok 0x11, Ok idx -> Ok (struct (CompExtCoreModule, int idx))
+        | _ -> Err Inval
+    | Ok 0x01 ->
+        match rdLebU32 r with
+        | Ok idx -> Ok (struct (CompExtFunc, int idx))
+        | Err e -> Err e
+    | Ok 0x02 ->
+        match rdU8 r with
+        | Ok 0x00 ->
+            match rdLebU32 r with
+            | Ok idx -> Ok (struct (CompExtValue, int idx))
+            | Err e -> Err e
+        | Ok 0x01 ->
+            match skipValType r with
+            | Ok () -> Ok (struct (CompExtValue, 0))
+            | Err e -> Err e
+        | _ -> Err Inval
+    | Ok 0x03 ->
+        match rdU8 r with
+        | Ok 0x00 ->
+            match rdLebU32 r with
+            | Ok idx -> Ok (struct (CompExtType, int idx))
+            | Err e -> Err e
+        | Ok 0x01 -> Ok (struct (CompExtType, 0))
+        | _ -> Err Inval
+    | Ok 0x04 ->
+        match rdLebU32 r with
+        | Ok idx -> Ok (struct (CompExtComponent, int idx))
+        | Err e -> Err e
+    | Ok 0x05 ->
+        match rdLebU32 r with
+        | Ok idx -> Ok (struct (CompExtInstance, int idx))
+        | Err e -> Err e
+    | _ -> Err Inval
+
+let private parseCanonOpts (r: Reader) : WasiResult<ComponentCanonOpt[]> =
+    match rdLebU32 r with
+    | Err e -> Err e
+    | Ok cntU ->
+        if cntU > 16u then Err Inval
+        else
+            let cnt = int cntU
+            let arr = Array.zeroCreate<ComponentCanonOpt> cnt
+            let mutable i = 0
+            let mutable err : WasiErrno option = None
+            while i < cnt && err.IsNone do
+                match rdU8 r with
+                | Ok 0x00 -> arr.[i] <- CanonUtf8
+                | Ok 0x01 -> arr.[i] <- CanonUtf16
+                | Ok 0x02 -> arr.[i] <- CanonCompactUtf16
+                | Ok 0x03 ->
+                    match rdLebU32 r with
+                    | Ok idx -> arr.[i] <- CanonMemory (int idx)
+                    | Err e -> err <- Some e
+                | Ok 0x04 ->
+                    match rdLebU32 r with
+                    | Ok idx -> arr.[i] <- CanonRealloc (int idx)
+                    | Err e -> err <- Some e
+                | Ok 0x05 ->
+                    match rdLebU32 r with
+                    | Ok idx -> arr.[i] <- CanonPostReturn (int idx)
+                    | Err e -> err <- Some e
+                | _ -> err <- Some Inval
+                i <- i + 1
+            match err with
+            | Some e -> Err e
+            | None -> Ok arr
+
+let private parseComponentTypeEntry (r: Reader) : WasiResult<ComponentType> =
+    match rdU8 r with
+    | Err e -> Err e
+    | Ok tag ->
+        if tag >= 0x73 && tag <= 0x7F then
+            Ok { Kind = CompTypePrim (byte tag) }
+        elif tag = 0x40 then
+            // functype ::= 0x40 paramlist resultlist
+            match rdLebU32 r with
+            | Err e -> Err e
+            | Ok pCntU when pCntU > 32u -> Err Inval
+            | Ok pCntU ->
+                let mutable err : WasiErrno option = None
+                let mutable pi = 0u
+                while pi < pCntU && err.IsNone do
+                    match rdNameWithLimit r maxComponentNameLen, skipValType r with
+                    | Ok _, Ok () -> ()
+                    | Err e, _ | _, Err e -> err <- Some e
+                    pi <- pi + 1u
+                if err.IsSome then Err err.Value
+                else
+                    match rdU8 r with
+                    | Ok 0x00 ->
+                        match skipValType r with
+                        | Ok () -> Ok { Kind = CompTypeFunc }
+                        | Err e -> Err e
+                    | Ok 0x01 ->
+                        match rdU8 r with
+                        | Ok 0x00 -> Ok { Kind = CompTypeFunc }
+                        | _ -> Err Inval
+                    | _ -> Err Inval
+        elif tag = 0x70 || tag = 0x6B then
+            // list(valtype) / option(valtype)
+            match skipValType r with
+            | Ok () -> Ok { Kind = CompTypeDefined (byte tag) }
+            | Err e -> Err e
+        elif tag = 0x6A then
+            // result(opt(valtype), opt(valtype))
+            let mutable err : WasiErrno option = None
+            for _k = 0 to 1 do
+                if err.IsNone then
+                    match rdU8 r with
+                    | Ok 0x00 -> ()
+                    | Ok 0x01 ->
+                        match skipValType r with
+                        | Ok () -> ()
+                        | Err e -> err <- Some e
+                    | _ -> err <- Some Inval
+            match err with
+            | Some e -> Err e
+            | None -> Ok { Kind = CompTypeDefined (byte tag) }
+        elif tag = 0x69 || tag = 0x68 then
+            // own(typeidx) / borrow(typeidx)
+            match rdLebU32 r with
+            | Ok _ -> Ok { Kind = CompTypeDefined (byte tag) }
+            | Err e -> Err e
+        elif tag = 0x6E then
+            // tuple(vec(valtype))
+            match rdLebU32 r with
+            | Err e -> Err e
+            | Ok cntU when cntU > 32u -> Err Inval
+            | Ok cntU ->
+                let mutable err : WasiErrno option = None
+                let mutable k = 0u
+                while k < cntU && err.IsNone do
+                    match skipValType r with
+                    | Ok () -> ()
+                    | Err e -> err <- Some e
+                    k <- k + 1u
+                match err with
+                | Some e -> Err e
+                | None -> Ok { Kind = CompTypeDefined (byte tag) }
+        elif tag = 0x72 then
+            // record(vec(label, valtype))
+            match rdLebU32 r with
+            | Err e -> Err e
+            | Ok cntU when cntU > 32u -> Err Inval
+            | Ok cntU ->
+                let mutable err : WasiErrno option = None
+                let mutable k = 0u
+                while k < cntU && err.IsNone do
+                    match rdNameWithLimit r maxComponentNameLen, skipValType r with
+                    | Ok _, Ok () -> ()
+                    | Err e, _ | _, Err e -> err <- Some e
+                    k <- k + 1u
+                match err with
+                | Some e -> Err e
+                | None -> Ok { Kind = CompTypeDefined (byte tag) }
+        elif tag = 0x6D || tag = 0x6C then
+            // flags(vec(label)) / enum(vec(label))
+            match rdLebU32 r with
+            | Err e -> Err e
+            | Ok cntU when cntU > 64u -> Err Inval
+            | Ok cntU ->
+                let mutable err : WasiErrno option = None
+                let mutable k = 0u
+                while k < cntU && err.IsNone do
+                    match rdNameWithLimit r maxComponentNameLen with
+                    | Ok _ -> ()
+                    | Err e -> err <- Some e
+                    k <- k + 1u
+                match err with
+                | Some e -> Err e
+                | None -> Ok { Kind = CompTypeDefined (byte tag) }
+        elif tag = 0x71 then
+            // variant(vec(label, opt(valtype), opt(u32)))
+            match rdLebU32 r with
+            | Err e -> Err e
+            | Ok cntU when cntU > 64u -> Err Inval
+            | Ok cntU ->
+                let mutable err : WasiErrno option = None
+                let mutable k = 0u
+                while k < cntU && err.IsNone do
+                    match rdNameWithLimit r maxComponentNameLen with
+                    | Err e -> err <- Some e
+                    | Ok _ ->
+                        match rdU8 r with
+                        | Ok 0x00 -> ()
+                        | Ok 0x01 ->
+                            match skipValType r with
+                            | Ok () -> ()
+                            | Err e -> err <- Some e
+                        | _ -> err <- Some Inval
+                        if err.IsNone then
+                            match rdU8 r with
+                            | Ok 0x00 -> ()
+                            | Ok 0x01 ->
+                                match rdLebU32 r with
+                                | Ok _ -> ()
+                                | Err e -> err <- Some e
+                            | _ -> err <- Some Inval
+                    k <- k + 1u
+                match err with
+                | Some e -> Err e
+                | None -> Ok { Kind = CompTypeDefined (byte tag) }
+        elif tag = 0x3F then
+            // resourcetype ::= 0x3F rep:valtype dtor:opt(funcidx)
+            match rdU8 r with
+            | Err e -> Err e
+            | Ok _rep ->
+                match rdU8 r with
+                | Ok 0x00 -> Ok { Kind = CompTypeResource }
+                | Ok 0x01 ->
+                    match rdLebU32 r with
+                    | Ok _ -> Ok { Kind = CompTypeResource }
+                    | Err e -> Err e
+                | _ -> Err Inval
+        else
+            Err Inval
+
+/// Parse and structurally validate a WebAssembly Component Model (layer 0x0d) binary.
+/// Uses an explicit bounded stack for nested components (zero host recursion).
+let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
+    if bin.Length > maxComponentBytes then Err NoSpc
+    elif not (isComponentBinary bin) then Err Inval
+    else
+        let stack = Array.zeroCreate<Reader> maxComponentDepth
+        let depths = Array.zeroCreate<int> maxComponentDepth
+        let mutable sp = 0
+        stack.[0] <- { Bytes = bin; Pos = 8; Limit = bin.Length }
+        depths.[0] <- 0
+
+        let coreMods = Array.zeroCreate<byte[]> maxComponentCoreModules
+        let mutable coreModCount = 0
+        let compTypes = Array.zeroCreate<ComponentType> maxComponentTypes
+        let mutable typeCount = 0
+        let compImports = Array.zeroCreate<ComponentImport> maxComponentImports
+        let mutable importCount = 0
+        let compExports = Array.zeroCreate<ComponentExport> maxComponentExports
+        let mutable exportCount = 0
+        let compCanons = Array.zeroCreate<ComponentCanon> maxComponentCanons
+        let mutable canonCount = 0
+        let mutable nestedCount = 0
+        let mutable customSkipped = 0
+        let mutable customBytesTotal = 0L
+        let mutable sectionCount = 0
+        let mutable maxDepthSeen = 0
+        let mutable parseErr : WasiErrno option = None
+
+        while sp >= 0 && parseErr.IsNone do
+            let r = stack.[sp]
+            let depth = depths.[sp]
+            if r.Pos >= r.Limit then
+                sp <- sp - 1
+            else
+                sectionCount <- sectionCount + 1
+                if sectionCount > maxComponentSections then
+                    parseErr <- Some NoSpc
+                else
+                    match rdU8 r, rdLebU32 r with
+                    | Err e, _ | _, Err e -> parseErr <- Some e
+                    | Ok secId, Ok secLenU ->
+                        if int64 r.Pos + int64 secLenU > int64 r.Limit then
+                            parseErr <- Some Inval
+                        else
+                            let secStart = r.Pos
+                            let secLen = int secLenU
+                            let secEnd = secStart + secLen
+                            let sr = { Bytes = r.Bytes; Pos = secStart; Limit = secEnd }
+                            r.Pos <- secEnd
+                            match secId with
+                            | 0 -> // Custom section (bounded skip with strict UTF-8 name check)
+                                customBytesTotal <- customBytesTotal + int64 secLen
+                                if customBytesTotal > int64 maxCustomSectionBytes then
+                                    parseErr <- Some NoSpc
+                                else
+                                    match rdNameWithLimit sr maxComponentNameLen with
+                                    | Err e -> parseErr <- Some e
+                                    | Ok _ -> customSkipped <- customSkipped + 1
+                            | 1 -> // core:module section
+                                if coreModCount >= maxComponentCoreModules then
+                                    parseErr <- Some NoSpc
+                                elif secLen < 8 then
+                                    parseErr <- Some Inval
+                                else
+                                    let modBytes = sliceBytes r.Bytes secStart secLen
+                                    match parseWasmModule modBytes defaultMaxWasmPages with
+                                    | Err e -> parseErr <- Some e
+                                    | Ok _ ->
+                                        coreMods.[coreModCount] <- modBytes
+                                        coreModCount <- coreModCount + 1
+                            | 4 -> // Nested component section
+                                if depth + 1 >= maxComponentDepth then
+                                    parseErr <- Some Overflow
+                                elif secLen < 8 then
+                                    parseErr <- Some Inval
+                                else
+                                    let nb = r.Bytes
+                                    if nb.[secStart] <> 0x00uy || nb.[secStart + 1] <> 0x61uy
+                                       || nb.[secStart + 2] <> 0x73uy || nb.[secStart + 3] <> 0x6Duy
+                                       || nb.[secStart + 4] <> 0x0Duy || nb.[secStart + 5] <> 0x00uy
+                                       || nb.[secStart + 6] <> 0x01uy || nb.[secStart + 7] <> 0x00uy then
+                                        parseErr <- Some Inval
+                                    else
+                                        sp <- sp + 1
+                                        stack.[sp] <- { Bytes = nb; Pos = secStart + 8; Limit = secEnd }
+                                        depths.[sp] <- depth + 1
+                                        nestedCount <- nestedCount + 1
+                                        if depth + 1 > maxDepthSeen then maxDepthSeen <- depth + 1
+                            | 7 -> // Type section
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    if int64 typeCount + int64 cntU > int64 maxComponentTypes then
+                                        parseErr <- Some NoSpc
+                                    else
+                                        let cnt = int cntU
+                                        let mutable i = 0
+                                        while i < cnt && parseErr.IsNone do
+                                            match parseComponentTypeEntry sr with
+                                            | Err e -> parseErr <- Some e
+                                            | Ok ct ->
+                                                compTypes.[typeCount] <- ct
+                                                typeCount <- typeCount + 1
+                                            i <- i + 1
+                                        if parseErr.IsNone && sr.Pos <> sr.Limit then
+                                            parseErr <- Some Inval
+                            | 8 -> // Canon section (canon lift / canon lower / resource ops)
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    if int64 canonCount + int64 cntU > int64 maxComponentCanons then
+                                        parseErr <- Some NoSpc
+                                    else
+                                        let cnt = int cntU
+                                        let mutable i = 0
+                                        while i < cnt && parseErr.IsNone do
+                                            match rdU8 sr with
+                                            | Ok 0x00 ->
+                                                match rdU8 sr with
+                                                | Ok 0x00 ->
+                                                    match rdLebU32 sr, parseCanonOpts sr, rdLebU32 sr with
+                                                    | Ok coreFn, Ok opts, Ok tIdx ->
+                                                        compCanons.[canonCount] <- { Kind = CanonLift (int coreFn, int tIdx); Options = opts }
+                                                        canonCount <- canonCount + 1
+                                                    | _ -> parseErr <- Some Inval
+                                                | _ -> parseErr <- Some Inval
+                                            | Ok 0x01 ->
+                                                match rdU8 sr with
+                                                | Ok 0x00 ->
+                                                    match rdLebU32 sr, parseCanonOpts sr with
+                                                    | Ok fnIdx, Ok opts ->
+                                                        compCanons.[canonCount] <- { Kind = CanonLower (int fnIdx); Options = opts }
+                                                        canonCount <- canonCount + 1
+                                                    | _ -> parseErr <- Some Inval
+                                                | _ -> parseErr <- Some Inval
+                                            | Ok 0x02 ->
+                                                match rdLebU32 sr with
+                                                | Ok tIdx ->
+                                                    compCanons.[canonCount] <- { Kind = CanonResourceNew (int tIdx); Options = [||] }
+                                                    canonCount <- canonCount + 1
+                                                | Err e -> parseErr <- Some e
+                                            | Ok 0x03 ->
+                                                match rdLebU32 sr with
+                                                | Ok tIdx ->
+                                                    compCanons.[canonCount] <- { Kind = CanonResourceDrop (int tIdx); Options = [||] }
+                                                    canonCount <- canonCount + 1
+                                                | Err e -> parseErr <- Some e
+                                            | Ok 0x04 ->
+                                                match rdLebU32 sr with
+                                                | Ok tIdx ->
+                                                    compCanons.[canonCount] <- { Kind = CanonResourceRep (int tIdx); Options = [||] }
+                                                    canonCount <- canonCount + 1
+                                                | Err e -> parseErr <- Some e
+                                            | _ -> parseErr <- Some Inval
+                                            i <- i + 1
+                                        if parseErr.IsNone && sr.Pos <> sr.Limit then
+                                            parseErr <- Some Inval
+                            | 10 -> // Import section
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    if int64 importCount + int64 cntU > int64 maxComponentImports then
+                                        parseErr <- Some NoSpc
+                                    else
+                                        let cnt = int cntU
+                                        let mutable i = 0
+                                        while i < cnt && parseErr.IsNone do
+                                            match rdComponentName sr, skipExternDesc sr with
+                                            | Ok (struct (isIf, name)), Ok (struct (kind, tIdx)) ->
+                                                compImports.[importCount] <- { IsInterface = isIf; Name = name; Kind = kind; TypeIdx = tIdx }
+                                                importCount <- importCount + 1
+                                            | _ -> parseErr <- Some Inval
+                                            i <- i + 1
+                                        if parseErr.IsNone && sr.Pos <> sr.Limit then
+                                            parseErr <- Some Inval
+                            | 11 -> // Export section
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    if int64 exportCount + int64 cntU > int64 maxComponentExports then
+                                        parseErr <- Some NoSpc
+                                    else
+                                        let cnt = int cntU
+                                        let mutable i = 0
+                                        while i < cnt && parseErr.IsNone do
+                                            match rdComponentName sr, rdU8 sr with
+                                            | Ok (struct (isIf, name)), Ok sort ->
+                                                let mutable coreSort = 0uy
+                                                let mutable sortOk = true
+                                                if sort = 0x00 then
+                                                    match rdU8 sr with
+                                                    | Ok cs -> coreSort <- byte cs
+                                                    | Err _ -> sortOk <- false
+                                                elif sort > 0x05 then
+                                                    sortOk <- false
+                                                if not sortOk then parseErr <- Some Inval
+                                                else
+                                                    match rdLebU32 sr, rdU8 sr with
+                                                    | Ok idx, Ok optDesc ->
+                                                        if optDesc = 0x00 then
+                                                            compExports.[exportCount] <- { IsInterface = isIf; Name = name; Sort = byte sort; CoreSort = coreSort; Index = int idx }
+                                                            exportCount <- exportCount + 1
+                                                        elif optDesc = 0x01 then
+                                                            match skipExternDesc sr with
+                                                            | Ok _ ->
+                                                                compExports.[exportCount] <- { IsInterface = isIf; Name = name; Sort = byte sort; CoreSort = coreSort; Index = int idx }
+                                                                exportCount <- exportCount + 1
+                                                            | Err e -> parseErr <- Some e
+                                                        else parseErr <- Some Inval
+                                                    | _ -> parseErr <- Some Inval
+                                            | _ -> parseErr <- Some Inval
+                                            i <- i + 1
+                                        if parseErr.IsNone && sr.Pos <> sr.Limit then
+                                            parseErr <- Some Inval
+                            | 2 | 3 | 5 | 6 | 9 ->
+                                // Unsupported structural sections rejected fail-closed.
+                                parseErr <- Some NoSys
+                            | _ ->
+                                parseErr <- Some Inval
+
+        match parseErr with
+        | Some e -> Err e
+        | None ->
+            Ok { CoreModules = Array.sub coreMods 0 coreModCount
+                 Types = Array.sub compTypes 0 typeCount
+                 Imports = Array.sub compImports 0 importCount
+                 Exports = Array.sub compExports 0 exportCount
+                 Canons = Array.sub compCanons 0 canonCount
+                 NestedCount = nestedCount
+                 CustomSectionsSkipped = customSkipped
+                 MaxDepthSeen = maxDepthSeen }
+
+let private stripInterfaceVersion (name: string) : string =
+    let mutable atPos = -1
+    let mutable i = 0
+    while i < name.Length && atPos < 0 do
+        if name.[i] = '@' then atPos <- i
+        i <- i + 1
+    if atPos < 0 then name else name.Substring(0, atPos)
+
+/// Check whether a component-level import interface is explicitly granted on `host`.
+let isGrantedComponentImport (host: Host) (importName: string) : bool =
+    if host.Revoked then false
+    else
+        let iface = stripInterfaceVersion importName
+        match iface with
+        | "wasi:cli/stdout" -> host.Caps.Stdout.IsSome
+        | "wasi:cli/stderr" -> host.Caps.Stderr.IsSome
+        | "wasi:clocks/monotonic-clock" -> host.Caps.Clock.IsSome
+        | "wasi:clocks/wall-clock" -> host.Caps.Clock.IsSome
+        | "wasi:random/random" -> host.Caps.Rng.IsSome
+        | "wasi:filesystem/types" -> host.Caps.Fs.IsSome
+        | "wasi:sockets/tcp" -> host.Caps.Net.IsSome
+        | "wasi:io/poll" -> true
+        | "wasi:io/streams" -> true
+        | "rbt:cap/fonts" -> host.Caps.Fonts.IsSome
+        | "rbt:cap/kv" -> host.Caps.Kv.IsSome
+        | _ -> false
+
+/// Check whether a core-module import is both known AND explicitly granted on `host`.
+let isGrantedCoreImport (host: Host) (modName: string) (fieldName: string) : bool =
+    if host.Revoked || not (isKnownImport modName fieldName) then false
+    else
+        match modName with
+        | "wasi_snapshot_preview1" ->
+            match fieldName with
+            | "clock_time_get" -> host.Caps.Clock.IsSome
+            | "random_get" -> host.Caps.Rng.IsSome
+            | "fd_write" | "fd_read" | "fd_close" | "proc_exit" -> true
+            | _ -> false
+        | _ -> isGrantedComponentImport host modName
+
+/// Validate all component imports AND all embedded core module imports against
+/// `host`'s explicit capability grants BEFORE executing any core instruction.
+let validateComponentForHost (host: Host) (comp: ParsedComponent) (maxPagesCap: int) : WasiResult<unit> =
+    if host.Revoked then Err Perm
+    else
+        let mutable err : WasiErrno option = None
+        let mutable i = 0
+        while i < comp.Imports.Length && err.IsNone do
+            if not (isGrantedComponentImport host comp.Imports.[i].Name) then
+                err <- Some NoSys
+            i <- i + 1
+        let mutable mIdx = 0
+        while mIdx < comp.CoreModules.Length && err.IsNone do
+            match parseWasmModule comp.CoreModules.[mIdx] (max 1 maxPagesCap) with
+            | Err e -> err <- Some e
+            | Ok cm ->
+                let mutable j = 0
+                while j < cm.Imports.Length && err.IsNone do
+                    let imp = cm.Imports.[j]
+                    if not (isGrantedCoreImport host imp.Module imp.Name) then
+                        err <- Some NoSys
+                    j <- j + 1
+            mIdx <- mIdx + 1
+        match err with
+        | Some e -> Err e
+        | None -> Ok ()
+
+/// Parse, validate all capability grants (failing closed before running a single
+/// instruction), and execute an exported function of an embedded core module in
+/// a WebAssembly Component Model (layer 0x0d) binary.
+let runComponent
+    (host: Host)
+    (bin: byte[])
+    (coreModuleIdx: int)
+    (entryExport: string)
+    (entryArgs: int64[])
+    (fuelLimit: int)
+    (maxPagesCap: int)
+    : WasiResult<WasmRunResult> =
+    if host.Revoked then Err Perm
+    else
+        match parseComponent bin with
+        | Err e -> Err e
+        | Ok comp ->
+            match validateComponentForHost host comp maxPagesCap with
+            | Err e -> Err e
+            | Ok () ->
+                if coreModuleIdx < 0 || coreModuleIdx >= comp.CoreModules.Length then Err NoEnt
+                else runModule host comp.CoreModules.[coreModuleIdx] entryExport entryArgs fuelLimit maxPagesCap
 
 // ============================================================================
 // Adapters for rbt-os existing user/boxes/WasmProgram.fs & WasmMemory.fs
@@ -3368,6 +5411,48 @@ let bootProbe () : int =
     // rbt:cap/kv
     check "kv-get" (match kvGet host "mode" with Ok b -> decodeAscii b 0 b.Length = "cap" | Err _ -> false)
     check "kv-set" (match kvSet host "k2" (encodeAscii "v2") with Ok () -> true | Err _ -> false)
+
+    // Wave 1: strict UTF-8 rejection (overlong, surrogate, >0x10FFFF)
+    check "utf8-overlong" (match validateUtf8 [| 0xC0uy; 0xAFuy |] 0 2 with Err Inval -> true | _ -> false)
+    check "utf8-surrogate" (match validateUtf8 [| 0xEDuy; 0xA0uy; 0x80uy |] 0 3 with Err Inval -> true | _ -> false)
+    check "utf8-gt-max" (match validateUtf8 [| 0xF4uy; 0x90uy; 0x80uy; 0x80uy |] 0 4 with Err Inval -> true | _ -> false)
+
+    // Wave 1: Canonical ABI bump allocator + list/option/result round-trip
+    let cabiMem = Array.zeroCreate<byte> 256
+    match createCabiBump 64 128 256 with
+    | Err _ -> check "cabi-bump" false
+    | Ok bump ->
+        let alloc = cabiAllocOfBump bump
+        let resTy = CabiResult (Some (CabiList CabiU32), Some CabiU8)
+        let v = CValResultOk (Some (CValList [| CValU32 10u; CValU32 20u |]))
+        match cabiLower alloc cabiMem 256 resTy v 0, cabiLift cabiMem 256 resTy 0 with
+        | Ok (), Ok (CValResultOk (Some (CValList xs))) ->
+            check "cabi-roundtrip" (xs.Length = 2 && xs.[0] = CValU32 10u && xs.[1] = CValU32 20u)
+        | _ -> check "cabi-roundtrip" false
+
+    // Wave 1: wasi:io/streams + monotonic timer pollable + stale handle rejection
+    let struct (pin, pout) = createRingPipe 16
+    match ioCreateInputStream host pin, ioCreateOutputStream host pout, ioClockSubscribeDuration host 0L with
+    | Ok ih, Ok oh, Ok th ->
+        check "io-write" (match ioOutputStreamWrite host oh (encodeAscii "hi") with Ok 2 -> true | _ -> false)
+        check "io-read" (match ioInputStreamRead host ih 8 with Ok b -> decodeAscii b 0 b.Length = "hi" | _ -> false)
+        check "io-timer-poll" (match ioPoll host [| th |] with Ok r -> r.Length = 1 && r.[0] = 0 | _ -> false)
+        closeHandle host ih |> ignore
+        check "io-stale-read" (match ioInputStreamRead host ih 4 with Err BadF -> true | _ -> false)
+        closeHandle host oh |> ignore
+        closeHandle host th |> ignore
+    | _ -> check "io-streams" false
+
+    // Wave 1: layer-0x0d component preamble & embedded core module execution
+    let compBin =
+        concatBytes [|
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x0Duy; 0x00uy; 0x01uy; 0x00uy |]
+            sectionBytes 1uy wasmStdout
+        |]
+    check "comp-detect" (isComponentBinary compBin)
+    match runComponent host compBin 0 "run" [||] 10000 2 with
+    | Ok r -> check "comp-run" (r.ReturnValue = 2L)
+    | Err _ -> check "comp-run" false
 
     // Revoke all and confirm denial
     revokeAll host

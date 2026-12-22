@@ -666,7 +666,408 @@ let testRbtWasmAdapters () =
     check "wasm-program-adapter-revoked-traps" (WasmProgram.run 0 0 0 "" img readCap progBytes.Length = None)
 
 // ============================================================================
-// 11. Built-in bootProbe ()
+// Component Model (Layer 0x0d) Binary Assembler Helpers
+// ============================================================================
+
+let compPreamble = [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x0Duy; 0x00uy; 0x01uy; 0x00uy |]
+
+let buildComponent (sections: (byte * byte[]) list) : byte[] =
+    cat (compPreamble :: (sections |> List.map (fun (id, payload) -> sec id payload)))
+
+let compName (isInterface: bool) (s: string) : byte[] =
+    cat [ [| if isInterface then 0x01uy else 0x00uy |]; wasmName s ]
+
+let compCustomSec (name: string) (payload: byte[]) : byte * byte[] =
+    (0uy, cat [ wasmName name; payload ])
+
+let compCoreModSec (wasm: byte[]) : byte * byte[] =
+    (1uy, wasm)
+
+let compNestedSec (comp: byte[]) : byte * byte[] =
+    (4uy, comp)
+
+let compTypeSec (entries: byte[] list) : byte * byte[] =
+    (7uy, vec entries)
+
+let compCanonLift (coreFuncIdx: int) (opts: byte[] list) (typeIdx: int) : byte[] =
+    cat [ [| 0x00uy; 0x00uy |]; lebU32 (uint32 coreFuncIdx); vec opts; lebU32 (uint32 typeIdx) ]
+
+let compCanonLower (funcIdx: int) (opts: byte[] list) : byte[] =
+    cat [ [| 0x01uy; 0x00uy |]; lebU32 (uint32 funcIdx); vec opts ]
+
+let compCanonSec (entries: byte[] list) : byte * byte[] =
+    (8uy, vec entries)
+
+let compImportFunc (isInterface: bool) (name: string) (typeIdx: int) : byte[] =
+    cat [ compName isInterface name; [| 0x01uy |]; lebU32 (uint32 typeIdx) ]
+
+let compImportSec (entries: byte[] list) : byte * byte[] =
+    (10uy, vec entries)
+
+let compExport (isInterface: bool) (name: string) (sort: byte) (idx: int) : byte[] =
+    cat [ compName isInterface name; [| sort |]; lebU32 (uint32 idx); [| 0x00uy |] ]
+
+let compExportSec (entries: byte[] list) : byte * byte[] =
+    (11uy, vec entries)
+
+// ============================================================================
+// 11. Wave 1: Component-Model Binary Parser (Layer 0x0d)
+// ============================================================================
+
+let testComponentParser () =
+    let host = createHost { emptyCapabilities with Stdout = Some (createCaptureSink 64); Clock = Some (makeTestClock ()) }
+    let coreMod =
+        buildWasm
+            [ funcType [ i32t; i32t ] [ i32t ]; funcType [] [ i32t ] ]
+            [ impFunc "wasi:cli/stdout" "write" 0 ]
+            [ 1 ] 1 1
+            [ expFunc "greet" 1 ]
+            [ codeBody [] (cat [ opI32Const 0; opI32Const 4; opCall 0 ]) ]
+            [ dataSeg 0 (encUtf8 "comp") ]
+
+    let nestedComp =
+        buildComponent [
+            compCustomSec "nested-meta" (encUtf8 "v1")
+            compTypeSec [ [| 0x7Fuy |] ] // bool
+        ]
+
+    // Type section: bool, string, func()->string, list<u32>, option<u8>, result<u32,string>, resource(rep=u32), own(6), borrow(6)
+    let typeEntries = [
+        [| 0x7Fuy |]
+        [| 0x73uy |]
+        cat [ [| 0x40uy; 0x00uy; 0x00uy; 0x73uy |] ]
+        cat [ [| 0x70uy; 0x79uy |] ]
+        cat [ [| 0x6Buy; 0x7Duy |] ]
+        cat [ [| 0x6Auy; 0x01uy; 0x79uy; 0x01uy; 0x73uy |] ]
+        cat [ [| 0x3Fuy; 0x79uy; 0x00uy |] ]
+        cat [ [| 0x69uy; 0x06uy |] ]
+        cat [ [| 0x68uy; 0x06uy |] ]
+    ]
+
+    let fullComp =
+        buildComponent [
+            compCustomSec "producers" (encUtf8 "rbt-test")
+            compTypeSec typeEntries
+            compImportSec [
+                compImportFunc true "wasi:cli/stdout@0.2.0" 2
+                compImportFunc true "wasi:io/poll@0.2.0" 2
+            ]
+            compCoreModSec coreMod
+            compCanonSec [
+                compCanonLift 0 [ [| 0x00uy |]; cat [ [| 0x03uy |]; lebU32 0u ]; cat [ [| 0x04uy |]; lebU32 1u ] ] 2
+                compCanonLower 0 [ [| 0x00uy |]; cat [ [| 0x03uy |]; lebU32 0u ] ]
+                cat [ [| 0x02uy |]; lebU32 6u ] // resource.new
+                cat [ [| 0x03uy |]; lebU32 6u ] // resource.drop
+                cat [ [| 0x04uy |]; lebU32 6u ] // resource.rep
+            ]
+            compExportSec [
+                compExport false "run-app" 0x01uy 0
+                compExport true "rbt:app/main@0.1.0" 0x05uy 0
+            ]
+            compNestedSec nestedComp
+        ]
+
+    check "comp-is-component" (isComponentBinary fullComp)
+    check "comp-core-is-not-component" (not (isComponentBinary coreMod))
+    match parseComponent fullComp with
+    | Ok pc ->
+        check "comp-core-count" (pc.CoreModules.Length = 1)
+        check "comp-types-count" (pc.Types.Length = 10) // 9 outer + 1 nested
+        check "comp-imports-count" (pc.Imports.Length = 2 && pc.Imports.[0].IsInterface)
+        check "comp-exports-count" (pc.Exports.Length = 2 && pc.Exports.[1].IsInterface)
+        check "comp-canons-count" (pc.Canons.Length = 5)
+        check "comp-canon-lift" (match pc.Canons.[0].Kind with CanonLift (0, 2) -> pc.Canons.[0].Options.Length = 3 | _ -> false)
+        check "comp-canon-lower" (match pc.Canons.[1].Kind with CanonLower 0 -> pc.Canons.[1].Options.Length = 2 | _ -> false)
+        check "comp-nested-count" (pc.NestedCount = 1 && pc.MaxDepthSeen = 1)
+        check "comp-custom-skipped" (pc.CustomSectionsSkipped = 2)
+    | Err e ->
+        printfn "comp parse err: %A" e
+        check "comp-parse-ok" false
+
+    match runComponent host fullComp 0 "greet" [||] 10000 1 with
+    | Ok r ->
+        check "comp-run-rc" (r.ReturnValue = 4L)
+        check "comp-run-stdout" (decUtf8 (readStdout host) = "comp")
+    | Err e ->
+        printfn "comp run err: %A" e
+        check "comp-run-ok" false
+
+    // Fail-closed: malformed, truncated, bad LEB128, bad custom UTF-8, depth exceeded
+    check "comp-reject-trunc-hdr" (match parseComponent (Array.sub compPreamble 0 5) with Err Inval -> true | _ -> false)
+    check "comp-reject-core-hdr" (match parseComponent coreMod with Err Inval -> true | _ -> false)
+    check "comp-reject-trunc-sec" (match parseComponent (cat [ compPreamble; [| 0x07uy; 0x10uy; 0x01uy |] ]) with Err Inval -> true | _ -> false)
+    check "comp-reject-leb-6byte" (match parseComponent (cat [ compPreamble; [| 0x00uy; 0x80uy; 0x80uy; 0x80uy; 0x80uy; 0x80uy; 0x00uy |] ]) with Err Inval -> true | _ -> false)
+    check "comp-reject-leb-u32-ovf" (match parseComponent (cat [ compPreamble; [| 0x00uy; 0x80uy; 0x80uy; 0x80uy; 0x80uy; 0x10uy |] ]) with Err Inval -> true | _ -> false)
+    check "comp-reject-trunc-core" (match parseComponent (buildComponent [ compCoreModSec (Array.sub coreMod 0 12) ]) with Err Inval -> true | _ -> false)
+    check "comp-reject-bad-custom-utf8" (match parseComponent (buildComponent [ (0uy, [| 0x02uy; 0xC0uy; 0xAFuy |]) ]) with Err Inval -> true | _ -> false)
+    check "comp-reject-bad-canon-opt" (match parseComponent (buildComponent [ compCanonSec [ compCanonLower 0 [ [| 0x7Fuy |] ] ] ]) with Err Inval -> true | _ -> false)
+    check "comp-reject-trailing-garbage" (match parseComponent (buildComponent [ (7uy, [| 0x01uy; 0x7Fuy; 0x00uy |]) ]) with Err Inval -> true | _ -> false)
+
+    // Nesting depth exceeded (maxComponentDepth = 4 -> depth 4 must fail with Overflow)
+    let mutable deep = buildComponent [ compTypeSec [ [| 0x7Fuy |] ] ]
+    for _ = 1 to maxComponentDepth do
+        deep <- buildComponent [ compNestedSec deep ]
+    check "comp-reject-depth-exceeded" (match parseComponent deep with Err Overflow -> true | _ -> false)
+
+    // Oversized custom section rejected
+    let bigCustom = buildComponent [ compCustomSec "huge" (Array.zeroCreate<byte> (maxCustomSectionBytes + 1)) ]
+    check "comp-reject-oversized-custom" (match parseComponent bigCustom with Err NoSpc -> true | _ -> false)
+
+    // Fail-closed: ungranted component import & unknown import rejected BEFORE executing core module
+    let hNoFs = createHost { emptyCapabilities with Stdout = Some (createCaptureSink 16) }
+    let compUnkImp =
+        buildComponent [
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |] ]
+            compImportSec [ compImportFunc true "evil:ambient/shell@1.0.0" 0 ]
+            compCoreModSec coreMod
+        ]
+    check "comp-reject-unknown-import" (match runComponent hNoFs compUnkImp 0 "greet" [||] 10000 1 with Err NoSys -> true | _ -> false)
+    check "comp-no-exec-on-unknown" (readStdout hNoFs = [||])
+
+    let compUngrantedFs =
+        buildComponent [
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |] ]
+            compImportSec [ compImportFunc true "wasi:filesystem/types@0.2.0" 0 ]
+            compCoreModSec coreMod
+        ]
+    check "comp-reject-ungranted-import" (match runComponent hNoFs compUngrantedFs 0 "greet" [||] 10000 1 with Err NoSys -> true | _ -> false)
+    check "comp-no-exec-on-ungranted" (readStdout hNoFs = [||])
+
+    let coreWithNet =
+        buildWasm
+            [ funcType [ i32t; i32t ] [ i32t ]; funcType [ i32t; i32t; i32t ] [ i64t ]; funcType [] [ i32t ] ]
+            [ impFunc "wasi:cli/stdout" "write" 0; impFunc "wasi:sockets/tcp" "connect" 1 ]
+            [ 2 ] 1 1
+            [ expFunc "run" 2 ]
+            [ codeBody [] (cat [ opI32Const 0; opI32Const 4; opCall 0 ]) ]
+            [ dataSeg 0 (encUtf8 "nope") ]
+    let compUngrantedCore = buildComponent [ compCoreModSec coreWithNet ]
+    check "comp-reject-ungranted-core-imp" (match runComponent hNoFs compUngrantedCore 0 "run" [||] 10000 1 with Err NoSys -> true | _ -> false)
+    check "comp-no-exec-on-ungranted-core" (readStdout hNoFs = [||])
+
+// ============================================================================
+// 12. Wave 1: Canonical ABI Memory Adapter (cabi_realloc, retptr, UTF-8, list/option/result)
+// ============================================================================
+
+let testCanonicalAbi () =
+    // Strict UTF-8 validation tests
+    let validUtf8 = encUtf8 "Aé€中😀"
+    check "utf8-valid-roundtrip" (
+        match decodeUtf8Strict validUtf8 0 validUtf8.Length with
+        | Ok s ->
+            match encodeUtf8Strict s with
+            | Ok b -> b = validUtf8
+            | Err _ -> false
+        | Err _ -> false)
+    check "utf8-reject-overlong-2" (match validateUtf8 [| 0xC0uy; 0xAFuy |] 0 2 with Err Inval -> true | _ -> false)
+    check "utf8-reject-overlong-3" (match validateUtf8 [| 0xE0uy; 0x80uy; 0xAFuy |] 0 3 with Err Inval -> true | _ -> false)
+    check "utf8-reject-overlong-4" (match validateUtf8 [| 0xF0uy; 0x80uy; 0x80uy; 0xAFuy |] 0 4 with Err Inval -> true | _ -> false)
+    check "utf8-reject-surrogate-hi" (match validateUtf8 [| 0xEDuy; 0xA0uy; 0x80uy |] 0 3 with Err Inval -> true | _ -> false)
+    check "utf8-reject-surrogate-lo" (match validateUtf8 [| 0xEDuy; 0xBFuy; 0xBFuy |] 0 3 with Err Inval -> true | _ -> false)
+    check "utf8-reject-gt-10ffff" (match validateUtf8 [| 0xF4uy; 0x90uy; 0x80uy; 0x80uy |] 0 4 with Err Inval -> true | _ -> false)
+    check "utf8-reject-f5" (match validateUtf8 [| 0xF5uy; 0x80uy; 0x80uy; 0x80uy |] 0 4 with Err Inval -> true | _ -> false)
+    check "utf8-reject-stray-cont" (match validateUtf8 [| 0x80uy |] 0 1 with Err Inval -> true | _ -> false)
+    check "utf8-reject-trunc-2" (match validateUtf8 [| 0xC2uy |] 0 1 with Err Inval -> true | _ -> false)
+    check "utf8-reject-trunc-3" (match validateUtf8 [| 0xE2uy; 0x82uy |] 0 2 with Err Inval -> true | _ -> false)
+    check "utf8-reject-trunc-4" (match validateUtf8 [| 0xF0uy; 0x9Fuy; 0x98uy |] 0 3 with Err Inval -> true | _ -> false)
+    check "utf8-encode-reject-lone-surr" (match encodeUtf8Strict (string (char 0xD800)) with Err Inval -> true | _ -> false)
+
+    // Bounded bump allocator tests
+    let mem = Array.zeroCreate<byte> 1024
+    let bump = match createCabiBump 128 512 1024 with Ok b -> b | Err _ -> failwith "bump"
+    check "bump-reject-oob-region" (match createCabiBump 900 200 1024 with Err Fault -> true | _ -> false)
+    check "bump-reject-bad-align" (match cabiBumpRealloc bump mem 1024 0 0 3 8 with Err Inval -> true | _ -> false)
+    check "bump-overflow-newsize" (match cabiBumpRealloc bump mem 1024 0 0 8 0x7FFFFFFF with Err NoSpc -> true | _ -> false)
+    let p1 = match cabiBumpRealloc bump mem 1024 0 0 1 3 with Ok p -> p | Err _ -> -1
+    check "bump-p1" (p1 = 128)
+    mem.[p1] <- 0x41uy; mem.[p1 + 1] <- 0x42uy; mem.[p1 + 2] <- 0x43uy
+    let p2 = match cabiBumpRealloc bump mem 1024 p1 3 8 10 with Ok p -> p | Err _ -> -1
+    check "bump-aligned-realloc-copy" (p2 = 136 && mem.[p2] = 0x41uy && mem.[p2 + 1] = 0x42uy && mem.[p2 + 2] = 0x43uy)
+    check "bump-oob-old" (match cabiBumpRealloc bump mem 1024 1020 16 4 16 with Err Fault -> true | _ -> false)
+
+    // Real guest-exported cabi_realloc Wasm module
+    let reallocWasm =
+        let globalSec = sec 6uy (vec [ cat [ [| i32t; 0x01uy; 0x41uy |]; lebI32 256; [| 0x0Buy |] ] ])
+        let parts = [
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+            sec 1uy (vec [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ])
+            sec 3uy (vec [ lebU32 0u ])
+            memSec 1 1
+            globalSec
+            sec 7uy (vec [ expFunc "cabi_realloc" 0 ])
+            // aligned = (global[0] + (align - 1)) & ~(align - 1); global[0] = aligned + newSize; return aligned
+            sec 10uy (vec [ codeBody [ (1, i32t) ] (cat [
+                [| 0x23uy; 0x00uy |] // global.get 0
+                opLocalGet 2; opI32Const 1; opI32Sub; opI32Add
+                opLocalGet 2; opI32Const 1; opI32Sub; opI32Const -1; [| 0x73uy |] // xor -1 = not
+                [| 0x71uy |] // and
+                opLocalTee 4 // aligned
+                opLocalGet 3; opI32Add // aligned + newSize
+                [| 0x24uy; 0x00uy |] // global.set 0
+                opLocalGet 4
+            ]) ])
+        ]
+        cat parts
+
+    let host = createHost emptyCapabilities
+    let inst = match instantiateModule host reallocWasm 1 with Ok i -> i | Err e -> failwithf "inst: %A" e
+    let gAlloc = cabiAllocOfInstance inst "cabi_realloc" 10000
+    let gMem = instanceMemory inst
+    let gLen = instanceMemorySize inst
+
+    // Lower & lift list<string>, option<u32>, result<list<option<u32>>, string> through REAL guest cabi_realloc!
+    let lsTy = CabiList CabiString
+    let lsVal = CValList [| CValString "rbt"; CValString "wasi-p2"; CValString "€😀" |]
+    check "cabi-guest-list-str-rt" (
+        match cabiLower gAlloc gMem gLen lsTy lsVal 0, cabiLift gMem gLen lsTy 0 with
+        | Ok (), Ok (CValList xs) -> xs = (match lsVal with CValList a -> a | _ -> [||])
+        | _ -> false)
+
+    let optTy = CabiOption CabiU32
+    check "cabi-opt-none" (
+        match cabiLower gAlloc gMem gLen optTy (CValOption None) 16, cabiLift gMem gLen optTy 16 with
+        | Ok (), Ok (CValOption None) -> true
+        | _ -> false)
+    check "cabi-opt-some" (
+        match cabiLower gAlloc gMem gLen optTy (CValOption (Some (CValU32 0xCAFEBABEu))) 24, cabiLift gMem gLen optTy 24 with
+        | Ok (), Ok (CValOption (Some (CValU32 0xCAFEBABEu))) -> true
+        | _ -> false)
+
+    let nestedResTy = CabiResult (Some (CabiList (CabiOption CabiU32)), Some CabiString)
+    let okNested = CValResultOk (Some (CValList [| CValOption (Some (CValU32 7u)); CValOption None; CValOption (Some (CValU32 99u)) |]))
+    let errNested = CValResultErr (Some (CValString "denied"))
+    check "cabi-res-ok-nested" (
+        match cabiLower gAlloc gMem gLen nestedResTy okNested 32, cabiLift gMem gLen nestedResTy 32 with
+        | Ok (), Ok v -> v = okNested
+        | _ -> false)
+    check "cabi-res-err-nested" (
+        match cabiLower gAlloc gMem gLen nestedResTy errNested 48, cabiLift gMem gLen nestedResTy 48 with
+        | Ok (), Ok v -> v = errNested
+        | _ -> false)
+
+    // retptr multi-value lowering & lifting
+    let retFields = [| CabiBool; CabiU32; CabiU64; CabiString; CabiOption CabiU16; CabiResult (Some CabiU32, Some CabiU8) |]
+    let retVals = [| CValBool true; CValU32 42u; CValU64 0x0102030405060708UL; CValString "retptr-ok"; CValOption (Some (CValU16 515)); CValResultOk (Some (CValU32 777u)) |]
+    check "cabi-retptr-rt" (
+        match cabiLowerRetPtr gAlloc gMem gLen retFields retVals 64, cabiLiftRetPtr gMem gLen retFields 64 with
+        | Ok sz, Ok got -> sz > 0 && got = retVals
+        | _ -> false)
+    check "cabi-retptr-unaligned" (match cabiLiftRetPtr gMem gLen retFields 65 with Err Inval -> true | _ -> false)
+    check "cabi-retptr-oob" (match cabiLiftRetPtr gMem gLen retFields (gLen - 8) with Err Fault -> true | _ -> false)
+
+    // Bad discriminants, unaligned list ptr, OOB string/list traps, overflow count wrap
+    gMem.[128] <- 2uy
+    check "cabi-bad-option-disc" (match cabiLift gMem gLen (CabiOption CabiU32) 128 with Err Inval -> true | _ -> false)
+    check "cabi-bad-result-disc" (match cabiLift gMem gLen (CabiResult (Some CabiU32, None)) 128 with Err Inval -> true | _ -> false)
+    check "cabi-bad-bool-disc" (match cabiLift gMem gLen CabiBool 128 with Err Inval -> true | _ -> false)
+    // Invalid UTF-8 inside guest linear memory rejected by cabiLiftString
+    gMem.[200] <- 0xEDuy; gMem.[201] <- 0xA0uy; gMem.[202] <- 0x80uy
+    BitConverter.GetBytes(200u).CopyTo(gMem, 140)
+    BitConverter.GetBytes(3u).CopyTo(gMem, 144)
+    check "cabi-lift-str-reject-surrogate" (match cabiLiftString gMem gLen 140 with Err Inval -> true | _ -> false)
+    // u32 wrap OOB string (ptr=0xFFFFFFF0, len=32)
+    BitConverter.GetBytes(0xFFFFFFF0u).CopyTo(gMem, 140)
+    BitConverter.GetBytes(32u).CopyTo(gMem, 144)
+    check "cabi-lift-str-wrap-oob" (match cabiLiftString gMem gLen 140 with Err Fault -> true | _ -> false)
+    // Unaligned list<u32> ptr
+    BitConverter.GetBytes(201u).CopyTo(gMem, 148)
+    BitConverter.GetBytes(2u).CopyTo(gMem, 152)
+    check "cabi-lift-list-unaligned" (match cabiLiftList gMem gLen CabiU32 148 with Err Inval -> true | _ -> false)
+    // Oversized list count
+    BitConverter.GetBytes(200u).CopyTo(gMem, 148)
+    BitConverter.GetBytes(0x20000000u).CopyTo(gMem, 152)
+    check "cabi-lift-list-overflow-cnt" (match cabiLiftList gMem gLen CabiU64 148 with Err NoSpc -> true | _ -> false)
+
+// ============================================================================
+// 13. Wave 1: wasi:io/poll & wasi:io/streams + Monotonic Timer Poll + Revoke
+// ============================================================================
+
+let testIoPollAndStreams () =
+    let mutable nowNs = 1000L
+    let clk = createClockCap (fun () -> nowNs) 100L (fun () -> 1700000000000000000L + nowNs) 100L
+    let host = createHost { emptyCapabilities with Stdout = Some (createCaptureSink 16); Clock = Some clk }
+
+    // Ring pipe non-blocking transitions + backpressure + wrap-around
+    let struct (pin, pout) = createRingPipe 8
+    let ih = match ioCreateInputStream host pin with Ok h -> h | Err _ -> failwith "in"
+    let oh = match ioCreateOutputStream host pout with Ok h -> h | Err _ -> failwith "out"
+    let ip = match ioSubscribeStream host ih with Ok h -> h | Err _ -> failwith "ip"
+    let op = match ioSubscribeStream host oh with Ok h -> h | Err _ -> failwith "op"
+
+    check "io-empty-read-nonblock" (match ioInputStreamRead host ih 8 with Ok b -> b.Length = 0 | _ -> false)
+    check "io-poll-in-not-ready-out-ready" (match ioPoll host [| ip; op |] with Ok r -> r = [| 1 |] | _ -> false)
+    check "io-write-fill" (match ioOutputStreamWrite host oh (encUtf8 "12345678") with Ok 8 -> true | _ -> false)
+    check "io-check-write-full" (match ioOutputStreamCheckWrite host oh with Ok 0 -> true | _ -> false)
+    check "io-write-full-reject" (match ioOutputStreamWrite host oh (encUtf8 "x") with Err NoSpc -> true | _ -> false)
+    check "io-poll-in-ready-out-full" (match ioPoll host [| ip; op |] with Ok r -> r = [| 0 |] | _ -> false)
+    check "io-skip-read-wrap" (
+        match ioInputStreamSkip host ih 4, ioOutputStreamWrite host oh (encUtf8 "ABCD"), ioInputStreamRead host ih 8 with
+        | Ok 4, Ok 4, Ok b -> decUtf8 b = "5678ABCD"
+        | _ -> false)
+
+    // Monotonic timer pollable backed by ClockCap (overflow-free, zero rdtsc)
+    let tp = match ioClockSubscribeDuration host 500L with Ok h -> h | Err _ -> failwith "tp"
+    let tpMax = match ioClockSubscribeDuration host 0x7FFFFFFFFFFFFFFFL with Ok h -> h | Err _ -> failwith "tpMax"
+    check "io-timer-reject-neg" (match ioClockSubscribeDuration host -1L with Err Inval -> true | _ -> false)
+    check "io-timer-not-ready" (match ioPoll host [| tp; tpMax |] with Ok r -> r.Length = 0 | _ -> false)
+    nowNs <- 1500L
+    check "io-timer-ready" (match ioPoll host [| tp; tpMax |] with Ok r -> r = [| 0 |] | _ -> false)
+
+    // Bounded poll list validation
+    check "io-poll-empty-reject" (match ioPoll host [||] with Err Inval -> true | _ -> false)
+    let tooMany = Array.create (maxPollables + 1) tp
+    check "io-poll-oversized-reject" (match ioPoll host tooMany with Err Inval -> true | _ -> false)
+
+    // Missing ClockCap -> Err NoSys
+    let hNoClk = createHost emptyCapabilities
+    check "io-timer-no-clock" (match ioClockSubscribeDuration hNoClk 10L with Err NoSys -> true | _ -> false)
+
+    // Closing underlying stream invalidates derived pollable + stale handle rejection
+    check "io-close-in" (match closeHandle host ih with Ok () -> true | _ -> false)
+    check "io-stale-in-read" (match ioInputStreamRead host ih 4 with Err BadF -> true | _ -> false)
+    check "io-poll-dead-stream" (match ioPoll host [| ip |] with Err BadF -> true | _ -> false)
+
+    // Real Wasm guest using wasi:cli/stdout.get-stdout + wasi:io/streams + wasi:io/poll + subscribe-duration
+    let wasmIo =
+        buildWasm
+            [ funcType [] [ i64t ]
+              funcType [ i64t; i32t; i32t ] [ i32t ]
+              funcType [ i64t ] [ i64t ]
+              funcType [ i64t ] [ i32t ]
+              funcType [] [ i32t ] ]
+            [ impFunc "wasi:cli/stdout" "get-stdout" 0
+              impFunc "wasi:io/streams" "write" 1
+              impFunc "wasi:clocks/monotonic-clock" "subscribe-duration" 2
+              impFunc "wasi:io/poll" "poll-ready" 3
+              impFunc "wasi:io/streams" "drop-output-stream" 3
+              impFunc "wasi:io/poll" "drop-pollable" 3 ]
+            [ 4 ] 1 1
+            [ expFunc "io_run" 6 ]
+            [ codeBody [ (2, i64t) ] (cat [
+                opCall 0; opLocalSet 0
+                opLocalGet 0; opI32Const 0; opI32Const 6; opCall 1; opDrop
+                [| 0x42uy; 0x00uy |]; opCall 2; opLocalSet 1 // subscribe-duration(0)
+                opLocalGet 1; opCall 3 // poll-ready(timer) -> 1
+                opLocalGet 0; opCall 4; opDrop
+                opLocalGet 1; opCall 5; opDrop
+              ]) ]
+            [ dataSeg 0 (encUtf8 "stream") ]
+    match runModule host wasmIo "io_run" [||] 10000 1 with
+    | Ok r ->
+        check "io-wasm-poll-ready" (r.ReturnValue = 1L)
+        check "io-wasm-stdout" (decUtf8 (readStdout host) = "stream")
+    | Err e ->
+        printfn "io wasm err: %A" e
+        check "io-wasm-run" false
+
+    // Cascading revokeAll kills all remaining streams & pollables
+    revokeAll host
+    check "io-revoked-poll" (match ioPoll host [| op |] with Err Perm -> true | _ -> false)
+    check "io-revoked-write" (match ioOutputStreamWrite host oh (encUtf8 "x") with Err Perm -> true | _ -> false)
+    check "io-revoked-timer" (match ioClockSubscribeDuration host 0L with Err Perm -> true | _ -> false)
+
+// ============================================================================
+// 14. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -683,6 +1084,9 @@ testCustomCaps ()
 testPreview1 ()
 testFailClosed ()
 testRbtWasmAdapters ()
+testComponentParser ()
+testCanonicalAbi ()
+testIoPollAndStreams ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
