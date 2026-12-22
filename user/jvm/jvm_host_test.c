@@ -2114,6 +2114,74 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 18: String.regionMatches(Z,I,String,I,I) & StringBuilder.append(CharSequence,I,I) ===== */
+    {
+        static jvm_class_t c_w18, c_w18_bad;
+        CHECK(load_class(&vm, &c_w18, g_class_Wave18Test, sizeof(g_class_Wave18Test)) == 0,
+              "load Wave18Test");
+        CHECK(load_class(&vm, &c_w18_bad, g_class_Wave18BadOps, sizeof(g_class_Wave18BadOps)) == 0,
+              "load Wave18BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave18Test", "stringRegionMatchesIgnoreCaseTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave18Test.stringRegionMatchesIgnoreCaseTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave18Test", "sbAppendCharSeqRangeTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave18Test.sbAppendCharSeqRangeTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave18Test", "wave18ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1023,
+              "Wave18Test.wave18ErrorsCaught() == 1023");
+        rc = jvm_vm_invoke_static(&vm, "Wave18Test", "sbAppendDummyCharSeqRange", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNSUPPORTED_OP,
+              "Wave18Test.sbAppendDummyCharSeqRange() returns JVM_ERR_UNSUPPORTED_OP");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w18_bad_ops[] = {
+            { "regionMatchesIcWithObjFlag",  JVM_ERR_VERIFY },
+            { "regionMatchesIcWithNonStr",   JVM_ERR_VERIFY },
+            { "regionMatchesIcWithObjLen",   JVM_ERR_VERIFY },
+            { "sbAppendCsRangeWithIntCs",    JVM_ERR_VERIFY },
+            { "sbAppendCsRangeWithNonCsObj", JVM_ERR_VERIFY },
+            { "sbAppendCsRangeWithObjStart", JVM_ERR_VERIFY },
+            { "sbAppendCsRangeWithObjEnd",   JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w18_bad_ops) / sizeof(w18_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave18BadOps", w18_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave18BadOps.%s rejected with %d",
+                     w18_bad_ops[i].name, (int)w18_bad_ops[i].want);
+            CHECK(rc == w18_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for regionMatches(Z,I,String,I,I) & StringBuilder.append(CharSequence,I,I). */
+        size_t w18_cap = 16384U;
+        uint8_t *w18_buf = (uint8_t *)malloc(w18_cap);
+        CHECK(w18_buf != NULL, "malloc w18 gc stress arena");
+        if (w18_buf != NULL) {
+            static jvm_vm_t w18vm;
+            static jvm_class_t w18c;
+            CHECK(jvm_vm_init(&w18vm, w18_buf, w18_cap, NULL) == JVM_OK, "w18vm init");
+            CHECK(load_class(&w18vm, &w18c, g_class_Wave18Test, sizeof(g_class_Wave18Test)) == 0,
+                  "w18vm load Wave18Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w18vm, "Wave18Test", "wave18GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave18GcStress(300) == 45150");
+            CHECK(w18vm.gc_runs > 0U, "wave18GcStress triggered GC");
+            CHECK(w18vm.bytes_allocated > w18_cap, "wave18GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w18vm);
+            CHECK(w18vm.objs_used == 0U && w18vm.free_count == 0U &&
+                  w18vm.bytes_reclaimed == w18vm.bytes_allocated,
+                  "w18vm wave18GcStress reclaimed 100% of slots and payload bytes");
+            free(w18_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
