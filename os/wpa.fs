@@ -185,6 +185,7 @@ let wpSaeCommit (state0: WpaState) =
         putS "no PWE\n"
         wpFinish state0 1
     else
+        kZero (wpA state0 wpPw) 64<bytes>
         let mutable good = 0
         while good = 0 do
             if wpRandScalar state0 (wpA state0 wpRand) < 0 || wpRandScalar state0 (wpA state0 wpMask) < 0 then good <- -1
@@ -336,7 +337,7 @@ let wpOnPeerCommit (state0: WpaState) (p: KPtr) (len: int) =
         else kZero ps 96<bytes>
 
 let wpOnPeerConfirm (state0: WpaState) (p: KPtr) (len: int) =
-    if len >= 34 then
+    if len >= 34 && state0.SendConfirm > 0 then
         let sc = kRd16 p 0<bytes>
         if sc > 0 then
             let exp = wpA state0 wpTmp
@@ -345,6 +346,8 @@ let wpOnPeerConfirm (state0: WpaState) (p: KPtr) (len: int) =
                 kZero exp 32<bytes>
                 if wpOutData state0 wskSaeDone kptrNull 0 0 0 = 1 then
                     state0.SaeState <- 3
+                    kZero (wpA state0 wpPw) 64<bytes>
+                    kZero (wpA state0 wpPwe) ((wpReplay - wpPwe) * 1<bytes>)
                     wpTag ()
                     putS "SAE authenticated\n"
                 else
@@ -356,7 +359,7 @@ let wpOnSae (state0: WpaState) (h: int) =
     if state0.Done = 0 then
         let m = kStruct<WsData> (wfBody h)
         let p = wfTailAddr h
-        if state0.Akm = 8 && m.len >= 0 && m.len <= bufLen h - wfTail then
+        if state0.Akm = 8 && m.len >= 0 && m.len <= bufLen h - wfTail && m.status >= 0 && m.status <= 0xFFFF then
             if m.status = 76 then
                 if m.seq = 1 && state0.SaeState = 1 then wpOnAntiClog state0 p m.len
             elif m.status <> 0 && m.status <> 126 then
@@ -364,6 +367,18 @@ let wpOnSae (state0: WpaState) (h: int) =
                     state0.Done <- 1
                     state0.Active <- 0
                     state0.PtkOk <- 0
+                    state0.SaeState <- 0
+                    state0.AntiClog <- 0
+                    state0.SendConfirm <- 0
+                    state0.GtkId <- -1
+                    state0.IgtkId <- -1
+                    state0.PwLen <- 0
+                    state0.SsidLen <- 0
+                    state0.ApRsneLen <- 0
+                    state0.OwnRsneLen <- 0
+                    state0.Akm <- 0
+                    state0.Mfp <- 0
+                    state0.H2e <- 0
                     if state0.St <> kptrNull then kZero state0.St ((4096 * 2) * 1<bytes>)
                     wpTag ()
                     putS "SAE rejected, status "
@@ -500,53 +515,57 @@ let wpCheckMic (state0: WpaState) (f: KPtr) (len: int) =
 // KDEs in the decrypted key data: GTK (00-0F-AC:1), IGTK (00-0F-AC:9)
 // Returns 1 if all matching KDEs succeeded (or were already installed), 0 on failure.
 let wpInstallGroup (state0: WpaState) (p: KPtr) (len: int) (rsc: int64) =
-    let mutable ok = 1
-    let mutable seen = 0
-    let mutable o = 0
-    while ok = 1 && o + 2 <= len do
-        let id = kRd8 p (o * 1<bytes>)
-        let l = kRd8 p ((o + 1) * 1<bytes>)
-        if o + 2 + l > len then o <- len
-        elif id = 0xDD && l >= 6 && kRd8 p ((o + 2) * 1<bytes>) = 0 && kRd8 p ((o + 3) * 1<bytes>) = 0x0F && kRd8 p ((o + 4) * 1<bytes>) = 0xAC then
-            let t = kRd8 p ((o + 5) * 1<bytes>)
-            let d = kAdd p ((o + 6) * 1<bytes>)
-            if t = 1 then
-                if l <> 22 then ok <- 0
-                else
-                    let kid = kRd8 d 0<bytes> &&& 3
-                    seen <- seen + 1
-                    wpTag ()
-                    putS "GTK id "
-                    putd kid
-                    nl ()
-                    if kid <> state0.GtkId || not (kEq (wpA state0 wpGtk) (kAdd d 2<bytes>) 16<bytes>) then
-                        if wpOutKey state0 wfCipherCcmp kid wfKeyGroup (kAdd d 2<bytes>) (l - 6) rsc = 1 then
-                            kCopy (wpA state0 wpGtk) (kAdd d 2<bytes>) 16<bytes>
-                            state0.GtkId <- kid
-                        else ok <- 0
-            elif t = 9 then
-                if l <> 28 then ok <- 0
-                else
-                    let kid = kRd16 d 0<bytes>
-                    if kid < 4 || kid > 5 then
-                        ok <- 0
-                    elif state0.Mfp = 0 then
-                        ok <- 0
+    if kIsNull p || len <= 0 then 0
+    else
+        let mutable ok = 1
+        let mutable seen = 0
+        let mutable o = 0
+        while ok = 1 && o + 2 <= len do
+            let id = kRd8 p (o * 1<bytes>)
+            let l = kRd8 p ((o + 1) * 1<bytes>)
+            if o + 2 + l > len then
+                ok <- 0
+                o <- len
+            elif id = 0xDD && l >= 6 && kRd8 p ((o + 2) * 1<bytes>) = 0 && kRd8 p ((o + 3) * 1<bytes>) = 0x0F && kRd8 p ((o + 4) * 1<bytes>) = 0xAC then
+                let t = kRd8 p ((o + 5) * 1<bytes>)
+                let d = kAdd p ((o + 6) * 1<bytes>)
+                if t = 1 then
+                    if l <> 22 then ok <- 0
                     else
+                        let kid = kRd8 d 0<bytes> &&& 3
                         seen <- seen + 1
                         wpTag ()
-                        putS "IGTK id "
+                        putS "GTK id "
                         putd kid
                         nl ()
-                        if kid <> state0.IgtkId || not (kEq (wpA state0 wpIgtk) (kAdd d 8<bytes>) 16<bytes>) then
-                            let ipn = int64 (kRd32 d 2<bytes>) &&& 0xffffffffL ||| (int64 (kRd16 d 6<bytes>) <<< 32)
-                            if wpOutKey state0 wfCipherBipCmac kid wfKeyIgtk (kAdd d 8<bytes>) (l - 12) ipn = 1 then
-                                kCopy (wpA state0 wpIgtk) (kAdd d 8<bytes>) 16<bytes>
-                                state0.IgtkId <- kid
+                        if kid <> state0.GtkId || not (kEq (wpA state0 wpGtk) (kAdd d 2<bytes>) 16<bytes>) then
+                            if wpOutKey state0 wfCipherCcmp kid wfKeyGroup (kAdd d 2<bytes>) (l - 6) rsc = 1 then
+                                kCopy (wpA state0 wpGtk) (kAdd d 2<bytes>) 16<bytes>
+                                state0.GtkId <- kid
                             else ok <- 0
-        if id = 0 && l = 0 then o <- len
-        else o <- o + 2 + l
-    if ok = 1 && seen > 0 then 1 else 0
+                elif t = 9 then
+                    if l <> 28 then ok <- 0
+                    else
+                        let kid = kRd16 d 0<bytes>
+                        if kid < 4 || kid > 5 then
+                            ok <- 0
+                        elif state0.Mfp = 0 then
+                            ok <- 0
+                        else
+                            seen <- seen + 1
+                            wpTag ()
+                            putS "IGTK id "
+                            putd kid
+                            nl ()
+                            if kid <> state0.IgtkId || not (kEq (wpA state0 wpIgtk) (kAdd d 8<bytes>) 16<bytes>) then
+                                let ipn = int64 (kRd32 d 2<bytes>) &&& 0xffffffffL ||| (int64 (kRd16 d 6<bytes>) <<< 32)
+                                if wpOutKey state0 wfCipherBipCmac kid wfKeyIgtk (kAdd d 8<bytes>) (l - 12) ipn = 1 then
+                                    kCopy (wpA state0 wpIgtk) (kAdd d 8<bytes>) 16<bytes>
+                                    state0.IgtkId <- kid
+                                else ok <- 0
+            if id = 0 && l = 0 then o <- len
+            else o <- o + 2 + l
+        if ok = 1 && seen > 0 then 1 else 0
 
 let wpOnM1 (state0: WpaState) (f: KPtr) (len: int) =
     if wpRandom state0 (wpA state0 wpSNonce) 32<bytes> <> 1 then wpFinish state0 1
@@ -651,7 +670,9 @@ let wpOnEapol (state0: WpaState) (h: int) =
         let mic = info &&& 0x0100
         let secure = info &&& 0x0200
         let errReq = info &&& 0x0C00
-        if info &&& 7 = wpKeyVer state0 && ack <> 0 && errReq = 0 && dl = len - ekData &&
+        let smk = info &&& 0x2000
+        if (state0.Akm = 2 || state0.Akm = 6 || state0.Akm = 8) &&
+           info &&& 7 = wpKeyVer state0 && ack <> 0 && errReq = 0 && smk = 0 && dl = len - ekData &&
            (state0.Akm <> 8 || state0.SaeState = 3) then
             if pairwise <> 0 && mic = 0 && (info &&& 0x1240) = 0 && state0.Done = 0 then
                 if state0.PtkOk = 0 || newer then wpOnM1 state0 f len
@@ -692,12 +713,17 @@ let wpStart (state0: WpaState) (h: int) =
     let m = kStruct<WsStart> (wfBody h)
     let maxPassword = 63
     let minPassword = if m.akm = 8 then 1 else 8
+    let t0 = wfTailAddr h
+    let apOff = m.pwLen + m.ssidLen
+    let ownOff = apOff + m.apRsneLen
     if (m.akm = 2 || m.akm = 6 || m.akm = 8) && m.pwLen >= minPassword && m.pwLen <= maxPassword &&
        m.mfp >= 0 && m.mfp <= 2 && (m.h2e = 0 || m.h2e = 1) &&
        (m.h2e = 0 || m.akm = 8) &&
        (m.akm <> 6 || m.mfp > 0) && (m.akm <> 8 || m.mfp > 0) &&
        m.ssidLen > 0 && m.ssidLen <= 32 && m.apRsneLen >= 2 && m.apRsneLen <= 96 &&
-       m.ownRsneLen >= 2 && m.ownRsneLen <= 64 && wfFits h (m.pwLen + m.ssidLen + m.apRsneLen + m.ownRsneLen) then
+       m.ownRsneLen >= 2 && m.ownRsneLen <= 64 && wfFits h (m.pwLen + m.ssidLen + m.apRsneLen + m.ownRsneLen) &&
+       kRd8 t0 (apOff * 1<bytes>) = ieRsn && kRd8 t0 ((apOff + 1) * 1<bytes>) + 2 = m.apRsneLen &&
+       kRd8 t0 (ownOff * 1<bytes>) = ieRsn && kRd8 t0 ((ownOff + 1) * 1<bytes>) + 2 = m.ownRsneLen then
         state0.Attempt <- m.attempt
         let t = wfTailAddr h
         state0.Akm <- m.akm
@@ -740,6 +766,8 @@ let wpStart (state0: WpaState) (h: int) =
                 putS "PBKDF2 failed\n"
                 wpFinish state0 1
                 wpStop state0
+            else
+                kZero (wpA state0 wpPw) 64<bytes>
     else
         state0.Attempt <- m.attempt
         wpOutData state0 (if m.akm = 8 then wskSaeDone else wskDone) kptrNull 0 0 22 |> ignore

@@ -8309,6 +8309,215 @@ let private testWifiW33HardeningAndSourceSync () =
             (wifiSyncOk && wpaSyncOk && wlanSyncOk)
             $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
 
+let testWifiW34HardeningAndSourceSync () =
+    let wfMaxTail = 2048
+
+    // 1. wifi.fs: wfMsgAlloc null addr release, wfSend reclaim+wipe on enqueue fail, putBytesStr/llcSnapOk null guards.
+    let simWfMsgAlloc (h: int) (addrNull: bool) =
+        if h <= 0 then (0, false)
+        elif addrNull then (0, true)
+        else (h, false)
+    let simWfSendFail (reclaimedValid: bool) (isSecret: bool) =
+        let mutable wiped = false
+        let mutable released = false
+        if reclaimedValid then
+            if isSecret then wiped <- true
+            released <- true
+        (wiped, released)
+    let simLlcSnapOk (isNullPtr: bool) (bytes: byte[]) =
+        not isNullPtr && bytes.Length >= 6 &&
+        bytes.[0] = 0xAAuy && bytes.[1] = 0xAAuy && bytes.[2] = 3uy &&
+        bytes.[3] = 0uy && bytes.[4] = 0uy && bytes.[5] = 0uy
+    let wifiOk =
+        simWfMsgAlloc 0 false = (0, false) &&
+        simWfMsgAlloc 7 true = (0, true) &&
+        simWfMsgAlloc 7 false = (7, false) &&
+        simWfSendFail true true = (true, true) &&
+        simWfSendFail true false = (false, true) &&
+        simWfSendFail false true = (false, false) &&
+        not (simLlcSnapOk true [| 0xAAuy; 0xAAuy; 3uy; 0uy; 0uy; 0uy |]) &&
+        simLlcSnapOk false [| 0xAAuy; 0xAAuy; 3uy; 0uy; 0uy; 0uy |] &&
+        not (simLlcSnapOk false [| 0xAAuy; 0xAAuy; 3uy; 0uy; 0uy; 1uy |])
+    check "wifi-w34-alloc-send-and-null-guards" wifiOk $"ok={wifiOk}"
+
+    // 2. wpa.fs: wpInstallGroup null/truncated IE fail-closed, wpOnSae status range & reject metadata wipe,
+    //    wpOnEapol AKM + SMK bit 0x2000 reject, wpStart RSNE header check, wpOnPeerConfirm SendConfirm gate.
+    let simInstallGroup (isNullPtr: bool) (mfp: int) (buf: byte[]) =
+        if isNullPtr || buf.Length <= 0 then 0
+        else
+            let mutable ok = 1
+            let mutable seen = 0
+            let mutable o = 0
+            let len = buf.Length
+            while ok = 1 && o + 2 <= len do
+                let id = int buf.[o]
+                let l = int buf.[o + 1]
+                if o + 2 + l > len then
+                    ok <- 0
+                    o <- len
+                elif id = 0xDD && l >= 6 && buf.[o + 2] = 0uy && buf.[o + 3] = 0x0Fuy && buf.[o + 4] = 0xACuy then
+                    let t = int buf.[o + 5]
+                    if t = 1 then
+                        if l <> 22 then ok <- 0
+                        else seen <- seen + 1
+                    elif t = 9 then
+                        if l <> 28 then ok <- 0
+                        else
+                            let kid = int buf.[o + 6] ||| (int buf.[o + 7] <<< 8)
+                            if kid < 4 || kid > 5 || mfp = 0 then ok <- 0
+                            else seen <- seen + 1
+                if id = 0 && l = 0 then o <- len
+                else o <- o + 2 + l
+            if ok = 1 && seen > 0 then 1 else 0
+    let goodGtk = Array.concat [ [| 0xDDuy; 22uy; 0uy; 0x0Fuy; 0xACuy; 1uy; 1uy; 0uy |]; Array.create 16 0xAAuy ]
+    let goodGtkPlusTrunc = Array.concat [ goodGtk; [| 0xDDuy; 10uy; 0uy; 0x0Fuy |] ]
+    let goodGtkPlusPad = Array.concat [ goodGtk; [| 0xDDuy; 0uy; 0uy; 0uy; 0uy; 0uy |] ]
+    let simSaeStatusOk (st: int) = st >= 0 && st <= 0xFFFF
+    let simEapolGate (akm: int) (info: int) =
+        let akmOk = akm = 2 || akm = 6 || akm = 8
+        let errReq = info &&& 0x0C00
+        let smk = info &&& 0x2000
+        akmOk && errReq = 0 && smk = 0
+    let simRsneHdrOk (buf: byte[]) (off: int) (len: int) =
+        len >= 2 && off >= 0 && off + len <= buf.Length &&
+        int buf.[off] = 48 && int buf.[off + 1] + 2 = len
+    let goodRsne = Array.concat [ [| 48uy; 20uy |]; Array.zeroCreate 20 ]
+    let badRsneId = Array.concat [ [| 49uy; 20uy |]; Array.zeroCreate 20 ]
+    let badRsneLen = Array.concat [ [| 48uy; 19uy |]; Array.zeroCreate 20 ]
+    let wpaOk =
+        simInstallGroup true 1 goodGtk = 0 &&
+        simInstallGroup false 1 [||] = 0 &&
+        simInstallGroup false 0 goodGtk = 1 &&
+        simInstallGroup false 0 goodGtkPlusPad = 1 &&
+        simInstallGroup false 0 goodGtkPlusTrunc = 0 &&
+        not (simSaeStatusOk -1) && not (simSaeStatusOk 0x10000) && simSaeStatusOk 0 && simSaeStatusOk 76 && simSaeStatusOk 0xFFFF &&
+        not (simEapolGate 0 0x0088) && simEapolGate 2 0x0088 && simEapolGate 6 0x0088 && simEapolGate 8 0x0088 &&
+        not (simEapolGate 2 0x2088) && not (simEapolGate 8 0x2088) &&
+        simRsneHdrOk goodRsne 0 22 && not (simRsneHdrOk badRsneId 0 22) && not (simRsneHdrOk badRsneLen 0 22)
+    check "wpa-w34-kde-sae-eapol-rsne-guards" wpaOk $"ok={wpaOk}"
+
+    // 3. wlan.fs: register MAC guard/mask, key cookie upper bound, comeback cap, SAE TX seq=2 status=0,
+    //    SSID non-empty guard, Cur bounds, deauth during wlSPort.
+    let simRegisterMac (lo: int) (hi: int) =
+        let mhi = hi &&& 0xFFFF
+        if (lo <> 0 || mhi <> 0) && (lo &&& 1) = 0 then Some (lo, mhi) else None
+    let simSetKeyCookie (cookie: int) (waitCookie: int) (maxCookie: int) =
+        cookie > waitCookie && cookie <= maxCookie
+    let simSaeTxStrict (seq: int) (status: int) (len: int) =
+        len >= 0 && len <= 512 && (seq = 1 || seq = 2) && (status = 0 || status = 126) && (seq = 1 || status = 0)
+    let simComeback (tries: int) =
+        let next = tries + 1
+        if next >= 3 then ("fail", next) else ("wait", next)
+    let simSsidMatchLen (wantLen: int) (bssLen: int) = wantLen > 0 && wantLen <= 32 && bssLen = wantLen
+    let simCurValid (cur: int) (bssN: int) = cur >= 0 && cur < bssN
+    let wlanOk =
+        simRegisterMac 0 0 = None &&
+        simRegisterMac 0x01 0 = None &&
+        simRegisterMac 0x02000000 0xABCD1234 = Some (0x02000000, 0x1234) &&
+        simSetKeyCookie 105 100 106 && not (simSetKeyCookie 100 100 106) && not (simSetKeyCookie 107 100 106) &&
+        simSaeTxStrict 1 0 98 && simSaeTxStrict 1 126 98 && simSaeTxStrict 2 0 34 &&
+        not (simSaeTxStrict 2 126 34) && not (simSaeTxStrict 3 0 34) &&
+        simComeback 0 = ("wait", 1) && simComeback 1 = ("wait", 2) && simComeback 2 = ("fail", 3) &&
+        not (simSsidMatchLen 0 0) && not (simSsidMatchLen 33 33) && simSsidMatchLen 6 6 &&
+        not (simCurValid -1 4) && not (simCurValid 4 4) && simCurValid 3 4 &&
+        wfMaxTail = 2048
+    check "wlan-w34-register-cookie-comeback-and-sae-tx" wlanOk $"ok={wlanOk}"
+
+    // 4. Source-sync check against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
+             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
+             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "wifi-w34-source-sync" false "could not locate os/wifi.fs, os/wpa.fs, os/wlan.fs"
+    | Some root ->
+        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
+        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
+        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
+        let sliceFn (src: string) (startTok: string) (endTok: string) =
+            let s = src.IndexOf(startTok, StringComparison.Ordinal)
+            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
+            if s >= 0 && e > s then src.Substring(s, e - s) else ""
+
+        let wfAllocBody = sliceFn wifiSrc "let wfMsgAlloc " "let wfKind "
+        let wfSendBody = sliceFn wifiSrc "let wfSend " "let wfTake "
+        let putBytesBody = sliceFn wifiSrc "let putBytesStr " "// 32-bit signal values"
+        let llcTail =
+            let idx = wifiSrc.IndexOf("let llcSnapOk ", StringComparison.Ordinal)
+            if idx >= 0 then wifiSrc.Substring(idx) else ""
+        let wifiSyncOk =
+            wfAllocBody.Contains("if kIsNull a then") &&
+            wfAllocBody.Contains("bufRelease h") &&
+            wfSendBody.Contains("bufReclaim h serial") &&
+            wfSendBody.Contains("if wfValid h then") &&
+            putBytesBody.Contains("if not (kIsNull a) && n > 0 then") &&
+            llcTail.Contains("if not (kIsNull p) &&")
+
+        let wpSaeCommitBody = sliceFn wpaSrc "let wpSaeCommit " "let wpConfirm "
+        let wpPeerConfirmBody = sliceFn wpaSrc "let wpOnPeerConfirm " "let wpOnSae "
+        let wpOnSaeBody = sliceFn wpaSrc "let wpOnSae " "// ---------------------------------------------------------------- 4-way handshake"
+        let wpInstallBody = sliceFn wpaSrc "let wpInstallGroup " "let wpOnM1 "
+        let wpOnEapolBody = sliceFn wpaSrc "let wpOnEapol " "// ---------------------------------------------------------------- start / stop"
+        let wpStartBody = sliceFn wpaSrc "let wpStart " "let private wpOnMsg "
+        let wpaSyncOk =
+            wpSaeCommitBody.Contains("kZero (wpA state0 wpPw) 64<bytes>") &&
+            wpPeerConfirmBody.Contains("if len >= 34 && state0.SendConfirm > 0 then") &&
+            wpPeerConfirmBody.Contains("kZero (wpA state0 wpPw) 64<bytes>") &&
+            wpPeerConfirmBody.Contains("kZero (wpA state0 wpPwe) ((wpReplay - wpPwe) * 1<bytes>)") &&
+            wpOnSaeBody.Contains("m.status >= 0 && m.status <= 0xFFFF") &&
+            wpOnSaeBody.Contains("state0.SaeState <- 0") &&
+            wpOnSaeBody.Contains("state0.Akm <- 0") &&
+            wpInstallBody.Contains("if kIsNull p || len <= 0 then 0") &&
+            wpInstallBody.Contains("if o + 2 + l > len then") &&
+            wpInstallBody.Contains("ok <- 0") &&
+            wpOnEapolBody.Contains("let smk = info &&& 0x2000") &&
+            wpOnEapolBody.Contains("(state0.Akm = 2 || state0.Akm = 6 || state0.Akm = 8)") &&
+            wpOnEapolBody.Contains("smk = 0") &&
+            wpStartBody.Contains("kRd8 t0 (apOff * 1<bytes>) = ieRsn") &&
+            wpStartBody.Contains("kRd8 t0 (ownOff * 1<bytes>) = ieRsn") &&
+            wpStartBody.Contains("kZero (wpA state0 wpPw) 64<bytes>")
+
+        let wlBeaconBody = sliceFn wlanSrc "let wlOnBeacon " "let private wlEvent "
+        let wlAssocIesBody = sliceFn wlanSrc "let wlAssocIes " "let private wlReassociating "
+        let wlSendAssocBody = sliceFn wlanSrc "let wlSendAssoc " "// ---------------------------------------------------------------- connect state machine"
+        let wlSsidMatchBody = sliceFn wlanSrc "let wlSsidMatches " "let wlPick "
+        let wlOnDoneBody = sliceFn wlanSrc "let wlOnDone " "let wlOnAuthFrame "
+        let wlOnAuthBody = sliceFn wlanSrc "let wlOnAuthFrame " "let wlOnAssocResp "
+        let wlAssocRespBody = sliceFn wlanSrc "let wlOnAssocResp " "let private wlIpn "
+        let wlOnRegBody = sliceFn wlanSrc "let private wlOnRegister " "let wlOnDevEvent "
+        let wlDevEventBody = sliceFn wlanSrc "let wlOnDevEvent " "// ---------------------------------------------------------------- supplicant output"
+        let wlOnSuppBody = sliceFn wlanSrc "let wlOnSupp " "// ---------------------------------------------------------------- control peer"
+        let wlOnClientBody = sliceFn wlanSrc "let wlOnClient " "let wlTick "
+        let wlanSyncOk =
+            wlanSrc.Contains("let rec wlStartJoin ") &&
+            wlanSrc.Contains("and wlFailBss ") &&
+            wlBeaconBody.Contains("if n < 32 then kZero (kAdd (wlBssSsid state0 i) (n * 1<bytes>)) ((32 - n) * 1<bytes>)") &&
+            wlAssocIesBody.Contains("if i < 0 || i >= state0.BssN || n < 0 || n > 32 then 0") &&
+            wlSendAssocBody.Contains("if state0.Cur < 0 || state0.Cur >= state0.BssN then false") &&
+            wlSsidMatchBody.Contains("n > 0 && n <= 32 &&") &&
+            wlOnDoneBody.Contains("m.cookie > state0.WaitCookie && m.cookie <= state0.Cookie") &&
+            wlOnAuthBody.Contains("alg = 3 && state0.State = wlSSae && state0.SuppActive = 1") &&
+            wlAssocRespBody.Contains("state0.Cur >= 0 && state0.Cur < state0.BssN && len >= 30") &&
+            wlAssocRespBody.Contains("if state0.Tries >= 3 then wlFailBss state0") &&
+            wlOnRegBody.Contains("let macHi = m.macHi &&& 0xFFFF") &&
+            wlOnRegBody.Contains("(m.macLo <> 0 || macHi <> 0) && (m.macLo &&& 1) = 0") &&
+            wlDevEventBody.Contains("elif k = wfkRxEapol && not state0.Rfkill then") &&
+            wlDevEventBody.Contains("elif k = wfkBeaconLoss && not state0.Rfkill && state0.State = wlSConnected then") &&
+            wlOnSuppBody.Contains("(m.seq = 1 || m.status = 0)") &&
+            wlOnClientBody.Contains("if state0.State = wlSConnected || state0.State = wlSPort then wlSendDeauth state0 3")
+
+        check "wifi-w34-source-sync"
+            (wifiSyncOk && wpaSyncOk && wlanSyncOk)
+            $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -8369,6 +8578,7 @@ let main _ =
         testWpaKeyOutFailClosedEapolTypeAndSecretTailWipe ()
         testWifiW32HardeningAndSourceSync ()
         testWifiW33HardeningAndSourceSync ()
+        testWifiW34HardeningAndSourceSync ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
