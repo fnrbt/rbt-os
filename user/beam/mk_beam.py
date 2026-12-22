@@ -7027,6 +7027,1015 @@ def build_w13_lists_hof2() -> bytes:
     return b.build()
 
 
+def build_w14_maps_hof() -> bytes:
+    """Wave 14: maps:{fold/3, map/2, filter/2} via iterative BEAM_HOF_MOD_ID trampoline."""
+    b = BeamBuilder("w14_maps_hof")
+
+    # Pre-assigned compact labels (<= 250, under BEAM_MAX_LABELS=256)
+    b.export("main", 0, 2)
+    b.export("tail_fold", 0, 32)
+    b.export("tail_map", 0, 36)
+    b.export("tail_filter", 0, 40)
+    b.export("preempt_main", 0, 44)
+    b.export("peer_worker", 1, 48)
+    b.export("grow_map_test", 0, 52)
+    b.export("grow_filter_test", 0, 56)
+    b.export("grow_fold_test", 0, 60)
+    b.export("fun_crash_fold", 0, 64)
+    b.export("fun_crash_map", 0, 68)
+    b.export("fun_crash_filter", 0, 72)
+    b.export("badfilter_case_clause", 0, 76)
+    b.export("badfilter_single_case_clause", 0, 80)
+    b.export("badmap_fold", 0, 84)
+    b.export("badmap_map", 0, 88)
+    b.export("badmap_filter", 0, 92)
+    b.export("badarg_fold_nonfun", 0, 96)
+    b.export("badarg_fold_badarity", 0, 100)
+    b.export("badarg_fold_badarity_empty", 0, 104)
+    b.export("badarg_fold_nonfun_nonmap", 0, 108)
+    b.export("badarg_map_nonfun", 0, 112)
+    b.export("badarg_map_badarity", 0, 116)
+    b.export("badarg_map_badarity_empty", 0, 120)
+    b.export("badarg_filter_nonfun", 0, 124)
+    b.export("badarg_filter_badarity", 0, 128)
+    b.export("badarg_filter_badarity_empty", 0, 132)
+    b.export("badarg_fold_nontail", 0, 136)
+    b.export("badarg_map_nontail", 0, 140)
+    b.export("badarg_filter_nontail", 0, 144)
+    b.export("maps_unknown_fold2", 0, 148)
+    b.export("maps_unknown_map3", 0, 152)
+    b.export("maps_unknown_filter1", 0, 156)
+    b.export("maps_fold_heap_limit", 0, 160)
+
+    # Literals
+    lit_empty = b.lit({})
+    lit_a5 = b.lit({AtomRef("a"): 5})
+    lit_x4 = b.lit({AtomRef("x"): 4})
+    lit_ab = b.lit({AtomRef("a"): 1, AtomRef("b"): 2})
+    lit_abc_123 = b.lit({AtomRef("a"): 1, AtomRef("b"): 2, AtomRef("c"): 3})
+    lit_abc_135 = b.lit({AtomRef("a"): 1, AtomRef("b"): 3, AtomRef("c"): 5})
+    lit_abc_10 = b.lit({AtomRef("a"): 10, AtomRef("b"): 20, AtomRef("c"): 30})
+    lit_abcd = b.lit({AtomRef("a"): 1, AtomRef("b"): 2, AtomRef("c"): 3, AtomRef("d"): 4})
+    lit_nested = b.lit({AtomRef("a"): [1, 2], AtomRef("b"): [3, 4]})
+    lit_12_list = b.lit([1, 2])
+    lit_bad_tup = b.lit((AtomRef("nope"), 9))
+
+    # Lambda table (FunT) - 26 lambdas (<= BEAM_MAX_FUNS=32)
+    f_dec3 = b.fun_entry("f_dec3", 3, 171, 0)              # fun(_K, V, A) -> A * 10 + V
+    f_sum3 = b.fun_entry("f_sum3", 3, 173, 0)              # fun(_K, V, A) -> A + V
+    f_sum3_env = b.fun_entry("f_sum3_env", 3, 175, 1)      # env: Bias; A + V + Bias
+    f_sum2_list = b.fun_entry("f_sum2_list", 2, 177, 0)    # fun(X, A) -> A + X
+    f_nested = b.fun_entry("f_nested", 3, 179, 1)          # env: f_sum2_list; lists:foldl(f, A, V)
+    f_cons_kv = b.fun_entry("f_cons_kv", 3, 181, 0)        # fun(K, V, A) -> [{K, V} | A]
+    f_mul3 = b.fun_entry("f_mul3", 2, 183, 0)              # fun(_K, V) -> V * 3
+    f_add_env = b.fun_entry("f_add_env", 2, 185, 1)        # env: Bias; V + Bias
+    f_tup2 = b.fun_entry("f_tup2", 2, 187, 0)              # fun(K, V) -> {K, V * 2}
+    f_mul2 = b.fun_entry("f_mul2", 2, 189, 0)              # fun(_K, V) -> V * 2
+    f_gt0 = b.fun_entry("f_gt0", 2, 191, 0)                # fun(_K, V) -> V > 0
+    f_gt100 = b.fun_entry("f_gt100", 2, 193, 0)            # fun(_K, V) -> V > 100
+    f_even2 = b.fun_entry("f_even2", 2, 195, 0)            # fun(_K, V) -> V rem 2 =:= 0
+    f_ge_env = b.fun_entry("f_ge_env", 2, 197, 1)          # env: Min; V >= Min
+    f_key_b = b.fun_entry("f_key_b", 2, 199, 0)            # fun(K, _V) -> K =:= b
+    f_sq2 = b.fun_entry("f_sq2", 2, 201, 0)                # fun(_K, V) -> V * V
+    f_preempt = b.fun_entry("f_preempt", 3, 203, 1)        # env: Self; burn(4), Self ! {m, K}, A + V
+    f_grow_map = b.fun_entry("f_grow_map", 2, 205, 0)      # fun(K, V) -> burn(20), {K, V * 2}
+    f_grow_flt = b.fun_entry("f_grow_flt", 2, 207, 0)      # fun(K, V) -> burn(20), V rem 2 =:= 0
+    f_boom3 = b.fun_entry("f_boom3", 3, 209, 0)            # fun(_, 2, _) -> badmatch; (_, V, A) -> A + V
+    f_boom2 = b.fun_entry("f_boom2", 2, 212, 0)            # fun(_, 2) -> badmatch; (_, V) -> V
+    f_bad_tup = b.fun_entry("f_bad_tup", 2, 215, 0)        # fun(_, _) -> {nope, 9}
+    f_bad_42 = b.fun_entry("f_bad_42", 2, 217, 0)          # fun(_, _) -> 42
+    f_id1 = b.fun_entry("f_id1", 1, 219, 0)                # fun(X) -> X
+    f_big_map = b.fun_entry("f_big_map", 2, 221, 0)        # fun(K, V) -> 16-tuple (forces heap_limit on 3p)
+    f_cons_kv_grow = b.fun_entry("f_cons_kv_grow", 3, 223, 0)  # fun(K, V, A) -> burn(20), [{K, V} | A]
+
+    # ------------------------------------------------------------------
+    # main/0 -> {ok, 2514}
+    # ------------------------------------------------------------------
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(4, 0)
+    b.move(I(0), Y(0))  # checksum
+
+    # 1. maps:fold empty -> 77
+    b.make_fun3(f_dec3, X(0), [])
+    b.move(I(77), X(1))
+    b.move(lit_empty, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(77))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 2. maps:fold single #{a => 5}, init 3 -> 35
+    b.make_fun3(f_dec3, X(0), [])
+    b.move(I(3), X(1))
+    b.move(lit_a5, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(35))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 3. maps:fold multi #{a => 10, b => 20, c => 30}, init 100 -> 160
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(I(100), X(1))
+    b.move(lit_abc_10, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(160))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 4. maps:fold closure with env Bias=7 over #{a=>1,b=>2,c=>3}, init 0 -> 27
+    b.make_fun3(f_sum3_env, X(0), [I(7)])
+    b.move(I(0), X(1))
+    b.move(lit_abc_123, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(27))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 5. maps:fold nested with lists:foldl over #{a=>[1,2], b=>[3,4]} -> 10
+    b.make_fun3(f_sum2_list, X(1), [])
+    b.make_fun3(f_nested, X(0), [X(1)])
+    b.move(I(0), X(1))
+    b.move(lit_nested, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(10))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 6. maps:fold boxed list accumulator [{K, V} | Acc] -> length 3
+    b.make_fun3(f_cons_kv, X(0), [])
+    b.move(NIL(), X(1))
+    b.move(lit_abc_123, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.move(I(0), X(1))
+    b.call(2, 241)
+    b.is_eq_exact(250, X(0), I(3))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 7. maps:fold 32-pair map sum(1..32) -> 528 (build once into Y(3))
+    b.move(I(32), X(0))
+    b.move(lit_empty, X(1))
+    b.call(2, 236)
+    b.move(X(0), Y(3))
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(I(0), X(1))
+    b.move(Y(3), X(2))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(528))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 8. maps:map empty #{} -> #{} (+1)
+    b.make_fun3(f_mul3, X(0), [])
+    b.move(lit_empty, X(1))
+    b.call_ext(2, "maps", "map")
+    b.is_map(250, X(0))
+    b.bif1(250, "maps", "size", X(0), X(0))
+    b.is_eq_exact(250, X(0), I(0))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), I(1), Y(0))
+
+    # 9. maps:map single #{x => 4} * 3 -> #{x => 12} (+12)
+    b.make_fun3(f_mul3, X(0), [])
+    b.move(lit_x4, X(1))
+    b.call_ext(2, "maps", "map")
+    b.get_map_elements(250, X(0), [(b.A("x"), X(1))])
+    b.is_eq_exact(250, X(1), I(12))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(1), Y(0))
+
+    # 10. maps:map env Bias=10 on #{a=>1,b=>2,c=>3}, verify original immutable (+36+6=42)
+    b.move(lit_abc_123, Y(1))
+    b.make_fun3(f_add_env, X(0), [I(10)])
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "map")
+    b.get_map_elements(250, X(0), [(b.A("a"), X(1)), (b.A("b"), X(2)), (b.A("c"), X(3))])
+    b.is_eq_exact(250, X(1), I(11))
+    b.is_eq_exact(250, X(2), I(12))
+    b.is_eq_exact(250, X(3), I(13))
+    b.gc_bif2(250, 4, "erlang", "+", X(1), X(2), X(4))
+    b.gc_bif2(250, 5, "erlang", "+", X(4), X(3), X(4))
+    b.gc_bif2(250, 5, "erlang", "+", Y(0), X(4), Y(0))
+    # Verify original map untouched
+    b.get_map_elements(250, Y(1), [(b.A("a"), X(1)), (b.A("b"), X(2)), (b.A("c"), X(3))])
+    b.is_eq_exact(250, X(1), I(1))
+    b.is_eq_exact(250, X(2), I(2))
+    b.is_eq_exact(250, X(3), I(3))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), I(6), Y(0))
+
+    # 11. maps:map boxed tuple values {K, V*2} on #{a=>1,b=>2} (+6)
+    b.make_fun3(f_tup2, X(0), [])
+    b.move(lit_ab, X(1))
+    b.call_ext(2, "maps", "map")
+    b.get_map_elements(250, X(0), [(b.A("a"), X(1)), (b.A("b"), X(2))])
+    b.is_tuple(250, X(1))
+    b.test_arity(250, X(1), 2)
+    b.get_tuple_element(X(1), 0, X(3))
+    b.is_eq_exact(250, X(3), b.A("a"))
+    b.get_tuple_element(X(1), 1, X(3))
+    b.is_eq_exact(250, X(3), I(2))
+    b.is_tuple(250, X(2))
+    b.test_arity(250, X(2), 2)
+    b.get_tuple_element(X(2), 0, X(4))
+    b.is_eq_exact(250, X(4), b.A("b"))
+    b.get_tuple_element(X(2), 1, X(4))
+    b.is_eq_exact(250, X(4), I(4))
+    b.gc_bif2(250, 5, "erlang", "+", X(3), X(4), X(5))
+    b.gc_bif2(250, 6, "erlang", "+", Y(0), X(5), Y(0))
+
+    # 12. maps:map 32-pair map * 2 -> fold sum = 1056
+    b.make_fun3(f_mul2, X(0), [])
+    b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "map")
+    b.move(X(0), X(2))
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(I(0), X(1))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(1056))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 13. maps:filter empty #{} -> #{} (+1)
+    b.make_fun3(f_gt0, X(0), [])
+    b.move(lit_empty, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.is_map(250, X(0))
+    b.bif1(250, "maps", "size", X(0), X(0))
+    b.is_eq_exact(250, X(0), I(0))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), I(1), Y(0))
+
+    # 14. maps:filter all kept -> size 3 (+3)
+    b.make_fun3(f_gt0, X(0), [])
+    b.move(lit_abc_123, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.bif1(250, "maps", "size", X(0), X(0))
+    b.is_eq_exact(250, X(0), I(3))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 15. maps:filter none kept -> size 0 (+2)
+    b.make_fun3(f_gt100, X(0), [])
+    b.move(lit_abc_123, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.is_map(250, X(0))
+    b.bif1(250, "maps", "size", X(0), X(0))
+    b.is_eq_exact(250, X(0), I(0))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), I(2), Y(0))
+
+    # 16. maps:filter evens on #{a=>1,b=>2,c=>3,d=>4} (+2+6+4=12)
+    b.move(lit_abcd, Y(1))
+    b.make_fun3(f_even2, X(0), [])
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "filter")
+    b.bif1(250, "maps", "size", X(0), X(1))
+    b.is_eq_exact(250, X(1), I(2))
+    b.get_map_elements(250, X(0), [(b.A("b"), X(2)), (b.A("d"), X(3))])
+    b.is_eq_exact(250, X(2), I(2))
+    b.is_eq_exact(250, X(3), I(4))
+    b.bif1(250, "maps", "size", Y(1), X(4))
+    b.is_eq_exact(250, X(4), I(4))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), I(12), Y(0))
+
+    # 17. maps:filter env Min=3 on #{a=>1,b=>3,c=>5} (+2+8=10)
+    b.make_fun3(f_ge_env, X(0), [I(3)])
+    b.move(lit_abc_135, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.bif1(250, "maps", "size", X(0), X(1))
+    b.is_eq_exact(250, X(1), I(2))
+    b.get_map_elements(250, X(0), [(b.A("b"), X(2)), (b.A("c"), X(3))])
+    b.is_eq_exact(250, X(2), I(3))
+    b.is_eq_exact(250, X(3), I(5))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), I(10), Y(0))
+
+    # 18. maps:filter key predicate K =:= b on #{a=>10,b=>20,c=>30} (+1+20=21)
+    b.make_fun3(f_key_b, X(0), [])
+    b.move(lit_abc_10, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.bif1(250, "maps", "size", X(0), X(1))
+    b.is_eq_exact(250, X(1), I(1))
+    b.get_map_elements(250, X(0), [(b.A("b"), X(2))])
+    b.is_eq_exact(250, X(2), I(20))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), I(21), Y(0))
+
+    # 19. maps:filter 32-pair map evens -> size 16, sum 272 (+288)
+    b.make_fun3(f_even2, X(0), [])
+    b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "filter")
+    b.move(X(0), Y(2))
+    b.bif1(250, "maps", "size", Y(2), X(1))
+    b.is_eq_exact(250, X(1), I(16))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(1), Y(0))
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(I(0), X(1))
+    b.move(Y(2), X(2))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(272))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # 20. Pipeline filter(evens) -> map(sq) -> fold(sum) on 1..10 -> 220
+    b.move(I(10), X(0))
+    b.move(lit_empty, X(1))
+    b.call(2, 236)
+    b.move(X(0), X(1))
+    b.make_fun3(f_even2, X(0), [])
+    b.call_ext(2, "maps", "filter")
+    b.move(X(0), X(1))
+    b.make_fun3(f_sq2, X(0), [])
+    b.call_ext(2, "maps", "map")
+    b.move(X(0), X(2))
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(I(0), X(1))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(220))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), X(0), Y(0))
+
+    # Return {ok, 2514}
+    b.is_eq_exact(250, Y(0), I(2514))
+    b.test_heap(3, 0)
+    b.put_tuple2(X(0), [b.A("ok"), Y(0)])
+    b.deallocate(4)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Tail-call exports (call_ext_only with sentinel CP)
+    # ------------------------------------------------------------------
+    b.label(31)
+    b.func_info("tail_fold", 0)
+    b.label(32)
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(I(100), X(1))
+    b.move(lit_abc_10, X(2))
+    b.call_ext_only(3, "maps", "fold")
+
+    b.label(35)
+    b.func_info("tail_map", 0)
+    b.label(36)
+    b.make_fun3(f_mul2, X(0), [])
+    b.move(lit_ab, X(1))
+    b.call_ext_only(2, "maps", "map")
+
+    b.label(39)
+    b.func_info("tail_filter", 0)
+    b.label(40)
+    b.make_fun3(f_even2, X(0), [])
+    b.move(lit_ab, X(1))
+    b.call_ext_only(2, "maps", "filter")
+
+    # ------------------------------------------------------------------
+    # Preemption test: spawn peer, fold 16-pair map sending {m, K}
+    # ------------------------------------------------------------------
+    b.label(43)
+    b.func_info("preempt_main", 0)
+    b.label(44)
+    b.allocate(2, 0)
+    b.bif0("erlang", "self", Y(0))
+    b.move(b.A("w14_maps_hof"), X(0))
+    b.move(b.A("peer_worker"), X(1))
+    b.test_heap(2, 0)
+    b.put_list(Y(0), NIL(), X(2))
+    b.call_ext(3, "erlang", "spawn")
+    b.move(X(0), Y(1))
+    b.move(I(16), X(0))
+    b.move(lit_empty, X(1))
+    b.call(2, 236)
+    b.move(X(0), X(2))
+    b.make_fun3(f_preempt, X(0), [Y(1)])
+    b.move(I(0), X(1))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(136))  # sum(1..16)
+    # Wait for peer done message
+    b.label(45)
+    b.loop_rec(46, X(1))
+    b.is_eq_exact(46, X(1), b.A("peer_done"))
+    b.remove_message()
+    b.move(I(136), X(0))
+    b.deallocate(2)
+    b.ret()
+    b.label(46)
+    b.wait(45)
+
+    b.label(47)
+    b.func_info("peer_worker", 1)
+    b.label(48)
+    b.allocate(2, 1)
+    b.move(X(0), Y(0))
+    b.move(I(0), Y(1))
+    b.label(49)
+    b.loop_rec(50, X(1))
+    b.is_tuple(250, X(1))
+    b.test_arity(250, X(1), 2)
+    b.get_tuple_element(X(1), 0, X(2))
+    b.is_eq_exact(250, X(2), b.A("m"))
+    b.remove_message()
+    b.gc_bif2(250, 0, "erlang", "+", Y(1), I(1), Y(1))
+    b.is_eq_exact(49, Y(1), I(16))
+    b.move(Y(0), X(0))
+    b.move(b.A("peer_done"), X(1))
+    b.send()
+    b.deallocate(2)
+    b.ret()
+    b.label(50)
+    b.wait(49)
+
+    # ------------------------------------------------------------------
+    # Dynamic arena growth + Cheney GC stress tests
+    # ------------------------------------------------------------------
+    b.label(51)
+    b.func_info("grow_map_test", 0)
+    b.label(52)
+    b.allocate(1, 0)
+    b.move(I(32), X(0))
+    b.move(lit_empty, X(1))
+    b.call(2, 236)
+    b.move(X(0), X(1))
+    b.make_fun3(f_grow_map, X(0), [])
+    b.call_ext(2, "maps", "map")
+    b.move(X(0), Y(0))
+    b.bif1(250, "maps", "size", Y(0), X(1))
+    b.is_eq_exact(250, X(1), I(32))
+    b.get_map_elements(250, Y(0), [(I(1), X(1)), (I(16), X(2)), (I(32), X(3))])
+    b.is_tuple(250, X(1))
+    b.get_tuple_element(X(1), 1, X(1))
+    b.is_eq_exact(250, X(1), I(2))
+    b.is_tuple(250, X(2))
+    b.get_tuple_element(X(2), 1, X(2))
+    b.is_eq_exact(250, X(2), I(32))
+    b.is_tuple(250, X(3))
+    b.get_tuple_element(X(3), 1, X(3))
+    b.is_eq_exact(250, X(3), I(64))
+    b.move(I(98), X(0))
+    b.deallocate(1)
+    b.ret()
+
+    b.label(55)
+    b.func_info("grow_filter_test", 0)
+    b.label(56)
+    b.allocate(1, 0)
+    b.move(I(32), X(0))
+    b.move(lit_empty, X(1))
+    b.call(2, 236)
+    b.move(X(0), X(1))
+    b.make_fun3(f_grow_flt, X(0), [])
+    b.call_ext(2, "maps", "filter")
+    b.move(X(0), Y(0))
+    b.bif1(250, "maps", "size", Y(0), X(1))
+    b.is_eq_exact(250, X(1), I(16))
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(I(0), X(1))
+    b.move(Y(0), X(2))
+    b.call_ext(3, "maps", "fold")
+    b.is_eq_exact(250, X(0), I(272))
+    b.deallocate(1)
+    b.ret()
+
+    b.label(59)
+    b.func_info("grow_fold_test", 0)
+    b.label(60)
+    b.allocate(1, 0)
+    b.move(I(32), X(0))
+    b.move(lit_empty, X(1))
+    b.call(2, 236)
+    b.move(X(0), X(2))
+    b.make_fun3(f_cons_kv_grow, X(0), [])
+    b.move(NIL(), X(1))
+    b.call_ext(3, "maps", "fold")
+    b.move(X(0), Y(0))
+    b.move(I(0), X(1))
+    b.call(2, 241)
+    b.is_eq_exact(250, X(0), I(32))
+    b.move(Y(0), X(0))
+    b.move(I(0), X(1))
+    b.call(2, 231)  # sum_kv_list(List, 0) -> 528
+    b.is_eq_exact(250, X(0), I(528))
+    b.deallocate(1)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Crash inside closure (must preserve {maps, HOF, Arity} in trace)
+    # ------------------------------------------------------------------
+    b.label(63)
+    b.func_info("fun_crash_fold", 0)
+    b.label(64)
+    b.make_fun3(f_boom3, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_abc_123, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.ret()
+
+    b.label(67)
+    b.func_info("fun_crash_map", 0)
+    b.label(68)
+    b.make_fun3(f_boom2, X(0), [])
+    b.move(lit_abc_123, X(1))
+    b.call_ext(2, "maps", "map")
+    b.ret()
+
+    b.label(71)
+    b.func_info("fun_crash_filter", 0)
+    b.label(72)
+    b.make_fun3(f_boom2, X(0), [])
+    b.move(lit_abc_123, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Non-boolean predicate -> {{case_clause, Got}, [{maps, filter, 2} | ...]}
+    # ------------------------------------------------------------------
+    b.label(75)
+    b.func_info("badfilter_case_clause", 0)
+    b.label(76)
+    b.make_fun3(f_bad_tup, X(0), [])
+    b.move(lit_abc_123, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.ret()
+
+    b.label(79)
+    b.func_info("badfilter_single_case_clause", 0)
+    b.label(80)
+    b.make_fun3(f_bad_42, X(0), [])
+    b.move(lit_a5, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # {badmap, M} cases
+    # ------------------------------------------------------------------
+    b.label(83)
+    b.func_info("badmap_fold", 0)
+    b.label(84)
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(I(0), X(1))
+    b.move(I(123), X(2))
+    b.call_ext(3, "maps", "fold")
+    b.ret()
+
+    b.label(87)
+    b.func_info("badmap_map", 0)
+    b.label(88)
+    b.make_fun3(f_mul2, X(0), [])
+    b.move(lit_12_list, X(1))
+    b.call_ext(2, "maps", "map")
+    b.ret()
+
+    b.label(91)
+    b.func_info("badmap_filter", 0)
+    b.label(92)
+    b.make_fun3(f_even2, X(0), [])
+    b.move(b.A("not_a_map"), X(1))
+    b.call_ext(2, "maps", "filter")
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # {badarg, Trace} cases
+    # ------------------------------------------------------------------
+    b.label(95)
+    b.func_info("badarg_fold_nonfun", 0)
+    b.label(96)
+    b.move(I(99), X(0))
+    b.move(I(0), X(1))
+    b.move(lit_abc_123, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.ret()
+
+    b.label(99)
+    b.func_info("badarg_fold_badarity", 0)
+    b.label(100)
+    b.make_fun3(f_mul2, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_abc_123, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.ret()
+
+    b.label(103)
+    b.func_info("badarg_fold_badarity_empty", 0)
+    b.label(104)
+    b.make_fun3(f_mul2, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_empty, X(2))
+    b.call_ext(3, "maps", "fold")
+    b.ret()
+
+    b.label(107)
+    b.func_info("badarg_fold_nonfun_nonmap", 0)
+    b.label(108)
+    b.move(b.A("not_a_fun"), X(0))
+    b.move(I(0), X(1))
+    b.move(b.A("not_a_map"), X(2))
+    b.call_ext(3, "maps", "fold")
+    b.ret()
+
+    b.label(111)
+    b.func_info("badarg_map_nonfun", 0)
+    b.label(112)
+    b.move(I(99), X(0))
+    b.move(lit_abc_123, X(1))
+    b.call_ext(2, "maps", "map")
+    b.ret()
+
+    b.label(115)
+    b.func_info("badarg_map_badarity", 0)
+    b.label(116)
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(lit_abc_123, X(1))
+    b.call_ext(2, "maps", "map")
+    b.ret()
+
+    b.label(119)
+    b.func_info("badarg_map_badarity_empty", 0)
+    b.label(120)
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(lit_empty, X(1))
+    b.call_ext(2, "maps", "map")
+    b.ret()
+
+    b.label(123)
+    b.func_info("badarg_filter_nonfun", 0)
+    b.label(124)
+    b.move(I(99), X(0))
+    b.move(lit_abc_123, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.ret()
+
+    b.label(127)
+    b.func_info("badarg_filter_badarity", 0)
+    b.label(128)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(lit_abc_123, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.ret()
+
+    b.label(131)
+    b.func_info("badarg_filter_badarity_empty", 0)
+    b.label(132)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(lit_empty, X(1))
+    b.call_ext(2, "maps", "filter")
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # allow_tail_call == 0 guard (invoked via gc_bif2/gc_bif3)
+    # ------------------------------------------------------------------
+    b.label(135)
+    b.func_info("badarg_fold_nontail", 0)
+    b.label(136)
+    b.make_fun3(f_sum3, X(0), [])
+    b.gc_bif3(0, 1, "maps", "fold", X(0), I(0), lit_abc_123, X(0))
+    b.ret()
+
+    b.label(139)
+    b.func_info("badarg_map_nontail", 0)
+    b.label(140)
+    b.make_fun3(f_mul2, X(0), [])
+    b.gc_bif2(0, 1, "maps", "map", X(0), lit_abc_123, X(0))
+    b.ret()
+
+    b.label(143)
+    b.func_info("badarg_filter_nontail", 0)
+    b.label(144)
+    b.make_fun3(f_even2, X(0), [])
+    b.gc_bif2(0, 1, "maps", "filter", X(0), lit_abc_123, X(0))
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Unknown maps:* -> fail closed with cap_denied
+    # ------------------------------------------------------------------
+    b.label(147)
+    b.func_info("maps_unknown_fold2", 0)
+    b.label(148)
+    b.make_fun3(f_mul2, X(0), [])
+    b.move(lit_empty, X(1))
+    b.call_ext(2, "maps", "fold")
+    b.ret()
+
+    b.label(151)
+    b.func_info("maps_unknown_map3", 0)
+    b.label(152)
+    b.make_fun3(f_sum3, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_empty, X(2))
+    b.call_ext(3, "maps", "map")
+    b.ret()
+
+    b.label(155)
+    b.func_info("maps_unknown_filter1", 0)
+    b.label(156)
+    b.move(lit_empty, X(0))
+    b.call_ext(1, "maps", "filter")
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Tight 3-page heap_limit test (live 16-tuples across 32 keys > 512 words)
+    # ------------------------------------------------------------------
+    b.label(159)
+    b.func_info("maps_fold_heap_limit", 0)
+    b.label(160)
+    b.allocate(0, 0)
+    b.move(I(32), X(0))
+    b.move(lit_empty, X(1))
+    b.call(2, 236)
+    b.move(X(0), X(1))
+    b.make_fun3(f_big_map, X(0), [])
+    b.deallocate(0)
+    b.call_ext_only(2, "maps", "map")
+
+    # ------------------------------------------------------------------
+    # Closures (labels 170..223)
+    # ------------------------------------------------------------------
+    # f_dec3(K, V, A) -> A * 10 + V
+    b.label(170)
+    b.func_info("f_dec3", 3)
+    b.label(171)
+    b.gc_bif2(250, 3, "erlang", "*", X(2), I(10), X(3))
+    b.gc_bif2(250, 4, "erlang", "+", X(3), X(1), X(0))
+    b.ret()
+
+    # f_sum3(K, V, A) -> A + V
+    b.label(172)
+    b.func_info("f_sum3", 3)
+    b.label(173)
+    b.gc_bif2(250, 3, "erlang", "+", X(2), X(1), X(0))
+    b.ret()
+
+    # f_sum3_env(K, V, A, Bias) -> A + V + Bias
+    b.label(174)
+    b.func_info("f_sum3_env", 4)
+    b.label(175)
+    b.gc_bif2(250, 4, "erlang", "+", X(2), X(1), X(4))
+    b.gc_bif2(250, 5, "erlang", "+", X(4), X(3), X(0))
+    b.ret()
+
+    # f_sum2_list(X, A) -> A + X
+    b.label(176)
+    b.func_info("f_sum2_list", 2)
+    b.label(177)
+    b.gc_bif2(250, 2, "erlang", "+", X(1), X(0), X(0))
+    b.ret()
+
+    # f_nested(K, ListVal, A, SumFun) -> lists:foldl(SumFun, A, ListVal)
+    b.label(178)
+    b.func_info("f_nested", 4)
+    b.label(179)
+    b.move(X(3), X(0))
+    b.move(X(1), X(4))
+    b.move(X(2), X(1))
+    b.move(X(4), X(2))
+    b.call_ext_only(3, "lists", "foldl")
+
+    # f_cons_kv(K, V, A) -> [{K, V} | A]
+    b.label(180)
+    b.func_info("f_cons_kv", 3)
+    b.label(181)
+    b.test_heap(5, 3)
+    b.put_tuple2(X(3), [X(0), X(1)])
+    b.put_list(X(3), X(2), X(0))
+    b.ret()
+
+    # f_mul3(K, V) -> V * 3
+    b.label(182)
+    b.func_info("f_mul3", 2)
+    b.label(183)
+    b.gc_bif2(250, 2, "erlang", "*", X(1), I(3), X(0))
+    b.ret()
+
+    # f_add_env(K, V, Bias) -> V + Bias
+    b.label(184)
+    b.func_info("f_add_env", 3)
+    b.label(185)
+    b.gc_bif2(250, 3, "erlang", "+", X(1), X(2), X(0))
+    b.ret()
+
+    # f_tup2(K, V) -> {K, V * 2}
+    b.label(186)
+    b.func_info("f_tup2", 2)
+    b.label(187)
+    b.gc_bif2(250, 2, "erlang", "*", X(1), I(2), X(2))
+    b.test_heap(3, 3)
+    b.put_tuple2(X(0), [X(0), X(2)])
+    b.ret()
+
+    # f_mul2(K, V) -> V * 2
+    b.label(188)
+    b.func_info("f_mul2", 2)
+    b.label(189)
+    b.gc_bif2(250, 2, "erlang", "*", X(1), I(2), X(0))
+    b.ret()
+
+    # f_gt0(K, V) -> V > 0
+    b.label(190)
+    b.func_info("f_gt0", 2)
+    b.label(191)
+    b.bif2(250, "erlang", ">", X(1), I(0), X(0))
+    b.ret()
+
+    # f_gt100(K, V) -> V > 100
+    b.label(192)
+    b.func_info("f_gt100", 2)
+    b.label(193)
+    b.bif2(250, "erlang", ">", X(1), I(100), X(0))
+    b.ret()
+
+    # f_even2(K, V) -> V rem 2 =:= 0
+    b.label(194)
+    b.func_info("f_even2", 2)
+    b.label(195)
+    b.gc_bif2(250, 2, "erlang", "rem", X(1), I(2), X(2))
+    b.bif2(250, "erlang", "=:=", X(2), I(0), X(0))
+    b.ret()
+
+    # f_ge_env(K, V, Min) -> V >= Min
+    b.label(196)
+    b.func_info("f_ge_env", 3)
+    b.label(197)
+    b.bif2(250, "erlang", ">=", X(1), X(2), X(0))
+    b.ret()
+
+    # f_key_b(K, V) -> K =:= b
+    b.label(198)
+    b.func_info("f_key_b", 2)
+    b.label(199)
+    b.bif2(250, "erlang", "=:=", X(0), b.A("b"), X(0))
+    b.ret()
+
+    # f_sq2(K, V) -> V * V
+    b.label(200)
+    b.func_info("f_sq2", 2)
+    b.label(201)
+    b.gc_bif2(250, 2, "erlang", "*", X(1), X(1), X(0))
+    b.ret()
+
+    # f_preempt(K, V, A, Self) -> burn(4), Self ! {m, K}, A + V
+    b.label(202)
+    b.func_info("f_preempt", 4)
+    b.label(203)
+    b.allocate(4, 4)
+    b.move(X(0), Y(0))
+    b.move(X(1), Y(1))
+    b.move(X(2), Y(2))
+    b.move(X(3), Y(3))
+    b.move(I(4), X(0))
+    b.call(1, 226)
+    b.test_heap(3, 0)
+    b.put_tuple2(X(1), [b.A("m"), Y(0)])
+    b.move(Y(3), X(0))
+    b.send()
+    b.gc_bif2(250, 0, "erlang", "+", Y(2), Y(1), X(0))
+    b.deallocate(4)
+    b.ret()
+
+    # f_grow_map(K, V) -> burn(20), {K, V * 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12} (forces GC + arena growth)
+    b.label(204)
+    b.func_info("f_grow_map", 2)
+    b.label(205)
+    b.allocate(2, 2)
+    b.move(X(0), Y(0))
+    b.move(X(1), Y(1))
+    b.move(I(20), X(0))
+    b.call(1, 226)
+    b.gc_bif2(250, 0, "erlang", "*", Y(1), I(2), X(2))
+    b.test_heap(15, 3)
+    b.put_tuple2(X(0), [Y(0), X(2), I(1), I(2), I(3), I(4), I(5), I(6),
+                        I(7), I(8), I(9), I(10), I(11), I(12)])
+    b.deallocate(2)
+    b.ret()
+
+    # f_grow_flt(K, V) -> burn(20), V rem 2 =:= 0
+    b.label(206)
+    b.func_info("f_grow_flt", 2)
+    b.label(207)
+    b.allocate(1, 2)
+    b.move(X(1), Y(0))
+    b.move(I(20), X(0))
+    b.call(1, 226)
+    b.gc_bif2(250, 0, "erlang", "rem", Y(0), I(2), X(2))
+    b.bif2(250, "erlang", "=:=", X(2), I(0), X(0))
+    b.deallocate(1)
+    b.ret()
+
+    # f_boom3(K, 2, A) -> badmatch(2); (_, V, A) -> A + V
+    b.label(208)
+    b.func_info("f_boom3", 3)
+    b.label(209)
+    b.is_eq_exact(210, X(1), I(2))
+    b.badmatch(X(1))
+    b.label(210)
+    b.gc_bif2(250, 3, "erlang", "+", X(2), X(1), X(0))
+    b.ret()
+
+    # f_boom2(K, 2) -> badmatch(2); (_, V) -> true (works for both map and filter)
+    b.label(211)
+    b.func_info("f_boom2", 2)
+    b.label(212)
+    b.is_eq_exact(213, X(1), I(2))
+    b.badmatch(X(1))
+    b.label(213)
+    b.move(b.A("true"), X(0))
+    b.ret()
+
+    # f_bad_tup(K, V) -> {nope, 9}
+    b.label(214)
+    b.func_info("f_bad_tup", 2)
+    b.label(215)
+    b.move(lit_bad_tup, X(0))
+    b.ret()
+
+    # f_bad_42(K, V) -> 42
+    b.label(216)
+    b.func_info("f_bad_42", 2)
+    b.label(217)
+    b.move(I(42), X(0))
+    b.ret()
+
+    # f_id1(X) -> X
+    b.label(218)
+    b.func_info("f_id1", 1)
+    b.label(219)
+    b.ret()
+
+    # f_big_map(K, V) -> 16-tuple (17 words * 32 live entries > 512w on 3p)
+    b.label(220)
+    b.func_info("f_big_map", 2)
+    b.label(221)
+    b.test_heap(17, 2)
+    b.put_tuple2(X(0), [X(0), X(1), I(1), I(2), I(3), I(4), I(5), I(6),
+                        I(7), I(8), I(9), I(10), I(11), I(12), I(13), I(14)])
+    b.ret()
+
+    # f_cons_kv_grow(K, V, A) -> burn(20), [{K, V} | A]
+    b.label(222)
+    b.func_info("f_cons_kv_grow", 3)
+    b.label(223)
+    b.allocate(3, 3)
+    b.move(X(0), Y(0))
+    b.move(X(1), Y(1))
+    b.move(X(2), Y(2))
+    b.move(I(20), X(0))
+    b.call(1, 226)
+    b.test_heap(5, 0)
+    b.put_tuple2(X(0), [Y(0), Y(1)])
+    b.put_list(X(0), Y(2), X(0))
+    b.deallocate(3)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    # burn(N) -> allocates N 4-tuples to trigger GC / arena growth / reductions
+    b.label(225)
+    b.func_info("burn", 1)
+    b.label(226)
+    b.is_eq_exact(227, X(0), I(0))
+    b.move(b.A("ok"), X(0))
+    b.ret()
+    b.label(227)
+    b.test_heap(5, 1)
+    b.put_tuple2(X(1), [X(0), I(1), I(2), I(3)])
+    b.gc_bif2(250, 1, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(1, 226)
+
+    # sum_kv_list([{_K, V} | Rest], Acc) -> Acc
+    b.label(230)
+    b.func_info("sum_kv_list", 2)
+    b.label(231)
+    b.is_nil(232, X(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(232)
+    b.get_list(X(0), X(2), X(0))
+    b.is_tuple(250, X(2))
+    b.test_arity(250, X(2), 2)
+    b.get_tuple_element(X(2), 1, X(3))
+    b.gc_bif2(250, 4, "erlang", "+", X(1), X(3), X(1))
+    b.call_only(2, 231)
+
+    # build_int_map(N, Acc) -> #{1 => 1, ..., N => N} merged into Acc
+    b.label(235)
+    b.func_info("build_int_map", 2)
+    b.label(236)
+    b.is_eq_exact(237, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(237)
+    b.allocate(1, 2)
+    b.move(X(0), Y(0))
+    b.move(X(1), X(2))
+    b.move(Y(0), X(1))
+    b.call_ext(3, "maps", "put")
+    b.move(X(0), X(1))
+    b.gc_bif2(250, 2, "erlang", "-", Y(0), I(1), X(0))
+    b.deallocate(1)
+    b.call_only(2, 236)
+
+    # list_len(List, Acc) -> length
+    b.label(240)
+    b.func_info("list_len", 2)
+    b.label(241)
+    b.is_nil(242, X(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(242)
+    b.get_list(X(0), X(2), X(0))
+    b.gc_bif2(250, 2, "erlang", "+", X(1), I(1), X(1))
+    b.call_only(2, 241)
+
+    # Assert trap
+    b.label(250)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -7049,6 +8058,7 @@ FIXTURES = {
     "w11_lists_extra": build_w11_lists_extra,
     "w12_lists_hof": build_w12_lists_hof,
     "w13_lists_hof2": build_w13_lists_hof2,
+    "w14_maps_hof": build_w14_maps_hof,
 }
 
 
