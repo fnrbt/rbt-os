@@ -6,6 +6,8 @@ through QEMU user-net). First byte selects the test:
   E  echo four request bytes, then close
   D  echo after an idle interval so downlink must wake a dozing station
   C  read 4-byte LE byte count, stream deterministic pattern, append 4-byte LE Adler-32
+  U  read 4-byte LE byte count, receive deterministic pattern + 4-byte LE Adler-32,
+     reply with 8-byte LE (status_u32, server_adler32_u32) where status 0 = exact match
 """
 import socket, struct, sys, threading, time, zlib
 
@@ -64,6 +66,62 @@ def serve(c):
                 adler &= 0xFFFFFFFF
                 c.sendall(struct.pack("<I", adler))
                 msg = f"C sent {total} adler32=0x{adler:08x}"
+            elif op == b"U":
+                hdr = bytearray()
+                while len(hdr) < 4:
+                    chunk = c.recv(4 - len(hdr))
+                    if not chunk:
+                        raise IOError("short upload length header")
+                    hdr.extend(chunk)
+                total = struct.unpack("<I", hdr)[0]
+                if total == 0 or total > MAX_CSUM_BYTES:
+                    raise IOError(f"invalid upload length {total}")
+                got = 0
+                adler = 1
+                bad_offset = -1
+                short_read = False
+                while got < total:
+                    chunk = c.recv(min(total - got, 65536))
+                    if not chunk:
+                        short_read = True
+                        break
+                    adler = zlib.adler32(chunk, adler)
+                    if bad_offset < 0:
+                        off = 0
+                        clen = len(chunk)
+                        while off < clen:
+                            start = (got + off) & 0xFFFF
+                            take = min(clen - off, len(CSUM_BLOCK) - start)
+                            if chunk[off:off + take] != CSUM_BLOCK[start:start + take]:
+                                for i in range(take):
+                                    if chunk[off + i] != CSUM_BLOCK[start + i]:
+                                        bad_offset = got + off + i
+                                        break
+                                break
+                            off += take
+                    got += len(chunk)
+                cli_adler = 0
+                if not short_read:
+                    tr = bytearray()
+                    while len(tr) < 4:
+                        chunk = c.recv(4 - len(tr))
+                        if not chunk:
+                            short_read = True
+                            break
+                        tr.extend(chunk)
+                    if not short_read:
+                        cli_adler = struct.unpack("<I", tr)[0]
+                adler &= 0xFFFFFFFF
+                if short_read or got != total:
+                    status = 3
+                elif bad_offset >= 0:
+                    status = 1
+                elif adler != cli_adler:
+                    status = 2
+                else:
+                    status = 0
+                c.sendall(struct.pack("<II", status, adler))
+                msg = f"U recv {got}/{total} adler32=0x{adler:08x} cli=0x{cli_adler:08x} status={status} bad={bad_offset}"
             else:
                 msg = f"bad op {op!r}"
         except OSError as e:

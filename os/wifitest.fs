@@ -8,7 +8,7 @@ module WifiTest
 //   connect:<ssid>[:<pw>]    connect, wait for the result  [WIFITEST] connected / FAIL
 //   wait:<event>             connected|roaming|disconnected|rfkill|rfkill-off (60 s)
 //   ctl:<cmd>                "[ctl] <cmd>" for the harness ('_' = space)
-//   sleep:<ms>  status  disconnect  dhcp  ping:<n>  tcp:<port>  tcp-idle:<port>  tcp-bulk:<port>:<kb>  ps:0|1
+//   sleep:<ms>  status  disconnect  dhcp  ping:<n>  tcp:<port>  tcp-idle:<port>  tcp-bulk:<port>:<kb>  tcp-up:<port>:<kb>  ps:0|1
 // Every step prints one result line; the last line is "[WIFITEST] done ok=N fail=M".
 // It talks only to its wired station and network session.
 // int32-clean (os/addr.fs): raw memory is KPtr; ring items / buf handles stay int until M6.
@@ -391,12 +391,23 @@ let private wtTcp (state0: WifiTestState) (port: int) (idle: bool) =
             if netSend state0.Ports.Network close <> 1 then bufRelease close
         if valid && got = 4 then wtPass state0 "tcp echo" else wtFailed state0 "tcp echo"
 
-// Sustained checksummed TCP bulk download from wifi_peer.py op 'C' (total_bytes <= 100 MiB).
-let private wtTcpBulk (state0: WifiTestState) (p: KPtr) (n: int) =
+// Shared deterministic pattern + overflow-safe Adler-32 helpers for bulk TX/RX.
+let private wtPatternByte (i: int) = (i ^^^ (i >>> 8)) &&& 255
+let private wtAdlerStep (s1: int) (s2: int) (b: int) =
+    let s1' = (s1 + b) % 65521
+    let s2' = (s2 + s1') % 65521
+    struct (s1', s2')
+
+let private wtParsePortKb (p: KPtr) (n: int) =
     let mutable sep = 0
     while sep < n && kRd8 p (sep * 1<bytes>) <> 58 do sep <- sep + 1
     let port = if sep > 0 then wtNum p sep else 0
     let kb = if sep + 1 < n then wtNum (kAdd p ((sep + 1) * 1<bytes>)) (n - sep - 1) else 0
+    struct (port, kb)
+
+// Sustained checksummed TCP bulk download from wifi_peer.py op 'C' (total_bytes <= 100 MiB).
+let private wtTcpBulk (state0: WifiTestState) (p: KPtr) (n: int) =
+    let struct (port, kb) = wtParsePortKb p n
     let total = kb * 1024
     if port <= 0 || kb <= 0 || kb > 102400 then wtFailed state0 "tcp bulk args"
     else
@@ -443,11 +454,11 @@ let private wtTcpBulk (state0: WifiTestState) (p: KPtr) (n: int) =
                             while valid && i < clen do
                                 let b = kRd8 data (i * 1<bytes>)
                                 if got < total then
-                                    let exp = (got ^^^ (got >>> 8)) &&& 255
-                                    if b <> exp then valid <- false
+                                    if b <> wtPatternByte got then valid <- false
                                     else
-                                        s1 <- (s1 + b) % 65521
-                                        s2 <- (s2 + s1) % 65521
+                                        let struct (ns1, ns2) = wtAdlerStep s1 s2 b
+                                        s1 <- ns1
+                                        s2 <- ns2
                                         got <- got + 1
                                 elif csumGot < 4 then
                                     let adler = (s2 <<< 16) ||| s1
@@ -479,6 +490,139 @@ let private wtTcpBulk (state0: WifiTestState) (p: KPtr) (n: int) =
                 nl ()
                 wtFailed state0 "tcp bulk"
 
+// Sustained checksummed TCP bulk upload to wifi_peer.py op 'U' (total_bytes <= 100 MiB).
+let private wtTcpUp (state0: WifiTestState) (p: KPtr) (n: int) =
+    let struct (port, kb) = wtParsePortKb p n
+    let total = kb * 1024
+    if port <= 0 || kb <= 0 || kb > 102400 then wtFailed state0 "tcp up args"
+    else
+        let ready = wnInit state0 && state0.wnNd >= 0
+        let connected = ready && wnCall state0 nmTcpConnect state0.wnNd state0.wnGw 0 port 10000 = 1
+        if not connected || wnGet state0 8 <> 0 then
+            if connected then
+                wtTag ()
+                putS "tcp up connect status "
+                putd (wnGet state0 8)
+                nl ()
+            wtFailed state0 "tcp up connect"
+        else
+            let conn = wnGet state0 0
+            let mutable sentHdr = false
+            let hh = netMsgAlloc nmTcpSend
+            if hh > 0 then
+                let mutable m = netMsgOf hh
+                m.sock <- int64 conn
+                m.len <- 5L
+                let data = netData hh
+                kWr8 data 0<bytes> 85 // 'U'
+                kWr32 data 1<bytes> total
+                sentHdr <- netSend state0.Ports.Network hh = 1
+                if not sentHdr then bufRelease hh
+            let mutable sentBytes = 0
+            let mutable ackedBytes = 0
+            let mutable trailerSent = false
+            let mutable s1 = 1
+            let mutable s2 = 0
+            let mutable repGot = 0
+            let mutable repStatus = -1
+            let mutable repAdler = 0
+            let mutable valid = sentHdr
+            let mutable until = deadlineInMs 15000L<ms>
+            let reply = netRecvEvent state0.Ports.Network
+            let window = 8 * netMaxData
+            while valid && repGot < 8 && not (deadlinePassed until) do
+                let mutable sending = true
+                while valid && sending && sentBytes < total && sentBytes - ackedBytes < window do
+                    let clen = min netMaxData (total - sentBytes)
+                    let sh = netMsgAlloc nmTcpSend
+                    if sh <= 0 then sending <- false
+                    else
+                        let mutable m = netMsgOf sh
+                        m.sock <- int64 conn
+                        m.len <- int64 clen
+                        let data = netData sh
+                        let mutable i = 0
+                        let mutable cs1 = s1
+                        let mutable cs2 = s2
+                        while i < clen do
+                            let b = wtPatternByte (sentBytes + i)
+                            kWr8 data (i * 1<bytes>) b
+                            let struct (ns1, ns2) = wtAdlerStep cs1 cs2 b
+                            cs1 <- ns1
+                            cs2 <- ns2
+                            i <- i + 1
+                        if netSend state0.Ports.Network sh = 1 then
+                            s1 <- cs1
+                            s2 <- cs2
+                            sentBytes <- sentBytes + clen
+                            until <- deadlineInMs 15000L<ms>
+                        else
+                            bufRelease sh
+                            sending <- false
+                if valid && not trailerSent && sentBytes = total && sentBytes + 4 - ackedBytes <= window then
+                    let th = netMsgAlloc nmTcpSend
+                    if th > 0 then
+                        let adler = (s2 <<< 16) ||| s1
+                        let mutable m = netMsgOf th
+                        m.sock <- int64 conn
+                        m.len <- 4L
+                        kWr32 (netData th) 0<bytes> adler
+                        if netSend state0.Ports.Network th = 1 then
+                            trailerSent <- true
+                            until <- deadlineInMs 15000L<ms>
+                        else bufRelease th
+                let r = syncUntil reply (deadlineEarliest until (deadlineInMs 50L<ms>))
+                if netTake state0.Ports.Network r = 1 then
+                    let m = netMsgOf r
+                    if int m.sock = conn then
+                        let op = int m.op
+                        if op = nmTcpSent then
+                            ackedBytes <- ackedBytes + int m.len
+                            until <- deadlineInMs 15000L<ms>
+                        elif op = nmTcpData then
+                            let clen = int m.len
+                            if clen <= 0 || repGot + clen > 8 then valid <- false
+                            else
+                                until <- deadlineInMs 15000L<ms>
+                                let data = netData r
+                                for i in 0 .. clen - 1 do
+                                    let b = kRd8 data (i * 1<bytes>)
+                                    let pos = repGot + i
+                                    if pos < 4 then
+                                        let v = if pos = 0 then 0 else repStatus
+                                        repStatus <- v ||| (b <<< (pos * 8))
+                                    else
+                                        repAdler <- repAdler ||| (b <<< ((pos - 4) * 8))
+                                repGot <- repGot + clen
+                        elif op = nmTcpEof then valid <- false
+                    bufRelease r
+                elif r = ENDPOINT_CLOSED then valid <- false
+            let expectedAdler = (s2 <<< 16) ||| s1
+            let ok = valid && trailerSent && sentBytes = total && repGot = 8 && repStatus = 0 && repAdler = expectedAdler
+            let close = netMsgAlloc (if ok then nmTcpClose else nmTcpAbort)
+            if close > 0 then
+                let mutable m = netMsgOf close
+                m.sock <- int64 conn
+                if netSend state0.Ports.Network close <> 1 then bufRelease close
+            if ok then
+                wtTag ()
+                putS "tcp up ok bytes="
+                putd sentBytes
+                nl ()
+                state0.wtOk <- state0.wtOk + 1
+            else
+                wtTag ()
+                putS "tcp up sent="
+                putd sentBytes
+                putS " acked="
+                putd ackedBytes
+                putS " rep="
+                putd repGot
+                putS " st="
+                putd repStatus
+                nl ()
+                wtFailed state0 "tcp up"
+
 let wtStep (state0: WifiTestState) (p: KPtr) (n: int) =
     wtTag ()
     putS "step "
@@ -507,6 +651,7 @@ let wtStep (state0: WifiTestState) (p: KPtr) (n: int) =
     elif wtIs p n "tcp:" = 1 then wtTcp state0 (wtNum (kAdd p 4<bytes>) (n - 4)) false
     elif wtIs p n "tcp-idle:" = 1 then wtTcp state0 (wtNum (kAdd p 9<bytes>) (n - 9)) true
     elif wtIs p n "tcp-bulk:" = 1 then wtTcpBulk state0 (kAdd p 9<bytes>) (n - 9)
+    elif wtIs p n "tcp-up:" = 1 then wtTcpUp state0 (kAdd p 7<bytes>) (n - 7)
     elif wtIs p n "ps:" = 1 then
         let v = wtNum (kAdd p 3<bytes>) (n - 3)
         wtSend state0 wukPs kptrNull 0 (fun b ->

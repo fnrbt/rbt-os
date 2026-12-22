@@ -66,7 +66,8 @@ dev_qemu_args() {
     printf '%s\n' -fw_cfg "name=opt/fsc/wifitest/iwl,string=$WF_STEPS"
 }
 dev_os_done() {
-    echo '\[WIFITEST\] done ok=|\[IWL\] (bring-up FAILED|ERROR:)'
+    if [[ ${IWL_ALLOW_ERRORS:-0} = 1 ]]; then echo '\[WIFITEST\] done ok=|\[IWL\] bring-up FAILED'
+    else echo '\[WIFITEST\] done ok=|\[IWL\] (bring-up FAILED|ERROR:)'; fi
 }
 dev_os_env() { printf '%s\n' ICOUNT=off OS_TIMEOUT=900 POST_READY_MAX=900; }
 dev_os_check() {
@@ -86,12 +87,17 @@ dev_os_check() {
             grep -aqF "$marker" "$DEV_DIR/model.log" || { echo "missing $marker"; return 1; }
         done
         grep -aqF '[IWL] ALIVE split RT v3' "$s" || { echo "no runtime ALIVE"; return 1; }
-        if grep -aqF '[IWL] ERROR:' "$s"; then echo "driver reported error"; return 1; fi
+        if [[ ${IWL_ALLOW_ERRORS:-0} != 1 ]] && grep -aqF '[IWL] ERROR:' "$s"; then echo "driver reported error"; return 1; fi
     fi
     grep -aq '\[WIFITEST\] done ok=' "$s" || { echo "test client did not finish"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
     local expected="fsc-open fsc-wpa2 fsc-wpa3"
-    if [[ -n $WF_PNVM ]]; then expected+=" fsc-6g"
-    elif grep -aqF "[WIFITEST] bss 'fsc-6g'" "$s"; then echo "unexpected 6 GHz BSS"; return 1; fi
+    if [[ -n ${WIFI_SCAN_EXPECT+x} ]]; then expected="$WIFI_SCAN_EXPECT"
+    elif [[ -n ${WIFI_ENV_SPEC:-} ]]; then
+        expected=$(python3 -I -c 'import sys; ssids=[]; [ssids.append(k.split("=",1)[1]) for e in sys.argv[1].split(";") for k in e.split(",") if k.startswith("ssid=") and k.split("=",1)[1] not in ssids]; print(" ".join(ssids))' "$WIFI_ENV_SPEC")
+    else
+        if [[ -n $WF_PNVM ]]; then expected+=" fsc-6g"
+        elif grep -aqF "[WIFITEST] bss 'fsc-6g'" "$s"; then echo "unexpected 6 GHz BSS"; return 1; fi
+    fi
     for x in $expected; do
         grep -aq "\[WIFITEST\] bss '$x'" "$s" || { echo "scan did not list $x"; return 1; }
     done
