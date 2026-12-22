@@ -308,7 +308,14 @@ module Sta =
                 let d = c.Data
                 let sta, tid, id = Le.u8 d 1, Le.u8 d 2, Le.u8 d 3
                 match Le.u8 d 4 with
-                | 0 -> trans.RemoveTxQueue id; txQueueStaMask.Remove id |> ignore
+                | 0 ->
+                    if fw.FailScdRemove then
+                        fw.FailScdRemove <- false
+                        fw.Log 0 "fault-inject: dropping SCD_QUEUE_CFG remove response"
+                        NoResp
+                    else
+                        trans.RemoveTxQueue id; txQueueStaMask.Remove id |> ignore
+                        Resp(d.[0..3])
                 | 1 | 2 ->
                     let q = if d.[4] = 2uy then trans.TxQueues.[id] else trans.FhQueue id
                     if id = 0 || q.TfdBase = 0UL then fw.Error $"SCD_QUEUE_CFG: no TFD base for {id}"
@@ -317,8 +324,10 @@ module Sta =
                     if d.[4] = 1uy && q.Read <> Le.u8 d 8 then fw.Error $"SCD_QUEUE_CFG: SSN mismatch on {id}"
                     trans.AddTxQueue q
                     txQueueStaMask.[id] <- uint32 q.StaMask, tid
-                | action -> fw.Error $"SCD_QUEUE_CFG: action {action}"
-                Resp(d.[0..3]))
+                    Resp(d.[0..3])
+                | action ->
+                    fw.Error $"SCD_QUEUE_CFG: action {action}"
+                    Resp(d.[0..3]))
             fw.On(Grp.LONG, 0x17, fun c ->
                 expect c 64
                 let mask = 1u <<< Le.u8 c.Data 0
@@ -403,12 +412,17 @@ module Sta =
                 Resp(LeWriter().U16(q).U16(0).U16(0).U16(0).ToArray())
             | 1u ->
                 expect c 36          // the command is the full union for every operation
-                let mask, tid = Le.u32 c.Data 4, int (Le.u32 c.Data 8)
-                let q = txQueueStaMask |> Seq.tryFind (fun kv -> fst kv.Value = mask && snd kv.Value = tid)
-                match q with
-                | Some kv -> trans.RemoveTxQueue kv.Key; txQueueStaMask.Remove kv.Key |> ignore
-                | None -> fw.Error($"SCD_QUEUE_CONFIG remove: no queue for sta_mask 0x{mask:x} tid {tid}")
-                ok
+                if fw.FailScdRemove then
+                    fw.FailScdRemove <- false
+                    fw.Log 0 "fault-inject: dropping SCD_QUEUE_CONFIG remove response"
+                    NoResp
+                else
+                    let mask, tid = Le.u32 c.Data 4, int (Le.u32 c.Data 8)
+                    let q = txQueueStaMask |> Seq.tryFind (fun kv -> fst kv.Value = mask && snd kv.Value = tid)
+                    match q with
+                    | Some kv -> trans.RemoveTxQueue kv.Key; txQueueStaMask.Remove kv.Key |> ignore
+                    | None -> fw.Error($"SCD_QUEUE_CONFIG remove: no queue for sta_mask 0x{mask:x} tid {tid}")
+                    ok
             | 2u ->
                 expect c 36
                 let o, tid, n = Le.u32 c.Data 4, int (Le.u32 c.Data 8), Le.u32 c.Data 12

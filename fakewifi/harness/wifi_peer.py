@@ -5,11 +5,14 @@ through QEMU user-net). First byte selects the test:
   T  read TX_BYTES from the guest, reply with the count received, then close
   E  echo four request bytes, then close
   D  echo after an idle interval so downlink must wake a dozing station
+  C  read 4-byte LE byte count, stream deterministic pattern, append 4-byte LE Adler-32
 """
-import socket, sys, threading, time
+import socket, struct, sys, threading, time, zlib
 
 port, log = int(sys.argv[1]), sys.argv[2]
 RX_BYTES, TX_BYTES = 4_000_000, 2_000_000
+MAX_CSUM_BYTES = 100 * 1024 * 1024
+CSUM_BLOCK = bytes(((i ^ (i >> 8)) & 0xFF) for i in range(65536))
 
 def serve(c):
     with c:
@@ -40,6 +43,27 @@ def serve(c):
                     time.sleep(0.6)
                 c.sendall(data)
                 msg = f"{op.decode()} echoed {data.hex()}"
+            elif op == b"C":
+                hdr = bytearray()
+                while len(hdr) < 4:
+                    chunk = c.recv(4 - len(hdr))
+                    if not chunk:
+                        raise IOError("short bulk length header")
+                    hdr.extend(chunk)
+                total = struct.unpack("<I", hdr)[0]
+                if total == 0 or total > MAX_CSUM_BYTES:
+                    raise IOError(f"invalid bulk length {total}")
+                left = total
+                adler = 1
+                while left:
+                    n = min(left, len(CSUM_BLOCK))
+                    chunk = CSUM_BLOCK if n == len(CSUM_BLOCK) else CSUM_BLOCK[:n]
+                    adler = zlib.adler32(chunk, adler)
+                    c.sendall(chunk)
+                    left -= n
+                adler &= 0xFFFFFFFF
+                c.sendall(struct.pack("<I", adler))
+                msg = f"C sent {total} adler32=0x{adler:08x}"
             else:
                 msg = f"bad op {op!r}"
         except OSError as e:

@@ -875,6 +875,101 @@ let private testPostPtkUnencryptedDropParity () =
         classify true 1 0 0x0800 1 1 = "drop"
     check "post-ptk-unencrypted-drop-parity" ok "unexpected classification for post-PTK RX frame matrix"
 
+let private testIwlFailScdRemoveControl (tmp: string) =
+    // 1. Non-FH (CC / AX200): SCD_QUEUE_CONFIG_CMD (Grp.DATA_PATH 0x17) op 1 remove
+    let ccPath = Path.Combine(tmp, "syn-cc-fail-scd.ucode")
+    writeSyntheticUcode ccPath false true
+    let clock = TestClock()
+    let dma = MemDma(0x80000)
+    let host, _ = mkIwlHost dma
+    let opts = { WifiOptions.defaults with DeviceId = 0x2723; Firmware = ccPath }
+    let dev = WifiDevice(opts, host, clock, Some [| 0x02uy; 0x00uy; 0x27uy; 0x23uy; 0x00uy; 0x01uy |])
+    dev.Trans.ConfigureRxQueue(0, 0x2000UL, 0x3000UL, 0x4000UL, 16)
+    for i in 0 .. 15 do Le.put64 dma.Mem (0x2000 + i * 8) (uint64 (0x10000 + i * 4096))
+    dev.Trans.RxQueue(0).Widx <- 15
+    let addCmd = LeWriter().U32(0u).U32(1u).U8(0).Zero(7).U32(5u).U64(0x50000UL).U64(0x60000UL).ToArray()
+    let rmCmd = LeWriter().U32(1u).U32(1u).U32(0u).Zero(24).ToArray()
+    let ctlUnknown = dev.Control "fail-scd-remove bogus"
+    let ctlArm = dev.Control "fail-scd-remove"
+    let armed1 = dev.Fw.FailScdRemove
+    let ctlDisarm = dev.Control "fail-scd-remove off"
+    let disarmed = not dev.Fw.FailScdRemove
+    // First add + remove without fault armed succeeds
+    dev.Fw.HostCommand Grp.DATA_PATH 0x17 3 1 addCmd
+    let cAfterAdd = dev.Trans.RxQueue(0).Closed
+    let qAdded = dev.Trans.TxQueues.Count = 1
+    dev.Fw.HostCommand Grp.DATA_PATH 0x17 3 2 rmCmd
+    let cAfterRmOk = dev.Trans.RxQueue(0).Closed
+    let rmOk = cAfterRmOk = cAfterAdd + 1 && dev.Trans.TxQueues.Count = 0
+    // Re-add, arm one-shot fault, verify first remove drops response & keeps queue, second succeeds
+    dev.Fw.HostCommand Grp.DATA_PATH 0x17 3 3 addCmd
+    let cBeforeFault = dev.Trans.RxQueue(0).Closed
+    let ctlArm2 = dev.Control "fail-scd-remove on"
+    dev.Fw.HostCommand Grp.DATA_PATH 0x17 3 4 rmCmd
+    let droppedOnce = dev.Trans.RxQueue(0).Closed = cBeforeFault && dev.Trans.TxQueues.Count = 1 && not dev.Fw.FailScdRemove
+    dev.Fw.HostCommand Grp.DATA_PATH 0x17 3 5 rmCmd
+    let recovered = dev.Trans.RxQueue(0).Closed = cBeforeFault + 1 && dev.Trans.TxQueues.Count = 0
+    let nonFhOk = ctlUnknown = 1 && ctlArm = 0 && armed1 && ctlDisarm = 0 && disarmed && qAdded && rmOk && ctlArm2 = 0 && droppedOnce && recovered && dev.Passed
+    // 2. FH (8260 / API 36): SCD_QUEUE_CFG (Grp.LONG 0x1d) action 0 remove
+    let fhPath = Path.Combine(tmp, "syn-fh-fail-scd.ucode")
+    writeSyntheticUcode fhPath true false
+    let fhClock = TestClock()
+    let fhDma = MemDma(0x80000)
+    let fhHost, _ = mkIwlHost fhDma
+    let fhOpts = { WifiOptions.defaults with DeviceId = 0x24F3; Firmware = fhPath }
+    let fhDev = WifiDevice(fhOpts, fhHost, fhClock, Some [| 0x02uy; 0x00uy; 0x24uy; 0xf3uy; 0x00uy; 0x01uy |])
+    let rxFree, rxStts, rbBase = 0x2000, 0x3000, 0x10000
+    for i in 0 .. 15 do Le.put32 fhDma.Mem (rxFree + i * 4) (uint32 ((rbBase + i * 4096) >>> 8))
+    fhDev.Trans.Write32(0x1bc4, uint32 (rxFree >>> 8))
+    fhDev.Trans.Write32(0x1bc0, uint32 (rxStts >>> 4))
+    fhDev.Trans.Write32(0x1c00, 0x80401114u)
+    fhDev.Trans.Write32(0x1bc8, 12u)
+    fhDev.Trans.Write32(0x19d4, 0x60000u >>> 8)
+    fhDev.Trans.Write32(Csr.HBUS_TARG_WRPTR, 1u <<< 8)
+    let fhEn = LeWriter().U8(0).U8(1).U8(8).U8(1).U8(1).Zero(7).ToArray()
+    let fhRm = LeWriter().U8(0).U8(1).U8(8).U8(1).U8(0).Zero(7).ToArray()
+    fhDev.Fw.HostCommand Grp.LONG 0x1d 1 1 fhEn
+    let fhBeforeFault = fhDev.Trans.RxQueue(0).Closed
+    let fhArm = fhDev.Control "fail-scd-remove"
+    fhDev.Fw.HostCommand Grp.LONG 0x1d 1 2 fhRm
+    let fhDroppedOnce = fhDev.Trans.RxQueue(0).Closed = fhBeforeFault && fhDev.Trans.TxQueues.ContainsKey 1 && not fhDev.Fw.FailScdRemove
+    fhDev.Fw.HostCommand Grp.LONG 0x1d 1 3 fhRm
+    let fhRecovered = fhDev.Trans.RxQueue(0).Closed = fhBeforeFault + 1 && not (fhDev.Trans.TxQueues.ContainsKey 1)
+    let fhOk = fhArm = 0 && fhDroppedOnce && fhRecovered && fhDev.Passed
+    check "iwl-fail-scd-remove-ctl" (nonFhOk && fhOk)
+        $"nonFh={nonFhOk} (rmOk={rmOk} drop={droppedOnce} rec={recovered} errs={dev.Errors}) fh={fhOk} (drop={fhDroppedOnce} rec={fhRecovered} errs={fhDev.Errors})"
+
+let private testMt7922RxData80211DropAccounting () =
+    // Deterministic mirror of os/mt7922.fs mtRxData80211 + mtRxEth RxDrop accounting.
+    let run (ptk: int) (port: int) (stationAttached: bool) (fc1: int) (sub: int) (plen: int) (llcOk: bool) (et: int) (dec: int) =
+        let mutable rxDrop = 0
+        let mutable rxData = 0
+        let mutable rxEapol = 0
+        let rxEth (eLen: int) =
+            if et = 0x888E && stationAttached then rxEapol <- rxEapol + 1
+            elif ptk = 1 && dec = 0 then rxDrop <- rxDrop + 1
+            elif et >= 0 && port = 1 && eLen <= 1518 then rxData <- rxData + 1
+            else rxDrop <- rxDrop + 1
+        if (sub &&& 4) <> 0 then ()
+        elif (fc1 &&& 3) <> 2 || (fc1 &&& 0x40) <> 0 && dec = 0 then rxDrop <- rxDrop + 1
+        elif plen < 8 || not llcOk then rxDrop <- rxDrop + 1
+        elif plen - 8 + 14 <= 2048 then rxEth (14 + plen - 8)
+        else rxDrop <- rxDrop + 1
+        rxDrop, rxData, rxEapol
+    let ok =
+        run 1 1 true  0x42 0 64 true  0x0800 0 = (1, 0, 0) && // undecrypted protected FromDS -> drop
+        run 1 1 true  0x42 8 64 true  0x0800 0 = (1, 0, 0) && // undecrypted protected QoS FromDS -> drop
+        run 1 1 true  0x42 0 64 true  0x0800 1 = (0, 1, 0) && // decrypted protected FromDS -> data
+        run 1 1 true  0x02 0 64 true  0x0800 0 = (1, 0, 0) && // unencrypted FromDS post-PTK -> drop
+        run 1 1 true  0x02 0 64 true  0x888E 0 = (0, 0, 1) && // unencrypted EAPOL post-PTK -> eapol
+        run 1 1 false 0x02 0 64 true  0x888E 0 = (1, 0, 0) && // EAPOL without station -> drop
+        run 1 1 true  0x01 0 64 true  0x0800 1 = (1, 0, 0) && // non-FromDS non-null -> drop
+        run 1 1 true  0x42 4 0  false 0x0800 0 = (0, 0, 0) && // null data -> ignored
+        run 1 1 true  0x02 0 4  true  0x0800 1 = (1, 0, 0) && // short payload (< 8) -> drop
+        run 1 1 true  0x02 0 64 false 0x0800 1 = (1, 0, 0) && // bad LLC/SNAP -> drop
+        run 1 1 true  0x42 0 2050 true 0x0800 1 = (1, 0, 0)   // oversize (> 2048) -> drop
+    check "mt7922-rxdata80211-rxdrop-accounting" ok "unexpected RxDrop accounting in mtRxData80211 matrix"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -891,6 +986,8 @@ let main _ =
         testWlanRoamAndOutageCycles ()
         testIwlTxQuarantineRecoveryContract ()
         testPostPtkUnencryptedDropParity ()
+        testIwlFailScdRemoveControl tmp
+        testMt7922RxData80211DropAccounting ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

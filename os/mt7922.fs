@@ -436,16 +436,22 @@ let mtRxData80211 (state0: MtState) (f: KPtr) (flen: int) (dec: int) =
     let fc1 = kRd8 f 1<bytes>
     let sub = (kRd8 f 0<bytes> >>> 4) &&& 0xF
     let hl = if sub &&& 8 <> 0 then 26 else 24
-    if (fc1 &&& 3) = 2 && (sub &&& 4) = 0 && (fc1 &&& 0x40 = 0 || dec = 1) then
+    if (sub &&& 4) <> 0 then ()
+    elif (fc1 &&& 3) <> 2 || (fc1 &&& 0x40) <> 0 && dec = 0 then
+        state0.RxDrop <- state0.RxDrop + 1
+    else
         let p = kAdd f ((hl) * 1<bytes>)
         let plen = flen - hl
-        if plen >= 8 && llcSnapOk p = 1 then
+        if plen < 8 || llcSnapOk p = 0 then
+            state0.RxDrop <- state0.RxDrop + 1
+        else
             let e = kAdd state0.Scratch 2048<bytes>
             if plen - 8 + 14 <= 2048 then
                 kCopy e (kAdd f 4<bytes>) 6<bytes>
                 kCopy (kAdd e 6<bytes>) (kAdd f 16<bytes>) 6<bytes>
                 kCopy (kAdd e 12<bytes>) (kAdd p 6<bytes>) ((plen - 6) * 1<bytes>)
                 mtRxEth state0 e (14 + plen - 8) dec
+            else state0.RxDrop <- state0.RxDrop + 1
 
 let mtOnRxFrame (state0: MtState) (b: KPtr) (len: int) =
     let d1 = kRd32 b 4<bytes>

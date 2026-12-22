@@ -78,6 +78,14 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
         match cmd.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries) with
         | [| "rfkill"; "on" |] -> trans.SetRfkill true; 0
         | [| "rfkill"; "off" |] -> trans.SetRfkill false; 0
+        | [| "fail-scd-remove" |] | [| "fail-scd-remove"; "on" |] ->
+            fw.FailScdRemove <- true
+            log 0 "fault-inject: armed one-shot SCD_QUEUE_CONFIG remove failure"
+            0
+        | [| "fail-scd-remove"; "off" |] ->
+            fw.FailScdRemove <- false
+            log 0 "fault-inject: disarmed SCD_QUEUE_CONFIG remove failure"
+            0
         | [| "status" |] -> log 0 (fw.Trans.Summary()); log 0 (env.Control "aps"); 0
         | a when a.Length >= 1 && (a.[0] = "ap" || a.[0] = "aps") -> log 0 (env.Control(cmd.Trim())); 0
         | _ -> log 1 ("unknown control command: " + cmd); 1

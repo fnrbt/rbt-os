@@ -60,6 +60,8 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     member val Rss : byte[] = Array.zeroCreate 128 with get, set
     /// current regulatory domain (MCC) the LAR engine applied
     member val Mcc = "00" with get, set
+    /// one-shot fault injection: drop the next SCD_QUEUE_CONFIG remove response
+    member val FailScdRemove = false with get, set
     member _.Errors = errors
     member _.Warns = warns
     member _.Ucode = ucode

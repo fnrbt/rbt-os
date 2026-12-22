@@ -9,6 +9,7 @@
 #   WIFI_CHIP=iwl|mt7922   (default: iwl)
 #   IWL_PLATFORM=8260|...  (default: 8260; matches t460_acceptance.py 'wireless')
 #   WIFI_CYCLES=5          (default: 5 AP toggles + 5 radio toggles)
+#   WIFI_BULK_KB=0         (optional: checksummed TCP bulk KiB per band, e.g. 1024 or 102400)
 set -euo pipefail
 H=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$H/../.." && pwd)
@@ -18,6 +19,7 @@ case "${1:-native}" in oracle|native|all) phase=${1:-native} ;; *) exit 2 ;; esa
 export IWL_PLATFORM=${IWL_PLATFORM:-8260}
 chip=${WIFI_CHIP:-iwl}
 cycles=${WIFI_CYCLES:-5}
+bulk_kb=${WIFI_BULK_KB:-0}
 case "$chip" in
     iwl) export IWL_MODEL_ARGS="--verbose ${IWL_MODEL_ARGS:-}" ;;
     mt7922) export MT7922_MODEL_ARGS="--verbose ${MT7922_MODEL_ARGS:-}" ;;
@@ -25,6 +27,10 @@ case "$chip" in
 esac
 if [[ ! $cycles =~ ^[1-9][0-9]*$ ]]; then
     echo "invalid WIFI_CYCLES: $cycles" >&2
+    exit 2
+fi
+if [[ ! $bulk_kb =~ ^(0|[1-9][0-9]*)$ ]] || (( bulk_kb > 102400 )); then
+    echo "invalid WIFI_BULK_KB: $bulk_kb (expected 0..102400)" >&2
     exit 2
 fi
 
@@ -51,13 +57,22 @@ fi
 
 mkdir -p "$W/os"
 mon="$(sock_dir "$W")/iwl.sock"
+peer=
+port=
 ctl=
 cleanup() {
     if [[ -n $ctl ]]; then kill "$ctl" 2>/dev/null || :; wait "$ctl" 2>/dev/null || :; fi
+    if [[ -n $peer ]]; then kill "$peer" 2>/dev/null || :; wait "$peer" 2>/dev/null || :; fi
     rm -f "$mon" "$W/os/$chip/fw.img" "$W/os/$chip/model.so" "$W/os/$chip/"*.ucode
     rm -rf "$W/os/$chip/fwdisk" "$W/os/esp"
 }
 trap cleanup EXIT
+
+if (( bulk_kb > 0 )); then
+    coproc PEER { exec python3 -I "$H/wifi_peer.py" 0 "$W/peer.log"; }
+    peer=$PEER_PID
+    read -r port <&"${PEER[0]}"
+fi
 
 WIFI_CTL_WAIT_FOR_VM=1 python3 -I "$ROOT/fakewifi/Mt7922/harness/mt7922_ctl.py" \
     "$W/os/serial.raw" "$mon" "wifi_$chip" "$W/ctl.log" & ctl=$!
@@ -68,12 +83,18 @@ export WIFI_ENV_SPEC="ssid=fsc-wpa2,ch=36,sec=wpa2:fsc-passphrase,bssid=$ap5;ssi
 
 # Initial association on 5 GHz WPA2 with PM policy enabled.
 steps="ctl:ap_${ap2}_off sleep:500 scan connect:fsc-wpa2:fsc-passphrase dhcp ps:1 ping:1"
+if (( bulk_kb > 0 )); then
+    steps+=" tcp-bulk:$port:$bulk_kb"
+fi
 
 # 5x AP-toggle reconnect cycles (alternate 5 GHz <-> 2.4 GHz).
 cur="$ap5"
 alt="$ap2"
 for ((i = 1; i <= cycles; i++)); do
     steps+=" ctl:ap_${alt}_on sleep:500 ctl:ap_${cur}_off wait:roaming wait:connected ping:1"
+    if (( bulk_kb > 0 && i == 1 )); then
+        steps+=" tcp-bulk:$port:$bulk_kb"
+    fi
     tmp="$cur"; cur="$alt"; alt="$tmp"
 done
 
@@ -96,9 +117,9 @@ WORKDIR="$W" OS_EFI="$(realpath "$efi")" WIFI_SECURITY=wpa2 WIFI_STEPS="$steps" 
     EXTRA_QEMU_ARGS="-monitor unix:$mon,server=on,wait=off" \
     bash "$ROOT/harness/multi/multi.sh" --mode os --require-all "$chip"
 
-python3 -I - "$W/os/serial.raw" "$cycles" <<'PY'
+python3 -I - "$W/os/serial.raw" "$cycles" "$bulk_kb" <<'PY'
 import re, sys
-path, cycles = sys.argv[1], int(sys.argv[2])
+path, cycles, bulk_kb = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 serial = open(path, "r", encoding="utf-8", errors="replace").read()
 errors = []
 if "[WIFITEST] FAIL" in serial:
@@ -116,9 +137,15 @@ wait_ok = serial.count("[WIFITEST] wait ok")
 expected_waits = cycles * 2 + cycles * 3
 if wait_ok != expected_waits:
     errors.append(f"expected {expected_waits} wait ok events, got {wait_ok}")
+if bulk_kb > 0:
+    tag = f"[WIFITEST] tcp bulk ok bytes={bulk_kb * 1024}"
+    bulk_ok = serial.count(tag)
+    if bulk_ok != 2:
+        errors.append(f"expected 2 checksummed bulk transfers ({tag}), got {bulk_ok}")
 if errors:
     for e in errors:
         print(f"FAIL wireless_cycles: {e}", file=sys.stderr)
     sys.exit(1)
-print(f"PASS wireless_cycles: {cycles}x AP-toggle + {cycles}x radio-toggle ({leases} leases, {wait_ok} waits)")
+extra = f", 2x {bulk_kb} KiB tcp-bulk" if bulk_kb > 0 else ""
+print(f"PASS wireless_cycles: {cycles}x AP-toggle + {cycles}x radio-toggle ({leases} leases, {wait_ok} waits{extra})")
 PY
