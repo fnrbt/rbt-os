@@ -167,6 +167,10 @@ let private providerRun (st: ProviderState) =
     let me = currentProcIdentity ()
     let srv = AppManager.createServer me allProfiles st.InitialLanes
     let profileSvc = ProfileServices.createServer me
+    let linuxStore = LinuxCompartments.createStore ()
+    LinuxCompartments.seedDefaultCompartments linuxStore
+    let linuxRpc = LinuxCompartments.createRpcServer me linuxStore true
+    putS "[APP-MGR] LinuxRun/1 CapRpc server ready\n"
     let svcScratch = pageAllocK ()
 
     let blockPoolOpt =
@@ -309,8 +313,10 @@ let private providerRun (st: ProviderState) =
             pid
         | "linux-mgr" ->
             ensureDefaultProvisioned profileId
+            let rpcClient = LinuxCompartments.mintRpcClient linuxRpc
             let lEnv: LinuxManagerApp.Env =
                 { DispatchAction = logLinuxAction
+                  RpcClient = if LinuxCompartments.rpcClientAvailable rpcClient then Some rpcClient.Channel else None
                   FontsBuf = st.FontPack }
             LinuxManagerApp.start handedPort w h lEnv
         | "mobile-home" ->
@@ -430,12 +436,14 @@ let private providerRun (st: ProviderState) =
           OnReset = resetProfile
           OnCreate = createProfile
           OnPoll = fun () ->
-              if kIsNull svcScratch then false
-              else ProfileServices.pollOnce profileSvc svcScratch }
+              let p1 = if kIsNull svcScratch then false else ProfileServices.pollOnce profileSvc svcScratch
+              let p2 = LinuxCompartments.pollRpcOnce linuxRpc
+              p1 || p2 }
 
     putS "[APP-MGR] provider ready (AppManager/1)\n"
     AppManager.serveLoop srv handlers
 
+    LinuxCompartments.closeRpcServer linuxRpc
     ProfileServices.closeAll profileSvc
     if not (kIsNull svcScratch) then pageFreeK svcScratch
     if st.BrowserCa <> noFrozenBuf then bufFrozenRelease st.BrowserCa

@@ -48,14 +48,26 @@ let private settle ready =
     if stable < 10 then putS "[HV] stop: allocator did not settle after boot\n"
     stable >= 10
 
+let private defaultLinuxVsockSpec () : HvVsockSpec =
+    { GuestCid = 3UL
+      ListenPorts = [| 5000u; 5001u; 5002u |] }
+
+let private defaultLinuxFsSpec () : HvFsSpec =
+    { Tag = "nixstore"
+      ReadOnly = true
+      Paths = [||] }
+
 let private singleProc (boot: HvBootInput, cpus, disk, record, devices: Devices[], edu, sound) =
     if hvTakeBootMedia boot.Media then
         let display = if hvHwVendor () <> HV_NONE then hvFbOpen devices.[0].Graphics boot.FbMode else None
+        let attachLinuxSlots = boot.Mode = 2 && not boot.PciProfile && not boot.PauseTest && not boot.EduProbe && not boot.Viommu
+        let vsock = if attachLinuxSlots then Some (defaultLinuxVsockSpec ()) else None
+        let fs = if attachLinuxSlots then Some (defaultLinuxFsSpec ()) else None
         let mutable i = 0
         while i < boot.Repeats do
             let ports = devices.[i]
             let agent = Option.map (fun grant -> grant, None) ports.Agent
-            if hvVmmProc boot cpus disk record ports.Network ports.Graphics display edu sound None agent then i <- i + 1
+            if hvVmmProcEx boot cpus disk record ports.Network ports.Graphics display edu sound None agent vsock fs then i <- i + 1
             else i <- boot.Repeats
         hvFbClose display
         hvReleaseBootMedia boot.Media

@@ -1,3 +1,4 @@
+#load "../os/linux_compartments.fs"
 #load "../os/linux_manager_app.fs"
 
 open System
@@ -357,6 +358,117 @@ let mPressed, _ = update mHover (Click(btnHb.Rect.X + 4, btnHb.Rect.Y + 4))
 assertEq "pressed set on click" (Some HitSyncNix) mPressed.PressedTarget
 let mReleased, _ = update mPressed PointerUp
 assertEq "pressed cleared on PointerUp" None mReleased.PressedTarget
+
+// ============================================================================
+// 9. End-to-end LinuxRun/1 CapRpc bridge: UI action -> encode -> Store mutation
+// ============================================================================
+
+let rpcStore = LinuxCompartments.createStore ()
+LinuxCompartments.seedDefaultCompartments rpcStore
+
+let runActionOnStore (prevM: Model) (nextM: Model) (acts: UiAction list) : LinuxCompartments.LrResult<string> list =
+    [ for a in acts do
+          match encodeLinuxRunAction prevM nextM a with
+          | None -> ()
+          | Some (methodName, payload) ->
+              let args =
+                  if isEmptyArgMethod methodName || payload.Length = 0 then [||]
+                  else payload.Split('\t')
+              yield LinuxCompartments.dispatchArgs rpcStore methodName args ]
+
+let expectRpcOk (label: string) (results: LinuxCompartments.LrResult<string> list) =
+    assertEq (label + ": single RPC emitted") 1 results.Length
+    match results with
+    | [ LinuxCompartments.Ok _ ] -> passed <- passed + 1
+    | other ->
+        failed <- failed + 1
+        printfn "FAIL: %s expected Ok, got %A" label other
+
+// Initial Flatpak profile IDs align with LinuxCompartments defaultFlatpaks ("default")
+assertEq "firefox default profile id" "default" m780.Flatpaks.[0].ProfileId
+
+// Create Persistent -> Start -> Stop -> Rollback -> Delete
+let mr1, ar1 = clickTarget m780 HitCreatePersistent
+expectRpcOk "create_persistent" (runActionOnStore m780 mr1 ar1)
+assertTrue "persist-4 exists in Store" (LinuxCompartments.getCompartment rpcStore "persist-4").IsSome
+
+let mr2, ar2 = clickTarget mr1 HitStartStop
+expectRpcOk "start persist-4" (runActionOnStore mr1 mr2 ar2)
+assertEq "persist-4 Running in Store" (Some LinuxCompartments.Running) (LinuxCompartments.getCompartment rpcStore "persist-4" |> Option.map (fun c -> c.State))
+
+let mrRoll, arRoll = clickTarget mr2 HitRollback
+expectRpcOk "rollback persist-4" (runActionOnStore mr2 mrRoll arRoll)
+assertEq "persist-4 RolledBack in Store" (Some LinuxCompartments.RolledBack) (LinuxCompartments.getCompartment rpcStore "persist-4" |> Option.map (fun c -> c.State))
+
+let mr3, ar3 = clickTarget mr2 HitStartStop
+expectRpcOk "stop persist-4" (runActionOnStore mr2 mr3 ar3)
+assertEq "persist-4 Stopped in Store" (Some LinuxCompartments.Stopped) (LinuxCompartments.getCompartment rpcStore "persist-4" |> Option.map (fun c -> c.State))
+
+// Nix toolchain toggle + Sync over LinuxRun/1
+let mrTc, arTc = clickTarget mr3 (HitToolchain "rust")
+expectRpcOk "set_toolchains (rust on)" (runActionOnStore mr3 mrTc arTc)
+let persistAfterTc = (LinuxCompartments.getCompartment rpcStore "persist-4").Value
+assertTrue "rust in Store toolchains" (Array.exists ((=) "rust") persistAfterTc.Toolchains)
+
+let mrShareOff, arShareOff = clickTarget mrTc HitShareNix
+expectRpcOk "set_toolchains (shareNix off)" (runActionOnStore mrTc mrShareOff arShareOff)
+assertEq "shareNix false in Store" false (LinuxCompartments.getCompartment rpcStore "persist-4").Value.ShareNix
+
+let mrSync, arSync = clickTarget mrShareOff HitSyncNix
+expectRpcOk "sync_nix_closures" (runActionOnStore mrShareOff mrSync arSync)
+assertEq "rust Cached in Store after sync" (Some LinuxCompartments.Cached) (LinuxCompartments.findToolchain rpcStore "rust" |> Option.map (fun t -> t.CacheStatus))
+
+// Marking color, Net policy, VFS grant & revoke over LinuxRun/1
+let mrCol, arCol = clickTarget mrSync (HitColorSwatch Purple)
+expectRpcOk "set_marking purple" (runActionOnStore mrSync mrCol arCol)
+assertEq "marking RGB updated in Store" 0x7B4EA3u (LinuxCompartments.getCompartment rpcStore "persist-4").Value.Marking.AccentRgb
+
+let mrNet, arNet = clickTarget mrCol (HitNetPolicy NetFull)
+expectRpcOk "set_net full" (runActionOnStore mrCol mrNet arNet)
+assertEq "net Full in Store" LinuxCompartments.Full (LinuxCompartments.getCompartment rpcStore "persist-4").Value.NetPolicy
+
+let mrGr, arGr = clickTarget mrNet HitGrantVfs
+expectRpcOk "grant_vfs" (runActionOnStore mrNet mrGr arGr)
+assertEq "1 VFS grant in Store" 1 (LinuxCompartments.getCompartment rpcStore "persist-4").Value.VfsGrants.Length
+
+let mrRv, arRv = clickTarget mrGr HitRevokeVfs
+expectRpcOk "revoke_vfs" (runActionOnStore mrGr mrRv arRv)
+assertEq "0 VFS grants in Store after revoke" 0 (LinuxCompartments.getCompartment rpcStore "persist-4").Value.VfsGrants.Length
+
+// Delete stopped persist-4 over LinuxRun/1
+let mrDel, arDel = clickTarget mrRv HitDelete
+expectRpcOk "delete persist-4" (runActionOnStore mrRv mrDel arDel)
+assertTrue "persist-4 deleted from Store" (LinuxCompartments.getCompartment rpcStore "persist-4").IsNone
+
+// Create Ephemeral -> Store tracks Ephemeral mode
+let mrEph, arEph = clickTarget mrDel HitCreateEphemeral
+expectRpcOk "create_ephemeral" (runActionOnStore mrDel mrEph arEph)
+assertEq "ephem-5 mode Ephemeral in Store" (Some LinuxCompartments.Ephemeral) (LinuxCompartments.getCompartment rpcStore "ephem-5" |> Option.map (fun c -> c.Mode))
+
+// Audio/Clipboard currently host-only -> encodeLinuxRunAction returns None cleanly
+assertEq "ToggleAudio returns None" None (encodeLinuxRunAction m780 m780 (ToggleAudio(2, false)))
+assertEq "ToggleClipboard returns None" None (encodeLinuxRunAction m780 m780 (ToggleClipboard(2, false)))
+
+// Flatpak Launch / New Profile / Reset Profile over LinuxRun/1
+let mrTabFp, _ = update mrEph (SetTab TabFlatpaks)
+let mrLaunch, arLaunch = clickTarget mrTabFp HitFlatpakLaunch
+expectRpcOk "launch_flatpak default" (runActionOnStore mrTabFp mrLaunch arLaunch)
+let ffDefault = (LinuxCompartments.listFlatpaks rpcStore).[0].Profiles.[0]
+assertEq "firefox default LaunchCount incremented in Store" 1 ffDefault.LaunchCount
+
+let mrNewProf, arNewProf = clickTarget mrLaunch HitFlatpakNewProfile
+expectRpcOk "new_flatpak_profile" (runActionOnStore mrLaunch mrNewProf arNewProf)
+let ffNewProfId = (selectedFlatpak mrNewProf).Value.ProfileId
+assertTrue "new firefox profile in Store" ((LinuxCompartments.listFlatpaks rpcStore).[0].Profiles |> Array.exists (fun p -> p.ProfileId = ffNewProfId))
+
+let mrResetProf, arResetProf = clickTarget mrNewProf HitFlatpakResetProfile
+expectRpcOk "reset_flatpak_profile" (runActionOnStore mrNewProf mrResetProf arResetProf)
+
+// Podman tab OpenContainersApp queries LinuxRun/1 list_flatpaks (empty-arg method)
+let mrTabPm, _ = update mrResetProf (SetTab TabPodman)
+let mrOpenC, arOpenC = clickTarget mrTabPm HitOpenContainers
+expectRpcOk "Podman OpenContainersApp" (runActionOnStore mrTabPm mrOpenC arOpenC)
+assertTrue "list_flatpaks is empty-arg method" (isEmptyArgMethod "list_flatpaks")
 
 printfn "PASS=%d FAIL=%d" passed failed
 if failed > 0 then exit 1

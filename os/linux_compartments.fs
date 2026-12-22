@@ -1391,6 +1391,23 @@ let revokeVfs (store: Store) (id: string) (tag: string) : LrResult<CompartmentSp
                     store.Compartments.[idx] <- updated
                     Ok updated
 
+// Matches LinuxManagerApp's default compartments (idempotent).
+let seedDefaultCompartments (store: Store) : unit =
+    if findCompIndex store "dev-work" < 0 then
+        match createPersistent store "dev-work" "dev-work" "DEV-WORK" 0x2B6CB0u true [| "core-cli"; "gcc-clang"; "rust"; "python" |] with
+        | Ok _ ->
+            startCompartment store "dev-work" |> ignore
+            setNetPolicy store "dev-work" (Allowlist [| "localhost" |]) |> ignore
+            grantVfs store "dev-work" "g1" "/shared/code" false |> ignore
+            grantVfs store "dev-work" "g2" "/shared/docs" true |> ignore
+        | Err _ -> ()
+    if findCompIndex store "scratch-browse" < 0 then
+        match createEphemeral store "scratch-browse" "scratch-browse" "SCRATCH" 0x2E8B57u true [| "core-cli"; "firefox" |] with
+        | Ok _ ->
+            setNetPolicy store "scratch-browse" Full |> ignore
+            grantVfs store "scratch-browse" "g3" "/shared/downloads" false |> ignore
+        | Err _ -> ()
+
 // ============================================================================
 // Nix Closure Fetch via Co-Kernel Podman Service
 // ============================================================================
@@ -1919,4 +1936,163 @@ let createService (store: Store) (allowMutate: bool) : CapRpc.Value =
         CapRpc.methodOf 18 "reset_flatpak_profile" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "reset_flatpak_profile")
         CapRpc.methodOf 19 "sync_nix_closures" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "sync_nix_closures")
     |]
+
+// ============================================================================
+// Non-blocking multi-client CapRpc "LinuxRun/1" server for profiles-provider.
+// Uses the exact CapRpc 4-word wire frame [method<<8|kind, target, lo, hi] and
+// frozen text buffers. Only SendEndpoint/RecvEndpoint handles cross processes;
+// the Store lives strictly inside the owning provider process.
+// ============================================================================
+
+type RpcClient =
+    { Provider: ProcIdentity
+      Channel: CapRpc.Channel }
+
+type RpcLane =
+    { Channel: CapRpc.Channel
+      mutable Closed: bool }
+
+type RpcServer =
+    { Provider: ProcIdentity
+      Store: Store
+      AllowMutate: bool
+      Service: CapRpc.Value
+      Lanes: ResizeArray<RpcLane> }
+
+let emptyRpcClient : RpcClient =
+    { Provider = 0L<procidentity>
+      Channel = { Send = 0L<sendendpoint>; Receive = 0L<recvendpoint> } }
+
+let rpcClientAvailable (c: RpcClient) : bool =
+    int64 c.Provider <> 0L && int64 c.Channel.Send <> 0L && int64 c.Channel.Receive <> 0L
+
+let closeRpcClient (c: RpcClient) =
+    if int64 c.Channel.Send <> 0L then endpointCloseSend c.Channel.Send |> ignore
+    if int64 c.Channel.Receive <> 0L then endpointCloseRecv c.Channel.Receive |> ignore
+
+let moveRpcClient (c: RpcClient) (dest: ProcIdentity) : RpcClient =
+    if not (rpcClientAvailable c) then emptyRpcClient
+    else
+        let tx = endpointMoveSend c.Channel.Send dest false
+        let rx = endpointMoveRecv c.Channel.Receive dest false
+        if int64 tx <> 0L && int64 rx <> 0L then
+            { Provider = c.Provider; Channel = { Send = tx; Receive = rx } }
+        else
+            closeRpcClient c
+            emptyRpcClient
+
+let private closeRpcLane (lane: RpcLane) =
+    if not lane.Closed then
+        lane.Closed <- true
+        if int64 lane.Channel.Send <> 0L then endpointCloseSend lane.Channel.Send |> ignore
+        if int64 lane.Channel.Receive <> 0L then endpointCloseRecv lane.Channel.Receive |> ignore
+
+let createRpcServer (provider: ProcIdentity) (store: Store) (allowMutate: bool) : RpcServer =
+    { Provider = provider
+      Store = store
+      AllowMutate = allowMutate
+      Service = createService store allowMutate
+      Lanes = ResizeArray<RpcLane>() }
+
+let mintRpcClient (srv: RpcServer) : RpcClient =
+    let struct (reqCtl, reqTx, reqRx) = endpointCreate 16
+    let struct (respCtl, respTx, respRx) = endpointCreate 16
+    if int64 reqTx = 0L || int64 respTx = 0L then
+        if int64 reqCtl <> 0L then endpointRevoke reqCtl |> ignore
+        if int64 respCtl <> 0L then endpointRevoke respCtl |> ignore
+        emptyRpcClient
+    else
+        srv.Lanes.Add { Channel = { Send = respTx; Receive = reqRx }; Closed = false }
+        { Provider = srv.Provider; Channel = { Send = reqTx; Receive = respRx } }
+
+let closeRpcServer (srv: RpcServer) =
+    for i = 0 to srv.Lanes.Count - 1 do
+        closeRpcLane srv.Lanes.[i]
+
+let private sendRpcText (tx: SendEndpoint) (kindTag: int) (text: string) (extra: int) : bool =
+    let n = strByteLen text
+    let h = if n > 4096<bytes> then 0 else bufAllocPrivate n
+    if h = 0 then false
+    else
+        strCopyBytes text (bufAddrPtr h) n |> ignore
+        let grant = bufFreeze h
+        if grant = noFrozenBuf then
+            bufRelease h
+            false
+        else
+            let sent = bufFrozenSend4 tx kindTag 0 grant extra
+            bufFrozenRelease grant
+            sent
+
+let private sendRpcReply (tx: SendEndpoint) (value: CapRpc.Value) : bool =
+    match value with
+    | CapRpc.Empty -> endpointTrySend4 tx CapRpc.emptyKind 0 0 0 = 1
+    | CapRpc.Word w -> endpointTrySend4 tx CapRpc.wordKind 0 (int w) (int (w >>> 32)) = 1
+    | CapRpc.Text s -> sendRpcText tx CapRpc.textKind s 0
+    | CapRpc.Description s ->
+        sendRpcText tx 5 s.Name (s.Id ||| (s.Input <<< 16) ||| (s.Output <<< 24))
+    | CapRpc.Error code -> endpointTrySend4 tx 6 0 code 0 = 1
+    | CapRpc.Bytes b ->
+        let ok = bufFrozenSend4 tx CapRpc.bytesKind 0 b 0
+        bufFrozenRelease b
+        ok
+    | _ -> endpointTrySend4 tx 6 0 CapRpc.badType 0 = 1
+
+let private decodeRpcArg (rx: RecvEndpoint) (tag: int) (lo: int) (hi: int) : CapRpc.Value * FrozenBuf =
+    let k = tag &&& 255
+    if k = CapRpc.emptyKind then CapRpc.Empty, noFrozenBuf
+    elif k = CapRpc.wordKind then
+        CapRpc.Word ((int64 hi <<< 32) ||| (int64 lo &&& 0xFFFFFFFFL)), noFrozenBuf
+    elif k = CapRpc.textKind then
+        let b = bufFrozenReceive rx lo
+        if b = noFrozenBuf then CapRpc.Error CapRpc.badType, noFrozenBuf
+        else
+            match bufFrozenText b with
+            | Some s -> CapRpc.Text s, b
+            | None -> CapRpc.Error CapRpc.badType, b
+    elif k = CapRpc.bytesKind then
+        let b = bufFrozenReceive rx lo
+        if b = noFrozenBuf then CapRpc.Error CapRpc.badType, noFrozenBuf
+        else CapRpc.Bytes b, b
+    else CapRpc.Error CapRpc.badType, noFrozenBuf
+
+let private serveRpcLaneOnce (srv: RpcServer) (lane: RpcLane) : bool =
+    if lane.Closed then false
+    elif endpointReceiverForSend lane.Channel.Send <= 0 then
+        closeRpcLane lane
+        false
+    else
+        let tag = trySync (endpointRecvEvent lane.Channel.Receive)
+        if tag = NOT_READY then false
+        elif tag < 0 then
+            closeRpcLane lane
+            true
+        else
+            let struct (status, target, lo, hi) = endpointTryRead3 lane.Channel.Receive
+            if status <> 1 then
+                closeRpcLane lane
+                true
+            else
+                let op = tag >>> 8
+                let id = op &&& 65535
+                let arg, heldBuf = decodeRpcArg lane.Channel.Receive tag lo hi
+                let shouldClose = id = 1 && target = 0
+                let reply =
+                    if shouldClose then CapRpc.Empty
+                    elif target <> 0 || op <> id then CapRpc.Error CapRpc.unknown
+                    elif CapRpc.kind arg = 6 then arg
+                    else CapRpc.invoke srv.Service id arg
+                if heldBuf <> noFrozenBuf then bufFrozenRelease heldBuf
+                if shouldClose then
+                    closeRpcLane lane
+                elif not (sendRpcReply lane.Channel.Send reply) then
+                    closeRpcLane lane
+                true
+
+let pollRpcOnce (srv: RpcServer) : bool =
+    let mutable handled = false
+    for i = 0 to srv.Lanes.Count - 1 do
+        if serveRpcLaneOnce srv srv.Lanes.[i] then
+            handled <- true
+    handled
 #endif
