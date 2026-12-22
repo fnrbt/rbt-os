@@ -57,18 +57,8 @@ let private panelProfiles : AppManager.ProfileInfo[] =
        { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH }
        { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380 } |]
 
-let private flatpakProfiles : AppManager.ProfileInfo[] =
-    [| { Id = "flatpak:org.gnome.Calculator"; Label = "GNOME Calculator"; Badge = "Flatpak"; DefaultW = AppStoreApp.CalcWinW; DefaultH = AppStoreApp.CalcWinH }
-       { Id = "flatpak:org.gimp.GIMP"; Label = "GIMP"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
-       { Id = "flatpak:org.mozilla.firefox"; Label = "Firefox (Flatpak)"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
-       { Id = "flatpak:org.videolan.VLC"; Label = "VLC"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
-       { Id = "flatpak:org.libreoffice.LibreOffice"; Label = "LibreOffice"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
-       { Id = "flatpak:md.obsidian.Obsidian"; Label = "Obsidian"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
-       { Id = "flatpak:com.visualstudio.code"; Label = "VS Code"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
-       { Id = "flatpak:org.gnome.TextEditor"; Label = "Text Editor"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH } |]
-
 let private allProfiles : AppManager.ProfileInfo[] =
-    Array.append panelProfiles flatpakProfiles
+    panelProfiles
 
 let private findAllProfileIndex (profileId: string) : int =
     let mutable found = -1
@@ -93,24 +83,17 @@ let private panelBadge (id: string) : string =
     | "linux-mgr" -> "Linux"
     | "mobile-home" -> "Nested"
     | "pkg-notes" -> "RBO"
-    | _ -> "Flatpak"
-
-let private isFlatpakPrefix (s: string) : bool =
-    s.Length > 8
-    && s.[0] = 'f' && s.[1] = 'l' && s.[2] = 'a' && s.[3] = 't'
-    && s.[4] = 'p' && s.[5] = 'a' && s.[6] = 'k' && s.[7] = ':'
+    | _ -> "App"
 
 let private windowOrigin (id: string) : struct (int * int) =
     match id with
     | "app-store" -> struct (AppStoreApp.StoreOriginX, AppStoreApp.StoreOriginY)
-    | "flatpak:org.gnome.Calculator" -> struct (AppStoreApp.CalcOriginX, AppStoreApp.CalcOriginY)
     | "containers" -> struct (480, 60)
     | "dinah-repl" -> struct (240, 180)
     | "ssh-term" -> struct (420, 40)
     | "linux-mgr" -> struct (320, 80)
     | "mobile-home" -> struct (860, 32)
     | "pkg-notes" -> struct (120, 90)
-    | s when isFlatpakPrefix s -> struct (AppStoreApp.SandboxOriginX, AppStoreApp.SandboxOriginY)
     | _ -> struct (0, 0)
 
 // Non-capturing action sink so zero parent-heap pointers cross into linux-manager.
@@ -421,9 +404,6 @@ let private providerRun (st: ProviderState) =
                                     | Packages.Err _ -> "unknown"
                                 let storeClient = ProfileServices.mintClient profileSvc profileId gen blkOpt dirOpt
                                 PkgAppHost.start handedPort w h img digestPrefix storeClient
-        | s when isFlatpakPrefix s ->
-            let appId = s.Substring(8, s.Length - 8)
-            AppStoreApp.startFlatpak handedPort w h appId st.FontPack
         | _ ->
             gpuClosePort handedPort
             0L<procidentity>
