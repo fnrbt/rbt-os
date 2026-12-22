@@ -605,6 +605,11 @@ typedef struct beam_vm {
     uint32_t a_reverse;
     uint32_t a_member;
     uint32_t a_keyfind;
+    uint32_t a_keymember;
+    uint32_t a_keyreplace;
+    uint32_t a_keystore;
+    uint32_t a_append;
+    uint32_t a_flatten;
     uint32_t a_size;
     uint32_t a_rbt_cap;
     uint32_t a_clock_ns;
