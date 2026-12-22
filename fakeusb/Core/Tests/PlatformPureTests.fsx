@@ -3727,5 +3727,224 @@ check "w24 sim: usbClsBindSlot fails closed on post-configure disconnect and ski
     simBind 1 CC_SUCCESS false true = struct (1, false, false, false) &&
     simBind 1 CC_SUCCESS false false = struct (2, false, false, true))
 
+// ---- Wave 25: AHCI/HDA/NVMe/xHCI disconnect, reset-timeout, leak, and ring/bounds hardening ----
+let private hdaCorbRstOk (rp: int) (wantSet: bool) : bool =
+    rp <> 0xFFFF && not (isOnes32 rp) && ((rp &&& 0x8000) <> 0) = wantSet
+
+let private hdaSdSrstOk (ctl: int) (wantSet: bool) : bool =
+    ctl <> 0xFF && not (isOnes32 ctl) && ((ctl &&& 1) <> 0) = wantSet
+
+check "w25 source sync: ahciPortStart guards CR timeout and disconnect" (
+    containsBlock "os/ahci.fs" """let ahciPortStart (ps: KPtr) =
+    if ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us> = 0 then 0
+    else
+        let cmd = portR ps 0x18<regoff>
+        if isOnes32 cmd then 0
+        else
+            portW ps 0x18<regoff> (cmd ||| 0x10 ||| 1)
+            1""")
+
+check "w25 source sync: ahciRecover guards PxCMD/PxSCTL disconnect and checks ahciPortStart" (
+    containsBlock "os/ahci.fs" """    let cmd = portR ps 0x18<regoff>
+    let sctl = portR ps 0x2C<regoff>
+    if isOnes32 cmd || isOnes32 sctl then false
+    else
+        portW ps 0x18<regoff> (cmd ||| 0x10)
+        let ctl = sctl &&& ~~~0xF""" &&
+    containsBlock "os/ahci.fs" "        if ready then ahciPortStart ps = 1 else false")
+
+check "w25 source sync: ahciPortInit guards PxCMD disconnect and checks ahciPortStart" (
+    containsBlock "os/ahci.fs" """        let cmdInit = portR ps 0x18<regoff>
+        let identified =
+            if isOnes32 cmdInit then
+                ahciPortLog ps "controller disconnected during port init\n"
+                false""" &&
+    containsBlock "os/ahci.fs" """                        if ahciPortStart ps = 0 then
+                            ahciPortLog ps "port failed to start\n"
+                            false""" &&
+    containsBlock "os/ahci.fs" "            if not (isOnes32 cmdInit) && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unused port\"")
+
+check "w25 source sync: ahciSetupIrq guards GHC disconnect before and after msiProgram" (
+    containsBlock "os/ahci.fs" """        if isOnes32 (hbaR h 0x04<regoff>) then
+            ahciLog h "controller disconnected during IRQ setup\n"
+        else
+            let w = irqWaitAlloc ()
+            if msiProgram b (irqWaitVector w) (rtLapicId ()) then
+                let ghc = hbaR h 0x04<regoff>
+                if isOnes32 ghc then
+                    irqWaitFree w false |> ignore
+                    ahciLog h "controller disconnected during IRQ setup\n"
+                else
+                    pciIntxDisable b
+                    ahSet h AH_VEC (int w)
+                    hbaW h 0x08<regoff> (-1)
+                    hbaW h 0x04<regoff> (ghc ||| 2)""")
+
+check "w25 source sync: ahciInitHba guards CAP/VS/PI disconnect before and after reset" (
+    containsBlock "os/ahci.fs" """    let cap = hbaR h 0x00<regoff>
+    if isOnes32 cap then
+        ahciLog h "controller disconnected\n"
+        0""" &&
+    containsBlock "os/ahci.fs" """    let vs = hbaR h 0x10<regoff>
+    let pi0 = hbaR h 0x0C<regoff>
+    if isOnes32 vs || isOnes32 pi0 then
+        ahciLog h "controller disconnected\n"
+        0""" &&
+    containsBlock "os/ahci.fs" """        let pi = hbaR h 0x0C<regoff>
+        if isOnes32 pi then
+            ahciLog h "controller disconnected after reset\n"
+            0""")
+
+check "w25 source sync: ahciPowerRestore guards PxCMD and GHC disconnect" (
+    containsBlock "os/ahci.fs" """    let pcmd = portR ps 0x18<regoff>
+    if isOnes32 pcmd then kernelPanic "AHCI S3 controller disconnected"
+    portW ps 0x18<regoff> (pcmd ||| 0x6)""" &&
+    containsBlock "os/ahci.fs" """    let ghc = hbaR h 0x04<regoff>
+    if isOnes32 ghc then kernelPanic "AHCI S3 controller disconnected"
+    hbaW h 0x08<regoff> (-1)
+    hbaW h 0x04<regoff> (ghc ||| 2)""")
+
+check "w25 source sync: hdaCorbRstOk and hdaSetupCorbRirb timeout/disconnect guards" (
+    containsBlock "os/hda.fs" """let hdaCorbRstOk (rp: int) (wantSet: bool) : bool =
+    rp <> 0xFFFF && not (isOnes32 rp) && ((rp &&& 0x8000) <> 0) = wantSet""" &&
+    containsBlock "os/hda.fs" "        if not (hdaCorbRstOk rp true) then 0" &&
+    containsBlock "os/hda.fs" "            if not (hdaCorbRstOk rp false) then 0")
+
+check "w25 source sync: hdaSdSrstOk and stStart timeout/disconnect guards" (
+    containsBlock "os/hda.fs" """let hdaSdSrstOk (ctl: int) (wantSet: bool) : bool =
+    ctl <> 0xFF && not (isOnes32 ctl) && ((ctl &&& 1) <> 0) = wantSet""" &&
+    containsBlock "os/hda.fs" """    if regRd8 b sdCtl = 0xFF then
+        stFlushFill d s
+        -19""" &&
+    containsBlock "os/hda.fs" """    if not (hdaSdSrstOk ctl true) then
+        stFlushFill d s
+        if ctl = 0xFF then -19 else -110""" &&
+    containsBlock "os/hda.fs" """    if not (hdaSdSrstOk ctl false) then
+        stFlushFill d s
+        if ctl = 0xFF then -19 else -110""")
+
+check "w25 source sync: hdaWireInterrupt frees IrqWait on msiProgram failure and hdaProc guards hdaIntctl" (
+    containsBlock "os/hda.fs" """        if msiProgram b (irqWaitVector w) bspLapicId then
+            pciIntxDisable b
+            WaitIrq w
+        else
+            irqWaitFree w true |> ignore
+            Never""" &&
+    containsBlock "os/hda.fs" """        if not (isOnes32 (hdaR32 d hdaIntctl)) then
+            hdaW32 d hdaIntctl 0xC0000000""")
+
+check "w25 source sync: nvmeSubmit guards bs <= 0 and overflow-safe max transfer check" (
+    containsBlock "os/nvme.fs" """        let bs = kRd64 p (REQ_AUX * 1<bytes>)
+        if bs <= 0L || cnt < 1L || cnt > 65536L || cnt > int64 (ncGet c NC_MAXB) / bs then ok <- 0""")
+
+check "w25 source sync: usbMscBulk validates ring before single/multi-TRB submit" (
+    containsBlock "os/xhci.fs" """            let key = slot * 32 + dci
+            let ring = usbCeRing hc slot dci
+            if not (dmaBufValid ring) then
+                xhciFailSlot hc slot
+                XHCI_CC_GONE""")
+
+check "w25 pure: hdaCorbRstOk handles assert, deassert, timeout, and disconnect" (
+    hdaCorbRstOk 0x8000 true &&
+    not (hdaCorbRstOk 0x0000 true) &&
+    not (hdaCorbRstOk 0xFFFF true) &&
+    not (hdaCorbRstOk -1 true) &&
+    hdaCorbRstOk 0x0000 false &&
+    hdaCorbRstOk 0x0042 false &&
+    not (hdaCorbRstOk 0x8000 false) &&
+    not (hdaCorbRstOk 0xFFFF false) &&
+    not (hdaCorbRstOk -1 false))
+
+check "w25 pure: hdaSdSrstOk handles assert, deassert, timeout, and disconnect" (
+    hdaSdSrstOk 0x01 true &&
+    hdaSdSrstOk 0x1F true &&
+    not (hdaSdSrstOk 0x00 true) &&
+    not (hdaSdSrstOk 0xFF true) &&
+    not (hdaSdSrstOk -1 true) &&
+    hdaSdSrstOk 0x00 false &&
+    hdaSdSrstOk 0x1E false &&
+    not (hdaSdSrstOk 0x01 false) &&
+    not (hdaSdSrstOk 0xFF false) &&
+    not (hdaSdSrstOk -1 false))
+
+check "w25 sim: ahciRecover fails closed on PxCMD/PxSCTL disconnect or failed port start" (
+    let simRecover (cmd: int) (sctl: int) (linkOk: bool) (crCleared: bool) (cmdPost: int) =
+        if isOnes32 cmd || isOnes32 sctl then struct (false, false)
+        else
+            let wrote = true
+            let started = linkOk && crCleared && not (isOnes32 cmdPost)
+            struct (started, wrote)
+    simRecover -1 0 true true 0 = struct (false, false) &&
+    simRecover 0 -1 true true 0 = struct (false, false) &&
+    simRecover 0 0 false true 0 = struct (false, true) &&
+    simRecover 0 0 true false 0 = struct (false, true) &&
+    simRecover 0 0 true true -1 = struct (false, true) &&
+    simRecover 0 0 true true 0x10 = struct (true, true))
+
+check "w25 sim: ahciInitHba fails closed on CAP/VS/PI0/post-reset PI disconnect" (
+    let simInit (cap: int) (vs: int) (pi0: int) (resetOk: bool) (pi: int) =
+        if isOnes32 cap || isOnes32 vs || isOnes32 pi0 then 0
+        elif not resetOk || isOnes32 pi then 0
+        else 1
+    simInit -1 0x10301 1 true 1 = 0 &&
+    simInit 0x80000000 -1 1 true 1 = 0 &&
+    simInit 0x80000000 0x10301 -1 true 1 = 0 &&
+    simInit 0x80000000 0x10301 1 false 1 = 0 &&
+    simInit 0x80000000 0x10301 1 true -1 = 0 &&
+    simInit 0x80000000 0x10301 1 true 1 = 1)
+
+check "w25 sim: ahciSetupIrq avoids arming disconnected HBA and retains vector on post-MSI disconnect" (
+    // Returns (armedVec, freed, freedQuiesced)
+    let simIrq (ghcPre: int) (msiOk: bool) (ghcPost: int) =
+        if isOnes32 ghcPre then struct (false, false, false)
+        elif not msiOk then struct (false, true, true)
+        elif isOnes32 ghcPost then struct (false, true, false)
+        else struct (true, false, false)
+    simIrq -1 true 0 = struct (false, false, false) &&
+    simIrq 0x80000000 false 0 = struct (false, true, true) &&
+    simIrq 0x80000000 true -1 = struct (false, true, false) &&
+    simIrq 0x80000000 true 0x80000000 = struct (true, false, false))
+
+check "w25 sim: stStart returns -19 on disconnect and -110 on SRST timeout" (
+    let simStStart (ctl0: int) (ctlAssert: int) (ctlDeassert: int) =
+        if ctl0 = 0xFF then -19
+        elif not (hdaSdSrstOk ctlAssert true) then (if ctlAssert = 0xFF then -19 else -110)
+        elif not (hdaSdSrstOk ctlDeassert false) then (if ctlDeassert = 0xFF then -19 else -110)
+        else 0
+    simStStart 0xFF 1 0 = -19 &&
+    simStStart 0 0xFF 0 = -19 &&
+    simStStart 0 0 0 = -110 &&
+    simStStart 0 1 0xFF = -19 &&
+    simStStart 0 1 1 = -110 &&
+    simStStart 0 1 0 = 0)
+
+check "w25 sim: nvmeSubmit rejects non-positive block size and overflowing counts" (
+    let simBounds (maxb: int) (bs: int64) (cnt: int64) =
+        not (bs <= 0L || cnt < 1L || cnt > 65536L || cnt > int64 maxb / bs)
+    not (simBounds 131072 0L 1L) &&
+    not (simBounds 131072 -512L 1L) &&
+    not (simBounds 131072 512L 0L) &&
+    not (simBounds 131072 512L 65537L) &&
+    not (simBounds 131072 4096L 33L) &&
+    not (simBounds 131072 (1L <<< 60) 32L) &&
+    simBounds 131072 4096L 32L &&
+    simBounds 131072 512L 256L)
+
+check "w25 sim: usbMscBulk fails slot with XHCI_CC_GONE on null epCtx or invalid ring" (
+    let simMscSubmit (slotFailed: bool ref) (epCtxValid: bool) (ringValid: bool) : int =
+        if not epCtxValid || not ringValid then
+            slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let f1 = ref false
+    let r1 = simMscSubmit f1 false true
+    let f2 = ref false
+    let r2 = simMscSubmit f2 true false
+    let f3 = ref false
+    let r3 = simMscSubmit f3 true true
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = XHCI_CC_GONE && f2.Value &&
+    r3 = CC_SUCCESS && not f3.Value)
+
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
