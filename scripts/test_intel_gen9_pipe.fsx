@@ -109,7 +109,44 @@ check (struct (false, 0, 0)) (sklCalcWrpll 600000)
 
 // SKL 892-block DDB partitioning & WM encoding.
 check true (checkSklDdbWm ())
-printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM, routes, MST rejection, lane faults, dual-pipe route and HPD debounce"
+// Wave 3: multi-pipe 892-block DDB partitioning (4-block aligned + 8 cursor blocks).
+check true (checkSklDdbPartition ())
+// Wave 3: SKL_PCODE_CDCLK_CONTROL handshake & CDCLK_CTL encoding.
+check true (checkSklCdclk ())
+// Wave 3: SKL pre-ICL DDI_BUF_TRANS tables, signal levels & iboost programming.
+let btBank = Array.zeroCreate<int> (0x70000 / 4)
+check true (checkSklBufTrans btBank)
+// Exhaustive check: all valid (sku, kind, port, level) lookups match table bounds.
+for sku in 0..2 do
+    for kind in 0..2 do
+        for port in 0..4 do
+            let n = sklDdiBufTransCount sku kind port
+            if kind = 2 then check 11 n
+            elif kind = 0 then check 9 n
+            else check (if port = 0 || port = 4 then 10 else 9) n
+            for lv in 0..n-1 do
+                let struct (ok, _, _, ib) = sklDdiBufTransEntry sku kind port lv
+                check true ok
+                check true (sklValidIboost ib)
+            let struct (oob, _, _, _) = sklDdiBufTransEntry sku kind port n
+            check false oob
+            let struct (neg, _, _, _) = sklDdiBufTransEntry sku kind port -1
+            check false neg
+// Multi-pipe DDB fairness check across equal and asymmetric 1/2/3-pipe configs.
+for mask, w0, w1, w2, expected in
+    [ 1, 1920, 0, 0, [0, 884, 892]
+      3, 1920, 1920, 0, [0, 436, 444; 444, 884, 892]
+      3, 1920, 1280, 0, [0, 524, 532; 532, 884, 892]
+      7, 1920, 1920, 1920, [0, 288, 296; 296, 584, 592; 592, 884, 892]
+      7, 3840, 320, 320, [0, 740, 748; 748, 812, 820; 820, 884, 892] ] do
+    let mutable idx = 0
+    for p in 0..2 do
+        if (mask &&& (1 <<< p)) <> 0 then
+            let struct (ps, pe, cs, ce) = sklDdbPartition p mask w0 w1 w2
+            check expected.[idx] (ps, pe, ce)
+            check pe cs
+            idx <- idx + 1
+printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK handshake, DDI_BUF_TRANS, routes, MST rejection, lane faults, dual-pipe route and HPD debounce"
 
 if fsi.CommandLineArgs.Length > 1 then
     let mutable mn = 0

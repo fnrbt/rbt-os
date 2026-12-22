@@ -139,7 +139,7 @@ let mdDdbEnd : int[] = Array.zeroCreate 4
 // slices in proportion to their widths.
 let mdDdbCalc (p: int) (mask: int) =
     if mdHas featSklDdb = 1 then
-        let struct (ds, de) = IntelScanout.sklDdbAlloc p (mask &&& 7) mpW.[0] mpW.[1] mpW.[2]
+        let struct (ds, de) = IntelScanout.sklDdbPipeRange p (mask &&& 7) mpW.[0] mpW.[1] mpW.[2]
         mdDdbStart.[p] <- ds
         mdDdbEnd.[p] <- de
     else
@@ -317,8 +317,9 @@ let mdPlaneOff (p: int) =
     mdWaitVblank p
     intelWr ((regPlaneBufCfg p 0) * 1<regoff>) 0
     intelWr ((regCurBufCfg p) * 1<regoff>) 0
+    let wmLevels = if mdHas featSklDdb = 1 then 8 else 6
     let mutable l = 0
-    while l < 6 do
+    while l < wmLevels do
         intelWr ((regPlaneWm p 0 l) * 1<regoff>) 0
         l <- l + 1
     intelWr ((regPlaneWmTrans p 0) * 1<regoff>) 0
@@ -486,8 +487,12 @@ let mdEnsureCdclk (clk: int) (portClk: int) =
 let mdDdiBufOn (s: int) =
     let port = moPort s
     let v = if moIsDp s = 1 then (1 <<< 31) ||| ((moLanes.[s] - 1) <<< 1) else (1 <<< 31)
+    let emp =
+        if mdHas featSklBufTrans = 1 && moIsDp s = 1 then
+            (intelRd ((mdRegDdiBuf port) * 1<regoff>)) &&& IntelScanout.sklDdiBufEmpMask
+        else 0
     let tcb = mdPhyBufBits s
-    intelWr ((mdRegDdiBuf port) * 1<regoff>) (v ||| tcb)
+    intelWr ((mdRegDdiBuf port) * 1<regoff>) (v ||| emp ||| tcb)
     let _ = mdWait (mdRegDdiBuf port) (1 <<< 7) 0 600
     ()
 
@@ -502,6 +507,10 @@ let private mdDdiBufOff (s: int) (p: int) =
 
 let mdDpLinkUp (s: int) (p: int) (m: int) =
     intelWr ((regTr 0x60400 p) * 1<regoff>) (mdFuncCtl s m)
+    if mdHas featSklBufTrans = 1 then
+        let kind = if moKind.[s] = 4 then 1 else 0
+        let _ = IntelScanout.sklDdiBufTransPrepare (moPort s) mdSklSku kind 0 (fun r v -> intelWr (r * 1<regoff>) v)
+        ()
     mdApplyLevels s
     mdPowerUpLanes s moLanes.[s]
     mdTpCtl p 0

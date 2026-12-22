@@ -351,7 +351,21 @@ let mdSetLevelsCombo (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) 
 
 // PHY dispatch: slot s.
 let mdSetLevels (s: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
-    if mdPhyType s = phyDkl then tcSetLevels (mdPt s).Tc hdmi rate level
+    if mdHas featSklBufTrans = 1 then
+        let port = (mdPt s).Port
+        let kind = if hdmi = 1 then 2 elif edp = 1 then 1 else 0
+        let count = IntelScanout.sklDdiBufTransCount mdSklSku kind port
+        let lv =
+            if hdmi = 1 then IntelScanout.sklHdmiDefaultEntry
+            elif count > 0 && level >= count then count - 1
+            else level
+        let _ =
+            IntelScanout.sklDdiBufTransSetSignalLevels
+                port mdSklSku kind lanes lv 0
+                (fun r -> intelRd (r * 1<regoff>))
+                (fun r v -> intelWr (r * 1<regoff>) v)
+        ()
+    elif mdPhyType s = phyDkl then tcSetLevels (mdPt s).Tc hdmi rate level
     elif mdPhyType s = phySnps then snpsSetLevels (mdPt s).Phy hdmi level
     else mdSetLevelsCombo (mdPt s).Phy hdmi edp rate lanes level
 

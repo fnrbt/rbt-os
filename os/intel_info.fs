@@ -50,6 +50,7 @@ let featDbufDg2 = 1 <<< 15           // dg2_allowed_dbufs slice map
 let featSklDpll = 1 <<< 16           // SKL/KBL shared DPLL0..3 (LCPLL1/2, WRPLL1/2, DPLL_CTRL1/2)
 let featSklDdb = 1 <<< 17            // SKL/KBL single-slice 892-block DDB
 let featSklCdclk = 1 <<< 18          // SKL/KBL CDCLK_CTL freq select (bits 27:26)
+let featSklBufTrans = 1 <<< 19       // SKL/KBL pre-ICL DDI_BUF_TRANS + DISPIO_CR_TX_BMU_CR0 iboost
 
 // One output slot (connector) of a platform.
 type PortInfo =
@@ -102,3 +103,4 @@ type DispInfo =
 // dispatch is a match on the port's PHY type in one place per operation
 // (intel_pll.fs / intel_modeset.fs), not a closure table.
 let mutable mdPlatIdx = -1
+let mutable mdSklSku = 0
