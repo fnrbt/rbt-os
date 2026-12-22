@@ -10,7 +10,11 @@
  *   - Step budget & GC slot reclamation + coalescing free-list arena stress test
  *   - Wave 2: anewarray/aastore/aaload, checkcast/instanceof, tableswitch/lookupswitch,
  *     swap/dup2, and malformed switch/anewarray negative tests
- *   - Malformed .class parser rejection (11 negative fixtures + oversized class)
+ *   - Wave 3: interfaces (interfaces[], InterfaceMethodref, invokeinterface, default methods,
+ *     AbstractMethodError/IncompatibleClassChangeError/NullPointerException, interface
+ *     checkcast/instanceof/covariant arrays), i2l/l2i/bitwise/shifts, ldc class literals,
+ *     String length/charAt/equals, and malformed interfaces[]/InterfaceMethodref tests
+ *   - Malformed .class parser rejection (23 negative fixtures + oversized class)
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -115,8 +119,20 @@ static void test_malformed_classes(void) {
         { "LongSlotRef",  g_bad_LongSlotRef,  sizeof(g_bad_LongSlotRef) },
         { "BadCpIndex",   g_bad_BadCpIndex,   sizeof(g_bad_BadCpIndex) },
         { "TrailingByte", g_bad_TrailingByte, sizeof(g_bad_TrailingByte) },
-        { "BadExcRange",  g_bad_BadExcRange,  sizeof(g_bad_BadExcRange) },
-        { "BadMaxStack",  g_bad_BadMaxStack,  sizeof(g_bad_BadMaxStack) },
+        { "BadExcRange",      g_bad_BadExcRange,      sizeof(g_bad_BadExcRange) },
+        { "BadMaxStack",      g_bad_BadMaxStack,      sizeof(g_bad_BadMaxStack) },
+        { "BadIfaceIndex",    g_bad_BadIfaceIndex,    sizeof(g_bad_BadIfaceIndex) },
+        { "BadIfaceOob",      g_bad_BadIfaceOob,      sizeof(g_bad_BadIfaceOob) },
+        { "BadIfaceSelf",     g_bad_BadIfaceSelf,     sizeof(g_bad_BadIfaceSelf) },
+        { "BadIfaceDup",      g_bad_BadIfaceDup,      sizeof(g_bad_BadIfaceDup) },
+        { "BadIfaceArray",    g_bad_BadIfaceArray,    sizeof(g_bad_BadIfaceArray) },
+        { "BadIfaceTrunc",    g_bad_BadIfaceTrunc,    sizeof(g_bad_BadIfaceTrunc) },
+        { "BadIfaceFlags",    g_bad_BadIfaceFlags,    sizeof(g_bad_BadIfaceFlags) },
+        { "BadIfaceRefClass", g_bad_BadIfaceRefClass, sizeof(g_bad_BadIfaceRefClass) },
+        { "BadIfaceRefNat",   g_bad_BadIfaceRefNat,   sizeof(g_bad_BadIfaceRefNat) },
+        { "BadIfaceRefDesc",  g_bad_BadIfaceRefDesc,  sizeof(g_bad_BadIfaceRefDesc) },
+        { "BadIfaceRefInit",  g_bad_BadIfaceRefInit,  sizeof(g_bad_BadIfaceRefInit) },
+        { "BadIfaceRefArray", g_bad_BadIfaceRefArray, sizeof(g_bad_BadIfaceRefArray) },
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -141,6 +157,25 @@ static void test_malformed_classes(void) {
     jvm_arena_init(&arena, arena_buf, sizeof(arena_buf));
     CHECK(jvm_class_parse(&arena, g_bad_TruncHeader, sizeof(g_bad_TruncHeader), &cls) == JVM_ERR_TRUNCATED,
           "truncated header yields JVM_ERR_TRUNCATED");
+    /* Specific status checks for malformed interfaces[] / InterfaceMethodref. */
+    jvm_arena_init(&arena, arena_buf, sizeof(arena_buf));
+    CHECK(jvm_class_parse(&arena, g_bad_BadIfaceIndex, sizeof(g_bad_BadIfaceIndex), &cls) == JVM_ERR_BAD_CP_INDEX,
+          "bad interface CP tag yields JVM_ERR_BAD_CP_INDEX");
+    jvm_arena_init(&arena, arena_buf, sizeof(arena_buf));
+    CHECK(jvm_class_parse(&arena, g_bad_BadIfaceOob, sizeof(g_bad_BadIfaceOob), &cls) == JVM_ERR_BAD_CP_INDEX,
+          "out-of-bounds interface index yields JVM_ERR_BAD_CP_INDEX");
+    jvm_arena_init(&arena, arena_buf, sizeof(arena_buf));
+    CHECK(jvm_class_parse(&arena, g_bad_BadIfaceTrunc, sizeof(g_bad_BadIfaceTrunc), &cls) == JVM_ERR_TRUNCATED,
+          "truncated interfaces[] yields JVM_ERR_TRUNCATED");
+    jvm_arena_init(&arena, arena_buf, sizeof(arena_buf));
+    CHECK(jvm_class_parse(&arena, g_bad_BadIfaceSelf, sizeof(g_bad_BadIfaceSelf), &cls) == JVM_ERR_BAD_CLASS,
+          "self-implementing interface yields JVM_ERR_BAD_CLASS");
+    jvm_arena_init(&arena, arena_buf, sizeof(arena_buf));
+    CHECK(jvm_class_parse(&arena, g_bad_BadIfaceDup, sizeof(g_bad_BadIfaceDup), &cls) == JVM_ERR_BAD_CLASS,
+          "duplicate interface entry yields JVM_ERR_BAD_CLASS");
+    jvm_arena_init(&arena, arena_buf, sizeof(arena_buf));
+    CHECK(jvm_class_parse(&arena, g_bad_BadIfaceRefDesc, sizeof(g_bad_BadIfaceRefDesc), &cls) == JVM_ERR_BAD_DESC,
+          "bad InterfaceMethodref descriptor yields JVM_ERR_BAD_DESC");
     /* Descriptor validation. */
     CHECK(jvm_parse_method_desc((const uint8_t *)"(II)I", 5U, NULL, NULL, NULL) == JVM_OK,
           "valid method descriptor accepted");
@@ -461,6 +496,113 @@ int main(void) {
             free(small_buf);
         }
     }
+
+    /* 12. Wave 3: interfaces, invokeinterface, i2l/l2i, bitwise/shifts,
+     *     ldc class literals, String helpers, and negative tests. */
+    static jvm_class_t c_biface, c_siface, c_eiface;
+    static jvm_class_t c_impla, c_implb, c_implbc, c_incomp, c_absm, c_unrel;
+    static jvm_class_t c_w3, c_w3_bad;
+    CHECK(load_class(&vm, &c_biface, g_class_BaseIface, sizeof(g_class_BaseIface)) == 0, "load BaseIface");
+    CHECK(load_class(&vm, &c_siface, g_class_SubIface, sizeof(g_class_SubIface)) == 0, "load SubIface");
+    CHECK(load_class(&vm, &c_eiface, g_class_ExtraIface, sizeof(g_class_ExtraIface)) == 0, "load ExtraIface");
+    CHECK(load_class(&vm, &c_impla, g_class_ImplA, sizeof(g_class_ImplA)) == 0, "load ImplA");
+    CHECK(load_class(&vm, &c_implb, g_class_ImplB, sizeof(g_class_ImplB)) == 0, "load ImplB");
+    CHECK(load_class(&vm, &c_implbc, g_class_ImplBChild, sizeof(g_class_ImplBChild)) == 0, "load ImplBChild");
+    CHECK(load_class(&vm, &c_incomp, g_class_IncompleteImpl, sizeof(g_class_IncompleteImpl)) == 0, "load IncompleteImpl");
+    CHECK(load_class(&vm, &c_absm, g_class_AbstractMethodImpl, sizeof(g_class_AbstractMethodImpl)) == 0, "load AbstractMethodImpl");
+    CHECK(load_class(&vm, &c_unrel, g_class_UnrelatedClass, sizeof(g_class_UnrelatedClass)) == 0, "load UnrelatedClass");
+    CHECK(load_class(&vm, &c_w3, g_class_Wave3Test, sizeof(g_class_Wave3Test)) == 0, "load Wave3Test");
+    CHECK(load_class(&vm, &c_w3_bad, g_class_Wave3BadOps, sizeof(g_class_Wave3BadOps)) == 0, "load Wave3BadOps");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceDispatch", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1291,
+          "Wave3Test.interfaceDispatch() == 1291");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceCastAndInstanceof", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave3Test.interfaceCastAndInstanceof() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceNullCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "invokeinterface on null catches NullPointerException");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceAbstractMissingCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "invokeinterface missing impl catches AbstractMethodError");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceAbstractDeclCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "invokeinterface abstract decl catches IncompatibleClassChangeError");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceNotImplCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "invokeinterface non-implementing class catches IncompatibleClassChangeError");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceOnClassCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "invokeinterface targeting non-interface class catches IncompatibleClassChangeError");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceUncaughtNpe", "()V", NULL, 0, NULL);
+    CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+          strcmp(vm.last_exception, "java/lang/NullPointerException") == 0,
+          "uncaught invokeinterface NPE propagates cleanly");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceUncaughtAme", "()V", NULL, 0, NULL);
+    CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+          strcmp(vm.last_exception, "java/lang/AbstractMethodError") == 0,
+          "uncaught invokeinterface AbstractMethodError propagates cleanly");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "interfaceUncaughtIcce", "()V", NULL, 0, NULL);
+    CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+          strcmp(vm.last_exception, "java/lang/IncompatibleClassChangeError") == 0,
+          "uncaught invokeinterface IncompatibleClassChangeError propagates cleanly");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "bitwiseAndConvTest", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave3Test.bitwiseAndConvTest() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "longBitwiseTest", "()J", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.kind == JVM_VAL_LONG && ret.v.l == 0x1000000123456788LL,
+          "Wave3Test.longBitwiseTest() == 0x1000000123456788L");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "ldcClassLiteralTest", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave3Test.ldcClassLiteralTest() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "ldcClassDeniedAmbient", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 3,
+          "Wave3Test.ldcClassDeniedAmbient() == 3");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "stringHelpersTest", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave3Test.stringHelpersTest() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "stringCharAtOobCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 7,
+          "Wave3Test.stringCharAtOobCaught() == 7");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave3Test", "stringNullCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 7,
+          "Wave3Test.stringNullCaught() == 7");
+
+    /* Wave 3 malformed invokeinterface / ldc negative tests. */
+    struct { const char *name; jvm_status_t want; } w3_bad_ops[] = {
+        { "invokeIfaceBadZero",    JVM_ERR_VERIFY },
+        { "invokeIfaceZeroCount",  JVM_ERR_VERIFY },
+        { "invokeIfaceBadCount",   JVM_ERR_VERIFY },
+        { "invokeIfaceWrongCpTag", JVM_ERR_BAD_CP_INDEX },
+        { "invokeIfaceUnknown",    JVM_ERR_NOT_FOUND },
+        { "ldcBadClassDesc",       JVM_ERR_VERIFY },
+        { "ldcUnknownClass",       JVM_ERR_NOT_FOUND },
+    };
+    for (size_t i = 0; i < sizeof(w3_bad_ops) / sizeof(w3_bad_ops[0]); i++) {
+        char msg[128];
+        rc = jvm_vm_invoke_static(&vm, "Wave3BadOps", w3_bad_ops[i].name, "()V", NULL, 0, NULL);
+        snprintf(msg, sizeof(msg), "Wave3BadOps.%s rejected with %d", w3_bad_ops[i].name, (int)w3_bad_ops[i].want);
+        CHECK(rc == w3_bad_ops[i].want, msg);
+    }
+
+    (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
     printf("Results: %d passed, %d failed\n", g_pass, g_fail);
