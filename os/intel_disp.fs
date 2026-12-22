@@ -103,8 +103,11 @@ let mdWellOff (reg: int) (idx: int) =
 // SKL_FUSE_STATUS: PG0 distributed bit 27, PGn bit 27-n; PW_1 = PG1.
 let mdWaitFusePg (pg: int) = mdWait regFuse (mdBit (27 - pg)) (mdBit (27 - pg)) 1000
 
-// Well idx of a pipe's well (pipe A has none on display 12: it is in PW_1).
-let mdPipeWell (pipe: int) = mdPipeWellBase () + pipe
+// Well idx of a pipe's well (pipe A has none on display 12: it is in PW_1;
+// SKL puts both pipes B and C in PW_2).
+let mdPipeWell (pipe: int) =
+    if (mdI ()).PowerWells = pwSkl then 1
+    else mdPipeWellBase () + pipe
 
 let mdPipeWellOn (pipe: int) =
     if mdPipeAInPg1 () = 1 && pipe = 0 then 1
@@ -237,8 +240,11 @@ let mdCd2x (vco: int) (cdclk: int) =
     if d >= 8 then 3 elif d >= 4 then 2 elif d >= 3 then 1 else 0
 
 let mdCdclkCtl (vco: int) (cdclk: int) =
-    let cd2x = if mdHas featCdclkSquash = 1 then 0 else mdCd2x vco cdclk
-    (7 <<< 19) ||| (cd2x <<< 22) ||| ((cdclk - 1000) / 500)
+    if mdHas featSklCdclk = 1 then
+        ((mdCdclkRatio cdclk) <<< 26) ||| ((cdclk - 1000) / 500)
+    else
+        let cd2x = if mdHas featCdclkSquash = 1 then 0 else mdCd2x vco cdclk
+        (7 <<< 19) ||| (cd2x <<< 22) ||| ((cdclk - 1000) / 500)
 
 // CDCLK squash (dg2_cdclk_squash_program): CDCLK_SQUASH_CTL = enable (31) |
 // window size 0xF (27:24) | waveform, or 0 for none.
@@ -295,6 +301,9 @@ let mdLogCdclk (what: string) =
 // Program `cdclk` (kHz): PCU prepare, PLL (crawl on ADL-P when already
 // running, else off/on), CDCLK_CTL, PCU voltage level.
 let mdSetCdclk (cdclk: int) (minVolt: int) =
+    if mdHas featSklCdclk = 1 then
+        putS "[MODESET] SKL CDCLK change skipped (LCPLL1 owned by firmware)\n"
+    else
     let ratio = mdCdclkRatio cdclk
     let volt = gpuMax minVolt (mdVoltageOf cdclk)
     let ready = if mdHas featNoPcodeCdclk = 1 then 1 else mdPcodeCdclkPrepare ()
@@ -321,6 +330,15 @@ let mdSetCdclk (cdclk: int) (minVolt: int) =
 
 // Current state, as left by firmware (or 0).
 let mdReadCdclk () =
+    if mdHas featSklCdclk = 1 then
+        if (intelRd (0x6C060 * 1<regoff>)) &&& 1 <> 0 then
+            let sel = ((intelRd (mdRegCdclkCtl * 1<regoff>)) >>> 26) &&& 3
+            mdCdclkVco <- 8100000
+            mdCdclk <- if sel = 0 then 337500 elif sel = 1 then 450000 elif sel = 2 then 540000 else 675000
+        else
+            mdCdclkVco <- 0
+            mdCdclk <- 0
+    else
     let pll = intelRd (regCdclkPll * 1<regoff>)
     if pll &&& (mdBit 30) <> 0 then
         mdCdclkVco <- (pll &&& 0xFF) * mdRefKHz
@@ -433,13 +451,14 @@ let mdWellAndFuse (idx: int) =
 
 let mdPipeWellsOn () =
     let mutable ok = mdWellAndFuse 1
-    let i = mdI ()
-    let lo = mdPipeWellBase () + mdPipeAInPg1 ()
-    let mutable idx = lo
-    while idx < lo + (i.Pipes - mdPipeAInPg1 ()) do
-        let r = mdWellAndFuse idx
-        ok <- ok &&& r
-        idx <- idx + 1
+    if (mdI ()).PowerWells <> pwSkl then
+        let i = mdI ()
+        let lo = mdPipeWellBase () + mdPipeAInPg1 ()
+        let mutable idx = lo
+        while idx < lo + (i.Pipes - mdPipeAInPg1 ()) do
+            let r = mdWellAndFuse idx
+            ok <- ok &&& r
+            idx <- idx + 1
     ok
 
 let mdCoreInit (minCdclk: int) =

@@ -138,6 +138,11 @@ let mdDdbEnd : int[] = Array.zeroCreate 4
 // Slice range minus the MBUS offset, split among the pipes sharing the
 // slices in proportion to their widths.
 let mdDdbCalc (p: int) (mask: int) =
+    if mdHas featSklDdb = 1 then
+        let struct (ds, de) = IntelScanout.sklDdbAlloc p (mask &&& 7) mpW.[0] mpW.[1] mpW.[2]
+        mdDdbStart.[p] <- ds
+        mdDdbEnd.[p] <- de
+    else
     let sl = mdPipeSlices p mask
     let rs = (mdLowBit sl) * 1024
     let re = ((mdHighBit sl) + 1) * 1024
@@ -157,6 +162,8 @@ let mdDdbCalc (p: int) (mask: int) =
     mdDdbEnd.[p] <- rs - mbus + size * (ws + mpW.[p]) / gpuMax 1 wt
 
 let mdSlicesNeeded (mask: int) =
+    if mdHas featSklDdb = 1 then 1
+    else
     let mutable m = 1
     let mutable p = 0
     while p < 4 do
@@ -169,6 +176,18 @@ let mdSlicesNeeded (mask: int) =
 let mdWmBlocks (w: int) = (w * 4 + 511) / 512 + 1
 
 let mdPlaneWm (p: int) =
+    if mdHas featSklDdb = 1 then
+        let alloc = gpuMax 0 (mdDdbEnd.[p] - mdDdbStart.[p] - IntelScanout.sklCursorBlocks)
+        let b = IntelScanout.sklWmBlocks mpW.[p] mpClk.[p] 0
+        let v = IntelScanout.sklWmEncode true 1 b alloc
+        intelWr ((regPlaneWm p 0 0) * 1<regoff>) v
+        let mutable l = 1
+        while l < 8 do
+            intelWr ((regPlaneWm p 0 l) * 1<regoff>) 0
+            l <- l + 1
+        let tv = IntelScanout.sklWmEncode true 1 (b + 14) alloc
+        intelWr ((regPlaneWmTrans p 0) * 1<regoff>) tv
+    else
     let b = mdWmBlocks mpW.[p]
     let v = (1 <<< 14) ||| b
     intelWr ((regPlaneWm p 0 0) * 1<regoff>) ((1 <<< 31) ||| v)
@@ -185,6 +204,13 @@ let mdBufCfg (s: int) (e: int) = s ||| ((e - 1) <<< 16)
 
 let mdWriteDdb (p: int) =
     let e = mdDdbEnd.[p]
+    if mdHas featSklDdb = 1 then
+        let pb = IntelScanout.sklBufCfg mdDdbStart.[p] (e - IntelScanout.sklCursorBlocks)
+        let cb = IntelScanout.sklBufCfg (e - IntelScanout.sklCursorBlocks) e
+        if pb >= 0 && cb >= 0 then
+            intelWr ((regPlaneBufCfg p 0) * 1<regoff>) pb
+            intelWr ((regCurBufCfg p) * 1<regoff>) cb
+    else
     intelWr ((regPlaneBufCfg p 0) * 1<regoff>) (mdBufCfg mdDdbStart.[p] (e - 8))
     intelWr ((regCurBufCfg p) * 1<regoff>) (mdBufCfg (e - 8) e)
 
@@ -334,7 +360,7 @@ let mdCscLimited (p: int) =
 
 let mdPipeSetup (s: int) (p: int) (m: int) =
     intelWr ((regPipeSrc p) * 1<regoff>) (((mpW.[p] - 1) <<< 16) ||| (mpH.[p] - 1))
-    intelWr ((regPipeMisc p) * 1<regoff>) 0x00800100                       // HDR precision, rounding trunc, 8 bpc
+    intelWr ((regPipeMisc p) * 1<regoff>) (if mdHas featSklDdb = 1 then IntelScanout.sklPipeMisc 8 false else 0x00800100) // HDR precision, rounding trunc, 8 bpc
     mdTimings s p m
     if moLimited.[s] = 1 then mdCscLimited p else intelWr ((regCsc p 0x28) * 1<regoff>) 0
     let lt = (mdModeAt s m mfHtot * 8000 + mpClk.[p] - 1) / mpClk.[p]

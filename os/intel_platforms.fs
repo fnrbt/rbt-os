@@ -197,7 +197,37 @@ let mdTglInfo (name: string) (hbr2: int[]) =
 let mdTglUyInfo = mdTglInfo "TGL-U/Y" mdTransTglUyDpHbr2
 let mdTglHInfo = mdTglInfo "TGL-H" mdTransTglDpHbr2
 
-let mdPlatforms : DispInfo[] = [| mdAdlsInfo; mdAdlpInfo; mdDg2Info; mdTglUyInfo; mdTglHInfo |]
+// Skylake / Kaby Lake / Coffee Lake / Comet Lake (display 9, SPT/KBP PCH):
+// 3 pipes (A in PW_1, B/C in PW_2); DDI A (eDP) + B/C/D; single 892-block
+// DBUF slice; fixed 24 MHz refclk; DPLL0..3 (LCPLL1/2 + WRPLL1/2);
+// TRANS_CLK_SEL uses bits 31:29 = (port + 1) << 29 = ((port + 1) * 2) << 28;
+// GMBUS pins: DPB=5, DPC=4, DPD=6.
+[<Immutable>]
+let mdSklCdclk24 : int[] = [| 337500; 0; 450000; 1; 540000; 2; 675000; 3 |]
+
+let mdSklPort (port: int) (sdeBit: int) (pin: int) (transClk: int) =
+    { Port = port; Phy = port; PhyType = phyCombo; Tc = -1; SdeBit = sdeBit
+      HpdCtl = 0; HpdShift = 0; GmbusPin = pin; Label = 0; TransClk = transClk }
+
+let mdSklInfo =
+    { Name = "SKL/KBL"; DisplayVer = 9; Pipes = 3
+      Ports =
+        [| mdSklPort 0 24 0 0
+           mdSklPort 1 21 5 4
+           mdSklPort 2 22 4 6
+           mdSklPort 3 23 6 8 |]
+      PowerWells = pwSkl; HasTypeC = 0; TcFlavor = tcfNone
+      IsDgfx = 0; HasEdp = 1; RefKHz = 24000
+      ComboPhys = 0; PhyMiscMask = 0; PhyMasterMask = 0
+      DbufSlices = 1; DbufTracker = 0
+      Cdclk19 = mdSklCdclk24; Cdclk24 = mdSklCdclk24; Cdclk38 = mdSklCdclk24
+      CdclkSquash = mdNoSquash
+      PllCount = 4; DpclkaHiPhy = 99; DpclkaMod = 99
+      TransDpHbr = mdTransTglDpHbr; TransDpHbr2 = mdTransTglDpHbr; TransHdmi = mdTransHdmi
+      PipeChicken = 0
+      Feat = featSklDpll ||| featSklDdb ||| featSklCdclk }
+
+let mdPlatforms : DispInfo[] = [| mdAdlsInfo; mdAdlpInfo; mdDg2Info; mdTglUyInfo; mdTglHInfo; mdSklInfo |]
 
 let mdI () = mdPlatforms.[mdPlatIdx]
 let mdHas (f: int) = if ((mdI ()).Feat &&& f) <> 0 then 1 else 0
@@ -205,8 +235,8 @@ let mdPt (s: int) = (mdI ()).Ports.[s]
 let mdPhyType (s: int) = (mdPt s).PhyType
 
 // Power-well layout queries.
-let mdPipeAInPg1 () = if (mdI ()).PowerWells = pwTgl then 1 else 0
-let mdPipeWellBase () = if (mdI ()).PowerWells = pwTgl then 1 else 5
+let mdPipeAInPg1 () = if (mdI ()).PowerWells = pwTgl || (mdI ()).PowerWells = pwSkl then 1 else 0
+let mdPipeWellBase () = if (mdI ()).PowerWells = pwTgl || (mdI ()).PowerWells = pwSkl then 1 else 5
 
 // PCI id -> platform index.  (intelIsDisplay13Id: the ADL-P / RPL-P ids.)
 // DG2: INTEL_DG2_G10/G11/G12_IDS (0x56xx) and ATS-M (0x56C0..0x56C2).
@@ -219,11 +249,19 @@ let mdIsTglHId (did: int) =
     let lo = did &&& 0xFF
     if mdIsTglId did = 1 && (lo = 0x60 || lo = 0x68 || lo = 0x70) then 1 else 0
 
+// SKL/KBL/CFL/WHL/CML (gen 9 excluding BXT/GLK).
+let mdIsSklId (did: int) =
+    if IntelScanout.generation did = 9 then
+        let hi = (did >>> 8) &&& 0xFF
+        if hi = 0x19 || hi = 0x59 || hi = 0x3E || hi = 0x9B || did = 0x87C0 || did = 0x87CA then 1 else 0
+    else 0
+
 let mdPlatformOf (did: int) =
     if mdIsDg2Id did = 1 then 2
     elif mdIsTglHId did = 1 then 4
     elif mdIsTglId did = 1 then 3
     elif intelIsDisplay13Id did = 1 then 1
+    elif mdIsSklId did = 1 then 5
     else 0
 
 let mdInfoInit (did: int) =

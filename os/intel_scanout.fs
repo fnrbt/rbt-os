@@ -245,13 +245,226 @@ let setPchPanel panel pct read (write: int -> int -> unit) (delay: int -> unit) 
     if ok then panel.Gated <- gated
     ok
 
-// i915 intel_link_compute_m_n, RGB 8 bpc, SST, 8b/10b. For a link that
+// i915 intel_link_compute_m_n, RGB 6 or 8 bpc, SST, 8b/10b. For a link that
 // fits, reducing the fixed data N from 2^27 to 24 bits always takes four
 // shifts. Integer truncation commutes with these shifts.
-let dpMn24 (clock: int) (rate: int) (lanes: int) =
-    let dataM = int (int64 clock * 3L * 0x800000L / int64 (rate * lanes))
+let dpMnBpc (clock: int) (rate: int) (lanes: int) (bpc: int) =
+    let bpp = bpc * 3
+    let dataM = int (int64 clock * int64 bpp * 0x800000L / int64 (rate * lanes * 8))
     let linkM = int (int64 clock * 0x80000L / int64 rate)
     struct ((63 <<< 25) ||| dataM, 0x800000, linkM, 0x80000)
+
+let dpMn24 (clock: int) (rate: int) (lanes: int) = dpMnBpc clock rate lanes 8
+
+// EDID 1.3/1.4 digital panel color depth (byte 19 revision, byte 20 input def).
+// Returns 6 for EDID 1.4 6 bpc panels, 8 for EDID 1.3 or 8+/undefined digital
+// panels, and 0 for analog inputs.
+let edidBpc rev inputDef =
+    if inputDef &&& 0x80 = 0 then 0
+    elif rev < 4 then 8
+    elif inputDef &&& 0x70 = 0x10 then 6
+    else 8
+
+// SKL/KBL PIPE_MISC (0x70030): bits 7:5 BPC (0=8, 2=6), bit 4 dither enable,
+// bits 3:2 dither type (0=spatial). Returns -1 for unsupported bpc.
+let sklPipeMisc bpc dither =
+    if bpc <> 6 && bpc <> 8 then -1
+    else
+        (if bpc = 6 then 2 <<< 5 else 0) ||| (if dither then 1 <<< 4 else 0)
+
+// DP TRANS_MSA_MISC (t + 0x410): bit 0 sync clock, bits 7:5 BPC (0=6, 1=8).
+// Returns -1 for unsupported bpc.
+let sklMsaMisc bpc =
+    if bpc = 8 then 0x21
+    elif bpc = 6 then 0x01
+    else -1
+
+// SKL/KBL shared DPLL0..3 registers and encodings (Intel SKL PRM Vol 2c,
+// Linux i915 intel_dpll_mgr.c). DPLL0 (LCPLL1) feeds CDCLK/eDP; DPLL1 is
+// LCPLL2; DPLL2/3 are WRPLL1/2 (CFGCR1/2 exist for DPLL1..3 only).
+let sklDpllCtlReg pll =
+    match pll with
+    | 0 -> 0x46010
+    | 1 -> 0x46014
+    | 2 -> 0x46040
+    | 3 -> 0x46044
+    | _ -> -1
+
+let sklDpllCfgcr1Reg pll =
+    if pll >= 1 && pll <= 3 then 0x6C040 + (pll - 1) * 8 else -1
+
+let sklDpllCfgcr2Reg pll =
+    if pll >= 1 && pll <= 3 then 0x6C044 + (pll - 1) * 8 else -1
+
+let sklDpLinkRateCode rateKHz =
+    match rateKHz with
+    | 540000 -> 0
+    | 270000 -> 1
+    | 162000 -> 2
+    | 324000 -> 3
+    | 216000 -> 4
+    | 432000 -> 5
+    | _ -> -1
+
+let sklDpllCtrl1Mask pll =
+    if pll >= 0 && pll <= 3 then 0x3F <<< (pll * 6) else 0
+
+let sklDpllCtrl1Dp pll rateKHz ssc =
+    let code = sklDpLinkRateCode rateKHz
+    if pll < 0 || pll > 3 || code < 0 then -1
+    else (1 ||| (code <<< 1) ||| (if ssc then 16 else 0)) <<< (pll * 6)
+
+// HDMI cannot use DPLL0 (it drives CDCLK as LCPLL1).
+let sklDpllCtrl1Hdmi pll =
+    if pll < 1 || pll > 3 then -1
+    else (1 ||| 32) <<< (pll * 6)
+
+let sklDpllCtrl2Mask port =
+    if port >= 0 && port <= 4 then (7 <<< (port * 3)) ||| (1 <<< (15 + port)) else 0
+
+let sklDpllCtrl2Port port pll =
+    if port < 0 || port > 4 || pll < 0 || pll > 3 then -1
+    else (1 ||| (pll <<< 1)) <<< (port * 3)
+
+// SKL WRPLL calculation (i915 skl_ddi_calculate_wrpll, 24 MHz reference).
+// Searches even dividers first, falling back to odd dividers if none fits
+// within [-6%, +1%] of central frequency (8.4, 9.0, 9.6 GHz).
+let private sklWrpllCentralFreqs : int64[] = [| 8400000000L; 9000000000L; 9600000000L |]
+let private sklWrpllEvenDivs : int[] =
+    [| 4; 6; 8; 10; 12; 14; 16; 18; 20; 24; 28; 30; 32; 36; 40; 42; 44; 48
+       52; 54; 56; 60; 64; 66; 68; 70; 72; 76; 78; 80; 84; 88; 90; 92; 96; 98 |]
+let private sklWrpllOddDivs : int[] = [| 3; 5; 7; 9; 15; 21; 35 |]
+
+let private sklWrpllFactor p =
+    if p % 2 = 0 then
+        if p = 2 then struct (1, 1, 2)
+        elif p % 4 = 0 then struct (2, p / 4, 2)
+        elif p % 6 = 0 then struct (3, p / 6, 2)
+        elif p % 5 = 0 then struct (2, p / 10, 5)
+        else struct (7, p / 14, 2)
+    elif p = 3 then struct (3, 1, 1)
+    elif p = 5 then struct (1, 1, 5)
+    elif p = 7 then struct (7, 1, 1)
+    elif p % 5 = 0 then struct (p / 5, 1, 5)
+    else struct (p / 3, 1, 3)
+
+let private sklWrpllSearch (afe: int64) (divs: int[]) =
+    let mutable bestP = 0
+    let mutable bestCentral = 0L
+    let mutable bestDev = 10000L
+    for i = 0 to 2 do
+        let central = sklWrpllCentralFreqs.[i]
+        for j = 0 to divs.Length - 1 do
+            let p = divs.[j]
+            let dco = afe * int64 p
+            if dco >= central then
+                let dev = ((dco - central) * 10000L) / central
+                if dev < 100L && dev < bestDev then
+                    bestDev <- dev
+                    bestP <- p
+                    bestCentral <- central
+            else
+                let dev = ((central - dco) * 10000L) / central
+                if dev < 600L && dev < bestDev then
+                    bestDev <- dev
+                    bestP <- p
+                    bestCentral <- central
+    struct (bestP, bestCentral)
+
+let sklCalcWrpll (portClockKHz: int) =
+    if portClockKHz < 25000 || portClockKHz > 594000 then struct (false, 0, 0)
+    else
+        let afe = int64 portClockKHz * 5000L
+        let struct (evenP, evenCentral) = sklWrpllSearch afe sklWrpllEvenDivs
+        let struct (bestP, bestCentral) =
+            if evenP > 0 then struct (evenP, evenCentral)
+            else sklWrpllSearch afe sklWrpllOddDivs
+        if bestP = 0 then struct (false, 0, 0)
+        else
+            let struct (p0, p1, p2) = sklWrpllFactor bestP
+            let dco = afe * int64 bestP
+            let dcoInt = int (dco / 24000000L)
+            let dcoFrac = int (((dco % 24000000L) * 32768L) / 24000000L)
+            let centralCode = if bestCentral = 9600000000L then 0 elif bestCentral = 9000000000L then 1 else 3
+            let pdivCode = if p0 = 1 then 0 elif p0 = 2 then 1 elif p0 = 3 then 2 else 4
+            let kdivCode = if p2 = 5 then 0 elif p2 = 2 then 1 elif p2 = 3 then 2 else 3
+            let qdivMode = if p1 = 1 then 0 else 1
+            let cfgcr1 = (1 <<< 31) ||| (dcoFrac <<< 9) ||| dcoInt
+            let cfgcr2 = (p1 <<< 8) ||| (qdivMode <<< 7) ||| (kdivCode <<< 5) ||| (pdivCode <<< 2) ||| centralCode
+            struct (true, cfgcr1, cfgcr2)
+
+let sklWrpllGetFreq cfgcr1 cfgcr2 =
+    if cfgcr1 &&& (1 <<< 31) = 0 then 0
+    else
+        let p0 =
+            match (cfgcr2 >>> 2) &&& 7 with
+            | 0 -> 1
+            | 1 -> 2
+            | 2 -> 3
+            | 4 -> 7
+            | _ -> 0
+        let p2 =
+            match (cfgcr2 >>> 5) &&& 3 with
+            | 0 -> 5
+            | 1 -> 2
+            | 2 -> 3
+            | 3 -> 1
+            | _ -> 0
+        let p1 = if (cfgcr2 >>> 7) &&& 1 = 1 then (cfgcr2 >>> 8) &&& 0xFF else 1
+        let div = 5 * p0 * p1 * p2
+        if p0 = 0 || p1 = 0 || p2 = 0 || div = 0 then 0
+        else
+            let dcoInt = int64 (cfgcr1 &&& 0x1FF)
+            let dcoFrac = int64 ((cfgcr1 >>> 9) &&& 0x7FFF)
+            let dcoKHz = dcoInt * 24000L + (dcoFrac * 24000L) / 32768L
+            int (dcoKHz / int64 div)
+
+// SKL/KBL 892-block single-slice DDB partitioning and linear XRGB8888 watermarks
+// (Intel SKL PRM Vol 12, Linux i915 skl_watermark.c).
+let sklDdbSize = 892
+let sklCursorBlocks = 8
+
+let sklDdbAlloc pipe activeMask w0 w1 w2 =
+    let mask = activeMask &&& 7
+    if pipe < 0 || pipe > 2 || (mask &&& (1 <<< pipe)) = 0 then struct (0, 0)
+    else
+        let wp q = if q = 0 then w0 elif q = 1 then w1 else w2
+        let w = wp pipe
+        if w <= 0 then struct (0, 0)
+        else
+            let mutable total = 0
+            let mutable prefix = 0
+            let mutable valid = true
+            for q = 0 to 2 do
+                if (mask &&& (1 <<< q)) <> 0 then
+                    let wq = wp q
+                    if wq <= 0 then valid <- false
+                    else
+                        total <- total + wq
+                        if q < pipe then prefix <- prefix + wq
+            if not valid || total <= 0 then struct (0, 0)
+            else
+                let startBlk = int (int64 sklDdbSize * int64 prefix / int64 total)
+                let endBlk = int (int64 sklDdbSize * int64 (prefix + w) / int64 total)
+                struct (startBlk, endBlk)
+
+let sklBufCfg startBlk endExcl =
+    if startBlk < 0 || endExcl <= startBlk || endExcl > sklDdbSize then -1
+    else startBlk ||| ((endExcl - 1) <<< 16)
+
+let sklWmBlocks width pixelClkKHz latencyUs =
+    if width <= 0 then 0
+    else
+        let blocksPerLine = (width * 4 + 511) / 512
+        let baseBlocks = blocksPerLine + 1
+        if latencyUs <= 0 || pixelClkKHz <= 0 then baseBlocks
+        else
+            let method1 = int ((int64 pixelClkKHz * 4L * int64 latencyUs + 511999L) / 512000L)
+            max baseBlocks (method1 + 1)
+
+let sklWmEncode enable resLines resBlocks allocBlocks =
+    if resBlocks <= 0 || resBlocks >= allocBlocks || resBlocks > 1023 || resLines < 0 || resLines > 31 then 0
+    else (if enable then 1 <<< 31 else 0) ||| (resLines <<< 14) ||| resBlocks
 
 // i915 skl_ddi_get_pll / skl_ddi_lcpll_get_freq. Never change a DPLL:
 // DPLL0 also feeds CDCLK. Return the DP symbol clock, not the VCO rate.
@@ -336,9 +549,11 @@ type SklTiming = {
     Flags: int
 }
 
-let private sklModeFits (link: SklLink) (m: SklTiming) =
+let private sklModeFitsBpc (link: SklLink) (m: SklTiming) bpc =
     // All locked SKL CDCLK selections exceed this ceiling. No PCU changes.
-    m.Clock >= 25000 && m.Clock <= 165000 && m.Clock * 3 <= link.Rate * link.Lanes &&
+    (bpc = 6 || bpc = 8) &&
+    m.Clock >= 25000 && m.Clock <= 165000 &&
+    int64 m.Clock * int64 (bpc * 3) <= int64 link.Rate * int64 link.Lanes * 8L &&
     m.Width >= 320 && m.Width <= 2560 && m.Height >= 200 && m.Height <= 1600 &&
     m.Width < m.HStart && m.HStart < m.HEnd && m.HEnd <= m.HTotal && m.HTotal <= 4096 &&
     m.Height < m.VStart && m.VStart < m.VEnd && m.VEnd <= m.VTotal && m.VTotal <= 2048 &&
@@ -368,20 +583,23 @@ let private sklFrame (read: int -> int) (delay: int -> unit) =
 // behind the firmware's back. Only the unscaled, uncompressed primary on A.
 // Save double-buffered registers before touching the pipe. On failed start,
 // disarm the plane, stop the transcoder, then restore the disabled state.
-let startSklPipe (link: SklLink) (m: SklTiming) surface pitch (aperture: int64)
-                 (read: int -> int) (write: int -> int -> unit) delay =
+let startSklPipeBpc (link: SklLink) (m: SklTiming) bpc dither surface pitch (aperture: int64)
+                    (read: int -> int) (write: int -> int -> unit) delay =
+    let pipeMisc = sklPipeMisc bpc dither
+    let msaMisc = sklMsaMisc bpc
     let sameLink =
         match sklIdleLink read with
         | Some cur -> cur.Port = link.Port && cur.Rate = link.Rate && cur.Lanes = link.Lanes && cur.Enhanced = link.Enhanced
         | None -> false
-    if not sameLink || not (sklModeFits link m) || surface < 0 || surface &&& 4095 <> 0 ||
+    if pipeMisc < 0 || msaMisc < 0 || not sameLink || not (sklModeFitsBpc link m bpc) ||
+       surface < 0 || surface &&& 4095 <> 0 ||
        pitch < m.Width * 4 || pitch > 32768 || pitch &&& 63 <> 0 ||
        int64 surface + int64 pitch * int64 m.Height > aperture then false
     else
     let ddb = read 0x7027C
     let wm = read 0x70240
     let blocks = (ddb >>> 16) - (ddb &&& 65535) + 1
-    if (ddb >>> 16) >= 892 || blocks < (m.Width + 127) / 128 + 1 ||
+    if (ddb >>> 16) >= sklDdbSize || blocks < (m.Width + 127) / 128 + 1 ||
        wm >= 0 || wm &&& 0xFFF < (m.Width + 127) / 128 || wm &&& 0xFFF >= blocks ||
        read 0x68180 < 0 || read 0x68280 < 0 then false
     else
@@ -389,7 +607,7 @@ let startSklPipe (link: SklLink) (m: SklTiming) surface pitch (aperture: int64)
         let conf = t + 0x10008
         let func = t + 0x400
         let pair low high = ((high - 1) <<< 16) ||| (low - 1)
-        let struct (dm, dn, lm, ln) = dpMn24 m.Clock link.Rate link.Lanes
+        let struct (dm, dn, lm, ln) = dpMnBpc m.Clock link.Rate link.Lanes bpc
         let ht = pair m.Width m.HTotal
         let vt = pair m.Height m.VTotal
         let ddi = 0x82000000 ||| (link.Port <<< 28) ||| ((m.Flags &&& 3) <<< 16) ||| ((link.Lanes - 1) <<< 1)
@@ -409,7 +627,7 @@ let startSklPipe (link: SklLink) (m: SklTiming) surface pitch (aperture: int64)
                     ok <- read reg = value
         if link.Port <> 0 then set 0x46140 ((link.Port + 1) <<< 29)
         set 0x6001C (pair m.Height m.Width)
-        set 0x70030 0
+        set 0x70030 pipeMisc
         set (t + 0x30) dm
         set (t + 0x34) dn
         set (t + 0x40) lm
@@ -423,7 +641,7 @@ let startSklPipe (link: SklLink) (m: SklTiming) surface pitch (aperture: int64)
         set (t + 20) (pair m.VStart m.VEnd)
         if link.Port <> 0 then set (t + 0x2C) 0
         set 0x45270 (min 511 ((m.HTotal * 8000 + m.Clock - 1) / m.Clock))
-        set (t + 0x410) 0x21
+        set (t + 0x410) msaMisc
         set 0x70188 (pitch / 64)
         set 0x7018C 0
         set 0x70190 (pair m.Width m.Height)
@@ -452,3 +670,7 @@ let startSklPipe (link: SklLink) (m: SklTiming) surface pitch (aperture: int64)
                     n <- n - 1
                     write regs.[n] saved.[n]
             false
+
+let startSklPipe (link: SklLink) (m: SklTiming) surface pitch (aperture: int64)
+                 (read: int -> int) (write: int -> int -> unit) delay =
+    startSklPipeBpc link m 8 false surface pitch aperture read write delay

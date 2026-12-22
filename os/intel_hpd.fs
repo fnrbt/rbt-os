@@ -668,13 +668,15 @@ let private mdSklStart surface read =
         intelSetBar0P gpuPciBar0P
         // Require the base block's preferred, progressive RGB DTD, with
         // separate sync and a mode matching the GOP allocation exactly.
+        // EDID 1.4 6 bpc panels (common on T460 FHD) enable spatial dithering.
         let valid =
             mdReadEdidBlock 0 port port 0 = 1 && mdEdidAt port 18 = 1 &&
             mdEdidAt port 19 >= 3 && mdEdidAt port 20 &&& 128 <> 0 &&
-            (mdEdidAt port 19 < 4 || mdEdidAt port 20 &&& 0x70 <> 0x10) &&
             mdEdidAt port 24 &&& 2 <> 0 && mdEdidAt port 71 &&& 0xF9 = 0x18
+        let bpc = if valid then IntelScanout.edidBpc (mdEdidAt port 19) (mdEdidAt port 20) else 0
+        let dither = bpc = 6
         mdModeCount.[port] <- 0
-        if valid then mdParseDtd port 54 1
+        if valid && (bpc = 6 || bpc = 8) then mdParseDtd port 54 1
         putS "[GPU-INTEL] Gen9 cold pipe A DDI "
         putc (65 + port)
         if mdModeCount.[port] = 0 then putS ": no preferred DP timing\n"
@@ -687,9 +689,10 @@ let private mdSklStart surface read =
                   Flags = get mfFlags }
             let write reg v = intelWr (reg * 1<regoff>) v
             if timing.Width <> gpuFbWidth || timing.Height <> gpuFbHeight then putS ": GOP size mismatch\n"
+            elif bpc <> 6 && bpc <> 8 then putS ": unsupported bpc\n"
             elif not (mdSklLinkOk link) then putS ": sink link not trained\n"
-            elif IntelScanout.startSklPipe link timing surface gpuFbStride intelAperBytes read write delayUs then
-                putS ": DP SST latched\n"
+            elif IntelScanout.startSklPipeBpc link timing bpc dither surface gpuFbStride intelAperBytes read write delayUs then
+                putS (if bpc = 6 then ": DP SST 6bpc+dither latched\n" else ": DP SST 8bpc latched\n")
             else putS ": start failed\n"
         intelMmio <- previous
 
