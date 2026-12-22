@@ -1,0 +1,1023 @@
+/*
+ * test_linux_guest.c — Standalone unit + AF_UNIX loopback integration tests
+ * for the rbt-os Linux guest shims (user/linux-guest/).
+ *
+ * Covers:
+ *   1. Exact 12-byte RWL1 and RCT1 header encode/decode + malformed rejections
+ *   2. rbt_wl_shim AF_UNIX loopback: wire bytes, SCM_RIGHTS memfd + pipe SHM
+ *      CREATE/DATA (<= 64 KiB chunking, dirty-only resend)/RESIZE/CLOSE,
+ *      pool bounds checks, maxPools=64 cap, malformed host frame rejection
+ *   3. rbt_portal_shim AF_UNIX loopback: FileChooser, OpenURI, Clipboard +
+ *      scheme/traversal/control-char/oversized/spoofed-host rejections
+ *   4. rbt_cokernel_agent AF_UNIX loopback (dry-run argv capture): all 8
+ *      allowlisted verbs + injection/traversal/dash/unknown-verb rejections
+ */
+
+#define _GNU_SOURCE
+
+#include "rbt_vsock_proto.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+/* Opaque/external entrypoints from the shim translation units (-DRBT_NO_MAIN) */
+typedef struct rbt_wl_conn rbt_wl_conn_t;
+extern rbt_wl_conn_t *rbt_wl_conn_new(int client_fd, int host_fd);
+extern void rbt_wl_conn_free(rbt_wl_conn_t *c);
+extern int rbt_wl_handle_client_readable(rbt_wl_conn_t *c);
+extern int rbt_wl_handle_host_readable(rbt_wl_conn_t *c);
+extern int rbt_wl_shim_flush_pool(rbt_wl_conn_t *c, uint32_t pool_id,
+                                  uint32_t offset, uint32_t length);
+
+extern int rbt_portal_validate_rel_path(const char *path);
+extern int rbt_portal_validate_default_name(const char *name);
+extern int rbt_portal_validate_uri(const char *uri);
+extern int rbt_portal_validate_request(uint16_t msg_type,
+                                       const uint8_t *payload, size_t len,
+                                       const char **err_out);
+extern int rbt_portal_validate_response(uint16_t req_type, uint16_t resp_type,
+                                        const uint8_t *payload, size_t len,
+                                        const char **err_out);
+extern int rbt_portal_serve_one_fd(int client_fd, int host_fd);
+
+extern int rbt_ck_valid_container_name(const char *s);
+extern int rbt_ck_valid_flatpak_app_id(const char *s);
+extern int rbt_ck_valid_nix_hash(const char *s);
+extern int rbt_ck_valid_tail_count(const char *s);
+extern int rbt_ck_handle_request_json(const uint8_t *payload, size_t len,
+                                      bool dry_run, uint16_t *resp_type_out,
+                                      char *resp_buf, size_t resp_cap);
+extern int rbt_ck_serve_one_fd(int fd, bool dry_run);
+
+/* ---------- Minimal test harness ---------- */
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(expr) do {                                                \
+    if (expr) {                                                         \
+        g_pass++;                                                       \
+    } else {                                                            \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        g_fail++;                                                       \
+    }                                                                   \
+} while (0)
+
+/* ---------- Socket helpers ---------- */
+
+static int t_write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == ENOTSOCK) {
+                n = write(fd, p + off, len - off);
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+            }
+            if (n <= 0) {
+                return -1;
+            }
+        }
+        if (n == 0) {
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int t_read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = read(fd, p + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int t_send_with_fd(int sock, const void *buf, size_t len, int send_fd) {
+    struct iovec iov;
+    struct msghdr msg;
+    union {
+        struct cmsghdr cm;
+        char control[CMSG_SPACE(sizeof(int))];
+    } cmsg_buf;
+    struct cmsghdr *cm;
+    ssize_t n;
+
+    iov.iov_base = (void *)(uintptr_t)buf;
+    iov.iov_len = len;
+    memset(&msg, 0, sizeof(msg));
+    memset(&cmsg_buf, 0, sizeof(cmsg_buf));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.control;
+    msg.msg_controllen = sizeof(cmsg_buf.control);
+    cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &send_fd, sizeof(int));
+    n = sendmsg(sock, &msg, MSG_NOSIGNAL);
+    return (n == (ssize_t)len) ? 0 : -1;
+}
+
+static int t_recv_wl_frame(int fd, rbt_wl_header_t *hdr_out, uint8_t **payload_out) {
+    uint8_t raw[RBT_WL_HEADER_SIZE];
+    uint8_t *buf = NULL;
+    if (t_read_exact(fd, raw, sizeof(raw)) != 0) {
+        return -1;
+    }
+    if (rbt_wl_decode_header(raw, hdr_out) != RBT_PROTO_OK) {
+        return -1;
+    }
+    if (hdr_out->payload_len > 0u) {
+        buf = (uint8_t *)malloc(hdr_out->payload_len);
+        if (!buf) {
+            return -1;
+        }
+        if (t_read_exact(fd, buf, hdr_out->payload_len) != 0) {
+            free(buf);
+            return -1;
+        }
+    }
+    *payload_out = buf;
+    return 0;
+}
+
+static int t_send_ctl_frame(int fd, uint16_t msg_type, const char *json, size_t len) {
+    uint8_t raw[RBT_CTL_HEADER_SIZE];
+    rbt_ctl_header_t hdr;
+    hdr.magic = RBT_CTL_MAGIC;
+    hdr.msg_type = msg_type;
+    hdr.flags = RBT_CTL_FLAG_NONE;
+    hdr.payload_len = (uint32_t)len;
+    if (rbt_ctl_encode_header(raw, &hdr) != RBT_PROTO_OK) {
+        return -1;
+    }
+    if (t_write_all(fd, raw, sizeof(raw)) != 0) {
+        return -1;
+    }
+    if (len > 0u && json != NULL) {
+        return t_write_all(fd, json, len);
+    }
+    return 0;
+}
+
+static int t_recv_ctl_frame(int fd, rbt_ctl_header_t *hdr_out, char **payload_out) {
+    uint8_t raw[RBT_CTL_HEADER_SIZE];
+    char *buf = NULL;
+    if (t_read_exact(fd, raw, sizeof(raw)) != 0) {
+        return -1;
+    }
+    if (rbt_ctl_decode_header(raw, hdr_out) != RBT_PROTO_OK) {
+        return -1;
+    }
+    buf = (char *)malloc(hdr_out->payload_len + 1u);
+    if (!buf) {
+        return -1;
+    }
+    if (hdr_out->payload_len > 0u) {
+        if (t_read_exact(fd, buf, hdr_out->payload_len) != 0) {
+            free(buf);
+            return -1;
+        }
+    }
+    buf[hdr_out->payload_len] = '\0';
+    *payload_out = buf;
+    return 0;
+}
+
+/* ---------- Wayland wire message builders ---------- */
+
+static void wl_build_get_registry(uint8_t out[12], uint32_t reg_id) {
+    rbt_put_le32(out + 0, 1u);                 /* wl_display */
+    rbt_put_le32(out + 4, (12u << 16) | 1u);   /* size=12, op=get_registry */
+    rbt_put_le32(out + 8, reg_id);
+}
+
+static size_t wl_build_registry_bind(uint8_t out[64], uint32_t reg_id,
+                                     uint32_t name, const char *iface,
+                                     uint32_t version, uint32_t new_id) {
+    uint32_t slen = (uint32_t)strlen(iface) + 1u;
+    uint32_t padded = (slen + 3u) & ~3u;
+    uint32_t total = 8u + 4u + 4u + padded + 4u + 4u;
+    memset(out, 0, total);
+    rbt_put_le32(out + 0, reg_id);
+    rbt_put_le32(out + 4, (total << 16) | 0u); /* op=bind */
+    rbt_put_le32(out + 8, name);
+    rbt_put_le32(out + 12, slen);
+    memcpy(out + 16, iface, slen);
+    rbt_put_le32(out + 16 + padded, version);
+    rbt_put_le32(out + 20 + padded, new_id);
+    return total;
+}
+
+static void wl_build_create_surface(uint8_t out[12], uint32_t comp_id,
+                                    uint32_t surf_id) {
+    rbt_put_le32(out + 0, comp_id);
+    rbt_put_le32(out + 4, (12u << 16) | 0u);   /* op=create_surface */
+    rbt_put_le32(out + 8, surf_id);
+}
+
+static void wl_build_surface_commit(uint8_t out[8], uint32_t surf_id) {
+    rbt_put_le32(out + 0, surf_id);
+    rbt_put_le32(out + 4, (8u << 16) | 6u);    /* op=commit */
+}
+
+static void wl_build_create_pool(uint8_t out[16], uint32_t shm_id,
+                                 uint32_t pool_id, int32_t size) {
+    rbt_put_le32(out + 0, shm_id);
+    rbt_put_le32(out + 4, (16u << 16) | 0u);   /* op=create_pool */
+    rbt_put_le32(out + 8, pool_id);
+    rbt_put_le32(out + 12, (uint32_t)size);
+}
+
+static void wl_build_create_buffer(uint8_t out[32], uint32_t pool_id,
+                                   uint32_t buf_id, int32_t offset,
+                                   int32_t w, int32_t h, int32_t stride,
+                                   uint32_t fmt) {
+    rbt_put_le32(out + 0, pool_id);
+    rbt_put_le32(out + 4, (32u << 16) | 0u);   /* op=create_buffer */
+    rbt_put_le32(out + 8, buf_id);
+    rbt_put_le32(out + 12, (uint32_t)offset);
+    rbt_put_le32(out + 16, (uint32_t)w);
+    rbt_put_le32(out + 20, (uint32_t)h);
+    rbt_put_le32(out + 24, (uint32_t)stride);
+    rbt_put_le32(out + 28, fmt);
+}
+
+static void wl_build_pool_destroy(uint8_t out[8], uint32_t pool_id) {
+    rbt_put_le32(out + 0, pool_id);
+    rbt_put_le32(out + 4, (8u << 16) | 1u);    /* op=destroy */
+}
+
+static void wl_build_pool_resize(uint8_t out[12], uint32_t pool_id,
+                                 int32_t new_size) {
+    rbt_put_le32(out + 0, pool_id);
+    rbt_put_le32(out + 4, (12u << 16) | 2u);   /* op=resize */
+    rbt_put_le32(out + 8, (uint32_t)new_size);
+}
+
+/* ---------- Test 1: RWL1 + RCT1 wire header tests ---------- */
+
+static void test_proto_headers(void) {
+    uint8_t raw[12];
+    rbt_wl_header_t in, out;
+    rbt_ctl_header_t cin, cout;
+    uint8_t p8[8], p12[12], p4[4];
+    uint32_t pid = 0u, sz = 0u, off = 0u, len = 0u;
+
+    /* Exact 12-byte RWL1 encoding */
+    in.magic = RBT_WL_MAGIC;
+    in.frame_type = RBT_WL_FRAME_WIRE;
+    in.flags = 0u;
+    in.payload_len = 0x00020304u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_OK);
+    /* Verify exact little-endian wire bytes for magic 0x52574C31u */
+    CHECK(raw[0] == 0x31u && raw[1] == 0x4Cu && raw[2] == 0x57u && raw[3] == 0x52u);
+    CHECK(raw[4] == 0x01u && raw[5] == 0x00u);
+    CHECK(raw[6] == 0x00u && raw[7] == 0x00u);
+    CHECK(raw[8] == 0x04u && raw[9] == 0x03u && raw[10] == 0x02u && raw[11] == 0x00u);
+    CHECK(rbt_wl_decode_header(raw, &out) == RBT_PROTO_OK);
+    CHECK(out.magic == RBT_WL_MAGIC);
+    CHECK(out.frame_type == RBT_WL_FRAME_WIRE);
+    CHECK(out.flags == 0u);
+    CHECK(out.payload_len == 0x00020304u);
+
+    /* Reject malformed magic */
+    raw[0] ^= 0xFFu;
+    CHECK(rbt_wl_decode_header(raw, &out) == RBT_PROTO_ERR_BAD_MAGIC);
+    raw[0] ^= 0xFFu;
+
+    /* Reject invalid frame types 0 and 6 */
+    in.frame_type = 0u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_ERR_BAD_TYPE);
+    in.frame_type = 6u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_ERR_BAD_TYPE);
+
+    /* Reject non-zero flags */
+    in.frame_type = RBT_WL_FRAME_WIRE;
+    in.flags = 1u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_ERR_BAD_FLAGS);
+    in.flags = 0u;
+
+    /* Reject oversized payload > 16 MiB */
+    in.payload_len = RBT_WL_MAX_PAYLOAD;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_OK);
+    in.payload_len = RBT_WL_MAX_PAYLOAD + 1u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_ERR_TOO_LARGE);
+
+    /* Reject wrong SHM frame payload lengths */
+    in.frame_type = RBT_WL_FRAME_SHM_CREATE;
+    in.payload_len = 4u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_ERR_SHORT);
+    in.payload_len = 8u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_OK);
+
+    in.frame_type = RBT_WL_FRAME_SHM_DATA;
+    in.payload_len = 11u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_ERR_SHORT);
+    in.payload_len = 12u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_OK);
+
+    in.frame_type = RBT_WL_FRAME_SHM_RESIZE;
+    in.payload_len = 7u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_ERR_SHORT);
+    in.payload_len = 8u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_OK);
+
+    in.frame_type = RBT_WL_FRAME_SHM_CLOSE;
+    in.payload_len = 5u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_ERR_SHORT);
+    in.payload_len = 4u;
+    CHECK(rbt_wl_encode_header(raw, &in) == RBT_PROTO_OK);
+
+    /* SHM payload helpers + pool_id 0 / overflow rejection */
+    CHECK(rbt_wl_encode_shm_create(p8, 0u, 4096u) == RBT_PROTO_ERR_BAD_ARG);
+    CHECK(rbt_wl_encode_shm_create(p8, 7u, 4096u) == RBT_PROTO_OK);
+    CHECK(rbt_wl_decode_shm_create(p8, sizeof(p8), &pid, &sz) == RBT_PROTO_OK);
+    CHECK(pid == 7u && sz == 4096u);
+
+    CHECK(rbt_wl_encode_shm_data_hdr(p12, 7u, 64u, 100u) == RBT_PROTO_OK);
+    CHECK(rbt_wl_decode_shm_data_hdr(p12, 12u + 99u, &pid, &off, &len) == RBT_PROTO_ERR_SHORT);
+    CHECK(rbt_wl_decode_shm_data_hdr(p12, 12u + 100u, &pid, &off, &len) == RBT_PROTO_OK);
+    CHECK(pid == 7u && off == 64u && len == 100u);
+    CHECK(rbt_wl_encode_shm_data_hdr(p12, 7u, 0u, RBT_WL_MAX_PAYLOAD) == RBT_PROTO_ERR_TOO_LARGE);
+
+    CHECK(rbt_wl_encode_shm_resize(p8, 7u, 8192u) == RBT_PROTO_OK);
+    CHECK(rbt_wl_decode_shm_resize(p8, sizeof(p8), &pid, &sz) == RBT_PROTO_OK);
+    CHECK(pid == 7u && sz == 8192u);
+
+    CHECK(rbt_wl_encode_shm_close(p4, 7u) == RBT_PROTO_OK);
+    CHECK(rbt_wl_decode_shm_close(p4, sizeof(p4), &pid) == RBT_PROTO_OK);
+    CHECK(pid == 7u);
+
+    /* RCT1 header tests */
+    cin.magic = RBT_CTL_MAGIC;
+    cin.msg_type = RBT_CTL_PORTAL_OPEN_URI;
+    cin.flags = 0u;
+    cin.payload_len = 42u;
+    CHECK(rbt_ctl_encode_header(raw, &cin) == RBT_PROTO_OK);
+    CHECK(raw[0] == 0x31u && raw[1] == 0x54u && raw[2] == 0x43u && raw[3] == 0x52u);
+    CHECK(rbt_ctl_decode_header(raw, &cout) == RBT_PROTO_OK);
+    CHECK(cout.magic == RBT_CTL_MAGIC && cout.msg_type == RBT_CTL_PORTAL_OPEN_URI);
+    CHECK(cout.payload_len == 42u);
+
+    cin.magic = 0xDEADBEEFu;
+    CHECK(rbt_ctl_encode_header(raw, &cin) == RBT_PROTO_ERR_BAD_MAGIC);
+    cin.magic = RBT_CTL_MAGIC;
+    cin.msg_type = 0x1234u;
+    CHECK(rbt_ctl_encode_header(raw, &cin) == RBT_PROTO_ERR_BAD_TYPE);
+    cin.msg_type = RBT_CTL_COKERNEL_REQUEST;
+    cin.payload_len = RBT_CTL_MAX_PAYLOAD + 1u;
+    CHECK(rbt_ctl_encode_header(raw, &cin) == RBT_PROTO_ERR_TOO_LARGE);
+}
+
+/* ---------- Test 2: rbt_wl_shim AF_UNIX loopback ---------- */
+
+static void test_wl_shim_memfd_and_lifecycle(void) {
+    int cpair[2], hpair[2];
+    rbt_wl_conn_t *conn;
+    uint8_t msg[64];
+    size_t mlen;
+    rbt_wl_header_t hdr;
+    uint8_t *payload = NULL;
+    int mfd;
+    const uint32_t pool_size = 100u * 1024u; /* spans 2 chunks: 64 KiB + 36 KiB */
+    const uint32_t resized_size = 128u * 1024u;
+    uint8_t *src;
+    uint32_t i, pid, sz, off, dlen;
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cpair) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, hpair) == 0);
+    conn = rbt_wl_conn_new(cpair[1], hpair[0]);
+    CHECK(conn != NULL);
+
+    /* 1. wl_display.get_registry(2) */
+    wl_build_get_registry(msg, 2u);
+    CHECK(t_write_all(cpair[0], msg, 12u) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE && hdr.payload_len == 12u);
+    free(payload);
+
+    /* 2. wl_registry.bind("wl_shm", id=3) */
+    mlen = wl_build_registry_bind(msg, 2u, 1u, "wl_shm", 1u, 3u);
+    CHECK(t_write_all(cpair[0], msg, mlen) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE && hdr.payload_len == mlen);
+    free(payload);
+
+    /* 3. wl_registry.bind("wl_compositor", id=4) + create_surface(5) */
+    mlen = wl_build_registry_bind(msg, 2u, 2u, "wl_compositor", 4u, 4u);
+    CHECK(t_write_all(cpair[0], msg, mlen) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE);
+    free(payload);
+
+    wl_build_create_surface(msg, 4u, 5u);
+    CHECK(t_write_all(cpair[0], msg, 12u) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE);
+    free(payload);
+
+    /* 4. Create 100 KiB memfd with deterministic pattern and send create_pool(10) */
+    mfd = memfd_create("rbt_test_shm", MFD_CLOEXEC);
+    CHECK(mfd >= 0);
+    src = (uint8_t *)malloc(resized_size);
+    CHECK(src != NULL);
+    for (i = 0; i < pool_size; i++) {
+        src[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+    }
+    CHECK(ftruncate(mfd, (off_t)pool_size) == 0);
+    CHECK(t_write_all(mfd, src, pool_size) == 0);
+
+    wl_build_create_pool(msg, 3u, 10u, (int32_t)pool_size);
+    CHECK(t_send_with_fd(cpair[0], msg, 16u, mfd) == 0);
+    close(mfd); /* shim now owns its received duplicate */
+
+    /* Reopen? Keep writing via duplicate before closing! Let's re-send a clean test below. */
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+
+    /* Expect SHM_CREATE */
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_CREATE);
+    CHECK(rbt_wl_decode_shm_create(payload, hdr.payload_len, &pid, &sz) == RBT_PROTO_OK);
+    CHECK(pid == 10u && sz == pool_size);
+    free(payload);
+
+    /* Expect SHM_DATA chunk 0 (64 KiB) */
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_DATA);
+    CHECK(rbt_wl_decode_shm_data_hdr(payload, hdr.payload_len, &pid, &off, &dlen) == RBT_PROTO_OK);
+    CHECK(pid == 10u && off == 0u && dlen == RBT_WL_SHM_CHUNK_SIZE);
+    CHECK(memcmp(payload + RBT_WL_SHM_DATA_HDR_SIZE, src, dlen) == 0);
+    free(payload);
+
+    /* Expect SHM_DATA chunk 1 (36 KiB) */
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_DATA);
+    CHECK(rbt_wl_decode_shm_data_hdr(payload, hdr.payload_len, &pid, &off, &dlen) == RBT_PROTO_OK);
+    CHECK(pid == 10u && off == RBT_WL_SHM_CHUNK_SIZE && dlen == 36u * 1024u);
+    CHECK(memcmp(payload + RBT_WL_SHM_DATA_HDR_SIZE, src + off, dlen) == 0);
+    free(payload);
+
+    /* Expect forwarded WIRE create_pool */
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE && hdr.payload_len == 16u);
+    free(payload);
+
+    /* Bounds check: overflow flush rejected */
+    CHECK(rbt_wl_shim_flush_pool(conn, 10u, pool_size, 1u) < 0);
+    CHECK(rbt_wl_shim_flush_pool(conn, 999u, 0u, 16u) < 0);
+
+    /* 5. Resize pool 100 KiB -> 128 KiB */
+    wl_build_pool_resize(msg, 10u, (int32_t)resized_size);
+    CHECK(t_write_all(cpair[0], msg, 12u) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_RESIZE);
+    CHECK(rbt_wl_decode_shm_resize(payload, hdr.payload_len, &pid, &sz) == RBT_PROTO_OK);
+    CHECK(pid == 10u && sz == resized_size);
+    free(payload);
+
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE && hdr.payload_len == 12u);
+    free(payload);
+
+    /* 6. Host -> Client wire forwarding */
+    {
+        uint8_t ev[12];
+        uint8_t ev_rx[12];
+        uint8_t whdr[RBT_WL_HEADER_SIZE];
+        rbt_wl_header_t h;
+        rbt_put_le32(ev + 0, 1u);
+        rbt_put_le32(ev + 4, (12u << 16) | 1u);
+        rbt_put_le32(ev + 8, 0xCAFEBABEu);
+        h.magic = RBT_WL_MAGIC;
+        h.frame_type = RBT_WL_FRAME_WIRE;
+        h.flags = 0u;
+        h.payload_len = 12u;
+        CHECK(rbt_wl_encode_header(whdr, &h) == RBT_PROTO_OK);
+        CHECK(t_write_all(hpair[1], whdr, sizeof(whdr)) == 0);
+        CHECK(t_write_all(hpair[1], ev, sizeof(ev)) == 0);
+        CHECK(rbt_wl_handle_host_readable(conn) == 0);
+        CHECK(t_read_exact(cpair[0], ev_rx, sizeof(ev_rx)) == 0);
+        CHECK(memcmp(ev, ev_rx, sizeof(ev)) == 0);
+    }
+
+    /* 7. Destroy pool -> WIRE + SHM_CLOSE */
+    wl_build_pool_destroy(msg, 10u);
+    CHECK(t_write_all(cpair[0], msg, 8u) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE && hdr.payload_len == 8u);
+    free(payload);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_CLOSE);
+    CHECK(rbt_wl_decode_shm_close(payload, hdr.payload_len, &pid) == RBT_PROTO_OK);
+    CHECK(pid == 10u);
+    free(payload);
+
+    /* 8. Dirty-only resend using a retained memfd handle */
+    mfd = memfd_create("rbt_dirty_shm", MFD_CLOEXEC);
+    CHECK(mfd >= 0);
+    CHECK(ftruncate(mfd, (off_t)pool_size) == 0);
+    CHECK(pwrite(mfd, src, pool_size, 0) == (ssize_t)pool_size);
+    wl_build_create_pool(msg, 3u, 11u, (int32_t)pool_size);
+    CHECK(t_send_with_fd(cpair[0], msg, 16u, mfd) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    /* Drain SHM_CREATE + 2 SHM_DATA + WIRE */
+    for (i = 0; i < 4u; i++) {
+        CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+        free(payload);
+    }
+    /* Mutate ONLY byte in chunk 1 (offset 70000) and send wl_surface.commit(5) */
+    src[70000] ^= 0x5Au;
+    CHECK(pwrite(mfd, &src[70000], 1, 70000) == 1);
+    wl_build_surface_commit(msg, 5u);
+    CHECK(t_write_all(cpair[0], msg, 8u) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    /* Expect ONLY chunk 1 SHM_DATA, then WIRE commit (chunk 0 skipped!) */
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_DATA);
+    CHECK(rbt_wl_decode_shm_data_hdr(payload, hdr.payload_len, &pid, &off, &dlen) == RBT_PROTO_OK);
+    CHECK(pid == 11u && off == RBT_WL_SHM_CHUNK_SIZE && dlen == 36u * 1024u);
+    CHECK(payload[RBT_WL_SHM_DATA_HDR_SIZE + (70000u - off)] == src[70000]);
+    free(payload);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE && hdr.payload_len == 8u);
+    free(payload);
+    close(mfd);
+
+    /* 9. Out-of-bounds create_buffer rejected */
+    wl_build_create_buffer(msg, 11u, 20u, (int32_t)(pool_size - 8u), 10, 4, 40, 0u);
+    CHECK(t_write_all(cpair[0], msg, 32u) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) < 0);
+
+    free(src);
+    rbt_wl_conn_free(conn);
+    /* conn_free emits SHM_CLOSE for active pool 11 */
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_CLOSE);
+    free(payload);
+    close(cpair[0]);
+    close(cpair[1]);
+    close(hpair[0]);
+    close(hpair[1]);
+}
+
+static void test_wl_shim_pipe_and_limits(void) {
+    int cpair[2], hpair[2];
+    rbt_wl_conn_t *conn;
+    uint8_t msg[64];
+    size_t mlen;
+    int pfd[2];
+    const uint8_t pattern[16] = "RBT-PIPE-SHM-01";
+    rbt_wl_header_t hdr;
+    uint8_t *payload = NULL;
+    uint32_t pid, sz, off, dlen;
+    uint32_t i;
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cpair) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, hpair) == 0);
+    conn = rbt_wl_conn_new(cpair[1], hpair[0]);
+    CHECK(conn != NULL);
+
+    wl_build_get_registry(msg, 2u);
+    CHECK(t_write_all(cpair[0], msg, 12u) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    free(payload);
+
+    mlen = wl_build_registry_bind(msg, 2u, 1u, "wl_shm", 1u, 3u);
+    CHECK(t_write_all(cpair[0], msg, mlen) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    free(payload);
+
+    /* Pipe-backed SCM_RIGHTS shm pool */
+    CHECK(pipe2(pfd, O_CLOEXEC) == 0);
+    CHECK(t_write_all(pfd[1], pattern, sizeof(pattern)) == 0);
+    close(pfd[1]);
+    wl_build_create_pool(msg, 3u, 50u, (int32_t)sizeof(pattern));
+    CHECK(t_send_with_fd(cpair[0], msg, 16u, pfd[0]) == 0);
+    close(pfd[0]);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_CREATE);
+    CHECK(rbt_wl_decode_shm_create(payload, hdr.payload_len, &pid, &sz) == RBT_PROTO_OK);
+    CHECK(pid == 50u && sz == sizeof(pattern));
+    free(payload);
+
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_DATA);
+    CHECK(rbt_wl_decode_shm_data_hdr(payload, hdr.payload_len, &pid, &off, &dlen) == RBT_PROTO_OK);
+    CHECK(pid == 50u && off == 0u && dlen == sizeof(pattern));
+    CHECK(memcmp(payload + RBT_WL_SHM_DATA_HDR_SIZE, pattern, sizeof(pattern)) == 0);
+    free(payload);
+
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE);
+    free(payload);
+
+    /* Shrink resize must be rejected */
+    wl_build_pool_resize(msg, 50u, 4);
+    CHECK(t_write_all(cpair[0], msg, 12u) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) < 0);
+
+    /* Host sending invalid RWL1 magic must be rejected */
+    {
+        uint8_t bad[RBT_WL_HEADER_SIZE] = {0};
+        CHECK(t_write_all(hpair[1], bad, sizeof(bad)) == 0);
+        CHECK(rbt_wl_handle_host_readable(conn) < 0);
+    }
+
+    rbt_wl_conn_free(conn);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_CLOSE);
+    free(payload);
+    close(cpair[0]);
+    close(cpair[1]);
+    close(hpair[0]);
+    close(hpair[1]);
+
+    /* Verify maxPools = 64 cap (65th pool rejected) */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cpair) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, hpair) == 0);
+    conn = rbt_wl_conn_new(cpair[1], hpair[0]);
+    CHECK(conn != NULL);
+    wl_build_get_registry(msg, 2u);
+    CHECK(t_write_all(cpair[0], msg, 12u) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    free(payload);
+    mlen = wl_build_registry_bind(msg, 2u, 1u, "wl_shm", 1u, 3u);
+    CHECK(t_write_all(cpair[0], msg, mlen) == 0);
+    CHECK(rbt_wl_handle_client_readable(conn) == 0);
+    CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+    free(payload);
+    for (i = 0; i < RBT_WL_MAX_POOLS; i++) {
+        int mfd = memfd_create("cap", MFD_CLOEXEC);
+        CHECK(mfd >= 0);
+        CHECK(ftruncate(mfd, 4) == 0);
+        wl_build_create_pool(msg, 3u, 100u + i, 4);
+        CHECK(t_send_with_fd(cpair[0], msg, 16u, mfd) == 0);
+        close(mfd);
+        CHECK(rbt_wl_handle_client_readable(conn) == 0);
+        /* Drain SHM_CREATE + WIRE (data is all-zero so no SHM_DATA) */
+        CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+        CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_CREATE);
+        free(payload);
+        CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+        CHECK(hdr.frame_type == RBT_WL_FRAME_WIRE);
+        free(payload);
+    }
+    {
+        int mfd = memfd_create("cap_overflow", MFD_CLOEXEC);
+        CHECK(mfd >= 0);
+        CHECK(ftruncate(mfd, 4) == 0);
+        wl_build_create_pool(msg, 3u, 999u, 4);
+        CHECK(t_send_with_fd(cpair[0], msg, 16u, mfd) == 0);
+        close(mfd);
+        CHECK(rbt_wl_handle_client_readable(conn) < 0);
+    }
+    rbt_wl_conn_free(conn);
+    for (i = 0; i < RBT_WL_MAX_POOLS; i++) {
+        CHECK(t_recv_wl_frame(hpair[1], &hdr, &payload) == 0);
+        CHECK(hdr.frame_type == RBT_WL_FRAME_SHM_CLOSE);
+        free(payload);
+    }
+    close(cpair[0]);
+    close(cpair[1]);
+    close(hpair[0]);
+    close(hpair[1]);
+}
+
+/* ---------- Test 3: rbt_portal_shim ---------- */
+
+static void test_portal_shim(void) {
+    int cpair[2], hpair[2];
+    rbt_ctl_header_t hdr;
+    char *resp = NULL;
+    char *big_json;
+    const char *err = NULL;
+
+    /* Path validators */
+    CHECK(rbt_portal_validate_rel_path("docs/report.pdf") == 0);
+    CHECK(rbt_portal_validate_rel_path("file.txt") == 0);
+    CHECK(rbt_portal_validate_rel_path("../secret") < 0);
+    CHECK(rbt_portal_validate_rel_path("docs/../../etc/passwd") < 0);
+    CHECK(rbt_portal_validate_rel_path("/etc/passwd") < 0);
+    CHECK(rbt_portal_validate_rel_path("foo\\bar") < 0);
+    CHECK(rbt_portal_validate_rel_path("foo//bar") < 0);
+    CHECK(rbt_portal_validate_rel_path("dir/") < 0);
+    CHECK(rbt_portal_validate_rel_path("") < 0);
+    CHECK(rbt_portal_validate_rel_path("bad\x01name") < 0);
+    CHECK(rbt_portal_validate_rel_path("bad\x7fname") < 0);
+
+    CHECK(rbt_portal_validate_default_name("notes.md") == 0);
+    CHECK(rbt_portal_validate_default_name("../x") < 0);
+    CHECK(rbt_portal_validate_default_name("a/b") < 0);
+    CHECK(rbt_portal_validate_default_name("..") < 0);
+
+    /* URI validators */
+    CHECK(rbt_portal_validate_uri("https://example.com/path?a=1&b=2#top") == 0);
+    CHECK(rbt_portal_validate_uri("http://localhost:8080/hello") == 0);
+    CHECK(rbt_portal_validate_uri("file:///etc/passwd") < 0);
+    CHECK(rbt_portal_validate_uri("javascript:alert(1)") < 0);
+    CHECK(rbt_portal_validate_uri("ftp://example.com/") < 0);
+    CHECK(rbt_portal_validate_uri("https://") < 0);
+    CHECK(rbt_portal_validate_uri("https:///nohost") < 0);
+    CHECK(rbt_portal_validate_uri("https://example.com/`id`") < 0);
+    CHECK(rbt_portal_validate_uri("https://example.com/$(whoami)") < 0);
+    CHECK(rbt_portal_validate_uri("https://example.com/;rm") < 0);
+    CHECK(rbt_portal_validate_uri("https://example.com/|cat") < 0);
+    CHECK(rbt_portal_validate_uri("https://example.com/a b") < 0);
+    CHECK(rbt_portal_validate_uri("https://example.com/\r\n") < 0);
+    CHECK(rbt_portal_validate_uri("https://example.com/\x7f") < 0);
+
+    /* Oversized clipboard rejection (256 KiB allowed, 256 KiB + 1 rejected) */
+    big_json = (char *)malloc(RBT_CLIPBOARD_MAX_BYTES + 64u);
+    CHECK(big_json != NULL);
+    if (big_json != NULL) {
+        memcpy(big_json, "{\"data\":\"", 9u);
+        memset(big_json + 9u, 'A', RBT_CLIPBOARD_MAX_BYTES);
+        memcpy(big_json + 9u + RBT_CLIPBOARD_MAX_BYTES, "\"}", 3u);
+        CHECK(rbt_portal_validate_request(RBT_CTL_PORTAL_CLIPBOARD_SET,
+                                          (const uint8_t *)big_json,
+                                          strlen(big_json), &err) == 0);
+        memset(big_json + 9u, 'A', RBT_CLIPBOARD_MAX_BYTES + 1u);
+        memcpy(big_json + 9u + RBT_CLIPBOARD_MAX_BYTES + 1u, "\"}", 3u);
+        CHECK(rbt_portal_validate_request(RBT_CTL_PORTAL_CLIPBOARD_SET,
+                                          (const uint8_t *)big_json,
+                                          strlen(big_json), &err) < 0);
+        free(big_json);
+    }
+
+    /* End-to-end AF_UNIX loopback round-trips */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, cpair) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, hpair) == 0);
+
+    /* FileChooser open -> valid granted relative path */
+    {
+        const char *req = "{\"title\":\"Open\",\"default_name\":\"a.txt\"}";
+        const char *ok_resp = "{\"path\":\"shared/a.txt\"}";
+        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_FILE_OPEN, req, strlen(req)) == 0);
+        CHECK(t_send_ctl_frame(hpair[1], RBT_CTL_RESP_OK, ok_resp, strlen(ok_resp)) == 0);
+        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
+        CHECK(t_recv_ctl_frame(hpair[1], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_PORTAL_FILE_OPEN && strcmp(resp, req) == 0);
+        free(resp);
+        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_OK && strcmp(resp, ok_resp) == 0);
+        free(resp);
+    }
+
+    /* Spoofed host returning traversal path MUST be blocked by shim */
+    {
+        const char *req = "{\"title\":\"Save\"}";
+        const char *bad_resp = "{\"path\":\"../escape\"}";
+        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_FILE_SAVE, req, strlen(req)) == 0);
+        CHECK(t_send_ctl_frame(hpair[1], RBT_CTL_RESP_OK, bad_resp, strlen(bad_resp)) == 0);
+        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
+        CHECK(t_recv_ctl_frame(hpair[1], &hdr, &resp) == 0);
+        free(resp);
+        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_ERR);
+        CHECK(strstr(resp, "invalid_granted_path") != NULL);
+        free(resp);
+    }
+
+    /* OpenURI valid + invalid scheme rejected without contacting host */
+    {
+        const char *req = "{\"uri\":\"https://example.org/docs?p=1&q=2\"}";
+        const char *ok_resp = "{\"ok\":true}";
+        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_OPEN_URI, req, strlen(req)) == 0);
+        CHECK(t_send_ctl_frame(hpair[1], RBT_CTL_RESP_OK, ok_resp, strlen(ok_resp)) == 0);
+        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
+        CHECK(t_recv_ctl_frame(hpair[1], &hdr, &resp) == 0);
+        free(resp);
+        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_OK);
+        free(resp);
+
+        req = "{\"uri\":\"file:///etc/passwd\"}";
+        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_OPEN_URI, req, strlen(req)) == 0);
+        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
+        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_ERR);
+        free(resp);
+    }
+
+    /* Clipboard set/get round-trip with escaped newline */
+    {
+        const char *req = "{\"mime\":\"text/plain\",\"data\":\"line1\\nline2\"}";
+        const char *ok_resp = "{\"mime\":\"text/plain\",\"data\":\"hello\\tworld\"}";
+        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_CLIPBOARD_SET, req, strlen(req)) == 0);
+        CHECK(t_send_ctl_frame(hpair[1], RBT_CTL_RESP_OK, "{\"ok\":true}", 11u) == 0);
+        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
+        CHECK(t_recv_ctl_frame(hpair[1], &hdr, &resp) == 0);
+        free(resp);
+        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_OK);
+        free(resp);
+
+        CHECK(t_send_ctl_frame(cpair[0], RBT_CTL_PORTAL_CLIPBOARD_GET, "{}", 2u) == 0);
+        CHECK(t_send_ctl_frame(hpair[1], RBT_CTL_RESP_OK, ok_resp, strlen(ok_resp)) == 0);
+        CHECK(rbt_portal_serve_one_fd(cpair[1], hpair[0]) == 0);
+        CHECK(t_recv_ctl_frame(hpair[1], &hdr, &resp) == 0);
+        free(resp);
+        CHECK(t_recv_ctl_frame(cpair[0], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_OK && strcmp(resp, ok_resp) == 0);
+        free(resp);
+    }
+
+    close(cpair[0]);
+    close(cpair[1]);
+    close(hpair[0]);
+    close(hpair[1]);
+}
+
+/* ---------- Test 4: rbt_cokernel_agent ---------- */
+
+static void check_ck_dry_run(int client_fd, int agent_fd, const char *req_json,
+                             uint16_t expect_type, const char *expect_substr) {
+    rbt_ctl_header_t hdr;
+    char *resp = NULL;
+    CHECK(t_send_ctl_frame(client_fd, RBT_CTL_COKERNEL_REQUEST,
+                           req_json, strlen(req_json)) == 0);
+    CHECK(rbt_ck_serve_one_fd(agent_fd, true) == 0);
+    CHECK(t_recv_ctl_frame(client_fd, &hdr, &resp) == 0);
+    CHECK(hdr.msg_type == expect_type);
+    if (expect_substr) {
+        CHECK(strstr(resp, expect_substr) != NULL);
+    }
+    free(resp);
+}
+
+static void test_cokernel_agent(void) {
+    int pair[2];
+    char long_name[66];
+    char long_hash[130];
+
+    /* Direct validator checks */
+    CHECK(rbt_ck_valid_container_name("web_app-1.2") == 1);
+    CHECK(rbt_ck_valid_container_name("_svc") == 1);
+    CHECK(rbt_ck_valid_container_name("") == 0);
+    CHECK(rbt_ck_valid_container_name("-flag") == 0);
+    CHECK(rbt_ck_valid_container_name(".hidden") == 0);
+    CHECK(rbt_ck_valid_container_name("a..b") == 0);
+    CHECK(rbt_ck_valid_container_name("a/b") == 0);
+    CHECK(rbt_ck_valid_container_name("a;id") == 0);
+    CHECK(rbt_ck_valid_container_name("a\nb") == 0);
+    CHECK(rbt_ck_valid_container_name("a\x7f") == 0);
+    memset(long_name, 'a', 65u);
+    long_name[65] = '\0';
+    CHECK(rbt_ck_valid_container_name(long_name) == 0);
+
+    CHECK(rbt_ck_valid_flatpak_app_id("org.mozilla.firefox") == 1);
+    CHECK(rbt_ck_valid_flatpak_app_id("io.github.foo_bar.App-2") == 1);
+    CHECK(rbt_ck_valid_flatpak_app_id("a.b") == 0);
+    CHECK(rbt_ck_valid_flatpak_app_id("org..App") == 0);
+    CHECK(rbt_ck_valid_flatpak_app_id("org.1bad.App") == 0);
+    CHECK(rbt_ck_valid_flatpak_app_id("-org.a.b") == 0);
+    CHECK(rbt_ck_valid_flatpak_app_id("org.a.b/c") == 0);
+    CHECK(rbt_ck_valid_flatpak_app_id("org.a.b;rm") == 0);
+
+    CHECK(rbt_ck_valid_nix_hash("0123abcd_efg.9-xyz") == 1);
+    CHECK(rbt_ck_valid_nix_hash("-priv") == 0);
+    CHECK(rbt_ck_valid_nix_hash(".dot") == 0);
+    CHECK(rbt_ck_valid_nix_hash("a..b") == 0);
+    CHECK(rbt_ck_valid_nix_hash("a/b") == 0);
+    CHECK(rbt_ck_valid_nix_hash("a;b") == 0);
+    memset(long_hash, '0', 129u);
+    long_hash[129] = '\0';
+    CHECK(rbt_ck_valid_nix_hash(long_hash) == 0);
+
+    CHECK(rbt_ck_valid_tail_count("1") == 1);
+    CHECK(rbt_ck_valid_tail_count("100") == 1);
+    CHECK(rbt_ck_valid_tail_count("10000") == 1);
+    CHECK(rbt_ck_valid_tail_count("0") == 0);
+    CHECK(rbt_ck_valid_tail_count("10001") == 0);
+    CHECK(rbt_ck_valid_tail_count("-1") == 0);
+    CHECK(rbt_ck_valid_tail_count("abc") == 0);
+
+    /* End-to-end AF_UNIX loopback (dry-run argv capture) */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0);
+
+    /* All 8 allowlisted verbs */
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"health\"}",
+                     RBT_CTL_RESP_OK, "\"agent\":\"rbt-cokernel-agent\"");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-ps\"}",
+                     RBT_CTL_RESP_OK, "[\"podman\",\"ps\",\"--format\",\"json\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-logs\",\"arg\":\"api-1\"}",
+                     RBT_CTL_RESP_OK, "[\"podman\",\"logs\",\"--tail\",\"100\",\"api-1\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-logs\",\"arg\":\"api-1\",\"tail\":\"25\"}",
+                     RBT_CTL_RESP_OK, "[\"podman\",\"logs\",\"--tail\",\"25\",\"api-1\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-restart\",\"arg\":\"db_0.1\"}",
+                     RBT_CTL_RESP_OK, "[\"podman\",\"restart\",\"db_0.1\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-nix-fetch\",\"arg\":\"abc123def456\"}",
+                     RBT_CTL_RESP_OK, "[\"podman\",\"pull\",\"abc123def456\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-list\"}",
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"list\",\"--app\",\"--columns=application,version,branch\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-info\",\"arg\":\"org.gnome.Calculator\"}",
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"info\",\"org.gnome.Calculator\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-run\",\"arg\":\"org.mozilla.firefox\"}",
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"run\",\"org.mozilla.firefox\"]");
+
+    /* Injection & policy rejections */
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-restart\",\"arg\":\"app; rm -rf /\"}",
+                     RBT_CTL_RESP_ERR, "invalid_container_name");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-restart\",\"arg\":\"--privileged\"}",
+                     RBT_CTL_RESP_ERR, "invalid_container_name");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-restart\",\"arg\":\"../evil\"}",
+                     RBT_CTL_RESP_ERR, "invalid_container_name");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-logs\",\"arg\":\"-f\"}",
+                     RBT_CTL_RESP_ERR, "invalid_container_name");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-logs\",\"arg\":\"api\",\"tail\":\"99999\"}",
+                     RBT_CTL_RESP_ERR, "invalid_tail_count");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"sh\",\"arg\":\"id\"}",
+                     RBT_CTL_RESP_ERR, "verb_not_allowed");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-exec\",\"arg\":\"api\"}",
+                     RBT_CTL_RESP_ERR, "verb_not_allowed");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-ps\",\"arg\":\"--all\"}",
+                     RBT_CTL_RESP_ERR, "unexpected_argument");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"health\",\"cmd\":\"id\"}",
+                     RBT_CTL_RESP_ERR, "malformed_request");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-run\",\"arg\":\"org.bad..App\"}",
+                     RBT_CTL_RESP_ERR, "invalid_flatpak_app_id");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-nix-fetch\",\"arg\":\"--storage\"}",
+                     RBT_CTL_RESP_ERR, "invalid_nix_hash");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-restart\",\"arg\":\"ok\x07" "bad\"}",
+                     RBT_CTL_RESP_ERR, "malformed_request");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"podman-restart\",\"arg\":\"ok\x7f" "bad\"}",
+                     RBT_CTL_RESP_ERR, "malformed_request");
+
+    close(pair[0]);
+    close(pair[1]);
+}
+
+int main(void) {
+    test_proto_headers();
+    test_wl_shim_memfd_and_lifecycle();
+    test_wl_shim_pipe_and_limits();
+    test_portal_shim();
+    test_cokernel_agent();
+
+    printf("test_linux_guest: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}
