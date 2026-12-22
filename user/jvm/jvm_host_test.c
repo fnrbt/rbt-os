@@ -7,7 +7,9 @@
  *   - Exceptions (athrow, try/catch, cross-frame unwinding, catch-all, uncaught)
  *   - Capability grants (rbt/cap/Clock, Random, Pkg) & revocations
  *   - Ambient authority denials (java/io/File.<init>, java/lang/Runtime.exec, java/net/Socket)
- *   - Step budget & GC slot reclamation
+ *   - Step budget & GC slot reclamation + coalescing free-list arena stress test
+ *   - Wave 2: anewarray/aastore/aaload, checkcast/instanceof, tableswitch/lookupswitch,
+ *     swap/dup2, and malformed switch/anewarray negative tests
  *   - Malformed .class parser rejection (11 negative fixtures + oversized class)
  */
 #include <stdint.h>
@@ -318,6 +320,147 @@ int main(void) {
     CHECK(vm.objs_used > 0U, "objects allocated before GC");
     uint32_t reclaimed = jvm_vm_gc(&vm);
     CHECK(reclaimed > 0U && vm.objs_used <= 1U, "GC reclaimed unreachable object slots");
+
+    /* 9. Wave 2 opcodes: anewarray/aastore/aaload, checkcast/instanceof,
+     *    tableswitch/lookupswitch, swap/dup2. */
+    static jvm_class_t c_w2, c_w2_bad;
+    CHECK(load_class(&vm, &c_w2, g_class_Wave2Test, sizeof(g_class_Wave2Test)) == 0, "load Wave2Test");
+    CHECK(load_class(&vm, &c_w2_bad, g_class_Wave2BadOps, sizeof(g_class_Wave2BadOps)) == 0, "load Wave2BadOps");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave2Test", "refArrayBasics", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 44,
+          "Wave2Test.refArrayBasics() == 44");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave2Test", "refArrayNullAndOob", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 31,
+          "Wave2Test.refArrayNullAndOob() == 31");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave2Test", "refArrayStoreCheck", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 31,
+          "Wave2Test.refArrayStoreCheck() == 31");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave2Test", "castAndInstanceof", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave2Test.castAndInstanceof() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave2Test", "checkcastUncaught", "()V", NULL, 0, NULL);
+    CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+          strcmp(vm.last_exception, "java/lang/ClassCastException") == 0,
+          "checkcastUncaught throws ClassCastException");
+
+    /* tableswitch including negative keys, boundary keys, default, and alignment padding. */
+    struct { int32_t k; int32_t want; } ts_cases[] = {
+        { -3, -1 }, { -2, 200 }, { -1, 100 }, { 0, 10 }, { 1, 20 }, { 2, 30 }, { 3, -1 }
+    };
+    for (size_t i = 0; i < sizeof(ts_cases) / sizeof(ts_cases[0]); i++) {
+        args[0].kind = JVM_VAL_INT;
+        args[0].v.i = ts_cases[i].k;
+        rc = jvm_vm_invoke_static(&vm, "Wave2Test", "tableSwitchTest", "(I)I", args, 1, &ret);
+        CHECK(rc == JVM_OK && ret.v.i == ts_cases[i].want, "tableSwitchTest case");
+    }
+    struct { int32_t k; int32_t want; } tsa_cases[] = {
+        { -2, -7 }, { -1, 111 }, { 0, 222 }, { 1, 333 }, { 2, -7 }
+    };
+    for (size_t i = 0; i < sizeof(tsa_cases) / sizeof(tsa_cases[0]); i++) {
+        args[0].kind = JVM_VAL_INT;
+        args[0].v.i = tsa_cases[i].k;
+        rc = jvm_vm_invoke_static(&vm, "Wave2Test", "tableSwitchAligned", "(I)I", args, 1, &ret);
+        CHECK(rc == JVM_OK && ret.v.i == tsa_cases[i].want, "tableSwitchAligned case");
+    }
+
+    /* lookupswitch including INT32_MIN, negative, zero, sparse positive, and default. */
+    struct { int32_t k; int32_t want; } ls_cases[] = {
+        { INT32_MIN, 999 }, { -100, 11 }, { -1, -9 }, { 0, 22 }, { 42, 33 }, { 100000, 44 }, { 99, -9 }
+    };
+    for (size_t i = 0; i < sizeof(ls_cases) / sizeof(ls_cases[0]); i++) {
+        args[0].kind = JVM_VAL_INT;
+        args[0].v.i = ls_cases[i].k;
+        rc = jvm_vm_invoke_static(&vm, "Wave2Test", "lookupSwitchTest", "(I)I", args, 1, &ret);
+        CHECK(rc == JVM_OK && ret.v.i == ls_cases[i].want, "lookupSwitchTest case");
+    }
+
+    rc = jvm_vm_invoke_static(&vm, "Wave2Test", "swapDup2Test", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 107,
+          "Wave2Test.swapDup2Test() == 107");
+
+    /* ambient denial on anewarray (direct and nested array descriptor). */
+    rc = jvm_vm_invoke_static(&vm, "Wave2Test", "anewarrayDeniedAmbient", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "anewarray java/io/File denied with SecurityException");
+    rc = jvm_vm_invoke_static(&vm, "Wave2Test", "anewarrayDeniedAmbientNested", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "anewarray [Ljava/net/Socket; denied with SecurityException");
+
+    /* 10. Malformed switch and anewarray negative tests. */
+    struct { const char *name; jvm_status_t want; } bad_ops[] = {
+        { "tableSwitchBadPad",        JVM_ERR_VERIFY },
+        { "tableSwitchBadRange",      JVM_ERR_VERIFY },
+        { "tableSwitchOverflowRange", JVM_ERR_VERIFY },
+        { "tableSwitchBadTarget",     JVM_ERR_VERIFY },
+        { "lookupSwitchNegPairs",     JVM_ERR_VERIFY },
+        { "lookupSwitchUnsorted",     JVM_ERR_VERIFY },
+        { "lookupSwitchBadTarget",    JVM_ERR_VERIFY },
+        { "lookupSwitchBadPad",       JVM_ERR_VERIFY },
+        { "anewarrayBadDesc",         JVM_ERR_VERIFY },
+        { "anewarrayPrimitive",       JVM_ERR_VERIFY },
+        { "anewarrayUnknown",         JVM_ERR_NOT_FOUND },
+    };
+    for (size_t i = 0; i < sizeof(bad_ops) / sizeof(bad_ops[0]); i++) {
+        char msg[128];
+        rc = jvm_vm_invoke_static(&vm, "Wave2BadOps", bad_ops[i].name, "()V", NULL, 0, NULL);
+        snprintf(msg, sizeof(msg), "Wave2BadOps.%s rejected with %d", bad_ops[i].name, (int)bad_ops[i].want);
+        CHECK(rc == bad_ops[i].want, msg);
+    }
+
+    /* 11. Free-list arena payload reclamation stress test in a tight 40 KiB arena. */
+    {
+        size_t small_cap = 40960U;
+        uint8_t *small_buf = (uint8_t *)malloc(small_cap);
+        CHECK(small_buf != NULL, "malloc small stress arena");
+        if (small_buf != NULL) {
+            static jvm_vm_t svm;
+            static jvm_class_t sc_base, sc_derived, sc_w2;
+            CHECK(jvm_vm_init(&svm, small_buf, small_cap, NULL) == JVM_OK, "small svm init");
+            CHECK(load_class(&svm, &sc_base, g_class_Base, sizeof(g_class_Base)) == 0, "svm load Base");
+            CHECK(load_class(&svm, &sc_derived, g_class_Derived, sizeof(g_class_Derived)) == 0, "svm load Derived");
+            CHECK(load_class(&svm, &sc_w2, g_class_Wave2Test, sizeof(g_class_Wave2Test)) == 0, "svm load Wave2Test");
+
+            /* 256 iterations * int[512] (2048 B) = 524,288 B (> 12x arena capacity). */
+            args[0].kind = JVM_VAL_INT; args[0].v.i = 256;
+            args[1].kind = JVM_VAL_INT; args[1].v.i = 512;
+            rc = jvm_vm_invoke_static(&svm, "Wave2Test", "gcStressLoop", "(II)I", args, 2, &ret);
+            int32_t expected_sum = 3 * ((255 * 256) / 2);
+            CHECK(rc == JVM_OK && ret.v.i == expected_sum, "gcStressLoop checksum matches");
+            CHECK(svm.bytes_allocated > small_cap * 12U, "gcStressLoop allocated >12x arena capacity");
+            CHECK(svm.gc_runs > 0U, "gcStressLoop triggered automatic GC");
+
+            /* Mixed-size live + dead fragmentation stress (tests free-list split & coalesce). */
+            uint32_t gc_before = svm.gc_runs;
+            args[0].kind = JVM_VAL_INT; args[0].v.i = 256;
+            rc = jvm_vm_invoke_static(&svm, "Wave2Test", "gcMixedFragStress", "(I)I", args, 1, &ret);
+            /* sum_{i=0..255} (i/4)*4 = 16 * sum_{k=0..63} k = 16 * 2016 = 32256 */
+            CHECK(rc == JVM_OK && ret.v.i == 32256, "gcMixedFragStress checksum matches");
+            CHECK(svm.gc_runs > gc_before, "gcMixedFragStress triggered GC reclamation");
+
+            /* Verify free-list invariants (strictly ascending, disjoint, bounded). */
+            int fl_ok = (svm.free_count <= JVM_MAX_FREE_BLOCKS);
+            for (uint32_t i = 0U; i + 1U < svm.free_count; i++) {
+                if (svm.free_list[i].size == 0U ||
+                    svm.free_list[i].offset + svm.free_list[i].size >= svm.free_list[i + 1U].offset) {
+                    fl_ok = 0;
+                    break;
+                }
+            }
+            CHECK(fl_ok, "free-list sorted, coalesced, and non-overlapping");
+
+            (void)jvm_vm_gc(&svm);
+            CHECK(svm.objs_used == 0U && svm.free_count == 0U,
+                  "full GC after exit leaves zero leaked slots or free-list fragments");
+            CHECK(svm.bytes_reclaimed == svm.bytes_allocated,
+                  "every allocated payload byte accounted for and reclaimed");
+            free(small_buf);
+        }
+    }
 
     free(arena_buf);
     printf("Results: %d passed, %d failed\n", g_pass, g_fail);

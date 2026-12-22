@@ -25,6 +25,8 @@ extern "C" {
 #define JVM_MAX_LOCALS          64U
 #define JVM_MAX_FRAMES          64U
 #define JVM_MAX_OBJECTS         1024U
+#define JVM_MAX_FREE_BLOCKS     1024U
+#define JVM_PAYLOAD_ALIGN       8U
 #define JVM_MAX_STATIC_FIELDS   64U
 #define JVM_MAX_NAME_LEN        128U
 #define JVM_DEFAULT_MAX_STEPS   1000000U
@@ -181,21 +183,32 @@ typedef enum jvm_obj_kind {
     JVM_OBJ_INSTANCE = 1,
     JVM_OBJ_INT_ARRAY = 2,
     JVM_OBJ_BYTE_ARRAY = 3,
-    JVM_OBJ_STRING = 4
+    JVM_OBJ_STRING = 4,
+    JVM_OBJ_REF_ARRAY = 5
 } jvm_obj_kind_t;
 
 typedef struct jvm_obj {
     uint8_t kind;
     uint8_t marked;
+    uint8_t elem_atype; /* JVM_T_BYTE or JVM_T_BOOLEAN for JVM_OBJ_BYTE_ARRAY */
     const jvm_class_t *cls;
-    char builtin_class[JVM_MAX_NAME_LEN];
+    char builtin_class[JVM_MAX_NAME_LEN]; /* class name, or element type name for REF_ARRAY */
     uint32_t count; /* field count, array length, or string byte length */
+    size_t payload_offset; /* byte offset in vm->arena (0 if payload_size == 0) */
+    size_t payload_size;   /* allocated size in bytes (rounded to JVM_PAYLOAD_ALIGN) */
     union {
         jvm_val_t *fields;
         int32_t *ints;
         uint8_t *bytes;
+        uint32_t *refs;
     } data;
 } jvm_obj_t;
+
+/* Bounded free-list block for variable-sized arena payload reclamation. */
+typedef struct jvm_free_block {
+    size_t offset;
+    size_t size;
+} jvm_free_block_t;
 
 typedef struct jvm_frame {
     const jvm_class_t *cls;
@@ -241,6 +254,10 @@ typedef struct jvm_vm {
     jvm_static_store_t statics[JVM_MAX_CLASSES];
     jvm_obj_t objs[JVM_MAX_OBJECTS]; /* slot i maps to handle i+1; handle 0 is null */
     uint32_t objs_used;
+    jvm_free_block_t free_list[JVM_MAX_FREE_BLOCKS]; /* sorted by offset, coalesced */
+    uint32_t free_count;
+    uint64_t bytes_allocated;
+    uint64_t bytes_reclaimed;
     uint32_t gc_runs;
     uint32_t frame_count;
     jvm_frame_t frames[JVM_MAX_FRAMES];
@@ -299,6 +316,8 @@ const jvm_field_t *jvm_find_field(
 #define JVM_RET_INT     1
 #define JVM_RET_LONG    2
 #define JVM_RET_REF     3
+
+int jvm_validate_field_desc(const uint8_t *desc, uint16_t len);
 
 int jvm_parse_method_desc(
     const uint8_t *desc,

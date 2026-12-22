@@ -74,6 +74,7 @@ OP_ALOAD_1 = 0x2B
 OP_ALOAD_2 = 0x2C
 OP_ALOAD_3 = 0x2D
 OP_IALOAD = 0x2E
+OP_AALOAD = 0x32
 OP_BALOAD = 0x33
 OP_ISTORE = 0x36
 OP_LSTORE = 0x37
@@ -91,10 +92,13 @@ OP_ASTORE_1 = 0x4C
 OP_ASTORE_2 = 0x4D
 OP_ASTORE_3 = 0x4E
 OP_IASTORE = 0x4F
+OP_AASTORE = 0x53
 OP_BASTORE = 0x54
 OP_POP = 0x57
 OP_POP2 = 0x58
 OP_DUP = 0x59
+OP_DUP2 = 0x5C
+OP_SWAP = 0x5F
 OP_IADD = 0x60
 OP_LADD = 0x61
 OP_ISUB = 0x64
@@ -118,6 +122,8 @@ OP_IF_ICMPGE = 0xA2
 OP_IF_ICMPGT = 0xA3
 OP_IF_ICMPLE = 0xA4
 OP_GOTO = 0xA7
+OP_TABLESWITCH = 0xAA
+OP_LOOKUPSWITCH = 0xAB
 OP_IRETURN = 0xAC
 OP_LRETURN = 0xAD
 OP_ARETURN = 0xB0
@@ -131,8 +137,11 @@ OP_INVOKESPECIAL = 0xB7
 OP_INVOKESTATIC = 0xB8
 OP_NEW = 0xBB
 OP_NEWARRAY = 0xBC
+OP_ANEWARRAY = 0xBD
 OP_ARRAYLENGTH = 0xBE
 OP_ATHROW = 0xBF
+OP_CHECKCAST = 0xC0
+OP_INSTANCEOF = 0xC1
 OP_IFNULL = 0xC6
 OP_IFNONNULL = 0xC7
 
@@ -286,6 +295,7 @@ class CodeBuilder:
         self.buf = bytearray()
         self.labels = {}
         self.fixups = []  # (op_pos, patch_pos, label_name)
+        self.fixups32 = []  # (op_pos, patch_pos, label_name)
         self.exceptions = []  # (start_lbl, end_lbl, handler_lbl, catch_cls_or_None)
 
     def pc(self) -> int:
@@ -360,6 +370,51 @@ class CodeBuilder:
     def new(self, cls: str) -> "CodeBuilder":
         return self.u2(OP_NEW, self.cb.cp_class(cls))
 
+    def anewarray(self, cls: str) -> "CodeBuilder":
+        return self.u2(OP_ANEWARRAY, self.cb.cp_class(cls))
+
+    def checkcast(self, cls: str) -> "CodeBuilder":
+        return self.u2(OP_CHECKCAST, self.cb.cp_class(cls))
+
+    def instanceof(self, cls: str) -> "CodeBuilder":
+        return self.u2(OP_INSTANCEOF, self.cb.cp_class(cls))
+
+    def _emit_switch_pad(self, pad_byte: int = 0) -> None:
+        pad = (4 - (len(self.buf) & 3)) & 3
+        self.buf += bytes([pad_byte]) * pad
+
+    def tableswitch(self, default_label: str, low: int, case_labels: list[str],
+                    pad_byte: int = 0) -> "CodeBuilder":
+        op_pos = len(self.buf)
+        self.buf.append(OP_TABLESWITCH)
+        self._emit_switch_pad(pad_byte)
+        def_pos = len(self.buf)
+        self.buf += b"\x00\x00\x00\x00"
+        self.fixups32.append((op_pos, def_pos, default_label))
+        high = low + len(case_labels) - 1
+        self.buf += struct.pack(">ii", low, high)
+        for lbl in case_labels:
+            p = len(self.buf)
+            self.buf += b"\x00\x00\x00\x00"
+            self.fixups32.append((op_pos, p, lbl))
+        return self
+
+    def lookupswitch(self, default_label: str, pairs: list[tuple[int, str]],
+                     pad_byte: int = 0) -> "CodeBuilder":
+        op_pos = len(self.buf)
+        self.buf.append(OP_LOOKUPSWITCH)
+        self._emit_switch_pad(pad_byte)
+        def_pos = len(self.buf)
+        self.buf += b"\x00\x00\x00\x00"
+        self.fixups32.append((op_pos, def_pos, default_label))
+        self.buf += struct.pack(">i", len(pairs))
+        for match, lbl in pairs:
+            self.buf += struct.pack(">i", match)
+            p = len(self.buf)
+            self.buf += b"\x00\x00\x00\x00"
+            self.fixups32.append((op_pos, p, lbl))
+        return self
+
     def getfield(self, cls: str, name: str, desc: str) -> "CodeBuilder":
         return self.u2(OP_GETFIELD, self.cb.cp_fieldref(cls, name, desc))
 
@@ -391,6 +446,9 @@ class CodeBuilder:
         for op_pos, patch_pos, target_label in self.fixups:
             rel = self.labels[target_label] - op_pos
             struct.pack_into(">h", self.buf, patch_pos, rel)
+        for op_pos, patch_pos, target_label in self.fixups32:
+            rel = self.labels[target_label] - op_pos
+            struct.pack_into(">i", self.buf, patch_pos, rel)
         return bytes(self.buf)
 
     def build_exceptions(self) -> list[bytes]:
@@ -785,6 +843,333 @@ def build_cap_test() -> bytes:
     return cb.build()
 
 
+def build_wave2_test() -> bytes:
+    cb = ClassBuilder("Wave2Test")
+
+    # refArrayBasics()I -> Base[4]: [0]=Base(10), [1]=Derived(2,5), [2]=null, [3]=Base(3)
+    # returns 10 + 25 + 4 + 1(null check) + 4(len) = 44
+    c = CodeBuilder(cb)
+    c.iconst(4).anewarray("Base").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(0)
+    c.new("Base").op(OP_DUP).iconst(10).invokespecial("Base", "<init>", "(I)V")
+    c.op(OP_AASTORE)
+    c.op(OP_ALOAD_0).iconst(1)
+    c.new("Derived").op(OP_DUP).iconst(2).iconst(5).invokespecial("Derived", "<init>", "(II)V")
+    c.op(OP_AASTORE)
+    c.op(OP_ALOAD_0).iconst(2).op(OP_ACONST_NULL).op(OP_AASTORE)
+    c.op(OP_ALOAD_0).iconst(3)
+    c.new("Base").op(OP_DUP).iconst(3).invokespecial("Base", "<init>", "(I)V")
+    c.op(OP_AASTORE)
+    # sum = [0].compute(0) + [1].compute(0) + [3].compute(1)
+    c.op(OP_ALOAD_0).iconst(0).op(OP_AALOAD).iconst(0).invokevirtual("Base", "compute", "(I)I")
+    c.op(OP_ALOAD_0).iconst(1).op(OP_AALOAD).iconst(0).invokevirtual("Base", "compute", "(I)I").op(OP_IADD)
+    c.op(OP_ALOAD_0).iconst(3).op(OP_AALOAD).iconst(1).invokevirtual("Base", "compute", "(I)I").op(OP_IADD)
+    c.op(OP_ALOAD_0).iconst(2).op(OP_AALOAD).branch(OP_IFNULL, "is_null")
+    c.iconst(0).branch(OP_GOTO, "add_len")
+    c.label("is_null").iconst(1)
+    c.label("add_len").op(OP_IADD)
+    c.op(OP_ALOAD_0).op(OP_ARRAYLENGTH).op(OP_IADD)
+    c.op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "refArrayBasics", "()I", 6, 1, c)
+
+    # refArrayNullAndOob()I -> bitmask 31
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+    # bit 1: aaload on null -> NPE
+    c.label("t1_s").op(OP_ACONST_NULL).iconst(0).op(OP_AALOAD).op(OP_POP).branch(OP_GOTO, "t2_s")
+    c.label("t1_e").label("t1_h").op(OP_POP).op(OP_ILOAD_0).iconst(1).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("t1_s", "t1_e", "t1_h", "java/lang/NullPointerException")
+    # bit 2: aastore on null -> NPE
+    c.label("t2_s").op(OP_ACONST_NULL).iconst(0).op(OP_ACONST_NULL).op(OP_AASTORE).branch(OP_GOTO, "t3_s")
+    c.label("t2_e").label("t2_h").op(OP_POP).op(OP_ILOAD_0).iconst(2).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("t2_s", "t2_e", "t2_h", "java/lang/NullPointerException")
+    # bit 4: aaload idx 2 on Base[2] -> AIOOBE
+    c.iconst(2).anewarray("Base").op(OP_ASTORE_1)
+    c.label("t3_s").op(OP_ALOAD_1).iconst(2).op(OP_AALOAD).op(OP_POP).branch(OP_GOTO, "t4_s")
+    c.label("t3_e").label("t3_h").op(OP_POP).op(OP_ILOAD_0).iconst(4).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("t3_s", "t3_e", "t3_h", "java/lang/ArrayIndexOutOfBoundsException")
+    # bit 8: aastore idx -1 on Base[2] -> AIOOBE
+    c.label("t4_s").op(OP_ALOAD_1).iconst(-1).op(OP_ACONST_NULL).op(OP_AASTORE).branch(OP_GOTO, "t5_s")
+    c.label("t4_e").label("t4_h").op(OP_POP).op(OP_ILOAD_0).iconst(8).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("t4_s", "t4_e", "t4_h", "java/lang/ArrayIndexOutOfBoundsException")
+    # bit 16: anewarray size -1 -> NegativeArraySizeException
+    c.label("t5_s").iconst(-1).anewarray("Base").op(OP_POP).branch(OP_GOTO, "done")
+    c.label("t5_e").label("t5_h").op(OP_POP).op(OP_ILOAD_0).iconst(16).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("t5_s", "t5_e", "t5_h", "java/lang/NegativeArraySizeException")
+    c.label("done").op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "refArrayNullAndOob", "()I", 4, 2, c)
+
+    # refArrayStoreCheck()I -> bitmask 31
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+    # bit 1: Derived[2] storing Base -> ArrayStoreException
+    c.iconst(2).anewarray("Derived").op(OP_ASTORE_1)
+    c.label("s1_s").op(OP_ALOAD_1).iconst(0).new("Base").op(OP_DUP).iconst(1).invokespecial("Base", "<init>", "(I)V").op(OP_AASTORE).branch(OP_GOTO, "s2_s")
+    c.label("s1_e").label("s1_h").op(OP_POP).op(OP_ILOAD_0).iconst(1).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("s1_s", "s1_e", "s1_h", "java/lang/ArrayStoreException")
+    # bit 2: Base[2] storing String -> ArrayStoreException
+    c.iconst(2).anewarray("Base").op(OP_ASTORE_1)
+    c.label("s2_s").op(OP_ALOAD_1).iconst(0).ldc_str("nope").op(OP_AASTORE).branch(OP_GOTO, "s3")
+    c.label("s2_e").label("s2_h").op(OP_POP).op(OP_ILOAD_0).iconst(2).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("s2_s", "s2_e", "s2_h", "java/lang/ArrayStoreException")
+    # bit 4: int[2][] storing int[3] succeeds
+    c.label("s3").iconst(2).anewarray("[I").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).iconst(0).iconst(3).u1(OP_NEWARRAY, T_INT).op(OP_AASTORE)
+    c.op(OP_ILOAD_0).iconst(4).op(OP_IADD).op(OP_ISTORE_0)
+    # bit 8: int[2][] storing byte[3] -> ArrayStoreException
+    c.label("s4_s").op(OP_ALOAD_1).iconst(1).iconst(3).u1(OP_NEWARRAY, T_BYTE).op(OP_AASTORE).branch(OP_GOTO, "s5")
+    c.label("s4_e").label("s4_h").op(OP_POP).op(OP_ILOAD_0).iconst(8).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("s4_s", "s4_e", "s4_h", "java/lang/ArrayStoreException")
+    # bit 16: Object[3] storing int[2], Base, String succeeds
+    c.label("s5").iconst(3).anewarray("java/lang/Object").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).iconst(0).iconst(2).u1(OP_NEWARRAY, T_INT).op(OP_AASTORE)
+    c.op(OP_ALOAD_1).iconst(1).new("Base").op(OP_DUP).iconst(7).invokespecial("Base", "<init>", "(I)V").op(OP_AASTORE)
+    c.op(OP_ALOAD_1).iconst(2).ldc_str("ok").op(OP_AASTORE)
+    c.op(OP_ILOAD_0).iconst(16).op(OP_IADD).op(OP_ISTORE_0)
+    c.op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "refArrayStoreCheck", "()I", 6, 2, c)
+
+    # castAndInstanceof()I -> returns 1 if all 18 instanceof/checkcast checks pass
+    c = CodeBuilder(cb)
+    c.new("Derived").op(OP_DUP).iconst(3).iconst(4).invokespecial("Derived", "<init>", "(II)V").op(OP_ASTORE_0)
+    c.new("Base").op(OP_DUP).iconst(9).invokespecial("Base", "<init>", "(I)V").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_0).instanceof("Derived").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("Base").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("java/lang/Object").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("java/lang/String").branch(OP_IFNE, "fail")
+    c.op(OP_ACONST_NULL).instanceof("Base").branch(OP_IFNE, "fail")
+    c.op(OP_ALOAD_1).instanceof("Base").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_1).instanceof("Derived").branch(OP_IFNE, "fail")
+    # (Base) derived -> compute(0) == 34
+    c.op(OP_ALOAD_0).checkcast("Base").iconst(0).invokevirtual("Base", "compute", "(I)I")
+    c.iconst(34).branch(OP_IF_ICMPNE, "fail")
+    # (Derived) null passes
+    c.op(OP_ACONST_NULL).checkcast("Derived").branch(OP_IFNONNULL, "fail")
+    # (Derived) base throws ClassCastException
+    c.label("cc_s").op(OP_ALOAD_1).checkcast("Derived").op(OP_POP).branch(OP_GOTO, "fail")
+    c.label("cc_e").label("cc_h").op(OP_POP)
+    c.catch("cc_s", "cc_e", "cc_h", "java/lang/ClassCastException")
+    # array covariance & primitive distinction
+    c.iconst(2).anewarray("Derived").instanceof("[LBase;").branch(OP_IFEQ, "fail")
+    c.iconst(2).anewarray("Base").instanceof("[LDerived;").branch(OP_IFNE, "fail")
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).instanceof("[I").branch(OP_IFEQ, "fail")
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).instanceof("[B").branch(OP_IFNE, "fail")
+    c.iconst(2).u1(OP_NEWARRAY, T_BOOLEAN).instanceof("[Z").branch(OP_IFEQ, "fail")
+    c.iconst(2).u1(OP_NEWARRAY, T_BOOLEAN).instanceof("[B").branch(OP_IFNE, "fail")
+    c.iconst(1).anewarray("[I").instanceof("[Ljava/lang/Object;").branch(OP_IFEQ, "fail")
+    c.iconst(1).anewarray("[LDerived;").instanceof("[Ljava/lang/Object;").branch(OP_IFEQ, "fail")
+    # String instanceof String & Object
+    c.ldc_str("abc").instanceof("java/lang/String").branch(OP_IFEQ, "fail")
+    c.ldc_str("abc").instanceof("java/lang/Object").branch(OP_IFEQ, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "castAndInstanceof", "()I", 5, 2, c)
+
+    # checkcastUncaught()V -> throws ClassCastException
+    c = CodeBuilder(cb)
+    c.new("Base").op(OP_DUP).iconst(1).invokespecial("Base", "<init>", "(I)V")
+    c.checkcast("Derived").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "checkcastUncaught", "()V", 3, 0, c)
+
+    # tableSwitchTest(I)I -> low=-2..2
+    c = CodeBuilder(cb)
+    c.op(OP_ILOAD_0)
+    c.tableswitch("def", -2, ["c_m2", "c_m1", "c_0", "c_1", "c_2"])
+    c.label("c_m2").iconst(200).op(OP_IRETURN)
+    c.label("c_m1").iconst(100).op(OP_IRETURN)
+    c.label("c_0").iconst(10).op(OP_IRETURN)
+    c.label("c_1").iconst(20).op(OP_IRETURN)
+    c.label("c_2").iconst(30).op(OP_IRETURN)
+    c.label("def").iconst(-1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "tableSwitchTest", "(I)I", 1, 1, c)
+
+    # tableSwitchAligned(I)I -> adds 1, 2, or 3 NOPs to test non-trivial padding
+    c = CodeBuilder(cb)
+    c.op(OP_NOP).op(OP_NOP).op(OP_ILOAD_0)
+    c.tableswitch("def", -1, ["c_m1", "c_0", "c_1"])
+    c.label("c_m1").iconst(111).op(OP_IRETURN)
+    c.label("c_0").iconst(222).op(OP_IRETURN)
+    c.label("c_1").iconst(333).op(OP_IRETURN)
+    c.label("def").iconst(-7).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "tableSwitchAligned", "(I)I", 1, 1, c)
+
+    # lookupSwitchTest(I)I -> sparse keys incl INT32_MIN
+    c = CodeBuilder(cb)
+    c.op(OP_ILOAD_0)
+    c.lookupswitch("def", [
+        (-2147483648, "k_min"),
+        (-100, "k_neg"),
+        (0, "k_zero"),
+        (42, "k_42"),
+        (100000, "k_big"),
+    ])
+    c.label("k_min").iconst(999).op(OP_IRETURN)
+    c.label("k_neg").iconst(11).op(OP_IRETURN)
+    c.label("k_zero").iconst(22).op(OP_IRETURN)
+    c.label("k_42").iconst(33).op(OP_IRETURN)
+    c.label("k_big").iconst(44).op(OP_IRETURN)
+    c.label("def").iconst(-9).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "lookupSwitchTest", "(I)I", 1, 1, c)
+
+    # swapDup2Test()I ->
+    #   swap: 10, 3 -> swap -> 3 - 10 = -7
+    #   dup2(cat1): 10, 3 -> dup2 -> (10-3) + (10-3) = 14
+    #   dup2(cat2): 1000L -> dup2 -> ladd == 2000L -> lcmp == 0 -> +100
+    # returns -7 + 14 + 100 = 107
+    c = CodeBuilder(cb)
+    c.iconst(10).iconst(3).op(OP_SWAP).op(OP_ISUB).op(OP_ISTORE_0)
+    c.iconst(10).iconst(3).op(OP_DUP2).op(OP_ISUB).op(OP_ISTORE_1).op(OP_ISUB).op(OP_ILOAD_1).op(OP_IADD).op(OP_ILOAD_0).op(OP_IADD).op(OP_ISTORE_0)
+    c.ldc_long(1000).op(OP_DUP2).op(OP_LADD).ldc_long(2000).op(OP_LCMP).branch(OP_IFNE, "bad")
+    c.op(OP_ILOAD_0).iconst(100).op(OP_IADD).op(OP_IRETURN)
+    c.label("bad").iconst(-999).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "swapDup2Test", "()I", 6, 2, c)
+
+    # gcStressLoop(II)I -> allocates int[arr_len] repeatedly, dropping previous ref
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_2)  # checksum
+    c.iconst(0).op(OP_ISTORE_3)  # i
+    c.label("loop")
+    c.op(OP_ILOAD_3).op(OP_ILOAD_0).branch(OP_IF_ICMPGE, "done")
+    c.op(OP_ILOAD_1).u1(OP_NEWARRAY, T_INT).u1(OP_ASTORE, 4)
+    c.u1(OP_ALOAD, 4).iconst(0).op(OP_ILOAD_3).op(OP_IASTORE)
+    c.u1(OP_ALOAD, 4).op(OP_ILOAD_1).iconst(1).op(OP_ISUB).op(OP_ILOAD_3).iconst(2).op(OP_IMUL).op(OP_IASTORE)
+    c.op(OP_ILOAD_2)
+    c.u1(OP_ALOAD, 4).iconst(0).op(OP_IALOAD).op(OP_IADD)
+    c.u1(OP_ALOAD, 4).op(OP_ILOAD_1).iconst(1).op(OP_ISUB).op(OP_IALOAD).op(OP_IADD)
+    c.op(OP_ISTORE_2)
+    c.iinc(3, 1).branch(OP_GOTO, "loop")
+    c.label("done")
+    c.op(OP_ILOAD_2).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "gcStressLoop", "(II)I", 6, 5, c)
+
+    # gcMixedFragStress(I)I -> creates variable-sized live + dead payloads causing
+    # middle-of-arena holes to test free-list splitting & coalescing.
+    # Keeps Object[4] anchor alive; on each iter allocates int[64], byte[33], Base(i),
+    # Derived(i, i+1), stores transient in anchor[i % 4] and reads back previous slot.
+    c = CodeBuilder(cb)
+    c.iconst(4).anewarray("java/lang/Object").op(OP_ASTORE_1)
+    c.iconst(0).op(OP_ISTORE_2)  # acc
+    c.iconst(0).op(OP_ISTORE_3)  # i
+    c.label("loop")
+    c.op(OP_ILOAD_3).op(OP_ILOAD_0).branch(OP_IF_ICMPGE, "done")
+    # transient garbage allocations of mixed sizes
+    c.s1(OP_BIPUSH, 64).u1(OP_NEWARRAY, T_INT).op(OP_POP)
+    c.s1(OP_BIPUSH, 33).u1(OP_NEWARRAY, T_BYTE).op(OP_POP)
+    c.new("Derived").op(OP_DUP).op(OP_ILOAD_3).op(OP_ILOAD_3).iconst(1).op(OP_IADD)
+    c.invokespecial("Derived", "<init>", "(II)V").u1(OP_ASTORE, 4)
+    # idx = i % 4 -> store in anchor[idx]
+    c.op(OP_ALOAD_1).op(OP_ILOAD_3).iconst(4).op(OP_IREM).u1(OP_ALOAD, 4).op(OP_AASTORE)
+    # allocate another int[48] so Derived isn't at tail
+    c.s1(OP_BIPUSH, 48).u1(OP_NEWARRAY, T_INT).op(OP_POP)
+    # read anchor[0] if non-null and add x field
+    c.op(OP_ALOAD_1).iconst(0).op(OP_AALOAD).checkcast("Base").getfield("Base", "x", "I")
+    c.op(OP_ILOAD_2).op(OP_IADD).op(OP_ISTORE_2)
+    c.iinc(3, 1).branch(OP_GOTO, "loop")
+    c.label("done")
+    c.op(OP_ILOAD_2).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "gcMixedFragStress", "(I)I", 6, 5, c)
+
+    # anewarrayDeniedAmbient()I
+    c = CodeBuilder(cb)
+    c.label("ts").iconst(2).anewarray("java/io/File").op(OP_POP).iconst(0).op(OP_IRETURN)
+    c.label("te").label("th").op(OP_POP).iconst(1).op(OP_IRETURN)
+    c.catch("ts", "te", "th", "java/lang/SecurityException")
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "anewarrayDeniedAmbient", "()I", 2, 1, c)
+
+    # anewarrayDeniedAmbientNested()I
+    c = CodeBuilder(cb)
+    c.label("ts").iconst(2).anewarray("[Ljava/net/Socket;").op(OP_POP).iconst(0).op(OP_IRETURN)
+    c.label("te").label("th").op(OP_POP).iconst(1).op(OP_IRETURN)
+    c.catch("ts", "te", "th", "java/lang/SecurityException")
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "anewarrayDeniedAmbientNested", "()I", 2, 1, c)
+    return cb.build()
+
+
+def build_wave2_malformed_ops() -> bytes:
+    """Valid .class container holding intentionally malformed switch/anewarray bytecode."""
+    cb = ClassBuilder("Wave2BadOps")
+
+    # 1. tableswitch with non-zero padding byte (0x55)
+    c = CodeBuilder(cb)
+    c.iconst(0).tableswitch("def", 0, ["def"], pad_byte=0x55)
+    c.label("def").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "tableSwitchBadPad", "()V", 2, 0, c)
+
+    # 2. tableswitch with low > high
+    c = CodeBuilder(cb)
+    c.iconst(0)
+    c.op(OP_TABLESWITCH)
+    c._emit_switch_pad(0)
+    c.buf += struct.pack(">iii", 16, 10, 5)  # low=10 > high=5
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "tableSwitchBadRange", "()V", 2, 0, c)
+
+    # 3. tableswitch with overflowing range (INT32_MIN .. INT32_MAX)
+    c = CodeBuilder(cb)
+    c.iconst(0)
+    c.op(OP_TABLESWITCH)
+    c._emit_switch_pad(0)
+    c.buf += struct.pack(">iii", 16, -2147483648, 2147483647)
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "tableSwitchOverflowRange", "()V", 2, 0, c)
+
+    # 4. tableswitch with out-of-bounds default jump target
+    c = CodeBuilder(cb)
+    c.iconst(0)
+    c.op(OP_TABLESWITCH)
+    c._emit_switch_pad(0)
+    c.buf += struct.pack(">iiii", 9999, 0, 0, 20)
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "tableSwitchBadTarget", "()V", 2, 0, c)
+
+    # 5. lookupswitch with negative npairs
+    c = CodeBuilder(cb)
+    c.iconst(0)
+    c.op(OP_LOOKUPSWITCH)
+    c._emit_switch_pad(0)
+    c.buf += struct.pack(">ii", 12, -1)
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "lookupSwitchNegPairs", "()V", 2, 0, c)
+
+    # 6. lookupswitch with unsorted/duplicate match keys
+    c = CodeBuilder(cb)
+    c.iconst(5).lookupswitch("def", [(10, "def"), (5, "def")])
+    c.label("def").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "lookupSwitchUnsorted", "()V", 2, 0, c)
+
+    # 7. lookupswitch with out-of-bounds jump target
+    c = CodeBuilder(cb)
+    c.iconst(1)
+    c.op(OP_LOOKUPSWITCH)
+    c._emit_switch_pad(0)
+    c.buf += struct.pack(">iiii", 20, 1, 1, 9999)
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "lookupSwitchBadTarget", "()V", 2, 0, c)
+
+    # 8. lookupswitch with non-zero padding byte
+    c = CodeBuilder(cb)
+    c.iconst(0).lookupswitch("def", [(0, "def")], pad_byte=0x01)
+    c.label("def").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "lookupSwitchBadPad", "()V", 2, 0, c)
+
+    # 9. anewarray with malformed array descriptor "[Q"
+    c = CodeBuilder(cb)
+    c.iconst(1).anewarray("[Q").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "anewarrayBadDesc", "()V", 2, 0, c)
+
+    # 10. anewarray with bare primitive type "I"
+    c = CodeBuilder(cb)
+    c.iconst(1).anewarray("I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "anewarrayPrimitive", "()V", 2, 0, c)
+
+    # 11. anewarray with unknown class "NoSuchClass"
+    c = CodeBuilder(cb)
+    c.iconst(1).anewarray("NoSuchClass").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "anewarrayUnknown", "()V", 2, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -873,6 +1258,8 @@ def main() -> int:
         "MyAppException": build_my_app_exception(),
         "ExceptionTest": build_exception_test(),
         "CapTest": build_cap_test(),
+        "Wave2Test": build_wave2_test(),
+        "Wave2BadOps": build_wave2_malformed_ops(),
     }
     bad_fixtures = build_malformed_fixtures()
 
