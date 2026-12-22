@@ -350,6 +350,25 @@ let private writeI64LE (buf: byte[]) (off: int) (v: int64) : unit =
 let private readI64LE (buf: byte[]) (off: int) : int64 =
     int64 (readU64LE buf off)
 
+// Pure integer IEEE-754 bit helpers (zero FPU/libm dependency)
+let private isF32NaN (bits: uint32) : bool =
+    (bits &&& 0x7F800000u) = 0x7F800000u && (bits &&& 0x007FFFFFu) <> 0u
+
+let private isF64NaN (bits: uint64) : bool =
+    (bits &&& 0x7FF0000000000000UL) = 0x7FF0000000000000UL && (bits &&& 0x000FFFFFFFFFFFFFUL) <> 0UL
+
+let private f32OrderKey (bits: uint32) : uint32 =
+    let mag = bits &&& 0x7FFFFFFFu
+    if mag = 0u then 0x80000000u
+    elif (bits &&& 0x80000000u) <> 0u then 0xFFFFFFFFu ^^^ bits
+    else bits ||| 0x80000000u
+
+let private f64OrderKey (bits: uint64) : uint64 =
+    let mag = bits &&& 0x7FFFFFFFFFFFFFFFUL
+    if mag = 0UL then 0x8000000000000000UL
+    elif (bits &&& 0x8000000000000000UL) <> 0UL then 0xFFFFFFFFFFFFFFFFUL ^^^ bits
+    else bits ||| 0x8000000000000000UL
+
 // Safe linear-memory bounds helpers (overflow-free using int64 arithmetic)
 let private memRangeOk (memLen: int) (off: int) (len: int) : bool =
     off >= 0 && len >= 0 && int64 off + int64 len <= int64 memLen
@@ -3113,6 +3132,7 @@ type private WasmModule = {
     HasMemory: bool
     GlobalInits: int64[]
     GlobalTypes: byte[]
+    GlobalMuts: byte[]
     Exports: WasmExport[]
     CodeBodies: byte[][]
     DataSegs: WasmDataSeg[]
@@ -3233,16 +3253,60 @@ let private parseConstI32Expr (r: Reader) : WasiResult<int> =
             | _ -> Err Inval
     | _ -> Err Inval
 
-let private parseConstI64Expr (r: Reader) : WasiResult<int64> =
+let private parseGlobalInitExpr
+    (r: Reader)
+    (valType: int)
+    (definedCount: int)
+    (gTypes: byte[])
+    (gMuts: byte[])
+    (gInits: int64[])
+    : WasiResult<int64> =
     match rdU8 r with
-    | Ok 0x42 ->
-        match rdLebI64 r with
-        | Err e -> Err e
-        | Ok v ->
-            match rdU8 r with
-            | Ok 0x0B -> Ok v
-            | _ -> Err Inval
-    | _ -> Err Inval
+    | Err e -> Err e
+    | Ok op ->
+        if op = 0x41 && valType = 0x7F then // i32.const
+            match rdLebI32 r with
+            | Err e -> Err e
+            | Ok v ->
+                match rdU8 r with
+                | Ok 0x0B -> Ok (int64 v)
+                | _ -> Err Inval
+        elif op = 0x42 && valType = 0x7E then // i64.const
+            match rdLebI64 r with
+            | Err e -> Err e
+            | Ok v ->
+                match rdU8 r with
+                | Ok 0x0B -> Ok v
+                | _ -> Err Inval
+        elif op = 0x43 && valType = 0x7D then // f32.const (4-byte fixed LE IEEE-754 bits)
+            if r.Limit - r.Pos < 4 then Err Inval
+            else
+                let v = readU32LE r.Bytes r.Pos
+                r.Pos <- r.Pos + 4
+                match rdU8 r with
+                | Ok 0x0B -> Ok (int64 v)
+                | _ -> Err Inval
+        elif op = 0x44 && valType = 0x7C then // f64.const (8-byte fixed LE IEEE-754 bits)
+            if r.Limit - r.Pos < 8 then Err Inval
+            else
+                let v = readU64LE r.Bytes r.Pos
+                r.Pos <- r.Pos + 8
+                match rdU8 r with
+                | Ok 0x0B -> Ok (int64 v)
+                | _ -> Err Inval
+        elif op = 0x23 then // global.get (prior immutable global of matching valtype only)
+            match rdLebU32 r with
+            | Err e -> Err e
+            | Ok idxU ->
+                if idxU >= uint32 definedCount then Err Inval
+                else
+                    let idx = int idxU
+                    if int gTypes.[idx] <> valType || gMuts.[idx] <> 0uy then Err Inval
+                    else
+                        match rdU8 r with
+                        | Ok 0x0B -> Ok gInits.[idx]
+                        | _ -> Err Inval
+        else Err Inval
 
 let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmModule> =
     if wasm.Length < 8 then Err Inval
@@ -3258,6 +3322,7 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
         let mutable maxPages = maxPagesCap
         let mutable globalInits : int64[] = [||]
         let mutable globalTypes : byte[] = [||]
+        let mutable globalMuts : byte[] = [||]
         let mutable exports : WasmExport[] = [||]
         let mutable codeBodies : byte[][] = [||]
         let mutable dataSegs : WasmDataSeg[] = [||]
@@ -3388,24 +3453,25 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
                                 else
                                     let inits = Array.zeroCreate<int64> cnt
                                     let gTypes = Array.zeroCreate<byte> cnt
+                                    let gMuts = Array.zeroCreate<byte> cnt
                                     let mutable i = 0
                                     while i < cnt && parseErr.IsNone do
                                         match rdU8 sr, rdU8 sr with
-                                        | Ok valType, Ok _mut ->
-                                            gTypes.[i] <- byte valType
-                                            if valType = 0x7F then
-                                                match parseConstI32Expr sr with
-                                                | Ok v -> inits.[i] <- int64 v
-                                                | Err e -> parseErr <- Some e
-                                            elif valType = 0x7E then
-                                                match parseConstI64Expr sr with
+                                        | Ok valType, Ok mutFlag ->
+                                            if (valType <> 0x7F && valType <> 0x7E && valType <> 0x7D && valType <> 0x7C)
+                                               || (mutFlag <> 0 && mutFlag <> 1) then
+                                                parseErr <- Some Inval
+                                            else
+                                                gTypes.[i] <- byte valType
+                                                gMuts.[i] <- byte mutFlag
+                                                match parseGlobalInitExpr sr valType i gTypes gMuts inits with
                                                 | Ok v -> inits.[i] <- v
                                                 | Err e -> parseErr <- Some e
-                                            else parseErr <- Some Inval
                                         | _ -> parseErr <- Some Inval
                                         i <- i + 1
                                     globalInits <- inits
                                     globalTypes <- gTypes
+                                    globalMuts <- gMuts
                         | 7 -> // Export section
                             match rdLebU32 sr with
                             | Err e -> parseErr <- Some e
@@ -3443,7 +3509,7 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
                                                 sr.Pos <- sr.Pos + bLen
                                         i <- i + 1
                                     codeBodies <- arr
-                        | 11 -> // Data section (active segments with i32.const offset)
+                        | 11 -> // Data section (active segments strictly require i32.const offset; elem/data offsets stay i32)
                             match rdLebU32 sr with
                             | Err e -> parseErr <- Some e
                             | Ok cntU ->
@@ -3482,6 +3548,7 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
                  HasMemory = hasMem
                  GlobalInits = globalInits
                  GlobalTypes = globalTypes
+                 GlobalMuts = globalMuts
                  Exports = exports
                  CodeBodies = codeBodies
                  DataSegs = dataSegs }
@@ -4685,7 +4752,7 @@ let private execLinkedResumeWithMode
                 | 0x24 -> // global.set
                     let idx = int (readUImm fr)
                     let v = pop ()
-                    if idx < 0 || idx >= globals.Length then trapErr <- Some Inval
+                    if idx < 0 || idx >= globals.Length || idx >= m.GlobalMuts.Length || m.GlobalMuts.[idx] <> 1uy then trapErr <- Some Inval
                     elif trapErr.IsNone then globals.[idx] <- v
                 | 0x28 | 0x29 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2E | 0x2F -> // loads
                     let _align = readUImm fr
@@ -4782,6 +4849,40 @@ let private execLinkedResumeWithMode
                     let a = pop ()
                     if trapErr.IsNone then
                         push (if (if op = 0x51 then a = b else a <> b) then 1L else 0L)
+                | 0x5B | 0x5C | 0x5D | 0x5E | 0x5F | 0x60 -> // f32 comparisons (pure integer IEEE-754)
+                    let b = uint32 (pop ())
+                    let a = uint32 (pop ())
+                    if trapErr.IsNone then
+                        let r =
+                            if isF32NaN a || isF32NaN b then op = 0x5C
+                            else
+                                let ka = f32OrderKey a
+                                let kb = f32OrderKey b
+                                match op with
+                                | 0x5B -> ka = kb
+                                | 0x5C -> ka <> kb
+                                | 0x5D -> ka < kb
+                                | 0x5E -> ka > kb
+                                | 0x5F -> ka <= kb
+                                | _ -> ka >= kb
+                        push (if r then 1L else 0L)
+                | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 -> // f64 comparisons (pure integer IEEE-754)
+                    let b = uint64 (pop ())
+                    let a = uint64 (pop ())
+                    if trapErr.IsNone then
+                        let r =
+                            if isF64NaN a || isF64NaN b then op = 0x62
+                            else
+                                let ka = f64OrderKey a
+                                let kb = f64OrderKey b
+                                match op with
+                                | 0x61 -> ka = kb
+                                | 0x62 -> ka <> kb
+                                | 0x63 -> ka < kb
+                                | 0x64 -> ka > kb
+                                | 0x65 -> ka <= kb
+                                | _ -> ka >= kb
+                        push (if r then 1L else 0L)
                 | 0x6A | 0x6B | 0x6C | 0x6D | 0x6E | 0x6F | 0x70
                 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 ->
                     let b = int (pop ())
@@ -5118,14 +5219,14 @@ and CabiVal =
 /// any NaN bit pattern normalizes to canonical quiet NaN `0x7FC00000u`.
 /// All non-NaN bit patterns (including `-0.0`, `+0.0`, `+-inf`, subnormals) are preserved bit-exact.
 let canonicalizeF32Bits (bits: uint32) : uint32 =
-    if (bits &&& 0x7F800000u) = 0x7F800000u && (bits &&& 0x007FFFFFu) <> 0u then 0x7FC00000u
+    if isF32NaN bits then 0x7FC00000u
     else bits
 
 /// Deterministic IEEE-754 `f64` NaN canonicalization per Component Model Canonical ABI:
 /// any NaN bit pattern normalizes to canonical quiet NaN `0x7FF8000000000000UL`.
 /// All non-NaN bit patterns (including `-0.0`, `+0.0`, `+-inf`, subnormals) are preserved bit-exact.
 let canonicalizeF64Bits (bits: uint64) : uint64 =
-    if (bits &&& 0x7FF0000000000000UL) = 0x7FF0000000000000UL && (bits &&& 0x000FFFFFFFFFFFFFUL) <> 0UL then 0x7FF8000000000000UL
+    if isF64NaN bits then 0x7FF8000000000000UL
     else bits
 
 let private cabiDiscWidth (numCases: int) : int =

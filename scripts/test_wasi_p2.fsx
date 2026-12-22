@@ -8534,7 +8534,351 @@ let testWave15 () =
             && instanceMemorySize inst = 196608)
 
 // ============================================================================
-// 31. Built-in bootProbe ()
+// 31. Wave 16: f32/f64 IEEE-754 Comparisons & Global Constant Expressions
+// ============================================================================
+
+let testWave16 () =
+    let f32t = 0x7Duy
+    let f64t = 0x7Cuy
+    let opF32Const (bits: uint32) = cat [ [| 0x43uy |]; BitConverter.GetBytes(bits) ]
+    let opF64Const (bits: uint64) = cat [ [| 0x44uy |]; BitConverter.GetBytes(bits) ]
+    let opI64Const (v: int64) =
+        let out = ResizeArray<byte>()
+        let mutable n = v
+        let mutable go = true
+        while go do
+            let b = int (n &&& 0x7FL)
+            n <- n >>> 7
+            let signBit = (b &&& 0x40) <> 0
+            if (n = 0L && not signBit) || (n = -1L && signBit) then
+                out.Add(byte b)
+                go <- false
+            else
+                out.Add(byte (b ||| 0x80))
+        cat [ [| 0x42uy |]; out.ToArray() ]
+    let opF32Eq = [| 0x5Buy |]
+    let opF32Ne = [| 0x5Cuy |]
+    let opF32Lt = [| 0x5Duy |]
+    let opF32Gt = [| 0x5Euy |]
+    let opF32Le = [| 0x5Fuy |]
+    let opF32Ge = [| 0x60uy |]
+    let opF64Eq = [| 0x61uy |]
+    let opF64Ne = [| 0x62uy |]
+    let opF64Lt = [| 0x63uy |]
+    let opF64Gt = [| 0x64uy |]
+    let opF64Le = [| 0x65uy |]
+    let opF64Ge = [| 0x66uy |]
+    let opGlobalGet (idx: uint32) = cat [ [| 0x23uy |]; lebU32 idx ]
+    let opGlobalSet (idx: uint32) = cat [ [| 0x24uy |]; lebU32 idx ]
+    let opReintF32 = [| 0xBEuy |]
+    let opReintF64 = [| 0xBFuy |]
+    let opReintI32F32 = [| 0xBCuy |]
+    let opReintI64F64 = [| 0xBDuy |]
+
+    let buildWasmWithGlobals
+        (types: byte[] list)
+        (globals: byte[] list)
+        (funcs: int list)
+        (minP: int)
+        (maxP: int)
+        (exports: byte[] list)
+        (codes: byte[] list)
+        (datas: byte[] list)
+        : byte[] =
+        cat [
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+            sec 1uy (vec types)
+            sec 3uy (vec (funcs |> List.map (uint32 >> lebU32)))
+            (if maxP > 0 then memSec minP maxP else [||])
+            (if globals.IsEmpty then [||] else sec 6uy (vec globals))
+            sec 7uy (vec exports)
+            sec 10uy (vec codes)
+            (if datas.IsEmpty then [||] else sec 11uy (vec datas))
+        ]
+
+    let h = createHost emptyCapabilities
+
+    // --- A. Pure integer IEEE-754 f32 comparisons (0x5B..0x60) ---
+    // (rank, bits): -0.0 and +0.0 share rank 5
+    let f32Ordered = [|
+        (0, 0xFF800000u) // -inf
+        (1, 0xFF7FFFFFu) // -max normal
+        (2, 0xBFC00000u) // -1.5
+        (3, 0xBF800000u) // -1.0
+        (4, 0x80000001u) // -min subnormal
+        (5, 0x80000000u) // -0.0
+        (5, 0x00000000u) // +0.0
+        (6, 0x00000001u) // +min subnormal
+        (7, 0x3F800000u) // +1.0
+        (8, 0x3FC00000u) // +1.5
+        (9, 0x7F7FFFFFu) // +max normal
+        (10, 0x7F800000u) // +inf
+    |]
+    let f32NaNs = [|
+        0x7F800001u // +sNaN
+        0xFF800042u // -sNaN
+        0x7FC00000u // canonical +qNaN
+        0x7FC12345u // +qNaN payload
+        0xFFC0DEADu // -qNaN payload
+        0x7FFFFFFFu // +qNaN max mantissa
+    |]
+
+    let f32CmpWasm =
+        let mkBody op = codeBody [] (cat [ opLocalGet 0; opReintF32; opLocalGet 1; opReintF32; op ])
+        buildWasm
+            [ funcType [ i32t; i32t ] [ i32t ] ]
+            []
+            [ 0; 0; 0; 0; 0; 0 ]
+            0 0
+            [ expFunc "eq" 0; expFunc "ne" 1; expFunc "lt" 2; expFunc "gt" 3; expFunc "le" 4; expFunc "ge" 5 ]
+            [ mkBody opF32Eq; mkBody opF32Ne; mkBody opF32Lt; mkBody opF32Gt; mkBody opF32Le; mkBody opF32Ge ]
+            []
+
+    match instantiateModule h f32CmpWasm 1 with
+    | Err e -> check (sprintf "w16-f32-cmp-inst (%A)" e) false
+    | Ok inst ->
+        let callOp name a b =
+            match callInstanceFunc inst name [| int64 (int a); int64 (int b) |] 1000 with
+            | Ok r -> int r.ReturnValue
+            | Err _ -> -1
+        let mutable allOrdOk = true
+        for (ra, a) in f32Ordered do
+            for (rb, b) in f32Ordered do
+                if callOp "eq" a b <> (if ra = rb then 1 else 0) then allOrdOk <- false
+                if callOp "ne" a b <> (if ra <> rb then 1 else 0) then allOrdOk <- false
+                if callOp "lt" a b <> (if ra < rb then 1 else 0) then allOrdOk <- false
+                if callOp "gt" a b <> (if ra > rb then 1 else 0) then allOrdOk <- false
+                if callOp "le" a b <> (if ra <= rb then 1 else 0) then allOrdOk <- false
+                if callOp "ge" a b <> (if ra >= rb then 1 else 0) then allOrdOk <- false
+        check "w16-f32-cmp-all-ordered-pairs" allOrdOk
+        check "w16-f32-cmp-signed-zero" (
+            callOp "eq" 0x80000000u 0x00000000u = 1
+            && callOp "eq" 0x00000000u 0x80000000u = 1
+            && callOp "ne" 0x80000000u 0x00000000u = 0
+            && callOp "lt" 0x80000000u 0x00000000u = 0
+            && callOp "gt" 0x80000000u 0x00000000u = 0
+            && callOp "le" 0x80000000u 0x00000000u = 1
+            && callOp "ge" 0x80000000u 0x00000000u = 1)
+        let mutable allNanOk = true
+        for n in f32NaNs do
+            for (_, v) in f32Ordered do
+                for (a, b) in [ (n, v); (v, n) ] do
+                    if callOp "eq" a b <> 0 then allNanOk <- false
+                    if callOp "ne" a b <> 1 then allNanOk <- false
+                    if callOp "lt" a b <> 0 then allNanOk <- false
+                    if callOp "gt" a b <> 0 then allNanOk <- false
+                    if callOp "le" a b <> 0 then allNanOk <- false
+                    if callOp "ge" a b <> 0 then allNanOk <- false
+            for m in f32NaNs do
+                if callOp "eq" n m <> 0 then allNanOk <- false
+                if callOp "ne" n m <> 1 then allNanOk <- false
+                if callOp "lt" n m <> 0 then allNanOk <- false
+                if callOp "gt" n m <> 0 then allNanOk <- false
+                if callOp "le" n m <> 0 then allNanOk <- false
+                if callOp "ge" n m <> 0 then allNanOk <- false
+        check "w16-f32-cmp-all-nan-pairs" allNanOk
+
+    // --- B. Pure integer IEEE-754 f64 comparisons (0x61..0x66) ---
+    let f64Ordered = [|
+        (0, 0xFFF0000000000000UL) // -inf
+        (1, 0xFFEFFFFFFFFFFFFFUL) // -max normal
+        (2, 0xBFF8000000000000UL) // -1.5
+        (3, 0xBFF0000000000000UL) // -1.0
+        (4, 0x8000000000000001UL) // -min subnormal
+        (5, 0x8000000000000000UL) // -0.0
+        (5, 0x0000000000000000UL) // +0.0
+        (6, 0x0000000000000001UL) // +min subnormal
+        (7, 0x3FF0000000000000UL) // +1.0
+        (8, 0x3FF8000000000000UL) // +1.5
+        (9, 0x7FEFFFFFFFFFFFFFUL) // +max normal
+        (10, 0x7FF0000000000000UL) // +inf
+    |]
+    let f64NaNs = [|
+        0x7FF0000000000001UL // +sNaN
+        0xFFF0000000001234UL // -sNaN
+        0x7FF8000000000000UL // canonical +qNaN
+        0x7FF8000012345678UL // +qNaN payload
+        0xFFF8DEAD0000BEEFUL // -qNaN payload
+        0x7FFFFFFFFFFFFFFFUL // +qNaN max mantissa
+    |]
+
+    let f64CmpWasm =
+        let mkBody op = codeBody [] (cat [ opLocalGet 0; opReintF64; opLocalGet 1; opReintF64; op ])
+        buildWasm
+            [ funcType [ i64t; i64t ] [ i32t ] ]
+            []
+            [ 0; 0; 0; 0; 0; 0 ]
+            0 0
+            [ expFunc "eq" 0; expFunc "ne" 1; expFunc "lt" 2; expFunc "gt" 3; expFunc "le" 4; expFunc "ge" 5 ]
+            [ mkBody opF64Eq; mkBody opF64Ne; mkBody opF64Lt; mkBody opF64Gt; mkBody opF64Le; mkBody opF64Ge ]
+            []
+
+    match instantiateModule h f64CmpWasm 1 with
+    | Err e -> check (sprintf "w16-f64-cmp-inst (%A)" e) false
+    | Ok inst ->
+        let callOp name a b =
+            match callInstanceFunc inst name [| int64 a; int64 b |] 1000 with
+            | Ok r -> int r.ReturnValue
+            | Err _ -> -1
+        let mutable allOrdOk = true
+        for (ra, a) in f64Ordered do
+            for (rb, b) in f64Ordered do
+                if callOp "eq" a b <> (if ra = rb then 1 else 0) then allOrdOk <- false
+                if callOp "ne" a b <> (if ra <> rb then 1 else 0) then allOrdOk <- false
+                if callOp "lt" a b <> (if ra < rb then 1 else 0) then allOrdOk <- false
+                if callOp "gt" a b <> (if ra > rb then 1 else 0) then allOrdOk <- false
+                if callOp "le" a b <> (if ra <= rb then 1 else 0) then allOrdOk <- false
+                if callOp "ge" a b <> (if ra >= rb then 1 else 0) then allOrdOk <- false
+        check "w16-f64-cmp-all-ordered-pairs" allOrdOk
+        check "w16-f64-cmp-signed-zero" (
+            callOp "eq" 0x8000000000000000UL 0x0000000000000000UL = 1
+            && callOp "eq" 0x0000000000000000UL 0x8000000000000000UL = 1
+            && callOp "ne" 0x8000000000000000UL 0x0000000000000000UL = 0
+            && callOp "lt" 0x8000000000000000UL 0x0000000000000000UL = 0
+            && callOp "gt" 0x8000000000000000UL 0x0000000000000000UL = 0
+            && callOp "le" 0x8000000000000000UL 0x0000000000000000UL = 1
+            && callOp "ge" 0x8000000000000000UL 0x0000000000000000UL = 1)
+        let mutable allNanOk = true
+        for n in f64NaNs do
+            for (_, v) in f64Ordered do
+                for (a, b) in [ (n, v); (v, n) ] do
+                    if callOp "eq" a b <> 0 then allNanOk <- false
+                    if callOp "ne" a b <> 1 then allNanOk <- false
+                    if callOp "lt" a b <> 0 then allNanOk <- false
+                    if callOp "gt" a b <> 0 then allNanOk <- false
+                    if callOp "le" a b <> 0 then allNanOk <- false
+                    if callOp "ge" a b <> 0 then allNanOk <- false
+            for m in f64NaNs do
+                if callOp "eq" n m <> 0 then allNanOk <- false
+                if callOp "ne" n m <> 1 then allNanOk <- false
+                if callOp "lt" n m <> 0 then allNanOk <- false
+                if callOp "gt" n m <> 0 then allNanOk <- false
+                if callOp "le" n m <> 0 then allNanOk <- false
+                if callOp "ge" n m <> 0 then allNanOk <- false
+        check "w16-f64-cmp-all-nan-pairs" allNanOk
+
+    // Stack underflow traps for f32/f64 comparisons
+    check "w16-cmp-underflow-traps" (
+        let mkOne op = buildWasm [ funcType [] [ i32t ] ] [] [ 0 ] 0 0 [ expFunc "f" 0 ] [ codeBody [] (cat [ opF32Const 0u; op ]) ] []
+        let mkOne64 op = buildWasm [ funcType [] [ i32t ] ] [] [ 0 ] 0 0 [ expFunc "f" 0 ] [ codeBody [] (cat [ opF64Const 0UL; op ]) ] []
+        [ opF32Eq; opF32Ne; opF32Lt; opF32Gt; opF32Le; opF32Ge ]
+        |> List.forall (fun op -> match runModule h (mkOne op) "f" [||] 100 1 with Err Inval -> true | _ -> false)
+        && ([ opF64Eq; opF64Ne; opF64Lt; opF64Gt; opF64Le; opF64Ge ]
+            |> List.forall (fun op -> match runModule h (mkOne64 op) "f" [||] 100 1 with Err Inval -> true | _ -> false)))
+
+    // --- C. f32/f64 constant-expression global initializers (const + mut + global.get) ---
+    let gF32ConstBits = 0x3F050B05u // contains 0x05/0x0B bytes
+    let gF32NegSNaN = 0xFF800042u
+    let gF64ConstBits = 0xFFF8DEAD050B050BUL // negative qNaN containing 0x05/0x0B bytes
+    let gF64NegZero = 0x8000000000000000UL
+    let gF32Subnorm = 0x00000001u
+    let gF64PosInf = 0x7FF0000000000000UL
+
+    let globalsWasm =
+        buildWasmWithGlobals
+            [ funcType [] [ i32t ]
+              funcType [ i32t ] []
+              funcType [] [ i64t ]
+              funcType [ i64t ] [] ]
+            [ cat [ [| f32t; 0x00uy |]; opF32Const gF32ConstBits; [| 0x0Buy |] ]       // 0: const f32
+              cat [ [| f32t; 0x00uy |]; opGlobalGet 0u; [| 0x0Buy |] ]                 // 1: const f32 = global.get 0
+              cat [ [| f32t; 0x01uy |]; opGlobalGet 1u; [| 0x0Buy |] ]                 // 2: mut f32 = global.get 1 (chain)
+              cat [ [| f32t; 0x00uy |]; opF32Const gF32NegSNaN; [| 0x0Buy |] ]         // 3: const f32 sNaN
+              cat [ [| f64t; 0x00uy |]; opF64Const gF64ConstBits; [| 0x0Buy |] ]       // 4: const f64 qNaN
+              cat [ [| f64t; 0x00uy |]; opGlobalGet 4u; [| 0x0Buy |] ]                 // 5: const f64 = global.get 4
+              cat [ [| f64t; 0x01uy |]; opGlobalGet 5u; [| 0x0Buy |] ]                 // 6: mut f64 = global.get 5 (chain)
+              cat [ [| f64t; 0x00uy |]; opF64Const gF64NegZero; [| 0x0Buy |] ]         // 7: const f64 -0.0
+              cat [ [| i32t; 0x00uy |]; opI32Const 123; [| 0x0Buy |] ]                 // 8: const i32
+              cat [ [| i32t; 0x01uy |]; opGlobalGet 8u; [| 0x0Buy |] ]                 // 9: mut i32 = global.get 8
+              cat [ [| i64t; 0x00uy |]; opI64Const -9876543210L; [| 0x0Buy |] ]        // 10: const i64
+              cat [ [| i64t; 0x01uy |]; opGlobalGet 10u; [| 0x0Buy |] ] ]              // 11: mut i64 = global.get 10
+            [ 0; 0; 1; 0; 1; 2; 2; 3; 2; 3; 0; 0; 2 ]
+            0 0
+            [ expFunc "get_f32_c" 0; expFunc "get_f32_m" 1; expFunc "set_f32_m" 2; expFunc "get_f32_snan" 3; expFunc "bad_set_f32_c" 4
+              expFunc "get_f64_c" 5; expFunc "get_f64_m" 6; expFunc "set_f64_m" 7; expFunc "get_f64_nz" 8; expFunc "bad_set_f64_c" 9
+              expFunc "get_i32_m" 10; expFunc "bad_set_i32_c" 11; expFunc "get_i64_m" 12 ]
+            [ codeBody [] (cat [ opGlobalGet 1u; opReintI32F32 ])
+              codeBody [] (cat [ opGlobalGet 2u; opReintI32F32 ])
+              codeBody [] (cat [ opLocalGet 0; opReintF32; opGlobalSet 2u ])
+              codeBody [] (cat [ opGlobalGet 3u; opReintI32F32 ])
+              codeBody [] (cat [ opLocalGet 0; opReintF32; opGlobalSet 0u ])
+              codeBody [] (cat [ opGlobalGet 5u; opReintI64F64 ])
+              codeBody [] (cat [ opGlobalGet 6u; opReintI64F64 ])
+              codeBody [] (cat [ opLocalGet 0; opReintF64; opGlobalSet 6u ])
+              codeBody [] (cat [ opGlobalGet 7u; opReintI64F64 ])
+              codeBody [] (cat [ opLocalGet 0; opReintF64; opGlobalSet 4u ])
+              codeBody [] (opGlobalGet 9u)
+              codeBody [] (cat [ opI32Const 7; opGlobalSet 8u ])
+              codeBody [] (opGlobalGet 11u) ]
+            []
+
+    match instantiateModule h globalsWasm 1 with
+    | Err e -> check (sprintf "w16-globals-inst (%A)" e) false
+    | Ok inst ->
+        check "w16-f32-globals-init-bits" (
+            (match callInstanceFunc inst "get_f32_c" [||] 100 with Ok r -> r.ReturnValue = int64 (int gF32ConstBits) | _ -> false)
+            && (match callInstanceFunc inst "get_f32_m" [||] 100 with Ok r -> r.ReturnValue = int64 (int gF32ConstBits) | _ -> false)
+            && (match callInstanceFunc inst "get_f32_snan" [||] 100 with Ok r -> r.ReturnValue = int64 (int gF32NegSNaN) | _ -> false))
+        check "w16-f32-globals-mut-set-persists" (
+            (match callInstanceFunc inst "set_f32_m" [| int64 (int gF32Subnorm) |] 100 with Ok _ -> true | _ -> false)
+            && (match callInstanceFunc inst "get_f32_m" [||] 100 with Ok r -> r.ReturnValue = int64 (int gF32Subnorm) | _ -> false)
+            && (match callInstanceFunc inst "get_f32_c" [||] 100 with Ok r -> r.ReturnValue = int64 (int gF32ConstBits) | _ -> false))
+        check "w16-f64-globals-init-bits" (
+            (match callInstanceFunc inst "get_f64_c" [||] 100 with Ok r -> r.ReturnValue = int64 gF64ConstBits | _ -> false)
+            && (match callInstanceFunc inst "get_f64_m" [||] 100 with Ok r -> r.ReturnValue = int64 gF64ConstBits | _ -> false)
+            && (match callInstanceFunc inst "get_f64_nz" [||] 100 with Ok r -> r.ReturnValue = int64 gF64NegZero | _ -> false))
+        check "w16-f64-globals-mut-set-persists" (
+            (match callInstanceFunc inst "set_f64_m" [| int64 gF64PosInf |] 100 with Ok _ -> true | _ -> false)
+            && (match callInstanceFunc inst "get_f64_m" [||] 100 with Ok r -> r.ReturnValue = int64 gF64PosInf | _ -> false)
+            && (match callInstanceFunc inst "get_f64_c" [||] 100 with Ok r -> r.ReturnValue = int64 gF64ConstBits | _ -> false))
+        check "w16-i32-i64-globalget-init" (
+            (match callInstanceFunc inst "get_i32_m" [||] 100 with Ok r -> r.ReturnValue = 123L | _ -> false)
+            && (match callInstanceFunc inst "get_i64_m" [||] 100 with Ok r -> r.ReturnValue = -9876543210L | _ -> false))
+        check "w16-global-set-const-traps" (
+            (match callInstanceFunc inst "bad_set_f32_c" [| 0L |] 100 with Err Inval -> true | _ -> false)
+            && (match callInstanceFunc inst "bad_set_f64_c" [| 0L |] 100 with Err Inval -> true | _ -> false)
+            && (match callInstanceFunc inst "bad_set_i32_c" [||] 100 with Err Inval -> true | _ -> false))
+
+    // --- D. Section 6 validation rejections & strictly i32 data offsets ---
+    let expectReject (name: string) (globals: byte[] list) (datas: byte[] list) =
+        let w = buildWasmWithGlobals [ funcType [] [] ] globals [ 0 ] (if datas.IsEmpty then 0 else 1) (if datas.IsEmpty then 0 else 1) [ expFunc "f" 0 ] [ codeBody [] [||] ] datas
+        check name (match instantiateModule h w 1 with Err Inval -> true | _ -> false)
+
+    expectReject "w16-global-get-mut-rejected"
+        [ cat [ [| f32t; 0x01uy |]; opF32Const 0x3F800000u; [| 0x0Buy |] ]
+          cat [ [| f32t; 0x00uy |]; opGlobalGet 0u; [| 0x0Buy |] ] ] []
+    expectReject "w16-global-get-self-rejected"
+        [ cat [ [| f32t; 0x00uy |]; opGlobalGet 0u; [| 0x0Buy |] ] ] []
+    expectReject "w16-global-get-forward-rejected"
+        [ cat [ [| f64t; 0x00uy |]; opGlobalGet 1u; [| 0x0Buy |] ]
+          cat [ [| f64t; 0x00uy |]; opF64Const 0UL; [| 0x0Buy |] ] ] []
+    expectReject "w16-global-get-type-mismatch-rejected"
+        [ cat [ [| f32t; 0x00uy |]; opF32Const 0u; [| 0x0Buy |] ]
+          cat [ [| f64t; 0x00uy |]; opGlobalGet 0u; [| 0x0Buy |] ] ] []
+    expectReject "w16-global-f32-i32const-rejected"
+        [ cat [ [| f32t; 0x00uy |]; opI32Const 0; [| 0x0Buy |] ] ] []
+    expectReject "w16-global-f64-f32const-rejected"
+        [ cat [ [| f64t; 0x00uy |]; opF32Const 0u; [| 0x0Buy |] ] ] []
+    expectReject "w16-global-f32-truncated-rejected"
+        [ [| f32t; 0x00uy; 0x43uy; 0x01uy; 0x02uy |] ] []
+    expectReject "w16-global-f64-missing-end-rejected"
+        [ cat [ [| f64t; 0x00uy |]; opF64Const 0x3FF0000000000000UL ] ] []
+    expectReject "w16-global-invalid-mut-rejected"
+        [ cat [ [| f32t; 0x02uy |]; opF32Const 0u; [| 0x0Buy |] ] ] []
+
+    // Data segment offsets stay strictly i32.const (reject f32.const, f64.const, i64.const, global.get)
+    expectReject "w16-data-offset-f32-rejected"
+        [] [ cat [ [| 0x00uy |]; opF32Const 0u; [| 0x0Buy |]; lebU32 1u; [| 0xAAuy |] ] ]
+    expectReject "w16-data-offset-f64-rejected"
+        [] [ cat [ [| 0x00uy |]; opF64Const 0UL; [| 0x0Buy |]; lebU32 1u; [| 0xAAuy |] ] ]
+    expectReject "w16-data-offset-i64-rejected"
+        [] [ cat [ [| 0x00uy |]; opI64Const 0L; [| 0x0Buy |]; lebU32 1u; [| 0xAAuy |] ] ]
+    expectReject "w16-data-offset-globalget-rejected"
+        [ cat [ [| i32t; 0x00uy |]; opI32Const 0; [| 0x0Buy |] ] ]
+        [ cat [ [| 0x00uy |]; opGlobalGet 0u; [| 0x0Buy |]; lebU32 1u; [| 0xAAuy |] ] ]
+
+// ============================================================================
+// 32. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -8573,6 +8917,7 @@ testWave12 ()
 testWave13 ()
 testWave14 ()
 testWave15 ()
+testWave16 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
