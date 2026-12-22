@@ -898,6 +898,864 @@ let resetAll (mux: VsockMux) : unit =
     mux.TxTail <- 0
     mux.TxCount <- 0
 
+// ============================================================================
+// RWL1 (Wayland transport, port 5000) and RCT1 (Portal/Co-kernel RPC,
+// ports 5001/5002) host-side framing codecs, streaming decoders, and SHM pool
+// tracker matching user/linux-guest/rbt_vsock_proto.h and
+// rbt-composit/src/VsockWaylandTransport.fs.
+//
+// Zero module-level mutables; all state lives in Rwl1Session / Rct1Decoder.
+// ============================================================================
+
+let VSOCK_PORT_WAYLAND = 5000u
+let VSOCK_PORT_PORTAL = 5001u
+let VSOCK_PORT_COKERNEL = 5002u
+
+let RWL1_MAGIC = 0x52574C31u // "RWL1" uint32 LE
+let RWL1_HEADER_SIZE = 12
+let RWL1_MAX_PAYLOAD = 16777216 // 16 MiB
+let RWL1_SHM_DATA_HDR_SIZE = 12
+let RWL1_FRAME_WIRE = 1us
+let RWL1_FRAME_SHM_CREATE = 2us
+let RWL1_FRAME_SHM_DATA = 3us
+let RWL1_FRAME_SHM_RESIZE = 4us
+let RWL1_FRAME_SHM_CLOSE = 5us
+let RWL1_DEFAULT_MAX_POOLS = 64
+
+let RCT1_MAGIC = 0x52435431u // "RCT1" uint32 LE
+let RCT1_HEADER_SIZE = 12
+let RCT1_MAX_PAYLOAD = 1048576 // 1 MiB
+let RCT1_PORTAL_FILE_OPEN = 0x0101us
+let RCT1_PORTAL_FILE_SAVE = 0x0102us
+let RCT1_PORTAL_OPEN_URI = 0x0103us
+let RCT1_PORTAL_CLIPBOARD_GET = 0x0104us
+let RCT1_PORTAL_CLIPBOARD_SET = 0x0105us
+let RCT1_COKERNEL_REQUEST = 0x0201us
+let RCT1_RESP_OK = 0x8001us
+let RCT1_RESP_ERR = 0x8002us
+let CLIPBOARD_MAX_BYTES = 262144 // 256 KiB
+
+let asciiToBytes (s: string) : byte[] =
+    let out = Array.zeroCreate<byte> s.Length
+    let mutable i = 0
+    while i < s.Length do
+        out.[i] <- byte (int s.[i] &&& 0xFF)
+        i <- i + 1
+    out
+
+let bytesToAsciiChecked (buf: byte[]) (allowWs: bool) : Result<string, string> =
+    let n = buf.Length
+    let chars = Array.zeroCreate<char> n
+    let mutable i = 0
+    let mutable ok = true
+    while ok && i < n do
+        let b = int buf.[i] &&& 0xFF
+        if b = 0 || b = 0x7F || b >= 0x80 then
+            ok <- false
+        elif b < 0x20 then
+            if allowWs && (b = 9 || b = 10 || b = 13) then
+                chars.[i] <- char b
+            else
+                ok <- false
+        else
+            chars.[i] <- char b
+        i <- i + 1
+    if ok then Ok (System.String(chars))
+    else Error "invalid_ascii"
+
+let private decU64 (v: uint64) : string =
+    if v = 0UL then "0"
+    else
+        let digits = Array.zeroCreate<char> 24
+        let mutable n = v
+        let mutable c = 0
+        while n > 0UL do
+            digits.[c] <- char (48 + int (n % 10UL))
+            c <- c + 1
+            n <- n / 10UL
+        let out = Array.zeroCreate<char> c
+        let mutable i = 0
+        while i < c do
+            out.[i] <- digits.[c - 1 - i]
+            i <- i + 1
+        System.String(out)
+
+let private hexRgb6 (v: uint32) : string =
+    let masked = v &&& 0xFFFFFFu
+    let chars = Array.zeroCreate<char> 8
+    chars.[0] <- '0'
+    chars.[1] <- 'x'
+    let mutable i = 0
+    while i < 6 do
+        let nib = int ((masked >>> (20 - i * 4)) &&& 0xFu)
+        chars.[2 + i] <- if nib < 10 then char (48 + nib) else char (87 + nib)
+        i <- i + 1
+    System.String(chars)
+
+// ============================================================================
+// RWL1 types, encoders, streaming decoder, and SHM pool session
+// ============================================================================
+
+type Rwl1Frame =
+    | Rwl1Wire of byte[]
+    | Rwl1ShmCreate of poolId: uint32 * size: uint32
+    | Rwl1ShmData of poolId: uint32 * offset: uint32 * data: byte[]
+    | Rwl1ShmResize of poolId: uint32 * newSize: uint32
+    | Rwl1ShmClose of poolId: uint32
+
+type Rwl1Error =
+    | Rwl1BadMagic of uint32
+    | Rwl1UnknownType of uint16
+    | Rwl1NonZeroFlags of uint16
+    | Rwl1PayloadTooLarge of uint32
+    | Rwl1InvalidLength of uint16 * int
+    | Rwl1InvalidPoolId
+    | Rwl1PoolExists of uint32
+    | Rwl1PoolNotFound of uint32
+    | Rwl1PoolTableFull
+    | Rwl1PoolSizeExceeded
+    | Rwl1TotalBytesExceeded
+    | Rwl1PoolOutOfBounds
+    | Rwl1Poisoned
+
+type Rwl1Marking =
+    { Label: string
+      AccentRgb: uint32
+      ForceSsd: bool }
+
+type Rwl1CommitEvent =
+    { Marking: Rwl1Marking
+      CommitSeq: int
+      ActivePools: int
+      TotalPoolBytes: uint64
+      LastPoolId: uint32
+      WireBytes: uint64
+      SurfaceCommits: int }
+
+type Rwl1PoolSlot =
+    { mutable InUse: bool
+      mutable PoolId: uint32
+      mutable Size: uint32
+      mutable Bytes: byte[] }
+
+type Rwl1Session =
+    { Marking: Rwl1Marking
+      MaxPools: int
+      MaxPoolBytes: uint64
+      MaxTotalBytes: uint64
+      StoreBytes: bool
+      MaxFrameBytes: int
+      mutable Buf: byte[]
+      mutable BufLen: int
+      mutable Poison: Rwl1Error option
+      Pools: Rwl1PoolSlot[]
+      mutable ActivePools: int
+      mutable TotalPoolBytes: uint64
+      mutable LastPoolId: uint32
+      mutable WireFrames: int
+      mutable WireBytes: uint64
+      mutable SurfaceCommits: int
+      mutable ShmOps: int
+      mutable CommitSeq: int
+      mutable LastCommit: Rwl1CommitEvent option
+      mutable OnCommit: Rwl1CommitEvent -> unit }
+
+let rwl1ErrorText (err: Rwl1Error) : string =
+    match err with
+    | Rwl1BadMagic _ -> "bad_magic"
+    | Rwl1UnknownType _ -> "unknown_frame_type"
+    | Rwl1NonZeroFlags _ -> "non_zero_flags"
+    | Rwl1PayloadTooLarge _ -> "payload_too_large"
+    | Rwl1InvalidLength _ -> "invalid_payload_len"
+    | Rwl1InvalidPoolId -> "invalid_pool_id"
+    | Rwl1PoolExists _ -> "pool_already_exists"
+    | Rwl1PoolNotFound _ -> "pool_not_found"
+    | Rwl1PoolTableFull -> "pool_table_full"
+    | Rwl1PoolSizeExceeded -> "pool_size_exceeded"
+    | Rwl1TotalBytesExceeded -> "total_bytes_exceeded"
+    | Rwl1PoolOutOfBounds -> "pool_out_of_bounds"
+    | Rwl1Poisoned -> "decoder_poisoned"
+
+let private writeRwl1Header (dst: byte[]) (frameType: uint16) (payloadLen: uint32) : unit =
+    writeU32Le dst 0 RWL1_MAGIC
+    writeU16Le dst 4 frameType
+    writeU16Le dst 6 0us
+    writeU32Le dst 8 payloadLen
+
+let encodeRwl1Wire (data: byte[]) : byte[] option =
+    if data.Length > RWL1_MAX_PAYLOAD then None
+    else
+        let out = Array.zeroCreate<byte> (RWL1_HEADER_SIZE + data.Length)
+        writeRwl1Header out RWL1_FRAME_WIRE (uint32 data.Length)
+        if data.Length > 0 then copyBytes data 0 out RWL1_HEADER_SIZE data.Length
+        Some out
+
+let encodeRwl1ShmCreate (poolId: uint32) (size: uint32) : byte[] option =
+    if poolId = 0u then None
+    else
+        let out = Array.zeroCreate<byte> (RWL1_HEADER_SIZE + 8)
+        writeRwl1Header out RWL1_FRAME_SHM_CREATE 8u
+        writeU32Le out RWL1_HEADER_SIZE poolId
+        writeU32Le out (RWL1_HEADER_SIZE + 4) size
+        Some out
+
+let encodeRwl1ShmData (poolId: uint32) (offset: uint32) (data: byte[]) : byte[] option =
+    if poolId = 0u || data.Length > RWL1_MAX_PAYLOAD - RWL1_SHM_DATA_HDR_SIZE then None
+    else
+        let payloadLen = RWL1_SHM_DATA_HDR_SIZE + data.Length
+        let out = Array.zeroCreate<byte> (RWL1_HEADER_SIZE + payloadLen)
+        writeRwl1Header out RWL1_FRAME_SHM_DATA (uint32 payloadLen)
+        writeU32Le out RWL1_HEADER_SIZE poolId
+        writeU32Le out (RWL1_HEADER_SIZE + 4) offset
+        writeU32Le out (RWL1_HEADER_SIZE + 8) (uint32 data.Length)
+        if data.Length > 0 then copyBytes data 0 out (RWL1_HEADER_SIZE + RWL1_SHM_DATA_HDR_SIZE) data.Length
+        Some out
+
+let encodeRwl1ShmResize (poolId: uint32) (newSize: uint32) : byte[] option =
+    if poolId = 0u then None
+    else
+        let out = Array.zeroCreate<byte> (RWL1_HEADER_SIZE + 8)
+        writeRwl1Header out RWL1_FRAME_SHM_RESIZE 8u
+        writeU32Le out RWL1_HEADER_SIZE poolId
+        writeU32Le out (RWL1_HEADER_SIZE + 4) newSize
+        Some out
+
+let encodeRwl1ShmClose (poolId: uint32) : byte[] option =
+    if poolId = 0u then None
+    else
+        let out = Array.zeroCreate<byte> (RWL1_HEADER_SIZE + 4)
+        writeRwl1Header out RWL1_FRAME_SHM_CLOSE 4u
+        writeU32Le out RWL1_HEADER_SIZE poolId
+        Some out
+
+let createRwl1Session
+    (marking: Rwl1Marking)
+    (maxPools: int)
+    (maxPoolBytes: uint64)
+    (maxTotalBytes: uint64)
+    (storeBytes: bool)
+    (maxFrameBytes: int)
+    : Rwl1Session =
+    let cap = if maxPools < 0 then 0 else maxPools
+    let frameCap = if maxFrameBytes < RWL1_HEADER_SIZE then RWL1_HEADER_SIZE else maxFrameBytes
+    let pools = Array.zeroCreate<Rwl1PoolSlot> cap
+    let mutable i = 0
+    while i < cap do
+        pools.[i] <- { InUse = false; PoolId = 0u; Size = 0u; Bytes = Array.zeroCreate<byte> 0 }
+        i <- i + 1
+    { Marking = marking
+      MaxPools = cap
+      MaxPoolBytes = maxPoolBytes
+      MaxTotalBytes = maxTotalBytes
+      StoreBytes = storeBytes
+      MaxFrameBytes = frameCap
+      Buf = Array.zeroCreate<byte> (if frameCap < 256 then frameCap else 256)
+      BufLen = 0
+      Poison = None
+      Pools = pools
+      ActivePools = 0
+      TotalPoolBytes = 0UL
+      LastPoolId = 0u
+      WireFrames = 0
+      WireBytes = 0UL
+      SurfaceCommits = 0
+      ShmOps = 0
+      CommitSeq = 0
+      LastCommit = None
+      OnCommit = ignore }
+
+let resetRwl1Session (s: Rwl1Session) : unit =
+    let mutable i = 0
+    while i < s.Pools.Length do
+        let p = s.Pools.[i]
+        p.InUse <- false
+        p.PoolId <- 0u
+        p.Size <- 0u
+        p.Bytes <- Array.zeroCreate<byte> 0
+        i <- i + 1
+    s.BufLen <- 0
+    s.Poison <- None
+    s.ActivePools <- 0
+    s.TotalPoolBytes <- 0UL
+    s.LastPoolId <- 0u
+    s.WireFrames <- 0
+    s.WireBytes <- 0UL
+    s.SurfaceCommits <- 0
+    s.ShmOps <- 0
+    s.CommitSeq <- 0
+    s.LastCommit <- None
+
+let private rwl1FindPool (s: Rwl1Session) (poolId: uint32) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while i < s.Pools.Length && found < 0 do
+        if s.Pools.[i].InUse && s.Pools.[i].PoolId = poolId then found <- i
+        i <- i + 1
+    found
+
+let private rwl1FindFreePool (s: Rwl1Session) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while i < s.Pools.Length && found < 0 do
+        if not s.Pools.[i].InUse then found <- i
+        i <- i + 1
+    found
+
+let rwl1GetPoolBytes (s: Rwl1Session) (poolId: uint32) : byte[] option =
+    let idx = rwl1FindPool s poolId
+    if idx < 0 then None
+    elif not s.StoreBytes then None
+    else
+        let src = s.Pools.[idx].Bytes
+        let out = Array.zeroCreate<byte> src.Length
+        if src.Length > 0 then copyBytes src 0 out 0 src.Length
+        Some out
+
+let rwl1GetPoolSize (s: Rwl1Session) (poolId: uint32) : uint32 option =
+    let idx = rwl1FindPool s poolId
+    if idx < 0 then None
+    else Some s.Pools.[idx].Size
+
+let private rwl1EmitCommit (s: Rwl1Session) : unit =
+    s.CommitSeq <- s.CommitSeq + 1
+    let ev : Rwl1CommitEvent =
+        { Marking = s.Marking
+          CommitSeq = s.CommitSeq
+          ActivePools = s.ActivePools
+          TotalPoolBytes = s.TotalPoolBytes
+          LastPoolId = s.LastPoolId
+          WireBytes = s.WireBytes
+          SurfaceCommits = s.SurfaceCommits }
+    s.LastCommit <- Some ev
+    s.OnCommit ev
+
+// Scan complete Wayland wire messages (8-byte header: obj_id:u32, (size<<16|op):u32).
+// wl_surface.commit is opcode 6 with exact message size 8 bytes.
+let private countWaylandSurfaceCommits (data: byte[]) : int =
+    let mutable count = 0
+    let mutable off = 0
+    let n = data.Length
+    let mutable go = true
+    while go && n - off >= 8 do
+        let objId = readU32Le data off
+        let sizeAndOp = readU32Le data (off + 4)
+        let msgSize = int (sizeAndOp >>> 16)
+        let opcode = int (sizeAndOp &&& 0xFFFFu)
+        if msgSize < 8 || msgSize > n - off then
+            go <- false
+        else
+            if objId <> 0u && opcode = 6 && msgSize = 8 then
+                count <- count + 1
+            off <- off + msgSize
+    count
+
+let private rwl1ApplyFrame (s: Rwl1Session) (frame: Rwl1Frame) : Rwl1Error option =
+    match frame with
+    | Rwl1Wire data ->
+        s.WireFrames <- s.WireFrames + 1
+        s.WireBytes <- s.WireBytes + uint64 data.Length
+        let commits = countWaylandSurfaceCommits data
+        if commits > 0 then
+            s.SurfaceCommits <- s.SurfaceCommits + commits
+            rwl1EmitCommit s
+        None
+    | Rwl1ShmCreate (poolId, size) ->
+        if poolId = 0u then Some Rwl1InvalidPoolId
+        elif size = 0u || uint64 size > s.MaxPoolBytes then Some Rwl1PoolSizeExceeded
+        elif rwl1FindPool s poolId >= 0 then Some (Rwl1PoolExists poolId)
+        else
+            let idx = rwl1FindFreePool s
+            if idx < 0 then Some Rwl1PoolTableFull
+            elif uint64 size > s.MaxTotalBytes - s.TotalPoolBytes then Some Rwl1TotalBytesExceeded
+            else
+                let slot = s.Pools.[idx]
+                slot.InUse <- true
+                slot.PoolId <- poolId
+                slot.Size <- size
+                slot.Bytes <- if s.StoreBytes then Array.zeroCreate<byte> (int size) else Array.zeroCreate<byte> 0
+                s.ActivePools <- s.ActivePools + 1
+                s.TotalPoolBytes <- s.TotalPoolBytes + uint64 size
+                s.LastPoolId <- poolId
+                s.ShmOps <- s.ShmOps + 1
+                None
+    | Rwl1ShmData (poolId, offset, data) ->
+        if poolId = 0u then Some Rwl1InvalidPoolId
+        else
+            let idx = rwl1FindPool s poolId
+            if idx < 0 then Some (Rwl1PoolNotFound poolId)
+            else
+                let slot = s.Pools.[idx]
+                let cap = uint64 slot.Size
+                let offU = uint64 offset
+                let lenU = uint64 data.Length
+                if offU > cap || lenU > cap - offU then Some Rwl1PoolOutOfBounds
+                else
+                    if s.StoreBytes && data.Length > 0 then
+                        copyBytes data 0 slot.Bytes (int offset) data.Length
+                    s.LastPoolId <- poolId
+                    s.ShmOps <- s.ShmOps + 1
+                    None
+    | Rwl1ShmResize (poolId, newSize) ->
+        if poolId = 0u then Some Rwl1InvalidPoolId
+        elif newSize = 0u || uint64 newSize > s.MaxPoolBytes then Some Rwl1PoolSizeExceeded
+        else
+            let idx = rwl1FindPool s poolId
+            if idx < 0 then Some (Rwl1PoolNotFound poolId)
+            else
+                let slot = s.Pools.[idx]
+                let oldBytes = uint64 slot.Size
+                let newBytes = uint64 newSize
+                let baseTotal = s.TotalPoolBytes - oldBytes
+                if newBytes > s.MaxTotalBytes - baseTotal then Some Rwl1TotalBytesExceeded
+                else
+                    if s.StoreBytes then
+                        let grown = Array.zeroCreate<byte> (int newSize)
+                        let copyLen = if slot.Bytes.Length < grown.Length then slot.Bytes.Length else grown.Length
+                        if copyLen > 0 then copyBytes slot.Bytes 0 grown 0 copyLen
+                        slot.Bytes <- grown
+                    slot.Size <- newSize
+                    s.TotalPoolBytes <- baseTotal + newBytes
+                    s.LastPoolId <- poolId
+                    s.ShmOps <- s.ShmOps + 1
+                    None
+    | Rwl1ShmClose poolId ->
+        if poolId = 0u then Some Rwl1InvalidPoolId
+        else
+            let idx = rwl1FindPool s poolId
+            if idx < 0 then Some (Rwl1PoolNotFound poolId)
+            else
+                let slot = s.Pools.[idx]
+                s.TotalPoolBytes <- s.TotalPoolBytes - uint64 slot.Size
+                slot.InUse <- false
+                slot.PoolId <- 0u
+                slot.Size <- 0u
+                slot.Bytes <- Array.zeroCreate<byte> 0
+                s.ActivePools <- s.ActivePools - 1
+                s.ShmOps <- s.ShmOps + 1
+                None
+
+let private rwl1EnsureCap (s: Rwl1Session) (extra: int) : bool =
+    if extra > s.MaxFrameBytes - s.BufLen then false
+    else
+        let needed = s.BufLen + extra
+        if needed > s.Buf.Length then
+            let mutable nextLen = s.Buf.Length
+            if nextLen < 256 then nextLen <- 256
+            while nextLen < needed do
+                let doubled = nextLen * 2
+                nextLen <- if doubled > nextLen && doubled <= s.MaxFrameBytes then doubled else s.MaxFrameBytes
+            let grown = Array.zeroCreate<byte> nextLen
+            if s.BufLen > 0 then copyBytes s.Buf 0 grown 0 s.BufLen
+            s.Buf <- grown
+        true
+
+let private rwl1Poison (s: Rwl1Session) (err: Rwl1Error) : Result<Rwl1Frame[], Rwl1Error> =
+    s.Poison <- Some err
+    s.BufLen <- 0
+    Error err
+
+let private rwl1ValidateHeader (buf: byte[]) (off: int) (maxFrameBytes: int) : Result<struct (uint16 * int), Rwl1Error> =
+    let magic = readU32Le buf off
+    if magic <> RWL1_MAGIC then Error (Rwl1BadMagic magic)
+    else
+        let ft = readU16Le buf (off + 4)
+        let flags = readU16Le buf (off + 6)
+        let plen = readU32Le buf (off + 8)
+        if flags <> 0us then Error (Rwl1NonZeroFlags flags)
+        elif uint64 plen > uint64 RWL1_MAX_PAYLOAD || uint64 plen > uint64 (maxFrameBytes - RWL1_HEADER_SIZE) then
+            Error (Rwl1PayloadTooLarge plen)
+        else
+            let len = int plen
+            if ft = RWL1_FRAME_WIRE then Ok (struct (ft, len))
+            elif ft = RWL1_FRAME_SHM_CREATE then
+                if len = 8 then Ok (struct (ft, len)) else Error (Rwl1InvalidLength (ft, len))
+            elif ft = RWL1_FRAME_SHM_DATA then
+                if len >= RWL1_SHM_DATA_HDR_SIZE then Ok (struct (ft, len)) else Error (Rwl1InvalidLength (ft, len))
+            elif ft = RWL1_FRAME_SHM_RESIZE then
+                if len = 8 then Ok (struct (ft, len)) else Error (Rwl1InvalidLength (ft, len))
+            elif ft = RWL1_FRAME_SHM_CLOSE then
+                if len = 4 then Ok (struct (ft, len)) else Error (Rwl1InvalidLength (ft, len))
+            else Error (Rwl1UnknownType ft)
+
+let private rwl1DecodePayload (buf: byte[]) (poff: int) (ft: uint16) (plen: int) : Result<Rwl1Frame, Rwl1Error> =
+    if ft = RWL1_FRAME_WIRE then
+        let data = Array.zeroCreate<byte> plen
+        if plen > 0 then copyBytes buf poff data 0 plen
+        Ok (Rwl1Wire data)
+    elif ft = RWL1_FRAME_SHM_CREATE then
+        let pid = readU32Le buf poff
+        let sz = readU32Le buf (poff + 4)
+        if pid = 0u then Error Rwl1InvalidPoolId
+        else Ok (Rwl1ShmCreate (pid, sz))
+    elif ft = RWL1_FRAME_SHM_DATA then
+        let pid = readU32Le buf poff
+        let offset = readU32Le buf (poff + 4)
+        let dlen = readU32Le buf (poff + 8)
+        let avail = plen - RWL1_SHM_DATA_HDR_SIZE
+        if pid = 0u then Error Rwl1InvalidPoolId
+        elif uint64 dlen <> uint64 avail then Error (Rwl1InvalidLength (ft, plen))
+        else
+            let data = Array.zeroCreate<byte> avail
+            if avail > 0 then copyBytes buf (poff + RWL1_SHM_DATA_HDR_SIZE) data 0 avail
+            Ok (Rwl1ShmData (pid, offset, data))
+    elif ft = RWL1_FRAME_SHM_RESIZE then
+        let pid = readU32Le buf poff
+        let sz = readU32Le buf (poff + 4)
+        if pid = 0u then Error Rwl1InvalidPoolId
+        else Ok (Rwl1ShmResize (pid, sz))
+    elif ft = RWL1_FRAME_SHM_CLOSE then
+        let pid = readU32Le buf poff
+        if pid = 0u then Error Rwl1InvalidPoolId
+        else Ok (Rwl1ShmClose pid)
+    else Error (Rwl1UnknownType ft)
+
+let rwl1Feed (s: Rwl1Session) (chunk: byte[]) (off: int) (len: int) : Result<Rwl1Frame[], Rwl1Error> =
+    match s.Poison with
+    | Some err -> Error err
+    | None ->
+        if not (isValidSlice chunk off len) then rwl1Poison s (Rwl1InvalidLength (0us, len))
+        elif len > 0 && not (rwl1EnsureCap s len) then rwl1Poison s (Rwl1PayloadTooLarge (uint32 len))
+        else
+            if len > 0 then
+                copyBytes chunk off s.Buf s.BufLen len
+                s.BufLen <- s.BufLen + len
+            let buf = s.Buf
+            let total = s.BufLen
+            let mutable pos = 0
+            let mutable cap = 8
+            let mutable out = Array.zeroCreate<Rwl1Frame> cap
+            let mutable outCount = 0
+            let mutable errOpt : Rwl1Error option = None
+            let mutable go = true
+            while go && total - pos >= RWL1_HEADER_SIZE do
+                match rwl1ValidateHeader buf pos s.MaxFrameBytes with
+                | Error e ->
+                    errOpt <- Some e
+                    go <- false
+                | Ok (struct (ft, plen)) ->
+                    let frameBytes = RWL1_HEADER_SIZE + plen
+                    if total - pos < frameBytes then
+                        go <- false
+                    else
+                        match rwl1DecodePayload buf (pos + RWL1_HEADER_SIZE) ft plen with
+                        | Error e ->
+                            errOpt <- Some e
+                            go <- false
+                        | Ok frame ->
+                            match rwl1ApplyFrame s frame with
+                            | Some e ->
+                                errOpt <- Some e
+                                go <- false
+                            | None ->
+                                if outCount >= cap then
+                                    let nextCap = cap * 2
+                                    let grown = Array.zeroCreate<Rwl1Frame> nextCap
+                                    let mutable k = 0
+                                    while k < outCount do
+                                        grown.[k] <- out.[k]
+                                        k <- k + 1
+                                    out <- grown
+                                    cap <- nextCap
+                                out.[outCount] <- frame
+                                outCount <- outCount + 1
+                                pos <- pos + frameBytes
+            match errOpt with
+            | Some e -> rwl1Poison s e
+            | None ->
+                let rem = total - pos
+                if pos > 0 && rem > 0 then
+                    copyBytes buf pos buf 0 rem
+                s.BufLen <- rem
+                Ok (if outCount = out.Length then out else Array.sub out 0 outCount)
+
+let rwl1FormatTelemetry (s: Rwl1Session) : string =
+    let ssd = if s.Marking.ForceSsd then "1" else "0"
+    "label=" + s.Marking.Label
+    + " accent=" + hexRgb6 s.Marking.AccentRgb
+    + " ssd=" + ssd
+    + " pools=" + decU64 (uint64 s.ActivePools)
+    + " poolBytes=" + decU64 s.TotalPoolBytes
+    + " wireFrames=" + decU64 (uint64 s.WireFrames)
+    + " wireBytes=" + decU64 s.WireBytes
+    + " commits=" + decU64 (uint64 s.SurfaceCommits)
+
+// ============================================================================
+// RCT1 framing codec, streaming decoder, and strict flat JSON helper
+// ============================================================================
+
+type Rct1Frame =
+    { MsgType: uint16
+      Payload: byte[] }
+
+type Rct1Decoder =
+    { MaxPayload: int
+      mutable Buf: byte[]
+      mutable BufLen: int
+      mutable Poison: string option }
+
+let isValidRct1MsgType (t: uint16) : bool =
+    t = RCT1_PORTAL_FILE_OPEN
+    || t = RCT1_PORTAL_FILE_SAVE
+    || t = RCT1_PORTAL_OPEN_URI
+    || t = RCT1_PORTAL_CLIPBOARD_GET
+    || t = RCT1_PORTAL_CLIPBOARD_SET
+    || t = RCT1_COKERNEL_REQUEST
+    || t = RCT1_RESP_OK
+    || t = RCT1_RESP_ERR
+
+let rct1JsonEscape (s: string) : string =
+    let n = s.Length
+    let mutable out = ""
+    let mutable i = 0
+    while i < n do
+        let ch = s.[i]
+        let c = int ch
+        if ch = '"' then out <- out + "\\\""
+        elif ch = '\\' then out <- out + "\\\\"
+        elif ch = '\n' then out <- out + "\\n"
+        elif ch = '\r' then out <- out + "\\r"
+        elif ch = '\t' then out <- out + "\\t"
+        elif c < 0x20 || c = 0x7F then out <- out + "?"
+        else out <- out + string ch
+        i <- i + 1
+    out
+
+let rct1Encode (msgType: uint16) (payload: byte[]) : byte[] option =
+    if not (isValidRct1MsgType msgType) || payload.Length > RCT1_MAX_PAYLOAD then None
+    else
+        let out = Array.zeroCreate<byte> (RCT1_HEADER_SIZE + payload.Length)
+        writeU32Le out 0 RCT1_MAGIC
+        writeU16Le out 4 msgType
+        writeU16Le out 6 0us
+        writeU32Le out 8 (uint32 payload.Length)
+        if payload.Length > 0 then copyBytes payload 0 out RCT1_HEADER_SIZE payload.Length
+        Some out
+
+let rct1EncodeText (msgType: uint16) (text: string) : byte[] option =
+    rct1Encode msgType (asciiToBytes text)
+
+let rct1EncodeOk (jsonBody: string) : byte[] option =
+    rct1EncodeText RCT1_RESP_OK jsonBody
+
+let rct1EncodeErr (reason: string) : byte[] option =
+    rct1EncodeText RCT1_RESP_ERR ("{\"error\":\"" + rct1JsonEscape reason + "\"}")
+
+let createRct1Decoder (maxPayload: int) : Rct1Decoder =
+    let cap = if maxPayload <= 0 then 1024 elif maxPayload > RCT1_MAX_PAYLOAD then RCT1_MAX_PAYLOAD else maxPayload
+    { MaxPayload = cap
+      Buf = Array.zeroCreate<byte> (if cap < 256 then cap + RCT1_HEADER_SIZE else 256)
+      BufLen = 0
+      Poison = None }
+
+let resetRct1Decoder (d: Rct1Decoder) : unit =
+    d.BufLen <- 0
+    d.Poison <- None
+
+let private rct1EnsureCap (d: Rct1Decoder) (extra: int) : bool =
+    let limit = RCT1_HEADER_SIZE + d.MaxPayload
+    if extra > limit - d.BufLen then false
+    else
+        let needed = d.BufLen + extra
+        if needed > d.Buf.Length then
+            let mutable nextLen = d.Buf.Length
+            if nextLen < 256 then nextLen <- 256
+            while nextLen < needed do
+                let doubled = nextLen * 2
+                nextLen <- if doubled > nextLen && doubled <= limit then doubled else limit
+            let grown = Array.zeroCreate<byte> nextLen
+            if d.BufLen > 0 then copyBytes d.Buf 0 grown 0 d.BufLen
+            d.Buf <- grown
+        true
+
+let rct1Feed (d: Rct1Decoder) (chunk: byte[]) (off: int) (len: int) : Result<Rct1Frame[], string> =
+    match d.Poison with
+    | Some err -> Error err
+    | None ->
+        if not (isValidSlice chunk off len) then
+            d.Poison <- Some "invalid_slice"
+            d.BufLen <- 0
+            Error "invalid_slice"
+        elif len > 0 && not (rct1EnsureCap d len) then
+            d.Poison <- Some "frame_too_large"
+            d.BufLen <- 0
+            Error "frame_too_large"
+        else
+            if len > 0 then
+                copyBytes chunk off d.Buf d.BufLen len
+                d.BufLen <- d.BufLen + len
+            let buf = d.Buf
+            let total = d.BufLen
+            let mutable pos = 0
+            let mutable cap = 4
+            let mutable out = Array.zeroCreate<Rct1Frame> cap
+            let mutable outCount = 0
+            let mutable errOpt : string option = None
+            let mutable go = true
+            while go && total - pos >= RCT1_HEADER_SIZE do
+                let magic = readU32Le buf pos
+                let msgType = readU16Le buf (pos + 4)
+                let flags = readU16Le buf (pos + 6)
+                let plen = readU32Le buf (pos + 8)
+                if magic <> RCT1_MAGIC then
+                    errOpt <- Some "bad_magic"
+                    go <- false
+                elif not (isValidRct1MsgType msgType) then
+                    errOpt <- Some "bad_msg_type"
+                    go <- false
+                elif flags <> 0us then
+                    errOpt <- Some "bad_flags"
+                    go <- false
+                elif uint64 plen > uint64 d.MaxPayload then
+                    errOpt <- Some "payload_too_large"
+                    go <- false
+                else
+                    let pLenI = int plen
+                    let frameBytes = RCT1_HEADER_SIZE + pLenI
+                    if total - pos < frameBytes then
+                        go <- false
+                    else
+                        let payload = Array.zeroCreate<byte> pLenI
+                        if pLenI > 0 then copyBytes buf (pos + RCT1_HEADER_SIZE) payload 0 pLenI
+                        if outCount >= cap then
+                            let nextCap = cap * 2
+                            let grown = Array.zeroCreate<Rct1Frame> nextCap
+                            let mutable k = 0
+                            while k < outCount do
+                                grown.[k] <- out.[k]
+                                k <- k + 1
+                            out <- grown
+                            cap <- nextCap
+                        out.[outCount] <- { MsgType = msgType; Payload = payload }
+                        outCount <- outCount + 1
+                        pos <- pos + frameBytes
+            match errOpt with
+            | Some e ->
+                d.Poison <- Some e
+                d.BufLen <- 0
+                Error e
+            | None ->
+                let rem = total - pos
+                if pos > 0 && rem > 0 then copyBytes buf pos buf 0 rem
+                d.BufLen <- rem
+                Ok (if outCount = out.Length then out else Array.sub out 0 outCount)
+
+let private jsonSkipWsClean (buf: byte[]) (pos: int) (endPos: int) : int =
+    let mutable p = pos
+    let mutable go = true
+    while go && p < endPos do
+        let b = int buf.[p] &&& 0xFF
+        if b = 32 || b = 9 || b = 13 || b = 10 then p <- p + 1
+        else go <- false
+    p
+
+let private jsonParseString (buf: byte[]) (pos: int) (endPos: int) (allowWsEsc: bool) : Result<struct (string * int), string> =
+    if pos >= endPos || buf.[pos] <> 34uy then Error "expected_string"
+    else
+        let mutable p = pos + 1
+        let chars = Array.zeroCreate<char> (endPos - p)
+        let mutable len = 0
+        let mutable doneOk = false
+        let mutable err = ""
+        while not doneOk && err.Length = 0 && p < endPos do
+            let b = int buf.[p] &&& 0xFF
+            p <- p + 1
+            if b = 34 then
+                doneOk <- true
+            elif b < 0x20 || b = 0x7F || b >= 0x80 then
+                err <- "invalid_string_char"
+            elif b = 92 then // backslash
+                if p >= endPos then
+                    err <- "truncated_escape"
+                else
+                    let esc = int buf.[p] &&& 0xFF
+                    p <- p + 1
+                    if esc = 34 then chars.[len] <- '"'; len <- len + 1
+                    elif esc = 92 then chars.[len] <- '\\'; len <- len + 1
+                    elif esc = 47 then chars.[len] <- '/'; len <- len + 1
+                    elif esc = 110 && allowWsEsc then chars.[len] <- '\n'; len <- len + 1
+                    elif esc = 114 && allowWsEsc then chars.[len] <- '\r'; len <- len + 1
+                    elif esc = 116 && allowWsEsc then chars.[len] <- '\t'; len <- len + 1
+                    else err <- "invalid_escape"
+            else
+                chars.[len] <- char b
+                len <- len + 1
+        if err.Length > 0 then Error err
+        elif not doneOk then Error "unterminated_string"
+        else Ok (struct (System.String(Array.sub chars 0 len), p))
+
+// Parse a strict flat JSON object of string key -> string value pairs.
+// Rejects duplicate keys, non-objects, unescaped control chars, and trailing garbage.
+let rct1ParseFlatStringJson (payload: byte[]) (allowWsEsc: bool) : Result<(string * string)[], string> =
+    let endPos = payload.Length
+    if endPos = 0 then Error "empty_json"
+    else
+        let mutable p = jsonSkipWsClean payload 0 endPos
+        if p >= endPos || payload.[p] <> 123uy then Error "expected_object"
+        else
+            p <- jsonSkipWsClean payload (p + 1) endPos
+            if p < endPos && payload.[p] = 125uy then
+                let tail = jsonSkipWsClean payload (p + 1) endPos
+                if tail = endPos then Ok (Array.zeroCreate<string * string> 0)
+                else Error "trailing_bytes"
+            else
+                let mutable cap = 8
+                let mutable out = Array.zeroCreate<string * string> cap
+                let mutable count = 0
+                let mutable first = true
+                let mutable doneOk = false
+                let mutable err = ""
+                while not doneOk && err.Length = 0 && p < endPos do
+                    if not first then
+                        if payload.[p] <> 44uy then
+                            err <- "expected_comma"
+                        else
+                            p <- jsonSkipWsClean payload (p + 1) endPos
+                    first <- false
+                    if err.Length = 0 then
+                        match jsonParseString payload p endPos false with
+                        | Error e -> err <- e
+                        | Ok (struct (key, p1)) ->
+                            let mutable dup = false
+                            let mutable j = 0
+                            while j < count && not dup do
+                                let (ek, _) = out.[j]
+                                if ek = key then dup <- true
+                                j <- j + 1
+                            if dup then
+                                err <- "duplicate_key"
+                            else
+                                let p2 = jsonSkipWsClean payload p1 endPos
+                                if p2 >= endPos || payload.[p2] <> 58uy then
+                                    err <- "expected_colon"
+                                else
+                                    let p3 = jsonSkipWsClean payload (p2 + 1) endPos
+                                    match jsonParseString payload p3 endPos allowWsEsc with
+                                    | Error e -> err <- e
+                                    | Ok (struct (value, p4)) ->
+                                        if count >= cap then
+                                            let nextCap = cap * 2
+                                            let grown = Array.zeroCreate<string * string> nextCap
+                                            let mutable k = 0
+                                            while k < count do
+                                                grown.[k] <- out.[k]
+                                                k <- k + 1
+                                            out <- grown
+                                            cap <- nextCap
+                                        out.[count] <- (key, value)
+                                        count <- count + 1
+                                        let p5 = jsonSkipWsClean payload p4 endPos
+                                        if p5 >= endPos then
+                                            err <- "unterminated_object"
+                                        elif payload.[p5] = 125uy then
+                                            let tail = jsonSkipWsClean payload (p5 + 1) endPos
+                                            if tail = endPos then doneOk <- true
+                                            else err <- "trailing_bytes"
+                                        else
+                                            p <- p5
+                if err.Length > 0 then Error err
+                elif not doneOk then Error "unterminated_object"
+                else Ok (if count = out.Length then out else Array.sub out 0 count)
+
 #if HOST_TEST
 // Host-test helper to position modular uint32 credit counters near wraparound
 // without streaming 4 GiB through a unit test.

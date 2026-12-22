@@ -1882,7 +1882,496 @@ let dispatch (store: Store) (line: string) : LrResult<string> =
                     else Array.sub rawParts 1 (rawParts.Length - 1)
                 dispatchArgs store op args
 
+// ============================================================================
+// Portal (port 5001) & Co-Kernel Agent (port 5002) RCT1 request handlers.
+// Pure F# with zero external deps under #if HOST_TEST; zero module mutables.
+// ============================================================================
+
+type PortalVfsOps =
+    { IsLive: unit -> bool
+      IsWritable: unit -> bool
+      Stat: string -> LrResult<bool * int64>
+      ListDir: string -> LrResult<string[]>
+      ReadFile: string -> LrResult<byte[]>
+      WriteFile: string -> byte[] -> LrResult<unit> }
+
+type PortalSession =
+    { Vfs: PortalVfsOps
+      mutable ClipboardMime: string
+      mutable ClipboardData: string
+      mutable LastUri: string
+      mutable RequestsOk: int
+      mutable RequestsErr: int }
+
+type CoKernelSession =
+    { Store: Store
+      CompartmentId: string
+      mutable Heartbeats: int
+      mutable LastHeartbeatSeq: int
+      mutable LastVerb: string
+      mutable RequestsOk: int
+      mutable RequestsErr: int }
+
+let private jsonEscLocal (s: string) : string =
+    let n = s.Length
+    let mutable out = ""
+    let mutable i = 0
+    while i < n do
+        let ch = s.[i]
+        let c = int ch
+        if ch = '"' then out <- out + "\\\""
+        elif ch = '\\' then out <- out + "\\\\"
+        elif ch = '\n' then out <- out + "\\n"
+        elif ch = '\r' then out <- out + "\\r"
+        elif ch = '\t' then out <- out + "\\t"
+        elif c < 32 || c = 127 then out <- out + "?"
+        else out <- out + string ch
+        i <- i + 1
+    out
+
+let private kvFind (kv: (string * string)[]) (key: string) : string option =
+    let mutable found = None
+    let mutable i = 0
+    while i < kv.Length && Option.isNone found do
+        let (k, v) = kv.[i]
+        if k = key then found <- Some v
+        i <- i + 1
+    found
+
+let private kvHasOnlyKeys (kv: (string * string)[]) (allowed: string[]) : bool =
+    let mutable ok = true
+    let mutable i = 0
+    while ok && i < kv.Length do
+        let (k, _) = kv.[i]
+        if not (stringArrayContains allowed k) then ok <- false
+        i <- i + 1
+    ok
+
+let private asciiToBytesLocal (s: string) : byte[] =
+    let out = Array.zeroCreate<byte> s.Length
+    let mutable i = 0
+    while i < s.Length do
+        out.[i] <- byte (int s.[i] &&& 0xFF)
+        i <- i + 1
+    out
+
+let private bytesToJsonText (buf: byte[]) : LrResult<string> =
+    let n = buf.Length
+    let chars = Array.zeroCreate<char> n
+    let mutable i = 0
+    let mutable ok = true
+    while ok && i < n do
+        let b = int buf.[i] &&& 0xFF
+        if b = 0 || b = 127 || b >= 128 then ok <- false
+        elif b < 32 && b <> 9 && b <> 10 && b <> 13 then ok <- false
+        else chars.[i] <- char b
+        i <- i + 1
+    if ok then Ok (System.String(chars))
+    else Err "binary_content"
+
+let private hasCtlChars (s: string) (allowWs: bool) : bool =
+    let n = s.Length
+    let mutable bad = false
+    let mutable i = 0
+    while not bad && i < n do
+        let c = int s.[i]
+        if c = 0 || c = 127 || c >= 128 then bad <- true
+        elif c < 32 then
+            if not (allowWs && (c = 9 || c = 10 || c = 13)) then bad <- true
+        i <- i + 1
+    bad
+
+let validatePortalRelPath (path: string) : bool =
+    let n = path.Length
+    if n = 0 || n > 4096 || path.[0] = '/' || hasCtlChars path false then false
+    else
+        let mutable ok = true
+        let mutable segStart = 0
+        let mutable i = 0
+        while ok && i <= n do
+            let isEnd = (i = n)
+            let ch = if isEnd then '/' else path.[i]
+            if ch = '\\' then ok <- false
+            elif ch = '/' then
+                let segLen = i - segStart
+                if segLen = 0 then ok <- false
+                elif segLen = 2 && path.[segStart] = '.' && path.[segStart + 1] = '.' then ok <- false
+                elif segLen = 1 && path.[segStart] = '.' then ok <- false
+                segStart <- i + 1
+            i <- i + 1
+        ok
+
+let validatePortalDefaultName (name: string) : bool =
+    let n = name.Length
+    if n = 0 || n > 255 || hasCtlChars name false || name = "." || name = ".." then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            if name.[i] = '/' || name.[i] = '\\' then ok <- false
+            i <- i + 1
+        ok
+
+let validatePortalUri (uri: string) : bool =
+    let n = uri.Length
+    if n = 0 || n > 2048 then false
+    else
+        let schemeLen =
+            if startsWith uri "http://" then 7
+            elif startsWith uri "https://" then 8
+            else 0
+        if schemeLen = 0 || n <= schemeLen then false
+        else
+            let first = uri.[schemeLen]
+            if first = '/' || first = '?' || first = '#' || first = '@' then false
+            else
+                let mutable ok = true
+                let mutable i = 0
+                while ok && i < n do
+                    let c = int uri.[i]
+                    if c < 0x21 || c >= 0x7F then ok <- false
+                    elif c = 96 || c = 36 || c = 59 || c = 124 || c = 60 || c = 62
+                         || c = 34 || c = 39 || c = 92 || c = 40 || c = 41
+                         || c = 123 || c = 125 then ok <- false
+                    i <- i + 1
+                ok
+
+let createPortalSession (vfs: PortalVfsOps) : PortalSession =
+    { Vfs = vfs
+      ClipboardMime = "text/plain"
+      ClipboardData = ""
+      LastUri = ""
+      RequestsOk = 0
+      RequestsErr = 0 }
+
+let private portalOk (sess: PortalSession) (json: string) : bool * string =
+    sess.RequestsOk <- sess.RequestsOk + 1
+    (true, json)
+
+let private portalErr (sess: PortalSession) (reason: string) : bool * string =
+    sess.RequestsErr <- sess.RequestsErr + 1
+    (false, reason)
+
+let private formatJsonStringArray (items: string[]) : string =
+    let mutable acc = "["
+    let mutable i = 0
+    while i < items.Length do
+        if i > 0 then acc <- acc + ","
+        acc <- acc + "\"" + jsonEscLocal items.[i] + "\""
+        i <- i + 1
+    acc + "]"
+
+let handlePortalRequest (sess: PortalSession) (msgType: uint16) (kv: (string * string)[]) : bool * string =
+    if msgType = 0x0101us then // RBT_CTL_PORTAL_FILE_OPEN (open / read / list)
+        if not (sess.Vfs.IsLive ()) then portalErr sess "revoked"
+        elif not (kvHasOnlyKeys kv [| "title"; "default_name"; "path"; "op" |]) then portalErr sess "unexpected_key"
+        else
+            match kvFind kv "title" with
+            | Some t when t.Length > 255 || hasCtlChars t false -> portalErr sess "invalid_title"
+            | _ ->
+                match kvFind kv "path" with
+                | Some path ->
+                    let op = match kvFind kv "op" with Some o -> o | None -> "open"
+                    let isRootList = (op = "list" && (path = "" || path = "."))
+                    if not isRootList && not (validatePortalRelPath path) then
+                        portalErr sess "invalid_path"
+                    elif op = "list" then
+                        let target = if isRootList then "" else path
+                        match sess.Vfs.ListDir target with
+                        | Ok entries ->
+                            portalOk sess ("{\"ok\":true,\"path\":\"" + jsonEscLocal target + "\",\"entries\":" + formatJsonStringArray entries + "}")
+                        | Err e -> portalErr sess e
+                    elif op = "read" then
+                        match sess.Vfs.ReadFile path with
+                        | Ok data ->
+                            match bytesToJsonText data with
+                            | Ok text ->
+                                portalOk sess ("{\"ok\":true,\"path\":\"" + jsonEscLocal path + "\",\"bytes\":" + intToDecimal data.Length + ",\"data\":\"" + jsonEscLocal text + "\"}")
+                            | Err e -> portalErr sess e
+                        | Err e -> portalErr sess e
+                    elif op = "open" then
+                        match sess.Vfs.Stat path with
+                        | Ok _ ->
+                            portalOk sess ("{\"path\":\"" + jsonEscLocal path + "\"}")
+                        | Err e -> portalErr sess e
+                    else
+                        portalErr sess "invalid_op"
+                | None ->
+                    match kvFind kv "default_name" with
+                    | Some dn ->
+                        if not (validatePortalDefaultName dn) then portalErr sess "invalid_default_name"
+                        else
+                            match sess.Vfs.Stat dn with
+                            | Ok _ -> portalOk sess ("{\"path\":\"" + jsonEscLocal dn + "\"}")
+                            | Err e -> portalErr sess e
+                    | None ->
+                        match sess.Vfs.ListDir "" with
+                        | Ok entries when entries.Length > 0 ->
+                            portalOk sess ("{\"path\":\"" + jsonEscLocal entries.[0] + "\"}")
+                        | Ok _ -> portalErr sess "not_found"
+                        | Err e -> portalErr sess e
+    elif msgType = 0x0102us then // RBT_CTL_PORTAL_FILE_SAVE (save / write)
+        if not (sess.Vfs.IsLive ()) then portalErr sess "revoked"
+        elif not (sess.Vfs.IsWritable ()) then portalErr sess "read_only"
+        elif not (kvHasOnlyKeys kv [| "title"; "default_name"; "path"; "data" |]) then portalErr sess "unexpected_key"
+        else
+            match kvFind kv "title" with
+            | Some t when t.Length > 255 || hasCtlChars t false -> portalErr sess "invalid_title"
+            | _ ->
+                match kvFind kv "path" with
+                | Some path ->
+                    if not (validatePortalRelPath path) then portalErr sess "invalid_path"
+                    else
+                        match kvFind kv "data" with
+                        | None -> portalErr sess "missing_data"
+                        | Some text ->
+                            let bytes = asciiToBytesLocal text
+                            match sess.Vfs.WriteFile path bytes with
+                            | Ok () ->
+                                portalOk sess ("{\"ok\":true,\"path\":\"" + jsonEscLocal path + "\",\"bytes\":" + intToDecimal bytes.Length + "}")
+                            | Err e -> portalErr sess e
+                | None ->
+                    match kvFind kv "default_name" with
+                    | Some dn ->
+                        if not (validatePortalDefaultName dn) then portalErr sess "invalid_default_name"
+                        else portalOk sess ("{\"path\":\"" + jsonEscLocal dn + "\"}")
+                    | None -> portalErr sess "missing_default_name"
+    elif msgType = 0x0103us then // RBT_CTL_PORTAL_OPEN_URI
+        if not (kvHasOnlyKeys kv [| "uri" |]) then portalErr sess "unexpected_key"
+        else
+            match kvFind kv "uri" with
+            | Some uri when validatePortalUri uri ->
+                sess.LastUri <- uri
+                portalOk sess ("{\"ok\":true,\"uri\":\"" + jsonEscLocal uri + "\"}")
+            | _ -> portalErr sess "invalid_uri"
+    elif msgType = 0x0104us then // RBT_CTL_PORTAL_CLIPBOARD_GET
+        if kv.Length <> 0 then portalErr sess "unexpected_key"
+        else
+            portalOk sess ("{\"mime\":\"" + jsonEscLocal sess.ClipboardMime + "\",\"data\":\"" + jsonEscLocal sess.ClipboardData + "\"}")
+    elif msgType = 0x0105us then // RBT_CTL_PORTAL_CLIPBOARD_SET
+        if not (kvHasOnlyKeys kv [| "mime"; "data" |]) then portalErr sess "unexpected_key"
+        else
+            match kvFind kv "mime", kvFind kv "data" with
+            | Some mime, Some data when mime.Length > 0 && mime.Length <= 128 && not (hasCtlChars mime false)
+                                        && data.Length <= 262144 && not (hasCtlChars data true) ->
+                sess.ClipboardMime <- mime
+                sess.ClipboardData <- data
+                portalOk sess "{\"ok\":true}"
+            | _ -> portalErr sess "invalid_clipboard"
+    else
+        portalErr sess "bad_msg_type"
+
+let isValidContainerName (s: string) : bool =
+    let n = s.Length
+    if n < 1 || n > 64 then false
+    else
+        let c0 = int s.[0]
+        if not (isAsciiAlnum c0) && c0 <> 95 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while ok && i < n do
+                let c = int s.[i]
+                if not (isAsciiAlnum c) && c <> 95 && c <> 46 && c <> 45 then ok <- false
+                elif i > 0 && c = 46 && s.[i - 1] = '.' then ok <- false
+                i <- i + 1
+            ok
+
+let isValidNixHash (s: string) : bool =
+    let n = s.Length
+    if n < 1 || n > 128 || s.[0] = '-' || s.[0] = '.' then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let c = int s.[i]
+            if not (isAsciiAlnum c) && c <> 46 && c <> 95 && c <> 45 then ok <- false
+            elif i > 0 && c = 46 && s.[i - 1] = '.' then ok <- false
+            i <- i + 1
+        ok
+
+let isValidTailCount (s: string) : bool =
+    let n = s.Length
+    if n < 1 || n > 5 then false
+    else
+        let mutable ok = true
+        let mutable v = 0
+        let mutable i = 0
+        while ok && i < n do
+            let c = int s.[i]
+            if not (isAsciiDigit c) then ok <- false
+            else v <- v * 10 + (c - 48)
+            i <- i + 1
+        ok && v >= 1 && v <= 10000
+
+let createCoKernelSession (store: Store) (compartmentId: string) : CoKernelSession =
+    { Store = store
+      CompartmentId = compartmentId
+      Heartbeats = 0
+      LastHeartbeatSeq = 0
+      LastVerb = ""
+      RequestsOk = 0
+      RequestsErr = 0 }
+
+let private recordCompartmentEvent (store: Store) (compId: string) (ev: string) : CompartmentSpec option =
+    let idx = findCompIndex store compId
+    if idx < 0 then None
+    else
+        let seq = nextSeq store
+        let cur = store.Compartments.[idx]
+        let updated = { cur with LastEvent = ev }
+        store.Compartments.[idx] <- updated
+        ignore seq
+        Some updated
+
+let private ckOk (sess: CoKernelSession) (verb: string) (json: string) : bool * string =
+    sess.LastVerb <- verb
+    sess.RequestsOk <- sess.RequestsOk + 1
+    (true, json)
+
+let private ckErr (sess: CoKernelSession) (reason: string) : bool * string =
+    sess.RequestsErr <- sess.RequestsErr + 1
+    (false, reason)
+
+let handleCoKernelRequest (sess: CoKernelSession) (msgType: uint16) (kv: (string * string)[]) : bool * string =
+    if msgType <> 0x0201us then ckErr sess "bad_msg_type"
+    elif not (kvHasOnlyKeys kv [| "verb"; "arg"; "tail" |]) then ckErr sess "unexpected_key"
+    else
+        match kvFind kv "verb" with
+        | None -> ckErr sess "missing_verb"
+        | Some verb ->
+            let argOpt = kvFind kv "arg"
+            let tailOpt = kvFind kv "tail"
+            if verb = "health" || verb = "heartbeat" then
+                if Option.isSome argOpt || Option.isSome tailOpt then ckErr sess "unexpected_argument"
+                else
+                    sess.Heartbeats <- sess.Heartbeats + 1
+                    sess.LastHeartbeatSeq <- sess.Store.Seq + 1
+                    let ev = "heartbeat:" + intToDecimal sess.Heartbeats
+                    let compOpt = recordCompartmentEvent sess.Store sess.CompartmentId ev
+                    let stateStr = match compOpt with Some c -> stateToString c.State | None -> "unknown"
+                    ckOk sess verb
+                        ("{\"ok\":true,\"verb\":\"" + verb
+                         + "\",\"compartment\":\"" + jsonEscLocal sess.CompartmentId
+                         + "\",\"state\":\"" + stateStr
+                         + "\",\"heartbeats\":" + intToDecimal sess.Heartbeats + "}")
+            elif verb = "status" then
+                if Option.isSome argOpt || Option.isSome tailOpt then ckErr sess "unexpected_argument"
+                else
+                    let compOpt = getCompartment sess.Store sess.CompartmentId
+                    match compOpt with
+                    | None -> ckErr sess "unknown_compartment"
+                    | Some c ->
+                        ckOk sess verb
+                            ("{\"ok\":true,\"verb\":\"status\",\"compartment\":\"" + jsonEscLocal c.Id
+                             + "\",\"mode\":\"" + modeToString c.Mode
+                             + "\",\"state\":\"" + stateToString c.State
+                             + "\",\"label\":\"" + jsonEscLocal c.Marking.Label
+                             + "\",\"heartbeats\":" + intToDecimal sess.Heartbeats
+                             + ",\"last_event\":\"" + jsonEscLocal c.LastEvent + "\"}")
+            elif verb = "podman-ps" then
+                if Option.isSome argOpt || Option.isSome tailOpt then ckErr sess "unexpected_argument"
+                else
+                    recordCompartmentEvent sess.Store sess.CompartmentId "podman-ps" |> ignore
+                    ckOk sess verb "{\"ok\":true,\"verb\":\"podman-ps\",\"argv\":[\"podman\",\"ps\",\"--format\",\"json\"]}"
+            elif verb = "podman-logs" then
+                match argOpt with
+                | Some name when isValidContainerName name ->
+                    let tailOk = match tailOpt with None -> true | Some t -> isValidTailCount t
+                    if not tailOk then ckErr sess "invalid_tail_count"
+                    else
+                        let tail = match tailOpt with Some t -> t | None -> "100"
+                        recordCompartmentEvent sess.Store sess.CompartmentId ("podman-logs:" + name) |> ignore
+                        ckOk sess verb
+                            ("{\"ok\":true,\"verb\":\"podman-logs\",\"argv\":[\"podman\",\"logs\",\"--tail\",\"" + tail + "\",\"" + jsonEscLocal name + "\"]}")
+                | _ -> ckErr sess "invalid_container_name"
+            elif verb = "podman-restart" then
+                match argOpt, tailOpt with
+                | Some name, None when isValidContainerName name ->
+                    recordCompartmentEvent sess.Store sess.CompartmentId ("podman-restart:" + name) |> ignore
+                    ckOk sess verb
+                        ("{\"ok\":true,\"verb\":\"podman-restart\",\"argv\":[\"podman\",\"restart\",\"" + jsonEscLocal name + "\"]}")
+                | _ -> ckErr sess "invalid_container_name"
+            elif verb = "podman-nix-fetch" then
+                match argOpt, tailOpt with
+                | Some hash, None when isValidNixHash hash ->
+                    recordCompartmentEvent sess.Store CoKernelId ("podman-nix-fetch:" + hash) |> ignore
+                    ckOk sess verb
+                        ("{\"ok\":true,\"verb\":\"podman-nix-fetch\",\"argv\":[\"podman\",\"pull\",\"" + jsonEscLocal hash + "\"]}")
+                | _ -> ckErr sess "invalid_nix_hash"
+            elif verb = "flatpak-list" then
+                if Option.isSome argOpt || Option.isSome tailOpt then ckErr sess "unexpected_argument"
+                else
+                    let apps = listFlatpaks sess.Store
+                    let ids = Array.init apps.Length (fun i -> apps.[i].AppId)
+                    recordCompartmentEvent sess.Store CoKernelId "flatpak-list" |> ignore
+                    ckOk sess verb
+                        ("{\"ok\":true,\"verb\":\"flatpak-list\",\"apps\":" + formatJsonStringArray ids + ",\"argv\":[\"flatpak\",\"list\",\"--app\"]}")
+            elif verb = "flatpak-info" then
+                match argOpt, tailOpt with
+                | Some appId, None when isValidAppId appId ->
+                    let idx = findFlatpakIndex sess.Store appId
+                    if idx < 0 then ckErr sess "unknown_flatpak_app"
+                    else
+                        let app = sess.Store.Flatpaks.[idx]
+                        ckOk sess verb
+                            ("{\"ok\":true,\"verb\":\"flatpak-info\",\"app\":\"" + jsonEscLocal app.AppId
+                             + "\",\"runtime\":\"" + jsonEscLocal app.Runtime
+                             + "\",\"argv\":[\"flatpak\",\"info\",\"" + jsonEscLocal app.AppId + "\"]}")
+                | _ -> ckErr sess "invalid_flatpak_app_id"
+            elif verb = "flatpak-run" then
+                match argOpt, tailOpt with
+                | Some appId, None when isValidAppId appId ->
+                    match launchFlatpak sess.Store appId "default" with
+                    | Ok _ ->
+                        ckOk sess verb
+                            ("{\"ok\":true,\"verb\":\"flatpak-run\",\"app\":\"" + jsonEscLocal appId
+                             + "\",\"argv\":[\"flatpak\",\"run\",\"" + jsonEscLocal appId + "\"]}")
+                    | Err e -> ckErr sess e
+                | _ -> ckErr sess "invalid_flatpak_app_id"
+            else
+                ckErr sess "verb_not_allowed"
+
 #if !HOST_TEST
+// ============================================================================
+// VfsScope.Grant adapter for PortalSession (live kernel / non-HOST_TEST)
+// ============================================================================
+
+let private mapVfsScopeErrText (e: VfsScope.ScopeError) : string =
+    match e with
+    | VfsScope.Revoked -> "revoked"
+    | VfsScope.InvalidPath -> "invalid_path"
+    | VfsScope.Denied -> "denied"
+    | VfsScope.QuotaExceeded -> "quota_exceeded"
+    | VfsScope.EntryLimitExceeded -> "entry_limit_exceeded"
+    | VfsScope.NotFound -> "not_found"
+    | VfsScope.AlreadyExists -> "already_exists"
+    | VfsScope.IsDirectory -> "is_directory"
+    | VfsScope.NotDirectory -> "not_directory"
+    | VfsScope.NotEmpty -> "not_empty"
+    | VfsScope.BackendError -> "io_error"
+
+let createPortalVfsFromScope (grant: VfsScope.Grant) : PortalVfsOps =
+    { IsLive = fun () -> VfsScope.isLive grant
+      IsWritable = fun () -> VfsScope.grantRights grant = VfsScope.ReadWrite
+      Stat = fun path ->
+          match VfsScope.stat grant path with
+          | VfsScope.Ok s ->
+              let isDir = match s.Kind with VfsScope.Dir -> true | VfsScope.File -> false
+              Ok (isDir, s.Size)
+          | VfsScope.Err e -> Err (mapVfsScopeErrText e)
+      ListDir = fun path ->
+          match VfsScope.list grant path with
+          | VfsScope.Ok entries -> Ok (Array.init entries.Length (fun i -> entries.[i].Name))
+          | VfsScope.Err e -> Err (mapVfsScopeErrText e)
+      ReadFile = fun path ->
+          match VfsScope.read grant path with
+          | VfsScope.Ok data -> Ok data
+          | VfsScope.Err e -> Err (mapVfsScopeErrText e)
+      WriteFile = fun path data ->
+          match VfsScope.write grant path data with
+          | VfsScope.Ok () -> Ok ()
+          | VfsScope.Err e -> Err (mapVfsScopeErrText e) }
 // ============================================================================
 // CapRpc "LinuxRun/1" Service Factory
 // ============================================================================

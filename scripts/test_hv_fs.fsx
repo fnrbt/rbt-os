@@ -825,11 +825,75 @@ let testClosureRoMount () =
     assertEq "cl.statfs.bfree" 0UL (getU64 bSf 8)
     assertEq "cl.statfs.ffree" 0UL (getU64 bSf 32)
 
+let testDefaultNixStoreMount () =
+    let m = createDefaultNixStoreMount ()
+    let (uI, rI) = reqInit 7u 31u 65536u
+    let (eI, _) = expectReply m "nix.init" uI rI
+    assertEq "nix.init.err" 0 eI
+
+    // Lookup /nix/store/rbt-demo/hello.txt
+    let (uD, rD) = reqLookup FUSE_ROOT_ID defaultNixDemoDir
+    let (eD, bD) = expectReply m "nix.lookup.dir" uD rD
+    assertEq "nix.lookup.dir.err" 0 eD
+    let dirNode = getU64 bD 0
+
+    let (uF, rF) = reqLookup dirNode "hello.txt"
+    let (eF, bF) = expectReply m "nix.lookup.hello" uF rF
+    assertEq "nix.lookup.hello.err" 0 eF
+    let helloNode = getU64 bF 0
+
+    // Open RO and read exact bytes
+    let (uO, rO) = reqOpen helloNode 0u
+    let (eO, bO) = expectReply m "nix.open.hello" uO rO
+    assertEq "nix.open.hello.err" 0 eO
+    let fh = getU64 bO 0
+
+    let (uR, rR) = reqRead helloNode fh 0UL 4096u
+    let (eR, bR) = expectReply m "nix.read.hello" uR rR
+    assertEq "nix.read.hello.err" 0 eR
+    assertEq "nix.read.hello.content" defaultNixDemoContent (Encoding.ASCII.GetString bR)
+
+    // Lookup coreutils closure README
+    let (uC, rC) = reqLookup FUSE_ROOT_ID "0core0001rbt00000000000000000000-coreutils-9.5"
+    let (eC, bC) = expectReply m "nix.lookup.core" uC rC
+    assertEq "nix.lookup.core.err" 0 eC
+    let coreNode = getU64 bC 0
+    let (uCR, rCR) = reqLookup coreNode "README"
+    let (eCR, bCR) = expectReply m "nix.lookup.core.readme" uCR rCR
+    assertEq "nix.lookup.core.readme.err" 0 eCR
+    let readmeNode = getU64 bCR 0
+    let (uCO, rCO) = reqOpen readmeNode 0u
+    let (eCO, bCO) = expectReply m "nix.open.core.readme" uCO rCO
+    assertEq "nix.open.core.readme.err" 0 eCO
+    let (uCRd, rCRd) = reqRead readmeNode (getU64 bCO 0) 0UL 4096u
+    let (eCRd, bCRd) = expectReply m "nix.read.core.readme" uCRd rCRd
+    assertEq "nix.read.core.readme.err" 0 eCRd
+    assertEq "nix.read.core.readme.content" defaultNixCoreutilsReadmeContent (Encoding.ASCII.GetString bCRd)
+
+    // Writes fail closed with EROFS
+    let (uW, rW) = reqOpen helloNode 1u
+    let (eW, _) = expectReply m "nix.open.wr.erofs" uW rW
+    assertEq "nix.open.wr.erofs" EROFS eW
+
+    let (uCr, rCr) = reqCreate dirNode "write-should-fail.txt" 0x241u
+    let (eCr, _) = expectReply m "nix.create.erofs" uCr rCr
+    assertEq "nix.create.erofs" EROFS eCr
+
+    let (uMk, rMk) = reqMkdir FUSE_ROOT_ID "evil"
+    let (eMk, _) = expectReply m "nix.mkdir.erofs" uMk rMk
+    assertEq "nix.mkdir.erofs" EROFS eMk
+
+    // Traversal rejected
+    let (uTr, rTr) = reqLookup FUSE_ROOT_ID ".."
+    let (eTr, _) = expectReply m "nix.lookup.dotdot" uTr rTr
+    assertEq "nix.lookup.dotdot" EACCES eTr
+
 testConfig ()
 testHeadersAndBounds ()
 testVfsScopeLifecycle ()
 testSecurityAndLimits ()
 testClosureRoMount ()
+testDefaultNixStoreMount ()
 
 printfn "test_hv_fs: %d passed, %d failed" passCount failCount
 if failCount > 0 then exit 1

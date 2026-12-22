@@ -1570,3 +1570,32 @@ let dispatch (mount: Mount) (req: byte[]) : byte[] option =
                     | FUSE_STATFS -> handleStatfs mount hdr
                     | _ -> encodeError hdr.Unique ENOSYS
                 Some reply
+
+// ============================================================================
+// Seeded read-only "nixstore" closure defaults (for Linux guest /nix/store)
+// ============================================================================
+
+let defaultNixTag = "nixstore"
+let defaultNixDemoDir = "rbt-demo"
+let defaultNixDemoPath = "rbt-demo/hello.txt"
+let defaultNixDemoContent = "Hello from rbt-os Packages/1 nixstore closure!\n"
+let defaultNixManifestPath = "rbt-demo/manifest.txt"
+let defaultNixManifestContent = "package=rbt-demo\nversion=1.0.0\nmode=ro\ntag=nixstore\n"
+let defaultNixCoreutilsReadmePath = "0core0001rbt00000000000000000000-coreutils-9.5/README"
+let defaultNixCoreutilsReadmeContent = "rbt-os core-cli closure (read-only virtiofs)\n"
+
+let private asciiBytes (s: string) : byte[] =
+    let out = Array.zeroCreate<byte> s.Length
+    let mutable i = 0
+    while i < s.Length do
+        out.[i] <- byte (int s.[i] &&& 0xFF)
+        i <- i + 1
+    out
+
+let defaultNixStoreEntries () : ClosureEntry[] =
+    [| closureEntryBytes defaultNixDemoPath (asciiBytes defaultNixDemoContent)
+       closureEntryBytes defaultNixManifestPath (asciiBytes defaultNixManifestContent)
+       closureEntryBytes defaultNixCoreutilsReadmePath (asciiBytes defaultNixCoreutilsReadmeContent) |]
+
+let createDefaultNixStoreMount () : Mount =
+    createClosureRoMount (defaultNixStoreEntries ())

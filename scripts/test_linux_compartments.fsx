@@ -520,5 +520,148 @@ checkEq "vsock config len" cidCfg.Length 8
 checkEq "vsock config LE cid byte 0" cidCfg.[0] 3uy
 checkEq "vsock config LE cid bytes 1..7 zero" (cidCfg.[1..7] |> Array.forall ((=) 0uy)) true
 
+// ---------------------------------------------------------------------------
+// 12. Live host-side port 5000 (RWL1), 5001 (portal), 5002 (cokernel) handlers
+// ---------------------------------------------------------------------------
+let liveStore = createStore ()
+seedDefaultCompartments liveStore
+
+// Port 5000: RWL1 over HvVsock stream
+let rwlMarking : HvVsock.Rwl1Marking = { Label = "CO-KERNEL"; AccentRgb = DefaultCoKernelAccent; ForceSsd = true }
+let rwlSess = HvVsock.createRwl1Session rwlMarking 16 4096UL 8192UL true 16384
+let mutable rwlCommitCount = 0
+rwlSess.OnCommit <- fun ev ->
+    rwlCommitCount <- rwlCommitCount + 1
+    checkEq "rwl1 bridge commit label" ev.Marking.Label "CO-KERNEL"
+    check "rwl1 bridge commit forceSsd" ev.Marking.ForceSsd
+
+let wlCommit = Array.zeroCreate<byte> 8
+wlCommit.[0] <- 3uy; wlCommit.[4] <- 6uy; wlCommit.[6] <- 8uy
+let wlStreamPayload =
+    Array.concat
+        [| (HvVsock.encodeRwl1ShmCreate 9u 32u).Value
+           (HvVsock.encodeRwl1ShmData 9u 0u (Encoding.ASCII.GetBytes("RGBA"))).Value
+           (HvVsock.encodeRwl1Wire wlCommit).Value
+           (HvVsock.encodeRwl1ShmClose 9u).Value |]
+let reqWl2 = makeGuestVsockFrame 40010u 5000u HvVsock.OP_REQUEST [||]
+let wlSlot2 = HvVsock.handleGuestFrame mux reqWl2 0 reqWl2.Length
+check "vsock port 5000 stream 2 accepted" (wlSlot2 >= 0)
+let wlRwFrame = makeGuestVsockFrame 40010u 5000u HvVsock.OP_RW wlStreamPayload
+checkEq "vsock port 5000 RWL1 RW accepted" (HvVsock.handleGuestFrame mux wlRwFrame 0 wlRwFrame.Length) wlSlot2
+let wlRx = Array.zeroCreate<byte> 4096
+let wlGot = HvVsock.hostRecv mux wlSlot2 wlRx 0 wlRx.Length
+match HvVsock.rwl1Feed rwlSess wlRx 0 wlGot with
+| Result.Ok frs ->
+    checkEq "port 5000 decoded 4 RWL1 frames" frs.Length 4
+    checkEq "port 5000 commit callback count" rwlCommitCount 1
+    checkEq "port 5000 active pools cleaned up" rwlSess.ActivePools 0
+| Result.Error e -> check (sprintf "port 5000 RWL1 error %A" e) false
+
+// Port 5001: Portal over scoped VFS (RW with quota + RO + revocation)
+let mutable portalLive = true
+let mutable portalWritable = true
+let portalFiles = System.Collections.Generic.Dictionary<string, byte[]>()
+portalFiles.["welcome.txt"] <- Encoding.ASCII.GetBytes("rbt-os portal VfsScope ready\n")
+let portalQuota = 64
+let mkPortalOps () : PortalVfsOps =
+    { IsLive = fun () -> portalLive
+      IsWritable = fun () -> portalWritable
+      Stat = fun p ->
+          if not portalLive then Err "revoked"
+          elif portalFiles.ContainsKey(p) then Ok (false, int64 portalFiles.[p].Length)
+          else Err "not_found"
+      ListDir = fun _ ->
+          if not portalLive then Err "revoked"
+          else Ok (portalFiles.Keys |> Seq.toArray)
+      ReadFile = fun p ->
+          if not portalLive then Err "revoked"
+          elif portalFiles.ContainsKey(p) then Ok portalFiles.[p]
+          else Err "not_found"
+      WriteFile = fun p data ->
+          if not portalLive then Err "revoked"
+          elif not portalWritable then Err "read_only"
+          elif data.Length > portalQuota then Err "quota_exceeded"
+          else
+              portalFiles.[p] <- data
+              Ok () }
+
+let portalSess = createPortalSession (mkPortalOps ())
+let portalDec = HvVsock.createRct1Decoder 4096
+let runPortal (msgType: uint16) (json: string) : bool * string =
+    let raw = (HvVsock.rct1EncodeText msgType json).Value
+    match HvVsock.rct1Feed portalDec raw 0 raw.Length with
+    | Result.Ok [| fr |] ->
+        match HvVsock.rct1ParseFlatStringJson fr.Payload true with
+        | Result.Ok kv -> handlePortalRequest portalSess fr.MsgType kv
+        | Result.Error e -> (false, e)
+    | _ -> (false, "decode_failed")
+
+let (pListOk, pListBody) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"list\",\"path\":\"\"}"
+check "portal list ok" pListOk
+check "portal list includes welcome.txt" (pListBody.Contains("welcome.txt"))
+let (pReadOk, pReadBody) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"welcome.txt\"}"
+check "portal read ok" pReadOk
+check "portal read body matches" (pReadBody.Contains("rbt-os portal VfsScope ready"))
+let (pOpenOk, pOpenBody) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"open\",\"path\":\"welcome.txt\"}"
+check "portal open ok" pOpenOk
+checkEq "portal open body" pOpenBody "{\"path\":\"welcome.txt\"}"
+let (pWriteOk, _) = runPortal HvVsock.RCT1_PORTAL_FILE_SAVE "{\"path\":\"notes.txt\",\"data\":\"hello\"}"
+check "portal write ok" pWriteOk
+let (pQuotaOk, pQuotaErr) = runPortal HvVsock.RCT1_PORTAL_FILE_SAVE (sprintf "{\"path\":\"big.txt\",\"data\":\"%s\"}" (String('x', 80)))
+check "portal quota fails closed" (not pQuotaOk && pQuotaErr = "quota_exceeded")
+let (pTravOk, pTravErr) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"../secret\"}"
+check "portal traversal fails closed" (not pTravOk && pTravErr = "invalid_path")
+let (pAbsOk, pAbsErr) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"/etc/passwd\"}"
+check "portal absolute path fails closed" (not pAbsOk && pAbsErr = "invalid_path")
+let (pUriOk, _) = runPortal HvVsock.RCT1_PORTAL_OPEN_URI "{\"uri\":\"https://example.org/docs\"}"
+check "portal https uri ok" pUriOk
+let (pBadUriOk, _) = runPortal HvVsock.RCT1_PORTAL_OPEN_URI "{\"uri\":\"file:///etc/passwd\"}"
+check "portal file uri rejected" (not pBadUriOk)
+let (pClipSetOk, _) = runPortal HvVsock.RCT1_PORTAL_CLIPBOARD_SET "{\"mime\":\"text/plain\",\"data\":\"clip-hi\"}"
+check "portal clipboard set ok" pClipSetOk
+let (pClipGetOk, pClipGetBody) = runPortal HvVsock.RCT1_PORTAL_CLIPBOARD_GET "{}"
+check "portal clipboard get ok" (pClipGetOk && pClipGetBody.Contains("clip-hi"))
+portalWritable <- false
+let (pRoOk, pRoErr) = runPortal HvVsock.RCT1_PORTAL_FILE_SAVE "{\"path\":\"ro.txt\",\"data\":\"x\"}"
+check "portal RO write fails closed" (not pRoOk && pRoErr = "read_only")
+portalLive <- false
+let (pRevOk, pRevErr) = runPortal HvVsock.RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"welcome.txt\"}"
+check "portal revoked read fails closed" (not pRevOk && pRevErr = "revoked")
+
+// Port 5002: Co-kernel control over LinuxCompartments.Store
+let ckSess = createCoKernelSession liveStore CoKernelId
+let ckDec = HvVsock.createRct1Decoder 4096
+let runCk (msgType: uint16) (json: string) : bool * string =
+    let raw = (HvVsock.rct1EncodeText msgType json).Value
+    match HvVsock.rct1Feed ckDec raw 0 raw.Length with
+    | Result.Ok [| fr |] ->
+        match HvVsock.rct1ParseFlatStringJson fr.Payload false with
+        | Result.Ok kv -> handleCoKernelRequest ckSess fr.MsgType kv
+        | Result.Error e -> (false, e)
+    | _ -> (false, "decode_failed")
+
+let (ckHealthOk, ckHealthBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"health\"}"
+check "cokernel health ok" ckHealthOk
+check "cokernel health increments heartbeats" (ckHealthBody.Contains("\"heartbeats\":1"))
+match getCompartment liveStore CoKernelId with
+| Some c -> checkEq "cokernel LastEvent updated on heartbeat" c.LastEvent "heartbeat:1"
+| None -> check "cokernel exists" false
+let (ckStatusOk, ckStatusBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"status\"}"
+check "cokernel status ok" (ckStatusOk && ckStatusBody.Contains("\"mode\":\"cokernel\""))
+let (ckPsOk, ckPsBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"podman-ps\"}"
+check "cokernel podman-ps ok" (ckPsOk && ckPsBody.Contains("\"podman\""))
+let (ckLogsOk, ckLogsBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"podman-logs\",\"arg\":\"web1\",\"tail\":\"20\"}"
+check "cokernel podman-logs ok" (ckLogsOk && ckLogsBody.Contains("web1"))
+let (ckBadLogsOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"podman-logs\",\"arg\":\"-evil\"}"
+check "cokernel podman-logs rejects leading dash" (not ckBadLogsOk)
+let (ckFpListOk, ckFpListBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-list\"}"
+check "cokernel flatpak-list ok" (ckFpListOk && ckFpListBody.Contains("org.gnome.TextEditor"))
+let (ckFpRunOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-run\",\"arg\":\"org.gnome.TextEditor\"}"
+check "cokernel flatpak-run ok" ckFpRunOk
+let (ckShellOk, ckShellErr) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"shell\"}"
+check "cokernel shell rejected" (not ckShellOk && ckShellErr = "verb_not_allowed")
+let (ckExtraKeyOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"health\",\"cmd\":\"id\"}"
+check "cokernel extra key rejected" (not ckExtraKeyOk)
+
 printfn "test_linux_compartments: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
