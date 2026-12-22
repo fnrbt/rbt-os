@@ -60,6 +60,8 @@ let run (check: string -> bool -> unit) =
     check "uac2: volume out of range stalls" (ctrlOut 0x21 1 0x0201 (37 <<< 8) (BitConverter.GetBytes(int16 (5 * 256))) = UsbRc.STALL)
     check "uac2: master volume not present" (fst (ctrlIn 0xa1 1 0x0200 (37 <<< 8) 2) = UsbRc.STALL)
     check "uac2: FU 34 (mic) volume range" (int (BitConverter.ToInt16(snd (ctrlIn 0xa1 2 0x0201 (34 <<< 8) 8), 4)) = 30 * 256)
+    check "uac2: FU 34 (mic) volume out of range stalls" (ctrlOut 0x21 1 0x0201 (34 <<< 8) (BitConverter.GetBytes(int16 (35 * 256))) = UsbRc.STALL)
+    check "uac2: invalid SET_INTERFACE alt stalls" (ctrlOut 0x01 0x0b 9 2 [||] = UsbRc.STALL)
     // ---------------------------------------------------------------- connectors + jack
     let conn id = snd (ctrlIn 0xa1 1 0x0200 (id <<< 8) 6)
     check "uac2: headset: mic connector 1 ch" (conn 33 = [| 1uy; 1uy; 0uy; 0uy; 0uy; 0uy |])
@@ -142,14 +144,24 @@ let run (check: string -> bool -> unit) =
     check "uac2: iso IN after PortReset stalls" (m.DataIn(0x81, cap, 96) = UsbRc.STALL)
     // Unplug/replug clears configuration and allows clean re-enumeration.
     check "uac2: re-configure after reset" (ctrlOut 0x00 0x09 1 0 [||] = 0)
+    check "uac2: capture alt 1 before unplug" (ctrlOut 0x01 0x0b 1 1 [||] = 0)
+    m.Command "jack headphone" |> ignore
     m.Attached -1
     check "uac2: class request while unplugged stalls" (fst (ctrlIn 0xa1 1 0x0100 (40 <<< 8) 4) = UsbRc.STALL)
+    check "uac2: iso IN while unplugged stalls" (m.DataIn(0x81, cap, 96) = UsbRc.STALL)
     m.Attached 1
     check "uac2: re-configure after replug" (ctrlOut 0x00 0x09 1 0 [||] = 0)
     check "uac2: status EP NAKs after replug" (m.DataIn(0x82, msg, 6) = UsbRc.NAK)
     play 1 2 480
     let lineAfter = logs |> Seq.tryFindBack (fun l -> l.StartsWith "uac2: playback")
     check "uac2: playback after replug exact" (lineAfter |> Option.exists (fun l -> l.Contains "pattern ok 480 bad 0"))
+    // Capture resumes cleanly after unplug/replug with headset restored.
+    m.Command "jack headset" |> ignore
+    m.DataIn(0x82, msg, 6) |> ignore
+    check "uac2: capture alt 1 after replug" (ctrlOut 0x01 0x0b 1 1 [||] = 0)
+    clock.Advance 1_000_000L
+    check "uac2: capture after replug delivers 48 frames" (m.DataIn(0x81, cap, 96) = 96)
+    ctrlOut 0x01 0x0b 0 1 [||] |> ignore
     // ---------------------------------------------------------------- HID
     let _, hd = ctrlIn 0x81 0x06 0x2100 3 9
     let rlen = int hd.[7] ||| (int hd.[8] <<< 8)

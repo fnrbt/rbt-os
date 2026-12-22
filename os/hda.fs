@@ -277,38 +277,48 @@ let private hdaResetLink (d: HdaState) () =
             a &&& b
 
 let private hdaSetupCorbRirb (d: HdaState) () =
-    let p = dmaBufDma d.Corb
-    let r = dmaBufAt d.Corb 2048L<bytes>
-    // CORB: stop, 256 entries, reset RP
-    hdaW8 d hdaCorbCtl 0
-    regWrDmaHalves d.Bar hdaCorbLo p
-    hdaW8 d hdaCorbSize 2
-    hdaW16 d hdaCorbRp 0x8000
-    let mutable i = 0
-    let mutable rp = hdaR16 d hdaCorbRp
-    while i < 100 && rp <> 0xFFFF && (rp &&& 0x8000) = 0 do
-        spinUs 10L<us>
-        rp <- hdaR16 d hdaCorbRp
-        i <- i + 1
-    hdaW16 d hdaCorbRp 0
-    i <- 0
-    rp <- hdaR16 d hdaCorbRp
-    while i < 100 && rp <> 0xFFFF && (rp &&& 0x8000) <> 0 do
-        spinUs 10L<us>
-        rp <- hdaR16 d hdaCorbRp
-        i <- i + 1
-    hdaW16 d hdaCorbWp 0
-    d.CorbWpos <- 0
-    hdaW8 d hdaCorbCtl 2
-    // RIRB: 256 entries, reset WP, interrupt after every response
-    hdaW8 d hdaRirbCtl 0
-    regWrDmaHalves d.Bar hdaRirbLo r
-    hdaW16 d hdaRirbWp 0x8000
-    d.RirbRpos <- 0
-    hdaW16 d hdaRintCnt 1
-    hdaW8 d hdaRirbCtl 3
-    // GCTL.UNSOL gates the entire link, independently of each pin's tag.
-    hdaW32 d hdaGctl (hdaR32 d hdaGctl ||| 0x100)
+    if isOnes32 (hdaR32 d hdaGctl) then 0
+    else
+        let p = dmaBufDma d.Corb
+        let r = dmaBufAt d.Corb 2048L<bytes>
+        // CORB: stop, 256 entries, reset RP
+        hdaW8 d hdaCorbCtl 0
+        regWrDmaHalves d.Bar hdaCorbLo p
+        hdaW8 d hdaCorbSize 2
+        hdaW16 d hdaCorbRp 0x8000
+        let mutable i = 0
+        let mutable rp = hdaR16 d hdaCorbRp
+        while i < 100 && rp <> 0xFFFF && (rp &&& 0x8000) = 0 do
+            spinUs 10L<us>
+            rp <- hdaR16 d hdaCorbRp
+            i <- i + 1
+        if rp = 0xFFFF then 0
+        else
+            hdaW16 d hdaCorbRp 0
+            i <- 0
+            rp <- hdaR16 d hdaCorbRp
+            while i < 100 && rp <> 0xFFFF && (rp &&& 0x8000) <> 0 do
+                spinUs 10L<us>
+                rp <- hdaR16 d hdaCorbRp
+                i <- i + 1
+            if rp = 0xFFFF then 0
+            else
+                hdaW16 d hdaCorbWp 0
+                d.CorbWpos <- 0
+                hdaW8 d hdaCorbCtl 2
+                // RIRB: 256 entries, reset WP, interrupt after every response
+                hdaW8 d hdaRirbCtl 0
+                regWrDmaHalves d.Bar hdaRirbLo r
+                hdaW16 d hdaRirbWp 0x8000
+                d.RirbRpos <- 0
+                hdaW16 d hdaRintCnt 1
+                hdaW8 d hdaRirbCtl 3
+                // GCTL.UNSOL gates the entire link, independently of each pin's tag.
+                let gctl = hdaR32 d hdaGctl
+                if isOnes32 gctl then 0
+                else
+                    hdaW32 d hdaGctl (gctl ||| 0x100)
+                    1
 
 // Next RIRB entry, or 0 (response in the driver state).
 let private hdaRirbTake (d: HdaState) () =
@@ -334,26 +344,32 @@ let private hdaQueueUnsol (d: HdaState) (v: int) (ex: int) =
 // Send one verb, wait for its (solicited) response; unsolicited ones met on
 // the way are queued for the jack handler.  -1 on timeout.
 let private hdaVerb (d: HdaState) (cad: int) (nid: int) (verb: int) (payload: int) =
-    let cmd =
-        if verb < 16 then (cad <<< 28) ||| (nid <<< 20) ||| (verb <<< 16) ||| (payload &&& 0xFFFF)
-        else (cad <<< 28) ||| (nid <<< 20) ||| ((verb &&& 0xFFF) <<< 8) ||| (payload &&& 0xFF)
-    d.CorbWpos <- (d.CorbWpos + 1) &&& 0xFF
-    kWr32 (dmaBufK d.Corb) (d.CorbWpos * 4<bytes>) cmd
-    dmaWmb ()
-    hdaW16 d hdaCorbWp d.CorbWpos
-    let timeout = deadlineInUs 20000L<us>
-    let mutable pending = true
-    let mutable result = -1
-    while pending && not (deadlinePassed timeout) do
-        if hdaRirbTake d () = 1 then
-            if (d.RespEx &&& 0x10) <> 0 then hdaQueueUnsol d d.RespVal d.RespEx
-            elif d.RespEx &&& 15 = cad then
-                result <- d.RespVal
-                pending <- false
-        else spinUs 1L<us>
-    if pending then d.VerbTimeouts <- d.VerbTimeouts + 1
-    hdaW8 d hdaRirbSts 5
-    result
+    if hdaR16 d hdaRirbWp = 0xFFFF then
+        d.VerbTimeouts <- d.VerbTimeouts + 1
+        -1
+    else
+        let cmd =
+            if verb < 16 then (cad <<< 28) ||| (nid <<< 20) ||| (verb <<< 16) ||| (payload &&& 0xFFFF)
+            else (cad <<< 28) ||| (nid <<< 20) ||| ((verb &&& 0xFFF) <<< 8) ||| (payload &&& 0xFF)
+        d.CorbWpos <- (d.CorbWpos + 1) &&& 0xFF
+        kWr32 (dmaBufK d.Corb) (d.CorbWpos * 4<bytes>) cmd
+        dmaWmb ()
+        hdaW16 d hdaCorbWp d.CorbWpos
+        let timeout = deadlineInUs 20000L<us>
+        let mutable pending = true
+        let mutable gone = false
+        let mutable result = -1
+        while pending && not gone && not (deadlinePassed timeout) do
+            if hdaR16 d hdaRirbWp = 0xFFFF then gone <- true
+            elif hdaRirbTake d () = 1 then
+                if (d.RespEx &&& 0x10) <> 0 then hdaQueueUnsol d d.RespVal d.RespEx
+                elif d.RespEx &&& 15 = cad then
+                    result <- d.RespVal
+                    pending <- false
+            else spinUs 1L<us>
+        if pending then d.VerbTimeouts <- d.VerbTimeouts + 1
+        if not gone then hdaW8 d hdaRirbSts 5
+        result
 
 let private hdaParam (d: HdaState) (cad: int) (nid: int) (p: int) = hdaVerb d cad nid 0xF00 p
 
@@ -406,13 +422,17 @@ let private hdaConnIndex (d: HdaState) count target =
     if idx < count then idx else -1
 
 let private hdaScanCodec (d: HdaState) (cad: int) =
-    ts d (516 + cad) (hdaParam d cad 0 0)
+    let vid = hdaParam d cad 0 0
+    ts d (516 + cad) (if vid = -1 then 0 else vid)
     let sub = hdaParam d cad 0 0x04
-    let mutable n = (sub >>> 16) &&& 0xFF
-    let cnt = if sub = -1 then 0 else min (sub &&& 0xFF) (256 - n)
-    while n < ((sub >>> 16) &&& 0xFF) + cnt do
-        if (hdaParam d cad n 0x05 &&& 0xFF) = 1 then ts d (512 + cad) (n)
-        n <- n + 1
+    if sub <> -1 then
+        let start = (sub >>> 16) &&& 0xFF
+        let cnt = min (sub &&& 0xFF) (256 - start)
+        let mutable n = start
+        while n < start + cnt do
+            let ftype = hdaParam d cad n 0x05
+            if ftype <> -1 && (ftype &&& 0xFF) = 1 then ts d (512 + cad) n
+            n <- n + 1
     let afg = (tg d (512 + cad))
     if afg <> 0 then
         hdaVerb d cad afg 0x705 0 |> ignore            // AFG -> D0
@@ -423,10 +443,16 @@ let private hdaScanCodec (d: HdaState) (cad: int) =
             ts d (524 + cad) (ws &&& 0xFF)
             let mutable w = (tg d (520 + cad))
             while w < (tg d (520 + cad)) + (tg d (524 + cad)) && w < 64 do
-                ts d (0 + cad * 64 + w) (hdaParam d cad w 0x09)
-                // widget power control (caps bit 10): D0, as the AFG
-                if ((tg d (0 + cad * 64 + w)) &&& 0x400) <> 0 then hdaVerb d cad w 0x705 0 |> ignore
-                if hdaWType d cad w = 4 then ts d (256 + cad * 64 + w) (hdaVerb d cad w 0xF1C 0)
+                let wcaps = hdaParam d cad w 0x09
+                if wcaps = -1 then ts d (0 + cad * 64 + w) 0
+                else
+                    ts d (0 + cad * 64 + w) wcaps
+                    // widget power control (caps bit 10): D0, as the AFG
+                    if (wcaps &&& 0x400) <> 0 then hdaVerb d cad w 0x705 0 |> ignore
+                    if hdaWType d cad w = 4 then
+                        let pcfg = hdaVerb d cad w 0xF1C 0
+                        // Mark timed-out pins as connectivity=No Connection (bits 31:30 = 01).
+                        ts d (256 + cad * 64 + w) (if pcfg = -1 then 0x40000000 else pcfg)
                 w <- w + 1
 
 let private hdaPinDev (d: HdaState) (cad: int) (nid: int) = ((tg d (256 + cad * 64 + nid)) >>> 20) &&& 0xF
@@ -555,7 +581,9 @@ let private hdaSetupAnalogIn (d: HdaState) () =
                 if pinCaps = -1 then 0
                 elif pinCaps &&& 0x1000 <> 0 then
                     let cur = hdaVerb d cad d.AnMic 0xF07 0
-                    if cur <> -1 && cur <> 0x21 then 4 else 0
+                    if cur <> -1 && (cur &&& 0x07) = 1 then 1
+                    elif cur = -1 then (if pinCaps &&& 0x0200 <> 0 then 1 else 0)
+                    else 4
                 elif pinCaps &&& 0x0200 <> 0 then 1
                 elif pinCaps &&& 0x2000 <> 0 then 5
                 elif pinCaps &&& 0x0400 <> 0 then 2
@@ -831,6 +859,12 @@ let private stCodecOn (d: HdaState) (s: int) (on: int) =
         hdaVerb d d.AnCad d.AnAdc 2 audFmt |> ignore
         hdaVerb d d.AnCad d.AnAdc 0x706 v |> ignore
 
+let private stFlushFill (d: HdaState) (s: int) =
+    if s = 0 then
+        pcmResetPlayback d.Play
+        pcmResetPlayback d.Mix
+    else pcmCancel d.Capture
+
 let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
     let b = stBase d s
     regWr8 b sdCtl 0
@@ -848,6 +882,10 @@ let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
         spinUs 10L<us>
         ctl <- regRd8 b sdCtl
         sr <- sr + 1
+    if ctl = 0xFF then
+        stFlushFill d s
+        -19
+    else
     regWr8 b sdSts 0x1C
     regWrDmaHalves b sdBdlLo (dmaBufDma (stBdl d s))
     regWr32 b sdCbl stRingBytes
@@ -874,26 +912,26 @@ let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
             p <- p + 1
         ts d (544 + 0) (0)                     // a short prefill is not an underrun
     dmaWmb ()
-    hdaW32 d hdaIntctl (hdaR32 d hdaIntctl ||| (1 <<< stIndex d s) ||| 0xC0000000)
+    let intctl = hdaR32 d hdaIntctl
+    if not (isOnes32 intctl) then
+        hdaW32 d hdaIntctl (intctl ||| (1 <<< stIndex d s) ||| 0xC0000000)
     let due = pcmAwaitEpoch epoch
     let connected = endpointSendRoom d.Client.Ack >= 0
     if not due || not connected then
-        hdaW32 d hdaIntctl (hdaR32 d hdaIntctl &&& ~~~(1 <<< stIndex d s))
+        let ic = hdaR32 d hdaIntctl
+        if not (isOnes32 ic) then
+            hdaW32 d hdaIntctl (ic &&& ~~~(1 <<< stIndex d s))
         stCodecOn d s 0
-        if s = 0 then
-            pcmResetPlayback d.Play
-            pcmResetPlayback d.Mix
-        else pcmCancel d.Capture
+        stFlushFill d s
         if connected then -110 else -125
     else
         let ctl = regRd8 b sdCtl
         if ctl = 0xFF then
-            hdaW32 d hdaIntctl (hdaR32 d hdaIntctl &&& ~~~(1 <<< stIndex d s))
+            let ic = hdaR32 d hdaIntctl
+            if not (isOnes32 ic) then
+                hdaW32 d hdaIntctl (ic &&& ~~~(1 <<< stIndex d s))
             stCodecOn d s 0
-            if s = 0 then
-                pcmResetPlayback d.Play
-                pcmResetPlayback d.Mix
-            else pcmCancel d.Capture
+            stFlushFill d s
             -19
         else
             regWr8 b sdCtl 0x1E                   // RUN | IOCE | FEIE | DEIE
@@ -901,26 +939,34 @@ let private stStart (d: HdaState) (s: int) (epoch: Deadline option) =
             ts d (564 + s) 1
             0
 
-let private stFlushFill (d: HdaState) (s: int) =
-    if s = 0 then
-        pcmResetPlayback d.Play
-        pcmResetPlayback d.Mix
-    else pcmCancel d.Capture
-
 let private stStop (d: HdaState) (s: int) =
     let b = stBase d s
-    regWr8 b sdCtl 0
-    let mutable i = 0
-    while i < 100 && (regRd8 b sdCtl &&& 2) <> 0 do
-        spinUs 10L<us>
-        i <- i + 1
-    hdaW32 d hdaIntctl (hdaR32 d hdaIntctl &&& ~~~(1 <<< stIndex d s))
-    regWr8 b sdSts 0x1C
-    let stopped = (regRd8 b sdCtl &&& 2) = 0
-    if stopped then stCodecOn d s 0
-    ts d (564 + s) (if stopped then 0 else 2)
-    stFlushFill d s
-    if stopped then 0 else -110
+    let ctl0 = regRd8 b sdCtl
+    if ctl0 = 0xFF then
+        ts d (564 + s) 0
+        stFlushFill d s
+        -19
+    else
+        regWr8 b sdCtl 0
+        let mutable i = 0
+        let mutable ctl = regRd8 b sdCtl
+        while i < 100 && ctl <> 0xFF && (ctl &&& 2) <> 0 do
+            spinUs 10L<us>
+            ctl <- regRd8 b sdCtl
+            i <- i + 1
+        if ctl = 0xFF then
+            ts d (564 + s) 0
+            stFlushFill d s
+            -19
+        else
+            let intctl = hdaR32 d hdaIntctl
+            if not (isOnes32 intctl) then hdaW32 d hdaIntctl (intctl &&& ~~~(1 <<< stIndex d s))
+            regWr8 b sdSts 0x1C
+            let stopped = (ctl &&& 2) = 0
+            if stopped then stCodecOn d s 0
+            ts d (564 + s) (if stopped then 0 else 2)
+            stFlushFill d s
+            if stopped then 0 else -110
 
 // Position: posbuf (DMA side) drives everything; LPIB (link side) trails it
 // by what sits in the controller FIFO.
@@ -938,9 +984,10 @@ let private stTrack (d: HdaState) (s: int) =
 let private stService (d: HdaState) (s: int) =
     if (tg d (564 + s)) = 1 then
         let st = regRd8 (stBase d s) sdSts
-        if st &&& 0x08 <> 0 then ts d (554 + s) ((tg d (554 + s)) + 1)
-        regWr8 (stBase d s) sdSts (st &&& 0x1C)
-        stTrack d s
+        if st <> 0xFF then
+            if st &&& 0x08 <> 0 then ts d (554 + s) ((tg d (554 + s)) + 1)
+            regWr8 (stBase d s) sdSts (st &&& 0x1C)
+            stTrack d s
         // every period the DMA has finished with since last time
         let moved = tgL d (570 + s)
         let done_ = moved / int64 audPeriodBytes
@@ -978,7 +1025,7 @@ let private hdaService (d: HdaState) () =
     // RIRB: unsolicited responses outside a verb
     while hdaRirbTake d () = 1 do
         if (d.RespEx &&& 0x10) <> 0 then hdaQueueUnsol d d.RespVal d.RespEx
-    hdaW8 d hdaRirbSts 5
+    if hdaR16 d hdaRirbWp <> 0xFFFF then hdaW8 d hdaRirbSts 5
     let mutable checkJack = d.HpSense && not d.HpUnsol && deadlinePassed d.HpPoll
     for i = 0 to d.UnsolN - 1 do
         let u = tgL d (528 + i)
@@ -1121,9 +1168,15 @@ let private hdaInit (d: HdaState) () =
     d.PosBuf <- dmaPages 1<pages>
     if hdaResetLink d () = 0 then
         putS "[HDA] FAIL: controller did not leave reset\n"
+        dmaFree d.Corb
+        dmaFree d.PosBuf
+        0
+    elif hdaSetupCorbRirb d () = 0 then
+        putS "[HDA] FAIL: CORB/RIRB reset failed\n"
+        dmaFree d.Corb
+        dmaFree d.PosBuf
         0
     else
-    hdaSetupCorbRirb d ()
     regWrDmaFlagsHalves d.Bar hdaDplLo (dmaBufDma d.PosBuf) 1
     putS "[HDA] gcap "
     putx16 gcap

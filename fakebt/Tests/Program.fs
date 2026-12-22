@@ -190,6 +190,45 @@ let usbDevice () =
     // Malformed HCI command increments lint counter
     let lint0 = dev.Lint
     check "usb malformed HCI command lints" (ctrl 0x20 0x00 0 0 [| 0x03uy; 0x0Cuy; 0x05uy |] = 0 && dev.Lint = lint0 + 1) ""
+    // Drain command complete event left by malformed reset command, verify GET_STATUS & CLEAR_FEATURE
+    dev.DataIn(0x81, ev, ev.Length) |> ignore
+    let st = Array.zeroCreate<byte> 2
+    check "usb SET_CONFIGURATION 1 for status/alt tests" (ctrl 0x00 0x09 1 0 [||] = 0) ""
+    check "usb SET_FEATURE remote wakeup -> GET_STATUS bit 1"
+        (ctrl 0x00 0x03 1 0 [||] = 0 && dev.Control(setup 0x80 0x00 0 0 2, st, 2) = 2 && (st.[0] &&& 0x02uy) = 0x02uy) ""
+    check "usb CLEAR_FEATURE remote wakeup -> GET_STATUS clears bit 1"
+        (ctrl 0x00 0x01 1 0 [||] = 0 && dev.Control(setup 0x80 0x00 0 0 2, st, 2) = 2 && (st.[0] &&& 0x02uy) = 0uy) ""
+    check "usb SET_FEATURE ENDPOINT_HALT -> GET_STATUS bit 0"
+        (ctrl 0x02 0x03 0 0x81 [||] = 0 && dev.Control(setup 0x82 0x00 0 0x81 2, st, 2) = 2 && st.[0] = 1uy) ""
+    check "usb CLEAR_FEATURE ENDPOINT_HALT restores NAK"
+        (ctrl 0x02 0x01 0 0x81 [||] = 0 && dev.Control(setup 0x82 0x00 0 0x81 2, st, 2) = 2 && st.[0] = 0uy && dev.DataIn(0x81, ev, ev.Length) = UsbRc.NAK) ""
+    // SET_INTERFACE / GET_INTERFACE + invalid alt stall + Detached clears altSetting
+    let alt = Array.zeroCreate<byte> 1
+    check "usb SET_INTERFACE invalid alt stalls" (ctrl 0x01 0x0B 99 1 [||] = UsbRc.STALL) ""
+    check "usb SET_INTERFACE (1, 0) + GET_INTERFACE"
+        (ctrl 0x01 0x0B 0 1 [||] = 0 && dev.Control(setup 0x81 0x0A 0 1 1, alt, 1) = 1 && alt.[0] = 0uy) ""
+    // Partial intr IN read + BulkEvent queued, then Detached clears both cleanly
+    check "usb HCI Reset for partial intr IN" (ctrl 0x20 0x00 0 0 [| 0x03uy; 0x0Cuy; 0x00uy |] = 0) ""
+    let part = Array.zeroCreate<byte> 2
+    check "usb partial intr IN reads first 2 bytes" (dev.DataIn(0x81, part, 2) = 2 && part.[0] = 0x0Euy && part.[1] = 4uy) ""
+    dev.BulkEvent [| 0xAAuy; 0xBBuy; 0xCCuy; 0xDDuy |]
+    check "usb partial bulk IN reads first 2 bytes" (dev.DataIn(0x82, part, 2) = 2 && part = [| 0xAAuy; 0xBBuy |]) ""
+    dev.Detached()
+    check "usb Detached clears partial intr IN state" (dev.DataIn(0x81, ev, ev.Length) = UsbRc.NAK) ""
+    check "usb Detached clears remaining bulk IN state" (dev.DataIn(0x82, ev, ev.Length) = UsbRc.NAK) ""
+    // Full controller re-init after Detached: reconfigure, Reset, Read Local Version, Read BD_ADDR
+    check "usb re-init SET_CONFIGURATION 1" (ctrl 0x00 0x09 1 0 [||] = 0 && dev.Configuration = 1) ""
+    check "usb re-init GET_INTERFACE is 0" (dev.Control(setup 0x81 0x0A 0 1 1, alt, 1) = 1 && alt.[0] = 0uy) ""
+    check "usb re-init HCI Reset" (ctrl 0x20 0x00 0 0 [| 0x03uy; 0x0Cuy; 0x00uy |] = 0) ""
+    let rn = dev.DataIn(0x81, ev, ev.Length)
+    check "usb re-init Reset Command Complete ok" (rn = 6 && ev.[0] = 0x0Euy && ev.[3] = 0x03uy && ev.[4] = 0x0Cuy && ev.[5] = 0uy) ""
+    check "usb re-init Read Local Version" (ctrl 0x20 0x00 0 0 [| 0x01uy; 0x10uy; 0x00uy |] = 0) ""
+    let vn = dev.DataIn(0x81, ev, ev.Length)
+    check "usb re-init Read Local Version ok" (vn = 14 && ev.[0] = 0x0Euy && ev.[3] = 0x01uy && ev.[4] = 0x10uy && ev.[5] = 0uy) ""
+    check "usb re-init Read BD_ADDR" (ctrl 0x20 0x00 0 0 [| 0x09uy; 0x10uy; 0x00uy |] = 0) ""
+    let an = dev.DataIn(0x81, ev, ev.Length)
+    check "usb re-init Read BD_ADDR matches controller"
+        (an = 12 && ev.[0] = 0x0Euy && ev.[3] = 0x09uy && ev.[4] = 0x10uy && ev.[5] = 0uy && Addr.eq (Le.sub ev 6 6) ctl.Address) ""
 
 [<EntryPoint>]
 let main _ =

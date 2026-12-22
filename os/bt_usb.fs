@@ -432,17 +432,21 @@ let private receive s d (p: Pipe) (m: MsgH) =
             elif n > 0<bytes> then
                 if p.Op = bulkInOp && d.Booted then consumeAcl d p (bufAddrK p.Data.[i]) n
                 else consume d p (bufAddrK p.Data.[i]) n
-                if d.Error <> 0 && d.Error <> USB_EGONE then s.ScanReconnect <- true
-                else
-                    match d.Hid with
-                    | Some h when h.Reconnect -> s.ScanReconnect <- true
-                    | _ ->
-                        match d.Voice with
-                        | Some v when v.Active && v.Handle = 0 -> s.ScanReconnect <- true
-                        | _ -> ()
+            if d.Error <> 0 && d.Error <> USB_EGONE then s.ScanReconnect <- true
+            else
+                match d.Hid with
+                | Some h when h.Reconnect -> s.ScanReconnect <- true
+                | _ ->
+                    match d.Voice with
+                    | Some v when v.Active && v.Handle = 0 -> s.ScanReconnect <- true
+                    | _ -> ()
+        elif p.Armed && d.Error <> USB_EGONE then
+            s.ScanReconnect <- true
         // Release the returned message before allocating its replacement.
         msgRelease (int m)
-        if p.Armed && d.Error = 0 then arm d p i
+        if p.Armed && d.Error = 0 then
+            arm d p i
+            if d.Error <> 0 && d.Error <> USB_EGONE then s.ScanReconnect <- true
     else msgRelease (int m)
 
 let private armVoice d (v: Voice) i =
@@ -486,7 +490,9 @@ let private receiveVoice s (d: Controller) (v: Voice) (m: MsgH) =
             v.Retired <- v.Retired + 1
             d.Error <- status
         elif status = USB_ECANCELED then v.Retired <- v.Retired + 1
-        elif status <> 0 then d.Error <- status
+        elif status <> 0 then
+            d.Error <- status
+            if status <> USB_EGONE then s.ScanReconnect <- true
         elif v.Active && v.Handle <> 0 && d.Handle <> 0 && d.Error = 0 then
             let actual = bufAddrK v.Results.[i]
             for td = 0 to 2 do
@@ -497,7 +503,9 @@ let private receiveVoice s (d: Controller) (v: Voice) (m: MsgH) =
                     if n > 0<bytes> then consumeVoice v (kAdd (bufAddrK v.Data.[i]) (td * v.Packet)) n
                 else v.Used <- 0<bytes>
         msgRelease (int m)
-        if v.Active && v.Handle <> 0 && d.Handle <> 0 && d.Error = 0 then armVoice d v i
+        if v.Active && v.Handle <> 0 && d.Handle <> 0 && d.Error = 0 then
+            armVoice d v i
+            if d.Error <> 0 && d.Error <> USB_EGONE then s.ScanReconnect <- true
         elif v.Active then s.ScanReconnect <- true
     else msgRelease (int m)
 
@@ -1453,7 +1461,9 @@ let private serveAudio s (peer: BoundPeer) kind =
             match d.Voice with
             | Some v when kind = audioOpen && generation = 0 && b = 0<bufh> ->
                 let rc = startVoice s d peer v
-                if rc <> 0 && d.Handle <> 0 then d.Error <- rc
+                if rc <> 0 && d.Handle <> 0 then
+                    d.Error <- rc
+                    if rc <> USB_EGONE then s.ScanReconnect <- true
             | Some v when v.Active && generation = v.Generation ->
                 if kind = audioClose && b = 0<bufh> then closeVoice s d v
                 elif kind = audioFrame && granted && v.Handle <> 0 && d.Handle <> 0 &&
@@ -1541,8 +1551,8 @@ let private run (classPort: RecvEndpoint, bond, firmware, bindings: PeerBinding 
             | _ -> ()
         if selected >= 0 || s.ScanReconnect then
             s.ScanReconnect <- false
-            for peer in s.Peers do
-                match s.Slots.[peer.Slot] with
+            for slot = 1 to s.Slots.Length - 1 do
+                match s.Slots.[slot] with
                 | Some d ->
                     match d.Voice with
                     | Some p when p.Active && (p.Handle = 0 || d.Handle = 0 || d.Error <> 0) -> closeVoice s d p
@@ -1553,8 +1563,10 @@ let private run (classPort: RecvEndpoint, bond, firmware, bindings: PeerBinding 
                             let rc = connectPeer s d h
                             if rc <> 0 then stopController s d rc
                         | _ -> ()
-                    elif d.Error <> USB_EGONE && d.Intr.Armed then stopController s d d.Error
-                | _ -> ()
+                    elif d.Error <> USB_EGONE &&
+                         (d.Intr.Armed || (match d.BootIn with Some p -> p.Armed | None -> false)) then
+                        stopController s d d.Error
+                | None -> ()
         if s.Rebuild then
             s.Rebuild <- false
             completionEvent s

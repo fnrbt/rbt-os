@@ -106,7 +106,8 @@ let regFindExtCap (m: MmioBase) (first: int<regoff>) (capId: int) : int<regoff> 
     let mutable guard = 256
     while off <> 0 && found = 0 && guard > 0 do
         let v = regRd32 m (off * 1<regoff>)
-        if v &&& 255 = capId then found <- off
+        if isOnes32 v then off <- 0
+        elif v &&& 255 = capId then found <- off
         else
             let next = (v >>> 8) &&& 255
             off <- if next = 0 then 0 else off + next * 4
@@ -209,20 +210,26 @@ let pciWr16 (b: Bdf) (off: int<regoff>) (v: int) =
         if not (kIsNull l) then spinUnlockK l
 /// Capability offset of capId (0 = absent); pciCapFindFrom continues after a previous hit (repeated ids).
 let pciCapFindFrom (b: Bdf) (capId: int) (after: int<regoff>) : int<regoff> =
-    if pciRd16 b 6<regoff> &&& 0x10 = 0 then 0<regoff>
+    let status = pciRd16 b 6<regoff>
+    if status = 0xFFFF || status &&& 0x10 = 0 then 0<regoff>
     else
         let mutable ptr = if int after = 0 then pciRd8 b 0x34<regoff> &&& 0xFC else pciRd8 b ((int after + 1) * 1<regoff>) &&& 0xFC
         let mutable found = 0
         let mutable guard = 48
         while ptr <> 0 && found = 0 && guard > 0 do
-            if pciRd8 b (ptr * 1<regoff>) = capId then found <- ptr
-            else ptr <- pciRd8 b ((ptr + 1) * 1<regoff>) &&& 0xFC
+            let hdr = pciRd16 b (ptr * 1<regoff>)
+            if hdr = 0xFFFF then ptr <- 0
+            elif hdr &&& 0xFF = capId then found <- ptr
+            else ptr <- (hdr >>> 8) &&& 0xFC
             guard <- guard - 1
         found * 1<regoff>
 let pciCapFind (b: Bdf) (capId: int) : int<regoff> = pciCapFindFrom b capId 0<regoff>
 /// Command register: memory decode, I/O decode, bus mastering (each only turned on, never off).
 let pciEnable (b: Bdf) (mem: bool) (io: bool) (busMaster: bool) =
     let cmd = pciRd16 b 4<regoff>
-    let add = (if io then 1 else 0) ||| (if mem then 2 else 0) ||| (if busMaster then 4 else 0)
-    pciWr16 b 4<regoff> (cmd ||| add)
-let pciIntxDisable (b: Bdf) = pciWr16 b 4<regoff> (pciRd16 b 4<regoff> ||| 0x400)
+    if cmd <> 0xFFFF then
+        let add = (if io then 1 else 0) ||| (if mem then 2 else 0) ||| (if busMaster then 4 else 0)
+        pciWr16 b 4<regoff> (cmd ||| add)
+let pciIntxDisable (b: Bdf) =
+    let cmd = pciRd16 b 4<regoff>
+    if cmd <> 0xFFFF then pciWr16 b 4<regoff> (cmd ||| 0x400)
