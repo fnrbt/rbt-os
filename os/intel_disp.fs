@@ -82,7 +82,9 @@ let regPwrDdi = 0x45454
 let regFuse = 0x42000
 
 let mdWellOn (reg: int) (idx: int) =
-    if (intelRd (reg * 1<regoff>)) &&& (mdBit (2 * idx)) <> 0 then 1
+    let cur = intelRd (reg * 1<regoff>)
+    if cur = -1 then 0
+    elif cur &&& (mdBit (2 * idx)) <> 0 then 1
     else
     mdRmw reg 0 (mdBit (2 * idx + 1))
     mdWait reg (mdBit (2 * idx)) (mdBit (2 * idx)) 1000
@@ -385,9 +387,8 @@ let mdRawclk () =
     let ver = (mdI ()).DisplayVer
     let isCnp = mdPchIsCnp = 1
     let dg1 = mdHas featRawclkDg1 = 1
-    let is24 =
-        if dg1 || (ver < 10 && not isCnp) then true
-        else ((intelRd (0xC2014 * 1<regoff>)) >>> 8) &&& 1 = 1
+    let sfuse = if dg1 || (ver < 10 && not isCnp) then 0 else intelRd (0xC2014 * 1<regoff>)
+    let is24 = IntelScanout.rawclkIs24FromStrap ver isCnp dg1 sfuse
     intelWr (0xC6204 * 1<regoff>) (IntelScanout.rawclkFreqValPch ver isCnp dg1 is24)
 
 // ----------------------------------------------------------------------------

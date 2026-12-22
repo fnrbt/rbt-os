@@ -999,7 +999,8 @@ let checkGen9Wave8 (bank: int[]) =
         hdmiAudioN 32000 594000 = 3072 &&
         hdmiAudioN 48000 148500 = 0 &&
         hdmiAudioN 44100 74250 = 0 &&
-        hdmiAudioN 96000 297000 = 0
+        hdmiAudioN 64000 297000 = 0 &&
+        hdmiAudioN 96000 297000 = 10240
     // Exact integer CTS check for nominal clocks: f_tmds * N = 128 * f_audio * CTS.
     let exactCts rate tmds expectCts =
         let n = hdmiAudioN rate tmds
@@ -1030,6 +1031,85 @@ let checkGen9Wave8 (bank: int[]) =
         audioFreqCntrlShouldCapture 13 -1 2
     pchOk && gmbusOk && rawclkOk && maxLanesOk && mirrorOnOk && mirrorOffOk && failReadOk &&
     clkOk && nOk && ctsOk && cfgOk && capOk
+
+// Wave 9: PCH rawclk Hz + backlight PWM period helper, Gen9 pipe A audio PW_2
+// ensure predicate, and HDMI/DP high-sample-rate audio N scaling + exact CTS.
+let checkGen9Wave9 () =
+    // 1. SFUSE_STRAP -> rawclk Hz -> backlight PWM period (guards hz <= 0 & rounding).
+    let strapOk =
+        rawclkIs24FromStrap 9 false false 0 &&
+        rawclkIs24FromStrap 9 false false -1 &&
+        not (rawclkIs24FromStrap 9 true false 0) &&
+        not (rawclkIs24FromStrap 9 true false -1) &&
+        rawclkIs24FromStrap 9 true false (1 <<< 8) &&
+        not (rawclkIs24FromStrap 12 false false 0) &&
+        not (rawclkIs24FromStrap 13 false false -1) &&
+        rawclkIs24FromStrap 12 false false (1 <<< 8) &&
+        rawclkIs24FromStrap 13 false true 0
+    let hzOk =
+        rawclkHzPch 9 false false true = 24000000 &&
+        rawclkHzPch 9 false false false = 24000000 &&
+        rawclkHzPch 9 true false false = 19200000 &&
+        rawclkHzPch 9 true false true = 24000000 &&
+        rawclkHzPch 12 false false false = 19200000 &&
+        rawclkHzPch 13 false false true = 24000000 &&
+        rawclkHzPch 13 false true false = 38400000
+    let blcOk =
+        backlightPwmPeriod 19200000 200 = 96000 &&
+        backlightPwmPeriod 24000000 200 = 120000 &&
+        backlightPwmPeriod 19200000 1000 = 19200 &&
+        backlightPwmPeriod 24000000 1000 = 24000 &&
+        backlightPwmPeriod 38400000 200 = 192000 &&
+        backlightPwmPeriod 19200000 220 = 87273 &&     // DIV_ROUND_CLOSEST
+        backlightPwmPeriod 24000000 0 = 120000 &&      // hz = 0 -> default 200 Hz
+        backlightPwmPeriod 19200000 -50 = 96000 &&     // hz < 0 -> default 200 Hz
+        backlightPwmPeriod 0 200 = 96000 &&            // rawclk <= 0 -> 19.2 MHz fallback
+        backlightPwmPeriod 19200000 19200001 = 1       // clamped >= 1
+    // 2. pwSkl pipe A audio requires PW_2 (idx 1) to be powered before AUD_* writes.
+    let pwOk =
+        audioNeedsPowerWell 3 0 &&
+        not (audioNeedsPowerWell 3 1) &&
+        not (audioNeedsPowerWell 3 2) &&
+        not (audioNeedsPowerWell 1 0) &&
+        not (audioNeedsPowerWell 2 0) &&
+        audioPowerWellIdx 3 = 1 &&
+        not (audioFreqCntrlShouldCapture 9 0x00000001 3) &&
+        audioFreqCntrlShouldCapture 9 0x00000005 3
+    // 3. High-sample-rate HDMI audio N scaling (88.2/96/176.4/192 kHz) and exact CTS:
+    //    Nominal:    f_tmds * N = 128 * f_audio * CTS
+    //    Fractional: (f_tmds_nom * 1000 / 1001) * N = 128 * f_audio * CTS
+    let exactNom rate tmds expectN expectCts =
+        let n = hdmiAudioN rate tmds
+        n = expectN && int64 tmds * 1000L * int64 n = 128L * int64 rate * int64 expectCts
+    let exactFrac rate tmds fracNomKHz expectN expectCts =
+        let n = hdmiAudioN rate tmds
+        n = expectN && int64 fracNomKHz * 1000000L * int64 n = 128L * int64 rate * int64 expectCts * 1001L
+    let hiNOk =
+        exactNom 88200 297000 9408 247500 &&
+        exactNom 96000 297000 10240 247500 &&
+        exactNom 176400 297000 18816 247500 &&
+        exactNom 192000 297000 20480 247500 &&
+        exactFrac 88200 296703 297000 8918 234375 &&
+        exactFrac 96000 296703 297000 11648 281250 &&
+        exactFrac 176400 296703 297000 17836 234375 &&
+        exactFrac 192000 296703 297000 23296 281250 &&
+        exactNom 88200 594000 18816 990000 &&
+        exactNom 96000 594000 12288 594000 &&
+        exactNom 176400 594000 37632 990000 &&
+        exactNom 192000 594000 24576 594000 &&
+        exactFrac 88200 593407 594000 17836 937500 &&
+        exactFrac 96000 593407 594000 11648 562500 &&
+        exactFrac 176400 593407 594000 35672 937500 &&
+        exactFrac 192000 593407 594000 23296 562500 &&
+        hdmiAudioN 96000 148500 = 0 &&
+        hdmiAudioN 192000 74250 = 0
+    // Verify AUD_CFG encoding for 192 kHz at 296.703 MHz (N = 23296 = 0x5B00, idx = 10, N_PROG_ENABLE).
+    let cfg192 = hdmiAudioCfgVal (1 <<< 29) 296703 192000 296703
+    let cfg176 = hdmiAudioCfgVal 0 297000 176400 297000
+    let cfgHiOk =
+        cfg192 = ((1 <<< 28) ||| (10 <<< 16) ||| ((23296 >>> 12) <<< 20) ||| ((23296 &&& 0xFFF) <<< 4)) &&
+        cfg176 = ((1 <<< 28) ||| (11 <<< 16) ||| ((18816 >>> 12) <<< 20) ||| ((18816 &&& 0xFFF) <<< 4))
+    strapOk && hzOk && blcOk && pwOk && hiNOk && cfgHiOk
 
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
@@ -1080,4 +1160,5 @@ let main () =
     if result = 42 && not (checkDpTpAndDdiBuf ()) then result <- 440
     if result = 42 && not (checkGen9Wave7Guards ()) then result <- 450
     if result = 42 && not (checkGen9Wave8 bank) then result <- 460
+    if result = 42 && not (checkGen9Wave9 ()) then result <- 470
     result

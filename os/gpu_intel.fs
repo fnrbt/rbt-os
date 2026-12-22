@@ -155,6 +155,7 @@ let intelIsDisplay13Id (did: int) =
     else 0
 
 let mutable intelDisplayVer = 12
+let mutable intelPchIsCnp = 0
 
 // Discrete Intel (DG2 / Arc, 8086:56xx): local memory (LMEM) behind BAR2,
 // no GGC / stolen system memory, no GMADR aperture.  GGTT PTEs for LMEM pages
@@ -1692,11 +1693,26 @@ let intelLogBacklight (what: string) =
     putd intelBlcPct
     putS "%)\n"
 
-// PWM period from the VBT frequency on the 19.2 MHz PCH reference clock
-// (CNP+), duty = full, then enable.  Only with the panel on.
+let intelDetectPchCnp () =
+    let lpc = bdfOf 0 31 0
+    if intelDisplayVer < 10 && gpuPciBus = 0 && gpuPciDev = 2 && gpuPciFunc = 0 &&
+       pciRd16 lpc 0<regoff> = 0x8086 && pciRd16 lpc 10<regoff> = 0x0601 &&
+       IntelScanout.pchIsCnp (pciRd16 lpc 2<regoff>) then 1
+    else 0
+
+let intelBacklightRawclkHz () =
+    let isCnp = intelPchIsCnp = 1
+    let dg1 = intelIsDgfx = 1
+    let sfuse = if dg1 || (intelDisplayVer < 10 && not isCnp) then 0 else intelRd (0xC2014 * 1<regoff>)
+    let is24 = IntelScanout.rawclkIs24FromStrap intelDisplayVer isCnp dg1 sfuse
+    IntelScanout.rawclkHzPch intelDisplayVer isCnp dg1 is24
+
+// PWM period from the VBT frequency on the detected PCH reference clock
+// (24 MHz on SPT/KBP/CMP-V; 19.2 vs 24 MHz via SFUSE_STRAP on CNP/CMP & ICP+;
+// 38.4 MHz on DG1/DG2), duty = full, then enable.  Only with the panel on.
 let intelBacklightOn () =
     let c = intelBlc
-    intelBlcFreq <- 19200000 / (if vbtBlcHz > 0 then vbtBlcHz else 200)
+    intelBlcFreq <- IntelScanout.backlightPwmPeriod (intelBacklightRawclkHz ()) vbtBlcHz
     intelWr ((regBlcFreq c) * 1<regoff>) intelBlcFreq
     intelWr ((regBlcDuty c) * 1<regoff>) intelBlcFreq
     intelBlcPct <- 100
@@ -2059,6 +2075,7 @@ let intelProbeMem () =
 let intelProbe () =
     intelGen <- IntelScanout.generation gpuPciDid
     intelDisplayVer <- if intelGen < 12 then intelGen elif intelIsDisplay13Id gpuPciDid = 1 || intelIsDgfx = 1 then 13 else 12
+    intelPchIsCnp <- intelDetectPchCnp ()
     putS "[GPU-INTEL] display version "
     putd intelDisplayVer
     if intelDisplayVer >= 13 then putS " (ADL-P class: PW_A..PW_D, 4 DBUF slices, PCH backlight)\n" else nl ()

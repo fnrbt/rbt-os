@@ -890,6 +890,34 @@ let rawclkFreqValPch displayVer isCnpPch dg1 is24 =
 let rawclkFreqVal displayVer dg1 is24 =
     rawclkFreqValPch displayVer false dg1 is24
 
+// Whether SFUSE_STRAP (0xC2014) bit 8 (RAW_FREQUENCY) selects 24 MHz rawclk.
+// SPT/KBP/CMP-V are fixed 24 MHz; DG1/DG2 are fixed 38.4 MHz.
+// Returns false on unreadable MMIO (-1).
+let rawclkIs24FromStrap displayVer isCnpPch dg1 sfuseStrap =
+    if dg1 || (displayVer < 10 && not isCnpPch) then true
+    elif sfuseStrap = -1 then false
+    else ((sfuseStrap >>> 8) &&& 1) = 1
+
+// PCH raw clock frequency in Hz matching rawclkFreqValPch:
+//   DG1/DG2:       38.4 MHz (38_400_000 Hz)
+//   SPT/KBP/CMP-V: 24.0 MHz (24_000_000 Hz) fixed
+//   CNP/CMP, ICP+: 24.0 MHz if SFUSE_STRAP RAW_FREQUENCY (bit 8), else 19.2 MHz
+let rawclkHzPch displayVer isCnpPch dg1 is24 =
+    if dg1 then 38400000
+    elif displayVer >= 10 || isCnpPch then
+        if is24 then 24000000 else 19200000
+    else 24000000
+
+// Backlight PWM period from detected PCH rawclk (Hz) and VBT target PWM
+// frequency (Hz), matching Linux cnp_hz_to_pwm DIV_ROUND_CLOSEST semantics.
+// Guards against hz <= 0 (defaults to 200 Hz) and rawclkHz <= 0 (19.2 MHz),
+// and clamps the resulting period to at least 1.
+let backlightPwmPeriod rawclkHz hz =
+    let targetHz = if hz > 0 then hz else 200
+    let clk = if rawclkHz > 0 then rawclkHz else 19200000
+    let period = (int64 clk + int64 (targetHz / 2)) / int64 targetHz
+    if period > 0L then int period else 1
+
 // MBUS_ABOX*, BW_BUDDY*, and GEN11_CHICKEN_DCPR_2 exist only on ICL+ (DisplayVer >= 11).
 let hasMbusInit displayVer = displayVer >= 11
 
@@ -928,6 +956,12 @@ let sklDdiAPortMaxLanes displayVer port ddiBufCtlA =
 //   pwXelpd (2, DisplayVer 13) / pwSkl (3, DisplayVer 9): PW_2 (idx 1)
 let audioPowerWellIdx powerWells =
     if powerWells = 1 then 2 else 1
+
+// Whether mdAudioOn on `pipe` must explicitly power the audio power well
+// before touching AUD_* registers. On pwSkl (3, Gen9), pipe A (0) lives in
+// PW_1 while AUD_* registers live in PW_2 (idx 1) with pipes B/C.
+let audioNeedsPowerWell powerWells pipe =
+    powerWells = 3 && pipe = 0
 
 // On Gen9..11, AUD_FREQ_CNTRL lives in the audio power well (PW_2 on SKL/KBL/CFL/CML,
 // PW_3 on TGL). Only capture BIOS AUD_FREQ_CNTRL while that well is powered and readable.
@@ -970,17 +1004,30 @@ let hdmiAudioClockIdx clk =
 
 // HDMI audio fixed N value (audio_config_hdmi_get_n, 24 bpp table):
 // 296.703 / 297 / 593.407 / 594 MHz TMDS use explicit N; others use auto N (0).
+// High sample rates (88.2/176.4 kHz = 2x/4x 44.1 kHz; 96/192 kHz = 2x/4x 48 kHz)
+// scale the base N by the exact sample-rate multiplier so CTS stays invariant
+// (f_tmds * N = 128 * f_audio * CTS, HDMI 1.4/2.0).
 let hdmiAudioN rate tmds =
-    if rate = 48000 then
-        if tmds = 296703 then 5824 elif tmds = 297000 then 5120
-        elif tmds = 593407 then 5824 elif tmds = 594000 then 6144 else 0
-    elif rate = 44100 then
-        if tmds = 296703 then 4459 elif tmds = 297000 then 4704
-        elif tmds = 593407 then 8918 elif tmds = 594000 then 9408 else 0
-    elif rate = 32000 then
-        if tmds = 296703 then 5824 elif tmds = 297000 then 3072
-        elif tmds = 593407 then 5824 elif tmds = 594000 then 3072 else 0
-    else 0
+    let baseRate =
+        if rate = 88200 || rate = 176400 then 44100
+        elif rate = 96000 || rate = 192000 then 48000
+        else rate
+    let mul =
+        if rate = 88200 || rate = 96000 then 2
+        elif rate = 176400 || rate = 192000 then 4
+        else 1
+    let baseN =
+        if baseRate = 48000 then
+            if tmds = 296703 then 5824 elif tmds = 297000 then 5120
+            elif tmds = 593407 then 5824 elif tmds = 594000 then 6144 else 0
+        elif baseRate = 44100 then
+            if tmds = 296703 then 4459 elif tmds = 297000 then 4704
+            elif tmds = 593407 then 8918 elif tmds = 594000 then 9408 else 0
+        elif baseRate = 32000 then
+            if tmds = 296703 then 5824 elif tmds = 297000 then 3072
+            elif tmds = 593407 then 5824 elif tmds = 594000 then 3072 else 0
+        else 0
+    baseN * mul
 
 // Encode AUD_CFG (0x65000 + t*0x100) for HDMI (mirrors hsw_audio_config_update).
 let hdmiAudioCfgVal curCfg clk rate tmds =
