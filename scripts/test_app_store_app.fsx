@@ -330,6 +330,12 @@ check "poll 100% done" pDone100
 checkEq "poll 100% rc" pRc100 0
 let mProgDone = finishInstallProgress mProg100
 check "finishInstallProgress clears active" mProgDone.InstallActive.IsNone
+let mGimpInst = markItemInstalled mProgDone "org.gimp.GIMP"
+check "markItemInstalled flips matching item without extra search"
+    (mGimpInst.Items |> Array.forall (fun i -> if i.AppId = "org.gimp.GIMP" then i.Installed else i.Installed = (mProgDone.Items |> Array.find (fun j -> j.AppId = i.AppId)).Installed))
+let mMarkHit = markItemInstalled m "org.gnome.Calculator"
+check "markItemInstalled flips Calculator to Installed=true"
+    (mMarkHit.Items |> Array.find (fun i -> i.AppId = "org.gnome.Calculator")).Installed
 
 printfn "test_app_store_app: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

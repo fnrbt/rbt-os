@@ -2277,9 +2277,9 @@ let private hvVsockEnsureWaylandStream (svc: HvVsockService) (sid: int) : HvWayl
             nl ()
             putcLineRelease ()
         let srv = HvWayland.createServer rwl1
-        // 0x0 lets xdg_toplevel clients (e.g. GTK4) choose their natural size.
-        srv.DefaultWidth <- 0
-        srv.DefaultHeight <- 0
+        // Bounded size keeps xdg_toplevel clients (e.g. GIMP, GTK4, Qt6) fully inside 1280x800.
+        srv.DefaultWidth <- 1024
+        srv.DefaultHeight <- 680
         svc.WlRwl1s.[sid] <- Some rwl1
         svc.Waylands.[sid] <- Some srv
         srv

@@ -639,6 +639,9 @@ let applyInstallPollReply (m: Model) (raw: string) : Model * bool * int =
             StatusOk = (doneFlag = 0 || exitCode = 0) }
     m1, (doneFlag <> 0), exitCode
 
+let markItemInstalled (m: Model) (appId: string) : Model =
+    { m with Items = setItemInstalled m.Items appId true }
+
 let finishInstallProgress (m: Model) : Model =
     { m with
         InstallActive = None
@@ -1373,8 +1376,10 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                         model <- finishInstallProgress model
                         if exitCode = 0 then
                             putS "[APP-STORE] installed "; putS activeId; nl ()
-                            refreshCatalog model.Query
+                            model <- markItemInstalled model activeId
                             model <- applyInstallReply model activeId ("installed\t" + activeId)
+                            present ()
+                            dirty <- false
                         else
                             putS "[APP-STORE] install ERR "; putS activeId; putS " exit="; putd exitCode; nl ()
                             model <- applyRpcError model "store_install" exitCode
@@ -1429,7 +1434,10 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                 match a with
                 | SearchStore q ->
                     if submitSearch then
-                        model <- { model with StatusText = "Searching Flathub for '" + q + "'..."; StatusOk = true }
+                        let searchMsg =
+                            if model.RpcConnected then "Searching Flathub for '" + q + "'..."
+                            else "Waking Linux co-kernel & searching Flathub..."
+                        model <- { model with StatusText = searchMsg; StatusOk = true }
                         present ()
                         refreshCatalog q
                         dirty <- true
@@ -1483,6 +1491,8 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                         model <- applyRpcDisconnected model "store_update"
                     dirty <- true
                 | OpenApp(appId, origin) ->
+                    model <- { model with StatusText = "Launching " + appId + "..."; StatusOk = true }
+                    present ()
                     if origin = "Flathub" then
                         match rpcOpt with
                         | Some rpc ->

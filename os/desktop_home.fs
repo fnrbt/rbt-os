@@ -611,12 +611,12 @@ let private desktopRun (args: HomeArgs) =
                   else
                       match hvWaylandBridgeTryPopOpen (hvWaylandBridgeGetActive ()) with
                       | Some (wlW, wlH, wlTitle) ->
-                          let maxFitW = min HvVmm.wlBridgeMaxW (max 320 (args.Width - 24))
-                          let maxFitH = min HvVmm.wlBridgeMaxH (max 240 (args.Height - 72))
+                          let maxFitW = min HvVmm.wlBridgeMaxW (max 320 (args.Width - 28))
+                          let maxFitH = min HvVmm.wlBridgeMaxH (max 240 (args.Height - 56))
                           let safeW = min (max 64 wlW) maxFitW
                           let safeH = min (max 64 wlH) maxFitH
-                          let wx = max 12 (min 720 (args.Width - safeW - 16))
-                          let wy = max 12 (min 36 (args.Height - safeH - 64))
+                          let wx = max 16 (min (args.Width - safeW - 12) ((args.Width - safeW) / 2))
+                          let wy = max 12 (min 24 (args.Height - safeH - 44))
                           let struct (clientPort, serverPort) = gpuWirePort true false false wlTitle wx wy true
                           if not (gpuPortAvailable clientPort) then None
                           else
