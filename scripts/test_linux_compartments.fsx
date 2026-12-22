@@ -723,5 +723,114 @@ check "cokernel flatpak-uninstall ok" (ckUninstOk && ckUninstBody.Contains("md.o
 let (ckInstBadOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-install\",\"arg\":\"org.bad;id\"}"
 check "cokernel flatpak-install rejects injection" (not ckInstBadOk)
 
+// ---------------------------------------------------------------------------
+// 14. Pure tab-delimited flatpak search/list parsers + JSON output extractor
+//     + host-initiated port 5002 bridge request/reply framing round-trip
+// ---------------------------------------------------------------------------
+checkEq "parseFlatpakSearchOutput empty" (parseFlatpakSearchOutput "").Length 0
+checkEq "parseFlatpakListOutput empty" (parseFlatpakListOutput "").Length 0
+
+let searchStdout =
+    "Application ID\tName\tDescription\tVersion\r\n"
+    + "\n"
+    + "WARN: ignoring bad metadata line\n"
+    + "org.bad;id\tEvil\tInjected\t1.0\n"
+    + "org.gnome.Calculator\tCalculator\tPerform arithmetic, scientific or financial calculations\t46.1\r\n"
+    + "org.gnome.Calculator\tCalculator Dup\tDuplicate should be ignored\t46.0\n"
+    + "org.gimp.GIMP\tGNU Image Manipulation Program\tCreate images and edit photographs\n"
+    + "com.example.Ctrl\tApp\x07Name\tLine\x7fDesc\t2.0\n"
+let parsedSearch = parseFlatpakSearchOutput searchStdout
+checkEq "parseFlatpakSearchOutput count (skips header/warn/badId/dup)" parsedSearch.Length 3
+checkEq "search[0] appId" parsedSearch.[0].AppId "org.gnome.Calculator"
+checkEq "search[0] name" parsedSearch.[0].Name "Calculator"
+checkEq "search[0] summary" parsedSearch.[0].Summary "Perform arithmetic, scientific or financial calculations"
+checkEq "search[0] version" parsedSearch.[0].Version "46.1"
+checkEq "search[0] origin" parsedSearch.[0].Origin "Flathub"
+checkEq "search[1] appId" parsedSearch.[1].AppId "org.gimp.GIMP"
+checkEq "search[1] 3-col version fallback" parsedSearch.[1].Version "latest"
+checkEq "search[2] control chars sanitized" parsedSearch.[2].Name "App Name"
+checkEq "search[2] DEL sanitized" parsedSearch.[2].Summary "Line Desc"
+
+let listStdout =
+    "Application ID\tName\tVersion\n"
+    + "../escape\tBad\t1.0\n"
+    + "org.mozilla.firefox\tFirefox\t133.0\r\n"
+    + "org.mozilla.firefox\tFirefox Dup\t132.0\n"
+    + "org.gnome.TextEditor\tText Editor\n"
+let parsedList = parseFlatpakListOutput listStdout
+checkEq "parseFlatpakListOutput count" parsedList.Length 2
+checkEq "list[0] appId" parsedList.[0].AppId "org.mozilla.firefox"
+checkEq "list[0] displayName" parsedList.[0].DisplayName "Firefox"
+checkEq "list[0] runtime" parsedList.[0].Runtime "flatpak/133.0"
+checkEq "list[0] default profile" parsedList.[0].Profiles.[0].ProfileId "default"
+checkEq "list[1] appId" parsedList.[1].AppId "org.gnome.TextEditor"
+checkEq "list[1] 2-col runtime fallback" parsedList.[1].Runtime "flatpak"
+
+let sampleGuestResp =
+    "{\"ok\":true,\"verb\":\"flatpak-search\",\"exit_code\":0,\"output\":\"org.gnome.Calculator\\tCalc \\\"Pro\\\"\\\\1\\tMath\\u0026Logic\\t46.1\\n\"}"
+match extractCoKernelJsonOutput sampleGuestResp with
+| Ok out ->
+    check "extractCoKernelJsonOutput unescapes" (out.Contains("Calc \"Pro\"\\1") && out.Contains("Math&Logic"))
+    let e2eSearch = parseFlatpakSearchOutput out
+    checkEq "e2e search parsed 1 entry" e2eSearch.Length 1
+    checkEq "e2e search name unescaped" e2eSearch.[0].Name "Calc \"Pro\"\\1"
+    checkEq "e2e search summary unescaped" e2eSearch.[0].Summary "Math&Logic"
+| Err e -> check (sprintf "extractCoKernelJsonOutput failed: %s" e) false
+expectErr "extractCoKernelJsonOutput rejects missing output" (extractCoKernelJsonOutput "{\"ok\":true}")
+expectErr "extractCoKernelJsonOutput rejects truncated escape" (extractCoKernelJsonOutput "{\"output\":\"abc\\")
+expectErr "extractCoKernelJsonOutput rejects unterminated" (extractCoKernelJsonOutput "{\"output\":\"abc")
+
+// Host-initiated RCT1 request/reply framing over HvVsock port 5002
+let brMux = HvVsock.createMux guestCid
+check "bridge mux listens port 5002" (HvVsock.listenPort brMux HvVsock.VSOCK_PORT_COKERNEL)
+let brConnect = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_COKERNEL HvVsock.OP_REQUEST [||]
+let brSid = HvVsock.handleGuestFrame brMux brConnect 0 brConnect.Length
+check "bridge guest agent connected on port 5002" (brSid >= 0)
+match HvVsock.nextTxPacket brMux with
+| Some pkt -> checkEq "bridge OP_RESPONSE sent" (int pkt.Hdr.Op) HvVsock.OP_RESPONSE
+| None -> check "bridge OP_RESPONSE emitted" false
+
+let brReqBytes = (HvVsock.rct1EncodeText HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-search\",\"arg\":\"calc\"}").Value
+checkEq "bridge hostSend sends full RCT1 request" (HvVsock.hostSend brMux brSid brReqBytes 0 brReqBytes.Length) brReqBytes.Length
+let guestDec = HvVsock.createRct1Decoder 4096
+match HvVsock.nextTxPacket brMux with
+| Some pkt ->
+    checkEq "bridge host->guest packet is OP_RW" (int pkt.Hdr.Op) HvVsock.OP_RW
+    match HvVsock.rct1Feed guestDec pkt.Payload 0 pkt.Payload.Length with
+    | Result.Ok [| fr |] ->
+        checkEq "bridge guest decoded RCT1_COKERNEL_REQUEST" fr.MsgType HvVsock.RCT1_COKERNEL_REQUEST
+        checkEq "bridge guest decoded JSON matches" (Encoding.ASCII.GetString(fr.Payload)) "{\"verb\":\"flatpak-search\",\"arg\":\"calc\"}"
+    | other -> check (sprintf "bridge guest decode failed: %A" other) false
+| None -> check "bridge host->guest OP_RW emitted" false
+
+let brReplyJson = "{\"ok\":true,\"verb\":\"flatpak-search\",\"exit_code\":0,\"output\":\"org.gnome.Calculator\\tCalculator\\tMath app\\t46.1\\n\"}"
+let brReplyFrame = (HvVsock.rct1EncodeText HvVsock.RCT1_RESP_OK brReplyJson).Value
+let brGuestRw = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_COKERNEL HvVsock.OP_RW brReplyFrame
+checkEq "bridge guest reply OP_RW accepted" (HvVsock.handleGuestFrame brMux brGuestRw 0 brGuestRw.Length) brSid
+let brRx = Array.zeroCreate<byte> 4096
+let brGot = HvVsock.hostRecv brMux brSid brRx 0 brRx.Length
+let hostBridgeDec = HvVsock.createRct1Decoder 327680
+match HvVsock.rct1Feed hostBridgeDec brRx 0 brGot with
+| Result.Ok [| fr |] ->
+    checkEq "bridge host decoded RCT1_RESP_OK" fr.MsgType HvVsock.RCT1_RESP_OK
+    match extractCoKernelJsonOutput (Encoding.ASCII.GetString(fr.Payload)) with
+    | Ok rawOut ->
+        let rows = parseFlatpakSearchOutput rawOut
+        checkEq "bridge e2e parsed 1 CatalogEntry" rows.Length 1
+        checkEq "bridge e2e appId" rows.[0].AppId "org.gnome.Calculator"
+    | Err e -> check (sprintf "bridge e2e extract failed: %s" e) false
+| other -> check (sprintf "bridge host decode failed: %A" other) false
+
+// Guest reply RESP_ERR framing
+let brErrFrame = (HvVsock.rct1EncodeText HvVsock.RCT1_RESP_ERR "{\"ok\":false,\"verb\":\"flatpak-install\",\"exit_code\":1,\"output\":\"not found\"}").Value
+let brErrRw = makeGuestVsockFrame 45002u HvVsock.VSOCK_PORT_COKERNEL HvVsock.OP_RW brErrFrame
+checkEq "bridge guest RESP_ERR OP_RW accepted" (HvVsock.handleGuestFrame brMux brErrRw 0 brErrRw.Length) brSid
+let brErrGot = HvVsock.hostRecv brMux brSid brRx 0 brRx.Length
+match HvVsock.rct1Feed hostBridgeDec brRx 0 brErrGot with
+| Result.Ok [| fr |] ->
+    checkEq "bridge host decoded RCT1_RESP_ERR" fr.MsgType HvVsock.RCT1_RESP_ERR
+    check "bridge err payload has exit_code" ((Encoding.ASCII.GetString(fr.Payload)).Contains("\"exit_code\":1"))
+| other -> check (sprintf "bridge host err decode failed: %A" other) false
+
 printfn "test_linux_compartments: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

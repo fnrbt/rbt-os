@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,7 +27,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* Opaque/external entrypoints from the shim translation units (-DRBT_NO_MAIN) */
@@ -49,6 +52,20 @@ extern int rbt_portal_validate_response(uint16_t req_type, uint16_t resp_type,
                                         const char **err_out);
 extern int rbt_portal_serve_one_fd(int client_fd, int host_fd);
 
+typedef enum rbt_ck_mode {
+    RBT_CK_MODE_VSOCK_LISTEN = 0,
+    RBT_CK_MODE_HOST_UNIX = 1,
+    RBT_CK_MODE_VSOCK_CONNECT_HOST = 2
+} rbt_ck_mode_t;
+
+typedef struct rbt_ck_opts {
+    rbt_ck_mode_t mode;
+    const char *host_unix;
+    uint32_t vsock_port;
+    bool dry_run;
+    bool once;
+} rbt_ck_opts_t;
+
 extern int rbt_ck_valid_container_name(const char *s);
 extern int rbt_ck_valid_flatpak_app_id(const char *s);
 extern int rbt_ck_valid_search_query(const char *s);
@@ -58,6 +75,8 @@ extern int rbt_ck_handle_request_json(const uint8_t *payload, size_t len,
                                       bool dry_run, uint16_t *resp_type_out,
                                       char *resp_buf, size_t resp_cap);
 extern int rbt_ck_serve_one_fd(int fd, bool dry_run);
+extern int rbt_ck_serve_stream_fd(int fd, bool dry_run, bool once);
+extern int rbt_ck_parse_args(int argc, char **argv, rbt_ck_opts_t *opts);
 
 /* ---------- Minimal test harness ---------- */
 
@@ -976,7 +995,7 @@ static void test_cokernel_agent(void) {
                      RBT_CTL_RESP_OK, "[\"podman\",\"pull\",\"abc123def456\"]");
     check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"flatpak-list\"}",
-                     RBT_CTL_RESP_OK, "[\"flatpak\",\"list\",\"--app\",\"--columns=application,version,branch\"]");
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"list\",\"--app\",\"--columns=application,name,version\"]");
     check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"flatpak-info\",\"arg\":\"org.gnome.Calculator\"}",
                      RBT_CTL_RESP_OK, "[\"flatpak\",\"info\",\"org.gnome.Calculator\"]");
@@ -985,10 +1004,10 @@ static void test_cokernel_agent(void) {
                      RBT_CTL_RESP_OK, "[\"flatpak\",\"run\",\"org.mozilla.firefox\"]");
     check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"flatpak-search\",\"arg\":\"gnome calculator\"}",
-                     RBT_CTL_RESP_OK, "[\"flatpak\",\"search\",\"--columns=application,name,version\",\"--\",\"gnome calculator\"]");
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"search\",\"--columns=application,name,description,version\",\"--\",\"gnome calculator\"]");
     check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"flatpak-install\",\"arg\":\"org.gnome.Calculator\"}",
-                     RBT_CTL_RESP_OK, "[\"flatpak\",\"install\",\"-y\",\"--noninteractive\",\"flathub\",\"org.gnome.Calculator\"]");
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"install\",\"-y\",\"--noninteractive\",\"org.gnome.Calculator\"]");
     check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"flatpak-uninstall\",\"arg\":\"org.gnome.Calculator\"}",
                      RBT_CTL_RESP_OK, "[\"flatpak\",\"uninstall\",\"-y\",\"--noninteractive\",\"org.gnome.Calculator\"]");
@@ -1079,12 +1098,218 @@ static void test_cokernel_agent(void) {
     close(pair[1]);
 }
 
+static void test_cokernel_cli_and_live_exec(void) {
+    rbt_ck_opts_t opts;
+    char *av_ok[] = { "rbt_cokernel_agent", "--vsock-connect-host", "5002", "--dry-run", "--once" };
+    char *av_def[] = { "rbt_cokernel_agent" };
+    char *av_zero[] = { "rbt_cokernel_agent", "--vsock-connect-host", "0" };
+    char *av_neg[] = { "rbt_cokernel_agent", "--vsock-connect-host", "-5" };
+    char *av_bad[] = { "rbt_cokernel_agent", "--vsock-connect-host", "abc" };
+    char *av_miss[] = { "rbt_cokernel_agent", "--vsock-connect-host" };
+    char *av_conflict1[] = { "rbt_cokernel_agent", "--host-unix", "/tmp/x", "--vsock-connect-host", "5002" };
+    char *av_conflict2[] = { "rbt_cokernel_agent", "--vsock-listen", "5002", "--vsock-connect-host", "5002" };
+    char *av_unknown[] = { "rbt_cokernel_agent", "--bogus" };
+
+    /* 1. CLI parsing checks including --vsock-connect-host */
+    CHECK(rbt_ck_parse_args(1, av_def, &opts) == 0);
+    CHECK(opts.mode == RBT_CK_MODE_VSOCK_LISTEN && opts.vsock_port == RBT_COKERNEL_VSOCK_PORT);
+    CHECK(rbt_ck_parse_args(5, av_ok, &opts) == 0);
+    CHECK(opts.mode == RBT_CK_MODE_VSOCK_CONNECT_HOST);
+    CHECK(opts.vsock_port == 5002u && opts.dry_run && opts.once);
+    CHECK(rbt_ck_parse_args(3, av_zero, &opts) < 0);
+    CHECK(rbt_ck_parse_args(3, av_neg, &opts) < 0);
+    CHECK(rbt_ck_parse_args(3, av_bad, &opts) < 0);
+    CHECK(rbt_ck_parse_args(2, av_miss, &opts) < 0);
+    CHECK(rbt_ck_parse_args(5, av_conflict1, &opts) < 0);
+    CHECK(rbt_ck_parse_args(5, av_conflict2, &opts) < 0);
+    CHECK(rbt_ck_parse_args(2, av_unknown, &opts) < 0);
+
+    /* 2. Host-initiates-request / guest-replies AF_UNIX stream loop (dry-run) */
+    {
+        int sp[2];
+        pid_t pid;
+        rbt_ctl_header_t hdr;
+        char *resp = NULL;
+        int status = 0;
+
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0);
+        pid = fork();
+        CHECK(pid >= 0);
+        if (pid == 0) {
+            close(sp[0]);
+            (void)rbt_ck_serve_stream_fd(sp[1], true, false);
+            close(sp[1]);
+            _exit(0);
+        }
+        close(sp[1]);
+        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_COKERNEL_REQUEST,
+                               "{\"verb\":\"health\"}", 17u) == 0);
+        CHECK(t_recv_ctl_frame(sp[0], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_OK && strstr(resp, "rbt-cokernel-agent") != NULL);
+        free(resp);
+
+        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_COKERNEL_REQUEST,
+                               "{\"verb\":\"flatpak-search\",\"arg\":\"calc\"}", 38u) == 0);
+        CHECK(t_recv_ctl_frame(sp[0], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_OK &&
+              strstr(resp, "--columns=application,name,description,version") != NULL);
+        free(resp);
+
+        CHECK(t_send_ctl_frame(sp[0], RBT_CTL_COKERNEL_REQUEST,
+                               "{\"verb\":\"shell\"}", 16u) == 0);
+        CHECK(t_recv_ctl_frame(sp[0], &hdr, &resp) == 0);
+        CHECK(hdr.msg_type == RBT_CTL_RESP_ERR && strstr(resp, "verb_not_allowed") != NULL);
+        free(resp);
+
+        close(sp[0]);
+        CHECK(waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+
+    /* 3. Live execvp stdout capture, escaping, stderr separation, truncation, & detached run */
+    {
+        char tmpdir[] = "/tmp/rbt_ck_test_XXXXXX";
+        char script_path[256];
+        char env_dump_path[256];
+        char *orig_path_dup = NULL;
+        const char *orig_path = getenv("PATH");
+        char *new_path = NULL;
+        size_t new_path_cap = 0u;
+        int fd;
+        uint16_t rtype = 0u;
+        char *resp_buf = (char *)malloc(RBT_CTL_MAX_PAYLOAD);
+        int rlen;
+        const char *script_fmt =
+            "#!/bin/sh\n"
+            "cmd=\"$1\"\n"
+            "if [ \"$cmd\" = \"list\" ]; then\n"
+            "  printf 'org.gnome.Calculator\\tCalculator\\t46.1\\n'\n"
+            "  printf 'WARN stderr noise\\n' >&2\n"
+            "  exit 0\n"
+            "elif [ \"$cmd\" = \"search\" ]; then\n"
+            "  printf 'org.gnome.Calculator\\tCalc \"Pro\"\\\\1\\tMath & science\\t46.1\\n'\n"
+            "  exit 0\n"
+            "elif [ \"$cmd\" = \"install\" ]; then\n"
+            "  printf 'install-err-detail' >&2\n"
+            "  exit 3\n"
+            "elif [ \"$cmd\" = \"update\" ]; then\n"
+            "  awk 'BEGIN{for(i=0;i<300000;i++) printf \"A\"}'\n"
+            "  exit 0\n"
+            "elif [ \"$cmd\" = \"run\" ]; then\n"
+            "  printf '%%s|%%s|%%s|%%s|%%s|%%s' "
+            "\"$2\" \"$WAYLAND_DISPLAY\" \"$XDG_RUNTIME_DIR\" "
+            "\"$GDK_BACKEND\" \"$GSK_RENDERER\" \"$LIBGL_ALWAYS_SOFTWARE\" > '%s'\n"
+            "  sleep 1\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 2\n";
+        char script_body[1024];
+
+        CHECK(resp_buf != NULL);
+        CHECK(mkdtemp(tmpdir) != NULL);
+        CHECK(snprintf(script_path, sizeof(script_path), "%s/flatpak", tmpdir) < (int)sizeof(script_path));
+        CHECK(snprintf(env_dump_path, sizeof(env_dump_path), "%s/env.out", tmpdir) < (int)sizeof(env_dump_path));
+        CHECK(snprintf(script_body, sizeof(script_body), script_fmt, env_dump_path) < (int)sizeof(script_body));
+
+        fd = open(script_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        CHECK(fd >= 0);
+        CHECK(t_write_all(fd, script_body, strlen(script_body)) == 0);
+        close(fd);
+
+        if (orig_path) {
+            orig_path_dup = strdup(orig_path);
+        }
+        new_path_cap = strlen(tmpdir) + (orig_path ? strlen(orig_path) : 0u) + 16u;
+        new_path = (char *)malloc(new_path_cap);
+        CHECK(new_path != NULL);
+        if (new_path != NULL) {
+            CHECK(snprintf(new_path, new_path_cap, "%s:%s", tmpdir, orig_path ? orig_path : "/usr/bin:/bin") < (int)new_path_cap);
+            CHECK(setenv("PATH", new_path, 1) == 0);
+            free(new_path);
+        }
+
+        /* flatpak-list: stdout captured cleanly without stderr noise */
+        rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-list\"}", 23u,
+                                          false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
+        CHECK(rlen > 0 && rtype == RBT_CTL_RESP_OK);
+        CHECK(strstr(resp_buf, "\"verb\":\"flatpak-list\"") != NULL);
+        CHECK(strstr(resp_buf, "org.gnome.Calculator\\tCalculator\\t46.1\\n") != NULL);
+        CHECK(strstr(resp_buf, "WARN stderr noise") == NULL);
+
+        /* flatpak-search: quotes, backslashes, tabs, newlines JSON-escaped */
+        rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-search\",\"arg\":\"calc\"}", 38u,
+                                          false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
+        CHECK(rlen > 0 && rtype == RBT_CTL_RESP_OK);
+        CHECK(strstr(resp_buf, "Calc \\\"Pro\\\"\\\\1") != NULL);
+
+        /* flatpak-install failure: RESP_ERR includes stderr message */
+        rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-install\",\"arg\":\"org.gnome.Calculator\"}", 55u,
+                                          false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
+        CHECK(rlen > 0 && rtype == RBT_CTL_RESP_ERR);
+        CHECK(strstr(resp_buf, "\"exit_code\":3") != NULL);
+        CHECK(strstr(resp_buf, "install-err-detail") != NULL);
+
+        /* flatpak-update > 256 KiB stdout: bounded without deadlock */
+        rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-update\"}", 25u,
+                                          false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
+        CHECK(rlen > 0 && rtype == RBT_CTL_RESP_OK);
+        CHECK(rlen < 270000);
+
+        /* flatpak-run: detached non-blocking with required env vars + real pid */
+        rlen = rbt_ck_handle_request_json((const uint8_t *)"{\"verb\":\"flatpak-run\",\"arg\":\"org.gnome.Calculator\"}", 51u,
+                                          false, &rtype, resp_buf, RBT_CTL_MAX_PAYLOAD);
+        CHECK(rlen > 0 && rtype == RBT_CTL_RESP_OK);
+        CHECK(strstr(resp_buf, "\"ok\":true,\"verb\":\"flatpak-run\",\"app_id\":\"org.gnome.Calculator\",\"pid\":") != NULL);
+        {
+            char env_buf[256];
+            ssize_t n = 0;
+            int tries;
+            for (tries = 0; tries < 50; tries++) {
+                int efd = open(env_dump_path, O_RDONLY);
+                if (efd >= 0) {
+                    n = read(efd, env_buf, sizeof(env_buf) - 1u);
+                    close(efd);
+                    if (n > 0) {
+                        env_buf[n] = '\0';
+                        break;
+                    }
+                }
+                usleep(20000);
+            }
+            const char *pid_tag = strstr(resp_buf, "\"pid\":");
+            CHECK(pid_tag != NULL);
+            if (pid_tag != NULL) {
+                long cpid = strtol(pid_tag + 6, NULL, 10);
+                CHECK(cpid > 0);
+                if (cpid > 0) {
+                    (void)kill((pid_t)cpid, SIGTERM);
+                }
+            }
+            CHECK(n > 0);
+            CHECK(strcmp(env_buf,
+                         "org.gnome.Calculator|wayland-0|/run/rbt|wayland|cairo|1") == 0);
+        }
+
+        if (orig_path_dup) {
+            (void)setenv("PATH", orig_path_dup, 1);
+            free(orig_path_dup);
+        } else {
+            (void)unsetenv("PATH");
+        }
+        (void)unlink(env_dump_path);
+        (void)unlink(script_path);
+        (void)rmdir(tmpdir);
+        free(resp_buf);
+    }
+}
+
 int main(void) {
     test_proto_headers();
     test_wl_shim_memfd_and_lifecycle();
     test_wl_shim_pipe_and_limits();
     test_portal_shim();
     test_cokernel_agent();
+    test_cokernel_cli_and_live_exec();
 
     printf("test_linux_guest: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

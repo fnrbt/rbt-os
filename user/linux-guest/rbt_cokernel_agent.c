@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,12 +27,28 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
 
 #define RBT_CK_MAX_ARGV       8u
 #define RBT_CK_MAX_OUT_BYTES  (256u * 1024u)
+#define RBT_CK_MAX_ERR_BYTES  8192u
 #define RBT_CK_MAX_FIELD_LEN  256u
+
+typedef enum rbt_ck_mode {
+    RBT_CK_MODE_VSOCK_LISTEN = 0,
+    RBT_CK_MODE_HOST_UNIX = 1,
+    RBT_CK_MODE_VSOCK_CONNECT_HOST = 2
+} rbt_ck_mode_t;
+
+typedef struct rbt_ck_opts {
+    rbt_ck_mode_t mode;
+    const char *host_unix;
+    uint32_t vsock_port;
+    bool dry_run;
+    bool once;
+} rbt_ck_opts_t;
 
 typedef struct rbt_ck_req {
     bool seen_verb;
@@ -542,7 +559,7 @@ int rbt_ck_build_argv(const rbt_ck_req_t *req, const char *argv_out[RBT_CK_MAX_A
         argv_out[0] = "flatpak";
         argv_out[1] = "list";
         argv_out[2] = "--app";
-        argv_out[3] = "--columns=application,version,branch";
+        argv_out[3] = "--columns=application,name,version";
         *argc_out = 4u;
         return 1;
     }
@@ -587,7 +604,7 @@ int rbt_ck_build_argv(const rbt_ck_req_t *req, const char *argv_out[RBT_CK_MAX_A
         }
         argv_out[0] = "flatpak";
         argv_out[1] = "search";
-        argv_out[2] = "--columns=application,name,version";
+        argv_out[2] = "--columns=application,name,description,version";
         argv_out[3] = "--";
         argv_out[4] = req->arg;
         *argc_out = 5u;
@@ -606,9 +623,8 @@ int rbt_ck_build_argv(const rbt_ck_req_t *req, const char *argv_out[RBT_CK_MAX_A
         argv_out[1] = "install";
         argv_out[2] = "-y";
         argv_out[3] = "--noninteractive";
-        argv_out[4] = "flathub";
-        argv_out[5] = req->arg;
-        *argc_out = 6u;
+        argv_out[4] = req->arg;
+        *argc_out = 5u;
         return 1;
     }
 
@@ -749,21 +765,9 @@ static int rbt_ck_format_argv_json(char *out, size_t cap,
 
 /* ---------- fork() + execvp() runner ---------- */
 
-static int rbt_ck_exec_argv(const char *const argv_in[RBT_CK_MAX_ARGV],
-                            char *out_buf, size_t out_cap,
-                            int *exit_code_out) {
-    int pfd[2];
-    pid_t pid;
-    char *exec_argv[RBT_CK_MAX_ARGV];
+static void rbt_ck_prepare_exec_argv(const char *const argv_in[RBT_CK_MAX_ARGV],
+                                     char *exec_argv[RBT_CK_MAX_ARGV]) {
     size_t i;
-    size_t total = 0u;
-    int status = 0;
-
-    /* Defense in depth: strictly allow only podman or flatpak binaries. */
-    if (!argv_in[0] ||
-        (strcmp(argv_in[0], "podman") != 0 && strcmp(argv_in[0], "flatpak") != 0)) {
-        return -1;
-    }
     for (i = 0; i < RBT_CK_MAX_ARGV; i++) {
         if (argv_in[i]) {
             /* Safe cast required by POSIX execvp signature; child immediately execs. */
@@ -775,23 +779,99 @@ static int rbt_ck_exec_argv(const char *const argv_in[RBT_CK_MAX_ARGV],
         }
     }
     exec_argv[RBT_CK_MAX_ARGV - 1u] = NULL;
+}
 
-    if (pipe2(pfd, O_CLOEXEC) != 0) {
+static int rbt_ck_set_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int rbt_ck_drain_fd(int fd, char *buf, size_t cap, size_t *total, bool *eof) {
+    uint8_t sink[4096];
+    for (;;) {
+        ssize_t n;
+        if (*total + 1u < cap) {
+            n = read(fd, buf + *total, cap - 1u - *total);
+            if (n > 0) {
+                *total += (size_t)n;
+                continue;
+            }
+        } else {
+            n = read(fd, sink, sizeof(sink));
+            if (n > 0) {
+                continue;
+            }
+        }
+        if (n == 0) {
+            *eof = true;
+            return 0;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        *eof = true;
+        return -1;
+    }
+}
+
+static int rbt_ck_exec_argv(const char *const argv_in[RBT_CK_MAX_ARGV],
+                            char *out_buf, size_t out_cap,
+                            char *err_buf, size_t err_cap,
+                            size_t *err_len_out,
+                            int *exit_code_out) {
+    int out_pfd[2];
+    int err_pfd[2];
+    pid_t pid;
+    char *exec_argv[RBT_CK_MAX_ARGV];
+    size_t out_total = 0u;
+    size_t err_total = 0u;
+    bool out_eof = false;
+    bool err_eof = false;
+    int status = 0;
+
+    if (err_len_out) {
+        *err_len_out = 0u;
+    }
+
+    /* Defense in depth: strictly allow only podman or flatpak binaries. */
+    if (!argv_in[0] ||
+        (strcmp(argv_in[0], "podman") != 0 && strcmp(argv_in[0], "flatpak") != 0)) {
+        return -1;
+    }
+    rbt_ck_prepare_exec_argv(argv_in, exec_argv);
+
+    if (pipe2(out_pfd, O_CLOEXEC) != 0) {
+        return -1;
+    }
+    if (pipe2(err_pfd, O_CLOEXEC) != 0) {
+        close(out_pfd[0]);
+        close(out_pfd[1]);
         return -1;
     }
     pid = fork();
     if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
+        close(out_pfd[0]);
+        close(out_pfd[1]);
+        close(err_pfd[0]);
+        close(err_pfd[1]);
         return -1;
     }
     if (pid == 0) {
         int devnull;
-        (void)close(pfd[0]);
-        if (dup2(pfd[1], STDOUT_FILENO) < 0 || dup2(pfd[1], STDERR_FILENO) < 0) {
+        (void)close(out_pfd[0]);
+        (void)close(err_pfd[0]);
+        if (dup2(out_pfd[1], STDOUT_FILENO) < 0 ||
+            dup2(err_pfd[1], STDERR_FILENO) < 0) {
             _exit(126);
         }
-        (void)close(pfd[1]);
+        (void)close(out_pfd[1]);
+        (void)close(err_pfd[1]);
         devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (devnull >= 0) {
             (void)dup2(devnull, STDIN_FILENO);
@@ -801,20 +881,58 @@ static int rbt_ck_exec_argv(const char *const argv_in[RBT_CK_MAX_ARGV],
         _exit(127);
     }
 
-    (void)close(pfd[1]);
-    while (total + 1u < out_cap) {
-        ssize_t n = read(pfd[0], out_buf + total, out_cap - 1u - total);
-        if (n > 0) {
-            total += (size_t)n;
-            continue;
+    (void)close(out_pfd[1]);
+    (void)close(err_pfd[1]);
+    (void)rbt_ck_set_nonblock(out_pfd[0]);
+    (void)rbt_ck_set_nonblock(err_pfd[0]);
+
+    while (!out_eof || !err_eof) {
+        struct pollfd fds[2];
+        nfds_t nfds = 0u;
+        int rc;
+
+        if (!out_eof) {
+            fds[nfds].fd = out_pfd[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
         }
-        if (n < 0 && errno == EINTR) {
-            continue;
+        if (!err_eof) {
+            fds[nfds].fd = err_pfd[0];
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
         }
-        break;
+        rc = poll(fds, nfds, -1);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        for (nfds_t k = 0; k < nfds; k++) {
+            if (fds[k].revents == 0) {
+                continue;
+            }
+            if (fds[k].fd == out_pfd[0]) {
+                (void)rbt_ck_drain_fd(out_pfd[0], out_buf, out_cap, &out_total, &out_eof);
+            } else if (fds[k].fd == err_pfd[0]) {
+                (void)rbt_ck_drain_fd(err_pfd[0], err_buf, err_cap, &err_total, &err_eof);
+            }
+        }
     }
-    out_buf[total] = '\0';
-    (void)close(pfd[0]);
+
+    if (out_cap > 0u) {
+        out_buf[out_total] = '\0';
+    }
+    if (err_cap > 0u) {
+        err_buf[err_total] = '\0';
+    }
+    if (err_len_out) {
+        *err_len_out = err_total;
+    }
+    (void)close(out_pfd[0]);
+    (void)close(err_pfd[0]);
 
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
@@ -828,7 +946,116 @@ static int rbt_ck_exec_argv(const char *const argv_in[RBT_CK_MAX_ARGV],
     } else {
         *exit_code_out = -1;
     }
-    return (int)total;
+    return (int)out_total;
+}
+
+/*
+ * Detached double-fork launcher for flatpak-run:
+ *   - Sets WAYLAND_DISPLAY=wayland-0, XDG_RUNTIME_DIR=/run/rbt,
+ *     GDK_BACKEND=wayland, GSK_RENDERER=cairo, LIBGL_ALWAYS_SOFTWARE=1.
+ *   - Detaches stdio to /dev/null and calls setsid().
+ *   - Reports grandchild PID back over a pipe and immediately reaps the
+ *     intermediate child so zero zombies accumulate.
+ */
+static int rbt_ck_spawn_detached(const char *const argv_in[RBT_CK_MAX_ARGV],
+                                 pid_t *pid_out) {
+    int pfd[2];
+    pid_t mid;
+    char *exec_argv[RBT_CK_MAX_ARGV];
+    int64_t grandchild_id = -1;
+    ssize_t got;
+    size_t off = 0u;
+    int status = 0;
+
+    if (!pid_out || !argv_in[0] || strcmp(argv_in[0], "flatpak") != 0) {
+        return -1;
+    }
+    rbt_ck_prepare_exec_argv(argv_in, exec_argv);
+
+    if (pipe2(pfd, O_CLOEXEC) != 0) {
+        return -1;
+    }
+    mid = fork();
+    if (mid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (mid == 0) {
+        pid_t child;
+        int64_t report;
+        uint8_t *rp;
+        size_t roff = 0u;
+
+        (void)close(pfd[0]);
+        child = fork();
+        if (child == 0) {
+            int devnull;
+            (void)close(pfd[1]);
+            (void)setsid();
+            devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+            if (devnull >= 0) {
+                (void)dup2(devnull, STDIN_FILENO);
+                (void)dup2(devnull, STDOUT_FILENO);
+                (void)dup2(devnull, STDERR_FILENO);
+                (void)close(devnull);
+            }
+            if (setenv("WAYLAND_DISPLAY", "wayland-0", 1) != 0 ||
+                setenv("XDG_RUNTIME_DIR", "/run/rbt", 1) != 0 ||
+                setenv("GDK_BACKEND", "wayland", 1) != 0 ||
+                setenv("GSK_RENDERER", "cairo", 1) != 0 ||
+                setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1) != 0) {
+                _exit(125);
+            }
+            execvp(exec_argv[0], exec_argv);
+            _exit(127);
+        }
+        report = (child > 0) ? (int64_t)child : -1;
+        rp = (uint8_t *)&report;
+        while (roff < sizeof(report)) {
+            ssize_t w = write(pfd[1], rp + roff, sizeof(report) - roff);
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (w == 0) {
+                break;
+            }
+            roff += (size_t)w;
+        }
+        (void)close(pfd[1]);
+        _exit(child > 0 ? 0 : 127);
+    }
+
+    (void)close(pfd[1]);
+    while (off < sizeof(grandchild_id)) {
+        got = read(pfd[0], ((uint8_t *)&grandchild_id) + off,
+                   sizeof(grandchild_id) - off);
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (got == 0) {
+            break;
+        }
+        off += (size_t)got;
+    }
+    (void)close(pfd[0]);
+
+    while (waitpid(mid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    if (off != sizeof(grandchild_id) || grandchild_id <= 0) {
+        return -1;
+    }
+    *pid_out = (pid_t)grandchild_id;
+    return 0;
 }
 
 /* ---------- Request dispatcher ---------- */
@@ -885,35 +1112,83 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
         return n;
     }
 
-    {
-        char *cmd_out = (char *)malloc(RBT_CK_MAX_OUT_BYTES);
-        int exit_code = -1;
-        int out_len;
+    if (strcmp(req.verb, "flatpak-run") == 0) {
+        pid_t child_pid = -1;
         size_t pos = 0u;
         int n;
 
-        if (!cmd_out) {
+        if (rbt_ck_spawn_detached(argv, &child_pid) != 0) {
             *resp_type_out = RBT_CTL_RESP_ERR;
-            return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"oom\"}");
+            return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"spawn_failed\"}");
         }
-        out_len = rbt_ck_exec_argv(argv, cmd_out, RBT_CK_MAX_OUT_BYTES, &exit_code);
-        if (out_len < 0) {
-            free(cmd_out);
-            *resp_type_out = RBT_CTL_RESP_ERR;
-            return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"exec_failed\"}");
-        }
-        n = snprintf(resp_buf, resp_cap,
-                     "{\"ok\":%s,\"exit_code\":%d,\"output\":\"",
-                     (exit_code == 0) ? "true" : "false", exit_code);
+        n = snprintf(resp_buf, resp_cap, "{\"ok\":true,\"verb\":\"flatpak-run\",\"app_id\":\"");
         if (n < 0 || (size_t)n >= resp_cap) {
-            free(cmd_out);
             return -1;
         }
         pos = (size_t)n;
         if (rbt_ck_append_json_escaped(resp_buf, resp_cap, &pos,
-                                       cmd_out, (size_t)out_len) != 0 ||
+                                       req.arg, strlen(req.arg)) != 0) {
+            return -1;
+        }
+        n = snprintf(resp_buf + pos, resp_cap - pos, "\",\"pid\":%ld}", (long)child_pid);
+        if (n < 0 || pos + (size_t)n >= resp_cap) {
+            return -1;
+        }
+        pos += (size_t)n;
+        *resp_type_out = RBT_CTL_RESP_OK;
+        return (int)pos;
+    }
+
+    {
+        char *cmd_out = (char *)malloc(RBT_CK_MAX_OUT_BYTES);
+        char *cmd_err = (char *)malloc(RBT_CK_MAX_ERR_BYTES);
+        size_t err_len = 0u;
+        int exit_code = -1;
+        int out_len;
+        const char *report_buf;
+        size_t report_len;
+        size_t pos = 0u;
+        int n;
+
+        if (!cmd_out || !cmd_err) {
+            free(cmd_out);
+            free(cmd_err);
+            *resp_type_out = RBT_CTL_RESP_ERR;
+            return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"oom\"}");
+        }
+        out_len = rbt_ck_exec_argv(argv, cmd_out, RBT_CK_MAX_OUT_BYTES,
+                                   cmd_err, RBT_CK_MAX_ERR_BYTES, &err_len,
+                                   &exit_code);
+        if (out_len < 0) {
+            free(cmd_out);
+            free(cmd_err);
+            *resp_type_out = RBT_CTL_RESP_ERR;
+            return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"exec_failed\"}");
+        }
+        if (exit_code == 0) {
+            report_buf = cmd_out;
+            report_len = (size_t)out_len;
+        } else if (err_len > 0u) {
+            report_buf = cmd_err;
+            report_len = err_len;
+        } else {
+            report_buf = cmd_out;
+            report_len = (size_t)out_len;
+        }
+        n = snprintf(resp_buf, resp_cap,
+                     "{\"ok\":%s,\"verb\":\"%s\",\"exit_code\":%d,\"output\":\"",
+                     (exit_code == 0) ? "true" : "false", req.verb, exit_code);
+        if (n < 0 || (size_t)n >= resp_cap) {
+            free(cmd_out);
+            free(cmd_err);
+            return -1;
+        }
+        pos = (size_t)n;
+        if (rbt_ck_append_json_escaped(resp_buf, resp_cap, &pos,
+                                       report_buf, report_len) != 0 ||
             pos + 2u >= resp_cap) {
             free(cmd_out);
+            free(cmd_err);
             *resp_type_out = RBT_CTL_RESP_ERR;
             return snprintf(resp_buf, resp_cap, "{\"ok\":false,\"error\":\"output_too_large\"}");
         }
@@ -921,6 +1196,7 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
         resp_buf[pos++] = '}';
         resp_buf[pos] = '\0';
         free(cmd_out);
+        free(cmd_err);
         *resp_type_out = (exit_code == 0) ? RBT_CTL_RESP_OK : RBT_CTL_RESP_ERR;
         return (int)pos;
     }
@@ -963,7 +1239,78 @@ int rbt_ck_serve_one_fd(int fd, bool dry_run) {
     return rc;
 }
 
-/* ---------- Listener helpers ---------- */
+int rbt_ck_serve_stream_fd(int fd, bool dry_run, bool once) {
+    for (;;) {
+        int rc = rbt_ck_serve_one_fd(fd, dry_run);
+        if (rc != 0) {
+            return rc;
+        }
+        if (once) {
+            return 0;
+        }
+    }
+}
+
+/* ---------- CLI parser & listener/connector helpers ---------- */
+
+static int rbt_ck_parse_u32(const char *s, uint32_t *out) {
+    char *end = NULL;
+    unsigned long v;
+    if (!s || *s == '\0' || *s == '-') {
+        return -1;
+    }
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v > UINT32_MAX) {
+        return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
+
+int rbt_ck_parse_args(int argc, char **argv, rbt_ck_opts_t *opts) {
+    bool mode_set = false;
+    int i;
+
+    if (!opts) {
+        return -1;
+    }
+    memset(opts, 0, sizeof(*opts));
+    opts->mode = RBT_CK_MODE_VSOCK_LISTEN;
+    opts->vsock_port = RBT_COKERNEL_VSOCK_PORT;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--host-unix") == 0 && i + 1 < argc) {
+            if (mode_set) {
+                return -1;
+            }
+            opts->mode = RBT_CK_MODE_HOST_UNIX;
+            opts->host_unix = argv[++i];
+            mode_set = true;
+        } else if (strcmp(argv[i], "--vsock-listen") == 0 && i + 1 < argc) {
+            if (mode_set || rbt_ck_parse_u32(argv[++i], &opts->vsock_port) != 0 ||
+                opts->vsock_port == 0u) {
+                return -1;
+            }
+            opts->mode = RBT_CK_MODE_VSOCK_LISTEN;
+            mode_set = true;
+        } else if (strcmp(argv[i], "--vsock-connect-host") == 0 && i + 1 < argc) {
+            if (mode_set || rbt_ck_parse_u32(argv[++i], &opts->vsock_port) != 0 ||
+                opts->vsock_port == 0u) {
+                return -1;
+            }
+            opts->mode = RBT_CK_MODE_VSOCK_CONNECT_HOST;
+            mode_set = true;
+        } else if (strcmp(argv[i], "--dry-run") == 0) {
+            opts->dry_run = true;
+        } else if (strcmp(argv[i], "--once") == 0) {
+            opts->once = true;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
 
 #ifndef RBT_NO_MAIN
 static int rbt_ck_listen_unix(const char *path) {
@@ -1018,52 +1365,74 @@ static int rbt_ck_listen_vsock(uint32_t port) {
     return fd;
 }
 
-static int rbt_ck_parse_u32(const char *s, uint32_t *out) {
-    char *end = NULL;
-    unsigned long v;
-    if (!s || *s == '\0' || *s == '-') {
-        return -1;
+static int rbt_ck_connect_vsock_host_retry(uint32_t port, bool once) {
+    unsigned int delay_ms = 200u;
+    unsigned int attempts = 0u;
+    const unsigned int max_once_attempts = 120u;
+
+    for (;;) {
+        struct sockaddr_vm svm;
+        struct timespec ts;
+        int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd >= 0) {
+            memset(&svm, 0, sizeof(svm));
+            svm.svm_family = AF_VSOCK;
+            svm.svm_cid = RBT_VSOCK_CID_HOST;
+            svm.svm_port = port;
+            if (connect(fd, (struct sockaddr *)&svm, sizeof(svm)) == 0) {
+                return fd;
+            }
+            close(fd);
+        }
+        attempts++;
+        if (once && attempts >= max_once_attempts) {
+            return -1;
+        }
+        ts.tv_sec = (time_t)(delay_ms / 1000u);
+        ts.tv_nsec = (long)((delay_ms % 1000u) * 1000000u);
+        (void)nanosleep(&ts, NULL);
+        if (delay_ms < 1000u) {
+            delay_ms += 100u;
+        }
     }
-    errno = 0;
-    v = strtoul(s, &end, 10);
-    if (errno != 0 || !end || *end != '\0' || v > UINT32_MAX) {
-        return -1;
-    }
-    *out = (uint32_t)v;
-    return 0;
 }
 
 int main(int argc, char **argv) {
-    const char *host_unix = NULL;
-    uint32_t vsock_port = RBT_COKERNEL_VSOCK_PORT;
-    bool dry_run = false;
-    bool once = false;
+    rbt_ck_opts_t opts;
     int listen_fd;
-    int i;
 
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--host-unix") == 0 && i + 1 < argc) {
-            host_unix = argv[++i];
-        } else if (strcmp(argv[i], "--vsock-listen") == 0 && i + 1 < argc) {
-            if (rbt_ck_parse_u32(argv[++i], &vsock_port) != 0) {
-                fprintf(stderr, "rbt_cokernel_agent: invalid --vsock-listen\n");
-                return 2;
+    if (rbt_ck_parse_args(argc, argv, &opts) != 0) {
+        fprintf(stderr,
+                "usage: %s [--host-unix PATH | --vsock-listen PORT | --vsock-connect-host PORT] "
+                "[--dry-run] [--once]\n",
+                argv[0]);
+        return 2;
+    }
+
+    if (opts.mode == RBT_CK_MODE_VSOCK_CONNECT_HOST) {
+        for (;;) {
+            int host_fd = rbt_ck_connect_vsock_host_retry(opts.vsock_port, opts.once);
+            int rc;
+            struct timespec ts;
+            if (host_fd < 0) {
+                fprintf(stderr, "rbt_cokernel_agent: vsock connect host:%u failed: %s\n",
+                        (unsigned)opts.vsock_port, strerror(errno));
+                return 1;
             }
-        } else if (strcmp(argv[i], "--dry-run") == 0) {
-            dry_run = true;
-        } else if (strcmp(argv[i], "--once") == 0) {
-            once = true;
-        } else {
-            fprintf(stderr,
-                    "usage: %s [--host-unix PATH | --vsock-listen PORT] "
-                    "[--dry-run] [--once]\n",
-                    argv[0]);
-            return 2;
+            rc = rbt_ck_serve_stream_fd(host_fd, opts.dry_run, opts.once);
+            close(host_fd);
+            if (opts.once) {
+                return rc == 0 ? 0 : 1;
+            }
+            ts.tv_sec = 0;
+            ts.tv_nsec = 250000000L;
+            (void)nanosleep(&ts, NULL);
         }
     }
 
-    listen_fd = host_unix ? rbt_ck_listen_unix(host_unix)
-                          : rbt_ck_listen_vsock(vsock_port);
+    listen_fd = (opts.mode == RBT_CK_MODE_HOST_UNIX)
+                    ? rbt_ck_listen_unix(opts.host_unix)
+                    : rbt_ck_listen_vsock(opts.vsock_port);
     if (listen_fd < 0) {
         fprintf(stderr, "rbt_cokernel_agent: listen failed: %s\n", strerror(errno));
         return 1;
@@ -1077,17 +1446,17 @@ int main(int argc, char **argv) {
                 continue;
             }
             close(listen_fd);
-            if (host_unix) {
-                (void)unlink(host_unix);
+            if (opts.host_unix) {
+                (void)unlink(opts.host_unix);
             }
             return 1;
         }
-        rc = rbt_ck_serve_one_fd(client_fd, dry_run);
+        rc = rbt_ck_serve_one_fd(client_fd, opts.dry_run);
         close(client_fd);
-        if (once) {
+        if (opts.once) {
             close(listen_fd);
-            if (host_unix) {
-                (void)unlink(host_unix);
+            if (opts.host_unix) {
+                (void)unlink(opts.host_unix);
             }
             return rc == 0 ? 0 : 1;
         }
