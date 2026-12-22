@@ -866,6 +866,120 @@ let testInSyscallGuestAccess () =
     check "guest byte updated by writeGuest in onSyscall" (outBuf.[0] = 0x99uy)
     revokeDomain root
 
+// ---------------------------------------------------------------------------
+// 16. LazyRwNx virtual reservations, demand zero-fill #PF, decommit & split
+// ---------------------------------------------------------------------------
+let testLazyVirtualReservations () =
+    // Tiny physical budget (6 pages) holds a 1 GiB spawn segment + 32 GiB dynamic arena!
+    let root = createRoot 6 2
+    let code = { UserVa = codeBase; Pages = 1; Kind = CodeRx; InitialBytes = Some [| 0x90uy; 0xC3uy |] }
+    let lazyVa = 0x5600D0000000L
+    let lazyPages = 262144 // 1 GiB virtual
+    let lazySeg = { UserVa = lazyVa; Pages = lazyPages; Kind = LazyRwNx; InitialBytes = None }
+
+    // Validation rejections
+    expectErr "LazyRwNx with InitialBytes rejected" InvalidSegment
+        (spawn root [| code; { lazySeg with InitialBytes = Some [| 1uy |] } |] codeBase defaultStackVa)
+    expectErr "entryVa inside LazyRwNx rejected" InvalidAddress
+        (spawn root [| code; lazySeg |] lazyVa defaultStackVa)
+
+    let sb = expectOk "spawn 1 GiB LazyRwNx on 6-page budget" (spawn root [| code; lazySeg |] codeBase defaultStackVa)
+    // Only code (1) + implicit stack (1) = 2 eager pages charged!
+    check "LazyRwNx charged 0 eager pages" (root.UsedPages = 2 && sb.PageCount = 2)
+
+    // Reading uncommitted LazyRwNx returns zeros without allocating
+    let zbuf = Array.create 16 0xFFuy
+    expectOk "readGuest uncommitted lazy returns ok" (readGuest sb (lazyVa + page * 100L) zbuf 0 16)
+    check "readGuest uncommitted lazy yields zeros" (Array.forall (fun b -> b = 0uy) zbuf)
+    check "readGuest uncommitted did not commit" (root.UsedPages = 2 && sb.PageCount = 2)
+
+    // allocVirtualRegion: 32 GiB in PML4[2], strict W^X rejects ExecRead
+    let arenaVa = 0x10000000000L
+    let arenaPages = 8388608 // 32 GiB
+    expectErr "allocVirtualRegion ExecRead denied" Denied (allocVirtualRegion sb arenaVa 16 ExecRead)
+    let _arenaRid = expectOk "allocVirtualRegion 32 GiB PROT_NONE" (allocVirtualRegion sb arenaVa arenaPages NoAccess)
+    check "32 GiB reservation charged 0 eager pages" (root.UsedPages = 2 && sb.PageCount = 2)
+    check "queryPagePerm on PROT_NONE arena" (queryPagePerm sb (arenaVa + page * 1000L) = Some NoAccess)
+
+    // tryHandleDemandPageFault error-code & permission checks
+    check "NoAccess #PF rejected" (not (tryHandleDemandPageFault sb arenaVa 0x04L))
+    check "NoAccess write #PF rejected" (not (tryHandleDemandPageFault sb arenaVa 0x06L))
+    expectOk "commit 4 pages RW in 32 GiB arena" (protectPages sb (arenaVa + page * 10L) 4 ReadWrite)
+    check "queryPagePerm inside committed RW slice" (queryPagePerm sb (arenaVa + page * 10L) = Some ReadWrite)
+    check "queryPagePerm outside committed RW slice" (queryPagePerm sb (arenaVa + page * 14L) = Some NoAccess)
+    check "present #PF (P=1) rejected" (not (tryHandleDemandPageFault sb (arenaVa + page * 10L) 0x05L))
+    check "supervisor #PF (U=0) rejected" (not (tryHandleDemandPageFault sb (arenaVa + page * 10L) 0x00L))
+    check "reserved-bit #PF (RSVD=1) rejected" (not (tryHandleDemandPageFault sb (arenaVa + page * 10L) 0x0CL))
+    check "instruction fetch #PF (I/D=1) rejected" (not (tryHandleDemandPageFault sb (arenaVa + page * 10L) 0x14L))
+    check "valid demand-zero write #PF commits" (tryHandleDemandPageFault sb (arenaVa + page * 10L) 0x06L)
+    check "demand fault charged 1 page" (root.UsedPages = 3 && sb.PageCount = 3)
+
+    // ReadOnly allows read #PF (err=4) but denies write #PF (err=6)
+    expectOk "set page 11 ReadOnly" (protectPages sb (arenaVa + page * 11L) 1 ReadOnly)
+    check "ReadOnly write #PF rejected" (not (tryHandleDemandPageFault sb (arenaVa + page * 11L) 0x06L))
+    check "ReadOnly read #PF commits" (tryHandleDemandPageFault sb (arenaVa + page * 11L) 0x04L)
+    check "second demand fault charged 1 page" (root.UsedPages = 4 && sb.PageCount = 4)
+
+    // Strict W^X: ExecRead and sealRegionRx denied on LazyRwNx
+    expectErr "protectPages ExecRead on LazyRwNx denied" Denied (protectPages sb (arenaVa + page * 10L) 1 ExecRead)
+    expectErr "sealRegionRx on LazyRwNx denied" Denied (sealRegionRx sb 2)
+
+    // writeGuest commits lazily and budget exhaustion propagates (returns false)
+    let payload = [| 0xDEuy; 0xADuy; 0xBEuy; 0xEFuy |]
+    expectOk "writeGuest commits page 12" (writeGuest sb (arenaVa + page * 12L) payload 0 4)
+    expectOk "writeGuest commits page 13" (writeGuest sb (arenaVa + page * 13L) payload 0 4)
+    check "budget now full (6/6)" (root.UsedPages = 6 && sb.PageCount = 6)
+    check "demand fault over budget rejected" (not (tryHandleDemandPageFault sb lazyVa 0x06L))
+
+    // Read back written bytes
+    let rbuf = Array.zeroCreate<byte> 4
+    expectOk "readGuest sees lazy written bytes" (readGuest sb (arenaVa + page * 12L) rbuf 0 4)
+    check "lazy bytes match" (rbuf = payload)
+
+    // NoAccess uncommits and refunds budget
+    expectOk "decommit page 12 via NoAccess" (protectPages sb (arenaVa + page * 12L) 1 NoAccess)
+    check "decommit refunded 1 page (5/6)" (root.UsedPages = 5 && sb.PageCount = 5)
+    check "decommitted page 12 is NoAccess" (queryPagePerm sb (arenaVa + page * 12L) = Some NoAccess)
+    expectErr "readGuest on decommitted page denied" Denied (readGuest sb (arenaVa + page * 12L) rbuf 0 4)
+    expectOk "recommit page 12 RW" (protectPages sb (arenaVa + page * 12L) 1 ReadWrite)
+    expectOk "readGuest recommitted page yields zeros" (readGuest sb (arenaVa + page * 12L) rbuf 0 4)
+    check "recommitted page is zeroed" (rbuf = [| 0uy; 0uy; 0uy; 0uy |])
+
+    // freeVirtualRegion splits middle, uncommits page 11, preserves page 10 & 13
+    expectErr "freeVirtualRegion on eager code denied" Denied (freeVirtualRegion sb codeBase 1)
+    expectOk "freeVirtualRegion splits middle (page 11..12)" (freeVirtualRegion sb (arenaVa + page * 11L) 2)
+    check "free middle refunded page 11 (4/6)" (root.UsedPages = 4 && sb.PageCount = 4)
+    check "middle hole unmapped" (queryPagePerm sb (arenaVa + page * 11L) = None)
+    check "left preserved" (queryPagePerm sb (arenaVa + page * 10L) = Some ReadWrite)
+    check "right preserved" (queryPagePerm sb (arenaVa + page * 13L) = Some ReadWrite)
+    expectOk "right data still intact after split" (readGuest sb (arenaVa + page * 13L) rbuf 0 4)
+    check "right bytes intact" (rbuf = payload)
+    // Reuse freed hole
+    expectOk "realloc freed middle hole" (allocVirtualRegion sb (arenaVa + page * 11L) 2 NoAccess) |> ignore
+
+    // 64 GiB LazyRwNx reservation testing offsets > 2 GiB (verifies 64-bit rel64 math, no int32 overflow)
+    let bigVa = 0x20000000000L
+    let bigPages = 16777216 // 64 GiB
+    let hiOff = 5L * 1024L * 1024L * 1024L // +5 GiB
+    let hiVa = bigVa + hiOff
+    expectOk "allocVirtualRegion 64 GiB" (allocVirtualRegion sb bigVa bigPages NoAccess) |> ignore
+    expectOk "protect +5 GiB RW" (protectPages sb hiVa 2 ReadWrite)
+    check "queryPagePerm +5 GiB RW" (queryPagePerm sb hiVa = Some ReadWrite)
+    check "demand #PF at +5 GiB commits" (tryHandleDemandPageFault sb hiVa 0x06L)
+    let hiPayload = [| 0xCAuy; 0xFEuy; 0xBAuy; 0xBEuy |]
+    expectOk "writeGuest at +5 GiB" (writeGuest sb (hiVa + 16L) hiPayload 0 4)
+    let hiRead = Array.zeroCreate<byte> 4
+    expectOk "readGuest at +5 GiB" (readGuest sb (hiVa + 16L) hiRead 0 4)
+    check "readGuest +5 GiB bytes match" (hiRead = hiPayload)
+    expectOk "freeVirtualRegion at +5 GiB" (freeVirtualRegion sb hiVa 2)
+    check "freed +5 GiB hole unmapped" (queryPagePerm sb hiVa = None)
+    check "neighbor after +5 GiB preserved" (queryPagePerm sb (hiVa + page * 2L) = Some NoAccess)
+
+    // kill returns all committed + eager pages
+    kill sb
+    check "kill returned full budget after lazy ops" (root.UsedPages = 0 && root.UsedSandboxes = 0)
+    revokeDomain root
+
 testDeriveAndBudget ()
 testSpawnValidation ()
 testDualCodeAndGuestMemory ()
@@ -881,6 +995,7 @@ testDynamicWxAndSeal ()
 testHighCanonicalUserVas ()
 testThreadFsBaseAndCleanup ()
 testInSyscallGuestAccess ()
+testLazyVirtualReservations ()
 
 printfn "PASS=%d FAIL=%d" passed failed
 if failed > 0 then exit 1

@@ -27,7 +27,7 @@ let private pageSize = 4096
 let private rjsRoDataBaseVa = 0x5600D0000000L
 
 [<Literal>]
-let private rjsRoDataPages = 4096 // 16 MiB RW JIT RoData
+let private rjsRoDataPages = 65536 // 256 MiB LazyRwNx JIT RoData (0 eager RAM)
 
 [<Literal>]
 let private rjsGlobalsBaseVa = 0x5600E0000000L
@@ -36,7 +36,7 @@ let private rjsGlobalsBaseVa = 0x5600E0000000L
 let private rjsGlobalsPages = 16 // 64 KiB RW JIT globals (GlobalLexicalEpoch = 1L at +0)
 
 [<Literal>]
-let private rjsExtraPages = 24576 // 96 MiB headroom: JIT RoData/globals + DualCodeWx slabs
+let private rjsExtraPages = 131072 // 512 MiB physical cap for lazy VM tables/RoData + DualCodeWx slabs (0 eager RAM)
 
 [<Literal>]
 let private rjsWorkerMaxPages = 4096 // 16 MiB boot object cap
@@ -139,8 +139,14 @@ let openSession
     let extraSegs =
         match rjsSeedOpt with
         | Some _ ->
-            [| { UserVa = rjsRoDataBaseVa; Pages = rjsRoDataPages; Kind = PrivateRwNx; InitialBytes = None }
-               { UserVa = rjsGlobalsBaseVa; Pages = rjsGlobalsPages; Kind = PrivateRwNx; InitialBytes = None } |]
+            [| { UserVa = rjsRoDataBaseVa; Pages = rjsRoDataPages; Kind = LazyRwNx; InitialBytes = None }       // 256 MiB RoData
+               { UserVa = rjsGlobalsBaseVa; Pages = rjsGlobalsPages; Kind = PrivateRwNx; InitialBytes = None }  // 64 KiB Globals
+               { UserVa = 0x560070400000L; Pages = 64512; Kind = LazyRwNx; InitialBytes = None }                // +252 MiB -> 256 MiB ICData
+               { UserVa = 0x560090020000L; Pages = 65504; Kind = LazyRwNx; InitialBytes = None }                // +255.875 MiB -> 256 MiB NameTable
+               { UserVa = 0x500009000000L; Pages = 61440; Kind = LazyRwNx; InitialBytes = None }                // +240 MiB -> 256 MiB OldGen
+               { UserVa = 0x540000800000L; Pages = 63488; Kind = LazyRwNx; InitialBytes = None }                // +248 MiB -> 256 MiB ShapeTable
+               { UserVa = 0x520000100000L; Pages = 16128; Kind = LazyRwNx; InitialBytes = None }                // +63 MiB -> 64 MiB FuncTable
+               { UserVa = 0x528000200000L; Pages = 32256; Kind = LazyRwNx; InitialBytes = None } |]             // +126 MiB -> 128 MiB FuncTableMeta
         | None -> [||]
     let extraPages = if rjsSeedOpt.IsSome then rjsExtraPages else 0
     match VmProbe.openSessionWithSegments gate media extraSegs extraPages logFn with
@@ -161,6 +167,11 @@ let openSession
             if readGuestI64 sess.Sandbox (0x500000000000L + 408L) = 0L then
                 writeGuestI64 sess.Sandbox (0x500000000000L + 408L) (rjsGlobalsBaseVa + 36864L) |> ignore
                 writeGuestI64 sess.Sandbox (0x500000000000L + 416L) 24576L |> ignore
+            // Match extended lazy OldGen (256 MiB) and NameTable (256 MiB / 16 B = 16,777,216 entries) segments above.
+            if readGuestI64 sess.Sandbox (0x500000000000L + 104L) = 0x500009000000L then
+                writeGuestI64 sess.Sandbox (0x500000000000L + 104L) 0x500018000000L |> ignore
+            if readGuestI64 sess.Sandbox (0x500000000000L + 528L) < 16777216L then
+                writeGuestI64 sess.Sandbox (0x500000000000L + 528L) 16777216L |> ignore
             logFn ("[RJS1] enabled via MemPipe (builtins=" + string seedReq.Builtins.Length + " syms=" + string seedReq.NameSymbols.Length + " worker=" + string workerElf.Length + "B)")
             let mutable workerOpt : MemPipeWorkerSession option = None
             let mutable workerElfRef : byte[] option = Some workerElf
@@ -239,4 +250,51 @@ let openSession
                         w.Close ()
                     | None -> ())
             Ok sess
+
+let private hexDigit (n: int) : char =
+    if n < 10 then char (48 + n) else char (87 + n)
+
+let private i64ToHex (v: int64) : string =
+    let u = uint64 v
+    let mutable started = false
+    let mutable s = ""
+    for shift = 60 downto 0 do
+        if shift % 4 = 0 then
+            let d = int ((u >>> shift) &&& 0xFUL)
+            if d <> 0 || started || shift = 0 then
+                started <- true
+                s <- s + string (hexDigit d)
+    s
+
+/// Dump new guest console output from `ConsoleOutputBase` (ctx+176 / ctx+184) and any
+/// latched `ExceptionValue` (ctx+192). Returns the updated console cursor position.
+let dumpVmConsole (sess: VmProbe.RvmSession) (label: string) (lastPos: int64) (logFn: string -> unit) : int64 =
+    let ctxBase = 0x500000000000L
+    let consoleBase = readGuestI64 sess.Sandbox (ctxBase + 176L)
+    let consolePos = readGuestI64 sess.Sandbox (ctxBase + 184L)
+    let excVal = readGuestI64 sess.Sandbox (ctxBase + 192L)
+    if excVal <> 0L then
+        logFn ("[VM-EXC] " + label + " val=0x" + i64ToHex excVal)
+    if consoleBase <> 0L && consolePos > lastPos then
+        let total = consolePos - lastPos
+        let take = if total > 2048L then 2048 else int total
+        let buf = Array.zeroCreate<byte> take
+        match readGuest sess.Sandbox (consoleBase + lastPos) buf 0 take with
+        | Ok () ->
+            let mutable out = ""
+            for i = 0 to take - 1 do
+                let b = int buf.[i]
+                if b = 10 || b = 13 then
+                    out <- out + " | "
+                elif b = 9 || (b >= 32 && b < 127) then
+                    out <- out + string (char b)
+            if out.Length > 0 then
+                logFn ("[VM-CONSOLE] " + label + " bytes=" + string consolePos + ": " + out)
+            else
+                logFn ("[VM-CONSOLE] " + label + " bytes=" + string consolePos + " (non-ascii)")
+        | Error _ ->
+            logFn ("[VM-CONSOLE] " + label + " read failed pos=" + string consolePos)
+        consolePos
+    else
+        lastPos
 #endif

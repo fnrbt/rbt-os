@@ -131,7 +131,22 @@ let private dualHeadroomPages = 16  // dynamic DualCodeWx headroom (pal-test)
 [<Literal>]
 let private runtimeMainStackPages = 128     // 512 KiB writable main stack (runtime)
 [<Literal>]
-let private runtimeHeapPoolPages = 131072   // 512 MiB anonymous RW/RO/NoAccess pool (runtime)
+let private runtimeMmapArenaBase = 0x600000000000L // 96 TiB (PML4[192..199]) lazy virtual reservation arena (runtime)
+[<Literal>]
+let private runtimeMmapArenaPages = 0x40000000    // 4 TiB virtual arena (0 eager RAM; fits .NET NativeAOT ~51 GiB GC reserve)
+
+let private findRuntimeMmapArenaBase () : int64 =
+    if isAllowedUserVaRange kptrNull runtimeMmapArenaBase runtimeMmapArenaPages then
+        runtimeMmapArenaBase
+    else
+        let mutable found = 0L
+        let mutable slot = 247
+        while slot >= 2 && found = 0L do
+            let candidate = int64 slot <<< 39
+            if isAllowedUserVaRange kptrNull candidate runtimeMmapArenaPages then
+                found <- candidate
+            slot <- slot - 1
+        found
 [<Literal>]
 let private runtimeDualHeadroomPages = 2048 // 8 MiB dynamic DualCodeWx headroom (runtime)
 [<Literal>]
@@ -882,29 +897,39 @@ let private runWithPkgCore
                 nl ()
 
                 let stackPages = if runtimeMode then runtimeMainStackPages else mainStackPages
-                let heapPages = if runtimeMode then runtimeHeapPoolPages else heapPoolPages
+                let heapPages = if runtimeMode then 0 else heapPoolPages
                 let dualPages = if runtimeMode then runtimeDualHeadroomPages else dualHeadroomPages
+                let mmapArenaBase = if runtimeMode then findRuntimeMmapArenaBase () else 0L
+                if runtimeMode then
+                    putS "[PAL-PROBE] mmapArena=0x"
+                    putxL mmapArenaBase
+                    putS " pages="
+                    putd runtimeMmapArenaPages
+                    nl ()
 
                 // Default pal-test mode keeps all 3 probe windows inside the same 2 MiB PD entry
                 // (0x8002000000..0x80021FFFFF):
                 //   mainStackVa = +0x000000 (16 KiB)
                 //   heapPoolVa  = +0x040000 (512 KiB, ends +0x0C0000)
                 //   dualVaBase  = +0x100000 (64 KiB, ends +0x110000)
-                // Runtime mode (musl 1.2.5 + CPython 3.12) leaves 256 MiB above userWindowBase
-                // for large ELF64 binaries and avoids UmSection's aperture (+0x04000000..+0x0C000000):
+                // Runtime mode (musl 1.2.5 + .NET NativeAOT + CPython) reserves 4 TiB lazily in a vacant PML4 window
+                // (default PML4[192..199], 0x6000_0000_0000..0x6400_0000_0000, above 46-bit OVMF identity maps):
                 //   mainStackVa = +0x10000000 (512 KiB, ends +0x10080000)
                 //   dualVaBase  = +0x14400000 (8 MiB, ends +0x14C00000)
                 //   soArenaBase = +0x15000000 (8 * 4 MiB = 32 MiB, ends +0x17000000)
-                //   heapPoolVa  = +0x18000000 (512 MiB across 256 PD entries, ends +0x38000000)
+                //   pipeVa      = +0x18000000 (MemPipe shared ring)
+                //   mmapArena   = 4 TiB LazyRwNx (0 eager RAM)
                 let mainStackVa =
                     if runtimeMode then userWindowBase + 0x10000000L else userWindowBase + 0x2000000L
                 let mainStackTop = mainStackVa + int64 stackPages * pageBytes64 - 16L
                 let heapPoolVa =
-                    if runtimeMode then userWindowBase + 0x18000000L else userWindowBase + 0x2040000L
+                    if runtimeMode then mmapArenaBase else userWindowBase + 0x2040000L
+                let heapArenaPages =
+                    if runtimeMode then runtimeMmapArenaPages else heapPages
                 let dualVaBase =
                     if runtimeMode then userWindowBase + 0x14400000L else userWindowBase + 0x2100000L
                 let soArenaBase = userWindowBase + 0x15000000L
-                let pipeVa = userWindowBase + 0x38400000L
+                let pipeVa = userWindowBase + 0x18000000L
 
                 let mutable overlap = false
                 let mutable elfPages = 0
@@ -913,7 +938,7 @@ let private runWithPkgCore
                     let s = elfSegs.[si]
                     elfPages <- elfPages + s.Pages
                     if rangesOverlap s.UserVa s.Pages mainStackVa stackPages ||
-                       rangesOverlap s.UserVa s.Pages heapPoolVa heapPages ||
+                       rangesOverlap s.UserVa s.Pages heapPoolVa heapArenaPages ||
                        rangesOverlap s.UserVa s.Pages dualVaBase dualPages ||
                        (memPipePages > 0 && rangesOverlap s.UserVa s.Pages pipeVa memPipePages) then
                         overlap <- true
@@ -971,15 +996,10 @@ let private runWithPkgCore
                         let soRwTotalPages = if runtimeMode then soSlotCount * soSlotRwPages else 0
                         let budgetPages =
                             if runtimeMode then
-                                // Reserve page-table (PML4/PDPT/PD/PT) and state-page overhead for multi-PD mappings.
-                                let elfPtPages = (elfPages + 511) / 512 + elfSegs.Length
-                                let stackPtPages = (stackPages + 511) / 512 + 1
-                                let heapPtPages = (heapPages + 511) / 512 + 1
-                                let dualPtPages = (dualPages + 511) / 512 + 1
-                                let soArenaPtPages = soSlotCount * 4
-                                let pipePtPages = if memPipePages > 0 then (memPipePages + 511) / 512 + 2 else 0
-                                let ptAndStateOverhead = 3 + 9 + elfPtPages + stackPtPages + heapPtPages + dualPtPages + soArenaPtPages + pipePtPages
-                                elfPages + stackPages + heapPages + dualPages + memPipePages + soSlotRxPages * 2 + soRwTotalPages + ptAndStateOverhead
+                                // Reserve generous physical cap for demand-paged LazyRwNx + sparse page-table overhead (0 eager RAM).
+                                let physCap = max 131072 (min 393216 (pageFreeCount () * 3 / 4))
+                                let ptAndStateOverhead = 4096
+                                elfPages + stackPages + dualPages + memPipePages + soSlotRxPages * 2 + soRwTotalPages + physCap + ptAndStateOverhead
                             else
                                 elfPages + stackPages + heapPages + dualPages + memPipePages
                         let root = createRootWithThreads budgetPages 1 8
@@ -989,9 +1009,10 @@ let private runWithPkgCore
                             if not isWorker then failCode "bindGate failed" (mapSandboxErr e)
                             Error "bindGate failed"
                         | Ok () ->
+                            let extraHeapSegs = if runtimeMode then 0 else 1
                             let extraSoSegs = if runtimeMode then soSlotCount else 0
                             let extraPipeSegs = if memPipePages > 0 then 1 else 0
-                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 2 + extraSoSegs + extraPipeSegs)
+                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 1 + extraHeapSegs + extraSoSegs + extraPipeSegs)
                             let mutable ai = 0
                             while ai < elfSegs.Length do
                                 allSegs.[ai] <- elfSegs.[ai]
@@ -1002,17 +1023,18 @@ let private runWithPkgCore
                                 Kind = PrivateRwNx
                                 InitialBytes = None
                             }
-                            allSegs.[elfSegs.Length + 1] <- {
-                                UserVa = heapPoolVa
-                                Pages = heapPages
-                                Kind = PrivateRwNx
-                                InitialBytes = None
-                            }
+                            if not runtimeMode then
+                                allSegs.[elfSegs.Length + 1] <- {
+                                    UserVa = heapPoolVa
+                                    Pages = heapPages
+                                    Kind = PrivateRwNx
+                                    InitialBytes = None
+                                }
                             if runtimeMode then
                                 let mutable soIdx = 0
                                 while soIdx < soSlotCount do
                                     let rwVa = soArenaBase + int64 soIdx * soSlotStride + soSlotRxBytes
-                                    allSegs.[elfSegs.Length + 2 + soIdx] <- {
+                                    allSegs.[elfSegs.Length + 1 + extraHeapSegs + soIdx] <- {
                                         UserVa = rwVa
                                         Pages = soSlotRwPages
                                         Kind = PrivateRwNx
@@ -1020,7 +1042,7 @@ let private runWithPkgCore
                                     }
                                     soIdx <- soIdx + 1
                             if memPipePages > 0 then
-                                allSegs.[elfSegs.Length + 2 + extraSoSegs] <- {
+                                allSegs.[elfSegs.Length + 1 + extraHeapSegs + extraSoSegs] <- {
                                     UserVa = pipeVa
                                     Pages = memPipePages
                                     Kind = PrivateRwNx
@@ -1032,12 +1054,14 @@ let private runWithPkgCore
                                 if not isWorker then failCode "UmSandbox.spawn failed" (mapSandboxErr e)
                                 Error "UmSandbox.spawn failed"
                             | Ok sb ->
-                                // Keep heap pool (and runtime soArena RW halves) NoAccess until allocated,
+                                // Keep pal-test heap pool (and runtime soArena RW halves) NoAccess until allocated,
                                 // and downgrade PF_R ELF segments (e.g. .rodata) from initial RW load to ReadOnly.
                                 let mutable initProtErr : SandboxError option =
-                                    match protectPages sb heapPoolVa heapPages NoAccess with
-                                    | Error e -> Some e
-                                    | Ok () -> None
+                                    if runtimeMode then None
+                                    else
+                                        match protectPages sb heapPoolVa heapPages NoAccess with
+                                        | Error e -> Some e
+                                        | Ok () -> None
                                 let mutable roIdx = 0
                                 while roIdx < elfSegs.Length && initProtErr.IsNone do
                                     if elfReadOnly.[roIdx] then
@@ -1112,9 +1136,10 @@ let private runWithPkgCore
                                                     pg <- pg + 1
                                                 initSeg <- initSeg + 1
 
-                                        let poolUsed = Array.zeroCreate<bool> heapPages
-                                        let poolPerms = Array.create heapPages protNoAccess
-                                        let poolEverExec = Array.zeroCreate<bool> heapPages
+                                        let poolUsed = if runtimeMode then [||] else Array.zeroCreate<bool> heapPages
+                                        let poolPerms = if runtimeMode then [||] else Array.create heapPages protNoAccess
+                                        let poolEverExec = if runtimeMode then [||] else Array.zeroCreate<bool> heapPages
+                                        let vmaAllocs = ResizeArray<struct (int64 * int)>() // sorted non-overlapping (va, pages) for runtimeMode
                                         let mutable poolPagesUsed = 0
                                         let soRwUsed = Array.zeroCreate<bool> (soSlotCount * soSlotRwPages)
                                         let soRwPerms = Array.create (soSlotCount * soSlotRwPages) protNoAccess
@@ -1194,6 +1219,7 @@ let private runWithPkgCore
                                         let mutable exitCode = -1L
                                         let mutable lastSyscall = 0L
                                         let mutable faultInfo : (int * int64 * int64) option = None
+                                        let mutable faultRip = 0L
                                         let mutable killedInfo = false
                                         let mutable deadlocked = false
                                         let rngFallback : RngFallback = { Seed = 0UL; Warned = false }
@@ -1251,11 +1277,16 @@ let private runWithPkgCore
                                                 found
 
                                         let lookupPage (va: int64) : PageLookup =
-                                            let poolEnd = heapPoolVa + int64 heapPages * pageBytes64
+                                            let poolEnd = heapPoolVa + int64 heapArenaPages * pageBytes64
                                             let dualEnd = dualVaBase + int64 dualPages * pageBytes64
                                             if va >= heapPoolVa && va < poolEnd then
-                                                let pg = int ((va - heapPoolVa) / pageBytes64)
-                                                { Kind = 1; Perm = poolPerms.[pg]; EverExec = poolEverExec.[pg]; Slot = pg; PageOff = pg }
+                                                if runtimeMode then
+                                                    match queryPagePerm sb va with
+                                                    | None -> notFoundPage
+                                                    | Some p -> { Kind = 6; Perm = permToProt p; EverExec = (p = ExecRead); Slot = 0; PageOff = 0 }
+                                                else
+                                                    let pg = int ((va - heapPoolVa) / pageBytes64)
+                                                    { Kind = 1; Perm = poolPerms.[pg]; EverExec = poolEverExec.[pg]; Slot = pg; PageOff = pg }
                                             elif va >= dualVaBase && va < dualEnd then
                                                 let pg = int ((va - dualVaBase) / pageBytes64)
                                                 if dualPoolStates.[pg] = dualStateFree then
@@ -1642,13 +1673,75 @@ let private runWithPkgCore
                                                             poolPagesUsed <- poolPagesUsed + pageCount
                                                             hintVa
 
+                                        let findVmaHole (pageCount: int) : int64 =
+                                            if mmapArenaBase <= 0L then -1L
+                                            else
+                                                let needBytes = int64 pageCount * pageBytes64
+                                                let arenaEnd = mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64
+                                                let mutable cursor = mmapArenaBase
+                                                let mutable found = -1L
+                                                let mutable i = 0
+                                                while i < vmaAllocs.Count && found < 0L do
+                                                    let struct (vVa, vPages) = vmaAllocs.[i]
+                                                    if cursor + needBytes <= vVa then
+                                                        found <- cursor
+                                                    else
+                                                        let vEnd = vVa + int64 vPages * pageBytes64
+                                                        if vEnd > cursor then cursor <- vEnd
+                                                    i <- i + 1
+                                                if found < 0L && cursor + needBytes <= arenaEnd then
+                                                    found <- cursor
+                                                found
+
+                                        let insertVmaSorted (va: int64) (pageCount: int) : unit =
+                                            let mutable idx = 0
+                                            while idx < vmaAllocs.Count && (let struct (v, _) = vmaAllocs.[idx] in v < va) do
+                                                idx <- idx + 1
+                                            vmaAllocs.Insert (idx, struct (va, pageCount))
+
+                                        let removeVmaRange (va: int64) (pageCount: int) : unit =
+                                            let rEnd = va + int64 pageCount * pageBytes64
+                                            let mutable i = vmaAllocs.Count - 1
+                                            while i >= 0 do
+                                                let struct (vVa, vPages) = vmaAllocs.[i]
+                                                let vEnd = vVa + int64 vPages * pageBytes64
+                                                let ovS = max va vVa
+                                                let ovE = min rEnd vEnd
+                                                if ovS < ovE then
+                                                    let hasL = ovS > vVa
+                                                    let hasR = ovE < vEnd
+                                                    if not hasL && not hasR then
+                                                        vmaAllocs.RemoveAt i
+                                                    elif hasL && hasR then
+                                                        let lPages = int ((ovS - vVa) / pageBytes64)
+                                                        let rPages = int ((vEnd - ovE) / pageBytes64)
+                                                        vmaAllocs.[i] <- struct (vVa, lPages)
+                                                        vmaAllocs.Insert (i + 1, struct (ovE, rPages))
+                                                    elif hasL then
+                                                        let lPages = int ((ovS - vVa) / pageBytes64)
+                                                        vmaAllocs.[i] <- struct (vVa, lPages)
+                                                    else
+                                                        let rPages = int ((vEnd - ovE) / pageBytes64)
+                                                        vmaAllocs.[i] <- struct (ovE, rPages)
+                                                i <- i - 1
+
                                         let allocHeap (pageCount: int) (perm: PagePerm) : int64 =
-                                            if pageCount <= 0 || pageCount > heapPages then
+                                            if pageCount <= 0 || pageCount > heapArenaPages then
                                                 errInval
                                             elif perm = ExecRead then
                                                 match allocDualChecked 0L pageCount with
                                                 | Ok (struct (_, va)) -> va
                                                 | Error err -> err
+                                            elif runtimeMode then
+                                                let va = findVmaHole pageCount
+                                                if va < 0L then errNoMem
+                                                else
+                                                    match allocVirtualRegion sb va pageCount perm with
+                                                    | Error e -> mapSandboxErr e
+                                                    | Ok _ ->
+                                                        insertVmaSorted va pageCount
+                                                        poolPagesUsed <- poolPagesUsed + pageCount
+                                                        va
                                             else
                                                 let mutable found = -1
                                                 let mutable start = 0
@@ -1682,55 +1775,66 @@ let private runWithPkgCore
                                             if pageCount <= 0 || (userVa &&& 4095L) <> 0L then
                                                 errInval
                                             else
-                                                let poolEnd = heapPoolVa + int64 heapPages * pageBytes64
+                                                let poolEnd = heapPoolVa + int64 heapArenaPages * pageBytes64
                                                 if userVa >= heapPoolVa && userVa < poolEnd then
-                                                    let start = int ((userVa - heapPoolVa) / pageBytes64)
-                                                    if start < 0 || start + pageCount > heapPages then
-                                                        errInval
-                                                    else
-                                                        let mutable errCode = 0L
-                                                        let mutable k = 0
-                                                        while k < pageCount && errCode = 0L do
-                                                            if not poolUsed.[start + k] then
-                                                                errCode <- errInval
-                                                            elif poolEverExec.[start + k] then
-                                                                errCode <- errAcces
-                                                            k <- k + 1
-                                                        if errCode <> 0L then
-                                                            errCode
+                                                    if runtimeMode then
+                                                        if int64 pageCount > (poolEnd - userVa) / pageBytes64 then
+                                                            errInval
                                                         else
-                                                            // Scrub contents before releasing anonymous heap pages back to NoAccess.
-                                                            let mutable scrubErr = 0L
-                                                            let mutable s = 0
-                                                            while s < pageCount && scrubErr = 0L do
-                                                                let pVa = userVa + int64 s * pageBytes64
-                                                                let needTmpRw = poolPerms.[start + s] <> protReadWrite
-                                                                let prepOk =
-                                                                    if needTmpRw then
-                                                                        match protectPages sb pVa 1 ReadWrite with
-                                                                        | Ok () -> true
-                                                                        | Error e ->
-                                                                            scrubErr <- mapSandboxErr e
-                                                                            false
-                                                                    else true
-                                                                if prepOk then
-                                                                    match writeGuest sb pVa zeroPageBuf 0 4096 with
-                                                                    | Ok () -> ()
-                                                                    | Error e -> scrubErr <- mapSandboxErr e
-                                                                s <- s + 1
-                                                            if scrubErr <> 0L then
-                                                                scrubErr
+                                                            match freeVirtualRegion sb userVa pageCount with
+                                                            | Error e -> mapSandboxErr e
+                                                            | Ok () ->
+                                                                removeVmaRange userVa pageCount
+                                                                poolPagesUsed <- poolPagesUsed - pageCount
+                                                                0L
+                                                    else
+                                                        let start = int ((userVa - heapPoolVa) / pageBytes64)
+                                                        if start < 0 || start + pageCount > heapPages then
+                                                            errInval
+                                                        else
+                                                            let mutable errCode = 0L
+                                                            let mutable k = 0
+                                                            while k < pageCount && errCode = 0L do
+                                                                if not poolUsed.[start + k] then
+                                                                    errCode <- errInval
+                                                                elif poolEverExec.[start + k] then
+                                                                    errCode <- errAcces
+                                                                k <- k + 1
+                                                            if errCode <> 0L then
+                                                                errCode
                                                             else
-                                                                match protectPages sb userVa pageCount NoAccess with
-                                                                | Error e -> mapSandboxErr e
-                                                                | Ok () ->
-                                                                    let mutable j = 0
-                                                                    while j < pageCount do
-                                                                        poolUsed.[start + j] <- false
-                                                                        poolPerms.[start + j] <- protNoAccess
-                                                                        j <- j + 1
-                                                                    poolPagesUsed <- poolPagesUsed - pageCount
-                                                                    0L
+                                                                // Scrub contents before releasing anonymous heap pages back to NoAccess.
+                                                                let mutable scrubErr = 0L
+                                                                let mutable s = 0
+                                                                while s < pageCount && scrubErr = 0L do
+                                                                    let pVa = userVa + int64 s * pageBytes64
+                                                                    let needTmpRw = poolPerms.[start + s] <> protReadWrite
+                                                                    let prepOk =
+                                                                        if needTmpRw then
+                                                                            match protectPages sb pVa 1 ReadWrite with
+                                                                            | Ok () -> true
+                                                                            | Error e ->
+                                                                                scrubErr <- mapSandboxErr e
+                                                                                false
+                                                                        else true
+                                                                    if prepOk then
+                                                                        match writeGuest sb pVa zeroPageBuf 0 4096 with
+                                                                        | Ok () -> ()
+                                                                        | Error e -> scrubErr <- mapSandboxErr e
+                                                                    s <- s + 1
+                                                                if scrubErr <> 0L then
+                                                                    scrubErr
+                                                                else
+                                                                    match protectPages sb userVa pageCount NoAccess with
+                                                                    | Error e -> mapSandboxErr e
+                                                                    | Ok () ->
+                                                                        let mutable j = 0
+                                                                        while j < pageCount do
+                                                                            poolUsed.[start + j] <- false
+                                                                            poolPerms.[start + j] <- protNoAccess
+                                                                            j <- j + 1
+                                                                        poolPagesUsed <- poolPagesUsed - pageCount
+                                                                        0L
                                                 else
                                                     let struct (rwSlot, rwPg) = findSoRwSlot userVa
                                                     if rwSlot >= 0 then
@@ -1842,45 +1946,54 @@ let private runWithPkgCore
                                                     match protToPerm rdx with
                                                     | None -> errInval
                                                     | Some perm ->
-                                                        if rsi <= 0L || rsi > int64 heapPages then errInval
+                                                        if rsi <= 0L || rsi > int64 heapArenaPages then errInval
                                                         elif runtimeMode && rdi <> 0L then
                                                             let struct (rwSlot, _) = findSoRwSlot rdi
                                                             if rwSlot >= 0 then allocSoRwAt rdi (int rsi) perm
                                                             else allocHeap (int rsi) perm
                                                         else allocHeap (int rsi) perm
                                                 elif rax = sysFreePages then
-                                                    if rsi <= 0L || rsi > int64 (max heapPages dualPages) then errInval
+                                                    if rsi <= 0L || rsi > int64 (max heapArenaPages dualPages) then errInval
                                                     else freeHeap rdi (int rsi)
                                                 elif rax = sysProtectPages then
                                                     match protToPerm rdx with
                                                     | None -> errInval
                                                     | Some perm ->
-                                                        let maxProtPages = int64 (heapPages + dualPages)
+                                                        let maxProtPages = int64 (heapArenaPages + dualPages)
                                                         if rsi <= 0L || rsi > maxProtPages || (rdi &&& 4095L) <> 0L then
                                                             errInval
                                                         elif r10 <> 0L && (((r10 &&& 3L) <> 0L) || not (isWritableUserSpan r10 4L)) then
                                                             if r10 <> 0L && (r10 &&& 3L) <> 0L then errInval else errAcces
                                                         else
                                                             let pageCount = int rsi
+                                                            let rangeEnd = rdi + int64 pageCount * pageBytes64
+                                                            let isLazyArenaRange =
+                                                                runtimeMode && mmapArenaBase > 0L && rdi >= mmapArenaBase && rangeEnd <= mmapArenaBase + int64 runtimeMmapArenaPages * pageBytes64
                                                             let mutable valErr = 0L
                                                             let mutable oldProt = protNoAccess
-                                                            let mutable p = 0
-                                                            while p < pageCount && valErr = 0L do
-                                                                let pVa = rdi + int64 p * pageBytes64
-                                                                let info = lookupPage pVa
-                                                                if info.Kind = 0 then
-                                                                    valErr <- errInval
-                                                                elif info.Kind = 2 && dualPoolStates.[info.Slot] = dualStateRecycled then
+                                                            if isLazyArenaRange then
+                                                                match queryPagePerm sb rdi with
+                                                                | None -> valErr <- errInval
+                                                                | Some p0 -> oldProt <- permToProt p0
+                                                                if valErr = 0L && perm = ExecRead then
                                                                     valErr <- errAcces
-                                                                elif perm = ReadWrite && (info.Kind = 2 || info.Kind = 5 || info.EverExec) then
-                                                                    valErr <- errAcces
-                                                                else
-                                                                    if p = 0 then oldProt <- info.Perm
-                                                                p <- p + 1
+                                                            else
+                                                                let mutable p = 0
+                                                                while p < pageCount && valErr = 0L do
+                                                                    let pVa = rdi + int64 p * pageBytes64
+                                                                    let info = lookupPage pVa
+                                                                    if info.Kind = 0 then
+                                                                        valErr <- errInval
+                                                                    elif info.Kind = 2 && dualPoolStates.[info.Slot] = dualStateRecycled then
+                                                                        valErr <- errAcces
+                                                                    elif perm = ReadWrite && (info.Kind = 2 || info.Kind = 5 || info.EverExec) then
+                                                                        valErr <- errAcces
+                                                                    else
+                                                                        if p = 0 then oldProt <- info.Perm
+                                                                    p <- p + 1
                                                             if valErr <> 0L then
                                                                 valErr
                                                             else
-                                                                let rangeEnd = rdi + int64 pageCount * pageBytes64
                                                                 let outOverlaps =
                                                                     r10 <> 0L && r10 < rangeEnd && (r10 + 4L) > rdi
                                                                 let oldBuf = Array.zeroCreate<byte> 4
@@ -1906,27 +2019,28 @@ let private runWithPkgCore
                                                                         if postWriteErr <> 0L then
                                                                             postWriteErr
                                                                         else
-                                                                            let newProt = permToProt perm
-                                                                            let mutable u = 0
-                                                                            while u < pageCount do
-                                                                                let uVa = rdi + int64 u * pageBytes64
-                                                                                let uInfo = lookupPage uVa
-                                                                                if uInfo.Kind = 1 then
-                                                                                    poolPerms.[uInfo.Slot] <- newProt
-                                                                                    if perm = ExecRead then
-                                                                                        poolEverExec.[uInfo.Slot] <- true
-                                                                                elif uInfo.Kind = 2 then
-                                                                                    dualPoolPerms.[uInfo.Slot] <- newProt
-                                                                                elif uInfo.Kind = 4 then
-                                                                                    soRwPerms.[uInfo.Slot] <- newProt
-                                                                                    if perm = ExecRead then
-                                                                                        soRwEverExec.[uInfo.Slot] <- true
-                                                                                elif uInfo.Kind = 3 && trackStaticPerPage then
-                                                                                    let idx = staticPermBase.[uInfo.Slot] + uInfo.PageOff
-                                                                                    staticPagePerms.[idx] <- newProt
-                                                                                    if perm = ExecRead then
-                                                                                        staticPageExec.[idx] <- true
-                                                                                u <- u + 1
+                                                                            if not isLazyArenaRange then
+                                                                                let newProt = permToProt perm
+                                                                                let mutable u = 0
+                                                                                while u < pageCount do
+                                                                                    let uVa = rdi + int64 u * pageBytes64
+                                                                                    let uInfo = lookupPage uVa
+                                                                                    if uInfo.Kind = 1 then
+                                                                                        poolPerms.[uInfo.Slot] <- newProt
+                                                                                        if perm = ExecRead then
+                                                                                            poolEverExec.[uInfo.Slot] <- true
+                                                                                    elif uInfo.Kind = 2 then
+                                                                                        dualPoolPerms.[uInfo.Slot] <- newProt
+                                                                                    elif uInfo.Kind = 4 then
+                                                                                        soRwPerms.[uInfo.Slot] <- newProt
+                                                                                        if perm = ExecRead then
+                                                                                            soRwEverExec.[uInfo.Slot] <- true
+                                                                                    elif uInfo.Kind = 3 && trackStaticPerPage then
+                                                                                        let idx = staticPermBase.[uInfo.Slot] + uInfo.PageOff
+                                                                                        staticPagePerms.[idx] <- newProt
+                                                                                        if perm = ExecRead then
+                                                                                            staticPageExec.[idx] <- true
+                                                                                    u <- u + 1
                                                                             if r10 <> 0L then
                                                                                 sawOldProtReturned <- true
                                                                             if sb.InFaultUpcall then
@@ -2779,6 +2893,7 @@ let private runWithPkgCore
                                                             guestExited <- true
                                                             exitCode <- code
                                                     | Faulted (vec, err, cr2) ->
+                                                        faultRip <- if th.HwState <> kptrNull then kRd64 th.HwState 128<bytes> else 0L
                                                         faultInfo <- Some (vec, err, cr2)
                                                     | Killed ->
                                                         killedInfo <- true
@@ -2868,7 +2983,7 @@ let private runWithPkgCore
                                                                 else
                                                                     match faultInfo with
                                                                     | Some (vec, err, cr2) ->
-                                                                        Error ("worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2)
+                                                                        Error ("worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
                                                                     | None when guestExited ->
                                                                         Error ("worker exited code=" + string exitCode)
                                                                     | None when killedInfo ->
@@ -2910,7 +3025,7 @@ let private runWithPkgCore
                                                             else
                                                                 match faultInfo with
                                                                 | Some (vec, err, cr2) ->
-                                                                    Error ("worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2)
+                                                                    Error ("worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2 + " rip=" + string faultRip + " lastSys=" + string lastSyscall)
                                                                 | None when guestExited ->
                                                                     Error ("worker exited code=" + string exitCode)
                                                                 | None when killedInfo ->

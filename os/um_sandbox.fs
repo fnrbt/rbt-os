@@ -152,6 +152,7 @@ type SegmentKind =
     | CodeRx
     | DualCodeWx
     | PrivateRwNx
+    | LazyRwNx
 
 /// Per-page protection states (strictly no RWX).
 type PagePerm =
@@ -312,8 +313,12 @@ type Region = {
     mutable Kind: SegmentKind
     IsImplicitStack: bool
     Perms: PagePerm[]
+    mutable DefaultPerm: PagePerm
+    SparsePerms: ResizeArray<struct (int * int * PagePerm)>
+    mutable CommittedPages: int
 #if HOST_TEST
     HostPages: byte[][]
+    LazyHostPages: ResizeArray<struct (int * byte[])>
 #else
     Frames: KPtr[]
 #endif
@@ -623,9 +628,12 @@ let private reapSandboxPages (sb: Sandbox) : int =
         sb.LiveThreadCount <- 0
 #if HOST_TEST
         for i = 0 to sb.Regions.Count - 1 do
-            let pages = sb.Regions.[i].HostPages
+            let r = sb.Regions.[i]
+            let pages = r.HostPages
             for p = 0 to pages.Length - 1 do
                 pages.[p] <- [||]
+            r.LazyHostPages.Clear()
+            r.CommittedPages <- 0
 #else
         if sb.Root <> kptrNull then
             // releaseUserPages skips non-present 0x400L (NoAccess) leaves; free those frames explicitly first.
@@ -635,6 +643,7 @@ let private reapSandboxPages (sb: Sandbox) : int =
                     if r.Perms.[p] = NoAccess && r.Frames.[p] <> kptrNull then
                         pageFreeK r.Frames.[p]
                         r.Frames.[p] <- kptrNull
+                r.CommittedPages <- 0
             umFreeUserTable sb.Root 4
             sb.Root <- kptrNull
         if sb.State <> kptrNull then
@@ -837,7 +846,7 @@ let private rangesOverlap (aStart: int64) (aPages: int) (bStart: int64) (bPages:
 let private defaultPermForKind (kind: SegmentKind) : PagePerm =
     match kind with
     | CodeRx | DualCodeWx -> ExecRead
-    | PrivateRwNx -> ReadWrite
+    | PrivateRwNx | LazyRwNx -> ReadWrite
 
 let private pteFlagsForPerm (perm: PagePerm) : int64 =
     match perm with
@@ -850,10 +859,230 @@ let private regionPteFlags (kind: SegmentKind) : int64 =
     match kind with
     | CodeRx -> rxPteFlags
     | DualCodeWx -> rxPteFlags
-    | PrivateRwNx -> rwNxPteFlags
+    | PrivateRwNx | LazyRwNx -> rwNxPteFlags
 
-/// Return the effective guest PTE flags for a region kind (5L for RX/DualCodeWx, umNx ||| 7L for PrivateRwNx).
+/// Return the effective guest PTE flags for a region kind (5L for RX/DualCodeWx, umNx ||| 7L for PrivateRwNx/LazyRwNx).
 let pteFlagsForKind (kind: SegmentKind) : int64 = regionPteFlags kind
+
+// ---- LazyRwNx sparse permission & demand-paging helpers --------------------
+
+let private regionPermAt (r: Region) (pg: int) : PagePerm =
+    if r.Kind <> LazyRwNx then r.Perms.[pg]
+    else
+        let sp = r.SparsePerms
+        let mutable lo = 0
+        let mutable hi = sp.Count - 1
+        let mutable found = r.DefaultPerm
+        while lo <= hi do
+            let mid = (lo + hi) >>> 1
+            let struct (s, c, p) = sp.[mid]
+            if pg < s then hi <- mid - 1
+            elif pg >= s + c then lo <- mid + 1
+            else
+                found <- p
+                lo <- hi + 1
+        found
+
+let private setLazyPermRange (r: Region) (startPg: int) (count: int) (perm: PagePerm) : unit =
+    if count > 0 then
+        let endPg = startPg + count
+        let sp = r.SparsePerms
+        let updated = ResizeArray<struct (int * int * PagePerm)>(sp.Count + 2)
+        let mutable inserted = false
+        let push (s: int) (c: int) (p: PagePerm) =
+            if c > 0 && p <> r.DefaultPerm then
+                if updated.Count > 0 then
+                    let lastIdx = updated.Count - 1
+                    let struct (ls, lc, lp) = updated.[lastIdx]
+                    if lp = p && ls + lc = s then
+                        updated.[lastIdx] <- struct (ls, lc + c, lp)
+                    else
+                        updated.Add (struct (s, c, p))
+                else
+                    updated.Add (struct (s, c, p))
+        for i = 0 to sp.Count - 1 do
+            let struct (s, c, p) = sp.[i]
+            let e = s + c
+            if e <= startPg then
+                push s c p
+            elif s >= endPg then
+                if not inserted then
+                    push startPg count perm
+                    inserted <- true
+                push s c p
+            else
+                if s < startPg then
+                    push s (startPg - s) p
+                if not inserted then
+                    push startPg count perm
+                    inserted <- true
+                if e > endPg then
+                    push endPg (e - endPg) p
+        if not inserted then
+            push startPg count perm
+        sp.Clear()
+        for i = 0 to updated.Count - 1 do
+            sp.Add updated.[i]
+
+let private copySparseSubrange (src: Region) (offsetPg: int) (countPg: int) : ResizeArray<struct (int * int * PagePerm)> =
+    let out = ResizeArray<struct (int * int * PagePerm)>()
+    let endPg = offsetPg + countPg
+    for i = 0 to src.SparsePerms.Count - 1 do
+        let struct (s, c, p) = src.SparsePerms.[i]
+        let ovS = max s offsetPg
+        let ovE = min (s + c) endPg
+        if ovS < ovE then
+            out.Add (struct (ovS - offsetPg, ovE - ovS, p))
+    out
+
+let private lazyRegionNew (userVa: int64) (pages: int) (defaultPerm: PagePerm) : Region =
+    {
+        UserVa = userVa
+        Pages = pages
+        Kind = LazyRwNx
+        IsImplicitStack = false
+        Perms = [||]
+        DefaultPerm = defaultPerm
+        SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+        CommittedPages = 0
+#if HOST_TEST
+        HostPages = [||]
+        LazyHostPages = ResizeArray<struct (int * byte[])>()
+#else
+        Frames = [||]
+#endif
+    }
+
+#if HOST_TEST
+let private findLazyHostPage (r: Region) (pg: int) : int =
+    let arr = r.LazyHostPages
+    let mutable found = -1
+    let mutable i = 0
+    while i < arr.Count && found < 0 do
+        let struct (p, _) = arr.[i]
+        if p = pg then found <- i
+        i <- i + 1
+    found
+
+let private commitLazyPage (sb: Sandbox) (r: Region) (pg: int) : Result<unit, SandboxError> =
+    let perm = regionPermAt r pg
+    if perm = NoAccess || perm = ExecRead then Error Denied
+    elif findLazyHostPage r pg >= 0 then Ok ()
+    elif sb.Owner.UsedPages >= sb.Owner.MemBudgetPages then Error BudgetExceeded
+    else
+        r.LazyHostPages.Add (struct (pg, Array.zeroCreate<byte> pageSize))
+        r.CommittedPages <- r.CommittedPages + 1
+        sb.PageCount <- sb.PageCount + 1
+        sb.Owner.UsedPages <- sb.Owner.UsedPages + 1
+        Ok ()
+
+let private uncommitLazyRange (sb: Sandbox) (r: Region) (startPg: int) (count: int) : unit =
+    let endPg = startPg + count
+    let arr = r.LazyHostPages
+    let mutable freed = 0
+    let mutable i = arr.Count - 1
+    while i >= 0 do
+        let struct (pg, _) = arr.[i]
+        if pg >= startPg && pg < endPg then
+            arr.RemoveAt i
+            freed <- freed + 1
+        i <- i - 1
+    if freed > 0 then
+        r.CommittedPages <- r.CommittedPages - freed
+        sb.PageCount <- sb.PageCount - freed
+        if sb.Owner.Active then
+            sb.Owner.UsedPages <- sb.Owner.UsedPages - freed
+#else
+let private lazyLeafKva (sb: Sandbox) (r: Region) (pg: int) : KPtr =
+    if sb.Root = kptrNull then kptrNull
+    else
+        let va = (r.UserVa + int64 pg * pageSize64) * 1L<userva>
+        let slot = umLeafSlot sb.Root va
+        if slot = kptrNull then kptrNull
+        else
+            let pte = kRd64 slot 0<bytes>
+            if pte &&& 1L = 0L then kptrNull
+            else kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))
+
+let private commitLazyPage (sb: Sandbox) (r: Region) (pg: int) : Result<unit, SandboxError> =
+    let perm = regionPermAt r pg
+    if perm = NoAccess || perm = ExecRead then Error Denied
+    elif sb.Root = kptrNull then Error BackendError
+    else
+        let va = (r.UserVa + int64 pg * pageSize64) * 1L<userva>
+        let slot = umLeafSlot sb.Root va
+        if slot <> kptrNull && (kRd64 slot 0<bytes> &&& 1L) <> 0L then Ok ()
+        elif sb.Owner.UsedPages >= sb.Owner.MemBudgetPages then Error BudgetExceeded
+        else
+            let page = umTryNewPage ()
+            if page = kptrNull then Error BackendError
+            elif not (umTryMapUserPage sb.Root va (paddrOfKva page) (pteFlagsForPerm perm)) then
+                pageFreeK page
+                Error BackendError
+            else
+                r.CommittedPages <- r.CommittedPages + 1
+                sb.PageCount <- sb.PageCount + 1
+                sb.Owner.UsedPages <- sb.Owner.UsedPages + 1
+                Ok ()
+
+let private walkLazyLeaves (root: KPtr) (startVa: int64) (endVa: int64) (mode: int) (newFlags: int64) : int =
+    // mode: 0 = count only, 1 = uncommit & free, 2 = update flags on present leaves
+    let mutable count = 0
+    if root <> kptrNull && startVa < endVa then
+        let mutable curVa = startVa
+        while curVa < endVa do
+            let pml4i = int ((curVa >>> 39) &&& 0x1FFL)
+            let pml4e = kRd64 root ((pml4i * 8) * 1<bytes>)
+            if pml4e &&& 1L = 0L || pml4e &&& 4L = 0L then
+                let nextPml4 = ((curVa >>> 39) + 1L) <<< 39
+                curVa <- if nextPml4 < endVa then nextPml4 else endVa
+            else
+                let pdpt = kvaOfPaddr (paddrOf (pml4e &&& umPageAddressMask))
+                let pdpti = int ((curVa >>> 30) &&& 0x1FFL)
+                let pdpte = kRd64 pdpt ((pdpti * 8) * 1<bytes>)
+                if pdpte &&& 1L = 0L || pdpte &&& 0x80L <> 0L || pdpte &&& 4L = 0L then
+                    let nextPdpt = ((curVa >>> 30) + 1L) <<< 30
+                    curVa <- if nextPdpt < endVa then nextPdpt else endVa
+                else
+                    let pd = kvaOfPaddr (paddrOf (pdpte &&& umPageAddressMask))
+                    let pdi = int ((curVa >>> 21) &&& 0x1FFL)
+                    let pde = kRd64 pd ((pdi * 8) * 1<bytes>)
+                    if pde &&& 1L = 0L || pde &&& 0x80L <> 0L || pde &&& 4L = 0L then
+                        let nextPd = ((curVa >>> 21) + 1L) <<< 21
+                        curVa <- if nextPd < endVa then nextPd else endVa
+                    else
+                        let pt = kvaOfPaddr (paddrOf (pde &&& umPageAddressMask))
+                        let pti = int ((curVa >>> 12) &&& 0x1FFL)
+                        let ptEndVa = min endVa (((curVa >>> 21) + 1L) <<< 21)
+                        let ptiEnd = pti + int ((ptEndVa - curVa) / pageSize64)
+                        let mutable k = pti
+                        while k < ptiEnd do
+                            let off = (k * 8) * 1<bytes>
+                            let pte = kRd64 pt off
+                            if pte &&& 1L <> 0L && pte &&& umLoan = 0L then
+                                if mode = 1 then
+                                    let frame = kvaOfPaddr (paddrOf (pte &&& umPageAddressMask))
+                                    kWr64 pt off 0L
+                                    pageFreeK frame
+                                elif mode = 2 then
+                                    let phys = pte &&& umPageAddressMask
+                                    kWr64 pt off (phys ||| newFlags)
+                                count <- count + 1
+                            k <- k + 1
+                        curVa <- ptEndVa
+    count
+
+let private uncommitLazyRange (sb: Sandbox) (r: Region) (startPg: int) (count: int) : unit =
+    if sb.Root <> kptrNull && r.CommittedPages > 0 && count > 0 then
+        let startVa = r.UserVa + int64 startPg * pageSize64
+        let endVa = startVa + int64 count * pageSize64
+        let freed = walkLazyLeaves sb.Root startVa endVa 1 0L
+        if freed > 0 then
+            r.CommittedPages <- r.CommittedPages - freed
+            sb.PageCount <- sb.PageCount - freed
+            if sb.Owner.Active then
+                sb.Owner.UsedPages <- sb.Owner.UsedPages - freed
+#endif
 
 let private isAllowedForSandbox (sb: Sandbox) (userVa: int64) (pages: int) : bool =
 #if HOST_TEST
@@ -893,10 +1122,11 @@ let private validateSpawnSpec
             elif not (isAllowedAtRoot seg.UserVa seg.Pages) then
                 okErr <- Some InvalidAddress
             else
-                // Check InitialBytes length fits inside segment.
+                // Check InitialBytes length fits inside segment (LazyRwNx must have None).
                 let byteCap = int64 seg.Pages * pageSize64
-                match seg.InitialBytes with
-                | Some init when int64 init.Length > byteCap -> okErr <- Some InvalidSegment
+                match seg.Kind, seg.InitialBytes with
+                | LazyRwNx, Some _ -> okErr <- Some InvalidSegment
+                | _, Some init when int64 init.Length > byteCap -> okErr <- Some InvalidSegment
                 | _ -> ()
                 // Check overlap against all earlier segments.
                 if okErr = None then
@@ -909,15 +1139,15 @@ let private validateSpawnSpec
                 if okErr = None && rangesOverlap seg.UserVa seg.Pages stackVa 1 then
                     match seg.Kind with
                     | PrivateRwNx -> stackCovered <- true
-                    | CodeRx | DualCodeWx -> okErr <- Some InvalidSegment
+                    | CodeRx | DualCodeWx | LazyRwNx -> okErr <- Some InvalidSegment
                 // Check whether entryVa falls inside an executable segment.
                 if okErr = None then
                     let segEnd = seg.UserVa + int64 seg.Pages * pageSize64
                     if entryVa >= seg.UserVa && entryVa < segEnd then
                         match seg.Kind with
                         | CodeRx | DualCodeWx -> hasEntry <- true
-                        | PrivateRwNx -> okErr <- Some InvalidAddress
-                if okErr = None then
+                        | PrivateRwNx | LazyRwNx -> okErr <- Some InvalidAddress
+                if okErr = None && seg.Kind <> LazyRwNx then
                     segPages <- segPages + seg.Pages
             i <- i + 1
         match okErr with
@@ -947,25 +1177,32 @@ let spawn
                 let regions = ResizeArray<Region>()
                 for i = 0 to segments.Length - 1 do
                     let spec = segments.[i]
-                    let hostPages = Array.init spec.Pages (fun _ -> Array.zeroCreate<byte> pageSize)
-                    match spec.InitialBytes with
-                    | Some init ->
-                        let mutable copied = 0
-                        while copied < init.Length do
-                            let p = copied / pageSize
-                            let within = copied % pageSize
-                            let chunk = min (init.Length - copied) (pageSize - within)
-                            Array.blit init copied hostPages.[p] within chunk
-                            copied <- copied + chunk
-                    | None -> ()
-                    regions.Add {
-                        UserVa = spec.UserVa
-                        Pages = spec.Pages
-                        Kind = spec.Kind
-                        IsImplicitStack = false
-                        Perms = Array.create spec.Pages (defaultPermForKind spec.Kind)
-                        HostPages = hostPages
-                    }
+                    if spec.Kind = LazyRwNx then
+                        regions.Add (lazyRegionNew spec.UserVa spec.Pages ReadWrite)
+                    else
+                        let hostPages = Array.init spec.Pages (fun _ -> Array.zeroCreate<byte> pageSize)
+                        match spec.InitialBytes with
+                        | Some init ->
+                            let mutable copied = 0
+                            while copied < init.Length do
+                                let p = copied / pageSize
+                                let within = copied % pageSize
+                                let chunk = min (init.Length - copied) (pageSize - within)
+                                Array.blit init copied hostPages.[p] within chunk
+                                copied <- copied + chunk
+                        | None -> ()
+                        regions.Add {
+                            UserVa = spec.UserVa
+                            Pages = spec.Pages
+                            Kind = spec.Kind
+                            IsImplicitStack = false
+                            Perms = Array.create spec.Pages (defaultPermForKind spec.Kind)
+                            DefaultPerm = defaultPermForKind spec.Kind
+                            SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+                            CommittedPages = 0
+                            HostPages = hostPages
+                            LazyHostPages = ResizeArray<struct (int * byte[])>()
+                        }
                 if not stackCovered then
                     regions.Add {
                         UserVa = stackVa
@@ -973,7 +1210,11 @@ let spawn
                         Kind = PrivateRwNx
                         IsImplicitStack = true
                         Perms = [| ReadWrite |]
+                        DefaultPerm = ReadWrite
+                        SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+                        CommittedPages = 0
                         HostPages = [| Array.zeroCreate<byte> pageSize |]
+                        LazyHostPages = ResizeArray<struct (int * byte[])>()
                     }
                 let sb = {
                     Generation = 1L
@@ -1011,42 +1252,48 @@ let spawn
                         let mutable i = 0
                         while ok && i < segments.Length do
                             let spec = segments.[i]
-                            let flags = regionPteFlags spec.Kind
-                            let frames = Array.create spec.Pages kptrNull
-                            let mutable p = 0
-                            while ok && p < spec.Pages do
-                                let page = umTryNewPage ()
-                                if page = kptrNull then
-                                    ok <- false
-                                else
-                                    let va = (spec.UserVa + int64 p * pageSize64) * 1L<userva>
-                                    if not (umTryMapUserPage root va (paddrOfKva page) flags) then
-                                        pageFreeK page
+                            if spec.Kind = LazyRwNx then
+                                regions.Add (lazyRegionNew spec.UserVa spec.Pages ReadWrite)
+                            else
+                                let flags = regionPteFlags spec.Kind
+                                let frames = Array.create spec.Pages kptrNull
+                                let mutable p = 0
+                                while ok && p < spec.Pages do
+                                    let page = umTryNewPage ()
+                                    if page = kptrNull then
                                         ok <- false
                                     else
-                                        frames.[p] <- page
-                                        p <- p + 1
-                            if ok then
-                                match spec.InitialBytes with
-                                | Some init ->
-                                    let mutable copied = 0
-                                    while copied < init.Length do
-                                        let pg = copied / pageSize
-                                        let within = copied % pageSize
-                                        let chunk = min (init.Length - copied) (pageSize - within)
-                                        let dst = frames.[pg]
-                                        for k = 0 to chunk - 1 do
-                                            kWr8 dst ((within + k) * 1<bytes>) (int init.[copied + k])
-                                        copied <- copied + chunk
-                                | None -> ()
-                                regions.Add {
-                                    UserVa = spec.UserVa
-                                    Pages = spec.Pages
-                                    Kind = spec.Kind
-                                    IsImplicitStack = false
-                                    Perms = Array.create spec.Pages (defaultPermForKind spec.Kind)
-                                    Frames = frames
-                                }
+                                        let va = (spec.UserVa + int64 p * pageSize64) * 1L<userva>
+                                        if not (umTryMapUserPage root va (paddrOfKva page) flags) then
+                                            pageFreeK page
+                                            ok <- false
+                                        else
+                                            frames.[p] <- page
+                                            p <- p + 1
+                                if ok then
+                                    match spec.InitialBytes with
+                                    | Some init ->
+                                        let mutable copied = 0
+                                        while copied < init.Length do
+                                            let pg = copied / pageSize
+                                            let within = copied % pageSize
+                                            let chunk = min (init.Length - copied) (pageSize - within)
+                                            let dst = frames.[pg]
+                                            for k = 0 to chunk - 1 do
+                                                kWr8 dst ((within + k) * 1<bytes>) (int init.[copied + k])
+                                            copied <- copied + chunk
+                                    | None -> ()
+                                    regions.Add {
+                                        UserVa = spec.UserVa
+                                        Pages = spec.Pages
+                                        Kind = spec.Kind
+                                        IsImplicitStack = false
+                                        Perms = Array.create spec.Pages (defaultPermForKind spec.Kind)
+                                        DefaultPerm = defaultPermForKind spec.Kind
+                                        SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+                                        CommittedPages = 0
+                                        Frames = frames
+                                    }
                             i <- i + 1
                         if ok && not stackCovered then
                             let stackPage = umTryNewPage ()
@@ -1062,6 +1309,9 @@ let spawn
                                     Kind = PrivateRwNx
                                     IsImplicitStack = true
                                     Perms = [| ReadWrite |]
+                                    DefaultPerm = ReadWrite
+                                    SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+                                    CommittedPages = 0
                                     Frames = [| stackPage |]
                                 }
                         if not ok then
@@ -1117,7 +1367,7 @@ let private isExecutableVa (sb: Sandbox) (userVa: int64) : bool =
     else
         let r = sb.Regions.[rIdx]
         let pg = int ((userVa - r.UserVa) / pageSize64)
-        r.Perms.[pg] = ExecRead
+        regionPermAt r pg = ExecRead
 
 let private isWritableVa (sb: Sandbox) (userVa: int64) : bool =
     let rIdx = findRegionForVa sb userVa
@@ -1125,7 +1375,18 @@ let private isWritableVa (sb: Sandbox) (userVa: int64) : bool =
     else
         let r = sb.Regions.[rIdx]
         let pg = int ((userVa - r.UserVa) / pageSize64)
-        r.Kind = PrivateRwNx && r.Perms.[pg] = ReadWrite
+        (r.Kind = PrivateRwNx || r.Kind = LazyRwNx) && regionPermAt r pg = ReadWrite
+
+/// Query the current per-page permission at `userVa` without allocating or committing pages.
+let queryPagePerm (sb: Sandbox) (userVa: int64) : PagePerm option =
+    if not sb.Alive then None
+    else
+        let rIdx = findRegionForVa sb userVa
+        if rIdx < 0 then None
+        else
+            let r = sb.Regions.[rIdx]
+            let pg = int ((userVa - r.UserVa) / pageSize64)
+            Some (regionPermAt r pg)
 
 let private validateGuestRange (sb: Sandbox) (userVa: int64) (len: int) (requireWritable: bool) : Result<unit, SandboxError> =
     if len = 0 then
@@ -1152,12 +1413,12 @@ let private validateGuestRange (sb: Sandbox) (userVa: int64) (len: int) (require
                         err <- Some InvalidAddress
                     else
                         let r = sb.Regions.[rIdx]
-                        let rel = int (curVa - r.UserVa)
-                        let pg = rel / pageSize
-                        let within = rel % pageSize
-                        let perm = r.Perms.[pg]
+                        let rel64 = curVa - r.UserVa
+                        let pg = int (rel64 / pageSize64)
+                        let within = int (rel64 &&& pageMask)
+                        let perm = regionPermAt r pg
                         if requireWritable then
-                            if r.Kind <> PrivateRwNx || perm <> ReadWrite then
+                            if (r.Kind <> PrivateRwNx && r.Kind <> LazyRwNx) || perm <> ReadWrite then
                                 err <- Some Denied
                         elif perm = NoAccess then
                             err <- Some Denied
@@ -1203,47 +1464,217 @@ let writeDualCode (sb: Sandbox) (regionId: int) (offset: int) (bytes: byte[]) : 
 
 /// Change per-page protection for a page-aligned range inside mapped regions of `sb`.
 /// Strictly rejects upgrading `CodeRx` or `DualCodeWx` regions to `ReadWrite`.
+/// Strictly rejects granting `ExecRead` on `LazyRwNx` regions.
 /// Strictly prohibits `RWX` (no writable+executable `PagePerm` exists).
+/// For `LazyRwNx` ranges, operates per region slice (sparse-safe on multi-GiB reservations),
+/// and setting `NoAccess` uncommits present frames and refunds `sb.Owner.UsedPages`.
 let protectPages (sb: Sandbox) (userVa: int64) (pageCount: int) (perm: PagePerm) : Result<unit, SandboxError> =
     if not sb.Alive then Error Revoked
     else
         if pageCount <= 0 || (userVa &&& pageMask) <> 0L || not (isAllowedForSandbox sb userVa pageCount) then
             Error InvalidAddress
         else
-            // Pass 1: validate every page atomically before mutating any state or PTE.
+            let endVa = userVa + int64 pageCount * pageSize64
+            // Pass 1: validate every region slice atomically before mutating any state or PTE.
             let mutable err : SandboxError option = None
-            let mutable p = 0
-            while p < pageCount && err = None do
-                let va = userVa + int64 p * pageSize64
-                let rIdx = findRegionForVa sb va
+            let mutable curVa = userVa
+            while curVa < endVa && err = None do
+                let rIdx = findRegionForVa sb curVa
                 if rIdx < 0 then
                     err <- Some InvalidAddress
                 else
                     let r = sb.Regions.[rIdx]
+                    let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                    let sliceEnd = min endVa rEnd
                     if perm = ReadWrite && (r.Kind = CodeRx || r.Kind = DualCodeWx) then
                         err <- Some Denied
+                    elif r.Kind = LazyRwNx && perm = ExecRead then
+                        err <- Some Denied
 #if !HOST_TEST
-                    elif sb.Root = kptrNull || umLeafSlot sb.Root (va * 1L<userva>) = kptrNull then
-                        err <- Some BackendError
+                    elif r.Kind <> LazyRwNx then
+                        let mutable va = curVa
+                        while va < sliceEnd && err = None do
+                            if sb.Root = kptrNull || umLeafSlot sb.Root (va * 1L<userva>) = kptrNull then
+                                err <- Some BackendError
+                            va <- va + pageSize64
 #endif
-                p <- p + 1
+                    curVa <- sliceEnd
             match err with
             | Some e -> Error e
             | None ->
                 let flags = pteFlagsForPerm perm
-                for p = 0 to pageCount - 1 do
-                    let va = userVa + int64 p * pageSize64
-                    let r = sb.Regions.[findRegionForVa sb va]
-                    let pg = int ((va - r.UserVa) / pageSize64)
-                    r.Perms.[pg] <- perm
+                let mutable applyVa = userVa
+                while applyVa < endVa do
+                    let r = sb.Regions.[findRegionForVa sb applyVa]
+                    let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                    let sliceEnd = min endVa rEnd
+                    let startPg = int ((applyVa - r.UserVa) / pageSize64)
+                    let slicePages = int ((sliceEnd - applyVa) / pageSize64)
+                    if r.Kind = LazyRwNx then
+                        setLazyPermRange r startPg slicePages perm
+                        if perm = NoAccess then
+                            uncommitLazyRange sb r startPg slicePages
+                        else
 #if !HOST_TEST
-                    let slot = umLeafSlot sb.Root (va * 1L<userva>)
-                    let phys = int64 (paddrOfKva r.Frames.[pg]) &&& umPageAddressMask
-                    kWr64 slot 0<bytes> (phys ||| flags)
+                            walkLazyLeaves sb.Root applyVa sliceEnd 2 flags |> ignore
 #else
-                    ignore flags
+                            ignore flags
 #endif
+                    else
+                        for p = 0 to slicePages - 1 do
+                            let pg = startPg + p
+                            r.Perms.[pg] <- perm
+#if !HOST_TEST
+                            let va = applyVa + int64 p * pageSize64
+                            let slot = umLeafSlot sb.Root (va * 1L<userva>)
+                            let phys = int64 (paddrOfKva r.Frames.[pg]) &&& umPageAddressMask
+                            kWr64 slot 0<bytes> (phys ||| flags)
+#else
+                            ignore flags
+#endif
+                    applyVa <- sliceEnd
                 Ok ()
+
+/// Reserve a new non-overlapping `LazyRwNx` virtual region with zero eager physical
+/// frames or page tables. Strictly rejects `ExecRead` (data reservations are NX).
+let allocVirtualRegion (sb: Sandbox) (userVa: int64) (pages: int) (defaultPerm: PagePerm) : Result<int, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif pages <= 0 || (userVa &&& pageMask) <> 0L then Error InvalidSegment
+    elif defaultPerm = ExecRead then Error Denied
+    elif not (isAllowedForSandbox sb userVa pages) then Error InvalidAddress
+    else
+        let mutable overlaps = false
+        let mutable i = 0
+        while i < sb.Regions.Count && not overlaps do
+            let r = sb.Regions.[i]
+            if rangesOverlap userVa pages r.UserVa r.Pages then overlaps <- true
+            i <- i + 1
+        if overlaps then Error InvalidSegment
+        else
+            sb.Regions.Add (lazyRegionNew userVa pages defaultPerm)
+            Ok (sb.Regions.Count - 1)
+
+/// Uncommit and release a page-aligned range covered strictly by `LazyRwNx` region(s).
+/// Supports full removal, edge trimming, and splitting so the VA range can be reused.
+let freeVirtualRegion (sb: Sandbox) (userVa: int64) (pages: int) : Result<unit, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif pages <= 0 || (userVa &&& pageMask) <> 0L || not (isAllowedForSandbox sb userVa pages) then Error InvalidAddress
+    else
+        let endVa = userVa + int64 pages * pageSize64
+        // Pass 1: confirm full coverage by LazyRwNx regions only.
+        let mutable curVa = userVa
+        let mutable ok = true
+        let mutable err = InvalidAddress
+        while curVa < endVa && ok do
+            let rIdx = findRegionForVa sb curVa
+            if rIdx < 0 then
+                ok <- false
+                err <- InvalidAddress
+            else
+                let r = sb.Regions.[rIdx]
+                if r.Kind <> LazyRwNx then
+                    ok <- false
+                    err <- Denied
+                else
+                    let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                    curVa <- min endVa rEnd
+        if not ok then Error err
+        else
+            let mutable i = sb.Regions.Count - 1
+            while i >= 0 do
+                let r = sb.Regions.[i]
+                if r.Kind = LazyRwNx then
+                    let rEnd = r.UserVa + int64 r.Pages * pageSize64
+                    let ovStart = max userVa r.UserVa
+                    let ovEnd = min endVa rEnd
+                    if ovStart < ovEnd then
+                        let ovStartPg = int ((ovStart - r.UserVa) / pageSize64)
+                        let ovCountPg = int ((ovEnd - ovStart) / pageSize64)
+                        uncommitLazyRange sb r ovStartPg ovCountPg
+                        let hasLeft = ovStart > r.UserVa
+                        let hasRight = ovEnd < rEnd
+                        if not hasLeft && not hasRight then
+                            sb.Regions.RemoveAt i
+                        else
+                            let leftPages = int ((ovStart - r.UserVa) / pageSize64)
+                            let rightStartPg = int ((ovEnd - r.UserVa) / pageSize64)
+                            let rightPages = r.Pages - rightStartPg
+                            let makeSub (subVa: int64) (subOffPg: int) (subCountPg: int) : Region =
+                                let sp = copySparseSubrange r subOffPg subCountPg
+#if HOST_TEST
+                                let hp = ResizeArray<struct (int * byte[])>()
+                                for k = 0 to r.LazyHostPages.Count - 1 do
+                                    let struct (pg, bytes) = r.LazyHostPages.[k]
+                                    if pg >= subOffPg && pg < subOffPg + subCountPg then
+                                        hp.Add (struct (pg - subOffPg, bytes))
+                                {
+                                    UserVa = subVa
+                                    Pages = subCountPg
+                                    Kind = LazyRwNx
+                                    IsImplicitStack = false
+                                    Perms = [||]
+                                    DefaultPerm = r.DefaultPerm
+                                    SparsePerms = sp
+                                    CommittedPages = hp.Count
+                                    HostPages = [||]
+                                    LazyHostPages = hp
+                                }
+#else
+                                let subEndVa = subVa + int64 subCountPg * pageSize64
+                                let cnt = if r.CommittedPages = 0 then 0 else walkLazyLeaves sb.Root subVa subEndVa 0 0L
+                                {
+                                    UserVa = subVa
+                                    Pages = subCountPg
+                                    Kind = LazyRwNx
+                                    IsImplicitStack = false
+                                    Perms = [||]
+                                    DefaultPerm = r.DefaultPerm
+                                    SparsePerms = sp
+                                    CommittedPages = cnt
+                                    Frames = [||]
+                                }
+#endif
+                            if hasLeft && hasRight then
+                                let leftR = makeSub r.UserVa 0 leftPages
+                                let rightR = makeSub ovEnd rightStartPg rightPages
+                                sb.Regions.[i] <- leftR
+                                sb.Regions.Insert (i + 1, rightR)
+                            elif hasLeft then
+                                sb.Regions.[i] <- makeSub r.UserVa 0 leftPages
+                            else
+                                sb.Regions.[i] <- makeSub ovEnd rightStartPg rightPages
+                i <- i - 1
+            Ok ()
+
+/// Demand zero-fill a non-present user `#PF` on a `LazyRwNx` page whose policy permits
+/// the attempted read/write. Strictly rejects present-page faults, supervisor faults,
+/// reserved-bit faults, instruction fetches (NX), `NoAccess`, writes to `ReadOnly`,
+/// non-lazy regions, and budget exhaustion (returning `false` to propagate `#PF`).
+let tryHandleDemandPageFault (sb: Sandbox) (faultVa: int64) (errCode: int64) : bool =
+    if not sb.Alive || not (domainChainActive sb.Owner) then false
+    // Require P=0 (not present), U=1 (user), RSVD=0, I/D=0 (not instruction fetch).
+    elif (errCode &&& 0x1DL) <> 0x04L then false
+    else
+        let pageVa = faultVa &&& ~~~pageMask
+        if not (isAllowedForSandbox sb pageVa 1) then false
+        else
+            let rIdx = findRegionForVa sb pageVa
+            if rIdx < 0 then false
+            else
+                let r = sb.Regions.[rIdx]
+                if r.Kind <> LazyRwNx then false
+                else
+                    let pg = int ((pageVa - r.UserVa) / pageSize64)
+                    let perm = regionPermAt r pg
+                    let isWrite = (errCode &&& 2L) <> 0L
+                    let allowed =
+                        if isWrite then perm = ReadWrite
+                        else perm = ReadOnly || perm = ReadWrite
+                    if not allowed then false
+                    else
+                        match commitLazyPage sb r pg with
+                        | Ok () -> true
+                        | Error _ -> false
 
 /// Allocate a new non-overlapping `DualCodeWx` region in a live sandbox, charging
 /// `sb.Owner.MemBudgetPages`. Returns the regionId for `writeDualCode` and `sealRegionRx`.
@@ -1270,7 +1701,11 @@ let allocDualRegion (sb: Sandbox) (userVa: int64) (pages: int) : Result<int, San
                     Kind = DualCodeWx
                     IsImplicitStack = false
                     Perms = Array.create pages ExecRead
+                    DefaultPerm = ExecRead
+                    SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+                    CommittedPages = 0
                     HostPages = hostPages
+                    LazyHostPages = ResizeArray<struct (int * byte[])>()
                 }
                 sb.Regions.Add region
                 sb.PageCount <- sb.PageCount + pages
@@ -1310,6 +1745,9 @@ let allocDualRegion (sb: Sandbox) (userVa: int64) (pages: int) : Result<int, San
                             Kind = DualCodeWx
                             IsImplicitStack = false
                             Perms = Array.create pages ExecRead
+                            DefaultPerm = ExecRead
+                            SparsePerms = ResizeArray<struct (int * int * PagePerm)>()
+                            CommittedPages = 0
                             Frames = frames
                         }
                         sb.Regions.Add region
@@ -1326,7 +1764,7 @@ let sealRegionRx (sb: Sandbox) (regionId: int) : Result<unit, SandboxError> =
     elif regionId < 0 || regionId >= sb.Regions.Count then Error NotFound
     else
         let r = sb.Regions.[regionId]
-        if r.IsImplicitStack then Error Denied
+        if r.IsImplicitStack || r.Kind = LazyRwNx then Error Denied
         elif r.Kind = CodeRx then Ok ()
         else
 #if !HOST_TEST
@@ -1475,24 +1913,38 @@ let private readGuestInt32Le (sb: Sandbox) (userVa: int64) : Result<int32, Sandb
     match validateGuestRange sb userVa 4 false with
     | Error e -> Error e
     | Ok () ->
-        let r = sb.Regions.[findRegionForVa sb userVa]
-        let rel = int (userVa - r.UserVa)
-        let pg = rel / pageSize
-        let within = rel % pageSize
+        let b = Array.zeroCreate<byte> 4
+        let mutable ok = true
+        let mutable i = 0
+        while i < 4 && ok do
+            let curVa = userVa + int64 i
+            let r = sb.Regions.[findRegionForVa sb curVa]
+            let rel64 = curVa - r.UserVa
+            let pg = int (rel64 / pageSize64)
+            let within = int (rel64 &&& pageMask)
+            if r.Kind = LazyRwNx then
 #if HOST_TEST
-        let page = r.HostPages.[pg]
-        let b0 = int page.[within]
-        let b1 = int page.[within + 1]
-        let b2 = int page.[within + 2]
-        let b3 = int page.[within + 3]
+                let hIdx = findLazyHostPage r pg
+                if hIdx >= 0 then
+                    let struct (_, page) = r.LazyHostPages.[hIdx]
+                    b.[i] <- page.[within]
+                else
+                    b.[i] <- 0uy
 #else
-        let src = r.Frames.[pg]
-        let b0 = kRd8 src (within * 1<bytes>)
-        let b1 = kRd8 src ((within + 1) * 1<bytes>)
-        let b2 = kRd8 src ((within + 2) * 1<bytes>)
-        let b3 = kRd8 src ((within + 3) * 1<bytes>)
+                let src = lazyLeafKva sb r pg
+                if src <> kptrNull then
+                    b.[i] <- byte (kRd8 src (within * 1<bytes>))
+                else
+                    b.[i] <- 0uy
 #endif
-        Ok (int32 ((b0 &&& 0xFF) ||| ((b1 &&& 0xFF) <<< 8) ||| ((b2 &&& 0xFF) <<< 16) ||| ((b3 &&& 0xFF) <<< 24)))
+            else
+#if HOST_TEST
+                b.[i] <- r.HostPages.[pg].[within]
+#else
+                b.[i] <- byte (kRd8 r.Frames.[pg] (within * 1<bytes>))
+#endif
+            i <- i + 1
+        Ok (int32 ((int b.[0] &&& 0xFF) ||| ((int b.[1] &&& 0xFF) <<< 8) ||| ((int b.[2] &&& 0xFF) <<< 16) ||| ((int b.[3] &&& 0xFF) <<< 24)))
 
 /// Park `th` on `wordVa` if the 32-bit little-endian value at `wordVa` equals `expected`.
 /// Returns `Ok true` if parked, `Ok false` if the value did not match.
@@ -1546,22 +1998,41 @@ let readGuest (sb: Sandbox) (userVa: int64) (dst: byte[]) (dstOff: int) (len: in
             while copied < len do
                 let curVa = userVa + int64 copied
                 let r = sb.Regions.[findRegionForVa sb curVa]
-                let rel = int (curVa - r.UserVa)
-                let pg = rel / pageSize
-                let within = rel % pageSize
+                let rel64 = curVa - r.UserVa
+                let pg = int (rel64 / pageSize64)
+                let within = int (rel64 &&& pageMask)
                 let chunk = min (len - copied) (pageSize - within)
+                if r.Kind = LazyRwNx then
 #if HOST_TEST
-                Array.blit r.HostPages.[pg] within dst (dstOff + copied) chunk
+                    let hIdx = findLazyHostPage r pg
+                    if hIdx >= 0 then
+                        let struct (_, page) = r.LazyHostPages.[hIdx]
+                        Array.blit page within dst (dstOff + copied) chunk
+                    else
+                        System.Array.Clear (dst, dstOff + copied, chunk)
 #else
-                let src = r.Frames.[pg]
-                for k = 0 to chunk - 1 do
-                    dst.[dstOff + copied + k] <- byte (kRd8 src ((within + k) * 1<bytes>))
+                    let src = lazyLeafKva sb r pg
+                    if src <> kptrNull then
+                        for k = 0 to chunk - 1 do
+                            dst.[dstOff + copied + k] <- byte (kRd8 src ((within + k) * 1<bytes>))
+                    else
+                        for k = 0 to chunk - 1 do
+                            dst.[dstOff + copied + k] <- 0uy
+#endif
+                else
+#if HOST_TEST
+                    Array.blit r.HostPages.[pg] within dst (dstOff + copied) chunk
+#else
+                    let src = r.Frames.[pg]
+                    for k = 0 to chunk - 1 do
+                        dst.[dstOff + copied + k] <- byte (kRd8 src ((within + k) * 1<bytes>))
 #endif
                 copied <- copied + chunk
             Ok ()
 
-/// Write guest memory into a stopped sandbox's `PrivateRwNx` regions only.
+/// Write guest memory into a stopped sandbox's `PrivateRwNx` or `LazyRwNx` regions only.
 /// Rejects writes to `CodeRx` and `DualCodeWx` regions to preserve W^X.
+/// Lazily commits zero-filled pages on write into `LazyRwNx`.
 let writeGuest (sb: Sandbox) (userVa: int64) (src: byte[]) (srcOff: int) (len: int) : Result<unit, SandboxError> =
     if not sb.Alive then Error Revoked
     elif sb.Running && not sb.InSyscall then Error Denied
@@ -1571,22 +2042,39 @@ let writeGuest (sb: Sandbox) (userVa: int64) (src: byte[]) (srcOff: int) (len: i
         | Error e -> Error e
         | Ok () ->
             let mutable copied = 0
-            while copied < len do
+            let mutable writeErr : SandboxError option = None
+            while copied < len && writeErr = None do
                 let curVa = userVa + int64 copied
                 let r = sb.Regions.[findRegionForVa sb curVa]
-                let rel = int (curVa - r.UserVa)
-                let pg = rel / pageSize
-                let within = rel % pageSize
+                let rel64 = curVa - r.UserVa
+                let pg = int (rel64 / pageSize64)
+                let within = int (rel64 &&& pageMask)
                 let chunk = min (len - copied) (pageSize - within)
+                if r.Kind = LazyRwNx then
+                    match commitLazyPage sb r pg with
+                    | Error e -> writeErr <- Some e
+                    | Ok () ->
 #if HOST_TEST
-                Array.blit src (srcOff + copied) r.HostPages.[pg] within chunk
+                        let hIdx = findLazyHostPage r pg
+                        let struct (_, page) = r.LazyHostPages.[hIdx]
+                        Array.blit src (srcOff + copied) page within chunk
 #else
-                let dst = r.Frames.[pg]
-                for k = 0 to chunk - 1 do
-                    kWr8 dst ((within + k) * 1<bytes>) (int src.[srcOff + copied + k])
+                        let dst = lazyLeafKva sb r pg
+                        for k = 0 to chunk - 1 do
+                            kWr8 dst ((within + k) * 1<bytes>) (int src.[srcOff + copied + k])
+#endif
+                else
+#if HOST_TEST
+                    Array.blit src (srcOff + copied) r.HostPages.[pg] within chunk
+#else
+                    let dst = r.Frames.[pg]
+                    for k = 0 to chunk - 1 do
+                        kWr8 dst ((within + k) * 1<bytes>) (int src.[srcOff + copied + k])
 #endif
                 copied <- copied + chunk
-            Ok ()
+            match writeErr with
+            | Some e -> Error e
+            | None -> Ok ()
 
 #if HOST_TEST
 /// Return direct backing byte[] pages for a validated contiguous PrivateRwNx region.
@@ -2080,14 +2568,17 @@ let resumeWithGate (gate: Ring3Gate) (sb: Sandbox) (onSyscall: SyscallHandler) :
                     let err = kRd64 targetState faultErrorOff
                     let faultVa = kRd64 targetState faultAddrOff
                     if vec = 14 then
-                        match simulateFaultDelivery sb faultVa err with
-                        | DeliverToUpcall (handlerVa, fva, ferr) ->
-                            kWr64 targetState 40<bytes> fva
-                            kWr64 targetState 32<bytes> ferr
-                            kWr64 targetState 128<bytes> handlerVa
-                            kWr64 targetState 136<bytes> 0x202L
-                        | PropagateFault ->
-                            resultStop <- Some (Faulted (vec, err, faultVa))
+                        if tryHandleDemandPageFault sb faultVa err then
+                            ()
+                        else
+                            match simulateFaultDelivery sb faultVa err with
+                            | DeliverToUpcall (handlerVa, fva, ferr) ->
+                                kWr64 targetState 40<bytes> fva
+                                kWr64 targetState 32<bytes> ferr
+                                kWr64 targetState 128<bytes> handlerVa
+                                kWr64 targetState 136<bytes> 0x202L
+                            | PropagateFault ->
+                                resultStop <- Some (Faulted (vec, err, faultVa))
                     else
                         resultStop <- Some (Faulted (vec, err, faultVa))
                 else
@@ -2176,7 +2667,9 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: SandboxThread) (onSyscall: Sysca
                                 let err = kRd64 targetState faultErrorOff
                                 let faultVa = kRd64 targetState faultAddrOff
                                 let signo = vectorToSignal vec
-                                if signo <> 0 && hasSigHandler sb signo && not th.InSignalFrame then
+                                if vec = 14 && tryHandleDemandPageFault sb faultVa err then
+                                    ()
+                                elif signo <> 0 && hasSigHandler sb signo && not th.InSignalFrame then
                                     let fAddr = if vec = 14 then faultVa else 0L
                                     let fErr = if vec = 14 then err else 0L
                                     let faultCtx = readHwUContext targetState signo fAddr fErr th.SignalMask

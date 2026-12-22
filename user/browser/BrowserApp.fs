@@ -3531,11 +3531,14 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                             presentCurrent display.Frame |> ignore
                         | Ok sess ->
                             let mutable keepSession = false
+                            let mutable vmConsolePos = 0L
                             let openReq = Platform.VmDocumentSession.encodeOpenDocument finalUrl body (float winW) (float viewH) 1.0
                             match VmProbe.callSession sess openReq 2000000 with
                             | Error e ->
                                 putS "[WEB-LIVE] OPEN FAIL: "; putS e; nl ()
+                                vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "open" vmConsolePos logLine
                             | Ok (openReply, openSys) ->
+                                vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "open" vmConsolePos logLine
                                 let openTag = if openReply.Length > 0 then int openReply.[0] else -1
                                 putS "[WEB-LIVE] OPENED status="; putd openTag; putS " syscalls="; putd openSys; nl ()
                                 if openTag = 0 then
@@ -3549,6 +3552,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                         | Error instErr ->
                                             putS "[WEB-LIVE] INSTALL ERR: "; putS instErr; nl ()
                                         putS "[WEB-LIVE] INSTALLED more="; putd (if instMore then 1 else 0); putS " syscalls="; putd instSys; nl ()
+                                    vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "install" vmConsolePos logLine
                                     let mutable turns = 0
                                     while instMore && turns < MaxVmTurns do
                                         match VmProbe.callSession sess (Platform.VmDocumentSession.encodeTurn ()) 500000 with
@@ -3558,6 +3562,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                             | Error _ -> instMore <- false
                                         | Error _ -> instMore <- false
                                         turns <- turns + 1
+                                    vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "turns" vmConsolePos logLine
                                     pendingTurns <- instMore
                                     lastTurnUs <- int64 (nowUs ())
                                     let mutable frameResult : Result<byte[] * int, string> = Error "not rendered"
@@ -3568,6 +3573,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                         frameResult <- VmProbe.callSession sess (Platform.VmDocumentSession.encodeRenderFrame (float winW) (float viewH) 1.0 0.0 0.0) 2000000
                                         settleMore <- subresourceChanged && (match frameResult with Ok _ -> true | Error _ -> false)
                                         renderPass <- renderPass + 1
+                                    vmConsolePos <- BrowserRjsHost.dumpVmConsole sess "render" vmConsolePos logLine
                                     match frameResult with
                                     | Error e ->
                                         putS "[WEB-LIVE] RENDER FAIL: "; putS e; nl ()

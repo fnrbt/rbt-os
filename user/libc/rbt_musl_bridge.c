@@ -671,6 +671,16 @@ static int pal_protect_pages_ring3(void *addr, size_t pages, uint32_t prot) {
     rbt_musl_restore_fs8(saved);
     return 0;
 }
+
+static int pal_protect_pages_ex_ring3(void *addr, size_t pages, uint32_t prot, uint32_t *out_old_prot) {
+    uint64_t saved = rbt_musl_save_fs8();
+    int rc = rbt_pal_protect_pages_ex(addr, pages, prot, out_old_prot);
+    if (rc < 0) {
+        return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+    }
+    rbt_musl_restore_fs8(saved);
+    return 0;
+}
 #endif
 
 static int bridge_clock_ns(const rbt_pal_backend_t *pal, uint64_t *out_ns) {
@@ -1143,12 +1153,28 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
         if ((addr & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) {
             return -EINVAL;
         }
-        int mrc = bridge_protect_pages(pal, (void *)(uintptr_t)addr, pages, rbt_prot);
-        if (mrc == 0) {
-            if (rbt_prot == RBT_PROT_READWRITE) {
-                (void)memset((void *)(uintptr_t)addr, 0, pages * RBT_LX_PAGE_SIZE);
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+        if (g_state.mem_ops == NULL && pal == rbt_pal_default_backend()) {
+            uint32_t old_prot = RBT_PROT_READWRITE;
+            int mrc = pal_protect_pages_ex_ring3((void *)(uintptr_t)addr, pages, rbt_prot, &old_prot);
+            if (mrc == 0) {
+                /* Fresh PROT_NONE -> RW commits on LazyRwNx demand-zero-fill on first touch.
+                 * Only memset when overwriting previously mapped RW pages. */
+                if (rbt_prot == RBT_PROT_READWRITE && old_prot != RBT_PROT_NOACCESS) {
+                    (void)memset((void *)(uintptr_t)addr, 0, pages * RBT_LX_PAGE_SIZE);
+                }
+                return (long)(uintptr_t)addr;
             }
-            return (long)(uintptr_t)addr;
+        } else
+#endif
+        {
+            int mrc = bridge_protect_pages(pal, (void *)(uintptr_t)addr, pages, rbt_prot);
+            if (mrc == 0) {
+                if (rbt_prot == RBT_PROT_READWRITE) {
+                    (void)memset((void *)(uintptr_t)addr, 0, pages * RBT_LX_PAGE_SIZE);
+                }
+                return (long)(uintptr_t)addr;
+            }
         }
         int err = 0;
         void *p = pal_alloc_pages_safe(pal, addr, pages, rbt_prot, &err);
