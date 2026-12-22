@@ -10,8 +10,8 @@ open UmSandbox
 // from kernel boot, maps RX/RW PT_LOAD segments into an UmSandbox domain with
 // strict W^X, provisions a RAM-backed Packages/1 store, and runs a cooperative
 // round-robin multi-thread scheduler over UmSandbox.resumeThreadWithGate
-// servicing all 28 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h),
-// including capability-scoped VfsScope file/dir/revoke handles (os/vfs_scope.fs).
+// servicing all 29 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h),
+// including capability-scoped VfsScope file/dir/rename/revoke handles (os/vfs_scope.fs).
 // ============================================================================
 
 // Syscall numbers matching user/dotnet-pal/rbt_pal.h byte-for-byte.
@@ -71,6 +71,8 @@ let private sysVfsMkdir = 0x101AL
 let private sysVfsList = 0x101BL
 [<Literal>]
 let private sysVfsRevoke = 0x101CL
+[<Literal>]
+let private sysVfsRename = 0x101DL
 
 // Negated error codes matching user/dotnet-pal/rbt_pal.h.
 [<Literal>]
@@ -177,7 +179,7 @@ let private maxAssetReadBytes = 65536L
 [<Literal>]
 let private maxLogWriteBytes = 256L
 [<Literal>]
-let private allSyscallsMask = 0xFFFFFFF
+let private allSyscallsMask = 0x1FFFFFFF
 [<Literal>]
 let private maxCanonicalUserEnd = 0x0000800000000000L
 
@@ -334,8 +336,7 @@ type private TestVfs = {
 }
 
 let private provisionTestVfs () : Result<TestVfs, string> =
-    let store = VfsScope.memStore ()
-    let provider = VfsScope.createProvider store
+    let provider = VfsScope.createMemProvider ()
     match VfsScope.issueRootGrant provider vfsCapHandle "" VfsScope.ReadWrite maxVfsByteQuota maxVfsEntryQuota with
     | VfsScope.Err _ -> Error "VfsScope.issueRootGrant failed"
     | VfsScope.Ok rootGrant ->
@@ -825,6 +826,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let mutable sawVfsUnlinked = false
                                         let mutable sawVfsMkdir = false
                                         let mutable sawVfsListed = false
+                                        let mutable sawVfsRenamed = false
                                         let mutable sawVfsRevoked = false
                                         let mutable vfsRevokedOpsMask = 0
                                         let mutable vfsGcRevokedOpsMask = 0
@@ -843,7 +845,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
 
                                         let markSeen (nr: int64) =
                                             let idx = int (nr - sysAllocPages)
-                                            if idx >= 0 && idx < 28 then
+                                            if idx >= 0 && idx < 29 then
                                                 seenMask <- seenMask ||| (1 <<< idx)
 
                                         let findDualSlotByRid (rid: int) : int =
@@ -1995,6 +1997,29 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                         else
                                                                             sawVfsListed <- true
                                                                             int64 toWrite
+                                                elif rax = sysVfsRename then
+                                                    match resolveVfsGrant rdi with
+                                                    | None ->
+                                                        sawVfsBadCapRejected <- true
+                                                        errPerm
+                                                    | Some g ->
+                                                        if not (VfsScope.isLive g) then
+                                                            recordVfsRevoked rdi 128
+                                                            errRevoked
+                                                        elif VfsScope.grantRights g <> VfsScope.ReadWrite then
+                                                            errPerm
+                                                        else
+                                                            match readAndValidateVfsPath rsi rdx false with
+                                                            | Error err -> err
+                                                            | Ok oldRelPath ->
+                                                                match readAndValidateVfsPath r10 r8 false with
+                                                                | Error err -> err
+                                                                | Ok newRelPath ->
+                                                                    match VfsScope.rename g oldRelPath newRelPath with
+                                                                    | VfsScope.Err e -> mapVfsErr e
+                                                                    | VfsScope.Ok () ->
+                                                                        sawVfsRenamed <- true
+                                                                        0L
                                                 elif rax = sysVfsRevoke then
                                                     if rdi <> vfsChildCapHandle then
                                                         sawVfsBadCapRejected <- true
@@ -2121,13 +2146,15 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             fail "VfsScope mkdir did not run"
                                         | None when not sawVfsListed ->
                                             fail "VfsScope list did not run"
+                                        | None when not sawVfsRenamed ->
+                                            fail "VfsScope rename did not run"
                                         | None when not sawVfsRevoked ->
                                             fail "VfsScope child revoke did not run"
-                                        | None when vfsRevokedOpsMask <> 0x7F ->
+                                        | None when vfsRevokedOpsMask <> 0xFF ->
                                             putS "[PAL-PROBE] FAIL: VfsScope revoked-child ops incomplete mask=0x"
                                             putxL (int64 vfsRevokedOpsMask)
                                             nl ()
-                                        | None when vfsGcRevokedOpsMask <> 0x7F ->
+                                        | None when vfsGcRevokedOpsMask <> 0xFF ->
                                             putS "[PAL-PROBE] FAIL: VfsScope revoked-grandchild ops incomplete mask=0x"
                                             putxL (int64 vfsGcRevokedOpsMask)
                                             nl ()
@@ -2142,7 +2169,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         | None when not sawVfsDoubleCloseRejected ->
                                             fail "VfsScope double-close/invalid-fd rejection did not run"
                                         | None ->
-                                            putS "[PAL-PROBE] ALL 28 syscalls exercised in "
+                                            putS "[PAL-PROBE] ALL 29 syscalls exercised in "
                                             putd steps
                                             putS " steps (dual committed="
                                             putd dualPagesCommitted

@@ -77,6 +77,8 @@ type private Lease = {
 
 type Provider = private {
     Store: BackingStore
+    HasRename: bool
+    RenameFn: string[] -> string[] -> ScopeResult<unit>
     mutable NextGen: int64
     mutable Retired: bool
 }
@@ -267,9 +269,24 @@ let private checkQuotaChain (store: BackingStore) (lease: Lease) (deltaBytes: in
     | Some e -> Err e
     | None -> Ok ()
 
-/// Create an isolated scoped VFS provider over a BackingStore.
+/// Create an isolated scoped VFS provider over a BackingStore without atomic rename.
 let createProvider (store: BackingStore) : Provider =
-    { Store = store; NextGen = 1L; Retired = false }
+    { Store = store
+      HasRename = false
+      RenameFn = (fun _ _ -> Err BackendError)
+      NextGen = 1L
+      Retired = false }
+
+/// Create an isolated scoped VFS provider over a BackingStore with an atomic rename hook.
+let createProviderWithRename
+    (store: BackingStore)
+    (renameFn: string[] -> string[] -> ScopeResult<unit>)
+    : Provider =
+    { Store = store
+      HasRename = true
+      RenameFn = renameFn
+      NextGen = 1L
+      Retired = false }
 
 /// Retire the provider, immediately invalidating all grants it issued.
 let retire (provider: Provider) : unit =
@@ -446,9 +463,37 @@ let mkdir (grant: Grant) (path: string) : ScopeResult<unit> =
                 | Ok () -> store.Mkdir target
             | Err e -> Err e
 
-/// Pure in-memory BackingStore matching transactional JFS semantics (zero
-/// ambient filesystem; safe in both host FSI and rbtc kernel builds).
-let memStore () : BackingStore =
+/// Atomically rename a regular file within the same granted subtree.
+/// Preserves file contents and total byte/entry quota accounting without
+/// modifying any other entry. Returns BackendError on backing stores that
+/// do not provide atomic rename (e.g., current JFS IPC protocol).
+let rename (grant: Grant) (oldPath: string) (newPath: string) : ScopeResult<unit> =
+    if not (checkLive grant) then Err Revoked
+    elif not (hasWriteRight grant.Lease) then Err Denied
+    elif not grant.Scope.HasRename then Err BackendError
+    else
+        match validatePath false oldPath with
+        | Err e -> Err e
+        | Ok oldRel ->
+            match validatePath false newPath with
+            | Err e -> Err e
+            | Ok newRel ->
+                let src = concatSegments grant.Lease.Root oldRel
+                let dst = concatSegments grant.Lease.Root newRel
+                let store = grant.Scope.Store
+                match store.Stat src with
+                | Err e -> Err e
+                | Ok s when s.Kind = Dir -> Err IsDirectory
+                | Ok _ ->
+                    match store.Stat dst with
+                    | Ok _ -> Err AlreadyExists
+                    | Err NotFound -> grant.Scope.RenameFn src dst
+                    | Err e -> Err e
+
+/// Pure in-memory BackingStore paired with its atomic file rename hook
+/// (matching transactional JFS semantics; zero ambient filesystem; safe in
+/// both host FSI and rbtc kernel builds).
+let memStoreWithRename () : struct (BackingStore * (string[] -> string[] -> ScopeResult<unit>)) =
     let dirs = ResizeArray<string>()
     let filePaths = ResizeArray<string>()
     let fileData = ResizeArray<byte[]>()
@@ -589,12 +634,40 @@ let memStore () : BackingStore =
                 dirs.Add key
                 Ok ()
 
-    { Stat = statPath
-      List = listPath
-      ReadFile = readPath
-      WriteFile = writePath
-      Delete = deletePath
-      Mkdir = mkdirPath }
+    let renamePath (srcSegs: string[]) (dstSegs: string[]) : ScopeResult<unit> =
+        if srcSegs.Length = 0 || dstSegs.Length = 0 then Err InvalidPath
+        else
+            let srcKey = joinPath srcSegs
+            let dstKey = joinPath dstSegs
+            if findDir srcKey >= 0 then Err IsDirectory
+            else
+                let fi = findFile srcKey
+                if fi < 0 then Err NotFound
+                elif findDir (parentKey dstSegs) < 0 then Err NotFound
+                elif findDir dstKey >= 0 || findFile dstKey >= 0 then Err AlreadyExists
+                else
+                    filePaths.[fi] <- dstKey
+                    Ok ()
+
+    let store : BackingStore =
+        { Stat = statPath
+          List = listPath
+          ReadFile = readPath
+          WriteFile = writePath
+          Delete = deletePath
+          Mkdir = mkdirPath }
+    struct (store, renamePath)
+
+/// Pure in-memory BackingStore matching transactional JFS semantics (zero
+/// ambient filesystem; safe in both host FSI and rbtc kernel builds).
+let memStore () : BackingStore =
+    let struct (store, _) = memStoreWithRename ()
+    store
+
+/// Create an isolated Provider over a fresh in-memory store with atomic rename.
+let createMemProvider () : Provider =
+    let struct (store, renameFn) = memStoreWithRename ()
+    createProviderWithRename store renameFn
 
 #if !VFS_SCOPE_HOST
 // ============================================================================

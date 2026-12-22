@@ -732,7 +732,7 @@ int64_t PalInterlockedAdd64(volatile int64_t *addend, int64_t value) {
     return __atomic_add_fetch(addend, value, __ATOMIC_SEQ_CST);
 }
 
-/* ---- Capability-scoped VfsScope syscalls (0x1014..0x101C) & netsvc ABI stubs ---- */
+/* ---- Capability-scoped VfsScope syscalls (0x1014..0x101D) & netsvc ABI stubs ---- */
 
 static int pal_vfs_check_cap(const pal_vfs_cap_t *cap, uint32_t required_rights) {
     if (cap == NULL || cap->handle == 0ULL || cap->generation == 0ULL) {
@@ -940,8 +940,8 @@ int PalVfsMkdir(const pal_vfs_cap_t *cap, const char *rel_path) {
     return rbt_pal_vfs_mkdir(cap->handle, rel_path, path_len);
 }
 
-/* VfsScope does not yet expose rename/truncate; enforce capability and path
- * containment strictly and fail closed with RBT_ENOSYS on valid granted caps.
+/* Route granted PalVfsRename through RBT_SYS_VFS_RENAME (0x101D) backed by
+ * VfsScope.rename; keep capability, write-right, and path containment guards.
  */
 int PalVfsRename(const pal_vfs_cap_t *cap, const char *old_rel_path, const char *new_rel_path) {
     if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_WRITE) != 0) {
@@ -953,11 +953,12 @@ int PalVfsRename(const pal_vfs_cap_t *cap, const char *old_rel_path, const char 
         pal_vfs_validate_rel_path(new_rel_path, 0, &new_len) != 0) {
         return -1;
     }
-    (void)old_len;
-    (void)new_len;
-    *rbt_pal_errno() = RBT_ENOSYS;
-    return -1;
+    return rbt_pal_vfs_rename(cap->handle, old_rel_path, old_len, new_rel_path, new_len);
 }
+
+/* VfsScope does not yet expose truncate; enforce capability and argument
+ * bounds strictly and fail closed with RBT_ENOSYS on valid granted caps.
+ */
 
 int PalVfsTruncate(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t new_size) {
     if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_WRITE) != 0) {

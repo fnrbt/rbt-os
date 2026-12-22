@@ -481,6 +481,29 @@ int rbt_pal_vfs_revoke(uint64_t vfs_cap) {
     return rbt_finish_int(rbt_syscall1(RBT_SYS_VFS_REVOKE, (int64_t)vfs_cap));
 }
 
+int rbt_pal_vfs_rename(
+    uint64_t vfs_cap,
+    const char *old_rel_path,
+    size_t old_path_len,
+    const char *new_rel_path,
+    size_t new_path_len)
+{
+    if ((old_path_len > 0 && old_rel_path == NULL) ||
+        (new_path_len > 0 && new_rel_path == NULL) ||
+        old_path_len > (size_t)INT64_MAX ||
+        new_path_len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall5(
+        RBT_SYS_VFS_RENAME,
+        (int64_t)vfs_cap,
+        (int64_t)(uintptr_t)old_rel_path,
+        (int64_t)old_path_len,
+        (int64_t)(uintptr_t)new_rel_path,
+        (int64_t)new_path_len));
+}
+
 _Noreturn void rbt_pal_exit(int64_t code) {
     (void)rbt_syscall1(RBT_SYS_EXIT, code);
     for (;;) {
