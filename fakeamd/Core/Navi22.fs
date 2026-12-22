@@ -1435,8 +1435,13 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let src = mcPair (dw 3) (dw 4)
                 let dst = mcPair (dw 5) (dw 6)
                 let dst2 = if broadcast then mcPair (dw 7) (dw 8) else 0UL
-                let ok = copySdmaBytes vmid src dst count broadcast dst2
-                k, false, not ok
+                let span = uint64 (count - 1)
+                if src > UInt64.MaxValue - span || dst > UInt64.MaxValue - span || (broadcast && dst2 > UInt64.MaxValue - span) then
+                    report ($"SDMA{inst} COPY_LINEAR address overflow src=0x{src:x} dst=0x{dst:x} dst2=0x{dst2:x} len={count}")
+                    k, false, true
+                else
+                    let ok = copySdmaBytes vmid src dst count broadcast dst2
+                    k, false, not ok
         | 1u when sub = 4u -> // SDMA_OP_COPY (LINEAR_SUBWIN, navi10_sdma_pkt_open.h)
             if n < 13 then 0, false, false
             else
@@ -1458,10 +1463,15 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 if k > n then 0, false, false
                 else
                     let dst = mcPair (dw 1 &&& 0xFFFFFFFCu) (dw 2)
-                    let b = Array.zeroCreate<byte> (count * 4)
-                    Buffer.BlockCopy(buf, (p + 4) * 4, b, 0, b.Length)
-                    let ok = writeMcBytesV vmid dst b 0 b.Length true
-                    k, false, not ok
+                    let bytes = uint64 count * 4UL
+                    if dst > UInt64.MaxValue - (bytes - 1UL) then
+                        report ($"SDMA{inst} WRITE_LINEAR address overflow dst=0x{dst:x} len={bytes}")
+                        k, false, true
+                    else
+                        let b = Array.zeroCreate<byte> (count * 4)
+                        Buffer.BlockCopy(buf, (p + 4) * 4, b, 0, b.Length)
+                        let ok = writeMcBytesV vmid dst b 0 b.Length true
+                        k, false, not ok
         | 4u -> // SDMA_OP_INDIRECT
             if inIb then
                 report ($"SDMA{inst} nested INDIRECT packet")
@@ -1565,6 +1575,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let size = 1 <<< int (h >>> 30)
                 if size > 4 || h &&& 0x30000u <> 0u || (dst ||| uint64 count) &&& uint64 (size - 1) <> 0UL then
                     report ($"SDMA{inst} invalid CONST_FILL size/alignment")
+                    5, false, true
+                elif dst > UInt64.MaxValue - uint64 (count - 1) then
+                    report ($"SDMA{inst} CONST_FILL address overflow dst=0x{dst:x} len={count}")
                     5, false, true
                 else
                     for i in 0 .. min count sdmaCopyBuf.Length - 1 do

@@ -112,6 +112,15 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
             if size < 0 || tmrSize = 0UL || tmrNext >= tmrSize || uint64 size > tmrSize - tmrNext then
                 ctx.Warn($"""PSP: LOAD_IP_FW {PspFw.name t}: no room in TMR""")
                 status <- 0xFFFF0005u
+            elif size > 0 && src > UInt64.MaxValue - uint64 (size - 1) then
+                ctx.Lint("psp_fw_fault", $"{PspFw.name t}:read_overflow", $"PSP: LOAD_IP_FW {PspFw.name t} read address overflow at 0x{src:x} ({size} bytes)")
+                status <- 0xFFFF0005u
+            elif tmrMc > UInt64.MaxValue - tmrNext then
+                ctx.Lint("psp_fw_fault", $"{PspFw.name t}:write_overflow", $"PSP: LOAD_IP_FW {PspFw.name t} write address overflow at 0x{tmrMc:x} ({size} bytes)")
+                status <- 0xFFFF0005u
+            elif size > 0 && (tmrMc + tmrNext) > UInt64.MaxValue - uint64 (size - 1) then
+                ctx.Lint("psp_fw_fault", $"{PspFw.name t}:write_overflow", $"PSP: LOAD_IP_FW {PspFw.name t} write address overflow at 0x{tmrMc + tmrNext:x} ({size} bytes)")
+                status <- 0xFFFF0005u
             else
                 match copyToTmr src size with
                 | Error (op, va) ->
@@ -154,8 +163,14 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
             let mutable stop = false
             while not stop && rptr <> wptr % sizeDw && guard < 64 do
                 guard <- guard + 1
-                let frameAddr = ringBase + uint64 rptr * 4UL
-                if not (view.ReadBytes(frameAddr, frame, 0, 64)) then
+                let rptrBytes = uint64 rptr * 4UL
+                let frameOverflow = ringBase > UInt64.MaxValue - rptrBytes || ringBase + rptrBytes > UInt64.MaxValue - 63UL
+                let frameAddr = ringBase + rptrBytes
+                if frameOverflow then
+                    ctx.Lint("psp_ring_fault", "gpcom:overflow", $"PSP: GPCOM ring address overflow at 0x{ringBase:x} (rptr 0x{rptr:x})")
+                    failures <- failures + 1
+                    stop <- true
+                elif not (view.ReadBytes(frameAddr, frame, 0, 64)) then
                     ctx.Lint("psp_ring_fault", "gpcom", $"PSP: GPCOM ring read fault at 0x{frameAddr:x}")
                     failures <- failures + 1
                     stop <- true
@@ -163,7 +178,12 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                     let cmdMc = mc (rd32 frame 0) (rd32 frame 4)
                     let fenceMc = mc (rd32 frame 12) (rd32 frame 16)
                     let fenceVal = rd32 frame 20
-                    if not (view.ReadBytes(cmdMc, cmdBuf, 0, 1024)) then
+                    if cmdMc > UInt64.MaxValue - 1023UL then
+                        ctx.Lint("psp_cmd_fault", $"0x{cmdMc:x}:overflow", $"PSP: command buffer address overflow at 0x{cmdMc:x}")
+                        failures <- failures + 1
+                        rptr <- (rptr + 16u) % sizeDw
+                        stop <- true
+                    elif not (view.ReadBytes(cmdMc, cmdBuf, 0, 1024)) then
                         ctx.Lint("psp_cmd_fault", $"0x{cmdMc:x}", $"PSP: command buffer read fault at 0x{cmdMc:x}")
                         failures <- failures + 1
                         rptr <- (rptr + 16u) % sizeDw
@@ -180,29 +200,34 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                                 let taFault op (va: uint64) =
                                     ctx.Lint("psp_ta_fault", $"0x{va:x}", $"PSP: TA shared buffer {op} fault at 0x{va:x} (session {sid})")
                                     taOk <- false
-                                // SECUREDISPLAY QUERY_TA: status 0, query_cmd_ret 0xAB.
-                                // DTM topology (2/3/4): dtm_status (+8) = 0.  Others: status 0.
-                                let isQueryTa =
-                                    if taCmd <> 1u then Some false
-                                    else
-                                        match tryRead32 shm with
-                                        | None -> taFault "read" shm; None
-                                        | Some w0 when w0 <> 1u -> Some false
-                                        | Some _ ->
-                                            match tryRead32 (shm + 4UL) with
-                                            | None -> taFault "read" (shm + 4UL); None
-                                            | Some w1 when w1 <> 1u -> Some false
+                                let shmSpan = if taCmd = 1u then 35UL else 11UL
+                                if shm > UInt64.MaxValue - shmSpan then
+                                    ctx.Lint("psp_ta_fault", $"0x{shm:x}:overflow", $"PSP: TA shared buffer address overflow at 0x{shm:x} (session {sid})")
+                                    taOk <- false
+                                else
+                                    // SECUREDISPLAY QUERY_TA: status 0, query_cmd_ret 0xAB.
+                                    // DTM topology (2/3/4): dtm_status (+8) = 0.  Others: status 0.
+                                    let isQueryTa =
+                                        if taCmd <> 1u then Some false
+                                        else
+                                            match tryRead32 shm with
+                                            | None -> taFault "read" shm; None
+                                            | Some w0 when w0 <> 1u -> Some false
                                             | Some _ ->
-                                                match tryRead32 (shm + 8UL) with
-                                                | None -> taFault "read" (shm + 8UL); None
-                                                | Some w2 -> Some (w2 = 0u)
-                                match isQueryTa with
-                                | None -> ()
-                                | Some true ->
-                                    if not (tryWrite32 (shm + 4UL) 0u) then taFault "write" (shm + 4UL)
-                                    elif not (tryWrite32 (shm + 32UL) 0xABu) then taFault "write" (shm + 32UL)
-                                | Some false ->
-                                    if not (tryWrite32 (shm + 8UL) 0u) then taFault "write" (shm + 8UL)
+                                                match tryRead32 (shm + 4UL) with
+                                                | None -> taFault "read" (shm + 4UL); None
+                                                | Some w1 when w1 <> 1u -> Some false
+                                                | Some _ ->
+                                                    match tryRead32 (shm + 8UL) with
+                                                    | None -> taFault "read" (shm + 8UL); None
+                                                    | Some w2 -> Some (w2 = 0u)
+                                    match isQueryTa with
+                                    | None -> ()
+                                    | Some true ->
+                                        if not (tryWrite32 (shm + 4UL) 0u) then taFault "write" (shm + 4UL)
+                                        elif not (tryWrite32 (shm + 32UL) 0xABu) then taFault "write" (shm + 32UL)
+                                    | Some false ->
+                                        if not (tryWrite32 (shm + 8UL) 0u) then taFault "write" (shm + 8UL)
                             | _ -> ()
                         if not taOk then
                             failures <- failures + 1
@@ -211,6 +236,10 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                             let pending = execute ()
                             if not (view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96)) then   // response first
                                 ctx.Lint("psp_resp_fault", $"0x{cmdMc + 864UL:x}", $"PSP: response write fault at 0x{cmdMc + 864UL:x}")
+                                failures <- failures + 1
+                                stop <- true
+                            elif fenceMc > UInt64.MaxValue - 3UL then
+                                ctx.Lint("psp_fence_fault", $"0x{fenceMc:x}:overflow", $"PSP: fence address overflow at 0x{fenceMc:x}")
                                 failures <- failures + 1
                                 stop <- true
                             elif not (tryWrite32 fenceMc fenceVal) then                     // then the fence
@@ -278,7 +307,10 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                 ctx.Log($"""PSP: GPCOM ring at mc 0x{ringBase:x} size 0x{ringSize:x}""")
                 r.[a] <- 0x80000000u ||| (cmd <<< 16)
             | 3u -> // DESTROY_RINGS
+                ringBase <- 0UL
+                ringSize <- 0u
                 ringActive <- false
+                rptr <- 0u
                 r.[a] <- 0x80000000u ||| (cmd <<< 16)
             | _ ->
                 ctx.Lint("psp_mailbox", v.ToString("x"), $"""PSP: unknown C2PMSG_64 command 0x{v:x}""")

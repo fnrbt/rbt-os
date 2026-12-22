@@ -11259,6 +11259,422 @@ let testVegaW27FaultPaths (chipName: string) =
         (sdmaOk && pspOk)
         $"sdma={sdmaOk}({ibOver1Ok}/{ibOverMaxOk}/{ibExactOk}/{ibValidOk}/{tsSetOk}/{tsGetOk}/{tsSub3Ok}/{tsSubFFOk}/{fenceHiOk}/{pollHiOk}) psp={pspOk}({preResetOk}/{postResetZeroOk}/{inactiveOk}/{reinitOk})"
 
+let private testNavi22W28SdmaOverflowGuards () =
+    let logs = Collections.Generic.List<string>()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.RaiseVector _ = ()
+            member _.IrqMode() = 1
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg }
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    let mem = SparseNavi22Memory(dev.VramSize)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 8
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let gc1Off off = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 off) * 4UL
+    let sdmaOff inst rel = gcOff (rel + inst * Navi22Regs.SDMA_INSTANCE_STRIDE)
+    let get off =
+        dev.BarRead(5, off, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let db64 (dwOff: int) (v: uint64) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 8), v) |> ignore
+        dev.BarWrite(2, uint64 dwOff * 4UL, buf, 8)
+    let writeDwords (addr: uint64) (dws: uint32[]) =
+        let b = Array.zeroCreate<byte> (dws.Length * 4)
+        Buffer.BlockCopy(dws, 0, b, 0, b.Length)
+        mem.WriteBytes(addr, b, 0, b.Length) |> ignore
+    let clearFault () =
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) (Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK ||| 1u)
+    let faultStatus () = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let hasLog (substr: string) = logs |> Seq.exists (fun m -> m.Contains substr)
+
+    let rb = 0x1B00_0000UL
+    let src = 0x1B00_1000UL
+    let dst = 0x1B00_4000UL
+    let dst2 = 0x1B00_8000UL
+    let mutable wp = 0UL
+    let resetSdma () =
+        dev.Reset()
+        wp <- 0UL
+        logs.Clear()
+        clearFault ()
+        set (gc1Off Navi22Regs.SDMA0_UCODE_ADDR) 0u
+        set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+        set (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rb >>> 8))
+        set (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rb >>> 40))
+        set (sdmaOff 0 Navi22Regs.SDMA0_GFX_DOORBELL) (1u <<< 28)
+        set (sdmaOff 0 Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET) (0x56u <<< 2)
+        set (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_CNTL) (1u ||| (9u <<< 1)) // 2 KiB, VMID 0
+        set (sdmaOff 0 Navi22Regs.SDMA0_F32_CNTL) 0u
+    let runSdma (pkts: uint32[]) =
+        writeDwords (rb + wp) pkts
+        wp <- wp + uint64 (pkts.Length * 4)
+        db64 0x56 wp
+
+    // 1. COPY_LINEAR src overflow (multi-chunk 8 KiB span crossing UInt64.MaxValue): no partial write, no VM fault.
+    resetSdma ()
+    mem.Write32(dst, 0xAAAA_8001u)
+    let hiSrc = 0xFFFF_FFFF_FFFF_EC00UL // + 8191 crosses UInt64.MaxValue
+    runSdma [| 1u; 8191u; 0u; uint32 hiSrc; uint32 (hiSrc >>> 32); uint32 dst; uint32 (dst >>> 32) |]
+    let copySrcOvOk =
+        dev.SdmaFaulted 0 && mem.Read32 dst = 0xAAAA_8001u &&
+        faultStatus () = 0u && hasLog "COPY_LINEAR address overflow"
+
+    // 2. COPY_LINEAR dst overflow (multi-chunk 8 KiB span crossing UInt64.MaxValue): no partial write, no VM fault.
+    resetSdma ()
+    mem.Write32(src, 0x1122_3344u)
+    let hiDst = 0xFFFF_FFFF_FFFF_EC00UL
+    runSdma [| 1u; 8191u; 0u; uint32 src; uint32 (src >>> 32); uint32 hiDst; uint32 (hiDst >>> 32) |]
+    let copyDstOvOk =
+        dev.SdmaFaulted 0 && faultStatus () = 0u && hasLog "COPY_LINEAR address overflow"
+
+    // 3. COPY_BROADCAST_LINEAR dst2 overflow: primary dst MUST remain untouched (no partial write).
+    resetSdma ()
+    mem.Write32(src, 0x5566_7788u)
+    mem.Write32(dst, 0xAAAA_8002u)
+    let hiDst2 = 0xFFFF_FFFF_FFFF_FFFCUL
+    runSdma [| 1u ||| (1u <<< 27); 7u; 0u
+               uint32 src; uint32 (src >>> 32)
+               uint32 dst; uint32 (dst >>> 32)
+               uint32 hiDst2; uint32 (hiDst2 >>> 32) |]
+    let copyBcastOvOk =
+        dev.SdmaFaulted 0 && mem.Read32 dst = 0xAAAA_8002u &&
+        faultStatus () = 0u && hasLog "COPY_LINEAR address overflow"
+
+    // 4. Valid COPY_BROADCAST_LINEAR succeeds.
+    resetSdma ()
+    mem.Write32(src, 0xCAFE_B0BAu)
+    mem.Write32(src + 4UL, 0xDEED_BEEFu)
+    mem.Write32(dst, 0u); mem.Write32(dst2, 0u)
+    runSdma [| 1u ||| (1u <<< 27); 7u; 0u
+               uint32 src; uint32 (src >>> 32)
+               uint32 dst; uint32 (dst >>> 32)
+               uint32 dst2; uint32 (dst2 >>> 32) |]
+    let copyValidOk =
+        not (dev.SdmaFaulted 0) &&
+        mem.Read32 dst = 0xCAFE_B0BAu && mem.Read32 (dst + 4UL) = 0xDEED_BEEFu &&
+        mem.Read32 dst2 = 0xCAFE_B0BAu && mem.Read32 (dst2 + 4UL) = 0xDEED_BEEFu
+
+    // 5. WRITE_LINEAR overflow: 2 dwords at 0xFFFF_FFFF_FFFF_FFFCUL and multi-dword crossing UInt64.MaxValue.
+    resetSdma ()
+    let hiWr = 0xFFFF_FFFF_FFFF_FFFCUL
+    runSdma [| 2u; uint32 hiWr; uint32 (hiWr >>> 32); 1u; 0xBAD0_8001u; 0xBAD0_8002u |]
+    let writeOvOk =
+        dev.SdmaFaulted 0 && faultStatus () = 0u && hasLog "WRITE_LINEAR address overflow"
+
+    resetSdma ()
+    mem.Write32(dst, 0u)
+    runSdma [| 2u; uint32 dst; uint32 (dst >>> 32); 1u; 0x1234_5678u; 0x9ABC_DEF0u |]
+    let writeValidOk =
+        not (dev.SdmaFaulted 0) &&
+        mem.Read32 dst = 0x1234_5678u && mem.Read32 (dst + 4UL) = 0x9ABC_DEF0u
+
+    // 6. CONST_FILL overflow: single-dword wrap and multi-chunk 8 KiB span crossing UInt64.MaxValue.
+    resetSdma ()
+    let hiFill1 = 0xFFFF_FFFF_FFFF_FFFCUL
+    runSdma [| 11u ||| (2u <<< 30); uint32 hiFill1; uint32 (hiFill1 >>> 32); 0xFACE_0001u; 7u |]
+    let fillOv1Ok =
+        dev.SdmaFaulted 0 && faultStatus () = 0u && hasLog "CONST_FILL address overflow"
+
+    resetSdma ()
+    let hiFill2 = 0xFFFF_FFFF_FFFF_EC00UL
+    runSdma [| 11u ||| (2u <<< 30); uint32 hiFill2; uint32 (hiFill2 >>> 32); 0xFACE_0002u; 8191u |]
+    let fillOv2Ok =
+        dev.SdmaFaulted 0 && faultStatus () = 0u && hasLog "CONST_FILL address overflow"
+
+    resetSdma ()
+    mem.Write32(dst, 0u); mem.Write32(dst + 4UL, 0u)
+    runSdma [| 11u ||| (2u <<< 30); uint32 dst; uint32 (dst >>> 32); 0xFEED_F00Du; 7u |]
+    let fillValidOk =
+        not (dev.SdmaFaulted 0) &&
+        mem.Read32 dst = 0xFEED_F00Du && mem.Read32 (dst + 4UL) = 0xFEED_F00Du
+
+    // 7. Default 3-arg Navi22 remains cold (MP0/MP1/SDMA inactive).
+    let cold = Navi22(host, None, ReadOnlyMemory<byte>.Empty)
+    cold.AttachMemory(mem)
+    let coldBuf = Array.zeroCreate<byte> 4
+    let coldGet off =
+        cold.BarRead(5, off, coldBuf, 4)
+        BitConverter.ToUInt32(coldBuf, 0)
+    let coldSet off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(coldBuf, 0, 4), v) |> ignore
+        cold.BarWrite(5, off, coldBuf, 4)
+    coldSet (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+    coldSet (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rb >>> 8))
+    coldSet (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rb >>> 40))
+    coldSet (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_CNTL) (1u ||| (9u <<< 1))
+    coldSet (sdmaOff 0 Navi22Regs.SDMA0_F32_CNTL) 0u
+    coldSet (sdmaOff 0 Navi22Regs.SDMA0_GFX_RB_WPTR) 28u
+    let coldOk =
+        coldGet (uint64 (Chips.reg Chips.navi22 MP0 0 Navi22Regs.MP0_C2PMSG_81) * 4UL) = 0u &&
+        not cold.PspSosAlive && cold.PspCommands = 0 &&
+        cold.SdmaExecuted 0 = 0L && not (cold.SdmaFaulted 0)
+
+    check "Navi W28 SDMA COPY/WRITE/CONST_FILL overflow guards & cold 3-arg Navi22"
+        (copySrcOvOk && copyDstOvOk && copyBcastOvOk && copyValidOk &&
+         writeOvOk && writeValidOk && fillOv1Ok && fillOv2Ok && fillValidOk && coldOk)
+        $"copy={copySrcOvOk}/{copyDstOvOk}/{copyBcastOvOk}/{copyValidOk} write={writeOvOk}/{writeValidOk} fill={fillOv1Ok}/{fillOv2Ok}/{fillValidOk} cold={coldOk}"
+
+let testVegaW28Psp10Guards (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(level, msg) = (rawHost :> IAmdHost).Log(level, msg) }
+    let clock = ManualClock()
+    let lintMsgs = ResizeArray<string>()
+    let lint = Lint(fun m -> lintMsgs.Add m)
+    let regs = RegFile(int (opts.Chip.MmioBarSize / 4L), fun _ _ -> ())
+    let ctx =
+        { Chip = opts.Chip; Opts = opts; Regs = regs; Host = host; Clock = clock
+          VramBase = AmdOptions.vramBase opts; VramSize = 16UL * 1048576UL; Linter = lint }
+    let mem = PhysMem(host)
+    let gmc = Gmc9(ctx, mem)
+    let psp = Psp10(ctx, gmc)
+    gmc.Reset(); psp.Reset()
+
+    let gartPt = 0x1A_0000UL
+    let pRing = 0x1A_1000UL      // VMID0 VA 0x0000
+    let pCmd = 0x1A_2000UL       // VMID0 VA 0x1000
+    let pFw = 0x1A_3000UL        // VMID0 VA 0x2000
+    let pFence = 0x1A_4000UL     // VMID0 VA 0x3000
+    let pShm = 0x1A_5000UL       // VMID0 VA 0x4000
+    let pTmr = 0x1A_6000UL       // VMID0 VA 0x5000
+    let pTmr2 = 0x1A_7000UL      // VMID0 VA 0x6000
+    let setGart idx pte = rawHost.W64(gartPt + uint64 (idx * 8), pte)
+    setGart 0 (pRing ||| 1UL)
+    setGart 1 (pCmd ||| 1UL)
+    setGart 2 (pFw ||| 1UL)
+    setGart 3 (pFence ||| 1UL)
+    setGart 4 (pShm ||| 1UL)
+    setGart 5 (pTmr ||| 1UL)
+    setGart 6 (pTmr2 ||| 1UL)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, uint32 gartPt)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32, uint32 (gartPt >>> 32))
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, 0u)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32, 0u)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, 6u)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32, 0u)
+    regs.Write(Mmhub.VM_CONTEXT0_CNTL, 1u)
+
+    let hasLint (substr: string) = lintMsgs |> Seq.exists (fun m -> m.Contains substr)
+    let clearLint () = lint.Reset(); lintMsgs.Clear()
+    let clearCmd () = Array.Clear(rawHost.Ram, int pCmd, 1024)
+    let writeFrame slot cmdVa fenceVa fenceVal =
+        let fr = pRing + uint64 (slot * 64)
+        Array.Clear(rawHost.Ram, int fr, 64)
+        rawHost.W64(fr, cmdVa)
+        rawHost.W32(fr + 12UL, uint32 fenceVa)
+        rawHost.W32(fr + 16UL, uint32 (fenceVa >>> 32))
+        rawHost.W32(fr + 20UL, fenceVal)
+    let initRing (baseVa: uint64) (sizeBytes: uint32) =
+        regs.Write(Mp.MP0_SMN_C2PMSG_69, uint32 baseVa)
+        regs.Write(Mp.MP0_SMN_C2PMSG_70, uint32 (baseVa >>> 32))
+        regs.Write(Mp.MP0_SMN_C2PMSG_71, sizeBytes)
+        regs.Write(Mp.MP0_SMN_C2PMSG_67, 0u)
+        regs.Write(Mp.MP0_SMN_C2PMSG_64, 2u <<< 16)
+    let resetPspAndRing () =
+        psp.Reset()
+        clearLint ()
+        Array.Clear(rawHost.Ram, int pRing, 4096)
+        Array.Clear(rawHost.Ram, int pFence, 4096)
+        initRing 0UL 0x1000u
+
+    // 1. DESTROY_RINGS (cmd 3u) clears ringBase/ringSize/ringActive/rptr.
+    resetPspAndRing ()
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 4u) // LOAD_ASD
+    rawHost.W32(pCmd + 28UL + 8UL, 0x200u)
+    writeFrame 0 0x1000UL 0x3000UL 0x2801u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    let preDestroyOk = psp.Commands = 1 && rawHost.R32(pFence) = 0x2801u
+    regs.Write(Mp.MP0_SMN_C2PMSG_64, 3u <<< 16) // DESTROY_RINGS
+    let destroyAckOk = regs.Read(Mp.MP0_SMN_C2PMSG_64) = (0x80000000u ||| (3u <<< 16))
+    writeFrame 1 0x1000UL 0x3000UL 0x2802u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 32u)
+    let inactiveAfterDestroyOk = psp.Commands = 1 && rawHost.R32(pFence) = 0x2801u
+    // Re-init with size=0 stays inactive; re-init with valid ring runs cleanly from rptr=0.
+    initRing 0UL 0u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 32u)
+    let zeroSizeInactiveOk = psp.Commands = 1
+    initRing 0UL 0x1000u
+    writeFrame 0 0x1000UL 0x3000UL 0x2803u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    let reinitAfterDestroyOk = psp.Commands = 2 && rawHost.R32(pFence) = 0x2803u
+    let destroyOk = preDestroyOk && destroyAckOk && inactiveAfterDestroyOk && zeroSizeInactiveOk && reinitAfterDestroyOk
+
+    // 2. LOAD_IP_FW src + size and TMR dst + size wraparound guards.
+    resetPspAndRing ()
+    // Setup valid TMR at 0x5000 size 0x2000.
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 5u)
+    rawHost.W64(pCmd + 28UL, 0x5000UL)
+    rawHost.W32(pCmd + 36UL, 0x2000u)
+    writeFrame 0 0x1000UL 0x3000UL 0x2810u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    // 2a. src = 0xFFFF_FFFF_FFFF_FFF8UL, size = 16 -> read overflow, no wraparound read from VA 0.
+    clearLint ()
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 6u)
+    rawHost.W64(pCmd + 28UL, 0xFFFF_FFFF_FFFF_FFF8UL)
+    rawHost.W32(pCmd + 36UL, 16u)
+    rawHost.W32(pCmd + 40UL, uint32 PspFw.VCN)
+    writeFrame 1 0x1000UL 0x3000UL 0x2811u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 32u)
+    let fwSrcOvOk =
+        rawHost.R32(pCmd + 864UL) = 0xFFFF0005u &&
+        not (psp.Loaded PspFw.VCN) && psp.Failures = 1 &&
+        hasLint "HWLINT psp_fw_fault:" && hasLint "read address overflow"
+
+    // 2b. tmrMc = 0xFFFF_FFFF_FFFF_F000UL, size = 0x2000; LOAD_IP_FW size = 0x1004 wraps dst to VA 0 -> blocked.
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 5u)
+    rawHost.W64(pCmd + 28UL, 0xFFFF_FFFF_FFFF_F000UL)
+    rawHost.W32(pCmd + 36UL, 0x2000u)
+    writeFrame 2 0x1000UL 0x3000UL 0x2812u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 48u)
+    rawHost.W32(pRing, 0xAAAA_2800u)
+    rawHost.W32(pFw, 0xDEAD_BEEFu)
+    clearLint ()
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 6u)
+    rawHost.W64(pCmd + 28UL, 0x2000UL)
+    rawHost.W32(pCmd + 36UL, 0x1004u)
+    rawHost.W32(pCmd + 40UL, uint32 PspFw.VCN)
+    writeFrame 3 0x1000UL 0x3000UL 0x2813u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 64u)
+    let fwDstOvOk =
+        rawHost.R32(pCmd + 864UL) = 0xFFFF0005u &&
+        not (psp.Loaded PspFw.VCN) && psp.Failures = 2 &&
+        rawHost.R32(pRing) = 0xAAAA_2800u &&
+        hasLint "HWLINT psp_fw_fault:" && hasLint "write address overflow"
+
+    // 2c. Valid TMR + LOAD_IP_FW succeeds.
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 5u)
+    rawHost.W64(pCmd + 28UL, 0x5000UL)
+    rawHost.W32(pCmd + 36UL, 0x2000u)
+    writeFrame 4 0x1000UL 0x3000UL 0x2814u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 80u)
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 6u)
+    rawHost.W64(pCmd + 28UL, 0x2000UL)
+    rawHost.W32(pCmd + 36UL, 16u)
+    rawHost.W32(pCmd + 40UL, uint32 PspFw.VCN)
+    writeFrame 5 0x1000UL 0x3000UL 0x2815u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 96u)
+    let fwValidOk = rawHost.R32(pCmd + 864UL) = 0u && psp.Loaded PspFw.VCN && rawHost.R32(pTmr) = 0xDEAD_BEEFu
+
+    // 3. INVOKE_CMD (3u) TA shared buffer wraparound guards (taCmd=1 QUERY_TA and taCmd=2).
+    resetPspAndRing ()
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 1u) // LOAD_TA with shm = 0xFFFF_FFFF_FFFF_FFE0UL (shm + 32 wraps to VA 0!)
+    rawHost.W32(pCmd + 28UL + 8UL, 0x100u)
+    rawHost.W64(pCmd + 28UL + 16UL, 0xFFFF_FFFF_FFFF_FFE0UL)
+    writeFrame 0 0x1000UL 0x3000UL 0x2820u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    let sidOv1 = rawHost.R32(pCmd + 868UL)
+    rawHost.W32(pRing, 0xAAAA_2801u)
+    clearLint ()
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u) // INVOKE_CMD QUERY_TA
+    rawHost.W32(pCmd + 28UL, sidOv1)
+    rawHost.W32(pCmd + 32UL, 1u)
+    writeFrame 1 0x1000UL 0x3000UL 0x2821u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 32u)
+    let invokeQueryOvOk =
+        psp.Failures = 1 && rawHost.R32(pRing) = 0xAAAA_2801u &&
+        hasLint "HWLINT psp_ta_fault:" && hasLint "address overflow"
+
+    resetPspAndRing ()
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 1u) // LOAD_TA with shm = 0xFFFF_FFFF_FFFF_FFF8UL (shm + 8 wraps to VA 0!)
+    rawHost.W32(pCmd + 28UL + 8UL, 0x100u)
+    rawHost.W64(pCmd + 28UL + 16UL, 0xFFFF_FFFF_FFFF_FFF8UL)
+    writeFrame 0 0x1000UL 0x3000UL 0x2822u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    let sidOv2 = rawHost.R32(pCmd + 868UL)
+    rawHost.W32(pRing, 0xAAAA_2802u)
+    clearLint ()
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u) // INVOKE_CMD taCmd=2
+    rawHost.W32(pCmd + 28UL, sidOv2)
+    rawHost.W32(pCmd + 32UL, 2u)
+    writeFrame 1 0x1000UL 0x3000UL 0x2823u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 32u)
+    let invokeOtherOvOk =
+        psp.Failures = 1 && rawHost.R32(pRing) = 0xAAAA_2802u &&
+        hasLint "HWLINT psp_ta_fault:" && hasLint "address overflow"
+
+    // Valid INVOKE_CMD QUERY_TA still works cleanly.
+    resetPspAndRing ()
+    rawHost.W32(pShm + 0UL, 1u); rawHost.W32(pShm + 4UL, 1u); rawHost.W32(pShm + 8UL, 0u); rawHost.W32(pShm + 32UL, 0u)
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 1u)
+    rawHost.W32(pCmd + 28UL + 8UL, 0x100u)
+    rawHost.W64(pCmd + 28UL + 16UL, 0x4000UL)
+    writeFrame 0 0x1000UL 0x3000UL 0x2824u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    let sidValid = rawHost.R32(pCmd + 868UL)
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u)
+    rawHost.W32(pCmd + 28UL, sidValid)
+    rawHost.W32(pCmd + 32UL, 1u)
+    writeFrame 1 0x1000UL 0x3000UL 0x2825u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 32u)
+    let invokeValidOk =
+        psp.Failures = 0 && rawHost.R32(pShm + 4UL) = 0u && rawHost.R32(pShm + 32UL) = 0xABu
+
+    // 4. processRing frameAddr / cmdMc / fenceMc wraparound guards.
+    psp.Reset(); clearLint ()
+    rawHost.W32(pRing, 0xAAAA_2803u)
+    initRing 0xFFFF_FFFF_FFFF_FFE0UL 128u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    let ringOvOk =
+        psp.Failures = 1 && psp.Commands = 0 &&
+        hasLint "HWLINT psp_ring_fault:" && hasLint "address overflow"
+
+    resetPspAndRing ()
+    writeFrame 0 0xFFFF_FFFF_FFFF_FC04UL 0x3000UL 0x2830u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    let cmdOvOk =
+        psp.Failures = 1 && psp.Commands = 0 &&
+        hasLint "HWLINT psp_cmd_fault:" && hasLint "address overflow"
+
+    resetPspAndRing ()
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 7u) // DESTROY_TMR (advance rptr to slot 1)
+    writeFrame 0 0x1000UL 0x3000UL 0x2830u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+    rawHost.W32(pRing, 0xAAAA_2804u)
+    clearLint ()
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 5u)
+    rawHost.W64(pCmd + 28UL, 0x5000UL)
+    rawHost.W32(pCmd + 36UL, 0x2000u)
+    writeFrame 1 0x1000UL 0xFFFF_FFFF_FFFF_FFFEUL 0x2831u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 32u)
+    let fenceOvOk =
+        psp.Failures = 1 && psp.Commands = 1 && rawHost.R32(pRing) = 0xAAAA_2804u &&
+        hasLint "HWLINT psp_fence_fault:" && hasLint "address overflow"
+
+    check $"{chipName} Vega W28 Psp10 DESTROY_RINGS & LOAD_IP_FW/INVOKE_CMD/GPCOM wraparound guards"
+        (destroyOk && fwSrcOvOk && fwDstOvOk && fwValidOk &&
+         invokeQueryOvOk && invokeOtherOvOk && invokeValidOk &&
+         ringOvOk && cmdOvOk && fenceOvOk)
+        $"destroy={destroyOk}({preDestroyOk}/{destroyAckOk}/{inactiveAfterDestroyOk}/{zeroSizeInactiveOk}/{reinitAfterDestroyOk}) fw={fwSrcOvOk}/{fwDstOvOk}/{fwValidOk} inv={invokeQueryOvOk}/{invokeOtherOvOk}/{invokeValidOk} gpcom={ringOvOk}/{cmdOvOk}/{fenceOvOk}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -11305,6 +11721,7 @@ let main argv =
             testNavi22RbSizeBounds ()
             testNavi22HqdSizeBoundsAndKiqPending ()
             testNavi22W27SubwinRangeOk ()
+            testNavi22W28SdmaOverflowGuards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -11318,5 +11735,6 @@ let main argv =
             testVegaW25FaultPaths c
             testVegaW26FaultPaths c
             testVegaW27FaultPaths c
+            testVegaW28Psp10Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
