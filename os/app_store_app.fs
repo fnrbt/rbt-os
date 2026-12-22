@@ -567,8 +567,19 @@ let applyRpcDisconnected (m: Model) (verb: string) : Model =
         StatusText = verb + " unavailable: LinuxRun/1 disconnected"
         StatusOk = false }
 
+let private formatStatusReply (prefix: string) (fallback: string) (reply: string) : string =
+    if reply.Length = 0 then fallback
+    elif reply.IndexOf('\t') >= 0 then
+        let parts = splitOnChar reply '\t'
+        if parts.Length >= 2 && parts.[1].Length > 0 then prefix + " " + parts.[1]
+        else fallback
+    else reply
+
 let applyInstallReply (m: Model) (appId: string) (reply: string) : Model =
-    let msg = if reply.Length > 0 then reply else "Installed " + appId
+    let msg =
+        if reply.Length > 0 && startsWith reply "installed\t" then "Installed " + appId
+        elif reply.Length > 0 then formatStatusReply "Installed" ("Installed " + appId) reply
+        else "Installed " + appId
     { m with
         Items = setItemInstalled m.Items appId true
         RpcConnected = true
@@ -576,7 +587,10 @@ let applyInstallReply (m: Model) (appId: string) (reply: string) : Model =
         StatusOk = true }
 
 let applyUninstallReply (m: Model) (appId: string) (reply: string) : Model =
-    let msg = if reply.Length > 0 then reply else "Removed " + appId
+    let msg =
+        if reply.Length > 0 && startsWith reply "uninstalled\t" then "Removed " + appId
+        elif reply.Length > 0 then formatStatusReply "Removed" ("Removed " + appId) reply
+        else "Removed " + appId
     { m with
         Items = setItemInstalled m.Items appId false
         RpcConnected = true
@@ -591,7 +605,10 @@ let applyUpdateReply (m: Model) (reply: string) : Model =
         StatusOk = true }
 
 let applyOpenReply (m: Model) (appId: string) (reply: string) : Model =
-    let msg = if reply.Length > 0 then reply else "flatpak_run ok: " + appId
+    let msg =
+        if reply.Length > 0 && startsWith reply "launched\t" then "Launched " + appId
+        elif reply.Length > 0 then reply
+        else "flatpak_run ok: " + appId
     { m with
         RpcConnected = true
         StatusText = msg
@@ -799,8 +816,12 @@ let layoutAndRender (m: Model) : HitBox list * RenderCmd list =
     let rowLimitY = inY + inH
 
     if visible.Length = 0 then
-        cmds <- Text(inX + 16, rowStartY + 34, 13, true, ColInk, "No matching applications") :: cmds
-        cmds <- Text(inX + 16, rowStartY + 56, 12, false, ColMuted, "Try clearing the search query or switching filter tabs.") :: cmds
+        if m.Items.Length = 0 && m.Query.Length = 0 then
+            cmds <- Text(inX + 16, rowStartY + 34, 13, true, ColInk, "Search Flathub above") :: cmds
+            cmds <- Text(inX + 16, rowStartY + 56, 12, false, ColMuted, "The Linux co-kernel starts lazily on first search, install, or launch.") :: cmds
+        else
+            cmds <- Text(inX + 16, rowStartY + 34, 13, true, ColInk, "No matching applications") :: cmds
+            cmds <- Text(inX + 16, rowStartY + 56, 12, false, ColMuted, "Try clearing the search query or switching filter tabs.") :: cmds
     else
         let mutable cy = rowStartY
         let mutable i = startIdx

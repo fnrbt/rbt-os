@@ -2232,6 +2232,9 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
             nl ()
             putcLineRelease ()
         let wayland = HvWayland.createServer rwl1
+        // 0x0 lets xdg_toplevel clients (e.g. GTK4) choose their natural size.
+        wayland.DefaultWidth <- 0
+        wayland.DefaultHeight <- 0
         let outBufs = Array.zeroCreate<HvVsockStreamOut> HvVsock.maxStreams
         for i = 0 to HvVsock.maxStreams - 1 do
             outBufs.[i] <- { Buf = Array.zeroCreate<byte> 0; Off = 0; Len = 0 }
@@ -2267,7 +2270,10 @@ let private hvVsockFailBridgeInFlight (svc: HvVsockService) (reasonJson: string)
 
 let private hvVsockResetWayland (svc: HvVsockService) : unit =
     HvVsock.resetRwl1Session svc.Rwl1
-    svc.Wayland <- HvWayland.createServer svc.Rwl1
+    let fresh = HvWayland.createServer svc.Rwl1
+    fresh.DefaultWidth <- 0
+    fresh.DefaultHeight <- 0
+    svc.Wayland <- fresh
     hvWaylandBridgeResetWindow svc.WaylandBridge
     svc.LastRwl1Stream <- -1
     svc.WlEntered <- false
@@ -2295,10 +2301,16 @@ let private hvVsockFindWlToplevel (srv: HvWayland.WaylandServer) : struct (uint3
 
 let private hvVsockFlushWaylandOut (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid: int) : unit =
     let outFrames = HvWayland.drainOutFrames svc.Wayland
-    for fi = 0 to outFrames.Length - 1 do
-        hvVsockQueueReply svc sid outFrames.[fi]
     if outFrames.Length > 0 then
+        for fi = 0 to outFrames.Length - 1 do
+            hvVsockQueueReply svc sid outFrames.[fi]
         hvVsockFlushStreamOut mux svc sid
+        if svc.WlTimeMs < 5u then
+            putcLineAcquire ()
+            putS "[HV-WAYLAND] tx frames="; putd outFrames.Length
+            putS " sid="; putd sid
+            nl ()
+            putcLineRelease ()
 
 let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService) (scalar: int) : unit =
     let sid = svc.LastRwl1Stream

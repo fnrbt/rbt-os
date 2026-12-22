@@ -550,6 +550,8 @@ let private waylandWindowProc (gpuPort: GpuPort, w: int, h: int) =
                         else false) |> ignore
                 if blittedSeq > 0 && blittedSeq <> lastSeq then
                     lastSeq <- blittedSeq
+                    if blittedSeq <= 2 then
+                        putS "[WAYLAND-WIN] frame seq="; putd blittedSeq; nl ()
                 let ev = RawSurface.poll surface
                 match ev.Scalar with
                 | -1 | 0x06000000 ->
@@ -612,7 +614,7 @@ let private desktopRun (args: HomeArgs) =
                   | Some (wlW, wlH, wlTitle) ->
                       let safeW = min (max 64 wlW) HvVmm.wlBridgeMaxW
                       let safeH = min (max 64 wlH) HvVmm.wlBridgeMaxH
-                      let struct (clientPort, serverPort) = gpuWirePort true false false wlTitle 680 70 true
+                      let struct (clientPort, serverPort) = gpuWirePort true false false wlTitle 720 12 true
                       if not (gpuPortAvailable clientPort) then None
                       else
                           let pid =
