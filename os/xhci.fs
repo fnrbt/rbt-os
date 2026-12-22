@@ -980,17 +980,21 @@ let xhciBiosHandoff (bar: MmioBase) =
             let cap = regSub bar capOff
             regWr8 cap 3<regoff> 1                       // HC OS Owned Semaphore
             let deadline = deadlineInMs 5000L<ms>
-            while not (deadlinePassed deadline) && (regRd8 cap 2<regoff> &&& 1) <> 0 do
+            let mutable owned = regRd8 cap 2<regoff>
+            while not (deadlinePassed deadline) && owned <> 0xFF && (owned &&& 1) <> 0 do
                 cpuRelax ()
-            let biosStill = regRd8 cap 2<regoff> &&& 1
-            if biosStill <> 0 then regWr8 cap 2<regoff> 0  // firmware never let go: take it
-            // USBLEGCTLSTS: SMI enables off, write-1-to-clear the SMI events
-            let ctl = regRd32 cap 4<regoff>
-            let keep = ctl &&& ((7 <<< 1) ||| (0xFF <<< 5) ||| (7 <<< 17))
-            regWr32 cap 4<regoff> (keep ||| (7 <<< 29))
-            putS "[XHCI] BIOS handoff"
-            if biosStill <> 0 then putS " (forced)"
-            nl ()
+                owned <- regRd8 cap 2<regoff>
+            if owned <> 0xFF then
+                let biosStill = owned &&& 1
+                if biosStill <> 0 then regWr8 cap 2<regoff> 0  // firmware never let go: take it
+                // USBLEGCTLSTS: SMI enables off, write-1-to-clear the SMI events
+                let ctl = regRd32 cap 4<regoff>
+                if not (isOnes32 ctl) then
+                    let keep = ctl &&& ((7 <<< 1) ||| (0xFF <<< 5) ||| (7 <<< 17))
+                    regWr32 cap 4<regoff> (keep ||| (7 <<< 29))
+                putS "[XHCI] BIOS handoff"
+                if biosStill <> 0 then putS " (forced)"
+                nl ()
 
 let private xhciStop (hc: Controller) =
     let op = hc.xhciOpBase
@@ -1065,6 +1069,14 @@ let private xhciRun (hc: Controller) =
     if running then putS "[XHCI] Running\n"
     running
 
+// xHCI 1.2 §5.3.1: capability registers end at 0x20, slots/ports must be non-zero,
+// and doorbell/runtime offsets must not overlap capability registers.
+let xhciCapHeaderValid (capLen: int) (hcsParams1: int) (dbOff: int) (rtsOff: int) : bool =
+    let maxSlots = hcsParams1 &&& 0xFF
+    let maxPorts = (hcsParams1 >>> 24) &&& 0xFF
+    capLen >= 0x20 && maxSlots > 0 && maxPorts > 0 &&
+    (dbOff &&& ~~~3) >= capLen && (rtsOff &&& ~~~0x1F) >= capLen
+
 let private xhciInit (hc: Controller) () =
     let bar = hc.bar
     hc.xhciDevices <- pageAllocContiguousK 2
@@ -1089,6 +1101,8 @@ let private xhciInit (hc: Controller) () =
     if isOnes32 capLenWord || isOnes32 hcsParams1 || isOnes32 hcsParams2 || isOnes32 hccParams1 ||
        isOnes32 dbOff || isOnes32 rtsOff then
         failwith "xhci: controller disconnected"
+    if not (xhciCapHeaderValid capLen hcsParams1 dbOff rtsOff) then
+        failwith "xhci: invalid capability header"
 
     hc.xhciOpBase <- regSub bar (capLen * 1<regoff>)
     hc.xhciDbBase <- regSub bar ((dbOff &&& ~~~3) * 1<regoff>)
@@ -1136,6 +1150,12 @@ let private xhciInit (hc: Controller) () =
 // --- Control transfer ---
 let private xhciControlXfer (hc: Controller) (slot: int) (bmReqType: int) (bRequest: int) (wValue: int) (wIndex: int) (wLength: int) (dataBuf: KPtr) (dataDir: int) =
     let dci = 1
+    let ring0 = usbCeRing hc slot dci
+    if not (dmaBufValid ring0) then
+        xhciFailSlot hc slot
+        putS "[XHCI] controller disconnected during control submit\n"
+        XHCI_CC_GONE
+    else
     let setupLo = (bmReqType &&& 0xFF) ||| ((bRequest &&& 0xFF) <<< 8) ||| ((wValue &&& 0xFFFF) <<< 16)
     let setupHi = (wIndex &&& 0xFFFF) ||| ((wLength &&& 0xFFFF) <<< 16)
     let trt = if wLength = 0 then 0 elif dataDir = 1 then 3 else 2

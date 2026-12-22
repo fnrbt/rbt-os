@@ -159,6 +159,12 @@ let ahciIoBoundsOk (lba: int64) (count: int64) (blocks: int64) (maxSectors: int)
     maxSectors > 0 && count >= 1L && count <= int64 maxSectors &&
     lba >= 0L && blocks >= 0L && lba <= blocks && count <= blocks - lba
 
+// ATA IDENTIFY word 106 & words 117-118: logical sector size in bytes (0 on overflow/invalid).
+let ahciLogicalSectorSize (w106: int) (wordsPerSec: int) : int =
+    if (w106 &&& 0xC000) = 0x4000 && (w106 &&& 0x1000) <> 0 then
+        if wordsPerSec <= 0 || wordsPerSec > 0x3FFFFFFF then 0 else wordsPerSec * 2
+    else 512
+
 // Command header slot 0 + FIS + one PRD. write: 1 = host->device
 let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (bytes: int<bytes>) (write: int) =
     let clb = ahGetPtr ps AP_CLB
@@ -232,7 +238,7 @@ let ahciRecover (ps: KPtr) =
         let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
         let ready = link = 1 && ahciPortWait ps 0x20<regoff> 0x88 0 1000000L<us> = 1 &&
                     portR ps 0x24<regoff> = 0x101 && portR ps 0x38<regoff> = 0
-        portW ps 0x30<regoff> (-1)
+        if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)
         ahciAck ps
         if ready then ahciPortStart ps = 1 else false
 
@@ -356,7 +362,7 @@ let ahciIdentify (ps: KPtr) (test: bool) =
             let n28 = u32ToI64 (kRd32 buf 120<bytes>)
             let nblk = if lba48 = 1 && n48 > 0L then n48 else n28
             let w106 = kRd16 buf 212<bytes>
-            let lss = if (w106 &&& 0xC000) = 0x4000 && (w106 &&& 0x1000) <> 0 then kRd32 buf 234<bytes> * 2 else 512
+            let lss = ahciLogicalSectorSize w106 (kRd32 buf 234<bytes>)
             let serial = kAdd buf 20<bytes>
             let model = kAdd buf 54<bytes>
             let wwn = kAdd buf 216<bytes>
@@ -1010,11 +1016,14 @@ let ahciPowerStart (grant: AhciPowerPort, request: RecvEndpoint, reply: SendEndp
     if abar = mmioOf 0L then kernelPanic "S3 AHCI missing MMIO BAR"
     ahSetMmio h AH_ABAR abar
     pciEnable b true false true
-    ahSet h AH_S64 ((hbaR h 0<regoff> >>> 31) &&& 1)
+    let cap = hbaR h 0<regoff>
+    if isOnes32 cap then kernelPanic "S3 AHCI controller disconnected"
+    ahSet h AH_S64 ((cap >>> 31) &&& 1)
     if ahGet h AH_S64 = 0 then kernelPanic "S3 AHCI requires 64-bit DMA"
     ahciHandoff h
     if ahciReset h = 0 then kernelPanic "S3 AHCI reset failed"
     let pi = hbaR h 0x0C<regoff>
+    if isOnes32 pi then kernelPanic "S3 AHCI controller disconnected"
     ahSet h AH_PI pi
     if grant.Port < 0 || grant.Port >= 32 || pi &&& (1 <<< grant.Port) = 0 then
         kernelPanic "S3 AHCI port not implemented"
