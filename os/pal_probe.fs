@@ -135,7 +135,15 @@ let private vfsCapHandle = 3L
 [<Literal>]
 let private vfsChildCapHandle = 4L
 [<Literal>]
+let private vfsGrandchildCapHandle = 5L
+[<Literal>]
 let private vfsChildSubdir = "sub"
+[<Literal>]
+let private vfsGrandchildSubdir = "gc"
+[<Literal>]
+let private vfsGrandchildByteQuota = 32L
+[<Literal>]
+let private vfsGrandchildEntryQuota = 2
 [<Literal>]
 let private vfsRightRead = 1L
 [<Literal>]
@@ -318,7 +326,14 @@ let private bytesToAsciiString (buf: byte[]) (len: int) : string option =
             pageFreeK tmp
             Some s
 
-let private provisionTestVfs () : Result<struct (VfsScope.Provider * VfsScope.Grant * VfsScope.Grant), string> =
+type private TestVfs = {
+    Provider: VfsScope.Provider
+    Root: VfsScope.Grant
+    Child: VfsScope.Grant
+    Grandchild: VfsScope.Grant
+}
+
+let private provisionTestVfs () : Result<TestVfs, string> =
     let store = VfsScope.memStore ()
     let provider = VfsScope.createProvider store
     match VfsScope.issueRootGrant provider vfsCapHandle "" VfsScope.ReadWrite maxVfsByteQuota maxVfsEntryQuota with
@@ -330,7 +345,18 @@ let private provisionTestVfs () : Result<struct (VfsScope.Provider * VfsScope.Gr
             match VfsScope.narrow rootGrant vfsChildCapHandle vfsChildSubdir VfsScope.ReadWrite (maxVfsByteQuota / 2L) (maxVfsEntryQuota / 2) with
             | VfsScope.Err _ -> Error "VfsScope.narrow child grant failed"
             | VfsScope.Ok childGrant ->
-                Ok (struct (provider, rootGrant, childGrant))
+                match VfsScope.mkdir childGrant vfsGrandchildSubdir with
+                | VfsScope.Err _ -> Error "VfsScope.mkdir grandchild subdir failed"
+                | VfsScope.Ok () ->
+                    match VfsScope.narrow childGrant vfsGrandchildCapHandle vfsGrandchildSubdir VfsScope.ReadWrite vfsGrandchildByteQuota vfsGrandchildEntryQuota with
+                    | VfsScope.Err _ -> Error "VfsScope.narrow grandchild grant failed"
+                    | VfsScope.Ok grandchildGrant ->
+                        Ok {
+                            Provider = provider
+                            Root = rootGrant
+                            Child = childGrant
+                            Grandchild = grandchildGrant
+                        }
 
 let private protToPerm (prot: int64) : PagePerm option =
     if prot = protNoAccess then Some NoAccess
@@ -649,8 +675,12 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                     match pkgRes, vfsRes with
                     | Error msg, _ -> fail msg
                     | _, Error msg -> fail msg
-                    | Ok pkgGrant, Ok (struct (vfsProvider, vfsGrant, vfsChildGrant)) ->
-                        putS "[PAL-PROBE] Packages/1 + VfsScope RAM store ready (pal-test: hello.txt, config.txt, vfsCap=3, vfsChildCap=4)\n"
+                    | Ok pkgGrant, Ok testVfs ->
+                        let vfsProvider = testVfs.Provider
+                        let vfsGrant = testVfs.Root
+                        let vfsChildGrant = testVfs.Child
+                        let vfsGrandchildGrant = testVfs.Grandchild
+                        putS "[PAL-PROBE] Packages/1 + VfsScope RAM store ready (pal-test: hello.txt, config.txt, vfsCap=3, vfsChildCap=4, vfsGcCap=5)\n"
                         let budgetPages = elfPages + mainStackPages + heapPoolPages + dualHeadroomPages
                         let root = createRootWithThreads budgetPages 1 8
                         match bindGate root gate with
@@ -797,6 +827,9 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let mutable sawVfsListed = false
                                         let mutable sawVfsRevoked = false
                                         let mutable vfsRevokedOpsMask = 0
+                                        let mutable vfsGcRevokedOpsMask = 0
+                                        let mutable sawVfsWriteQuotaRejected = false
+                                        let mutable sawVfsMkdirQuotaRejected = false
                                         let mutable sawVfsBadCapRejected = false
                                         let mutable sawVfsPathEscapeRejected = false
                                         let mutable sawVfsDoubleCloseRejected = false
@@ -940,7 +973,14 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let resolveVfsGrant (capHandle: int64) : VfsScope.Grant option =
                                             if capHandle = vfsCapHandle then Some vfsGrant
                                             elif capHandle = vfsChildCapHandle then Some vfsChildGrant
+                                            elif capHandle = vfsGrandchildCapHandle then Some vfsGrandchildGrant
                                             else None
+
+                                        let recordVfsRevoked (capHandle: int64) (bit: int) : unit =
+                                            if capHandle = vfsChildCapHandle then
+                                                vfsRevokedOpsMask <- vfsRevokedOpsMask ||| bit
+                                            elif capHandle = vfsGrandchildCapHandle then
+                                                vfsGcRevokedOpsMask <- vfsGcRevokedOpsMask ||| bit
 
                                         let readAndValidateVfsPath (pathPtr: int64) (pathLen64: int64) (allowEmpty: bool) : Result<string, int64> =
                                             if pathLen64 < 0L || pathLen64 > maxVfsPathBytes then
@@ -1663,7 +1703,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         errPerm
                                                     | Some g ->
                                                         if not (VfsScope.isLive g) then
-                                                            vfsRevokedOpsMask <- vfsRevokedOpsMask ||| 1
+                                                            recordVfsRevoked rdi 1
                                                             errRevoked
                                                         elif r10 <= 0L || (r10 &&& (~~~(vfsRightRead ||| vfsRightWrite))) <> 0L then
                                                             errInval
@@ -1709,7 +1749,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         errPerm
                                                     | Some g ->
                                                         if not (VfsScope.isLive g) then
-                                                            vfsRevokedOpsMask <- vfsRevokedOpsMask ||| 2
+                                                            recordVfsRevoked rdi 2
                                                             errRevoked
                                                         elif rsi <= 0L || rdx < 0L || r8 < 0L || r8 > maxVfsReadBytes then
                                                             errInval
@@ -1746,7 +1786,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         errPerm
                                                     | Some g ->
                                                         if not (VfsScope.isLive g) then
-                                                            vfsRevokedOpsMask <- vfsRevokedOpsMask ||| 4
+                                                            recordVfsRevoked rdi 4
                                                             errRevoked
                                                         elif rsi <= 0L || rdx < 0L || r8 < 0L || r8 > maxVfsWriteBytes then
                                                             errInval
@@ -1786,6 +1826,9 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                                 nextData.[dstBase + wi] <- inBuf.[wi]
                                                                                 wi <- wi + 1
                                                                             match VfsScope.write g relPath nextData with
+                                                                            | VfsScope.Err VfsScope.QuotaExceeded ->
+                                                                                sawVfsWriteQuotaRejected <- true
+                                                                                errNoMem
                                                                             | VfsScope.Err e -> mapVfsErr e
                                                                             | VfsScope.Ok () ->
                                                                                 sawVfsWrote <- true
@@ -1797,7 +1840,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         errPerm
                                                     | Some g ->
                                                         if not (VfsScope.isLive g) then
-                                                            vfsRevokedOpsMask <- vfsRevokedOpsMask ||| 8
+                                                            recordVfsRevoked rdi 8
                                                             errRevoked
                                                         elif r10 = 0L then
                                                             errInval
@@ -1847,7 +1890,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         errPerm
                                                     | Some g ->
                                                         if not (VfsScope.isLive g) then
-                                                            vfsRevokedOpsMask <- vfsRevokedOpsMask ||| 16
+                                                            recordVfsRevoked rdi 16
                                                             errRevoked
                                                         else
                                                             match readAndValidateVfsPath rsi rdx false with
@@ -1865,7 +1908,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         errPerm
                                                     | Some g ->
                                                         if not (VfsScope.isLive g) then
-                                                            vfsRevokedOpsMask <- vfsRevokedOpsMask ||| 32
+                                                            recordVfsRevoked rdi 32
                                                             errRevoked
                                                         elif VfsScope.grantRights g <> VfsScope.ReadWrite then
                                                             errPerm
@@ -1874,6 +1917,9 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                             | Error err -> err
                                                             | Ok relPath ->
                                                                 match VfsScope.mkdir g relPath with
+                                                                | VfsScope.Err VfsScope.EntryLimitExceeded ->
+                                                                    sawVfsMkdirQuotaRejected <- true
+                                                                    errNoMem
                                                                 | VfsScope.Err e -> mapVfsErr e
                                                                 | VfsScope.Ok () ->
                                                                     sawVfsMkdir <- true
@@ -1885,7 +1931,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         errPerm
                                                     | Some g ->
                                                         if not (VfsScope.isLive g) then
-                                                            vfsRevokedOpsMask <- vfsRevokedOpsMask ||| 64
+                                                            recordVfsRevoked rdi 64
                                                             errRevoked
                                                         elif r8 < 0L || r8 > maxVfsListEntries then
                                                             errInval
@@ -1996,6 +2042,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
 
                                         releaseAllAssets ()
                                         closeAllVfsFds ()
+                                        VfsScope.revoke vfsGrandchildGrant
                                         VfsScope.revoke vfsChildGrant
                                         VfsScope.revoke vfsGrant
                                         VfsScope.retire vfsProvider
@@ -2080,6 +2127,14 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             putS "[PAL-PROBE] FAIL: VfsScope revoked-child ops incomplete mask=0x"
                                             putxL (int64 vfsRevokedOpsMask)
                                             nl ()
+                                        | None when vfsGcRevokedOpsMask <> 0x7F ->
+                                            putS "[PAL-PROBE] FAIL: VfsScope revoked-grandchild ops incomplete mask=0x"
+                                            putxL (int64 vfsGcRevokedOpsMask)
+                                            nl ()
+                                        | None when not sawVfsWriteQuotaRejected ->
+                                            fail "VfsScope write QuotaExceeded ENOMEM rejection did not run"
+                                        | None when not sawVfsMkdirQuotaRejected ->
+                                            fail "VfsScope mkdir EntryLimitExceeded ENOMEM rejection did not run"
                                         | None when not sawVfsBadCapRejected ->
                                             fail "VfsScope wrong-capability EPERM rejection did not run"
                                         | None when not sawVfsPathEscapeRejected ->

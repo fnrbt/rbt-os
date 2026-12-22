@@ -49,6 +49,7 @@ extern "C" {
 #define RBT_PAL_LOG_CAP_DEFAULT       2ULL
 #define RBT_PAL_VFS_CAP_DEFAULT       3ULL
 #define RBT_PAL_VFS_CHILD_CAP_DEFAULT 4ULL
+#define RBT_PAL_VFS_GC_CAP_DEFAULT    5ULL
 #define RBT_PAL_VFS_GEN_DEFAULT       1ULL
 
 /* Capability-scoped VfsScope open rights bits (matching os/vfs_scope.fs). */
