@@ -25,9 +25,15 @@ let mdActiveMask () =
     m
 
 // ----------------------------------------------------------------------------
-// Register addresses (transcoder t = pipe p).
+// Register addresses (transcoder t = pipe p, except Gen9 eDP uses TRANSCODER_EDP).
 // ----------------------------------------------------------------------------
 let regTr (off: int) (t: int) = off + t * 0x1000
+let mdSlotIsEdpTrans (s: int) =
+    if mdHas featSklDpll = 1 && s >= 0 && moKind.[s] = 4 then 1 else 0
+let mdTrReg (s: int) (p: int) (off: int) =
+    IntelScanout.sklTransReg (mdSlotIsEdpTrans s = 1) p off
+let mdTransConfReg (s: int) (p: int) =
+    IntelScanout.sklTransConfReg (mdSlotIsEdpTrans s = 1) p
 let regPipeMisc (p: int) = 0x70030 + p * 0x1000
 let regPipeChicken (p: int) = 0x70038 + p * 0x1000
 let regPipeArbCtl (p: int) = 0x70028 + p * 0x1000
@@ -333,14 +339,14 @@ let mdTimings (s: int) (p: int) (m: int) =
     let va = mdModeAt s m mfVact
     let vt = mdModeAt s m mfVtot
     if mdHas featSetCtxLatency = 1 then intelWr ((regTr 0x6007C p) * 1<regoff>) 0          // TRANS_SET_CONTEXT_LATENCY
-    intelWr ((regTr 0x60028 p) * 1<regoff>) 0                               // VSYNCSHIFT
-    intelWr ((regTr 0x60000 p) * 1<regoff>) (((ht - 1) <<< 16) ||| (ha - 1))
-    intelWr ((regTr 0x60004 p) * 1<regoff>) (((ht - 1) <<< 16) ||| (ha - 1))
-    intelWr ((regTr 0x60008 p) * 1<regoff>) (((mdModeAt s m mfHse - 1) <<< 16) ||| (mdModeAt s m mfHss - 1))
-    intelWr ((regTr 0x6000C p) * 1<regoff>) (((vt - 1) <<< 16) ||| (va - 1))
-    intelWr ((regTr 0x60010 p) * 1<regoff>) (((vt - 1) <<< 16) ||| (if mdHas featVblankStartZero = 1 then 0 else va - 1))
-    intelWr ((regTr 0x60014 p) * 1<regoff>) (((mdModeAt s m mfVse - 1) <<< 16) ||| (mdModeAt s m mfVss - 1))
-    intelWr ((regTr 0x6002C p) * 1<regoff>) 0                               // TRANS_MULT
+    intelWr ((mdTrReg s p 0x60028) * 1<regoff>) 0                           // VSYNCSHIFT
+    intelWr ((mdTrReg s p 0x60000) * 1<regoff>) (((ht - 1) <<< 16) ||| (ha - 1))
+    intelWr ((mdTrReg s p 0x60004) * 1<regoff>) (((ht - 1) <<< 16) ||| (ha - 1))
+    intelWr ((mdTrReg s p 0x60008) * 1<regoff>) (((mdModeAt s m mfHse - 1) <<< 16) ||| (mdModeAt s m mfHss - 1))
+    intelWr ((mdTrReg s p 0x6000C) * 1<regoff>) (((vt - 1) <<< 16) ||| (va - 1))
+    intelWr ((mdTrReg s p 0x60010) * 1<regoff>) (((vt - 1) <<< 16) ||| (if mdHas featVblankStartZero = 1 then 0 else va - 1))
+    intelWr ((mdTrReg s p 0x60014) * 1<regoff>) (((mdModeAt s m mfVse - 1) <<< 16) ||| (mdModeAt s m mfVss - 1))
+    if mdSlotIsEdpTrans s = 0 then intelWr ((regTr 0x6002C p) * 1<regoff>) 0 // TRANS_MULT (not on TRANSCODER_EDP)
 
 // Output CSC for limited-range RGB: 219/255 gain (0x0DB0 in 1.3.12 form
 // = 0.8555), +16 post offset (0x100 in 0.12), as i915 ilk_csc_limited_range.
@@ -390,23 +396,24 @@ let mdFuncCtl (s: int) (m: int) =
     else bse
 
 let mdTransOn (s: int) (p: int) (m: int) =
-    intelWr ((regTr 0x60404 p) * 1<regoff>) 0                               // FUNC_CTL2
-    intelWr ((regTr 0x60400 p) * 1<regoff>) ((1 <<< 31) ||| (mdFuncCtl s m))
+    intelWr ((mdTrReg s p 0x60404) * 1<regoff>) 0                           // FUNC_CTL2
+    intelWr ((mdTrReg s p 0x60400) * 1<regoff>) ((1 <<< 31) ||| (mdFuncCtl s m))
     if mdHas featPipeArbCtl = 1 then intelWr ((regPipeArbCtl p) * 1<regoff>) (1 <<< 13)
-    intelWr ((regTransConf p) * 1<regoff>) (1 <<< 31)
-    let _ = mdWait (regTransConf p) (1 <<< 30) (1 <<< 30) 100000
+    let conf = mdTransConfReg s p
+    intelWr (conf * 1<regoff>) (1 <<< 31)
+    let _ = mdWait conf (1 <<< 30) (1 <<< 30) 100000
     ()
 
 // DP M/N (intel_link_compute_m_n): data = pixel * 24 bpp : link * lanes * 8
 // with N = 0x8000000 reduced to 24 bits; link = pixel : link with N 0x80000.
 let mdDpMn (s: int) (p: int) =
     let struct (dm, dn, linkM, linkN) = IntelScanout.dpMn24 mpClk.[p] moRate.[s] moLanes.[s]
-    intelWr ((regTr 0x60030 p) * 1<regoff>) dm
-    intelWr ((regTr 0x60034 p) * 1<regoff>) dn
-    intelWr ((regTr 0x60040 p) * 1<regoff>) linkM
-    intelWr ((regTr 0x60044 p) * 1<regoff>) linkN
+    intelWr ((mdTrReg s p 0x60030) * 1<regoff>) dm
+    intelWr ((mdTrReg s p 0x60034) * 1<regoff>) dn
+    intelWr ((mdTrReg s p 0x60040) * 1<regoff>) linkM
+    intelWr ((mdTrReg s p 0x60044) * 1<regoff>) linkN
     // MSA MISC: synchronous clock, 8 bpc, CEA limited range flag
-    intelWr ((regTr 0x60410 p) * 1<regoff>) (0x21 ||| (if moLimited.[s] = 1 then 8 else 0))
+    intelWr ((mdTrReg s p 0x60410) * 1<regoff>) (0x21 ||| (if moLimited.[s] = 1 then 8 else 0))
 
 // ----------------------------------------------------------------------------
 // Clocks for a slot: PLL, DPCLKA mux, DDI IO well, TRANS_CLK_SEL.
@@ -438,7 +445,7 @@ let mdClocksOnComboPhy (s: int) (p: int) =
     let locked = mdPllOn pll
     mdDdiClockOn (moPhy s) pll
     let _ = mdWellOn regPwrDdi (moPort s)
-    intelWr ((regTransClkSel p) * 1<regoff>) (mdTransClkVal s)
+    if mdSlotIsEdpTrans s = 0 then intelWr ((regTransClkSel p) * 1<regoff>) (mdTransClkVal s)
     locked
 
 let mdClocksOffComboPhy (s: int) =
@@ -451,7 +458,7 @@ let mdClocksOnSnps (s: int) (p: int) =
     let locked = snpsPllOn phy (if moIsDp s = 1 then 0 else 1) moRate.[s]
     moPll.[s] <- 20 + phy
     let _ = mdWellOn regPwrDdi (moPort s)
-    intelWr ((regTransClkSel p) * 1<regoff>) (mdTransClkVal s)
+    if mdSlotIsEdpTrans s = 0 then intelWr ((regTransClkSel p) * 1<regoff>) (mdTransClkVal s)
     locked
 
 let mdClocksOffSnps (s: int) = snpsPllOff (moPhy s)
@@ -469,7 +476,7 @@ let mdPhyBufBits (s: int) = if mdPhyType s = phyDkl then mdBufBitsTc s else 0
 let mdPhyPreBufWa (s: int) = if mdPhyType s = phyDkl then mdPreBufWaTc s
 
 let mdClocksOff (s: int) (p: int) =
-    intelWr ((regTransClkSel p) * 1<regoff>) 0
+    if mdSlotIsEdpTrans s = 0 then intelWr ((regTransClkSel p) * 1<regoff>) 0
     let _ = mdWellOff regPwrDdi (moPort s)
     if mdPhyType s = phyDkl then mdClocksOffTc s else mdClocksOffCombo s
     moPll.[s] <- -1
@@ -514,7 +521,7 @@ let private mdDdiBufOff (s: int) (p: int) =
     ()
 
 let mdDpLinkUp (s: int) (p: int) (m: int) =
-    intelWr ((regTr 0x60400 p) * 1<regoff>) (mdFuncCtl s m)
+    intelWr ((mdTrReg s p 0x60400) * 1<regoff>) (mdFuncCtl s m)
     if mdHas featSklBufTrans = 1 then
         let kind = if moKind.[s] = 4 then 1 else 0
         let _ =
@@ -531,7 +538,7 @@ let mdDpLinkUp (s: int) (p: int) (m: int) =
 
 let mdDpLinkDown (s: int) (p: int) =
     mdDdiBufOff s p
-    intelWr ((regTr 0x60400 p) * 1<regoff>) 0
+    intelWr ((mdTrReg s p 0x60400) * 1<regoff>) 0
 
 let private mdDpFallback (s: int) (clk: int) =
     let cur = moRate.[s]
@@ -741,10 +748,11 @@ let mdDisable audio (s: int) =
         mdAudioOff audio s
         if moKind.[s] = 4 then intelPanelPowerOff ()
         mdPlaneOff p
-        intelWr ((regTransConf p) * 1<regoff>) 0
-        let _ = mdWait (regTransConf p) (1 <<< 30) 0 100000
-        intelWr ((regTr 0x60400 p) * 1<regoff>) 0
-        intelWr ((regDipCtl p) * 1<regoff>) 0
+        let conf = mdTransConfReg s p
+        intelWr (conf * 1<regoff>) 0
+        let _ = mdWait conf (1 <<< 30) 0 100000
+        intelWr ((mdTrReg s p 0x60400) * 1<regoff>) 0
+        intelWr ((mdTrReg s p 0x60200) * 1<regoff>) 0
         mdDdiBufOff s p
         mdClocksOff s p
         mpSlot.[p] <- -1

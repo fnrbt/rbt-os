@@ -185,14 +185,21 @@ let mdPipePowered (p: int) =
     elif mdPipeAInPg1 () = 1 && p = 0 then 1
     else (ctl >>> (2 * (mdPipeWell p))) &&& 1
 
+let mdEdpTransForPipe (p: int) =
+    if mdHas featSklDpll = 1 && (intelRd (regTransConfEdp * 1<regoff>)) >>> 31 &&& 1 = 1 then
+        let fc = intelRd (0x6F400 * 1<regoff>)
+        if IntelScanout.sklEdpTransPipe fc = p then 1 else 0
+    else 0
+
 let mdFirmwareLit () =
     let mutable lit = 0
+    let pipes = gpuMin 4 (mdI ()).Pipes
     let mutable p = 0
-    while p < 4 do
+    while p < pipes do
         if mdPipePowered p = 1 then
-            let tc = (intelRd ((regTransConf p) * 1<regoff>)) >>> 31
+            let tc = if mdEdpTransForPipe p = 1 then 1 else ((intelRd ((regTransConf p) * 1<regoff>)) >>> 31) &&& 1
             let pc = (intelRd ((regPlaneCtl p 0) * 1<regoff>)) >>> 31
-            if (tc &&& 1) = 1 && (pc &&& 1) = 1 then lit <- 1
+            if tc = 1 && (pc &&& 1) = 1 then lit <- 1
         p <- p + 1
     lit
 
@@ -235,8 +242,8 @@ let mdSlotOfPort (port: int) =
 
 // Mode index matching the pipe's timings (EDID list), else -1.
 let mdFindTimings (s: int) (p: int) =
-    let ht = intelRd ((regTr 0x60000 p) * 1<regoff>)
-    let vt = intelRd ((regTr 0x6000C p) * 1<regoff>)
+    let ht = intelRd ((mdTrReg s p 0x60000) * 1<regoff>)
+    let vt = intelRd ((mdTrReg s p 0x6000C) * 1<regoff>)
     let ha = (ht &&& 0xFFFF) + 1
     let htot = (ht >>> 16) + 1
     let va = (vt &&& 0xFFFF) + 1
@@ -249,8 +256,18 @@ let mdFindTimings (s: int) (p: int) =
         m <- m + 1
     r
 
-// Combo DPLL feeding phy (DPCLKA select), recorded as in use by slot s.
+// Combo DPLL feeding phy (DPCLKA select, or DPLL_CTRL2 on Gen9), recorded as in use by slot s.
 let mdAdoptPllCombo (s: int) =
+    if mdHas featSklDpll = 1 then
+        let port = moPort s
+        let ctrl2 = intelRd (0x6C05C * 1<regoff>)
+        let pll = (ctrl2 >>> (port * 3 + 1)) &&& 3
+        moPll.[s] <- pll
+        mdPllUsers.[pll] <- mdPllUsers.[pll] ||| (1 <<< s)
+        if pll >= 1 && pll <= 3 then
+            mdPllCfg0.[pll] <- intelRd ((IntelScanout.sklDpllCfgcr1Reg pll) * 1<regoff>)
+            mdPllCfg1.[pll] <- intelRd ((IntelScanout.sklDpllCfgcr2Reg pll) * 1<regoff>)
+    else
     let phy = moPhy s
     let pll = ((intelRd ((mdDpclkaReg phy) * 1<regoff>)) >>> (mdDpclkaShift phy)) &&& 3
     moPll.[s] <- pll
@@ -288,9 +305,14 @@ let mdLinkRateOf (s: int) =
 
 // Adopt lit pipe p; returns 1 when its output was recognised.
 let mdAdoptPipe audio (p: int) =
-    let fc = intelRd ((regTr 0x60400 p) * 1<regoff>)
-    let port = ((fc >>> 27) &&& 0xF) - 1
-    let s = if fc >>> 31 &&& 1 = 1 && port >= 0 then mdSlotOfPort port else -1
+    let edpTrans = mdEdpTransForPipe p
+    let fc = intelRd ((if edpTrans = 1 then 0x6F400 else regTr 0x60400 p) * 1<regoff>)
+    let port =
+        if edpTrans = 1 then 0
+        elif mdHas featSklDpll = 1 then (fc >>> 28) &&& 7
+        else ((fc >>> 27) &&& 0xF) - 1
+    let validPort = if mdHas featSklDpll = 1 && edpTrans = 0 then port >= 1 else port >= 0
+    let s = if fc >>> 31 &&& 1 = 1 && validPort then mdSlotOfPort port else -1
     if s < 0 then 0
     else
     let ddiMode = (fc >>> 24) &&& 7
@@ -315,7 +337,9 @@ let mdAdoptPipe audio (p: int) =
         moRate.[s] <- mdLinkRateOf s
     if m >= 0 then mpClk.[p] <- mdModeClk s m
     elif moIsDp s = 1 && moRate.[s] > 0 then
-        mpClk.[p] <- ((intelRd ((regTr 0x60040 p) * 1<regoff>)) * (moRate.[s] / 10)) / ((intelRd ((regTr 0x60044 p) * 1<regoff>)) / 10)
+        let ln = (intelRd ((mdTrReg s p 0x60044) * 1<regoff>)) / 10
+        if ln > 0 then
+            mpClk.[p] <- ((intelRd ((mdTrReg s p 0x60040) * 1<regoff>)) * (moRate.[s] / 10)) / ln
     if moIsDp s = 0 then
         moRate.[s] <- mpClk.[p]
         moLanes.[s] <- 4
@@ -351,9 +375,10 @@ let mdAdoptFirmware audio =
     mdReadCdclk ()
     mdVoltLevel <- mdVoltageOf mdCdclk
     mdCoreUp <- 1
+    let pipes = gpuMin 4 (mdI ()).Pipes
     let mutable p = 0
-    while p < 4 do
-        if mdPipePowered p = 1 && (intelRd ((regTransConf p) * 1<regoff>)) >>> 31 &&& 1 = 1 then
+    while p < pipes do
+        if mdPipePowered p = 1 && (mdEdpTransForPipe p = 1 || (intelRd ((regTransConf p) * 1<regoff>)) >>> 31 &&& 1 = 1) then
             let _ = mdAdoptPipe audio p
             ()
         p <- p + 1

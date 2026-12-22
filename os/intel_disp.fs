@@ -238,7 +238,8 @@ let mdCd2x (vco: int) (cdclk: int) =
 
 let mdCdclkCtl (vco: int) (cdclk: int) =
     if mdHas featSklCdclk = 1 then
-        IntelScanout.sklCdclkCtlVal IntelScanout.sklCdclkVco8100 cdclk
+        let useVco = if vco > 0 then vco else IntelScanout.sklCdclkVco8100
+        IntelScanout.sklCdclkCtlVal useVco cdclk
     else
         let cd2x = if mdHas featCdclkSquash = 1 then 0 else mdCd2x vco cdclk
         (7 <<< 19) ||| (cd2x <<< 22) ||| ((cdclk - 1000) / 500)
@@ -341,9 +342,20 @@ let mdSetCdclk (cdclk: int) (minVolt: int) =
 let mdReadCdclk () =
     if mdHas featSklCdclk = 1 then
         if (intelRd (0x6C060 * 1<regoff>)) &&& 1 <> 0 then
-            let sel = ((intelRd (mdRegCdclkCtl * 1<regoff>)) >>> 26) &&& 3
-            mdCdclkVco <- IntelScanout.sklCdclkVco8100
-            mdCdclk <- IntelScanout.sklCdclkFromSel mdCdclkVco sel
+            let ctrl1 = intelRd (IntelScanout.sklRegDpllCtrl1 * 1<regoff>)
+            let vco =
+                if mdSklIsKbl = 1 then
+                    if ctrl1 = -1 then 0
+                    else IntelScanout.sklDpll0VcoOfRate ((ctrl1 >>> 1) &&& 7)
+                else IntelScanout.sklCdclkVco8100
+            let ctl = intelRd (mdRegCdclkCtl * 1<regoff>)
+            if vco > 0 && ctl <> -1 then
+                let sel = (ctl >>> 26) &&& 3
+                mdCdclkVco <- vco
+                mdCdclk <- IntelScanout.sklCdclkFromSel vco sel
+            else
+                mdCdclkVco <- 0
+                mdCdclk <- 0
         else
             mdCdclkVco <- 0
             mdCdclk <- 0

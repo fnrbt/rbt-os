@@ -233,7 +233,45 @@ let struct (_, _, _, sklIb2) = sklDdiBufTransEntryFor false 1 0 1 2
 let struct (_, _, _, kblIb2) = sklDdiBufTransEntryFor true 1 0 1 2
 check 1 sklIb2
 check 3 kblIb2
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, KBL-U/SKL-U eDP/DP tables, lost route and failed posting reads"
+// Wave 5: KBL/CFL/CML 8.64 GHz VCO detection (DPLL_CTRL1 LINK_RATE_1080/2160) -> 8.1 GHz transition.
+let kblRegs = System.Collections.Generic.Dictionary<int,int>()
+kblRegs.[sklRegDpllCtrl1] <- sklDpllCtrl1Dp 0 216000 false
+kblRegs.[sklRegLcpll1Ctl] <- sklLcpllPllEnable ||| sklLcpllPllLock
+kblRegs.[sklRegCdclkCtl] <- sklCdclkCtlVal sklCdclkVco8640 617143
+let detectedVco = sklDpll0VcoOfRate ((kblRegs.[sklRegDpllCtrl1] >>> 1) &&& 7)
+let detectedCdclk = sklCdclkFromSel detectedVco ((kblRegs.[sklRegCdclkCtl] >>> 26) &&& 3)
+check sklCdclkVco8640 detectedVco
+check 617143 detectedCdclk
+check 3 (sklCdclkVoltageLevelVco detectedVco detectedCdclk)
+let kblRead r = kblRegs.[r]
+let kblWrite r v = kblRegs.[r] <- v
+let kblPcode cmd data =
+    if cmd = sklPcodeCdclkControl && data = sklCdclkPrepareForChange then sklCdclkReadyForChange
+    elif cmd = sklPcodeCdclkControl then data
+    else -1
+let kblDelay _ =
+    let l = kblRegs.[sklRegLcpll1Ctl]
+    if (l &&& sklLcpllPllEnable) <> 0 then kblRegs.[sklRegLcpll1Ctl] <- l ||| sklLcpllPllLock
+    else kblRegs.[sklRegLcpll1Ctl] <- l &&& ~~~sklLcpllPllLock
+let struct (kblOk, kblVolt) = sklSetCdclk detectedVco 450000 kblRead kblWrite kblPcode kblDelay
+check true kblOk
+check 1 kblVolt
+check sklCdclkVco8100 (sklDpll0VcoOfRate ((kblRegs.[sklRegDpllCtrl1] >>> 1) &&& 7))
+check 450000 (sklCdclkFromSel sklCdclkVco8100 ((kblRegs.[sklRegCdclkCtl] >>> 26) &&& 3))
+// Verify TRANSCODER_EDP pipe decode & register targeting + WHL/CFL/CML ULT SKU IDs.
+check 0 (sklEdpTransPipe 0x82000002)
+check 0 (sklEdpTransPipe 0x82004002)
+check 1 (sklEdpTransPipe 0x82005006)
+check 2 (sklEdpTransPipe 0x82006002)
+check -1 (sklEdpTransPipe 0x02005002)
+check 0x6F400 (sklTransReg true 1 0x60400)
+check 0x7F008 (sklTransConfReg true 1)
+check 1 (sklSkuOf 0x3EA0)
+check 1 (sklSkuOf 0x3EA9)
+check 1 (sklSkuOf 0x9B41)
+check 2 (sklSkuOf 0x87CA)
+check 0 (sklSkuOf 0x9BC5)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then

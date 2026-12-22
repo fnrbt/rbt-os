@@ -714,6 +714,81 @@ let checkDualPipeModeset (bank: int[]) =
     let s3 = runScenario 7 1920 1920 1280 1 0 1 2 2 2    // eDP (A) + HDMI (B, DPLL1) + DP (C, DPLL2)
     funcOk && s1 && s2 && s3
 
+// Wave 5: TRANSCODER_EDP dispatch, KBL/CFL/CML 8.64 GHz VCO decode, and CFL/WHL/CML SKU IDs.
+let checkEdpTransAndVco () =
+    // sklEdpTransPipe: bit 31 must be set; bits 14:12 = 0/4 -> A, 5 -> B, 6 -> C; others -> -1.
+    let edpPipeOk =
+        sklEdpTransPipe 0x82000002 = 0 &&
+        sklEdpTransPipe 0x82004002 = 0 &&
+        sklEdpTransPipe 0x82005006 = 1 &&
+        sklEdpTransPipe 0x82006002 = 2 &&
+        sklEdpTransPipe 0x02000002 = -1 &&
+        sklEdpTransPipe 0x02005002 = -1 &&
+        sklEdpTransPipe 0x82001002 = -1 &&
+        sklEdpTransPipe 0x82002002 = -1 &&
+        sklEdpTransPipe 0x82003002 = -1 &&
+        sklEdpTransPipe 0x82007002 = -1
+    // Register dispatch: TRANSCODER_EDP always targets 0x6F000 / 0x7F008 regardless of pipe A/B/C.
+    let mutable regOk = true
+    for p = 0 to 2 do
+        if sklTransBase true p <> 0x6F000 ||
+           sklTransConfReg true p <> 0x7F008 ||
+           sklTransReg true p 0x60000 <> 0x6F000 ||
+           sklTransReg true p 0x6000C <> 0x6F00C ||
+           sklTransReg true p 0x60028 <> 0x6F028 ||
+           sklTransReg true p 0x60030 <> 0x6F030 ||
+           sklTransReg true p 0x60034 <> 0x6F034 ||
+           sklTransReg true p 0x60040 <> 0x6F040 ||
+           sklTransReg true p 0x60044 <> 0x6F044 ||
+           sklTransReg true p 0x60200 <> 0x6F200 ||
+           sklTransReg true p 0x60400 <> 0x6F400 ||
+           sklTransReg true p 0x60404 <> 0x6F404 ||
+           sklTransReg true p 0x60410 <> 0x6F410 ||
+           sklTransBase false p <> (0x60000 + p * 0x1000) ||
+           sklTransConfReg false p <> (0x70008 + p * 0x1000) ||
+           sklTransReg false p 0x60400 <> (0x60400 + p * 0x1000) ||
+           sklTransReg false p 0x60200 <> (0x60200 + p * 0x1000) then
+            regOk <- false
+    // DPLL0 link rate code -> VCO kHz (0..3 -> 8.1 GHz, 4..5 -> 8.64 GHz, else 0) + CDCLK decode.
+    let vcoOk =
+        sklDpll0VcoOfRate 0 = sklCdclkVco8100 &&
+        sklDpll0VcoOfRate 1 = sklCdclkVco8100 &&
+        sklDpll0VcoOfRate 2 = sklCdclkVco8100 &&
+        sklDpll0VcoOfRate 3 = sklCdclkVco8100 &&
+        sklDpll0VcoOfRate 4 = sklCdclkVco8640 &&
+        sklDpll0VcoOfRate 5 = sklCdclkVco8640 &&
+        sklDpll0VcoOfRate 6 = 0 &&
+        sklDpll0VcoOfRate 7 = 0 &&
+        sklDpll0VcoOfRate -1 = 0 &&
+        sklCdclkFromSel (sklDpll0VcoOfRate 4) 0 = 432000 &&
+        sklCdclkFromSel (sklDpll0VcoOfRate 4) 1 = 540000 &&
+        sklCdclkFromSel (sklDpll0VcoOfRate 4) 2 = 308571 &&
+        sklCdclkFromSel (sklDpll0VcoOfRate 5) 3 = 617143 &&
+        sklCdclkFromSel (sklDpll0VcoOfRate 2) 0 = 450000 &&
+        sklCdclkFromSel (sklDpll0VcoOfRate 2) 1 = 540000 &&
+        sklCdclkFromSel (sklDpll0VcoOfRate 2) 2 = 337500 &&
+        sklCdclkFromSel (sklDpll0VcoOfRate 2) 3 = 675000
+    // Expanded sklSkuOf: WHL-U, CFL-U, CML-U -> 1 (ULT); AML -> 2 (ULX); H/S/unknown -> 0.
+    let mutable skuOk = true
+    let ultIds =
+        [| 0x1906; 0x1916; 0x1926; 0x5906; 0x5916; 0x5927
+           0x3EA0; 0x3EA1; 0x3EA2; 0x3EA3; 0x3EA4
+           0x3EA5; 0x3EA6; 0x3EA7; 0x3EA8; 0x3EA9
+           0x9B21; 0x9B41; 0x9BAA; 0x9BAC; 0x9BCA; 0x9BCC |]
+    for i = 0 to ultIds.Length - 1 do
+        if sklSkuOf ultIds.[i] <> 1 then skuOk <- false
+    let ulxIds = [| 0x190E; 0x1915; 0x191E; 0x590E; 0x5915; 0x591C; 0x591E; 0x87C0; 0x87CA |]
+    for i = 0 to ulxIds.Length - 1 do
+        if sklSkuOf ulxIds.[i] <> 2 then skuOk <- false
+    let hsIds =
+        [| 0x1912; 0x191B; 0x5912; 0x5917; 0x591B
+           0x3E90; 0x3E91; 0x3E92; 0x3E94; 0x3E9B; 0x3E9C
+           0x9BA2; 0x9BA4; 0x9BC4; 0x9BC5; 0x9BC8; 0x9BE6; 0x9BF6
+           0x9A49; 0x4680; 0x56A0; 0xFFFF; 0 |]
+    for i = 0 to hsIds.Length - 1 do
+        if sklSkuOf hsIds.[i] <> 0 then skuOk <- false
+    edpPipeOk && regOk && vcoOk && skuOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -759,4 +834,5 @@ let main () =
     if result = 42 && not (checkSklCdclkWa1183 bank) then result <- 400
     if result = 42 && not (checkKblBufTrans bank) then result <- 410
     if result = 42 && not (checkDualPipeModeset bank) then result <- 420
+    if result = 42 && not (checkEdpTransAndVco ()) then result <- 430
     result
