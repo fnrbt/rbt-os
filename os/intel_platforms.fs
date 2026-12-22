@@ -235,7 +235,9 @@ let mdI () =
     if mdPlatIdx >= 0 && mdPlatIdx < mdPlatforms.Length then mdPlatforms.[mdPlatIdx]
     else mdPlatforms.[0]
 let mdHas (f: int) = if ((mdI ()).Feat &&& f) <> 0 then 1 else 0
-let mdPt (s: int) = (mdI ()).Ports.[s]
+let mdPt (s: int) =
+    let ports = (mdI ()).Ports
+    if s >= 0 && s < ports.Length then ports.[s] else ports.[0]
 let mdPhyType (s: int) =
     let ports = (mdI ()).Ports
     if s >= 0 && s < ports.Length then ports.[s].PhyType else 0

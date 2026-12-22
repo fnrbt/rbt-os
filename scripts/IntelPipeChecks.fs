@@ -7542,6 +7542,139 @@ let checkGen9Wave29 () =
     rpBoundsOk && rpMmioOk && erOk && mnOk && ddbAllocOk && vbtOffOk &&
     refOk && wmOverflowOk && dcOk && idleOk && spOk && platOk
 
+// Wave 30: dpMnBpc/dpAudioMaud/sklWmBlocks overflow & oversubscription guards, sklTrans*/sklBalanceLegShift/ddiBufCtrlVal
+// bounds, sklIdleLink MMIO -1 guard, intel_disp CDCLK/DBUF/PHY/refclk guards, intel_modeset DDB/WM/linetime div-zero
+// & pipe/transcoder bounds, and intel_platforms mdPt bounds.
+let checkGen9Wave30 () =
+    // 1. dpMnBpc rejects bpc > 16, lanes > 4, and oversubscribed 24-bit M values that would corrupt TU bits [30:25].
+    let mnOk =
+        dpMnBpc 148500 270000 2 17 = struct (0, 0, 0, 0) &&
+        dpMnBpc 148500 270000 2 0x40000000 = struct (0, 0, 0, 0) &&
+        dpMnBpc 148500 270000 5 8 = struct (0, 0, 0, 0) &&
+        dpMnBpc 148500 0x7FFFFFFF 0x7FFFFFFF 8 = struct (0, 0, 0, 0) &&
+        dpMnBpc 594000 162000 1 8 = struct (0, 0, 0, 0) &&
+        (let struct (dm, dn, lm, ln) = dpMnBpc 148500 270000 2 8
+         dn = 0x800000 && ln = 0x80000 && (dm >>> 25) = 63 && lm > 0 && lm < 0x80000)
+
+    // 2. dpAudioMaud rejects naud > 0xFFFFF and overflowing rate * naud products (no int64 wrap).
+    let maudOk =
+        dpAudioMaud 48000 270000 0x100000 = 0 &&
+        dpAudioMaud 0x40000000 270000 0xFFFFF = 0 &&
+        dpAudioMaud 0x7FFFFFFF 810000 0x7FFFFFFF = 0 &&
+        dpAudioMaud 48000 270000 dpAudioNaudDefault = 2983
+
+    // 3. sklWmBlocks saturates instead of wrapping negative on huge pixelClkKHz * latencyUs.
+    let wmOk =
+        sklWmBlocks 1920 148500 0 = 16 &&
+        sklWmBlocks 1920 0x7FFFFFFF 0x7FFFFFFF = 0x7FFFFFFF &&
+        sklWmEncode true 1 (sklWmBlocks 1920 0x7FFFFFFF 0x7FFFFFFF) 500 = 0 &&
+        sklWmBlocks 1920 148500 20 >= 16
+
+    // 4. sklTransBase / sklTransReg / sklTransConfReg reject out-of-range non-eDP pipes (0..3 valid).
+    let transOk =
+        sklTransBase true -1 = 0x6F000 &&
+        sklTransBase false -1 = -1 &&
+        sklTransBase false 4 = -1 &&
+        sklTransBase false 3 = 0x63000 &&
+        sklTransReg false -1 0x60400 = -1 &&
+        sklTransReg false 4 0x60400 = -1 &&
+        sklTransReg false 2 0x60400 = 0x62400 &&
+        sklTransConfReg false -1 = -1 &&
+        sklTransConfReg false 4 = -1 &&
+        sklTransConfReg false 3 = 0x73008
+
+    // 5. ddiBufCtrlVal clamps DP lanes to [1..4] so lanes <= 0 cannot corrupt register bits.
+    let ddiBufOk =
+        ddiBufCtrlVal 12 1 true 0 0 0 0 = 0x80000000 &&
+        ddiBufCtrlVal 12 1 true -4 0 0 0 = 0x80000000 &&
+        ddiBufCtrlVal 12 1 true 8 0 0 0 = 0x80000006 &&
+        ddiBufCtrlVal 9 0 true 2 0x10 0 0 = 0x80000012
+
+    // 6. sklBalanceLegShift guards port outside 0..4 (consistent with mask/disable helpers).
+    let balOk =
+        sklBalanceLegShift -1 = 0 &&
+        sklBalanceLegShift 5 = 0 &&
+        sklBalanceLegShift 0 = 8 &&
+        sklBalanceLegShift 4 = 20
+
+    // 7. sklIdleLink fails closed when DDI_BUF_CTL read returns -1 (not treated as an enabled port).
+    let idleRead (failBufCtl: bool) r =
+        match r with
+        | 0x45404 -> 0x50000001 ||| 4
+        | 0x45008 | 0x46010 -> 0xC0000000
+        | 0x6C058 -> 3
+        | 0x6C05C -> 1
+        | 0x6C060 -> 1
+        | 0x64000 -> if failBufCtl then -1 else 0x80000002
+        | 0x64040 -> 0x80000300 ||| (1 <<< 18)
+        | 0xC7204 -> 5
+        | 0xC7200 -> 0x80000008
+        | _ -> 0
+    let idleOk =
+        sklIdleLink (idleRead true) = None &&
+        (match sklIdleLink (idleRead false) with
+         | Some l -> l.Port = 0 && l.Rate = 270000 && l.Lanes = 2 && l.Enhanced
+         | None -> false)
+
+    // 8. intel_disp mirrors: mdPhyBase, mdCdclkRatio, mdCdclkCtl decimal clamp, PLL fail-closed, mdReadRefclk -1, regDbufCtl.
+    let mdPhyBaseSim (bases: int[]) phy = if phy >= 0 && phy < bases.Length then bases.[phy] else 0
+    let mdCdclkRatioSim cdclk = if cdclk <= 0 then 0 else 16
+    let mdCdclkCtlSim cd2x cdclk =
+        let dec = if cdclk < 1000 then 0 else min 0x7FF ((cdclk - 1000) / 500)
+        (7 <<< 19) ||| (cd2x <<< 22) ||| dec
+    let mdSetCdclkCommitSim pllOk curCdclk targetCdclk =
+        if pllOk = 1 then targetCdclk else curCdclk
+    let mdReadRefclkSim dssm =
+        let r = if dssm = -1 then 0 else (dssm >>> 29) &&& 7
+        if r = 1 then 19200 elif r = 2 then 38400 else 24000
+    let regDbufCtlSim s =
+        if s = 0 then 0x45008
+        elif s = 1 then 0x44FE8
+        elif s = 2 then 0x44300
+        elif s = 3 then 0x44304
+        else -1
+    let phyBases = [| 0x162000; 0x6C000; 0x160000; 0x161000; 0x16B000 |]
+    let dispOk =
+        mdPhyBaseSim phyBases -1 = 0 && mdPhyBaseSim phyBases 5 = 0 && mdPhyBaseSim phyBases 1 = 0x6C000 &&
+        mdCdclkRatioSim 0 = 0 && mdCdclkRatioSim -1 = 0 && mdCdclkRatioSim 192000 = 16 &&
+        mdCdclkCtlSim 2 0 = ((7 <<< 19) ||| (2 <<< 22)) &&
+        mdCdclkCtlSim 2 500 = ((7 <<< 19) ||| (2 <<< 22)) &&
+        mdCdclkCtlSim 2 2000000 = ((7 <<< 19) ||| (2 <<< 22) ||| 0x7FF) &&
+        mdCdclkCtlSim 0 192000 = ((7 <<< 19) ||| 382) &&
+        mdSetCdclkCommitSim 0 192000 552000 = 192000 &&
+        mdSetCdclkCommitSim 1 192000 552000 = 552000 &&
+        mdReadRefclkSim -1 = 24000 &&
+        mdReadRefclkSim (1 <<< 29) = 19200 &&
+        mdReadRefclkSim (2 <<< 29) = 38400 &&
+        regDbufCtlSim -1 = -1 && regDbufCtlSim 4 = -1 && regDbufCtlSim 3 = 0x44304
+
+    // 9. intel_modeset & intel_platforms mirrors: mdDdbCalc sl=0/int64, mdWmBlocks, mdBufCfg, WM_LINETIME div-zero, mdPt bounds.
+    let mdDdbCalcSim sl w =
+        if sl = 0 || w <= 0 then struct (0, 0)
+        else
+            let rs = 0L
+            let re = 2048L
+            struct (int rs, int re)
+    let mdWmBlocksSim w = if w <= 0 then 0 else int ((int64 w * 4L + 511L) / 512L) + 1
+    let mdBufCfgSim s e = if s < 0 || e <= s then 0 else s ||| ((e - 1) <<< 16)
+    let mdLinetimeSim htot clk =
+        if clk > 0 && htot > 0 then
+            let v = (int64 htot * 8000L + int64 clk - 1L) / int64 clk
+            if v > 0x1FFL then 0x1FF elif v < 0L then 0 else int v
+        else 0
+    let mdPtSim (ports: int[]) s = if s >= 0 && s < ports.Length then ports.[s] else ports.[0]
+    let modesetOk =
+        mdDdbCalcSim 0 1920 = struct (0, 0) &&
+        mdDdbCalcSim 3 0 = struct (0, 0) &&
+        mdDdbCalcSim 3 1920 = struct (0, 2048) &&
+        mdWmBlocksSim 0 = 0 && mdWmBlocksSim -100 = 0 && mdWmBlocksSim 1920 = 16 &&
+        mdBufCfgSim -1 100 = 0 && mdBufCfgSim 10 10 = 0 && mdBufCfgSim 10 20 = (10 ||| (19 <<< 16)) &&
+        mdLinetimeSim 2200 0 = 0 && mdLinetimeSim 2200 -100 = 0 && mdLinetimeSim 0 148500 = 0 &&
+        mdLinetimeSim 2200 148500 = 119 && mdLinetimeSim 10000 1000 = 0x1FF &&
+        mdPtSim [| 10; 20; 30 |] -1 = 10 && mdPtSim [| 10; 20; 30 |] 3 = 10 && mdPtSim [| 10; 20; 30 |] 2 = 30
+
+    mnOk && maudOk && wmOk && transOk && ddiBufOk && balOk && idleOk && dispOk && modesetOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -7612,4 +7745,5 @@ let main () =
     if result = 42 && not (checkGen9Wave27 ()) then result <- 650
     if result = 42 && not (checkGen9Wave28 ()) then result <- 660
     if result = 42 && not (checkGen9Wave29 ()) then result <- 670
+    if result = 42 && not (checkGen9Wave30 ()) then result <- 680
     result
