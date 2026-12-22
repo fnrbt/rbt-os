@@ -917,6 +917,7 @@ let private displayAudio =
     | None -> struct (displayAudioAbsent, displayAudioAbsent)
 pageInitPatWc ()
 let private recPlan = recPrepare ()
+let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (recCaptureServer recPlan))
 let private panelEnabled = appDesktop && not rootEnv && not home && not directEditor && not engineScreen && not winProbe
 let private rootDisplayLane = gpuWirePort true false false "Desktop Home" 0 0 panelEnabled
 let private widgetLane =
@@ -999,7 +1000,15 @@ let graphics =
     let struct (_, rootDisplayServer) = rootDisplayLane
     let ports = if panelEnabled then Array.append ports [| rootDisplayServer |] else ports
     let directApps = if rootEnv then 0L else appFile
-    gpuStart desktopInputs consoleInput.Tx (recCaptureServer recPlan) gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiThemeName
+    let gpuDesktopInputs =
+        match vsockDisplayPlan with
+        | Some p -> p.InputRx :: desktopInputs
+        | None -> desktopInputs
+    let gpuCapture =
+        match recCaptureServer recPlan with
+        | Some s -> Some s
+        | None -> VsockDisplay.captureServer vsockDisplayPlan
+    gpuStart gpuDesktopInputs consoleInput.Tx gpuCapture gpuAudio firmware.Graphics guestDisplay0 guestDisplay1 mixedDesktop presentation renderEnv directApps ports uiRegFont uiBoldFont uiThemeName
 
 // Start the namespace with separate clients for each role. A failed or absent
 // namespace leaves the console its explicit FADT power fallback.
@@ -1315,6 +1324,7 @@ bufFrozenRelease browserCa
 bufFrozenRelease fontPack
 bufFrozenRelease vmLiveImage
 let recTriggerRing = recBoot recPlan recVfsRing
+VsockDisplay.boot vsockDisplayPlan
 startFirmwareTest storageBoot.Started firmware.Test
 
 // --- Wi-Fi: wired control, network and per-radio firmware clients ---

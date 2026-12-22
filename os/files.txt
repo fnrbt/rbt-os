@@ -294,6 +294,7 @@ os/hv_msi.fs
 os/hv_pci.fs
 os/hv_virtio.fs
 os/hv_vsock.fs
+os/virtio_vsock.fs
 os/hv_fs.fs
 os/hv_sound.fs
 os/hv_viommu.fs
@@ -306,6 +307,7 @@ os/hv_nettest.fs
 os/hv_assign.fs
 os/hv_fb.fs
 os/hv_boot.fs
+os/vsock_display.fs
 os/fonts.fs
 os/vm_probe.fs
 os/foreign_app.fs
