@@ -61,7 +61,10 @@ dev_qemu_args() {
     printf '%s\n' -drive "if=none,id=wffw9,format=raw,file=$DEV_DIR/fw.img" -device ide-hd,drive=wffw9,bus=ide.4
     printf '%s\n' -fw_cfg "name=opt/fsc/wifitest/mt7922,string=$WF_STEPS"
 }
-dev_os_done() { echo '\[WIFITEST\] done ok='; }
+dev_os_done() {
+    if [[ ${MT7922_ALLOW_ERRORS:-0} = 1 ]]; then echo '\[WIFITEST\] done ok=|\[MT7922\] bring-up FAILED'
+    else echo '\[WIFITEST\] done ok=|\[MT7922\] (bring-up FAILED|ERROR:)'; fi
+}
 dev_os_env() { printf '%s\n' ICOUNT=off OS_TIMEOUT=900 POST_READY_MAX=900; }
 dev_os_check() {
     local s="$SERIAL_LOG" net="${WF_NET//./\\.}" n efi
@@ -72,6 +75,7 @@ dev_os_check() {
     grep -aE '\[(MT7922|WLAN|WPA|WIFITEST|FW)\]' "$s" >"$DEV_DIR/wifi.log"
     grep -aq '\[MT7922\] dev 14c3:0616' "$s" || { echo "driver did not find the MT7922"; return 1; }
     grep -aq '\[MT7922\] firmware running' "$s" || { echo "firmware never started"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
+    if [[ ${MT7922_ALLOW_ERRORS:-0} != 1 ]] && grep -aqF '[MT7922] ERROR:' "$s"; then echo "driver reported error"; return 1; fi
     grep -aq '\[WIFITEST\] done ok=' "$s" || { echo "test client did not finish"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
     local expected="fsc-open fsc-wpa2 fsc-wpa3 fsc-6g"
     if [[ -n ${WIFI_SCAN_EXPECT+x} ]]; then expected="$WIFI_SCAN_EXPECT"

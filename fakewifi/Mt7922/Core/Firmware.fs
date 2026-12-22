@@ -46,6 +46,7 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     let mutable hifSuspended = false
     let pendingEvents = System.Collections.Generic.Queue<byte[]>()
     let mutable rfSwitchOn = opts.RfkillSwitchOn
+    let mutable failMcuCmd = false
     let mutable clcCount = 0
     let mutable unknownCmds = 0
     let mutable protocolErrors = 0
@@ -82,7 +83,15 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     let mutable suppressedAcks = 0
     let mutable legacyUnknown = 0
     let reply (c: McuCmd) (payload: byte[]) =
-        if c.Uni then
+        let wantsReply =
+            if c.Uni then c.Option &&& 1 <> 0
+            elif c.Cid = Mcu.CMD_EXT_CID then true
+            elif c.SetQuery = 1 && payload.Length = 0 then false
+            else true
+        if failMcuCmd && state = Running && wantsReply then
+            failMcuCmd <- false
+            log 0 ($"fault-inject: dropping {Mcu.name c} seq {c.Seq} response")
+        elif c.Uni then
             if c.Option &&& 1 <> 0 then emit (Mcu.uniResult c 0)
         elif c.Cid = Mcu.CMD_EXT_CID then emit (Mcu.event Mcu.EV_EXT c.Seq c.ExtCid 0 payload)   // ext_cid_ack = 1
         elif c.SetQuery = 1 && payload.Length = 0 then
@@ -278,6 +287,10 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     member _.RfSwitchOn
         with get () = rfSwitchOn
         and set v = (rfSwitchOn <- v; onRadioChange ())
+    /// One-shot fault injection: drop the next running-state MCU command response.
+    member _.FailMcuCmd
+        with get () = failMcuCmd
+        and set v = failMcuCmd <- v
 
     /// Emit an event now (+latency) on the current event ring.
     member _.Emit(ev: byte[]) =

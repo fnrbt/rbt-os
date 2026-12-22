@@ -15,6 +15,7 @@ type MtScanner = FakeWifi.Mt7922.Scanner
 type MtDataPath = FakeWifi.Mt7922.DataPath
 type MtStaPm = FakeWifi.Mt7922.StaPm
 type MtWfdma = FakeWifi.Mt7922.Wfdma
+type MtDevice = FakeWifi.Mt7922.Mt7922Device
 type IMtHost = FakeWifi.Mt7922.IMtHost
 type IDmaPort = FakeWifi.Mt7922.IDmaPort
 
@@ -1030,6 +1031,132 @@ let private testIwlRfkillResumeAllowsInitCmds () =
     check "iwl-rfkill-resume-allows-init-cmds" ok
         $"fh=({fhOk},{fhRf},{fhFail},{fhEv},{fhCmds}) cc=({ccOk},{ccRf},{ccFail},{ccEv},{ccCmds}) blk=({blkOk},{blkRf},{blkFail},{blkEv},{blkErr})"
 
+let private testMt7922FailMcuCmdControl () =
+    let clock = TestClock()
+    let dma = MemDma(0x80000)
+    let logs = List<string>()
+    let host =
+        { new IMtHost with
+            member _.DmaRead(a, b, o, l) = dma.Read(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = dma.Write(a, b, o, l)
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let opts = { FakeWifi.Mt7922.MtOptions.defaults with Env = "" }
+    let mac = [| 0x02uy; 0x00uy; 0x79uy; 0x22uy; 0x00uy; 0x01uy |]
+    let dev = MtDevice(opts, host, clock, Some mac)
+    // Configure WFDMA RX ring 0 (ROM events) & RX ring 4 (running events), enable RX DMA
+    let barWr (off: uint64) (v: uint32) =
+        let buf = Array.zeroCreate<byte> 4
+        Le.put32 buf 0 v
+        dev.BarWrite(0, off, buf, 4)
+    let setupRxRing (ring: int) (descBase: int) (bufBase: int) (count: int) =
+        for i in 0 .. count - 1 do
+            let d = descBase + i * 16
+            Le.put32 dma.Mem d (uint32 (bufBase + i * 2048))
+            Le.put32 dma.Mem (d + 4) (2048u <<< 16)
+            Le.put32 dma.Mem (d + 8) 0u
+            Le.put32 dma.Mem (d + 12) 0u
+        let reg = uint64 (0xd4500 + 0x10 * ring)
+        barWr reg (uint32 descBase)
+        barWr (reg + 4UL) (uint32 count)
+        barWr (reg + 8UL) (uint32 (count - 1))
+    setupRxRing 0 0x1000 0x10000 8
+    setupRxRing 4 0x2000 0x20000 16
+    barWr 0xd4208UL 5u // TX/RX DMA enable
+    dev.PowerOn()
+    // 1. Control command arg validation + arm/disarm
+    let ctlUnknown = dev.Control "fail-mcu-cmd bogus"
+    let ctlArm = dev.Control "fail-mcu-cmd"
+    let armed1 = dev.Firmware.FailMcuCmd
+    let ctlDisarm = dev.Control "fail-mcu-cmd off"
+    let disarmed = not dev.Firmware.FailMcuCmd
+    let ctlArmOn = dev.Control "fail-mcu-cmd on"
+    let armed2 = dev.Firmware.FailMcuCmd
+    // Helpers to construct valid legacy/UNI MCU command packets
+    let mkLegacy (cid: int) (extCid: int) (setQ: int) (seq: int) (payload: byte[]) =
+        let total = 64 + payload.Length
+        let p = Array.zeroCreate<byte> total
+        Le.put32 p 0 (uint32 total ||| (2u <<< 23) ||| (0x20u <<< 25))
+        Le.put32 p 4 (1u <<< 16)
+        Le.put16 p 32 (total - 32)
+        Le.put16 p 34 0x8000
+        p.[36] <- byte cid
+        p.[37] <- 0xa0uy
+        p.[38] <- byte setQ
+        p.[39] <- byte seq
+        p.[41] <- byte extCid
+        Buffer.BlockCopy(payload, 0, p, 64, payload.Length)
+        p
+    let mkUni (cid: int) (opt: int) (seq: int) (payload: byte[]) =
+        let total = 48 + payload.Length
+        let p = Array.zeroCreate<byte> total
+        Le.put32 p 0 (uint32 total ||| (2u <<< 23) ||| (0x20u <<< 25))
+        Le.put32 p 4 (1u <<< 16)
+        Le.put16 p 32 (total - 32)
+        Le.put16 p 34 cid
+        p.[37] <- 0xa0uy
+        p.[39] <- byte seq
+        p.[43] <- byte opt
+        Buffer.BlockCopy(payload, 0, p, 48, payload.Length)
+        p
+    let send (ring: int) (pkt: byte[]) =
+        dev.Firmware.OnMcuPacket(ring, pkt)
+        clock.Advance(10_000_000L)
+    let dlReq (addr: uint32) (len: uint32) =
+        IwlLe().U32(addr).U32(len).U32(0x80000000u).ToArray()
+    // 2. Armed before Running: ROM boot commands must NOT consume the one-shot arm
+    let rxBeforeBoot = dev.Wfdma.RxPackets
+    send 17 (mkLegacy 0x10 0 3 1 (IwlLe().U32(1u).ToArray())) // PATCH_SEM_CONTROL get
+    send 17 (mkLegacy 0x05 0 3 2 (dlReq 0x00100000u 16u))     // PATCH_START_REQ
+    send 16 (Array.zeroCreate<byte> 16)                        // FW_SCATTER patch
+    send 17 (mkLegacy 0x07 0 3 3 (IwlLe().U32(0u).ToArray())) // PATCH_FINISH_REQ
+    send 17 (mkLegacy 0x10 0 3 4 (IwlLe().U32(0u).ToArray())) // PATCH_SEM_CONTROL rel
+    send 17 (mkLegacy 0x01 0 3 5 (dlReq 0x00200000u 32u))     // TARGET_ADDRESS_LEN_REQ
+    send 16 (Array.zeroCreate<byte> 32)                        // FW_SCATTER ram
+    send 17 (mkLegacy 0x02 0 3 6 (IwlLe().U32(1u).U32(0x00200000u).ToArray())) // FW_START_REQ
+    clock.Advance(200_000_000L) // wait for FwBootNs -> Running
+    let romIntact = dev.Firmware.Running && dev.Firmware.FailMcuCmd && dev.Wfdma.RxPackets = rxBeforeBoot + 6L
+    // 3. Disarm and verify normal CE GET_NIC_CAPAB reply arrives
+    let _ = dev.Control "fail-mcu-cmd off"
+    let rxPreCe = dev.Wfdma.RxPackets
+    send 17 (mkLegacy 0x8a 0 1 7 [||])
+    let ceNormalOk = dev.Wfdma.RxPackets = rxPreCe + 1L
+    // 4. Re-arm, verify UNI command without ACK bit (option=2) does NOT consume arm
+    let _ = dev.Control "fail-mcu-cmd"
+    let rxPreNoAck = dev.Wfdma.RxPackets
+    let devInfoPl = IwlLe().U8(0).Zero(3).U16(0).U16(12).U8(1).U8(0).Bytes(mac).Zero(2).ToArray()
+    send 17 (mkUni 0x01 2 8 devInfoPl) // UNI without ACK bit (option=2)
+    let noAckKeptArm = dev.Firmware.FailMcuCmd && dev.Wfdma.RxPackets = rxPreNoAck
+    // 5. Next reply-bearing CE command is dropped once and disarms
+    send 17 (mkLegacy 0x8a 0 1 9 [||])
+    let ceDroppedOnce = (not dev.Firmware.FailMcuCmd) && dev.Wfdma.RxPackets = rxPreNoAck
+    // 6. Subsequent CE command recovers normally
+    send 17 (mkLegacy 0x8a 0 1 10 [||])
+    let ceRecovered = dev.Wfdma.RxPackets = rxPreNoAck + 1L
+    // 7. Re-arm and verify UNI command WITH ACK (option=3) drops once then recovers
+    let _ = dev.Control "fail-mcu-cmd on"
+    let rxPreUni = dev.Wfdma.RxPackets
+    send 17 (mkUni 0x01 3 11 devInfoPl)
+    let uniDroppedOnce = (not dev.Firmware.FailMcuCmd) && dev.Wfdma.RxPackets = rxPreUni
+    send 17 (mkUni 0x01 3 12 devInfoPl)
+    let uniRecovered = dev.Wfdma.RxPackets = rxPreUni + 1L
+    // 8. Verify harness log markers exist
+    let hasArmLog = logs |> Seq.exists (fun s -> s.Contains "fault-inject: armed one-shot MCU command failure")
+    let hasDisarmLog = logs |> Seq.exists (fun s -> s.Contains "fault-inject: disarmed MCU command failure")
+    let dropLogs = logs |> Seq.filter (fun s -> s.Contains "fault-inject: dropping " && s.Contains " response") |> Seq.length
+    let ok =
+        ctlUnknown = 1 && ctlArm = 0 && armed1 && ctlDisarm = 0 && disarmed && ctlArmOn = 0 && armed2 &&
+        romIntact && ceNormalOk && noAckKeptArm && ceDroppedOnce && ceRecovered &&
+        uniDroppedOnce && uniRecovered && hasArmLog && hasDisarmLog && dropLogs = 2 && dev.Passed
+    check "mt7922-fail-mcu-cmd-ctl" ok
+        $"ctl=({ctlUnknown},{ctlArm},{armed1},{ctlDisarm},{disarmed},{ctlArmOn},{armed2}) rom={romIntact} ce=({ceNormalOk},{noAckKeptArm},{ceDroppedOnce},{ceRecovered}) uni=({uniDroppedOnce},{uniRecovered}) logs=({hasArmLog},{hasDisarmLog},{dropLogs}) passed={dev.Passed}"
+
 let private testMt7922McuQuarantineRecoveryContract () =
     // Deterministic mirror of os/mt7922.fs MCU-wedge quarantine + bounded re-init parity.
     let maxRecovery = 2
@@ -1038,6 +1165,8 @@ let private testMt7922McuQuarantineRecoveryContract () =
     let mutable resuming = false
     let mutable resumeFailed = false
     let mutable rfkill = 0
+    let mutable rfPinHw = 0
+    let mutable rfkillEvents = 0
     let mutable mcuQuarantined = false
     let mutable mcuTimeouts = 0
     let mutable attempts = 0
@@ -1074,16 +1203,29 @@ let private testMt7922McuQuarantineRecoveryContract () =
         let savedMac = macLo
         // DMA buffers are reused (dmaAllocs must stay 1).
         let nextMac = if macChanges then savedMac ^^^ 1 else savedMac
-        let ok = restartSucceeds && nextMac = savedMac
+        let mutable ok = restartSucceeds && nextMac = savedMac
+        if ok then
+            activated <- true
+            macLo <- nextMac
+        let prevRf = rfkill
+        if ok then
+            rfkill <- rfPinHw
+            ok <- ok && (if mtCmd false = 1 then true else false)
         resuming <- false
         if ok && rfkill = 0 then
-            activated <- true
             resumeFailed <- false
+            if prevRf = 1 then rfkillEvents <- rfkillEvents + 1
             true
+        elif ok && rfkill = 1 then
+            // Keep Activated true so pollRfkill keeps watching the RF pin.
+            resumeFailed <- false
+            attempts <- 0
+            if prevRf = 0 then rfkillEvents <- rfkillEvents + 1
+            false
         else
             macLo <- savedMac
             powerDown ()
-            resumeFailed <- not ok
+            resumeFailed <- true
             false
     let recover () =
         if not mcuQuarantined then true
@@ -1096,13 +1238,23 @@ let private testMt7922McuQuarantineRecoveryContract () =
             powerDown ()
             restartFw ()
     let pollRfkill () =
-        if not mcuQuarantined && activated then rfPinPolls <- rfPinPolls + 1
+        if not mcuQuarantined && activated then
+            rfPinPolls <- rfPinPolls + 1
+            if rfPinHw <> rfkill then
+                rfkill <- rfPinHw
+                attempts <- 0
+                resumeFailed <- false
+                rfkillEvents <- rfkillEvents + 1
     let scanCmd () =
-        if mcuQuarantined || not activated then 5 else 0
+        if rfkill = 1 then 132
+        elif mcuQuarantined && not (recover ()) then (if rfkill = 1 then 132 else 5)
+        elif not activated then 5
+        else 0
     let portCmd () =
         if mcuQuarantined then 5 else 0
     let joinWithRecovery (timeoutOnJoin: bool) =
-        if mcuQuarantined && not (recover ()) then (if rfkill = 1 then 132 else 5)
+        if rfkill = 1 then 132
+        elif mcuQuarantined && not (recover ()) then (if rfkill = 1 then 132 else 5)
         elif not activated then 5
         else
             let rc = if mtCmd timeoutOnJoin = 0 then 5 else 0
@@ -1113,39 +1265,50 @@ let private testMt7922McuQuarantineRecoveryContract () =
                 elif rfkill = 1 then 132
                 else 5
             else rc
-    // 1. Timeout during active serving latches quarantine and gates scan/port/rfkill polling
+    // 1. Timeout during active serving latches quarantine and gates port/rfkill polling
     let _ = mtCmd true
     pollRfkill ()
-    let gatedOk = mcuQuarantined && mcuTimeouts = 1 && scanCmd () = 5 && portCmd () = 5 && rfPinPolls = 0
-    // 2. Join triggers bounded recovery, retires pending TX, reuses DMA, clears stale link/keys
-    let r1 = joinWithRecovery false
-    let rec1Ok =
-        r1 = 0 && activated && not mcuQuarantined && attempts = 0 &&
+    let gatedOk = mcuQuarantined && mcuTimeouts = 1 && portCmd () = 5 && rfPinPolls = 0
+    // 2. Scan triggers bounded recovery (fixes deadlock when leave/rfpoll quarantines before roam scan)
+    let rScan = scanCmd ()
+    let scanRecOk =
+        rScan = 0 && activated && not mcuQuarantined && attempts = 1 &&
         txReleased = 3 && txPending = 0 && dmaAllocs = 1 && linkUp = 0 && not assoc && port = 0 && ptk = 0
-    // 3. Persistent wedge caps out at maxRecovery = 2
+    // 3. Join after recovery resets attempts to 0
+    let r1 = joinWithRecovery false
+    let rec1Ok = r1 = 0 && attempts = 0 && not mcuQuarantined
+    // 4. Persistent wedge caps out at maxRecovery = 2 and latches false (returns 5 on join)
     mcuQuarantined <- true
     let _ = recover ()
     mcuQuarantined <- true
     let _ = recover ()
     mcuQuarantined <- true
-    let capOk = not (recover ()) && attempts = 2
-    // 4. MAC mismatch on restart latches ResumeFailed and keeps NIC down
+    let capOk = not (recover ()) && attempts = 2 && joinWithRecovery false = 5 && mcuQuarantined
+    // 5. MAC mismatch on restart latches ResumeFailed and keeps NIC down
     attempts <- 0
     mcuQuarantined <- true
     macChanges <- true
     let rMac = joinWithRecovery false
     let macFailOk = rMac = 5 && not activated && resumeFailed
-    // 5. RF switch cycle resets attempts and ResumeFailed
+    // 6. Mid-recovery rfkill assertion: firmware stays Activated, notifies rfkill, returns 132,
+    //    and pollRfkill still detects release when rfPinHw returns to 0
     macChanges <- false
     attempts <- 0
     resumeFailed <- false
     activated <- true
-    rfkill <- 1
+    rfkill <- 0
+    rfPinHw <- 1
+    rfkillEvents <- 0
     mcuQuarantined <- true
-    let rRf = joinWithRecovery false
-    let rfOk = rRf = 132 && not activated
-    check "mt7922-mcu-quarantine-bounded-recovery" (gatedOk && rec1Ok && capOk && macFailOk && rfOk)
-        $"gated={gatedOk} rec1={rec1Ok} cap={capOk} macFail={macFailOk} rf={rfOk}"
+    let rMidRf = joinWithRecovery false
+    let midRfOk =
+        rMidRf = 132 && rfkill = 1 && activated && not mcuQuarantined &&
+        not resumeFailed && attempts = 0 && rfkillEvents = 1
+    rfPinHw <- 0
+    pollRfkill ()
+    let rfReleaseOk = rfkill = 0 && rfkillEvents = 2 && joinWithRecovery false = 0
+    check "mt7922-mcu-quarantine-bounded-recovery" (gatedOk && scanRecOk && rec1Ok && capOk && macFailOk && midRfOk && rfReleaseOk)
+        $"gated={gatedOk} scanRec={scanRecOk} rec1={rec1Ok} cap={capOk} macFail={macFailOk} midRf={midRfOk} rfRel={rfReleaseOk}"
 
 let private testTcpAdler32OverflowSafeParity () =
     let pat (i: int) = (i ^^^ (i >>> 8)) &&& 255
@@ -1202,6 +1365,7 @@ let main _ =
         testMt7922RxData80211DropAccounting ()
         testIwlRfkillResumeAllowsInitCmds ()
         testMt7922McuQuarantineRecoveryContract ()
+        testMt7922FailMcuCmdControl ()
         testTcpAdler32OverflowSafeParity ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()

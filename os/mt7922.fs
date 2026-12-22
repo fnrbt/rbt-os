@@ -1127,6 +1127,7 @@ let private mtRestartFw (state0: MtState) =
             mtBegin state0
             mtP8 state0 0 2
             ok <- mtCmd state0 mtExt 0x05 1 4 = 1
+        let prevRf = state0.Rfkill
         if ok then
             state0.Rfkill <- mtRfPin state0 0
             ok <- mtDevInfo state0 1 = 1 && mtBssInfo state0 0 0 = 1 && state0.Errors = errs
@@ -1135,13 +1136,24 @@ let private mtRestartFw (state0: MtState) =
             state0.ResumeFailed <- false
             mtTag ()
             putS "controller recovered\n"
+            if prevRf = 1 && state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 0 0
             true
+        elif ok && state0.Rfkill = 1 then
+            // Firmware restarted cleanly but RF switch is asserted; keep Activated
+            // true (and McuQuarantined false) so mtPollRfkill keeps polling the pin.
+            state0.ResumeFailed <- false
+            state0.McuRecoveryAttempts <- 0
+            if prevRf = 0 then
+                mtTag ()
+                putS "rfkill ON\n"
+                if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 1 0
+            false
         else
             state0.MacLo <- macLo
             state0.MacHi <- macHi
             mtPowerDown state0
-            state0.ResumeFailed <- not ok
-            if not ok then mtFail state0 "radio resume failed"
+            state0.ResumeFailed <- true
+            mtFail state0 "radio resume failed"
             false
 
 let private mtRecoverMcu (state0: MtState) =
@@ -1283,7 +1295,9 @@ let mtOnCmd (state0: MtState) (h: int) =
         let m = kStruct<WfScan> b
         let cookie = m.cookie
         if not (wfFits h m.ssidLen) || m.ssidLen > 32 then wfDrvDone state0.Ports.Events cookie k 22 0
-        elif state0.McuQuarantined || not state0.Activated then wfDrvDone state0.Ports.Events cookie k 5 0
+        elif state0.McuQuarantined && not (mtRecoverMcu state0) then
+            wfDrvDone state0.Ports.Events cookie k (if state0.Rfkill = 1 then 132 else 5) 0
+        elif not state0.Activated then wfDrvDone state0.Ports.Events cookie k 5 0
         elif state0.Scanning = 1 then wfDrvDone state0.Ports.Events cookie k 16 0
         else
             state0.ScanCookie <- cookie
