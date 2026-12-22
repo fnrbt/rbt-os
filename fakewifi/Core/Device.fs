@@ -129,6 +129,10 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
             let r = env.Control "gtk-rekey"
             log 0 ($"env: gtk-rekey -> {r}")
             if r = "ok" then 0 else 1
+        | [| "igtk-rekey" |] ->
+            let r = env.Control "igtk-rekey"
+            log 0 ($"env: igtk-rekey -> {r}")
+            if r = "ok" then 0 else 1
         | [| "status" |] -> log 0 (fw.Trans.Summary()); log 0 (env.Control "aps"); 0
         | a when a.Length >= 1 && (a.[0] = "ap" || a.[0] = "aps") -> log 0 (env.Control(cmd.Trim())); 0
         | _ -> log 1 ("unknown control command: " + cmd); 1

@@ -964,6 +964,10 @@ let iwlCmd (state0: IwlState) (grp: int) (cmd: int) (len: int) =
             state0.Errors <- state0.Errors + 1
         ok
 
+// Send a command whose firmware response carries a leading u32 status (0 = ok).
+let private iwlCmdOk (state0: IwlState) (grp: int) (cmd: int) (len: int) =
+    if iwlCmd state0 grp cmd len = 1 && state0.RespLen >= 4 && kRd32 state0.Resp 0<bytes> = 0 then 1 else 0
+
 // ---------------------------------------------------------------- boot
 // CC: Linux pcie/ctxt-info.c. No IML, PNVM or separate PRPH scratch.
 let private iwlCtxtBuildCc (state0: IwlState) =
@@ -1191,7 +1195,7 @@ let iwlInitCmds (state0: IwlState) =
         iwlP32 state0 8 5
         iwlPMac state0 12 state0.MacLo state0.MacHi
         iwlP32 state0 20 (4 ||| 8 ||| 16)                       // ACCEPT_GRP | BEACON | BCAST_PROBE_RESP
-        ok <- iwlCmd state0 grpMacConf 0x08 52
+        ok <- iwlCmdOk state0 grpMacConf 0x08 52
     ok
 
 // ---------------------------------------------------------------- scan (SCAN_REQ_UMAC v7/v15/v17)
@@ -1299,7 +1303,7 @@ let iwlScanStart (state0: IwlState) (bands: int) (ssid: KPtr) (ssidLen: int) =
         iwlPMemcpy state0 (o + 2) ssid ssidLen
     state0.Scanning <- 1
     state0.ScanStatus <- 0
-    let ok = iwlCmd state0 grpLong 0x0d (if fh then 1684 else 1940)
+    let ok = iwlCmdOk state0 grpLong 0x0d (if fh then 1684 else 1940)
     if ok = 0 then state0.Scanning <- 0
     ok
 
@@ -1350,7 +1354,7 @@ let iwlTxQueueAdd (state0: IwlState) =
     iwlP32 state0 16 5                                         // TFD_QUEUE_CB_SIZE(256)
     iwlDmaPut state0.CmdScratch 20 state0.TxBc
     iwlDmaPut state0.CmdScratch 28 state0.TxTfd
-    if iwlCmd state0 grpDataPath 0x17 36 = 0 then 0
+    if iwlCmd state0 grpDataPath 0x17 36 = 0 || state0.RespLen < 2 then 0
     else
         state0.TxQid <- kRd16 state0.Resp 0<bytes>
         iwlTag ()
@@ -1380,7 +1384,7 @@ let iwlTxQueueRemove (state0: IwlState) =
                 iwlCmdBegin state0
                 iwlP32 state0 0 1
                 iwlP32 state0 4 1
-                iwlCmd state0 grpDataPath 0x17 36
+                iwlCmdOk state0 grpDataPath 0x17 36
         if ok = 0 then
             state0.TxQuarantined <- true
         else iwlTxRetire state0
@@ -1516,7 +1520,7 @@ let private iwlFhMac (s: IwlState) (action: int) (assoc: int) (aid: int) =
         iwlP32 s 132 10
         iwlP32 s 136 aid
         iwlP32 s 140 s.FhGp2
-    iwlCmd s grpLong 0x28 148
+    iwlCmdOk s grpLong 0x28 148
 
 let private iwlFhBind (s: IwlState) (action: int) =
     iwlCmdBegin s
@@ -1524,13 +1528,13 @@ let private iwlFhBind (s: IwlState) (action: int) =
     if action = 3 then iwlP32 s 8 -1
     iwlP32 s 12 -1
     iwlP32 s 16 -1
-    if iwlCmd s grpLong 0x2b 24 = 1 && s.RespLen >= 4 && kRd32 s.Resp 0<bytes> = 0 then 1 else 0
+    iwlCmdOk s grpLong 0x2b 24
 
 let private iwlFhQuota (s: IwlState) (active: int) =
     iwlCmdBegin s
     if active = 1 then iwlP32 s 4 128 else iwlP32 s 0 -1
     for i in 1 .. 3 do iwlP32 s (16 * i) -1
-    iwlCmd s grpLong 0x2c 64
+    iwlCmdOk s grpLong 0x2c 64
 
 let private iwlFhStaStatus (s: IwlState) (cmd: int) (size: int) =
     if iwlCmd s grpLong cmd size = 1 && s.RespLen >= 4 && kRd8 s.Resp 0<bytes> = 1 then 1 else 0
@@ -1577,7 +1581,7 @@ let iwlPhyCtx (state0: IwlState) (action: int) =
         iwlP8 state0 17 state0.Chan
         iwlP32 state0 20 state0.FhChains
         iwlP32 state0 24 ((state0.FhChains <<< 1) ||| (1 <<< 10) ||| (1 <<< 12))
-        iwlCmd state0 grpLong 0x08 36
+        iwlCmdOk state0 grpLong 0x08 36
     else
     iwlP32 state0 8 state0.Chan
     iwlP8 state0 12 (iwlPhyBand state0.Band)
@@ -1585,7 +1589,7 @@ let iwlPhyCtx (state0: IwlState) (action: int) =
     iwlP8 state0 14 0
     iwlP32 state0 16 0                                          // lmac 0
     iwlP32 state0 20 ((1 <<< 1) ||| (1 <<< 10) ||| (1 <<< 12))  // rxchain_info: A valid, 1 / 1 MIMO
-    iwlCmd state0 grpLong 0x08 32
+    iwlCmdOk state0 grpLong 0x08 32
 
 let iwlLinkCfg (state0: IwlState) (action: int) (active: int) (bi: int) (dtim: int) =
     iwlCmdBegin state0
@@ -1602,7 +1606,7 @@ let iwlLinkCfg (state0: IwlState) (action: int) (active: int) (bi: int) (dtim: i
     iwlP32 state0 136 bi
     iwlP32 state0 140 dtim
     iwlPMac state0 168 state0.BssidLo state0.BssidHi
-    iwlCmd state0 grpMacConf 0x09 208
+    iwlCmdOk state0 grpMacConf 0x09 208
 
 let iwlStaCfg (state0: IwlState) (aid: int) (mfp: int) =
     if iwlFhBoot state0 then
@@ -1618,7 +1622,7 @@ let iwlStaCfg (state0: IwlState) (aid: int) (mfp: int) =
     iwlP32 state0 28 aid
     iwlP32 state0 36 mfp
     iwlP32 state0 52 1                                          // ack_enabled
-    iwlCmd state0 grpMacConf 0x0a 104
+    iwlCmdOk state0 grpMacConf 0x0a 104
 
 let iwlMacCfg (state0: IwlState) (assoc: int) (aid: int) =
     if iwlFhBoot state0 then iwlFhMac state0 2 assoc aid else
@@ -1630,7 +1634,7 @@ let iwlMacCfg (state0: IwlState) (assoc: int) (aid: int) =
     iwlP32 state0 20 (if assoc = 1 then 4 else 4 ||| 8 ||| 16)
     iwlP8 state0 36 assoc
     iwlP16 state0 40 aid
-    iwlCmd state0 grpMacConf 0x08 52
+    iwlCmdOk state0 grpMacConf 0x08 52
 
 let iwlSessionProt (state0: IwlState) (action: int) (tu: int) =
     if iwlFhBoot state0 then iwlFhSession state0 action tu else
@@ -1640,7 +1644,7 @@ let iwlSessionProt (state0: IwlState) (action: int) (tu: int) =
     iwlP32 state0 8 0                                           // SESSION_PROTECT_CONF_ASSOC
     iwlP32 state0 12 tu
     iwlP32 state0 16 1
-    iwlCmd state0 grpMacConf 0x05 24
+    iwlCmdOk state0 grpMacConf 0x05 24
 
 // iwl_mvm_power_build_cmd: client PM v1/v2, no DTIM skipping or U-APSD.
 let private iwlMacPower (state0: IwlState) (enabled: int) =
@@ -1650,7 +1654,7 @@ let private iwlMacPower (state0: IwlState) (enabled: int) =
     if enabled = 1 then
         iwlP32 state0 8 100000
         iwlP32 state0 12 100000
-    iwlCmd state0 grpLong 0xa9 40
+    iwlCmdOk state0 grpLong 0xa9 40
 
 let iwlLeaveNow (state0: IwlState) (keepLink: int) =
     if state0.LinkUp = 1 then
@@ -1808,9 +1812,7 @@ let iwlSecKey (state0: IwlState) (cipher: int) (idx: int) (flags: int) (key: KPt
         iwlPMemcpy state0 16 key klen
         kWr64 state0.CmdScratch 64<bytes> rsc
     let slot = state0.CmdPtr &&& (iwlCmdN - 1)
-    let ok =
-        if iwlCmd state0 grpDataPath 0x18 80 = 1 && state0.RespLen >= 4 && kRd32 state0.Resp 0<bytes> = 0 then 1
-        else 0
+    let ok = iwlCmdOk state0 grpDataPath 0x18 80
     kZero state0.CmdScratch 80<bytes>
     kZero (kAdd state0.CmdBufs ((slot * 4096 + 8) * 1<bytes>)) 80<bytes>
     if flags &&& wfKeyPairwise <> 0 && ok = 1 then

@@ -61,6 +61,7 @@ type ApSta(mac: byte[]) =
     member val HsStep = 0 with get, set
     member val HsTries = 0 with get, set
     member val HsTimer : IDisposable = null with get, set
+    member val PendingIgtkRekey = false with get, set
     member val PowerSave = false with get, set
     member val PsBuffer = Queue<byte[]>() with get
     member val SeqCtl = -1 with get, set
@@ -85,9 +86,9 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     let rng = RandomNumberGenerator.Create()
     let random (n: int) = (let b = Array.zeroCreate<byte> n in rng.GetBytes b; b)
     let mutable gtk = random 16
-    let igtk = random 16
+    let mutable igtk = random 16
     let mutable gtkId = 1
-    let igtkId = 4
+    let mutable igtkId = 4
     let mutable groupPn = 0UL
     let mutable ipn = 0UL
     let mutable dtimCount = 0
@@ -291,9 +292,15 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
         // EAPOL goes out unprotected until the PTK is installed (Tk set after msg 4)
         sendData sta eth 7
 
-    let sendGroup1 (sta: ApSta) =
+    let sendGroup1 (includeIgtk: bool) (sta: ApSta) =
         sta.Replay <- sta.Replay + 1UL
-        let kd = Eapol.gtkKde gtkId gtk
+        let useIgtk = includeIgtk && sta.Mfp
+        sta.PendingIgtkRekey <- useIgtk
+        let kd =
+            if useIgtk then
+                Array.concat [ Eapol.gtkKde gtkId gtk; Eapol.igtkKde igtkId ipn igtk ]
+            else
+                Eapol.gtkKde gtkId gtk
         let wrapped = KeyWrap.wrap sta.Kek (Eapol.pad kd)
         let rsc = Array.init 8 (fun i -> if i < 6 then byte (groupPn >>> (8 * i)) else 0uy)
         // IEEE 802.11-2020 12.7.7.2: Group Key M1 has pairwise=0, install=0, keyLen=0, nonce=0.
@@ -365,7 +372,11 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
         | Some k when sta.State >= 3 && sta.HsStep = 4 && k.Info &&& KeyInfo.PAIRWISE = 0 && k.Info &&& KeyInfo.MIC <> 0 && k.Info &&& KeyInfo.SECURE <> 0 && k.Replay = sta.Replay ->
             let mic = Kdf.eapolMic sta.Kck (keyVer sta) (Eapol.zeroMic micLen frame)
             if CryptographicOperations.FixedTimeEquals(ReadOnlySpan mic.[0..15], ReadOnlySpan k.Mic) then
-                log 0 ($"{Mac.str sta.Mac}: GTK rekey complete (key id {gtkId})")
+                if sta.PendingIgtkRekey then
+                    sta.PendingIgtkRekey <- false
+                    log 0 ($"{Mac.str sta.Mac}: IGTK rekey complete (key id {igtkId})")
+                else
+                    log 0 ($"{Mac.str sta.Mac}: GTK rekey complete (key id {gtkId})")
             else log 1 ($"{Mac.str sta.Mac}: group key msg 2 MIC mismatch")
         | Some k -> log 1 ($"{Mac.str sta.Mac}: unexpected EAPOL-Key info 0x{k.Info:x4} at step {sta.HsStep}")
 
@@ -656,6 +667,8 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     member _.Gtk = gtk
     member _.GtkId = gtkId
     member _.Igtk = igtk
+    member _.IgtkId = igtkId
+    member _.Ipn = ipn
 
     /// Initiate an AP-driven Group Key handshake (GTK rekey) with every connected
     /// RSNA station (state >= 3). Returns the number of stations signalled.
@@ -670,8 +683,29 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             gtkId <- (if gtkId = 1 then 2 else 1)
             groupPn <- 0UL
             for sta in targets do
-                sendGroup1 sta
+                sendGroup1 false sta
             log 0 ($"GTK rekey initiated (key id {gtkId}) for {targets.Length} STA(s)")
+            targets.Length
+
+    /// Initiate an AP-driven Group Key handshake rotating IGTK (key id 4 <-> 5)
+    /// with every connected PMF-enabled RSNA station (state >= 3, Mfp = true).
+    /// The current GTK KDE is sent unchanged per IEEE 802.11-2020 12.7.7.2 so
+    /// stations only install the rotated IGTK (allowing one-shot key-command
+    /// fault injection to exercise the post-connect IGTK failure path directly).
+    /// Returns the number of PMF stations signalled.
+    member _.RekeyIgtk() : int =
+        let targets =
+            stas.Values
+            |> Seq.filter (fun s -> s.State >= 3 && s.Mfp && not (isNull s.Kck) && not (isNull s.Kek) && not (isNull s.Tk))
+            |> List.ofSeq
+        if spec.Security = Open || targets.IsEmpty then 0
+        else
+            igtk <- random 16
+            igtkId <- (if igtkId = 4 then 5 else 4)
+            ipn <- 0UL
+            for sta in targets do
+                sendGroup1 true sta
+            log 0 ($"IGTK rekey initiated (key id {igtkId}) for {targets.Length} PMF STA(s)")
             targets.Length
 
     member internal _.PendingTk(sta: ApSta, tk: byte[]) = pendingTk.[staKey sta.Mac] <- tk

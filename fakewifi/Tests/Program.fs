@@ -3332,6 +3332,310 @@ let private testMt7922FailKeyCmdControl () =
     check "mt7922-fail-key-cmd-control" ok
         $"bad={ctlBad} rmSt={stRm} failSt={stFail} okSt={stOk} rejLog={rejectLogged} passed={dev.Passed}"
 
+let private testApIgtkRekeyControl (tmp: string) =
+    let clock = TestClock()
+    let logs = List<string>()
+    let mlog = { new IMediumLog with member _.Log(_, m) = logs.Add m }
+    let uplink = { new IUplink with member _.Send _ = true }
+    let spec = "ssid=fsc-pmf,ch=36,sec=wpa2:fsc-passphrase,pmf=2,bssid=02:f5:c0:00:00:03;ssid=fsc-wpa2,ch=6,sec=wpa2:fsc-passphrase,bssid=02:f5:c0:00:00:02;ssid=fsc-open,ch=1,sec=open,bssid=02:f5:c0:00:00:01"
+    let env = Environment(clock, mlog, uplink, spec)
+    env.Build()
+    let pmfAp = env.Find "fsc-pmf" |> Option.get
+    let wpa2Ap = env.Find "fsc-wpa2" |> Option.get
+    let txReq : TxRequest = { Rate = Legacy 6000; PowerDbm = 20; MaxAttempts = 1; NoAck = false }
+
+    let idleGlobal = env.Control "igtk-rekey" = "no associated PMF STA"
+    let idleAp = env.Control "ap fsc-pmf igtk-rekey" = "no associated PMF STA"
+
+    let assocAndHandshake (ap: AccessPoint) (ch: Channel) (staMac: byte[]) (akm: int) (caps: int) (sha256: bool) =
+        let ver = if akm = Suite.AKM_PSK then 2 else 3
+        let rxFrames = List<byte[]>()
+        let radio =
+            { new IRadio with
+                member _.Name = "sta-" + ap.Ssid
+                member _.WouldAck(ra) = ra.SequenceEqual(ReadOnlySpan staMac)
+                member _.Receive(frame, _) = rxFrames.Add(Array.copy frame) }
+        let port = env.AttachDevice(radio, staMac)
+        port.Tune(Some ch)
+        let sendMgmt fc0 body =
+            let hdr = Mgmt.header fc0 ap.Bssid staMac ap.Bssid 1
+            port.Transmit(Array.append hdr body, txReq) |> ignore
+            clock.Advance 50_000_000L
+        sendMgmt Fc.AUTH (Mgmt.auth 0 1 0 [||])
+        let rsne = Ie.make Ie.RSN (Suite.rsne Suite.CCMP [ Suite.CCMP ] [ akm ] caps None)
+        let assocBody = Array.concat [ [| 0x01uy; 0x04uy; 0x0Auy; 0x00uy |]; Ie.make Ie.SSID (Text.Encoding.UTF8.GetBytes ap.Ssid); Ie.make Ie.SUPP_RATES [| 0x8Cuy; 0x12uy; 0x98uy; 0x24uy |]; rsne ]
+        sendMgmt Fc.ASSOC_REQ assocBody
+        let pmk = Kdf.pskPmk "fsc-passphrase" (Text.Encoding.UTF8.GetBytes ap.Ssid)
+        let mutable kck = Array.zeroCreate<byte> 16
+        let mutable kek = Array.zeroCreate<byte> 16
+        let mutable tk = Array.zeroCreate<byte> 16
+        let mutable lastReplay = 0UL
+        let extractEapol (raw: byte[]) (decrypt: bool) =
+            let f = Frame raw
+            if not f.IsData || f.Bytes.Length < 32 then None
+            else
+                let hl = f.HdrLen
+                let payload =
+                    if decrypt && f.Protected then
+                        let ok, _, pt = Ccmp.decrypt f.Bytes.[0 .. hl - 1] f.Bytes.[hl..] tk
+                        if ok then pt else [||]
+                    elif not decrypt && not f.Protected then f.Bytes.[hl..]
+                    else [||]
+                if payload.Length >= 8 && payload.[6] = 0x88uy && payload.[7] = 0x8Euy then
+                    Eapol.parse 16 payload.[8..] |> Option.map (fun k -> k, payload.[8..])
+                else None
+        let sendStaEapol (k: EapolKey) (protect: bool) (pn: uint64) =
+            let raw = Eapol.build k
+            let raw = if k.Info &&& KeyInfo.MIC <> 0 then Eapol.setMic 16 raw (Kdf.eapolMic kck ver raw) else raw
+            let eth = Array.concat [ ap.Bssid; staMac; [| 0x88uy; 0x8Euy |]; raw ]
+            let f = Data.to80211 eth ap.Bssid true None 2
+            let frame =
+                if protect then
+                    let hdr = f.[0..23]
+                    hdr.[1] <- hdr.[1] ||| Fc.PROTECTED
+                    Array.append hdr (Ccmp.encrypt hdr f.[24..] tk pn 0)
+                else f
+            port.Transmit(frame, txReq) |> ignore
+            clock.Advance 50_000_000L
+        let m1 = rxFrames |> Seq.choose (fun r -> extractEapol r false) |> Seq.tryLast
+        let snonce = Array.init 32 (fun i -> byte (i + 0x41))
+        let m1Ok =
+            match m1 with
+            | Some (k, _) ->
+                lastReplay <- k.Replay
+                let ptk = Kdf.ptk sha256 pmk ap.Bssid staMac k.Nonce snonce 384
+                kck <- ptk.[0..15]; kek <- ptk.[16..31]; tk <- ptk.[32..47]
+                rxFrames.Clear()
+                sendStaEapol { Info = ver ||| KeyInfo.PAIRWISE ||| KeyInfo.MIC; KeyLen = 0; Replay = k.Replay
+                               Nonce = snonce; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                               Mic = Array.zeroCreate 16; Data = rsne } false 0UL
+                true
+            | None -> false
+        let m3 = rxFrames |> Seq.choose (fun r -> extractEapol r false) |> Seq.tryLast
+        let m3Ok =
+            match m3 with
+            | Some (k, _) ->
+                lastReplay <- k.Replay
+                rxFrames.Clear()
+                sendStaEapol { Info = ver ||| KeyInfo.PAIRWISE ||| KeyInfo.MIC ||| KeyInfo.SECURE; KeyLen = 0; Replay = k.Replay
+                               Nonce = Array.zeroCreate 32; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                               Mic = Array.zeroCreate 16; Data = [||] } false 0UL
+                true
+            | None -> false
+        (m1Ok && m3Ok), rxFrames, extractEapol, sendStaEapol, (fun () -> kck, kek, lastReplay), (fun r -> lastReplay <- r), ver
+
+    // 1. Non-PMF WPA2 STA must NOT be targeted by igtk-rekey.
+    let wpa2Ok, _, _, _, _, _, _ = assocAndHandshake wpa2Ap (Channel.make Band.B2G4 6) [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x00uy; 0x11uy |] Suite.AKM_PSK 0 false
+    let nonPmfGlobal = env.Control "igtk-rekey" = "no associated PMF STA"
+    let nonPmfAp = env.Control "ap fsc-wpa2 igtk-rekey" = "no associated PMF STA"
+    let nonPmfUnchanged = wpa2Ap.IgtkId = 4
+
+    // 2. PMF-required STA (AKM_PSK256, keyVer 3, Mfp = true).
+    let pmfOk, rxFrames, extractEapol, sendStaEapol, getKeys, setLastReplay, ver =
+        assocAndHandshake pmfAp (Channel.make Band.B5G 36) [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x00uy; 0x22uy |] Suite.AKM_PSK256 0xC0 true
+    let kck, kek, lastReplay0 = getKeys ()
+
+    // 2a. Default RekeyGtk() must remain GTK-only and leave IGTK untouched.
+    let gtkBefore0 = Array.copy pmfAp.Gtk
+    let igtkBefore0 = Array.copy pmfAp.Igtk
+    rxFrames.Clear()
+    let gtkCtlOk = env.Control "ap fsc-pmf gtk-rekey" = "ok"
+    clock.Advance 50_000_000L
+    let gtkOnlyOk =
+        gtkCtlOk && pmfAp.GtkId = 2 && pmfAp.IgtkId = 4 &&
+        not (gtkBefore0.AsSpan().SequenceEqual(ReadOnlySpan pmfAp.Gtk)) &&
+        igtkBefore0.AsSpan().SequenceEqual(ReadOnlySpan pmfAp.Igtk) &&
+        match rxFrames |> Seq.choose (fun r -> extractEapol r true) |> Seq.tryLast with
+        | Some (k, _) ->
+            setLastReplay k.Replay
+            match KeyWrap.unwrap kek k.Data with
+            | Some kd ->
+                // GTK KDE only (24 bytes + padding up to 32); no IGTK KDE (00-0F-AC:9).
+                let mutable hasGtk, hasIgtk = false, false
+                let mutable o = 0
+                while o + 2 <= kd.Length do
+                    let id, l = int kd.[o], int kd.[o + 1]
+                    if id = 0 && l = 0 then o <- kd.Length
+                    elif o + 2 + l <= kd.Length then
+                        if id = 0xDD && l = 22 && kd.[o+2] = 0uy && kd.[o+3] = 0x0Fuy && kd.[o+4] = 0xACuy && kd.[o+5] = 1uy then hasGtk <- true
+                        if id = 0xDD && l = 28 && kd.[o+2] = 0uy && kd.[o+3] = 0x0Fuy && kd.[o+4] = 0xACuy && kd.[o+5] = 9uy then hasIgtk <- true
+                        o <- o + 2 + l
+                    else o <- kd.Length
+                hasGtk && not hasIgtk
+            | None -> false
+        | None -> false
+
+    // 2b. igtk-rekey rotates IGTK (4 -> 5), resets IPN = 0, keeps GTK/GtkId unchanged,
+    //     and emits GTK KDE (unchanged) + IGTK KDE (rotated) in Group Key M1.
+    let gtkBefore1 = Array.copy pmfAp.Gtk
+    let gtkIdBefore1 = pmfAp.GtkId
+    let igtkBefore1 = Array.copy pmfAp.Igtk
+    let igtkIdBefore1 = pmfAp.IgtkId
+    let _, _, prevReplay = getKeys ()
+    rxFrames.Clear()
+    let igtkCtlOk = env.Control "igtk-rekey" = "ok"
+    clock.Advance 50_000_000L
+    let igtkAfter1 = Array.copy pmfAp.Igtk
+    let igtkIdAfter1 = pmfAp.IgtkId
+    let igtkRotated1 =
+        igtkIdBefore1 = 4 && igtkIdAfter1 = 5 && pmfAp.Ipn = 0UL &&
+        not (igtkBefore1.AsSpan().SequenceEqual(ReadOnlySpan igtkAfter1)) &&
+        pmfAp.GtkId = gtkIdBefore1 && gtkBefore1.AsSpan().SequenceEqual(ReadOnlySpan pmfAp.Gtk) &&
+        pmfAp.IgtkId = 5 && wpa2Ap.IgtkId = 4 // non-PMF AP untouched
+    let g1IgtkValid =
+        match rxFrames |> Seq.choose (fun r -> extractEapol r true) |> Seq.tryLast with
+        | Some (k, raw) ->
+            let micCalc = Kdf.eapolMic kck ver (Eapol.zeroMic 16 raw)
+            let micOk = micCalc.[0..15].AsSpan().SequenceEqual(ReadOnlySpan k.Mic)
+            let expectedInfo = ver ||| KeyInfo.ACK ||| KeyInfo.MIC ||| KeyInfo.SECURE ||| KeyInfo.ENC_DATA
+            let infoOk = k.Info = expectedInfo && k.KeyLen = 0 && k.Replay > prevReplay && k.Replay > lastReplay0 && Array.forall ((=) 0uy) k.Nonce
+            let kdeOk =
+                match KeyWrap.unwrap kek k.Data with
+                | Some kd ->
+                    let mutable gtkMatch, igtkMatch = false, false
+                    let mutable o = 0
+                    while o + 2 <= kd.Length do
+                        let id, l = int kd.[o], int kd.[o + 1]
+                        if id = 0 && l = 0 then o <- kd.Length
+                        elif o + 2 + l <= kd.Length then
+                            if id = 0xDD && l = 22 && kd.[o+2] = 0uy && kd.[o+3] = 0x0Fuy && kd.[o+4] = 0xACuy && kd.[o+5] = 1uy then
+                                gtkMatch <- int (kd.[o+6] &&& 3uy) = gtkIdBefore1 && kd.[o+8 .. o+23].AsSpan().SequenceEqual(ReadOnlySpan gtkBefore1)
+                            elif id = 0xDD && l = 28 && kd.[o+2] = 0uy && kd.[o+3] = 0x0Fuy && kd.[o+4] = 0xACuy && kd.[o+5] = 9uy then
+                                let kid = int kd.[o+6] ||| (int kd.[o+7] <<< 8)
+                                let ipnZero = kd.[o+8 .. o+13] |> Array.forall ((=) 0uy)
+                                igtkMatch <- kid = 5 && ipnZero && kd.[o+14 .. o+29].AsSpan().SequenceEqual(ReadOnlySpan igtkAfter1)
+                            o <- o + 2 + l
+                        else o <- kd.Length
+                    gtkMatch && igtkMatch
+                | None -> false
+            if micOk && infoOk && kdeOk then
+                rxFrames.Clear()
+                sendStaEapol { Info = ver ||| KeyInfo.MIC ||| KeyInfo.SECURE; KeyLen = 0; Replay = k.Replay
+                               Nonce = Array.zeroCreate 32; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                               Mic = Array.zeroCreate 16; Data = [||] } true 2UL
+                true
+            else false
+        | None -> false
+    let igtkCompleteLogged = logs |> Seq.exists (fun l -> l.Contains "IGTK rekey complete (key id 5)")
+
+    // 2c. Second igtk-rekey toggles 5 -> 4 and rotates key bytes again.
+    let igtkBefore2 = Array.copy pmfAp.Igtk
+    let igtkCtl2Ok = env.Control "ap fsc-pmf igtk-rekey" = "ok"
+    let flippedBack =
+        igtkCtl2Ok && pmfAp.IgtkId = 4 &&
+        not (igtkBefore2.AsSpan().SequenceEqual(ReadOnlySpan pmfAp.Igtk)) &&
+        pmfAp.GtkId = gtkIdBefore1
+
+    // 3. Device.Control "igtk-rekey" wiring (returns 1 when idle on both iwl and mt7922).
+    let ccPath = Path.Combine(tmp, "syn-cc-igtk-ctl.ucode")
+    writeSyntheticUcode ccPath false true
+    let iwlHost =
+        { new IWifiHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, _) = ()
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let iwlDev = WifiDevice({ WifiOptions.defaults with DeviceId = 0x2723; Firmware = ccPath }, iwlHost, TestClock(), Some [| 0x02uy; 0x00uy; 0x27uy; 0x23uy; 0x00uy; 0x02uy |])
+    let iwlIdleCtl = iwlDev.Control "igtk-rekey"
+
+    let mtHost =
+        { new IMtHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, _) = ()
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let mtDev = MtDevice(FakeWifi.Mt7922.MtOptions.defaults, mtHost, TestClock(), Some [| 0x02uy; 0x79uy; 0x22uy; 0x00uy; 0x00uy; 0x02uy |])
+    let mtIdleCtl = mtDev.Control "igtk-rekey"
+
+    env.Aps |> Seq.iter (fun a -> a.Stop())
+    check "ap-igtk-rekey-control"
+        (idleGlobal && idleAp && wpa2Ok && nonPmfGlobal && nonPmfAp && nonPmfUnchanged &&
+         pmfOk && gtkOnlyOk && igtkCtlOk && igtkRotated1 && g1IgtkValid && igtkCompleteLogged &&
+         flippedBack && iwlIdleCtl = 1 && mtIdleCtl = 1)
+        $"idleG={idleGlobal} idleAp={idleAp} nonPmf={nonPmfGlobal && nonPmfAp && nonPmfUnchanged} gtkOnly={gtkOnlyOk} rot={igtkRotated1} g1={g1IgtkValid} log={igtkCompleteLogged} flip={flippedBack} iwlCtl={iwlIdleCtl} mtCtl={mtIdleCtl}"
+
+let private testIwlCmdOkStatusCheck () =
+    // Model contract mirroring os/iwl.fs:iwlCmdOk and unified command callers.
+    let iwlCmdOk (cmdOk: int) (resp: byte[]) =
+        if cmdOk = 1 && resp.Length >= 4 && Le.u32 resp 0 = 0u then 1 else 0
+
+    let okResp = [| 0uy; 0uy; 0uy; 0uy |]
+    let err1Resp = [| 1uy; 0uy; 0uy; 0uy |]
+    let err2Resp = [| 2uy; 0uy; 0uy; 0uy |]
+    let emptyResp : byte[] = [||]
+    let shortResp = [| 0uy; 0uy; 0uy |]
+
+    let matrixOk =
+        iwlCmdOk 1 okResp = 1 &&
+        iwlCmdOk 1 err1Resp = 0 &&
+        iwlCmdOk 1 err2Resp = 0 &&
+        iwlCmdOk 1 emptyResp = 0 &&
+        iwlCmdOk 1 shortResp = 0 &&
+        iwlCmdOk 0 okResp = 0
+
+    // Verify iwlJoin / iwlSetAssoc / iwlTxQueueAdd / iwlTxQueueRemove propagation
+    // when any unified command returns a non-zero u32 status or truncated payload.
+    let simJoin (respByCmd: string -> int * byte[]) =
+        let mutable ok = let c, r = respByCmd "PHY_CONTEXT" in iwlCmdOk c r
+        if ok = 1 then ok <- let c, r = respByCmd "LINK_CONFIG_ADD" in iwlCmdOk c r
+        if ok = 1 then ok <- let c, r = respByCmd "LINK_CONFIG_MOD" in iwlCmdOk c r
+        if ok = 1 then ok <- let c, r = respByCmd "STA_CONFIG" in iwlCmdOk c r
+        if ok = 1 then
+            let c, r = respByCmd "SCD_QUEUE_ADD"
+            ok <- if c = 1 && r.Length >= 2 && Le.u16 r 0 > 0 then 1 else 0
+        if ok = 1 then ok <- let c, r = respByCmd "SESSION_PROT" in iwlCmdOk c r
+        if ok = 1 then 0 else 1
+
+    let simSetAssoc (respByCmd: string -> int * byte[]) =
+        let mutable ok = let c, r = respByCmd "MAC_CONFIG" in iwlCmdOk c r
+        if ok = 1 then ok <- let c, r = respByCmd "STA_CONFIG" in iwlCmdOk c r
+        if ok = 1 then ok <- let c, r = respByCmd "MAC_POWER" in iwlCmdOk c r
+        if ok = 1 then 0 else 1
+
+    let simTxQueueRemove (cmdOk: int) (resp: byte[]) =
+        if iwlCmdOk cmdOk resp = 0 then "quarantined" else "retired"
+
+    let allGood = fun name ->
+        if name = "SCD_QUEUE_ADD" then 1, [| 5uy; 0uy; 0uy; 0uy |]
+        else 1, okResp
+    let failOn target (bad: int * byte[]) name =
+        if name = target then bad else allGood name
+
+    let joinPass = simJoin allGood = 0
+    let joinFailLink = simJoin (failOn "LINK_CONFIG_ADD" (1, err1Resp)) = 1
+    let joinFailLinkMod = simJoin (failOn "LINK_CONFIG_MOD" (1, shortResp)) = 1
+    let joinFailPhy = simJoin (failOn "PHY_CONTEXT" (1, err2Resp)) = 1
+    let joinFailSta = simJoin (failOn "STA_CONFIG" (1, emptyResp)) = 1
+    let joinFailSess = simJoin (failOn "SESSION_PROT" (1, err1Resp)) = 1
+    let joinFailShortQ = simJoin (failOn "SCD_QUEUE_ADD" (1, [| 5uy |])) = 1
+
+    let assocPass = simSetAssoc allGood = 0
+    let assocFailMac = simSetAssoc (failOn "MAC_CONFIG" (1, err1Resp)) = 1
+    let assocFailSta = simSetAssoc (failOn "STA_CONFIG" (1, err1Resp)) = 1
+    let assocFailPwr = simSetAssoc (failOn "MAC_POWER" (1, shortResp)) = 1
+
+    let rmPass = simTxQueueRemove 1 okResp = "retired"
+    let rmFailStatus = simTxQueueRemove 1 err1Resp = "quarantined"
+    let rmFailShort = simTxQueueRemove 1 shortResp = "quarantined"
+
+    check "iwl-cmd-ok-status-check"
+        (matrixOk && joinPass && joinFailLink && joinFailLinkMod && joinFailPhy && joinFailSta &&
+         joinFailSess && joinFailShortQ && assocPass && assocFailMac && assocFailSta && assocFailPwr &&
+         rmPass && rmFailStatus && rmFailShort)
+        $"mat={matrixOk} join={joinPass}/{joinFailLink}/{joinFailLinkMod}/{joinFailPhy}/{joinFailSta}/{joinFailSess}/{joinFailShortQ} assoc={assocPass}/{assocFailMac}/{assocFailSta}/{assocFailPwr} rm={rmPass}/{rmFailStatus}/{rmFailShort}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -3372,6 +3676,8 @@ let main _ =
         testApGtkRekeyControl ()
         testIwlFailKeyCmdControl tmp
         testMt7922FailKeyCmdControl ()
+        testApIgtkRekeyControl tmp
+        testIwlCmdOkStatusCheck ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
