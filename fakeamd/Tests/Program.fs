@@ -3118,6 +3118,367 @@ let testNavi22Gfx10CpWave7 () =
          mecEopOk && mecPredFault && resetOk && coldOk)
         $"pred={splitPredWaited}/{splitPredSkipped}/{predDisableOk}/{predBadKindFault}/{predHighBitFault}/{ctxCtlLenFault}/{predUnmapFault} eop={eopOk}/{eopShortFault}/{eopUnmapFault} chain={chainReplaceOk}/{condElseChainOk}/{condCallReturnOk}/{loopOk} mec={mecEopOk}/{mecPredFault} rst={resetOk} cold={coldOk}"
 
+let testNavi22Sdma52Wave8 () =
+    let _, dev, mem, gcOff, gc1Off, _, get, set, _, db64, map4Level, _, writeDwords = makeNavi22TestEnv ()
+    let sdmaRb = 0x0E60_0000UL
+    let vaBase = 0x0098_0000_0000UL
+    let badVa = vaBase + 0x9000UL
+    let v2Phys = [| 0x5500_0000UL; 0x5505_0000UL; 0x550A_0000UL; 0x550F_0000UL; 0x5514_0000UL |]
+    map4Level 2 0x0E70_0000UL vaBase (vaBase + 0xFFFFFUL) v2Phys
+    let sdmaRbV2Phys = v2Phys.[0]
+
+    let resetSdma0 vmid =
+        let rbAddr = if vmid = 0 then sdmaRb else vaBase
+        set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+        set (gcOff Navi22Regs.SDMA0_F32_CNTL) 1u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) 0u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rbAddr >>> 8))
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rbAddr >>> 40))
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR) 0u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_HI) 0u
+        set (gcOff Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET) (0x20u <<< 2)
+        set (gcOff Navi22Regs.SDMA0_GFX_DOORBELL) (1u <<< 28)
+        set (gcOff Navi22Regs.SDMA0_GFX_IB_CNTL) 1u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) (1u ||| (8u <<< 1) ||| (uint32 vmid <<< 24))
+        set (gcOff Navi22Regs.SDMA0_F32_CNTL) 0u
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 0u
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+
+    let pteRmwPkt (pe: uint64) (mask: uint64) (value: uint64) (count: uint32) =
+        [| 12u ||| (2u <<< 8); uint32 pe; uint32 (pe >>> 32)
+           uint32 mask; uint32 (mask >>> 32)
+           uint32 value; uint32 (value >>> 32); count - 1u |]
+    let pteCopyBackPkt (src: uint64) (dst: uint64) (mask: uint64) (count: uint32) =
+        [| 12u ||| (3u <<< 8); uint32 src; uint32 (src >>> 32)
+           uint32 dst; uint32 (dst >>> 32)
+           uint32 mask; uint32 (mask >>> 32); count - 1u |]
+
+    // 1. PTEPDE_RMW (op=12, sub=2, 8 dwords): incomplete wait + VMID 2 (old & mask) | value + guard.
+    let rmwVa = vaBase + 0x1000UL
+    let rmwPa = v2Phys.[1]
+    mem.Write64(rmwPa + 0UL, 0x0000_0001_0000_1073UL)
+    mem.Write64(rmwPa + 8UL, 0x0000_0001_0000_2073UL)
+    mem.Write64(rmwPa + 16UL, 0x0000_0001_0000_3073UL)
+    mem.Write64(rmwPa + 24UL, 0xDEAD_BEEF_CAFE_BABEUL) // guard
+    // Clear bits 1 and 6 (keep ~0x42UL), set bit 5 (0x20UL).
+    let rmwPkt = pteRmwPkt rmwVa 0xFFFF_FFFF_FFFF_FFBDUL 0x0000_0000_0000_0020UL 3u
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys rmwPkt
+    db64 0x20 (5UL * 4UL)
+    let rmwWaited = not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 0UL && mem.Read64 rmwPa = 0x0000_0001_0000_1073UL
+    db64 0x20 (8UL * 4UL)
+    let rmwOk =
+        rmwWaited && not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 32UL &&
+        mem.Read64 (rmwPa + 0UL) = 0x0000_0001_0000_1031UL &&
+        mem.Read64 (rmwPa + 8UL) = 0x0000_0001_0000_2031UL &&
+        mem.Read64 (rmwPa + 16UL) = 0x0000_0001_0000_3031UL &&
+        mem.Read64 (rmwPa + 24UL) = 0xDEAD_BEEF_CAFE_BABEUL
+
+    // PTEPDE_RMW errors: misaligned, wraparound, unmapped VMID 2.
+    resetSdma0 0
+    writeDwords sdmaRb (pteRmwPkt 0x0E61_0004UL UInt64.MaxValue 1UL 2u)
+    db64 0x20 32UL
+    let rmwMisalign = dev.SdmaFaulted 0
+
+    resetSdma0 0
+    writeDwords sdmaRb (pteRmwPkt 0xFFFF_FFFF_FFFF_FFF8UL UInt64.MaxValue 1UL 2u)
+    db64 0x20 32UL
+    let rmwWrap = dev.SdmaFaulted 0
+
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys (pteRmwPkt badVa UInt64.MaxValue 1UL 2u)
+    db64 0x20 32UL
+    let rmwUnmap = dev.SdmaFaulted 0 && (get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) &&& (1u <<< 8)) <> 0u
+
+    // 2. PTEPDE_COPY_BACKWARDS (op=12, sub=3, 8 dwords): incomplete wait + overlapping dst > src + guard.
+    let cbVa = vaBase + 0x2000UL
+    let cbPa = v2Phys.[2]
+    mem.Write64(cbPa + 0UL, 0x0000_0002_0000_1077UL)
+    mem.Write64(cbPa + 8UL, 0x0000_0002_0000_2077UL)
+    mem.Write64(cbPa + 16UL, 0x0000_0002_0000_3077UL)
+    mem.Write64(cbPa + 24UL, 0x0000_0002_0000_4077UL)
+    mem.Write64(cbPa + 32UL, 0x1111_2222_3333_4444UL) // guard
+    // Overlap: copy 3 entries from cbVa to cbVa+8 with mask clearing bit 2 (0x04).
+    let cbPkt = pteCopyBackPkt cbVa (cbVa + 8UL) 0xFFFF_FFFF_FFFF_FFFBUL 3u
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys cbPkt
+    db64 0x20 (6UL * 4UL)
+    let cbWaited = not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 0UL && mem.Read64 (cbPa + 24UL) = 0x0000_0002_0000_4077UL
+    db64 0x20 (8UL * 4UL)
+    let cbOk =
+        cbWaited && not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 32UL &&
+        mem.Read64 (cbPa + 0UL) = 0x0000_0002_0000_1077UL &&
+        mem.Read64 (cbPa + 8UL) = 0x0000_0002_0000_1073UL &&
+        mem.Read64 (cbPa + 16UL) = 0x0000_0002_0000_2073UL &&
+        mem.Read64 (cbPa + 24UL) = 0x0000_0002_0000_3073UL &&
+        mem.Read64 (cbPa + 32UL) = 0x1111_2222_3333_4444UL
+
+    // PTEPDE_COPY_BACKWARDS errors: misaligned src/dst, wraparound src/dst, unmapped dst, invalid subop 4.
+    resetSdma0 0
+    writeDwords sdmaRb (pteCopyBackPkt 0x0E61_0004UL 0x0E61_1000UL UInt64.MaxValue 2u)
+    db64 0x20 32UL
+    let cbMisalignSrc = dev.SdmaFaulted 0
+
+    resetSdma0 0
+    writeDwords sdmaRb (pteCopyBackPkt 0x0E61_0000UL 0x0E61_1004UL UInt64.MaxValue 2u)
+    db64 0x20 32UL
+    let cbMisalignDst = dev.SdmaFaulted 0
+
+    resetSdma0 0
+    writeDwords sdmaRb (pteCopyBackPkt 0x0E61_0000UL 0xFFFF_FFFF_FFFF_FFF8UL UInt64.MaxValue 2u)
+    db64 0x20 32UL
+    let cbWrap = dev.SdmaFaulted 0
+
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys (pteCopyBackPkt cbVa badVa UInt64.MaxValue 2u)
+    db64 0x20 32UL
+    let cbUnmap = dev.SdmaFaulted 0 && (get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) &&& (1u <<< 8)) <> 0u
+
+    resetSdma0 0
+    writeDwords sdmaRb [| 12u ||| (4u <<< 8) |]
+    db64 0x20 4UL
+    let pteBadSub = dev.SdmaFaulted 0
+
+    // 3. COPY_LINEAR broadcast (op=1, sub=0, bit 27, 9 dwords): incomplete wait, cross-page VMID 2, dst2 swap reject & fault.
+    let bcSrcVa = vaBase + 0x1F80UL
+    let bcDst1Va = vaBase + 0x3000UL
+    let bcDst2Va = vaBase + 0x3800UL
+    let bcLen = 0xA0 // crosses page 1 -> page 2
+    for i in 0 .. bcLen - 1 do
+        let p = if 0xF80 + i < 0x1000 then v2Phys.[1] + uint64 (0xF80 + i) else v2Phys.[2] + uint64 (0xF80 + i - 0x1000)
+        mem.WriteBytes(p, [| byte ((i * 11 + 5) &&& 0xFF) |], 0, 1) |> ignore
+    mem.WriteBytes(v2Phys.[3] + uint64 bcLen, [| 0xEEuy |], 0, 1) |> ignore
+    mem.WriteBytes(v2Phys.[3] + 0x800UL + uint64 bcLen, [| 0xDDuy |], 0, 1) |> ignore
+    let bcPkt flags dw2 (s: uint64) (d1: uint64) (d2: uint64) len =
+        [| 1u ||| (1u <<< 27) ||| flags; uint32 (len - 1); dw2
+           uint32 s; uint32 (s >>> 32); uint32 d1; uint32 (d1 >>> 32); uint32 d2; uint32 (d2 >>> 32) |]
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys (bcPkt 0u 0u bcSrcVa bcDst1Va bcDst2Va bcLen)
+    db64 0x20 (7UL * 4UL) // wait for both broadcast addresses
+    let bcWaited = not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 0UL
+    db64 0x20 (9UL * 4UL)
+    let bcOk =
+        let mutable ok = bcWaited && not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 36UL
+        let g1 = Array.zeroCreate<byte> 1
+        let g2 = Array.zeroCreate<byte> 1
+        for i in 0 .. bcLen - 1 do
+            let exp = byte ((i * 11 + 5) &&& 0xFF)
+            ok <- ok && mem.ReadBytes(v2Phys.[3] + uint64 i, g1, 0, 1) && g1.[0] = exp &&
+                        mem.ReadBytes(v2Phys.[3] + 0x800UL + uint64 i, g2, 0, 1) && g2.[0] = exp
+        ok <- ok && mem.ReadBytes(v2Phys.[3] + uint64 bcLen, g1, 0, 1) && g1.[0] = 0xEEuy &&
+                    mem.ReadBytes(v2Phys.[3] + 0x800UL + uint64 bcLen, g2, 0, 1) && g2.[0] = 0xDDuy
+        ok
+
+    resetSdma0 0
+    writeDwords sdmaRb (bcPkt 0u (1u <<< 8) 0x0E61_0000UL 0x0E61_1000UL 0x0E61_2000UL 16) // dst2 swap bit
+    db64 0x20 36UL
+    let bcSwapFault = dev.SdmaFaulted 0
+
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys (bcPkt 0u 0u bcSrcVa bcDst1Va badVa 16) // unmapped dst2 write fault
+    db64 0x20 36UL
+    let bcDst2St = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let bcUnmapFault = dev.SdmaFaulted 0 && (bcDst2St &&& (1u <<< 8)) <> 0u && (bcDst2St &&& (1u <<< 18)) <> 0u
+
+    check "Navi SDMA v5.2 Wave 8: PTEPDE RMW/COPY_BACKWARDS, bad subop & COPY_LINEAR broadcast"
+        (rmwOk && rmwMisalign && rmwWrap && rmwUnmap &&
+         cbOk && cbMisalignSrc && cbMisalignDst && cbWrap && cbUnmap && pteBadSub &&
+         bcOk && bcSwapFault && bcUnmapFault)
+        $"rmw={rmwOk}/{rmwMisalign}/{rmwWrap}/{rmwUnmap} cb={cbOk}/{cbMisalignSrc}/{cbMisalignDst}/{cbWrap}/{cbUnmap}/{pteBadSub} bc={bcOk}/{bcSwapFault}/{bcUnmapFault}"
+
+let testNavi22Gfx10CpWave8 () =
+    // Cold default 3-arg Navi22 keeps config/context regs zero and dispatch count zero.
+    let coldHost = TestHost(0)
+    let cold = Navi22(coldHost, None, ReadOnlyMemory<byte>.Empty)
+    let coldBuf = Array.zeroCreate<byte> 4
+    cold.BarRead(5, uint64 (Chips.reg Chips.navi22 MP0 0 Navi22Regs.MP0_C2PMSG_81) * 4UL, coldBuf, 4)
+    let coldOk =
+        cold.ReadConfigReg 0x2010 = 0u && cold.ReadContextReg 0xA010 = 0u &&
+        cold.CpDispatches = 0L && BitConverter.ToUInt32(coldBuf, 0) = 0u
+
+    let logs = Collections.Generic.List<string>()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.RaiseVector _ = ()
+            member _.IrqMode() = 1
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg }
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    let mem = SparseNavi22Memory(dev.VramSize)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 8
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let gc1Off off = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 off) * 4UL
+    let ossOff off = uint64 (Chips.reg Chips.navi22 OSSSYS 0 off) * 4UL
+    let get off = dev.BarRead(5, off, buf, 4); BitConverter.ToUInt32(buf, 0)
+    let set off (v: uint32) = BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore; dev.BarWrite(5, off, buf, 4)
+    let db64 dw (w: uint64) = BitConverter.TryWriteBytes(Span(buf, 0, 8), w) |> ignore; dev.BarWrite(2, uint64 dw * 4UL, buf, 8)
+    let writeDwords addr (dws: uint32[]) =
+        let raw = Array.zeroCreate<byte> (dws.Length * 4)
+        Buffer.BlockCopy(dws, 0, raw, 0, raw.Length)
+        mem.WriteBytes(addr, raw, 0, raw.Length) |> ignore
+
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let pm4Pred op cnt = pm4 op cnt ||| 1u
+    let pm0 reg cnt = (uint32 (cnt - 1) <<< 16) ||| (uint32 reg &&& 0xFFFFu)
+    let selectMec me pipe queue = (uint32 me <<< 2) ||| uint32 pipe ||| (uint32 queue <<< 8)
+
+    let cpRb = 0x0E80_0000UL
+    let dataBase = 0x0E81_0000UL
+    let ihRing = 0x0E82_0000UL
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ihRing >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ihRing >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL) ((9u <<< 1) ||| (1u <<< 17) ||| 1u)
+
+    let resetCpRing () =
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 0u
+        set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (cpRb >>> 8))
+        set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (cpRb >>> 40))
+        set (gcOff Navi22Regs.CP_RB0_CNTL) 10u
+        set (gcOff Navi22Regs.CP_RB0_WPTR) 0u
+        set (gcOff Navi22Regs.CP_RB0_WPTR_HI) 0u
+        set (gcOff Navi22Regs.CP_RB_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x44u <<< 2))
+        set (gcOff Navi22Regs.CP_RB_VMID) 0u
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+        set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+
+    // 1. SET_CONFIG_REG (0x68): unmodeled regs, live GRBM_GFX_CNTL, read-only GRBM_STATUS ignored, OOB/short faults.
+    let grbmGfxDw = Chips.reg Chips.navi22 HwIp.GC 0 Navi22Regs.GRBM_GFX_CNTL // 0x2022
+    let grbmStatDw = Chips.reg Chips.navi22 HwIp.GC 0 Navi22Regs.GRBM_STATUS  // 0x2004
+    let cfgBatch =
+        [| pm4 Navi22Regs.PACKET3_SET_CONFIG_REG 2; 0x10u; 0x1234_5678u; 0x9ABC_DEF0u // 0x2010, 0x2011
+           pm4 Navi22Regs.PACKET3_SET_CONFIG_REG 1; uint32 (grbmGfxDw - 0x2000); 0x0000_0105u
+           pm4 Navi22Regs.PACKET3_SET_CONFIG_REG 1; uint32 (grbmStatDw - 0x2000); 0xDEAD_BEEFu |]
+    resetCpRing ()
+    writeDwords cpRb cfgBatch
+    db64 0x44 (uint64 cfgBatch.Length)
+    let cfgOk =
+        not dev.CpFaulted &&
+        dev.ReadConfigReg 0x2010 = 0x1234_5678u &&
+        dev.ReadConfigReg 0x2011 = 0x9ABC_DEF0u &&
+        get (uint64 0x2010 * 4UL) = 0x1234_5678u &&
+        dev.ReadConfigReg grbmGfxDw = 0x0000_0105u &&
+        get (gcOff Navi22Regs.GRBM_GFX_CNTL) = 0x0000_0105u &&
+        get (gcOff Navi22Regs.GRBM_STATUS) = 0u &&
+        dev.ReadConfigReg 0x1000 = 0u
+
+    resetCpRing ()
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_SET_CONFIG_REG 2; 0xBFFu; 1u; 2u |]
+    db64 0x44 4UL
+    let cfgOobFault = dev.CpFaulted
+
+    resetCpRing ()
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_SET_CONFIG_REG 0; 0x10u |]
+    db64 0x44 2UL
+    let cfgShortFault = dev.CpFaulted
+
+    // 2. SET_CONTEXT_REG (0x69): multi-dword write, BarRead, COPY_DATA interop, OOB/short faults.
+    let ctxOut = dataBase
+    let ctxBatch =
+        [| pm4 Navi22Regs.PACKET3_SET_CONTEXT_REG 2; 0x10u; 0xCAFE_0001u; 0xBABE_0002u // 0xA010, 0xA011
+           pm4 Navi22Regs.PACKET3_COPY_DATA 4; (5u <<< 8) ||| (1u <<< 16); 0xA010u; 0u; uint32 ctxOut; uint32 (ctxOut >>> 32) |]
+    resetCpRing ()
+    writeDwords cpRb ctxBatch
+    db64 0x44 (uint64 ctxBatch.Length)
+    let ctxOk =
+        not dev.CpFaulted &&
+        dev.ReadContextReg 0xA010 = 0xCAFE_0001u &&
+        dev.ReadContextReg 0xA011 = 0xBABE_0002u &&
+        get (uint64 0xA010 * 4UL) = 0xCAFE_0001u &&
+        mem.Read64 ctxOut = 0xBABE_0002_CAFE_0001UL
+
+    resetCpRing ()
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_SET_CONTEXT_REG 2; 0x3FFu; 1u; 2u |]
+    db64 0x44 4UL
+    let ctxOobFault = dev.CpFaulted
+
+    resetCpRing ()
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_SET_CONTEXT_REG 0; 0x10u |]
+    db64 0x44 2UL
+    let ctxShortFault = dev.CpFaulted
+
+    // 3. DISPATCH_DIRECT (0x15) / DISPATCH_INDIRECT (0x16): non-faulting stub report parity, predication skip, trailing write.
+    let dispFlag = dataBase + 0x10UL
+    let dispOut = dataBase + 0x20UL
+    mem.Write32(dispFlag, 0u)
+    let ihBefore = dev.IhPosted
+    let dispBatch =
+        [| pm4 Navi22Regs.PACKET3_DISPATCH_DIRECT 3; 1u; 1u; 1u; 0x41u
+           pm4 Navi22Regs.PACKET3_DISPATCH_INDIRECT 1; 0x100u; 0x41u
+           pm4 Navi22Regs.PACKET3_SET_PREDICATION 2; (4u <<< 16) ||| 0x100u; uint32 dispFlag; uint32 (dispFlag >>> 32)
+           pm4Pred Navi22Regs.PACKET3_DISPATCH_DIRECT 2; 2u; 2u; 2u // predicated off -> skipped
+           pm4 Navi22Regs.PACKET3_CONTEXT_CONTROL 1; 0x80000002u; 0u
+           pm4 Navi22Regs.PACKET3_WRITE_DATA 3; 2u <<< 8; uint32 dispOut; uint32 (dispOut >>> 32); 0xD159_600Du |]
+    resetCpRing ()
+    writeDwords cpRb dispBatch
+    db64 0x44 (uint64 dispBatch.Length)
+    let dispOk =
+        not dev.CpFaulted &&
+        dev.CpDispatches = 2L &&
+        dev.IhPosted = ihBefore &&
+        mem.Read32 dispOut = 0xD159_600Du &&
+        (logs |> Seq.exists (fun m -> m.Contains("DISPATCH_DIRECT"))) &&
+        (logs |> Seq.exists (fun m -> m.Contains("DISPATCH_INDIRECT")))
+
+    // 4. PM4 type-0 register write: partial wait across doorbells, writes config/context/sh, ignores read-only status.
+    let t0Out = dataBase + 0x30UL
+    let t0Batch =
+        [| pm0 0x2020 2; 0x0A0A_0B0Bu; 0x0C0C_0D0Du
+           pm0 0x2E20 1; 0x5E5E_6F6Fu
+           pm0 0xA020 1; 0x7A7A_8B8Bu
+           pm0 grbmStatDw 1; 0xBAD0_BAD0u
+           pm4 Navi22Regs.PACKET3_WRITE_DATA 3; 2u <<< 8; uint32 t0Out; uint32 (t0Out >>> 32); 0x7000_0001u |]
+    resetCpRing ()
+    writeDwords cpRb t0Batch
+    db64 0x44 2UL // incomplete type-0 (needs 3 dwords)
+    let t0Waited = not dev.CpFaulted && dev.CpRptr = 0UL && dev.ReadConfigReg 0x2020 = 0u
+    db64 0x44 (uint64 t0Batch.Length)
+    let t0Ok =
+        t0Waited && not dev.CpFaulted &&
+        dev.ReadConfigReg 0x2020 = 0x0A0A_0B0Bu &&
+        dev.ReadConfigReg 0x2021 = 0x0C0C_0D0Du &&
+        dev.ReadShReg 0x2E20 = 0x5E5E_6F6Fu &&
+        dev.ReadContextReg 0xA020 = 0x7A7A_8B8Bu &&
+        get (gcOff Navi22Regs.GRBM_STATUS) = 0u &&
+        mem.Read32 t0Out = 0x7000_0001u
+
+    // 5. MEC compute queue also accepts DISPATCH_DIRECT without faulting.
+    let mecRb = 0x0E84_0000UL
+    let mecOut = dataBase + 0x40UL
+    set (gc1Off Navi22Regs.RLC_CP_SCHEDULERS) 0u
+    set (gcOff Navi22Regs.CP_MEC_CNTL) (1u <<< 28)
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 0 0)
+    set (gcOff Navi22Regs.CP_HQD_VMID) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE) (uint32 (mecRb >>> 8))
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (mecRb >>> 40))
+    set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) 8u
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_HI) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x64u <<< 2))
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+    let mecBatch =
+        [| pm4 Navi22Regs.PACKET3_DISPATCH_DIRECT 3; 4u; 1u; 1u; 0x41u
+           pm4 Navi22Regs.PACKET3_WRITE_DATA 3; 2u <<< 8; uint32 mecOut; uint32 (mecOut >>> 32); 0xC001_D159u |]
+    writeDwords mecRb mecBatch
+    db64 0x64 (uint64 mecBatch.Length)
+    let mecDispOk = not (dev.HqdFaulted(1, 0, 0)) && dev.CpDispatches = 3L && mem.Read32 mecOut = 0xC001_D159u
+
+    // 6. Reset clears configRegs, contextRegs, and CpDispatches.
+    dev.Reset()
+    let rstOk =
+        dev.ReadConfigReg 0x2010 = 0u && dev.ReadConfigReg 0x2020 = 0u &&
+        dev.ReadContextReg 0xA010 = 0u && dev.ReadContextReg 0xA020 = 0u &&
+        dev.CpDispatches = 0L
+
+    check "Navi GFX10 CP Wave 8: SET_CONFIG/CONTEXT_REG, DISPATCH_* stub, type-0 writes & reset"
+        (coldOk && cfgOk && cfgOobFault && cfgShortFault &&
+         ctxOk && ctxOobFault && ctxShortFault &&
+         dispOk && t0Ok && mecDispOk && rstOk)
+        $"cold={coldOk} cfg={cfgOk}/{cfgOobFault}/{cfgShortFault} ctx={ctxOk}/{ctxOobFault}/{ctxShortFault} disp={dispOk} t0={t0Ok} mec={mecDispOk} rst={rstOk}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -3144,6 +3505,8 @@ let main argv =
             testNavi22Sdma52SubwinAndAtomic ()
             testNavi22Sdma52PtePdeTimestampSrbm ()
             testNavi22Gfx10CpWave7 ()
+            testNavi22Sdma52Wave8 ()
+            testNavi22Gfx10CpWave8 ()
         else run c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
