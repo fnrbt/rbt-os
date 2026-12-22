@@ -196,6 +196,8 @@ let private wpOnAntiClog (state0: WpaState) (p: KPtr) (len: int) =
                 kCopy (kAdd b 2<bytes>) (wpA state0 wpScalar) 32<bytes>
                 kCopy (kAdd b 34<bytes>) (wpA state0 wpElem) 64<bytes>
                 kCopy (kAdd b 98<bytes>) (kAdd p 2<bytes>) ((2 + elen) * 1<bytes>)
+                wpTag ()
+                putS "SAE anti-clog retry (H2E)\n"
                 wpOutData state0 wskSaeTx b (98 + 2 + elen) 1 126
         else
             let tlen = len - 2
@@ -205,6 +207,8 @@ let private wpOnAntiClog (state0: WpaState) (p: KPtr) (len: int) =
                 kCopy (kAdd b 2<bytes>) (kAdd p 2<bytes>) (tlen * 1<bytes>)
                 kCopy (kAdd b ((2 + tlen) * 1<bytes>)) (wpA state0 wpScalar) 32<bytes>
                 kCopy (kAdd b ((34 + tlen) * 1<bytes>)) (wpA state0 wpElem) 64<bytes>
+                wpTag ()
+                putS "SAE anti-clog retry\n"
                 wpOutData state0 wskSaeTx b (98 + tlen) 1 0
 
 // Peer commit: derive KCK / PMK, send our confirm; forged/invalid frames drop silently.
