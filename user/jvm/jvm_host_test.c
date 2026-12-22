@@ -1355,6 +1355,85 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 7: Arrays.copyOf([C/[S/[J), Arrays.equals([I/[B), String.compareTo/trim, Integer.parseInt ===== */
+    {
+        static jvm_class_t c_w7, c_w7_bad;
+        CHECK(load_class(&vm, &c_w7, g_class_Wave7Test, sizeof(g_class_Wave7Test)) == 0, "load Wave7Test");
+        CHECK(load_class(&vm, &c_w7_bad, g_class_Wave7BadOps, sizeof(g_class_Wave7BadOps)) == 0, "load Wave7BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave7Test", "arraysCopyOfExtraTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave7Test.arraysCopyOfExtraTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave7Test", "arraysEqualsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave7Test.arraysEqualsTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave7Test", "arraysExtraErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 63,
+              "Wave7Test.arraysExtraErrorsCaught() == 63");
+        rc = jvm_vm_invoke_static(&vm, "Wave7Test", "stringCompareToTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave7Test.stringCompareToTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave7Test", "stringTrimTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave7Test.stringTrimTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave7Test", "stringErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 3,
+              "Wave7Test.stringErrorsCaught() == 3");
+        rc = jvm_vm_invoke_static(&vm, "Wave7Test", "integerParseIntTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave7Test.integerParseIntTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave7Test", "integerParseIntErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 65535,
+              "Wave7Test.integerParseIntErrorsCaught() == 65535");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w7_bad_ops[] = {
+            { "copyOfCharOnShortArray",    JVM_ERR_VERIFY },
+            { "copyOfShortOnCharArray",    JVM_ERR_VERIFY },
+            { "copyOfLongOnIntArray",      JVM_ERR_VERIFY },
+            { "equalsIntOnByteArray",      JVM_ERR_VERIFY },
+            { "equalsByteOnBoolArray",     JVM_ERR_VERIFY },
+            { "equalsByteOnOneNullOneBool", JVM_ERR_VERIFY },
+            { "compareToWithObject",       JVM_ERR_VERIFY },
+            { "parseIntWithObject",        JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w7_bad_ops) / sizeof(w7_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave7BadOps", w7_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave7BadOps.%s rejected with %d",
+                     w7_bad_ops[i].name, (int)w7_bad_ops[i].want);
+            CHECK(rc == w7_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for copyOf([C/[S/[J), String.trim(), Integer.parseInt(). */
+        size_t w7_cap = 16384U;
+        uint8_t *w7_buf = (uint8_t *)malloc(w7_cap);
+        CHECK(w7_buf != NULL, "malloc w7 gc stress arena");
+        if (w7_buf != NULL) {
+            static jvm_vm_t w7vm;
+            static jvm_class_t w7c;
+            CHECK(jvm_vm_init(&w7vm, w7_buf, w7_cap, NULL) == JVM_OK, "w7vm init");
+            CHECK(load_class(&w7vm, &w7c, g_class_Wave7Test, sizeof(g_class_Wave7Test)) == 0,
+                  "w7vm load Wave7Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w7vm, "Wave7Test", "wave7GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave7GcStress(300) == 45150");
+            CHECK(w7vm.gc_runs > 0U, "wave7GcStress triggered GC");
+            CHECK(w7vm.bytes_allocated > w7_cap, "wave7GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w7vm);
+            CHECK(w7vm.objs_used == 0U && w7vm.free_count == 0U &&
+                  w7vm.bytes_reclaimed == w7vm.bytes_allocated,
+                  "w7vm wave7GcStress reclaimed 100% of slots and payload bytes");
+            free(w7_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);

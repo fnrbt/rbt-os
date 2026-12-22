@@ -72,6 +72,7 @@ static jvm_class_t g_c_w3;
 static jvm_class_t g_c_w4;
 static jvm_class_t g_c_w5;
 static jvm_class_t g_c_w6;
+static jvm_class_t g_c_w7;
 static jvm_class_t g_c_bad;
 static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
 static jvm_pkg_asset_adapter_t g_pkg_adapter;
@@ -235,7 +236,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_w3, g_class_Wave3Test, sizeof(g_class_Wave3Test)) != 0 ||
         load_cls(&g_c_w4, g_class_Wave4Test, sizeof(g_class_Wave4Test)) != 0 ||
         load_cls(&g_c_w5, g_class_Wave5Test, sizeof(g_class_Wave5Test)) != 0 ||
-        load_cls(&g_c_w6, g_class_Wave6Test, sizeof(g_class_Wave6Test)) != 0) {
+        load_cls(&g_c_w6, g_class_Wave6Test, sizeof(g_class_Wave6Test)) != 0 ||
+        load_cls(&g_c_w7, g_class_Wave7Test, sizeof(g_class_Wave7Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -455,6 +457,27 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave6Test", "primArrayErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 511) {
         exit_code = 28;
+        goto done;
+    }
+
+    /* Wave 7 Arrays.copyOf([C/[S/[J), Arrays.equals([I/[B), String.compareTo/trim, Integer.parseInt. */
+    if (jvm_vm_invoke_static(&g_vm, "Wave7Test", "arraysCopyOfExtraTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave7Test", "arraysEqualsTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave7Test", "arraysExtraErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 63 ||
+        jvm_vm_invoke_static(&g_vm, "Wave7Test", "stringCompareToTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave7Test", "stringTrimTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave7Test", "stringErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 3 ||
+        jvm_vm_invoke_static(&g_vm, "Wave7Test", "integerParseIntTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave7Test", "integerParseIntErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 65535) {
+        exit_code = 29;
         goto done;
     }
 
