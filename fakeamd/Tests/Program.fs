@@ -2635,6 +2635,489 @@ let testNavi22Sdma52SubwinAndAtomic () =
          atTmzFault && atMisalignFault && atLoopNonCasFault && atBadOpFault && atUnmapFault)
         $"sw={swDataOk}/{swElemOk}/{swTmzFault}/{swSwapFault}/{swShiftFault}/{swWrapFault}/{swUnmapFault} at={atOpsOk}/{casBlocked}/{casResumed}/{casIbBlocked}/{casIbResumed}/{atTmzFault}/{atMisalignFault}/{atLoopNonCasFault}/{atBadOpFault}/{atUnmapFault}"
 
+let testNavi22Sdma52PtePdeTimestampSrbm () =
+    let _, dev, mem, gcOff, gc1Off, _, get, set, _, db64, map4Level, _, writeDwords = makeNavi22TestEnv ()
+    let sdmaRb = 0x0E20_0000UL
+    let vaBase = 0x0088_0000_0000UL
+    let badVa = vaBase + 0x9000UL
+    let v2Phys = [| 0x5300_0000UL; 0x5305_0000UL; 0x530A_0000UL |]
+    map4Level 2 0x0E30_0000UL vaBase (vaBase + 0xFFFFFUL) v2Phys
+    let sdmaRbV2Phys = v2Phys.[0]
+
+    let resetSdma0 vmid =
+        let rbAddr = if vmid = 0 then sdmaRb else vaBase
+        set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+        set (gcOff Navi22Regs.SDMA0_F32_CNTL) 1u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) 0u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rbAddr >>> 8))
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rbAddr >>> 40))
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR) 0u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_HI) 0u
+        set (gcOff Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET) (0x20u <<< 2)
+        set (gcOff Navi22Regs.SDMA0_GFX_DOORBELL) (1u <<< 28)
+        set (gcOff Navi22Regs.SDMA0_GFX_IB_CNTL) 1u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) (1u ||| (8u <<< 1) ||| (uint32 vmid <<< 24))
+        set (gcOff Navi22Regs.SDMA0_F32_CNTL) 0u
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 0u
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+
+    let pteGenPkt (pe: uint64) (flags: uint64) (addr: uint64) (incr: uint64) (count: uint32) =
+        [| 12u; uint32 pe; uint32 (pe >>> 32); uint32 flags; uint32 (flags >>> 32)
+           uint32 addr; uint32 (addr >>> 32); uint32 incr; uint32 (incr >>> 32); count - 1u |]
+    let pteCopyPkt (src: uint64) (dst: uint64) (mask: uint64) (count: uint32) =
+        [| 12u ||| (1u <<< 8); uint32 src; uint32 (src >>> 32); uint32 dst; uint32 (dst >>> 32)
+           uint32 mask; uint32 (mask >>> 32); count - 1u |]
+
+    // 1. PTEPDE_GEN (10 dwords): partial wait + VMID 2 generation + guard untouched.
+    let genVa = vaBase + 0x1000UL
+    let genPa = v2Phys.[1]
+    mem.Write64(genPa + 32UL, 0xCAFE_BABE_DEAD_BEEFUL)
+    let genPkt = pteGenPkt genVa 0x71UL 0x0000_0001_0000_0000UL 0x1000UL 4u
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys genPkt
+    db64 0x20 (7UL * 4UL)
+    let genPartialWaited = not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 0UL && mem.Read64 genPa = 0UL
+    db64 0x20 (10UL * 4UL)
+    let genOk =
+        genPartialWaited && not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 40UL &&
+        mem.Read64 genPa = 0x0000_0001_0000_0071UL &&
+        mem.Read64 (genPa + 8UL) = 0x0000_0001_0000_1071UL &&
+        mem.Read64 (genPa + 16UL) = 0x0000_0001_0000_2071UL &&
+        mem.Read64 (genPa + 24UL) = 0x0000_0001_0000_3071UL &&
+        mem.Read64 (genPa + 32UL) = 0xCAFE_BABE_DEAD_BEEFUL
+
+    // PTEPDE_GEN error cases: misaligned, pe wraparound, addr+incr overflow, unmapped VMID 2.
+    resetSdma0 0
+    writeDwords sdmaRb (pteGenPkt 0x0E21_0004UL 0x71UL 0x1000UL 0x1000UL 2u)
+    db64 0x20 40UL
+    let genMisalignFault = dev.SdmaFaulted 0
+
+    resetSdma0 0
+    writeDwords sdmaRb (pteGenPkt 0xFFFF_FFFF_FFFF_FFF8UL 0x71UL 0x1000UL 0x1000UL 2u)
+    db64 0x20 40UL
+    let genPeWrapFault = dev.SdmaFaulted 0
+
+    resetSdma0 0
+    writeDwords sdmaRb (pteGenPkt 0x0E21_0000UL 0x71UL 0xFFFF_FFFF_FFFF_F000UL 0x2000UL 2u)
+    db64 0x20 40UL
+    let genAddrWrapFault = dev.SdmaFaulted 0
+
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys (pteGenPkt badVa 0x71UL 0x1000UL 0x1000UL 2u)
+    db64 0x20 40UL
+    let genUnmapFault = dev.SdmaFaulted 0 && (get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) &&& (1u <<< 8)) <> 0u
+
+    // 2. PTEPDE_COPY (8 dwords): partial wait + masked copy across VMID 2 pages + guard untouched.
+    let copyDstVa = vaBase + 0x2000UL
+    let copyDstPa = v2Phys.[2]
+    mem.Write64(copyDstPa + 32UL, 0x1122_3344_5566_7788UL)
+    let copyPkt = pteCopyPkt genVa copyDstVa 0xFFFF_FFFF_FFFF_F011UL 4u
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys copyPkt
+    db64 0x20 (5UL * 4UL)
+    let copyPartialWaited = not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 0UL && mem.Read64 copyDstPa = 0UL
+    db64 0x20 (8UL * 4UL)
+    let copyOk =
+        copyPartialWaited && not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 32UL &&
+        mem.Read64 copyDstPa = 0x0000_0001_0000_0011UL &&
+        mem.Read64 (copyDstPa + 8UL) = 0x0000_0001_0000_1011UL &&
+        mem.Read64 (copyDstPa + 16UL) = 0x0000_0001_0000_2011UL &&
+        mem.Read64 (copyDstPa + 24UL) = 0x0000_0001_0000_3011UL &&
+        mem.Read64 (copyDstPa + 32UL) = 0x1122_3344_5566_7788UL
+
+    // PTEPDE_COPY error cases: misaligned src, misaligned dst, wraparound, unmapped VMID 2.
+    resetSdma0 0
+    writeDwords sdmaRb (pteCopyPkt 0x0E21_0004UL 0x0E21_1000UL UInt64.MaxValue 2u)
+    db64 0x20 32UL
+    let copyMisalignSrc = dev.SdmaFaulted 0
+
+    resetSdma0 0
+    writeDwords sdmaRb (pteCopyPkt 0x0E21_0000UL 0x0E21_1004UL UInt64.MaxValue 2u)
+    db64 0x20 32UL
+    let copyMisalignDst = dev.SdmaFaulted 0
+
+    resetSdma0 0
+    writeDwords sdmaRb (pteCopyPkt 0xFFFF_FFFF_FFFF_FFF8UL 0x0E21_1000UL UInt64.MaxValue 2u)
+    db64 0x20 32UL
+    let copyWrapFault = dev.SdmaFaulted 0
+
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys (pteCopyPkt genVa badVa UInt64.MaxValue 2u)
+    db64 0x20 32UL
+    let copyUnmapFault = dev.SdmaFaulted 0 && (get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) &&& (1u <<< 8)) <> 0u
+
+    // 3. TIMESTAMP (op=13, 3 dwords): partial wait, SET noop, GET & GET_GLOBAL monotonic, bad subop, unmapped fault.
+    let tsDstVa = vaBase + 0x1100UL
+    let tsDstPa = genPa + 0x100UL
+    let tsBatch =
+        [| 13u; 0u; 0u                                                                   // SET (noop)
+           13u ||| (1u <<< 8); uint32 (tsDstVa ||| 3UL); uint32 (tsDstVa >>> 32)         // GET (aligns down by 8)
+           13u ||| (2u <<< 8); uint32 (tsDstVa + 8UL); uint32 ((tsDstVa + 8UL) >>> 32) |] // GET_GLOBAL
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys tsBatch
+    db64 0x20 (2UL * 4UL)
+    let tsPartialWaited = not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 0UL
+    db64 0x20 (uint64 (tsBatch.Length * 4))
+    let ts1 = mem.Read64 tsDstPa
+    let ts2 = mem.Read64 (tsDstPa + 8UL)
+    let tsOk = tsPartialWaited && not (dev.SdmaFaulted 0) && ts1 > 0UL && ts2 > ts1
+
+    resetSdma0 0
+    writeDwords sdmaRb [| 13u ||| (3u <<< 8); 0x0E21_0000u; 0u |]
+    db64 0x20 12UL
+    let tsBadSubFault = dev.SdmaFaulted 0
+
+    resetSdma0 2
+    writeDwords sdmaRbV2Phys [| 13u ||| (1u <<< 8); uint32 badVa; uint32 (badVa >>> 32) |]
+    db64 0x20 12UL
+    let tsUnmapFault = dev.SdmaFaulted 0 && (get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) &&& (1u <<< 8)) <> 0u
+
+    // 4. SRBM_WRITE (op=14, 3 dwords): partial wait, full write, byte-en mask (0x5, 0xA, 0x0), bad subop.
+    let srbmRegDw = uint32 (Navi22Regs.PACKET3_SET_SH_REG_START + 0x10)
+    let srbmBatch =
+        [| 14u ||| (0xFu <<< 28); srbmRegDw; 0x11223344u   // full write
+           14u ||| (0x5u <<< 28); srbmRegDw; 0xAABBCCDDu   // bytes 0 and 2 -> 0x11BB33DD
+           14u ||| (0xAu <<< 28); srbmRegDw; 0x55667788u   // bytes 1 and 3 -> 0x55BB77DD
+           14u ||| (0x0u <<< 28); srbmRegDw; 0xDEADBEEFu |] // no bytes -> stays 0x55BB77DD
+    resetSdma0 0
+    writeDwords sdmaRb srbmBatch
+    db64 0x20 (2UL * 4UL)
+    let srbmPartialWaited = not (dev.SdmaFaulted 0) && dev.SdmaRptr 0 = 0UL && dev.ReadShReg (int srbmRegDw) = 0u
+    db64 0x20 (uint64 (srbmBatch.Length * 4))
+    let srbmOk = srbmPartialWaited && not (dev.SdmaFaulted 0) && dev.ReadShReg (int srbmRegDw) = 0x55BB77DDu
+
+    resetSdma0 0
+    writeDwords sdmaRb [| 14u ||| (1u <<< 8) ||| (0xFu <<< 28); srbmRegDw; 0x12345678u |]
+    db64 0x20 12UL
+    let srbmBadSubFault = dev.SdmaFaulted 0
+
+    check "Navi SDMA v5.2: PTEPDE_GEN/COPY, TIMESTAMP & SRBM_WRITE (partial/bounds/byte-en/faults)"
+        (genOk && genMisalignFault && genPeWrapFault && genAddrWrapFault && genUnmapFault &&
+         copyOk && copyMisalignSrc && copyMisalignDst && copyWrapFault && copyUnmapFault &&
+         tsOk && tsBadSubFault && tsUnmapFault && srbmOk && srbmBadSubFault)
+        $"gen={genOk}/{genMisalignFault}/{genPeWrapFault}/{genAddrWrapFault}/{genUnmapFault} copy={copyOk}/{copyMisalignSrc}/{copyMisalignDst}/{copyWrapFault}/{copyUnmapFault} ts={tsOk}/{tsBadSubFault}/{tsUnmapFault} srbm={srbmOk}/{srbmBadSubFault}"
+
+let testNavi22Gfx10CpWave7 () =
+    let _, dev, mem, gcOff, gc1Off, ossOff, get, set, _, db64, map4Level, readIv, writeDwords = makeNavi22TestEnv ()
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let pm4Pred op cnt = pm4 op cnt ||| 1u
+    let selectMec me pipe queue = (uint32 me <<< 2) ||| uint32 pipe ||| (uint32 queue <<< 8)
+    let cpRb = 0x0E40_0000UL
+    let dataBase = 0x0E41_0000UL
+    let ibBase = 0x0E42_0000UL
+    let ihRing = 0x0E43_0000UL
+    let vaBase = 0x0090_0000_0000UL
+    let badVa = vaBase + 0x8000UL
+    let v2Phys = [| 0x5400_0000UL; 0x5405_0000UL |]
+    map4Level 2 0x0E50_0000UL vaBase (vaBase + 0xFFFFFUL) v2Phys
+
+    // Enable OSSSYS v5.0 IH ring 0 (RB_ENABLE | ENABLE_INTR) + CP EOP interrupt.
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ihRing >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ihRing >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL) ((9u <<< 1) ||| (1u <<< 17) ||| 1u)
+    set (gcOff Navi22Regs.CP_INT_CNTL_RING0) (1u <<< 26)
+
+    let resetCpRing vmid =
+        let rb = if vmid = 0 then cpRb else vaBase
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 0u
+        set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (rb >>> 8))
+        set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (rb >>> 40))
+        set (gcOff Navi22Regs.CP_RB0_CNTL) 10u // 2048 dwords
+        set (gcOff Navi22Regs.CP_RB0_WPTR) 0u
+        set (gcOff Navi22Regs.CP_RB0_WPTR_HI) 0u
+        set (gcOff Navi22Regs.CP_RB_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x44u <<< 2))
+        set (gcOff Navi22Regs.CP_RB_VMID) (uint32 vmid)
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+        set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 0u
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+
+    let writeDataPkt pred (dst: uint64) (v: uint32) =
+        let h = if pred then pm4Pred Navi22Regs.PACKET3_WRITE_DATA 3 else pm4 Navi22Regs.PACKET3_WRITE_DATA 3
+        [| h; 2u <<< 8; uint32 dst; uint32 (dst >>> 32); v |]
+    let setPredPkt (kind: uint32) (predBool: bool) (addr: uint64) =
+        let ctl = (kind <<< 16) ||| (if predBool then 0x100u else 0u)
+        [| pm4 Navi22Regs.PACKET3_SET_PREDICATION 2; ctl; uint32 addr; uint32 (addr >>> 32) |]
+    let ctxCtlPkt (dw1: uint32) =
+        [| pm4 Navi22Regs.PACKET3_CONTEXT_CONTROL 1; dw1; 0u |]
+    let eopPkt (dataSel: uint32) (intSel: uint32) (addr: uint64) (dLo: uint32) (dHi: uint32) =
+        let hi = (uint32 (addr >>> 32) &&& 0xFFFFu) ||| (intSel <<< 24) ||| (dataSel <<< 29)
+        [| pm4 Navi22Regs.PACKET3_EVENT_WRITE_EOP 4; 0x28u; uint32 addr; hi; dLo; dHi |]
+    let condIbPkt (mode: uint32) (func: uint32) (condAddr: uint64) (mask: uint64) (refVal: uint64) (tAddr: uint64) (tLen: uint32) (tChain: bool) (eAddr: uint64) (eLen: uint32) (eChain: bool) =
+        [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 12
+           mode ||| (func <<< 8)
+           uint32 condAddr; uint32 (condAddr >>> 32)
+           uint32 mask; uint32 (mask >>> 32)
+           uint32 refVal; uint32 (refVal >>> 32)
+           uint32 tAddr; uint32 (tAddr >>> 32); tLen ||| (if tChain then 1u <<< 20 else 0u)
+           uint32 eAddr; uint32 (eAddr >>> 32); eLen ||| (if eChain then 1u <<< 20 else 0u) |]
+
+    // 1. SET_PREDICATION (Boolean64 vs Boolean32 with upper-dword-only value, split packet, disable, CONTEXT_CONTROL).
+    let predValAddr = dataBase
+    let predOut = dataBase + 0x20UL
+    mem.Write64(predValAddr, 0x0000_0001_0000_0000UL) // low dword = 0, high dword = 1
+    let pBatch1 =
+        Array.concat [|
+            setPredPkt 3u true predValAddr            // Bool64, draw if nonzero -> TRUE
+            writeDataPkt true predOut 0x1111u         // executes
+            setPredPkt 4u true predValAddr            // Bool32, draw if nonzero -> FALSE (low dword is 0)
+            writeDataPkt true (predOut + 4UL) 0x2222u // skipped
+            setPredPkt 4u false predValAddr           // Bool32, draw if zero -> TRUE
+            writeDataPkt true (predOut + 8UL) 0x3333u // executes
+            setPredPkt 3u false predValAddr           // Bool64, draw if zero -> FALSE
+            writeDataPkt true (predOut + 12UL) 0x4444u // skipped
+            ctxCtlPkt 0x80000000u                     // no per-context bit -> stays FALSE
+            writeDataPkt true (predOut + 16UL) 0x5555u // skipped
+            ctxCtlPkt 0x80000002u                     // LOAD_ENABLE | LOAD_PER_CONTEXT_STATE -> resets TRUE
+            writeDataPkt true (predOut + 20UL) 0x6666u // executes
+            setPredPkt 3u true predValAddr            // TRUE
+            setPredPkt 4u true predValAddr            // FALSE
+            writeDataPkt true (predOut + 24UL) 0xBAD0u // split across doorbells -> must wait then skip
+        |]
+    resetCpRing 0
+    writeDwords cpRb pBatch1
+    db64 0x44 (uint64 (pBatch1.Length - 2))
+    let splitPredWaited =
+        not dev.CpFaulted && dev.CpRptr = uint64 (pBatch1.Length - 5) && not dev.CpGfxPredicate &&
+        mem.Read32 (dataBase + 0x20UL) = 0x1111u &&
+        mem.Read32 (dataBase + 0x24UL) = 0u &&
+        mem.Read32 (dataBase + 0x28UL) = 0x3333u &&
+        mem.Read32 (dataBase + 0x2CUL) = 0u &&
+        mem.Read32 (dataBase + 0x30UL) = 0u &&
+        mem.Read32 (dataBase + 0x34UL) = 0x6666u
+    // Flip memory AFTER SET_PREDICATION already latched false, then deliver tail of predicated WRITE_DATA.
+    mem.Write64(predValAddr, 1UL)
+    db64 0x44 (uint64 pBatch1.Length)
+    let splitPredSkipped = not dev.CpFaulted && dev.CpRptr = uint64 pBatch1.Length && mem.Read32 (dataBase + 0x38UL) = 0u
+
+    // Disable predication (kind = 0).
+    let disableBatch =
+        Array.concat [| setPredPkt 0u false 0UL; writeDataPkt true (predOut + 28UL) 0x7777u |]
+    resetCpRing 0
+    writeDwords cpRb disableBatch
+    db64 0x44 (uint64 disableBatch.Length)
+    let predDisableOk = not dev.CpFaulted && dev.CpGfxPredicate && mem.Read32 (dataBase + 0x3CUL) = 0x7777u
+
+    // SET_PREDICATION & CONTEXT_CONTROL error cases.
+    resetCpRing 0
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_SET_PREDICATION 2; 5u <<< 16; 0u; 0u |]
+    db64 0x44 4UL
+    let predBadKindFault = dev.CpFaulted
+
+    resetCpRing 0
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_SET_PREDICATION 2; (1u <<< 31) ||| (3u <<< 16); 0u; 0u |]
+    db64 0x44 4UL
+    let predHighBitFault = dev.CpFaulted
+
+    resetCpRing 0
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_CONTEXT_CONTROL 0; 0x80000002u |]
+    db64 0x44 2UL
+    let ctxCtlLenFault = dev.CpFaulted
+
+    resetCpRing 2
+    writeDwords v2Phys.[0] (setPredPkt 4u true badVa)
+    db64 0x44 4UL
+    let predUnmapFault = dev.CpFaulted && (get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) &&& (1u <<< 8)) <> 0u
+
+    // 2. EVENT_WRITE_EOP (dataSel 0/1/2/3, intSel 0/1, short packet, unmapped fault).
+    let eopBase = dataBase + 0x100UL
+    let eopsBefore = dev.CpEops
+    let ihBefore = dev.IhPosted
+    let eopBatch =
+        Array.concat [|
+            eopPkt 1u 1u eopBase 0xE0F1_0001u 0u                 // 32-bit + EOP IV
+            eopPkt 2u 0u (eopBase + 8UL) 0xAAAA_BBBBu 0xCCCC_DDDDu // 64-bit, no IV
+            eopPkt 3u 0u (eopBase + 16UL) 0u 0u                  // timestamp 1
+            eopPkt 3u 0u (eopBase + 24UL) 0u 0u                  // timestamp 2 (> 1)
+            eopPkt 0u 1u (eopBase + 32UL) 0xCAFEu 0u             // no write + EOP IV
+        |]
+    resetCpRing 0
+    writeDwords cpRb eopBatch
+    db64 0x44 (uint64 eopBatch.Length)
+    let eopTs1 = mem.Read64 (dataBase + 0x110UL)
+    let eopTs2 = mem.Read64 (dataBase + 0x118UL)
+    let iv1Dw0, _, _, iv1D0, _, _ = readIv ihRing (int ihBefore)
+    let iv2Dw0, _, _, iv2D0, _, _ = readIv ihRing (int ihBefore + 1)
+    let eopOk =
+        not dev.CpFaulted &&
+        mem.Read32 (dataBase + 0x100UL) = 0xE0F1_0001u &&
+        mem.Read64 (dataBase + 0x108UL) = 0xCCCC_DDDD_AAAA_BBBBUL &&
+        eopTs1 > 0UL && eopTs2 > eopTs1 &&
+        mem.Read32 (dataBase + 0x120UL) = 0u &&
+        dev.CpEops = eopsBefore + 2L &&
+        dev.IhPosted = ihBefore + 2L &&
+        int (iv1Dw0 &&& 0xFFu) = Navi22Regs.IH_CLIENTID_GRBM_CP && int ((iv1Dw0 >>> 8) &&& 0xFFu) = Navi22Regs.GFX_10_1_SRCID_CP_EOP_INTERRUPT && iv1D0 = 0xE0F1_0001u &&
+        int (iv2Dw0 &&& 0xFFu) = Navi22Regs.IH_CLIENTID_GRBM_CP && int ((iv2Dw0 >>> 8) &&& 0xFFu) = Navi22Regs.GFX_10_1_SRCID_CP_EOP_INTERRUPT && iv2D0 = 0xCAFEu
+
+    resetCpRing 0
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_EVENT_WRITE_EOP 3; 0x28u; uint32 eopBase; 0u; 0u |]
+    db64 0x44 5UL
+    let eopShortFault = dev.CpFaulted
+
+    resetCpRing 2
+    writeDwords v2Phys.[0] (eopPkt 1u 0u badVa 0x1234u 0u)
+    db64 0x44 6UL
+    let eopUnmapFault = dev.CpFaulted && (get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) &&& (1u <<< 8)) <> 0u
+
+    // 3. Chained INDIRECT_BUFFER & COND_INDIRECT_BUFFER (frame replacement, dropped tail, pause/resume).
+    let chainFlag = dataBase + 0x200UL
+    let chainWait = dataBase + 0x208UL
+    let chainGood = dataBase + 0x210UL
+    let chainBad = dataBase + 0x214UL
+    let chainAfter = dataBase + 0x218UL
+    mem.Write64(chainFlag, 0xAA00_0002_BB00_0002UL)
+    mem.Write32(chainWait, 7u)
+
+    let leafIb = ibBase + 0x100UL
+    let callIb = ibBase + 0x200UL
+    let leafDws =
+        Array.concat [|
+            [| pm4 Navi22Regs.PACKET3_WAIT_REG_MEM64 7; 0x13u
+               uint32 chainWait; uint32 (chainWait >>> 32); 0x8u; 0u; 0xFFu; 0u; 16u |]
+            writeDataPkt false chainGood 0xCA11_600Du
+        |]
+    let callDws =
+        Array.concat [|
+            [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 2
+               uint32 leafIb; uint32 (leafIb >>> 32); uint32 leafDws.Length ||| (1u <<< 20) |]
+            writeDataPkt false chainBad 0xBAD0_DEADu // must be dropped by chain=true
+        |]
+    writeDwords leafIb leafDws
+    writeDwords callIb callDws
+
+    let chainBatch1 =
+        Array.concat [|
+            condIbPkt 1u 3u chainFlag 0xFF_0000_00FFUL 0x02_0000_0002UL callIb (uint32 callDws.Length) false 0UL 0u false
+            writeDataPkt false chainAfter 0xAF7E_0001u
+        |]
+    resetCpRing 0
+    writeDwords cpRb chainBatch1
+    db64 0x44 (uint64 chainBatch1.Length)
+    let chainPaused = dev.CpBlocked && not dev.CpFaulted && mem.Read32 chainGood = 0u && mem.Read32 chainAfter = 0u
+    mem.Write32(chainWait, 8u)
+    dev.PollCp()
+    let chainReplaceOk =
+        chainPaused && not dev.CpBlocked && not dev.CpFaulted &&
+        mem.Read32 chainGood = 0xCA11_600Du &&
+        mem.Read32 chainBad = 0u &&
+        mem.Read32 chainAfter = 0xAF7E_0001u
+
+    // Case 2: 14-dword COND_INDIRECT_BUFFER with chain=true on ELSE inside an outer IB drops outer tail.
+    let outerIb = ibBase + 0x300UL
+    let branchIb = ibBase + 0x400UL
+    let outerBad = dataBase + 0x220UL
+    let branchOut = dataBase + 0x224UL
+    let outerRet = dataBase + 0x228UL
+    let branchDws = writeDataPkt false branchOut 0xB8A4_C401u
+    writeDwords branchIb branchDws
+    let outerChainDws =
+        Array.concat [|
+            condIbPkt 2u 3u chainFlag 0xFFUL 0x99UL 0UL 0u false branchIb (uint32 branchDws.Length) true // ELSE chained
+            writeDataPkt false outerBad 0xBAD1_BAD1u // must be dropped
+        |]
+    writeDwords outerIb outerChainDws
+    resetCpRing 0
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 2; uint32 outerIb; uint32 (outerIb >>> 32); uint32 outerChainDws.Length |]
+    db64 0x44 4UL
+    let condElseChainOk = not dev.CpFaulted && mem.Read32 branchOut = 0xB8A4_C401u && mem.Read32 outerBad = 0u
+
+    // Non-chained COND_INDIRECT_BUFFER inside outer IB returns to outer tail.
+    let outerCallIb = ibBase + 0x500UL
+    let outerCallDws =
+        Array.concat [|
+            condIbPkt 1u 3u chainFlag 0xFFUL 0x02UL branchIb (uint32 branchDws.Length) false 0UL 0u false
+            writeDataPkt false outerRet 0x7E70_0002u
+        |]
+    writeDwords outerCallIb outerCallDws
+    mem.Write32(branchOut, 0u)
+    resetCpRing 0
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 2; uint32 outerCallIb; uint32 (outerCallIb >>> 32); uint32 outerCallDws.Length |]
+    db64 0x44 4UL
+    let condCallReturnOk = not dev.CpFaulted && mem.Read32 branchOut = 0xB8A4_C401u && mem.Read32 outerRet = 0x7E70_0002u
+
+    // Case 3: PAL-style While/EndWhile chained loop (69 iterations > ibDepth 4) without hitting depth limit.
+    let loopCntAddr = dataBase + 0x300UL
+    let loopExitAddr = dataBase + 0x308UL
+    let loopCondIb = ibBase + 0x600UL
+    let loopBodyIb = ibBase + 0x700UL
+    let loopExitIb = ibBase + 0x800UL
+    mem.Write64(loopCntAddr, 69UL)
+    mem.Write64(loopExitAddr, 0UL)
+    let loopExitDws = writeDataPkt false loopExitAddr 0xE217_0069u
+    let loopBodyDws =
+        Array.concat [|
+            // Atomic 64-bit DEC (op = 0x39, command = 0, src = 100)
+            [| pm4 Navi22Regs.PACKET3_ATOMIC_MEM 7; 0x39u
+               uint32 loopCntAddr; uint32 (loopCntAddr >>> 32); 100u; 0u; 0u; 0u; 0u |]
+            // Chain back to loopCondIb (frame replacement keeps ibDepth = 1)
+            [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 2
+               uint32 loopCondIb; uint32 (loopCondIb >>> 32); 14u ||| (1u <<< 20) |]
+        |]
+    // While (*loopCnt != 0) -> loopBody (chained), else -> loopExit (chained). func 6 = NEQ.
+    let loopCondDws =
+        condIbPkt 2u 6u loopCntAddr UInt64.MaxValue 0UL
+            loopBodyIb (uint32 loopBodyDws.Length) true
+            loopExitIb (uint32 loopExitDws.Length) true
+    writeDwords loopExitIb loopExitDws
+    writeDwords loopBodyIb loopBodyDws
+    writeDwords loopCondIb loopCondDws
+    resetCpRing 0
+    writeDwords cpRb [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 2; uint32 loopCondIb; uint32 (loopCondIb >>> 32); uint32 loopCondDws.Length |]
+    db64 0x44 4UL
+    let loopOk =
+        not dev.CpFaulted && not dev.CpBlocked &&
+        mem.Read64 loopCntAddr = 0UL &&
+        mem.Read32 loopExitAddr = 0xE217_0069u
+
+    // Case 4: MEC compute queue rejects SET_PREDICATION and executes EVENT_WRITE_EOP.
+    let mecRb = 0x0E44_0000UL
+    let mecEop = dataBase + 0x400UL
+    set (gc1Off Navi22Regs.RLC_CP_SCHEDULERS) 0u
+    set (gcOff Navi22Regs.CP_ME1_PIPE0_INT_CNTL) (1u <<< 26)
+    set (gcOff Navi22Regs.CP_MEC_CNTL) (1u <<< 28) // unhalt MEC1
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 0 0)
+    set (gcOff Navi22Regs.CP_HQD_VMID) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE) (uint32 (mecRb >>> 8))
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (mecRb >>> 40))
+    set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) 8u
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_HI) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x62u <<< 2))
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+    let mecEopPkt = eopPkt 2u 1u mecEop 0x1234_5678u 0x9ABC_DEF0u
+    writeDwords mecRb mecEopPkt
+    db64 0x62 (uint64 mecEopPkt.Length)
+    let mecEopOk =
+        not (dev.HqdFaulted(1, 0, 0)) &&
+        mem.Read64 mecEop = 0x9ABC_DEF0_1234_5678UL &&
+        dev.HqdEops(1, 0, 0) = 1L
+    writeDwords (mecRb + uint64 (mecEopPkt.Length * 4)) (setPredPkt 0u false 0UL)
+    db64 0x62 (uint64 (mecEopPkt.Length + 4))
+    let mecPredFault = dev.HqdFaulted(1, 0, 0)
+
+    // Case 5: Reset restores CpGfxPredicate = true; cold default 3-arg Navi22 stays cold.
+    mem.Write64(predValAddr, 0UL)
+    resetCpRing 0
+    writeDwords cpRb (setPredPkt 4u true predValAddr)
+    db64 0x44 4UL
+    let predWasFalse = not dev.CpGfxPredicate
+    dev.Reset()
+    let resetOk = predWasFalse && dev.CpGfxPredicate && dev.CpExecuted = 0L
+
+    let coldHost = TestHost(0)
+    let cold = Navi22(coldHost, None, ReadOnlyMemory<byte>.Empty)
+    let coldBuf = Array.zeroCreate<byte> 4
+    cold.BarRead(5, uint64 (Chips.reg Chips.navi22 MP0 0 Navi22Regs.MP0_C2PMSG_81) * 4UL, coldBuf, 4)
+    let coldOk = cold.CpGfxPredicate && cold.CpExecuted = 0L && BitConverter.ToUInt32(coldBuf, 0) = 0u
+
+    check "Navi GFX10 CP Wave 7: SET_PREDICATION, CONTEXT_CONTROL, EVENT_WRITE_EOP & chained COND_IB"
+        (splitPredWaited && splitPredSkipped && predDisableOk && predBadKindFault && predHighBitFault &&
+         ctxCtlLenFault && predUnmapFault && eopOk && eopShortFault && eopUnmapFault &&
+         chainReplaceOk && condElseChainOk && condCallReturnOk && loopOk &&
+         mecEopOk && mecPredFault && resetOk && coldOk)
+        $"pred={splitPredWaited}/{splitPredSkipped}/{predDisableOk}/{predBadKindFault}/{predHighBitFault}/{ctxCtlLenFault}/{predUnmapFault} eop={eopOk}/{eopShortFault}/{eopUnmapFault} chain={chainReplaceOk}/{condElseChainOk}/{condCallReturnOk}/{loopOk} mec={mecEopOk}/{mecPredFault} rst={resetOk} cold={coldOk}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -2659,6 +3142,8 @@ let main argv =
             testNavi22MecKiqStub ()
             testNavi22Gfx10CpWave6 ()
             testNavi22Sdma52SubwinAndAtomic ()
+            testNavi22Sdma52PtePdeTimestampSrbm ()
+            testNavi22Gfx10CpWave7 ()
         else run c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

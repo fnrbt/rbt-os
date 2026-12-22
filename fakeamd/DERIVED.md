@@ -358,6 +358,54 @@ execution) so `aperture`, `discovery` and `rom` remain unchanged:
     leaves `rptr` positioned before the partial packet instead of advancing past
     it (matching `Sdma4.fs`).
 
+Wave 7 extends `fakeamd/Core/Navi22.fs` while preserving the cold default 3-arg
+`Navi22` constructor and default `--chip navi22` native invocation:
+- **SDMA v5.2 `Sdma4` packet parity** (`navi10_sdma_pkt_open.h`, `sdma_v5_2.c`):
+  - `PTEPDE_GEN` (`op = 12, sub = 0`, 10 dwords): writes `count` (`(dw9 & 0x7FFFF) + 1`)
+    8-byte entries `(addr + i * incr) | flags` starting at `pe`. Guards incomplete
+    packets (`< 10` dwords), misaligned `pe`, `uint64` wraparound on `pe` and
+    `addr + (count - 1) * incr`, and GFXHUB write faults.
+  - `PTEPDE_COPY` (`op = 12, sub = 1`, 8 dwords): forward-copies `count` 8-byte
+    entries from `src` to `dst` masked by `mask` (`dw5..dw6`). Guards incomplete
+    packets (`< 8` dwords), misaligned `src`/`dst`, `uint64` wraparound, and
+    GFXHUB read/write faults.
+  - `TIMESTAMP` (`op = 13`, 3 dwords): `sub = 0` (`SET`) is a no-op; `sub = 1`
+    (`GET`) and `sub = 2` (`GET_GLOBAL`) write a deterministic monotonic 64-bit
+    counter (`ihTimestamp`) to an 8-byte-aligned address (`dw1 & 0xFFFFFFF8`).
+    Guards incomplete packets (`< 3` dwords), unsupported subops (`> 2`),
+    `uint64` wraparound, and GFXHUB write faults.
+  - `SRBM_WRITE` (`op = 14, sub = 0`, 3 dwords): writes `dw2` to register dword
+    offset `dw1 & 0x3FFFF` through `writeRegByByteOff`, honoring the 4-bit
+    `BYTE_EN` mask in header bits `[31:28]` (read-modify-write via
+    `readRegByByteOff` when `BYTE_EN != 0xF`). Guards incomplete packets
+    (`< 3` dwords) and unsupported subops.
+- **GFX10 CP PM4 extensions & chained IBs** (`nvd.h`, `gfx_v10_0.c`):
+  - `SET_PREDICATION` (`0x20`, 4 dwords, GFX ring only): supports `kind = 0`
+    (disable -> `cpGfxPredicate = true`), `kind = 3` (Boolean64), and `kind = 4`
+    (Boolean32) over a 40-bit MC address with `PRED_BOOL` polarity (`ctl & 0x100`).
+    Type-3 packets with bit 0 set are skipped on GFX ring 0 when
+    `cpGfxPredicate = false`, strictly *after* checking packet completeness so
+    split packets wait until complete before skipping. Rejects MEC/KIQ context,
+    invalid `kind`, `ctl` bit 31 set, wrong length, and unmapped addresses;
+    reset to `true` on `Reset()` and exposed via `CpGfxPredicate`.
+  - `CONTEXT_CONTROL` (`0x28`, 3 dwords): clears GFX predication back to `true`
+    when `isGfxCtx && (dw1 & 0x80000002) == 0x80000002` (`LOAD_ENABLE |
+    LOAD_PER_CONTEXT_STATE`); preserves predication otherwise and rejects wrong
+    lengths.
+  - `EVENT_WRITE_EOP` (`0x47`, >= 6 dwords): writes 32-bit (`dataSel = 1`),
+    64-bit (`dataSel = 2`), or monotonic `ihTimestamp` (`dataSel = 3`) to
+    `(dw2 & 0xFFFFFFFC) | ((dw3 & 0xFFFF) << 32)` and raises CP EOP interrupt
+    with `dw4` cookie when `INT_SEL` (`dw3[25:24]`) is nonzero. Rejects
+    packets shorter than 6 dwords and latches GFXHUB faults.
+  - **Chained `INDIRECT_BUFFER` / `COND_INDIRECT_BUFFER`** (`chain = bit 20` of
+    size dword): when `ibDepth > 0 && chain = true`, replaces the current IB
+    frame rather than pushing a nested frame — dropping any remaining tail in
+    the caller IB, preserving the current frame's `vmid`, and keeping `ibDepth`
+    unchanged so PAL-style `While`/`EndWhile` loops execute iteratively in
+    `resumeIbStack` without hitting the nesting limit of 4. Separate `incomplete`
+    tracking distinguishes partial-packet waits from `maxCpSteps` (`4096`)
+    step-budget yields.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
