@@ -47,7 +47,59 @@ type private ProviderState =
       PendingLaunchRing: int
       CoKernelTriggerRing: int
       InitialUrl: string
+      PwaUrl: string
       InitialLanes: AppManager.Lane[] }
+
+[<Literal>]
+let private DefaultPwaUrl = "https://www.sqlite.org/"
+
+[<Literal>]
+let private BuiltinPwaId = "pwa:web-app"
+
+let private trimAsciiWhitespace (s: string) : string =
+    let mutable lo = 0
+    let mutable hi = s.Length - 1
+    while lo <= hi && (let c = int s.[lo] in c = 32 || c = 9 || c = 10 || c = 13) do
+        lo <- lo + 1
+    while hi >= lo && (let c = int s.[hi] in c = 32 || c = 9 || c = 10 || c = 13) do
+        hi <- hi - 1
+    if lo > hi then ""
+    elif lo = 0 && hi = s.Length - 1 then s
+    else s.Substring(lo, hi - lo + 1)
+
+let private readPwaUrlOverride () : string =
+    let key = fwcfgFind "opt/fsc/pwa-url"
+    if key = 0 then ""
+    else
+        fwcfgSel key
+        let tmp = pageAllocK ()
+        if kIsNull tmp then ""
+        else
+            let mutable n = 0
+            let mutable done_ = false
+            while not done_ && n < 511 do
+                let b = fwcfgByte ()
+                if b = 0 then done_ <- true
+                else
+                    kWr8 tmp (n * 1<bytes>) b
+                    n <- n + 1
+            let raw = if n > 0 then strFromBytes tmp (n * 1<bytes>) else ""
+            pageFreeK tmp
+            trimAsciiWhitespace raw
+
+let private resolvePwaStartAndOrigin (overrideUrl: string) : struct (string * string) =
+    if overrideUrl.Length > 0 then
+        match AppRunner.extractOrigin overrideUrl with
+        | AppRunner.Ok origin -> struct (overrideUrl, origin)
+        | AppRunner.Err e ->
+            putS "[PWA] WARN invalid opt/fsc/pwa-url ("; putS e; putS "), using default\n"
+            match AppRunner.extractOrigin DefaultPwaUrl with
+            | AppRunner.Ok defOrigin -> struct (DefaultPwaUrl, defOrigin)
+            | AppRunner.Err _ -> struct (DefaultPwaUrl, "https://www.sqlite.org")
+    else
+        match AppRunner.extractOrigin DefaultPwaUrl with
+        | AppRunner.Ok defOrigin -> struct (DefaultPwaUrl, defOrigin)
+        | AppRunner.Err _ -> struct (DefaultPwaUrl, "https://www.sqlite.org")
 
 let private panelProfiles : AppManager.ProfileInfo[] =
     [| { Id = "browser"; Label = "Browser"; Badge = "Net · TLS"; DefaultW = 800; DefaultH = 590 }
@@ -57,7 +109,8 @@ let private panelProfiles : AppManager.ProfileInfo[] =
        { Id = "ssh-term"; Label = "SSH Terminal"; Badge = "SSH · PTY"; DefaultW = 760; DefaultH = 490 }
        { Id = "linux-mgr"; Label = "Linux Mgr"; Badge = "LinuxRun/1"; DefaultW = 780; DefaultH = 520 }
        { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH }
-       { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380 } |]
+       { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380 }
+       { Id = BuiltinPwaId; Label = "Web App (PWA)"; Badge = "PWA"; DefaultW = 820; DefaultH = 600 } |]
 
 let private allProfiles : AppManager.ProfileInfo[] =
     panelProfiles
@@ -85,6 +138,7 @@ let private panelBadge (id: string) : string =
     | "linux-mgr" -> "Linux"
     | "mobile-home" -> "Nested"
     | "pkg-notes" -> "RBO"
+    | "pwa:web-app" -> "PWA"
     | _ -> "App"
 
 let private windowOrigin (id: string) : struct (int * int) =
@@ -96,6 +150,7 @@ let private windowOrigin (id: string) : struct (int * int) =
     | "linux-mgr" -> struct (320, 80)
     | "mobile-home" -> struct (860, 32)
     | "pkg-notes" -> struct (120, 90)
+    | "pwa:web-app" -> struct (200, 52)
     | _ -> struct (0, 0)
 
 // Non-capturing action sink so zero parent-heap pointers cross into linux-manager.
@@ -268,6 +323,34 @@ let private providerRun (st: ProviderState) =
             putS "[PACKAGES] WARN Packages/1 init failed\n"
             None
 
+    let appReg = AppRunner.createRegistry ()
+    let pwaHost : AppRunner.IPwaHost<GpuPort, ProcIdentity> =
+        BrowserApp.createPwaHost st.Gate st.WallClock st.NetFactory st.BrowserCa st.FontPack st.VmImage
+    let struct (pwaStartUrl, pwaOrigin) = resolvePwaStartAndOrigin st.PwaUrl
+    let builtinPwaManifest : AppRunner.AppManifest =
+        { AppId = BuiltinPwaId
+          Name = "Web App"
+          Runner = AppRunner.Pwa
+          ArtifactRef = pwaStartUrl
+          DeclaredCaps = [| "Net"; "VfsScope"; "Fonts/1" |]
+          OriginAllowlist = [| pwaOrigin |]
+          MinimalChrome = true }
+    match AppRunner.registerApp appReg builtinPwaManifest with
+    | AppRunner.Ok _ ->
+        match AppRunner.createProfile appReg BuiltinPwaId "default" "Default" with
+        | AppRunner.Ok spec ->
+            putS "[APP-MGR] registered PWA "; putS BuiltinPwaId
+            putS " host="; putS pwaHost.HostId
+            putS " iface="; putS AppRunner.PwaHostInterface
+            putS " url="; putS pwaStartUrl
+            putS " origin="; putS pwaOrigin
+            putS " gen="; putd spec.Generation
+            putS " storage="; putS spec.VfsRootPath; putS "/pwa-storage\n"
+        | AppRunner.Err e ->
+            putS "[APP-MGR] WARN PWA default profile failed: "; putS e; nl ()
+    | AppRunner.Err e ->
+        putS "[APP-MGR] WARN PWA register failed: "; putS e; nl ()
+
     let profileSlots =
         Array.init allProfiles.Length (fun i ->
             { Id = allProfiles.[i].Id
@@ -436,8 +519,34 @@ let private providerRun (st: ProviderState) =
                                 let storeClient = ProfileServices.mintClient profileSvc profileId gen blkOpt dirOpt
                                 PkgAppHost.start handedPort w h img digestPrefix storeClient
         | _ ->
-            gpuClosePort handedPort
-            0L<procidentity>
+            match AppRunner.getApp appReg profileId with
+            | Some app when app.Runner = AppRunner.Pwa ->
+                ensureDefaultProvisioned profileId
+                match AppRunner.resolveLaunch appReg profileId "default" w h with
+                | AppRunner.Err e ->
+                    putS "[APP-MGR] FAIL PWA resolveLaunch "; putS profileId; putS ": "; putS e; nl ()
+                    gpuClosePort handedPort
+                    0L<procidentity>
+                | AppRunner.Ok plan ->
+                    match AppRunner.launchPwaViaHost pwaHost app plan handedPort w h with
+                    | AppRunner.Ok pid ->
+                        match plan with
+                        | AppRunner.PwaLaunch (_, allowed, storageRoot, _, pwaPid, gen) ->
+                            putS "[APP-MGR] launched PWA "; putS app.AppId
+                            putS " host="; putS pwaHost.HostId
+                            putS " profile="; putS pwaPid
+                            putS " gen="; putd gen
+                            putS " storage="; putS storageRoot
+                            putS " origins="; putd allowed.Length; nl ()
+                        | _ -> ()
+                        pid
+                    | AppRunner.Err e ->
+                        putS "[APP-MGR] FAIL PWA launchViaHost "; putS profileId; putS ": "; putS e; nl ()
+                        gpuClosePort handedPort
+                        0L<procidentity>
+            | _ ->
+                gpuClosePort handedPort
+                0L<procidentity>
 
     let activateProfile (profileId: string) (argCode: int) : bool =
         if profileId = "browser" && st.BrowserNavRing <> 0 then
@@ -465,6 +574,18 @@ let private providerRun (st: ProviderState) =
             slot.VolumeName <- ""
             slot.Generation <- slot.Generation + 1
             slot.Provisioned <- false
+            match AppRunner.getApp appReg profileId with
+            | Some app when app.Runner = AppRunner.Pwa ->
+                match AppRunner.resetProfile appReg profileId "default" with
+                | AppRunner.Ok updated ->
+                    putS "[APP-MGR] reset PWA "; putS profileId
+                    putS " gen="; putd updated.Generation
+                    putS " storage="; putS updated.VfsRootPath; putS "/pwa-storage"
+                    putS " wipes="; putd (AppRunner.getWipeCount appReg)
+                    putS " net="; putS updated.NetPolicy; nl ()
+                | AppRunner.Err e ->
+                    putS "[APP-MGR] WARN PWA reset failed: "; putS e; nl ()
+            | _ -> ()
             putS "[APP-MGR] reset profile "
             putS profileId
             putS " gen="
@@ -481,6 +602,19 @@ let private providerRun (st: ProviderState) =
             match blockPoolOpt with
             | Some cat -> BlockPool.provisionVolume cat volName 4 16 |> ignore
             | None -> ()
+            match AppRunner.getApp appReg appId with
+            | Some app when app.Runner = AppRunner.Pwa ->
+                let extraProfileId = "extra-" + string slot.ExtraCount
+                let extraDisplay = "Profile " + string slot.ExtraCount
+                match AppRunner.createProfile appReg appId extraProfileId extraDisplay with
+                | AppRunner.Ok spec ->
+                    putS "[APP-MGR] created PWA profile "; putS appId
+                    putS "/"; putS extraProfileId
+                    putS " gen="; putd spec.Generation
+                    putS " storage="; putS spec.VfsRootPath; putS "/pwa-storage\n"
+                | AppRunner.Err e ->
+                    putS "[APP-MGR] WARN PWA createProfile failed: "; putS e; nl ()
+            | _ -> ()
             putS "[APP-MGR] created extra profile "
             putS appId
             putS " #"
@@ -644,6 +778,7 @@ let start (env: BootEnv) : ProcIdentity =
     let browserNavRing = ringCreate 8
     let pendingLaunchRing = ringCreate 8
     let autoOpenStore = fwcfgFind "opt/fsc/auto-open-store" <> 0
+    let pwaUrlOverride = readPwaUrlOverride ()
     let struct (deskC, deskL) = AppManager.wireLane 0L<procidentity> allProfiles AppManager.allowAll
 
     let providerAbort child =
@@ -678,6 +813,7 @@ let start (env: BootEnv) : ProcIdentity =
                            PendingLaunchRing = pendingLaunchRing
                            CoKernelTriggerRing = env.CoKernelTriggerRing
                            InitialUrl = env.InitialUrl
+                           PwaUrl = pwaUrlOverride
                            InitialLanes = [| movedDeskL |] })
             providerRun providerAbort
 

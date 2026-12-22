@@ -153,6 +153,27 @@ let private NetPolicyOriginsPrefix = "origins:"
 [<Literal>]
 let private PwaIdPrefix = "pwa:"
 
+[<Literal>]
+let PwaHostInterface = "PwaHost/1"
+
+type PwaLaunchRequest =
+    { AppId: string
+      Title: string
+      StartUrl: string
+      AllowedOrigins: string[]
+      StorageVfsRoot: string
+      MinimalChrome: bool
+      ProfileId: string
+      Generation: int
+      WinW: int
+      WinH: int }
+
+type IPwaHost<'WindowCap, 'ProcId> =
+    { HostId: string
+      LaunchPwa: PwaLaunchRequest -> 'WindowCap -> 'ProcId
+      SupportsMinimalChrome: bool
+      SupportsOriginLock: bool }
+
 // ============================================================================
 // Pure String & Character Helpers (no System.Text / System.Uri / sprintf)
 // ============================================================================
@@ -742,6 +763,9 @@ let parseOriginStrict (rawOrigin: string) : ArResult<string> =
 let parseUrlOriginStrict (rawUrl: string) : ArResult<string> =
     parseUrlPartsStrict rawUrl false
 
+let extractOrigin (rawUrl: string) : ArResult<string> =
+    parseUrlOriginStrict rawUrl
+
 let checkPwaOriginAllowed (allowedOrigins: string[]) (candidateUrl: string) : bool =
     if allowedOrigins.Length = 0 then false
     else
@@ -1250,3 +1274,76 @@ let resolveLaunch
     elif pIdx < 0 then Err "profile not found"
     else
         projectLaunch reg.Apps.[aIdx] reg.Profiles.[pIdx] windowW windowH
+
+// ============================================================================
+// Pluggable PwaHost/1 Contract (Host-Agnostic PWA Launch Dispatch)
+// ============================================================================
+
+let buildPwaLaunchRequest
+    (app: AppManifest)
+    (plan: LaunchPlan)
+    (winW: int)
+    (winH: int)
+    : ArResult<PwaLaunchRequest> =
+    if winW <= 0 || winH <= 0 || winW > MaxWindowDim || winH > MaxWindowDim then
+        Err "invalid window dimensions"
+    elif app.Runner <> Pwa then
+        Err "app is not a pwa"
+    elif not (isValidAppIdForRunner Pwa app.AppId) then
+        Err "invalid pwa app id"
+    elif not (isValidDisplayName app.Name) then
+        Err "invalid app name"
+    else
+        match plan with
+        | NativeLaunch _
+        | FlatpakLaunch _
+        | Ring3RuntimeLaunch _ ->
+            Err "launch plan is not a pwa launch"
+        | PwaLaunch (startUrl, allowedOrigins, storageVfsRoot, minimalChrome, profileId, gen) ->
+            if not (isValidProfileId profileId) then
+                Err "invalid profile id"
+            elif gen < 1 then
+                Err "invalid profile generation"
+            elif not (isValidVfsRoot storageVfsRoot) then
+                Err "invalid storage vfs root"
+            else
+                match parseUrlOriginStrict startUrl with
+                | Err e -> Err ("invalid pwa start url: " + e)
+                | Ok _ ->
+                    match normalizeOrigins allowedOrigins with
+                    | Err e -> Err e
+                    | Ok normAllowed ->
+                        if normAllowed.Length > 0 && not (checkPwaOriginAllowed normAllowed startUrl) then
+                            Err "start url origin not allowed by launch plan"
+                        else
+                            Ok { AppId = app.AppId
+                                 Title = app.Name
+                                 StartUrl = startUrl
+                                 AllowedOrigins = normAllowed
+                                 StorageVfsRoot = storageVfsRoot
+                                 MinimalChrome = minimalChrome
+                                 ProfileId = profileId
+                                 Generation = gen
+                                 WinW = winW
+                                 WinH = winH }
+
+let launchPwaViaHost
+    (host: IPwaHost<'WindowCap, 'ProcId>)
+    (app: AppManifest)
+    (plan: LaunchPlan)
+    (windowCap: 'WindowCap)
+    (winW: int)
+    (winH: int)
+    : ArResult<'ProcId> =
+    if host.HostId.Length = 0 || hasControlOrDel host.HostId || hasWhitespace host.HostId then
+        Err "invalid pwa host id"
+    else
+        match buildPwaLaunchRequest app plan winW winH with
+        | Err e -> Err e
+        | Ok req ->
+            if req.AllowedOrigins.Length > 0 && not host.SupportsOriginLock then
+                Err "pwa host does not support origin lock"
+            elif req.MinimalChrome && not host.SupportsMinimalChrome then
+                Err "pwa host does not support minimal chrome"
+            else
+                Ok (host.LaunchPwa req windowCap)

@@ -608,54 +608,68 @@ let private fetchHttpOnceWith (anchors: Fsssl.X509.Certificate list) (nowSec: un
                                 out
                         Ok (status, location, contentType, body)
 
-let private fetchHttpFollowWith (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (startUrl: string) : Result<string * int * string * byte[], string> =
+let private fetchHttpFollowWith (anchors: Fsssl.X509.Certificate list) (nowSec: unit -> int64) (maxAttempts: int) (maxBytes: int) (retryDelayMs: int64) (originCheck: (string -> bool) option) (onBlocked: (string -> unit) option) (startUrl: string) : Result<string * int * string * byte[], string> =
     let mutable cur = startUrl
     let mutable hops = 0
     let mutable result : Result<string * int * string * byte[], string> = Error "too many redirects"
     let mutable done_ = false
     while not done_ && hops < 6 do
-        match fetchHttpOnceWith anchors nowSec maxAttempts maxBytes retryDelayMs cur with
-        | Error e -> result <- Error e; done_ <- true
-        | Ok (status, locOpt, contentType, body) ->
-            if (status = 301 || status = 302 || status = 303 || status = 307 || status = 308) && locOpt.IsSome then
-                let loc = locOpt.Value
-                cur <-
-                    if loc.StartsWith("http://") || loc.StartsWith("https://") then loc
-                    else
-                        match parseUrlParts cur with
-                        | Some (isHttps, _, _, _, authority) ->
-                            (if isHttps then "https://" else "http://") + authority + (if loc.StartsWith("/") then loc else "/" + loc)
-                        | None -> loc
-                hops <- hops + 1
-            else
-                result <- Ok (cur, status, contentType, body)
-                done_ <- true
+        let allowed =
+            match originCheck with
+            | None -> true
+            | Some fn -> fn cur
+        if not allowed then
+            match onBlocked with
+            | Some logFn -> logFn cur
+            | None -> ()
+            result <- Error ("blocked cross-origin url: " + cur)
+            done_ <- true
+        else
+            match fetchHttpOnceWith anchors nowSec maxAttempts maxBytes retryDelayMs cur with
+            | Error e -> result <- Error e; done_ <- true
+            | Ok (status, locOpt, contentType, body) ->
+                if (status = 301 || status = 302 || status = 303 || status = 307 || status = 308) && locOpt.IsSome then
+                    let loc = locOpt.Value
+                    cur <-
+                        if loc.StartsWith("http://") || loc.StartsWith("https://") then loc
+                        else
+                            match parseUrlParts cur with
+                            | Some (isHttps, _, _, _, authority) ->
+                                (if isHttps then "https://" else "http://") + authority + (if loc.StartsWith("/") then loc else "/" + loc)
+                            | None -> loc
+                    hops <- hops + 1
+                else
+                    result <- Ok (cur, status, contentType, body)
+                    done_ <- true
     result
 
-let private fetchHttpFollow anchors nowSec startUrl =
-    fetchHttpFollowWith anchors nowSec 12 (2 * 1024 * 1024) 500L startUrl
+let private fetchHttpFollow anchors nowSec originCheck onBlocked startUrl =
+    fetchHttpFollowWith anchors nowSec 12 (2 * 1024 * 1024) 500L originCheck onBlocked startUrl
 
-let private fetchSubresourceFollow anchors nowSec startUrl =
-    fetchHttpFollowWith anchors nowSec 2 (512 * 1024) 250L startUrl
+let private fetchSubresourceFollow anchors nowSec originCheck onBlocked startUrl =
+    fetchHttpFollowWith anchors nowSec 2 (512 * 1024) 250L originCheck onBlocked startUrl
 
-let private presentLive surface chrome (fb: Rbt.Renderer.Types.Framebuffer) =
-    let bar = BrowserChrome.paint chrome
+let private presentPixels surface (bar: Rbt.Renderer.Types.Framebuffer) (fb: Rbt.Renderer.Types.Framebuffer) =
     RawSurface.presentWith surface (fun h length ->
         let mutable pos = 0
+        let split = bar.W * bar.H
+        let bodyLen = fb.W * fb.H
         while pos < length do
             let n = min (length - pos) (bufSpan h pos)
             let p = bufAtPtr h pos n
             let first = pos / 4
-            let split = bar.W * bar.H
             for i = 0 to n / 4 - 1 do
                 let k = first + i
                 let px =
                     if k < split then bar.Px.[k]
-                    elif k - split < fb.W * fb.H then fb.Px.[k - split]
+                    elif k - split < bodyLen then fb.Px.[k - split]
                     else 0xFFFFFFFFu
                 kWr32 p (i * 4<bytes>) (int px &&& 0xFFFFFF)
             pos <- pos + n
         true)
+
+let private presentLive surface chrome (fb: Rbt.Renderer.Types.Framebuffer) =
+    presentPixels surface (BrowserChrome.paint chrome) fb
 
 let private vmRdI32Le (data: byte[]) (off: int) : int =
     int data.[off]
@@ -770,7 +784,184 @@ let private decodeRasterImage (body: byte[]) : Rbt.Renderer.Types.Framebuffer op
         | Ok (Some raw) -> rawImageToFramebuffer raw
         | _ -> None
 
-let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initialUrl: string, winWIn: int, winHIn: int, navRing: int) =
+// ============================================================================
+// Reusable Browser Shell Library API (FullChrome / MinimalPwaChrome / Chromeless)
+// ============================================================================
+
+type ChromeMode =
+    | FullChrome
+    | MinimalPwaChrome of title: string * originBadge: string
+    | Chromeless
+
+type NavigationPolicy =
+    { AllowNavigation: string -> bool
+      AllowSubresource: string -> bool
+      OnBlockedNavigation: string -> unit }
+
+type ShellConfig =
+    { Chrome: ChromeMode
+      Policy: NavigationPolicy
+      InitialUrl: string
+      StorageVfsRoot: string
+      ProfileId: string
+      Generation: int
+      WinW: int
+      WinH: int
+      NavRing: int }
+
+type ShellSpawnSpec =
+    { Chrome: ChromeMode
+      OriginAllowlist: string[] option
+      InitialUrl: string
+      StorageVfsRoot: string
+      ProfileId: string
+      Generation: int
+      WinW: int
+      WinH: int
+      NavRing: int }
+
+let private intToDecimalStr (v: int) : string =
+    if v = 0 then "0"
+    else
+        let neg = v < 0
+        let mutable n = if neg then -(int64 v) else int64 v
+        let digits = Array.zeroCreate<char> 24
+        let mutable count = 0
+        while n > 0L do
+            digits.[count] <- char (48 + int (n % 10L))
+            count <- count + 1
+            n <- n / 10L
+        let outLen = count + (if neg then 1 else 0)
+        let chars = Array.zeroCreate<char> outLen
+        let mutable pos = 0
+        if neg then
+            chars.[0] <- '-'
+            pos <- 1
+        for i = count - 1 downto 0 do
+            chars.[pos] <- digits.[i]
+            pos <- pos + 1
+        System.String(chars)
+
+let private copyStrings (items: string[]) : string[] =
+    if items.Length = 0 then [||]
+    else Array.sub items 0 items.Length
+
+let defaultOpenPolicy : NavigationPolicy =
+    { AllowNavigation = fun _ -> true
+      AllowSubresource = fun _ -> true
+      OnBlockedNavigation = fun _ -> () }
+
+let pwaOriginPolicy (allowedOrigins: string[]) : NavigationPolicy =
+    let frozenOrigins = copyStrings allowedOrigins
+    let allow (url: string) =
+        AppRunner.checkPwaOriginAllowed frozenOrigins url
+    let onBlocked (url: string) =
+        putS "[PWA] blocked cross-origin url="; putS url; nl ()
+    { AllowNavigation = allow
+      AllowSubresource = allow
+      OnBlockedNavigation = onBlocked }
+
+let pwaOriginBadge (allowedOrigins: string[]) : string =
+    if allowedOrigins.Length = 0 then "offline (reset)"
+    else
+        match AppRunner.parseOriginStrict allowedOrigins.[0] with
+        | AppRunner.Ok norm ->
+            if allowedOrigins.Length = 1 then norm
+            else norm + " (+" + intToDecimalStr (allowedOrigins.Length - 1) + ")"
+        | AppRunner.Err _ -> "untrusted"
+
+[<Literal>]
+let private PwaBarH = 36
+
+[<Literal>]
+let private PwaReloadW = 64
+
+[<Literal>]
+let private PwaReloadH = 24
+
+[<Literal>]
+let private PwaReloadPadR = 10
+
+let private pwaReloadRect (winW: int) : struct (int * int * int * int) =
+    let rx = max 0 (winW - PwaReloadW - PwaReloadPadR)
+    let ry = (PwaBarH - PwaReloadH) / 2
+    struct (rx, ry, PwaReloadW, PwaReloadH)
+
+let private inPwaReloadBtn (winW: int) (x: int) (y: int) : bool =
+    let struct (rx, ry, rw, rh) = pwaReloadRect winW
+    x >= rx && x < rx + rw && y >= ry && y < ry + rh
+
+let private paintMinimalBar
+    (fb: Rbt.Renderer.Types.Framebuffer)
+    (title: string)
+    (originBadge: string)
+    (statusText: string)
+    (hasOrigins: bool)
+    (regFonts: Rbt.Renderer.Text.FontData list)
+    (boldFonts: Rbt.Renderer.Text.FontData list) =
+    let w = fb.W
+    let bg = Rbt.Renderer.Types.Color.rgb 31uy 41uy 55uy
+    let border = Rbt.Renderer.Types.Color.rgb 55uy 65uy 81uy
+    let pillBg = Rbt.Renderer.Types.Color.rgb 17uy 24uy 39uy
+    let btnBg = Rbt.Renderer.Types.Color.rgb 55uy 65uy 81uy
+    let btnBdr = Rbt.Renderer.Types.Color.rgb 75uy 85uy 99uy
+    let fgMain = Rbt.Renderer.Types.Color.rgb 249uy 250uy 251uy
+    let fgMuted = Rbt.Renderer.Types.Color.rgb 156uy 163uy 175uy
+    let fgWarn = Rbt.Renderer.Types.Color.rgb 248uy 113uy 113uy
+    let dotCol =
+        if hasOrigins then Rbt.Renderer.Types.Color.rgb 16uy 185uy 129uy
+        else Rbt.Renderer.Types.Color.rgb 239uy 68uy 68uy
+    let fillRectI x y rw rh c =
+        Rbt.Renderer.FillRect(Rbt.Renderer.Types.rect (float x) (float y) (float rw) (float rh), c)
+    let drawStr fonts size x baseY col s =
+        if s.Length > 0 then
+            let runs = Rbt.Renderer.Text.layoutWithFallback fonts size s
+            Rbt.Renderer.Raster.dispatch fb (Rbt.Renderer.DrawGlyphs(Rbt.Renderer.Types.vec2 x baseY, runs, Rbt.Renderer.Types.Solid col))
+    Rbt.Renderer.Raster.dispatch fb (fillRectI 0 0 w PwaBarH bg)
+    Rbt.Renderer.Raster.dispatch fb (fillRectI 0 (PwaBarH - 1) w 1 border)
+    let struct (rx, ry, rw, rh) = pwaReloadRect w
+    let titleText = if title.Length > 28 then title.Substring(0, 25) + "..." else title
+    let titleX = 12.0
+    drawStr boldFonts 13.0 titleX 23.0 fgMain titleText
+    let titleW =
+        match boldFonts with
+        | f :: _ -> Rbt.Renderer.Text.measureWidth f 13.0 titleText
+        | [] -> float (titleText.Length * 7)
+    let pillX = int titleX + int titleW + 12
+    let maxPillRight = rx - 10
+    if pillX + 48 < maxPillRight then
+        let availW = maxPillRight - pillX
+        let badgeText =
+            if originBadge.Length > 48 then originBadge.Substring(0, 45) + "..." else originBadge
+        let badgeW =
+            match regFonts with
+            | f :: _ -> Rbt.Renderer.Text.measureWidth f 11.0 badgeText
+            | [] -> float (badgeText.Length * 6)
+        let pillW = min availW (int badgeW + 28)
+        let pillY = 7
+        let pillH = 22
+        Rbt.Renderer.Raster.dispatch fb (fillRectI pillX pillY pillW pillH border)
+        Rbt.Renderer.Raster.dispatch fb (fillRectI (pillX + 1) (pillY + 1) (pillW - 2) (pillH - 2) pillBg)
+        Rbt.Renderer.Raster.dispatch fb (fillRectI (pillX + 8) (pillY + 8) 6 6 dotCol)
+        drawStr regFonts 11.0 (float (pillX + 20)) 22.0 (if hasOrigins then fgMuted else fgWarn) badgeText
+    if statusText.Length > 0 then
+        let stW =
+            match regFonts with
+            | f :: _ -> Rbt.Renderer.Text.measureWidth f 11.0 statusText
+            | [] -> float (statusText.Length * 6)
+        let stX = float rx - stW - 12.0
+        if stX > float (pillX + 40) then
+            drawStr regFonts 11.0 stX 22.0 fgWarn statusText
+    Rbt.Renderer.Raster.dispatch fb (fillRectI rx ry rw rh btnBdr)
+    Rbt.Renderer.Raster.dispatch fb (fillRectI (rx + 1) (ry + 1) (rw - 2) (rh - 2) btnBg)
+    let reloadLbl = "Reload"
+    let lblW =
+        match regFonts with
+        | f :: _ -> Rbt.Renderer.Text.measureWidth f 11.5 reloadLbl
+        | [] -> 36.0
+    drawStr regFonts 11.5 (float rx + (float rw - lblW) / 2.0) (float ry + 16.0) fgMain reloadLbl
+
+let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig) =
     bufCapStrict ()
     if not (bufFrozenTake vmImg) then failwith "browser vm image grant"
     if caBuf <> noFrozenBuf && not (bufFrozenTake caBuf) then failwith "browser ca grant"
@@ -778,11 +969,31 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
     let logLine (s: string) = putS s; nl ()
     let anchors = if caBuf <> noFrozenBuf then WebTls.loadAnchors caBuf else []
     let nowSec () = (int64 (nowUs ()) + epoch * 1000L) / 1000000L
-    let winW = max 280 winWIn
-    let winH = max 320 winHIn
-    let viewH = max 120 (winH - 90)
-    match RawSurface.openClient port winW winH with
-    | None -> putS "[WEB-LIVE] FAIL window\n"
+    let isPwaProfile = cfg.StorageVfsRoot.Length > 0
+    if isPwaProfile then
+        putS "[PWA] start profile="; putS cfg.ProfileId
+        putS " gen="; putd cfg.Generation
+        putS " storage="; putS cfg.StorageVfsRoot
+        putS " chrome="; putS (match cfg.Chrome with FullChrome -> "full" | MinimalPwaChrome _ -> "minimal" | Chromeless -> "none")
+        nl ()
+    let storageOk =
+        if not isPwaProfile then true
+        elif AppRunner.isValidVfsRoot cfg.StorageVfsRoot then true
+        else
+            putS "[PWA] FAIL invalid storage root="; putS cfg.StorageVfsRoot; nl ()
+            false
+    let winW = max 280 cfg.WinW
+    let winH = max 320 cfg.WinH
+    let barH =
+        match cfg.Chrome with
+        | FullChrome -> 90
+        | MinimalPwaChrome _ -> PwaBarH
+        | Chromeless -> 0
+    let viewH = max 120 (winH - barH)
+    let surfaceOpt = if storageOk then RawSurface.openClient port winW winH else None
+    match surfaceOpt with
+    | None ->
+        if storageOk then putS "[WEB-LIVE] FAIL window\n"
     | Some surface ->
         let display =
             let d0 = WebPaint.create ()
@@ -831,13 +1042,66 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
             putS "[WEB-LIVE] fonts ready count="; putd osToWeb.Count
             putS " default="; putS defaultFamilyName
             putS " handle="; putd defaultWebHandle; nl ()
-        let chrome =
-            let regOpt = if defaultWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultWebHandle else None
-            let boldOpt = if defaultBoldWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultBoldWebHandle else None
-            match regOpt, boldOpt with
-            | Some regF, Some boldF -> BrowserChrome.createWithFonts winW initialUrl regF boldF
-            | Some regF, None -> BrowserChrome.createWithFonts winW initialUrl regF regF
-            | _ -> BrowserChrome.create winW initialUrl
+        let regOpt = if defaultWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultWebHandle else None
+        let boldOpt = if defaultBoldWebHandle >= 3 then WebFont.scalableFace display.Fonts defaultBoldWebHandle else None
+        let chromeOpt =
+            match cfg.Chrome with
+            | FullChrome ->
+                let c =
+                    match regOpt, boldOpt with
+                    | Some regF, Some boldF -> BrowserChrome.createWithFonts winW cfg.InitialUrl regF boldF
+                    | Some regF, None -> BrowserChrome.createWithFonts winW cfg.InitialUrl regF regF
+                    | _ -> BrowserChrome.create winW cfg.InitialUrl
+                Some c
+            | MinimalPwaChrome _
+            | Chromeless -> None
+        let minimalRegFonts =
+            match cfg.Chrome with
+            | MinimalPwaChrome _ ->
+                let notoR = Rbt.Renderer.NotoSans.regular ()
+                match regOpt with
+                | Some f -> [ f; notoR ]
+                | None -> [ notoR ]
+            | _ -> []
+        let minimalBoldFonts =
+            match cfg.Chrome with
+            | MinimalPwaChrome _ ->
+                let notoB = Rbt.Renderer.NotoSans.bold ()
+                match boldOpt, regOpt with
+                | Some b, _ -> [ b; notoB ]
+                | None, Some r -> [ r; notoB ]
+                | None, None -> [ notoB ]
+            | _ -> []
+        let minimalBarFbOpt =
+            match cfg.Chrome with
+            | MinimalPwaChrome _ ->
+                Some (Rbt.Renderer.Types.Framebuffer.create winW PwaBarH (Rbt.Renderer.Types.Color.rgb 31uy 41uy 55uy))
+            | _ -> None
+        let chromelessBarFb =
+            Rbt.Renderer.Types.Framebuffer.create winW 0 Rbt.Renderer.Types.Color.white
+        let mutable minimalStatus = ""
+        let mutable currentUrl = cfg.InitialUrl
+        let mutable ptrX = 0
+        let mutable ptrY = 0
+        let presentCurrent (fb: Rbt.Renderer.Types.Framebuffer) =
+            match cfg.Chrome, chromeOpt, minimalBarFbOpt with
+            | FullChrome, Some c, _ ->
+                presentLive surface c fb
+            | MinimalPwaChrome (title, originBadge), _, Some barFb ->
+                let hasOrigins = originBadge <> "offline (reset)" && originBadge <> "untrusted"
+                paintMinimalBar barFb title originBadge minimalStatus hasOrigins minimalRegFonts minimalBoldFonts
+                presentPixels surface barFb fb
+            | Chromeless, _, _
+            | _, _, _ ->
+                presentPixels surface chromelessBarFb fb
+        let setStatus (msg: string) =
+            match cfg.Chrome, chromeOpt with
+            | FullChrome, Some c ->
+                BrowserChrome.commit c (BrowserChrome.active c) currentUrl msg
+            | MinimalPwaChrome _, _ ->
+                minimalStatus <- msg
+            | Chromeless, _
+            | _, _ -> ()
         let mutable subresourceChanged = false
         let fetchedCache = ResizeArray<string * Result<string * int * string * byte[], string>>()
         let decodedImages = ResizeArray<int * int * Rbt.Renderer.Types.Framebuffer>()
@@ -863,20 +1127,24 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
             lastOpsOff <- 0
             lastOpsLen <- 0
         let cachedFetch (url: string) =
-            let mutable found : Result<string * int * string * byte[], string> option = None
-            for i = 0 to fetchedCache.Count - 1 do
-                let (u, r) = fetchedCache.[i]
-                if u = url then found <- Some r
-            match found with
-            | Some r -> r
-            | None ->
-                if fetchedCache.Count >= 24 then Error "fetch limit"
-                elif not (url.StartsWith("http://") || url.StartsWith("https://")) then Error "unsupported scheme"
-                else
-                    putS "[WEB-LIVE] SUB "; putS url; nl ()
-                    let r = fetchSubresourceFollow anchors nowSec url
-                    fetchedCache.Add (url, r)
-                    r
+            if not (cfg.Policy.AllowSubresource url) then
+                cfg.Policy.OnBlockedNavigation url
+                Error "blocked cross-origin url"
+            else
+                let mutable found : Result<string * int * string * byte[], string> option = None
+                for i = 0 to fetchedCache.Count - 1 do
+                    let (u, r) = fetchedCache.[i]
+                    if u = url then found <- Some r
+                match found with
+                | Some r -> r
+                | None ->
+                    if fetchedCache.Count >= 24 then Error "fetch limit"
+                    elif not (url.StartsWith("http://") || url.StartsWith("https://")) then Error "unsupported scheme"
+                    else
+                        putS "[WEB-LIVE] SUB "; putS url; nl ()
+                        let r = fetchSubresourceFollow anchors nowSec (Some cfg.Policy.AllowSubresource) (Some cfg.Policy.OnBlockedNavigation) url
+                        fetchedCache.Add (url, r)
+                        r
         let mapOsFont osH =
             let mutable found = 0
             for i = 0 to osToWeb.Count - 1 do
@@ -1021,7 +1289,7 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
             | 9 -> Some (makeVmError "system fonts")
             | 15 -> Some (makeVmError "no script")
             | _ -> None
-        let mutable ok = WebNet.init netEp && presentLive surface chrome display.Frame
+        let mutable ok = WebNet.init netEp && presentCurrent display.Frame
         if ok then putS "[WEB-LIVE] chrome ready\n"
         let renderAtScroll (scrollYVal: float) =
             match activeSess with
@@ -1044,95 +1312,111 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
                             lastOpsLen <- f.OpsLength
                         if lastOpsLen > 0 then
                             WebPaint.paint display lastOpsBuf lastOpsOff lastOpsLen 0.0 scrollYVal resolveImage |> ignore
-                        presentLive surface chrome display.Frame |> ignore
+                        presentCurrent display.Frame |> ignore
                         putS "[WEB-LIVE] SCROLL y="; putd (int scrollYVal); nl ()
         let navigateLive (url: string) =
-            closeActiveSession ()
-            resetPageState ()
-            putS "[WEB-LIVE] FETCH "; putS url; nl ()
-            match fetchHttpFollow anchors nowSec url with
-            | Error e ->
-                putS "[WEB-LIVE] FETCH FAIL: "; putS e; nl ()
-                BrowserChrome.commit chrome (BrowserChrome.active chrome) url "Fetch failed"
-                presentLive surface chrome display.Frame |> ignore
-            | Ok (finalUrl, status, _, body) ->
-                putS "[WEB-LIVE] FETCHED url="; putS finalUrl; putS " status="; putd status; putS " bytes="; putd body.Length; nl ()
-                match VmProbe.openSessionWithHost gate vmImg (Some engineQuery) logLine with
+            if not (cfg.Policy.AllowNavigation url) then
+                cfg.Policy.OnBlockedNavigation url
+                setStatus "Blocked"
+                presentCurrent display.Frame |> ignore
+            else
+                closeActiveSession ()
+                resetPageState ()
+                minimalStatus <- ""
+                putS "[WEB-LIVE] FETCH "; putS url; nl ()
+                match fetchHttpFollow anchors nowSec (Some cfg.Policy.AllowNavigation) (Some cfg.Policy.OnBlockedNavigation) url with
                 | Error e ->
-                    putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
-                    BrowserChrome.commit chrome (BrowserChrome.active chrome) finalUrl "VM open failed"
-                    presentLive surface chrome display.Frame |> ignore
-                | Ok sess ->
-                    let mutable keepSession = false
-                    let openReq = encodeOpenDoc finalUrl body (float winW) (float viewH) 1.0
-                    match VmProbe.callSession sess openReq 2000000 with
-                    | Error e ->
-                        putS "[WEB-LIVE] OPEN FAIL: "; putS e; nl ()
-                    | Ok (openReply, openSys) ->
-                        let openTag = if openReply.Length > 0 then int openReply.[0] else -1
-                        putS "[WEB-LIVE] OPENED status="; putd openTag; putS " syscalls="; putd openSys; nl ()
-                        if openTag = 0 then
-                            let mutable instMore = false
-                            match VmProbe.callSession sess (encodeFinishInstall 0) 2000000 with
-                            | Error e ->
-                                putS "[WEB-LIVE] INSTALL FAIL: "; putS e; nl ()
-                            | Ok (instReply, instSys) ->
-                                instMore <- instReply.Length >= 2 && instReply.[0] = 0uy && instReply.[1] <> 0uy
-                                putS "[WEB-LIVE] INSTALLED more="; putd (if instMore then 1 else 0); putS " syscalls="; putd instSys; nl ()
-                                if instReply.Length > 0 && instReply.[0] <> 0uy then
-                                    let struct (instErr, _) = vmRdString instReply 1
-                                    putS "[WEB-LIVE] INSTALL ERR: "; putS instErr; nl ()
-                            let mutable turns = 0
-                            while instMore && turns < 16 do
-                                match VmProbe.callSession sess (encodeTurn ()) 500000 with
-                                | Ok (tr, _) -> instMore <- tr.Length >= 2 && tr.[0] = 0uy && tr.[1] <> 0uy
-                                | Error _ -> instMore <- false
-                                turns <- turns + 1
-                            let mutable frameResult : Result<byte[] * int, string> = Error "not rendered"
-                            let mutable renderPass = 0
-                            let mutable settleMore = true
-                            while settleMore && renderPass < 4 do
-                                subresourceChanged <- false
-                                frameResult <- VmProbe.callSession sess (encodeRenderFrame (float winW) (float viewH) 1.0 0.0 0.0) 2000000
-                                settleMore <- subresourceChanged && (match frameResult with Ok _ -> true | Error _ -> false)
-                                renderPass <- renderPass + 1
-                            match frameResult with
-                            | Error e ->
-                                putS "[WEB-LIVE] RENDER FAIL: "; putS e; nl ()
-                            | Ok (frameReply, frameSys) ->
-                                match decodeFrameReply frameReply with
-                                | Error e ->
-                                    putS "[WEB-LIVE] DECODE FAIL: "; putS e; nl ()
-                                | Ok f ->
-                                    display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
-                                    let resolveImage id =
-                                        if id >= 1 && id <= decodedImages.Count then Some decodedImages.[id - 1] else None
-                                    if not f.OpsUnchanged && f.OpsLength > 0 then
-                                        lastOpsBuf <- frameReply
-                                        lastOpsOff <- f.OpsOffset
-                                        lastOpsLen <- f.OpsLength
-                                    let paintOk =
-                                        if f.OpsUnchanged || f.OpsLength <= 0 then true
-                                        else WebPaint.paint display frameReply f.OpsOffset f.OpsLength 0.0 0.0 resolveImage
-                                    BrowserChrome.commit chrome (BrowserChrome.active chrome) finalUrl f.Title
-                                    presentLive surface chrome display.Frame |> ignore
-                                    keepSession <- true
-                                    putS "[WEB-LIVE] RENDERED url="; putS finalUrl
-                                    putS " title=\""; putS f.Title
-                                    putS "\" ops_bytes="; putd f.OpsLength
-                                    putS " imgs="; putd decodedImages.Count
-                                    putS " syscalls="; putd frameSys
-                                    putS " paint_ok="; putd (if paintOk then 1 else 0)
-                                    nl ()
-                        else
-                            let struct (errMsg, _) = vmRdString openReply 1
-                            putS "[WEB-LIVE] OPEN ERR: "; putS errMsg; nl ()
-                    if keepSession then
-                        activeSess <- Some sess
+                    putS "[WEB-LIVE] FETCH FAIL: "; putS e; nl ()
+                    let blocked = e.StartsWith("blocked cross-origin")
+                    if not blocked then currentUrl <- url
+                    setStatus (if blocked then "Blocked" else "Fetch failed")
+                    presentCurrent display.Frame |> ignore
+                | Ok (finalUrl, status, _, body) ->
+                    if not (cfg.Policy.AllowNavigation finalUrl) then
+                        cfg.Policy.OnBlockedNavigation finalUrl
+                        setStatus "Blocked"
+                        presentCurrent display.Frame |> ignore
                     else
-                        VmProbe.closeSession sess
-        if ok && initialUrl <> "" then
-            navigateLive initialUrl
+                        currentUrl <- finalUrl
+                        putS "[WEB-LIVE] FETCHED url="; putS finalUrl; putS " status="; putd status; putS " bytes="; putd body.Length; nl ()
+                        match VmProbe.openSessionWithHost gate vmImg (Some engineQuery) logLine with
+                        | Error e ->
+                            putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
+                            setStatus "VM open failed"
+                            presentCurrent display.Frame |> ignore
+                        | Ok sess ->
+                            let mutable keepSession = false
+                            let openReq = encodeOpenDoc finalUrl body (float winW) (float viewH) 1.0
+                            match VmProbe.callSession sess openReq 2000000 with
+                            | Error e ->
+                                putS "[WEB-LIVE] OPEN FAIL: "; putS e; nl ()
+                            | Ok (openReply, openSys) ->
+                                let openTag = if openReply.Length > 0 then int openReply.[0] else -1
+                                putS "[WEB-LIVE] OPENED status="; putd openTag; putS " syscalls="; putd openSys; nl ()
+                                if openTag = 0 then
+                                    let mutable instMore = false
+                                    match VmProbe.callSession sess (encodeFinishInstall 0) 2000000 with
+                                    | Error e ->
+                                        putS "[WEB-LIVE] INSTALL FAIL: "; putS e; nl ()
+                                    | Ok (instReply, instSys) ->
+                                        instMore <- instReply.Length >= 2 && instReply.[0] = 0uy && instReply.[1] <> 0uy
+                                        putS "[WEB-LIVE] INSTALLED more="; putd (if instMore then 1 else 0); putS " syscalls="; putd instSys; nl ()
+                                        if instReply.Length > 0 && instReply.[0] <> 0uy then
+                                            let struct (instErr, _) = vmRdString instReply 1
+                                            putS "[WEB-LIVE] INSTALL ERR: "; putS instErr; nl ()
+                                    let mutable turns = 0
+                                    while instMore && turns < 16 do
+                                        match VmProbe.callSession sess (encodeTurn ()) 500000 with
+                                        | Ok (tr, _) -> instMore <- tr.Length >= 2 && tr.[0] = 0uy && tr.[1] <> 0uy
+                                        | Error _ -> instMore <- false
+                                        turns <- turns + 1
+                                    let mutable frameResult : Result<byte[] * int, string> = Error "not rendered"
+                                    let mutable renderPass = 0
+                                    let mutable settleMore = true
+                                    while settleMore && renderPass < 4 do
+                                        subresourceChanged <- false
+                                        frameResult <- VmProbe.callSession sess (encodeRenderFrame (float winW) (float viewH) 1.0 0.0 0.0) 2000000
+                                        settleMore <- subresourceChanged && (match frameResult with Ok _ -> true | Error _ -> false)
+                                        renderPass <- renderPass + 1
+                                    match frameResult with
+                                    | Error e ->
+                                        putS "[WEB-LIVE] RENDER FAIL: "; putS e; nl ()
+                                    | Ok (frameReply, frameSys) ->
+                                        match decodeFrameReply frameReply with
+                                        | Error e ->
+                                            putS "[WEB-LIVE] DECODE FAIL: "; putS e; nl ()
+                                        | Ok f ->
+                                            display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
+                                            let resolveImage id =
+                                                if id >= 1 && id <= decodedImages.Count then Some decodedImages.[id - 1] else None
+                                            if not f.OpsUnchanged && f.OpsLength > 0 then
+                                                lastOpsBuf <- frameReply
+                                                lastOpsOff <- f.OpsOffset
+                                                lastOpsLen <- f.OpsLength
+                                            let paintOk =
+                                                if f.OpsUnchanged || f.OpsLength <= 0 then true
+                                                else WebPaint.paint display frameReply f.OpsOffset f.OpsLength 0.0 0.0 resolveImage
+                                            match chromeOpt with
+                                            | Some c -> BrowserChrome.commit c (BrowserChrome.active c) finalUrl f.Title
+                                            | None -> minimalStatus <- ""
+                                            presentCurrent display.Frame |> ignore
+                                            keepSession <- true
+                                            putS "[WEB-LIVE] RENDERED url="; putS finalUrl
+                                            putS " title=\""; putS f.Title
+                                            putS "\" ops_bytes="; putd f.OpsLength
+                                            putS " imgs="; putd decodedImages.Count
+                                            putS " syscalls="; putd frameSys
+                                            putS " paint_ok="; putd (if paintOk then 1 else 0)
+                                            nl ()
+                                else
+                                    let struct (errMsg, _) = vmRdString openReply 1
+                                    putS "[WEB-LIVE] OPEN ERR: "; putS errMsg; nl ()
+                            if keepSession then
+                                activeSess <- Some sess
+                            else
+                                VmProbe.closeSession sess
+        if ok && cfg.InitialUrl <> "" then
+            navigateLive cfg.InitialUrl
         let mutable running = true
         while ok && running do
             let input = RawSurface.poll surface
@@ -1140,9 +1424,36 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
             if scalar < 0 || scalar = 0x06000000 then
                 running <- false
             elif scalar <> 0 then
-                let consumed = BrowserChrome.input chrome scalar input.Mods
-                if consumed && BrowserChrome.dirty chrome then
-                    ok <- presentLive surface chrome display.Frame
+                let consumed =
+                    match chromeOpt with
+                    | Some c ->
+                        let used = BrowserChrome.input c scalar input.Mods
+                        if used && BrowserChrome.dirty c then
+                            ok <- presentCurrent display.Frame
+                        used
+                    | None ->
+                        match cfg.Chrome with
+                        | MinimalPwaChrome _ ->
+                            match scalar >>> 24 with
+                            | 2 ->
+                                ptrX <- scalar &&& 4095
+                                ptrY <- (scalar >>> 12) &&& 4095
+                                ptrY < PwaBarH
+                            | 3 when scalar = 0x03010110 && ptrY < PwaBarH ->
+                                if inPwaReloadBtn winW ptrX ptrY then
+                                    navigateLive (if currentUrl <> "" then currentUrl else cfg.InitialUrl)
+                                true
+                            | 3 | 4 when ptrY < PwaBarH -> true
+                            | 1 when scalar &&& 0x30000 <> 0 ->
+                                let code = scalar &&& 65535
+                                let ctrl = input.Mods &&& 0x11 <> 0
+                                if (code = 19 && ctrl) || code = 63 then
+                                    navigateLive (if currentUrl <> "" then currentUrl else cfg.InitialUrl)
+                                    true
+                                else
+                                    false
+                            | _ -> false
+                        | _ -> false
                 if (not consumed) && scalar >>> 24 = 4 then
                     let raw = scalar &&& 0xFFF
                     let delta = if raw >= 2048 then raw - 4096 else raw
@@ -1166,28 +1477,53 @@ let private runVmLive (gate, epoch, port, netEp, caBuf, fontPack, vmImg, initial
                         if clampedY <> scrollY then
                             scrollY <- clampedY
                             renderAtScroll scrollY
-            match BrowserChrome.take chrome with
-            | Some action when action.Kind = BrowserChrome.Navigate || action.Kind = BrowserChrome.Reload ->
-                navigateLive action.Url
-            | _ -> ()
-            if navRing <> 0 && running then
-                let mutable navVal = trySync (Recv navRing)
+            match chromeOpt with
+            | Some c ->
+                match BrowserChrome.take c with
+                | Some action when action.Kind = BrowserChrome.Navigate || action.Kind = BrowserChrome.Reload ->
+                    navigateLive action.Url
+                | _ -> ()
+            | None -> ()
+            if cfg.NavRing <> 0 && running then
+                let mutable navVal = trySync (Recv cfg.NavRing)
                 while navVal <> NOT_READY && navVal <> RING_CLOSED && navVal > 0 && running do
                     match navVal with
                     | 1 -> navigateLive "http://10.0.100.20:8080/"
                     | 2 -> navigateLive "https://www.sqlite.org/"
                     | 3 -> navigateLive "https://xkcd.com/"
                     | _ -> ()
-                    navVal <- trySync (Recv navRing)
+                    navVal <- trySync (Recv cfg.NavRing)
         closeActiveSession ()
-        BrowserChrome.dispose chrome
+        match chromeOpt with
+        | Some c -> BrowserChrome.dispose c
+        | None -> ()
         RawSurface.retire surface
         netCloseEndpoint netEp
     if fontPack <> noFrozenBuf then bufFrozenRelease fontPack
     if caBuf <> noFrozenBuf then bufFrozenRelease caBuf
     bufFrozenRelease vmImg
 
-let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl winW winH navRing =
+let private runShellChild (gate, epoch, port, netEp, caBuf, fontPack, vmImg, spec: ShellSpawnSpec) =
+    let policy =
+        match spec.OriginAllowlist with
+        | Some origins -> pwaOriginPolicy origins
+        | None -> defaultOpenPolicy
+    let cfg : ShellConfig =
+        { Chrome = spec.Chrome
+          Policy = policy
+          InitialUrl = spec.InitialUrl
+          StorageVfsRoot = spec.StorageVfsRoot
+          ProfileId = spec.ProfileId
+          Generation = spec.Generation
+          WinW = spec.WinW
+          WinH = spec.WinH
+          NavRing = spec.NavRing }
+    runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg)
+
+let spawnShell gate epoch port netFactory caBuf fontPack vmImage (spec: ShellSpawnSpec) : ProcIdentity =
+    let safeSpec =
+        { spec with
+            OriginAllowlist = Option.map copyStrings spec.OriginAllowlist }
     let abort child =
         endpointAbort child
         bufFrozenReclaim vmImage child
@@ -1206,11 +1542,45 @@ let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUr
                     bufFrozenReclaim vmImage child
                     if caBuf <> noFrozenBuf then bufFrozenReclaim caBuf child
                     None
-                else Some (gate, epoch, bound, ep, caBuf, fontPack, vmImage, initialUrl, winW, winH, navRing)) runVmLive abort
+                else Some (gate, epoch, bound, ep, caBuf, fontPack, vmImage, safeSpec)) runShellChild abort
     if int64 id = 0L then
         gpuClosePort port
         putS "[WEB-LIVE] FAIL wiring\n"
     id
+
+let createPwaHost gate epoch netFactory caBuf fontPack vmImage : AppRunner.IPwaHost<GpuPort, ProcIdentity> =
+    { HostId = "rbt-browser"
+      SupportsMinimalChrome = true
+      SupportsOriginLock = true
+      LaunchPwa = fun (req: AppRunner.PwaLaunchRequest) (port: GpuPort) ->
+          let badge = pwaOriginBadge req.AllowedOrigins
+          let chrome =
+              if req.MinimalChrome then MinimalPwaChrome (req.Title, badge)
+              else FullChrome
+          let spec : ShellSpawnSpec =
+              { Chrome = chrome
+                OriginAllowlist = Some (copyStrings req.AllowedOrigins)
+                InitialUrl = req.StartUrl
+                StorageVfsRoot = req.StorageVfsRoot
+                ProfileId = req.ProfileId
+                Generation = req.Generation
+                WinW = req.WinW
+                WinH = req.WinH
+                NavRing = 0 }
+          spawnShell gate epoch port netFactory caBuf fontPack vmImage spec }
+
+let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl winW winH navRing =
+    let spec : ShellSpawnSpec =
+        { Chrome = FullChrome
+          OriginAllowlist = None
+          InitialUrl = initialUrl
+          StorageVfsRoot = ""
+          ProfileId = ""
+          Generation = 0
+          WinW = winW
+          WinH = winH
+          NavRing = navRing }
+    spawnShell gate epoch port netFactory caBuf fontPack vmImage spec
 
 let startVmLive gate epoch port netFactory caBuf fontPack vmImage initialUrl =
     startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl 800 590 0
