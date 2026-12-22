@@ -2039,6 +2039,16 @@ let intelAuxBlcPreserveBiosFreq (c721: int) =
         elif act = 1 then true
         else false
 
+// Resolve eDP AUX backlight PWM frequency setting for bring-up: apply
+// vbtBlcHz when requested, otherwise preserve BIOS 0x721[3]/0x728 when
+// curMode is readable.  Mirrors intel_dp.fs mdEdpAuxBlcResolveFreq.
+let intelAuxBlcResolveFreq (curMode: int) =
+    if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz > 0 then
+        intelAuxBlcSetFreq vbtBlcHz = 1
+    elif intelAuxBlcFreqAuxCap = 1 && curMode >= 0 then
+        intelAuxBlcPreserveBiosFreq curMode
+    else false
+
 let intelAuxBlcEnableEx (enable: bool) (freqAuxEn: bool) (vblankSync: bool) =
     if intelAuxBlcReady = 0 then 0
     else
@@ -2080,6 +2090,7 @@ let intelAuxBlcInitEx (vblankSync: bool) =
         let write reg value = intelWr (reg * 1<regoff>) value
         let struct (okM, c721, _, _, _) =
             IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet 1 read write delayUs
+        let curMode = if okM then c721 else -1
         let struct (okC, c720, _, _, _) =
             if intelAuxBlcEn = 1 then
                 IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdDisplayControl 1 read write delayUs
@@ -2101,12 +2112,7 @@ let intelAuxBlcInitEx (vblankSync: bool) =
             putd pct
             putS "%\n"
         else
-            let freqOk =
-                if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz > 0 then
-                    intelAuxBlcSetFreq vbtBlcHz = 1
-                elif intelAuxBlcFreqAuxCap = 1 && okM then
-                    intelAuxBlcPreserveBiosFreq c721
-                else false
+            let freqOk = intelAuxBlcResolveFreq curMode
             if intelAuxBlcSetPct 100 = 1 then
                 let _ = intelAuxBlcEnableEx true freqOk wantVblank
                 ()

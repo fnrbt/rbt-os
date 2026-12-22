@@ -312,11 +312,12 @@ let private adPipesBcActive (pwrCtl: int) =
 
 // Acquire the audio power well, tracking ownership on pwSkl when DisplayAudio
 // transitions PW_2 from off -> on. Guards -1 MMIO reads and rolls back PW_2 if
-// fuse PG fails after DisplayAudio turned it on.
+// fuse PG fails after DisplayAudio turned it on. Returns struct (ok, pwrBefore)
+// so callers (e.g. adPowerGet) reuse the pre-acquire HSW_PWR_WELL_CTL2 read.
 let private adAcquireWell (a: DisplayAudio) (idx: int) =
     let wells = (mdI ()).PowerWells
     let pwrBefore = intelRd (regPwrCtl * 1<regoff>)
-    if pwrBefore = -1 then 0
+    if pwrBefore = -1 then struct (0, -1)
     else
         let reqBit = 1 <<< (2 * idx + 1)
         let stateBit = 1 <<< (2 * idx)
@@ -327,14 +328,14 @@ let private adAcquireWell (a: DisplayAudio) (idx: int) =
         if ok = 1 && f = 1 then
             if wells = 3 && not wasRequested && not wasOn then
                 a.WellOwned <- true
-            1
+            struct (1, pwrBefore)
         else
             if IntelScanout.audioShouldReleaseWell wells (not wasRequested && not wasOn) a.PowerRefs (adActiveSlots a) false then
                 let pwrNow = intelRd (regPwrCtl * 1<regoff>)
                 if pwrNow <> -1 && (pwrNow &&& reqBit) <> 0 && not (adPipesBcActive pwrNow) then
                     let _ = mdWellOff regPwrCtl idx
                     ()
-            0
+            struct (0, pwrBefore)
 
 // Release PW_2 on pwSkl when DisplayAudio turned it on, no HDA power ref or
 // audio slot remains, and pipes B/C are off.
@@ -360,7 +361,8 @@ let private adEnsurePowerWellForPipe (a: DisplayAudio) (p: int) =
     let wells = (mdI ()).PowerWells
     if IntelScanout.audioNeedsPowerWell wells p then
         let idx = IntelScanout.audioPowerWellIdx wells
-        if adAcquireWell a idx = 1 then 1
+        let struct (ok, _) = adAcquireWell a idx
+        if ok = 1 then 1
         else
             putS "[AUDIO] power well unavailable for pipe "
             putc (65 + p)
@@ -447,8 +449,9 @@ let private adPowerGet (a: DisplayAudio) =
         let wells = (mdI ()).PowerWells
         let idx = IntelScanout.audioPowerWellIdx wells
         let wasInit = a.Initialized
-        let pwrWasOn = wasInit && ver >= 13 && IntelScanout.audioWellIsOn (intelRd (regPwrCtl * 1<regoff>)) wells
-        if adAcquireWell a idx = 1 then
+        let struct (ok, pwrBefore) = adAcquireWell a idx
+        if ok = 1 then
+            let pwrWasOn = IntelScanout.audioWellIsOn pwrBefore wells
             adInitOnce a
             if a.FreqCntrl <> -1 then
                 intelWr (regAudFreqCntrl * 1<regoff>) a.FreqCntrl
@@ -456,7 +459,7 @@ let private adPowerGet (a: DisplayAudio) =
                 let curBuf = intelRd (regAudPinBufCtl * 1<regoff>)
                 if curBuf <> -1 then
                     intelWr (regAudPinBufCtl * 1<regoff>) (curBuf ||| (1 <<< 31))
-            if wasInit && ver >= 13 && (not pwrWasOn || a.LastTsCdclk <> mdCdclk) then
+            if IntelScanout.audioShouldSyncTsCdclk wasInit ver pwrWasOn a.LastTsCdclk mdCdclk then
                 adOnCdclkChange a mdCdclk
             a.PowerRefs <- IntelScanout.audioPowerRefNext a.PowerRefs 1
         else

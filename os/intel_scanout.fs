@@ -1516,6 +1516,14 @@ let audioTsCdclkN cdclkKhz =
     if cdclkKhz < 400 then -1
     else cdclkKhz / 400
 
+// Whether adPowerGet should sync AUD_TS_CDCLK_M/N on display 13+ after
+// acquiring the audio power well: requires prior init (first-time init syncs
+// in adInitOnce), displayVer >= 13, a valid target CDCLK (audioTsCdclkN > 0),
+// and either the well was previously off/unreadable or CDCLK changed since the
+// last programmed AUD_TS_CDCLK_N.
+let audioShouldSyncTsCdclk wasInit displayVer pwrWasOn lastTsCdclk curCdclk =
+    wasInit && displayVer >= 13 && audioTsCdclkN curCdclk > 0 && (not pwrWasOn || lastTsCdclk <> curCdclk)
+
 // HDMI audio pixel clock index (audio_config_hdmi_pixel_clock):
 // maps exact kHz pixel clock to AUD_CONFIG_PIXEL_CLOCK_HDMI index 0..13,
 // defaulting to 1 (25.2 MHz) for unrecognised clocks.
