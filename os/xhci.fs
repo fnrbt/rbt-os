@@ -2454,7 +2454,14 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass =
                                     putS "[USB] Storage ready\n"
                                     CC_SUCCESS
                         else
-                            let protoCc = if kind = 5 then CC_SUCCESS else usbSetProtocol hc slot ifNum 0
+                            let protoCc =
+                                if kind = 5 then CC_SUCCESS
+                                else
+                                    let rawProto = usbSetProtocol hc slot ifNum 0
+                                    let protoAction = xhciHidCtrlAction rawProto (xhciDisconnected hc)
+                                    if protoAction = XHCI_CC_GONE then XHCI_CC_GONE
+                                    elif protoAction = 2 then xhciHubControlResult rawProto (usbClsResetEp hc slot 1)
+                                    else rawProto
                             let idleCc =
                                 if kind = 1 && protoCc = CC_SUCCESS && not (xhciDisconnected hc) then
                                     let rawIdle = usbSetIdle hc slot ifNum

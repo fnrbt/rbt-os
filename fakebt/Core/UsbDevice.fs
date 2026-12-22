@@ -52,17 +52,28 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
         let mutable off = 0
         let mutable iface = -1
         let mutable alt = 0
-        while off < desc.Config.Length do
-            let n = int desc.Config.[off]
-            match desc.Config.[off + 1] with
-            | 4uy ->
-                iface <- int desc.Config.[off + 2]
-                alt <- int desc.Config.[off + 3]
-                alternates.Add(struct (iface, alt), 0)
-            | 5uy when iface = 1 && desc.Config.[off + 2] = 0x83uy ->
-                alternates.[struct (iface, alt)] <- Le.u16 desc.Config (off + 4) &&& 0x7FF
-            | _ -> ()
-            off <- off + n
+        let mutable walking = true
+        let cfg = desc.Config
+        while walking && off < cfg.Length do
+            let rem = cfg.Length - off
+            if rem < 2 then walking <- false
+            else
+                let n = int cfg.[off]
+                if n < 2 || n > rem then walking <- false
+                else
+                    match cfg.[off + 1] with
+                    | 4uy ->
+                        if n >= 9 then
+                            iface <- int cfg.[off + 2]
+                            alt <- int cfg.[off + 3]
+                            let key = struct (iface, alt)
+                            if not (alternates.ContainsKey key) then alternates.Add(key, 0)
+                        else
+                            iface <- -1
+                    | 5uy when iface = 1 && n >= 7 && cfg.[off + 2] = 0x83uy ->
+                        alternates.[struct (iface, alt)] <- Le.u16 cfg (off + 4) &&& 0x7FF
+                    | _ -> ()
+                    off <- off + n
     let mutable evHead : byte[] = null
     let mutable evOff = 0
     let mutable address = 0

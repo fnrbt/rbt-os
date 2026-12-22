@@ -534,6 +534,82 @@ let mtkWmtPatch () =
     sendWmt 0x01 0 (secHdr 0x3000u 100)
     check "mtk PowerOn clears loaded sections (status 0)" (evStatus (pollWmt ()) = 0) ""
 
+let malformedDescriptors () =
+    let clock = ManualClock()
+    let logs = Collections.Generic.List<string>()
+    let log _ (m: string) = logs.Add m
+    let medium = AirMedium(clock, { new IAirLog with member _.Log(_, m) = logs.Add m })
+    let ctl = Controller("BAD", Chips.ax211Ident, Addr.parse "00:1B:DC:00:00:0E", clock, medium, log)
+    medium.Attach ctl
+    let host =
+        { new IUsbHost with
+            member _.Wakeup _ = ()
+            member _.SetAttached _ = ()
+            member _.RemoteWakeup() = () }
+    let makeDev (cfg: byte[]) =
+        let desc : Descriptors =
+            { Device = FakeBt.Profiles.Ax211Bt.device
+              Config = cfg
+              Bos = FakeBt.Profiles.Ax211Bt.bos
+              Strings = []
+              Speedmask = 1 <<< 1 }
+        BtUsbDevice(desc, ctl, host, log)
+    let setup bm req v i l =
+        [| byte bm; byte req; byte v; byte (v >>> 8); byte i; byte (i >>> 8); byte l; byte (l >>> 8) |]
+    let setAlt (dev: BtUsbDevice) iface alt =
+        dev.Control(setup 0x01 0x0B alt iface 0, [||], 0)
+    let cfgHdr = [| 0x09uy; 0x02uy; 0x40uy; 0x00uy; 0x02uy; 0x01uy; 0x00uy; 0xE0uy; 0x32uy |]
+    let if1Alt1 = [| 0x09uy; 0x04uy; 0x01uy; 0x01uy; 0x01uy; 0xE0uy; 0x01uy; 0x01uy; 0x00uy |]
+    let ep83Pkt9 = [| 0x07uy; 0x05uy; 0x83uy; 0x01uy; 0x09uy; 0x00uy; 0x01uy |]
+    let configure (dev: BtUsbDevice) =
+        dev.Control(setup 0x00 0x09 1 0 0, [||], 0) = 0
+
+    // Empty and single-byte truncated header
+    let dEmpty = makeDev [||]
+    check "bad-desc empty config does not throw and rejects SET_INTERFACE" (setAlt dEmpty 1 0 = UsbRc.STALL) ""
+    let dOneByte = makeDev [| 0x09uy |]
+    check "bad-desc 1-byte truncated header does not throw" (setAlt dOneByte 1 0 = UsbRc.STALL) ""
+
+    // Zero bLength and bLength = 1 terminate cleanly (no infinite loop)
+    let dZero = makeDev (Array.concat [ cfgHdr; if1Alt1; ep83Pkt9; [| 0x00uy; 0x04uy; 0x01uy; 0x02uy |] ])
+    check "bad-desc zero bLength terminates and preserves prior alt (1,1)"
+        (configure dZero && setAlt dZero 1 1 = 0 && setAlt dZero 1 2 = UsbRc.STALL) ""
+    let dLen1 = makeDev (Array.concat [ cfgHdr; if1Alt1; ep83Pkt9; [| 0x01uy; 0x04uy; 0x01uy; 0x02uy |] ])
+    check "bad-desc bLength=1 terminates and preserves prior alt (1,1)"
+        (configure dLen1 && setAlt dLen1 1 1 = 0 && setAlt dLen1 1 2 = UsbRc.STALL) ""
+
+    // bLength overflowing remaining buffer (off + bLength > Length)
+    let dOverflow = makeDev (Array.concat [ cfgHdr; if1Alt1; ep83Pkt9; [| 0xFFuy; 0x04uy; 0x01uy; 0x03uy |] ])
+    check "bad-desc bLength > remaining stops cleanly and preserves prior alt (1,1)"
+        (configure dOverflow && setAlt dOverflow 1 1 = 0 && setAlt dOverflow 1 3 = UsbRc.STALL) ""
+
+    // Short/truncated interface descriptor (< 9 bytes) is ignored and clears active iface
+    let shortIf3 = [| 0x03uy; 0x04uy; 0x01uy |]
+    let shortIf8 = [| 0x08uy; 0x04uy; 0x01uy; 0x04uy; 0x01uy; 0xE0uy; 0x01uy; 0x01uy |]
+    let dShortIf = makeDev (Array.concat [ cfgHdr; if1Alt1; shortIf3; shortIf8; ep83Pkt9 ])
+    check "bad-desc truncated interface descriptors (<9B) ignored without throw"
+        (configure dShortIf && setAlt dShortIf 1 1 = 0 && setAlt dShortIf 1 4 = UsbRc.STALL &&
+         dShortIf.DataIn(0x83, Array.zeroCreate 16, 16) = UsbRc.STALL) ""
+
+    // Short/truncated endpoint descriptor (< 7 bytes) is ignored without throwing or enabling SCO
+    let shortEp5 = [| 0x05uy; 0x05uy; 0x83uy; 0x01uy; 0x09uy |]
+    let shortEp6 = [| 0x06uy; 0x05uy; 0x83uy; 0x01uy; 0x09uy; 0x00uy |]
+    let dShortEp = makeDev (Array.concat [ cfgHdr; if1Alt1; shortEp5; shortEp6 ])
+    check "bad-desc truncated endpoint descriptors (<7B) ignored and keep SCO disabled"
+        (configure dShortEp && setAlt dShortEp 1 1 = 0 &&
+         dShortEp.DataIn(0x83, Array.zeroCreate 16, 16) = UsbRc.STALL) ""
+
+    // Duplicate (iface, alt) descriptor does not throw ArgumentException and preserves first EP packet size
+    let dDup = makeDev (Array.concat [ cfgHdr; if1Alt1; ep83Pkt9; if1Alt1 ])
+    check "bad-desc duplicate (1,1) interface does not throw and keeps EP 0x83 active"
+        (configure dDup && setAlt dDup 1 1 = 0 &&
+         dDup.DataIn(0x83, Array.zeroCreate 16, 16) = 0) ""
+
+    // Exact boundary: valid 2-byte unknown descriptor at end advances cleanly to Length
+    let dTail2 = makeDev (Array.concat [ cfgHdr; if1Alt1; ep83Pkt9; [| 0x02uy; 0xFFuy |] ])
+    check "bad-desc valid 2-byte unknown descriptor at tail accepted cleanly"
+        (configure dTail2 && setAlt dTail2 1 1 = 0) ""
+
 [<EntryPoint>]
 let main _ =
     crypto ()
@@ -541,5 +617,6 @@ let main _ =
     (try usbDevice () with ex -> check "usbDevice" false (ex.ToString()))
     (try negativeFraming () with ex -> check "negativeFraming" false (ex.ToString()))
     (try mtkWmtPatch () with ex -> check "mtkWmtPatch" false (ex.ToString()))
+    (try malformedDescriptors () with ex -> check "malformedDescriptors" false (ex.ToString()))
     Console.WriteLine(if failures = 0 then "ALL PASS" else $"{failures} FAILED")
     if failures = 0 then 0 else 1
