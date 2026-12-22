@@ -3835,7 +3835,7 @@ check "w25 source sync: hdaWireInterrupt frees IrqWait on msiProgram failure and
 
 check "w25 source sync: nvmeSubmit guards bs <= 0 and overflow-safe max transfer check" (
     containsBlock "os/nvme.fs" """        let bs = kRd64 p (REQ_AUX * 1<bytes>)
-        if bs <= 0L || cnt < 1L || cnt > 65536L || cnt > int64 (ncGet c NC_MAXB) / bs then ok <- 0""")
+        if bs <= 0L || bs > 2147483647L || not (nvmeIoCountValid cnt (ncGet c NC_MAXB) (int bs)) then ok <- 0""")
 
 check "w25 source sync: usbMscBulk validates ring before single/multi-TRB submit" (
     containsBlock "os/xhci.fs" """            let key = slot * 32 + dci
@@ -4688,6 +4688,165 @@ check "w29 sim: nvmeAddNs skips invalid and duplicate NSIDs" (
             added <- nsid :: added
     for n in [ 0; 1; -1; 1; 2; 2; 3 ] do simAdd n
     List.rev added = [ 1; 2; 3 ])
+
+// ---- Wave 30: AHCI FRE-stop/start/cmd-header/disconnect, NVMe QD/IO-count/IDBUF/PRP/bounce, HDA RIRBSIZE/DMA-window, xHCI route/MSC/ring/notice/queue ----
+let private ahciPortCanClearFre (crWaitOk: int) (cmd2: int) : bool =
+    crWaitOk = 1 && not (isOnes32 cmd2)
+
+let private ahciPortCanStart (cmd: int) (tfd: int) (ssts: int) : bool =
+    not (isOnes32 cmd) && not (isOnes32 tfd) && not (isOnes32 ssts) &&
+    (ssts &&& 0xF) = 3 && (tfd &&& 0x88) = 0
+
+let private ahciCmdHeaderOk (cmd: int) (write: int) (bytes: int) : bool =
+    cmd >= 0 && cmd <= 0xFF && (write = 0 || write = 1) &&
+    bytes >= 0 && (bytes = 0 || ((bytes &&& 1) = 0 && bytes <= 0x400000))
+
+let private nvmeQueueDepthValid (qd: int) : bool =
+    qd >= 2 && qd <= 64
+
+let private nvmeIoCountValid (count: int64) (maxB: int) (bs: int) : bool =
+    bs > 0 && maxB >= bs && count >= 1L && count <= 65536L && count <= int64 (maxB / bs)
+
+let private hdaDmaWindowOk (addr: int64) (bytes: int) (gcap: int) : bool =
+    addr > 0L && bytes > 0 && (addr &&& 127L) = 0L &&
+    ((gcap &&& 1) <> 0 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))
+
+let private xhciRouteString (parentRoute: int) (parentDepth: int) (port: int) : int =
+    if parentDepth < 0 || parentDepth >= 5 || port <= 0 then -1
+    else parentRoute ||| ((min port 15) <<< (parentDepth * 4))
+
+let private xhciMscTransferValid (len: int) (hasBuf: bool) (maxLen: int) : bool =
+    maxLen > 0 && len >= 0 && len <= maxLen && (len = 0 || hasBuf)
+
+check "w30 source sync: ahciPortCanClearFre, ahciPortCanStart, ahciCmdHeaderOk, and port-stop disconnect guards" (
+    containsBlock "os/ahci.fs" """let ahciPortCanClearFre (crWaitOk: int) (cmd2: int) : bool =
+    crWaitOk = 1 && not (isOnes32 cmd2)""" &&
+    containsBlock "os/ahci.fs" """let ahciPortCanStart (cmd: int) (tfd: int) (ssts: int) : bool =
+    not (isOnes32 cmd) && not (isOnes32 tfd) && not (isOnes32 ssts) &&
+    (ssts &&& 0xF) = 3 && (tfd &&& 0x88) = 0""" &&
+    containsBlock "os/ahci.fs" """let ahciCmdHeaderOk (cmd: int) (write: int) (bytes: int) : bool =
+    cmd >= 0 && cmd <= 0xFF && (write = 0 || write = 1) &&
+    bytes >= 0 && (bytes = 0 || ((bytes &&& 1) = 0 && bytes <= 0x400000))""" &&
+    containsBlock "os/ahci.fs" "        if not (ahciPortCanClearFre a cmd2) then 0" &&
+    containsBlock "os/ahci.fs" "    if not (ahciCmdHeaderOk cmd write (int bytes)) then kernelPanic \"AHCI: invalid command header\"" &&
+    containsBlock "os/ahci.fs" "                    ahciPortCanStart (portR ps 0x18<regoff>) (portR ps 0x20<regoff>) (portR ps 0x28<regoff>) &&" &&
+    containsBlock "os/ahci.fs" "        let cmdEntry = portR ps 0x18<regoff>\n        if isOnes32 cmdEntry then" &&
+    containsBlock "os/ahci.fs" "                    let cmdFail = portR ps 0x18<regoff>\n                    if ahciPortCanStop cmdFail cmdFail && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unregistered port\"")
+
+check "w30 source sync: nvmeQueueDepthValid, nvmeIoCountValid, IDBUF/PRP DMA checks, and bounce handle clear" (
+    containsBlock "os/nvme.fs" """let nvmeQueueDepthValid (qd: int) : bool =
+    qd >= 2 && qd <= 64""" &&
+    containsBlock "os/nvme.fs" """let nvmeIoCountValid (count: int64) (maxB: int) (bs: int) : bool =
+    bs > 0 && maxB >= bs && count >= 1L && count <= 65536L && count <= int64 (maxB / bs)""" &&
+    containsBlock "os/nvme.fs" "    elif not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IDBUF_DMA))) then" &&
+    containsBlock "os/nvme.fs" "    elif not (nvmeQueueDepthValid qd) || not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_PRP_DMA))) then" &&
+    containsBlock "os/nvme.fs" "        kWr32 e 16<bytes> 0\n        kWr32 e 20<bytes> 0" &&
+    containsBlock "os/nvme.fs" "        if bs <= 0L || bs > 2147483647L || not (nvmeIoCountValid cnt (ncGet c NC_MAXB) (int bs)) then ok <- 0" &&
+    containsBlock "os/nvme.fs" "    elif rop <> BDEV_FLUSH && not (nvmeIoCountValid count (ncGet c NC_MAXB) bs) then bdevComplete m BDEV_EINVAL")
+
+check "w30 source sync: hdaDmaWindowOk and RIRBSIZE programming" (
+    containsBlock "os/hda.fs" """let hdaDmaWindowOk (addr: int64) (bytes: int) (gcap: int) : bool =
+    addr > 0L && bytes > 0 && (addr &&& 127L) = 0L &&
+    ((gcap &&& 1) <> 0 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))""" &&
+    containsBlock "os/hda.fs" "                    regWrDmaHalves d.Bar hdaRirbLo r\n                    hdaW8 d hdaRirbSize 2\n                    hdaW16 d hdaRirbWp 0x8000" &&
+    containsBlock "os/hda.fs" "       not (hdaDmaWindowOk (dmaRaw (dmaBufDma bdl)) 4096 gcap) ||\n       not (hdaDmaWindowOk (dmaRaw (dmaBufDma ring)) stRingBytes gcap) then" &&
+    containsBlock "os/hda.fs" "       not (hdaDmaWindowOk (dmaRaw (dmaBufDma corb)) 4096 gcap) ||\n       not (hdaDmaWindowOk (dmaRaw (dmaBufDma posBuf)) 4096 gcap) then")
+
+check "w30 source sync: xhciRouteString, xhciMscTransferValid, xhciFreeTrRing reuse, and class/notice/MSC guards" (
+    containsBlock "os/xhci.fs" """let xhciRouteString (parentRoute: int) (parentDepth: int) (port: int) : int =
+    if parentDepth < 0 || parentDepth >= 5 || port <= 0 then -1
+    else parentRoute ||| ((min port 15) <<< (parentDepth * 4))""" &&
+    containsBlock "os/xhci.fs" """let xhciMscTransferValid (len: int) (hasBuf: bool) (maxLen: int) : bool =
+    maxLen > 0 && len >= 0 && len <= maxLen && (len = 0 || hasBuf)""" &&
+    containsBlock "os/xhci.fs" "    for dci = 1 to 31 do\n        xhciFreeTrRing hc slot dci" &&
+    containsBlock "os/xhci.fs" "            let route = xhciRouteString hub.route hub.depth port" &&
+    containsBlock "os/xhci.fs" "    if not (kIsNull e) && kRd32 e 8<bytes> > 0 then" &&
+    containsBlock "os/xhci.fs" "let usbClsCfgAlloc (len: int) =\n    if len <= 0 || len > 65535 then kptrNull" &&
+    containsBlock "os/xhci.fs" "let usbClsCfgFree (cfg: KPtr) (len: int) =\n    if not (kIsNull cfg) && len > 0 then" &&
+    containsBlock "os/xhci.fs" "            if kIsNull ptr then\n                bufRelease buf\n                false" &&
+    containsBlock "os/xhci.fs" "    if not (xhciMscTransferValid (int len) (not (kIsNull dataBuf)) (int usbMscMaxTransfer)) then" &&
+    containsBlock "os/xhci.fs" "    if f.[1] > 0 && f.[1] = usbMscMedia hc && f.[2] >= 0 && f.[3] >= 0 && f.[3] <= 1 && f.[7] = 0 then" &&
+    containsBlock "os/xhci.fs" "            elif (op = 2 || op = 3) && length > 0 && length <= int usbMscMaxTransfer && lba < hc.blocks && hc.blockSize > 0<bytes/blk> then")
+
+check "w30 pure: ahciPortCanClearFre requires CR wait success and readable PxCMD" (
+    ahciPortCanClearFre 1 0x10 &&
+    ahciPortCanClearFre 1 0 &&
+    not (ahciPortCanClearFre 0 0x10) &&
+    not (ahciPortCanClearFre 1 -1) &&
+    not (ahciPortCanClearFre 0 -1))
+
+check "w30 pure: ahciPortCanStart checks disconnect, SSTS.DET=3, and TFD BSY/DRQ clear" (
+    ahciPortCanStart 0x10 0x50 0x133 &&
+    not (ahciPortCanStart -1 0x50 0x133) &&
+    not (ahciPortCanStart 0x10 -1 0x133) &&
+    not (ahciPortCanStart 0x10 0x50 -1) &&
+    not (ahciPortCanStart 0x10 0x50 0x130) &&
+    not (ahciPortCanStart 0x10 0x50 0x131) &&
+    not (ahciPortCanStart 0x10 0x80 0x133) &&
+    not (ahciPortCanStart 0x10 0x08 0x133))
+
+check "w30 pure: ahciCmdHeaderOk enforces 8-bit opcode, write flag, and even PRD bounds" (
+    ahciCmdHeaderOk 0x25 0 512 &&
+    ahciCmdHeaderOk 0x35 1 0x400000 &&
+    ahciCmdHeaderOk 0xEA 0 0 &&
+    not (ahciCmdHeaderOk -1 0 512) &&
+    not (ahciCmdHeaderOk 0x100 0 512) &&
+    not (ahciCmdHeaderOk 0x25 2 512) &&
+    not (ahciCmdHeaderOk 0x25 -1 512) &&
+    not (ahciCmdHeaderOk 0x25 0 -1) &&
+    not (ahciCmdHeaderOk 0x25 0 511) &&
+    not (ahciCmdHeaderOk 0x25 0 0x400002))
+
+check "w30 pure: nvmeQueueDepthValid bounds QD to 2..64" (
+    nvmeQueueDepthValid 2 &&
+    nvmeQueueDepthValid 32 &&
+    nvmeQueueDepthValid 64 &&
+    not (nvmeQueueDepthValid 0) &&
+    not (nvmeQueueDepthValid 1) &&
+    not (nvmeQueueDepthValid 65) &&
+    not (nvmeQueueDepthValid -1))
+
+check "w30 pure: nvmeIoCountValid checks block size, maxB, and 16-bit NLB limit" (
+    nvmeIoCountValid 1L 131072 512 &&
+    nvmeIoCountValid 256L 131072 512 &&
+    nvmeIoCountValid 32L 131072 4096 &&
+    not (nvmeIoCountValid 257L 131072 512) &&
+    not (nvmeIoCountValid 0L 131072 512) &&
+    not (nvmeIoCountValid -1L 131072 512) &&
+    not (nvmeIoCountValid 1L 256 512) &&
+    not (nvmeIoCountValid 1L 131072 0) &&
+    not (nvmeIoCountValid 65537L 0x7FFFFFFF 512))
+
+check "w30 pure: hdaDmaWindowOk checks non-zero, 128B alignment, and GCAP 64OK window" (
+    hdaDmaWindowOk 0x1000L 4096 0 &&
+    hdaDmaWindowOk 0xFFFFF000L 4096 0 &&
+    not (hdaDmaWindowOk 0xFFFFF000L 4097 0) &&
+    not (hdaDmaWindowOk 0x100000000L 4096 0) &&
+    hdaDmaWindowOk 0x100000000L 4096 1 &&
+    not (hdaDmaWindowOk 0L 4096 1) &&
+    not (hdaDmaWindowOk -4096L 4096 1) &&
+    not (hdaDmaWindowOk 0x1040L 4096 1) &&
+    not (hdaDmaWindowOk 0x1000L 0 1))
+
+check "w30 pure: xhciRouteString encodes 5 hub tiers and rejects depth overflow or invalid port" (
+    xhciRouteString 0 0 1 = 0x1 &&
+    xhciRouteString 0x1 1 2 = 0x21 &&
+    xhciRouteString 0x4321 4 15 = 0xF4321 &&
+    xhciRouteString 0 0 20 = 0xF &&
+    xhciRouteString 0x12345 5 1 = -1 &&
+    xhciRouteString 0 -1 1 = -1 &&
+    xhciRouteString 0 0 0 = -1 &&
+    xhciRouteString 0 0 -2 = -1)
+
+check "w30 pure: xhciMscTransferValid checks non-negative bounds and buffer presence" (
+    xhciMscTransferValid 0 false 2097152 &&
+    xhciMscTransferValid 0 true 2097152 &&
+    xhciMscTransferValid 512 true 2097152 &&
+    xhciMscTransferValid 2097152 true 2097152 &&
+    not (xhciMscTransferValid 512 false 2097152) &&
+    not (xhciMscTransferValid -1 true 2097152) &&
+    not (xhciMscTransferValid 2097153 true 2097152) &&
+    not (xhciMscTransferValid 0 false 0))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

@@ -114,6 +114,16 @@ let ahciPortWait (ps: KPtr) (off: int<regoff>) (mask: int) (want: int) (timeout:
         else spinUs 10L<us>
     ok
 
+// AHCI 1.3.1 §10.1.2: only clear PxCMD.FRE after PxCMD.CR clears and PxCMD remains readable.
+let ahciPortCanClearFre (crWaitOk: int) (cmd2: int) : bool =
+    crWaitOk = 1 && not (isOnes32 cmd2)
+
+// AHCI 1.3.1 §10.3.1: start command engine only when registers are readable,
+// link is established (SSTS.DET=3), and device is idle (TFD BSY/DRQ clear).
+let ahciPortCanStart (cmd: int) (tfd: int) (ssts: int) : bool =
+    not (isOnes32 cmd) && not (isOnes32 tfd) && not (isOnes32 ssts) &&
+    (ssts &&& 0xF) = 3 && (tfd &&& 0x88) = 0
+
 // Stop command engine + FIS receive (PxCMD.ST, FRE; wait CR, FR clear)
 let ahciPortStop (ps: KPtr) =
     let cmd = portR ps 0x18<regoff>
@@ -122,11 +132,10 @@ let ahciPortStop (ps: KPtr) =
         portW ps 0x18<regoff> (cmd &&& ~~~1)
         let a = ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us>
         let cmd2 = portR ps 0x18<regoff>
-        if isOnes32 cmd2 then 0
+        if not (ahciPortCanClearFre a cmd2) then 0
         else
             portW ps 0x18<regoff> (cmd2 &&& ~~~0x10)
-            let b = ahciPortWait ps 0x18<regoff> 0x4000 0 500000L<us>
-            a &&& b
+            ahciPortWait ps 0x18<regoff> 0x4000 0 500000L<us>
 
 let ahciPortStart (ps: KPtr) =
     if ahciPortWait ps 0x18<regoff> 0x8000 0 500000L<us> = 0 then 0
@@ -189,10 +198,16 @@ let ahciGrantValid (port: int) (pi: int) (grantedSectors: int) (diskSectors: int
     port >= 0 && port < 32 && ((pi >>> port) &&& 1) <> 0 &&
     grantedSectors > 0 && diskSectors >= int64 grantedSectors
 
+// Validate AHCI command header/FIS parameters before modifying command slot 0.
+let ahciCmdHeaderOk (cmd: int) (write: int) (bytes: int) : bool =
+    cmd >= 0 && cmd <= 0xFF && (write = 0 || write = 1) &&
+    bytes >= 0 && (bytes = 0 || ((bytes &&& 1) = 0 && bytes <= 0x400000))
+
 // Command header slot 0 + FIS + one PRD. write: 1 = host->device
 let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (bytes: int<bytes>) (write: int) =
     if not (ahciLba48Valid lba cnt) then kernelPanic "AHCI: invalid LBA48 command geometry"
     if bytes < 0<bytes> then kernelPanic "AHCI: negative PRD byte count"
+    if not (ahciCmdHeaderOk cmd write (int bytes)) then kernelPanic "AHCI: invalid command header"
     let clb = ahGetPtr ps AP_CLB
     let ct = ahGetPtr ps AP_CTBA
     kZero ct 256<bytes>
@@ -263,6 +278,7 @@ let ahciRecover (ps: KPtr) =
         portW ps 0x2C<regoff> ctl
         let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
         let ready = link = 1 && ahciPortWait ps 0x20<regoff> 0x88 0 1000000L<us> = 1 &&
+                    ahciPortCanStart (portR ps 0x18<regoff>) (portR ps 0x20<regoff>) (portR ps 0x28<regoff>) &&
                     portR ps 0x24<regoff> = 0x101 && portR ps 0x38<regoff> = 0
         if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)
         ahciAck ps
@@ -446,6 +462,13 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
         let ct = kAdd mem pageBytes
         ahSetPtr ps AP_CLB mem
         ahSetPtr ps AP_CTBA ct
+        let cmdEntry = portR ps 0x18<regoff>
+        if isOnes32 cmdEntry then
+            ahciPortLog ps "controller disconnected before DMA setup\n"
+            dmaFree dma
+            pageFreeK ps
+            kptrNull
+        else
         if ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop port before DMA setup"
         let regs = ahMmio ps AP_REGS
         if translated then
@@ -587,7 +610,8 @@ let ahciPorts (h: KPtr) (test: bool) =
                 else
                     ahciPortLog ps "bdev registration failed\n"
                     if not (isOnes32 (portR ps 0x14<regoff>)) then portW ps 0x14<regoff> 0
-                    if ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unregistered port"
+                    let cmdFail = portR ps 0x18<regoff>
+                    if ahciPortCanStop cmdFail cmdFail && ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unregistered port"
                     let dom = ahciPortDomain ps
                     if ioDomainPresent dom then ioDomainRevoke dom (ioSlot (ahciPortSlot ps)) 3<pages>
                     let fifo = ahGet ps AP_FIFO

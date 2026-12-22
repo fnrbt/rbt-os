@@ -310,6 +310,12 @@ let hdaRingSizeCapOk (raw: int) : bool =
 let hdaDisplayPortValid (port: int) : bool =
     port >= 0 && port < 9
 
+// HDA 1.0a §3.3.1/§3.3.35: GCAP bit 0 (64OK) enables 64-bit DMA addresses;
+// CORB/RIRB/DPLBASE/BDL require 128-byte alignment and non-zero base.
+let hdaDmaWindowOk (addr: int64) (bytes: int) (gcap: int) : bool =
+    addr > 0L && bytes > 0 && (addr &&& 127L) = 0L &&
+    ((gcap &&& 1) <> 0 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))
+
 // Stop CORB, RIRB, and position-buffer DMA engines (safe when controller is disconnected).
 let private hdaStopEngines (d: HdaState) () =
     let cctl = regRd8 d.Bar hdaCorbCtl
@@ -385,6 +391,7 @@ let private hdaSetupCorbRirb (d: HdaState) () =
                     0
                 else
                     regWrDmaHalves d.Bar hdaRirbLo r
+                    hdaW8 d hdaRirbSize 2
                     hdaW16 d hdaRirbWp 0x8000
                     d.RirbRpos <- 0
                     hdaW16 d hdaRintCnt 1
@@ -904,9 +911,12 @@ let stPeriodBytes = bytesI64 audPeriodSize
 let private stBdl (d: HdaState) s = if s = 0 then d.Bdl0 else d.Bdl1
 
 let private stSetup (d: HdaState) (s: int) =
+    let gcap = hdaR16 d hdaGcap
     let bdl = dmaPagesTry 1<pages>
     let ring = dmaPagesTry (audPeriods * 1<pages>)
-    if not (dmaBufValid bdl && dmaBufValid ring) then
+    if not (hdaGcapValid gcap) || not (dmaBufValid bdl && dmaBufValid ring) ||
+       not (hdaDmaWindowOk (dmaRaw (dmaBufDma bdl)) 4096 gcap) ||
+       not (hdaDmaWindowOk (dmaRaw (dmaBufDma ring)) stRingBytes gcap) then
         dmaFree bdl
         dmaFree ring
         false
@@ -1340,7 +1350,9 @@ let private hdaInit (d: HdaState) () =
     d.Oss <- (gcap >>> 12) &&& 0xF
     let corb = dmaPagesTry 1<pages>
     let posBuf = dmaPagesTry 1<pages>
-    if not (dmaBufValid corb && dmaBufValid posBuf) then
+    if not (dmaBufValid corb && dmaBufValid posBuf) ||
+       not (hdaDmaWindowOk (dmaRaw (dmaBufDma corb)) 4096 gcap) ||
+       not (hdaDmaWindowOk (dmaRaw (dmaBufDma posBuf)) 4096 gcap) then
         dmaFree corb
         dmaFree posBuf
         putS "[HDA] FAIL: DMA buffer allocation failed\n"
