@@ -1690,7 +1690,10 @@ let testNestedComponentExecution () =
                 compAliasOuter 0x00uy (Some 0x11uy) 1 0
             ]
             compImportSec [ compImportFunc false "scale" 0 ]
-            compTypeSec [ [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |] ]
+            compTypeSec [
+                [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |]
+                [| 0x40uy; 0x00uy; 0x00uy; 0x7Auy |]
+            ]
             compCanonSec [ compCanonLower 0 [] ]
             compCoreInstSec [
                 compCoreInstFromExports [ ("scale", 0x00uy, 0) ]
@@ -1706,7 +1709,7 @@ let testNestedComponentExecution () =
             compCanonSec [
                 compCanonLift 1 [] 1
                 compCanonLift 2 [] 0
-                compCanonLift 3 [] 0
+                compCanonLift 3 [] 2
             ]
             compStartSec 1 [] 0
             compExportSec [
@@ -4709,8 +4712,12 @@ let testWave7 () =
     check "w7-fv-reject-short-lower" (cabiLowerFlatValue (Some allocW7) memViewW7 mixedVar (CValVariant (0, None)) (Array.zeroCreate 2) 0 = Err Inval)
 
     // --- B. Variant carrying own<R> / borrow<R> / mixed-width payloads across TypedBridge ---
+    // Note (W8): returning borrow<R> is rejected statically at link time (tested in testWave8),
+    // so make_v uses vRetTypeDef (own/num/wide) while take_v keeps borrow<R> parameter coverage.
     let vTypeDef =
         compVariantType [ ("empty", None); ("own", Some [| 0x01uy |]); ("brw", Some [| 0x02uy |]); ("wide", Some [| 0x77uy |]) ]
+    let vRetTypeDef =
+        compVariantType [ ("empty", None); ("own", Some [| 0x01uy |]); ("num", Some [| 0x79uy |]); ("wide", Some [| 0x77uy |]) ]
     let vStrTypeDef =
         compVariantType [ ("none", None); ("code", Some [| 0x79uy |]); ("text", Some [| 0x73uy |]); ("own", Some [| 0x01uy |]) ]
 
@@ -4760,7 +4767,7 @@ let testWave7 () =
                   [| 0x05uy |];
                   opLocalGet 0; opI32Const 2; [| 0x46uy |];
                   [| 0x04uy; 0x40uy |];
-                      opI32Const 128; opLocalGet 1; [| 0xA7uy |]; opCall 1; [| 0x36uy; 0x02uy; 0x08uy |];
+                      opI32Const 128; opLocalGet 1; [| 0xA7uy |]; [| 0x36uy; 0x02uy; 0x08uy |];
                   [| 0x05uy |];
                   opLocalGet 0; opI32Const 3; [| 0x46uy |];
                   [| 0x04uy; 0x40uy |];
@@ -4806,8 +4813,9 @@ let testWave7 () =
                 vTypeDef                                                            // type 3: v
                 vStrTypeDef                                                         // type 4: vstr
                 cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x03uy; 0x00uy; 0x77uy |] ] // type 5: (v)->u64
-                cat [ [| 0x40uy; 0x02uy |]; wasmName "m"; [| 0x79uy |]; wasmName "x"; [| 0x77uy; 0x00uy; 0x03uy |] ] // type 6: (u32,u64)->v
+                vRetTypeDef                                                         // type 6: vret (no borrow)
                 cat [ [| 0x40uy; 0x02uy |]; wasmName "x"; [| 0x04uy |]; wasmName "t"; [| 0x79uy; 0x00uy; 0x79uy |] ] // type 7: (vstr,u32)->u32
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "m"; [| 0x79uy |]; wasmName "x"; [| 0x77uy; 0x00uy; 0x06uy |] ] // type 8: (u32,u64)->vret
             ]
             compCanonSec [
                 compCanonResourceNew 0                                              // coreFunc 0
@@ -4831,7 +4839,7 @@ let testWave7 () =
             compCanonSec [
                 compCanonLift 4 [] 5                                                // compFunc 0: take_v
                 compCanonLift 5 [] 5                                                // compFunc 1: take_v_trap
-                compCanonLift 6 [ compCanonOptMem 0 ] 6                             // compFunc 2: make_v
+                compCanonLift 6 [ compCanonOptMem 0 ] 8                             // compFunc 2: make_v
                 compCanonLift 7 [ compCanonOptMem 0; compCanonOptRealloc 3 ] 7      // compFunc 3: take_vstr
             ]
             compExportSec [
@@ -5019,8 +5027,9 @@ let testWave7 () =
             (callComponentExport lc "test_make_v" [| 1L; 6666L |] 20000 |> function Ok r -> r.ReturnValue = 6666L | _ -> false)
             && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 4L | _ -> false)
             && activeGuestResourceCount hVar = 0)
-        check "w7-var-bridge-ret-borrow-rejected" (
-            callComponentExport lc "test_make_v" [| 2L; 7777L |] 20000 = Err Inval)
+        check "w7-var-bridge-ret-num" (
+            callComponentExport lc "test_make_v" [| 2L; 7777L |] 20000
+            |> function Ok r -> r.ReturnValue = 7777L | _ -> false)
         check "w7-var-bridge-ret-wide" (
             callComponentExport lc "test_make_v" [| 3L; int64 0xFEDCBA9876543210UL |] 20000
             |> function Ok r -> r.ReturnValue = int64 0xFEDCBA9876543210UL | _ -> false)
@@ -5037,47 +5046,21 @@ let testWave7 () =
             (callComponentExport lc "test_take_vstr" [| 3L; 800L; 0L; 12L |] 20000 |> function Ok r -> r.ReturnValue = 812L | _ -> false)
             && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 5L | _ -> false))
 
-    // --- C. Return rejection of list<borrow<R>>, option<borrow<R>>, result<borrow<R>, u32>
-    //        AND result<u32, borrow<R>> (err-branch borrow param + return rejection) across TypedBridge ---
+    // --- C. Static link-time rejection of variant returning borrow<R> (moved from runtime in W8)
+    //        AND result<u32, borrow<R>> (err-branch borrow param + trap unwind) across TypedBridge ---
     let brwCalleeLogic =
         buildWasm
             [ funcType [ i32t ] []                                           // 0: drop
               funcType [ i32t ] [ i32t ]                                     // 1: new / rep
               funcType [ i32t; i32t; i32t; i32t ] [ i32t ]                   // 2: realloc
-              funcType [ i32t ] [ i32t ]                                     // 3: ret_*_brw(b) -> retptr
-              funcType [ i32t; i32t ] [ i32t ] ]                             // 4: take_res_err_brw
+              funcType [ i32t; i32t ] [ i32t ] ]                             // 3: take_res_err_brw
             [ impFunc "r" "drop" 0; impFunc "r" "new" 1; impFunc "r" "rep" 1 ]
-            [ 2; 3; 3; 3; 3; 4; 4 ] 1 1
+            [ 2; 3; 3 ] 1 1
             [ expMem "memory" 0
               expFunc "cabi_realloc" 3
-              expFunc "ret_list_brw" 4
-              expFunc "ret_opt_brw" 5
-              expFunc "ret_res_ok_brw" 6
-              expFunc "ret_res_err_brw" 7
-              expFunc "take_res_err_brw" 8
-              expFunc "take_res_err_brw_trap" 9 ]
+              expFunc "take_res_err_brw" 4
+              expFunc "take_res_err_brw_trap" 5 ]
             [ reallocBody
-              codeBody [] (cat [
-                  opI32Const 64; opLocalGet 0; opI32Store 0;
-                  opI32Const 128; opI32Const 64; opI32Store 0;
-                  opI32Const 128; opI32Const 1; [| 0x36uy; 0x02uy; 0x04uy |];
-                  opI32Const 128
-              ])
-              codeBody [] (cat [
-                  opI32Const 128; opI32Const 1; [| 0x3Auy; 0x00uy; 0x00uy |];
-                  opI32Const 128; opLocalGet 0; [| 0x36uy; 0x02uy; 0x04uy |];
-                  opI32Const 128
-              ])
-              codeBody [] (cat [
-                  opI32Const 128; opI32Const 0; [| 0x3Auy; 0x00uy; 0x00uy |];
-                  opI32Const 128; opLocalGet 0; [| 0x36uy; 0x02uy; 0x04uy |];
-                  opI32Const 128
-              ])
-              codeBody [] (cat [
-                  opI32Const 128; opI32Const 1; [| 0x3Auy; 0x00uy; 0x00uy |];
-                  opI32Const 128; opLocalGet 0; [| 0x36uy; 0x02uy; 0x04uy |];
-                  opI32Const 128
-              ])
               codeBody [] (cat [
                   opLocalGet 0; opI32Eqz;
                   [| 0x04uy; 0x7Fuy |];
@@ -5095,15 +5078,8 @@ let testWave7 () =
             compCoreModSec brwCalleeLogic                                           // coreMod 0
             compTypeSec [
                 [| 0x68uy; 0x00uy |]                                                // type 1: borrow<R>
-                [| 0x70uy; 0x01uy |]                                                // type 2: list<borrow<R>>
-                [| 0x6Buy; 0x01uy |]                                                // type 3: option<borrow<R>>
-                [| 0x6Auy; 0x01uy; 0x01uy; 0x01uy; 0x79uy |]                        // type 4: result<borrow<R>, u32>
-                [| 0x6Auy; 0x01uy; 0x79uy; 0x01uy; 0x01uy |]                        // type 5: result<u32, borrow<R>>
-                cat [ [| 0x40uy; 0x01uy |]; wasmName "b"; [| 0x01uy; 0x00uy; 0x02uy |] ] // type 6
-                cat [ [| 0x40uy; 0x01uy |]; wasmName "b"; [| 0x01uy; 0x00uy; 0x03uy |] ] // type 7
-                cat [ [| 0x40uy; 0x01uy |]; wasmName "b"; [| 0x01uy; 0x00uy; 0x04uy |] ] // type 8
-                cat [ [| 0x40uy; 0x01uy |]; wasmName "b"; [| 0x01uy; 0x00uy; 0x05uy |] ] // type 9
-                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x05uy; 0x00uy; 0x79uy |] ] // type 10
+                [| 0x6Auy; 0x01uy; 0x79uy; 0x01uy; 0x01uy |]                        // type 2: result<u32, borrow<R>>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x02uy; 0x00uy; 0x79uy |] ] // type 3: (result<u32,borrow<R>>)->u32
             ]
             compCanonSec [
                 compCanonResourceNew 0                                              // coreFunc 0
@@ -5119,28 +5095,16 @@ let testWave7 () =
             compAliasSec [
                 compAliasCoreExport 0x02uy 1 "memory"                               // coreMem 0
                 compAliasCoreExport 0x00uy 1 "cabi_realloc"                         // coreFunc 3
-                compAliasCoreExport 0x00uy 1 "ret_list_brw"                         // coreFunc 4
-                compAliasCoreExport 0x00uy 1 "ret_opt_brw"                          // coreFunc 5
-                compAliasCoreExport 0x00uy 1 "ret_res_ok_brw"                       // coreFunc 6
-                compAliasCoreExport 0x00uy 1 "ret_res_err_brw"                      // coreFunc 7
-                compAliasCoreExport 0x00uy 1 "take_res_err_brw"                     // coreFunc 8
-                compAliasCoreExport 0x00uy 1 "take_res_err_brw_trap"                // coreFunc 9
+                compAliasCoreExport 0x00uy 1 "take_res_err_brw"                     // coreFunc 4
+                compAliasCoreExport 0x00uy 1 "take_res_err_brw_trap"                // coreFunc 5
             ]
             compCanonSec [
-                compCanonLift 4 [ compCanonOptMem 0; compCanonOptRealloc 3 ] 6      // compFunc 0
-                compCanonLift 5 [ compCanonOptMem 0 ] 7                             // compFunc 1
-                compCanonLift 6 [ compCanonOptMem 0 ] 8                             // compFunc 2
-                compCanonLift 7 [ compCanonOptMem 0 ] 9                             // compFunc 3
-                compCanonLift 8 [] 10                                               // compFunc 4
-                compCanonLift 9 [] 10                                               // compFunc 5
+                compCanonLift 4 [] 3                                                // compFunc 0
+                compCanonLift 5 [] 3                                                // compFunc 1
             ]
             compExportSec [
-                compExport false "ret_list_brw" 0x01uy 0
-                compExport false "ret_opt_brw" 0x01uy 1
-                compExport false "ret_res_ok_brw" 0x01uy 2
-                compExport false "ret_res_err_brw" 0x01uy 3
-                compExport false "take_res_err_brw" 0x01uy 4
-                compExport false "take_res_err_brw_trap" 0x01uy 5
+                compExport false "take_res_err_brw" 0x01uy 0
+                compExport false "take_res_err_brw_trap" 0x01uy 1
             ]
         ]
 
@@ -5148,39 +5112,26 @@ let testWave7 () =
         buildWasm
             [ funcType [ i32t ] []                                           // 0: drop
               funcType [ i32t ] [ i32t ]                                     // 1: new / rep
-              funcType [ i32t; i32t ] []                                     // 2: ret_*_brw(b, retptr)
-              funcType [ i32t; i32t ] [ i32t ]                               // 3: take_res_err_brw
-              funcType [ i32t ] [ i32t ]                                     // 4: call_ret(val)
-              funcType [ i32t; i32t ] [ i32t ] ]                             // 5: call_take(tag, val)
+              funcType [ i32t; i32t ] [ i32t ] ]                             // 2: take_res_err_brw / call_take
             [ impFunc "r" "drop" 0; impFunc "r" "new" 1; impFunc "r" "rep" 1
-              impFunc "b" "ret_list_brw" 2; impFunc "b" "ret_opt_brw" 2
-              impFunc "b" "ret_res_ok_brw" 2; impFunc "b" "ret_res_err_brw" 2
-              impFunc "b" "take_res_err_brw" 3; impFunc "b" "take_res_err_brw_trap" 3 ]
-            [ 4; 4; 4; 4; 5; 5 ] 0 0
-            [ expFunc "test_ret_list_brw" 9
-              expFunc "test_ret_opt_brw" 10
-              expFunc "test_ret_res_ok_brw" 11
-              expFunc "test_ret_res_err_brw" 12
-              expFunc "test_take_res_err_brw" 13
-              expFunc "test_take_res_err_brw_trap" 14 ]
-            [ codeBody [ (1, i32t) ] (cat [ opLocalGet 0; opCall 1; opLocalTee 1; opI32Const 32; opCall 3; opLocalGet 1; opCall 0; opI32Const 0 ])
-              codeBody [ (1, i32t) ] (cat [ opLocalGet 0; opCall 1; opLocalTee 1; opI32Const 32; opCall 4; opLocalGet 1; opCall 0; opI32Const 0 ])
-              codeBody [ (1, i32t) ] (cat [ opLocalGet 0; opCall 1; opLocalTee 1; opI32Const 32; opCall 5; opLocalGet 1; opCall 0; opI32Const 0 ])
-              codeBody [ (1, i32t) ] (cat [ opLocalGet 0; opCall 1; opLocalTee 1; opI32Const 32; opCall 6; opLocalGet 1; opCall 0; opI32Const 0 ])
-              codeBody [ (2, i32t) ] (cat [
+              impFunc "b" "take_res_err_brw" 2; impFunc "b" "take_res_err_brw_trap" 2 ]
+            [ 2; 2 ] 0 0
+            [ expFunc "test_take_res_err_brw" 5
+              expFunc "test_take_res_err_brw_trap" 6 ]
+            [ codeBody [ (2, i32t) ] (cat [
                   opLocalGet 0; opI32Eqz;
                   [| 0x04uy; 0x7Fuy |];
-                      opI32Const 0; opLocalGet 1; opCall 7;
+                      opI32Const 0; opLocalGet 1; opCall 3;
                   [| 0x05uy |];
                       opLocalGet 1; opCall 1; opLocalSet 2;
-                      opI32Const 1; opLocalGet 2; opCall 7; opLocalSet 3;
+                      opI32Const 1; opLocalGet 2; opCall 3; opLocalSet 3;
                       opLocalGet 2; opCall 0;
                       opLocalGet 3;
                   [| 0x0Buy |]
               ])
               codeBody [ (1, i32t) ] (cat [
                   opLocalGet 1; opCall 1; opLocalSet 2
-                  opI32Const 1; opLocalGet 2; opCall 8
+                  opI32Const 1; opLocalGet 2; opCall 4
               ]) ]
             []
 
@@ -5209,44 +5160,26 @@ let testWave7 () =
             (0x04uy, brwCalleeNested)                                               // nestedComp 0
             compInstSec [ compInstInstantiate 0 [ ("r", 0x03uy, None, 0) ] ]        // compInst 0 (b)
             compAliasSec [
-                compAliasExport 0x01uy 0 "ret_list_brw"                             // compFunc 0
-                compAliasExport 0x01uy 0 "ret_opt_brw"                              // compFunc 1
-                compAliasExport 0x01uy 0 "ret_res_ok_brw"                           // compFunc 2
-                compAliasExport 0x01uy 0 "ret_res_err_brw"                          // compFunc 3
-                compAliasExport 0x01uy 0 "take_res_err_brw"                         // compFunc 4
-                compAliasExport 0x01uy 0 "take_res_err_brw_trap"                    // compFunc 5
+                compAliasExport 0x01uy 0 "take_res_err_brw"                         // compFunc 0
+                compAliasExport 0x01uy 0 "take_res_err_brw_trap"                    // compFunc 1
             ]
             compCanonSec [
-                compCanonLower 0 [ compCanonOptMem 0; compCanonOptRealloc 0 ]       // coreFunc 6
-                compCanonLower 1 [ compCanonOptMem 0 ]                              // coreFunc 7
-                compCanonLower 2 [ compCanonOptMem 0 ]                              // coreFunc 8
-                compCanonLower 3 [ compCanonOptMem 0 ]                              // coreFunc 9
-                compCanonLower 4 []                                                 // coreFunc 10
-                compCanonLower 5 []                                                 // coreFunc 11
+                compCanonLower 0 []                                                 // coreFunc 6
+                compCanonLower 1 []                                                 // coreFunc 7
             ]
             compCoreInstSec [
                 compCoreInstFromExports [
-                    ("ret_list_brw", 0x00uy, 6); ("ret_opt_brw", 0x00uy, 7)
-                    ("ret_res_ok_brw", 0x00uy, 8); ("ret_res_err_brw", 0x00uy, 9)
-                    ("take_res_err_brw", 0x00uy, 10); ("take_res_err_brw_trap", 0x00uy, 11)
+                    ("take_res_err_brw", 0x00uy, 6); ("take_res_err_brw_trap", 0x00uy, 7)
                 ]                                                                   // coreInst 2 (b)
                 compCoreInstInstantiate 1 [ ("r", 1); ("b", 2) ]                    // coreInst 3 (caller)
             ]
             compAliasSec [
-                compAliasCoreExport 0x00uy 3 "test_ret_list_brw"                    // coreFunc 12
-                compAliasCoreExport 0x00uy 3 "test_ret_opt_brw"                     // coreFunc 13
-                compAliasCoreExport 0x00uy 3 "test_ret_res_ok_brw"                  // coreFunc 14
-                compAliasCoreExport 0x00uy 3 "test_ret_res_err_brw"                 // coreFunc 15
-                compAliasCoreExport 0x00uy 3 "test_take_res_err_brw"                // coreFunc 16
-                compAliasCoreExport 0x00uy 3 "test_take_res_err_brw_trap"           // coreFunc 17
+                compAliasCoreExport 0x00uy 3 "test_take_res_err_brw"                // coreFunc 8
+                compAliasCoreExport 0x00uy 3 "test_take_res_err_brw_trap"           // coreFunc 9
             ]
             compExportSec [
-                compExportCoreFunc "test_ret_list_brw" 12
-                compExportCoreFunc "test_ret_opt_brw" 13
-                compExportCoreFunc "test_ret_res_ok_brw" 14
-                compExportCoreFunc "test_ret_res_err_brw" 15
-                compExportCoreFunc "test_take_res_err_brw" 16
-                compExportCoreFunc "test_take_res_err_brw_trap" 17
+                compExportCoreFunc "test_take_res_err_brw" 8
+                compExportCoreFunc "test_take_res_err_brw_trap" 9
                 compExportCoreFunc "dtor_count" 2
             ]
         ]
@@ -5256,34 +5189,12 @@ let testWave7 () =
     | Err e -> check (sprintf "w7-brw-inst (%A)" e) false
     | Ok lc ->
         let oBrw = componentOwnerId lc
-        let checkRetRejected (label: string) (fnName: string) (repVal: int64) =
-            let res = callComponentExport lc fnName [| repVal |] 20000
-            let mutable foundH = 0
-            let mutable foundRT = 0
-            for h = 1 to 32 do
-                for rt = 1 to 8 do
-                    if foundH = 0 && guestResourceRep hBrw oBrw rt h = Ok repVal then
-                        foundH <- h; foundRT <- rt
-            check label (
-                res = Err Inval
-                && foundH > 0
-                && guestResourceBorrowCount hBrw foundH = Ok 0
-                && guestResourceDrop hBrw oBrw foundRT foundH = Ok ())
-
-        checkRetRejected "w7-ret-list-borrow-rejected" "test_ret_list_brw" 101L
-        checkRetRejected "w7-ret-opt-borrow-rejected" "test_ret_opt_brw" 102L
-        checkRetRejected "w7-ret-res-ok-borrow-rejected" "test_ret_res_ok_brw" 103L
-        checkRetRejected "w7-ret-res-err-borrow-rejected" "test_ret_res_err_brw" 104L
-        check "w7-res-err-borrow-all-dropped" (
-            activeGuestResourceCount hBrw = 0
-            && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 4L | _ -> false))
-
         check "w7-res-err-borrow-ok-path" (
             (callComponentExport lc "test_take_res_err_brw" [| 0L; 222L |] 20000 |> function Ok r -> r.ReturnValue = 222L | _ -> false)
             && activeGuestResourceCount hBrw = 0)
         check "w7-res-err-borrow-err-path" (
             (callComponentExport lc "test_take_res_err_brw" [| 1L; 333L |] 20000 |> function Ok r -> r.ReturnValue = 333L | _ -> false)
-            && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 5L | _ -> false)
+            && (callComponentExport lc "dtor_count" [||] 5000 |> function Ok r -> r.ReturnValue = 1L | _ -> false)
             && activeGuestResourceCount hBrw = 0)
         check "w7-res-err-borrow-trap-unwinds" (
             match callComponentExport lc "test_take_res_err_brw_trap" [| 1L; 444L |] 20000 with
@@ -5582,7 +5493,379 @@ let testWave7 () =
             |> function Ok r -> uint64 r.ReturnValue = 0xFFF0000000000000UL | _ -> false)
 
 // ============================================================================
-// 25. Built-in bootProbe ()
+// 25. Wave 8: Static borrow-return rejection, aligned cabiFlatType, large
+//             variants & transferHandlesInValueWithUndo variant-None rejection
+// ============================================================================
+
+let testWave8 () =
+    let compExportCoreFunc (name: string) (idx: int) : byte[] =
+        cat [ [| 0x00uy |]; wasmName name; [| 0x00uy; 0x00uy |]; lebU32 (uint32 idx); [| 0x00uy |] ]
+    let compVariantType (cases: (string * byte[] option) list) : byte[] =
+        let encCase (nm, ptOpt) =
+            match ptOpt with
+            | None -> cat [ wasmName nm; [| 0x00uy; 0x00uy |] ]
+            | Some pt -> cat [ wasmName nm; [| 0x01uy |]; pt; [| 0x00uy |] ]
+        cat ([ [| 0x71uy |]; lebU32 (uint32 cases.Length) ] @ (cases |> List.map encCase))
+    let compRecordType (fields: (string * byte[]) list) : byte[] =
+        let encF (nm, ty) = cat [ wasmName nm; ty ]
+        cat ([ [| 0x72uy |]; lebU32 (uint32 fields.Length) ] @ (fields |> List.map encF))
+    let compTupleType (elems: byte[] list) : byte[] =
+        cat ([ [| 0x6Euy |]; lebU32 (uint32 elems.Length) ] @ elems)
+    let reallocBody =
+        codeBody [ (1, i32t) ] (cat [
+            opI32Const 0; opI32Load 0
+            opLocalGet 2; opI32Const 1; opI32Sub; opI32Add
+            opI32Const 0; opLocalGet 2; opI32Sub; [| 0x71uy |]
+            opLocalTee 4
+            opI32Const 0; opLocalGet 4; opLocalGet 3; opI32Add; opI32Store 0
+            opLocalGet 4
+        ])
+
+    // --- A. cabiHasBorrow direct unit tests (including >272-case variant cursor check) ---
+    check "w8-has-borrow-prims-false" (
+        not (cabiHasBorrow CabiBool)
+        && not (cabiHasBorrow CabiU32)
+        && not (cabiHasBorrow CabiF64)
+        && not (cabiHasBorrow CabiString)
+        && not (cabiHasBorrow (CabiEnum [| "a"; "b" |]))
+        && not (cabiHasBorrow (CabiFlags [| "x"; "y" |])))
+    check "w8-has-borrow-own-false" (
+        not (cabiHasBorrow (CabiOwn 1))
+        && not (cabiHasBorrow (CabiList (CabiOwn 1)))
+        && not (cabiHasBorrow (CabiOption (CabiOwn 1)))
+        && not (cabiHasBorrow (CabiResult (Some (CabiOwn 1), Some (CabiOwn 2))))
+        && not (cabiHasBorrow (CabiTuple [| CabiU32; CabiOwn 1 |]))
+        && not (cabiHasBorrow (CabiRecord [| { Name = "a"; Ty = CabiOwn 1 } |]))
+        && not (cabiHasBorrow (CabiVariant [| { Name = "u"; Payload = None }; { Name = "o"; Payload = Some (CabiOwn 1) } |])))
+    check "w8-has-borrow-compounds-true" (
+        cabiHasBorrow (CabiBorrow 1)
+        && cabiHasBorrow (CabiList (CabiBorrow 1))
+        && cabiHasBorrow (CabiOption (CabiBorrow 1))
+        && cabiHasBorrow (CabiResult (Some (CabiBorrow 1), Some CabiU32))
+        && cabiHasBorrow (CabiResult (Some CabiU32, Some (CabiBorrow 1)))
+        && cabiHasBorrow (CabiTuple [| CabiU32; CabiBorrow 1 |])
+        && cabiHasBorrow (CabiRecord [| { Name = "id"; Ty = CabiU32 }; { Name = "h"; Ty = CabiBorrow 1 } |])
+        && cabiHasBorrow (CabiVariant [| { Name = "u"; Payload = None }; { Name = "b"; Payload = Some (CabiBorrow 1) } |])
+        && cabiHasBorrow (CabiTuple [| CabiU32; CabiOption (CabiRecord [| { Name = "xs"; Ty = CabiList (CabiBorrow 1) } |]) |]))
+
+    let largeVarNoBorrow =
+        CabiVariant (Array.init 300 (fun i -> { Name = sprintf "c%d" i; Payload = Some CabiU32 }))
+    let largeVarTailBorrow =
+        CabiVariant (Array.init 300 (fun i -> { Name = sprintf "c%d" i; Payload = Some (if i = 299 then CabiBorrow 1 else CabiU32) }))
+    check "w8-has-borrow-300-case-no-borrow-false" (not (cabiHasBorrow largeVarNoBorrow))
+    check "w8-has-borrow-300-case-tail-borrow-true" (cabiHasBorrow largeVarTailBorrow)
+
+    let mutable deepNoBorrow = CabiU32
+    for _ = 1 to maxCabiDepth + 1 do
+        deepNoBorrow <- CabiOption deepNoBorrow
+    check "w8-has-borrow-over-depth-fails-closed" (cabiHasBorrow deepNoBorrow)
+
+    // --- B. Static link-time rejection of canon lift / import returning borrow<R> ---
+    let mkLiftBorrowRetComp (extraTypes: byte[] list) (resTypeRef: byte[]) (coreRet: byte list) (opts: byte[] list) =
+        let logicMod =
+            buildWasm
+                [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ]
+                  funcType [ i32t ] coreRet ]
+                [] [ 0; 1 ] 1 1
+                [ expMem "memory" 0; expFunc "cabi_realloc" 0; expFunc "f" 1 ]
+                [ reallocBody; codeBody [] (if coreRet.IsEmpty then [||] else opI32Const 0) ]
+                []
+        let baseIdx = 2 + extraTypes.Length
+        buildComponent [
+            compCoreModSec logicMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"
+                compAliasCoreExport 0x00uy 0 "f"
+            ]
+            compTypeSec (
+                [ compTypeResource i32t None                                          // type 0: R
+                  [| 0x68uy; 0x00uy |] ]                                              // type 1: borrow<R>
+                @ extraTypes
+                @ [ cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy |]; resTypeRef ] ]
+            )
+            compCanonSec [ compCanonLift 1 opts baseIdx ]
+            compExportSec [ compExport false "f" 0x01uy 0 ]
+        ]
+
+    let checkStaticLiftBorrowRejected (label: string) (compBytes: byte[]) =
+        let h = createHost emptyCapabilities
+        check label (match instantiateComponent h compBytes 10000 1 with Err Inval -> true | _ -> false)
+
+    checkStaticLiftBorrowRejected "w8-static-lift-ret-borrow" (
+        mkLiftBorrowRetComp [] [| 0x01uy |] [ i32t ] [])
+    checkStaticLiftBorrowRejected "w8-static-lift-ret-list-borrow" (
+        mkLiftBorrowRetComp [ [| 0x70uy; 0x01uy |] ] [| 0x02uy |] [] [ compCanonOptMem 0 ])
+    checkStaticLiftBorrowRejected "w8-static-lift-ret-opt-borrow" (
+        mkLiftBorrowRetComp [ [| 0x6Buy; 0x01uy |] ] [| 0x02uy |] [] [ compCanonOptMem 0 ])
+    checkStaticLiftBorrowRejected "w8-static-lift-ret-res-ok-borrow" (
+        mkLiftBorrowRetComp [ [| 0x6Auy; 0x01uy; 0x01uy; 0x01uy; 0x79uy |] ] [| 0x02uy |] [] [ compCanonOptMem 0 ])
+    checkStaticLiftBorrowRejected "w8-static-lift-ret-res-err-borrow" (
+        mkLiftBorrowRetComp [ [| 0x6Auy; 0x01uy; 0x79uy; 0x01uy; 0x01uy |] ] [| 0x02uy |] [] [ compCanonOptMem 0 ])
+    checkStaticLiftBorrowRejected "w8-static-lift-ret-var-borrow" (
+        mkLiftBorrowRetComp [ compVariantType [ ("unit", None); ("brw", Some [| 0x01uy |]) ] ] [| 0x02uy |] [] [ compCanonOptMem 0 ])
+    checkStaticLiftBorrowRejected "w8-static-lift-ret-tuple-borrow" (
+        mkLiftBorrowRetComp [ compTupleType [ [| 0x79uy |]; [| 0x01uy |] ] ] [| 0x02uy |] [] [ compCanonOptMem 0 ])
+    checkStaticLiftBorrowRejected "w8-static-lift-ret-record-borrow" (
+        mkLiftBorrowRetComp [ compRecordType [ ("id", [| 0x79uy |]); ("h", [| 0x01uy |]) ] ] [| 0x02uy |] [] [ compCanonOptMem 0 ])
+    checkStaticLiftBorrowRejected "w8-static-lift-ret-deep-borrow" (
+        mkLiftBorrowRetComp
+            [ [| 0x70uy; 0x01uy |]                                                    // 2: list<borrow<R>>
+              compRecordType [ ("xs", [| 0x02uy |]) ]                                 // 3: record { xs }
+              [| 0x6Buy; 0x03uy |]                                                    // 4: option<record>
+              compTupleType [ [| 0x79uy |]; [| 0x04uy |] ] ]                          // 5: tuple<u32, option<record>>
+            [| 0x05uy |] [] [ compCanonOptMem 0 ])
+
+    // Positive control: returning own<R> (and list/option/variant of own<R>) still links cleanly!
+    let liftOwnRetComp =
+        let logicMod =
+            buildWasm [ funcType [ i32t ] [ i32t ] ] [] [ 0 ] 0 0
+                [ expFunc "f" 0 ] [ codeBody [] (opLocalGet 0) ] []
+        buildComponent [
+            compCoreModSec logicMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "f" ]
+            compTypeSec [
+                compTypeResource i32t None                                            // type 0: R
+                [| 0x69uy; 0x00uy |]                                                  // type 1: own<R>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x01uy |] ]
+            ]
+            compCanonSec [ compCanonLift 0 [] 2 ]
+            compExportSec [ compExport false "f" 0x01uy 0 ]
+        ]
+    check "w8-static-lift-ret-own-allowed" (
+        let h = createHost emptyCapabilities
+        match instantiateComponent h liftOwnRetComp 10000 1 with Ok _ -> true | Err _ -> false)
+
+    // Importing a host function typed as returning borrow<R> (to feed canon lower) fails closed at link time!
+    let impBorrowLowerComp =
+        buildComponent [
+            compTypeSec [
+                compTypeResource i32t None                                            // type 0: R
+                [| 0x68uy; 0x00uy |]                                                  // type 1: borrow<R>
+                cat [ [| 0x40uy; 0x00uy; 0x00uy; 0x01uy |] ]                          // type 2: () -> borrow<R>
+            ]
+            compImportSec [ compImportFunc false "wasi:random/random#get-random-u64" 2 ]
+            compCanonSec [ compCanonLower 0 [] ]
+        ]
+    check "w8-static-import-lower-ret-borrow-rejected" (
+        let h = createHost { emptyCapabilities with Rng = Some (deterministicRng 1UL) }
+        match instantiateComponent h impBorrowLowerComp 10000 1 with Err Inval -> true | _ -> false)
+
+    // --- C. Aligned cabiFlatType: nested option/result/variant inside tuple/record + large variants ---
+    check "w8-flat-tuple-opt-u64-u32" (
+        cabiFlatType (CabiTuple [| CabiOption CabiU64; CabiU32 |]) = Ok [| 0x7Fuy; 0x7Euy; 0x7Fuy |])
+    check "w8-flat-tuple-opt-f32-f64" (
+        cabiFlatType (CabiTuple [| CabiOption CabiF32; CabiF64 |]) = Ok [| 0x7Fuy; 0x7Duy; 0x7Cuy |])
+    check "w8-flat-tuple-res-f32-f64-u32" (
+        cabiFlatType (CabiTuple [| CabiResult (Some CabiF32, Some CabiF64); CabiU32 |]) = Ok [| 0x7Fuy; 0x7Euy; 0x7Fuy |])
+    check "w8-flat-tuple-res-wide-u32" (
+        cabiFlatType (CabiTuple [| CabiResult (Some CabiU32, Some (CabiTuple [| CabiU32; CabiU32 |])); CabiU32 |]) =
+            Ok [| 0x7Fuy; 0x7Fuy; 0x7Fuy; 0x7Fuy |])
+    check "w8-flat-tuple-unit-variant-u32" (
+        cabiFlatType (CabiTuple [| CabiVariant [| { Name = "a"; Payload = None }; { Name = "b"; Payload = None } |]; CabiU32 |]) =
+            Ok [| 0x7Fuy; 0x7Fuy |])
+    check "w8-flat-tuple-unit-result-u32" (
+        cabiFlatType (CabiTuple [| CabiResult (None, None); CabiU32 |]) = Ok [| 0x7Fuy; 0x7Fuy |])
+    check "w8-flat-tuple-single-variant" (
+        cabiFlatType (CabiTuple [| CabiVariant [| { Name = "a"; Payload = None }; { Name = "b"; Payload = Some CabiU64 } |] |]) =
+            Ok [| 0x7Fuy; 0x7Euy |])
+
+    let nestedRecTy =
+        CabiRecord [|
+            { Name = "a"; Ty = CabiOption CabiU64 }
+            { Name = "b"; Ty = CabiVariant [| { Name = "x"; Payload = None }; { Name = "y"; Payload = Some (CabiTuple [| CabiF32; CabiF64 |]) } |] }
+            { Name = "c"; Ty = CabiU32 }
+        |]
+    check "w8-flat-record-nested-opt-var" (
+        cabiFlatType nestedRecTy = Ok [| 0x7Fuy; 0x7Euy; 0x7Fuy; 0x7Duy; 0x7Cuy; 0x7Fuy |])
+
+    // Exact-size flat lower+lift round-trips (no extra slack slots!)
+    let memW8 = Array.zeroCreate<byte> 4096
+    let bumpW8 = match createCabiBump 64 2048 memW8.Length with Ok b -> b | Err e -> failwith (sprintf "bumpW8: %A" e)
+    let allocW8 = cabiAllocOfBump bumpW8
+    let memViewW8 = Some (struct (memW8, memW8.Length))
+
+    let checkExactFlatRT (label: string) (ty: CabiType) (v: CabiVal) =
+        match cabiFlatType ty with
+        | Err _ -> check label false
+        | Ok ft ->
+            let buf = Array.create ft.Length 0x5A5A5A5AL
+            match cabiLowerFlatValue (Some allocW8) memViewW8 ty v buf 0 with
+            | Ok endL when endL = ft.Length ->
+                match cabiLiftFlatValue memViewW8 ty buf 0 with
+                | Ok (struct (lv, endR)) when endR = ft.Length -> check label (lv = v)
+                | _ -> check label false
+            | _ -> check label false
+
+    checkExactFlatRT "w8-rt-tuple-opt-u64-some"
+        (CabiTuple [| CabiOption CabiU64; CabiU32 |])
+        (CValTuple [| CValOption (Some (CValU64 0x0123456789ABCDEFUL)); CValU32 42u |])
+    checkExactFlatRT "w8-rt-tuple-opt-u64-none"
+        (CabiTuple [| CabiOption CabiU64; CabiU32 |])
+        (CValTuple [| CValOption None; CValU32 99u |])
+    checkExactFlatRT "w8-rt-tuple-res-nested-ok"
+        (CabiTuple [| CabiResult (Some CabiF32, Some (CabiTuple [| CabiU32; CabiU64 |])); CabiF64 |])
+        (CValTuple [| CValResultOk (Some (CValF32 0x3FC00000u)); CValF64 0x400921FB54442D18UL |])
+    checkExactFlatRT "w8-rt-tuple-res-nested-err"
+        (CabiTuple [| CabiResult (Some CabiF32, Some (CabiTuple [| CabiU32; CabiU64 |])); CabiF64 |])
+        (CValTuple [| CValResultErr (Some (CValTuple [| CValU32 7u; CValU64 0xDEADBEEFCAFEBABEUL |])); CValF64 0x3FF0000000000000UL |])
+    checkExactFlatRT "w8-rt-record-nested-var-none"
+        nestedRecTy
+        (CValRecord [|
+            { Name = "a"; Value = CValOption None }
+            { Name = "b"; Value = CValVariant (0, None) }
+            { Name = "c"; Value = CValU32 123u }
+        |])
+    checkExactFlatRT "w8-rt-record-nested-var-pair"
+        nestedRecTy
+        (CValRecord [|
+            { Name = "a"; Value = CValOption (Some (CValU64 77UL)) }
+            { Name = "b"; Value = CValVariant (1, Some (CValTuple [| CValF32 0x40400000u; CValF64 0x4014000000000000UL |])) }
+            { Name = "c"; Value = CValU32 456u }
+        |])
+
+    // Large CabiVariant (lifting the 63-case cap up to maxCabiVariantCases)
+    let mkLargeVar (n: int) (mkPayload: int -> CabiType option) =
+        CabiVariant (Array.init n (fun i -> { Name = sprintf "k%d" i; Payload = mkPayload i }))
+
+    let var64 =
+        mkLargeVar 64 (fun i ->
+            if i % 4 = 0 then Some CabiF32
+            elif i % 4 = 1 then Some CabiF64
+            elif i % 4 = 2 then Some (CabiTuple [| CabiU32; CabiU64 |])
+            else Some CabiU32)
+    check "w8-flat-variant-64-cases" (cabiFlatType var64 = Ok [| 0x7Fuy; 0x7Euy; 0x7Euy |])
+    check "w8-flat-variant-256-cases" (
+        cabiFlatType (mkLargeVar 256 (fun i -> Some (if i = 255 then CabiF64 else CabiU32))) = Ok [| 0x7Fuy; 0x7Euy |])
+    check "w8-flat-variant-512-cases" (
+        cabiFlatType (mkLargeVar 512 (fun i -> if i = 0 then Some CabiF32 elif i = 511 then Some CabiU32 else Some CabiF32)) = Ok [| 0x7Fuy; 0x7Fuy |])
+    check "w8-flat-variant-max-cases" (
+        cabiFlatType (mkLargeVar maxCabiVariantCases (fun i -> if i = 1 then Some CabiF32 elif i = maxCabiVariantCases - 1 then Some CabiU64 else None)) =
+            Ok [| 0x7Fuy; 0x7Euy |])
+    check "w8-flat-variant-over-max-rejected" (
+        cabiFlatType (mkLargeVar (maxCabiVariantCases + 1) (fun _ -> None)) = Err Inval)
+
+    let var100 =
+        mkLargeVar 100 (fun i ->
+            if i = 0 then None
+            elif i = 99 then Some CabiU64
+            else Some CabiU32)
+    checkExactFlatRT "w8-rt-variant-100-unit" var100 (CValVariant (0, None))
+    checkExactFlatRT "w8-rt-variant-100-mid" var100 (CValVariant (75, Some (CValU32 0xCAFEBABEu)))
+    checkExactFlatRT "w8-rt-variant-100-last" var100 (CValVariant (99, Some (CValU64 0x1122334455667788UL)))
+
+    // Flat tuple length cap still enforced cleanly (32 * 5 > 128)
+    let hugeTuple = CabiTuple (Array.create 32 (CabiTuple [| CabiU32; CabiU32; CabiU32; CabiU32; CabiU32 |]))
+    check "w8-flat-tuple-over-128-overflow" (cabiFlatType hugeTuple = Err Overflow)
+
+    // Real component binary signature validation: tuple<option<u64>, u32> MUST match [i32; i64; i32] -> i64
+    let mkNestedTupleSigComp (paramTypes: byte list) =
+        let m =
+            buildWasm [ funcType paramTypes [ i64t ] ] [] [ 0 ] 0 0
+                [ expFunc "f" 0 ] [ codeBody [] (opLocalGet 1) ] []
+        buildComponent [
+            compCoreModSec m
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "f" ]
+            compTypeSec [
+                [| 0x6Buy; 0x77uy |]                                                  // type 0: option<u64>
+                compTupleType [ [| 0x00uy |]; [| 0x79uy |] ]                          // type 1: tuple<option<u64>, u32>
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "t"; [| 0x01uy; 0x00uy; 0x77uy |] ]
+            ]
+            compCanonSec [ compCanonLift 0 [] 2 ]
+            compExportSec [ compExport false "f" 0x01uy 0 ]
+        ]
+    check "w8-comp-sig-nested-opt-exact-ok" (
+        let h = createHost emptyCapabilities
+        match instantiateComponent h (mkNestedTupleSigComp [ i32t; i64t; i32t ]) 10000 1 with
+        | Ok lc ->
+            (callComponentExportTyped lc "f"
+                [| CValTuple [| CValOption (Some (CValU64 0x0102030405060708UL)); CValU32 9u |] |] 5000) =
+                Ok (Some (CValU64 0x0102030405060708UL))
+        | Err _ -> false)
+    check "w8-comp-sig-nested-opt-wrong-rejected" (
+        let h = createHost emptyCapabilities
+        match instantiateComponent h (mkNestedTupleSigComp [ i32t; i32t; i32t ]) 10000 1 with Err Inval -> true | _ -> false)
+
+    // --- D. transferHandlesInValueWithUndo early rejection for CValVariant (ci, None) when payload is Some _ ---
+    let varNoneComp =
+        let logicMod =
+            buildWasm
+                [ funcType [ i32t ] []                                                // 0: drop
+                  funcType [ i32t ] [ i32t ]                                          // 1: new / rep
+                  funcType [ i32t; i32t; i32t ] [ i32t ] ]                            // 2: take(own, tag, payload) -> rep
+                [ impFunc "r" "drop" 0; impFunc "r" "new" 1; impFunc "r" "rep" 1 ]
+                [ 2 ] 0 0
+                [ expFunc "take" 3 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opLocalGet 0; opCall 2; opLocalSet 3
+                      opLocalGet 0; opCall 0
+                      opLocalGet 1;
+                      [| 0x04uy; 0x40uy |];
+                          opLocalGet 2; opCall 0
+                      [| 0x0Buy |]
+                      opLocalGet 3
+                  ]) ]
+                []
+        buildComponent [
+            compTypeSec [
+                compTypeResource i32t None                                            // type 0: R
+                [| 0x69uy; 0x00uy |]                                                  // type 1: own<R>
+                compVariantType [ ("empty", None); ("own", Some [| 0x01uy |]) ]       // type 2: v
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x01uy |]; wasmName "b"; [| 0x02uy; 0x00uy; 0x79uy |] ]
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                                // coreFunc 0
+                compCanonResourceDrop 0                                               // coreFunc 1
+                compCanonResourceRep 0                                                // coreFunc 2
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("drop", 0x00uy, 1); ("new", 0x00uy, 0); ("rep", 0x00uy, 2) ]
+            ]
+            compCoreModSec logicMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("r", 0) ] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 1 "take" ]                      // coreFunc 3
+            compCanonSec [ compCanonLift 3 [] 3 ]
+            compExportSec [ compExport false "take" 0x01uy 0 ]
+        ]
+    let hVN = createHost emptyCapabilities
+    match instantiateComponent hVN varNoneComp 20000 1 with
+    | Err e -> check (sprintf "w8-var-none-inst (%A)" e) false
+    | Ok lc ->
+        // Component type 0 (first resource allocated on hVN) gets ResourceTypeId = 1.
+        // Passing a live own<R> in param 0 guarantees param 0 transfers cleanly and that
+        // Err Inval comes strictly from transferHandlesInValueWithUndo rejecting param 1
+        // (and atomically rolling back param 0's transfer!).
+        let liveH = match guestResourceNew hVN 0 1 7777L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w8-xfer-var-none-on-some-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValVariant (1, None) |] 5000 = Err Inval
+            && guestResourceRep hVN 0 1 liveH = Ok 7777L)
+        check "w8-xfer-var-oob-none-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValVariant (2, None) |] 5000 = Err Inval
+            && guestResourceRep hVN 0 1 liveH = Ok 7777L)
+        check "w8-xfer-var-neg-none-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValVariant (-1, None) |] 5000 = Err Inval
+            && guestResourceRep hVN 0 1 liveH = Ok 7777L)
+        check "w8-xfer-var-unit-none-ok" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValVariant (0, None) |] 5000 = Ok (Some (CValU32 7777u))
+            && activeGuestResourceCount hVN = 0)
+        // Also verify payload-less variant passed inside a single-arg call returning Err Inval directly
+        let liveH2 = match guestResourceNew hVN 0 1 8888L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w8-xfer-var-none-rollback-clean" (
+            liveH2 > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH2; CValVariant (1, None) |] 5000 = Err Inval
+            && guestResourceRep hVN 0 1 liveH2 = Ok 8888L
+            && guestResourceDrop hVN 0 1 liveH2 = Ok ()
+            && activeGuestResourceCount hVN = 0)
+
+// ============================================================================
+// 26. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -5613,6 +5896,7 @@ testWave5Floats ()
 testWave5OwnBorrow ()
 testWave6 ()
 testWave7 ()
+testWave8 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed

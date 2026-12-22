@@ -6168,9 +6168,82 @@ let cabiHasHandle (ty: CabiType) : bool =
             | _ -> ()
     found
 
+type private BorrowScan =
+    | BsType of ty: CabiType * depth: int
+    | BsVariant of cases: CabiCase[] * nextIdx: int * depth: int
+
+/// Returns true if `ty` contains any `borrow<T>` handle anywhere inside it.
+/// Fails closed by returning true on depth or work-stack overflow. Uses an index
+/// cursor for `CabiVariant` so large variants up to `maxCabiVariantCases` scan
+/// in O(depth) stack space without false-positive overflow. Iterative.
+let cabiHasBorrow (ty: CabiType) : bool =
+    let maxW = maxCabiDepth * 32 + 16
+    let work = Array.zeroCreate<BorrowScan> maxW
+    let mutable wp = 0
+    let mutable found = false
+    work.[0] <- BsType (ty, 0)
+    wp <- 1
+    while wp > 0 && not found do
+        wp <- wp - 1
+        match work.[wp] with
+        | BsVariant (cases, startIdx, d) ->
+            let mutable ni = startIdx
+            while ni < cases.Length && cases.[ni].Payload.IsNone do
+                ni <- ni + 1
+            if ni < cases.Length then
+                if wp + 2 > maxW then found <- true
+                else
+                    if ni + 1 < cases.Length then
+                        work.[wp] <- BsVariant (cases, ni + 1, d); wp <- wp + 1
+                    match cases.[ni].Payload with
+                    | Some pt -> work.[wp] <- BsType (pt, d + 1); wp <- wp + 1
+                    | None -> ()
+        | BsType (t, d) ->
+            if d > maxCabiDepth then found <- true
+            else
+                match t with
+                | CabiBorrow _ -> found <- true
+                | CabiList inner ->
+                    if wp >= maxW then found <- true
+                    else work.[wp] <- BsType (inner, d + 1); wp <- wp + 1
+                | CabiOption inner ->
+                    if wp >= maxW then found <- true
+                    else work.[wp] <- BsType (inner, d + 1); wp <- wp + 1
+                | CabiResult (okT, errT) ->
+                    match okT with
+                    | Some ot ->
+                        if wp >= maxW then found <- true
+                        else work.[wp] <- BsType (ot, d + 1); wp <- wp + 1
+                    | None -> ()
+                    match errT with
+                    | Some et ->
+                        if not found then
+                            if wp >= maxW then found <- true
+                            else work.[wp] <- BsType (et, d + 1); wp <- wp + 1
+                    | None -> ()
+                | CabiTuple elems ->
+                    for i = 0 to elems.Length - 1 do
+                        if not found then
+                            if wp >= maxW then found <- true
+                            else work.[wp] <- BsType (elems.[i], d + 1); wp <- wp + 1
+                | CabiRecord fields ->
+                    for i = 0 to fields.Length - 1 do
+                        if not found then
+                            if wp >= maxW then found <- true
+                            else work.[wp] <- BsType (fields.[i].Ty, d + 1); wp <- wp + 1
+                | CabiVariant cases ->
+                    if wp >= maxW then found <- true
+                    else work.[wp] <- BsVariant (cases, 0, d); wp <- wp + 1
+                | _ -> ()
+    found
+
 type private FlatWork =
     | FwType of ty: CabiType * depth: int
-    | FwJoin of count: int
+    | FwJoinFold
+    | FwJoinNext of cases: CabiCase[] * nextIdx: int * depth: int
+    | FwConcatFold
+    | FwConcatTuple of elems: CabiType[] * nextIdx: int * depth: int
+    | FwConcatRecord of fields: CabiField[] * nextIdx: int * depth: int
 
 let private joinFlatValType (a: byte) (b: byte) : byte =
     if a = 0uy then b
@@ -6179,11 +6252,30 @@ let private joinFlatValType (a: byte) (b: byte) : byte =
     elif (a = 0x7Fuy && b = 0x7Duy) || (a = 0x7Duy && b = 0x7Fuy) then 0x7Fuy
     else 0x7Euy
 
+/// Fold a single branch payload flat signature into `acc` (where `acc.[0] = 0x7Fuy`
+/// is the leading i32 discriminant and `acc.[1..]` are accumulated payload slots).
+/// Mutates `acc` in place when `sub.Length <= acc.Length - 1` so large variants up
+/// to `maxCabiVariantCases` allocate O(1) times.
+let private joinFlatPayloadInPlace (acc: byte[]) (sub: byte[]) : byte[] =
+    let accPLen = acc.Length - 1
+    let out =
+        if sub.Length <= accPLen then acc
+        else
+            let grown = Array.zeroCreate<byte> (1 + sub.Length)
+            copyBytes acc 0 grown 0 acc.Length
+            grown
+    for j = 0 to sub.Length - 1 do
+        out.[1 + j] <- joinFlatValType out.[1 + j] sub.[j]
+    out
+
 /// Compute core Wasm flattened representation of `ty`
 /// (0x7F=i32, 0x7E=i64, 0x7D=f32, 0x7C=f64)
-/// iteratively (zero host recursion, bounded by maxCabiDepth).
+/// iteratively in O(depth) stack space (zero host recursion, bounded by
+/// maxCabiDepth and maxCabiVariantCases). Supports nested option/result/variant
+/// inside tuples and records identically to cabiLiftFlatValue/cabiLowerFlatValue.
 let cabiFlatType (ty: CabiType) : WasiResult<byte[]> =
     let maxW = maxCabiDepth * 4 + 32
+    let maxFlatLen = 128
     let work = Array.zeroCreate<FlatWork> maxW
     let res = Array.zeroCreate<byte[]> maxW
     let mutable wp = 0
@@ -6194,23 +6286,52 @@ let cabiFlatType (ty: CabiType) : WasiResult<byte[]> =
     while wp > 0 && err.IsNone do
         wp <- wp - 1
         match work.[wp] with
-        | FwJoin cnt ->
-            if rp < cnt then err <- Some Inval
+        | FwJoinFold ->
+            if rp < 2 then err <- Some Inval
             else
-                let mutable maxLen = 0
-                for k = rp - cnt to rp - 1 do
-                    if res.[k].Length > maxLen then maxLen <- res.[k].Length
-                let joined = Array.zeroCreate<byte> (1 + maxLen)
-                joined.[0] <- 0x7Fuy // leading i32 discriminant
-                for k = rp - cnt to rp - 1 do
-                    let sub = res.[k]
-                    for j = 0 to sub.Length - 1 do
-                        joined.[1 + j] <- joinFlatValType joined.[1 + j] sub.[j]
-                for j = 1 to maxLen do
-                    if joined.[j] = 0uy then joined.[j] <- 0x7Fuy
-                rp <- rp - cnt
-                res.[rp] <- joined
-                rp <- rp + 1
+                let sub = res.[rp - 1]
+                let acc = res.[rp - 2]
+                res.[rp - 2] <- joinFlatPayloadInPlace acc sub
+                rp <- rp - 1
+        | FwJoinNext (cases, startIdx, d) ->
+            let mutable nextIdx = startIdx
+            while nextIdx < cases.Length && cases.[nextIdx].Payload.IsNone do
+                nextIdx <- nextIdx + 1
+            if nextIdx < cases.Length then
+                if wp + 3 > maxW then err <- Some Overflow
+                else
+                    if nextIdx + 1 < cases.Length then
+                        work.[wp] <- FwJoinNext (cases, nextIdx + 1, d); wp <- wp + 1
+                    work.[wp] <- FwJoinFold; wp <- wp + 1
+                    match cases.[nextIdx].Payload with
+                    | Some pt -> work.[wp] <- FwType (pt, d + 1); wp <- wp + 1
+                    | None -> err <- Some Inval
+        | FwConcatFold ->
+            if rp < 2 then err <- Some Inval
+            else
+                let sub = res.[rp - 1]
+                let acc = res.[rp - 2]
+                if acc.Length + sub.Length > maxFlatLen then err <- Some Overflow
+                else
+                    let merged = Array.zeroCreate<byte> (acc.Length + sub.Length)
+                    if acc.Length > 0 then copyBytes acc 0 merged 0 acc.Length
+                    if sub.Length > 0 then copyBytes sub 0 merged acc.Length sub.Length
+                    res.[rp - 2] <- merged
+                    rp <- rp - 1
+        | FwConcatTuple (elems, idx, d) ->
+            if wp + 3 > maxW then err <- Some Overflow
+            else
+                if idx + 1 < elems.Length then
+                    work.[wp] <- FwConcatTuple (elems, idx + 1, d); wp <- wp + 1
+                work.[wp] <- FwConcatFold; wp <- wp + 1
+                work.[wp] <- FwType (elems.[idx], d + 1); wp <- wp + 1
+        | FwConcatRecord (fields, idx, d) ->
+            if wp + 3 > maxW then err <- Some Overflow
+            else
+                if idx + 1 < fields.Length then
+                    work.[wp] <- FwConcatRecord (fields, idx + 1, d); wp <- wp + 1
+                work.[wp] <- FwConcatFold; wp <- wp + 1
+                work.[wp] <- FwType (fields.[idx].Ty, d + 1); wp <- wp + 1
         | FwType (t, d) ->
             if d > maxCabiDepth then err <- Some Inval
             elif rp >= maxW then err <- Some Overflow
@@ -6234,150 +6355,64 @@ let cabiFlatType (ty: CabiType) : WasiResult<byte[]> =
                 | CabiOption inner ->
                     if wp + 2 > maxW then err <- Some Overflow
                     else
-                        work.[wp] <- FwJoin 1; wp <- wp + 1
+                        res.[rp] <- [| 0x7Fuy |]; rp <- rp + 1
+                        work.[wp] <- FwJoinFold; wp <- wp + 1
                         work.[wp] <- FwType (inner, d + 1); wp <- wp + 1
                 | CabiResult (okT, errT) ->
-                    let cnt = (if okT.IsSome then 1 else 0) + (if errT.IsSome then 1 else 0)
-                    if cnt = 0 then
+                    match okT, errT with
+                    | None, None ->
                         res.[rp] <- [| 0x7Fuy |]; rp <- rp + 1
-                    elif wp + 1 + cnt > maxW then err <- Some Overflow
-                    else
-                        work.[wp] <- FwJoin cnt; wp <- wp + 1
-                        match errT with
-                        | Some et -> work.[wp] <- FwType (et, d + 1); wp <- wp + 1
-                        | None -> ()
-                        match okT with
-                        | Some ot -> work.[wp] <- FwType (ot, d + 1); wp <- wp + 1
-                        | None -> ()
+                    | Some ot, None ->
+                        if wp + 2 > maxW then err <- Some Overflow
+                        else
+                            res.[rp] <- [| 0x7Fuy |]; rp <- rp + 1
+                            work.[wp] <- FwJoinFold; wp <- wp + 1
+                            work.[wp] <- FwType (ot, d + 1); wp <- wp + 1
+                    | None, Some et ->
+                        if wp + 2 > maxW then err <- Some Overflow
+                        else
+                            res.[rp] <- [| 0x7Fuy |]; rp <- rp + 1
+                            work.[wp] <- FwJoinFold; wp <- wp + 1
+                            work.[wp] <- FwType (et, d + 1); wp <- wp + 1
+                    | Some ot, Some et ->
+                        if wp + 4 > maxW then err <- Some Overflow
+                        else
+                            res.[rp] <- [| 0x7Fuy |]; rp <- rp + 1
+                            work.[wp] <- FwJoinFold; wp <- wp + 1
+                            work.[wp] <- FwType (et, d + 1); wp <- wp + 1
+                            work.[wp] <- FwJoinFold; wp <- wp + 1
+                            work.[wp] <- FwType (ot, d + 1); wp <- wp + 1
                 | CabiVariant cases ->
                     if cases.Length = 0 || cases.Length > maxCabiVariantCases then err <- Some Inval
                     else
-                        let mutable cnt = 0
-                        for i = 0 to cases.Length - 1 do
-                            if cases.[i].Payload.IsSome then cnt <- cnt + 1
-                        if cnt = 0 then res.[rp] <- [| 0x7Fuy |]; rp <- rp + 1
-                        elif wp + 1 + cnt > maxW then err <- Some Overflow
+                        let mutable firstIdx = 0
+                        while firstIdx < cases.Length && cases.[firstIdx].Payload.IsNone do
+                            firstIdx <- firstIdx + 1
+                        if firstIdx >= cases.Length then
+                            res.[rp] <- [| 0x7Fuy |]; rp <- rp + 1
+                        elif wp + 3 > maxW then err <- Some Overflow
                         else
-                            work.[wp] <- FwJoin cnt; wp <- wp + 1
-                            for i = cases.Length - 1 downto 0 do
-                                match cases.[i].Payload with
-                                | Some pt -> work.[wp] <- FwType (pt, d + 1); wp <- wp + 1
-                                | None -> ()
+                            res.[rp] <- [| 0x7Fuy |]; rp <- rp + 1
+                            if firstIdx + 1 < cases.Length then
+                                work.[wp] <- FwJoinNext (cases, firstIdx + 1, d); wp <- wp + 1
+                            work.[wp] <- FwJoinFold; wp <- wp + 1
+                            match cases.[firstIdx].Payload with
+                            | Some pt -> work.[wp] <- FwType (pt, d + 1); wp <- wp + 1
+                            | None -> err <- Some Inval
                 | CabiTuple elems ->
                     if elems.Length = 0 || elems.Length > maxCabiRecordFields then err <- Some Inval
-                    elif wp + elems.Length > maxW then err <- Some Overflow
+                    elif wp + 2 > maxW then err <- Some Overflow
                     else
-                        // Compute flat tuple directly with a local loop for nested scalar/flat elements
-                        let buf = Array.zeroCreate<byte> 128
-                        let mutable bl = 0
-                        let subStack = Array.zeroCreate<CabiType> maxW
-                        let subDepth = Array.zeroCreate<int> maxW
-                        let mutable sp = 0
-                        for i = elems.Length - 1 downto 0 do
-                            subStack.[sp] <- elems.[i]; subDepth.[sp] <- d + 1; sp <- sp + 1
-                        while sp > 0 && err.IsNone do
-                            sp <- sp - 1
-                            let st = subStack.[sp]
-                            let sd = subDepth.[sp]
-                            if sd > maxCabiDepth then err <- Some Inval
-                            else
-                                match st with
-                                | CabiTuple se ->
-                                    if se.Length = 0 || se.Length > maxCabiRecordFields || sp + se.Length > maxW then err <- Some Inval
-                                    else
-                                        for k = se.Length - 1 downto 0 do
-                                            subStack.[sp] <- se.[k]; subDepth.[sp] <- sd + 1; sp <- sp + 1
-                                | CabiRecord sf ->
-                                    if sf.Length = 0 || sf.Length > maxCabiRecordFields || sp + sf.Length > maxW then err <- Some Inval
-                                    else
-                                        for k = sf.Length - 1 downto 0 do
-                                            subStack.[sp] <- sf.[k].Ty; subDepth.[sp] <- sd + 1; sp <- sp + 1
-                                | CabiBool | CabiU8 | CabiS8 | CabiU16 | CabiS16
-                                | CabiU32 | CabiS32 | CabiChar | CabiEnum _ | CabiOwn _ | CabiBorrow _ ->
-                                    if bl >= buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Fuy; bl <- bl + 1
-                                | CabiU64 | CabiS64 ->
-                                    if bl >= buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Euy; bl <- bl + 1
-                                | CabiF32 ->
-                                    if bl >= buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Duy; bl <- bl + 1
-                                | CabiF64 ->
-                                    if bl >= buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Cuy; bl <- bl + 1
-                                | CabiFlags labels ->
-                                    if labels.Length <= 0 || labels.Length > maxCabiFlags then err <- Some Inval
-                                    elif labels.Length <= 32 then
-                                        if bl >= buf.Length then err <- Some Overflow
-                                        else buf.[bl] <- 0x7Fuy; bl <- bl + 1
-                                    else
-                                        if bl + 2 > buf.Length then err <- Some Overflow
-                                        else buf.[bl] <- 0x7Fuy; buf.[bl + 1] <- 0x7Fuy; bl <- bl + 2
-                                | CabiString | CabiList _ ->
-                                    if bl + 2 > buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Fuy; buf.[bl + 1] <- 0x7Fuy; bl <- bl + 2
-                                | _ ->
-                                    // For option/result/variant inside tuple, force conservative retptr (>1 flat)
-                                    if bl + 2 > buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Fuy; buf.[bl + 1] <- 0x7Fuy; bl <- bl + 2
-                        if err.IsNone then
-                            res.[rp] <- sliceBytes buf 0 bl; rp <- rp + 1
+                        if elems.Length > 1 then
+                            work.[wp] <- FwConcatTuple (elems, 1, d); wp <- wp + 1
+                        work.[wp] <- FwType (elems.[0], d + 1); wp <- wp + 1
                 | CabiRecord fields ->
                     if fields.Length = 0 || fields.Length > maxCabiRecordFields then err <- Some Inval
+                    elif wp + 2 > maxW then err <- Some Overflow
                     else
-                        let buf = Array.zeroCreate<byte> 128
-                        let mutable bl = 0
-                        let subStack = Array.zeroCreate<CabiType> maxW
-                        let subDepth = Array.zeroCreate<int> maxW
-                        let mutable sp = 0
-                        for i = fields.Length - 1 downto 0 do
-                            subStack.[sp] <- fields.[i].Ty; subDepth.[sp] <- d + 1; sp <- sp + 1
-                        while sp > 0 && err.IsNone do
-                            sp <- sp - 1
-                            let st = subStack.[sp]
-                            let sd = subDepth.[sp]
-                            if sd > maxCabiDepth then err <- Some Inval
-                            else
-                                match st with
-                                | CabiTuple se ->
-                                    if se.Length = 0 || se.Length > maxCabiRecordFields || sp + se.Length > maxW then err <- Some Inval
-                                    else
-                                        for k = se.Length - 1 downto 0 do
-                                            subStack.[sp] <- se.[k]; subDepth.[sp] <- sd + 1; sp <- sp + 1
-                                | CabiRecord sf ->
-                                    if sf.Length = 0 || sf.Length > maxCabiRecordFields || sp + sf.Length > maxW then err <- Some Inval
-                                    else
-                                        for k = sf.Length - 1 downto 0 do
-                                            subStack.[sp] <- sf.[k].Ty; subDepth.[sp] <- sd + 1; sp <- sp + 1
-                                | CabiBool | CabiU8 | CabiS8 | CabiU16 | CabiS16
-                                | CabiU32 | CabiS32 | CabiChar | CabiEnum _ | CabiOwn _ | CabiBorrow _ ->
-                                    if bl >= buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Fuy; bl <- bl + 1
-                                | CabiU64 | CabiS64 ->
-                                    if bl >= buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Euy; bl <- bl + 1
-                                | CabiF32 ->
-                                    if bl >= buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Duy; bl <- bl + 1
-                                | CabiF64 ->
-                                    if bl >= buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Cuy; bl <- bl + 1
-                                | CabiFlags labels ->
-                                    if labels.Length <= 0 || labels.Length > maxCabiFlags then err <- Some Inval
-                                    elif labels.Length <= 32 then
-                                        if bl >= buf.Length then err <- Some Overflow
-                                        else buf.[bl] <- 0x7Fuy; bl <- bl + 1
-                                    else
-                                        if bl + 2 > buf.Length then err <- Some Overflow
-                                        else buf.[bl] <- 0x7Fuy; buf.[bl + 1] <- 0x7Fuy; bl <- bl + 2
-                                | CabiString | CabiList _ ->
-                                    if bl + 2 > buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Fuy; buf.[bl + 1] <- 0x7Fuy; bl <- bl + 2
-                                | _ ->
-                                    if bl + 2 > buf.Length then err <- Some Overflow
-                                    else buf.[bl] <- 0x7Fuy; buf.[bl + 1] <- 0x7Fuy; bl <- bl + 2
-                        if err.IsNone then
-                            res.[rp] <- sliceBytes buf 0 bl; rp <- rp + 1
+                        if fields.Length > 1 then
+                            work.[wp] <- FwConcatRecord (fields, 1, d); wp <- wp + 1
+                        work.[wp] <- FwType (fields.[0].Ty, d + 1); wp <- wp + 1
     match err with
     | Some e -> Err e
     | None when rp <> 1 -> Err Inval
@@ -8195,6 +8230,7 @@ type private CompFuncSig = {
     ResultNeedMem: bool
     ParamsHaveHandle: bool
     ResultHaveHandle: bool
+    ResultHasBorrow: bool
     NeedsMarshal: bool
 }
 
@@ -8325,12 +8361,14 @@ let private buildCompFuncSig (ctTable: CompTypeEntry[]) (ctCnt: int) (sigDef: Co
         let mutable flatR : byte[] = [||]
         let mutable rNeedsMem = false
         let mutable rHasHandle = false
+        let mutable rHasBorrow = false
         if ok then
             match rTypeOpt with
             | None -> ()
             | Some rt ->
                 rNeedsMem <- cabiNeedsMem rt
                 rHasHandle <- cabiHasHandle rt
+                rHasBorrow <- cabiHasBorrow rt
                 match cabiFlatType rt with
                 | Err _ -> ok <- false
                 | Ok fr -> flatR <- fr
@@ -8350,6 +8388,7 @@ let private buildCompFuncSig (ctTable: CompTypeEntry[]) (ctCnt: int) (sigDef: Co
                    ResultNeedMem = rNeedsMem
                    ParamsHaveHandle = pHasHandle
                    ResultHaveHandle = rHasHandle
+                   ResultHasBorrow = rHasBorrow
                    NeedsMarshal = needsMarshal }
 
 let private resolveCompTypeDef (ctTable: CompTypeEntry[]) (ctCnt: int) (def: CompTypeDef) : CompTypeEntry =
@@ -8726,6 +8765,11 @@ let private transferHandlesInValueWithUndo
                                 else
                                     work.[wp] <- HxtWrapVariant caseIdx; wp <- wp + 1
                                     work.[wp] <- HxtVisit (pt, pv, d + 1); wp <- wp + 1
+                    | CabiVariant cases, CValVariant (caseIdx, None) ->
+                        if caseIdx < 0 || caseIdx >= cases.Length then err <- Some Inval
+                        elif cases.[caseIdx].Payload.IsSome then err <- Some Inval
+                        else
+                            vals.[vp] <- v; vp <- vp + 1
                     | _ ->
                         vals.[vp] <- v; vp <- vp + 1
         match err with
@@ -9623,6 +9667,15 @@ let instantiateComponent
                                     fr.CoreModCnt <- fr.CoreModCnt + 1
                         | DeclImport impIdx ->
                             let imp = fr.Comp.Imports.[impIdx]
+                            let impBorrowRet =
+                                match imp.Kind with
+                                | CompExtFunc when imp.TypeIdx >= 0 && imp.TypeIdx < fr.CompTypeCnt ->
+                                    match fr.CompTypes.[imp.TypeIdx].FuncSig with
+                                    | Some fs -> fs.ResultHasBorrow
+                                    | None -> false
+                                | _ -> false
+                            if impBorrowRet then linkErr <- Some Inval
+                            else
                             match findInstArg fr.InstArgs imp.Name with
                             | Some matched ->
                                 match imp.Kind, matched.Binding with
@@ -10095,7 +10148,8 @@ let instantiateComponent
                                                 match sigOpt with
                                                 | None -> Ok ()
                                                 | Some fs ->
-                                                    if (fs.ParamsNeedMem || fs.ResultNeedMem || fs.IsIndirectParams || fs.IsIndirectResult) && memOpt.IsNone then Err Inval
+                                                    if fs.ResultHasBorrow then Err Inval
+                                                    elif (fs.ParamsNeedMem || fs.ResultNeedMem || fs.IsIndirectParams || fs.IsIndirectResult) && memOpt.IsNone then Err Inval
                                                     elif (fs.ParamsNeedMem || fs.IsIndirectParams) && reallocOpt.IsNone then Err Inval
                                                     else Ok ()
                                             match checkLiftOpts () with
@@ -10107,7 +10161,7 @@ let instantiateComponent
                                                     let localIdx = fIdx - tMod.Imports.Length
                                                     let sigOk =
                                                         match sigOpt with
-                                                        | Some fs when fs.NeedsMarshal && localIdx >= 0 && localIdx < tMod.FuncTypeIdxs.Length ->
+                                                        | Some fs when localIdx >= 0 && localIdx < tMod.FuncTypeIdxs.Length ->
                                                             wasmTypesMatch (expectedCoreSig fs false) tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]
                                                         | _ -> true
                                                     if not sigOk then linkErr <- Some Inval
@@ -10116,10 +10170,16 @@ let instantiateComponent
                                                         fr.CompFuncCnt <- fr.CompFuncCnt + 1
                                                 | LCoreFuncLowered (LCompFuncLift (wIdx, fIdx, _, lSig, lMem, lRealloc), _, _) ->
                                                     let effSig = if sigOpt.IsSome then sigOpt else lSig
-                                                    let effMem = if memOpt.IsSome then memOpt else lMem
-                                                    let effRealloc = if reallocOpt.IsSome then reallocOpt else lRealloc
-                                                    fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt, effSig, effMem, effRealloc)
-                                                    fr.CompFuncCnt <- fr.CompFuncCnt + 1
+                                                    let effBorrowOk =
+                                                        match effSig with
+                                                        | Some fs -> not fs.ResultHasBorrow
+                                                        | None -> true
+                                                    if not effBorrowOk then linkErr <- Some Inval
+                                                    else
+                                                        let effMem = if memOpt.IsSome then memOpt else lMem
+                                                        let effRealloc = if reallocOpt.IsSome then reallocOpt else lRealloc
+                                                        fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt, effSig, effMem, effRealloc)
+                                                        fr.CompFuncCnt <- fr.CompFuncCnt + 1
                                                 | LCoreFuncHost (iface, field) ->
                                                     fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (iface, field)
                                                     fr.CompFuncCnt <- fr.CompFuncCnt + 1
@@ -10136,9 +10196,10 @@ let instantiateComponent
                                         let targetCf = fr.CompFuncs.[fnIdx]
                                         let optsOk =
                                             match targetCf with
-                                            | LCompFuncLift (_, _, _, Some fs, _, _) when fs.NeedsMarshal ->
-                                                if (fs.ParamsNeedMem || fs.ResultNeedMem || fs.IsIndirectParams || fs.IsIndirectResult) && memOpt.IsNone then Err Inval
-                                                elif fs.ResultNeedMem && reallocOpt.IsNone then Err Inval
+                                            | LCompFuncLift (_, _, _, Some fs, _, _) ->
+                                                if fs.ResultHasBorrow then Err Inval
+                                                elif fs.NeedsMarshal && (fs.ParamsNeedMem || fs.ResultNeedMem || fs.IsIndirectParams || fs.IsIndirectResult) && memOpt.IsNone then Err Inval
+                                                elif fs.NeedsMarshal && fs.ResultNeedMem && reallocOpt.IsNone then Err Inval
                                                 else Ok ()
                                             | _ -> Ok ()
                                         match optsOk with
