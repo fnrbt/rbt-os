@@ -295,7 +295,8 @@ type VmView(hub: VmHub, mem: PhysMem, vmid: int) =
                     hub.LatchFault(vmid, va, true)
                     false
             else
-                // Two-phase translate-then-write so a fault on a later page leaves earlier pages untouched.
+                // Two-phase translate-then-write (with best-effort rollback on mem.Write failure)
+                // so a fault or failed write on a later page leaves earlier pages untouched.
                 let pageCount = int ((int64 firstOff + int64 len + 4095L) >>> 12)
                 let segs = Array.zeroCreate<struct (uint64 * int * int)> pageCount
                 let mutable done' = 0
@@ -314,10 +315,21 @@ type VmView(hub: VmHub, mem: PhysMem, vmid: int) =
                         hub.LatchFault(vmid, a, true)
                         ok <- false
                 if ok then
+                    let backups = Array.zeroCreate<byte[]> (i - 1)
                     let mutable j = 0
                     while ok && j < i do
                         let struct (p, sOff, n) = segs.[j]
+                        if j < i - 1 then
+                            let prev = Array.zeroCreate<byte> n
+                            if mem.Read(p, prev, 0, n) then
+                                backups.[j] <- prev
                         ok <- mem.Write(p, buf, sOff, n)
+                        if not ok then
+                            for k = j - 1 downto 0 do
+                                let prev = backups.[k]
+                                if not (isNull prev) then
+                                    let struct (pPhys, _, pLen) = segs.[k]
+                                    mem.Write(pPhys, prev, 0, pLen) |> ignore
                         j <- j + 1
                 ok
     member this.Read32(va: uint64) =
