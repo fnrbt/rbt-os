@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    NativeAOT shared library exporting the C ABI in fakegpu/qemu/abi/fsc_pci_model.h.
+    Build:   dotnet build fakenvme/Native/FakeNvme.Native.fsproj
+    Publish: dotnet publish fakenvme/Native/FakeNvme.Native.fsproj -c Release -r linux-x64
+    Output:  bin/Release/net10.0/linux-x64/publish/libfakenvme.so
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libfakenvme</AssemblyName>
+    <RootNamespace>FakeNvme.Native</RootNamespace>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <SelfContained>true</SelfContained>
+    <Nullable>disable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- 9 = unverifiable IL (NativePtr) at the C ABI boundary.
+         202 = UnmanagedCallersOnly attribute warning in fsc (ILC validates & exports them). -->
+    <NoWarn>$(NoWarn);9;202</NoWarn>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <IlcGenerateStackTraceData>true</IlcGenerateStackTraceData>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <!-- FSharp.Core 10's sformat.fs/printf.fs/reflect.fs lack trim/AOT annotations;
+         FakeNvme itself uses no reflection or printf formatting. -->
+    <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
+    <SuppressAotAnalysisWarnings>true</SuppressAotAnalysisWarnings>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Exports.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <DirectPInvoke Include="libc" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/FakeNvme.Core.fsproj" />
+  </ItemGroup>
+</Project>
