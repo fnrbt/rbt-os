@@ -3060,6 +3060,67 @@ int main(void) {
               "java/lang/System.arraycopy remains strictly denied in W30");
     }
 
+    /* Wave 31: Boolean/Byte/Short/Character static helpers & boxed Comparable.compareTo. */
+    {
+        static jvm_class_t c_w31, c_w31_bad;
+        CHECK(load_class(&vm, &c_w31, g_class_Wave31Test, sizeof(g_class_Wave31Test)) == 0,
+              "load Wave31Test");
+        CHECK(load_class(&vm, &c_w31_bad, g_class_Wave31BadOps, sizeof(g_class_Wave31BadOps)) == 0,
+              "load Wave31BadOps");
+        CHECK(vm.class_count == 76U, "host VM loaded 76/96 classes");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave31Test", "smallStaticHelpersTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave31Test.smallStaticHelpersTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave31Test", "comparableCompareToTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave31Test.comparableCompareToTest() == 1");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w31_bad_ops[] = {
+            { "boolParseBadArg",          JVM_ERR_VERIFY },
+            { "boolParseNonStr",          JVM_ERR_VERIFY },
+            { "boolToStringLongArg",      JVM_ERR_VERIFY },
+            { "boolCompareLongArg",       JVM_ERR_VERIFY },
+            { "byteParseIntArg",          JVM_ERR_VERIFY },
+            { "byteParseNonStr",          JVM_ERR_VERIFY },
+            { "byteParseBadRadixType",    JVM_ERR_VERIFY },
+            { "byteToStringLongArg",      JVM_ERR_VERIFY },
+            { "byteCompareLongArg",       JVM_ERR_VERIFY },
+            { "shortParseIntArg",         JVM_ERR_VERIFY },
+            { "shortParseNonStr",         JVM_ERR_VERIFY },
+            { "shortParseBadRadixType",   JVM_ERR_VERIFY },
+            { "shortToStringLongArg",     JVM_ERR_VERIFY },
+            { "shortCompareLongArg",      JVM_ERR_VERIFY },
+            { "charToStringLongArg",      JVM_ERR_VERIFY },
+            { "charCompareLongArg",       JVM_ERR_VERIFY },
+            { "intCompareToIntArg",       JVM_ERR_VERIFY },
+            { "comparableCompareToIntArg",JVM_ERR_VERIFY },
+            { "forgedIntCompareToLongDesc",JVM_ERR_NOT_FOUND },
+            { "forgedNumberCompareTo",    JVM_ERR_NOT_FOUND },
+            { "forgedIntCompareToOnLong", JVM_ERR_NOT_FOUND },
+            { "unknownComparableMethod",  JVM_ERR_NOT_FOUND },
+            { "unknownComparableBadDesc", JVM_ERR_NOT_FOUND },
+            { "unknownBoolParseRadix",    JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w31_bad_ops) / sizeof(w31_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave31BadOps", w31_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave31BadOps.%s rejected with %d",
+                     w31_bad_ops[i].name, (int)w31_bad_ops[i].want);
+            CHECK(rc == w31_bad_ops[i].want, msg);
+        }
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W31");
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);

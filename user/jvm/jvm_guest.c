@@ -95,6 +95,7 @@ static jvm_class_t g_c_w27;
 static jvm_class_t g_c_w28;
 static jvm_class_t g_c_w29;
 static jvm_class_t g_c_w30;
+static jvm_class_t g_c_w31;
 static jvm_class_t g_c_bad;
 static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
 static jvm_pkg_asset_adapter_t g_pkg_adapter;
@@ -282,7 +283,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_w27, g_class_Wave27Test, sizeof(g_class_Wave27Test)) != 0 ||
         load_cls(&g_c_w28, g_class_Wave28Test, sizeof(g_class_Wave28Test)) != 0 ||
         load_cls(&g_c_w29, g_class_Wave29Test, sizeof(g_class_Wave29Test)) != 0 ||
-        load_cls(&g_c_w30, g_class_Wave30Test, sizeof(g_class_Wave30Test)) != 0) {
+        load_cls(&g_c_w30, g_class_Wave30Test, sizeof(g_class_Wave30Test)) != 0 ||
+        load_cls(&g_c_w31, g_class_Wave31Test, sizeof(g_class_Wave31Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -854,6 +856,15 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave30Test", "smallBoxingTest", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 1) {
         exit_code = 51;
+        goto done;
+    }
+
+    /* Wave 31 Boolean/Byte/Short/Character static helpers & boxed Comparable.compareTo. */
+    if (jvm_vm_invoke_static(&g_vm, "Wave31Test", "smallStaticHelpersTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave31Test", "comparableCompareToTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1) {
+        exit_code = 52;
         goto done;
     }
 

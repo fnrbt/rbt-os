@@ -12117,6 +12117,359 @@ def build_wave30_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave31_test() -> bytes:
+    """Test Wave 31: Boolean/Byte/Short/Character static helpers & boxed Comparable.compareTo."""
+    cb = ClassBuilder("Wave31Test")
+
+    def s32(x: int) -> int:
+        x &= 0xFFFFFFFF
+        return x - 0x100000000 if x & 0x80000000 else x
+
+    def assert_int_eq(c: CodeBuilder, expected: int, fail_lbl: str) -> None:
+        c.ldc_int(s32(expected))
+        c.branch(OP_IF_ICMPNE, fail_lbl)
+
+    def assert_str_eq(c: CodeBuilder, expected: str, fail_lbl: str) -> None:
+        c.ldc_str(expected)
+        c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+        c.branch(OP_IFEQ, fail_lbl)
+
+    def catch_ex(c: CodeBuilder, idx: str, exc_cls: str, fail_lbl: str, emit_body) -> None:
+        s_lbl = f"s_{idx}"
+        e_lbl = f"e_{idx}"
+        h_lbl = f"h_{idx}"
+        n_lbl = f"n_{idx}"
+        c.label(s_lbl)
+        emit_body()
+        c.op(OP_POP)
+        c.label(e_lbl)
+        c.branch(OP_GOTO, fail_lbl)
+        c.label(h_lbl)
+        c.op(OP_POP)
+        c.branch(OP_GOTO, n_lbl)
+        c.catch(s_lbl, e_lbl, h_lbl, exc_cls)
+        c.label(n_lbl)
+
+    # 1. smallStaticHelpersTest()I -> 1
+    c = CodeBuilder(cb)
+    # Boolean.parseBoolean
+    for s, want in (
+        ("true", 1),
+        ("TRUE", 1),
+        ("TrUe", 1),
+        ("false", 0),
+        (" true", 0),
+        ("true ", 0),
+        ("1", 0),
+        ("yes", 0),
+        ("", 0),
+        ("tru\u00e9", 0),
+    ):
+        c.ldc_str(s).invokestatic("java/lang/Boolean", "parseBoolean", "(Ljava/lang/String;)Z")
+        assert_int_eq(c, want, "f31_s")
+    c.op(OP_ACONST_NULL).invokestatic("java/lang/Boolean", "parseBoolean", "(Ljava/lang/String;)Z")
+    assert_int_eq(c, 0, "f31_s")
+
+    # Boolean.toString(Z)
+    for b, want in ((0, "false"), (1, "true"), (2, "true")):
+        c.ldc_int(b).invokestatic("java/lang/Boolean", "toString", "(Z)Ljava/lang/String;")
+        assert_str_eq(c, want, "f31_s")
+
+    # Boolean.compare(ZZ)
+    for a, b, want in ((0, 0, 0), (1, 1, 0), (0, 1, -1), (1, 0, 1), (2, 1, 0)):
+        c.ldc_int(a).ldc_int(b).invokestatic("java/lang/Boolean", "compare", "(ZZ)I")
+        assert_int_eq(c, want, "f31_s")
+
+    # Byte.parseByte
+    for s, want in (("-128", -128), ("0", 0), ("-0", 0), ("127", 127), ("+42", 42), ("0000127", 127)):
+        c.ldc_str(s).invokestatic("java/lang/Byte", "parseByte", "(Ljava/lang/String;)B")
+        assert_int_eq(c, want, "f31_s")
+    for s, r, want in (
+        ("7f", 16, 127),
+        ("+7F", 16, 127),
+        ("-80", 16, -128),
+        ("1111111", 2, 127),
+        ("-10000000", 2, -128),
+        ("3j", 36, 127),
+    ):
+        c.ldc_str(s).ldc_int(r).invokestatic("java/lang/Byte", "parseByte", "(Ljava/lang/String;I)B")
+        assert_int_eq(c, want, "f31_s")
+    for i, s in enumerate(("", "+", "-", "128", "-129", " 1", "1 ")):
+        catch_ex(c, f"bn{i}", "java/lang/NumberFormatException", "f31_s",
+                 lambda c=c, s=s: c.ldc_str(s).invokestatic("java/lang/Byte", "parseByte", "(Ljava/lang/String;)B"))
+    catch_ex(c, "bnull", "java/lang/NumberFormatException", "f31_s",
+             lambda c=c: c.op(OP_ACONST_NULL).invokestatic("java/lang/Byte", "parseByte", "(Ljava/lang/String;)B"))
+    for i, (s, r) in enumerate((("80", 16), ("-81", 16), ("10", 1), ("10", 37))):
+        catch_ex(c, f"br{i}", "java/lang/NumberFormatException", "f31_s",
+                 lambda c=c, s=s, r=r: c.ldc_str(s).ldc_int(r).invokestatic("java/lang/Byte", "parseByte", "(Ljava/lang/String;I)B"))
+
+    # Byte.toString(B) & Byte.compare(BB)
+    for b, want in ((-128, "-128"), (0, "0"), (127, "127"), (0x100, "0"), (0xFF, "-1")):
+        c.ldc_int(b).invokestatic("java/lang/Byte", "toString", "(B)Ljava/lang/String;")
+        assert_str_eq(c, want, "f31_s")
+    for a, b, want in ((-128, 127, -255), (127, -128, 255), (42, 42, 0), (5, 10, -5), (0xFF, 1, -2)):
+        c.ldc_int(a).ldc_int(b).invokestatic("java/lang/Byte", "compare", "(BB)I")
+        assert_int_eq(c, want, "f31_s")
+
+    # Short.parseShort
+    for s, want in (("-32768", -32768), ("0", 0), ("-0", 0), ("32767", 32767), ("+1234", 1234)):
+        c.ldc_str(s).invokestatic("java/lang/Short", "parseShort", "(Ljava/lang/String;)S")
+        assert_int_eq(c, want, "f31_s")
+    for s, r, want in (("7fff", 16, 32767), ("-8000", 16, -32768), ("pa7", 36, 32767)):
+        c.ldc_str(s).ldc_int(r).invokestatic("java/lang/Short", "parseShort", "(Ljava/lang/String;I)S")
+        assert_int_eq(c, want, "f31_s")
+    for i, s in enumerate(("", "32768", "-32769", " 1")):
+        catch_ex(c, f"sn{i}", "java/lang/NumberFormatException", "f31_s",
+                 lambda c=c, s=s: c.ldc_str(s).invokestatic("java/lang/Short", "parseShort", "(Ljava/lang/String;)S"))
+    catch_ex(c, "snull", "java/lang/NumberFormatException", "f31_s",
+             lambda c=c: c.op(OP_ACONST_NULL).invokestatic("java/lang/Short", "parseShort", "(Ljava/lang/String;)S"))
+    for i, (s, r) in enumerate((("8000", 16), ("-8001", 16), ("10", 1), ("10", 37))):
+        catch_ex(c, f"sr{i}", "java/lang/NumberFormatException", "f31_s",
+                 lambda c=c, s=s, r=r: c.ldc_str(s).ldc_int(r).invokestatic("java/lang/Short", "parseShort", "(Ljava/lang/String;I)S"))
+
+    # Short.toString(S) & Short.compare(SS)
+    for s, want in ((-32768, "-32768"), (0, "0"), (32767, "32767"), (0x10000, "0"), (0xFFFF, "-1")):
+        c.ldc_int(s).invokestatic("java/lang/Short", "toString", "(S)Ljava/lang/String;")
+        assert_str_eq(c, want, "f31_s")
+    for a, b, want in ((-32768, 32767, -65535), (32767, -32768, 65535), (1234, 1234, 0), (0xFFFF, 1, -2)):
+        c.ldc_int(a).ldc_int(b).invokestatic("java/lang/Short", "compare", "(SS)I")
+        assert_int_eq(c, want, "f31_s")
+
+    # Character.toString(C) & Character.compare(CC)
+    for ch, want in ((ord("A"), "A"), (0x00E9, "\u00e9"), (0x4E2D, "\u4e2d"), (0x10041, "A")):
+        c.ldc_int(ch).invokestatic("java/lang/Character", "toString", "(C)Ljava/lang/String;")
+        assert_str_eq(c, want, "f31_s")
+    c.iconst(0).invokestatic("java/lang/Character", "toString", "(C)Ljava/lang/String;")
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/String", "length", "()I")
+    assert_int_eq(c, 1, "f31_s")
+    c.op(OP_ALOAD_0).iconst(0).invokevirtual("java/lang/String", "charAt", "(I)C")
+    assert_int_eq(c, 0, "f31_s")
+    c.op(OP_ALOAD_0).iconst(0).invokestatic("java/lang/String", "valueOf", "(C)Ljava/lang/String;")
+    c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "f31_s")
+    for a, b, want in ((ord("a"), ord("a"), 0), (ord("A"), ord("a"), -32), (0, 0xFFFF, -65535), (0xFFFF, 0, 65535)):
+        c.ldc_int(a).ldc_int(b).invokestatic("java/lang/Character", "compare", "(CC)I")
+        assert_int_eq(c, want, "f31_s")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f31_s").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "smallStaticHelpersTest", "()I", 6, 2, c)
+
+    # 2. comparableCompareToTest()I -> 1
+    c = CodeBuilder(cb)
+    # Comparable class literal
+    c.ldc_class("java/lang/Comparable")
+    c.invokevirtual("java/lang/Class", "getName", "()Ljava/lang/String;")
+    assert_str_eq(c, "java.lang.Comparable", "f31_c")
+
+    # Non-Comparable object fails instanceof and invokeinterface
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).instanceof("java/lang/Comparable")
+    assert_int_eq(c, 0, "f31_c")
+    catch_ex(c, "sb_cast", "java/lang/ClassCastException", "f31_c",
+             lambda c=c: c.op(OP_ALOAD_0).checkcast("java/lang/Comparable"))
+    catch_ex(c, "sb_icce", "java/lang/IncompatibleClassChangeError", "f31_c",
+             lambda c=c: c.op(OP_ALOAD_0).op(OP_ALOAD_0).invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I"))
+
+    # Per-wrapper tests: (cls, box_fn, lo, hi, want_lo_hi)
+    def box_i(c: CodeBuilder, cls: str, desc: str, v: int) -> None:
+        c.ldc_int(v).invokestatic(cls, "valueOf", desc)
+
+    def box_l(c: CodeBuilder, v: int) -> None:
+        c.ldc_long(v).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+
+    wrappers = [
+        ("java/lang/Boolean",   lambda c, v: box_i(c, "java/lang/Boolean", "(Z)Ljava/lang/Boolean;", v),     0,           1,          -1),
+        ("java/lang/Byte",      lambda c, v: box_i(c, "java/lang/Byte", "(B)Ljava/lang/Byte;", v),           -128,        127,        -255),
+        ("java/lang/Short",     lambda c, v: box_i(c, "java/lang/Short", "(S)Ljava/lang/Short;", v),         -32768,      32767,      -65535),
+        ("java/lang/Character", lambda c, v: box_i(c, "java/lang/Character", "(C)Ljava/lang/Character;", v), 0,           0xFFFF,     -65535),
+        ("java/lang/Integer",   lambda c, v: box_i(c, "java/lang/Integer", "(I)Ljava/lang/Integer;", v),     -2147483648, 2147483647, -1),
+        ("java/lang/Long",      box_l,                                                                       -9223372036854775808, 9223372036854775807, -1),
+    ]
+    for wi, (cls, box_fn, lo, hi, want_lt) in enumerate(wrappers):
+        exact_desc = f"(L{cls};)I"
+        box_fn(c, lo)
+        c.op(OP_ASTORE_0)
+        box_fn(c, hi)
+        c.op(OP_ASTORE_1)
+
+        # instanceof & checkcast Comparable
+        c.op(OP_ALOAD_0).instanceof("java/lang/Comparable")
+        assert_int_eq(c, 1, "f31_c")
+        c.op(OP_ALOAD_0).checkcast("java/lang/Comparable").op(OP_POP)
+
+        # exact compareTo
+        c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual(cls, "compareTo", exact_desc)
+        assert_int_eq(c, want_lt, "f31_c")
+        c.op(OP_ALOAD_1).op(OP_ALOAD_0).invokevirtual(cls, "compareTo", exact_desc)
+        assert_int_eq(c, -want_lt, "f31_c")
+        c.op(OP_ALOAD_0).op(OP_ALOAD_0).invokevirtual(cls, "compareTo", exact_desc)
+        assert_int_eq(c, 0, "f31_c")
+
+        # bridge compareTo(Object)I via invokevirtual
+        c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual(cls, "compareTo", "(Ljava/lang/Object;)I")
+        assert_int_eq(c, want_lt, "f31_c")
+        c.op(OP_ALOAD_1).op(OP_ALOAD_0).invokevirtual(cls, "compareTo", "(Ljava/lang/Object;)I")
+        assert_int_eq(c, -want_lt, "f31_c")
+
+        # interface compareTo(Object)I via invokeinterface Comparable
+        c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I")
+        assert_int_eq(c, want_lt, "f31_c")
+        c.op(OP_ALOAD_1).op(OP_ALOAD_0).invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I")
+        assert_int_eq(c, -want_lt, "f31_c")
+        c.op(OP_ALOAD_0).op(OP_ALOAD_0).invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I")
+        assert_int_eq(c, 0, "f31_c")
+
+        # null -> NPE on all three forms
+        catch_ex(c, f"npe_e_{wi}", "java/lang/NullPointerException", "f31_c",
+                 lambda c=c, cls=cls, exact_desc=exact_desc: c.op(OP_ALOAD_0).op(OP_ACONST_NULL).invokevirtual(cls, "compareTo", exact_desc))
+        catch_ex(c, f"npe_b_{wi}", "java/lang/NullPointerException", "f31_c",
+                 lambda c=c, cls=cls: c.op(OP_ALOAD_0).op(OP_ACONST_NULL).invokevirtual(cls, "compareTo", "(Ljava/lang/Object;)I"))
+        catch_ex(c, f"npe_i_{wi}", "java/lang/NullPointerException", "f31_c",
+                 lambda c=c: c.op(OP_ALOAD_0).op(OP_ACONST_NULL).invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I"))
+
+        # mismatched type -> ClassCastException on bridge and interface
+        mismatch_fn = (lambda cc: box_i(cc, "java/lang/Integer", "(I)Ljava/lang/Integer;", 1)) if cls != "java/lang/Integer" else (lambda cc: box_l(cc, 1))
+        mismatch_fn(c)
+        c.op(OP_ASTORE_2)
+        catch_ex(c, f"cce_b_{wi}", "java/lang/ClassCastException", "f31_c",
+                 lambda c=c, cls=cls: c.op(OP_ALOAD_0).op(OP_ALOAD_2).invokevirtual(cls, "compareTo", "(Ljava/lang/Object;)I"))
+        catch_ex(c, f"cce_i_{wi}", "java/lang/ClassCastException", "f31_c",
+                 lambda c=c: c.op(OP_ALOAD_0).op(OP_ALOAD_2).invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I"))
+        catch_ex(c, f"cce_e_{wi}", "java/lang/ClassCastException", "f31_c",
+                 lambda c=c, cls=cls, exact_desc=exact_desc: c.op(OP_ALOAD_0).op(OP_ALOAD_2).invokevirtual(cls, "compareTo", exact_desc))
+
+    # Mismatched against String via Comparable
+    box_i(c, "java/lang/Integer", "(I)Ljava/lang/Integer;", 42)
+    c.op(OP_ASTORE_0)
+    catch_ex(c, "cce_str", "java/lang/ClassCastException", "f31_c",
+             lambda c=c: c.op(OP_ALOAD_0).ldc_str("42").invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I"))
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f31_c").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "comparableCompareToTest", "()I", 6, 3, c)
+
+    return cb.build()
+
+
+def build_wave31_malformed_ops() -> bytes:
+    """Malformed operand types, forged descriptors, and unknown methods for Wave 31."""
+    cb = ClassBuilder("Wave31BadOps")
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Boolean", "parseBoolean", "(Ljava/lang/String;)Z").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "boolParseBadArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokestatic("java/lang/Boolean", "parseBoolean", "(Ljava/lang/String;)Z").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "boolParseNonStr", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Boolean", "toString", "(Z)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "boolToStringLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).ldc_long(0).invokestatic("java/lang/Boolean", "compare", "(ZZ)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "boolCompareLongArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Byte", "parseByte", "(Ljava/lang/String;)B").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "byteParseIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokestatic("java/lang/Byte", "parseByte", "(Ljava/lang/String;)B").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "byteParseNonStr", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").ldc_str("10").invokestatic("java/lang/Byte", "parseByte", "(Ljava/lang/String;I)B").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "byteParseBadRadixType", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Byte", "toString", "(B)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "byteToStringLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).ldc_long(2).invokestatic("java/lang/Byte", "compare", "(BB)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "byteCompareLongArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Short", "parseShort", "(Ljava/lang/String;)S").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "shortParseIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokestatic("java/lang/Short", "parseShort", "(Ljava/lang/String;)S").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "shortParseNonStr", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").ldc_str("10").invokestatic("java/lang/Short", "parseShort", "(Ljava/lang/String;I)S").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "shortParseBadRadixType", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Short", "toString", "(S)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "shortToStringLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).ldc_long(2).invokestatic("java/lang/Short", "compare", "(SS)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "shortCompareLongArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(65).invokestatic("java/lang/Character", "toString", "(C)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "charToStringLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(65).ldc_long(66).invokestatic("java/lang/Character", "compare", "(CC)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "charCompareLongArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.iconst(2).invokevirtual("java/lang/Integer", "compareTo", "(Ljava/lang/Integer;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intCompareToIntArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.iconst(2).invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Object;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "comparableCompareToIntArg", "()V", 3, 0, c)
+
+    # Forged / unknown descriptors
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.ldc_long(1).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+    c.invokevirtual("java/lang/Integer", "compareTo", "(Ljava/lang/Long;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "forgedIntCompareToLongDesc", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.op(OP_DUP).invokevirtual("java/lang/Number", "compareTo", "(Ljava/lang/Object;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "forgedNumberCompareTo", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.invokevirtual("java/lang/Integer", "compareTo", "(Ljava/lang/Integer;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "forgedIntCompareToOnLong", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.invokeinterface("java/lang/Comparable", "foo", "()V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownComparableMethod", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.op(OP_DUP).invokeinterface("java/lang/Comparable", "compareTo", "(Ljava/lang/Integer;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownComparableBadDesc", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("true").ldc_int(10).invokestatic("java/lang/Boolean", "parseBoolean", "(Ljava/lang/String;I)Z").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownBoolParseRadix", "()V", 3, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -12348,6 +12701,8 @@ def main() -> int:
         "Wave29BadOps": build_wave29_malformed_ops(),
         "Wave30Test": build_wave30_test(),
         "Wave30BadOps": build_wave30_malformed_ops(),
+        "Wave31Test": build_wave31_test(),
+        "Wave31BadOps": build_wave31_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }
