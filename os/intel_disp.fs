@@ -34,16 +34,18 @@ let mdWait (reg: int) (mask: int) (want: int) (us: int) =
     let deadline = deadlineInUs (int64 us * 1L<us>)
     let mutable value = intelRd (reg * 1<regoff>)
     let mutable nextYield = deadlineInUs 1000L<us>
-    while (value &&& mask) <> want && not (deadlinePassed deadline) do
+    while (value = -1 || (value &&& mask) <> want) && not (deadlinePassed deadline) do
         delayUs 1
         if getMyPid () <> 0 && deadlinePassed nextYield then
             yield_ ()
             nextYield <- deadlineInUs 1000L<us>
         value <- intelRd (reg * 1<regoff>)
-    if (value &&& mask) = want then 1 else 0
+    if value <> -1 && (value &&& mask) = want then 1 else 0
 
 let mdRmw (reg: int) (clear: int) (set: int) =
-    intelWr (reg * 1<regoff>) (((intelRd (reg * 1<regoff>)) &&& ~~~clear) ||| set)
+    let cur = intelRd (reg * 1<regoff>)
+    if cur <> -1 then
+        intelWr (reg * 1<regoff>) ((cur &&& ~~~clear) ||| set)
 
 let mdBit (n: int) = 1 <<< n
 
@@ -57,11 +59,13 @@ let regPcuData1 = 0x13812C
 
 let mdPcode (cmd: int) (data: int) =
     let ok0 = mdWait regPcuMbox (mdBit 31) 0 10000
+    if ok0 = 0 then -1
+    else
     intelWr (regPcuData0 * 1<regoff>) data
     intelWr (regPcuData1 * 1<regoff>) 0
     intelWr (regPcuMbox * 1<regoff>) ((mdBit 31) ||| cmd)
     let ok = mdWait regPcuMbox (mdBit 31) 0 10000
-    if ok0 = 1 && ok = 1 then intelRd (regPcuData0 * 1<regoff>) else -1
+    if ok = 1 then intelRd (regPcuData0 * 1<regoff>) else -1
 
 // SKL_PCODE_CDCLK_CONTROL (7): request SKL_CDCLK_PREPARE_FOR_CHANGE (3)
 // until the reply has READY_FOR_CHANGE (bit 0), up to 3 ms (as
@@ -82,6 +86,8 @@ let regPwrDdi = 0x45454
 let regFuse = 0x42000
 
 let mdWellOn (reg: int) (idx: int) =
+    if idx < 0 || idx > 15 then 0
+    else
     let cur = intelRd (reg * 1<regoff>)
     if cur = -1 then 0
     elif cur &&& (mdBit (2 * idx)) <> 0 then 1
@@ -90,6 +96,8 @@ let mdWellOn (reg: int) (idx: int) =
     mdWait reg (mdBit (2 * idx)) (mdBit (2 * idx)) 1000
 
 let mdWellOff (reg: int) (idx: int) =
+    if idx < 0 || idx > 15 then 0
+    else
     let cur = intelRd (reg * 1<regoff>)
     if cur = -1 then 0
     elif cur &&& (mdBit (2 * idx + 1)) = 0 then 1
@@ -98,7 +106,9 @@ let mdWellOff (reg: int) (idx: int) =
     mdWait reg (mdBit (2 * idx)) 0 1000
 
 // SKL_FUSE_STATUS: PG0 distributed bit 27, PGn bit 27-n; PW_1 = PG1.
-let mdWaitFusePg (pg: int) = mdWait regFuse (mdBit (27 - pg)) (mdBit (27 - pg)) 1000
+let mdWaitFusePg (pg: int) =
+    if pg < 0 || pg > 27 then 0
+    else mdWait regFuse (mdBit (27 - pg)) (mdBit (27 - pg)) 1000
 
 // Well idx of a pipe's well (pipe A has none on display 12: it is in PW_1;
 // SKL puts both pipes B and C in PW_2).
@@ -107,7 +117,8 @@ let mdPipeWell (pipe: int) =
     else mdPipeWellBase () + pipe
 
 let mdPipeWellOn (pipe: int) =
-    if mdPipeAInPg1 () = 1 && pipe = 0 then 1
+    if pipe < 0 || pipe >= (mdI ()).Pipes then 0
+    elif mdPipeAInPg1 () = 1 && pipe = 0 then 1
     else
     let idx = mdPipeWell pipe
     let ok = mdWellOn regPwrCtl idx
@@ -122,8 +133,8 @@ let mdPipeWellOn (pipe: int) =
 let mdPhyBases : int[] = [| 0x162000; 0x6C000; 0x160000; 0x161000; 0x16B000 |]
 let mdPhyBase (phy: int) = mdPhyBases.[phy]
 let mdPhyCount () = (mdI ()).ComboPhys
-let mdPhyHasMisc (phy: int) = ((mdI ()).PhyMiscMask >>> phy) &&& 1
-let mdPhyMaster (phy: int) = ((mdI ()).PhyMasterMask >>> phy) &&& 1
+let mdPhyHasMisc (phy: int) = if phy < 0 || phy > 31 then 0 else ((mdI ()).PhyMiscMask >>> phy) &&& 1
+let mdPhyMaster (phy: int) = if phy < 0 || phy > 31 then 0 else ((mdI ()).PhyMasterMask >>> phy) &&& 1
 let regPhyMisc (phy: int) = 0x64C00 + phy * 4
 
 // Register offsets inside a combo PHY block.
@@ -141,6 +152,8 @@ let phyTxDwGrp (dw: int) = 0x680 + dw * 4
 let phyTxDwLn (dw: int) (ln: int) = 0x880 + ln * 0x100 + dw * 4
 
 let mdPhyEnabled (phy: int) =
+    if phy < 0 || phy >= mdPhyBases.Length then 0
+    else
     let b = mdPhyBase phy
     let compRaw = intelRd ((b + phyCompDw0) * 1<regoff>)
     let comp = compRaw &&& (mdBit 31)
@@ -151,36 +164,43 @@ let mdPhyEnabled (phy: int) =
 // Process monitor reference values (icl_get_procmon_ref_values): the
 // PORT_COMP_DW3 voltage/process info selects one of four sets.
 let mdProcmon (phy: int) =
-    let b = mdPhyBase phy
-    let info = (intelRd ((b + phyCompDw3) * 1<regoff>)) &&& ((3 <<< 26) ||| (3 <<< 24))
-    let volt = (info >>> 24) &&& 3
-    let proc = (info >>> 26) &&& 3
-    if volt = 0 && proc = 0 then
-        intelWr ((b + phyCompDw1) * 1<regoff>) 0x00000000
-        intelWr ((b + phyCompDw9) * 1<regoff>) 0x62AB67BB
-        intelWr ((b + phyCompDw10) * 1<regoff>) 0x51914F96
-    elif volt = 1 && proc = 0 then
-        intelWr ((b + phyCompDw1) * 1<regoff>) 0x00000000
-        intelWr ((b + phyCompDw9) * 1<regoff>) 0x86E172C7
-        intelWr ((b + phyCompDw10) * 1<regoff>) 0x77CA5EAB
-    elif volt = 0 && proc = 1 then
-        intelWr ((b + phyCompDw1) * 1<regoff>) 0x00000000
-        intelWr ((b + phyCompDw9) * 1<regoff>) 0x93F87FE1
-        intelWr ((b + phyCompDw10) * 1<regoff>) 0x8AE871C5
-    else
-        intelWr ((b + phyCompDw1) * 1<regoff>) 0x00440000
-        intelWr ((b + phyCompDw9) * 1<regoff>) 0x9A00AB25
-        intelWr ((b + phyCompDw10) * 1<regoff>) 0x8AE38FF1
+    if phy >= 0 && phy < mdPhyBases.Length then
+        let b = mdPhyBase phy
+        let infoRaw = intelRd ((b + phyCompDw3) * 1<regoff>)
+        if infoRaw <> -1 then
+            let info = infoRaw &&& ((3 <<< 26) ||| (3 <<< 24))
+            let volt = (info >>> 24) &&& 3
+            let proc = (info >>> 26) &&& 3
+            if volt = 0 && proc = 0 then
+                intelWr ((b + phyCompDw1) * 1<regoff>) 0x00000000
+                intelWr ((b + phyCompDw9) * 1<regoff>) 0x62AB67BB
+                intelWr ((b + phyCompDw10) * 1<regoff>) 0x51914F96
+            elif volt = 1 && proc = 0 then
+                intelWr ((b + phyCompDw1) * 1<regoff>) 0x00000000
+                intelWr ((b + phyCompDw9) * 1<regoff>) 0x86E172C7
+                intelWr ((b + phyCompDw10) * 1<regoff>) 0x77CA5EAB
+            elif volt = 0 && proc = 1 then
+                intelWr ((b + phyCompDw1) * 1<regoff>) 0x00000000
+                intelWr ((b + phyCompDw9) * 1<regoff>) 0x93F87FE1
+                intelWr ((b + phyCompDw10) * 1<regoff>) 0x8AE871C5
+            else
+                intelWr ((b + phyCompDw1) * 1<regoff>) 0x00440000
+                intelWr ((b + phyCompDw9) * 1<regoff>) 0x9A00AB25
+                intelWr ((b + phyCompDw10) * 1<regoff>) 0x8AE38FF1
 
 let mdPhyInit (phy: int) =
-    if mdPhyEnabled phy = 0 then
+    if phy >= 0 && phy < mdPhyBases.Length && mdPhyEnabled phy = 0 then
         let b = mdPhyBase phy
         if mdPhyHasMisc phy = 1 then mdRmw (regPhyMisc phy) (mdBit 23) 0
         // TX_DW8: ODCC_CLK_SEL | ODCC_CLK_DIV_SEL_DIV2; PCS_DW1: RUN_DCC_ONCE.
-        let dw8 = ((intelRd ((b + phyTxDwLn 8 0) * 1<regoff>)) &&& ~~~(3 <<< 29)) ||| (mdBit 31) ||| (1 <<< 29)
-        intelWr ((b + phyTxDwGrp 8) * 1<regoff>) dw8
-        let dcc = (intelRd ((b + phyPcsDw1Ln0) * 1<regoff>)) &&& ~~~(3 <<< 20)
-        intelWr ((b + phyPcsDw1Grp) * 1<regoff>) dcc
+        let dw8Raw = intelRd ((b + phyTxDwLn 8 0) * 1<regoff>)
+        if dw8Raw <> -1 then
+            let dw8 = (dw8Raw &&& ~~~(3 <<< 29)) ||| (mdBit 31) ||| (1 <<< 29)
+            intelWr ((b + phyTxDwGrp 8) * 1<regoff>) dw8
+        let dccRaw = intelRd ((b + phyPcsDw1Ln0) * 1<regoff>)
+        if dccRaw <> -1 then
+            let dcc = dccRaw &&& ~~~(3 <<< 20)
+            intelWr ((b + phyPcsDw1Grp) * 1<regoff>) dcc
         mdProcmon phy
         if mdPhyMaster phy = 1 then mdRmw (b + phyCompDw8) 0 (mdBit 24)
         mdRmw (b + phyCompDw0) 0 (mdBit 31)
@@ -209,18 +229,20 @@ let mdCdclkTable () =
 // Lowest table cdclk >= min (bxt_calc_cdclk); the max if none.
 let mdCalcCdclk (minKHz: int) =
     let t = mdCdclkTable ()
+    if t.Length < 2 then 0
+    else
     let mutable best = 0
     let mutable i = 0
-    while i < t.Length do
+    while i + 1 < t.Length do
         if best = 0 && t.[i] >= minKHz then best <- t.[i]
         i <- i + 2
-    if best = 0 then t.[t.Length - 2] else best
+    if best = 0 then t.[(t.Length / 2) * 2 - 2] else best
 
 let mdCdclkRatio (cdclk: int) =
     let t = mdCdclkTable ()
     let mutable r = 0
     let mutable i = 0
-    while i < t.Length do
+    while i + 1 < t.Length do
         if t.[i] = cdclk then r <- t.[i + 1]
         i <- i + 2
     r
@@ -260,7 +282,7 @@ let mdSquashWaveform (cdclk: int) =
     let i = mdI ()
     let mutable w = 0
     let mutable k = 0
-    while k < i.CdclkSquash.Length do
+    while k < i.CdclkSquash.Length && 2 * k < i.Cdclk38.Length do
         if i.Cdclk38.[2 * k] = cdclk then w <- i.CdclkSquash.[k]
         k <- k + 1
     w
@@ -418,9 +440,11 @@ let mdDbufSet (mask: int) =
     while s < mdDbufSlices () do
         let r = regDbufCtl s
         let tracker = (mdI ()).DbufTracker
-        let cur = ((intelRd (r * 1<regoff>)) &&& ~~~((mdBit 31) ||| (0xF <<< 19))) ||| tracker
-        let v = if (mask >>> s) &&& 1 = 1 then cur ||| (mdBit 31) else cur
-        intelWr (r * 1<regoff>) v
+        let curRaw = intelRd (r * 1<regoff>)
+        if curRaw <> -1 then
+            let cur = (curRaw &&& ~~~((mdBit 31) ||| (0xF <<< 19))) ||| tracker
+            let v = if (mask >>> s) &&& 1 = 1 then cur ||| (mdBit 31) else cur
+            intelWr (r * 1<regoff>) v
         s <- s + 1
     s <- 0
     while s < mdDbufSlices () do

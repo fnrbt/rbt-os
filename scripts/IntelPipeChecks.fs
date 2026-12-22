@@ -7203,6 +7203,201 @@ let checkGen9Wave27 () =
     tcLiveOk && tcConnectOk && tcPllLvlOk &&
     snpsClockOk && vbtOk && hpdOk
 
+// Wave 28: intel_disp, intel_audio, and intel_modeset MMIO -1, bounds, shift, div-by-zero, and CTA/ELD guards.
+let checkGen9Wave28 () =
+    // 1. mdWait fails closed on MMIO -1 (even when (-1 &&& mask) = want), succeeds on real match, times out on mismatch.
+    let mdWaitSim (samples: int[]) (mask: int) (want: int) =
+        let mutable i = 0
+        let mutable value = samples.[0]
+        while (value = -1 || (value &&& mask) <> want) && i + 1 < samples.Length do
+            i <- i + 1
+            value <- samples.[i]
+        if value <> -1 && (value &&& mask) = want then 1 else 0
+    let waitOk =
+        mdWaitSim [| -1; -1; -1 |] (1 <<< 30) (1 <<< 30) = 0 &&
+        mdWaitSim [| -1; 0; (1 <<< 30) |] (1 <<< 30) (1 <<< 30) = 1 &&
+        mdWaitSim [| -1; -1 |] (-1) (-1) = 0 &&
+        mdWaitSim [| 0; 0 |] (1 <<< 30) (1 <<< 30) = 0 &&
+        mdWaitSim [| 0; 0x05 |] 0x05 0x05 = 1
+
+    // 2. mdRmw skips write when MMIO read returns -1; normal read-modify-write otherwise.
+    let mutable rmwWrites = 0
+    let mutable rmwLast = 0
+    let mdRmwSim cur clear set =
+        if cur <> -1 then
+            rmwWrites <- rmwWrites + 1
+            rmwLast <- (cur &&& ~~~clear) ||| set
+    let rmwOk =
+        (mdRmwSim -1 (1 <<< 23) (1 <<< 4); rmwWrites = 0) &&
+        (mdRmwSim 0x00800001 (1 <<< 23) (1 <<< 4); rmwWrites = 1 && rmwLast = 0x00000011)
+
+    // 3. mdPcode aborts before touching data/mbox registers if initial busy wait fails.
+    let mutable pcodeWrites = 0
+    let mdPcodeSim ok0 ok1 data0 =
+        if ok0 = 0 then -1
+        else
+            pcodeWrites <- pcodeWrites + 3
+            if ok1 = 1 then data0 else -1
+    let pcodeOk =
+        (mdPcodeSim 0 1 0x42 = -1 && pcodeWrites = 0) &&
+        (mdPcodeSim 1 0 0x42 = -1 && pcodeWrites = 3) &&
+        (mdPcodeSim 1 1 0x42 = 0x42 && pcodeWrites = 6)
+
+    // 4. Power-well / fuse PG / pipe bounds guards.
+    let mdWellIdxOk idx = idx >= 0 && idx <= 15
+    let mdFusePgOk pg = pg >= 0 && pg <= 27
+    let mdPipeOk pipes pipe = pipe >= 0 && pipe < pipes
+    let wellBoundsOk =
+        not (mdWellIdxOk -1) && mdWellIdxOk 0 && mdWellIdxOk 15 && not (mdWellIdxOk 16) &&
+        not (mdFusePgOk -1) && mdFusePgOk 0 && mdFusePgOk 27 && not (mdFusePgOk 28) &&
+        not (mdPipeOk 3 -1) && mdPipeOk 3 0 && mdPipeOk 3 2 && not (mdPipeOk 3 3)
+
+    // 5. Combo PHY bounds, hasMisc/master shift bounds, procmon & phyInit MMIO -1 skip-write.
+    let phyCount = 5
+    let mdPhyHasMiscSim mask phy = if phy < 0 || phy > 31 then 0 else (mask >>> phy) &&& 1
+    let mutable phyWrites = 0
+    let mdProcmonSim phy infoRaw =
+        if phy >= 0 && phy < phyCount && infoRaw <> -1 then
+            phyWrites <- phyWrites + 3
+    let mdPhyInitSim phy dw8Raw dccRaw =
+        if phy >= 0 && phy < phyCount then
+            if dw8Raw <> -1 then phyWrites <- phyWrites + 1
+            if dccRaw <> -1 then phyWrites <- phyWrites + 1
+    let phyOk =
+        mdPhyHasMiscSim 0x3 -1 = 0 && mdPhyHasMiscSim 0x3 32 = 0 && mdPhyHasMiscSim 0x3 1 = 1 &&
+        (mdProcmonSim -1 0; mdProcmonSim 5 0; mdProcmonSim 0 -1; phyWrites = 0) &&
+        (mdPhyInitSim 0 -1 -1; phyWrites = 0) &&
+        (mdPhyInitSim 0 0 -1; mdProcmonSim 0 0x01000000; phyWrites = 4) &&
+        (mdPhyInitSim 0 0 0; phyWrites = 6)
+
+    // 6. CDCLK odd/short-table bounds, squash table mismatch bounds, DBUF MMIO -1 skip-write.
+    let mdCalcCdclkSim (t: int[]) minKHz =
+        if t.Length < 2 then 0
+        else
+            let mutable best = 0
+            let mutable i = 0
+            while i + 1 < t.Length do
+                if best = 0 && t.[i] >= minKHz then best <- t.[i]
+                i <- i + 2
+            if best = 0 then t.[(t.Length / 2) * 2 - 2] else best
+    let mdSquashSim (cdclk38: int[]) (squash: int[]) cdclk =
+        let mutable w = 0
+        let mutable k = 0
+        while k < squash.Length && 2 * k < cdclk38.Length do
+            if cdclk38.[2 * k] = cdclk then w <- squash.[k]
+            k <- k + 1
+        w
+    let mutable dbufWrites = 0
+    let mdDbufWrSim curRaw = if curRaw <> -1 then dbufWrites <- dbufWrites + 1
+    let cdclkDbufOk =
+        mdCalcCdclkSim [||] 100000 = 0 &&
+        mdCalcCdclkSim [| 172800 |] 100000 = 0 &&
+        mdCalcCdclkSim [| 172800; 18; 307200; 32; 999999 |] 200000 = 307200 &&
+        mdCalcCdclkSim [| 172800; 18; 307200; 32; 999999 |] 500000 = 307200 &&
+        mdSquashSim [| 163200; 34 |] [| 0x8888; 0x9248; 0xA4A4 |] 163200 = 0x8888 &&
+        mdSquashSim [| 163200; 34 |] [| 0x8888; 0x9248; 0xA4A4 |] 244800 = 0 &&
+        (mdDbufWrSim -1; dbufWrites = 0) &&
+        (mdDbufWrSim 0x40000000; dbufWrites = 1)
+
+    // 7. Audio CTA bounds, corrupt d > 127, and truncated data-block guard.
+    let edidSim = Array.zeroCreate<int> 256
+    edidSim.[128] <- 0x02 // CTA tag
+    edidSim.[129] <- 0x03 // rev 3
+    let parseCtaHasAudio (d: int) (blocks: int[]) =
+        edidSim.[130] <- d
+        for k = 0 to blocks.Length - 1 do edidSim.[132 + k] <- blocks.[k]
+        let b = 128
+        let dLim = if edidSim.[b + 2] >= 4 && edidSim.[b + 2] <= 127 then b + edidSim.[b + 2] else b
+        let mutable has = 0
+        let mutable o = b + 4
+        let mutable stop = 0
+        while o < dLim && stop = 0 do
+            let hdr = edidSim.[o]
+            let nextO = o + 1 + (hdr &&& 0x1F)
+            if nextO > dLim then stop <- 1
+            else
+                if hdr >>> 5 = 1 then has <- 1
+                o <- nextO
+        has
+    let audioCtaOk =
+        // Corrupt d=200 (>127) must stop without reading audio block at offset 4.
+        parseCtaHasAudio 200 [| (1 <<< 5) ||| 3; 0x09; 0x07; 0x07 |] = 0 &&
+        // Truncated audio block (len=6 > remaining 4 bytes) must fail closed.
+        parseCtaHasAudio 8 [| (1 <<< 5) ||| 6; 0x09; 0x07; 0x07 |] = 0 &&
+        // Valid 3-byte SAD block (hdr=0x23) within d=8 must be detected.
+        parseCtaHasAudio 8 [| (1 <<< 5) ||| 3; 0x09; 0x07; 0x07 |] = 1 &&
+        // Valid block after a 2-byte vendor/color block (d=11).
+        parseCtaHasAudio 11 [| (2 <<< 5) ||| 2; 1; 2; (1 <<< 5) ||| 3; 0x09; 0x07; 0x07 |] = 1
+
+    // 8. Audio mdAudioOff negative slot guard, adAcquireWell idx bounds, adReply ELD len clamp, and waitVblank -1 skip.
+    let slots = [| -1; 0; -1; -1 |]
+    let mutable offHits = 0
+    let mdAudioOffSim maxSlots s =
+        if s >= 0 && s < maxSlots then
+            for t = 0 to 3 do
+                if slots.[t] = s then
+                    offHits <- offHits + 1
+                    slots.[t] <- -1
+    let clampEldLen t rawLen = if t >= 0 && t < 4 then max 0 (min 128 rawLen) else 0
+    let mutable vblankWaits = 0
+    let waitVblankSim p f0 =
+        if p >= 0 && p < 4 && f0 <> -1 then vblankWaits <- vblankWaits + 1
+    let audioGuardsOk =
+        (mdAudioOffSim 4 -1; mdAudioOffSim 4 4; offHits = 0 && slots.[1] = 0) &&
+        (mdAudioOffSim 4 0; offHits = 1 && slots.[1] = -1) &&
+        clampEldLen -1 20 = 0 && clampEldLen 4 20 = 0 &&
+        clampEldLen 0 -5 = 0 && clampEldLen 0 200 = 128 && clampEldLen 1 28 = 28 &&
+        (waitVblankSim -1 10; waitVblankSim 4 10; waitVblankSim 0 -1; vblankWaits = 0) &&
+        (waitVblankSim 0 10; vblankWaits = 1)
+
+    // 9. Modeset guards: mdModeFits positive dims/clock, mdFindVic stride-11 bounds, mdPipeSlices shift bounds,
+    //    mdDdbUpdate PLANE_SURF -1 skip, mdPlaneOn zero-dim guard, mdFuncCtl lane-shift clamp, mdVddOn -1 guards.
+    let mdModeFitsSim clk hact vact =
+        if clk <= 0 || clk > 594000 || hact <= 0 || hact > 5120 || vact <= 0 || vact > 4096 then 0 else 1
+    let mdFindVicSim (vicTbl: int[]) clk =
+        if clk <= 0 then 0
+        else
+            let mutable i = 0
+            let mutable found = 0
+            while i + 10 < vicTbl.Length do
+                if vicTbl.[i + 1] = clk then found <- vicTbl.[i]
+                i <- i + 11
+            found
+    let mdPipeSlicesSim (tbl: int[]) p mask =
+        if p < 0 || p > 3 then 0 else (tbl.[mask &&& 0xF] >>> (4 * p)) &&& 0xF
+    let mutable surfWrites = 0
+    let mdReArmSim surf = if surf <> -1 then surfWrites <- surfWrites + 1
+    let mdPlaneOnDimOk p w h = p >= 0 && p < 4 && w > 0 && h > 0
+    let mdFuncCtlDpLanes lanes = ((max 1 lanes) - 1) <<< 1
+    let mutable vddRmw = 0
+    let mutable vddDelayed = 0
+    let mdVddOnSim ppCtl ppStat =
+        if ppCtl <> -1 && (ppCtl &&& 8) = 0 then
+            vddRmw <- vddRmw + 1
+            if ppStat <> -1 && (ppStat &&& (1 <<< 31)) = 0 then
+                vddDelayed <- vddDelayed + 1
+    let tglTbl = [| 0; 0x3; 0x30; 0x12; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0 |]
+    let modesetOk =
+        mdModeFitsSim 0 1920 1080 = 0 && mdModeFitsSim -1 1920 1080 = 0 &&
+        mdModeFitsSim 148500 0 1080 = 0 && mdModeFitsSim 148500 1920 0 = 0 &&
+        mdModeFitsSim 148500 1920 1080 = 1 &&
+        mdFindVicSim (Array.create 15 0) 0 = 0 &&
+        mdFindVicSim [| 16; 148500; 0; 0; 0; 0; 0; 0; 0; 0; 0; 99; 297000 |] 297000 = 0 &&
+        mdFindVicSim [| 16; 148500; 0; 0; 0; 0; 0; 0; 0; 0; 0 |] 148500 = 16 &&
+        mdPipeSlicesSim tglTbl -1 3 = 0 && mdPipeSlicesSim tglTbl 4 3 = 0 &&
+        mdPipeSlicesSim tglTbl 0 3 = 2 && mdPipeSlicesSim tglTbl 1 3 = 1 &&
+        (mdReArmSim -1; surfWrites = 0) && (mdReArmSim 0x1000000; surfWrites = 1) &&
+        not (mdPlaneOnDimOk -1 1920 1080) && not (mdPlaneOnDimOk 4 1920 1080) &&
+        not (mdPlaneOnDimOk 0 0 1080) && not (mdPlaneOnDimOk 0 1920 0) &&
+        mdPlaneOnDimOk 0 1920 1080 &&
+        mdFuncCtlDpLanes 0 = 0 && mdFuncCtlDpLanes -3 = 0 && mdFuncCtlDpLanes 1 = 0 && mdFuncCtlDpLanes 4 = 6 &&
+        (mdVddOnSim -1 0; vddRmw = 0 && vddDelayed = 0) &&
+        (mdVddOnSim 0 -1; vddRmw = 1 && vddDelayed = 0) &&
+        (mdVddOnSim 0 0; vddRmw = 2 && vddDelayed = 1)
+
+    waitOk && rmwOk && pcodeOk && wellBoundsOk && phyOk &&
+    cdclkDbufOk && audioCtaOk && audioGuardsOk && modesetOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -7271,4 +7466,5 @@ let main () =
     if result = 42 && not (checkGen9Wave25 ()) then result <- 630
     if result = 42 && not (checkGen9Wave26 ()) then result <- 640
     if result = 42 && not (checkGen9Wave27 ()) then result <- 650
+    if result = 42 && not (checkGen9Wave28 ()) then result <- 660
     result
