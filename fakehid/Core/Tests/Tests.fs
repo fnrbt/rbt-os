@@ -420,7 +420,43 @@ let main argv =
         check $"first frame finger 0 at ({x},{y})" (r.[3] = 0x08uy && x = 600 && y = 340)
     check "two-finger frame has fingers 0 and 1" (ereports |> Seq.exists (fun r -> r.[3] &&& 0xf8uy = 0x18uy))
     check "unknown register reads FF FF" (r16 0x0999 = 0xffff)
+    // ELAN D0 -> D3 -> D0 double suspend/resume idempotence
+    ewr 0x0307 0x0001
+    ewr 0x0307 0x0001
+    ewr 0x0307 0x0000
+    ewr 0x0005 0x0100
+    clk.Advance 40_000_000L
+    (match xfer clk elm ea [ { Read = true; Data = Array.zeroCreate 2 } ] with
+     | Ok o -> check "elan second D3->D0 resume ack" (o.[0] = [| 0uy; 0uy |])
+     | Error _ -> check "elan second D3->D0 resume ack" false)
+    // LPSS D0 -> D3 -> D0 power-state transition (No_Soft_Reset = 0): triggers internal reset
+    elm.Lpss.ConfigWrite(0x84, 2, 3u)
+    let barInD3 = elm.Lpss.BarRead DwReg.COMP_TYPE
+    elm.Lpss.ConfigWrite(0x84, 2, 0u)
+    let inResetAfterD0 = elm.Lpss.InReset
+    let compInReset = elm.Lpss.BarRead DwReg.COMP_TYPE
+    elm.Lpss.BarWrite(0x204, 7u)
+    let barAfterRelease = elm.Lpss.BarRead DwReg.COMP_TYPE
+    check "LPSS D0->D3->D0 resets then restores COMP_TYPE on reset release"
+        (barInD3 = 0xffffffffu && inResetAfterD0 && compInReset = 0u && barAfterRelease = 0x44570140u)
+    // i2c-hid SET_POWER SLEEP -> ON -> RESET clears queued reports cleanly
+    let pOn0 = gm.Hid.Value.Stats.SetPowerOn
+    let pSleep0 = gm.Hid.Value.Stats.SetPowerSleep
+    gm.Hid.Value.QueueTestReport [| 3uy; 0x77uy |]
+    xfer clk gm 0x2c [ { Read = false; Data = Array.append (le16 0x22) [| 0x01uy; 0x08uy |] } ] |> ignore
+    xfer clk gm 0x2c [ { Read = false; Data = Array.append (le16 0x22) [| 0x00uy; 0x08uy |] } ] |> ignore
+    check "i2c-hid SET_POWER SLEEP->ON increments stats"
+        (gm.Hid.Value.Stats.SetPowerSleep = pSleep0 + 1 && gm.Hid.Value.Stats.SetPowerOn = pOn0 + 1)
+    xfer clk gm 0x2c [ { Read = false; Data = Array.append (le16 0x22) [| 0x00uy; 0x01uy |] } ] |> ignore
+    clk.Advance 20_000_000L
+    (match xfer clk gm 0x2c [ { Read = true; Data = Array.zeroCreate maxIn } ] with
+     | Ok o -> check "i2c-hid post-wake RESET returns sentinel 0000" (o.[0].[0] = 0uy && o.[0].[1] = 0uy && gm.Hid.Value.Queued = 0)
+     | Error _ -> check "i2c-hid post-wake RESET returns sentinel 0000" false)
     check "elan model passed" elm.Passed
+    // Unsupported D1 transition is rejected with lint and keeps D0.
+    let lintBeforeD1 = elm.Lpss.Lint
+    elm.Lpss.ConfigWrite(0x84, 2, 1u)
+    check "LPSS rejects unsupported D1 with lint" (elm.Lpss.PowerState = 0 && elm.Lpss.Lint = lintBeforeD1 + 1)
     printfn "%s" (elm.Summary())
     for l in elogs do if l.Contains "HWLINT" then printfn "    %s" l
     printfn "%s" (em.Summary())

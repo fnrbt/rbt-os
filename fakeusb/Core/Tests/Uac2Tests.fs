@@ -175,4 +175,44 @@ let run (check: string -> bool -> unit) =
     let first = hb.[0 .. 1]
     let p2 = m.DataIn(0x84, hb, 35)
     check "uac2: button press + release reports" (p1 = 2 && first = [| 1uy; 1uy |] && p2 = 2 && hb.[1] = 0uy)
+    // Additional edge cases: clock rate transitions, unknown entity/rate stalls,
+    // double PortReset idempotence, and all supported HID button mappings.
+    check "uac2: clock switch 44100->48000->96000"
+        (ctrlOut 0x21 1 0x0100 (40 <<< 8) (BitConverter.GetBytes 44100) = 0 &&
+         u32 (snd (ctrlIn 0xa1 1 0x0100 (40 <<< 8) 4)) 0 = 44100 &&
+         ctrlOut 0x21 1 0x0100 (40 <<< 8) (BitConverter.GetBytes 48000) = 0 &&
+         u32 (snd (ctrlIn 0xa1 1 0x0100 (40 <<< 8) 4)) 0 = 48000 &&
+         ctrlOut 0x21 1 0x0100 (40 <<< 8) (BitConverter.GetBytes 96000) = 0 &&
+         u32 (snd (ctrlIn 0xa1 1 0x0100 (40 <<< 8) 4)) 0 = 96000)
+    check "uac2: truncated clock SET_CUR stalls"
+        (ctrlOut 0x21 1 0x0100 (40 <<< 8) [| 0x80uy; 0xBBuy |] = UsbRc.STALL)
+    check "uac2: unknown entity GET_CUR stalls"
+        (fst (ctrlIn 0xa1 1 0x0100 (99 <<< 8) 4) = UsbRc.STALL)
+    check "uac2: button vol-down/mute/play bit mappings"
+        (let btnOk name bit =
+            m.Command ($"button {name}") |> ignore
+            let b = Array.zeroCreate<byte> 35
+            let n1 = m.DataIn(0x84, b, 35)
+            let pressed = b.[1]
+            let n2 = m.DataIn(0x84, b, 35)
+            n1 = 2 && pressed = bit && n2 = 2 && b.[1] = 0uy
+         btnOk "vol-down" 2uy && btnOk "mute" 4uy && btnOk "play" 8uy)
+    check "uac2: unknown button command rejected" (m.Command "button bogus" <> 0)
+    // Jack transition none -> headset mid-capture recovers audio without stale silence.
+    check "uac2: jack none mid-capture silences"
+        (m.Command "jack headset" |> ignore
+         while m.DataIn(0x82, msg, 6) > 0 do ()
+         ctrlOut 0x01 0x0b 1 1 [||] = 0 &&
+         (m.Command "jack none" |> ignore; clock.Advance 1_000_000L; m.DataIn(0x81, cap, 96) = 96 && Array.forall ((=) 0uy) cap))
+    check "uac2: jack headset mid-capture restores nonzero samples"
+        (m.Command "jack headset" |> ignore
+         while m.DataIn(0x82, msg, 6) > 0 do ()
+         clock.Advance 1_000_000L
+         m.DataIn(0x81, cap, 96) = 96 && Array.exists ((<>) 0uy) cap)
+    ctrlOut 0x01 0x0b 0 1 [||] |> ignore
+    // Double PortReset is idempotent and clears configuration.
+    m.PortReset()
+    m.PortReset()
+    check "uac2: double PortReset leaves class requests stalled"
+        (fst (ctrlIn 0xa1 1 0x0100 (40 <<< 8) 4) = UsbRc.STALL)
     for l in logs |> Seq.filter (fun l -> l.StartsWith "uac2: playback") do printfn "  log: %s" l
