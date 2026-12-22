@@ -124,26 +124,31 @@ let mdParseVsdb (slot: int) (o: int) (len: int) =
 let mdParseCta (slot: int) (b: int) =
     mdSinkCta.[slot] <- 1
     let d = mdE slot (b + 2)
-    if (mdE slot (b + 3)) &&& 0x30 <> 0 then mdSinkYcc.[slot] <- 1
-    let mutable o = b + 4
-    while o < b + d && d >= 4 do
-        let hdr = mdE slot o
-        let tag = hdr >>> 5
-        let len = hdr &&& 0x1F
-        if tag = 2 then
-            let mutable k = 1
-            while k <= len do
-                let svd = mdE slot (o + k)
-                let vic = if svd >= 129 && svd <= 192 then svd &&& 0x7F else svd
-                mdAddVic slot vic
-                k <- k + 1
-        if tag = 3 then mdParseVsdb slot o len
-        o <- o + 1 + len
-    // DTDs from offset d up to the checksum.
-    let mutable t = b + d
-    while d >= 4 && t + 18 <= b + 127 do
-        mdParseDtd slot t 0
-        t <- t + 18
+    if d >= 4 && d <= 127 then
+        if (mdE slot (b + 3)) &&& 0x30 <> 0 then mdSinkYcc.[slot] <- 1
+        let dataEnd = b + d
+        let mutable o = b + 4
+        while o < dataEnd do
+            let hdr = mdE slot o
+            let tag = hdr >>> 5
+            let len = hdr &&& 0x1F
+            if o + 1 + len > dataEnd then
+                o <- dataEnd
+            else
+                if tag = 2 then
+                    let mutable k = 1
+                    while k <= len do
+                        let svd = mdE slot (o + k)
+                        let vic = if svd >= 129 && svd <= 192 then svd &&& 0x7F else svd
+                        mdAddVic slot vic
+                        k <- k + 1
+                if tag = 3 then mdParseVsdb slot o len
+                o <- o + 1 + len
+        // DTDs from offset d up to the checksum.
+        let mutable t = dataEnd
+        while t + 18 <= b + 127 do
+            mdParseDtd slot t 0
+            t <- t + 18
 
 // DisplayID type I (0x03, 20 bytes) and type VII (0x22, 20 bytes) timings.
 let mdDid16 (slot: int) (o: int) = (mdE slot o) ||| (((mdE slot (o + 1)) &&& 0x7F) <<< 8)
@@ -176,32 +181,37 @@ let mdParseDisplayId (slot: int) (b: int) =
     while o + 3 <= e do
         let tag = mdE slot o
         let len = mdE slot (o + 2)
-        if tag = 0x03 || tag = 0x22 then
-            let mutable k = 0
-            while k + 20 <= len do
-                // type I pixel clock unit 10 kHz; type VII 1 kHz
-                mdAddDid slot (o + 3 + k) (if tag = 0x03 then 10 else 1)
-                k <- k + 20
-        o <- o + 3 + len
+        if o + 3 + len > e then
+            o <- e
+        else
+            if tag = 0x03 || tag = 0x22 then
+                let mutable k = 0
+                while k + 20 <= len do
+                    // type I pixel clock unit 10 kHz; type VII 1 kHz
+                    mdAddDid slot (o + 3 + k) (if tag = 0x03 then 10 else 1)
+                    k <- k + 20
+            o <- o + 3 + len
 
 let mdParseEdid (slot: int) =
-    mdModeCount.[slot] <- 0
-    mdSinkHdmi.[slot] <- 0
-    mdSinkMaxTmds.[slot] <- 0
-    mdSinkScdc.[slot] <- 0
-    mdSinkCta.[slot] <- 0
-    mdSinkYcc.[slot] <- 0
-    if mdEdidLen.[slot] >= 128 then
-        let mutable d = 0
-        while d < 4 do
-            mdParseDtd slot (54 + d * 18) (if d = 0 then 1 else 0)
-            d <- d + 1
-        let mutable blk = 1
-        while blk * 128 < mdEdidLen.[slot] do
-            let tag = mdE slot (blk * 128)
-            if tag = 0x02 then mdParseCta slot (blk * 128)
-            if tag = 0x70 then mdParseDisplayId slot (blk * 128)
-            blk <- blk + 1
+    if slot >= 0 && slot < mdEdidLen.Length then
+        mdModeCount.[slot] <- 0
+        mdSinkHdmi.[slot] <- 0
+        mdSinkMaxTmds.[slot] <- 0
+        mdSinkScdc.[slot] <- 0
+        mdSinkCta.[slot] <- 0
+        mdSinkYcc.[slot] <- 0
+        let edidLen = gpuMin mdEdidMax mdEdidLen.[slot]
+        if edidLen >= 128 then
+            let mutable d = 0
+            while d < 4 do
+                mdParseDtd slot (54 + d * 18) (if d = 0 then 1 else 0)
+                d <- d + 1
+            let mutable blk = 1
+            while (blk + 1) * 128 <= edidLen do
+                let tag = mdE slot (blk * 128)
+                if tag = 0x02 then mdParseCta slot (blk * 128)
+                if tag = 0x70 then mdParseDisplayId slot (blk * 128)
+                blk <- blk + 1
 
 // Preferred mode index, or -1.
 let mdPreferred (slot: int) =

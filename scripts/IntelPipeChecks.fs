@@ -6143,6 +6143,461 @@ let checkGen9Wave24 () =
     deferThenShortFailOk && natNackOk && i2cNackOk && i2cFullNackOk &&
     offsetNackOk && oversizedAckOk && segBlockOk && xportBlockOk
 
+// Wave 25: fail-closed bounds guards for DP AUX / DPCD / I2C / EDID,
+// oversized DPCD ACK clamping, GMBUS segment-write timeout/NAK & wait-phase
+// fail-closed (s <> 1 aborts before mdGmbusRead128), and CTA-861 / DisplayID /
+// mdParseEdid bounds guards on malformed extension blocks.
+let checkGen9Wave25 () =
+    let mdAuxIo = Array.zeroCreate<int> 9
+    let mdTx = Array.zeroCreate<int> 20
+    let mdRx = Array.zeroCreate<int> 20
+    let mdEdidMax = 1024
+    let mdEdid = Array.zeroCreate<int> (8 * mdEdidMax)
+    let mdEdidLen = Array.zeroCreate<int> 8
+    let mdModeCount = Array.zeroCreate<int> 8
+    let mdSinkHdmi = Array.zeroCreate<int> 8
+    let mdSinkMaxTmds = Array.zeroCreate<int> 8
+    let mdSinkScdc = Array.zeroCreate<int> 8
+    let mdSinkCta = Array.zeroCreate<int> 8
+    let mdSinkYcc = Array.zeroCreate<int> 8
+    let mdModes = Array.zeroCreate<int> (8 * 24 * 10)
+    let mutable mdAuxErrors = 0
+    let mutable mmioReads = 0
+    let mutable mmioWrites = 0
+    let mutable delays = 0
+
+    // Mirror of os/intel_dpaux.fs Wave 25 AUX/DPCD/I2C guards.
+    let mutable auxReplyLen = 0
+    let mutable auxReplyCode = 0
+    let mdAuxRaw port n =
+        if port < 0 || port >= mdAuxIo.Length || n < 1 || n > mdTx.Length then -1
+        else
+            mmioWrites <- mmioWrites + 1
+            mmioReads <- mmioReads + 1
+            mdRx.[0] <- auxReplyCode
+            for i = 1 to auxReplyLen - 1 do
+                mdRx.[i] <- 0x40 + i
+            auxReplyLen
+    let mdAuxHdr req addr len =
+        mdTx.[0] <- (req <<< 4) ||| ((addr >>> 16) &&& 0xF)
+        mdTx.[1] <- (addr >>> 8) &&& 0xFF
+        mdTx.[2] <- addr &&& 0xFF
+        mdTx.[3] <- len - 1
+    let mdAuxXferMin port n minRx =
+        if port < 0 || port >= mdAuxIo.Length || n < 1 || n > mdTx.Length || minRx < 1 || minRx > mdRx.Length then
+            mdAuxErrors <- mdAuxErrors + 1
+            -1
+        else
+            let len = mdAuxRaw port n
+            if len < 0 then
+                mdAuxErrors <- mdAuxErrors + 1
+                -1
+            else
+                let cls = dpAuxClassifyReply mdRx.[0] len minRx
+                if cls = dpAuxReplyAck then len
+                else
+                    mdAuxErrors <- mdAuxErrors + 1
+                    -1
+    let mdAuxXfer port n = mdAuxXferMin port n 1
+    let mdDpcdRead port addr len =
+        if port < 0 || port >= mdAuxIo.Length || addr < 0 || addr > 0xFFFFF || len < 1 || len > 16 then -1
+        else
+            mdAuxHdr 9 addr len
+            let r = mdAuxXferMin port 4 (len + 1)
+            if r < 0 then -1
+            elif r - 1 < len then r - 1
+            else len
+    let mdDpcdWrite port addr len =
+        if port < 0 || port >= mdAuxIo.Length || addr < 0 || addr > 0xFFFFF || len < 1 || len > 16 then -1
+        else
+            mdAuxHdr 8 addr len
+            let r = mdAuxXfer port (4 + len)
+            if r < 0 then -1 else len
+    let mdI2cAddrOnly port req addr =
+        if port < 0 || port >= mdAuxIo.Length || addr < 0 || addr > 0x7F then -1
+        else
+            mdTx.[0] <- (req &&& 0xF) <<< 4
+            mdTx.[1] <- 0
+            mdTx.[2] <- addr
+            mdAuxXfer port 3
+    let mdI2cWrite1 port addr v =
+        if port < 0 || port >= mdAuxIo.Length || addr < 0 || addr > 0x7F then -1
+        elif mdI2cAddrOnly port 4 addr < 0 then -1
+        else
+            mdAuxHdr 4 addr 1
+            mdTx.[4] <- v
+            mdAuxXfer port 5
+    let mdAuxEdidBlock port slot block =
+        if port < 0 || port >= mdAuxIo.Length || slot < 0 || slot >= mdEdidLen.Length || block < 0 || block >= 8 then 0
+        else 1
+
+    // 1. Fail-closed bounds guards: zero MMIO reads/writes, zero delays.
+    let resetCounters () =
+        mdAuxErrors <- 0
+        mmioReads <- 0
+        mmioWrites <- 0
+        delays <- 0
+    resetCounters ()
+    let rawBoundsOk =
+        mdAuxRaw -1 4 = -1 && mdAuxRaw 9 4 = -1 && mdAuxRaw 0 0 = -1 && mdAuxRaw 0 21 = -1 &&
+        mmioReads = 0 && mmioWrites = 0 && delays = 0
+    resetCounters ()
+    let xferBoundsOk =
+        mdAuxXferMin -1 4 1 = -1 && mdAuxXferMin 9 4 1 = -1 &&
+        mdAuxXferMin 0 0 1 = -1 && mdAuxXferMin 0 21 1 = -1 &&
+        mdAuxXferMin 0 4 0 = -1 && mdAuxXferMin 0 4 21 = -1 &&
+        mdAuxErrors = 6 && mmioReads = 0 && mmioWrites = 0 && delays = 0
+    resetCounters ()
+    let dpcdBoundsOk =
+        mdDpcdRead -1 0 1 = -1 && mdDpcdRead 9 0 1 = -1 &&
+        mdDpcdRead 0 -1 1 = -1 && mdDpcdRead 0 0x100000 1 = -1 &&
+        mdDpcdRead 0 0 0 = -1 && mdDpcdRead 0 0 17 = -1 &&
+        mdDpcdWrite -1 0 1 = -1 && mdDpcdWrite 9 0 1 = -1 &&
+        mdDpcdWrite 0 -1 1 = -1 && mdDpcdWrite 0 0x100000 1 = -1 &&
+        mdDpcdWrite 0 0 0 = -1 && mdDpcdWrite 0 0 17 = -1 &&
+        mmioReads = 0 && mmioWrites = 0 && mdAuxErrors = 0
+    resetCounters ()
+    let i2cBoundsOk =
+        mdI2cAddrOnly -1 4 0x50 = -1 && mdI2cAddrOnly 9 4 0x50 = -1 &&
+        mdI2cAddrOnly 0 4 -1 = -1 && mdI2cAddrOnly 0 4 0x80 = -1 &&
+        mdI2cWrite1 -1 0x50 0 = -1 && mdI2cWrite1 9 0x50 0 = -1 &&
+        mdI2cWrite1 0 -1 0 = -1 && mdI2cWrite1 0 0x80 0 = -1 &&
+        mdAuxEdidBlock -1 0 0 = 0 && mdAuxEdidBlock 9 0 0 = 0 &&
+        mdAuxEdidBlock 0 -1 0 = 0 && mdAuxEdidBlock 0 8 0 = 0 &&
+        mdAuxEdidBlock 0 0 -1 = 0 && mdAuxEdidBlock 0 0 8 = 0 &&
+        mmioReads = 0 && mmioWrites = 0 && mdAuxErrors = 0
+    let reqMaskOk =
+        auxReplyCode <- 0
+        auxReplyLen <- 1
+        mdI2cAddrOnly 0 0x14 0x50 = 1 && mdTx.[0] = 0x40
+    // Oversized DPCD ACK returns requested len, never > len.
+    auxReplyCode <- 0
+    auxReplyLen <- 8
+    let dpcdClampOk = mdDpcdRead 0 0x100 4 = 4 && mdDpcdRead 0 0x100 1 = 1
+
+    // 2. GMBUS mock-MMIO: segment write timeout/NAK, wait-phase failure, clean read, bounds.
+    let regGmbus0 = 0xC5100
+    let regGmbus1 = 0xC5104
+    let regGmbus2 = 0xC5108
+    let regGmbus3 = 0xC510C
+    let gmSwRdy = 1 <<< 30
+    let gmCycleWait = 1 <<< 25
+    let gmCycleIndex = 2 <<< 25
+    let gmCycleStop = 4 <<< 25
+    let gmHwWaitPhase = 1 <<< 14
+    let gmHwRdy = 1 <<< 11
+    let gmSatoer = 1 <<< 10
+    let mutable gmScenario = 0
+    let mutable gmStatus = 0
+    let mutable gmStopCount = 0
+    let mutable gmClearCount = 0
+    let mutable gmReadCmdCount = 0
+    let mutable gmSegCmdCount = 0
+    let mutable gmReadWords = 0
+    let mutable gmWrites = 0
+    let gmRd r =
+        if r = regGmbus2 then
+            if gmScenario = 1 && gmSegCmdCount = 1 then 0 // seg write WaitRdy timeout
+            elif gmScenario = 2 && gmSegCmdCount = 1 then gmSatoer // seg write NAK
+            elif gmScenario = 3 && gmReadWords >= 32 then 0 // post-read wait-phase timeout
+            elif gmScenario = 4 && gmReadWords >= 32 then gmSatoer // post-read wait-phase SATOER
+            elif gmScenario = 5 && gmSegCmdCount = 1 then
+                // seg write WaitRdy succeeds first, then WaitPhase sees SATOER
+                let s = gmStatus
+                gmStatus <- gmSatoer
+                s
+            else gmStatus
+        elif r = regGmbus3 then
+            let w = gmReadWords
+            gmReadWords <- gmReadWords + 1
+            if gmReadWords >= 32 then gmStatus <- gmHwWaitPhase
+            else gmStatus <- gmHwRdy
+            w ||| ((w + 1) <<< 8) ||| ((w + 2) <<< 16) ||| ((w + 3) <<< 24)
+        else 0
+    let gmWr r v =
+        gmWrites <- gmWrites + 1
+        if r = regGmbus1 then
+            if v = (1 <<< 31) then
+                gmClearCount <- gmClearCount + 1
+                gmStatus <- 0
+            elif (v &&& gmCycleStop) <> 0 then
+                gmStopCount <- gmStopCount + 1
+                gmStatus <- 0
+            elif (v &&& gmSwRdy) <> 0 then
+                let addr = (v >>> 1) &&& 0x7F
+                if addr = 0x30 then
+                    gmSegCmdCount <- gmSegCmdCount + 1
+                    gmStatus <- gmHwRdy ||| gmHwWaitPhase
+                elif addr = 0x50 && (v &&& gmCycleIndex) <> 0 then
+                    gmReadCmdCount <- gmReadCmdCount + 1
+                    gmReadWords <- 0
+                    gmStatus <- gmHwRdy
+    let gmWaitRdy () =
+        let mutable n = 0
+        while (gmRd regGmbus2) &&& (gmHwRdy ||| gmSatoer) = 0 && n < 20 do
+            delays <- delays + 1
+            n <- n + 1
+        let st = gmRd regGmbus2
+        if st &&& gmSatoer <> 0 then -1 elif st &&& gmHwRdy <> 0 then 1 else 0
+    let gmWaitPhase () =
+        let mutable n = 0
+        while (gmRd regGmbus2) &&& (gmHwWaitPhase ||| gmSatoer) = 0 && n < 20 do
+            delays <- delays + 1
+            n <- n + 1
+        let st = gmRd regGmbus2
+        if st &&& gmSatoer <> 0 then -1 elif st &&& gmHwWaitPhase <> 0 then 1 else 0
+    let gmStop () =
+        gmWr regGmbus1 (gmSwRdy ||| gmCycleStop)
+        gmWr regGmbus1 0
+        gmWr regGmbus0 0
+    let gmClear () =
+        gmWr regGmbus1 (1 <<< 31)
+        gmWr regGmbus1 0
+        gmWr regGmbus0 0
+    let gmWrite1 addr v =
+        gmWr regGmbus3 v
+        gmWr regGmbus1 (gmSwRdy ||| gmCycleWait ||| (1 <<< 16) ||| (addr <<< 1))
+        let r = gmWaitRdy ()
+        if r <> 1 then r else gmWaitPhase ()
+    let gmRead128 slot dst index =
+        if slot < 0 || slot >= mdEdidLen.Length || dst < 0 || dst + 128 > mdEdidMax then 0
+        else
+            gmWr regGmbus1 (gmSwRdy ||| gmCycleIndex ||| gmCycleWait ||| (128 <<< 16) ||| (index <<< 8) ||| (0x50 <<< 1) ||| 1)
+            let mutable ok = 1
+            let mutable i = 0
+            while ok = 1 && i < 128 do
+                let r = gmWaitRdy ()
+                if r <> 1 then ok <- 0
+                else
+                    let v = gmRd regGmbus3
+                    for b = 0 to 3 do
+                        mdEdid.[slot * mdEdidMax + dst + i + b] <- (v >>> (8 * b)) &&& 0xFF
+                i <- i + 4
+            if ok = 1 && gmWaitPhase () <> 1 then ok <- 0
+            ok
+    let gmEdidBlock pin slot block =
+        if slot < 0 || slot >= mdEdidLen.Length || block < 0 || block >= 8 then 0
+        else
+            gmWr regGmbus0 pin
+            let seg = block / 2
+            let s = if seg > 0 then gmWrite1 0x30 seg else 1
+            let ok = if s <> 1 then 0 else gmRead128 slot (block * 128) ((block % 2) * 128)
+            if ok = 1 then gmStop () else gmClear ()
+            ok
+    let gmReset sc =
+        gmScenario <- sc
+        gmStatus <- 0
+        gmStopCount <- 0
+        gmClearCount <- 0
+        gmReadCmdCount <- 0
+        gmSegCmdCount <- 0
+        gmReadWords <- 0
+        gmWrites <- 0
+        delays <- 0
+    gmReset 0
+    let gmBoundsOk =
+        gmEdidBlock 2 -1 0 = 0 && gmEdidBlock 2 8 0 = 0 &&
+        gmEdidBlock 2 0 -1 = 0 && gmEdidBlock 2 0 8 = 0 &&
+        gmRead128 0 (mdEdidMax - 64) 0 = 0 &&
+        gmWrites = 0
+    gmReset 1
+    let gmSegTimeoutOk =
+        gmEdidBlock 2 0 2 = 0 && gmSegCmdCount = 1 && gmReadCmdCount = 0 &&
+        gmStopCount = 0 && gmClearCount = 1
+    gmReset 2
+    let gmSegNakOk =
+        gmEdidBlock 2 0 2 = 0 && gmSegCmdCount = 1 && gmReadCmdCount = 0 &&
+        gmStopCount = 0 && gmClearCount = 1 && delays = 0
+    gmReset 3
+    let gmPhaseTimeoutOk =
+        gmEdidBlock 2 0 0 = 0 && gmReadCmdCount = 1 && gmStopCount = 0 && gmClearCount = 1
+    gmReset 4
+    let gmPhaseNakOk =
+        gmEdidBlock 2 0 0 = 0 && gmReadCmdCount = 1 && gmStopCount = 0 && gmClearCount = 1
+    gmReset 5
+    let gmSegPhaseNakOk =
+        gmEdidBlock 2 0 2 = 0 && gmSegCmdCount = 1 && gmReadCmdCount = 0 &&
+        gmStopCount = 0 && gmClearCount = 1
+    gmReset 0
+    let gmClean0Ok =
+        gmEdidBlock 2 0 0 = 1 && gmSegCmdCount = 0 && gmReadCmdCount = 1 &&
+        gmStopCount = 1 && gmClearCount = 0 && mdEdid.[0] = 0 && mdEdid.[127] = 34
+    gmReset 0
+    let gmCleanSegOk =
+        gmEdidBlock 2 0 2 = 1 && gmSegCmdCount = 1 && gmReadCmdCount = 1 &&
+        gmStopCount = 1 && gmClearCount = 0 &&
+        mdEdid.[256] = 0 && mdEdid.[383] = 34
+
+    // 3. EDID / CTA-861 / DisplayID malformed block bounds checks (os/intel_edid.fs mirror).
+    let mdE slot i = mdEdid.[slot * mdEdidMax + i]
+    let mdModeAdd slot clk ha va ht vt =
+        let n = mdModeCount.[slot]
+        if n < 24 && clk > 0 && ha > 0 && va > 0 && ht > ha && vt > va then
+            let b = (slot * 24 + n) * 10
+            mdModes.[b] <- clk
+            mdModes.[b + 1] <- ha
+            mdModes.[b + 5] <- va
+            mdModeCount.[slot] <- n + 1
+    let mdParseVsdb slot o len =
+        if len >= 3 then
+            let oui = (mdE slot (o + 1)) ||| ((mdE slot (o + 2)) <<< 8) ||| ((mdE slot (o + 3)) <<< 16)
+            if oui = 0x000C03 then mdSinkHdmi.[slot] <- 1
+            if oui = 0xC45DD8 && len >= 6 then
+                mdSinkMaxTmds.[slot] <- (mdE slot (o + 5)) * 5000
+                mdSinkScdc.[slot] <- ((mdE slot (o + 6)) >>> 7) &&& 1
+    let mdParseCta slot b =
+        mdSinkCta.[slot] <- 1
+        let d = mdE slot (b + 2)
+        if d >= 4 && d <= 127 then
+            if (mdE slot (b + 3)) &&& 0x30 <> 0 then mdSinkYcc.[slot] <- 1
+            let dataEnd = b + d
+            let mutable o = b + 4
+            while o < dataEnd do
+                let hdr = mdE slot o
+                let tag = hdr >>> 5
+                let len = hdr &&& 0x1F
+                if o + 1 + len > dataEnd then
+                    o <- dataEnd
+                else
+                    if tag = 2 then
+                        for k = 1 to len do
+                            let svd = mdE slot (o + k)
+                            let vic = if svd >= 129 && svd <= 192 then svd &&& 0x7F else svd
+                            if vic = 16 then mdModeAdd slot 148500 1920 1080 2200 1125
+                    if tag = 3 then mdParseVsdb slot o len
+                    o <- o + 1 + len
+    let mdParseDisplayId slot b =
+        let s = b + 1
+        let secLen = mdE slot (s + 1)
+        let mutable o = s + 4
+        let e =
+            let cand = s + 4 + secLen
+            if cand < b + 127 then cand else b + 127
+        while o + 3 <= e do
+            let tag = mdE slot o
+            let len = mdE slot (o + 2)
+            if o + 3 + len > e then
+                o <- e
+            else
+                if tag = 0x03 || tag = 0x22 then
+                    let mutable k = 0
+                    while k + 20 <= len do
+                        let baseO = o + 3 + k
+                        let clk = ((mdE slot baseO) ||| ((mdE slot (baseO + 1)) <<< 8) ||| ((mdE slot (baseO + 2)) <<< 16)) + 1
+                        let ha = (mdE slot (baseO + 4)) ||| ((mdE slot (baseO + 5)) <<< 8)
+                        let hbl = (mdE slot (baseO + 6)) ||| ((mdE slot (baseO + 7)) <<< 8)
+                        let va = (mdE slot (baseO + 12)) ||| ((mdE slot (baseO + 13)) <<< 8)
+                        let vbl = (mdE slot (baseO + 14)) ||| ((mdE slot (baseO + 15)) <<< 8)
+                        mdModeAdd slot (clk * (if tag = 0x03 then 10 else 1)) (ha + 1) (va + 1) (ha + hbl + 2) (va + vbl + 2)
+                        k <- k + 20
+                o <- o + 3 + len
+    let mdParseEdid slot =
+        if slot >= 0 && slot < mdEdidLen.Length then
+            mdModeCount.[slot] <- 0
+            mdSinkHdmi.[slot] <- 0
+            mdSinkMaxTmds.[slot] <- 0
+            mdSinkScdc.[slot] <- 0
+            mdSinkCta.[slot] <- 0
+            mdSinkYcc.[slot] <- 0
+            let edidLen = if mdEdidLen.[slot] < mdEdidMax then mdEdidLen.[slot] else mdEdidMax
+            if edidLen >= 128 then
+                let mutable blk = 1
+                while (blk + 1) * 128 <= edidLen do
+                    let tag = mdE slot (blk * 128)
+                    if tag = 0x02 then mdParseCta slot (blk * 128)
+                    if tag = 0x70 then mdParseDisplayId slot (blk * 128)
+                    blk <- blk + 1
+    let clearSlot7 () =
+        for i = 0 to mdEdidMax - 1 do
+            mdEdid.[7 * mdEdidMax + i] <- 0
+    // 3a. Valid CTA in block 7 with VIC 16 + HDMI 1.4 VSDB + HF-VSDB.
+    clearSlot7 ()
+    let b7 = 7 * mdEdidMax + 7 * 128
+    mdEdid.[b7] <- 0x02
+    mdEdid.[b7 + 2] <- 18
+    mdEdid.[b7 + 3] <- 0x20
+    mdEdid.[b7 + 4] <- (2 <<< 5) ||| 1
+    mdEdid.[b7 + 5] <- 16
+    mdEdid.[b7 + 6] <- (3 <<< 5) ||| 3
+    mdEdid.[b7 + 7] <- 0x03
+    mdEdid.[b7 + 8] <- 0x0C
+    mdEdid.[b7 + 9] <- 0x00
+    mdEdid.[b7 + 10] <- (3 <<< 5) ||| 6
+    mdEdid.[b7 + 11] <- 0xD8
+    mdEdid.[b7 + 12] <- 0x5D
+    mdEdid.[b7 + 13] <- 0xC4
+    mdEdid.[b7 + 15] <- 120 // 600 MHz
+    mdEdid.[b7 + 16] <- 0x80 // SCDC present
+    mdEdidLen.[7] <- 1024
+    mdParseEdid 7
+    let ctaValidOk =
+        mdSinkCta.[7] = 1 && mdSinkYcc.[7] = 1 && mdSinkHdmi.[7] = 1 &&
+        mdSinkMaxTmds.[7] = 600000 && mdSinkScdc.[7] = 1 && mdModeCount.[7] = 1
+    // 3b. CTA with d = 200 (> 127) must be skipped safely without reading past block 7.
+    clearSlot7 ()
+    mdEdid.[b7] <- 0x02
+    mdEdid.[b7 + 2] <- 200
+    mdEdid.[b7 + 3] <- 0x20
+    mdEdid.[b7 + 4] <- (2 <<< 5) ||| 1
+    mdEdid.[b7 + 5] <- 16
+    mdEdidLen.[7] <- 1024
+    mdParseEdid 7
+    let ctaBadDOk =
+        mdSinkCta.[7] = 1 && mdSinkYcc.[7] = 0 && mdModeCount.[7] = 0 && mdSinkHdmi.[7] = 0
+    // 3c. CTA with truncated HF-VSDB (len = 6 extending past dataEnd) must not parse VSDB.
+    clearSlot7 ()
+    mdEdid.[b7] <- 0x02
+    mdEdid.[b7 + 2] <- 9
+    mdEdid.[b7 + 4] <- (3 <<< 5) ||| 6
+    mdEdid.[b7 + 5] <- 0xD8
+    mdEdid.[b7 + 6] <- 0x5D
+    mdEdid.[b7 + 7] <- 0xC4
+    mdEdid.[b7 + 9] <- 120
+    mdEdid.[b7 + 10] <- 0x80
+    mdEdidLen.[7] <- 1024
+    mdParseEdid 7
+    let ctaTruncVsdbOk = mdSinkMaxTmds.[7] = 0 && mdSinkScdc.[7] = 0
+    // 3d. DisplayID truncated timing block (len = 20 exceeding e) must not read past e.
+    clearSlot7 ()
+    mdEdid.[b7] <- 0x70
+    mdEdid.[b7 + 2] <- 15 // e = b7 + 20
+    mdEdid.[b7 + 5] <- 0x03
+    mdEdid.[b7 + 7] <- 20 // needs 23 bytes, only 15 available
+    mdEdid.[b7 + 8] <- 0xE7 // clk = 148500
+    mdEdid.[b7 + 9] <- 0x39
+    mdEdid.[b7 + 12] <- 0x7F
+    mdEdid.[b7 + 13] <- 0x07
+    mdEdid.[b7 + 14] <- 0x17
+    mdEdid.[b7 + 15] <- 0x01
+    mdEdid.[b7 + 20] <- 0x37
+    mdEdid.[b7 + 21] <- 0x04
+    mdEdid.[b7 + 22] <- 0x2C
+    mdEdidLen.[7] <- 1024
+    mdParseEdid 7
+    let didTruncOk = mdModeCount.[7] = 0
+    // 3e. Valid DisplayID type I block parses cleanly.
+    mdEdid.[b7 + 2] <- 23 // e = b7 + 28 (exact fit for 3 + 20)
+    mdParseEdid 7
+    let didValidOk = mdModeCount.[7] = 1
+    // 3f. Truncated mdEdidLen = 192 skips partial block 1; oversized mdEdidLen = 2048 caps safely.
+    clearSlot7 ()
+    let b1 = 7 * mdEdidMax + 128
+    mdEdid.[b1] <- 0x02
+    mdEdid.[b1 + 2] <- 4
+    mdEdid.[b1 + 3] <- 0x20
+    mdEdidLen.[7] <- 192
+    mdParseEdid 7
+    let edidTruncLenOk = mdSinkCta.[7] = 0
+    mdEdidLen.[7] <- 2048
+    mdParseEdid 7
+    let edidCapLenOk = mdSinkCta.[7] = 1 && mdSinkYcc.[7] = 1
+
+    rawBoundsOk && xferBoundsOk && dpcdBoundsOk && i2cBoundsOk && reqMaskOk && dpcdClampOk &&
+    gmBoundsOk && gmSegTimeoutOk && gmSegNakOk && gmPhaseTimeoutOk && gmPhaseNakOk &&
+    gmSegPhaseNakOk && gmClean0Ok && gmCleanSegOk &&
+    ctaValidOk && ctaBadDOk && ctaTruncVsdbOk && didTruncOk && didValidOk &&
+    edidTruncLenOk && edidCapLenOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -6208,4 +6663,5 @@ let main () =
     if result = 42 && not (checkGen9Wave22 ()) then result <- 600
     if result = 42 && not (checkGen9Wave23 ()) then result <- 610
     if result = 42 && not (checkGen9Wave24 ()) then result <- 620
+    if result = 42 && not (checkGen9Wave25 ()) then result <- 630
     result
