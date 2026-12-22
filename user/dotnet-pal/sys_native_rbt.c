@@ -86,14 +86,12 @@ int PalVirtualProtect(void *lpAddress, size_t dwSize, uint32_t flNewProtect, uin
     if (lpAddress == NULL ||
         !pal_is_page_aligned(lpAddress) ||
         pal_size_to_pages(dwSize, &pages) != 0 ||
-        flNewProtect > PAL_PAGE_EXECUTE_READ) {
+        flNewProtect > PAL_PAGE_EXECUTE_READ ||
+        (lpflOldProtect != NULL && (((uintptr_t)lpflOldProtect & 3U) != 0U))) {
         *rbt_pal_errno() = RBT_EINVAL;
         return -1;
     }
-    if (lpflOldProtect != NULL) {
-        *lpflOldProtect = 0U;
-    }
-    return rbt_pal_protect_pages(lpAddress, pages, flNewProtect);
+    return rbt_pal_protect_pages_ex(lpAddress, pages, flNewProtect, lpflOldProtect);
 }
 
 int PalVirtualFree(void *lpAddress, size_t dwSize) {
@@ -241,4 +239,199 @@ int pal_cond_broadcast(pal_cond_t *c) {
     }
     __atomic_fetch_add(&c->seq, 1U, __ATOMIC_RELEASE);
     return (rbt_pal_futex_wake(&c->seq, PAL_MAX_FUTEX_WAKE) < 0) ? -1 : 0;
+}
+
+/* ---- Futex-backed manual/auto-reset event primitives ---- */
+
+int pal_event_init(pal_event_t *ev, int manual_reset, int initial_state) {
+    if (ev == NULL) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return -1;
+    }
+    ev->manual_reset = manual_reset ? 1U : 0U;
+    __atomic_store_n(&ev->signaled, initial_state ? 1U : 0U, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int pal_event_set(pal_event_t *ev) {
+    if (ev == NULL) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return -1;
+    }
+    __atomic_store_n(&ev->signaled, 1U, __ATOMIC_RELEASE);
+    uint32_t max_wake = ev->manual_reset ? PAL_MAX_FUTEX_WAKE : 1U;
+    return (rbt_pal_futex_wake(&ev->signaled, max_wake) < 0) ? -1 : 0;
+}
+
+int pal_event_reset(pal_event_t *ev) {
+    if (ev == NULL) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return -1;
+    }
+    __atomic_store_n(&ev->signaled, 0U, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int pal_event_wait(pal_event_t *ev) {
+    if (ev == NULL) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return -1;
+    }
+    if (ev->manual_reset) {
+        while (__atomic_load_n(&ev->signaled, __ATOMIC_ACQUIRE) == 0U) {
+            int rc = rbt_pal_futex_wait(&ev->signaled, 0U, 0ULL);
+            if (rc < 0 && *rbt_pal_errno() != RBT_EAGAIN) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+    for (;;) {
+        uint32_t expected = 1U;
+        if (__atomic_compare_exchange_n(
+                &ev->signaled, &expected, 0U, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return 0;
+        }
+        int rc = rbt_pal_futex_wait(&ev->signaled, 0U, 0ULL);
+        if (rc < 0 && *rbt_pal_errno() != RBT_EAGAIN) {
+            return -1;
+        }
+    }
+}
+
+/* ---- Capability-scoped Packages/1 & log helpers (no PalGetModuleFileName) ---- */
+
+int64_t PalPkgOpen(uint64_t pkg_cap, uint64_t hash_hi, uint64_t hash_lo, uint64_t *out_size) {
+    return rbt_pal_pkg_open_asset(pkg_cap, hash_hi, hash_lo, out_size);
+}
+
+int64_t PalPkgRead(int64_t asset_handle, uint64_t offset, void *dst, size_t len) {
+    return rbt_pal_pkg_read_asset(asset_handle, offset, dst, len);
+}
+
+int PalPkgClose(int64_t asset_handle) {
+    return rbt_pal_pkg_close_asset(asset_handle);
+}
+
+int64_t PalWriteLog(uint64_t log_cap, const void *buf, size_t len) {
+    return rbt_pal_write_log(log_cap, buf, len);
+}
+
+/* ---- Per-thread TLS slots backed by rbt_pal_tls_t ---- */
+
+static uint32_t g_tls_alloc_mask;
+static uint32_t g_tls_gen[PAL_TLS_MAX_SLOTS];
+
+uint32_t PalTlsAlloc(void) {
+    uint32_t mask = __atomic_load_n(&g_tls_alloc_mask, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (mask == 0xFFFFFFFFU) {
+            *rbt_pal_errno() = RBT_ENOMEM;
+            return PAL_TLS_INVALID_INDEX;
+        }
+        uint32_t idx = 0U;
+        while (idx < PAL_TLS_MAX_SLOTS && ((mask & (1U << idx)) != 0U)) {
+            idx++;
+        }
+        uint32_t desired = mask | (1U << idx);
+        if (__atomic_compare_exchange_n(
+                &g_tls_alloc_mask, &mask, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&g_tls_gen[idx], __ATOMIC_RELAXED) == 0U) {
+                __atomic_store_n(&g_tls_gen[idx], 1U, __ATOMIC_RELEASE);
+            }
+            return idx;
+        }
+    }
+}
+
+int PalTlsFree(uint32_t slot_index) {
+    if (slot_index >= PAL_TLS_MAX_SLOTS) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return -1;
+    }
+    uint32_t bit = 1U << slot_index;
+    if ((__atomic_load_n(&g_tls_alloc_mask, __ATOMIC_ACQUIRE) & bit) == 0U) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return -1;
+    }
+    rbt_pal_tls_t *tls = rbt_pal_current_tls();
+    tls->slots[slot_index] = NULL;
+    tls->slot_gen[slot_index] = 0U;
+    uint32_t next_gen = __atomic_add_fetch(&g_tls_gen[slot_index], 1U, __ATOMIC_RELEASE);
+    if (next_gen == 0U) {
+        __atomic_store_n(&g_tls_gen[slot_index], 1U, __ATOMIC_RELEASE);
+    }
+    __atomic_fetch_and(&g_tls_alloc_mask, ~bit, __ATOMIC_RELEASE);
+    return 0;
+}
+
+void *PalTlsGet(uint32_t slot_index) {
+    if (slot_index >= PAL_TLS_MAX_SLOTS ||
+        ((__atomic_load_n(&g_tls_alloc_mask, __ATOMIC_ACQUIRE) & (1U << slot_index)) == 0U)) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return NULL;
+    }
+    uint32_t gen = __atomic_load_n(&g_tls_gen[slot_index], __ATOMIC_ACQUIRE);
+    rbt_pal_tls_t *tls = rbt_pal_current_tls();
+    if (tls->slot_gen[slot_index] != gen) {
+        return NULL;
+    }
+    return tls->slots[slot_index];
+}
+
+int PalTlsSet(uint32_t slot_index, void *value) {
+    if (slot_index >= PAL_TLS_MAX_SLOTS ||
+        ((__atomic_load_n(&g_tls_alloc_mask, __ATOMIC_ACQUIRE) & (1U << slot_index)) == 0U)) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return -1;
+    }
+    uint32_t gen = __atomic_load_n(&g_tls_gen[slot_index], __ATOMIC_ACQUIRE);
+    rbt_pal_tls_t *tls = rbt_pal_current_tls();
+    tls->slots[slot_index] = value;
+    tls->slot_gen[slot_index] = gen;
+    return 0;
+}
+
+/* ---- Full-barrier Interlocked* atomics ---- */
+
+int32_t PalInterlockedIncrement32(volatile int32_t *addend) {
+    return __atomic_add_fetch(addend, 1, __ATOMIC_SEQ_CST);
+}
+
+int32_t PalInterlockedDecrement32(volatile int32_t *addend) {
+    return __atomic_sub_fetch(addend, 1, __ATOMIC_SEQ_CST);
+}
+
+int32_t PalInterlockedExchange32(volatile int32_t *target, int32_t value) {
+    return __atomic_exchange_n(target, value, __ATOMIC_SEQ_CST);
+}
+
+int32_t PalInterlockedCompareExchange32(volatile int32_t *dest, int32_t exchange, int32_t comparand) {
+    __atomic_compare_exchange_n(dest, &comparand, exchange, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return comparand;
+}
+
+int32_t PalInterlockedAdd32(volatile int32_t *addend, int32_t value) {
+    return __atomic_add_fetch(addend, value, __ATOMIC_SEQ_CST);
+}
+
+int64_t PalInterlockedIncrement64(volatile int64_t *addend) {
+    return __atomic_add_fetch(addend, 1LL, __ATOMIC_SEQ_CST);
+}
+
+int64_t PalInterlockedDecrement64(volatile int64_t *addend) {
+    return __atomic_sub_fetch(addend, 1LL, __ATOMIC_SEQ_CST);
+}
+
+int64_t PalInterlockedExchange64(volatile int64_t *target, int64_t value) {
+    return __atomic_exchange_n(target, value, __ATOMIC_SEQ_CST);
+}
+
+int64_t PalInterlockedCompareExchange64(volatile int64_t *dest, int64_t exchange, int64_t comparand) {
+    __atomic_compare_exchange_n(dest, &comparand, exchange, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return comparand;
+}
+
+int64_t PalInterlockedAdd64(volatile int64_t *addend, int64_t value) {
+    return __atomic_add_fetch(addend, value, __ATOMIC_SEQ_CST);
 }

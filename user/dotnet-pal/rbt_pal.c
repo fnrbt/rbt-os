@@ -48,11 +48,16 @@ static inline int64_t rbt_syscall4(int64_t nr, int64_t a0, int64_t a1, int64_t a
     return rbt_syscall6(nr, a0, a1, a2, a3, 0, 0);
 }
 
-/* Read the thread-local errno pointer via `%fs:0` (SysV TLS self-pointer). */
-int *rbt_pal_errno(void) {
+/* Read the current thread's control block pointer via `%fs:0` (SysV TLS self-pointer). */
+rbt_pal_tls_t *rbt_pal_current_tls(void) {
     rbt_pal_tls_t *tls;
     __asm__ volatile("movq %%fs:0, %0" : "=r"(tls) : : "memory");
-    return (int *)&tls->err;
+    return tls;
+}
+
+/* Read the thread-local errno pointer via `%fs:0` (SysV TLS self-pointer). */
+int *rbt_pal_errno(void) {
+    return (int *)&rbt_pal_current_tls()->err;
 }
 
 static inline void rbt_set_errno(int err) {
@@ -87,6 +92,10 @@ int rbt_pal_init_tls(rbt_pal_tls_t *tls) {
     tls->err = 0;
     tls->reserved = 0;
     tls->user_data = 0;
+    for (uint32_t i = 0; i < RBT_PAL_TLS_SLOTS; i++) {
+        tls->slots[i] = NULL;
+        tls->slot_gen[i] = 0U;
+    }
     return rbt_pal_set_fs_base((uint64_t)(uintptr_t)tls);
 }
 
@@ -118,16 +127,24 @@ int rbt_pal_free_pages(void *addr, size_t page_count) {
         (int64_t)page_count));
 }
 
-int rbt_pal_protect_pages(void *addr, size_t page_count, uint32_t prot) {
-    if (addr == NULL || page_count == 0 || !rbt_is_valid_prot(prot)) {
+int rbt_pal_protect_pages_ex(void *addr, size_t page_count, uint32_t prot, uint32_t *out_old_prot) {
+    if (addr == NULL ||
+        page_count == 0 ||
+        !rbt_is_valid_prot(prot) ||
+        (out_old_prot != NULL && (((uintptr_t)out_old_prot & 3U) != 0U))) {
         rbt_set_errno(RBT_EINVAL);
         return -1;
     }
-    return rbt_finish_int(rbt_syscall3(
+    return rbt_finish_int(rbt_syscall4(
         RBT_SYS_PROTECT_PAGES,
         (int64_t)(uintptr_t)addr,
         (int64_t)page_count,
-        (int64_t)prot));
+        (int64_t)prot,
+        (int64_t)(uintptr_t)out_old_prot));
+}
+
+int rbt_pal_protect_pages(void *addr, size_t page_count, uint32_t prot) {
+    return rbt_pal_protect_pages_ex(addr, page_count, prot, NULL);
 }
 
 int64_t rbt_pal_spawn_thread(rbt_pal_thread_entry_t entry, void *stack_top, uint64_t arg0) {
