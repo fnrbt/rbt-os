@@ -167,6 +167,71 @@ or SDMA execution) so `aperture`, `discovery` and `rom` remain unchanged:
   than aliasing to VMID 0. Ring wrap-around and bounded execution loops are
   enforced; `PollSdma(inst)` resumes a blocked `POLL_REGMEM`.
 
+Wave 3 extends `fakeamd/Core/Navi22.fs` while keeping the default 3-arg
+`Navi22` constructor cold (`C2PMSG_81 = 0`, BAR 2 doorbells rejected, no IH,
+PSP, SDMA or GFX10 CP execution) so `aperture`, `discovery` and `rom` remain
+unchanged:
+- **OSSSYS v5.0.0 IH ring 0** (`osssys_5_0_0_offset.h`,
+  `osssys_5_0_0_sh_mask.h`, `navi10_ih.c`, `soc15_ih_clientid.h`,
+  `irqsrcs_sdma{0,1}_5_0.h`, `irqsrcs_vmc_1_0.h`, `irqsrcs_gfx_10_1.h`):
+  registers in OSSSYS segment 0 (`0x10A0`): `IH_VMID_0_LUT` (`0x0000`, 16
+  entries), `IH_VMID_0_LUT_MM` (`0x0010`, 16 entries), `IH_RB_CNTL` (`0x0080`),
+  `IH_RB_BASE`/`HI` (`0x0081`/`0x0082`, `[39:8]`/`[47:40]`), `IH_RB_RPTR`
+  (`0x0083`), `IH_RB_WPTR` (`0x0084`, `RB_OVERFLOW` bit 0, `OFFSET` mask
+  `0x3FFFC`), `IH_RB_WPTR_ADDR_HI`/`LO` (`0x0085`/`0x0086`), `IH_DOORBELL_RPTR`
+  (`0x0087`, `OFFSET` bits `[25:0]`, `ENABLE` bit 28), `IH_CNTL` (`0x00C0`),
+  `IH_CNTL2` (`0x00C1`), and `IH_STATUS` (`0x00C2`). Following Linux
+  `navi10_ih.c`, the GPU writes 32-byte SOC15 IVs to physical MC memory
+  (VRAM or host DMA), DMA-writes `wptr | overflow` to `IH_RB_WPTR_ADDR_{LO,HI}`
+  when `WPTR_WRITEBACK_ENABLE` (bit 8) is set, and raises vector 0. The driver
+  returns `rptr` through the BAR 2 32-bit `IH_DOORBELL_RPTR` doorbell (4- or
+  8-byte writes accepted) or MMIO `IH_RB_RPTR`; `RPTR_REARM` (bit 21) re-raises
+  vector 0 if unread entries remain. Full-ring drops latch `RB_OVERFLOW` when
+  `WPTR_OVERFLOW_ENABLE` (bit 16) is set and clear on `IH_RB_CNTL` bit 31
+  (`WPTR_OVERFLOW_CLEAR`). SDMA v5.2 `TRAP` (`client 0x08/0x09`, `src 224`),
+  GFXHUB v2.1 faults (`client 0x1B`, `src 0`, with VMID and `IH_VMID_n_LUT`
+  PASID), and GFX10 CP EOP/bad-opcode interrupts (`client 0x14`, `src 181/183`)
+  post IVs when IH is enabled, falling back to direct `RaiseVector 0` only when
+  IH is disabled in active engine mode (cold 3-arg `Navi22` remains silent on
+  faults). Timestamps use a deterministic monotonic counter rather than a real
+  25 MHz wall clock.
+- **VMID 1..15 multi-level page-table walks** (`gc_10_3_0_offset.h`,
+  `gc_10_3_0_sh_mask.h`, `gfxhub_v2_1.c`): initializes all 16 contexts
+  (`GCVM_CONTEXT0..15_CNTL` stride 1 dword from `0x15FC`;
+  `PAGE_TABLE_{BASE,START,END}_ADDR_{LO,HI}32` stride 2 dwords from
+  `0x1667`/`0x1687`/`0x16A7`) and honors `GCVM_CONTEXTS_DISABLE` (`0x160C`).
+  `TranslateVmid(vmid, mcAddr, write)` and `TranslateVmid0(mcAddr)` share the
+  same `walkPageTables` helper (flat depth 0 and multi-level depths 1..3 with
+  `AMDGPU_PDE_PTE` bit 54 huge pages). Non-zero VMIDs never alias to physical
+  VRAM identity or the AGP aperture; disabled/out-of-range/unmapped accesses
+  latch GFXHUB faults with the faulting VMID in bits `[23:20]`. SDMA v5.2 now
+  executes non-zero `RB_VMID` rings and non-zero IB VMIDs (retaining `ibVmid`
+  across blocked `POLL_REGMEM` resumes); an unconfigured non-zero `RB_VMID`
+  still fails cleanly via a real VMID translation fault instead of aliasing
+  to VMID 0.
+- **Minimal opt-in GC 10.3.2 GFX10 ring/CP stub** (`gc_10_3_0_offset.h`,
+  `gc_10_3_0_sh_mask.h`, `gfx_v10_0.c`, `nvd.h`, `irqsrcs_gfx_10_1.h`):
+  registers in GC segment 0 (`0x1260`): `GRBM_STATUS` (`0x0DA4`, idle 0),
+  `GRBM_GFX_CNTL` (`0x0DC2`), `CP_STAT` (`0x0F40`, idle 0), `CP_MEC_CNTL`
+  (`0x0F55`), `CP_ME_CNTL` (`0x0F56`, reset halted: bits `24|26|28`),
+  `CP_RB0_RPTR` (`0x0F60`), `CP_RB_WPTR_DELAY` (`0x0F61`),
+  `CP_RB_WPTR_POLL_CNTL` (`0x0F62`), `CP_RB0_BASE`/`HI` (`0x1DE0`/`0x1E51`,
+  `addr >> 8` / `addr >> 40`), `CP_RB0_CNTL` (`0x1DE1`, `RB_BUFSZ` bits `[5:0]`,
+  `RB_NO_UPDATE` bit 27), `CP_RB0_RPTR_ADDR`/`HI` (`0x1DE3`/`0x1DE4`),
+  `CP_RB_VMID` (`0x1DF1`), `CP_RB0_WPTR`/`HI` (`0x1DF4`/`0x1DF5`, in dwords),
+  `CP_RB_DOORBELL_RANGE_{LOWER,UPPER}` (`0x1DFA`/`0x1DFB`), `CP_INT_CNTL_RING0`
+  (`0x1E0A`, `TIME_STAMP_INT_ENABLE` bit 26), `CP_RB_WPTR_POLL_ADDR_{LO,HI}`
+  (`0x1E8B`/`0x1E8C`), `CP_RB_DOORBELL_CONTROL` (`0x1E8D`, `DOORBELL_OFFSET`
+  bits `[27:2]`, `DOORBELL_EN` bit 30), and `CP_RB_ACTIVE` (`0x1F40`). Supports
+  BAR 2 64-bit doorbell and MMIO `WPTR` kicks, `RPTR` writeback, ring wrap,
+  type-2 NOPs, and PM4 type-3 `NOP` (`0x10`), `WRITE_DATA` (`0x37`, register
+  and memory/L2), `RELEASE_MEM` (`0x49`, 32-bit/64-bit/timestamp write + EOP
+  IV when `CP_INT_CNTL_RING0` bit 26 is set), `SET_UCONFIG_REG` (`0x79`, base
+  `0xC000`), and `INDIRECT_BUFFER`/`_CONST` (`0x3F`/`0x33`, bounded depth 4,
+  fetching and executing via the shared VMID walker). Unknown opcodes flag
+  `CpFaulted` and post `CP_BAD_OPCODE_ERROR` (`src 183`). No shaders, draw
+  calls, HQD/MEC queues, or compute dispatches are modeled.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
