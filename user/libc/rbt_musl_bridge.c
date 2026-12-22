@@ -126,6 +126,8 @@
 #define RBT_NR_SIGALTSTACK        131L
 #define RBT_NR_STATFS             137L
 #define RBT_NR_FSTATFS            138L
+#define RBT_NR_MLOCK              149L
+#define RBT_NR_MUNLOCK            150L
 #define RBT_NR_PRCTL              157L
 #define RBT_NR_ARCH_PRCTL         158L
 #define RBT_NR_SETRLIMIT          160L
@@ -1819,6 +1821,12 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
     case RBT_NR_MREMAP:
         if (pal == NULL) return -EACCES;
         return -ENOSYS;
+
+    case RBT_NR_MLOCK:
+    case RBT_NR_MUNLOCK:
+        if (pal == NULL) return -EACCES;
+        if (a1 == 0L) return -EINVAL;
+        return 0L; /* rbt-os has no swap; guest pages are always resident */
 
     case RBT_NR_MADVISE:
         switch ((int)a3) {

@@ -399,6 +399,8 @@ static void test_unbound_fail_closed(void) {
     assert(sc(9, 0, 4096, 7, 0x22, -1, 0) == -EACCES);      /* mmap RWX -> -EACCES */
     assert(sc(10, 0x1000, 4096, 7, 0, 0, 0) == -EACCES);    /* mprotect RWX -> -EACCES */
     assert(sc(11, 0x1000, 4096, 0, 0, 0, 0) == -EACCES);    /* munmap */
+    assert(sc(149, 0x1000, 4096, 0, 0, 0, 0) == -EACCES);   /* mlock */
+    assert(sc(150, 0x1000, 4096, 0, 0, 0, 0) == -EACCES);   /* munlock */
     assert(sc(228, 1, (long)&ts, 0, 0, 0, 0) == -EACCES);   /* clock_gettime */
     assert(sc(318, (long)buf, 16, 0, 0, 0, 0) == -EACCES);  /* getrandom */
     assert(sc(202, (long)&mask, 0, 0, 0, 0, 0) == -EACCES); /* futex */
@@ -556,6 +558,10 @@ static void test_bound_mem_time_sig_net(mock_pal_state_t *mp, mock_net_state_t *
     assert(sc(10, p, 4096, 7, 0, 0, 0) == -EACCES);         /* mprotect RWX rejected */
     assert(sc(10, p, 4096, 5, 0, 0, 0) == 0);               /* mprotect RX ok */
     assert(sc(28, p, 4096, 4, 0, 0, 0) == 0);               /* madvise DONTNEED ok */
+    assert(sc(149, 0, 4096, 0, 0, 0, 0) == -EINVAL);        /* mlock NULL -> -EINVAL */
+    assert(sc(149, p, 4096, 0, 0, 0, 0) == 0);              /* mlock non-swapping ok */
+    assert(sc(150, 0, 4096, 0, 0, 0, 0) == -EINVAL);        /* munlock NULL -> -EINVAL */
+    assert(sc(150, p, 4096, 0, 0, 0, 0) == 0);              /* munlock non-swapping ok */
     assert(sc(25, p, 4096, 8192, 0, 0, 0) == -ENOSYS);      /* mremap fallback */
     assert(sc(11, p, 8192, 0, 0, 0, 0) == 0);               /* munmap ok */
     assert(mp->alloc_calls >= 1 && mp->protect_calls == 1 && mp->free_calls == 1);

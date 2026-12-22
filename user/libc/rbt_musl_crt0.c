@@ -196,9 +196,39 @@ __attribute__((weak)) void rbt_musl_ring3_bind(void) {
 
 __attribute__((weak)) void _init(void) {
     rbt_musl_ring3_bind();
+    /* Note: musl's __libc_start_init() runs [__init_array_start, __init_array_end)
+     * immediately after calling _init(), so constructors must NOT be invoked here.
+     */
 }
 
 __attribute__((weak)) void _fini(void) {}
+
+/* Satisfy hidden __dso_handle referenced by C++ / .NET NativeAOT __cxa_atexit
+ * registrations inside .init_array constructors.
+ */
+__attribute__((weak, visibility("hidden"))) void *__dso_handle = (void *)0;
+
+/* Optional mapped ELF64 header (provided by rbt-posix.ld FILEHDR PHDRS).
+ * Exposing AT_PHDR/AT_PHENT/AT_PHNUM allows musl's __init_tls() to locate
+ * PT_TLS and initialize thread-local storage (e.g. .NET NativeAOT).
+ */
+extern const unsigned char __ehdr_start[] __attribute__((weak));
+
+static uint16_t rbt_crt_u16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8U));
+}
+
+static uint64_t rbt_crt_ehdr_u64_le(const uint8_t *p) {
+    uint64_t lo = (uint64_t)p[0] |
+                  ((uint64_t)p[1] << 8U) |
+                  ((uint64_t)p[2] << 16U) |
+                  ((uint64_t)p[3] << 24U);
+    uint64_t hi = (uint64_t)p[4] |
+                  ((uint64_t)p[5] << 8U) |
+                  ((uint64_t)p[6] << 16U) |
+                  ((uint64_t)p[7] << 24U);
+    return lo | (hi << 32U);
+}
 
 static unsigned char g_rbt_aux_random[16] = {
     0x72, 0x62, 0x74, 0x2d, 0x6d, 0x75, 0x73, 0x6c,
@@ -206,7 +236,7 @@ static unsigned char g_rbt_aux_random[16] = {
 };
 
 #define RBT_MAX_INIT_ARGS 32
-static long g_rbt_init_vec[1 + RBT_MAX_INIT_ARGS + 1 + 1 + 14];
+static long g_rbt_init_vec[1 + RBT_MAX_INIT_ARGS + 1 + 1 + 22];
 
 void __attribute__((used, noreturn)) rbt_musl_crt_start(void) {
     const char *const *default_argv = g_rbt_fallback_argv;
@@ -226,6 +256,26 @@ void __attribute__((used, noreturn)) rbt_musl_crt_start(void) {
     }
     g_rbt_init_vec[k++] = 0L;                           /* argv[argc] = NULL */
     g_rbt_init_vec[k++] = 0L;                           /* envp[0] = NULL */
+    if (__ehdr_start != NULL &&
+        __ehdr_start[0] == 0x7FU &&
+        __ehdr_start[1] == (unsigned char)'E' &&
+        __ehdr_start[2] == (unsigned char)'L' &&
+        __ehdr_start[3] == (unsigned char)'F' &&
+        __ehdr_start[4] == 2U) {
+        uint64_t phoff = rbt_crt_ehdr_u64_le(__ehdr_start + 32U);
+        uint16_t phent = rbt_crt_u16_le(__ehdr_start + 54U);
+        uint16_t phnum = rbt_crt_u16_le(__ehdr_start + 56U);
+        if (phoff >= 64ULL && phent >= 56U && phnum > 0U) {
+            g_rbt_init_vec[k++] = 3L;                   /* AT_PHDR */
+            g_rbt_init_vec[k++] = (long)(uintptr_t)(__ehdr_start + phoff);
+            g_rbt_init_vec[k++] = 4L;                   /* AT_PHENT */
+            g_rbt_init_vec[k++] = (long)phent;
+            g_rbt_init_vec[k++] = 5L;                   /* AT_PHNUM */
+            g_rbt_init_vec[k++] = (long)phnum;
+            g_rbt_init_vec[k++] = 7L;                   /* AT_BASE */
+            g_rbt_init_vec[k++] = 0L;
+        }
+    }
     g_rbt_init_vec[k++] = 6L;                           /* AT_PAGESZ */
     g_rbt_init_vec[k++] = 4096L;
     g_rbt_init_vec[k++] = 11L;                          /* AT_UID */
