@@ -1125,7 +1125,7 @@ static uint32_t alloc_ref_array(
     return slot_ref;
 }
 
-static uint32_t alloc_string(jvm_vm_t *vm, const uint8_t *utf8, uint32_t len) {
+static uint32_t alloc_string_uninit(jvm_vm_t *vm, uint32_t len) {
     uint32_t slot_ref = alloc_obj_slot(vm);
     if (slot_ref == 0U) {
         return 0U;
@@ -1144,7 +1144,6 @@ static uint32_t alloc_string(jvm_vm_t *vm, const uint8_t *utf8, uint32_t len) {
             vm->objs_used--;
             return 0U;
         }
-        jvm_memcpy(bytes, utf8, len);
     }
     jvm_obj_t *obj = &vm->objs[slot_ref - 1U];
     obj->kind = JVM_OBJ_STRING;
@@ -1154,6 +1153,14 @@ static uint32_t alloc_string(jvm_vm_t *vm, const uint8_t *utf8, uint32_t len) {
     obj->payload_offset = payload_off;
     obj->payload_size = payload_sz;
     obj->data.bytes = bytes;
+    return slot_ref;
+}
+
+static uint32_t alloc_string(jvm_vm_t *vm, const uint8_t *utf8, uint32_t len) {
+    uint32_t slot_ref = alloc_string_uninit(vm, len);
+    if (slot_ref != 0U && len > 0U) {
+        jvm_memcpy(vm->objs[slot_ref - 1U].data.bytes, utf8, len);
+    }
     return slot_ref;
 }
 
@@ -2154,6 +2161,44 @@ static int parse_i32_dec(const uint8_t *bytes, uint32_t len, int32_t *out_val) {
     return 1;
 }
 
+static int parse_i64_dec(const uint8_t *bytes, uint32_t len, int64_t *out_val) {
+    if (bytes == NULL || len == 0U) {
+        return 0;
+    }
+    uint32_t i = 0U;
+    int negative = 0;
+    uint8_t first = bytes[0];
+    if (first == (uint8_t)'-') {
+        negative = 1;
+        i = 1U;
+    } else if (first == (uint8_t)'+') {
+        i = 1U;
+    }
+    if (i >= len) {
+        return 0;
+    }
+    uint64_t max_mag = negative ? 9223372036854775808ULL : 9223372036854775807ULL;
+    uint64_t multmin = max_mag / 10ULL;
+    uint64_t result = 0ULL;
+    while (i < len) {
+        uint8_t ch = bytes[i++];
+        if (ch < (uint8_t)'0' || ch > (uint8_t)'9') {
+            return 0;
+        }
+        uint64_t digit = (uint64_t)(ch - (uint8_t)'0');
+        if (result > multmin) {
+            return 0;
+        }
+        result *= 10ULL;
+        if (digit > max_mag - result) {
+            return 0;
+        }
+        result += digit;
+    }
+    *out_val = negative ? (int64_t)(0ULL - result) : (int64_t)result;
+    return 1;
+}
+
 /* Dispatch built-in java/lang/String, StringBuilder, and Class virtual helpers.
  * Returns 1 if handled (with *out_rc set), 0 otherwise.
  */
@@ -2417,6 +2462,162 @@ static int try_invoke_builtin_virtual(
             *out_rc = frame_push(fr, val_ref(sref));
             return 1;
         }
+        if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
+            jvm_slice_eq_cstr(mn, mnl, "replace") &&
+            jvm_slice_eq_cstr(md, mdl, "(CC)Ljava/lang/String;")) {
+            if (fr->sp < 3U) {
+                *out_rc = JVM_ERR_STACK_UNDERFLOW;
+                return 1;
+            }
+            jvm_val_t new_v = fr->stack[fr->sp - 1U];
+            jvm_val_t old_v = fr->stack[fr->sp - 2U];
+            jvm_val_t self_v = fr->stack[fr->sp - 3U];
+            if (old_v.kind != JVM_VAL_INT || new_v.kind != JVM_VAL_INT) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            /* Drop char args; keep receiver rooted on fr->stack across potential GC. */
+            fr->sp -= 2U;
+            uint16_t old_c = (uint16_t)((uint32_t)old_v.v.i & 0xFFFFU);
+            uint16_t new_c = (uint16_t)((uint32_t)new_v.v.i & 0xFFFFU);
+            if (old_c == new_c) {
+                *out_rc = JVM_OK;
+                return 1;
+            }
+            uint8_t new_enc[3];
+            uint32_t new_enc_len = encode_mutf8_char(new_c, new_enc);
+            uint32_t pos = 0U;
+            uint32_t out_len = 0U;
+            int matched = 0;
+            while (pos < obj->count) {
+                uint32_t cur_off = pos;
+                uint16_t ch = 0U;
+                if (!mutf8_decode_next(obj->data.bytes, obj->count, &pos, &ch)) {
+                    fr->sp -= 1U;
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                uint32_t add_len = (ch == old_c) ? new_enc_len : (pos - cur_off);
+                if (ch == old_c) {
+                    matched = 1;
+                }
+                if (add_len > UINT32_MAX - out_len) {
+                    fr->sp -= 1U;
+                    *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError");
+                    return 1;
+                }
+                out_len += add_len;
+            }
+            if (!matched) {
+                /* No occurrences: leave `this` on top of stack. */
+                *out_rc = JVM_OK;
+                return 1;
+            }
+            uint32_t sref = alloc_string_uninit(vm, out_len);
+            if (sref == 0U) {
+                fr->sp -= 1U;
+                *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError");
+                return 1;
+            }
+            obj = get_obj(vm, self_v.v.ref);
+            jvm_obj_t *dst = get_obj(vm, sref);
+            if (obj == NULL || obj->kind != JVM_OBJ_STRING ||
+                dst == NULL || dst->kind != JVM_OBJ_STRING || dst->count != out_len) {
+                fr->sp -= 1U;
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            pos = 0U;
+            uint32_t wpos = 0U;
+            while (pos < obj->count) {
+                uint32_t cur_off = pos;
+                uint16_t ch = 0U;
+                if (!mutf8_decode_next(obj->data.bytes, obj->count, &pos, &ch)) {
+                    fr->sp -= 1U;
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                if (ch == old_c) {
+                    if (new_enc_len > out_len - wpos) {
+                        fr->sp -= 1U;
+                        *out_rc = JVM_ERR_VERIFY;
+                        return 1;
+                    }
+                    jvm_memcpy(dst->data.bytes + wpos, new_enc, new_enc_len);
+                    wpos += new_enc_len;
+                } else {
+                    uint32_t slen = pos - cur_off;
+                    if (slen > out_len - wpos) {
+                        fr->sp -= 1U;
+                        *out_rc = JVM_ERR_VERIFY;
+                        return 1;
+                    }
+                    jvm_memcpy(dst->data.bytes + wpos, obj->data.bytes + cur_off, slen);
+                    wpos += slen;
+                }
+            }
+            fr->sp -= 1U;
+            *out_rc = frame_push(fr, val_ref(sref));
+            return 1;
+        }
+        if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
+            jvm_slice_eq_cstr(md, mdl, "()Ljava/lang/String;")) {
+            int is_upper = jvm_slice_eq_cstr(mn, mnl, "toUpperCase");
+            int is_lower = jvm_slice_eq_cstr(mn, mnl, "toLowerCase");
+            if (is_upper || is_lower) {
+                if (fr->sp < 1U) {
+                    *out_rc = JVM_ERR_STACK_UNDERFLOW;
+                    return 1;
+                }
+                jvm_val_t self_v = fr->stack[fr->sp - 1U];
+                uint32_t pos = 0U;
+                int changed = 0;
+                while (pos < obj->count) {
+                    uint16_t ch = 0U;
+                    if (!mutf8_decode_next(obj->data.bytes, obj->count, &pos, &ch)) {
+                        fr->sp -= 1U;
+                        *out_rc = JVM_ERR_VERIFY;
+                        return 1;
+                    }
+                    if ((is_upper && ch >= (uint16_t)'a' && ch <= (uint16_t)'z') ||
+                        (is_lower && ch >= (uint16_t)'A' && ch <= (uint16_t)'Z')) {
+                        changed = 1;
+                    }
+                }
+                if (!changed) {
+                    /* No ASCII case change: leave `this` on top of stack. */
+                    *out_rc = JVM_OK;
+                    return 1;
+                }
+                /* Keep receiver rooted on fr->stack during allocation in case GC runs. */
+                uint32_t sref = alloc_string_uninit(vm, obj->count);
+                if (sref == 0U) {
+                    fr->sp -= 1U;
+                    *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError");
+                    return 1;
+                }
+                obj = get_obj(vm, self_v.v.ref);
+                jvm_obj_t *dst = get_obj(vm, sref);
+                if (obj == NULL || obj->kind != JVM_OBJ_STRING ||
+                    dst == NULL || dst->kind != JVM_OBJ_STRING || dst->count != obj->count) {
+                    fr->sp -= 1U;
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                for (uint32_t i = 0U; i < obj->count; i++) {
+                    uint8_t b = obj->data.bytes[i];
+                    if (is_upper && b >= (uint8_t)'a' && b <= (uint8_t)'z') {
+                        b = (uint8_t)(b - 0x20U);
+                    } else if (is_lower && b >= (uint8_t)'A' && b <= (uint8_t)'Z') {
+                        b = (uint8_t)(b + 0x20U);
+                    }
+                    dst->data.bytes[i] = b;
+                }
+                fr->sp -= 1U;
+                *out_rc = frame_push(fr, val_ref(sref));
+                return 1;
+            }
+        }
         if (jvm_slice_eq_cstr(mn, mnl, "equals") &&
             jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/Object;)Z")) {
             jvm_val_t other_v, self_v;
@@ -2664,7 +2865,7 @@ static int try_invoke_builtin_virtual(
     return 0;
 }
 
-/* Dispatch built-in java/util/Arrays, java/lang/Integer, and java/lang/String static helpers.
+/* Dispatch built-in java/util/Arrays, java/lang/Integer, java/lang/Long, and java/lang/String static helpers.
  * Returns 1 if handled (with *out_rc set), 0 otherwise.
  */
 static int try_invoke_builtin_static(
@@ -2786,7 +2987,10 @@ static int try_invoke_builtin_static(
         if (jvm_slice_eq_cstr(mn, mnl, "equals")) {
             int is_int = jvm_slice_eq_cstr(md, mdl, "([I[I)Z");
             int is_byte = jvm_slice_eq_cstr(md, mdl, "([B[B)Z");
-            if (!is_int && !is_byte) {
+            int is_char = jvm_slice_eq_cstr(md, mdl, "([C[C)Z");
+            int is_short = jvm_slice_eq_cstr(md, mdl, "([S[S)Z");
+            int is_long = jvm_slice_eq_cstr(md, mdl, "([J[J)Z");
+            if (!is_int && !is_byte && !is_char && !is_short && !is_long) {
                 return 0;
             }
             jvm_val_t b_v, a_v;
@@ -2805,7 +3009,10 @@ static int try_invoke_builtin_static(
                 a = get_obj(vm, a_v.v.ref);
                 if (a == NULL ||
                     (is_int && a->kind != JVM_OBJ_INT_ARRAY) ||
-                    (is_byte && (a->kind != JVM_OBJ_BYTE_ARRAY || a->elem_atype != JVM_T_BYTE))) {
+                    (is_byte && (a->kind != JVM_OBJ_BYTE_ARRAY || a->elem_atype != JVM_T_BYTE)) ||
+                    (is_char && a->kind != JVM_OBJ_CHAR_ARRAY) ||
+                    (is_short && a->kind != JVM_OBJ_SHORT_ARRAY) ||
+                    (is_long && a->kind != JVM_OBJ_LONG_ARRAY)) {
                     *out_rc = JVM_ERR_VERIFY;
                     return 1;
                 }
@@ -2814,7 +3021,10 @@ static int try_invoke_builtin_static(
                 b = get_obj(vm, b_v.v.ref);
                 if (b == NULL ||
                     (is_int && b->kind != JVM_OBJ_INT_ARRAY) ||
-                    (is_byte && (b->kind != JVM_OBJ_BYTE_ARRAY || b->elem_atype != JVM_T_BYTE))) {
+                    (is_byte && (b->kind != JVM_OBJ_BYTE_ARRAY || b->elem_atype != JVM_T_BYTE)) ||
+                    (is_char && b->kind != JVM_OBJ_CHAR_ARRAY) ||
+                    (is_short && b->kind != JVM_OBJ_SHORT_ARRAY) ||
+                    (is_long && b->kind != JVM_OBJ_LONG_ARRAY)) {
                     *out_rc = JVM_ERR_VERIFY;
                     return 1;
                 }
@@ -2828,9 +3038,18 @@ static int try_invoke_builtin_static(
                 } else if (is_int) {
                     eq = (jvm_memcmp(a->data.ints, b->data.ints,
                                      (size_t)a->count * sizeof(int32_t)) == 0) ? 1 : 0;
-                } else {
+                } else if (is_byte) {
                     eq = (jvm_memcmp(a->data.bytes, b->data.bytes,
                                      (size_t)a->count) == 0) ? 1 : 0;
+                } else if (is_char) {
+                    eq = (jvm_memcmp(a->data.chars, b->data.chars,
+                                     (size_t)a->count * sizeof(uint16_t)) == 0) ? 1 : 0;
+                } else if (is_short) {
+                    eq = (jvm_memcmp(a->data.shorts, b->data.shorts,
+                                     (size_t)a->count * sizeof(int16_t)) == 0) ? 1 : 0;
+                } else {
+                    eq = (jvm_memcmp(a->data.longs, b->data.longs,
+                                     (size_t)a->count * sizeof(int64_t)) == 0) ? 1 : 0;
                 }
             }
             *out_rc = frame_push(fr, val_int(eq));
@@ -2840,7 +3059,10 @@ static int try_invoke_builtin_static(
             int is_int = jvm_slice_eq_cstr(md, mdl, "([II)V");
             int is_byte = jvm_slice_eq_cstr(md, mdl, "([BI)V") ||
                           jvm_slice_eq_cstr(md, mdl, "([BB)V");
-            if (!is_int && !is_byte) {
+            int is_char = jvm_slice_eq_cstr(md, mdl, "([CC)V");
+            int is_short = jvm_slice_eq_cstr(md, mdl, "([SS)V");
+            int is_long = jvm_slice_eq_cstr(md, mdl, "([JJ)V");
+            if (!is_int && !is_byte && !is_char && !is_short && !is_long) {
                 return 0;
             }
             jvm_val_t fill_v, arr_v;
@@ -2854,7 +3076,8 @@ static int try_invoke_builtin_static(
                 *out_rc = rc;
                 return 1;
             }
-            if (arr_v.kind != JVM_VAL_REF || fill_v.kind != JVM_VAL_INT) {
+            if (arr_v.kind != JVM_VAL_REF ||
+                (is_long ? (fill_v.kind != JVM_VAL_LONG) : (fill_v.kind != JVM_VAL_INT))) {
                 *out_rc = JVM_ERR_VERIFY;
                 return 1;
             }
@@ -2871,13 +3094,39 @@ static int try_invoke_builtin_static(
                 for (uint32_t i = 0U; i < arr->count; i++) {
                     arr->data.ints[i] = fill_v.v.i;
                 }
-            } else {
+            } else if (is_byte) {
                 if (arr->kind != JVM_OBJ_BYTE_ARRAY || arr->elem_atype != JVM_T_BYTE) {
                     *out_rc = JVM_ERR_VERIFY;
                     return 1;
                 }
                 if (arr->count > 0U) {
                     jvm_memset(arr->data.bytes, (int)((uint32_t)fill_v.v.i & 0xFFU), arr->count);
+                }
+            } else if (is_char) {
+                if (arr->kind != JVM_OBJ_CHAR_ARRAY) {
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                uint16_t ch = (uint16_t)((uint32_t)fill_v.v.i & 0xFFFFU);
+                for (uint32_t i = 0U; i < arr->count; i++) {
+                    arr->data.chars[i] = ch;
+                }
+            } else if (is_short) {
+                if (arr->kind != JVM_OBJ_SHORT_ARRAY) {
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                int16_t sv = (int16_t)((uint16_t)((uint32_t)fill_v.v.i & 0xFFFFU));
+                for (uint32_t i = 0U; i < arr->count; i++) {
+                    arr->data.shorts[i] = sv;
+                }
+            } else {
+                if (arr->kind != JVM_OBJ_LONG_ARRAY) {
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                for (uint32_t i = 0U; i < arr->count; i++) {
+                    arr->data.longs[i] = fill_v.v.l;
                 }
             }
             *out_rc = JVM_OK;
@@ -2914,6 +3163,39 @@ static int try_invoke_builtin_static(
                 return 1;
             }
             *out_rc = frame_push(fr, val_int(parsed));
+            return 1;
+        }
+        return 0;
+    }
+
+    if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Long")) {
+        if (jvm_slice_eq_cstr(mn, mnl, "parseLong") &&
+            jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)J")) {
+            jvm_val_t str_v;
+            jvm_status_t rc = frame_pop(fr, &str_v);
+            if (rc != JVM_OK) {
+                *out_rc = rc;
+                return 1;
+            }
+            if (str_v.kind != JVM_VAL_REF) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (str_v.v.ref == 0U) {
+                *out_rc = throw_builtin(vm, "java/lang/NumberFormatException");
+                return 1;
+            }
+            jvm_obj_t *s_obj = get_obj(vm, str_v.v.ref);
+            if (s_obj == NULL || s_obj->kind != JVM_OBJ_STRING) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            int64_t parsed = 0;
+            if (!parse_i64_dec(s_obj->data.bytes, s_obj->count, &parsed)) {
+                *out_rc = throw_builtin(vm, "java/lang/NumberFormatException");
+                return 1;
+            }
+            *out_rc = frame_push(fr, val_long(parsed));
             return 1;
         }
         return 0;

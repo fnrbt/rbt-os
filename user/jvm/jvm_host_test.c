@@ -1434,6 +1434,86 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 8: Arrays.equals/fill([C/[S/[J), Long.parseLong, String.replace/toUpperCase/toLowerCase ===== */
+    {
+        static jvm_class_t c_w8, c_w8_bad;
+        CHECK(load_class(&vm, &c_w8, g_class_Wave8Test, sizeof(g_class_Wave8Test)) == 0, "load Wave8Test");
+        CHECK(load_class(&vm, &c_w8_bad, g_class_Wave8BadOps, sizeof(g_class_Wave8BadOps)) == 0, "load Wave8BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave8Test", "arraysEqualsExtraTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave8Test.arraysEqualsExtraTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave8Test", "arraysFillExtraTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave8Test.arraysFillExtraTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave8Test", "arraysFillExtraErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 7,
+              "Wave8Test.arraysFillExtraErrorsCaught() == 7");
+        rc = jvm_vm_invoke_static(&vm, "Wave8Test", "longParseLongTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave8Test.longParseLongTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave8Test", "longParseLongErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 65535,
+              "Wave8Test.longParseLongErrorsCaught() == 65535");
+        rc = jvm_vm_invoke_static(&vm, "Wave8Test", "stringReplaceTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave8Test.stringReplaceTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave8Test", "stringCaseTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave8Test.stringCaseTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave8Test", "stringW8ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 7,
+              "Wave8Test.stringW8ErrorsCaught() == 7");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w8_bad_ops[] = {
+            { "equalsCharOnShortArray",    JVM_ERR_VERIFY },
+            { "equalsShortOnCharArray",    JVM_ERR_VERIFY },
+            { "equalsLongOnIntArray",      JVM_ERR_VERIFY },
+            { "equalsCharOnOneNullOneShort", JVM_ERR_VERIFY },
+            { "fillCharOnShortArray",      JVM_ERR_VERIFY },
+            { "fillShortOnCharArray",      JVM_ERR_VERIFY },
+            { "fillLongOnIntArray",        JVM_ERR_VERIFY },
+            { "fillLongWithObject",        JVM_ERR_VERIFY },
+            { "parseLongWithObject",       JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w8_bad_ops) / sizeof(w8_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave8BadOps", w8_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave8BadOps.%s rejected with %d",
+                     w8_bad_ops[i].name, (int)w8_bad_ops[i].want);
+            CHECK(rc == w8_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for String.replace/toUpperCase/toLowerCase and Long.parseLong. */
+        size_t w8_cap = 16384U;
+        uint8_t *w8_buf = (uint8_t *)malloc(w8_cap);
+        CHECK(w8_buf != NULL, "malloc w8 gc stress arena");
+        if (w8_buf != NULL) {
+            static jvm_vm_t w8vm;
+            static jvm_class_t w8c;
+            CHECK(jvm_vm_init(&w8vm, w8_buf, w8_cap, NULL) == JVM_OK, "w8vm init");
+            CHECK(load_class(&w8vm, &w8c, g_class_Wave8Test, sizeof(g_class_Wave8Test)) == 0,
+                  "w8vm load Wave8Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w8vm, "Wave8Test", "wave8GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave8GcStress(300) == 45150");
+            CHECK(w8vm.gc_runs > 0U, "wave8GcStress triggered GC");
+            CHECK(w8vm.bytes_allocated > w8_cap, "wave8GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w8vm);
+            CHECK(w8vm.objs_used == 0U && w8vm.free_count == 0U &&
+                  w8vm.bytes_reclaimed == w8vm.bytes_allocated,
+                  "w8vm wave8GcStress reclaimed 100% of slots and payload bytes");
+            free(w8_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
