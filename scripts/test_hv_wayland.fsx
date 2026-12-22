@@ -1,0 +1,584 @@
+#load "../os/hv_vsock.fs"
+#load "../os/hv_wayland.fs"
+
+open HvVsock
+open HvWayland
+
+let mutable passed = 0
+let mutable failed = 0
+
+let check (name: string) (cond: bool) =
+    if cond then
+        passed <- passed + 1
+    else
+        failed <- failed + 1
+        printfn "FAIL: %s" name
+
+let checkEq (name: string) (expected: 'T) (actual: 'T) =
+    if expected = actual then
+        passed <- passed + 1
+    else
+        failed <- failed + 1
+        printfn "FAIL: %s (expected %A, got %A)" name expected actual
+
+// ============================================================================
+// Test wire encoding / decoding helpers
+// ============================================================================
+
+let rdU32 (b: byte[]) (off: int) : uint32 =
+    uint32 (int b.[off] &&& 0xFF)
+    ||| (uint32 (int b.[off + 1] &&& 0xFF) <<< 8)
+    ||| (uint32 (int b.[off + 2] &&& 0xFF) <<< 16)
+    ||| (uint32 (int b.[off + 3] &&& 0xFF) <<< 24)
+
+let rdI32 (b: byte[]) (off: int) : int = int (rdU32 b off)
+
+let wrU32 (b: byte[]) (off: int) (v: uint32) =
+    b.[off] <- byte (v &&& 0xFFu)
+    b.[off + 1] <- byte ((v >>> 8) &&& 0xFFu)
+    b.[off + 2] <- byte ((v >>> 16) &&& 0xFFu)
+    b.[off + 3] <- byte ((v >>> 24) &&& 0xFFu)
+
+let wrI32 (b: byte[]) (off: int) (v: int) = wrU32 b off (uint32 v)
+
+let align4 (n: int) = (n + 3) &&& ~~~3
+
+let wlStrBytes (s: string) : byte[] =
+    let u = utf8Encode s
+    let slen = u.Length + 1
+    let padded = align4 slen
+    let out = Array.zeroCreate<byte> (4 + padded)
+    wrU32 out 0 (uint32 slen)
+    for i = 0 to u.Length - 1 do
+        out.[4 + i] <- u.[i]
+    out
+
+let rdWlStr (b: byte[]) (off: int) : string * int =
+    let slen = int (rdU32 b off)
+    let padded = align4 slen
+    match utf8Decode b (off + 4) (slen - 1) with
+    | Ok s -> s, off + 4 + padded
+    | Error e -> failwithf "bad wl string: %s" e
+
+let mkMsg (objId: uint32) (op: uint16) (payload: byte[]) : byte[] =
+    let size = 8 + payload.Length
+    let out = Array.zeroCreate<byte> size
+    wrU32 out 0 objId
+    wrU32 out 4 ((uint32 size <<< 16) ||| uint32 op)
+    for i = 0 to payload.Length - 1 do
+        out.[8 + i] <- payload.[i]
+    out
+
+let mkU32Args (args: uint32[]) : byte[] =
+    let out = Array.zeroCreate<byte> (args.Length * 4)
+    for i = 0 to args.Length - 1 do
+        wrU32 out (i * 4) args.[i]
+    out
+
+let mkBindMsg (regId: uint32) (name: uint32) (iface: string) (ver: uint32) (newId: uint32) : byte[] =
+    let s = wlStrBytes iface
+    let payload = Array.zeroCreate<byte> (4 + s.Length + 8)
+    wrU32 payload 0 name
+    for i = 0 to s.Length - 1 do
+        payload.[4 + i] <- s.[i]
+    wrU32 payload (4 + s.Length) ver
+    wrU32 payload (8 + s.Length) newId
+    mkMsg regId WL_REGISTRY_OP_BIND payload
+
+let unwrapRwl1Wire (frame: byte[]) : uint32 * uint16 * byte[] =
+    check "rwl1 magic" (rdU32 frame 0 = RWL1_MAGIC)
+    let ft = uint16 (int frame.[4] ||| (int frame.[5] <<< 8))
+    checkEq "rwl1 frame type wire" RWL1_FRAME_WIRE ft
+    let plen = int (rdU32 frame 8)
+    let payload = Array.sub frame RWL1_HEADER_SIZE plen
+    let objId = rdU32 payload 0
+    let sizeOp = rdU32 payload 4
+    let sz = int (sizeOp >>> 16)
+    let op = uint16 (sizeOp &&& 0xFFFFu)
+    checkEq "wl event size matches payload" plen sz
+    objId, op, payload
+
+let decodeAllOutEvents (srv: WaylandServer) : (uint32 * uint16 * byte[])[] =
+    drainOutFrames srv |> Array.map unwrapRwl1Wire
+
+let sendWire (srv: WaylandServer) (msg: byte[]) : Result<unit, string> =
+    match encodeRwl1Wire msg with
+    | None -> Error "encode_failed"
+    | Some f -> feedRwl1Bytes srv f 0 f.Length
+
+let mkDefaultMarking () : Rwl1Marking =
+    { Label = "linux-test"
+      AccentRgb = 0x3A82F6u
+      ForceSsd = true }
+
+let makePattern4x4 () : byte[] =
+    let px = Array.zeroCreate<byte> (4 * 4 * 4)
+    for y = 0 to 3 do
+        for x = 0 to 3 do
+            let off = (y * 4 + x) * 4
+            // Distinct ARGB8888 (little-endian BGRA byte order) per pixel
+            px.[off + 0] <- byte (x * 60 + 10) // B
+            px.[off + 1] <- byte (y * 55 + 20) // G
+            px.[off + 2] <- byte ((x + y) * 35 + 30) // R
+            px.[off + 3] <- 0xFFuy // A
+    px
+
+let expectOk (name: string) (r: Result<unit, string>) =
+    match r with
+    | Ok () -> passed <- passed + 1
+    | Error e ->
+        failed <- failed + 1
+        printfn "FAIL: %s (unexpected error: %s)" name e
+
+let expectErr (name: string) (r: Result<unit, string>) =
+    match r with
+    | Error _ -> passed <- passed + 1
+    | Ok () ->
+        failed <- failed + 1
+        printfn "FAIL: %s (expected Error, got Ok)" name
+
+// ============================================================================
+// 1. UTF-8 codec checks
+// ============================================================================
+
+let utf8RoundTrip (name: string) (s: string) =
+    let enc = utf8Encode s
+    match utf8Decode enc 0 enc.Length with
+    | Ok dec -> checkEq name s dec
+    | Error e ->
+        failed <- failed + 1
+        printfn "FAIL: %s (%s)" name e
+
+utf8RoundTrip "utf8 ascii" "org.gnome.Calculator"
+utf8RoundTrip "utf8 empty" ""
+utf8RoundTrip "utf8 2-byte" "caf\u00e9"
+utf8RoundTrip "utf8 3-byte" "\u2603 snowman"
+utf8RoundTrip "utf8 4-byte surrogate" "app \U0001F600!"
+check "utf8 rejects embedded nul" (utf8Decode [| 0x41uy; 0x00uy; 0x42uy |] 0 3 |> Result.isError)
+check "utf8 rejects overlong" (utf8Decode [| 0xC0uy; 0xAFuy |] 0 2 |> Result.isError)
+check "utf8 rejects truncated" (utf8Decode [| 0xE2uy; 0x82uy |] 0 2 |> Result.isError)
+
+// ============================================================================
+// 2. Full end-to-end Wayland + xdg-shell + RWL1 client simulation
+// ============================================================================
+
+let srv = createDefaultServer (mkDefaultMarking ())
+
+// 2a. wl_display.sync (id 20)
+let syncCbId = 20u
+expectOk "wl_display.sync" (sendWire srv (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_SYNC (mkU32Args [| syncCbId |])))
+let syncEvs = decodeAllOutEvents srv
+checkEq "sync emitted 2 events" 2 syncEvs.Length
+let (sObj0, sOp0, _) = syncEvs.[0]
+let (sObj1, sOp1, sPay1) = syncEvs.[1]
+checkEq "sync cb done obj" syncCbId sObj0
+checkEq "sync cb done op" WL_CALLBACK_EV_DONE sOp0
+checkEq "sync delete_id obj" WL_DISPLAY_ID sObj1
+checkEq "sync delete_id op" WL_DISPLAY_EV_DELETE_ID sOp1
+checkEq "sync delete_id value" syncCbId (rdU32 sPay1 8)
+
+// 2b. wl_display.get_registry (id 2)
+let regId = 2u
+expectOk "get_registry" (sendWire srv (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY (mkU32Args [| regId |])))
+let globals = decodeAllOutEvents srv
+checkEq "6 globals advertised" 6 globals.Length
+let checkGlobal idx expectedName expectedIface expectedVer =
+    let (oid, op, pay) = globals.[idx]
+    checkEq (sprintf "global[%d] obj" idx) regId oid
+    checkEq (sprintf "global[%d] op" idx) WL_REGISTRY_EV_GLOBAL op
+    let name = rdU32 pay 8
+    let iface, next = rdWlStr pay 12
+    let ver = rdU32 pay next
+    checkEq (sprintf "global[%d] name" idx) expectedName name
+    checkEq (sprintf "global[%d] iface" idx) expectedIface iface
+    checkEq (sprintf "global[%d] ver" idx) expectedVer ver
+
+checkGlobal 0 GLOBAL_COMPOSITOR "wl_compositor" 4u
+checkGlobal 1 GLOBAL_SHM "wl_shm" 1u
+checkGlobal 2 GLOBAL_SUBCOMPOSITOR "wl_subcompositor" 1u
+checkGlobal 3 GLOBAL_XDG_WM_BASE "xdg_wm_base" 2u
+checkGlobal 4 GLOBAL_SEAT "wl_seat" 5u
+checkGlobal 5 GLOBAL_OUTPUT "wl_output" 2u
+
+// 2c. Bind all 6 globals
+let compId = 3u
+let shmId = 4u
+let subcompId = 5u
+let wmBaseId = 6u
+let seatId = 7u
+let outputId = 8u
+
+expectOk "bind wl_compositor" (sendWire srv (mkBindMsg regId GLOBAL_COMPOSITOR "wl_compositor" 4u compId))
+checkEq "bind compositor silent" 0 (drainOutFrames srv).Length
+
+expectOk "bind wl_shm" (sendWire srv (mkBindMsg regId GLOBAL_SHM "wl_shm" 1u shmId))
+let shmEvs = decodeAllOutEvents srv
+checkEq "wl_shm emits 2 formats" 2 shmEvs.Length
+checkEq "shm fmt 0 ARGB8888" (shmId, WL_SHM_EV_FORMAT, WL_SHM_FORMAT_ARGB8888) (let o, p, d = shmEvs.[0] in o, p, rdU32 d 8)
+checkEq "shm fmt 1 XRGB8888" (shmId, WL_SHM_EV_FORMAT, WL_SHM_FORMAT_XRGB8888) (let o, p, d = shmEvs.[1] in o, p, rdU32 d 8)
+
+expectOk "bind wl_subcompositor" (sendWire srv (mkBindMsg regId GLOBAL_SUBCOMPOSITOR "wl_subcompositor" 1u subcompId))
+checkEq "bind subcompositor silent" 0 (drainOutFrames srv).Length
+
+expectOk "bind xdg_wm_base" (sendWire srv (mkBindMsg regId GLOBAL_XDG_WM_BASE "xdg_wm_base" 2u wmBaseId))
+checkEq "bind xdg_wm_base silent" 0 (drainOutFrames srv).Length
+
+expectOk "bind wl_seat" (sendWire srv (mkBindMsg regId GLOBAL_SEAT "wl_seat" 5u seatId))
+let seatEvs = decodeAllOutEvents srv
+checkEq "wl_seat emits caps + name" 2 seatEvs.Length
+let (stO0, stP0, stD0) = seatEvs.[0]
+let (stO1, stP1, stD1) = seatEvs.[1]
+checkEq "seat caps" (seatId, WL_SEAT_EV_CAPABILITIES, 3u) (stO0, stP0, rdU32 stD0 8)
+let seatName, _ = rdWlStr stD1 8
+checkEq "seat name" (seatId, WL_SEAT_EV_NAME, "seat0") (stO1, stP1, seatName)
+
+expectOk "bind wl_output" (sendWire srv (mkBindMsg regId GLOBAL_OUTPUT "wl_output" 2u outputId))
+let outEvs = decodeAllOutEvents srv
+checkEq "wl_output emits geometry, mode, scale, done" 4 outEvs.Length
+let (o0, op0, d0) = outEvs.[0]
+checkEq "output geometry hdr" (outputId, WL_OUTPUT_EV_GEOMETRY) (o0, op0)
+let makeStr, pMakeEnd = rdWlStr d0 28
+let modelStr, _ = rdWlStr d0 pMakeEnd
+checkEq "output make" "rbt-os" makeStr
+checkEq "output model" "Virtual" modelStr
+let (o1, op1, d1) = outEvs.[1]
+checkEq "output mode hdr" (outputId, WL_OUTPUT_EV_MODE) (o1, op1)
+checkEq "output mode flags" (WL_OUTPUT_MODE_CURRENT ||| WL_OUTPUT_MODE_PREFERRED) (rdU32 d1 8)
+checkEq "output mode width" 1280 (rdI32 d1 12)
+checkEq "output mode height" 800 (rdI32 d1 16)
+checkEq "output mode refresh" 60000 (rdI32 d1 20)
+let (o2, op2, d2) = outEvs.[2]
+checkEq "output scale" (outputId, WL_OUTPUT_EV_SCALE, 1) (o2, op2, rdI32 d2 8)
+let (o3, op3, _) = outEvs.[3]
+checkEq "output done" (outputId, WL_OUTPUT_EV_DONE) (o3, op3)
+
+// 2d. xdg_wm_base ping/pong
+match queuePing srv wmBaseId with
+| None ->
+    failed <- failed + 1
+    printfn "FAIL: queuePing returned None"
+| Some pingSerial ->
+    let pingEvs = decodeAllOutEvents srv
+    checkEq "ping event count" 1 pingEvs.Length
+    let (po, pop, pd) = pingEvs.[0]
+    checkEq "ping event" (wmBaseId, XDG_WM_BASE_EV_PING, pingSerial) (po, pop, rdU32 pd 8)
+    expectOk "pong" (sendWire srv (mkMsg wmBaseId XDG_WM_BASE_OP_PONG (mkU32Args [| pingSerial |])))
+    checkEq "last pong serial" pingSerial srv.LastPongSerial
+
+// 2e. Create SHM pool (normal order: SHM_CREATE -> SHM_DATA -> wl_shm.create_pool)
+let poolId = 10u
+let pixels = makePattern4x4 ()
+let poolSize = uint32 pixels.Length // 64 bytes (4x4 ARGB8888)
+expectOk "RWL1 SHM_CREATE" (feedRwl1Frame srv (Rwl1ShmCreate (poolId, poolSize)))
+expectOk "RWL1 SHM_DATA" (feedRwl1Frame srv (Rwl1ShmData (poolId, 0u, pixels)))
+expectOk "wl_shm.create_pool" (sendWire srv (mkMsg shmId WL_SHM_OP_CREATE_POOL (mkU32Args [| poolId; poolSize |])))
+
+// 2f. create_buffer (4x4, stride 16, ARGB8888)
+let bufId = 11u
+expectOk "create_buffer" (sendWire srv (mkMsg poolId WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| bufId; 0u; 4u; 4u; 16u; WL_SHM_FORMAT_ARGB8888 |])))
+
+// 2g. create_surface, region, subsurface stub, xdg_surface, xdg_toplevel
+let surfId = 12u
+let childSurfId = 13u
+let regionId = 14u
+let subsurfId = 15u
+let xdgSurfId = 16u
+let toplevelId = 17u
+let posId = 18u
+
+expectOk "create_surface" (sendWire srv (mkMsg compId WL_COMPOSITOR_OP_CREATE_SURFACE (mkU32Args [| surfId |])))
+expectOk "create_surface child" (sendWire srv (mkMsg compId WL_COMPOSITOR_OP_CREATE_SURFACE (mkU32Args [| childSurfId |])))
+expectOk "create_region" (sendWire srv (mkMsg compId WL_COMPOSITOR_OP_CREATE_REGION (mkU32Args [| regionId |])))
+expectOk "region.add" (sendWire srv (mkMsg regionId WL_REGION_OP_ADD (mkU32Args [| 0u; 0u; 4u; 4u |])))
+expectOk "region.subtract" (sendWire srv (mkMsg regionId WL_REGION_OP_SUBTRACT (mkU32Args [| 0u; 0u; 1u; 1u |])))
+expectOk "get_subsurface" (sendWire srv (mkMsg subcompId WL_SUBCOMPOSITOR_OP_GET_SUBSURFACE (mkU32Args [| subsurfId; childSurfId; surfId |])))
+expectOk "subsurface.set_position" (sendWire srv (mkMsg subsurfId WL_SUBSURFACE_OP_SET_POSITION (mkU32Args [| 1u; 2u |])))
+expectOk "subsurface.set_desync" (sendWire srv (mkMsg subsurfId WL_SUBSURFACE_OP_SET_DESYNC [||]))
+expectOk "subsurface.destroy" (sendWire srv (mkMsg subsurfId WL_SUBSURFACE_OP_DESTROY [||]))
+checkEq "subsurface destroy delete_id" 1 (drainOutFrames srv).Length
+
+expectOk "create_positioner" (sendWire srv (mkMsg wmBaseId XDG_WM_BASE_OP_CREATE_POSITIONER (mkU32Args [| posId |])))
+expectOk "positioner.destroy" (sendWire srv (mkMsg posId XDG_POSITIONER_OP_DESTROY [||]))
+drainOutFrames srv |> ignore
+
+expectOk "get_xdg_surface" (sendWire srv (mkMsg wmBaseId XDG_WM_BASE_OP_GET_XDG_SURFACE (mkU32Args [| xdgSurfId; surfId |])))
+expectOk "get_toplevel" (sendWire srv (mkMsg xdgSurfId XDG_SURFACE_OP_GET_TOPLEVEL (mkU32Args [| toplevelId |])))
+
+let initCfgEvs = decodeAllOutEvents srv
+checkEq "get_toplevel emits toplevel.configure + xdg_surface.configure" 2 initCfgEvs.Length
+let (tcO, tcOp, tcD) = initCfgEvs.[0]
+checkEq "toplevel.configure hdr" (toplevelId, XDG_TOPLEVEL_EV_CONFIGURE) (tcO, tcOp)
+checkEq "toplevel.configure width" 1280 (rdI32 tcD 8)
+checkEq "toplevel.configure height" 800 (rdI32 tcD 12)
+checkEq "toplevel.configure states len" 4u (rdU32 tcD 16)
+checkEq "toplevel.configure activated state" XDG_TOPLEVEL_STATE_ACTIVATED (rdU32 tcD 20)
+let (scO, scOp, scD) = initCfgEvs.[1]
+checkEq "xdg_surface.configure hdr" (xdgSurfId, XDG_SURFACE_EV_CONFIGURE) (scO, scOp)
+let serial1 = rdU32 scD 8
+check "serial1 nonzero" (serial1 > 0u)
+
+// 2h. set_title "Calculator", set_app_id "org.gnome.Calculator", min/max size, window geometry
+expectOk "set_title" (sendWire srv (mkMsg toplevelId XDG_TOPLEVEL_OP_SET_TITLE (wlStrBytes "Calculator")))
+expectOk "set_app_id" (sendWire srv (mkMsg toplevelId XDG_TOPLEVEL_OP_SET_APP_ID (wlStrBytes "org.gnome.Calculator")))
+expectOk "set_min_size" (sendWire srv (mkMsg toplevelId XDG_TOPLEVEL_OP_SET_MIN_SIZE (mkU32Args [| 100u; 80u |])))
+expectOk "set_max_size" (sendWire srv (mkMsg toplevelId XDG_TOPLEVEL_OP_SET_MAX_SIZE (mkU32Args [| 1920u; 1080u |])))
+expectOk "set_window_geometry" (sendWire srv (mkMsg xdgSurfId XDG_SURFACE_OP_SET_WINDOW_GEOMETRY (mkU32Args [| 0u; 0u; 4u; 4u |])))
+
+// 2i. Empty initial commit -> emits toplevel.configure + xdg_surface.configure
+expectOk "initial empty commit" (sendWire srv (mkMsg surfId WL_SURFACE_OP_COMMIT [||]))
+let emptyCfgEvs = decodeAllOutEvents srv
+checkEq "empty commit emits toplevel.configure + xdg_surface.configure" 2 emptyCfgEvs.Length
+let (ec0O, ec0Op, _) = emptyCfgEvs.[0]
+let (ec1O, ec1Op, ec1D) = emptyCfgEvs.[1]
+checkEq "empty commit toplevel.configure hdr" (toplevelId, XDG_TOPLEVEL_EV_CONFIGURE) (ec0O, ec0Op)
+checkEq "empty commit xdg_surface.configure hdr" (xdgSurfId, XDG_SURFACE_EV_CONFIGURE) (ec1O, ec1Op)
+let serial2 = rdU32 ec1D 8
+check "serial2 > serial1" (serial2 > serial1)
+
+// Second empty commit should NOT re-emit initial configure
+expectOk "second empty commit" (sendWire srv (mkMsg surfId WL_SURFACE_OP_COMMIT [||]))
+checkEq "second empty commit silent" 0 (drainOutFrames srv).Length
+
+// 2j. ack_configure
+expectOk "ack_configure" (sendWire srv (mkMsg xdgSurfId XDG_SURFACE_OP_ACK_CONFIGURE (mkU32Args [| serial2 |])))
+
+// 2k. attach + damage + damage_buffer + opaque/input region + scale + frame + commit
+let frameCbId = 30u
+expectOk "set_opaque_region" (sendWire srv (mkMsg surfId WL_SURFACE_OP_SET_OPAQUE_REGION (mkU32Args [| regionId |])))
+expectOk "set_input_region" (sendWire srv (mkMsg surfId WL_SURFACE_OP_SET_INPUT_REGION (mkU32Args [| regionId |])))
+expectOk "set_buffer_scale" (sendWire srv (mkMsg surfId WL_SURFACE_OP_SET_BUFFER_SCALE (mkU32Args [| 1u |])))
+expectOk "attach" (sendWire srv (mkMsg surfId WL_SURFACE_OP_ATTACH (mkU32Args [| bufId; 0u; 0u |])))
+expectOk "damage" (sendWire srv (mkMsg surfId WL_SURFACE_OP_DAMAGE (mkU32Args [| 0u; 0u; 4u; 4u |])))
+expectOk "damage_buffer" (sendWire srv (mkMsg surfId WL_SURFACE_OP_DAMAGE_BUFFER (mkU32Args [| 0u; 0u; 4u; 4u |])))
+expectOk "frame" (sendWire srv (mkMsg surfId WL_SURFACE_OP_FRAME (mkU32Args [| frameCbId |])))
+expectOk "commit" (sendWire srv (mkMsg surfId WL_SURFACE_OP_COMMIT [||]))
+
+let commitEvs = decodeAllOutEvents srv
+checkEq "commit emits release + callback.done + delete_id" 3 commitEvs.Length
+checkEq "wl_buffer.release" (bufId, WL_BUFFER_EV_RELEASE) (let o, p, _ = commitEvs.[0] in o, p)
+checkEq "wl_callback.done" (frameCbId, WL_CALLBACK_EV_DONE) (let o, p, _ = commitEvs.[1] in o, p)
+checkEq "delete_id for frame cb" (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, frameCbId) (let o, p, d = commitEvs.[2] in o, p, rdU32 d 8)
+
+match takeCommittedFrame srv with
+| None ->
+    failed <- failed + 1
+    printfn "FAIL: expected CommittedFrame"
+| Some cf ->
+    checkEq "cf.SurfaceId" surfId cf.SurfaceId
+    checkEq "cf.Width" 4 cf.Width
+    checkEq "cf.Height" 4 cf.Height
+    checkEq "cf.Stride" 16 cf.Stride
+    checkEq "cf.Format" WL_SHM_FORMAT_ARGB8888 cf.Format
+    checkEq "cf.Title" "Calculator" cf.Title
+    checkEq "cf.AppId" "org.gnome.Calculator" cf.AppId
+    checkEq "cf.Offset" 0 cf.Offset
+    checkEq "cf.Pixels exact match" pixels cf.Pixels
+    // Mutate SHM pool after commit and verify snapshot isolation
+    let zeroes = Array.zeroCreate<byte> pixels.Length
+    expectOk "overwrite pool after commit" (feedRwl1Frame srv (Rwl1ShmData (poolId, 0u, zeroes)))
+    checkEq "snapshot immutable after pool write" pixels cf.Pixels
+
+// 2l. Reverse SHM order: wl_shm.create_pool BEFORE RWL1 SHM_CREATE, fed 1 byte at a time
+let pool2Id = 40u
+let buf2Id = 41u
+let pixels2 = Array.init 64 (fun i -> byte ((i * 13 + 7) &&& 0xFF))
+let createPool2Frame = encodeRwl1Wire (mkMsg shmId WL_SHM_OP_CREATE_POOL (mkU32Args [| pool2Id; 64u |])) |> Option.get
+let mutable byteErr = false
+for i = 0 to createPool2Frame.Length - 1 do
+    match feedRwl1Bytes srv createPool2Frame i 1 with
+    | Ok () -> ()
+    | Error _ -> byteErr <- true
+check "1-byte streaming wl_shm.create_pool before SHM_CREATE" (not byteErr)
+expectOk "create_buffer before SHM_CREATE" (sendWire srv (mkMsg pool2Id WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| buf2Id; 0u; 4u; 4u; 16u; WL_SHM_FORMAT_XRGB8888 |])))
+expectOk "late RWL1 SHM_CREATE" (feedRwl1Frame srv (Rwl1ShmCreate (pool2Id, 64u)))
+expectOk "late RWL1 SHM_DATA" (feedRwl1Frame srv (Rwl1ShmData (pool2Id, 0u, pixels2)))
+expectOk "attach buf2" (sendWire srv (mkMsg surfId WL_SURFACE_OP_ATTACH (mkU32Args [| buf2Id; 0u; 0u |])))
+expectOk "commit buf2" (sendWire srv (mkMsg surfId WL_SURFACE_OP_COMMIT [||]))
+drainOutFrames srv |> ignore
+match takeCommittedFrame srv with
+| None ->
+    failed <- failed + 1
+    printfn "FAIL: expected CommittedFrame for reverse SHM order"
+| Some cf2 ->
+    checkEq "cf2.Format XRGB8888" WL_SHM_FORMAT_XRGB8888 cf2.Format
+    checkEq "cf2.Pixels exact match" pixels2 cf2.Pixels
+
+// 2m. pool resize + SHM_RESIZE grow works
+expectOk "pool2 resize grow" (sendWire srv (mkMsg pool2Id WL_SHM_POOL_OP_RESIZE (mkU32Args [| 128u |])))
+expectOk "SHM_RESIZE grow" (feedRwl1Frame srv (Rwl1ShmResize (pool2Id, 128u)))
+
+// 2n. wl_seat.get_pointer & get_keyboard + input event encoders
+let ptrId = 50u
+let kbdId = 51u
+expectOk "get_pointer" (sendWire srv (mkMsg seatId WL_SEAT_OP_GET_POINTER (mkU32Args [| ptrId |])))
+expectOk "get_keyboard" (sendWire srv (mkMsg seatId WL_SEAT_OP_GET_KEYBOARD (mkU32Args [| kbdId |])))
+expectOk "pointer.set_cursor" (sendWire srv (mkMsg ptrId WL_POINTER_OP_SET_CURSOR (mkU32Args [| 1u; 0u; 0u; 0u |])))
+
+let pe = encodePointerEnter ptrId 100u surfId (toWlFixed 10) (toWlFixed 20)
+checkEq "ptr enter len" 24 pe.Length
+checkEq "ptr enter hdr" (ptrId, WL_POINTER_EV_ENTER) (rdU32 pe 0, uint16 (rdU32 pe 4 &&& 0xFFFFu))
+checkEq "ptr enter serial" 100u (rdU32 pe 8)
+checkEq "ptr enter surf" surfId (rdU32 pe 12)
+checkEq "ptr enter x fixed" 2560 (rdI32 pe 16)
+checkEq "ptr enter y fixed" 5120 (rdI32 pe 20)
+
+let pl = encodePointerLeave ptrId 101u surfId
+checkEq "ptr leave len" 16 pl.Length
+checkEq "ptr leave op" WL_POINTER_EV_LEAVE (uint16 (rdU32 pl 4 &&& 0xFFFFu))
+
+let pm = encodePointerMotion ptrId 1234u (toWlFixed 50) (toWlFixed 60)
+checkEq "ptr motion len" 20 pm.Length
+checkEq "ptr motion time" 1234u (rdU32 pm 8)
+checkEq "ptr motion x" (50 <<< 8) (rdI32 pm 12)
+checkEq "ptr motion y" (60 <<< 8) (rdI32 pm 16)
+
+let pb = encodePointerButton ptrId 102u 1235u 272u 1u
+checkEq "ptr button len" 24 pb.Length
+checkEq "ptr button code" 272u (rdU32 pb 16)
+checkEq "ptr button state" 1u (rdU32 pb 20)
+
+let pa = encodePointerAxis ptrId 1236u 0u (toWlFixed 15)
+checkEq "ptr axis len" 20 pa.Length
+checkEq "ptr axis val" (15 <<< 8) (rdI32 pa 16)
+
+let pf = encodePointerFrame ptrId
+checkEq "ptr frame len" 8 pf.Length
+checkEq "ptr frame op" WL_POINTER_EV_FRAME (uint16 (rdU32 pf 4 &&& 0xFFFFu))
+
+let ke = encodeKeyboardEnter kbdId 200u surfId [| 30u; 48u |]
+checkEq "kbd enter len" 28 ke.Length
+checkEq "kbd enter arr len" 8u (rdU32 ke 16)
+checkEq "kbd enter key0" 30u (rdU32 ke 20)
+checkEq "kbd enter key1" 48u (rdU32 ke 24)
+
+let kl = encodeKeyboardLeave kbdId 201u surfId
+checkEq "kbd leave len" 16 kl.Length
+checkEq "kbd leave op" WL_KEYBOARD_EV_LEAVE (uint16 (rdU32 kl 4 &&& 0xFFFFu))
+
+let kk = encodeKeyboardKey kbdId 202u 1240u 30u 1u
+checkEq "kbd key len" 24 kk.Length
+checkEq "kbd key code" 30u (rdU32 kk 16)
+checkEq "kbd key state" 1u (rdU32 kk 20)
+
+let km = encodeKeyboardModifiers kbdId 203u 1u 0u 2u 0u
+checkEq "kbd mods len" 28 km.Length
+checkEq "kbd mods depressed" 1u (rdU32 km 12)
+checkEq "kbd mods locked" 2u (rdU32 km 20)
+
+let kr = encodeKeyboardRepeatInfo kbdId 25 600
+checkEq "kbd repeat len" 16 kr.Length
+checkEq "kbd repeat rate" 25 (rdI32 kr 8)
+checkEq "kbd repeat delay" 600 (rdI32 kr 12)
+
+// Queue pointer/keyboard events into server outbound RWL1 stream
+check "queuePointerEvent" (queuePointerEvent srv pm)
+check "queueKeyboardEvent" (queueKeyboardEvent srv kk)
+let inputEvs = decodeAllOutEvents srv
+checkEq "queued input events count" 2 inputEvs.Length
+checkEq "queued ptr motion" (ptrId, WL_POINTER_EV_MOTION) (let o, p, _ = inputEvs.[0] in o, p)
+checkEq "queued kbd key" (kbdId, WL_KEYBOARD_EV_KEY) (let o, p, _ = inputEvs.[1] in o, p)
+
+// xdg_toplevel.close encoder
+let closeEv = encodeXdgToplevelClose toplevelId
+checkEq "toplevel close len" 8 closeEv.Length
+checkEq "toplevel close op" XDG_TOPLEVEL_EV_CLOSE (uint16 (rdU32 closeEv 4 &&& 0xFFFFu))
+
+// ============================================================================
+// 3. Negative / fail-closed validation tests
+// ============================================================================
+
+let nsrv = createDefaultServer (mkDefaultMarking ())
+expectOk "nsrv get_registry" (sendWire nsrv (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY (mkU32Args [| 2u |])))
+expectOk "nsrv bind comp" (sendWire nsrv (mkBindMsg 2u GLOBAL_COMPOSITOR "wl_compositor" 4u 3u))
+expectOk "nsrv bind shm" (sendWire nsrv (mkBindMsg 2u GLOBAL_SHM "wl_shm" 1u 4u))
+expectOk "nsrv bind xdg" (sendWire nsrv (mkBindMsg 2u GLOBAL_XDG_WM_BASE "xdg_wm_base" 2u 5u))
+expectOk "nsrv pool" (feedRwl1Frame nsrv (Rwl1ShmCreate (10u, 64u)))
+expectOk "nsrv wl pool" (sendWire nsrv (mkMsg 4u WL_SHM_OP_CREATE_POOL (mkU32Args [| 10u; 64u |])))
+drainOutFrames nsrv |> ignore
+
+// Unknown object ID
+expectErr "unknown object id 999" (sendWire nsrv (mkMsg 999u 0us [||]))
+let errEvs = decodeAllOutEvents nsrv
+checkEq "unknown obj emitted wl_display.error" 1 errEvs.Length
+checkEq "error event header" (WL_DISPLAY_ID, WL_DISPLAY_EV_ERROR) (let o, p, _ = errEvs.[0] in o, p)
+
+// Object ID 0
+expectErr "object id 0" (sendWire nsrv (mkMsg 0u 0us [||]))
+drainOutFrames nsrv |> ignore
+
+// Bad message size (< 8)
+let badSmall = Array.zeroCreate<byte> 8
+wrU32 badSmall 0 WL_DISPLAY_ID
+wrU32 badSmall 4 ((4u <<< 16) ||| 0u)
+expectErr "bad msg size 4" (sendWire nsrv badSmall)
+drainOutFrames nsrv |> ignore
+
+// Bad alignment (size 10)
+let badAlign = Array.zeroCreate<byte> 10
+wrU32 badAlign 0 WL_DISPLAY_ID
+wrU32 badAlign 4 ((10u <<< 16) ||| 0u)
+expectErr "bad msg alignment 10" (sendWire nsrv badAlign)
+drainOutFrames nsrv |> ignore
+
+// Bad global / interface mismatch / version > advertised / version 0
+expectErr "bind unknown global" (sendWire nsrv (mkBindMsg 2u 99u "wl_shm" 1u 60u))
+expectErr "bind interface mismatch" (sendWire nsrv (mkBindMsg 2u GLOBAL_SHM "wl_compositor" 1u 61u))
+expectErr "bind version 0" (sendWire nsrv (mkBindMsg 2u GLOBAL_SHM "wl_shm" 0u 62u))
+expectErr "bind version too high" (sendWire nsrv (mkBindMsg 2u GLOBAL_SHM "wl_shm" 9u 63u))
+expectErr "duplicate object id" (sendWire nsrv (mkBindMsg 2u GLOBAL_SHM "wl_shm" 1u 4u))
+
+// Bad shm pool create size
+expectErr "create_pool size 0" (sendWire nsrv (mkMsg 4u WL_SHM_OP_CREATE_POOL (mkU32Args [| 70u; 0u |])))
+expectErr "create_pool size negative" (sendWire nsrv (mkMsg 4u WL_SHM_OP_CREATE_POOL (mkU32Args [| 71u; 0xFFFFFF00u |])))
+expectErr "create_pool size > 64MiB" (sendWire nsrv (mkMsg 4u WL_SHM_OP_CREATE_POOL (mkU32Args [| 72u; uint32 (MAX_POOL_BYTES + 4) |])))
+
+// Bad pool size mismatch with SHM_CREATE
+expectOk "mismatch pool SHM_CREATE" (feedRwl1Frame nsrv (Rwl1ShmCreate (73u, 64u)))
+expectErr "create_pool size mismatch" (sendWire nsrv (mkMsg 4u WL_SHM_OP_CREATE_POOL (mkU32Args [| 73u; 128u |])))
+
+// Bad create_buffer cases
+expectErr "buf negative offset" (sendWire nsrv (mkMsg 10u WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| 80u; 0xFFFFFFFFu; 1u; 1u; 4u; 0u |])))
+expectErr "buf zero width" (sendWire nsrv (mkMsg 10u WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| 81u; 0u; 0u; 1u; 4u; 0u |])))
+expectErr "buf dim > 4096" (sendWire nsrv (mkMsg 10u WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| 82u; 0u; 4097u; 1u; 16388u; 0u |])))
+expectErr "buf stride < w*4" (sendWire nsrv (mkMsg 10u WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| 83u; 0u; 4u; 1u; 12u; 0u |])))
+expectErr "buf unsupported format" (sendWire nsrv (mkMsg 10u WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| 84u; 0u; 2u; 2u; 8u; 999u |])))
+expectErr "buf offset overflow" (sendWire nsrv (mkMsg 10u WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| 85u; 0x7FFFFFF0u; 4u; 4u; 16u; 0u |])))
+expectErr "buf exceeds pool size" (sendWire nsrv (mkMsg 10u WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| 86u; 48u; 4u; 2u; 16u; 0u |])))
+
+// Pool resize shrink rejected
+expectErr "pool resize shrink" (sendWire nsrv (mkMsg 10u WL_SHM_POOL_OP_RESIZE (mkU32Args [| 32u |])))
+expectErr "SHM_RESIZE shrink" (feedRwl1Frame nsrv (Rwl1ShmResize (10u, 32u)))
+
+// Surface bad attach & bad scale
+expectOk "nsrv create_surface" (sendWire nsrv (mkMsg 3u WL_COMPOSITOR_OP_CREATE_SURFACE (mkU32Args [| 90u |])))
+expectErr "attach unknown buffer" (sendWire nsrv (mkMsg 90u WL_SURFACE_OP_ATTACH (mkU32Args [| 777u; 0u; 0u |])))
+expectErr "set_buffer_scale 0" (sendWire nsrv (mkMsg 90u WL_SURFACE_OP_SET_BUFFER_SCALE (mkU32Args [| 0u |])))
+expectErr "set_buffer_scale 99" (sendWire nsrv (mkMsg 90u WL_SURFACE_OP_SET_BUFFER_SCALE (mkU32Args [| 99u |])))
+
+// set_title missing trailing NUL rejected
+expectOk "nsrv get_xdg_surface" (sendWire nsrv (mkMsg 5u XDG_WM_BASE_OP_GET_XDG_SURFACE (mkU32Args [| 91u; 90u |])))
+expectOk "nsrv get_toplevel" (sendWire nsrv (mkMsg 91u XDG_SURFACE_OP_GET_TOPLEVEL (mkU32Args [| 92u |])))
+let badTitlePayload = [| 4uy; 0uy; 0uy; 0uy; byte 'A'; byte 'B'; byte 'C'; byte 'D' |]
+expectErr "set_title missing nul" (sendWire nsrv (mkMsg 92u XDG_TOPLEVEL_OP_SET_TITLE badTitlePayload))
+
+// Max surfaces limit (64)
+let msrv = createDefaultServer (mkDefaultMarking ())
+expectOk "msrv get_registry" (sendWire msrv (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY (mkU32Args [| 2u |])))
+expectOk "msrv bind comp" (sendWire msrv (mkBindMsg 2u GLOBAL_COMPOSITOR "wl_compositor" 4u 3u))
+for i = 0 to MAX_SURFACES - 1 do
+    expectOk (sprintf "surface %d" i) (sendWire msrv (mkMsg 3u WL_COMPOSITOR_OP_CREATE_SURFACE (mkU32Args [| uint32 (100 + i) |])))
+expectErr "65th surface rejected" (sendWire msrv (mkMsg 3u WL_COMPOSITOR_OP_CREATE_SURFACE (mkU32Args [| uint32 (100 + MAX_SURFACES) |])))
+
+// Commit with unbacked SHM pool (create_pool arrived, SHM_CREATE never did)
+let usrv = createDefaultServer (mkDefaultMarking ())
+expectOk "usrv get_registry" (sendWire usrv (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY (mkU32Args [| 2u |])))
+expectOk "usrv bind comp" (sendWire usrv (mkBindMsg 2u GLOBAL_COMPOSITOR "wl_compositor" 4u 3u))
+expectOk "usrv bind shm" (sendWire usrv (mkBindMsg 2u GLOBAL_SHM "wl_shm" 1u 4u))
+expectOk "usrv wl create_pool" (sendWire usrv (mkMsg 4u WL_SHM_OP_CREATE_POOL (mkU32Args [| 10u; 64u |])))
+expectOk "usrv create_buffer" (sendWire usrv (mkMsg 10u WL_SHM_POOL_OP_CREATE_BUFFER (mkU32Args [| 11u; 0u; 4u; 4u; 16u; 0u |])))
+expectOk "usrv create_surface" (sendWire usrv (mkMsg 3u WL_COMPOSITOR_OP_CREATE_SURFACE (mkU32Args [| 12u |])))
+expectOk "usrv attach" (sendWire usrv (mkMsg 12u WL_SURFACE_OP_ATTACH (mkU32Args [| 11u; 0u; 0u |])))
+expectErr "commit without SHM backing rejected" (sendWire usrv (mkMsg 12u WL_SURFACE_OP_COMMIT [||]))
+
+printfn "HvWayland tests: %d passed, %d failed" passed failed
+if failed > 0 then exit 1
