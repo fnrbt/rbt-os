@@ -111,7 +111,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
             let sizeU = rd32 cmdBuf (u + 8)
             let size = int sizeU
             let t = int (rd32 cmdBuf (u + 12))
-            if sizeU > maxPspFwBytes || tmrSize = 0UL || tmrNext >= tmrSize || uint64 sizeU > tmrSize - tmrNext then
+            if sizeU = 0u || sizeU > maxPspFwBytes || tmrSize = 0UL || tmrNext >= tmrSize || uint64 sizeU > tmrSize - tmrNext then
                 ctx.Warn($"""PSP: LOAD_IP_FW {PspFw.name t}: no room in TMR""")
                 status <- 0xFFFF0005u
             elif size > 0 && src > UInt64.MaxValue - uint64 (size - 1) then
@@ -151,8 +151,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         wr32 cmdBuf 868 session
         wr32 cmdBuf 872 fwLo
         wr32 cmdBuf 876 fwHi
-        if status <> 0u then failures <- failures + 1
-        pending
+        status, pending
 
     // TA shared buffers: LOAD_TA gives cmd_buf_phy_addr (u+16/u+20) and len;
     // remember them so INVOKE can answer in the TA's protocol.
@@ -235,7 +234,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                             failures <- failures + 1
                             stop <- true
                         else
-                            let pending = execute ()
+                            let status, pending = execute ()
                             if not (view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96)) then   // response first
                                 ctx.Lint("psp_resp_fault", $"0x{cmdMc + 864UL:x}", $"PSP: response write fault at 0x{cmdMc + 864UL:x}")
                                 failures <- failures + 1
@@ -277,6 +276,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                                 | CommitUnloadTa unloadSid ->
                                     sessions.Remove(unloadSid) |> ignore
                                     taShared.Remove(unloadSid) |> ignore
+                                if status <> 0u then failures <- failures + 1
                                 commands <- commands + 1
                                 rptr <- (rptr + 16u) % sizeDw
 

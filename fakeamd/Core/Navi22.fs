@@ -2120,9 +2120,13 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let addr = mcPair (dw 2) (dw 3 &&& 0xFFu)
                             let predBool = (ctl &&& 0x100u) <> 0u
                             if kind = 3u then
-                                match readMcU64V vmid addr true with
-                                | Some v -> cpGfxPredicate <- ((v <> 0UL) = predBool)
-                                | None -> faulted <- true
+                                if addr > UInt64.MaxValue - 7UL then
+                                    report ($"GFX10 SET_PREDICATION address overflow 0x{addr:x}")
+                                    faulted <- true
+                                else
+                                    match readMcU64V vmid addr true with
+                                    | Some v -> cpGfxPredicate <- ((v <> 0UL) = predBool)
+                                    | None -> faulted <- true
                             else
                                 match readMcU32V vmid addr true with
                                 | Some v -> cpGfxPredicate <- ((v <> 0u) = predBool)
@@ -2233,13 +2237,17 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let addr = mcPair (dw 2 &&& 0xFFFFFFF8u) (dw 3)
                             let reference = mcPair (dw 4) (dw 5)
                             let mask = mcPair (dw 6) (dw 7)
-                            match readMcU64V vmid addr true with
-                            | Some v ->
-                                if not (Cmp.test func (v &&& mask) reference) then
-                                    blocked <- true
-                                    advance <- false
-                            | None ->
+                            if addr > UInt64.MaxValue - 7UL then
+                                report ($"GFX10 WAIT_REG_MEM64 address overflow 0x{addr:x}")
                                 faulted <- true
+                            else
+                                match readMcU64V vmid addr true with
+                                | Some v ->
+                                    if not (Cmp.test func (v &&& mask) reference) then
+                                        blocked <- true
+                                        advance <- false
+                                | None ->
+                                    faulted <- true
                     | o when o = Navi22Regs.PACKET3_ATOMIC_MEM ->
                         if pktLen <> 9 then
                             report ($"GFX10 ATOMIC_MEM length {pktLen}, expected 9")
@@ -2253,8 +2261,13 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let size = if wide then 8 else 4
                             let code = aop &&& 0x1Fu
                             if (code <> 7u && code <> 8u && (code < 0xFu || code > 0x19u)) ||
-                               (command <> 0u && not (command = 1u && code = 8u)) ||
-                               (addr &&& uint64 (size - 1)) <> 0UL then
+                               (command <> 0u && not (command = 1u && code = 8u)) then
+                                report ($"GFX10 ATOMIC_MEM invalid op 0x{aop:x} cmd {command} addr 0x{addr:x}")
+                                faulted <- true
+                            elif wide && addr > UInt64.MaxValue - 7UL then
+                                report ($"GFX10 ATOMIC_MEM address overflow 0x{addr:x}")
+                                faulted <- true
+                            elif (addr &&& uint64 (size - 1)) <> 0UL then
                                 report ($"GFX10 ATOMIC_MEM invalid op 0x{aop:x} cmd {command} addr 0x{addr:x}")
                                 faulted <- true
                             else
@@ -2287,51 +2300,56 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let srcSel = ctl &&& 0xFu
                             let dstSel = (ctl >>> 8) &&& 0xFu
                             let is64 = ctl &&& (1u <<< 16) <> 0u
-                            let srcOpt =
-                                match srcSel with
-                                | 0u ->
-                                    let reg = int (dw 2 &&& 0x3FFFFu)
-                                    let lo = readRegByByteOff (uint64 reg * 4UL)
-                                    let hi = if is64 then readRegByByteOff (uint64 (reg + 1) * 4UL) else 0u
-                                    Some (if is64 then mcPair lo hi else uint64 lo)
-                                | 1u | 2u ->
-                                    let addr = mcPair (dw 2 &&& 0xFFFFFFFCu) (dw 3)
-                                    if is64 && addr > UInt64.MaxValue - 7UL then
-                                        report ($"GFX10 COPY_DATA src address overflow 0x{addr:x}")
+                            let dstMem = dstSel = 1u || dstSel = 2u || dstSel = 5u
+                            let dstAddr = mcPair (dw 4 &&& 0xFFFFFFFCu) (dw 5)
+                            if srcSel = 9u && dstMem && is64 && dstAddr > UInt64.MaxValue - 7UL then
+                                report ($"GFX10 COPY_DATA dst address overflow 0x{dstAddr:x}")
+                                faulted <- true
+                            else
+                                let srcOpt =
+                                    match srcSel with
+                                    | 0u ->
+                                        let reg = int (dw 2 &&& 0x3FFFFu)
+                                        let lo = readRegByByteOff (uint64 reg * 4UL)
+                                        let hi = if is64 then readRegByByteOff (uint64 (reg + 1) * 4UL) else 0u
+                                        Some (if is64 then mcPair lo hi else uint64 lo)
+                                    | 1u | 2u ->
+                                        let addr = mcPair (dw 2 &&& 0xFFFFFFFCu) (dw 3)
+                                        if is64 && addr > UInt64.MaxValue - 7UL then
+                                            report ($"GFX10 COPY_DATA src address overflow 0x{addr:x}")
+                                            None
+                                        elif is64 then readMcU64V vmid addr true
+                                        else readMcU32V vmid addr true |> Option.map uint64
+                                    | 5u ->
+                                        Some (if is64 then mcPair (dw 2) (dw 3) else uint64 (dw 2))
+                                    | 6u ->
+                                        Some (getAtomicRet ())
+                                    | 9u ->
+                                        ihTimestamp <- ihTimestamp + 1UL
+                                        Some ihTimestamp
+                                    | s ->
+                                        report ($"GFX10 COPY_DATA SRC_SEL {s}")
                                         None
-                                    elif is64 then readMcU64V vmid addr true
-                                    else readMcU32V vmid addr true |> Option.map uint64
-                                | 5u ->
-                                    Some (if is64 then mcPair (dw 2) (dw 3) else uint64 (dw 2))
-                                | 6u ->
-                                    Some (getAtomicRet ())
-                                | 9u ->
-                                    ihTimestamp <- ihTimestamp + 1UL
-                                    Some ihTimestamp
-                                | s ->
-                                    report ($"GFX10 COPY_DATA SRC_SEL {s}")
-                                    None
-                            match srcOpt with
-                            | None -> faulted <- true
-                            | Some value ->
-                                match dstSel with
-                                | 0u ->
-                                    let reg = int (dw 4 &&& 0x3FFFFu)
-                                    writeRegByByteOff (uint64 reg * 4UL) (uint32 value)
-                                    if is64 then writeRegByByteOff (uint64 (reg + 1) * 4UL) (uint32 (value >>> 32))
-                                | 1u | 2u | 5u ->
-                                    let addr = mcPair (dw 4 &&& 0xFFFFFFFCu) (dw 5)
-                                    if is64 && addr > UInt64.MaxValue - 7UL then
-                                        report ($"GFX10 COPY_DATA dst address overflow 0x{addr:x}")
+                                match srcOpt with
+                                | None -> faulted <- true
+                                | Some value ->
+                                    match dstSel with
+                                    | 0u ->
+                                        let reg = int (dw 4 &&& 0x3FFFFu)
+                                        writeRegByByteOff (uint64 reg * 4UL) (uint32 value)
+                                        if is64 then writeRegByByteOff (uint64 (reg + 1) * 4UL) (uint32 (value >>> 32))
+                                    | 1u | 2u | 5u ->
+                                        if is64 && dstAddr > UInt64.MaxValue - 7UL then
+                                            report ($"GFX10 COPY_DATA dst address overflow 0x{dstAddr:x}")
+                                            faulted <- true
+                                        else
+                                            let wrOk =
+                                                if is64 then writeMcU64V vmid dstAddr value true
+                                                else writeMcU32V vmid dstAddr (uint32 value) true
+                                            if not wrOk then faulted <- true
+                                    | d ->
+                                        report ($"GFX10 COPY_DATA DST_SEL {d}")
                                         faulted <- true
-                                    else
-                                        let wrOk =
-                                            if is64 then writeMcU64V vmid addr value true
-                                            else writeMcU32V vmid addr (uint32 value) true
-                                        if not wrOk then faulted <- true
-                                | d ->
-                                    report ($"GFX10 COPY_DATA DST_SEL {d}")
-                                    faulted <- true
                     | o when o = Navi22Regs.PACKET3_COND_WRITE ->
                         if pktLen <> 9 then
                             report ($"GFX10 COND_WRITE length {pktLen}, expected 9")
