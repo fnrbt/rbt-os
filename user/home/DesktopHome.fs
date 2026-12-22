@@ -715,20 +715,55 @@ let private desktopRun (args: HomeArgs) =
                 gpuCloseServerPorts [| serverPort |]
                 None
     let mutable autoOpenPending = args.AutoOpenStore
-    let panel: HostedPanel =
-        { Items = menuItems
-          WallClock = args.WallClock
-          RecTrigger = args.RecTrigger
+    let panel = OsPanel.create args.Width args.Height args.WallClock uiFonts args.RecTrigger menuItems
+    putS "[PANEL] userland wm2 OS panel enabled\n"
+    let overlay: HostedOverlay =
+        { TopInset = OsPanel.height
+          Blit = fun fb stride cx0 cy0 cx1 cy1 -> OsPanel.blit panel fb stride cx0 cy0 cx1 cy1
+          Captures = fun x y -> OsPanel.captures panel x y
+          Move = fun x y -> OsPanel.move panel x y
+          Button = fun x y isDown ->
+              match OsPanel.button panel x y isDown with
+              | OsPanel.NoAction -> OverlayNone
+              | OsPanel.FocusWindow sid -> OverlayFocusWindow sid
+              | OsPanel.LaunchApp idx ->
+                  if idx >= 0 && idx < menuItems.Length then
+                      let title = fst menuItems.[idx]
+                      OverlayFocusOrOpen(
+                          title,
+                          (fun () ->
+                              if idx < items.Length && items.[idx].Id = "browser" then
+                                  AppManager.activate args.AppMgr "browser" 1 |> ignore),
+                          (fun () ->
+                              if idx < items.Length && items.[idx].Id = "browser" then
+                                  AppManager.activate args.AppMgr "browser" 1 |> ignore
+                                  None
+                              else
+                                  let res = launchOne idx
+                                  if res.IsSome then putS "[PANEL] launch "; putS title; nl ()
+                                  res))
+                  else OverlayNone
+              | OsPanel.ToggleRecord ->
+                  if panel.RecTrigger <> 0 && not panel.Recording then
+                      if ringTryWriteWake panel.RecTrigger 1 = 1 then
+                          OsPanel.setRecording panel true
+                          putS "[PANEL] screen recording started\n"
+                      else
+                          putS "[PANEL] recorder trigger queue full\n"
+                  elif panel.Recording then
+                      putS "[PANEL] screen recording active\n"
+                  else
+                      putS "[PANEL] recorder not armed (pass opt/fsc/record-wait=1)\n"
+                  OverlayNone
+          Dismiss = fun () -> OsPanel.dismiss panel
+          Resize = fun w h -> OsPanel.setSize panel w h
+          UpdateWindows = fun rawTabs ->
+              let tabs = Array.init rawTabs.Length (fun i -> let (sid, title, focused) = rawTabs.[i] in ({ Sid = sid; Title = title; Focused = focused }: OsPanel.WindowTab))
+              OsPanel.updateWindows panel tabs
+          Tick = fun recording ->
+              OsPanel.setRecording panel recording
+              OsPanel.tick panel || panel.Dirty
           OnBoot = fun () -> launchOne 0
-          OnLaunch = fun idx ->
-              if idx >= 0 && idx < items.Length && items.[idx].Id = "browser" then
-                  AppManager.activate args.AppMgr "browser" 1 |> ignore
-                  None
-              else
-                  launchOne idx
-          OnActivate = fun idx ->
-              if idx >= 0 && idx < items.Length && items.[idx].Id = "browser" then
-                  AppManager.activate args.AppMgr "browser" 1 |> ignore
           OnPoll = fun () ->
               if autoOpenPending then
                   autoOpenPending <- false
@@ -769,7 +804,7 @@ let private desktopRun (args: HomeArgs) =
                                   None
                       | None -> None }
     putS "[DESKTOP-HOME] ready\n"
-    gpuHostedDesktop args.Display args.Width args.Height false uiFonts args.ThemeName panel
+    gpuHostedDesktop args.Display args.Width args.Height false uiFonts args.ThemeName overlay
     AppManager.closeClient args.AppMgr
 
 let start (env: BootEnv) : ProcIdentity =

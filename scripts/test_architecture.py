@@ -85,6 +85,14 @@ let s = "fwsvcRing () // msgPayloadK"
         for token in forbidden:
             self.assertNotIn(token, kernel, f'os/kernel.fs must not reference {token}')
 
+    def test_os_has_no_panel(self):
+        os_dir = HERE.parent / 'os'
+        forbidden = ['OsPanel', 'HostedPanel', 'panelEnabled']
+        for path in sorted(os_dir.glob('*.fs')):
+            text = path.read_text(encoding='utf-8')
+            for token in forbidden:
+                self.assertNotIn(token, text, f'os/{path.name} must not reference {token}')
+
 
 if __name__ == '__main__':
     unittest.main()

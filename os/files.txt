@@ -163,7 +163,6 @@ os/desktop_host.fs
 os/overlay.fs
 os/shell_wire.fs
 os/shell_client.fs
-user/home/OsPanel.fs
 os/gpu_comp.fs
 ../rbt-renderer/RectScene.fs
 user/boxes/Widget.fs
@@ -373,6 +372,7 @@ os/app_caps.fs
 os/hv_vmm.fs
 os/hv_manager.fs
 os/hv_compose.fs
+user/home/OsPanel.fs
 user/home/DesktopHome.fs
 user/home/Home.fs
 os/vega_native.fs

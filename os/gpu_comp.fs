@@ -165,13 +165,22 @@ let gpuPortTokens (port: GpuPort) : struct (int64 * int64 * int64) =
 let gpuPortFromTokens (sendTok: int64) (replyTok: int64) (evTok: int64) : GpuPort =
     { Send = sendTok * 1L<sendendpoint>; Reply = replyTok * 1L<recvendpoint>; Events = evTok * 1L<recvendpoint> }
 
-type HostedPanel =
-    { Items: (string * string)[]
-      WallClock: int64
-      RecTrigger: int
+type HostedOverlayAction =
+    | OverlayNone
+    | OverlayFocusWindow of int
+    | OverlayFocusOrOpen of title: string * onExisting: (unit -> unit) * onOpen: (unit -> GpuServerPort option)
+
+type HostedOverlay =
+    { TopInset: int
+      Blit: int64 -> int -> int -> int -> int -> int -> unit
+      Captures: int -> int -> bool
+      Move: int -> int -> bool
+      Button: int -> int -> bool -> HostedOverlayAction
+      Dismiss: unit -> bool
+      Resize: int -> int -> unit
+      UpdateWindows: (int * string * bool)[] -> unit
+      Tick: bool -> bool
       OnBoot: unit -> GpuServerPort option
-      OnLaunch: int -> GpuServerPort option
-      OnActivate: int -> unit
       OnPoll: unit -> GpuServerPort option }
 
 let gpuServerPortMoved (old: GpuServerPort) (port: GpuServerPort) =
@@ -241,8 +250,7 @@ type private GpuSurfaceState = {
     UiFonts: (Rbt.Renderer.Text.FontData * Rbt.Renderer.Text.FontData) option
     mutable Chrome: DesktopHost.Chrome option
     mutable Layer: Shell.Layer option
-    mutable OsPanel: OsPanel.State option
-    HostedPanel: HostedPanel option
+    Overlay: HostedOverlay option
     mutable PendingAttach: GpuServerPort option
     mutable Hidden: int
     mutable WindowsChanged: bool
@@ -291,8 +299,7 @@ let private gpuSurfaceState surfaces clients console renderer applicationDesktop
       UiFonts = uiFonts
       Chrome = None
       Layer = None
-      OsPanel = None
-      HostedPanel = None
+      Overlay = None
       PendingAttach = None
       Hidden = 0
       WindowsChanged = true
@@ -505,12 +512,12 @@ let private gpuSurfOverlayBox (state: GpuSurfaceState) cx0 cy0 cx1 cy1 =
                 | Some layer, Some parent ->
                     Shell.blit layer state.Width state.Height parent.Pixels (state.Width * 4) cx0 cy0 cx1 cy1
                 | None, Some parent ->
-                    match state.OsPanel with
-                    | Some panel -> OsPanel.blit panel (int64 parent.Pixels) (state.Width * 4) cx0 cy0 cx1 cy1
+                    match state.Overlay with
+                    | Some ov -> ov.Blit (int64 parent.Pixels) (state.Width * 4) cx0 cy0 cx1 cy1
                     | None -> ()
                 | None, None ->
-                    match state.OsPanel with
-                    | Some panel -> OsPanel.blit panel (int64 (gpuFbK ())) gpuFbStride cx0 cy0 cx1 cy1
+                    match state.Overlay with
+                    | Some ov -> ov.Blit (int64 (gpuFbK ())) gpuFbStride cx0 cy0 cx1 cy1
                     | None -> ()
                 | _ -> ()
             | PointerLayer ->
@@ -873,7 +880,7 @@ let private gpuWindowFocus (state: GpuSurfaceState) sid =
 let private shellCaptures (state: GpuSurfaceState) y =
     match state.Shell with
     | Some _ -> match state.Layer with Some layer -> Shell.captures layer state.PointerX y | None -> false
-    | None -> match state.OsPanel with Some panel -> OsPanel.captures panel state.PointerX y | None -> false
+    | None -> match state.Overlay with Some ov -> ov.Captures state.PointerX y | None -> false
 
 let private gpuWindowHit (state: GpuSurfaceState) px py =
     if shellCaptures state py then -1
@@ -922,7 +929,7 @@ let private gpuWindowLimits (state: GpuSurfaceState) flags =
             title +
             (match state.Layer with
              | Some layer -> Shell.reservedTop layer
-             | None -> match state.OsPanel with Some _ -> OsPanel.height | None -> 0)
+             | None -> match state.Overlay with Some ov -> ov.TopInset | None -> 0)
         struct (left, top, state.Width - left - border, state.Height - top - border)
     else struct (0, 0, state.Width, state.Height)
 
@@ -1202,55 +1209,38 @@ let private gpuPointerApply (state: GpuSurfaceState) (source: GpuInputSource) st
         match state.Layer with
         | Some layer when s < 0 && state.GrabSid < 0 -> Shell.panelMove layer state.PointerX state.PointerY
         | None when s < 0 && state.GrabSid < 0 ->
-            match state.OsPanel with
-            | Some panel ->
-                if OsPanel.move panel state.PointerX state.PointerY then
+            match state.Overlay with
+            | Some ov ->
+                if ov.Move state.PointerX state.PointerY then
                     Server.request state.Frame true
             | None -> ()
         | _ -> ()
         if s < 0 then gpuPointerDeliver state stamp
 
-let private gpuOsPanelAction (state: GpuSurfaceState) (panel: OsPanel.State) (act: OsPanel.Action) =
+let private gpuOverlayAction (state: GpuSurfaceState) (act: HostedOverlayAction) =
     match act with
-    | OsPanel.NoAction -> ()
-    | OsPanel.FocusWindow sid ->
+    | OverlayNone -> ()
+    | OverlayFocusWindow sid ->
         if gpuSurfOk state sid = 1 && gpuSurfGet state sid gpuSurfWindow = 1 then
             state.Hidden <- state.Hidden &&& ~~~(1 <<< sid)
             state.Graph <- None
             gpuWindowFocus state sid
             Server.request state.Frame true
-    | OsPanel.LaunchApp idx ->
-        match state.HostedPanel with
-        | Some hp when idx >= 0 && idx < hp.Items.Length ->
-            let title = fst hp.Items.[idx]
-            let mutable existing = -1
-            if title <> "" then
-                for sid = 0 to gpuSurfMax - 1 do
-                    if gpuSurfOk state sid = 1 && gpuSurfGet state sid gpuSurfWindow = 1 && gpuTitle state sid = title then
-                        existing <- sid
-            if existing >= 0 then
-                state.Hidden <- state.Hidden &&& ~~~(1 <<< existing)
-                state.Graph <- None
-                gpuWindowFocus state existing
-                hp.OnActivate idx
-            else
-                match hp.OnLaunch idx with
-                | Some port ->
-                    state.PendingAttach <- Some port
-                    putS "[PANEL] launch "; putS title; nl ()
-                | None -> ()
-        | _ -> ()
-    | OsPanel.ToggleRecord ->
-        if panel.RecTrigger <> 0 && not panel.Recording then
-            if ringTryWriteWake panel.RecTrigger 1 = 1 then
-                OsPanel.setRecording panel true
-                putS "[PANEL] screen recording started\n"
-            else
-                putS "[PANEL] recorder trigger queue full\n"
-        elif panel.Recording then
-            putS "[PANEL] screen recording active\n"
+    | OverlayFocusOrOpen (title, onExisting, onOpen) ->
+        let mutable existing = -1
+        if title <> "" then
+            for sid = 0 to gpuSurfMax - 1 do
+                if gpuSurfOk state sid = 1 && gpuSurfGet state sid gpuSurfWindow = 1 && gpuTitle state sid = title then
+                    existing <- sid
+        if existing >= 0 then
+            state.Hidden <- state.Hidden &&& ~~~(1 <<< existing)
+            state.Graph <- None
+            gpuWindowFocus state existing
+            onExisting ()
         else
-            putS "[PANEL] recorder not armed (pass opt/fsc/record-wait=1)\n"
+            match onOpen () with
+            | Some port -> state.PendingAttach <- Some port
+            | None -> ()
 
 let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
     if state.GrabSid < 0 && state.DragSid < 0 && shellCaptures state state.PointerY then
@@ -1259,17 +1249,17 @@ let private gpuWindowButton (state: GpuSurfaceState) button down stamp =
             Shell.panelButton layer state.PointerX state.PointerY (down = 1) |> ignore
             gpuCursorRefresh state ()
         | None when button = 0 ->
-            match state.OsPanel with
-            | Some panel ->
-                let act = OsPanel.button panel state.PointerX state.PointerY (down = 1)
-                gpuOsPanelAction state panel act
+            match state.Overlay with
+            | Some ov ->
+                let act = ov.Button state.PointerX state.PointerY (down = 1)
+                gpuOverlayAction state act
                 Server.request state.Frame true
                 gpuCursorRefresh state ()
             | None -> ()
         | _ -> ()
     elif button >= 0 && button < 5 then
-        match state.OsPanel with
-        | Some panel when down = 1 && OsPanel.dismiss panel -> Server.request state.Frame true
+        match state.Overlay with
+        | Some ov when down = 1 && ov.Dismiss () -> Server.request state.Frame true
         | _ -> ()
         let mask = 1 <<< button
         let sid = if state.GrabSid >= 0 then state.GrabSid else gpuWindowHit state state.PointerX state.PointerY
@@ -1745,8 +1735,8 @@ let private gpuConReflow (state: GpuSurfaceState) store w top bandH =
 let private gpuDisplayResized (state: GpuSurfaceState) w h top store =
     state.Width <- w
     state.Height <- h
-    match state.OsPanel with
-    | Some panel -> OsPanel.setSize panel w h
+    match state.Overlay with
+    | Some ov -> ov.Resize w h
     | None -> ()
     // Defer intermediate window damage until the desktop and console match
     // the new output. Negotiation and retained client buffers stay in place.
@@ -1935,22 +1925,21 @@ let private gpuStartShell state (desktop: DesktopShell) (parent: ParentSurface) 
 let private gpuTickShell state capture =
     match state.Layer with
     | None ->
-        match state.OsPanel with
-        | Some panel ->
+        match state.Overlay with
+        | Some ov ->
             if state.WindowsChanged then
                 state.WindowsChanged <- false
                 let focused = WM.focused state.Desktop
-                let tabs = ResizeArray<OsPanel.WindowTab>()
+                let tabs = ResizeArray<int * string * bool>()
                 for rank = WM.count state.Desktop - 1 downto 0 do
                     let sid = WM.item state.Desktop rank
                     if WM.isVisible state.Desktop sid && gpuSurfGet state sid gpuSurfWindow = 1 then
-                        tabs.Add { Sid = sid; Title = gpuTitle state sid; Focused = sid = focused }
-                OsPanel.updateWindows panel (tabs.ToArray())
+                        let isFocused = sid = focused
+                        tabs.Add (sid, gpuTitle state sid, isFocused)
+                ov.UpdateWindows (tabs.ToArray())
                 Server.request state.Frame true
-            match capture with
-            | Some (c: GpuCapture) -> OsPanel.setRecording panel c.Active
-            | None -> ()
-            if OsPanel.tick panel || panel.Dirty then
+            let recording = match capture with Some (c: GpuCapture) -> c.Active | None -> false
+            if ov.Tick recording then
                 Server.request state.Frame true
         | None -> ()
     | Some layer ->
@@ -1971,7 +1960,7 @@ let private gpuTickShell state capture =
             Server.request state.Frame true
 
 // The same compositor loop serves a physical output or a parent's surface.
-let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPort[]) (inputs: RecvEndpoint list) console renderer audio applicationDesktop parent width height shell uiFonts themeName (hostedPanel: HostedPanel option) =
+let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPort[]) (inputs: RecvEndpoint list) console renderer audio applicationDesktop parent width height shell uiFonts themeName (overlay: HostedOverlay option) =
     putS "[GPU-P] started\n"
     bufCapStrict ()
     let activeTheme =
@@ -1994,15 +1983,13 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
         kZero surfaces pageBytes
         let clients = Array.map (fun port -> { Port = port; Sender = 0; Retired = int64 port.Request = 0L }) ports
         let state0 = gpuSurfaceState surfaces clients console renderer applicationDesktop parent width height shell uiFonts
-        let state = { state0 with HostedPanel = hostedPanel }
+        let state = { state0 with Overlay = overlay }
         state.PointerX <- width / 2
         state.PointerY <- height / 2
-        match shell, parent, hostedPanel with
+        match shell, parent, overlay with
         | Some desktop, Some output, _ -> gpuStartShell state desktop output
-        | None, _, Some hp ->
-            state.OsPanel <- Some (OsPanel.create width height hp.WallClock uiFonts hp.RecTrigger hp.Items)
-            putS "[PANEL] hosted wm2 OS panel enabled\n"
-            match hp.OnBoot () with
+        | None, _, Some ov ->
+            match ov.OnBoot () with
             | Some bootPort when clients.Length > 0 && clients.[0].Retired ->
                 renderResetClient state.RenderSeam 0 |> ignore
                 clients.[0] <- { Port = bootPort; Sender = 0; Retired = false }
@@ -2116,9 +2103,9 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
                         wait <- combine ()
                     | None -> ()
             | _ -> ()
-            match state.HostedPanel, state.PendingAttach with
-            | Some hp, None ->
-                match hp.OnPoll () with
+            match state.Overlay, state.PendingAttach with
+            | Some ov, None ->
+                match ov.OnPoll () with
                 | Some port -> state.PendingAttach <- Some port
                 | None -> ()
             | _ -> ()
@@ -2344,7 +2331,7 @@ let private gpuParentCreate client w h decorated =
         q.Pad <- 0
         gpuCreateWindow client m
 
-let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorated shell uiFonts themeName hostedPanel =
+let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorated shell uiFonts themeName overlay =
     bufCapStrict ()
     // Per-desktop backing and protected lanes only. Borrowed client frames
     // remain charged to their allocators, not the rest of the desktop tree.
@@ -2385,7 +2372,7 @@ let private gpuHostedProc (outer: GpuPort) (ports: GpuServerPort[]) w h decorate
                   Dirty = false; Focused = focused
                   Present = fun s -> gpuParentPresent client sid w h pixels first second s }
             putS "[NEST] parent surface configured\n"
-            gpuRun None ports [outer.Events] 0L<sendendpoint> None None true (Some p) w h shell uiFonts themeName hostedPanel
+            gpuRun None ports [outer.Events] 0L<sendendpoint> None None true (Some p) w h shell uiFonts themeName overlay
         else gpuCloseServerPorts ports
         if first <> 0 then bufRelease first
         if second <> 0 then bufRelease second
@@ -2397,8 +2384,8 @@ let gpuNestedProc outer ports w h = gpuHostedProc outer ports w h true None None
 let gpuDesktopProc outer w h shell =
     gpuHostedProc outer (Array.create gpuSurfMax gpuNoServerPort) w h true (Some shell) None "" None
 
-let gpuHostedDesktop outer w h decorated uiFonts themeName panel =
-    gpuHostedProc outer (Array.create gpuSurfMax gpuNoServerPort) w h decorated None uiFonts themeName (Some panel)
+let gpuHostedDesktop outer w h decorated uiFonts themeName overlay =
+    gpuHostedProc outer (Array.create gpuSurfMax gpuNoServerPort) w h decorated None uiFonts themeName (Some overlay)
 
 // Console command "brightness [0-100]" (line = chars, len = count), for
 // xhci.fs conExec: returns 1 when the line was this command.

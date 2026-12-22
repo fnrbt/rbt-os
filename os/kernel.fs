@@ -918,8 +918,8 @@ let private displayAudio =
 pageInitPatWc ()
 let private recPlan = recPrepare ()
 let private vsockDisplayPlan = VsockDisplay.prepare (Option.isSome (recCaptureServer recPlan))
-let private panelEnabled = appDesktop && not rootEnv && not home && not directEditor && not engineScreen && not winProbe
-let private rootDisplayLane = gpuWirePort true false false "Desktop Home" 0 0 panelEnabled
+let private desktopHome = appDesktop && not rootEnv && not home && not directEditor && not engineScreen && not winProbe
+let private rootDisplayLane = gpuWirePort true false false "Desktop Home" 0 0 desktopHome
 let private widgetLane =
     gpuWirePort true false false "Dinah" (if mixedDesktop then 1384 else 0) (if mixedDesktop then 610 else 0) widget
 let private nativeLane = gpuWirePort true false false "F# sandbox" 360 0 rootPair
@@ -929,7 +929,7 @@ let private initialLane =
         (if mixedDesktop then 8 else 0) (if mixedDesktop then 292 else 0) (home || directEditor)
 let private webLane =
     gpuWirePort true false false "Browser"
-        (if mixedDesktop then 1384 elif widget then 360 else 0) (if mixedDesktop then 776 else 0) (web && not panelEnabled)
+        (if mixedDesktop then 1384 elif widget then 360 else 0) (if mixedDesktop then 776 else 0) (web && not desktopHome)
 let private sshLane =
     gpuWirePort true false false "SSH Terminal" (if web then 420 else 0) 40 sshTerm
 let private fontPack = Fonts.readBootPack ()
@@ -986,9 +986,9 @@ let graphics =
     let struct (_, widgetServer) = widgetLane
     let struct (_, webServer) = webLane
     let ports =
-        if widget && web && not panelEnabled then [| widgetServer; webServer |]
+        if widget && web && not desktopHome then [| widgetServer; webServer |]
         elif widget then [| widgetServer |]
-        elif web && not panelEnabled then [| webServer |]
+        elif web && not desktopHome then [| webServer |]
         else [||]
     let struct (_, nativeServer) = nativeLane
     let struct (_, appServers) = rootApps
@@ -998,7 +998,7 @@ let graphics =
     let struct (_, sshServer) = sshLane
     let ports = if sshTerm then Array.append ports [| sshServer |] else ports
     let struct (_, rootDisplayServer) = rootDisplayLane
-    let ports = if panelEnabled then Array.append ports [| rootDisplayServer |] else ports
+    let ports = if desktopHome then Array.append ports [| rootDisplayServer |] else ports
     let directApps = if rootEnv then 0L else appFile
     let gpuDesktopInputs =
         match vsockDisplayPlan with
@@ -1195,10 +1195,10 @@ if sshfsProbe then
     match SshFs.bootProbe () with
     | Ok msg -> putS msg; nl ()
     | Error e -> putS "[SSHFS] FAIL: "; putS e; nl ()
-if vmLiveUrl && not rootEnv && not panelEnabled then
+if vmLiveUrl && not rootEnv && not desktopHome then
     let struct (client, _) = webLane
     BrowserApp.startVmLiveSized userBoot.Gate wallClock client network.web browserCa fontPack vmLiveImage (BrowserApp.readVmUrl ()) 800 590 0 |> ignore
-elif web && not rootEnv && not panelEnabled then
+elif web && not rootEnv && not desktopHome then
     let struct (client, _) = webLane
     BrowserApp.startWithProfile userBoot.Gate wallClock client None browserImage
 if sshTerm then
@@ -1215,9 +1215,9 @@ if sshTerm then
         SshTermApp.start client netOpt monoBuf cfg |> ignore
         if monoBuf <> noFrozenBuf then bufFrozenRelease monoBuf
     | None -> ()
-let private coKernelLazy = panelEnabled && Option.isSome hvInput && not homeLinux && (fwcfgFind "opt/fsc/hv/eager" = 0)
+let private coKernelLazy = desktopHome && Option.isSome hvInput && not homeLinux && (fwcfgFind "opt/fsc/hv/eager" = 0)
 let private coKernelTriggerRing = if coKernelLazy then ringCreate 4 else 0
-if panelEnabled then
+if desktopHome then
     let struct (displayClient, _) = rootDisplayLane
     let defaultSshCfg =
         match SshTermApp.readBootConfig () with
