@@ -133,6 +133,14 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
             let r = env.Control "igtk-rekey"
             log 0 ($"env: igtk-rekey -> {r}")
             if r = "ok" then 0 else 1
+        | [| "deauth-bcast" |] ->
+            let r = env.Control "deauth-bcast"
+            log 0 ($"env: deauth-bcast -> {r}")
+            if r = "ok" then 0 else 1
+        | [| "deauth-bcast"; reason |] ->
+            let r = env.Control($"deauth-bcast {reason}")
+            log 0 ($"env: deauth-bcast {reason} -> {r}")
+            if r = "ok" then 0 else 1
         | [| "deauth-bcast-bad-mmie" |] ->
             let r = env.Control "deauth-bcast-bad-mmie"
             log 0 ($"env: deauth-bcast-bad-mmie -> {r}")

@@ -110,10 +110,11 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
                     | _ -> false
             if not forwarded then
                 for ap in aps do ap.FromUplink eth |> ignore
-    /// Runtime control: "gtk-rekey", "igtk-rekey", "deauth-bcast-bad-mmie [reason]",
-    /// "deauth-bcast-stale-ipn [reason]", or "ap <ssid|bssid> off|on|loss N|
-    /// power N|chan C|deauth [reason]|disassoc [reason]|deauth-unprot [reason]|
-    /// gtk-rekey|igtk-rekey|deauth-bcast-bad-mmie [reason]|deauth-bcast-stale-ipn [reason]".
+    /// Runtime control: "gtk-rekey", "igtk-rekey", "deauth-bcast [reason]",
+    /// "deauth-bcast-bad-mmie [reason]", "deauth-bcast-stale-ipn [reason]", or
+    /// "ap <ssid|bssid> off|on|loss N|power N|chan C|deauth [reason]|disassoc [reason]|
+    /// deauth-unprot [reason]|gtk-rekey|igtk-rekey|deauth-bcast [reason]|
+    /// deauth-bcast-bad-mmie [reason]|deauth-bcast-stale-ipn [reason]".
     member this.Control(cmd: string) : string =
         let parseReason (s: string) =
             match Int32.TryParse(s, Globalization.NumberStyles.Integer, Globalization.CultureInfo.InvariantCulture) with
@@ -129,6 +130,12 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
             runAll (fun ap -> ap.RekeyGtk()) "no associated STA"
         | [ "igtk-rekey" ] ->
             runAll (fun ap -> ap.RekeyIgtk()) "no associated PMF STA"
+        | [ "deauth-bcast" ] ->
+            runAll (fun ap -> ap.DeauthBcast 7) "no associated PMF STA"
+        | [ "deauth-bcast"; r ] ->
+            match parseReason r with
+            | Some reason -> runAll (fun ap -> ap.DeauthBcast reason) "no associated PMF STA"
+            | None -> "bad reason"
         | [ "deauth-bcast-bad-mmie" ] ->
             runAll (fun ap -> ap.DeauthBcastBadMmie 7) "no associated PMF STA"
         | [ "deauth-bcast-bad-mmie"; r ] ->
@@ -162,6 +169,11 @@ type Environment(clock: IDeviceClock, log: IMediumLog, uplink: IUplink, specText
                 | [ "deauth-unprot"; r ] -> ap.DeauthUnprotected(int r); "ok"
                 | [ "gtk-rekey" ] -> if ap.RekeyGtk() > 0 then "ok" else "no associated STA"
                 | [ "igtk-rekey" ] -> if ap.RekeyIgtk() > 0 then "ok" else "no associated PMF STA"
+                | [ "deauth-bcast" ] -> if ap.DeauthBcast 7 > 0 then "ok" else "no associated PMF STA"
+                | [ "deauth-bcast"; r ] ->
+                    match parseReason r with
+                    | Some reason -> if ap.DeauthBcast reason > 0 then "ok" else "no associated PMF STA"
+                    | None -> "bad reason"
                 | [ "deauth-bcast-bad-mmie" ] -> if ap.DeauthBcastBadMmie 7 > 0 then "ok" else "no associated PMF STA"
                 | [ "deauth-bcast-bad-mmie"; r ] ->
                     match parseReason r with

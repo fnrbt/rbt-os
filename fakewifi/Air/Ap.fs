@@ -763,8 +763,10 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             if corruptMic then
                 body.[body.Length - 1] <- body.[body.Length - 1] ^^^ 0xFFuy
                 log 0 ($"fault-inject: broadcast deauth reason={reason} with corrupted MMIE MIC (key id {igtkId}, ipn {frameIpn})")
-            else
+            elif frameIpn <= ipn then
                 log 0 ($"fault-inject: broadcast deauth reason={reason} with stale IPN (key id {igtkId}, ipn {frameIpn})")
+            else
+                log 0 ($"broadcast deauth reason={reason} (key id {igtkId}, ipn {frameIpn})")
             sendSoon (Array.append hdr body) (mgmtRate ())
             targets.Length
 
@@ -776,6 +778,17 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             let hdr = Mgmt.header Fc.DEAUTH sta.Mac spec.Bssid spec.Bssid (nextSeq ())
             sendSoon (Array.append hdr (Mgmt.reason reason)) (mgmtRate ())
             if not sta.Mfp then clock.Schedule(clock.NowNs() + 100_000L, fun () -> stas.Remove(staKey sta.Mac) |> ignore) |> ignore
+
+    /// Transmit a valid BIP-CMAC-128 protected broadcast deauthentication frame
+    /// using the current IGTK and a fresh IPN (ipn + 1). Advances the AP's IPN
+    /// when at least one associated PMF STA is addressed so a subsequent
+    /// DeauthBcastStaleIpn replays a non-zero IPN. Leaves the STA table untouched.
+    /// Returns the number of associated PMF STAs addressed.
+    member this.DeauthBcast(reason: int) : int =
+        let nextIpn = ipn + 1UL
+        let n = this.SendBcastDeauth(reason, nextIpn, false)
+        if n > 0 then ipn <- nextIpn
+        n
 
     /// Transmit a broadcast deauthentication frame protected with the current IGTK
     /// and a fresh IPN (ipn + 1) whose BIP-CMAC-128 MMIE MIC is deterministically
