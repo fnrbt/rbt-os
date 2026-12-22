@@ -519,6 +519,44 @@ cold:
   - Audited `os/gpu_amd.fs` lines 164–339; no edge-case bugs were found, so
     `os/gpu_amd.fs` was left unmodified.
 
+Wave 11 extends `fakeamd/Core/Navi22.fs` and `fakeamd/Tests/Program.fs` while
+keeping the default 3-arg `Navi22` constructor and `--chip navi22` invocation
+cold:
+- **IH ring 2 stress tests & `RPTR_REARM` wrap modulo fix (`fakeamd/Core/Navi22.fs`, `fakeamd/Tests/Program.fs`)**:
+  - Added `ihUnread` helper checking `((rptrVal &&& 0x3FFFCu) % size) <> (r.Wptr % size)`
+    (when `size >= 64u`) in both the BAR2 `IH_DOORBELL_RPTR*` handler and the
+    BAR5 `IH_RB_RPTR*` MMIO handler, preventing spurious vector-0 re-raises when
+    an unmasked wrapped `RPTR` (e.g. `size + wptr`) is written.
+  - Added `testNavi22IhRing2Stress` covering enable/intr/base/size gating,
+    disabled doorbell ignoring, overflow + bit-31 clear, `WPTR_OVERFLOW_ENABLE=0`
+    drop-without-flag, direct `IH_RB_WPTR_RING2` MMIO masking/clear, wraparound
+    `RPTR_REARM` drain via BAR2 doorbell and BAR5 MMIO (including unmasked wrap
+    offsets and `RPTR_REARM=0` silence), strict isolation from IH rings 0 & 1
+    and ring 0's `IH_RB_WPTR_ADDR_LO/HI` writeback pointer, and `Reset()`
+    cleanup.
+- **Multi-VMID concurrent `GCVM_L2_PROTECTION_FAULT` stress test (`fakeamd/Tests/Program.fs`)**:
+  - Added `testNavi22MultiVmidFaultStress` interleaving read and write retry
+    faults across VMIDs 1 (`SDMA0`), 2 (`SDMA1`), and 3 (`GFX10` mapped IB
+    `WRITE_DATA` + unmapped IB fetch), verifying first-fault latching,
+    `MORE_FAULTS` preservation, per-IV VMID/PASID/address/R-W/`RETRY` tagging
+    on IH ring 1, fault clearing and fresh 48-bit high-nibble re-latching,
+    per-engine/per-VMID `GCVM_INVALIDATE_ENG{0..2}_REQ/ACK` isolation (note:
+    `Navi22` walks live page tables with no cached TLB, so isolation is modeled
+    at the `REQ`/`ACK` register level), remap + clean resume of all three
+    engines onto IH ring 0, and `Reset()` cleanup.
+- **GFX10 `PACKET3_WAIT_REG_MEM` HDP flush parity (`fakeamd/Core/Navi22.fs`, `fakeamd/Tests/Program.fs`)**:
+  - Extracted `writeHdpFlushReq` from `SDMA_OP_POLL_REGMEM` and shared it with
+    `PACKET3_WAIT_REG_MEM` (`op1=1, memSpace=0`) so `gfx_v10_0_ring_emit_hdp_flush`
+    matches `sdma_v5_2_ring_emit_hdp_flush` for both explicitly configured
+    `ConfigureHdpFlushLoopback` pairs and unconfigured adjacent non-modeled
+    non-GC pairs (`doneOff = reqOff + 4`), while preserving modeled-register
+    and `op1=0` blocking semantics.
+  - Added `testNavi22Gfx10WaitRegMemHdpFlushParity` covering explicit non-adjacent
+    `ConfigureHdpFlushLoopback`, masked compare, `op1=0` poll-only blocking and
+    external BAR5 wake, mismatched-DONE blocking, unconfigured adjacent loopback,
+    non-adjacent and modeled-register blocking, `Reset()` cleanup, and cold
+    3-arg `Navi22` silence.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
