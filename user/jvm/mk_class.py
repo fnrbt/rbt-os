@@ -9718,6 +9718,367 @@ def build_wave24_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave25_test() -> bytes:
+    """Wave 25: JVM_MAX_CLASSES=96, String.replace(CharSequence,CharSequence), Arrays.sort/binarySearch([I)."""
+    cb = ClassBuilder("Wave25Test")
+    i32_min = -(1 << 31)
+    i32_max = (1 << 31) - 1
+    rep_desc = "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;"
+
+    def mk_sb(c: CodeBuilder, text: str) -> None:
+        c.new("java/lang/StringBuilder").op(OP_DUP)
+        c.ldc_str(text)
+        c.invokespecial("java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V")
+
+    def mk_nul_str(c: CodeBuilder, parts: list) -> None:
+        c.new("java/lang/StringBuilder").op(OP_DUP)
+        c.invokespecial("java/lang/StringBuilder", "<init>", "()V")
+        for p in parts:
+            if isinstance(p, int):
+                c.iconst(p).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+            else:
+                c.ldc_str(p).invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+        c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+
+    def mk_int_arr(c: CodeBuilder, vals: list[int]) -> None:
+        c.ldc_int(len(vals)).u1(OP_NEWARRAY, T_INT)
+        for idx, v in enumerate(vals):
+            c.op(OP_DUP).ldc_int(idx).ldc_int(v).op(OP_IASTORE)
+
+    def assert_str_eq(c: CodeBuilder, exp: str, fail_lbl: str) -> None:
+        c.ldc_str(exp).invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+        c.branch(OP_IFEQ, fail_lbl)
+
+    def assert_arr_eq(c: CodeBuilder, arr_slot: int, exp: list[int], fail_lbl: str) -> None:
+        c.op(OP_ALOAD_0 + arr_slot) if arr_slot <= 3 else c.u1(OP_ALOAD, arr_slot)
+        mk_int_arr(c, exp)
+        c.invokestatic("java/util/Arrays", "equals", "([I[I)Z")
+        c.branch(OP_IFEQ, fail_lbl)
+
+    # 1. stringReplaceCsTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    # Normal, multiple, non-overlapping, deletion
+    c.ldc_str("hello world").ldc_str("world").ldc_str("rbt")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "hello rbt", "f25_1")
+
+    c.ldc_str("abaaba").ldc_str("ab").ldc_str("XY")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "XYaXYa", "f25_1")
+
+    c.ldc_str("aaa").ldc_str("aa").ldc_str("b")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "ba", "f25_1")
+
+    c.ldc_str("ababa").ldc_str("ba").ldc_str("")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "a", "f25_1")
+
+    # Empty target cases
+    c.ldc_str("ab").ldc_str("").ldc_str("-")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "-a-b-", "f25_1")
+
+    c.ldc_str("").ldc_str("").ldc_str("xyz")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "xyz", "f25_1")
+
+    # Identity returns (`this`) when unchanged
+    c.ldc_str("ab").op(OP_DUP).ldc_str("").ldc_str("")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    c.branch(OP_IF_ACMPNE, "f25_1")
+
+    c.ldc_str("abc").op(OP_DUP).ldc_str("zz").ldc_str("!")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    c.branch(OP_IF_ACMPNE, "f25_1")
+
+    c.ldc_str("").op(OP_DUP).ldc_str("a").ldc_str("b")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    c.branch(OP_IF_ACMPNE, "f25_1")
+
+    # StringBuilder as target and replacement (including empty StringBuilder)
+    c.ldc_str("hello world")
+    mk_sb(c, "world")
+    mk_sb(c, "jvm")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "hello jvm", "f25_1")
+
+    c.ldc_str("ab")
+    mk_sb(c, "")
+    mk_sb(c, "-")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "-a-b-", "f25_1")
+
+    c.ldc_str("abc")
+    mk_sb(c, "b")
+    mk_sb(c, "")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "ac", "f25_1")
+
+    c.ldc_str("keep").op(OP_DUP)
+    mk_sb(c, "")
+    mk_sb(c, "")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    c.branch(OP_IF_ACMPNE, "f25_1")
+
+    # Self-aliasing (s.replace(s, s) and s.replace(s, "aa"))
+    c.ldc_str("ababa").op(OP_DUP).op(OP_DUP)
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "ababa", "f25_1")
+
+    c.ldc_str("aa").op(OP_DUP).ldc_str("bbb")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "bbb", "f25_1")
+
+    # MUTF-8 / \u0000 transitions (2B -> 1B, 1B -> 2B, empty-target around \u0000)
+    mk_nul_str(c, [0, "a", 0])
+    mk_nul_str(c, [0])
+    c.ldc_str("X")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "XaX", "f25_1")
+
+    c.ldc_str("aXb").ldc_str("X")
+    mk_nul_str(c, [0])
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    mk_nul_str(c, ["a", 0, "b"])
+    c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "f25_1")
+
+    mk_nul_str(c, [0, "a"])
+    c.ldc_str("").ldc_str("!")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    mk_nul_str(c, ["!", 0, "!a!"])
+    c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "f25_1")
+
+    # 2-byte and 3-byte BMP MUTF-8 sequences
+    c.ldc_str("caf\u00e9 \u2603 \u00e9").ldc_str("\u00e9").ldc_str("\u2603")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "caf\u2603 \u2603 \u2603", "f25_1")
+
+    c.ldc_str("\u00e9\u2603").ldc_str("").ldc_str("|")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    assert_str_eq(c, "|\u00e9|\u2603|", "f25_1")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f25_1").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringReplaceCsTest", "()I", 6, 0, c)
+
+    # 2. arraysSortSearchTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    # Empty array
+    mk_int_arr(c, [])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([I)V")
+    c.op(OP_ALOAD_0).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([II)I")
+    c.iconst(-1).branch(OP_IF_ICMPNE, "f25_2")
+    c.op(OP_ALOAD_0).iconst(0).iconst(0).invokestatic("java/util/Arrays", "sort", "([III)V")
+    c.op(OP_ALOAD_0).iconst(0).iconst(0).iconst(5)
+    c.invokestatic("java/util/Arrays", "binarySearch", "([IIII)I")
+    c.iconst(-1).branch(OP_IF_ICMPNE, "f25_2")
+
+    # Single element
+    mk_int_arr(c, [42])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([I)V")
+    c.op(OP_ALOAD_0).ldc_int(42).invokestatic("java/util/Arrays", "binarySearch", "([II)I")
+    c.iconst(0).branch(OP_IF_ICMPNE, "f25_2")
+    c.op(OP_ALOAD_0).ldc_int(41).invokestatic("java/util/Arrays", "binarySearch", "([II)I")
+    c.iconst(-1).branch(OP_IF_ICMPNE, "f25_2")
+    c.op(OP_ALOAD_0).ldc_int(43).invokestatic("java/util/Arrays", "binarySearch", "([II)I")
+    c.iconst(-2).branch(OP_IF_ICMPNE, "f25_2")
+
+    # Mixed negatives, duplicates, INT_MIN, INT_MAX
+    mk_int_arr(c, [5, -1, i32_max, i32_min, 0, 5, -1, 42])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([I)V")
+    assert_arr_eq(c, 0, [i32_min, -1, -1, 0, 5, 5, 42, i32_max], "f25_2")
+    for key, exp in [(i32_min, 0), (0, 3), (42, 6), (i32_max, 7), (-100, -2), (3, -5), (100, -8)]:
+        c.op(OP_ALOAD_0).ldc_int(key).invokestatic("java/util/Arrays", "binarySearch", "([II)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f25_2")
+    # Duplicate 5 must match index 4 or 5
+    c.op(OP_ALOAD_0).iconst(5).invokestatic("java/util/Arrays", "binarySearch", "([II)I")
+    c.op(OP_DUP).iconst(4).branch(OP_IF_ICMPLT, "f25_2")
+    c.iconst(5).branch(OP_IF_ICMPGT, "f25_2")
+
+    # Reverse-sorted 16 elements
+    mk_int_arr(c, list(range(15, -1, -1)))
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokestatic("java/util/Arrays", "sort", "([I)V")
+    assert_arr_eq(c, 0, list(range(16)), "f25_2")
+    c.op(OP_ALOAD_0).ldc_int(11).invokestatic("java/util/Arrays", "binarySearch", "([II)I")
+    c.ldc_int(11).branch(OP_IF_ICMPNE, "f25_2")
+
+    # Range sort & range binarySearch leaving outer elements untouched
+    mk_int_arr(c, [99, 88, 30, 10, 40, 20, 77, 66])
+    c.op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(2).ldc_int(6).invokestatic("java/util/Arrays", "sort", "([III)V")
+    assert_arr_eq(c, 0, [99, 88, 10, 20, 30, 40, 77, 66], "f25_2")
+    c.op(OP_ALOAD_0).iconst(2).ldc_int(6).ldc_int(30)
+    c.invokestatic("java/util/Arrays", "binarySearch", "([IIII)I")
+    c.iconst(4).branch(OP_IF_ICMPNE, "f25_2")
+    c.op(OP_ALOAD_0).iconst(2).ldc_int(6).ldc_int(5)
+    c.invokestatic("java/util/Arrays", "binarySearch", "([IIII)I")
+    c.iconst(-3).branch(OP_IF_ICMPNE, "f25_2")
+    c.op(OP_ALOAD_0).iconst(2).ldc_int(6).ldc_int(50)
+    c.invokestatic("java/util/Arrays", "binarySearch", "([IIII)I")
+    c.ldc_int(-7).branch(OP_IF_ICMPNE, "f25_2")
+    c.op(OP_ALOAD_0).iconst(3).iconst(3).ldc_int(20)
+    c.invokestatic("java/util/Arrays", "binarySearch", "([IIII)I")
+    c.iconst(-4).branch(OP_IF_ICMPNE, "f25_2")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f25_2").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysSortSearchTest", "()I", 6, 1, c)
+
+    # 3. wave25ErrorsCaught()I -> 12-bit mask (4095)
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+    mk_int_arr(c, [1, 2, 3, 4])
+    c.op(OP_ASTORE_1)
+
+    def trap(bit: int, ex: str, emit_fn) -> None:
+        s = f"t25_{bit}_s"
+        e = f"t25_{bit}_e"
+        h = f"t25_{bit}_h"
+        nxt = f"t25_{bit}_n"
+        c.label(s)
+        emit_fn()
+        c.label(e).branch(OP_GOTO, nxt)
+        c.label(h).op(OP_POP)
+        c.op(OP_ILOAD_0).ldc_int(1 << bit).op(OP_IOR).op(OP_ISTORE_0)
+        c.label(nxt)
+        c.catch(s, e, h, ex)
+
+    trap(0, "java/lang/NullPointerException",
+         lambda: c.ldc_str("a").op(OP_ACONST_NULL).ldc_str("b").invokevirtual("java/lang/String", "replace", rep_desc).op(OP_POP))
+    trap(1, "java/lang/NullPointerException",
+         lambda: c.ldc_str("a").ldc_str("b").op(OP_ACONST_NULL).invokevirtual("java/lang/String", "replace", rep_desc).op(OP_POP))
+    trap(2, "java/lang/NullPointerException",
+         lambda: c.op(OP_ACONST_NULL).invokestatic("java/util/Arrays", "sort", "([I)V"))
+    trap(3, "java/lang/NullPointerException",
+         lambda: c.op(OP_ACONST_NULL).iconst(2).iconst(1).invokestatic("java/util/Arrays", "sort", "([III)V"))
+    trap(4, "java/lang/IllegalArgumentException",
+         lambda: c.op(OP_ALOAD_1).iconst(3).iconst(2).invokestatic("java/util/Arrays", "sort", "([III)V"))
+    trap(5, "java/lang/ArrayIndexOutOfBoundsException",
+         lambda: c.op(OP_ALOAD_1).iconst(-1).iconst(2).invokestatic("java/util/Arrays", "sort", "([III)V"))
+    trap(6, "java/lang/ArrayIndexOutOfBoundsException",
+         lambda: c.op(OP_ALOAD_1).iconst(0).iconst(5).invokestatic("java/util/Arrays", "sort", "([III)V"))
+    trap(7, "java/lang/NullPointerException",
+         lambda: c.op(OP_ACONST_NULL).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([II)I").op(OP_POP))
+    trap(8, "java/lang/NullPointerException",
+         lambda: c.op(OP_ACONST_NULL).iconst(2).iconst(1).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([IIII)I").op(OP_POP))
+    trap(9, "java/lang/IllegalArgumentException",
+         lambda: c.op(OP_ALOAD_1).iconst(3).iconst(2).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([IIII)I").op(OP_POP))
+    trap(10, "java/lang/ArrayIndexOutOfBoundsException",
+         lambda: c.op(OP_ALOAD_1).iconst(-1).iconst(2).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([IIII)I").op(OP_POP))
+    trap(11, "java/lang/ArrayIndexOutOfBoundsException",
+         lambda: c.op(OP_ALOAD_1).iconst(0).iconst(5).iconst(0).invokestatic("java/util/Arrays", "binarySearch", "([IIII)I").op(OP_POP))
+
+    c.op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "wave25ErrorsCaught", "()I", 6, 2, c)
+
+    # 4. wave25GcStress(I)I -> sum_{i=0..n-1} (replaced.length() + sorted_hit_idx)
+    # "axax".replace(sb("x"), sb("yy")) -> "ayyayy" (len 6)
+    # sort([3, 1, 2, 0]) -> [0, 1, 2, 3], binarySearch(2) -> 2
+    # returns n * 8
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_1)  # sum
+    c.iconst(0).op(OP_ISTORE_2)  # i
+    c.label("gc25_loop")
+    c.op(OP_ILOAD_2).op(OP_ILOAD_0).branch(OP_IF_ICMPGE, "gc25_done")
+    c.ldc_str("axax")
+    mk_sb(c, "x")
+    mk_sb(c, "yy")
+    c.invokevirtual("java/lang/String", "replace", rep_desc)
+    c.invokevirtual("java/lang/String", "length", "()I")
+    mk_int_arr(c, [3, 1, 2, 0])
+    c.op(OP_ASTORE_3)
+    c.op(OP_ALOAD_3).invokestatic("java/util/Arrays", "sort", "([I)V")
+    c.op(OP_ALOAD_3).iconst(2).invokestatic("java/util/Arrays", "binarySearch", "([II)I")
+    c.op(OP_IADD).op(OP_ILOAD_1).op(OP_IADD).op(OP_ISTORE_1)
+    c.iinc(2, 1).branch(OP_GOTO, "gc25_loop")
+    c.label("gc25_done").op(OP_ILOAD_1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "wave25GcStress", "(I)I", 6, 4, c)
+
+    return cb.build()
+
+
+def build_wave25_malformed_ops() -> bytes:
+    """Malformed operand, unsupported CharSequence, and unknown-method checks for Wave 25."""
+    cb = ClassBuilder("Wave25BadOps")
+    rep_desc = "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;"
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").new("DummyCharSeq").op(OP_DUP).invokespecial("DummyCharSeq", "<init>", "()V")
+    c.ldc_str("b").invokevirtual("java/lang/String", "replace", rep_desc).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "replaceUnsupportedTargetCs", "()V", 5, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").ldc_str("a").new("DummyCharSeq").op(OP_DUP).invokespecial("DummyCharSeq", "<init>", "()V")
+    c.invokevirtual("java/lang/String", "replace", rep_desc).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "replaceUnsupportedReplCs", "()V", 5, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").iconst(1).u1(OP_NEWARRAY, T_INT)
+    c.ldc_str("b").invokevirtual("java/lang/String", "replace", rep_desc).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "replaceNonCsTarget", "()V", 5, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").ldc_str("a").iconst(1).u1(OP_NEWARRAY, T_INT)
+    c.invokevirtual("java/lang/String", "replace", rep_desc).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "replaceNonCsRepl", "()V", 5, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").ldc_str("a").iconst(1)
+    c.invokevirtual("java/lang/String", "replace", rep_desc).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "replaceIntArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BYTE).invokestatic("java/util/Arrays", "sort", "([I)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sortByteArray", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BYTE).iconst(0).iconst(1)
+    c.invokestatic("java/util/Arrays", "sort", "([III)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sortRangeByteArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/util/Arrays", "sort", "([I)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sortIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).ldc_str("0").iconst(1)
+    c.invokestatic("java/util/Arrays", "sort", "([III)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sortRangeBadIdx", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BYTE).iconst(0)
+    c.invokestatic("java/util/Arrays", "binarySearch", "([II)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bsearchByteArray", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BYTE).iconst(0).iconst(1).iconst(0)
+    c.invokestatic("java/util/Arrays", "binarySearch", "([IIII)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bsearchRangeByteArray", "()V", 5, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).ldc_str("0")
+    c.invokestatic("java/util/Arrays", "binarySearch", "([II)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bsearchBadKey", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).invokestatic("java/util/Arrays", "sort", "([J)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownArraysSortLong", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).ldc_long(0)
+    c.invokestatic("java/util/Arrays", "binarySearch", "([JJ)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownArraysBsearchLong", "()V", 4, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -9937,6 +10298,8 @@ def main() -> int:
         "Wave23BadOps": build_wave23_malformed_ops(),
         "Wave24Test": build_wave24_test(),
         "Wave24BadOps": build_wave24_malformed_ops(),
+        "Wave25Test": build_wave25_test(),
+        "Wave25BadOps": build_wave25_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }
