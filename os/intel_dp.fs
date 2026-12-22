@@ -578,8 +578,7 @@ let mdEdpAuxBlcPreserveBiosFreq (port: int) (curMode: int) =
 
 // Resolve eDP AUX backlight PWM frequency setting for bring-up: apply
 // vbtBlcHz when requested, otherwise preserve BIOS 0x721[3]/0x728 when
-// curMode is readable.  Mirrors the freqOk branch in gpu_intel.fs
-// intelAuxBlcInitEx.
+// curMode is readable.  Mirrors gpu_intel.fs intelAuxBlcResolveFreq.
 let mdEdpAuxBlcResolveFreq (port: int) (curMode: int) =
     if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz > 0 then
         mdEdpAuxBlcApplyFreq port vbtBlcHz = 1
