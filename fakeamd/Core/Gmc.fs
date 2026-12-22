@@ -174,7 +174,8 @@ type VmHub(ctx: Ctx, kind: HubKind, rg: HubRegs, mem: PhysMem, fbMcBase: uint64,
         r.Plain(rg.AgpBot, 0xFFFFFFu)
         r.Plain(rg.AgpBase, 0u)
         r.Plain(rg.SysLow, uint32 (fbMcBase >>> 18))
-        r.Plain(rg.SysHigh, uint32 ((fbMcBase + ctx.VramSize - 1UL) >>> 18))
+        let sysEnd = if ctx.VramSize = 0UL then fbMcBase else fbMcBase + ctx.VramSize - 1UL
+        r.Plain(rg.SysHigh, uint32 (sysEnd >>> 18))
         r.Plain(rg.SysDefLsb, 0u); r.Plain(rg.SysDefMsb, 0u)
         // reset defaults (gc_9_0_default.h / mmhub_1_0_default.h)
         r.Plain(rg.L2Cntl, 0x00080602u)

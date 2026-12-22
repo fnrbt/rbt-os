@@ -66,3 +66,4 @@ type RegFile(dwords: int, log: int -> string -> unit) =
         System.Array.Clear writers
         System.Array.Clear claimed
         reported.Clear()
+        unclaimedCount <- 0

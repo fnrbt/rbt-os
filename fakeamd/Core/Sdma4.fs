@@ -462,7 +462,9 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         else
             let ibBlocked, ibFaulted = runIb ()
             if ibBlocked then Waiting 2000L
-            elif ibFaulted then Idle
+            elif ibFaulted then
+                retrying <- false
+                Idle
             else
                 match fetchRing () with
                 | None ->
