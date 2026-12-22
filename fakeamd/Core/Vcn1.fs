@@ -156,7 +156,8 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let tryRd (k: uint32) =
                 let off = (uint64 rp + uint64 k) % uint64 size * 4UL
                 if baseA > UInt64.MaxValue - off || baseA + off > UInt64.MaxValue - 3UL then
-                    ctx.Lint("vcn_enc_ring_fault", $"enc{i}:overflow", $"VCN enc{i}: ring address overflow at 0x{baseA:x} (off 0x{off:x})")
+                    // Defense-in-depth: encRun pre-checks the full active span via WrappedRing.hasOverflow below.
+                    ctx.Lint("vcn_enc_ring_fault", $"enc{i}:read_overflow", $"VCN enc{i}: ring address overflow at 0x{baseA:x} (off 0x{off:x})")
                     faulted <- true
                     None
                 else

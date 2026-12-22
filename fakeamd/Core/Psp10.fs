@@ -243,7 +243,10 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                                     | None -> ()
                                     | Some true ->
                                         if not (tryWrite32 (shm + 4UL) 0u) then taFault "write" (shm + 4UL)
-                                        elif not (tryWrite32 (shm + 32UL) 0xABu) then taFault "write" (shm + 32UL)
+                                        elif not (tryWrite32 (shm + 32UL) 0xABu) then
+                                            // Restore w1 (verified 1u on read above) so retry sees the original buffer.
+                                            tryWrite32 (shm + 4UL) 1u |> ignore
+                                            taFault "write" (shm + 32UL)
                                     | Some false ->
                                         if not (tryWrite32 (shm + 8UL) 0u) then taFault "write" (shm + 8UL)
                             | _ -> ()
