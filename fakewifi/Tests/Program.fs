@@ -4660,16 +4660,21 @@ let private testApBcastDeauthFaultControls (tmp: string) =
             port.Transmit(Array.append (Mgmt.header fc0 ap.Bssid staMac ap.Bssid 1) body, txReq) |> ignore
             clock.Advance 50_000_000L
 
-        // Idle (no PMF STA): both commands (global and per-AP) must refuse.
+        // Idle (no PMF STA): all broadcast deauth commands (global and per-AP) must refuse.
         let idleOk =
+            env.Control "deauth-bcast" = "no associated PMF STA" &&
             env.Control "deauth-bcast-bad-mmie" = "no associated PMF STA" &&
             env.Control "deauth-bcast-stale-ipn" = "no associated PMF STA" &&
+            env.Control $"ap {ssid} deauth-bcast" = "no associated PMF STA" &&
             env.Control $"ap {ssid} deauth-bcast-bad-mmie" = "no associated PMF STA" &&
             env.Control $"ap {ssid} deauth-bcast-stale-ipn" = "no associated PMF STA" &&
+            env.Control "deauth-bcast nope" = "bad reason" &&
             env.Control "deauth-bcast-bad-mmie nope" = "bad reason" &&
             env.Control "deauth-bcast-stale-ipn 99999" = "bad reason" &&
+            env.Control $"ap {ssid} deauth-bcast 99999" = "bad reason" &&
             env.Control $"ap {ssid} deauth-bcast-bad-mmie -1" = "bad reason" &&
-            env.Control $"ap {ssid} deauth-bcast-stale-ipn nope" = "bad reason"
+            env.Control $"ap {ssid} deauth-bcast-stale-ipn nope" = "bad reason" &&
+            ap.Ipn = 0UL
 
         // Authenticate (open for wpa2-pmf2, real SAE HnP for wpa3) and associate.
         clock.Advance 200_000_000L
@@ -4820,7 +4825,9 @@ let private testApBcastDeauthFaultControls (tmp: string) =
             let staCountBefore = ap.Stations.Length
             let slotIdx = expectedKeyId - 4
             let staIpnBefore = igtkIpns.[slotIdx]
+            let logStart = logs.Count
             let ctlRes, frames = captureSingleBcastDeauth cmd
+            let newLogs = logs |> Seq.skip logStart |> List.ofSeq
             match ctlRes, frames with
             | "ok", [ f ] ->
                 let hdrOk =
@@ -4835,8 +4842,43 @@ let private testApBcastDeauthFaultControls (tmp: string) =
                 let bipOk, kid, fIpn = Bip.verify f.[0..23] f.[24..] igtkKeys.[slotIdx]
                 let vOk, vReason = verifyGroupMgmt f
                 let stateUnchanged = ap.Ipn = ipnBefore && ap.Stations.Length = staCountBefore && igtkIpns.[slotIdx] = staIpnBefore
+                let logOk =
+                    if expectedReject = "mic" then
+                        newLogs |> List.exists (fun m -> m.Contains($"fault-inject: broadcast deauth reason={expectedReason} with corrupted MMIE MIC (key id {expectedKeyId}, ipn {expectedIpn})"))
+                    else
+                        newLogs |> List.exists (fun m -> m.Contains($"fault-inject: broadcast deauth reason={expectedReason} with stale IPN (key id {expectedKeyId}, ipn {expectedIpn})"))
                 hdrOk && reasonOk && mmieHdrOk && kid = expectedKeyId && fIpn = expectedIpn &&
-                bipOk = expectValidMic && not vOk && vReason = expectedReject && stateUnchanged
+                bipOk = expectValidMic && not vOk && vReason = expectedReject && stateUnchanged && logOk
+            | _ -> false
+
+        let checkValidFrame (cmd: string) (expectedReason: int) (expectedKeyId: int) (expectedIpn: uint64) =
+            let ipnBefore = ap.Ipn
+            let staCountBefore = ap.Stations.Length
+            let slotIdx = expectedKeyId - 4
+            let staIpnBefore = igtkIpns.[slotIdx]
+            let logStart = logs.Count
+            let ctlRes, frames = captureSingleBcastDeauth cmd
+            let newLogs = logs |> Seq.skip logStart |> List.ofSeq
+            match ctlRes, frames with
+            | "ok", [ f ] ->
+                let hdrOk =
+                    f.Length = 44 &&
+                    f.[0] = Fc.DEAUTH &&
+                    (f.[1] &&& Fc.PROTECTED) = 0uy &&
+                    eqBytes f.[4..9] Mac.broadcast &&
+                    eqBytes f.[10..15] ap.Bssid &&
+                    eqBytes f.[16..21] ap.Bssid
+                let reasonOk = Le.u16 f 24 = expectedReason
+                let mmieHdrOk = f.[26] = 76uy && f.[27] = 16uy
+                let bipOk, kid, fIpn = Bip.verify f.[0..23] f.[24..] igtkKeys.[slotIdx]
+                let vOk, vReason = verifyGroupMgmt f
+                let ipnAdvanced = ap.Ipn = expectedIpn && ap.Ipn = ipnBefore + 1UL && igtkIpns.[slotIdx] = expectedIpn && expectedIpn > staIpnBefore
+                let staUnchanged = ap.Stations.Length = staCountBefore
+                let logOk =
+                    newLogs |> List.exists (fun m -> m.Contains($"broadcast deauth reason={expectedReason} (key id {expectedKeyId}, ipn {expectedIpn})")) &&
+                    not (newLogs |> List.exists (fun m -> m.Contains("fault-inject:")))
+                hdrOk && reasonOk && mmieHdrOk && kid = expectedKeyId && fIpn = expectedIpn &&
+                bipOk && vOk && vReason = "ok" && ipnAdvanced && staUnchanged && logOk
             | _ -> false
 
         let slot4BadOk =
@@ -4845,8 +4887,16 @@ let private testApBcastDeauthFaultControls (tmp: string) =
         let slot4StaleOk =
             checkFrame "deauth-bcast-stale-ipn" 7 4 0UL true "replay" &&
             checkFrame $"ap {ssid} deauth-bcast-stale-ipn 5" 5 4 0UL true "replay"
+        let slot4ValidOk =
+            checkValidFrame "deauth-bcast" 7 4 1UL &&
+            checkValidFrame $"ap {ssid} deauth-bcast 3" 3 4 2UL
+        let slot4NonZeroStaleOk =
+            checkFrame "deauth-bcast-stale-ipn" 7 4 2UL true "replay" &&
+            checkFrame $"ap {ssid} deauth-bcast-stale-ipn 5" 5 4 2UL true "replay"
+        let slot4PostValidBadOk =
+            checkFrame "deauth-bcast-bad-mmie" 7 4 3UL false "mic"
 
-        // Rotate IGTK (4 -> 5) and verify both fault controls track the active IGTK slot 5.
+        // Rotate IGTK (4 -> 5) and verify valid and fault controls track the active IGTK slot 5.
         rxFrames.Clear()
         let rekeyOk = env.Control "igtk-rekey" = "ok"
         clock.Advance 50_000_000L
@@ -4859,10 +4909,15 @@ let private testApBcastDeauthFaultControls (tmp: string) =
             | None -> false
         let slot5BadOk = checkFrame "deauth-bcast-bad-mmie" 7 5 1UL false "mic"
         let slot5StaleOk = checkFrame "deauth-bcast-stale-ipn" 7 5 0UL true "replay"
+        let slot5ValidOk = checkValidFrame "deauth-bcast" 7 5 1UL
+        let slot5NonZeroStaleOk = checkFrame "deauth-bcast-stale-ipn" 7 5 1UL true "replay"
 
         env.Aps |> Seq.iter (fun a -> a.Stop())
-        let ok = idleOk && hsOk && slot4BadOk && slot4StaleOk && rekeyOk && gotSlot5 && slot5BadOk && slot5StaleOk
-        ok, $"idle={idleOk} hs={hsOk} s4Bad={slot4BadOk} s4Stale={slot4StaleOk} rekey={rekeyOk && gotSlot5} s5Bad={slot5BadOk} s5Stale={slot5StaleOk}"
+        let ok =
+            idleOk && hsOk && slot4BadOk && slot4StaleOk && slot4ValidOk &&
+            slot4NonZeroStaleOk && slot4PostValidBadOk && rekeyOk && gotSlot5 &&
+            slot5BadOk && slot5StaleOk && slot5ValidOk && slot5NonZeroStaleOk
+        ok, $"idle={idleOk} hs={hsOk} s4Bad={slot4BadOk} s4Stale={slot4StaleOk} s4Valid={slot4ValidOk} s4StaleNz={slot4NonZeroStaleOk} s4PostBad={slot4PostValidBadOk} rekey={rekeyOk && gotSlot5} s5Bad={slot5BadOk} s5Stale={slot5StaleOk} s5Valid={slot5ValidOk} s5StaleNz={slot5NonZeroStaleOk}"
 
     let wpa2Ok, wpa2Msg =
         runScenario "wpa2-pmf2" false "fsc-pmf2-fault" "fsc-pmf2-pass" "02:f5:c0:00:00:11" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x11uy |]
@@ -4886,6 +4941,8 @@ let private testApBcastDeauthFaultControls (tmp: string) =
             member _.BackendLinkUp() = true }
     let iwlDev = WifiDevice({ WifiOptions.defaults with DeviceId = 0x2723; Firmware = ccPath }, iwlHost, TestClock(), Some [| 0x02uy; 0x00uy; 0x27uy; 0x23uy; 0x00uy; 0x19uy |])
     let iwlCtlOk =
+        iwlDev.Control "deauth-bcast" = 1 &&
+        iwlDev.Control "deauth-bcast 3" = 1 &&
         iwlDev.Control "deauth-bcast-bad-mmie" = 1 &&
         iwlDev.Control "deauth-bcast-bad-mmie 9" = 1 &&
         iwlDev.Control "deauth-bcast-stale-ipn" = 1 &&
@@ -4905,6 +4962,8 @@ let private testApBcastDeauthFaultControls (tmp: string) =
             member _.BackendLinkUp() = true }
     let mtDev = MtDevice(FakeWifi.Mt7922.MtOptions.defaults, mtHost, TestClock(), Some [| 0x02uy; 0x79uy; 0x22uy; 0x00uy; 0x00uy; 0x19uy |])
     let mtCtlOk =
+        mtDev.Control "deauth-bcast" = 1 &&
+        mtDev.Control "deauth-bcast 3" = 1 &&
         mtDev.Control "deauth-bcast-bad-mmie" = 1 &&
         mtDev.Control "deauth-bcast-bad-mmie 9" = 1 &&
         mtDev.Control "deauth-bcast-stale-ipn" = 1 &&
