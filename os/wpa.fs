@@ -171,7 +171,7 @@ let wpSaeCommit (state0: WpaState) =
             putS (if state0.H2e = 1 then "SAE commit (H2E)\n" else "SAE commit\n")
             wpOutData state0 wskSaeTx b 98 1 (if state0.H2e = 1 then 126 else 0)
 
-// confirm = HMAC-SHA256(KCK, sc || s1 || e1 || s2 || e2)
+// confirm = HMAC-SHA256(KCK, sc || s1 || e1 || s2 || e2); returns 1 on success, 0 on failure.
 let wpConfirm (state0: WpaState) (out: KPtr) (sc: int) (s1: KPtr) (e1: KPtr) (s2: KPtr) (e2: KPtr) =
     let m = wpA state0 wpTmp2
     kWr16 m 0<bytes> sc
@@ -179,7 +179,12 @@ let wpConfirm (state0: WpaState) (out: KPtr) (sc: int) (s1: KPtr) (e1: KPtr) (s2
     kCopy (kAdd m 34<bytes>) e1 64<bytes>
     kCopy (kAdd m 98<bytes>) s2 32<bytes>
     kCopy (kAdd m 130<bytes>) e2 64<bytes>
-    cryptoHmacK 3 out (wpA state0 wpKck) 32<bytes> m 194<bytes> state0.Feat |> ignore
+    let ok = cryptoHmacK 3 out (wpA state0 wpKck) 32<bytes> m 194<bytes> state0.Feat = 32
+    kZero m 194<bytes>
+    if ok then 1
+    else
+        kZero out 32<bytes>
+        0
 
 let private wpMaxAntiClog = 2
 
@@ -228,31 +233,50 @@ let wpOnPeerCommit (state0: WpaState) (p: KPtr) (len: int) =
             let ok2 = if ok1 = 1 then cryptoP256AddK (kAdd t 64<bytes>) t pe else 0
             let ok3 = if ok2 = 1 then cryptoP256MulK (kAdd t 128<bytes>) (wpA state0 wpRand) (kAdd t 64<bytes>) else 0
             if ok1 = 1 && ok2 = 1 && ok3 = 1 then
-                kCopy (wpA state0 wpPScalar) ps 32<bytes>
-                kCopy (wpA state0 wpPElem) pe 64<bytes>
                 // keyseed = HMAC-SHA256(0^32, k)
                 let z = kAdd t 256<bytes>
                 kZero z 32<bytes>
                 let ks = kAdd t 320<bytes>
-                cryptoHmacK 3 ks z 32<bytes> (kAdd t 128<bytes>) 32<bytes> state0.Feat |> ignore
                 let ctx = kAdd t 384<bytes>
-                cryptoP256ScalarAddK ctx (wpA state0 wpScalar) (wpA state0 wpPScalar) |> ignore
                 let lbl = kAdd t 448<bytes>
-                let label = "SAE KCK and PMK"
-                strCopyBytes label lbl 15<bytes> |> ignore
                 let kp = kAdd t 512<bytes>
-                cryptoWlanKdfK 3 kp 512 ks 32<bytes> lbl (label.Length * 1<bytes>) ctx 32<bytes> state0.Feat |> ignore
-                kCopy (wpA state0 wpKck) kp 32<bytes>
-                kCopy (wpA state0 wpPmk) (kAdd kp 32<bytes>) 32<bytes>
-                kZero t 1024<bytes>
-                state0.SendConfirm <- 1
-                state0.SaeState <- 2
-                let b = wpA state0 wpBuf
-                kWr16 b 0<bytes> state0.SendConfirm
-                wpConfirm state0 (kAdd b 2<bytes>) state0.SendConfirm (wpA state0 wpScalar) (wpA state0 wpElem) (wpA state0 wpPScalar) (wpA state0 wpPElem)
-                wpTag ()
-                putS "SAE confirm\n"
-                wpOutData state0 wskSaeTx b 34 2 0
+                let label = "SAE KCK and PMK"
+                let ksOk = cryptoHmacK 3 ks z 32<bytes> (kAdd t 128<bytes>) 32<bytes> state0.Feat = 32
+                let kdfOk =
+                    if ksOk then
+                        cryptoP256ScalarAddK ctx (wpA state0 wpScalar) ps |> ignore
+                        strCopyBytes label lbl 15<bytes> |> ignore
+                        cryptoWlanKdfK 3 kp 512 ks 32<bytes> lbl (label.Length * 1<bytes>) ctx 32<bytes> state0.Feat = 64
+                    else false
+                if kdfOk then
+                    kCopy (wpA state0 wpPScalar) ps 32<bytes>
+                    kCopy (wpA state0 wpPElem) pe 64<bytes>
+                    kCopy (wpA state0 wpKck) kp 32<bytes>
+                    kCopy (wpA state0 wpPmk) (kAdd kp 32<bytes>) 32<bytes>
+                    kZero t 1024<bytes>
+                    let b = wpA state0 wpBuf
+                    let nextSc = 1
+                    kWr16 b 0<bytes> nextSc
+                    if wpConfirm state0 (kAdd b 2<bytes>) nextSc (wpA state0 wpScalar) (wpA state0 wpElem) (wpA state0 wpPScalar) (wpA state0 wpPElem) = 1 then
+                        state0.SendConfirm <- nextSc
+                        state0.SaeState <- 2
+                        wpTag ()
+                        putS "SAE confirm\n"
+                        wpOutData state0 wskSaeTx b 34 2 0
+                    else
+                        kZero b 34<bytes>
+                        kZero (wpA state0 wpKck) 32<bytes>
+                        kZero (wpA state0 wpPmk) 32<bytes>
+                        kZero (wpA state0 wpPScalar) 32<bytes>
+                        kZero (wpA state0 wpPElem) 64<bytes>
+                        wpTag ()
+                        putS "SAE confirm failed\n"
+                        wpFinish state0 1
+                else
+                    kZero t 1024<bytes>
+                    wpTag ()
+                    putS "SAE key derivation failed\n"
+                    wpFinish state0 1
             else kZero t 1024<bytes>
         else kZero ps 96<bytes>
 
@@ -261,8 +285,8 @@ let wpOnPeerConfirm (state0: WpaState) (p: KPtr) (len: int) =
         let sc = kRd16 p 0<bytes>
         if sc > 0 then
             let exp = wpA state0 wpTmp
-            wpConfirm state0 exp sc (wpA state0 wpPScalar) (wpA state0 wpPElem) (wpA state0 wpScalar) (wpA state0 wpElem)
-            if cryptoCtEqK exp (kAdd p 2<bytes>) 32<bytes> = 1 then
+            if wpConfirm state0 exp sc (wpA state0 wpPScalar) (wpA state0 wpPElem) (wpA state0 wpScalar) (wpA state0 wpElem) = 1 &&
+               cryptoCtEqK exp (kAdd p 2<bytes>) 32<bytes> = 1 then
                 state0.SaeState <- 3
                 wpTag ()
                 putS "SAE authenticated\n"
@@ -312,7 +336,7 @@ let bytesLt (a: KPtr) (b: KPtr) (n: int) =
 
 let wpSha1Akm (state0: WpaState) = if state0.Akm = 2 then 1 else 0
 
-// PTK from PMK, AA, SPA, ANonce, SNonce
+// PTK from PMK, AA, SPA, ANonce, SNonce; returns 1 on success, 0 on failure.
 let wpDerivePtk (state0: WpaState) =
     let d = wpA state0 wpTmp
     let own = wpA state0 wpOwn
@@ -327,8 +351,18 @@ let wpDerivePtk (state0: WpaState) =
     kCopy (kAdd d 44<bytes>) (if snFirst = 1 then an else sn) 32<bytes>
     let lbl = wpA state0 (wpTmp + 128)
     strCopyBytes "Pairwise key expansion" lbl 22<bytes> |> ignore
-    if wpSha1Akm state0 = 1 then cryptoWlanPrfK (wpA state0 wpPtk) 48<bytes> (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat |> ignore
-    else cryptoWlanKdfK 3 (wpA state0 wpPtk) 384 (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat |> ignore
+    let ptk = wpA state0 wpPtk
+    let ok =
+        if wpSha1Akm state0 = 1 then
+            cryptoWlanPrfK ptk 48<bytes> (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat = 48
+        else
+            cryptoWlanKdfK 3 ptk 384 (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat = 48
+    kZero d 76<bytes>
+    kZero lbl 22<bytes>
+    if ok then 1
+    else
+        kZero ptk 64<bytes>
+        0
 
 // MIC over the EAPOL frame (MIC field zeroed) into out (16 bytes); returns 1 on success, 0 on failure.
 let wpMic (state0: WpaState) (out: KPtr) (f: KPtr) (len: int) =
@@ -431,11 +465,18 @@ let wpOnM1 (state0: WpaState) (f: KPtr) (len: int) =
     else
         kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
         kCopy (wpA state0 wpANonce) (kAdd f (ekNonce * 1<bytes>)) 32<bytes>
-        wpDerivePtk state0
-        state0.PtkOk <- 1
-        wpTag ()
-        putS "4-way M1 -> M2\n"
-        if wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100) f (wpA state0 wpSNonce) (wpA state0 wpOwnRsne) state0.OwnRsneLen = 0 then
+        if wpDerivePtk state0 = 1 then
+            state0.PtkOk <- 1
+            wpTag ()
+            putS "4-way M1 -> M2\n"
+            if wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100) f (wpA state0 wpSNonce) (wpA state0 wpOwnRsne) state0.OwnRsneLen = 0 then
+                state0.PtkOk <- 0
+                kZero (wpA state0 wpPtk) 64<bytes>
+                wpFinish state0 1
+        else
+            state0.PtkOk <- 0
+            wpTag ()
+            putS "PTK derivation failed\n"
             wpFinish state0 1
 
 let wpOnM3 (state0: WpaState) (f: KPtr) (len: int) =
@@ -570,8 +611,16 @@ let wpStart (state0: WpaState) (h: int) =
         elif state0.Akm = 8 then wpSaeCommit state0
         else
             let ss = wpA state0 wpTmp
+            let pmk = wpA state0 wpPmk
             kCopy ss (wpA state0 wpSsid) (state0.SsidLen * 1<bytes>)
-            cryptoPbkdf2K 1 (wpA state0 wpPmk) 32<bytes> (wpA state0 wpPw) (state0.PwLen * 1<bytes>) ss (state0.SsidLen * 1<bytes>) 4096 state0.Feat |> ignore
+            let ok = cryptoPbkdf2K 1 pmk 32<bytes> (wpA state0 wpPw) (state0.PwLen * 1<bytes>) ss (state0.SsidLen * 1<bytes>) 4096 state0.Feat = 32
+            kZero ss (state0.SsidLen * 1<bytes>)
+            if not ok then
+                kZero pmk 32<bytes>
+                wpTag ()
+                putS "PBKDF2 failed\n"
+                wpFinish state0 1
+                wpStop state0
     else
         state0.Attempt <- m.attempt
         wpOutData state0 (if m.akm = 8 then wskSaeDone else wskDone) kptrNull 0 0 22
