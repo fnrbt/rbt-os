@@ -330,15 +330,27 @@ let wpDerivePtk (state0: WpaState) =
     if wpSha1Akm state0 = 1 then cryptoWlanPrfK (wpA state0 wpPtk) 48<bytes> (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat |> ignore
     else cryptoWlanKdfK 3 (wpA state0 wpPtk) 384 (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat |> ignore
 
-// MIC over the EAPOL frame (MIC field zeroed) into out (16 bytes)
+// MIC over the EAPOL frame (MIC field zeroed) into out (16 bytes); returns 1 on success, 0 on failure.
 let wpMic (state0: WpaState) (out: KPtr) (f: KPtr) (len: int) =
     if wpSha1Akm state0 = 1 then
         let t = wpA state0 wpTmp2
-        cryptoHmacK 1 t (wpA state0 wpPtk) 16<bytes> f (len * 1<bytes>) state0.Feat |> ignore
-        kCopy out t 16<bytes>
+        if cryptoHmacK 1 t (wpA state0 wpPtk) 16<bytes> f (len * 1<bytes>) state0.Feat = 20 then
+            kCopy out t 16<bytes>
+            kZero t 20<bytes>
+            1
+        else
+            kZero t 20<bytes>
+            kZero out 16<bytes>
+            0
     else
-        cryptoAesInitK (wpA state0 wpAes) (wpA state0 wpPtk) 16<bytes> state0.Feat |> ignore
-        cryptoAesCmacK (wpA state0 wpAes) out f (len * 1<bytes>) state0.Feat |> ignore
+        let aes = wpA state0 wpAes
+        let ok = cryptoAesInitK aes (wpA state0 wpPtk) 16<bytes> state0.Feat > 0 &&
+                 cryptoAesCmacK aes out f (len * 1<bytes>) state0.Feat = 16
+        kZero aes 1472<bytes>
+        if ok then 1
+        else
+            kZero out 16<bytes>
+            0
 
 let wpKeyVer (state0: WpaState) =
     if state0.Akm = 2 then 2
@@ -359,17 +371,27 @@ let wpSendKey (state0: WpaState) (info: int) (rx: KPtr) (nonce: KPtr) (data: KPt
     if nonce <> kptrNull then kCopy (kAdd f (ekNonce * 1<bytes>)) nonce 32<bytes>
     setBe16 f (ekDataLen * 1<bytes>) dataLen
     if dataLen > 0 then kCopy (kAdd f (ekData * 1<bytes>)) data (dataLen * 1<bytes>)
-    wpMic state0 (kAdd f (ekMic * 1<bytes>)) f len
-    wpOutData state0 wskEapolTx f len 0 0
+    if wpMic state0 (kAdd f (ekMic * 1<bytes>)) f len = 1 then
+        wpOutData state0 wskEapolTx f len 0 0
+        1
+    else
+        kZero f (len * 1<bytes>)
+        wpTag ()
+        putS "MIC computation failed\n"
+        0
 
 let wpCheckMic (state0: WpaState) (f: KPtr) (len: int) =
     let saved = wpA state0 (wpTmp2 + 512)
     kCopy saved (kAdd f (ekMic * 1<bytes>)) 16<bytes>
     kZero (kAdd f (ekMic * 1<bytes>)) 16<bytes>
     let calc = wpA state0 (wpTmp2 + 544)
-    wpMic state0 calc f len
+    let ok =
+        if wpMic state0 calc f len = 1 then cryptoCtEqK calc saved 16<bytes>
+        else 0
     kCopy (kAdd f (ekMic * 1<bytes>)) saved 16<bytes>
-    cryptoCtEqK calc saved 16<bytes>
+    kZero calc 16<bytes>
+    kZero saved 16<bytes>
+    ok
 
 // KDEs in the decrypted key data: GTK (00-0F-AC:1), IGTK (00-0F-AC:9)
 let wpInstallGroup (state0: WpaState) (p: KPtr) (len: int) (rsc: int64) =
@@ -413,15 +435,20 @@ let wpOnM1 (state0: WpaState) (f: KPtr) (len: int) =
         state0.PtkOk <- 1
         wpTag ()
         putS "4-way M1 -> M2\n"
-        wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100) f (wpA state0 wpSNonce) (wpA state0 wpOwnRsne) state0.OwnRsneLen
+        if wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100) f (wpA state0 wpSNonce) (wpA state0 wpOwnRsne) state0.OwnRsneLen = 0 then
+            wpFinish state0 1
 
 let wpOnM3 (state0: WpaState) (f: KPtr) (len: int) =
     // Forged M3 (bad MIC or wrong ANonce) is silently dropped without tearing down the handshake.
     if state0.PtkOk = 1 && kEq (kAdd f (ekNonce * 1<bytes>)) (wpA state0 wpANonce) 32<bytes> && wpCheckMic state0 f len = 1 then
         let dl = be16 f (ekDataLen * 1<bytes>)
         let out = wpA state0 wpTmp2
-        cryptoAesInitK (wpA state0 wpAes) (wpA state0 (wpPtk + 16)) 16<bytes> state0.Feat |> ignore
-        let n = cryptoAesKeyUnwrapK (wpA state0 wpAes) out (kAdd f (ekData * 1<bytes>)) (dl * 1<bytes>) state0.Feat
+        let aes = wpA state0 wpAes
+        let n =
+            if cryptoAesInitK aes (wpA state0 (wpPtk + 16)) 16<bytes> state0.Feat > 0 then
+                cryptoAesKeyUnwrapK aes out (kAdd f (ekData * 1<bytes>)) (dl * 1<bytes>) state0.Feat
+            else 0
+        kZero aes 1472<bytes>
         if n = 0 then
             wpTag ()
             putS "M3 key data unwrap failed\n"
@@ -437,27 +464,34 @@ let wpOnM3 (state0: WpaState) (f: KPtr) (len: int) =
                 kZero kd (n * 1<bytes>)
                 wpFinish state0 3
             else
-                kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
                 wpTag ()
                 putS "4-way M3 -> M4\n"
                 // M4 goes out before the keys are installed (it travels unprotected)
-                wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0
-                wpOutKey state0 wfCipherCcmp 0 wfKeyPairwise (wpA state0 (wpPtk + 32)) 16 0L
-                wpInstallGroup state0 kd n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
-                kZero kd (n * 1<bytes>)
-                wpFinish state0 0
+                if wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 = 1 then
+                    kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
+                    wpOutKey state0 wfCipherCcmp 0 wfKeyPairwise (wpA state0 (wpPtk + 32)) 16 0L
+                    wpInstallGroup state0 kd n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
+                    kZero kd (n * 1<bytes>)
+                    wpFinish state0 0
+                else
+                    kZero kd (n * 1<bytes>)
+                    wpFinish state0 3
 
 // Group key handshake (rekey): message 1 -> install GTK, answer message 2
 let wpOnGroup1 (state0: WpaState) (f: KPtr) (len: int) =
     if wpCheckMic state0 f len = 1 then
         let dl = be16 f (ekDataLen * 1<bytes>)
-        cryptoAesInitK (wpA state0 wpAes) (wpA state0 (wpPtk + 16)) 16<bytes> state0.Feat |> ignore
-        let n = cryptoAesKeyUnwrapK (wpA state0 wpAes) (wpA state0 wpTmp) (kAdd f (ekData * 1<bytes>)) (dl * 1<bytes>) state0.Feat
+        let aes = wpA state0 wpAes
+        let n =
+            if cryptoAesInitK aes (wpA state0 (wpPtk + 16)) 16<bytes> state0.Feat > 0 then
+                cryptoAesKeyUnwrapK aes (wpA state0 wpTmp) (kAdd f (ekData * 1<bytes>)) (dl * 1<bytes>) state0.Feat
+            else 0
+        kZero aes 1472<bytes>
         if n > 0 then
             kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
             wpInstallGroup state0 (wpA state0 wpTmp) n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
             kZero (wpA state0 wpTmp) (n * 1<bytes>)
-            wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0
+            wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 |> ignore
 
 let wpOnEapol (state0: WpaState) (h: int) =
     let m = kStruct<WsData> (wfBody h)
@@ -478,17 +512,17 @@ let wpOnEapol (state0: WpaState) (h: int) =
             if pairwise <> 0 && mic = 0 && state0.Done = 0 then
                 if state0.PtkOk = 0 || newer then wpOnM1 state0 f len
                 elif same && kEq (kAdd f (ekNonce * 1<bytes>)) (wpA state0 wpANonce) 32<bytes> then
-                    wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100) f (wpA state0 wpSNonce) (wpA state0 wpOwnRsne) state0.OwnRsneLen
+                    wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100) f (wpA state0 wpSNonce) (wpA state0 wpOwnRsne) state0.OwnRsneLen |> ignore
             elif mic <> 0 && state0.PtkOk = 1 && dl >= 24 && dl <= 1024 && dl % 8 = 0 && info &&& 0x1000 <> 0 then
                 if pairwise <> 0 && state0.Done = 0 && newer then wpOnM3 state0 f len
                 elif pairwise <> 0 && state0.Done = 1 && (same || newer) && wpCheckMic state0 f len = 1 &&
                      kEq (kAdd f (ekNonce * 1<bytes>)) (wpA state0 wpANonce) 32<bytes> then
                     // A repeated M3 gets another M4, never another key installation.
-                    kCopy (wpA state0 wpReplay) replay 8<bytes>
-                    wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0
+                    if wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 = 1 then
+                        kCopy (wpA state0 wpReplay) replay 8<bytes>
                 elif pairwise = 0 && state0.Done = 1 && newer then wpOnGroup1 state0 f len
                 elif pairwise = 0 && state0.Done = 1 && same && wpCheckMic state0 f len = 1 then
-                    wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0
+                    wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 |> ignore
 
 // ---------------------------------------------------------------- start / stop
 let wpStop (state0: WpaState) =
