@@ -56,7 +56,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 - **Format-agnostic ring-3 execution** ([`os/um_sandbox.fs`](../os/um_sandbox.fs), [`os/usermode.fs`](../os/usermode.fs), [`os/um_section.fs`](../os/um_section.fs)):
   - Kernel has no ELF/PE/`BLV4SNAP` loader policy; launchers map `CodeRx`, `DualCodeWx` (host RW alias / guest RX-only hardware W^X), and `PrivateRwNx` pages and handle `syscall` traps.
 - **Browser Document VM (`BLV4SNAP`)** (owned by the `browser` repo: `browser/platform/src/SnapshotLoader.fs`): unified F# HTML/CSS/DOM/layout/paint + JS + Wasm heap with `ImportSlots` syscall trampolines.
-- **Freestanding C runtime (`user/libc`)** ([`user/libc/build.sh`](../user/libc/build.sh), [`user/libc/runtime.c`](../user/libc/runtime.c)): portable musl subset (zero Linux syscall emulation) currently linking the isolated `rbt-media` AVIF/JXL/video worker ([`user/media/`](../user/media/)).
+- **Capability-scoped POSIX libc (`user/libc`)** ([`user/libc/build.sh`](../user/libc/build.sh), [`user/libc/runtime.c`](../user/libc/runtime.c), [`user/libc/rbt_posix.h`](../user/libc/rbt_posix.h), [`user/libc/rbt_dl.h`](../user/libc/rbt_dl.h)): freestanding C runtime + capability-scoped libc (`vfork`/`posix_spawn` with no CoW `fork()`, scoped VFS/tmpfs/`Packages/1` mounts, `poll`/`epoll`, pthreads, `ucontext_t` signals `0x101F..0x1021`, strict-W^X `dlopen`) for native ring-3 runtimes (`.NET`, OpenJDK, BEAM, CPython, `rbt-media`). No POSIX shell or userland (`bash`, `sed`, `make`) is shipped in `rbt-os`; build systems stay in Linux/Podman SDK containers that cross-compile native `rbt-os` binaries targeting `rbt-posix-libc`.
 - [dotnet-on-rbt.md](dotnet-on-rbt.md) — CoreCLR / NativeAOT as an ordinary ring-3 package over `UmSandbox` (multi-thread shared CR3 + `futex`, dynamic page `protect` + `#PF` upcall, W^X commit), minimal capability PAL, `AssemblyLoadContext` over `Packages/1`, and capability-backed `System.Native` (`VfsScope`, `netsvc`).
 - [wasi-p2-on-rbt.md](wasi-p2-on-rbt.md) — WASI Preview 2 capability runtime over native F# Wasm (`os/wasi_p2.fs`, `scripts/test_wasi_p2.fsx`).
 - [docker-vm-and-ports.md](docker-vm-and-ports.md) — capability-scoped dedicated Linux Docker VM (`virtio-vsock` / `virtio-fs` / `BlockLease`) and 10-runtime port strategy matrix.
@@ -67,6 +67,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 - [native-apps-and-graphics.md](native-apps-and-graphics.md) — native F# apps, Home/nested desktops, recursive graphics, display vs. render grants.
 - Render-grant seam: [`os/gpu_render_seam.fs`](../os/gpu_render_seam.fs), compositor [`os/gpu_comp.fs`](../os/gpu_comp.fs), media worker [`os/media.fs`](../os/media.fs).
 - Hardware roadmaps & testing:
+  - [linux-oracle-policy.md](linux-oracle-policy.md) — oracle-exhaustion stop criteria, ban on source-grep tests, and current driver maintenance status.
   - [amd_gpu_roadmap.md](amd_gpu_roadmap.md)
   - [intel_roadmap.md](intel_roadmap.md)
   - [fake_gpu_qemu.md](fake_gpu_qemu.md)

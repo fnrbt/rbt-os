@@ -5387,7 +5387,7 @@ let private testRadioBcastMgmtDelivery (tmp: string) (checkName: string) (subtyp
         (iwlCcOk && iwlFhOk && mtOk)
         $"iwlCc={iwlCcOk} iwlFh={iwlFhOk} mt7922=({mtMsg})"
 
-let private testWlVerifyGroupMgmtBipCmacParityAndSourceSync () =
+let private testWlVerifyGroupMgmtBipCmacParity () =
     let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
     let isZeroRange (buf: byte[]) (off: int) (len: int) =
         let mutable ok = true
@@ -5570,43 +5570,7 @@ let private testWlVerifyGroupMgmtBipCmacParityAndSourceSync () =
     runSubtypeChecks "deauth" Fc.DEAUTH 3
     runSubtypeChecks "disassoc" Fc.DISASSOC 8
 
-    // Source-sync guard against os/wlan.fs:wlVerifyGroupMgmt.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "pmf-bip-cmac-wlan-source-sync" false "could not locate os/wlan.fs"
-    | Some root ->
-        let src = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
-        let fnStart = src.IndexOf("let private wlVerifyGroupMgmt", StringComparison.Ordinal)
-        let fnEnd = if fnStart >= 0 then src.IndexOf("let wlOnRxMgmt", fnStart, StringComparison.Ordinal) else -1
-        let body = if fnStart >= 0 && fnEnd > fnStart then src.Substring(fnStart, fnEnd - fnStart) else ""
-        let hasLenBound = body.Contains("if len < 44 || len > 2500 then false")
-        let hasFcMask = body.Contains("kWr16 input 0<bytes> (kRd16 f 0<bytes> &&& ~~~0x3800)")
-        let hasAadCopy = body.Contains("kCopy (kAdd input 2<bytes>) (kAdd f 4<bytes>) 18<bytes>")
-        let hasBodyCopy = body.Contains("kCopy (kAdd input 20<bytes>) (kAdd f 24<bytes>) ((len - 32) * 1<bytes>)")
-        let hasMicZero = body.Contains("kZero (kAdd input ((len - 12) * 1<bytes>)) 8<bytes>")
-        let hasAesInitGt0 = body.Contains("cryptoAesInitK aes key 16<bytes> state0.Crypto > 0 &&")
-        let hasCmacEq16 = body.Contains("cryptoAesCmacK aes mac input ((len - 4) * 1<bytes>) state0.Crypto = 16 &&")
-        let hasCtEq1 = body.Contains("cryptoCtEqK mac (kAdd mmie 10<bytes>) 8<bytes> = 1")
-        let hasWipeAes = body.Contains("kZero aes 1472<bytes>")
-        let hasWipeMac = body.Contains("kZero mac 16<bytes>")
-        let noOldBug =
-            not (body.Contains("cryptoAesInitK aes key 16<bytes> state0.Crypto = 1")) &&
-            not (System.Text.RegularExpressions.Regex.IsMatch(body, @"cryptoAesCmacK aes mac input \(\(len - 4\) \* 1<bytes>\) state0\.Crypto = 1(?![0-9])"))
-        check "pmf-bip-cmac-wlan-source-sync"
-            (body.Length > 0 && hasLenBound && hasFcMask && hasAadCopy && hasBodyCopy && hasMicZero &&
-             hasAesInitGt0 && hasCmacEq16 && hasCtEq1 && hasWipeAes && hasWipeMac && noOldBug)
-            $"found={body.Length > 0} len={hasLenBound} fc={hasFcMask} aad={hasAadCopy} body={hasBodyCopy} zero={hasMicZero} initGt0={hasAesInitGt0} cmac16={hasCmacEq16} ctEq1={hasCtEq1} wAes={hasWipeAes} wMac={hasWipeMac} noBug={noOldBug}"
-
-let private testWpaAesCryptoReturnChecksAndSourceSync () =
+let private testWpaAesCryptoReturnChecks () =
     let isZeroRange (buf: byte[]) (off: int) (len: int) =
         let mutable ok = true
         for i in off .. off + len - 1 do
@@ -5903,69 +5867,7 @@ let private testWpaAesCryptoReturnChecksAndSourceSync () =
          m3UnwrapInitFail && m3HappyOk && m3M4FailOk && g1HappyOk && g1UnwrapInitFail)
         $"cmac={cmacOk} initF={cmacInitFailOk} lenF={cmacLenFailOk} hmac={hmacContractOk} zeroI={initZeroCheckOk} zeroC={cmacZeroCheckOk} sOk={sendOkGood} sFI={sendFailInitGood} sFC={sendFailCmacGood} m3IF={m3UnwrapInitFail} m3Ok={m3HappyOk} m3M4F={m3M4FailOk} g1Ok={g1HappyOk} g1IF={g1UnwrapInitFail}"
 
-    // Source-sync guard against os/wpa.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wpa-aes-crypto-source-sync" false "could not locate os/wpa.fs"
-    | Some root ->
-        let src = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let noIgnoreRegex = not (System.Text.RegularExpressions.Regex.IsMatch(src, @"(cryptoAesInitK|cryptoAesCmacK)[^\n;]*(\r?\n\s*)?\|>\s*ignore"))
-        // Per-call check: no line containing cryptoAesInitK or cryptoAesCmacK pipes to ignore.
-        let lines = src.Replace("\r\n", "\n").Split('\n')
-        let aesInitLines = lines |> Array.filter (fun l -> l.Contains("cryptoAesInitK"))
-        let aesCmacLines = lines |> Array.filter (fun l -> l.Contains("cryptoAesCmacK"))
-        let noIgnoreOnInit = noIgnoreRegex && aesInitLines.Length = 3 && (aesInitLines |> Array.forall (fun l -> not (l.Contains("ignore")) && l.Contains("> 0")))
-        let noIgnoreOnCmac = noIgnoreRegex && aesCmacLines.Length = 1 && (aesCmacLines |> Array.forall (fun l -> not (l.Contains("ignore")) && l.Contains("= 16")))
-        let sliceFn (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-        let micBody = sliceFn "let wpMic " "let wpKeyVer "
-        let sendBody = sliceFn "let wpSendKey " "let wpCheckMic "
-        let checkBody = sliceFn "let wpCheckMic " "// KDEs in the decrypted"
-        let m1Body = sliceFn "let wpOnM1 " "let wpOnM3 "
-        let m3Body = sliceFn "let wpOnM3 " "// Group key handshake"
-        let g1Body = sliceFn "let wpOnGroup1 " "let wpOnEapol "
-        let micOk =
-            micBody.Contains("cryptoHmacK 1 t (wpA state0 wpPtk) 16<bytes> f (len * 1<bytes>) state0.Feat = 20") &&
-            micBody.Contains("cryptoAesInitK aes (wpA state0 wpPtk) 16<bytes> state0.Feat > 0 &&") &&
-            micBody.Contains("cryptoAesCmacK aes out f (len * 1<bytes>) state0.Feat = 16") &&
-            micBody.Contains("kZero aes 1472<bytes>") &&
-            micBody.Contains("kZero out 16<bytes>") &&
-            micBody.Contains("kZero t 20<bytes>")
-        let sendOkSrc =
-            sendBody.Contains("if wpMic state0 (kAdd f (ekMic * 1<bytes>)) f len = 1 then") &&
-            sendBody.Contains("wpOutData state0 wskEapolTx f len 0 0") &&
-            sendBody.Contains("kZero f (len * 1<bytes>)")
-        let checkOkSrc =
-            checkBody.Contains("if wpMic state0 calc f len = 1 then cryptoCtEqK calc saved 16<bytes>") &&
-            checkBody.Contains("else 0") &&
-            checkBody.Contains("kZero calc 16<bytes>") &&
-            checkBody.Contains("kZero saved 16<bytes>")
-        let m1OkSrc =
-            m1Body.Contains("if wpSendKey state0") && m1Body.Contains("= 0 then") && m1Body.Contains("wpFinish state0 1")
-        let m3OkSrc =
-            m3Body.Contains("if cryptoAesInitK aes (wpA state0 (wpPtk + 16)) 16<bytes> state0.Feat > 0 then") &&
-            m3Body.Contains("kZero aes 1472<bytes>") &&
-            m3Body.Contains("if wpSendKey state0") &&
-            m3Body.Contains("wpFinish state0 3")
-        let g1OkSrc =
-            g1Body.Contains("if cryptoAesInitK aes (wpA state0 (wpPtk + 16)) 16<bytes> state0.Feat > 0 then") &&
-            g1Body.Contains("kZero aes 1472<bytes>")
-        check "wpa-aes-crypto-source-sync"
-            (noIgnoreOnInit && noIgnoreOnCmac && micOk && sendOkSrc && checkOkSrc && m1OkSrc && m3OkSrc && g1OkSrc)
-            $"init3={noIgnoreOnInit}({aesInitLines.Length}) cmac1={noIgnoreOnCmac}({aesCmacLines.Length}) mic={micOk} send={sendOkSrc} chk={checkOkSrc} m1={m1OkSrc} m3={m3OkSrc} g1={g1OkSrc}"
-
-let private testWpaKeyDerivCryptoReturnChecksAndSourceSync () =
+let private testWpaKeyDerivCryptoReturnChecks () =
     let eqBytes (a: byte[]) (b: byte[]) =
         a.Length = b.Length && Array.forall2 (=) a b
     let isZeroRange (buf: byte[]) (off: int) (len: int) =
@@ -6335,86 +6237,6 @@ let private testWpaKeyDerivCryptoReturnChecksAndSourceSync () =
          pbkOk && pbk0 && pbk20)
         $"c={cOk}/{cFail0}/{cFail20} pc={pcHappy}/{pcKs0}/{pcKs20}/{pcKdf0}/{pcKdf48}/{pcConfirmFail} pconf={pconfHappy}/{pconfZeroRej} ptk={ptkSha1Ok}/{ptkSha1Fail}/{ptkKdfOk}/{ptkKdfFail} m1={m1Happy}/{m1DeriveFail}/{m1SendFail} pbk={pbkOk}/{pbk0}/{pbk20}"
 
-    // Source-sync guard against os/wpa.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wpa-key-deriv-crypto-source-sync" false "could not locate os/wpa.fs"
-    | Some root ->
-        let src = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let noIgnoreRegex =
-            not (System.Text.RegularExpressions.Regex.IsMatch(src, @"(cryptoHmacK|cryptoWlanKdfK|cryptoWlanPrfK|cryptoPbkdf2K)[^\n;]*(\r?\n\s*)?\|>\s*ignore"))
-        let lines = src.Replace("\r\n", "\n").Split('\n')
-        let hmacLines = lines |> Array.filter (fun l -> l.Contains("cryptoHmacK"))
-        let kdfLines = lines |> Array.filter (fun l -> l.Contains("cryptoWlanKdfK"))
-        let prfLines = lines |> Array.filter (fun l -> l.Contains("cryptoWlanPrfK"))
-        let pbkLines = lines |> Array.filter (fun l -> l.Contains("cryptoPbkdf2K"))
-        let countsAndNoIgnore =
-            noIgnoreRegex &&
-            hmacLines.Length = 3 && (hmacLines |> Array.forall (fun l -> not (l.Contains("ignore")))) &&
-            kdfLines.Length = 2 && (kdfLines |> Array.forall (fun l -> not (l.Contains("ignore")))) &&
-            prfLines.Length = 1 && (prfLines |> Array.forall (fun l -> not (l.Contains("ignore")))) &&
-            pbkLines.Length = 1 && (pbkLines |> Array.forall (fun l -> not (l.Contains("ignore"))))
-        let sliceFn (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-        let confirmBody = sliceFn "let wpConfirm " "let private wpMaxAntiClog "
-        let peerCommitBody = sliceFn "let wpOnPeerCommit " "let wpOnPeerConfirm "
-        let peerConfirmBody = sliceFn "let wpOnPeerConfirm " "let wpOnSae "
-        let derivePtkBody = sliceFn "let wpDerivePtk " "let wpMic "
-        let m1Body = sliceFn "let wpOnM1 " "let wpOnM3 "
-        let startBody = sliceFn "let wpStart " "let private wpOnMsg "
-        let confirmOk =
-            confirmBody.Contains("cryptoHmacK 3 out (wpA state0 wpKck) 32<bytes> m 194<bytes> state0.Feat = 32") &&
-            confirmBody.Contains("kZero m 194<bytes>") &&
-            confirmBody.Contains("kZero out 32<bytes>")
-        let peerCommitOk =
-            peerCommitBody.Contains("cryptoHmacK 3 ks z 32<bytes> (kAdd t 128<bytes>) 32<bytes> state0.Feat = 32") &&
-            peerCommitBody.Contains("cryptoWlanKdfK 3 kp 512 ks 32<bytes> lbl (label.Length * 1<bytes>) ctx 32<bytes> state0.Feat = 64") &&
-            peerCommitBody.Contains("if wpConfirm state0 (kAdd b 2<bytes>) nextSc") &&
-            peerCommitBody.Contains("= 1 then") &&
-            peerCommitBody.Contains("kZero b 34<bytes>") &&
-            peerCommitBody.Contains("kZero (wpA state0 wpKck) 32<bytes>") &&
-            peerCommitBody.Contains("kZero (wpA state0 wpPmk) 32<bytes>") &&
-            peerCommitBody.Contains("kZero (wpA state0 wpPScalar) 32<bytes>") &&
-            peerCommitBody.Contains("kZero (wpA state0 wpPElem) 64<bytes>") &&
-            peerCommitBody.Contains("kZero t 1024<bytes>") &&
-            peerCommitBody.Contains("wpFinish state0 1")
-        let peerConfirmOk =
-            peerConfirmBody.Contains("if wpConfirm state0 exp sc") &&
-            peerConfirmBody.Contains("= 1 &&") &&
-            peerConfirmBody.Contains("cryptoCtEqK exp (kAdd p 2<bytes>) 32<bytes> = 1 then") &&
-            peerConfirmBody.Contains("kZero exp 32<bytes>")
-        let derivePtkOk =
-            derivePtkBody.Contains("cryptoWlanPrfK ptk 48<bytes> (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat = 48") &&
-            derivePtkBody.Contains("cryptoWlanKdfK 3 ptk 384 (wpA state0 wpPmk) 32<bytes> lbl 22<bytes> d 76<bytes> state0.Feat = 48") &&
-            derivePtkBody.Contains("kZero d 76<bytes>") &&
-            derivePtkBody.Contains("kZero lbl 22<bytes>") &&
-            derivePtkBody.Contains("kZero ptk 64<bytes>")
-        let m1Ok =
-            m1Body.Contains("if wpDerivePtk state0 = 1 then") &&
-            m1Body.Contains("state0.PtkOk <- 0") &&
-            m1Body.Contains("kZero (wpA state0 wpPtk) 64<bytes>") &&
-            m1Body.Contains("wpFinish state0 1")
-        let startOk =
-            startBody.Contains("cryptoPbkdf2K 1 pmk 32<bytes> (wpA state0 wpPw) (state0.PwLen * 1<bytes>) ss (state0.SsidLen * 1<bytes>) 4096 state0.Feat = 32") &&
-            startBody.Contains("kZero ss (state0.SsidLen * 1<bytes>)") &&
-            startBody.Contains("kZero pmk 32<bytes>") &&
-            startBody.Contains("wpFinish state0 1") &&
-            startBody.Contains("wpStop state0")
-        check "wpa-key-deriv-crypto-source-sync"
-            (countsAndNoIgnore && confirmOk && peerCommitOk && peerConfirmOk && derivePtkOk && m1Ok && startOk)
-            $"counts={countsAndNoIgnore}(h={hmacLines.Length},k={kdfLines.Length},p={prfLines.Length},pb={pbkLines.Length}) c={confirmOk} pc={peerCommitOk} pconf={peerConfirmOk} dptk={derivePtkOk} m1={m1Ok} start={startOk}"
-
 let private testWpaSaeEcReturnChecksAndDoneGate () =
     let isZeroRange (buf: byte[]) (off: int) (len: int) =
         let mutable z = true
@@ -6708,61 +6530,6 @@ let private testWpaSaeEcReturnChecksAndDoneGate () =
          scHnpOk && scH2eOk && scH2ePtFail && scRedRandFail && scRedMaskFail && scMul0 && scMul2 &&
          gateAfterCommitFail && gateAfterPeerCommitFail && gateAfterDoneSae2 && gateLiveControls)
         $"rs={rsOk}/{rsRetry}/{rsRandFail}/{rsRed0}/{rsRed2} sc={scHnpOk}/{scH2eOk}/{scH2ePtFail}/{scRedRandFail}/{scRedMaskFail}/{scMul0}/{scMul2} gate={gateAfterCommitFail}/{gateAfterPeerCommitFail}/{gateAfterDoneSae2}/{gateLiveControls}"
-
-    // Source-sync guard against os/wpa.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wpa-sae-ec-and-done-gate-source-sync" false "could not locate os/wpa.fs"
-    | Some root ->
-        let src = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let noIgnoreRegex =
-            not (System.Text.RegularExpressions.Regex.IsMatch(src, @"(cryptoP256ReduceK|cryptoP256MulK)[^\n;]*(\r?\n\s*)?\|>\s*ignore"))
-        let lines = src.Replace("\r\n", "\n").Split('\n')
-        let redLines = lines |> Array.filter (fun l -> l.Contains("cryptoP256ReduceK"))
-        let mulLines = lines |> Array.filter (fun l -> l.Contains("cryptoP256MulK"))
-        let countsAndNoIgnore =
-            noIgnoreRegex &&
-            redLines.Length = 1 && (redLines |> Array.forall (fun l -> not (l.Contains("ignore")))) &&
-            mulLines.Length = 3 && (mulLines |> Array.forall (fun l -> not (l.Contains("ignore"))))
-        let sliceFn (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-        let randScalarBody = sliceFn "let wpRandScalar " "let wpSaeCommit "
-        let saeCommitBody = sliceFn "let wpSaeCommit " "let wpConfirm "
-        let onSaeBody = sliceFn "let wpOnSae " "// ---------------------------------------------------------------- 4-way handshake"
-        let randScalarOk =
-            randScalarBody.Contains("cryptoP256ReduceK out tmp 48<bytes> 1 <> 1") &&
-            randScalarBody.Contains("kZero tmp 48<bytes>") &&
-            randScalarBody.Contains("kZero out 32<bytes>") &&
-            randScalarBody.Contains("ok <- -1")
-        let saeCommitOk =
-            saeCommitBody.Contains("kZero pt 64<bytes>") &&
-            saeCommitBody.Contains("kZero (wpA state0 wpPwe) 64<bytes>") &&
-            saeCommitBody.Contains("if good < 0 then") &&
-            saeCommitBody.Contains("cryptoP256MulK t (wpA state0 wpMask) (wpA state0 wpPwe) = 1") &&
-            saeCommitBody.Contains("kZero t 64<bytes>") &&
-            saeCommitBody.Contains("kZero (wpA state0 wpElem) 64<bytes>") &&
-            saeCommitBody.Contains("kZero (wpA state0 wpScalar) 32<bytes>") &&
-            saeCommitBody.Contains("kZero (wpA state0 wpMask) 32<bytes>") &&
-            saeCommitBody.Contains("kZero (wpA state0 wpRand) 32<bytes>") &&
-            saeCommitBody.Contains("wpFinish state0 1")
-        let onSaeOk =
-            System.Text.RegularExpressions.Regex.IsMatch(
-                onSaeBody,
-                @"^let wpOnSae \(state0: WpaState\) \(h: int\) =\r?\n\s+if state0\.Done = 0 then\r?\n")
-        check "wpa-sae-ec-and-done-gate-source-sync"
-            (countsAndNoIgnore && randScalarOk && saeCommitOk && onSaeOk)
-            $"counts={countsAndNoIgnore}(r={redLines.Length},m={mulLines.Length}) rs={randScalarOk} sc={saeCommitOk} onSae={onSaeOk}"
 
 let private testWpaSaeRejectAndZeroCryptoIgnore () =
     let isZeroRange (buf: byte[]) (off: int) (len: int) =
@@ -7062,62 +6829,6 @@ let private testWpaSaeRejectAndZeroCryptoIgnore () =
          rejSeq1 && rejSeq2 && rejMismatch1 && rejMismatch2)
         $"sa={saAdd0}/{saAdd2} neg={neg0}/{neg2} mulSc={mulShortCircuit} pc={pcAdd0}/{pcAdd2}/{pcHappy} rej={rejSeq1}/{rejSeq2}/{rejMismatch1}/{rejMismatch2}"
 
-    // Source-sync guard: zero |> ignore on ANY crypto*K call in os/wpa.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wpa-zero-crypto-ignore-and-reject-source-sync" false "could not locate os/wpa.fs"
-    | Some root ->
-        let src = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let anyCryptoIgnore =
-            System.Text.RegularExpressions.Regex.IsMatch(src, @"crypto[A-Za-z0-9_]*K\b[^\n;]*(\r?\n\s*)?\|>\s*ignore")
-        let lines = src.Replace("\r\n", "\n").Split('\n')
-        let pipeIgnoreNextLine =
-            lines
-            |> Array.mapi (fun i l -> i, l)
-            |> Array.exists (fun (i, l) ->
-                System.Text.RegularExpressions.Regex.IsMatch(l, @"crypto[A-Za-z0-9_]*K\b") &&
-                (l.Contains("ignore") ||
-                 (i + 1 < lines.Length && lines.[i + 1].TrimStart().StartsWith("|>") && lines.[i + 1].Contains("ignore"))))
-        let scalarAddLines = lines |> Array.filter (fun l -> l.Contains("cryptoP256ScalarAddK"))
-        let negLines = lines |> Array.filter (fun l -> l.Contains("cryptoP256NegK"))
-        let sliceFn (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-        let saeCommitBody = sliceFn "let wpSaeCommit " "let wpConfirm "
-        let peerCommitBody = sliceFn "let wpOnPeerCommit " "let wpOnPeerConfirm "
-        let onSaeBody = sliceFn "let wpOnSae " "// ---------------------------------------------------------------- 4-way handshake"
-        let saeCommitOk =
-            saeCommitBody.Contains("elif cryptoP256ScalarAddK (wpA state0 wpScalar) (wpA state0 wpRand) (wpA state0 wpMask) <> 1 then good <- -1") &&
-            saeCommitBody.Contains("if cryptoP256MulK t (wpA state0 wpMask) (wpA state0 wpPwe) = 1 &&") &&
-            saeCommitBody.Contains("cryptoP256NegK (wpA state0 wpElem) t = 1 then")
-        let peerCommitOk =
-            peerCommitBody.Contains("if ksOk && cryptoP256ScalarAddK ctx (wpA state0 wpScalar) ps = 1 then")
-        let rejStart = onSaeBody.IndexOf("elif m.status <> 0 && m.status <> 126 then", StringComparison.Ordinal)
-        let rejEnd = if rejStart >= 0 then onSaeBody.IndexOf("else", rejStart, StringComparison.Ordinal) else -1
-        let rejSlice = if rejStart >= 0 && rejEnd > rejStart then onSaeBody.Substring(rejStart, rejEnd - rejStart) else ""
-        let idxDone = rejSlice.IndexOf("state0.Done <- 1", StringComparison.Ordinal)
-        let idxActive = rejSlice.IndexOf("state0.Active <- 0", StringComparison.Ordinal)
-        let idxZero = rejSlice.IndexOf("kZero state0.St ((4096 * 2) * 1<bytes>)", StringComparison.Ordinal)
-        let idxOut = rejSlice.IndexOf("wpOutData state0 wskSaeDone kptrNull 0 0 m.status", StringComparison.Ordinal)
-        let onSaeRejectOk =
-            idxDone >= 0 && idxActive > idxDone && idxZero > idxActive && idxOut > idxZero
-        let countsOk =
-            not anyCryptoIgnore && not pipeIgnoreNextLine &&
-            scalarAddLines.Length = 2 && negLines.Length = 1
-        check "wpa-zero-crypto-ignore-and-reject-source-sync"
-            (countsOk && saeCommitOk && peerCommitOk && onSaeRejectOk)
-            $"noIgn={not anyCryptoIgnore && not pipeIgnoreNextLine} sa={scalarAddLines.Length} neg={negLines.Length} sc={saeCommitOk} pc={peerCommitOk} rej={onSaeRejectOk}"
-
 let private testWpaFinishWipeKeyUnwrapAndConnectTailWipe () =
     let isZeroRange (buf: byte[]) (off: int) (len: int) =
         let mutable z = true
@@ -7370,63 +7081,6 @@ let private testWpaFinishWipeKeyUnwrapAndConnectTailWipe () =
         (finishZeroPreserves && finishFailWipes && finishSaeWipes && stopWipes &&
          randCasesOk && saeRcOk && unwrapBadOk && m3Good && g1Good)
         $"fz={finishZeroPreserves} ff={finishFailWipes} fs={finishSaeWipes} stp={stopWipes} rng={randCasesOk} sae={saeRcOk} uwBad={unwrapBadOk} uwGood={m3Good}/{g1Good}"
-
-    // Source-sync guards against os/wpa.fs and os/wlan.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) && File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wpa-w30-source-sync" false "could not locate os/wpa.fs and os/wlan.fs"
-    | Some root ->
-        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
-        let sliceFn (src: string) (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-        let finishBody = sliceFn wpaSrc "let wpFinish " "// ---------------------------------------------------------------- SAE"
-        let randBody = sliceFn wpaSrc "let wpRandScalar " "let wpSaeCommit "
-        let saeCommitBody = sliceFn wpaSrc "let wpSaeCommit " "let wpConfirm "
-        let m1Body = sliceFn wpaSrc "let wpOnM1 " "let wpOnM3 "
-        let m3Body = sliceFn wpaSrc "let wpOnM3 " "// Group key handshake"
-        let g1Body = sliceFn wpaSrc "let wpOnGroup1 " "let wpOnEapol "
-        let stopBody = sliceFn wpaSrc "let wpStop " "let wpStart "
-        let connectBody = sliceFn wlanSrc "elif k = wukConnect then" "elif k = wukDisconnect then"
-
-        let finishOk =
-            finishBody.Contains("if status <> 0 then") &&
-            finishBody.Contains("state0.Active <- 0") &&
-            finishBody.Contains("state0.PtkOk <- 0") &&
-            finishBody.Contains("if state0.St <> kptrNull then kZero state0.St ((4096 * 2) * 1<bytes>)")
-        let rngOk =
-            randBody.Contains("wpRandom state0 tmp 48<bytes> <> 1 ||") &&
-            m1Body.Contains("wpRandom state0 (wpA state0 wpSNonce) 32<bytes> <> 1 then wpFinish state0 1")
-        let saeOk =
-            saeCommitBody.Contains("state0.Feat <> 1 then") &&
-            saeCommitBody.Contains("if ok <> 1 then")
-        let m3Ok =
-            m3Body.Contains("if n <= 0 || n <> dl - 8 then") &&
-            m3Body.Contains("kZero out (dl * 1<bytes>)")
-        let g1Ok =
-            g1Body.Contains("if n > 0 && n = dl - 8 then") &&
-            g1Body.Contains("kZero (wpA state0 wpTmp) (dl * 1<bytes>)")
-        let stopOk =
-            stopBody.Contains("state0.PtkOk <- 0") &&
-            stopBody.Contains("state0.Active <- 0")
-        let wlanConnectOk =
-            let wipeTok = "kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)"
-            let parts = connectBody.Split([| wipeTok |], StringSplitOptions.None)
-            parts.Length >= 3 // both early-reject branches wipe the request tail
-        check "wpa-w30-source-sync"
-            (finishOk && rngOk && saeOk && m3Ok && g1Ok && stopOk && wlanConnectOk)
-            $"fin={finishOk} rng={rngOk} sae={saeOk} m3={m3Ok} g1={g1Ok} stp={stopOk} wconn={wlanConnectOk}"
 
 let private testWpaKeyOutFailClosedEapolTypeAndSecretTailWipe () =
     let isZero (buf: byte[]) (off: int) (len: int) =
@@ -7703,79 +7357,7 @@ let private testWpaKeyOutFailClosedEapolTypeAndSecretTailWipe () =
          suppStartOk && eapolTypeOk && keyIdxOk)
         $"sw={secretWipeOk}/{nonSecretOk} gtk={gtkCacheClean}/{gtkRetryOk} igtk={badIgtkLow}/{badIgtkHigh}/{igtkFailRc}/{igtkRetryRc} m3={m3M4Fail}/{m3PtkFail}/{m3GrpFail}/{m3Happy} g1={g1KeyFail}/{g1BadIgtk}/{g1SendFail}/{g1Happy} sae={saeSendFail}/{saeRejectClearsPtkOk} wl={suppStartOk}/{eapolTypeOk}/{keyIdxOk}"
 
-    // Source-sync guards against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wifi-w31-source-sync" false "could not locate os/wifi.fs, os/wpa.fs, and os/wlan.fs"
-    | Some root ->
-        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
-        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
-        let sliceFn (src: string) (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-
-        let wfSendBody = sliceFn wifiSrc "let wfIsSecretKind " "let wfTake "
-        let wifiOk =
-            wfSendBody.Contains("k = wskStart || k = wskSetKey || k = wfkSetKey || k = wukConnect") &&
-            wfSendBody.Contains("kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)") &&
-            wfSendBody.Contains("wfZeroSecretTail h")
-
-        let wpOutDataBody = sliceFn wpaSrc "let wpOutData " "let wpOutKey "
-        let wpOutKeyBody = sliceFn wpaSrc "let wpOutKey " "let wpFinish "
-        let wpSaeCommitBody = sliceFn wpaSrc "let wpSaeCommit " "let wpConfirm "
-        let wpPeerCommitBody = sliceFn wpaSrc "let wpOnPeerCommit " "let wpOnPeerConfirm "
-        let wpOnSaeBody = sliceFn wpaSrc "let wpOnSae " "// ---------------------------------------------------------------- 4-way handshake"
-        let wpSendKeyBody = sliceFn wpaSrc "let wpSendKey " "let wpCheckMic "
-        let wpInstallBody = sliceFn wpaSrc "let wpInstallGroup " "let wpOnM1 "
-        let wpM3Body = sliceFn wpaSrc "let wpOnM3 " "// Group key handshake"
-        let wpG1Body = sliceFn wpaSrc "let wpOnGroup1 " "let wpOnEapol "
-        let wpaOk =
-            wpOutDataBody.Contains("if wfSend state0.Output h = 1 then 1 else 0") &&
-            wpOutKeyBody.Contains("if wfSend state0.Output h = 1 then 1 else 0") &&
-            wpSaeCommitBody.Contains("if wpOutData state0 wskSaeTx b 98 1 (if state0.H2e = 1 then 126 else 0) <> 1 then") &&
-            wpPeerCommitBody.Contains("if wpOutData state0 wskSaeTx b 34 2 0 <> 1 then") &&
-            wpOnSaeBody.Contains("state0.PtkOk <- 0") &&
-            wpSendKeyBody.Contains("if wpOutData state0 wskEapolTx f len 0 0 = 1 then 1") &&
-            wpInstallBody.Contains("let mutable ok = 1") &&
-            wpInstallBody.Contains("if wpOutKey state0 wfCipherCcmp kid wfKeyGroup") &&
-            wpInstallBody.Contains("if kid < 4 || kid > 5 then") &&
-            wpInstallBody.Contains("if wpOutKey state0 wfCipherBipCmac kid wfKeyIgtk") &&
-            wpM3Body.Contains("let ptkSent = wpOutKey state0 wfCipherCcmp 0 wfKeyPairwise") &&
-            wpM3Body.Contains("if ptkSent = 1 && grpOk = 1 then") &&
-            wpG1Body.Contains("if grpOk = 1 && wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 = 1 then")
-
-        let wlSuppStartBody = sliceFn wlanSrc "and wlSuppStart " "and wlSuppStop "
-        let wlAuthStartBody = sliceFn wlanSrc "and wlAuthStart " "// Power requests"
-        let wlAssocRespBody = sliceFn wlanSrc "let wlOnAssocResp " "let private wlIpn "
-        let wlDevEventBody = sliceFn wlanSrc "let wlOnDevEvent " "// ---------------------------------------------------------------- supplicant output"
-        let wlOnSuppBody = sliceFn wlanSrc "let wlOnSupp " "// ---------------------------------------------------------------- control peer"
-        let wlanOk =
-            wlSuppStartBody.Contains("if ol < 22 || pwLen < 0 || pwLen > 63 || sl <= 0 || sl > 32 || apr < 2 || apr > 96 then false") &&
-            wlSuppStartBody.Contains("wfSend state0.Ports.Supplicant h = 1") &&
-            wlAuthStartBody.Contains("if wlSuppStart state0 then state0.SuppActive <- 1") &&
-            wlAssocRespBody.Contains("if wlSuppStart state0 then") &&
-            wlDevEventBody.Contains("rd16be (kAdd f 12<bytes>) = 0x888E &&") &&
-            wlOnSuppBody.Contains("(m.flags = wfKeyGroup && m.keyIdx >= 0 && m.keyIdx <= 3) ||") &&
-            wlOnSuppBody.Contains("(handshake && m.flags = wfKeyPairwise && m.keyIdx = 0)")
-
-        check "wifi-w31-source-sync"
-            (wifiOk && wpaOk && wlanOk)
-            $"wifi={wifiOk} wpa={wpaOk} wlan={wlanOk}"
-
-let private testWifiW32HardeningAndSourceSync () =
+let private testWifiW32Hardening () =
     let isZero (buf: byte[]) (off: int) (len: int) =
         let mutable z = true
         for i in off .. off + len - 1 do
@@ -7975,80 +7557,7 @@ let private testWifiW32HardeningAndSourceSync () =
         (dsChanOk && joinOk && assocOk && openPortOk && driverFlagMaskOk && rscBoundsOk && tailWipeOk)
         $"ds={dsChanOk} join={joinOk} assoc={assocOk} port={openPortOk} mask={driverFlagMaskOk} rsc={rscBoundsOk} tail={tailWipeOk}"
 
-    // 5. Source-sync check against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wifi-w32-source-sync" false "could not locate repo root"
-    | Some root ->
-        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
-        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
-        let sliceFn (src: string) (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-
-        let wfAllocBody = sliceFn wifiSrc "let wfMsgAlloc " "let wfKind "
-        let wfValidBody = sliceFn wifiSrc "let wfValid " "let wfFits "
-        let wifiSyncOk =
-            wfAllocBody.Contains("kind < 0 || kind > 0xFFFF || tailBytes < 0 || tailBytes > wfMaxTail") &&
-            wfValidBody.Contains("h > 0 &&")
-
-        let wpOutDataBody = sliceFn wpaSrc "let wpOutData " "let wpOutKey "
-        let wpOutKeyBody = sliceFn wpaSrc "let wpOutKey " "let wpFinish "
-        let wpAntiClogBody = sliceFn wpaSrc "let private wpOnAntiClog " "let wpOnPeerCommit "
-        let wpPeerConfirmBody = sliceFn wpaSrc "let wpOnPeerConfirm " "let wpOnSae "
-        let wpInstallBody = sliceFn wpaSrc "let wpInstallGroup " "let wpOnM1 "
-        let wpStartBody = sliceFn wpaSrc "let wpStart " "let private wpOnMsg "
-        let wpaSyncOk =
-            wpOutDataBody.Contains("len < 0 || len > wfMaxTail || (len > 0 && kIsNull src)") &&
-            wpOutKeyBody.Contains("klen <= 0 || klen > wfMaxTail || kIsNull key") &&
-            wpAntiClogBody.Contains("if wpOutData state0 wskSaeTx b (98 + 2 + elen) 1 126 <> 1 then") &&
-            wpAntiClogBody.Contains("if wpOutData state0 wskSaeTx b (98 + tlen) 1 0 <> 1 then") &&
-            wpPeerConfirmBody.Contains("if wpOutData state0 wskSaeDone kptrNull 0 0 0 = 1 then") &&
-            wpPeerConfirmBody.Contains("wpFinish state0 1") &&
-            wpInstallBody.Contains("elif state0.Mfp = 0 then") &&
-            wpStartBody.Contains("m.mfp >= 0 && m.mfp <= 2 && (m.h2e = 0 || m.h2e = 1)") &&
-            wpStartBody.Contains("(m.akm <> 8 || m.mfp > 0)")
-
-        let wlBeaconBody = sliceFn wlanSrc "let wlOnBeacon " "let private wlEvent "
-        let wlCmdBody = sliceFn wlanSrc "let wlCmdOk " "let wlSendScan "
-        let wlJoinBody = sliceFn wlanSrc "let rec wlStartJoin " "and wlConnectScan "
-        let wlOpenPortBody = sliceFn wlanSrc "let private wlOpenPort " "let private wlFinishHandshake "
-        let wlOnDoneBody = sliceFn wlanSrc "let wlOnDone " "let wlOnAuthFrame "
-        let wlAssocRespBody = sliceFn wlanSrc "let wlOnAssocResp " "let private wlIpn "
-        let wlOnSuppBody = sliceFn wlanSrc "let wlOnSupp " "// ---------------------------------------------------------------- control peer"
-        let wlConnectBody = sliceFn wlanSrc "elif k = wukConnect then" "elif k = wukDisconnect then"
-        let wipeTok = "kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)"
-        let wlanSyncOk =
-            wlBeaconBody.Contains("dsChan >= 1 && dsChan <= 14") &&
-            wlCmdBody.Contains("wfSend state0.Ports.Commands h = 1") &&
-            wlJoinBody.Contains("if wlCmdOk state0 h then") &&
-            wlJoinBody.Contains("if h <= 0 then wlFailBss state0") &&
-            wlOpenPortBody.Contains("if wlCmdOk state0 h then") &&
-            wlOpenPortBody.Contains("if h <= 0 then wlFailBss state0") &&
-            wlOnDoneBody.Contains("m.arg &&& (wfKeyPairwise ||| wfKeyGroup)") &&
-            wlAssocRespBody.Contains("if aid < 1 || aid > 2007 then wlFailBss state0") &&
-            wlAssocRespBody.Contains("if wlCmdOk state0 h then") &&
-            wlOnSuppBody.Contains("let rscOk = m.rsc >= 0L && m.rsc <= 0xFFFFFFFFFFFFL") &&
-            wlConnectBody.Split([| wipeTok |], StringSplitOptions.None).Length >= 4
-
-        check "wifi-w32-source-sync"
-            (wifiSyncOk && wpaSyncOk && wlanSyncOk)
-            $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
-
-let private testWifiW33HardeningAndSourceSync () =
+let private testWifiW33Hardening () =
     // 1. wfValid null bufAddrPtr, wfFits h > 0, wfSend h <= 0, bytesEq / ieFind null guards.
     let wfTail = 128
     let wfMaxTail = 2048
@@ -8212,104 +7721,7 @@ let private testWifiW33HardeningAndSourceSync () =
         not (simSaeTxValid 3 0 34) && not (simSaeTxValid 1 76 34) && not (simSaeTxValid 1 0 513)
     check "wlan-w33-bssid-rsn-pmf-port-and-sae-tx" wlanLogicOk $"ok={wlanLogicOk}"
 
-    // 6. Source-sync check against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wifi-w33-source-sync" false "could not locate os/wifi.fs, os/wpa.fs, os/wlan.fs"
-    | Some root ->
-        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
-        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
-        let sliceFn (src: string) (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-
-        let wfValidBody = sliceFn wifiSrc "let wfValid " "let wfFits "
-        let wfFitsBody = sliceFn wifiSrc "let wfFits " "let wfIsSecretKind "
-        let wfSendBody = sliceFn wifiSrc "let wfSend " "let wfTake "
-        let bytesEqBody = sliceFn wifiSrc "let bytesEq " "let macLoAt "
-        let ieFindBody = sliceFn wifiSrc "let ieFind " "let llcSnapOk "
-        let wifiSyncOk =
-            wfValidBody.Contains("not (kIsNull a) &&") &&
-            wfFitsBody.Contains("h > 0 && len >= 0") &&
-            wfSendBody.Contains("if h <= 0 then 0") &&
-            bytesEqBody.Contains("n < 0 || (n > 0 && (kIsNull a || kIsNull b))") &&
-            ieFindBody.Contains("not (kIsNull p)")
-
-        let wpFinishBody = sliceFn wpaSrc "let wpFinish " "// ---------------------------------------------------------------- SAE"
-        let wpOnSaeBody = sliceFn wpaSrc "let wpOnSae " "// ---------------------------------------------------------------- 4-way handshake"
-        let wpSendKeyBody = sliceFn wpaSrc "let wpSendKey " "let wpCheckMic "
-        let wpInstallBody = sliceFn wpaSrc "let wpInstallGroup " "let wpOnM1 "
-        let wpOnEapolBody = sliceFn wpaSrc "let wpOnEapol " "// ---------------------------------------------------------------- start / stop"
-        let wpStopBody = sliceFn wpaSrc "let wpStop " "let wpStart "
-        let wpStartBody = sliceFn wpaSrc "let wpStart " "let private wpOnMsg "
-        let wpaSyncOk =
-            wpFinishBody.Contains("let isSaeFail = status <> 0 && state0.Akm = 8 && state0.SaeState < 3") &&
-            wpFinishBody.Contains("state0.Akm <- 0") &&
-            wpOnSaeBody.Contains("state0.Akm = 8 && m.len >= 0 && m.len <= bufLen h - wfTail") &&
-            wpSendKeyBody.Contains("dataLen < 0 || ekData + dataLen > wfMaxTail || (dataLen > 0 && kIsNull data)") &&
-            wpInstallBody.Contains("let mutable seen = 0") &&
-            wpInstallBody.Contains("if l <> 22 then ok <- 0") &&
-            wpInstallBody.Contains("if l <> 28 then ok <- 0") &&
-            wpInstallBody.Contains("if ok = 1 && seen > 0 then 1 else 0") &&
-            wpOnEapolBody.Contains("ver >= 1 && ver <= 3") &&
-            wpOnEapolBody.Contains("errReq = 0") &&
-            wpOnEapolBody.Contains("(info &&& 0x1240) = 0") &&
-            wpOnEapolBody.Contains("pairwise <> 0 && install <> 0") &&
-            wpOnEapolBody.Contains("pairwise = 0 && install = 0") &&
-            wpStopBody.Contains("state0.Done <- 0") &&
-            wpStopBody.Contains("state0.Akm <- 0") &&
-            wpStartBody.Contains("(m.h2e = 0 || m.akm = 8)")
-
-        let wlRsnBody = sliceFn wlanSrc "let wlParseRsn " "// Beacon / probe response"
-        let wlBeaconBody = sliceFn wlanSrc "let wlOnBeacon " "let private wlEvent "
-        let wlScanBody = sliceFn wlanSrc "let wlSendScan " "let wlSendCookie "
-        let wlTxMgmtBody = sliceFn wlanSrc "let wlTxMgmt " "let wlSendAuth "
-        let wlSendAuthBody = sliceFn wlanSrc "let wlSendAuth " "let wlSendDeauth "
-        let wlSendDeauthBody = sliceFn wlanSrc "let wlSendDeauth " "// IEs common"
-        let wlPickBody = sliceFn wlanSrc "let wlPick " "let rec wlStartJoin "
-        let wlSuppStartBody = sliceFn wlanSrc "and wlSuppStart " "and wlSuppStop "
-        let wlSuppDataBody = sliceFn wlanSrc "and wlSuppData " "and wlAuthStart "
-        let wlAuthStartBody = sliceFn wlanSrc "and wlAuthStart " "// Power requests"
-        let wlScanReportBody = sliceFn wlanSrc "let wlScanReport " "let wlOnScanDone "
-        let wlAssocRespBody = sliceFn wlanSrc "let wlOnAssocResp " "let private wlIpn "
-        let wlOnRxMgmtBody = sliceFn wlanSrc "let wlOnRxMgmt " "let private wlOnRegister "
-        let wlOnSuppBody = sliceFn wlanSrc "let wlOnSupp " "// ---------------------------------------------------------------- control peer"
-        let wlanSyncOk =
-            wlRsnBody.Contains("caps &&& 0xC0 <> 0x40") &&
-            wlBeaconBody.Contains("(lo <> 0 || hi <> 0) && (lo &&& 1) = 0") &&
-            wlScanBody.Contains("ssidLen < 0 || ssidLen > 32 || (ssidLen > 0 && kIsNull ssid)") &&
-            wlTxMgmtBody.Contains("if bodyLen < 0 || len > wfMaxTail then false") &&
-            wlTxMgmtBody.Contains("wlCmdOk state0 h") &&
-            wlSendAuthBody.Contains("extraLen < 0 || 30 + extraLen > wfMaxTail || (extraLen > 0 && kIsNull extra)") &&
-            wlSendDeauthBody.Contains("state0.State = wlSConnected || state0.State = wlSPort") &&
-            wlPickBody.Contains("wlB state0 i 24 > 0") &&
-            wlSuppStartBody.Contains("if state0.Sec = wfSecWpa3 then wlB state0 state0.Cur 88 else 0") &&
-            wlSuppDataBody.Contains("len >= 0 && len <= wfMaxTail && (len = 0 || not (kIsNull src))") &&
-            wlAuthStartBody.Contains("elif wlSendAuth state0 0 1 0 kptrNull 0 then") &&
-            wlScanReportBody.Contains("len > 0 && len <= 32 && wlB state0 i 248 = scan") &&
-            wlAssocRespBody.Contains("if wlB state0 state0.Cur 56 > 0 then wlB state0 state0.Cur 56 else 1") &&
-            wlAssocRespBody.Contains("if wlB state0 state0.Cur 48 > 0 then wlB state0 state0.Cur 48 else 100") &&
-            wlOnRxMgmtBody.Contains("state0.State = wlSConnected || state0.State = wlSPort") &&
-            wlOnSuppBody.Contains("(m.seq = 1 || m.seq = 2) && (m.status = 0 || m.status = 126)")
-
-        check "wifi-w33-source-sync"
-            (wifiSyncOk && wpaSyncOk && wlanSyncOk)
-            $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
-
-let testWifiW34HardeningAndSourceSync () =
+let testWifiW34Hardening () =
     let wfMaxTail = 2048
 
     // 1. wifi.fs: wfMsgAlloc null addr release, wfSend reclaim+wipe on enqueue fail, putBytesStr/llcSnapOk null guards.
@@ -8423,102 +7835,7 @@ let testWifiW34HardeningAndSourceSync () =
         wfMaxTail = 2048
     check "wlan-w34-register-cookie-comeback-and-sae-tx" wlanOk $"ok={wlanOk}"
 
-    // 4. Source-sync check against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wifi-w34-source-sync" false "could not locate os/wifi.fs, os/wpa.fs, os/wlan.fs"
-    | Some root ->
-        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
-        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
-        let sliceFn (src: string) (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-
-        let wfAllocBody = sliceFn wifiSrc "let wfMsgAlloc " "let wfKind "
-        let wfSendBody = sliceFn wifiSrc "let wfSend " "let wfTake "
-        let putBytesBody = sliceFn wifiSrc "let putBytesStr " "// 32-bit signal values"
-        let llcTail =
-            let idx = wifiSrc.IndexOf("let llcSnapOk ", StringComparison.Ordinal)
-            if idx >= 0 then wifiSrc.Substring(idx) else ""
-        let wifiSyncOk =
-            wfAllocBody.Contains("if kIsNull a then") &&
-            wfAllocBody.Contains("bufRelease h") &&
-            wfSendBody.Contains("bufReclaim h serial") &&
-            wfSendBody.Contains("if wfValid h then") &&
-            putBytesBody.Contains("if not (kIsNull a) && n > 0 then") &&
-            llcTail.Contains("if not (kIsNull p) &&")
-
-        let wpSaeCommitBody = sliceFn wpaSrc "let wpSaeCommit " "let wpConfirm "
-        let wpPeerConfirmBody = sliceFn wpaSrc "let wpOnPeerConfirm " "let wpOnSae "
-        let wpOnSaeBody = sliceFn wpaSrc "let wpOnSae " "// ---------------------------------------------------------------- 4-way handshake"
-        let wpInstallBody = sliceFn wpaSrc "let wpInstallGroup " "let wpOnM1 "
-        let wpOnEapolBody = sliceFn wpaSrc "let wpOnEapol " "// ---------------------------------------------------------------- start / stop"
-        let wpStartBody = sliceFn wpaSrc "let wpStart " "let private wpOnMsg "
-        let wpaSyncOk =
-            wpSaeCommitBody.Contains("kZero (wpA state0 wpPw) 64<bytes>") &&
-            wpPeerConfirmBody.Contains("if len >= 34 && state0.SendConfirm > 0 then") &&
-            wpPeerConfirmBody.Contains("kZero (wpA state0 wpPw) 64<bytes>") &&
-            wpPeerConfirmBody.Contains("kZero (wpA state0 wpPwe) ((wpReplay - wpPwe) * 1<bytes>)") &&
-            wpOnSaeBody.Contains("m.status >= 0 && m.status <= 0xFFFF") &&
-            wpOnSaeBody.Contains("state0.SaeState <- 0") &&
-            wpOnSaeBody.Contains("state0.Akm <- 0") &&
-            wpInstallBody.Contains("if kIsNull p || len <= 0 then 0") &&
-            wpInstallBody.Contains("if o + 2 + l > len then") &&
-            wpInstallBody.Contains("ok <- 0") &&
-            wpOnEapolBody.Contains("let smk = info &&& 0x2000") &&
-            wpOnEapolBody.Contains("(state0.Akm = 2 || state0.Akm = 6 || state0.Akm = 8)") &&
-            wpOnEapolBody.Contains("smk = 0") &&
-            wpStartBody.Contains("kRd8 t0 (apOff * 1<bytes>) = ieRsn") &&
-            wpStartBody.Contains("kRd8 t0 (ownOff * 1<bytes>) = ieRsn") &&
-            wpStartBody.Contains("kZero (wpA state0 wpPw) 64<bytes>")
-
-        let wlBeaconBody = sliceFn wlanSrc "let wlOnBeacon " "let private wlEvent "
-        let wlAssocIesBody = sliceFn wlanSrc "let wlAssocIes " "let private wlReassociating "
-        let wlSendAssocBody = sliceFn wlanSrc "let wlSendAssoc " "// ---------------------------------------------------------------- connect state machine"
-        let wlSsidMatchBody = sliceFn wlanSrc "let wlSsidMatches " "let wlPick "
-        let wlOnDoneBody = sliceFn wlanSrc "let wlOnDone " "let wlOnAuthFrame "
-        let wlOnAuthBody = sliceFn wlanSrc "let wlOnAuthFrame " "let wlOnAssocResp "
-        let wlAssocRespBody = sliceFn wlanSrc "let wlOnAssocResp " "let private wlIpn "
-        let wlOnRegBody = sliceFn wlanSrc "let private wlOnRegister " "let wlOnDevEvent "
-        let wlDevEventBody = sliceFn wlanSrc "let wlOnDevEvent " "// ---------------------------------------------------------------- supplicant output"
-        let wlOnSuppBody = sliceFn wlanSrc "let wlOnSupp " "// ---------------------------------------------------------------- control peer"
-        let wlOnClientBody = sliceFn wlanSrc "let wlOnClient " "let wlTick "
-        let wlanSyncOk =
-            wlanSrc.Contains("let rec wlStartJoin ") &&
-            wlanSrc.Contains("and wlFailBss ") &&
-            wlBeaconBody.Contains("if n < 32 then kZero (kAdd (wlBssSsid state0 i) (n * 1<bytes>)) ((32 - n) * 1<bytes>)") &&
-            wlAssocIesBody.Contains("if i < 0 || i >= state0.BssN || n < 0 || n > 32 then 0") &&
-            wlSendAssocBody.Contains("if state0.Cur < 0 || state0.Cur >= state0.BssN then false") &&
-            wlSsidMatchBody.Contains("n > 0 && n <= 32 &&") &&
-            wlOnDoneBody.Contains("m.cookie > state0.WaitCookie && m.cookie <= state0.Cookie") &&
-            wlOnAuthBody.Contains("alg = 3 && state0.State = wlSSae && state0.SuppActive = 1") &&
-            wlAssocRespBody.Contains("state0.Cur >= 0 && state0.Cur < state0.BssN && len >= 30") &&
-            wlAssocRespBody.Contains("if state0.Tries >= 3 then wlFailBss state0") &&
-            wlOnRegBody.Contains("let macHi = m.macHi &&& 0xFFFF") &&
-            wlOnRegBody.Contains("(m.macLo <> 0 || macHi <> 0) && (m.macLo &&& 1) = 0") &&
-            wlDevEventBody.Contains("elif k = wfkRxEapol && not state0.Rfkill then") &&
-            wlDevEventBody.Contains("elif k = wfkBeaconLoss && not state0.Rfkill && state0.State = wlSConnected then") &&
-            wlOnSuppBody.Contains("(m.seq = 1 || m.status = 0)") &&
-            wlOnClientBody.Contains("if state0.State = wlSConnected || state0.State = wlSPort then wlSendDeauth state0 3")
-
-        check "wifi-w34-source-sync"
-            (wifiSyncOk && wpaSyncOk && wlanSyncOk)
-            $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
-
-let testWifiW35HardeningAndSourceSync () =
+let testWifiW35Hardening () =
     let wfKeyPairwise = 1
     let wfKeyGroup = 2
     let wfKeyIgtk = 4
@@ -8639,80 +7956,7 @@ let testWifiW35HardeningAndSourceSync () =
         simTickRetry true = "wait" && simTickRetry false = "fail"
     check "wlan-w35-rsn-clear-txmgmt-join-auth-and-tick" wlanOk $"ok={wlanOk}"
 
-    // 4. Source-sync check against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wifi-w35-source-sync" false "could not locate os/wifi.fs, os/wpa.fs, os/wlan.fs"
-    | Some root ->
-        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
-        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
-        let sliceFn (src: string) (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-
-        let wfTakeBody = sliceFn wifiSrc "let wfTake " "// ---------------------------------------------------------------- bytes"
-        let macPutBody = sliceFn wifiSrc "let macPut " "let putMac "
-        let drvRegBody = sliceFn wifiSrc "let wfDrvRegister " "let wfDrvDone "
-        let ieFindBody = sliceFn wifiSrc "let ieFind " "let llcSnapOk "
-        let wifiSyncOk =
-            wfTakeBody.Contains("sender > 0 && bufTakeFrom h sender = 1") &&
-            macPutBody.Contains("if not (kIsNull a) then") &&
-            drvRegBody.Contains("let mhi = macHi &&& 0xFFFF") &&
-            drvRegBody.Contains("(macLo = 0 && mhi = 0) || (macLo &&& 1) <> 0") &&
-            ieFindBody.Contains("id >= 0 && id <= 255")
-
-        let wpOutKeyBody = sliceFn wpaSrc "let wpOutKey " "let wpFinish "
-        let wpInstallBody = sliceFn wpaSrc "let wpInstallGroup " "let wpOnM1 "
-        let wpOnEapolBody = sliceFn wpaSrc "let wpOnEapol " "// ---------------------------------------------------------------- start / stop"
-        let wpStartBody = sliceFn wpaSrc "let wpStart " "let private wpOnMsg "
-        let wpaSyncOk =
-            wpOutKeyBody.Contains("rsc < 0L || rsc > 0xFFFFFFFFFFFFL") &&
-            wpOutKeyBody.Contains("flags <> wfKeyPairwise && flags <> wfKeyGroup && flags <> wfKeyIgtk") &&
-            wpInstallBody.Contains("// Pass 1:") &&
-            wpInstallBody.Contains("// Pass 2:") &&
-            wpOnEapolBody.Contains("let rsvd = info &&& 0xC000") &&
-            wpOnEapolBody.Contains("rsvd = 0") &&
-            wpStartBody.Contains("(m.ownLo <> 0 || ownHi <> 0) && (m.ownLo &&& 1) = 0") &&
-            wpStartBody.Contains("(m.bssidLo <> 0 || bssidHi <> 0) && (m.bssidLo &&& 1) = 0")
-
-        let wlRsnBody = sliceFn wlanSrc "let wlParseRsn " "// Beacon / probe response"
-        let wlTxMgmtBody = sliceFn wlanSrc "let wlTxMgmt " "let wlSendAuth "
-        let wlJoinBody = sliceFn wlanSrc "let rec wlStartJoin " "and wlConnectScan "
-        let wlOnAuthBody = sliceFn wlanSrc "let wlOnAuthFrame " "let wlOnAssocResp "
-        let wlOnRxMgmtBody = sliceFn wlanSrc "let wlOnRxMgmt " "let private wlOnRegister "
-        let wlTickBody = sliceFn wlanSrc "let wlTick " "let wlanMain "
-        let wlanSyncOk =
-            wlanSrc.Contains("let rec wlStartJoin ") &&
-            wlanSrc.Contains("and wlFailBss ") &&
-            wlRsnBody.Contains("wlBSet state0 i 96 (if valid then akm else 0)") &&
-            wlRsnBody.Contains("wlBSet state0 i 80 (if valid then mfp else 0)") &&
-            wlRsnBody.Contains("wlBSet state0 i 144 0") &&
-            wlTxMgmtBody.Contains("state0.Cur < 0 || state0.Cur >= state0.BssN || (state0.CurLo = 0 && state0.CurHi = 0)") &&
-            wlJoinBody.Contains("if i < 0 || i >= state0.BssN then wlFailBss state0") &&
-            wlOnAuthBody.Contains("if len >= 30 then") &&
-            wlOnRxMgmtBody.Contains("state0.Cur >= 0 && state0.Cur < state0.BssN") &&
-            wlTickBody.Contains("if wlSendAuth state0 0 1 0 kptrNull 0 then wlSetStep state0 wlSAuth 500") &&
-            wlTickBody.Contains("if wlSendAssoc state0 then wlSetStep state0 wlSAssoc 500") &&
-            wlTickBody.Contains("else wlFailBss state0")
-
-        check "wifi-w35-source-sync"
-            (wifiSyncOk && wpaSyncOk && wlanSyncOk)
-            $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
-
-let testWifiW36HardeningAndSourceSync () =
+let testWifiW36Hardening () =
     let wfTail = 128
     let wfMaxTail = 2048
     let wfChipIwl = 1
@@ -8837,83 +8081,6 @@ let testWifiW36HardeningAndSourceSync () =
         not (simCurInRange 1 1)
     check "wlan-w36-rsn-sec-assoc-ies-and-cur-bounds" wlanOk $"ok={wlanOk}"
 
-    // 4. Source-sync check against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
-    let rec findRepoRoot (dir: string) =
-        if String.IsNullOrEmpty dir then None
-        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
-             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
-        else
-            let parent = Directory.GetParent dir
-            if isNull parent then None else findRepoRoot parent.FullName
-    let rootOpt =
-        findRepoRoot Environment.CurrentDirectory
-        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
-    match rootOpt with
-    | None ->
-        check "wifi-w36-source-sync" false "could not locate os/wifi.fs, os/wpa.fs, os/wlan.fs"
-    | Some root ->
-        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
-        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
-        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
-        let sliceFn (src: string) (startTok: string) (endTok: string) =
-            let s = src.IndexOf(startTok, StringComparison.Ordinal)
-            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
-            if s >= 0 && e > s then src.Substring(s, e - s) else ""
-
-        let wfKindBody = sliceFn wifiSrc "let wfKind " "let wfBody "
-        let wfFitsBody = sliceFn wifiSrc "let wfFits " "let wfIsSecretKind "
-        let drvRegBody = sliceFn wifiSrc "let wfDrvRegister " "let wfDrvDone "
-        let drvDoneBody = sliceFn wifiSrc "let wfDrvDone " "let wfDrvEvent "
-        let drvEvtBody = sliceFn wifiSrc "let wfDrvEvent " "// ---------------------------------------------------------------- 802.11 bits"
-        let wifiSyncOk =
-            wfKindBody.Contains("bufIsContig h = 1") &&
-            wfKindBody.Contains("not (kIsNull a)") &&
-            wfKindBody.Contains("else 0") &&
-            wfFitsBody.Contains("bufIsContig h = 1") &&
-            drvRegBody.Contains("(chip <> wfChipIwl && chip <> wfChipMt)") &&
-            drvRegBody.Contains("if rfkill <> 0 then 1 else 0") &&
-            drvDoneBody.Contains("if op >= wfkScan && op <= wfkTxEapol then") &&
-            drvEvtBody.Contains("if kind >= wfkRegister && kind <= wfkRfkill then")
-
-        let bytesLtBody = sliceFn wpaSrc "let bytesLt " "let wpSha1Akm "
-        let wpSendKeyBody = sliceFn wpaSrc "let wpSendKey " "let wpCheckMic "
-        let wpCheckMicBody = sliceFn wpaSrc "let wpCheckMic " "// KDEs in the decrypted"
-        let wpValidateBody = sliceFn wpaSrc "let wpValidateGroupKdes " "let wpInstallGroup "
-        let wpOnM3Body = sliceFn wpaSrc "let wpOnM3 " "// Group key handshake"
-        let wpOnEapolBody = sliceFn wpaSrc "let wpOnEapol " "// ---------------------------------------------------------------- start / stop"
-        let wpaSyncOk =
-            bytesLtBody.Contains("if n <= 0 || kIsNull a || kIsNull b then 0") &&
-            wpSendKeyBody.Contains("kIsNull rx ||") &&
-            wpCheckMicBody.Contains("if kIsNull f || len < ekData then 0") &&
-            wpValidateBody.Contains("if kIsNull p || len <= 0 then 0") &&
-            wpValidateBody.Contains("mask <- mask ||| 1") &&
-            wpValidateBody.Contains("mask <- mask ||| 2") &&
-            wpOnM3Body.Contains("let kdeMask = wpValidateGroupKdes state0 kd n") &&
-            wpOnM3Body.Contains("(kdeMask &&& 1) = 0 || (state0.Mfp > 0 && (kdeMask &&& 2) = 0)") &&
-            wpOnEapolBody.Contains("let keyIdxBits = info &&& 0x0030") &&
-            wpOnEapolBody.Contains("keyIdxBits = 0")
-
-        let wlRsnBody = sliceFn wlanSrc "let wlParseRsn " "// Beacon / probe response"
-        let wlSendAssocBody = sliceFn wlanSrc "let wlSendAssoc " "// ---------------------------------------------------------------- connect state machine"
-        let wlSuppStartBody = sliceFn wlanSrc "and wlSuppStart " "and wlSuppStop "
-        let wlFailBssBody = sliceFn wlanSrc "and wlFailBss " "let wlLost "
-        let wlLostBody = sliceFn wlanSrc "let wlLost " "let private wlOpenPort "
-        let wlStatusBody = sliceFn wlanSrc "let wlStatusReply " "let wlOnClient "
-        let wlanSyncOk =
-            wlanSrc.Contains("let rec wlStartJoin ") &&
-            wlanSrc.Contains("and wlFailBss ") &&
-            wlRsnBody.Contains("&& sec >= 0") &&
-            wlSendAssocBody.Contains("if n <= 0 then false") &&
-            wlSuppStartBody.Contains("if state0.Cur < 0 || state0.Cur >= state0.BssN then false") &&
-            wlFailBssBody.Contains("if state0.Cur >= 0 && state0.Cur < state0.BssN then wlBSet state0 state0.Cur 72 0") &&
-            wlLostBody.Contains("if state0.Cur >= 0 && state0.Cur < state0.BssN then wlBSet state0 state0.Cur 72 0") &&
-            wlStatusBody.Contains("if state0.Cur >= 0 && state0.Cur < state0.BssN then")
-
-        check "wifi-w36-source-sync"
-            (wifiSyncOk && wpaSyncOk && wlanSyncOk)
-            $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
-
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -8965,18 +8132,18 @@ let main _ =
         testApBcastDeauthFaultControls tmp
         testRadioBcastMgmtDelivery tmp "radio-bcast-deauth-delivery" Fc.DEAUTH 7
         testRadioBcastMgmtDelivery tmp "radio-bcast-disassoc-delivery" Fc.DISASSOC 8
-        testWlVerifyGroupMgmtBipCmacParityAndSourceSync ()
-        testWpaAesCryptoReturnChecksAndSourceSync ()
-        testWpaKeyDerivCryptoReturnChecksAndSourceSync ()
+        testWlVerifyGroupMgmtBipCmacParity ()
+        testWpaAesCryptoReturnChecks ()
+        testWpaKeyDerivCryptoReturnChecks ()
         testWpaSaeEcReturnChecksAndDoneGate ()
         testWpaSaeRejectAndZeroCryptoIgnore ()
         testWpaFinishWipeKeyUnwrapAndConnectTailWipe ()
         testWpaKeyOutFailClosedEapolTypeAndSecretTailWipe ()
-        testWifiW32HardeningAndSourceSync ()
-        testWifiW33HardeningAndSourceSync ()
-        testWifiW34HardeningAndSourceSync ()
-        testWifiW35HardeningAndSourceSync ()
-        testWifiW36HardeningAndSourceSync ()
+        testWifiW32Hardening ()
+        testWifiW33Hardening ()
+        testWifiW34Hardening ()
+        testWifiW35Hardening ()
+        testWifiW36Hardening ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
