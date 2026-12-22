@@ -56,6 +56,7 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
         psp.Bind(PspFw.SDMA0, sdma.Firmware)
         psp.Bind(PspFw.VCN, vcn.Firmware)
         for t, slot in gfx.Firmware do psp.Bind(t, slot)
+        smu.OnDriverReset <- fun () -> gfx.Reset(); sdma.Reset()
     let blocks : IpBlock list =
         [ nbio :> IpBlock; gmc :> IpBlock; ih :> IpBlock; Hdp4(ctx) :> IpBlock; Athub1(ctx) :> IpBlock
           SocMisc(ctx) :> IpBlock; Dcn1(ctx) :> IpBlock; psp :> IpBlock; smu :> IpBlock

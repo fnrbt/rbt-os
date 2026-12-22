@@ -18659,6 +18659,110 @@ let private testVegaW50Guards (chipName: string) =
         (ihResetOk && vcnResetOk && sdmaResetOk && gfxResetOk && sdmaIbAbortOk && sdmaPriorPreservedOk && gfxDirectIbStopOk && gfxResumedIbStopOk)
         ($"ih=({ihDirtyOk},{ihResetOk}) vcn=({vcnDirtyOk},{vcnResetOk}) sdma=({sdmaDirtyOk},{sdmaResetOk}) gfx=({gfxDirtyOk},{gfxResetOk}) sdmaIb=({sdmaIbAbortOk},{sdmaPriorPreservedOk}) gfxIb=({gfxDirectIbStopOk},{gfxResumedIbStopOk})")
 
+/// Divergences found by the Linux oracle (run_oracle.sh, stock amdgpu v7.0).
+let private testVegaLinuxOracleRegressions (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let host = TestHost(64 * 1048576)
+    let clock = ManualClock()
+    let dev = AmdApu(opts, host, clock)
+    let regs = dev.Regs
+    let lintBefore = dev.Lint.Count
+    let step () = for _ in 1 .. 8 do clock.Advance 2_000_000L
+
+    // Flat tables: VMID 0 maps ring/IB/data; VMID 3 maps the IB, data and CSA.
+    let pt0, pt3 = 0x12_0000UL, 0x12_8000UL
+    let pRing, pIb, pData, pCsa = 0x12_1000UL, 0x12_2000UL, 0x12_3000UL, 0x12_4000UL
+    let context vmid (table: uint64) lastPfn =
+        regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 + 2 * vmid, uint32 table)
+        regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 + 2 * vmid, 0u)
+        regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 + 2 * vmid, 0u)
+        regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 + 2 * vmid, 0u)
+        regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 + 2 * vmid, lastPfn)
+        regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 + 2 * vmid, 0u)
+        regs.Write(Gc.VM_CONTEXT0_CNTL + vmid, 1u)
+    [ pRing; pIb; pData ] |> List.iteri (fun i p -> host.W64(pt0 + uint64 (8 * i), p ||| 1UL))
+    host.W64(pt3 + 8UL, pIb ||| 1UL)
+    host.W64(pt3 + 16UL, pData ||| 1UL)
+    host.W64(pt3 + 24UL, pCsa ||| 1UL)
+    context 0 pt0 2u
+    context 3 pt3 3u
+
+    let mutable wptr = 0
+    let hdr op (body: uint32[]) = Array.append [| (3u <<< 30) ||| (uint32 (body.Length - 1) <<< 16) ||| (op <<< 8) |] body
+    let start () =
+        regs.Write(Gc.CP_PFP_UCODE_DATA, 1u)
+        regs.Write(Gc.CP_ME_RAM_DATA, 1u)
+        regs.Write(Gc.CP_RB0_BASE, 0u)
+        regs.Write(Gc.CP_RB0_BASE_HI, 0u)
+        regs.Write(Gc.CP_RB0_CNTL, 9u)      // 1024 dw
+        regs.Write(Gc.CP_ME_CNTL, 0u)
+        wptr <- 0
+    let submit (packets: uint32[] list) =
+        for d in Array.concat packets do
+            host.W32(pRing + uint64 (4 * wptr), d)
+            wptr <- wptr + 1
+        regs.Write(Gc.CP_RB0_WPTR, uint32 wptr)
+        step ()
+    let data va (v: uint32) = hdr 0x37u [| 2u <<< 8; uint32 va; 0u; v |]
+    let meta va (v: uint32[]) = hdr 0x37u (Array.append [| (2u <<< 30) ||| (8u <<< 8) ||| (1u <<< 20); uint32 va; 0u |] v)
+    let setReg reg v = hdr 0x37u [| 0u; uint32 reg; 0u; v |]
+    let ib flags = hdr 0x3Fu [| 0x1000u; 0u; 8u ||| (3u <<< 24) ||| flags |]
+    let writeIb (dws: uint32[]) = for i in 0 .. 7 do host.W32(pIb + uint64 (4 * i), (if i < dws.Length then dws.[i] else 0xFFFF1000u))
+    let preEnb = 1u <<< 21
+
+    // 1. CE meta data precedes every job, but only a preemptible IB stores it,
+    //    and then through the job's VMID. 0x3000 is unmapped in VMID 0.
+    start ()
+    writeIb (data 0x2010 0xA1u)
+    submit [ meta 0x3000 [| 0x11u; 0x22u |]; ib 0u; data 0x2000 0xB1u ]
+    let dropped = host.R32 pCsa = 0u && host.R32(pData + 0x10UL) = 0xA1u && host.R32 pData = 0xB1u
+    check $"{chipName} meta data without preemption is not stored" (dropped && dev.Lint.Count = lintBefore && not dev.Gfx.GfxFaulted)
+        $"csa=0x{host.R32 pCsa:x} ib=0x{host.R32(pData + 0x10UL):x} ring=0x{host.R32 pData:x} lint={dev.Lint.Count - lintBefore}"
+    submit [ meta 0x3000 [| 0x33u; 0x44u |]; ib preEnb ]
+    check $"{chipName} meta data reaches the preemptible job's CSA" (host.R32 pCsa = 0x33u && host.R32(pCsa + 4UL) = 0x44u && dev.Lint.Count = lintBefore)
+        $"csa=0x{host.R32 pCsa:x},0x{host.R32(pCsa + 4UL):x} lint={dev.Lint.Count - lintBefore}"
+
+    // 2. An IB blocked for ever: CP_VMID_RESET aborts it, the ring goes on.
+    let hangIb = hdr 0x3Cu [| 0x13u; 0x2020u; 0u; 1u; 0xFFFFFFFFu; 0x20u |]
+    writeIb hangIb
+    submit [ ib 0u; data 0x2000 0xB2u ]
+    let blocked = host.R32 pData = 0xB1u && regs.Read Gc.GRBM_STATUS >>> 31 = 1u
+    // The timeout handler dumps CP state while the queue hangs.
+    for a in [ Gc.CP_STALLED_STAT1; Gc.CP_IB1_BASE_LO; Gc.CP_ME_HEADER_DUMP; Gc.SQ_UTCL1_STATUS ] do regs.Read a |> ignore
+    check $"{chipName} state dump registers are modelled" (dev.Lint.Count = lintBefore) $"lint={dev.Lint.Count - lintBefore}"
+    regs.Write(Gc.CP_VMID_RESET, 1u <<< 5)
+    step ()
+    let otherVmid = host.R32 pData = 0xB1u
+    regs.Write(Gc.CP_VMID_RESET, 1u <<< 3)
+    step ()
+    let resumed = host.R32 pData = 0xB2u && regs.Read Gc.GRBM_STATUS >>> 31 = 0u
+    writeIb (data 0x2010 0xA2u)
+    submit [ ib 0u; setReg Gc.CP_VMID_RESET 0u ]
+    let skipped = host.R32(pData + 0x10UL) = 0xA1u && regs.Read Gc.CP_VMID_RESET = 0u
+    submit [ ib 0u ]
+    let again = host.R32(pData + 0x10UL) = 0xA2u
+    check $"{chipName} CP_VMID_RESET aborts a blocked gfx IB" (blocked && otherVmid && resumed && skipped && again)
+        $"blocked={blocked} otherVmid={otherVmid} resumed={resumed} skipped={skipped} again={again}"
+
+    // 3. SMU mode 2 (DeviceDriverReset) resets a hung GFX engine and SDMA.
+    writeIb hangIb
+    submit [ ib 0u; data 0x2000 0xB3u ]
+    regs.Write(Sdma0.SDMA0_F32_CNTL, 0u)
+    let busy = regs.Read Gc.GRBM_STATUS >>> 31 = 1u
+    regs.Write(Mp.MP1_SMN_C2PMSG_82, 2u)
+    regs.Write(Mp.MP1_SMN_C2PMSG_66, 0x1Eu)
+    step ()
+    let answered = regs.Read Mp.MP1_SMN_C2PMSG_90 = 1u
+    let reset =
+        regs.Read Gc.GRBM_STATUS >>> 31 = 0u && regs.Read Sdma0.SDMA0_F32_CNTL &&& 1u = 1u &&
+        regs.Read Gc.CP_ME_CNTL &&& (1u <<< 28) <> 0u && host.R32 pData = 0xB2u
+    writeIb (data 0x2010 0xA4u)
+    start ()
+    submit [ ib 0u; data 0x2000 0xB4u ]
+    let usable = host.R32(pData + 0x10UL) = 0xA4u && host.R32 pData = 0xB4u
+    check $"{chipName} SMU mode 2 reset clears hung engines" (busy && answered && reset && usable)
+        $"busy={busy} answered={answered} reset={reset} usable={usable}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -18761,5 +18865,6 @@ let main argv =
             testVegaW48Guards c
             testVegaW49Guards c
             testVegaW50Guards c
+            testVegaLinuxOracleRegressions c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

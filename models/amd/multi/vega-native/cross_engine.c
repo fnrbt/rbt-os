@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -481,10 +482,47 @@ static void check_predication(int fd, uint32_t ctx, uint32_t bo, volatile uint32
     printf("VEGA-LINUX PASS SDMA broadcast=%u guards intact, GFX9 Boolean64/32 polarity, MEC COND_EXEC take/skip/take\n", BYTES);
 }
 
+/* Submit an IB whose wait can never be satisfied. The kernel must notice the
+ * lockup and reset the queue; packets behind the wait must never execute. */
+static void check_hang(int fd, uint32_t ctx, uint32_t bo, volatile uint32_t *mem, uint32_t ip)
+{
+    const uint32_t lo = (uint32_t)gpu_va, hi = gpu_va >> 32, seq = 0x4a6e0001;
+    const uint32_t ib[] = {
+        pm4(0x37, 5), (1u << 20) | (5u << 8), lo + MARKER, hi, seq, // WRITE_DATA, confirm
+        pm4(0x3c, 7), 0x13, lo + SDMA_FENCE, hi, seq, UINT32_MAX, 0x20, // WAIT_REG_MEM
+        pm4(0x37, 5), (1u << 20) | (5u << 8), lo + GFX_FENCE, hi, seq,
+    };
+    for (size_t i = 0; i < GFX_DW; ++i)
+        mem[GFX_IB / 4 + i] = i < sizeof(ib) / sizeof(ib[0]) ? ib[i] : 0xffff1000u;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t cs = submit(fd, ctx, bo, ip, GFX_IB, GFX_DW);
+    uint64_t until = monotonic_ns() + 1000000000;
+    while (mem[MARKER / 4] != seq) {
+        if (monotonic_ns() >= until)
+            fail("hang IB did not start");
+    }
+    union drm_amdgpu_wait_cs wait = {
+        .in = { .ctx_id = ctx, .ip_type = ip, .handle = cs,
+                .timeout = monotonic_ns() + UINT64_C(30000000000) },
+    };
+    int rc;
+    do {
+        rc = ioctl(fd, DRM_IOCTL_AMDGPU_WAIT_CS, &wait);
+    } while (rc < 0 && errno == EINTR);
+    if (rc == 0 && wait.out.status != 0)
+        fail("hung job never retired");
+    if (mem[GFX_FENCE / 4] == seq)
+        fail("packets behind the unsatisfied wait executed");
+    printf("VEGA-LINUX PASS hung %s job retired by queue reset\n",
+           ip == AMDGPU_HW_IP_GFX ? "GFX" : "compute");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2)
-        fail("expected the amdgpu render node");
+    bool hang_gfx = argc == 3 && !strcmp(argv[2], "hang-gfx");
+    bool hang_compute = argc == 3 && !strcmp(argv[2], "hang-compute");
+    if (argc != 2 && !hang_gfx && !hang_compute)
+        fail("expected the amdgpu render node [hang-gfx|hang-compute]");
     int fd = open(argv[1], O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         perror(argv[1]);
@@ -519,6 +557,11 @@ int main(int argc, char **argv)
     mem[SDMA_FENCE / 4] = 0;
     mem[GFX_FENCE / 4] = 0;
     mem[MARKER / 4] = 0;
+    if (hang_gfx || hang_compute) {
+        check_hang(fd, ctx.out.alloc.ctx_id, bo.out.handle, mem,
+                   hang_gfx ? AMDGPU_HW_IP_GFX : AMDGPU_HW_IP_COMPUTE);
+        return EXIT_SUCCESS;
+    }
 
     uint32_t previous_sdma = 0, previous_gfx = 0;
     for (unsigned round = 0; round < 2; ++round) {

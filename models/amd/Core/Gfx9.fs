@@ -62,6 +62,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let shMemBases : uint32[] = Array.zeroCreate 16
     let unknownOps = HashSet<uint32>()
     let maxIbDwords = 0x40000 // 1 MiB sanity bound for INDIRECT_BUFFER fetches (parity with Sdma4/Vcn1/Navi22).
+    /// CE/DE meta-data payloads latched from the gfx ring (WRITE_DATA
+    /// DST_SEL 8), by address, until a preemptible IB consumes them.
+    let metaWrites = Dictionary<uint64, uint32[]>()
     let mutable packets = 0L
     let mutable eops = 0L
     let mutable runner : Runner = Unchecked.defaultof<_>
@@ -307,6 +310,13 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 | 0u ->
                     let reg = int (dw 2 &&& 0x3FFFFu)
                     data |> Array.iteri (fun i d -> r.Write((if oneAddr then reg else reg + i), d))
+                | 8u when q.Me = 0 && view.Vmid = 0 ->
+                    // Preemption meta data: the address belongs to the job's
+                    // VM (its CSA), not to the ring's VMID 0. Linux emits the
+                    // CE payload for every job (gfx_v9_ring_emit_cntxcntl) but
+                    // maps the CSA only with MCBP or SR-IOV, so nothing may be
+                    // stored unless the job's IB enables preemption.
+                    metaWrites.[mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)] <- data
                 | 1u | 2u | 5u | 8u -> writeMem q view (mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)) data oneAddr
                 | d -> ctx.Lint("pm4_write_data_dst", string d, $"""CP {q.Name}: WRITE_DATA DST_SEL {d} not modelled""")
                 Ok len
@@ -496,7 +506,12 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 Ib(mc (dw i &&& 0xFFFFFFFCu) (dw (i + 1) &&& 0xFFFFu),
                    int (dw (i + 2) &&& 0xFFFFFu), vmid, len, chain)
             match len with
-            | 4 -> target 1 (int ((dw 3 >>> 24) &&& 0xFu)) (dw 3 &&& (1u <<< 20) <> 0u)
+            | 4 ->
+                let vmid = int ((dw 3 >>> 24) &&& 0xFu)
+                if q.Me = 0 && view.Vmid = 0 && dw 3 &&& (1u <<< 21) <> 0u then   // PRE_ENB
+                    for KeyValue(a, data) in metaWrites do writeMem q views.[vmid] a data false
+                    metaWrites.Clear()
+                target 1 vmid (dw 3 &&& (1u <<< 20) <> 0u)
             | 14 ->
                 let mode = dw 1 &&& 3u
                 let func = (dw 1 >>> 8) &&& 7u
@@ -779,6 +794,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 q.Ibs <- pending
                 runIbs q (budget - max 64 (buf.Length - pos))
 
+    /// CP_VMID_RESET.RESET_REQUEST: one bit per VMID whose gfx work is killed.
+    let vmidInReset (vmid: int) = r.[Gc.CP_VMID_RESET] &&& (1u <<< vmid) <> 0u
+
     let runQueue (q: CpQueue) : RunResult =
         let size = sizeDwOf q
         if not (active q) || halted q || size < 16UL then Idle
@@ -839,7 +857,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                                 stop <- true
                             | Ib (a, sz, v, len, _) ->
                                 p <- p + len
-                                if sz = 0 then
+                                if sz = 0 || (q.Me = 0 && vmidInReset v) then
                                     packets <- packets + 1L
                                 else
                                 match loadIb q a sz v with
@@ -914,7 +932,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     override _.Reset() =
         runner.Cancel()
-        banks.Clear(); queues.Clear(); postedDoorbells.Clear(); unknownOps.Clear()
+        banks.Clear(); queues.Clear(); postedDoorbells.Clear(); unknownOps.Clear(); metaWrites.Clear()
         gfxQ.Rptr <- 0UL; gfxQ.Wptr <- 0UL; gfxQ.Ibs <- []
         gfxQ.AtomicReturn <- 0UL
         gfxQ.Faulted <- false
@@ -955,7 +973,42 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         r.OnRead(Gc.GRBM_STATUS, fun _ -> if busy () then 0xA0003028u else 0x00003028u)
         for a in [ Gc.GRBM_STATUS2; Gc.GRBM_STATUS_SE0; Gc.GRBM_STATUS_SE1; Gc.CP_STAT; Gc.CP_BUSY_STAT
                    Gc.CP_CPF_STATUS; Gc.CP_CPC_STATUS; Gc.RLC_STAT; Gc.RLC_GPM_STAT; Gc.GRBM_SOFT_RESET ] do r.Plain(a, 0u)
+        // Read only by the job-timeout state dump (gc_reg_list_9, gc_cp_reg_list_9): stall, UTCL1
+        // fault, instruction pointer, second-ring and IB status. They read 0;
+        // the dump therefore does not name the IB a hung queue is executing.
+        for a in [
+                   Gc.CP_CE_HEADER_DUMP; Gc.CP_CE_IB1_BASE_HI; Gc.CP_CE_IB1_BASE_LO; Gc.CP_CE_IB1_BUFSZ;
+                   Gc.CP_CE_IB1_CMD_BUFSZ; Gc.CP_CE_IB2_BASE_HI; Gc.CP_CE_IB2_BASE_LO; Gc.CP_CE_IB2_BUFSZ;
+                   Gc.CP_CE_IB2_CMD_BUFSZ; Gc.CP_CE_INSTR_PNTR; Gc.CP_CPC_BUSY_STAT; Gc.CP_CPC_STALLED_STAT1;
+                   Gc.CP_CPF_BUSY_STAT; Gc.CP_CPF_STALLED_STAT1; Gc.CPC_UTCL1_STATUS; Gc.CPF_UTCL1_STATUS;
+                   Gc.CP_GFX_ERROR; Gc.CPG_UTCL1_STATUS; Gc.CP_HQD_GFX_STATUS; Gc.CP_IB1_BASE_HI;
+                   Gc.CP_IB1_BASE_LO; Gc.CP_IB1_BUFSZ; Gc.CP_IB1_CMD_BUFSZ; Gc.CP_IB2_BASE_HI;
+                   Gc.CP_IB2_BASE_LO; Gc.CP_IB2_BUFSZ; Gc.CP_IB2_CMD_BUFSZ; Gc.CP_MEC1_INSTR_PNTR;
+                   Gc.CP_MEC2_INSTR_PNTR; Gc.CP_MEC_ME1_HEADER_DUMP; Gc.CP_MEC_ME2_HEADER_DUMP;
+                   Gc.CP_ME_HEADER_DUMP; Gc.CP_ME_INSTR_PNTR; Gc.CP_PFP_HEADER_DUMP; Gc.CP_PFP_INSTR_PNTR;
+                   Gc.CP_RB1_BASE; Gc.CP_RB1_RPTR; Gc.CP_RB1_WPTR; Gc.CP_RB2_BASE; Gc.CP_RB2_WPTR;
+                   Gc.CP_STALLED_STAT1; Gc.CP_STALLED_STAT2; Gc.GDS_PROTECTION_FAULT;
+                   Gc.GDS_VM_PROTECTION_FAULT; Gc.GRBM_STATUS_SE2; Gc.GRBM_STATUS_SE3; Gc.IA_UTCL1_STATUS;
+                   Gc.PA_CL_CNTL_STATUS; Gc.RLC_UTCL1_STATUS; Gc.RMI_UTCL1_STATUS; Gc.SQC_DCACHE_UTCL1_STATUS;
+                   Gc.SQC_ICACHE_UTCL1_STATUS; Gc.SQ_UTCL1_STATUS; Gc.TCP_UTCL1_STATUS; Gc.WD_UTCL1_STATUS ] do r.Plain(a, 0u)
         r.Plain(Gc.GRBM_GFX_CNTL, 0u)
+        // SQ_CMD kills waves (gfx_v9_0_ring_soft_recovery); none run here.
+        r.Plain(Gc.SQ_CMD, 0u)
+        // Per-VMID reset (gfx_v9_0_reset_kgq): abort the gfx IB the VMID is
+        // executing, even one blocked on a wait, and skip its later IBs until
+        // the driver clears the request. The ring continues after the IB.
+        r.Plain(Gc.CP_VMID_RESET, 0u)
+        r.OnWrite(Gc.CP_VMID_RESET, fun a v ->
+            r.[a] <- v
+            match gfxQ.Ibs with
+            | (_, _, vmid) :: _ when vmidInReset vmid ->
+                ctx.Log($"CP: CP_VMID_RESET 0x{v:x} aborts the gfx IB of VMID {vmid}")
+                gfxQ.Ibs <- []
+                gfxQ.Retrying <- false
+                gfxPredicate <- true
+                metaWrites.Clear()
+                runner.Kick()
+            | _ -> ())
         // --- RLC
         r.Plain(Gc.RLC_CNTL, 0u)
         r.Plain(Gc.RLC_SAFE_MODE, 0u)

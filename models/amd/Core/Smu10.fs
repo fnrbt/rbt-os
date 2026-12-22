@@ -75,6 +75,7 @@ type Smu10(ctx: Ctx, gmc: Gmc9) =
     let mutable messages = 0
     let mutable unknown = 0
     let mutable watermarks : byte[] = null
+    let mutable driverReset : unit -> unit = ignore
 
     let handle (msg: uint32) (arg: uint32) : uint32 * uint32 =   // (response, return value)
         messages <- messages + 1
@@ -125,7 +126,10 @@ type Smu10(ctx: Ctx, gmc: Gmc9) =
                         ctx.Lint("smu_table_fault", string arg, $"SMU: TABLE_WATERMARKS read fault at 0x{dramAddr:x} (124 bytes)")
                         Ppsmc.Result_Failed, 0u
             else ok 0u
-        | 0x1Eu -> ok 0u                                   // DeviceDriverReset (mode 2)
+        | 0x1Eu ->                                         // DeviceDriverReset (mode 2)
+            ctx.Log "SMU: DeviceDriverReset, GFX and SDMA reset"
+            driverReset ()
+            ok 0u
         | 0x2Au -> ok (if gfxOff then 0u else max hardMinGfx (min softMaxGfx gfxMaxMhz))
         | 0x2Bu -> ok 1200u
         | 0x2Cu -> ok gfxMinMhz
@@ -139,6 +143,9 @@ type Smu10(ctx: Ctx, gmc: Gmc9) =
             ctx.Lint("smu_message", m.ToString("x"), $"""SMU: unknown PPSMC message 0x{m:x} arg 0x{arg:x}""")
             Ppsmc.Result_UnknownCmd, 0u
 
+    /// Mode 2 resets the GFX and SDMA engines; the SMU, PSP and the memory
+    /// contents stay up. The device supplies the engines.
+    member _.OnDriverReset with set f = driverReset <- f
     member _.Messages = messages
     member _.Unknown = unknown
     member _.GfxOn = not gfxOff

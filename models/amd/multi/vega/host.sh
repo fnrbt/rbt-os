@@ -9,7 +9,7 @@
 # the native display check separately requests a posted DCN1 linear primary.
 DEV_SLOT=08.0
 DEV_KSITE='amdgpu|drm|gpu/drm|ttm'
-AMD_TREE="$ROOT/fakeamd"
+AMD_TREE="$ROOT/models/amd"
 AMD_SO="${FAKEAMD_SO:-$AMD_TREE/Native/out/libfakeamd.so}"
 AMD_CHIP="${DEV_ARG:-raven}"
 AMD_VRAM_MB="${AMD_VRAM_MB:-256}"

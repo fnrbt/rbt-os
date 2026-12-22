@@ -18,6 +18,43 @@ runs only the first-bind checks. QEMU must support RAM-backed BARs
 (`fakegpu_bar_ram_alias`); BAR0 accesses the carve-out independently of PCI
 bus mastering.
 
+## Linux oracle (`run_oracle.sh`)
+
+`run_oracle.sh` boots an unmodified Ubuntu kernel (default
+`7.0.0-38-generic`) with its stock `amdgpu.ko` and firmware against
+`Native/out/libfakeamd.so`. It needs only QEMU with `fsc-pci-model`, BusyBox
+and gcc; run it on vst, where it takes `/tmp/vst-qemu.lock`:
+```
+CHIP=raven ./run_oracle.sh                         # also CHIP=picasso, MACHINE=q35
+CHIP=picasso APPEND=pci=nomsi SMP=1 ./run_oracle.sh  # INTx
+CHIP=navi22 STAGE=discovery ./run_oracle.sh        # aperture | discovery | rom
+```
+Raven and Picasso go through probe, unbind/bind, module reload,
+`pm_test=devices` suspend, real S3 with an RTC wake, a hung GFX and a hung
+compute job, and `amdgpu_gpu_recover`. After every step the guest runs
+`amdgpu_test_ib`, `oracle_verdict.py` compares emitted and signalled fences for
+every ring, and `cross_engine.c` submits SDMA, GFX and compute jobs. Any amdgpu
+error, kernel splat or HWLINT finding fails the run; only the timeout and
+queue-reset messages of the hang step itself are expected.
+
+Behaviour the oracle established (Linux v7.0 sources in parentheses):
+- `WRITE_DATA` with `DST_SEL = 8` on the gfx ring is preemption meta data,
+  addressed in the job's VM. Linux emits the CE payload for every job
+  (`gfx_v9_ring_emit_cntxcntl`) but maps the CSA only with MCBP or SR-IOV, so
+  the model holds the payload and stores it only for an IB with `PRE_ENB`. That
+  a real CP drops it otherwise is inferred from this, not from CP documentation.
+- `CP_VMID_RESET` aborts the gfx IB of the requested VMIDs and skips their
+  later IBs until the request is cleared (`gfx_v9_0_reset_kgq`).
+- `PPSMC_MSG_DeviceDriverReset` (mode 2) resets the GFX and SDMA engines. Linux
+  uses it on Picasso, not on the original Raven (`soc15_asic_reset`).
+
+Not covered, because the model does not implement it or an input is missing:
+Navi 22 beyond the VBIOS lookup (needs a board ATOM VBIOS, `NAVI22_VBIOS`, and
+engines the default device does not have; `--navi22-engines` is covered by unit
+tests only), shader execution, and display (the VBIOS has no display objects,
+so Linux runs headless). PSP is covered only as the APU's PSP 10 mailbox/ring.
+The AMD IOMMU is not modelled here; FCH has its own model in `models/fch`.
+
 ## Navi 22 discovery-stage device
 
 `navi22` is a separate discrete PCI function, not a Vega APU: 1002:73df,
