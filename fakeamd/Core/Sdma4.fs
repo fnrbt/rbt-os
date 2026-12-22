@@ -14,6 +14,7 @@ type private SdmaStep =
     | Done of int
     | Block
     | Incomplete
+    | Fault of int
     | Indirect of addr: uint64 * sizeDw: int * vmid: int * len: int
 
 type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
@@ -30,6 +31,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let mutable executed = 0L
     let mutable traps = 0L
     let mutable faulted = false
+    let mutable retrying = false
     let unknownOps = Collections.Generic.HashSet<uint32>()
     let mutable runner : Runner = Unchecked.defaultof<_>
 
@@ -44,12 +46,27 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let halted () = r.[Sdma0.SDMA0_F32_CNTL] &&& 1u <> 0u
     let ibEnabled () = r.[Sdma0.SDMA0_GFX_IB_CNTL] &&& 1u <> 0u
 
+    let tmp4 = Array.zeroCreate<byte> 4
+    let tmp8 = Array.zeroCreate<byte> 8
+    let tryRead32 (view: VmView) (va: uint64) =
+        if view.ReadBytes(va, tmp4, 0, 4) then Some (BitConverter.ToUInt32(tmp4, 0)) else None
+    let tryRead64 (view: VmView) (va: uint64) =
+        if view.ReadBytes(va, tmp8, 0, 8) then Some (BitConverter.ToUInt64(tmp8, 0)) else None
+    let tryWrite32 (view: VmView) (va: uint64) (v: uint32) =
+        BitConverter.TryWriteBytes(Span(tmp4, 0, 4), v) |> ignore
+        view.WriteBytes(va, tmp4, 0, 4)
+    let tryWrite64 (view: VmView) (va: uint64) (v: uint64) =
+        BitConverter.TryWriteBytes(Span(tmp8, 0, 8), v) |> ignore
+        view.WriteBytes(va, tmp8, 0, 8)
+
     let writeRptr () =
         r.[Sdma0.SDMA0_GFX_RB_RPTR] <- uint32 rptr
         r.[Sdma0.SDMA0_GFX_RB_RPTR_HI] <- uint32 (rptr >>> 32)
         if rbCntl () &&& (1u <<< 12) <> 0u then
             let a = uint64 (r.[Sdma0.SDMA0_GFX_RB_RPTR_ADDR_LO] &&& 0xFFFFFFFCu) ||| (uint64 r.[Sdma0.SDMA0_GFX_RB_RPTR_ADDR_HI] <<< 32)
-            if a <> 0UL then views.[rbVmid ()].Write64(a, rptr)
+            if a <> 0UL && not (tryWrite64 views.[rbVmid ()] a rptr) then
+                faulted <- true
+                ctx.Lint("sdma_rptr_fault", $"{rbVmid ()}", $"SDMA0: RPTR writeback fault at 0x{a:x}")
 
     let mc lo hi = uint64 lo ||| (uint64 hi <<< 32)
 
@@ -96,6 +113,9 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 ok <- copyBytes view (srcBase + uint64 row * srcPitch) (dstBase + uint64 row * dstPitch) rowBytes false 0UL
                 row <- row + 1
             layer <- layer + 1
+        if not ok then
+            faulted <- true
+            ctx.Lint("sdma_copy_fault", $"{view.Vmid}", $"SDMA0: subwindow copy fault (vmid {view.Vmid})")
 
     /// Execute one packet at buf.[p..]; `n` dwords are available.
     let exec (view: VmView) (buf: uint32[]) (p: int) (n: int) : SdmaStep =
@@ -115,8 +135,12 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     ctx.Lint("sdma_copy", "", "SDMA0: encrypted or byte-swapped linear copy not modelled")
                 else
                     let count = int (dw 1 &&& 0x3FFFFFu) + 1
+                    let src = mc (dw 3) (dw 4)
+                    let dst = mc (dw 5) (dw 6)
                     let dst2 = if broadcast then mc (dw 7) (dw 8) else 0UL
-                    copyBytes view (mc (dw 3) (dw 4)) (mc (dw 5) (dw 6)) count broadcast dst2 |> ignore
+                    if not (copyBytes view src dst count broadcast dst2) then
+                        faulted <- true
+                        ctx.Lint("sdma_copy_fault", $"{view.Vmid}", $"SDMA0: linear copy fault (src=0x{src:x} dst=0x{dst:x} len={count}, vmid {view.Vmid})")
                 Done len
             | s -> s
         | 1u when sub = 4u -> // COPY_LINEAR_SUB_WIND
@@ -137,7 +161,9 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     let dst = mc (dw 1 &&& 0xFFFFFFFCu) (dw 2)
                     let b = Array.zeroCreate<byte> (count * 4)
                     Buffer.BlockCopy(buf, (p + 4) * 4, b, 0, count * 4)
-                    view.WriteBytes(dst, b, 0, b.Length) |> ignore
+                    if not (view.WriteBytes(dst, b, 0, b.Length)) then
+                        faulted <- true
+                        ctx.Lint("sdma_write_fault", $"{view.Vmid}", $"SDMA0: WRITE_LINEAR write fault at 0x{dst:x} ({b.Length} B, vmid {view.Vmid})")
                     Done len
                 | s -> s
         | 4u -> // INDIRECT
@@ -146,7 +172,12 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             | s -> s
         | 5u -> // FENCE
             match need 4 with
-            | Done _ -> view.Write32(mc (dw 1 &&& 0xFFFFFFFCu) (dw 2), dw 3); Done 4
+            | Done _ ->
+                let a = mc (dw 1 &&& 0xFFFFFFFCu) (dw 2)
+                if not (tryWrite32 view a (dw 3)) then
+                    faulted <- true
+                    ctx.Lint("sdma_fence_fault", $"{view.Vmid}", $"SDMA0: FENCE write fault at 0x{a:x} (vmid {view.Vmid})")
+                Done 4
             | s -> s
         | 6u -> // TRAP
             match need 2 with
@@ -164,10 +195,19 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let hdpFlush = h &&& (1u <<< 26) <> 0u
                 let refv, mask = dw 3, dw 4
                 if hdpFlush && not memPoll then r.Write(int (dw 2 >>> 2), refv)
-                let v =
-                    if memPoll then view.Read32(mc (dw 1 &&& 0xFFFFFFFCu) (dw 2))
-                    else r.Read(int (dw 1 >>> 2))
-                if Cmp.test func (v &&& mask) (refv &&& mask) then Done 6 else Block
+                let valOpt =
+                    if memPoll then
+                        let a = mc (dw 1 &&& 0xFFFFFFFCu) (dw 2)
+                        match tryRead32 view a with
+                        | Some v -> Some v
+                        | None ->
+                            faulted <- true
+                            ctx.Lint("sdma_poll_fault", $"{view.Vmid}", $"SDMA0: POLL_REGMEM read fault at 0x{a:x} (vmid {view.Vmid})")
+                            None
+                    else Some (r.Read(int (dw 1 >>> 2)))
+                match valOpt with
+                | None -> Fault 6
+                | Some v -> if Cmp.test func (v &&& mask) (refv &&& mask) then Done 6 else Block
             | s -> s
         | 10u -> // ATOMIC
             match need 8 with
@@ -195,7 +235,10 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     while pos < count do
                         let n = min copyBuffer.Length (count - pos)
                         if view.WriteBytes(dst + uint64 pos, copyBuffer, 0, n) then pos <- pos + n
-                        else pos <- count
+                        else
+                            faulted <- true
+                            ctx.Lint("sdma_fill_fault", $"{view.Vmid}", $"SDMA0: CONST_FILL write fault at 0x{dst + uint64 pos:x} ({n} B, vmid {view.Vmid})")
+                            pos <- count
                 Done 5
             | s -> s
         | 12u when sub = 0u -> // PTEPDE GEN
@@ -206,8 +249,14 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let addr = mc (dw 5) (dw 6)
                 let incr = mc (dw 7) (dw 8)
                 let count = int (dw 9 &&& 0x7FFFFu) + 1
-                for i in 0 .. count - 1 do
-                    view.Write64(pe + uint64 (8 * i), (addr + uint64 i * incr) ||| flags)
+                let mutable ok = true
+                let mutable i = 0
+                while ok && i < count do
+                    if not (tryWrite64 view (pe + uint64 (8 * i)) ((addr + uint64 i * incr) ||| flags)) then
+                        faulted <- true
+                        ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:gen", $"SDMA0: PTEPDE GEN write fault at 0x{pe + uint64 (8 * i):x} (vmid {view.Vmid})")
+                        ok <- false
+                    i <- i + 1
                 Done 10
             | s -> s
         | 12u when sub = 1u -> // PTEPDE COPY: src, dst, mask, count
@@ -217,16 +266,31 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let dst = mc (dw 3) (dw 4)
                 let mask = mc (dw 5) (dw 6)
                 let count = int (dw 7 &&& 0x7FFFFu) + 1
-                for i in 0 .. count - 1 do
+                let mutable ok = true
+                let mutable i = 0
+                while ok && i < count do
                     let o = uint64 (8 * i)
-                    view.Write64(dst + o, view.Read64(src + o) &&& mask)
+                    match tryRead64 view (src + o) with
+                    | None ->
+                        faulted <- true
+                        ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:copy_rd", $"SDMA0: PTEPDE COPY read fault at 0x{src + o:x} (vmid {view.Vmid})")
+                        ok <- false
+                    | Some v ->
+                        if not (tryWrite64 view (dst + o) (v &&& mask)) then
+                            faulted <- true
+                            ctx.Lint("sdma_ptepde_fault", $"{view.Vmid}:copy_wr", $"SDMA0: PTEPDE COPY write fault at 0x{dst + o:x} (vmid {view.Vmid})")
+                            ok <- false
+                    i <- i + 1
                 Done 8
             | s -> s
         | 13u -> // TIMESTAMP (SET 3, GET 3, GET_GLOBAL 3)
             match need 3 with
             | Done _ ->
                 if sub = 1u || sub = 2u then
-                    view.Write64(mc (dw 1 &&& 0xFFFFFFF8u) (dw 2), uint64 (ctx.Clock.NowNs() / 10L))
+                    let a = mc (dw 1 &&& 0xFFFFFFF8u) (dw 2)
+                    if not (tryWrite64 view a (uint64 (ctx.Clock.NowNs() / 10L))) then
+                        faulted <- true
+                        ctx.Lint("sdma_timestamp_fault", $"{view.Vmid}", $"SDMA0: TIMESTAMP write fault at 0x{a:x} (vmid {view.Vmid})")
                 Done 3
             | s -> s
         | 14u -> // SRBM_WRITE
@@ -272,6 +336,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 | Done k -> p <- p + k; executed <- executed + 1L
                 | Block -> blocked <- true
                 | Incomplete -> p <- buf.Length
+                | Fault _ -> blocked <- false; p <- buf.Length
                 | Indirect _ -> ctx.Lint("sdma_nested_ib", "", "SDMA0: INDIRECT inside an IB (ignored)"); p <- p + 6
             if blocked then
                 ib <- Some (buf, p, vmid)
@@ -292,17 +357,21 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             | None ->
                 faulted <- true
                 Idle
-            | Some [||] -> Idle
+            | Some [||] ->
+                retrying <- false
+                Idle
             | Some buf ->
-                faulted <- false
+                if not retrying then faulted <- false
                 let mutable p = 0
                 let mutable result = Idle
                 let mutable stop = false
+                let mutable nextRetry = false
                 while not stop && p < buf.Length do
                     match exec views.[rbVmid ()] buf p (buf.Length - p) with
                     | Done k -> p <- p + k; executed <- executed + 1L
-                    | Block -> result <- Waiting 2000L; stop <- true
-                    | Incomplete -> stop <- true
+                    | Block -> result <- Waiting 2000L; stop <- true; nextRetry <- true
+                    | Incomplete -> stop <- true; nextRetry <- true
+                    | Fault k -> p <- p + k; result <- Idle; stop <- true
                     | Indirect (a, sz, vmid, len) ->
                         p <- p + len
                         if ibEnabled () then
@@ -311,9 +380,18 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                                 let d = Array.zeroCreate<uint32> sz
                                 Buffer.BlockCopy(b, 0, d, 0, b.Length)
                                 ib <- Some (d, 0, vmid)
+                                let prevFault = faulted
                                 if not (runIb ()) then
                                     result <- Waiting 2000L
                                     stop <- true
+                                    nextRetry <- true
+                                elif not prevFault && faulted then
+                                    result <- Idle
+                                    stop <- true
+                            else
+                                faulted <- true
+                                ctx.Lint("sdma_ib_fault", $"{vmid}", $"SDMA0: IB read fault at 0x{a:x} ({sz} dw, vmid {vmid})")
+                retrying <- nextRetry
                 rptr <- (rptr + uint64 (p * 4)) % size
                 writeRptr ()
                 result
@@ -336,7 +414,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     override _.Reset() =
         runner.Cancel()
-        rptr <- 0UL; wptr <- 0UL; ib <- None; faulted <- false; fw.Clear()
+        rptr <- 0UL; wptr <- 0UL; ib <- None; faulted <- false; retrying <- false; fw.Clear()
         for a in Sdma0.SDMA0_UCODE_ADDR .. Sdma0.SDMA0_UCODE_ADDR + 0x1FF do r.Claim a
         r.Plain(Sdma0.SDMA0_POWER_CNTL, 0x4003C050u)
         r.Plain(Sdma0.SDMA0_F32_CNTL, 1u)                    // halted until the driver starts it
@@ -346,7 +424,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let idle = ib.IsNone && (size < 64UL || rptr % size = wptr % size)
             if idle then 0x46DEE567u else 0x46DEE566u)       // reset value of an idle SDMA (IDLE bit0)
         r.OnWrite(Sdma0.SDMA0_UCODE_DATA, fun a v -> r.[a] <- v; fw.Load())
-        r.OnWrite(Sdma0.SDMA0_GFX_RB_BASE, fun a v -> r.[a] <- v; rptr <- 0UL; faulted <- false)
+        r.OnWrite(Sdma0.SDMA0_GFX_RB_BASE, fun a v -> r.[a] <- v; rptr <- 0UL; faulted <- false; retrying <- false)
         r.OnWrite(Sdma0.SDMA0_GFX_RB_RPTR, fun a v ->
             r.[a] <- v
             if r.[Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE] &&& 1u <> 0u then rptr <- (rptr &&& 0xFFFFFFFF00000000UL) ||| uint64 v)
