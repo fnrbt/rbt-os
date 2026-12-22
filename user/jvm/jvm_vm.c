@@ -1235,16 +1235,17 @@ static jvm_status_t sb_ensure_cap(
 }
 
 /* Append bytes into a StringBuilder with strict JVM_MAX_STRINGBUILDER_CAP bound.
- * Caller must keep sb_ref (and src_str_ref if src_is_str != 0) live on the stack
+ * Caller must keep sb_ref (and src_obj_ref if src_is_obj != 0) live on the stack
  * so any GC triggered during buffer growth preserves both payloads.
+ * Supports src_obj_ref referencing a String or StringBuilder (including sb_ref == src_obj_ref).
  */
 static jvm_status_t sb_append_bytes(
     jvm_vm_t *vm,
     uint32_t sb_ref,
     const uint8_t *lit_bytes,
     uint32_t add_len,
-    int src_is_str,
-    uint32_t src_str_ref)
+    int src_is_obj,
+    uint32_t src_obj_ref)
 {
     if (add_len == 0U) {
         return JVM_OK;
@@ -1267,13 +1268,17 @@ static jvm_status_t sb_append_bytes(
         return JVM_ERR_VERIFY;
     }
     const uint8_t *src = lit_bytes;
-    if (src_is_str) {
-        jvm_obj_t *s_obj = get_obj(vm, src_str_ref);
-        if (s_obj == NULL || s_obj->kind != JVM_OBJ_STRING) {
+    if (src_is_obj) {
+        jvm_obj_t *s_obj = get_obj(vm, src_obj_ref);
+        if (s_obj == NULL ||
+            (s_obj->kind != JVM_OBJ_STRING && s_obj->kind != JVM_OBJ_STRINGBUILDER) ||
+            s_obj->data.bytes == NULL ||
+            add_len > s_obj->count) {
             return JVM_ERR_VERIFY;
         }
         src = s_obj->data.bytes;
     }
+    /* For self.append(self), add_len == old sb->count, so dst and src are disjoint. */
     jvm_memcpy(sb->data.bytes + sb->count, src, add_len);
     sb->count = needed;
     return JVM_OK;
@@ -2254,6 +2259,62 @@ static int mutf8_equals_ignore_case(
     return 1;
 }
 
+static int mutf8_region_matches(
+    const uint8_t *a,
+    uint32_t a_len,
+    int32_t toffset,
+    const uint8_t *b,
+    uint32_t b_len,
+    int32_t ooffset,
+    int32_t len,
+    int *out_match)
+{
+    if (toffset < 0 || ooffset < 0 || len < 0) {
+        *out_match = 0;
+        return 1;
+    }
+    uint32_t a_off = 0U;
+    uint32_t a_span = 0U;
+    if (!mutf8_substr_bytes(a, a_len, (uint32_t)toffset, (uint32_t)toffset, &a_off, &a_span)) {
+        if ((uint32_t)toffset > mutf8_utf16_len(a, a_len)) {
+            *out_match = 0;
+            return 1;
+        }
+        return 0;
+    }
+    uint32_t b_off = 0U;
+    uint32_t b_span = 0U;
+    if (!mutf8_substr_bytes(b, b_len, (uint32_t)ooffset, (uint32_t)ooffset, &b_off, &b_span)) {
+        if ((uint32_t)ooffset > mutf8_utf16_len(b, b_len)) {
+            *out_match = 0;
+            return 1;
+        }
+        return 0;
+    }
+    uint32_t pa = a_off;
+    uint32_t pb = b_off;
+    uint32_t rem = (uint32_t)len;
+    while (rem > 0U) {
+        if (pa >= a_len || pb >= b_len) {
+            *out_match = 0;
+            return 1;
+        }
+        uint16_t ca = 0U;
+        uint16_t cb = 0U;
+        if (!mutf8_decode_next(a, a_len, &pa, &ca) ||
+            !mutf8_decode_next(b, b_len, &pb, &cb)) {
+            return 0;
+        }
+        if (ca != cb) {
+            *out_match = 0;
+            return 1;
+        }
+        rem--;
+    }
+    *out_match = 1;
+    return 1;
+}
+
 static int mutf8_trim_bounds(
     const uint8_t *bytes,
     uint32_t len,
@@ -3029,6 +3090,86 @@ static int try_invoke_builtin_virtual(
             return 1;
         }
         if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
+            jvm_slice_eq_cstr(mn, mnl, "startsWith") &&
+            jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)Z")) {
+            jvm_val_t toff_v, pfx_v, self_v;
+            jvm_status_t rc = frame_pop(fr, &toff_v);
+            if (rc != JVM_OK ||
+                (rc = frame_pop(fr, &pfx_v)) != JVM_OK ||
+                (rc = frame_pop(fr, &self_v)) != JVM_OK) {
+                *out_rc = rc;
+                return 1;
+            }
+            if (toff_v.kind != JVM_VAL_INT || pfx_v.kind != JVM_VAL_REF) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (pfx_v.v.ref == 0U) {
+                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                return 1;
+            }
+            jvm_obj_t *pfx = get_obj(vm, pfx_v.v.ref);
+            if (pfx == NULL || pfx->kind != JVM_OBJ_STRING) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            uint32_t pfx_u16 = mutf8_utf16_len(pfx->data.bytes, pfx->count);
+            if (pfx_u16 > (uint32_t)INT32_MAX) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            int match = 0;
+            if (!mutf8_region_matches(
+                    obj->data.bytes, obj->count, toff_v.v.i,
+                    pfx->data.bytes, pfx->count, 0, (int32_t)pfx_u16,
+                    &match)) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            *out_rc = frame_push(fr, val_int(match));
+            return 1;
+        }
+        if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
+            jvm_slice_eq_cstr(mn, mnl, "regionMatches") &&
+            jvm_slice_eq_cstr(md, mdl, "(ILjava/lang/String;II)Z")) {
+            jvm_val_t len_v, ooff_v, other_v, toff_v, self_v;
+            jvm_status_t rc = frame_pop(fr, &len_v);
+            if (rc != JVM_OK ||
+                (rc = frame_pop(fr, &ooff_v)) != JVM_OK ||
+                (rc = frame_pop(fr, &other_v)) != JVM_OK ||
+                (rc = frame_pop(fr, &toff_v)) != JVM_OK ||
+                (rc = frame_pop(fr, &self_v)) != JVM_OK) {
+                *out_rc = rc;
+                return 1;
+            }
+            if (len_v.kind != JVM_VAL_INT ||
+                ooff_v.kind != JVM_VAL_INT ||
+                other_v.kind != JVM_VAL_REF ||
+                toff_v.kind != JVM_VAL_INT) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            if (other_v.v.ref == 0U) {
+                *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                return 1;
+            }
+            jvm_obj_t *other = get_obj(vm, other_v.v.ref);
+            if (other == NULL || other->kind != JVM_OBJ_STRING) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            int match = 0;
+            if (!mutf8_region_matches(
+                    obj->data.bytes, obj->count, toff_v.v.i,
+                    other->data.bytes, other->count, ooff_v.v.i,
+                    len_v.v.i, &match)) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            *out_rc = frame_push(fr, val_int(match));
+            return 1;
+        }
+        if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
             jvm_slice_eq_cstr(mn, mnl, "endsWith") &&
             jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)Z")) {
             jvm_val_t sfx_v, self_v;
@@ -3444,7 +3585,9 @@ static int try_invoke_builtin_virtual(
         }
         if (jvm_slice_eq_cstr(cn, cnl, "java/lang/StringBuilder") &&
             jvm_slice_eq_cstr(mn, mnl, "append") &&
-            jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)Ljava/lang/StringBuilder;")) {
+            (jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)Ljava/lang/StringBuilder;") ||
+             jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/CharSequence;)Ljava/lang/StringBuilder;"))) {
+            int is_cs = jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/CharSequence;)Ljava/lang/StringBuilder;");
             if (fr->sp < 2U) {
                 *out_rc = JVM_ERR_STACK_UNDERFLOW;
                 return 1;
@@ -3457,16 +3600,29 @@ static int try_invoke_builtin_virtual(
             }
             jvm_status_t rc;
             if (arg_v.v.ref == 0U) {
-                /* Per Java SE spec, StringBuilder.append((String)null) appends "null". */
+                /* Per Java SE spec, append((String/CharSequence)null) appends "null". */
                 rc = sb_append_bytes(vm, self_v.v.ref, (const uint8_t *)"null", 4U, 0, 0U);
             } else {
-                jvm_obj_t *s_obj = get_obj(vm, arg_v.v.ref);
-                if (s_obj == NULL || s_obj->kind != JVM_OBJ_STRING) {
+                jvm_obj_t *cs = get_obj(vm, arg_v.v.ref);
+                if (cs == NULL) {
                     *out_rc = JVM_ERR_VERIFY;
                     return 1;
                 }
-                /* Keep both self_v and arg_v on fr->stack across potential GC. */
-                rc = sb_append_bytes(vm, self_v.v.ref, NULL, s_obj->count, 1, arg_v.v.ref);
+                if (is_cs) {
+                    if (cs->kind != JVM_OBJ_STRING && cs->kind != JVM_OBJ_STRINGBUILDER) {
+                        if (obj_is_assignable_to(vm, cs, (const uint8_t *)"java/lang/CharSequence", 22U)) {
+                            *out_rc = JVM_ERR_UNSUPPORTED_OP;
+                        } else {
+                            *out_rc = JVM_ERR_VERIFY;
+                        }
+                        return 1;
+                    }
+                } else if (cs->kind != JVM_OBJ_STRING) {
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                /* Keep both self_v and arg_v on fr->stack across potential GC (also handles self.append(self)). */
+                rc = sb_append_bytes(vm, self_v.v.ref, NULL, cs->count, 1, arg_v.v.ref);
             }
             if (rc == JVM_ERR_OOM) {
                 fr->sp -= 2U;

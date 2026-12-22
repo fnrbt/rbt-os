@@ -2044,6 +2044,76 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 17: StringBuilder.append(CharSequence), String.startsWith(String,I), String.regionMatches(I,String,I,I) ===== */
+    {
+        static jvm_class_t c_w17, c_w17_bad;
+        CHECK(load_class(&vm, &c_w17, g_class_Wave17Test, sizeof(g_class_Wave17Test)) == 0,
+              "load Wave17Test");
+        CHECK(load_class(&vm, &c_w17_bad, g_class_Wave17BadOps, sizeof(g_class_Wave17BadOps)) == 0,
+              "load Wave17BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave17Test", "sbAppendCharSeqTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave17Test.sbAppendCharSeqTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave17Test", "stringStartsWithOffsetTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave17Test.stringStartsWithOffsetTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave17Test", "stringRegionMatchesTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave17Test.stringRegionMatchesTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave17Test", "wave17ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 31,
+              "Wave17Test.wave17ErrorsCaught() == 31");
+        rc = jvm_vm_invoke_static(&vm, "Wave17Test", "sbAppendDummyCharSeq", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNSUPPORTED_OP,
+              "Wave17Test.sbAppendDummyCharSeq() returns JVM_ERR_UNSUPPORTED_OP");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w17_bad_ops[] = {
+            { "sbAppendCsWithIntArg",          JVM_ERR_VERIFY },
+            { "sbAppendCsWithNonCsObj",        JVM_ERR_VERIFY },
+            { "stringStartsWithOffWithNonStr", JVM_ERR_VERIFY },
+            { "stringStartsWithOffWithObjOff", JVM_ERR_VERIFY },
+            { "stringRegionMatchesWithNonStr", JVM_ERR_VERIFY },
+            { "stringRegionMatchesWithObjLen", JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w17_bad_ops) / sizeof(w17_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave17BadOps", w17_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave17BadOps.%s rejected with %d",
+                     w17_bad_ops[i].name, (int)w17_bad_ops[i].want);
+            CHECK(rc == w17_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for StringBuilder.append(CharSequence) incl. self-alias, startsWith(S,I), regionMatches. */
+        size_t w17_cap = 16384U;
+        uint8_t *w17_buf = (uint8_t *)malloc(w17_cap);
+        CHECK(w17_buf != NULL, "malloc w17 gc stress arena");
+        if (w17_buf != NULL) {
+            static jvm_vm_t w17vm;
+            static jvm_class_t w17c;
+            CHECK(jvm_vm_init(&w17vm, w17_buf, w17_cap, NULL) == JVM_OK, "w17vm init");
+            CHECK(load_class(&w17vm, &w17c, g_class_Wave17Test, sizeof(g_class_Wave17Test)) == 0,
+                  "w17vm load Wave17Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w17vm, "Wave17Test", "wave17GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave17GcStress(300) == 45150");
+            CHECK(w17vm.gc_runs > 0U, "wave17GcStress triggered GC");
+            CHECK(w17vm.bytes_allocated > w17_cap, "wave17GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w17vm);
+            CHECK(w17vm.objs_used == 0U && w17vm.free_count == 0U &&
+                  w17vm.bytes_reclaimed == w17vm.bytes_allocated,
+                  "w17vm wave17GcStress reclaimed 100% of slots and payload bytes");
+            free(w17_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
