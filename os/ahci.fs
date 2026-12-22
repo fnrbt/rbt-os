@@ -165,6 +165,13 @@ let ahciLogicalSectorSize (w106: int) (wordsPerSec: int) : int =
         if wordsPerSec <= 0 || wordsPerSec > 0x3FFFFFFF then 0 else wordsPerSec * 2
     else 512
 
+// AHCI 1.3.1 §3.3.1/3.3.3: saved PxCLB (1024B) / PxFB (256B) DMA bases must be
+// non-zero, aligned to a power-of-two boundary, and free of full or torn all-ones reads.
+let ahciDmaBaseValid (addr: int64) (align: int64) : bool =
+    addr > 0L && align > 0L && (align &&& (align - 1L)) = 0L &&
+    not (isOnes32 (int addr)) && not (isOnes32 (int (addr >>> 32))) &&
+    (addr &&& (align - 1L)) = 0L
+
 // Command header slot 0 + FIS + one PRD. write: 1 = host->device
 let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (bytes: int<bytes>) (write: int) =
     let clb = ahGetPtr ps AP_CLB
@@ -438,8 +445,8 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
             ahSetDma ps AP_CTBA_DMA (dmaBufAt dma (bytesI64 pageBytes))
             regWrDmaHalves regs 0<regoff> (dmaBufDma dma)
             regWrDmaHalves regs 8<regoff> (dmaBufAt dma 1024L<bytes>)
-        portW ps 0x30<regoff> (-1)
-        portW ps 0x10<regoff> (-1)
+        if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)
+        if not (isOnes32 (portR ps 0x10<regoff>)) then portW ps 0x10<regoff> (-1)
         // FIS receive on, spin-up (staggered spin-up HBAs need SUD), power on
         let cmdInit = portR ps 0x18<regoff>
         let identified =
@@ -451,7 +458,7 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
                 let link = ahciPortWait ps 0x28<regoff> 0xF 3 1000000L<us>
                 if link = 0 then false
                 else
-                    portW ps 0x30<regoff> (-1)
+                    if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)
                     let ready = ahciPortWait ps 0x20<regoff> 0x88 0 10000000L<us>
                     let sigv = portR ps 0x24<regoff>
                     if ready = 0 then
@@ -463,20 +470,22 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
                         nl ()
                         false
                     else
-                        portW ps 0x10<regoff> (-1)
+                        if not (isOnes32 (portR ps 0x10<regoff>)) then portW ps 0x10<regoff> (-1)
                         if ahciPortStart ps = 0 then
                             ahciPortLog ps "port failed to start\n"
                             false
                         else
                             ahciIdentify ps test = 1
         let fifo = if identified && queued then ringCreate 64 else 0
-        if identified && (not queued || fifo <> 0) then
+        let ieCur = if identified && (not queued || fifo <> 0) then portR ps 0x14<regoff> else -1
+        if identified && (not queued || fifo <> 0) && not (isOnes32 ieCur) then
             portW ps 0x14<regoff> (ahciFatalIrqs ||| 0xF)
             ahSet ps AP_FIFO fifo
             ahSet ps AP_DESCRIPTORS (int dma)
             ahSet ps AP_PRESENT 1
             ps
         else
+            if fifo <> 0 then ringFree fifo
             if not (isOnes32 cmdInit) && ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unused port"
             if translated then ioDomainRevoke d (ioSlot (ahciPortSlot ps)) memPages
             dmaFree dma
@@ -888,9 +897,13 @@ let private ahciPowerStop (h: KPtr) (ps: KPtr) =
         let ctl = pciRd16 b msi
         if ctl <> 0xFFFF then pciWr16 b msi (ctl &&& ~~~1)
     ioStopMaster b
+    let clbRaw = regRd64Halves regs 0<regoff>
+    let fbRaw = regRd64Halves regs 8<regoff>
+    if not (ahciDmaBaseValid clbRaw 1024L) || not (ahciDmaBaseValid fbRaw 256L) then
+        kernelPanic "AHCI S3 invalid DMA base"
     { Port = ps
-      CommandList = dmaOfDevice (regRd64Halves regs 0<regoff>)
-      Fis = dmaOfDevice (regRd64Halves regs 8<regoff>) }
+      CommandList = dmaOfDevice clbRaw
+      Fis = dmaOfDevice fbRaw }
 
 let private ahciPowerRestore (h: KPtr) (saved: AhciSleepPort) =
     // PCI memory decode is restored by the BSP, with bus mastering still
@@ -910,6 +923,7 @@ let private ahciPowerRestore (h: KPtr) (saved: AhciSleepPort) =
     pciEnable b true false true
     if not (ahciRecover ps) || ahciIdentify ps false <> 1 then
         kernelPanic "AHCI S3 ATA disk revalidation failed"
+    if isOnes32 (portR ps 0x14<regoff>) then kernelPanic "AHCI S3 controller disconnected"
     portW ps 0x14<regoff> (ahciFatalIrqs ||| 0xF)
 
     let vec = ahGet h AH_VEC
@@ -978,9 +992,11 @@ let private ahciPowerIo (ps: KPtr) (irq: IrqWait) (grant: AhciPowerPort) op lba 
         elif lba < 0 || lba >= grant.GrantedSectors then BDEV_EBOUNDS
         else
             let addr = dmaOfKva (bufAddrPtr buf)
-            let write = if op = BDEV_WRITE then 1 else 0
-            ahciBuild ps (if write = 1 then 0x35 else 0x25) (int64 lba) 1 addr ahciSectorBytes write
-            0
+            if not (ahciPrdOk (dmaRaw addr) (int ahciSectorBytes) true) then BDEV_EINVAL
+            else
+                let write = if op = BDEV_WRITE then 1 else 0
+                ahciBuild ps (if write = 1 then 0x35 else 0x25) (int64 lba) 1 addr ahciSectorBytes write
+                0
     let result =
         if status <> 0 then status
         else

@@ -4154,5 +4154,173 @@ check "w26 sim: xhciControlXfer fails slot with XHCI_CC_GONE on invalid EP0 ring
     r1 = XHCI_CC_GONE && f1.Value &&
     r2 = CC_SUCCESS && not f2.Value)
 
+// ---- Wave 27: AHCI DMA base/S3/port-init/power-IO, NVMe MDTS/NS/CQ-DB, HDA STATESTS/stService/alloc, xHCI event-TRB/EpReady/run ----
+let private ahciDmaBaseValid (addr: int64) (align: int64) : bool =
+    addr > 0L && align > 0L && (align &&& (align - 1L)) = 0L &&
+    not (isOnes32 (int addr)) && not (isOnes32 (int (addr >>> 32))) &&
+    (addr &&& (align - 1L)) = 0L
+
+let private nvmeMaxTransferBytes (mpsMinShift: int) (mdts: int) (limit: int) : int =
+    if limit <= 0 || mpsMinShift < 0 || mpsMinShift > 15 || mdts < 0 then 0
+    elif mdts = 0 || mdts >= 20 - mpsMinShift then limit
+    else
+        let mx = 4096L <<< (mpsMinShift + mdts)
+        if mx > int64 limit then limit else int mx
+
+let private hdaStatestsMask (raw: int) (resetOk: bool) : int =
+    if not resetOk || raw = 0xFFFF || isOnes32 raw then 0 else raw &&& 0x7FFF
+
+let private xhciClsEventTrbIdx (ringValid: bool) (ringBase: int64) (evtPtr: int64) (ringSize: int) : int =
+    if not ringValid || ringBase <= 0L || ringSize <= 1 || evtPtr < ringBase then -1
+    else
+        let pos = evtPtr - ringBase
+        if pos >= int64 ((ringSize - 1) * 16) || (pos &&& 15L) <> 0L then -1
+        else int (pos >>> 4)
+
+check "w27 source sync: ahciDmaBaseValid helper and S3 PxCLB/PxFB validation" (
+    containsBlock "os/ahci.fs" """let ahciDmaBaseValid (addr: int64) (align: int64) : bool =
+    addr > 0L && align > 0L && (align &&& (align - 1L)) = 0L &&
+    not (isOnes32 (int addr)) && not (isOnes32 (int (addr >>> 32))) &&
+    (addr &&& (align - 1L)) = 0L""" &&
+    containsBlock "os/ahci.fs" "    let clbRaw = regRd64Halves regs 0<regoff>\n    let fbRaw = regRd64Halves regs 8<regoff>\n    if not (ahciDmaBaseValid clbRaw 1024L) || not (ahciDmaBaseValid fbRaw 256L) then\n        kernelPanic \"AHCI S3 invalid DMA base\"")
+
+check "w27 source sync: ahciPortInit, ahciPowerRestore, and ahciPowerIo guards" (
+    containsBlock "os/ahci.fs" "        if not (isOnes32 (portR ps 0x30<regoff>)) then portW ps 0x30<regoff> (-1)\n        if not (isOnes32 (portR ps 0x10<regoff>)) then portW ps 0x10<regoff> (-1)" &&
+    containsBlock "os/ahci.fs" "        let ieCur = if identified && (not queued || fifo <> 0) then portR ps 0x14<regoff> else -1\n        if identified && (not queued || fifo <> 0) && not (isOnes32 ieCur) then" &&
+    containsBlock "os/ahci.fs" "            if fifo <> 0 then ringFree fifo" &&
+    containsBlock "os/ahci.fs" "    if isOnes32 (portR ps 0x14<regoff>) then kernelPanic \"AHCI S3 controller disconnected\"" &&
+    containsBlock "os/ahci.fs" "            if not (ahciPrdOk (dmaRaw addr) (int ahciSectorBytes) true) then BDEV_EINVAL")
+
+check "w27 source sync: nvmeMaxTransferBytes, nvmeAddNs maxBlk, and nvmeReap CQ doorbell guard" (
+    containsBlock "os/nvme.fs" """let nvmeMaxTransferBytes (mpsMinShift: int) (mdts: int) (limit: int) : int =
+    if limit <= 0 || mpsMinShift < 0 || mpsMinShift > 15 || mdts < 0 then 0
+    elif mdts = 0 || mdts >= 20 - mpsMinShift then limit
+    else
+        let mx = 4096L <<< (mpsMinShift + mdts)
+        if mx > int64 limit then limit else int mx""" &&
+    containsBlock "os/nvme.fs" "        let maxB = nvmeMaxTransferBytes mpsMinShift mdts 131072\n        if mpsMinShift <> 0 || maxB <= 0 then" &&
+    containsBlock "os/nvme.fs" "            let maxBlk = ncGet c NC_MAXB / bs\n            if maxBlk <= 0 then" &&
+    containsBlock "os/nvme.fs" "        if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 1) (ncGet c NC_IOCQH)")
+
+check "w27 source sync: hdaStatestsMask, stService disconnect, and hdaInit dmaPagesTry" (
+    containsBlock "os/hda.fs" """let hdaStatestsMask (raw: int) (resetOk: bool) : int =
+    if not resetOk || raw = 0xFFFF || isOnes32 raw then 0 else raw &&& 0x7FFF""" &&
+    containsBlock "os/hda.fs" "                d.CodecMask <- hdaStatestsMask (hdaR16 d hdaStatests) true" &&
+    containsBlock "os/hda.fs" "        if st = 0xFF then\n            let draining = s = 0 && tg d 566 = 1\n            ts d (566 + s) 0\n            stStop d s |> ignore\n            if draining then pcmAck d.Client.Ack -19" &&
+    containsBlock "os/hda.fs" "    let corb = dmaPagesTry 1<pages>\n    let posBuf = dmaPagesTry 1<pages>")
+
+check "w27 source sync: xhciClsEventTrbIdx, usbClsCompleteEvent, usbClsEpReady, and xhciRun guards" (
+    containsBlock "os/xhci.fs" """let xhciClsEventTrbIdx (ringValid: bool) (ringBase: int64) (evtPtr: int64) (ringSize: int) : int =
+    if not ringValid || ringBase <= 0L || ringSize <= 1 || evtPtr < ringBase then -1
+    else
+        let pos = evtPtr - ringBase
+        if pos >= int64 ((ringSize - 1) * 16) || (pos &&& 15L) <> 0L then -1
+        else int (pos >>> 4)""" &&
+    containsBlock "os/xhci.fs" "                let trbIdx = xhciClsEventTrbIdx (dmaBufValid ring) (if dmaBufValid ring then dmaRaw (dmaBufDma ring) else 0L) evtPtr USB_CLS_RING_SIZE" &&
+    containsBlock "os/xhci.fs" "        if not (dmaBufValid ring) then ()\n        elif op = 14L || op = 17L then" &&
+    containsBlock "os/xhci.fs" "        elif not (dmaBufValid (usbCeRing hc slot dci)) then\n            xhciFailSlot hc slot\n            XHCI_CC_GONE" &&
+    containsBlock "os/xhci.fs" "    if isOnes32 (regRd32 op 0<regoff>) then false")
+
+check "w27 pure: ahciDmaBaseValid checks alignment, zero, and full/torn all-ones" (
+    ahciDmaBaseValid 0x100000L 1024L &&
+    ahciDmaBaseValid 0x100100L 256L &&
+    ahciDmaBaseValid 0x200000400L 1024L &&
+    not (ahciDmaBaseValid 0L 1024L) &&
+    not (ahciDmaBaseValid -1L 1024L) &&
+    not (ahciDmaBaseValid 0xFFFFFFFFL 256L) &&
+    not (ahciDmaBaseValid 0x00000002FFFFFFFFL 1024L) &&
+    not (ahciDmaBaseValid 0xFFFFFFFF00100000L 1024L) &&
+    not (ahciDmaBaseValid 0x100200L 1024L) &&
+    not (ahciDmaBaseValid 0x100080L 256L) &&
+    not (ahciDmaBaseValid 0x100000L 0L) &&
+    not (ahciDmaBaseValid 0x100000L 300L))
+
+check "w27 pure: nvmeMaxTransferBytes avoids shift overflow and validates inputs" (
+    nvmeMaxTransferBytes 0 0 131072 = 131072 &&
+    nvmeMaxTransferBytes 0 1 131072 = 8192 &&
+    nvmeMaxTransferBytes 0 4 131072 = 65536 &&
+    nvmeMaxTransferBytes 0 5 131072 = 131072 &&
+    nvmeMaxTransferBytes 0 255 131072 = 131072 &&
+    nvmeMaxTransferBytes 15 4 131072 = 131072 &&
+    nvmeMaxTransferBytes 15 100 131072 = 131072 &&
+    nvmeMaxTransferBytes 1 0 131072 = 131072 &&
+    nvmeMaxTransferBytes 1 1 131072 = 16384 &&
+    nvmeMaxTransferBytes -1 1 131072 = 0 &&
+    nvmeMaxTransferBytes 16 1 131072 = 0 &&
+    nvmeMaxTransferBytes 0 -1 131072 = 0 &&
+    nvmeMaxTransferBytes 0 1 0 = 0)
+
+check "w27 pure: hdaStatestsMask clears on reset failure, disconnect, and bit 15" (
+    hdaStatestsMask 0x0001 true = 0x0001 &&
+    hdaStatestsMask 0x8005 true = 0x0005 &&
+    hdaStatestsMask 0x7FFF true = 0x7FFF &&
+    hdaStatestsMask 0xFFFF true = 0 &&
+    hdaStatestsMask -1 true = 0 &&
+    hdaStatestsMask 0x0005 false = 0)
+
+check "w27 pure: xhciClsEventTrbIdx rejects invalid rings, zero base, wrap, misalignment, and link TRB" (
+    xhciClsEventTrbIdx true 0x200000L 0x200000L 256 = 0 &&
+    xhciClsEventTrbIdx true 0x200000L 0x200FE0L 256 = 254 &&
+    xhciClsEventTrbIdx true 0x200000L 0x200FF0L 256 = -1 &&
+    xhciClsEventTrbIdx true 0x200000L 0x200008L 256 = -1 &&
+    xhciClsEventTrbIdx true 0x200000L 0x1FFFF0L 256 = -1 &&
+    xhciClsEventTrbIdx true 0x200000L -1L 256 = -1 &&
+    xhciClsEventTrbIdx true 0L 0x10L 256 = -1 &&
+    xhciClsEventTrbIdx false 0x200000L 0x200000L 256 = -1 &&
+    xhciClsEventTrbIdx true 0x200000L 0x200000L 1 = -1 &&
+    xhciClsEventTrbIdx true 0x7FFFFFFFFFFFFF00L 0x7FFFFFFFFFFFFF10L 256 = 1)
+
+check "w27 sim: ahciPortInit frees fifo and returns null if PxIE reads all-ones" (
+    let simPortFinish (identified: bool) (queued: bool) (fifo: int) (ieCur: int) =
+        let ok = identified && (not queued || fifo <> 0) && not (isOnes32 ieCur)
+        if ok then struct (true, false)
+        else struct (false, fifo <> 0)
+    simPortFinish true true 7 -1 = struct (false, true) &&
+    simPortFinish true true 7 0 = struct (true, false) &&
+    simPortFinish true true 0 0 = struct (false, false) &&
+    simPortFinish true false 0 -1 = struct (false, false) &&
+    simPortFinish false true 0 0 = struct (false, false))
+
+check "w27 sim: nvmeIdCtrl and nvmeReap fail closed on torn MPSMIN or CFS" (
+    let simIdCtrl (cap: int64) (mdts: int) =
+        if nvmeCapDisconnected cap then -1
+        else
+            let shift = int ((cap >>> 48) &&& 0xFL)
+            let maxB = nvmeMaxTransferBytes shift mdts 131072
+            if shift <> 0 || maxB <= 0 then -2 else maxB
+    let simCqDb (n: int) (csts: int) = n > 0 && not (isOnes32 csts) && (csts &&& 2) = 0
+    simIdCtrl 0x00000000000103FFL 4 = 65536 &&
+    simIdCtrl 0x00010000000103FFL 4 = -2 &&
+    simIdCtrl 0x00000000FFFFFFFFL 4 = -1 &&
+    simCqDb 1 1 &&
+    not (simCqDb 0 1) &&
+    not (simCqDb 1 2) &&
+    not (simCqDb 1 -1))
+
+check "w27 sim: hda stService stops stream and acks drain on 0xFF sdSts" (
+    let simStSvc (sdSts: int) (draining: bool) =
+        if sdSts = 0xFF then struct (true, false, if draining then -19 else 0)
+        else struct (false, true, 0)
+    simStSvc 0xFF true = struct (true, false, -19) &&
+    simStSvc 0xFF false = struct (true, false, 0) &&
+    simStSvc 0x04 false = struct (false, true, 0))
+
+check "w27 sim: usbClsEpReady fails slot with XHCI_CC_GONE on invalid ring" (
+    let simEpReady (epCtxOk: bool) (ringValid: bool) (slotFailed: bool ref) =
+        if not epCtxOk then 19
+        elif not ringValid then
+            slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let f1 = ref false
+    let r1 = simEpReady true false f1
+    let f2 = ref false
+    let r2 = simEpReady true true f2
+    let f3 = ref false
+    let r3 = simEpReady false false f3
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = CC_SUCCESS && not f2.Value &&
+    r3 = 19 && not f3.Value)
+
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

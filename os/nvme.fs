@@ -121,6 +121,15 @@ let nvmeCstsFatal (st: int) : bool =
 let nvmeCapDisconnected (cap: int64) : bool =
     isOnes32 (int cap) || isOnes32 (int (cap >>> 32))
 
+// Overflow-safe max transfer bytes derived from CAP.MPSMIN shift and Identify MDTS.
+// Returns 0 on invalid limit, mpsMinShift (0..15), or negative mdts.
+let nvmeMaxTransferBytes (mpsMinShift: int) (mdts: int) (limit: int) : int =
+    if limit <= 0 || mpsMinShift < 0 || mpsMinShift > 15 || mdts < 0 then 0
+    elif mdts = 0 || mdts >= 20 - mpsMinShift then limit
+    else
+        let mx = 4096L <<< (mpsMinShift + mdts)
+        if mx > int64 limit then limit else int mx
+
 // CC transition check for disable: -1 = disconnected, 1 = clear CC.EN, 0 = already disabled
 let nvmeCcDisableAction (cc: int) : int =
     if isOnes32 cc then -1
@@ -332,28 +341,31 @@ let nvmeIdCtrl (c: KPtr) =
             0
         else
         let b = ncPtr c NC_IDBUF
-        kCopy (kAdd c NC_IDENTITY) b 64<bytes>
+        let mpsMinShift = int ((cap >>> 48) &&& 0xFL)
         let mdts = kRd8 b 77<bytes>
-        let mpsMin = 4096 <<< int ((cap >>> 48) &&& 0xFL)
-        let lim = 131072
-        let mx = if mdts = 0 || mdts >= 5 then lim else mpsMin <<< mdts
-        ncSet c NC_MAXB (if mx > lim then lim else mx)
-        ncSet c NC_NN (kRd32 b 516<bytes>)
-        ncSet c NC_VWC (kRd8 b 525<bytes> &&& 1)
-        nvmeLog c "model=\""
-        nvmePutAscii (kAdd b 24<bytes>) 40
-        putS "\" sn=\""
-        nvmePutAscii (kAdd b 4<bytes>) 20
-        putS "\" fw=\""
-        nvmePutAscii (kAdd b 64<bytes>) 8
-        putS "\" nn="
-        putd (ncGet c NC_NN)
-        putS " mdts="
-        putd mdts
-        putS " vwc="
-        putd (ncGet c NC_VWC)
-        nl ()
-        1
+        let maxB = nvmeMaxTransferBytes mpsMinShift mdts 131072
+        if mpsMinShift <> 0 || maxB <= 0 then
+            nvmeLog c "invalid page size or MDTS\n"
+            0
+        else
+            kCopy (kAdd c NC_IDENTITY) b 64<bytes>
+            ncSet c NC_MAXB maxB
+            ncSet c NC_NN (kRd32 b 516<bytes>)
+            ncSet c NC_VWC (kRd8 b 525<bytes> &&& 1)
+            nvmeLog c "model=\""
+            nvmePutAscii (kAdd b 24<bytes>) 40
+            putS "\" sn=\""
+            nvmePutAscii (kAdd b 4<bytes>) 20
+            putS "\" fw=\""
+            nvmePutAscii (kAdd b 64<bytes>) 8
+            putS "\" nn="
+            putd (ncGet c NC_NN)
+            putS " mdts="
+            putd mdts
+            putS " vwc="
+            putd (ncGet c NC_VWC)
+            nl ()
+            1
 
 // Number of Queues feature, then I/O CQ 1 + SQ 1
 let nvmeCreateIoQueues (c: KPtr) =
@@ -441,6 +453,11 @@ let nvmeAddNs (c: KPtr) (nsid: int) =
             putS " skipped (namespace table full)\n"
         else
             let maxBlk = ncGet c NC_MAXB / bs
+            if maxBlk <= 0 then
+                nvmeLog c "ns "
+                putd nsid
+                putS " skipped (max transfer smaller than block size)\n"
+            else
             let d = bdevRegister64 BDEV_NVME (ncGet c NC_RING) nsid bs nsze maxBlk (ncGet c NC_IDX) (ncGet c NC_VWC)
             if d >= 0 then
                 let count = ncGet c NC_NSCOUNT
@@ -1011,7 +1028,7 @@ let nvmeReap (c: KPtr) =
                 bdevComplete m (if st = 0 then 0 else 0x10000 ||| st)
                 n <- n + 1
     if n > 0 then
-        nvmeW32 c (nvmeCqDb c 1) (ncGet c NC_IOCQH)
+        if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 1) (ncGet c NC_IOCQH)
         ncSet c NC_DONE (ncGet c NC_DONE + n)
     n
 
