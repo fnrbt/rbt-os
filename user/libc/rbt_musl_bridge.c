@@ -426,6 +426,15 @@ static rbt_musl_state_t g_state = {
  * musl's TLS DTV while keeping all syscall instructions inside rbt_pal.o.
  * -------------------------------------------------------------------------- */
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+#ifdef RBT_PAL_USE_LIBC_ERRNO
+static inline uint64_t rbt_musl_save_fs8(void) { return 0ULL; }
+static inline int rbt_musl_restore_fs8_read_err(uint64_t saved) {
+    (void)saved;
+    int *ep = rbt_pal_errno();
+    return (ep != NULL && *ep > 0) ? *ep : EIO;
+}
+static inline void rbt_musl_restore_fs8(uint64_t saved) { (void)saved; }
+#else
 static inline uint64_t rbt_musl_save_fs8(void) {
     uint64_t v = 0ULL;
     if (g_state.fs_base != 0ULL) {
@@ -452,6 +461,7 @@ static inline void rbt_musl_restore_fs8(uint64_t saved) {
         __asm__ volatile("movq %0, %%fs:8" : : "r"(saved) : "memory");
     }
 }
+#endif
 #endif
 
 static inline long neg_err(int err) {

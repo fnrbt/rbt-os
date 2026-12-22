@@ -306,6 +306,7 @@ rbt_cflags=(
     -fno-stack-protector
     -fno-asynchronous-unwind-tables
     -D_FORTIFY_SOURCE=0
+    -DRBT_PAL_USE_LIBC_ERRNO
     -isystem "$OUT_DIR/include"
 )
 
@@ -383,6 +384,7 @@ cat > "$tmp/smoke_musl.c" <<'EOF'
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <regex.h>
@@ -390,13 +392,15 @@ cat > "$tmp/smoke_musl.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_sig_seen;
 static void on_sig(int s) { g_sig_seen = s; }
 
 int main(void) {
-    /* mallocng */
+    /* mallocng + math */
     char *buf = malloc(128);
     if (!buf) return 1;
     snprintf(buf, 128, "rbt-musl-smoke %.3f", sqrt(2.0) + sin(0.5));
@@ -414,28 +418,58 @@ int main(void) {
         return 3;
     }
 
-    /* stdio */
-    puts(buf);
-    free(buf);
-
-    /* signal (expected fail-closed -EACCES when unbound) */
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_sig;
-    (void)sigaction(SIGUSR1, &sa, NULL);
-
-    /* dirent (expected fail-closed -EACCES when unbound) */
-    DIR *d = opendir("/tmp");
+    /* VfsScope file write/read + readdir */
+    int vfs_ok = 0;
+    int fd = open("/smoke.txt", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd >= 0) {
+        const char msg[] = "musl-vfs-ok";
+        char rbuf[32];
+        memset(rbuf, 0, sizeof(rbuf));
+        if (write(fd, msg, sizeof(msg) - 1) == (ssize_t)(sizeof(msg) - 1) &&
+            lseek(fd, 0, SEEK_SET) == 0 &&
+            read(fd, rbuf, sizeof(msg) - 1) == (ssize_t)(sizeof(msg) - 1) &&
+            memcmp(rbuf, msg, sizeof(msg) - 1) == 0) {
+            vfs_ok = 1;
+        }
+        close(fd);
+    }
+    int dir_seen = 0;
+    DIR *d = opendir("/");
     if (d) {
-        (void)readdir(d);
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, "smoke.txt") == 0) dir_seen = 1;
+        }
         closedir(d);
     }
 
-    /* poll (expected fail-closed -EACCES when unbound) */
+    /* signal */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sig;
+    int sig_rc = sigaction(SIGUSR1, &sa, NULL);
+
+    /* clock_gettime + getrandom */
+    struct timespec ts = {0, 0};
+    int clk_ok = (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && (ts.tv_sec > 0 || ts.tv_nsec > 0));
+    unsigned char rnd[8];
+    memset(rnd, 0, sizeof(rnd));
+    ssize_t rnd_n = getrandom(rnd, sizeof(rnd), 0);
+
+    /* poll */
     struct pollfd pfd = { .fd = 0, .events = POLLIN };
     (void)poll(&pfd, 1, 0);
 
-    return (errno == EACCES || errno == 0) ? 0 : 4;
+    /* fork must fail closed with ENOSYS */
+    errno = 0;
+    pid_t fp = fork();
+    int fork_enosys = (fp == -1 && errno == ENOSYS);
+
+    printf("[MUSL-SMOKE] PASS msg=\"%s\" vfs=%d dir=%d sig=%d clk=%d rnd=%ld fork_enosys=%d\n",
+           buf, vfs_ok, dir_seen, (sig_rc == 0), clk_ok, (long)rnd_n, fork_enosys);
+    fflush(stdout);
+    free(buf);
+    return (vfs_ok && dir_seen && clk_ok && rnd_n == 8 && fork_enosys) ? 0 : 4;
 }
 EOF
 

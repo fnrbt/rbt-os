@@ -1,13 +1,17 @@
 /* Minimal freestanding x86-64 entry stub for musl 1.2.5 ring-3 guests on rbt-os.
  *
- * Constructs a minimal contiguous {argc, argv[], envp[], auxv[]} vector
- * (without relying on a Linux kernel-provided stack frame or %fs TLS), then
- * invokes musl's __libc_start_main(), which initializes TLS via
- * rbt_musl_syscall(SYS_arch_prctl, ARCH_SET_FS, ...), runs constructors, calls
- * main(), and exits via rbt_musl_syscall(SYS_exit_group, ...).
+ * Constructs a contiguous {argc, argv[], envp[], auxv[]} vector (without
+ * relying on a Linux kernel-provided stack frame or %fs TLS), then invokes
+ * musl's __libc_start_main(), which initializes TLS via
+ * rbt_musl_syscall(SYS_arch_prctl, ARCH_SET_FS, ...), runs _init() (which
+ * binds the default capability-scoped rbt_pal backend unless overridden by a
+ * strong rbt_musl_ring3_bind() symbol), calls main(), and exits via
+ * rbt_musl_syscall(SYS_exit_group, ...).
  */
 #include <stddef.h>
 #include <stdint.h>
+
+#include "rbt_musl_bridge.h"
 
 extern int main(int argc, char **argv, char **envp);
 extern int __libc_start_main(
@@ -18,7 +22,86 @@ extern int __libc_start_main(
     void (*fini_fn)(void),
     void (*ldso_fini_fn)(void));
 
-__attribute__((weak)) void _init(void) {}
+/* Override these weak definitions by linking a tiny args .o to pass custom
+ * argv (e.g. {"python3", "-I", "-S", "-c", "...", NULL}) to unmodified
+ * upstream binaries without patching their source code.
+ */
+__attribute__((weak)) const int rbt_musl_default_argc = 1;
+__attribute__((weak)) const char *const rbt_musl_default_argv[] = {
+    "rbt-guest",
+    NULL
+};
+
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+static rbt_posix_ctx_t        g_rbt_default_posix;
+static rbt_posix_sig_ctx_t    g_rbt_default_sig;
+static rbt_pal_vfs_adapter_t  g_rbt_default_vfs;
+static rbt_pal_log_sink_t     g_rbt_default_log;
+static int                    g_rbt_default_bound;
+#endif
+
+__attribute__((weak)) void rbt_musl_ring3_bind(void) {
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    if (g_rbt_default_bound) {
+        return;
+    }
+    const rbt_pal_backend_t *pal = rbt_pal_default_backend();
+    if (pal == NULL) {
+        return;
+    }
+    g_rbt_default_bound = 1;
+
+    g_rbt_default_log.pal = pal;
+    g_rbt_default_log.log_cap = RBT_PAL_LOG_CAP_DEFAULT;
+
+    rbt_posix_cfg_t pcfg;
+    pcfg.stdio_ops = rbt_pal_log_stdio_ops();
+    pcfg.stdio_user = &g_rbt_default_log;
+    pcfg.socket_ops = NULL;
+    pcfg.socket_user = NULL;
+    pcfg.clock_now_ns = rbt_pal_adapter_clock_now_ns;
+    pcfg.clock_user = (void *)pal;
+    pcfg.sleep_ns = NULL;
+    pcfg.sleep_user = NULL;
+    pcfg.spawn = NULL;
+    pcfg.spawn_user = NULL;
+
+    if (rbt_posix_init(&g_rbt_default_posix, &pcfg) == 0) {
+        (void)rbt_posix_attach_stdio(&g_rbt_default_posix, 0, RBT_O_RDONLY);
+        (void)rbt_posix_attach_stdio(&g_rbt_default_posix, 1, RBT_O_WRONLY);
+        (void)rbt_posix_attach_stdio(&g_rbt_default_posix, 2, RBT_O_WRONLY);
+        if (rbt_pal_vfs_adapter_init(&g_rbt_default_vfs, pal, RBT_PAL_VFS_CAP_DEFAULT) == 0) {
+            (void)rbt_posix_mount_pal_vfs(&g_rbt_default_posix, "/", false, &g_rbt_default_vfs);
+        }
+    }
+
+    rbt_posix_sig_cfg_t scfg;
+    scfg.pal = rbt_posix_sig_default_ops();
+    scfg.kernel_trampoline = NULL;
+    scfg.self_tid = 1;
+    scfg.auto_sigreturn = true;
+    (void)rbt_posix_sig_init(&g_rbt_default_sig, &scfg);
+
+    rbt_musl_bridge_cfg_t bcfg;
+    bcfg.posix = &g_rbt_default_posix;
+    bcfg.net = NULL;
+    bcfg.sig = &g_rbt_default_sig;
+    bcfg.pal = pal;
+    bcfg.mem = NULL;
+    bcfg.pid = 1;
+    bcfg.ppid = 0;
+    bcfg.tid = 1;
+    bcfg.uid = 1000U;
+    bcfg.gid = 1000U;
+    bcfg.umask = 022U;
+    rbt_musl_bridge_init(&bcfg);
+#endif
+}
+
+__attribute__((weak)) void _init(void) {
+    rbt_musl_ring3_bind();
+}
+
 __attribute__((weak)) void _fini(void) {}
 
 static unsigned char g_rbt_aux_random[16] = {
@@ -26,29 +109,42 @@ static unsigned char g_rbt_aux_random[16] = {
     0x31, 0x2e, 0x32, 0x2e, 0x35, 0x2d, 0x6f, 0x73
 };
 
-static long g_rbt_init_vec[17];
+#define RBT_MAX_INIT_ARGS 32
+static long g_rbt_init_vec[1 + RBT_MAX_INIT_ARGS + 1 + 1 + 14];
 
 void __attribute__((used, noreturn)) rbt_musl_crt_start(void) {
-    /* argc = 0, argv = { NULL }, envp = { NULL }, auxv = { AT_*, AT_NULL } */
-    g_rbt_init_vec[0] = 0L;                             /* argc */
-    g_rbt_init_vec[1] = 0L;                             /* argv[0] = NULL */
-    g_rbt_init_vec[2] = 0L;                             /* envp[0] = NULL */
-    g_rbt_init_vec[3] = 6L;                             /* AT_PAGESZ */
-    g_rbt_init_vec[4] = 4096L;
-    g_rbt_init_vec[5] = 11L;                            /* AT_UID */
-    g_rbt_init_vec[6] = 1000L;
-    g_rbt_init_vec[7] = 12L;                            /* AT_EUID */
-    g_rbt_init_vec[8] = 1000L;
-    g_rbt_init_vec[9] = 13L;                            /* AT_GID */
-    g_rbt_init_vec[10] = 1000L;
-    g_rbt_init_vec[11] = 14L;                           /* AT_EGID */
-    g_rbt_init_vec[12] = 1000L;
-    g_rbt_init_vec[13] = 25L;                           /* AT_RANDOM */
-    g_rbt_init_vec[14] = (long)(uintptr_t)g_rbt_aux_random;
-    g_rbt_init_vec[15] = 0L;                            /* AT_NULL */
-    g_rbt_init_vec[16] = 0L;
+    int argc = rbt_musl_default_argc;
+    if (argc < 0) {
+        argc = 0;
+    }
+    if (argc > RBT_MAX_INIT_ARGS) {
+        argc = RBT_MAX_INIT_ARGS;
+    }
 
-    __libc_start_main(main, 0, (char **)&g_rbt_init_vec[1], _init, _fini, NULL);
+    size_t k = 0U;
+    g_rbt_init_vec[k++] = (long)argc;
+    char **argv_ptr = (char **)&g_rbt_init_vec[k];
+    for (int i = 0; i < argc; i++) {
+        g_rbt_init_vec[k++] = (long)(uintptr_t)rbt_musl_default_argv[i];
+    }
+    g_rbt_init_vec[k++] = 0L;                           /* argv[argc] = NULL */
+    g_rbt_init_vec[k++] = 0L;                           /* envp[0] = NULL */
+    g_rbt_init_vec[k++] = 6L;                           /* AT_PAGESZ */
+    g_rbt_init_vec[k++] = 4096L;
+    g_rbt_init_vec[k++] = 11L;                          /* AT_UID */
+    g_rbt_init_vec[k++] = 1000L;
+    g_rbt_init_vec[k++] = 12L;                          /* AT_EUID */
+    g_rbt_init_vec[k++] = 1000L;
+    g_rbt_init_vec[k++] = 13L;                          /* AT_GID */
+    g_rbt_init_vec[k++] = 1000L;
+    g_rbt_init_vec[k++] = 14L;                          /* AT_EGID */
+    g_rbt_init_vec[k++] = 1000L;
+    g_rbt_init_vec[k++] = 25L;                          /* AT_RANDOM */
+    g_rbt_init_vec[k++] = (long)(uintptr_t)g_rbt_aux_random;
+    g_rbt_init_vec[k++] = 0L;                           /* AT_NULL */
+    g_rbt_init_vec[k++] = 0L;
+
+    __libc_start_main(main, argc, argv_ptr, _init, _fini, NULL);
     for (;;) {
         __asm__ volatile("ud2");
     }

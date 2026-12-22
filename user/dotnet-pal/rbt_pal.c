@@ -60,6 +60,17 @@ rbt_pal_tls_t *rbt_pal_current_tls(void) {
     return tls;
 }
 
+#ifdef RBT_PAL_USE_LIBC_ERRNO
+extern int *__errno_location(void);
+
+int *rbt_pal_errno(void) {
+    return __errno_location();
+}
+
+static inline void rbt_set_errno(int err) {
+    *__errno_location() = err;
+}
+#else
 /* Read the thread-local errno pointer via `%fs:0` (SysV TLS self-pointer). */
 int *rbt_pal_errno(void) {
     return (int *)&rbt_pal_current_tls()->err;
@@ -68,6 +79,7 @@ int *rbt_pal_errno(void) {
 static inline void rbt_set_errno(int err) {
     __asm__ volatile("movl %0, %%fs:8" : : "r"(err) : "memory");
 }
+#endif
 
 static inline int rbt_is_valid_prot(uint32_t prot) {
     return prot <= RBT_PROT_EXECREAD;
