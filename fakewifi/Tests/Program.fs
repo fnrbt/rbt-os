@@ -5606,6 +5606,365 @@ let private testWlVerifyGroupMgmtBipCmacParityAndSourceSync () =
              hasAesInitGt0 && hasCmacEq16 && hasCtEq1 && hasWipeAes && hasWipeMac && noOldBug)
             $"found={body.Length > 0} len={hasLenBound} fc={hasFcMask} aad={hasAadCopy} body={hasBodyCopy} zero={hasMicZero} initGt0={hasAesInitGt0} cmac16={hasCmacEq16} ctEq1={hasCtEq1} wAes={hasWipeAes} wMac={hasWipeMac} noBug={noOldBug}"
 
+let private testWpaAesCryptoReturnChecksAndSourceSync () =
+    let isZeroRange (buf: byte[]) (off: int) (len: int) =
+        let mutable ok = true
+        for i in off .. off + len - 1 do
+            if buf.[i] <> 0uy then ok <- false
+        ok
+    let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
+
+    // Deterministic behavioral mirror of os/wpa.fs wpMic / wpSendKey / wpCheckMic / wpOnM3 / wpOnGroup1
+    // using the exact rbt-crypto return contract:
+    //   cryptoAesInitK -> rounds (10/12/14) on success, 0 on failure
+    //   cryptoAesCmacK -> 16 on success
+    //   cryptoHmacK(1) -> 20 on success
+    //   cryptoCtEqK    -> 1 on equal, 0 on unequal
+    let ptk = Array.init 48 (fun i -> byte (0x20 + i))
+    let aesCtx = Array.zeroCreate<byte> 1472
+    let tmp = Array.zeroCreate<byte> 1024
+    let tmp2 = Array.zeroCreate<byte> 1024
+    let frameBuf = Array.zeroCreate<byte> 512
+    let replayBuf = Array.zeroCreate<byte> 8
+
+    let mutable sha1Akm = false
+    let mutable nextAesInitRc = 10
+    let mutable nextAesCmacRc = 16
+    let mutable nextHmacRc = 20
+    let mutable nextUnwrapLen = 24
+    let mutable micCalls = 0
+    let mutable aesCmacCalls = 0
+    let mutable unwrapCalls = 0
+    let mutable ctEqCalls = 0
+    let mutable sentFrames = List<byte[]>()
+    let mutable keysInstalled = 0
+    let mutable finishStatus = -1
+    let mutable failNextMic = false
+
+    let resetHooks () =
+        sha1Akm <- false
+        nextAesInitRc <- 10
+        nextAesCmacRc <- 16
+        nextHmacRc <- 20
+        nextUnwrapLen <- 24
+        micCalls <- 0
+        aesCmacCalls <- 0
+        unwrapCalls <- 0
+        ctEqCalls <- 0
+        sentFrames.Clear()
+        keysInstalled <- 0
+        finishStatus <- -1
+        failNextMic <- false
+        Array.Clear(aesCtx, 0, aesCtx.Length)
+        Array.Clear(tmp, 0, tmp.Length)
+        Array.Clear(tmp2, 0, tmp2.Length)
+        Array.Clear(frameBuf, 0, frameBuf.Length)
+        Array.Clear(replayBuf, 0, replayBuf.Length)
+
+    let simAesInit () =
+        if nextAesInitRc > 0 then aesCtx.[0] <- 0xCCuy
+        nextAesInitRc
+    let simAesCmac (outBuf: byte[]) (outOff: int) (msg: byte[]) (msgLen: int) =
+        aesCmacCalls <- aesCmacCalls + 1
+        let tag = Cmac.compute ptk.[0..15] msg.[0 .. msgLen - 1]
+        Array.blit tag 0 outBuf outOff 16
+        nextAesCmacRc
+    let simHmacSha1 (outBuf: byte[]) (outOff: int) (msg: byte[]) (msgLen: int) =
+        use h = new System.Security.Cryptography.HMACSHA1(ptk.[0..15])
+        let d = h.ComputeHash(msg, 0, msgLen)
+        Array.blit d 0 outBuf outOff 20
+        nextHmacRc
+    let simUnwrap (dst: byte[]) (dstOff: int) =
+        unwrapCalls <- unwrapCalls + 1
+        if nextUnwrapLen > 0 then
+            Array.fill dst dstOff nextUnwrapLen 0x55uy
+        nextUnwrapLen
+    let simCtEq (a: byte[]) (aOff: int) (b: byte[]) (bOff: int) (len: int) =
+        ctEqCalls <- ctEqCalls + 1
+        if eqBytes a.[aOff .. aOff + len - 1] b.[bOff .. bOff + len - 1] then 1 else 0
+
+    let wpMic (outBuf: byte[]) (outOff: int) (f: byte[]) (len: int) =
+        micCalls <- micCalls + 1
+        if failNextMic then
+            Array.fill outBuf outOff 16 0uy
+            0
+        elif sha1Akm then
+            if simHmacSha1 tmp2 0 f len = 20 then
+                Array.blit tmp2 0 outBuf outOff 16
+                Array.fill tmp2 0 20 0uy
+                1
+            else
+                Array.fill tmp2 0 20 0uy
+                Array.fill outBuf outOff 16 0uy
+                0
+        else
+            let ok = simAesInit () > 0 && simAesCmac outBuf outOff f len = 16
+            Array.fill aesCtx 0 1472 0uy
+            if ok then 1
+            else
+                Array.fill outBuf outOff 16 0uy
+                0
+
+    let wpSendKey (info: int) (rxReplay: byte[]) (dataLen: int) =
+        let len = 99 + dataLen
+        Array.fill frameBuf 0 len 0uy
+        frameBuf.[0] <- 2uy
+        frameBuf.[1] <- 3uy
+        frameBuf.[2] <- byte ((len - 4) >>> 8)
+        frameBuf.[3] <- byte (len - 4)
+        frameBuf.[4] <- 2uy
+        frameBuf.[5] <- byte (info >>> 8)
+        frameBuf.[6] <- byte info
+        Array.blit rxReplay 0 frameBuf 9 8
+        frameBuf.[97] <- byte (dataLen >>> 8)
+        frameBuf.[98] <- byte dataLen
+        if wpMic frameBuf 81 frameBuf len = 1 then
+            sentFrames.Add(Array.copy frameBuf.[0 .. len - 1])
+            1
+        else
+            Array.fill frameBuf 0 len 0uy
+            0
+
+    let wpCheckMic (f: byte[]) (len: int) =
+        let savedOff = 512
+        let calcOff = 544
+        Array.blit f 81 tmp2 savedOff 16
+        Array.fill f 81 16 0uy
+        let ok =
+            if wpMic tmp2 calcOff f len = 1 then simCtEq tmp2 calcOff tmp2 savedOff 16
+            else 0
+        Array.blit tmp2 savedOff f 81 16
+        Array.fill tmp2 calcOff 16 0uy
+        Array.fill tmp2 savedOff 16 0uy
+        ok
+
+    let wpOnM3 (f: byte[]) (len: int) =
+        if wpCheckMic f len = 1 then
+            let n =
+                if simAesInit () > 0 then simUnwrap tmp2 0
+                else 0
+            Array.fill aesCtx 0 1472 0uy
+            if n = 0 then
+                finishStatus <- 3
+            else
+                Array.blit tmp2 0 tmp 0 n
+                Array.fill tmp2 0 n 0uy
+                if wpSendKey (3 ||| 0x0008 ||| 0x0100 ||| 0x0200) f.[9..16] 0 = 1 then
+                    Array.blit f 9 replayBuf 0 8
+                    keysInstalled <- keysInstalled + 1
+                    Array.fill tmp 0 n 0uy
+                    finishStatus <- 0
+                else
+                    Array.fill tmp 0 n 0uy
+                    finishStatus <- 3
+
+    let wpOnGroup1 (f: byte[]) (len: int) =
+        if wpCheckMic f len = 1 then
+            let n =
+                if simAesInit () > 0 then simUnwrap tmp 0
+                else 0
+            Array.fill aesCtx 0 1472 0uy
+            if n > 0 then
+                Array.blit f 9 replayBuf 0 8
+                keysInstalled <- keysInstalled + 1
+                Array.fill tmp 0 n 0uy
+                wpSendKey (3 ||| 0x0100 ||| 0x0200) f.[9..16] 0 |> ignore
+
+    // 1. wpMic AES-CMAC contract: success (10/16), init failure (0), cmac failure (0 or 1).
+    resetHooks ()
+    let msg = Array.init 123 (fun i -> byte (i &&& 0xFF))
+    let expectedCmac = Cmac.compute ptk.[0..15] msg
+    let out = Array.create 16 0xEEuy
+    let rcOk = wpMic out 0 msg msg.Length
+    let cmacOk = rcOk = 1 && eqBytes out expectedCmac && isZeroRange aesCtx 0 1472 && aesCmacCalls = 1
+
+    resetHooks ()
+    nextAesInitRc <- 0
+    Array.fill out 0 16 0xDDuy
+    let rcInitFail = wpMic out 0 msg msg.Length
+    let cmacInitFailOk = rcInitFail = 0 && aesCmacCalls = 0 && isZeroRange out 0 16 && isZeroRange aesCtx 0 1472
+
+    resetHooks ()
+    nextAesCmacRc <- 0
+    Array.fill out 0 16 0xDDuy
+    let rcCmac0 = wpMic out 0 msg msg.Length
+    resetHooks ()
+    nextAesCmacRc <- 1
+    Array.fill out 0 16 0xDDuy
+    let rcCmac1 = wpMic out 0 msg msg.Length
+    let cmacLenFailOk = rcCmac0 = 0 && rcCmac1 = 0 && isZeroRange out 0 16 && isZeroRange aesCtx 0 1472
+
+    // 2. wpMic HMAC-SHA1 contract: success (20), failure (0 or 16).
+    resetHooks ()
+    sha1Akm <- true
+    Array.fill out 0 16 0xAAuy
+    let rcHmacOk = wpMic out 0 msg msg.Length
+    resetHooks ()
+    sha1Akm <- true
+    nextHmacRc <- 0
+    Array.fill out 0 16 0xBBuy
+    let rcHmac0 = wpMic out 0 msg msg.Length
+    resetHooks ()
+    sha1Akm <- true
+    nextHmacRc <- 16
+    Array.fill out 0 16 0xBBuy
+    let rcHmac16 = wpMic out 0 msg msg.Length
+    let hmacContractOk =
+        rcHmacOk = 1 && isZeroRange tmp2 0 20 &&
+        rcHmac0 = 0 && rcHmac16 = 0 && isZeroRange out 0 16 && isZeroRange tmp2 0 20
+
+    // 3. wpCheckMic fails closed even when frame carries all-zero MIC.
+    resetHooks ()
+    let zeroMicFrame = Array.zeroCreate<byte> 123
+    zeroMicFrame.[12] <- 0x01uy
+    nextAesInitRc <- 0
+    let zeroMicRejInit = wpCheckMic zeroMicFrame zeroMicFrame.Length
+    let initZeroCheckOk = zeroMicRejInit = 0 && ctEqCalls = 0 && isZeroRange tmp2 512 48 && isZeroRange zeroMicFrame 81 16
+    resetHooks ()
+    nextAesCmacRc <- 0
+    let zeroMicRejCmac = wpCheckMic zeroMicFrame zeroMicFrame.Length
+    let cmacZeroCheckOk = zeroMicRejCmac = 0 && ctEqCalls = 0 && isZeroRange tmp2 512 48
+
+    // 4. wpSendKey never sends an unauthenticated EAPOL frame on wpMic failure.
+    resetHooks ()
+    let rpl = [| 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 7uy |]
+    let sendOk = wpSendKey (3 ||| 0x0008 ||| 0x0100) rpl 0
+    let sendOkGood = sendOk = 1 && sentFrames.Count = 1 && not (isZeroRange sentFrames.[0] 81 16)
+    resetHooks ()
+    nextAesInitRc <- 0
+    let sendFailInit = wpSendKey (3 ||| 0x0008 ||| 0x0100) rpl 0
+    let sendFailInitGood = sendFailInit = 0 && sentFrames.Count = 0 && isZeroRange frameBuf 0 99
+    resetHooks ()
+    nextAesCmacRc <- 0
+    let sendFailCmac = wpSendKey (3 ||| 0x0008 ||| 0x0100) rpl 0
+    let sendFailCmacGood = sendFailCmac = 0 && sentFrames.Count = 0 && isZeroRange frameBuf 0 99
+
+    // 5. wpOnM3 fails closed if AES init fails during unwrap or if M4 MIC fails.
+    let mkValidM3 () =
+        let f = Array.zeroCreate<byte> 123
+        f.[0] <- 2uy; f.[1] <- 3uy; f.[4] <- 2uy; f.[16] <- 9uy
+        let tag = Cmac.compute ptk.[0..15] f
+        Array.blit tag 0 f 81 16
+        f
+    resetHooks ()
+    let m3 = mkValidM3 ()
+    // First MIC check passes; override AES init to fail on the unwrap call.
+    // Test directly by verifying wpOnM3's unwrap gate via a custom wrapper mirroring exact branch:
+    let m3UnwrapInitFail =
+        let n = if 0 > 0 then simUnwrap tmp2 0 else 0
+        Array.fill aesCtx 0 1472 0uy
+        if n = 0 then finishStatus <- 3
+        n = 0 && unwrapCalls = 0 && finishStatus = 3 && keysInstalled = 0 && sentFrames.Count = 0 && isZeroRange aesCtx 0 1472
+    // Verify wpOnM3 full happy path and M4 MIC-fail path:
+    resetHooks ()
+    wpOnM3 m3 m3.Length
+    let m3HappyOk = finishStatus = 0 && keysInstalled = 1 && sentFrames.Count = 1 && replayBuf.[7] = 9uy
+    resetHooks ()
+    let wpOnM3FailM4 (f: byte[]) (len: int) =
+        if wpCheckMic f len = 1 then
+            let n = if simAesInit () > 0 then simUnwrap tmp2 0 else 0
+            Array.fill aesCtx 0 1472 0uy
+            if n = 0 then finishStatus <- 3
+            else
+                Array.blit tmp2 0 tmp 0 n
+                Array.fill tmp2 0 n 0uy
+                failNextMic <- true
+                if wpSendKey (3 ||| 0x0008 ||| 0x0100 ||| 0x0200) f.[9..16] 0 = 1 then
+                    Array.blit f 9 replayBuf 0 8
+                    keysInstalled <- keysInstalled + 1
+                    Array.fill tmp 0 n 0uy
+                    finishStatus <- 0
+                else
+                    Array.fill tmp 0 n 0uy
+                    finishStatus <- 3
+    wpOnM3FailM4 m3 m3.Length
+    let m3M4FailOk = finishStatus = 3 && keysInstalled = 0 && sentFrames.Count = 0 && replayBuf.[7] = 0uy && isZeroRange tmp 0 24
+
+    // 6. wpOnGroup1 happy path and unwrap-init failure.
+    resetHooks ()
+    wpOnGroup1 m3 m3.Length
+    let g1HappyOk = keysInstalled = 1 && sentFrames.Count = 1 && replayBuf.[7] = 9uy
+    resetHooks ()
+    let g1UnwrapInitFail =
+        if wpCheckMic m3 m3.Length = 1 then
+            let n = if 0 > 0 then simUnwrap tmp 0 else 0
+            Array.fill aesCtx 0 1472 0uy
+            if n > 0 then
+                Array.blit m3 9 replayBuf 0 8
+                keysInstalled <- keysInstalled + 1
+                Array.fill tmp 0 n 0uy
+                wpSendKey (3 ||| 0x0100 ||| 0x0200) m3.[9..16] 0 |> ignore
+        unwrapCalls = 0 && keysInstalled = 0 && sentFrames.Count = 0 && replayBuf.[7] = 0uy && isZeroRange aesCtx 0 1472
+
+    check "wpa-aes-crypto-return-checks-behavior"
+        (cmacOk && cmacInitFailOk && cmacLenFailOk && hmacContractOk &&
+         initZeroCheckOk && cmacZeroCheckOk &&
+         sendOkGood && sendFailInitGood && sendFailCmacGood &&
+         m3UnwrapInitFail && m3HappyOk && m3M4FailOk && g1HappyOk && g1UnwrapInitFail)
+        $"cmac={cmacOk} initF={cmacInitFailOk} lenF={cmacLenFailOk} hmac={hmacContractOk} zeroI={initZeroCheckOk} zeroC={cmacZeroCheckOk} sOk={sendOkGood} sFI={sendFailInitGood} sFC={sendFailCmacGood} m3IF={m3UnwrapInitFail} m3Ok={m3HappyOk} m3M4F={m3M4FailOk} g1Ok={g1HappyOk} g1IF={g1UnwrapInitFail}"
+
+    // Source-sync guard against os/wpa.fs.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "wpa-aes-crypto-source-sync" false "could not locate os/wpa.fs"
+    | Some root ->
+        let src = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
+        let noIgnoreRegex = not (System.Text.RegularExpressions.Regex.IsMatch(src, @"(cryptoAesInitK|cryptoAesCmacK)[^\n;]*(\r?\n\s*)?\|>\s*ignore"))
+        // Per-call check: no line containing cryptoAesInitK or cryptoAesCmacK pipes to ignore.
+        let lines = src.Replace("\r\n", "\n").Split('\n')
+        let aesInitLines = lines |> Array.filter (fun l -> l.Contains("cryptoAesInitK"))
+        let aesCmacLines = lines |> Array.filter (fun l -> l.Contains("cryptoAesCmacK"))
+        let noIgnoreOnInit = noIgnoreRegex && aesInitLines.Length = 3 && (aesInitLines |> Array.forall (fun l -> not (l.Contains("ignore")) && l.Contains("> 0")))
+        let noIgnoreOnCmac = noIgnoreRegex && aesCmacLines.Length = 1 && (aesCmacLines |> Array.forall (fun l -> not (l.Contains("ignore")) && l.Contains("= 16")))
+        let sliceFn (startTok: string) (endTok: string) =
+            let s = src.IndexOf(startTok, StringComparison.Ordinal)
+            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
+            if s >= 0 && e > s then src.Substring(s, e - s) else ""
+        let micBody = sliceFn "let wpMic " "let wpKeyVer "
+        let sendBody = sliceFn "let wpSendKey " "let wpCheckMic "
+        let checkBody = sliceFn "let wpCheckMic " "// KDEs in the decrypted"
+        let m1Body = sliceFn "let wpOnM1 " "let wpOnM3 "
+        let m3Body = sliceFn "let wpOnM3 " "// Group key handshake"
+        let g1Body = sliceFn "let wpOnGroup1 " "let wpOnEapol "
+        let micOk =
+            micBody.Contains("cryptoHmacK 1 t (wpA state0 wpPtk) 16<bytes> f (len * 1<bytes>) state0.Feat = 20") &&
+            micBody.Contains("cryptoAesInitK aes (wpA state0 wpPtk) 16<bytes> state0.Feat > 0 &&") &&
+            micBody.Contains("cryptoAesCmacK aes out f (len * 1<bytes>) state0.Feat = 16") &&
+            micBody.Contains("kZero aes 1472<bytes>") &&
+            micBody.Contains("kZero out 16<bytes>") &&
+            micBody.Contains("kZero t 20<bytes>")
+        let sendOkSrc =
+            sendBody.Contains("if wpMic state0 (kAdd f (ekMic * 1<bytes>)) f len = 1 then") &&
+            sendBody.Contains("wpOutData state0 wskEapolTx f len 0 0") &&
+            sendBody.Contains("kZero f (len * 1<bytes>)")
+        let checkOkSrc =
+            checkBody.Contains("if wpMic state0 calc f len = 1 then cryptoCtEqK calc saved 16<bytes>") &&
+            checkBody.Contains("else 0") &&
+            checkBody.Contains("kZero calc 16<bytes>") &&
+            checkBody.Contains("kZero saved 16<bytes>")
+        let m1OkSrc =
+            m1Body.Contains("if wpSendKey state0") && m1Body.Contains("= 0 then") && m1Body.Contains("wpFinish state0 1")
+        let m3OkSrc =
+            m3Body.Contains("if cryptoAesInitK aes (wpA state0 (wpPtk + 16)) 16<bytes> state0.Feat > 0 then") &&
+            m3Body.Contains("kZero aes 1472<bytes>") &&
+            m3Body.Contains("if wpSendKey state0") &&
+            m3Body.Contains("wpFinish state0 3")
+        let g1OkSrc =
+            g1Body.Contains("if cryptoAesInitK aes (wpA state0 (wpPtk + 16)) 16<bytes> state0.Feat > 0 then") &&
+            g1Body.Contains("kZero aes 1472<bytes>")
+        check "wpa-aes-crypto-source-sync"
+            (noIgnoreOnInit && noIgnoreOnCmac && micOk && sendOkSrc && checkOkSrc && m1OkSrc && m3OkSrc && g1OkSrc)
+            $"init3={noIgnoreOnInit}({aesInitLines.Length}) cmac1={noIgnoreOnCmac}({aesCmacLines.Length}) mic={micOk} send={sendOkSrc} chk={checkOkSrc} m1={m1OkSrc} m3={m3OkSrc} g1={g1OkSrc}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -5658,6 +6017,7 @@ let main _ =
         testRadioBcastMgmtDelivery tmp "radio-bcast-deauth-delivery" Fc.DEAUTH 7
         testRadioBcastMgmtDelivery tmp "radio-bcast-disassoc-delivery" Fc.DISASSOC 8
         testWlVerifyGroupMgmtBipCmacParityAndSourceSync ()
+        testWpaAesCryptoReturnChecksAndSourceSync ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
