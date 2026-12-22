@@ -412,7 +412,7 @@ let mtRxMgmt (state0: MtState) (f: KPtr) (flen: int) (band: int) (chan: int) (rs
             wfSend state0.Ports.Events h |> ignore
 
 // 802.3 frame (translated by hardware, or converted by us) to wlan (EAPOL) / the stack
-let mtRxEth (state0: MtState) (e: KPtr) (elen: int) =
+let mtRxEth (state0: MtState) (e: KPtr) (elen: int) (dec: int) =
     let et = if elen >= 14 then rd16be (kAdd e 12<bytes>) else -1
     if et = 0x888E && state0.StationAttached then
         let h = wfMsgAlloc wfkRxEapol elen
@@ -421,6 +421,7 @@ let mtRxEth (state0: MtState) (e: KPtr) (elen: int) =
             let mutable m = kStruct<WfEapol> (wfBody h)
             m.len <- elen
             wfSend state0.Ports.Events h |> ignore
+    elif state0.Ptk = 1 && dec = 0 then state0.RxDrop <- state0.RxDrop + 1
     elif et >= 0 && state0.Port = 1 && state0.NdRx <> 0 && elen <= 1518 then
         let h = ndBufAlloc ()
         if h > 0 then
@@ -444,7 +445,7 @@ let mtRxData80211 (state0: MtState) (f: KPtr) (flen: int) (dec: int) =
                 kCopy e (kAdd f 4<bytes>) 6<bytes>
                 kCopy (kAdd e 6<bytes>) (kAdd f 16<bytes>) 6<bytes>
                 kCopy (kAdd e 12<bytes>) (kAdd p 6<bytes>) ((plen - 6) * 1<bytes>)
-                mtRxEth state0 e (14 + plen - 8)
+                mtRxEth state0 e (14 + plen - 8) dec
 
 let mtOnRxFrame (state0: MtState) (b: KPtr) (len: int) =
     let d1 = kRd32 b 4<bytes>
@@ -467,7 +468,7 @@ let mtOnRxFrame (state0: MtState) (b: KPtr) (len: int) =
     let flen = len - o
     state0.RxPkts <- state0.RxPkts + 1
     if flen > 0 then
-        if (d2 &&& (1 <<< 13)) <> 0 then mtRxEth state0 f flen
+        if (d2 &&& (1 <<< 13)) <> 0 then mtRxEth state0 f flen dec
         elif flen >= 24 then
             let ftype = (kRd8 f 0<bytes> >>> 2) &&& 3
             if ftype = 0 then mtRxMgmt state0 f flen band chan rssi dec
