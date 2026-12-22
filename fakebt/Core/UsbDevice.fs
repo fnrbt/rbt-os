@@ -44,6 +44,7 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
     let clearScoRx () =
         scoq.Clear()
         scoHead <- null
+        scoInOff <- 0
     let clearSco () =
         clearScoRx ()
         scoOutLen <- 0
@@ -139,7 +140,7 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
         halted.Clear()
         remoteWakeup <- false
         outBuf.Clear()
-        evq.Clear(); aclq.Clear(); evHead <- null
+        evq.Clear(); aclq.Clear(); evHead <- null; evOff <- 0
         scoPacket <- 0
         clearSco ()
 

@@ -65,9 +65,17 @@ let NC_UNMAPPED = 368
 let private NC_IO_BAD = 240
 let private NC_ADMIN_BAD = 376
 let private NC_IDENTITY = 384<bytes> // VID, SSVID, serial and model
-let private NC_NAMESPACES = 448<bytes>
+let private NC_ASQ_BUF = 448
+let private NC_ACQ_BUF = 456
+let private NC_IDBUF_BUF = 464
+let private NC_IOSQ_BUF = 472
+let private NC_IOCQ_BUF = 480
+let private NC_PRP_BUF = 488
+let private NC_MAPPED = 496      // bitmask of IOMMU-mapped queue windows (bits 0..5)
+let private NC_DMA_EXPOSED = 504 // 1 once queue DMA addresses have been programmed into hardware
+let private NC_NAMESPACES = 512<bytes>
 let private nvmeNsOffset i = NC_NAMESPACES + i * 48<bytes>
-let private nvmeMaxNs = (4096 - 448) / 48
+let private nvmeMaxNs = (4096 - 512) / 48
 
 let ncGet (c: KPtr) (off: int) = int (kRd64 c (off * 1<bytes>))
 let ncSet (c: KPtr) (off: int) (v: int) = kWr64 c (off * 1<bytes>) (int64 v)
@@ -202,6 +210,14 @@ let nvmeAllocQueues (c: KPtr) =
         ncSetDma c NC_IOSQ_DMA (dmaBufDma iosq)
         ncSetDma c NC_IOCQ_DMA (dmaBufDma iocq)
         ncSetDma c NC_PRP_DMA (dmaBufDma prp)
+        ncSet c NC_ASQ_BUF (int asq)
+        ncSet c NC_ACQ_BUF (int acq)
+        ncSet c NC_IDBUF_BUF (int idb)
+        ncSet c NC_IOSQ_BUF (int iosq)
+        ncSet c NC_IOCQ_BUF (int iocq)
+        ncSet c NC_PRP_BUF (int prp)
+        ncSet c NC_MAPPED 0
+        ncSet c NC_DMA_EXPOSED 0
         1
 
 // RDY=0 is the point at which the old queues and request DMA are quiescent.
@@ -217,6 +233,7 @@ let nvmeDisable (c: KPtr) =
             nvmeW32 c 0x14 (cc &&& ~~~1)
         let stopped = nvmeWaitRdy c 0
         if stopped = 0 then nvmeLog c "timeout waiting for RDY=0\n"
+        else ncSet c NC_DMA_EXPOSED 0
         stopped
 
 let nvmeEnable (c: KPtr) =
@@ -224,6 +241,7 @@ let nvmeEnable (c: KPtr) =
     kZero (ncPtr c NC_ACQ) 4096<bytes>
     kZero (ncPtr c NC_IOCQ) 4096<bytes>
     dmaWmb ()
+    ncSet c NC_DMA_EXPOSED 1
     nvmeW32 c 0x24 (((nvmeAqDepth - 1) <<< 16) ||| (nvmeAqDepth - 1))
     nvmeW64 c 0x28 (ncDma c NC_ASQ_DMA)
     nvmeW64 c 0x30 (ncDma c NC_ACQ_DMA)
@@ -479,12 +497,82 @@ let nvmeSetupIrq (c: KPtr) (test: bool) =
 let nvmeTranslate (c: KPtr) =
     let d = nvmeDmaDomain c
     ncSetDma c NC_ASQ_DMA (ioDomainMap d (ioSlot 0<pages>) (ncPtr c NC_ASQ) 1<pages> false)
+    ncSet c NC_MAPPED (ncGet c NC_MAPPED ||| 0x01)
     ncSetDma c NC_ACQ_DMA (ioDomainMap d (ioSlot 1<pages>) (ncPtr c NC_ACQ) 1<pages> true)
+    ncSet c NC_MAPPED (ncGet c NC_MAPPED ||| 0x02)
     ncSetDma c NC_IDBUF_DMA (ioDomainMap d (ioSlot 2<pages>) (ncPtr c NC_IDBUF) 1<pages> true)
+    ncSet c NC_MAPPED (ncGet c NC_MAPPED ||| 0x04)
     ncSetDma c NC_IOSQ_DMA (ioDomainMap d (ioSlot 3<pages>) (ncPtr c NC_IOSQ) 1<pages> false)
+    ncSet c NC_MAPPED (ncGet c NC_MAPPED ||| 0x08)
     ncSetDma c NC_IOCQ_DMA (ioDomainMap d (ioSlot 4<pages>) (ncPtr c NC_IOCQ) 1<pages> true)
+    ncSet c NC_MAPPED (ncGet c NC_MAPPED ||| 0x10)
     ncSetDma c NC_PRP_DMA (ioDomainMap d (ioSlot 5<pages>) (ncPtr c NC_PRP) 64<pages> false)
+    ncSet c NC_MAPPED (ncGet c NC_MAPPED ||| 0x20)
     ioDomainFlush d
+
+// Teardown queue resources on init failure after nvmeAllocQueues.
+// Only free DMA-visible queue pages when quiesced, never exposed to hardware,
+// or fully isolated by revoked IOMMU mappings.
+let private nvmeTeardownQueues (c: KPtr) =
+    let stopped = nvmeDisable c
+    let b = nvmeBdf c
+    ioStopMaster b
+    if ncGet c NC_VEC <> 0 || ncGet c NC_WAIT <> 0 then
+        let cmd = pciRd16 b 4<regoff>
+        if cmd <> 0xFFFF && (cmd &&& 2) <> 0 then
+            let cap = pciCapFind b 0x11
+            if cap <> 0<regoff> then
+                let ctrl = pciRd16 b (cap + 2<regoff>)
+                if ctrl <> 0xFFFF && (ctrl &&& 0x8000) <> 0 then
+                    if stopped = 1 then msixReset b |> ignore
+                    else
+                        msixMaskEntry b 0 true
+                        pciWr16 b (cap + 2<regoff>) (ctrl &&& ~~~0x8000)
+        // rt.fs has no irqWaitFree/vectorFree; clear driver state references.
+        ncSet c NC_WAIT 0
+        ncSet c NC_VEC 0
+    let mapped = ncGet c NC_MAPPED
+    let isolated = (mapped &&& 0x3F) = 0x3F && nvmeTranslated c
+    if mapped <> 0 && nvmeTranslated c then
+        let d = nvmeDmaDomain c
+        if (mapped &&& 0x01) <> 0 then ioDomainRevoke d (ncDma c NC_ASQ_DMA) 1<pages>
+        if (mapped &&& 0x02) <> 0 then ioDomainRevoke d (ncDma c NC_ACQ_DMA) 1<pages>
+        if (mapped &&& 0x04) <> 0 then ioDomainRevoke d (ncDma c NC_IDBUF_DMA) 1<pages>
+        if (mapped &&& 0x08) <> 0 then ioDomainRevoke d (ncDma c NC_IOSQ_DMA) 1<pages>
+        if (mapped &&& 0x10) <> 0 then ioDomainRevoke d (ncDma c NC_IOCQ_DMA) 1<pages>
+        if (mapped &&& 0x20) <> 0 then ioDomainRevoke d (ncDma c NC_PRP_DMA) 64<pages>
+        ncSet c NC_MAPPED 0
+    let cidt = ncPtr c NC_CID
+    if not (kIsNull cidt) then
+        pageFreeP (paddrOfKva cidt)
+        ncSetPtr c NC_CID kptrNull
+    if stopped = 1 || ncGet c NC_DMA_EXPOSED = 0 || isolated then
+        dmaFree (ncGet c NC_ASQ_BUF * 1<dmabuf>)
+        dmaFree (ncGet c NC_ACQ_BUF * 1<dmabuf>)
+        dmaFree (ncGet c NC_IDBUF_BUF * 1<dmabuf>)
+        dmaFree (ncGet c NC_IOSQ_BUF * 1<dmabuf>)
+        dmaFree (ncGet c NC_IOCQ_BUF * 1<dmabuf>)
+        dmaFree (ncGet c NC_PRP_BUF * 1<dmabuf>)
+        ncSet c NC_ASQ_BUF 0
+        ncSet c NC_ACQ_BUF 0
+        ncSet c NC_IDBUF_BUF 0
+        ncSet c NC_IOSQ_BUF 0
+        ncSet c NC_IOCQ_BUF 0
+        ncSet c NC_PRP_BUF 0
+        ncSetPtr c NC_ASQ kptrNull
+        ncSetPtr c NC_ACQ kptrNull
+        ncSetPtr c NC_IDBUF kptrNull
+        ncSetPtr c NC_IOSQ kptrNull
+        ncSetPtr c NC_IOCQ kptrNull
+        ncSetPtr c NC_PRP kptrNull
+        ncSetDma c NC_ASQ_DMA (dmaOfDevice 0L)
+        ncSetDma c NC_ACQ_DMA (dmaOfDevice 0L)
+        ncSetDma c NC_IDBUF_DMA (dmaOfDevice 0L)
+        ncSetDma c NC_IOSQ_DMA (dmaOfDevice 0L)
+        ncSetDma c NC_IOCQ_DMA (dmaOfDevice 0L)
+        ncSetDma c NC_PRP_DMA (dmaOfDevice 0L)
+    else
+        nvmeLog c "warn: retaining queue DMA buffers (controller did not quiesce)\n"
 
 let nvmeIsolationTest (c: KPtr) =
     let d = nvmeDmaDomain c
@@ -544,6 +632,10 @@ let nvmeStart (c: KPtr) (test: bool) =
 // Full controller init. Returns 1 if usable.
 let nvmeInitCtrl (c: KPtr) (test: bool) =
     let cap = nvmeR64 c 0
+    if cap = -1L then
+        nvmeLog c "controller disconnected\n"
+        0
+    else
     let mqes = int (cap &&& 0xFFFFL) + 1
     let tov = int ((cap >>> 24) &&& 0xFFL)
     let dstrd = int ((cap >>> 32) &&& 0xFL)
@@ -573,10 +665,14 @@ let nvmeInitCtrl (c: KPtr) (test: bool) =
     elif nvmeAllocQueues c = 0 then
         nvmeLog c "out of memory\n"
         0
-    elif nvmeStart c test = 0 then 0
+    elif nvmeStart c test = 0 then
+        nvmeTeardownQueues c
+        0
     else
         nvmeSetupIrq c test
-        if nvmeCreateIoQueues c = 0 then 0
+        if nvmeCreateIoQueues c = 0 then
+            nvmeTeardownQueues c
+            0
         else
             nvmeScanNs c
             let d = nvmeDmaDomain c
