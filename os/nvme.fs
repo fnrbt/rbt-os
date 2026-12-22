@@ -534,9 +534,13 @@ let private nvmeTeardownQueues (c: KPtr) =
                     irqQuiesced <- stopped = 1
         let w = ncGet c NC_WAIT
         if w <> 0 then
-            let irActive = ioDomainIr (nvmeDmaDomain c)
-            if not (irqWaitFree (w * 1<irqwait>) (irqQuiesced && not irActive)) then
-                nvmeLog c "warn: retaining IRQ wait vector (not quiesced or IR-remapped)\n"
+            let d = nvmeDmaDomain c
+            let canFree =
+                if not irqQuiesced then false
+                elif ioDomainIr d then ioInterruptStop d
+                else true
+            if not (irqWaitFree (w * 1<irqwait>) canFree) then
+                nvmeLog c "warn: retaining IRQ wait vector (not quiesced or IR teardown failed)\n"
         ncSet c NC_WAIT 0
         ncSet c NC_VEC 0
     let mapped = ncGet c NC_MAPPED
