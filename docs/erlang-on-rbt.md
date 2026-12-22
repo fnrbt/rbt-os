@@ -1,6 +1,6 @@
 # Erlang / BEAM on `rbt-os`
 
-Design and Wave 1–13 implementation note for running Erlang/BEAM bytecode as an untrusted, capability-scoped ring-3 actor VM over [`UmSandbox`](../os/um_sandbox.fs) and the [`user/dotnet-pal/rbt_pal.h`](../user/dotnet-pal/rbt_pal.h) syscall ABI (`0x1001..0x1013`).
+Design and Wave 1–14 implementation note for running Erlang/BEAM bytecode as an untrusted, capability-scoped ring-3 actor VM over [`UmSandbox`](../os/um_sandbox.fs) and the [`user/dotnet-pal/rbt_pal.h`](../user/dotnet-pal/rbt_pal.h) syscall ABI (`0x1001..0x1013`).
 
 ## Why BEAM Fits `rbt-os`
 
@@ -159,9 +159,20 @@ Extended the existing `BEAM_HOF_MOD_ID` 5-word iterative stack-frame trampoline 
 - **Fail-closed safety:** `allow_tail_call == 0` stays rejected with `badarg`, and unknown `lists:*` calls (including wrong arities `lists:foldr/2` and `lists:any/3`) continue to fail closed with `cap_denied`.
 - Verified by new fixture `w13_lists_hof2` (`test_w13_lists_hof2` in `beam_host_test.c`, Test 19 in `beam_guest.c` returning `{ok, 6215}`) covering empty/single/multi/nested/literal/closure-env calls, right-to-left `foldr` and left-to-right `foreach` ordering, `any`/`all` short-circuiting verified via both crash-element skipping and self-mailbox send count, `preempt_main` (`yields=27`, `{ok, 120}`), `grow_test` (`80` tagged tuples, `3p→4p` growth + exit shrink, `{ok, 3240}`), `foreach_gc_test` (`GC=2`, FIFO 16-message check, `{ok, 136}`), tail-position `BEAM_CP_SENTINEL` returns, closure crash traces preserving `{lists, HOF, Arity}`, 4 `{{case_clause, Got}, ...}` tests (including single-element lists), 14 `{badarg, Trace}` cases, tight 3-page `foldr` `heap_limit`, and unknown `lists:foldr/2` / `lists:any/3` `cap_denied`. Host ASan/UBSan/LSan + `-Wall -Wextra -Werror -pedantic` passed with zero leaks. All `pal-test` `hello.txt` checks remain unchanged against `os/pal_probe.fs`.
 
+## Wave 14: Fun-Taking `maps` Stdlib Helpers (`fold/3`, `map/2`, `filter/2`)
+
+Reused the existing `BEAM_HOF_MOD_ID` 5-word iterative stack-frame trampoline in `beam_vm.c` (adding pre-interned atom `a_fold` in `beam.h`, step IDs `BEAM_HOF_MAPS_FOLD_STEP = 8`, `BEAM_HOF_MAPS_MAP_STEP = 9`, `BEAM_HOF_MAPS_FILTER_STEP = 10`, shared `hof_validate_fun` / `hof_pair_unpack` / `hof_prepare_call_args`, and `maps_hof_enter`):
+- **Immutable snapshot frame** (`base = proc->stack_top - 5`): `saved_cp` (`stack_is_cp = 1`), `fun` (closure term, GC-traced), `rem` (remaining immutable `{K, V}` 2-tuple snapshot list built backwards in map order, `5 * cnt` words reserved upfront via `bif_ensure_heap_saving_args` with `saved[]` matching `args[0..argc-1]`), `acc` (reversed `{K, NewV}` / `{K, V}` output list for `map`/`filter`; `[]` for `fold`), `cur_pair` (current `{K, V}` tuple for `map`/`filter`; `[]` for `fold`).
+- **Validation & error order (matching OTP):** checks `allow_tail_call` first (`{badarg, Trace}` if called from `bif*`/`gc_bif*`), then validates `Fun` is a loaded closure of the expected arity (`3` for `fold/3`, `2` for `map/2` and `filter/2`; `{badarg, Trace}` on non-fun/wrong arity including on `#{}` and before map check), then validates `Map` via `term_is_map` (`{{badmap, M}, Trace}` on non-map). Empty map `#{}` returns `Init` (`fold/3`) or `Map` (`map/2`, `filter/2`).
+- **`maps:fold/3`:** invokes `Fun(K, V, Acc)` over the immutable snapshot with zero host recursion, full reduction preemption, GC/arena-growth safety, and `{maps, fold, 3}` stacktrace frames.
+- **`maps:map/2`:** invokes `Fun(K, V)` and reloads `proc`, `x[0]`, and `cur_pair` after `ensure_heap_space(..., 5U, 1U)` before allocating `{K, NewV}` and consing onto `acc`; on completion reserves `1 + 2 * out_cnt` words via `ensure_heap_space(..., map_need, 0U)`, reloads `acc` from `stack[base + 3]`, and materializes a fresh immutable map preserving original key order via `buf_alloc_map`.
+- **`maps:filter/2`:** invokes `Pred(K, V)` expecting `true`/`false`; raises `{{case_clause, Got}, [{maps, filter, 2} | Callers]}` on any non-boolean return (including boxed terms and single-entry maps); builds a fresh immutable map (including `#{}` when 0 keys match).
+- **Fail-closed safety:** unknown `maps:*` calls (including wrong arities `maps:fold/2`, `maps:map/3`, `maps:filter/1`) continue to fail closed with `cap_denied`.
+- Verified by new fixture `w14_maps_hof` (`test_w14_maps_hof` in `beam_host_test.c`, Test 20 in `beam_guest.c` returning `{ok, 2514}`) covering empty/single/multi/env-capture/nested `lists:foldl`/boxed list & tuple values/32-pair max maps, immutability, `filter -> map -> fold` pipeline, tail-position `BEAM_CP_SENTINEL` returns, `preempt_main` (`yields=25`, `136`), GC & dynamic arena growth (`GC=81`, `grow peak=4p`, `heap_growths >= 1`, `heap_shrinks == 1`), closure crash stacktraces preserving `{maps, HOF, Arity}`, 2 `{{case_clause, Got}, ...}` tests (tuple & int), 3 `{{badmap, M}, ...}` tests, 13 `{badarg, Trace}` cases (including non-fun+non-map order and `gc_bif2`/`gc_bif3` `!allow_tail_call`), tight 3-page `heap_limit` (`{heap_limit, [{w14_maps_hof, f_big_map, 2}, {maps, map, 2}]}`), and 3 unknown `maps:*` `cap_denied` checks. Host ASan/UBSan/LSan + `-Wall -Wextra -Werror -pedantic` passed with zero leaks. All `pal-test` `hello.txt` checks remain unchanged against `os/pal_probe.fs`.
+
 ## Build & Verification
 
-Host test suite (assembles all 21 `.beam` fixtures, compiles with `-Wall -Wextra -Werror -pedantic`, verifies zero arena leaks):
+Host test suite (assembles all 22 `.beam` fixtures, compiles with `-Wall -Wextra -Werror -pedantic`, verifies zero arena leaks):
 
 ```bash
 bash user/beam/build_host.sh
@@ -175,15 +186,15 @@ readelf -h -S -l user/beam/beam_guest.elf
 nm -u user/beam/beam_guest.elf
 ```
 
-Expected ELF layout (Wave 13, `-Os`):
-- `ET_EXEC`, `x86-64`, entry `_start` inside RX segment (`0x8000011ba5`).
-- `PT_LOAD` RX (`PF_R | PF_X`) at `0x8000010000` (`0x20748` bytes: `.text` `0x16909`, `.rodata` `0x9748`; ~830 KiB headroom before `0x8000100000`).
-- `PT_LOAD` RW (`PF_R | PF_W`) at `0x8000100000` (`0x38330` memsz, `0` filesz: `.bss`/`.lbss` folded cleanly into `.bss`, ending at `0x8000138330`).
+Expected ELF layout (Wave 14, `-Os`):
+- `ET_EXEC`, `x86-64`, entry `_start` inside RX segment (`0x8000011cd3`).
+- `PT_LOAD` RX (`PF_R | PF_X`) at `0x8000010000` (`0x22dc8` bytes: `.text` `0x17527`, `.rodata` `0xadc8`; ~820 KiB headroom before `0x8000100000`).
+- `PT_LOAD` RW (`PF_R | PF_W`) at `0x8000100000` (`0x38338` memsz, `0` filesz: `.bss`/`.lbss` folded cleanly into `.bss`, ending at `0x8000138338`).
 - Zero `RWX` segments, zero undefined symbols.
 
-## Recommended Wave 14 Increment
+## Recommended Wave 15 Increment
 
-1. **Live `vst` KVM run of `beam_guest.elf` (Tests 1–19):** boot the rebuilt `beam_guest.elf` under `pal-probe` on real KVM with PAL W4's 128-page pool and verify all 19 tests exit `0`, plus verify `config.txt` (`FB7E1B4715060B78BAF03003C07846C4`, 17 bytes) multi-asset lookup.
-2. **Map HOFs & remaining list HOFs (`maps:{fold/3,map/2,filter/2}`, `lists:flatmap/2`):** reuse the `BEAM_HOF_MOD_ID` stack-frame trampoline for map iteration (`maps:fold/3`, `maps:map/2`, `maps:filter/2`) and `lists:flatmap/2` / `lists:partition/2`.
-3. **Real `erlc`-compiled OTP module smoke test:** compile a small Erlang module with real `erlc` (exercising compressed `LitT`, closures, maps, `put_map_exact`, `has_map_fields`, `maps:*`, `lists:{reverse,member,key*,append,flatten,map,filter,foldl,foldr,any,all,foreach}`, `bs_create_bin`, `bs_match`, `trim`/`init_yregs`, `is_function2`, `get_hd`/`get_tl`).
+1. **Live `vst` KVM run of `beam_guest.elf` (Tests 1–20):** boot the rebuilt `beam_guest.elf` under `pal-probe` on real KVM with PAL W4's 128-page pool and verify all 20 tests exit `0`, plus verify `config.txt` (`FB7E1B4715060B78BAF03003C07846C4`, 17 bytes) multi-asset lookup.
+2. **Remaining list/map HOFs (`lists:flatmap/2`, `lists:partition/2`, `maps:foreach/2`, `maps:filtermap/2`):** reuse the `BEAM_HOF_MOD_ID` 5-word stack-frame trampoline for `lists:flatmap/2`, `lists:partition/2`, `maps:foreach/2`, and `maps:filtermap/2` (and `erlang:length/1` BIF if needed by real `erlc` output).
+3. **Real `erlc`-compiled OTP module smoke test:** compile a small Erlang module with real `erlc` (exercising compressed `LitT`, closures, maps, `put_map_exact`, `has_map_fields`, `maps:*` including `fold/map/filter`, `lists:{reverse,member,key*,append,flatten,map,filter,foldl,foldr,any,all,foreach}`, `bs_create_bin`, `bs_match`, `trim`/`init_yregs`, `is_function2`, `get_hd`/`get_tl`).
 4. **Explicit `log_cap` argument & multi-scheduler OS threads:** pass explicit `log_cap` into `beam_main(pkg_cap, log_cap)` from `UmSandbox` (instead of defaulting to `RBT_PAL_LOG_CAP_DEFAULT`), and map cooperative BEAM schedulers onto `rbt_pal_spawn_thread` + `rbt_pal_futex_wait`/`wake` with per-scheduler work-stealing queues and zero shared mutable Erlang heaps.

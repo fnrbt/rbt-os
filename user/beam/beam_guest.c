@@ -458,6 +458,21 @@ void __attribute__((used)) beam_main(uint64_t pkg_cap) {
     }
     beam_vm_reset(&g_vm);
 
+    /* 20. Wave 14: maps:{fold/3, map/2, filter/2} via iterative trampoline */
+    beam_vm_init(&g_vm, aops, cops);
+    if (beam_vm_load_module(&g_vm, g_beam_w14_maps_hof, g_beam_w14_maps_hof_len, &mod_idx) != BEAM_OK) {
+        rbt_pal_exit(59);
+    }
+    if (beam_vm_spawn(&g_vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) != BEAM_OK) {
+        rbt_pal_exit(60);
+    }
+    if (beam_vm_run(&g_vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) != BEAM_OK ||
+        reason != beam_make_atom(g_vm.a_normal) ||
+        !check_ok_int(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, 2514)) {
+        rbt_pal_exit(61);
+    }
+    beam_vm_reset(&g_vm);
+
     rbt_pal_exit(0);
 }
 
