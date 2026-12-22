@@ -17091,6 +17091,254 @@ let private testNavi22W43Guards () =
         (coldOk && cleanOk && srcOvOk)
         ($"cold={coldOk} clean=({cleanOk}[s={stSetup:x},ov={stOv:x},l={stLoadClean:x},logs={logs.Count}]) srcOv={srcOvOk}")
 
+let private testVegaW44Guards (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let logMsgs = ResizeArray<string>()
+    let rawHost = TestHost(64 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let hasMsg (substr: string) = logMsgs |> Seq.exists (fun m -> m.Contains substr)
+
+    let dev = AmdApu(opts, host, ManualClock())
+    let clock = dev.Ctx.Clock :?> ManualClock
+    let settle () = clock.Advance 1_000_000L
+    let buf = Array.zeroCreate<byte> 8
+    let wr dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dev.BarWrite(5, uint64 dw * 4UL, buf, 4)
+    let vram = AmdOptions.vramBase opts
+    let ptMm = vram + 0x70000UL
+    let ptGfx = vram + 0x71000UL
+    let pRing = vram + 0x72000UL
+    let pData = vram + 0x73000UL
+    let pCmd = vram + 0x74000UL
+    let pFence = vram + 0x75000UL
+    let pShm0 = vram + 0x76000UL
+    let pShm1 = vram + 0x77000UL
+    let setupMmGart entries =
+        for i in 0 .. 15 do rawHost.W64(ptMm + uint64 i * 8UL, 0UL)
+        for idx, phys in entries do rawHost.W64(ptMm + uint64 idx * 8UL, phys ||| 1UL)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 (ptMm >>> 12) <<< 12)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 (uint32 (ptMm >>> 32))
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x100u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_CNTL 1u
+    let setupGfxGart entries =
+        for i in 0 .. 15 do rawHost.W64(ptGfx + uint64 i * 8UL, 0UL)
+        for idx, phys in entries do rawHost.W64(ptGfx + uint64 idx * 8UL, phys ||| 1UL)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 (ptGfx >>> 12) <<< 12)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 (uint32 (ptGfx >>> 32))
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x100u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_CNTL 1u
+
+    // --- 1. VmView.ReadBytes multi-page short-circuit: two unmapped trailing pages latch MORE_FAULTS=0 and zero unread tail.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    setupMmGart [ (0, pData) ] // page 1 & page 2 intentionally unmapped
+    for i in 0 .. 1023 do rawHost.W32(pData + uint64 (i * 4), 0xAAAA_AAAAu)
+    let rdBuf = Array.create 0x2000 0x55uy
+    let view0 = VmView(dev.Gmc.Mm, dev.Gmc.Mem, 0)
+    let rdOk = view0.ReadBytes(0x800UL, rdBuf, 0, rdBuf.Length)
+    let fs = dev.Ctx.Regs.[Mmhub.VM_L2_PROTECTION_FAULT_STATUS]
+    let faLo = dev.Ctx.Regs.[Mmhub.VM_L2_PROTECTION_FAULT_ADDR_LO32]
+    let headOk = rdBuf.[0] = 0xAAuy && rdBuf.[0x7FF] = 0xAAuy
+    let tailCleared = rdBuf.[0x800] = 0uy && rdBuf.[0x1000] = 0uy && rdBuf.[0x1FFF] = 0uy
+    let readShortOk = not rdOk && headOk && tailCleared && faLo = 1u && (fs &&& 1u) = 0u
+
+    // --- 2. TcAtomic :align vs :unsupported key disambiguation & diagnostic message.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let al0, ai0 = dev.Lint.Count, dev.Lint.Infos
+    setupGfxGart [ (0, pRing); (1, pData) ]
+    wr Gc.CP_PFP_UCODE_DATA 1u
+    wr Gc.CP_ME_RAM_DATA 1u
+    wr Gc.CP_MEC_ME1_UCODE_DATA 1u
+    wr Gc.CP_RB0_BASE 0u
+    wr Gc.CP_RB0_BASE_HI 0u
+    wr Gc.CP_RB_VMID 0u
+    wr Gc.CP_RB0_CNTL 6u
+    wr Gc.CP_RB0_WPTR 0u
+    wr Gc.CP_RB0_WPTR_HI 0u
+    wr Gc.CP_ME_CNTL 0u
+    let mutable gWp = 0u
+    let runGfx (pkts: uint32[]) =
+        for d in pkts do
+            rawHost.W32(pRing + uint64 ((gWp % 128u) * 4u), d)
+            gWp <- gWp + 1u
+        wr Gc.CP_RB0_WPTR gWp
+        settle ()
+    // Valid 64-bit op 0x2F with misaligned address 0x1004 -> :align message.
+    runGfx [| 0xC0071E00u; 0x2Fu; 0x1004u; 0u; 1u; 0u; 0u; 0u; 0u |]
+    // Unsupported op 0x01 at aligned address 0x1000 -> :unsupported message.
+    runGfx [| 0xC0071E00u; 0x01u; 0x1000u; 0u; 1u; 0u; 0u; 0u; 0u |]
+    let tcAtomOk =
+        dev.Lint.Count = al0 + 2 && dev.Lint.Infos = ai0 &&
+        hasMsg "HWLINT tc_atomic: Unaligned TC atomic op 0x2f, command 0, address 0x1004 (8 B)" &&
+        hasMsg "HWLINT tc_atomic: Invalid or unsupported TC atomic op 0x1, command 0, address 0x1000"
+
+    // --- 3. Psp10 QueryTa cross-page write fault rolls back shm+4 from 0u to 1u so retry succeeds cleanly.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    setupMmGart [ (0, pRing); (1, pCmd); (2, pFence); (3, pShm0) ]
+    let clearCmd () = for i in 0 .. 255 do rawHost.W32(pCmd + uint64 (i * 4), 0u)
+    let writePspFrame slot cmdMc fenceMc fenceVal =
+        let off = uint64 (slot * 64)
+        rawHost.W64(pRing + off + 0UL, cmdMc)
+        rawHost.W64(pRing + off + 12UL, fenceMc)
+        rawHost.W32(pRing + off + 20UL, fenceVal)
+    wr Mp.MP0_SMN_C2PMSG_69 0u
+    wr Mp.MP0_SMN_C2PMSG_70 0u
+    wr Mp.MP0_SMN_C2PMSG_71 0x1000u
+    wr Mp.MP0_SMN_C2PMSG_64 (2u <<< 16)
+    let shmVa = 0x3FE4UL // +0..+8 on page 3 (mapped), +32 at 0x4004 on page 4 (unmapped initially)
+    rawHost.W32(pShm0 + 0xFE4UL, 1u)
+    rawHost.W32(pShm0 + 0xFE8UL, 1u)
+    rawHost.W32(pShm0 + 0xFECUL, 0u)
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 1u) // LOAD_TA
+    rawHost.W32(pCmd + 36UL, 64u)
+    rawHost.W64(pCmd + 44UL, shmVa)
+    writePspFrame 0 0x1000UL 0x2000UL 0x4401u
+    wr Mp.MP0_SMN_C2PMSG_67 16u
+    let pl0 = dev.Lint.Count
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u) // INVOKE_CMD
+    rawHost.W32(pCmd + 28UL, 1u) // sid 1
+    rawHost.W32(pCmd + 32UL, 1u) // taCmd = 1 (QueryTa)
+    writePspFrame 1 0x1000UL 0x2000UL 0x4402u
+    wr Mp.MP0_SMN_C2PMSG_67 32u
+    let w1AfterFault = rawHost.R32(pShm0 + 0xFE8UL)
+    let pspFaultOk =
+        dev.Lint.Count = pl0 + 1 &&
+        w1AfterFault = 1u &&
+        hasMsg "HWLINT psp_ta_fault: PSP: TA shared buffer write fault at 0x4004 (session 1)"
+    // Map page 4 and retry slot 1.
+    rawHost.W32(pShm1 + 4UL, 0u)
+    rawHost.W64(ptMm + 4UL * 8UL, pShm1 ||| 1UL)
+    wr Mp.MP0_SMN_C2PMSG_67 32u
+    let pspRetryOk =
+        rawHost.R32(pShm0 + 0xFE8UL) = 0u &&
+        rawHost.R32(pShm1 + 4UL) = 0xABu
+
+    // --- 4. Device.fs sub-dword OOB write safety & reset clearing doorbellHi/doorbellReported.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let oobOk =
+        try
+            dev.BarWrite(5, uint64 dev.Regs.Size * 4UL + 16UL, [| 0x42uy |], 1)
+            dev.BarWrite(5, uint64 dev.Regs.Size * 4UL + 20UL, [| 0x42uy; 0x99uy |], 2)
+            true
+        with _ -> false
+    wr Nbio.RCC_DOORBELL_APER_EN 1u
+    let dbBuf = Array.zeroCreate<byte> 8
+    BitConverter.TryWriteBytes(Span(dbBuf, 0, 8), 0x12345678_00000001UL) |> ignore
+    dev.BarWrite(2, 0UL, dbBuf, 8)
+    let dbCnt1 = logMsgs |> Seq.filter (fun m -> m.Contains "HWLINT unrouted_doorbell:") |> Seq.length
+    dev.BarWrite(2, 0UL, dbBuf, 8)
+    let dbCnt2 = logMsgs |> Seq.filter (fun m -> m.Contains "HWLINT unrouted_doorbell:") |> Seq.length
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    wr Nbio.RCC_DOORBELL_APER_EN 1u
+    BitConverter.TryWriteBytes(Span(dbBuf, 0, 4), 0x00000002u) |> ignore
+    dev.BarWrite(2, 0UL, dbBuf, 4)
+    let dbMsgAfterReset = logMsgs |> Seq.tryFind (fun m -> m.Contains "HWLINT unrouted_doorbell:")
+    let dbResetOk =
+        dbCnt1 = 1 && dbCnt2 = 1 &&
+        (match dbMsgAfterReset with
+         | Some m -> m.Contains "0x2" && not (m.Contains "12345678")
+         | None -> false)
+
+    check (chipName + " Vega W44 ReadBytes short-circuit, TcAtomic keys, QueryTa rollback & Device reset/OOB")
+        (readShortOk && tcAtomOk && pspFaultOk && pspRetryOk && oobOk && dbResetOk)
+        ($"rd={readShortOk}[ok={rdOk},h={headOk},t={tailCleared},fa={faLo},fs=0x{fs:x}] tc={tcAtomOk} psp=({pspFaultOk}[w1={w1AfterFault}],{pspRetryOk}) dev=({oobOk},{dbResetOk}[c={dbCnt1}/{dbCnt2}])")
+
+let private testNavi22W44Guards () =
+    // 1. Default 3-arg Navi22 constructor stays strictly cold.
+    let coldRaw = TestHost(4096)
+    let coldHost =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (coldRaw :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (coldRaw :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (coldRaw :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (coldRaw :> IAmdHost).IrqMode()
+            member _.SetIntx s = (coldRaw :> IAmdHost).SetIntx s
+            member _.Log(_, _) = () }
+    let coldDev = Navi22(coldHost, None, ReadOnlyMemory<byte>.Empty)
+    let coldOk =
+        not coldDev.PspSosAlive && not coldDev.IhEnabled &&
+        coldDev.SdmaExecuted 0 = 0L && coldDev.CpExecuted = 0L
+
+    // 2. runSdmaIb step-limit (> 4096 NOPs + trailing FENCE) pauses cleanly and completes on second PollSdma.
+    let logs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logs.Add msg }
+    let mem = SparseNavi22Memory(12UL <<< 30)
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 4
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let gcOff reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 reg) * 4UL
+    let gc1Off reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 reg) * 4UL
+    let sRing = 0x200000UL
+    let sIb = 0x210000UL
+    let sFence = 0x220000UL
+    let nopCount = 4100
+    for i in 0 .. nopCount - 1 do
+        mem.Write32(sIb + uint64 (i * 4), 0u) // SDMA_OP_NOP (1 dw)
+    let fOff = uint64 (nopCount * 4)
+    mem.Write32(sIb + fOff + 0UL, 5u) // SDMA_OP_FENCE
+    mem.Write32(sIb + fOff + 4UL, uint32 sFence)
+    mem.Write32(sIb + fOff + 8UL, uint32 (sFence >>> 32))
+    mem.Write32(sIb + fOff + 12UL, 0x4444_BEEFu)
+    mem.Write32(sFence, 0u)
+
+    set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (sRing >>> 8))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (sRing >>> 40))
+    set (gcOff Navi22Regs.SDMA0_GFX_IB_CNTL) 1u
+    set (gcOff Navi22Regs.SDMA0_F32_CNTL) 0u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) ((8u <<< 1) ||| 1u)
+    // Submit SDMA_OP_INDIRECT (6 dw) pointing at sIb with size = nopCount + 4 dw.
+    mem.Write32(sRing + 0UL, 4u)
+    mem.Write32(sRing + 4UL, uint32 sIb)
+    mem.Write32(sRing + 8UL, uint32 (sIb >>> 32))
+    mem.Write32(sRing + 12UL, uint32 (nopCount + 4))
+    mem.Write32(sRing + 16UL, 0u)
+    mem.Write32(sRing + 20UL, 0u)
+    logs.Clear()
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_HI) 0u
+    // Writing SDMA0_GFX_RB_WPTR with MINOR_PTR_UPDATE=0 invokes runSdma 0 synchronously,
+    // which hits the 4096-step budget inside the IB -> paused, not faulted, fence not yet written.
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR) 24u
+    let pass1Ok =
+        dev.SdmaBlocked 0 && not (dev.SdmaFaulted 0) &&
+        mem.Read32 sFence = 0u && dev.SdmaExecuted 0 = 4097L
+    // PollSdma 0 resumes at ip=4096 and delivers the trailing FENCE cleanly.
+    dev.PollSdma 0
+    let pass2Ok =
+        not (dev.SdmaBlocked 0) && not (dev.SdmaFaulted 0) &&
+        mem.Read32 sFence = 0x4444_BEEFu &&
+        dev.SdmaExecuted 0 = 4102L && logs.Count = 0
+
+    check "Navi22 W44 cold 3-arg & runSdmaIb step-limit resume"
+        (coldOk && pass1Ok && pass2Ok)
+        ($"cold={coldOk} p1=({pass1Ok}[blk={dev.SdmaBlocked 0},flt={dev.SdmaFaulted 0},exec={dev.SdmaExecuted 0}]) p2=({pass2Ok}[f=0x{mem.Read32 sFence:x},logs={logs.Count}])")
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -17153,6 +17401,7 @@ let main argv =
             testNavi22W41Guards ()
             testNavi22W42Guards ()
             testNavi22W43Guards ()
+            testNavi22W44Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -17180,5 +17429,6 @@ let main argv =
             testVegaW41Guards c
             testVegaW42Guards c
             testVegaW43Guards c
+            testVegaW44Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

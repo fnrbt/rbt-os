@@ -1847,6 +1847,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     ip <- ip + consumed
                     s.Executed <- s.Executed + 1L
                     if f then ibFaulted <- true
+            let hitStepLimit = not ibBlocked && not ibFaulted && ip < ibDws.Length && steps >= 4096
+            if hitStepLimit then ibBlocked <- true
             if ibBlocked then s.Ib <- Some (ibDws, ip, ibVmid) else s.Ib <- None
             ibBlocked, ibFaulted
     let sdmaWptrPollAddr (inst: int) =

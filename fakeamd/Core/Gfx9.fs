@@ -245,9 +245,11 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         if data.Length > 0 && not oneAddr && a > UInt64.MaxValue - uint64 (data.Length * 4 - 1) then
             q.Faulted <- true
             ctx.Lint("cp_write_data_fault", $"{q.Name}:overflow", $"CP {q.Name}: WRITE_DATA address overflow at 0x{a:x} ({data.Length * 4} B, vmid {view.Vmid})")
+        // Defense-in-depth: WRITE_DATA currently masks `a` to 4-byte alignment, so the oneAddr branch
+        // below is unreachable unless another caller passes an unaligned address.
         elif data.Length > 0 && oneAddr && a > UInt64.MaxValue - 3UL then
             q.Faulted <- true
-            ctx.Lint("cp_write_data_fault", $"{q.Name}:overflow", $"CP {q.Name}: WRITE_DATA address overflow at 0x{a:x} (4 B, vmid {view.Vmid})")
+            ctx.Lint("cp_write_data_fault", $"{q.Name}:one_addr_overflow", $"CP {q.Name}: WRITE_DATA address overflow at 0x{a:x} (4 B, vmid {view.Vmid})")
         else
             let ok =
                 if oneAddr then

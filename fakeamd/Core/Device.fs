@@ -101,11 +101,12 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
         | 4 -> regs.Write(a, uint32 v)
         | 8 -> regs.Write(a, uint32 v); regs.Write(a + 1, uint32 (v >>> 32))
         | _ ->
-            // sub-dword: read-modify-write of the backing value
-            let sh = int (off &&& 3UL) * 8
-            let mask = ((1UL <<< (len * 8)) - 1UL) <<< sh
-            let old = uint64 regs.[a]
-            regs.Write(a, uint32 ((old &&& ~~~mask) ||| ((v <<< sh) &&& mask)))
+            if a >= 0 && a < regs.Size then
+                // sub-dword: read-modify-write of the backing value
+                let sh = int (off &&& 3UL) * 8
+                let mask = ((1UL <<< (len * 8)) - 1UL) <<< sh
+                let old = uint64 regs.[a]
+                regs.Write(a, uint32 ((old &&& ~~~mask) ||| ((v <<< sh) &&& mask)))
 
     let mutable ioIndex = 0u
     let mutable ioIndexHi = 0u
@@ -114,6 +115,8 @@ type AmdApu(opts: AmdOptions, host: IAmdHost, clock: IDeviceClock) =
         regs.Reset()
         pci.Reset()
         smn.Clear()
+        System.Array.Clear doorbellHi
+        doorbellReported.Clear()
         ioIndex <- 0u
         ioIndexHi <- 0u
         for b in blocks do b.Reset()

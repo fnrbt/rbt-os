@@ -268,21 +268,22 @@ type VmView(hub: VmHub, mem: PhysMem, vmid: int) =
         else
             let mutable ok = true
             let mutable done' = 0
-            while done' < len do
+            while ok && done' < len do
                 let a = va + uint64 done'
                 let n = min (len - done') (int (0x1000UL - (a &&& 0xFFFUL)))
                 match hub.Translate(vmid, a, false) with
                 | Phys p ->
-                    if not (mem.Read(p, buf, off + done', n)) then
+                    if mem.Read(p, buf, off + done', n) then
+                        done' <- done' + n
+                    else
                         lastFault <- $"physical read fault at 0x{p:x}"
-                        System.Array.Clear(buf, off + done', n)
+                        System.Array.Clear(buf, off + done', len - done')
                         ok <- false
                 | Fault why ->
                     lastFault <- why
                     hub.LatchFault(vmid, a, false)
-                    System.Array.Clear(buf, off + done', n)
+                    System.Array.Clear(buf, off + done', len - done')
                     ok <- false
-                done' <- done' + n
             ok
     member this.WriteBytes(va: uint64, buf: byte[], off: int, len: int) : bool =
         if len < 0 || off < 0 || off > buf.Length || len > buf.Length - off || (len > 0 && va > System.UInt64.MaxValue - uint64 (len - 1)) then
@@ -419,13 +420,13 @@ type internal TcAtomic(ctx: Ctx) =
         let code = op &&& 0x1Fu
         if (code <> 7u && code <> 8u && (code < 0xFu || code > 0x19u)) ||
            (command <> 0u && not (command = 1u && code = 8u)) then
-            ctx.Lint("tc_atomic", $"{op:x}:{command}", $"Invalid or unsupported TC atomic op 0x{op:x}, command {command}, address 0x{addr:x}")
+            ctx.Lint("tc_atomic", $"{op:x}:{command}:unsupported", $"Invalid or unsupported TC atomic op 0x{op:x}, command {command}, address 0x{addr:x}")
             AtomicResult.Rejected
         elif addr > System.UInt64.MaxValue - uint64 (size - 1) then
             ctx.Lint("tc_atomic_fault", $"{op:x}:overflow", $"TC atomic address overflow at 0x{addr:x} (op 0x{op:x}, {size} B, vmid {view.Vmid})")
             AtomicResult.Rejected
         elif addr &&& uint64 (size - 1) <> 0UL then
-            ctx.Lint("tc_atomic", $"{op:x}:{command}", $"Invalid or unsupported TC atomic op 0x{op:x}, command {command}, address 0x{addr:x}")
+            ctx.Lint("tc_atomic", $"{op:x}:{command}:align", $"Unaligned TC atomic op 0x{op:x}, command {command}, address 0x{addr:x} ({size} B)")
             AtomicResult.Rejected
         elif not (view.ReadBytes(addr, scratch, 0, size)) then
             ctx.Lint("tc_atomic_fault", $"{view.Vmid}:read", $"TC atomic read fault at 0x{addr:x} (op 0x{op:x}, {size} B, vmid {view.Vmid})")
