@@ -645,11 +645,104 @@ let malformedDescriptors () =
         (configure dBounded && (dBounded.ConfigDescriptor 1).Length = 34 &&
          setAlt dBounded 1 1 = 0 && setAlt dBounded 1 2 = UsbRc.STALL) ""
 
+/// USB selective suspend and bus reset with an event still queued, as Linux
+/// btusb produces them (harness: oracle_guest.sh autosuspend).
+let suspendWakeup () =
+    let clock = ManualClock()
+    let medium = AirMedium(clock, { new IAirLog with member _.Log(_, _) = () })
+    let ctl = Controller("t", Chips.ax211Ident, [| 1uy; 2uy; 3uy; 4uy; 5uy; 6uy |], clock, medium, fun _ _ -> ())
+    // The host port: a resume signal only counts while the port is suspended.
+    let suspended = ref false
+    let resumes = ref 0
+    let host =
+        { new IUsbHost with
+            member _.Wakeup _ = ()
+            member _.SetAttached _ = ()
+            member _.RemoteWakeup() =
+                if suspended.Value then
+                    suspended.Value <- false
+                    resumes.Value <- resumes.Value + 1 }
+    medium.Attach ctl
+    let desc =
+        { Device = Profiles.Ax211Bt.device; Config = Profiles.Ax211Bt.config; Bos = Profiles.Ax211Bt.bos
+          Strings = []; Speedmask = 2 }
+    let dev = BtUsbDevice(desc, ctl, host, fun _ _ -> ())
+    let ctrl bm req value (data: byte[]) =
+        dev.Control([| byte bm; byte req; byte value; 0uy; 0uy; 0uy; byte data.Length; 0uy |], data, data.Length) |> ignore
+    let readVersion () = ctrl 0x20 0 0 [| 0x01uy; 0x10uy; 0uy |]
+    let buf = Array.zeroCreate<byte> 64
+    let ms = 1_000_000L
+    ctrl 0 9 1 [||]
+    // event queued, then SET_FEATURE(remote wakeup), then the port suspends
+    readVersion ()
+    clock.Advance ms
+    ctrl 0 3 1 [||]
+    suspended.Value <- true
+    clock.Advance(20L * ms)
+    check "suspend: event queued before the port suspended wakes the host" (resumes.Value = 1) ($"resumes={resumes.Value}")
+    let n = dev.DataIn(0x81, buf, 64)
+    check "suspend: the event is delivered after resume" (n > 6 && buf.[0] = 0x0Euy && buf.[3] = 0x01uy && buf.[4] = 0x10uy) ($"n={n}")
+    // idle and drained: stays suspended
+    suspended.Value <- true
+    clock.Advance(1000L * ms)
+    check "suspend: no wakeup without data" (suspended.Value && resumes.Value = 1) ($"resumes={resumes.Value}")
+    // remote wakeup not enabled: never signal
+    ctrl 0 1 1 [||]
+    readVersion ()
+    clock.Advance(1000L * ms)
+    check "suspend: no wakeup while the feature is off" (suspended.Value && resumes.Value = 1) ($"resumes={resumes.Value}")
+    suspended.Value <- false
+    // bus reset: nothing from before it survives, whole or partly read
+    ctrl 0 9 1 [||]
+    readVersion ()
+    clock.Advance ms
+    dev.DataIn(0x81, buf, 5) |> ignore
+    dev.BulkEvent [| 1uy; 2uy; 3uy |]
+    dev.PortReset()
+    ctrl 0 9 1 [||]
+    let ev = dev.DataIn(0x81, buf, 64)
+    let acl = dev.DataIn(0x82, buf, 64)
+    check "bus reset drops queued and half-read IN data" (ev = UsbRc.NAK && acl = UsbRc.NAK) ($"ev={ev} acl={acl}")
+
+/// MT7922 interface 2 (ISO over interrupt).  btmtk keeps a read posted on 0x8a
+/// and resubmits it at once after an error, so an idle endpoint must NAK.
+let mtkIsoEndpoints () =
+    let clock = ManualClock()
+    let medium = AirMedium(clock, { new IAirLog with member _.Log(_, _) = () })
+    let ctl = Controller("ISO", Chips.mt7922Ident, Addr.parse "00:1B:DC:00:00:0F", clock, medium, fun _ _ -> ())
+    let host =
+        { new IUsbHost with
+            member _.Wakeup _ = ()
+            member _.SetAttached _ = ()
+            member _.RemoteWakeup() = () }
+    let make device config =
+        BtUsbDevice({ Device = device; Config = config; Bos = [||]; Strings = []; Speedmask = 4 }, ctl, host, fun _ _ -> ())
+    let ctrl (d: BtUsbDevice) bm req value index =
+        d.Control([| byte bm; byte req; byte value; 0uy; byte index; 0uy; 0uy; 0uy |], [||], 0)
+    let buf = Array.zeroCreate<byte> 512
+    let d = make Profiles.Mt7922Bt.device Profiles.Mt7922Bt.config
+    check "iso ep 0x8a stalls before SET_CONFIGURATION" (d.DataIn(0x8A, buf, 512) = UsbRc.STALL) ""
+    ctrl d 0 9 1 0 |> ignore
+    check "iso ep 0x8a NAKs when idle (alt 0)" (d.DataIn(0x8A, buf, 64) = UsbRc.NAK) ""
+    check "iso SET_INTERFACE 2 alt 1" (ctrl d 1 0x0B 1 2 = 0) ""
+    check "iso ep 0x8a NAKs when idle (alt 1)" (d.DataIn(0x8A, buf, 512) = UsbRc.NAK) ""
+    check "iso ep 0x0a accepts data" (d.DataOut(0x0A, buf, 512) = 512) ""
+    ctrl d 2 3 0 0x8A |> ignore
+    check "iso ep 0x8a stalls while halted" (d.DataIn(0x8A, buf, 512) = UsbRc.STALL) ""
+    ctrl d 1 0x0B 1 2 |> ignore
+    check "iso SET_INTERFACE clears the halt" (d.DataIn(0x8A, buf, 512) = UsbRc.NAK) ""
+    // the AX211 has no such endpoints
+    let a = make Profiles.Ax211Bt.device Profiles.Ax211Bt.config
+    ctrl a 0 9 1 0 |> ignore
+    check "undescribed ep stalls" (a.DataIn(0x8A, buf, 512) = UsbRc.STALL && a.DataOut(0x0A, buf, 512) = UsbRc.STALL) ""
+
 [<EntryPoint>]
 let main _ =
     crypto ()
     (try radio () with ex -> check "radio" false (ex.ToString()))
     (try usbDevice () with ex -> check "usbDevice" false (ex.ToString()))
+    (try suspendWakeup () with ex -> check "suspendWakeup" false (ex.ToString()))
+    (try mtkIsoEndpoints () with ex -> check "mtkIsoEndpoints" false (ex.ToString()))
     (try negativeFraming () with ex -> check "negativeFraming" false (ex.ToString()))
     (try mtkWmtPatch () with ex -> check "mtkWmtPatch" false (ex.ToString()))
     (try malformedDescriptors () with ex -> check "malformedDescriptors" false (ex.ToString()))

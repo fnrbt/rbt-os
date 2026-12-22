@@ -13,6 +13,10 @@
 #   PORT       root port (default 10: internal USB2 port like the X1's 1-10)
 #   ACCEL      tcg (default) | kvm;  ICOUNT default shift=1,sleep=off; off = none
 #   QEMU_BIN, MODEL_SO, TIMEOUT (default 1800), BOOT_DEADLINE (default 300)
+#   QEMU_LOCK  file to flock around QEMU instead of taking a b vm slot; set by
+#              run_oracle.sh, which also provides the host files (no b run)
+#   GUEST_PRE  guest script to run after the modules are loaded, before
+#              bt_guest.sh
 # Never uses /tmp or a display.  Exit status = verdict (0 = PASS).
 set -uo pipefail
 H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +27,7 @@ export TMPDIR="${TMPDIR_TRACKBT:-$ROOT/models/bt/runs/.tmp}"
 mkdir -p "$TMPDIR"
 unset DISPLAY WAYLAND_DISPLAY
 
-if [[ -z ${B_PIN_DIR:-} ]]; then
+if [[ -z ${B_PIN_DIR:-} && -z ${QEMU_LOCK:-} ]]; then
     B_PINS='qemu native:models/bt/Native nonative' exec "$B" run "$H/run_bt.sh"
 fi
 source "$ROOT/scripts/hostfiles.sh" || exit 3
@@ -107,6 +111,7 @@ for p in "${ORDER[@]}"; do
     echo "$b" >>"$I/mods/order"
 done
 cp "$H/bt_guest.sh" "$I/bin/bt_guest.sh"
+if [[ -n "${GUEST_PRE:-}" ]]; then cp "$GUEST_PRE" "$I/bin/guest_pre.sh" || exit 3; fi
 # BlueZ daemon side (only for the bluetoothctl tests): a private system bus
 # with an allow-all policy, root-only passwd, state on tmpfs.
 if [[ " $TESTS " = *" ctl"* ]]; then
@@ -138,6 +143,7 @@ echo "[bt] start \$(uname -r)"
 for m in \$(cat /mods/order); do
   insmod /mods/\$m ${MODARGS:-} || echo "[bt] insmod \$m failed"
 done
+[ -r /bin/guest_pre.sh ] && PROFILE=$PROFILE sh /bin/guest_pre.sh
 PROFILE=$PROFILE TESTS="$TESTS" sh /bin/bt_guest.sh
 echo "[probe] dmesg-begin"
 dmesg -r
@@ -168,12 +174,16 @@ printf 'cd %q; ' "$W" >"$W/cmdline.txt"
 printf '%q ' "${CMD[@]}" >>"$W/cmdline.txt"; echo >>"$W/cmdline.txt"
 VMARGS=()
 [[ $ACCEL = kvm ]] && VMARGS+=(--kvm)
-"$B" vm hold "${VMARGS[@]}" --pid "$BASHPID" --weight "${SMP:-2}" --mem 1024 --max "$TIMEOUT" --tag "fakebt $PROFILE" || exit 3
+if [[ -n ${QEMU_LOCK:-} ]]; then
+    exec {lockfd}>>"$QEMU_LOCK" && flock "$lockfd" || exit 3
+else
+    "$B" vm hold "${VMARGS[@]}" --pid "$BASHPID" --weight "${SMP:-2}" --mem 1024 --max "$TIMEOUT" --tag "fakebt $PROFILE" || exit 3
+fi
 start=$(date +%s.%N)
 (cd "$W" && python3 -I "$H/bt_watchdog.py" "$TIMEOUT" "${BOOT_DEADLINE:-300}" "${CMD[@]}")
 qrc=$?
 end=$(date +%s.%N)
-"$B" vm release --pid "$BASHPID"
+if [[ -n ${QEMU_LOCK:-} ]]; then exec {lockfd}>&-; else "$B" vm release --pid "$BASHPID"; fi
 elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
 echo "workdir=$W profile=$PROFILE port=$PORT accel=$ACCEL icount=${ICOUNT:-off} qemu_rc=$qrc elapsed=${elapsed}s"
 python3 -I "$H/bt_verdict.py" "$W" --profile "$PROFILE" --tests "$TESTS" --json "$W/verdict.json" | tee "$W/verdict.txt"

@@ -81,6 +81,13 @@ Sourced, and not listed below:
 | LE Set Data Length: request is sent on the next tick, Data Length Change only if values change | btmon |
 | adv interval floor 0x20 (20 ms) for reporting | spec minimum |
 
+## USB suspend and reset (Core/UsbDevice.fs)
+| Assumed | Confirm with |
+|---|---|
+| with DEVICE_REMOTE_WAKEUP on and IN data waiting, resume is signalled every 5 ms until the host reads the data or clears the feature | the model is not told when the port suspends, so the first signal can come sooner than the 5 ms of bus idle USB 2.0 7.1.7.7 requires; usbmon with timestamps of an autosuspended dongle for the real delay |
+| a bus reset discards events and ACL data not yet read by the host; controller state is kept | usbmon across a USB reset with an event pending |
+| MT7922 interface 2: EP 0x8a always NAKs and EP 0x0a discards, because no CIS/BIS is modelled | usbmon of an idle MT7922 after setup |
+
 ## Simulated peer (Core/Peer.fs)
 | Assumed | Confirm with |
 |---|---|

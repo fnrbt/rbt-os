@@ -26,6 +26,11 @@ BAD = [
 # btusb sets this quirk unconditionally on MT7922; hci_sync reports the
 # unsupported command even for real hardware.
 MTK_SYNC_QUIRK = "Bluetooth: hci0: HCI Enhanced Setup Synchronous Connection command is advertised, but not supported."
+# Unbinding btusb while the interface is up: usbcore disables the endpoints
+# first, so btusb's resubmit gets -ENOENT from usb_submit_urb() (no endpoint in
+# the host's own tables; the device is not involved).  Accepted only between
+# the markers the guest writes to /dev/kmsg around its own unbinds.
+UNBIND_RESUBMIT = re.compile(r"Bluetooth: hci0: urb \S+ failed to resubmit \(2\)")
 MANUFACTURER = {"ax211": 2, "mt7922": 70}
 
 EXPECT = {
@@ -34,8 +39,7 @@ EXPECT = {
               r"Bluetooth: hci0: Firmware loaded in \d+ usecs",
               r"Bluetooth: hci0: Device booted in \d+ usecs",
               r"Bluetooth: hci0: Found Intel DDC parameters: intel/ibt-0040-0041\.ddc",
-              r"Bluetooth: hci0: Applying Intel DDC parameters completed",
-              r"Bluetooth: hci0: Firmware timestamp 2026\.5 buildtype 1 build \d+"],
+              r"Bluetooth: hci0: Applying Intel DDC parameters completed"],
     "mt7922": [r"Bluetooth: hci0: HW/SW Version: 0x008a008a, Build Time: \d+",
                r"Bluetooth: hci0: Device setup in \d+ usecs"],
 }
@@ -52,9 +56,15 @@ def main():
     items = []
     add = lambda n, ok, d: items.append({"check": n, "ok": bool(ok), "detail": d})
     probs = []
+    unbinding = False
     for ln in dm.splitlines():
         mm = re.match(r"<(\d+)>\[\s*[\d.]+\]\s?(.*)", ln)
         lvl, txt = (int(mm.group(1)) & 7, mm.group(2)) if mm else (None, ln.strip())
+        if "fakebt-oracle: unbind " in txt:
+            unbinding = txt.endswith("begin")
+            continue
+        if unbinding and UNBIND_RESUBMIT.fullmatch(txt):
+            continue
         if a.profile == "mt7922" and txt == MTK_SYNC_QUIRK:
             continue
         if lvl is not None and lvl <= 4 and re.search(r"Bluetooth|btusb|btintel|btmtk|usb \d|xhci", txt):
@@ -64,6 +74,13 @@ def main():
                 probs.append(f"{what}: {txt}"); break
     add("dmesg-strict", dm and not probs, "; ".join(probs[:10]) or ("clean" if dm else "no dmesg"))
     miss = [p for p in EXPECT.get(a.profile, []) if not re.search(p, dm)]
+    if a.profile == "ax211":
+        # The operational firmware must report the build that was downloaded:
+        # file version NN-WW.YY -> "timestamp 20YY.WW" and build low byte NN.
+        fw = re.search(r"hci0: Firmware Version: (\d+)-(\d+)\.(\d+)", dm)
+        ts = re.search(r"hci0: Firmware timestamp (\d+)\.(\d+) buildtype 1 build (\d+)", dm)
+        if not (fw and ts and (int(ts[1]) - 2000, int(ts[2]), int(ts[3]) & 0xFF) == (int(fw[3]), int(fw[2]), int(fw[1]))):
+            miss.append(f"running firmware ({ts and ts[0]}) is not the downloaded one ({fw and fw[0]})")
     bound = re.search(r"usbcore: registered new interface driver btusb", dm)
     add("probe", bound and not miss, "missing: " + "; ".join(miss) if miss else "vendor setup complete")
     try:

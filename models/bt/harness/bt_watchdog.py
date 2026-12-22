@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-STEP = re.compile(rb"\[bt\] STEP ([a-z0-9]+) ([1-9][0-9]*)\r?")
+STEP = re.compile(rb"\[bt\] STEP ([a-z0-9-]+) ([1-9][0-9]*)\r?")
 
 
 def watch(vm, serial, total, boot):

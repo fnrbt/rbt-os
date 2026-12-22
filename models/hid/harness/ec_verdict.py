@@ -345,7 +345,10 @@ def main():
     bad_re = re.compile(r'ACPI Error|ACPI BIOS Error|ACPI Warning|Firmware Bug|FW_BUG|EC: .*timeout|'
                         r'stale EC events|IRQ storm|GPE storm|'
                         r'AE_[A-Z_]+|battery: .*failed|_BIX|_BST evaluation|video.*failed', re.I)
-    bad_lines = [l for l in dmesg.splitlines() if bad_re.search(l) and 'Query(' not in l]
+    # QEMU's i440fx DSDT has no PCI-root _OSC; Linux reports that at info level
+    # on every pc boot, with or without the EC.
+    root_osc = re.compile(r'acpi PNP0A03:00: _OSC: platform retains control of PCIe features \(AE_ERROR\)$')
+    bad_lines = [l for l in dmesg.splitlines() if bad_re.search(l) and 'Query(' not in l and not root_osc.search(l)]
     check('dmesg', not bad_lines, 'clean' if not bad_lines else bad_lines[0].strip()[-150:] +
           (' (+%d more)' % (len(bad_lines) - 1) if len(bad_lines) > 1 else ''))
 

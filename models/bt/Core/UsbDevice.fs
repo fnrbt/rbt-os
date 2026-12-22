@@ -41,6 +41,8 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
     let mutable scoOutLen = 0
     let mutable scoPacket = 0
     let alternates = Dictionary<struct (int * int), int>()
+    /// interrupt endpoints as described: (address, interface, alternate setting)
+    let intrEps = HashSet<struct (int * int * int)>()
     let clearScoRx () =
         scoq.Clear()
         scoHead <- null
@@ -75,6 +77,8 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
                                 if not (alternates.ContainsKey key) then alternates.Add(key, 0)
                             else
                                 iface <- -1
+                        | 5uy when iface >= 0 && n >= 7 && cfg.[off + 3] &&& 3uy = 3uy ->
+                            intrEps.Add(struct (int cfg.[off + 2], iface, alt)) |> ignore
                         | 5uy when iface = 1 && n >= 7 && cfg.[off + 2] = 0x83uy ->
                             alternates.[struct (iface, alt)] <- Le.u16 cfg (off + 4) &&& 0x7FF
                         | _ -> ()
@@ -86,6 +90,11 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
     let mutable remoteWakeup = false
     let altSetting = Dictionary<int, int>()
     let halted = HashSet<int>()
+    /// ep is an interrupt endpoint of the current configuration and settings
+    let activeIntr (ep: int) =
+        config <> 0
+        && intrEps |> Seq.exists (fun (struct (e, i, a)) ->
+            e = ep && a = (match altSetting.TryGetValue i with | true, v -> v | _ -> 0))
     let outBuf = List<byte>()
     let mutable vendor : IUsbVendor option = None
     let mutable bulkCommands : unit -> bool = fun () -> false
@@ -104,17 +113,39 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
     let bulkInEp = 0x82
     let bulkOutEp = 0x02
 
+    // Remote wakeup.  The host enables the feature and only then suspends the
+    // port, and the port ignores a resume signal unless it is suspended.  The
+    // device is not told when that happens (hardware infers it from bus idle),
+    // so while the feature is on and IN data waits, keep signalling: otherwise
+    // data queued just before the suspend would never reach the host.
+    let wakeRetryNs = 5_000_000L      // USB 2.0 7.1.7.7: resume only after 5 ms of idle
+    let mutable wakeTimer = false
+    let inPending () = not (isNull evHead) || evq.Count > 0 || aclq.Count > 0
+    let rec signalWake () =
+        if remoteWakeup && inPending () then
+            host.RemoteWakeup()
+            if not wakeTimer then
+                wakeTimer <- true
+                ctl.After(wakeRetryNs, fun () ->
+                    wakeTimer <- false
+                    signalWake ())
+    let dropIn () =
+        evq.Clear()
+        aclq.Clear()
+        evHead <- null
+        evOff <- 0
+
     do
         ctl.OnEvent <- fun e ->
             evq.Enqueue e
             evCount <- evCount + 1L
             host.Wakeup intrEp
-            if remoteWakeup then host.RemoteWakeup()
+            signalWake ()
         ctl.OnAcl <- fun a ->
             aclq.Enqueue a
             aclIn <- aclIn + 1L
             host.Wakeup bulkInEp
-            if remoteWakeup then host.RemoteWakeup()
+            signalWake ()
         ctl.OnSco <- fun p ->
             // Cap latency and storage independently of the USB host's poll rate.
             if scoPacket > 0 && scoq.Count < ctl.Ident.ScoPkts then scoq.Enqueue p
@@ -135,10 +166,13 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
     member _.BulkEvent(e: byte[]) =
         aclq.Enqueue e
         host.Wakeup bulkInEp
+        signalWake ()
 
     member _.ConfigDescriptor(value: int) =
         if hasConfigHeader && value = int desc.Config.[5] then desc.Config else [||]
 
+    /// Bus reset: back to the Default state with empty endpoint buffers.  The
+    /// controller behind them (connections, firmware) keeps running.
     member this.PortReset() =
         address <- 0
         config <- 0
@@ -146,6 +180,7 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
         halted.Clear()
         remoteWakeup <- false
         outBuf.Clear()
+        dropIn ()
         scoPacket <- 0
         clearSco ()
 
@@ -156,7 +191,7 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
         halted.Clear()
         remoteWakeup <- false
         outBuf.Clear()
-        evq.Clear(); aclq.Clear(); evHead <- null; evOff <- 0
+        dropIn ()
         scoPacket <- 0
         clearSco ()
 
@@ -222,6 +257,8 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
                 match alternates.TryGetValue(struct (wIndex, wValue)) with
                 | true, packet when config <> 0 && recip = 1 ->
                     altSetting.[wIndex] <- wValue
+                    for struct (e, i, _) in intrEps do
+                        if i = wIndex then halted.Remove e |> ignore
                     if wIndex = 1 then
                         halted.Remove 0x83 |> ignore
                         halted.Remove 3 |> ignore
@@ -240,7 +277,10 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
             | 0x01 | 0x03 ->      // CLEAR / SET_FEATURE
                 let set = bReq = 0x03
                 match recip, wValue with
-                | 0, 1 -> remoteWakeup <- set; 0
+                | 0, 1 ->
+                    remoteWakeup <- set
+                    signalWake ()
+                    0
                 | 2, 0 ->
                     (if set then halted.Add wIndex |> ignore else halted.Remove wIndex |> ignore)
                     0
@@ -298,6 +338,9 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
                     pos <- pos + n
                     if scoInOff = scoHead.Length then scoHead <- null
             pos
+        // MT7922 ISO-over-interrupt pipe: this controller has no isochronous
+        // channels, so there is never data; idle is NAK, not an error.
+        elif activeIntr ep then UsbRc.NAK
         else UsbRc.STALL
 
     member this.DataOut(ep: int, buf: byte[], len: int) : int =
@@ -340,4 +383,6 @@ type BtUsbDevice(desc: Descriptors, ctl: Controller, host: IUsbHost, log: int ->
                         ctl.ScoFromHost(scoOut, size)
                         scoOutLen <- 0
             if malformed then scoOutLen <- 0; UsbRc.STALL else len
+        // ISO data can only name a handle that does not exist: discarded
+        elif activeIntr ep then len
         else UsbRc.STALL
