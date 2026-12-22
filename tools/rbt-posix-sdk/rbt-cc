@@ -182,7 +182,9 @@ for f in \
     -U__linux__ \
     -U__unix__ \
     -D_FORTIFY_SOURCE=0 \
-    "-I$SDK_DIR/include"
+    "-I$SDK_DIR/include" \
+    "-isystem" \
+    "$SDK_DIR/include/posix"
 do
     append_line "$base_cflags_f" "$f"
 done

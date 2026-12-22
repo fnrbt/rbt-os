@@ -27,8 +27,9 @@ COPY tools/rbt-posix-sdk/rbt-posix.ld tools/rbt-posix-sdk/rbt-cc /src/tools/rbt-
 
 RUN set -eu; \
     SDK=/opt/rbt-posix-sdk; \
-    mkdir -p "$SDK/bin" "$SDK/lib" "$SDK/include" "$SDK/dotnet-pal"; \
+    mkdir -p "$SDK/bin" "$SDK/lib" "$SDK/include" "$SDK/include/posix" "$SDK/dotnet-pal"; \
     cp /src/user/libc/*.h "$SDK/include/"; \
+    cp -r /src/user/libc/include/. "$SDK/include/posix/"; \
     cp /src/user/dotnet-pal/rbt_pal.h "$SDK/include/rbt_pal.h"; \
     cp /src/user/dotnet-pal/rbt_pal.h "$SDK/dotnet-pal/rbt_pal.h"; \
     cp /src/tools/rbt-posix-sdk/rbt-posix.ld "$SDK/rbt-posix.ld"; \
@@ -46,6 +47,7 @@ RUN set -eu; \
     gcc $CFLAGS -c /src/user/libc/rbt_dl.c -o "$BUILD/rbt_dl.o"; \
     gcc $CFLAGS -c /src/user/libc/rbt_dl_pal.c -o "$BUILD/rbt_dl_pal.o"; \
     gcc $CFLAGS -c /src/user/libc/rbt_posix_sig.c -o "$BUILD/rbt_posix_sig.o"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_posix_global.c -o "$BUILD/rbt_posix_global.o"; \
     ar rcs "$SDK/lib/librbt_posix.a" \
         "$BUILD/rbt_pal.o" \
         "$BUILD/rbt_freestanding.o" \
@@ -54,7 +56,8 @@ RUN set -eu; \
         "$BUILD/rbt_posix_net.o" \
         "$BUILD/rbt_dl.o" \
         "$BUILD/rbt_dl_pal.o" \
-        "$BUILD/rbt_posix_sig.o"; \
+        "$BUILD/rbt_posix_sig.o" \
+        "$BUILD/rbt_posix_global.o"; \
     rm -rf "$BUILD" /src
 
 ENV RBT_SDK_DIR=/opt/rbt-posix-sdk
