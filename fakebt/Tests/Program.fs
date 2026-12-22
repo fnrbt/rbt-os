@@ -229,6 +229,27 @@ let usbDevice () =
     let an = dev.DataIn(0x81, ev, ev.Length)
     check "usb re-init Read BD_ADDR matches controller"
         (an = 12 && ev.[0] = 0x0Euy && ev.[3] = 0x09uy && ev.[4] = 0x10uy && ev.[5] = 0uy && Addr.eq (Le.sub ev 6 6) ctl.Address) ""
+    // GET_DESCRIPTOR BOS + invalid string descriptor index stall
+    let bosBuf = Array.zeroCreate<byte> 5
+    check "usb GET_DESCRIPTOR BOS header" (dev.Control(setup 0x80 0x06 0x0F00 0 5, bosBuf, 5) = 5 && bosBuf.[1] = 0x0Fuy) ""
+    check "usb GET_DESCRIPTOR missing string stalls" (dev.Control(setup 0x80 0x06 0x0399 0x0409 16, descBuf, 16) = UsbRc.STALL) ""
+    // Unconfigured SET_CONFIGURATION 0 clears alt setting & halts cleanly
+    check "usb SET_INTERFACE (1,0) before unconfigure" (ctrl 0x01 0x0B 0 1 [||] = 0) ""
+    check "usb SET_FEATURE ENDPOINT_HALT on bulk IN/OUT"
+        (ctrl 0x02 0x03 0 0x82 [||] = 0 && ctrl 0x02 0x03 0 0x02 [||] = 0 &&
+         dev.DataIn(0x82, ev, ev.Length) = UsbRc.STALL && dev.DataOut(0x02, [| 0x01uy |], 1) = UsbRc.STALL) ""
+    check "usb CLEAR_FEATURE ENDPOINT_HALT restores bulk IN"
+        (ctrl 0x02 0x01 0 0x82 [||] = 0 && dev.DataIn(0x82, ev, ev.Length) = UsbRc.NAK) ""
+    check "usb SET_CONFIGURATION 0 clears config and bulk OUT halt"
+        (ctrl 0x00 0x09 0 0 [||] = 0 && dev.Configuration = 0 &&
+         dev.Control(setup 0x82 0x00 0 0x02 2, st, 2) = 2 && st.[0] = 0uy) ""
+    // Double Detached() is idempotent and empty HCI command lints cleanly
+    dev.Detached()
+    dev.Detached()
+    let lint1 = dev.Lint
+    check "usb empty HCI command lints without throwing" (ctrl 0x20 0x00 0 0 [||] = 0 && dev.Lint = lint1 + 1) ""
+    check "usb unexpected control request stalls and lints"
+        (let l = dev.Lint in dev.Control(setup 0x40 0xFE 0 0 0, [||], 0) = UsbRc.STALL && dev.Lint = l + 1) ""
 
 [<EntryPoint>]
 let main _ =

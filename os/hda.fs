@@ -385,21 +385,53 @@ let private hdaWType (d: HdaState) (cad: int) (nid: int) =
 // entries, but SET_CONNECT_SEL and input amp indices count *expanded*
 // entries. Keep unknown widget numbers in the list so indices never shift.
 let hdaDecodeConnections (dest: int[]) count (word: int) bits entries =
-    let mask = (1 <<< (bits - 1)) - 1
-    let mutable n = count
-    let mutable i = 0
-    while i < entries && n >= 0 do
-        let raw = word >>> (i * bits)
-        let last = raw &&& mask
-        let range = raw &&& (mask + 1) <> 0
-        let first = if not range then last elif n = 0 then 0 else dest.[n - 1] + 1
-        if first = 0 || first > last || last - first >= dest.Length - n then n <- -1
-        else
-            for v = first to last do
-                dest.[n] <- v
-                n <- n + 1
-        i <- i + 1
-    n
+    if entries = 0 then count
+    elif (bits <> 8 && bits <> 16) || count < 0 || count >= dest.Length || entries < 0 || entries > 32 / bits then -1
+    else
+        let mask = (1 <<< (bits - 1)) - 1
+        let mutable n = count
+        let mutable i = 0
+        while i < entries && n >= 0 do
+            let raw = word >>> (i * bits)
+            let last = raw &&& mask
+            let range = raw &&& (mask + 1) <> 0
+            let first = if not range then last elif n = 0 then 0 else dest.[n - 1] + 1
+            if first = 0 || first > last || last - first >= dest.Length - n then n <- -1
+            else
+                for v = first to last do
+                    dest.[n] <- v
+                    n <- n + 1
+            i <- i + 1
+        n
+
+// HDA 1.0a §7.3.3.10 GET_POWER_STATE (0xF05): bits [7:4] = PS-Act,
+// bit 8 = PS-Error, bit 10 = PS-SettingsReset. Returns 1 ok, 0 pending, -1 err.
+let hdaPowerStateMatch (raw: int) (target: int) : int =
+    if raw = -1 || (raw &&& 0x100) <> 0 || (target = 0 && (raw &&& 0x400) <> 0) then -1
+    elif ((raw >>> 4) &&& 0xF) = (target &&& 0xF) then 1
+    else 0
+
+let private hdaSetPower (d: HdaState) (cad: int) (nid: int) (state: int) =
+    let target = state &&& 0xF
+    if hdaVerb d cad nid 0x705 target = -1 then false
+    else
+        let mutable i = 0
+        let mutable st = 0
+        while st = 0 && i < 20 do
+            st <- hdaPowerStateMatch (hdaVerb d cad nid 0xF05 0) target
+            if st = 0 then
+                spinUs 500L<us>
+                i <- i + 1
+        st = 1
+
+// Rank candidate capture pins for analog codecs (combo-jack / headset mic
+// fallback). Higher is preferred; 0 = unusable.
+let hdaPickHeadsetMic (dev: int) (conn: int) (caps: int) : int =
+    if (caps &&& 0x200) <> 0 || conn = 1 then 0
+    elif dev = 0xA && conn = 2 then 3   // fixed internal mic
+    elif dev = 0xA then 2               // external / combo headset mic jack
+    elif dev = 8 then 1                 // line-in fallback
+    else 0
 
 let private hdaConnections (d: HdaState) cad nid (dest: int[]) =
     let param =
@@ -435,7 +467,7 @@ let private hdaScanCodec (d: HdaState) (cad: int) =
             n <- n + 1
     let afg = (tg d (512 + cad))
     if afg <> 0 then
-        hdaVerb d cad afg 0x705 0 |> ignore            // AFG -> D0
+        hdaSetPower d cad afg 0 |> ignore              // AFG D3 -> D0
         syncUntil Never (deadlineInUs 1000L<us>) |> ignore
         let ws = hdaParam d cad afg 0x04
         if ws <> -1 then
@@ -447,8 +479,8 @@ let private hdaScanCodec (d: HdaState) (cad: int) =
                 if wcaps = -1 then ts d (0 + cad * 64 + w) 0
                 else
                     ts d (0 + cad * 64 + w) wcaps
-                    // widget power control (caps bit 10): D0, as the AFG
-                    if (wcaps &&& 0x400) <> 0 then hdaVerb d cad w 0x705 0 |> ignore
+                    // widget power control (caps bit 10): D3 -> D0, wait PS-Act
+                    if (wcaps &&& 0x400) <> 0 then hdaSetPower d cad w 0 |> ignore
                     if hdaWType d cad w = 4 then
                         let pcfg = hdaVerb d cad w 0xF1C 0
                         // Mark timed-out pins as connectivity=No Connection (bits 31:30 = 01).
@@ -502,26 +534,27 @@ let private hdaPickAdc (d: HdaState) (cad: int) =
                 i <- i + 1
         w <- w + 1
 
-let private hdaScanAnalogPins (d: HdaState) (cad: int) =
+let private hdaScanAnalogPins (d: HdaState) (cad: int) : struct (int * int * int) =
     let mutable lineOut = 0
-    let mutable lineIn = 0
+    let mutable fixedMic = 0
     let mutable jackMic = 0
+    let mutable lineIn = 0
     let mutable w = (tg d (520 + cad))
     while w < (tg d (520 + cad)) + (tg d (524 + cad)) && w < 64 do
-        if hdaWType d cad w = 4 && tg d (cad * 64 + w) &&& 0x200 = 0 && hdaPinConn d cad w <> 1 then
+        let wcaps = tg d (cad * 64 + w)
+        if hdaWType d cad w = 4 && wcaps &&& 0x200 = 0 && hdaPinConn d cad w <> 1 then
             let kind = hdaPinDev d cad w
             if kind = 0 && lineOut = 0 then lineOut <- w
             if kind = 1 && d.AnSpk = 0 then d.AnSpk <- w
             if kind = 2 && d.AnHp = 0 then d.AnHp <- w
-            if kind = 8 && lineIn = 0 then lineIn <- w
-            if kind = 0xA then
-                if hdaPinConn d cad w = 2 then
-                    if d.AnMic = 0 then d.AnMic <- w
-                elif jackMic = 0 then jackMic <- w
+            let micRank = hdaPickHeadsetMic kind (hdaPinConn d cad w) wcaps
+            if micRank = 3 && fixedMic = 0 then fixedMic <- w
+            elif micRank = 2 && jackMic = 0 then jackMic <- w
+            elif micRank = 1 && lineIn = 0 then lineIn <- w
         w <- w + 1
     // A codec can have just a pair of jacks with no fixed laptop endpoints.
     if d.AnSpk = 0 then d.AnSpk <- lineOut
-    if d.AnMic = 0 then d.AnMic <- if jackMic <> 0 then jackMic else lineIn
+    struct (fixedMic, jackMic, lineIn)
 
 // Output amp caps of a widget, the AFG's unless it overrides (caps bit 3)
 let private hdaOutAmpCaps (d: HdaState) (cad: int) (nid: int) =
@@ -568,12 +601,22 @@ let private hdaSetupAnalogOut (d: HdaState) () =
     hdaApplyJack d ()
     if d.AnDacSpk <> 0 || d.AnDacHp <> 0 then d.OutPresent <- 1
 
-let private hdaSetupAnalogIn (d: HdaState) () =
+let private hdaSetupAnalogIn (d: HdaState) (fixedMic: int) (jackMic: int) (lineIn: int) =
     let cad = d.AnCad
-    if d.AnMic <> 0 then hdaPickAdc d cad
+    let tryMic pin =
+        if pin <> 0 && d.AnAdc = 0 then
+            let pinCaps = hdaParam d cad pin 0x0C
+            if pinCaps = -1 || pinCaps &&& 0x20 <> 0 then
+                d.AnMic <- pin
+                hdaPickAdc d cad
+                if d.AnAdc = 0 then d.AnMic <- 0
+    tryMic fixedMic
+    tryMic jackMic
+    tryMic lineIn
     if d.AnAdc <> 0 then
         // snd_hda_get_default_vref: preserve firmware PIN_VREF50 on pins
-        // offering 80% too. Line input and digital mics need no bias.
+        // offering 80% too (only when VREF50 is advertised in pin caps).
+        // Line input and digital mics need no bias.
         let bias =
             if hdaPinDev d cad d.AnMic <> 0xA then 0
             else
@@ -581,7 +624,7 @@ let private hdaSetupAnalogIn (d: HdaState) () =
                 if pinCaps = -1 then 0
                 elif pinCaps &&& 0x1000 <> 0 then
                     let cur = hdaVerb d cad d.AnMic 0xF07 0
-                    if cur <> -1 && (cur &&& 0x07) = 1 then 1
+                    if cur <> -1 && (cur &&& 0x07) = 1 && pinCaps &&& 0x0200 <> 0 then 1
                     elif cur = -1 then (if pinCaps &&& 0x0200 <> 0 then 1 else 0)
                     else 4
                 elif pinCaps &&& 0x0200 <> 0 then 1
@@ -606,9 +649,9 @@ let private hdaSetupAnalogIn (d: HdaState) () =
 
 let private hdaSetupAnalog (d: HdaState) (cad: int) =
     d.AnCad <- cad
-    hdaScanAnalogPins d cad
+    let struct (fixedMic, jackMic, lineIn) = hdaScanAnalogPins d cad
     hdaSetupAnalogOut d ()
-    hdaSetupAnalogIn d ()
+    hdaSetupAnalogIn d fixedMic jackMic lineIn
     putS "[HDA] codec "
     putd cad
     putS " analog "
@@ -826,8 +869,8 @@ let private diStreamOn (d: HdaState) (on: int) =
             // our first converter is input zero on those pins.
             let idx = if n = 0 then 0 else hdaConnIndex d n d.DiCvt
             if idx >= 0 then hdaVerb d cad pin 0x701 idx |> ignore
-            hdaVerb d cad pin 0x705 0 |> ignore
-            hdaVerb d cad d.DiCvt 0x705 0 |> ignore
+            hdaSetPower d cad pin 0 |> ignore
+            hdaSetPower d cad d.DiCvt 0 |> ignore
             hdaVerb d cad d.DiCvt 2 audFmt |> ignore
             hdaVerb d cad d.DiCvt 0x72D 1 |> ignore        // 2 channels
             hdaVerb d cad pin 0x734 0x00 |> ignore       // ASP slot 0 <- channel 0

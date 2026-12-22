@@ -177,10 +177,29 @@ let ipcSerialOfPid (pid: int) : int =
     let b = ipcProcOf pid
     if ipcProcOk b then int (overlay<IpcProc> b).Serial else 0
 
-// IRQ ownership lasts for the device's lifetime. Install the gate before
-// programming the device. No heap references are reachable from the ISR.
+// IRQ ownership lasts until the source is masked/quiesced and freed via
+// irqWaitFree / vectorFree. Install the gate before programming the device.
+// No heap references are reachable from the ISR.
+// Page 2 tail (offsets 12032..12103, below procBlocksOffset = 12288) holds
+// three 24-byte bitmaps over vectors [lyrVectorFirst .. lyrVectorLast]:
+//   +12032 free vectors ready for reuse
+//   +12056 vectors whose IDT gate points to a plain isrWakeStub (no device MMIO)
+//   +12080 vectors currently owned via irqWaitAlloc
 [<Measure>] type irqwait
 type IrqWait = int<irqwait>
+let private rtIrqFreeMapOff = 12032<bytes>
+let private rtIrqPlainStubOff = 12056<bytes>
+let private rtIrqOwnedMapOff = 12080<bytes>
+let private rtIrqVecIndex (v: int) : int =
+    if v < lyrVectorFirst || v > lyrVectorLast || lyrVectorReserved v then -1
+    else v - lyrVectorFirst
+let private rtIrqBitGet (a: KPtr) (baseOff: int<bytes>) (idx: int) : bool =
+    (kRd64 a (baseOff + (idx >>> 6) * 8<bytes>) &&& (1L <<< (idx &&& 63))) <> 0L
+let private rtIrqBitSet (a: KPtr) (baseOff: int<bytes>) (idx: int) (v: bool) =
+    let off = baseOff + (idx >>> 6) * 8<bytes>
+    let mask = 1L <<< (idx &&& 63)
+    let old = kRd64 a off
+    kWr64 a off (if v then old ||| mask else old &&& ~~~mask)
 let irqWaitVector (w: IrqWait) : int<vector> = int w * 1<vector>
 let rtIrqCounter (w: IrqWait) : KPtr =
     kAdd (rtAreaGet ()) (8192<bytes> + (int w - lyrVectorFirst) * 24<bytes>)
@@ -202,17 +221,124 @@ let irqSetWaiter (w: IrqWait) (state: KPtr) =
     dmaRmb ()
 let irqWaitCount (w: IrqWait) : int = int (kRd64 (rtIrqCounter w) 0<bytes>)
 let irqWaitAlloc () : IrqWait =
-    if (lyrVectorLast - lyrVectorFirst + 1) * 24 > 4096 then failwith "rt: IRQ table full"
-    let v = vectorAlloc ()
-    let w = int v * 1<irqwait>
-    isrWakeStub v (rtIrqCounter w)
-    w
+    let count = lyrVectorLast - lyrVectorFirst + 1
+    if count * 24 > 3840 || rtIrqOwnedMapOff + 24<bytes> > procBlocksOffset then failwith "rt: IRQ table full"
+    let a = rtAreaGet ()
+    let mutable reused = -1
+    let mutable plain = false
+    rtLock a
+    let mutable idx = 0
+    while idx < count && reused < 0 do
+        if rtIrqBitGet a rtIrqFreeMapOff idx then
+            reused <- idx
+            plain <- rtIrqBitGet a rtIrqPlainStubOff idx
+            rtIrqBitSet a rtIrqFreeMapOff idx false
+            rtIrqBitSet a rtIrqOwnedMapOff idx true
+        idx <- idx + 1
+    rtUnlock a
+    if reused >= 0 then
+        let v = (lyrVectorFirst + reused) * 1<vector>
+        let w = int v * 1<irqwait>
+        let p = rtIrqCounter w
+        kXchg64 p 8<bytes> 0L |> ignore
+        dmaRmb ()
+        kWr64 p 16<bytes> (kRd64 p 0<bytes>)
+        if not plain then
+            isrWakeStub v p
+            rtLock a
+            rtIrqBitSet a rtIrqPlainStubOff reused true
+            rtUnlock a
+        w
+    else
+        let v = vectorAlloc ()
+        let w = int v * 1<irqwait>
+        isrWakeStub v (rtIrqCounter w)
+        let i = int v - lyrVectorFirst
+        if i >= 0 && i < count then
+            rtLock a
+            rtIrqBitSet a rtIrqFreeMapOff i false
+            rtIrqBitSet a rtIrqPlainStubOff i true
+            rtIrqBitSet a rtIrqOwnedMapOff i true
+            rtUnlock a
+        w
+// Reclaim an IrqWait only after the caller has masked/quiesced its source.
+// Never frees executable stub memory of a live IDT gate (safe against cross-CPU
+// late interrupts); diverts any custom MMIO-masking stub back to a plain wake stub.
+let irqWaitFree (w: IrqWait) (quiesced: bool) : bool =
+    if not quiesced then false
+    else
+        let v = int w
+        let idx = rtIrqVecIndex v
+        let a = rtAreaGet ()
+        if idx < 0 || kIsNull a then false
+        else
+            rtLock a
+            let owned = rtIrqBitGet a rtIrqOwnedMapOff idx
+            let alreadyFree = rtIrqBitGet a rtIrqFreeMapOff idx
+            let plain = rtIrqBitGet a rtIrqPlainStubOff idx
+            if not owned || alreadyFree then
+                rtUnlock a
+                false
+            else
+                rtIrqBitSet a rtIrqOwnedMapOff idx false
+                rtUnlock a
+                let p = rtIrqCounter w
+                kXchg64 p 8<bytes> 0L |> ignore
+                dmaRmb ()
+                kWr64 p 16<bytes> (kRd64 p 0<bytes>)
+                if not plain then
+                    isrWakeStub (v * 1<vector>) p
+                rtLock a
+                rtIrqBitSet a rtIrqPlainStubOff idx true
+                rtIrqBitSet a rtIrqFreeMapOff idx true
+                rtUnlock a
+                true
+// Reclaim a raw allocatable IDT vector only when masked/quiesced and not owned
+// by an active IrqWait (those must be released via irqWaitFree).
+let vectorFree (v: int<vector>) (quiesced: bool) : bool =
+    if not quiesced then false
+    else
+        let raw = int v
+        let idx = rtIrqVecIndex raw
+        let a = rtAreaGet ()
+        if idx < 0 || kIsNull a then false
+        else
+            rtLock a
+            let owned = rtIrqBitGet a rtIrqOwnedMapOff idx
+            let alreadyFree = rtIrqBitGet a rtIrqFreeMapOff idx
+            if owned || alreadyFree then
+                rtUnlock a
+                false
+            else
+                rtUnlock a
+                let p = rtIrqCounter (raw * 1<irqwait>)
+                kXchg64 p 8<bytes> 0L |> ignore
+                dmaRmb ()
+                kWr64 p 16<bytes> (kRd64 p 0<bytes>)
+                isrWakeStub v p
+                rtLock a
+                rtIrqBitSet a rtIrqPlainStubOff idx true
+                rtIrqBitSet a rtIrqFreeMapOff idx true
+                rtUnlock a
+                true
 // INTx only. Configure before unmasking the source.
 let irqWaitMask (w: IrqWait) (reg: MmioBase) (off: int<regoff>) (value: int) =
+    let idx = rtIrqVecIndex (int w)
+    if idx >= 0 then
+        let a = rtAreaGet ()
+        rtLock a
+        rtIrqBitSet a rtIrqPlainStubOff idx false
+        rtUnlock a
     isrWakeMaskStub (irqWaitVector w) (rtIrqCounter w) reg off value
 
 /// IOAPIC level-triggered IRQ: mask the redirection register before EOI.
 let irqWaitMaskIoapic (w: IrqWait) (controller: MmioBase) (lock: SpinLock) (reg: int<regoff>) (value: int) =
+    let idx = rtIrqVecIndex (int w)
+    if idx >= 0 then
+        let a = rtAreaGet ()
+        rtLock a
+        rtIrqBitSet a rtIrqPlainStubOff idx false
+        rtUnlock a
     isrWakeIoapicStub (irqWaitVector w) (rtIrqCounter w) controller lock reg value
 
 // ---- shared: proc stacks (RB2's S2 finding: an overflow silently corrupted what lay below) ----

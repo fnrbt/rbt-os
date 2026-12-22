@@ -518,17 +518,25 @@ let private nvmeTeardownQueues (c: KPtr) =
     let b = nvmeBdf c
     ioStopMaster b
     if ncGet c NC_VEC <> 0 || ncGet c NC_WAIT <> 0 then
+        let mutable irqQuiesced = false
         let cmd = pciRd16 b 4<regoff>
         if cmd <> 0xFFFF && (cmd &&& 2) <> 0 then
             let cap = pciCapFind b 0x11
             if cap <> 0<regoff> then
                 let ctrl = pciRd16 b (cap + 2<regoff>)
                 if ctrl <> 0xFFFF && (ctrl &&& 0x8000) <> 0 then
-                    if stopped = 1 then msixReset b |> ignore
+                    if stopped = 1 then
+                        irqQuiesced <- msixReset b
                     else
                         msixMaskEntry b 0 true
                         pciWr16 b (cap + 2<regoff>) (ctrl &&& ~~~0x8000)
-        // rt.fs has no irqWaitFree/vectorFree; clear driver state references.
+                elif ctrl <> 0xFFFF && (ctrl &&& 0x8000) = 0 then
+                    irqQuiesced <- stopped = 1
+        let w = ncGet c NC_WAIT
+        if w <> 0 then
+            let irActive = ioDomainIr (nvmeDmaDomain c)
+            if not (irqWaitFree (w * 1<irqwait>) (irqQuiesced && not irActive)) then
+                nvmeLog c "warn: retaining IRQ wait vector (not quiesced or IR-remapped)\n"
         ncSet c NC_WAIT 0
         ncSet c NC_VEC 0
     let mapped = ncGet c NC_MAPPED
