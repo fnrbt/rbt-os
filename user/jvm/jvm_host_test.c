@@ -375,6 +375,7 @@ typedef struct mock_w32_ctx {
     int last_err;
     int revoked;
     uint64_t expected_pkg_cap;
+    uint64_t expected_log_cap;
     uint64_t expected_vfs_cap;
     size_t byte_quota;
     size_t bytes_used;
@@ -383,6 +384,13 @@ typedef struct mock_w32_ctx {
     int pkg_closes;
     int vfs_opens;
     int vfs_closes;
+    int vfs_unlinks;
+    int vfs_revokes;
+    char log_buf[512];
+    size_t log_len;
+    int bad_read_overflow;
+    int bad_write_overflow;
+    int bad_list_name_mode;
     mock_vfs_node_t nodes[32];
     mock_vfs_fd_t fds[16];
     int pkg_fd_open[2];
@@ -486,6 +494,9 @@ static int64_t w32_pkg_read(void *ctx, int64_t h, uint64_t off, void *dst, size_
     if (to_read > 0U) {
         memcpy(dst, src + off, to_read);
     }
+    if (m->bad_read_overflow) {
+        return (int64_t)len + 1;
+    }
     return (int64_t)to_read;
 }
 
@@ -563,6 +574,7 @@ static int64_t w32_vfs_read(void *ctx, uint64_t cap, int64_t fd, uint64_t off, v
     size_t avail = n->size - (size_t)off;
     size_t to_read = (len < avail) ? len : avail;
     if (to_read > 0U) memcpy(dst, n->data + off, to_read);
+    if (m->bad_read_overflow) return (int64_t)len + 1;
     return (int64_t)to_read;
 }
 
@@ -580,6 +592,7 @@ static int64_t w32_vfs_write(void *ctx, uint64_t cap, int64_t fd, uint64_t off, 
     if (len > 0U) memcpy(n->data + off, src, len);
     n->size = new_sz;
     m->bytes_used += delta;
+    if (m->bad_write_overflow) return (int64_t)len + 1;
     return (int64_t)len;
 }
 
@@ -617,6 +630,26 @@ static int64_t w32_vfs_list(void *ctx, uint64_t cap, const char *p, size_t plen,
                             jvm_vfs_dirent_t *out, size_t max_e, uint64_t *out_total) {
     mock_w32_ctx_t *m = (mock_w32_ctx_t *)ctx;
     if (!w32_check_cap(m, cap) || !w32_check_path(m, p, plen, 1)) return -1;
+    if (m->bad_list_name_mode != 0 && max_e > 0U) {
+        memset(&out[0], 0, sizeof(out[0]));
+        if (m->bad_list_name_mode == 1) {
+            out[0].name_len = JVM_VFS_NAME_MAX + 1U;
+            memset(out[0].name, 'x', JVM_VFS_NAME_MAX + 1U);
+        } else if (m->bad_list_name_mode == 2) {
+            out[0].name_len = 3U;
+            out[0].name[0] = 'a';
+            out[0].name[1] = '\0';
+            out[0].name[2] = 'b';
+        } else if (m->bad_list_name_mode == 3) {
+            out[0].name_len = 3U;
+            memcpy(out[0].name, "a/b", 3U);
+        } else {
+            out[0].name_len = 2U;
+            memcpy(out[0].name, "..", 2U);
+        }
+        if (out_total) *out_total = 1ULL;
+        return 1;
+    }
     if (plen > 0U) {
         int di = w32_node_find(m, p, plen);
         if (di < 0 || !m->nodes[di].is_dir) { m->last_err = JVM_PAL_ENOENT; return -1; }
@@ -682,6 +715,34 @@ static int w32_vfs_truncate(void *ctx, uint64_t cap, int64_t fd, uint64_t new_sz
     return 0;
 }
 
+static int64_t w33_write_log(void *ctx, uint64_t cap, const void *buf, size_t len) {
+    mock_w32_ctx_t *m = (mock_w32_ctx_t *)ctx;
+    if (cap != m->expected_log_cap || cap == 0ULL) {
+        m->last_err = JVM_PAL_EPERM;
+        return -1;
+    }
+    if (m->revoked) {
+        m->last_err = JVM_PAL_EREVOKED;
+        return -1;
+    }
+    if (len > JVM_LOG_MAX_LEN || (len > 0U && buf == NULL)) {
+        m->last_err = JVM_PAL_EINVAL;
+        return -1;
+    }
+    if (m->bad_write_overflow) {
+        return (int64_t)len + 1;
+    }
+    if (m->log_len + len > sizeof(m->log_buf)) {
+        m->last_err = JVM_PAL_ENOMEM;
+        return -1;
+    }
+    if (len > 0U) {
+        memcpy(m->log_buf + m->log_len, buf, len);
+        m->log_len += len;
+    }
+    return (int64_t)len;
+}
+
 static int w32_vfs_close(void *ctx, uint64_t cap, int64_t fd) {
     mock_w32_ctx_t *m = (mock_w32_ctx_t *)ctx;
     if (!w32_check_cap(m, cap)) return -1;
@@ -689,6 +750,25 @@ static int w32_vfs_close(void *ctx, uint64_t cap, int64_t fd) {
     if (!f) { m->last_err = JVM_PAL_ENOENT; return -1; }
     f->used = 0;
     m->vfs_closes++;
+    return 0;
+}
+
+static int w33_vfs_unlink(void *ctx, uint64_t cap, const char *p, size_t plen) {
+    mock_w32_ctx_t *m = (mock_w32_ctx_t *)ctx;
+    if (!w32_check_cap(m, cap) || !w32_check_path(m, p, plen, 0)) return -1;
+    int ni = w32_node_find(m, p, plen);
+    if (ni < 0) { m->last_err = JVM_PAL_ENOENT; return -1; }
+    m->bytes_used -= m->nodes[ni].size;
+    m->nodes[ni].used = 0;
+    m->vfs_unlinks++;
+    return 0;
+}
+
+static int w33_vfs_revoke(void *ctx, uint64_t cap) {
+    mock_w32_ctx_t *m = (mock_w32_ctx_t *)ctx;
+    if (!w32_check_cap(m, cap)) return -1;
+    m->revoked = 1;
+    m->vfs_revokes++;
     return 0;
 }
 
@@ -3562,6 +3642,142 @@ int main(void) {
               vm.last_exception[0] != '\0' &&
               strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
               "java/lang/System.arraycopy remains strictly denied in W32");
+    }
+
+    /* Wave 33: capability-scoped rbt/cap/Log, rbt/cap/Vfs.{unlink,revoke} & I/O hardening. */
+    {
+        static jvm_class_t c_w33, c_w33_bad;
+        CHECK(load_class(&vm, &c_w33, g_class_Wave33Test, sizeof(g_class_Wave33Test)) == 0,
+              "load Wave33Test");
+        CHECK(load_class(&vm, &c_w33_bad, g_class_Wave33BadOps, sizeof(g_class_Wave33BadOps)) == 0,
+              "load Wave33BadOps");
+        CHECK(vm.class_count == 83U, "host VM loaded 83/96 classes");
+
+        memset(&g_w32, 0, sizeof(g_w32));
+        g_w32.expected_pkg_cap = 1ULL;
+        g_w32.expected_log_cap = 2ULL;
+        g_w32.expected_vfs_cap = 3ULL;
+        g_w32.byte_quota = 4096U;
+        g_w32.next_fd = 1;
+
+        jvm_caps_t saved_caps = vm.caps;
+        vm.caps.ctx = &g_w32;
+        vm.caps.pkg_cap = 1ULL;
+        vm.caps.log_cap = 2ULL;
+        vm.caps.vfs_cap = 3ULL;
+        vm.caps.allow_pkg = 1U;
+        vm.caps.allow_log = 1U;
+        vm.caps.allow_vfs = 1U;
+        vm.caps.pkg_open_asset = w32_pkg_open;
+        vm.caps.pkg_read_asset = w32_pkg_read;
+        vm.caps.pkg_close_asset = w32_pkg_close;
+        vm.caps.write_log = w33_write_log;
+        vm.caps.vfs_last_err = w32_vfs_last_err;
+        vm.caps.vfs_open = w32_vfs_open;
+        vm.caps.vfs_read = w32_vfs_read;
+        vm.caps.vfs_write = w32_vfs_write;
+        vm.caps.vfs_stat = w32_vfs_stat;
+        vm.caps.vfs_mkdir = w32_vfs_mkdir;
+        vm.caps.vfs_list = w32_vfs_list;
+        vm.caps.vfs_rename = w32_vfs_rename;
+        vm.caps.vfs_truncate = w32_vfs_truncate;
+        vm.caps.vfs_close = w32_vfs_close;
+        vm.caps.vfs_unlink = w33_vfs_unlink;
+        vm.caps.vfs_revoke = w33_vfs_revoke;
+
+        rc = jvm_vm_invoke_static(&vm, "Wave33Test", "logWriteTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave33Test.logWriteTest() == 1");
+        CHECK(g_w32.log_len == 13U && memcmp(g_w32.log_buf, "[JVM] hello!\n", 13U) == 0,
+              "rbt/cap/Log captured exact 13 bytes");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave33Test", "vfsUnlinkTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1 && g_w32.vfs_unlinks == 1,
+              "Wave33Test.vfsUnlinkTest() == 1 and unlinked file");
+
+        /* Hardening: invalid dirent names from backend throw IllegalArgumentException. */
+        for (int mode = 1; mode <= 4; mode++) {
+            char msg[96];
+            g_w32.bad_list_name_mode = mode;
+            rc = jvm_vm_invoke_static(&vm, "Wave33Test", "callListRoot", "()I", NULL, 0, &ret);
+            snprintf(msg, sizeof(msg), "Vfs.list rejects invalid dirent mode %d", mode);
+            CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+                  strcmp(vm.last_exception, "java/lang/IllegalArgumentException") == 0, msg);
+        }
+        g_w32.bad_list_name_mode = 0;
+
+        /* Hardening: callback byte-count overflow throws IllegalArgumentException. */
+        g_w32.bad_read_overflow = 1;
+        rc = jvm_vm_invoke_static(&vm, "Wave33Test", "callPkgReadOverflow", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              strcmp(vm.last_exception, "java/lang/IllegalArgumentException") == 0,
+              "Pkg.readAsset rejects over-length callback return");
+        rc = jvm_vm_invoke_static(&vm, "Wave33Test", "callVfsReadOverflow", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              strcmp(vm.last_exception, "java/lang/IllegalArgumentException") == 0,
+              "Vfs.read rejects over-length callback return");
+        g_w32.bad_read_overflow = 0;
+
+        g_w32.bad_write_overflow = 1;
+        rc = jvm_vm_invoke_static(&vm, "Wave33Test", "callVfsWriteOverflow", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              strcmp(vm.last_exception, "java/lang/IllegalArgumentException") == 0,
+              "Vfs.write rejects over-length callback return");
+        g_w32.bad_write_overflow = 0;
+
+        /* Malformed operand & unknown method checks. */
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+            const char *ex;
+        } w33_bad_ops[] = {
+            { "logWriteStrNonStr",   JVM_ERR_VERIFY,      NULL },
+            { "logWriteBytesIntArr", JVM_ERR_VERIFY,      NULL },
+            { "logWriteBytesBadLen", JVM_ERR_VERIFY,      NULL },
+            { "vfsUnlinkNonStr",     JVM_ERR_VERIFY,      NULL },
+            { "vfsUnlinkIntArg",     JVM_ERR_VERIFY,      NULL },
+            { "unknownLogMethod",    JVM_ERR_UNCAUGHT_EX, "java/lang/SecurityException" },
+            { "unknownVfsChmod",     JVM_ERR_UNCAUGHT_EX, "java/lang/SecurityException" },
+        };
+        for (size_t i = 0; i < sizeof(w33_bad_ops) / sizeof(w33_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave33BadOps", w33_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave33BadOps.%s rejected", w33_bad_ops[i].name);
+            CHECK(rc == w33_bad_ops[i].want &&
+                  (w33_bad_ops[i].ex == NULL || strcmp(vm.last_exception, w33_bad_ops[i].ex) == 0), msg);
+        }
+
+        /* Revoke via Vfs.revoke() sets backend revoked AND clears VM caps (defense-in-depth). */
+        rc = jvm_vm_invoke_static(&vm, "Wave33Test", "vfsRevokeTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 127 &&
+              g_w32.vfs_revokes == 1 && g_w32.revoked == 1 &&
+              vm.caps.allow_vfs == 0U && vm.caps.vfs_cap == 0ULL,
+              "Wave33Test.vfsRevokeTest() == 127 and dropped VM vfs_cap");
+
+        /* Backend-revoked caps reject all 4 new ops with SecurityException. */
+        vm.caps.allow_vfs = 1U;
+        vm.caps.vfs_cap = 3ULL;
+        rc = jvm_vm_invoke_static(&vm, "Wave33Test", "capDeniedTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 15,
+              "backend-revoked log/vfs caps deny all 4 W33 methods");
+
+        /* Missing caps reject all 4 new ops with SecurityException. */
+        vm.caps.allow_log = 0U;
+        vm.caps.log_cap = 0ULL;
+        vm.caps.allow_vfs = 0U;
+        vm.caps.vfs_cap = 0ULL;
+        rc = jvm_vm_invoke_static(&vm, "Wave33Test", "capDeniedTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 15,
+              "missing log/vfs caps deny all 4 W33 methods");
+
+        vm.caps = saved_caps;
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W33");
     }
 
     (void)jvm_vm_gc(&vm);

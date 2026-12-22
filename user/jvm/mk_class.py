@@ -13071,7 +13071,7 @@ def build_cap_report_app() -> bytes:
     c.u1(OP_LLOAD, 2).invokestatic("rbt/cap/Vfs", "close", "(J)I").op(OP_POP)
     # 2048: unknown Vfs method -> SecurityException
     catch_exc_bit(c, "java/lang/SecurityException", 2048, 0, "ve_unk",
-                  lambda c=c: c.ldc_str("q.txt").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP))
+                  lambda c=c: c.ldc_str("q.txt").iconst(1).invokestatic("rbt/cap/Vfs", "chmod", "(Ljava/lang/String;I)I").op(OP_POP))
     c.op(OP_ILOAD_0).op(OP_IRETURN)
     cb.add_method(ACC_PUBLIC | ACC_STATIC, "vfsErrorsTest", "()I", 6, 5, c)
 
@@ -13083,8 +13083,250 @@ def build_cap_report_bad_ops() -> bytes:
     cb = ClassBuilder("CapReportBadOps")
 
     c = CodeBuilder(cb)
-    c.invokestatic("rbt/cap/Vfs", "revoke", "()I").op(OP_POP).op(OP_RETURN)
+    c.ldc_str("q.txt").iconst(1).invokestatic("rbt/cap/Vfs", "chmod", "(Ljava/lang/String;I)I").op(OP_POP).op(OP_RETURN)
     cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownVfsMethod", "()V", 2, 0, c)
+
+    return cb.build()
+
+
+def build_wave33_test() -> bytes:
+    """Wave 33 tests: capability-scoped rbt/cap/Log and rbt/cap/Vfs.{unlink,revoke}."""
+    cb = ClassBuilder("Wave33Test")
+
+    def catch_exc_bit(c: CodeBuilder, exc_cls: str, bit: int, mask_slot: int, lbl: str, action) -> None:
+        s_lbl = f"{lbl}_s"
+        e_lbl = f"{lbl}_e"
+        h_lbl = f"{lbl}_h"
+        d_lbl = f"{lbl}_d"
+        c.label(s_lbl)
+        action(c)
+        c.label(e_lbl)
+        c.branch(OP_GOTO, d_lbl)
+        c.label(h_lbl)
+        c.op(OP_POP)
+        c.u1(OP_ILOAD, mask_slot).iconst(bit).op(OP_IOR).u1(OP_ISTORE, mask_slot)
+        c.label(d_lbl)
+        c.catch(s_lbl, e_lbl, h_lbl, exc_cls)
+
+    # public static int logWriteTest() -> returns 1 if all Log.write & boundary checks pass
+    c = CodeBuilder(cb)
+    c.ldc_str("[JVM] hello").invokestatic("rbt/cap/Log", "write", "(Ljava/lang/String;)I")
+    c.iconst(11).branch(OP_IF_ICMPEQ, "lw_s1")
+    c.iconst(-1).op(OP_IRETURN)
+    c.label("lw_s1")
+    c.ldc_str("").invokestatic("rbt/cap/Log", "write", "(Ljava/lang/String;)I")
+    c.branch(OP_IFEQ, "lw_s2")
+    c.iconst(-2).op(OP_IRETURN)
+    c.label("lw_s2")
+    # byte[] {'!', '\n', 'X'}, write first 2 bytes then 0 bytes
+    c.iconst(3).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 0)
+    c.u1(OP_ALOAD, 0).iconst(0).iconst(33).op(OP_BASTORE)
+    c.u1(OP_ALOAD, 0).iconst(1).iconst(10).op(OP_BASTORE)
+    c.u1(OP_ALOAD, 0).iconst(2).iconst(88).op(OP_BASTORE)
+    c.u1(OP_ALOAD, 0).iconst(2).invokestatic("rbt/cap/Log", "write", "([BI)I")
+    c.iconst(2).branch(OP_IF_ICMPEQ, "lw_b1")
+    c.iconst(-3).op(OP_IRETURN)
+    c.label("lw_b1")
+    c.u1(OP_ALOAD, 0).iconst(0).invokestatic("rbt/cap/Log", "write", "([BI)I")
+    c.branch(OP_IFEQ, "lw_b2")
+    c.iconst(-4).op(OP_IRETURN)
+    c.label("lw_b2")
+    # Empty 0-byte array write
+    c.iconst(0).u1(OP_NEWARRAY, T_BYTE).iconst(0).invokestatic("rbt/cap/Log", "write", "([BI)I")
+    c.branch(OP_IFEQ, "lw_b3")
+    c.iconst(-5).op(OP_IRETURN)
+    c.label("lw_b3")
+    # Error matrix (bits 1..32 -> 63)
+    c.iconst(0).u1(OP_ISTORE, 1)
+    catch_exc_bit(c, "java/lang/NullPointerException", 1, 1, "lw_ns",
+                  lambda c=c: c.op(OP_ACONST_NULL).invokestatic("rbt/cap/Log", "write", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/NullPointerException", 2, 1, "lw_nb",
+                  lambda c=c: c.op(OP_ACONST_NULL).iconst(0).invokestatic("rbt/cap/Log", "write", "([BI)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/ArrayIndexOutOfBoundsException", 4, 1, "lw_neg",
+                  lambda c=c: c.u1(OP_ALOAD, 0).iconst(-1).invokestatic("rbt/cap/Log", "write", "([BI)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/ArrayIndexOutOfBoundsException", 8, 1, "lw_oob",
+                  lambda c=c: c.u1(OP_ALOAD, 0).iconst(4).invokestatic("rbt/cap/Log", "write", "([BI)I").op(OP_POP))
+    # 257-byte byte[] -> IllegalArgumentException (exceeds JVM_LOG_MAX_LEN = 256)
+    c.iconst(257).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 2)
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 16, 1, "lw_bigb",
+                  lambda c=c: c.u1(OP_ALOAD, 2).iconst(257).invokestatic("rbt/cap/Log", "write", "([BI)I").op(OP_POP))
+    # 257-byte String -> IllegalArgumentException
+    c.ldc_str("a" * 257).u1(OP_ASTORE, 3)
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 32, 1, "lw_bigs",
+                  lambda c=c: c.u1(OP_ALOAD, 3).invokestatic("rbt/cap/Log", "write", "(Ljava/lang/String;)I").op(OP_POP))
+    c.u1(OP_ILOAD, 1).iconst(63).branch(OP_IF_ICMPEQ, "lw_errs_ok")
+    c.iconst(-6).op(OP_IRETURN)
+    c.label("lw_errs_ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "logWriteTest", "()I", 4, 4, c)
+
+    # public static int vfsUnlinkTest() -> returns 1 if create/unlink/stat/error checks pass
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).u1(OP_ASTORE, 0)
+    c.ldc_str("w33_del.txt").iconst(3).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J")
+    c.u1(OP_LSTORE, 1)
+    c.u1(OP_LLOAD, 1).invokestatic("rbt/cap/Vfs", "close", "(J)I").op(OP_POP)
+    c.ldc_str("w33_del.txt").u1(OP_ALOAD, 0).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I")
+    c.branch(OP_IFEQ, "vu_st1")
+    c.iconst(-1).op(OP_IRETURN)
+    c.label("vu_st1")
+    c.ldc_str("w33_del.txt").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I")
+    c.branch(OP_IFEQ, "vu_ul1")
+    c.iconst(-2).op(OP_IRETURN)
+    c.label("vu_ul1")
+    c.ldc_str("w33_del.txt").u1(OP_ALOAD, 0).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I")
+    c.iconst(-1).branch(OP_IF_ICMPEQ, "vu_st2")
+    c.iconst(-3).op(OP_IRETURN)
+    c.label("vu_st2")
+    c.iconst(0).u1(OP_ISTORE, 3)
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 1, 3, "vu_dup",
+                  lambda c=c: c.ldc_str("w33_del.txt").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 2, 3, "vu_trav",
+                  lambda c=c: c.ldc_str("../escape").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 4, 3, "vu_abs",
+                  lambda c=c: c.ldc_str("/abs").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/IllegalArgumentException", 8, 3, "vu_emp",
+                  lambda c=c: c.ldc_str("").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/NullPointerException", 16, 3, "vu_null",
+                  lambda c=c: c.op(OP_ACONST_NULL).invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP))
+    c.u1(OP_ILOAD, 3).iconst(31).branch(OP_IF_ICMPEQ, "vu_ok")
+    c.iconst(-4).op(OP_IRETURN)
+    c.label("vu_ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "vfsUnlinkTest", "()I", 4, 4, c)
+
+    # public static int vfsRevokeTest() -> revokes Vfs cap and returns 127 when all 7 follow-up ops throw SecurityException
+    c = CodeBuilder(cb)
+    c.invokestatic("rbt/cap/Vfs", "revoke", "()I")
+    c.branch(OP_IFEQ, "vr_ok0")
+    c.iconst(-1).op(OP_IRETURN)
+    c.label("vr_ok0")
+    c.iconst(0).u1(OP_ISTORE, 0)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).u1(OP_ASTORE, 1)
+    catch_exc_bit(c, "java/lang/SecurityException", 1, 0, "vr_open",
+                  lambda c=c: c.ldc_str("x.txt").iconst(1).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").op(OP_POP2))
+    catch_exc_bit(c, "java/lang/SecurityException", 2, 0, "vr_stat",
+                  lambda c=c: c.ldc_str("x.txt").u1(OP_ALOAD, 1).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 4, 0, "vr_mkdir",
+                  lambda c=c: c.ldc_str("d").invokestatic("rbt/cap/Vfs", "mkdir", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 8, 0, "vr_list",
+                  lambda c=c: c.ldc_str("").invokestatic("rbt/cap/Vfs", "list", "(Ljava/lang/String;)[Ljava/lang/String;").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 16, 0, "vr_ren",
+                  lambda c=c: c.ldc_str("a").ldc_str("b").invokestatic("rbt/cap/Vfs", "rename", "(Ljava/lang/String;Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 32, 0, "vr_unl",
+                  lambda c=c: c.ldc_str("x.txt").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 64, 0, "vr_rev2",
+                  lambda c=c: c.invokestatic("rbt/cap/Vfs", "revoke", "()I").op(OP_POP))
+    c.u1(OP_ILOAD, 0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "vfsRevokeTest", "()I", 4, 2, c)
+
+    # public static int capDeniedTest() -> returns 15 when Log.write(String), Log.write([BI), Vfs.unlink, Vfs.revoke throw SecurityException
+    c = CodeBuilder(cb)
+    c.iconst(0).u1(OP_ISTORE, 0)
+    c.iconst(4).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 1)
+    catch_exc_bit(c, "java/lang/SecurityException", 1, 0, "w33cd_ls",
+                  lambda c=c: c.ldc_str("hi").invokestatic("rbt/cap/Log", "write", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 2, 0, "w33cd_lb",
+                  lambda c=c: c.u1(OP_ALOAD, 1).iconst(2).invokestatic("rbt/cap/Log", "write", "([BI)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 4, 0, "w33cd_un",
+                  lambda c=c: c.ldc_str("x.txt").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP))
+    catch_exc_bit(c, "java/lang/SecurityException", 8, 0, "w33cd_rv",
+                  lambda c=c: c.invokestatic("rbt/cap/Vfs", "revoke", "()I").op(OP_POP))
+    c.u1(OP_ILOAD, 0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "capDeniedTest", "()I", 4, 2, c)
+
+    # public static int logAndUnlinkSmoke() -> guest-safe smoke test (does not revoke vfs cap)
+    c = CodeBuilder(cb)
+    c.ldc_str("[JVM] W33 log ok\n").invokestatic("rbt/cap/Log", "write", "(Ljava/lang/String;)I")
+    c.iconst(17).branch(OP_IF_ICMPEQ, "sm_l1")
+    c.iconst(-1).op(OP_IRETURN)
+    c.label("sm_l1")
+    c.iconst(2).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 0)
+    c.u1(OP_ALOAD, 0).iconst(0).iconst(79).op(OP_BASTORE)
+    c.u1(OP_ALOAD, 0).iconst(1).iconst(10).op(OP_BASTORE)
+    c.u1(OP_ALOAD, 0).iconst(2).invokestatic("rbt/cap/Log", "write", "([BI)I")
+    c.iconst(2).branch(OP_IF_ICMPEQ, "sm_l2")
+    c.iconst(-2).op(OP_IRETURN)
+    c.label("sm_l2")
+    c.ldc_str("reports/w33_tmp.txt").iconst(3).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J")
+    c.u1(OP_LSTORE, 1)
+    c.u1(OP_LLOAD, 1).invokestatic("rbt/cap/Vfs", "close", "(J)I").op(OP_POP)
+    c.ldc_str("reports/w33_tmp.txt").invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I")
+    c.branch(OP_IFEQ, "sm_u1")
+    c.iconst(-3).op(OP_IRETURN)
+    c.label("sm_u1")
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).u1(OP_ASTORE, 3)
+    c.ldc_str("reports/w33_tmp.txt").u1(OP_ALOAD, 3).invokestatic("rbt/cap/Vfs", "stat", "(Ljava/lang/String;[J)I")
+    c.iconst(-1).branch(OP_IF_ICMPEQ, "sm_ok")
+    c.iconst(-4).op(OP_IRETURN)
+    c.label("sm_ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "logAndUnlinkSmoke", "()I", 4, 4, c)
+
+    # public static int callListRoot() -> calls Vfs.list("") for host dirent hardening checks
+    c = CodeBuilder(cb)
+    c.ldc_str("").invokestatic("rbt/cap/Vfs", "list", "(Ljava/lang/String;)[Ljava/lang/String;").op(OP_ARRAYLENGTH).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "callListRoot", "()I", 2, 0, c)
+
+    # public static int callPkgReadOverflow() -> calls Pkg.readAsset on valid hello.txt with 4-byte buf
+    c = CodeBuilder(cb)
+    c.ldc_long(0xF694CE8DD5ED3057).ldc_long(0x69B458AD8C5C2657)
+    c.invokestatic("rbt/cap/Pkg", "openAsset", "(JJ)J").u1(OP_LSTORE, 0)
+    c.iconst(4).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 2)
+    c.u1(OP_LLOAD, 0).op(OP_LCONST_0).u1(OP_ALOAD, 2)
+    c.invokestatic("rbt/cap/Pkg", "readAsset", "(JJ[B)I").op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "callPkgReadOverflow", "()I", 6, 3, c)
+
+    # public static int callVfsReadOverflow() -> calls Vfs.read with 4-byte buf
+    c = CodeBuilder(cb)
+    c.ldc_str("ovf.txt").iconst(3).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").u1(OP_LSTORE, 0)
+    c.iconst(4).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 2)
+    c.u1(OP_LLOAD, 0).op(OP_LCONST_0).u1(OP_ALOAD, 2)
+    c.invokestatic("rbt/cap/Vfs", "read", "(JJ[B)I").op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "callVfsReadOverflow", "()I", 6, 3, c)
+
+    # public static int callVfsWriteOverflow() -> calls Vfs.write with 4-byte buf
+    c = CodeBuilder(cb)
+    c.ldc_str("ovf.txt").iconst(3).invokestatic("rbt/cap/Vfs", "open", "(Ljava/lang/String;I)J").u1(OP_LSTORE, 0)
+    c.iconst(4).u1(OP_NEWARRAY, T_BYTE).u1(OP_ASTORE, 2)
+    c.u1(OP_LLOAD, 0).op(OP_LCONST_0).u1(OP_ALOAD, 2).iconst(4)
+    c.invokestatic("rbt/cap/Vfs", "write", "(JJ[BI)I").op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "callVfsWriteOverflow", "()I", 6, 3, c)
+
+    return cb.build()
+
+
+def build_wave33_malformed_ops() -> bytes:
+    """Negative bytecode verification & unknown method tests for Wave 33."""
+    cb = ClassBuilder("Wave33BadOps")
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("rbt/cap/Log", "write", "(Ljava/lang/String;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "logWriteStrNonStr", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).iconst(1).invokestatic("rbt/cap/Log", "write", "([BI)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "logWriteBytesIntArr", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BYTE).op(OP_ACONST_NULL).invokestatic("rbt/cap/Log", "write", "([BI)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "logWriteBytesBadLen", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).u1(OP_NEWARRAY, T_BYTE).invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "vfsUnlinkNonStr", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(7).invokestatic("rbt/cap/Vfs", "unlink", "(Ljava/lang/String;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "vfsUnlinkIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.invokestatic("rbt/cap/Log", "flush", "()V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownLogMethod", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a.txt").iconst(1).invokestatic("rbt/cap/Vfs", "chmod", "(Ljava/lang/String;I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownVfsChmod", "()V", 2, 0, c)
 
     return cb.build()
 
@@ -13327,6 +13569,8 @@ def main() -> int:
         "CapReportEntry": build_cap_report_entry(),
         "CapReportApp": build_cap_report_app(),
         "CapReportBadOps": build_cap_report_bad_ops(),
+        "Wave33Test": build_wave33_test(),
+        "Wave33BadOps": build_wave33_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }

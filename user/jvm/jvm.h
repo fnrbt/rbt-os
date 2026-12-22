@@ -290,13 +290,14 @@ int jvm_pkg_read_via_asset_api(
     const uint8_t **out_bytes,
     size_t *out_len);
 
-/* Capability-scoped VfsScope rights & bounds (matching rbt_pal.h ABI). */
+/* Capability-scoped VfsScope & Log rights & bounds (matching rbt_pal.h & pal_probe.fs ABI). */
 #define JVM_VFS_RIGHT_READ        (1U << 0)
 #define JVM_VFS_RIGHT_WRITE       (1U << 1)
 #define JVM_VFS_NAME_MAX          56U
 #define JVM_VFS_MAX_LIST_ENTRIES  32U
 #define JVM_VFS_MAX_PATH_LEN      256U
 #define JVM_VFS_MAX_IO_LEN        65536U
+#define JVM_LOG_MAX_LEN           256U
 
 /* PAL-compatible positive errno codes returned by vfs_last_err / pkg callbacks. */
 #define JVM_PAL_OK                0
@@ -327,10 +328,12 @@ typedef struct jvm_vfs_dirent {
 typedef struct jvm_caps {
     void *ctx;
     uint64_t pkg_cap;
+    uint64_t log_cap;
     uint64_t vfs_cap;
     uint8_t allow_clock;
     uint8_t allow_random;
     uint8_t allow_pkg;
+    uint8_t allow_log;
     uint8_t allow_vfs;
     int (*clock_now_ns)(void *ctx, uint64_t *out_ns);
     int (*get_random)(void *ctx, uint8_t *buf, size_t len);
@@ -348,6 +351,11 @@ typedef struct jvm_caps {
         size_t len);
     int (*pkg_close_asset)(void *ctx, int64_t asset_handle);
     jvm_pkg_read_fn pkg_read_class;
+    int64_t (*write_log)(
+        void *ctx,
+        uint64_t log_cap,
+        const void *buf,
+        size_t len);
     int (*vfs_last_err)(void *ctx);
     int64_t (*vfs_open)(
         void *ctx,
@@ -404,6 +412,14 @@ typedef struct jvm_caps {
         void *ctx,
         uint64_t vfs_cap,
         int64_t fd);
+    int (*vfs_unlink)(
+        void *ctx,
+        uint64_t vfs_cap,
+        const char *rel_path,
+        size_t path_len);
+    int (*vfs_revoke)(
+        void *ctx,
+        uint64_t vfs_cap);
 } jvm_caps_t;
 
 typedef struct jvm_static_store {
