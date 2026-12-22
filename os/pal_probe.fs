@@ -75,6 +75,12 @@ let private sysVfsRevoke = 0x101CL
 let private sysVfsRename = 0x101DL
 [<Literal>]
 let private sysVfsTruncate = 0x101EL
+[<Literal>]
+let private sysRegisterSigHandler = 0x101FL
+[<Literal>]
+let private sysSigreturn = 0x1020L
+[<Literal>]
+let private sysThreadSignal = 0x1021L
 
 // Negated error codes matching user/dotnet-pal/rbt_pal.h.
 [<Literal>]
@@ -2064,6 +2070,43 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         VfsScope.revoke vfsChildGrant
                                                         sawVfsRevoked <- true
                                                         0L
+                                                elif rax = sysRegisterSigHandler then
+                                                    if rdi < 1L || rdi > int64 sigMax then
+                                                        errInval
+                                                    else
+                                                        match registerSigHandler sb (int rdi) rsi rdx r10 r8 with
+                                                        | Ok () -> 0L
+                                                        | Error e -> mapSandboxErr e
+                                                elif rax = sysSigreturn then
+                                                    match sigreturnThread sb th rdi with
+                                                    | Ok restoredRax -> restoredRax
+                                                    | Error Revoked -> errRevoked
+                                                    | Error _ -> errInval
+                                                elif rax = sysThreadSignal then
+                                                    if rdi <= 0L || rdi > 0x7FFFFFFFL then
+                                                        errInval
+                                                    else
+                                                        let targetTid = int rdi
+                                                        let mutable found : SandboxThread option = None
+                                                        let mutable ti = 0
+                                                        while ti < sb.Threads.Count && found.IsNone do
+                                                            let cand = sb.Threads.[ti]
+                                                            if cand.Id = targetTid then
+                                                                found <- Some cand
+                                                            ti <- ti + 1
+                                                        match found with
+                                                        | None -> errPerm
+                                                        | Some targetTh ->
+                                                            if rsi < 0L || rsi > int64 sigMax then
+                                                                errInval
+                                                            else
+                                                                match threadSignal th targetTh (int rsi) with
+                                                                | Ok () -> 0L
+                                                                | Error Denied -> errPerm
+                                                                | Error InvalidAddress -> errInval
+                                                                | Error Revoked -> errRevoked
+                                                                | Error NotFound -> errNoEnt
+                                                                | Error e -> mapSandboxErr e
                                                 elif rax = sysExit then
                                                     guestExited <- true
                                                     exitCode <- rdi

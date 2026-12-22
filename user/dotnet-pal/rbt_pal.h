@@ -45,6 +45,9 @@ extern "C" {
 #define RBT_SYS_VFS_REVOKE            0x101CL
 #define RBT_SYS_VFS_RENAME            0x101DL
 #define RBT_SYS_VFS_TRUNCATE          0x101EL
+#define RBT_SYS_REGISTER_SIG_HANDLER  0x101FL
+#define RBT_SYS_SIGRETURN             0x1020L
+#define RBT_SYS_THREAD_SIGNAL         0x1021L
 
 /* Default initial capability handles passed to the guest sandbox. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
@@ -94,8 +97,121 @@ typedef struct rbt_pal_tls {
     uint32_t slot_gen[RBT_PAL_TLS_SLOTS];
 } rbt_pal_tls_t;
 
+/* Signal numbers (x86-64 POSIX/Linux numbering) and SA_* flags. */
+#define RBT_SIGILL                    4
+#define RBT_SIGTRAP                   5
+#define RBT_SIGBUS                    7
+#define RBT_SIGFPE                    8
+#define RBT_SIGUSR1                   10
+#define RBT_SIGSEGV                   11
+#define RBT_SIGUSR2                   12
+#define RBT_SIGALRM                   14
+#define RBT_SIG_MAX                   31
+
+#define RBT_SA_SIGINFO                0x00000004U
+
+#define RBT_UCONTEXT_MAGIC            0x5242545543545831ULL /* "RBTUCTX1" */
+#define RBT_UCONTEXT_VERSION          1U
+
+/* Allowed ring-3 user RFLAGS bits (CF|PF|AF|ZF|SF|DF|OF) and forced bits (IF|Reserved1).
+ * Privileged/system bits (IOPL, NT, VM, VIF, VIP, RF, AC, TF, ID) are stripped on restore.
+ */
+#define RBT_RFLAGS_USER_SAFE_MASK     0x00000CD5ULL
+#define RBT_RFLAGS_FORCED_BITS        0x00000202ULL
+#define RBT_USER_CS                   0x23ULL
+#define RBT_USER_SS                   0x1BULL
+
+/* Exact x86-64 ring-3 signal ucontext ABI (208 bytes, 16-byte aligned, LE).
+ * Register order rax..r15, rip, rflags, cs, ss matches os/stubs.fs Ring3State
+ * shifted by +0x10.
+ */
+typedef struct rbt_ucontext {
+    uint64_t magic;        /* offset   0 (0x00) */
+    uint32_t version;      /* offset   8 (0x08) */
+    int32_t  signo;        /* offset  12 (0x0C) */
+    uint64_t rax;          /* offset  16 (0x10) */
+    uint64_t rbx;          /* offset  24 (0x18) */
+    uint64_t rcx;          /* offset  32 (0x20) */
+    uint64_t rdx;          /* offset  40 (0x28) */
+    uint64_t rsi;          /* offset  48 (0x30) */
+    uint64_t rdi;          /* offset  56 (0x38) */
+    uint64_t rbp;          /* offset  64 (0x40) */
+    uint64_t rsp;          /* offset  72 (0x48) */
+    uint64_t r8;           /* offset  80 (0x50) */
+    uint64_t r9;           /* offset  88 (0x58) */
+    uint64_t r10;          /* offset  96 (0x60) */
+    uint64_t r11;          /* offset 104 (0x68) */
+    uint64_t r12;          /* offset 112 (0x70) */
+    uint64_t r13;          /* offset 120 (0x78) */
+    uint64_t r14;          /* offset 128 (0x80) */
+    uint64_t r15;          /* offset 136 (0x88) */
+    uint64_t rip;          /* offset 144 (0x90) */
+    uint64_t rflags;       /* offset 152 (0x98) */
+    uint64_t cs;           /* offset 160 (0xA0) */
+    uint64_t ss;           /* offset 168 (0xA8) */
+    uint64_t fault_addr;   /* offset 176 (0xB0) */
+    uint64_t err_code;     /* offset 184 (0xB8) */
+    uint64_t sigmask;      /* offset 192 (0xC0) */
+    uint64_t reserved;     /* offset 200 (0xC8) */
+} rbt_ucontext_t;
+
+/* Exact x86-64 ring-3 signal info ABI (48 bytes, 16-byte aligned, LE). */
+typedef struct rbt_siginfo {
+    int32_t  si_signo;     /* offset  0 (0x00) */
+    int32_t  si_errno;     /* offset  4 (0x04) */
+    int32_t  si_code;      /* offset  8 (0x08) */
+    int32_t  si_tid;       /* offset 12 (0x0C) */
+    uint64_t si_addr;      /* offset 16 (0x10) */
+    uint64_t si_err_code;  /* offset 24 (0x18) */
+    uint64_t si_value;     /* offset 32 (0x20) */
+    uint64_t reserved;     /* offset 40 (0x28) */
+} rbt_siginfo_t;
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(rbt_ucontext_t) == 208U, "rbt_ucontext_t size mismatch");
+_Static_assert(offsetof(rbt_ucontext_t, magic) == 0U, "magic offset");
+_Static_assert(offsetof(rbt_ucontext_t, version) == 8U, "version offset");
+_Static_assert(offsetof(rbt_ucontext_t, signo) == 12U, "signo offset");
+_Static_assert(offsetof(rbt_ucontext_t, rax) == 16U, "rax offset");
+_Static_assert(offsetof(rbt_ucontext_t, rbx) == 24U, "rbx offset");
+_Static_assert(offsetof(rbt_ucontext_t, rcx) == 32U, "rcx offset");
+_Static_assert(offsetof(rbt_ucontext_t, rdx) == 40U, "rdx offset");
+_Static_assert(offsetof(rbt_ucontext_t, rsi) == 48U, "rsi offset");
+_Static_assert(offsetof(rbt_ucontext_t, rdi) == 56U, "rdi offset");
+_Static_assert(offsetof(rbt_ucontext_t, rbp) == 64U, "rbp offset");
+_Static_assert(offsetof(rbt_ucontext_t, rsp) == 72U, "rsp offset");
+_Static_assert(offsetof(rbt_ucontext_t, r8) == 80U, "r8 offset");
+_Static_assert(offsetof(rbt_ucontext_t, r9) == 88U, "r9 offset");
+_Static_assert(offsetof(rbt_ucontext_t, r10) == 96U, "r10 offset");
+_Static_assert(offsetof(rbt_ucontext_t, r11) == 104U, "r11 offset");
+_Static_assert(offsetof(rbt_ucontext_t, r12) == 112U, "r12 offset");
+_Static_assert(offsetof(rbt_ucontext_t, r13) == 120U, "r13 offset");
+_Static_assert(offsetof(rbt_ucontext_t, r14) == 128U, "r14 offset");
+_Static_assert(offsetof(rbt_ucontext_t, r15) == 136U, "r15 offset");
+_Static_assert(offsetof(rbt_ucontext_t, rip) == 144U, "rip offset");
+_Static_assert(offsetof(rbt_ucontext_t, rflags) == 152U, "rflags offset");
+_Static_assert(offsetof(rbt_ucontext_t, cs) == 160U, "cs offset");
+_Static_assert(offsetof(rbt_ucontext_t, ss) == 168U, "ss offset");
+_Static_assert(offsetof(rbt_ucontext_t, fault_addr) == 176U, "fault_addr offset");
+_Static_assert(offsetof(rbt_ucontext_t, err_code) == 184U, "err_code offset");
+_Static_assert(offsetof(rbt_ucontext_t, sigmask) == 192U, "sigmask offset");
+_Static_assert(offsetof(rbt_ucontext_t, reserved) == 200U, "reserved offset");
+
+_Static_assert(sizeof(rbt_siginfo_t) == 48U, "rbt_siginfo_t size mismatch");
+_Static_assert(offsetof(rbt_siginfo_t, si_signo) == 0U, "si_signo offset");
+_Static_assert(offsetof(rbt_siginfo_t, si_errno) == 4U, "si_errno offset");
+_Static_assert(offsetof(rbt_siginfo_t, si_code) == 8U, "si_code offset");
+_Static_assert(offsetof(rbt_siginfo_t, si_tid) == 12U, "si_tid offset");
+_Static_assert(offsetof(rbt_siginfo_t, si_addr) == 16U, "si_addr offset");
+_Static_assert(offsetof(rbt_siginfo_t, si_err_code) == 24U, "si_err_code offset");
+_Static_assert(offsetof(rbt_siginfo_t, si_value) == 32U, "si_value offset");
+_Static_assert(offsetof(rbt_siginfo_t, reserved) == 40U, "reserved offset");
+#endif
+
 typedef void (*rbt_pal_thread_entry_t)(uint64_t arg0);
 typedef void (*rbt_pal_fault_upcall_t)(uint64_t fault_va, uint64_t error_code);
+typedef void (*rbt_pal_sigaction_handler_t)(int32_t sig, const rbt_siginfo_t *info, rbt_ucontext_t *uctx);
+typedef void (*rbt_pal_sigrestorer_t)(void);
 
 /* Thread-local errno accessor backed by `%fs:0`. */
 int *rbt_pal_errno(void);
@@ -127,6 +243,29 @@ int64_t rbt_pal_futex_wake(uint32_t *word, uint32_t max_wake);
 
 /* Ring-3 #PF fault upcall registration (for GC write barriers / guard pages). */
 int rbt_pal_register_fault_upcall(rbt_pal_fault_upcall_t handler);
+
+/* Full x86-64 ucontext_t signal handler registration (SA_SIGINFO semantics).
+ * Passing handler == NULL unregisters the handler for `sig`.
+ * When handler != NULL and restorer == NULL, rbt_pal.c supplies its default
+ * `.text` sigreturn trampoline (`mov %rsp, %rdi; mov $0x1020, %eax; syscall`).
+ */
+int rbt_pal_register_sig_handler(
+    int32_t sig,
+    rbt_pal_sigaction_handler_t handler,
+    uint64_t flags,
+    uint64_t mask,
+    rbt_pal_sigrestorer_t restorer);
+
+/* Restore execution context from a validated user-stack rbt_ucontext_t frame.
+ * Does not return on success; returns -1 with errno set on validation failure.
+ */
+int rbt_pal_sigreturn(const rbt_ucontext_t *uctx);
+
+/* Latch a pending signal bit on a sibling thread inside the same sandbox/CR3.
+ * Cross-sandbox or unknown thread targets fail with -1 and errno = RBT_EPERM.
+ * Passing sig == 0 probes liveness/ownership within the same sandbox.
+ */
+int rbt_pal_thread_signal(int64_t target_tid, int32_t sig);
 
 /* Monotonic clock and cryptographic entropy from host capability. */
 int rbt_pal_clock_now_ns(uint64_t *out_ns);
