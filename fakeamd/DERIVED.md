@@ -232,6 +232,45 @@ unchanged:
   `CpFaulted` and post `CP_BAD_OPCODE_ERROR` (`src 183`). No shaders, draw
   calls, HQD/MEC queues, or compute dispatches are modeled.
 
+Wave 4 extends `fakeamd/Core/Navi22.fs`, `fakeamd/Core/Options.fs`, and
+`fakeamd/Native/Host.fs` while keeping the default 3-arg `Navi22` constructor
+and default `--chip navi22` native invocation cold (`C2PMSG_81 = 0`, no
+doorbell/IH/PSP/SDMA/CP execution) so `aperture`, `discovery` and `rom` remain
+unchanged:
+- **GFX10 CP PM4 extensions & IB wait/resume** (`nvd.h`, `gfx_v10_0.c`):
+  adds `ATOMIC_MEM` (`0x1E`, 9 dwords, 32/64-bit integer TC ops `SWAP`,
+  `CMPSWAP` with `command = 1` retry blocking, `ADD`, `SUB`, `SMIN`, `UMIN`,
+  `SMAX`, `UMAX`, `AND`, `OR`, `XOR`, `INC`, `DEC`, natural alignment check,
+  and `CpAtomicReturn` capture), `WAIT_REG_MEM` (`0x3C`, reg/mem polling and
+  `op1 = 1` write-then-wait), `WAIT_REG_MEM64` (`0x93`, 9 dwords, 64-bit masked
+  memory poll), and `COPY_DATA` (`0x40`, 32/64-bit reg, mem/L2, immediate,
+  atomic-return `srcSel = 6`, and monotonic timestamp `srcSel = 9`). Wait and
+  retry-CAS packets pause ring 0 at the blocking packet or push paused IB
+  frames onto a bounded-depth stack so `PollCp()` resumes both nested IBs and
+  subsequent ring packets cleanly. Adds a 1 MiB (`0x40000` dwords) IB fetch
+  bound and `uint64` address wraparound guards in `readMcBytesV`/
+  `writeMcBytesV`.
+- **SDMA v5.2 `INDIRECT` hygiene**: rejects nested `SDMA_OP_INDIRECT` packets
+  inside an IB immediately (even if truncated below 6 dwords), enforces the
+  1 MiB IB fetch bound, and rejects `uint64` address wraparound before
+  allocating buffers.
+- **OSSSYS v5.0.0 IH rings 1 and 2** (`osssys_5_0_0_offset.h`, `navi10_ih.c`):
+  parameterizes IH state into a 3-ring array sharing ring-0 logic across ring
+  0 (`0x0080..0x0087`, plus `IH_RB_WPTR_ADDR_{HI,LO}` writeback), ring 1
+  (`0x008C..0x0090`, `IH_DOORBELL_RPTR_RING1` at `0x0093`, no wptr writeback),
+  and ring 2 (`0x0098..0x009C`, `IH_DOORBELL_RPTR_RING2` at `0x009F`, no wptr
+  writeback). Each ring handles independent BAR 2 RPTR doorbells, `RPTR_REARM`
+  (bit 21), `RB_OVERFLOW`/`WPTR_OVERFLOW_CLEAR` (bit 31), wrap-around, and
+  `Reset()`, sharing a strictly monotonic timestamp counter. Bounds `RB_SIZE`
+  shifts to `[4..16]` (64 B .. 256 KiB, matching the `0x3FFFC` offset mask).
+  Exposes `IhRing*` accessors and `PostIvToRing(ring, ...)` while keeping
+  default engine notifications routed to ring 0.
+- **Opt-in `--navi22-engines` native flag** (`fakeamd/Core/Options.fs`,
+  `fakeamd/Native/Host.fs`): passes `opts.Navi22Engines` (default `false`) to
+  `Navi22(..., enableMailboxStubs)` and rejects the flag on APUs so active
+  Navi 22 engine mode can be exercised via `FakeAmd.Native` without altering
+  cold defaults.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
