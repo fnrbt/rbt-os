@@ -428,43 +428,24 @@ let private mdEdpAuxBlcClearFreqState () =
     intelAuxBlcPwmPn <- 0
     0
 
+let private mdEdpAuxBlcWrite1Ok (port: int) (addr: int) (value: int) =
+    mdDpcdWrite1 port addr value = 1
+
 let mdEdpAuxBlcSetFreq (port: int) (pn: int) (freqSet: int) =
     if intelAuxBlcReady = 0 || intelAuxBlcFreqAuxCap = 0 || pn < 0 || pn > 16 then 0
     else
         let encF = IntelScanout.edpAuxBlcEncodeFreqSet freqSet
         if encF < 0 then 0
         else
-            let prevPn = mdDpcdRead1 port IntelScanout.edpDpcdPwmgenBitCount
-            let prevFreq = mdDpcdRead1 port IntelScanout.edpDpcdBacklightFreqSet
-            if prevPn < 0 || prevFreq < 0 then
+            let err =
+                IntelScanout.edpAuxBlcProgramFreq
+                    port pn freqSet mdDpcdRead1 mdEdpAuxBlcWrite1Ok
+            if err <> 0 then
                 mdEdpAuxBlcClearFreqState ()
             else
-                let oldPn = prevPn &&& IntelScanout.edpPwmgenBitCountMask
-                let oldF = prevFreq &&& 0xFF
-                let targetPn = pn &&& IntelScanout.edpPwmgenBitCountMask
-                if mdDpcdWrite1 port IntelScanout.edpDpcdPwmgenBitCount targetPn <> 1 then
-                    mdEdpAuxBlcClearFreqState ()
-                else
-                    let rbPn = mdDpcdRead1 port IntelScanout.edpDpcdPwmgenBitCount
-                    if not (IntelScanout.edpAuxBlcPwmgenMatches rbPn pn) then
-                        let _ = mdDpcdWrite1 port IntelScanout.edpDpcdPwmgenBitCount oldPn
-                        mdEdpAuxBlcClearFreqState ()
-                    elif mdDpcdWrite1 port IntelScanout.edpDpcdBacklightFreqSet encF <> 1 then
-                        let _ = mdDpcdWrite1 port IntelScanout.edpDpcdPwmgenBitCount oldPn
-                        mdEdpAuxBlcClearFreqState ()
-                    else
-                        let curMode = mdDpcdRead1 port IntelScanout.edpDpcdBacklightModeSet
-                        let nextMode = IntelScanout.edpAuxBlcFreqEnVal curMode true
-                        if nextMode < 0 ||
-                           (nextMode <> (curMode &&& 0xFF) &&
-                            mdDpcdWrite1 port IntelScanout.edpDpcdBacklightModeSet nextMode <> 1) then
-                            let _ = mdDpcdWrite1 port IntelScanout.edpDpcdBacklightFreqSet oldF
-                            let _ = mdDpcdWrite1 port IntelScanout.edpDpcdPwmgenBitCount oldPn
-                            mdEdpAuxBlcClearFreqState ()
-                        else
-                            intelAuxBlcFreqSet <- encF
-                            intelAuxBlcPwmPn <- pn
-                            1
+                intelAuxBlcFreqSet <- encF
+                intelAuxBlcPwmPn <- pn
+                1
 
 // Probe and program DP_EDP_PWMGEN_BIT_COUNT (0x724), DP_EDP_BACKLIGHT_FREQ_SET
 // (0x728), and DP_EDP_BACKLIGHT_FREQ_AUX_SET_ENABLE (0x721[3]) for targetHz.

@@ -1212,6 +1212,50 @@ let edpAuxBlcPwmgenMatches readback expectedPn =
     if readback < 0 || expectedPn < 0 || expectedPn > 16 then false
     else (readback &&& edpPwmgenBitCountMask) = (expectedPn &&& edpPwmgenBitCountMask)
 
+// Program DP_EDP_PWMGEN_BIT_COUNT (0x724), DP_EDP_BACKLIGHT_FREQ_SET (0x728),
+// and DP_EDP_BACKLIGHT_FREQ_AUX_SET_ENABLE (0x721[3]) with pre-read, readback
+// verification, and rollback on failure.
+// read1(port, addr) -> byte (0..255) or <0 on error.
+// write1(port, addr, value) -> true on ACK.
+// Returns 0 on success, or error code:
+//   1 = pre-read failed (no writes)
+//   2 = 0x724 write failed (no rollback writes)
+//   3 = 0x724 readback mismatch/error (0x724 rolled back)
+//   4 = 0x728 write failed (0x724 rolled back)
+//   5 = 0x721 read/write failed (0x728 and 0x724 rolled back)
+//   6 = invalid pn or freqSet (no reads/writes)
+let edpAuxBlcProgramFreq port pn freqSet read1 write1 =
+    if pn < 0 || pn > 16 then 6
+    elif freqSet < 1 || freqSet > 255 then 6
+    else
+        let encF = freqSet &&& 0xFF
+        let prevPn = read1 port edpDpcdPwmgenBitCount
+        let prevFreq = read1 port edpDpcdBacklightFreqSet
+        if prevPn < 0 || prevFreq < 0 then 1
+        else
+            let oldPn = prevPn &&& edpPwmgenBitCountMask
+            let oldF = prevFreq &&& 0xFF
+            let targetPn = pn &&& edpPwmgenBitCountMask
+            if not (write1 port edpDpcdPwmgenBitCount targetPn) then 2
+            else
+                let rbPn = read1 port edpDpcdPwmgenBitCount
+                if not (edpAuxBlcPwmgenMatches rbPn pn) then
+                    let _ = write1 port edpDpcdPwmgenBitCount oldPn
+                    3
+                elif not (write1 port edpDpcdBacklightFreqSet encF) then
+                    let _ = write1 port edpDpcdPwmgenBitCount oldPn
+                    4
+                else
+                    let curMode = read1 port edpDpcdBacklightModeSet
+                    let nextMode = edpAuxBlcFreqEnVal curMode true
+                    if nextMode < 0 ||
+                       (nextMode <> (curMode &&& 0xFF) &&
+                        not (write1 port edpDpcdBacklightModeSet nextMode)) then
+                        let _ = write1 port edpDpcdBacklightFreqSet oldF
+                        let _ = write1 port edpDpcdPwmgenBitCount oldPn
+                        5
+                    else 0
+
 // Validate and mask DP_EDP_BACKLIGHT_FREQ_SET (0x728) pre-divider (1..255).
 // Returns -1 for out-of-range values.
 let edpAuxBlcEncodeFreqSet freqSet =

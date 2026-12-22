@@ -4871,6 +4871,351 @@ let checkGen9Wave20 () =
     let blcW20Ok = ok2a && ok2b && ok2c && ok2d && ok2e && ok2f && ok2g && ok2h
     audioW20Ok && blcW20Ok
 
+// Wave 21:
+//  1. Mock-DPCD regression comparing intelAuxBlcSetFreq (edpAuxDpcdRead4/Write2)
+//     vs mdEdpAuxBlcSetFreq (dpcdRead1/Write1) via shared edpAuxBlcProgramFreq
+//     across pre-read, write NACK, PWMGEN 0x724 readback mismatch/error rollback,
+//     0x728/0x721 rollback, 0x721 already-set skip, invalid bounds, and port!=0.
+//  2. Mock-DPCD regression for gpu_intel.fs intelAuxBlcInitEx (port, vblankSync)
+//     return status propagation (0/1) and port parameterization.
+let checkGen9Wave21 () =
+    let dpcd = System.Collections.Generic.Dictionary<int, int>()
+    let mutable wr720 = 0
+    let mutable wr721 = 0
+    let mutable wr722 = 0
+    let mutable wr724 = 0
+    let mutable wr728 = 0
+    let mutable totalRd = 0
+    let mutable totalWr = 0
+    let mutable failAddr = -1
+    let mutable failReadOnly = false
+    let mutable failWriteOnly = false
+    let mutable failNthReadAddr = -1
+    let mutable failNthReadSkip = 0
+    let mutable nthReadSeen = 0
+    let mutable clamp724Val = -1
+    let mutable clamp724Once = false
+    let mutable activePort = 0
+    let mutable lastPort = -1
+    let mutable auxCtlReg = 0
+    let pendingReply = Array.zeroCreate<byte> 20
+    let txBuf = Array.zeroCreate<byte> 20
+    let noDelay (_: int) = ()
+    let key port addr = (port <<< 20) ||| addr
+    let auxCtlOf port = 0x64010 + port * 0x100
+    let auxDataOf port = 0x64014 + port * 0x100
+    let resetState () =
+        dpcd.Clear()
+        for p = 0 to 1 do
+            dpcd.[key p 0x701] <- 0x05; dpcd.[key p 0x702] <- 0xE6
+            dpcd.[key p 0x703] <- 0x00; dpcd.[key p 0x704] <- 0x00
+            dpcd.[key p 0x720] <- 0x00; dpcd.[key p 0x721] <- 0x02
+            dpcd.[key p 0x722] <- 0x80; dpcd.[key p 0x723] <- 0x00
+            dpcd.[key p 0x724] <- 0x0C; dpcd.[key p 0x725] <- 0x08
+            dpcd.[key p 0x726] <- 0x10; dpcd.[key p 0x728] <- 0x05
+        wr720 <- 0; wr721 <- 0; wr722 <- 0; wr724 <- 0; wr728 <- 0
+        totalRd <- 0; totalWr <- 0
+        failAddr <- -1; failReadOnly <- false; failWriteOnly <- false
+        failNthReadAddr <- -1; failNthReadSkip <- 0; nthReadSeen <- 0
+        clamp724Val <- -1; clamp724Once <- false
+        activePort <- 0; lastPort <- -1; auxCtlReg <- 0
+    let handleRead port addr =
+        totalRd <- totalRd + 1
+        lastPort <- port
+        if addr = failAddr && not failWriteOnly then -1
+        elif addr = failNthReadAddr then
+            nthReadSeen <- nthReadSeen + 1
+            if nthReadSeen > failNthReadSkip then -1
+            else (if dpcd.ContainsKey (key port addr) then dpcd.[key port addr] else 0)
+        else (if dpcd.ContainsKey (key port addr) then dpcd.[key port addr] else 0)
+    let handleWrite port addr v =
+        totalWr <- totalWr + 1
+        lastPort <- port
+        if addr = failAddr && not failReadOnly then false
+        else
+            let storeVal =
+                if addr = edpDpcdPwmgenBitCount && clamp724Val >= 0 then
+                    let cv = clamp724Val
+                    if clamp724Once then clamp724Val <- -1
+                    cv
+                else v &&& 0xFF
+            dpcd.[key port addr] <- storeVal
+            if addr = 0x720 then wr720 <- wr720 + 1
+            elif addr = 0x721 then wr721 <- wr721 + 1
+            elif addr = 0x722 then wr722 <- wr722 + 1
+            elif addr = 0x724 then wr724 <- wr724 + 1
+            elif addr = 0x728 then wr728 <- wr728 + 1
+            true
+    let dRead r =
+        let auxCtl = auxCtlOf activePort
+        let auxData = auxDataOf activePort
+        if r = auxCtl then auxCtlReg
+        elif r >= auxData && r < auxData + 20 then
+            let off = r - auxData
+            (int pendingReply.[off] <<< 24) ||| (int pendingReply.[off + 1] <<< 16) |||
+            (int pendingReply.[off + 2] <<< 8) ||| int pendingReply.[off + 3]
+        else 0
+    let dWrite r v =
+        let auxCtl = auxCtlOf activePort
+        let auxData = auxDataOf activePort
+        if r >= auxData && r < auxData + 20 then
+            let off = r - auxData
+            txBuf.[off] <- byte ((v >>> 24) &&& 0xFF)
+            txBuf.[off + 1] <- byte ((v >>> 16) &&& 0xFF)
+            txBuf.[off + 2] <- byte ((v >>> 8) &&& 0xFF)
+            txBuf.[off + 3] <- byte (v &&& 0xFF)
+        elif r = auxCtl then
+            if (v &&& 0x80000000) = 0 then auxCtlReg <- 0
+            else
+                let isRd = (int txBuf.[0] &&& 0xF0) = 0x90
+                let addr = ((int txBuf.[0] &&& 0x0F) <<< 16) ||| (int txBuf.[1] <<< 8) ||| int txBuf.[2]
+                let n = int txBuf.[3] + 1
+                for i = 0 to 19 do pendingReply.[i] <- 0uy
+                if isRd then
+                    let mutable ok = true
+                    pendingReply.[0] <- 0uy
+                    for i = 0 to n - 1 do
+                        let b = handleRead activePort (addr + i)
+                        if b < 0 then ok <- false
+                        else pendingReply.[i + 1] <- byte b
+                    if ok then auxCtlReg <- 0x40000000 ||| ((n + 1) <<< 20)
+                    else
+                        pendingReply.[0] <- 0x10uy
+                        auxCtlReg <- 0x40000000 ||| (1 <<< 20)
+                else
+                    let mutable ok = true
+                    for i = 0 to n - 1 do
+                        if not (handleWrite activePort (addr + i) (int txBuf.[4 + i])) then ok <- false
+                    pendingReply.[0] <- if ok then 0uy else 0x10uy
+                    auxCtlReg <- 0x40000000 ||| (1 <<< 20)
+    let gpuRead1 port addr =
+        activePort <- port
+        let struct (ok, b0, _, _, _) = edpAuxDpcdRead4 port addr 1 dRead dWrite noDelay
+        if ok then b0 else -1
+    let gpuWrite1 port addr v =
+        activePort <- port
+        edpAuxDpcdWrite2 port addr v 0 1 dRead dWrite noDelay
+    let gpuRead4 port addr n =
+        activePort <- port
+        edpAuxDpcdRead4 port addr n dRead dWrite noDelay
+    let gpuWrite2 port addr b0 b1 n =
+        activePort <- port
+        edpAuxDpcdWrite2 port addr b0 b1 n dRead dWrite noDelay
+    let dpRead1 port addr = handleRead port addr
+    let dpWrite1 port addr v = handleWrite port addr v
+    let mutable bReady = 0
+    let mutable bPort = 0
+    let mutable bLsb = 0
+    let mutable bEn = 0
+    let mutable bFreqCap = 0
+    let mutable bVbCap = 0
+    let mutable bFreqSet = 0
+    let mutable bPwmPn = 0
+    let mutable bPct = -1
+    let mutable vbtHz = 0
+    let clearBlc () =
+        bReady <- 0; bPort <- 0; bLsb <- 0; bEn <- 0
+        bFreqCap <- 0; bVbCap <- 0; bFreqSet <- 0; bPwmPn <- 0
+        bPct <- -1; vbtHz <- 0
+    let runSetFreqCase isGpu port pn freqSet setup =
+        resetState (); clearBlc ()
+        setup ()
+        bFreqSet <- 0x77; bPwmPn <- 0x09
+        let err =
+            if isGpu then edpAuxBlcProgramFreq port pn freqSet gpuRead1 gpuWrite1
+            else edpAuxBlcProgramFreq port pn freqSet dpRead1 dpWrite1
+        if err <> 0 then
+            bFreqSet <- 0; bPwmPn <- 0
+        else
+            bFreqSet <- freqSet &&& 0xFF; bPwmPn <- pn
+        let ret = if err = 0 then 1 else 0
+        (ret, err, dpcd.[key port 0x724], dpcd.[key port 0x728], dpcd.[key port 0x721],
+         wr724, wr728, wr721, bFreqSet, bPwmPn, lastPort, totalRd, totalWr)
+    let assertParity port pn freqSet setup expectRet expectErr expect724 expect728 expect721 expectWr724 expectWr728 expectWr721 =
+        let (gr, ge, g24, g28, g21, gw24, gw28, gw21, gfs, gpn, glp, _, _) =
+            runSetFreqCase true port pn freqSet setup
+        let (dr, de, d24, d28, d21, dw24, dw28, dw21, dfs, dpn, dlp, _, _) =
+            runSetFreqCase false port pn freqSet setup
+        let expectFs = if expectRet = 1 then (freqSet &&& 0xFF) else 0
+        let expectPn = if expectRet = 1 then pn else 0
+        (gr, ge, g24, g28, g21, gw24, gw28, gw21, gfs, gpn, glp) =
+            (dr, de, d24, d28, d21, dw24, dw28, dw21, dfs, dpn, dlp) &&
+        gr = expectRet && ge = expectErr &&
+        g24 = expect724 && g28 = expect728 && g21 = expect721 &&
+        gw24 = expectWr724 && gw28 = expectWr728 && gw21 = expectWr721 &&
+        gfs = expectFs && gpn = expectPn &&
+        (expectErr = 6 || glp = port)
+
+    // 1a. Pre-read 0x724 NACK -> err=1, zero writes, state cleared.
+    let ok1a = assertParity 0 16 2 (fun () -> failAddr <- 0x724; failReadOnly <- true) 0 1 0x0C 0x05 0x02 0 0 0
+    // 1b. Pre-read 0x728 NACK -> err=1, zero writes, state cleared.
+    let ok1b = assertParity 0 16 2 (fun () -> failAddr <- 0x728; failReadOnly <- true) 0 1 0x0C 0x05 0x02 0 0 0
+    // 1c. 0x724 write NACK -> err=2, zero rollback writes, state cleared.
+    let ok1c = assertParity 0 16 2 (fun () -> failAddr <- 0x724; failWriteOnly <- true) 0 2 0x0C 0x05 0x02 0 0 0
+    // 1d. 0x724 readback clamp mismatch (0x0A vs 0x10) -> err=3, rolls back 0x724 to 0x0C.
+    let ok1d = assertParity 0 16 2 (fun () -> clamp724Val <- 0x0A; clamp724Once <- true) 0 3 0x0C 0x05 0x02 2 0 0
+    // 1e. 0x724 readback AUX NACK -> err=3, rolls back 0x724 to 0x0C.
+    let ok1e = assertParity 0 16 2 (fun () -> failNthReadAddr <- 0x724; failNthReadSkip <- 1) 0 3 0x0C 0x05 0x02 2 0 0
+    // 1f. 0x728 write NACK -> err=4, rolls back 0x724 to 0x0C.
+    let ok1f = assertParity 0 16 2 (fun () -> failAddr <- 0x728; failWriteOnly <- true) 0 4 0x0C 0x05 0x02 2 0 0
+    // 1g. 0x721 write NACK -> err=5, rolls back BOTH 0x728 and 0x724.
+    let ok1g = assertParity 0 16 2 (fun () -> failAddr <- 0x721; failWriteOnly <- true) 0 5 0x0C 0x05 0x02 2 2 0
+    // 1h. 0x721 read NACK -> err=5, rolls back BOTH 0x728 and 0x724.
+    let ok1h = assertParity 0 16 2 (fun () -> failAddr <- 0x721; failReadOnly <- true) 0 5 0x0C 0x05 0x02 2 2 0
+    // 1i. 0x721 already has bit 3 set (0x0A) -> err=0, skips 0x721 write.
+    let ok1i = assertParity 0 16 2 (fun () -> dpcd.[key 0 0x721] <- 0x0A) 1 0 16 2 0x0A 1 1 0
+    // 1j. Full success (0x721=0x02 -> 0x0A) -> err=0, state updated.
+    let ok1j = assertParity 0 16 2 (fun () -> ()) 1 0 16 2 0x0A 1 1 1
+    // 1k. Invalid pn/freqSet -> err=6, zero reads/writes.
+    let ok1k =
+        let chkBad pn f =
+            let g = runSetFreqCase true 0 pn f (fun () -> ())
+            let d = runSetFreqCase false 0 pn f (fun () -> ())
+            let (_, e, _, _, _, _, _, _, _, _, _, rd, wr) = g
+            g = d && e = 6 && rd = 0 && wr = 0
+        chkBad -1 2 && chkBad 17 2 && chkBad 16 0 && chkBad 16 256
+    // 1l. Non-zero port (port = 1) programs port 1 DPCD and leaves port 0 untouched.
+    let ok1l =
+        let pOk = assertParity 1 16 2 (fun () -> dpcd.[key 0 0x724] <- 0x0B; dpcd.[key 0 0x728] <- 0x07) 1 0 16 2 0x0A 1 1 1
+        pOk && dpcd.[key 0 0x724] = 0x0B && dpcd.[key 0 0x728] = 0x07 && dpcd.[key 0 0x721] = 0x02
+
+    let setFreqParityOk =
+        ok1a && ok1b && ok1c && ok1d && ok1e && ok1f &&
+        ok1g && ok1h && ok1i && ok1j && ok1k && ok1l
+
+    // --- 2. gpu_intel.fs intelAuxBlcInitEx (port, vblankSync) return status & port ---
+    let probeBlc port =
+        bReady <- 0; bLsb <- 0; bEn <- 0; bFreqCap <- 0; bVbCap <- 0; bFreqSet <- 0; bPwmPn <- 0
+        let struct (ok, c1, c2, c3, c4) = gpuRead4 port edpDpcdGeneralCap1 4
+        if not ok then 0
+        else
+            let struct (auxSet, auxEn, lsb, _) = edpAuxBlcDecodeCaps c1 c2 c3 c4
+            let struct (fCap, _, vbCap, _, _, _) = edpAuxBlcDecodeFlags c1 c2
+            bFreqCap <- if fCap then 1 else 0
+            bVbCap <- if vbCap then 1 else 0
+            if not auxSet then 0
+            else
+                bPort <- port; bLsb <- (if lsb then 1 else 0); bEn <- (if auxEn then 1 else 0)
+                bReady <- 1; 1
+    let setFreqGpu targetHz =
+        if bReady = 0 || bFreqCap = 0 || targetHz <= 0 then 0
+        else
+            let struct (okPn, rMin, rMax, _, _) = gpuRead4 bPort edpDpcdPwmgenBitCountCapMin 2
+            let struct (pnOk, pnMin, pnMax) =
+                if okPn then edpAuxBlcDecodePwmgenRange rMin rMax else struct (false, 0, 0)
+            if not pnOk then 0
+            else
+                let struct (okLo, l0, l1, l2, _) = gpuRead4 bPort edpDpcdBacklightFreqCapMinMsb 3
+                let struct (okHi, h0, h1, h2, _) = gpuRead4 bPort edpDpcdBacklightFreqCapMaxMsb 3
+                let capMin = if okLo then edpAuxBlcDecodeFreqCap l0 l1 l2 else -1
+                let capMax = if okHi then edpAuxBlcDecodeFreqCap h0 h1 h2 else -1
+                if capMin < 0 || capMax < 0 then 0
+                else
+                    let struct (fitOk, pn, f) = edpAuxBlcCalcFreqPreDivider targetHz pnMin pnMax capMin capMax
+                    let encF = if fitOk then edpAuxBlcEncodeFreqSet f else -1
+                    if encF < 0 then 0
+                    elif edpAuxBlcProgramFreq bPort pn f gpuRead1 gpuWrite1 <> 0 then
+                        bFreqSet <- 0; bPwmPn <- 0; 0
+                    else bFreqSet <- encF; bPwmPn <- pn; 1
+    let enableExGpu enable freqAuxEn vblankSync =
+        if bReady = 0 then 0
+        else
+            let wantFreq = freqAuxEn && bFreqCap = 1
+            let wantVb = vblankSync && bVbCap = 1
+            let modeOk =
+                if not enable then true
+                else
+                    let struct (okM, c721, _, _, _) = gpuRead4 bPort edpDpcdBacklightModeSet 1
+                    if not okM then false
+                    else
+                        let nm = edpAuxBlcModeValEx c721 true wantFreq false
+                        if nm < 0 then false
+                        elif nm = (c721 &&& 0xFF) then true
+                        else gpuWrite2 bPort edpDpcdBacklightModeSet nm 0 1
+            if not modeOk then 0
+            elif bEn = 0 then 1
+            else
+                let struct (okC, c720, _, _, _) = gpuRead4 bPort edpDpcdDisplayControl 1
+                if not okC then 0
+                else
+                    let nc = edpAuxBlcDisplayCtlValEx c720 enable wantVb
+                    if nc < 0 then 0
+                    elif nc = (c720 &&& 0xFF) then 1
+                    elif gpuWrite2 bPort edpDpcdDisplayControl nc 0 1 then 1
+                    else 0
+    // Mirrors updated gpu_intel.fs intelAuxBlcInitEx (port: int) (vblankSync: bool) : int.
+    let intelAuxBlcInitEx port vblankSync =
+        if probeBlc port = 1 then
+            let struct (okM, c721, _, _, _) = gpuRead4 bPort edpDpcdBacklightModeSet 1
+            let curMode = if okM then c721 else -1
+            let struct (okC, c720, _, _, _) =
+                if bEn = 1 then gpuRead4 bPort edpDpcdDisplayControl 1
+                else struct (true, edpBlcEnable, 0, 0, 0)
+            let alreadyDpcd = okM && (c721 &&& edpBlcModeMask) = edpBlcModeDpcd
+            let alreadyOn = okC && (bEn = 0 || (c720 &&& edpBlcEnable) <> 0)
+            let wantVb = vblankSync && bVbCap = 1
+            let pct =
+                if alreadyDpcd && alreadyOn then
+                    let lsb = bLsb = 1
+                    let nB = if lsb then 2 else 1
+                    let struct (ok, msb, lo, _, _) = gpuRead4 bPort edpDpcdBacklightBrightnessMsb nB
+                    if not ok then -1 else edpAuxBlcPctFromLevel (edpAuxBlcDecodeBrightness msb lo lsb) lsb
+                else -1
+            if alreadyDpcd && alreadyOn && pct >= 0 then
+                bPct <- pct; 1
+            else
+                let freqOk =
+                    if bFreqCap = 1 && vbtHz > 0 then setFreqGpu vbtHz = 1
+                    else false
+                let lsb = bLsb = 1
+                let lv = edpAuxBlcLevelFromPct 100 lsb
+                let struct (msb, lo, nB) = edpAuxBlcEncodeBrightness lv lsb
+                if gpuWrite2 bPort edpDpcdBacklightBrightnessMsb msb lo nB then
+                    bPct <- 100
+                    enableExGpu true freqOk wantVb
+                else 0
+        else 0
+
+    // 2a. Probe failure returns 0.
+    resetState (); clearBlc (); failAddr <- edpDpcdGeneralCap1; failReadOnly <- true
+    let ok2a = intelAuxBlcInitEx 0 false = 0 && bReady = 0
+    // 2b. Port parameterization: port 0 fails cap read, port 1 succeeds and sets bPort = 1.
+    resetState (); clearBlc ()
+    dpcd.[key 0 0x701] <- 0x00 // unsupported on port 0
+    let ok2b =
+        intelAuxBlcInitEx 0 false = 0 &&
+        intelAuxBlcInitEx 1 false = 1 && bPort = 1 &&
+        dpcd.[key 1 0x720] = 0x01 && dpcd.[key 0 0x720] = 0x00
+    // 2c. alreadyDpcd && alreadyOn && pct >= 0 returns 1 with zero writes.
+    resetState (); clearBlc ()
+    dpcd.[key 0 0x720] <- 0x01; dpcd.[key 0 0x721] <- 0x02; dpcd.[key 0 0x722] <- 0x80
+    let ok2c =
+        intelAuxBlcInitEx 0 true = 1 && bPct = 50 &&
+        wr720 = 0 && wr721 = 0 && wr722 = 0 && wr724 = 0 && wr728 = 0
+    // 2d. setPct failure returns 0.
+    resetState (); clearBlc (); failAddr <- edpDpcdBacklightBrightnessMsb; failWriteOnly <- true
+    let ok2d = intelAuxBlcInitEx 0 false = 0
+    // 2e. enableEx failure (0x721 write NACK) propagates 0.
+    resetState (); clearBlc ()
+    dpcd.[key 0 0x721] <- 0x00; failAddr <- edpDpcdBacklightModeSet; failWriteOnly <- true
+    let ok2e = intelAuxBlcInitEx 0 false = 0
+    // 2f. enableEx failure (0x720 write NACK) propagates 0.
+    resetState (); clearBlc ()
+    failAddr <- edpDpcdDisplayControl; failWriteOnly <- true
+    let ok2f = intelAuxBlcInitEx 0 false = 0
+    // 2g. SetFreq readback mismatch fallback rolls back 0x724, clears 0x721[3], turns BL on, returns 1.
+    resetState (); clearBlc (); vbtHz <- 200
+    dpcd.[key 0 0x721] <- 0x0A
+    clamp724Val <- 0x0A; clamp724Once <- true
+    let ok2g =
+        intelAuxBlcInitEx 0 true = 1 &&
+        dpcd.[key 0 0x724] = 0x0C && dpcd.[key 0 0x728] = 0x05 &&
+        dpcd.[key 0 0x721] = 0x02 && dpcd.[key 0 0x720] = 0x81 && dpcd.[key 0 0x722] = 0xFF &&
+        wr724 = 2 && wr728 = 0 && bFreqSet = 0 && bPwmPn = 0
+
+    let initExOk = ok2a && ok2b && ok2c && ok2d && ok2e && ok2f && ok2g
+    setFreqParityOk && initExOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -4932,4 +5277,5 @@ let main () =
     if result = 42 && not (checkGen9Wave18 ()) then result <- 560
     if result = 42 && not (checkGen9Wave19 ()) then result <- 570
     if result = 42 && not (checkGen9Wave20 ()) then result <- 580
+    if result = 42 && not (checkGen9Wave21 ()) then result <- 590
     result
