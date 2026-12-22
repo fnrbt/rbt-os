@@ -772,12 +772,19 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
 
     /// Unprotected deauthentication even under MFP (an attacker's frame, in effect):
     /// a PMF STA must drop it and start an SA Query, which this AP answers; the
-    /// association is kept.
-    member _.DeauthUnprotected(reason: int) =
-        for sta in List.ofSeq stas.Values do
+    /// association is kept; a non-MFP STA is removed from the station table.
+    /// Returns the number of STAs addressed.
+    member _.DeauthUnprotected(reason: int) : int =
+        let targets = List.ofSeq stas.Values
+        for sta in targets do
             let hdr = Mgmt.header Fc.DEAUTH sta.Mac spec.Bssid spec.Bssid (nextSeq ())
+            log 0 ($"fault-inject: unprotected deauth reason={reason} to {Mac.str sta.Mac} (pmf={sta.Mfp})")
             sendSoon (Array.append hdr (Mgmt.reason reason)) (mgmtRate ())
-            if not sta.Mfp then clock.Schedule(clock.NowNs() + 100_000L, fun () -> stas.Remove(staKey sta.Mac) |> ignore) |> ignore
+            if not sta.Mfp then
+                clock.Schedule(clock.NowNs() + 100_000L, fun () ->
+                    if not (isNull sta.HsTimer) then sta.HsTimer.Dispose()
+                    stas.Remove(staKey sta.Mac) |> ignore) |> ignore
+        targets.Length
 
     /// Unprotected disassociation even under MFP (an attacker's frame, in effect):
     /// a PMF STA must drop it and keep the association; a non-MFP STA is moved back

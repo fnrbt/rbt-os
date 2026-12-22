@@ -135,13 +135,13 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
             if r = "ok" then 0 else 1
         | [| ("deauth-bcast" | "deauth-bcast-bad-mmie" | "deauth-bcast-stale-ipn"
             | "disassoc-bcast" | "disassoc-bcast-bad-mmie" | "disassoc-bcast-stale-ipn"
-            | "disassoc-unprot") as op |] ->
+            | "deauth-unprot" | "disassoc-unprot") as op |] ->
             let r = env.Control op
             log 0 ($"env: {op} -> {r}")
             if r = "ok" then 0 else 1
         | [| ("deauth-bcast" | "deauth-bcast-bad-mmie" | "deauth-bcast-stale-ipn"
             | "disassoc-bcast" | "disassoc-bcast-bad-mmie" | "disassoc-bcast-stale-ipn"
-            | "disassoc-unprot") as op; reason |] ->
+            | "deauth-unprot" | "disassoc-unprot") as op; reason |] ->
             let r = env.Control($"{op} {reason}")
             log 0 ($"env: {op} {reason} -> {r}")
             if r = "ok" then 0 else 1
