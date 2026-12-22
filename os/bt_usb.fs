@@ -16,6 +16,38 @@ let private maxEvent = 257<bytes>
 let private maxCommand = 258<bytes>
 let private voiceBytes = 48<bytes>
 let private voiceFrame = voiceBytes + 3<bytes>
+
+// Pure HCI event, command, ACL, L2CAP, and SCO framing helpers.
+let btHciEventLen (paramLen: int) : int =
+    if paramLen < 0 || paramLen > 255 then -1 else 2 + paramLen
+
+let btHciCmdLenValid (paramLen: int) (maxCmdBytes: int) : bool =
+    paramLen >= 0 && paramLen <= 255 && 3 + paramLen <= maxCmdBytes
+
+let btHciCmdReplyValid (code: int) (n: int) : bool =
+    if code = 0x0E then n >= 5 && n <= 257
+    elif code = 0x0F then n = 6
+    else true
+
+let btAclFrameLen (aclLen: int) (maxBytes: int) : int =
+    if aclLen < 0 then -1
+    else
+        let total = 4 + aclLen
+        if total > maxBytes then -1 else total
+
+let btAclHandleMatch (rawHandle: int) (expected: int) : bool =
+    expected <> 0 && (rawHandle &&& 0xDFFF) = (expected &&& 0xFFF)
+
+let btL2capFrameValid (totalLen: int) (l2capLen: int) : bool =
+    totalLen >= 8 && l2capLen >= 0 && l2capLen = totalLen - 8
+
+let btL2capSigAdvance (pos: int) (sigLen: int) (totalLen: int) : int =
+    if pos < 8 || sigLen < 0 || pos + 4 > totalLen then -1
+    elif sigLen > totalLen - (pos + 4) then -1
+    else pos + 4 + sigLen
+
+let btVoiceFrameValid (payloadLen: int) (maxVoiceBytes: int) : bool =
+    payloadLen >= 0 && payloadLen <= maxVoiceBytes
 let private audioOpen = 1
 let private audioClose = 2
 let private audioFrame = 3
@@ -257,6 +289,9 @@ let private arm d (p: Pipe) i =
     if m = 0<msgh> then d.Error <- USB_EAGAIN
 
 let private onEvent (d: Controller) (p: Pipe) (a: KPtr) (n: int<bytes>) =
+    if n < 2<bytes> || n > maxEvent then
+        d.Error <- USB_EPROTO
+    else
     let code = kRd8 a 0<bytes>
     match d.Voice with
     | Some v when code = 0x2C && n = 19<bytes> && addrAt a 5<bytes> = peerAddress && v.Status = -1 ->
@@ -265,7 +300,7 @@ let private onEvent (d: Controller) (p: Pipe) (a: KPtr) (n: int<bytes>) =
             v.Handle <- kRd16 a 3<bytes> &&& 0xFFF
             if v.Handle = 0 || kRd8 a 11<bytes> <> 2 || kRd8 a 18<bytes> <> 2 then
                 v.Status <- USB_EPROTO
-    | Some v when code = 0x05 && n = 6<bytes> && kRd8 a 2<bytes> = 0 && kRd16 a 3<bytes> = v.Handle ->
+    | Some v when code = 0x05 && n = 6<bytes> && v.Handle <> 0 && kRd8 a 2<bytes> = 0 && (kRd16 a 3<bytes> &&& 0xFFF) = v.Handle ->
         v.Handle <- 0
     | _ -> ()
     if code >= 0x03 && code <= 0x59 then
@@ -275,15 +310,15 @@ let private onEvent (d: Controller) (p: Pipe) (a: KPtr) (n: int<bytes>) =
                 if kRd8 a 2<bytes> = 0 && kRd8 a 11<bytes> = 1 then d.Handle <- kRd16 a 3<bytes> &&& 0xFFF
                 else d.Error <- USB_EPROTO
             elif d.Handle <> 0 then
-                if code = 0x05 && n = 6<bytes> && kRd16 a 3<bytes> = d.Handle && kRd8 a 2<bytes> = 0 then
+                if code = 0x05 && n = 6<bytes> && (kRd16 a 3<bytes> &&& 0xFFF) = d.Handle && kRd8 a 2<bytes> = 0 then
                     d.Handle <- 0
                     releaseInput h
                     h.Encrypted <- false
                     h.Reconnect <- h.Running
                     h.Running <- false
-                elif code = 0x06 && n = 5<bytes> && kRd16 a 3<bytes> = d.Handle then
+                elif code = 0x06 && n = 5<bytes> && (kRd16 a 3<bytes> &&& 0xFFF) = d.Handle then
                     d.AuthStatus <- kRd8 a 2<bytes>
-                elif (code = 0x08 || code = 0x59) && n >= 6<bytes> && kRd16 a 3<bytes> = d.Handle then
+                elif (code = 0x08 || code = 0x59) && n >= 6<bytes> && (kRd16 a 3<bytes> &&& 0xFFF) = d.Handle then
                     h.Encrypted <- kRd8 a 2<bytes> = 0 && kRd8 a 5<bytes> <> 0
                     if not h.Encrypted then
                         releaseInput h
@@ -314,7 +349,9 @@ let private onEvent (d: Controller) (p: Pipe) (a: KPtr) (n: int<bytes>) =
             d.Booted <- true
             d.Credits <- kRd8 a 4<bytes>
     elif p.Op = d.ReplyPipe then
-        if code = 0x0E && n >= 5<bytes> then
+        if not (btHciCmdReplyValid code (int n)) then
+            d.Error <- USB_EPROTO
+        elif code = 0x0E && n >= 5<bytes> then
             d.Credits <- kRd8 a 2<bytes>
             if d.Expected <> 0 && d.Expected = kRd16 a 3<bytes> then
                 if n < 6<bytes> then d.Error <- USB_EPROTO
@@ -335,23 +372,38 @@ let private onEvent (d: Controller) (p: Pipe) (a: KPtr) (n: int<bytes>) =
 let private consume (d: Controller) (p: Pipe) (src: KPtr) (n: int<bytes>) =
     let a = bufAddrK p.Frame
     let mutable pos = 0<bytes>
+    if p.Used < 0<bytes> || p.Used >= maxEvent || n < 0<bytes> then
+        p.Used <- 0<bytes>
+        d.Error <- USB_EPROTO
     while pos < n && d.Error = 0 do
         let head = kAdd src pos
         let complete =
-            if p.Used = 0<bytes> && n - pos >= 2<bytes> then (2 + kRd8 head 1<bytes>) * 1<bytes>
+            if p.Used = 0<bytes> && n - pos >= 2<bytes> then btHciEventLen (kRd8 head 1<bytes>) * 1<bytes>
             else maxEvent + 1<bytes>
-        if complete <= n - pos then
+        if complete < 0<bytes> then
+            p.Used <- 0<bytes>
+            d.Error <- USB_EPROTO
+        elif complete <= n - pos then
             onEvent d p head complete
             pos <- pos + complete
         else
-            let target = if p.Used < 2<bytes> then 2<bytes> else (2 + kRd8 a 1<bytes>) * 1<bytes>
-            let take = min (n - pos) (target - p.Used)
-            kCopy (kAdd a p.Used) head take
-            p.Used <- p.Used + take
-            pos <- pos + take
-            if p.Used >= 2<bytes> && p.Used = (2 + kRd8 a 1<bytes>) * 1<bytes> then
-                onEvent d p a p.Used
+            let target = if p.Used < 2<bytes> then 2<bytes> else btHciEventLen (kRd8 a 1<bytes>) * 1<bytes>
+            if target < 0<bytes> || p.Used >= target || target > maxEvent then
                 p.Used <- 0<bytes>
+                d.Error <- USB_EPROTO
+            else
+                let take = min (n - pos) (target - p.Used)
+                kCopy (kAdd a p.Used) head take
+                p.Used <- p.Used + take
+                pos <- pos + take
+                if p.Used >= 2<bytes> then
+                    let total = btHciEventLen (kRd8 a 1<bytes>) * 1<bytes>
+                    if total < 0<bytes> then
+                        p.Used <- 0<bytes>
+                        d.Error <- USB_EPROTO
+                    elif p.Used = total then
+                        onEvent d p a p.Used
+                        p.Used <- 0<bytes>
 
 let private signalChannel (d: Controller) (ch: Channel) a n code id =
     if code = 3 && id = ch.ConnId && n = 8<bytes> && kRd16 a 2<bytes> = ch.Local then
@@ -369,9 +421,12 @@ let private signalChannel (d: Controller) (ch: Channel) a n code id =
         if not ch.Configured then d.Error <- USB_EPROTO
 
 let private onAcl (d: Controller) a (n: int<bytes>) =
+    if d.Error <> 0 then ()
+    else
     match d.Hid with
-    | Some h when d.Handle <> 0 && h.Encrypted && n >= 8<bytes> &&
-                  kRd16 a 0<bytes> &&& 0xDFFF = d.Handle && kRd16 a 4<bytes> = int (n - 8<bytes>) ->
+    | Some h when d.Handle <> 0 && h.Encrypted && n >= 8<bytes> && n <= maxEvent &&
+                  btAclHandleMatch (kRd16 a 0<bytes>) d.Handle &&
+                  btL2capFrameValid (int n) (kRd16 a 4<bytes>) ->
         let cid = kRd16 a 6<bytes>
         if cid = 1 then
             let mutable pos = 8<bytes>
@@ -379,16 +434,18 @@ let private onAcl (d: Controller) a (n: int<bytes>) =
                 let code = kRd8 a pos
                 let id = kRd8 a (pos + 1<bytes>)
                 let len = kRd16 a (pos + 2<bytes>) * 1<bytes>
-                pos <- pos + 4<bytes>
-                if len > n - pos then d.Error <- USB_EPROTO
-                elif id <> 0 then
-                    let p = kAdd a pos
-                    if code = 9 && id = 0x47 && len = 4<bytes> && kRd32 p 0<bytes> = 0x13579BDF then
-                        d.Echo <- true
-                    else
-                        signalChannel d h.Control p len code id
-                        signalChannel d h.Interrupt p len code id
-                pos <- pos + len
+                let nextPos = btL2capSigAdvance (int pos) (int len) (int n) * 1<bytes>
+                if nextPos < 0<bytes> then d.Error <- USB_EPROTO
+                else
+                    pos <- pos + 4<bytes>
+                    if id <> 0 then
+                        let p = kAdd a pos
+                        if code = 9 && id = 0x47 && len = 4<bytes> && kRd32 p 0<bytes> = 0x13579BDF then
+                            d.Echo <- true
+                        else
+                            signalChannel d h.Control p len code id
+                            signalChannel d h.Interrupt p len code id
+                    pos <- nextPos
         elif cid = h.Control.Local && n = 9<bytes> && h.Protocol = -1 then
             h.Protocol <- kRd8 a 8<bytes>
         elif cid = h.Interrupt.Local && n >= 10<bytes> && h.Protocol = 0 && kRd8 a 8<bytes> = 0xA1 then
@@ -404,17 +461,29 @@ let private onAcl (d: Controller) a (n: int<bytes>) =
 let private consumeAcl (d: Controller) (p: Pipe) (src: KPtr) (n: int<bytes>) =
     let a = bufAddrK p.Frame
     let mutable pos = 0<bytes>
+    if p.Used < 0<bytes> || p.Used >= maxEvent || n < 0<bytes> then
+        p.Used <- 0<bytes>
+        d.Error <- USB_EPROTO
     while pos < n && d.Error = 0 do
-        let target = if p.Used < 4<bytes> then 4<bytes> else (4 + kRd16 a 2<bytes>) * 1<bytes>
-        if target > maxEvent then d.Error <- USB_EPROTO
+        let target =
+            if p.Used < 4<bytes> then 4<bytes>
+            else btAclFrameLen (kRd16 a 2<bytes>) (int maxEvent) * 1<bytes>
+        if target < 0<bytes> || p.Used >= target then
+            p.Used <- 0<bytes>
+            d.Error <- USB_EPROTO
         else
             let take = min (n - pos) (target - p.Used)
             kCopy (kAdd a p.Used) (kAdd src pos) take
             p.Used <- p.Used + take
             pos <- pos + take
-            if p.Used >= 4<bytes> && p.Used = (4 + kRd16 a 2<bytes>) * 1<bytes> then
-                onAcl d a p.Used
-                p.Used <- 0<bytes>
+            if p.Used >= 4<bytes> then
+                let total = btAclFrameLen (kRd16 a 2<bytes>) (int maxEvent) * 1<bytes>
+                if total < 0<bytes> then
+                    p.Used <- 0<bytes>
+                    d.Error <- USB_EPROTO
+                elif p.Used = total then
+                    onAcl d a p.Used
+                    p.Used <- 0<bytes>
 
 let private receive s d (p: Pipe) (m: MsgH) =
     let mutable i = 0
@@ -465,7 +534,7 @@ let private consumeVoice (v: Voice) a n =
         pos <- pos + count
         if v.Used >= 3<bytes> then
             let len = kRd8 frame 2<bytes> * 1<bytes>
-            if len > voiceBytes then
+            if not (btVoiceFrameValid (int len) (int voiceBytes)) then
                 v.Used <- 0<bytes>
                 pos <- n
             elif v.Used = len + 3<bytes> then
@@ -576,6 +645,7 @@ let private control s d bm req value index (n: int<bytes>) =
 
 let private sendCommand s d bulk op (n: int<bytes>) =
     if d.Error <> 0 then d.Error
+    elif not (btHciCmdLenValid (int n) (int maxCommand)) then USB_EPROTO
     else
         d.LastOp <- op
         let a = bufAddrK d.Io
@@ -1123,14 +1193,18 @@ let private authenticate s (d: Controller) (h: Hid) =
     if rc = 0 && d.AuthStatus <> 0 then USB_EPROTO else rc
 
 let private aclSend s (d: Controller) cid (n: int<bytes>) =
-    let io = bufAddrK d.Io
-    kWr16 io 0<bytes> (d.Handle ||| 0x2000)
-    kWr16 io 2<bytes> (int n + 4)
-    kWr16 io 4<bytes> (int n)
-    kWr16 io 6<bytes> cid
-    let total = n + 8<bytes>
-    let sent = transfer s d bulkOutOp d.OutDci (int64 total) 0<bytes> d.Io
-    if sent = int total then 0 elif sent < 0 then sent else USB_EPROTO
+    if d.Error <> 0 then d.Error
+    elif d.Handle = 0 then USB_EGONE
+    elif n < 0<bytes> || n > maxCommand - 8<bytes> then USB_EPROTO
+    else
+        let io = bufAddrK d.Io
+        kWr16 io 0<bytes> (d.Handle ||| 0x2000)
+        kWr16 io 2<bytes> (int n + 4)
+        kWr16 io 4<bytes> (int n)
+        kWr16 io 6<bytes> cid
+        let total = n + 8<bytes>
+        let sent = transfer s d bulkOutOp d.OutDci (int64 total) 0<bytes> d.Io
+        if sent = int total then 0 elif sent < 0 then sent else USB_EPROTO
 
 let private sigSend s d code ident (n: int<bytes>) =
     let io = bufAddrK d.Io

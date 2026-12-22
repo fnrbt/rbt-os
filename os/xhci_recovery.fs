@@ -150,8 +150,11 @@ let private recoveryClient (firmware, pci, trampoline, msc: UsbMscPort, control:
     require (buf <> 0) "USB recovery buffer allocation"
     require (usbMscReadCapacity msc generation buf = 0) "USB recovery capacity read"
     let cap = bufAtK (bufH buf) 0 8
-    let last = u32ToI64 (be32 cap 0<bytes>) * 1L<blk>
-    require (be32 cap 4<bytes> = int testSectorSize) "USB recovery sector size"
+    let capLast = be32 cap 0<bytes>
+    let capBytes = be32 cap 4<bytes>
+    require (not (isOnes32 capLast) && not (isOnes32 capBytes)) "USB recovery capacity disconnected"
+    let last = u32ToI64 capLast * 1L<blk>
+    require (capBytes = int testSectorSize) "USB recovery sector size"
     bufWr32 buf (int testOff) 0x57524F4E
     require (usbMscRead10 msc (generation + 1) 64L<blk> buf testOff testBytes <> 0 &&
              usbMscRead10 msc generation last buf testOff testBytes <> 0 &&
