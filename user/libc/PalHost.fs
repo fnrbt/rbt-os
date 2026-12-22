@@ -2724,7 +2724,7 @@ let private runWithPkgCore
                                                     batchSteps <- batchSteps + 1
                                                     let stop = resumeThreadWithGate gate th (makeHandler th)
                                                     match stop with
-                                                    | SyscallReturn _ -> ()
+                                                    | SyscallReturn _ | Preempted -> ()
                                                     | Exited code ->
                                                         if th.Id = mainThread.Id then
                                                             guestExited <- true

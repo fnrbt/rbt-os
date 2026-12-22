@@ -449,7 +449,7 @@ let testThreadSignal () =
 // ---------------------------------------------------------------------------
 let testSyscallNumbersPreserved () =
     let header = File.ReadAllText(Path.Combine(repoRoot, "user", "dotnet-pal", "rbt_pal.h"))
-    let probe = File.ReadAllText(Path.Combine(repoRoot, "os", "pal_probe.fs"))
+    let probe = File.ReadAllText(Path.Combine(repoRoot, "user", "libc", "PalHost.fs"))
     let expectedSyscalls = [
         ("RBT_SYS_ALLOC_PAGES",           "sysAllocPages",           0x1001)
         ("RBT_SYS_FREE_PAGES",            "sysFreePages",            0x1002)

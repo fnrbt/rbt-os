@@ -301,6 +301,7 @@ type SyscallHandler = int64 -> int64 -> int64 -> int64 -> int64 -> int64 -> int6
 
 type SandboxStop =
     | SyscallReturn of int64
+    | Preempted
     | Exited of int64
     | Faulted of vector: int * errorCode: int64 * faultLocation: int64
     | Killed
@@ -2018,7 +2019,9 @@ let resumeWithGate (gate: Ring3Gate) (sb: Sandbox) (onSyscall: SyscallHandler) :
                 let targetState = sb.State
                 let wasEnabled = irqSaveDisable ()
                 kCopy gate.Ring3State targetState 688<bytes>
+                procTimerArm (usToCycles 10000L<us>)
                 let reason = ring3Dispatch gate
+                procTimerStop ()
                 kCopy targetState gate.Ring3State 688<bytes>
                 if reason = 3 then
                     kWr64 targetState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
@@ -2110,7 +2113,9 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: SandboxThread) (onSyscall: Sysca
                             kCopy gate.Ring3State targetState 688<bytes>
                             let savedFs = if fs <> 0L then hwReadMsr 0xC0000100 else 0L
                             if fs <> 0L then hwWriteMsr 0xC0000100 fs
+                            procTimerArm (usToCycles 5000L<us>)
                             let reason = ring3Dispatch gate
+                            procTimerStop ()
                             if fs <> 0L then hwWriteMsr 0xC0000100 savedFs
                             kCopy targetState gate.Ring3State 688<bytes>
                             if reason = 3 then
@@ -2135,6 +2140,7 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: SandboxThread) (onSyscall: Sysca
                                 resultStop <- Some (SyscallReturn ret)
                             elif reason = 2 then
                                 yield_ ()
+                                resultStop <- Some Preempted
                             elif reason = 3 then
                                 let vec = int (kRd64 targetState faultVectorOff)
                                 let err = kRd64 targetState faultErrorOff

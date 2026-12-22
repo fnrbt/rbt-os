@@ -1096,7 +1096,7 @@ let callSession (sess: RvmSession) (inputBytes: byte[]) (syscallLimit: int) : Re
                         outcome <- Ok (bytes, used)
                     | None ->
                         outcome <- Error ("missing output buffer handle=" + intToDec h + " syscalls=" + intToDec used)
-            | SyscallReturn _ -> ()
+            | SyscallReturn _ | Preempted -> ()
             | Exited code ->
                 running <- false
                 let used = sess.State.TotalSyscalls - startSyscalls
