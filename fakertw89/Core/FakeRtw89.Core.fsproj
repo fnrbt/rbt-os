@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Emulated Realtek RTL8852AE (10ec:8852) PCIe Wi-Fi 6 device model for Linux rtw89_pci / rtw89_8852ae. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeRtw89.Core</AssemblyName>
+    <RootNamespace>FakeRtw89</RootNamespace>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarnOn>3390</WarnOn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Rtw89Regs.fs" />
+    <Compile Include="Rtw89Pci.fs" />
+    <Compile Include="Rtw89Mac.fs" />
+    <Compile Include="Rtw89Fw.fs" />
+    <Compile Include="Rtw89Device.fs" />
+  </ItemGroup>
+</Project>

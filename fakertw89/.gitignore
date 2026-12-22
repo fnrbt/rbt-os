@@ -1,0 +1,4 @@
+# Build outputs for fakertw89
+qemu/test_shim_dlopen
+qemu/*.o
+Native/out/
