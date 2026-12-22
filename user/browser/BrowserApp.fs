@@ -3564,7 +3564,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     else
                         currentUrl <- finalUrl
                         putS "[WEB-LIVE] FETCHED url="; putS finalUrl; putS " status="; putd status; putS " bytes="; putd body.Length; nl ()
-                        match VmProbe.openSessionWithHost gate vmImg (Some engineQuery) logLine with
+                        match BrowserRjsHost.openSession gate vmImg (Some engineQuery) logLine with
                         | Error e ->
                             putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
                             setStatus "VM open failed"

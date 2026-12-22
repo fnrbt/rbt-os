@@ -1,4 +1,4 @@
-#load "../os/dinah_shell.fs"
+#load "../user/dinah/DinahShell.fs"
 
 open System
 open System.IO

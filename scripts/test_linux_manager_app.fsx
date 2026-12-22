@@ -1,5 +1,5 @@
-#load "../os/linux_compartments.fs"
-#load "../os/linux_manager_app.fs"
+#load "../user/linux/LinuxCompartments.fs"
+#load "../user/apps/LinuxManagerApp.fs"
 
 open System
 open LinuxManagerApp

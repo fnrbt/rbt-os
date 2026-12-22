@@ -5,7 +5,7 @@
 #r "/home/dave/.nuget/packages/rbt.text.engine/0.1.7/lib/net10.0/Rbt.Text.Engine.dll"
 #r "/home/dave/.nuget/packages/rbt.image/0.1.6/lib/net10.0/Rbt.Image.dll"
 #r "/home/dave/.nuget/packages/rbt.renderer/0.1.17/lib/net10.0/Rbt.Renderer.dll"
-#load "../os/browser_app.fs"
+#load "../user/browser/BrowserApp.fs"
 
 open System
 open System.IO

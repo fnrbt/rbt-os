@@ -1,5 +1,5 @@
 #load "../user/ssh_term/Sftp.fs"
-#load "../os/sshfs.fs"
+#load "../user/ssh_term/SshFs.fs"
 
 open System
 

@@ -3,7 +3,7 @@
 #load "../../rbt-renderer/PixelRaster.fs"
 #load "../../rbt-renderer/RectScene.fs"
 #load "../os/app_canvas.fs"
-#load "../os/pdf_scene.fs"
+#load "../user/apps/PdfScene.fs"
 #load "RetainedSceneChecks.fs"
 #load "../user/browser/BrowserPaint.fs"
 #load "../user/browser/SceneChecks.fs"

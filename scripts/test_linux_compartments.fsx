@@ -1,4 +1,4 @@
-#load "../os/linux_compartments.fs"
+#load "../user/linux/LinuxCompartments.fs"
 #load "../os/hv_vsock.fs"
 
 open System

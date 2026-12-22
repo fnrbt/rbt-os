@@ -84,7 +84,7 @@ let private maxRegionPages = 1048576 // 4 GiB cap per image
 let private vmImageMaxPages = 32768 // 128 MiB firmware boot image limit
 
 [<Literal>]
-let private extraDomainPages = 768
+let private extraDomainPages = 512 // 2 MiB base headroom (stack ext)
 
 [<Literal>]
 let private stackExtPages = 256
@@ -95,21 +95,6 @@ let private exitDumpMaxBytes = 256
 /// Reserved input buffer handle alias mapped to pre-seeded buffer handle 1.
 [<Literal>]
 let inputAliasHandle = 0x0FFFFF01
-
-[<Literal>]
-let private heapTagString = 1
-
-[<Literal>]
-let private heapTagBytesBlock = 13
-
-[<Literal>]
-let private bytesBlockWidthByte = 1
-
-[<Literal>]
-let private bytesBlockHeaderSize = 8
-
-[<Literal>]
-let private stringHeaderSize = 4
 
 // ---- Public types ----------------------------------------------------------
 
@@ -182,16 +167,13 @@ type RunState = {
     mutable LastKeyPos: int
     mutable LastKeyCount: int
     mutable TotalSyscalls: int
-    mutable TypeErrorCount: int
     mutable ClockMs: int64
-    mutable PausedMs: int64
     NowMs: unit -> int64
     Log: string -> unit
     ReadGuest: int64 -> byte[] -> int -> int -> bool
     WriteGuest: int64 -> byte[] -> int -> int -> bool
     FillRandom: byte[] -> int -> bool
-    FontQuery: (byte[] -> (byte[] * byte[] option)) option
-    EngineQuery: (byte[] -> (byte[] * byte[] option) option) option
+    mutable CustomSlot: (string -> int64 -> int64 -> int64 -> int64 option) option
 }
 
 // ---- Small pure-F# formatting & string helpers -----------------------------
@@ -691,6 +673,18 @@ let builderCommit (bt: BuilderTable) (buffers: BufferTable) (id: int) : int =
             b.Bytes.Clear()
             bufferAlloc buffers arr
 
+let builderAppendRawBytes (bt: BuilderTable) (id: int) (src: byte[]) (count: int) : int =
+    match tryGetBuilder bt id with
+    | None -> 0
+    | Some b ->
+        if count < 0 || count > src.Length || b.Bytes.Count + count > maxBuilderBytes then
+            b.Overflowed <- true
+            0
+        else
+            for i = 0 to count - 1 do
+                b.Bytes.Add src.[i]
+            1
+
 let builderAbort (bt: BuilderTable) (id: int) : int =
     match tryGetBuilder bt id with
     | None -> 0
@@ -698,117 +692,6 @@ let builderAbort (bt: BuilderTable) (id: int) : int =
         b.Active <- false
         b.Bytes.Clear()
         1
-
-// ---- Pure-F# libm helpers (built on Rbt.Stdlib.Trig) -----------------------
-
-let private mathLn2 = 0.69314718055994530942
-let private mathLn10 = 2.30258509299404568402
-let private mathEulerE = 2.71828182845904523536
-
-let private mathLn (x: float) : float =
-    if System.Double.IsNaN x || x < 0.0 then System.Double.NaN
-    elif x = 0.0 then System.Double.NegativeInfinity
-    elif System.Double.IsInfinity x then x
-    else
-        let mutable m = x
-        let mutable e = 0
-        while m < 0.5 do
-            m <- m * 2.0
-            e <- e - 1
-        while m >= 1.5 do
-            m <- m * 0.5
-            e <- e + 1
-        let t = (m - 1.0) / (m + 1.0)
-        let z = t * t
-        let mutable p = 1.0 / 21.0
-        for i = 9 downto 0 do
-            p <- 1.0 / float (2 * i + 1) + z * p
-        float e * mathLn2 + 2.0 * t * p
-
-let private mathExp (x: float) : float =
-    Rbt.Stdlib.Trig.pow mathEulerE x
-
-let private mathExpm1 (x: float) : float =
-    if abs x < 1e-4 then
-        let x2 = x * x
-        x + x2 * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0)))
-    else
-        mathExp x - 1.0
-
-let private mathLog1p (x: float) : float =
-    if x < -1.0 then System.Double.NaN
-    elif x = -1.0 then System.Double.NegativeInfinity
-    elif abs x < 1e-4 then
-        let x2 = x * x
-        x - x2 * (0.5 - x * (1.0 / 3.0 - x * 0.25))
-    else
-        mathLn (1.0 + x)
-
-let private mathSinh (x: float) : float =
-    if abs x < 1e-4 then x + x * x * x / 6.0
-    else 0.5 * (mathExp x - mathExp (-x))
-
-let private mathCosh (x: float) : float =
-    0.5 * (mathExp x + mathExp (-x))
-
-let private mathTanh (x: float) : float =
-    if x > 20.0 then 1.0
-    elif x < -20.0 then -1.0
-    else mathSinh x / mathCosh x
-
-let private mathHypot (x: float) (y: float) : float =
-    let ax = abs x
-    let ay = abs y
-    if System.Double.IsInfinity ax || System.Double.IsInfinity ay then System.Double.PositiveInfinity
-    elif System.Double.IsNaN ax || System.Double.IsNaN ay then System.Double.NaN
-    else
-        let hi = if ax >= ay then ax else ay
-        let lo = if ax >= ay then ay else ax
-        if hi = 0.0 then 0.0
-        else
-            let r = lo / hi
-            hi * sqrt (1.0 + r * r)
-
-let private mathCbrt (x: float) : float =
-    if System.Double.IsNaN x || System.Double.IsInfinity x || x = 0.0 then x
-    else
-        let neg = x < 0.0
-        let a = if neg then -x else x
-        let mutable g = mathExp (mathLn a / 3.0)
-        for _ = 1 to 3 do
-            g <- (2.0 * g + a / (g * g)) / 3.0
-        if neg then -g else g
-
-let private dispatchLibm (name: string) (rdi: int64) (rsi: int64) : int64 option =
-    let x = System.BitConverter.Int64BitsToDouble rdi
-    let y = System.BitConverter.Int64BitsToDouble rsi
-    let boxF (v: float) = Some (System.BitConverter.DoubleToInt64Bits v)
-    match name with
-    | "sin" -> boxF (Rbt.Stdlib.Trig.sin x)
-    | "cos" -> boxF (Rbt.Stdlib.Trig.cos x)
-    | "tan" -> boxF (Rbt.Stdlib.Trig.sin x / Rbt.Stdlib.Trig.cos x)
-    | "asin" -> boxF (Rbt.Stdlib.Trig.atan2 x (sqrt ((1.0 - x) * (1.0 + x))))
-    | "acos" -> boxF (Rbt.Stdlib.Trig.acos x)
-    | "atan" -> boxF (Rbt.Stdlib.Trig.atan2 x 1.0)
-    | "atan2" -> boxF (Rbt.Stdlib.Trig.atan2 x y)
-    | "pow" -> boxF (Rbt.Stdlib.Trig.pow x y)
-    | "exp" -> boxF (mathExp x)
-    | "expm1" -> boxF (mathExpm1 x)
-    | "log" -> boxF (mathLn x)
-    | "log2" -> boxF (mathLn x / mathLn2)
-    | "log10" -> boxF (mathLn x / mathLn10)
-    | "log1p" -> boxF (mathLog1p x)
-    | "sinh" -> boxF (mathSinh x)
-    | "cosh" -> boxF (mathCosh x)
-    | "tanh" -> boxF (mathTanh x)
-    | "asinh" ->
-        if x >= 0.0 then boxF (mathLn (x + sqrt (x * x + 1.0)))
-        else boxF (-mathLn (-x + sqrt (x * x + 1.0)))
-    | "acosh" -> boxF (mathLn (x + sqrt (x * x - 1.0)))
-    | "atanh" -> boxF (0.5 * mathLn ((1.0 + x) / (1.0 - x)))
-    | "hypot" -> boxF (mathHypot x y)
-    | "cbrt" -> boxF (mathCbrt x)
-    | _ -> None
 
 // ---- RunState & slot dispatch ----------------------------------------------
 
@@ -830,16 +713,13 @@ let createRunStateWithGuestMemAndRng
         LastKeyPos = 0
         LastKeyCount = 0
         TotalSyscalls = 0
-        TypeErrorCount = 0
         ClockMs = 0L
-        PausedMs = 0L
         NowMs = nowMsFn
         Log = logFn
         ReadGuest = readGuestFn
         WriteGuest = writeGuestFn
         FillRandom = fillRandomFn
-        FontQuery = None
-        EngineQuery = None
+        CustomSlot = None
     }
 
 let createRunStateWithGuestMem
@@ -857,68 +737,6 @@ let createRunStateWithGuestMem
 
 let createRunState (inputBytes: byte[]) (nowMsFn: unit -> int64) (logFn: string -> unit) : RunState =
     createRunStateWithGuestMem inputBytes nowMsFn logFn (fun _ _ _ _ -> false) (fun _ _ _ _ -> false)
-
-let private tryReadBytesBlockLength (state: RunState) (blockVa: int64) (maxLen: int) : int option =
-    if blockVa = 0L then None
-    else
-        let hdr = Array.zeroCreate<byte> bytesBlockHeaderSize
-        if not (state.ReadGuest blockVa hdr 0 bytesBlockHeaderSize) then None
-        elif int hdr.[0] <> heapTagBytesBlock || int hdr.[1] <> bytesBlockWidthByte then None
-        else
-            let len = readI32Le (fun i -> int hdr.[i]) 4
-            if len < 0 || len > maxLen then None
-            else Some len
-
-let private bufferFromGuestString (state: RunState) (blockVa: int64) : int64 =
-    if blockVa = 0L then -1L
-    else
-        let hdr = Array.zeroCreate<byte> stringHeaderSize
-        if not (state.ReadGuest blockVa hdr 0 stringHeaderSize) then -1L
-        elif int hdr.[0] <> heapTagString then -1L
-        else
-            let rawHdr = readU32Le (fun i -> int hdr.[i]) 0
-            let units = int (rawHdr >>> 8)
-            if units = 0 then 0L
-            elif units < 0 || units > maxBuilderBytes / 2 then -1L
-            else
-                let rawBytes = Array.zeroCreate<byte> (units * 2)
-                if not (state.ReadGuest (blockVa + int64 stringHeaderSize) rawBytes 0 (units * 2)) then -1L
-                else
-                    let tmp : BuilderEntry = {
-                        Bytes = ResizeArray<byte>()
-                        Overflowed = false
-                        PendingHighSurrogate = 0
-                        Active = true
-                    }
-                    let mutable i = 0
-                    while i < units && not tmp.Overflowed do
-                        let cu = int rawBytes.[i * 2] ||| (int rawBytes.[i * 2 + 1] <<< 8)
-                        if tmp.PendingHighSurrogate <> 0 then
-                            let high = tmp.PendingHighSurrogate
-                            tmp.PendingHighSurrogate <- 0
-                            if cu >= 0xDC00 && cu <= 0xDFFF then
-                                let scalar = 0x10000 + ((high - 0xD800) <<< 10) + (cu - 0xDC00)
-                                appendUtf8Scalar tmp scalar
-                            else
-                                appendUtf8Replacement tmp
-                                if cu >= 0xD800 && cu <= 0xDBFF then
-                                    tmp.PendingHighSurrogate <- cu
-                                elif cu >= 0xDC00 && cu <= 0xDFFF then
-                                    appendUtf8Replacement tmp
-                                else
-                                    appendUtf8Scalar tmp cu
-                        elif cu >= 0xD800 && cu <= 0xDBFF then
-                            tmp.PendingHighSurrogate <- cu
-                        elif cu >= 0xDC00 && cu <= 0xDFFF then
-                            appendUtf8Replacement tmp
-                        else
-                            appendUtf8Scalar tmp cu
-                        i <- i + 1
-                    if tmp.PendingHighSurrogate <> 0 then
-                        tmp.PendingHighSurrogate <- 0
-                        appendUtf8Replacement tmp
-                    if tmp.Overflowed then -1L
-                    else int64 (bufferAlloc state.Buffers (tmp.Bytes.ToArray()))
 
 let private recordKeyHit (state: RunState) (key: string) : unit =
     state.LastKeys.[state.LastKeyPos] <- key
@@ -958,131 +776,6 @@ let getLastKeys (state: RunState) : string[] =
         out.[i] <- state.LastKeys.[(start + i) % lastKeysRingSize]
     out
 
-let private writeI32Le (dst: byte[]) (off: int) (v: int) : unit =
-    dst.[off] <- byte (v &&& 0xFF)
-    dst.[off + 1] <- byte ((v >>> 8) &&& 0xFF)
-    dst.[off + 2] <- byte ((v >>> 16) &&& 0xFF)
-    dst.[off + 3] <- byte ((v >>> 24) &&& 0xFF)
-
-let private makeErrorQueryReply (msg: string) : byte[] =
-    let n = msg.Length
-    let out = Array.zeroCreate<byte> (5 + n * 2)
-    out.[0] <- 2uy
-    writeI32Le out 1 n
-    for i = 0 to n - 1 do
-        let cu = int msg.[i]
-        out.[5 + i * 2] <- byte (cu &&& 0xFF)
-        out.[6 + i * 2] <- byte ((cu >>> 8) &&& 0xFF)
-    out
-
-let private handleEngineQuery (state: RunState) (reqHandle: int) : int64 =
-    match tryGetBuffer state.Buffers reqHandle with
-    | None ->
-        state.Log ("[VM-PROBE] browser_engine_query missing handle=" + intToDec reqHandle)
-        int64 (bufferAlloc state.Buffers (makeErrorQueryReply "missing request"))
-    | Some entry ->
-        let payload = entry.Bytes
-        if payload.Length = 0 then
-            int64 (bufferAlloc state.Buffers (makeErrorQueryReply "empty request"))
-        else
-            let tag = int payload.[0]
-            let hostHandled =
-                match state.EngineQuery with
-                | Some fn ->
-                    let t0 = state.NowMs ()
-                    let res = fn payload
-                    let dt = state.NowMs () - t0
-                    if dt > 0L then state.PausedMs <- state.PausedMs + dt
-                    res
-                | None -> None
-            let reply =
-                match hostHandled with
-                | Some (replyBytes, extraChunk) ->
-                    match extraChunk with
-                    | Some chunk when replyBytes.Length >= 5 ->
-                        let ch = bufferAlloc state.Buffers chunk
-                        writeI32Le replyBytes 1 ch
-                    | _ -> ()
-                    replyBytes
-                | None ->
-                    match tag with
-                    | 200 | 201 | 202 | 203 -> [| 0uy |] // mark, diagnostics, traceLayout, captureScrollbar
-                    | 21 | 19 | 20 when state.FontQuery.IsSome ->
-                        let (replyBytes, extraChunk) = state.FontQuery.Value payload
-                        match extraChunk with
-                        | Some chunk when replyBytes.Length >= 5 ->
-                            let ch = bufferAlloc state.Buffers chunk
-                            writeI32Le replyBytes 1 ch
-                        | _ -> ()
-                        replyBytes
-                    | 21 -> [| 21uy; 0uy; 0uy; 0uy; 0uy |] // fontCatalog: none
-                    | 19 -> // fontMatch: count entries, each (handle=0, families=0)
-                        let count =
-                            if payload.Length >= 5 then
-                                let c = readI32Le (fun i -> int payload.[i]) 1
-                                if c < 0 then 0 elif c > 64 then 64 else c
-                            else 0
-                        let out = Array.zeroCreate<byte> (5 + count * 8)
-                        out.[0] <- 19uy
-                        writeI32Le out 1 count
-                        out
-                    | 20 -> // fontFaceBytes: unavailable (chain=0, total=-1)
-                        [| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |]
-                    | 22 | 23 -> [| 9uy |] // prefetchSheets, submitForm ack
-                    | 7 | 9 | 15 -> [| 12uy |] // pollImage, fontFace, fetchScript: pending/absent
-                    | 10 -> [| 11uy; 1uy; 0uy; 0uy; 0uy |] // mediaResource id=1
-                    | 205 -> // CookieQuery: read=empty string (tag 1 + len 0), write=ack (tag 9)
-                        if payload.Length >= 2 && payload.[1] = 0uy then
-                            [| 1uy; 0uy; 0uy; 0uy; 0uy |]
-                        else
-                            [| 9uy |]
-                    | 204 -> // RandomBytesQuery
-                        let count =
-                            if payload.Length >= 5 then
-                                let c = readI32Le (fun i -> int payload.[i]) 1
-                                if c < 0 then 0 elif c > 65536 then 65536 else c
-                            else 0
-                        let rnd = Array.zeroCreate<byte> count
-                        if count = 0 || state.FillRandom rnd count then
-                            let ch = bufferAlloc state.Buffers rnd
-                            let out = Array.zeroCreate<byte> 5
-                            out.[0] <- 10uy
-                            writeI32Le out 1 ch
-                            out
-                        else
-                            makeErrorQueryReply "rng unavailable"
-                    | 2 -> // fetch subresource (not serviced inline)
-                        makeErrorQueryReply "offline"
-                    | 42 -> // DedicatedWorkerQuery (not supported yet)
-                        makeErrorQueryReply "no worker"
-                    | _ ->
-                        state.Log ("[VM-PROBE] UNIMPL QUERY tag=" + intToDec tag + " len=" + intToDec payload.Length)
-                        [| 0uy |]
-            // Release request chain now that it has been consumed.
-            bufferRelease state.Buffers reqHandle |> ignore
-            int64 (bufferAlloc state.Buffers reply)
-
-let private readGuestU64 (state: RunState) (va: int64) : int64 =
-    let buf = Array.zeroCreate<byte> 8
-    if state.ReadGuest va buf 0 8 then
-        readI64Le (fun i -> int buf.[i]) 0
-    else 0L
-
-let private handleEngineTypeError (state: RunState) (stackPtr: int64) (isNullVal: int64) : int64 =
-    state.TypeErrorCount <- state.TypeErrorCount + 1
-    if state.TypeErrorCount <= 8 then
-        let retAddr = readGuestU64 state 0x500100000000L
-        let ftIdx = readGuestU64 state 0x500100000008L
-        let stkCaller = readGuestU64 state (stackPtr + 24L)
-        state.Log (
-            "[VM-PROBE] TYPE_ERROR #" + intToDec state.TypeErrorCount +
-            " ret=0x" + u64ToHex retAddr +
-            " stk=0x" + u64ToHex stkCaller +
-            " ft=" + int64ToDec ftIdx +
-            " isNull=" + (if isNullVal <> 0L then "1" else "0"))
-    let slotOff = if isNullVal <> 0L then 232L else 240L
-    readGuestU64 state (0x500000000000L + slotOff)
-
 let dispatchSlot
     (state: RunState)
     (key: string)
@@ -1096,93 +789,16 @@ let dispatchSlot
     state.TotalSyscalls <- state.TotalSyscalls + 1
     recordKeyHit state key
     let norm = stripManagedPrefix key
-    if strStartsWith norm "libm:" then
-        let fnName = norm.Substring(5)
-        match dispatchLibm fnName rdi rsi with
-        | Some res -> res
+    match state.CustomSlot with
+    | Some hook ->
+        match hook norm rdi rsi rdx with
+        | Some v -> v
         | None ->
             recordUnknownKey state key rdi rsi
             0L
-    else
-        match norm with
-        | "browser_engine_query" -> handleEngineQuery state (int rdi)
-        | "browser_buffer_from_string" -> bufferFromGuestString state rdi
-        | "browser_buffer_length" -> int64 (bufferLength state.Buffers (int rdi))
-        | "browser_buffer_u8" -> int64 (bufferU8 state.Buffers (int rdi) (int rsi))
-        | "browser_buffer_copy_bytes" ->
-            let chain = int rdi
-            let blockVa = rsi
-            let offset = int rdx
-            match tryGetBuffer state.Buffers chain, tryReadBytesBlockLength state blockVa maxInputLen with
-            | Some entry, Some blockLen when offset >= 0 && blockLen > 0 && offset < entry.Bytes.Length ->
-                let avail = entry.Bytes.Length - offset
-                let n = if blockLen < avail then blockLen else avail
-                if state.WriteGuest (blockVa + int64 bytesBlockHeaderSize) entry.Bytes offset n then
-                    int64 n
-                else
-                    state.Log ("[VM-PROBE] browser_buffer_copy_bytes writeGuest failed va=0x" + u64ToHex blockVa + " n=" + intToDec n)
-                    0L
-            | _ -> 0L
-        | "browser_buffer_retain" -> int64 (bufferRetain state.Buffers (int rdi))
-        | "browser_buffer_slice" -> int64 (bufferSlice state.Buffers (int rdi) (int rsi) (int rdx))
-        | "browser_buffer_append" -> int64 (bufferAppend state.Buffers (int rdi) (int rsi))
-        | "browser_buffer_release" -> int64 (bufferRelease state.Buffers (int rdi))
-        | "browser_buffer_builder_begin" -> int64 (builderBegin state.Builders)
-        | "browser_buffer_builder_code_unit" -> int64 (builderCodeUnit state.Builders (int rdi) (int rsi))
-        | "browser_buffer_builder_byte" -> int64 (builderByte state.Builders (int rdi) (int rsi))
-        | "browser_buffer_builder_bytes" ->
-            let builderId = int rdi
-            let blockVa = rsi
-            let count = int rdx
-            match tryGetBuilder state.Builders builderId, tryReadBytesBlockLength state blockVa maxBuilderBytes with
-            | Some b, Some blockLen ->
-                if count < 0 || count > blockLen || b.Bytes.Count + count > maxBuilderBytes then
-                    b.Overflowed <- true
-                    0L
-                elif count = 0 then
-                    1L
-                else
-                    let tmp = Array.zeroCreate<byte> count
-                    if not (state.ReadGuest (blockVa + int64 bytesBlockHeaderSize) tmp 0 count) then
-                        state.Log ("[VM-PROBE] browser_buffer_builder_bytes readGuest failed va=0x" + u64ToHex blockVa + " count=" + intToDec count)
-                        0L
-                    else
-                        for i = 0 to count - 1 do
-                            b.Bytes.Add tmp.[i]
-                        1L
-            | _ -> 0L
-        | "browser_buffer_builder_commit" -> int64 (builderCommit state.Builders state.Buffers (int rdi))
-        | "browser_buffer_builder_abort" -> int64 (builderAbort state.Builders (int rdi))
-        | "browser_host_now_ms"
-        | "runtime_host_now_ms"
-        | "runtime_host_date_now_ms" -> state.NowMs () - state.PausedMs
-        | "error:engine_type_error" -> handleEngineTypeError state rdi rsi
-        | "browser_compile_page_script"
-        | "browser_compile_classic_script" ->
-            if rdi > 0L then bufferRelease state.Buffers (int rdi) |> ignore
-            0L
-        | "browser_begin_page_script_execution"
-        | "browser_end_page_script_execution"
-        | "browser_begin_classic_script_execution"
-        | "browser_end_classic_script_execution"
-        | "browser_execute_dynamic_module_script_end"
-        | "browser_host_timer_publish_hints"
-        | "browser_host_async_ready"
-        | "browser_host_timer_callback_debug_enabled"
-        | "browser_host_wait_ms"
-        | "browser_vm_sweep_async"
-        | "browser_vm_next_event"
-        | "browser_vm_finish_event"
-        | "browser_vm_yield_active"
-        | "browser_vm_has_navigation"
-        | "browser_take_resolved_modules"
-        | "script_source_url"
-        | "error_capture_stack"
-        | "engine_error_frames"
-        | "error:engine_error_frames" -> 0L
-        | _ ->
-            recordUnknownKey state key rdi rsi
-            0L
+    | None ->
+        recordUnknownKey state key rdi rsi
+        0L
 
 // ---- Kernel ring-3 runner --------------------------------------------------
 
@@ -1259,6 +875,7 @@ type RvmSession = {
     State: RunState
     DefaultInput: byte[]
     Scratch: KPtr
+    mutable OnClose: (unit -> unit) option
     mutable Closed: bool
 }
 
@@ -1273,17 +890,22 @@ let readImage () : FrozenBuf =
 let closeSession (sess: RvmSession) : unit =
     if not sess.Closed then
         sess.Closed <- true
+        match sess.OnClose with
+        | Some fn -> fn ()
+        | None -> ()
         revokeDomain sess.Root
         if not (kIsNull sess.Scratch) then
             pageFreeK sess.Scratch
 
 /// Parse an RVM1 image from a FrozenBuf, spawn its isolated ring-3 sandbox with
-/// W^X sealing on code segments, and return a reusable `RvmSession`.
+/// W^X sealing on code segments plus optional caller-supplied extra RW/WX segments,
+/// and return a reusable `RvmSession`.
 /// Note: borrows `media` without releasing it so callers retain ownership.
-let openSessionWithHost
+let openSessionWithSegments
     (gate: Ring3Gate)
     (media: FrozenBuf)
-    (engineQuery: (byte[] -> (byte[] * byte[] option) option) option)
+    (extraSegments: SegmentSpec[])
+    (extraPages: int)
     (logFn: string -> unit)
     : Result<RvmSession, string> =
     if media = noFrozenBuf then
@@ -1325,7 +947,7 @@ let openSessionWithHost
                     " input=" + intToDec img.InputLen +
                     " entry=0x" + u64ToHex img.EntryVa +
                     " stack=0x" + u64ToHex img.StackVa)
-                let root = createRootWithGate gate (img.TotalPages + extraDomainPages) 1
+                let root = createRootWithGate gate (img.TotalPages + extraDomainPages + extraPages) 1
                 // Extend the RVM1 stack downward by 1 MiB (256 pages) if free so
                 // deeply nested HTML/CSS layouts (e.g. HN tables) never overflow the 64 KiB initial stack.
                 let mutable stackExtVa = 0L
@@ -1346,14 +968,19 @@ let openSessionWithHost
                             if not overlaps then
                                 stackExtVa <- cand
                                 stackExtCount <- pages
-                let segCount = if stackExtVa <> 0L then img.Regions.Length + 1 else img.Regions.Length
+                let extraSegCount = if isNull extraSegments then 0 else extraSegments.Length
+                let segCount = (if stackExtVa <> 0L then img.Regions.Length + 1 else img.Regions.Length) + extraSegCount
                 let segSpecs = Array.zeroCreate<SegmentSpec> segCount
                 for i = 0 to img.Regions.Length - 1 do
                     let r = img.Regions.[i]
                     let kind = if r.Flags = flagCodeRx then DualCodeWx else PrivateRwNx
                     segSpecs.[i] <- { UserVa = r.UserVa; Pages = r.Pages; Kind = kind; InitialBytes = None }
+                let mutable nextSegIdx = img.Regions.Length
                 if stackExtVa <> 0L then
-                    segSpecs.[img.Regions.Length] <- { UserVa = stackExtVa; Pages = stackExtCount; Kind = PrivateRwNx; InitialBytes = None }
+                    segSpecs.[nextSegIdx] <- { UserVa = stackExtVa; Pages = stackExtCount; Kind = PrivateRwNx; InitialBytes = None }
+                    nextSegIdx <- nextSegIdx + 1
+                for ei = 0 to extraSegCount - 1 do
+                    segSpecs.[nextSegIdx + ei] <- extraSegments.[ei]
                 match spawn root segSpecs img.EntryVa img.StackVa with
                 | Error err ->
                     let reason =
@@ -1410,7 +1037,7 @@ let openSessionWithHost
                                         dst.[off + k] <- byte (kRd8 scratch (k * 1<bytes>))
                                     off <- off + chunk
                             ok
-                        let state = { createRunStateWithGuestMemAndRng img.InputBytes (fun () -> int64 (nowMs ())) logFn readGuestFn writeGuestFn fillRandomFn with EngineQuery = engineQuery }
+                        let state = createRunStateWithGuestMemAndRng img.InputBytes (fun () -> int64 (nowMs ())) logFn readGuestFn writeGuestFn fillRandomFn
                         Ok {
                             Gate = gate
                             Root = root
@@ -1419,24 +1046,12 @@ let openSessionWithHost
                             State = state
                             DefaultInput = img.InputBytes
                             Scratch = scratch
+                            OnClose = None
                             Closed = false
                         }
 
-let openSessionWithFonts
-    (gate: Ring3Gate)
-    (media: FrozenBuf)
-    (fontQuery: (byte[] -> (byte[] * byte[] option)) option)
-    (logFn: string -> unit)
-    : Result<RvmSession, string> =
-    let eq = Option.map (fun fn (payload: byte[]) ->
-        if payload.Length > 0 then
-            let t = int payload.[0]
-            if t = 19 || t = 20 || t = 21 then Some (fn payload) else None
-        else None) fontQuery
-    openSessionWithHost gate media eq logFn
-
 let openSession (gate: Ring3Gate) (media: FrozenBuf) (logFn: string -> unit) : Result<RvmSession, string> =
-    openSessionWithFonts gate media None logFn
+    openSessionWithSegments gate media [||] 0 logFn
 
 /// Execute one request against a live `RvmSession` by updating handle 1 (aliased
 /// by `0x0FFFFF01`) and resuming until the guest yields via syscall `0xFFFF` or `60`.
@@ -1524,7 +1139,7 @@ let callSession (sess: RvmSession) (inputBytes: byte[]) (syscallLimit: int) : Re
             outcome <- Error msg
         outcome
 
-let run (gate: Ring3Gate) : unit =
+let runWithSetup (gate: Ring3Gate) (setup: RvmSession -> unit) : unit =
     let media = readImage ()
     if media = noFrozenBuf then
         logLine "[VM-PROBE] FAIL: missing or invalid opt/fsc/vm-image"
@@ -1535,6 +1150,7 @@ let run (gate: Ring3Gate) : unit =
         | Error err ->
             logLine ("[VM-PROBE] FAIL: " + err)
         | Ok sess ->
+            setup sess
             match callSession sess sess.DefaultInput maxSyscalls with
             | Error err ->
                 logLine ("[VM-PROBE] " + err)
@@ -1553,4 +1169,7 @@ let run (gate: Ring3Gate) : unit =
                     nl ()
                 logLine "[VM-PROBE] PASS"
             closeSession sess
+
+let run (gate: Ring3Gate) : unit =
+    runWithSetup gate (fun _ -> ())
 #endif

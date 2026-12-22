@@ -16,7 +16,7 @@ llvm-objcopy -O binary -j .text "$work/WIN64.o" "$work/WIN64.bin"
 python3 package.py "$work/client.exe" "$work/user32.dll" "$work/WIN64.bin" > "$work/win_image.fs"
 if [[ ${1:-} == --check ]]; then
     python3 test_pe.py "$work/client.exe" "$work/user32.dll" "$work/WIN64.bin"
-    cmp "$work/win_image.fs" ../../os/win_image.fs
+    cmp "$work/win_image.fs" ./win_image.fs
 else
-    mv "$work/win_image.fs" ../../os/win_image.fs
+    mv "$work/win_image.fs" ./win_image.fs
 fi

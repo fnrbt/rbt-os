@@ -2,9 +2,9 @@
 #load "../user/nt/status.fs"
 #load "../user/nt/objects.fs"
 #load "../os/vfs_scope.fs"
-#load "../os/nt_vfs_bridge.fs"
+#load "../user/nt/nt_vfs_bridge.fs"
 #load "../os/um_sandbox.fs"
-#load "../os/nt_cap_bridge.fs"
+#load "../user/nt/nt_cap_bridge.fs"
 
 open NtStatus
 open NtCapBridge

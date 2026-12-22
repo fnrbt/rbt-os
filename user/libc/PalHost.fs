@@ -449,6 +449,12 @@ let private failCode (msg: string) (code: int64) : unit =
     putd (int code)
     nl ()
 
+/// Reusable ring-3 ELF worker session backed by a capability-scoped VfsScope request/response channel.
+type VfsWorkerSession = {
+    Call: byte[] -> Result<byte[], string>
+    Close: unit -> unit
+}
+
 let private rangesOverlap (aStart: int64) (aPages: int) (bStart: int64) (bPages: int) : bool =
     let aEnd = aStart + int64 aPages * pageBytes64
     let bEnd = bStart + int64 bPages * pageBytes64
@@ -836,29 +842,18 @@ let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, strin
                                             Logged = Array.zeroCreate<bool> count
                                         }
 
-let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) : unit =
-    let guestMode = readFwStringTrimmed "opt/fsc/pal-guest-mode" 63
-    let runtimeMode = guestMode = "runtime"
-    let grantLen = bufFrozenLength elfGrant
-    let rpkBytesOpt =
-        if runtimeMode && pkgGrantBuf <> noFrozenBuf && int pkgBufSize >= 8 && bufFrozenLength pkgGrantBuf >= int pkgBufSize then
-            let b = bufFrozenBytes pkgGrantBuf (int pkgBufSize)
-            bufFrozenRelease pkgGrantBuf
-            b
-        else
-            if pkgGrantBuf <> noFrozenBuf then bufFrozenRelease pkgGrantBuf
-            None
-    if elfGrant = noFrozenBuf || int elfSize < 64 || grantLen < int elfSize then
-        if elfGrant <> noFrozenBuf then bufFrozenRelease elfGrant
-        fail "missing or truncated opt/fsc/pal-guest ELF"
-    else
-        let elfBytesOpt = bufFrozenBytes elfGrant (int elfSize)
-        bufFrozenRelease elfGrant
-        match elfBytesOpt with
-        | None -> fail "failed to copy pal-guest ELF from FrozenBuf"
-        | Some elfBytes ->
+let private runWithPkgCore
+    (gate: Ring3Gate)
+    (elfBytes: byte[])
+    (rpkBytesOpt: byte[] option)
+    (runtimeMode: bool)
+    (vfsChannel: (string * string) option)
+    : Result<VfsWorkerSession option, string> =
+            let isWorker = vfsChannel.IsSome
             match parseElf64 runtimeMode elfBytes with
-            | Error msg -> fail msg
+            | Error msg ->
+                if not isWorker then fail msg
+                Error msg
             | Ok (struct (entryVa, elfSegs, elfReadOnly)) ->
                 putS "[PAL-PROBE] parsed ELF entry=0x"
                 putxL entryVa
@@ -911,7 +906,8 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                             slotIdx <- slotIdx + 1
                     si <- si + 1
                 if overlap then
-                    fail "ELF segment overlaps probe stack, heap pool, or dual JIT window"
+                    if not isWorker then fail "ELF segment overlaps probe stack, heap pool, or dual JIT window"
+                    Error "ELF segment overlaps probe stack, heap pool, or dual JIT window"
                 else
                     let runtimePkgRes : Result<RuntimePkgInfo option, string> =
                         match rpkBytesOpt with
@@ -934,8 +930,12 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                     let vfsFileBytesLimit = if runtimeMode then runtimeMaxVfsByteQuota else maxVfsFileBytes
                     let maxSteps = if runtimeMode then runtimeMaxSchedulerSteps else maxSchedulerSteps
                     match pkgRes, vfsRes with
-                    | Error msg, _ -> fail msg
-                    | _, Error msg -> fail msg
+                    | Error msg, _ ->
+                        if not isWorker then fail msg
+                        Error msg
+                    | _, Error msg ->
+                        if not isWorker then fail msg
+                        Error msg
                     | Ok pkgGrant, Ok testVfs ->
                         let vfsProvider = testVfs.Provider
                         let vfsGrant = testVfs.Root
@@ -965,7 +965,8 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                         match bindGate root gate with
                         | Error e ->
                             revokeDomain root
-                            failCode "bindGate failed" (mapSandboxErr e)
+                            if not isWorker then failCode "bindGate failed" (mapSandboxErr e)
+                            Error "bindGate failed"
                         | Ok () ->
                             let extraSoSegs = if runtimeMode then soSlotCount else 0
                             let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 2 + extraSoSegs)
@@ -999,7 +1000,8 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                             match spawn root allSegs entryVa mainStackVa with
                             | Error e ->
                                 revokeDomain root
-                                failCode "UmSandbox.spawn failed" (mapSandboxErr e)
+                                if not isWorker then failCode "UmSandbox.spawn failed" (mapSandboxErr e)
+                                Error "UmSandbox.spawn failed"
                             | Ok sb ->
                                 // Keep heap pool (and runtime soArena RW halves) NoAccess until allocated,
                                 // and downgrade PF_R ELF segments (e.g. .rodata) from initial RW load to ReadOnly.
@@ -1026,12 +1028,14 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                 match initProtErr with
                                 | Some e ->
                                     revokeDomain root
-                                    failCode "initial heap pool NoAccess failed" (mapSandboxErr e)
+                                    if not isWorker then failCode "initial heap pool NoAccess failed" (mapSandboxErr e)
+                                    Error "initial heap pool NoAccess failed"
                                 | None ->
                                     match spawnThread sb entryVa mainStackTop pkgCapHandle with
                                     | Error e ->
                                         revokeDomain root
-                                        failCode "main spawnThread failed" (mapSandboxErr e)
+                                        if not isWorker then failCode "main spawnThread failed" (mapSandboxErr e)
+                                        Error "main spawnThread failed"
                                     | Ok mainThread ->
                                         // Per-page VMA protection tracking tables.
                                         let staticCount = elfSegs.Length + 1
@@ -1120,6 +1124,7 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                         let vfsFdPaths = Array.create vfsFdsLimit ""
                                         let vfsFdRights = Array.create vfsFdsLimit 0L
                                         let mutable nextVfsFd = 1L
+                                        let mutable workerRespReady = false
                                         let threads = ResizeArray<SandboxThread>()
                                         threads.Add mainThread
 
@@ -2467,6 +2472,10 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
                                                                 sawVfsDoubleCloseRejected <- true
                                                                 errNoEnt
                                                             else
+                                                                match vfsChannel with
+                                                                | Some (_, respPath) when vfsFdPaths.[slot] = respPath && (vfsFdRights.[slot] &&& vfsRightWrite) <> 0L ->
+                                                                    workerRespReady <- true
+                                                                | _ -> ()
                                                                 vfsFdIds.[slot] <- 0L
                                                                 vfsFdCaps.[slot] <- 0L
                                                                 vfsFdPaths.[slot] <- ""
@@ -2694,156 +2703,247 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
 
                                         let mutable nextIdx = 0
                                         let mutable steps = 0
-                                        while not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && steps < maxSteps do
-                                            let count = threads.Count
-                                            let mutable picked = -1
-                                            let mutable probe = 0
-                                            while probe < count && picked < 0 do
-                                                let idx = (nextIdx + probe) % count
-                                                match threads.[idx].State with
-                                                | ThreadState.Ready -> picked <- idx
-                                                | _ -> ()
-                                                probe <- probe + 1
-                                            if picked < 0 then
-                                                deadlocked <- true
-                                            else
-                                                let th = threads.[picked]
-                                                nextIdx <- (picked + 1) % count
-                                                steps <- steps + 1
-                                                let stop = resumeThreadWithGate gate th (makeHandler th)
-                                                match stop with
-                                                | SyscallReturn _ -> ()
-                                                | Exited code ->
-                                                    if th.Id = mainThread.Id then
-                                                        guestExited <- true
-                                                        exitCode <- code
-                                                | Faulted (vec, err, cr2) ->
-                                                    faultInfo <- Some (vec, err, cr2)
-                                                | Killed ->
-                                                    killedInfo <- true
+                                        let stepLoop (stopOnResp: bool) (stepLimit: int) : unit =
+                                            let mutable batchSteps = 0
+                                            while (not stopOnResp || not workerRespReady) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && batchSteps < stepLimit && steps < maxSteps do
+                                                let count = threads.Count
+                                                let mutable picked = -1
+                                                let mutable probe = 0
+                                                while probe < count && picked < 0 do
+                                                    let idx = (nextIdx + probe) % count
+                                                    match threads.[idx].State with
+                                                    | ThreadState.Ready -> picked <- idx
+                                                    | _ -> ()
+                                                    probe <- probe + 1
+                                                if picked < 0 then
+                                                    deadlocked <- true
+                                                else
+                                                    let th = threads.[picked]
+                                                    nextIdx <- (picked + 1) % count
+                                                    steps <- steps + 1
+                                                    batchSteps <- batchSteps + 1
+                                                    let stop = resumeThreadWithGate gate th (makeHandler th)
+                                                    match stop with
+                                                    | SyscallReturn _ -> ()
+                                                    | Exited code ->
+                                                        if th.Id = mainThread.Id then
+                                                            guestExited <- true
+                                                            exitCode <- code
+                                                    | Faulted (vec, err, cr2) ->
+                                                        faultInfo <- Some (vec, err, cr2)
+                                                    | Killed ->
+                                                        killedInfo <- true
 
-                                        releaseAllAssets ()
-                                        closeAllVfsFds ()
-                                        VfsScope.revoke vfsGrandchildGrant
-                                        VfsScope.revoke vfsChildGrant
-                                        VfsScope.revoke vfsGrant
-                                        VfsScope.retire vfsProvider
-                                        revokeDomain root
+                                        let cleanupAll () =
+                                            releaseAllAssets ()
+                                            closeAllVfsFds ()
+                                            VfsScope.revoke vfsGrandchildGrant
+                                            VfsScope.revoke vfsChildGrant
+                                            VfsScope.revoke vfsGrant
+                                            VfsScope.retire vfsProvider
+                                            revokeDomain root
 
-                                        match faultInfo with
-                                        | Some (vec, err, cr2) ->
-                                            putS "[PAL-PROBE] FAIL: guest faulted vec="
-                                            putd vec
-                                            putS " err=0x"
-                                            putxL err
-                                            putS " cr2=0x"
-                                            putxL cr2
-                                            putS " lastSys=0x"
-                                            putxL lastSyscall
-                                            nl ()
-                                        | None when killedInfo ->
-                                            failCode "guest killed lastSys" lastSyscall
-                                        | None when deadlocked ->
-                                            failCode "scheduler deadlock (no Ready thread) lastSys" lastSyscall
-                                        | None when not guestExited ->
-                                            failCode "step limit reached lastSys" lastSyscall
-                                        | None when exitCode <> 0L ->
-                                            failCode "guest exited non-zero" exitCode
-                                        | None when runtimeMode ->
-                                            putS "[PAL-PROBE] RUNTIME PASS (steps="
-                                            putd steps
-                                            putS " seenMask=0x"
-                                            putxL (int64 seenMask)
-                                            putS " heapUsed="
-                                            putd poolPagesUsed
-                                            putS ")\n"
-                                        | None when seenMask <> allSyscallsMask ->
-                                            putS "[PAL-PROBE] FAIL: missing syscalls mask=0x"
-                                            putxL (int64 seenMask)
-                                            nl ()
-                                        | None when not sawFaultUpcall ->
-                                            fail "#PF upcall was not triggered"
-                                        | None when not sawWriteWatchUpcall ->
-                                            fail "#PF write-watch RO->RW upcall was not triggered"
-                                        | None when not sawOldProtReturned ->
-                                            fail "RBT_SYS_PROTECT_PAGES old_prot out-param was not exercised"
-                                        | None when not sawPkgVerified ->
-                                            fail "Packages/1 hello.txt hash lookup verification did not run"
-                                        | None when not sawPkgSecondAsset ->
-                                            fail "Packages/1 config.txt hash lookup verification did not run"
-                                        | None when not sawPkgUnknownRejected ->
-                                            fail "Packages/1 unknown-hash ENOENT rejection did not run"
-                                        | None when not sawPkgBadCapRejected ->
-                                            fail "Packages/1 wrong-capability EPERM rejection did not run"
-                                        | None when not sawPkgReadClosed ->
-                                            fail "Packages/1 asset handle close did not run"
-                                        | None when not sawDualJitSealed ->
-                                            fail "DualCodeWx seal to CodeRx did not run"
-                                        | None when not sawDualReused ->
-                                            fail "DualCodeWx free/reuse accounting did not run"
-                                        | None when not sawDualSplit ->
-                                            fail "DualCodeWx recycled multi-page split did not run"
-                                        | None when not sawDualCoalesced ->
-                                            fail "DualCodeWx recycled multi-page coalesce did not run"
-                                        | None when not sawLogWrite ->
-                                            fail "capability log write did not run"
-                                        | None when not sawVfsOpened ->
-                                            fail "VfsScope open did not run"
-                                        | None when not sawVfsWrote ->
-                                            fail "VfsScope write did not run"
-                                        | None when not sawVfsRead ->
-                                            fail "VfsScope read did not run"
-                                        | None when not sawVfsStatted ->
-                                            fail "VfsScope stat did not run"
-                                        | None when not sawVfsClosed ->
-                                            fail "VfsScope close did not run"
-                                        | None when not sawVfsUnlinked ->
-                                            fail "VfsScope unlink did not run"
-                                        | None when not sawVfsMkdir ->
-                                            fail "VfsScope mkdir did not run"
-                                        | None when not sawVfsListed ->
-                                            fail "VfsScope list did not run"
-                                        | None when not sawVfsRenamed ->
-                                            fail "VfsScope rename did not run"
-                                        | None when not sawVfsTruncated ->
-                                            fail "VfsScope truncate did not run"
-                                        | None when not sawVfsRevoked ->
-                                            fail "VfsScope child revoke did not run"
-                                        | None when vfsRevokedOpsMask <> 0x1FF ->
-                                            putS "[PAL-PROBE] FAIL: VfsScope revoked-child ops incomplete mask=0x"
-                                            putxL (int64 vfsRevokedOpsMask)
-                                            nl ()
-                                        | None when vfsGcRevokedOpsMask <> 0x1FF ->
-                                            putS "[PAL-PROBE] FAIL: VfsScope revoked-grandchild ops incomplete mask=0x"
-                                            putxL (int64 vfsGcRevokedOpsMask)
-                                            nl ()
-                                        | None when not sawVfsWriteQuotaRejected ->
-                                            fail "VfsScope write QuotaExceeded ENOMEM rejection did not run"
-                                        | None when not sawVfsTruncateQuotaRejected ->
-                                            fail "VfsScope truncate QuotaExceeded ENOMEM rejection did not run"
-                                        | None when not sawVfsMkdirQuotaRejected ->
-                                            fail "VfsScope mkdir EntryLimitExceeded ENOMEM rejection did not run"
-                                        | None when not sawVfsBadCapRejected ->
-                                            fail "VfsScope wrong-capability EPERM rejection did not run"
-                                        | None when not sawVfsPathEscapeRejected ->
-                                            fail "VfsScope path-escape EPERM rejection did not run"
-                                        | None when not sawVfsDoubleCloseRejected ->
-                                            fail "VfsScope double-close/invalid-fd rejection did not run"
+                                        let ensureParentDirs (p: string) : unit =
+                                            let mutable i = 0
+                                            while i < p.Length do
+                                                if p.[i] = '/' && i > 0 then
+                                                    match VfsScope.mkdir vfsGrant (p.Substring(0, i)) with
+                                                    | VfsScope.Ok () | VfsScope.Err VfsScope.AlreadyExists -> ()
+                                                    | VfsScope.Err _ -> ()
+                                                i <- i + 1
+
+                                        match vfsChannel with
+                                        | Some (reqPath, respPath) ->
+                                            ensureParentDirs reqPath
+                                            if respPath <> reqPath then ensureParentDirs respPath
+                                            match VfsScope.write vfsGrant reqPath [||] with
+                                            | VfsScope.Err _ ->
+                                                cleanupAll ()
+                                                Error ("worker: failed to seed " + reqPath)
+                                            | VfsScope.Ok () ->
+                                                let mutable closed = false
+                                                let callFn (reqBytes: byte[]) : Result<byte[], string> =
+                                                    if closed then Error "worker closed"
+                                                    else
+                                                        match VfsScope.write vfsGrant reqPath reqBytes with
+                                                        | VfsScope.Err _ -> Error ("worker: failed to write " + reqPath)
+                                                        | VfsScope.Ok () ->
+                                                            workerRespReady <- false
+                                                            stepLoop true maxSteps
+                                                            if workerRespReady then
+                                                                match VfsScope.read vfsGrant respPath with
+                                                                | VfsScope.Ok respBytes -> Ok respBytes
+                                                                | VfsScope.Err _ -> Error ("worker: failed to read " + respPath)
+                                                            else
+                                                                match faultInfo with
+                                                                | Some (vec, err, cr2) ->
+                                                                    Error ("worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2)
+                                                                | None when guestExited ->
+                                                                    Error ("worker exited code=" + string exitCode)
+                                                                | None when killedInfo ->
+                                                                    Error "worker killed"
+                                                                | None when deadlocked ->
+                                                                    Error "worker deadlocked"
+                                                                | None ->
+                                                                    Error "worker step limit reached"
+                                                let closeFn () =
+                                                    if not closed then
+                                                        closed <- true
+                                                        if not guestExited && faultInfo.IsNone then
+                                                            match VfsScope.write vfsGrant reqPath [||] with
+                                                            | VfsScope.Ok () -> stepLoop false 2048
+                                                            | VfsScope.Err _ -> ()
+                                                        cleanupAll ()
+                                                Ok (Some { Call = callFn; Close = closeFn })
                                         | None ->
-                                            putS "[PAL-PROBE] ALL 30 syscalls exercised in "
-                                            putd steps
-                                            putS " steps (dual committed="
-                                            putd dualPagesCommitted
-                                            putS " active="
-                                            putd dualPagesActive
-                                            putS " sealed="
-                                            putd dualPagesSealed
-                                            putS " recycled="
-                                            putd dualPagesRecycled
-                                            putS " heapUsed="
-                                            putd poolPagesUsed
-                                            putS ")\n"
-                                            putS "[PAL-PROBE] ALL PASS\n"
+                                          stepLoop false maxSteps
+                                          cleanupAll ()
+                                          match faultInfo with
+                                          | Some (vec, err, cr2) ->
+                                              putS "[PAL-PROBE] FAIL: guest faulted vec="
+                                              putd vec
+                                              putS " err=0x"
+                                              putxL err
+                                              putS " cr2=0x"
+                                              putxL cr2
+                                              putS " lastSys=0x"
+                                              putxL lastSyscall
+                                              nl ()
+                                          | None when killedInfo ->
+                                              failCode "guest killed lastSys" lastSyscall
+                                          | None when deadlocked ->
+                                              failCode "scheduler deadlock (no Ready thread) lastSys" lastSyscall
+                                          | None when not guestExited ->
+                                              failCode "step limit reached lastSys" lastSyscall
+                                          | None when exitCode <> 0L ->
+                                              failCode "guest exited non-zero" exitCode
+                                          | None when runtimeMode ->
+                                              putS "[PAL-PROBE] RUNTIME PASS (steps="
+                                              putd steps
+                                              putS " seenMask=0x"
+                                              putxL (int64 seenMask)
+                                              putS " heapUsed="
+                                              putd poolPagesUsed
+                                              putS ")\n"
+                                          | None when seenMask <> allSyscallsMask ->
+                                              putS "[PAL-PROBE] FAIL: missing syscalls mask=0x"
+                                              putxL (int64 seenMask)
+                                              nl ()
+                                          | None when not sawFaultUpcall ->
+                                              fail "#PF upcall was not triggered"
+                                          | None when not sawWriteWatchUpcall ->
+                                              fail "#PF write-watch RO->RW upcall was not triggered"
+                                          | None when not sawOldProtReturned ->
+                                              fail "RBT_SYS_PROTECT_PAGES old_prot out-param was not exercised"
+                                          | None when not sawPkgVerified ->
+                                              fail "Packages/1 hello.txt hash lookup verification did not run"
+                                          | None when not sawPkgSecondAsset ->
+                                              fail "Packages/1 config.txt hash lookup verification did not run"
+                                          | None when not sawPkgUnknownRejected ->
+                                              fail "Packages/1 unknown-hash ENOENT rejection did not run"
+                                          | None when not sawPkgBadCapRejected ->
+                                              fail "Packages/1 wrong-capability EPERM rejection did not run"
+                                          | None when not sawPkgReadClosed ->
+                                              fail "Packages/1 asset handle close did not run"
+                                          | None when not sawDualJitSealed ->
+                                              fail "DualCodeWx seal to CodeRx did not run"
+                                          | None when not sawDualReused ->
+                                              fail "DualCodeWx free/reuse accounting did not run"
+                                          | None when not sawDualSplit ->
+                                              fail "DualCodeWx recycled multi-page split did not run"
+                                          | None when not sawDualCoalesced ->
+                                              fail "DualCodeWx recycled multi-page coalesce did not run"
+                                          | None when not sawLogWrite ->
+                                              fail "capability log write did not run"
+                                          | None when not sawVfsOpened ->
+                                              fail "VfsScope open did not run"
+                                          | None when not sawVfsWrote ->
+                                              fail "VfsScope write did not run"
+                                          | None when not sawVfsRead ->
+                                              fail "VfsScope read did not run"
+                                          | None when not sawVfsStatted ->
+                                              fail "VfsScope stat did not run"
+                                          | None when not sawVfsClosed ->
+                                              fail "VfsScope close did not run"
+                                          | None when not sawVfsUnlinked ->
+                                              fail "VfsScope unlink did not run"
+                                          | None when not sawVfsMkdir ->
+                                              fail "VfsScope mkdir did not run"
+                                          | None when not sawVfsListed ->
+                                              fail "VfsScope list did not run"
+                                          | None when not sawVfsRenamed ->
+                                              fail "VfsScope rename did not run"
+                                          | None when not sawVfsTruncated ->
+                                              fail "VfsScope truncate did not run"
+                                          | None when not sawVfsRevoked ->
+                                              fail "VfsScope child revoke did not run"
+                                          | None when vfsRevokedOpsMask <> 0x1FF ->
+                                              putS "[PAL-PROBE] FAIL: VfsScope revoked-child ops incomplete mask=0x"
+                                              putxL (int64 vfsRevokedOpsMask)
+                                              nl ()
+                                          | None when vfsGcRevokedOpsMask <> 0x1FF ->
+                                              putS "[PAL-PROBE] FAIL: VfsScope revoked-grandchild ops incomplete mask=0x"
+                                              putxL (int64 vfsGcRevokedOpsMask)
+                                              nl ()
+                                          | None when not sawVfsWriteQuotaRejected ->
+                                              fail "VfsScope write QuotaExceeded ENOMEM rejection did not run"
+                                          | None when not sawVfsTruncateQuotaRejected ->
+                                              fail "VfsScope truncate QuotaExceeded ENOMEM rejection did not run"
+                                          | None when not sawVfsMkdirQuotaRejected ->
+                                              fail "VfsScope mkdir EntryLimitExceeded ENOMEM rejection did not run"
+                                          | None when not sawVfsBadCapRejected ->
+                                              fail "VfsScope wrong-capability EPERM rejection did not run"
+                                          | None when not sawVfsPathEscapeRejected ->
+                                              fail "VfsScope path-escape EPERM rejection did not run"
+                                          | None when not sawVfsDoubleCloseRejected ->
+                                              fail "VfsScope double-close/invalid-fd rejection did not run"
+                                          | None ->
+                                              putS "[PAL-PROBE] ALL 30 syscalls exercised in "
+                                              putd steps
+                                              putS " steps (dual committed="
+                                              putd dualPagesCommitted
+                                              putS " active="
+                                              putd dualPagesActive
+                                              putS " sealed="
+                                              putd dualPagesSealed
+                                              putS " recycled="
+                                              putd dualPagesRecycled
+                                              putS " heapUsed="
+                                              putd poolPagesUsed
+                                              putS ")\n"
+                                              putS "[PAL-PROBE] ALL PASS\n"
+                                          Ok None
+
+let openVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
+    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) with
+    | Ok (Some sess) -> Ok sess
+    | Ok None -> Error "vfs worker did not return session"
+    | Error msg -> Error msg
+
+let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) : unit =
+    let guestMode = readFwStringTrimmed "opt/fsc/pal-guest-mode" 63
+    let runtimeMode = guestMode = "runtime"
+    let grantLen = bufFrozenLength elfGrant
+    let rpkBytesOpt =
+        if runtimeMode && pkgGrantBuf <> noFrozenBuf && int pkgBufSize >= 8 && bufFrozenLength pkgGrantBuf >= int pkgBufSize then
+            let b = bufFrozenBytes pkgGrantBuf (int pkgBufSize)
+            bufFrozenRelease pkgGrantBuf
+            b
+        else
+            if pkgGrantBuf <> noFrozenBuf then bufFrozenRelease pkgGrantBuf
+            None
+    if elfGrant = noFrozenBuf || int elfSize < 64 || grantLen < int elfSize then
+        if elfGrant <> noFrozenBuf then bufFrozenRelease elfGrant
+        fail "missing or truncated opt/fsc/pal-guest ELF"
+    else
+        let elfBytesOpt = bufFrozenBytes elfGrant (int elfSize)
+        bufFrozenRelease elfGrant
+        match elfBytesOpt with
+        | None -> fail "failed to copy pal-guest ELF from FrozenBuf"
+        | Some elfBytes ->
+            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None with
+            | Ok _ -> ()
+            | Error _ -> ()
 
 let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
     runWithPkg gate elfGrant elfSize noFrozenBuf 0<bytes>

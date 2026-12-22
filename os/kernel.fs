@@ -175,7 +175,6 @@ let private sandboxProbe = fwcfgFind "opt/fsc/sandbox-probe" <> 0
 let private palProbe = fwcfgFind "opt/fsc/pal-probe" <> 0
 let private vmProbe = fwcfgFind "opt/fsc/vm-probe" <> 0
 let private capBench = fwcfgFind "opt/fsc/cap-bench" <> 0
-let private wasiProbe = fwcfgFind "opt/fsc/wasi-probe" <> 0
 let private ntCapProbe = fwcfgFind "opt/fsc/nt-cap-probe" <> 0
 let private pkgLoaderProbe = fwcfgFind "opt/fsc/pkg-loader-probe" <> 0
 let private dinahShellProbe = fwcfgFind "opt/fsc/dinah-shell-probe" <> 0
@@ -1187,9 +1186,8 @@ if palProbe then
         sync (Recv doneRing) |> ignore
     else
         putS "[PAL-PROBE] FAIL: failed to spawn pal-probe process\n"
-if vmProbe then VmProbe.run userBoot.Gate
+if vmProbe then BrowserVmSlots.runProbe userBoot.Gate
 if capBench then CapBench.run userBoot.Gate
-if wasiProbe then WasiP2.bootProbe () |> ignore
 if ntCapProbe then NtCapBridge.bootProbe () |> ignore
 if pkgLoaderProbe then PkgLoaderProbe.bootProbe ()
 if dinahShellProbe then DinahShell.bootProbe () |> ignore

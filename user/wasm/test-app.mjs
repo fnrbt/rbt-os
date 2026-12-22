@@ -119,7 +119,7 @@ ${load('../boxes/WasmLamp.fs')}
 ${load('../boxes/WasmProgram.fs')}
 ${load('../boxes/WasmQr.fs')}
 ${load('../../os/app_canvas.fs')}
-${load('../../os/wasm_app.fs')}
+${load('../apps/WasmApp.fs')}
 ${load('AppTests.fs')}
 let check input expected =
     if WasmTestLights.run input <> expected || WasmLights.run input <> expected then

@@ -1,7 +1,7 @@
 #load "../os/block_lease.fs"
 #load "../os/block_pool.fs"
 #load "../os/vfs_scope.fs"
-#load "../os/nt_vfs_bridge.fs"
+#load "../user/nt/nt_vfs_bridge.fs"
 
 open System
 open BlockLease

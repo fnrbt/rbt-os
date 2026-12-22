@@ -82,7 +82,7 @@ for (const w of [1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 31, 400, 8191, 8192]) {
 }
 writeFileSync(`${work}/images.bin`, Buffer.concat(vectors));
 const sources = ['../boxes/WasmDither.fs', '../boxes/WasmMono.fs', '../../os/app_canvas.fs',
-    '../../../rbt-image-edit/src/Rbt.ImageEdit.App/ImageEditCore.fs', '../../os/image_app.fs', 'ImageTests.fs'];
+    '../../../rbt-image-edit/src/Rbt.ImageEdit.App/ImageEditCore.fs', '../apps/ImageApp.fs', 'ImageTests.fs'];
 writeFileSync(`${work}/images.fsx`, `#load "WasmTestDither.fs"
 #load "WasmCountdown.fs"
 ${sources.map(path => `#load ${JSON.stringify(fileURLToPath(new URL(path, import.meta.url)))}`).join('\n')}

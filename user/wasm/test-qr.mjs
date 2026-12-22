@@ -98,7 +98,7 @@ writeFileSync(`${work}/qr.bin`, Buffer.concat(vectors));
 
 const source = file => fileURLToPath(new URL(file, import.meta.url));
 const sources = ['../boxes/WasmProgram.fs', '../boxes/WasmQr.fs', '../boxes/WasmLights.fs',
-    '../boxes/WasmHistory.fs', '../boxes/WasmLamp.fs', '../../os/app_canvas.fs', '../../os/wasm_app.fs', 'QrProbe.fs'].map(source);
+    '../boxes/WasmHistory.fs', '../boxes/WasmLamp.fs', '../../os/app_canvas.fs', '../apps/WasmApp.fs', 'QrProbe.fs'].map(source);
 writeFileSync(`${work}/qr.fsx`, [...sources, ...programs, source('QrTests.fs')].map(file =>
     `#load ${JSON.stringify(file)}\n`).join('') + 'QrTests.run __SOURCE_DIRECTORY__\n');
 execFileSync('dotnet', ['fsi', '--exec', `${work}/qr.fsx`], { stdio: 'inherit' });

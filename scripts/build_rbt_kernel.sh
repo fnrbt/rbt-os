@@ -33,7 +33,7 @@ while read -r path rest; do
 done < "$ROOT/os/files.txt"
 case $profile in
     net|tcp|firmware) files+=(--define NETWORK_PROBE "$ROOT/scripts/rbt_network_main.fs") ;;
-    webnet) files+=(--define NETWORK_PROBE "$ROOT/os/web_net.fs" "$ROOT/scripts/rbt_web_net_probe.fs") ;;
+    webnet) files+=(--define NETWORK_PROBE "$ROOT/user/browser/WebNet.fs" "$ROOT/scripts/rbt_web_net_probe.fs") ;;
     trap) files+=("$ROOT/scripts/rbt_layer_test.fs" "$ROOT/scripts/rbt_div_trap_main.fs") ;;
 esac
 if [[ $profile == tcp ]]; then files+=(--define TCP_PROBE); fi

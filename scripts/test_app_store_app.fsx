@@ -1,5 +1,5 @@
-#load "../os/linux_compartments.fs"
-#load "../os/app_store_app.fs"
+#load "../user/linux/LinuxCompartments.fs"
+#load "../user/apps/AppStoreApp.fs"
 
 open System
 open LinuxCompartments

@@ -1,5 +1,5 @@
 #load "../os/vfs_scope.fs"
-#load "../os/nt_vfs_bridge.fs"
+#load "../user/nt/nt_vfs_bridge.fs"
 
 open System
 open VfsScope
