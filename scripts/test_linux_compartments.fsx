@@ -1,0 +1,414 @@
+#load "../os/linux_compartments.fs"
+
+open System
+open System.Security.Cryptography
+open System.Text
+open LinuxCompartments
+
+let mutable passed = 0
+let mutable failed = 0
+
+let check (name: string) (cond: bool) =
+    if cond then
+        passed <- passed + 1
+    else
+        failed <- failed + 1
+        eprintfn "FAIL: %s" name
+
+let checkEq<'T when 'T : equality> (name: string) (actual: 'T) (expected: 'T) =
+    if actual = expected then
+        passed <- passed + 1
+    else
+        failed <- failed + 1
+        eprintfn "FAIL: %s (expected=%A, actual=%A)" name expected actual
+
+let expectOk (name: string) (r: LrResult<'T>) : 'T =
+    match r with
+    | Ok v ->
+        passed <- passed + 1
+        v
+    | Err e ->
+        failed <- failed + 1
+        failwithf "FAIL: %s expected Ok, got Err %s" name e
+
+let expectErr (name: string) (r: LrResult<'T>) =
+    match r with
+    | Err _ ->
+        passed <- passed + 1
+    | Ok v ->
+        failed <- failed + 1
+        eprintfn "FAIL: %s expected Err, got Ok %A" name v
+
+let expectErrContains (name: string) (substr: string) (r: LrResult<'T>) =
+    match r with
+    | Err e when e.Contains(substr) ->
+        passed <- passed + 1
+    | other ->
+        failed <- failed + 1
+        eprintfn "FAIL: %s expected Err containing %A, got %A" name substr other
+
+let hostSha256Hex (s: string) : string =
+    let bytes = Encoding.ASCII.GetBytes(s)
+    let digest = SHA256.HashData(bytes)
+    let sb = StringBuilder(64)
+    for b in digest do
+        sb.Append(b.ToString("x2")) |> ignore
+    sb.ToString()
+
+let isHex64 (s: string) : bool =
+    s.Length = 64
+    && (let mutable ok = true
+        for ch in s do
+            let c = int ch
+            if not ((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) then ok <- false
+        ok)
+
+// ---------------------------------------------------------------------------
+// 1. Store bootstrap & Co-Kernel invariants
+// ---------------------------------------------------------------------------
+let store = createStore ()
+let initialComps = listCompartments store
+checkEq "bootstrap has singleton co-kernel" initialComps.Length 1
+let ck = initialComps.[0]
+checkEq "co-kernel id" ck.Id CoKernelId
+checkEq "co-kernel mode" ck.Mode CoKernel
+checkEq "co-kernel starts running" ck.State Running
+check "co-kernel force_ssd true" ck.Marking.ForceSsd
+checkEq "co-kernel net defaults off" ck.NetPolicy Off
+checkEq "co-kernel diskRef immutable" ck.DiskRef "cokernel:immutable"
+check "co-kernel allows podman_fetch_closure" (isCoKernelActionAllowed "podman_fetch_closure")
+check "co-kernel allows flatpak_run" (isCoKernelActionAllowed "flatpak_run")
+check "co-kernel allows sync_nix_closures" (isCoKernelActionAllowed "sync_nix_closures")
+check "co-kernel rejects shell" (not (isCoKernelActionAllowed "shell"))
+check "co-kernel rejects apt_install" (not (isCoKernelActionAllowed "apt_install"))
+
+// Co-kernel protection via normal compartment APIs & RPCs
+expectErrContains "cannot stop co-kernel" "co-kernel" (stopCompartment store CoKernelId)
+expectErrContains "cannot delete co-kernel" "co-kernel" (deleteCompartment store CoKernelId)
+expectErrContains "cannot rollback co-kernel" "co-kernel" (rollbackCompartment store CoKernelId)
+expectErrContains "cannot re-create co-kernel" "reserved" (createPersistent store CoKernelId "dup" "DUP" 0x112233u false [||])
+expectErrContains "cannot mutate co-kernel toolchains" "co-kernel" (setToolchains store CoKernelId true [| "core-cli" |])
+expectErrContains "cannot mutate co-kernel net" "co-kernel" (setNetPolicy store CoKernelId Full)
+expectErrContains "cannot mutate co-kernel marking" "co-kernel" (setMarking store CoKernelId "HACKED" 0xFF0000u true)
+expectErrContains "cannot grant vfs to co-kernel" "co-kernel" (grantVfs store CoKernelId "home" "/home/user" false)
+expectErrContains "cannot revoke vfs on co-kernel" "co-kernel" (revokeVfs store CoKernelId "home")
+expectErrContains "rpc rejects stop cokernel" "co-kernel" (dispatch store "stop cokernel")
+expectErrContains "rpc rejects delete cokernel" "co-kernel" (dispatch store "delete cokernel")
+expectErrContains "rpc rejects rollback cokernel" "co-kernel" (dispatch store "rollback cokernel")
+
+// Co-kernel rejects arbitrary shell & package mutation RPCs
+for badOp in [ "shell"; "exec"; "exec_shell"; "apt"; "dnf"; "apk"; "pacman"; "pkg_install"; "nix_env_install"; "arbitrary_pkg" ] do
+    expectErrContains ("rpc rejects co-kernel mutation op " + badOp) "Podman and Flatpak" (dispatch store badOp)
+
+// ---------------------------------------------------------------------------
+// 2. Curated Nix Toolchain Catalog & SHA-256 content-addressing
+// ---------------------------------------------------------------------------
+let tcs = listToolchains store
+let expectedIds = [| "core-cli"; "gcc-clang"; "rust"; "python"; "node"; "go"; "firefox"; "libreoffice" |]
+checkEq "catalog has 8 curated toolchains" tcs.Length 8
+for id in expectedIds do
+    match findToolchain store id with
+    | Some tc ->
+        check ("toolchain " + id + " valid id") (isValidToolchainId tc.Id)
+        check ("toolchain " + id + " has 64-hex hash") (isHex64 tc.ClosureHash)
+        check ("toolchain " + id + " has store paths") (tc.StorePaths.Length > 0)
+        check ("toolchain " + id + " size > 0") (tc.ApproxSizeMb > 0)
+        let canonical = "nix-closure-v1\n" + tc.Id + "\n" + tc.Version + "\n" + String.Join("\n", tc.StorePaths)
+        checkEq ("toolchain " + id + " SHA-256 matches FIPS 180-4 oracle") tc.ClosureHash (hostSha256Hex canonical)
+        for sp in tc.StorePaths do
+            check ("store path valid: " + sp) (isValidStorePath sp)
+    | None ->
+        failed <- failed + 1
+        eprintfn "FAIL: missing curated toolchain %s" id
+
+match findToolchain store "core-cli" with
+| Some cc -> checkEq "core-cli starts Cached" cc.CacheStatus Cached
+| None -> ()
+match findToolchain store "rust" with
+| Some rs -> checkEq "rust starts PendingPodmanFetch" rs.CacheStatus PendingPodmanFetch
+| None -> ()
+
+// Deterministic closure hash across fresh stores
+let store2 = createStore ()
+let tcs2 = listToolchains store2
+for i = 0 to tcs.Length - 1 do
+    checkEq ("deterministic hash across stores #" + string i) tcs.[i].ClosureHash tcs2.[i].ClosureHash
+
+// buildClosureAllowlist
+checkEq "shareNix=false produces empty allowlist" (buildClosureAllowlist false [| "core-cli"; "rust" |]).Length 0
+checkEq "empty selection produces empty allowlist" (buildClosureAllowlist true [||]).Length 0
+checkEq "unknown toolchain yields empty allowlist (no injection)" (buildClosureAllowlist true [| "../evil"; "unknown-tc" |]).Length 0
+
+let al1 = buildClosureAllowlist true [| "rust"; "core-cli"; "rust"; "bogus" |]
+let al2 = buildClosureAllowlist true [| "core-cli"; "rust" |]
+checkEq "allowlist deduplicates, ignores unknown, order-independent" al1 al2
+checkEq "allowlist count (6 core-cli + 4 rust)" al1.Length 10
+let mutable isSorted = true
+for i = 1 to al1.Length - 1 do
+    if String.CompareOrdinal(al1.[i - 1], al1.[i]) >= 0 then isSorted <- false
+check "allowlist strictly sorted and unique" isSorted
+
+// ---------------------------------------------------------------------------
+// 3. Persistent Compartment Lifecycle + VFS + Net + Toolchains + Forced SSD
+// ---------------------------------------------------------------------------
+let dev = expectOk "create_persistent dev" (createPersistent store "dev" "dev-vm" "DEV" 0x2563EBu true [| "rust"; "core-cli" |])
+checkEq "dev mode" dev.Mode Persistent
+checkEq "dev starts Stopped" dev.State Stopped
+check "dev force_ssd enforced" dev.Marking.ForceSsd
+checkEq "dev diskRef" dev.DiskRef "disk:dev"
+checkEq "dev allowlist length" dev.ClosureAllowlist.Length 10
+checkEq "dev net defaults Off" dev.NetPolicy Off
+
+// Duplicate ID rejected
+expectErr "duplicate compartment id rejected" (createPersistent store "dev" "dev2" "DEV2" 0x111111u false [||])
+// Unknown toolchain rejected
+expectErr "unknown toolchain rejected on create" (createPersistent store "badtc" "badtc" "BAD" 0x111111u true [| "nonexistent" |])
+
+// Forced-SSD invariant cannot be disabled
+expectErrContains "set_marking cannot disable force_ssd" "force_ssd" (setMarking store "dev" "DEV WORK" 0x1D4ED8u false)
+let devM = expectOk "set_marking valid" (setMarking store "dev" "DEV WORK" 0x1D4ED8u true)
+check "dev marking stays ForceSsd" devM.Marking.ForceSsd
+checkEq "dev marking label updated" devM.Marking.Label "DEV WORK"
+checkEq "dev marking accent updated" devM.Marking.AccentRgb 0x1D4ED8u
+
+// enforceMarking invariant for all 3 modes
+for mode in [ CoKernel; Persistent; Ephemeral ] do
+    let enforced = enforceMarking mode { Label = "X"; AccentRgb = 0x123456u; ForceSsd = false }
+    check ("enforceMarking forces SSD for " + modeToString mode) enforced.ForceSsd
+
+// Grant & revoke VFS
+let devG1 = expectOk "grant_vfs src rw" (grantVfs store "dev" "src" "/home/user/src" false)
+checkEq "dev has 1 grant" devG1.VfsGrants.Length 1
+let devG2 = expectOk "grant_vfs docs ro" (grantVfs store "dev" "docs" "/home/user/docs" true)
+checkEq "dev has 2 grants" devG2.VfsGrants.Length 2
+let devG2u = expectOk "grant_vfs update existing tag" (grantVfs store "dev" "src" "/home/user/repos" true)
+checkEq "updating existing tag keeps count 2" devG2u.VfsGrants.Length 2
+check "updated grant is ro" devG2u.VfsGrants.[0].ReadOnly
+checkEq "updated grant path" devG2u.VfsGrants.[0].Path "/home/user/repos"
+expectErrContains "reject RW grant on /nix/store" "read-only" (grantVfs store "dev" "nixrw" "/nix/store/abc" false)
+expectOk "allow RO grant on /nix/store subpath" (grantVfs store "dev" "nixro" "/nix/store/abc" true) |> ignore
+let devRev = expectOk "revoke_vfs nixro" (revokeVfs store "dev" "nixro")
+checkEq "revoked nixro leaves 2 grants" devRev.VfsGrants.Length 2
+expectErr "revoke missing vfs tag fails" (revokeVfs store "dev" "missing")
+
+// Net policy transitions
+let devN1 = expectOk "set_net allowlist" (setNetPolicy store "dev" (Allowlist [| "crates.io"; "github.com"; "crates.io" |]))
+match devN1.NetPolicy with
+| Allowlist hs -> checkEq "allowlist deduped & sorted" hs [| "crates.io"; "github.com" |]
+| other -> check ("expected Allowlist, got " + netPolicyToString other) false
+let devN2 = expectOk "set_net full" (setNetPolicy store "dev" Full)
+checkEq "net is Full" devN2.NetPolicy Full
+let devN3 = expectOk "set_net off" (setNetPolicy store "dev" Off)
+checkEq "net is Off" devN3.NetPolicy Off
+expectErr "set_net empty allowlist via rpc rejected" (dispatch store "set_net\tdev\tallowlist:")
+expectErr "set_net invalid host rejected" (setNetPolicy store "dev" (Allowlist [| "bad host;id" |]))
+
+// Start / cannot delete while running / stop keeps persistent disk & grants / rollback keeps disk
+let devStarted = expectOk "start dev" (startCompartment store "dev")
+checkEq "dev is Running" devStarted.State Running
+expectErrContains "cannot delete running compartment" "stopped" (deleteCompartment store "dev")
+let devStopped = expectOk "stop dev" (stopCompartment store "dev")
+checkEq "dev is Stopped" devStopped.State Stopped
+checkEq "persistent stop preserves diskRef" devStopped.DiskRef "disk:dev"
+checkEq "persistent stop preserves VFS grants" devStopped.VfsGrants.Length 2
+checkEq "persistent stop does not wipe overlay" devStopped.WipeCount 0
+let devRb = expectOk "rollback dev" (rollbackCompartment store "dev")
+checkEq "persistent rollback state" devRb.State RolledBack
+checkEq "persistent rollback keeps diskRef" devRb.DiskRef "disk:dev"
+checkEq "persistent rollback increments gen" devRb.OverlayGen 2
+
+// Toggle shareNix off -> allowlist empty, then back on with go
+let devTcOff = expectOk "set_toolchains shareNix=false" (setToolchains store "dev" false [| "go" |])
+checkEq "shareNix=false clears allowlist" devTcOff.ClosureAllowlist.Length 0
+let devTcOn = expectOk "set_toolchains shareNix=true go" (setToolchains store "dev" true [| "go" |])
+checkEq "go allowlist length is 2" devTcOn.ClosureAllowlist.Length 2
+
+// ---------------------------------------------------------------------------
+// 4. Ephemeral Compartment Lifecycle + Auto-Wipe on Stop & Rollback
+// ---------------------------------------------------------------------------
+let disp = expectOk "create_ephemeral disp1" (createEphemeral store "disp1" "disposable-1" "TEMP" 0xD97706u true [| "python" |])
+checkEq "disp mode" disp.Mode Ephemeral
+check "disp force_ssd enforced" disp.Marking.ForceSsd
+checkEq "disp initial diskRef" disp.DiskRef "hvcow:disp1:gen1"
+checkEq "disp initial overlayGen" disp.OverlayGen 1
+checkEq "disp initial wipeCount" disp.WipeCount 0
+
+expectOk "grant vfs to disp1" (grantVfs store "disp1" "dl" "/home/user/Downloads" false) |> ignore
+let dispRun = expectOk "start disp1" (startCompartment store "disp1")
+checkEq "disp1 running" dispRun.State Running
+checkEq "disp1 has 1 grant while running" dispRun.VfsGrants.Length 1
+
+// Stop auto-wipes overlay and revokes ephemeral grants
+let dispStop = expectOk "stop disp1 auto-wipes" (stopCompartment store "disp1")
+checkEq "disp1 stopped" dispStop.State Stopped
+checkEq "disp1 overlayGen incremented to 2" dispStop.OverlayGen 2
+checkEq "disp1 wipeCount incremented to 1" dispStop.WipeCount 1
+checkEq "disp1 diskRef rotated" dispStop.DiskRef "hvcow:disp1:gen2"
+checkEq "disp1 ephemeral grants revoked on stop" dispStop.VfsGrants.Length 0
+checkEq "disp1 last event records wipe" dispStop.LastEvent "stopped:overlay-wiped"
+
+// Restart, grant again, and rollback wipes again
+expectOk "restart disp1" (startCompartment store "disp1") |> ignore
+expectOk "grant vfs again to disp1" (grantVfs store "disp1" "tmp" "scratch/session" false) |> ignore
+let dispRb = expectOk "rollback disp1 wipes" (rollbackCompartment store "disp1")
+checkEq "disp1 rolled back" dispRb.State RolledBack
+checkEq "disp1 overlayGen incremented to 3" dispRb.OverlayGen 3
+checkEq "disp1 wipeCount incremented to 2" dispRb.WipeCount 2
+checkEq "disp1 diskRef rotated to gen3" dispRb.DiskRef "hvcow:disp1:gen3"
+checkEq "disp1 grants wiped on rollback" dispRb.VfsGrants.Length 0
+
+// Delete ephemeral after stop/rollback succeeds
+let delRes = expectOk "delete disp1" (deleteCompartment store "disp1")
+checkEq "delete message" delRes "deleted:disp1"
+checkEq "disp1 gone" (getCompartment store "disp1") None
+
+// ---------------------------------------------------------------------------
+// 5. sync_nix_closures transitions (PendingPodmanFetch -> Fetching -> Cached)
+// ---------------------------------------------------------------------------
+let startedFetch = expectOk "beginSyncNixClosures rust" (beginSyncNixClosures store [| "rust" |])
+checkEq "beginSyncNixClosures started rust" startedFetch [| "rust" |]
+match findToolchain store "rust" with
+| Some rs -> checkEq "rust transitioned to Fetching" rs.CacheStatus Fetching
+| None -> ()
+match findToolchain store "go" with
+| Some go -> checkEq "go still PendingPodmanFetch" go.CacheStatus PendingPodmanFetch
+| None -> ()
+
+expectErr "sync_nix_closures rejects unknown toolchain" (syncNixClosures store [| "does-not-exist" |])
+
+let syncedSome = expectOk "syncNixClosures rust,python" (syncNixClosures store [| "rust"; "python" |])
+checkEq "synced rust and python" syncedSome [| "python"; "rust" |]
+match findToolchain store "rust" with
+| Some rs -> checkEq "rust is now Cached" rs.CacheStatus Cached
+| None -> ()
+match findToolchain store "python" with
+| Some py -> checkEq "python is now Cached" py.CacheStatus Cached
+| None -> ()
+
+let syncedAll = expectOk "syncNixClosures remaining" (syncNixClosures store [||])
+checkEq "remaining 5 toolchains synced" syncedAll.Length 5
+for tc in listToolchains store do
+    checkEq ("all cached: " + tc.Id) tc.CacheStatus Cached
+
+// Idempotent second sync
+let syncedNone = expectOk "syncNixClosures idempotent" (syncNixClosures store [||])
+checkEq "idempotent sync returns 0" syncedNone.Length 0
+
+// Fail closed if co-kernel is not running
+let storeCkDown = createStore ()
+storeCkDown.Compartments.[0] <- { storeCkDown.Compartments.[0] with State = Stopped }
+expectErrContains "sync fails if co-kernel down" "co-kernel" (syncNixClosures storeCkDown [| "rust" |])
+expectErrContains "flatpak launch fails if co-kernel down" "co-kernel" (launchFlatpak storeCkDown "org.mozilla.firefox" "default")
+
+// ---------------------------------------------------------------------------
+// 6. Flatpak App Registry & Profiles (no compartment label needed)
+// ---------------------------------------------------------------------------
+let fps = listFlatpaks store
+check "default flatpaks populated" (fps.Length >= 5)
+for fp in fps do
+    check ("default flatpak valid appId: " + fp.AppId) (isValidAppId fp.AppId)
+    check ("default flatpak has default profile: " + fp.AppId) (fp.Profiles.Length >= 1 && fp.Profiles.[0].ProfileId = "default")
+
+let newProf = expectOk "new_flatpak_profile work" (newFlatpakProfile store "org.mozilla.firefox" "work" "Work Profile")
+checkEq "new profile id" newProf.ProfileId "work"
+checkEq "new profile launch count" newProf.LaunchCount 0
+expectErr "duplicate profile rejected" (newFlatpakProfile store "org.mozilla.firefox" "work" "Work Dup")
+expectErr "invalid app id rejected on profile create" (newFlatpakProfile store "firefox" "bad" "Bad")
+
+let profG = expectOk "grant flatpak profile vfs" (grantFlatpakProfileVfs store "org.mozilla.firefox" "work" "downloads" "/home/user/WorkDownloads" false)
+checkEq "profile has 1 portal grant" profG.VfsGrants.Length 1
+
+let l1 = expectOk "launch flatpak work #1" (launchFlatpak store "org.mozilla.firefox" "work")
+check "launch response #1" (l1 = "launched\torg.mozilla.firefox\twork\t1")
+let l2 = expectOk "launch flatpak work #2" (launchFlatpak store "org.mozilla.firefox" "work")
+check "launch response #2" (l2 = "launched\torg.mozilla.firefox\twork\t2")
+
+let resetP = expectOk "reset flatpak profile work" (resetFlatpakProfile store "org.mozilla.firefox" "work")
+checkEq "reset clears launch count" resetP.LaunchCount 0
+checkEq "reset clears last seq" resetP.LastLaunchedSeq 0
+checkEq "reset clears portal grants" resetP.VfsGrants.Length 0
+
+// ---------------------------------------------------------------------------
+// 7. All 18 LinuxRun/1 RPC Commands via dispatch
+// ---------------------------------------------------------------------------
+let rStore = createStore ()
+check "rpc list" (match dispatch rStore "list" with Ok s -> s.Contains("cokernel") | Err _ -> false)
+expectOk "rpc create_persistent" (dispatch rStore "create_persistent\twork\twork-vm\tWORK BLUE\t0x2563EB\ttrue\tcore-cli,go") |> ignore
+expectOk "rpc create_ephemeral" (dispatch rStore "create_ephemeral\ttemp\ttemp-vm\tTEMP AMBER\t0xD97706\ttrue\tpython") |> ignore
+expectOk "rpc start" (dispatch rStore "start\twork") |> ignore
+expectOk "rpc set_net" (dispatch rStore "set_net\twork\tallowlist:golang.org,proxy.golang.org") |> ignore
+expectOk "rpc set_marking" (dispatch rStore "set_marking\twork\tWORK SECURE\t0x1E40AF\ttrue") |> ignore
+expectErrContains "rpc set_marking reject force_ssd=false" "force_ssd" (dispatch rStore "set_marking\twork\tNO SSD\t0x1E40AF\tfalse")
+expectOk "rpc set_toolchains" (dispatch rStore "set_toolchains\twork\ttrue\tcore-cli,rust") |> ignore
+expectOk "rpc grant_vfs" (dispatch rStore "grant_vfs\twork\tproj\t/home/user/proj\trw") |> ignore
+expectOk "rpc revoke_vfs" (dispatch rStore "revoke_vfs\twork\tproj") |> ignore
+expectOk "rpc stop" (dispatch rStore "stop\twork") |> ignore
+expectOk "rpc rollback" (dispatch rStore "rollback\twork") |> ignore
+expectOk "rpc delete" (dispatch rStore "delete\twork") |> ignore
+check "rpc list_toolchains" (match dispatch rStore "list_toolchains" with Ok s -> s.Contains("gcc-clang") && s.Contains("libreoffice") | Err _ -> false)
+check "rpc list_flatpaks" (match dispatch rStore "list_flatpaks" with Ok s -> s.Contains("org.mozilla.firefox") && s.Contains("org.libreoffice.LibreOffice") | Err _ -> false)
+expectOk "rpc new_flatpak_profile" (dispatch rStore "new_flatpak_profile\torg.libreoffice.LibreOffice\tfinance\tFinance") |> ignore
+expectOk "rpc launch_flatpak" (dispatch rStore "launch_flatpak\torg.libreoffice.LibreOffice\tfinance") |> ignore
+expectOk "rpc reset_flatpak_profile" (dispatch rStore "reset_flatpak_profile\torg.libreoffice.LibreOffice\tfinance") |> ignore
+check "rpc sync_nix_closures" (match dispatch rStore "sync_nix_closures\tall" with Ok s -> s.StartsWith("synced\t7\t") | Err _ -> false)
+expectErr "rpc unknown command rejected" (dispatch rStore "rm_rf_root")
+
+// ---------------------------------------------------------------------------
+// 8. Strict Input-Injection Rejection Matrix
+// ---------------------------------------------------------------------------
+let badNames =
+    [ ""; "-flag"; "--help"; "."; ".."; "../etc"; "a/b"; "a\\b"; "a b"; "a;id"; "a|sh";
+      "a&b"; "$(id)"; "`id`"; "a<b>c"; "a(b)"; "a{b}"; "a\"b"; "a'b"; "a*b"; "a?b";
+      "a~b"; "a!b"; "a#b"; "a[b]"; "a\nb"; "a\rb"; "a\x00b"; "a\x1bb"; "a\x7fb"; "a\u00e9b";
+      String.replicate 49 "x" ]
+for bad in badNames do
+    check ("isValidName rejects " + bad.Replace("\n", "\\n").Replace("\r", "\\r")) (not (isValidName bad))
+
+let badAppIds =
+    [ ""; "firefox"; "org.firefox"; "1org.app.id"; "-org.app.id"; "org..id"; "org.app.";
+      ".org.app.id"; "org.app.id;rm"; "org.app.id\n"; "org.app.id\x7f"; "../a.b.c";
+      "org.app.bad$id"; "org.app.bad id"; "a.b." ]
+for bad in badAppIds do
+    check ("isValidAppId rejects " + bad.Replace("\n", "\\n")) (not (isValidAppId bad))
+
+let goodAppIds =
+    [ "org.mozilla.firefox"; "org.libreoffice.LibreOffice"; "com.example.my_app-1"; "io.github.foo.Bar2" ]
+for good in goodAppIds do
+    check ("isValidAppId accepts " + good) (isValidAppId good)
+
+let badPaths =
+    [ ""; "/"; "."; ".."; "/etc/../shadow"; "a/../b"; "/a/./b"; "/a//b"; "-rf";
+      "/home/user;id"; "/home/a|b"; "/home/a$(x)"; "/home/a`x`"; "/home/a\\b";
+      "/home/a\nb"; "/home/a\x7fb"; "/home/a\u00c0b"; " /leading" ]
+for bad in badPaths do
+    check ("isValidVfsPath rejects " + bad.Replace("\n", "\\n")) (not (isValidVfsPath bad))
+
+let badLabels =
+    [ ""; "   "; "-flag"; " leading"; "trailing "; "bad..label"; "a;b"; "a|b";
+      "a$b"; "a`b"; "a<b>c"; "a\nb"; "a\x7fb"; String.replicate 33 "L" ]
+for bad in badLabels do
+    check ("isValidLabel rejects " + bad.Replace("\n", "\\n")) (not (isValidLabel bad))
+
+let badStorePaths =
+    [ ""; "/usr/bin/gcc"; "/nix/store/"; "/nix/store/../etc/passwd"; "/nix/store/a//b";
+      "/nix/store/a;id"; "/nix/store/a b"; "/nix/store/a\nb"; "/nix/store/a\x7fb" ]
+for bad in badStorePaths do
+    check ("isValidStorePath rejects " + bad.Replace("\n", "\\n")) (not (isValidStorePath bad))
+
+expectErr "dispatch rejects newline control char" (dispatch rStore "start\ntemp")
+expectErr "dispatch rejects ESC control char" (dispatch rStore "start\x1btemp")
+expectErr "dispatch rejects DEL 0x7F" (dispatch rStore "start\x7ftemp")
+expectErr "dispatch rejects non-ASCII >= 0x80" (dispatch rStore "start\u00e9")
+expectErr "dispatch rejects empty line" (dispatch rStore "")
+
+// ---------------------------------------------------------------------------
+// 9. Store Isolation (zero shared mutable module globals)
+// ---------------------------------------------------------------------------
+let isoA = createStore ()
+let isoB = createStore ()
+expectOk "isoA create" (createEphemeral isoA "onlyA" "only-a" "A" 0x111111u false [||]) |> ignore
+checkEq "isoA has 2 compartments" (listCompartments isoA).Length 2
+checkEq "isoB unaffected (1 compartment)" (listCompartments isoB).Length 1
+
+printfn "test_linux_compartments: %d passed, %d failed" passed failed
+if failed > 0 then exit 1

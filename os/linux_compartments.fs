@@ -1,0 +1,1922 @@
+module LinuxCompartments
+
+// ============================================================================
+// LinuxRun/1: Co-Kernel & Compartments Orchestrator
+//
+// Manages three Linux execution modes without Qubes-style TemplateVMs or
+// bind-dirs:
+//   - CoKernel:   tightly maintained immutable system service (Podman + Flatpak
+//                 only; rejects arbitrary shell / package mutations). Also acts
+//                 as the isolated Nix closure fetcher/builder container.
+//   - Persistent: dedicated Linux VM + persistent disk + enforced server-side
+//                 title-bar marking (ForceSsd = true) + optional read-only
+//                 /nix/store ClosureRoMount (Packages/1).
+//   - Ephemeral:  dedicated Linux VM + volatile HvCow overlay auto-wiped on stop
+//                 + enforced disposable title-bar marking (ForceSsd = true) +
+//                 optional read-only /nix/store ClosureRoMount.
+//
+// Heap rule: ZERO module-level mutables and ZERO module-level reference arrays.
+// All runtime state lives inside an explicit Store value created by createStore.
+// Standalone under #if HOST_TEST (zero external OS dependencies).
+// ============================================================================
+
+type LrResult<'T> =
+    | Ok of 'T
+    | Err of string
+
+type RuntimeMode =
+    | CoKernel
+    | Persistent
+    | Ephemeral
+
+type CompartmentState =
+    | Stopped
+    | Starting
+    | Running
+    | Stopping
+    | RolledBack
+    | Faulted
+
+type CacheStatus =
+    | Cached
+    | PendingPodmanFetch
+    | Fetching
+
+type Marking =
+    { Label: string
+      AccentRgb: uint32
+      ForceSsd: bool }
+
+type NetPolicy =
+    | Off
+    | Allowlist of string[]
+    | Full
+
+type VfsGrantEntry =
+    { Tag: string
+      Path: string
+      ReadOnly: bool }
+
+type ToolchainSpec =
+    { Id: string
+      DisplayName: string
+      Version: string
+      Category: string
+      Description: string
+      ClosureHash: string
+      StorePaths: string[]
+      ApproxSizeMb: int
+      CacheStatus: CacheStatus }
+
+type FlatpakProfile =
+    { ProfileId: string
+      DisplayName: string
+      VfsGrants: VfsGrantEntry[]
+      LaunchCount: int
+      LastLaunchedSeq: int }
+
+type FlatpakApp =
+    { AppId: string
+      DisplayName: string
+      Category: string
+      Runtime: string
+      Profiles: FlatpakProfile[] }
+
+type CompartmentSpec =
+    { Id: string
+      Name: string
+      Mode: RuntimeMode
+      State: CompartmentState
+      Marking: Marking
+      NetPolicy: NetPolicy
+      ShareNix: bool
+      Toolchains: string[]
+      ClosureAllowlist: string[]
+      DiskRef: string
+      OverlayGen: int
+      WipeCount: int
+      VfsGrants: VfsGrantEntry[]
+      CreatedAtSeq: int
+      LastEvent: string }
+
+type Store =
+    { mutable Compartments: CompartmentSpec[]
+      mutable Toolchains: ToolchainSpec[]
+      mutable Flatpaks: FlatpakApp[]
+      mutable Seq: int }
+
+// ============================================================================
+// Constants & Limits (scalar literals only)
+// ============================================================================
+
+[<Literal>]
+let CoKernelId = "cokernel"
+
+[<Literal>]
+let CoKernelName = "co-kernel"
+
+[<Literal>]
+let private MaxNameLen = 48
+
+[<Literal>]
+let private MaxLabelLen = 32
+
+[<Literal>]
+let private MaxPathLen = 256
+
+[<Literal>]
+let private MaxAppIdLen = 128
+
+[<Literal>]
+let private MaxToolchainIdLen = 32
+
+[<Literal>]
+let private MaxProfileIdLen = 32
+
+[<Literal>]
+let private MaxHostLen = 128
+
+[<Literal>]
+let private MaxCompartments = 64
+
+[<Literal>]
+let private MaxVfsGrantsPerComp = 16
+
+[<Literal>]
+let private MaxNetAllowlist = 32
+
+[<Literal>]
+let private MaxProfilesPerApp = 16
+
+[<Literal>]
+let private MaxRpcTextBytes = 4096
+
+[<Literal>]
+let private NixStorePrefix = "/nix/store/"
+
+[<Literal>]
+let DefaultCoKernelAccent = 0x2F4858u
+
+[<Literal>]
+let DefaultPersistentAccent = 0x2563EBu
+
+[<Literal>]
+let DefaultEphemeralAccent = 0xD97706u
+
+// ============================================================================
+// Pure String & Character Helpers (no System.Text / sprintf / regex)
+// ============================================================================
+
+let private isAsciiAlpha (c: int) : bool =
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+
+let private isAsciiLower (c: int) : bool =
+    c >= 97 && c <= 122
+
+let private isAsciiDigit (c: int) : bool =
+    c >= 48 && c <= 57
+
+let private isAsciiAlnum (c: int) : bool =
+    isAsciiAlpha c || isAsciiDigit c
+
+let private isAsciiWs (c: char) : bool =
+    c = ' ' || c = '\t' || c = '\r' || c = '\n'
+
+let private isShellMeta (c: int) : bool =
+    // ; | & $ ` < > ( ) { } \ " ' * ? ~ ! # [ ]
+    c = 59 || c = 124 || c = 38 || c = 36 || c = 96
+    || c = 60 || c = 62 || c = 40 || c = 41
+    || c = 123 || c = 125 || c = 92
+    || c = 34 || c = 39 || c = 42 || c = 63 || c = 126
+    || c = 33 || c = 35 || c = 91 || c = 93
+
+let private hasControlOrDel (s: string) : bool =
+    let n = s.Length
+    let mutable bad = false
+    let mutable i = 0
+    while not bad && i < n do
+        let c = int s.[i]
+        if c < 32 || c >= 127 then bad <- true
+        i <- i + 1
+    bad
+
+let private trimSpaces (s: string) : string =
+    let n = s.Length
+    let mutable a = 0
+    while a < n && s.[a] = ' ' do a <- a + 1
+    let mutable b = n
+    while b > a && s.[b - 1] = ' ' do b <- b - 1
+    if a = 0 && b = n then s
+    elif b <= a then ""
+    else s.Substring(a, b - a)
+
+let private compareAscii (a: string) (b: string) : int =
+    let na = a.Length
+    let nb = b.Length
+    let limit = if na < nb then na else nb
+    let mutable i = 0
+    let mutable cmp = 0
+    while cmp = 0 && i < limit do
+        let ca = int a.[i]
+        let cb = int b.[i]
+        if ca < cb then cmp <- -1
+        elif ca > cb then cmp <- 1
+        i <- i + 1
+    if cmp <> 0 then cmp
+    elif na < nb then -1
+    elif na > nb then 1
+    else 0
+
+let private startsWith (s: string) (prefix: string) : bool =
+    let pn = prefix.Length
+    if s.Length < pn then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < pn do
+            if s.[i] <> prefix.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let private containsSubstr (s: string) (sub: string) : bool =
+    let sn = s.Length
+    let subn = sub.Length
+    if subn = 0 then true
+    elif subn > sn then false
+    else
+        let mutable found = false
+        let mutable i = 0
+        while not found && i <= sn - subn do
+            let mutable eq = true
+            let mutable j = 0
+            while eq && j < subn do
+                if s.[i + j] <> sub.[j] then eq <- false
+                j <- j + 1
+            if eq then found <- true
+            i <- i + 1
+        found
+
+let private splitOnChar (s: string) (sep: char) : string[] =
+    let n = s.Length
+    let mutable count = 1
+    let mutable i = 0
+    while i < n do
+        if s.[i] = sep then count <- count + 1
+        i <- i + 1
+    let out = Array.create count ""
+    let mutable idx = 0
+    let mutable start = 0
+    let mutable pos = 0
+    while pos <= n do
+        if pos = n || s.[pos] = sep then
+            let len = pos - start
+            out.[idx] <- if len > 0 then s.Substring(start, len) else ""
+            idx <- idx + 1
+            start <- pos + 1
+        pos <- pos + 1
+    out
+
+let private joinWith (sep: string) (items: string[]) : string =
+    if items.Length = 0 then ""
+    else
+        let mutable acc = items.[0]
+        for i = 1 to items.Length - 1 do
+            acc <- acc + sep + items.[i]
+        acc
+
+let private stringArrayContains (arr: string[]) (target: string) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < arr.Length do
+        if arr.[i] = target then found <- true
+        i <- i + 1
+    found
+
+let private sortAndDedupStrings (items: string[]) : string[] =
+    if items.Length = 0 then [||]
+    else
+        let copy = Array.create items.Length ""
+        for i = 0 to items.Length - 1 do
+            copy.[i] <- items.[i]
+        // Insertion sort (small curated lists; zero external sorter dependency)
+        for i = 1 to copy.Length - 1 do
+            let key = copy.[i]
+            let mutable j = i - 1
+            while j >= 0 && compareAscii copy.[j] key > 0 do
+                copy.[j + 1] <- copy.[j]
+                j <- j - 1
+            copy.[j + 1] <- key
+        let buf = Array.create copy.Length ""
+        let mutable count = 0
+        for i = 0 to copy.Length - 1 do
+            if count = 0 || copy.[i] <> buf.[count - 1] then
+                buf.[count] <- copy.[i]
+                count <- count + 1
+        if count = buf.Length then buf
+        else Array.sub buf 0 count
+
+let private intToDecimal (v: int) : string =
+    if v = 0 then "0"
+    else
+        let neg = v < 0
+        let mutable n = if neg then -(int64 v) else int64 v
+        let digits = Array.zeroCreate<char> 24
+        let mutable count = 0
+        while n > 0L do
+            let d = int (n % 10L)
+            digits.[count] <- char (48 + d)
+            count <- count + 1
+            n <- n / 10L
+        let mutable out = if neg then "-" else ""
+        let mutable i = count - 1
+        while i >= 0 do
+            out <- out + string digits.[i]
+            i <- i - 1
+        out
+
+let private hexDigitLower (n: int) : char =
+    if n < 10 then char (48 + n) else char (87 + n)
+
+let private uint32ToHex6 (v: uint32) : string =
+    let masked = v &&& 0xFFFFFFu
+    let mutable out = "0x"
+    let mutable shift = 20
+    while shift >= 0 do
+        let nib = int ((masked >>> shift) &&& 0xFu)
+        out <- out + string (hexDigitLower nib)
+        shift <- shift - 4
+    out
+
+let private hexVal (c: int) : int =
+    if c >= 48 && c <= 57 then c - 48
+    elif c >= 65 && c <= 70 then c - 55
+    elif c >= 97 && c <= 102 then c - 87
+    else -1
+
+let private parseHexRgb (s: string) : LrResult<uint32> =
+    let t = trimSpaces s
+    let raw =
+        if startsWith t "0x" || startsWith t "0X" then t.Substring(2, t.Length - 2)
+        elif startsWith t "#" then t.Substring(1, t.Length - 1)
+        else t
+    if raw.Length <> 6 then Err "invalid accent rgb"
+    else
+        let mutable ok = true
+        let mutable v = 0u
+        let mutable i = 0
+        while ok && i < 6 do
+            let hv = hexVal (int raw.[i])
+            if hv < 0 then ok <- false
+            else v <- (v <<< 4) ||| uint32 hv
+            i <- i + 1
+        if ok then Ok (v &&& 0xFFFFFFu) else Err "invalid accent rgb"
+
+let private parseBoolStrict (s: string) : LrResult<bool> =
+    let t = trimSpaces s
+    if t = "true" || t = "1" then Ok true
+    elif t = "false" || t = "0" then Ok false
+    else Err "invalid boolean"
+
+let private clampRpcText (s: string) : string =
+    if s.Length <= MaxRpcTextBytes then s
+    else s.Substring(0, MaxRpcTextBytes)
+
+// ============================================================================
+// Pure-F# FIPS 180-4 SHA-256 (content-addressed Nix closure hashes)
+// Zero module-level reference arrays (K table constructed locally).
+// ============================================================================
+
+let private rotr32 (x: uint32) (n: int) : uint32 =
+    (x >>> n) ||| (x <<< (32 - n))
+
+let private makeSha256K () : uint32[] =
+    [| 0x428a2f98u; 0x71374491u; 0xb5c0fbcfu; 0xe9b5dba5u; 0x3956c25bu; 0x59f111f1u; 0x923f82a4u; 0xab1c5ed5u
+       0xd807aa98u; 0x12835b01u; 0x243185beu; 0x550c7dc3u; 0x72be5d74u; 0x80deb1feu; 0x9bdc06a7u; 0xc19bf174u
+       0xe49b69c1u; 0xefbe4786u; 0x0fc19dc6u; 0x240ca1ccu; 0x2de92c6fu; 0x4a7484aau; 0x5cb0a9dcu; 0x76f988dau
+       0x983e5152u; 0xa831c66du; 0xb00327c8u; 0xbf597fc7u; 0xc6e00bf3u; 0xd5a79147u; 0x06ca6351u; 0x14292967u
+       0x27b70a85u; 0x2e1b2138u; 0x4d2c6dfcu; 0x53380d13u; 0x650a7354u; 0x766a0abbu; 0x81c2c92eu; 0x92722c85u
+       0xa2bfe8a1u; 0xa81a664bu; 0xc24b8b70u; 0xc76c51a3u; 0xd192e819u; 0xd6990624u; 0xf40e3585u; 0x106aa070u
+       0x19a4c116u; 0x1e376c08u; 0x2748774cu; 0x34b0bcb5u; 0x391c0cb3u; 0x4ed8aa4au; 0x5b9cca4fu; 0x682e6ff3u
+       0x748f82eeu; 0x78a5636fu; 0x84c87814u; 0x8cc70208u; 0x90befffau; 0xa4506cebu; 0xbef9a3f7u; 0xc67178f2u |]
+
+let private sha256AsciiHex (s: string) : string =
+    let k = makeSha256K ()
+    let msgLen = s.Length
+    let bitLen = uint64 msgLen * 8UL
+    let padBase = msgLen + 1 + 8
+    let rem64 = padBase % 64
+    let paddedLen = if rem64 = 0 then padBase else padBase + (64 - rem64)
+    let buf = Array.zeroCreate<byte> paddedLen
+    for i = 0 to msgLen - 1 do
+        buf.[i] <- byte (int s.[i] &&& 0xFF)
+    buf.[msgLen] <- 0x80uy
+    for i = 0 to 7 do
+        buf.[paddedLen - 1 - i] <- byte ((bitLen >>> (i * 8)) &&& 0xFFUL)
+
+    let mutable h0 = 0x6a09e667u
+    let mutable h1 = 0xbb67ae85u
+    let mutable h2 = 0x3c6ef372u
+    let mutable h3 = 0xa54ff53au
+    let mutable h4 = 0x510e527fu
+    let mutable h5 = 0x9b05688cu
+    let mutable h6 = 0x1f83d9abu
+    let mutable h7 = 0x5be0cd19u
+    let w = Array.zeroCreate<uint32> 64
+
+    let mutable off = 0
+    while off < paddedLen do
+        for i = 0 to 15 do
+            let j = off + i * 4
+            w.[i] <-
+                (uint32 buf.[j] <<< 24)
+                ||| (uint32 buf.[j + 1] <<< 16)
+                ||| (uint32 buf.[j + 2] <<< 8)
+                ||| uint32 buf.[j + 3]
+        for i = 16 to 63 do
+            let wm15 = w.[i - 15]
+            let s0 = (rotr32 wm15 7) ^^^ (rotr32 wm15 18) ^^^ (wm15 >>> 3)
+            let wm2 = w.[i - 2]
+            let s1 = (rotr32 wm2 17) ^^^ (rotr32 wm2 19) ^^^ (wm2 >>> 10)
+            w.[i] <- w.[i - 16] + s0 + w.[i - 7] + s1
+
+        let mutable a = h0
+        let mutable b = h1
+        let mutable c = h2
+        let mutable d = h3
+        let mutable e = h4
+        let mutable f = h5
+        let mutable g = h6
+        let mutable h = h7
+        for r = 0 to 63 do
+            let bigS1 = (rotr32 e 6) ^^^ (rotr32 e 11) ^^^ (rotr32 e 25)
+            let ch = (e &&& f) ^^^ ((~~~e) &&& g)
+            let temp1 = h + bigS1 + ch + k.[r] + w.[r]
+            let bigS0 = (rotr32 a 2) ^^^ (rotr32 a 13) ^^^ (rotr32 a 22)
+            let maj = (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+            let temp2 = bigS0 + maj
+            h <- g
+            g <- f
+            f <- e
+            e <- d + temp1
+            d <- c
+            c <- b
+            b <- a
+            a <- temp1 + temp2
+        h0 <- h0 + a
+        h1 <- h1 + b
+        h2 <- h2 + c
+        h3 <- h3 + d
+        h4 <- h4 + e
+        h5 <- h5 + f
+        h6 <- h6 + g
+        h7 <- h7 + h
+        off <- off + 64
+
+    let words = [| h0; h1; h2; h3; h4; h5; h6; h7 |]
+    let mutable out = ""
+    for wi = 0 to 7 do
+        let v = words.[wi]
+        let mutable sh = 28
+        while sh >= 0 do
+            out <- out + string (hexDigitLower (int ((v >>> sh) &&& 0xFu)))
+            sh <- sh - 4
+    out
+
+let private computeClosureHash (id: string) (version: string) (storePaths: string[]) : string =
+    let sorted = sortAndDedupStrings storePaths
+    let canonical = "nix-closure-v1\n" + id + "\n" + version + "\n" + joinWith "\n" sorted
+    sha256AsciiHex canonical
+
+// ============================================================================
+// Strict Input Validation
+// ============================================================================
+
+let isValidName (name: string) : bool =
+    let n = name.Length
+    if n = 0 || n > MaxNameLen then false
+    elif hasControlOrDel name then false
+    elif not (isAsciiAlnum (int name.[0])) then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let c = int name.[i]
+            let isPunct = c = 45 || c = 95 // '-' or '_'
+            if not (isAsciiAlnum c || isPunct) then ok <- false
+            i <- i + 1
+        ok
+
+let isValidProfileId (profileId: string) : bool =
+    let n = profileId.Length
+    if n = 0 || n > MaxProfileIdLen then false
+    else isValidName profileId
+
+let isValidToolchainId (id: string) : bool =
+    let n = id.Length
+    if n = 0 || n > MaxToolchainIdLen then false
+    elif hasControlOrDel id then false
+    elif not (isAsciiLower (int id.[0])) then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let c = int id.[i]
+            if not (isAsciiLower c || isAsciiDigit c || c = 45) then ok <- false
+            i <- i + 1
+        ok
+
+let isValidLabel (label: string) : bool =
+    let n = label.Length
+    if n = 0 || n > MaxLabelLen then false
+    elif hasControlOrDel label then false
+    elif label.[0] = '-' || label.[0] = ' ' || label.[n - 1] = ' ' then false
+    elif containsSubstr label ".." then false
+    else
+        let mutable ok = true
+        let mutable hasNonSpace = false
+        let mutable i = 0
+        while ok && i < n do
+            let c = int label.[i]
+            if isShellMeta c then ok <- false
+            if c <> 32 then hasNonSpace <- true
+            i <- i + 1
+        ok && hasNonSpace
+
+// Strict reverse-DNS Flatpak App ID:
+//   ^[a-zA-Z][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+){2,}$
+let isValidAppId (appId: string) : bool =
+    let n = appId.Length
+    if n < 5 || n > MaxAppIdLen then false
+    elif hasControlOrDel appId then false
+    elif not (isAsciiAlpha (int appId.[0])) then false
+    elif appId.[n - 1] = '.' then false
+    else
+        let parts = splitOnChar appId '.'
+        if parts.Length < 3 then false
+        else
+            let mutable ok = true
+            let mutable p = 0
+            while ok && p < parts.Length do
+                let seg = parts.[p]
+                if seg.Length = 0 then ok <- false
+                else
+                    if p = 0 && not (isAsciiAlpha (int seg.[0])) then ok <- false
+                    let mutable i = 0
+                    while ok && i < seg.Length do
+                        let c = int seg.[i]
+                        let isPunct = c = 95 || c = 45 // '_' or '-'
+                        if not (isAsciiAlnum c || isPunct) then ok <- false
+                        i <- i + 1
+                p <- p + 1
+            ok
+
+let isValidVfsPath (path: string) : bool =
+    let n = path.Length
+    if n = 0 || n > MaxPathLen then false
+    elif hasControlOrDel path then false
+    elif path = "/" || path = "." || path = ".." then false
+    elif path.[0] = '-' || path.[0] = ' ' then false
+    elif containsSubstr path "//" then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let c = int path.[i]
+            if isShellMeta c then ok <- false
+            i <- i + 1
+        if not ok then false
+        else
+            let raw = if path.[0] = '/' then path.Substring(1, n - 1) else path
+            let stripped =
+                if raw.Length > 0 && raw.[raw.Length - 1] = '/' then
+                    raw.Substring(0, raw.Length - 1)
+                else raw
+            if stripped.Length = 0 then false
+            else
+                let segs = splitOnChar stripped '/'
+                let mutable sOk = true
+                let mutable si = 0
+                while sOk && si < segs.Length do
+                    let seg = segs.[si]
+                    if seg.Length = 0 || seg = "." || seg = ".." then sOk <- false
+                    si <- si + 1
+                sOk
+
+let isValidStorePath (path: string) : bool =
+    let n = path.Length
+    if n <= NixStorePrefix.Length || n > MaxPathLen then false
+    elif hasControlOrDel path then false
+    elif not (startsWith path NixStorePrefix) then false
+    elif containsSubstr path ".." || containsSubstr path "//" then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let c = int path.[i]
+            if c = 32 || isShellMeta c then ok <- false
+            i <- i + 1
+        ok
+
+let isValidHostOrEndpoint (entry: string) : bool =
+    let n = entry.Length
+    if n = 0 || n > MaxHostLen then false
+    elif hasControlOrDel entry then false
+    elif entry.[0] = '-' || entry.[0] = '.' || entry.[n - 1] = '.' then false
+    elif containsSubstr entry ".." then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let c = int entry.[i]
+            let isPunct = c = 45 || c = 46 || c = 58 // '-' '.' ':'
+            if not (isAsciiAlnum c || isPunct) then ok <- false
+            i <- i + 1
+        ok
+
+// ============================================================================
+// Formatting Helpers
+// ============================================================================
+
+let modeToString (mode: RuntimeMode) : string =
+    match mode with
+    | CoKernel -> "cokernel"
+    | Persistent -> "persistent"
+    | Ephemeral -> "ephemeral"
+
+let stateToString (state: CompartmentState) : string =
+    match state with
+    | Stopped -> "stopped"
+    | Starting -> "starting"
+    | Running -> "running"
+    | Stopping -> "stopping"
+    | RolledBack -> "rolled_back"
+    | Faulted -> "faulted"
+
+let cacheStatusToString (st: CacheStatus) : string =
+    match st with
+    | Cached -> "cached"
+    | PendingPodmanFetch -> "pending_podman_fetch"
+    | Fetching -> "fetching"
+
+let netPolicyToString (net: NetPolicy) : string =
+    match net with
+    | Off -> "off"
+    | Full -> "full"
+    | Allowlist hosts -> "allowlist:" + joinWith "," hosts
+
+let formatVfsGrants (grants: VfsGrantEntry[]) : string =
+    if grants.Length = 0 then "-"
+    else
+        let items = Array.create grants.Length ""
+        for i = 0 to grants.Length - 1 do
+            let g = grants.[i]
+            let ro = if g.ReadOnly then "ro" else "rw"
+            items.[i] <- g.Tag + "=" + g.Path + ":" + ro
+        joinWith "," items
+
+let formatCompartmentLine (c: CompartmentSpec) : string =
+    let tc = if c.Toolchains.Length = 0 then "-" else joinWith "," c.Toolchains
+    let nixFlag = if c.ShareNix then "1" else "0"
+    let ssdFlag = if c.Marking.ForceSsd then "1" else "0"
+    c.Id
+    + "\t" + c.Name
+    + "\t" + modeToString c.Mode
+    + "\t" + stateToString c.State
+    + "\t" + c.Marking.Label
+    + "\t" + uint32ToHex6 c.Marking.AccentRgb
+    + "\t" + ssdFlag
+    + "\t" + netPolicyToString c.NetPolicy
+    + "\t" + nixFlag
+    + "\t" + tc
+    + "\t" + intToDecimal c.ClosureAllowlist.Length
+    + "\t" + c.DiskRef
+    + "\t" + intToDecimal c.OverlayGen
+    + "\t" + intToDecimal c.WipeCount
+    + "\t" + formatVfsGrants c.VfsGrants
+    + "\t" + c.LastEvent
+
+let formatToolchainLine (t: ToolchainSpec) : string =
+    t.Id
+    + "\t" + t.DisplayName
+    + "\t" + t.Version
+    + "\t" + t.Category
+    + "\t" + cacheStatusToString t.CacheStatus
+    + "\t" + intToDecimal t.ApproxSizeMb
+    + "\t" + t.ClosureHash
+    + "\t" + intToDecimal t.StorePaths.Length
+
+let formatFlatpakLine (app: FlatpakApp) : string =
+    let profs = Array.create app.Profiles.Length ""
+    for i = 0 to app.Profiles.Length - 1 do
+        let p = app.Profiles.[i]
+        profs.[i] <-
+            p.ProfileId + ":" + intToDecimal p.LaunchCount
+            + ":" + intToDecimal p.VfsGrants.Length
+    app.AppId
+    + "\t" + app.DisplayName
+    + "\t" + app.Category
+    + "\t" + app.Runtime
+    + "\t" + joinWith "," profs
+
+// ============================================================================
+// Curated Nix Toolchain Catalog & Closure Allowlist Builder
+// ============================================================================
+
+let private makeToolchain
+    (id: string)
+    (displayName: string)
+    (version: string)
+    (category: string)
+    (description: string)
+    (sizeMb: int)
+    (status: CacheStatus)
+    (storePaths: string[])
+    : ToolchainSpec =
+    let sorted = sortAndDedupStrings storePaths
+    { Id = id
+      DisplayName = displayName
+      Version = version
+      Category = category
+      Description = description
+      ClosureHash = computeClosureHash id version sorted
+      StorePaths = sorted
+      ApproxSizeMb = sizeMb
+      CacheStatus = status }
+
+let defaultToolchains () : ToolchainSpec[] =
+    [| makeToolchain
+           "core-cli"
+           "Core CLI"
+           "24.11"
+           "base"
+           "POSIX coreutils, git, curl, ripgrep, jq, tmux"
+           145
+           Cached
+           [| "/nix/store/0core0001rbt00000000000000000000-coreutils-9.5"
+              "/nix/store/0core0002rbt00000000000000000000-bash-5.2p37"
+              "/nix/store/0core0003rbt00000000000000000000-git-2.47.0"
+              "/nix/store/0core0004rbt00000000000000000000-curl-8.11.0"
+              "/nix/store/0core0005rbt00000000000000000000-ripgrep-14.1.1"
+              "/nix/store/0core0006rbt00000000000000000000-jq-1.7.1" |]
+       makeToolchain
+           "gcc-clang"
+           "C/C++ (GCC & Clang)"
+           "14.2 / 19.1"
+           "compiler"
+           "gcc, clang, lld, binutils, cmake, ninja, pkg-config"
+           620
+           PendingPodmanFetch
+           [| "/nix/store/0gcc00001rbt00000000000000000000-gcc-14.2.0"
+              "/nix/store/0gcc00002rbt00000000000000000000-clang-19.1.4"
+              "/nix/store/0gcc00003rbt00000000000000000000-lld-19.1.4"
+              "/nix/store/0gcc00004rbt00000000000000000000-glibc-2.40-66"
+              "/nix/store/0gcc00005rbt00000000000000000000-cmake-3.31.1"
+              "/nix/store/0gcc00006rbt00000000000000000000-ninja-1.12.1" |]
+       makeToolchain
+           "rust"
+           "Rust"
+           "1.83.0"
+           "compiler"
+           "rustc, cargo, rustfmt, clippy, rust-analyzer"
+           480
+           PendingPodmanFetch
+           [| "/nix/store/0rust0001rbt00000000000000000000-rustc-1.83.0"
+              "/nix/store/0rust0002rbt00000000000000000000-cargo-1.83.0"
+              "/nix/store/0rust0003rbt00000000000000000000-clippy-1.83.0"
+              "/nix/store/0rust0004rbt00000000000000000000-rust-analyzer-2024-12" |]
+       makeToolchain
+           "python"
+           "Python"
+           "3.12.8"
+           "runtime"
+           "CPython 3.12, pip, venv, uv, pytest, ruff"
+           290
+           PendingPodmanFetch
+           [| "/nix/store/0pyth0001rbt00000000000000000000-python3-3.12.8"
+              "/nix/store/0pyth0002rbt00000000000000000000-uv-0.5.7"
+              "/nix/store/0pyth0003rbt00000000000000000000-pytest-8.3.4"
+              "/nix/store/0pyth0004rbt00000000000000000000-ruff-0.8.2" |]
+       makeToolchain
+           "node"
+           "Node.js"
+           "22.12.0"
+           "runtime"
+           "Node 22 LTS, npm, pnpm, typescript"
+           240
+           PendingPodmanFetch
+           [| "/nix/store/0node0001rbt00000000000000000000-nodejs-22.12.0"
+              "/nix/store/0node0002rbt00000000000000000000-pnpm-9.15.0"
+              "/nix/store/0node0003rbt00000000000000000000-typescript-5.7.2" |]
+       makeToolchain
+           "go"
+           "Go"
+           "1.23.4"
+           "compiler"
+           "go toolchain, gopls, delve"
+           265
+           PendingPodmanFetch
+           [| "/nix/store/0golang01rbt00000000000000000000-go-1.23.4"
+              "/nix/store/0golang02rbt00000000000000000000-gopls-0.17.1" |]
+       makeToolchain
+           "firefox"
+           "Firefox"
+           "133.0"
+           "desktop"
+           "Mozilla Firefox Wayland-native browser closure"
+           340
+           PendingPodmanFetch
+           [| "/nix/store/0ffox0001rbt00000000000000000000-firefox-133.0"
+              "/nix/store/0ffox0002rbt00000000000000000000-mesa-24.2.8"
+              "/nix/store/0ffox0003rbt00000000000000000000-fontconfig-2.15.0" |]
+       makeToolchain
+           "libreoffice"
+           "LibreOffice"
+           "24.8.3"
+           "desktop"
+           "LibreOffice Writer, Calc, Impress Wayland closure"
+           710
+           PendingPodmanFetch
+           [| "/nix/store/0loff0001rbt00000000000000000000-libreoffice-24.8.3"
+              "/nix/store/0loff0002rbt00000000000000000000-liberation-fonts-2.1.5"
+              "/nix/store/0loff0003rbt00000000000000000000-harfbuzz-10.1.0" |] |]
+
+let private findToolchainIndex (catalog: ToolchainSpec[]) (id: string) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < catalog.Length do
+        if catalog.[i].Id = id then found <- i
+        i <- i + 1
+    found
+
+let findToolchain (store: Store) (id: string) : ToolchainSpec option =
+    let idx = findToolchainIndex store.Toolchains id
+    if idx < 0 then None else Some store.Toolchains.[idx]
+
+let buildClosureAllowlistWithCatalog
+    (catalog: ToolchainSpec[])
+    (shareNix: bool)
+    (selected: string[])
+    : string[] =
+    if not shareNix || selected.Length = 0 then [||]
+    else
+        let mutable total = 0
+        for i = 0 to selected.Length - 1 do
+            let idx = findToolchainIndex catalog selected.[i]
+            if idx >= 0 then
+                total <- total + catalog.[idx].StorePaths.Length
+        if total = 0 then [||]
+        else
+            let buf = Array.create total ""
+            let mutable pos = 0
+            for i = 0 to selected.Length - 1 do
+                let idx = findToolchainIndex catalog selected.[i]
+                if idx >= 0 then
+                    let paths = catalog.[idx].StorePaths
+                    for j = 0 to paths.Length - 1 do
+                        let p = paths.[j]
+                        if isValidStorePath p then
+                            buf.[pos] <- p
+                            pos <- pos + 1
+            if pos = 0 then [||]
+            else sortAndDedupStrings (if pos = buf.Length then buf else Array.sub buf 0 pos)
+
+// Canonical ClosureRoMount allowlist builder for Track 2's virtio-fs backend.
+let buildClosureAllowlist (shareNix: bool) (selected: string[]) : string[] =
+    buildClosureAllowlistWithCatalog (defaultToolchains ()) shareNix selected
+
+let private validateToolchainSelection (catalog: ToolchainSpec[]) (ids: string[]) : LrResult<string[]> =
+    if ids.Length = 0 then Ok [||]
+    else
+        let mutable err = ""
+        let mutable i = 0
+        while err = "" && i < ids.Length do
+            let id = ids.[i]
+            if not (isValidToolchainId id) then
+                err <- "invalid toolchain id"
+            elif findToolchainIndex catalog id < 0 then
+                err <- "unknown toolchain id"
+            i <- i + 1
+        if err <> "" then Err err
+        else Ok (sortAndDedupStrings ids)
+
+// ============================================================================
+// Default Flatpak Registry (zero compartment label or fuss)
+// ============================================================================
+
+let private makeDefaultProfile () : FlatpakProfile =
+    { ProfileId = "default"
+      DisplayName = "Default"
+      VfsGrants = [||]
+      LaunchCount = 0
+      LastLaunchedSeq = 0 }
+
+let defaultFlatpaks () : FlatpakApp[] =
+    [| { AppId = "org.mozilla.firefox"
+         DisplayName = "Firefox"
+         Category = "browser"
+         Runtime = "org.freedesktop.Platform/x86_64/24.08"
+         Profiles = [| makeDefaultProfile () |] }
+       { AppId = "org.libreoffice.LibreOffice"
+         DisplayName = "LibreOffice"
+         Category = "office"
+         Runtime = "org.freedesktop.Platform/x86_64/24.08"
+         Profiles = [| makeDefaultProfile () |] }
+       { AppId = "org.gimp.GIMP"
+         DisplayName = "GIMP"
+         Category = "graphics"
+         Runtime = "org.gnome.Platform/x86_64/47"
+         Profiles = [| makeDefaultProfile () |] }
+       { AppId = "org.videolan.VLC"
+         DisplayName = "VLC"
+         Category = "media"
+         Runtime = "org.kde.Platform/x86_64/6.7"
+         Profiles = [| makeDefaultProfile () |] }
+       { AppId = "org.gnome.TextEditor"
+         DisplayName = "Text Editor"
+         Category = "utility"
+         Runtime = "org.gnome.Platform/x86_64/47"
+         Profiles = [| makeDefaultProfile () |] } |]
+
+// ============================================================================
+// Store Creation & Co-Kernel Guardrails
+// ============================================================================
+
+let private nextSeq (store: Store) : int =
+    store.Seq <- store.Seq + 1
+    store.Seq
+
+let private makeCoKernelSpec () : CompartmentSpec =
+    { Id = CoKernelId
+      Name = CoKernelName
+      Mode = CoKernel
+      State = Running
+      Marking =
+          { Label = "CO-KERNEL"
+            AccentRgb = DefaultCoKernelAccent
+            ForceSsd = true }
+      NetPolicy = Off
+      ShareNix = false
+      Toolchains = [||]
+      ClosureAllowlist = [||]
+      DiskRef = "cokernel:immutable"
+      OverlayGen = 1
+      WipeCount = 0
+      VfsGrants = [||]
+      CreatedAtSeq = 0
+      LastEvent = "boot:immutable-podman-flatpak" }
+
+let createStore () : Store =
+    { Compartments = [| makeCoKernelSpec () |]
+      Toolchains = defaultToolchains ()
+      Flatpaks = defaultFlatpaks ()
+      Seq = 0 }
+
+let enforceMarking (mode: RuntimeMode) (m: Marking) : Marking =
+    match mode with
+    | CoKernel -> { Label = m.Label; AccentRgb = m.AccentRgb; ForceSsd = true }
+    | Persistent -> { Label = m.Label; AccentRgb = m.AccentRgb; ForceSsd = true }
+    | Ephemeral -> { Label = m.Label; AccentRgb = m.AccentRgb; ForceSsd = true }
+
+let isCoKernelActionAllowed (action: string) : bool =
+    action = "podman_pull"
+    || action = "podman_fetch_closure"
+    || action = "flatpak_run"
+    || action = "flatpak_install"
+    || action = "flatpak_update"
+    || action = "sync_nix_closures"
+    || action = "list_flatpaks"
+    || action = "list_toolchains"
+
+let private findCompIndex (store: Store) (id: string) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < store.Compartments.Length do
+        if store.Compartments.[i].Id = id then found <- i
+        i <- i + 1
+    found
+
+let getCompartment (store: Store) (id: string) : CompartmentSpec option =
+    let idx = findCompIndex store id
+    if idx < 0 then None else Some store.Compartments.[idx]
+
+let listCompartments (store: Store) : CompartmentSpec[] =
+    Array.sub store.Compartments 0 store.Compartments.Length
+
+let listToolchains (store: Store) : ToolchainSpec[] =
+    Array.sub store.Toolchains 0 store.Toolchains.Length
+
+let listFlatpaks (store: Store) : FlatpakApp[] =
+    Array.sub store.Flatpaks 0 store.Flatpaks.Length
+
+// ============================================================================
+// Compartment Policy & Lifecycle Operations
+// ============================================================================
+
+let private createVmCompartment
+    (store: Store)
+    (mode: RuntimeMode)
+    (id: string)
+    (name: string)
+    (label: string)
+    (accentRgb: uint32)
+    (shareNix: bool)
+    (toolchains: string[])
+    : LrResult<CompartmentSpec> =
+    if mode = CoKernel then
+        Err "co-kernel is singleton immutable service"
+    elif not (isValidName id) then
+        Err "invalid compartment id"
+    elif id = CoKernelId then
+        Err "reserved compartment id"
+    elif not (isValidName name) then
+        Err "invalid compartment name"
+    elif not (isValidLabel label) then
+        Err "invalid marking label"
+    elif store.Compartments.Length >= MaxCompartments then
+        Err "compartment limit reached"
+    elif findCompIndex store id >= 0 then
+        Err "compartment already exists"
+    else
+        match validateToolchainSelection store.Toolchains toolchains with
+        | Err e -> Err e
+        | Ok validTc ->
+            let seq = nextSeq store
+            let allowlist = buildClosureAllowlistWithCatalog store.Toolchains shareNix validTc
+            let diskRef =
+                match mode with
+                | Persistent -> "disk:" + id
+                | Ephemeral -> "hvcow:" + id + ":gen1"
+                | CoKernel -> "cokernel:immutable"
+            let marking =
+                enforceMarking mode
+                    { Label = label
+                      AccentRgb = accentRgb &&& 0xFFFFFFu
+                      ForceSsd = true }
+            let spec : CompartmentSpec =
+                { Id = id
+                  Name = name
+                  Mode = mode
+                  State = Stopped
+                  Marking = marking
+                  NetPolicy = Off
+                  ShareNix = shareNix
+                  Toolchains = validTc
+                  ClosureAllowlist = allowlist
+                  DiskRef = diskRef
+                  OverlayGen = 1
+                  WipeCount = 0
+                  VfsGrants = [||]
+                  CreatedAtSeq = seq
+                  LastEvent = "created:" + modeToString mode }
+            let next = Array.create (store.Compartments.Length + 1) spec
+            for i = 0 to store.Compartments.Length - 1 do
+                next.[i] <- store.Compartments.[i]
+            next.[store.Compartments.Length] <- spec
+            store.Compartments <- next
+            Ok spec
+
+let createPersistent
+    (store: Store)
+    (id: string)
+    (name: string)
+    (label: string)
+    (accentRgb: uint32)
+    (shareNix: bool)
+    (toolchains: string[])
+    : LrResult<CompartmentSpec> =
+    createVmCompartment store Persistent id name label accentRgb shareNix toolchains
+
+let createEphemeral
+    (store: Store)
+    (id: string)
+    (name: string)
+    (label: string)
+    (accentRgb: uint32)
+    (shareNix: bool)
+    (toolchains: string[])
+    : LrResult<CompartmentSpec> =
+    createVmCompartment store Ephemeral id name label accentRgb shareNix toolchains
+
+let startCompartment (store: Store) (id: string) : LrResult<CompartmentSpec> =
+    if not (isValidName id) then Err "invalid compartment id"
+    else
+        let idx = findCompIndex store id
+        if idx < 0 then Err "compartment not found"
+        else
+            let c = store.Compartments.[idx]
+            if c.Mode = CoKernel then
+                if c.State = Running then Ok c
+                else Err "co-kernel managed by host"
+            elif c.State = Running then
+                Ok c
+            else
+                let allowlist = buildClosureAllowlistWithCatalog store.Toolchains c.ShareNix c.Toolchains
+                let updated =
+                    { c with
+                        State = Running
+                        Marking = enforceMarking c.Mode c.Marking
+                        ClosureAllowlist = allowlist
+                        LastEvent = "started" }
+                store.Compartments.[idx] <- updated
+                Ok updated
+
+let stopCompartment (store: Store) (id: string) : LrResult<CompartmentSpec> =
+    if not (isValidName id) then Err "invalid compartment id"
+    else
+        let idx = findCompIndex store id
+        if idx < 0 then Err "compartment not found"
+        else
+            let c = store.Compartments.[idx]
+            if c.Mode = CoKernel then
+                Err "cannot stop co-kernel"
+            elif c.Mode = Ephemeral then
+                // Auto-wipe volatile HvCow overlay and revoke all ephemeral VFS grants.
+                let nextGen = c.OverlayGen + 1
+                let updated =
+                    { c with
+                        State = Stopped
+                        OverlayGen = nextGen
+                        WipeCount = c.WipeCount + 1
+                        DiskRef = "hvcow:" + c.Id + ":gen" + intToDecimal nextGen
+                        VfsGrants = [||]
+                        LastEvent = "stopped:overlay-wiped" }
+                store.Compartments.[idx] <- updated
+                Ok updated
+            else
+                let updated =
+                    { c with
+                        State = Stopped
+                        LastEvent = "stopped" }
+                store.Compartments.[idx] <- updated
+                Ok updated
+
+let rollbackCompartment (store: Store) (id: string) : LrResult<CompartmentSpec> =
+    if not (isValidName id) then Err "invalid compartment id"
+    else
+        let idx = findCompIndex store id
+        if idx < 0 then Err "compartment not found"
+        else
+            let c = store.Compartments.[idx]
+            if c.Mode = CoKernel then
+                Err "cannot rollback co-kernel"
+            elif c.Mode = Ephemeral then
+                let nextGen = c.OverlayGen + 1
+                let updated =
+                    { c with
+                        State = RolledBack
+                        OverlayGen = nextGen
+                        WipeCount = c.WipeCount + 1
+                        DiskRef = "hvcow:" + c.Id + ":gen" + intToDecimal nextGen
+                        VfsGrants = [||]
+                        LastEvent = "rolled_back:overlay-wiped" }
+                store.Compartments.[idx] <- updated
+                Ok updated
+            else
+                let nextGen = c.OverlayGen + 1
+                let updated =
+                    { c with
+                        State = RolledBack
+                        OverlayGen = nextGen
+                        WipeCount = c.WipeCount + 1
+                        LastEvent = "rolled_back:snapshot" }
+                store.Compartments.[idx] <- updated
+                Ok updated
+
+let deleteCompartment (store: Store) (id: string) : LrResult<string> =
+    if not (isValidName id) then Err "invalid compartment id"
+    else
+        let idx = findCompIndex store id
+        if idx < 0 then Err "compartment not found"
+        else
+            let c = store.Compartments.[idx]
+            if c.Mode = CoKernel then
+                Err "cannot delete co-kernel"
+            elif c.State = Running then
+                Err "compartment must be stopped before delete"
+            else
+                let n = store.Compartments.Length
+                let next = Array.create (n - 1) c
+                let mutable pos = 0
+                for i = 0 to n - 1 do
+                    if i <> idx then
+                        next.[pos] <- store.Compartments.[i]
+                        pos <- pos + 1
+                store.Compartments <- next
+                Ok ("deleted:" + id)
+
+let setToolchains
+    (store: Store)
+    (id: string)
+    (shareNix: bool)
+    (toolchains: string[])
+    : LrResult<CompartmentSpec> =
+    if not (isValidName id) then Err "invalid compartment id"
+    else
+        let idx = findCompIndex store id
+        if idx < 0 then Err "compartment not found"
+        else
+            let c = store.Compartments.[idx]
+            if c.Mode = CoKernel then
+                Err "co-kernel rejects arbitrary toolchain mutation"
+            else
+                match validateToolchainSelection store.Toolchains toolchains with
+                | Err e -> Err e
+                | Ok validTc ->
+                    let allowlist = buildClosureAllowlistWithCatalog store.Toolchains shareNix validTc
+                    let updated =
+                        { c with
+                            ShareNix = shareNix
+                            Toolchains = validTc
+                            ClosureAllowlist = allowlist
+                            LastEvent = "toolchains:updated" }
+                    store.Compartments.[idx] <- updated
+                    Ok updated
+
+let setNetPolicy (store: Store) (id: string) (policy: NetPolicy) : LrResult<CompartmentSpec> =
+    if not (isValidName id) then Err "invalid compartment id"
+    else
+        let idx = findCompIndex store id
+        if idx < 0 then Err "compartment not found"
+        else
+            let c = store.Compartments.[idx]
+            if c.Mode = CoKernel then
+                Err "co-kernel net policy is host-managed"
+            else
+                match policy with
+                | Allowlist hosts ->
+                    if hosts.Length > MaxNetAllowlist then
+                        Err "net allowlist too large"
+                    else
+                        let mutable err = ""
+                        let mutable i = 0
+                        while err = "" && i < hosts.Length do
+                            if not (isValidHostOrEndpoint hosts.[i]) then
+                                err <- "invalid net allowlist entry"
+                            i <- i + 1
+                        if err <> "" then Err err
+                        else
+                            let normalized = sortAndDedupStrings hosts
+                            let updated =
+                                { c with
+                                    NetPolicy = Allowlist normalized
+                                    LastEvent = "net:allowlist" }
+                            store.Compartments.[idx] <- updated
+                            Ok updated
+                | Off ->
+                    let updated =
+                        { c with
+                            NetPolicy = Off
+                            LastEvent = "net:off" }
+                    store.Compartments.[idx] <- updated
+                    Ok updated
+                | Full ->
+                    let updated =
+                        { c with
+                            NetPolicy = Full
+                            LastEvent = "net:full" }
+                    store.Compartments.[idx] <- updated
+                    Ok updated
+
+let setMarking
+    (store: Store)
+    (id: string)
+    (label: string)
+    (accentRgb: uint32)
+    (forceSsd: bool)
+    : LrResult<CompartmentSpec> =
+    if not (isValidName id) then Err "invalid compartment id"
+    elif not (isValidLabel label) then Err "invalid marking label"
+    else
+        let idx = findCompIndex store id
+        if idx < 0 then Err "compartment not found"
+        else
+            let c = store.Compartments.[idx]
+            if c.Mode = CoKernel then
+                Err "cannot modify co-kernel marking"
+            elif not forceSsd then
+                // Persistent and Ephemeral MUST always enforce server-side decorations.
+                Err "force_ssd cannot be disabled"
+            else
+                let updated =
+                    { c with
+                        Marking =
+                            { Label = label
+                              AccentRgb = accentRgb &&& 0xFFFFFFu
+                              ForceSsd = true }
+                        LastEvent = "marking:updated" }
+                store.Compartments.[idx] <- updated
+                Ok updated
+
+let grantVfs
+    (store: Store)
+    (id: string)
+    (tag: string)
+    (path: string)
+    (readOnly: bool)
+    : LrResult<CompartmentSpec> =
+    if not (isValidName id) then Err "invalid compartment id"
+    elif not (isValidName tag) then Err "invalid vfs tag"
+    elif not (isValidVfsPath path) then Err "invalid vfs path"
+    else
+        let idx = findCompIndex store id
+        if idx < 0 then Err "compartment not found"
+        else
+            let c = store.Compartments.[idx]
+            if c.Mode = CoKernel then
+                Err "co-kernel rejects arbitrary vfs grants"
+            else
+                // Reject mounting /nix/store read-write directly via grant_vfs.
+                if (path = "/nix/store" || startsWith path NixStorePrefix) && not readOnly then
+                    Err "nix store must remain read-only"
+                else
+                    let mutable existing = -1
+                    for i = 0 to c.VfsGrants.Length - 1 do
+                        if c.VfsGrants.[i].Tag = tag then existing <- i
+                    let entry = { Tag = tag; Path = path; ReadOnly = readOnly }
+                    let nextGrants =
+                        if existing >= 0 then
+                            let copy = Array.create c.VfsGrants.Length entry
+                            for i = 0 to c.VfsGrants.Length - 1 do
+                                copy.[i] <- if i = existing then entry else c.VfsGrants.[i]
+                            Ok copy
+                        elif c.VfsGrants.Length >= MaxVfsGrantsPerComp then
+                            Err "vfs grant limit reached"
+                        else
+                            let copy = Array.create (c.VfsGrants.Length + 1) entry
+                            for i = 0 to c.VfsGrants.Length - 1 do
+                                copy.[i] <- c.VfsGrants.[i]
+                            copy.[c.VfsGrants.Length] <- entry
+                            Ok copy
+                    match nextGrants with
+                    | Err e -> Err e
+                    | Ok grants ->
+                        let updated =
+                            { c with
+                                VfsGrants = grants
+                                LastEvent = "vfs:granted:" + tag }
+                        store.Compartments.[idx] <- updated
+                        Ok updated
+
+let revokeVfs (store: Store) (id: string) (tag: string) : LrResult<CompartmentSpec> =
+    if not (isValidName id) then Err "invalid compartment id"
+    elif not (isValidName tag) then Err "invalid vfs tag"
+    else
+        let idx = findCompIndex store id
+        if idx < 0 then Err "compartment not found"
+        else
+            let c = store.Compartments.[idx]
+            if c.Mode = CoKernel then
+                Err "co-kernel rejects arbitrary vfs mutation"
+            else
+                let mutable found = -1
+                for i = 0 to c.VfsGrants.Length - 1 do
+                    if c.VfsGrants.[i].Tag = tag then found <- i
+                if found < 0 then Err "vfs grant not found"
+                else
+                    let n = c.VfsGrants.Length
+                    let next =
+                        if n = 1 then [||]
+                        else
+                            let arr = Array.create (n - 1) c.VfsGrants.[0]
+                            let mutable pos = 0
+                            for i = 0 to n - 1 do
+                                if i <> found then
+                                    arr.[pos] <- c.VfsGrants.[i]
+                                    pos <- pos + 1
+                            arr
+                    let updated =
+                        { c with
+                            VfsGrants = next
+                            LastEvent = "vfs:revoked:" + tag }
+                    store.Compartments.[idx] <- updated
+                    Ok updated
+
+// ============================================================================
+// Nix Closure Fetch via Co-Kernel Podman Service
+// ============================================================================
+
+let private refreshAllCompartmentAllowlists (store: Store) : unit =
+    for i = 0 to store.Compartments.Length - 1 do
+        let c = store.Compartments.[i]
+        if c.ShareNix then
+            let allowlist = buildClosureAllowlistWithCatalog store.Toolchains true c.Toolchains
+            store.Compartments.[i] <- { c with ClosureAllowlist = allowlist }
+
+let beginSyncNixClosures (store: Store) (ids: string[]) : LrResult<string[]> =
+    let ckIdx = findCompIndex store CoKernelId
+    if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
+        Err "co-kernel not running"
+    else
+        match validateToolchainSelection store.Toolchains ids with
+        | Err e -> Err e
+        | Ok validIds ->
+            let targets =
+                if validIds.Length > 0 then validIds
+                else
+                    let buf = Array.create store.Toolchains.Length ""
+                    let mutable n = 0
+                    for i = 0 to store.Toolchains.Length - 1 do
+                        if store.Toolchains.[i].CacheStatus = PendingPodmanFetch then
+                            buf.[n] <- store.Toolchains.[i].Id
+                            n <- n + 1
+                    if n = 0 then [||] else Array.sub buf 0 n
+            let started = Array.create targets.Length ""
+            let mutable count = 0
+            for i = 0 to targets.Length - 1 do
+                let idx = findToolchainIndex store.Toolchains targets.[i]
+                if idx >= 0 && store.Toolchains.[idx].CacheStatus = PendingPodmanFetch then
+                    store.Toolchains.[idx] <- { store.Toolchains.[idx] with CacheStatus = Fetching }
+                    started.[count] <- targets.[i]
+                    count <- count + 1
+            Ok (if count = 0 then [||] else Array.sub started 0 count)
+
+let syncNixClosures (store: Store) (ids: string[]) : LrResult<string[]> =
+    let ckIdx = findCompIndex store CoKernelId
+    if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
+        Err "co-kernel not running"
+    else
+        match validateToolchainSelection store.Toolchains ids with
+        | Err e -> Err e
+        | Ok validIds ->
+            let targets =
+                if validIds.Length > 0 then validIds
+                else
+                    let buf = Array.create store.Toolchains.Length ""
+                    let mutable n = 0
+                    for i = 0 to store.Toolchains.Length - 1 do
+                        if store.Toolchains.[i].CacheStatus <> Cached then
+                            buf.[n] <- store.Toolchains.[i].Id
+                            n <- n + 1
+                    if n = 0 then [||] else Array.sub buf 0 n
+            let synced = Array.create targets.Length ""
+            let mutable count = 0
+            for i = 0 to targets.Length - 1 do
+                let idx = findToolchainIndex store.Toolchains targets.[i]
+                if idx >= 0 && store.Toolchains.[idx].CacheStatus <> Cached then
+                    // Fetch inside the immutable CoKernel Podman fetcher: PendingPodmanFetch -> Fetching -> Cached
+                    store.Toolchains.[idx] <- { store.Toolchains.[idx] with CacheStatus = Fetching }
+                    store.Toolchains.[idx] <- { store.Toolchains.[idx] with CacheStatus = Cached }
+                    synced.[count] <- targets.[i]
+                    count <- count + 1
+            refreshAllCompartmentAllowlists store
+            let ck = store.Compartments.[ckIdx]
+            store.Compartments.[ckIdx] <- { ck with LastEvent = "nix:synced:" + intToDecimal count }
+            Ok (if count = 0 then [||] else Array.sub synced 0 count)
+
+// ============================================================================
+// Flatpak App Registry & Profiles (no compartment label required)
+// ============================================================================
+
+let private findFlatpakIndex (store: Store) (appId: string) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < store.Flatpaks.Length do
+        if store.Flatpaks.[i].AppId = appId then found <- i
+        i <- i + 1
+    found
+
+let private findProfileIndex (app: FlatpakApp) (profileId: string) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < app.Profiles.Length do
+        if app.Profiles.[i].ProfileId = profileId then found <- i
+        i <- i + 1
+    found
+
+let newFlatpakProfile
+    (store: Store)
+    (appId: string)
+    (profileId: string)
+    (displayName: string)
+    : LrResult<FlatpakProfile> =
+    if not (isValidAppId appId) then Err "invalid flatpak app id"
+    elif not (isValidProfileId profileId) then Err "invalid profile id"
+    elif not (isValidLabel displayName) then Err "invalid display name"
+    else
+        let ai = findFlatpakIndex store appId
+        if ai < 0 then Err "flatpak app not found"
+        else
+            let app = store.Flatpaks.[ai]
+            if findProfileIndex app profileId >= 0 then Err "profile already exists"
+            elif app.Profiles.Length >= MaxProfilesPerApp then Err "profile limit reached"
+            else
+                let prof =
+                    { ProfileId = profileId
+                      DisplayName = displayName
+                      VfsGrants = [||]
+                      LaunchCount = 0
+                      LastLaunchedSeq = 0 }
+                let next = Array.create (app.Profiles.Length + 1) prof
+                for i = 0 to app.Profiles.Length - 1 do
+                    next.[i] <- app.Profiles.[i]
+                next.[app.Profiles.Length] <- prof
+                store.Flatpaks.[ai] <- { app with Profiles = next }
+                Ok prof
+
+let grantFlatpakProfileVfs
+    (store: Store)
+    (appId: string)
+    (profileId: string)
+    (tag: string)
+    (path: string)
+    (readOnly: bool)
+    : LrResult<FlatpakProfile> =
+    if not (isValidAppId appId) then Err "invalid flatpak app id"
+    elif not (isValidProfileId profileId) then Err "invalid profile id"
+    elif not (isValidName tag) then Err "invalid vfs tag"
+    elif not (isValidVfsPath path) then Err "invalid vfs path"
+    else
+        let ai = findFlatpakIndex store appId
+        if ai < 0 then Err "flatpak app not found"
+        else
+            let app = store.Flatpaks.[ai]
+            let pi = findProfileIndex app profileId
+            if pi < 0 then Err "profile not found"
+            else
+                let prof = app.Profiles.[pi]
+                let entry = { Tag = tag; Path = path; ReadOnly = readOnly }
+                let mutable existing = -1
+                for i = 0 to prof.VfsGrants.Length - 1 do
+                    if prof.VfsGrants.[i].Tag = tag then existing <- i
+                let nextGrants =
+                    if existing >= 0 then
+                        let copy = Array.create prof.VfsGrants.Length entry
+                        for i = 0 to prof.VfsGrants.Length - 1 do
+                            copy.[i] <- if i = existing then entry else prof.VfsGrants.[i]
+                        Ok copy
+                    elif prof.VfsGrants.Length >= MaxVfsGrantsPerComp then
+                        Err "vfs grant limit reached"
+                    else
+                        let copy = Array.create (prof.VfsGrants.Length + 1) entry
+                        for i = 0 to prof.VfsGrants.Length - 1 do
+                            copy.[i] <- prof.VfsGrants.[i]
+                        copy.[prof.VfsGrants.Length] <- entry
+                        Ok copy
+                match nextGrants with
+                | Err e -> Err e
+                | Ok grants ->
+                    let updated = { prof with VfsGrants = grants }
+                    let profs = Array.create app.Profiles.Length updated
+                    for i = 0 to app.Profiles.Length - 1 do
+                        profs.[i] <- if i = pi then updated else app.Profiles.[i]
+                    store.Flatpaks.[ai] <- { app with Profiles = profs }
+                    Ok updated
+
+let resetFlatpakProfile (store: Store) (appId: string) (profileId: string) : LrResult<FlatpakProfile> =
+    if not (isValidAppId appId) then Err "invalid flatpak app id"
+    elif not (isValidProfileId profileId) then Err "invalid profile id"
+    else
+        let ai = findFlatpakIndex store appId
+        if ai < 0 then Err "flatpak app not found"
+        else
+            let app = store.Flatpaks.[ai]
+            let pi = findProfileIndex app profileId
+            if pi < 0 then Err "profile not found"
+            else
+                let prof = app.Profiles.[pi]
+                let updated =
+                    { prof with
+                        VfsGrants = [||]
+                        LaunchCount = 0
+                        LastLaunchedSeq = 0 }
+                let profs = Array.create app.Profiles.Length updated
+                for i = 0 to app.Profiles.Length - 1 do
+                    profs.[i] <- if i = pi then updated else app.Profiles.[i]
+                store.Flatpaks.[ai] <- { app with Profiles = profs }
+                Ok updated
+
+let launchFlatpak (store: Store) (appId: string) (profileId: string) : LrResult<string> =
+    if not (isValidAppId appId) then Err "invalid flatpak app id"
+    elif not (isValidProfileId profileId) then Err "invalid profile id"
+    else
+        let ckIdx = findCompIndex store CoKernelId
+        if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
+            Err "co-kernel not running"
+        else
+            let ai = findFlatpakIndex store appId
+            if ai < 0 then Err "flatpak app not found"
+            else
+                let app = store.Flatpaks.[ai]
+                let pi = findProfileIndex app profileId
+                if pi < 0 then Err "profile not found"
+                else
+                    let seq = nextSeq store
+                    let prof = app.Profiles.[pi]
+                    let updated =
+                        { prof with
+                            LaunchCount = prof.LaunchCount + 1
+                            LastLaunchedSeq = seq }
+                    let profs = Array.create app.Profiles.Length updated
+                    for i = 0 to app.Profiles.Length - 1 do
+                        profs.[i] <- if i = pi then updated else app.Profiles.[i]
+                    store.Flatpaks.[ai] <- { app with Profiles = profs }
+                    let ck = store.Compartments.[ckIdx]
+                    store.Compartments.[ckIdx] <- { ck with LastEvent = "flatpak:" + appId }
+                    Ok ("launched\t" + appId + "\t" + profileId + "\t" + intToDecimal updated.LaunchCount)
+
+// ============================================================================
+// LinuxRun/1 RPC Command Dispatcher (all 18 commands)
+// ============================================================================
+
+let private parseCsvList (s: string) : string[] =
+    let t = trimSpaces s
+    if t = "" || t = "-" then [||]
+    else
+        let parts = splitOnChar t ','
+        let buf = Array.create parts.Length ""
+        let mutable n = 0
+        for i = 0 to parts.Length - 1 do
+            let p = trimSpaces parts.[i]
+            if p.Length > 0 then
+                buf.[n] <- p
+                n <- n + 1
+        if n = 0 then [||] else Array.sub buf 0 n
+
+let private parseNetPolicyArg (s: string) : LrResult<NetPolicy> =
+    let t = trimSpaces s
+    if t = "off" then Ok Off
+    elif t = "full" then Ok Full
+    elif startsWith t "allowlist:" then
+        let rest = t.Substring(10, t.Length - 10)
+        let hosts = parseCsvList rest
+        if hosts.Length = 0 then Err "empty net allowlist"
+        else Ok (Allowlist hosts)
+    else Err "invalid net policy"
+
+let private parseRoFlag (s: string) : LrResult<bool> =
+    let t = trimSpaces s
+    if t = "ro" || t = "true" || t = "1" then Ok true
+    elif t = "rw" || t = "false" || t = "0" then Ok false
+    else Err "invalid vfs mode"
+
+let private isRejectedCoKernelMutationOp (op: string) : bool =
+    op = "shell"
+    || op = "exec"
+    || op = "exec_shell"
+    || op = "apt"
+    || op = "dnf"
+    || op = "apk"
+    || op = "pacman"
+    || op = "pkg_install"
+    || op = "nix_env_install"
+    || op = "arbitrary_pkg"
+
+let dispatchArgs (store: Store) (op: string) (args: string[]) : LrResult<string> =
+    if hasControlOrDel op then Err "invalid command"
+    elif isRejectedCoKernelMutationOp op then
+        Err "co-kernel allows Podman and Flatpak only"
+    else
+        match op with
+        | "list" ->
+            let items = store.Compartments
+            let lines = Array.create items.Length ""
+            for i = 0 to items.Length - 1 do
+                lines.[i] <- formatCompartmentLine items.[i]
+            Ok (joinWith "\n" lines)
+
+        | "create_persistent" ->
+            // args: id name label accentRgb shareNix toolchainsCsv
+            if args.Length < 4 then Err "expected id name label accentRgb [shareNix] [toolchains]"
+            else
+                match parseHexRgb args.[3] with
+                | Err e -> Err e
+                | Ok rgb ->
+                    let shareRes = if args.Length >= 5 then parseBoolStrict args.[4] else Ok true
+                    match shareRes with
+                    | Err e -> Err e
+                    | Ok shareNix ->
+                        let tcs = if args.Length >= 6 then parseCsvList args.[5] else [||]
+                        match createPersistent store args.[0] args.[1] args.[2] rgb shareNix tcs with
+                        | Ok c -> Ok (formatCompartmentLine c)
+                        | Err e -> Err e
+
+        | "create_ephemeral" ->
+            // args: id name label accentRgb shareNix toolchainsCsv
+            if args.Length < 4 then Err "expected id name label accentRgb [shareNix] [toolchains]"
+            else
+                match parseHexRgb args.[3] with
+                | Err e -> Err e
+                | Ok rgb ->
+                    let shareRes = if args.Length >= 5 then parseBoolStrict args.[4] else Ok true
+                    match shareRes with
+                    | Err e -> Err e
+                    | Ok shareNix ->
+                        let tcs = if args.Length >= 6 then parseCsvList args.[5] else [||]
+                        match createEphemeral store args.[0] args.[1] args.[2] rgb shareNix tcs with
+                        | Ok c -> Ok (formatCompartmentLine c)
+                        | Err e -> Err e
+
+        | "start" ->
+            if args.Length <> 1 then Err "expected id"
+            else
+                match startCompartment store args.[0] with
+                | Ok c -> Ok (formatCompartmentLine c)
+                | Err e -> Err e
+
+        | "stop" ->
+            if args.Length <> 1 then Err "expected id"
+            else
+                match stopCompartment store args.[0] with
+                | Ok c -> Ok (formatCompartmentLine c)
+                | Err e -> Err e
+
+        | "rollback" ->
+            if args.Length <> 1 then Err "expected id"
+            else
+                match rollbackCompartment store args.[0] with
+                | Ok c -> Ok (formatCompartmentLine c)
+                | Err e -> Err e
+
+        | "delete" ->
+            if args.Length <> 1 then Err "expected id"
+            else deleteCompartment store args.[0]
+
+        | "set_toolchains" ->
+            // args: id shareNix toolchainsCsv
+            if args.Length < 2 then Err "expected id shareNix [toolchains]"
+            else
+                match parseBoolStrict args.[1] with
+                | Err e -> Err e
+                | Ok shareNix ->
+                    let tcs = if args.Length >= 3 then parseCsvList args.[2] else [||]
+                    match setToolchains store args.[0] shareNix tcs with
+                    | Ok c -> Ok (formatCompartmentLine c)
+                    | Err e -> Err e
+
+        | "set_net" ->
+            // args: id off|full|allowlist:a,b
+            if args.Length <> 2 then Err "expected id policy"
+            else
+                match parseNetPolicyArg args.[1] with
+                | Err e -> Err e
+                | Ok policy ->
+                    match setNetPolicy store args.[0] policy with
+                    | Ok c -> Ok (formatCompartmentLine c)
+                    | Err e -> Err e
+
+        | "set_marking" ->
+            // args: id label accentRgb forceSsd
+            if args.Length <> 4 then Err "expected id label accentRgb forceSsd"
+            else
+                match parseHexRgb args.[2] with
+                | Err e -> Err e
+                | Ok rgb ->
+                    match parseBoolStrict args.[3] with
+                    | Err e -> Err e
+                    | Ok forceSsd ->
+                        match setMarking store args.[0] args.[1] rgb forceSsd with
+                        | Ok c -> Ok (formatCompartmentLine c)
+                        | Err e -> Err e
+
+        | "grant_vfs" ->
+            // args: id tag path ro|rw
+            if args.Length <> 4 then Err "expected id tag path ro|rw"
+            else
+                match parseRoFlag args.[3] with
+                | Err e -> Err e
+                | Ok ro ->
+                    match grantVfs store args.[0] args.[1] args.[2] ro with
+                    | Ok c -> Ok (formatCompartmentLine c)
+                    | Err e -> Err e
+
+        | "revoke_vfs" ->
+            // args: id tag
+            if args.Length <> 2 then Err "expected id tag"
+            else
+                match revokeVfs store args.[0] args.[1] with
+                | Ok c -> Ok (formatCompartmentLine c)
+                | Err e -> Err e
+
+        | "list_toolchains" ->
+            let items = store.Toolchains
+            let lines = Array.create items.Length ""
+            for i = 0 to items.Length - 1 do
+                lines.[i] <- formatToolchainLine items.[i]
+            Ok (joinWith "\n" lines)
+
+        | "list_flatpaks" ->
+            let items = store.Flatpaks
+            let lines = Array.create items.Length ""
+            for i = 0 to items.Length - 1 do
+                lines.[i] <- formatFlatpakLine items.[i]
+            Ok (joinWith "\n" lines)
+
+        | "launch_flatpak" ->
+            // args: appId [profileId]
+            if args.Length < 1 || args.Length > 2 then Err "expected appId [profileId]"
+            else
+                let profileId = if args.Length = 2 then args.[1] else "default"
+                launchFlatpak store args.[0] profileId
+
+        | "new_flatpak_profile" ->
+            // args: appId profileId displayName
+            if args.Length <> 3 then Err "expected appId profileId displayName"
+            else
+                match newFlatpakProfile store args.[0] args.[1] args.[2] with
+                | Ok p -> Ok ("profile_created\t" + args.[0] + "\t" + p.ProfileId + "\t" + p.DisplayName)
+                | Err e -> Err e
+
+        | "reset_flatpak_profile" ->
+            // args: appId profileId
+            if args.Length <> 2 then Err "expected appId profileId"
+            else
+                match resetFlatpakProfile store args.[0] args.[1] with
+                | Ok p -> Ok ("profile_reset\t" + args.[0] + "\t" + p.ProfileId)
+                | Err e -> Err e
+
+        | "sync_nix_closures" ->
+            // args: [] or [toolchainsCsv]
+            let ids =
+                if args.Length = 0 || (args.Length = 1 && (args.[0] = "" || args.[0] = "all")) then [||]
+                elif args.Length = 1 then parseCsvList args.[0]
+                else args
+            match syncNixClosures store ids with
+            | Ok synced ->
+                Ok ("synced\t" + intToDecimal synced.Length + "\t"
+                    + (if synced.Length = 0 then "-" else joinWith "," synced))
+            | Err e -> Err e
+
+        | _ -> Err "unknown command"
+
+// Parse a single RPC line (tab-delimited preferred so labels may contain spaces;
+// falls back to single-space splitting when no tab is present).
+// Rejects all control chars < 0x20 (except '\t' field separator) and DEL >= 0x7F.
+let dispatch (store: Store) (line: string) : LrResult<string> =
+    if line.Length = 0 || line.Length > 1024 then Err "invalid command"
+    else
+        let mutable hasTab = false
+        let mutable badChar = false
+        let mutable i = 0
+        while not badChar && i < line.Length do
+            let c = int line.[i]
+            if c = 9 then hasTab <- true
+            elif c < 32 || c >= 127 then badChar <- true
+            i <- i + 1
+        if badChar then Err "invalid control character"
+        else
+            let rawParts =
+                if hasTab then splitOnChar line '\t'
+                else splitOnChar line ' '
+            if rawParts.Length = 0 || rawParts.[0].Length = 0 then Err "invalid command"
+            else
+                let op = rawParts.[0]
+                let args =
+                    if rawParts.Length = 1 then [||]
+                    else Array.sub rawParts 1 (rawParts.Length - 1)
+                dispatchArgs store op args
+
+#if !HOST_TEST
+// ============================================================================
+// CapRpc "LinuxRun/1" Service Factory
+// ============================================================================
+
+let private rpcErr (msg: string) : CapRpc.Value =
+    if startsWith msg "cannot " || startsWith msg "co-kernel" || msg = "force_ssd cannot be disabled" then
+        CapRpc.Error CapRpc.denied
+    elif msg = "unknown command" then
+        CapRpc.Error CapRpc.unknown
+    else
+        CapRpc.Error CapRpc.badType
+
+let private runTextArg (store: Store) (allowMutate: bool) (op: string) (arg: CapRpc.Value) : CapRpc.Value =
+    if not allowMutate then CapRpc.Error CapRpc.denied
+    else
+        match arg with
+        | CapRpc.Text payload ->
+            let fullLine = if payload.Length = 0 then op else op + "\t" + payload
+            match dispatch store fullLine with
+            | Ok raw -> CapRpc.Text (clampRpcText raw)
+            | Err e -> rpcErr e
+        | _ -> CapRpc.Error CapRpc.badType
+
+let createService (store: Store) (allowMutate: bool) : CapRpc.Value =
+    CapRpc.service "LinuxRun/1" [|
+        CapRpc.methodOf 2 "list" CapRpc.emptyKind CapRpc.textKind (fun _ ->
+            match dispatchArgs store "list" [||] with
+            | Ok raw -> CapRpc.Text (clampRpcText raw)
+            | Err e -> rpcErr e)
+        CapRpc.methodOf 3 "create_persistent" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "create_persistent")
+        CapRpc.methodOf 4 "create_ephemeral" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "create_ephemeral")
+        CapRpc.methodOf 5 "start" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "start")
+        CapRpc.methodOf 6 "stop" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "stop")
+        CapRpc.methodOf 7 "rollback" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "rollback")
+        CapRpc.methodOf 8 "delete" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "delete")
+        CapRpc.methodOf 9 "set_toolchains" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "set_toolchains")
+        CapRpc.methodOf 10 "set_net" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "set_net")
+        CapRpc.methodOf 11 "set_marking" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "set_marking")
+        CapRpc.methodOf 12 "grant_vfs" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "grant_vfs")
+        CapRpc.methodOf 13 "revoke_vfs" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "revoke_vfs")
+        CapRpc.methodOf 14 "list_toolchains" CapRpc.emptyKind CapRpc.textKind (fun _ ->
+            match dispatchArgs store "list_toolchains" [||] with
+            | Ok raw -> CapRpc.Text (clampRpcText raw)
+            | Err e -> rpcErr e)
+        CapRpc.methodOf 15 "list_flatpaks" CapRpc.emptyKind CapRpc.textKind (fun _ ->
+            match dispatchArgs store "list_flatpaks" [||] with
+            | Ok raw -> CapRpc.Text (clampRpcText raw)
+            | Err e -> rpcErr e)
+        CapRpc.methodOf 16 "launch_flatpak" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "launch_flatpak")
+        CapRpc.methodOf 17 "new_flatpak_profile" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "new_flatpak_profile")
+        CapRpc.methodOf 18 "reset_flatpak_profile" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "reset_flatpak_profile")
+        CapRpc.methodOf 19 "sync_nix_closures" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "sync_nix_closures")
+    |]
+#endif
