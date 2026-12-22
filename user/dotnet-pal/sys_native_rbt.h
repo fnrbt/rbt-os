@@ -155,9 +155,9 @@ int PalVirtualFree(void *lpAddress, size_t dwSize);
  * Zero ambient paths, zero POSIX open("/..."), zero ambient sockets/DNS.
  * Ungranted/zero-handle/insufficient-right capabilities return -1 with RBT_EPERM;
  * invalid arguments or traversal/absolute paths fail deterministically;
- * granted PalVfs* calls route through RBT_SYS_VFS_* (0x1014..0x101C) backed by
- * os/vfs_scope.fs; granted PalNet* calls still return -1 with RBT_ENOSYS until
- * ring-0 netsvc IPC binding.
+ * granted PalVfs* calls route through RBT_SYS_VFS_* (0x1014..0x101D) backed by
+ * os/vfs_scope.fs (PalVfsTruncate still returns RBT_ENOSYS); granted PalNet*
+ * calls still return -1 with RBT_ENOSYS until ring-0 netsvc IPC binding.
  */
 pal_fd_t PalVfsOpen(const pal_vfs_cap_t *cap, const char *rel_path, uint32_t open_rights);
 int64_t PalVfsRead(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t offset, void *dst, size_t len);

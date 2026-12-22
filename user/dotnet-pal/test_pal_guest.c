@@ -618,7 +618,7 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     }
 
     /* 9. Bounded capability log write via PalWriteLog (reject zero cap, emit verified message). */
-    static const char log_msg[] = "dotnet-pal W7: VfsScope quota ENOMEM, grandchild cascade revoke, dual OK\n";
+    static const char log_msg[] = "dotnet-pal W9: VfsScope rename (0x101D), quota ENOMEM, cascade revoke, dual OK\n";
     if (PalWriteLog(0ULL, log_msg, 4U) != -1 || *rbt_pal_errno() != RBT_EPERM) {
         rbt_pal_exit(37);
     }
@@ -935,9 +935,10 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_exit(129);
     }
 
-    /* W8: PalVfsRename wrapper contract (VfsScope lacks rename -> RBT_ENOSYS on valid caps). */
+    /* W9: PalVfsRename + RBT_SYS_VFS_RENAME (0x101D) validation & real file rename tests. */
     static const char bad_ctrl_cstr[] = { 'a', '\n', 'b', '\0' };
     static const char bad_del_cstr[] = { 'a', 0x7F, 'b', '\0' };
+    static const char dup_body[] = "dup-keep";
     char name56[57];
     char path56[63];
     char path57[64];
@@ -967,11 +968,89 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         PalVfsRename(&vfs_rw, bad_ctrl_cstr, "c") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsRename(&vfs_rw, bad_del_cstr, "c") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
         PalVfsRename(&vfs_rw, path57, "c") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
-        PalVfsRename(&vfs_rw, "docs/readme.txt", "docs/moved.txt") != -1 ||
-        *rbt_pal_errno() != RBT_ENOSYS ||
-        PalVfsRename(&vfs_wo, "a.txt", "b.txt") != -1 ||
-        *rbt_pal_errno() != RBT_ENOSYS) {
+        PalVfsRename(&vfs_rw, "docs/.", "docs/x") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        PalVfsRename(&vfs_rw, "docs/", "docs/x") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        PalVfsRename(&vfs_rw, "docs//a", "docs/x") != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        /* Direct ring-0 syscall validation for bad cap, traversal, and malformed paths. */
+        rbt_pal_vfs_rename(0x99ULL, "a", 1U, "b", 1U) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, "/etc/a", 6U, "b", 1U) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, "a", 1U, "/tmp/b", 6U) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, "../a", 4U, "b", 1U) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, "a", 1U, "sub/../b", 8U) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, "", 0U, "b", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, "a", 1U, "", 0U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, "a\\b", 3U, "c", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, bad_ctrl_cstr, 3U, "c", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, bad_del_cstr, 3U, "c", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CAP_DEFAULT, path57, 63U, "c", 1U) != -1 || *rbt_pal_errno() != RBT_EINVAL) {
         rbt_pal_exit(143);
+    }
+    /* Same-directory rename: old path ENOENT, new path preserves size and bytes. */
+    if (PalVfsRename(&vfs_rw, "docs/readme.txt", "docs/moved.txt") != 0 ||
+        PalVfsStat(&vfs_ro, "docs/readme.txt", &vfs_st) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsOpen(&vfs_ro, "docs/readme.txt", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsStat(&vfs_ro, "docs/moved.txt", &vfs_st) != 0 ||
+        vfs_st.is_dir != 0U || vfs_st.size != 8LL) {
+        rbt_pal_exit(150);
+    }
+    pal_fd_t rm_fd = PalVfsOpen(&vfs_ro, "docs/moved.txt", PAL_VFS_RIGHT_READ);
+    for (size_t i = 0; i < sizeof(io_buf); i++) {
+        io_buf[i] = 0U;
+    }
+    if (rm_fd <= 0 ||
+        PalVfsRead(&vfs_ro, rm_fd, 0ULL, io_buf, sizeof(io_buf)) != 8 ||
+        !pal_bytes_eq(io_buf, "doc-body", 8U) ||
+        PalVfsClose(&vfs_ro, rm_fd) != 0) {
+        rbt_pal_exit(150);
+    }
+    /* Cross-directory rename: old path ENOENT, new path preserves data. */
+    if (PalVfsRename(&vfs_rw, "docs/moved.txt", "empty/relocated.txt") != 0 ||
+        PalVfsStat(&vfs_ro, "docs/moved.txt", &vfs_st) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsStat(&vfs_ro, "empty/relocated.txt", &vfs_st) != 0 ||
+        vfs_st.is_dir != 0U || vfs_st.size != 8LL) {
+        rbt_pal_exit(151);
+    }
+    rm_fd = PalVfsOpen(&vfs_ro, "empty/relocated.txt", PAL_VFS_RIGHT_READ);
+    for (size_t i = 0; i < sizeof(io_buf); i++) {
+        io_buf[i] = 0U;
+    }
+    if (rm_fd <= 0 ||
+        PalVfsRead(&vfs_ro, rm_fd, 0ULL, io_buf, sizeof(io_buf)) != 8 ||
+        !pal_bytes_eq(io_buf, "doc-body", 8U) ||
+        PalVfsClose(&vfs_ro, rm_fd) != 0) {
+        rbt_pal_exit(151);
+    }
+    /* Duplicate destination, self-rename, missing source/parent, and directory rename rejections. */
+    pal_fd_t dup_fd = PalVfsOpen(&vfs_rw, "docs/dup.txt", PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE);
+    if (dup_fd <= 0 ||
+        PalVfsWrite(&vfs_rw, dup_fd, 0ULL, dup_body, 8U) != 8 ||
+        PalVfsClose(&vfs_rw, dup_fd) != 0 ||
+        PalVfsRename(&vfs_rw, "empty/relocated.txt", "docs/dup.txt") != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsRename(&vfs_rw, "docs/dup.txt", "docs/dup.txt") != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsRename(&vfs_rw, "docs/missing.txt", "docs/nope.txt") != -1 || *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsRename(&vfs_rw, "empty/relocated.txt", "nodir/x.txt") != -1 || *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsRename(&vfs_rw, "empty", "docs/empty2") != -1 || *rbt_pal_errno() != RBT_EINVAL) {
+        rbt_pal_exit(152);
+    }
+    /* Write-only cap rename succeeds, both files preserved intact, then restore docs/readme.txt. */
+    if (PalVfsRename(&vfs_wo, "docs/dup.txt", "docs/dup2.txt") != 0 ||
+        PalVfsStat(&vfs_ro, "docs/dup.txt", &vfs_st) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsStat(&vfs_ro, "docs/dup2.txt", &vfs_st) != 0 || vfs_st.size != 8LL) {
+        rbt_pal_exit(153);
+    }
+    dup_fd = PalVfsOpen(&vfs_ro, "docs/dup2.txt", PAL_VFS_RIGHT_READ);
+    for (size_t i = 0; i < sizeof(io_buf); i++) {
+        io_buf[i] = 0U;
+    }
+    if (dup_fd <= 0 ||
+        PalVfsRead(&vfs_ro, dup_fd, 0ULL, io_buf, sizeof(io_buf)) != 8 ||
+        !pal_bytes_eq(io_buf, "dup-keep", 8U) ||
+        PalVfsClose(&vfs_ro, dup_fd) != 0 ||
+        PalVfsUnlink(&vfs_rw, "docs/dup2.txt") != 0 ||
+        PalVfsRename(&vfs_rw, "empty/relocated.txt", "docs/readme.txt") != 0 ||
+        PalVfsStat(&vfs_ro, "empty/relocated.txt", &vfs_st) != -1 || *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsStat(&vfs_ro, "docs/readme.txt", &vfs_st) != 0 || vfs_st.size != 8LL) {
+        rbt_pal_exit(153);
     }
 
     /* W8: PalVfsTruncate wrapper contract (RBT_ENOSYS on valid granted caps). */
@@ -1262,7 +1341,7 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     if (PalVfsRevoke(&vfs_child_rw) != 0 || rbt_pal_vfs_revoke(RBT_PAL_VFS_CHILD_CAP_DEFAULT) != 0) {
         rbt_pal_exit(133);
     }
-    /* All 7 VFS ops on revoked child cap must return -RBT_EREVOKED. */
+    /* All 8 VFS ops on revoked child cap must return -RBT_EREVOKED. */
     if (rbt_pal_vfs_open(RBT_PAL_VFS_CHILD_CAP_DEFAULT, "nested/c.txt", 12U, RBT_VFS_RIGHT_READ) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED ||
         rbt_pal_vfs_read(RBT_PAL_VFS_CHILD_CAP_DEFAULT, cfd, 0ULL, io_buf, 8U) != -1 ||
@@ -1276,10 +1355,12 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_vfs_mkdir(RBT_PAL_VFS_CHILD_CAP_DEFAULT, "after", 5U) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED ||
         rbt_pal_vfs_list(RBT_PAL_VFS_CHILD_CAP_DEFAULT, "", 0U, raw_entries, 2U, &dir_total) != -1 ||
+        *rbt_pal_errno() != RBT_EREVOKED ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_CHILD_CAP_DEFAULT, "nested/c.txt", 12U, "nested/c2.txt", 13U) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED) {
         rbt_pal_exit(134);
     }
-    /* W7: Cascade revocation: all 7 VFS ops on grandchild cap (5) must return -RBT_EREVOKED. */
+    /* W7/W9: Cascade revocation: all 8 VFS ops on grandchild cap (5) must return -RBT_EREVOKED. */
     if (rbt_pal_vfs_open(RBT_PAL_VFS_GC_CAP_DEFAULT, "q.txt", 5U, RBT_VFS_RIGHT_READ) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED ||
         rbt_pal_vfs_read(RBT_PAL_VFS_GC_CAP_DEFAULT, gfd, 0ULL, io_buf, 8U) != -1 ||
@@ -1293,6 +1374,8 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_vfs_mkdir(RBT_PAL_VFS_GC_CAP_DEFAULT, "after", 5U) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED ||
         rbt_pal_vfs_list(RBT_PAL_VFS_GC_CAP_DEFAULT, "", 0U, raw_entries, 2U, &dir_total) != -1 ||
+        *rbt_pal_errno() != RBT_EREVOKED ||
+        rbt_pal_vfs_rename(RBT_PAL_VFS_GC_CAP_DEFAULT, "q.txt", 5U, "q2.txt", 6U) != -1 ||
         *rbt_pal_errno() != RBT_EREVOKED) {
         rbt_pal_exit(141);
     }
@@ -1312,7 +1395,12 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     for (size_t i = 0; i < sizeof(io_buf); i++) {
         io_buf[i] = 0U;
     }
-    pal_fd_t rfd = PalVfsOpen(&vfs_ro, "sub/nested/c.txt", PAL_VFS_RIGHT_READ);
+    /* W9: Root cap (3) can also rename inside revoked child's subtree, then clean up. */
+    if (PalVfsRename(&vfs_rw, "sub/nested/c.txt", "sub/nested/c_renamed.txt") != 0 ||
+        PalVfsStat(&vfs_ro, "sub/nested/c.txt", &vfs_st) != -1 || *rbt_pal_errno() != RBT_ENOENT) {
+        rbt_pal_exit(154);
+    }
+    pal_fd_t rfd = PalVfsOpen(&vfs_ro, "sub/nested/c_renamed.txt", PAL_VFS_RIGHT_READ);
     if (rfd <= 0 ||
         PalVfsRead(&vfs_ro, rfd, 0ULL, io_buf, sizeof(io_buf)) != 8 ||
         !pal_bytes_eq(io_buf, "child-ok", 8U) ||
@@ -1320,7 +1408,7 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         PalVfsUnlink(&vfs_rw, "sub/gc/q.txt") != 0 ||
         PalVfsUnlink(&vfs_rw, "sub/gc/d1") != 0 ||
         PalVfsUnlink(&vfs_rw, "sub/gc") != 0 ||
-        PalVfsUnlink(&vfs_rw, "sub/nested/c.txt") != 0 ||
+        PalVfsUnlink(&vfs_rw, "sub/nested/c_renamed.txt") != 0 ||
         PalVfsUnlink(&vfs_rw, "sub/nested") != 0 ||
         PalVfsUnlink(&vfs_rw, "docs/readme.txt") != 0 ||
         PalVfsUnlink(&vfs_rw, "docs") != 0 ||
