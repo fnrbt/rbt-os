@@ -6082,111 +6082,26 @@ let cabiLowerTuple (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (elems: CabiTy
 // (zero host recursion; strict bounds, alignment, UTF-8, scalar, flag checks)
 // ============================================================================
 
-/// Returns true if `ty` contains any `string` or `list<T>` anywhere inside it
-/// (requiring linear `memory` and, on lower, `cabi_realloc`). Iterative.
-let cabiNeedsMem (ty: CabiType) : bool =
-    let maxW = maxCabiDepth * 32 + 16
-    let work = Array.zeroCreate<CabiType> maxW
-    let depths = Array.zeroCreate<int> maxW
-    let mutable wp = 0
-    let mutable found = false
-    work.[0] <- ty
-    depths.[0] <- 0
-    wp <- 1
-    while wp > 0 && not found do
-        wp <- wp - 1
-        let t = work.[wp]
-        let d = depths.[wp]
-        if d > maxCabiDepth then found <- true
-        else
-            match t with
-            | CabiString | CabiList _ -> found <- true
-            | CabiOption inner ->
-                if wp < maxW then work.[wp] <- inner; depths.[wp] <- d + 1; wp <- wp + 1
-            | CabiResult (okT, errT) ->
-                match okT with
-                | Some ot when wp < maxW -> work.[wp] <- ot; depths.[wp] <- d + 1; wp <- wp + 1
-                | _ -> ()
-                match errT with
-                | Some et when wp < maxW -> work.[wp] <- et; depths.[wp] <- d + 1; wp <- wp + 1
-                | _ -> ()
-            | CabiTuple elems ->
-                for i = 0 to elems.Length - 1 do
-                    if wp < maxW then work.[wp] <- elems.[i]; depths.[wp] <- d + 1; wp <- wp + 1
-            | CabiRecord fields ->
-                for i = 0 to fields.Length - 1 do
-                    if wp < maxW then work.[wp] <- fields.[i].Ty; depths.[wp] <- d + 1; wp <- wp + 1
-            | CabiVariant cases ->
-                for i = 0 to cases.Length - 1 do
-                    match cases.[i].Payload with
-                    | Some pt when wp < maxW -> work.[wp] <- pt; depths.[wp] <- d + 1; wp <- wp + 1
-                    | _ -> ()
-            | _ -> ()
-    found
+type private CabiTypeScan =
+    | CtsType of ty: CabiType * depth: int
+    | CtsVariant of cases: CabiCase[] * nextIdx: int * depth: int
 
-/// Returns true if `ty` contains any `own<T>` or `borrow<T>` handle anywhere inside it
-/// (requiring typed bridge handle transfer / scoped borrow tracking). Iterative.
-let cabiHasHandle (ty: CabiType) : bool =
-    let maxW = maxCabiDepth * 32 + 16
-    let work = Array.zeroCreate<CabiType> maxW
-    let depths = Array.zeroCreate<int> maxW
-    let mutable wp = 0
-    let mutable found = false
-    work.[0] <- ty
-    depths.[0] <- 0
-    wp <- 1
-    while wp > 0 && not found do
-        wp <- wp - 1
-        let t = work.[wp]
-        let d = depths.[wp]
-        if d > maxCabiDepth then found <- true
-        else
-            match t with
-            | CabiOwn _ | CabiBorrow _ -> found <- true
-            | CabiList inner ->
-                if wp < maxW then work.[wp] <- inner; depths.[wp] <- d + 1; wp <- wp + 1
-            | CabiOption inner ->
-                if wp < maxW then work.[wp] <- inner; depths.[wp] <- d + 1; wp <- wp + 1
-            | CabiResult (okT, errT) ->
-                match okT with
-                | Some ot when wp < maxW -> work.[wp] <- ot; depths.[wp] <- d + 1; wp <- wp + 1
-                | _ -> ()
-                match errT with
-                | Some et when wp < maxW -> work.[wp] <- et; depths.[wp] <- d + 1; wp <- wp + 1
-                | _ -> ()
-            | CabiTuple elems ->
-                for i = 0 to elems.Length - 1 do
-                    if wp < maxW then work.[wp] <- elems.[i]; depths.[wp] <- d + 1; wp <- wp + 1
-            | CabiRecord fields ->
-                for i = 0 to fields.Length - 1 do
-                    if wp < maxW then work.[wp] <- fields.[i].Ty; depths.[wp] <- d + 1; wp <- wp + 1
-            | CabiVariant cases ->
-                for i = 0 to cases.Length - 1 do
-                    match cases.[i].Payload with
-                    | Some pt when wp < maxW -> work.[wp] <- pt; depths.[wp] <- d + 1; wp <- wp + 1
-                    | _ -> ()
-            | _ -> ()
-    found
-
-type private BorrowScan =
-    | BsType of ty: CabiType * depth: int
-    | BsVariant of cases: CabiCase[] * nextIdx: int * depth: int
-
-/// Returns true if `ty` contains any `borrow<T>` handle anywhere inside it.
+/// Iterative O(depth) scanner over `CabiType`.
+/// `mode`: 0 = `cabiNeedsMem`, 1 = `cabiHasHandle`, 2 = `cabiHasBorrow`.
 /// Fails closed by returning true on depth or work-stack overflow. Uses an index
 /// cursor for `CabiVariant` so large variants up to `maxCabiVariantCases` scan
-/// in O(depth) stack space without false-positive overflow. Iterative.
-let cabiHasBorrow (ty: CabiType) : bool =
+/// in O(depth) stack space without truncation or false-positive overflow.
+let private cabiTypeScanAny (mode: int) (ty: CabiType) : bool =
     let maxW = maxCabiDepth * 32 + 16
-    let work = Array.zeroCreate<BorrowScan> maxW
+    let work = Array.zeroCreate<CabiTypeScan> maxW
     let mutable wp = 0
     let mutable found = false
-    work.[0] <- BsType (ty, 0)
+    work.[0] <- CtsType (ty, 0)
     wp <- 1
     while wp > 0 && not found do
         wp <- wp - 1
         match work.[wp] with
-        | BsVariant (cases, startIdx, d) ->
+        | CtsVariant (cases, startIdx, d) ->
             let mutable ni = startIdx
             while ni < cases.Length && cases.[ni].Payload.IsNone do
                 ni <- ni + 1
@@ -6194,48 +6109,70 @@ let cabiHasBorrow (ty: CabiType) : bool =
                 if wp + 2 > maxW then found <- true
                 else
                     if ni + 1 < cases.Length then
-                        work.[wp] <- BsVariant (cases, ni + 1, d); wp <- wp + 1
+                        work.[wp] <- CtsVariant (cases, ni + 1, d); wp <- wp + 1
                     match cases.[ni].Payload with
-                    | Some pt -> work.[wp] <- BsType (pt, d + 1); wp <- wp + 1
+                    | Some pt -> work.[wp] <- CtsType (pt, d + 1); wp <- wp + 1
                     | None -> ()
-        | BsType (t, d) ->
+        | CtsType (t, d) ->
             if d > maxCabiDepth then found <- true
             else
                 match t with
-                | CabiBorrow _ -> found <- true
+                | CabiString ->
+                    if mode = 0 then found <- true
+                | CabiOwn _ ->
+                    if mode = 1 then found <- true
+                | CabiBorrow _ ->
+                    if mode = 1 || mode = 2 then found <- true
                 | CabiList inner ->
-                    if wp >= maxW then found <- true
-                    else work.[wp] <- BsType (inner, d + 1); wp <- wp + 1
+                    if mode = 0 then found <- true
+                    elif wp >= maxW then found <- true
+                    else work.[wp] <- CtsType (inner, d + 1); wp <- wp + 1
                 | CabiOption inner ->
                     if wp >= maxW then found <- true
-                    else work.[wp] <- BsType (inner, d + 1); wp <- wp + 1
+                    else work.[wp] <- CtsType (inner, d + 1); wp <- wp + 1
                 | CabiResult (okT, errT) ->
                     match okT with
                     | Some ot ->
                         if wp >= maxW then found <- true
-                        else work.[wp] <- BsType (ot, d + 1); wp <- wp + 1
+                        else work.[wp] <- CtsType (ot, d + 1); wp <- wp + 1
                     | None -> ()
                     match errT with
                     | Some et ->
                         if not found then
                             if wp >= maxW then found <- true
-                            else work.[wp] <- BsType (et, d + 1); wp <- wp + 1
+                            else work.[wp] <- CtsType (et, d + 1); wp <- wp + 1
                     | None -> ()
                 | CabiTuple elems ->
                     for i = 0 to elems.Length - 1 do
                         if not found then
                             if wp >= maxW then found <- true
-                            else work.[wp] <- BsType (elems.[i], d + 1); wp <- wp + 1
+                            else work.[wp] <- CtsType (elems.[i], d + 1); wp <- wp + 1
                 | CabiRecord fields ->
                     for i = 0 to fields.Length - 1 do
                         if not found then
                             if wp >= maxW then found <- true
-                            else work.[wp] <- BsType (fields.[i].Ty, d + 1); wp <- wp + 1
+                            else work.[wp] <- CtsType (fields.[i].Ty, d + 1); wp <- wp + 1
                 | CabiVariant cases ->
                     if wp >= maxW then found <- true
-                    else work.[wp] <- BsVariant (cases, 0, d); wp <- wp + 1
+                    else work.[wp] <- CtsVariant (cases, 0, d); wp <- wp + 1
                 | _ -> ()
     found
+
+/// Returns true if `ty` contains any `string` or `list<T>` anywhere inside it
+/// (requiring linear `memory` and, on lower, `cabi_realloc`). Fails closed on
+/// depth or work-stack overflow; scans `CabiVariant` in O(depth) stack space.
+let cabiNeedsMem (ty: CabiType) : bool = cabiTypeScanAny 0 ty
+
+/// Returns true if `ty` contains any `own<T>` or `borrow<T>` handle anywhere inside it
+/// (requiring typed bridge handle transfer / scoped borrow tracking). Fails closed on
+/// depth or work-stack overflow; scans `CabiVariant` in O(depth) stack space.
+let cabiHasHandle (ty: CabiType) : bool = cabiTypeScanAny 1 ty
+
+/// Returns true if `ty` contains any `borrow<T>` handle anywhere inside it.
+/// Fails closed by returning true on depth or work-stack overflow. Uses an index
+/// cursor for `CabiVariant` so large variants up to `maxCabiVariantCases` scan
+/// in O(depth) stack space without false-positive overflow. Iterative.
+let cabiHasBorrow (ty: CabiType) : bool = cabiTypeScanAny 2 ty
 
 type private FlatWork =
     | FwType of ty: CabiType * depth: int
@@ -8728,6 +8665,11 @@ let private transferHandlesInValueWithUndo
                         else
                             work.[wp] <- HxtWrapResultErr; wp <- wp + 1
                             work.[wp] <- HxtVisit (errT, ev, d + 1); wp <- wp + 1
+                    | CabiResult (Some _, _), CValResultOk None
+                    | CabiResult (_, Some _), CValResultErr None
+                    | CabiResult (None, _), CValResultOk (Some _)
+                    | CabiResult (_, None), CValResultErr (Some _) ->
+                        err <- Some Inval
                     | CabiList elem, CValList elems ->
                         if elems.Length > maxListElems || wp + 1 + elems.Length > maxCabiWorkItems then err <- Some NoSpc
                         elif elems.Length = 0 then
@@ -9453,6 +9395,39 @@ let instantiateComponent
                 let mutable rootResult : LinkedComponent option = None
                 let mutable linkErr : WasiErrno option = None
 
+                let coreFuncTypeOpt (instCnt: int) (wIdx: int) (fIdx: int) : WasmFuncType option =
+                    if wIdx < 0 || wIdx >= instCnt || fIdx < 0 then None
+                    else
+                        let tMod = wasmInsts.[wIdx].Mod
+                        if fIdx < tMod.Imports.Length then
+                            let ti = tMod.Imports.[fIdx].TypeIdx
+                            if ti >= 0 && ti < tMod.Types.Length then Some tMod.Types.[ti]
+                            else None
+                        else
+                            let localIdx = fIdx - tMod.Imports.Length
+                            if localIdx >= 0 && localIdx < tMod.FuncTypeIdxs.Length then
+                                let ti = tMod.FuncTypeIdxs.[localIdx]
+                                if ti >= 0 && ti < tMod.Types.Length then Some tMod.Types.[ti]
+                                else None
+                            else None
+
+                let validateCompFuncLiftSig (instCnt: int) (wIdx: int) (fIdx: int) (lSigOpt: CompFuncSig option) (expectedSigOpt: CompFuncSig option) : bool =
+                    let effSig = if expectedSigOpt.IsSome then expectedSigOpt else lSigOpt
+                    let coreOk =
+                        match effSig with
+                        | None -> true
+                        | Some fs ->
+                            match coreFuncTypeOpt instCnt wIdx fIdx with
+                            | Some ct -> wasmTypesMatch (expectedCoreSig fs false) ct
+                            | None -> false
+                    let pairOk =
+                        match expectedSigOpt, lSigOpt with
+                        | Some eFs, Some lFs ->
+                            wasmTypesMatch (expectedCoreSig eFs false) (expectedCoreSig lFs false)
+                            && wasmTypesMatch (expectedCoreSig eFs true) (expectedCoreSig lFs true)
+                        | _ -> true
+                    coreOk && pairOk
+
                 let resolveCoreFuncToTarget (fr: LinkFrame) (cfIdx: int) : WasiResult<struct (int * int * bool)> =
                     if cfIdx < 0 || cfIdx >= fr.CoreFuncCnt then Err Inval
                     else
@@ -9516,6 +9491,8 @@ let instantiateComponent
                         elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then Err Inval
                         else Ok (BindCoreFunc (wIdx, fIdx, false))
                     | LCoreFuncLowered (LCompFuncLift (wIdx, fIdx, prOpt, sigOpt, calleeMem, calleeRealloc), callerMem, callerRealloc) ->
+                        if not (validateCompFuncLiftSig wasmInstCnt wIdx fIdx sigOpt sigOpt) then Err Inval
+                        else
                         match sigOpt with
                         | Some fs when fs.NeedsMarshal ->
                             let expTy = expectedCoreSig fs true
@@ -9542,11 +9519,11 @@ let instantiateComponent
                                 bridgeCnt <- bridgeCnt + 1
                                 Ok (BindTypedBridge bIdx)
                         | _ ->
-                            let tMod = wasmInsts.[wIdx].Mod
-                            let localIdx = fIdx - tMod.Imports.Length
-                            if localIdx < 0 || localIdx >= tMod.FuncTypeIdxs.Length then Err Inval
-                            elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then Err Inval
-                            else Ok (BindCoreFunc (wIdx, fIdx, true))
+                            match coreFuncTypeOpt wasmInstCnt wIdx fIdx with
+                            | None -> Err Inval
+                            | Some ct ->
+                                if not (wasmTypesMatch impType ct) then Err Inval
+                                else Ok (BindCoreFunc (wIdx, fIdx, true))
                     | LCoreFuncResourceOp (op, ownerId, resTypeId, dtor) ->
                         let sigOk =
                             match op with
@@ -9684,7 +9661,21 @@ let instantiateComponent
                                     else fr.CompInsts.[fr.CompInstCnt] <- ci; fr.CompInstCnt <- fr.CompInstCnt + 1
                                 | CompExtFunc, RbCompFunc cf ->
                                     if fr.CompFuncCnt >= fr.CompFuncs.Length then linkErr <- Some NoSpc
-                                    else fr.CompFuncs.[fr.CompFuncCnt] <- cf; fr.CompFuncCnt <- fr.CompFuncCnt + 1
+                                    else
+                                        let impSigOpt =
+                                            if imp.TypeIdx >= 0 && imp.TypeIdx < fr.CompTypeCnt then fr.CompTypes.[imp.TypeIdx].FuncSig
+                                            else None
+                                        match cf with
+                                        | LCompFuncLift (wIdx, fIdx, prOpt, lSigOpt, lMem, lRealloc) ->
+                                            if not (validateCompFuncLiftSig wasmInstCnt wIdx fIdx lSigOpt impSigOpt) then
+                                                linkErr <- Some Inval
+                                            else
+                                                let effSig = if lSigOpt.IsSome then lSigOpt else impSigOpt
+                                                fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt, effSig, lMem, lRealloc)
+                                                fr.CompFuncCnt <- fr.CompFuncCnt + 1
+                                        | _ ->
+                                            fr.CompFuncs.[fr.CompFuncCnt] <- cf
+                                            fr.CompFuncCnt <- fr.CompFuncCnt + 1
                                 | CompExtValue, RbCompVal v ->
                                     if fr.CompValueCnt >= fr.CompValues.Length then linkErr <- Some NoSpc
                                     else fr.CompValues.[fr.CompValueCnt] <- v; fr.CompValueCnt <- fr.CompValueCnt + 1
@@ -10157,14 +10148,7 @@ let instantiateComponent
                                             | Ok () ->
                                                 match fr.CoreFuncs.[coreFnIdx] with
                                                 | LCoreFuncExport (wIdx, fIdx) ->
-                                                    let tMod = wasmInsts.[wIdx].Mod
-                                                    let localIdx = fIdx - tMod.Imports.Length
-                                                    let sigOk =
-                                                        match sigOpt with
-                                                        | Some fs when localIdx >= 0 && localIdx < tMod.FuncTypeIdxs.Length ->
-                                                            wasmTypesMatch (expectedCoreSig fs false) tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]
-                                                        | _ -> true
-                                                    if not sigOk then linkErr <- Some Inval
+                                                    if not (validateCompFuncLiftSig wasmInstCnt wIdx fIdx None sigOpt) then linkErr <- Some Inval
                                                     else
                                                         fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt, sigOpt, memOpt, reallocOpt)
                                                         fr.CompFuncCnt <- fr.CompFuncCnt + 1
@@ -10175,6 +10159,7 @@ let instantiateComponent
                                                         | Some fs -> not fs.ResultHasBorrow
                                                         | None -> true
                                                     if not effBorrowOk then linkErr <- Some Inval
+                                                    elif not (validateCompFuncLiftSig wasmInstCnt wIdx fIdx lSig sigOpt) then linkErr <- Some Inval
                                                     else
                                                         let effMem = if memOpt.IsSome then memOpt else lMem
                                                         let effRealloc = if reallocOpt.IsSome then reallocOpt else lRealloc
@@ -10196,8 +10181,9 @@ let instantiateComponent
                                         let targetCf = fr.CompFuncs.[fnIdx]
                                         let optsOk =
                                             match targetCf with
-                                            | LCompFuncLift (_, _, _, Some fs, _, _) ->
-                                                if fs.ResultHasBorrow then Err Inval
+                                            | LCompFuncLift (wIdx, fIdx, _, Some fs, _, _) ->
+                                                if not (validateCompFuncLiftSig wasmInstCnt wIdx fIdx (Some fs) (Some fs)) then Err Inval
+                                                elif fs.ResultHasBorrow then Err Inval
                                                 elif fs.NeedsMarshal && (fs.ParamsNeedMem || fs.ResultNeedMem || fs.IsIndirectParams || fs.IsIndirectResult) && memOpt.IsNone then Err Inval
                                                 elif fs.NeedsMarshal && fs.ResultNeedMem && reallocOpt.IsNone then Err Inval
                                                 else Ok ()

@@ -5865,7 +5865,282 @@ let testWave8 () =
             && activeGuestResourceCount hVN = 0)
 
 // ============================================================================
-// 26. Built-in bootProbe ()
+// 26. Wave 9: O(depth) needsMem/hasHandle variant cursors, result None/Some
+//     mismatch rollback, and static CanonLower/CanonLift/Import sig checks
+// ============================================================================
+
+let testWave9 () =
+    // --- A. cabiNeedsMem & cabiHasHandle O(depth) CabiVariant index-cursor ---
+    let var300NoMemOrHandle =
+        CabiVariant (Array.init 300 (fun i -> { Name = sprintf "c%d" i; Payload = Some CabiU32 }))
+    let var300TailString =
+        CabiVariant (Array.init 300 (fun i -> { Name = sprintf "c%d" i; Payload = Some (if i = 299 then CabiString else CabiU32) }))
+    let var300TailList =
+        CabiVariant (Array.init 300 (fun i -> { Name = sprintf "c%d" i; Payload = Some (if i = 299 then CabiList CabiU32 else CabiU32) }))
+    let var300TailOwn =
+        CabiVariant (Array.init 300 (fun i -> { Name = sprintf "c%d" i; Payload = Some (if i = 299 then CabiOwn 1 else CabiU32) }))
+    let var300TailBorrow =
+        CabiVariant (Array.init 300 (fun i -> { Name = sprintf "c%d" i; Payload = Some (if i = 299 then CabiBorrow 1 else CabiU32) }))
+    let var300TailListOwn =
+        CabiVariant (Array.init 300 (fun i -> { Name = sprintf "c%d" i; Payload = Some (if i = 299 then CabiList (CabiOwn 1) else CabiU32) }))
+
+    check "w9-needs-mem-300-case-none-false" (not (cabiNeedsMem var300NoMemOrHandle))
+    check "w9-needs-mem-300-case-tail-string-true" (cabiNeedsMem var300TailString)
+    check "w9-needs-mem-300-case-tail-list-true" (cabiNeedsMem var300TailList)
+    check "w9-needs-mem-list-u32-true" (cabiNeedsMem (CabiList CabiU32))
+    check "w9-needs-mem-compounds-true" (
+        cabiNeedsMem CabiString
+        && cabiNeedsMem (CabiOption CabiString)
+        && cabiNeedsMem (CabiResult (Some CabiString, None))
+        && cabiNeedsMem (CabiResult (None, Some (CabiList CabiU8)))
+        && cabiNeedsMem (CabiTuple [| CabiU32; CabiString |])
+        && cabiNeedsMem (CabiRecord [| { Name = "x"; Ty = CabiList CabiU32 } |]))
+
+    check "w9-has-handle-300-case-none-false" (not (cabiHasHandle var300NoMemOrHandle))
+    check "w9-has-handle-300-case-tail-own-true" (cabiHasHandle var300TailOwn)
+    check "w9-has-handle-300-case-tail-borrow-true" (cabiHasHandle var300TailBorrow)
+    check "w9-has-handle-300-case-tail-list-own-true" (cabiHasHandle var300TailListOwn)
+    check "w9-has-handle-list-u32-false" (not (cabiHasHandle (CabiList CabiU32)))
+    check "w9-has-handle-compounds-true" (
+        cabiHasHandle (CabiOwn 1)
+        && cabiHasHandle (CabiBorrow 1)
+        && cabiHasHandle (CabiList (CabiOwn 1))
+        && cabiHasHandle (CabiOption (CabiBorrow 1))
+        && cabiHasHandle (CabiResult (Some (CabiOwn 1), Some CabiU32))
+        && cabiHasHandle (CabiResult (Some CabiU32, Some (CabiOwn 1)))
+        && cabiHasHandle (CabiTuple [| CabiU32; CabiOwn 1 |])
+        && cabiHasHandle (CabiRecord [| { Name = "h"; Ty = CabiBorrow 1 } |]))
+
+    let varMaxNoMemOrHandle =
+        CabiVariant (Array.init maxCabiVariantCases (fun i -> { Name = sprintf "k%d" i; Payload = Some CabiU32 }))
+    let varMaxTailString =
+        CabiVariant (Array.init maxCabiVariantCases (fun i ->
+            { Name = sprintf "k%d" i; Payload = Some (if i = maxCabiVariantCases - 1 then CabiString else CabiU32) }))
+    let varMaxTailOwn =
+        CabiVariant (Array.init maxCabiVariantCases (fun i ->
+            { Name = sprintf "k%d" i; Payload = Some (if i = maxCabiVariantCases - 1 then CabiOwn 1 else CabiU32) }))
+    check "w9-needs-mem-max-cases-no-false-overflow" (not (cabiNeedsMem varMaxNoMemOrHandle))
+    check "w9-needs-mem-max-cases-tail-string-true" (cabiNeedsMem varMaxTailString)
+    check "w9-has-handle-max-cases-no-false-overflow" (not (cabiHasHandle varMaxNoMemOrHandle))
+    check "w9-has-handle-max-cases-tail-own-true" (cabiHasHandle varMaxTailOwn)
+
+    let mutable deepScalarW9 = CabiU32
+    for _ = 1 to maxCabiDepth + 1 do
+        deepScalarW9 <- CabiOption deepScalarW9
+    check "w9-needs-mem-over-depth-fails-closed" (cabiNeedsMem deepScalarW9)
+    check "w9-has-handle-over-depth-fails-closed" (cabiHasHandle deepScalarW9)
+
+    // --- B. transferHandlesInValueWithUndo early rejection for result None/Some mismatches ---
+    let mkResMismatchComp (resTypeDef: byte[]) =
+        let logicMod =
+            buildWasm
+                [ funcType [ i32t ] []                                                // 0: drop
+                  funcType [ i32t ] [ i32t ]                                          // 1: new / rep
+                  funcType [ i32t; i32t; i32t ] [ i32t ] ]                            // 2: take(own, tag, payload) -> rep
+                [ impFunc "r" "drop" 0; impFunc "r" "new" 1; impFunc "r" "rep" 1 ]
+                [ 2 ] 0 0
+                [ expFunc "take" 3 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opLocalGet 0; opCall 2; opLocalSet 3
+                      opLocalGet 0; opCall 0
+                      opLocalGet 1;
+                      [| 0x04uy; 0x40uy |];
+                          opLocalGet 2;
+                          [| 0x04uy; 0x40uy |];
+                              opLocalGet 2; opCall 0;
+                          [| 0x0Buy |];
+                      [| 0x0Buy |]
+                      opLocalGet 3
+                  ]) ]
+                []
+        buildComponent [
+            compTypeSec [
+                compTypeResource i32t None                                            // type 0: R
+                [| 0x69uy; 0x00uy |]                                                  // type 1: own<R>
+                resTypeDef                                                            // type 2: result<..., ...>
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x01uy |]; wasmName "b"; [| 0x02uy; 0x00uy; 0x79uy |] ]
+            ]
+            compCanonSec [
+                compCanonResourceNew 0                                                // coreFunc 0
+                compCanonResourceDrop 0                                               // coreFunc 1
+                compCanonResourceRep 0                                                // coreFunc 2
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("drop", 0x00uy, 1); ("new", 0x00uy, 0); ("rep", 0x00uy, 2) ]
+            ]
+            compCoreModSec logicMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("r", 0) ] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 1 "take" ]                      // coreFunc 3
+            compCanonSec [ compCanonLift 3 [] 3 ]
+            compExportSec [ compExport false "take" 0x01uy 0 ]
+        ]
+
+    // result<own<R>, u32>
+    let hRM1 = createHost emptyCapabilities
+    match instantiateComponent hRM1 (mkResMismatchComp [| 0x6Auy; 0x01uy; 0x01uy; 0x01uy; 0x79uy |]) 20000 1 with
+    | Err e -> check (sprintf "w9-res-mismatch-inst1 (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hRM1 0 1 1111L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w9-xfer-res-ok-none-on-some-own-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultOk None |] 5000 = Err Inval
+            && guestResourceRep hRM1 0 1 liveH = Ok 1111L)
+        check "w9-xfer-res-err-none-on-some-u32-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultErr None |] 5000 = Err Inval
+            && guestResourceRep hRM1 0 1 liveH = Ok 1111L)
+        let payH = match guestResourceNew hRM1 0 1 2222L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w9-xfer-res-ok-some-own-positive" (
+            liveH > 0 && payH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultOk (Some (CValOwn payH)) |] 5000 = Ok (Some (CValU32 1111u))
+            && activeGuestResourceCount hRM1 = 1)
+        revokeAll hRM1
+        check "w9-xfer-res-ok-none-cleanup" (activeGuestResourceCount hRM1 = 0)
+
+    // result<u32, own<R>>
+    let hRM2 = createHost emptyCapabilities
+    match instantiateComponent hRM2 (mkResMismatchComp [| 0x6Auy; 0x01uy; 0x79uy; 0x01uy; 0x01uy |]) 20000 1 with
+    | Err e -> check (sprintf "w9-res-mismatch-inst2 (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hRM2 0 1 3333L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w9-xfer-res-ok-none-on-some-u32-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultOk None |] 5000 = Err Inval
+            && guestResourceRep hRM2 0 1 liveH = Ok 3333L)
+        check "w9-xfer-res-err-none-on-some-own-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultErr None |] 5000 = Err Inval
+            && guestResourceRep hRM2 0 1 liveH = Ok 3333L)
+        let payH = match guestResourceNew hRM2 0 1 4444L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w9-xfer-res-err-some-own-positive" (
+            liveH > 0 && payH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultErr (Some (CValOwn payH)) |] 5000 = Ok (Some (CValU32 3333u))
+            && activeGuestResourceCount hRM2 = 0)
+
+    // result<_, own<R>> and result<own<R>> (symmetric Some on None branch + valid None positive controls)
+    let hRM3 = createHost emptyCapabilities
+    match instantiateComponent hRM3 (mkResMismatchComp [| 0x6Auy; 0x00uy; 0x01uy; 0x01uy |]) 20000 1 with
+    | Err e -> check (sprintf "w9-res-mismatch-inst3 (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hRM3 0 1 5555L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w9-xfer-res-ok-some-on-none-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultOk (Some (CValU32 9u)) |] 5000 = Err Inval
+            && guestResourceRep hRM3 0 1 liveH = Ok 5555L)
+        check "w9-xfer-res-ok-none-on-none-positive" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultOk None |] 5000 = Ok (Some (CValU32 5555u))
+            && activeGuestResourceCount hRM3 = 0)
+
+    let hRM4 = createHost emptyCapabilities
+    match instantiateComponent hRM4 (mkResMismatchComp [| 0x6Auy; 0x01uy; 0x01uy; 0x00uy |]) 20000 1 with
+    | Err e -> check (sprintf "w9-res-mismatch-inst4 (%A)" e) false
+    | Ok lc ->
+        let liveH = match guestResourceNew hRM4 0 1 6666L ResDtorNone with Ok x -> x | Err _ -> -1
+        check "w9-xfer-res-err-some-on-none-rejected" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultErr (Some (CValU32 9u)) |] 5000 = Err Inval
+            && guestResourceRep hRM4 0 1 liveH = Ok 6666L)
+        check "w9-xfer-res-err-none-on-none-positive" (
+            liveH > 0
+            && callComponentExportTyped lc "take" [| CValOwn liveH; CValResultErr None |] 5000 = Ok (Some (CValU32 6666u))
+            && activeGuestResourceCount hRM4 = 0)
+
+    // --- C. Static wasmTypesMatch on CanonLower / CanonLift-over-Lowered / DeclImport ---
+    let mkReLiftComp (reLiftTypeDef: byte[] list) (reLiftTypeIdx: int) (withMemOpt: bool) =
+        let m =
+            if withMemOpt then
+                buildWasm [ funcType [ i32t ] [ i32t ] ] [] [ 0 ] 1 1
+                    [ expMem "memory" 0; expFunc "f" 0 ] [ codeBody [] (cat [ opLocalGet 0; opI32Const 1; opI32Add ]) ] []
+            else
+                buildWasm [ funcType [ i32t ] [ i32t ] ] [] [ 0 ] 0 0
+                    [ expFunc "f" 0 ] [ codeBody [] (cat [ opLocalGet 0; opI32Const 1; opI32Add ]) ] []
+        let aliasItems =
+            if withMemOpt then [ compAliasCoreExport 0x00uy 0 "f"; compAliasCoreExport 0x02uy 0 "memory" ]
+            else [ compAliasCoreExport 0x00uy 0 "f" ]
+        let liftOpts = if withMemOpt then [ compCanonOptMem 0 ] else []
+        buildComponent [
+            compCoreModSec m
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec aliasItems                                                   // coreFunc 0 (+ optional coreMem 0)
+            compTypeSec (
+                [ cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x79uy |] ] ] // type 0: (u32) -> u32
+                @ reLiftTypeDef
+            )
+            compCanonSec [ compCanonLift 0 [] 0 ]                                     // compFunc 0
+            compCanonSec [ compCanonLower 0 [] ]                                      // coreFunc 1
+            compCanonSec [ compCanonLift 1 liftOpts reLiftTypeIdx ]                   // compFunc 1
+            compExportSec [ compExport false "g" 0x01uy 1 ]
+        ]
+
+    check "w9-relift-matching-sig-ok" (
+        let h = createHost emptyCapabilities
+        match instantiateComponent h (mkReLiftComp [] 0 false) 10000 1 with
+        | Ok lc -> callComponentExportTyped lc "g" [| CValU32 41u |] 5000 = Ok (Some (CValU32 42u))
+        | Err _ -> false)
+    check "w9-relift-wrong-core-sig-rejected" (
+        let h = createHost emptyCapabilities
+        let badSig = cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x77uy; 0x00uy; 0x77uy |] ] // (u64) -> u64
+        match instantiateComponent h (mkReLiftComp [ badSig ] 1 false) 10000 1 with Err Inval -> true | _ -> false)
+    check "w9-relift-indirect-result-mismatch-rejected" (
+        let h = createHost emptyCapabilities
+        let tupTy = [| 0x6Euy; 0x02uy; 0x79uy; 0x79uy |]                             // tuple<u32, u32>
+        // (u32) -> tuple<u32, u32> has expectedCoreSig _ false = [i32]->[i32], matching lifted core sig,
+        // but expectedCoreSig _ true = [i32,i32]->[], mismatching the lowered core sig [i32]->[i32]!
+        let badSig = cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x01uy |] ]
+        match instantiateComponent h (mkReLiftComp [ tupTy; badSig ] 2 true) 10000 1 with Err Inval -> true | _ -> false)
+
+    // Nested component importing a lifted LCompFuncLift with matching vs mismatched CompFuncSig
+    let mkChildImportLowerComp (impFnTypeDef: byte[]) (impCoreParam: byte) (impCoreRet: byte) =
+        let provMod =
+            buildWasm [ funcType [ i32t ] [ i32t ] ] [] [ 0 ] 0 0
+                [ expFunc "inc" 0 ] [ codeBody [] (cat [ opLocalGet 0; opI32Const 1; opI32Add ]) ] []
+        let childCore =
+            buildWasm
+                [ funcType [ impCoreParam ] [ impCoreRet ] ]
+                [ impFunc "env" "inc" 0 ]
+                [ 0 ] 0 0
+                [ expFunc "run" 1 ]
+                [ codeBody [] (cat [ opLocalGet 0; opCall 0 ]) ] []
+        let childComp =
+            buildComponent [
+                compTypeSec [ impFnTypeDef ]                                          // type 0
+                compImportSec [ compImportFunc false "inc" 0 ]                        // compFunc 0
+                compCanonSec [ compCanonLower 0 [] ]                                  // coreFunc 0
+                compCoreInstSec [ compCoreInstFromExports [ ("inc", 0x00uy, 0) ] ]    // coreInst 0
+                compCoreModSec childCore
+                compCoreInstSec [ compCoreInstInstantiate 0 [ ("env", 0) ] ]          // coreInst 1
+                compAliasSec [ compAliasCoreExport 0x00uy 1 "run" ]                   // coreFunc 1
+                compCanonSec [ compCanonLift 1 [] 0 ]                                 // compFunc 1
+                compExportSec [ compExport false "run" 0x01uy 1 ]
+            ]
+        buildComponent [
+            compCoreModSec provMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "inc" ]
+            compTypeSec [ cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x79uy |] ] ]
+            compCanonSec [ compCanonLift 0 [] 0 ]                                     // compFunc 0: (u32) -> u32
+            compNestedSec childComp
+            compInstSec [ compInstInstantiate 0 [ ("inc", 0x01uy, None, 0) ] ]
+            compAliasSec [ compAliasExport 0x01uy 0 "run" ]
+            compExportSec [ compExport false "run" 0x01uy 1 ]
+        ]
+
+    check "w9-child-import-lower-matching-sig-ok" (
+        let h = createHost emptyCapabilities
+        let u32Fn = cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x79uy |] ]
+        match instantiateComponent h (mkChildImportLowerComp u32Fn i32t i32t) 10000 1 with
+        | Ok lc -> callComponentExportTyped lc "run" [| CValU32 9u |] 5000 = Ok (Some (CValU32 10u))
+        | Err _ -> false)
+    check "w9-child-import-lower-mismatched-sig-rejected" (
+        let h = createHost emptyCapabilities
+        let u64Fn = cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x77uy; 0x00uy; 0x77uy |] ]
+        match instantiateComponent h (mkChildImportLowerComp u64Fn i64t i64t) 10000 1 with
+        | Err Inval -> true
+        | _ -> false)
+
+// ============================================================================
+// 27. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -5897,6 +6172,7 @@ testWave5OwnBorrow ()
 testWave6 ()
 testWave7 ()
 testWave8 ()
+testWave9 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
