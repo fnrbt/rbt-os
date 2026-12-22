@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -51,6 +52,78 @@
 #define WL_SHM_POOL_OP_DESTROY        1u
 #define WL_SHM_POOL_OP_RESIZE         2u
 
+#define WL_SEAT_OP_GET_KEYBOARD       1u
+
+#define WL_KEYBOARD_EV_KEYMAP         0u
+#define WL_KEYBOARD_EV_KEY            3u
+#define WL_KEYBOARD_EV_MODIFIERS      4u
+#define WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 1u
+
+static const char RBT_WL_XKB_KEYMAP[] =
+    "xkb_keymap{\n"
+    "xkb_keycodes\"evdev\"{minimum=8;maximum=255;"
+    "<ESC>=9;<AE01>=10;<AE02>=11;<AE03>=12;<AE04>=13;<AE05>=14;"
+    "<AE06>=15;<AE07>=16;<AE08>=17;<AE09>=18;<AE10>=19;<AE11>=20;"
+    "<AE12>=21;<BKSP>=22;<TAB>=23;<AD01>=24;<AD02>=25;<AD03>=26;"
+    "<AD04>=27;<AD05>=28;<AD06>=29;<AD07>=30;<AD08>=31;<AD09>=32;"
+    "<AD10>=33;<AD11>=34;<AD12>=35;<RTRN>=36;<LCTL>=37;<AC01>=38;"
+    "<AC02>=39;<AC03>=40;<AC04>=41;<AC05>=42;<AC06>=43;<AC07>=44;"
+    "<AC08>=45;<AC09>=46;<AC10>=47;<AC11>=48;<TLDE>=49;<LFSH>=50;"
+    "<BKSL>=51;<AB01>=52;<AB02>=53;<AB03>=54;<AB04>=55;<AB05>=56;"
+    "<AB06>=57;<AB07>=58;<AB08>=59;<AB09>=60;<AB10>=61;<RTSH>=62;"
+    "<LALT>=64;<SPCE>=65;<RCTL>=105;<RALT>=108;<HOME>=110;<UP>=111;"
+    "<PGUP>=112;<LEFT>=113;<RGHT>=114;<END>=115;<DOWN>=116;"
+    "<PGDN>=117;<DELE>=119;};\n"
+    "xkb_types\"complete\"{"
+    "type\"ONE_LEVEL\"{modifiers=none;level_name[Level1]=\"Any\";};"
+    "type\"TWO_LEVEL\"{modifiers=Shift;map[Shift]=Level2;"
+    "level_name[Level1]=\"Base\";level_name[Level2]=\"Shift\";};"
+    "type\"ALPHABETIC\"{modifiers=Shift+Lock;map[Shift]=Level2;"
+    "map[Lock]=Level2;level_name[Level1]=\"Base\";"
+    "level_name[Level2]=\"Caps\";};};\n"
+    "xkb_compatibility\"complete\"{"
+    "interpret Shift_L{action=SetMods(modifiers=Shift);};"
+    "interpret Shift_R{action=SetMods(modifiers=Shift);};"
+    "interpret Control_L{action=SetMods(modifiers=Control);};"
+    "interpret Control_R{action=SetMods(modifiers=Control);};"
+    "interpret Alt_L{action=SetMods(modifiers=Mod1);};"
+    "interpret Alt_R{action=SetMods(modifiers=Mod1);};};\n"
+    "xkb_symbols\"us\"{name[group1]=\"English (US)\";"
+    "key.type[Group1]=\"TWO_LEVEL\";"
+    "key<ESC>{type=\"ONE_LEVEL\",[Escape]};"
+    "key<AE01>{[1,exclam]};key<AE02>{[2,at]};key<AE03>{[3,numbersign]};"
+    "key<AE04>{[4,dollar]};key<AE05>{[5,percent]};key<AE06>{[6,asciicircum]};"
+    "key<AE07>{[7,ampersand]};key<AE08>{[8,asterisk]};key<AE09>{[9,parenleft]};"
+    "key<AE10>{[0,parenright]};key<AE11>{[minus,underscore]};"
+    "key<AE12>{[equal,plus]};key<BKSP>{type=\"ONE_LEVEL\",[BackSpace]};"
+    "key<TAB>{type=\"ONE_LEVEL\",[Tab]};"
+    "key<AD01>{[q,Q]};key<AD02>{[w,W]};key<AD03>{[e,E]};key<AD04>{[r,R]};"
+    "key<AD05>{[t,T]};key<AD06>{[y,Y]};key<AD07>{[u,U]};key<AD08>{[i,I]};"
+    "key<AD09>{[o,O]};key<AD10>{[p,P]};key<AD11>{[bracketleft,braceleft]};"
+    "key<AD12>{[bracketright,braceright]};key<RTRN>{type=\"ONE_LEVEL\",[Return]};"
+    "key<LCTL>{type=\"ONE_LEVEL\",[Control_L]};"
+    "key<AC01>{[a,A]};key<AC02>{[s,S]};key<AC03>{[d,D]};key<AC04>{[f,F]};"
+    "key<AC05>{[g,G]};key<AC06>{[h,H]};key<AC07>{[j,J]};key<AC08>{[k,K]};"
+    "key<AC09>{[l,L]};key<AC10>{[semicolon,colon]};"
+    "key<AC11>{[apostrophe,quotedbl]};key<TLDE>{[grave,asciitilde]};"
+    "key<LFSH>{type=\"ONE_LEVEL\",[Shift_L]};key<BKSL>{[backslash,bar]};"
+    "key<AB01>{[z,Z]};key<AB02>{[x,X]};key<AB03>{[c,C]};key<AB04>{[v,V]};"
+    "key<AB05>{[b,B]};key<AB06>{[n,N]};key<AB07>{[m,M]};"
+    "key<AB08>{[comma,less]};key<AB09>{[period,greater]};"
+    "key<AB10>{[slash,question]};key<RTSH>{type=\"ONE_LEVEL\",[Shift_R]};"
+    "key<LALT>{type=\"ONE_LEVEL\",[Alt_L]};key<SPCE>{type=\"ONE_LEVEL\",[space]};"
+    "key<RCTL>{type=\"ONE_LEVEL\",[Control_R]};"
+    "key<RALT>{type=\"ONE_LEVEL\",[Alt_R]};"
+    "key<HOME>{type=\"ONE_LEVEL\",[Home]};key<UP>{type=\"ONE_LEVEL\",[Up]};"
+    "key<PGUP>{type=\"ONE_LEVEL\",[Prior]};key<LEFT>{type=\"ONE_LEVEL\",[Left]};"
+    "key<RGHT>{type=\"ONE_LEVEL\",[Right]};key<END>{type=\"ONE_LEVEL\",[End]};"
+    "key<DOWN>{type=\"ONE_LEVEL\",[Down]};key<PGDN>{type=\"ONE_LEVEL\",[Next]};"
+    "key<DELE>{type=\"ONE_LEVEL\",[Delete]};"
+    "modifier_map Shift{<LFSH>,<RTSH>};"
+    "modifier_map Control{<LCTL>,<RCTL>};"
+    "modifier_map Mod1{<LALT>,<RALT>};};\n"
+    "};\n";
+
 typedef struct rbt_wl_pool {
     bool     active;
     bool     is_pipe;
@@ -71,6 +144,9 @@ typedef struct rbt_wl_conn {
     uint32_t       registry_id;
     uint32_t       compositor_id;
     uint32_t       shm_id;
+    uint32_t       seat_id;
+    uint32_t       keyboard_id;
+    uint32_t       mods_depressed;
     uint32_t       surfaces[RBT_WL_MAX_SURFACES];
     size_t         surface_count;
     rbt_wl_pool_t  pools[RBT_WL_MAX_POOLS];
@@ -670,7 +746,75 @@ static void rbt_wl_inspect_registry_bind(rbt_wl_conn_t *c, const uint8_t *msg,
         c->shm_id = new_id;
     } else if (strcmp(iface, "wl_compositor") == 0) {
         c->compositor_id = new_id;
+    } else if (strcmp(iface, "wl_seat") == 0) {
+        c->seat_id = new_id;
     }
+}
+
+static int rbt_wl_send_xkb_keymap(int client_fd, uint32_t kbd_id) {
+    size_t km_size = sizeof(RBT_WL_XKB_KEYMAP); /* includes trailing NUL */
+    size_t off = 0u;
+    int fd = memfd_create("rbt-xkb-keymap", MFD_CLOEXEC);
+    uint8_t ev[16];
+    struct iovec iov;
+    struct msghdr msg;
+    union {
+        char buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } ctrl;
+    struct cmsghdr *cm;
+    ssize_t sent;
+
+    if (fd < 0) {
+        char tmpl[] = "/tmp/rbt-xkb-XXXXXX";
+        fd = mkstemp(tmpl);
+        if (fd < 0) {
+            return -1;
+        }
+        (void)unlink(tmpl);
+    }
+    while (off < km_size) {
+        ssize_t n = write(fd, RBT_WL_XKB_KEYMAP + off, km_size - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return -1;
+    }
+
+    rbt_put_le32(ev + 0, kbd_id);
+    rbt_put_le32(ev + 4, (16u << 16) | WL_KEYBOARD_EV_KEYMAP);
+    rbt_put_le32(ev + 8, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1);
+    rbt_put_le32(ev + 12, (uint32_t)km_size);
+
+    memset(&iov, 0, sizeof(iov));
+    iov.iov_base = ev;
+    iov.iov_len = sizeof(ev);
+    memset(&ctrl, 0, sizeof(ctrl));
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
+    cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+
+    sent = sendmsg(client_fd, &msg, MSG_NOSIGNAL);
+    close(fd);
+    if (sent < 0 && errno != ENOTSOCK) {
+        return -1;
+    }
+    return 0;
 }
 
 static int rbt_wl_process_message(rbt_wl_conn_t *c, const uint8_t *msg,
@@ -695,6 +839,18 @@ static int rbt_wl_process_message(rbt_wl_conn_t *c, const uint8_t *msg,
         opcode == WL_REGISTRY_OP_BIND) {
         rbt_wl_inspect_registry_bind(c, msg, msg_size);
         return rbt_wl_send_frame(c->host_fd, RBT_WL_FRAME_WIRE, msg, msg_size);
+    }
+
+    if (c->seat_id != 0u && obj_id == c->seat_id &&
+        opcode == WL_SEAT_OP_GET_KEYBOARD && msg_size == 12u) {
+        uint32_t kbd_id = rbt_get_le32(msg + 8);
+        c->keyboard_id = kbd_id;
+        c->mods_depressed = 0u;
+        if (rbt_wl_send_frame(c->host_fd, RBT_WL_FRAME_WIRE, msg, msg_size) != 0) {
+            return -1;
+        }
+        (void)rbt_wl_send_xkb_keymap(c->client_fd, kbd_id);
+        return 0;
     }
 
     if (c->compositor_id != 0u && obj_id == c->compositor_id &&
@@ -948,6 +1104,51 @@ int rbt_wl_handle_host_readable(rbt_wl_conn_t *c) {
         if (rbt_wl_write_all(c->client_fd, payload, hdr.payload_len) != 0) {
             free(payload);
             return -1;
+        }
+        if (c->keyboard_id != 0u) {
+            size_t pos = 0u;
+            while (pos + 8u <= (size_t)hdr.payload_len) {
+                uint32_t obj_id = rbt_get_le32(payload + pos);
+                uint32_t size_op = rbt_get_le32(payload + pos + 4u);
+                uint32_t sz = size_op >> 16;
+                uint16_t op = (uint16_t)(size_op & 0xFFFFu);
+                if (sz < 8u || (sz & 3u) != 0u || pos + sz > (size_t)hdr.payload_len) {
+                    break;
+                }
+                if (obj_id == c->keyboard_id && op == WL_KEYBOARD_EV_KEY && sz == 24u) {
+                    uint32_t serial = rbt_get_le32(payload + pos + 8u);
+                    uint32_t key = rbt_get_le32(payload + pos + 16u);
+                    uint32_t state = rbt_get_le32(payload + pos + 20u);
+                    uint32_t bit = 0u;
+                    if (key == 42u || key == 54u) {
+                        bit = 0x01u; /* Shift */
+                    } else if (key == 29u || key == 97u) {
+                        bit = 0x04u; /* Control */
+                    } else if (key == 56u || key == 100u) {
+                        bit = 0x08u; /* Mod1/Alt */
+                    }
+                    if (bit != 0u) {
+                        uint8_t mod_ev[28];
+                        if (state != 0u) {
+                            c->mods_depressed |= bit;
+                        } else {
+                            c->mods_depressed &= ~bit;
+                        }
+                        rbt_put_le32(mod_ev + 0, c->keyboard_id);
+                        rbt_put_le32(mod_ev + 4, (28u << 16) | WL_KEYBOARD_EV_MODIFIERS);
+                        rbt_put_le32(mod_ev + 8, serial);
+                        rbt_put_le32(mod_ev + 12, c->mods_depressed);
+                        rbt_put_le32(mod_ev + 16, 0u);
+                        rbt_put_le32(mod_ev + 20, 0u);
+                        rbt_put_le32(mod_ev + 24, 0u);
+                        if (rbt_wl_write_all(c->client_fd, mod_ev, sizeof(mod_ev)) != 0) {
+                            free(payload);
+                            return -1;
+                        }
+                    }
+                }
+                pos += sz;
+            }
         }
         free(payload);
     }
