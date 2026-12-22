@@ -98,8 +98,9 @@ struct mock_pal_state {
     uint64_t               rng_seed;
     int                    rng_force_err;
     uint64_t               log_last_cap;
-    char                   log_buf[256];
+    char                   log_buf[1024];
     size_t                 log_len;
+    size_t                 log_calls;
 
     /* Packages/1 RO store */
     uint64_t               pkg_cap;
@@ -222,10 +223,16 @@ static int64_t mp_write_log(void *u, uint64_t log_cap,
         mock_set_err(st, RBT_EPERM);
         return -1;
     }
+    if (len > 256U) {
+        /* Mirror os/pal_probe.fs:maxLogWriteBytes = 256. */
+        mock_set_err(st, RBT_EINVAL);
+        return -1;
+    }
     size_t room = sizeof(st->log_buf) - st->log_len;
     size_t take = len < room ? len : room;
     if (take > 0) memcpy(st->log_buf + st->log_len, buf, take);
     st->log_len += take;
+    st->log_calls++;
     st->log_last_cap = log_cap;
     return (int64_t)take;
 }
@@ -857,6 +864,14 @@ static void test_pal_clock_rng_and_log(void) {
     assert(rbt_posix_write(&ctx, 2, "pal!", 4) == 4);
     assert(st.log_last_cap == RBT_PAL_LOG_CAP_DEFAULT);
     assert(st.log_len == 10 && memcmp(st.log_buf, "hello pal!", 10) == 0);
+    /* Writes > 256B must chunk cleanly to obey os/pal_probe.fs:maxLogWriteBytes. */
+    char big_log[600];
+    for (size_t i = 0; i < sizeof(big_log); i++) big_log[i] = (char)('A' + (i % 26));
+    st.log_len = 0;
+    st.log_calls = 0;
+    assert(rbt_posix_write(&ctx, 1, big_log, sizeof(big_log)) == (int64_t)sizeof(big_log));
+    assert(st.log_len == sizeof(big_log) && st.log_calls == 3U);
+    assert(memcmp(st.log_buf, big_log, sizeof(big_log)) == 0);
     assert(rbt_pal_adapter_write_log(&pal, 999ULL, "x", 1) == -1 && errno == EPERM);
 
     /* PAL clock drives timerfd expiration deterministically. */

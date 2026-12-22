@@ -960,14 +960,33 @@ static int64_t pal_log_stdio_read(void *user, int fd_slot, void *dst, size_t len
     return -EBADF;
 }
 
+#define RBT_PAL_LOG_CHUNK_MAX 256U
+
 static int64_t pal_log_stdio_write(void *user, int fd_slot,
                                    const void *src, size_t len) {
     (void)fd_slot;
     rbt_pal_log_sink_t *sink = (rbt_pal_log_sink_t *)user;
     if (!sink || !sink->pal || !sink->pal->write_log) return -ENOSYS;
-    int64_t n = sink->pal->write_log(sink->pal->user, sink->log_cap, src, len);
-    if (n < 0) return pal_neg_err64(sink->pal);
-    return n;
+    if (len == 0U) {
+        int64_t n = sink->pal->write_log(sink->pal->user, sink->log_cap, src, 0U);
+        if (n < 0) return pal_neg_err64(sink->pal);
+        return n;
+    }
+    const uint8_t *in = (const uint8_t *)src;
+    size_t done = 0U;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > RBT_PAL_LOG_CHUNK_MAX) chunk = RBT_PAL_LOG_CHUNK_MAX;
+        int64_t n = sink->pal->write_log(sink->pal->user, sink->log_cap,
+                                         in + done, chunk);
+        if (n < 0) {
+            return done > 0U ? (int64_t)done : pal_neg_err64(sink->pal);
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+        if ((size_t)n < chunk) break;
+    }
+    return (int64_t)done;
 }
 
 static int16_t pal_log_stdio_poll(void *user, int fd_slot, int16_t req) {

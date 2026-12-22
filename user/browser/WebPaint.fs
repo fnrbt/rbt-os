@@ -303,7 +303,7 @@ let private image r tag opacity emit =
     let w = integer r
     let h = integer r
     let handle = integer r
-    if w <= 0 || h <= 0 || handle <= 0 then r.Valid <- false
+    if w <= 0 || h <= 0 || handle = 0 then r.Valid <- false
     if r.Valid then
         match r.Image handle with
         | Some (iw, ih, source) when iw = w && ih = h && source.W > 0 && source.H > 0 &&
