@@ -90,6 +90,125 @@ static int64_t mock_pkg_open(
     return -1;
 }
 
+enum {
+    MOCK_ASSET_OK = 0,
+    MOCK_ASSET_OPEN_ERR,
+    MOCK_ASSET_ZERO_SIZE,
+    MOCK_ASSET_OVERSIZE,
+    MOCK_ASSET_EARLY_EOF,
+    MOCK_ASSET_OVERREAD,
+    MOCK_ASSET_GROWN_EOF,
+    MOCK_ASSET_READ_ERR,
+    MOCK_ASSET_CLOSE_ERR,
+    MOCK_ASSET_ZERO_HANDLE
+};
+
+typedef struct mock_asset_ctx {
+    int mode;
+    int mock_errno;
+    int open_errno;
+    int read_errno;
+    int close_errno;
+    uint64_t expect_cap;
+    const uint8_t *data;
+    size_t data_len;
+    uint64_t declared_size;
+    size_t max_read;
+    int open_calls;
+    int read_calls;
+    int close_calls;
+    int handle_open;
+    int64_t next_handle;
+} mock_asset_ctx_t;
+
+static int mock_asset_get_err(void *c) {
+    return ((mock_asset_ctx_t *)c)->mock_errno;
+}
+
+static int64_t mock_asset_open(
+    void *c,
+    uint64_t cap,
+    uint64_t hi,
+    uint64_t lo,
+    uint64_t *out_sz)
+{
+    (void)hi;
+    (void)lo;
+    mock_asset_ctx_t *m = (mock_asset_ctx_t *)c;
+    m->open_calls++;
+    if (m->mode == MOCK_ASSET_ZERO_HANDLE) {
+        m->mock_errno = 0;
+        return 0;
+    }
+    if (m->mode == MOCK_ASSET_OPEN_ERR || cap != m->expect_cap) {
+        m->mock_errno = m->open_errno;
+        return -1;
+    }
+    m->handle_open = 1;
+    if (m->mode == MOCK_ASSET_ZERO_SIZE) {
+        *out_sz = 0ULL;
+    } else if (m->mode == MOCK_ASSET_OVERSIZE) {
+        *out_sz = 99999ULL;
+    } else {
+        *out_sz = m->declared_size;
+    }
+    return m->next_handle++;
+}
+
+static int64_t mock_asset_read(
+    void *c,
+    int64_t h,
+    uint64_t off,
+    void *dst,
+    size_t len)
+{
+    mock_asset_ctx_t *m = (mock_asset_ctx_t *)c;
+    m->read_calls++;
+    if (!m->handle_open || h <= 0) {
+        m->mock_errno = 22;
+        return -1;
+    }
+    if (m->mode == MOCK_ASSET_READ_ERR && m->read_calls == 2) {
+        m->mock_errno = m->read_errno;
+        return -1;
+    }
+    if (m->mode == MOCK_ASSET_OVERREAD) {
+        return (int64_t)(len + 1U);
+    }
+    if (off >= (uint64_t)m->data_len) {
+        if (m->mode == MOCK_ASSET_GROWN_EOF) {
+            ((uint8_t *)dst)[0] = 0xAAU;
+            return 1;
+        }
+        return 0;
+    }
+    if (m->mode == MOCK_ASSET_EARLY_EOF && m->read_calls == 2) {
+        return 0;
+    }
+    size_t avail = m->data_len - (size_t)off;
+    size_t n = (len < avail) ? len : avail;
+    if (m->max_read > 0U && n > m->max_read) {
+        n = m->max_read;
+    }
+    memcpy(dst, m->data + off, n);
+    return (int64_t)n;
+}
+
+static int mock_asset_close(void *c, int64_t h) {
+    mock_asset_ctx_t *m = (mock_asset_ctx_t *)c;
+    m->close_calls++;
+    if (!m->handle_open || h <= 0) {
+        m->mock_errno = 22;
+        return -1;
+    }
+    m->handle_open = 0;
+    if (m->mode == MOCK_ASSET_CLOSE_ERR) {
+        m->mock_errno = m->close_errno;
+        return -1;
+    }
+    return 0;
+}
+
 typedef struct mock_pkg_entry {
     uint64_t hash_hi;
     uint64_t hash_lo;
@@ -942,6 +1061,297 @@ int main(void) {
             CHECK(mavm.bytes_reclaimed == mavm.bytes_allocated,
                   "mavm every allocated payload byte reclaimed");
             free(ma_buf);
+        }
+    }
+
+    /* 17. Wave 6: java/util/Arrays.copyOf/fill, char[]/short[]/long[] primitive arrays,
+     *     negative tests, tight-arena GC stress, and PAL asset-reader adapter mocks. */
+    {
+        static jvm_class_t c_w6, c_w6_bad;
+        CHECK(load_class(&vm, &c_w6, g_class_Wave6Test, sizeof(g_class_Wave6Test)) == 0, "load Wave6Test");
+        CHECK(load_class(&vm, &c_w6_bad, g_class_Wave6BadOps, sizeof(g_class_Wave6BadOps)) == 0, "load Wave6BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave6Test", "arraysCopyOfIntTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave6Test.arraysCopyOfIntTest() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave6Test", "arraysCopyOfByteTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave6Test.arraysCopyOfByteTest() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave6Test", "arraysCopyOfObjectTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave6Test.arraysCopyOfObjectTest() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave6Test", "arraysFillTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave6Test.arraysFillTest() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave6Test", "arraysErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 255,
+              "Wave6Test.arraysErrorsCaught() == 255");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave6Test", "primArraysCharShortLongTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave6Test.primArraysCharShortLongTest() == 1");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave6Test", "primArrayErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 511,
+              "Wave6Test.primArrayErrorsCaught() == 511");
+
+        struct { const char *name; jvm_status_t want; } w6_bad_ops[] = {
+            { "caloadOnIntArray",      JVM_ERR_VERIFY },
+            { "saloadOnCharArray",     JVM_ERR_VERIFY },
+            { "laloadOnIntArray",      JVM_ERR_VERIFY },
+            { "castoreOnShortArray",   JVM_ERR_VERIFY },
+            { "sastoreOnLongArray",    JVM_ERR_VERIFY },
+            { "lastoreWithInt",        JVM_ERR_VERIFY },
+            { "copyOfIntOnByteArray",  JVM_ERR_VERIFY },
+            { "copyOfByteOnBoolArray", JVM_ERR_VERIFY },
+            { "fillByteOnBoolArray",   JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w6_bad_ops) / sizeof(w6_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", w6_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave6BadOps.%s rejected with %d",
+                     w6_bad_ops[i].name, (int)w6_bad_ops[i].want);
+            CHECK(rc == w6_bad_ops[i].want, msg);
+        }
+
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied");
+
+        /* Tight-arena GC stress for [C, [S, [J and operand-stack-rooted Arrays.copyOf. */
+        size_t w6_cap = 16384U;
+        uint8_t *w6_buf = (uint8_t *)malloc(w6_cap);
+        CHECK(w6_buf != NULL, "malloc w6 gc stress arena");
+        if (w6_buf != NULL) {
+            static jvm_vm_t w6vm;
+            static jvm_class_t w6c;
+            CHECK(jvm_vm_init(&w6vm, w6_buf, w6_cap, NULL) == JVM_OK, "w6vm init");
+            CHECK(load_class(&w6vm, &w6c, g_class_Wave6Test, sizeof(g_class_Wave6Test)) == 0,
+                  "w6vm load Wave6Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 400;
+            rc = jvm_vm_invoke_static(&w6vm, "Wave6Test", "primArraysGcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 80200,
+                  "primArraysGcStress(400) == 80200");
+            CHECK(w6vm.gc_runs > 0U, "primArraysGcStress triggered GC");
+            CHECK(w6vm.bytes_allocated > w6_cap, "primArraysGcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w6vm);
+            CHECK(w6vm.objs_used == 0U && w6vm.free_count == 0U &&
+                  w6vm.bytes_reclaimed == w6vm.bytes_allocated,
+                  "w6vm primArraysGcStress reclaimed 100% of slots and payload bytes");
+
+            uint32_t prev_gc = w6vm.gc_runs;
+            uint64_t prev_alloc = w6vm.bytes_allocated;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w6vm, "Wave6Test", "copyOfGcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "copyOfGcStress(300) == 45150");
+            CHECK(w6vm.gc_runs > prev_gc, "copyOfGcStress triggered GC while src on stack");
+            CHECK(w6vm.bytes_allocated - prev_alloc > w6_cap,
+                  "copyOfGcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w6vm);
+            CHECK(w6vm.objs_used == 0U && w6vm.free_count == 0U &&
+                  w6vm.bytes_reclaimed == w6vm.bytes_allocated,
+                  "w6vm copyOfGcStress reclaimed 100% of slots and payload bytes");
+            free(w6_buf);
+        }
+
+        /* Mock PAL asset-reader adapter tests (open/read/close lifecycle & fault injection). */
+        size_t ad_cap = 32768U;
+        uint8_t *ad_arena = (uint8_t *)malloc(ad_cap);
+        CHECK(ad_arena != NULL, "malloc adapter arena");
+        if (ad_arena != NULL) {
+            static jvm_vm_t avm;
+            uint8_t scratch[4096];
+            mock_asset_ctx_t mctx;
+            jvm_pkg_asset_adapter_t ad;
+            const uint64_t CAP_ID = 0x55ULL;
+            const uint64_t H_HI = 0xAAAABBBBCCCCDDDDULL;
+            const uint64_t H_LO = 0x1111222233334444ULL;
+
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.expect_cap = CAP_ID;
+            mctx.next_handle = 1;
+            mctx.data = g_class_CapLoadedDemo;
+            mctx.data_len = sizeof(g_class_CapLoadedDemo);
+            mctx.declared_size = sizeof(g_class_CapLoadedDemo);
+            mctx.max_read = 17U; /* force short chunked reads */
+
+            memset(&ad, 0, sizeof(ad));
+            ad.io_ctx = &mctx;
+            ad.buf = scratch;
+            ad.buf_cap = sizeof(scratch);
+            ad.chunk_size = 31U;
+            ad.get_errno = mock_asset_get_err;
+            ad.open_asset = mock_asset_open;
+            ad.read_asset = mock_asset_read;
+            ad.close_asset = mock_asset_close;
+
+            jvm_caps_t acaps;
+            memset(&acaps, 0, sizeof(acaps));
+            acaps.ctx = &ad;
+            acaps.pkg_cap = CAP_ID;
+            acaps.allow_pkg = 1U;
+            acaps.pkg_read_class = jvm_pkg_read_via_asset_api;
+            CHECK(jvm_vm_init(&avm, ad_arena, ad_cap, &acaps) == JVM_OK, "avm init");
+            size_t base_used = avm.arena.used;
+
+            /* 1) Zero/wrong pkg_cap fails before open_asset is ever invoked. */
+            rc = jvm_load_class_from_cap(&avm, 0ULL, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_ACCESS_DENIED && mctx.open_calls == 0 && mctx.close_calls == 0,
+                  "adapter rejects zero pkg_cap without calling open");
+
+            /* 2) Chunked short-read load of CapLoadedDemo succeeds & closes handle cleanly. */
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_OK && mctx.open_calls == 1 && mctx.read_calls > 2 &&
+                  mctx.close_calls == 1 && !mctx.handle_open &&
+                  ad.last_err == 0 && ad.close_err == 0,
+                  "adapter chunked short-read loads CapLoadedDemo and closes handle");
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 6;
+            rc = jvm_vm_invoke_static(&avm, "CapLoadedDemo", "compute", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45,
+                  "adapter-loaded CapLoadedDemo.compute(6) == 45");
+            rc = jvm_vm_invoke_static(&avm, "CapLoadedDemo", "verifyTag", "()I", NULL, 0, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+                  "adapter-loaded CapLoadedDemo.verifyTag() == 1");
+            size_t after_demo = avm.arena.used;
+            CHECK(after_demo > base_used, "adapter-loaded class stored in avm arena");
+
+            /* 3) Missing asset (RBT_ENOENT = 2), RBT_ENOSYS = 38, RBT_EPERM = 1. */
+            int err_cases[] = { 2, 38, 1 };
+            for (size_t i = 0; i < 3U; i++) {
+                memset(&mctx, 0, sizeof(mctx));
+                mctx.mode = MOCK_ASSET_OPEN_ERR;
+                mctx.open_errno = err_cases[i];
+                mctx.expect_cap = CAP_ID;
+                mctx.next_handle = 1;
+                rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+                CHECK(rc == JVM_ERR_NOT_FOUND && ad.last_err == err_cases[i] &&
+                      mctx.open_calls == 1 && mctx.close_calls == 0 &&
+                      avm.arena.used == after_demo,
+                      "adapter captures open_asset errno without calling close or leaking arena");
+            }
+
+            /* 4) Zero handle from open_asset rejected without calling close_asset. */
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.mode = MOCK_ASSET_ZERO_HANDLE;
+            mctx.expect_cap = CAP_ID;
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_NOT_FOUND && mctx.open_calls == 1 && mctx.close_calls == 0,
+                  "adapter rejects handle == 0 without calling close");
+
+            /* 5) Zero-size asset -> JVM_ERR_TRUNCATED + guaranteed close. */
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.mode = MOCK_ASSET_ZERO_SIZE;
+            mctx.expect_cap = CAP_ID;
+            mctx.next_handle = 10;
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_TRUNCATED && mctx.close_calls == 1 && !mctx.handle_open,
+                  "adapter rejects zero-size asset and closes handle");
+
+            /* 6) Oversized asset -> JVM_ERR_LIMIT + guaranteed close. */
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.mode = MOCK_ASSET_OVERSIZE;
+            mctx.expect_cap = CAP_ID;
+            mctx.next_handle = 11;
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_LIMIT && mctx.close_calls == 1 && !mctx.handle_open,
+                  "adapter rejects oversized asset and closes handle");
+
+            /* 7) Early EOF mid-stream -> JVM_ERR_TRUNCATED + guaranteed close. */
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.mode = MOCK_ASSET_EARLY_EOF;
+            mctx.expect_cap = CAP_ID;
+            mctx.next_handle = 12;
+            mctx.data = g_class_CapLoadedDemo;
+            mctx.data_len = sizeof(g_class_CapLoadedDemo);
+            mctx.declared_size = sizeof(g_class_CapLoadedDemo);
+            mctx.max_read = 17U;
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_TRUNCATED && mctx.close_calls == 1 && !mctx.handle_open,
+                  "adapter rejects early EOF and closes handle");
+
+            /* 8) Over-read (n > want) -> JVM_ERR_OVERFLOW + guaranteed close. */
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.mode = MOCK_ASSET_OVERREAD;
+            mctx.expect_cap = CAP_ID;
+            mctx.next_handle = 13;
+            mctx.data = g_class_CapLoadedDemo;
+            mctx.data_len = sizeof(g_class_CapLoadedDemo);
+            mctx.declared_size = sizeof(g_class_CapLoadedDemo);
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_OVERFLOW && mctx.close_calls == 1 && !mctx.handle_open,
+                  "adapter rejects read_asset returning > want and closes handle");
+
+            /* 9) Grown asset (EOF probe returns > 0) -> JVM_ERR_OVERFLOW + guaranteed close. */
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.mode = MOCK_ASSET_GROWN_EOF;
+            mctx.expect_cap = CAP_ID;
+            mctx.next_handle = 14;
+            mctx.data = g_class_CapLoadedDemo;
+            mctx.data_len = sizeof(g_class_CapLoadedDemo);
+            mctx.declared_size = sizeof(g_class_CapLoadedDemo);
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_OVERFLOW && mctx.close_calls == 1 && !mctx.handle_open,
+                  "adapter rejects grown asset at EOF probe and closes handle");
+
+            /* 10) Read error mid-stream -> captures read errno + guaranteed close. */
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.mode = MOCK_ASSET_READ_ERR;
+            mctx.read_errno = 22;
+            mctx.expect_cap = CAP_ID;
+            mctx.next_handle = 15;
+            mctx.data = g_class_CapLoadedDemo;
+            mctx.data_len = sizeof(g_class_CapLoadedDemo);
+            mctx.declared_size = sizeof(g_class_CapLoadedDemo);
+            mctx.max_read = 17U;
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_NOT_FOUND && ad.last_err == 22 &&
+                  mctx.close_calls == 1 && !mctx.handle_open,
+                  "adapter captures read error errno and closes handle");
+
+            /* 11) Close error after valid read -> fails cleanly and records close_err. */
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.mode = MOCK_ASSET_CLOSE_ERR;
+            mctx.close_errno = 22;
+            mctx.expect_cap = CAP_ID;
+            mctx.next_handle = 16;
+            mctx.data = g_class_CapLoadedDemo;
+            mctx.data_len = sizeof(g_class_CapLoadedDemo);
+            mctx.declared_size = sizeof(g_class_CapLoadedDemo);
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_NOT_FOUND && ad.close_err == 22 &&
+                  mctx.close_calls == 1 && avm.arena.used == after_demo,
+                  "adapter reports close_asset failure and rejects load");
+
+            /* 12) Ambient EvilAmbient loaded via adapter -> denied with SecurityException + closed. */
+            memset(&mctx, 0, sizeof(mctx));
+            mctx.mode = MOCK_ASSET_OK;
+            mctx.expect_cap = CAP_ID;
+            mctx.next_handle = 17;
+            mctx.data = g_class_EvilAmbient;
+            mctx.data_len = sizeof(g_class_EvilAmbient);
+            mctx.declared_size = sizeof(g_class_EvilAmbient);
+            rc = jvm_load_class_from_cap(&avm, CAP_ID, H_HI, H_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_ACCESS_DENIED &&
+                  strcmp(avm.last_exception, "java/lang/SecurityException") == 0 &&
+                  mctx.close_calls == 1 && !mctx.handle_open &&
+                  avm.arena.used == after_demo,
+                  "adapter denies EvilAmbient class, closes handle, and rolls back arena");
+
+            (void)jvm_vm_gc(&avm);
+            CHECK(avm.objs_used == 0U && avm.free_count == 0U,
+                  "avm GC leaves zero leaked slots or fragments");
+            free(ad_arena);
         }
     }
 
