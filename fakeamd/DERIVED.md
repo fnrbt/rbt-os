@@ -630,6 +630,41 @@ cold:
       doorbell `RPTR`, and masked `96u` after a second wraparound overflow with
       triple-wrapped drain), and `Reset()` cleanup.
 
+Wave 14 extends `fakeamd/Core/Navi22.fs` and `fakeamd/Tests/Program.fs` while
+keeping the default 3-arg `Navi22` constructor and `--chip navi22` invocation
+cold:
+- **`CP` ring-0 & `SDMA0`/`SDMA1` `WPTR_POLL_ADDR` polling and ring-fetch fault hygiene (`fakeamd/Core/Navi22.fs`)**:
+  - Added shadow `wptr` polling for `GFX10` CP ring 0 (`CP_RB_WPTR_POLL_ADDR_{LO,HI}`)
+    and `SDMA0`/`SDMA1` (`SDMA0_GFX_RB_WPTR_POLL_ADDR_{LO,HI}` gated on
+    `SDMA0_GFX_RB_WPTR_POLL_CNTL` `ENABLE` bit 0 or `F32_POLL_ENABLE` bit 1 so
+    tests repurposing `POLL_ADDR_{HI,LO}` with `POLL_CNTL=0` stay unaffected),
+    mirroring Wave 6's `pollHqdWptr` non-clobber and fault semantics.
+  - Updated `runSdma` ring-fetch and poll fault paths to clear `s.Blocked <- false`
+    (matching `runCp` and `runHqdQueue`).
+- **`IH_RB_WPTR_RING{0,1,2}` parity audit with `Ih4` (`fakeamd/Core/Navi22.fs`)**:
+  - Audited `ihWptrRegOf`, `ihWriteback`, `postIvToRing`, `IH_RB_CNTL` bit-31
+    `WPTR_OVERFLOW_CLEAR`, `IH_RB_WPTR` MMIO masking/clear, `IH_RB_RPTR`
+    doorbell/MMIO `RPTR_REARM`, and cross-ring writeback isolation across rings
+    0..2 against `fakeamd/Core/Ih.fs`.
+  - Fixed `ihUnread` to return `false` when `ihRingSizeOf r < 64u` so rings with
+    invalid `RB_SIZE` (which `postIvToRing` drops) never raise spurious
+    `RPTR_REARM` interrupts.
+  - Confirmed `IH_RB_CNTL` bit-31 clear and `IH_RB_WPTR` MMIO write parity with
+    `Ih4` (both preserve unmasked wrapped offsets, clear `RB_OVERFLOW` bit 0,
+    mask MMIO writes with `0x3FFFCu`, and defer DMA writeback until the next
+    IV post).
+- **Stress tests (`fakeamd/Tests/Program.fs`)**:
+  - Added `testNavi22CpAndSdmaRingFetchFaultAndPollStress` covering direct
+    unmapped ring-fetch faults, 256B-aligned 512B page-straddling rings,
+    wrapped second-segment fetch faults, remap + `GCVM_INVALIDATE_ENG0_REQ` +
+    wrapped recovery, `WPTR_POLL_ADDR` gating/update/doorbell non-clobber/fault/
+    resume for `CP` ring 0 (`VMID 3`/`4`), `SDMA0` (`VMID 1`, `F32_POLL_ENABLE`),
+    and `SDMA1` (`VMID 2`, `ENABLE`), plus `Reset()` and cold 3-arg checks.
+  - Added `testNavi22IhWptrParityAndBounds` covering ring 0 unmasked wrapped
+    `IH_RB_WPTR` MMIO clear, `ihWb` deferral parity with `Ih4`, bit-31 clear,
+    `0x3FFFCu` masking, wraparound writeback updates, rings 1 & 2 cross-ring
+    isolation from `wb0`, invalid `RB_SIZE` `RPTR_REARM` silence, and `Reset()`.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |

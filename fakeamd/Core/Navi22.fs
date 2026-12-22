@@ -497,6 +497,8 @@ type private NativePtrNavi22Memory(ptr: nativeint, size: uint64) =
 type private Sdma52State =
     { mutable Rptr: uint64
       mutable Wptr: uint64
+      mutable LastPolledWptr: uint64
+      mutable PollForce: bool
       mutable Ib: (uint32[] * int * int) option // (dwords, ip, vmid)
       mutable Executed: int64
       mutable Traps: int64
@@ -604,7 +606,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let uconfigRegs = Dictionary<int, uint32>()
     let sdmaUcodeLoaded = [| false; false |]
     let sdmaState =
-        Array.init 2 (fun _ -> { Rptr = 0UL; Wptr = 0UL; Ib = None; Executed = 0L; Traps = 0L; Blocked = false; Faulted = false })
+        Array.init 2 (fun _ -> { Rptr = 0UL; Wptr = 0UL; LastPolledWptr = 0UL; PollForce = false; Ib = None; Executed = 0L; Traps = 0L; Blocked = false; Faulted = false })
     let mutable faultLatched = false
     // OSSSYS v5.0 IH rings 0..2 state (active only when enableMailboxStubs = true).
     let ihRings =
@@ -626,6 +628,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     // GC 10.3.2 GFX10 ring 0 / CP stub state (active only when enableMailboxStubs = true).
     let mutable cpRptr = 0UL
     let mutable cpWptr = 0UL
+    let mutable cpLastPolledWptr = 0UL
+    let mutable cpPollForce = false
     let mutable cpExecuted = 0L
     let mutable cpEops = 0L
     let mutable cpDispatches = 0L
@@ -732,6 +736,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             sdmaRegs.[gcReg (Navi22Regs.SDMA0_STATUS_REG + d)] <- 1u    // IDLE bit 0
             sdmaState.[inst].Rptr <- 0UL
             sdmaState.[inst].Wptr <- 0UL
+            sdmaState.[inst].LastPolledWptr <- 0UL
+            sdmaState.[inst].PollForce <- false
             sdmaState.[inst].Ib <- None
             sdmaState.[inst].Executed <- 0L
             sdmaState.[inst].Traps <- 0L
@@ -796,6 +802,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         mecPendingKick.Clear()
         cpRptr <- 0UL
         cpWptr <- 0UL
+        cpLastPolledWptr <- 0UL
+        cpPollForce <- false
         cpExecuted <- 0L
         cpEops <- 0L
         cpDispatches <- 0L
@@ -868,8 +876,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let ihWptrRegOf (r: IhRingState) = r.Wptr ||| (if r.Overflow then 1u else 0u)
     let ihUnread (r: IhRingState) (rptrVal: uint32) =
         let size = ihRingSizeOf r
-        if size >= 64u then ((rptrVal &&& 0x3FFFCu) % size) <> (r.Wptr % size)
-        else (rptrVal &&& 0x3FFFCu) <> r.Wptr
+        size >= 64u && ((rptrVal &&& 0x3FFFCu) % size) <> (r.Wptr % size)
     let ihPasidOf (vmid: int) =
         int (ihRegs.[ossReg (Navi22Regs.IH_VMID_0_LUT + (vmid &&& 0xF))] &&& 0xFFFFu)
     let ihWriteback (r: IhRingState) =
@@ -1691,6 +1698,27 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     if f then ibFaulted <- true
             if ibBlocked then s.Ib <- Some (ibDws, ip, ibVmid) else s.Ib <- None
             ibBlocked, ibFaulted
+    let sdmaWptrPollAddr (inst: int) =
+        mcPair (sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_LO] &&& 0xFFFFFFFCu)
+               sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_HI]
+    let pollSdmaWptr (inst: int) (vmid: int) =
+        // Gate on SDMA0_GFX_RB_WPTR_POLL_CNTL ENABLE (bit 0) or F32_POLL_ENABLE (bit 1)
+        // so tests repurposing POLL_ADDR_{HI,LO} as dummy register targets with POLL_CNTL=0 stay unaffected.
+        let pollCntl = sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_CNTL]
+        let pollAddr = sdmaWptrPollAddr inst
+        if (pollCntl &&& 3u) <> 0u && pollAddr <> 0UL then
+            let s = sdmaState.[inst]
+            match readMcU64V vmid pollAddr true with
+            | Some w ->
+                if s.PollForce || w <> s.LastPolledWptr then
+                    s.PollForce <- false
+                    s.LastPolledWptr <- w
+                    s.Wptr <- w
+                    sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR] <- uint32 w
+                    sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_HI] <- uint32 (w >>> 32)
+                true
+            | None -> false
+        else true
     let runSdma (inst: int) =
         if enableMailboxStubs && inst >= 0 && inst < 2 then
             let s = sdmaState.[inst]
@@ -1707,6 +1735,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     if ibBlocked || ibFaulted then
                         s.Blocked <- ibBlocked
                         s.Faulted <- ibFaulted
+                    elif not (pollSdmaWptr inst rbVmid) then
+                        s.Faulted <- true
+                        s.Blocked <- false
                     else
                         let rMod = s.Rptr % rbSize
                         let wMod = s.Wptr % rbSize
@@ -1723,6 +1754,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                 (availDw <= firstDw || readMcBytesV rbVmid rbBase raw (firstDw * 4) ((availDw - firstDw) * 4) true)
                             if not ok then
                                 s.Faulted <- true
+                                s.Blocked <- false
                             else
                                 let dws = Array.zeroCreate<uint32> availDw
                                 Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
@@ -1753,6 +1785,23 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     // Minimal GC 10.3.2 GFX10 ring 0 / CP stub (gfx_v10_0.c, nvd.h).
     let cpRbSizeDw () =
         2UL <<< int (cpRegs.[gcReg Navi22Regs.CP_RB0_CNTL] &&& 0x3Fu)
+    let cpWptrPollAddr () =
+        mcPair (cpRegs.[gcReg Navi22Regs.CP_RB_WPTR_POLL_ADDR_LO] &&& 0xFFFFFFFCu)
+               cpRegs.[gcReg Navi22Regs.CP_RB_WPTR_POLL_ADDR_HI]
+    let pollCpWptr (vmid: int) =
+        let pollAddr = cpWptrPollAddr ()
+        if pollAddr <> 0UL then
+            match readMcU64V vmid pollAddr true with
+            | Some w ->
+                if cpPollForce || w <> cpLastPolledWptr then
+                    cpPollForce <- false
+                    cpLastPolledWptr <- w
+                    cpWptr <- w
+                    cpRegs.[gcReg Navi22Regs.CP_RB0_WPTR] <- uint32 w
+                    cpRegs.[gcReg Navi22Regs.CP_RB0_WPTR_HI] <- uint32 (w >>> 32)
+                true
+            | None -> false
+        else true
     let cpWriteRptr () =
         let rp = uint32 cpRptr
         cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR] <- rp
@@ -2498,15 +2547,18 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             if active && not halted && sizeDw >= 16UL then
                 let ibBlocked, ibFaulted, _, nextStack = resumeIbStack None cpIbStack maxCpSteps
                 cpIbStack <- nextStack
+                let rbVmid = int (cpRegs.[gcReg Navi22Regs.CP_RB_VMID] &&& 0xFu)
                 if ibBlocked || ibFaulted then
                     cpBlocked <- ibBlocked
                     cpFaulted <- ibFaulted
+                elif not (pollCpWptr rbVmid) then
+                    cpFaulted <- true
+                    cpBlocked <- false
                 else
                     let rMod = cpRptr % sizeDw
                     let wMod = cpWptr % sizeDw
                     let availDw = int ((wMod + sizeDw - rMod) % sizeDw)
                     if availDw > 0 then
-                        let rbVmid = int (cpRegs.[gcReg Navi22Regs.CP_RB_VMID] &&& 0xFu)
                         let rbBase =
                             (uint64 cpRegs.[gcReg Navi22Regs.CP_RB0_BASE] <<< 8) |||
                             (uint64 cpRegs.[gcReg Navi22Regs.CP_RB0_BASE_HI] <<< 40)
@@ -2610,6 +2662,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let cpRbCntlReg = gcReg Navi22Regs.CP_RB0_CNTL
     let cpRbWptrReg = gcReg Navi22Regs.CP_RB0_WPTR
     let cpRbWptrHiReg = gcReg Navi22Regs.CP_RB0_WPTR_HI
+    let cpRbWptrPollLoReg = gcReg Navi22Regs.CP_RB_WPTR_POLL_ADDR_LO
+    let cpRbWptrPollHiReg = gcReg Navi22Regs.CP_RB_WPTR_POLL_ADDR_HI
     let cpRbRptrReg = gcReg Navi22Regs.CP_RB0_RPTR
     let cpMeCntlReg = gcReg Navi22Regs.CP_ME_CNTL
     let cpMecCntlReg = gcReg Navi22Regs.CP_MEC_CNTL
@@ -3026,13 +3080,19 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 elif reg = Navi22Regs.CP_HQD_PQ_WPTR_LO then q.Wptr <- (q.Wptr &&& 0xFFFFFFFF00000000UL) ||| uint64 value
                 elif reg = Navi22Regs.CP_HQD_PQ_WPTR_HI then q.Wptr <- (q.Wptr &&& 0xFFFFFFFFUL) ||| (uint64 value <<< 32)
             | _ when cpRegs.ContainsKey off ->
+                let prevVal = cpRegs.[off]
                 cpRegs.[off] <- value
                 if enableMailboxStubs then
                     if off = cpRbBaseReg then
                         cpRptr <- 0UL
+                        cpLastPolledWptr <- 0UL
+                        cpPollForce <- false
                         cpFaulted <- false
                         cpBlocked <- false
                         cpIbStack <- []
+                    elif off = cpRbWptrPollLoReg || off = cpRbWptrPollHiReg then
+                        cpLastPolledWptr <- 0UL
+                        cpPollForce <- true
                     elif off = cpRbWptrReg then
                         cpWptr <- (cpWptr &&& 0xFFFFFFFF00000000UL) ||| uint64 value
                         runCp ()
@@ -3043,8 +3103,12 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     elif off = cpMecCntlReg && (value &&& ((1u <<< 28) ||| (1u <<< 30))) <> ((1u <<< 28) ||| (1u <<< 30)) then
                         runMec ()
                     elif off = cpRbActiveReg && value &&& 1u <> 0u then
+                        if prevVal &&& 1u = 0u then
+                            cpLastPolledWptr <- 0UL
+                            cpPollForce <- true
                         runCp ()
             | _ when sdmaRegs.ContainsKey off ->
+                let prevVal = sdmaRegs.[off]
                 sdmaRegs.[off] <- value
                 if off = sdma0UcodeData then sdmaUcodeLoaded.[0] <- true
                 elif off = sdma1UcodeData then sdmaUcodeLoaded.[1] <- true
@@ -3053,9 +3117,16 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         let s = sdmaState.[inst]
                         if off = sdmaReg inst Navi22Regs.SDMA0_GFX_RB_BASE then
                             s.Rptr <- 0UL
+                            s.LastPolledWptr <- 0UL
+                            s.PollForce <- false
                             s.Ib <- None
                             s.Blocked <- false
                             s.Faulted <- false
+                        elif off = sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_LO ||
+                             off = sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_HI ||
+                             off = sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_CNTL then
+                            s.LastPolledWptr <- 0UL
+                            s.PollForce <- true
                         elif off = sdmaReg inst Navi22Regs.SDMA0_GFX_RB_RPTR then
                             if sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_MINOR_PTR_UPDATE] &&& 1u <> 0u then
                                 s.Rptr <- (s.Rptr &&& 0xFFFFFFFF00000000UL) ||| uint64 value
@@ -3071,6 +3142,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         elif off = sdmaReg inst Navi22Regs.SDMA0_F32_CNTL && value &&& 1u = 0u then
                             runSdma inst
                         elif off = sdmaReg inst Navi22Regs.SDMA0_GFX_RB_CNTL && value &&& 1u <> 0u then
+                            if prevVal &&& 1u = 0u then
+                                s.LastPolledWptr <- 0UL
+                                s.PollForce <- true
                             runSdma inst
             | _ -> report ($"BAR{bar} write 0x{off:x}")
         else report ($"BAR{bar} write 0x{off:x}")
