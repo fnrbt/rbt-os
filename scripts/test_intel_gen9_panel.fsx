@@ -346,7 +346,42 @@ check -1 (edpAuxBlcDisplayCtlVal -1 false)
 for pct = 0 to 100 do
     check pct (edpAuxBlcPctFromLevel (edpAuxBlcLevelFromPct pct false) false)
     check pct (edpAuxBlcPctFromLevel (edpAuxBlcLevelFromPct pct true) true)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, lost route and failed posting reads"
+// Wave 14: eDP AUX PWM frequency programming (0x724..0x726, 0x728, 0x72A..0x72F),
+// dynamic/vblank-synced update flags (0x702[7:6]), and hybrid PWM-pin + AUX-enable detection.
+check 0x724 edpDpcdPwmgenBitCount
+check 0x725 edpDpcdPwmgenBitCountCapMin
+check 0x726 edpDpcdPwmgenBitCountCapMax
+check 0x728 edpDpcdBacklightFreqSet
+check 0x72A edpDpcdBacklightFreqCapMinMsb
+check 0x72C edpDpcdBacklightFreqCapMinLsb
+check 0x72D edpDpcdBacklightFreqCapMaxMsb
+check 0x72F edpDpcdBacklightFreqCapMaxLsb
+check (1 <<< 6) edpBlcDynamicCap
+check (1 <<< 7) edpBlcVblankUpdateCap
+check (1 <<< 7) edpBlcVblankUpdateEn
+check (struct (true, true, true, false, false, true)) (edpAuxBlcDecodeFlags 0x05 0xE6)
+check (struct (false, false, false, true, true, true)) (edpAuxBlcDecodeFlags 0x05 0x01)
+check true (edpAuxBlcIsHybrid 0x05 0x01)
+check false (edpAuxBlcIsHybrid 0x01 0x01)
+check false (edpAuxBlcIsHybrid -1 0x01)
+check (struct (false, false, false, false, false, false)) (edpAuxBlcDecodeFlags 0x05 -1)
+check 0x1A (edpAuxBlcFreqEnVal 0x12 true)
+check 0x12 (edpAuxBlcFreqEnVal 0x1A false)
+check -1 (edpAuxBlcFreqEnVal -1 true)
+check 0x5A (edpAuxBlcModeValEx 0x40 true true true)
+check 0x91 (edpAuxBlcDisplayCtlValEx 0x10 true true)
+check -1 (edpAuxBlcDisplayCtlValEx -1 true true)
+check 0x010203 (edpAuxBlcDecodeFreqCap 0x01 0x02 0x03)
+check -1 (edpAuxBlcDecodeFreqCap 0x01 -1 0x03)
+check (struct (true, 8, 16)) (edpAuxBlcDecodePwmgenRange 0xE8 0xF0)
+check (struct (false, 0, 0)) (edpAuxBlcDecodePwmgenRange 0x0C 0x08)
+check (struct (true, 16, 2)) (edpAuxBlcCalcFreqPreDivider 200 8 16 0 0)
+check 206 (edpAuxBlcFreqHzFromPreDivider 2 16)
+check (struct (false, 0, 0)) (edpAuxBlcCalcFreqPreDivider 50000000 8 16 0 0)
+check -1 (edpAuxBlcEncodeFreqSet 0)
+check 255 (edpAuxBlcEncodeFreqSet 255)
+check -1 (edpAuxBlcDecodeFreqSet -1)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, Wave 14 eDP AUX PWM freq/dynamic/vblank/hybrid flags, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then

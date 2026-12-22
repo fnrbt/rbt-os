@@ -370,6 +370,12 @@ let mdEdpAuxBlcProbe (s: int) =
     intelAuxBlcLsb <- 0
     intelAuxBlcEn <- 0
     intelAuxBlcMax <- 0
+    intelAuxBlcFreqAuxCap <- 0
+    intelAuxBlcDynCap <- 0
+    intelAuxBlcVblankCap <- 0
+    intelAuxBlcHybrid <- 0
+    intelAuxBlcFreqSet <- 0
+    intelAuxBlcPwmPn <- 0
     if s < 0 || s >= moSlots () || moKind.[s] <> 4 || not (IntelScanout.vbtBlcIsAux vbtBlcType vbtBlcMethod) then 0
     else
         let port = moPort s
@@ -378,13 +384,61 @@ let mdEdpAuxBlcProbe (s: int) =
         else
             let struct (auxSet, auxEn, lsb, maxLvl) =
                 IntelScanout.edpAuxBlcDecodeCaps mdRx.[1] mdRx.[2] mdRx.[3] mdRx.[4]
-            if not auxSet then 0
+            let struct (freqAuxCap, dynCap, vblankCap, hybridPwmAux, _, _) =
+                IntelScanout.edpAuxBlcDecodeFlags mdRx.[1] mdRx.[2]
+            intelAuxBlcFreqAuxCap <- if freqAuxCap then 1 else 0
+            intelAuxBlcDynCap <- if dynCap then 1 else 0
+            intelAuxBlcVblankCap <- if vblankCap then 1 else 0
+            intelAuxBlcHybrid <- if hybridPwmAux then 1 else 0
+            if not auxSet then
+                if hybridPwmAux then
+                    intelAuxBlcPort <- port
+                    intelAuxBlcEn <- if auxEn then 1 else 0
+                0
             else
                 intelAuxBlcPort <- port
                 intelAuxBlcLsb <- if lsb then 1 else 0
                 intelAuxBlcEn <- if auxEn then 1 else 0
                 intelAuxBlcMax <- maxLvl
                 intelAuxBlcReady <- 1
+                1
+
+let mdEdpAuxBlcProbeFreq (port: int) (targetHz: int) =
+    if intelAuxBlcReady = 0 || intelAuxBlcFreqAuxCap = 0 || targetHz <= 0 then
+        struct (0, 0, 0)
+    else
+        let nPn = mdDpcdRead port IntelScanout.edpDpcdPwmgenBitCountCapMin 2
+        let struct (pnOk, pnMin, pnMax) =
+            if nPn >= 2 then IntelScanout.edpAuxBlcDecodePwmgenRange mdRx.[1] mdRx.[2]
+            else struct (false, 0, 0)
+        if not pnOk then struct (0, 0, 0)
+        else
+            let nLo = mdDpcdRead port IntelScanout.edpDpcdBacklightFreqCapMinMsb 3
+            let capMin = if nLo >= 3 then IntelScanout.edpAuxBlcDecodeFreqCap mdRx.[1] mdRx.[2] mdRx.[3] else -1
+            let nHi = mdDpcdRead port IntelScanout.edpDpcdBacklightFreqCapMaxMsb 3
+            let capMax = if nHi >= 3 then IntelScanout.edpAuxBlcDecodeFreqCap mdRx.[1] mdRx.[2] mdRx.[3] else -1
+            if capMin < 0 || capMax < 0 then struct (0, 0, 0)
+            else
+                let struct (fitOk, pn, f) =
+                    IntelScanout.edpAuxBlcCalcFreqPreDivider targetHz pnMin pnMax capMin capMax
+                if fitOk then struct (1, pn, f) else struct (0, 0, 0)
+
+let mdEdpAuxBlcSetFreq (port: int) (pn: int) (freqSet: int) =
+    if intelAuxBlcReady = 0 || intelAuxBlcFreqAuxCap = 0 || pn < 0 || pn > 16 then 0
+    else
+        let encF = IntelScanout.edpAuxBlcEncodeFreqSet freqSet
+        if encF < 0 then 0
+        elif mdDpcdWrite1 port IntelScanout.edpDpcdPwmgenBitCount (pn &&& IntelScanout.edpPwmgenBitCountMask) <> 1 then 0
+        elif mdDpcdWrite1 port IntelScanout.edpDpcdBacklightFreqSet encF <> 1 then 0
+        else
+            let curMode = mdDpcdRead1 port IntelScanout.edpDpcdBacklightModeSet
+            let nextMode = IntelScanout.edpAuxBlcFreqEnVal curMode true
+            if nextMode < 0 then 0
+            elif nextMode <> (curMode &&& 0xFF) &&
+                 mdDpcdWrite1 port IntelScanout.edpDpcdBacklightModeSet nextMode <> 1 then 0
+            else
+                intelAuxBlcFreqSet <- encF
+                intelAuxBlcPwmPn <- pn
                 1
 
 let mdEdpAuxBlcReadPct (port: int) (lsbUsed: bool) =
@@ -431,6 +485,30 @@ let mdEdpAuxBlcEnable (port: int) (enable: bool) =
         else
             let curCtl = mdDpcdRead1 port IntelScanout.edpDpcdDisplayControl
             let nextCtl = IntelScanout.edpAuxBlcDisplayCtlVal curCtl enable
+            if nextCtl < 0 then 0
+            elif nextCtl = (curCtl &&& 0xFF) then 1
+            elif mdDpcdWrite1 port IntelScanout.edpDpcdDisplayControl nextCtl = 1 then 1
+            else 0
+
+let mdEdpAuxBlcEnableEx (port: int) (enable: bool) (freqAuxEn: bool) (vblankSync: bool) =
+    if intelAuxBlcReady = 0 then 0
+    else
+        let wantFreq = freqAuxEn && intelAuxBlcFreqAuxCap = 1
+        let wantVblank = vblankSync && intelAuxBlcVblankCap = 1
+        let modeOk =
+            if not enable then 1
+            else
+                let curMode = mdDpcdRead1 port IntelScanout.edpDpcdBacklightModeSet
+                let nextMode = IntelScanout.edpAuxBlcModeValEx curMode true wantFreq false
+                if nextMode < 0 then 0
+                elif nextMode = (curMode &&& 0xFF) then 1
+                elif mdDpcdWrite1 port IntelScanout.edpDpcdBacklightModeSet nextMode = 1 then 1
+                else 0
+        if modeOk = 0 then 0
+        elif intelAuxBlcEn = 0 then 1
+        else
+            let curCtl = mdDpcdRead1 port IntelScanout.edpDpcdDisplayControl
+            let nextCtl = IntelScanout.edpAuxBlcDisplayCtlValEx curCtl enable wantVblank
             if nextCtl < 0 then 0
             elif nextCtl = (curCtl &&& 0xFF) then 1
             elif mdDpcdWrite1 port IntelScanout.edpDpcdDisplayControl nextCtl = 1 then 1
