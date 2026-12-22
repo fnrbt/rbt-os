@@ -2858,10 +2858,11 @@ int main(void) {
             { "longToHexIntArg",             JVM_ERR_VERIFY },
             { "longToBinStrArg",             JVM_ERR_VERIFY },
             { "longToOctIntArg",             JVM_ERR_VERIFY },
-            { "unknownIntToUnsignedString",  JVM_ERR_NOT_FOUND },
-            { "unknownLongToUnsignedString", JVM_ERR_NOT_FOUND },
-            { "unknownIntToStringOneArg",    JVM_ERR_NOT_FOUND },
-            { "unknownLongToStringOneArg",   JVM_ERR_NOT_FOUND },
+            /* Implemented in Wave 28. */
+            { "unknownIntToUnsignedString",  JVM_OK },
+            { "unknownLongToUnsignedString", JVM_OK },
+            { "unknownIntToStringOneArg",    JVM_OK },
+            { "unknownLongToStringOneArg",   JVM_OK },
         };
         for (size_t i = 0; i < sizeof(w27_bad_ops) / sizeof(w27_bad_ops[0]); i++) {
             char msg[128];
@@ -2877,6 +2878,65 @@ int main(void) {
               vm.last_exception[0] != '\0' &&
               strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
               "java/lang/System.arraycopy remains strictly denied in W27");
+    }
+
+    /* Wave 28: Integer/Long decimal & unsigned formatting and radix parsing verification. */
+    {
+        static jvm_class_t c_w28, c_w28_bad;
+        CHECK(load_class(&vm, &c_w28, g_class_Wave28Test, sizeof(g_class_Wave28Test)) == 0,
+              "load Wave28Test");
+        CHECK(load_class(&vm, &c_w28_bad, g_class_Wave28BadOps, sizeof(g_class_Wave28BadOps)) == 0,
+              "load Wave28BadOps");
+        CHECK(vm.class_count == 70U, "host VM loaded 70/96 classes");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave28Test", "intFormatTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave28Test.intFormatTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave28Test", "intParseRadixTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave28Test.intParseRadixTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave28Test", "longFormatTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave28Test.longFormatTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave28Test", "longParseRadixTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave28Test.longParseRadixTest() == 1");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w28_bad_ops[] = {
+            { "intToStringOneLongArg",           JVM_ERR_VERIFY },
+            { "intToUnsignedStringLongArg",      JVM_ERR_VERIFY },
+            { "intToUnsignedStringRadixLongVal", JVM_ERR_VERIFY },
+            { "intToUnsignedStringRadixBadRadix",JVM_ERR_VERIFY },
+            { "intParseRadixIntStrArg",          JVM_ERR_VERIFY },
+            { "intParseRadixBadRadixType",       JVM_ERR_VERIFY },
+            { "intParseRadixNonStringObj",       JVM_ERR_VERIFY },
+            { "longToStringOneIntArg",           JVM_ERR_VERIFY },
+            { "longToUnsignedStringIntArg",      JVM_ERR_VERIFY },
+            { "longToUnsignedStringRadixIntVal", JVM_ERR_VERIFY },
+            { "longToUnsignedStringRadixBadRadix", JVM_ERR_VERIFY },
+            { "longParseRadixIntStrArg",         JVM_ERR_VERIFY },
+            { "longParseRadixBadRadixType",      JVM_ERR_VERIFY },
+            { "longParseRadixNonStringObj",      JVM_ERR_VERIFY },
+            { "unknownIntParseUnsignedInt",      JVM_ERR_NOT_FOUND },
+            { "unknownLongParseUnsignedLong",    JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w28_bad_ops) / sizeof(w28_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave28BadOps", w28_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave28BadOps.%s rejected with %d",
+                     w28_bad_ops[i].name, (int)w28_bad_ops[i].want);
+            CHECK(rc == w28_bad_ops[i].want, msg);
+        }
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W28");
     }
 
     (void)jvm_vm_gc(&vm);

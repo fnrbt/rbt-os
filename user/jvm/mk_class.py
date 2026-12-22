@@ -10767,6 +10767,427 @@ def build_wave27_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave28_test() -> bytes:
+    """Wave 28: Integer/Long decimal & unsigned formatting and radix parsing."""
+    cb = ClassBuilder("Wave28Test")
+
+    def assert_str_eq(c: CodeBuilder, expected: str, fail_lbl: str) -> None:
+        c.ldc_str(expected)
+        c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+        c.branch(OP_IFEQ, fail_lbl)
+
+    def assert_int_eq(c: CodeBuilder, expected: int, fail_lbl: str) -> None:
+        c.ldc_int(expected)
+        c.branch(OP_IF_ICMPNE, fail_lbl)
+
+    def assert_long_eq(c: CodeBuilder, expected: int, fail_lbl: str) -> None:
+        c.ldc_long(expected)
+        c.op(OP_LCMP)
+        c.branch(OP_IFNE, fail_lbl)
+
+    int_min = -2147483648
+    int_max = 2147483647
+    long_min = -9223372036854775808
+    long_max = 9223372036854775807
+
+    # 1. intFormatTest()I -> 1
+    c = CodeBuilder(cb)
+    for val, expected in [
+        (0, "0"),
+        (1, "1"),
+        (-1, "-1"),
+        (42, "42"),
+        (-42, "-42"),
+        (int_max, "2147483647"),
+        (int_min, "-2147483648"),
+    ]:
+        c.ldc_int(val).invokestatic("java/lang/Integer", "toString", "(I)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f28_if")
+
+    for val, expected in [
+        (0, "0"),
+        (1, "1"),
+        (42, "42"),
+        (-1, "4294967295"),
+        (-42, "4294967254"),
+        (int_max, "2147483647"),
+        (int_min, "2147483648"),
+    ]:
+        c.ldc_int(val).invokestatic("java/lang/Integer", "toUnsignedString", "(I)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f28_if")
+
+    for val, radix, expected in [
+        (0, 2, "0"),
+        (0, 8, "0"),
+        (0, 10, "0"),
+        (0, 16, "0"),
+        (0, 36, "0"),
+        (0, 1, "0"),
+        (0, 37, "0"),
+        (0, -5, "0"),
+        (42, 2, "101010"),
+        (42, 36, "16"),
+        (-1, 2, "1" * 32),
+        (-1, 8, "37777777777"),
+        (-1, 10, "4294967295"),
+        (-1, 16, "ffffffff"),
+        (-1, 36, "1z141z3"),
+        (-1, 1, "4294967295"),
+        (-1, 0, "4294967295"),
+        (-1, -10, "4294967295"),
+        (-1, 37, "4294967295"),
+        (-1, int_min, "4294967295"),
+        (-1, int_max, "4294967295"),
+        (-42, 10, "4294967254"),
+        (-42, 16, "ffffffd6"),
+        (int_min, 2, "1" + "0" * 31),
+        (int_min, 8, "20000000000"),
+        (int_min, 10, "2147483648"),
+        (int_min, 16, "80000000"),
+        (int_min, 36, "zik0zk"),
+        (int_min, 1, "2147483648"),
+        (int_max, 2, "1" * 31),
+        (int_max, 8, "17777777777"),
+        (int_max, 10, "2147483647"),
+        (int_max, 16, "7fffffff"),
+        (int_max, 36, "zik0zj"),
+        (int_max, 37, "2147483647"),
+    ]:
+        c.ldc_int(val).ldc_int(radix)
+        c.invokestatic("java/lang/Integer", "toUnsignedString", "(II)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f28_if")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f28_if").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intFormatTest", "()I", 4, 0, c)
+
+    # 2. intParseRadixTest()I -> 1
+    c = CodeBuilder(cb)
+    for text, radix, expected in [
+        ("0", 2, 0),
+        ("0", 10, 0),
+        ("0", 16, 0),
+        ("0", 36, 0),
+        ("+0", 10, 0),
+        ("-0", 10, 0),
+        ("101010", 2, 42),
+        ("-101010", 2, -42),
+        ("+101010", 2, 42),
+        ("0000101", 2, 5),
+        ("7fFfFfFf", 16, int_max),
+        ("-80000000", 16, int_min),
+        ("+7fffffff", 16, int_max),
+        ("2147483647", 10, int_max),
+        ("-2147483648", 10, int_min),
+        ("1" * 31, 2, int_max),
+        ("-1" + "0" * 31, 2, int_min),
+        ("17777777777", 8, int_max),
+        ("-20000000000", 8, int_min),
+        ("zik0zj", 36, int_max),
+        ("-ZIK0ZK", 36, int_min),
+    ]:
+        c.ldc_str(text).ldc_int(radix)
+        c.invokestatic("java/lang/Integer", "parseInt", "(Ljava/lang/String;I)I")
+        assert_int_eq(c, expected, "f28_ip")
+
+    # Round-trip parseInt(toString(val, r), r) == val
+    for val in (int_min, 42):
+        for r in (2, 8, 10, 16, 36):
+            c.ldc_int(val).ldc_int(r)
+            c.invokestatic("java/lang/Integer", "toString", "(II)Ljava/lang/String;")
+            c.ldc_int(r)
+            c.invokestatic("java/lang/Integer", "parseInt", "(Ljava/lang/String;I)I")
+            assert_int_eq(c, val, "f28_ip")
+
+    int_bad_cases = [
+        (None, 10),
+        ("", 10),
+        ("+", 10),
+        ("-", 10),
+        ("0", 1),
+        ("0", 0),
+        ("0", -10),
+        ("0", 37),
+        ("0", int_min),
+        ("0", int_max),
+        ("2", 2),
+        ("8", 8),
+        ("a", 10),
+        ("g", 16),
+        (" 1", 10),
+        ("1 ", 10),
+        ("--1", 10),
+        ("+-1", 10),
+        ("2147483648", 10),
+        ("-2147483649", 10),
+        ("80000000", 16),
+        ("-80000001", 16),
+        ("1" + "0" * 31, 2),
+        ("-1" + "0" * 30 + "1", 2),
+        ("zik0zk", 36),
+        ("-zik0zl", 36),
+        ("99999999999999999999", 10),
+    ]
+    for idx, (text, radix) in enumerate(int_bad_cases):
+        s_lbl = f"ip_s_{idx}"
+        e_lbl = f"ip_e_{idx}"
+        h_lbl = f"ip_h_{idx}"
+        n_lbl = f"ip_n_{idx}"
+        c.label(s_lbl)
+        if text is None:
+            c.op(OP_ACONST_NULL)
+        else:
+            c.ldc_str(text)
+        c.ldc_int(radix)
+        c.invokestatic("java/lang/Integer", "parseInt", "(Ljava/lang/String;I)I")
+        c.op(OP_POP)
+        c.label(e_lbl)
+        c.branch(OP_GOTO, "f28_ip")
+        c.label(h_lbl)
+        c.op(OP_POP)
+        c.branch(OP_GOTO, n_lbl)
+        c.catch(s_lbl, e_lbl, h_lbl, "java/lang/NumberFormatException")
+        c.label(n_lbl)
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f28_ip").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intParseRadixTest", "()I", 4, 0, c)
+
+    # 3. longFormatTest()I -> 1
+    c = CodeBuilder(cb)
+    for val, expected in [
+        (0, "0"),
+        (1, "1"),
+        (-1, "-1"),
+        (42, "42"),
+        (-42, "-42"),
+        (long_max, "9223372036854775807"),
+        (long_min, "-9223372036854775808"),
+    ]:
+        c.ldc_long(val).invokestatic("java/lang/Long", "toString", "(J)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f28_lf")
+
+    for val, expected in [
+        (0, "0"),
+        (1, "1"),
+        (42, "42"),
+        (-1, "18446744073709551615"),
+        (-42, "18446744073709551574"),
+        (long_max, "9223372036854775807"),
+        (long_min, "9223372036854775808"),
+    ]:
+        c.ldc_long(val).invokestatic("java/lang/Long", "toUnsignedString", "(J)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f28_lf")
+
+    for val, radix, expected in [
+        (0, 2, "0"),
+        (0, 8, "0"),
+        (0, 10, "0"),
+        (0, 16, "0"),
+        (0, 36, "0"),
+        (0, 1, "0"),
+        (0, 37, "0"),
+        (0, -5, "0"),
+        (-1, 2, "1" * 64),
+        (-1, 8, "1777777777777777777777"),
+        (-1, 10, "18446744073709551615"),
+        (-1, 16, "ffffffffffffffff"),
+        (-1, 36, "3w5e11264sgsf"),
+        (-1, 1, "18446744073709551615"),
+        (-1, 0, "18446744073709551615"),
+        (-1, -10, "18446744073709551615"),
+        (-1, 37, "18446744073709551615"),
+        (-1, int_min, "18446744073709551615"),
+        (-1, int_max, "18446744073709551615"),
+        (-42, 36, "3w5e11264sgra"),
+        (long_min, 2, "1" + "0" * 63),
+        (long_min, 8, "1000000000000000000000"),
+        (long_min, 10, "9223372036854775808"),
+        (long_min, 16, "8000000000000000"),
+        (long_min, 36, "1y2p0ij32e8e8"),
+        (long_min, 1, "9223372036854775808"),
+        (long_max, 2, "1" * 63),
+        (long_max, 8, "777777777777777777777"),
+        (long_max, 10, "9223372036854775807"),
+        (long_max, 16, "7fffffffffffffff"),
+        (long_max, 36, "1y2p0ij32e8e7"),
+        (long_max, 37, "9223372036854775807"),
+    ]:
+        c.ldc_long(val).ldc_int(radix)
+        c.invokestatic("java/lang/Long", "toUnsignedString", "(JI)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f28_lf")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f28_lf").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longFormatTest", "()I", 5, 0, c)
+
+    # 4. longParseRadixTest()I -> 1
+    c = CodeBuilder(cb)
+    for text, radix, expected in [
+        ("0", 2, 0),
+        ("0", 10, 0),
+        ("0", 16, 0),
+        ("0", 36, 0),
+        ("+0", 10, 0),
+        ("-0", 10, 0),
+        ("101010", 2, 42),
+        ("-101010", 2, -42),
+        ("0000101", 2, 5),
+        ("7fFfFfFfFfFfFfFf", 16, long_max),
+        ("-8000000000000000", 16, long_min),
+        ("9223372036854775807", 10, long_max),
+        ("-9223372036854775808", 10, long_min),
+        ("+9223372036854775807", 10, long_max),
+        ("1" * 63, 2, long_max),
+        ("-1" + "0" * 63, 2, long_min),
+        ("777777777777777777777", 8, long_max),
+        ("-1000000000000000000000", 8, long_min),
+        ("1y2p0ij32e8e7", 36, long_max),
+        ("-1Y2P0IJ32E8E8", 36, long_min),
+    ]:
+        c.ldc_str(text).ldc_int(radix)
+        c.invokestatic("java/lang/Long", "parseLong", "(Ljava/lang/String;I)J")
+        assert_long_eq(c, expected, "f28_lp")
+
+    # Round-trip parseLong(toString(val, r), r) == val
+    for val in (long_min, -42):
+        for r in (2, 8, 10, 16, 36):
+            c.ldc_long(val).ldc_int(r)
+            c.invokestatic("java/lang/Long", "toString", "(JI)Ljava/lang/String;")
+            c.ldc_int(r)
+            c.invokestatic("java/lang/Long", "parseLong", "(Ljava/lang/String;I)J")
+            assert_long_eq(c, val, "f28_lp")
+
+    long_bad_cases = [
+        (None, 10),
+        ("", 10),
+        ("+", 10),
+        ("-", 10),
+        ("0", 1),
+        ("0", 0),
+        ("0", -10),
+        ("0", 37),
+        ("0", int_min),
+        ("0", int_max),
+        ("2", 2),
+        ("8", 8),
+        ("a", 10),
+        ("g", 16),
+        (" 1", 10),
+        ("1 ", 10),
+        ("--1", 10),
+        ("+-1", 10),
+        ("9223372036854775808", 10),
+        ("-9223372036854775809", 10),
+        ("8000000000000000", 16),
+        ("-8000000000000001", 16),
+        ("1" + "0" * 63, 2),
+        ("-1" + "0" * 62 + "1", 2),
+        ("1y2p0ij32e8e8", 36),
+        ("-1y2p0ij32e8e9", 36),
+        ("99999999999999999999999", 10),
+    ]
+    for idx, (text, radix) in enumerate(long_bad_cases):
+        s_lbl = f"lp_s_{idx}"
+        e_lbl = f"lp_e_{idx}"
+        h_lbl = f"lp_h_{idx}"
+        n_lbl = f"lp_n_{idx}"
+        c.label(s_lbl)
+        if text is None:
+            c.op(OP_ACONST_NULL)
+        else:
+            c.ldc_str(text)
+        c.ldc_int(radix)
+        c.invokestatic("java/lang/Long", "parseLong", "(Ljava/lang/String;I)J")
+        c.op(OP_POP2)
+        c.label(e_lbl)
+        c.branch(OP_GOTO, "f28_lp")
+        c.label(h_lbl)
+        c.op(OP_POP)
+        c.branch(OP_GOTO, n_lbl)
+        c.catch(s_lbl, e_lbl, h_lbl, "java/lang/NumberFormatException")
+        c.label(n_lbl)
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f28_lp").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longParseRadixTest", "()I", 5, 0, c)
+
+    return cb.build()
+
+
+def build_wave28_malformed_ops() -> bytes:
+    """Malformed operand types and unknown-method checks for Wave 28 Integer/Long APIs."""
+    cb = ClassBuilder("Wave28BadOps")
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Integer", "toString", "(I)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intToStringOneLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Integer", "toUnsignedString", "(I)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intToUnsignedStringLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).iconst(10).invokestatic("java/lang/Integer", "toUnsignedString", "(II)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intToUnsignedStringRadixLongVal", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).ldc_str("10").invokestatic("java/lang/Integer", "toUnsignedString", "(II)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intToUnsignedStringRadixBadRadix", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(10).invokestatic("java/lang/Integer", "parseInt", "(Ljava/lang/String;I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intParseRadixIntStrArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").ldc_str("10").invokestatic("java/lang/Integer", "parseInt", "(Ljava/lang/String;I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intParseRadixBadRadixType", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").iconst(10)
+    c.invokestatic("java/lang/Integer", "parseInt", "(Ljava/lang/String;I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intParseRadixNonStringObj", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Long", "toString", "(J)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longToStringOneIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Long", "toUnsignedString", "(J)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longToUnsignedStringIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(10).invokestatic("java/lang/Long", "toUnsignedString", "(JI)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longToUnsignedStringRadixIntVal", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).ldc_str("10").invokestatic("java/lang/Long", "toUnsignedString", "(JI)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longToUnsignedStringRadixBadRadix", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(10).invokestatic("java/lang/Long", "parseLong", "(Ljava/lang/String;I)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longParseRadixIntStrArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").ldc_str("10").invokestatic("java/lang/Long", "parseLong", "(Ljava/lang/String;I)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longParseRadixBadRadixType", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").iconst(10)
+    c.invokestatic("java/lang/Long", "parseLong", "(Ljava/lang/String;I)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longParseRadixNonStringObj", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").iconst(10).invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownIntParseUnsignedInt", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").iconst(10).invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;I)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownLongParseUnsignedLong", "()V", 3, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -10992,6 +11413,8 @@ def main() -> int:
         "Wave26BadOps": build_wave26_malformed_ops(),
         "Wave27Test": build_wave27_test(),
         "Wave27BadOps": build_wave27_malformed_ops(),
+        "Wave28Test": build_wave28_test(),
+        "Wave28BadOps": build_wave28_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }
