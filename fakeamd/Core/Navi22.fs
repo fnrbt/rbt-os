@@ -535,6 +535,12 @@ type private Navi22HqdQueue =
       mutable Blocked: bool
       mutable Faulted: bool }
 
+type private Navi22PspPendingCommit =
+    | NoPspCommit
+    | CommitPspSetupTmr of mc: uint64 * size: uint64
+    | CommitPspDestroyTmr
+    | CommitPspFw of LoadedFw * nextTmr: uint64
+
 /// Public boot interfaces plus GFXHUB v2.1 / IH v5.0 / SDMA v5.2 / GFX10 CP / PSP v11 / SMU v11.
 /// The default 3-arg constructor keeps MP0/MP1, IH, SDMA and GFX10 execution cold; opt-in
 /// mailbox/engine mode (enableMailboxStubs = true) exercises PSP v11 GPCOM ring
@@ -1130,6 +1136,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         let mutable fwLo = 0u
         let mutable fwHi = 0u
         let mutable session = 0u
+        let mutable pending = NoPspCommit
         if bufSize < 960u then
             status <- Navi22Regs.PSP_GFX_STATUS_INVALID_PARAM
         else
@@ -1140,13 +1147,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 if size < 4096UL || ((addr ||| size) &&& 0xFFFUL) <> 0UL then
                     status <- Navi22Regs.PSP_GFX_STATUS_INVALID_PARAM
                 else
-                    pspTmrMc <- addr
-                    pspTmrSize <- size
-                    pspTmrNext <- 0UL
+                    pending <- CommitPspSetupTmr (addr, size)
             | c when c = Navi22Regs.GFX_CMD_ID_DESTROY_TMR ->
-                pspTmrMc <- 0UL
-                pspTmrSize <- 0UL
-                pspTmrNext <- 0UL
+                pending <- CommitPspDestroyTmr
             | c when c = Navi22Regs.GFX_CMD_ID_LOAD_IP_FW ->
                 let src = mcPair (rd32le pspCmdBuf u) (rd32le pspCmdBuf (u + 4))
                 let fwSize = rd32le pspCmdBuf (u + 8)
@@ -1167,12 +1170,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         let img = Array.zeroCreate<byte> (int fwSize)
                         if readMcBytes src img 0 img.Length false && writeMcBytes dst img 0 img.Length false then
                             let ver = if img.Length >= 4 then rd32le img 0 else 0u
-                            pspLoadedFw.[fwType] <- { Type = fwType; Size = img.Length; TmrMc = dst; Version = ver }
-                            if fwType = Navi22Regs.GFX_FW_TYPE_SDMA0 then sdmaUcodeLoaded.[0] <- true
-                            elif fwType = Navi22Regs.GFX_FW_TYPE_SDMA1 then sdmaUcodeLoaded.[1] <- true
-                            pspTmrNext <- (pspTmrNext + uint64 fwSize + 0xFFFUL) &&& ~~~0xFFFUL
+                            let nextTmr = (pspTmrNext + uint64 fwSize + 0xFFFUL) &&& ~~~0xFFFUL
                             fwLo <- uint32 dst
                             fwHi <- uint32 (dst >>> 32)
+                            pending <- CommitPspFw ({ Type = fwType; Size = img.Length; TmrMc = dst; Version = ver }, nextTmr)
                         else
                             status <- Navi22Regs.PSP_GFX_STATUS_NO_MEM
             | _ ->
@@ -1183,8 +1184,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         wr32le pspCmdBuf 868 session
         wr32le pspCmdBuf 872 fwLo
         wr32le pspCmdBuf 876 fwHi
-        if status <> Navi22Regs.PSP_GFX_STATUS_OK then pspCmdFailures <- pspCmdFailures + 1
-        pspCommands <- pspCommands + 1
+        status, pending
     let processPspRing (wptr: uint32) =
         if pspRingActive && pspSosAlive && pspRingLen >= 64u && (pspRingLen &&& 63u) = 0u then
             let sizeDw = pspRingLen / 4u
@@ -1212,11 +1212,39 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             if not (readMcBytes cmdMc pspCmdBuf 0 1024 false) then
                                 stop <- true
                             else
-                                executePspCmd ()
+                                let status, pending = executePspCmd ()
                                 // Response must be written before the fence (psp_v11_0 / amdgpu_psp.c).
-                                writeMcBytes (cmdMc + 864UL) pspCmdBuf 864 96 false |> ignore
-                                if fenceMc <> 0UL then writeMcU32 fenceMc fenceVal false |> ignore
-                                pspKmRingRptr <- (pspKmRingRptr + 16u) % sizeDw
+                                if not (writeMcBytes (cmdMc + 864UL) pspCmdBuf 864 96 false) then
+                                    report ($"PSP response write fault addr=0x{cmdMc + 864UL:x}")
+                                    pspCmdFailures <- pspCmdFailures + 1
+                                    stop <- true
+                                elif fenceMc <> 0UL && fenceMc > UInt64.MaxValue - 3UL then
+                                    report ($"PSP fence address overflow addr=0x{fenceMc:x}")
+                                    pspCmdFailures <- pspCmdFailures + 1
+                                    stop <- true
+                                elif fenceMc <> 0UL && not (writeMcU32 fenceMc fenceVal false) then
+                                    report ($"PSP fence write fault addr=0x{fenceMc:x}")
+                                    pspCmdFailures <- pspCmdFailures + 1
+                                    stop <- true
+                                else
+                                    match pending with
+                                    | NoPspCommit -> ()
+                                    | CommitPspSetupTmr (addr, size) ->
+                                        pspTmrMc <- addr
+                                        pspTmrSize <- size
+                                        pspTmrNext <- 0UL
+                                    | CommitPspDestroyTmr ->
+                                        pspTmrMc <- 0UL
+                                        pspTmrSize <- 0UL
+                                        pspTmrNext <- 0UL
+                                    | CommitPspFw (fw, nextTmr) ->
+                                        pspLoadedFw.[fw.Type] <- fw
+                                        if fw.Type = Navi22Regs.GFX_FW_TYPE_SDMA0 then sdmaUcodeLoaded.[0] <- true
+                                        elif fw.Type = Navi22Regs.GFX_FW_TYPE_SDMA1 then sdmaUcodeLoaded.[1] <- true
+                                        pspTmrNext <- nextTmr
+                                    if status <> Navi22Regs.PSP_GFX_STATUS_OK then pspCmdFailures <- pspCmdFailures + 1
+                                    pspCommands <- pspCommands + 1
+                                    pspKmRingRptr <- (pspKmRingRptr + 16u) % sizeDw
     let handleSmuMsg msg arg =
         smuLastMsg <- msg
         let ok v = Navi22Regs.PPSMC_Result_OK, v
@@ -2268,7 +2296,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                     Some (if is64 then mcPair lo hi else uint64 lo)
                                 | 1u | 2u ->
                                     let addr = mcPair (dw 2 &&& 0xFFFFFFFCu) (dw 3)
-                                    if is64 then readMcU64V vmid addr true
+                                    if is64 && addr > UInt64.MaxValue - 7UL then
+                                        report ($"GFX10 COPY_DATA src address overflow 0x{addr:x}")
+                                        None
+                                    elif is64 then readMcU64V vmid addr true
                                     else readMcU32V vmid addr true |> Option.map uint64
                                 | 5u ->
                                     Some (if is64 then mcPair (dw 2) (dw 3) else uint64 (dw 2))
@@ -2290,10 +2321,14 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                     if is64 then writeRegByByteOff (uint64 (reg + 1) * 4UL) (uint32 (value >>> 32))
                                 | 1u | 2u | 5u ->
                                     let addr = mcPair (dw 4 &&& 0xFFFFFFFCu) (dw 5)
-                                    let wrOk =
-                                        if is64 then writeMcU64V vmid addr value true
-                                        else writeMcU32V vmid addr (uint32 value) true
-                                    if not wrOk then faulted <- true
+                                    if is64 && addr > UInt64.MaxValue - 7UL then
+                                        report ($"GFX10 COPY_DATA dst address overflow 0x{addr:x}")
+                                        faulted <- true
+                                    else
+                                        let wrOk =
+                                            if is64 then writeMcU64V vmid addr value true
+                                            else writeMcU32V vmid addr (uint32 value) true
+                                        if not wrOk then faulted <- true
                                 | d ->
                                     report ($"GFX10 COPY_DATA DST_SEL {d}")
                                     faulted <- true
@@ -2355,10 +2390,19 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let wrOk =
                                 match dataSel with
                                 | 1u -> writeMcU32V vmid addr (dw 5) true
-                                | 2u -> writeMcU64V vmid addr (mcPair (dw 5) (dw 6)) true
+                                | 2u ->
+                                    if addr > UInt64.MaxValue - 7UL then
+                                        report ($"GFX10 RELEASE_MEM dataSel=2 address overflow 0x{addr:x}")
+                                        false
+                                    else
+                                        writeMcU64V vmid addr (mcPair (dw 5) (dw 6)) true
                                 | 3u ->
-                                    ihTimestamp <- ihTimestamp + 1UL
-                                    writeMcU64V vmid addr ihTimestamp true
+                                    if addr > UInt64.MaxValue - 7UL then
+                                        report ($"GFX10 RELEASE_MEM dataSel=3 address overflow 0x{addr:x}")
+                                        false
+                                    else
+                                        ihTimestamp <- ihTimestamp + 1UL
+                                        writeMcU64V vmid addr ihTimestamp true
                                 | _ -> true
                             if not wrOk then faulted <- true
                             elif intSel <> 0u then raiseCpEop (dw 5)
@@ -2405,8 +2449,12 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             faulted <- true
                         else
                             let addr = mcPair (dw 3 &&& 0xFFFFFFFCu) (dw 4)
-                            if addr <> 0UL && not (writeMcU64V vmid addr (mcPair (dw 5) (dw 6)) true) then
-                                faulted <- true
+                            if addr <> 0UL then
+                                if addr > UInt64.MaxValue - 7UL then
+                                    report ($"GFX10 QUERY_STATUS address overflow 0x{addr:x}")
+                                    faulted <- true
+                                elif not (writeMcU64V vmid addr (mcPair (dw 5) (dw 6)) true) then
+                                    faulted <- true
                     | o when o = Navi22Regs.PACKET3_COND_EXEC ->
                         if pktLen <> 5 then
                             report ($"GFX10 COND_EXEC length {pktLen}, expected 5")
