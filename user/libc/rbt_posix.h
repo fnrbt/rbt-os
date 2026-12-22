@@ -454,6 +454,9 @@ int  rbt_posix_attach_stdio(rbt_posix_ctx_t *ctx, int fd, uint32_t accmode);
 int  rbt_posix_register_socket(rbt_posix_ctx_t *ctx, int64_t sock_handle,
                                uint32_t status_flags, uint32_t fd_flags);
 
+/* Query the backing handle of a socket FD. Returns 0 on success or positive errno. */
+int  rbt_posix_socket_handle(const rbt_posix_ctx_t *ctx, int fd, int64_t *out_handle);
+
 /* --------------------------------------------------------------------------
  * Virtual FS namespace mounting & path resolution
  * -------------------------------------------------------------------------- */
