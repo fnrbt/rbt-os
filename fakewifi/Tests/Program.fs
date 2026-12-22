@@ -6764,6 +6764,360 @@ let private testWpaSaeEcReturnChecksAndDoneGate () =
             (countsAndNoIgnore && randScalarOk && saeCommitOk && onSaeOk)
             $"counts={countsAndNoIgnore}(r={redLines.Length},m={mulLines.Length}) rs={randScalarOk} sc={saeCommitOk} onSae={onSaeOk}"
 
+let private testWpaSaeRejectAndZeroCryptoIgnore () =
+    let isZeroRange (buf: byte[]) (off: int) (len: int) =
+        let mutable z = true
+        for i in off .. off + len - 1 do
+            if buf.[i] <> 0uy then z <- false
+        z
+
+    // Deterministic model mirroring os/wpa.fs W29 edits:
+    // cryptoP256ScalarAddK, cryptoP256NegK, and wpOnSae reject latching/wipe.
+    let st = Array.zeroCreate<byte> (4096 * 2)
+    let wpPwOff = 0
+    let wpPmkOff = 272
+    let wpPweOff = 432
+    let wpRandOff = 496
+    let wpMaskOff = 528
+    let wpScalarOff = 560
+    let wpElemOff = 592
+    let wpPScalarOff = 656
+    let wpPElemOff = 688
+    let wpKckOff = 752
+    let wpTmpOff = 1024
+    let wpTmp2Off = 2048
+    let wpBufOff = 4096 + 1536
+
+    let mutable activeFlag = 1
+    let mutable doneFlag = 0
+    let mutable saeState = 0
+    let mutable sendConfirm = 0
+    let mutable saeTxCount = 0
+    let mutable saeDoneCount = 0
+    let mutable saeDoneStatus = -1
+    let mutable mulCalls = 0
+    let mutable negCalls = 0
+    let mutable scalarAddCalls = 0
+    let mutable kdfCalls = 0
+    let mutable confirmCalls = 0
+    let mutable antiClogCalls = 0
+    let mutable peerCommitCalls = 0
+    let mutable peerConfirmCalls = 0
+
+    let mutable nextScalarAddRc = 1
+    let mutable nextMulRc = 1
+    let mutable nextNegRc = 1
+    let mutable nextKdfRc = 64
+    let mutable nextConfirmRc = 1
+
+    let reset () =
+        Array.Clear(st, 0, st.Length)
+        activeFlag <- 1
+        doneFlag <- 0
+        saeState <- 0
+        sendConfirm <- 0
+        saeTxCount <- 0
+        saeDoneCount <- 0
+        saeDoneStatus <- -1
+        mulCalls <- 0
+        negCalls <- 0
+        scalarAddCalls <- 0
+        kdfCalls <- 0
+        confirmCalls <- 0
+        antiClogCalls <- 0
+        peerCommitCalls <- 0
+        peerConfirmCalls <- 0
+        nextScalarAddRc <- 1
+        nextMulRc <- 1
+        nextNegRc <- 1
+        nextKdfRc <- 64
+        nextConfirmRc <- 1
+
+    let fillSecrets () =
+        Array.fill st wpPwOff 16 0x11uy
+        Array.fill st wpPmkOff 32 0x22uy
+        Array.fill st wpPweOff 64 0x33uy
+        Array.fill st wpRandOff 32 0x44uy
+        Array.fill st wpMaskOff 32 0x55uy
+        Array.fill st wpScalarOff 32 0x66uy
+        Array.fill st wpElemOff 64 0x77uy
+        Array.fill st wpPScalarOff 32 0x88uy
+        Array.fill st wpPElemOff 64 0x99uy
+        Array.fill st wpKckOff 32 0xAAuy
+        Array.fill st wpTmpOff 1024 0xBBuy
+        Array.fill st wpTmp2Off 1024 0xCCuy
+        Array.fill st wpBufOff 128 0xDDuy
+
+    let wpFinish (status: int) =
+        doneFlag <- 1
+        if status <> 0 && saeState < 3 then
+            saeDoneCount <- saeDoneCount + 1
+            saeDoneStatus <- status
+
+    let simScalarAdd (outOff: int) =
+        scalarAddCalls <- scalarAddCalls + 1
+        Array.fill st outOff 32 0x7Cuy
+        nextScalarAddRc
+
+    let simMul () =
+        mulCalls <- mulCalls + 1
+        Array.fill st wpTmpOff 64 0x8Duy
+        nextMulRc
+
+    let simNeg () =
+        negCalls <- negCalls + 1
+        Array.fill st wpElemOff 64 0x9Euy
+        nextNegRc
+
+    let wpSaeCommit () =
+        Array.fill st wpPweOff 64 0x6Buy
+        let mutable good = 0
+        while good = 0 do
+            Array.fill st wpRandOff 32 0xA1uy
+            Array.fill st wpMaskOff 32 0xA2uy
+            if simScalarAdd wpScalarOff <> 1 then good <- -1
+            else good <- 1
+        if good < 0 then
+            Array.fill st wpRandOff 32 0uy
+            Array.fill st wpMaskOff 32 0uy
+            Array.fill st wpScalarOff 32 0uy
+            Array.fill st wpPweOff 64 0uy
+            wpFinish 1
+        else
+            if simMul () = 1 && simNeg () = 1 then
+                Array.fill st wpTmpOff 64 0uy
+                st.[wpBufOff] <- 19uy
+                st.[wpBufOff + 1] <- 0uy
+                Array.blit st wpScalarOff st (wpBufOff + 2) 32
+                Array.blit st wpElemOff st (wpBufOff + 34) 64
+                sendConfirm <- 0
+                saeState <- 1
+                saeTxCount <- saeTxCount + 1
+            else
+                Array.fill st wpTmpOff 64 0uy
+                Array.fill st wpElemOff 64 0uy
+                Array.fill st wpScalarOff 32 0uy
+                Array.fill st wpMaskOff 32 0uy
+                Array.fill st wpRandOff 32 0uy
+                Array.fill st wpPweOff 64 0uy
+                wpFinish 1
+
+    let wpOnPeerCommit () =
+        Array.fill st wpTmpOff 1024 0x55uy
+        let ksOk = true
+        let kdfOk =
+            if ksOk && simScalarAdd (wpTmpOff + 384) = 1 then
+                kdfCalls <- kdfCalls + 1
+                Array.fill st (wpTmpOff + 512) 64 0x66uy
+                nextKdfRc = 64
+            else false
+        if kdfOk then
+            Array.blit st (wpTmpOff + 640) st wpPScalarOff 32
+            Array.blit st (wpTmpOff + 672) st wpPElemOff 64
+            Array.blit st (wpTmpOff + 512) st wpKckOff 32
+            Array.blit st (wpTmpOff + 544) st wpPmkOff 32
+            Array.fill st wpTmpOff 1024 0uy
+            confirmCalls <- confirmCalls + 1
+            if nextConfirmRc = 1 then
+                sendConfirm <- 1
+                saeState <- 2
+                saeTxCount <- saeTxCount + 1
+            else
+                Array.fill st wpBufOff 34 0uy
+                Array.fill st wpKckOff 32 0uy
+                Array.fill st wpPmkOff 32 0uy
+                Array.fill st wpPScalarOff 32 0uy
+                Array.fill st wpPElemOff 64 0uy
+                wpFinish 1
+        else
+            Array.fill st wpTmpOff 1024 0uy
+            wpFinish 1
+
+    let wpOnSae (seqNum: int) (status: int) (len: int) =
+        if doneFlag = 0 then
+            if len >= 0 && len <= 256 then
+                if status = 76 then
+                    if seqNum = 1 && saeState = 1 then antiClogCalls <- antiClogCalls + 1
+                elif status <> 0 && status <> 126 then
+                    if (seqNum = 1 && saeState = 1) || (seqNum = 2 && saeState = 2) then
+                        doneFlag <- 1
+                        activeFlag <- 0
+                        Array.Clear(st, 0, st.Length)
+                        saeDoneCount <- saeDoneCount + 1
+                        saeDoneStatus <- status
+                else
+                    if seqNum = 1 && saeState = 1 && status = 0 then peerCommitCalls <- peerCommitCalls + 1
+                    elif seqNum = 2 && saeState = 2 && status = 0 then peerConfirmCalls <- peerConfirmCalls + 1
+
+    // 1. wpSaeCommit cryptoP256ScalarAddK failure (0 and 2).
+    reset ()
+    nextScalarAddRc <- 0
+    wpSaeCommit ()
+    let saAdd0 =
+        doneFlag = 1 && saeState = 0 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        scalarAddCalls = 1 && mulCalls = 0 && negCalls = 0 &&
+        isZeroRange st wpRandOff 32 && isZeroRange st wpMaskOff 32 &&
+        isZeroRange st wpScalarOff 32 && isZeroRange st wpPweOff 64
+
+    reset ()
+    nextScalarAddRc <- 2
+    wpSaeCommit ()
+    let saAdd2 =
+        doneFlag = 1 && saeState = 0 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        scalarAddCalls = 1 && mulCalls = 0 && negCalls = 0 &&
+        isZeroRange st wpRandOff 32 && isZeroRange st wpMaskOff 32 &&
+        isZeroRange st wpScalarOff 32 && isZeroRange st wpPweOff 64
+
+    // 2. wpSaeCommit cryptoP256NegK failure (0 and 2) + mul failure short-circuit.
+    reset ()
+    nextNegRc <- 0
+    wpSaeCommit ()
+    let neg0 =
+        doneFlag = 1 && saeState = 0 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        mulCalls = 1 && negCalls = 1 &&
+        isZeroRange st wpTmpOff 64 && isZeroRange st wpElemOff 64 &&
+        isZeroRange st wpScalarOff 32 && isZeroRange st wpMaskOff 32 &&
+        isZeroRange st wpRandOff 32 && isZeroRange st wpPweOff 64 && isZeroRange st wpBufOff 98
+
+    reset ()
+    nextNegRc <- 2
+    wpSaeCommit ()
+    let neg2 =
+        doneFlag = 1 && saeState = 0 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        mulCalls = 1 && negCalls = 1 &&
+        isZeroRange st wpTmpOff 64 && isZeroRange st wpElemOff 64 &&
+        isZeroRange st wpScalarOff 32 && isZeroRange st wpMaskOff 32 &&
+        isZeroRange st wpRandOff 32 && isZeroRange st wpPweOff 64 && isZeroRange st wpBufOff 98
+
+    reset ()
+    nextMulRc <- 0
+    wpSaeCommit ()
+    let mulShortCircuit = doneFlag = 1 && mulCalls = 1 && negCalls = 0
+
+    // 3. wpOnPeerCommit cryptoP256ScalarAddK failure (0 and 2) + happy control.
+    reset ()
+    saeState <- 1
+    nextScalarAddRc <- 0
+    wpOnPeerCommit ()
+    let pcAdd0 =
+        doneFlag = 1 && saeState = 1 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        scalarAddCalls = 1 && kdfCalls = 0 && confirmCalls = 0 &&
+        isZeroRange st wpTmpOff 1024 && isZeroRange st wpKckOff 32 &&
+        isZeroRange st wpPmkOff 32 && isZeroRange st wpPScalarOff 32 && isZeroRange st wpPElemOff 64
+
+    reset ()
+    saeState <- 1
+    nextScalarAddRc <- 2
+    wpOnPeerCommit ()
+    let pcAdd2 =
+        doneFlag = 1 && saeState = 1 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        scalarAddCalls = 1 && kdfCalls = 0 && confirmCalls = 0 &&
+        isZeroRange st wpTmpOff 1024 && isZeroRange st wpKckOff 32 &&
+        isZeroRange st wpPmkOff 32 && isZeroRange st wpPScalarOff 32 && isZeroRange st wpPElemOff 64
+
+    reset ()
+    saeState <- 1
+    wpOnPeerCommit ()
+    let pcHappy =
+        doneFlag = 0 && saeState = 2 && saeTxCount = 1 && saeDoneCount = 0 &&
+        scalarAddCalls = 1 && kdfCalls = 1 && confirmCalls = 1 && isZeroRange st wpTmpOff 1024
+
+    // 4. wpOnSae reject latching & secret wipe (seq 1, seq 2, mismatched seq/state).
+    reset ()
+    saeState <- 1
+    fillSecrets ()
+    wpOnSae 1 15 0
+    wpOnSae 1 15 0
+    wpOnSae 1 0 98
+    wpOnSae 1 76 16
+    let rejSeq1 =
+        doneFlag = 1 && activeFlag = 0 && saeDoneCount = 1 && saeDoneStatus = 15 &&
+        peerCommitCalls = 0 && antiClogCalls = 0 && isZeroRange st 0 st.Length
+
+    reset ()
+    saeState <- 2
+    fillSecrets ()
+    wpOnSae 2 17 0
+    wpOnSae 2 17 0
+    wpOnSae 2 0 34
+    let rejSeq2 =
+        doneFlag = 1 && activeFlag = 0 && saeDoneCount = 1 && saeDoneStatus = 17 &&
+        peerConfirmCalls = 0 && isZeroRange st 0 st.Length
+
+    reset ()
+    saeState <- 1
+    fillSecrets ()
+    wpOnSae 2 15 0
+    let rejMismatch1 = doneFlag = 0 && activeFlag = 1 && saeDoneCount = 0 && not (isZeroRange st wpPweOff 64)
+
+    reset ()
+    saeState <- 2
+    fillSecrets ()
+    wpOnSae 1 15 0
+    let rejMismatch2 = doneFlag = 0 && activeFlag = 1 && saeDoneCount = 0 && not (isZeroRange st wpKckOff 32)
+
+    check "wpa-sae-reject-latch-and-p256-add-neg-behavior"
+        (saAdd0 && saAdd2 && neg0 && neg2 && mulShortCircuit &&
+         pcAdd0 && pcAdd2 && pcHappy &&
+         rejSeq1 && rejSeq2 && rejMismatch1 && rejMismatch2)
+        $"sa={saAdd0}/{saAdd2} neg={neg0}/{neg2} mulSc={mulShortCircuit} pc={pcAdd0}/{pcAdd2}/{pcHappy} rej={rejSeq1}/{rejSeq2}/{rejMismatch1}/{rejMismatch2}"
+
+    // Source-sync guard: zero |> ignore on ANY crypto*K call in os/wpa.fs.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "wpa-zero-crypto-ignore-and-reject-source-sync" false "could not locate os/wpa.fs"
+    | Some root ->
+        let src = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
+        let anyCryptoIgnore =
+            System.Text.RegularExpressions.Regex.IsMatch(src, @"crypto[A-Za-z0-9_]*K\b[^\n;]*(\r?\n\s*)?\|>\s*ignore")
+        let lines = src.Replace("\r\n", "\n").Split('\n')
+        let pipeIgnoreNextLine =
+            lines
+            |> Array.mapi (fun i l -> i, l)
+            |> Array.exists (fun (i, l) ->
+                System.Text.RegularExpressions.Regex.IsMatch(l, @"crypto[A-Za-z0-9_]*K\b") &&
+                (l.Contains("ignore") ||
+                 (i + 1 < lines.Length && lines.[i + 1].TrimStart().StartsWith("|>") && lines.[i + 1].Contains("ignore"))))
+        let scalarAddLines = lines |> Array.filter (fun l -> l.Contains("cryptoP256ScalarAddK"))
+        let negLines = lines |> Array.filter (fun l -> l.Contains("cryptoP256NegK"))
+        let sliceFn (startTok: string) (endTok: string) =
+            let s = src.IndexOf(startTok, StringComparison.Ordinal)
+            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
+            if s >= 0 && e > s then src.Substring(s, e - s) else ""
+        let saeCommitBody = sliceFn "let wpSaeCommit " "let wpConfirm "
+        let peerCommitBody = sliceFn "let wpOnPeerCommit " "let wpOnPeerConfirm "
+        let onSaeBody = sliceFn "let wpOnSae " "// ---------------------------------------------------------------- 4-way handshake"
+        let saeCommitOk =
+            saeCommitBody.Contains("elif cryptoP256ScalarAddK (wpA state0 wpScalar) (wpA state0 wpRand) (wpA state0 wpMask) <> 1 then good <- -1") &&
+            saeCommitBody.Contains("if cryptoP256MulK t (wpA state0 wpMask) (wpA state0 wpPwe) = 1 &&") &&
+            saeCommitBody.Contains("cryptoP256NegK (wpA state0 wpElem) t = 1 then")
+        let peerCommitOk =
+            peerCommitBody.Contains("if ksOk && cryptoP256ScalarAddK ctx (wpA state0 wpScalar) ps = 1 then")
+        let rejStart = onSaeBody.IndexOf("elif m.status <> 0 && m.status <> 126 then", StringComparison.Ordinal)
+        let rejEnd = if rejStart >= 0 then onSaeBody.IndexOf("else", rejStart, StringComparison.Ordinal) else -1
+        let rejSlice = if rejStart >= 0 && rejEnd > rejStart then onSaeBody.Substring(rejStart, rejEnd - rejStart) else ""
+        let idxDone = rejSlice.IndexOf("state0.Done <- 1", StringComparison.Ordinal)
+        let idxActive = rejSlice.IndexOf("state0.Active <- 0", StringComparison.Ordinal)
+        let idxZero = rejSlice.IndexOf("kZero state0.St ((4096 * 2) * 1<bytes>)", StringComparison.Ordinal)
+        let idxOut = rejSlice.IndexOf("wpOutData state0 wskSaeDone kptrNull 0 0 m.status", StringComparison.Ordinal)
+        let onSaeRejectOk =
+            idxDone >= 0 && idxActive > idxDone && idxZero > idxActive && idxOut > idxZero
+        let countsOk =
+            not anyCryptoIgnore && not pipeIgnoreNextLine &&
+            scalarAddLines.Length = 2 && negLines.Length = 1
+        check "wpa-zero-crypto-ignore-and-reject-source-sync"
+            (countsOk && saeCommitOk && peerCommitOk && onSaeRejectOk)
+            $"noIgn={not anyCryptoIgnore && not pipeIgnoreNextLine} sa={scalarAddLines.Length} neg={negLines.Length} sc={saeCommitOk} pc={peerCommitOk} rej={onSaeRejectOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -6819,6 +7173,7 @@ let main _ =
         testWpaAesCryptoReturnChecksAndSourceSync ()
         testWpaKeyDerivCryptoReturnChecksAndSourceSync ()
         testWpaSaeEcReturnChecksAndDoneGate ()
+        testWpaSaeRejectAndZeroCryptoIgnore ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
