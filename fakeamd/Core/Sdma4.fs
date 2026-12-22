@@ -73,16 +73,21 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     // One page of staging for the single SDMA queue. A broadcast reads
     // each chunk once and writes both destinations before fetching more.
     let copyBuffer = Array.zeroCreate<byte> 4096
-    let copyBytes (view: VmView) src dst count broadcast dst2 =
+    let copyBytes (view: VmView) src dst count broadcast dst2 : Result<unit, string * uint64> =
         let mutable off = 0
-        let mutable ok = true
-        while ok && off < count do
+        let mutable err : (string * uint64) option = None
+        while err.IsNone && off < count do
             let k = min copyBuffer.Length (count - off)
-            ok <- view.ReadBytes(src + uint64 off, copyBuffer, 0, k) &&
-                  view.WriteBytes(dst + uint64 off, copyBuffer, 0, k) &&
-                  (not broadcast || view.WriteBytes(dst2 + uint64 off, copyBuffer, 0, k))
+            let s = src + uint64 off
+            let d = dst + uint64 off
+            let d2 = dst2 + uint64 off
+            if not (view.ReadBytes(s, copyBuffer, 0, k)) then err <- Some ("read", s)
+            elif not (view.WriteBytes(d, copyBuffer, 0, k)) then err <- Some ("write", d)
+            elif broadcast && not (view.WriteBytes(d2, copyBuffer, 0, k)) then err <- Some ("write", d2)
             off <- off + k
-        ok
+        match err with
+        | None -> Ok ()
+        | Some e -> Error e
 
     // SDMA_PKT_COPY_LINEAR_SUBWIN: coordinates are in elements; both
     // pitches and all three extents are encoded as element counts minus one.
@@ -104,18 +109,22 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         let rowBytes = (x (dw 11) + 1) <<< shift
         let height, depth = y (dw 11) + 1, z (dw 12) + 1
         let mutable layer = 0
-        let mutable ok = true
-        while ok && layer < depth do
+        let mutable err : (string * uint64) option = None
+        while err.IsNone && layer < depth do
             let srcBase = src + uint64 layer * srcSlice
             let dstBase = dst + uint64 layer * dstSlice
             let mutable row = 0
-            while ok && row < height do
-                ok <- copyBytes view (srcBase + uint64 row * srcPitch) (dstBase + uint64 row * dstPitch) rowBytes false 0UL
+            while err.IsNone && row < height do
+                match copyBytes view (srcBase + uint64 row * srcPitch) (dstBase + uint64 row * dstPitch) rowBytes false 0UL with
+                | Ok () -> ()
+                | Error e -> err <- Some e
                 row <- row + 1
             layer <- layer + 1
-        if not ok then
+        match err with
+        | None -> ()
+        | Some (op, va) ->
             faulted <- true
-            ctx.Lint("sdma_copy_fault", $"{view.Vmid}", $"SDMA0: subwindow copy fault (vmid {view.Vmid})")
+            ctx.Lint("sdma_copy_fault", $"{view.Vmid}:subwin_{op}", $"SDMA0: subwindow copy {op} fault at 0x{va:x} (vmid {view.Vmid})")
 
     /// Execute one packet at buf.[p..]; `n` dwords are available.
     let exec (view: VmView) (buf: uint32[]) (p: int) (n: int) : SdmaStep =
@@ -138,9 +147,11 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     let src = mc (dw 3) (dw 4)
                     let dst = mc (dw 5) (dw 6)
                     let dst2 = if broadcast then mc (dw 7) (dw 8) else 0UL
-                    if not (copyBytes view src dst count broadcast dst2) then
+                    match copyBytes view src dst count broadcast dst2 with
+                    | Ok () -> ()
+                    | Error (op, va) ->
                         faulted <- true
-                        ctx.Lint("sdma_copy_fault", $"{view.Vmid}", $"SDMA0: linear copy fault (src=0x{src:x} dst=0x{dst:x} len={count}, vmid {view.Vmid})")
+                        ctx.Lint("sdma_copy_fault", $"{view.Vmid}:linear_{op}", $"SDMA0: linear copy {op} fault at 0x{va:x} (src=0x{src:x} dst=0x{dst:x} len={count}, vmid {view.Vmid})")
                 Done len
             | s -> s
         | 1u when sub = 4u -> // COPY_LINEAR_SUB_WIND
@@ -163,7 +174,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     Buffer.BlockCopy(buf, (p + 4) * 4, b, 0, count * 4)
                     if not (view.WriteBytes(dst, b, 0, b.Length)) then
                         faulted <- true
-                        ctx.Lint("sdma_write_fault", $"{view.Vmid}", $"SDMA0: WRITE_LINEAR write fault at 0x{dst:x} ({b.Length} B, vmid {view.Vmid})")
+                        ctx.Lint("sdma_write_fault", $"{view.Vmid}:write", $"SDMA0: WRITE_LINEAR write fault at 0x{dst:x} ({b.Length} B, vmid {view.Vmid})")
                     Done len
                 | s -> s
         | 4u -> // INDIRECT
@@ -305,24 +316,28 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let fetchRing () : uint32[] option =
         let size = rbSizeBytes ()
         let rp = rptr % size
-        let avail = int (((wptr % size) + size - rp) % size / 4UL)
-        if avail = 0 then Some [||]
+        if rp &&& 3UL <> 0UL then
+            ctx.Lint("sdma_ring_fault", $"{rbVmid ()}:align", $"SDMA0: unaligned ring rptr 0x{rp:x} (vmid {rbVmid ()})")
+            None
         else
-            let view = views.[rbVmid ()]
-            let baseA = rbBase ()
-            // up to two contiguous pieces
-            let first = min avail (int ((size - rp) / 4UL))
-            let tmp = Array.zeroCreate<byte> (avail * 4)
-            let firstOk = view.ReadBytes(baseA + rp, tmp, 0, first * 4)
-            let wrapOk = avail <= first || view.ReadBytes(baseA, tmp, first * 4, (avail - first) * 4)
-            if not firstOk || not wrapOk then
-                let faultAddr = if not firstOk then baseA + rp else baseA
-                ctx.Lint("sdma_ring_fault", $"{rbVmid ()}", $"SDMA0: ring read fault at 0x{faultAddr:x}")
-                None
+            let avail = int (((wptr % size) + size - rp) % size / 4UL)
+            if avail = 0 then Some [||]
             else
-                let buf = Array.zeroCreate<uint32> avail
-                Buffer.BlockCopy(tmp, 0, buf, 0, tmp.Length)
-                Some buf
+                let view = views.[rbVmid ()]
+                let baseA = rbBase ()
+                // up to two contiguous pieces
+                let first = min avail (int ((size - rp) / 4UL))
+                let tmp = Array.zeroCreate<byte> (avail * 4)
+                let firstOk = view.ReadBytes(baseA + rp, tmp, 0, first * 4)
+                let wrapOk = avail <= first || view.ReadBytes(baseA, tmp, first * 4, (avail - first) * 4)
+                if not firstOk || not wrapOk then
+                    let faultAddr = if not firstOk then baseA + rp else baseA
+                    ctx.Lint("sdma_ring_fault", $"{rbVmid ()}:read", $"SDMA0: ring read fault at 0x{faultAddr:x}")
+                    None
+                else
+                    let buf = Array.zeroCreate<uint32> avail
+                    Buffer.BlockCopy(tmp, 0, buf, 0, tmp.Length)
+                    Some buf
 
     /// Run the current IB to completion or to a block.
     let runIb () =
