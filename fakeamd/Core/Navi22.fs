@@ -1200,16 +1200,25 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     let rptrBytes = uint64 pspKmRingRptr * 4UL
                     if pspRingBase > UInt64.MaxValue - rptrBytes || pspRingBase + rptrBytes > UInt64.MaxValue - 63UL then
                         report ($"PSP GPCOM ring address overflow base=0x{pspRingBase:x} rptr=0x{pspKmRingRptr:x}")
+                        pspCmdFailures <- pspCmdFailures + 1
                         stop <- true
                     else
                         let frameAddr = pspRingBase + rptrBytes
                         if not (readMcBytes frameAddr pspFrameBuf 0 64 false) then
+                            report ($"PSP GPCOM ring read fault addr=0x{frameAddr:x}")
+                            pspCmdFailures <- pspCmdFailures + 1
                             stop <- true
                         else
                             let cmdMc = mcPair (rd32le pspFrameBuf 0) (rd32le pspFrameBuf 4)
                             let fenceMc = mcPair (rd32le pspFrameBuf 12) (rd32le pspFrameBuf 16)
                             let fenceVal = rd32le pspFrameBuf 20
-                            if not (readMcBytes cmdMc pspCmdBuf 0 1024 false) then
+                            if cmdMc > UInt64.MaxValue - 1023UL then
+                                report ($"PSP command buffer address overflow addr=0x{cmdMc:x}")
+                                pspCmdFailures <- pspCmdFailures + 1
+                                stop <- true
+                            elif not (readMcBytes cmdMc pspCmdBuf 0 1024 false) then
+                                report ($"PSP command buffer read fault addr=0x{cmdMc:x}")
+                                pspCmdFailures <- pspCmdFailures + 1
                                 stop <- true
                             else
                                 let status, pending = executePspCmd ()
@@ -1713,8 +1722,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     report ($"SDMA{inst} TIMESTAMP address overflow 0x{dst:x}")
                     3, false, true
                 else
-                    ihTimestamp <- ihTimestamp + 1UL
-                    let ok = writeMcU64V vmid dst ihTimestamp true
+                    let nextTs = ihTimestamp + 1UL
+                    let ok = writeMcU64V vmid dst nextTs true
+                    if ok then ihTimestamp <- nextTs
                     3, false, not ok
             else
                 report ($"SDMA{inst} unsupported TIMESTAMP subop {sub}")
