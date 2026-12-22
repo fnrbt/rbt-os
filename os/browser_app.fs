@@ -1,5 +1,6 @@
 module BrowserApp
 
+#if !HOST_TEST
 // The tile's entire profile is one byte: left (0) or right (1). An absent
 // object starts on the left; a failed read must not overwrite existing data.
 type private Profile = { Store: CapRpc.Value; WriteId: int; mutable Side: int }
@@ -647,7 +648,7 @@ let private fetchHttpFollow anchors nowSec originCheck onBlocked startUrl =
     fetchHttpFollowWith anchors nowSec 12 (2 * 1024 * 1024) 500L originCheck onBlocked startUrl
 
 let private fetchSubresourceFollow anchors nowSec originCheck onBlocked startUrl =
-    fetchHttpFollowWith anchors nowSec 2 (512 * 1024) 250L originCheck onBlocked startUrl
+    fetchHttpFollowWith anchors nowSec 2 (4 * 1024 * 1024) 250L originCheck onBlocked startUrl
 
 let private presentPixels surface (bar: Rbt.Renderer.Types.Framebuffer) (fb: Rbt.Renderer.Types.Framebuffer) =
     RawSurface.presentWith surface (fun h length ->
@@ -960,6 +961,2208 @@ let private paintMinimalBar
         | f :: _ -> Rbt.Renderer.Text.measureWidth f 11.5 reloadLbl
         | [] -> 36.0
     drawStr regFonts 11.5 (float rx + (float rw - lblW) / 2.0) (float ry + 16.0) fgMain reloadLbl
+#endif
+
+// ============================================================================
+// Pure Document VM Host Query Engine (VmWire / IdbWire / CanvasWire / Cookies)
+// Zero module-level mutables; compiles cleanly under both rbtc --kernel and
+// HOST_TEST (dotnet fsi --define:HOST_TEST).
+// ============================================================================
+
+[<Literal>]
+let SubresourceMaxBytes = 4 * 1024 * 1024
+
+[<Literal>]
+let FetchedCacheCap = 256
+
+[<Literal>]
+let DecodedImagesCap = 64
+
+[<Literal>]
+let MaxVmTurns = 64
+
+[<Literal>]
+let MaxRenderPasses = 8
+
+[<Literal>]
+let MaxRandomBytes = 65536
+
+[<Literal>]
+let MaxDecompressBytes = 16 * 1024 * 1024
+
+[<Literal>]
+let MaxCanvasDim = 4096
+
+[<Literal>]
+let MaxCanvasPixels = 4 * 1024 * 1024
+
+[<Literal>]
+let IdbQueryTag = 40
+
+[<Literal>]
+let CanvasQueryTag = 27
+
+[<Literal>]
+let CanvasReadPixelsTag = 28
+
+[<Literal>]
+let CanvasToDataUrlTag = 29
+
+[<Literal>]
+let RandomBytesQueryTag = 204
+
+[<Literal>]
+let CookieQueryTag = 205
+
+[<Literal>]
+let DecompressQueryTag = 206
+
+[<Literal>]
+let IdbOpOpen = 1
+[<Literal>]
+let IdbOpDeleteDatabase = 2
+[<Literal>]
+let IdbOpClose = 3
+[<Literal>]
+let IdbOpBegin = 4
+[<Literal>]
+let IdbOpCommit = 5
+[<Literal>]
+let IdbOpAbort = 6
+[<Literal>]
+let IdbOpCreateStore = 7
+[<Literal>]
+let IdbOpDeleteStore = 8
+[<Literal>]
+let IdbOpPut = 9
+[<Literal>]
+let IdbOpGenerateKey = 10
+[<Literal>]
+let IdbOpGetAll = 11
+[<Literal>]
+let IdbOpCount = 12
+[<Literal>]
+let IdbOpDelete = 13
+[<Literal>]
+let IdbOpClear = 14
+[<Literal>]
+let IdbOpCursor = 15
+[<Literal>]
+let IdbOpDatabases = 16
+[<Literal>]
+let IdbOpStorageGet = 17
+[<Literal>]
+let IdbOpStorageSet = 18
+[<Literal>]
+let IdbOpStorageRemove = 19
+[<Literal>]
+let IdbOpStorageClear = 20
+[<Literal>]
+let IdbOpStorageLength = 21
+[<Literal>]
+let IdbOpStorageKey = 22
+[<Literal>]
+let IdbOpStorageKeys = 23
+[<Literal>]
+let IdbOpStorageSync = 24
+
+[<Literal>]
+let IdbStorageQuota = 5242880
+
+[<Literal>]
+let IdbModeReadOnly = 0
+[<Literal>]
+let IdbModeReadWrite = 1
+[<Literal>]
+let IdbModeVersionChange = 2
+
+[<Literal>]
+let IdbWhatKeys = 0
+[<Literal>]
+let IdbWhatValues = 1
+[<Literal>]
+let IdbWhatRecords = 2
+
+[<Literal>]
+let IdbDirNext = 0
+[<Literal>]
+let IdbDirPrev = 1
+
+[<Literal>]
+let IdbReplyOk = 9
+[<Literal>]
+let IdbReplyError = 41
+
+// ---- Pure string helpers (zero BCL beyond char[]/System.String) -------------
+
+let private hAsciiLowerChar (c: char) : char =
+    let n = int c
+    if n >= 65 && n <= 90 then char (n + 32) else c
+
+let private hAsciiLower (s: string) : string =
+    let chars = Array.zeroCreate<char> s.Length
+    for i = 0 to s.Length - 1 do
+        chars.[i] <- hAsciiLowerChar s.[i]
+    System.String(chars)
+
+let private hIsSpace (c: char) : bool =
+    c = ' ' || c = '\t' || c = '\r' || c = '\n' || c = '\f'
+
+let private hTrim (s: string) : string =
+    let mutable a = 0
+    let mutable b = s.Length - 1
+    while a <= b && hIsSpace s.[a] do a <- a + 1
+    while b >= a && hIsSpace s.[b] do b <- b - 1
+    if a = 0 && b = s.Length - 1 then s
+    elif a > b then ""
+    else s.Substring(a, b - a + 1)
+
+let private hFindChar (s: string) (ch: char) (start: int) : int =
+    let mutable found = -1
+    let mutable i = max 0 start
+    while found < 0 && i < s.Length do
+        if s.[i] = ch then found <- i
+        i <- i + 1
+    found
+
+let private hFindLastChar (s: string) (ch: char) : int =
+    let mutable found = -1
+    let mutable i = s.Length - 1
+    while found < 0 && i >= 0 do
+        if s.[i] = ch then found <- i
+        i <- i - 1
+    found
+
+let private hStartsWith (s: string) (prefix: string) : bool =
+    if s.Length < prefix.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < prefix.Length do
+            if s.[i] <> prefix.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let private hEndsWith (s: string) (suffix: string) : bool =
+    if s.Length < suffix.Length then false
+    else
+        let baseIdx = s.Length - suffix.Length
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < suffix.Length do
+            if s.[baseIdx + i] <> suffix.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let private hSplitChar (s: string) (sep: char) : string list =
+    let out = ResizeArray<string>()
+    let mutable start = 0
+    let mutable i = 0
+    while i < s.Length do
+        if s.[i] = sep then
+            out.Add (s.Substring(start, i - start))
+            start <- i + 1
+        i <- i + 1
+    out.Add (s.Substring(start, s.Length - start))
+    let mutable res = []
+    for k = out.Count - 1 downto 0 do
+        res <- out.[k] :: res
+    res
+
+let private hCompareUtf16 (a: string) (b: string) : int =
+    let n = min a.Length b.Length
+    let mutable i = 0
+    while i < n && a.[i] = b.[i] do i <- i + 1
+    if i < n then (if int a.[i] < int b.[i] then -1 else 1)
+    elif a.Length = b.Length then 0
+    elif a.Length < b.Length then -1
+    else 1
+
+let private hParseIntStrict (s: string) : int option =
+    if s.Length = 0 then None
+    else
+        let mutable i = 0
+        let neg = s.[0] = '-'
+        if neg || s.[0] = '+' then i <- 1
+        if i >= s.Length then None
+        else
+            let mutable v = 0L
+            let mutable ok = true
+            while ok && i < s.Length do
+                let c = int s.[i]
+                if c >= 48 && c <= 57 then
+                    v <- v * 10L + int64 (c - 48)
+                    if v > 2147483648L then ok <- false
+                else ok <- false
+                i <- i + 1
+            if not ok then None
+            else
+                let signed = if neg then -v else v
+                if signed < -2147483648L || signed > 2147483647L then None
+                else Some (int signed)
+
+let private hParseFloatPrefix (s: string) : (float * string) option =
+    let t = hTrim s
+    if t.Length = 0 then None
+    else
+        let mutable i = 0
+        let mutable neg = false
+        if t.[i] = '-' then neg <- true; i <- i + 1
+        elif t.[i] = '+' then i <- i + 1
+        let mutable value = 0.0
+        let mutable digits = 0
+        while i < t.Length && t.[i] >= '0' && t.[i] <= '9' do
+            value <- value * 10.0 + float (int t.[i] - 48)
+            digits <- digits + 1
+            i <- i + 1
+        if i < t.Length && t.[i] = '.' then
+            i <- i + 1
+            let mutable place = 0.1
+            while i < t.Length && t.[i] >= '0' && t.[i] <= '9' do
+                value <- value + float (int t.[i] - 48) * place
+                place <- place * 0.1
+                digits <- digits + 1
+                i <- i + 1
+        if digits = 0 then None
+        else
+            let signed = if neg then -value else value
+            let unit = hTrim (hAsciiLower (t.Substring(i)))
+            Some (signed, unit)
+
+// ---- Pure VmWire reader / writer -------------------------------------------
+
+type WireReader =
+    { Data: byte[]
+      mutable Pos: int }
+
+let private wrRemaining (r: WireReader) = r.Data.Length - r.Pos
+
+let private wrByte (r: WireReader) : Result<int, string> =
+    if r.Pos >= r.Data.Length then Error "Truncated VM query"
+    else
+        let v = int r.Data.[r.Pos]
+        r.Pos <- r.Pos + 1
+        Ok v
+
+let private wrInt (r: WireReader) : Result<int, string> =
+    if r.Pos + 4 > r.Data.Length then Error "Truncated VM int"
+    else
+        let p = r.Pos
+        let v =
+            int r.Data.[p]
+            ||| (int r.Data.[p + 1] <<< 8)
+            ||| (int r.Data.[p + 2] <<< 16)
+            ||| (int r.Data.[p + 3] <<< 24)
+        r.Pos <- p + 4
+        Ok v
+
+let private wrFloat (r: WireReader) : Result<float, string> =
+    if r.Pos + 8 > r.Data.Length then Error "Truncated VM float"
+    else
+        let p = r.Pos
+        let mutable bits = 0L
+        for shift = 0 to 7 do
+            bits <- bits ||| (int64 r.Data.[p + shift] <<< (shift * 8))
+        r.Pos <- p + 8
+        Ok (System.BitConverter.Int64BitsToDouble bits)
+
+let private wrBool (r: WireReader) : Result<bool, string> =
+    match wrByte r with
+    | Error e -> Error e
+    | Ok 0 -> Ok false
+    | Ok 1 -> Ok true
+    | Ok _ -> Error "Invalid wire boolean"
+
+let private wrBytes (r: WireReader) (count: int) : Result<byte[], string> =
+    if count < 0 || count > wrRemaining r then Error "Truncated VM bytes"
+    else
+        let out = Array.zeroCreate<byte> count
+        if count > 0 then
+            Array.blit r.Data r.Pos out 0 count
+            r.Pos <- r.Pos + count
+        Ok out
+
+let private wrByteArray (r: WireReader) : Result<byte[], string> =
+    match wrInt r with
+    | Error e -> Error e
+    | Ok n -> wrBytes r n
+
+let private wrString (r: WireReader) : Result<string, string> =
+    match wrInt r with
+    | Error e -> Error e
+    | Ok count ->
+        if count < 0 || count > wrRemaining r / 2 then Error "Truncated VM string"
+        elif count = 0 then Ok ""
+        else
+            let chars = Array.zeroCreate<char> count
+            let p = r.Pos
+            for i = 0 to count - 1 do
+                let lo = int r.Data.[p + i * 2]
+                let hi = int r.Data.[p + i * 2 + 1]
+                chars.[i] <- char (lo ||| (hi <<< 8))
+            r.Pos <- p + count * 2
+            Ok (System.String(chars))
+
+let private hWrByte (buf: ResizeArray<byte>) (v: int) =
+    buf.Add (byte (v &&& 0xFF))
+
+let private hWrBool (buf: ResizeArray<byte>) (v: bool) =
+    buf.Add (if v then 1uy else 0uy)
+
+let private hWrI32 (buf: ResizeArray<byte>) (v: int) =
+    buf.Add (byte (v &&& 0xFF))
+    buf.Add (byte ((v >>> 8) &&& 0xFF))
+    buf.Add (byte ((v >>> 16) &&& 0xFF))
+    buf.Add (byte ((v >>> 24) &&& 0xFF))
+
+let private hWrF64 (buf: ResizeArray<byte>) (v: float) =
+    let bits = System.BitConverter.DoubleToInt64Bits v
+    for shift = 0 to 7 do
+        buf.Add (byte ((bits >>> (shift * 8)) &&& 0xFFL))
+
+let private hWrUtf16 (buf: ResizeArray<byte>) (s: string) =
+    hWrI32 buf s.Length
+    for i = 0 to s.Length - 1 do
+        let cu = int s.[i]
+        buf.Add (byte (cu &&& 0xFF))
+        buf.Add (byte ((cu >>> 8) &&& 0xFF))
+
+let private hWrBytes (buf: ResizeArray<byte>) (bytes: byte[]) =
+    for i = 0 to bytes.Length - 1 do
+        buf.Add bytes.[i]
+
+let private hWrByteArray (buf: ResizeArray<byte>) (bytes: byte[]) =
+    hWrI32 buf bytes.Length
+    hWrBytes buf bytes
+
+let private hMakeVmError (msg: string) : byte[] * byte[] option =
+    let out = ResizeArray<byte>()
+    out.Add 2uy
+    hWrUtf16 out msg
+    (out.ToArray(), None)
+
+let private hMakeTextReply (s: string) : byte[] * byte[] option =
+    let out = ResizeArray<byte>()
+    out.Add 1uy
+    hWrUtf16 out s
+    (out.ToArray(), None)
+
+let private hMakeOkReply () : byte[] * byte[] option =
+    ([| 9uy |], None)
+
+let private hMakeBoolReply (tag: byte) (v: bool) : byte[] * byte[] option =
+    ([| tag; (if v then 1uy else 0uy) |], None)
+
+let private hMakeBodyReply (body: byte[]) : byte[] * byte[] option =
+    ([| 10uy; 0uy; 0uy; 0uy; 0uy |], Some body)
+
+let private hMakeUrlBodyReply (effectiveUrl: string) (body: byte[]) : byte[] * byte[] option =
+    let out = ResizeArray<byte>()
+    out.Add 10uy
+    hWrI32 out 0
+    hWrUtf16 out effectiveUrl
+    (out.ToArray(), Some body)
+
+// ---- Tag 17: URL component parsing -----------------------------------------
+
+type private ParsedUrl =
+    { Href: string
+      Scheme: string
+      Protocol: string
+      Host: string
+      Hostname: string
+      Port: string
+      Pathname: string
+      Search: string
+      Hash: string
+      Origin: string }
+
+let private hDefaultPort (scheme: string) : string =
+    if scheme = "http" then "80"
+    elif scheme = "https" then "443"
+    elif scheme = "ws" then "80"
+    elif scheme = "wss" then "443"
+    elif scheme = "ftp" then "21"
+    else ""
+
+let private hIsSpecialScheme (scheme: string) : bool =
+    scheme = "http" || scheme = "https" || scheme = "ws" || scheme = "wss" || scheme = "ftp"
+
+let private hParseUrl (rawUrl: string) : ParsedUrl option =
+    let url = hTrim rawUrl
+    let colon = hFindChar url ':' 0
+    if colon <= 0 then None
+    else
+        let scheme = hAsciiLower (url.Substring(0, colon))
+        let protocol = scheme + ":"
+        let mutable rest = url.Substring(colon + 1)
+        let mutable hash = ""
+        let hashIdx = hFindChar rest '#' 0
+        if hashIdx >= 0 then
+            let h = rest.Substring(hashIdx)
+            hash <- if h.Length > 1 then h else ""
+            rest <- rest.Substring(0, hashIdx)
+        let mutable search = ""
+        let qIdx = hFindChar rest '?' 0
+        if qIdx >= 0 then
+            let q = rest.Substring(qIdx)
+            search <- if q.Length > 1 then q else ""
+            rest <- rest.Substring(0, qIdx)
+        if hStartsWith rest "//" then
+            let afterSlashes = rest.Substring(2)
+            let slashIdx = hFindChar afterSlashes '/' 0
+            let authRaw = if slashIdx >= 0 then afterSlashes.Substring(0, slashIdx) else afterSlashes
+            let pathRaw = if slashIdx >= 0 then afterSlashes.Substring(slashIdx) else ""
+            let atIdx = hFindLastChar authRaw '@'
+            let hostPort = if atIdx >= 0 then authRaw.Substring(atIdx + 1) else authRaw
+            let hostname, port =
+                if hStartsWith hostPort "[" then
+                    let closeIdx = hFindChar hostPort ']' 0
+                    if closeIdx < 0 then hAsciiLower hostPort, ""
+                    else
+                        let hn = hAsciiLower (hostPort.Substring(0, closeIdx + 1))
+                        if closeIdx + 1 < hostPort.Length && hostPort.[closeIdx + 1] = ':' then
+                            let pStr = hostPort.Substring(closeIdx + 2)
+                            match hParseIntStrict pStr with
+                            | Some p when p > 0 && p <= 65535 -> hn, pStr
+                            | _ -> hn, ""
+                        else hn, ""
+                else
+                    let lastColon = hFindLastChar hostPort ':'
+                    if lastColon > 0 then
+                        let hn = hAsciiLower (hostPort.Substring(0, lastColon))
+                        let pStr = hostPort.Substring(lastColon + 1)
+                        match hParseIntStrict pStr with
+                        | Some p when p > 0 && p <= 65535 -> hn, pStr
+                        | _ -> hAsciiLower hostPort, ""
+                    else hAsciiLower hostPort, ""
+            let effPort = if port = hDefaultPort scheme then "" else port
+            let host = if effPort = "" then hostname else hostname + ":" + effPort
+            let pathname =
+                if pathRaw.Length > 0 then pathRaw
+                elif hIsSpecialScheme scheme then "/"
+                else ""
+            let origin =
+                if hIsSpecialScheme scheme && hostname.Length > 0 then protocol + "//" + host
+                else "null"
+            Some
+                { Href = url
+                  Scheme = scheme
+                  Protocol = protocol
+                  Host = host
+                  Hostname = hostname
+                  Port = effPort
+                  Pathname = pathname
+                  Search = search
+                  Hash = hash
+                  Origin = origin }
+        else
+            let pathname = rest
+            Some
+                { Href = url
+                  Scheme = scheme
+                  Protocol = protocol
+                  Host = ""
+                  Hostname = ""
+                  Port = ""
+                  Pathname = pathname
+                  Search = search
+                  Hash = hash
+                  Origin = "null" }
+
+let parseUrlComponent (url: string) (part: int) : string =
+    if part = 1 then url
+    else
+        match hParseUrl url with
+        | None -> ""
+        | Some r ->
+            match part with
+            | 2 -> r.Protocol
+            | 3 -> r.Host
+            | 4 -> r.Hostname
+            | 5 -> r.Port
+            | 6 -> r.Pathname
+            | 7 -> r.Search
+            | 8 -> r.Hash
+            | 9 -> r.Origin
+            | 10 ->
+                if r.Origin = "null" then ""
+                else
+                    match hParseUrl r.Origin with
+                    | Some o -> o.Hostname
+                    | None -> ""
+            | _ -> ""
+
+// ---- Tag 18: CSS media query evaluation ------------------------------------
+
+let private hLengthToPx (raw: string) (vw: float) (vh: float) : float option =
+    match hParseFloatPrefix raw with
+    | None -> None
+    | Some (v, unit) ->
+        match unit with
+        | "" when v = 0.0 -> Some 0.0
+        | "px" -> Some v
+        | "em" | "rem" -> Some (v * 16.0)
+        | "pt" -> Some (v * (96.0 / 72.0))
+        | "vw" -> Some (v * vw / 100.0)
+        | "vh" -> Some (v * vh / 100.0)
+        | _ -> None
+
+let private hSplitAndClauses (s: string) : string list =
+    let out = ResizeArray<string>()
+    let mutable depth = 0
+    let mutable start = 0
+    let mutable i = 0
+    while i < s.Length do
+        let c = s.[i]
+        if c = '(' then depth <- depth + 1
+        elif c = ')' && depth > 0 then depth <- depth - 1
+        elif depth = 0 && i + 3 <= s.Length then
+            let isAnd =
+                hAsciiLowerChar s.[i] = 'a'
+                && hAsciiLowerChar s.[i + 1] = 'n'
+                && hAsciiLowerChar s.[i + 2] = 'd'
+                && (i = 0 || hIsSpace s.[i - 1] || s.[i - 1] = ')')
+                && (i + 3 = s.Length || hIsSpace s.[i + 3] || s.[i + 3] = '(')
+            if isAnd then
+                out.Add (hTrim (s.Substring(start, i - start)))
+                start <- i + 3
+                i <- i + 2
+        i <- i + 1
+    out.Add (hTrim (s.Substring(start)))
+    let mutable res = []
+    for k = out.Count - 1 downto 0 do
+        if out.[k].Length > 0 then res <- out.[k] :: res
+    res
+
+let private hEvalRange (name: string) (op: string) (rhs: string) (vw: float) (vh: float) : bool =
+    let actual = if name = "width" then Some vw elif name = "height" then Some vh else None
+    match actual, hLengthToPx rhs vw vh with
+    | Some a, Some b ->
+        match op with
+        | ">=" -> a >= b
+        | "<=" -> a <= b
+        | ">" -> a > b
+        | "<" -> a < b
+        | "=" -> abs (a - b) < 0.001
+        | _ -> false
+    | _ -> false
+
+let private hEvalMediaFeature (expr: string) (vw: float) (vh: float) : bool =
+    let inner = hTrim (hAsciiLower expr)
+    if inner.Length = 0 then false
+    else
+        let colon = hFindChar inner ':' 0
+        if colon >= 0 then
+            let name = hTrim (inner.Substring(0, colon))
+            let valStr = hTrim (inner.Substring(colon + 1))
+            match name with
+            | "min-width" ->
+                match hLengthToPx valStr vw vh with
+                | Some px -> vw >= px
+                | None -> false
+            | "max-width" ->
+                match hLengthToPx valStr vw vh with
+                | Some px -> vw <= px
+                | None -> false
+            | "width" ->
+                match hLengthToPx valStr vw vh with
+                | Some px -> abs (vw - px) < 0.001
+                | None -> false
+            | "min-height" ->
+                match hLengthToPx valStr vw vh with
+                | Some px -> vh >= px
+                | None -> false
+            | "max-height" ->
+                match hLengthToPx valStr vw vh with
+                | Some px -> vh <= px
+                | None -> false
+            | "height" ->
+                match hLengthToPx valStr vw vh with
+                | Some px -> abs (vh - px) < 0.001
+                | None -> false
+            | "prefers-color-scheme" -> valStr = "light"
+            | "prefers-reduced-motion" -> valStr = "no-preference"
+            | "pointer" -> valStr = "fine"
+            | "hover" -> valStr = "hover"
+            | "orientation" -> if valStr = "landscape" then vw >= vh elif valStr = "portrait" then vh > vw else false
+            | _ -> false
+        else
+            // Range comparisons like "width >= 640px" or bare boolean features
+            let mutable opIdx = -1
+            let mutable opStr = ""
+            let mutable i = 0
+            while opIdx < 0 && i < inner.Length do
+                let c = inner.[i]
+                if c = '>' || c = '<' || c = '=' then
+                    opIdx <- i
+                    if i + 1 < inner.Length && inner.[i + 1] = '=' then
+                        opStr <- inner.Substring(i, 2)
+                    else
+                        opStr <- inner.Substring(i, 1)
+                i <- i + 1
+            if opIdx >= 0 then
+                let lhs = hTrim (inner.Substring(0, opIdx))
+                let rhs = hTrim (inner.Substring(opIdx + opStr.Length))
+                if lhs = "width" || lhs = "height" then
+                    hEvalRange lhs opStr rhs vw vh
+                elif rhs = "width" || rhs = "height" then
+                    let flipped =
+                        match opStr with
+                        | ">=" -> "<="
+                        | "<=" -> ">="
+                        | ">" -> "<"
+                        | "<" -> ">"
+                        | _ -> "="
+                    hEvalRange rhs flipped lhs vw vh
+                else false
+            else
+                match inner with
+                | "color" | "hover" | "pointer" -> true
+                | _ -> false
+
+let private hEvalMediaBranch (branch: string) (vw: float) (vh: float) : bool =
+    let t0 = hTrim branch
+    if t0.Length = 0 then true
+    else
+        let low0 = hAsciiLower t0
+        let negated, body =
+            if hStartsWith low0 "not " then true, hTrim (t0.Substring(4))
+            elif hStartsWith low0 "only " then false, hTrim (t0.Substring(5))
+            else false, t0
+        let clauses = hSplitAndClauses body
+        let mutable ok = true
+        for clause in clauses do
+            if ok then
+                let c = hTrim clause
+                if c.Length >= 2 && c.[0] = '(' && c.[c.Length - 1] = ')' then
+                    ok <- hEvalMediaFeature (c.Substring(1, c.Length - 2)) vw vh
+                else
+                    match hAsciiLower c with
+                    | "all" | "screen" -> ()
+                    | _ -> ok <- false
+        if negated then not ok else ok
+
+let evaluateMediaQuery (query: string) (width: float) (height: float) : bool =
+    let t = hTrim query
+    if t.Length = 0 then true
+    else
+        let branches = hSplitChar t ','
+        let mutable matched = false
+        for br in branches do
+            if not matched && hEvalMediaBranch br width height then
+                matched <- true
+        matched
+
+// ---- Tag 40: IdbWire + WebStorage (per-profile/per-shell isolated) ---------
+
+type IdbKey =
+    | KNumber of float
+    | KDate of float
+    | KString of string
+    | KBinary of byte[]
+    | KArray of IdbKey list
+
+type IdbRange =
+    { Lower: IdbKey option
+      Upper: IdbKey option
+      LowerOpen: bool
+      UpperOpen: bool }
+
+type IdbKeyPath =
+    | NoKeyPath
+    | PathString of string
+    | PathList of string list
+
+type IdbStoreSchema =
+    { Name: string
+      KeyPath: IdbKeyPath
+      AutoIncrement: bool }
+
+type IdbStoreSnapshot =
+    { Schema: IdbStoreSchema
+      mutable NextKey: float
+      Records: ResizeArray<IdbKey * byte[]> }
+
+type IdbDbState =
+    { Namespace: string
+      Origin: string
+      Name: string
+      mutable Version: int64
+      Stores: ResizeArray<IdbStoreSnapshot> }
+
+type IdbConnection =
+    { Id: int
+      Origin: string
+      Name: string }
+
+type IdbTx =
+    { Id: int
+      Conn: IdbConnection
+      Mode: int
+      Scope: string[]
+      mutable Version: int64
+      mutable Dirty: bool
+      Stores: ResizeArray<IdbStoreSnapshot> }
+
+type StorageAreaEntry =
+    { Namespace: string
+      Origin: string
+      Entries: ResizeArray<string * string>
+      mutable Units: int
+      mutable Version: int64 }
+
+type CookieEntry =
+    { Host: string
+      DomainAttr: bool
+      Path: string
+      Name: string
+      Value: string
+      Secure: bool
+      HttpOnly: bool }
+
+type CanvasSurface =
+    { NodeId: int
+      Width: int
+      Height: int
+      Fb: Rbt.Renderer.Types.Framebuffer }
+
+type HostQueryState =
+    { StorageNamespace: string
+      LocalStorage: ResizeArray<StorageAreaEntry>
+      SessionStorage: ResizeArray<StorageAreaEntry>
+      IdbDatabases: ResizeArray<IdbDbState>
+      IdbConnections: ResizeArray<IdbConnection>
+      IdbTransactions: ResizeArray<IdbTx>
+      Cookies: ResizeArray<CookieEntry>
+      Canvases: ResizeArray<CanvasSurface>
+      mutable NextIdbId: int
+      mutable RngState: uint64
+      mutable SubresourceChanged: bool
+      FetchUrl: string -> Result<string * int * string * byte[], string>
+      FillRandom: byte[] -> int -> bool
+      ResolveExternalImage: int -> (int * int * Rbt.Renderer.Types.Framebuffer) option }
+
+let createHostQueryState
+    (storageNamespace: string)
+    (fetchUrl: string -> Result<string * int * string * byte[], string>)
+    (fillRandom: byte[] -> int -> bool)
+    (resolveExternalImage: int -> (int * int * Rbt.Renderer.Types.Framebuffer) option)
+    : HostQueryState =
+    { StorageNamespace = storageNamespace
+      LocalStorage = ResizeArray<StorageAreaEntry>()
+      SessionStorage = ResizeArray<StorageAreaEntry>()
+      IdbDatabases = ResizeArray<IdbDbState>()
+      IdbConnections = ResizeArray<IdbConnection>()
+      IdbTransactions = ResizeArray<IdbTx>()
+      Cookies = ResizeArray<CookieEntry>()
+      Canvases = ResizeArray<CanvasSurface>()
+      NextIdbId = 0
+      RngState = 0x9E3779B97F4A7C15UL
+      SubresourceChanged = false
+      FetchUrl = fetchUrl
+      FillRandom = fillRandom
+      ResolveExternalImage = resolveExternalImage }
+
+let private hAllocId (st: HostQueryState) : int =
+    st.NextIdbId <- st.NextIdbId + 1
+    st.NextIdbId
+
+let private idbKeyRank (k: IdbKey) =
+    match k with
+    | KNumber _ -> 0
+    | KDate _ -> 1
+    | KString _ -> 2
+    | KBinary _ -> 3
+    | KArray _ -> 4
+
+let rec compareIdbKeys (a: IdbKey) (b: IdbKey) : int =
+    let ra, rb = idbKeyRank a, idbKeyRank b
+    if ra <> rb then (if ra < rb then -1 else 1)
+    else
+        match a, b with
+        | KNumber x, KNumber y | KDate x, KDate y -> if x < y then -1 elif x > y then 1 else 0
+        | KString x, KString y -> hCompareUtf16 x y
+        | KBinary x, KBinary y ->
+            let n = min x.Length y.Length
+            let mutable i = 0
+            while i < n && x.[i] = y.[i] do i <- i + 1
+            if i < n then (if x.[i] < y.[i] then -1 else 1)
+            elif x.Length = y.Length then 0
+            elif x.Length < y.Length then -1
+            else 1
+        | KArray xs, KArray ys ->
+            let rec walk xs ys =
+                match xs, ys with
+                | [], [] -> 0
+                | [], _ -> -1
+                | _, [] -> 1
+                | x :: xr, y :: yr ->
+                    let c = compareIdbKeys x y
+                    if c <> 0 then c else walk xr yr
+            walk xs ys
+        | _ -> 0
+
+let private idbRangeIncludes (range: IdbRange) (key: IdbKey) : bool =
+    let above =
+        match range.Lower with
+        | None -> true
+        | Some lo ->
+            let c = compareIdbKeys key lo
+            if range.LowerOpen then c > 0 else c >= 0
+    let below =
+        match range.Upper with
+        | None -> true
+        | Some hi ->
+            let c = compareIdbKeys key hi
+            if range.UpperOpen then c < 0 else c <= 0
+    above && below
+
+let rec private hWrIdbKey (buf: ResizeArray<byte>) (key: IdbKey) =
+    match key with
+    | KNumber n -> hWrByte buf 0; hWrF64 buf n
+    | KDate n -> hWrByte buf 1; hWrF64 buf n
+    | KString s -> hWrByte buf 2; hWrUtf16 buf s
+    | KBinary b -> hWrByte buf 3; hWrByteArray buf b
+    | KArray items ->
+        hWrByte buf 4
+        hWrI32 buf items.Length
+        for item in items do hWrIdbKey buf item
+
+let rec private hRdIdbKey (r: WireReader) : Result<IdbKey, string> =
+    match wrByte r with
+    | Error e -> Error e
+    | Ok 0 ->
+        match wrFloat r with
+        | Error e -> Error e
+        | Ok n -> Ok (KNumber n)
+    | Ok 1 ->
+        match wrFloat r with
+        | Error e -> Error e
+        | Ok n -> Ok (KDate n)
+    | Ok 2 ->
+        match wrString r with
+        | Error e -> Error e
+        | Ok s -> Ok (KString s)
+    | Ok 3 ->
+        match wrByteArray r with
+        | Error e -> Error e
+        | Ok b -> Ok (KBinary b)
+    | Ok 4 ->
+        match wrInt r with
+        | Error e -> Error e
+        | Ok n when n < 0 || n > wrRemaining r -> Error "Invalid IndexedDB array key length"
+        | Ok n ->
+            let mutable rev = []
+            let mutable err : string option = None
+            let mutable i = 0
+            while err.IsNone && i < n do
+                match hRdIdbKey r with
+                | Ok k -> rev <- k :: rev
+                | Error e -> err <- Some e
+                i <- i + 1
+            match err with
+            | Some e -> Error e
+            | None -> Ok (KArray (List.rev rev))
+    | Ok _ -> Error "Invalid IndexedDB key tag"
+
+let private hRdIdbKeyOption (r: WireReader) : Result<IdbKey option, string> =
+    match wrByte r with
+    | Error e -> Error e
+    | Ok 0 -> Ok None
+    | Ok 1 ->
+        match hRdIdbKey r with
+        | Error e -> Error e
+        | Ok k -> Ok (Some k)
+    | Ok _ -> Error "Invalid IndexedDB key option"
+
+let private hRdIdbRange (r: WireReader) : Result<IdbRange, string> =
+    match hRdIdbKeyOption r with
+    | Error e -> Error e
+    | Ok lo ->
+        match hRdIdbKeyOption r with
+        | Error e -> Error e
+        | Ok hi ->
+            match wrBool r, wrBool r with
+            | Ok loOpen, Ok hiOpen ->
+                Ok { Lower = lo; Upper = hi; LowerOpen = loOpen; UpperOpen = hiOpen }
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+
+let private hWrIdbKeyPath (buf: ResizeArray<byte>) (kp: IdbKeyPath) =
+    match kp with
+    | NoKeyPath -> hWrByte buf 0
+    | PathString s -> hWrByte buf 1; hWrUtf16 buf s
+    | PathList items ->
+        hWrByte buf 2
+        hWrI32 buf items.Length
+        for s in items do hWrUtf16 buf s
+
+let private hRdIdbKeyPath (r: WireReader) : Result<IdbKeyPath, string> =
+    match wrByte r with
+    | Error e -> Error e
+    | Ok 0 -> Ok NoKeyPath
+    | Ok 1 ->
+        match wrString r with
+        | Error e -> Error e
+        | Ok s -> Ok (PathString s)
+    | Ok 2 ->
+        match wrInt r with
+        | Error e -> Error e
+        | Ok n when n < 0 || n > wrRemaining r -> Error "Invalid IndexedDB key path length"
+        | Ok n ->
+            let mutable rev = []
+            let mutable err : string option = None
+            let mutable i = 0
+            while err.IsNone && i < n do
+                match wrString r with
+                | Ok s -> rev <- s :: rev
+                | Error e -> err <- Some e
+                i <- i + 1
+            match err with
+            | Some e -> Error e
+            | None -> Ok (PathList (List.rev rev))
+    | Ok _ -> Error "Invalid IndexedDB key path tag"
+
+let private hCloneStore (s: IdbStoreSnapshot) : IdbStoreSnapshot =
+    let recs = ResizeArray<IdbKey * byte[]>()
+    for i = 0 to s.Records.Count - 1 do
+        let (k, v) = s.Records.[i]
+        recs.Add (k, v)
+    { Schema = s.Schema; NextKey = s.NextKey; Records = recs }
+
+let private hCloneStores (src: ResizeArray<IdbStoreSnapshot>) : ResizeArray<IdbStoreSnapshot> =
+    let dst = ResizeArray<IdbStoreSnapshot>()
+    for i = 0 to src.Count - 1 do
+        dst.Add (hCloneStore src.[i])
+    dst
+
+let private hFindDb (st: HostQueryState) (origin: string) (name: string) : int =
+    let mutable idx = -1
+    let mutable i = 0
+    while idx < 0 && i < st.IdbDatabases.Count do
+        let d = st.IdbDatabases.[i]
+        if d.Namespace = st.StorageNamespace && d.Origin = origin && d.Name = name then idx <- i
+        i <- i + 1
+    idx
+
+let private hFindStore (stores: ResizeArray<IdbStoreSnapshot>) (name: string) : int =
+    let mutable idx = -1
+    let mutable i = 0
+    while idx < 0 && i < stores.Count do
+        if stores.[i].Schema.Name = name then idx <- i
+        i <- i + 1
+    idx
+
+let private hFindConn (st: HostQueryState) (id: int) : IdbConnection option =
+    let mutable found = None
+    let mutable i = 0
+    while found.IsNone && i < st.IdbConnections.Count do
+        if st.IdbConnections.[i].Id = id then found <- Some st.IdbConnections.[i]
+        i <- i + 1
+    found
+
+let private hFindTx (st: HostQueryState) (id: int) : int =
+    let mutable idx = -1
+    let mutable i = 0
+    while idx < 0 && i < st.IdbTransactions.Count do
+        if st.IdbTransactions.[i].Id = id then idx <- i
+        i <- i + 1
+    idx
+
+let private hScopeContains (scope: string[]) (name: string) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < scope.Length do
+        if scope.[i] = name then found <- true
+        i <- i + 1
+    found
+
+let private hPutRecordSorted (recs: ResizeArray<IdbKey * byte[]>) (key: IdbKey) (value: byte[]) (noOverwrite: bool) : Result<unit, string * string> =
+    let mutable i = 0
+    let mutable cmp = 1
+    while i < recs.Count && cmp > 0 do
+        let (ek, _) = recs.[i]
+        cmp <- compareIdbKeys key ek
+        if cmp > 0 then i <- i + 1
+    if i < recs.Count && cmp = 0 then
+        if noOverwrite then Error ("ConstraintError", "A record with the key already exists.")
+        else
+            recs.[i] <- (key, value)
+            Ok ()
+    else
+        recs.Insert(i, (key, value))
+        Ok ()
+
+let private hIdbErrorReply (name: string) (msg: string) : byte[] * byte[] option =
+    let out = ResizeArray<byte>()
+    hWrByte out IdbReplyError
+    hWrUtf16 out name
+    hWrUtf16 out msg
+    (out.ToArray(), None)
+
+let private hFindOrCreateStorageArea (st: HostQueryState) (transient: bool) (origin: string) : StorageAreaEntry =
+    let list = if transient then st.SessionStorage else st.LocalStorage
+    let mutable found : StorageAreaEntry option = None
+    let mutable i = 0
+    while found.IsNone && i < list.Count do
+        let a = list.[i]
+        if a.Namespace = st.StorageNamespace && a.Origin = origin then found <- Some a
+        i <- i + 1
+    match found with
+    | Some a -> a
+    | None ->
+        let a =
+            { Namespace = st.StorageNamespace
+              Origin = origin
+              Entries = ResizeArray<string * string>()
+              Units = 0
+              Version = 0L }
+        list.Add a
+        a
+
+let private hStorageFindKey (area: StorageAreaEntry) (key: string) : int =
+    let mutable idx = -1
+    let mutable i = 0
+    while idx < 0 && i < area.Entries.Count do
+        let (k, _) = area.Entries.[i]
+        if k = key then idx <- i
+        i <- i + 1
+    idx
+
+let private hExecWebStorage (st: HostQueryState) (op: int) (r: WireReader) : Result<byte[] * byte[] option, string> =
+    match wrBool r, wrString r with
+    | Error e, _ -> Error e
+    | _, Error e -> Error e
+    | Ok transient, Ok origin ->
+        if origin = "" || origin = "null" then
+            Ok (hIdbErrorReply "SecurityError" "Storage requires a non-opaque origin.")
+        else
+            let area = hFindOrCreateStorageArea st transient origin
+            let out = ResizeArray<byte>()
+            hWrByte out IdbReplyOk
+            match op with
+            | IdbOpStorageGet ->
+                match wrString r with
+                | Error e -> Error e
+                | Ok key ->
+                    let idx = hStorageFindKey area key
+                    if idx >= 0 then
+                        let (_, v) = area.Entries.[idx]
+                        hWrBool out true
+                        hWrUtf16 out v
+                    else hWrBool out false
+                    Ok (out.ToArray(), None)
+            | IdbOpStorageSet ->
+                match wrString r, wrString r with
+                | Error e, _ -> Error e
+                | _, Error e -> Error e
+                | Ok key, Ok value ->
+                    let idx = hStorageFindKey area key
+                    let oldUnits =
+                        if idx >= 0 then
+                            let (ok, ov) = area.Entries.[idx]
+                            ok.Length + ov.Length
+                        else 0
+                    let nextUnits = area.Units - oldUnits + key.Length + value.Length
+                    if nextUnits > IdbStorageQuota then
+                        Ok (hIdbErrorReply "QuotaExceededError" "The storage quota was exceeded.")
+                    else
+                        if idx >= 0 then
+                            let (_, ov) = area.Entries.[idx]
+                            if ov <> value then
+                                area.Entries.[idx] <- (key, value)
+                                area.Units <- nextUnits
+                                area.Version <- area.Version + 1L
+                        else
+                            let mutable ins = 0
+                            while ins < area.Entries.Count && hCompareUtf16 (fst area.Entries.[ins]) key < 0 do
+                                ins <- ins + 1
+                            area.Entries.Insert(ins, (key, value))
+                            area.Units <- nextUnits
+                            area.Version <- area.Version + 1L
+                        hWrF64 out (float area.Version)
+                        Ok (out.ToArray(), None)
+            | IdbOpStorageRemove ->
+                match wrString r with
+                | Error e -> Error e
+                | Ok key ->
+                    let idx = hStorageFindKey area key
+                    if idx >= 0 then
+                        let (ok, ov) = area.Entries.[idx]
+                        area.Entries.RemoveAt idx
+                        area.Units <- max 0 (area.Units - (ok.Length + ov.Length))
+                        area.Version <- area.Version + 1L
+                    hWrF64 out (float area.Version)
+                    Ok (out.ToArray(), None)
+            | IdbOpStorageClear ->
+                if area.Entries.Count > 0 then
+                    area.Entries.Clear()
+                    area.Units <- 0
+                    area.Version <- area.Version + 1L
+                hWrF64 out (float area.Version)
+                Ok (out.ToArray(), None)
+            | IdbOpStorageLength ->
+                hWrI32 out area.Entries.Count
+                Ok (out.ToArray(), None)
+            | IdbOpStorageKey ->
+                match wrInt r with
+                | Error e -> Error e
+                | Ok index ->
+                    if index >= 0 && index < area.Entries.Count then
+                        let (k, _) = area.Entries.[index]
+                        hWrBool out true
+                        hWrUtf16 out k
+                    else hWrBool out false
+                    Ok (out.ToArray(), None)
+            | IdbOpStorageKeys ->
+                hWrI32 out area.Entries.Count
+                for i = 0 to area.Entries.Count - 1 do
+                    hWrUtf16 out (fst area.Entries.[i])
+                Ok (out.ToArray(), None)
+            | IdbOpStorageSync ->
+                match wrFloat r with
+                | Error e -> Error e
+                | Ok knownVersion ->
+                    let upToDate = knownVersion >= 0.0 && int64 knownVersion = area.Version
+                    hWrBool out upToDate
+                    hWrF64 out (float area.Version)
+                    if not upToDate then
+                        hWrI32 out area.Entries.Count
+                        for i = 0 to area.Entries.Count - 1 do
+                            let (k, v) = area.Entries.[i]
+                            hWrUtf16 out k
+                            hWrUtf16 out v
+                    Ok (out.ToArray(), None)
+            | _ -> Error "Unknown Web Storage operation"
+
+let private hExecIdbQuery (st: HostQueryState) (r: WireReader) : byte[] * byte[] option =
+    let reply =
+        match wrByte r with
+        | Error e -> Error e
+        | Ok op when op >= IdbOpStorageGet && op <= IdbOpStorageSync ->
+            hExecWebStorage st op r
+        | Ok op ->
+            let out = ResizeArray<byte>()
+            hWrByte out IdbReplyOk
+            let maxGenKey = 9007199254740992.0
+            let getTxStore (tx: IdbTx) (storeName: string) : Result<IdbStoreSnapshot, string * string> =
+                if tx.Mode <> IdbModeVersionChange && not (hScopeContains tx.Scope storeName) then
+                    Error ("NotFoundError", "The object store is not in the transaction's scope.")
+                else
+                    let idx = hFindStore tx.Stores storeName
+                    if idx < 0 then Error ("NotFoundError", "No object store with that name.")
+                    else Ok tx.Stores.[idx]
+            match op with
+            | IdbOpOpen ->
+                match wrString r, wrString r with
+                | Error e, _ -> Error e
+                | _, Error e -> Error e
+                | Ok origin, Ok name ->
+                    let dbIdx = hFindDb st origin name
+                    let ver, stores =
+                        if dbIdx >= 0 then
+                            let db = st.IdbDatabases.[dbIdx]
+                            db.Version, db.Stores
+                        else 0L, ResizeArray<IdbStoreSnapshot>()
+                    let conn = { Id = hAllocId st; Origin = origin; Name = name }
+                    st.IdbConnections.Add conn
+                    hWrI32 out conn.Id
+                    hWrF64 out (float ver)
+                    hWrI32 out stores.Count
+                    for i = 0 to stores.Count - 1 do
+                        let s = stores.[i].Schema
+                        hWrUtf16 out s.Name
+                        hWrIdbKeyPath out s.KeyPath
+                        hWrBool out s.AutoIncrement
+                    Ok (out.ToArray(), None)
+            | IdbOpDeleteDatabase ->
+                match wrString r, wrString r with
+                | Error e, _ -> Error e
+                | _, Error e -> Error e
+                | Ok origin, Ok name ->
+                    let dbIdx = hFindDb st origin name
+                    let ver =
+                        if dbIdx >= 0 then
+                            let v = st.IdbDatabases.[dbIdx].Version
+                            st.IdbDatabases.RemoveAt dbIdx
+                            v
+                        else 0L
+                    hWrF64 out (float ver)
+                    Ok (out.ToArray(), None)
+            | IdbOpClose ->
+                match wrInt r with
+                | Error e -> Error e
+                | Ok cid ->
+                    let mutable i = st.IdbConnections.Count - 1
+                    while i >= 0 do
+                        if st.IdbConnections.[i].Id = cid then st.IdbConnections.RemoveAt i
+                        i <- i - 1
+                    let mutable j = st.IdbTransactions.Count - 1
+                    while j >= 0 do
+                        if st.IdbTransactions.[j].Conn.Id = cid then st.IdbTransactions.RemoveAt j
+                        j <- j - 1
+                    Ok (out.ToArray(), None)
+            | IdbOpBegin ->
+                match wrInt r, wrByte r, wrInt r with
+                | Error e, _, _ -> Error e
+                | _, Error e, _ -> Error e
+                | _, _, Error e -> Error e
+                | Ok _, Ok _, Ok sc when sc < 0 || sc > wrRemaining r -> Error "Invalid IndexedDB scope length"
+                | Ok cid, Ok mode, Ok sc ->
+                    let scope = Array.zeroCreate<string> sc
+                    let mutable err : string option = None
+                    let mutable k = 0
+                    while err.IsNone && k < sc do
+                        match wrString r with
+                        | Ok s -> scope.[k] <- s
+                        | Error e -> err <- Some e
+                        k <- k + 1
+                    match err, wrFloat r with
+                    | Some e, _ -> Error e
+                    | _, Error e -> Error e
+                    | None, Ok newVer ->
+                        match hFindConn st cid with
+                        | None -> Ok (hIdbErrorReply "InvalidStateError" "The database connection is closing.")
+                        | Some conn ->
+                            let dbIdx = hFindDb st conn.Origin conn.Name
+                            let curVer, curStores =
+                                if dbIdx >= 0 then
+                                    let db = st.IdbDatabases.[dbIdx]
+                                    db.Version, db.Stores
+                                else 0L, ResizeArray<IdbStoreSnapshot>()
+                            let mutable missingStore = false
+                            if mode <> IdbModeVersionChange then
+                                for s in scope do
+                                    if hFindStore curStores s < 0 then missingStore <- true
+                            if missingStore then
+                                Ok (hIdbErrorReply "NotFoundError" "No object store with that name.")
+                            elif mode = IdbModeVersionChange && (newVer < 1.0 || newVer <= float curVer) then
+                                Ok (hIdbErrorReply "VersionError" "The requested version is less than the existing version.")
+                            else
+                                let txVer = if mode = IdbModeVersionChange then int64 newVer else curVer
+                                let tx =
+                                    { Id = hAllocId st
+                                      Conn = conn
+                                      Mode = mode
+                                      Scope = scope
+                                      Version = txVer
+                                      Dirty = (mode = IdbModeVersionChange)
+                                      Stores = hCloneStores curStores }
+                                st.IdbTransactions.Add tx
+                                hWrI32 out tx.Id
+                                Ok (out.ToArray(), None)
+            | IdbOpCommit ->
+                match wrInt r with
+                | Error e -> Error e
+                | Ok txId ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then
+                        Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        let tx = st.IdbTransactions.[idx]
+                        st.IdbTransactions.RemoveAt idx
+                        if tx.Dirty then
+                            let dbIdx = hFindDb st tx.Conn.Origin tx.Conn.Name
+                            if dbIdx >= 0 then
+                                let db = st.IdbDatabases.[dbIdx]
+                                db.Version <- tx.Version
+                                db.Stores.Clear()
+                                for i = 0 to tx.Stores.Count - 1 do
+                                    db.Stores.Add (hCloneStore tx.Stores.[i])
+                            elif tx.Mode = IdbModeVersionChange then
+                                let db =
+                                    { Namespace = st.StorageNamespace
+                                      Origin = tx.Conn.Origin
+                                      Name = tx.Conn.Name
+                                      Version = tx.Version
+                                      Stores = hCloneStores tx.Stores }
+                                st.IdbDatabases.Add db
+                        Ok (out.ToArray(), None)
+            | IdbOpAbort ->
+                match wrInt r with
+                | Error e -> Error e
+                | Ok txId ->
+                    let idx = hFindTx st txId
+                    if idx >= 0 then st.IdbTransactions.RemoveAt idx
+                    Ok (out.ToArray(), None)
+            | IdbOpCreateStore ->
+                match wrInt r, wrString r, hRdIdbKeyPath r, wrBool r with
+                | Error e, _, _, _ -> Error e
+                | _, Error e, _, _ -> Error e
+                | _, _, Error e, _ -> Error e
+                | _, _, _, Error e -> Error e
+                | Ok txId, Ok name, Ok kp, Ok autoInc ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        let tx = st.IdbTransactions.[idx]
+                        if tx.Mode <> IdbModeVersionChange then
+                            Ok (hIdbErrorReply "InvalidStateError" "Not in a versionchange transaction.")
+                        elif hFindStore tx.Stores name >= 0 then
+                            Ok (hIdbErrorReply "ConstraintError" "An object store with that name already exists.")
+                        else
+                            tx.Stores.Add
+                                { Schema = { Name = name; KeyPath = kp; AutoIncrement = autoInc }
+                                  NextKey = 1.0
+                                  Records = ResizeArray<IdbKey * byte[]>() }
+                            tx.Dirty <- true
+                            Ok (out.ToArray(), None)
+            | IdbOpDeleteStore ->
+                match wrInt r, wrString r with
+                | Error e, _ -> Error e
+                | _, Error e -> Error e
+                | Ok txId, Ok name ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        let tx = st.IdbTransactions.[idx]
+                        if tx.Mode <> IdbModeVersionChange then
+                            Ok (hIdbErrorReply "InvalidStateError" "Not in a versionchange transaction.")
+                        else
+                            let si = hFindStore tx.Stores name
+                            if si < 0 then Ok (hIdbErrorReply "NotFoundError" "No object store with that name.")
+                            else
+                                tx.Stores.RemoveAt si
+                                tx.Dirty <- true
+                                Ok (out.ToArray(), None)
+            | IdbOpGenerateKey ->
+                match wrInt r, wrString r with
+                | Error e, _ -> Error e
+                | _, Error e -> Error e
+                | Ok txId, Ok name ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        let tx = st.IdbTransactions.[idx]
+                        if tx.Mode = IdbModeReadOnly then Ok (hIdbErrorReply "ReadOnlyError" "The transaction is read-only.")
+                        else
+                            match getTxStore tx name with
+                            | Error (en, em) -> Ok (hIdbErrorReply en em)
+                            | Ok s ->
+                                if not s.Schema.AutoIncrement then Ok (hIdbErrorReply "DataError" "The object store has no key generator.")
+                                elif s.NextKey > maxGenKey then Ok (hIdbErrorReply "ConstraintError" "The key generator has reached its maximum.")
+                                else
+                                    let k = s.NextKey
+                                    s.NextKey <- k + 1.0
+                                    tx.Dirty <- true
+                                    hWrIdbKey out (KNumber k)
+                                    Ok (out.ToArray(), None)
+            | IdbOpPut ->
+                match wrInt r, wrString r, hRdIdbKeyOption r, wrByteArray r, wrBool r with
+                | Error e, _, _, _, _ -> Error e
+                | _, Error e, _, _, _ -> Error e
+                | _, _, Error e, _, _ -> Error e
+                | _, _, _, Error e, _ -> Error e
+                | _, _, _, _, Error e -> Error e
+                | Ok txId, Ok name, Ok keyOpt, Ok value, Ok noOverwrite ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        let tx = st.IdbTransactions.[idx]
+                        if tx.Mode = IdbModeReadOnly then Ok (hIdbErrorReply "ReadOnlyError" "The transaction is read-only.")
+                        else
+                            match getTxStore tx name with
+                            | Error (en, em) -> Ok (hIdbErrorReply en em)
+                            | Ok s ->
+                                let keyRes =
+                                    match keyOpt with
+                                    | Some k -> Ok k
+                                    | None ->
+                                        if not s.Schema.AutoIncrement then Error ("DataError", "No key was given and the object store has no key generator.")
+                                        elif s.NextKey > maxGenKey then Error ("ConstraintError", "The key generator has reached its maximum.")
+                                        else
+                                            let gen = s.NextKey
+                                            s.NextKey <- gen + 1.0
+                                            Ok (KNumber gen)
+                                match keyRes with
+                                | Error (en, em) -> Ok (hIdbErrorReply en em)
+                                | Ok k ->
+                                    match hPutRecordSorted s.Records k value noOverwrite with
+                                    | Error (en, em) -> Ok (hIdbErrorReply en em)
+                                    | Ok () ->
+                                        tx.Dirty <- true
+                                        hWrIdbKey out k
+                                        Ok (out.ToArray(), None)
+            | IdbOpGetAll ->
+                match wrInt r, wrString r, hRdIdbRange r, wrInt r, wrByte r with
+                | Error e, _, _, _, _ -> Error e
+                | _, Error e, _, _, _ -> Error e
+                | _, _, Error e, _, _ -> Error e
+                | _, _, _, Error e, _ -> Error e
+                | _, _, _, _, Error e -> Error e
+                | Ok txId, Ok name, Ok range, Ok count, Ok what ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        let tx = st.IdbTransactions.[idx]
+                        match getTxStore tx name with
+                        | Error (en, em) -> Ok (hIdbErrorReply en em)
+                        | Ok s ->
+                            let found = ResizeArray<IdbKey * byte[]>()
+                            let mutable i = 0
+                            while i < s.Records.Count && (count <= 0 || found.Count < count) do
+                                let (k, v) = s.Records.[i]
+                                if idbRangeIncludes range k then found.Add (k, v)
+                                i <- i + 1
+                            hWrI32 out found.Count
+                            for j = 0 to found.Count - 1 do
+                                let (k, v) = found.[j]
+                                if what <> IdbWhatValues then hWrIdbKey out k
+                                if what <> IdbWhatKeys then hWrByteArray out v
+                            Ok (out.ToArray(), None)
+            | IdbOpCount ->
+                match wrInt r, wrString r, hRdIdbRange r with
+                | Error e, _, _ -> Error e
+                | _, Error e, _ -> Error e
+                | _, _, Error e -> Error e
+                | Ok txId, Ok name, Ok range ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        match getTxStore st.IdbTransactions.[idx] name with
+                        | Error (en, em) -> Ok (hIdbErrorReply en em)
+                        | Ok s ->
+                            let mutable cnt = 0
+                            for i = 0 to s.Records.Count - 1 do
+                                if idbRangeIncludes range (fst s.Records.[i]) then cnt <- cnt + 1
+                            hWrI32 out cnt
+                            Ok (out.ToArray(), None)
+            | IdbOpDelete ->
+                match wrInt r, wrString r, hRdIdbRange r with
+                | Error e, _, _ -> Error e
+                | _, Error e, _ -> Error e
+                | _, _, Error e -> Error e
+                | Ok txId, Ok name, Ok range ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        let tx = st.IdbTransactions.[idx]
+                        if tx.Mode = IdbModeReadOnly then Ok (hIdbErrorReply "ReadOnlyError" "The transaction is read-only.")
+                        else
+                            match getTxStore tx name with
+                            | Error (en, em) -> Ok (hIdbErrorReply en em)
+                            | Ok s ->
+                                let mutable i = s.Records.Count - 1
+                                while i >= 0 do
+                                    if idbRangeIncludes range (fst s.Records.[i]) then
+                                        s.Records.RemoveAt i
+                                        tx.Dirty <- true
+                                    i <- i - 1
+                                Ok (out.ToArray(), None)
+            | IdbOpClear ->
+                match wrInt r, wrString r with
+                | Error e, _ -> Error e
+                | _, Error e -> Error e
+                | Ok txId, Ok name ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        let tx = st.IdbTransactions.[idx]
+                        if tx.Mode = IdbModeReadOnly then Ok (hIdbErrorReply "ReadOnlyError" "The transaction is read-only.")
+                        else
+                            match getTxStore tx name with
+                            | Error (en, em) -> Ok (hIdbErrorReply en em)
+                            | Ok s ->
+                                if s.Records.Count > 0 then
+                                    s.Records.Clear()
+                                    tx.Dirty <- true
+                                Ok (out.ToArray(), None)
+            | IdbOpCursor ->
+                match wrInt r, wrString r, hRdIdbRange r, wrByte r, hRdIdbKeyOption r, hRdIdbKeyOption r with
+                | Error e, _, _, _, _, _ -> Error e
+                | _, Error e, _, _, _, _ -> Error e
+                | _, _, Error e, _, _, _ -> Error e
+                | _, _, _, Error e, _, _ -> Error e
+                | _, _, _, _, Error e, _ -> Error e
+                | _, _, _, _, _, Error e -> Error e
+                | Ok txId, Ok name, Ok range, Ok dir, Ok posOpt, Ok targetOpt ->
+                    let idx = hFindTx st txId
+                    if idx < 0 then Ok (hIdbErrorReply "TransactionInactiveError" "The transaction has finished.")
+                    else
+                        match getTxStore st.IdbTransactions.[idx] name with
+                        | Error (en, em) -> Ok (hIdbErrorReply en em)
+                        | Ok s ->
+                            let forward = dir <> IdbDirPrev
+                            let past (k: IdbKey) =
+                                (match posOpt with
+                                 | Some p -> let c = compareIdbKeys k p in if forward then c > 0 else c < 0
+                                 | None -> true)
+                                && (match targetOpt with
+                                    | Some t -> let c = compareIdbKeys k t in if forward then c >= 0 else c <= 0
+                                    | None -> true)
+                            let mutable found : (IdbKey * byte[]) option = None
+                            if forward then
+                                let mutable i = 0
+                                while found.IsNone && i < s.Records.Count do
+                                    let (k, v) = s.Records.[i]
+                                    if idbRangeIncludes range k && past k then found <- Some (k, v)
+                                    i <- i + 1
+                            else
+                                let mutable i = s.Records.Count - 1
+                                while found.IsNone && i >= 0 do
+                                    let (k, v) = s.Records.[i]
+                                    if idbRangeIncludes range k && past k then found <- Some (k, v)
+                                    i <- i - 1
+                            match found with
+                            | Some (k, v) ->
+                                hWrBool out true
+                                hWrIdbKey out k
+                                hWrByteArray out v
+                            | None ->
+                                hWrBool out false
+                            Ok (out.ToArray(), None)
+            | IdbOpDatabases ->
+                match wrString r with
+                | Error e -> Error e
+                | Ok origin ->
+                    let matches = ResizeArray<string * int64>()
+                    for i = 0 to st.IdbDatabases.Count - 1 do
+                        let d = st.IdbDatabases.[i]
+                        if d.Namespace = st.StorageNamespace && d.Origin = origin then
+                            matches.Add (d.Name, d.Version)
+                    hWrI32 out matches.Count
+                    for i = 0 to matches.Count - 1 do
+                        let (n, v) = matches.[i]
+                        hWrUtf16 out n
+                        hWrF64 out (float v)
+                    Ok (out.ToArray(), None)
+            | _ -> Error "Unknown IndexedDB operation"
+    // Consume any remaining bytes in the request cleanly.
+    r.Pos <- r.Data.Length
+    match reply with
+    | Ok res -> res
+    | Error msg -> hMakeVmError msg
+
+// ---- Tag 205: Per-session CookieJar ----------------------------------------
+
+let private hDefaultCookiePath (pathname: string) : string =
+    if pathname.Length = 0 || pathname.[0] <> '/' then "/"
+    else
+        let last = hFindLastChar pathname '/'
+        if last <= 0 then "/" else pathname.Substring(0, last)
+
+let private hDomainMatches (reqHost: string) (cookieHost: string) (domainAttr: bool) : bool =
+    if reqHost = cookieHost then true
+    elif not domainAttr then false
+    else hEndsWith reqHost ("." + cookieHost)
+
+let private hPathMatches (reqPath: string) (cookiePath: string) : bool =
+    if reqPath = cookiePath then true
+    elif hStartsWith reqPath cookiePath then
+        hEndsWith cookiePath "/" || (reqPath.Length > cookiePath.Length && reqPath.[cookiePath.Length] = '/')
+    else false
+
+let private hReadCookies (st: HostQueryState) (url: string) : string =
+    match hParseUrl url with
+    | Some p when p.Scheme = "http" || p.Scheme = "https" ->
+        let isSecure = p.Scheme = "https"
+        let out = ResizeArray<string>()
+        for i = 0 to st.Cookies.Count - 1 do
+            let c = st.Cookies.[i]
+            if not c.HttpOnly
+               && (not c.Secure || isSecure)
+               && hDomainMatches p.Hostname c.Host c.DomainAttr
+               && hPathMatches p.Pathname c.Path then
+                out.Add (c.Name + "=" + c.Value)
+        if out.Count = 0 then ""
+        else
+            let mutable s = out.[0]
+            for i = 1 to out.Count - 1 do
+                s <- s + "; " + out.[i]
+            s
+    | _ -> ""
+
+let private hSetCookie (st: HostQueryState) (url: string) (raw: string) =
+    match hParseUrl url with
+    | Some p when (p.Scheme = "http" || p.Scheme = "https") && p.Hostname.Length > 0 ->
+        let parts = hSplitChar raw ';'
+        match parts with
+        | [] -> ()
+        | pairRaw :: attrs ->
+            let eq = hFindChar pairRaw '=' 0
+            if eq > 0 then
+                let name = hTrim (pairRaw.Substring(0, eq))
+                let value = hTrim (pairRaw.Substring(eq + 1))
+                if name.Length > 0 then
+                    let mutable domain = p.Hostname
+                    let mutable domainAttr = false
+                    let mutable path = hDefaultCookiePath p.Pathname
+                    let mutable secure = false
+                    let mutable httpOnly = false
+                    let mutable remove = false
+                    for attr in attrs do
+                        let t = hTrim attr
+                        let aeq = hFindChar t '=' 0
+                        if aeq >= 0 then
+                            let ak = hAsciiLower (hTrim (t.Substring(0, aeq)))
+                            let av = hTrim (t.Substring(aeq + 1))
+                            match ak with
+                            | "path" when av.Length > 0 && av.[0] = '/' -> path <- av
+                            | "domain" ->
+                                let d = hAsciiLower (if hStartsWith av "." then av.Substring(1) else av)
+                                if d.Length > 0 && (p.Hostname = d || hEndsWith p.Hostname ("." + d)) then
+                                    domain <- d
+                                    domainAttr <- true
+                            | "max-age" ->
+                                match hParseIntStrict av with
+                                | Some age when age <= 0 -> remove <- true
+                                | _ -> ()
+                            | _ -> ()
+                        else
+                            match hAsciiLower t with
+                            | "secure" -> secure <- true
+                            | "httponly" -> httpOnly <- true
+                            | _ -> ()
+                    if not httpOnly && (not secure || p.Scheme = "https") then
+                        let mutable existing = -1
+                        let mutable blockedByHttpOnly = false
+                        let mutable i = 0
+                        while i < st.Cookies.Count do
+                            let c = st.Cookies.[i]
+                            if c.Name = name && c.Host = domain && c.Path = path then
+                                if c.HttpOnly then blockedByHttpOnly <- true
+                                existing <- i
+                            i <- i + 1
+                        if not blockedByHttpOnly then
+                            if remove then
+                                if existing >= 0 then st.Cookies.RemoveAt existing
+                            else
+                                let entry =
+                                    { Host = domain
+                                      DomainAttr = domainAttr
+                                      Path = path
+                                      Name = name
+                                      Value = value
+                                      Secure = secure
+                                      HttpOnly = false }
+                                if existing >= 0 then st.Cookies.[existing] <- entry
+                                else st.Cookies.Add entry
+    | _ -> ()
+
+// ---- Tag 204: Random bytes (with safe non-panicking fallback PRNG) ----------
+
+let private hFillFallbackRandom (st: HostQueryState) (dst: byte[]) (count: int) =
+    let mutable x = if st.RngState = 0UL then 0x9E3779B97F4A7C15UL else st.RngState
+    let mutable i = 0
+    while i < count do
+        x <- x ^^^ (x >>> 12)
+        x <- x ^^^ (x <<< 25)
+        x <- x ^^^ (x >>> 27)
+        let v = x * 2685821657736338717UL
+        let mutable b = 0
+        while b < 8 && i < count do
+            dst.[i] <- byte ((v >>> (b * 8)) &&& 0xFFUL)
+            i <- i + 1
+            b <- b + 1
+    st.RngState <- x
+
+// ---- Tag 206: Decompress (gzip / deflate / deflate-raw via Inflate) ---------
+
+let private hDecompress (format: string) (input: byte[]) : Result<byte[], string> =
+    let fmt = hAsciiLower (hTrim format)
+    let inflateWith (zlib: bool) (offset: int) (len: int) : Result<byte[], string> =
+        if offset < 0 || len < 0 || offset + len > input.Length then Error "truncated compressed input"
+        else
+            let opts =
+                { Rbt.Image.DecodeOptions.Default with
+                    Limits =
+                        { MaxPixels = int64 MaxDecompressBytes
+                          MaxAllocationBytes = int64 (MaxDecompressBytes * 2)
+                          MaxFrames = 1 } }
+            let ctx = Rbt.Image.Codecs.DecodeContext(opts)
+            match Rbt.Image.Codecs.Codec.run (fun () -> Rbt.Image.Codecs.Inflate.toArray ctx zlib input offset len MaxDecompressBytes) with
+            | Ok res when res.Complete ->
+                if res.Length = res.Output.Length then Ok res.Output
+                else
+                    let trimmed = Array.zeroCreate<byte> res.Length
+                    if res.Length > 0 then Array.blit res.Output 0 trimmed 0 res.Length
+                    Ok trimmed
+            | Ok _ -> Error "truncated compressed stream"
+            | Error _ -> Error "invalid compressed stream"
+    match fmt with
+    | "deflate-raw" -> inflateWith false 0 input.Length
+    | "deflate" -> inflateWith true 0 input.Length
+    | "gzip" ->
+        if input.Length < 18 then Error "gzip input too short"
+        elif input.[0] <> 0x1Fuy || input.[1] <> 0x8Buy || input.[2] <> 8uy then Error "invalid gzip header"
+        else
+            let flg = int input.[3]
+            let mutable pos = 10
+            let mutable ok = true
+            if flg &&& 0x04 <> 0 then
+                if pos + 2 > input.Length then ok <- false
+                else
+                    let xlen = int input.[pos] ||| (int input.[pos + 1] <<< 8)
+                    pos <- pos + 2 + xlen
+                    if pos > input.Length then ok <- false
+            if ok && (flg &&& 0x08 <> 0) then
+                while pos < input.Length && input.[pos] <> 0uy do pos <- pos + 1
+                if pos >= input.Length then ok <- false else pos <- pos + 1
+            if ok && (flg &&& 0x10 <> 0) then
+                while pos < input.Length && input.[pos] <> 0uy do pos <- pos + 1
+                if pos >= input.Length then ok <- false else pos <- pos + 1
+            if ok && (flg &&& 0x02 <> 0) then
+                if pos + 2 > input.Length then ok <- false else pos <- pos + 2
+            if not ok || pos > input.Length - 8 then Error "invalid gzip header flags"
+            else inflateWith false pos (input.Length - 8 - pos)
+    | _ -> Error ("unsupported compression format: " + fmt)
+
+// ---- Tag 27/28/29: CanvasWire rasterizer ------------------------------------
+
+let private hFindCanvas (st: HostQueryState) (nodeId: int) : int =
+    let mutable idx = -1
+    let mutable i = 0
+    while idx < 0 && i < st.Canvases.Count do
+        if st.Canvases.[i].NodeId = nodeId then idx <- i
+        i <- i + 1
+    idx
+
+let tryGetCanvasFramebuffer (st: HostQueryState) (nodeId: int) : (int * int * Rbt.Renderer.Types.Framebuffer) option =
+    let idx = hFindCanvas st nodeId
+    if idx >= 0 then
+        let s = st.Canvases.[idx]
+        Some (s.Width, s.Height, s.Fb)
+    else None
+
+let private hEnsureCanvas (st: HostQueryState) (nodeId: int) (w: int) (h: int) : CanvasSurface option =
+    if nodeId <= 0 || w <= 0 || h <= 0 || w > MaxCanvasDim || h > MaxCanvasDim || int64 w * int64 h > int64 MaxCanvasPixels then
+        None
+    else
+        let idx = hFindCanvas st nodeId
+        if idx >= 0 && st.Canvases.[idx].Width = w && st.Canvases.[idx].Height = h then
+            Some st.Canvases.[idx]
+        else
+            if idx >= 0 then st.Canvases.RemoveAt idx
+            let fb = Rbt.Renderer.Types.Framebuffer.create w h (Rbt.Renderer.Types.Color.rgba 0uy 0uy 0uy 0uy)
+            let s = { NodeId = nodeId; Width = w; Height = h; Fb = fb }
+            st.Canvases.Add s
+            Some s
+
+let private hRdCanvasColor (r: WireReader) : Result<Rbt.Renderer.Types.Color, string> =
+    match wrByte r, wrByte r, wrByte r, wrByte r with
+    | Ok red, Ok g, Ok b, Ok a -> Ok (Rbt.Renderer.Types.Color.rgba (byte red) (byte g) (byte b) (byte a))
+    | Error e, _, _, _ -> Error e
+    | _, Error e, _, _ -> Error e
+    | _, _, Error e, _ -> Error e
+    | _, _, _, Error e -> Error e
+
+let private hRdCanvasPath (r: WireReader) : Result<Rbt.Renderer.Types.PathSeg list, string> =
+    match wrInt r with
+    | Error e -> Error e
+    | Ok n when n < 0 || n > wrRemaining r -> Error "Invalid canvas path length"
+    | Ok n ->
+        let mutable rev : Rbt.Renderer.Types.PathSeg list = []
+        let mutable err : string option = None
+        let mutable i = 0
+        while err.IsNone && i < n do
+            match wrByte r with
+            | Error e -> err <- Some e
+            | Ok 0 ->
+                match wrFloat r, wrFloat r with
+                | Ok x, Ok y -> rev <- Rbt.Renderer.Types.MoveTo (Rbt.Renderer.Types.vec2 x y) :: rev
+                | Error e, _ -> err <- Some e
+                | _, Error e -> err <- Some e
+            | Ok 1 ->
+                match wrFloat r, wrFloat r with
+                | Ok x, Ok y -> rev <- Rbt.Renderer.Types.LineTo (Rbt.Renderer.Types.vec2 x y) :: rev
+                | Error e, _ -> err <- Some e
+                | _, Error e -> err <- Some e
+            | Ok 2 ->
+                match wrFloat r, wrFloat r, wrFloat r, wrFloat r with
+                | Ok a, Ok b, Ok c, Ok d ->
+                    rev <- Rbt.Renderer.Types.QuadTo (Rbt.Renderer.Types.vec2 a b, Rbt.Renderer.Types.vec2 c d) :: rev
+                | Error e, _, _, _ -> err <- Some e
+                | _, Error e, _, _ -> err <- Some e
+                | _, _, Error e, _ -> err <- Some e
+                | _, _, _, Error e -> err <- Some e
+            | Ok 3 ->
+                match wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r with
+                | Ok a, Ok b, Ok c, Ok d, Ok e', Ok f' ->
+                    rev <- Rbt.Renderer.Types.CubicTo (Rbt.Renderer.Types.vec2 a b, Rbt.Renderer.Types.vec2 c d, Rbt.Renderer.Types.vec2 e' f') :: rev
+                | Error e, _, _, _, _, _ -> err <- Some e
+                | _, Error e, _, _, _, _ -> err <- Some e
+                | _, _, Error e, _, _, _ -> err <- Some e
+                | _, _, _, Error e, _, _ -> err <- Some e
+                | _, _, _, _, Error e, _ -> err <- Some e
+                | _, _, _, _, _, Error e -> err <- Some e
+            | Ok 4 ->
+                rev <- Rbt.Renderer.Types.Close :: rev
+            | Ok _ -> err <- Some "Invalid canvas path segment"
+            i <- i + 1
+        match err with
+        | Some e -> Error e
+        | None -> Ok (List.rev rev)
+
+let private hRdCanvasClip (r: WireReader) : Result<Rbt.Renderer.Types.PathSeg list * Rbt.Renderer.Types.FillRule, string> =
+    match wrBool r, hRdCanvasPath r with
+    | Ok evenOdd, Ok segs -> Ok (segs, (if evenOdd then Rbt.Renderer.Types.EvenOdd else Rbt.Renderer.Types.NonZero))
+    | Error e, _ -> Error e
+    | _, Error e -> Error e
+
+let private hRdCanvasPen (r: WireReader) : Result<Rbt.Renderer.Types.StrokeStyle, string> =
+    match hRdCanvasColor r, wrFloat r, wrString r, wrString r, wrFloat r, wrInt r with
+    | Ok col, Ok width, Ok capStr, Ok joinStr, Ok miter, Ok dashCount when dashCount >= 0 && dashCount <= wrRemaining r / 8 ->
+        let mutable dashRev : float<Rbt.Renderer.Types.px> list = []
+        let mutable err : string option = None
+        let mutable i = 0
+        while err.IsNone && i < dashCount do
+            match wrFloat r with
+            | Ok d -> dashRev <- (d * 1.0<Rbt.Renderer.Types.px>) :: dashRev
+            | Error e -> err <- Some e
+            i <- i + 1
+        match err, wrFloat r with
+        | Some e, _ -> Error e
+        | _, Error e -> Error e
+        | None, Ok offset ->
+            let cap = match capStr with "round" -> Rbt.Renderer.Types.Round | "square" -> Rbt.Renderer.Types.Square | _ -> Rbt.Renderer.Types.Butt
+            let join = match joinStr with "round" -> Rbt.Renderer.Types.RoundJoin | "bevel" -> Rbt.Renderer.Types.Bevel | _ -> Rbt.Renderer.Types.Miter
+            Ok { Width = width * 1.0<Rbt.Renderer.Types.px>
+                 Cap = cap
+                 Join = join
+                 Paint = Rbt.Renderer.Types.Solid col
+                 DashArray = List.rev dashRev
+                 DashOffset = offset * 1.0<Rbt.Renderer.Types.px>
+                 MiterLimit = miter }
+    | Error e, _, _, _, _, _ -> Error e
+    | _, Error e, _, _, _, _ -> Error e
+    | _, _, Error e, _, _, _ -> Error e
+    | _, _, _, Error e, _, _ -> Error e
+    | _, _, _, _, Error e, _ -> Error e
+    | _, _, _, _, _, Error e -> Error e
+    | _ -> Error "Invalid canvas pen dash length"
+
+let private hSkipCanvasTextRun (r: WireReader) : Result<unit, string> =
+    match wrFloat r, wrInt r, wrInt r, wrInt r with
+    | Ok _, Ok _, Ok _, Ok n when n >= 0 && n <= wrRemaining r / 20 ->
+        let bytes = n * 20
+        r.Pos <- r.Pos + bytes
+        Ok ()
+    | Error e, _, _, _ -> Error e
+    | _, Error e, _, _ -> Error e
+    | _, _, Error e, _ -> Error e
+    | _, _, _, Error e -> Error e
+    | _ -> Error "Invalid canvas text run length"
+
+let private hWrapCanvasCmd (m: Rbt.Renderer.Types.Matrix3x2) (clips: (Rbt.Renderer.Types.PathSeg list * Rbt.Renderer.Types.FillRule) list) (cmds: Rbt.Renderer.Cmd list) : Rbt.Renderer.Cmd list =
+    let isId = m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0 && m.DX = 0.0 && m.DY = 0.0
+    let transformed = if isId then cmds else [ Rbt.Renderer.Cmd.Group (m, 1.0, cmds) ]
+    (transformed, clips) ||> List.fold (fun inner (p, rule) -> [ Rbt.Renderer.Cmd.Clip (p, rule, inner) ])
+
+let private hCanvasPutImageData
+    (fb: Rbt.Renderer.Types.Framebuffer)
+    (sw: int) (sh: int) (dx: int) (dy: int)
+    (dirtyX: int) (dirtyY: int) (dirtyW: int) (dirtyH: int)
+    (pixels: byte[]) =
+    let mutable sx = dirtyX
+    let mutable sy = dirtyY
+    let mutable dw = dirtyW
+    let mutable dh = dirtyH
+    if dw < 0 then sx <- sx + dw; dw <- -dw
+    if dh < 0 then sy <- sy + dh; dh <- -dh
+    let x0 = max (max 0 sx) (-dx)
+    let y0 = max (max 0 sy) (-dy)
+    let x1 = min (min sw (sx + dw)) (fb.W - dx)
+    let y1 = min (min sh (sy + dh)) (fb.H - dy)
+    if x1 > x0 && y1 > y0 && sw > 0 && sh > 0 && pixels.Length >= sw * sh * 4 then
+#if RBT
+        let dst = fb.Px
+#else
+        let dst = fb.Px.Span
+#endif
+        for row = y0 to y1 - 1 do
+            let dstRow = (dy + row) * fb.W + dx
+            let srcRow = row * sw
+            for col = x0 to x1 - 1 do
+                let si = (srcRow + col) * 4
+                let c = Rbt.Renderer.Types.Color.rgba pixels.[si] pixels.[si + 1] pixels.[si + 2] pixels.[si + 3]
+                dst.[dstRow + col] <- Rbt.Renderer.Types.Pixel.fromColorPremul c
+
+let private hExecCanvasOps (st: HostQueryState) (r: WireReader) : Result<unit, string> =
+    match wrBool r, wrInt r with
+    | Error e, _ -> Error e
+    | _, Error e -> Error e
+    | Ok _, Ok opCount when opCount < 0 || opCount > wrRemaining r / 5 -> Error "Invalid canvas op count"
+    | Ok _, Ok opCount ->
+        let mutable err : string option = None
+        let mutable oi = 0
+        while err.IsNone && oi < opCount do
+            match wrByte r, wrInt r with
+            | Error e, _ -> err <- Some e
+            | _, Error e -> err <- Some e
+            | Ok 0, Ok nodeId ->
+                let idx = hFindCanvas st nodeId
+                if idx >= 0 then st.Canvases.RemoveAt idx
+            | Ok 1, Ok nodeId ->
+                match wrInt r, wrInt r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrInt r with
+                | Ok w, Ok h, Ok ma, Ok mb, Ok mc, Ok md, Ok me, Ok mf, Ok clipCount when clipCount >= 0 && clipCount <= wrRemaining r / 5 ->
+                    let mutable clipsRev = []
+                    let mutable ci = 0
+                    while err.IsNone && ci < clipCount do
+                        match hRdCanvasClip r with
+                        | Ok cl -> clipsRev <- cl :: clipsRev
+                        | Error e -> err <- Some e
+                        ci <- ci + 1
+                    let clips = List.rev clipsRev
+                    let mat : Rbt.Renderer.Types.Matrix3x2 = { M11 = ma; M12 = mb; M21 = mc; M22 = md; DX = me; DY = mf }
+                    if err.IsNone then
+                        match wrByte r with
+                        | Error e -> err <- Some e
+                        | Ok 0 ->
+                            match hRdCanvasPath r, wrBool r, hRdCanvasColor r with
+                            | Ok path, Ok evenOdd, Ok col ->
+                                match hEnsureCanvas st nodeId w h with
+                                | Some surf ->
+                                    let rule = if evenOdd then Rbt.Renderer.Types.EvenOdd else Rbt.Renderer.Types.NonZero
+                                    let cmds = hWrapCanvasCmd mat clips [ Rbt.Renderer.Cmd.FillPath (path, Rbt.Renderer.Types.Solid col, rule) ]
+                                    for cmd in cmds do Rbt.Renderer.Raster.dispatch surf.Fb cmd
+                                | None -> ()
+                            | Error e, _, _ -> err <- Some e
+                            | _, Error e, _ -> err <- Some e
+                            | _, _, Error e -> err <- Some e
+                        | Ok 1 ->
+                            match hRdCanvasPath r, hRdCanvasPen r with
+                            | Ok path, Ok pen ->
+                                match hEnsureCanvas st nodeId w h with
+                                | Some surf ->
+                                    let cmds = hWrapCanvasCmd mat clips [ Rbt.Renderer.Cmd.StrokePath (path, pen) ]
+                                    for cmd in cmds do Rbt.Renderer.Raster.dispatch surf.Fb cmd
+                                | None -> ()
+                            | Error e, _ -> err <- Some e
+                            | _, Error e -> err <- Some e
+                        | Ok 2 ->
+                            match hRdCanvasPath r with
+                            | Ok path ->
+                                match hEnsureCanvas st nodeId w h with
+                                | Some surf ->
+                                    let maskFb = Rbt.Renderer.Types.Framebuffer.create surf.Width surf.Height (Rbt.Renderer.Types.Color.rgba 0uy 0uy 0uy 0uy)
+                                    let cmds = hWrapCanvasCmd mat clips [ Rbt.Renderer.Cmd.FillPath (path, Rbt.Renderer.Types.Solid Rbt.Renderer.Types.Color.white, Rbt.Renderer.Types.NonZero) ]
+                                    for cmd in cmds do Rbt.Renderer.Raster.dispatch maskFb cmd
+#if RBT
+                                    let dst = surf.Fb.Px
+                                    let mask = maskFb.Px
+#else
+                                    let dst = surf.Fb.Px.Span
+                                    let mask = maskFb.Px.Span
+#endif
+                                    for pi = 0 to dst.Length - 1 do
+                                        let cov = int (Rbt.Renderer.Types.Pixel.a mask.[pi])
+                                        if cov = 255 then dst.[pi] <- 0u
+                                        elif cov > 0 then
+                                            let p = dst.[pi]
+                                            let keep = 255 - cov
+                                            let a = uint32 ((int (Rbt.Renderer.Types.Pixel.a p) * keep + 127) / 255)
+                                            let rv = uint32 ((int (Rbt.Renderer.Types.Pixel.r p) * keep + 127) / 255)
+                                            let g = uint32 ((int (Rbt.Renderer.Types.Pixel.g p) * keep + 127) / 255)
+                                            let b = uint32 ((int (Rbt.Renderer.Types.Pixel.b p) * keep + 127) / 255)
+                                            dst.[pi] <- (a <<< 24) ||| (rv <<< 16) ||| (g <<< 8) ||| b
+                                | None -> ()
+                            | Error e -> err <- Some e
+                        | Ok 3 ->
+                            match wrInt r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrFloat r, wrBool r, wrFloat r with
+                            | Ok srcId, Ok sx, Ok sy, Ok sw, Ok sh, Ok dx, Ok dy, Ok dw, Ok dh, Ok smooth, Ok _alpha ->
+                                match hEnsureCanvas st nodeId w h with
+                                | Some surf ->
+                                    let srcOpt =
+                                        if srcId < 0 then tryGetCanvasFramebuffer st (-srcId)
+                                        else st.ResolveExternalImage srcId
+                                    match srcOpt with
+                                    | Some (_, _, srcFb) ->
+                                        let cmd =
+                                            Rbt.Renderer.Cmd.DrawImage (
+                                                srcFb,
+                                                Rbt.Renderer.Types.rect sx sy sw sh,
+                                                Rbt.Renderer.Types.rect dx dy dw dh,
+                                                smooth)
+                                        let cmds = hWrapCanvasCmd mat clips [ cmd ]
+                                        for c in cmds do Rbt.Renderer.Raster.dispatch surf.Fb c
+                                    | None -> ()
+                                | None -> ()
+                            | Error e, _, _, _, _, _, _, _, _, _, _ -> err <- Some e
+                            | _, Error e, _, _, _, _, _, _, _, _, _ -> err <- Some e
+                            | _, _, Error e, _, _, _, _, _, _, _, _ -> err <- Some e
+                            | _, _, _, Error e, _, _, _, _, _, _, _ -> err <- Some e
+                            | _, _, _, _, Error e, _, _, _, _, _, _ -> err <- Some e
+                            | _, _, _, _, _, Error e, _, _, _, _, _ -> err <- Some e
+                            | _, _, _, _, _, _, Error e, _, _, _, _ -> err <- Some e
+                            | _, _, _, _, _, _, _, Error e, _, _, _ -> err <- Some e
+                            | _, _, _, _, _, _, _, _, Error e, _, _ -> err <- Some e
+                            | _, _, _, _, _, _, _, _, _, Error e, _ -> err <- Some e
+                            | _, _, _, _, _, _, _, _, _, _, Error e -> err <- Some e
+                        | Ok 4 ->
+                            match wrInt r with
+                            | Error e -> err <- Some e
+                            | Ok runCount when runCount < 0 || runCount > wrRemaining r / 20 -> err <- Some "Invalid canvas text runs length"
+                            | Ok runCount ->
+                                let mutable ri = 0
+                                while err.IsNone && ri < runCount do
+                                    match hSkipCanvasTextRun r with
+                                    | Ok () -> ()
+                                    | Error e -> err <- Some e
+                                    ri <- ri + 1
+                                if err.IsNone then
+                                    match hRdCanvasColor r, wrBool r with
+                                    | Ok _, Ok hasPen ->
+                                        if hasPen then
+                                            match hRdCanvasPen r with
+                                            | Ok _ -> ()
+                                            | Error e -> err <- Some e
+                                    | Error e, _ -> err <- Some e
+                                    | _, Error e -> err <- Some e
+                        | Ok 5 ->
+                            match wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r with
+                            | Ok sw, Ok sh, Ok dx, Ok dy, Ok dirtyX, Ok dirtyY, Ok dirtyW, Ok dirtyH, Ok len
+                                when sw > 0 && sh > 0 && len >= 0 && int64 sw * int64 sh * 4L = int64 len ->
+                                match wrBytes r len with
+                                | Error e -> err <- Some e
+                                | Ok pixels ->
+                                    match hEnsureCanvas st nodeId w h with
+                                    | Some surf -> hCanvasPutImageData surf.Fb sw sh dx dy dirtyX dirtyY dirtyW dirtyH pixels
+                                    | None -> ()
+                            | Error e, _, _, _, _, _, _, _, _ -> err <- Some e
+                            | _, Error e, _, _, _, _, _, _, _ -> err <- Some e
+                            | _, _, Error e, _, _, _, _, _, _ -> err <- Some e
+                            | _, _, _, Error e, _, _, _, _, _ -> err <- Some e
+                            | _, _, _, _, Error e, _, _, _, _ -> err <- Some e
+                            | _, _, _, _, _, Error e, _, _, _ -> err <- Some e
+                            | _, _, _, _, _, _, Error e, _, _ -> err <- Some e
+                            | _, _, _, _, _, _, _, Error e, _ -> err <- Some e
+                            | _, _, _, _, _, _, _, _, Error e -> err <- Some e
+                            | _ -> err <- Some "Invalid canvas ImageData dimensions"
+                        | Ok 6 ->
+                            match wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r with
+                            | Ok sw, Ok sh, Ok _, Ok _, Ok _, Ok _, Ok _, Ok _, Ok shmOff, Ok len
+                                when sw > 0 && sh > 0 && shmOff >= 0 && int64 sw * int64 sh * 4L = int64 len -> ()
+                            | Error e, _, _, _, _, _, _, _, _, _ -> err <- Some e
+                            | _ -> err <- Some "Invalid canvas shared ImageData dimensions"
+                        | Ok _ -> err <- Some "Invalid canvas drawing tag"
+                | Error e, _, _, _, _, _, _, _, _ -> err <- Some e
+                | _ -> err <- Some "Invalid canvas paint header"
+            | Ok _, Ok _ -> err <- Some "Invalid canvas bitmap operation"
+            oi <- oi + 1
+        match err with
+        | Some e -> Error e
+        | None -> Ok ()
+
+let private hReadCanvasPixels (st: HostQueryState) (nodeId: int) (w: int) (h: int) (sx: int) (sy: int) (sw: int) (sh: int) : Result<byte[], string> =
+    if sw < 0 || sh < 0 || sw > MaxCanvasDim || sh > MaxCanvasDim || int64 sw * int64 sh > int64 MaxCanvasPixels then
+        Error "Invalid canvas readPixels dimensions"
+    else
+        let out = Array.zeroCreate<byte> (sw * sh * 4)
+        match tryGetCanvasFramebuffer st nodeId with
+        | Some (fw, fh, fb) when fw = w && fh = h ->
+#if RBT
+            let px = fb.Px
+#else
+            let px = fb.Px.Span
+#endif
+            for row = 0 to sh - 1 do
+                let y = sy + row
+                if y >= 0 && y < fh then
+                    let srcRow = y * fw
+                    let dstRow = row * sw
+                    for col = 0 to sw - 1 do
+                        let x = sx + col
+                        if x >= 0 && x < fw then
+                            let p = px.[srcRow + x]
+                            let a = int (Rbt.Renderer.Types.Pixel.a p)
+                            let di = (dstRow + col) * 4
+                            if a = 255 then
+                                out.[di] <- Rbt.Renderer.Types.Pixel.r p
+                                out.[di + 1] <- Rbt.Renderer.Types.Pixel.g p
+                                out.[di + 2] <- Rbt.Renderer.Types.Pixel.b p
+                                out.[di + 3] <- 255uy
+                            elif a > 0 then
+                                let half = a / 2
+                                out.[di] <- byte (min 255 ((int (Rbt.Renderer.Types.Pixel.r p) * 255 + half) / a))
+                                out.[di + 1] <- byte (min 255 ((int (Rbt.Renderer.Types.Pixel.g p) * 255 + half) / a))
+                                out.[di + 2] <- byte (min 255 ((int (Rbt.Renderer.Types.Pixel.b p) * 255 + half) / a))
+                                out.[di + 3] <- byte a
+        | _ -> ()
+        Ok out
+
+// ---- Unified pure query dispatcher -----------------------------------------
+
+let dispatchHostQuery (st: HostQueryState) (payload: byte[]) : (byte[] * byte[] option) option =
+    if payload.Length = 0 then None
+    else
+        let r : WireReader = { Data = payload; Pos = 1 }
+        match int payload.[0] with
+        | 15 ->
+            match wrString r with
+            | Error e -> Some (hMakeVmError e)
+            | Ok url ->
+                match st.FetchUrl url with
+                | Ok (effUrl, status, _, body) when status >= 200 && status < 400 ->
+                    st.SubresourceChanged <- true
+                    Some (hMakeUrlBodyReply effUrl body)
+                | Ok (_, status, _, _) ->
+                    Some (hMakeVmError ("http error " + string status))
+                | Error e ->
+                    Some (hMakeVmError e)
+        | 17 ->
+            match wrString r, wrInt r with
+            | Ok url, Ok part -> Some (hMakeTextReply (parseUrlComponent url part))
+            | Error e, _ -> Some (hMakeVmError e)
+            | _, Error e -> Some (hMakeVmError e)
+        | 18 ->
+            match wrString r, wrFloat r, wrFloat r with
+            | Ok query, Ok w, Ok h -> Some (hMakeBoolReply 14uy (evaluateMediaQuery query w h))
+            | Error e, _, _ -> Some (hMakeVmError e)
+            | _, Error e, _ -> Some (hMakeVmError e)
+            | _, _, Error e -> Some (hMakeVmError e)
+        | CanvasQueryTag ->
+            match hExecCanvasOps st r with
+            | Ok () -> Some (hMakeOkReply ())
+            | Error e -> Some (hMakeVmError e)
+        | CanvasReadPixelsTag ->
+            match wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r, wrInt r with
+            | Ok id, Ok w, Ok h, Ok sx, Ok sy, Ok sw, Ok sh ->
+                match hReadCanvasPixels st id w h sx sy sw sh with
+                | Ok rgba -> Some (hMakeBodyReply rgba)
+                | Error e -> Some (hMakeVmError e)
+            | _ -> Some (hMakeVmError "Truncated canvas readPixels request")
+        | CanvasToDataUrlTag ->
+            match wrInt r, wrInt r, wrInt r, wrString r with
+            | Ok _, Ok _, Ok _, Ok _ -> Some (hMakeVmError "canvas toDataURL unsupported")
+            | _ -> Some (hMakeVmError "Truncated canvas toDataURL request")
+        | IdbQueryTag ->
+            Some (hExecIdbQuery st r)
+        | RandomBytesQueryTag ->
+            match wrInt r with
+            | Error e -> Some (hMakeVmError e)
+            | Ok count when count <= 0 || count > MaxRandomBytes ->
+                Some (hMakeVmError "Invalid entropy request length")
+            | Ok count ->
+                let rnd = Array.zeroCreate<byte> count
+                if not (st.FillRandom rnd count) then
+                    hFillFallbackRandom st rnd count
+                Some (hMakeBodyReply rnd)
+        | CookieQueryTag ->
+            match wrByte r with
+            | Error e -> Some (hMakeVmError e)
+            | Ok 0 ->
+                match wrString r with
+                | Ok url -> Some (hMakeTextReply (hReadCookies st url))
+                | Error e -> Some (hMakeVmError e)
+            | Ok _ ->
+                match wrString r, wrString r with
+                | Ok url, Ok cookieStr ->
+                    hSetCookie st url cookieStr
+                    Some (hMakeOkReply ())
+                | Error e, _ -> Some (hMakeVmError e)
+                | _, Error e -> Some (hMakeVmError e)
+        | DecompressQueryTag ->
+            match wrString r, wrByteArray r with
+            | Ok format, Ok data ->
+                match hDecompress format data with
+                | Ok out -> Some (hMakeBodyReply out)
+                | Error e -> Some (hMakeVmError e)
+            | Error e, _ -> Some (hMakeVmError e)
+            | _, Error e -> Some (hMakeVmError e)
+        | _ -> None
+
+#if !HOST_TEST
 
 let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig) =
     bufCapStrict ()
@@ -1138,13 +3341,35 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                 match found with
                 | Some r -> r
                 | None ->
-                    if fetchedCache.Count >= 24 then Error "fetch limit"
+                    if fetchedCache.Count >= FetchedCacheCap then Error "fetch limit"
                     elif not (url.StartsWith("http://") || url.StartsWith("https://")) then Error "unsupported scheme"
                     else
                         putS "[WEB-LIVE] SUB "; putS url; nl ()
                         let r = fetchSubresourceFollow anchors nowSec (Some cfg.Policy.AllowSubresource) (Some cfg.Policy.OnBlockedNavigation) url
                         fetchedCache.Add (url, r)
                         r
+        let fillKernelRandom (dst: byte[]) (count: int) : bool =
+            let scratch = pageAllocK ()
+            if kIsNull scratch then false
+            else
+                let mutable off = 0
+                let mutable ok = true
+                while ok && off < count do
+                    let chunk = min 4096 (count - off)
+                    if cryptoRandom scratch chunk <> 1 then ok <- false
+                    else
+                        for k = 0 to chunk - 1 do
+                            dst.[off + k] <- byte (kRd8 scratch (k * 1<bytes>))
+                        off <- off + chunk
+                pageFreeK scratch
+                ok
+        let resolveDecodedImg (id: int) =
+            if id >= 1 && id <= decodedImages.Count then Some decodedImages.[id - 1] else None
+        let hostState = createHostQueryState cfg.StorageVfsRoot cachedFetch fillKernelRandom resolveDecodedImg
+        hostState.RngState <- (uint64 (nowUs ()) ^^^ (uint64 epoch * 0x9E3779B97F4A7C15UL)) ||| 1UL
+        let resolveAnyImage (id: int) =
+            if id < 0 then tryGetCanvasFramebuffer hostState (-id)
+            else resolveDecodedImg id
         let mapOsFont osH =
             let mutable found = 0
             for i = 0 to osToWeb.Count - 1 do
@@ -1226,27 +3451,23 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                             Some ([| 10uy; 0uy; 0uy; 0uy; 0uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |], None)
                 | _ -> None
             | 2 when payload.Length >= 5 ->
-                let units = vmRdI32Le payload 1
-                if units < 0 || units > (payload.Length - 5) / 2 then Some (makeVmError "bad fetch url")
-                else
-                    let url = vmRdUtf16Str payload 5 units
+                let r : WireReader = { Data = payload; Pos = 1 }
+                match wrString r with
+                | Error e -> Some (hMakeVmError e)
+                | Ok url ->
                     match cachedFetch url with
                     | Ok (effUrl, status, _, body) when status >= 200 && status < 400 ->
                         subresourceChanged <- true
-                        let out = ResizeArray<byte>()
-                        out.Add 10uy
-                        vmWrI32 out 0
-                        vmWrUtf16 out effUrl
-                        Some (out.ToArray(), Some body)
+                        Some (hMakeUrlBodyReply effUrl body)
                     | Ok (_, status, _, _) ->
                         Some (makeVmError (httpStatusErr status))
                     | Error e ->
                         Some (makeVmError e)
             | 7 when payload.Length >= 5 ->
-                let units = vmRdI32Le payload 1
-                if units < 0 || units > (payload.Length - 5) / 2 then Some (makeVmError "bad image url")
-                else
-                    let url = vmRdUtf16Str payload 5 units
+                let r : WireReader = { Data = payload; Pos = 1 }
+                match wrString r with
+                | Error e -> Some (hMakeVmError e)
+                | Ok url ->
                     let mutable cached : (byte[] * byte[] option) option = None
                     for i = 0 to imageCache.Count - 1 do
                         let (u, r) = imageCache.[i]
@@ -1255,7 +3476,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     | Some r -> Some r
                     | None ->
                         let answer =
-                            if decodedImages.Count >= 20 then makeVmError "image limit"
+                            if decodedImages.Count >= DecodedImagesCap then makeVmError "image limit"
                             else
                                 match cachedFetch url with
                                 | Ok (_, status, ct, body) when status >= 200 && status < 400 && body.Length > 0 ->
@@ -1287,8 +3508,12 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                         imageCache.Add (url, answer)
                         Some answer
             | 9 -> Some (makeVmError "system fonts")
-            | 15 -> Some (makeVmError "no script")
-            | _ -> None
+            | _ ->
+                let res = dispatchHostQuery hostState payload
+                if hostState.SubresourceChanged then
+                    subresourceChanged <- true
+                    hostState.SubresourceChanged <- false
+                res
         let mutable ok = WebNet.init netEp && presentCurrent display.Frame
         if ok then putS "[WEB-LIVE] chrome ready\n"
         let renderAtScroll (scrollYVal: float) =
@@ -1304,8 +3529,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                         putS "[WEB-LIVE] SCROLL DECODE FAIL: "; putS e; nl ()
                     | Ok f ->
                         display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
-                        let resolveImage id =
-                            if id >= 1 && id <= decodedImages.Count then Some decodedImages.[id - 1] else None
+                        let resolveImage id = resolveAnyImage id
                         if not f.OpsUnchanged && f.OpsLength > 0 then
                             lastOpsBuf <- frameReply
                             lastOpsOff <- f.OpsOffset
@@ -1322,6 +3546,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             else
                 closeActiveSession ()
                 resetPageState ()
+                hostState.Canvases.Clear()
                 minimalStatus <- ""
                 putS "[WEB-LIVE] FETCH "; putS url; nl ()
                 match fetchHttpFollow anchors nowSec (Some cfg.Policy.AllowNavigation) (Some cfg.Policy.OnBlockedNavigation) url with
@@ -1365,7 +3590,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                             let struct (instErr, _) = vmRdString instReply 1
                                             putS "[WEB-LIVE] INSTALL ERR: "; putS instErr; nl ()
                                     let mutable turns = 0
-                                    while instMore && turns < 16 do
+                                    while instMore && turns < MaxVmTurns do
                                         match VmProbe.callSession sess (encodeTurn ()) 500000 with
                                         | Ok (tr, _) -> instMore <- tr.Length >= 2 && tr.[0] = 0uy && tr.[1] <> 0uy
                                         | Error _ -> instMore <- false
@@ -1373,7 +3598,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                     let mutable frameResult : Result<byte[] * int, string> = Error "not rendered"
                                     let mutable renderPass = 0
                                     let mutable settleMore = true
-                                    while settleMore && renderPass < 4 do
+                                    while settleMore && renderPass < MaxRenderPasses do
                                         subresourceChanged <- false
                                         frameResult <- VmProbe.callSession sess (encodeRenderFrame (float winW) (float viewH) 1.0 0.0 0.0) 2000000
                                         settleMore <- subresourceChanged && (match frameResult with Ok _ -> true | Error _ -> false)
@@ -1387,8 +3612,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                             putS "[WEB-LIVE] DECODE FAIL: "; putS e; nl ()
                                         | Ok f ->
                                             display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
-                                            let resolveImage id =
-                                                if id >= 1 && id <= decodedImages.Count then Some decodedImages.[id - 1] else None
+                                            let resolveImage id = resolveAnyImage id
                                             if not f.OpsUnchanged && f.OpsLength > 0 then
                                                 lastOpsBuf <- frameReply
                                                 lastOpsOff <- f.OpsOffset
@@ -1584,4 +3808,5 @@ let startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUr
 
 let startVmLive gate epoch port netFactory caBuf fontPack vmImage initialUrl =
     startVmLiveSized gate epoch port netFactory caBuf fontPack vmImage initialUrl 800 590 0
+#endif
 
