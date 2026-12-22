@@ -1,0 +1,228 @@
+/* Freestanding ring-3 capability-scoped JVM guest for rbt-os (UmSandbox).
+ *
+ * Uses only base RBT_SYS_* syscalls (0x1001..0x100D) via ../dotnet-pal/rbt_pal.h:
+ *   - RBT_SYS_SET_FS_BASE     (TLS initialization)
+ *   - RBT_SYS_ALLOC_PAGES     (bounded RW arena heap, strictly no RWX)
+ *   - RBT_SYS_FREE_PAGES      (arena release on exit)
+ *   - RBT_SYS_CLOCK_NOW_NS    (rbt/cap/Clock.nowNs)
+ *   - RBT_SYS_GET_RANDOM      (rbt/cap/Random.nextBytes)
+ *   - RBT_SYS_PKG_OPEN_ASSET  (rbt/cap/Pkg.openAsset)
+ *   - RBT_SYS_EXIT            (sandbox termination)
+ */
+#include "../dotnet-pal/rbt_pal.h"
+#include "jvm.h"
+#include "jvm_fixtures.h"
+
+#define JVM_GUEST_ARENA_PAGES 64U /* 256 KiB bounded arena */
+#define JVM_GUEST_PAGE_SIZE   4096U
+
+/* Freestanding memory intrinsics in case GCC emits implicit calls under -O2. */
+void *memcpy(void *dst, const void *src, size_t n) {
+    return jvm_memcpy(dst, src, n);
+}
+
+void *memset(void *dst, int c, size_t n) {
+    return jvm_memset(dst, c, n);
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if (d < s) {
+        for (size_t i = 0; i < n; i++) {
+            d[i] = s[i];
+        }
+    } else if (d > s) {
+        for (size_t i = n; i > 0U; i--) {
+            d[i - 1U] = s[i - 1U];
+        }
+    }
+    return dst;
+}
+
+int memcmp(const void *a, const void *b, size_t n) {
+    return jvm_memcmp(a, b, n);
+}
+
+static rbt_pal_tls_t g_tls;
+static jvm_vm_t g_vm;
+static jvm_class_t g_c_base;
+static jvm_class_t g_c_derived;
+static jvm_class_t g_c_obj;
+static jvm_class_t g_c_arr;
+static jvm_class_t g_c_ctrl;
+static jvm_class_t g_c_myex;
+static jvm_class_t g_c_ex;
+static jvm_class_t g_c_cap;
+static jvm_class_t g_c_bad;
+
+static int pal_clock_cb(void *ctx, uint64_t *out_ns) {
+    (void)ctx;
+    return rbt_pal_clock_now_ns(out_ns);
+}
+
+static int pal_random_cb(void *ctx, uint8_t *buf, size_t len) {
+    (void)ctx;
+    return rbt_pal_get_random(buf, len);
+}
+
+static int64_t pal_pkg_open_cb(
+    void *ctx,
+    uint64_t pkg_cap,
+    uint64_t hash_hi,
+    uint64_t hash_lo,
+    uint64_t *out_size)
+{
+    (void)ctx;
+    return rbt_pal_pkg_open_asset(pkg_cap, hash_hi, hash_lo, out_size);
+}
+
+static int load_cls(jvm_class_t *slot, const uint8_t *data, size_t len) {
+    if (jvm_class_parse(&g_vm.arena, data, len, slot) != JVM_OK) {
+        return -1;
+    }
+    if (jvm_vm_add_class(&g_vm, slot) != JVM_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static int str_eq(const char *a, const char *b) {
+    size_t la = jvm_strlen(a);
+    size_t lb = jvm_strlen(b);
+    return la == lb && jvm_memcmp(a, b, la) == 0;
+}
+
+void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
+    if (rbt_pal_init_tls(&g_tls) != RBT_OK) {
+        rbt_pal_exit(1);
+    }
+
+    size_t arena_bytes = (size_t)JVM_GUEST_ARENA_PAGES * JVM_GUEST_PAGE_SIZE;
+    void *arena_mem = rbt_pal_alloc_pages(0, JVM_GUEST_ARENA_PAGES, RBT_PROT_READWRITE);
+    if (arena_mem == NULL) {
+        rbt_pal_exit(2);
+    }
+
+    /* Negative parser check before VM execution. */
+    jvm_arena_t tmp_arena;
+    jvm_arena_init(&tmp_arena, arena_mem, 16384U);
+    if (jvm_class_parse(&tmp_arena, g_bad_BadMagic, sizeof(g_bad_BadMagic), &g_c_bad) != JVM_ERR_MAGIC ||
+        jvm_class_parse(&tmp_arena, g_bad_LongOverflow, sizeof(g_bad_LongOverflow), &g_c_bad) != JVM_ERR_BAD_CP_INDEX) {
+        (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
+        rbt_pal_exit(3);
+    }
+
+    jvm_caps_t caps;
+    jvm_memset(&caps, 0, sizeof(caps));
+    caps.pkg_cap = pkg_cap;
+    caps.allow_clock = 1U;
+    caps.allow_random = 1U;
+    caps.allow_pkg = (pkg_cap != 0ULL) ? 1U : 0U;
+    caps.clock_now_ns = pal_clock_cb;
+    caps.get_random = pal_random_cb;
+    caps.pkg_open_asset = pal_pkg_open_cb;
+
+    if (jvm_vm_init(&g_vm, arena_mem, arena_bytes, &caps) != JVM_OK) {
+        (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
+        rbt_pal_exit(4);
+    }
+
+    if (load_cls(&g_c_base, g_class_Base, sizeof(g_class_Base)) != 0 ||
+        load_cls(&g_c_derived, g_class_Derived, sizeof(g_class_Derived)) != 0 ||
+        load_cls(&g_c_obj, g_class_ObjectTest, sizeof(g_class_ObjectTest)) != 0 ||
+        load_cls(&g_c_arr, g_class_ArrayTest, sizeof(g_class_ArrayTest)) != 0 ||
+        load_cls(&g_c_ctrl, g_class_ControlTest, sizeof(g_class_ControlTest)) != 0 ||
+        load_cls(&g_c_myex, g_class_MyAppException, sizeof(g_class_MyAppException)) != 0 ||
+        load_cls(&g_c_ex, g_class_ExceptionTest, sizeof(g_class_ExceptionTest)) != 0 ||
+        load_cls(&g_c_cap, g_class_CapTest, sizeof(g_class_CapTest)) != 0) {
+        (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
+        rbt_pal_exit(5);
+    }
+
+    jvm_val_t ret;
+    jvm_val_t arg;
+    int exit_code = 0;
+
+    if (jvm_vm_invoke_static(&g_vm, "ObjectTest", "run", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 93) {
+        exit_code = 10;
+        goto done;
+    }
+
+    if (jvm_vm_invoke_static(&g_vm, "ArrayTest", "sumSquares", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 80) {
+        exit_code = 11;
+        goto done;
+    }
+
+    arg.kind = JVM_VAL_INT;
+    arg.v.i = 5;
+    if (jvm_vm_invoke_static(&g_vm, "ArrayTest", "oobCaught", "(I)I", &arg, 1, &ret) != JVM_OK ||
+        ret.v.i != 100) {
+        exit_code = 12;
+        goto done;
+    }
+
+    arg.v.i = 10;
+    if (jvm_vm_invoke_static(&g_vm, "ControlTest", "fib", "(I)I", &arg, 1, &ret) != JVM_OK ||
+        ret.v.i != 55) {
+        exit_code = 13;
+        goto done;
+    }
+
+    arg.v.i = 123;
+    if (jvm_vm_invoke_static(&g_vm, "ExceptionTest", "outerCatch", "(I)I", &arg, 1, &ret) != JVM_OK ||
+        ret.v.i != 123) {
+        exit_code = 14;
+        goto done;
+    }
+
+    if (jvm_vm_invoke_static(&g_vm, "CapTest", "deniedFileInit", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "CapTest", "deniedRuntimeExec", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "CapTest", "deniedSocket", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1) {
+        exit_code = 15;
+        goto done;
+    }
+
+    if (jvm_vm_invoke_static(&g_vm, "CapTest", "deniedFileUncaught", "()V", NULL, 0, NULL) != JVM_ERR_UNCAUGHT_EX ||
+        !str_eq(g_vm.last_exception, "java/lang/SecurityException")) {
+        exit_code = 16;
+        goto done;
+    }
+
+    /* Exercise live capability syscalls via rbt.cap.* bytecode natives. */
+    if (jvm_vm_invoke_static(&g_vm, "CapTest", "callClock", "()J", NULL, 0, &ret) != JVM_OK ||
+        ret.kind != JVM_VAL_LONG) {
+        exit_code = 17;
+        goto done;
+    }
+    if (jvm_vm_invoke_static(&g_vm, "CapTest", "callRandom", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.kind != JVM_VAL_INT) {
+        exit_code = 18;
+        goto done;
+    }
+    if (pkg_cap != 0ULL) {
+        if (jvm_vm_invoke_static(&g_vm, "CapTest", "callPkgOpen", "()J", NULL, 0, &ret) != JVM_OK ||
+            ret.kind != JVM_VAL_LONG || ret.v.l <= 0) {
+            exit_code = 19;
+            goto done;
+        }
+    }
+
+    (void)jvm_vm_gc(&g_vm);
+
+done:
+    (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
+    rbt_pal_exit(exit_code);
+}
+
+__attribute__((naked, noreturn)) void _start(void) {
+    __asm__ volatile(
+        "andq $-16, %rsp\n"
+        "call jvm_guest_main\n"
+        "ud2\n");
+}
