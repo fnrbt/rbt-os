@@ -166,7 +166,7 @@ let wlParseRsn (state0: WlanState) (e: KPtr) (i: int) =
         j <- j + 1
     let valid = len >= 8 && len + 2 <= 96 && kRd16 p 0<bytes> = 1 && kRd8 p 2<bytes> = 0 &&
                 kRd8 p 3<bytes> = 0x0F && kRd8 p 4<bytes> = 0xAC && kRd8 p 5<bytes> = 4 &&
-                ao + 2 + 4 * ac <= len && ccmp
+                ao + 2 + 4 * ac <= len && ccmp && (caps &&& 0xC0 <> 0x40)
     wlBSet state0 i 96 akm
     wlBSet state0 i 40 (if not valid then -1 elif akm = 8 && mfp > 0 then wfSecWpa3 elif (akm = 6 && mfp > 0) || akm = 2 then wfSecWpa2 else -1)
     wlBSet state0 i 80 mfp
@@ -179,55 +179,56 @@ let wlOnBeacon (state0: WlanState) (f: KPtr) (len: int) (band: int) (chan: int) 
     if len >= 36 then
         let lo = rd32le (kAdd f 16<bytes>)
         let hi = macHiAt (kAdd f 16<bytes>)
-        let mutable i = wlBssFind state0 lo hi
-        if i < 0 && state0.BssN < wlBssMax then
-            i <- state0.BssN
-            state0.BssN <- state0.BssN + 1
-            kZero (kAdd state0.Bss ((i * 256) * 1<bytes>)) 256<bytes>
-            wlBSet state0 i 0 lo
-            wlBSet state0 i 8 hi
-        if i < 0 && state0.BssN = wlBssMax then
-            let mutable oldest = 9223372036854775807L
-            let mutable j = 0
-            while j < state0.BssN do
-                let stamp = kRd64 state0.Bss ((j * 256 + 72) * 1<bytes>)
-                if j <> state0.Cur && stamp < oldest then
-                    oldest <- stamp
-                    i <- j
-                j <- j + 1
-            if i >= 0 then
+        if (lo <> 0 || hi <> 0) && (lo &&& 1) = 0 then
+            let mutable i = wlBssFind state0 lo hi
+            if i < 0 && state0.BssN < wlBssMax then
+                i <- state0.BssN
+                state0.BssN <- state0.BssN + 1
                 kZero (kAdd state0.Bss ((i * 256) * 1<bytes>)) 256<bytes>
                 wlBSet state0 i 0 lo
                 wlBSet state0 i 8 hi
-        if i >= 0 then
-            let ies = kAdd f 36<bytes>
-            let ilen = len - 36
-            wlBSet state0 i 16 band
-            let ds = ieFind ies ilen 3
-            let dsChan = if ds <> kptrNull && kRd8 ds 1<bytes> = 1 && band = wfBand2 then kRd8 ds 2<bytes> else 0
-            wlBSet state0 i 24 (if dsChan >= 1 && dsChan <= 14 then dsChan else chan)
-            wlBSet state0 i 32 rssi
-            wlBSet state0 i 48 (kRd16 f 32<bytes>)
-            wlBSet state0 i 64 (kRd16 f 34<bytes>)
-            kWr64 state0.Bss ((i * 256 + 72) * 1<bytes>) (int64 (nowMs ()) + 1L)
-            wlBSet state0 i 248 state0.ScanReq
-            let tim = ieFind ies ilen 5
-            if tim <> kptrNull && kRd8 tim 1<bytes> >= 2 then wlBSet state0 i 56 (kRd8 tim 3<bytes>)
-            let ss = ieFind ies ilen ieSsid
-            if ss <> kptrNull && kRd8 ss 1<bytes> > 0 && kRd8 ss 1<bytes> <= 32 then
-                let n = kRd8 ss 1<bytes>
-                wlBSet state0 i 104 n
-                kCopy (wlBssSsid state0 i) (kAdd ss 2<bytes>) (n * 1<bytes>)
-            let rsn = ieFind ies ilen 48
-            if rsn <> kptrNull then wlParseRsn state0 rsn i
-            else
-                // Privacy without RSN is not an open network (e.g. WEP).
-                wlBSet state0 i 40 (if kRd16 f 34<bytes> &&& 0x10 <> 0 then -1 else wfSecOpen)
-                wlBSet state0 i 80 0
-                wlBSet state0 i 96 0
-                wlBSet state0 i 144 0
-            let x = ieFind ies ilen 244
-            wlBSet state0 i 88 (if x <> kptrNull && kRd8 x 1<bytes> >= 1 && (kRd8 x 2<bytes> &&& 0x20) <> 0 then 1 else 0)
+            if i < 0 && state0.BssN = wlBssMax then
+                let mutable oldest = 9223372036854775807L
+                let mutable j = 0
+                while j < state0.BssN do
+                    let stamp = kRd64 state0.Bss ((j * 256 + 72) * 1<bytes>)
+                    if j <> state0.Cur && stamp < oldest then
+                        oldest <- stamp
+                        i <- j
+                    j <- j + 1
+                if i >= 0 then
+                    kZero (kAdd state0.Bss ((i * 256) * 1<bytes>)) 256<bytes>
+                    wlBSet state0 i 0 lo
+                    wlBSet state0 i 8 hi
+            if i >= 0 then
+                let ies = kAdd f 36<bytes>
+                let ilen = len - 36
+                wlBSet state0 i 16 band
+                let ds = ieFind ies ilen 3
+                let dsChan = if ds <> kptrNull && kRd8 ds 1<bytes> = 1 && band = wfBand2 then kRd8 ds 2<bytes> else 0
+                wlBSet state0 i 24 (if dsChan >= 1 && dsChan <= 14 then dsChan else chan)
+                wlBSet state0 i 32 rssi
+                wlBSet state0 i 48 (kRd16 f 32<bytes>)
+                wlBSet state0 i 64 (kRd16 f 34<bytes>)
+                kWr64 state0.Bss ((i * 256 + 72) * 1<bytes>) (int64 (nowMs ()) + 1L)
+                wlBSet state0 i 248 state0.ScanReq
+                let tim = ieFind ies ilen 5
+                if tim <> kptrNull && kRd8 tim 1<bytes> >= 2 then wlBSet state0 i 56 (kRd8 tim 3<bytes>)
+                let ss = ieFind ies ilen ieSsid
+                if ss <> kptrNull && kRd8 ss 1<bytes> > 0 && kRd8 ss 1<bytes> <= 32 then
+                    let n = kRd8 ss 1<bytes>
+                    wlBSet state0 i 104 n
+                    kCopy (wlBssSsid state0 i) (kAdd ss 2<bytes>) (n * 1<bytes>)
+                let rsn = ieFind ies ilen 48
+                if rsn <> kptrNull then wlParseRsn state0 rsn i
+                else
+                    // Privacy without RSN is not an open network (e.g. WEP).
+                    wlBSet state0 i 40 (if kRd16 f 34<bytes> &&& 0x10 <> 0 then -1 else wfSecOpen)
+                    wlBSet state0 i 80 0
+                    wlBSet state0 i 96 0
+                    wlBSet state0 i 144 0
+                let x = ieFind ies ilen 244
+                wlBSet state0 i 88 (if x <> kptrNull && kRd8 x 1<bytes> >= 1 && (kRd8 x 2<bytes> &&& 0x20) <> 0 then 1 else 0)
 
 // Events and responses can only go to the bound control peer.
 let private wlEvent (state0: WlanState) (code: int) (arg: int) (state: int) =
@@ -270,6 +271,7 @@ let wlCmd (state0: WlanState) (h: int) = wfSend state0.Ports.Commands h |> ignor
 
 let wlSendScan (state0: WlanState) (ssid: KPtr) (ssidLen: int) =
     if state0.ScanReq <> 0 then true
+    elif ssidLen < 0 || ssidLen > 32 || (ssidLen > 0 && kIsNull ssid) then false
     else
         let h = wfMsgAlloc wfkScan ssidLen
         if h <= 0 then false
@@ -299,33 +301,38 @@ let wlSendCookie (state0: WlanState) (kind: int) (arg: int) =
 // Management frame: 24-byte header to cur BSS + body (bodyLen bytes at wlFrameBuf + 24)
 let wlTxMgmt (state0: WlanState) (fc: int) (bodyLen: int) (protect: int) =
     let len = 24 + bodyLen
-    let h = wfMsgAlloc wfkTxMgmt len
-    if h > 0 then
-        let t = wfTailAddr h
-        let f = state0.FrameBuf
-        kZero f 24<bytes>
-        kWr8 f 0<bytes> fc
-        macPut (kAdd f 4<bytes>) state0.CurLo state0.CurHi
-        macPut (kAdd f 10<bytes>) (state0.MacLo) (state0.MacHi)
-        macPut (kAdd f 16<bytes>) state0.CurLo state0.CurHi
-        kCopy t f (len * 1<bytes>)
-        let mutable m = kStruct<WfTxMgmt> (wfBody h)
-        m.cookie <- wlNextCookie state0
-        m.len <- len
-        m.protect <- protect
-        wlCmd state0 h
+    if bodyLen < 0 || len > wfMaxTail then false
+    else
+        let h = wfMsgAlloc wfkTxMgmt len
+        if h <= 0 then false
+        else
+            let t = wfTailAddr h
+            let f = state0.FrameBuf
+            kZero f 24<bytes>
+            kWr8 f 0<bytes> fc
+            macPut (kAdd f 4<bytes>) state0.CurLo state0.CurHi
+            macPut (kAdd f 10<bytes>) (state0.MacLo) (state0.MacHi)
+            macPut (kAdd f 16<bytes>) state0.CurLo state0.CurHi
+            kCopy t f (len * 1<bytes>)
+            let mutable m = kStruct<WfTxMgmt> (wfBody h)
+            m.cookie <- wlNextCookie state0
+            m.len <- len
+            m.protect <- protect
+            wlCmdOk state0 h
 
 let wlSendAuth (state0: WlanState) (alg: int) (seq: int) (status: int) (extra: KPtr) (extraLen: int) =
-    let b = kAdd state0.FrameBuf 24<bytes>
-    kWr16 b 0<bytes> alg
-    kWr16 b 2<bytes> seq
-    kWr16 b 4<bytes> status
-    if extraLen > 0 then kCopy (kAdd b 6<bytes>) extra (extraLen * 1<bytes>)
-    wlTxMgmt state0 0xB0 (6 + extraLen) 0
+    if extraLen < 0 || 30 + extraLen > wfMaxTail || (extraLen > 0 && kIsNull extra) then false
+    else
+        let b = kAdd state0.FrameBuf 24<bytes>
+        kWr16 b 0<bytes> alg
+        kWr16 b 2<bytes> seq
+        kWr16 b 4<bytes> status
+        if extraLen > 0 then kCopy (kAdd b 6<bytes>) extra (extraLen * 1<bytes>)
+        wlTxMgmt state0 0xB0 (6 + extraLen) 0
 
 let wlSendDeauth (state0: WlanState) (reason: int) =
     kWr16 state0.FrameBuf 24<bytes> reason
-    wlTxMgmt state0 0xC0 2 (if state0.Mfp > 0 && state0.State = wlSConnected then 1 else 0)
+    wlTxMgmt state0 0xC0 2 (if state0.Mfp > 0 && (state0.State = wlSConnected || state0.State = wlSPort) then 1 else 0) |> ignore
 
 // IEs common to assoc / reassoc: SSID, rates, (RSNE)
 let wlAssocIes (state0: WlanState) (p0: KPtr) =
@@ -405,7 +412,7 @@ let wlPick (state0: WlanState) (scan: int) (allowPrevious: bool) =
                 passwordLen > 0 && state0.Caps &&& wfCapPmf <> 0 &&
                 (band <> wfBand6 || wlB state0 i 88 = 1)
             else false
-        if band >= wfBand2 && band <= wfBand6 && state0.Caps &&& (1 <<< band) <> 0 &&
+        if band >= wfBand2 && band <= wfBand6 && wlB state0 i 24 > 0 && state0.Caps &&& (1 <<< band) <> 0 &&
            sec >= state0.MinSecurity && supported && (not state0.RequirePmf || wlB state0 i 80 > 0) &&
            wlSsidMatches state0 i = 1 &&
            last <> 0L && now - (last - 1L) < 30000L &&
@@ -501,7 +508,7 @@ and wlSuppStart (state0: WlanState) =
             m.ownHi <- state0.MacHi
             m.bssidLo <- state0.CurLo
             m.bssidHi <- state0.CurHi
-            m.h2e <- wlB state0 state0.Cur 88
+            m.h2e <- if state0.Sec = wfSecWpa3 then wlB state0 state0.Cur 88 else 0
             let t = wfTailAddr h
             kCopy t (kAdd state0.WantSsid 72<bytes>) (pwLen * 1<bytes>)
             kCopy (kAdd t (pwLen * 1<bytes>)) (kAdd state0.WantSsid 8<bytes>) (sl * 1<bytes>)
@@ -516,24 +523,25 @@ and wlSuppStop (state0: WlanState) =
         if h > 0 then wfSend state0.Ports.Supplicant h |> ignore
 
 and wlSuppData (state0: WlanState) (kind: int) (src: KPtr) (len: int) (seq: int) (status: int) =
-    let h = wfMsgAlloc kind len
-    if h > 0 then
-        let mutable m = kStruct<WsData> (wfBody h)
-        m.attempt <- state0.Attempt
-        m.len <- len
-        m.seq <- seq
-        m.status <- status
-        if len > 0 then kCopy (wfTailAddr h) src (len * 1<bytes>)
-        wfSend state0.Ports.Supplicant h |> ignore
+    if len >= 0 && len <= wfMaxTail && (len = 0 || not (kIsNull src)) then
+        let h = wfMsgAlloc kind len
+        if h > 0 then
+            let mutable m = kStruct<WsData> (wfBody h)
+            m.attempt <- state0.Attempt
+            m.len <- len
+            m.seq <- seq
+            m.status <- status
+            if len > 0 then kCopy (wfTailAddr h) src (len * 1<bytes>)
+            wfSend state0.Ports.Supplicant h |> ignore
 
 and wlAuthStart (state0: WlanState) =
     if state0.Sec = wfSecWpa3 then
         wlSetStep state0 wlSSae 3000
         if wlSuppStart state0 then state0.SuppActive <- 1
         else wlFailBss state0
-    else
+    elif wlSendAuth state0 0 1 0 kptrNull 0 then
         wlSetStep state0 wlSAuth 500
-        wlSendAuth state0 0 1 0 kptrNull 0
+    else wlFailBss state0
 
 // Power requests have a separate cookie: a scan can finish while the
 // firmware is changing PM mode. Never acknowledge enqueue as completion.
@@ -719,7 +727,7 @@ let wlScanReport (state0: WlanState) (scan: int) (status: int) =
         let mutable i = 0
         while status = 0 && i < state0.BssN do
             let len = wlB state0 i 104
-            if len > 0 && wlB state0 i 248 = scan then
+            if len > 0 && len <= 32 && wlB state0 i 248 = scan then
                 let h = wfMsgAlloc wukBss len
                 if h > 0 then
                     let mutable m = kStruct<WuMsg> (wfBody h)
@@ -804,8 +812,8 @@ let wlOnAuthFrame (state0: WlanState) (f: KPtr) (len: int) =
     elif alg = 0 && state0.State = wlSAuth && seq = 2 then
         if st = 0 then
             state0.Tries <- 0
-            wlSetStep state0 wlSAssoc 500
-            wlSendAssoc state0
+            if wlSendAssoc state0 then wlSetStep state0 wlSAssoc 500
+            else wlFailBss state0
         else wlFailBss state0
 
 let wlOnAssocResp (state0: WlanState) (f: KPtr) (len: int) =
@@ -823,8 +831,8 @@ let wlOnAssocResp (state0: WlanState) (f: KPtr) (len: int) =
                     m.cookie <- c
                     m.assoc <- 1
                     m.aid <- state0.Aid
-                    m.dtim <- wlB state0 state0.Cur 56
-                    m.beaconInt <- wlB state0 state0.Cur 48
+                    m.dtim <- (if wlB state0 state0.Cur 56 > 0 then wlB state0 state0.Cur 56 else 1)
+                    m.beaconInt <- (if wlB state0 state0.Cur 48 > 0 then wlB state0 state0.Cur 48 else 100)
                     m.mfp <- (if state0.Mfp > 0 then 1 else 0)
                     if wlCmdOk state0 h then
                         state0.WaitCookie <- c
@@ -886,7 +894,7 @@ let wlOnRxMgmt (state0: WlanState) (h: int) =
             elif unicast && fc = (if wlReassociating state0 then fcReassocResp else fcAssocResp) then
                 wlOnAssocResp state0 f len
             elif (unicast || group) && (fc = fcDeauth || fc = fcDisassoc) && len >= 26 then
-                if state0.Mfp > 0 && state0.State = wlSConnected &&
+                if state0.Mfp > 0 && (state0.State = wlSConnected || state0.State = wlSPort) &&
                    not ((unicast && m.flags &&& 1 <> 0) || (group && wlVerifyGroupMgmt state0 f len)) then
                     wlTag ()
                     putS "unauthenticated deauth ignored (PMF)\n"
@@ -964,15 +972,16 @@ let wlOnSupp (state0: WlanState) (h: int) =
         let k = wfKind h
         if k = wskSaeTx && state0.State = wlSSae then
             let m = kStruct<WsData> (wfBody h)
-            if wfFits h m.len && m.len <= 512 then
-                wlSendAuth state0 3 m.seq m.status (wfTailAddr h) m.len
-                state0.StepMs <- deadlineInMs 3000L<ms>
+            if wfFits h m.len && m.len <= 512 && (m.seq = 1 || m.seq = 2) && (m.status = 0 || m.status = 126) then
+                if wlSendAuth state0 3 m.seq m.status (wfTailAddr h) m.len then
+                    state0.StepMs <- deadlineInMs 3000L<ms>
+                else wlFailBss state0
         elif k = wskSaeDone && state0.State = wlSSae then
             let m = kStruct<WsData> (wfBody h)
             if m.status = 0 then
                 state0.Tries <- 0
-                wlSetStep state0 wlSAssoc 500
-                wlSendAssoc state0
+                if wlSendAssoc state0 then wlSetStep state0 wlSAssoc 500
+                else wlFailBss state0
             else wlFailBss state0
         elif k = wskEapolTx && (state0.State = wlSAssocDone || state0.State = wlSHandshake || state0.State = wlSConnected) then
             let m = kStruct<WsData> (wfBody h)
@@ -1112,10 +1121,10 @@ let wlTick (state0: WlanState) =
         if state0.Tries >= 3 || (state0.State <> wlSAuth && state0.State <> wlSAssoc) then wlFailBss state0
         elif state0.State = wlSAuth then
             wlSetStep state0 wlSAuth 500
-            wlSendAuth state0 0 1 0 kptrNull 0
+            wlSendAuth state0 0 1 0 kptrNull 0 |> ignore
         else
             wlSetStep state0 wlSAssoc 500
-            wlSendAssoc state0
+            wlSendAssoc state0 |> ignore
 
 let wlanMain (ports: WlanPorts) =
     bufCapStrict ()

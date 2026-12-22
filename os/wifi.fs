@@ -289,8 +289,9 @@ let wfValid (h: int) =
     h > 0 &&
     let len = bufLen h
     len >= wfTail && len <= wfTail + wfMaxTail && bufIsContig h = 1 &&
-    ((kRd64 (bufAddrPtr h) 0<bytes> >>> 16) &&& 0xFFFFL) = int64 len
-let wfFits (h: int) (len: int) = len >= 0 && len <= bufLen h - wfTail
+    let a = bufAddrPtr h
+    not (kIsNull a) && ((kRd64 a 0<bytes> >>> 16) &&& 0xFFFFL) = int64 len
+let wfFits (h: int) (len: int) = h > 0 && len >= 0 && len <= bufLen h - wfTail
 
 let wfIsSecretKind (k: int) =
     k = wskStart || k = wskSetKey || k = wfkSetKey || k = wukConnect
@@ -302,15 +303,17 @@ let wfZeroSecretTail (h: int) =
 // Consume the sender's buffer. First bind ownership to the live reader of
 // this endpoint, then enqueue only if that exact reader is still attached.
 let wfSend (tx: SendEndpoint) (h: int) =
-    let serial = endpointReceiverForSend tx
-    if serial <= 0 || bufGiveTo h serial <> 1 then
-        wfZeroSecretTail h
-        bufRelease h
-        0
-    elif endpointTrySendTo tx serial h = 1 then 1
+    if h <= 0 then 0
     else
-        bufCancelGrant h serial
-        0
+        let serial = endpointReceiverForSend tx
+        if serial <= 0 || bufGiveTo h serial <> 1 then
+            wfZeroSecretTail h
+            bufRelease h
+            0
+        elif endpointTrySendTo tx serial h = 1 then 1
+        else
+            bufCancelGrant h serial
+            0
 
 let wfTake (rx: RecvEndpoint) (h: int) =
     h > 0 && bufTakeFrom h (endpointSenderForRecv rx) = 1
@@ -326,12 +329,14 @@ let wr16be (a: KPtr) (v: int) =
 let wr16le (a: KPtr) (v: int) = kWr16 a 0<bytes> v
 let wr32le (a: KPtr) (v: int) = kWr32 a 0<bytes> v
 let bytesEq (a: KPtr) (b: KPtr) (n: int) =
-    let mutable ok = 1
-    let mutable i = 0
-    while i < n && ok = 1 do
-        if kRd8 a (i * 1<bytes>) <> kRd8 b (i * 1<bytes>) then ok <- 0
-        i <- i + 1
-    ok
+    if n < 0 || (n > 0 && (kIsNull a || kIsNull b)) then 0
+    else
+        let mutable ok = 1
+        let mutable i = 0
+        while i < n && ok = 1 do
+            if kRd8 a (i * 1<bytes>) <> kRd8 b (i * 1<bytes>) then ok <- 0
+            i <- i + 1
+        ok
 let macLoAt (a: KPtr) = rd32le a
 let macHiAt (a: KPtr) = rd16le (kAdd a 4<bytes>)
 let macPut (a: KPtr) (lo: int) (hi: int) =
@@ -432,7 +437,7 @@ let ieExt = 255
 let ieFind (p: KPtr) (len: int) (id: int) : KPtr =
     let mutable o = 0
     let mutable r = kptrNull
-    while kIsNull r && o + 2 <= len do
+    while not (kIsNull p) && kIsNull r && o + 2 <= len do
         let l = kRd8 p ((o + 1) * 1<bytes>)
         if o + 2 + l > len then o <- len
         elif kRd8 p (o * 1<bytes>) = id then r <- kAdd p (o * 1<bytes>)
