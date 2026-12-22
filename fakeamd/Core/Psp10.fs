@@ -67,16 +67,16 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
     let mc lo hi = uint64 lo ||| (uint64 hi <<< 32)
 
     /// Copy `len` bytes at MC `src` into the TMR; return the TMR MC address used
-    /// and the first dword of the firmware image, or None on read fault.
+    /// and the first dword of the firmware image, or an error on read/write fault.
     let copyToTmr (src: uint64) (len: int) =
         let dst = tmrMc + tmrNext
         let buf = Array.zeroCreate<byte> len
-        if not (view.ReadBytes(src, buf, 0, len)) then None
+        if not (view.ReadBytes(src, buf, 0, len)) then Error ("read", src)
+        elif not (view.WriteBytes(dst, buf, 0, len)) then Error ("write", dst)
         else
             let first = if len >= 4 then rd32 buf 0 else 0u
-            view.WriteBytes(dst, buf, 0, len) |> ignore
             tmrNext <- (tmrNext + uint64 len + 0xFFFUL) &&& ~~~0xFFFUL
-            Some (dst, first)
+            Ok (dst, first)
 
     let taName (len: uint32) = $"""TA({len} bytes)"""
 
@@ -105,10 +105,10 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                 status <- 0xFFFF0005u
             else
                 match copyToTmr src size with
-                | None ->
-                    ctx.Lint("psp_fw_fault", PspFw.name t, $"PSP: LOAD_IP_FW {PspFw.name t} read fault at 0x{src:x} ({size} bytes)")
+                | Error (op, va) ->
+                    ctx.Lint("psp_fw_fault", PspFw.name t, $"PSP: LOAD_IP_FW {PspFw.name t} {op} fault at 0x{va:x} ({size} bytes)")
                     status <- 0xFFFF0005u
-                | Some (at, first) ->
+                | Ok (at, first) ->
                     loaded.[t] <- { Type = t; Size = size; TmrMc = at; Version = first }
                     match fwSlots.TryGetValue t with
                     | true, slot -> slot.Load()
@@ -208,9 +208,16 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                             if id = 1u then
                                 let sid = rd32 cmdBuf 868
                                 taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))
-                            view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96) |> ignore   // response first
-                            view.Write32(fenceMc, fenceVal)                       // then the fence
-                            rptr <- (rptr + 16u) % sizeDw
+                            if not (view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96)) then   // response first
+                                ctx.Lint("psp_resp_fault", $"0x{cmdMc + 864UL:x}", $"PSP: response write fault at 0x{cmdMc + 864UL:x}")
+                                failures <- failures + 1
+                                stop <- true
+                            elif not (tryWrite32 fenceMc fenceVal) then                     // then the fence
+                                ctx.Lint("psp_fence_fault", $"0x{fenceMc:x}", $"PSP: fence write fault at 0x{fenceMc:x}")
+                                failures <- failures + 1
+                                stop <- true
+                            else
+                                rptr <- (rptr + 16u) % sizeDw
 
     member _.Loaded(t: int) = loaded.ContainsKey t
     /// An engine's firmware slot, filled when LOAD_IP_FW delivers that type.
