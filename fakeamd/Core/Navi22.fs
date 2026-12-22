@@ -339,6 +339,8 @@ module Navi22Regs =
 
     // PM4 type-3 opcodes (nvd.h)
     let PACKET3_NOP = 0x10u
+    let PACKET3_DISPATCH_DIRECT = 0x15u
+    let PACKET3_DISPATCH_INDIRECT = 0x16u
     let PACKET3_ATOMIC_MEM = 0x1Eu
     let PACKET3_SET_PREDICATION = 0x20u
     let PACKET3_COND_EXEC = 0x22u
@@ -351,14 +353,20 @@ module Navi22Regs =
     let PACKET3_EVENT_WRITE_EOP = 0x47u
     let PACKET3_RELEASE_MEM = 0x49u
     let PACKET3_DMA_DATA = 0x50u
+    let PACKET3_SET_CONFIG_REG = 0x68u
+    let PACKET3_SET_CONTEXT_REG = 0x69u
     let PACKET3_SET_SH_REG = 0x76u
     let PACKET3_SET_UCONFIG_REG = 0x79u
     let PACKET3_WAIT_REG_MEM64 = 0x93u
     let PACKET3_MAP_QUEUES = 0xA2u
     let PACKET3_UNMAP_QUEUES = 0xA3u
     let PACKET3_QUERY_STATUS = 0xA4u
+    let PACKET3_SET_CONFIG_REG_START = 0x2000
+    let PACKET3_SET_CONFIG_REG_END = 0x2C00
     let PACKET3_SET_SH_REG_START = 0x2C00
     let PACKET3_SET_SH_REG_END = 0x3000
+    let PACKET3_SET_CONTEXT_REG_START = 0xA000
+    let PACKET3_SET_CONTEXT_REG_END = 0xA400
     let PACKET3_SET_UCONFIG_REG_START = 0xC000
 
     // SDMA v5.2 (GC segment 0 base 0x1260 + 0x600 * inst; UCODE in segment 1 base 0xA000)
@@ -572,10 +580,15 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let gcReg off = mmio HwIp.GC 0 off
     let gcReg1 off = mmio HwIp.GC 1 off
     let ossReg off = mmio OSSSYS 0 off
+    let l2StatusReg = gcReg Navi22Regs.GCVM_L2_STATUS
+    let grbmStatusReg = gcReg Navi22Regs.GRBM_STATUS
+    let cpStatReg = gcReg Navi22Regs.CP_STAT
     let gfxRegs = Dictionary<uint64, uint32>()
     let sdmaRegs = Dictionary<uint64, uint32>()
     let ihRegs = Dictionary<uint64, uint32>()
     let cpRegs = Dictionary<uint64, uint32>()
+    let configRegs = Dictionary<int, uint32>()
+    let contextRegs = Dictionary<int, uint32>()
     let shRegs = Dictionary<int, uint32>()
     let uconfigRegs = Dictionary<int, uint32>()
     let sdmaUcodeLoaded = [| false; false |]
@@ -604,6 +617,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let mutable cpWptr = 0UL
     let mutable cpExecuted = 0L
     let mutable cpEops = 0L
+    let mutable cpDispatches = 0L
     let mutable cpFaulted = false
     let mutable cpBlocked = false
     let mutable cpAtomicReturn = 0UL
@@ -762,6 +776,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             ihRegs.[ossReg off] <- 0u
     let initCpRegs () =
         cpRegs.Clear()
+        configRegs.Clear()
+        contextRegs.Clear()
         shRegs.Clear()
         uconfigRegs.Clear()
         hqdQueues.Clear()
@@ -771,6 +787,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         cpWptr <- 0UL
         cpExecuted <- 0L
         cpEops <- 0L
+        cpDispatches <- 0L
         cpFaulted <- false
         cpBlocked <- false
         cpAtomicReturn <- 0UL
@@ -1204,9 +1221,12 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let dw = int (off >>> 2)
             if shRegs.TryGetValue(dw, &v) then v
             elif uconfigRegs.TryGetValue(dw, &v) then v
+            elif configRegs.TryGetValue(dw, &v) then v
+            elif contextRegs.TryGetValue(dw, &v) then v
             else 0u
     let writeRegByByteOff (off: uint64) (v: uint32) =
-        if gfxRegs.ContainsKey off then gfxRegs.[off] <- v
+        if off = l2StatusReg || off = grbmStatusReg || off = cpStatReg then ()
+        elif gfxRegs.ContainsKey off then gfxRegs.[off] <- v
         elif sdmaRegs.ContainsKey off then sdmaRegs.[off] <- v
         elif ihRegs.ContainsKey off then ihRegs.[off] <- v
         elif cpRegs.ContainsKey off then cpRegs.[off] <- v
@@ -1214,6 +1234,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let dw = int (off >>> 2)
             if dw >= Navi22Regs.PACKET3_SET_SH_REG_START && dw < Navi22Regs.PACKET3_SET_SH_REG_END then
                 shRegs.[dw] <- v
+            elif dw >= Navi22Regs.PACKET3_SET_CONFIG_REG_START && dw < Navi22Regs.PACKET3_SET_CONFIG_REG_END then
+                configRegs.[dw] <- v
+            elif dw >= Navi22Regs.PACKET3_SET_CONTEXT_REG_START && dw < Navi22Regs.PACKET3_SET_CONTEXT_REG_END then
+                contextRegs.[dw] <- v
             else
                 uconfigRegs.[dw] <- v
     let sdmaCopyBuf = Array.zeroCreate<byte> 4096
@@ -1501,9 +1525,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         ok <- writeMcU64V vmid (pe + uint64 i * 8UL) ((addr + uint64 i * incr) ||| flags) true
                         i <- i + 1
                     10, false, not ok
-        | 12u when sub = 1u -> // SDMA_OP_PTEPDE (COPY, navi10_sdma_pkt_open.h / sdma_v5_2.c)
+        | 12u when sub = 1u || sub = 3u -> // SDMA_OP_PTEPDE (COPY / COPY_BACKWARDS, navi10_sdma_pkt_open.h / sdma_v5_2.c)
             if n < 8 then 0, false, false
             else
+                let backwards = (sub = 3u)
                 let src = mcPair (dw 1) (dw 2)
                 let dst = mcPair (dw 3) (dw 4)
                 let mask = mcPair (dw 5) (dw 6)
@@ -1511,18 +1536,44 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let span = uint64 count * 8UL
                 if (src &&& 7UL) <> 0UL || (dst &&& 7UL) <> 0UL ||
                    src > UInt64.MaxValue - (span - 1UL) || dst > UInt64.MaxValue - (span - 1UL) then
-                    report ($"SDMA{inst} PTEPDE_COPY invalid/overflow src=0x{src:x} dst=0x{dst:x} count={count}")
+                    let label = if backwards then "PTEPDE_COPY_BACKWARDS" else "PTEPDE_COPY"
+                    report ($"SDMA{inst} {label} invalid/overflow src=0x{src:x} dst=0x{dst:x} count={count}")
+                    8, false, true
+                else
+                    let mutable step = 0
+                    let mutable ok = true
+                    while ok && step < count do
+                        let i = if backwards then count - 1 - step else step
+                        let o = uint64 i * 8UL
+                        match readMcU64V vmid (src + o) true with
+                        | Some v -> ok <- writeMcU64V vmid (dst + o) (v &&& mask) true
+                        | None -> ok <- false
+                        step <- step + 1
+                    8, false, not ok
+        | 12u when sub = 2u -> // SDMA_OP_PTEPDE (RMW, navi10_sdma_pkt_open.h / sdma_v5_2.c)
+            if n < 8 then 0, false, false
+            else
+                let pe = mcPair (dw 1) (dw 2)
+                let mask = mcPair (dw 3) (dw 4)
+                let value = mcPair (dw 5) (dw 6)
+                let count = int (dw 7 &&& 0x7FFFFu) + 1
+                let span = uint64 count * 8UL
+                if (pe &&& 7UL) <> 0UL || pe > UInt64.MaxValue - (span - 1UL) then
+                    report ($"SDMA{inst} PTEPDE_RMW invalid/overflow pe=0x{pe:x} count={count}")
                     8, false, true
                 else
                     let mutable i = 0
                     let mutable ok = true
                     while ok && i < count do
                         let o = uint64 i * 8UL
-                        match readMcU64V vmid (src + o) true with
-                        | Some v -> ok <- writeMcU64V vmid (dst + o) (v &&& mask) true
+                        match readMcU64V vmid (pe + o) true with
+                        | Some old -> ok <- writeMcU64V vmid (pe + o) ((old &&& mask) ||| value) true
                         | None -> ok <- false
                         i <- i + 1
                     8, false, not ok
+        | 12u ->
+            report ($"SDMA{inst} unsupported PTEPDE subop {sub}")
+            1, false, true
         | 13u -> // SDMA_OP_TIMESTAMP (SET=0, GET=1, GET_GLOBAL=2)
             if n < 3 then 0, false, false
             elif sub = 0u then
@@ -1806,6 +1857,18 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 // Type-2 filler NOP (1 dword).
                 ip <- ip + 1
                 bumpExec ()
+            elif pktType = 0u then
+                // Type-0 register write: writes (cnt + 1) consecutive dwords starting at (h & 0xFFFF).
+                let cnt = int ((h >>> 16) &&& 0x3FFFu) + 1
+                let pktLen = 1 + cnt
+                if ip + pktLen > limit then
+                    incomplete <- true
+                else
+                    let reg = int (h &&& 0xFFFFu)
+                    for i in 0 .. cnt - 1 do
+                        writeRegByByteOff (uint64 (reg + i) * 4UL) dws.[ip + 1 + i]
+                    ip <- ip + pktLen
+                    bumpExec ()
             elif pktType = 3u then
                 let cnt = int ((h >>> 16) &&& 0x3FFFu)
                 let op = (h >>> 8) &&& 0xFFu
@@ -1822,6 +1885,36 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     let mutable advance = true
                     match op with
                     | o when o = Navi22Regs.PACKET3_NOP -> ()
+                    | o when o = Navi22Regs.PACKET3_DISPATCH_DIRECT || o = Navi22Regs.PACKET3_DISPATCH_INDIRECT ->
+                        let name = if o = Navi22Regs.PACKET3_DISPATCH_DIRECT then "DISPATCH_DIRECT" else "DISPATCH_INDIRECT"
+                        cpDispatches <- cpDispatches + 1L
+                        report ($"GFX10 {name} not yet connected to the shader engine")
+                    | o when o = Navi22Regs.PACKET3_SET_CONFIG_REG ->
+                        if cnt >= 1 then
+                            let rel = int (dw 1 &&& 0xFFFFu)
+                            let regBase = Navi22Regs.PACKET3_SET_CONFIG_REG_START + rel
+                            if regBase + cnt > Navi22Regs.PACKET3_SET_CONFIG_REG_END then
+                                report ($"GFX10 SET_CONFIG_REG out of range 0x{regBase:x} count {cnt}")
+                                faulted <- true
+                            else
+                                for i in 0 .. cnt - 1 do
+                                    writeRegByByteOff (uint64 (regBase + i) * 4UL) (dw (2 + i))
+                        else
+                            report "GFX10 SET_CONFIG_REG too short"
+                            faulted <- true
+                    | o when o = Navi22Regs.PACKET3_SET_CONTEXT_REG ->
+                        if cnt >= 1 then
+                            let rel = int (dw 1 &&& 0xFFFFu)
+                            let regBase = Navi22Regs.PACKET3_SET_CONTEXT_REG_START + rel
+                            if regBase + cnt > Navi22Regs.PACKET3_SET_CONTEXT_REG_END then
+                                report ($"GFX10 SET_CONTEXT_REG out of range 0x{regBase:x} count {cnt}")
+                                faulted <- true
+                            else
+                                for i in 0 .. cnt - 1 do
+                                    contextRegs.[regBase + i] <- dw (2 + i)
+                        else
+                            report "GFX10 SET_CONTEXT_REG too short"
+                            faulted <- true
                     | o when o = Navi22Regs.PACKET3_SET_PREDICATION ->
                         let ctl = dw 1
                         let kind = (ctl >>> 16) &&& 7u
@@ -2410,7 +2503,6 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let invReqEnd = invReqStart + 18UL * 4UL
     let invAckStart = gcReg Navi22Regs.GCVM_INVALIDATE_ENG0_ACK
     let faultCntlReg = gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL
-    let l2StatusReg = gcReg Navi22Regs.GCVM_L2_STATUS
     let sdma0UcodeData = gcReg1 Navi22Regs.SDMA0_UCODE_DATA
     let sdma1UcodeData = gcReg1 Navi22Regs.SDMA1_UCODE_DATA
     let cpRbBaseReg = gcReg Navi22Regs.CP_RB0_BASE
@@ -2422,8 +2514,6 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let cpMecCntlReg = gcReg Navi22Regs.CP_MEC_CNTL
     let cpRbActiveReg = gcReg Navi22Regs.CP_RB_ACTIVE
     let cpDbCntlReg = gcReg Navi22Regs.CP_RB_DOORBELL_CONTROL
-    let grbmStatusReg = gcReg Navi22Regs.GRBM_STATUS
-    let cpStatReg = gcReg Navi22Regs.CP_STAT
     let hqdBaseByte = gcReg hqdFirst
     let hqdLastByte = gcReg hqdLast
     let isHqdReg off = off >= hqdBaseByte && off <= hqdLastByte && off &&& 3UL = 0UL
@@ -2483,12 +2573,20 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         postIvToRing ring client src ringId vmid d0 d1 d2 d3
     member _.CpExecuted = cpExecuted
     member _.CpEops = cpEops
+    member _.CpDispatches = cpDispatches
     member _.CpRptr = cpRptr
     member _.CpWptr = cpWptr
     member _.CpFaulted = cpFaulted
     member _.CpBlocked = cpBlocked
     member _.CpAtomicReturn = cpAtomicReturn
     member _.CpGfxPredicate = cpGfxPredicate
+    member _.ReadConfigReg(reg: int) =
+        if reg >= Navi22Regs.PACKET3_SET_CONFIG_REG_START && reg < Navi22Regs.PACKET3_SET_CONFIG_REG_END then
+            readRegByByteOff (uint64 reg * 4UL)
+        else 0u
+    member _.ReadContextReg(reg: int) =
+        let mutable v = 0u
+        if contextRegs.TryGetValue(reg, &v) then v else 0u
     member _.ReadShReg(reg: int) =
         let mutable v = 0u
         if shRegs.TryGetValue(reg, &v) then v else 0u
@@ -2625,6 +2723,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             elif cpRegs.TryGetValue(off, &v) then read v
             elif shRegs.TryGetValue(int (off >>> 2), &v) then read v
             elif uconfigRegs.TryGetValue(int (off >>> 2), &v) then read v
+            elif configRegs.TryGetValue(int (off >>> 2), &v) then read v
+            elif contextRegs.TryGetValue(int (off >>> 2), &v) then read v
             elif off = 4UL && mmIndex &&& 0x80000000u <> 0u then
                 let pos = (uint64 mmIndexHi <<< 31) ||| uint64 (mmIndex &&& 0x7fffffffu)
                 match vram with

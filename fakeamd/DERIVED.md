@@ -406,6 +406,48 @@ Wave 7 extends `fakeamd/Core/Navi22.fs` while preserving the cold default 3-arg
     tracking distinguishes partial-packet waits from `maxCpSteps` (`4096`)
     step-budget yields.
 
+Wave 8 extends `fakeamd/Core/Navi22.fs` while preserving the cold default 3-arg
+`Navi22` constructor and default `--chip navi22` native invocation:
+- **SDMA v5.2 `PTEPDE` & broadcast parity** (`navi10_sdma_pkt_open.h`,
+  `sdma_v5_2.c`, matching `Sdma4.fs`):
+  - `PTEPDE_RMW` (`op = 12, sub = 2`, 8 dwords): reads `count`
+    (`(dw7 & 0x7FFFF) + 1`) 8-byte entries at `pe` (`dw1..dw2`), writes
+    `(old & mask) | value` (`mask` = `dw3..dw4`, `value` = `dw5..dw6`) matching
+    the AND-mask convention of `PTEPDE_COPY`. Guards incomplete packets
+    (`< 8` dwords), misaligned `pe`, `uint64` wraparound, and GFXHUB read/write
+    faults.
+  - `PTEPDE_COPY_BACKWARDS` (`op = 12, sub = 3`, 8 dwords): shares decoding
+    and guards with `PTEPDE_COPY` (`sub = 1`) but iterates from `count - 1`
+    down to `0` so overlapping copies with `dst > src` preserve unread source
+    entries while applying `mask`.
+  - Unsupported `SDMA_OP_PTEPDE` subops (`> 3`) report explicitly and fault.
+  - `COPY_LINEAR` broadcast (`op = 1, sub = 0`, header bit 27, 9 dwords) was
+    already present matching `Sdma4.fs`; Wave 8 adds direct unit coverage for
+    incomplete waits, cross-page VMID 2 broadcast, `dst2` swap-bit rejection
+    (`dw2` bits `[9:8]`), and unmapped `dst2` GFXHUB write faults.
+- **GFX10 CP `Gfx9.fs` parity** (`nvd.h`, `gfx_v10_0.c`):
+  - `SET_CONFIG_REG` (`0x68`, base `0x2000`, end `0x2C00`): writes through
+    `writeRegByByteOff` (updating live GC segment 0 registers such as
+    `GRBM_GFX_CNTL` or storing unmodeled entries in `configRegs`, while
+    ignoring read-only status registers `GCVM_L2_STATUS`, `GRBM_STATUS`, and
+    `CP_STAT`). Rejects `cnt = 0` and out-of-range writes; exposed via
+    `ReadConfigReg` and `BarRead`.
+  - `SET_CONTEXT_REG` (`0x69`, base `0xA000`, end `0xA400`): stores context
+    state in `contextRegs` (disjoint from modeled GC segment 1 registers).
+    Rejects `cnt = 0` and out-of-range writes; exposed via `ReadContextReg`,
+    `BarRead`, and `readRegByByteOff`/`writeRegByByteOff`.
+  - `DISPATCH_DIRECT` (`0x15`) / `DISPATCH_INDIRECT` (`0x16`): matches
+    `Gfx9.fs` stub reporting parity — increments `CpDispatches` and logs once
+    via `report` without faulting or posting `CP_BAD_OPCODE_ERROR`, allowing
+    subsequent packets on GFX ring 0 and MEC queues to proceed. Predicated-off
+    GFX packets skip cleanly before incrementing `CpDispatches`.
+  - **PM4 type-0 register writes** (`pktType = 0`): writes `(cnt + 1)`
+    consecutive dwords starting at `h & 0xFFFF` via `writeRegByByteOff`,
+    waiting on incomplete packets across ring doorbells (matching `Gfx9.fs`).
+  - `writeRegByByteOff` centrally ignores writes to read-only status registers
+    (`GCVM_L2_STATUS`, `GRBM_STATUS`, `CP_STAT`). `Reset()` clears
+    `configRegs`, `contextRegs`, and `CpDispatches`.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
