@@ -423,6 +423,11 @@ let mdEdpAuxBlcProbeFreq (port: int) (targetHz: int) =
                     IntelScanout.edpAuxBlcCalcFreqPreDivider targetHz pnMin pnMax capMin capMax
                 if fitOk then struct (1, pn, f) else struct (0, 0, 0)
 
+let private mdEdpAuxBlcClearFreqState () =
+    intelAuxBlcFreqSet <- 0
+    intelAuxBlcPwmPn <- 0
+    0
+
 let mdEdpAuxBlcSetFreq (port: int) (pn: int) (freqSet: int) =
     if intelAuxBlcReady = 0 || intelAuxBlcFreqAuxCap = 0 || pn < 0 || pn > 16 then 0
     else
@@ -432,29 +437,21 @@ let mdEdpAuxBlcSetFreq (port: int) (pn: int) (freqSet: int) =
             let prevPn = mdDpcdRead1 port IntelScanout.edpDpcdPwmgenBitCount
             let prevFreq = mdDpcdRead1 port IntelScanout.edpDpcdBacklightFreqSet
             if prevPn < 0 || prevFreq < 0 then
-                intelAuxBlcFreqSet <- 0
-                intelAuxBlcPwmPn <- 0
-                0
+                mdEdpAuxBlcClearFreqState ()
             else
                 let oldPn = prevPn &&& IntelScanout.edpPwmgenBitCountMask
                 let oldF = prevFreq &&& 0xFF
                 let targetPn = pn &&& IntelScanout.edpPwmgenBitCountMask
                 if mdDpcdWrite1 port IntelScanout.edpDpcdPwmgenBitCount targetPn <> 1 then
-                    intelAuxBlcFreqSet <- 0
-                    intelAuxBlcPwmPn <- 0
-                    0
+                    mdEdpAuxBlcClearFreqState ()
                 else
                     let rbPn = mdDpcdRead1 port IntelScanout.edpDpcdPwmgenBitCount
                     if not (IntelScanout.edpAuxBlcPwmgenMatches rbPn pn) then
                         let _ = mdDpcdWrite1 port IntelScanout.edpDpcdPwmgenBitCount oldPn
-                        intelAuxBlcFreqSet <- 0
-                        intelAuxBlcPwmPn <- 0
-                        0
+                        mdEdpAuxBlcClearFreqState ()
                     elif mdDpcdWrite1 port IntelScanout.edpDpcdBacklightFreqSet encF <> 1 then
                         let _ = mdDpcdWrite1 port IntelScanout.edpDpcdPwmgenBitCount oldPn
-                        intelAuxBlcFreqSet <- 0
-                        intelAuxBlcPwmPn <- 0
-                        0
+                        mdEdpAuxBlcClearFreqState ()
                     else
                         let curMode = mdDpcdRead1 port IntelScanout.edpDpcdBacklightModeSet
                         let nextMode = IntelScanout.edpAuxBlcFreqEnVal curMode true
@@ -463,13 +460,19 @@ let mdEdpAuxBlcSetFreq (port: int) (pn: int) (freqSet: int) =
                             mdDpcdWrite1 port IntelScanout.edpDpcdBacklightModeSet nextMode <> 1) then
                             let _ = mdDpcdWrite1 port IntelScanout.edpDpcdBacklightFreqSet oldF
                             let _ = mdDpcdWrite1 port IntelScanout.edpDpcdPwmgenBitCount oldPn
-                            intelAuxBlcFreqSet <- 0
-                            intelAuxBlcPwmPn <- 0
-                            0
+                            mdEdpAuxBlcClearFreqState ()
                         else
                             intelAuxBlcFreqSet <- encF
                             intelAuxBlcPwmPn <- pn
                             1
+
+// Probe and program DP_EDP_PWMGEN_BIT_COUNT (0x724), DP_EDP_BACKLIGHT_FREQ_SET
+// (0x728), and DP_EDP_BACKLIGHT_FREQ_AUX_SET_ENABLE (0x721[3]) for targetHz.
+// Mirrors gpu_intel.fs intelAuxBlcSetFreq; returns 1 on success, 0 on failure.
+let mdEdpAuxBlcApplyFreq (port: int) (targetHz: int) =
+    let struct (fitOk, pn, f) = mdEdpAuxBlcProbeFreq port targetHz
+    if fitOk = 1 then mdEdpAuxBlcSetFreq port pn f
+    else 0
 
 let mdEdpAuxBlcReadPct (port: int) (lsbUsed: bool) =
     let nBytes = if lsbUsed then 2 else 1
@@ -601,8 +604,7 @@ let mdEdpAuxBlcOnEx (s: int) (vblankSync: bool) =
         else
             let freqOk =
                 if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz > 0 then
-                    let struct (fitOk, pn, f) = mdEdpAuxBlcProbeFreq port vbtBlcHz
-                    if fitOk = 1 then mdEdpAuxBlcSetFreq port pn f = 1 else false
+                    mdEdpAuxBlcApplyFreq port vbtBlcHz = 1
                 elif intelAuxBlcFreqAuxCap = 1 && curMode >= 0 then
                     mdEdpAuxBlcPreserveBiosFreq port curMode
                 else false

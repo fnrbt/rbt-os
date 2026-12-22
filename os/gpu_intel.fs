@@ -2039,12 +2039,13 @@ let intelAuxBlcPreserveBiosFreq (c721: int) =
         elif act = 1 then true
         else false
 
-let intelAuxBlcEnableEx (enable: bool) (freqAuxEn: bool) =
+let intelAuxBlcEnableEx (enable: bool) (freqAuxEn: bool) (vblankSync: bool) =
     if intelAuxBlcReady = 0 then 0
     else
         let read reg = intelRd (reg * 1<regoff>)
         let write reg value = intelWr (reg * 1<regoff>) value
         let wantFreq = freqAuxEn && intelAuxBlcFreqAuxCap = 1
+        let wantVblank = vblankSync && intelAuxBlcVblankCap = 1
         let modeOk =
             if not enable then true
             else
@@ -2063,13 +2064,17 @@ let intelAuxBlcEnableEx (enable: bool) (freqAuxEn: bool) =
                 IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdDisplayControl 1 read write delayUs
             if not okC then 0
             else
-                let nextCtl = IntelScanout.edpAuxBlcDisplayCtlVal c720 enable
+                let nextCtl = IntelScanout.edpAuxBlcDisplayCtlValEx c720 enable wantVblank
                 if nextCtl < 0 then 0
                 elif nextCtl = (c720 &&& 0xFF) then 1
                 elif IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdDisplayControl nextCtl 0 1 read write delayUs then 1
                 else 0
 
-let intelAuxBlcInit () =
+// Initialize eDP AUX backlight.  Opt-in vblankSync (gated by 0x702[7]) is
+// applied on bring-up and on alreadyDpcd && alreadyOn when brightness readback
+// fails (pct < 0); a readable already-on backlight keeps firmware state with
+// zero DPCD writes.  Mirrors intel_dp.fs mdEdpAuxBlcOnEx.
+let intelAuxBlcInitEx (vblankSync: bool) =
     if intelAuxBlcProbe 0 = 1 then
         let read reg = intelRd (reg * 1<regoff>)
         let write reg value = intelWr (reg * 1<regoff>) value
@@ -2081,6 +2086,7 @@ let intelAuxBlcInit () =
             else struct (true, IntelScanout.edpBlcEnable, 0, 0, 0)
         let alreadyDpcd = okM && (c721 &&& IntelScanout.edpBlcModeMask) = IntelScanout.edpBlcModeDpcd
         let alreadyOn = okC && (intelAuxBlcEn = 0 || (c720 &&& IntelScanout.edpBlcEnable) <> 0)
+        let wantVblank = vblankSync && intelAuxBlcVblankCap = 1
         // If already on with readable brightness, keep firmware state (zero DPCD writes).
         // If brightness readback fails (pct < 0), fall through to full restore so
         // vbtBlcHz > 0 is re-applied or BIOS 0x721[3]/0x728 is preserved consistently.
@@ -2102,10 +2108,11 @@ let intelAuxBlcInit () =
                     intelAuxBlcPreserveBiosFreq c721
                 else false
             if intelAuxBlcSetPct 100 = 1 then
-                let _ =
-                    if intelAuxBlcFreqAuxCap = 1 then intelAuxBlcEnableEx true freqOk
-                    else intelAuxBlcEnable true
+                let _ = intelAuxBlcEnableEx true freqOk wantVblank
                 ()
+
+let intelAuxBlcInit () =
+    intelAuxBlcInitEx false
 
 let intelPanelInit () =
     intelBlc <- intelResolveBlc ()
