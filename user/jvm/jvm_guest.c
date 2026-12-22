@@ -216,6 +216,7 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         rbt_pal_exit(4);
     }
 
+    /* Load 24 classes into g_vm (JVM_MAX_CLASSES = 32, 8 slots headroom). */
     if (load_cls(&g_c_base, g_class_Base, sizeof(g_class_Base)) != 0 ||
         load_cls(&g_c_derived, g_class_Derived, sizeof(g_class_Derived)) != 0 ||
         load_cls(&g_c_obj, g_class_ObjectTest, sizeof(g_class_ObjectTest)) != 0 ||
@@ -310,25 +311,43 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         goto done;
     }
     if (pkg_cap != 0ULL) {
+        /* Open real kernel Packages/1 store "pal-test" asset "hello.txt" ("from-packages-1", 15 bytes). */
         *rbt_pal_errno() = RBT_OK;
         if (jvm_vm_invoke_static(&g_vm, "CapTest", "callPkgOpen", "()J", NULL, 0, &ret) != JVM_OK ||
-            ret.kind != JVM_VAL_LONG) {
+            ret.kind != JVM_VAL_LONG || ret.v.l <= 0L) {
             exit_code = 19;
             goto done;
         }
-        if (ret.v.l > 0) {
-            (void)rbt_pal_pkg_close_asset(ret.v.l);
-        } else {
-            int err = *rbt_pal_errno();
-            if (err != RBT_ENOENT && err != RBT_ENOSYS && err != RBT_EPERM &&
-                err != RBT_EACCES && err != RBT_EREVOKED) {
-                exit_code = 19;
-                goto done;
-            }
+        int64_t asset_handle = ret.v.l;
+        if (jvm_vm_invoke_static(&g_vm, "CapTest", "callPkgSize", "()J", NULL, 0, &ret) != JVM_OK ||
+            ret.kind != JVM_VAL_LONG || ret.v.l != 15L) {
+            (void)rbt_pal_pkg_close_asset(asset_handle);
+            exit_code = 19;
+            goto done;
         }
-        /* Wrong capability must fail with JVM_ERR_ACCESS_DENIED + SecurityException. */
+        static const char k_expected_hello[] = "from-packages-1";
+        uint8_t hello_buf[sizeof(k_expected_hello) - 1U];
+        int64_t nread = rbt_pal_pkg_read_asset(asset_handle, 0U, hello_buf, sizeof(hello_buf));
+        int close_rc = rbt_pal_pkg_close_asset(asset_handle);
+        if (nread != (int64_t)sizeof(hello_buf) ||
+            jvm_memcmp(hello_buf, k_expected_hello, sizeof(hello_buf)) != 0 ||
+            close_rc != RBT_OK) {
+            exit_code = 19;
+            goto done;
+        }
+        /* Wrong capability must fail at both kernel boundary (RBT_EPERM) and JVM boundary (SecurityException). */
+        uint64_t bad_cap = (pkg_cap + 1ULL != 0ULL) ? (pkg_cap + 1ULL) : 1ULL;
+        uint64_t bad_sz = 0ULL;
+        *rbt_pal_errno() = RBT_OK;
+        if (rbt_pal_pkg_open_asset(bad_cap,
+                                   0xF694CE8DD5ED3057ULL, 0x69B458AD8C5C2657ULL,
+                                   &bad_sz) != -1L ||
+            *rbt_pal_errno() != RBT_EPERM) {
+            exit_code = 26;
+            goto done;
+        }
         size_t saved_used = g_vm.arena.used;
-        if (jvm_load_class_from_cap(&g_vm, pkg_cap ^ 0xFFULL,
+        if (jvm_load_class_from_cap(&g_vm, bad_cap,
                                     0xDEADBEEFCAFEBABEULL, 0x0102030405060708ULL,
                                     NULL, NULL, NULL) != JVM_ERR_ACCESS_DENIED ||
             !str_eq(g_vm.last_exception, "java/lang/SecurityException") ||
@@ -336,13 +355,12 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
             exit_code = 26;
             goto done;
         }
-        /* Live adapter probe for missing asset: must reject cleanly without leaking arena. */
+        /* Live adapter probe for missing asset: must reject with ENOENT without leaking arena. */
+        *rbt_pal_errno() = RBT_OK;
         jvm_status_t lrc = jvm_load_class_from_cap(&g_vm, pkg_cap,
                                                    0xDEADBEEFCAFEBABEULL, 0x0102030405060708ULL,
                                                    NULL, NULL, NULL);
-        if ((lrc != JVM_ERR_NOT_FOUND && lrc != JVM_ERR_UNSUPPORTED_OP &&
-             lrc != JVM_ERR_ACCESS_DENIED) ||
-            g_vm.arena.used != saved_used) {
+        if (lrc != JVM_ERR_NOT_FOUND || g_vm.arena.used != saved_used) {
             exit_code = 27;
             goto done;
         }

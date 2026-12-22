@@ -881,10 +881,11 @@ def build_cap_test() -> bytes:
     c.op(OP_IADD).op(OP_IRETURN)
     cb.add_method(ACC_PUBLIC | ACC_STATIC, "callRandom", "()I", 4, 2, c)
 
-    # callPkgOpen()J -> openAsset(0x0123456789ABCDEF, 0xFEDCBA9876543210)
+    # callPkgOpen()J -> openAsset(0xF694CE8DD5ED3057, 0x69B458AD8C5C2657)
+    # Matches kernel Packages/1 store "pal-test" asset "hello.txt" ("from-packages-1", 15 bytes).
     c = CodeBuilder(cb)
-    c.ldc_long(0x0123456789ABCDEF)
-    c.ldc_long(0xFEDCBA9876543210)
+    c.ldc_long(0xF694CE8DD5ED3057)
+    c.ldc_long(0x69B458AD8C5C2657)
     c.invokestatic("rbt/cap/Pkg", "openAsset", "(JJ)J")
     c.op(OP_LRETURN)
     cb.add_method(ACC_PUBLIC | ACC_STATIC, "callPkgOpen", "()J", 4, 0, c)
