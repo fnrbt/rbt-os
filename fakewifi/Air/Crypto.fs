@@ -275,9 +275,19 @@ module Kdf =
         let data = Array.concat [ a1; a2; n1; n2 ]
         if sha256 then kdfSha256 pmk "Pairwise key expansion" data bits
         else prfSha1 pmk "Pairwise key expansion" data bits
-    /// EAPOL-Key MIC: HMAC-SHA1-128 (key descriptor version 2) or AES-CMAC (version 3 / AKM 8).
+    /// EAPOL-Key MIC per IEEE 802.11-2020 12.7.2 (Table 12-8):
+    ///   ver 1 (TKIP): HMAC-MD5-128
+    ///   ver 2 (AKM 1/2, PSK-SHA1): HMAC-SHA1-128
+    ///   ver 3 (AKM 6, PSK-SHA256 / FT): AES-128-CMAC (16-byte KCK)
+    ///   ver 0 (AKM-defined, e.g. AKM 8 SAE with CCMP/GCMP-128): AES-128-CMAC (16-byte KCK)
+    /// Matches os/wpa.fs:wpKeyVer (2 for AKM 2, 0 for AKM 8) and wpMic.
     let eapolMic (kck: byte[]) (ver: int) (frame: byte[]) : byte[] =
         match ver with
         | 1 -> HMACMD5.HashData(kck, frame)
         | 2 -> (HMACSHA1.HashData(kck, frame)).[0 .. 15]
-        | _ -> Cmac.compute kck frame
+        | 0 | 3 ->
+            if kck.Length <> 16 then
+                invalidArg (nameof kck) $"AES-128-CMAC requires a 16-byte KCK for key descriptor version {ver}, got {kck.Length}"
+            Cmac.compute kck frame
+        | _ ->
+            invalidArg (nameof ver) $"Unsupported EAPOL-Key descriptor version {ver}"
