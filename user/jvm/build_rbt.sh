@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build freestanding x86-64 ET_EXEC ring-3 JVM guest (jvm_guest.elf) for rbt-os UmSandbox.
-# Reuses ../dotnet-pal/rbt_pal.c and ../dotnet-pal/pal.ld read-only (base syscalls 0x1001..0x100D).
+# Reuses ../dotnet-pal/rbt_pal.c read-only (base syscalls 0x1001..0x100D) and local jvm.ld.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 pal_dir="$here/../dotnet-pal"
@@ -42,7 +42,7 @@ gcc "${flags[@]}" -I"$here" -c "$here/jvm_class.c" -o "$tmp/jvm_class.o"
 gcc "${flags[@]}" -I"$here" -c "$here/jvm_vm.c" -o "$tmp/jvm_vm.o"
 gcc "${flags[@]}" -I"$here" -I"$pal_dir" -I"$tmp/fixtures" -c "$here/jvm_guest.c" -o "$tmp/jvm_guest.o"
 
-ld -static --gc-sections -z max-page-size=4096 -T "$pal_dir/pal.ld" \
+ld -static --gc-sections -z max-page-size=4096 -T "$here/jvm.ld" \
     -o "$tmp/jvm_guest.elf" \
     "$tmp/jvm_guest.o" "$tmp/jvm_vm.o" "$tmp/jvm_class.o" "$tmp/rbt_pal.o"
 

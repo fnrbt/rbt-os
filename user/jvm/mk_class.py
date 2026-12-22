@@ -99,6 +99,8 @@ OP_BASTORE = 0x54
 OP_POP = 0x57
 OP_POP2 = 0x58
 OP_DUP = 0x59
+OP_DUP_X1 = 0x5A
+OP_DUP_X2 = 0x5B
 OP_DUP2 = 0x5C
 OP_SWAP = 0x5F
 OP_IADD = 0x60
@@ -169,6 +171,7 @@ OP_ATHROW = 0xBF
 OP_CHECKCAST = 0xC0
 OP_INSTANCEOF = 0xC1
 OP_WIDE = 0xC4
+OP_MULTIANEWARRAY = 0xC5
 OP_IFNULL = 0xC6
 OP_IFNONNULL = 0xC7
 
@@ -435,6 +438,11 @@ class CodeBuilder:
 
     def anewarray(self, cls: str) -> "CodeBuilder":
         return self.u2(OP_ANEWARRAY, self.cb.cp_class(cls))
+
+    def multianewarray(self, cls: str, dims: int) -> "CodeBuilder":
+        self.buf.append(OP_MULTIANEWARRAY)
+        self.buf += struct.pack(">HB", self.cb.cp_class(cls), dims & 0xFF)
+        return self
 
     def checkcast(self, cls: str) -> "CodeBuilder":
         return self.u2(OP_CHECKCAST, self.cb.cp_class(cls))
@@ -1984,6 +1992,350 @@ def build_wave3_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave5_test() -> bytes:
+    """Wave 5: dup_x1, dup_x2, strict pop2/lcmp, multianewarray, String/StringBuilder additions."""
+    cb = ClassBuilder("Wave5Test")
+
+    # 1. dupX1Test()I: verify dup_x1 ordering on ints and references.
+    c = CodeBuilder(cb)
+    # [10, 20] -> dup_x1 -> [20, 10, 20]
+    c.iconst(10).iconst(20).op(OP_DUP_X1)
+    c.iconst(20).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(10).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(20).branch(OP_IF_ICMPNE, "fail")
+    # ref dup_x1: [s1, s2] -> [s2, s1, s2]
+    c.ldc_str("A").ldc_str("B").op(OP_DUP_X1)
+    c.ldc_str("B").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_str("A").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_str("B").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "dupX1Test", "()I", 6, 0, c)
+
+    # 2. dupX2Test()I: verify form 1 (3x cat-1) and form 2 (cat-2 + cat-1).
+    c = CodeBuilder(cb)
+    # Form 1: [10, 20, 30] -> dup_x2 -> [30, 10, 20, 30]
+    c.iconst(10).iconst(20).iconst(30).op(OP_DUP_X2)
+    c.iconst(30).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(20).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(10).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(30).branch(OP_IF_ICMPNE, "fail")
+    # Form 2: [0x1122334455L, 7] -> dup_x2 -> [7, 0x1122334455L, 7]
+    c.ldc_long(0x1122334455).iconst(7).op(OP_DUP_X2)
+    c.iconst(7).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_long(0x1122334455).op(OP_LCMP).branch(OP_IFNE, "fail")
+    c.iconst(7).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "dupX2Test", "()I", 6, 0, c)
+
+    # 3. pop2AndLcmpTest()I: strict pop2 (cat-1 pair, cat-2 long) and lcmp edge cases.
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(2).op(OP_POP2)
+    c.ldc_long(12345678901234).op(OP_POP2)
+    c.ldc_str("x").iconst(9).op(OP_POP2)
+    # INT64_MIN < INT64_MAX => -1
+    c.ldc_long(-(1 << 63)).ldc_long((1 << 63) - 1).op(OP_LCMP).iconst(-1).branch(OP_IF_ICMPNE, "fail")
+    # INT64_MAX > INT64_MIN => 1
+    c.ldc_long((1 << 63) - 1).ldc_long(-(1 << 63)).op(OP_LCMP).iconst(1).branch(OP_IF_ICMPNE, "fail")
+    # INT64_MIN == INT64_MIN => 0
+    c.ldc_long(-(1 << 63)).ldc_long(-(1 << 63)).op(OP_LCMP).branch(OP_IFNE, "fail")
+    # 0L < 1L => -1, 1L > 0L => 1
+    c.op(OP_LCONST_0).op(OP_LCONST_1).op(OP_LCMP).iconst(-1).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_LCONST_1).op(OP_LCONST_0).op(OP_LCMP).iconst(1).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "pop2AndLcmpTest", "()I", 6, 0, c)
+
+    # 4. multiNewArrayTest()I: 2D/3D primitive & ref arrays, partial dims, covariance, zero dim.
+    c = CodeBuilder(cb)
+    # int[3][4] -> local 0
+    c.iconst(3).iconst(4).multianewarray("[[I", 2).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).instanceof("[[I").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("[Ljava/lang/Object;").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("java/lang/Object").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("[[B").branch(OP_IFNE, "fail")
+    c.op(OP_ALOAD_0).op(OP_ARRAYLENGTH).iconst(3).branch(OP_IF_ICMPNE, "fail")
+    # fill grid[i][j] = i*10 + j, sum = (0+1+2)*40 + 3*(0+1+2+3) = 120 + 18 = 138
+    c.iconst(0).op(OP_ISTORE_1)  # i
+    c.label("ol")
+    c.op(OP_ILOAD_1).iconst(3).branch(OP_IF_ICMPGE, "sum_start")
+    c.op(OP_ALOAD_0).op(OP_ILOAD_1).op(OP_AALOAD).op(OP_ARRAYLENGTH).iconst(4).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(0).op(OP_ISTORE_2)  # j
+    c.label("il")
+    c.op(OP_ILOAD_2).iconst(4).branch(OP_IF_ICMPGE, "ol_next")
+    c.op(OP_ALOAD_0).op(OP_ILOAD_1).op(OP_AALOAD).op(OP_ILOAD_2)
+    c.op(OP_ILOAD_1).iconst(10).op(OP_IMUL).op(OP_ILOAD_2).op(OP_IADD)
+    c.op(OP_IASTORE)
+    c.iinc(2, 1).branch(OP_GOTO, "il")
+    c.label("ol_next")
+    c.iinc(1, 1).branch(OP_GOTO, "ol")
+    c.label("sum_start")
+    c.iconst(0).op(OP_ISTORE_3)  # sum
+    c.iconst(0).op(OP_ISTORE_1)
+    c.label("sol")
+    c.op(OP_ILOAD_1).iconst(3).branch(OP_IF_ICMPGE, "sum_done")
+    c.iconst(0).op(OP_ISTORE_2)
+    c.label("sil")
+    c.op(OP_ILOAD_2).iconst(4).branch(OP_IF_ICMPGE, "sol_next")
+    c.op(OP_ILOAD_3)
+    c.op(OP_ALOAD_0).op(OP_ILOAD_1).op(OP_AALOAD).op(OP_ILOAD_2).op(OP_IALOAD)
+    c.op(OP_IADD).op(OP_ISTORE_3)
+    c.iinc(2, 1).branch(OP_GOTO, "sil")
+    c.label("sol_next")
+    c.iinc(1, 1).branch(OP_GOTO, "sol")
+    c.label("sum_done")
+    c.op(OP_ILOAD_3).iconst(138).branch(OP_IF_ICMPNE, "fail")
+    # byte[2][3] sign-extension check
+    c.iconst(2).iconst(3).multianewarray("[[B", 2).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).instanceof("[[B").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).iconst(1).op(OP_AALOAD).iconst(2).iconst(-5).op(OP_BASTORE)
+    c.op(OP_ALOAD_0).iconst(1).op(OP_AALOAD).iconst(2).op(OP_BALOAD).iconst(-5).branch(OP_IF_ICMPNE, "fail")
+    # boolean[2][2]
+    c.iconst(2).iconst(2).multianewarray("[[Z", 2).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).instanceof("[[Z").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).iconst(0).op(OP_AALOAD).iconst(1).iconst(1).op(OP_BASTORE)
+    c.op(OP_ALOAD_0).iconst(0).op(OP_AALOAD).iconst(1).op(OP_BALOAD).iconst(1).branch(OP_IF_ICMPNE, "fail")
+    # String[2][2][2] (3D full allocation)
+    c.iconst(2).iconst(2).iconst(2).multianewarray("[[[Ljava/lang/String;", 3).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).instanceof("[[[Ljava/lang/String;").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("[[[Ljava/lang/Object;").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).iconst(1).op(OP_AALOAD).iconst(0).op(OP_AALOAD).iconst(1).ldc_str("hi").op(OP_AASTORE)
+    c.op(OP_ALOAD_0).iconst(1).op(OP_AALOAD).iconst(0).op(OP_AALOAD).iconst(1).op(OP_AALOAD)
+    c.ldc_str("hi").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    # Partial allocation String[2][3][]
+    c.iconst(2).iconst(3).multianewarray("[[[Ljava/lang/String;", 2).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).op(OP_ARRAYLENGTH).iconst(2).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(1).op(OP_AALOAD).op(OP_ARRAYLENGTH).iconst(3).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(1).op(OP_AALOAD).iconst(2).op(OP_AALOAD).branch(OP_IFNONNULL, "fail")
+    # Covariant 2D array: Derived[2][2] instanceof Base[][]
+    c.iconst(2).iconst(2).multianewarray("[[LDerived;", 2).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).instanceof("[[LBase;").branch(OP_IFEQ, "fail")
+    # Zero outer dim: int[0][5]
+    c.iconst(0).iconst(5).multianewarray("[[I", 2).op(OP_ARRAYLENGTH).branch(OP_IFNE, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayTest", "()I", 6, 4, c)
+
+    # 5. multiNewArrayErrorsCaught()I: bitmask 31
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+    # bit 0: int[2][-1] -> NegativeArraySizeException
+    c.label("t0_s").iconst(2).iconst(-1).multianewarray("[[I", 2).op(OP_POP).label("t0_e").branch(OP_GOTO, "t1_s")
+    c.label("t0_h").op(OP_POP).op(OP_ILOAD_0).iconst(1).op(OP_IOR).op(OP_ISTORE_0)
+    c.catch("t0_s", "t0_e", "t0_h", "java/lang/NegativeArraySizeException")
+    # bit 1: int[0][-1] -> NegativeArraySizeException even when outer dim == 0
+    c.label("t1_s").iconst(0).iconst(-1).multianewarray("[[I", 2).op(OP_POP).label("t1_e").branch(OP_GOTO, "t2_s")
+    c.label("t1_h").op(OP_POP).op(OP_ILOAD_0).iconst(2).op(OP_IOR).op(OP_ISTORE_0)
+    c.catch("t1_s", "t1_e", "t1_h", "java/lang/NegativeArraySizeException")
+    # bit 2: [[Ljava/io/File; -> SecurityException
+    c.label("t2_s").iconst(1).iconst(1).multianewarray("[[Ljava/io/File;", 2).op(OP_POP).label("t2_e").branch(OP_GOTO, "t3_s")
+    c.label("t2_h").op(OP_POP).op(OP_ILOAD_0).iconst(4).op(OP_IOR).op(OP_ISTORE_0)
+    c.catch("t2_s", "t2_e", "t2_h", "java/lang/SecurityException")
+    # bit 3: [[[Ljava/net/Socket; -> SecurityException
+    c.label("t3_s").iconst(1).iconst(1).multianewarray("[[[Ljava/net/Socket;", 2).op(OP_POP).label("t3_e").branch(OP_GOTO, "t4_s")
+    c.label("t3_h").op(OP_POP).op(OP_ILOAD_0).iconst(8).op(OP_IOR).op(OP_ISTORE_0)
+    c.catch("t3_s", "t3_e", "t3_h", "java/lang/SecurityException")
+    # bit 4: storing Base[] into Derived[][] -> ArrayStoreException
+    c.iconst(1).iconst(1).multianewarray("[[LDerived;", 2).op(OP_ASTORE_1)
+    c.label("t4_s")
+    c.op(OP_ALOAD_1).iconst(0).iconst(1).anewarray("Base").op(OP_AASTORE)
+    c.label("t4_e").branch(OP_GOTO, "done")
+    c.label("t4_h").op(OP_POP).op(OP_ILOAD_0).iconst(16).op(OP_IOR).op(OP_ISTORE_0)
+    c.catch("t4_s", "t4_e", "t4_h", "java/lang/ArrayStoreException")
+    c.label("done").op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayErrorsCaught", "()I", 6, 2, c)
+
+    # 6. stringOpsTest()I: indexOf(I), indexOf(String), startsWith, endsWith, valueOf(I/J).
+    c = CodeBuilder(cb)
+    # UTF-8 string "a\u00e9b\u4e2dc" (indices: 0='a', 1=0x00e9, 2='b', 3=0x4e2d, 4='c')
+    u_str = "a\u00e9b\u4e2dc"
+    c.ldc_str(u_str).iconst(ord('a')).invokevirtual("java/lang/String", "indexOf", "(I)I").branch(OP_IFNE, "fail")
+    c.ldc_str(u_str).iconst(0x00E9).invokevirtual("java/lang/String", "indexOf", "(I)I").iconst(1).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str(u_str).iconst(ord('b')).invokevirtual("java/lang/String", "indexOf", "(I)I").iconst(2).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str(u_str).iconst(0x4E2D).invokevirtual("java/lang/String", "indexOf", "(I)I").iconst(3).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str(u_str).iconst(ord('c')).invokevirtual("java/lang/String", "indexOf", "(I)I").iconst(4).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str(u_str).iconst(ord('z')).invokevirtual("java/lang/String", "indexOf", "(I)I").iconst(-1).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str(u_str).iconst(-1).invokevirtual("java/lang/String", "indexOf", "(I)I").iconst(-1).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str(u_str).ldc_int(0x10000).invokevirtual("java/lang/String", "indexOf", "(I)I").iconst(-1).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str("").iconst(ord('a')).invokevirtual("java/lang/String", "indexOf", "(I)I").iconst(-1).branch(OP_IF_ICMPNE, "fail")
+    # indexOf(String)
+    c.ldc_str(u_str).ldc_str("").invokevirtual("java/lang/String", "indexOf", "(Ljava/lang/String;)I").branch(OP_IFNE, "fail")
+    c.ldc_str("").ldc_str("").invokevirtual("java/lang/String", "indexOf", "(Ljava/lang/String;)I").branch(OP_IFNE, "fail")
+    c.ldc_str(u_str).ldc_str("a\u00e9").invokevirtual("java/lang/String", "indexOf", "(Ljava/lang/String;)I").branch(OP_IFNE, "fail")
+    c.ldc_str(u_str).ldc_str("\u00e9b").invokevirtual("java/lang/String", "indexOf", "(Ljava/lang/String;)I").iconst(1).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str(u_str).ldc_str("b\u4e2dc").invokevirtual("java/lang/String", "indexOf", "(Ljava/lang/String;)I").iconst(2).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str(u_str).ldc_str("xyz").invokevirtual("java/lang/String", "indexOf", "(Ljava/lang/String;)I").iconst(-1).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_str("ab").ldc_str("abcd").invokevirtual("java/lang/String", "indexOf", "(Ljava/lang/String;)I").iconst(-1).branch(OP_IF_ICMPNE, "fail")
+    # startsWith / endsWith
+    c.ldc_str(u_str).ldc_str("").invokevirtual("java/lang/String", "startsWith", "(Ljava/lang/String;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_str(u_str).ldc_str("a\u00e9").invokevirtual("java/lang/String", "startsWith", "(Ljava/lang/String;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_str(u_str).ldc_str("\u00e9b").invokevirtual("java/lang/String", "startsWith", "(Ljava/lang/String;)Z").branch(OP_IFNE, "fail")
+    c.ldc_str("a").ldc_str("ab").invokevirtual("java/lang/String", "startsWith", "(Ljava/lang/String;)Z").branch(OP_IFNE, "fail")
+    c.ldc_str(u_str).ldc_str("").invokevirtual("java/lang/String", "endsWith", "(Ljava/lang/String;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_str(u_str).ldc_str("\u4e2dc").invokevirtual("java/lang/String", "endsWith", "(Ljava/lang/String;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_str(u_str).ldc_str("\u4e2d").invokevirtual("java/lang/String", "endsWith", "(Ljava/lang/String;)Z").branch(OP_IFNE, "fail")
+    c.ldc_str("b").ldc_str("ab").invokevirtual("java/lang/String", "endsWith", "(Ljava/lang/String;)Z").branch(OP_IFNE, "fail")
+    # valueOf(I) including INT32_MIN and INT32_MAX
+    c.iconst(0).invokestatic("java/lang/String", "valueOf", "(I)Ljava/lang/String;")
+    c.ldc_str("0").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.iconst(-12345).invokestatic("java/lang/String", "valueOf", "(I)Ljava/lang/String;")
+    c.ldc_str("-12345").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_int(-2147483648).invokestatic("java/lang/String", "valueOf", "(I)Ljava/lang/String;")
+    c.ldc_str("-2147483648").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_int(2147483647).invokestatic("java/lang/String", "valueOf", "(I)Ljava/lang/String;")
+    c.ldc_str("2147483647").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    # valueOf(J) including INT64_MIN and INT64_MAX
+    c.op(OP_LCONST_0).invokestatic("java/lang/String", "valueOf", "(J)Ljava/lang/String;")
+    c.ldc_str("0").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_long(-(1 << 63)).invokestatic("java/lang/String", "valueOf", "(J)Ljava/lang/String;")
+    c.ldc_str("-9223372036854775808").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.ldc_long((1 << 63) - 1).invokestatic("java/lang/String", "valueOf", "(J)Ljava/lang/String;")
+    c.ldc_str("9223372036854775807").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringOpsTest", "()I", 6, 0, c)
+
+    # 7. stringOpsNullCaught()I: bitmask 7 (NPE on indexOf/startsWith/endsWith null arg)
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+    c.label("s0_s").ldc_str("abc").op(OP_ACONST_NULL).invokevirtual("java/lang/String", "indexOf", "(Ljava/lang/String;)I").op(OP_POP).label("s0_e").branch(OP_GOTO, "s1_s")
+    c.label("s0_h").op(OP_POP).op(OP_ILOAD_0).iconst(1).op(OP_IOR).op(OP_ISTORE_0)
+    c.catch("s0_s", "s0_e", "s0_h", "java/lang/NullPointerException")
+    c.label("s1_s").ldc_str("abc").op(OP_ACONST_NULL).invokevirtual("java/lang/String", "startsWith", "(Ljava/lang/String;)Z").op(OP_POP).label("s1_e").branch(OP_GOTO, "s2_s")
+    c.label("s1_h").op(OP_POP).op(OP_ILOAD_0).iconst(2).op(OP_IOR).op(OP_ISTORE_0)
+    c.catch("s1_s", "s1_e", "s1_h", "java/lang/NullPointerException")
+    c.label("s2_s").ldc_str("abc").op(OP_ACONST_NULL).invokevirtual("java/lang/String", "endsWith", "(Ljava/lang/String;)Z").op(OP_POP).label("s2_e").branch(OP_GOTO, "done")
+    c.label("s2_h").op(OP_POP).op(OP_ILOAD_0).iconst(4).op(OP_IOR).op(OP_ISTORE_0)
+    c.catch("s2_s", "s2_e", "s2_h", "java/lang/NullPointerException")
+    c.label("done").op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringOpsNullCaught", "()I", 4, 1, c)
+
+    # 8. stringBuilderW5Test()I: append(J), append(C) incl. MUTF-8 null/BMP, bounded OOM.
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.op(OP_LCONST_0).invokevirtual("java/lang/StringBuilder", "append", "(J)Ljava/lang/StringBuilder;")
+    c.iconst(ord(' ')).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+    c.ldc_long(-(1 << 63)).invokevirtual("java/lang/StringBuilder", "append", "(J)Ljava/lang/StringBuilder;")
+    c.iconst(ord(' ')).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+    c.ldc_long((1 << 63) - 1).invokevirtual("java/lang/StringBuilder", "append", "(J)Ljava/lang/StringBuilder;")
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
+    c.ldc_str("0 -9223372036854775808 9223372036854775807")
+    c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    # append(C) round-trip: ASCII + 2-byte + 3-byte + MUTF-8 NUL
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.iconst(ord('A')).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+    c.iconst(0x00E9).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+    c.iconst(0x4E2D).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+    c.iconst(0).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;")
+    c.invokevirtual("java/lang/StringBuilder", "toString", "()Ljava/lang/String;").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/String", "length", "()I").iconst(4).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(0).invokevirtual("java/lang/String", "charAt", "(I)C").iconst(ord('A')).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(1).invokevirtual("java/lang/String", "charAt", "(I)C").iconst(0x00E9).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(2).invokevirtual("java/lang/String", "charAt", "(I)C").iconst(0x4E2D).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(3).invokevirtual("java/lang/String", "charAt", "(I)C").branch(OP_IFNE, "fail")
+    c.op(OP_ALOAD_0).iconst(0).invokevirtual("java/lang/String", "indexOf", "(I)I").iconst(3).branch(OP_IF_ICMPNE, "fail")
+    # Overflow test: fill to 4096 bytes then append(J) and append(C) must throw OOM
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V").op(OP_ASTORE_1)
+    c.iconst(0).op(OP_ISTORE_2)
+    c.label("fill")
+    c.op(OP_ILOAD_2).iconst(64).branch(OP_IF_ICMPGE, "fill_done")
+    c.op(OP_ALOAD_1).ldc_str("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")
+    c.invokevirtual("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;").op(OP_POP)
+    c.iinc(2, 1).branch(OP_GOTO, "fill")
+    c.label("fill_done")
+    c.iconst(0).op(OP_ISTORE_3)
+    c.label("ov0_s").op(OP_ALOAD_1).op(OP_LCONST_0).invokevirtual("java/lang/StringBuilder", "append", "(J)Ljava/lang/StringBuilder;").op(OP_POP).label("ov0_e").branch(OP_GOTO, "ov1_s")
+    c.label("ov0_h").op(OP_POP).op(OP_ILOAD_3).iconst(1).op(OP_IOR).op(OP_ISTORE_3)
+    c.catch("ov0_s", "ov0_e", "ov0_h", "java/lang/OutOfMemoryError")
+    c.label("ov1_s").op(OP_ALOAD_1).iconst(ord('x')).invokevirtual("java/lang/StringBuilder", "append", "(C)Ljava/lang/StringBuilder;").op(OP_POP).label("ov1_e").branch(OP_GOTO, "ov_done")
+    c.label("ov1_h").op(OP_POP).op(OP_ILOAD_3).iconst(2).op(OP_IOR).op(OP_ISTORE_3)
+    c.catch("ov1_s", "ov1_e", "ov1_h", "java/lang/OutOfMemoryError")
+    c.label("ov_done")
+    c.op(OP_ILOAD_3).iconst(3).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringBuilderW5Test", "()I", 6, 4, c)
+
+    # 9. multiNewArrayGcStress(I)I: repeatedly allocate 4x4 int[][] in tight arena.
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_1)  # i
+    c.iconst(0).op(OP_ISTORE_2)  # sum
+    c.label("loop")
+    c.op(OP_ILOAD_1).op(OP_ILOAD_0).branch(OP_IF_ICMPGE, "done")
+    c.iconst(4).iconst(4).multianewarray("[[I", 2).op(OP_ASTORE_3)
+    c.op(OP_ALOAD_3).iconst(0).op(OP_AALOAD).iconst(0).op(OP_ILOAD_1).op(OP_IASTORE)
+    c.op(OP_ALOAD_3).iconst(3).op(OP_AALOAD).iconst(3).iconst(1).op(OP_IASTORE)
+    c.op(OP_ILOAD_2)
+    c.op(OP_ALOAD_3).iconst(0).op(OP_AALOAD).iconst(0).op(OP_IALOAD).op(OP_IADD)
+    c.op(OP_ALOAD_3).iconst(3).op(OP_AALOAD).iconst(3).op(OP_IALOAD).op(OP_IADD)
+    c.op(OP_ISTORE_2)
+    c.iinc(1, 1).branch(OP_GOTO, "loop")
+    c.label("done").op(OP_ILOAD_2).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayGcStress", "(I)I", 6, 4, c)
+
+    return cb.build()
+
+
+def build_wave5_malformed_ops() -> bytes:
+    """Negative runtime tests for Wave 5 opcodes."""
+    cb = ClassBuilder("Wave5BadOps")
+
+    c = CodeBuilder(cb)
+    c.iconst(1).op(OP_LCONST_0).op(OP_DUP_X1).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "dupX1WithLong", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).op(OP_DUP_X1).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "dupX1Underflow", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(2).op(OP_LCONST_0).op(OP_DUP_X2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "dupX2LongTop", "()V", 6, 0, c)
+
+    c = CodeBuilder(cb)
+    c.op(OP_LCONST_0).iconst(1).iconst(2).op(OP_DUP_X2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "dupX2Cat1Cat1Long", "()V", 6, 0, c)
+
+    c = CodeBuilder(cb)
+    c.op(OP_LCONST_0).iconst(1).op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "pop2MismatchedPair", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.op(OP_LCONST_0).iconst(1).op(OP_LCMP).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "lcmpWithInt", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).multianewarray("[[I", 0).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayZeroDims", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(1).iconst(1).multianewarray("[[I", 3).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayTooManyDims", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).multianewarray("java/lang/String", 1).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayNonArrayDesc", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(1).multianewarray("[[Q", 2).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayBadDesc", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(1).multianewarray("[[LNoSuchCls;", 2).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayUnknownClass", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(1).multianewarray("[[J", 2).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayUnsupportedPrim", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).multianewarray("[[I", 2).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "multiNewArrayUnderflow", "()V", 4, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -2164,6 +2516,8 @@ def main() -> int:
         "Wave3BadOps": build_wave3_malformed_ops(),
         "Wave4Test": build_wave4_test(),
         "Wave4BadOps": build_wave4_malformed_ops(),
+        "Wave5Test": build_wave5_test(),
+        "Wave5BadOps": build_wave5_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }
