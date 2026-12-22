@@ -28,13 +28,16 @@
 static rbt_pal_tls_t g_main_tls;
 static rbt_pal_tls_t g_worker_tls;
 static rbt_pal_tls_t g_fault_tls;
+static rbt_pal_tls_t g_watch_tls;
 static rbt_pal_tls_t g_sync_tls;
 static _Alignas(16) uint8_t g_worker_stack[4096];
 static _Alignas(16) uint8_t g_fault_stack[4096];
+static _Alignas(16) uint8_t g_watch_stack[4096];
 static _Alignas(16) uint8_t g_sync_stack[4096];
 
 static uint32_t g_futex_word;
 static uint32_t g_fault_done_futex;
+static uint32_t g_watch_done_futex;
 static pal_mutex_t g_sync_mutex = PAL_MUTEX_INITIALIZER;
 static pal_cond_t g_sync_cond = PAL_COND_INITIALIZER;
 static pal_event_t g_manual_event = PAL_EVENT_INITIALIZER(1);
@@ -44,9 +47,12 @@ static uint32_t g_test_tls_slot = PAL_TLS_INVALID_INDEX;
 static volatile uint32_t g_worker_tls_ok;
 static volatile uint32_t g_sync_tls_ok;
 static volatile uint32_t g_fault_recovered;
+static volatile uint32_t g_watch_recovered;
+static volatile uint64_t g_dirty_cards;
 static volatile uint64_t g_last_fault_va;
 static volatile uint64_t g_last_fault_err;
 static void *volatile g_guard_page;
+static void *volatile g_watch_page;
 
 /* Real SHA-256 first-128-bit prefixes for the two provisioned Packages/1 assets. */
 #define PKG_HELLO_HASH_HI   0xF694CE8DD5ED3057ULL  /* sha256("from-packages-1") */
@@ -57,22 +63,41 @@ static void *volatile g_guard_page;
 #define PKG_BOGUS_HASH_LO   0x0123456789ABCDEFULL
 
 /* Called by fault_upcall_trampoline with (rdi = fault_va, rsi = error_code)
- * under an aligned SysV stack frame. Restores the guard page to READWRITE,
- * wakes the main thread, and exits the faulting thread deterministically
- * (UmSandbox upcalls are register-redirects, not C call frames).
+ * under an aligned SysV stack frame. Handles both:
+ *   - NoAccess guard-page #PF: restores READWRITE and wakes g_fault_done_futex.
+ *   - ReadOnly write-watch #PF (P=1, W=1): records the 512-byte dirty card bit
+ *     in g_dirty_cards, restores READWRITE, and wakes g_watch_done_futex.
+ * Exits the faulting thread deterministically (UmSandbox upcalls are one-way
+ * register-redirects, not C call frames; EXIT_THREAD clears InFaultUpcall).
  */
 void __attribute__((used)) fault_upcall_c(uint64_t fault_va, uint64_t error_code) {
     g_last_fault_va = fault_va;
     g_last_fault_err = error_code;
 
     void *page = (void *)(uintptr_t)(fault_va & ~0xFFFULL);
-    if (page == g_guard_page &&
-        rbt_pal_protect_pages(page, 1, RBT_PROT_READWRITE) == 0) {
-        __atomic_store_n(&g_fault_recovered, 1U, __ATOMIC_RELEASE);
+    if (g_guard_page != NULL && page == g_guard_page) {
+        if (rbt_pal_protect_pages(page, 1, RBT_PROT_READWRITE) == 0) {
+            __atomic_store_n(&g_fault_recovered, 1U, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g_fault_done_futex, 1U, __ATOMIC_RELEASE);
+        (void)rbt_pal_futex_wake(&g_fault_done_futex, 1U);
+        rbt_pal_exit_thread(0);
+    }
+    if (g_watch_page != NULL && page == g_watch_page && (error_code & 3ULL) == 3ULL) {
+        uint64_t card_bit = ((fault_va - (uint64_t)(uintptr_t)g_watch_page) >> 9) & 63ULL;
+        if (rbt_pal_protect_pages(page, 1, RBT_PROT_READWRITE) == 0) {
+            __atomic_fetch_or(&g_dirty_cards, 1ULL << card_bit, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_watch_recovered, 1U, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g_watch_done_futex, 1U, __ATOMIC_RELEASE);
+        (void)rbt_pal_futex_wake(&g_watch_done_futex, 1U);
+        rbt_pal_exit_thread(0);
     }
 
     __atomic_store_n(&g_fault_done_futex, 1U, __ATOMIC_RELEASE);
     (void)rbt_pal_futex_wake(&g_fault_done_futex, 1U);
+    __atomic_store_n(&g_watch_done_futex, 1U, __ATOMIC_RELEASE);
+    (void)rbt_pal_futex_wake(&g_watch_done_futex, 1U);
     rbt_pal_exit_thread(0);
 }
 
@@ -119,6 +144,21 @@ static void fault_thread_entry(uint64_t guard_va) {
     (void)*p;
     /* Upcall exits this thread directly; reaching here means #PF never fired. */
     rbt_pal_exit_thread(21);
+}
+
+static void watch_thread_entry(uint64_t watch_va) {
+    if (rbt_pal_init_tls(&g_watch_tls) != RBT_OK) {
+        __atomic_store_n(&g_watch_done_futex, 1U, __ATOMIC_RELEASE);
+        (void)rbt_pal_futex_wake(&g_watch_done_futex, 1U);
+        rbt_pal_exit_thread(40);
+    }
+    /* Deliberately write to a present ReadOnly page to trigger write-watch #PF. */
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)watch_va;
+    *p = 0xA55A1234U;
+    /* Upcall exits this thread directly; reaching here means #PF never fired. */
+    __atomic_store_n(&g_watch_done_futex, 1U, __ATOMIC_RELEASE);
+    (void)rbt_pal_futex_wake(&g_watch_done_futex, 1U);
+    rbt_pal_exit_thread(41);
 }
 
 static void sync_worker_entry(uint64_t arg0) {
@@ -282,6 +322,59 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     if (rbt_pal_free_pages(guard, 1) != 0) {
         rbt_pal_exit(22);
     }
+    g_guard_page = NULL;
+
+    /* 6b. Write-watch dirty-card barrier: RW -> RO -> write #PF -> record card & restore RW -> verify. */
+    void *watch = rbt_pal_alloc_pages(0, 1, RBT_PROT_READWRITE);
+    if (watch == NULL) {
+        rbt_pal_exit(104);
+    }
+    volatile uint32_t *ww_base = (volatile uint32_t *)watch;
+    volatile uint32_t *ww_card1 = (volatile uint32_t *)((uint8_t *)watch + 512U);
+    *ww_base = 0x55667788U;
+    *ww_card1 = 0x11223344U;
+    g_watch_page = watch;
+    __atomic_store_n(&g_dirty_cards, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_watch_done_futex, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_watch_recovered, 0U, __ATOMIC_RELEASE);
+    g_last_fault_va = 0ULL;
+    g_last_fault_err = 0ULL;
+    if (rbt_pal_protect_pages(watch, 1, RBT_PROT_READONLY) != 0) {
+        rbt_pal_exit(105);
+    }
+    void *watch_sp = &g_watch_stack[sizeof(g_watch_stack) - 16];
+    int64_t wtid = rbt_pal_spawn_thread(
+        watch_thread_entry,
+        watch_sp,
+        (uint64_t)(uintptr_t)ww_card1);
+    if (wtid < 0) {
+        rbt_pal_exit(106);
+    }
+    while (__atomic_load_n(&g_watch_done_futex, __ATOMIC_ACQUIRE) == 0U) {
+        if (rbt_pal_futex_wait(&g_watch_done_futex, 0U, 0) < 0 && *rbt_pal_errno() != RBT_EAGAIN) {
+            rbt_pal_exit(107);
+        }
+    }
+    if (__atomic_load_n(&g_watch_recovered, __ATOMIC_ACQUIRE) != 1U ||
+        g_last_fault_va != (uint64_t)(uintptr_t)ww_card1 ||
+        (g_last_fault_err & 3ULL) != 3ULL ||
+        __atomic_load_n(&g_dirty_cards, __ATOMIC_ACQUIRE) != (1ULL << 1)) {
+        rbt_pal_exit(108);
+    }
+    /* Confirm trapping write did not bypass RO protection, then replay write on restored RW page. */
+    if (*ww_card1 != 0x11223344U || *ww_base != 0x55667788U) {
+        rbt_pal_exit(109);
+    }
+    *ww_card1 = 0xA55A1234U;
+    if (*ww_card1 != 0xA55A1234U ||
+        *ww_base != 0x55667788U ||
+        __atomic_load_n(&g_dirty_cards, __ATOMIC_ACQUIRE) != (1ULL << 1)) {
+        rbt_pal_exit(110);
+    }
+    if (rbt_pal_free_pages(watch, 1) != 0) {
+        rbt_pal_exit(111);
+    }
+    g_watch_page = NULL;
 
     /* 7. Multi-asset Packages/1 hash lookup (hello.txt + config.txt), unknown hash, wrong cap. */
     uint64_t asset_size = 0;
