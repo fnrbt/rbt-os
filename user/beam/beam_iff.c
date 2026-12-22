@@ -5,6 +5,10 @@
  */
 #include "beam.h"
 
+static inline uint16_t read_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
 static inline uint32_t read_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) |
            ((uint32_t)p[1] << 16) |
@@ -124,8 +128,13 @@ int beam_decode_operand(const uint8_t *buf, size_t len, size_t *pos, beam_operan
     return BEAM_OK;
 }
 
-static int skip_ext_list(const uint8_t *code, size_t code_len, size_t *pos, int64_t count) {
-    if (count < 0 || (uint64_t)count > 64ULL) {
+static int skip_ext_list(const uint8_t *code, size_t code_len, size_t *pos, int64_t count,
+                         int32_t *max_lit_idx, int is_select, int is_tuple_arity,
+                         uint32_t lbl_count) {
+    if (count < 0 || (uint64_t)count > (BEAM_SELECT_MAX_PAIRS * 2ULL)) {
+        return BEAM_ERR_BAD_OPERAND;
+    }
+    if (is_select && (count & 1) != 0) {
         return BEAM_ERR_BAD_OPERAND;
     }
     for (int64_t i = 0; i < count; i++) {
@@ -136,6 +145,22 @@ static int skip_ext_list(const uint8_t *code, size_t code_len, size_t *pos, int6
         }
         if (elem.tag == BEAM_TAG_Z && elem.z_subtag == BEAM_Z_LIST) {
             return BEAM_ERR_BAD_OPERAND;
+        }
+        if (is_select && (i & 1) != 0) {
+            if (elem.tag != BEAM_TAG_F || elem.val < 1 || (uint32_t)elem.val > lbl_count) {
+                return BEAM_ERR_BAD_LABEL;
+            }
+        } else if (is_tuple_arity && (i & 1) == 0) {
+            if (elem.tag != BEAM_TAG_U || elem.val < 0) {
+                return BEAM_ERR_BAD_OPERAND;
+            }
+        } else if (elem.tag == BEAM_TAG_Z && elem.z_subtag == BEAM_Z_LITERAL) {
+            if (elem.val < 0 || elem.val >= (int64_t)BEAM_MAX_LITERALS) {
+                return BEAM_ERR_BAD_OPERAND;
+            }
+            if ((int32_t)elem.val > *max_lit_idx) {
+                *max_lit_idx = (int32_t)elem.val;
+            }
         }
     }
     return BEAM_OK;
@@ -194,6 +219,8 @@ static int opcode_arity(uint8_t op) {
     case BEAM_OP_IS_EQ_EXACT:
     case BEAM_OP_IS_NE_EXACT:
     case BEAM_OP_TEST_ARITY:
+    case BEAM_OP_SELECT_VAL:
+    case BEAM_OP_SELECT_TUPLE_ARITY:
     case BEAM_OP_GET_LIST:
     case BEAM_OP_GET_TUPLE_ELEMENT:
     case BEAM_OP_PUT_LIST:
@@ -303,13 +330,191 @@ static int parse_expt_chunk(const uint8_t *data, size_t len, beam_module_t *mod)
     return BEAM_OK;
 }
 
+static int etf_validate_term(const uint8_t *buf, size_t len, size_t *pos, uint32_t depth) {
+    if (depth > BEAM_COPY_MAX_DEPTH) {
+        return BEAM_ERR_OVERFLOW;
+    }
+    if (*pos >= len) {
+        return BEAM_ERR_TRUNCATED;
+    }
+    uint8_t tag = buf[(*pos)++];
+    switch (tag) {
+    case 97U: /* SMALL_INTEGER_EXT */
+        if (len - *pos < 1U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        *pos += 1U;
+        return BEAM_OK;
+
+    case 98U: /* INTEGER_EXT */
+        if (len - *pos < 4U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        *pos += 4U;
+        return BEAM_OK;
+
+    case 100U: /* ATOM_EXT */
+    case 118U: /* ATOM_UTF8_EXT */ {
+        if (len - *pos < 2U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        uint16_t alen = read_be16(buf + *pos);
+        *pos += 2U;
+        if (alen > BEAM_MAX_ATOM_LEN) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        if (len - *pos < alen) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        *pos += alen;
+        return BEAM_OK;
+    }
+
+    case 115U: /* SMALL_ATOM_EXT */
+    case 119U: /* SMALL_ATOM_UTF8_EXT */ {
+        if (len - *pos < 1U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        uint8_t alen = buf[(*pos)++];
+        if (alen > BEAM_MAX_ATOM_LEN) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        if (len - *pos < alen) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        *pos += alen;
+        return BEAM_OK;
+    }
+
+    case 104U: /* SMALL_TUPLE_EXT */ {
+        if (len - *pos < 1U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        uint32_t ar = buf[(*pos)++];
+        if (ar > BEAM_MAX_LIT_WORDS) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        for (uint32_t i = 0; i < ar; i++) {
+            int rc = etf_validate_term(buf, len, pos, depth + 1U);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+        }
+        return BEAM_OK;
+    }
+
+    case 105U: /* LARGE_TUPLE_EXT */ {
+        if (len - *pos < 4U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        uint32_t ar = read_be32(buf + *pos);
+        *pos += 4U;
+        if (ar > BEAM_MAX_LIT_WORDS) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        for (uint32_t i = 0; i < ar; i++) {
+            int rc = etf_validate_term(buf, len, pos, depth + 1U);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+        }
+        return BEAM_OK;
+    }
+
+    case 106U: /* NIL_EXT */
+        return BEAM_OK;
+
+    case 107U: /* STRING_EXT */ {
+        if (len - *pos < 2U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        uint16_t slen = read_be16(buf + *pos);
+        *pos += 2U;
+        if (len - *pos < slen) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        *pos += slen;
+        return BEAM_OK;
+    }
+
+    case 108U: /* LIST_EXT */ {
+        if (len - *pos < 4U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        uint32_t llen = read_be32(buf + *pos);
+        *pos += 4U;
+        if (llen > BEAM_MAX_LIT_WORDS) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        for (uint32_t i = 0; i < llen; i++) {
+            int rc = etf_validate_term(buf, len, pos, depth + 1U);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+        }
+        return etf_validate_term(buf, len, pos, depth + 1U);
+    }
+
+    case 109U: /* BINARY_EXT */ {
+        if (len - *pos < 4U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        uint32_t blen = read_be32(buf + *pos);
+        *pos += 4U;
+        if (blen > BEAM_MAX_LIT_BYTES) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        if (len - *pos < blen) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        *pos += blen;
+        return BEAM_OK;
+    }
+
+    case 110U: /* SMALL_BIG_EXT */ {
+        if (len - *pos < 2U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        uint8_t n = buf[(*pos)++];
+        uint8_t sign = buf[(*pos)++];
+        if (sign > 1U) {
+            return BEAM_ERR_BAD_CHUNK;
+        }
+        if (n > 8U) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        if (len - *pos < n) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        /* Bound magnitude so value fits signed 61-bit small integer. */
+        uint64_t mag = 0;
+        for (uint8_t i = 0; i < n; i++) {
+            mag |= ((uint64_t)buf[*pos + i]) << (i * 8U);
+        }
+        uint64_t lim = sign ? (1ULL << 60) : ((1ULL << 60) - 1ULL);
+        if (mag > lim) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        *pos += n;
+        return BEAM_OK;
+    }
+
+    default:
+        return BEAM_ERR_UNSUPPORTED;
+    }
+}
+
 static int parse_litt_chunk(const uint8_t *data, size_t len, beam_module_t *mod) {
     if (len < 4U) {
         return BEAM_ERR_TRUNCATED;
     }
     uint32_t uncomp_size = read_be32(data);
     if (uncomp_size != 0U) {
-        /* Compressed zlib LitT is intentionally rejected in freestanding W1. */
+        if (uncomp_size > BEAM_MAX_LITT_INFLATE_BYTES) {
+            /* Exceeds freestanding LitT inflate cap. */
+            return BEAM_ERR_OVERFLOW;
+        }
+        /* Compressed zlib LitT is unsupported in freestanding W2. */
         return BEAM_ERR_UNSUPPORTED;
     }
     if (len < 8U) {
@@ -328,8 +533,24 @@ static int parse_litt_chunk(const uint8_t *data, size_t len, beam_module_t *mod)
         }
         uint32_t item_len = read_be32(data + pos);
         pos += 4U;
+        if (item_len == 0U || item_len > BEAM_MAX_LIT_BYTES) {
+            return BEAM_ERR_BAD_CHUNK;
+        }
         if (len - pos < item_len) {
             return BEAM_ERR_TRUNCATED;
+        }
+        /* Validate standard OTP ETF header (131) and bounded payload. */
+        const uint8_t *item = data + pos;
+        if (item[0] != 131U) {
+            return BEAM_ERR_BAD_CHUNK;
+        }
+        size_t epos = 1U;
+        int rc = etf_validate_term(item, item_len, &epos, 0U);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        if (epos != item_len) {
+            return BEAM_ERR_BAD_CHUNK;
         }
         mod->lit_off[i] = (uint32_t)pos;
         mod->lit_len[i] = item_len;
@@ -340,7 +561,8 @@ static int parse_litt_chunk(const uint8_t *data, size_t len, beam_module_t *mod)
 }
 
 static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
-                            uint8_t label_seen[BEAM_MAX_LABELS + 1U]) {
+                            uint8_t label_seen[BEAM_MAX_LABELS + 1U],
+                            int32_t *out_max_lit_idx) {
     if (len < 20U) {
         return BEAM_ERR_TRUNCATED;
     }
@@ -373,10 +595,13 @@ static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
     mod->code = data + code_start;
     mod->code_len = len - code_start;
 
-    /* Pre-scan and validate every instruction & index every label offset. */
+    /* Pre-scan and validate every instruction, index labels and func_info entries. */
     size_t pos = 0;
     int saw_end = 0;
+    int32_t max_lit_idx = -1;
+    mod->func_count = 0U;
     while (pos < mod->code_len) {
+        uint32_t ins_off = (uint32_t)pos;
         uint8_t op = mod->code[pos++];
         int arity = opcode_arity(op);
         if (arity < 0) {
@@ -404,6 +629,29 @@ static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
             saw_end = 1;
             break;
         }
+        if (op == BEAM_OP_FUNC_INFO) {
+            beam_operand_t m_op, f_op, a_op;
+            int rc = beam_decode_operand(mod->code, mod->code_len, &pos, &m_op);
+            if (rc != BEAM_OK) return rc;
+            rc = beam_decode_operand(mod->code, mod->code_len, &pos, &f_op);
+            if (rc != BEAM_OK) return rc;
+            rc = beam_decode_operand(mod->code, mod->code_len, &pos, &a_op);
+            if (rc != BEAM_OK) return rc;
+            if (m_op.tag != BEAM_TAG_A || m_op.val < 1 ||
+                f_op.tag != BEAM_TAG_A || f_op.val < 1 ||
+                a_op.tag != BEAM_TAG_U || a_op.val < 0 || a_op.val > (int64_t)BEAM_NUM_X_REGS) {
+                return BEAM_ERR_BAD_OPERAND;
+            }
+            if (mod->func_count >= BEAM_MAX_FUNCS) {
+                return BEAM_ERR_OVERFLOW;
+            }
+            beam_func_entry_t *fe = &mod->funcs[mod->func_count++];
+            fe->start_off = ins_off;
+            fe->mod_atom = (uint32_t)m_op.val;
+            fe->fun_atom = (uint32_t)f_op.val;
+            fe->arity = (uint32_t)a_op.val;
+            continue;
+        }
         for (int a = 0; a < arity; a++) {
             beam_operand_t operand;
             int rc = beam_decode_operand(mod->code, mod->code_len, &pos, &operand);
@@ -414,12 +662,35 @@ static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
                 if (operand.tag != BEAM_TAG_Z || operand.z_subtag != BEAM_Z_LIST) {
                     return BEAM_ERR_BAD_OPERAND;
                 }
-                rc = skip_ext_list(mod->code, mod->code_len, &pos, operand.val);
+                rc = skip_ext_list(mod->code, mod->code_len, &pos, operand.val,
+                                   &max_lit_idx, 0, 0, lbl_count);
+                if (rc != BEAM_OK) {
+                    return rc;
+                }
+            } else if ((op == BEAM_OP_SELECT_VAL || op == BEAM_OP_SELECT_TUPLE_ARITY) && a == 1) {
+                if (operand.tag != BEAM_TAG_F || operand.val < 1 ||
+                    (uint32_t)operand.val > lbl_count) {
+                    return BEAM_ERR_BAD_LABEL;
+                }
+            } else if ((op == BEAM_OP_SELECT_VAL || op == BEAM_OP_SELECT_TUPLE_ARITY) && a == 2) {
+                if (operand.tag != BEAM_TAG_Z || operand.z_subtag != BEAM_Z_LIST) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                rc = skip_ext_list(mod->code, mod->code_len, &pos, operand.val,
+                                   &max_lit_idx, 1,
+                                   (op == BEAM_OP_SELECT_TUPLE_ARITY), lbl_count);
                 if (rc != BEAM_OK) {
                     return rc;
                 }
             } else if (operand.tag == BEAM_TAG_Z && operand.z_subtag == BEAM_Z_LIST) {
                 return BEAM_ERR_BAD_OPERAND;
+            } else if (operand.tag == BEAM_TAG_Z && operand.z_subtag == BEAM_Z_LITERAL) {
+                if (operand.val < 0 || operand.val >= (int64_t)BEAM_MAX_LITERALS) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                if ((int32_t)operand.val > max_lit_idx) {
+                    max_lit_idx = (int32_t)operand.val;
+                }
             }
         }
     }
@@ -427,6 +698,7 @@ static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
     if (!saw_end) {
         return BEAM_ERR_BAD_CODE;
     }
+    *out_max_lit_idx = max_lit_idx;
     return BEAM_OK;
 }
 
@@ -460,6 +732,8 @@ int beam_iff_parse(const uint8_t *data, size_t len, beam_module_t *mod) {
     int saw_code = 0;
     int saw_impt = 0;
     int saw_expt = 0;
+    int saw_litt = 0;
+    int32_t max_lit_idx = -1;
     uint8_t label_seen[BEAM_MAX_LABELS + 1U];
     beam_zero(label_seen, sizeof(label_seen));
 
@@ -492,7 +766,7 @@ int beam_iff_parse(const uint8_t *data, size_t len, beam_module_t *mod) {
             if (saw_code) {
                 return BEAM_ERR_BAD_CHUNK;
             }
-            rc = parse_code_chunk(cdata, clen, mod, label_seen);
+            rc = parse_code_chunk(cdata, clen, mod, label_seen, &max_lit_idx);
             saw_code = 1;
         } else if (id_eq(cid, "StrT")) {
             mod->strt = cdata;
@@ -510,7 +784,11 @@ int beam_iff_parse(const uint8_t *data, size_t len, beam_module_t *mod) {
             rc = parse_expt_chunk(cdata, clen, mod);
             saw_expt = 1;
         } else if (id_eq(cid, "LitT")) {
+            if (saw_litt) {
+                return BEAM_ERR_BAD_CHUNK;
+            }
             rc = parse_litt_chunk(cdata, clen, mod);
+            saw_litt = 1;
         } else {
             /* Standard IFF allows unknown informational chunks (LocT, Attr, etc.). */
             rc = BEAM_OK;
@@ -553,6 +831,19 @@ int beam_iff_parse(const uint8_t *data, size_t len, beam_module_t *mod) {
         if (lbl < 1U || lbl > mod->label_count || !label_seen[lbl]) {
             return BEAM_ERR_BAD_LABEL;
         }
+    }
+
+    /* Cross-validate func_info atom indices. */
+    for (uint32_t i = 0; i < mod->func_count; i++) {
+        if (mod->funcs[i].mod_atom < 1U || mod->funcs[i].mod_atom > mod->atom_count ||
+            mod->funcs[i].fun_atom < 1U || mod->funcs[i].fun_atom > mod->atom_count) {
+            return BEAM_ERR_BAD_CHUNK;
+        }
+    }
+
+    /* Cross-validate literal indices referenced by z=4 operands. */
+    if (max_lit_idx >= 0 && (!saw_litt || (uint32_t)max_lit_idx >= mod->lit_count)) {
+        return BEAM_ERR_BAD_OPERAND;
     }
 
     mod->raw = data;

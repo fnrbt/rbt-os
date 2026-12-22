@@ -68,6 +68,8 @@ OP_IS_LIST = 55
 OP_IS_NONEMPTY_LIST = 56
 OP_IS_TUPLE = 57
 OP_TEST_ARITY = 58
+OP_SELECT_VAL = 59
+OP_SELECT_TUPLE_ARITY = 60
 OP_JUMP = 61
 OP_MOVE = 64
 OP_GET_LIST = 65
@@ -152,6 +154,60 @@ def NIL() -> Op:
     return Op(enc_unsigned(TAG_A, 0))
 
 
+def LIT(idx: int) -> Op:
+    return Op(bytes([(Z_LITERAL << 4) | TAG_Z]) + enc_unsigned(TAG_U, idx))
+
+
+class AtomRef:
+    """Marks a string as an Erlang atom inside an ETF literal."""
+    def __init__(self, name: str):
+        self.name = name
+
+
+def etf_encode_term(val: object) -> bytes:
+    """Encode a Python value into standard OTP External Term Format (without 131 header)."""
+    if isinstance(val, AtomRef):
+        raw = val.name.encode("utf-8")
+        if len(raw) > 255:
+            raise ValueError(f"Atom too long: {val.name}")
+        return bytes([119, len(raw)]) + raw
+    if isinstance(val, bool):
+        s = b"true" if val else b"false"
+        return bytes([119, len(s)]) + s
+    if isinstance(val, int):
+        if 0 <= val <= 255:
+            return bytes([97, val])
+        if -(1 << 31) <= val <= (1 << 31) - 1:
+            return bytes([98]) + struct.pack(">i", val)
+        sign = 1 if val < 0 else 0
+        mag = abs(val)
+        nbytes = (mag.bit_length() + 7) // 8
+        return bytes([110, nbytes, sign]) + mag.to_bytes(nbytes, "little")
+    if isinstance(val, bytes):
+        return bytes([109]) + struct.pack(">I", len(val)) + val
+    if isinstance(val, tuple):
+        if len(val) <= 255:
+            out = bytearray([104, len(val)])
+        else:
+            out = bytearray([105]) + struct.pack(">I", len(val))
+        for elem in val:
+            out.extend(etf_encode_term(elem))
+        return bytes(out)
+    if isinstance(val, list):
+        if not val:
+            return bytes([106])
+        out = bytearray([108]) + struct.pack(">I", len(val))
+        for elem in val:
+            out.extend(etf_encode_term(elem))
+        out.append(106)
+        return bytes(out)
+    raise TypeError(f"Unsupported ETF literal type: {type(val)!r}")
+
+
+def etf_encode(val: object) -> bytes:
+    return b"\x83" + etf_encode_term(val)
+
+
 class BeamBuilder:
     """Builds a real standard FOR1/BEAM IFF file."""
 
@@ -162,6 +218,7 @@ class BeamBuilder:
         self.imports: List[Tuple[int, int, int]] = []
         self.import_map: dict[Tuple[str, str, int], int] = {}
         self.exports: List[Tuple[int, int, int]] = []
+        self.literals: List[bytes] = []
         self.code = bytearray()
         self.max_opcode = 0
         self.max_label = 0
@@ -169,6 +226,15 @@ class BeamBuilder:
         self.strt = b""
         # Module name is always atom 1 in BEAM.
         self.atom(module_name)
+
+    def lit(self, val: object) -> Op:
+        raw = etf_encode(val)
+        for i, existing in enumerate(self.literals):
+            if existing == raw:
+                return LIT(i)
+        idx = len(self.literals)
+        self.literals.append(raw)
+        return LIT(idx)
 
     def atom(self, name: str) -> int:
         if name in self.atom_map:
@@ -250,6 +316,12 @@ class BeamBuilder:
     def allocate(self, need: int, live: int) -> None:
         self.emit(OP_ALLOCATE, U(need), U(live))
 
+    def allocate_heap(self, need: int, heap_need: int, live: int) -> None:
+        self.emit(OP_ALLOCATE_HEAP, U(need), U(heap_need), U(live))
+
+    def test_heap(self, need: int, live: int) -> None:
+        self.emit(OP_TEST_HEAP, U(need), U(live))
+
     def deallocate(self, n: int) -> None:
         self.emit(OP_DEALLOCATE, U(n))
 
@@ -294,6 +366,20 @@ class BeamBuilder:
 
     def test_arity(self, fail: int, a: Op, arity: int) -> None:
         self.emit(OP_TEST_ARITY, F(fail), a, U(arity))
+
+    def select_val(self, src: Op, fail: int, pairs: List[Tuple[Op, int]]) -> None:
+        flat: List[Op] = []
+        for val, lbl in pairs:
+            flat.append(val)
+            flat.append(F(lbl))
+        self.emit(OP_SELECT_VAL, src, F(fail), flat)
+
+    def select_tuple_arity(self, src: Op, fail: int, pairs: List[Tuple[int, int]]) -> None:
+        flat: List[Op] = []
+        for arity, lbl in pairs:
+            flat.append(U(arity))
+            flat.append(F(lbl))
+        self.emit(OP_SELECT_TUPLE_ARITY, src, F(fail), flat)
 
     def jump(self, lbl: int) -> None:
         self.emit(OP_JUMP, F(lbl))
@@ -351,6 +437,12 @@ class BeamBuilder:
         body.extend(self._chunk(b"StrT", self.strt))
         body.extend(self._chunk(b"ImpT", bytes(impt)))
         body.extend(self._chunk(b"ExpT", bytes(expt)))
+        if self.literals:
+            litt = bytearray(struct.pack(">II", 0, len(self.literals)))
+            for raw in self.literals:
+                litt.extend(struct.pack(">I", len(raw)))
+                litt.extend(raw)
+            body.extend(self._chunk(b"LitT", bytes(litt)))
 
         return b"FOR1" + struct.pack(">I", len(body)) + bytes(body)
 
@@ -944,11 +1036,362 @@ def build_caps() -> bytes:
     return b.build()
 
 
+def build_w2_features() -> bytes:
+    """Wave 2 feature fixture: LitT (z=4), select_val, select_tuple_arity,
+    func_info MFA stack trace, and full 128-bit rbt_cap:pkg_open_bin/1.
+    """
+    b = BeamBuilder("w2_features")
+    b.export("main", 0, 2)
+    b.export("dispatch_atom", 1, 20)
+    b.export("dispatch_tuple", 1, 30)
+    b.export("crash_trace", 0, 40)
+    b.export("outer", 1, 50)
+    b.export("inner", 1, 60)
+    b.export("pkg_bin_ok", 0, 70)
+    b.export("pkg_bin_bad_len", 0, 80)
+
+    cfg_lit = b.lit((AtomRef("cfg"), 42, [1, 2]))
+    hash16_ok = b.lit(bytes.fromhex("F123456789ABCDEFFEDCBA9876543210"))
+    hash15_bad = b.lit(bytes.fromhex("0102030405060708090A0B0C0D0E0F"))
+    neg_big_lit = b.lit(-5000000000)
+
+    # main/0: combines LitT literal loads, select_val (atom, int, literal tuple),
+    # and select_tuple_arity -> returns {ok, 1200}
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(2, 0)
+
+    # Load literal tuple {cfg, 42, [1, 2]} into X0, check select_val against literal
+    b.move(cfg_lit, X(0))
+    b.select_val(X(0), 99, [(cfg_lit, 3)])
+    b.label(3)
+    b.get_tuple_element(X(0), 1, Y(0))         # Y0 = 42
+
+    # Check negative 64-bit-range literal via SMALL_BIG_EXT / INTEGER_EXT
+    b.move(neg_big_lit, X(1))
+    b.gc_bif2(99, 2, "erlang", "+", X(1), I(5000000008), X(1))  # X1 = 8
+    b.gc_bif2(99, 2, "erlang", "+", Y(0), X(1), Y(0))           # Y0 = 50
+
+    # dispatch_atom(alpha -> 10, beta -> 20, gamma -> 30, other -> 0)
+    b.move(b.A("beta"), X(0))
+    b.call(1, 20)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))           # Y0 = 70
+
+    b.move(b.A("gamma"), X(0))
+    b.call(1, 20)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))           # Y0 = 100
+
+    b.move(b.A("other"), X(0))
+    b.call(1, 20)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))           # Y0 = 100
+
+    # select_val on integer
+    b.move(I(200), X(0))
+    b.select_val(X(0), 99, [(I(100), 4), (I(200), 5)])
+    b.label(4)
+    b.move(I(1), X(0))
+    b.jump(6)
+    b.label(5)
+    b.move(I(1000), X(0))
+    b.label(6)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))           # Y0 = 1100
+
+    # select_tuple_arity on 2-tuple (20), 3-tuple (30), 4-tuple (40), non-tuple (10)
+    b.put_tuple2(X(0), [b.A("a"), b.A("b")])
+    b.call(1, 30)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))           # Y0 = 1120
+
+    b.put_tuple2(X(0), [b.A("a"), b.A("b"), b.A("c")])
+    b.call(1, 30)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))           # Y0 = 1150
+
+    b.put_tuple2(X(0), [b.A("a"), b.A("b"), b.A("c"), b.A("d")])
+    b.call(1, 30)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))           # Y0 = 1190
+
+    b.move(b.A("not_a_tuple"), X(0))
+    b.call(1, 30)
+    b.gc_bif2(99, 1, "erlang", "+", Y(0), X(0), Y(0))           # Y0 = 1200
+
+    b.put_tuple2(X(0), [b.A("ok"), Y(0)])
+    b.deallocate(2)
+    b.ret()
+
+    # dispatch_atom/1
+    b.label(19)
+    b.func_info("dispatch_atom", 1)
+    b.label(20)
+    b.select_val(X(0), 24, [(b.A("alpha"), 21), (b.A("beta"), 22), (b.A("gamma"), 23)])
+    b.label(21)
+    b.move(I(10), X(0))
+    b.ret()
+    b.label(22)
+    b.move(I(20), X(0))
+    b.ret()
+    b.label(23)
+    b.move(I(30), X(0))
+    b.ret()
+    b.label(24)
+    b.move(I(0), X(0))
+    b.ret()
+
+    # dispatch_tuple/1
+    b.label(29)
+    b.func_info("dispatch_tuple", 1)
+    b.label(30)
+    b.select_tuple_arity(X(0), 34, [(2, 31), (3, 32), (4, 33)])
+    b.label(31)
+    b.move(I(20), X(0))
+    b.ret()
+    b.label(32)
+    b.move(I(30), X(0))
+    b.ret()
+    b.label(33)
+    b.move(I(40), X(0))
+    b.ret()
+    b.label(34)
+    b.move(I(10), X(0))
+    b.ret()
+
+    # crash_trace/0: spawns monitored outer(0) -> inner(0) -> func_info
+    # Returns the Reason field from {'DOWN', Ref, process, Pid, Reason}.
+    b.label(39)
+    b.func_info("crash_trace", 0)
+    b.label(40)
+    b.allocate(2, 0)
+    b.put_list(I(0), NIL(), X(2))
+    b.move(b.A("w2_features"), X(0))
+    b.move(b.A("outer"), X(1))
+    b.call_ext(3, "erlang", "spawn_monitor")
+    b.get_tuple_element(X(0), 0, Y(0))         # Pid
+    b.get_tuple_element(X(0), 1, Y(1))         # Ref
+    b.label(41)
+    b.loop_rec(43, X(0))
+    b.is_tuple(42, X(0))
+    b.test_arity(42, X(0), 5)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(42, X(1), b.A("DOWN"))
+    b.get_tuple_element(X(0), 1, X(1))
+    b.is_eq_exact(42, X(1), Y(1))
+    b.get_tuple_element(X(0), 4, X(0))         # Reason = {function_clause, [{w2_features, inner, 1}, {w2_features, outer, 1}]}
+    b.remove_message()
+    b.deallocate(2)
+    b.ret()
+    b.label(42)
+    b.loop_rec_end(41)
+    b.label(43)
+    b.wait(41)
+
+    # outer/1: non-tail call to inner/1 so outer/1 stays on CP stack
+    b.label(49)
+    b.func_info("outer", 1)
+    b.label(50)
+    b.allocate(0, 1)
+    b.call(1, 60)
+    b.deallocate(0)
+    b.ret()
+
+    # inner/1: matches 99 only; 0 falls straight into func_info (label 59)!
+    b.label(59)
+    b.func_info("inner", 1)
+    b.label(60)
+    b.is_eq_exact(59, X(0), I(99))
+    b.move(b.A("ok"), X(0))
+    b.ret()
+
+    # pkg_bin_ok/0: opens full 128-bit binary hash literal via rbt_cap:pkg_open_bin/1
+    b.label(69)
+    b.func_info("pkg_bin_ok", 0)
+    b.label(70)
+    b.allocate(0, 0)
+    b.move(hash16_ok, X(0))
+    b.call_ext(1, "rbt_cap", "pkg_open_bin")
+    b.is_tuple(99, X(0))
+    b.test_arity(99, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(99, X(1), b.A("ok"))
+    b.get_tuple_element(X(0), 2, X(2))
+    b.put_tuple2(X(0), [b.A("ok"), X(2)])
+    b.deallocate(0)
+    b.ret()
+
+    # pkg_bin_bad_len/0: passes malformed 15-byte binary -> must exit {badarg, [{w2_features, pkg_bin_bad_len, 0}]}
+    b.label(79)
+    b.func_info("pkg_bin_bad_len", 0)
+    b.label(80)
+    b.move(hash15_bad, X(0))
+    b.call_ext_only(1, "rbt_cap", "pkg_open_bin")
+
+    b.label(99)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
+def build_gc_stress() -> bytes:
+    """Per-process stop-the-copy GC stress fixture.
+    Allocates ~4,800+ words of short-lived tuples/lists/binaries inside a 512-word
+    (3-page) isolated arena while preserving a live DAG sentinel across all GC cycles.
+    """
+    b = BeamBuilder("gc_stress")
+    b.export("main", 0, 2)
+    b.export("loop", 3, 12)
+    b.export("cross_proc", 0, 20)
+    b.export("holder", 1, 30)
+
+    bin16 = b.lit(bytes(range(16)))  # 3 words per copy -> 300 copies = 900 words alone
+
+    # main/0: Sentinel = {alive, 42, [7, 8]}, calls loop(300, 0, Sentinel)
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(2, 0)
+    b.put_list(I(8), NIL(), X(1))
+    b.put_list(I(7), X(1), X(1))
+    b.put_tuple2(Y(0), [b.A("alive"), I(42), X(1)])
+    b.move(Y(0), Y(1))                         # Shared DAG alias to same tuple
+    b.move(I(300), X(0))
+    b.move(I(0), X(1))
+    b.move(Y(0), X(2))
+    b.call(3, 12)
+    # Verify Sentinel survived GC intact AND DAG sharing was preserved!
+    b.is_eq_exact(99, Y(0), Y(1))
+    b.get_tuple_element(Y(0), 0, X(1))
+    b.is_eq_exact(99, X(1), b.A("alive"))
+    b.get_tuple_element(Y(0), 1, X(1))
+    b.is_eq_exact(99, X(1), I(42))
+    b.get_tuple_element(Y(0), 2, X(1))
+    b.get_list(X(1), X(2), X(3))
+    b.is_eq_exact(99, X(2), I(7))
+    b.get_list(X(3), X(2), X(3))
+    b.is_eq_exact(99, X(2), I(8))
+    b.is_nil(99, X(3))
+    b.put_tuple2(X(0), [b.A("ok"), X(0)])      # {ok, 300}
+    b.deallocate(2)
+    b.ret()
+
+    # loop(N, Acc, Sentinel)
+    b.label(11)
+    b.func_info("loop", 3)
+    b.label(12)
+    b.select_val(X(0), 14, [(I(0), 13)])
+    b.label(13)
+    # Verify Sentinel still intact at end of loop
+    b.is_tuple(99, X(2))
+    b.test_arity(99, X(2), 3)
+    b.get_tuple_element(X(2), 0, X(3))
+    b.is_eq_exact(99, X(3), b.A("alive"))
+    b.move(X(1), X(0))
+    b.ret()
+
+    b.label(14)
+    # Allocate ~16 words of dead garbage per iteration (4-tuple + 4-elem list + 16B binary)
+    b.test_heap(16, 3)
+    b.put_list(I(4), NIL(), X(3))
+    b.put_list(I(3), X(3), X(3))
+    b.put_list(I(2), X(3), X(3))
+    b.put_list(X(0), X(3), X(3))
+    b.move(bin16, X(4))
+    b.put_tuple2(X(5), [b.A("trash"), X(0), X(3), X(4)])
+    # Overwrite dead X regs before tail call so only X0..X2 stay live
+    b.move(NIL(), X(3))
+    b.move(NIL(), X(4))
+    b.move(NIL(), X(5))
+    b.gc_bif2(99, 3, "erlang", "-", X(0), I(1), X(0))
+    b.gc_bif2(99, 3, "erlang", "+", X(1), I(1), X(1))
+    b.call_only(3, 12)
+
+    # cross_proc/0: ensures sibling actor's live mailbox tuple is unaffected by GC
+    b.label(19)
+    b.func_info("cross_proc", 0)
+    b.label(20)
+    b.allocate(2, 0)
+    b.bif0("erlang", "self", Y(0))
+    b.put_list(Y(0), NIL(), X(2))
+    b.move(b.A("gc_stress"), X(0))
+    b.move(b.A("holder"), X(1))
+    b.call_ext(3, "erlang", "spawn")
+    b.move(X(0), Y(1))
+    # Send {keep, 555} before running heavy GC loop on self
+    b.put_tuple2(X(1), [b.A("keep"), I(555)])
+    b.move(Y(1), X(0))
+    b.send()
+    b.call(0, 2)
+    b.get_tuple_element(X(0), 1, Y(0))         # Y0 = 300
+    b.put_tuple2(X(1), [b.A("release"), b.A("ok")])
+    b.move(Y(1), X(0))
+    b.send()
+    # Wait for {kept, 555}
+    b.label(21)
+    b.loop_rec(23, X(0))
+    b.is_tuple(22, X(0))
+    b.test_arity(22, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(22, X(1), b.A("kept"))
+    b.get_tuple_element(X(0), 1, X(1))
+    b.remove_message()
+    b.gc_bif2(99, 2, "erlang", "+", Y(0), X(1), X(1))  # 300 + 555 = 855
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(2)
+    b.ret()
+    b.label(22)
+    b.loop_rec_end(21)
+    b.label(23)
+    b.wait(21)
+
+    # holder/1: waits for {release, ok}, then reads {keep, V} and replies {kept, V}
+    b.label(29)
+    b.func_info("holder", 1)
+    b.label(30)
+    b.allocate(1, 1)
+    b.move(X(0), Y(0))
+    b.label(31)
+    b.loop_rec(33, X(0))
+    b.is_tuple(32, X(0))
+    b.test_arity(32, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(32, X(1), b.A("release"))
+    b.remove_message()
+    b.jump(34)
+    b.label(32)
+    b.loop_rec_end(31)
+    b.label(33)
+    b.wait(31)
+    b.label(34)
+    b.loop_rec(36, X(0))
+    b.is_tuple(35, X(0))
+    b.test_arity(35, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(35, X(1), b.A("keep"))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.remove_message()
+    b.put_tuple2(X(1), [b.A("kept"), X(2)])
+    b.move(Y(0), X(0))
+    b.send()
+    b.move(b.A("ok"), X(0))
+    b.deallocate(1)
+    b.ret()
+    b.label(35)
+    b.loop_rec_end(34)
+    b.label(36)
+    b.wait(34)
+
+    b.label(99)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
     "supervision": build_supervision,
     "caps": build_caps,
+    "w2_features": build_w2_features,
+    "gc_stress": build_gc_stress,
 }
 
 

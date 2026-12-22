@@ -259,13 +259,54 @@ static int test_malformed_iff(const uint8_t *valid_beam, size_t valid_len) {
     CHECK(beam_iff_parse(bad_iset, sizeof(bad_iset), &mod) == BEAM_ERR_UNSUPPORTED,
           "reject non-zero instruction set");
 
-    /* 8. Compressed LitT rejected cleanly */
+    /* 8. Compressed LitT within cap rejected as unsupported */
     const uint8_t comp_litt[] = {
         'F', 'O', 'R', '1', 0, 0, 0, 16, 'B', 'E', 'A', 'M',
         'L', 'i', 't', 'T', 0, 0, 0, 4, 0, 0, 0, 10
     };
     CHECK(beam_iff_parse(comp_litt, sizeof(comp_litt), &mod) == BEAM_ERR_UNSUPPORTED,
           "reject compressed LitT");
+
+    /* 8b. Compressed LitT exceeding inflate cap rejected as overflow */
+    const uint8_t huge_litt[] = {
+        'F', 'O', 'R', '1', 0, 0, 0, 16, 'B', 'E', 'A', 'M',
+        'L', 'i', 't', 'T', 0, 0, 0, 4, 0x01, 0x00, 0x00, 0x00
+    };
+    CHECK(beam_iff_parse(huge_litt, sizeof(huge_litt), &mod) == BEAM_ERR_OVERFLOW,
+          "reject oversized compressed LitT");
+
+    /* 8c. Uncompressed LitT with bad ETF version rejected */
+    const uint8_t bad_etf_litt[] = {
+        'F', 'O', 'R', '1', 0, 0, 0, 28, 'B', 'E', 'A', 'M',
+        'L', 'i', 't', 'T', 0, 0, 0, 14,
+        0, 0, 0, 0,   /* uncompressed */
+        0, 0, 0, 1,   /* 1 literal */
+        0, 0, 0, 2,   /* length 2 */
+        99, 0,        /* invalid ETF header != 131 */
+        0, 0          /* 4-byte pad */
+    };
+    CHECK(beam_iff_parse(bad_etf_litt, sizeof(bad_etf_litt), &mod) == BEAM_ERR_BAD_CHUNK,
+          "reject LitT with bad ETF version");
+
+    /* 8d. Uncompressed LitT with zero-length entry rejected */
+    const uint8_t zero_litt[] = {
+        'F', 'O', 'R', '1', 0, 0, 0, 24, 'B', 'E', 'A', 'M',
+        'L', 'i', 't', 'T', 0, 0, 0, 12,
+        0, 0, 0, 0,
+        0, 0, 0, 1,
+        0, 0, 0, 0
+    };
+    CHECK(beam_iff_parse(zero_litt, sizeof(zero_litt), &mod) == BEAM_ERR_BAD_CHUNK,
+          "reject LitT with zero-length entry");
+
+    /* 8e. Duplicate LitT chunk rejected */
+    const uint8_t dup_litt[] = {
+        'F', 'O', 'R', '1', 0, 0, 0, 36, 'B', 'E', 'A', 'M',
+        'L', 'i', 't', 'T', 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0,
+        'L', 'i', 't', 'T', 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    CHECK(beam_iff_parse(dup_litt, sizeof(dup_litt), &mod) == BEAM_ERR_BAD_CHUNK,
+          "reject duplicate LitT chunk");
 
     /* 9. Missing int_code_end */
     const uint8_t no_end[] = {
@@ -475,6 +516,174 @@ static int test_caps(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int atom_eq_cstr(const beam_vm_t *vm, beam_term_t t, const char *expected) {
+    if (beam_term_tag(t) != BEAM_TT_ATOM) {
+        return 0;
+    }
+    uint8_t nlen = 0;
+    const char *got = beam_vm_atom_name(vm, beam_get_atom(t), &nlen);
+    return got != NULL && strlen(expected) == nlen && memcmp(got, expected, nlen) == 0;
+}
+
+static int check_mfa_tuple(const beam_vm_t *vm, const beam_term_t *buf, uint32_t words,
+                           beam_term_t mfa, const char *m, const char *f, int64_t a) {
+    uint32_t ar = 0;
+    beam_term_t e0 = 0, e1 = 0, e2 = 0;
+    if (beam_buf_tuple_arity(buf, words, mfa, &ar) != BEAM_OK || ar != 3U) {
+        return 0;
+    }
+    if (beam_buf_tuple_elem(buf, words, mfa, 0U, &e0) != BEAM_OK ||
+        beam_buf_tuple_elem(buf, words, mfa, 1U, &e1) != BEAM_OK ||
+        beam_buf_tuple_elem(buf, words, mfa, 2U, &e2) != BEAM_OK) {
+        return 0;
+    }
+    return atom_eq_cstr(vm, e0, m) && atom_eq_cstr(vm, e1, f) &&
+           beam_term_tag(e2) == BEAM_TT_INT && beam_get_int(e2) == a;
+}
+
+static int test_w2_features(const uint8_t *beam, size_t len) {
+    host_alloc_ctx_t actx = { 0 };
+    host_cap_ctx_t cctx = {
+        .granted = 1,
+        .clock_ns = 0ULL,
+        .expected_hi = 0xF123456789ABCDEFULL,
+        .expected_lo = 0xFEDCBA9876543210ULL,
+        .asset_size = 4096ULL
+    };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    /* 1. LitT (z=4), select_val (atom/int/literal tuple), select_tuple_arity */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w2_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w2_features:main/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w2_features:main/0");
+    CHECK(reason == beam_make_atom(vm.a_normal), "w2_features:main exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 1200),
+          "w2_features:main returned {ok, 1200}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. func_info MFA stack trace delivered inside monitor 'DOWN' message */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w2_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "crash_trace", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w2_features:crash_trace/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w2_features:crash_trace/0");
+    CHECK(reason == beam_make_atom(vm.a_normal), "crash_trace supervisor exited normal");
+    uint32_t rar = 0;
+    beam_term_t r_tag = 0, r_stack = 0, f0 = 0, f0_tl = 0, f1 = 0, f1_tl = 0;
+    CHECK(beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, res, &rar) == BEAM_OK && rar == 2U,
+          "crash reason is 2-tuple");
+    CHECK(beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, res, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "function_clause"), "crash tag is function_clause");
+    CHECK(beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, res, 1U, &r_stack) == BEAM_OK,
+          "crash stack extracted");
+    CHECK(beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_stack, &f0) == BEAM_OK &&
+          beam_buf_list_tl(buf, BEAM_MSG_MAX_WORDS, r_stack, &f0_tl) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, f0, "w2_features", "inner", 1),
+          "stack frame 0 is {w2_features, inner, 1}");
+    CHECK(beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, f0_tl, &f1) == BEAM_OK &&
+          beam_buf_list_tl(buf, BEAM_MSG_MAX_WORDS, f0_tl, &f1_tl) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, f1, "w2_features", "outer", 1) &&
+          f1_tl == BEAM_TERM_NIL,
+          "stack frame 1 is {w2_features, outer, 1}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 3. Full 128-bit binary hash rbt_cap:pkg_open_bin/1 (top bits set!) */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w2_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "pkg_bin_ok", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w2_features:pkg_bin_ok/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w2_features:pkg_bin_ok/0");
+    CHECK(reason == beam_make_atom(vm.a_normal), "pkg_bin_ok exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 4096),
+          "pkg_bin_ok returned {ok, 4096}");
+    CHECK(vm.stats.cap_pkg_bin_calls == 1U, "cap_pkg_bin_calls == 1");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 4. Malformed 15-byte binary rejected with {badarg, [{w2_features, pkg_bin_bad_len, 0}]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w2_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "pkg_bin_bad_len", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w2_features:pkg_bin_bad_len/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w2_features:pkg_bin_bad_len/0");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "copy exit reason for pkg_bin_bad_len");
+    CHECK(beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U,
+          "pkg_bin_bad_len exit reason is 2-tuple");
+    CHECK(beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "badarg"), "pkg_bin_bad_len tag is badarg");
+    CHECK(beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_stack) == BEAM_OK &&
+          beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_stack, &f0) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, f0, "w2_features", "pkg_bin_bad_len", 0),
+          "pkg_bin_bad_len stack frame is {w2_features, pkg_bin_bad_len, 0}");
+    CHECK(vm.stats.cap_pkg_bin_calls == 0U, "malformed hash did not call pkg_open_asset");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_w2_features (LitT, select_val, select_tuple_arity, func_info_trace, pkg_open_bin)\n");
+    return 0;
+}
+
+static int test_gc_stress(const uint8_t *beam, size_t len) {
+    host_alloc_ctx_t actx = { 0 };
+    host_cap_ctx_t cctx = { 0 };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    /* 1. Single actor allocates ~4,800+ words in a 512-word (3-page) arena */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load gc_stress.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn gc_stress:main/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run gc_stress:main/0");
+    CHECK(reason == beam_make_atom(vm.a_normal), "gc_stress:main exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 300),
+          "gc_stress:main returned {ok, 300}");
+    CHECK(vm.stats.gc_runs >= 5U, "gc ran multiple cycles");
+    CHECK(vm.stats.gc_words_reclaimed >= 3000U, "gc reclaimed >= 3000 words");
+    CHECK(actx.allocs == 1U, "single 3-page arena allocated (zero dynamic growth)");
+    uint64_t gc_runs = vm.stats.gc_runs;
+    uint64_t gc_reclaimed = vm.stats.gc_words_reclaimed;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. Cross-process isolation under heavy GC */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload gc_stress.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "cross_proc", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn gc_stress:cross_proc/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run gc_stress:cross_proc/0");
+    CHECK(reason == beam_make_atom(vm.a_normal), "gc_stress:cross_proc exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 855),
+          "gc_stress:cross_proc returned {ok, 855}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_gc_stress (gc_runs=%llu, reclaimed=%llu words, arena=1x3p)\n",
+           (unsigned long long)gc_runs,
+           (unsigned long long)gc_reclaimed);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -482,7 +691,7 @@ int main(int argc, char **argv) {
     }
 
     char path[512];
-    size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0;
+    size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -492,10 +701,14 @@ int main(int argc, char **argv) {
     uint8_t *sv = load_file(path, &sv_len);
     snprintf(path, sizeof(path), "%s/caps.beam", argv[1]);
     uint8_t *cp = load_file(path, &cp_len);
+    snprintf(path, sizeof(path), "%s/w2_features.beam", argv[1]);
+    uint8_t *w2 = load_file(path, &w2_len);
+    snprintf(path, sizeof(path), "%s/gc_stress.beam", argv[1]);
+    uint8_t *gc = load_file(path, &gc_len);
 
-    if (!pp || !sr || !sv || !cp) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
-        free(pp); free(sr); free(sv); free(cp);
+        free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
         return 2;
     }
 
@@ -505,11 +718,15 @@ int main(int argc, char **argv) {
     (void)test_selective_recv(sr, sr_len);
     (void)test_supervision(sv, sv_len);
     (void)test_caps(cp, cp_len);
+    (void)test_w2_features(w2, w2_len);
+    (void)test_gc_stress(gc, gc_len);
 
     free(pp);
     free(sr);
     free(sv);
     free(cp);
+    free(w2);
+    free(gc);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
