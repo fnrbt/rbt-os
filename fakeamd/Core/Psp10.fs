@@ -179,6 +179,11 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                     let cmdMc = mc (rd32 frame 0) (rd32 frame 4)
                     let fenceMc = mc (rd32 frame 12) (rd32 frame 16)
                     let fenceVal = rd32 frame 20
+                    // Unlike Navi22.processPspRing (which leaves rptr stationary for retry),
+                    // Psp10 advances rptr past a bad cmdMc frame and stops the batch so
+                    // subsequent frames can proceed: testVegaEngineReadFaults relies on
+                    // slot 0's unmapped cmdMc read fault advancing rptr before slot 1 runs.
+                    // Keep cmdMc overflow consistent with cmdMc read fault.
                     if cmdMc > UInt64.MaxValue - 1023UL then
                         ctx.Lint("psp_cmd_fault", $"0x{cmdMc:x}:overflow", $"PSP: command buffer address overflow at 0x{cmdMc:x}")
                         failures <- failures + 1
