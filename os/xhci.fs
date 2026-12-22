@@ -268,6 +268,7 @@ type private Controller = {
     mutable xhciDcbaap: DmaBuf
     mutable xhciDevices: KPtr
     hubDebounce: KPtr[]
+    hubInitPending: bool[]
     mutable xhciTrTab: KPtr
     mutable xEvtParamLo: int
     mutable xEvtParamHi: int
@@ -322,6 +323,7 @@ let private controller bdf bar classes input keyboard mouse mscRequests mscResul
       xhciDcbaap = 0<dmabuf>
       xhciDevices = kptrNull
       hubDebounce = Array.zeroCreate (xhciSlotLimit + 1)
+      hubInitPending = Array.zeroCreate (xhciSlotLimit + 1)
       xhciTrTab = kptrNull
       xEvtParamLo = 0
       xEvtParamHi = 0
@@ -693,6 +695,24 @@ let xhciWaitResult (found: bool) (cc: int) (gone: bool) : int =
 let xhciEpCmdStatus (cc: int) (disconnected: bool) : int =
     if disconnected || cc = XHCI_CC_GONE then USB_EGONE
     else usbCcStatus cc
+
+let xhciEpCtxOffset (dci: int) (ctxSize: int) : int =
+    if dci < 1 || dci > 31 || (ctxSize <> 32 && ctxSize <> 64) then -1
+    else dci * ctxSize
+
+let xhciHubControlResult (cc: int) (resetCc: int) : int =
+    if cc = 6 && resetCc = XHCI_CC_GONE then XHCI_CC_GONE
+    else cc
+
+let xhciHubDebounceAction (cutoffPassed: bool) (statusOk: bool) (statusGone: bool) (changed: bool) (level: int) (prevLevel: int) (clearOk: bool) (clearGone: bool) (stablePassed: bool) : int =
+    if cutoffPassed then 3
+    elif statusGone then XHCI_CC_GONE
+    elif not statusOk then 4
+    elif changed && clearGone then XHCI_CC_GONE
+    elif changed && not clearOk then 4
+    elif changed || level <> prevLevel then 1
+    elif stablePassed then 2
+    else 0
 
 // Pure descriptor, endpoint, and MSC BOT validation helpers.
 let xhciDciFromAddr (addr: int) : int =
@@ -1194,6 +1214,7 @@ let private xhciFreeSlot (hc: Controller) slot =
     if not (kIsNull debounce) then
         hc.hubDebounce.[slot] <- kptrNull
         pageFreeK debounce
+    hc.hubInitPending.[slot] <- false
     kZero (xhciDevicePtr hc slot) 64<bytes>
 
 let private xhciAddressDevice (hc: Controller) parent port spd =
@@ -1379,7 +1400,10 @@ let private usbClsFlushSlot (hc: Controller) (slot: int) =
                 usbClsEpOff hc slot dci USB_EGONE
 
 let private usbClsEpContext (hc: Controller) (slot: int) (dci: int) =
-    kAdd (dmaBufK (xhciOutputBuf hc slot)) (dci * hc.xhciCtxSize * 1<bytes>)
+    let off = xhciEpCtxOffset dci hc.xhciCtxSize
+    let out = xhciOutputBuf hc slot
+    if off < 0 || not (dmaBufValid out) then kptrNull
+    else kAdd (dmaBufK out) (off * 1<bytes>)
 
 let private usbClsInterval (speed: int) (kind: int) (interval: int) =
     let bi = max 1 interval
@@ -1544,31 +1568,35 @@ let private usbClsResetEp (hc: Controller) (slot: int) (dci: int) =
         else usbClsSetDequeue hc slot dci
 
 let private usbClsEpReady (hc: Controller) (slot: int) (dci: int) =
-    if xhciDisconnected hc then
+    let disconnected = xhciDisconnected hc
+    if disconnected then
         xhciFailSlot hc slot
         XHCI_CC_GONE
     else
-        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-        let key = slot * 32 + dci
-        let needsDequeue = (kRd32 hc.usbCeTable (usbCeIf key) &&& usbCeNeedsDequeue) <> 0
-        let action = xhciEpReadyAction ep.epState needsDequeue (xhciDisconnected hc)
-        if action = -1 then
-            xhciFailSlot hc slot
-            XHCI_CC_GONE
-        elif action = 1 || action = 2 then
-            let cc = if action = 1 then usbClsResetEp hc slot dci else usbClsSetDequeue hc slot dci
-            let gone = cc = XHCI_CC_GONE || xhciDisconnected hc
-            if gone then xhciFailSlot hc slot
-            usbClsDrainEvents hc ()
-            if gone then
-                usbCeFlush hc key USB_EGONE
+        let epCtx = usbClsEpContext hc slot dci
+        if kIsNull epCtx then 19
+        else
+            let ep = kStruct<XhciEpCtx> epCtx
+            let key = slot * 32 + dci
+            let needsDequeue = (kRd32 hc.usbCeTable (usbCeIf key) &&& usbCeNeedsDequeue) <> 0
+            let action = xhciEpReadyAction ep.epState needsDequeue disconnected
+            if action = -1 then
+                xhciFailSlot hc slot
                 XHCI_CC_GONE
-            elif cc = CC_SUCCESS then
-                usbCeFlush hc key USB_ECANCELED
-                cc
-            else cc
-        elif action = 0 then CC_SUCCESS
-        else 19
+            elif action = 1 || action = 2 then
+                let cc = if action = 1 then usbClsResetEp hc slot dci else usbClsSetDequeue hc slot dci
+                let gone = cc = XHCI_CC_GONE || xhciDisconnected hc
+                if gone then xhciFailSlot hc slot
+                usbClsDrainEvents hc ()
+                if gone then
+                    usbCeFlush hc key USB_EGONE
+                    XHCI_CC_GONE
+                elif cc = CC_SUCCESS then
+                    usbCeFlush hc key USB_ECANCELED
+                    cc
+                else cc
+            elif action = 0 then CC_SUCCESS
+            else 19
 
 let private usbClsEpActive (hc: Controller) (slot: int) (dci: int) =
     slot > 0 && slot < 128 && dci >= 2 && dci <= 31 && not (kIsNull hc.usbCeTable) &&
@@ -1576,31 +1604,36 @@ let private usbClsEpActive (hc: Controller) (slot: int) (dci: int) =
 
 let private usbClsStop (hc: Controller) (m: int) (slot: int) (dci: int) =
     if not (usbClsEpActive hc slot dci) then usbClsDone m USB_EBADREQ
-    elif xhciDisconnected hc then
-        xhciFailSlot hc slot
-        usbCeFlush hc (slot * 32 + dci) USB_EGONE
-        usbClsDone m USB_EGONE
     else
-        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-        let action = xhciEpStopAction ep.epState (xhciDisconnected hc)
-        let cc =
-            if action = -1 then XHCI_CC_GONE
-            elif action = 1 then usbClsResetEp hc slot dci
-            elif action = 2 then usbClsSetDequeue hc slot dci
-            elif action = 3 then
-                let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
-                let next = xhciEpPostStopAction stopped ep.epState (stopped = XHCI_CC_GONE || xhciDisconnected hc)
-                if next = -1 then XHCI_CC_GONE
-                elif next = 2 then usbClsSetDequeue hc slot dci
-                elif next = 1 then usbClsResetEp hc slot dci
-                else stopped
-            else 19
-        let gone = cc = XHCI_CC_GONE || xhciDisconnected hc
-        if gone then xhciFailSlot hc slot
-        usbClsDrainEvents hc ()
-        if gone then usbCeFlush hc (slot * 32 + dci) USB_EGONE
-        elif cc = CC_SUCCESS then usbCeFlush hc (slot * 32 + dci) USB_ECANCELED
-        usbClsDone m (xhciEpCmdStatus cc gone)
+        let disconnected = xhciDisconnected hc
+        if disconnected then
+            xhciFailSlot hc slot
+            usbCeFlush hc (slot * 32 + dci) USB_EGONE
+            usbClsDone m USB_EGONE
+        else
+            let epCtx = usbClsEpContext hc slot dci
+            let cc =
+                if kIsNull epCtx then 19
+                else
+                    let ep = kStruct<XhciEpCtx> epCtx
+                    let action = xhciEpStopAction ep.epState disconnected
+                    if action = -1 then XHCI_CC_GONE
+                    elif action = 1 then usbClsResetEp hc slot dci
+                    elif action = 2 then usbClsSetDequeue hc slot dci
+                    elif action = 3 then
+                        let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+                        let next = xhciEpPostStopAction stopped ep.epState (stopped = XHCI_CC_GONE || xhciDisconnected hc)
+                        if next = -1 then XHCI_CC_GONE
+                        elif next = 2 then usbClsSetDequeue hc slot dci
+                        elif next = 1 then usbClsResetEp hc slot dci
+                        else stopped
+                    else 19
+            let gone = cc = XHCI_CC_GONE || xhciDisconnected hc
+            if gone then xhciFailSlot hc slot
+            usbClsDrainEvents hc ()
+            if gone then usbCeFlush hc (slot * 32 + dci) USB_EGONE
+            elif cc = CC_SUCCESS then usbCeFlush hc (slot * 32 + dci) USB_ECANCELED
+            usbClsDone m (xhciEpCmdStatus cc gone)
 
 let private usbClsBoundary (a: DmaAddr) = xhciBoundary64k (dmaRaw a)
 
@@ -1707,12 +1740,15 @@ let private usbClsIso (hc: Controller) (m: int) (slot: int) (dci: int) (out: boo
 let private usbClsAsync (hc: Controller) (m: int) (slot: int) (dci: int) (op: int) =
     if not (usbClsEpActive hc slot dci) then usbClsDone m USB_EBADREQ
     else
-        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-        if (op = 12 && ep.epType = EP_BULK_IN) || (op = 13 && ep.epType = EP_INTR_IN) || (op = 16 && ep.epType = EP_BULK_OUT) then
-            usbClsBulk hc m slot dci (op = 16) ep.maxPacketSize
-        elif (op = 14 && ep.epType = 5) || (op = 17 && ep.epType = 1) then
-            usbClsIso hc m slot dci (op = 17) ep.maxPacketSize ep.maxBurstSize ep.maxESITPayload
-        else usbClsDone m USB_EBADREQ
+        let epCtx = usbClsEpContext hc slot dci
+        if kIsNull epCtx then usbClsDone m USB_EBADREQ
+        else
+            let ep = kStruct<XhciEpCtx> epCtx
+            if (op = 12 && ep.epType = EP_BULK_IN) || (op = 13 && ep.epType = EP_INTR_IN) || (op = 16 && ep.epType = EP_BULK_OUT) then
+                usbClsBulk hc m slot dci (op = 16) ep.maxPacketSize
+            elif (op = 14 && ep.epType = 5) || (op = 17 && ep.epType = 1) then
+                usbClsIso hc m slot dci (op = 17) ep.maxPacketSize ep.maxBurstSize ep.maxESITPayload
+            else usbClsDone m USB_EBADREQ
 
 // A control Data Stage TRB must not cross a 64 KiB boundary. Reserve enough
 // contiguous pages to select such a span, returning the unused pages.
@@ -1872,7 +1908,7 @@ let private usbClsCtrl (hc: Controller) (m: int) (slot: int) =
             let dmaData = if crosses then bounce else data
             if crosses && dir = 0 then kCopy bounce data (len * 1<bytes>)
             let cc = xhciControlXfer hc slot bm rq value index len dmaData dir
-            if cc = 6 then usbClsResetEp hc slot 1 |> ignore
+            let cc = if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1) else cc
             let residue = hc.xEvtStatus &&& 0xFFFFFF
             let actual = if cc = CC_SHORT_PACKET && residue <= len then len - residue else len
             if crosses then
@@ -1900,10 +1936,10 @@ let private usbClsServe (hc: Controller) (owner: int) (m: int) =
         let cc = usbClsConfigure hc slot ifnum alt
         if cc <> CC_SUCCESS then usbClsDone m (xhciEpCmdStatus cc (cc = XHCI_CC_GONE || xhciDisconnected hc))
         else
-            let cc2 = xhciControlXfer hc slot 1 11 alt ifnum 0 kptrNull 0
+            let mutable cc2 = xhciControlXfer hc slot 1 11 alt ifnum 0 kptrNull 0
             if cc2 = CC_SUCCESS then kWr8 hc.usbCeTable altOff alt
             else
-                if cc2 = 6 then usbClsResetEp hc slot 1 |> ignore
+                if cc2 = 6 then cc2 <- xhciHubControlResult cc2 (usbClsResetEp hc slot 1)
                 if cc2 <> XHCI_CC_GONE && not (xhciDisconnected hc) then
                     let restored = usbClsConfigure hc slot ifnum previous
                     if restored <> CC_SUCCESS then
@@ -1948,13 +1984,16 @@ let private xhciDeviceDescriptor (hc: Controller) slot =
             let packet = kRd8 buf 7<bytes>
             if not (xhciFsEp0PacketValid packet) then ok <- false
             elif packet <> 8 then
-                let ctx = dmaBufK (xhciInputBuf hc slot)
-                let ep = kAdd ctx (2 * hc.xhciCtxSize * 1<bytes>)
-                kCopy ep (usbClsEpContext hc slot 1) (hc.xhciCtxSize * 1<bytes>)
-                let mutable ep0 = kStruct<XhciEpCtx> ep
-                ep0.maxPacketSize <- packet
-                xhciInputCtrlCtx ctx 2 0
-                ok <- xhciInputCommand hc slot TRB_EVALUATE_CTX = CC_SUCCESS
+                let epCtx = usbClsEpContext hc slot 1
+                if kIsNull epCtx then ok <- false
+                else
+                    let ctx = dmaBufK (xhciInputBuf hc slot)
+                    let ep = kAdd ctx (2 * hc.xhciCtxSize * 1<bytes>)
+                    kCopy ep epCtx (hc.xhciCtxSize * 1<bytes>)
+                    let mutable ep0 = kStruct<XhciEpCtx> ep
+                    ep0.maxPacketSize <- packet
+                    xhciInputCtrlCtx ctx 2 0
+                    ok <- xhciInputCommand hc slot TRB_EVALUATE_CTX = CC_SUCCESS
     ok && usbTransferOk (usbGetDescriptor hc slot USB_DESC_DEVICE 0 buf 18)
 
 let private xhciDci (desc: KPtr) =
@@ -1989,11 +2028,11 @@ let private xhciConfigureBuiltin (hc: Controller) slot cfg cfgLen inDesc outDesc
 
 let private usbHubControl (hc: Controller) slot bm request value index len buf =
     let cc = xhciControlXfer hc slot bm request value index len buf (bm >>> 7)
-    if cc = 6 then usbClsResetEp hc slot 1 |> ignore
-    cc
+    if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1)
+    else cc
 
-let private usbHubPortFeature (hc: Controller) slot request feature port =
-    usbHubControl hc slot 0x23 request feature port 0 kptrNull = CC_SUCCESS
+let private usbHubPortFeatureCc (hc: Controller) slot request feature port =
+    usbHubControl hc slot 0x23 request feature port 0 kptrNull
 
 let private xhciWaitMs (duration: int64<ms>) =
     let deadline = deadlineInMs duration
@@ -2030,16 +2069,22 @@ let private xhciConfigureHub (hc: Controller) slot cfg cfgLen ep =
                     dev.hubBuffer <- int bitmap
                     // All USB2 ports are powered before the initial scan; later
                     // scans are driven by the hub's status change endpoint.
+                    let mutable portPowerGone = false
                     for port = 1 to ports do
                         kWrDeadline (usbHubPortState debounce port) 0<bytes> deadlineNever
-                        if not (usbHubPortFeature hc slot 3 8 port) then putS "[USB] Hub port power failed\n"
-                    xhciWaitMs (max powerDelay 100L<ms>)
-                    dev.hubEvent <- -1
-                    putS "[USB] Hub ready slot="
-                    putd slot
-                    putS " ports="
-                    putd ports
-                    nl ()
+                        if not portPowerGone then
+                            let pwrCc = usbHubPortFeatureCc hc slot 3 8 port
+                            if pwrCc = XHCI_CC_GONE then portPowerGone <- true
+                            elif pwrCc <> CC_SUCCESS then putS "[USB] Hub port power failed\n"
+                    if portPowerGone then dev.failed <- 1
+                    else
+                        xhciWaitMs (max powerDelay 100L<ms>)
+                        hc.hubInitPending.[slot] <- true
+                        putS "[USB] Hub ready slot="
+                        putd slot
+                        putS " ports="
+                        putd ports
+                        nl ()
 
 let private xhciMedia (hc: Controller) slot =
     let buf = hc.xhciDescBuf
@@ -2371,10 +2416,11 @@ let rec private xhciRemoveTree (hc: Controller) slot =
         true
     else false
 
-let private usbHubPortStatus (hc: Controller) slot port =
+let private usbHubPortStatusCc (hc: Controller) slot port : struct (int * int) =
     let buf = hc.xhciDescBuf
-    if usbHubControl hc slot 0xA3 0 0 port 4 buf = CC_SUCCESS then kRd32 buf 0<bytes>
-    else -1
+    let cc = usbHubControl hc slot 0xA3 0 0 port 4 buf
+    if cc = CC_SUCCESS then struct (cc, kRd32 buf 0<bytes>)
+    else struct (cc, -1)
 
 let private usbPortConnected = 1
 let private usbPortEnabled = 2
@@ -2382,32 +2428,48 @@ let private usbCHubConnection = 1 <<< 16
 let private usbCHubReset = 1 <<< 20
 
 let private usbHubClearPortChanges (hc: Controller) slot port status =
+    let mutable gone = false
     for feature = 17 to 20 do
-        if status &&& (1 <<< feature) <> 0 then usbHubPortFeature hc slot 1 feature port |> ignore
+        if not gone && status &&& (1 <<< feature) <> 0 then
+            if usbHubPortFeatureCc hc slot 1 feature port = XHCI_CC_GONE then gone <- true
+    if gone then XHCI_CC_GONE else CC_SUCCESS
 
 let private usbHubFinishPort (hc: Controller) slot port status vacant =
-    usbHubClearPortChanges hc slot port status
-    if status &&& usbPortConnected <> 0 && vacant && (xhciDevice hc slot).depth < 5 &&
-        usbHubPortFeature hc slot 3 4 port then
-        let deadline = deadlineInMs 250L<ms>
-        let flags = usbCHubReset ||| usbCHubConnection ||| usbPortConnected
-        let mutable reset = usbHubPortStatus hc slot port
-        while reset >= 0 && reset &&& flags = usbPortConnected &&
-            not (deadlinePassed deadline) do
-            xhciWaitMs 1L<ms>
-            reset <- usbHubPortStatus hc slot port
-        let enabled = usbPortEnabled ||| usbPortConnected
-        let ready = usbCHubReset ||| enabled
-        if reset >= 0 && reset &&& (ready ||| usbCHubConnection) = ready then
-            usbHubClearPortChanges hc slot port reset
-            xhciWaitMs 10L<ms>
-            let recovered = usbHubPortStatus hc slot port
-            if recovered >= 0 && recovered &&& (usbCHubConnection ||| enabled) = enabled then
-                let speed =
-                    if recovered &&& (1 <<< 9) <> 0 then XSPEED_LOW
-                    elif recovered &&& (1 <<< 10) <> 0 then XSPEED_HIGH
-                    else XSPEED_FULL
-                xhciProbePort hc slot port speed
+    if usbHubClearPortChanges hc slot port status = XHCI_CC_GONE then XHCI_CC_GONE
+    elif status &&& usbPortConnected <> 0 && vacant && (xhciDevice hc slot).depth < 5 then
+        let resetReqCc = usbHubPortFeatureCc hc slot 3 4 port
+        if resetReqCc = XHCI_CC_GONE then XHCI_CC_GONE
+        elif resetReqCc <> CC_SUCCESS then CC_SUCCESS
+        else
+            let deadline = deadlineInMs 250L<ms>
+            let flags = usbCHubReset ||| usbCHubConnection ||| usbPortConnected
+            let mutable struct (resetCc, reset) = usbHubPortStatusCc hc slot port
+            while resetCc = CC_SUCCESS && reset >= 0 && reset &&& flags = usbPortConnected &&
+                not (deadlinePassed deadline) do
+                xhciWaitMs 1L<ms>
+                let struct (nextCc, nextReset) = usbHubPortStatusCc hc slot port
+                resetCc <- nextCc
+                reset <- nextReset
+            if resetCc = XHCI_CC_GONE then XHCI_CC_GONE
+            else
+                let enabled = usbPortEnabled ||| usbPortConnected
+                let ready = usbCHubReset ||| enabled
+                if resetCc = CC_SUCCESS && reset >= 0 && reset &&& (ready ||| usbCHubConnection) = ready then
+                    if usbHubClearPortChanges hc slot port reset = XHCI_CC_GONE then XHCI_CC_GONE
+                    else
+                        xhciWaitMs 10L<ms>
+                        let struct (recCc, recovered) = usbHubPortStatusCc hc slot port
+                        if recCc = XHCI_CC_GONE then XHCI_CC_GONE
+                        else
+                            if recCc = CC_SUCCESS && recovered >= 0 && recovered &&& (usbCHubConnection ||| enabled) = enabled then
+                                let speed =
+                                    if recovered &&& (1 <<< 9) <> 0 then XSPEED_LOW
+                                    elif recovered &&& (1 <<< 10) <> 0 then XSPEED_HIGH
+                                    else XSPEED_FULL
+                                xhciProbePort hc slot port speed
+                            if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS
+                else CC_SUCCESS
+    else CC_SUCCESS
 
 // Like Linux hub_port_debounce, sample every 25 ms and require 100 ms
 // without an edge, with a separate time limit that no edge may extend.
@@ -2415,8 +2477,23 @@ let private usbHubFinishPort (hc: Controller) slot port status vacant =
 // and CLEAR_FEATURE may share the latch we just acknowledged.
 let private usbHubDebounce (hc: Controller) slot port state =
     let debounceCutoff = kRdDeadline state 8<bytes>
-    let status = if deadlinePassed debounceCutoff then -1 else usbHubPortStatus hc slot port
-    if deadlinePassed debounceCutoff then
+    let cutoffPassed = deadlinePassed debounceCutoff
+    let struct (statusCc, status) =
+        if cutoffPassed then struct (0, -1)
+        else usbHubPortStatusCc hc slot port
+    let statusOk = statusCc = CC_SUCCESS && status >= 0
+    let statusGone = statusCc = XHCI_CC_GONE
+    let changed = statusOk && status &&& usbCHubConnection <> 0
+    let level = if statusOk then status &&& usbPortConnected else 0
+    let clearCc =
+        if not cutoffPassed && changed then usbHubPortFeatureCc hc slot 1 16 port
+        else CC_SUCCESS
+    let action =
+        xhciHubDebounceAction
+            cutoffPassed statusOk statusGone changed level (kRd32 state 24<bytes>)
+            (clearCc = CC_SUCCESS) (clearCc = XHCI_CC_GONE)
+            (deadlinePassed (kRdDeadline state 16<bytes>))
+    if action = 3 then
         // Don't consume any late change; a new indication can start a fresh
         // debounce window, but this one cannot authorize a reset.
         kWrDeadline state 0<bytes> deadlineNever
@@ -2425,27 +2502,32 @@ let private usbHubDebounce (hc: Controller) slot port state =
         putS " port="
         putd port
         nl ()
-    elif status < 0 then kWrDeadline state 0<bytes> deadlineNever
+        CC_SUCCESS
+    elif action = XHCI_CC_GONE then
+        kWrDeadline state 0<bytes> deadlineNever
+        XHCI_CC_GONE
+    elif action = 4 then
+        kWrDeadline state 0<bytes> deadlineNever
+        CC_SUCCESS
+    elif action = 1 then
+        kWr32 state 24<bytes> level
+        kWrDeadline state 16<bytes> (deadlineInMs 100L<ms>)
+        kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
+        CC_SUCCESS
+    elif action = 2 then
+        kWrDeadline state 0<bytes> deadlineNever
+        usbHubFinishPort hc slot port status true
     else
-        let changed = status &&& usbCHubConnection <> 0
-        let level = status &&& usbPortConnected
-        if changed && not (usbHubPortFeature hc slot 1 16 port) then
-            kWrDeadline state 0<bytes> deadlineNever
-        elif changed || level <> kRd32 state 24<bytes> then
-            kWr32 state 24<bytes> level
-            kWrDeadline state 16<bytes> (deadlineInMs 100L<ms>)
-            kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
-        elif deadlinePassed (kRdDeadline state 16<bytes>) then
-            kWrDeadline state 0<bytes> deadlineNever
-            usbHubFinishPort hc slot port status true
-        else kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
+        kWrDeadline state 0<bytes> (deadlineEarliest debounceCutoff (deadlineInMs 25L<ms>))
+        CC_SUCCESS
 
 let private usbHubScanPort (hc: Controller) boot slot port =
     let debounce = hc.hubDebounce.[slot]
     let state = usbHubPortState debounce port
     if deadlineIsNever (kRdDeadline state 0<bytes>) then
-        let status = usbHubPortStatus hc slot port
-        if status >= 0 then
+        let struct (statusCc, status) = usbHubPortStatusCc hc slot port
+        if statusCc = XHCI_CC_GONE then XHCI_CC_GONE
+        elif statusCc = CC_SUCCESS && status >= 0 then
             let child = xhciChild hc slot port
             let connected = status &&& usbPortConnected <> 0
             let changed = status &&& usbCHubConnection <> 0
@@ -2455,17 +2537,25 @@ let private usbHubScanPort (hc: Controller) boot slot port =
                 let vacant = child = 0 || lost
                 if changed || (vacant && connected && not boot) then
                     let portDebounceCutoff = deadlineInMs 2000L<ms>
-                    usbHubClearPortChanges hc slot port status
-                    if not changed || usbHubPortFeature hc slot 1 16 port then
-                        let cutoffOffset = 8<bytes>
-                        let sampleOffset = 0<bytes>
-                        let firstPortSample = deadlineEarliest portDebounceCutoff (deadlineInMs 25L<ms>)
-                        kWrDeadline state cutoffOffset portDebounceCutoff
-                        kWrDeadline state 16<bytes> (deadlineInMs 100L<ms>)
-                        kWr32 state 24<bytes> (status &&& usbPortConnected)
-                        kWrDeadline state sampleOffset firstPortSample
-                        kWrDeadline debounce sampleOffset (deadlineEarliest (kRdDeadline debounce sampleOffset) firstPortSample)
+                    if usbHubClearPortChanges hc slot port status = XHCI_CC_GONE then XHCI_CC_GONE
+                    else
+                        let clearConnCc = if changed then usbHubPortFeatureCc hc slot 1 16 port else CC_SUCCESS
+                        if clearConnCc = XHCI_CC_GONE then XHCI_CC_GONE
+                        elif clearConnCc = CC_SUCCESS then
+                            let cutoffOffset = 8<bytes>
+                            let sampleOffset = 0<bytes>
+                            let firstPortSample = deadlineEarliest portDebounceCutoff (deadlineInMs 25L<ms>)
+                            kWrDeadline state cutoffOffset portDebounceCutoff
+                            kWrDeadline state 16<bytes> (deadlineInMs 100L<ms>)
+                            kWr32 state 24<bytes> (status &&& usbPortConnected)
+                            kWrDeadline state sampleOffset firstPortSample
+                            kWrDeadline debounce sampleOffset (deadlineEarliest (kRdDeadline debounce sampleOffset) firstPortSample)
+                            CC_SUCCESS
+                        else CC_SUCCESS
                 else usbHubFinishPort hc slot port status vacant
+            else CC_SUCCESS
+        else CC_SUCCESS
+    else CC_SUCCESS
 
 let private usbHubArm (hc: Controller) slot dci (buf: DmaBuf) len =
     let addr = dmaBufDma buf
@@ -2481,17 +2571,19 @@ let private usbHubService (hc: Controller) boot slot =
     let state = hc.hubDebounce.[slot]
     if not (kIsNull state) then
         let mutable dev = xhciDevice hc slot
+        let initPending = hc.hubInitPending.[slot]
         // Boot settles the initial scan only. Keep later change completions
         // for the normal owner loop so churn can't extend boot discovery.
-        let event = if boot && dev.hubEvent <> -1 then 0 else dev.hubEvent
-        if event <> 0 || deadlinePassed (kRdDeadline state 0<bytes>) then
+        let event = if boot && not initPending && dev.hubEvent <> XHCI_CC_GONE then 0 else dev.hubEvent
+        if initPending || event <> 0 || deadlinePassed (kRdDeadline state 0<bytes>) then
+            if initPending then hc.hubInitPending.[slot] <- false
             if event <> 0 then dev.hubEvent <- 0
             let dci = dev.hubDci
             let bitmap = dev.hubBuffer * 1<dmabuf>
             let buf = dmaBufK bitmap
             let changed = usbTransferOk event
-            let mutable gone = false
-            if changed && kRd8 buf 0<bytes> &&& 1 <> 0 then
+            let mutable gone = event = XHCI_CC_GONE
+            if not gone && changed && kRd8 buf 0<bytes> &&& 1 <> 0 then
                 let hubCc = usbHubControl hc slot 0xA0 0 0 0 4 hc.xhciDescBuf
                 if hubCc = XHCI_CC_GONE then gone <- true
                 elif hubCc = CC_SUCCESS then
@@ -2499,36 +2591,44 @@ let private usbHubService (hc: Controller) boot slot =
                     for feature = 0 to 1 do
                         if not gone && changes &&& (1 <<< feature) <> 0 then
                             if usbHubControl hc slot 0x20 1 feature 0 0 kptrNull = XHCI_CC_GONE then gone <- true
-            if gone then dev.failed <- 1
+            if gone then
+                kWrDeadline state 0<bytes> deadlineNever
+                dev.failed <- 1
             else
                 let sampleOffset = 0<bytes>
                 let mutable earliestHubSample = deadlineNever
                 for port = 1 to dev.hubPorts do
-                    let p = usbHubPortState state port
-                    if deadlinePassed (kRdDeadline p sampleOffset) then usbHubDebounce hc slot port p
-                    elif event = -1 || (changed && kRd8 buf ((port / 8) * 1<bytes>) &&& (1 <<< (port &&& 7)) <> 0) then
-                        usbHubScanPort hc boot slot port
-                    earliestHubSample <- deadlineEarliest earliestHubSample (kRdDeadline p sampleOffset)
-                kWrDeadline state sampleOffset earliestHubSample
-                if event = -1 || changed then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
+                    if not gone then
+                        let p = usbHubPortState state port
+                        if deadlinePassed (kRdDeadline p sampleOffset) then
+                            if usbHubDebounce hc slot port p = XHCI_CC_GONE then gone <- true
+                        elif initPending || (changed && kRd8 buf ((port / 8) * 1<bytes>) &&& (1 <<< (port &&& 7)) <> 0) then
+                            if usbHubScanPort hc boot slot port = XHCI_CC_GONE then gone <- true
+                        earliestHubSample <- deadlineEarliest earliestHubSample (kRdDeadline p sampleOffset)
+                kWrDeadline state sampleOffset (if gone then deadlineNever else earliestHubSample)
+                if gone then dev.failed <- 1
+                elif initPending || changed then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
                 elif event <> 0 then
                     if xhciDisconnected hc then dev.failed <- 1
                     else
-                        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-                        let flags = (slot <<< 24) ||| (dci <<< 16)
-                        let key = slot * 32 + dci
-                        let ring = usbCeRing hc slot dci
-                        let mutable ready = ep.epState = 1
-                        if ep.epState = 2 && dmaBufValid ring then
-                            let resetCc = xhciCommand hc 0 0 0 TRB_RESET_EP flags
-                            if resetCc = XHCI_CC_GONE then gone <- true
-                            elif resetCc = CC_SUCCESS then
-                                let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
-                                let deqCc = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags
-                                if deqCc = XHCI_CC_GONE then gone <- true
-                                else ready <- deqCc = CC_SUCCESS
-                        if ready && not gone then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
-                        else dev.failed <- 1
+                        let epCtx = usbClsEpContext hc slot dci
+                        if kIsNull epCtx then dev.failed <- 1
+                        else
+                            let ep = kStruct<XhciEpCtx> epCtx
+                            let flags = (slot <<< 24) ||| (dci <<< 16)
+                            let key = slot * 32 + dci
+                            let ring = usbCeRing hc slot dci
+                            let mutable ready = ep.epState = 1
+                            if ep.epState = 2 && dmaBufValid ring then
+                                let resetCc = xhciCommand hc 0 0 0 TRB_RESET_EP flags
+                                if resetCc = XHCI_CC_GONE then gone <- true
+                                elif resetCc = CC_SUCCESS then
+                                    let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
+                                    let deqCc = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags
+                                    if deqCc = XHCI_CC_GONE then gone <- true
+                                    else ready <- deqCc = CC_SUCCESS
+                            if ready && not gone then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
+                            else dev.failed <- 1
 
 let private xhciRootChanges = 0x00FE0000
 let private xhciRootConnectionChange = 1 <<< 17
@@ -2598,7 +2698,7 @@ let private xhciEnumeratePorts (hc: Controller) () =
         for slot = 1 to hc.xhciMaxSlots do
             let state = hc.hubDebounce.[slot]
             if not (kIsNull state) then
-                if (xhciDevice hc slot).hubEvent = -1 || not (deadlineIsNever (kRdDeadline state 0<bytes>)) then
+                if hc.hubInitPending.[slot] || not (deadlineIsNever (kRdDeadline state 0<bytes>)) then
                     pending <- true
         if pending then yield_ ()
 
@@ -2614,27 +2714,33 @@ let private usbMscActive (hc: Controller) () =
 
 let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len: int<bytes>) =
     let addr = dmaOfKva buf
-    if len <= usbClsBoundary addr * 1<bytes> then usbClsNormal hc slot dci addr (int len) 0 32 true
-    else
-        let key = slot * 32 + dci
-        let start = ringSlotK (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc key 1)
-        let phase = xhciTrGet hc key 2
-        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-        let mutable offset = 0<bytes>
-        while offset < len do
-            let next = dmaAdd addr (int64 offset * 1L<bytes>)
-            let size = xhciBulkChunkLen (dmaRaw next) (int (len - offset)) * 1<bytes>
-            let owned = offset <> 0<bytes>
-            offset <- offset + size
-            let last = offset = len
-            let tdSize = xhciTdSize (int len) (int offset) ep.maxPacketSize last
-            usbClsNormal hc slot dci next (int size) tdSize (if last then 32 else 16) owned
-        // Publish the complete chain before the controller can fetch its head.
-        let ctrl = kRd32 start 12<bytes>
-        dmaWmb ()
-        kWr32 start 12<bytes> ((ctrl &&& ~~~1) ||| phase)
-    xhciRingDoorbell hc slot dci
-    let cc = xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci (dmaOfDevice 0L)
+    let epCtx = usbClsEpContext hc slot dci
+    let cc =
+        if kIsNull epCtx then
+            xhciFailSlot hc slot
+            XHCI_CC_GONE
+        else
+            if len <= usbClsBoundary addr * 1<bytes> then usbClsNormal hc slot dci addr (int len) 0 32 true
+            else
+                let key = slot * 32 + dci
+                let start = ringSlotK (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc key 1)
+                let phase = xhciTrGet hc key 2
+                let ep = kStruct<XhciEpCtx> epCtx
+                let mutable offset = 0<bytes>
+                while offset < len do
+                    let next = dmaAdd addr (int64 offset * 1L<bytes>)
+                    let size = xhciBulkChunkLen (dmaRaw next) (int (len - offset)) * 1<bytes>
+                    let owned = offset <> 0<bytes>
+                    offset <- offset + size
+                    let last = offset = len
+                    let tdSize = xhciTdSize (int len) (int offset) ep.maxPacketSize last
+                    usbClsNormal hc slot dci next (int size) tdSize (if last then 32 else 16) owned
+                // Publish the complete chain before the controller can fetch its head.
+                let ctrl = kRd32 start 12<bytes>
+                dmaWmb ()
+                kWr32 start 12<bytes> ((ctrl &&& ~~~1) ||| phase)
+            xhciRingDoorbell hc slot dci
+            xhciWaitEvent hc TRB_TRANSFER_EVENT slot dci (dmaOfDevice 0L)
     if cc = XHCI_CC_GONE then
         xhciFailSlot hc slot
         putS "[XHCI] controller disconnected during storage timeout cleanup\n"
@@ -3021,7 +3127,10 @@ let private xhciOwner (bdf, bar, classes, input, keyboard, mouse, requests, resu
                     hc.xhciNextRootScan <- deadlineInMs 100L<ms>
                 for slot = 1 to hc.xhciMaxSlots do
                     let dev = xhciDevice hc slot
-                    if dev.failed <> 0 && dev.parent <> 0 then usbHubScanPort hc false dev.parent dev.port
+                    if dev.failed <> 0 && dev.parent <> 0 then
+                        if usbHubScanPort hc false dev.parent dev.port = XHCI_CC_GONE then
+                            let mutable hub = xhciDevice hc dev.parent
+                            hub.failed <- 1
                     usbHubService hc false slot
                     usbClsBindSlot hc slot
                     let req = usbClsGet hc slot 3

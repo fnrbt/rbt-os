@@ -354,6 +354,24 @@ let private xhciEpCmdStatus (cc: int) (disconnected: bool) : int =
     if disconnected || cc = XHCI_CC_GONE then USB_EGONE
     else usbCcStatus cc
 
+let private xhciEpCtxOffset (dci: int) (ctxSize: int) : int =
+    if dci < 1 || dci > 31 || (ctxSize <> 32 && ctxSize <> 64) then -1
+    else dci * ctxSize
+
+let private xhciHubControlResult (cc: int) (resetCc: int) : int =
+    if cc = 6 && resetCc = XHCI_CC_GONE then XHCI_CC_GONE
+    else cc
+
+let private xhciHubDebounceAction (cutoffPassed: bool) (statusOk: bool) (statusGone: bool) (changed: bool) (level: int) (prevLevel: int) (clearOk: bool) (clearGone: bool) (stablePassed: bool) : int =
+    if cutoffPassed then 3
+    elif statusGone then XHCI_CC_GONE
+    elif not statusOk then 4
+    elif changed && clearGone then XHCI_CC_GONE
+    elif changed && not clearOk then 4
+    elif changed || level <> prevLevel then 1
+    elif stablePassed then 2
+    else 0
+
 let private xhciEp0MaxPacket (spd: int) =
     if spd = XSPEED_LOW then 8
     elif spd = XSPEED_FULL then 8
@@ -1428,8 +1446,8 @@ check "source sync: xhciEpCmdStatus" (containsBlock "os/xhci.fs" """let xhciEpCm
 let xhciTextW9 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
 check "xhci.fs guards usbClsSetDequeue/ResetEp/EpReady/Stop/HubService on disconnect" (
     xhciTextW9.Contains("if disconnected || not (dmaBufValid ring) then") &&
-    xhciTextW9.Contains("let action = xhciEpReadyAction ep.epState needsDequeue (xhciDisconnected hc)") &&
-    xhciTextW9.Contains("let action = xhciEpStopAction ep.epState (xhciDisconnected hc)") &&
+    xhciTextW9.Contains("let action = xhciEpReadyAction ep.epState needsDequeue disconnected") &&
+    xhciTextW9.Contains("let action = xhciEpStopAction ep.epState disconnected") &&
     xhciTextW9.Contains("let next = xhciEpPostStopAction stopped ep.epState (stopped = XHCI_CC_GONE || xhciDisconnected hc)") &&
     xhciTextW9.Contains("usbClsDone m (xhciEpCmdStatus cc gone)") &&
     xhciTextW9.Contains("if xhciDisconnected hc then dev.failed <- 1"))
@@ -1965,6 +1983,100 @@ check "xhciHidReportIdValid: requires bits=0 and 1..255" (
     not (xhciHidReportIdValid 0 0) &&
     not (xhciHidReportIdValid 0 256) &&
     not (xhciHidReportIdValid 0 -1))
+
+// ---- Wave 12: hubInitPending sentinel separation, XHCI_CC_GONE hub propagation, usbClsEpContext & usbHubControl ----
+let xhciTextW12 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+
+check "source sync: xhciEpCtxOffset" (containsBlock "os/xhci.fs" """let xhciEpCtxOffset (dci: int) (ctxSize: int) : int =
+    if dci < 1 || dci > 31 || (ctxSize <> 32 && ctxSize <> 64) then -1
+    else dci * ctxSize""")
+
+check "source sync: xhciHubControlResult" (containsBlock "os/xhci.fs" """let xhciHubControlResult (cc: int) (resetCc: int) : int =
+    if cc = 6 && resetCc = XHCI_CC_GONE then XHCI_CC_GONE
+    else cc""")
+
+check "source sync: xhciHubDebounceAction" (containsBlock "os/xhci.fs" """let xhciHubDebounceAction (cutoffPassed: bool) (statusOk: bool) (statusGone: bool) (changed: bool) (level: int) (prevLevel: int) (clearOk: bool) (clearGone: bool) (stablePassed: bool) : int =
+    if cutoffPassed then 3
+    elif statusGone then XHCI_CC_GONE
+    elif not statusOk then 4
+    elif changed && clearGone then XHCI_CC_GONE
+    elif changed && not clearOk then 4
+    elif changed || level <> prevLevel then 1
+    elif stablePassed then 2
+    else 0""")
+
+check "xhci.fs separates hubInitPending: bool from dev.hubEvent = -1 sentinel" (
+    xhciTextW12.Contains("hubInitPending: bool[]") &&
+    xhciTextW12.Contains("hc.hubInitPending.[slot] <- false") &&
+    xhciTextW12.Contains("hc.hubInitPending.[slot] <- true") &&
+    xhciTextW12.Contains("let initPending = hc.hubInitPending.[slot]") &&
+    xhciTextW12.Contains("let event = if boot && not initPending && dev.hubEvent <> XHCI_CC_GONE then 0 else dev.hubEvent") &&
+    xhciTextW12.Contains("let mutable gone = event = XHCI_CC_GONE") &&
+    xhciTextW12.Contains("if hc.hubInitPending.[slot] || not (deadlineIsNever (kRdDeadline state 0<bytes>)) then") &&
+    not (xhciTextW12.Contains("dev.hubEvent <- -1")) &&
+    not (xhciTextW12.Contains("dev.hubEvent <> -1")) &&
+    not (xhciTextW12.Contains("dev.hubEvent = -1")) &&
+    not (xhciTextW12.Contains("event = -1")))
+
+check "xhci.fs usbHubControl/usbClsCtrl/usbClsServe do not discard XHCI_CC_GONE on EP0 stall reset" (
+    containsBlock "os/xhci.fs" """let private usbHubControl (hc: Controller) slot bm request value index len buf =
+    let cc = xhciControlXfer hc slot bm request value index len buf (bm >>> 7)
+    if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1)
+    else cc""" &&
+    xhciTextW12.Contains("let cc = if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1) else cc") &&
+    xhciTextW12.Contains("if cc2 = 6 then cc2 <- xhciHubControlResult cc2 (usbClsResetEp hc slot 1)"))
+
+check "xhci.fs propagates XHCI_CC_GONE from usbHubScanPort, usbHubDebounce, and usbClsEpContext" (
+    xhciTextW12.Contains("let off = xhciEpCtxOffset dci hc.xhciCtxSize") &&
+    xhciTextW12.Contains("if off < 0 || not (dmaBufValid out) then kptrNull") &&
+    xhciTextW12.Contains("if usbHubClearPortChanges hc slot port status = XHCI_CC_GONE then XHCI_CC_GONE") &&
+    xhciTextW12.Contains("if resetCc = XHCI_CC_GONE then XHCI_CC_GONE") &&
+    xhciTextW12.Contains("if recCc = XHCI_CC_GONE then XHCI_CC_GONE") &&
+    xhciTextW12.Contains("if usbHubDebounce hc slot port p = XHCI_CC_GONE then gone <- true") &&
+    xhciTextW12.Contains("if usbHubScanPort hc boot slot port = XHCI_CC_GONE then gone <- true") &&
+    xhciTextW12.Contains("if usbHubScanPort hc false dev.parent dev.port = XHCI_CC_GONE then") &&
+    xhciTextW12.Contains("kWrDeadline state sampleOffset (if gone then deadlineNever else earliestHubSample)") &&
+    xhciTextW12.Contains("if gone then dev.failed <- 1\n                elif initPending || changed then usbHubArm"))
+
+check "xhci.fs usbClsEpReady and usbClsStop reuse cached disconnected result" (
+    xhciTextW12.Contains("let disconnected = xhciDisconnected hc\n    if disconnected then\n        xhciFailSlot hc slot\n        XHCI_CC_GONE") &&
+    xhciTextW12.Contains("let action = xhciEpReadyAction ep.epState needsDequeue disconnected") &&
+    xhciTextW12.Contains("let disconnected = xhciDisconnected hc\n        if disconnected then\n            xhciFailSlot hc slot") &&
+    xhciTextW12.Contains("let action = xhciEpStopAction ep.epState disconnected"))
+
+check "xhciEpCtxOffset: valid DCI 1..31 with 32/64B context, rejects bad DCI or ctxSize" (
+    xhciEpCtxOffset 1 32 = 32 &&
+    xhciEpCtxOffset 31 32 = 992 &&
+    xhciEpCtxOffset 1 64 = 64 &&
+    xhciEpCtxOffset 31 64 = 1984 &&
+    xhciEpCtxOffset 0 32 = -1 &&
+    xhciEpCtxOffset -1 32 = -1 &&
+    xhciEpCtxOffset 32 32 = -1 &&
+    xhciEpCtxOffset 1 0 = -1 &&
+    xhciEpCtxOffset 1 16 = -1 &&
+    xhciEpCtxOffset 1 48 = -1 &&
+    xhciEpCtxOffset 1 128 = -1)
+
+check "xhciHubControlResult: negative disconnect check on stall reset, preserves other codes" (
+    xhciHubControlResult CC_SUCCESS CC_SUCCESS = CC_SUCCESS &&
+    xhciHubControlResult XHCI_CC_GONE CC_SUCCESS = XHCI_CC_GONE &&
+    xhciHubControlResult 6 CC_SUCCESS = 6 &&
+    xhciHubControlResult 6 0 = 6 &&
+    xhciHubControlResult 6 XHCI_CC_GONE = XHCI_CC_GONE &&
+    xhciHubControlResult 0 XHCI_CC_GONE = 0)
+
+check "xhciHubDebounceAction: cutoff, disconnect, error, clear failure, edge reset, finish, wait" (
+    xhciHubDebounceAction true true false false 1 1 true false true = 3 &&
+    xhciHubDebounceAction true false true false 0 0 true false false = 3 &&
+    xhciHubDebounceAction false false true false 0 0 true false false = XHCI_CC_GONE &&
+    xhciHubDebounceAction false false false false 0 0 true false false = 4 &&
+    xhciHubDebounceAction false true false true 1 1 false true false = XHCI_CC_GONE &&
+    xhciHubDebounceAction false true false true 1 1 false false false = 4 &&
+    xhciHubDebounceAction false true false true 1 1 true false true = 1 &&
+    xhciHubDebounceAction false true false false 1 0 true false true = 1 &&
+    xhciHubDebounceAction false true false false 0 1 true false true = 1 &&
+    xhciHubDebounceAction false true false false 1 1 true false true = 2 &&
+    xhciHubDebounceAction false true false false 1 1 true false false = 0)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
