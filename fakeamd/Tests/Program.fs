@@ -878,6 +878,318 @@ let testNavi22Psp11AndSmu11 () =
          get (mpOff Navi22Regs.MP1_C2PMSG_90) = 1u)
         $"rReset={rReset} vTest={vTest:x} vIf={vIf:x} vVer={vVer:x} rUnk={rUnk:x}"
 
+let testNavi22SparseAndPageWalk () =
+    let host = TestHost(0)
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty)
+    let mem = SparseNavi22Memory(dev.VramSize)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 4
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let mpOff off = uint64 (Chips.reg Chips.navi22 MP0 0 off) * 4UL
+    let get off =
+        dev.BarRead(5, off, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    // Sparse memory cross-page R/W, bounds check, discovery ready, indirect > 4 GiB.
+    let pattern = Array.init 32 (fun i -> byte (i * 3 + 7))
+    let crossAddr = 0x2_0000_0FF0UL // 8 GiB + 4096 - 16 (crosses 4 KiB page boundary)
+    let wrOk = mem.WriteBytes(crossAddr, pattern, 0, pattern.Length)
+    let rd = Array.zeroCreate<byte> pattern.Length
+    let rdOk = mem.ReadBytes(crossAddr, rd, 0, rd.Length)
+    let untouched = mem.Read64(0x1_5000_0000UL)
+    let oob = mem.ReadBytes(dev.VramSize - 4UL, rd, 0, 8)
+    let ready = get (mpOff Navi22Regs.MP0_C2PMSG_33)
+    let highAddr = 0x1_8000_0100UL
+    mem.Write32(highAddr, 0xCAFEBABEu)
+    set 24UL (uint32 (highAddr >>> 31))
+    set 0UL (0x80000000u ||| (uint32 highAddr &&& 0x7FFFFFFFu))
+    let indirectHi = get 4UL
+    check "Navi sparse 12 GiB memory supports cross-page R/W, discovery, and indirect > 4 GiB"
+        (wrOk && rdOk && rd = pattern && untouched = 0UL && not oob &&
+         ready = 0x80000000u && indirectHi = 0xCAFEBABEu && mem.AllocatedPages <= 8)
+        $"wr={wrOk} rd={rdOk} oob={oob} ready={ready:x} hi={indirectHi:x} pages={mem.AllocatedPages}"
+    // Flat GART (depth = 0)
+    let gartPt = 0x0100_0000UL
+    let flatStart = 0x0010_0000UL
+    let flatEnd = 0x0010_FFFFUL
+    mem.Write64(gartPt + 3UL * 8UL, 0x0200_5000UL ||| 1UL) // page 3 -> phys 0x0200_5000
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32) (uint32 gartPt)
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32) (uint32 (gartPt >>> 32))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32) (uint32 (flatStart >>> 12))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32) (uint32 (flatStart >>> 44))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32) (uint32 (flatEnd >>> 12))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32) (uint32 (flatEnd >>> 44))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_CNTL) 1u // ENABLE_CONTEXT, depth=0
+    let flatHit = dev.TranslateVmid0 (flatStart + 0x3456UL) = Some 0x0200_5456UL
+    let flatMiss = dev.TranslateVmid0 (flatStart + 0x4000UL)
+    let flatFault = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    // 4-level walk (depth = 3, block_size = 0 => 9-bit PTB, PDB0@21, PDB1@30, PDB2@39)
+    let pdb2 = 0x0300_0000UL
+    let pdb1 = 0x0300_1000UL
+    let pdb0 = 0x0300_2000UL
+    let ptb  = 0x0300_3000UL
+    let vaStart = 0x0080_0000_0000UL // 512 GiB base (48-bit VA space)
+    let vaEnd   = 0x0FFF_FFFF_FFFFUL // 16 TiB end (covers PDB2 indices 0..30)
+    let vaOff = (2UL <<< 39) + (3UL <<< 30) + (4UL <<< 21) + (5UL <<< 12) + 0x789UL
+    mem.Write64(pdb2 + 2UL * 8UL, pdb1 ||| 1UL)
+    mem.Write64(pdb1 + 3UL * 8UL, pdb0 ||| 1UL)
+    mem.Write64(pdb0 + 4UL * 8UL, ptb  ||| 1UL)
+    mem.Write64(ptb  + 5UL * 8UL, 0x0500_A000UL ||| 1UL)
+    // Huge-page PDE at PDB0 index 6 (2 MiB leaf, bit 54 = AMDGPU_PDE_PTE)
+    let huge2mOff = (2UL <<< 39) + (3UL <<< 30) + (6UL <<< 21) + 0x12_3456UL
+    mem.Write64(pdb0 + 6UL * 8UL, 0x0600_0000UL ||| (1UL <<< 54) ||| 1UL)
+    // Huge-page PDE at PDB1 index 7 (1 GiB leaf, bit 54 = AMDGPU_PDE_PTE)
+    let huge1gOff = (2UL <<< 39) + (7UL <<< 30) + 0x0123_4567UL
+    mem.Write64(pdb1 + 7UL * 8UL, 0x4000_0000UL ||| (1UL <<< 54) ||| 1UL)
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32) (uint32 pdb2)
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32) (uint32 (pdb2 >>> 32))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32) (uint32 (vaStart >>> 12))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32) (uint32 (vaStart >>> 44))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32) (uint32 (vaEnd >>> 12))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32) (uint32 (vaEnd >>> 44))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_CNTL) (1u ||| (3u <<< 1)) // ENABLE_CONTEXT | PAGE_TABLE_DEPTH=3
+    let walk4Hit = dev.TranslateVmid0 (vaStart + vaOff) = Some 0x0500_A789UL
+    let huge2mHit = dev.TranslateVmid0 (vaStart + huge2mOff) = Some 0x0612_3456UL
+    let huge1gHit = dev.TranslateVmid0 (vaStart + huge1gOff) = Some 0x4123_4567UL
+    let badVa = vaStart + (9UL <<< 39) + 0x1000UL
+    let badPde = dev.TranslateVmid0 badVa
+    let badFaultStatus = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let badFaultLo = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32)
+    let badFaultHi = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32)
+    let badFaultGfn = uint64 badFaultLo ||| (uint64 badFaultHi <<< 32)
+    check "Navi GFXHUB v2.1 flat GART and 4-level PDE/PTE walk (incl. 2 MiB/1 GiB huge pages & faults)"
+        (flatHit && flatMiss.IsNone && (flatFault &&& (1u <<< 8)) <> 0u &&
+         walk4Hit && huge2mHit && huge1gHit && badPde.IsNone &&
+         (badFaultStatus &&& (1u <<< 8)) <> 0u && badFaultGfn = (badVa >>> 12) &&
+         mem.AllocatedPages < 32)
+        $"flat={flatHit} walk4={walk4Hit} h2m={huge2mHit} h1g={huge1gHit} fault={badFaultStatus:x} gfn={badFaultGfn:x} pages={mem.AllocatedPages}"
+
+let testNavi22Psp11RingAndSdma52 () =
+    // Verify default 3-arg cold Navi22 ignores BAR 2 doorbell writes.
+    let coldHost = TestHost(0)
+    let cold = Navi22(coldHost, None, ReadOnlyMemory<byte>.Empty)
+    let dbBuf = Array.zeroCreate<byte> 8
+    BitConverter.TryWriteBytes(Span(dbBuf), 32UL) |> ignore
+    cold.BarWrite(2, 0x40UL, dbBuf, 8)
+    let coldIntact = not cold.PspSosAlive && cold.SdmaExecuted 0 = 0L
+
+    let host = TestHost(0)
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    let mem = SparseNavi22Memory(dev.VramSize)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 8
+    let mpOff off = uint64 (Chips.reg Chips.navi22 MP0 0 off) * 4UL
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let get off =
+        dev.BarRead(5, off, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let doorbell (dwOff: int) (wptrBytes: uint64) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 8), wptrBytes) |> ignore
+        dev.BarWrite(2, uint64 dwOff * 4UL, buf, 8)
+
+    // Boot PSP v11 and initialize a 128-byte (2-slot) GPCOM ring to exercise wrap-around.
+    set (mpOff Navi22Regs.MP0_C2PMSG_35) Navi22Regs.PSP_BL_LOAD_SOSDRV
+    let ringBase = 0x1000_0000UL
+    let ringSize = 128u // 2 x 64-byte frames
+    let cmdAddr = 0x1000_1000UL
+    let fenceAddr = 0x1000_2000UL
+    let tmrAddr = 0x1010_0000UL
+    let fwSrcAddr = 0x1020_0000UL
+    let fwImg = Array.init 256 (fun i -> byte (0xA0 + (i &&& 0x3F)))
+    BitConverter.TryWriteBytes(Span(fwImg, 0, 4), 0x00520201u) |> ignore
+    mem.WriteBytes(fwSrcAddr, fwImg, 0, fwImg.Length) |> ignore
+    set (mpOff Navi22Regs.MP0_C2PMSG_69) (uint32 ringBase)
+    set (mpOff Navi22Regs.MP0_C2PMSG_70) (uint32 (ringBase >>> 32))
+    set (mpOff Navi22Regs.MP0_C2PMSG_71) ringSize
+    set (mpOff Navi22Regs.MP0_C2PMSG_64) Navi22Regs.PSP_CMD_INIT_GPCOM_RING
+    let mutable pspWptr = 0u
+    let submitPsp (cmdId: uint32) (a0: uint32) (a1: uint32) (a2: uint32) (a3: uint32) (fenceVal: uint32) =
+        let cmd = Array.zeroCreate<byte> 1024
+        BitConverter.TryWriteBytes(Span(cmd, 0, 4), 1024u) |> ignore
+        BitConverter.TryWriteBytes(Span(cmd, 4, 4), Navi22Regs.PSP_GFX_CMD_BUF_VERSION) |> ignore
+        BitConverter.TryWriteBytes(Span(cmd, 8, 4), cmdId) |> ignore
+        BitConverter.TryWriteBytes(Span(cmd, 28, 4), a0) |> ignore
+        BitConverter.TryWriteBytes(Span(cmd, 32, 4), a1) |> ignore
+        BitConverter.TryWriteBytes(Span(cmd, 36, 4), a2) |> ignore
+        BitConverter.TryWriteBytes(Span(cmd, 40, 4), a3) |> ignore
+        mem.WriteBytes(cmdAddr, cmd, 0, cmd.Length) |> ignore
+        let slot = ringBase + uint64 (pspWptr % (ringSize / 4u)) * 4UL
+        mem.Write32(slot + 0UL, uint32 cmdAddr)
+        mem.Write32(slot + 4UL, uint32 (cmdAddr >>> 32))
+        mem.Write32(slot + 8UL, 1024u)
+        mem.Write32(slot + 12UL, uint32 fenceAddr)
+        mem.Write32(slot + 16UL, uint32 (fenceAddr >>> 32))
+        mem.Write32(slot + 20UL, fenceVal)
+        pspWptr <- pspWptr + 16u
+        set (mpOff Navi22Regs.MP0_C2PMSG_67) pspWptr
+        mem.Read32(cmdAddr + 864UL), mem.Read32(cmdAddr + 872UL), mem.Read32(cmdAddr + 876UL), mem.Read32 fenceAddr
+
+    // 1. Misaligned SETUP_TMR rejected
+    let badTmrSt, _, _, badTmrFence = submitPsp Navi22Regs.GFX_CMD_ID_SETUP_TMR (uint32 (tmrAddr + 128UL)) 0u 0x2000u 0u 11u
+    // 2. Valid 8 KiB SETUP_TMR
+    let tmrSt, _, _, tmrFence = submitPsp Navi22Regs.GFX_CMD_ID_SETUP_TMR (uint32 tmrAddr) (uint32 (tmrAddr >>> 32)) 0x2000u 0u 12u
+    // 3. LOAD_IP_FW SDMA0 (wraps ring slot 0)
+    let fwSt, fwLo, fwHi, fwFence =
+        submitPsp Navi22Regs.GFX_CMD_ID_LOAD_IP_FW (uint32 fwSrcAddr) (uint32 (fwSrcAddr >>> 32)) (uint32 fwImg.Length) (uint32 Navi22Regs.GFX_FW_TYPE_SDMA0) 13u
+    let tmrCopy = Array.zeroCreate<byte> fwImg.Length
+    let fwDst = uint64 fwLo ||| (uint64 fwHi <<< 32)
+    mem.ReadBytes(fwDst, tmrCopy, 0, tmrCopy.Length) |> ignore
+    // 4. Oversized LOAD_IP_FW rejected without overwriting SDMA1
+    let bigFwSt, _, _, bigFwFence =
+        submitPsp Navi22Regs.GFX_CMD_ID_LOAD_IP_FW (uint32 fwSrcAddr) 0u 0x4000u (uint32 Navi22Regs.GFX_FW_TYPE_SDMA1) 14u
+    // 5. Unsupported command rejected
+    let unkSt, _, _, unkFence = submitPsp 0x99u 0u 0u 0u 0u 15u
+    let sdma0Fw = dev.PspLoadedFw Navi22Regs.GFX_FW_TYPE_SDMA0
+    check "Navi PSP v11 GPCOM ring executes SETUP_TMR, LOAD_IP_FW, wrap-around, and status checks"
+        (coldIntact &&
+         badTmrSt = Navi22Regs.PSP_GFX_STATUS_INVALID_PARAM && badTmrFence = 11u &&
+         tmrSt = 0u && tmrFence = 12u && dev.PspTmrBase = tmrAddr && dev.PspTmrSize = 0x2000UL &&
+         fwSt = 0u && fwFence = 13u && fwDst = tmrAddr && tmrCopy = fwImg &&
+         dev.SdmaUcodeLoaded 0 && not (dev.SdmaUcodeLoaded 1) &&
+         sdma0Fw.IsSome && sdma0Fw.Value.Version = 0x00520201u &&
+         bigFwSt = Navi22Regs.PSP_GFX_STATUS_NO_MEM && bigFwFence = 14u &&
+         unkSt = Navi22Regs.PSP_GFX_STATUS_UNSUPPORTED && unkFence = 15u &&
+         dev.PspCommands = 5 && dev.PspFailures = 3)
+        $"badTmr={badTmrSt:x} tmr={tmrSt:x} fw={fwSt:x} big={bigFwSt:x} unk={unkSt:x} cmds={dev.PspCommands} fails={dev.PspFailures}"
+
+    // Configure 4-level GART mapping for SDMA v5.2 ring, WB, IB, and cross-page copy buffers.
+    let pdb2, pdb1, pdb0, ptb = 0x0400_0000UL, 0x0400_1000UL, 0x0400_2000UL, 0x0400_3000UL
+    let vaBase = 0x0040_0000_0000UL
+    mem.Write64(pdb2, pdb1 ||| 1UL)
+    mem.Write64(pdb1, pdb0 ||| 1UL)
+    mem.Write64(pdb0, ptb  ||| 1UL)
+    // Map pages 0..6 to non-contiguous physical VRAM frames; leave page 7 unmapped for fault test.
+    let physPages = [| 0x1100_0000UL; 0x1105_0000UL; 0x1102_0000UL; 0x1109_0000UL; 0x1101_0000UL; 0x110B_0000UL; 0x1104_0000UL |]
+    for i = 0 to physPages.Length - 1 do
+        mem.Write64(ptb + uint64 i * 8UL, physPages.[i] ||| 1UL)
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32) (uint32 pdb2)
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32) (uint32 (pdb2 >>> 32))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32) (uint32 (vaBase >>> 12))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32) (uint32 (vaBase >>> 44))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32) (uint32 ((vaBase + 0xFFFFFUL) >>> 12))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32) (uint32 ((vaBase + 0xFFFFFUL) >>> 44))
+    set (gcOff Navi22Regs.GCVM_CONTEXT0_CNTL) (1u ||| (3u <<< 1))
+
+    // SDMA0 ring @ page 0, WB @ page 1, src @ page 2..3 (cross-page), dst @ page 4..5 (cross-page), IB @ page 6.
+    let rbVa  = vaBase + 0x0000UL
+    let wbVa  = vaBase + 0x1000UL
+    let srcVa = vaBase + 0x2FF0UL // crosses into page 3
+    let dstVa = vaBase + 0x4FF0UL // crosses into page 5
+    let ibVa  = vaBase + 0x6000UL
+    let pollVa = wbVa + 0x100UL
+    let ibFenceVa = wbVa + 0x110UL
+    let mainFenceVa = wbVa + 0x120UL
+    let fillVa = vaBase + 0x4000UL
+    let badDstVa = vaBase + 0x7000UL // unmapped page 7
+
+    // Seed RB_SIZE = 2048 bytes (4 << 9) and enable SDMA0 with doorbell at dword 0x10.
+    let rbCntl = 1u ||| (9u <<< 1) ||| (1u <<< 12) // RB_ENABLE | 2048B | RPTR_WRITEBACK_ENABLE
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rbVa >>> 8))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rbVa >>> 40))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_LO) (uint32 wbVa)
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_HI) (uint32 (wbVa >>> 32))
+    set (gcOff Navi22Regs.SDMA0_GFX_IB_CNTL) 1u
+    set (gcOff Navi22Regs.SDMA0_CNTL) 1u // TRAP_ENABLE
+    set (gcOff Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET) (0x10u <<< 2)
+    set (gcOff Navi22Regs.SDMA0_GFX_DOORBELL) (1u <<< 28)
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) rbCntl
+    set (gcOff Navi22Regs.SDMA0_F32_CNTL) 0u // unhalt
+
+    // SDMA1 must remain idle/unexecuted without firmware even if kicked.
+    let s1d = Navi22Regs.SDMA_INSTANCE_STRIDE
+    set (gcOff (Navi22Regs.SDMA0_GFX_RB_BASE + s1d)) (uint32 (rbVa >>> 8))
+    set (gcOff (Navi22Regs.SDMA0_GFX_RB_BASE_HI + s1d)) (uint32 (rbVa >>> 40))
+    set (gcOff (Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET + s1d)) (0x20u <<< 2)
+    set (gcOff (Navi22Regs.SDMA0_GFX_DOORBELL + s1d)) (1u <<< 28)
+    set (gcOff (Navi22Regs.SDMA0_GFX_RB_CNTL + s1d)) (1u ||| (9u <<< 1))
+    set (gcOff (Navi22Regs.SDMA0_F32_CNTL + s1d)) 0u
+    doorbell 0x20 16UL
+    let sdma1Skipped = dev.SdmaExecuted 1 = 0L && dev.SdmaRptr 1 = 0UL
+
+    // Build IB: POLL_REGMEM (wait for pollVa == 0xBEEFu) then FENCE(ibFenceVa, 0x7777u).
+    let ibPkts =
+        [| 8u ||| (3u <<< 28) ||| 0x80000000u; uint32 pollVa; uint32 (pollVa >>> 32); 0xBEEFu; 0xFFFFFFFFu; 0u
+           5u; uint32 ibFenceVa; uint32 (ibFenceVa >>> 32); 0x7777u |]
+    let ibBytes = Array.zeroCreate<byte> (ibPkts.Length * 4)
+    Buffer.BlockCopy(ibPkts, 0, ibBytes, 0, ibBytes.Length)
+    mem.WriteBytes(physPages.[6], ibBytes, 0, ibBytes.Length) |> ignore
+
+    // Build ring: NOP, WRITE_LINEAR (8 dwords across src page 2->3), COPY_LINEAR (32B src->dst across page 4->5),
+    // CONST_FILL (16B dword pattern), FENCE, TRAP, INDIRECT (blocks on POLL_REGMEM), FENCE(mainFenceVa).
+    let rbList = Collections.Generic.List<uint32>()
+    rbList.Add(0u) // NOP
+    rbList.Add(2u); rbList.Add(uint32 srcVa); rbList.Add(uint32 (srcVa >>> 32)); rbList.Add(7u) // 8 dwords
+    for i = 0 to 7 do rbList.Add(0x11220000u + uint32 i)
+    rbList.Add(1u); rbList.Add(31u); rbList.Add(0u) // COPY_LINEAR 32 bytes
+    rbList.Add(uint32 srcVa); rbList.Add(uint32 (srcVa >>> 32))
+    rbList.Add(uint32 dstVa); rbList.Add(uint32 (dstVa >>> 32))
+    rbList.Add(11u ||| (2u <<< 30)); rbList.Add(uint32 fillVa); rbList.Add(uint32 (fillVa >>> 32)); rbList.Add(0x5A5A3344u); rbList.Add(15u)
+    rbList.Add(5u); rbList.Add(uint32 mainFenceVa); rbList.Add(uint32 (mainFenceVa >>> 32)); rbList.Add(0x1234u)
+    rbList.Add(6u); rbList.Add(0u) // TRAP
+    rbList.Add(4u); rbList.Add(uint32 ibVa); rbList.Add(uint32 (ibVa >>> 32)); rbList.Add(uint32 ibPkts.Length); rbList.Add(0u); rbList.Add(0u)
+    rbList.Add(5u); rbList.Add(uint32 mainFenceVa); rbList.Add(uint32 (mainFenceVa >>> 32)); rbList.Add(0x5678u)
+
+    let rbArr = rbList.ToArray()
+    let rbBytes = Array.zeroCreate<byte> (rbArr.Length * 4)
+    Buffer.BlockCopy(rbArr, 0, rbBytes, 0, rbBytes.Length)
+    mem.WriteBytes(physPages.[0], rbBytes, 0, rbBytes.Length) |> ignore
+
+    doorbell 0x10 (uint64 rbBytes.Length)
+    // Verify copy across non-contiguous physical pages 4 & 5, fill, trap, WB rptr, and IB poll block.
+    let copyOk =
+        mem.Read32(physPages.[4] + 0xFF0UL) = 0x11220000u &&
+        mem.Read32(physPages.[4] + 0xFFCUL) = 0x11220003u &&
+        mem.Read32(physPages.[5] + 0x000UL) = 0x11220004u &&
+        mem.Read32(physPages.[5] + 0x00CUL) = 0x11220007u
+    let fillOk =
+        mem.Read32(physPages.[4] + 0x000UL) = 0x5A5A3344u &&
+        mem.Read32(physPages.[4] + 0x00CUL) = 0x5A5A3344u
+    let blockedWhilePolling =
+        dev.SdmaBlocked 0 &&
+        get (gcOff Navi22Regs.SDMA0_STATUS_REG) = 0u &&
+        mem.Read32(physPages.[1] + 0x110UL) = 0u &&
+        mem.Read32(physPages.[1] + 0x120UL) = 0x1234u &&
+        dev.SdmaTraps 0 = 1L &&
+        host.Vectors.Count = 1 && host.Vectors.[0] = 0
+    // Release poll and resume SDMA0.
+    mem.Write32(physPages.[1] + 0x100UL, 0xBEEFu)
+    dev.PollSdma 0
+    let resumedOk =
+        not (dev.SdmaBlocked 0) &&
+        get (gcOff Navi22Regs.SDMA0_STATUS_REG) = 1u &&
+        mem.Read32(physPages.[1] + 0x110UL) = 0x7777u &&
+        mem.Read32(physPages.[1] + 0x120UL) = 0x5678u &&
+        mem.Read64(physPages.[1]) = uint64 rbBytes.Length
+
+    // Unmapped GART write latches GFXHUB write fault (RW bit 18) and flags SdmaFaulted.
+    let faultPkt = [| 5u; uint32 badDstVa; uint32 (badDstVa >>> 32); 0xDEADu |]
+    let faultBytes = Array.zeroCreate<byte> (faultPkt.Length * 4)
+    Buffer.BlockCopy(faultPkt, 0, faultBytes, 0, faultBytes.Length)
+    mem.WriteBytes(physPages.[0] + uint64 rbBytes.Length, faultBytes, 0, faultBytes.Length) |> ignore
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    doorbell 0x10 (uint64 (rbBytes.Length + faultBytes.Length))
+    let faultStatus = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let writeFaultOk = dev.SdmaFaulted 0 && (faultStatus &&& (1u <<< 18)) <> 0u && (faultStatus &&& (1u <<< 8)) <> 0u
+
+    // Non-zero RB_VMID on SDMA0 must be rejected rather than aliasing to VMID 0.
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) (rbCntl ||| (1u <<< 24))
+    let rptrBeforeVmid1 = dev.SdmaRptr 0
+    doorbell 0x10 (uint64 (rbBytes.Length + faultBytes.Length + 16))
+    let nonZeroVmidRejected = dev.SdmaFaulted 0 && dev.SdmaRptr 0 = rptrBeforeVmid1
+
+    dev.Reset()
+    check "Navi SDMA v5.2 doorbell/4-level GART/copy/fill/IB-poll/trap/RPTR-WB/fault & reset"
+        (sdma1Skipped && copyOk && fillOk && blockedWhilePolling && resumedOk && writeFaultOk && nonZeroVmidRejected &&
+         dev.PspCommands = 0 && dev.PspTmrSize = 0UL && dev.SdmaExecuted 0 = 0L && not (dev.SdmaUcodeLoaded 0))
+        $"s1={sdma1Skipped} copy={copyOk} fill={fillOk} blk={blockedWhilePolling} res={resumedOk} wf={writeFaultOk} vmid={nonZeroVmidRejected} fs={faultStatus:x}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -889,6 +1201,8 @@ let main argv =
             testNavi22BiosScratchReset ()
             testNavi22GfxHubAndSdma52 ()
             testNavi22Psp11AndSmu11 ()
+            testNavi22SparseAndPageWalk ()
+            testNavi22Psp11RingAndSdma52 ()
         else run c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
