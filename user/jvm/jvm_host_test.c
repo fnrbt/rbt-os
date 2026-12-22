@@ -2497,6 +2497,85 @@ int main(void) {
         }
     }
 
+    /* Wave 23: StringBuilder.append([C), append([CII), insert(I[C), String.getChars(II[CI)V. */
+    {
+        static jvm_class_t c_w23, c_w23_bad;
+        CHECK(load_class(&vm, &c_w23, g_class_Wave23Test, sizeof(g_class_Wave23Test)) == 0,
+              "load Wave23Test");
+        CHECK(load_class(&vm, &c_w23_bad, g_class_Wave23BadOps, sizeof(g_class_Wave23BadOps)) == 0,
+              "load Wave23BadOps");
+        CHECK(vm.class_count == 60U, "host VM loaded 60/64 classes");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave23Test", "sbAppendCharsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave23Test.sbAppendCharsTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave23Test", "sbAppendCharsRangeTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave23Test.sbAppendCharsRangeTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave23Test", "sbInsertCharsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave23Test.sbInsertCharsTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave23Test", "stringGetCharsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave23Test.stringGetCharsTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave23Test", "wave23ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1048575,
+              "Wave23Test.wave23ErrorsCaught() == 1048575 (bits 0..19)");
+
+        static const char *const w23_bad_ops[] = {
+            "appendCharsWithByteArr",
+            "appendCharsWithString",
+            "appendCharsRangeWithByteArr",
+            "appendCharsRangeWithObjOff",
+            "appendCharsRangeWithLongLen",
+            "insertCharsWithByteArr",
+            "insertCharsWithObjOff",
+            "getCharsWithByteArr",
+            "getCharsWithObjDstBegin",
+            "getCharsWithLongSrcBegin",
+        };
+        for (size_t i = 0; i < sizeof(w23_bad_ops) / sizeof(w23_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave23BadOps", w23_bad_ops[i], "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave23BadOps.%s rejected with JVM_ERR_VERIFY",
+                     w23_bad_ops[i]);
+            CHECK(rc == JVM_ERR_VERIFY, msg);
+        }
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W23");
+
+        /* Tight-arena GC stress keeping char[] and StringBuilder live across growth & compaction. */
+        size_t w23_cap = 16384U;
+        uint8_t *w23_buf = (uint8_t *)malloc(w23_cap);
+        CHECK(w23_buf != NULL, "malloc w23 gc stress arena");
+        if (w23_buf != NULL) {
+            static jvm_vm_t w23vm;
+            static jvm_class_t w23c;
+            CHECK(jvm_vm_init(&w23vm, w23_buf, w23_cap, NULL) == JVM_OK, "w23vm init");
+            CHECK(load_class(&w23vm, &w23c, g_class_Wave23Test, sizeof(g_class_Wave23Test)) == 0,
+                  "w23vm load Wave23Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 200;
+            rc = jvm_vm_invoke_static(&w23vm, "Wave23Test", "wave23GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 20100,
+                  "wave23GcStress(200) == 20100");
+            CHECK(w23vm.gc_runs > 0U, "wave23GcStress triggered GC");
+            CHECK(w23vm.bytes_allocated > w23_cap, "wave23GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w23vm);
+            CHECK(w23vm.objs_used == 0U && w23vm.free_count == 0U &&
+                  w23vm.bytes_reclaimed == w23vm.bytes_allocated,
+                  "w23vm wave23GcStress reclaimed 100% of slots and payload bytes");
+            free(w23_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);

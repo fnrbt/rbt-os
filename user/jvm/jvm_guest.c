@@ -87,6 +87,7 @@ static jvm_class_t g_c_w19;
 static jvm_class_t g_c_w20;
 static jvm_class_t g_c_w21;
 static jvm_class_t g_c_w22;
+static jvm_class_t g_c_w23;
 static jvm_class_t g_c_bad;
 static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
 static jvm_pkg_asset_adapter_t g_pkg_adapter;
@@ -266,7 +267,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_w19, g_class_Wave19Test, sizeof(g_class_Wave19Test)) != 0 ||
         load_cls(&g_c_w20, g_class_Wave20Test, sizeof(g_class_Wave20Test)) != 0 ||
         load_cls(&g_c_w21, g_class_Wave21Test, sizeof(g_class_Wave21Test)) != 0 ||
-        load_cls(&g_c_w22, g_class_Wave22Test, sizeof(g_class_Wave22Test)) != 0) {
+        load_cls(&g_c_w22, g_class_Wave22Test, sizeof(g_class_Wave22Test)) != 0 ||
+        load_cls(&g_c_w23, g_class_Wave23Test, sizeof(g_class_Wave23Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -736,6 +738,21 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave22Test", "charRoundTripTest", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 1) {
         exit_code = 43;
+        goto done;
+    }
+
+    /* Wave 23 StringBuilder.append([C), append([CII), insert(I[C), String.getChars(II[CI)V. */
+    if (jvm_vm_invoke_static(&g_vm, "Wave23Test", "sbAppendCharsTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave23Test", "sbAppendCharsRangeTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave23Test", "sbInsertCharsTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave23Test", "stringGetCharsTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave23Test", "wave23ErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1048575) {
+        exit_code = 44;
         goto done;
     }
 
