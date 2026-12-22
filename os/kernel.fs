@@ -160,7 +160,8 @@ let private rootEnv = fwcfgFind "opt/fsc/root-env" <> 0
 let private rootPair = rootEnv && dinahProbe
 let private widget = rootPair || (dinahProbe && fwcfgFind "opt/fsc/wisp" <> 0)
 let private vmLiveUrl = fwcfgFind "opt/fsc/browser-vm-url" <> 0
-let private web = fwcfgFind "opt/fsc/browser" <> 0 || vmLiveUrl
+let private pwaUrl = fwcfgFind "opt/fsc/pwa-url" <> 0
+let private web = fwcfgFind "opt/fsc/browser" <> 0 || vmLiveUrl || pwaUrl
 let private home = fwcfgFind "opt/fsc/home" <> 0
 let private directEditor = fwcfgFind "opt/fsc/direct-editor" <> 0
 let private sshTerm = fwcfgFind "opt/fsc/ssh-target" <> 0
@@ -1144,8 +1145,8 @@ if componentProbe then umComponentStart userBoot.Gate
 // One immutable engine image for the initial browser and any launches from Home.
 let private browserImage = if nativeWeb then BrowserApp.readGuest () else noFrozenBuf
 let private decoderImage = if liveWeb || mediaProbe then Media.readGuest () else noFrozenBuf
-let private browserCa = if liveWeb || vmLiveUrl then BrowserApp.readTrustAnchors () else noFrozenBuf
-let private vmLiveImage = if vmLiveUrl then VmProbe.readImage () else noFrozenBuf
+let private browserCa = if liveWeb || vmLiveUrl || pwaUrl then BrowserApp.readTrustAnchors () else noFrozenBuf
+let private vmLiveImage = if vmLiveUrl || pwaUrl then VmProbe.readImage () else noFrozenBuf
 if mediaProbe then Media.bootProbe userBoot.Gate decoderImage
 if sandboxProbe then SandboxProbe.run userBoot.Gate
 if palProbe then
@@ -1155,7 +1156,25 @@ if palProbe then
         elif pgSize = -1<bytes> then fwBootObject "opt/fsc/pal-guest" (16384 * 4096)
         else noFrozenBuf
     let palSize = if palElf <> noFrozenBuf then bufFrozenLength palElf * 1<bytes> else 0<bytes>
-    PalProbe.run userBoot.Gate palElf palSize
+    let doneRing = ringCreate 1
+    let palWorker (gate, elf, size, ring) =
+        if elf <> noFrozenBuf then bufFrozenTake elf |> ignore
+        PalProbe.run gate elf size
+        ringTryWriteWake ring 1 |> ignore
+    let palAbort child =
+        if palElf <> noFrozenBuf then bufFrozenReclaim palElf child
+        endpointAbort child
+    let palPid =
+        spawnWithWiring "pal-probe" 0 (heapSize 67108864L<bytes>) 131072L<bytes>
+            (fun child ->
+                if palElf <> noFrozenBuf && not (bufFrozenShare palElf child) then None
+                else Some (userBoot.Gate, palElf, palSize, doneRing))
+            palWorker palAbort
+    if palElf <> noFrozenBuf then bufFrozenRelease palElf
+    if int64 palPid <> 0L then
+        sync (Recv doneRing) |> ignore
+    else
+        putS "[PAL-PROBE] FAIL: failed to spawn pal-probe process\n"
 if vmProbe then VmProbe.run userBoot.Gate
 if capBench then CapBench.run userBoot.Gate
 if wasiProbe then WasiP2.bootProbe () |> ignore
