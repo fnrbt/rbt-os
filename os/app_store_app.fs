@@ -598,7 +598,7 @@ let applyUpdateReply (m: Model) (reply: string) : Model =
         StatusOk = true }
 
 let applyOpenReply (m: Model) (appId: string) (reply: string) : Model =
-    let msg = formatStatusReply "Launched" ("flatpak_run ok: " + appId) reply
+    let msg = if reply.Length > 0 then reply else "flatpak_run ok: " + appId
     { m with
         RpcConnected = true
         StatusText = msg
@@ -892,7 +892,15 @@ let layoutAndRender (m: Model) : HitBox list * RenderCmd list =
     cmds <- SunkenCell(mkRect 4 cellY leftW cellH, ColWinBg) :: cmds
     let stFg = if m.StatusOk then ColText else ColDangerFg
     let stMaxChars = maxInt 16 ((leftW - 14) / 7)
-    cmds <- Text(11, cellY + 15, 12, false, stFg, truncateText m.StatusText stMaxChars) :: cmds
+    let stClean =
+        let parts = splitOnChar m.StatusText '\t'
+        if parts.Length <= 1 then m.StatusText
+        else
+            let mutable acc = parts.[0]
+            for pi = 1 to parts.Length - 1 do
+                acc <- acc + " " + parts.[pi]
+            acc
+    cmds <- Text(11, cellY + 15, 12, false, stFg, truncateText stClean stMaxChars) :: cmds
 
     let rx = 4 + leftW + 4
     cmds <- SunkenCell(mkRect rx cellY rightW cellH, ColWinBg) :: cmds
