@@ -287,7 +287,16 @@ let wfMsgAlloc (kind: int) (tailBytes: int) =
             bufSetLen h (wfTail + tailBytes)
             h
     else 0
-let wfKind (h: int) = int (kRd64 (bufAddrPtr h) 0<bytes>) &&& 0xFFFF
+let wfKind (h: int) =
+    if h > 0 then
+        let len = bufLen h
+        if len >= wfTail && len <= wfTail + wfMaxTail && bufIsContig h = 1 then
+            let a = bufAddrPtr h
+            if not (kIsNull a) && ((kRd64 a 0<bytes> >>> 16) &&& 0xFFFFL) = int64 len then
+                int (kRd64 a 0<bytes>) &&& 0xFFFF
+            else 0
+        else 0
+    else 0
 let wfBody (h: int) : KPtr = kAdd (bufAddrPtr h) 8<bytes>
 let wfTailAddr (h: int) : KPtr = kAdd (bufAddrPtr h) (wfTail * 1<bytes>)
 let wfValid (h: int) =
@@ -296,7 +305,7 @@ let wfValid (h: int) =
     len >= wfTail && len <= wfTail + wfMaxTail && bufIsContig h = 1 &&
     let a = bufAddrPtr h
     not (kIsNull a) && ((kRd64 a 0<bytes> >>> 16) &&& 0xFFFFL) = int64 len
-let wfFits (h: int) (len: int) = h > 0 && len >= 0 && len <= bufLen h - wfTail
+let wfFits (h: int) (len: int) = h > 0 && len >= 0 && bufIsContig h = 1 && len <= bufLen h - wfTail
 
 let wfIsSecretKind (k: int) =
     k = wskStart || k = wskSetKey || k = wfkSetKey || k = wukConnect
@@ -394,7 +403,7 @@ type WfDriverPorts = {
 
 let wfDrvRegister (events: SendEndpoint) (chip: int) (caps: int) (macLo: int) (macHi: int) (rfkill: int) =
     let mhi = macHi &&& 0xFFFF
-    if (macLo = 0 && mhi = 0) || (macLo &&& 1) <> 0 then 0
+    if (chip <> wfChipIwl && chip <> wfChipMt) || (macLo = 0 && mhi = 0) || (macLo &&& 1) <> 0 then 0
     else
         let h = wfMsgAlloc wfkRegister 0
         if h <= 0 then 0
@@ -404,26 +413,28 @@ let wfDrvRegister (events: SendEndpoint) (chip: int) (caps: int) (macLo: int) (m
             m.caps <- caps
             m.macLo <- macLo
             m.macHi <- mhi
-            m.rfkill <- rfkill
+            m.rfkill <- if rfkill <> 0 then 1 else 0
             wfSend events h
 
 let wfDrvDone (evtRing: SendEndpoint) (cookie: int) (op: int) (status: int) (arg: int) =
-    let h = wfMsgAlloc wfkDone 0
-    if h > 0 then
-        let mutable m = kStruct<WfDone> (wfBody h)
-        m.cookie <- cookie
-        m.op <- op
-        m.status <- status
-        m.arg <- arg
-        wfSend evtRing h |> ignore
+    if op >= wfkScan && op <= wfkTxEapol then
+        let h = wfMsgAlloc wfkDone 0
+        if h > 0 then
+            let mutable m = kStruct<WfDone> (wfBody h)
+            m.cookie <- cookie
+            m.op <- op
+            m.status <- status
+            m.arg <- arg
+            wfSend evtRing h |> ignore
 
 let wfDrvEvent (evtRing: SendEndpoint) (kind: int) (code: int) (arg: int) =
-    let h = wfMsgAlloc kind 0
-    if h > 0 then
-        let mutable m = kStruct<WfEvent> (wfBody h)
-        m.code <- code
-        m.arg <- arg
-        wfSend evtRing h |> ignore
+    if kind >= wfkRegister && kind <= wfkRfkill then
+        let h = wfMsgAlloc kind 0
+        if h > 0 then
+            let mutable m = kStruct<WfEvent> (wfBody h)
+            m.code <- code
+            m.arg <- arg
+            wfSend evtRing h |> ignore
 
 // ---------------------------------------------------------------- 802.11 bits
 let fcProbeReq = 0x40

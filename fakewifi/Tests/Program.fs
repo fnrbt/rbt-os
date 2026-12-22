@@ -8712,6 +8712,208 @@ let testWifiW35HardeningAndSourceSync () =
             (wifiSyncOk && wpaSyncOk && wlanSyncOk)
             $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
 
+let testWifiW36HardeningAndSourceSync () =
+    let wfTail = 128
+    let wfMaxTail = 2048
+    let wfChipIwl = 1
+    let wfChipMt = 2
+    let wfkScan = 0x0E01
+    let wfkTxEapol = 0x0E0A
+    let wfkRegister = 0x0E40
+    let wfkRfkill = 0x0E47
+
+    // 1. wifi.fs: wfKind validates handle, wfFits checks contig, wfDrvRegister checks chip & normalizes rfkill,
+    //    wfDrvDone/wfDrvEvent reject out-of-range kinds.
+    let simWfKind (valid: bool) (rawKind: int) = if valid then rawKind &&& 0xFFFF else 0
+    let simWfFits (h: int) (len: int) (contig: int) (bufLen: int) =
+        h > 0 && len >= 0 && contig = 1 && len <= bufLen - wfTail
+    let simDrvRegOk (chip: int) (macLo: int) (macHi: int) (rfkill: int) =
+        let mhi = macHi &&& 0xFFFF
+        if (chip <> wfChipIwl && chip <> wfChipMt) || (macLo = 0 && mhi = 0) || (macLo &&& 1) <> 0 then (false, 0)
+        else (true, if rfkill <> 0 then 1 else 0)
+    let simDrvDoneOk (op: int) = op >= wfkScan && op <= wfkTxEapol
+    let simDrvEventOk (kind: int) = kind >= wfkRegister && kind <= wfkRfkill
+    let wifiOk =
+        simWfKind true 0x0E42 = 0x0E42 &&
+        simWfKind false 0x0E42 = 0 &&
+        simWfFits 1 16 1 (wfTail + 16) &&
+        not (simWfFits 1 16 0 (wfTail + 16)) &&
+        not (simWfFits 1 17 1 (wfTail + 16)) &&
+        simDrvRegOk wfChipIwl 0x02000000 0x0011 5 = (true, 1) &&
+        simDrvRegOk wfChipMt 0x02000000 0x0011 0 = (true, 0) &&
+        simDrvRegOk 99 0x02000000 0x0011 0 = (false, 0) &&
+        simDrvDoneOk wfkScan && simDrvDoneOk wfkTxEapol &&
+        not (simDrvDoneOk (wfkScan - 1)) && not (simDrvDoneOk wfkRegister) &&
+        simDrvEventOk wfkRegister && simDrvEventOk wfkRfkill &&
+        not (simDrvEventOk wfkScan) && not (simDrvEventOk (wfkRfkill + 1))
+    check "wifi-w36-kind-fits-chip-and-op-bounds" wifiOk $"ok={wifiOk}"
+
+    // 2. wpa.fs: bytesLt/wpSendKey/wpCheckMic guards, wpValidateGroupKdes pre-M4 check, EAPOL key-index reserved bits (0x0030).
+    let simBytesLt (a: byte[] option) (b: byte[] option) (n: int) =
+        match a, b with
+        | Some xs, Some ys when n > 0 && n <= xs.Length && n <= ys.Length ->
+            let mutable r = 0
+            let mutable i = 0
+            while i < n do
+                if xs.[i] <> ys.[i] then
+                    r <- (if xs.[i] < ys.[i] then 1 else 0)
+                    i <- n
+                else i <- i + 1
+            r
+        | _ -> 0
+    let simValidateGroupKdes (mfp: int) (buf: byte[] option) =
+        match buf with
+        | None -> 0
+        | Some b when b.Length <= 0 -> 0
+        | Some b ->
+            let mutable ok = 1
+            let mutable mask = 0
+            let mutable o = 0
+            while ok = 1 && o + 2 <= b.Length do
+                let id = int b.[o]
+                let l = int b.[o + 1]
+                if o + 2 + l > b.Length then
+                    ok <- 0
+                    o <- b.Length
+                elif id = 0xDD && l >= 6 && b.[o + 2] = 0uy && b.[o + 3] = 0x0Fuy && b.[o + 4] = 0xACuy then
+                    let t = int b.[o + 5]
+                    if t = 1 then
+                        if l <> 22 then ok <- 0 else mask <- mask ||| 1
+                    elif t = 9 then
+                        if l <> 28 then ok <- 0
+                        else
+                            let kid = int b.[o + 6] ||| (int b.[o + 7] <<< 8)
+                            if kid < 4 || kid > 5 || mfp = 0 then ok <- 0 else mask <- mask ||| 2
+                if id = 0 && l = 0 then o <- b.Length else o <- o + 2 + l
+            if ok = 1 then mask else 0
+    let simM3PreM4 (mfp: int) (buf: byte[]) =
+        let mask = simValidateGroupKdes mfp (Some buf)
+        (mask &&& 1) <> 0 && (mfp = 0 || (mask &&& 2) <> 0)
+    let simEapolKeyIdxOk (info: int) = (info &&& 0x0030) = 0 && (info &&& 0xC000) = 0 && (info &&& 0x2000) = 0
+    let goodGtk = Array.concat [ [| 0xDDuy; 22uy; 0uy; 0x0Fuy; 0xACuy; 1uy; 1uy; 0uy |]; Array.create 16 0xAAuy ]
+    let goodIgtk = Array.concat [ [| 0xDDuy; 28uy; 0uy; 0x0Fuy; 0xACuy; 9uy; 4uy; 0uy |]; Array.create 6 1uy; Array.create 16 0xBBuy ]
+    let badTrunc = [| 0xDDuy; 12uy; 0uy; 0x0Fuy |]
+    let simSendKeyOk (rxNull: bool) (dataLen: int) (dataNull: bool) =
+        not (rxNull || dataLen < 0 || 99 + dataLen > wfMaxTail || (dataLen > 0 && dataNull))
+    let simCheckMicOk (fNull: bool) (len: int) = not fNull && len >= 99
+    let wpaOk =
+        simBytesLt None (Some [| 1uy |]) 1 = 0 &&
+        simBytesLt (Some [| 1uy |]) None 1 = 0 &&
+        simBytesLt (Some [| 1uy |]) (Some [| 2uy |]) -1 = 0 &&
+        simBytesLt (Some [| 1uy |]) (Some [| 2uy |]) 1 = 1 &&
+        not (simSendKeyOk true 0 false) &&
+        simSendKeyOk false 0 false &&
+        not (simCheckMicOk true 99) &&
+        not (simCheckMicOk false 98) &&
+        simCheckMicOk false 99 &&
+        simValidateGroupKdes 0 None = 0 &&
+        simValidateGroupKdes 1 (Some (Array.concat [ goodGtk; badTrunc ])) = 0 &&
+        simValidateGroupKdes 0 (Some (Array.concat [ goodGtk; goodIgtk ])) = 0 &&
+        simValidateGroupKdes 0 (Some goodGtk) = 1 &&
+        simValidateGroupKdes 1 (Some (Array.concat [ goodGtk; goodIgtk ])) = 3 &&
+        simM3PreM4 0 goodGtk &&
+        not (simM3PreM4 1 goodGtk) &&
+        simM3PreM4 1 (Array.concat [ goodGtk; goodIgtk ]) &&
+        not (simM3PreM4 1 (Array.concat [ goodGtk; badTrunc ])) &&
+        simEapolKeyIdxOk 0x0088 &&
+        not (simEapolKeyIdxOk 0x0098) &&
+        not (simEapolKeyIdxOk 0x00A8) &&
+        not (simEapolKeyIdxOk 0x00B8)
+    check "wpa-w36-null-guards-pre-m4-kde-and-keyidx-bits" wpaOk $"ok={wpaOk}"
+
+    // 3. wlan.fs: wlParseRsn clears unsupported AKM/MFP/RSNE, wlSendAssoc fails closed on 0 IEs,
+    //    wlSuppStart/wlFailBss/wlLost/wlStatusReply check Cur < BssN.
+    let simParseRsnValid (baseValid: bool) (sec: int) = baseValid && sec >= 0
+    let simSendAssoc (ieLen: int) = ieLen > 0
+    let simCurInRange (cur: int) (bssN: int) = cur >= 0 && cur < bssN
+    let wlanOk =
+        not (simParseRsnValid true -1) &&
+        simParseRsnValid true 2 &&
+        not (simSendAssoc 0) &&
+        not (simSendAssoc -1) &&
+        simSendAssoc 20 &&
+        simCurInRange 0 1 &&
+        not (simCurInRange -1 1) &&
+        not (simCurInRange 1 1)
+    check "wlan-w36-rsn-sec-assoc-ies-and-cur-bounds" wlanOk $"ok={wlanOk}"
+
+    // 4. Source-sync check against os/wifi.fs, os/wpa.fs, and os/wlan.fs.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wifi.fs")) &&
+             File.Exists (Path.Combine(dir, "os", "wpa.fs")) &&
+             File.Exists (Path.Combine(dir, "os", "wlan.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "wifi-w36-source-sync" false "could not locate os/wifi.fs, os/wpa.fs, os/wlan.fs"
+    | Some root ->
+        let wifiSrc = File.ReadAllText (Path.Combine(root, "os", "wifi.fs"))
+        let wpaSrc = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
+        let wlanSrc = File.ReadAllText (Path.Combine(root, "os", "wlan.fs"))
+        let sliceFn (src: string) (startTok: string) (endTok: string) =
+            let s = src.IndexOf(startTok, StringComparison.Ordinal)
+            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
+            if s >= 0 && e > s then src.Substring(s, e - s) else ""
+
+        let wfKindBody = sliceFn wifiSrc "let wfKind " "let wfBody "
+        let wfFitsBody = sliceFn wifiSrc "let wfFits " "let wfIsSecretKind "
+        let drvRegBody = sliceFn wifiSrc "let wfDrvRegister " "let wfDrvDone "
+        let drvDoneBody = sliceFn wifiSrc "let wfDrvDone " "let wfDrvEvent "
+        let drvEvtBody = sliceFn wifiSrc "let wfDrvEvent " "// ---------------------------------------------------------------- 802.11 bits"
+        let wifiSyncOk =
+            wfKindBody.Contains("bufIsContig h = 1") &&
+            wfKindBody.Contains("not (kIsNull a)") &&
+            wfKindBody.Contains("else 0") &&
+            wfFitsBody.Contains("bufIsContig h = 1") &&
+            drvRegBody.Contains("(chip <> wfChipIwl && chip <> wfChipMt)") &&
+            drvRegBody.Contains("if rfkill <> 0 then 1 else 0") &&
+            drvDoneBody.Contains("if op >= wfkScan && op <= wfkTxEapol then") &&
+            drvEvtBody.Contains("if kind >= wfkRegister && kind <= wfkRfkill then")
+
+        let bytesLtBody = sliceFn wpaSrc "let bytesLt " "let wpSha1Akm "
+        let wpSendKeyBody = sliceFn wpaSrc "let wpSendKey " "let wpCheckMic "
+        let wpCheckMicBody = sliceFn wpaSrc "let wpCheckMic " "// KDEs in the decrypted"
+        let wpValidateBody = sliceFn wpaSrc "let wpValidateGroupKdes " "let wpInstallGroup "
+        let wpOnM3Body = sliceFn wpaSrc "let wpOnM3 " "// Group key handshake"
+        let wpOnEapolBody = sliceFn wpaSrc "let wpOnEapol " "// ---------------------------------------------------------------- start / stop"
+        let wpaSyncOk =
+            bytesLtBody.Contains("if n <= 0 || kIsNull a || kIsNull b then 0") &&
+            wpSendKeyBody.Contains("kIsNull rx ||") &&
+            wpCheckMicBody.Contains("if kIsNull f || len < ekData then 0") &&
+            wpValidateBody.Contains("if kIsNull p || len <= 0 then 0") &&
+            wpValidateBody.Contains("mask <- mask ||| 1") &&
+            wpValidateBody.Contains("mask <- mask ||| 2") &&
+            wpOnM3Body.Contains("let kdeMask = wpValidateGroupKdes state0 kd n") &&
+            wpOnM3Body.Contains("(kdeMask &&& 1) = 0 || (state0.Mfp > 0 && (kdeMask &&& 2) = 0)") &&
+            wpOnEapolBody.Contains("let keyIdxBits = info &&& 0x0030") &&
+            wpOnEapolBody.Contains("keyIdxBits = 0")
+
+        let wlRsnBody = sliceFn wlanSrc "let wlParseRsn " "// Beacon / probe response"
+        let wlSendAssocBody = sliceFn wlanSrc "let wlSendAssoc " "// ---------------------------------------------------------------- connect state machine"
+        let wlSuppStartBody = sliceFn wlanSrc "and wlSuppStart " "and wlSuppStop "
+        let wlFailBssBody = sliceFn wlanSrc "and wlFailBss " "let wlLost "
+        let wlLostBody = sliceFn wlanSrc "let wlLost " "let private wlOpenPort "
+        let wlStatusBody = sliceFn wlanSrc "let wlStatusReply " "let wlOnClient "
+        let wlanSyncOk =
+            wlanSrc.Contains("let rec wlStartJoin ") &&
+            wlanSrc.Contains("and wlFailBss ") &&
+            wlRsnBody.Contains("&& sec >= 0") &&
+            wlSendAssocBody.Contains("if n <= 0 then false") &&
+            wlSuppStartBody.Contains("if state0.Cur < 0 || state0.Cur >= state0.BssN then false") &&
+            wlFailBssBody.Contains("if state0.Cur >= 0 && state0.Cur < state0.BssN then wlBSet state0 state0.Cur 72 0") &&
+            wlLostBody.Contains("if state0.Cur >= 0 && state0.Cur < state0.BssN then wlBSet state0 state0.Cur 72 0") &&
+            wlStatusBody.Contains("if state0.Cur >= 0 && state0.Cur < state0.BssN then")
+
+        check "wifi-w36-source-sync"
+            (wifiSyncOk && wpaSyncOk && wlanSyncOk)
+            $"wifi={wifiSyncOk} wpa={wpaSyncOk} wlan={wlanSyncOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -8774,6 +8976,7 @@ let main _ =
         testWifiW33HardeningAndSourceSync ()
         testWifiW34HardeningAndSourceSync ()
         testWifiW35HardeningAndSourceSync ()
+        testWifiW36HardeningAndSourceSync ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

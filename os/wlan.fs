@@ -164,11 +164,12 @@ let wlParseRsn (state0: WlanState) (e: KPtr) (i: int) =
             elif t = 6 && mfp > 0 && akm <> 8 then akm <- 6
             elif t = 2 && akm = 0 then akm <- 2
         j <- j + 1
+    let sec = if akm = 8 && mfp > 0 then wfSecWpa3 elif (akm = 6 && mfp > 0) || akm = 2 then wfSecWpa2 else -1
     let valid = len >= 8 && len + 2 <= 96 && kRd16 p 0<bytes> = 1 && kRd8 p 2<bytes> = 0 &&
                 kRd8 p 3<bytes> = 0x0F && kRd8 p 4<bytes> = 0xAC && kRd8 p 5<bytes> = 4 &&
-                ao + 2 + 4 * ac <= len && ccmp && (caps &&& 0xC0 <> 0x40)
+                ao + 2 + 4 * ac <= len && ccmp && (caps &&& 0xC0 <> 0x40) && sec >= 0
     wlBSet state0 i 96 (if valid then akm else 0)
-    wlBSet state0 i 40 (if not valid then -1 elif akm = 8 && mfp > 0 then wfSecWpa3 elif (akm = 6 && mfp > 0) || akm = 2 then wfSecWpa2 else -1)
+    wlBSet state0 i 40 (if valid then sec else -1)
     wlBSet state0 i 80 (if valid then mfp else 0)
     if valid then
         let n = if len + 2 > 96 then 96 else len + 2
@@ -384,13 +385,15 @@ let wlSendAssoc (state0: WlanState) =
         let fixedLen = if roam then 10 else 4
         if roam then macPut (kAdd b 4<bytes>) state0.ExLo state0.ExHi
         let n = wlAssocIes state0 (kAdd b (fixedLen * 1<bytes>))
-        let rsnx = if state0.Sec = wfSecWpa3 && wlB state0 state0.Cur 88 = 1 then 3 else 0
-        if rsnx <> 0 then
-            let x = kAdd b ((fixedLen + n) * 1<bytes>)
-            kWr8 x 0<bytes> ieRsnx
-            kWr8 x 1<bytes> 1
-            kWr8 x 2<bytes> 0x20
-        wlTxMgmt state0 (if roam then fcReassocReq else fcAssocReq) (fixedLen + n + rsnx) 0
+        if n <= 0 then false
+        else
+            let rsnx = if state0.Sec = wfSecWpa3 && wlB state0 state0.Cur 88 = 1 then 3 else 0
+            if rsnx <> 0 then
+                let x = kAdd b ((fixedLen + n) * 1<bytes>)
+                kWr8 x 0<bytes> ieRsnx
+                kWr8 x 1<bytes> 1
+                kWr8 x 2<bytes> 0x20
+            wlTxMgmt state0 (if roam then fcReassocReq else fcAssocReq) (fixedLen + n + rsnx) 0
 
 // ---------------------------------------------------------------- connect state machine
 let wlSetStep (state0: WlanState) (st: int) (ms: int) =
@@ -494,38 +497,40 @@ and wlTryConnect (state0: WlanState) =
 // ---------------------------------------------------------------- supplicant glue
 // WsStart tail: password | ssid | AP RSNE | own RSNE
 and wlSuppStart (state0: WlanState) =
-    state0.Attempt <- state0.Attempt + 1
-    let pwLen = int (kRd64 state0.WantSsid 64<bytes>)
-    let sl = int (kRd64 state0.WantSsid 0<bytes>)
-    let apr = wlB state0 state0.Cur 144
-    let own = kAdd state0.FrameBuf 1024<bytes>
-    let ol = wlAssocIes state0 (kAdd state0.FrameBuf 512<bytes>)
-    if ol < 22 || pwLen < 0 || pwLen > 63 || sl <= 0 || sl > 32 || apr < 2 || apr > 96 then false
+    if state0.Cur < 0 || state0.Cur >= state0.BssN then false
     else
-        // own RSNE is the last IE wlAssocIes wrote (22 bytes)
-        kCopy own (kAdd state0.FrameBuf ((512 + ol - 22) * 1<bytes>)) 22<bytes>
-        let h = wfMsgAlloc wskStart (pwLen + sl + apr + 22)
-        if h <= 0 then false
+        state0.Attempt <- state0.Attempt + 1
+        let pwLen = int (kRd64 state0.WantSsid 64<bytes>)
+        let sl = int (kRd64 state0.WantSsid 0<bytes>)
+        let apr = wlB state0 state0.Cur 144
+        let own = kAdd state0.FrameBuf 1024<bytes>
+        let ol = wlAssocIes state0 (kAdd state0.FrameBuf 512<bytes>)
+        if ol < 22 || pwLen < 0 || pwLen > 63 || sl <= 0 || sl > 32 || apr < 2 || apr > 96 then false
         else
-            let mutable m = kStruct<WsStart> (wfBody h)
-            m.attempt <- state0.Attempt
-            m.akm <- wlB state0 state0.Cur 96
-            m.mfp <- state0.Mfp
-            m.pwLen <- pwLen
-            m.ssidLen <- sl
-            m.apRsneLen <- apr
-            m.ownRsneLen <- 22
-            m.ownLo <- state0.MacLo
-            m.ownHi <- state0.MacHi
-            m.bssidLo <- state0.CurLo
-            m.bssidHi <- state0.CurHi
-            m.h2e <- if state0.Sec = wfSecWpa3 then wlB state0 state0.Cur 88 else 0
-            let t = wfTailAddr h
-            kCopy t (kAdd state0.WantSsid 72<bytes>) (pwLen * 1<bytes>)
-            kCopy (kAdd t (pwLen * 1<bytes>)) (kAdd state0.WantSsid 8<bytes>) (sl * 1<bytes>)
-            kCopy (kAdd t ((pwLen + sl) * 1<bytes>)) (wlBssRsne state0 state0.Cur) (apr * 1<bytes>)
-            kCopy (kAdd t ((pwLen + sl + apr) * 1<bytes>)) own 22<bytes>
-            wfSend state0.Ports.Supplicant h = 1
+            // own RSNE is the last IE wlAssocIes wrote (22 bytes)
+            kCopy own (kAdd state0.FrameBuf ((512 + ol - 22) * 1<bytes>)) 22<bytes>
+            let h = wfMsgAlloc wskStart (pwLen + sl + apr + 22)
+            if h <= 0 then false
+            else
+                let mutable m = kStruct<WsStart> (wfBody h)
+                m.attempt <- state0.Attempt
+                m.akm <- wlB state0 state0.Cur 96
+                m.mfp <- state0.Mfp
+                m.pwLen <- pwLen
+                m.ssidLen <- sl
+                m.apRsneLen <- apr
+                m.ownRsneLen <- 22
+                m.ownLo <- state0.MacLo
+                m.ownHi <- state0.MacHi
+                m.bssidLo <- state0.CurLo
+                m.bssidHi <- state0.CurHi
+                m.h2e <- if state0.Sec = wfSecWpa3 then wlB state0 state0.Cur 88 else 0
+                let t = wfTailAddr h
+                kCopy t (kAdd state0.WantSsid 72<bytes>) (pwLen * 1<bytes>)
+                kCopy (kAdd t (pwLen * 1<bytes>)) (kAdd state0.WantSsid 8<bytes>) (sl * 1<bytes>)
+                kCopy (kAdd t ((pwLen + sl) * 1<bytes>)) (wlBssRsne state0 state0.Cur) (apr * 1<bytes>)
+                kCopy (kAdd t ((pwLen + sl + apr) * 1<bytes>)) own 22<bytes>
+                wfSend state0.Ports.Supplicant h = 1
 
 and wlSuppStop (state0: WlanState) =
     if state0.SuppActive = 1 then
@@ -652,7 +657,7 @@ and private wlRescan (state0: WlanState) =
         if state0.Managed then wlBackoff state0 else wlGiveUp state0 11
 
 and wlFailBss (state0: WlanState) =
-    if state0.Cur >= 0 then wlBSet state0 state0.Cur 72 0
+    if state0.Cur >= 0 && state0.Cur < state0.BssN then wlBSet state0 state0.Cur 72 0
     wlTag ()
     putS "connect attempt failed\n"
     if state0.Managed then
@@ -672,7 +677,7 @@ and wlFailBss (state0: WlanState) =
 let wlLost (state0: WlanState) (why: int) =
     state0.ExLo <- state0.CurLo
     state0.ExHi <- state0.CurHi
-    if state0.Cur >= 0 then wlBSet state0 state0.Cur 72 0
+    if state0.Cur >= 0 && state0.Cur < state0.BssN then wlBSet state0 state0.Cur 72 0
     wlTag ()
     putS "link lost ("
     putd why
@@ -1074,7 +1079,7 @@ let wlStatusReply (state0: WlanState) =
         m.sec <- state0.Sec
         m.arg <- state0.Roams
         m.arg2 <- if state0.Ready then 1 else 0
-        if state0.Cur >= 0 then
+        if state0.Cur >= 0 && state0.Cur < state0.BssN then
             m.chan <- wlB state0 state0.Cur 24
             m.band <- wlB state0 state0.Cur 16
             m.rssi <- wlB state0 state0.Cur 32
