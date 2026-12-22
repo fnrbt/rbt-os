@@ -18272,6 +18272,171 @@ let private testNavi22W48Guards () =
         (barBoundsOk && hqdUnmapOk)
         ($"bars={barBoundsOk} hqdUnmap=({faultedBeforeUnmap},{clearedAfterUnmap})")
 
+let private testVegaW49Guards (chipName: string) =
+    let logMsgs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let clock = ManualClock()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let dev = AmdApu(opts, host, clock)
+    let wrBuf = Array.zeroCreate<byte> 4
+    let wr reg (v: uint32) =
+        BitConverter.TryWriteBytes(Span(wrBuf, 0, 4), v) |> ignore
+        dev.BarWrite(5, uint64 reg * 4UL, wrBuf, 4)
+
+    let setupMmGart (entries: (int * uint64) list) =
+        let pt = 0x08000UL
+        for i in 0 .. 63 do rawHost.W64(pt + uint64 (i * 8), 0UL)
+        for idx, phys in entries do rawHost.W64(pt + uint64 (idx * 8), phys ||| 1UL)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 pt)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x3Fu
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_CNTL 1u
+
+    let setupGfxGart (entries: (int * uint64) list) =
+        let pt = 0x09000UL
+        for i in 0 .. 63 do rawHost.W64(pt + uint64 (i * 8), 0UL)
+        for idx, phys in entries do rawHost.W64(pt + uint64 (idx * 8), phys ||| 1UL)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 pt)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x3Fu
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_CNTL 1u
+
+    // --- 1. Smu10.Reset() clears Messages and Unknown counters.
+    wr Mp.MP1_SMN_C2PMSG_82 0u
+    wr Mp.MP1_SMN_C2PMSG_66 0xFFu
+    let smuDirtyOk = dev.Smu.Messages = 1 && dev.Smu.Unknown = 1 && not dev.Passed
+    dev.Reset()
+    let smuResetOk = smuDirtyOk && dev.Smu.Messages = 0 && dev.Smu.Unknown = 0
+
+    // --- 2. Sdma4.run() clears retrying when fetchRing() returns None.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    setupMmGart [ (0x10, 0x10000UL); (0x11, 0x11000UL); (0x12, 0x12000UL) ]
+    wr Sdma0.SDMA0_UCODE_DATA 1u
+    let sRb = 0x10000UL
+    let sPoll = 0x11000UL
+    let sFence = 0x12000UL
+    let sDws =
+        [| 8u ||| (3u <<< 28) ||| (1u <<< 31); uint32 sPoll; uint32 (sPoll >>> 32); 1u; 1u; 0u
+           5u; uint32 sFence; uint32 (sFence >>> 32); 0xCAFE_4949u |]
+    sDws |> Array.iteri (fun i d -> rawHost.W32(sRb + uint64 (i * 4), d))
+    rawHost.W32(sPoll, 0u)
+    rawHost.W32(sFence, 0u)
+    wr Sdma0.SDMA0_GFX_RB_BASE_HI 0u
+    wr Sdma0.SDMA0_GFX_RB_BASE (uint32 (sRb >>> 8))
+    wr Sdma0.SDMA0_GFX_RB_CNTL (1u ||| (8u <<< 1))
+    wr Sdma0.SDMA0_F32_CNTL 0u
+    wr Sdma0.SDMA0_GFX_RB_WPTR (uint32 (sDws.Length * 4))
+    clock.Advance 2000L
+    let sdmaBlockedBefore = not dev.Sdma.Faulted && rawHost.R32 sFence = 0u
+    wr Sdma0.SDMA0_GFX_RB_WPTR (uint32 (sDws.Length * 4 + 1))
+    clock.Advance 5000L
+    let sdmaFaultedOnFetchNone = dev.Sdma.Faulted
+    rawHost.W32(sPoll, 1u)
+    wr Sdma0.SDMA0_GFX_RB_WPTR (uint32 (sDws.Length * 4))
+    clock.Advance 5000L
+    let sdmaClearedAfterRecovery = not dev.Sdma.Faulted && rawHost.R32 sFence = 0xCAFE_4949u
+    let sdmaRetryResetOk = sdmaBlockedBefore && sdmaFaultedOnFetchNone && sdmaClearedAfterRecovery
+
+    // --- 3. Gfx9.runQueue() clears q.Retrying on WrappedRingFetch.ReadFault.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    setupGfxGart [ (0x20, 0x20000UL); (0x21, 0x21000UL); (0x22, 0x22000UL) ]
+    wr Gc.CP_ME_RAM_DATA 1u
+    wr Gc.CP_PFP_UCODE_DATA 1u
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let gRb = 0x20000UL
+    let gWait = 0x21000UL
+    let gOut = 0x22000UL
+    let gDws =
+        [| pm4 0x3Cu 5; 3u ||| (1u <<< 4); uint32 gWait; uint32 (gWait >>> 32); 1u; 1u; 0u
+           pm4 0x37u 3; (2u <<< 8); uint32 gOut; uint32 (gOut >>> 32); 0xBEEF_4949u |]
+    gDws |> Array.iteri (fun i d -> rawHost.W32(gRb + uint64 (i * 4), d))
+    rawHost.W32(gWait, 0u)
+    rawHost.W32(gOut, 0u)
+    wr Gc.CP_RB0_BASE_HI 0u
+    wr Gc.CP_RB0_BASE (uint32 (gRb >>> 8))
+    wr Gc.CP_RB0_CNTL 7u
+    wr Gc.CP_ME_CNTL 0u
+    wr Gc.CP_RB0_WPTR (uint32 gDws.Length)
+    clock.Advance 2000L
+    let gfxBlockedBefore = not dev.Gfx.GfxFaulted && rawHost.R32 gOut = 0u
+    wr Gc.CP_RB0_BASE_HI 0x100u
+    clock.Advance 5000L
+    let gfxFaultedOnReadFault = dev.Gfx.GfxFaulted
+    wr Gc.CP_RB0_BASE_HI 0u
+    rawHost.W32(gWait, 1u)
+    wr Gc.CP_ME_CNTL 0u
+    clock.Advance 5000L
+    let gfxClearedAfterRecovery = not dev.Gfx.GfxFaulted && rawHost.R32 gOut = 0xBEEF_4949u
+    let gfxRetryResetOk = gfxBlockedBefore && gfxFaultedOnReadFault && gfxClearedAfterRecovery
+
+    check (chipName + " Vega W49 SMU10 reset & SDMA4/GFX9 stale retrying clear")
+        (smuResetOk && sdmaRetryResetOk && gfxRetryResetOk)
+        ($"smu=({smuDirtyOk},{smuResetOk}) sdma=({sdmaBlockedBefore},{sdmaFaultedOnFetchNone},{sdmaClearedAfterRecovery},out=0x{rawHost.R32 sFence:x}) gfx=({gfxBlockedBefore},{gfxFaultedOnReadFault},{gfxClearedAfterRecovery},out=0x{rawHost.R32 gOut:x})")
+
+let private testNavi22W49Guards () =
+    let mem = SparseNavi22Memory(12UL <<< 30)
+    let logs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logs.Add msg }
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    dev.AttachMemory(mem)
+    let wrBuf = Array.zeroCreate<byte> 4
+    let wr5 off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(wrBuf, 0, 4), v) |> ignore
+        dev.BarWrite(5, off, wrBuf, 4)
+    let gcReg r = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 r) * 4UL
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+
+    // unmapHqdQueue clears stale q.AtomicReturn immediately on dequeue.
+    let hqdRb = 0x418000UL
+    let mqd = 0x41A000UL
+    let atomAddr = 0x41C000UL
+    mem.Write32(atomAddr, 0x55u)
+    let ringDws =
+        [| pm4 Navi22Regs.PACKET3_ATOMIC_MEM 7; 0x0Fu; uint32 atomAddr; uint32 (atomAddr >>> 32); 1u; 0u; 0u; 0u; 0u |]
+    ringDws |> Array.iteri (fun i d -> mem.Write32(hqdRb + uint64 (i * 4), d))
+    let selectMec me pipe queue = ((uint32 me &&& 3u) <<< 2) ||| (uint32 pipe &&& 3u) ||| ((uint32 queue &&& 7u) <<< 8)
+    wr5 (gcReg Navi22Regs.CP_MEC_CNTL) 0u
+    wr5 (gcReg Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 0 0)
+    wr5 (gcReg Navi22Regs.CP_MQD_BASE_ADDR) (uint32 mqd)
+    wr5 (gcReg Navi22Regs.CP_MQD_BASE_ADDR_HI) (uint32 (mqd >>> 32))
+    wr5 (gcReg Navi22Regs.CP_HQD_VMID) 0u
+    wr5 (gcReg Navi22Regs.CP_HQD_PQ_BASE) (uint32 (hqdRb >>> 8))
+    wr5 (gcReg Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (hqdRb >>> 40))
+    wr5 (gcReg Navi22Regs.CP_HQD_PQ_CONTROL) 9u
+    wr5 (gcReg Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    wr5 (gcReg Navi22Regs.CP_HQD_PQ_WPTR_HI) 0u
+    wr5 (gcReg Navi22Regs.CP_HQD_PQ_WPTR_LO) (uint32 ringDws.Length)
+    wr5 (gcReg Navi22Regs.CP_HQD_ACTIVE) 1u
+    let beforeVal = dev.HqdAtomicReturn(1, 0, 0)
+    let memAfter = mem.Read32(atomAddr)
+    wr5 (gcReg Navi22Regs.CP_HQD_DEQUEUE_REQUEST) 1u
+    let afterVal = dev.HqdAtomicReturn(1, 0, 0)
+    let ok = beforeVal = 0x55UL && memAfter = 0x56u && not (dev.HqdActive(1, 0, 0)) && afterVal = 0UL
+    check "Navi22 W49 unmapHqdQueue AtomicReturn clear" ok
+        ($"before=0x{beforeVal:x} mem=0x{memAfter:x} active={dev.HqdActive(1, 0, 0)} after=0x{afterVal:x}")
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -18339,6 +18504,7 @@ let main argv =
             testNavi22W46Guards ()
             testNavi22W47Guards ()
             testNavi22W48Guards ()
+            testNavi22W49Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -18371,5 +18537,6 @@ let main argv =
             testVegaW46Guards c
             testVegaW47Guards c
             testVegaW48Guards c
+            testVegaW49Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

@@ -215,6 +215,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         setHqd q Gc.CP_HQD_PQ_RPTR (uint32 q.Rptr)
         setHqd q Gc.CP_HQD_PQ_WPTR_LO (uint32 q.Wptr)
         setHqd q Gc.CP_HQD_PQ_WPTR_HI (uint32 (q.Wptr >>> 32))
+        q.AtomicReturn <- 0UL
         q.Faulted <- false
         q.Retrying <- false
         q.Ibs <- []
@@ -806,10 +807,12 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     match WrappedRing.fetch view baseA size rp avail with
                     | WrappedRingFetch.Overflow ->
                         q.Faulted <- true
+                        q.Retrying <- false
                         ctx.Lint("cp_ring_fault", $"{q.Name}:overflow", $"CP {q.Name}: ring address overflow at 0x{baseA:x} (rp {rp}, {avail} dw)")
                         Idle
                     | WrappedRingFetch.ReadFault faultAddr ->
                         q.Faulted <- true
+                        q.Retrying <- false
                         ctx.Lint("cp_ring_fault", q.Name, $"CP {q.Name}: ring read fault at 0x{faultAddr:x}")
                         Idle
                     | WrappedRingFetch.Data buf ->
