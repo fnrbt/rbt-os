@@ -132,7 +132,7 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     else
                         let raw = Array.zeroCreate<byte> (n * 4)
                         let firstOk = views.[0].ReadBytes(baseA + rpOff, raw, 0, first * 4)
-                        let wrapOk = n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
+                        let wrapOk = not firstOk || n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
                         if not firstOk || not wrapOk then
                             let faultAddr = if not firstOk then baseA + rpOff else baseA
                             ctx.Lint("vcn_dec_ring_fault", "dec", $"VCN dec: ring read fault at 0x{faultAddr:x} ({n} dw)")
@@ -332,7 +332,7 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 else
                     let raw = Array.zeroCreate<byte> (n * 4)
                     let firstOk = views.[0].ReadBytes(baseA + rpOff, raw, 0, first * 4)
-                    let wrapOk = n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
+                    let wrapOk = not firstOk || n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
                     if not firstOk || not wrapOk then
                         let faultAddr = if not firstOk then baseA + rpOff else baseA
                         ctx.Lint("vcn_jpeg_ring_fault", "jpeg", $"JPEG: ring read fault at 0x{faultAddr:x} ({n} dw)")

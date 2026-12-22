@@ -192,13 +192,19 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let mutable wptrFault = false
             if postedDoorbells.Remove(doorbell, &posted) then setQueueWptr q posted
             elif wptrAddr <> 0UL then
-                match tryRead64 view wptrAddr with
-                | Some v -> q.Wptr <- v
-                | None ->
+                if wptrAddr > UInt64.MaxValue - 7UL then
                     wptrFault <- true
                     q.Faulted <- true
                     q.Wptr <- mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI]
-                    ctx.Lint("kiq_wptr_fault", q.Name, $"KIQ: wptr read fault at 0x{wptrAddr:x} (vmid {view.Vmid})")
+                    ctx.Lint("kiq_wptr_fault", $"{q.Name}:overflow", $"KIQ: wptr address overflow at 0x{wptrAddr:x} (vmid {view.Vmid})")
+                else
+                    match tryRead64 view wptrAddr with
+                    | Some v -> q.Wptr <- v
+                    | None ->
+                        wptrFault <- true
+                        q.Faulted <- true
+                        q.Wptr <- mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI]
+                        ctx.Lint("kiq_wptr_fault", q.Name, $"KIQ: wptr read fault at 0x{wptrAddr:x} (vmid {view.Vmid})")
             else q.Wptr <- mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI]
             q.Ibs <- []
             ctx.Log($"""CP: MAP_QUEUES {q.Name} doorbell 0x{doorbell:x} ring 0x{baseOf q:x} ({sizeDwOf q} dw)""")
@@ -497,17 +503,22 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 else
                     // PAL accepts dword-aligned comparisons, not just qwords.
                     let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)
-                    match tryRead64 view a with
-                    | None ->
+                    if a > UInt64.MaxValue - 7UL then
                         q.Faulted <- true
-                        ctx.Lint("cp_cond_ib_fault", q.Name, $"CP {q.Name}: COND_IB read fault at 0x{a:x} (vmid {view.Vmid})")
+                        ctx.Lint("cp_cond_ib_fault", $"{q.Name}:overflow", $"CP {q.Name}: COND_IB address overflow at 0x{a:x} (vmid {view.Vmid})")
                         Fault len
-                    | Some value ->
-                        let mask = mc (dw 4) (dw 5)
-                        let reference = mc (dw 6) (dw 7)
-                        if Cmp.test func (value &&& mask) reference then target 8 view.Vmid false
-                        elif mode = 2u then target 11 view.Vmid false
-                        else Ok len
+                    else
+                        match tryRead64 view a with
+                        | None ->
+                            q.Faulted <- true
+                            ctx.Lint("cp_cond_ib_fault", q.Name, $"CP {q.Name}: COND_IB read fault at 0x{a:x} (vmid {view.Vmid})")
+                            Fault len
+                        | Some value ->
+                            let mask = mc (dw 4) (dw 5)
+                            let reference = mc (dw 6) (dw 7)
+                            if Cmp.test func (value &&& mask) reference then target 8 view.Vmid false
+                            elif mode = 2u then target 11 view.Vmid false
+                            else Ok len
             | _ ->
                 ctx.Lint("pm4_ib_size", string len, $"CP {q.Name}: invalid IB packet length {len}")
                 Ok len
@@ -588,7 +599,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     let span = uint64 (bytes - 1)
                     if dst > UInt64.MaxValue - span || ((srcSel = 0u || srcSel = 3u) && src > UInt64.MaxValue - span) then
                         q.Faulted <- true
-                        ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA address overflow src=0x{src:x} dst=0x{dst:x} ({bytes} B, vmid {view.Vmid})")
+                        ctx.Lint("cp_dma_data_fault", $"{q.Name}:overflow", $"CP {q.Name}: DMA_DATA address overflow src=0x{src:x} dst=0x{dst:x} ({bytes} B, vmid {view.Vmid})")
                         Fault len
                     else
                         let b = Array.zeroCreate<byte> bytes
@@ -655,9 +666,13 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 Fault len
             else
                 let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
-                if a <> 0UL && not (tryWrite64 view a (mc (dw 5) (dw 6))) then
-                    q.Faulted <- true
-                    ctx.Lint("cp_query_status_fault", q.Name, $"CP {q.Name}: QUERY_STATUS write fault at 0x{a:x} (vmid {view.Vmid})")
+                if a <> 0UL then
+                    if a > UInt64.MaxValue - 7UL then
+                        q.Faulted <- true
+                        ctx.Lint("cp_query_status_fault", $"{q.Name}:overflow", $"CP {q.Name}: QUERY_STATUS address overflow at 0x{a:x} (vmid {view.Vmid})")
+                    elif not (tryWrite64 view a (mc (dw 5) (dw 6))) then
+                        q.Faulted <- true
+                        ctx.Lint("cp_query_status_fault", q.Name, $"CP {q.Name}: QUERY_STATUS write fault at 0x{a:x} (vmid {view.Vmid})")
                 Ok len
         | 0x15u | 0x16u ->
             ctx.Lint("pm4_dispatch", q.Name, $"""CP {q.Name}: DISPATCH_{if op = 0x15u then "DIRECT" else "INDIRECT"} not yet connected to the shader engine""")
@@ -792,7 +807,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     else
                     let raw = Array.zeroCreate<byte> (avail * 4)
                     let firstOk = view.ReadBytes(baseA + rOff, raw, 0, first * 4)
-                    let wrapOk = avail <= first || view.ReadBytes(baseA, raw, first * 4, (avail - first) * 4)
+                    let wrapOk = not firstOk || avail <= first || view.ReadBytes(baseA, raw, first * 4, (avail - first) * 4)
                     if not firstOk || not wrapOk then
                         let faultAddr = if not firstOk then baseA + rOff else baseA
                         q.Faulted <- true
