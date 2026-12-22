@@ -9917,12 +9917,16 @@ let instantiateComponent
                                                         let localIdx = fIdx - tMod.Imports.Length
                                                         if localIdx < 0 || localIdx >= tMod.FuncTypeIdxs.Length then
                                                             if fIdx < tMod.Imports.Length then
-                                                                let b = wasmInsts.[wIdx].BoundImports.[fIdx]
-                                                                match b with
-                                                                | BindHost (hm, hf) ->
-                                                                    if not (isGrantedCoreImport host hm hf) then linkErr <- Some NoSys
-                                                                    else bindings.[ii] <- b
-                                                                | BindCoreFunc _ | BindTypedBridge _ | BindResourceOp _ -> bindings.[ii] <- b
+                                                                let impTi = tMod.Imports.[fIdx].TypeIdx
+                                                                if impTi < 0 || impTi >= tMod.Types.Length || not (wasmTypesMatch impType tMod.Types.[impTi]) then
+                                                                    linkErr <- Some Inval
+                                                                else
+                                                                    let b = wasmInsts.[wIdx].BoundImports.[fIdx]
+                                                                    match b with
+                                                                    | BindHost (hm, hf) ->
+                                                                        if not (isGrantedCoreImport host hm hf) then linkErr <- Some NoSys
+                                                                        else bindings.[ii] <- b
+                                                                    | BindCoreFunc _ | BindTypedBridge _ | BindResourceOp _ -> bindings.[ii] <- b
                                                             else linkErr <- Some Inval
                                                         elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then
                                                             linkErr <- Some Inval
@@ -10042,10 +10046,10 @@ let instantiateComponent
                                                     | BindCoreFunc (tw, tf, _) ->
                                                         fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncExport (tw, tf)
                                                         fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
-                                                    | BindTypedBridge bIdx ->
-                                                        let br = bridges.[bIdx]
-                                                        fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncExport (br.CalleeInstIdx, br.CalleeFuncIdx)
-                                                        fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
+                                                    | BindTypedBridge _ ->
+                                                        // Never unwrap a typed bridge directly to its raw callee export,
+                                                        // which would bypass canonical ABI marshaling and handle transfer.
+                                                        linkErr <- Some Inval
                                                     | BindResourceOp (op, oid, rtid, dtor) ->
                                                         fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncResourceOp (op, oid, rtid, dtor)
                                                         fr.CoreFuncCnt <- fr.CoreFuncCnt + 1

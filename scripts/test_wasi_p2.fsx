@@ -6555,6 +6555,538 @@ let testWave10 () =
         | Err Inval -> true | _ -> false)
 
 // ============================================================================
+// 27b. Wave 11: DeclCoreInstance re-export sig checks, DeclAlias BindTypedBridge
+//      rejection, and end-to-end runWithTypedBridgesWithMode own<T> rollback
+// ============================================================================
+
+let testWave11 () =
+    let compExportCoreFunc (name: string) (idx: int) : byte[] =
+        cat [ [| 0x00uy |]; wasmName name; [| 0x00uy; 0x00uy |]; lebU32 (uint32 idx); [| 0x00uy |] ]
+    let compImportTypeSubRes (name: string) : byte[] =
+        cat [ compName false name; [| 0x03uy; 0x01uy |] ]
+    let rngCaps = { emptyCapabilities with Rng = Some (deterministicRng 0x1111UL) }
+    let u32ToU32Fn = cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x79uy; 0x00uy; 0x79uy |] ]
+    let strToU32Fn = cat [ [| 0x40uy; 0x01uy |]; wasmName "s"; [| 0x73uy; 0x00uy; 0x79uy |] ]
+
+    let mkBumpReallocMod (failAlloc: bool) =
+        let reallocBody =
+            if failAlloc then
+                codeBody [] (opI32Const 65536) // out-of-bounds offset -> Err Fault
+            else
+                codeBody [ (1, i32t) ] (cat [
+                    opI32Const 1024; opI32Load 0; opLocalTee 4;
+                    opI32Const 1024; opLocalGet 4; opLocalGet 3; opI32Add; opI32Const 15; opI32Add; opI32Const -16; [| 0x71uy |];
+                    opI32Store 0
+                ])
+        buildWasm
+            [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]
+            [] [ 0 ] 1 1
+            [ expMem "memory" 0; expFunc "cabi_realloc" 0 ]
+            [ reallocBody ]
+            [ dataSeg 1024 [| 0x00uy; 0x08uy; 0x00uy; 0x00uy |] ] // initial bump ptr = 2048
+
+    // --- A. Task 1: DeclCoreInstance direct re-export signature checks ---
+
+    // 1. BindCoreFunc re-exported directly from LCoreInstModule
+    let mkDirectReexpCoreFunc (consumerParams: byte list) (consumerResults: byte list) =
+        let provMod =
+            buildWasm [ funcType [ i32t ] [ i32t ] ] [] [ 0 ] 0 0
+                [ expFunc "f" 0 ]
+                [ codeBody [] (cat [ opLocalGet 0; opI32Const 1; opI32Add ]) ] []
+        let reexpMod =
+            buildWasm [ funcType [ i32t ] [ i32t ] ] [ impFunc "env" "f" 0 ] [] 0 0
+                [ expFunc "f" 0 ] [] []
+        let consumerMod =
+            buildWasm [ funcType consumerParams consumerResults ] [ impFunc "env" "f" 0 ] [ 0 ] 0 0
+                [ expFunc "run" 1 ]
+                [ codeBody [] (cat [ opLocalGet 0; opCall 0 ]) ] []
+        buildComponent [
+            compCoreModSec provMod                                        // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]              // coreInst 0
+            compCoreModSec reexpMod                                       // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("env", 0) ] ]  // coreInst 1
+            compCoreModSec consumerMod                                    // coreMod 2
+            compCoreInstSec [ compCoreInstInstantiate 2 [ ("env", 1) ] ]  // coreInst 2
+            compAliasSec [ compAliasCoreExport 0x00uy 2 "run" ]           // coreFunc 0
+            compTypeSec [ u32ToU32Fn ]                                    // type 0
+            compCanonSec [ compCanonLift 0 [] 0 ]                         // compFunc 0
+            compExportSec [ compExport false "run" 0x01uy 0 ]
+        ]
+
+    check "w11-reexp-corefunc-direct-match-ok" (
+        match instantiateComponent (createHost emptyCapabilities) (mkDirectReexpCoreFunc [ i32t ] [ i32t ]) 10000 1 with
+        | Ok lc -> callComponentExportTyped lc "run" [| CValU32 41u |] 5000 = Ok (Some (CValU32 42u))
+        | Err _ -> false)
+    check "w11-reexp-corefunc-direct-mismatch-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkDirectReexpCoreFunc [ i64t ] [ i64t ]) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w11-reexp-corefunc-direct-arity-mismatch-rejected" (
+        let provMod =
+            buildWasm [ funcType [ i32t ] [ i32t ] ] [] [ 0 ] 0 0
+                [ expFunc "f" 0 ] [ codeBody [] (opLocalGet 0) ] []
+        let reexpMod =
+            buildWasm [ funcType [ i32t ] [ i32t ] ] [ impFunc "env" "f" 0 ] [] 0 0
+                [ expFunc "f" 0 ] [] []
+        let consumerMod =
+            buildWasm [ funcType [ i32t; i32t ] [ i32t ] ] [ impFunc "env" "f" 0 ] [ 0 ] 0 0
+                [ expFunc "run" 1 ] [ codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opCall 0 ]) ] []
+        let comp =
+            buildComponent [
+                compCoreModSec provMod
+                compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+                compCoreModSec reexpMod
+                compCoreInstSec [ compCoreInstInstantiate 1 [ ("env", 0) ] ]
+                compCoreModSec consumerMod
+                compCoreInstSec [ compCoreInstInstantiate 2 [ ("env", 1) ] ]
+            ]
+        match instantiateComponent (createHost emptyCapabilities) comp 10000 1 with
+        | Err Inval -> true | _ -> false)
+
+    // 2. BindHost re-exported directly from LCoreInstModule
+    let mkDirectReexpHost (consumerResults: byte list) =
+        let reexpMod =
+            buildWasm [ funcType [] [ i64t ] ] [ impFunc "wasi:random/random" "get-random-u64" 0 ] [] 0 0
+                [ expFunc "rng" 0 ] [] []
+        let consumerMod =
+            buildWasm [ funcType [] consumerResults ] [ impFunc "env" "rng" 0 ] [ 0 ] 0 0
+                [ expFunc "run" 1 ] [ codeBody [] (opCall 0) ] []
+        buildComponent [
+            compCoreModSec reexpMod                                       // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]              // coreInst 0
+            compCoreModSec consumerMod                                    // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("env", 0) ] ]  // coreInst 1
+            compAliasSec [ compAliasCoreExport 0x00uy 1 "run" ]           // coreFunc 0
+            compExportSec [ compExportCoreFunc "run" 0 ]
+        ]
+
+    check "w11-reexp-host-direct-match-ok" (
+        match instantiateComponent (createHost rngCaps) (mkDirectReexpHost [ i64t ]) 10000 1 with
+        | Ok lc ->
+            match callComponentExport lc "run" [||] 5000 with
+            | Ok _ -> true | Err _ -> false
+        | Err _ -> false)
+    check "w11-reexp-host-direct-mismatch-rejected" (
+        match instantiateComponent (createHost rngCaps) (mkDirectReexpHost [ i32t ]) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w11-reexp-host-direct-ungranted-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkDirectReexpHost [ i64t ]) 10000 1 with
+        | Err NoSys -> true | _ -> false)
+
+    // 3. BindResourceOp re-exported directly from LCoreInstModule
+    let mkDirectReexpResOp (newParam: byte) (dropResults: byte list) =
+        let reexpMod =
+            buildWasm [ funcType [ i32t ] [ i32t ]; funcType [ i32t ] [] ]
+                [ impFunc "r" "new" 0; impFunc "r" "drop" 1 ] [] 0 0
+                [ expFunc "new" 0; expFunc "drop" 1 ] [] []
+        let consumerMod =
+            buildWasm
+                [ funcType [ newParam ] [ i32t ]
+                  funcType [ i32t ] dropResults
+                  funcType [ i32t ] [ i32t ] ]
+                [ impFunc "r" "new" 0; impFunc "r" "drop" 1 ] [ 2 ] 0 0
+                [ expFunc "roundtrip" 2 ]
+                [ codeBody [ (1, i32t) ] (cat [ opLocalGet 0; opCall 0; opLocalTee 1; opCall 1; opLocalGet 1 ]) ] []
+        buildComponent [
+            compTypeSec [ compTypeResource i32t None ]                    // type 0: R
+            compCanonSec [ compCanonResourceNew 0; compCanonResourceDrop 0 ] // coreFunc 0, 1
+            compCoreInstSec [ compCoreInstFromExports [ ("new", 0x00uy, 0); ("drop", 0x00uy, 1) ] ] // coreInst 0
+            compCoreModSec reexpMod                                       // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [ ("r", 0) ] ]    // coreInst 1
+            compCoreModSec consumerMod                                    // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("r", 1) ] ]    // coreInst 2
+            compAliasSec [ compAliasCoreExport 0x00uy 2 "roundtrip" ]     // coreFunc 2
+            compExportSec [ compExportCoreFunc "roundtrip" 2 ]
+        ]
+
+    check "w11-reexp-resop-direct-match-ok" (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host (mkDirectReexpResOp i32t []) 10000 1 with
+        | Ok lc ->
+            match callComponentExport lc "roundtrip" [| 77L |] 5000 with
+            | Ok r -> r.ReturnValue > 0L && activeGuestResourceCount host = 0
+            | Err _ -> false
+        | Err _ -> false)
+    check "w11-reexp-resop-new-direct-mismatch-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkDirectReexpResOp i64t []) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w11-reexp-resop-drop-direct-mismatch-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkDirectReexpResOp i32t [ i32t ]) 10000 1 with
+        | Err Inval -> true | _ -> false)
+
+    // 4. BindTypedBridge re-exported directly from LCoreInstModule (+ Task 2 DeclAlias test)
+    let mkReexpTypedBridgeComp (consumerParams: byte list) (consumerResults: byte list) (aliasBridge: bool) =
+        let calleeMod =
+            buildWasm
+                [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ]
+                  funcType [ i32t; i32t ] [ i32t ] ]
+                [] [ 0; 1 ] 1 1
+                [ expMem "memory" 0; expFunc "cabi_realloc" 0; expFunc "str_len" 1 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opI32Const 1024; opI32Load 0; opLocalTee 4;
+                      opI32Const 1024; opLocalGet 4; opLocalGet 3; opI32Add; opI32Const 15; opI32Add; opI32Const -16; [| 0x71uy |];
+                      opI32Store 0
+                  ])
+                  codeBody [] (opLocalGet 1) ]
+                [ dataSeg 1024 [| 0x00uy; 0x08uy; 0x00uy; 0x00uy |] ]
+        let reexpMod =
+            buildWasm [ funcType [ i32t; i32t ] [ i32t ] ] [ impFunc "env" "str_len" 0 ] [] 0 0
+                [ expFunc "str_len" 0 ] [] []
+        let callerMemMod = mkBumpReallocMod false
+        let consumerMod =
+            buildWasm
+                [ funcType consumerParams consumerResults
+                  funcType [ i32t ] [ i32t ] ]
+                [ impFunc "env" "str_len" 0 ] [ 1 ] 0 0
+                [ expFunc "run" 1 ]
+                [ codeBody [] (cat [ opI32Const 0; opLocalGet 0; opCall 0 ]) ] []
+        let baseParts = [
+            compCoreModSec calleeMod                                      // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]              // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"                     // coreMem 0
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"               // coreFunc 0
+                compAliasCoreExport 0x00uy 0 "str_len"                    // coreFunc 1
+            ]
+            compTypeSec [ strToU32Fn ]                                    // type 0: (string) -> u32
+            compCanonSec [ compCanonLift 1 [ compCanonOptMem 0; compCanonOptRealloc 0 ] 0 ] // compFunc 0
+            compCoreModSec callerMemMod                                   // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 1 [] ]              // coreInst 1
+            compAliasSec [
+                compAliasCoreExport 0x02uy 1 "memory"                     // coreMem 1
+                compAliasCoreExport 0x00uy 1 "cabi_realloc"               // coreFunc 2
+            ]
+            compCanonSec [ compCanonLower 0 [ compCanonOptMem 1; compCanonOptRealloc 2 ] ] // coreFunc 3
+            compCoreInstSec [ compCoreInstFromExports [ ("str_len", 0x00uy, 3) ] ] // coreInst 2
+            compCoreModSec reexpMod                                       // coreMod 2
+            compCoreInstSec [ compCoreInstInstantiate 2 [ ("env", 2) ] ]  // coreInst 3
+        ]
+        if aliasBridge then
+            buildComponent (baseParts @ [
+                compAliasSec [ compAliasCoreExport 0x00uy 3 "str_len" ]   // coreFunc 4 (MUST reject!)
+                compExportSec [ compExportCoreFunc "str_len" 4 ]
+            ])
+        else
+            buildComponent (baseParts @ [
+                compCoreModSec consumerMod                                // coreMod 3
+                compCoreInstSec [ compCoreInstInstantiate 3 [ ("env", 3) ] ] // coreInst 4
+                compAliasSec [ compAliasCoreExport 0x00uy 4 "run" ]       // coreFunc 4
+                compExportSec [ compExportCoreFunc "run" 4 ]
+            ])
+
+    check "w11-reexp-bridge-direct-match-ok" (
+        match instantiateComponent (createHost emptyCapabilities) (mkReexpTypedBridgeComp [ i32t; i32t ] [ i32t ] false) 10000 1 with
+        | Ok lc ->
+            match callComponentExport lc "run" [| 5L |] 20000 with
+            | Ok r -> r.ReturnValue = 5L
+            | Err _ -> false
+        | Err _ -> false)
+    check "w11-reexp-bridge-direct-mismatch-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkReexpTypedBridgeComp [ i32t ] [ i32t ] false) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "w11-reexp-bridge-direct-result-mismatch-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkReexpTypedBridgeComp [ i32t; i32t ] [ i64t ] false) 10000 1 with
+        | Err Inval -> true | _ -> false)
+
+    // --- B. Task 2: DeclAlias on BindTypedBridge re-export rejected cleanly ---
+    check "w11-alias-reexp-bridge-rejected" (
+        match instantiateComponent (createHost emptyCapabilities) (mkReexpTypedBridgeComp [ i32t; i32t ] [ i32t ] true) 10000 1 with
+        | Err Inval -> true | _ -> false)
+
+    // --- C. Task 3: End-to-end trampoline rollback on mid-bridge lowerCallArgs failure ---
+    // Cross-owner (root owner 0 -> nested callee owner 1) typed bridge:
+    //   take(b: borrow<R>, o: own<R>, s: string) -> u32
+    // When callee's cabi_realloc returns OOB (65536), liftCallArgs succeeds on valid "hi",
+    // transferCallArgsHandlesWithUndo borrows b and transfers o to owner 1, then lowerCallArgs
+    // fails on s -> runWithTypedBridgesWithMode MUST roll back o to owner 0 and release b.
+    let mkTrampolineRollbackComp (calleeFailAlloc: bool) (invalidUtf8: bool) =
+        let calleeMemMod = mkBumpReallocMod calleeFailAlloc
+        let calleeCoreMod =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ]                                          // 0: rep
+                  funcType [ i32t ] []                                                // 1: drop
+                  funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]                      // 2: take(bh, oh, ptr, len) -> rep
+                [ impFunc "r" "rep" 0; impFunc "r" "drop" 1 ]
+                [ 2 ] 0 0
+                [ expFunc "take" 2 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opLocalGet 1; opCall 0; opLocalSet 4;
+                      opLocalGet 1; opCall 1;
+                      opLocalGet 0; opCall 0; opI32Const 1000; [| 0x6Cuy |]; opLocalGet 4; opI32Add
+                  ]) ]
+                []
+        let calleeChild =
+            buildComponent [
+                compImportSec [ compImportTypeSubRes "r" ]                            // type 0: R (from root)
+                compTypeSec [
+                    [| 0x68uy; 0x00uy |]                                              // type 1: borrow<R>
+                    [| 0x69uy; 0x00uy |]                                              // type 2: own<R>
+                    cat [ [| 0x40uy; 0x03uy |]                                        // type 3: (b: borrow<R>, o: own<R>, s: string) -> u32
+                          wasmName "b"; [| 0x01uy |]
+                          wasmName "o"; [| 0x02uy |]
+                          wasmName "s"; [| 0x73uy |]
+                          [| 0x00uy; 0x79uy |] ]
+                ]
+                compCanonSec [ compCanonResourceRep 0; compCanonResourceDrop 0 ]      // coreFunc 0, 1
+                compCoreInstSec [ compCoreInstFromExports [ ("rep", 0x00uy, 0); ("drop", 0x00uy, 1) ] ] // coreInst 0
+                compCoreModSec calleeMemMod                                           // coreMod 0
+                compCoreInstSec [ compCoreInstInstantiate 0 [] ]                      // coreInst 1
+                compAliasSec [
+                    compAliasCoreExport 0x02uy 1 "memory"                             // coreMem 0
+                    compAliasCoreExport 0x00uy 1 "cabi_realloc"                       // coreFunc 2
+                ]
+                compCoreModSec calleeCoreMod                                          // coreMod 1
+                compCoreInstSec [ compCoreInstInstantiate 1 [ ("r", 0) ] ]            // coreInst 2
+                compAliasSec [ compAliasCoreExport 0x00uy 2 "take" ]                  // coreFunc 3
+                compCanonSec [ compCanonLift 3 [ compCanonOptMem 0; compCanonOptRealloc 2 ] 3 ] // compFunc 0
+                compExportSec [ compExport false "take" 0x01uy 0 ]
+            ]
+        let callerStrBytes = if invalidUtf8 then [| 0xFFuy; 0xFEuy |] else [| byte 'h'; byte 'i' |]
+        let callerMemMod =
+            buildWasm
+                [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]
+                [] [ 0 ] 1 1
+                [ expMem "memory" 0; expFunc "cabi_realloc" 0 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opI32Const 1024; opI32Load 0; opLocalTee 4;
+                      opI32Const 1024; opLocalGet 4; opLocalGet 3; opI32Add; opI32Const 15; opI32Add; opI32Const -16; [| 0x71uy |];
+                      opI32Store 0
+                  ]) ]
+                [ dataSeg 0 callerStrBytes
+                  dataSeg 1024 [| 0x00uy; 0x08uy; 0x00uy; 0x00uy |] ]
+        let callerMod =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ]                                          // 0: new/rep
+                  funcType [ i32t ] []                                                // 1: drop
+                  funcType [ i32t; i32t; i32t; i32t ] [ i32t ]                        // 2: env.take
+                  funcType [ i32t; i32t ] [ i32t ] ]                                  // 3: call_bridge(bh, oh)
+                [ impFunc "r" "new" 0; impFunc "r" "rep" 0; impFunc "r" "drop" 1; impFunc "env" "take" 2 ]
+                [ 0; 0; 1; 3 ] 0 0
+                [ expFunc "make" 4; expFunc "rep" 5; expFunc "drop" 6; expFunc "call_bridge" 7 ]
+                [ codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 1 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 2 ])
+                  codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Const 0; opI32Const 2; opCall 3 ]) ]
+                []
+        buildComponent [
+            compTypeSec [ compTypeResource i32t None ]                                // type 0: R
+            compNestedSec calleeChild                                                 // comp 0
+            compInstSec [ compInstInstantiate 0 [ ("r", 0x03uy, None, 0) ] ]          // compInst 0
+            compAliasSec [ compAliasExport 0x01uy 0 "take" ]                          // compFunc 0
+            compCoreModSec callerMemMod                                               // coreMod 0
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]                          // coreInst 0
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"                                 // coreMem 0
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"                           // coreFunc 0
+            ]
+            compCanonSec [
+                compCanonLower 0 [ compCanonOptMem 0; compCanonOptRealloc 0 ]         // coreFunc 1
+                compCanonResourceNew 0                                                // coreFunc 2
+                compCanonResourceRep 0                                                // coreFunc 3
+                compCanonResourceDrop 0                                               // coreFunc 4
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("take", 0x00uy, 1) ]                       // coreInst 1
+                compCoreInstFromExports [ ("new", 0x00uy, 2); ("rep", 0x00uy, 3); ("drop", 0x00uy, 4) ] // coreInst 2
+            ]
+            compCoreModSec callerMod                                                  // coreMod 1
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("env", 1); ("r", 2) ] ]    // coreInst 3
+            compAliasSec [
+                compAliasCoreExport 0x00uy 3 "make"                                   // coreFunc 5
+                compAliasCoreExport 0x00uy 3 "rep"                                    // coreFunc 6
+                compAliasCoreExport 0x00uy 3 "drop"                                   // coreFunc 7
+                compAliasCoreExport 0x00uy 3 "call_bridge"                            // coreFunc 8
+            ]
+            compExportSec [
+                compExportCoreFunc "make" 5
+                compExportCoreFunc "rep" 6
+                compExportCoreFunc "drop" 7
+                compExportCoreFunc "call_bridge" 8
+            ]
+        ]
+
+    check "w11-trampoline-bridge-pos-control" (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host (mkTrampolineRollbackComp false false) 10000 1 with
+        | Err _ -> false
+        | Ok lc ->
+            match callComponentExport lc "make" [| 111L |] 5000, callComponentExport lc "make" [| 222L |] 5000 with
+            | Ok r1, Ok r2 ->
+                let h1 = int r1.ReturnValue
+                let h2 = int r2.ReturnValue
+                let callRes = callComponentExport lc "call_bridge" [| int64 h1; int64 h2 |] 50000
+                let resOk = match callRes with Ok r -> r.ReturnValue = 111222L | Err _ -> false
+                let h2Gone = match callComponentExport lc "rep" [| int64 h2 |] 5000 with Err BadF -> true | _ -> false
+                let h1Free = guestResourceBorrowCount host h1 = Ok 0
+                let drop1Ok = match callComponentExport lc "drop" [| int64 h1 |] 5000 with Ok _ -> true | Err _ -> false
+                resOk && h2Gone && h1Free && drop1Ok && activeGuestResourceCount host = 0
+            | _ -> false)
+
+    check "w11-trampoline-bridge-lower-fail-rollback-own-and-borrow" (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host (mkTrampolineRollbackComp true false) 10000 1 with
+        | Err _ -> false
+        | Ok lc ->
+            match callComponentExport lc "make" [| 111L |] 5000, callComponentExport lc "make" [| 222L |] 5000 with
+            | Ok r1, Ok r2 ->
+                let h1 = int r1.ReturnValue
+                let h2 = int r2.ReturnValue
+                let callRes = callComponentExport lc "call_bridge" [| int64 h1; int64 h2 |] 50000
+                let failOk = callRes = Err Fault
+                let countIntact = activeGuestResourceCount host = 2
+                let h2StillLive = match callComponentExport lc "rep" [| int64 h2 |] 5000 with Ok r -> r.ReturnValue = 222L | Err _ -> false
+                let h1StillLive = match callComponentExport lc "rep" [| int64 h1 |] 5000 with Ok r -> r.ReturnValue = 111L | Err _ -> false
+                let h1Unborrowed = guestResourceBorrowCount host h1 = Ok 0
+                let h2Unborrowed = guestResourceBorrowCount host h2 = Ok 0
+                let dropBothOk =
+                    (match callComponentExport lc "drop" [| int64 h1 |] 5000 with Ok _ -> true | Err _ -> false)
+                    && (match callComponentExport lc "drop" [| int64 h2 |] 5000 with Ok _ -> true | Err _ -> false)
+                failOk && countIntact && h2StillLive && h1StillLive && h1Unborrowed && h2Unborrowed && dropBothOk && activeGuestResourceCount host = 0
+            | _ -> false)
+
+    check "w11-trampoline-bridge-lift-utf8-fail-intact" (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host (mkTrampolineRollbackComp false true) 10000 1 with
+        | Err _ -> false
+        | Ok lc ->
+            match callComponentExport lc "make" [| 333L |] 5000, callComponentExport lc "make" [| 444L |] 5000 with
+            | Ok r1, Ok r2 ->
+                let h1 = int r1.ReturnValue
+                let h2 = int r2.ReturnValue
+                let callRes = callComponentExport lc "call_bridge" [| int64 h1; int64 h2 |] 50000
+                let failOk = callRes = Err Inval
+                let h2Live = match callComponentExport lc "rep" [| int64 h2 |] 5000 with Ok r -> r.ReturnValue = 444L | Err _ -> false
+                let h1Free = guestResourceBorrowCount host h1 = Ok 0
+                failOk && activeGuestResourceCount host = 2 && h2Live && h1Free
+            | _ -> false)
+
+    // Multi-own<R> cross-owner rollback across trampoline lowerCallArgs failure
+    let mkTrampolineMultiOwnRollbackComp (calleeFailAlloc: bool) =
+        let calleeMemMod = mkBumpReallocMod calleeFailAlloc
+        let calleeCoreMod =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ]
+                  funcType [ i32t ] []
+                  funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]
+                [ impFunc "r" "rep" 0; impFunc "r" "drop" 1 ]
+                [ 2 ] 0 0
+                [ expFunc "take2" 2 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opLocalGet 0; opCall 0; opI32Const 1000; [| 0x6Cuy |];
+                      opLocalGet 1; opCall 0; opI32Add; opLocalSet 4;
+                      opLocalGet 0; opCall 1;
+                      opLocalGet 1; opCall 1;
+                      opLocalGet 4
+                  ]) ]
+                []
+        let calleeChild =
+            buildComponent [
+                compImportSec [ compImportTypeSubRes "r" ]
+                compTypeSec [
+                    [| 0x69uy; 0x00uy |]                                              // type 1: own<R>
+                    cat [ [| 0x40uy; 0x03uy |]
+                          wasmName "a"; [| 0x01uy |]
+                          wasmName "b"; [| 0x01uy |]
+                          wasmName "s"; [| 0x73uy |]
+                          [| 0x00uy; 0x79uy |] ]
+                ]
+                compCanonSec [ compCanonResourceRep 0; compCanonResourceDrop 0 ]
+                compCoreInstSec [ compCoreInstFromExports [ ("rep", 0x00uy, 0); ("drop", 0x00uy, 1) ] ]
+                compCoreModSec calleeMemMod
+                compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+                compAliasSec [
+                    compAliasCoreExport 0x02uy 1 "memory"
+                    compAliasCoreExport 0x00uy 1 "cabi_realloc"
+                ]
+                compCoreModSec calleeCoreMod
+                compCoreInstSec [ compCoreInstInstantiate 1 [ ("r", 0) ] ]
+                compAliasSec [ compAliasCoreExport 0x00uy 2 "take2" ]
+                compCanonSec [ compCanonLift 3 [ compCanonOptMem 0; compCanonOptRealloc 2 ] 2 ]
+                compExportSec [ compExport false "take2" 0x01uy 0 ]
+            ]
+        let callerMemMod =
+            buildWasm
+                [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ] ]
+                [] [ 0 ] 1 1
+                [ expMem "memory" 0; expFunc "cabi_realloc" 0 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                      opI32Const 1024; opI32Load 0; opLocalTee 4;
+                      opI32Const 1024; opLocalGet 4; opLocalGet 3; opI32Add; opI32Const 15; opI32Add; opI32Const -16; [| 0x71uy |];
+                      opI32Store 0
+                  ]) ]
+                [ dataSeg 0 [| byte 'o'; byte 'k' |]
+                  dataSeg 1024 [| 0x00uy; 0x08uy; 0x00uy; 0x00uy |] ]
+        let callerMod =
+            buildWasm
+                [ funcType [ i32t ] [ i32t ]
+                  funcType [ i32t ] []
+                  funcType [ i32t; i32t; i32t; i32t ] [ i32t ]
+                  funcType [ i32t; i32t ] [ i32t ] ]
+                [ impFunc "r" "new" 0; impFunc "r" "rep" 0; impFunc "r" "drop" 1; impFunc "env" "take2" 2 ]
+                [ 0; 0; 1; 3 ] 0 0
+                [ expFunc "make" 4; expFunc "rep" 5; expFunc "drop" 6; expFunc "call_bridge" 7 ]
+                [ codeBody [] (cat [ opLocalGet 0; opCall 0 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 1 ])
+                  codeBody [] (cat [ opLocalGet 0; opCall 2 ])
+                  codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Const 0; opI32Const 2; opCall 3 ]) ]
+                []
+        buildComponent [
+            compTypeSec [ compTypeResource i32t None ]
+            compNestedSec calleeChild
+            compInstSec [ compInstInstantiate 0 [ ("r", 0x03uy, None, 0) ] ]
+            compAliasSec [ compAliasExport 0x01uy 0 "take2" ]
+            compCoreModSec callerMemMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"
+            ]
+            compCanonSec [
+                compCanonLower 0 [ compCanonOptMem 0; compCanonOptRealloc 0 ]
+                compCanonResourceNew 0
+                compCanonResourceRep 0
+                compCanonResourceDrop 0
+            ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("take2", 0x00uy, 1) ]
+                compCoreInstFromExports [ ("new", 0x00uy, 2); ("rep", 0x00uy, 3); ("drop", 0x00uy, 4) ]
+            ]
+            compCoreModSec callerMod
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("env", 1); ("r", 2) ] ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 3 "make"
+                compAliasCoreExport 0x00uy 3 "rep"
+                compAliasCoreExport 0x00uy 3 "drop"
+                compAliasCoreExport 0x00uy 3 "call_bridge"
+            ]
+            compExportSec [
+                compExportCoreFunc "make" 5
+                compExportCoreFunc "rep" 6
+                compExportCoreFunc "drop" 7
+                compExportCoreFunc "call_bridge" 8
+            ]
+        ]
+
+    check "w11-trampoline-multi-own-rollback-on-lower-fail" (
+        let host = createHost emptyCapabilities
+        match instantiateComponent host (mkTrampolineMultiOwnRollbackComp true) 10000 1 with
+        | Err _ -> false
+        | Ok lc ->
+            match callComponentExport lc "make" [| 55L |] 5000, callComponentExport lc "make" [| 66L |] 5000 with
+            | Ok r1, Ok r2 ->
+                let h1 = int r1.ReturnValue
+                let h2 = int r2.ReturnValue
+                let callRes = callComponentExport lc "call_bridge" [| int64 h1; int64 h2 |] 50000
+                let failOk = callRes = Err Fault
+                let countIntact = activeGuestResourceCount host = 2
+                let h1Live = match callComponentExport lc "rep" [| int64 h1 |] 5000 with Ok r -> r.ReturnValue = 55L | Err _ -> false
+                let h2Live = match callComponentExport lc "rep" [| int64 h2 |] 5000 with Ok r -> r.ReturnValue = 66L | Err _ -> false
+                let dropOk =
+                    (match callComponentExport lc "drop" [| int64 h1 |] 5000 with Ok _ -> true | Err _ -> false)
+                    && (match callComponentExport lc "drop" [| int64 h2 |] 5000 with Ok _ -> true | Err _ -> false)
+                failOk && countIntact && h1Live && h2Live && dropOk && activeGuestResourceCount host = 0
+            | _ -> false)
+
+// ============================================================================
 // 28. Built-in bootProbe ()
 // ============================================================================
 
@@ -6589,6 +7121,7 @@ testWave7 ()
 testWave8 ()
 testWave9 ()
 testWave10 ()
+testWave11 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
