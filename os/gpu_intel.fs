@@ -1636,6 +1636,11 @@ let regPsrCtlA = 0x60800                 // TRANS_PSR_CTL(A), bit 31 enable
 let mutable intelBlc = -1                // backlight controller (-1 = none)
 let mutable intelBlcFreq = 0
 let mutable intelBlcPct = 0
+let mutable intelAuxBlcReady = 0         // 1 when eDP AUX/DPCD backlight probed & supported
+let mutable intelAuxBlcLsb = 0           // 1 when 16-bit (MSB+LSB), 0 when 8-bit (MSB only)
+let mutable intelAuxBlcEn = 0            // 1 when DP_EDP_BACKLIGHT_AUX_ENABLE_CAP is set
+let mutable intelAuxBlcPort = 0          // eDP AUX channel / port index (port A = 0)
+let mutable intelAuxBlcMax = 0           // 0xFF (8-bit) or 0xFFFF (16-bit)
 
 let intelPanelIsOn () = if ((intelRd ((regPpStatus 0) * 1<regoff>)) &&& ppOnIdleMask) = ppOnIdle then 1 else 0
 
@@ -1677,6 +1682,16 @@ let intelPanelPowerOff () =
     if intelBlc >= 0 && (IntelScanout.backlightLayoutOf gpuPciDid intelDisplayVer (intelPchIsCnp = 1) = IntelScanout.blcLayoutBxt || intelBlc = 0) then
         let blc0 = intelRd ((regBlcCtl intelBlc) * 1<regoff>)
         if blc0 <> -1 then intelWr ((regBlcCtl intelBlc) * 1<regoff>) (blc0 &&& ~~~blcPwmEnable)
+    elif intelAuxBlcReady = 1 && intelAuxBlcEn = 1 then
+        let read reg = intelRd (reg * 1<regoff>)
+        let write reg value = intelWr (reg * 1<regoff>) value
+        let struct (ok, c720, _, _, _) =
+            IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdDisplayControl 1 read write delayUs
+        if ok then
+            let nextCtl = IntelScanout.edpAuxBlcDisplayCtlVal c720 false
+            if nextCtl >= 0 && nextCtl <> (c720 &&& 0xFF) then
+                let _ = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdDisplayControl nextCtl 0 1 read write delayUs
+                ()
     intelWr ((regPpControl 0) * 1<regoff>) ((intelRd ((regPpControl 0) * 1<regoff>)) &&& ~~~5)
     let _ = intelRd ((regPpControl 0) * 1<regoff>)
     let _ = intelWaitBits (regPpStatus 0) (1 <<< 31) 0
@@ -1784,6 +1799,133 @@ let intelPsrCheck () =
         putS "[GPU-INTEL] PSR was on: disabled\n"
     else putS "[GPU-INTEL] PSR off\n"
 
+let intelAuxBlcSetPct (pct: int) =
+    if intelAuxBlcReady = 0 then 0
+    else
+        let p = gpuClamp pct 0 100
+        let lsb = intelAuxBlcLsb = 1
+        let level = IntelScanout.edpAuxBlcLevelFromPct p lsb
+        let struct (msb, lo, nBytes) = IntelScanout.edpAuxBlcEncodeBrightness level lsb
+        let read reg = intelRd (reg * 1<regoff>)
+        let write reg value = intelWr (reg * 1<regoff>) value
+        if IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdBacklightBrightnessMsb msb lo nBytes read write delayUs then
+            intelBlcPct <- p
+            gpuBrightnessPct <- p
+            putS "[GPU-INTEL] eDP AUX brightness "
+            putd p
+            putS "% level="
+            putd level
+            putc 47
+            putd intelAuxBlcMax
+            nl ()
+            1
+        else
+            putS "[GPU-INTEL] eDP AUX brightness write FAILED\n"
+            0
+
+let intelAuxBlcReadPct () =
+    if intelAuxBlcReady = 0 then -1
+    else
+        let lsb = intelAuxBlcLsb = 1
+        let nBytes = if lsb then 2 else 1
+        let read reg = intelRd (reg * 1<regoff>)
+        let write reg value = intelWr (reg * 1<regoff>) value
+        let struct (ok, msb, lo, _, _) =
+            IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightBrightnessMsb nBytes read write delayUs
+        if not ok then -1
+        else
+            let level = IntelScanout.edpAuxBlcDecodeBrightness msb lo lsb
+            IntelScanout.edpAuxBlcPctFromLevel level lsb
+
+let intelAuxBlcProbe (port: int) =
+    intelAuxBlcReady <- 0
+    intelAuxBlcLsb <- 0
+    intelAuxBlcEn <- 0
+    intelAuxBlcMax <- 0
+    if not (IntelScanout.vbtBlcIsAux vbtBlcType vbtBlcMethod) then 0
+    else
+        let read reg = intelRd (reg * 1<regoff>)
+        let write reg value = intelWr (reg * 1<regoff>) value
+        let struct (ok, c701, c702, c703, c704) =
+            IntelScanout.edpAuxDpcdRead4 port IntelScanout.edpDpcdGeneralCap1 4 read write delayUs
+        if not ok then
+            putS "[GPU-INTEL] eDP AUX backlight cap read FAILED\n"
+            0
+        else
+            let struct (auxSet, auxEn, lsb, maxLvl) = IntelScanout.edpAuxBlcDecodeCaps c701 c702 c703 c704
+            if not auxSet then
+                putS "[GPU-INTEL] eDP AUX backlight unsupported by DPCD caps\n"
+                0
+            else
+                intelAuxBlcPort <- port
+                intelAuxBlcLsb <- if lsb then 1 else 0
+                intelAuxBlcEn <- if auxEn then 1 else 0
+                intelAuxBlcMax <- maxLvl
+                intelAuxBlcReady <- 1
+                putS "[GPU-INTEL] eDP AUX backlight ready: "
+                putd (if lsb then 16 else 8)
+                putS "-bit aux-en="
+                putd intelAuxBlcEn
+                nl ()
+                1
+
+let intelAuxBlcEnable (enable: bool) =
+    if intelAuxBlcReady = 0 then 0
+    else
+        let read reg = intelRd (reg * 1<regoff>)
+        let write reg value = intelWr (reg * 1<regoff>) value
+        let modeOk =
+            if not enable then true
+            else
+                let struct (okM, c721, _, _, _) =
+                    IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet 1 read write delayUs
+                if not okM then false
+                else
+                    let nextMode = IntelScanout.edpAuxBlcModeVal c721 true
+                    if nextMode < 0 then false
+                    elif nextMode = (c721 &&& 0xFF) then true
+                    else IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet nextMode 0 1 read write delayUs
+        if not modeOk then 0
+        elif intelAuxBlcEn = 0 then 1
+        else
+            let struct (okC, c720, _, _, _) =
+                IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdDisplayControl 1 read write delayUs
+            if not okC then 0
+            else
+                let nextCtl = IntelScanout.edpAuxBlcDisplayCtlVal c720 enable
+                if nextCtl < 0 then 0
+                elif nextCtl = (c720 &&& 0xFF) then 1
+                elif IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdDisplayControl nextCtl 0 1 read write delayUs then 1
+                else 0
+
+let intelAuxBlcInit () =
+    if intelAuxBlcProbe 0 = 1 then
+        let read reg = intelRd (reg * 1<regoff>)
+        let write reg value = intelWr (reg * 1<regoff>) value
+        let struct (okM, c721, _, _, _) =
+            IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet 1 read write delayUs
+        let struct (okC, c720, _, _, _) =
+            if intelAuxBlcEn = 1 then
+                IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdDisplayControl 1 read write delayUs
+            else struct (true, IntelScanout.edpBlcEnable, 0, 0, 0)
+        let alreadyDpcd = okM && (c721 &&& IntelScanout.edpBlcModeMask) = IntelScanout.edpBlcModeDpcd
+        let alreadyOn = okC && (intelAuxBlcEn = 0 || (c720 &&& IntelScanout.edpBlcEnable) <> 0)
+        if alreadyDpcd && alreadyOn then
+            let pct = intelAuxBlcReadPct ()
+            if pct >= 0 then
+                intelBlcPct <- pct
+                putS "[GPU-INTEL] eDP AUX backlight on (kept) "
+                putd pct
+                putS "%\n"
+            else
+                let _ = intelAuxBlcSetPct 100
+                let _ = intelAuxBlcEnable true
+                ()
+        else
+            if intelAuxBlcSetPct 100 = 1 then
+                let _ = intelAuxBlcEnable true
+                ()
+
 let intelPanelInit () =
     intelBlc <- intelResolveBlc ()
     if intelPanelIsOn () = 1 then
@@ -1793,6 +1935,7 @@ let intelPanelInit () =
         let _ = intelPanelPowerOn ()
         intelWaitFrames ((vbtT8 + 166) / 167 + 1)
     if intelBlc >= 0 && intelPanelIsOn () = 1 then intelBacklightInit ()
+    elif IntelScanout.vbtBlcIsAux vbtBlcType vbtBlcMethod && intelPanelIsOn () = 1 then intelAuxBlcInit ()
     intelPsrCheck ()
 
 // HSW/BDW/SKL gate the backlight at 0%; Gen12 uses the duty register.
@@ -1812,6 +1955,8 @@ let intelSetBrightness (pct: int) =
                 gpuBrightnessPct <- pct
                 1
             else 0
+    elif intelAuxBlcReady = 1 then
+        intelAuxBlcSetPct pct
     elif intelBlc < 0 || intelBlcFreq = 0 then 0
     elif intelBacklightLayout () = IntelScanout.blcLayoutSptPch && intelBlc <> 0 then 0
     else
@@ -2016,7 +2161,7 @@ let intelPublish () =
     gpuFbStride <- intelDrawStride ()
     gpuFbBpp <- 32
     intelDispOn <- 1          // gpu_disp.fs dispatches to intelDo* (no closures)
-    gpuBrightnessPct <- if intelBlc >= 0 && intelBlcFreq > 0 then intelBlcPct else -1
+    gpuBrightnessPct <- if (intelBlc >= 0 && intelBlcFreq > 0) || intelAuxBlcReady = 1 then intelBlcPct else -1
     gpuDirtyClear ()
     gpuReady <- 1
     putS "[GPU-INTEL] takeover OK: "

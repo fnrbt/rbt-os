@@ -1378,6 +1378,386 @@ let checkGen9Wave12 () =
         maud540 < maud270 && maud270 < maud162
     pipeBcSeqOk && blcMethodOk && retrainOk && maudShiftOk
 
+// Wave 13:
+//  1. eDP AUX/DPCD backlight helpers & callback-based AUX DPCD transactions
+//     (0x701..0x704 caps, 0x720..0x723 control/mode/brightness 8-bit & 16-bit,
+//     -1 / SEND_BUSY / timeout / NACK / DEFER retry / 0xFFFF payload safety).
+//  2. Mock-MMIO mdDisable pwSkl PW_2 release sequencing:
+//     pipe A audio -> pipe B on -> pipe A audio off -> pipe B off -> PW_2 release.
+//  3. Mock-MMIO audio.WellOwned rollback on PW_2 release timeout + retries.
+//  4. Mock-MMIO mdAudioSyncDpLink register assertions across in-place DP retrain
+//     rate drop (540000 -> 270000 -> 162000 kHz), HW and opt-in SW Maud modes.
+let checkGen9Wave13 () =
+    // --- 1. eDP AUX/DPCD backlight encoding/decoding & mock AUX bank ---
+    let struct (c16Ok, c16En, c16Lsb, c16Max) = edpAuxBlcDecodeCaps 0x05 0x06 0x00 0x00
+    let struct (c8Ok, c8En, c8Lsb, c8Max) = edpAuxBlcDecodeCaps 0x01 0x02 0x00 0x00
+    let struct (cNoAux, _, _, cNoMax) = edpAuxBlcDecodeCaps 0x05 0x01 0x00 0x00
+    let struct (cErr, _, _, cErrMax) = edpAuxBlcDecodeCaps 0x05 0x06 -1 0x00
+    let capsOk =
+        c16Ok && c16En && c16Lsb && c16Max = 0xFFFF &&
+        c8Ok && not c8En && not c8Lsb && c8Max = 0xFF &&
+        not cNoAux && cNoMax = 0 &&
+        not cErr && cErrMax = 0
+
+    let mutable scaleOk =
+        edpAuxBlcModeVal -1 true = -1 &&
+        edpAuxBlcModeVal 0x10 true = 0x12 &&
+        edpAuxBlcModeVal 0x12 false = 0x10 &&
+        edpAuxBlcModeVal 0xFF true = 0xFE &&
+        edpAuxBlcDisplayCtlVal -1 true = -1 &&
+        edpAuxBlcDisplayCtlVal 0x10 true = 0x11 &&
+        edpAuxBlcDisplayCtlVal 0x11 false = 0x10 &&
+        edpAuxBlcEncodeBrightness 0x1234 true = struct (0x12, 0x34, 2) &&
+        edpAuxBlcEncodeBrightness 0x12345 true = struct (0xFF, 0xFF, 2) &&
+        edpAuxBlcEncodeBrightness -5 true = struct (0x00, 0x00, 2) &&
+        edpAuxBlcEncodeBrightness 0xAB false = struct (0xAB, 0x00, 1) &&
+        edpAuxBlcEncodeBrightness 0x123 false = struct (0xFF, 0x00, 1) &&
+        edpAuxBlcDecodeBrightness 0x12 0x34 true = 0x1234 &&
+        edpAuxBlcDecodeBrightness 0xFF 0xFF true = 0xFFFF &&
+        edpAuxBlcDecodeBrightness 0xAB 0 false = 0xAB &&
+        edpAuxBlcDecodeBrightness -1 0x34 true = -1 &&
+        edpAuxBlcDecodeBrightness 0x12 -1 true = -1 &&
+        edpAuxBlcPctFromLevel -1 true = -1
+    for p = 0 to 100 do
+        if edpAuxBlcPctFromLevel (edpAuxBlcLevelFromPct p false) false <> p then scaleOk <- false
+        if edpAuxBlcPctFromLevel (edpAuxBlcLevelFromPct p true) true <> p then scaleOk <- false
+
+    // Mock DP AUX controller bank with backing DPCD dictionary.
+    let dpcd = System.Collections.Generic.Dictionary<int, int>()
+    dpcd.[0x701] <- 0x05; dpcd.[0x702] <- 0x06; dpcd.[0x703] <- 0x00; dpcd.[0x704] <- 0x00
+    dpcd.[0x720] <- 0x10; dpcd.[0x721] <- 0x08; dpcd.[0x722] <- 0xFF; dpcd.[0x723] <- 0xFF
+    let auxCtlReg = 0x64010
+    let auxData0 = 0x64014
+    let auxData1 = 0x64018
+    let mutable auxCtlState = 0
+    let mutable auxD0 = 0
+    let mutable auxD1 = 0
+    let mutable auxDeferLeft = 0
+    let mutable auxForceCtl = 0 // 0 normal, -1 unreadable, 1 stuck busy, 2 timeout, 3 rxErr, 4 nack
+    let mutable auxTxCount = 0
+    let auxRead r =
+        if r = auxCtlReg then
+            if auxForceCtl = -1 then -1
+            elif auxForceCtl = 1 then 1 <<< 31
+            else auxCtlState
+        elif r = auxData0 then auxD0
+        elif r = auxData1 then auxD1
+        else 0
+    let auxWrite r v =
+        if r = auxData0 then auxD0 <- v
+        elif r = auxData1 then auxD1 <- v
+        elif r = auxCtlReg then
+            if (v &&& (1 <<< 31)) <> 0 then
+                auxTxCount <- auxTxCount + 1
+                let req = (auxD0 >>> 28) &&& 0xF
+                let addr = (auxD0 >>> 8) &&& 0xFFFFF
+                let len = (auxD0 &&& 0xFF) + 1
+                if auxForceCtl = 2 then
+                    auxCtlState <- 1 <<< 28
+                elif auxForceCtl = 3 then
+                    auxCtlState <- 1 <<< 25
+                elif auxDeferLeft > 0 then
+                    auxDeferLeft <- auxDeferLeft - 1
+                    auxD0 <- 0x20 <<< 24 // native DEFER
+                    auxCtlState <- (1 <<< 30) ||| (1 <<< 20)
+                elif auxForceCtl = 4 then
+                    auxD0 <- 0x10 <<< 24 // native NACK
+                    auxCtlState <- (1 <<< 30) ||| (1 <<< 20)
+                elif req = 9 then // native DPCD read
+                    let getB a = if dpcd.ContainsKey a then dpcd.[a] else 0
+                    let b0 = getB addr
+                    let b1 = if len >= 2 then getB (addr + 1) else 0
+                    let b2 = if len >= 3 then getB (addr + 2) else 0
+                    let b3 = if len >= 4 then getB (addr + 3) else 0
+                    auxD0 <- (b0 <<< 16) ||| (b1 <<< 8) ||| b2
+                    auxD1 <- b3 <<< 24
+                    auxCtlState <- (1 <<< 30) ||| ((len + 1) <<< 20)
+                elif req = 8 then // native DPCD write
+                    dpcd.[addr] <- (auxD1 >>> 24) &&& 0xFF
+                    if len >= 2 then dpcd.[addr + 1] <- (auxD1 >>> 16) &&& 0xFF
+                    auxD0 <- 0
+                    auxCtlState <- (1 <<< 30) ||| (1 <<< 20)
+                else
+                    auxCtlState <- 1 <<< 25
+            else
+                auxCtlState <- auxCtlState &&& ~~~v
+    let noDelay (_: int) = ()
+    // Read 0x701..0x704 with 2 DEFER retries before ACK.
+    auxDeferLeft <- 2
+    let struct (rdCapOk, r701, r702, r703, r704) =
+        edpAuxDpcdRead4 0 edpDpcdGeneralCap1 4 auxRead auxWrite noDelay
+    let capTxCount = auxTxCount
+    let struct (dSet, dEn, dLsb, dMax) = edpAuxBlcDecodeCaps r701 r702 r703 r704
+    // Read 0x722..0x723 = 0xFFFF (must NOT be misread as MMIO -1 error).
+    let struct (rdMaxOk, mHi, mLo, _, _) =
+        edpAuxDpcdRead4 0 edpDpcdBacklightBrightnessMsb 2 auxRead auxWrite noDelay
+    // Write mode (0x721), brightness (0x722..0x723 = 50% -> 32768 = 0x8000), enable (0x720).
+    let wrModeOk =
+        edpAuxDpcdWrite2 0 edpDpcdBacklightModeSet (edpAuxBlcModeVal dpcd.[0x721] true) 0 1 auxRead auxWrite noDelay
+    let struct (bMsb, bLsb, bLen) = edpAuxBlcEncodeBrightness (edpAuxBlcLevelFromPct 50 true) true
+    let wrBrtOk =
+        edpAuxDpcdWrite2 0 edpDpcdBacklightBrightnessMsb bMsb bLsb bLen auxRead auxWrite noDelay
+    let wrCtlOk =
+        edpAuxDpcdWrite2 0 edpDpcdDisplayControl (edpAuxBlcDisplayCtlVal dpcd.[0x720] true) 0 1 auxRead auxWrite noDelay
+    // Error guards: -1 CTL, stuck BUSY, timeout, rxErr, NACK.
+    auxForceCtl <- -1
+    let struct (errUnrd, _, _, _, _) = edpAuxDpcdRead4 0 edpDpcdGeneralCap1 4 auxRead auxWrite noDelay
+    auxForceCtl <- 1
+    let struct (errBusy, _, _, _, _) = edpAuxDpcdRead4 0 edpDpcdGeneralCap1 4 auxRead auxWrite noDelay
+    auxForceCtl <- 2
+    let errTout = edpAuxDpcdWrite2 0 edpDpcdDisplayControl 1 0 1 auxRead auxWrite noDelay
+    auxForceCtl <- 3
+    let errRx = edpAuxDpcdWrite2 0 edpDpcdDisplayControl 1 0 1 auxRead auxWrite noDelay
+    auxForceCtl <- 4
+    let errNack = edpAuxDpcdWrite2 0 edpDpcdDisplayControl 1 0 1 auxRead auxWrite noDelay
+    auxForceCtl <- 0
+    let auxBankOk =
+        rdCapOk && dSet && dEn && dLsb && dMax = 0xFFFF && capTxCount = 3 &&
+        rdMaxOk && edpAuxBlcDecodeBrightness mHi mLo true = 0xFFFF &&
+        wrModeOk && dpcd.[0x721] = 0x0A &&
+        wrBrtOk && dpcd.[0x722] = 0x80 && dpcd.[0x723] = 0x00 &&
+        wrCtlOk && dpcd.[0x720] = 0x11 &&
+        not errUnrd && not errBusy && not errTout && not errRx && not errNack
+
+    // --- 2. Mock-MMIO mdDisable pwSkl PW_2 release sequencing ---
+    let regPwrCtl = 0x45404
+    let regAudCfg0 = 0x65000
+    let regAudMCts0 = 0x65028
+    let regAudVld = 0x650C0
+    let regTransConfB = sklTransConfReg false 1 // 0x71008
+    let regTransConfC = sklTransConfReg false 2 // 0x72008
+    let mmio = System.Collections.Generic.Dictionary<int, int>()
+    let mutable writes = 0
+    let mutable wellOffStuck = false
+    let mRd r = if mmio.ContainsKey r then mmio.[r] else 0
+    let mWr r v =
+        writes <- writes + 1
+        if r = regPwrCtl then
+            let cur = mRd r
+            let req2 = 1 <<< 3
+            let st2 = 1 <<< 2
+            let next =
+                if (v &&& req2) <> 0 then v ||| st2
+                elif wellOffStuck then (v &&& ~~~req2) ||| (cur &&& st2)
+                else v &&& ~~~st2
+            mmio.[r] <- next
+        elif r = regTransConfB || r = regTransConfC then
+            mmio.[r] <- if (v &&& (1 <<< 31)) <> 0 then v ||| (1 <<< 30) else 0
+        else
+            mmio.[r] <- v
+    let moPipe = [| 0; -1; -1 |]
+    let aSlots = [| -1; -1; -1; -1 |]
+    let aTmds = [| 0; 0; 0; 0 |]
+    let aRates = [| 48000; 0; 0; 0 |]
+    let mutable aPowerRefs = 0
+    let mutable aWellOwned = false
+    let aActiveSlots () =
+        let mutable n = 0
+        for t = 0 to 3 do if aSlots.[t] >= 0 then n <- n + 1
+        n
+    let pipesBcActive pwrCtl =
+        let mutable active = false
+        for s = 0 to moPipe.Length - 1 do
+            if moPipe.[s] >= 1 then active <- true
+        if not active && audioWellIsOn pwrCtl 3 then
+            let cb = mRd regTransConfB
+            let cc = mRd regTransConfC
+            if cb = -1 || cc = -1 || (cb &&& 0xC0000000) <> 0 || (cc &&& 0xC0000000) <> 0 then
+                active <- true
+        active
+    let mdWellOffModel idx =
+        let cur = mRd regPwrCtl
+        if cur = -1 then 0
+        elif (cur &&& (1 <<< (2 * idx + 1))) = 0 then 1
+        else
+            mWr regPwrCtl (cur &&& ~~~(1 <<< (2 * idx + 1)))
+            if ((mRd regPwrCtl) &&& (1 <<< (2 * idx))) = 0 then 1 else 0
+    let adMaybeReleaseWell () =
+        if audioShouldReleaseWell 3 aWellOwned aPowerRefs (aActiveSlots ()) false then
+            let pwrCtl = mRd regPwrCtl
+            if pwrCtl <> -1 && not (pipesBcActive pwrCtl) then
+                let idx = audioPowerWellIdx 3
+                if audioWellDisableVal pwrCtl 3 = -1 then
+                    aWellOwned <- false
+                elif mdWellOffModel idx = 1 then
+                    aWellOwned <- false
+    let mdAudioOff s =
+        for t = 0 to 3 do
+            if aSlots.[t] = s then
+                if audioWellReady (mRd regPwrCtl) 3 then
+                    let cfg = mRd (regAudCfg0 + t * 0x100)
+                    if cfg <> -1 then mWr (regAudCfg0 + t * 0x100) (audioOffCfgVal cfg true)
+                    let vld = mRd regAudVld
+                    if vld <> -1 then mWr regAudVld (vld &&& ~~~(5 <<< (4 * t)))
+                aSlots.[t] <- -1
+                adMaybeReleaseWell ()
+    let mdDisable s =
+        let p = moPipe.[s]
+        if p >= 0 then
+            mdAudioOff s
+            if p = 1 then mWr regTransConfB 0
+            elif p = 2 then mWr regTransConfC 0
+            moPipe.[s] <- -1
+            if p >= 1 then adMaybeReleaseWell ()
+
+    // Step A: initial PW_1 only (0x01); pipe A audio acquires PW_2 (0x0D, WellOwned = true).
+    mmio.[regPwrCtl] <- 0x00000001
+    mmio.[regAudCfg0] <- 1 <<< 29
+    mmio.[regAudVld] <- 0x05
+    mmio.[regTransConfB] <- 0
+    mmio.[regTransConfC] <- 0
+    mWr regPwrCtl 0x00000009 // becomes 0x0D
+    aWellOwned <- true
+    aSlots.[0] <- 0
+    let seqStep1 = mRd regPwrCtl = 0x0000000D && aWellOwned && aActiveSlots () = 1
+
+    // Step B: turn pipe B on.
+    moPipe.[1] <- 1
+    mWr regTransConfB 0x80000000 // becomes 0xC0000000
+    let seqStep2 = mRd regTransConfB = 0xC0000000 && pipesBcActive (mRd regPwrCtl)
+
+    // Step C: pipe A audio off while pipe B is still on -> PW_2 MUST stay on & owned.
+    mdAudioOff 0
+    let seqStep3 =
+        aActiveSlots () = 0 &&
+        mRd regAudCfg0 = audioOffCfgVal (1 <<< 29) true &&
+        mRd regAudVld = 0 &&
+        mRd regPwrCtl = 0x0000000D &&
+        aWellOwned
+
+    // Step D: pipe B off via mdDisable -> clears moPipe.[1] & TRANS_CONF_B, releases PW_2 (both req and state clear -> 0x01).
+    mdDisable 1
+    let seqStep4 =
+        moPipe.[1] = -1 &&
+        mRd regTransConfB = 0 &&
+        mRd regPwrCtl = 0x00000001 &&
+        not aWellOwned
+
+    // Guard checks: HDA PowerRefs > 0, WellOwned = false, TRANS_CONF_C unreadable (-1).
+    mmio.[regPwrCtl] <- 0x0000000D; aWellOwned <- true; aPowerRefs <- 1
+    adMaybeReleaseWell ()
+    let holdRefOk = mRd regPwrCtl = 0x0000000D && aWellOwned
+    aPowerRefs <- 0; aWellOwned <- false
+    adMaybeReleaseWell ()
+    let holdUnownedOk = mRd regPwrCtl = 0x0000000D && not aWellOwned
+    aWellOwned <- true; mmio.[regTransConfC] <- -1
+    adMaybeReleaseWell ()
+    let holdPipeCUnrdOk = mRd regPwrCtl = 0x0000000D && aWellOwned
+    mmio.[regTransConfC] <- 0
+
+    // --- 3. audio.WellOwned rollback on PW_2 release timeout ---
+    mmio.[regPwrCtl] <- 0x0000000D
+    aWellOwned <- true
+    wellOffStuck <- true
+    adMaybeReleaseWell ()
+    // req bit 3 cleared to 0x05, state bit 2 stuck 1 -> mdWellOff timed out -> WellOwned MUST stay true.
+    let timeoutStaysOwned = mRd regPwrCtl = 0x00000005 && aWellOwned
+    // Unreadable PWR_WELL_CTL2 (-1) must leave WellOwned true with zero writes.
+    mmio.[regPwrCtl] <- -1
+    writes <- 0
+    adMaybeReleaseWell ()
+    let unrdStaysOwned = writes = 0 && aWellOwned
+    // Req bit already clear (0x05) on retry clears WellOwned safely via audioWellDisableVal = -1.
+    mmio.[regPwrCtl] <- 0x00000005
+    adMaybeReleaseWell ()
+    let clearAfterReqGone = not aWellOwned
+    // Fresh release once hardware clears state bit 2 -> PW_2 off (0x01), WellOwned = false.
+    mmio.[regPwrCtl] <- 0x0000000D
+    aWellOwned <- true
+    wellOffStuck <- false
+    adMaybeReleaseWell ()
+    let retryReleaseOk = mRd regPwrCtl = 0x00000001 && not aWellOwned
+    let wellTimeoutOk = timeoutStaysOwned && unrdStaysOwned && clearAfterReqGone && retryReleaseOk
+
+    // --- 4. mdAudioSyncDpLink register assertions across DP retrain rate drop ---
+    let moRate = [| 540000 |]
+    let syncDpLink (useSwMaud: bool) (s: int) (p: int) =
+        if p >= 0 && p < 4 && aSlots.[p] = s then
+            let oldRate = aTmds.[p]
+            let newRate = moRate.[s]
+            if dpAudioNeedsLinkUpdate true true oldRate newRate then
+                if audioWellReady (mRd regPwrCtl) 3 then
+                    aTmds.[p] <- newRate
+                    let curCfg = mRd (regAudCfg0 + p * 0x100)
+                    if curCfg <> -1 then
+                        let curM = mRd (regAudMCts0 + p * 0x100)
+                        let struct (cfgVal, mVal, _, _) =
+                            dpAudioRegVals curCfg (if curM <> -1 then curM else 0) aRates.[p] newRate useSwMaud
+                        mWr (regAudCfg0 + p * 0x100) cfgVal
+                        if curM <> -1 then
+                            mWr (regAudMCts0 + p * 0x100) mVal
+                    if isValidDpAudioLinkRate newRate then 1 else 0
+                else 0
+            else 1
+        else 1
+
+    // HW Maud mode (default): 540000 -> 270000 -> 162000 kHz.
+    mmio.[regPwrCtl] <- 0x00000005
+    mmio.[regAudCfg0] <- (1 <<< 30) ||| (1 <<< 28) ||| (0x9 <<< 16) ||| (0x123 <<< 4)
+    mmio.[regAudMCts0] <- (1 <<< 20) ||| 0x12345
+    aSlots.[0] <- 0; aTmds.[0] <- 540000; aRates.[0] <- 48000; moRate.[0] <- 270000
+    let hwR1 = syncDpLink false 0 0
+    let hwOk1 =
+        hwR1 = 1 && aTmds.[0] = 270000 &&
+        mRd regAudCfg0 = ((1 <<< 30) ||| (1 <<< 29)) &&
+        mRd regAudMCts0 = (1 <<< 21)
+    // Unchanged rate: zero writes.
+    writes <- 0
+    let hwSame = syncDpLink false 0 0
+    let hwSameOk = hwSame = 1 && writes = 0
+
+    // Opt-in SW Maud mode: 540000 -> 270000 -> 162000 kHz exact Maud/Naud register encoding.
+    aTmds.[0] <- 540000; moRate.[0] <- 540000
+    mmio.[regAudCfg0] <- 1 <<< 30
+    mmio.[regAudMCts0] <- 0
+    // Force initial 540 MHz SW Maud via aTmds mismatch sentinel
+    aTmds.[0] <- 810000
+    let sw540 = syncDpLink true 0 0
+    let sw540Ok =
+        sw540 = 1 && aTmds.[0] = 540000 &&
+        mRd regAudCfg0 = dpAudioCfgValWithNaud (1 <<< 30) dpAudioNaudDefault &&
+        mRd regAudMCts0 = dpAudioMCtsValWithMaud 0 1491
+    moRate.[0] <- 270000
+    let sw270 = syncDpLink true 0 0
+    let sw270Ok =
+        sw270 = 1 && aTmds.[0] = 270000 &&
+        mRd regAudCfg0 = dpAudioCfgValWithNaud (1 <<< 30) dpAudioNaudDefault &&
+        mRd regAudMCts0 = dpAudioMCtsValWithMaud 0 2983
+    moRate.[0] <- 162000
+    let sw162 = syncDpLink true 0 0
+    let sw162Ok =
+        sw162 = 1 && aTmds.[0] = 162000 &&
+        mRd regAudCfg0 = dpAudioCfgValWithNaud (1 <<< 30) dpAudioNaudDefault &&
+        mRd regAudMCts0 = dpAudioMCtsValWithMaud 0 4971
+
+    // PW_2 off: returns 0, zero writes, Tmds.[0] unchanged.
+    mmio.[regPwrCtl] <- 0x00000001
+    moRate.[0] <- 270000
+    writes <- 0
+    let pwOffRet = syncDpLink true 0 0
+    let pwOffOk = pwOffRet = 0 && writes = 0 && aTmds.[0] = 162000
+
+    // Invalid live rate (148500): returns 0.
+    mmio.[regPwrCtl] <- 0x00000005
+    moRate.[0] <- 148500
+    let badRateOk = syncDpLink false 0 0 = 0
+
+    // Unreadable AUD_CONFIG_A (-1): zero writes; unreadable AUD_M_CTS_ENABLE_A (-1): writes CFG only.
+    mmio.[regAudCfg0] <- -1; mmio.[regAudMCts0] <- 0; aTmds.[0] <- 540000; moRate.[0] <- 270000
+    writes <- 0
+    let unrdCfgOk = syncDpLink true 0 0 = 1 && writes = 0
+    mmio.[regAudCfg0] <- 1 <<< 30; mmio.[regAudMCts0] <- -1; aTmds.[0] <- 540000; moRate.[0] <- 270000
+    writes <- 0
+    let unrdMCtsOk =
+        syncDpLink true 0 0 = 1 && writes = 1 &&
+        mRd regAudCfg0 = dpAudioCfgValWithNaud (1 <<< 30) dpAudioNaudDefault &&
+        mRd regAudMCts0 = -1
+
+    let syncOk = hwOk1 && hwSameOk && sw540Ok && sw270Ok && sw162Ok && pwOffOk && badRateOk && unrdCfgOk && unrdMCtsOk
+    capsOk && scaleOk && auxBankOk &&
+    seqStep1 && seqStep2 && seqStep3 && seqStep4 && holdRefOk && holdUnownedOk && holdPipeCUnrdOk &&
+    wellTimeoutOk && syncOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -1431,4 +1811,5 @@ let main () =
     if result = 42 && not (checkGen9Wave10 ()) then result <- 480
     if result = 42 && not (checkGen9Wave11 ()) then result <- 490
     if result = 42 && not (checkGen9Wave12 ()) then result <- 500
+    if result = 42 && not (checkGen9Wave13 ()) then result <- 510
     result
