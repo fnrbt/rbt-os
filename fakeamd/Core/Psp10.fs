@@ -70,6 +70,23 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
     let wr32 (b: byte[]) o (v: uint32) = BitConverter.TryWriteBytes(Span(b, o, 4), v) |> ignore
     let tryRead32 (va: uint64) =
         if view.ReadBytes(va, tmp4, 0, 4) then Some (rd32 tmp4 0) else None
+    // Side-effect-free snapshot for rollback so unmapped/write-only TA buffers
+    // keep their existing write-fault semantics without latching a read fault.
+    let trySnapshot32 (va: uint64) =
+        if va > UInt64.MaxValue - 3UL then None
+        else
+            let firstOff = int (va &&& 0xFFFUL)
+            if firstOff <= 4092 then
+                match gmc.Mm.Translate(0, va, false) with
+                | Phys p when gmc.Mem.Read(p, tmp4, 0, 4) -> Some (rd32 tmp4 0)
+                | _ -> None
+            else
+                let n1 = 4096 - firstOff
+                let n2 = 4 - n1
+                match gmc.Mm.Translate(0, va, false), gmc.Mm.Translate(0, va + uint64 n1, false) with
+                | Phys p1, Phys p2 when gmc.Mem.Read(p1, tmp4, 0, n1) && gmc.Mem.Read(p2, tmp4, n1, n2) ->
+                    Some (rd32 tmp4 0)
+                | _ -> None
     let tryWrite32 (va: uint64) (v: uint32) =
         wr32 tmp4 0 v
         view.WriteBytes(va, tmp4, 0, 4)
@@ -210,7 +227,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                         let id = rd32 cmdBuf 8
                         // Validate/update TA shared buffer before committing command state.
                         let mutable taOk = true
-                        let mutable queryTaShm = 0UL
+                        let mutable taRollback : (uint64 * uint32 option * bool) option = None
                         if id = 3u then
                             let sid = rd32 cmdBuf 28
                             match taShared.TryGetValue sid with
@@ -243,23 +260,33 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                                     match isQueryTa with
                                     | None -> ()
                                     | Some true ->
+                                        let prevRet = trySnapshot32 (shm + 32UL)
                                         if not (tryWrite32 (shm + 4UL) 0u) then taFault "write" (shm + 4UL)
                                         elif not (tryWrite32 (shm + 32UL) 0xABu) then
                                             // Restore w1 (verified 1u on read above) so retry sees the original buffer.
                                             tryWrite32 (shm + 4UL) 1u |> ignore
                                             taFault "write" (shm + 32UL)
                                         else
-                                            queryTaShm <- shm
+                                            taRollback <- Some (shm, prevRet, true)
                                     | Some false ->
+                                        let prevDtm = trySnapshot32 (shm + 8UL)
                                         if not (tryWrite32 (shm + 8UL) 0u) then taFault "write" (shm + 8UL)
+                                        else taRollback <- Some (shm, prevDtm, false)
                             | _ -> ()
                         if not taOk then
                             failures <- failures + 1
                             stop <- true
                         else
                             let rollbackQueryTa () =
-                                if queryTaShm <> 0UL then
-                                    tryWrite32 (queryTaShm + 4UL) 1u |> ignore
+                                match taRollback with
+                                | Some (shm, prevOpt, true) ->
+                                    tryWrite32 (shm + 4UL) 1u |> ignore
+                                    match prevOpt with
+                                    | Some prev -> tryWrite32 (shm + 32UL) prev |> ignore
+                                    | None -> ()
+                                | Some (shm, Some prev, false) ->
+                                    tryWrite32 (shm + 8UL) prev |> ignore
+                                | _ -> ()
                             let status, pending = execute ()
                             if not (view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96)) then   // response first
                                 rollbackQueryTa ()

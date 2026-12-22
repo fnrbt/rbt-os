@@ -17593,6 +17593,200 @@ let private testNavi22W45Guards () =
         (sdmaP1Ok && sdmaP2Ok && kiqPass1Ok && kiqPass2Ok)
         ($"sdma=({sdmaP1Ok}[blk={dev.SdmaBlocked 0},exec={dev.SdmaExecuted 0}],{sdmaP2Ok}[f=0x{mem.Read32 sFence:x}]) kiq=({kiqPass1Ok}[m1=0x{mem.Read32 mark1:x},m2=0x{mem.Read32 mark2:x}],{kiqPass2Ok}[logs={logs.Count}])")
 
+let private testVegaW46Guards (chipName: string) =
+    let logMsgs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let clock = ManualClock()
+    let dev = AmdApu(opts, rawHost, clock)
+    let wrBuf = Array.zeroCreate<byte> 4
+    let rdBuf = Array.zeroCreate<byte> 4
+    let wr bar (off: uint64) (v: uint32) =
+        BitConverter.TryWriteBytes(Span(wrBuf, 0, 4), v) |> ignore
+        dev.BarWrite(bar, off, wrBuf, 4)
+    let rd bar (off: uint64) =
+        Array.Clear(rdBuf, 0, 4)
+        dev.BarRead(bar, off, rdBuf, 4)
+        BitConverter.ToUInt32(rdBuf, 0)
+    let wrReg reg (v: uint32) = wr 5 (uint64 reg * 4UL) v
+    let rdReg reg = rd 5 (uint64 reg * 4UL)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let devL = AmdApu(opts, host, clock)
+    let wrL reg (v: uint32) =
+        BitConverter.TryWriteBytes(Span(wrBuf, 0, 4), v) |> ignore
+        devL.BarWrite(5, uint64 reg * 4UL, wrBuf, 4)
+
+    // --- 1. Device.fs BAR4 ioIndexHi & Nbio.fs MM_INDEX_HI must not wrap/alias register 0.
+    dev.Reset()
+    let origReg0 = 0x1357_2468u
+    dev.Regs.[0] <- origReg0
+    // (8UL <<< 31) >>> 2 = 0x1_0000_0000UL -> int truncates to 0 without bounds check!
+    wr 4 0x18UL 8u
+    wr 4 0x00UL 0u
+    let bar4Rd = rd 4 0x04UL
+    wr 4 0x04UL 0xAAAA_BBBBu
+    let bar4Ok = bar4Rd = 0u && dev.Regs.[0] = origReg0
+
+    wrReg Nbio.MM_INDEX_HI 8u
+    wrReg Nbio.MM_INDEX 0u
+    let nbioRd = rdReg Nbio.MM_DATA
+    wrReg Nbio.MM_DATA 0xCCCC_DDDDu
+    let nbioOk = nbioRd = 0u && dev.Regs.[0] = origReg0
+
+    // Invalid sub-dword MMIO write lengths (0 and 5) must be ignored cleanly.
+    let badBuf = [| 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy |]
+    dev.BarWrite(5, 0UL, badBuf, 0)
+    dev.BarWrite(5, 0UL, badBuf, 5)
+    let subDwOk = dev.Regs.[0] = origReg0
+
+    // --- 2. PciConfig.HostOwned avoids signed off + len overflow.
+    let pciHostOwnedOk =
+        PciConfig.HostOwned(0x40, Int32.MaxValue) &&
+        not (PciConfig.HostOwned(0xA0, 0)) &&
+        not (PciConfig.HostOwned(0xA0, -4)) &&
+        not (PciConfig.HostOwned(Int32.MaxValue, 4))
+
+    // --- 3. Psp10 rolls back shm+32 (QUERY_TA) and shm+8 (non-QUERY_TA) on fence write fault.
+    devL.Reset(); logMsgs.Clear(); devL.Lint.Reset()
+    let ptMm = 0x10000UL
+    let pRing = 0x20000UL
+    let pCmd = 0x21000UL
+    let pFence = 0x22000UL
+    let pShm = 0x23000UL
+    let setupMmGart (entries: (int * uint64) list) =
+        wrL Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 ptMm)
+        wrL Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 (uint32 (ptMm >>> 32))
+        wrL Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wrL Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wrL Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x1Fu
+        wrL Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wrL Mmhub.VM_CONTEXT0_CNTL 1u
+        for i in 0 .. 31 do rawHost.W64(ptMm + uint64 i * 8UL, 0UL)
+        for idx, pa in entries do rawHost.W64(ptMm + uint64 idx * 8UL, pa ||| 1UL)
+    setupMmGart [ (0, pRing); (1, pCmd); (2, pFence); (3, pShm) ]
+    let clearCmd () = for i in 0 .. 255 do rawHost.W32(pCmd + uint64 (i * 4), 0u)
+    let writePspFrame slot cmdMc fenceMc fenceVal =
+        let off = uint64 (slot * 64)
+        rawHost.W64(pRing + off + 0UL, cmdMc)
+        rawHost.W64(pRing + off + 12UL, fenceMc)
+        rawHost.W32(pRing + off + 20UL, fenceVal)
+    wrL Mp.MP0_SMN_C2PMSG_69 0u
+    wrL Mp.MP0_SMN_C2PMSG_70 0u
+    wrL Mp.MP0_SMN_C2PMSG_71 0x1000u
+    wrL Mp.MP0_SMN_C2PMSG_64 (2u <<< 16)
+    let shmVa = 0x3000UL
+    rawHost.W32(pShm + 0UL, 1u)
+    rawHost.W32(pShm + 4UL, 1u)
+    rawHost.W32(pShm + 8UL, 0u)
+    rawHost.W32(pShm + 32UL, 0x1234_5678u)
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 1u) // LOAD_TA
+    rawHost.W32(pCmd + 36UL, 64u)
+    rawHost.W64(pCmd + 44UL, shmVa)
+    writePspFrame 0 0x1000UL 0x2000UL 0x4601u
+    wrL Mp.MP0_SMN_C2PMSG_67 16u
+    // QUERY_TA with unmapped fenceMc 0x5000UL -> rollback shm+4 AND shm+32.
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u)
+    rawHost.W32(pCmd + 28UL, 1u)
+    rawHost.W32(pCmd + 32UL, 1u)
+    writePspFrame 1 0x1000UL 0x5000UL 0x4602u
+    wrL Mp.MP0_SMN_C2PMSG_67 32u
+    let pspQueryRbOk =
+        rawHost.R32(pShm + 4UL) = 1u &&
+        rawHost.R32(pShm + 32UL) = 0x1234_5678u
+    // Map fence and retry QUERY_TA -> commits cleanly.
+    rawHost.W64(ptMm + 5UL * 8UL, pFence ||| 1UL)
+    rawHost.W32(pFence, 0u)
+    wrL Mp.MP0_SMN_C2PMSG_67 32u
+    let pspQueryRetryOk =
+        rawHost.R32(pShm + 4UL) = 0u &&
+        rawHost.R32(pShm + 32UL) = 0xABu &&
+        rawHost.R32(pFence) = 0x4602u
+    // Non-QUERY_TA (taCmd = 2) with unmapped fenceMc 0x6000UL -> rollback shm+8.
+    rawHost.W32(pShm + 8UL, 0xDEAD_BEEFu)
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u)
+    rawHost.W32(pCmd + 28UL, 1u)
+    rawHost.W32(pCmd + 32UL, 2u)
+    writePspFrame 2 0x1000UL 0x6000UL 0x4603u
+    wrL Mp.MP0_SMN_C2PMSG_67 48u
+    let pspDtmRbOk = rawHost.R32(pShm + 8UL) = 0xDEAD_BEEFu
+    rawHost.W64(ptMm + 6UL * 8UL, pFence ||| 1UL)
+    rawHost.W32(pFence, 0u)
+    wrL Mp.MP0_SMN_C2PMSG_67 48u
+    let pspDtmRetryOk = rawHost.R32(pShm + 8UL) = 0u && rawHost.R32(pFence) = 0x4603u
+
+    // --- 4. Sdma4 resumed IB fault stops execution before subsequent ring packets.
+    devL.Reset(); logMsgs.Clear(); devL.Lint.Reset()
+    let sRing = 0x30000UL
+    let sIb = 0x31000UL
+    let sFlag = 0x32000UL
+    let sFence = 0x33000UL
+    setupMmGart [ (0x10, sRing); (0x11, sIb); (0x12, sFlag); (0x13, sFence) ]
+    // IB: POLL_REGMEM (mem, eq, va=0x12000, ref=1, mask=1), then FENCE to unmapped 0x15000.
+    rawHost.W32(sFlag, 0u)
+    rawHost.W32(sFence, 0u)
+    let ibDws =
+        [| (1u <<< 31) ||| (3u <<< 28) ||| 8u // POLL_REGMEM mem EQ
+           0x12000u; 0u; 1u; 1u; 1u
+           5u; 0x15000u; 0u; 0xBAD0_0001u |] // FENCE to unmapped page
+    ibDws |> Array.iteri (fun i d -> rawHost.W32(sIb + uint64 (i * 4), d))
+    // Ring: INDIRECT to 0x11000 (10 dw), then FENCE to mapped 0x13000.
+    let ringDws =
+        [| 4u; 0x11000u; 0u; uint32 ibDws.Length; 0u; 0u
+           5u; 0x13000u; 0u; 0x4646_BEEFu |]
+    ringDws |> Array.iteri (fun i d -> rawHost.W32(sRing + uint64 (i * 4), d))
+    wrL Sdma0.SDMA0_UCODE_DATA 1u
+    wrL Sdma0.SDMA0_GFX_RB_BASE (uint32 (0x10000UL >>> 8))
+    wrL Sdma0.SDMA0_GFX_RB_BASE_HI 0u
+    wrL Sdma0.SDMA0_GFX_IB_CNTL 1u
+    wrL Sdma0.SDMA0_GFX_RB_CNTL ((10u <<< 1) ||| 1u) // 4 KiB ring
+    wrL Sdma0.SDMA0_F32_CNTL 0u
+    wrL Sdma0.SDMA0_GFX_RB_WPTR_HI 0u
+    wrL Sdma0.SDMA0_GFX_RB_WPTR (uint32 (ringDws.Length * 4))
+    let sdmaBlockedOk = not devL.Sdma.Faulted && rawHost.R32 sFence = 0u
+    // Unblock POLL_REGMEM; IB resumes, hits FENCE fault at 0x15000, must NOT execute ring FENCE at 0x13000.
+    rawHost.W32(sFlag, 1u)
+    clock.Advance(20_000L)
+    let sdmaResumeFaultOk = devL.Sdma.Faulted && rawHost.R32 sFence = 0u
+
+    check (chipName + " Vega W46 BAR4/MM_INDEX_HI alias, HostOwned overflow, Psp10 TA rollback & Sdma4 IB resume fault")
+        (bar4Ok && nbioOk && subDwOk && pciHostOwnedOk && pspQueryRbOk && pspQueryRetryOk && pspDtmRbOk && pspDtmRetryOk && sdmaBlockedOk && sdmaResumeFaultOk)
+        ($"bar4={bar4Ok} nbio={nbioOk} subDw={subDwOk} pci={pciHostOwnedOk} psp=({pspQueryRbOk},{pspQueryRetryOk},{pspDtmRbOk},{pspDtmRetryOk}) sdma=({sdmaBlockedOk},{sdmaResumeFaultOk})")
+
+let private testNavi22W46Guards () =
+    let mem = SparseNavi22Memory(12UL <<< 30)
+    let logs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logs.Add msg }
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    dev.AttachMemory(mem)
+    let buf8 = Array.zeroCreate<byte> 8
+    let barSize = uint64 dev.Chip.DoorbellBarSize
+    dev.BarWrite(2, barSize, buf8, 8)
+    dev.BarWrite(2, barSize - 4UL, buf8, 8)
+    dev.BarWrite(2, 0xFFFFFFFFFFFFFFF8UL, buf8, 8)
+    let oobLogs = logs |> Seq.filter (fun m -> m.Contains "BAR2 doorbell OOB write") |> Seq.length
+    let oobOk = oobLogs = 3
+    check "Navi22 W46 BAR2 doorbell OOB bounds guard"
+        oobOk
+        ($"oobLogs={oobLogs}")
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -17657,6 +17851,7 @@ let main argv =
             testNavi22W43Guards ()
             testNavi22W44Guards ()
             testNavi22W45Guards ()
+            testNavi22W46Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -17686,5 +17881,6 @@ let main argv =
             testVegaW43Guards c
             testVegaW44Guards c
             testVegaW45Guards c
+            testVegaW46Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

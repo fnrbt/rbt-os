@@ -30,7 +30,9 @@ type Nbio7(ctx: Ctx, smnRead: uint32 -> uint32, smnWrite: uint32 -> uint32 -> un
         r.OnWrite(Nbio.MM_INDEX, fun _ v -> mmIndex <- v)
         r.OnRead(Nbio.MM_INDEX_HI, fun _ -> mmIndexHi)
         r.OnWrite(Nbio.MM_INDEX_HI, fun _ v -> mmIndexHi <- v)
-        let mmAddr () = int (((uint64 mmIndexHi <<< 31) ||| uint64 (mmIndex &&& 0x7FFFFFFFu)) >>> 2)
+        let mmAddr () =
+            let dw = ((uint64 mmIndexHi <<< 31) ||| uint64 (mmIndex &&& 0x7FFFFFFFu)) >>> 2
+            if dw < uint64 r.Size then int dw else -1
         r.OnRead(Nbio.MM_DATA, fun _ -> let a = mmAddr () in if a = Nbio.MM_DATA then 0u else r.Read a)
         r.OnWrite(Nbio.MM_DATA, fun _ v -> let a = mmAddr () in if a <> Nbio.MM_DATA then r.Write(a, v))
         // PCIE_INDEX/DATA and PCIE_INDEX2/DATA2: SMN.

@@ -3132,7 +3132,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             // is accessible, not a firmware-programmed DCN3 plane.
             elif off >= mmio DCE 2 0x81 && off <= mmio DCE 2 0x95 &&
                  (off - mmio DCE 2 0x81) % 16UL = 0UL then read 0x90000000u
-            elif off = fbTop then read (uint32 ((vramSize - 1UL) >>> 24))
+            elif off = fbTop then read (if vramSize = 0UL then 0u else uint32 ((vramSize - 1UL) >>> 24))
             elif off = fbBase || off = fbOffset then () // VRAM starts at GPU physical address zero.
             elif enableMailboxStubs && off = sdmaReg 0 Navi22Regs.SDMA0_STATUS_REG then
                 let s = sdmaState.[0]
@@ -3167,13 +3167,17 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             elif off = 4UL && mmIndex &&& 0x80000000u <> 0u then
                 let pos = (uint64 mmIndexHi <<< 31) ||| uint64 (mmIndex &&& 0x7fffffffu)
                 match vram with
-                | Some m when pos <= vramSize - 4UL && m.ReadBytes(pos, buf, 0, 4) ->
+                | Some m when vramSize >= 4UL && pos <= vramSize - 4UL && m.ReadBytes(pos, buf, 0, 4) ->
                     if pos = tmr then observe "VRAM discovery header read"
                 | _ -> report "VRAM indirect read out of range"
             else report ($"BAR{bar} read 0x{off:x}")
         else report ($"BAR{bar} read 0x{off:x}")
     member _.BarWrite(bar: int, off: uint64, buf: byte[], len: int) =
         if bar = 2 && enableMailboxStubs && (len = 4 || len = 8) && off &&& 3UL = 0UL then
+            let barSize = uint64 chip.DoorbellBarSize
+            if uint64 len > barSize || off > barSize - uint64 len then
+                report ($"BAR2 doorbell OOB write 0x{off:x} ({len} B)")
+            else
             let dwIndex = uint32 (off >>> 2)
             let mutable matched = false
             // IH v5.0 RPTR doorbells for rings 0..2 (WDOORBELL32 in navi10_ih.c; accept 4- or 8-byte write).
@@ -3238,7 +3242,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             | 4UL when mmIndex &&& 0x80000000u <> 0u ->
                 let pos = (uint64 mmIndexHi <<< 31) ||| uint64 (mmIndex &&& 0x7fffffffu)
                 match vram with
-                | Some m when pos <= vramSize - 4UL && m.WriteBytes(pos, buf, 0, 4) -> ()
+                | Some m when vramSize >= 4UL && pos <= vramSize - 4UL && m.WriteBytes(pos, buf, 0, 4) -> ()
                 | _ -> report "VRAM indirect write out of range"
             | _ when isBiosScratch off -> biosScratch.[biosScratchIndex off] <- value
             | _ when off = romIndex ->

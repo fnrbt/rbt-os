@@ -429,26 +429,29 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 | WrappedRingFetch.Data buf ->
                     Some buf
 
-    /// Run the current IB to completion or to a block.
+    /// Run the current IB to completion, a block, or a fault.
+    /// Returns (blocked, ibFaulted).
     let runIb () =
         match ib with
-        | None -> true
+        | None -> false, false
         | Some (buf, pos, vmid) ->
             let mutable p = pos
             let mutable blocked = false
-            while not blocked && p < buf.Length do
+            let mutable ibFaulted = false
+            while not blocked && not ibFaulted && p < buf.Length do
+                let beforeFault = faulted
                 match exec views.[vmid] buf p (buf.Length - p) with
                 | Done k -> p <- p + k; executed <- executed + 1L
                 | Block -> blocked <- true
                 | Incomplete -> p <- buf.Length
-                | Fault _ -> blocked <- false; p <- buf.Length
+                | Fault _ -> ibFaulted <- true; blocked <- false; p <- buf.Length
                 | Indirect _ -> ctx.Lint("sdma_nested_ib", "", "SDMA0: INDIRECT inside an IB (ignored)"); p <- p + 6
+                if not beforeFault && faulted then ibFaulted <- true
             if blocked then
                 ib <- Some (buf, p, vmid)
-                false
             else
                 ib <- None
-                true
+            blocked, ibFaulted
 
     let run () =
         let size = rbSizeBytes ()
@@ -456,59 +459,62 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         elif not fw.Present then
             if fw.ReportMissing() then ctx.Lint("engine_without_firmware", "sdma0", "SDMA0 ring enabled and kicked but no SDMA firmware was loaded (PSP or UCODE_DATA)")
             Idle
-        elif not (runIb ()) then Waiting 2000L
         else
-            match fetchRing () with
-            | None ->
-                faulted <- true
-                Idle
-            | Some [||] ->
-                retrying <- false
-                Idle
-            | Some buf ->
-                if not retrying then faulted <- false
-                let mutable p = 0
-                let mutable result = Idle
-                let mutable stop = false
-                let mutable nextRetry = false
-                while not stop && p < buf.Length do
-                    match exec views.[rbVmid ()] buf p (buf.Length - p) with
-                    | Done k -> p <- p + k; executed <- executed + 1L
-                    | Block -> result <- Waiting 2000L; stop <- true; nextRetry <- true
-                    | Incomplete -> stop <- true; nextRetry <- true
-                    | Fault k -> p <- p + k; result <- Idle; stop <- true
-                    | Indirect (a, sz, vmid, len) ->
-                        p <- p + len
-                        if ibEnabled () && sz > 0 then
-                            let bytes = uint64 sz * 4UL
-                            if sz > maxIbDwords then
-                                faulted <- true
-                                ctx.Lint("sdma_ib_fault", $"{vmid}:size", $"SDMA0: IB size {sz} dwords exceeds bound (vmid {vmid})")
-                            elif a > UInt64.MaxValue - (bytes - 1UL) then
-                                faulted <- true
-                                ctx.Lint("sdma_ib_fault", $"{vmid}:overflow", $"SDMA0: IB address overflow at 0x{a:x} ({sz} dw, vmid {vmid})")
-                            else
-                                let b = Array.zeroCreate<byte> (sz * 4)
-                                if views.[vmid].ReadBytes(a, b, 0, b.Length) then
-                                    let d = Array.zeroCreate<uint32> sz
-                                    Buffer.BlockCopy(b, 0, d, 0, b.Length)
-                                    ib <- Some (d, 0, vmid)
-                                    let prevFault = faulted
-                                    if not (runIb ()) then
-                                        result <- Waiting 2000L
-                                        stop <- true
-                                        nextRetry <- true
-                                    elif not prevFault && faulted then
-                                        result <- Idle
-                                        stop <- true
-                                else
+            let ibBlocked, ibFaulted = runIb ()
+            if ibBlocked then Waiting 2000L
+            elif ibFaulted then Idle
+            else
+                match fetchRing () with
+                | None ->
+                    faulted <- true
+                    Idle
+                | Some [||] ->
+                    retrying <- false
+                    Idle
+                | Some buf ->
+                    if not retrying then faulted <- false
+                    let mutable p = 0
+                    let mutable result = Idle
+                    let mutable stop = false
+                    let mutable nextRetry = false
+                    while not stop && p < buf.Length do
+                        match exec views.[rbVmid ()] buf p (buf.Length - p) with
+                        | Done k -> p <- p + k; executed <- executed + 1L
+                        | Block -> result <- Waiting 2000L; stop <- true; nextRetry <- true
+                        | Incomplete -> stop <- true; nextRetry <- true
+                        | Fault k -> p <- p + k; result <- Idle; stop <- true
+                        | Indirect (a, sz, vmid, len) ->
+                            p <- p + len
+                            if ibEnabled () && sz > 0 then
+                                let bytes = uint64 sz * 4UL
+                                if sz > maxIbDwords then
                                     faulted <- true
-                                    ctx.Lint("sdma_ib_fault", $"{vmid}", $"SDMA0: IB read fault at 0x{a:x} ({sz} dw, vmid {vmid})")
-                retrying <- nextRetry
-                let rMod = rptr % size
-                rptr <- (rMod + uint64 (p * 4)) % size
-                writeRptr ()
-                result
+                                    ctx.Lint("sdma_ib_fault", $"{vmid}:size", $"SDMA0: IB size {sz} dwords exceeds bound (vmid {vmid})")
+                                elif a > UInt64.MaxValue - (bytes - 1UL) then
+                                    faulted <- true
+                                    ctx.Lint("sdma_ib_fault", $"{vmid}:overflow", $"SDMA0: IB address overflow at 0x{a:x} ({sz} dw, vmid {vmid})")
+                                else
+                                    let b = Array.zeroCreate<byte> (sz * 4)
+                                    if views.[vmid].ReadBytes(a, b, 0, b.Length) then
+                                        let d = Array.zeroCreate<uint32> sz
+                                        Buffer.BlockCopy(b, 0, d, 0, b.Length)
+                                        ib <- Some (d, 0, vmid)
+                                        let ibB, ibF = runIb ()
+                                        if ibB then
+                                            result <- Waiting 2000L
+                                            stop <- true
+                                            nextRetry <- true
+                                        elif ibF then
+                                            result <- Idle
+                                            stop <- true
+                                    else
+                                        faulted <- true
+                                        ctx.Lint("sdma_ib_fault", $"{vmid}", $"SDMA0: IB read fault at 0x{a:x} ({sz} dw, vmid {vmid})")
+                    retrying <- nextRetry
+                    let rMod = rptr % size
+                    rptr <- (rMod + uint64 (p * 4)) % size
+                    writeRptr ()
+                    result
 
     do runner <- Runner(ctx.Clock, run)
 
