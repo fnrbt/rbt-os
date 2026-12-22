@@ -6408,6 +6408,25 @@ let private cabiOptFlatLen (tyOpt: CabiType option) : WasiResult<int> =
         | Ok fp -> Ok fp.Length
         | Err e -> Err e
 
+let private cabiVariantMaxFlatLen (cases: CabiCase[]) : WasiResult<int> =
+    if cases.Length = 0 || cases.Length > maxCabiVariantCases then Err Inval
+    else
+        let mutable maxPLen = 0
+        let mutable i = 0
+        let mutable err : WasiErrno option = None
+        while i < cases.Length && err.IsNone do
+            match cases.[i].Payload with
+            | None -> ()
+            | Some pt ->
+                match cabiFlatType pt with
+                | Ok fp ->
+                    if fp.Length > maxPLen then maxPLen <- fp.Length
+                | Err e -> err <- Some e
+            i <- i + 1
+        match err with
+        | Some e -> Err e
+        | None -> Ok maxPLen
+
 type private FlatLiftTask =
     | FlRead of ty: CabiType * depth: int
     | FlWrapTuple of count: int
@@ -6415,11 +6434,12 @@ type private FlatLiftTask =
     | FlWrapOption
     | FlWrapResultOk
     | FlWrapResultErr
+    | FlWrapVariant of caseIdx: int
     | FlSetPos of nextPos: int
 
 /// Lift a single typed value from flattened core arguments + linear memory.
 /// Zero host recursion; strict bounds, alignment, UTF-8, Unicode scalar, flag checks.
-let private cabiLiftFlatValue
+let cabiLiftFlatValue
     (memOpt: (struct (byte[] * int)) option)
     (ty: CabiType)
     (flat: int64[])
@@ -6476,6 +6496,12 @@ let private cabiLiftFlatValue
             else
                 vp <- vp - 1
                 vals.[vp] <- CValResultErr (Some vals.[vp])
+                vp <- vp + 1
+        | FlWrapVariant caseIdx ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                vals.[vp] <- CValVariant (caseIdx, Some vals.[vp])
                 vp <- vp + 1
         | FlSetPos nextPos ->
             if nextPos < 0 || nextPos > flat.Length then err <- Some Inval
@@ -6677,6 +6703,29 @@ let private cabiLiftFlatValue
                                         work.[wp] <- FlWrapResultErr; wp <- wp + 1
                                         work.[wp] <- FlRead (et, d + 1); wp <- wp + 1
                             else err <- Some Inval
+                | CabiVariant cases ->
+                    match cabiVariantMaxFlatLen cases with
+                    | Err e -> err <- Some e
+                    | Ok maxPLen ->
+                        if pos + 1 + maxPLen > flat.Length then err <- Some Inval
+                        else
+                            let tag = uint32 flat.[pos]
+                            let endPos = pos + 1 + maxPLen
+                            if uint64 tag >= uint64 cases.Length then err <- Some Inval
+                            else
+                                let ci = int tag
+                                match cases.[ci].Payload with
+                                | None ->
+                                    pos <- endPos
+                                    vals.[vp] <- CValVariant (ci, None)
+                                    vp <- vp + 1
+                                | Some pt ->
+                                    if wp + 3 > maxCabiWorkItems then err <- Some NoSpc
+                                    else
+                                        pos <- pos + 1
+                                        work.[wp] <- FlSetPos endPos; wp <- wp + 1
+                                        work.[wp] <- FlWrapVariant ci; wp <- wp + 1
+                                        work.[wp] <- FlRead (pt, d + 1); wp <- wp + 1
                 | CabiRecord fields ->
                     if fields.Length = 0 || fields.Length > maxCabiRecordFields || wp + 1 + fields.Length > maxCabiWorkItems then
                         err <- Some Inval
@@ -6684,7 +6733,6 @@ let private cabiLiftFlatValue
                         work.[wp] <- FlWrapRecord fields; wp <- wp + 1
                         for i = fields.Length - 1 downto 0 do
                             work.[wp] <- FlRead (fields.[i].Ty, d + 1); wp <- wp + 1
-                | _ -> err <- Some NoSys
     match err with
     | Some e -> Err e
     | None when vp <> 1 -> Err Inval
@@ -6696,7 +6744,7 @@ type private FlatLowerTask =
 
 /// Lower a single typed value into flattened core arguments + linear memory.
 /// Zero host recursion; clean `Err Inval` if memory or cabi_realloc is missing.
-let private cabiLowerFlatValue
+let cabiLowerFlatValue
     (allocOpt: CabiAlloc option)
     (memOpt: (struct (byte[] * int)) option)
     (ty: CabiType)
@@ -6905,6 +6953,27 @@ let private cabiLowerFlatValue
                             else
                                 work.[wp] <- FlwPadTo endPos; wp <- wp + 1
                                 work.[wp] <- FlwLower (et, ev, itemDepth + 1); wp <- wp + 1
+                        | _ -> err <- Some Inval
+            | CabiVariant cases, CValVariant (caseIdx, payloadOpt) ->
+                match cabiVariantMaxFlatLen cases with
+                | Err e -> err <- Some e
+                | Ok maxPLen ->
+                    if caseIdx < 0 || caseIdx >= cases.Length then err <- Some Inval
+                    elif pos + 1 + maxPLen > outFlat.Length then err <- Some Inval
+                    else
+                        let endPos = pos + 1 + maxPLen
+                        outFlat.[pos] <- int64 caseIdx
+                        pos <- pos + 1
+                        match cases.[caseIdx].Payload, payloadOpt with
+                        | None, None ->
+                            while pos < endPos do
+                                outFlat.[pos] <- 0L
+                                pos <- pos + 1
+                        | Some pt, Some pv ->
+                            if wp + 2 > maxCabiWorkItems then err <- Some NoSpc
+                            else
+                                work.[wp] <- FlwPadTo endPos; wp <- wp + 1
+                                work.[wp] <- FlwLower (pt, pv, itemDepth + 1); wp <- wp + 1
                         | _ -> err <- Some Inval
             | CabiTuple elems, CValTuple tvals ->
                 if tvals.Length <> elems.Length || wp + elems.Length > maxCabiWorkItems then err <- Some Inval
