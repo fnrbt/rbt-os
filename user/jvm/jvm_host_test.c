@@ -14,6 +14,10 @@
  *     AbstractMethodError/IncompatibleClassChangeError/NullPointerException, interface
  *     checkcast/instanceof/covariant arrays), i2l/l2i/bitwise/shifts, ldc class literals,
  *     String length/charAt/equals, and malformed interfaces[]/InterfaceMethodref tests
+ *   - Wave 4: lmul/ldiv/lrem/lneg/lshl/lshr/lushr, i2b/i2c/i2s, if_acmpeq/if_acmpne,
+ *     wide prefix (+ OOB/unsupported negative tests), String.substring (+ SIOOBE),
+ *     StringBuilder (+ chaining, growth, overflow OOM, GC root stress), and
+ *     capability-scoped Packages/1 class loader (jvm_load_class_from_cap)
  *   - Malformed .class parser rejection (23 negative fixtures + oversized class)
  */
 #include <stdint.h>
@@ -84,6 +88,52 @@ static int64_t mock_pkg_open(
         return 77;
     }
     return -1;
+}
+
+typedef struct mock_pkg_entry {
+    uint64_t hash_hi;
+    uint64_t hash_lo;
+    const uint8_t *bytes;
+    size_t len;
+} mock_pkg_entry_t;
+
+typedef struct mock_pkg_store {
+    uint64_t valid_cap;
+    const mock_pkg_entry_t *entries;
+    size_t count;
+    uint32_t calls;
+    uint64_t last_cap;
+    uint64_t last_hi;
+    uint64_t last_lo;
+} mock_pkg_store_t;
+
+static int mock_pkg_read_class(
+    void *ctx,
+    uint64_t pkg_cap,
+    uint64_t hash_hi,
+    uint64_t hash_lo,
+    const uint8_t **out_bytes,
+    size_t *out_len)
+{
+    mock_pkg_store_t *s = (mock_pkg_store_t *)ctx;
+    if (s == NULL) {
+        return JVM_ERR_ACCESS_DENIED;
+    }
+    s->calls++;
+    s->last_cap = pkg_cap;
+    s->last_hi = hash_hi;
+    s->last_lo = hash_lo;
+    if (pkg_cap == 0ULL || pkg_cap != s->valid_cap) {
+        return JVM_ERR_ACCESS_DENIED;
+    }
+    for (size_t i = 0; i < s->count; i++) {
+        if (s->entries[i].hash_hi == hash_hi && s->entries[i].hash_lo == hash_lo) {
+            *out_bytes = s->entries[i].bytes;
+            *out_len = s->entries[i].len;
+            return 0;
+        }
+    }
+    return JVM_ERR_NOT_FOUND;
 }
 
 static int load_class(jvm_vm_t *vm, jvm_class_t *slot, const uint8_t *data, size_t len) {
@@ -600,6 +650,208 @@ int main(void) {
         rc = jvm_vm_invoke_static(&vm, "Wave3BadOps", w3_bad_ops[i].name, "()V", NULL, 0, NULL);
         snprintf(msg, sizeof(msg), "Wave3BadOps.%s rejected with %d", w3_bad_ops[i].name, (int)w3_bad_ops[i].want);
         CHECK(rc == w3_bad_ops[i].want, msg);
+    }
+
+    (void)jvm_vm_gc(&vm);
+
+    /* 13. Wave 4: long arith/shifts, narrowing, acmp, wide, String.substring,
+     *     StringBuilder (+ overflow), and malformed wide negative tests. */
+    static jvm_class_t c_w4, c_w4_bad;
+    CHECK(load_class(&vm, &c_w4, g_class_Wave4Test, sizeof(g_class_Wave4Test)) == 0, "load Wave4Test");
+    CHECK(load_class(&vm, &c_w4_bad, g_class_Wave4BadOps, sizeof(g_class_Wave4BadOps)) == 0, "load Wave4BadOps");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave4Test", "longArithTest", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+          "Wave4Test.longArithTest() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave4Test", "longDivZeroCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 3,
+          "Wave4Test.longDivZeroCaught() == 3");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave4Test", "narrowingTest", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave4Test.narrowingTest() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave4Test", "acmpTest", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave4Test.acmpTest() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave4Test", "wideOpsTest", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave4Test.wideOpsTest() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave4Test", "stringSubstringTest", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave4Test.stringSubstringTest() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave4Test", "stringSubstringOobCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 31,
+          "Wave4Test.stringSubstringOobCaught() == 31");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave4Test", "stringBuilderTest", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave4Test.stringBuilderTest() == 1");
+
+    rc = jvm_vm_invoke_static(&vm, "Wave4Test", "stringBuilderOverflowCaught", "()I", NULL, 0, &ret);
+    CHECK(rc == JVM_OK && ret.v.i == 1,
+          "Wave4Test.stringBuilderOverflowCaught() == 1");
+
+    /* Wave 4 malformed wide opcode negative tests. */
+    struct { const char *name; jvm_status_t want; } w4_bad_ops[] = {
+        { "wideIloadOob",         JVM_ERR_VERIFY },
+        { "wideIstoreOobMax",     JVM_ERR_VERIFY },
+        { "wideAloadOob",         JVM_ERR_VERIFY },
+        { "wideAstoreOob",        JVM_ERR_VERIFY },
+        { "wideIincOob",          JVM_ERR_VERIFY },
+        { "wideUnsupportedSubop", JVM_ERR_UNSUPPORTED_OP },
+    };
+    for (size_t i = 0; i < sizeof(w4_bad_ops) / sizeof(w4_bad_ops[0]); i++) {
+        char msg[128];
+        rc = jvm_vm_invoke_static(&vm, "Wave4BadOps", w4_bad_ops[i].name, "()V", NULL, 0, NULL);
+        snprintf(msg, sizeof(msg), "Wave4BadOps.%s rejected with %d", w4_bad_ops[i].name, (int)w4_bad_ops[i].want);
+        CHECK(rc == w4_bad_ops[i].want, msg);
+    }
+
+    /* 14. Wave 4: StringBuilder + substring GC root safety stress in a tight arena. */
+    {
+        size_t sb_cap = 32768U;
+        uint8_t *sb_buf = (uint8_t *)malloc(sb_cap);
+        CHECK(sb_buf != NULL, "malloc sb gc stress arena");
+        if (sb_buf != NULL) {
+            static jvm_vm_t sbvm;
+            static jvm_class_t sbc_w4;
+            CHECK(jvm_vm_init(&sbvm, sb_buf, sb_cap, NULL) == JVM_OK, "sbvm init");
+            CHECK(load_class(&sbvm, &sbc_w4, g_class_Wave4Test, sizeof(g_class_Wave4Test)) == 0, "sbvm load Wave4Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 200;
+            rc = jvm_vm_invoke_static(&sbvm, "Wave4Test", "stringBuilderGcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.v.i == 20000, "stringBuilderGcStress checksum == 20000");
+            CHECK(sbvm.bytes_allocated > sb_cap * 2U, "stringBuilderGcStress allocated >2x arena");
+            CHECK(sbvm.gc_runs > 0U, "stringBuilderGcStress triggered GC");
+
+            (void)jvm_vm_gc(&sbvm);
+            CHECK(sbvm.objs_used == 0U && sbvm.free_count == 0U,
+                  "sbvm GC leaves zero leaked slots or fragments");
+            CHECK(sbvm.bytes_reclaimed == sbvm.bytes_allocated,
+                  "sbvm every allocated payload byte reclaimed");
+            free(sb_buf);
+        }
+    }
+
+    /* 15. Wave 4: capability-scoped Packages/1 class loader (jvm_load_class_from_cap). */
+    {
+        size_t pkg_arena_cap = 65536U;
+        uint8_t *pkg_arena = (uint8_t *)malloc(pkg_arena_cap);
+        CHECK(pkg_arena != NULL, "malloc pkg loader arena");
+        if (pkg_arena != NULL) {
+            const uint64_t DEMO_HI = 0x1122334455667788ULL;
+            const uint64_t DEMO_LO = 0x99AABBCCDDEEFF00ULL;
+            const uint64_t BAD_HI  = 0xBAD0BAD0BAD0BAD0ULL;
+            const uint64_t BAD_LO  = 0x0000000000000001ULL;
+            const uint64_t EVIL_HI = 0xEEEE111122223333ULL;
+            const uint64_t EVIL_LO = 0x4444555566667777ULL;
+            const uint64_t VALID_CAP = 0x50A1BEEFULL;
+
+            mock_pkg_entry_t entries[] = {
+                { DEMO_HI, DEMO_LO, g_class_CapLoadedDemo, sizeof(g_class_CapLoadedDemo) },
+                { BAD_HI,  BAD_LO,  g_bad_BadMagic,        sizeof(g_bad_BadMagic) },
+                { EVIL_HI, EVIL_LO, g_class_EvilAmbient,   sizeof(g_class_EvilAmbient) },
+            };
+            mock_pkg_store_t store;
+            memset(&store, 0, sizeof(store));
+            store.valid_cap = VALID_CAP;
+            store.entries = entries;
+            store.count = sizeof(entries) / sizeof(entries[0]);
+
+            jvm_caps_t pcaps;
+            memset(&pcaps, 0, sizeof(pcaps));
+            pcaps.ctx = &store;
+            pcaps.pkg_cap = VALID_CAP;
+            pcaps.allow_pkg = 1U;
+            pcaps.pkg_read_class = mock_pkg_read_class;
+
+            static jvm_vm_t pvm;
+            CHECK(jvm_vm_init(&pvm, pkg_arena, pkg_arena_cap, &pcaps) == JVM_OK, "pvm init");
+
+            size_t base_used = pvm.arena.used;
+            /* Unknown 128-bit hash -> JVM_ERR_NOT_FOUND, arena rolled back. */
+            rc = jvm_load_class_from_cap(&pvm, VALID_CAP, 0xDEADBEEFULL, 0x1234ULL, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_NOT_FOUND && pvm.arena.used == base_used,
+                  "unknown package hash rejected with JVM_ERR_NOT_FOUND and no arena leak");
+
+            /* Wrong pkg_cap -> JVM_ERR_ACCESS_DENIED + SecurityException. */
+            rc = jvm_load_class_from_cap(&pvm, 0x9999ULL, DEMO_HI, DEMO_LO, mock_pkg_read_class, &store, NULL);
+            CHECK(rc == JVM_ERR_ACCESS_DENIED &&
+                  strcmp(pvm.last_exception, "java/lang/SecurityException") == 0 &&
+                  pvm.arena.used == base_used,
+                  "wrong pkg_cap denied with JVM_ERR_ACCESS_DENIED");
+
+            /* Zero pkg_cap -> JVM_ERR_ACCESS_DENIED. */
+            rc = jvm_load_class_from_cap(&pvm, 0ULL, DEMO_HI, DEMO_LO, mock_pkg_read_class, &store, NULL);
+            CHECK(rc == JVM_ERR_ACCESS_DENIED &&
+                  strcmp(pvm.last_exception, "java/lang/SecurityException") == 0,
+                  "zero pkg_cap denied with JVM_ERR_ACCESS_DENIED");
+
+            /* Revoked allow_pkg -> JVM_ERR_ACCESS_DENIED. */
+            pvm.caps.allow_pkg = 0U;
+            rc = jvm_load_class_from_cap(&pvm, VALID_CAP, DEMO_HI, DEMO_LO, mock_pkg_read_class, &store, NULL);
+            CHECK(rc == JVM_ERR_ACCESS_DENIED &&
+                  strcmp(pvm.last_exception, "java/lang/SecurityException") == 0,
+                  "revoked allow_pkg denied with JVM_ERR_ACCESS_DENIED");
+            pvm.caps.allow_pkg = 1U;
+
+            /* Missing callback -> JVM_ERR_ACCESS_DENIED. */
+            pvm.caps.pkg_read_class = NULL;
+            rc = jvm_load_class_from_cap(&pvm, VALID_CAP, DEMO_HI, DEMO_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_ACCESS_DENIED &&
+                  strcmp(pvm.last_exception, "java/lang/SecurityException") == 0,
+                  "NULL pkg_read_class denied with JVM_ERR_ACCESS_DENIED");
+            pvm.caps.pkg_read_class = mock_pkg_read_class;
+
+            /* Malformed .class in package store -> JVM_ERR_MAGIC, arena rolled back. */
+            rc = jvm_load_class_from_cap(&pvm, VALID_CAP, BAD_HI, BAD_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_MAGIC && pvm.arena.used == base_used,
+                  "malformed package .class rejected and arena rolled back");
+
+            /* Ambient package class (java/io/EvilAmbient) -> JVM_ERR_ACCESS_DENIED, arena rolled back. */
+            rc = jvm_load_class_from_cap(&pvm, VALID_CAP, EVIL_HI, EVIL_LO, mock_pkg_read_class, &store, NULL);
+            CHECK(rc == JVM_ERR_ACCESS_DENIED &&
+                  strcmp(pvm.last_exception, "java/lang/SecurityException") == 0 &&
+                  pvm.arena.used == base_used,
+                  "ambient java/io/EvilAmbient package class denied");
+
+            /* Valid capability load via stack-local out_cls (must not leave dangling pointer). */
+            {
+                jvm_class_t local_copy;
+                rc = jvm_load_class_from_cap(&pvm, VALID_CAP, DEMO_HI, DEMO_LO,
+                                             mock_pkg_read_class, &store, &local_copy);
+                CHECK(rc == JVM_OK && store.last_cap == VALID_CAP &&
+                      store.last_hi == DEMO_HI && store.last_lo == DEMO_LO,
+                      "valid CapLoadedDemo loaded via capability hook");
+            }
+
+            /* Duplicate load rejected without leaking arena bytes. */
+            size_t after_load_used = pvm.arena.used;
+            rc = jvm_load_class_from_cap(&pvm, VALID_CAP, DEMO_HI, DEMO_LO, NULL, NULL, NULL);
+            CHECK(rc == JVM_ERR_BAD_CLASS && pvm.arena.used == after_load_used,
+                  "duplicate capability class load rejected with arena rollback");
+
+            /* Execute methods on capability-loaded class (including StringBuilder). */
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 6;
+            rc = jvm_vm_invoke_static(&pvm, "CapLoadedDemo", "compute", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45,
+                  "CapLoadedDemo.compute(6) == 45");
+            rc = jvm_vm_invoke_static(&pvm, "CapLoadedDemo", "verifyTag", "()I", NULL, 0, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+                  "CapLoadedDemo.verifyTag() == 1");
+
+            (void)jvm_vm_gc(&pvm);
+            CHECK(pvm.objs_used == 0U && pvm.free_count == 0U,
+                  "pvm GC leaves zero leaked slots or fragments");
+            free(pkg_arena);
+        }
     }
 
     (void)jvm_vm_gc(&vm);
