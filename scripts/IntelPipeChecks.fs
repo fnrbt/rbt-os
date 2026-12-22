@@ -1111,6 +1111,113 @@ let checkGen9Wave9 () =
         cfg176 = ((1 <<< 28) ||| (11 <<< 16) ||| ((18816 >>> 12) <<< 20) ||| ((18816 &&& 0xFFF) <<< 4))
     strapOk && hzOk && blcOk && pwOk && hiNOk && cfgHiOk
 
+// Wave 10: SPT/KBP vs CNP+/Gen11+ backlight register layout + packed CTL2 helpers,
+// pwSkl audio power-well readiness guards, DP AUD_M_CTS_ENABLE / Maud / Naud helpers,
+// and 30/36 bpp deep-color TMDS clock fallback to auto N in the 24 bpp hdmiAudioN table.
+let checkGen9Wave10 () =
+    // 1. Backlight register layout selection.
+    let layoutOk =
+        backlightLayout 9 false = blcLayoutSptPch &&
+        backlightLayout 9 true = blcLayoutBxt &&
+        backlightLayout 10 false = blcLayoutBxt &&
+        backlightLayout 11 false = blcLayoutBxt &&
+        backlightLayout 12 false = blcLayoutBxt &&
+        backlightLayout 13 false = blcLayoutBxt &&
+        backlightLayoutOf 0x1916 9 false = blcLayoutSptPch && // SKL-U + SPT
+        backlightLayoutOf 0x5916 9 false = blcLayoutSptPch && // KBL-U + SPT/KBP
+        backlightLayoutOf 0x3E9B 9 false = blcLayoutSptPch && // CFL-H + CMP-V
+        backlightLayoutOf 0x3E9B 9 true = blcLayoutBxt &&     // CFL-H + CNP
+        backlightLayoutOf 0x9B41 9 true = blcLayoutBxt &&     // CML-U + CMP
+        backlightLayoutOf 0x0A84 9 false = blcLayoutBxt &&    // BXT
+        backlightLayoutOf 0x5A84 9 false = blcLayoutBxt &&    // APL/BXT
+        backlightLayoutOf 0x3184 9 false = blcLayoutBxt &&    // GLK
+        backlightLayoutOf 0x3185 9 false = blcLayoutBxt &&    // GLK
+        backlightLayoutOf 0x9A49 12 false = blcLayoutBxt &&   // TGL
+        backlightLayoutOf 0x46A6 13 false = blcLayoutBxt &&   // ADL-P
+        isGen9LpDid 0x3184 && not (isGen9LpDid 0x1916) && not (isGen9LpDid 0x87CA)
+    // 2. SPT/KBP packed SBLC_PWM_PCH_CTL2 helpers.
+    let sptOk =
+        sptBacklightIncrement 0 = 128 &&
+        sptBacklightIncrement 1 = 16 &&
+        sptBacklightIncrement 0x81 = 16 &&
+        sptBacklightPwmPeriod 24000000 200 16 = 7500 &&
+        sptBacklightPwmPeriod 24000000 200 128 = 938 && // DIV_ROUND_CLOSEST(24M, 25600)
+        sptBacklightPwmPeriod 24000000 0 16 = 7500 &&
+        sptBacklightPwmPeriod 0 200 16 = 7500 &&
+        sptBacklightPwmPeriod 24000000 200 0 = 938 &&
+        sptBacklightPwmPeriod 24000000 1 1 = 0xFFFF &&  // clamped to 16-bit max
+        sptBacklightPwmPeriod 24000000 24000001 128 = 1 &&
+        sptBacklightCtl2Val 7500 3750 = ((7500 <<< 16) ||| 3750) &&
+        sptBacklightCtl2Freq (sptBacklightCtl2Val 7500 3750) = 7500 &&
+        sptBacklightCtl2Duty (sptBacklightCtl2Val 7500 3750) = 3750 &&
+        sptBacklightCtl2Val 7500 9000 = ((7500 <<< 16) ||| 7500) && // duty clamped to period
+        sptBacklightCtl2Val 7500 -1 = (7500 <<< 16) &&
+        sptBacklightCtl2Val 0 50 = ((1 <<< 16) ||| 1)
+    // 3. Audio power-well state & readiness guards (mdAudioOff / adSyncRate).
+    let wellOk =
+        not (audioWellIsOn -1 3) &&
+        not (audioWellIsOn 0x00000001 3) &&  // pwSkl: only PW_1 on, PW_2 off
+        audioWellIsOn 0x00000004 3 &&        // pwSkl: PW_2 state bit (bit 2) on
+        not (audioWellReady -1 3) &&
+        not (audioWellReady 0x00000001 3) && // pwSkl PW_2 off -> skip AUD_* writes
+        audioWellReady 0x00000005 3 &&       // pwSkl PW_1 + PW_2 on -> ready
+        not (audioWellIsOn 0x00000004 1) &&  // pwTgl: audio is PW_3 (bit 4)
+        audioWellIsOn 0x00000010 1 &&
+        not (audioWellReady -1 1) &&         // -1 rejected on all platforms
+        audioWellReady 0x00000001 1 &&       // non-pwSkl relies on driver well state
+        not (audioWellReady -1 2) &&
+        audioWellReady 0x00000001 2 &&
+        audioWellIsOn 0x00000004 2 &&        // pwXelpd: audio is PW_2 (bit 2)
+        not (audioFreqCntrlShouldCapture 9 0x00000001 3) &&
+        audioFreqCntrlShouldCapture 9 0x00000005 3
+    // 4. DP AUD_M_CTS_ENABLE / AUD_CONFIG / Maud / Naud / disable helpers.
+    let maudOk =
+        dpAudioMaud 48000 162000 dpAudioNaudDefault = 4971 &&
+        dpAudioMaud 48000 270000 dpAudioNaudDefault = 2983 &&
+        dpAudioMaud 48000 540000 dpAudioNaudDefault = 1491 &&
+        dpAudioMaud 48000 810000 dpAudioNaudDefault = 994 &&
+        dpAudioMaud 44100 162000 dpAudioNaudDefault = 4567 &&
+        dpAudioMaud 44100 270000 dpAudioNaudDefault = 2740 &&
+        dpAudioMaud 32000 270000 dpAudioNaudDefault = 1988 &&
+        dpAudioMaud 96000 270000 dpAudioNaudDefault = 5965 &&
+        dpAudioMaud 192000 540000 dpAudioNaudDefault = 5965 &&
+        dpAudioMaud 0 270000 dpAudioNaudDefault = 0 &&
+        dpAudioMaud 48000 0 dpAudioNaudDefault = 0 &&
+        dpAudioMaud 48000 270000 0 = 0
+    // Verify Maud satisfies DP 1.2/1.4 equation within +/- 0.5 LSB.
+    let mutable maudErrOk = true
+    for rate in [| 32000; 44100; 48000; 88200; 96000; 176400; 192000 |] do
+        for link in [| 162000; 270000; 540000; 810000 |] do
+            let m = dpAudioMaud rate link dpAudioNaudDefault
+            let num = 512L * int64 rate * int64 dpAudioNaudDefault
+            let den = int64 link * 1000L
+            if m <= 0 || abs (int64 m * den - num) * 2L > den then maudErrOk <- false
+    // Verify HDMI <-> DP transitions preserve upper control bits [31:22] and clear stale fields.
+    let dpCfg = dpAudioCfgVal ((1 <<< 30) ||| (1 <<< 28) ||| (11 <<< 16) ||| (0x14 <<< 20) ||| (0x000 <<< 4))
+    let dpCfgSw = dpAudioCfgValWithNaud (1 <<< 30) dpAudioNaudDefault
+    let dpM = dpAudioMCtsVal ((0x3 <<< 22) ||| (1 <<< 20) ||| 0x12345)
+    let dpMSw = dpAudioMCtsValWithMaud (0x3 <<< 22) 2983
+    let hdmiM = hdmiAudioMCtsVal ((0x3 <<< 22) ||| (1 <<< 21) ||| (1 <<< 20) ||| 0x0042)
+    let offDp = audioOffCfgVal dpCfgSw true
+    let offHdmi = audioOffCfgVal ((1 <<< 28) ||| (11 <<< 16) ||| (0x14 <<< 20) ||| (0x000 <<< 4)) false
+    let regEncOk =
+        dpCfg = ((1 <<< 30) ||| (1 <<< 29)) &&
+        dpCfgSw = ((1 <<< 30) ||| (1 <<< 29) ||| (1 <<< 28) ||| (0x08 <<< 20)) &&
+        dpM = ((0x3 <<< 22) ||| (1 <<< 21)) &&
+        dpMSw = ((0x3 <<< 22) ||| (1 <<< 21) ||| (1 <<< 20) ||| 2983) &&
+        dpAudioMCtsValWithMaud (0x3 <<< 22) 0 = ((0x3 <<< 22) ||| (1 <<< 21)) &&
+        hdmiM = ((0x3 <<< 22) ||| 0x0042) &&
+        offDp = ((1 <<< 30) ||| (1 <<< 29) ||| (1 <<< 28)) &&
+        offHdmi = ((1 <<< 28) ||| (11 <<< 16))
+    // 5. Deep-color 30/36 bpp TMDS clocks fall back cleanly to auto N (0) in 24 bpp hdmiAudioN.
+    let mutOk =
+        let mutable ok = true
+        for tmds in [| 185625; 222750; 370879; 371250; 445055; 445500 |] do
+            for rate in [| 32000; 44100; 48000; 88200; 96000; 176400; 192000 |] do
+                if hdmiAudioN rate tmds <> 0 then ok <- false
+        ok && (hdmiAudioCfgVal (1 <<< 28) 297000 48000 371250 &&& (1 <<< 28)) = 0
+    layoutOk && sptOk && wellOk && maudOk && maudErrOk && regEncOk && mutOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -1161,4 +1268,5 @@ let main () =
     if result = 42 && not (checkGen9Wave7Guards ()) then result <- 450
     if result = 42 && not (checkGen9Wave8 bank) then result <- 460
     if result = 42 && not (checkGen9Wave9 ()) then result <- 470
+    if result = 42 && not (checkGen9Wave10 ()) then result <- 480
     result

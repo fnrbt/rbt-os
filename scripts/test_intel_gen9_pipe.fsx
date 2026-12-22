@@ -249,6 +249,31 @@ for rate, expectCts in [ 88200, 247500; 96000, 247500; 176400, 247500; 192000, 2
 for rate, expectCts in [ 88200, 234375; 96000, 281250; 176400, 234375; 192000, 281250 ] do
     let n = hdmiAudioN rate 296703
     check (128L * int64 rate * int64 expectCts * 1001L) (297000L * 1000000L * int64 n)
+// Wave 10: SPT/KBP vs CNP+/BXT/Gen11+ backlight register layout + packed CTL2,
+// pwSkl audio power-well readiness, DP AUD_M_CTS_ENABLE/Maud/Naud, and 30/36 bpp auto-N fallback.
+check true (checkGen9Wave10 ())
+check blcLayoutSptPch (backlightLayout 9 false)
+check blcLayoutBxt (backlightLayout 9 true)
+check blcLayoutBxt (backlightLayout 12 false)
+check blcLayoutBxt (backlightLayoutOf 0x3184 9 false)
+check blcLayoutSptPch (backlightLayoutOf 0x5916 9 false)
+check 16 (sptBacklightIncrement 1)
+check 128 (sptBacklightIncrement 0)
+check 7500 (sptBacklightPwmPeriod 24000000 200 16)
+check 938 (sptBacklightPwmPeriod 24000000 200 128)
+check ((7500 <<< 16) ||| 3750) (sptBacklightCtl2Val 7500 3750)
+check false (audioWellReady 0x00000001 3)
+check true (audioWellReady 0x00000005 3)
+check false (audioWellReady -1 1)
+check 4971 (dpAudioMaud 48000 162000 dpAudioNaudDefault)
+check 2983 (dpAudioMaud 48000 270000 dpAudioNaudDefault)
+check 1491 (dpAudioMaud 48000 540000 dpAudioNaudDefault)
+check (1 <<< 21) (dpAudioMCtsVal ((1 <<< 20) ||| 0x12345))
+check ((1 <<< 21) ||| (1 <<< 20) ||| 2983) (dpAudioMCtsValWithMaud 0 2983)
+check 0 (hdmiAudioMCtsVal ((1 <<< 21) ||| (1 <<< 20)))
+check ((1 <<< 29) ||| (1 <<< 28)) (audioOffCfgVal (1 <<< 20) true)
+for tmds in [ 185625; 222750; 371250; 445500 ] do
+    check 0 (hdmiAudioN 48000 tmds)
 // Wave 5: CFL/WHL/CML ULT/ULX/H/S PCI IDs map to the right KBL DP DDI_BUF_TRANS tables.
 for did, expectSku, expectT2Lv7 in
     [ 0x3EA0, 1, 0x4F   // WHL-U GT2
@@ -286,7 +311,7 @@ for sku in 0..2 do
         let b = sklDdiBufTransEntryFor true sku 0 1 lv
         if a <> b then diffs <- diffs + 1
     if diffs = 0 then failwithf "expected KBL vs SKL DP diffs for sku %d" sku
-printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK WA#1183 & rollback, 8.64 GHz VCO decode, TRANSCODER_EDP dispatch, DP_TP_CTL/STATUS & DDI_BUF_CTL dispatch, Gen9 cold-start/HDMI/DDI_A_4_LANES/audio guards, Wave 8 CNP/CMP PCH rawclk+GMBUS, DDI_A_4_LANES max-lanes+iboost mirror, HDMI audio N/CTS+AUD_CFG+AUD_FREQ_CNTRL capture gating, Wave 9 backlight rawclk PWM period, pwSkl pipe A audio PW_2 ensure, high-rate HDMI audio N scaling (88.2/96/176.4/192 kHz)+exact CTS, CFL/WHL/CML SKUs, SKL/KBL DDI_BUF_TRANS, dual/triple-pipe modeset, routes, MST rejection, lane faults and HPD debounce"
+printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK WA#1183 & rollback, 8.64 GHz VCO decode, TRANSCODER_EDP dispatch, DP_TP_CTL/STATUS & DDI_BUF_CTL dispatch, Gen9 cold-start/HDMI/DDI_A_4_LANES/audio guards, Wave 8 CNP/CMP PCH rawclk+GMBUS, DDI_A_4_LANES max-lanes+iboost mirror, HDMI audio N/CTS+AUD_CFG+AUD_FREQ_CNTRL capture gating, Wave 9 backlight rawclk PWM period, pwSkl pipe A audio PW_2 ensure, high-rate HDMI audio N scaling (88.2/96/176.4/192 kHz)+exact CTS, Wave 10 SPT/KBP vs CNP+/BXT backlight layout+CTL2, pwSkl audio well readiness, DP AUD_M_CTS_ENABLE/Maud/Naud, 30/36 bpp auto-N fallback, CFL/WHL/CML SKUs, SKL/KBL DDI_BUF_TRANS, dual/triple-pipe modeset, routes, MST rejection, lane faults and HPD debounce"
 
 if fsi.CommandLineArgs.Length > 1 then
     let mutable mn = 0
