@@ -241,6 +241,7 @@ let private CC_SUCCESS = 1
 let private CC_SHORT_PACKET = 13
 let private USB_ESTALL = -32
 let private USB_ENOSPC = -28
+let private USB_EGONE = -19
 let private USB_EPROTO = -71
 let private USB_ETIMEDOUT = -110
 let private USB_ECANCELED = -125
@@ -313,6 +314,63 @@ let private usbCcStatus (cc: int) =
     elif cc = 7 || cc = 8 then USB_ENOSPC
     elif cc >= 26 && cc <= 28 then USB_ECANCELED
     else USB_EPROTO
+
+let private xhciEpReadyAction (epState: int) (needsDequeue: bool) (disconnected: bool) : int =
+    if disconnected then -1
+    elif epState = 2 then 1
+    elif epState = 3 && needsDequeue then 2
+    elif epState = 1 || epState = 3 then 0
+    else -2
+
+let private xhciEpStopAction (epState: int) (disconnected: bool) : int =
+    if disconnected then -1
+    elif epState = 2 then 1
+    elif epState = 3 then 2
+    elif epState = 1 then 3
+    else -2
+
+let private xhciEpPostStopAction (stopCc: int) (epStateAfter: int) (disconnected: bool) : int =
+    if disconnected then -1
+    elif stopCc = CC_SUCCESS then 2
+    elif epStateAfter = 2 then 1
+    elif stopCc = 19 && epStateAfter = 3 then 2
+    else 0
+
+let private xhciEpCmdStatus (cc: int) (disconnected: bool) : int =
+    if disconnected then USB_EGONE
+    else usbCcStatus cc
+
+// ---- Verbatim pure helpers from os/bt_usb.fs ----
+let private btHciEventLen (paramLen: int) : int =
+    if paramLen < 0 || paramLen > 255 then -1 else 2 + paramLen
+
+let private btHciCmdLenValid (paramLen: int) (maxCmdBytes: int) : bool =
+    paramLen >= 0 && paramLen <= 255 && 3 + paramLen <= maxCmdBytes
+
+let private btHciCmdReplyValid (code: int) (n: int) : bool =
+    if code = 0x0E then n >= 5 && n <= 257
+    elif code = 0x0F then n = 6
+    else true
+
+let private btAclFrameLen (aclLen: int) (maxBytes: int) : int =
+    if aclLen < 0 then -1
+    else
+        let total = 4 + aclLen
+        if total > maxBytes then -1 else total
+
+let private btAclHandleMatch (rawHandle: int) (expected: int) : bool =
+    expected <> 0 && (rawHandle &&& 0xDFFF) = (expected &&& 0xFFF)
+
+let private btL2capFrameValid (totalLen: int) (l2capLen: int) : bool =
+    totalLen >= 8 && l2capLen >= 0 && l2capLen = totalLen - 8
+
+let private btL2capSigAdvance (pos: int) (sigLen: int) (totalLen: int) : int =
+    if pos < 8 || sigLen < 0 || pos + 4 > totalLen then -1
+    elif sigLen > totalLen - (pos + 4) then -1
+    else pos + 4 + sigLen
+
+let private btVoiceFrameValid (payloadLen: int) (maxVoiceBytes: int) : bool =
+    payloadLen >= 0 && payloadLen <= maxVoiceBytes
 
 // ---- Test harness ----
 let mutable private passed = 0
@@ -1191,6 +1249,193 @@ check "xhciTdSize: last=0, clamp 31, unaligned split, ZLP, invalid mps, overflow
     xhciTdSize 65536 4096 0 false = 0 &&
     xhciTdSize 0 0 512 false = 0 &&
     xhciTdSize Int32.MaxValue 0 512 false = 31)
+
+// ---- Wave 9: xHCI endpoint-state/disconnect & BT HCI/ACL framing source sync ----
+check "source sync: xhciEpReadyAction" (containsBlock "os/xhci.fs" """let xhciEpReadyAction (epState: int) (needsDequeue: bool) (disconnected: bool) : int =
+    if disconnected then -1
+    elif epState = 2 then 1
+    elif epState = 3 && needsDequeue then 2
+    elif epState = 1 || epState = 3 then 0
+    else -2""")
+
+check "source sync: xhciEpStopAction" (containsBlock "os/xhci.fs" """let xhciEpStopAction (epState: int) (disconnected: bool) : int =
+    if disconnected then -1
+    elif epState = 2 then 1
+    elif epState = 3 then 2
+    elif epState = 1 then 3
+    else -2""")
+
+check "source sync: xhciEpPostStopAction" (containsBlock "os/xhci.fs" """let xhciEpPostStopAction (stopCc: int) (epStateAfter: int) (disconnected: bool) : int =
+    if disconnected then -1
+    elif stopCc = CC_SUCCESS then 2
+    elif epStateAfter = 2 then 1
+    elif stopCc = 19 && epStateAfter = 3 then 2
+    else 0""")
+
+check "source sync: xhciEpCmdStatus" (containsBlock "os/xhci.fs" """let xhciEpCmdStatus (cc: int) (disconnected: bool) : int =
+    if disconnected then USB_EGONE
+    else usbCcStatus cc""")
+
+let xhciTextW9 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+check "xhci.fs guards usbClsSetDequeue/ResetEp/EpReady/Stop/HubService on disconnect" (
+    xhciTextW9.Contains("if xhciDisconnected hc || not (dmaBufValid ring) then") &&
+    xhciTextW9.Contains("let action = xhciEpReadyAction ep.epState needsDequeue (xhciDisconnected hc)") &&
+    xhciTextW9.Contains("let action = xhciEpStopAction ep.epState (xhciDisconnected hc)") &&
+    xhciTextW9.Contains("let next = xhciEpPostStopAction stopped ep.epState (xhciDisconnected hc)") &&
+    xhciTextW9.Contains("usbClsDone m (xhciEpCmdStatus cc gone)") &&
+    xhciTextW9.Contains("if xhciDisconnected hc then dev.failed <- 1"))
+
+let xhciRecText = File.ReadAllText(Path.Combine(repoRoot, "os/xhci_recovery.fs")).Replace("\r\n", "\n")
+check "xhci_recovery.fs guards READ CAPACITY against all-ones disconnect" (
+    xhciRecText.Contains("require (not (isOnes32 capLast) && not (isOnes32 capBytes)) \"USB recovery capacity disconnected\""))
+
+check "source sync: btHciEventLen" (containsBlock "os/bt_usb.fs" """let btHciEventLen (paramLen: int) : int =
+    if paramLen < 0 || paramLen > 255 then -1 else 2 + paramLen""")
+
+check "source sync: btHciCmdLenValid" (containsBlock "os/bt_usb.fs" """let btHciCmdLenValid (paramLen: int) (maxCmdBytes: int) : bool =
+    paramLen >= 0 && paramLen <= 255 && 3 + paramLen <= maxCmdBytes""")
+
+check "source sync: btHciCmdReplyValid" (containsBlock "os/bt_usb.fs" """let btHciCmdReplyValid (code: int) (n: int) : bool =
+    if code = 0x0E then n >= 5 && n <= 257
+    elif code = 0x0F then n = 6
+    else true""")
+
+check "source sync: btAclFrameLen" (containsBlock "os/bt_usb.fs" """let btAclFrameLen (aclLen: int) (maxBytes: int) : int =
+    if aclLen < 0 then -1
+    else
+        let total = 4 + aclLen
+        if total > maxBytes then -1 else total""")
+
+check "source sync: btAclHandleMatch" (containsBlock "os/bt_usb.fs" """let btAclHandleMatch (rawHandle: int) (expected: int) : bool =
+    expected <> 0 && (rawHandle &&& 0xDFFF) = (expected &&& 0xFFF)""")
+
+check "source sync: btL2capFrameValid" (containsBlock "os/bt_usb.fs" """let btL2capFrameValid (totalLen: int) (l2capLen: int) : bool =
+    totalLen >= 8 && l2capLen >= 0 && l2capLen = totalLen - 8""")
+
+check "source sync: btL2capSigAdvance" (containsBlock "os/bt_usb.fs" """let btL2capSigAdvance (pos: int) (sigLen: int) (totalLen: int) : int =
+    if pos < 8 || sigLen < 0 || pos + 4 > totalLen then -1
+    elif sigLen > totalLen - (pos + 4) then -1
+    else pos + 4 + sigLen""")
+
+check "source sync: btVoiceFrameValid" (containsBlock "os/bt_usb.fs" """let btVoiceFrameValid (payloadLen: int) (maxVoiceBytes: int) : bool =
+    payloadLen >= 0 && payloadLen <= maxVoiceBytes""")
+
+// ---- Wave 9: xHCI endpoint-state / post-stop / cmd-status edge cases ----
+check "xhciEpReadyAction: disconnect, halted, stopped+needsDequeue, running/stopped, invalid" (
+    xhciEpReadyAction 1 false true = -1 &&
+    xhciEpReadyAction 2 true true = -1 &&
+    xhciEpReadyAction 2 false false = 1 &&
+    xhciEpReadyAction 2 true false = 1 &&
+    xhciEpReadyAction 3 true false = 2 &&
+    xhciEpReadyAction 3 false false = 0 &&
+    xhciEpReadyAction 1 false false = 0 &&
+    xhciEpReadyAction 1 true false = 0 &&
+    xhciEpReadyAction 0 false false = -2 &&
+    xhciEpReadyAction 4 false false = -2 &&
+    xhciEpReadyAction 7 false false = -2)
+
+check "xhciEpStopAction: disconnect, halted, stopped, running, disabled/error/reserved" (
+    xhciEpStopAction 1 true = -1 &&
+    xhciEpStopAction 2 false = 1 &&
+    xhciEpStopAction 3 false = 2 &&
+    xhciEpStopAction 1 false = 3 &&
+    xhciEpStopAction 0 false = -2 &&
+    xhciEpStopAction 4 false = -2 &&
+    xhciEpStopAction 5 false = -2)
+
+check "xhciEpPostStopAction: disconnect, success, race to halted, ctx err while stopped, timeout/other" (
+    xhciEpPostStopAction CC_SUCCESS 3 true = -1 &&
+    xhciEpPostStopAction 0 1 true = -1 &&
+    xhciEpPostStopAction CC_SUCCESS 3 false = 2 &&
+    xhciEpPostStopAction CC_SUCCESS 1 false = 2 &&
+    xhciEpPostStopAction 19 2 false = 1 &&
+    xhciEpPostStopAction 0 2 false = 1 &&
+    xhciEpPostStopAction 19 3 false = 2 &&
+    xhciEpPostStopAction 19 0 false = 0 &&
+    xhciEpPostStopAction 0 1 false = 0 &&
+    xhciEpPostStopAction 6 1 false = 0)
+
+check "xhciEpCmdStatus: disconnect forces USB_EGONE, otherwise delegates to usbCcStatus" (
+    xhciEpCmdStatus CC_SUCCESS true = USB_EGONE &&
+    xhciEpCmdStatus 0 true = USB_EGONE &&
+    xhciEpCmdStatus 6 true = USB_EGONE &&
+    xhciEpCmdStatus CC_SUCCESS false = 0 &&
+    xhciEpCmdStatus 0 false = USB_ETIMEDOUT &&
+    xhciEpCmdStatus 6 false = USB_ESTALL &&
+    xhciEpCmdStatus 26 false = USB_ECANCELED)
+
+// ---- Wave 9: BT HCI event, command, ACL, L2CAP, and voice framing edge cases ----
+check "btHciEventLen: 0..255 valid, negative or >255 rejected" (
+    btHciEventLen 0 = 2 &&
+    btHciEventLen 1 = 3 &&
+    btHciEventLen 255 = 257 &&
+    btHciEventLen -1 = -1 &&
+    btHciEventLen 256 = -1)
+
+check "btHciCmdLenValid: 0..255 within maxCmdBytes" (
+    btHciCmdLenValid 0 258 &&
+    btHciCmdLenValid 255 258 &&
+    not (btHciCmdLenValid 256 258) &&
+    not (btHciCmdLenValid -1 258) &&
+    not (btHciCmdLenValid 10 12) &&
+    btHciCmdLenValid 10 13)
+
+check "btHciCmdReplyValid: 0x0E >=5 && <=257, 0x0F =6, other events pass" (
+    btHciCmdReplyValid 0x0E 5 &&
+    btHciCmdReplyValid 0x0E 6 &&
+    btHciCmdReplyValid 0x0E 257 &&
+    not (btHciCmdReplyValid 0x0E 4) &&
+    not (btHciCmdReplyValid 0x0E 258) &&
+    btHciCmdReplyValid 0x0F 6 &&
+    not (btHciCmdReplyValid 0x0F 5) &&
+    not (btHciCmdReplyValid 0x0F 7) &&
+    btHciCmdReplyValid 0x05 6 &&
+    btHciCmdReplyValid 0x10 3)
+
+check "btAclFrameLen: 0..253 within maxEvent=257, oversized/negative rejected" (
+    btAclFrameLen 0 257 = 4 &&
+    btAclFrameLen 4 257 = 8 &&
+    btAclFrameLen 253 257 = 257 &&
+    btAclFrameLen 254 257 = -1 &&
+    btAclFrameLen 65535 257 = -1 &&
+    btAclFrameLen -1 257 = -1)
+
+check "btAclHandleMatch: PB=0/2 accepted, PB=1/3 and BC!=0 and handle=0 rejected" (
+    btAclHandleMatch 0x0042 0x0042 &&
+    btAclHandleMatch 0x2042 0x0042 &&
+    not (btAclHandleMatch 0x1042 0x0042) &&
+    not (btAclHandleMatch 0x3042 0x0042) &&
+    not (btAclHandleMatch 0x4042 0x0042) &&
+    not (btAclHandleMatch 0x8042 0x0042) &&
+    not (btAclHandleMatch 0x0000 0x0000) &&
+    not (btAclHandleMatch 0x2043 0x0042))
+
+check "btL2capFrameValid: exact totalLen-8 match, truncated and mismatch rejected" (
+    btL2capFrameValid 8 0 &&
+    btL2capFrameValid 18 10 &&
+    not (btL2capFrameValid 7 0) &&
+    not (btL2capFrameValid 4 0) &&
+    not (btL2capFrameValid 18 9) &&
+    not (btL2capFrameValid 18 11) &&
+    not (btL2capFrameValid 18 -1))
+
+check "btL2capSigAdvance: exact boundary, multi-PDU, truncation, overflow-safe" (
+    btL2capSigAdvance 8 4 16 = 16 &&
+    btL2capSigAdvance 8 4 24 = 16 &&
+    btL2capSigAdvance 16 4 24 = 24 &&
+    btL2capSigAdvance 8 0 12 = 12 &&
+    btL2capSigAdvance 7 0 12 = -1 &&
+    btL2capSigAdvance 8 -1 16 = -1 &&
+    btL2capSigAdvance 8 5 16 = -1 &&
+    btL2capSigAdvance 13 0 16 = -1 &&
+    btL2capSigAdvance 8 Int32.MaxValue 16 = -1)
+
+check "btVoiceFrameValid: 0..48 valid, >48 or negative rejected" (
+    btVoiceFrameValid 0 48 &&
+    btVoiceFrameValid 48 48 &&
+    not (btVoiceFrameValid 49 48) &&
+    not (btVoiceFrameValid 255 48) &&
+    not (btVoiceFrameValid -1 48))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

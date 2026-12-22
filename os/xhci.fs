@@ -521,6 +521,32 @@ let xhciTdSize (totalLen: int) (posAfter: int) (maxPacket: int) (last: bool) : i
         elif rem > 31 then 31
         else rem
 
+// Pure endpoint-state and post-stop action helpers for class endpoint
+// stop/reset/dequeue transitions.
+// Returns: -1 = controller disconnected, -2 = context state error,
+//           0 = ready/no-op, 1 = reset ep + set dequeue,
+//           2 = set dequeue, 3 = stop ep.
+let xhciEpReadyAction (epState: int) (needsDequeue: bool) (disconnected: bool) : int =
+    if disconnected then -1
+    elif epState = 2 then 1
+    elif epState = 3 && needsDequeue then 2
+    elif epState = 1 || epState = 3 then 0
+    else -2
+
+let xhciEpStopAction (epState: int) (disconnected: bool) : int =
+    if disconnected then -1
+    elif epState = 2 then 1
+    elif epState = 3 then 2
+    elif epState = 1 then 3
+    else -2
+
+let xhciEpPostStopAction (stopCc: int) (epStateAfter: int) (disconnected: bool) : int =
+    if disconnected then -1
+    elif stopCc = CC_SUCCESS then 2
+    elif epStateAfter = 2 then 1
+    elif stopCc = 19 && epStateAfter = 3 then 2
+    else 0
+
 // --- Ring management ---
 let private xhciCmdPut (hc: Controller) (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
     let index = hc.cmdIndex
@@ -655,6 +681,18 @@ let usbCcStatus (cc: int) =
     elif cc = 7 || cc = 8 then USB_ENOSPC
     elif cc >= 26 && cc <= 28 then USB_ECANCELED
     else USB_EPROTO
+
+let xhciEpCmdStatus (cc: int) (disconnected: bool) : int =
+    if disconnected then USB_EGONE
+    else usbCcStatus cc
+
+let private xhciDisconnected (hc: Controller) =
+    isOnes32 (regRd32 hc.xhciOpBase 4<regoff>)
+
+let private xhciFailSlot (hc: Controller) (slot: int) =
+    if slot > 0 && slot < 128 && not (kIsNull hc.xhciDevices) then
+        let mutable dev = xhciDevice hc slot
+        dev.failed <- 1
 
 let private usbCeFind (hc: Controller) (key: int) =
     let mutable e = kptrNull
@@ -1394,29 +1432,54 @@ let private usbClsSetDequeue (hc: Controller) (slot: int) (dci: int) =
     // Do not restart a stopped endpoint on the failed TD's old dequeue
     // pointer, even if Reset Endpoint succeeded and Set Dequeue did not.
     if dci >= 2 then usbClsMarkDequeue hc key
-    let deq = ringSlotDma (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc key 1)
-    let cc = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
-    if cc = CC_SUCCESS && dci >= 2 then
-        let at = usbCeIf key
-        kWr32 hc.usbCeTable at (kRd32 hc.usbCeTable at &&& ~~~usbCeNeedsDequeue)
-    cc
+    let ring = usbCeRing hc slot dci
+    if xhciDisconnected hc || not (dmaBufValid ring) then
+        xhciFailSlot hc slot
+        0
+    else
+        let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
+        let cc = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
+        if cc = CC_SUCCESS && dci >= 2 then
+            let at = usbCeIf key
+            kWr32 hc.usbCeTable at (kRd32 hc.usbCeTable at &&& ~~~usbCeNeedsDequeue)
+        elif cc <> CC_SUCCESS && xhciDisconnected hc then
+            xhciFailSlot hc slot
+        cc
 
 let private usbClsResetEp (hc: Controller) (slot: int) (dci: int) =
     if dci >= 2 then usbClsMarkDequeue hc (slot * 32 + dci)
-    let cc = xhciCommand hc 0 0 0 TRB_RESET_EP ((slot <<< 24) ||| (dci <<< 16))
-    if cc <> CC_SUCCESS then cc else usbClsSetDequeue hc slot dci
+    if xhciDisconnected hc then
+        xhciFailSlot hc slot
+        0
+    else
+        let cc = xhciCommand hc 0 0 0 TRB_RESET_EP ((slot <<< 24) ||| (dci <<< 16))
+        if cc <> CC_SUCCESS then
+            if xhciDisconnected hc then xhciFailSlot hc slot
+            cc
+        else usbClsSetDequeue hc slot dci
 
 let private usbClsEpReady (hc: Controller) (slot: int) (dci: int) =
-    let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-    let key = slot * 32 + dci
-    let needsDequeue = (kRd32 hc.usbCeTable (usbCeIf key) &&& usbCeNeedsDequeue) <> 0
-    if ep.epState = 2 || (ep.epState = 3 && needsDequeue) then
-        let cc = if ep.epState = 2 then usbClsResetEp hc slot dci else usbClsSetDequeue hc slot dci
-        usbClsDrainEvents hc ()
-        if cc = CC_SUCCESS then usbCeFlush hc key USB_ECANCELED
-        cc
-    elif ep.epState = 1 || ep.epState = 3 then CC_SUCCESS
-    else 19
+    if xhciDisconnected hc then
+        xhciFailSlot hc slot
+        0
+    else
+        let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+        let key = slot * 32 + dci
+        let needsDequeue = (kRd32 hc.usbCeTable (usbCeIf key) &&& usbCeNeedsDequeue) <> 0
+        let action = xhciEpReadyAction ep.epState needsDequeue (xhciDisconnected hc)
+        if action = -1 then
+            xhciFailSlot hc slot
+            0
+        elif action = 1 || action = 2 then
+            let cc = if action = 1 then usbClsResetEp hc slot dci else usbClsSetDequeue hc slot dci
+            let gone = xhciDisconnected hc
+            if gone then xhciFailSlot hc slot
+            usbClsDrainEvents hc ()
+            if gone then usbCeFlush hc key USB_EGONE
+            elif cc = CC_SUCCESS then usbCeFlush hc key USB_ECANCELED
+            cc
+        elif action = 0 then CC_SUCCESS
+        else 19
 
 let private usbClsEpActive (hc: Controller) (slot: int) (dci: int) =
     slot > 0 && slot < 128 && dci >= 2 && dci <= 31 && not (kIsNull hc.usbCeTable) &&
@@ -1424,19 +1487,31 @@ let private usbClsEpActive (hc: Controller) (slot: int) (dci: int) =
 
 let private usbClsStop (hc: Controller) (m: int) (slot: int) (dci: int) =
     if not (usbClsEpActive hc slot dci) then usbClsDone m USB_EBADREQ
+    elif xhciDisconnected hc then
+        xhciFailSlot hc slot
+        usbCeFlush hc (slot * 32 + dci) USB_EGONE
+        usbClsDone m USB_EGONE
     else
         let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+        let action = xhciEpStopAction ep.epState (xhciDisconnected hc)
         let cc =
-            if ep.epState = 2 then usbClsResetEp hc slot dci
-            elif ep.epState = 3 then usbClsSetDequeue hc slot dci
-            else
+            if action = -1 then 0
+            elif action = 1 then usbClsResetEp hc slot dci
+            elif action = 2 then usbClsSetDequeue hc slot dci
+            elif action = 3 then
                 let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
-                if stopped = CC_SUCCESS then usbClsSetDequeue hc slot dci
-                elif ep.epState = 2 then usbClsResetEp hc slot dci
+                let next = xhciEpPostStopAction stopped ep.epState (xhciDisconnected hc)
+                if next = -1 then 0
+                elif next = 2 then usbClsSetDequeue hc slot dci
+                elif next = 1 then usbClsResetEp hc slot dci
                 else stopped
+            else 19
+        let gone = xhciDisconnected hc
+        if gone then xhciFailSlot hc slot
         usbClsDrainEvents hc ()
-        if cc = CC_SUCCESS then usbCeFlush hc (slot * 32 + dci) USB_ECANCELED
-        usbClsDone m (usbCcStatus cc)
+        if gone then usbCeFlush hc (slot * 32 + dci) USB_EGONE
+        elif cc = CC_SUCCESS then usbCeFlush hc (slot * 32 + dci) USB_ECANCELED
+        usbClsDone m (xhciEpCmdStatus cc gone)
 
 let private usbClsBoundary (a: DmaAddr) = xhciBoundary64k (dmaRaw a)
 
@@ -1461,7 +1536,7 @@ let private usbClsBulk (hc: Controller) (m: int) (slot: int) (dci: int) (out: bo
             if not out && trbs <> 1 then usbClsDone m USB_EBADREQ
             else
                 let cc = usbClsEpReady hc slot dci
-                if cc <> CC_SUCCESS then usbClsDone m (usbCcStatus cc)
+                if cc <> CC_SUCCESS then usbClsDone m (xhciEpCmdStatus cc (xhciDisconnected hc))
                 elif not (usbCePush hc slot dci m trbs) then usbClsDone m USB_EAGAIN
                 else
                     let key = slot * 32 + dci
@@ -1531,7 +1606,7 @@ let private usbClsIso (hc: Controller) (m: int) (slot: int) (dci: int) (out: boo
         if not ok then usbClsDone m USB_EBADREQ
         else
             let cc = usbClsEpReady hc slot dci
-            if cc <> CC_SUCCESS then usbClsDone m (usbCcStatus cc)
+            if cc <> CC_SUCCESS then usbClsDone m (xhciEpCmdStatus cc (xhciDisconnected hc))
             elif not (usbCePush hc slot dci m n) then usbClsDone m USB_EAGAIN
             else
                 if not out then kWr64 p 24<bytes> (int64 tdMax)
@@ -2352,15 +2427,19 @@ let private usbHubService (hc: Controller) boot slot =
             kWrDeadline state sampleOffset earliestHubSample
             if event = -1 || changed then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
             elif event <> 0 then
-                let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-                let flags = (slot <<< 24) ||| (dci <<< 16)
-                let key = slot * 32 + dci
-                let mutable ready = ep.epState = 1
-                if ep.epState = 2 && xhciCommand hc 0 0 0 TRB_RESET_EP flags = CC_SUCCESS then
-                    let deq = ringSlotDma (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc key 1)
-                    ready <- xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags = CC_SUCCESS
-                if ready then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
-                else dev.failed <- 1
+                if xhciDisconnected hc then dev.failed <- 1
+                else
+                    let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
+                    let flags = (slot <<< 24) ||| (dci <<< 16)
+                    let key = slot * 32 + dci
+                    let ring = usbCeRing hc slot dci
+                    let mutable ready = ep.epState = 1
+                    if ep.epState = 2 && dmaBufValid ring && xhciCommand hc 0 0 0 TRB_RESET_EP flags = CC_SUCCESS then
+                        if not (xhciDisconnected hc) then
+                            let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
+                            ready <- xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags = CC_SUCCESS
+                    if ready && not (xhciDisconnected hc) then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
+                    else dev.failed <- 1
 
 let private xhciRootChanges = 0x00FE0000
 let private xhciRootConnectionChange = 1 <<< 17
