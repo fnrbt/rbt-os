@@ -20,7 +20,7 @@ extern "C" {
 #define JVM_MAX_FIELDS          256U
 #define JVM_MAX_METHODS         256U
 #define JVM_MAX_EXC_TABLE       128U
-#define JVM_MAX_CLASSES         32U
+#define JVM_MAX_CLASSES         64U
 #define JVM_MAX_STACK_DEPTH     64U
 #define JVM_MAX_LOCALS          64U
 #define JVM_MAX_FRAMES          64U

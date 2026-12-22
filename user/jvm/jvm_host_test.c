@@ -1514,6 +1514,81 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 10: JVM_MAX_CLASSES=64, Arrays.equals/fill([Z), StringBuilder.delete/setLength, multianewarray [[C/[[S/[[J ===== */
+    {
+        static jvm_class_t c_w10, c_w10_bad;
+        CHECK(JVM_MAX_CLASSES == 64U, "JVM_MAX_CLASSES == 64");
+        CHECK(load_class(&vm, &c_w10, g_class_Wave10Test, sizeof(g_class_Wave10Test)) == 0, "load Wave10Test");
+        CHECK(load_class(&vm, &c_w10_bad, g_class_Wave10BadOps, sizeof(g_class_Wave10BadOps)) == 0, "load Wave10BadOps");
+        CHECK(vm.class_count > 32U, "host VM loaded >32 classes (verifies JVM_MAX_CLASSES=64)");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave10Test", "arraysBoolTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave10Test.arraysBoolTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave10Test", "arraysBoolErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave10Test.arraysBoolErrorsCaught() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave10Test", "stringBuilderDeleteTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave10Test.stringBuilderDeleteTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave10Test", "stringBuilderSetLengthTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave10Test.stringBuilderSetLengthTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave10Test", "stringBuilderW10ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 127,
+              "Wave10Test.stringBuilderW10ErrorsCaught() == 127");
+        rc = jvm_vm_invoke_static(&vm, "Wave10Test", "multiNewArrayExtraPrimTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave10Test.multiNewArrayExtraPrimTest() == 1");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w10_bad_ops[] = {
+            { "equalsBoolOnByteArray",       JVM_ERR_VERIFY },
+            { "equalsBoolOnOneNullOneByte",  JVM_ERR_VERIFY },
+            { "fillBoolOnByteArray",         JVM_ERR_VERIFY },
+            { "fillBoolWithObject",          JVM_ERR_VERIFY },
+            { "sbDeleteWithObject",          JVM_ERR_VERIFY },
+            { "sbSetLengthWithObject",       JVM_ERR_VERIFY },
+            { "multiNewArrayDouble",         JVM_ERR_UNSUPPORTED_OP },
+            { "multiNewArrayFloat",          JVM_ERR_UNSUPPORTED_OP },
+        };
+        for (size_t i = 0; i < sizeof(w10_bad_ops) / sizeof(w10_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave10BadOps", w10_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave10BadOps.%s rejected with %d",
+                     w10_bad_ops[i].name, (int)w10_bad_ops[i].want);
+            CHECK(rc == w10_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for StringBuilder.setLength/delete, boolean[], and [[C/[[S/[[J. */
+        size_t w10_cap = 16384U;
+        uint8_t *w10_buf = (uint8_t *)malloc(w10_cap);
+        CHECK(w10_buf != NULL, "malloc w10 gc stress arena");
+        if (w10_buf != NULL) {
+            static jvm_vm_t w10vm;
+            static jvm_class_t w10c;
+            CHECK(jvm_vm_init(&w10vm, w10_buf, w10_cap, NULL) == JVM_OK, "w10vm init");
+            CHECK(load_class(&w10vm, &w10c, g_class_Wave10Test, sizeof(g_class_Wave10Test)) == 0,
+                  "w10vm load Wave10Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w10vm, "Wave10Test", "wave10GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave10GcStress(300) == 45150");
+            CHECK(w10vm.gc_runs > 0U, "wave10GcStress triggered GC");
+            CHECK(w10vm.bytes_allocated > w10_cap, "wave10GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w10vm);
+            CHECK(w10vm.objs_used == 0U && w10vm.free_count == 0U &&
+                  w10vm.bytes_reclaimed == w10vm.bytes_allocated,
+                  "w10vm wave10GcStress reclaimed 100% of slots and payload bytes");
+            free(w10_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
