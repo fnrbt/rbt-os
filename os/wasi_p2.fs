@@ -6386,24 +6386,36 @@ let cabiFlatType (ty: CabiType) : WasiResult<byte[]> =
 let private cabiPrimTagToType (tag: byte) : CabiType option =
     match int tag with
     | 0x7F -> Some CabiBool
-    | 0x7E -> Some CabiU8
-    | 0x7D -> Some CabiS8
-    | 0x7C -> Some CabiU16
-    | 0x7B -> Some CabiS16
-    | 0x7A -> Some CabiU32
-    | 0x79 -> Some CabiS32
-    | 0x78 -> Some CabiU64
-    | 0x77 -> Some CabiS64
+    | 0x7E -> Some CabiS8
+    | 0x7D -> Some CabiU8
+    | 0x7C -> Some CabiS16
+    | 0x7B -> Some CabiU16
+    | 0x7A -> Some CabiS32
+    | 0x79 -> Some CabiU32
+    | 0x78 -> Some CabiS64
+    | 0x77 -> Some CabiU64
     | 0x76 -> Some CabiF32
     | 0x75 -> Some CabiF64
     | 0x74 -> Some CabiChar
     | 0x73 -> Some CabiString
     | _ -> None
 
+let private cabiOptFlatLen (tyOpt: CabiType option) : WasiResult<int> =
+    match tyOpt with
+    | None -> Ok 0
+    | Some t ->
+        match cabiFlatType t with
+        | Ok fp -> Ok fp.Length
+        | Err e -> Err e
+
 type private FlatLiftTask =
     | FlRead of ty: CabiType * depth: int
     | FlWrapTuple of count: int
     | FlWrapRecord of fields: CabiField[]
+    | FlWrapOption
+    | FlWrapResultOk
+    | FlWrapResultErr
+    | FlSetPos of nextPos: int
 
 /// Lift a single typed value from flattened core arguments + linear memory.
 /// Zero host recursion; strict bounds, alignment, UTF-8, Unicode scalar, flag checks.
@@ -6447,6 +6459,27 @@ let private cabiLiftFlatValue
                     i <- i - 1
                 vals.[vp] <- CValRecord arr
                 vp <- vp + 1
+        | FlWrapOption ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                vals.[vp] <- CValOption (Some vals.[vp])
+                vp <- vp + 1
+        | FlWrapResultOk ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                vals.[vp] <- CValResultOk (Some vals.[vp])
+                vp <- vp + 1
+        | FlWrapResultErr ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                vals.[vp] <- CValResultErr (Some vals.[vp])
+                vp <- vp + 1
+        | FlSetPos nextPos ->
+            if nextPos < 0 || nextPos > flat.Length then err <- Some Inval
+            else pos <- nextPos
         | FlRead (t, d) ->
             if d > maxCabiDepth then err <- Some Inval
             elif vp >= maxCabiWorkItems then err <- Some NoSpc
@@ -6587,6 +6620,63 @@ let private cabiLiftFlatValue
                         work.[wp] <- FlWrapTuple elems.Length; wp <- wp + 1
                         for i = elems.Length - 1 downto 0 do
                             work.[wp] <- FlRead (elems.[i], d + 1); wp <- wp + 1
+                | CabiOption inner ->
+                    match cabiFlatType inner with
+                    | Err e -> err <- Some e
+                    | Ok innerFlat ->
+                        let pLen = innerFlat.Length
+                        if pos + 1 + pLen > flat.Length then err <- Some Inval
+                        else
+                            let tag = uint32 flat.[pos]
+                            let endPos = pos + 1 + pLen
+                            if tag = 0u then
+                                pos <- endPos
+                                vals.[vp] <- CValOption None
+                                vp <- vp + 1
+                            elif tag = 1u then
+                                if wp + 3 > maxCabiWorkItems then err <- Some NoSpc
+                                else
+                                    pos <- pos + 1
+                                    work.[wp] <- FlSetPos endPos; wp <- wp + 1
+                                    work.[wp] <- FlWrapOption; wp <- wp + 1
+                                    work.[wp] <- FlRead (inner, d + 1); wp <- wp + 1
+                            else err <- Some Inval
+                | CabiResult (okT, errT) ->
+                    match cabiOptFlatLen okT, cabiOptFlatLen errT with
+                    | Err e, _ | _, Err e -> err <- Some e
+                    | Ok okLen, Ok errLen ->
+                        let maxPLen = max okLen errLen
+                        if pos + 1 + maxPLen > flat.Length then err <- Some Inval
+                        else
+                            let tag = uint32 flat.[pos]
+                            let endPos = pos + 1 + maxPLen
+                            if tag = 0u then
+                                match okT with
+                                | None ->
+                                    pos <- endPos
+                                    vals.[vp] <- CValResultOk None
+                                    vp <- vp + 1
+                                | Some ot ->
+                                    if wp + 3 > maxCabiWorkItems then err <- Some NoSpc
+                                    else
+                                        pos <- pos + 1
+                                        work.[wp] <- FlSetPos endPos; wp <- wp + 1
+                                        work.[wp] <- FlWrapResultOk; wp <- wp + 1
+                                        work.[wp] <- FlRead (ot, d + 1); wp <- wp + 1
+                            elif tag = 1u then
+                                match errT with
+                                | None ->
+                                    pos <- endPos
+                                    vals.[vp] <- CValResultErr None
+                                    vp <- vp + 1
+                                | Some et ->
+                                    if wp + 3 > maxCabiWorkItems then err <- Some NoSpc
+                                    else
+                                        pos <- pos + 1
+                                        work.[wp] <- FlSetPos endPos; wp <- wp + 1
+                                        work.[wp] <- FlWrapResultErr; wp <- wp + 1
+                                        work.[wp] <- FlRead (et, d + 1); wp <- wp + 1
+                            else err <- Some Inval
                 | CabiRecord fields ->
                     if fields.Length = 0 || fields.Length > maxCabiRecordFields || wp + 1 + fields.Length > maxCabiWorkItems then
                         err <- Some Inval
@@ -6600,11 +6690,9 @@ let private cabiLiftFlatValue
     | None when vp <> 1 -> Err Inval
     | None -> Ok (struct (vals.[0], pos))
 
-type private FlatLowerTask = {
-    Ty: CabiType
-    Val: CabiVal
-    Depth: int
-}
+type private FlatLowerTask =
+    | FlwLower of ty: CabiType * value: CabiVal * depth: int
+    | FlwPadTo of targetPos: int
 
 /// Lower a single typed value into flattened core arguments + linear memory.
 /// Zero host recursion; clean `Err Inval` if memory or cabi_realloc is missing.
@@ -6624,14 +6712,21 @@ let private cabiLowerFlatValue
         | Some (struct (_, ml)) -> ml
         | None -> 0
     let mutable err : WasiErrno option = None
-    work.[0] <- { Ty = ty; Val = value; Depth = 0 }
+    work.[0] <- FlwLower (ty, value, 0)
     wp <- 1
     while wp > 0 && err.IsNone do
         wp <- wp - 1
-        let item = work.[wp]
-        if item.Depth > maxCabiDepth then err <- Some Inval
-        else
-            match item.Ty, item.Val with
+        match work.[wp] with
+        | FlwPadTo targetPos ->
+            if targetPos < pos || targetPos > outFlat.Length then err <- Some Inval
+            else
+                while pos < targetPos do
+                    outFlat.[pos] <- 0L
+                    pos <- pos + 1
+        | FlwLower (itemTy, itemVal, itemDepth) ->
+          if itemDepth > maxCabiDepth then err <- Some Inval
+          else
+            match itemTy, itemVal with
             | CabiBool, CValBool b ->
                 if pos >= outFlat.Length then err <- Some Inval
                 else outFlat.[pos] <- (if b then 1L else 0L); pos <- pos + 1
@@ -6747,11 +6842,75 @@ let private cabiLowerFlatValue
                                                 outFlat.[pos] <- int64 (uint32 vOff)
                                                 outFlat.[pos + 1] <- int64 (uint32 elems.Length)
                                                 pos <- pos + 2
+            | CabiOption inner, CValOption optV ->
+                match cabiFlatType inner with
+                | Err e -> err <- Some e
+                | Ok innerFlat ->
+                    let pLen = innerFlat.Length
+                    if pos + 1 + pLen > outFlat.Length then err <- Some Inval
+                    else
+                        let endPos = pos + 1 + pLen
+                        match optV with
+                        | None ->
+                            outFlat.[pos] <- 0L
+                            pos <- pos + 1
+                            while pos < endPos do
+                                outFlat.[pos] <- 0L
+                                pos <- pos + 1
+                        | Some iv ->
+                            if wp + 2 > maxCabiWorkItems then err <- Some NoSpc
+                            else
+                                outFlat.[pos] <- 1L
+                                pos <- pos + 1
+                                work.[wp] <- FlwPadTo endPos; wp <- wp + 1
+                                work.[wp] <- FlwLower (inner, iv, itemDepth + 1); wp <- wp + 1
+            | CabiResult (okT, errT), CValResultOk optV ->
+                match cabiOptFlatLen okT, cabiOptFlatLen errT with
+                | Err e, _ | _, Err e -> err <- Some e
+                | Ok okLen, Ok errLen ->
+                    let maxPLen = max okLen errLen
+                    if pos + 1 + maxPLen > outFlat.Length then err <- Some Inval
+                    else
+                        let endPos = pos + 1 + maxPLen
+                        outFlat.[pos] <- 0L
+                        pos <- pos + 1
+                        match okT, optV with
+                        | None, None ->
+                            while pos < endPos do
+                                outFlat.[pos] <- 0L
+                                pos <- pos + 1
+                        | Some ot, Some ov ->
+                            if wp + 2 > maxCabiWorkItems then err <- Some NoSpc
+                            else
+                                work.[wp] <- FlwPadTo endPos; wp <- wp + 1
+                                work.[wp] <- FlwLower (ot, ov, itemDepth + 1); wp <- wp + 1
+                        | _ -> err <- Some Inval
+            | CabiResult (okT, errT), CValResultErr optV ->
+                match cabiOptFlatLen okT, cabiOptFlatLen errT with
+                | Err e, _ | _, Err e -> err <- Some e
+                | Ok okLen, Ok errLen ->
+                    let maxPLen = max okLen errLen
+                    if pos + 1 + maxPLen > outFlat.Length then err <- Some Inval
+                    else
+                        let endPos = pos + 1 + maxPLen
+                        outFlat.[pos] <- 1L
+                        pos <- pos + 1
+                        match errT, optV with
+                        | None, None ->
+                            while pos < endPos do
+                                outFlat.[pos] <- 0L
+                                pos <- pos + 1
+                        | Some et, Some ev ->
+                            if wp + 2 > maxCabiWorkItems then err <- Some NoSpc
+                            else
+                                work.[wp] <- FlwPadTo endPos; wp <- wp + 1
+                                work.[wp] <- FlwLower (et, ev, itemDepth + 1); wp <- wp + 1
+                        | _ -> err <- Some Inval
             | CabiTuple elems, CValTuple tvals ->
                 if tvals.Length <> elems.Length || wp + elems.Length > maxCabiWorkItems then err <- Some Inval
                 else
                     for i = elems.Length - 1 downto 0 do
-                        work.[wp] <- { Ty = elems.[i]; Val = tvals.[i]; Depth = item.Depth + 1 }
+                        work.[wp] <- FlwLower (elems.[i], tvals.[i], itemDepth + 1)
                         wp <- wp + 1
             | CabiRecord fields, CValRecord fvals ->
                 if fvals.Length <> fields.Length || wp + fields.Length > maxCabiWorkItems then err <- Some Inval
@@ -6764,7 +6923,7 @@ let private cabiLowerFlatValue
                     if not namesOk then err <- Some Inval
                     else
                         for i = fields.Length - 1 downto 0 do
-                            work.[wp] <- { Ty = fields.[i].Ty; Val = fvals.[i].Value; Depth = item.Depth + 1 }
+                            work.[wp] <- FlwLower (fields.[i].Ty, fvals.[i].Value, itemDepth + 1)
                             wp <- wp + 1
             | _ -> err <- Some Inval
     match err with
@@ -8330,10 +8489,21 @@ type private HandleXferTask =
     | HxtWrapRecord of fields: CabiField[]
     | HxtWrapVariant of caseIdx: int
 
+let private rollbackOwnTransfers (host: Host) (undoDst: int[]) (undoSrc: int[]) (undoOwner: int[]) (count: int) : unit =
+    let mutable i = count - 1
+    while i >= 0 do
+        let idx = findGuestResourceIdx host undoDst.[i]
+        if idx >= 0 then
+            let e = host.GuestResources.[idx]
+            e.Handle <- undoSrc.[i]
+            e.OwnerId <- undoOwner.[i]
+        i <- i - 1
+
 /// Iteratively transfer `own<T>` handles (invalidating source, issuing fresh handle
 /// owned by `dstOwnerId`) and begin scoped `borrow<T>` lends (recording each borrow
-/// handle in `borrowsOut` so it is released cleanly on return or trap). Zero recursion.
-let private transferHandlesInValue
+/// handle in `borrowsOut` so it is released cleanly on return or trap). Any failure
+/// atomically rolls back all `own<T>` transfers recorded in `undo*`. Zero recursion.
+let private transferHandlesInValueWithUndo
     (host: Host)
     (srcOwnerId: int)
     (dstOwnerId: int)
@@ -8342,6 +8512,10 @@ let private transferHandlesInValue
     (value: CabiVal)
     (borrowsOut: int[])
     (borrowCntRef: int[])
+    (undoDst: int[])
+    (undoSrc: int[])
+    (undoOwner: int[])
+    (undoCntRef: int[])
     : WasiResult<CabiVal> =
     if not (cabiHasHandle ty) then Ok value
     else
@@ -8406,9 +8580,17 @@ let private transferHandlesInValue
                 else
                     match t, v with
                     | CabiOwn resTypeId, CValOwn h ->
-                        match guestResourceTransferOwn host srcOwnerId dstOwnerId resTypeId h with
-                        | Ok dstH -> vals.[vp] <- CValOwn dstH; vp <- vp + 1
-                        | Err e -> err <- Some e
+                        if undoCntRef.[0] >= undoDst.Length then err <- Some Overflow
+                        else
+                            match guestResourceTransferOwn host srcOwnerId dstOwnerId resTypeId h with
+                            | Ok dstH ->
+                                let k = undoCntRef.[0]
+                                undoDst.[k] <- dstH
+                                undoSrc.[k] <- h
+                                undoOwner.[k] <- srcOwnerId
+                                undoCntRef.[0] <- k + 1
+                                vals.[vp] <- CValOwn dstH; vp <- vp + 1
+                            | Err e -> err <- Some e
                     | CabiBorrow resTypeId, CValBorrow h ->
                         if not allowBorrow then err <- Some Inval
                         else
@@ -8478,9 +8660,33 @@ let private transferHandlesInValue
                     | _ ->
                         vals.[vp] <- v; vp <- vp + 1
         match err with
-        | Some e -> Err e
-        | None when vp <> 1 -> Err Inval
+        | Some e ->
+            rollbackOwnTransfers host undoDst undoSrc undoOwner undoCntRef.[0]
+            undoCntRef.[0] <- 0
+            Err e
+        | None when vp <> 1 ->
+            rollbackOwnTransfers host undoDst undoSrc undoOwner undoCntRef.[0]
+            undoCntRef.[0] <- 0
+            Err Inval
         | None -> Ok vals.[0]
+
+let private transferHandlesInValue
+    (host: Host)
+    (srcOwnerId: int)
+    (dstOwnerId: int)
+    (allowBorrow: bool)
+    (ty: CabiType)
+    (value: CabiVal)
+    (borrowsOut: int[])
+    (borrowCntRef: int[])
+    : WasiResult<CabiVal> =
+    if not (cabiHasHandle ty) then Ok value
+    else
+        let undoDst = Array.zeroCreate<int> maxGuestResources
+        let undoSrc = Array.zeroCreate<int> maxGuestResources
+        let undoOwner = Array.zeroCreate<int> maxGuestResources
+        let undoCntRef = [| 0 |]
+        transferHandlesInValueWithUndo host srcOwnerId dstOwnerId allowBorrow ty value borrowsOut borrowCntRef undoDst undoSrc undoOwner undoCntRef
 
 let private transferCallArgsHandles
     (host: Host)
@@ -8494,15 +8700,21 @@ let private transferCallArgsHandles
     if vals.Length <> paramTypes.Length then Err Inval
     else
         let out = Array.zeroCreate<CabiVal> vals.Length
+        let undoDst = Array.zeroCreate<int> maxGuestResources
+        let undoSrc = Array.zeroCreate<int> maxGuestResources
+        let undoOwner = Array.zeroCreate<int> maxGuestResources
+        let undoCntRef = [| 0 |]
         let mutable i = 0
         let mutable err : WasiErrno option = None
         while i < vals.Length && err.IsNone do
-            match transferHandlesInValue host srcOwnerId dstOwnerId true paramTypes.[i] vals.[i] borrowsOut borrowCntRef with
+            match transferHandlesInValueWithUndo host srcOwnerId dstOwnerId true paramTypes.[i] vals.[i] borrowsOut borrowCntRef undoDst undoSrc undoOwner undoCntRef with
             | Ok tv -> out.[i] <- tv
             | Err e -> err <- Some e
             i <- i + 1
         match err with
         | Some e ->
+            rollbackOwnTransfers host undoDst undoSrc undoOwner undoCntRef.[0]
+            undoCntRef.[0] <- 0
             releaseBridgeBorrows host borrowsOut borrowCntRef.[0]
             borrowCntRef.[0] <- 0
             Err e
