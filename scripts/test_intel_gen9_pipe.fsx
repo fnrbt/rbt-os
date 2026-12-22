@@ -152,6 +152,25 @@ check true (checkSklCdclkWa1183 pipeBank)
 check true (checkKblBufTrans pipeBank)
 check true (checkDualPipeModeset pipeBank)
 check true (checkEdpTransAndVco ())
+check true (checkDpTpAndDdiBuf ())
+// Wave 6: Explicit spot-checks: Gen9/ICL per-port DP_TP_* vs TGL+ per-transcoder DP_TP_*.
+check 0x64040 (sklDpTpCtlReg 0)
+check 0x64140 (sklDpTpCtlReg 1)
+check 0x64440 (sklDpTpCtlReg 4)
+check -1 (sklDpTpCtlReg 5)
+check 0x64140 (dpTpCtlReg 9 1 0)      // SKL port B on pipe A -> DP_TP_CTL_B
+check 0x64144 (dpTpStatusReg 9 1 0)   // SKL port B on pipe A -> DP_TP_STATUS_B
+check 0x64040 (dpTpCtlReg 9 0 1)      // SKL eDP port A on pipe B -> DP_TP_CTL_A
+check 0x64044 (dpTpStatusReg 9 0 1)   // SKL eDP port A on pipe B -> DP_TP_STATUS_A
+check 0x64540 (dpTpCtlReg 11 5 2)     // ICL port F still per-port
+check 0x60540 (dpTpCtlReg 12 1 0)     // TGL port B on trans A -> TGL_DP_TP_CTL_A
+check 0x61544 (dpTpStatusReg 12 0 1)  // TGL port A on trans B -> TGL_DP_TP_STATUS_B
+check 0x63540 (dpTpCtlReg 13 6 3)     // ADL-P/DG2 trans D -> TGL_DP_TP_CTL_D
+check 0x64400 (ddiBufOff 9 4)         // Gen9 DDI E
+check -1 (ddiBufOff 9 5)              // Gen9 out of range
+check 0x64500 (ddiBufOff 11 5)        // ICL DDI F
+check 0x64700 (ddiBufOff 13 7)        // DG2 D_XELPD
+check 0x64800 (ddiBufOff 12 8)        // TGL TC6
 // Wave 5: CFL/WHL/CML ULT/ULX/H/S PCI IDs map to the right KBL DP DDI_BUF_TRANS tables.
 for did, expectSku, expectT2Lv7 in
     [ 0x3EA0, 1, 0x4F   // WHL-U GT2
@@ -189,7 +208,7 @@ for sku in 0..2 do
         let b = sklDdiBufTransEntryFor true sku 0 1 lv
         if a <> b then diffs <- diffs + 1
     if diffs = 0 then failwithf "expected KBL vs SKL DP diffs for sku %d" sku
-printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK WA#1183 & rollback, 8.64 GHz VCO decode, TRANSCODER_EDP dispatch, CFL/WHL/CML SKUs, SKL/KBL DDI_BUF_TRANS, dual/triple-pipe modeset, routes, MST rejection, lane faults and HPD debounce"
+printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK WA#1183 & rollback, 8.64 GHz VCO decode, TRANSCODER_EDP dispatch, DP_TP_CTL/STATUS & DDI_BUF_CTL dispatch, CFL/WHL/CML SKUs, SKL/KBL DDI_BUF_TRANS, dual/triple-pipe modeset, routes, MST rejection, lane faults and HPD debounce"
 
 if fsi.CommandLineArgs.Length > 1 then
     let mutable mn = 0
