@@ -115,6 +115,20 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
             0
         | [| arg |] when arg.StartsWith("fail-init-cmd:", StringComparison.Ordinal) ->
             setFault "INIT_CMD" (fun n -> fw.FailInitCmdCount <- n) (arg.Substring("fail-init-cmd:".Length))
+        | [| "fail-key-cmd" |] | [| "fail-key-cmd"; "on" |] ->
+            fw.FailKeyCmdCount <- 1
+            log 0 "fault-inject: armed one-shot KEY_CMD failure"
+            0
+        | [| "fail-key-cmd"; "off" |] ->
+            fw.FailKeyCmdCount <- 0
+            log 0 "fault-inject: disarmed KEY_CMD failure"
+            0
+        | [| arg |] when arg.StartsWith("fail-key-cmd:", StringComparison.Ordinal) ->
+            setFault "KEY_CMD" (fun n -> fw.FailKeyCmdCount <- n) (arg.Substring("fail-key-cmd:".Length))
+        | [| "gtk-rekey" |] ->
+            let r = env.Control "gtk-rekey"
+            log 0 ($"env: gtk-rekey -> {r}")
+            if r = "ok" then 0 else 1
         | [| "status" |] -> log 0 (fw.Trans.Summary()); log 0 (env.Control "aps"); 0
         | a when a.Length >= 1 && (a.[0] = "ap" || a.[0] = "aps") -> log 0 (env.Control(cmd.Trim())); 0
         | _ -> log 1 ("unknown control command: " + cmd); 1

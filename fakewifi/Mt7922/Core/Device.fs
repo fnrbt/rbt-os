@@ -412,6 +412,36 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
             | _ ->
                 log 1 ($"unknown control command '{cmd}'")
                 1
+        | [| "fail-key-cmd" |] | [| "fail-key-cmd"; "on" |] ->
+            fw.FailKeyCmdCount <- 1
+            log 0 "fault-inject: armed one-shot KEY_CMD failure"
+            0
+        | [| "fail-key-cmd"; "off" |] ->
+            fw.FailKeyCmdCount <- 0
+            log 0 "fault-inject: disarmed KEY_CMD failure"
+            0
+        | [| arg |] when arg.StartsWith("fail-key-cmd:", StringComparison.Ordinal) ->
+            let countStr = arg.Substring("fail-key-cmd:".Length)
+            match Int32.TryParse(countStr, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+            | true, 0 ->
+                fw.FailKeyCmdCount <- 0
+                log 0 "fault-inject: disarmed KEY_CMD failure"
+                0
+            | true, 1 ->
+                fw.FailKeyCmdCount <- 1
+                log 0 "fault-inject: armed one-shot KEY_CMD failure"
+                0
+            | true, n when n > 1 ->
+                fw.FailKeyCmdCount <- n
+                log 0 ($"fault-inject: armed {n} KEY_CMD failures")
+                0
+            | _ ->
+                log 1 ($"unknown control command '{cmd}'")
+                1
+        | [| "gtk-rekey" |] ->
+            let r = env.Control "gtk-rekey"
+            log 0 ($"env: gtk-rekey -> {r}")
+            if r = "ok" then 0 else 1
         | [| "status" |] ->
             try log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
             with ex -> log 2 ("status failed: " + ex.ToString()); 1

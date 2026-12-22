@@ -47,6 +47,7 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     let pendingEvents = System.Collections.Generic.Queue<byte[]>()
     let mutable rfSwitchOn = opts.RfkillSwitchOn
     let mutable failMcuCmdCount = 0
+    let mutable failKeyCmdCount = 0
     let mutable clcCount = 0
     let mutable unknownCmds = 0
     let mutable protocolErrors = 0
@@ -294,6 +295,20 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     member _.FailMcuCmdCount
         with get () = failMcuCmdCount
         and set v = failMcuCmdCount <- max 0 v
+    /// Fault injection: reject the next N STA_REC_UPDATE KEY_V2 SET_KEY commands
+    /// with UNI_EVENT_RESULT status 1 (without installing the key or timing out).
+    member _.FailKeyCmd
+        with get () = failKeyCmdCount > 0
+        and set v = failKeyCmdCount <- if v then 1 else 0
+    member _.FailKeyCmdCount
+        with get () = failKeyCmdCount
+        and set v = failKeyCmdCount <- max 0 v
+    /// Consume one armed key-install fault if present.
+    member _.TakeFailKeyCmd() =
+        if failKeyCmdCount > 0 then
+            failKeyCmdCount <- failKeyCmdCount - 1
+            true
+        else false
 
     /// Emit an event now (+latency) on the current event ring.
     member _.Emit(ev: byte[]) =
@@ -313,6 +328,16 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     member _.OnRadioChange with get () = onRadioChange and set v = onRadioChange <- v
     member _.OnBssChange with get () = onBssChange and set v = onBssChange <- v
     member _.Reply(c: McuCmd, payload: byte[]) = reply c payload
+    /// Reply to a unified command with an explicit nonzero/zero UNI_EVENT_RESULT status.
+    member _.ReplyStatus(c: McuCmd, status: int) =
+        if c.Uni then
+            let wantsReply = c.Option &&& 1 <> 0
+            if failMcuCmdCount > 0 && state = Running && wantsReply then
+                failMcuCmdCount <- failMcuCmdCount - 1
+                log 0 ($"fault-inject: dropping {Mcu.name c} seq {c.Seq} response ({failMcuCmdCount} remaining)")
+            elif wantsReply then
+                emit (Mcu.uniResult c status)
+        else reply c [||]
 
     /// WFSYS reset asserted (false) / released (true).
     member _.WfsysReset(released: bool) =

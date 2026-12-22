@@ -1808,7 +1808,9 @@ let iwlSecKey (state0: IwlState) (cipher: int) (idx: int) (flags: int) (key: KPt
         iwlPMemcpy state0 16 key klen
         kWr64 state0.CmdScratch 64<bytes> rsc
     let slot = state0.CmdPtr &&& (iwlCmdN - 1)
-    let ok = iwlCmd state0 grpDataPath 0x18 80
+    let ok =
+        if iwlCmd state0 grpDataPath 0x18 80 = 1 && state0.RespLen >= 4 && kRd32 state0.Resp 0<bytes> = 0 then 1
+        else 0
     kZero state0.CmdScratch 80<bytes>
     kZero (kAdd state0.CmdBufs ((slot * 4096 + 8) * 1<bytes>)) 80<bytes>
     if flags &&& wfKeyPairwise <> 0 && ok = 1 then

@@ -155,14 +155,19 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
     // ------------------------------------------------------------------ STA_REC
     let staRec (c: McuCmd) =
         let p = c.Payload
-        if p.Length < 8 then fw.ProtoErr "STA_REC_UPDATE too short"
+        if p.Length < 8 then
+            fw.ProtoErr "STA_REC_UPDATE too short"
+            fw.Reply(c, [||])
         else
             let bssIdx = int p.[0]
             let idx = int p.[1] ||| (int p.[6] <<< 8)
             match wtblByIdx idx with
-            | None -> fw.ProtoErr ($"STA_REC_UPDATE wlan_idx {idx} beyond the WTBL")
+            | None ->
+                fw.ProtoErr ($"STA_REC_UPDATE wlan_idx {idx} beyond the WTBL")
+                fw.Reply(c, [||])
             | Some w ->
                 w.BssIdx <- bssIdx
+                let mutable keyFailed = false
                 for (tag, o, len) in Mcu.tlvs p 8 do
                     match tag with
                     | 0 when len >= 20 ->      // BASIC
@@ -211,7 +216,10 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
                                 if wi = idx then (keys.Remove k |> ignore; txPn.Remove k |> ignore)
                             txKeyId.Remove idx |> ignore
                             log 0 ($"STA_REC wcid {idx}: keys removed")
-                        else
+                        elif not keyFailed && fw.TakeFailKeyCmd() then
+                            keyFailed <- true
+                            log 0 ($"fault-inject: rejecting STA_REC_UPDATE KEY_V2 wcid {idx} (status 1) ({fw.FailKeyCmdCount} remaining)")
+                        elif not keyFailed then
                             for i in 0 .. n - 1 do
                                 let ko = o + 8 + 36 * i
                                 if ko + 36 <= o + len then
@@ -229,7 +237,8 @@ type DataPath(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, dma: IDmaPort,
                                         log 0 ($"STA_REC wcid {idx}: {cipherName cipher} key id {kid} ({klen * 8} bit)")
                     | 12 | 0x27 -> log 1 ($"STA_REC wcid {idx}: key tlv {tag} not used by mt7921")
                     | _ -> log 1 ($"STA_REC_UPDATE: unknown tag {tag} len {len}")
-        fw.Reply(c, [||])
+                if keyFailed then fw.ReplyStatus(c, 1)
+                else fw.Reply(c, [||])
 
     // ------------------------------------------------------------------ TX
     let gather (txp: byte[]) (o: int) : byte[] option =
