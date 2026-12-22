@@ -90,7 +90,7 @@ let private maxSegBytes = 16777216L // 16 MiB per PT_LOAD sanity cap
 [<Literal>]
 let private mainStackPages = 4      // 16 KiB writable main stack
 [<Literal>]
-let private heapPoolPages = 16      // 64 KiB anonymous RW/RO/NoAccess pool
+let private heapPoolPages = 128     // 512 KiB anonymous RW/RO/NoAccess pool
 [<Literal>]
 let private dualHeadroomPages = 16  // dynamic DualCodeWx headroom
 [<Literal>]
@@ -434,7 +434,41 @@ let private emitSanitizedLog (data: byte[]) (len: int) : unit =
         i <- i + 1
     if not lastWasNl then nl ()
 
+let private readFwStringTrimmed (name: string) (maxLen: int) : string =
+    let key = fwcfgFind name
+    if key = 0 then ""
+    else
+        fwcfgSel key
+        let tmp = pageAllocK ()
+        if kIsNull tmp then ""
+        else
+            let mutable readCount = 0
+            let mutable n = 0
+            let mutable trimmedLen = 0
+            let mutable started = false
+            let mutable stop = false
+            while not stop && readCount < maxLen && n < maxLen do
+                let b = fwcfgByte ()
+                readCount <- readCount + 1
+                if b = 0 then
+                    stop <- true
+                else
+                    let isWs = b = 32 || b = 9 || b = 10 || b = 13
+                    if not started && isWs then
+                        ()
+                    else
+                        started <- true
+                        kWr8 tmp (n * 1<bytes>) b
+                        n <- n + 1
+                        if not isWs then
+                            trimmedLen <- n
+            let s = if trimmedLen > 0 then strFromBytes tmp (trimmedLen * 1<bytes>) else ""
+            pageFreeK tmp
+            s
+
 let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
+    let guestMode = readFwStringTrimmed "opt/fsc/pal-guest-mode" 63
+    let runtimeMode = guestMode = "runtime"
     let grantLen = bufFrozenLength elfGrant
     if elfGrant = noFrozenBuf || int elfSize < 64 || grantLen < int elfSize then
         if elfGrant <> noFrozenBuf then bufFrozenRelease elfGrant
@@ -452,12 +486,18 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                 putxL entryVa
                 putS " segments="
                 putd elfSegs.Length
+                putS " mode="
+                if runtimeMode then putS "runtime" else putS "pal-test"
                 nl ()
 
+                // Keep all 3 probe windows inside the same 2 MiB PD entry (0x8002000000..0x80021FFFFF):
+                //   mainStackVa = +0x000000 (16 KiB)
+                //   heapPoolVa  = +0x040000 (512 KiB, ends +0x0C0000)
+                //   dualVaBase  = +0x100000 (64 KiB, ends +0x110000)
                 let mainStackVa = userWindowBase + 0x2000000L
                 let mainStackTop = mainStackVa + int64 mainStackPages * pageBytes64 - 16L
                 let heapPoolVa = userWindowBase + 0x2040000L
-                let dualVaBase = userWindowBase + 0x2080000L
+                let dualVaBase = userWindowBase + 0x2100000L
 
                 let mutable overlap = false
                 let mutable elfPages = 0
@@ -596,6 +636,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
 
                                         let mutable seenMask = 0
                                         let mutable sawFaultUpcall = false
+                                        let mutable sawWriteWatchUpcall = false
                                         let mutable sawOldProtReturned = false
                                         let mutable sawPkgVerified = false
                                         let mutable sawPkgSecondAsset = false
@@ -1112,7 +1153,11 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                                 sawOldProtReturned <- true
                                                                             if sb.InFaultUpcall then
                                                                                 sawFaultUpcall <- true
-                                                                                putS "[PAL-PROBE] #PF fault upcall restored guard page\n"
+                                                                                if oldProt = protReadOnly && perm = ReadWrite then
+                                                                                    sawWriteWatchUpcall <- true
+                                                                                    putS "[PAL-PROBE] #PF write-watch upcall restored RW page\n"
+                                                                                else
+                                                                                    putS "[PAL-PROBE] #PF fault upcall restored guard page\n"
                                                                             0L
                                                 elif rax = sysSpawnThread then
                                                     match spawnThread sb rdi rsi rdx with
@@ -1461,12 +1506,22 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             failCode "step limit reached lastSys" lastSyscall
                                         | None when exitCode <> 0L ->
                                             failCode "guest exited non-zero" exitCode
+                                        | None when runtimeMode ->
+                                            putS "[PAL-PROBE] RUNTIME PASS (steps="
+                                            putd steps
+                                            putS " seenMask=0x"
+                                            putxL (int64 seenMask)
+                                            putS " heapUsed="
+                                            putd poolPagesUsed
+                                            putS ")\n"
                                         | None when seenMask <> allSyscallsMask ->
                                             putS "[PAL-PROBE] FAIL: missing syscalls mask=0x"
                                             putxL (int64 seenMask)
                                             nl ()
                                         | None when not sawFaultUpcall ->
                                             fail "#PF upcall was not triggered"
+                                        | None when not sawWriteWatchUpcall ->
+                                            fail "#PF write-watch RO->RW upcall was not triggered"
                                         | None when not sawOldProtReturned ->
                                             fail "RBT_SYS_PROTECT_PAGES old_prot out-param was not exercised"
                                         | None when not sawPkgVerified ->
