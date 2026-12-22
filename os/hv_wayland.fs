@@ -33,13 +33,15 @@ let GLOBAL_SUBCOMPOSITOR = 3u
 let GLOBAL_XDG_WM_BASE = 4u
 let GLOBAL_SEAT = 5u
 let GLOBAL_OUTPUT = 6u
+let GLOBAL_DATA_DEVICE_MANAGER = 7u
 
 let VER_COMPOSITOR = 4u
 let VER_SHM = 1u
 let VER_SUBCOMPOSITOR = 1u
-let VER_XDG_WM_BASE = 2u
+let VER_XDG_WM_BASE = 3u
 let VER_SEAT = 5u
 let VER_OUTPUT = 2u
+let VER_DATA_DEVICE_MANAGER = 3u
 
 // wl_display error codes
 let WL_DISPLAY_ERR_INVALID_OBJECT = 0u
@@ -134,10 +136,19 @@ let XDG_SURFACE_EV_CONFIGURE = 0us
 
 // xdg_toplevel opcodes & states
 let XDG_TOPLEVEL_OP_DESTROY = 0us
+let XDG_TOPLEVEL_OP_SET_PARENT = 1us
 let XDG_TOPLEVEL_OP_SET_TITLE = 2us
 let XDG_TOPLEVEL_OP_SET_APP_ID = 3us
+let XDG_TOPLEVEL_OP_SHOW_WINDOW_MENU = 4us
+let XDG_TOPLEVEL_OP_MOVE = 5us
+let XDG_TOPLEVEL_OP_RESIZE = 6us
 let XDG_TOPLEVEL_OP_SET_MIN_SIZE = 7us
 let XDG_TOPLEVEL_OP_SET_MAX_SIZE = 8us
+let XDG_TOPLEVEL_OP_SET_MAXIMIZED = 9us
+let XDG_TOPLEVEL_OP_UNSET_MAXIMIZED = 10us
+let XDG_TOPLEVEL_OP_SET_FULLSCREEN = 11us
+let XDG_TOPLEVEL_OP_UNSET_FULLSCREEN = 12us
+let XDG_TOPLEVEL_OP_SET_MINIMIZED = 13us
 let XDG_TOPLEVEL_EV_CONFIGURE = 0us
 let XDG_TOPLEVEL_EV_CLOSE = 1us
 let XDG_TOPLEVEL_STATE_ACTIVATED = 4u
@@ -678,6 +689,9 @@ type ObjKind =
     | ObjSeat
     | ObjPointer
     | ObjKeyboard
+    | ObjDataDeviceManager
+    | ObjDataDevice
+    | ObjDataSource
 
 type ObjEntry =
     { mutable InUse: bool
@@ -1176,6 +1190,7 @@ let private emitRegistryGlobals (srv: WaylandServer) (registryId: uint32) : unit
     enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_XDG_WM_BASE "xdg_wm_base" VER_XDG_WM_BASE) |> ignore
     enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_SEAT "wl_seat" VER_SEAT) |> ignore
     enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_OUTPUT "wl_output" VER_OUTPUT) |> ignore
+    enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_DATA_DEVICE_MANAGER "wl_data_device_manager" VER_DATA_DEVICE_MANAGER) |> ignore
 
 let private emitOutputAdvert (srv: WaylandServer) (outputId: uint32) : unit =
     enqueueOutWireEvent
@@ -1258,6 +1273,7 @@ let private handleRegistry (srv: WaylandServer) (objId: uint32) (opcode: uint16)
                     elif name = GLOBAL_XDG_WM_BASE then (ObjXdgWmBase, "xdg_wm_base", VER_XDG_WM_BASE)
                     elif name = GLOBAL_SEAT then (ObjSeat, "wl_seat", VER_SEAT)
                     elif name = GLOBAL_OUTPUT then (ObjOutput, "wl_output", VER_OUTPUT)
+                    elif name = GLOBAL_DATA_DEVICE_MANAGER then (ObjDataDeviceManager, "wl_data_device_manager", VER_DATA_DEVICE_MANAGER)
                     else (ObjNone, "", 0u)
                 if expectedKind = ObjNone then
                     failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "registry_unknown_global"
@@ -1683,6 +1699,16 @@ let private handleXdgToplevel (srv: WaylandServer) (objId: uint32) (opcode: uint
                 s.MaxW <- w
                 s.MaxH <- h
                 Ok ()
+        elif opcode = XDG_TOPLEVEL_OP_SET_PARENT
+             || opcode = XDG_TOPLEVEL_OP_SHOW_WINDOW_MENU
+             || opcode = XDG_TOPLEVEL_OP_MOVE
+             || opcode = XDG_TOPLEVEL_OP_RESIZE
+             || opcode = XDG_TOPLEVEL_OP_SET_MAXIMIZED
+             || opcode = XDG_TOPLEVEL_OP_UNSET_MAXIMIZED
+             || opcode = XDG_TOPLEVEL_OP_SET_FULLSCREEN
+             || opcode = XDG_TOPLEVEL_OP_UNSET_FULLSCREEN
+             || opcode = XDG_TOPLEVEL_OP_SET_MINIMIZED then
+            Ok ()
         else
             failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "xdg_toplevel_invalid_request"
 
@@ -1719,6 +1745,30 @@ let private handleKeyboard (srv: WaylandServer) (objId: uint32) (opcode: uint16)
     else
         failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "keyboard_invalid_request"
 
+let private handleDataDeviceManager (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
+    if opcode = 0us && size = 12 then
+        let newId = readU32Le msg (off + 8)
+        match allocObj srv newId ObjDataSource 3u with
+        | Error e -> failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT e
+        | Ok () -> Ok ()
+    elif opcode = 1us && size = 16 then
+        let newId = readU32Le msg (off + 8)
+        match allocObj srv newId ObjDataDevice 3u with
+        | Error e -> failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT e
+        | Ok () -> Ok ()
+    else
+        Ok ()
+
+let private handleDataDevice (srv: WaylandServer) (objId: uint32) (opcode: uint16) (size: int) : Result<unit, string> =
+    if opcode = 2us && size = 8 then
+        freeObj srv objId true
+    Ok ()
+
+let private handleDataSource (srv: WaylandServer) (objId: uint32) (opcode: uint16) (size: int) : Result<unit, string> =
+    if opcode = 1us && size = 8 then
+        freeObj srv objId true
+    Ok ()
+
 // ============================================================================
 // Wire dispatch & RWL1 session integration
 // ============================================================================
@@ -1746,6 +1796,9 @@ let private dispatchMessage (srv: WaylandServer) (msg: byte[]) (off: int) (size:
         | ObjSeat -> handleSeat srv objId opcode msg off size
         | ObjPointer -> handlePointer srv objId opcode size
         | ObjKeyboard -> handleKeyboard srv objId opcode size
+        | ObjDataDeviceManager -> handleDataDeviceManager srv objId opcode msg off size
+        | ObjDataDevice -> handleDataDevice srv objId opcode size
+        | ObjDataSource -> handleDataSource srv objId opcode size
         | ObjOutput
         | ObjCallback
         | ObjNone ->

@@ -29,6 +29,7 @@ type BootEnv =
       VmImage: FrozenBuf
       SeedPackage: FrozenBuf
       RecTrigger: int
+      CoKernelTriggerRing: int
       InitialUrl: string
       SshCfg: SshTerm.Config.SshTargetConfig }
 
@@ -44,6 +45,7 @@ type private ProviderState =
       SshCfg: SshTerm.Config.SshTargetConfig
       BrowserNavRing: int
       PendingLaunchRing: int
+      CoKernelTriggerRing: int
       InitialUrl: string
       InitialLanes: AppManager.Lane[] }
 
@@ -184,7 +186,36 @@ let private providerRun (st: ProviderState) =
     let profileSvc = ProfileServices.createServer me
     let linuxStore = LinuxCompartments.createStore ()
     LinuxCompartments.seedDefaultCompartments linuxStore
-    let linuxRpc = LinuxCompartments.createRpcServer me linuxStore true
+    let mutable coKernelWoken = false
+    let coKernelHookOpt : LinuxCompartments.CoKernelHook option =
+        if st.CoKernelTriggerRing = 0 && kIsNull (hvCoKernelBridgeGetActive ()) then None
+        else
+            Some
+                { EnsureConnected = fun () ->
+                      let mutable ctl = hvCoKernelBridgeGetActive ()
+                      if hvCoKernelBridgeConnected ctl then true
+                      else
+                          if st.CoKernelTriggerRing <> 0 && not coKernelWoken then
+                              coKernelWoken <- true
+                              putS "[APP-MGR] waking lazy Linux co-kernel\n"
+                              ringTryWriteWake st.CoKernelTriggerRing 1 |> ignore
+                          putS "[APP-MGR] waiting for lazy co-kernel port 5002...\n"
+                          let limit = deadlineInMs 35000L<ms>
+                          let mutable ready = false
+                          while not ready && not (deadlinePassed limit) do
+                              ctl <- hvCoKernelBridgeGetActive ()
+                              if hvCoKernelBridgeConnected ctl then ready <- true
+                              else syncUntil Never (deadlineInMs 50L<ms>) |> ignore
+                          putS (if ready then "[APP-MGR] co-kernel port 5002 CONNECTED\n" else "[APP-MGR] co-kernel port 5002 TIMEOUT\n")
+                          ready
+                  Transact = fun json timeoutMs ->
+                      let ctl = hvCoKernelBridgeGetActive ()
+                      if kIsNull ctl then LinuxCompartments.Err "co-kernel not connected"
+                      else
+                          match hvCoKernelBridgeTransact ctl json timeoutMs with
+                          | Ok s -> LinuxCompartments.Ok s
+                          | Error e -> LinuxCompartments.Err e }
+    let linuxRpc = LinuxCompartments.createRpcServerWithCoKernel me linuxStore true coKernelHookOpt
     putS "[APP-MGR] LinuxRun/1 CapRpc server ready\n"
     let svcScratch = pageAllocK ()
 
@@ -493,6 +524,43 @@ type private HomeArgs =
       FontPack: FrozenBuf
       AppMgr: AppManager.Client }
 
+let private waylandWindowProc (gpuPort: GpuPort, w: int, h: int) =
+    bufCapStrict ()
+    match RawSurface.openClient gpuPort w h with
+    | None ->
+        putS "[WAYLAND-WIN] FAIL openClient\n"
+    | Some surface ->
+        let mutable lastSeq = -1
+        let mutable running = true
+        putS "[WAYLAND-WIN] ready "; putd w; putS "x"; putd h; nl ()
+        while running do
+            let ctl = hvWaylandBridgeGetActive ()
+            if hvWaylandBridgeIsClosed ctl then
+                running <- false
+            else
+                let mutable blittedSeq = lastSeq
+                RawSurface.presentWith surface (fun buf _len ->
+                    let dst = bufAddrPtr buf
+                    if kIsNull dst then false
+                    else
+                        let sq = hvWaylandBridgeBlitToBuf ctl dst w h
+                        if sq > 0 && sq <> lastSeq then
+                            blittedSeq <- sq
+                            true
+                        else false) |> ignore
+                if blittedSeq > 0 && blittedSeq <> lastSeq then
+                    lastSeq <- blittedSeq
+                let ev = RawSurface.poll surface
+                match ev.Scalar with
+                | -1 | 0x06000000 ->
+                    if not (kIsNull ctl) then hvWaylandBridgePushInput ctl 0x06000000
+                    running <- false
+                | 0 -> ()
+                | s ->
+                    if not (kIsNull ctl) then hvWaylandBridgePushInput ctl s
+        RawSurface.retire surface
+        putS "[WAYLAND-WIN] closed\n"
+
 let private desktopRun (args: HomeArgs) =
     bufCapStrict ()
     let uiFonts = loadUiFonts args.FontPack
@@ -539,7 +607,28 @@ let private desktopRun (args: HomeArgs) =
                       putS "[DESKTOP-HOME] dynamic launch "; putS items.[reqIdx].Id; nl ()
                       launchOne reqIdx
                   else None
-              else None }
+              else
+                  match hvWaylandBridgeTryPopOpen (hvWaylandBridgeGetActive ()) with
+                  | Some (wlW, wlH, wlTitle) ->
+                      let safeW = min (max 64 wlW) HvVmm.wlBridgeMaxW
+                      let safeH = min (max 64 wlH) HvVmm.wlBridgeMaxH
+                      let struct (clientPort, serverPort) = gpuWirePort true false false wlTitle 680 70 true
+                      if not (gpuPortAvailable clientPort) then None
+                      else
+                          let pid =
+                              spawnWithWiring "wayland-window" 0 (heapSize 8388608L<bytes>) 65536L<bytes>
+                                  (fun child ->
+                                      let moved = gpuMovePort clientPort child
+                                      if gpuPortAvailable moved then Some (moved, safeW, safeH) else None)
+                                  waylandWindowProc endpointAbort
+                          if int64 pid <> 0L then
+                              putS "[DESKTOP-HOME] attached real Wayland window title="; putS wlTitle; putS " "; putd safeW; putS "x"; putd safeH; nl ()
+                              Some serverPort
+                          else
+                              gpuClosePort clientPort
+                              gpuCloseServerPorts [| serverPort |]
+                              None
+                  | None -> None }
     putS "[DESKTOP-HOME] ready\n"
     gpuHostedDesktop args.Display args.Width args.Height false uiFonts args.ThemeName panel
     AppManager.closeClient args.AppMgr
@@ -582,6 +671,7 @@ let start (env: BootEnv) : ProcIdentity =
                            SshCfg = env.SshCfg
                            BrowserNavRing = browserNavRing
                            PendingLaunchRing = pendingLaunchRing
+                           CoKernelTriggerRing = env.CoKernelTriggerRing
                            InitialUrl = env.InitialUrl
                            InitialLanes = [| movedDeskL |] })
             providerRun providerAbort

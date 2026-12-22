@@ -961,16 +961,29 @@ static int rbt_ck_spawn_detached(const char *const argv_in[RBT_CK_MAX_ARGV],
                                  pid_t *pid_out) {
     int pfd[2];
     pid_t mid;
-    char *exec_argv[RBT_CK_MAX_ARGV];
+    char *flatpak_argv[16];
     int64_t grandchild_id = -1;
     ssize_t got;
     size_t off = 0u;
     int status = 0;
 
-    if (!pid_out || !argv_in[0] || strcmp(argv_in[0], "flatpak") != 0) {
+    if (!pid_out || !argv_in[0] || strcmp(argv_in[0], "flatpak") != 0 ||
+        !argv_in[1] || !argv_in[2]) {
         return -1;
     }
-    rbt_ck_prepare_exec_argv(argv_in, exec_argv);
+    flatpak_argv[0] = (char *)"flatpak";
+    flatpak_argv[1] = (char *)"run";
+    flatpak_argv[2] = (char *)"--share=ipc";
+    flatpak_argv[3] = (char *)"--filesystem=/run/rbt:rw";
+    flatpak_argv[4] = (char *)"--socket=wayland";
+    flatpak_argv[5] = (char *)"--env=XDG_RUNTIME_DIR=/run/rbt";
+    flatpak_argv[6] = (char *)"--env=WAYLAND_DISPLAY=wayland-0";
+    flatpak_argv[7] = (char *)"--env=GDK_BACKEND=wayland";
+    flatpak_argv[8] = (char *)"--env=GSK_RENDERER=cairo";
+    flatpak_argv[9] = (char *)"--env=LIBGL_ALWAYS_SOFTWARE=1";
+    flatpak_argv[10] = (char *)"--env=GSETTINGS_BACKEND=memory";
+    flatpak_argv[11] = (char *)argv_in[2];
+    flatpak_argv[12] = NULL;
 
     if (pipe2(pfd, O_CLOEXEC) != 0) {
         return -1;
@@ -1007,7 +1020,7 @@ static int rbt_ck_spawn_detached(const char *const argv_in[RBT_CK_MAX_ARGV],
                 setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1) != 0) {
                 _exit(125);
             }
-            execvp(exec_argv[0], exec_argv);
+            execvp(flatpak_argv[0], flatpak_argv);
             _exit(127);
         }
         report = (child > 0) ? (int64_t)child : -1;

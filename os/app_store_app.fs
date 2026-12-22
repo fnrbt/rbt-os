@@ -501,7 +501,7 @@ let initialModel (w: int) (h: int) : Model =
       SearchFocused = false
       HoverTarget = None
       PressedTarget = None
-      StatusText = "Flathub + Packages/1 catalog"
+      StatusText = "Enter a query (e.g. calc) to search Flathub — co-kernel starts on demand"
       StatusOk = true
       RpcConnected = false
       ScrollRow = 0 }
@@ -1203,7 +1203,13 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
         Option.iter (fun rpc -> CapRpc.release rpc |> ignore) rpcOpt
     | Some surface ->
         let raster = Raster.create ()
-        let mutable model = initialModel safeW safeH
+        let mutable model =
+            { initialModel safeW safeH with
+                Items = [||]
+                RpcConnected = rpcOpt.IsSome
+                StatusText =
+                    if rpcOpt.IsSome then "Enter a query (e.g. calc) to search Flathub — co-kernel starts on demand"
+                    else "Offline: LinuxRun/1 disconnected" }
         let refreshCatalog (query: string) =
             match rpcOpt with
             | Some rpc ->
@@ -1220,7 +1226,8 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
                 putS "[APP-STORE] search="; putS query; putS " (offline)\n"
                 model <- applyRpcDisconnected model "store_search"
 
-        refreshCatalog ""
+        // Do not call store_search on open: the Linux co-kernel starts lazily
+        // on the first user search / install / update / open request.
 
         let present () =
             let _, cmds = layoutAndRender model

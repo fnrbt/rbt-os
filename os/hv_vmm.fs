@@ -1610,7 +1610,8 @@ type HvVsockSpec =
       ListenPorts: uint32[]
       CompartmentId: string
       Marking: HvVsock.Rwl1Marking
-      CoKernelBridge: KPtr }
+      CoKernelBridge: KPtr
+      WaylandBridge: KPtr }
 
 // ============================================================================
 // Heap-isolated Co-Kernel Port 5002 RPC Bridge (two kernel rings + KPtr
@@ -1900,6 +1901,249 @@ let hvCoKernelBridgeTransact (ctl: KPtr) (jsonPayload: string) (timeoutMs: int64
         | Some r -> r
         | None -> Error "{\"ok\":false,\"error\":\"timeout\"}"
 
+// ============================================================================
+// Heap-isolated Wayland Port 5000 Display & Input Bridge ("RWLB")
+// Connects hvVsockProc (HvWayland server) <-> DesktopHome / wayland-window
+// (RawSurface client) using kernel KPtr pages + kernel rings only.
+// Zero cross-heap managed pointers; single module-level scalar PA only.
+// ============================================================================
+
+let private wlBridgeMagic = 0x52574C42 // "RWLB"
+let wlBridgeMaxW = 1280
+let wlBridgeMaxH = 800
+let private wlBridgePixelPages = 1000  // 1280 * 800 * 4 = 4,096,000 bytes
+let private wlBridgePixelCap = wlBridgePixelPages * 4096
+let private wlBridgeMaxTitle = 120
+
+// Control page (1 page = 4 KiB) field offsets:
+let private WLB_MAGIC = 0<bytes>
+let private WLB_CLOSED = 4<bytes>
+let private WLB_OPEN_RING = 8<bytes>
+let private WLB_FRAME_RING = 12<bytes>
+let private WLB_INPUT_RING = 16<bytes>
+let private WLB_WIDTH = 20<bytes>
+let private WLB_HEIGHT = 24<bytes>
+let private WLB_STRIDE = 28<bytes>
+let private WLB_FORMAT = 32<bytes>
+let private WLB_FRAME_SEQ = 36<bytes>
+let private WLB_WINDOW_OPENED = 40<bytes>
+let private WLB_WINDOW_CLOSED = 44<bytes>
+let private WLB_SURFACE_ID = 48<bytes>
+let private WLB_TITLE_LEN = 52<bytes>
+let private WLB_LOCK = 64<bytes>
+let private WLB_PIXELS_PA = 72<bytes>
+let private WLB_TITLE_OFF = 128<bytes>
+
+let mutable private wlBridgeActiveCtlPa = 0L
+
+let private wlBridgeLock (ctl: KPtr) =
+    while kXchg64 ctl WLB_LOCK 1L <> 0L do ()
+
+let private wlBridgeUnlock (ctl: KPtr) =
+    kXchg64 ctl WLB_LOCK 0L |> ignore
+
+let hvWaylandBridgeCreate () : KPtr =
+    let ctl = pageAllocK ()
+    let pxB = pageAllocContiguousK wlBridgePixelPages
+    let openRing = ringCreate 4
+    let frameRing = ringCreate 8
+    let inputRing = ringCreate 64
+    if kIsNull ctl || kIsNull pxB || openRing = 0 || frameRing = 0 || inputRing = 0 then
+        if inputRing <> 0 then ringFree inputRing
+        if frameRing <> 0 then ringFree frameRing
+        if openRing <> 0 then ringFree openRing
+        if not (kIsNull pxB) then pageFreeContiguousK pxB (wlBridgePixelPages * 1<pages>)
+        if not (kIsNull ctl) then pageFreeK ctl
+        kptrNull
+    else
+        kZero ctl 4096<bytes>
+        kWr32 ctl WLB_MAGIC wlBridgeMagic
+        kWr32 ctl WLB_CLOSED 0
+        kWr32 ctl WLB_OPEN_RING openRing
+        kWr32 ctl WLB_FRAME_RING frameRing
+        kWr32 ctl WLB_INPUT_RING inputRing
+        kWr64 ctl WLB_LOCK 0L
+        kWr64 ctl WLB_PIXELS_PA (int64 (paddrOfKva pxB))
+        cpuMfence ()
+        ctl
+
+let hvWaylandBridgePublish (ctl: KPtr) : unit =
+    if not (kIsNull ctl) && kRd32 ctl WLB_MAGIC = wlBridgeMagic then
+        wlBridgeActiveCtlPa <- int64 (paddrOfKva ctl)
+
+let hvWaylandBridgeUnpublish (ctl: KPtr) : unit =
+    if not (kIsNull ctl) then
+        if wlBridgeActiveCtlPa = int64 (paddrOfKva ctl) then
+            wlBridgeActiveCtlPa <- 0L
+
+let hvWaylandBridgeGetActive () : KPtr =
+    let pa = wlBridgeActiveCtlPa
+    if pa = 0L then kptrNull
+    else
+        let ctl = kvaOfPaddr (paddrOf pa)
+        if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic || kRd32 ctl WLB_CLOSED <> 0 then kptrNull
+        else ctl
+
+let hvWaylandBridgeDestroy (ctl: KPtr) : unit =
+    if not (kIsNull ctl) then
+        hvWaylandBridgeUnpublish ctl
+        wlBridgeLock ctl
+        let valid = kRd32 ctl WLB_MAGIC = wlBridgeMagic
+        let openRing = if valid then kRd32 ctl WLB_OPEN_RING else 0
+        let frameRing = if valid then kRd32 ctl WLB_FRAME_RING else 0
+        let inputRing = if valid then kRd32 ctl WLB_INPUT_RING else 0
+        let pxPa = if valid then kRd64 ctl WLB_PIXELS_PA else 0L
+        kWr32 ctl WLB_CLOSED 1
+        kWr32 ctl WLB_MAGIC 0
+        cpuMfence ()
+        wlBridgeUnlock ctl
+        if frameRing <> 0 then ringTryWriteWake frameRing (-1) |> ignore
+        if openRing <> 0 then ringFree openRing
+        if frameRing <> 0 then ringFree frameRing
+        if inputRing <> 0 then ringFree inputRing
+        if pxPa <> 0L then pageFreeContiguousK (kvaOfPaddr (paddrOf pxPa)) (wlBridgePixelPages * 1<pages>)
+        pageFreeK ctl
+
+let hvWaylandBridgeInputRing (ctl: KPtr) : int =
+    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic then 0
+    else kRd32 ctl WLB_INPUT_RING
+
+let hvWaylandBridgeFrameRing (ctl: KPtr) : int =
+    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic then 0
+    else kRd32 ctl WLB_FRAME_RING
+
+let hvWaylandBridgeOpenRing (ctl: KPtr) : int =
+    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic then 0
+    else kRd32 ctl WLB_OPEN_RING
+
+let hvWaylandBridgeResetWindow (ctl: KPtr) : unit =
+    if not (kIsNull ctl) then
+        let mutable frameRing = 0
+        wlBridgeLock ctl
+        if kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 then
+            kWr32 ctl WLB_WINDOW_OPENED 0
+            kWr32 ctl WLB_WINDOW_CLOSED 1
+            frameRing <- kRd32 ctl WLB_FRAME_RING
+            cpuMfence ()
+        wlBridgeUnlock ctl
+        if frameRing <> 0 then ringTryWriteWake frameRing (-1) |> ignore
+
+let hvWaylandBridgePublishFrame (ctl: KPtr) (fr: HvWayland.CommittedFrame) : unit =
+    if not (kIsNull ctl) && fr.Width > 0 && fr.Height > 0 then
+        let w = min fr.Width wlBridgeMaxW
+        let h = min fr.Height wlBridgeMaxH
+        let rowBytes = w * 4
+        if rowBytes * h <= wlBridgePixelCap then
+            let mutable openRing = 0
+            let mutable frameRing = 0
+            let mutable seq = 0
+            let mutable needOpen = false
+            wlBridgeLock ctl
+            if kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 then
+                let pxPa = kRd64 ctl WLB_PIXELS_PA
+                if pxPa <> 0L then
+                    let dst = kvaOfPaddr (paddrOf pxPa)
+                    let srcStride = fr.Stride
+                    let srcOff = fr.Offset
+                    let isArgb = fr.Format = HvWayland.WL_SHM_FORMAT_ARGB8888
+                    let mutable y = 0
+                    while y < h do
+                        let sRow = srcOff + y * srcStride
+                        let dRow = y * rowBytes
+                        let mutable x = 0
+                        while x < w do
+                            let sp = sRow + x * 4
+                            if sp >= 0 && sp + 3 < fr.Pixels.Length then
+                                let b = int fr.Pixels.[sp] &&& 0xFF
+                                let g = int fr.Pixels.[sp + 1] &&& 0xFF
+                                let r = int fr.Pixels.[sp + 2] &&& 0xFF
+                                let a = if isArgb then int fr.Pixels.[sp + 3] &&& 0xFF else 255
+                                // Alpha-composite over neutral light gray #ECECEC for clean display
+                                let bg = 0xEC
+                                let outR = (r + (bg * (255 - a) + 127) / 255) |> min 255
+                                let outG = (g + (bg * (255 - a) + 127) / 255) |> min 255
+                                let outB = (b + (bg * (255 - a) + 127) / 255) |> min 255
+                                kWr32 dst ((dRow + x * 4) * 1<bytes>) (outB ||| (outG <<< 8) ||| (outR <<< 16) ||| 0xFF000000)
+                            x <- x + 1
+                        y <- y + 1
+                    let titleStr = if fr.Title.Length > 0 then fr.Title else "Linux App"
+                    let tlen = min titleStr.Length wlBridgeMaxTitle
+                    for ti = 0 to tlen - 1 do
+                        let ch = int titleStr.[ti]
+                        kWr8 ctl (WLB_TITLE_OFF + ti * 1<bytes>) (if ch >= 0x20 && ch < 0x7F then ch else 0x3F)
+                    kWr32 ctl WLB_TITLE_LEN tlen
+                    kWr32 ctl WLB_WIDTH w
+                    kWr32 ctl WLB_HEIGHT h
+                    kWr32 ctl WLB_STRIDE rowBytes
+                    kWr32 ctl WLB_FORMAT (int fr.Format)
+                    kWr32 ctl WLB_SURFACE_ID (int fr.SurfaceId)
+                    seq <- kRd32 ctl WLB_FRAME_SEQ + 1
+                    kWr32 ctl WLB_FRAME_SEQ seq
+                    if kRd32 ctl WLB_WINDOW_OPENED = 0 then
+                        kWr32 ctl WLB_WINDOW_OPENED 1
+                        kWr32 ctl WLB_WINDOW_CLOSED 0
+                        needOpen <- true
+                    openRing <- kRd32 ctl WLB_OPEN_RING
+                    frameRing <- kRd32 ctl WLB_FRAME_RING
+                    cpuMfence ()
+            wlBridgeUnlock ctl
+            if needOpen && openRing <> 0 then
+                ringTryWriteWake openRing seq |> ignore
+            if frameRing <> 0 then
+                ringTryWriteWake frameRing seq |> ignore
+
+let hvWaylandBridgeTryPopOpen (ctl: KPtr) : (int * int * string) option =
+    if kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic || kRd32 ctl WLB_CLOSED <> 0 then None
+    else
+        let openRing = kRd32 ctl WLB_OPEN_RING
+        if openRing = 0 then None
+        else
+            let tok = ringTryRead openRing
+            if tok <= 0 then None
+            else
+                let mutable w = 0
+                let mutable h = 0
+                let mutable title = "Linux App"
+                wlBridgeLock ctl
+                if kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 then
+                    w <- kRd32 ctl WLB_WIDTH
+                    h <- kRd32 ctl WLB_HEIGHT
+                    let tlen = min (max 0 (kRd32 ctl WLB_TITLE_LEN)) wlBridgeMaxTitle
+                    if tlen > 0 then
+                        let chars = Array.zeroCreate<char> tlen
+                        for i = 0 to tlen - 1 do
+                            chars.[i] <- char (kRd8 ctl (WLB_TITLE_OFF + i * 1<bytes>))
+                        title <- System.String(chars)
+                wlBridgeUnlock ctl
+                if w > 0 && h > 0 then Some (w, h, title) else None
+
+let hvWaylandBridgeBlitToBuf (ctl: KPtr) (dst: KPtr) (dstW: int) (dstH: int) : int =
+    if kIsNull ctl || kIsNull dst || dstW <= 0 || dstH <= 0 then -1
+    else
+        let mutable outSeq = -1
+        wlBridgeLock ctl
+        if kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 && kRd32 ctl WLB_WINDOW_CLOSED = 0 then
+            let pxPa = kRd64 ctl WLB_PIXELS_PA
+            let srcW = kRd32 ctl WLB_WIDTH
+            let srcH = kRd32 ctl WLB_HEIGHT
+            let srcStride = kRd32 ctl WLB_STRIDE
+            if pxPa <> 0L && srcW > 0 && srcH > 0 then
+                let src = kvaOfPaddr (paddrOf pxPa)
+                let copyW = min srcW dstW
+                let copyH = min srcH dstH
+                kCopyRows dst (dstW * 4<bytes>) src (srcStride * 1<bytes>) (copyW * 4<bytes>) copyH
+                outSeq <- kRd32 ctl WLB_FRAME_SEQ
+        wlBridgeUnlock ctl
+        outSeq
+
+let hvWaylandBridgeIsClosed (ctl: KPtr) : bool =
+    kIsNull ctl || kRd32 ctl WLB_MAGIC <> wlBridgeMagic || kRd32 ctl WLB_CLOSED <> 0 || kRd32 ctl WLB_WINDOW_CLOSED <> 0
+
+let hvWaylandBridgePushInput (ctl: KPtr) (scalar: int) : unit =
+    if not (kIsNull ctl) && kRd32 ctl WLB_MAGIC = wlBridgeMagic && kRd32 ctl WLB_CLOSED = 0 then
+        let r = kRd32 ctl WLB_INPUT_RING
+        if r <> 0 then ringTryWriteWake r scalar |> ignore
+
 type HvFsSpec =
     { Tag: string
       ReadOnly: bool
@@ -1916,6 +2160,8 @@ type private HvVsockStreamOut =
 type private HvVsockService =
     { Store: LinuxCompartments.Store
       Rwl1: HvVsock.Rwl1Session
+      mutable Wayland: HvWayland.WaylandServer
+      WaylandBridge: KPtr
       PortalDec: HvVsock.Rct1Decoder
       Portal: LinuxCompartments.PortalSession
       CoKernelDec: HvVsock.Rct1Decoder
@@ -1927,7 +2173,12 @@ type private HvVsockService =
       mutable LastCoKernelStream: int
       mutable CoKernelStream: int
       mutable BridgeInFlightSeq: int
-      mutable BridgeInFlightStream: int }
+      mutable BridgeInFlightStream: int
+      mutable WlPointerX: int
+      mutable WlPointerY: int
+      mutable WlEntered: bool
+      mutable WlSerial: uint32
+      mutable WlTimeMs: uint32 }
 
 let private hvVsockQueueReply (svc: HvVsockService) (streamId: int) (data: byte[]) : unit =
     let st = svc.OutBufs.[streamId]
@@ -1969,7 +2220,7 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
         VfsScope.write grant "welcome.txt" (HvVsock.asciiToBytes "rbt-os portal VfsScope ready\n") |> ignore
         let rwl1 =
             HvVsock.createRwl1Session spec.Marking HvVsock.RWL1_DEFAULT_MAX_POOLS
-                (256UL * 1024UL) (512UL * 1024UL) true 131072
+                (8UL * 1024UL * 1024UL) (24UL * 1024UL * 1024UL) true 262144
         rwl1.OnCommit <- fun ev ->
             putcLineAcquire ()
             putS "[HV-VSOCK] rwl1 commit seq="; putd ev.CommitSeq
@@ -1980,6 +2231,7 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
             putS " commits="; putd ev.SurfaceCommits
             nl ()
             putcLineRelease ()
+        let wayland = HvWayland.createServer rwl1
         let outBufs = Array.zeroCreate<HvVsockStreamOut> HvVsock.maxStreams
         for i = 0 to HvVsock.maxStreams - 1 do
             outBufs.[i] <- { Buf = Array.zeroCreate<byte> 0; Off = 0; Len = 0 }
@@ -1987,6 +2239,8 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
         Some
             { Store = store
               Rwl1 = rwl1
+              Wayland = wayland
+              WaylandBridge = spec.WaylandBridge
               PortalDec = HvVsock.createRct1Decoder 65536
               Portal = LinuxCompartments.createPortalSession (LinuxCompartments.createPortalVfsFromScope grant)
               CoKernelDec = HvVsock.createRct1Decoder 327680
@@ -1998,7 +2252,12 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
               LastCoKernelStream = -1
               CoKernelStream = -1
               BridgeInFlightSeq = 0
-              BridgeInFlightStream = -1 }
+              BridgeInFlightStream = -1
+              WlPointerX = 0
+              WlPointerY = 0
+              WlEntered = false
+              WlSerial = 1u
+              WlTimeMs = 1u }
 
 let private hvVsockFailBridgeInFlight (svc: HvVsockService) (reasonJson: string) : unit =
     if svc.BridgeInFlightSeq > 0 then
@@ -2006,17 +2265,106 @@ let private hvVsockFailBridgeInFlight (svc: HvVsockService) (reasonJson: string)
         svc.BridgeInFlightSeq <- 0
         svc.BridgeInFlightStream <- -1
 
+let private hvVsockResetWayland (svc: HvVsockService) : unit =
+    HvVsock.resetRwl1Session svc.Rwl1
+    svc.Wayland <- HvWayland.createServer svc.Rwl1
+    hvWaylandBridgeResetWindow svc.WaylandBridge
+    svc.LastRwl1Stream <- -1
+    svc.WlEntered <- false
+
+let private hvVsockFindWlObj (srv: HvWayland.WaylandServer) (kind: HvWayland.ObjKind) : uint32 =
+    let mutable found = 0u
+    let mutable i = 0
+    while i < srv.Objects.Length && found = 0u do
+        let o = srv.Objects.[i]
+        if o.InUse && o.Kind = kind then found <- o.Id
+        i <- i + 1
+    found
+
+let private hvVsockFindWlToplevel (srv: HvWayland.WaylandServer) : struct (uint32 * uint32) =
+    let mutable sid = 0u
+    let mutable tlid = 0u
+    let mutable i = 0
+    while i < srv.Surfaces.Length && tlid = 0u do
+        let s = srv.Surfaces.[i]
+        if s.InUse && s.ToplevelId <> 0u then
+            sid <- s.SurfaceId
+            tlid <- s.ToplevelId
+        i <- i + 1
+    struct (sid, tlid)
+
+let private hvVsockFlushWaylandOut (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid: int) : unit =
+    let outFrames = HvWayland.drainOutFrames svc.Wayland
+    for fi = 0 to outFrames.Length - 1 do
+        hvVsockQueueReply svc sid outFrames.[fi]
+    if outFrames.Length > 0 then
+        hvVsockFlushStreamOut mux svc sid
+
+let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService) (scalar: int) : unit =
+    let sid = svc.LastRwl1Stream
+    if sid >= 0 && HvVsock.streamState mux sid = HvVsock.Connected then
+        let ptrId = hvVsockFindWlObj svc.Wayland HvWayland.ObjPointer
+        let kbdId = hvVsockFindWlObj svc.Wayland HvWayland.ObjKeyboard
+        let struct (surfId, tlId) = hvVsockFindWlToplevel svc.Wayland
+        let nextSerial () =
+            let s = svc.WlSerial
+            svc.WlSerial <- if s = 0xFFFFFFFFu then 1u else s + 1u
+            s
+        let t = svc.WlTimeMs
+        svc.WlTimeMs <- t + 16u
+        let tag = (scalar >>> 24) &&& 0xFF
+        if tag = 0x02 && ptrId <> 0u && surfId <> 0u then
+            let x = scalar &&& 0xFFF
+            let y = (scalar >>> 12) &&& 0xFFF
+            svc.WlPointerX <- x
+            svc.WlPointerY <- y
+            if not svc.WlEntered then
+                svc.WlEntered <- true
+                HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerEnter ptrId (nextSerial ()) surfId (x <<< 8) (y <<< 8)) |> ignore
+            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerMotion ptrId t (x <<< 8) (y <<< 8)) |> ignore
+            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerFrame ptrId) |> ignore
+            hvVsockFlushWaylandOut mux svc sid
+        elif tag = 0x03 && ptrId <> 0u && surfId <> 0u then
+            let code = uint32 (scalar &&& 0xFFFF)
+            let state = uint32 ((scalar >>> 16) &&& 3)
+            if not svc.WlEntered then
+                svc.WlEntered <- true
+                HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerEnter ptrId (nextSerial ()) surfId (svc.WlPointerX <<< 8) (svc.WlPointerY <<< 8)) |> ignore
+            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerButton ptrId (nextSerial ()) t code state) |> ignore
+            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerFrame ptrId) |> ignore
+            hvVsockFlushWaylandOut mux svc sid
+        elif tag = 0x04 && ptrId <> 0u && surfId <> 0u then
+            let dy = ((scalar &&& 0xFFF) <<< 20) >>> 20
+            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerAxis ptrId t 0u (dy <<< 8)) |> ignore
+            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerFrame ptrId) |> ignore
+            hvVsockFlushWaylandOut mux svc sid
+        elif tag = 0x01 && kbdId <> 0u && surfId <> 0u then
+            let code = uint32 (scalar &&& 0xFFFF)
+            let state = uint32 ((scalar >>> 16) &&& 3)
+            HvWayland.queueKeyboardEvent svc.Wayland (HvWayland.encodeKeyboardKey kbdId (nextSerial ()) t code state) |> ignore
+            hvVsockFlushWaylandOut mux svc sid
+        elif tag = 0x05 && surfId <> 0u then
+            let focusIn = (scalar &&& 1) <> 0
+            if kbdId <> 0u then
+                if focusIn then
+                    HvWayland.queueKeyboardEvent svc.Wayland (HvWayland.encodeKeyboardEnter kbdId (nextSerial ()) surfId [||]) |> ignore
+                else
+                    HvWayland.queueKeyboardEvent svc.Wayland (HvWayland.encodeKeyboardLeave kbdId (nextSerial ()) surfId) |> ignore
+                hvVsockFlushWaylandOut mux svc sid
+        elif tag = 0x06 && tlId <> 0u then
+            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodeXdgToplevelClose tlId) |> ignore
+            hvVsockFlushWaylandOut mux svc sid
+
 let private hvVsockResetService (svc: HvVsockService) : unit =
     hvVsockFailBridgeInFlight svc "{\"ok\":false,\"error\":\"guest_agent_disconnected\"}"
     hvCoKernelBridgeSetConnected svc.Bridge (-1) 0
-    HvVsock.resetRwl1Session svc.Rwl1
+    hvVsockResetWayland svc
     HvVsock.resetRct1Decoder svc.PortalDec
     HvVsock.resetRct1Decoder svc.CoKernelDec
     for i = 0 to svc.OutBufs.Length - 1 do
         svc.OutBufs.[i].Buf <- Array.zeroCreate<byte> 0
         svc.OutBufs.[i].Off <- 0
         svc.OutBufs.[i].Len <- 0
-    svc.LastRwl1Stream <- -1
     svc.LastPortalStream <- -1
     svc.LastCoKernelStream <- -1
     svc.CoKernelStream <- -1
@@ -2109,8 +2457,7 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                 st.Off <- 0
                 st.Len <- 0
             if svc.LastRwl1Stream = sid then
-                HvVsock.resetRwl1Session svc.Rwl1
-                svc.LastRwl1Stream <- -1
+                hvVsockResetWayland svc
             if svc.LastPortalStream = sid then
                 HvVsock.resetRct1Decoder svc.PortalDec
                 svc.LastPortalStream <- -1
@@ -2132,35 +2479,30 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                     draining <- false
                 elif port = HvVsock.VSOCK_PORT_WAYLAND then
                     if svc.LastRwl1Stream <> sid then
-                        HvVsock.resetRwl1Session svc.Rwl1
+                        hvVsockResetWayland svc
                         svc.LastRwl1Stream <- sid
-                    match HvVsock.rwl1Feed svc.Rwl1 rxBuf 0 got with
-                    | Ok frames ->
-                        for k = 0 to frames.Length - 1 do
-                            match frames.[k] with
-                            | HvVsock.Rwl1ShmCreate (pid, sz) ->
-                                putcLineAcquire ()
-                                putS "[HV-VSOCK] rwl1 shm_create id="; putd (int pid)
-                                putS " size="; putd (int sz)
-                                putS " label="; putS svc.Rwl1.Marking.Label
-                                nl ()
-                                putcLineRelease ()
-                            | HvVsock.Rwl1ShmClose pid ->
-                                putcLineAcquire ()
-                                putS "[HV-VSOCK] rwl1 shm_close id="; putd (int pid)
-                                putS " label="; putS svc.Rwl1.Marking.Label
-                                nl ()
-                                putcLineRelease ()
-                            | _ -> ()
+                    match HvWayland.feedRwl1Bytes svc.Wayland rxBuf 0 got with
+                    | Ok () ->
+                        hvVsockFlushWaylandOut mux svc sid
+                        let commits = HvWayland.drainCommittedFrames svc.Wayland
+                        for ci = 0 to commits.Length - 1 do
+                            let cf = commits.[ci]
+                            putcLineAcquire ()
+                            putS "[HV-WAYLAND] commit surf="; putd (int cf.SurfaceId)
+                            putS " "; putd cf.Width; putS "x"; putd cf.Height
+                            putS " title="; putS cf.Title
+                            nl ()
+                            putcLineRelease ()
+                            hvWaylandBridgePublishFrame svc.WaylandBridge cf
+                        hvVsockFlushWaylandOut mux svc sid
                     | Error err ->
                         putcLineAcquire ()
-                        putS "[HV-VSOCK] rwl1 err="; putS (HvVsock.rwl1ErrorText err)
+                        putS "[HV-WAYLAND] err="; putS err
                         putS " label="; putS svc.Rwl1.Marking.Label
                         nl ()
                         putcLineRelease ()
                         HvVsock.hostReset mux sid |> ignore
-                        HvVsock.resetRwl1Session svc.Rwl1
-                        svc.LastRwl1Stream <- -1
+                        hvVsockResetWayland svc
                         draining <- false
                 elif port = HvVsock.VSOCK_PORT_PORTAL then
                     if svc.LastPortalStream <> sid then
@@ -2293,8 +2635,10 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                 let scratch = Array.zeroCreate<byte> (HvVsock.hdrSize + HvVsock.maxPayloadBytes)
                 let svcBuf = Array.zeroCreate<byte> 16384
                 let bridgeReqRing = hvCoKernelBridgeReqRing spec.CoKernelBridge
+                let wlInputRing = hvWaylandBridgeInputRing spec.WaylandBridge
                 let cmdOnly = Recv ring
-                let command = if bridgeReqRing <> 0 then Choose (cmdOnly, Recv bridgeReqRing) else cmdOnly
+                let command0 = if bridgeReqRing <> 0 then Choose (cmdOnly, Recv bridgeReqRing) else cmdOnly
+                let command = if wlInputRing <> 0 then Choose (command0, Recv wlInputRing) else command0
                 let work = Choose (command, Always 0)
                 let mutable rxPending = false
                 let mutable txPending = false
@@ -2327,6 +2671,15 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                             else
                                 rxPending <- HvVsock.txQueueCount mux > 0
                             if used <> 0 then vioBackendQueuesUsed vmmRing slot used
+                    elif paused = 0 && wlInputRing <> 0 && ((x >>> 24) &&& 0xFF) >= 1 && ((x >>> 24) &&& 0xFF) <= 6 then
+                        hvVsockPumpWaylandInput mux svc x
+                        let mutable used = 0
+                        if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
+                            if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
+                            rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0
+                        else
+                            rxPending <- HvVsock.txQueueCount mux > 0
+                        if used <> 0 then vioBackendQueuesUsed vmmRing slot used
                     elif vioIsPauseControl x then
                         paused <- vioBackendPause vmmRing slot paused x
                     elif x &&& 0xF000 = VIO_CODE_RESET then
@@ -2360,6 +2713,11 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
                         if txPending then
                             if hvVsockDrainTx txq bounce mux scratch then used <- used ||| 2
                             txPending <- bqHasWork txq = 1
+                        if wlInputRing <> 0 then
+                            let mutable inEv = ringTryRead wlInputRing
+                            while inEv >= 0 do
+                                hvVsockPumpWaylandInput mux svc inEv
+                                inEv <- ringTryRead wlInputRing
                         hvVsockPumpServices mux svc svcBuf
                         hvVsockPumpBridge mux svc
                         if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
@@ -2557,7 +2915,7 @@ let private vmAddVsock (vm: KPtr) (spec: HvVsockSpec) =
     if spec.GuestCid <= HvVsock.VSOCK_CID_HOST then
         putS "[HV] virtio-vsock: invalid guest CID\n"
         false
-    elif not (vmStartBackendSized vm hvVsockSlot hvVsockId hvVsockIrq 3 0L "hv-vsock" 16777216L<bytes> (fun _ -> Some spec)
+    elif not (vmStartBackendSized vm hvVsockSlot hvVsockId hvVsockIrq 3 0L "hv-vsock" 67108864L<bytes> (fun _ -> Some spec)
                 (fun (r, up, s) -> hvVsockProc r up hvVsockSlot s)) then false
     else
         let s = vioSlot vm hvVsockSlot

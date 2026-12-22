@@ -181,7 +181,7 @@ checkEq "sync delete_id value" syncCbId (rdU32 sPay1 8)
 let regId = 2u
 expectOk "get_registry" (sendWire srv (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY (mkU32Args [| regId |])))
 let globals = decodeAllOutEvents srv
-checkEq "6 globals advertised" 6 globals.Length
+checkEq "7 globals advertised" 7 globals.Length
 let checkGlobal idx expectedName expectedIface expectedVer =
     let (oid, op, pay) = globals.[idx]
     checkEq (sprintf "global[%d] obj" idx) regId oid
@@ -196,9 +196,10 @@ let checkGlobal idx expectedName expectedIface expectedVer =
 checkGlobal 0 GLOBAL_COMPOSITOR "wl_compositor" 4u
 checkGlobal 1 GLOBAL_SHM "wl_shm" 1u
 checkGlobal 2 GLOBAL_SUBCOMPOSITOR "wl_subcompositor" 1u
-checkGlobal 3 GLOBAL_XDG_WM_BASE "xdg_wm_base" 2u
+checkGlobal 3 GLOBAL_XDG_WM_BASE "xdg_wm_base" 3u
 checkGlobal 4 GLOBAL_SEAT "wl_seat" 5u
 checkGlobal 5 GLOBAL_OUTPUT "wl_output" 2u
+checkGlobal 6 GLOBAL_DATA_DEVICE_MANAGER "wl_data_device_manager" 3u
 
 // 2c. Bind all 6 globals
 let compId = 3u

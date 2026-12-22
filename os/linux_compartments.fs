@@ -2957,7 +2957,139 @@ let private runTextArg (store: Store) (allowMutate: bool) (op: string) (arg: Cap
             | Err e -> rpcErr e
         | _ -> CapRpc.Error CapRpc.badType
 
-let createService (store: Store) (allowMutate: bool) : CapRpc.Value =
+type CoKernelHook =
+    { EnsureConnected: unit -> bool
+      Transact: string -> int64 -> LrResult<string> }
+
+let private jsonEscapeStr (s: string) : string =
+    let mutable extra = 0
+    for i = 0 to s.Length - 1 do
+        let c = s.[i]
+        if c = '"' || c = '\\' || c = '\n' || c = '\r' || c = '\t' then extra <- extra + 1
+    if extra = 0 then s
+    else
+        let out = Array.zeroCreate<char> (s.Length + extra)
+        let mutable w = 0
+        for i = 0 to s.Length - 1 do
+            let c = s.[i]
+            if c = '"' then out.[w] <- '\\'; out.[w + 1] <- '"'; w <- w + 2
+            elif c = '\\' then out.[w] <- '\\'; out.[w + 1] <- '\\'; w <- w + 2
+            elif c = '\n' then out.[w] <- '\\'; out.[w + 1] <- 'n'; w <- w + 2
+            elif c = '\r' then out.[w] <- '\\'; out.[w + 1] <- 'r'; w <- w + 2
+            elif c = '\t' then out.[w] <- '\\'; out.[w + 1] <- 't'; w <- w + 2
+            else out.[w] <- c; w <- w + 1
+        System.String(out)
+
+let private isAppIdInstalled (apps: FlatpakApp[]) (appId: string) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < apps.Length do
+        if apps.[i].AppId = appId then found <- true
+        i <- i + 1
+    found
+
+let private formatCatalogLineInstalled (e: CatalogEntry) (installed: bool) : string =
+    let inst = if installed then "1" else "0"
+    let caps = if e.Capabilities.Length = 0 then "-" else joinWith "," e.Capabilities
+    e.AppId
+    + "\t" + e.Name
+    + "\t" + e.Origin
+    + "\t" + e.Category
+    + "\t" + e.Version
+    + "\t" + intToDecimal e.SizeMb
+    + "\t" + inst
+    + "\t" + caps
+    + "\t" + e.Summary
+
+let private runCoKernelOp (hook: CoKernelHook) (op: string) (payload: string) : LrResult<string> =
+    if not (hook.EnsureConnected ()) then Err "co-kernel not connected"
+    else
+        let runArg = if payload.Length = 0 then "" else (splitOnChar payload '\t').[0]
+        match op with
+        | "store_search" ->
+            if not (isValidSearchQuery payload) then Err "invalid search query"
+            else
+                let req = "{\"verb\":\"flatpak-search\",\"arg\":\"" + jsonEscapeStr payload + "\"}"
+                match hook.Transact req 30000L with
+                | Err e -> Err e
+                | Ok rawJson ->
+                    match extractCoKernelJsonOutput rawJson with
+                    | Err e -> Err e
+                    | Ok stdout ->
+                        let entries = parseFlatpakSearchOutput stdout
+                        let installed =
+                            match hook.Transact "{\"verb\":\"flatpak-list\"}" 15000L with
+                            | Ok lj ->
+                                match extractCoKernelJsonOutput lj with
+                                | Ok lout -> parseFlatpakListOutput lout
+                                | Err _ -> [||]
+                            | Err _ -> [||]
+                        let lines = Array.create entries.Length ""
+                        for i = 0 to entries.Length - 1 do
+                            let e = entries.[i]
+                            lines.[i] <- formatCatalogLineInstalled e (isAppIdInstalled installed e.AppId)
+                        Ok (joinWith "\n" lines)
+        | "list_flatpaks" ->
+            match hook.Transact "{\"verb\":\"flatpak-list\"}" 15000L with
+            | Err e -> Err e
+            | Ok rawJson ->
+                match extractCoKernelJsonOutput rawJson with
+                | Err e -> Err e
+                | Ok stdout ->
+                    let apps = parseFlatpakListOutput stdout
+                    let lines = Array.create apps.Length ""
+                    for i = 0 to apps.Length - 1 do
+                        lines.[i] <- formatFlatpakLine apps.[i]
+                    Ok (joinWith "\n" lines)
+        | "store_install" ->
+            if runArg.Length = 0 then Err "expected appId"
+            else
+                let req = "{\"verb\":\"flatpak-install\",\"arg\":\"" + jsonEscapeStr runArg + "\"}"
+                match hook.Transact req 60000L with
+                | Err e -> Err e
+                | Ok _ -> Ok ("installed\t" + runArg + "\t" + runArg)
+        | "store_uninstall" ->
+            if runArg.Length = 0 then Err "expected appId"
+            else
+                let req = "{\"verb\":\"flatpak-uninstall\",\"arg\":\"" + jsonEscapeStr runArg + "\"}"
+                match hook.Transact req 30000L with
+                | Err e -> Err e
+                | Ok _ -> Ok ("uninstalled\t" + runArg)
+        | "store_update" ->
+            match hook.Transact "{\"verb\":\"flatpak-update\"}" 60000L with
+            | Err e -> Err e
+            | Ok rawJson ->
+                match extractCoKernelJsonOutput rawJson with
+                | Ok out -> Ok (if out.Length > 0 then out else "update ok")
+                | Err _ -> Ok "update ok"
+        | "flatpak_run"
+        | "launch_flatpak" ->
+            if runArg.Length = 0 then Err "expected appId"
+            else
+                let req = "{\"verb\":\"flatpak-run\",\"arg\":\"" + jsonEscapeStr runArg + "\"}"
+                match hook.Transact req 15000L with
+                | Err e -> Err e
+                | Ok _ -> Ok ("launched\t" + runArg + "\tdefault")
+        | _ -> Err "unknown co-kernel op"
+
+let private runTextArgHook (store: Store) (allowMutate: bool) (hookOpt: CoKernelHook option) (op: string) (arg: CapRpc.Value) : CapRpc.Value =
+    if not allowMutate then CapRpc.Error CapRpc.denied
+    else
+        match arg with
+        | CapRpc.Text payload ->
+            match hookOpt with
+            | Some hook when op = "store_search" || op = "store_install" || op = "store_uninstall" || op = "store_update" || op = "flatpak_run" || op = "launch_flatpak" ->
+                match runCoKernelOp hook op payload with
+                | Ok raw -> CapRpc.Text (clampRpcText raw)
+                | Err e -> rpcErr e
+            | _ ->
+                let fullLine = if payload.Length = 0 then op else op + "\t" + payload
+                match dispatch store fullLine with
+                | Ok raw -> CapRpc.Text (clampRpcText raw)
+                | Err e -> rpcErr e
+        | _ -> CapRpc.Error CapRpc.badType
+
+let createServiceWithCoKernel (store: Store) (allowMutate: bool) (hookOpt: CoKernelHook option) : CapRpc.Value =
     CapRpc.service "LinuxRun/1" [|
         CapRpc.methodOf 2 "list" CapRpc.emptyKind CapRpc.textKind (fun _ ->
             match dispatchArgs store "list" [||] with
@@ -2979,19 +3111,28 @@ let createService (store: Store) (allowMutate: bool) : CapRpc.Value =
             | Ok raw -> CapRpc.Text (clampRpcText raw)
             | Err e -> rpcErr e)
         CapRpc.methodOf 15 "list_flatpaks" CapRpc.emptyKind CapRpc.textKind (fun _ ->
-            match dispatchArgs store "list_flatpaks" [||] with
-            | Ok raw -> CapRpc.Text (clampRpcText raw)
-            | Err e -> rpcErr e)
-        CapRpc.methodOf 16 "launch_flatpak" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "launch_flatpak")
+            match hookOpt with
+            | Some hook ->
+                match runCoKernelOp hook "list_flatpaks" "" with
+                | Ok raw -> CapRpc.Text (clampRpcText raw)
+                | Err e -> rpcErr e
+            | None ->
+                match dispatchArgs store "list_flatpaks" [||] with
+                | Ok raw -> CapRpc.Text (clampRpcText raw)
+                | Err e -> rpcErr e)
+        CapRpc.methodOf 16 "launch_flatpak" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "launch_flatpak")
         CapRpc.methodOf 17 "new_flatpak_profile" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "new_flatpak_profile")
         CapRpc.methodOf 18 "reset_flatpak_profile" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "reset_flatpak_profile")
         CapRpc.methodOf 19 "sync_nix_closures" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "sync_nix_closures")
-        CapRpc.methodOf 20 "store_search" CapRpc.textKind CapRpc.textKind (runTextArg store true "store_search")
-        CapRpc.methodOf 21 "store_install" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "store_install")
-        CapRpc.methodOf 22 "store_uninstall" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "store_uninstall")
-        CapRpc.methodOf 23 "store_update" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "store_update")
-        CapRpc.methodOf 24 "flatpak_run" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "flatpak_run")
+        CapRpc.methodOf 20 "store_search" CapRpc.textKind CapRpc.textKind (runTextArgHook store true hookOpt "store_search")
+        CapRpc.methodOf 21 "store_install" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_install")
+        CapRpc.methodOf 22 "store_uninstall" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_uninstall")
+        CapRpc.methodOf 23 "store_update" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "store_update")
+        CapRpc.methodOf 24 "flatpak_run" CapRpc.textKind CapRpc.textKind (runTextArgHook store allowMutate hookOpt "flatpak_run")
     |]
+
+let createService (store: Store) (allowMutate: bool) : CapRpc.Value =
+    createServiceWithCoKernel store allowMutate None
 
 // ============================================================================
 // Non-blocking multi-client CapRpc "LinuxRun/1" server for profiles-provider.
@@ -3043,12 +3184,15 @@ let private closeRpcLane (lane: RpcLane) =
         if int64 lane.Channel.Send <> 0L then endpointCloseSend lane.Channel.Send |> ignore
         if int64 lane.Channel.Receive <> 0L then endpointCloseRecv lane.Channel.Receive |> ignore
 
-let createRpcServer (provider: ProcIdentity) (store: Store) (allowMutate: bool) : RpcServer =
+let createRpcServerWithCoKernel (provider: ProcIdentity) (store: Store) (allowMutate: bool) (hookOpt: CoKernelHook option) : RpcServer =
     { Provider = provider
       Store = store
       AllowMutate = allowMutate
-      Service = createService store allowMutate
+      Service = createServiceWithCoKernel store allowMutate hookOpt
       Lanes = ResizeArray<RpcLane>() }
+
+let createRpcServer (provider: ProcIdentity) (store: Store) (allowMutate: bool) : RpcServer =
+    createRpcServerWithCoKernel provider store allowMutate None
 
 let mintRpcClient (srv: RpcServer) : RpcClient =
     let struct (reqCtl, reqTx, reqRx) = endpointCreate 16

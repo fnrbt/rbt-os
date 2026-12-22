@@ -1186,6 +1186,8 @@ if sshTerm then
         SshTermApp.start client netOpt monoBuf cfg |> ignore
         if monoBuf <> noFrozenBuf then bufFrozenRelease monoBuf
     | None -> ()
+let private coKernelLazy = panelEnabled && Option.isSome hvInput && not homeLinux && (fwcfgFind "opt/fsc/hv/eager" = 0)
+let private coKernelTriggerRing = if coKernelLazy then ringCreate 4 else 0
 if panelEnabled then
     let struct (displayClient, _) = rootDisplayLane
     let defaultSshCfg =
@@ -1216,6 +1218,7 @@ if panelEnabled then
           VmImage = vmLiveImage
           SeedPackage = seedPkg
           RecTrigger = recTrigger
+          CoKernelTriggerRing = coKernelTriggerRing
           InitialUrl = initialUrl
           SshCfg = defaultSshCfg }
     DesktopHome.start bootEnv |> ignore
@@ -1385,9 +1388,14 @@ let private hvLaunched =
         let primary, secondary =
             if mixedDesktop then graphics.Linux, gpuNoPort
             else graphics.Guest0, graphics.Guest1
-        HvCompose.launch hvInput hvDiskLabels hvCowRollback storageBoot.HvReceive hvAcpiReady network.guests
-                         primary secondary recTriggerRing edu
-                         (if operatorProbe then Some userBoot.Gate else None) hvAudio
+        if coKernelLazy then
+            HvCompose.launchLazy coKernelTriggerRing hvInput hvDiskLabels hvCowRollback storageBoot.HvReceive hvAcpiReady network.guests
+                                 primary secondary recTriggerRing edu
+                                 (if operatorProbe then Some userBoot.Gate else None) hvAudio
+        else
+            HvCompose.launch hvInput hvDiskLabels hvCowRollback storageBoot.HvReceive hvAcpiReady network.guests
+                             primary secondary recTriggerRing edu
+                             (if operatorProbe then Some userBoot.Gate else None) hvAudio
 if needHvScan && not hvLaunched then endpointRevoke storageBoot.HvControl |> ignore
 
 

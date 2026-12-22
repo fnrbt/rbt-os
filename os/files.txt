@@ -294,6 +294,7 @@ os/hv_msi.fs
 os/hv_pci.fs
 os/hv_virtio.fs
 os/hv_vsock.fs
+os/hv_wayland.fs
 os/virtio_vsock.fs
 os/hv_fs.fs
 os/hv_sound.fs
@@ -346,6 +347,7 @@ user/ssh_term/TermCore.fs
 user/ssh_term/Config.fs
 os/ssh_term_app.fs
 os/profile_services.fs
+os/app_runner.fs
 os/app_manager.fs
 os/dinah_repl_app.fs
 os/dinah_wisp_app.fs
@@ -353,12 +355,12 @@ os/linux_manager_app.fs
 os/app_store_app.fs
 os/mobile_home.fs
 os/pkg_app_host.fs
-os/desktop_home.fs
 os/root_env.fs
 os/app_caps.fs
 os/hv_vmm.fs
 os/hv_manager.fs
 os/hv_compose.fs
+os/desktop_home.fs
 os/home.fs
 os/vega_native.fs
 os/navi22_native.fs

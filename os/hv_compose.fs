@@ -7,7 +7,8 @@ type private Devices = { Network: NdPort; Graphics: GpuPort; Agent: HvAgentGrant
 type private Plan =
     { Boot: HvBootInput; Devices: Devices[]
       Labels: int * int * int; Rollback: bool; Scan: RecvEndpoint; Ready: AcpiReady option
-      Record: int; Edu: EduGrant option; Operator: Ring3Gate option; Sound: HvSoundPort option }
+      Record: int; Edu: EduGrant option; Operator: Ring3Gate option; Sound: HvSoundPort option
+      TriggerRing: int }
 
 let private moveSound sound child =
     match sound with
@@ -48,7 +49,7 @@ let private settle ready =
     if stable < 10 then putS "[HV] stop: allocator did not settle after boot\n"
     stable >= 10
 
-let private defaultLinuxVsockSpec (bridge: KPtr) : HvVsockSpec =
+let private defaultLinuxVsockSpec (bridge: KPtr) (wlBridge: KPtr) : HvVsockSpec =
     { GuestCid = 3UL
       ListenPorts = [| HvVsock.VSOCK_PORT_WAYLAND; HvVsock.VSOCK_PORT_PORTAL; HvVsock.VSOCK_PORT_COKERNEL |]
       CompartmentId = LinuxCompartments.CoKernelId
@@ -56,7 +57,8 @@ let private defaultLinuxVsockSpec (bridge: KPtr) : HvVsockSpec =
         { Label = "CO-KERNEL"
           AccentRgb = LinuxCompartments.DefaultCoKernelAccent
           ForceSsd = true }
-      CoKernelBridge = bridge }
+      CoKernelBridge = bridge
+      WaylandBridge = wlBridge }
 
 let private defaultLinuxFsSpec () : HvFsSpec =
     { Tag = HvFs.defaultNixTag
@@ -68,10 +70,14 @@ let private singleProc (boot: HvBootInput, cpus, disk, record, devices: Devices[
         let display = if hvHwVendor () <> HV_NONE then hvFbOpen devices.[0].Graphics boot.FbMode else None
         let attachLinuxSlots = boot.Mode = 2 && not boot.PciProfile && not boot.PauseTest && not boot.EduProbe && not boot.Viommu
         let ckBridge = if attachLinuxSlots then hvCoKernelBridgeCreate () else kptrNull
+        let wlBridge = if attachLinuxSlots then hvWaylandBridgeCreate () else kptrNull
         if attachLinuxSlots && not (kIsNull ckBridge) then
             hvCoKernelBridgePublish ckBridge
             putS "[HV] cokernel bridge published (port 5002)\n"
-        let vsock = if attachLinuxSlots then Some (defaultLinuxVsockSpec ckBridge) else None
+        if attachLinuxSlots && not (kIsNull wlBridge) then
+            hvWaylandBridgePublish wlBridge
+            putS "[HV] wayland bridge published (port 5000)\n"
+        let vsock = if attachLinuxSlots then Some (defaultLinuxVsockSpec ckBridge wlBridge) else None
         let fs = if attachLinuxSlots then Some (defaultLinuxFsSpec ()) else None
         let mutable i = 0
         while i < boot.Repeats do
@@ -79,6 +85,8 @@ let private singleProc (boot: HvBootInput, cpus, disk, record, devices: Devices[
             let agent = Option.map (fun grant -> grant, None) ports.Agent
             if hvVmmProcEx boot cpus disk record ports.Network ports.Graphics display edu sound None agent vsock fs then i <- i + 1
             else i <- boot.Repeats
+        if not (kIsNull wlBridge) then
+            hvWaylandBridgeDestroy wlBridge
         if not (kIsNull ckBridge) then
             hvCoKernelBridgeDestroy ckBridge
         hvFbClose display
@@ -140,6 +148,10 @@ let private managed (plan: Plan) first second =
         hvDiskClose right && result
 
 let private compose (plan: Plan) =
+    if plan.TriggerRing <> 0 then
+        putS "[HV] co-kernel lazy standby\n"
+        syncUntil (Recv plan.TriggerRing) deadlineNever |> ignore
+        putS "[HV] co-kernel lazy wake — booting Linux VM\n"
     let boot = plan.Boot
     if hvTakeBootMedia boot.Media then
         match hvDiskResolveBoot plan.Labels plan.Scan with
@@ -419,7 +431,7 @@ let private agentGrant guest =
           Exchange = { Bound = 256<bytes>; Seed = "agent13-guest-1-file\n"; Input = "FSC private file to guest 1\n" }
           Readme = "agent13-guest-1-share\n" }
 
-let launch (input: HvBootInput option) labels rollback scan ready (network: NdPort[]) graphics0 graphics1 record edu operator sound =
+let launchWithTrigger (triggerRing: int) (input: HvBootInput option) labels rollback scan ready (network: NdPort[]) graphics0 graphics1 record edu operator sound =
     let identity =
         match input with
         | None -> 0L<procidentity>
@@ -449,7 +461,7 @@ let launch (input: HvBootInput option) labels rollback scan ready (network: NdPo
                         hvMoveEdu edu child
                         Some { Boot = boot; Devices = moved; Labels = labels; Rollback = rollback; Scan = scanPort
                                Ready = observed; Record = (if boot.Managed = 0 then record else 0); Edu = edu
-                               Operator = operator; Sound = audio }
+                               Operator = operator; Sound = audio; TriggerRing = triggerRing }
                     | _ -> None
             let id = spawnWithEndpointWiring "hv-compose" 0 (heapSize 524288L<bytes>) 0L<bytes> wire compose
             if id = 0L<procidentity> && shared <> 0L<procidentity> then hvReclaimBootMedia boot.Media shared
@@ -458,3 +470,9 @@ let launch (input: HvBootInput option) labels rollback scan ready (network: NdPo
             id
     if identity = 0L<procidentity> then hvDiskReleaseLabels labels
     identity <> 0L<procidentity>
+
+let launchLazy (triggerRing: int) (input: HvBootInput option) labels rollback scan ready (network: NdPort[]) graphics0 graphics1 record edu operator sound =
+    launchWithTrigger triggerRing input labels rollback scan ready network graphics0 graphics1 record edu operator sound
+
+let launch (input: HvBootInput option) labels rollback scan ready (network: NdPort[]) graphics0 graphics1 record edu operator sound =
+    launchWithTrigger 0 input labels rollback scan ready network graphics0 graphics1 record edu operator sound
