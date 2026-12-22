@@ -21,9 +21,9 @@ WF_MAC=00:93:37:a2:11:01
 WF_NET=10.0.8
 WF_SECURITY="${WIFI_SECURITY:-open}"
 case "$WF_SECURITY" in
-    open) WF_SSID=fsc-open; WF_CONNECT=connect:fsc-open ;;
-    wpa2) WF_SSID=fsc-wpa2; WF_CONNECT=connect:fsc-wpa2:fsc-passphrase ;;
-    wpa3) WF_SSID=fsc-wpa3; WF_CONNECT=connect:fsc-wpa3:fsc-sae-password ;;
+    open) WF_SSID="${WIFI_SSID:-fsc-open}"; WF_CONNECT="connect:$WF_SSID" ;;
+    wpa2) WF_SSID="${WIFI_SSID:-fsc-wpa2}"; WF_CONNECT="connect:$WF_SSID:fsc-passphrase" ;;
+    wpa3) WF_SSID="${WIFI_SSID:-fsc-wpa3}"; WF_CONNECT="connect:$WF_SSID:fsc-sae-password" ;;
     *) echo "unknown WIFI_SECURITY: $WF_SECURITY" >&2; return 1 ;;
 esac
 WF_STEPS="${WIFI_STEPS:-scan $WF_CONNECT dhcp ping:3 status}"

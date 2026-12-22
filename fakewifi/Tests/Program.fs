@@ -2574,6 +2574,242 @@ let private testMt7922RecoverMcuResumeFailedGuard () =
         (notQOk && blockedEio && blockedRfkill && recOk && exhaustedOk)
         $"notQ={notQOk} eio={blockedEio} rf={blockedRfkill} rec={recOk} exh={exhaustedOk} attempts={attempts} restarts={restarts}"
 
+let private testIwlCmdActivatedGuard () =
+    // Deterministic mirror of Wave 11 os/iwl.fs:iwlCmd Activated guard plus
+    // wfkSetKey (non-FH & FH) and unprotected wfkTxMgmt while ResumeFailed=true.
+    let mutable activated = false
+    let mutable resumeFailed = true
+    let mutable rfkill = 0
+    let mutable resuming = false
+    let mutable blocked = false
+    let mutable txQid = 0
+    let mutable txQuarantined = false
+    let mutable ptk = 0
+    let mutable fhKeyMask = 0
+    let mutable cmdSends = 0
+    let mutable waits = 0
+    let mutable mmioWrites = 0
+    let mutable txWrites = 0
+    let mutable errors = 0
+    let mutable releases = 0
+    let mutable keyZeroed = 0
+    let mutable txStatus = List<int * int>()
+    let resetCounters () =
+        cmdSends <- 0
+        waits <- 0
+        mmioWrites <- 0
+        txWrites <- 0
+        errors <- 0
+        releases <- 0
+        keyZeroed <- 0
+        txStatus.Clear()
+    let iwlCmd (replyOk: bool) =
+        if not activated || (rfkill = 1 && not resuming) || blocked then 0
+        else
+            cmdSends <- cmdSends + 1
+            mmioWrites <- mmioWrites + 1
+            waits <- waits + 1
+            if replyOk then 1
+            else
+                errors <- errors + 1
+                0
+    let onSetKey (fh: bool) (pairwise: bool) (keySlot: int) =
+        let ok = iwlCmd true
+        keyZeroed <- keyZeroed + 1
+        if fh then
+            if ok = 0 then 5
+            else
+                fhKeyMask <- fhKeyMask ||| (1 <<< keySlot)
+                if pairwise then ptk <- 1
+                0
+        else
+            if pairwise && ok = 1 then ptk <- 1
+            if ok = 1 then 0 else 1
+    let onTxMgmtUnprotected (h: int) (cookie: int) =
+        if txQid = 0 || txQuarantined then
+            if h > 0 then releases <- releases + 1
+            txStatus.Add(cookie, 0)
+            0
+        else
+            txWrites <- txWrites + 1
+            mmioWrites <- mmioWrites + 1
+            1
+
+    // 1. ResumeFailed=true (iwlPowerDown cleared Activated=false, TxQid=0):
+    //    iwlCmd fails immediately even if resuming=true, zero MMIO/cmd/wait/error side effects.
+    resuming <- true
+    let blockedEvenResuming =
+        iwlCmd true = 0 && cmdSends = 0 && waits = 0 && mmioWrites = 0 && errors = 0
+    resuming <- false
+    // 2. wfkSetKey (non-FH -> 1, FH -> 5) zeroes key buffer, preserves ptk/fhKeyMask, zero MMIO.
+    resetCounters ()
+    let setKeyNonFh =
+        onSetKey false true 0 = 1 && keyZeroed = 1 && ptk = 0 &&
+        cmdSends = 0 && waits = 0 && mmioWrites = 0 && errors = 0
+    resetCounters ()
+    let setKeyFh =
+        onSetKey true true 0 = 5 && keyZeroed = 1 && ptk = 0 && fhKeyMask = 0 &&
+        cmdSends = 0 && waits = 0 && mmioWrites = 0 && errors = 0
+    // 3. Unprotected wfkTxMgmt while ResumeFailed=true releases buffer & emits wfkTxStatus 0, zero TX/MMIO.
+    resetCounters ()
+    let txMgmtBlocked =
+        resumeFailed && onTxMgmtUnprotected 11 99 = 0 && releases = 1 &&
+        txWrites = 0 && mmioWrites = 0 && txStatus.Count = 1 && txStatus.[0] = (99, 0)
+    // 4. Activated=true preserves existing rfkill/resuming/blocked semantics.
+    activated <- true
+    resumeFailed <- false
+    resetCounters ()
+    rfkill <- 1; resuming <- false; blocked <- false
+    let rfkillBlocked = iwlCmd true = 0 && cmdSends = 0 && mmioWrites = 0
+    rfkill <- 1; resuming <- true; blocked <- false
+    let resumingAllowed = iwlCmd true = 1 && cmdSends = 1 && waits = 1 && mmioWrites = 1
+    resetCounters ()
+    rfkill <- 0; resuming <- false; blocked <- true
+    let hwBlocked = iwlCmd true = 0 && cmdSends = 0 && mmioWrites = 0
+    resetCounters ()
+    rfkill <- 0; resuming <- false; blocked <- false
+    let activeKeyOk = onSetKey false true 0 = 0 && ptk = 1 && keyZeroed = 1 && cmdSends = 1 && mmioWrites = 1
+    check "iwl-cmd-activated-guard"
+        (blockedEvenResuming && setKeyNonFh && setKeyFh && txMgmtBlocked && rfkillBlocked && resumingAllowed && hwBlocked && activeKeyOk)
+        $"res={blockedEvenResuming} sk={setKeyNonFh} skFh={setKeyFh} txM={txMgmtBlocked} rf={rfkillBlocked} rOk={resumingAllowed} hw={hwBlocked} act={activeKeyOk}"
+
+let private testMt7922ActivatedAndQuarantineGuards () =
+    // Deterministic mirror of Wave 11 os/mt7922.fs mtCmd, mtCmdNoWait, and mtTxFrame
+    // Activated / McuQuarantined guards (incl. wfkSetKey and unprotected wfkTxMgmt
+    // while ResumeFailed=true).
+    let mutable serving = false
+    let mutable activated = false
+    let mutable resumeFailed = false
+    let mutable mcuQuarantined = false
+    let mutable resuming = false
+    let mutable ptk = 0
+    let mutable txFree = 0
+    let mutable tokens = Array.zeroCreate<int64> 256
+    let mutable mcuSends = 0
+    let mutable waits = 0
+    let mutable services = 0
+    let mutable mmioWrites = 0
+    let mutable ringWrites = 0
+    let mutable tokensAllocated = 0
+    let mutable releases = 0
+    let mutable keyZeroed = 0
+    let mutable errors = 0
+    let mutable mcuTimeouts = 0
+    let mutable txStatus = List<int * int>()
+    let resetCounters () =
+        mcuSends <- 0
+        waits <- 0
+        services <- 0
+        mmioWrites <- 0
+        ringWrites <- 0
+        tokensAllocated <- 0
+        releases <- 0
+        keyZeroed <- 0
+        errors <- 0
+        mcuTimeouts <- 0
+        txStatus.Clear()
+    let mtCmd (replyOk: bool) =
+        if mcuQuarantined || (serving && not activated) then 0
+        else
+            mcuSends <- mcuSends + 1
+            mmioWrites <- mmioWrites + 1
+            waits <- waits + 1
+            if not replyOk then
+                errors <- errors + 1
+                if serving && not resuming then
+                    mcuTimeouts <- mcuTimeouts + 1
+                    mcuQuarantined <- true
+                0
+            else 1
+    let mtCmdNoWait () =
+        if not mcuQuarantined && not (serving && not activated) then
+            mcuSends <- mcuSends + 1
+            mmioWrites <- mmioWrites + 1
+            services <- services + 1
+    let mtTxFrame (h: int) (cookie: int) =
+        if not activated || mcuQuarantined then
+            if h > 0 then releases <- releases + 1
+            0
+        else
+            let mutable tok = 0
+            let mutable i = 1
+            while tok = 0 && i < 256 do
+                if tokens.[i] = 0L then tok <- i
+                i <- i + 1
+            if tok = 0 then
+                if h > 0 then releases <- releases + 1
+                0
+            else
+                tokens.[tok] <- int64 (if h > 0 then h else -1)
+                tokensAllocated <- tokensAllocated + 1
+                ringWrites <- ringWrites + 1
+                mmioWrites <- mmioWrites + 1
+                txFree <- txFree + 1
+                ignore cookie
+                1
+    let onSetKey (pairwise: bool) =
+        let ok = mtCmd true
+        keyZeroed <- keyZeroed + 1
+        if ok = 1 && pairwise then ptk <- 1
+        if ok = 1 then 0 else 1
+    let onTxMgmtUnprotected (h: int) (cookie: int) =
+        let rc = mtTxFrame h cookie
+        if rc = 0 then txStatus.Add(cookie, 0)
+        rc
+
+    // 1. Pre-serving boot phase (serving=false, activated=false): mtCmd & mtCmdNoWait allowed.
+    let bootCmdsAllowed =
+        mtCmd true = 1 && (mtCmdNoWait (); mcuSends = 2 && waits = 1 && services = 1 && mmioWrites = 2)
+    // 2. Serving + ResumeFailed=true (activated=false, mcuQuarantined=false):
+    //    mtCmd, mtCmdNoWait, mtTxFrame, wfkSetKey, unprotected wfkTxMgmt all fail cleanly with zero HW side effects.
+    serving <- true
+    activated <- false
+    resumeFailed <- true
+    mcuQuarantined <- false
+    resetCounters ()
+    let inactiveCmdBlocked =
+        mtCmd true = 0 && (mtCmdNoWait (); true) &&
+        mcuSends = 0 && waits = 0 && services = 0 && mmioWrites = 0 &&
+        errors = 0 && mcuTimeouts = 0 && not mcuQuarantined
+    resetCounters ()
+    let inactiveSetKey =
+        onSetKey true = 1 && keyZeroed = 1 && ptk = 0 &&
+        mcuSends = 0 && waits = 0 && mmioWrites = 0 && errors = 0
+    resetCounters ()
+    let inactiveTxMgmt =
+        resumeFailed && onTxMgmtUnprotected 7 55 = 0 && releases = 1 &&
+        tokensAllocated = 0 && ringWrites = 0 && mmioWrites = 0 && txFree = 0 &&
+        tokens |> Array.forall ((=) 0L) && txStatus.Count = 1 && txStatus.[0] = (55, 0)
+    // 3. Serving + activated=true + mcuQuarantined=true: all paths blocked with zero HW/ring/token side effects.
+    activated <- true
+    resumeFailed <- false
+    mcuQuarantined <- true
+    resetCounters ()
+    let quarCmdBlocked =
+        mtCmd true = 0 && (mtCmdNoWait (); true) &&
+        mcuSends = 0 && waits = 0 && services = 0 && mmioWrites = 0
+    resetCounters ()
+    let quarSetKey =
+        onSetKey true = 1 && keyZeroed = 1 && ptk = 0 &&
+        mcuSends = 0 && waits = 0 && mmioWrites = 0
+    resetCounters ()
+    let quarTxMgmt =
+        onTxMgmtUnprotected 9 77 = 0 && releases = 1 &&
+        tokensAllocated = 0 && ringWrites = 0 && mmioWrites = 0 && txFree = 0 &&
+        tokens |> Array.forall ((=) 0L) && txStatus.Count = 1 && txStatus.[0] = (77, 0)
+    // 4. Serving + activated=true + not quarantined: normal operation succeeds.
+    mcuQuarantined <- false
+    resetCounters ()
+    let activeOk =
+        onSetKey true = 0 && ptk = 1 && keyZeroed = 1 &&
+        (mtCmdNoWait (); true) &&
+        onTxMgmtUnprotected 12 88 = 1 &&
+        mcuSends = 2 && waits = 1 && services = 1 &&
+        tokensAllocated = 1 && ringWrites = 1 && txFree = 1 && tokens.[1] = 12L && txStatus.Count = 0
+    check "mt7922-activated-and-quarantine-guards"
+        (bootCmdsAllowed && inactiveCmdBlocked && inactiveSetKey && inactiveTxMgmt && quarCmdBlocked && quarSetKey && quarTxMgmt && activeOk)
+        $"boot={bootCmdsAllowed} iCmd={inactiveCmdBlocked} iKey={inactiveSetKey} iTx={inactiveTxMgmt} qCmd={quarCmdBlocked} qKey={quarSetKey} qTx={quarTxMgmt} act={activeOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -2607,6 +2843,8 @@ let main _ =
         testSaeAntiClogLogSilence ()
         testIwlOnScanActivatedResumeFailedGuard ()
         testMt7922RecoverMcuResumeFailedGuard ()
+        testIwlCmdActivatedGuard ()
+        testMt7922ActivatedAndQuarantineGuards ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
