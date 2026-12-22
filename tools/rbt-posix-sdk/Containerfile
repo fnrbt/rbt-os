@@ -10,6 +10,7 @@
 FROM alpine:3.21
 
 RUN apk add --no-cache \
+    bash \
     gcc \
     clang \
     lld \
@@ -17,6 +18,8 @@ RUN apk add --no-cache \
     make \
     cmake \
     pkgconf \
+    python3 \
+    tar \
     musl-dev
 
 WORKDIR /src
@@ -48,6 +51,9 @@ RUN set -eu; \
     gcc $CFLAGS -c /src/user/libc/rbt_dl_pal.c -o "$BUILD/rbt_dl_pal.o"; \
     gcc $CFLAGS -c /src/user/libc/rbt_posix_sig.c -o "$BUILD/rbt_posix_sig.o"; \
     gcc $CFLAGS -c /src/user/libc/rbt_posix_global.c -o "$BUILD/rbt_posix_global.o"; \
+    cp /src/user/libc/rbt_musl_bridge.h "$SDK/include/rbt_musl_bridge.h"; \
+    install -m 0755 /src/user/libc/build_musl_sysroot.sh "$SDK/bin/build_musl_sysroot.sh"; \
+    gcc $CFLAGS -c /src/user/libc/rbt_musl_bridge.c -o "$BUILD/rbt_musl_bridge.o"; \
     ar rcs "$SDK/lib/librbt_posix.a" \
         "$BUILD/rbt_pal.o" \
         "$BUILD/rbt_freestanding.o" \
@@ -57,10 +63,16 @@ RUN set -eu; \
         "$BUILD/rbt_dl.o" \
         "$BUILD/rbt_dl_pal.o" \
         "$BUILD/rbt_posix_sig.o" \
-        "$BUILD/rbt_posix_global.o"; \
+        "$BUILD/rbt_posix_global.o" \
+        "$BUILD/rbt_musl_bridge.o"; \
     rm -rf "$BUILD" /src
 
+# Optional musl 1.2.5 sysroot:
+#   Stage a patched capability-scoped musl sysroot into /opt/rbt-musl-sysroot
+#   using user/libc/build_musl_sysroot.sh and pass RBT_MUSL_SYSROOT to rbt-cc:
+#     RBT_MUSL_SYSROOT=/opt/rbt-musl-sysroot rbt-cc -O2 app.c -o app.elf
 ENV RBT_SDK_DIR=/opt/rbt-posix-sdk
+ENV RBT_MUSL_SYSROOT=
 ENV CC=/opt/rbt-posix-sdk/bin/rbt-cc
 ENV PATH=/opt/rbt-posix-sdk/bin:${PATH}
 
