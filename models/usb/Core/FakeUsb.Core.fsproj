@@ -24,5 +24,7 @@
     <Compile Include="Stream.fs" />
     <Compile Include="Camera.fs" />
     <Compile Include="Uac2.fs" />
+    <Compile Include="MassStorage.fs" />
+    <Compile Include="ModelFactory.fs" />
   </ItemGroup>
 </Project>

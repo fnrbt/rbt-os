@@ -1,4 +1,12 @@
-# fakeusb: emulated USB Video Class cameras
+# fakeusb: emulated USB devices, and an xHCI host controller
+
+Two shared libraries come out of this directory:
+
+- `libfakeusb_model.so` (`Native/`): one USB **device** behind QEMU's own host
+  controllers (`fsc-usb-model`). Most of this file is about those devices.
+- `libfakexhci.so` (`Xhci/Native/`): our own xHCI **host controller**
+  (`fsc-pci-model`) with the same device models on its root ports. See
+  [xHCI host controller](#xhci-host-controller-xhci).
 
 An F# (NativeAOT) model of real UVC webcams. It runs inside QEMU through the
 `fsc-usb-model` device (track Q's host core plus `models/gpu/qemu/abi/fsc_usb_model.h`).
@@ -186,3 +194,61 @@ not together with `webcam`), judged by `harness/uac2_verdict.py`. It checks:
 - the jack walk headset -> headphone -> none -> headset through the ALSA jack
   controls, relayed over QMP (`harness/uac2_qmp.py`);
 - no HWLINT.
+
+## xHCI host controller (`Xhci/`)
+
+An xHCI 1.1 controller (1b36:000d, class 0c0330, 16 KiB BAR0) written against
+the specification and judged by the unmodified Linux `xhci_hcd`. QEMU only
+supplies the PCI function (`fsc-pci-model`); none of its USB code runs.
+
+    -device fsc-pci-model,model=libfakexhci.so,args=--dev 1:msc --dev 5:msc --dev 6:dock-audio
+
+`Core/XhciOptions.fs` lists the flags. Devices: `msc` (`Core/MassStorage.fs`, a
+bulk-only-transport RAM disk, high speed or SuperSpeed), `dock-audio`, `c270`,
+`b751`. Ports 1-4 are USB 3 and 5-12 USB 2 by default. `ctl` commands: `status`
+and `dev PORT <device command>` (`dev 5 unplug`, `dev 6 button mute`, ...).
+
+What is modelled:
+
+- **Registers**: capability, operational, runtime and doorbell registers;
+  legacy-support handoff; USB 3 and USB 2 protocol capabilities; scratchpads;
+  32- and 64-byte contexts; save/restore state.
+- **Interrupters** (8): multi-segment event rings, Event Ring Full, IMOD, EHB,
+  BEI; MSI-X, MSI or INTx.
+- **Commands**: enable/disable slot, address device, configure endpoint,
+  evaluate context, reset/stop endpoint, set TR dequeue, reset device, no-op.
+- **Transfers**: control, bulk, interrupt (one per interval) and isochronous
+  (one TD per ESIT; SIA and Frame ID; missed service, underrun, overrun);
+  chained TDs, link TRBs, immediate data, Event Data, short packets, halts.
+- **Ports**: power, reset, warm reset, suspend/resume, remote wakeup, hot plug.
+
+Rules a driver breaks are logged as `HWLINT xhci:` and fail the run.
+
+Tests:
+
+    tools/build/dn build models/usb/Xhci/Tests/FakeXhci.Tests.fsproj -nodeReuse:false   # + run
+    tools/build/dn publish models/usb/Xhci/Native/FakeXhci.Native.fsproj -c Release -r linux-x64 -o models/usb/Xhci/Native/out -nodeReuse:false
+    python3 models/usb/Xhci/Tests/native_abi.py      # the .so through its C ABI, no QEMU
+    models/usb/run_oracle.sh                         # Linux; vst only, see its header
+
+Gaps: no hubs (route strings), streams, LPM, MFINDEX wrap events, virtualization,
+port bandwidth command, PME or debug capability. Bulk TDs complete inside the
+doorbell write, so there is no bandwidth model. A command takes 50 us and is
+executed at the end of that time, so Command Abort stops the ring before the
+queued command rather than in the middle of it.
+
+Known limitation: under KVM on a loaded host the oracle can fail its dmesg check
+with "Transfer event for disabled endpoint" and completion code 14 (Ring
+Underrun) when an audio stream stops. Linux looks at the endpoint context when it
+handles an event, not when the event was sent. In traced runs (`--trace`) the
+model raised the interrupt within 25 us of the underrun, Linux started the
+Configure Endpoint that drops the endpoint 64-1143 us later, and only handled the
+event after that command was done. Nothing else is affected, the check stays
+strict, and the default TCG + icount runs do not depend on host load.
+
+Linux behaviour the oracle allows for: snd-usb-audio 7.0 can end a drained
+stream without submitting its last URB (`prepare_playback_urb` reports the final
+period, which stops the stream, before `snd_complete_urb` gets to submit). With
+57600 frames written, usbmon shows 57360 submitted: 5 packets fewer. So the
+guest plays silence after the test pattern, and the verdict requires the whole
+pattern at the device and exactly the bytes usbmon saw Linux submit.

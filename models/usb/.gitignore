@@ -6,3 +6,10 @@ Native/bin/
 Native/obj/
 Native/out/
 runs/
+Xhci/Core/bin/
+Xhci/Core/obj/
+Xhci/Native/bin/
+Xhci/Native/obj/
+Xhci/Native/out/
+Xhci/Tests/bin/
+Xhci/Tests/obj/

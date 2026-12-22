@@ -150,27 +150,7 @@ type NativeHost(h: HostStruct, argv: string[]) =
     let clock = HostClock((fun () -> clockNow.Invoke opaque), (fun d -> timerArm.Invoke(opaque, d)))
     let usb = UsbHostGlue()
     let opts = CamOptions.parse argv
-    /// the device the profile names: a UVC camera or the UAC2 dock audio
-    let uac2 = if UsbModels.isUac2 opts.Profile then Some(Uac2Model(opts, clock, Log.line, usb)) else None
-    let model : IUsbModel =
-        match uac2 with
-        | Some m -> m :> IUsbModel
-        | None ->
-            let c = CameraModel(opts, clock, Log.line, usb)
-            { new IUsbModel with
-                member _.Name = c.Profile.Name
-                member _.ProductName = c.ProductName
-                member _.Speedmask = c.Speedmask
-                member _.Lint = c.Lint
-                member _.ConfigDescriptor v = c.ConfigDescriptor v
-                member _.Control(s, d, l) = c.Control(s, d, l)
-                member _.DataIn(e, b, l) = c.DataIn(e, b, l)
-                member _.DataOut(e, b, l) = c.DataOut(e, b, l)
-                member _.PortReset() = c.PortReset()
-                member _.Attached sp = c.Attached sp
-                member _.PowerOnReset() = c.PowerOnReset()
-                member _.Command s = c.Command s
-                member _.Summary() = c.Summary() }
+    let model, finishModel = ModelFactory.create opts clock Log.line usb
     let mutable inBuf : byte[] = Array.zeroCreate 65536
     let mutable finished = false
     do Log.line ("profile " + model.Name + " (" + model.ProductName + "), transport "
@@ -199,6 +179,6 @@ type NativeHost(h: HostStruct, argv: string[]) =
     member _.Finish() =
         if not finished then
             finished <- true
-            uac2 |> Option.iter (fun m -> m.Finish())
+            finishModel ()
             Log.line ((if model.Lint = 0 then "PASS " else "FAIL ") + model.Summary())
     member _.Passed = model.Lint = 0

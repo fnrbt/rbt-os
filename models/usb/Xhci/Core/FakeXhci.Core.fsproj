@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- xHCI 1.1 host controller model; the devices on its ports are the FakeUsb.Core models. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <AssemblyName>FakeXhci.Core</AssemblyName>
+    <RootNamespace>FakeXhci</RootNamespace>
+    <Nullable>disable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IsAotCompatible>true</IsAotCompatible>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="XhciRegs.fs" />
+    <Compile Include="XhciOptions.fs" />
+    <Compile Include="XhciController.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../Core/FakeUsb.Core.fsproj" />
+  </ItemGroup>
+</Project>
