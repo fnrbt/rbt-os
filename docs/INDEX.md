@@ -60,7 +60,7 @@ Existing documents are linked directly. Planned sections carry brief topic notes
 - [dotnet-on-rbt.md](dotnet-on-rbt.md) — CoreCLR / NativeAOT as an ordinary ring-3 package over `UmSandbox` (multi-thread shared CR3 + `futex`, dynamic page `protect` + `#PF` upcall, W^X commit), minimal capability PAL, `AssemblyLoadContext` over `Packages/1`, and capability-backed `System.Native` (`VfsScope`, `netsvc`).
 - [wasi-p2-on-rbt.md](wasi-p2-on-rbt.md) — WASI Preview 2 capability runtime over native F# Wasm (`os/wasi_p2.fs`, `scripts/test_wasi_p2.fsx`).
 - [docker-vm-and-ports.md](docker-vm-and-ports.md) — capability-scoped dedicated Linux Docker VM (`virtio-vsock` / `virtio-fs` / `BlockLease`) and 10-runtime port strategy matrix.
-- [linux-compartments-and-flatpak.md](linux-compartments-and-flatpak.md) — `LinuxRun/1` co-kernel (Podman + Flatpak), persistent/ephemeral `HvCow` compartments, read-only `Packages/1` `/nix/store` closures, forced SSD title bars over `RWL1` `virtio-vsock`, and Linux Manager UI.
+- [linux-compartments-and-flatpak.md](linux-compartments-and-flatpak.md) — `LinuxRun/1` Linux service VM (Podman + Flatpak), persistent/ephemeral `HvCow` compartments, read-only `Packages/1` `/nix/store` closures, forced SSD title bars over `RWL1` `virtio-vsock`, and Linux Manager UI.
 
 ## 6. Graphics, Compositor, Input, Audio & Media
 - [home-protocol.md](home-protocol.md) — `Package` → `Profile` → `Instance` model, `AppManager/1` capability (what makes an app a Home; wrapping/attenuating/private app trees), and `DesktopHome` / recursive `MobileHome` symmetry.

@@ -38,7 +38,7 @@ When a stack hits exhaustion, put engineering slots into:
 
 1. **Real hardware bring-up & traces** (physical Intel/AMD GPUs, real Wi-Fi NICs, ThinkPad/laptop platform I/O).
 2. **Genuinely new device classes or protocol features** not yet modeled or driven (e.g., Bluetooth USB, UVC cameras, SDHCI, 802.11ax/Wi-Fi 6, Navi 22 native path).
-3. **Real user-facing OS & runtime work** (capability-scoped POSIX libc, `HvWayland` multi-toolkit compatibility, Podman/Flatpak co-kernel UX).
+3. **Real user-facing OS & runtime work** (capability-scoped POSIX libc, `HvWayland` multi-toolkit compatibility, Podman/Flatpak Linux service VM UX).
 
 ## Current Driver Oracle Status
 

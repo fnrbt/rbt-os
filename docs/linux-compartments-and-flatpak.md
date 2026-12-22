@@ -1,4 +1,4 @@
-# Linux Compartments, Co-Kernel & Flatpak Architecture (`LinuxRun/1`)
+# Linux Compartments, Service VM & Flatpak Architecture (`LinuxRun/1`)
 
 Engineering design for running Linux apps, toolchains, and isolated workspaces on `rbt-os` without Qubes-style TemplateVMs, fragile `bind-dirs`, or ambient daemon authority. Implemented in [`os/linux_compartments.fs`](../os/linux_compartments.fs) and verified on the host by [`scripts/test_linux_compartments.fsx`](../scripts/test_linux_compartments.fsx).
 
@@ -10,7 +10,7 @@ Every Linux workload belongs to exactly one of three runtime modes enforced by `
 
 | Mode | Lifecycle & Storage | Decoration Policy | Allowed Role |
 |---|---|---|---|
-| **`CoKernel`** | Shared immutable service instance in the default composition (`cokernel:immutable`); not kernel-privileged—any domain with the VM capability can host its own co-kernel implementing the same interface; cannot be stopped, rolled back, or deleted via normal compartment RPCs | `ForceSsd = true`, `CO-KERNEL` (`#2F4858`) | **Podman + Flatpak only.** Hosts Flatpak desktop apps and doubles as the isolated Nix closure fetcher/builder. Rejects arbitrary shell sessions and `apt`/`dnf`/`apk`/`pacman`/`nix-env` mutations. |
+| **`CoKernel`** *(Linux service VM)* | Shared immutable service VM in the default composition (`cokernel:immutable`); not kernel-privileged—any domain with the VM capability can host its own Linux service VM implementing the same interface; cannot be stopped, rolled back, or deleted via normal compartment RPCs | `ForceSsd = true`, `CO-KERNEL` (`#2F4858`) | **Podman + Flatpak only.** Hosts Flatpak desktop apps and doubles as the isolated Nix closure fetcher/builder. Rejects arbitrary shell sessions and `apt`/`dnf`/`apk`/`pacman`/`nix-env` mutations. |
 | **`Persistent`** | Dedicated Linux VM with durable disk ref (`disk:<id>`) | `ForceSsd = true` (mandatory; guest cannot disable) | Long-lived developer or project workspaces with explicit `VfsScope` mounts, `NetPolicy`, and optional read-only `/nix/store` closures. |
 | **`Ephemeral`** | Dedicated Linux VM with volatile `HvCow` overlay (`hvcow:<id>:gen<N>`) | `ForceSsd = true` (mandatory; disposable accent e.g. `#D97706`) | Disposable tasks (untrusted downloads, scratch builds, one-off browsing). Stopping or rolling back **automatically wipes** the overlay generation (`OverlayGen++`, `WipeCount++`) and revokes all ephemeral `VfsScope` grants. |
 
@@ -23,7 +23,7 @@ flowchart LR
         Comp["rbt-composit\n(Forced SSD title bars)"]
     end
 
-    subgraph CK["CoKernel VM (Immutable)"]
+    subgraph CK["Linux Service VM (Immutable, mode=CoKernel)"]
         Podman["Podman\n(Nix closure fetcher)"]
         Flatpak["Flatpak Runtime\n(per-profile portals)"]
     end
@@ -56,7 +56,7 @@ Qubes OS splits every VM into a mutable root filesystem copied from a heavy Temp
 
 `rbt-os` replaces both mechanisms with two clean, capability-scoped primitives:
 
-- **Flatpak inside `CoKernel`** for everyday desktop apps (`org.mozilla.firefox`, `org.libreoffice.LibreOffice`, `org.gimp.GIMP`, `org.videolan.VLC`, `org.gnome.TextEditor`) — **no compartment label, template clone, or VM setup required.** Users just click Launch, create named profiles, grant scoped portal directories, or reset a profile in one click.
+- **Flatpak inside the Linux service VM (`CoKernel` mode)** for everyday desktop apps (`org.mozilla.firefox`, `org.libreoffice.LibreOffice`, `org.gimp.GIMP`, `org.videolan.VLC`, `org.gnome.TextEditor`) — **no compartment label, template clone, or VM setup required.** Users just click Launch, create named profiles, grant scoped portal directories, or reset a profile in one click.
 - **Content-addressed host-side `/nix/store` (`Packages/1`)** for developer toolchains and optional compartment apps — zero template duplication, deterministic SHA-256 closures, and per-compartment `ClosureRoMount` allowlists.
 
 ---
@@ -67,7 +67,7 @@ The curated Nix toolchain catalog (`core-cli`, `gcc-clang`, `rust`, `python`, `n
 
 - Deterministic, pure-F# FIPS 180-4 SHA-256 **closure hashes** over canonical metadata (`nix-closure-v1`, id, version, sorted unique store paths).
 - Explicit **cache states**: `Cached`, `PendingPodmanFetch`, `Fetching`.
-- **Fetch flow (`sync_nix_closures`):** Only the running immutable `CoKernel` Podman service fetches missing closures (`PendingPodmanFetch -> Fetching -> Cached`). Guests never hold ambient store-write authority; `grant_vfs` explicitly rejects read-write mounts under `/nix/store/`.
+- **Fetch flow (`sync_nix_closures`):** Only the running immutable Linux service VM's Podman service fetches missing closures (`PendingPodmanFetch -> Fetching -> Cached`). Guests never hold ambient store-write authority; `grant_vfs` explicitly rejects read-write mounts under `/nix/store/`.
 - **`ClosureRoMount` allowlist (`buildClosureAllowlist`):** Given `(shareNix: bool) (selected: string[])`, returns the sorted, deduplicated list of validated `/nix/store/...` paths to expose over Track 2's `virtio-fs` backend. Unknown or malformed toolchain IDs are ignored and never inject paths. When `shareNix = false`, the allowlist is empty (`[||]`).
 
 ---
@@ -83,9 +83,9 @@ Every graphical window emitted by `CoKernel`, `Persistent`, or `Ephemeral` guest
 
 ---
 
-## 5. Co-Kernel Hardening (Podman + Flatpak Only)
+## 5. Linux Service VM Hardening (Podman + Flatpak Only)
 
-The `CoKernel` is intentionally minimal and locked down:
+The Linux service VM (`CoKernel` mode in code) is intentionally minimal and locked down:
 
 - **Immutable root:** `DiskRef = "cokernel:immutable"`, `NetPolicy = Off` by default, `ForceSsd = true`.
 - **Allowlisted actions only:** `podman_pull`, `podman_fetch_closure`, `flatpak_run`, `flatpak_install`, `flatpak_update`, `sync_nix_closures`, `list_flatpaks`, `list_toolchains`.
@@ -126,7 +126,7 @@ All **18** `LinuxRun/1` commands (tab-delimited arguments so display labels may 
 
 1. **Apps (Flatpak):** Everyday grid of Flatpak apps with **Launch**, **New Profile**, **Reset Profile**, and portal folder grants — no VM terminology or labels required.
 2. **Compartments:** List of `Persistent` and `Ephemeral` VMs showing color badge, `SSD` lock indicator, disk/overlay generation, net policy pill, VFS grants, and **Start / Stop / Rollback / Delete** buttons (`CoKernel` appears as a pinned read-only system status card).
-3. **Toolchains (Nix):** Curated 8-item checklist showing cache badges (`Cached`, `Pending Fetch`, `Fetching`), closure size, SHA-256 prefix, and a single **Sync via Co-Kernel** button triggering `sync_nix_closures`.
+3. **Toolchains (Nix):** Curated 8-item checklist showing cache badges (`Cached`, `Pending Fetch`, `Fetching`), closure size, SHA-256 prefix, and a single **Sync via Service VM** button triggering `sync_nix_closures`.
 
 ---
 
