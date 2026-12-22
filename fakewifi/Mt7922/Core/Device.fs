@@ -447,12 +447,14 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
             log 0 ($"env: igtk-rekey -> {r}")
             if r = "ok" then 0 else 1
         | [| ("deauth-bcast" | "deauth-bcast-bad-mmie" | "deauth-bcast-stale-ipn"
-            | "disassoc-bcast" | "disassoc-bcast-bad-mmie" | "disassoc-bcast-stale-ipn") as op |] ->
+            | "disassoc-bcast" | "disassoc-bcast-bad-mmie" | "disassoc-bcast-stale-ipn"
+            | "disassoc-unprot") as op |] ->
             let r = env.Control op
             log 0 ($"env: {op} -> {r}")
             if r = "ok" then 0 else 1
         | [| ("deauth-bcast" | "deauth-bcast-bad-mmie" | "deauth-bcast-stale-ipn"
-            | "disassoc-bcast" | "disassoc-bcast-bad-mmie" | "disassoc-bcast-stale-ipn") as op; reason |] ->
+            | "disassoc-bcast" | "disassoc-bcast-bad-mmie" | "disassoc-bcast-stale-ipn"
+            | "disassoc-unprot") as op; reason |] ->
             let r = env.Control($"{op} {reason}")
             log 0 ($"env: {op} {reason} -> {r}")
             if r = "ok" then 0 else 1

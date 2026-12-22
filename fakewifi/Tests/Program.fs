@@ -4636,10 +4636,12 @@ let private testWpaPsk256BipCmacBroadcastDeauthReject () =
 
 let private testApBcastDeauthFaultControls (tmp: string) =
     let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
-    let runScenario (subtype: byte) (kind: string) (defReason: int) (label: string) (useWpa3: bool) (ssid: string) (pass: string) (bssidStr: string) (staMac: byte[]) =
+    let runScenario (subtype: byte) (kind: string) (defReason: int) (otherSubtype: byte) (otherKind: string) (otherDefReason: int) (label: string) (useWpa3: bool) (ssid: string) (pass: string) (bssidStr: string) (staMac: byte[]) =
         let cmdValid = $"{kind}-bcast"
         let cmdBad = $"{kind}-bcast-bad-mmie"
         let cmdStale = $"{kind}-bcast-stale-ipn"
+        let otherCmdValid = $"{otherKind}-bcast"
+        let otherCmdStale = $"{otherKind}-bcast-stale-ipn"
         let clock = TestClock()
         let logs = List<string>()
         let mlog = { new IMediumLog with member _.Log(_, m) = logs.Add m }
@@ -4816,26 +4818,27 @@ let private testApBcastDeauthFaultControls (tmp: string) =
                         if ok then igtkIpns.[idx] <- ipn
                         ok, (if ok then "ok" else "mic")
 
-        let captureSingleBcastMgmt (cmd: string) =
+        let captureSingleBcastMgmtWith (expectedSubtype: byte) (cmd: string) =
             rxFrames.Clear()
             let ctlRes = env.Control cmd
             clock.Advance 5_000_000L
-            let frames = rxFrames |> Seq.filter (fun r -> r.Length >= 26 && r.[0] = subtype) |> List.ofSeq
+            let frames = rxFrames |> Seq.filter (fun r -> r.Length >= 26 && r.[0] = expectedSubtype) |> List.ofSeq
             ctlRes, frames
+        let captureSingleBcastMgmt (cmd: string) = captureSingleBcastMgmtWith subtype cmd
 
-        let checkFrame (cmd: string) (expectedReason: int) (expectedKeyId: int) (expectedIpn: uint64) (expectValidMic: bool) (expectedReject: string) =
+        let checkFrameFor (expectedSubtype: byte) (expectedKind: string) (cmd: string) (expectedReason: int) (expectedKeyId: int) (expectedIpn: uint64) (expectValidMic: bool) (expectedReject: string) =
             let ipnBefore = ap.Ipn
             let staCountBefore = ap.Stations.Length
             let slotIdx = expectedKeyId - 4
             let staIpnBefore = igtkIpns.[slotIdx]
             let logStart = logs.Count
-            let ctlRes, frames = captureSingleBcastMgmt cmd
+            let ctlRes, frames = captureSingleBcastMgmtWith expectedSubtype cmd
             let newLogs = logs |> Seq.skip logStart |> List.ofSeq
             match ctlRes, frames with
             | "ok", [ f ] ->
                 let hdrOk =
                     f.Length = 44 &&
-                    f.[0] = subtype &&
+                    f.[0] = expectedSubtype &&
                     (f.[1] &&& Fc.PROTECTED) = 0uy &&
                     eqBytes f.[4..9] Mac.broadcast &&
                     eqBytes f.[10..15] ap.Bssid &&
@@ -4847,26 +4850,28 @@ let private testApBcastDeauthFaultControls (tmp: string) =
                 let stateUnchanged = ap.Ipn = ipnBefore && ap.Stations.Length = staCountBefore && igtkIpns.[slotIdx] = staIpnBefore
                 let logOk =
                     if expectedReject = "mic" then
-                        newLogs |> List.exists (fun m -> m.Contains($"fault-inject: broadcast {kind} reason={expectedReason} with corrupted MMIE MIC (key id {expectedKeyId}, ipn {expectedIpn})"))
+                        newLogs |> List.exists (fun m -> m.Contains($"fault-inject: broadcast {expectedKind} reason={expectedReason} with corrupted MMIE MIC (key id {expectedKeyId}, ipn {expectedIpn})"))
                     else
-                        newLogs |> List.exists (fun m -> m.Contains($"fault-inject: broadcast {kind} reason={expectedReason} with stale IPN (key id {expectedKeyId}, ipn {expectedIpn})"))
+                        newLogs |> List.exists (fun m -> m.Contains($"fault-inject: broadcast {expectedKind} reason={expectedReason} with stale IPN (key id {expectedKeyId}, ipn {expectedIpn})"))
                 hdrOk && reasonOk && mmieHdrOk && kid = expectedKeyId && fIpn = expectedIpn &&
                 bipOk = expectValidMic && not vOk && vReason = expectedReject && stateUnchanged && logOk
             | _ -> false
+        let checkFrame (cmd: string) (expectedReason: int) (expectedKeyId: int) (expectedIpn: uint64) (expectValidMic: bool) (expectedReject: string) =
+            checkFrameFor subtype kind cmd expectedReason expectedKeyId expectedIpn expectValidMic expectedReject
 
-        let checkValidFrame (cmd: string) (expectedReason: int) (expectedKeyId: int) (expectedIpn: uint64) =
+        let checkValidFrameFor (expectedSubtype: byte) (expectedKind: string) (cmd: string) (expectedReason: int) (expectedKeyId: int) (expectedIpn: uint64) =
             let ipnBefore = ap.Ipn
             let staCountBefore = ap.Stations.Length
             let slotIdx = expectedKeyId - 4
             let staIpnBefore = igtkIpns.[slotIdx]
             let logStart = logs.Count
-            let ctlRes, frames = captureSingleBcastMgmt cmd
+            let ctlRes, frames = captureSingleBcastMgmtWith expectedSubtype cmd
             let newLogs = logs |> Seq.skip logStart |> List.ofSeq
             match ctlRes, frames with
             | "ok", [ f ] ->
                 let hdrOk =
                     f.Length = 44 &&
-                    f.[0] = subtype &&
+                    f.[0] = expectedSubtype &&
                     (f.[1] &&& Fc.PROTECTED) = 0uy &&
                     eqBytes f.[4..9] Mac.broadcast &&
                     eqBytes f.[10..15] ap.Bssid &&
@@ -4878,11 +4883,13 @@ let private testApBcastDeauthFaultControls (tmp: string) =
                 let ipnAdvanced = ap.Ipn = expectedIpn && ap.Ipn = ipnBefore + 1UL && igtkIpns.[slotIdx] = expectedIpn && expectedIpn > staIpnBefore
                 let staUnchanged = ap.Stations.Length = staCountBefore
                 let logOk =
-                    newLogs |> List.exists (fun m -> m.Contains($"broadcast {kind} reason={expectedReason} (key id {expectedKeyId}, ipn {expectedIpn})")) &&
+                    newLogs |> List.exists (fun m -> m.Contains($"broadcast {expectedKind} reason={expectedReason} (key id {expectedKeyId}, ipn {expectedIpn})")) &&
                     not (newLogs |> List.exists (fun m -> m.Contains("fault-inject:")))
                 hdrOk && reasonOk && mmieHdrOk && kid = expectedKeyId && fIpn = expectedIpn &&
                 bipOk && vOk && vReason = "ok" && ipnAdvanced && staUnchanged && logOk
             | _ -> false
+        let checkValidFrame (cmd: string) (expectedReason: int) (expectedKeyId: int) (expectedIpn: uint64) =
+            checkValidFrameFor subtype kind cmd expectedReason expectedKeyId expectedIpn
 
         let slot4BadOk =
             checkFrame cmdBad defReason 4 1UL false "mic" &&
@@ -4937,6 +4944,15 @@ let private testApBcastDeauthFaultControls (tmp: string) =
         let slot4ResetValidOk = checkValidFrame cmdValid defReason 4 1UL
         let slot4ResetNonZeroStaleOk = checkFrame cmdStale defReason 4 1UL true "replay"
 
+        // Cross-subtype shared IPN: advancing AP IPN with `cmdValid` must cause an immediate
+        // `otherCmdStale` replay of that non-zero IPN to be rejected (and vice versa).
+        let crossAdvanceOk = checkValidFrame cmdValid defReason 4 2UL
+        let crossReplayOtherOk = checkFrameFor otherSubtype otherKind otherCmdStale otherDefReason 4 2UL true "replay"
+        let crossAdvanceOtherOk = checkValidFrameFor otherSubtype otherKind otherCmdValid otherDefReason 4 3UL
+        let crossReplaySelfOk = checkFrame cmdStale defReason 4 3UL true "replay"
+        let crossOk = crossAdvanceOk && crossReplayOtherOk && crossAdvanceOtherOk && crossReplaySelfOk
+        let crossMsg = $"adv={crossAdvanceOk} replayOther={crossReplayOtherOk} advOther={crossAdvanceOtherOk} replaySelf={crossReplaySelfOk}"
+
         env.Aps |> Seq.iter (fun a -> a.Stop())
         let ok =
             idleOk && hsOk && slot4BadOk && slot4StaleOk && slot4ValidOk &&
@@ -4944,16 +4960,16 @@ let private testApBcastDeauthFaultControls (tmp: string) =
             slot5BadOk && slot5StaleOk && slot5ValidOk && slot5NonZeroStaleOk &&
             rekeyBackOk && gotSlot4Reset && slot4ResetBadOk && slot4ResetStaleOk &&
             slot4ResetValidOk && slot4ResetNonZeroStaleOk
-        ok, $"idle={idleOk} hs={hsOk} s4Bad={slot4BadOk} s4Stale={slot4StaleOk} s4Valid={slot4ValidOk} s4StaleNz={slot4NonZeroStaleOk} s4PostBad={slot4PostValidBadOk} rekey={rekeyOk && gotSlot5} s5Bad={slot5BadOk} s5Stale={slot5StaleOk} s5Valid={slot5ValidOk} s5StaleNz={slot5NonZeroStaleOk} rekeyBack={rekeyBackOk && gotSlot4Reset} s4ResetBad={slot4ResetBadOk} s4ResetStale={slot4ResetStaleOk} s4ResetValid={slot4ResetValidOk} s4ResetStaleNz={slot4ResetNonZeroStaleOk}"
+        ok, $"idle={idleOk} hs={hsOk} s4Bad={slot4BadOk} s4Stale={slot4StaleOk} s4Valid={slot4ValidOk} s4StaleNz={slot4NonZeroStaleOk} s4PostBad={slot4PostValidBadOk} rekey={rekeyOk && gotSlot5} s5Bad={slot5BadOk} s5Stale={slot5StaleOk} s5Valid={slot5ValidOk} s5StaleNz={slot5NonZeroStaleOk} rekeyBack={rekeyBackOk && gotSlot4Reset} s4ResetBad={slot4ResetBadOk} s4ResetStale={slot4ResetStaleOk} s4ResetValid={slot4ResetValidOk} s4ResetStaleNz={slot4ResetNonZeroStaleOk}", crossOk, crossMsg
 
-    let wpa2Ok, wpa2Msg =
-        runScenario Fc.DEAUTH "deauth" 7 "wpa2-pmf2" false "fsc-pmf2-fault" "fsc-pmf2-pass" "02:f5:c0:00:00:11" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x11uy |]
-    let wpa3Ok, wpa3Msg =
-        runScenario Fc.DEAUTH "deauth" 7 "wpa3" true "fsc-wpa3-fault" "fsc-wpa3-pass" "02:f5:c0:00:00:12" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x12uy |]
-    let disWpa2Ok, disWpa2Msg =
-        runScenario Fc.DISASSOC "disassoc" 8 "wpa2-pmf2-dis" false "fsc-pmf2-dis" "fsc-pmf2-pass" "02:f5:c0:00:00:13" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x13uy |]
-    let disWpa3Ok, disWpa3Msg =
-        runScenario Fc.DISASSOC "disassoc" 8 "wpa3-dis" true "fsc-wpa3-dis" "fsc-wpa3-pass" "02:f5:c0:00:00:14" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x14uy |]
+    let wpa2Ok, wpa2Msg, wpa2CrossOk, wpa2CrossMsg =
+        runScenario Fc.DEAUTH "deauth" 7 Fc.DISASSOC "disassoc" 8 "wpa2-pmf2" false "fsc-pmf2-fault" "fsc-pmf2-pass" "02:f5:c0:00:00:11" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x11uy |]
+    let wpa3Ok, wpa3Msg, wpa3CrossOk, wpa3CrossMsg =
+        runScenario Fc.DEAUTH "deauth" 7 Fc.DISASSOC "disassoc" 8 "wpa3" true "fsc-wpa3-fault" "fsc-wpa3-pass" "02:f5:c0:00:00:12" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x12uy |]
+    let disWpa2Ok, disWpa2Msg, disWpa2CrossOk, disWpa2CrossMsg =
+        runScenario Fc.DISASSOC "disassoc" 8 Fc.DEAUTH "deauth" 7 "wpa2-pmf2-dis" false "fsc-pmf2-dis" "fsc-pmf2-pass" "02:f5:c0:00:00:13" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x13uy |]
+    let disWpa3Ok, disWpa3Msg, disWpa3CrossOk, disWpa3CrossMsg =
+        runScenario Fc.DISASSOC "disassoc" 8 Fc.DEAUTH "deauth" 7 "wpa3-dis" true "fsc-wpa3-dis" "fsc-wpa3-pass" "02:f5:c0:00:00:14" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x14uy |]
 
     // Verify Device.Control dispatch on both Intel and MT7922 device models when no PMF STA is attached.
     let ccPath = Path.Combine(tmp, "syn-cc-bcast-deauth-ctl.ucode")
@@ -4977,8 +4993,10 @@ let private testApBcastDeauthFaultControls (tmp: string) =
     let disBcastCmds =
         [ "disassoc-bcast"; "disassoc-bcast 3"; "disassoc-bcast-bad-mmie"; "disassoc-bcast-bad-mmie 9"
           "disassoc-bcast-stale-ipn"; "disassoc-bcast-stale-ipn 5" ]
+    let disUnprotCmds = [ "disassoc-unprot"; "disassoc-unprot 3" ]
     let iwlCtlOk = bcastCmds |> List.forall (fun c -> iwlDev.Control c = 1)
     let iwlDisCtlOk = disBcastCmds |> List.forall (fun c -> iwlDev.Control c = 1)
+    let iwlDisUnprotCtlOk = disUnprotCmds |> List.forall (fun c -> iwlDev.Control c = 1)
 
     let mtHost =
         { new IMtHost with
@@ -4995,6 +5013,7 @@ let private testApBcastDeauthFaultControls (tmp: string) =
     let mtDev = MtDevice(FakeWifi.Mt7922.MtOptions.defaults, mtHost, TestClock(), Some [| 0x02uy; 0x79uy; 0x22uy; 0x00uy; 0x00uy; 0x19uy |])
     let mtCtlOk = bcastCmds |> List.forall (fun c -> mtDev.Control c = 1)
     let mtDisCtlOk = disBcastCmds |> List.forall (fun c -> mtDev.Control c = 1)
+    let mtDisUnprotCtlOk = disUnprotCmds |> List.forall (fun c -> mtDev.Control c = 1)
 
     check "ap-bcast-deauth-fault-controls"
         (wpa2Ok && wpa3Ok && iwlCtlOk && mtCtlOk)
@@ -5002,6 +5021,144 @@ let private testApBcastDeauthFaultControls (tmp: string) =
     check "ap-bcast-disassoc-fault-controls"
         (disWpa2Ok && disWpa3Ok && iwlDisCtlOk && mtDisCtlOk)
         $"wpa2=({disWpa2Msg}) wpa3=({disWpa3Msg}) iwlCtl={iwlDisCtlOk} mtCtl={mtDisCtlOk}"
+    check "ap-bcast-cross-subtype-ipn-sharing"
+        (wpa2CrossOk && wpa3CrossOk && disWpa2CrossOk && disWpa3CrossOk)
+        $"deauth->disassoc wpa2=({wpa2CrossMsg}) wpa3=({wpa3CrossMsg}) disassoc->deauth wpa2=({disWpa2CrossMsg}) wpa3=({disWpa3CrossMsg})"
+
+    // Verify disassoc-unprot fault-inject control (PMF STA retained, non-MFP STA demoted to state 1).
+    let runDisassocUnprot (label: string) (usePmf: bool) (ssid: string) (bssidStr: string) (staMac: byte[]) =
+        let clock = TestClock()
+        let logs = List<string>()
+        let mlog = { new IMediumLog with member _.Log(_, m) = logs.Add m }
+        let uplink = { new IUplink with member _.Send _ = true }
+        let spec =
+            if usePmf then $"ssid={ssid},ch=36,sec=wpa3:fsc-unprot-pass,bssid={bssidStr}"
+            else $"ssid={ssid},ch=36,sec=open,bssid={bssidStr}"
+        let env = Environment(clock, mlog, uplink, spec)
+        env.Build()
+        let ap = env.Find ssid |> Option.get
+        let rxFrames = List<byte[]>()
+        let radio =
+            { new IRadio with
+                member _.Name = "sta-" + label
+                member _.WouldAck(ra) = ra.SequenceEqual(ReadOnlySpan staMac)
+                member _.Receive(frame, _) = rxFrames.Add(Array.copy frame) }
+        let port = env.AttachDevice(radio, staMac)
+        port.Tune(Some (Channel.make Band.B5G 36))
+        let txReq : TxRequest = { Rate = Legacy 6000; PowerDbm = 20; MaxAttempts = 1; NoAck = false }
+        let sendMgmt fc0 body =
+            port.Transmit(Array.append (Mgmt.header fc0 ap.Bssid staMac ap.Bssid 1) body, txReq) |> ignore
+            clock.Advance 50_000_000L
+
+        let idleOk =
+            env.Control "disassoc-unprot" = "no associated STA" &&
+            env.Control $"ap {ssid} disassoc-unprot" = "no associated STA" &&
+            env.Control "disassoc-unprot nope" = "bad reason" &&
+            env.Control "disassoc-unprot 99999" = "bad reason" &&
+            env.Control $"ap {ssid} disassoc-unprot -1" = "bad reason"
+
+        clock.Advance 200_000_000L
+        if usePmf then
+            let pwe = SaeCore.pweHnP (Text.Encoding.UTF8.GetBytes "fsc-unprot-pass") staMac ap.Bssid
+            let peer = SaeInstance(pwe, false)
+            sendMgmt Fc.AUTH (Mgmt.auth 3 1 0 peer.CommitBody)
+            let apCommit =
+                rxFrames |> Seq.choose (fun r ->
+                    let f = Frame r
+                    if f.IsMgmt && f.Subtype = 11 && f.Bytes.Length >= 32 && Le.u16 f.Bytes 26 = 1 then Some f.Bytes.[30..]
+                    else None) |> Seq.tryLast
+            match apCommit with
+            | Some body when body.Length >= 98 && peer.PeerCommit(body.[2..33], body.[34..97]) ->
+                rxFrames.Clear()
+                sendMgmt Fc.AUTH (Mgmt.auth 3 2 0 (Array.append [| 1uy; 0uy |] (peer.OwnConfirm())))
+            | _ -> ()
+            let ownRsne = Ie.make Ie.RSN (Suite.rsne Suite.CCMP [ Suite.CCMP ] [ Suite.AKM_SAE ] 0xC0 None)
+            let assocBody =
+                Array.concat [
+                    [| 0x01uy; 0x04uy; 0x0Auy; 0x00uy |]
+                    Ie.make Ie.SSID (Text.Encoding.UTF8.GetBytes ssid)
+                    Ie.make Ie.SUPP_RATES [| 0x8Cuy; 0x12uy; 0x98uy; 0x24uy |]
+                    ownRsne
+                ]
+            rxFrames.Clear()
+            sendMgmt Fc.ASSOC_REQ assocBody
+            let m1Opt =
+                rxFrames |> Seq.choose (fun r ->
+                    let f = Frame r
+                    if f.IsData && not f.Protected && f.Bytes.Length >= f.HdrLen + 8 && f.Bytes.[f.HdrLen + 6] = 0x88uy && f.Bytes.[f.HdrLen + 7] = 0x8Euy then
+                        Eapol.parse 16 f.Bytes.[f.HdrLen + 8 ..]
+                    else None) |> Seq.tryLast
+            match m1Opt with
+            | Some m1 ->
+                let snonce = Array.init 32 (fun i -> byte (0xE1 + i))
+                let ptk = Kdf.ptk true peer.Pmk ap.Bssid staMac m1.Nonce snonce 384
+                let kck = ptk.[0..15]
+                let sendEapol k =
+                    let raw = Eapol.build k
+                    let raw = if k.Info &&& KeyInfo.MIC <> 0 then Eapol.setMic 16 raw (Kdf.eapolMic kck 0 raw) else raw
+                    let eth = Array.concat [ ap.Bssid; staMac; [| 0x88uy; 0x8Euy |]; raw ]
+                    port.Transmit(Data.to80211 eth ap.Bssid true None 2, txReq) |> ignore
+                    clock.Advance 50_000_000L
+                rxFrames.Clear()
+                sendEapol { Info = KeyInfo.PAIRWISE ||| KeyInfo.MIC; KeyLen = 0; Replay = m1.Replay
+                            Nonce = snonce; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                            Mic = Array.zeroCreate 16; Data = ownRsne }
+                match rxFrames |> Seq.choose (fun r ->
+                    let f = Frame r
+                    if f.IsData && not f.Protected && f.Bytes.Length >= f.HdrLen + 8 && f.Bytes.[f.HdrLen + 6] = 0x88uy && f.Bytes.[f.HdrLen + 7] = 0x8Euy then
+                        Eapol.parse 16 f.Bytes.[f.HdrLen + 8 ..]
+                    else None) |> Seq.tryLast with
+                | Some m3 ->
+                    sendEapol { Info = KeyInfo.PAIRWISE ||| KeyInfo.MIC ||| KeyInfo.SECURE; KeyLen = 0; Replay = m3.Replay
+                                Nonce = Array.zeroCreate 32; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                                Mic = Array.zeroCreate 16; Data = [||] }
+                | None -> ()
+            | None -> ()
+        else
+            sendMgmt Fc.AUTH (Mgmt.auth 0 1 0 [||])
+            let assocBody =
+                Array.concat [
+                    [| 0x01uy; 0x04uy; 0x0Auy; 0x00uy |]
+                    Ie.make Ie.SSID (Text.Encoding.UTF8.GetBytes ssid)
+                    Ie.make Ie.SUPP_RATES [| 0x8Cuy; 0x12uy; 0x98uy; 0x24uy |]
+                ]
+            sendMgmt Fc.ASSOC_REQ assocBody
+
+        let checkDisassocUnprot (cmd: string) (expectedReason: int) =
+            let logStart = logs.Count
+            rxFrames.Clear()
+            let ctlRes = env.Control cmd
+            clock.Advance 5_000_000L
+            let frames = rxFrames |> Seq.filter (fun r -> r.Length >= 26 && r.[0] = Fc.DISASSOC) |> List.ofSeq
+            let newLogs = logs |> Seq.skip logStart |> List.ofSeq
+            match ctlRes, frames with
+            | "ok", [ f ] ->
+                f.Length = 26 &&
+                (f.[1] &&& Fc.PROTECTED) = 0uy &&
+                eqBytes f.[4..9] staMac &&
+                eqBytes f.[10..15] ap.Bssid &&
+                eqBytes f.[16..21] ap.Bssid &&
+                Le.u16 f 24 = expectedReason &&
+                newLogs |> List.exists (fun m -> m.Contains($"fault-inject: unprotected disassoc reason={expectedReason} to {Mac.str staMac} (pmf={usePmf})"))
+            | _ -> false
+
+        let assocOk = ap.Stations.Length = 1 && ap.Stations.[0].State >= 2
+        let txOk = checkDisassocUnprot "disassoc-unprot" 8
+        let afterOk =
+            if usePmf then
+                let txCustomOk = checkDisassocUnprot $"ap {ssid} disassoc-unprot 3" 3
+                txCustomOk && ap.Stations.Length = 1 && ap.Stations.[0].State >= 3 && not (isNull ap.Stations.[0].Tk) && ap.Ipn = 0UL
+            else
+                ap.Stations.Length = 1 && ap.Stations.[0].State = 1 && isNull ap.Stations.[0].Tk &&
+                env.Control "disassoc-unprot" = "no associated STA"
+        env.Aps |> Seq.iter (fun a -> a.Stop())
+        idleOk && assocOk && txOk && afterOk, $"idle={idleOk} assoc={assocOk} tx={txOk} after={afterOk}"
+
+    let unprotPmfOk, unprotPmfMsg = runDisassocUnprot "pmf" true "fsc-unprot-pmf" "02:f5:c0:00:00:15" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x15uy |]
+    let unprotOpenOk, unprotOpenMsg = runDisassocUnprot "open" false "fsc-unprot-open" "02:f5:c0:00:00:16" [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x01uy; 0x16uy |]
+    check "ap-disassoc-unprot-control"
+        (unprotPmfOk && unprotOpenOk && iwlDisUnprotCtlOk && mtDisUnprotCtlOk)
+        $"pmf=({unprotPmfMsg}) open=({unprotOpenMsg}) iwlCtl={iwlDisUnprotCtlOk} mtCtl={mtDisUnprotCtlOk}"
 
 let private testRadioBcastMgmtDelivery (tmp: string) (checkName: string) (subtype: byte) (reason: int) =
     let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
