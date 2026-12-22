@@ -6415,6 +6415,355 @@ let private testWpaKeyDerivCryptoReturnChecksAndSourceSync () =
             (countsAndNoIgnore && confirmOk && peerCommitOk && peerConfirmOk && derivePtkOk && m1Ok && startOk)
             $"counts={countsAndNoIgnore}(h={hmacLines.Length},k={kdfLines.Length},p={prfLines.Length},pb={pbkLines.Length}) c={confirmOk} pc={peerCommitOk} pconf={peerConfirmOk} dptk={derivePtkOk} m1={m1Ok} start={startOk}"
 
+let private testWpaSaeEcReturnChecksAndDoneGate () =
+    let isZeroRange (buf: byte[]) (off: int) (len: int) =
+        let mutable z = true
+        for i in off .. off + len - 1 do
+            if buf.[i] <> 0uy then z <- false
+        z
+
+    // Deterministic model mirroring os/wpa.fs wpRandScalar, wpSaeCommit, wpOnSae.
+    let tmp = Array.zeroCreate<byte> 1024
+    let tmp2 = Array.zeroCreate<byte> 1024
+    let pwe = Array.zeroCreate<byte> 64
+    let rand = Array.zeroCreate<byte> 32
+    let mask = Array.zeroCreate<byte> 32
+    let scalar = Array.zeroCreate<byte> 32
+    let elem = Array.zeroCreate<byte> 64
+    let frameBuf = Array.zeroCreate<byte> 2048
+
+    let mutable doneFlag = 0
+    let mutable saeState = 0
+    let mutable sendConfirm = 0
+    let mutable h2e = 0
+    let mutable saeTxCount = 0
+    let mutable saeDoneCount = 0
+    let mutable saeDoneStatus = -1
+    let mutable reduceCalls = 0
+    let mutable scalarCheckCalls = 0
+    let mutable mulCalls = 0
+    let mutable negCalls = 0
+    let mutable antiClogCalls = 0
+    let mutable peerCommitCalls = 0
+    let mutable peerConfirmCalls = 0
+
+    let mutable randRcQueue = Queue<int>()
+    let mutable reduceRcQueue = Queue<int>()
+    let mutable scalarCheckRcQueue = Queue<int>()
+    let mutable nextSaePtRc = 1
+    let mutable nextSaePweRc = 1
+    let mutable nextMulRc = 1
+
+    let reset () =
+        Array.Clear(tmp, 0, tmp.Length)
+        Array.Clear(tmp2, 0, tmp2.Length)
+        Array.Clear(pwe, 0, pwe.Length)
+        Array.Clear(rand, 0, rand.Length)
+        Array.Clear(mask, 0, mask.Length)
+        Array.Clear(scalar, 0, scalar.Length)
+        Array.Clear(elem, 0, elem.Length)
+        Array.Clear(frameBuf, 0, frameBuf.Length)
+        doneFlag <- 0
+        saeState <- 0
+        sendConfirm <- 0
+        h2e <- 0
+        saeTxCount <- 0
+        saeDoneCount <- 0
+        saeDoneStatus <- -1
+        reduceCalls <- 0
+        scalarCheckCalls <- 0
+        mulCalls <- 0
+        negCalls <- 0
+        antiClogCalls <- 0
+        peerCommitCalls <- 0
+        peerConfirmCalls <- 0
+        randRcQueue <- Queue<int>()
+        reduceRcQueue <- Queue<int>()
+        scalarCheckRcQueue <- Queue<int>()
+        nextSaePtRc <- 1
+        nextSaePweRc <- 1
+        nextMulRc <- 1
+
+    let wpFinish (status: int) =
+        doneFlag <- 1
+        if status <> 0 && saeState < 3 then
+            saeDoneCount <- saeDoneCount + 1
+            saeDoneStatus <- status
+
+    let simRandFill (dst: byte[]) (len: int) =
+        let rc = if randRcQueue.Count > 0 then randRcQueue.Dequeue() else 1
+        Array.fill dst 0 len 0xA5uy
+        rc
+
+    let simReduce (outBuf: byte[]) (inBuf: byte[]) =
+        reduceCalls <- reduceCalls + 1
+        let rc = if reduceRcQueue.Count > 0 then reduceRcQueue.Dequeue() else 1
+        Array.blit inBuf 0 outBuf 0 32
+        rc
+
+    let simScalarCheck () =
+        scalarCheckCalls <- scalarCheckCalls + 1
+        if scalarCheckRcQueue.Count > 0 then scalarCheckRcQueue.Dequeue() else 1
+
+    let wpRandScalar (outBuf: byte[]) =
+        let mutable ok = 0
+        while ok = 0 do
+            if simRandFill tmp2 48 = 0 || simReduce outBuf tmp2 <> 1 then
+                Array.fill tmp2 0 48 0uy
+                Array.fill outBuf 0 32 0uy
+                ok <- -1
+            else
+                Array.fill tmp2 0 48 0uy
+                ok <- (if simScalarCheck () = 1 then 1 else 0)
+                if ok = 0 then Array.fill outBuf 0 32 0uy
+        ok
+
+    let wpSaeCommit () =
+        let ok =
+            if h2e = 1 then
+                Array.fill tmp 0 64 0x5Auy
+                if nextSaePtRc = 0 then
+                    Array.fill tmp 0 64 0uy
+                    0
+                else
+                    Array.fill pwe 0 64 0x6Buy
+                    Array.fill tmp 0 64 0uy
+                    nextSaePweRc
+            else
+                Array.fill pwe 0 64 0x6Buy
+                nextSaePweRc
+        if ok = 0 then
+            Array.fill pwe 0 64 0uy
+            wpFinish 1
+        else
+            let mutable good = 0
+            while good = 0 do
+                if wpRandScalar rand < 0 || wpRandScalar mask < 0 then good <- -1
+                else
+                    Array.fill scalar 0 32 0x7Cuy
+                    good <- simScalarCheck ()
+            if good < 0 then
+                Array.fill rand 0 32 0uy
+                Array.fill mask 0 32 0uy
+                Array.fill scalar 0 32 0uy
+                Array.fill pwe 0 64 0uy
+                wpFinish 1
+            else
+                mulCalls <- mulCalls + 1
+                Array.fill tmp 0 64 0x8Duy
+                if nextMulRc = 1 then
+                    negCalls <- negCalls + 1
+                    Array.fill elem 0 64 0x9Euy
+                    Array.fill tmp 0 64 0uy
+                    frameBuf.[0] <- 19uy
+                    frameBuf.[1] <- 0uy
+                    Array.blit scalar 0 frameBuf 2 32
+                    Array.blit elem 0 frameBuf 34 64
+                    sendConfirm <- 0
+                    saeState <- 1
+                    saeTxCount <- saeTxCount + 1
+                else
+                    Array.fill tmp 0 64 0uy
+                    Array.fill elem 0 64 0uy
+                    Array.fill scalar 0 32 0uy
+                    Array.fill mask 0 32 0uy
+                    Array.fill rand 0 32 0uy
+                    Array.fill pwe 0 64 0uy
+                    wpFinish 1
+
+    let wpOnSae (seqNum: int) (status: int) (len: int) =
+        if doneFlag = 0 then
+            if len >= 0 && len <= 256 then
+                if status = 76 then
+                    if seqNum = 1 && saeState = 1 then antiClogCalls <- antiClogCalls + 1
+                elif status <> 0 && status <> 126 then
+                    if (seqNum = 1 && saeState = 1) || (seqNum = 2 && saeState = 2) then
+                        saeDoneCount <- saeDoneCount + 1
+                        saeDoneStatus <- status
+                else
+                    let commitStatus = if h2e = 1 then 126 else 0
+                    if seqNum = 1 && saeState = 1 && status = commitStatus then peerCommitCalls <- peerCommitCalls + 1
+                    elif seqNum = 2 && saeState = 2 && status = 0 then peerConfirmCalls <- peerConfirmCalls + 1
+
+    // 1. wpRandScalar checks (happy, retry, rand=0, reduce=0, reduce=2).
+    reset ()
+    let rsOk = wpRandScalar rand = 1 && not (isZeroRange rand 0 32) && isZeroRange tmp2 0 48 && reduceCalls = 1 && scalarCheckCalls = 1
+
+    reset ()
+    scalarCheckRcQueue.Enqueue 0
+    scalarCheckRcQueue.Enqueue 1
+    let rsRetry = wpRandScalar rand = 1 && not (isZeroRange rand 0 32) && isZeroRange tmp2 0 48 && reduceCalls = 2 && scalarCheckCalls = 2
+
+    reset ()
+    Array.fill rand 0 32 0xEEuy
+    randRcQueue.Enqueue 0
+    let rsRandFail = wpRandScalar rand = -1 && isZeroRange rand 0 32 && isZeroRange tmp2 0 48 && reduceCalls = 0 && scalarCheckCalls = 0
+
+    reset ()
+    Array.fill rand 0 32 0xDDuy
+    reduceRcQueue.Enqueue 0
+    let rsRed0 = wpRandScalar rand = -1 && isZeroRange rand 0 32 && isZeroRange tmp2 0 48 && reduceCalls = 1 && scalarCheckCalls = 0
+
+    reset ()
+    Array.fill rand 0 32 0xCCuy
+    reduceRcQueue.Enqueue 2
+    let rsRed2 = wpRandScalar rand = -1 && isZeroRange rand 0 32 && isZeroRange tmp2 0 48 && reduceCalls = 1 && scalarCheckCalls = 0
+
+    // 2. wpSaeCommit checks (HnP ok, H2E ok, H2E pt=0, reduce fail on rand/mask, mul=0/2).
+    reset ()
+    wpSaeCommit ()
+    let scHnpOk =
+        doneFlag = 0 && saeState = 1 && sendConfirm = 0 && saeTxCount = 1 && saeDoneCount = 0 &&
+        mulCalls = 1 && negCalls = 1 && isZeroRange tmp 0 64 && isZeroRange tmp2 0 48 &&
+        frameBuf.[0] = 19uy && not (isZeroRange frameBuf 2 96)
+
+    reset ()
+    h2e <- 1
+    wpSaeCommit ()
+    let scH2eOk =
+        doneFlag = 0 && saeState = 1 && saeTxCount = 1 && saeDoneCount = 0 &&
+        mulCalls = 1 && negCalls = 1 && isZeroRange tmp 0 64 && isZeroRange tmp2 0 48
+
+    reset ()
+    h2e <- 1
+    nextSaePtRc <- 0
+    wpSaeCommit ()
+    let scH2ePtFail =
+        doneFlag = 1 && saeState = 0 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        isZeroRange tmp 0 64 && isZeroRange pwe 0 64
+
+    reset ()
+    reduceRcQueue.Enqueue 0
+    wpSaeCommit ()
+    let scRedRandFail =
+        doneFlag = 1 && saeState = 0 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        mulCalls = 0 && negCalls = 0 &&
+        isZeroRange rand 0 32 && isZeroRange mask 0 32 && isZeroRange scalar 0 32 &&
+        isZeroRange pwe 0 64 && isZeroRange tmp2 0 48
+
+    reset ()
+    reduceRcQueue.Enqueue 1 // wpRand ok
+    reduceRcQueue.Enqueue 0 // wpMask fail
+    wpSaeCommit ()
+    let scRedMaskFail =
+        doneFlag = 1 && saeState = 0 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        mulCalls = 0 && negCalls = 0 &&
+        isZeroRange rand 0 32 && isZeroRange mask 0 32 && isZeroRange scalar 0 32 &&
+        isZeroRange pwe 0 64 && isZeroRange tmp2 0 48
+
+    reset ()
+    nextMulRc <- 0
+    wpSaeCommit ()
+    let scMul0 =
+        doneFlag = 1 && saeState = 0 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        mulCalls = 1 && negCalls = 0 &&
+        isZeroRange tmp 0 64 && isZeroRange elem 0 64 && isZeroRange scalar 0 32 &&
+        isZeroRange mask 0 32 && isZeroRange rand 0 32 && isZeroRange pwe 0 64 &&
+        isZeroRange frameBuf 0 98
+
+    reset ()
+    nextMulRc <- 2
+    wpSaeCommit ()
+    let scMul2 =
+        doneFlag = 1 && saeState = 0 && saeTxCount = 0 && saeDoneCount = 1 && saeDoneStatus = 1 &&
+        mulCalls = 1 && negCalls = 0 &&
+        isZeroRange tmp 0 64 && isZeroRange elem 0 64 && isZeroRange scalar 0 32 &&
+        isZeroRange mask 0 32 && isZeroRange rand 0 32 && isZeroRange pwe 0 64
+
+    // 3. wpOnSae Done=0 gate (fatal commit failure, fatal peer-commit failure, completed, live controls).
+    reset ()
+    nextMulRc <- 0
+    wpSaeCommit () // done=1, saeState=0, saeDoneCount=1
+    wpOnSae 1 0 98
+    wpOnSae 1 76 16
+    wpOnSae 1 15 0
+    let gateAfterCommitFail = doneFlag = 1 && saeDoneCount = 1 && peerCommitCalls = 0 && antiClogCalls = 0
+
+    reset ()
+    saeState <- 1
+    wpFinish 1 // simulate fatal SAE key derivation/confirm failure while SaeState=1
+    wpOnSae 1 0 98
+    wpOnSae 1 76 16
+    wpOnSae 1 15 0
+    let gateAfterPeerCommitFail = doneFlag = 1 && saeDoneCount = 1 && peerCommitCalls = 0 && antiClogCalls = 0 && saeTxCount = 0
+
+    reset ()
+    saeState <- 2
+    doneFlag <- 1
+    wpOnSae 2 0 34
+    wpOnSae 2 15 0
+    let gateAfterDoneSae2 = peerConfirmCalls = 0 && saeDoneCount = 0
+
+    reset ()
+    saeState <- 1
+    wpOnSae 1 0 98
+    wpOnSae 1 76 16
+    wpOnSae 1 15 0
+    saeState <- 2
+    wpOnSae 2 0 34
+    let gateLiveControls = peerCommitCalls = 1 && antiClogCalls = 1 && saeDoneCount = 1 && saeDoneStatus = 15 && peerConfirmCalls = 1
+
+    check "wpa-sae-ec-return-checks-and-done-gate-behavior"
+        (rsOk && rsRetry && rsRandFail && rsRed0 && rsRed2 &&
+         scHnpOk && scH2eOk && scH2ePtFail && scRedRandFail && scRedMaskFail && scMul0 && scMul2 &&
+         gateAfterCommitFail && gateAfterPeerCommitFail && gateAfterDoneSae2 && gateLiveControls)
+        $"rs={rsOk}/{rsRetry}/{rsRandFail}/{rsRed0}/{rsRed2} sc={scHnpOk}/{scH2eOk}/{scH2ePtFail}/{scRedRandFail}/{scRedMaskFail}/{scMul0}/{scMul2} gate={gateAfterCommitFail}/{gateAfterPeerCommitFail}/{gateAfterDoneSae2}/{gateLiveControls}"
+
+    // Source-sync guard against os/wpa.fs.
+    let rec findRepoRoot (dir: string) =
+        if String.IsNullOrEmpty dir then None
+        elif File.Exists (Path.Combine(dir, "os", "wpa.fs")) then Some dir
+        else
+            let parent = Directory.GetParent dir
+            if isNull parent then None else findRepoRoot parent.FullName
+    let rootOpt =
+        findRepoRoot Environment.CurrentDirectory
+        |> Option.orElseWith (fun () -> findRepoRoot AppContext.BaseDirectory)
+    match rootOpt with
+    | None ->
+        check "wpa-sae-ec-and-done-gate-source-sync" false "could not locate os/wpa.fs"
+    | Some root ->
+        let src = File.ReadAllText (Path.Combine(root, "os", "wpa.fs"))
+        let noIgnoreRegex =
+            not (System.Text.RegularExpressions.Regex.IsMatch(src, @"(cryptoP256ReduceK|cryptoP256MulK)[^\n;]*(\r?\n\s*)?\|>\s*ignore"))
+        let lines = src.Replace("\r\n", "\n").Split('\n')
+        let redLines = lines |> Array.filter (fun l -> l.Contains("cryptoP256ReduceK"))
+        let mulLines = lines |> Array.filter (fun l -> l.Contains("cryptoP256MulK"))
+        let countsAndNoIgnore =
+            noIgnoreRegex &&
+            redLines.Length = 1 && (redLines |> Array.forall (fun l -> not (l.Contains("ignore")))) &&
+            mulLines.Length = 3 && (mulLines |> Array.forall (fun l -> not (l.Contains("ignore"))))
+        let sliceFn (startTok: string) (endTok: string) =
+            let s = src.IndexOf(startTok, StringComparison.Ordinal)
+            let e = if s >= 0 then src.IndexOf(endTok, s, StringComparison.Ordinal) else -1
+            if s >= 0 && e > s then src.Substring(s, e - s) else ""
+        let randScalarBody = sliceFn "let wpRandScalar " "let wpSaeCommit "
+        let saeCommitBody = sliceFn "let wpSaeCommit " "let wpConfirm "
+        let onSaeBody = sliceFn "let wpOnSae " "// ---------------------------------------------------------------- 4-way handshake"
+        let randScalarOk =
+            randScalarBody.Contains("cryptoP256ReduceK out tmp 48<bytes> 1 <> 1") &&
+            randScalarBody.Contains("kZero tmp 48<bytes>") &&
+            randScalarBody.Contains("kZero out 32<bytes>") &&
+            randScalarBody.Contains("ok <- -1")
+        let saeCommitOk =
+            saeCommitBody.Contains("kZero pt 64<bytes>") &&
+            saeCommitBody.Contains("kZero (wpA state0 wpPwe) 64<bytes>") &&
+            saeCommitBody.Contains("if good < 0 then") &&
+            saeCommitBody.Contains("cryptoP256MulK t (wpA state0 wpMask) (wpA state0 wpPwe) = 1") &&
+            saeCommitBody.Contains("kZero t 64<bytes>") &&
+            saeCommitBody.Contains("kZero (wpA state0 wpElem) 64<bytes>") &&
+            saeCommitBody.Contains("kZero (wpA state0 wpScalar) 32<bytes>") &&
+            saeCommitBody.Contains("kZero (wpA state0 wpMask) 32<bytes>") &&
+            saeCommitBody.Contains("kZero (wpA state0 wpRand) 32<bytes>") &&
+            saeCommitBody.Contains("wpFinish state0 1")
+        let onSaeOk =
+            System.Text.RegularExpressions.Regex.IsMatch(
+                onSaeBody,
+                @"^let wpOnSae \(state0: WpaState\) \(h: int\) =\r?\n\s+if state0\.Done = 0 then\r?\n")
+        check "wpa-sae-ec-and-done-gate-source-sync"
+            (countsAndNoIgnore && randScalarOk && saeCommitOk && onSaeOk)
+            $"counts={countsAndNoIgnore}(r={redLines.Length},m={mulLines.Length}) rs={randScalarOk} sc={saeCommitOk} onSae={onSaeOk}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -6469,6 +6818,7 @@ let main _ =
         testWlVerifyGroupMgmtBipCmacParityAndSourceSync ()
         testWpaAesCryptoReturnChecksAndSourceSync ()
         testWpaKeyDerivCryptoReturnChecksAndSourceSync ()
+        testWpaSaeEcReturnChecksAndDoneGate ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed
