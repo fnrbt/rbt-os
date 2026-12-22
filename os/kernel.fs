@@ -1156,21 +1156,33 @@ if palProbe then
         elif pgSize = -1<bytes> then fwBootObject "opt/fsc/pal-guest" (16384 * 4096)
         else noFrozenBuf
     let palSize = if palElf <> noFrozenBuf then bufFrozenLength palElf * 1<bytes> else 0<bytes>
+    let struct (ppPkg, ppSize) = fwBootPages "opt/fsc/pal-pkg" 8192<pages>
+    let palPkg =
+        if ppPkg <> noFrozenBuf then ppPkg
+        elif ppSize = -1<bytes> then fwBootObject "opt/fsc/pal-pkg" (8192 * 4096)
+        else noFrozenBuf
+    let palPkgSize = if palPkg <> noFrozenBuf then bufFrozenLength palPkg * 1<bytes> else 0<bytes>
     let doneRing = ringCreate 1
-    let palWorker (gate, elf, size, ring) =
+    let palWorker (gate, elf, size, pkg, pkgSize, ring) =
         if elf <> noFrozenBuf then bufFrozenTake elf |> ignore
-        PalProbe.run gate elf size
+        if pkg <> noFrozenBuf then bufFrozenTake pkg |> ignore
+        PalProbe.runWithPkg gate elf size pkg pkgSize
         ringTryWriteWake ring 1 |> ignore
     let palAbort child =
         if palElf <> noFrozenBuf then bufFrozenReclaim palElf child
+        if palPkg <> noFrozenBuf then bufFrozenReclaim palPkg child
         endpointAbort child
     let palPid =
         spawnWithWiring "pal-probe" 0 (heapSize 134217728L<bytes>) 131072L<bytes>
             (fun child ->
                 if palElf <> noFrozenBuf && not (bufFrozenShare palElf child) then None
-                else Some (userBoot.Gate, palElf, palSize, doneRing))
+                elif palPkg <> noFrozenBuf && not (bufFrozenShare palPkg child) then
+                    if palElf <> noFrozenBuf then bufFrozenReclaim palElf child
+                    None
+                else Some (userBoot.Gate, palElf, palSize, palPkg, palPkgSize, doneRing))
             palWorker palAbort
     if palElf <> noFrozenBuf then bufFrozenRelease palElf
+    if palPkg <> noFrozenBuf then bufFrozenRelease palPkg
     if int64 palPid <> 0L then
         sync (Recv doneRing) |> ignore
     else

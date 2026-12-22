@@ -129,9 +129,29 @@ let private runtimeMainStackPages = 128     // 512 KiB writable main stack (runt
 [<Literal>]
 let private runtimeHeapPoolPages = 16384    // 64 MiB anonymous RW/RO/NoAccess pool (runtime)
 [<Literal>]
-let private runtimeDualHeadroomPages = 256  // 1 MiB dynamic DualCodeWx headroom (runtime)
+let private runtimeDualHeadroomPages = 2048 // 8 MiB dynamic DualCodeWx headroom (runtime)
 [<Literal>]
-let private maxDualRegions = 16     // bounded DualCodeWx/CodeRx tracking table
+let private maxDualRegions = 64     // bounded DualCodeWx/CodeRx tracking table
+[<Literal>]
+let private soSlotCount = 8         // contiguous RX+RW slots for -fPIC -shared .so files (runtime)
+[<Literal>]
+let private soSlotStride = 0x00400000L // 4 MiB per slot
+[<Literal>]
+let private soSlotRxBytes = 0x003C0000L // 3.75 MiB (960 pages) DualCodeWx RX half
+[<Literal>]
+let private soSlotRxPages = 960
+[<Literal>]
+let private soSlotRwPages = 64      // 256 KiB PrivateRwNx RW half per slot
+[<Literal>]
+let private maxRpkAssets = 64
+[<Literal>]
+let private maxRpkBytes = 33554432  // 32 MiB cap for opt/fsc/pal-pkg RPK1 bundle
+[<Literal>]
+let private pkgIndexHashHi = 0x52504B3149445831L // "RPK1IDX1"
+[<Literal>]
+let private pkgIndexHashLo = 1L
+[<Literal>]
+let private runtimeMaxAssetReadBytes = 8388608L // 8 MiB single-read cap (runtime)
 [<Literal>]
 let private dualStateFree = 0
 [<Literal>]
@@ -651,10 +671,172 @@ let private readFwStringTrimmed (name: string) (maxLen: int) : string =
             pageFreeK tmp
             s
 
-let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
+type private RuntimePkgInfo = {
+    Grant: Packages.ClosureGrant
+    PackageName: string
+    Catalog: byte[]
+    Paths: string[]
+    HashHis: int64[]
+    HashLos: int64[]
+    Sizes: int64[]
+}
+
+let private buildPkgCatalog (paths: string[]) (his: int64[]) (los: int64[]) (sizes: int64[]) : byte[] =
+    let count = paths.Length
+    let mutable total = 8
+    let mutable i = 0
+    while i < count do
+        total <- total + 4 + paths.[i].Length + 24
+        i <- i + 1
+    let out = Array.zeroCreate<byte> total
+    out.[0] <- 0x52uy // 'R'
+    out.[1] <- 0x50uy // 'P'
+    out.[2] <- 0x4Buy // 'K'
+    out.[3] <- 0x49uy // 'I'
+    putU32LE out 4 (int64 count)
+    let mutable pos = 8
+    let mutable j = 0
+    while j < count do
+        let p = paths.[j]
+        putU32LE out pos (int64 p.Length)
+        pos <- pos + 4
+        let mutable k = 0
+        while k < p.Length do
+            out.[pos + k] <- byte (int p.[k])
+            k <- k + 1
+        pos <- pos + p.Length
+        putI64LE out pos his.[j]
+        putI64LE out (pos + 8) los.[j]
+        putI64LE out (pos + 16) sizes.[j]
+        pos <- pos + 24
+        j <- j + 1
+    out
+
+// Parse an RPK1 multi-asset bundle and content-address every asset into a RAM-backed
+// Packages/1 store under package "pal-runtime" (UntrustedArtifact).
+let private provisionRuntimePackage (rpk: byte[]) : Result<RuntimePkgInfo, string> =
+    if rpk.Length < 8 || rpk.Length > maxRpkBytes then
+        Error "RPK1 bundle size out of bounds"
+    elif rpk.[0] <> 0x52uy || rpk.[1] <> 0x50uy || rpk.[2] <> 0x4Buy || rpk.[3] <> 0x31uy then
+        Error "RPK1 bad magic"
+    else
+        let countU = getU32LE rpk 4
+        if countU = 0u || countU > uint32 maxRpkAssets then
+            Error "RPK1 invalid asset count"
+        else
+            let count = int countU
+            let paths = Array.zeroCreate<string> count
+            let datas = Array.zeroCreate<byte[]> count
+            let mutable pos = 8
+            let mutable errMsg : string option = None
+            let mutable i = 0
+            while i < count && errMsg.IsNone do
+                if pos > rpk.Length - 4 then
+                    errMsg <- Some "RPK1 truncated nameLen"
+                else
+                    let nameLenU = getU32LE rpk pos
+                    pos <- pos + 4
+                    if nameLenU = 0u || nameLenU > uint32 maxVfsPathBytes || int nameLenU > rpk.Length - pos then
+                        errMsg <- Some "RPK1 invalid asset name length"
+                    else
+                        let nameLen = int nameLenU
+                        let nameBuf = Array.zeroCreate<byte> nameLen
+                        let mutable ni = 0
+                        while ni < nameLen do
+                            nameBuf.[ni] <- rpk.[pos + ni]
+                            ni <- ni + 1
+                        pos <- pos + nameLen
+                        let vErr = validateVfsPathBytes nameBuf nameLen false
+                        if vErr <> 0L then
+                            errMsg <- Some "RPK1 invalid asset path"
+                        else
+                            match bytesToAsciiString nameBuf nameLen with
+                            | None -> errMsg <- Some "RPK1 asset path decode failed"
+                            | Some pathStr ->
+                                if pos > rpk.Length - 4 then
+                                    errMsg <- Some "RPK1 truncated dataLen"
+                                else
+                                    let dataLenU = getU32LE rpk pos
+                                    pos <- pos + 4
+                                    if dataLenU > uint32 maxRpkBytes || int dataLenU > rpk.Length - pos then
+                                        errMsg <- Some "RPK1 invalid asset data length"
+                                    else
+                                        let dataLen = int dataLenU
+                                        let dataBuf = Array.zeroCreate<byte> dataLen
+                                        let mutable di = 0
+                                        while di < dataLen do
+                                            dataBuf.[di] <- rpk.[pos + di]
+                                            di <- di + 1
+                                        pos <- pos + dataLen
+                                        paths.[i] <- pathStr
+                                        datas.[i] <- dataBuf
+                i <- i + 1
+            match errMsg with
+            | Some m -> Error m
+            | None when pos <> rpk.Length -> Error "RPK1 trailing bytes"
+            | None ->
+                let rawBlocks = (rpk.Length + 4095) / 4096
+                let ramBlocks = max 256 (rawBlocks * 2 + 256)
+                let ram = BlockLease.createRamBackend ramBlocks
+                match Packages.createStore ram 8 with
+                | Packages.Err _ -> Error "Packages.createStore (runtime) failed"
+                | Packages.Ok store ->
+                    match Packages.beginStage store "pal-runtime" "1.0.0" Packages.UntrustedArtifact [||] [||] with
+                    | Packages.Err _ -> Error "Packages.beginStage (runtime) failed"
+                    | Packages.Ok st ->
+                        let his = Array.zeroCreate<int64> count
+                        let los = Array.zeroCreate<int64> count
+                        let sizes = Array.zeroCreate<int64> count
+                        let mutable addErr : string option = None
+                        let mutable ai = 0
+                        while ai < count && addErr.IsNone do
+                            let data = datas.[ai]
+                            match Packages.addAsset st paths.[ai] data with
+                            | Packages.Err _ -> addErr <- Some "Packages.addAsset (runtime) failed"
+                            | Packages.Ok () ->
+                                let digest = Packages.sha256Hex data
+                                match parseHexI64 digest 0, parseHexI64 digest 16 with
+                                | Ok hi, Ok lo ->
+                                    his.[ai] <- hi
+                                    los.[ai] <- lo
+                                    sizes.[ai] <- int64 data.Length
+                                | _ -> addErr <- Some "Packages SHA-256 digest parse failed"
+                            ai <- ai + 1
+                        match addErr with
+                        | Some m -> Error m
+                        | None ->
+                            match Packages.commitStage st with
+                            | Packages.Err _ -> Error "Packages.commitStage (runtime) failed"
+                            | Packages.Ok pkgRef ->
+                                match Packages.bindProfile store "pal-profile" [| pkgRef |] with
+                                | Packages.Err _ -> Error "Packages.bindProfile (runtime) failed"
+                                | Packages.Ok _ ->
+                                    match Packages.delegateClosure store "pal-profile" with
+                                    | Packages.Err _ -> Error "Packages.delegateClosure (runtime) failed"
+                                    | Packages.Ok grant ->
+                                        let catalog = buildPkgCatalog paths his los sizes
+                                        Ok {
+                                            Grant = grant
+                                            PackageName = "pal-runtime"
+                                            Catalog = catalog
+                                            Paths = paths
+                                            HashHis = his
+                                            HashLos = los
+                                            Sizes = sizes
+                                        }
+
+let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) : unit =
     let guestMode = readFwStringTrimmed "opt/fsc/pal-guest-mode" 63
     let runtimeMode = guestMode = "runtime"
     let grantLen = bufFrozenLength elfGrant
+    let rpkBytesOpt =
+        if runtimeMode && pkgGrantBuf <> noFrozenBuf && int pkgBufSize >= 8 && bufFrozenLength pkgGrantBuf >= int pkgBufSize then
+            let b = bufFrozenBytes pkgGrantBuf (int pkgBufSize)
+            bufFrozenRelease pkgGrantBuf
+            b
+        else
+            if pkgGrantBuf <> noFrozenBuf then bufFrozenRelease pkgGrantBuf
+            None
     if elfGrant = noFrozenBuf || int elfSize < 64 || grantLen < int elfSize then
         if elfGrant <> noFrozenBuf then bufFrozenRelease elfGrant
         fail "missing or truncated opt/fsc/pal-guest ELF"
@@ -696,6 +878,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                     if runtimeMode then userWindowBase + 0x10200000L else userWindowBase + 0x2040000L
                 let dualVaBase =
                     if runtimeMode then userWindowBase + 0x14400000L else userWindowBase + 0x2100000L
+                let soArenaBase = userWindowBase + 0x15000000L
 
                 let mutable overlap = false
                 let mutable elfPages = 0
@@ -707,11 +890,33 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                        rangesOverlap s.UserVa s.Pages heapPoolVa heapPages ||
                        rangesOverlap s.UserVa s.Pages dualVaBase dualPages then
                         overlap <- true
+                    if runtimeMode then
+                        let mutable slotIdx = 0
+                        while slotIdx < soSlotCount do
+                            let sbBase = soArenaBase + int64 slotIdx * soSlotStride
+                            if rangesOverlap s.UserVa s.Pages sbBase (soSlotRxPages + soSlotRwPages) then
+                                overlap <- true
+                            slotIdx <- slotIdx + 1
                     si <- si + 1
                 if overlap then
                     fail "ELF segment overlaps probe stack, heap pool, or dual JIT window"
                 else
-                    let pkgRes = provisionTestPackage ()
+                    let runtimePkgRes : Result<RuntimePkgInfo option, string> =
+                        match rpkBytesOpt with
+                        | Some rpkBytes ->
+                            match provisionRuntimePackage rpkBytes with
+                            | Ok info -> Ok (Some info)
+                            | Error msg -> Error msg
+                        | None -> Ok None
+                    let pkgRes : Result<Packages.ClosureGrant, string> =
+                        match runtimePkgRes with
+                        | Ok (Some info) -> Ok info.Grant
+                        | Ok None -> provisionTestPackage ()
+                        | Error msg -> Error msg
+                    let runtimePkgInfo : RuntimePkgInfo option =
+                        match runtimePkgRes with
+                        | Ok opt -> opt
+                        | Error _ -> None
                     let vfsRes = provisionTestVfs runtimeMode
                     let vfsFdsLimit = if runtimeMode then runtimeMaxOpenVfsFds else maxOpenVfsFds
                     let vfsFileBytesLimit = if runtimeMode then runtimeMaxVfsByteQuota else maxVfsFileBytes
@@ -724,7 +929,14 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                         let vfsGrant = testVfs.Root
                         let vfsChildGrant = testVfs.Child
                         let vfsGrandchildGrant = testVfs.Grandchild
-                        putS "[PAL-PROBE] Packages/1 + VfsScope RAM store ready (pal-test: hello.txt, config.txt, vfsCap=3, vfsChildCap=4, vfsGcCap=5)\n"
+                        match runtimePkgInfo with
+                        | Some info ->
+                            putS "[PAL-PROBE] Packages/1 runtime RPK1 ready (assets="
+                            putd info.Paths.Length
+                            putS " pkgCap=1 vfsCap=3)\n"
+                        | None ->
+                            putS "[PAL-PROBE] Packages/1 + VfsScope RAM store ready (pal-test: hello.txt, config.txt, vfsCap=3, vfsChildCap=4, vfsGcCap=5)\n"
+                        let soRwTotalPages = if runtimeMode then soSlotCount * soSlotRwPages else 0
                         let budgetPages =
                             if runtimeMode then
                                 // Reserve page-table (PML4/PDPT/PD/PT) and state-page overhead for multi-PD mappings.
@@ -732,8 +944,9 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                 let stackPtPages = (stackPages + 511) / 512 + 1
                                 let heapPtPages = (heapPages + 511) / 512 + 1
                                 let dualPtPages = (dualPages + 511) / 512 + 1
-                                let ptAndStateOverhead = 3 + 9 + elfPtPages + stackPtPages + heapPtPages + dualPtPages
-                                elfPages + stackPages + heapPages + dualPages + ptAndStateOverhead
+                                let soArenaPtPages = soSlotCount * 4
+                                let ptAndStateOverhead = 3 + 9 + elfPtPages + stackPtPages + heapPtPages + dualPtPages + soArenaPtPages
+                                elfPages + stackPages + heapPages + dualPages + soSlotRxPages * 2 + soRwTotalPages + ptAndStateOverhead
                             else
                                 elfPages + stackPages + heapPages + dualPages
                         let root = createRootWithThreads budgetPages 1 8
@@ -742,7 +955,8 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                             revokeDomain root
                             failCode "bindGate failed" (mapSandboxErr e)
                         | Ok () ->
-                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 2)
+                            let extraSoSegs = if runtimeMode then soSlotCount else 0
+                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 2 + extraSoSegs)
                             let mutable ai = 0
                             while ai < elfSegs.Length do
                                 allSegs.[ai] <- elfSegs.[ai]
@@ -759,17 +973,40 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                 Kind = PrivateRwNx
                                 InitialBytes = None
                             }
+                            if runtimeMode then
+                                let mutable soIdx = 0
+                                while soIdx < soSlotCount do
+                                    let rwVa = soArenaBase + int64 soIdx * soSlotStride + soSlotRxBytes
+                                    allSegs.[elfSegs.Length + 2 + soIdx] <- {
+                                        UserVa = rwVa
+                                        Pages = soSlotRwPages
+                                        Kind = PrivateRwNx
+                                        InitialBytes = None
+                                    }
+                                    soIdx <- soIdx + 1
                             match spawn root allSegs entryVa mainStackVa with
                             | Error e ->
                                 revokeDomain root
                                 failCode "UmSandbox.spawn failed" (mapSandboxErr e)
                             | Ok sb ->
-                                // Keep heap pool NoAccess until guest allocates via SYS_ALLOC_PAGES.
-                                match protectPages sb heapPoolVa heapPages NoAccess with
-                                | Error e ->
+                                // Keep heap pool (and runtime soArena RW halves) NoAccess until allocated.
+                                let mutable initProtErr : SandboxError option =
+                                    match protectPages sb heapPoolVa heapPages NoAccess with
+                                    | Error e -> Some e
+                                    | Ok () -> None
+                                if runtimeMode && initProtErr.IsNone then
+                                    let mutable soIdx = 0
+                                    while soIdx < soSlotCount && initProtErr.IsNone do
+                                        let rwVa = soArenaBase + int64 soIdx * soSlotStride + soSlotRxBytes
+                                        match protectPages sb rwVa soSlotRwPages NoAccess with
+                                        | Error e -> initProtErr <- Some e
+                                        | Ok () -> ()
+                                        soIdx <- soIdx + 1
+                                match initProtErr with
+                                | Some e ->
                                     revokeDomain root
                                     failCode "initial heap pool NoAccess failed" (mapSandboxErr e)
-                                | Ok () ->
+                                | None ->
                                     match spawnThread sb entryVa mainStackTop pkgCapHandle with
                                     | Error e ->
                                         revokeDomain root
@@ -824,6 +1061,9 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let poolPerms = Array.create heapPages protNoAccess
                                         let poolEverExec = Array.zeroCreate<bool> heapPages
                                         let mutable poolPagesUsed = 0
+                                        let soRwUsed = Array.zeroCreate<bool> (soSlotCount * soSlotRwPages)
+                                        let soRwPerms = Array.create (soSlotCount * soSlotRwPages) protNoAccess
+                                        let soRwEverExec = Array.zeroCreate<bool> (soSlotCount * soSlotRwPages)
 
                                         // Per-page 1-page-backed DualCodeWx/CodeRx pool (enables clean split/coalesce
                                         // of recycled unsealed ranges without ever touching sealed CodeRx pages).
@@ -839,6 +1079,8 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let dualStarts = Array.create maxDualRegions -1
                                         let dualPageCounts = Array.zeroCreate<int> maxDualRegions
                                         let dualStates = Array.create maxDualRegions dualStateFree
+                                        let dualDirectRids = Array.create maxDualRegions -1
+                                        let dualDirectVas = Array.zeroCreate<int64> maxDualRegions
                                         let mutable nextDualLogicalId = 1
                                         let mutable dualPagesCommitted = 0
                                         let mutable dualPagesActive = 0
@@ -921,6 +1163,35 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                 i <- i + 1
                                             found
 
+                                        let findSoRwSlot (va: int64) : struct (int * int) =
+                                            if not runtimeMode then struct (-1, -1)
+                                            else
+                                                let mutable foundSlot = -1
+                                                let mutable foundPg = -1
+                                                let mutable s = 0
+                                                while s < soSlotCount && foundSlot < 0 do
+                                                    let rwBase = soArenaBase + int64 s * soSlotStride + soSlotRxBytes
+                                                    let rwEnd = rwBase + int64 soSlotRwPages * pageBytes64
+                                                    if va >= rwBase && va < rwEnd then
+                                                        foundSlot <- s
+                                                        foundPg <- int ((va - rwBase) / pageBytes64)
+                                                    s <- s + 1
+                                                struct (foundSlot, foundPg)
+
+                                        let findSoDualSlotByVa (va: int64) : int =
+                                            if not runtimeMode then -1
+                                            else
+                                                let mutable found = -1
+                                                let mutable i = 0
+                                                while i < maxDualRegions && found < 0 do
+                                                    if dualStates.[i] <> dualStateFree && dualStarts.[i] = -2 then
+                                                        let dVa = dualDirectVas.[i]
+                                                        let dEnd = dVa + int64 dualPageCounts.[i] * pageBytes64
+                                                        if va >= dVa && va < dEnd then
+                                                            found <- i
+                                                    i <- i + 1
+                                                found
+
                                         let lookupPage (va: int64) : PageLookup =
                                             let poolEnd = heapPoolVa + int64 heapPages * pageBytes64
                                             let dualEnd = dualVaBase + int64 dualPages * pageBytes64
@@ -935,22 +1206,32 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                     let isSealed = dualPoolStates.[pg] = dualStateSealed
                                                     { Kind = 2; Perm = dualPoolPerms.[pg]; EverExec = isSealed; Slot = pg; PageOff = pg }
                                             else
-                                                let mutable found = notFoundPage
-                                                let mutable i = 0
-                                                while i < staticCount && found.Kind = 0 do
-                                                    let sVa = staticVas.[i]
-                                                    let sEnd = sVa + int64 staticPages.[i] * pageBytes64
-                                                    if va >= sVa && va < sEnd then
-                                                        let pg = int ((va - sVa) / pageBytes64)
-                                                        let p =
-                                                            if trackStaticPerPage then staticPagePerms.[staticPermBase.[i] + pg]
-                                                            else staticDefaultPerms.[i]
-                                                        let e =
-                                                            if trackStaticPerPage then staticPageExec.[staticPermBase.[i] + pg]
-                                                            else staticEverExec.[i]
-                                                        found <- { Kind = 3; Perm = p; EverExec = e; Slot = i; PageOff = pg }
-                                                    i <- i + 1
-                                                found
+                                                let struct (rwSlot, rwPg) = findSoRwSlot va
+                                                if rwSlot >= 0 then
+                                                    let flat = rwSlot * soSlotRwPages + rwPg
+                                                    { Kind = 4; Perm = soRwPerms.[flat]; EverExec = soRwEverExec.[flat]; Slot = flat; PageOff = rwPg }
+                                                else
+                                                    let sd = findSoDualSlotByVa va
+                                                    if sd >= 0 then
+                                                        let isSealed = dualStates.[sd] = dualStateSealed
+                                                        { Kind = 5; Perm = protExecRead; EverExec = isSealed; Slot = sd; PageOff = int ((va - dualDirectVas.[sd]) / pageBytes64) }
+                                                    else
+                                                        let mutable found = notFoundPage
+                                                        let mutable i = 0
+                                                        while i < staticCount && found.Kind = 0 do
+                                                            let sVa = staticVas.[i]
+                                                            let sEnd = sVa + int64 staticPages.[i] * pageBytes64
+                                                            if va >= sVa && va < sEnd then
+                                                                let pg = int ((va - sVa) / pageBytes64)
+                                                                let p =
+                                                                    if trackStaticPerPage then staticPagePerms.[staticPermBase.[i] + pg]
+                                                                    else staticDefaultPerms.[i]
+                                                                let e =
+                                                                    if trackStaticPerPage then staticPageExec.[staticPermBase.[i] + pg]
+                                                                    else staticEverExec.[i]
+                                                                found <- { Kind = 3; Perm = p; EverExec = e; Slot = i; PageOff = pg }
+                                                            i <- i + 1
+                                                        found
 
                                         let isWritableUserSpan (va: int64) (byteLen: int64) : bool =
                                             if va <= 0L || byteLen <= 0L || va > maxCanonicalUserEnd - byteLen then
@@ -965,6 +1246,8 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                     if info.Kind = 0 || info.Perm <> protReadWrite then
                                                         ok <- false
                                                     elif info.Kind = 2 && dualPoolStates.[info.Slot] <> dualStateWritable then
+                                                        ok <- false
+                                                    elif info.Kind = 5 then
                                                         ok <- false
                                                     cur <- cur + pageBytes64
                                                 ok
@@ -1070,8 +1353,50 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                 cur <- cur + 1
                                             len
 
+                                        let isInSoArenaRx (va: int64) (pageCount: int) : bool =
+                                            if not runtimeMode || pageCount <= 0 || pageCount > soSlotRxPages || (va &&& 4095L) <> 0L then
+                                                false
+                                            else
+                                                let span = int64 pageCount * pageBytes64
+                                                let mutable ok = false
+                                                let mutable s = 0
+                                                while s < soSlotCount && not ok do
+                                                    let rxBase = soArenaBase + int64 s * soSlotStride
+                                                    let rxEnd = rxBase + soSlotRxBytes
+                                                    if va >= rxBase && va <= rxEnd - span then
+                                                        ok <- true
+                                                    s <- s + 1
+                                                ok
+
                                         let allocDualChecked (hintVa: int64) (pageCount: int) : Result<struct (int * int64), int64> =
-                                            if pageCount <= 0 || pageCount > dualPages then
+                                            if pageCount <= 0 || pageCount > max dualPages soSlotRxPages then
+                                                Error errInval
+                                            elif hintVa <> 0L && isInSoArenaRx hintVa pageCount then
+                                                let mutable freeSlot = -1
+                                                let mutable s = 0
+                                                while s < maxDualRegions && freeSlot < 0 do
+                                                    if dualStates.[s] = dualStateFree then
+                                                        freeSlot <- s
+                                                    s <- s + 1
+                                                if freeSlot < 0 then
+                                                    Error errNoMem
+                                                else
+                                                    match allocDualRegion sb hintVa pageCount with
+                                                    | Error e -> Error (mapSandboxErr e)
+                                                    | Ok backRid ->
+                                                        let logicalRid = nextDualLogicalId
+                                                        if nextDualLogicalId < 0x7FFFFFFE then
+                                                            nextDualLogicalId <- nextDualLogicalId + 1
+                                                        dualIds.[freeSlot] <- logicalRid
+                                                        dualStarts.[freeSlot] <- -2
+                                                        dualPageCounts.[freeSlot] <- pageCount
+                                                        dualStates.[freeSlot] <- dualStateWritable
+                                                        dualDirectRids.[freeSlot] <- backRid
+                                                        dualDirectVas.[freeSlot] <- hintVa
+                                                        dualPagesCommitted <- dualPagesCommitted + pageCount
+                                                        dualPagesActive <- dualPagesActive + pageCount
+                                                        Ok (struct (logicalRid, hintVa))
+                                            elif pageCount > dualPages then
                                                 Error errInval
                                             else
                                                 let mutable freeSlot = -1
@@ -1227,6 +1552,36 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                     sawDualCoalesced <- true
                                                                 Ok (struct (logicalRid, dualVaBase + int64 chosenStart * pageBytes64))
 
+                                        let allocSoRwAt (hintVa: int64) (pageCount: int) (perm: PagePerm) : int64 =
+                                            if not runtimeMode || perm = ExecRead || pageCount <= 0 || pageCount > soSlotRwPages || (hintVa &&& 4095L) <> 0L then
+                                                errInval
+                                            else
+                                                let struct (rwSlot, rwPg) = findSoRwSlot hintVa
+                                                if rwSlot < 0 || rwPg + pageCount > soSlotRwPages then
+                                                    errInval
+                                                else
+                                                    let baseFlat = rwSlot * soSlotRwPages + rwPg
+                                                    let mutable ok = true
+                                                    let mutable k = 0
+                                                    while k < pageCount && ok do
+                                                        if soRwUsed.[baseFlat + k] || (perm = ReadWrite && soRwEverExec.[baseFlat + k]) then
+                                                            ok <- false
+                                                        k <- k + 1
+                                                    if not ok then
+                                                        errNoMem
+                                                    else
+                                                        match protectPages sb hintVa pageCount perm with
+                                                        | Error e -> mapSandboxErr e
+                                                        | Ok () ->
+                                                            let pVal = permToProt perm
+                                                            let mutable j = 0
+                                                            while j < pageCount do
+                                                                soRwUsed.[baseFlat + j] <- true
+                                                                soRwPerms.[baseFlat + j] <- pVal
+                                                                j <- j + 1
+                                                            poolPagesUsed <- poolPagesUsed + pageCount
+                                                            hintVa
+
                                         let allocHeap (pageCount: int) (perm: PagePerm) : int64 =
                                             if pageCount <= 0 || pageCount > heapPages then
                                                 errInval
@@ -1317,58 +1672,107 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                     poolPagesUsed <- poolPagesUsed - pageCount
                                                                     0L
                                                 else
-                                                    let dualEnd = dualVaBase + int64 dualPages * pageBytes64
-                                                    if userVa < dualVaBase || userVa >= dualEnd then
-                                                        errInval
-                                                    else
-                                                        let startPg = int ((userVa - dualVaBase) / pageBytes64)
-                                                        if startPg < 0 || startPg + pageCount > dualPages then
+                                                    let struct (rwSlot, rwPg) = findSoRwSlot userVa
+                                                    if rwSlot >= 0 then
+                                                        if rwPg + pageCount > soSlotRwPages then
                                                             errInval
-                                                        elif dualPoolStates.[startPg] = dualStateSealed then
-                                                            errAcces
                                                         else
-                                                            let dSlot = findDualSlotByStartPage startPg
-                                                            if dSlot < 0 then
-                                                                errInval
-                                                            elif dualStates.[dSlot] = dualStateSealed then
-                                                                errAcces
-                                                            elif dualStates.[dSlot] <> dualStateWritable then
-                                                                errInval
-                                                            elif dualPageCounts.[dSlot] <> pageCount then
-                                                                errInval
+                                                            let baseFlat = rwSlot * soSlotRwPages + rwPg
+                                                            let mutable errCode = 0L
+                                                            let mutable k = 0
+                                                            while k < pageCount && errCode = 0L do
+                                                                if not soRwUsed.[baseFlat + k] then
+                                                                    errCode <- errInval
+                                                                elif soRwEverExec.[baseFlat + k] then
+                                                                    errCode <- errAcces
+                                                                k <- k + 1
+                                                            if errCode <> 0L then
+                                                                errCode
                                                             else
-                                                                // Scrub every 1-page kernel RW alias before recycling unsealed DualCodeWx pages.
                                                                 let mutable scrubErr = 0L
-                                                                let mutable p = 0
-                                                                while p < pageCount && scrubErr = 0L do
-                                                                    let backRid = dualPoolBackingRids.[startPg + p]
-                                                                    match writeDualCode sb backRid 0 zeroPageBuf with
-                                                                    | Ok () -> ()
-                                                                    | Error e -> scrubErr <- mapSandboxErr e
-                                                                    p <- p + 1
+                                                                let mutable s = 0
+                                                                while s < pageCount && scrubErr = 0L do
+                                                                    let pVa = userVa + int64 s * pageBytes64
+                                                                    let needTmpRw = soRwPerms.[baseFlat + s] <> protReadWrite
+                                                                    let prepOk =
+                                                                        if needTmpRw then
+                                                                            match protectPages sb pVa 1 ReadWrite with
+                                                                            | Ok () -> true
+                                                                            | Error e ->
+                                                                                scrubErr <- mapSandboxErr e
+                                                                                false
+                                                                        else true
+                                                                    if prepOk then
+                                                                        match writeGuest sb pVa zeroPageBuf 0 4096 with
+                                                                        | Ok () -> ()
+                                                                        | Error e -> scrubErr <- mapSandboxErr e
+                                                                    s <- s + 1
                                                                 if scrubErr <> 0L then
                                                                     scrubErr
                                                                 else
                                                                     match protectPages sb userVa pageCount NoAccess with
                                                                     | Error e -> mapSandboxErr e
                                                                     | Ok () ->
-                                                                        dualFreeEpoch <- dualFreeEpoch + 1
-                                                                        let ep = dualFreeEpoch
-                                                                        let mutable pg = 0
-                                                                        while pg < pageCount do
-                                                                            let idx = startPg + pg
-                                                                            dualPoolStates.[idx] <- dualStateRecycled
-                                                                            dualPoolPerms.[idx] <- protNoAccess
-                                                                            dualPoolFreeEpoch.[idx] <- ep
-                                                                            pg <- pg + 1
-                                                                        // Release logical slot so adjacent freed pages coalesce naturally.
-                                                                        dualIds.[dSlot] <- -1
-                                                                        dualStarts.[dSlot] <- -1
-                                                                        dualPageCounts.[dSlot] <- 0
-                                                                        dualStates.[dSlot] <- dualStateFree
-                                                                        dualPagesActive <- dualPagesActive - pageCount
-                                                                        dualPagesRecycled <- dualPagesRecycled + pageCount
+                                                                        let mutable j = 0
+                                                                        while j < pageCount do
+                                                                            soRwUsed.[baseFlat + j] <- false
+                                                                            soRwPerms.[baseFlat + j] <- protNoAccess
+                                                                            j <- j + 1
+                                                                        poolPagesUsed <- poolPagesUsed - pageCount
                                                                         0L
+                                                    else
+                                                        let dualEnd = dualVaBase + int64 dualPages * pageBytes64
+                                                        if userVa < dualVaBase || userVa >= dualEnd then
+                                                            errInval
+                                                        else
+                                                            let startPg = int ((userVa - dualVaBase) / pageBytes64)
+                                                            if startPg < 0 || startPg + pageCount > dualPages then
+                                                                errInval
+                                                            elif dualPoolStates.[startPg] = dualStateSealed then
+                                                                errAcces
+                                                            else
+                                                                let dSlot = findDualSlotByStartPage startPg
+                                                                if dSlot < 0 then
+                                                                    errInval
+                                                                elif dualStates.[dSlot] = dualStateSealed then
+                                                                    errAcces
+                                                                elif dualStates.[dSlot] <> dualStateWritable then
+                                                                    errInval
+                                                                elif dualPageCounts.[dSlot] <> pageCount then
+                                                                    errInval
+                                                                else
+                                                                    // Scrub every 1-page kernel RW alias before recycling unsealed DualCodeWx pages.
+                                                                    let mutable scrubErr = 0L
+                                                                    let mutable p = 0
+                                                                    while p < pageCount && scrubErr = 0L do
+                                                                        let backRid = dualPoolBackingRids.[startPg + p]
+                                                                        match writeDualCode sb backRid 0 zeroPageBuf with
+                                                                        | Ok () -> ()
+                                                                        | Error e -> scrubErr <- mapSandboxErr e
+                                                                        p <- p + 1
+                                                                    if scrubErr <> 0L then
+                                                                        scrubErr
+                                                                    else
+                                                                        match protectPages sb userVa pageCount NoAccess with
+                                                                        | Error e -> mapSandboxErr e
+                                                                        | Ok () ->
+                                                                            dualFreeEpoch <- dualFreeEpoch + 1
+                                                                            let ep = dualFreeEpoch
+                                                                            let mutable pg = 0
+                                                                            while pg < pageCount do
+                                                                                let idx = startPg + pg
+                                                                                dualPoolStates.[idx] <- dualStateRecycled
+                                                                                dualPoolPerms.[idx] <- protNoAccess
+                                                                                dualPoolFreeEpoch.[idx] <- ep
+                                                                                pg <- pg + 1
+                                                                            // Release logical slot so adjacent freed pages coalesce naturally.
+                                                                            dualIds.[dSlot] <- -1
+                                                                            dualStarts.[dSlot] <- -1
+                                                                            dualPageCounts.[dSlot] <- 0
+                                                                            dualStates.[dSlot] <- dualStateFree
+                                                                            dualPagesActive <- dualPagesActive - pageCount
+                                                                            dualPagesRecycled <- dualPagesRecycled + pageCount
+                                                                            0L
 
                                         let makeHandler (th: SandboxThread) : SyscallHandler =
                                             fun rax rdi rsi rdx r10 r8 r9 ->
@@ -1379,6 +1783,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                     | None -> errInval
                                                     | Some perm ->
                                                         if rsi <= 0L || rsi > int64 heapPages then errInval
+                                                        elif runtimeMode && rdi <> 0L then allocSoRwAt rdi (int rsi) perm
                                                         else allocHeap (int rsi) perm
                                                 elif rax = sysFreePages then
                                                     if rsi <= 0L || rsi > int64 (max heapPages dualPages) then errInval
@@ -1404,7 +1809,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                     valErr <- errInval
                                                                 elif info.Kind = 2 && dualPoolStates.[info.Slot] = dualStateRecycled then
                                                                     valErr <- errAcces
-                                                                elif perm = ReadWrite && (info.Kind = 2 || info.EverExec) then
+                                                                elif perm = ReadWrite && (info.Kind = 2 || info.Kind = 5 || info.EverExec) then
                                                                     valErr <- errAcces
                                                                 else
                                                                     if p = 0 then oldProt <- info.Perm
@@ -1449,6 +1854,10 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                                         poolEverExec.[uInfo.Slot] <- true
                                                                                 elif uInfo.Kind = 2 then
                                                                                     dualPoolPerms.[uInfo.Slot] <- newProt
+                                                                                elif uInfo.Kind = 4 then
+                                                                                    soRwPerms.[uInfo.Slot] <- newProt
+                                                                                    if perm = ExecRead then
+                                                                                        soRwEverExec.[uInfo.Slot] <- true
                                                                                 elif uInfo.Kind = 3 && trackStaticPerPage then
                                                                                     let idx = staticPermBase.[uInfo.Slot] + uInfo.PageOff
                                                                                     staticPagePerms.[idx] <- newProt
@@ -1529,65 +1938,113 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                         if slot < 0 then
                                                             errNoMem
                                                         else
-                                                            match Packages.resolve pkgGrant "pal-test" with
-                                                            | Packages.Err Packages.Revoked -> errRevoked
-                                                            | Packages.Err _ -> errNoEnt
-                                                            | Packages.Ok view ->
-                                                                match Packages.listAssets view with
+                                                            match runtimePkgInfo with
+                                                            | Some rtInfo ->
+                                                                match Packages.resolve pkgGrant rtInfo.PackageName with
                                                                 | Packages.Err Packages.Revoked -> errRevoked
                                                                 | Packages.Err _ -> errNoEnt
-                                                                | Packages.Ok assets ->
+                                                                | Packages.Ok view ->
                                                                     let mutable matchedPath = ""
                                                                     let mutable matchedData : byte[] option = None
-                                                                    let mutable revErr = false
-                                                                    let mutable ai = 0
-                                                                    while ai < assets.Length && matchedData.IsNone && not revErr do
-                                                                        let info = assets.[ai]
-                                                                        match Packages.openAsset view info.Path with
-                                                                        | Packages.Err Packages.Revoked -> revErr <- true
-                                                                        | Packages.Err _ -> ()
-                                                                        | Packages.Ok data ->
-                                                                            let digest = Packages.sha256Hex data
-                                                                            match parseHexI64 digest 0, parseHexI64 digest 16 with
-                                                                            | Ok hi, Ok lo when hi = rsi && lo = rdx ->
-                                                                                matchedPath <- info.Path
-                                                                                matchedData <- Some data
-                                                                            | _ -> ()
-                                                                        ai <- ai + 1
-                                                                    if revErr then
-                                                                        errRevoked
+                                                                    if rsi = pkgIndexHashHi && rdx = pkgIndexHashLo then
+                                                                        matchedPath <- "__index__"
+                                                                        matchedData <- Some rtInfo.Catalog
                                                                     else
-                                                                        match matchedData with
-                                                                        | None ->
-                                                                            sawPkgUnknownRejected <- true
-                                                                            errNoEnt
-                                                                        | Some data ->
-                                                                            let frozen = freezeAssetBytes data
-                                                                            if frozen = noFrozenBuf then
-                                                                                errNoMem
-                                                                            else
-                                                                                let szBuf = Array.zeroCreate<byte> 8
-                                                                                putI64LE szBuf 0 (int64 data.Length)
-                                                                                match writeGuest sb r10 szBuf 0 8 with
-                                                                                | Error e ->
-                                                                                    bufFrozenRelease frozen
-                                                                                    mapSandboxErr e
-                                                                                | Ok () ->
-                                                                                    let handle = nextAssetId
-                                                                                    if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
-                                                                                        nextAssetId <- nextAssetId + 1L
-                                                                                    assetIds.[slot] <- handle
-                                                                                    assetBufs.[slot] <- frozen
-                                                                                    if matchedPath = pkgHelloPath then
-                                                                                        sawPkgVerified <- true
-                                                                                    elif matchedPath = pkgConfigPath then
-                                                                                        sawPkgSecondAsset <- true
-                                                                                    putS "[PAL-PROBE] Packages/1 hash-matched asset opened: "
-                                                                                    putS matchedPath
-                                                                                    nl ()
-                                                                                    handle
+                                                                        let mutable ai = 0
+                                                                        while ai < rtInfo.Paths.Length && matchedData.IsNone do
+                                                                            if rtInfo.HashHis.[ai] = rsi && rtInfo.HashLos.[ai] = rdx then
+                                                                                match Packages.openAsset view rtInfo.Paths.[ai] with
+                                                                                | Packages.Ok data ->
+                                                                                    matchedPath <- rtInfo.Paths.[ai]
+                                                                                    matchedData <- Some data
+                                                                                | Packages.Err _ -> ()
+                                                                            ai <- ai + 1
+                                                                    match matchedData with
+                                                                    | None ->
+                                                                        sawPkgUnknownRejected <- true
+                                                                        errNoEnt
+                                                                    | Some data ->
+                                                                        let frozen = freezeAssetBytes data
+                                                                        if frozen = noFrozenBuf then
+                                                                            errNoMem
+                                                                        else
+                                                                            let szBuf = Array.zeroCreate<byte> 8
+                                                                            putI64LE szBuf 0 (int64 data.Length)
+                                                                            match writeGuest sb r10 szBuf 0 8 with
+                                                                            | Error e ->
+                                                                                bufFrozenRelease frozen
+                                                                                mapSandboxErr e
+                                                                            | Ok () ->
+                                                                                let handle = nextAssetId
+                                                                                if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
+                                                                                    nextAssetId <- nextAssetId + 1L
+                                                                                assetIds.[slot] <- handle
+                                                                                assetBufs.[slot] <- frozen
+                                                                                putS "[PAL-PROBE] Packages/1 runtime asset opened: "
+                                                                                putS matchedPath
+                                                                                nl ()
+                                                                                handle
+                                                            | None ->
+                                                                match Packages.resolve pkgGrant "pal-test" with
+                                                                | Packages.Err Packages.Revoked -> errRevoked
+                                                                | Packages.Err _ -> errNoEnt
+                                                                | Packages.Ok view ->
+                                                                    match Packages.listAssets view with
+                                                                    | Packages.Err Packages.Revoked -> errRevoked
+                                                                    | Packages.Err _ -> errNoEnt
+                                                                    | Packages.Ok assets ->
+                                                                        let mutable matchedPath = ""
+                                                                        let mutable matchedData : byte[] option = None
+                                                                        let mutable revErr = false
+                                                                        let mutable ai = 0
+                                                                        while ai < assets.Length && matchedData.IsNone && not revErr do
+                                                                            let info = assets.[ai]
+                                                                            match Packages.openAsset view info.Path with
+                                                                            | Packages.Err Packages.Revoked -> revErr <- true
+                                                                            | Packages.Err _ -> ()
+                                                                            | Packages.Ok data ->
+                                                                                let digest = Packages.sha256Hex data
+                                                                                match parseHexI64 digest 0, parseHexI64 digest 16 with
+                                                                                | Ok hi, Ok lo when hi = rsi && lo = rdx ->
+                                                                                    matchedPath <- info.Path
+                                                                                    matchedData <- Some data
+                                                                                | _ -> ()
+                                                                            ai <- ai + 1
+                                                                        if revErr then
+                                                                            errRevoked
+                                                                        else
+                                                                            match matchedData with
+                                                                            | None ->
+                                                                                sawPkgUnknownRejected <- true
+                                                                                errNoEnt
+                                                                            | Some data ->
+                                                                                let frozen = freezeAssetBytes data
+                                                                                if frozen = noFrozenBuf then
+                                                                                    errNoMem
+                                                                                else
+                                                                                    let szBuf = Array.zeroCreate<byte> 8
+                                                                                    putI64LE szBuf 0 (int64 data.Length)
+                                                                                    match writeGuest sb r10 szBuf 0 8 with
+                                                                                    | Error e ->
+                                                                                        bufFrozenRelease frozen
+                                                                                        mapSandboxErr e
+                                                                                    | Ok () ->
+                                                                                        let handle = nextAssetId
+                                                                                        if nextAssetId < 0x7FFFFFFFFFFFFFFEL then
+                                                                                            nextAssetId <- nextAssetId + 1L
+                                                                                        assetIds.[slot] <- handle
+                                                                                        assetBufs.[slot] <- frozen
+                                                                                        if matchedPath = pkgHelloPath then
+                                                                                            sawPkgVerified <- true
+                                                                                        elif matchedPath = pkgConfigPath then
+                                                                                            sawPkgSecondAsset <- true
+                                                                                        putS "[PAL-PROBE] Packages/1 hash-matched asset opened: "
+                                                                                        putS matchedPath
+                                                                                        nl ()
+                                                                                        handle
                                                 elif rax = sysPkgReadAsset then
-                                                    if rdi <= 0L || rsi < 0L || r10 < 0L || r10 > maxAssetReadBytes then
+                                                    let assetReadLimit = if runtimeMode then runtimeMaxAssetReadBytes else maxAssetReadBytes
+                                                    if rdi <= 0L || rsi < 0L || r10 < 0L || r10 > assetReadLimit then
                                                         errInval
                                                     elif r10 > 0L && rdx = 0L then
                                                         errInval
@@ -1638,7 +2095,8 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                             sawPkgReadClosed <- true
                                                             0L
                                                 elif rax = sysAllocDualCode then
-                                                    if rsi <= 0L || rsi > int64 dualPages || rdx = 0L then
+                                                    let maxAllocPages = if runtimeMode then max dualPages soSlotRxPages else dualPages
+                                                    if rsi <= 0L || rsi > int64 maxAllocPages || rdx = 0L then
                                                         errInval
                                                     else
                                                         let zeroBuf = Array.zeroCreate<byte> 8
@@ -1654,7 +2112,8 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                 | Error e -> mapSandboxErr e
                                                                 | Ok () -> int64 regionId
                                                 elif rax = sysWriteDualCode then
-                                                    let maxDualBytes = int64 dualPages * pageBytes64
+                                                    let maxWritePages = if runtimeMode then max dualPages soSlotRxPages else dualPages
+                                                    let maxDualBytes = int64 maxWritePages * pageBytes64
                                                     if rdi < 0L || rdi > 0x7FFFFFFFL || rsi < 0L || r10 < 0L then
                                                         errInval
                                                     elif r10 > maxDualBytes || rsi > maxDualBytes - r10 then
@@ -1672,6 +2131,21 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                             let regBytes = int64 pCnt * pageBytes64
                                                             if rsi > regBytes || r10 > regBytes - rsi then
                                                                 errInval
+                                                            elif startPg = -2 then
+                                                                let backRid = dualDirectRids.[dSlot]
+                                                                if r10 = 0L then
+                                                                    match writeDualCode sb backRid 0 [||] with
+                                                                    | Ok () -> 0L
+                                                                    | Error e -> mapSandboxErr e
+                                                                else
+                                                                    let codeLen = int r10
+                                                                    let codeBuf = Array.zeroCreate<byte> codeLen
+                                                                    match readGuest sb rdx codeBuf 0 codeLen with
+                                                                    | Error e -> mapSandboxErr e
+                                                                    | Ok () ->
+                                                                        match writeDualCode sb backRid (int rsi) codeBuf with
+                                                                        | Ok () -> 0L
+                                                                        | Error e -> mapSandboxErr e
                                                             elif r10 = 0L then
                                                                 let backRid = dualPoolBackingRids.[startPg]
                                                                 match writeDualCode sb backRid 0 [||] with
@@ -1711,6 +2185,18 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                             errAcces
                                                         elif dualStates.[dSlot] = dualStateSealed then
                                                             0L
+                                                        elif dualStarts.[dSlot] = -2 then
+                                                            let pCnt = dualPageCounts.[dSlot]
+                                                            let backRid = dualDirectRids.[dSlot]
+                                                            match sealRegionRx sb backRid with
+                                                            | Error e -> mapSandboxErr e
+                                                            | Ok () ->
+                                                                dualStates.[dSlot] <- dualStateSealed
+                                                                dualPagesActive <- dualPagesActive - pCnt
+                                                                dualPagesSealed <- dualPagesSealed + pCnt
+                                                                sawDualJitSealed <- true
+                                                                putS "[PAL-PROBE] DualCodeWx region sealed to immutable CodeRx\n"
+                                                                0L
                                                         else
                                                             let startPg = dualStarts.[dSlot]
                                                             let pCnt = dualPageCounts.[dSlot]
@@ -2311,3 +2797,6 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             putd poolPagesUsed
                                             putS ")\n"
                                             putS "[PAL-PROBE] ALL PASS\n"
+
+let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
+    runWithPkg gate elfGrant elfSize noFrozenBuf 0<bytes>

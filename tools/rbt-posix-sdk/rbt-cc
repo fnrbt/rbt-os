@@ -37,6 +37,7 @@ else
 fi
 
 compile_only=0
+shared_mode=0
 out_path=""
 has_opt=0
 user_std=""
@@ -77,6 +78,10 @@ while [ "$#" -gt 0 ]; do
                 ;;
             -c)
                 compile_only=1
+                continue
+                ;;
+            -shared)
+                shared_mode=1
                 continue
                 ;;
             -o)
@@ -178,9 +183,6 @@ fi
 for f in \
     -ffreestanding \
     -fno-builtin \
-    -fno-pic \
-    -fno-pie \
-    -mcmodel=large \
     -mno-red-zone \
     -fno-stack-protector \
     -fno-asynchronous-unwind-tables \
@@ -191,6 +193,14 @@ for f in \
 do
     append_line "$base_cflags_f" "$f"
 done
+if [ "$shared_mode" -eq 1 ]; then
+    append_line "$base_cflags_f" "-fPIC"
+    append_line "$base_cflags_f" "-fno-plt"
+else
+    append_line "$base_cflags_f" "-fno-pic"
+    append_line "$base_cflags_f" "-fno-pie"
+    append_line "$base_cflags_f" "-mcmodel=large"
+fi
 if [ -n "${RBT_MUSL_SYSROOT:-}" ]; then
     append_line "$base_cflags_f" "-isystem"
     append_line "$base_cflags_f" "$RBT_MUSL_SYSROOT/include"
@@ -244,6 +254,56 @@ done < "$srcs_f"
 
 if [ -z "$out_path" ]; then
     out_path="a.out"
+fi
+
+if [ "$shared_mode" -eq 1 ]; then
+    shared_ld="$tmp_dir/rbt-shared.ld"
+    cat > "$shared_ld" <<'EOF'
+PHDRS
+{
+    text PT_LOAD FLAGS(5); /* PF_R | PF_X */
+    data PT_LOAD FLAGS(6); /* PF_R | PF_W */
+    dynamic PT_DYNAMIC FLAGS(6);
+}
+
+SECTIONS
+{
+    . = 0x0 + SIZEOF_HEADERS;
+
+    .hash          : { *(.hash) } :text
+    .dynsym        : { *(.dynsym) } :text
+    .dynstr        : { *(.dynstr) } :text
+    .rela.dyn      : { *(.rela.dyn) *(.rela.data*) *(.rela.got*) *(.rela.rodata*) } :text
+    .rela.plt      : { *(.rela.plt) } :text
+    .plt           : { *(.plt) *(.plt.*) } :text
+    .text          : { *(.text .text.*) } :text
+    .rodata        : { *(.rodata .rodata.* .rodata.str*) } :text
+
+    . = ALIGN(0x1000);
+
+    .data.rel.ro   : { *(.data.rel.ro .data.rel.ro.*) } :data
+    .dynamic       : { *(.dynamic) } :data :dynamic
+    .got           : { *(.got) *(.got.plt) } :data
+    .data          : { *(.data .data.*) } :data
+    .bss           : { *(.bss .bss.*) *(COMMON) } :data
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note*)
+        *(.comment*)
+        *(.gnu.hash*)
+    }
+}
+EOF
+    set -- -shared -z max-page-size=0x1000 --hash-style=sysv -Bsymbolic -T "$shared_ld" -o "$out_path"
+    while IFS= read -r obj; do
+        set -- "$@" "$obj"
+    done < "$link_objs_f"
+    while IFS= read -r arg; do
+        set -- "$@" "$arg"
+    done < "$ldlibs_f"
+    "$LD_BIN" "$@"
+    exit 0
 fi
 
 for req in "$LD_SCRIPT" "$CRT0" "$LIBPOSIX"; do

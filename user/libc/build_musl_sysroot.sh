@@ -323,6 +323,7 @@ compile_rbt "$here/rbt_posix_pal_adapter.c" rbt_posix_pal_adapter
 compile_rbt "$here/rbt_posix_net.c" rbt_posix_net
 compile_rbt "$here/rbt_dl.c" rbt_dl
 compile_rbt "$here/rbt_dl_pal.c" rbt_dl_pal
+compile_rbt "$here/rbt_musl_dl.c" rbt_musl_dl
 compile_rbt "$here/rbt_posix_sig.c" rbt_posix_sig
 compile_rbt "$here/rbt_posix_global.c" rbt_posix_global
 compile_rbt "$here/rbt_musl_bridge.c" rbt_musl_bridge
@@ -334,6 +335,8 @@ cp "$here/../dotnet-pal/rbt_pal.h" "$OUT_DIR/dotnet-pal/rbt_pal.h"
 
 echo "==> Creating combined $OUT_DIR/lib/librbt_musl.a"
 cp "$OUT_DIR/lib/libc.a" "$OUT_DIR/lib/librbt_musl.a"
+# Remove musl's static dl* stubs so librbt_musl.a resolves strictly to rbt_musl_dl.o.
+ar d "$OUT_DIR/lib/librbt_musl.a" dlopen.o dlsym.o dlclose.o dlerror.o 2>/dev/null || true
 ar rcs "$OUT_DIR/lib/librbt_musl.a" \
     "$rbt_obj/rbt_pal.o" \
     "$rbt_obj/rbt_posix.o" \
@@ -341,6 +344,7 @@ ar rcs "$OUT_DIR/lib/librbt_musl.a" \
     "$rbt_obj/rbt_posix_net.o" \
     "$rbt_obj/rbt_dl.o" \
     "$rbt_obj/rbt_dl_pal.o" \
+    "$rbt_obj/rbt_musl_dl.o" \
     "$rbt_obj/rbt_posix_sig.o" \
     "$rbt_obj/rbt_posix_global.o" \
     "$rbt_obj/rbt_musl_bridge.o"
