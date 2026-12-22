@@ -2039,30 +2039,17 @@ check "xhci.fs separates hubInitPending: bool from dev.hubEvent = -1 sentinel" (
     not (xhciTextW12.Contains("dev.hubEvent = -1")) &&
     not (xhciTextW12.Contains("event = -1")))
 
-check "xhci.fs usbHubControl/usbClsCtrl/usbClsServe do not discard XHCI_CC_GONE or disconnect on EP0 stall reset" (
+check "xhci.fs usbHubControl/usbClsCtrl/usbClsServe do not discard XHCI_CC_GONE or disconnect on EP0 control" (
+    containsBlock "os/xhci.fs" """let private usbEp0CtrlResult (hc: Controller) (slot: int) (cc: int) =
+    let finalCc = if cc = 6 then xhciHubControlResult cc (usbClsResetEp hc slot 1) else cc
+    if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
+        xhciFailSlot hc slot
+        XHCI_CC_GONE
+    else finalCc""" &&
     containsBlock "os/xhci.fs" """let private usbHubControl (hc: Controller) slot bm request value index len buf =
-    let cc = xhciControlXfer hc slot bm request value index len buf (bm >>> 7)
-    if cc = 6 then
-        let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)
-        if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
-            xhciFailSlot hc slot
-            XHCI_CC_GONE
-        else finalCc
-    else cc""" &&
-    containsBlock "os/xhci.fs" """            let cc =
-                if cc = 6 then
-                    let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)
-                    if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
-                        xhciFailSlot hc slot
-                        XHCI_CC_GONE
-                    else finalCc
-                else cc""" &&
-    containsBlock "os/xhci.fs" """                if cc2 = 6 then
-                    let finalCc = xhciHubControlResult cc2 (usbClsResetEp hc slot 1)
-                    if finalCc = XHCI_CC_GONE || xhciDisconnected hc then
-                        xhciFailSlot hc slot
-                        cc2 <- XHCI_CC_GONE
-                    else cc2 <- finalCc""")
+    usbEp0CtrlResult hc slot (xhciControlXfer hc slot bm request value index len buf (bm >>> 7))""" &&
+    xhciTextW12.Contains("let cc = usbEp0CtrlResult hc slot (xhciControlXfer hc slot bm rq value index len dmaData dir)") &&
+    xhciTextW12.Contains("cc2 <- usbEp0CtrlResult hc slot cc2"))
 
 check "xhci.fs propagates XHCI_CC_GONE from usbHubScanPort, usbHubDebounce, and usbClsEpContext" (
     xhciTextW12.Contains("let off = xhciEpCtxOffset dci hc.xhciCtxSize") &&
@@ -2571,6 +2558,121 @@ check "w17 sim: EP0 stall reset re-checks xhciDisconnected after non-gone reset 
     r4 = 6 && not s4.SlotFailed && s4.Ep0Resets = 1 &&
     r5 = CC_SUCCESS && not s5.SlotFailed && s5.Ep0Resets = 0 &&
     cc2 = XHCI_CC_GONE && not restored)
+
+// ---- Wave 18: usbClsSetDequeue CC_SUCCESS disconnect race, unified usbEp0CtrlResult, and hub non-stall disconnect ----
+check "w18 source sync: usbClsSetDequeue re-checks xhciDisconnected even on CC_SUCCESS" (
+    containsBlock "os/xhci.fs" """        if cc = CC_SUCCESS && dci >= 2 then
+            let at = usbCeIf key
+            kWr32 hc.usbCeTable at (kRd32 hc.usbCeTable at &&& ~~~usbCeNeedsDequeue)
+        if cc = XHCI_CC_GONE || xhciDisconnected hc then
+            xhciFailSlot hc slot
+            XHCI_CC_GONE
+        else cc""")
+
+check "w18 sim: usbClsSetDequeue/usbClsResetEp never return CC_SUCCESS across disconnect race" (
+    let simSetDequeue (st: SimState) (dci: int) (needsDeq: bool ref) (cmdCc: int) (postDisc: bool) : int =
+        if dci >= 2 then needsDeq.Value <- true
+        if cmdCc = CC_SUCCESS && dci >= 2 then needsDeq.Value <- false
+        if cmdCc = XHCI_CC_GONE || postDisc then
+            st.SlotFailed <- true
+            XHCI_CC_GONE
+        else cmdCc
+    let simResetEp (st: SimState) (dci: int) (needsDeq: bool ref) (resetCc: int) (deqCc: int) (postDeqDisc: bool) : int =
+        if dci >= 2 then needsDeq.Value <- true
+        if resetCc <> CC_SUCCESS then
+            if resetCc = XHCI_CC_GONE then
+                st.SlotFailed <- true
+                XHCI_CC_GONE
+            else resetCc
+        else simSetDequeue st dci needsDeq deqCc postDeqDisc
+    // Non-EP0 CC_SUCCESS with post-command disconnect: clears needsDequeue, fails slot, returns XHCI_CC_GONE
+    let s1 = newSimState ()
+    let d1 = ref true
+    let r1 = simSetDequeue s1 2 d1 CC_SUCCESS true
+    // EP0 (dci = 1) CC_SUCCESS with post-command disconnect: fails slot, returns XHCI_CC_GONE
+    let s2 = newSimState ()
+    let d2 = ref false
+    let r2 = simSetDequeue s2 1 d2 CC_SUCCESS true
+    // usbClsResetEp on EP0 across post-SetDequeue disconnect race returns XHCI_CC_GONE
+    let s3 = newSimState ()
+    let d3 = ref false
+    let r3 = simResetEp s3 1 d3 CC_SUCCESS CC_SUCCESS true
+    // Normal CC_SUCCESS clears needsDequeue and succeeds
+    let s4 = newSimState ()
+    let d4 = ref true
+    let r4 = simResetEp s4 3 d4 CC_SUCCESS CC_SUCCESS false
+    // Non-success non-disconnect preserves error and leaves needsDequeue set
+    let s5 = newSimState ()
+    let d5 = ref true
+    let r5 = simSetDequeue s5 2 d5 4 false
+    // Non-success with disconnect fails slot and returns XHCI_CC_GONE while leaving needsDequeue set
+    let s6 = newSimState ()
+    let d6 = ref true
+    let r6 = simSetDequeue s6 2 d6 4 true
+    r1 = XHCI_CC_GONE && s1.SlotFailed && not d1.Value &&
+    r2 = XHCI_CC_GONE && s2.SlotFailed && not d2.Value &&
+    r3 = XHCI_CC_GONE && s3.SlotFailed &&
+    r4 = CC_SUCCESS && not s4.SlotFailed && not d4.Value &&
+    r5 = 4 && not s5.SlotFailed && d5.Value &&
+    r6 = XHCI_CC_GONE && s6.SlotFailed && d6.Value)
+
+check "w18 sim: usbEp0CtrlResult handles non-stall and stall disconnect uniformly for usbHubControl/PortStatus/Service" (
+    let simEp0Ctrl (st: SimState) (cc: int) (resetCc: int) (postDisc: bool) : int =
+        let finalCc =
+            if cc = 6 then
+                st.Ep0Resets <- st.Ep0Resets + 1
+                xhciHubControlResult cc resetCc
+            else cc
+        if finalCc = XHCI_CC_GONE || postDisc then
+            st.SlotFailed <- true
+            XHCI_CC_GONE
+        else finalCc
+    let simPortStatus (st: SimState) (cc: int) (resetCc: int) (postDisc: bool) (bufVal: int) =
+        let res = simEp0Ctrl st cc resetCc postDisc
+        if res = CC_SUCCESS then struct (res, bufVal)
+        else struct (res, -1)
+    let simHubSvc (st: SimState) (getCc: int) (getDisc: bool) (clrCc: int) (clrDisc: bool) =
+        let mutable gone = false
+        let hubCc = simEp0Ctrl st getCc CC_SUCCESS getDisc
+        if hubCc = XHCI_CC_GONE then gone <- true
+        elif hubCc = CC_SUCCESS then
+            if simEp0Ctrl st clrCc CC_SUCCESS clrDisc = XHCI_CC_GONE then gone <- true
+        gone
+    // Non-stall CC_SUCCESS with post-transfer disconnect in usbHubPortStatusCc returns (XHCI_CC_GONE, -1)
+    let s1 = newSimState ()
+    let struct (p1Cc, p1Val) = simPortStatus s1 CC_SUCCESS CC_SUCCESS true 0x0101
+    // Non-stall error (e.g. 4 / timeout 0) with post-transfer disconnect returns XHCI_CC_GONE
+    let s2 = newSimState ()
+    let struct (p2Cc, p2Val) = simPortStatus s2 4 CC_SUCCESS true 0x0101
+    let s3 = newSimState ()
+    let struct (p3Cc, p3Val) = simPortStatus s3 0 CC_SUCCESS true 0x0101
+    // Non-stall CC_SUCCESS without disconnect returns buffer status
+    let s4 = newSimState ()
+    let struct (p4Cc, p4Val) = simPortStatus s4 CC_SUCCESS CC_SUCCESS false 0x0103
+    // usbHubService bails with gone=true on non-stall GET_STATUS disconnect
+    let s5 = newSimState ()
+    let g5 = simHubSvc s5 CC_SUCCESS true CC_SUCCESS false
+    // usbHubService bails with gone=true on non-stall CLEAR_HUB_FEATURE disconnect
+    let s6 = newSimState ()
+    let g6 = simHubSvc s6 CC_SUCCESS false CC_SUCCESS true
+    // usbHubService stays alive when both succeed without disconnect
+    let s7 = newSimState ()
+    let g7 = simHubSvc s7 CC_SUCCESS false CC_SUCCESS false
+    // Stall with reset-ok + post-reset disconnect fails slot and returns XHCI_CC_GONE
+    let s8 = newSimState ()
+    let r8 = simEp0Ctrl s8 6 CC_SUCCESS true
+    // Stall with reset-ok and no disconnect preserves 6 without failing slot
+    let s9 = newSimState ()
+    let r9 = simEp0Ctrl s9 6 CC_SUCCESS false
+    p1Cc = XHCI_CC_GONE && p1Val = -1 && s1.SlotFailed && s1.Ep0Resets = 0 &&
+    p2Cc = XHCI_CC_GONE && p2Val = -1 && s2.SlotFailed && s2.Ep0Resets = 0 &&
+    p3Cc = XHCI_CC_GONE && p3Val = -1 && s3.SlotFailed && s3.Ep0Resets = 0 &&
+    p4Cc = CC_SUCCESS && p4Val = 0x0103 && not s4.SlotFailed && s4.Ep0Resets = 0 &&
+    g5 && s5.SlotFailed &&
+    g6 && s6.SlotFailed &&
+    not g7 && not s7.SlotFailed &&
+    r8 = XHCI_CC_GONE && s8.SlotFailed && s8.Ep0Resets = 1 &&
+    r9 = 6 && not s9.SlotFailed && s9.Ep0Resets = 1)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
