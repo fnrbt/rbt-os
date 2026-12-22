@@ -200,6 +200,7 @@ static int is_known_builtin_exc_class(const uint8_t *cls, size_t cls_len) {
 
 static int is_known_builtin_class(const uint8_t *cls, size_t cls_len) {
     return jvm_slice_eq_cstr(cls, cls_len, "java/lang/Object") ||
+           jvm_slice_eq_cstr(cls, cls_len, "java/lang/CharSequence") ||
            jvm_slice_eq_cstr(cls, cls_len, "java/lang/String") ||
            jvm_slice_eq_cstr(cls, cls_len, "java/lang/StringBuilder") ||
            jvm_slice_eq_cstr(cls, cls_len, "java/lang/Class") ||
@@ -1526,7 +1527,10 @@ static int builtin_class_is_subtype(
         return 1;
     }
     if (jvm_slice_eq_cstr(sub, sub_len, "java/lang/String") ||
-        jvm_slice_eq_cstr(sub, sub_len, "java/lang/StringBuilder") ||
+        jvm_slice_eq_cstr(sub, sub_len, "java/lang/StringBuilder")) {
+        return jvm_slice_eq_cstr(sup, sup_len, "java/lang/CharSequence");
+    }
+    if (jvm_slice_eq_cstr(sub, sub_len, "java/lang/CharSequence") ||
         jvm_slice_eq_cstr(sub, sub_len, "java/lang/Class") ||
         jvm_slice_eq_cstr(sub, sub_len, "java/lang/Object")) {
         return 0;
@@ -2117,14 +2121,20 @@ static int32_t mutf8_index_of_slice(
     return mutf8_index_of_slice_from(hay, hay_len, needle, needle_len, 0);
 }
 
-static int32_t mutf8_last_index_of_slice(
+static int32_t mutf8_last_index_of_slice_from(
     const uint8_t *hay,
     uint32_t hay_len,
     const uint8_t *needle,
-    uint32_t needle_len)
+    uint32_t needle_len,
+    int32_t from_idx)
 {
+    if (from_idx < 0) {
+        return -1;
+    }
+    uint32_t limit = (uint32_t)from_idx;
     if (needle_len == 0U) {
-        return (int32_t)mutf8_utf16_len(hay, hay_len);
+        uint32_t u16len = mutf8_utf16_len(hay, hay_len);
+        return (int32_t)((limit < u16len) ? limit : u16len);
     }
     if (needle_len > hay_len) {
         return -1;
@@ -2133,7 +2143,7 @@ static int32_t mutf8_last_index_of_slice(
     uint32_t idx = 0U;
     uint16_t cur = 0U;
     int32_t last = -1;
-    while (pos <= hay_len - needle_len) {
+    while (pos <= hay_len - needle_len && idx <= limit) {
         if (jvm_memcmp(hay + pos, needle, needle_len) == 0) {
             last = (int32_t)idx;
         }
@@ -2143,6 +2153,15 @@ static int32_t mutf8_last_index_of_slice(
         idx++;
     }
     return last;
+}
+
+static int32_t mutf8_last_index_of_slice(
+    const uint8_t *hay,
+    uint32_t hay_len,
+    const uint8_t *needle,
+    uint32_t needle_len)
+{
+    return mutf8_last_index_of_slice_from(hay, hay_len, needle, needle_len, INT32_MAX);
 }
 
 static int mutf8_compare_utf16(
@@ -2554,7 +2573,7 @@ static jvm_status_t str_substring_impl(
             fr->sp -= argc;
             return throw_builtin(vm, "java/lang/StringIndexOutOfBoundsException");
         }
-        if (begin_i == 0) {
+        if (begin_i == 0 && obj->kind == JVM_OBJ_STRING) {
             fr->sp -= argc;
             return frame_push(fr, val_ref(self_ref));
         }
@@ -2813,32 +2832,73 @@ static int try_invoke_builtin_virtual(
             }
         }
         if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
-            jvm_slice_eq_cstr(mn, mnl, "indexOf") &&
             jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)I")) {
-            jvm_val_t from_v, sub_v, self_v;
-            jvm_status_t rc = frame_pop(fr, &from_v);
-            if (rc != JVM_OK ||
-                (rc = frame_pop(fr, &sub_v)) != JVM_OK ||
-                (rc = frame_pop(fr, &self_v)) != JVM_OK) {
+            int is_idx = jvm_slice_eq_cstr(mn, mnl, "indexOf");
+            int is_last = jvm_slice_eq_cstr(mn, mnl, "lastIndexOf");
+            if (is_idx || is_last) {
+                jvm_val_t from_v, sub_v, self_v;
+                jvm_status_t rc = frame_pop(fr, &from_v);
+                if (rc != JVM_OK ||
+                    (rc = frame_pop(fr, &sub_v)) != JVM_OK ||
+                    (rc = frame_pop(fr, &self_v)) != JVM_OK) {
+                    *out_rc = rc;
+                    return 1;
+                }
+                if (from_v.kind != JVM_VAL_INT || sub_v.kind != JVM_VAL_REF) {
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                if (sub_v.v.ref == 0U) {
+                    *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
+                    return 1;
+                }
+                jvm_obj_t *sub = get_obj(vm, sub_v.v.ref);
+                if (sub == NULL || sub->kind != JVM_OBJ_STRING) {
+                    *out_rc = JVM_ERR_VERIFY;
+                    return 1;
+                }
+                int32_t found = is_idx
+                    ? mutf8_index_of_slice_from(
+                          obj->data.bytes, obj->count, sub->data.bytes, sub->count, from_v.v.i)
+                    : mutf8_last_index_of_slice_from(
+                          obj->data.bytes, obj->count, sub->data.bytes, sub->count, from_v.v.i);
+                *out_rc = frame_push(fr, val_int(found));
+                return 1;
+            }
+        }
+        if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
+            jvm_slice_eq_cstr(mn, mnl, "contains") &&
+            jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/CharSequence;)Z")) {
+            jvm_val_t cs_v, self_v;
+            jvm_status_t rc = frame_pop(fr, &cs_v);
+            if (rc != JVM_OK || (rc = frame_pop(fr, &self_v)) != JVM_OK) {
                 *out_rc = rc;
                 return 1;
             }
-            if (from_v.kind != JVM_VAL_INT || sub_v.kind != JVM_VAL_REF) {
+            if (cs_v.kind != JVM_VAL_REF) {
                 *out_rc = JVM_ERR_VERIFY;
                 return 1;
             }
-            if (sub_v.v.ref == 0U) {
+            if (cs_v.v.ref == 0U) {
                 *out_rc = throw_builtin(vm, "java/lang/NullPointerException");
                 return 1;
             }
-            jvm_obj_t *sub = get_obj(vm, sub_v.v.ref);
-            if (sub == NULL || sub->kind != JVM_OBJ_STRING) {
+            jvm_obj_t *cs = get_obj(vm, cs_v.v.ref);
+            if (cs == NULL) {
                 *out_rc = JVM_ERR_VERIFY;
                 return 1;
             }
-            int32_t found = mutf8_index_of_slice_from(
-                obj->data.bytes, obj->count, sub->data.bytes, sub->count, from_v.v.i);
-            *out_rc = frame_push(fr, val_int(found));
+            if (cs->kind != JVM_OBJ_STRING && cs->kind != JVM_OBJ_STRINGBUILDER) {
+                if (obj_is_assignable_to(vm, cs, (const uint8_t *)"java/lang/CharSequence", 22U)) {
+                    *out_rc = JVM_ERR_UNSUPPORTED_OP;
+                } else {
+                    *out_rc = JVM_ERR_VERIFY;
+                }
+                return 1;
+            }
+            int32_t found = mutf8_index_of_slice(
+                obj->data.bytes, obj->count, cs->data.bytes, cs->count);
+            *out_rc = frame_push(fr, val_int(found >= 0 ? 1 : 0));
             return 1;
         }
         if (jvm_slice_eq_cstr(cn, cnl, "java/lang/String") &&
@@ -3277,6 +3337,21 @@ static int try_invoke_builtin_virtual(
         }
         if (jvm_slice_eq_cstr(cn, cnl, "java/lang/StringBuilder") &&
             jvm_slice_eq_cstr(mn, mnl, "substring") &&
+            jvm_slice_eq_cstr(md, mdl, "(I)Ljava/lang/String;")) {
+            if (fr->sp < 2U) {
+                *out_rc = JVM_ERR_STACK_UNDERFLOW;
+                return 1;
+            }
+            jvm_val_t begin_v = fr->stack[fr->sp - 1U];
+            if (begin_v.kind != JVM_VAL_INT) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            *out_rc = str_substring_impl(vm, fr, obj, 2U, begin_v.v.i, 0, 0);
+            return 1;
+        }
+        if (jvm_slice_eq_cstr(cn, cnl, "java/lang/StringBuilder") &&
+            jvm_slice_eq_cstr(mn, mnl, "substring") &&
             jvm_slice_eq_cstr(md, mdl, "(II)Ljava/lang/String;")) {
             if (fr->sp < 3U) {
                 *out_rc = JVM_ERR_STACK_UNDERFLOW;
@@ -3560,7 +3635,8 @@ static int try_invoke_builtin_virtual(
             int is_int = jvm_slice_eq_cstr(md, mdl, "(II)Ljava/lang/StringBuilder;");
             int is_long = jvm_slice_eq_cstr(md, mdl, "(IJ)Ljava/lang/StringBuilder;");
             int is_char = jvm_slice_eq_cstr(md, mdl, "(IC)Ljava/lang/StringBuilder;");
-            if (is_int || is_long || is_char) {
+            int is_bool = jvm_slice_eq_cstr(md, mdl, "(IZ)Ljava/lang/StringBuilder;");
+            if (is_int || is_long || is_char || is_bool) {
                 if (fr->sp < 3U) {
                     *out_rc = JVM_ERR_STACK_UNDERFLOW;
                     return 1;
@@ -3574,18 +3650,27 @@ static int try_invoke_builtin_virtual(
                     return 1;
                 }
                 uint8_t fmt_buf[24];
-                uint32_t fmt_len = 0U;
+                const uint8_t *ins_ptr = fmt_buf;
+                uint32_t ins_len = 0U;
                 if (is_int) {
-                    fmt_len = fmt_i32_dec(val_v.v.i, fmt_buf);
+                    ins_len = fmt_i32_dec(val_v.v.i, fmt_buf);
                 } else if (is_long) {
-                    fmt_len = fmt_i64_dec(val_v.v.l, fmt_buf);
+                    ins_len = fmt_i64_dec(val_v.v.l, fmt_buf);
+                } else if (is_bool) {
+                    if (val_v.v.i != 0) {
+                        ins_ptr = (const uint8_t *)"true";
+                        ins_len = 4U;
+                    } else {
+                        ins_ptr = (const uint8_t *)"false";
+                        ins_len = 5U;
+                    }
                 } else {
-                    fmt_len = encode_mutf8_char(
+                    ins_len = encode_mutf8_char(
                         (uint16_t)((uint32_t)val_v.v.i & 0xFFFFU), fmt_buf);
                 }
                 /* Keep self_v live on fr->stack across potential GC inside sb_insert_bytes. */
                 jvm_status_t rc = sb_insert_bytes(
-                    vm, self_v.v.ref, off_v.v.i, fmt_buf, fmt_len, 0, 0U);
+                    vm, self_v.v.ref, off_v.v.i, ins_ptr, ins_len, 0, 0U);
                 if (rc == JVM_ERR_INVALID_ARG) {
                     fr->sp -= 3U;
                     *out_rc = throw_builtin(vm, "java/lang/StringIndexOutOfBoundsException");

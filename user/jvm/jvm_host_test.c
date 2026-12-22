@@ -1890,6 +1890,81 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 15: String.lastIndexOf(String,I)/contains(CharSequence), StringBuilder.insert(IZ)/substring(I) ===== */
+    {
+        static jvm_class_t c_dummy_cs, c_w15, c_w15_bad;
+        CHECK(load_class(&vm, &c_dummy_cs, g_class_DummyCharSeq, sizeof(g_class_DummyCharSeq)) == 0,
+              "load DummyCharSeq");
+        CHECK(load_class(&vm, &c_w15, g_class_Wave15Test, sizeof(g_class_Wave15Test)) == 0,
+              "load Wave15Test");
+        CHECK(load_class(&vm, &c_w15_bad, g_class_Wave15BadOps, sizeof(g_class_Wave15BadOps)) == 0,
+              "load Wave15BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave15Test", "stringLastIndexOfStrFromTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave15Test.stringLastIndexOfStrFromTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave15Test", "stringContainsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave15Test.stringContainsTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave15Test", "sbInsertBoolTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave15Test.sbInsertBoolTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave15Test", "sbSubstring1Test", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave15Test.sbSubstring1Test() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave15Test", "wave15ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 8191,
+              "Wave15Test.wave15ErrorsCaught() == 8191");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w15_bad_ops[] = {
+            { "stringLastIndexOfStrFromWithIntStr",   JVM_ERR_VERIFY },
+            { "stringLastIndexOfStrFromWithNonStr",   JVM_ERR_VERIFY },
+            { "stringLastIndexOfStrFromWithObjFrom",  JVM_ERR_VERIFY },
+            { "stringContainsWithIntArg",             JVM_ERR_VERIFY },
+            { "stringContainsWithObjectArg",          JVM_ERR_VERIFY },
+            { "stringContainsWithUnsupportedCharSeq", JVM_ERR_UNSUPPORTED_OP },
+            { "sbInsertBoolWithObjOffset",            JVM_ERR_VERIFY },
+            { "sbInsertBoolWithObjBool",              JVM_ERR_VERIFY },
+            { "sbSubstring1WithObjStart",             JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w15_bad_ops) / sizeof(w15_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave15BadOps", w15_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave15BadOps.%s rejected with %d",
+                     w15_bad_ops[i].name, (int)w15_bad_ops[i].want);
+            CHECK(rc == w15_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for String.lastIndexOf(String,I)/contains(CharSequence), StringBuilder.insert(IZ)/substring(I). */
+        size_t w15_cap = 16384U;
+        uint8_t *w15_buf = (uint8_t *)malloc(w15_cap);
+        CHECK(w15_buf != NULL, "malloc w15 gc stress arena");
+        if (w15_buf != NULL) {
+            static jvm_vm_t w15vm;
+            static jvm_class_t w15c;
+            CHECK(jvm_vm_init(&w15vm, w15_buf, w15_cap, NULL) == JVM_OK, "w15vm init");
+            CHECK(load_class(&w15vm, &w15c, g_class_Wave15Test, sizeof(g_class_Wave15Test)) == 0,
+                  "w15vm load Wave15Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w15vm, "Wave15Test", "wave15GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave15GcStress(300) == 45150");
+            CHECK(w15vm.gc_runs > 0U, "wave15GcStress triggered GC");
+            CHECK(w15vm.bytes_allocated > w15_cap, "wave15GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w15vm);
+            CHECK(w15vm.objs_used == 0U && w15vm.free_count == 0U &&
+                  w15vm.bytes_reclaimed == w15vm.bytes_allocated,
+                  "w15vm wave15GcStress reclaimed 100% of slots and payload bytes");
+            free(w15_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
