@@ -392,7 +392,21 @@ check true (edpAuxBlcPwmgenMatches 0xF0 16)
 check false (edpAuxBlcPwmgenMatches 0x0F 16)
 check false (edpAuxBlcPwmgenMatches -1 16)
 check false (edpAuxBlcPwmgenMatches 0x10 17)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, Wave 14 eDP AUX PWM freq/dynamic/vblank/hybrid flags, Wave 15 dynamic cap gating & PWMGEN readback, lost route and failed posting reads"
+// Wave 16: BIOS 0x721[3] / 0x728 preservation check & AUD_TS_CDCLK_N ratio guard.
+check true (edpAuxBlcHasValidBiosFreq 0x0A 0x05)
+check true (edpAuxBlcHasValidBiosFreq 0x08 0x01)
+check true (edpAuxBlcHasValidBiosFreq 0x08 0xFF)
+check false (edpAuxBlcHasValidBiosFreq 0x08 0x00)
+check false (edpAuxBlcHasValidBiosFreq 0x02 0x05)
+check false (edpAuxBlcHasValidBiosFreq -1 0x05)
+check false (edpAuxBlcHasValidBiosFreq 0x0A -1)
+check -1 (audioTsCdclkN 0)
+check -1 (audioTsCdclkN -1)
+check -1 (audioTsCdclkN 399)
+check 1 (audioTsCdclkN 400)
+check 432 (audioTsCdclkN 172800)
+check 1632 (audioTsCdclkN 652800)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, Wave 14 eDP AUX PWM freq/dynamic/vblank/hybrid flags, Wave 15 dynamic cap gating & PWMGEN readback, Wave 16 BIOS 0x721[3]/0x728 preservation & AUD_TS_CDCLK_N guard, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then
