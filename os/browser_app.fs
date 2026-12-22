@@ -913,7 +913,7 @@ let private paintMinimalBar
         else Rbt.Renderer.Types.Color.rgb 239uy 68uy 68uy
     let fillRectI x y rw rh c =
         Rbt.Renderer.FillRect(Rbt.Renderer.Types.rect (float x) (float y) (float rw) (float rh), c)
-    let drawStr fonts size x baseY col s =
+    let drawStr fonts size x baseY col (s: string) =
         if s.Length > 0 then
             let runs = Rbt.Renderer.Text.layoutWithFallback fonts size s
             Rbt.Renderer.Raster.dispatch fb (Rbt.Renderer.DrawGlyphs(Rbt.Renderer.Types.vec2 x baseY, runs, Rbt.Renderer.Types.Solid col))
