@@ -641,5 +641,112 @@ match nextTxPacket exhaustMux with
 | Some p -> checkEq "post-resetAll emits OP_RST" (uint16 OP_RST) p.Hdr.Op
 | None -> check "post-resetAll emits OP_RST" false
 
+// ============================================================================
+// RWL1 stream decoder, SHM pools, WindowMarking commits, and RCT1 JSON codec
+// ============================================================================
+
+let rwlMark = { Label = "DEV-WORK"; AccentRgb = 0x2563EBu; ForceSsd = true }
+let rwlSess = createRwl1Session rwlMark 4 128UL 192UL true 4096
+let mutable seenCommit : Rwl1CommitEvent option = None
+rwlSess.OnCommit <- fun ev -> seenCommit <- Some ev
+
+let fCreate = (encodeRwl1ShmCreate 1u 64u).Value
+let fData = (encodeRwl1ShmData 1u 4u [| 0x11uy; 0x22uy; 0x33uy; 0x44uy |]).Value
+let wlCommitMsg = Array.zeroCreate<byte> 8
+wlCommitMsg.[0] <- 7uy // object_id = 7
+wlCommitMsg.[4] <- 6uy // opcode = 6 (wl_surface.commit)
+wlCommitMsg.[6] <- 8uy // size = 8
+let fWire = (encodeRwl1Wire wlCommitMsg).Value
+let fResize = (encodeRwl1ShmResize 1u 96u).Value
+let fClose = (encodeRwl1ShmClose 1u).Value
+
+// Feed byte-by-byte across coalesced create + data + wire commit
+let streamBytes = Array.concat [| fCreate; fData; fWire |]
+let mutable decodedCount = 0
+for i = 0 to streamBytes.Length - 1 do
+    match rwl1Feed rwlSess streamBytes i 1 with
+    | Ok frs -> decodedCount <- decodedCount + frs.Length
+    | Error e -> check (sprintf "rwl1 1-byte feed error %A" e) false
+checkEq "rwl1 decoded 3 frames byte-by-byte" 3 decodedCount
+checkEq "rwl1 active pools = 1" 1 rwlSess.ActivePools
+checkEq "rwl1 total pool bytes = 64" 64UL rwlSess.TotalPoolBytes
+checkEq "rwl1 surface commits = 1" 1 rwlSess.SurfaceCommits
+match rwl1GetPoolBytes rwlSess 1u with
+| Some b ->
+    checkEq "rwl1 shm byte[4]" 0x11uy b.[4]
+    checkEq "rwl1 shm byte[7]" 0x44uy b.[7]
+| None -> check "rwl1 pool 1 bytes present" false
+match seenCommit with
+| Some ev ->
+    checkEq "rwl1 commit marking label" "DEV-WORK" ev.Marking.Label
+    checkEq "rwl1 commit marking accent" 0x2563EBu ev.Marking.AccentRgb
+    check "rwl1 commit marking forceSsd" ev.Marking.ForceSsd
+    checkEq "rwl1 commit seq" 1 ev.CommitSeq
+| None -> check "rwl1 OnCommit fired" false
+let tel = rwl1FormatTelemetry rwlSess
+check "rwl1 telemetry has label" (tel.Contains("label=DEV-WORK"))
+check "rwl1 telemetry has accent" (tel.Contains("accent=0x2563eb"))
+check "rwl1 telemetry has commits=1" (tel.Contains("commits=1"))
+
+// Resize & close
+match rwl1Feed rwlSess fResize 0 fResize.Length with
+| Ok frs -> checkEq "rwl1 resize decoded" 1 frs.Length
+| Error _ -> check "rwl1 resize failed" false
+checkEq "rwl1 resized pool bytes" 96UL rwlSess.TotalPoolBytes
+match rwl1Feed rwlSess fClose 0 fClose.Length with
+| Ok frs -> checkEq "rwl1 close decoded" 1 frs.Length
+| Error _ -> check "rwl1 close failed" false
+checkEq "rwl1 active pools after close" 0 rwlSess.ActivePools
+checkEq "rwl1 total bytes after close" 0UL rwlSess.TotalPoolBytes
+
+// Negative RWL1 tests: OOB write, duplicate pool, bad magic poisoning
+let rwlNeg1 = createRwl1Session rwlMark 2 64UL 64UL true 4096
+let _ = rwl1Feed rwlNeg1 (encodeRwl1ShmCreate 2u 16u).Value 0 ((encodeRwl1ShmCreate 2u 16u).Value.Length)
+let fOob = (encodeRwl1ShmData 2u 0xFFFFFFFCu [| 1uy; 2uy; 3uy; 4uy; 5uy |]).Value
+match rwl1Feed rwlNeg1 fOob 0 fOob.Length with
+| Error Rwl1PoolOutOfBounds -> check "rwl1 overflow OOB rejected" true
+| other -> check (sprintf "rwl1 expected OOB, got %A" other) false
+
+let rwlNeg2 = createRwl1Session rwlMark 2 64UL 64UL true 4096
+let badMagic = Array.copy fClose
+badMagic.[0] <- 0xFFuy
+match rwl1Feed rwlNeg2 badMagic 0 badMagic.Length with
+| Error (Rwl1BadMagic _) -> check "rwl1 bad magic rejected" true
+| _ -> check "rwl1 bad magic expected error" false
+// Subsequent valid frame stays poisoned
+match rwl1Feed rwlNeg2 fCreate 0 fCreate.Length with
+| Error (Rwl1BadMagic _) -> check "rwl1 stays poisoned" true
+| _ -> check "rwl1 should stay poisoned" false
+
+// Reset clears poison and state
+resetRwl1Session rwlNeg2
+match rwl1Feed rwlNeg2 fCreate 0 fCreate.Length with
+| Ok frs -> checkEq "rwl1 reset clears poison" 1 frs.Length
+| Error _ -> check "rwl1 reset failed" false
+
+// RCT1 framing + strict flat JSON parser
+let rctDec = createRct1Decoder 4096
+let rctPkt1 = (rct1EncodeText RCT1_COKERNEL_REQUEST "{\"verb\":\"health\"}").Value
+let rctPkt2 = (rct1EncodeText RCT1_PORTAL_FILE_OPEN "{\"op\":\"read\",\"path\":\"a/b.txt\"}").Value
+let rctStream = Array.concat [| rctPkt1; rctPkt2 |]
+let mutable rctCount = 0
+for i = 0 to rctStream.Length - 1 do
+    match rct1Feed rctDec rctStream i 1 with
+    | Ok frs -> rctCount <- rctCount + frs.Length
+    | Error e -> check (sprintf "rct1 1-byte feed error %s" e) false
+checkEq "rct1 decoded 2 frames byte-by-byte" 2 rctCount
+
+match rct1ParseFlatStringJson (asciiToBytes "{\"k\":\"v\\\"1\\n2\"}") true with
+| Ok kv ->
+    checkEq "rct1 json pair count" 1 kv.Length
+    checkEq "rct1 json unescaped value" ("k", "v\"1\n2") kv.[0]
+| Error e -> check (sprintf "rct1 json parse error %s" e) false
+match rct1ParseFlatStringJson (asciiToBytes "{\"a\":\"1\",\"a\":\"2\"}") false with
+| Error "duplicate_key" -> check "rct1 json rejects duplicate key" true
+| _ -> check "rct1 json should reject duplicate key" false
+match rct1ParseFlatStringJson (asciiToBytes "{\"a\":\"1\"} junk") false with
+| Error "trailing_bytes" -> check "rct1 json rejects trailing bytes" true
+| _ -> check "rct1 json should reject trailing bytes" false
+
 printfn "hv_vsock tests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

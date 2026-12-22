@@ -1607,7 +1607,9 @@ let private vmAddViommu (vm: KPtr) =
 
 type HvVsockSpec =
     { GuestCid: uint64
-      ListenPorts: uint32[] }
+      ListenPorts: uint32[]
+      CompartmentId: string
+      Marking: HvVsock.Rwl1Marking }
 
 type HvFsSpec =
     { Tag: string
@@ -1616,6 +1618,102 @@ type HvFsSpec =
 
 let private hvVsockBounceOff = 512<bytes>
 let private hvVsockBounceCap = 3584
+
+type private HvVsockStreamOut =
+    { mutable Buf: byte[]
+      mutable Off: int
+      mutable Len: int }
+
+type private HvVsockService =
+    { Store: LinuxCompartments.Store
+      Rwl1: HvVsock.Rwl1Session
+      PortalDec: HvVsock.Rct1Decoder
+      Portal: LinuxCompartments.PortalSession
+      CoKernelDec: HvVsock.Rct1Decoder
+      CoKernel: LinuxCompartments.CoKernelSession
+      OutBufs: HvVsockStreamOut[]
+      mutable LastRwl1Stream: int
+      mutable LastPortalStream: int
+      mutable LastCoKernelStream: int }
+
+let private hvVsockQueueReply (svc: HvVsockService) (streamId: int) (data: byte[]) : unit =
+    let st = svc.OutBufs.[streamId]
+    let avail = st.Len - st.Off
+    let need = avail + data.Length
+    let next = Array.zeroCreate<byte> need
+    let mutable i = 0
+    while i < avail do
+        next.[i] <- st.Buf.[st.Off + i]
+        i <- i + 1
+    let mutable j = 0
+    while j < data.Length do
+        next.[avail + j] <- data.[j]
+        j <- j + 1
+    st.Buf <- next
+    st.Off <- 0
+    st.Len <- need
+
+let private hvVsockFlushStreamOut (mux: HvVsock.VsockMux) (svc: HvVsockService) (streamId: int) : unit =
+    let st = svc.OutBufs.[streamId]
+    let rem = st.Len - st.Off
+    if rem > 0 then
+        let sent = HvVsock.hostSend mux streamId st.Buf st.Off rem
+        if sent > 0 then
+            st.Off <- st.Off + sent
+            if st.Off >= st.Len then
+                st.Buf <- Array.zeroCreate<byte> 0
+                st.Off <- 0
+                st.Len <- 0
+
+let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
+    let store = LinuxCompartments.createStore ()
+    LinuxCompartments.seedDefaultCompartments store
+    let provider = VfsScope.createMemProvider ()
+    match VfsScope.issueRootGrant provider 1L "" VfsScope.ReadWrite (256L * 1024L) 64 with
+    | VfsScope.Err _ -> None
+    | VfsScope.Ok grant ->
+        // Seed a readable demo file inside the portal's scoped VfsScope grant.
+        VfsScope.write grant "welcome.txt" (HvVsock.asciiToBytes "rbt-os portal VfsScope ready\n") |> ignore
+        let rwl1 =
+            HvVsock.createRwl1Session spec.Marking HvVsock.RWL1_DEFAULT_MAX_POOLS
+                (256UL * 1024UL) (512UL * 1024UL) true 131072
+        rwl1.OnCommit <- fun ev ->
+            putcLineAcquire ()
+            putS "[HV-VSOCK] rwl1 commit seq="; putd ev.CommitSeq
+            putS " label="; putS ev.Marking.Label
+            putS " ssd="; putd (if ev.Marking.ForceSsd then 1 else 0)
+            putS " pools="; putd ev.ActivePools
+            putS " poolBytes="; putd (int ev.TotalPoolBytes)
+            putS " commits="; putd ev.SurfaceCommits
+            nl ()
+            putcLineRelease ()
+        let outBufs = Array.zeroCreate<HvVsockStreamOut> HvVsock.maxStreams
+        for i = 0 to HvVsock.maxStreams - 1 do
+            outBufs.[i] <- { Buf = Array.zeroCreate<byte> 0; Off = 0; Len = 0 }
+        let compId = if spec.CompartmentId.Length > 0 then spec.CompartmentId else LinuxCompartments.CoKernelId
+        Some
+            { Store = store
+              Rwl1 = rwl1
+              PortalDec = HvVsock.createRct1Decoder 65536
+              Portal = LinuxCompartments.createPortalSession (LinuxCompartments.createPortalVfsFromScope grant)
+              CoKernelDec = HvVsock.createRct1Decoder 65536
+              CoKernel = LinuxCompartments.createCoKernelSession store compId
+              OutBufs = outBufs
+              LastRwl1Stream = -1
+              LastPortalStream = -1
+              LastCoKernelStream = -1 }
+
+let private hvVsockResetService (svc: HvVsockService) : unit =
+    HvVsock.resetRwl1Session svc.Rwl1
+    HvVsock.resetRct1Decoder svc.PortalDec
+    HvVsock.resetRct1Decoder svc.CoKernelDec
+    for i = 0 to svc.OutBufs.Length - 1 do
+        svc.OutBufs.[i].Buf <- Array.zeroCreate<byte> 0
+        svc.OutBufs.[i].Off <- 0
+        svc.OutBufs.[i].Len <- 0
+    svc.LastRwl1Stream <- -1
+    svc.LastPortalStream <- -1
+    svc.LastCoKernelStream <- -1
 
 let private hvVsockApplyListenPorts (mux: HvVsock.VsockMux) (ports: uint32[]) =
     for i = 0 to ports.Length - 1 do
@@ -1637,6 +1735,127 @@ let private hvVsockDrainTx (txq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (s
             left <- left - 1
     bqNoNotify txq 0
     used
+
+let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (rxBuf: byte[]) : unit =
+    for sid = 0 to HvVsock.maxStreams - 1 do
+        match HvVsock.streamState mux sid with
+        | HvVsock.Closed ->
+            let st = svc.OutBufs.[sid]
+            if st.Len > 0 then
+                st.Buf <- Array.zeroCreate<byte> 0
+                st.Off <- 0
+                st.Len <- 0
+            if svc.LastRwl1Stream = sid then
+                HvVsock.resetRwl1Session svc.Rwl1
+                svc.LastRwl1Stream <- -1
+            if svc.LastPortalStream = sid then
+                HvVsock.resetRct1Decoder svc.PortalDec
+                svc.LastPortalStream <- -1
+            if svc.LastCoKernelStream = sid then
+                HvVsock.resetRct1Decoder svc.CoKernelDec
+                svc.LastCoKernelStream <- -1
+        | _ ->
+            let port = HvVsock.streamHostPort mux sid
+            hvVsockFlushStreamOut mux svc sid
+            let mutable draining = true
+            while draining do
+                let got = HvVsock.hostRecv mux sid rxBuf 0 rxBuf.Length
+                if got <= 0 then
+                    draining <- false
+                elif port = HvVsock.VSOCK_PORT_WAYLAND then
+                    if svc.LastRwl1Stream <> sid then
+                        HvVsock.resetRwl1Session svc.Rwl1
+                        svc.LastRwl1Stream <- sid
+                    match HvVsock.rwl1Feed svc.Rwl1 rxBuf 0 got with
+                    | Ok frames ->
+                        for k = 0 to frames.Length - 1 do
+                            match frames.[k] with
+                            | HvVsock.Rwl1ShmCreate (pid, sz) ->
+                                putcLineAcquire ()
+                                putS "[HV-VSOCK] rwl1 shm_create id="; putd (int pid)
+                                putS " size="; putd (int sz)
+                                putS " label="; putS svc.Rwl1.Marking.Label
+                                nl ()
+                                putcLineRelease ()
+                            | HvVsock.Rwl1ShmClose pid ->
+                                putcLineAcquire ()
+                                putS "[HV-VSOCK] rwl1 shm_close id="; putd (int pid)
+                                putS " label="; putS svc.Rwl1.Marking.Label
+                                nl ()
+                                putcLineRelease ()
+                            | _ -> ()
+                    | Error err ->
+                        putcLineAcquire ()
+                        putS "[HV-VSOCK] rwl1 err="; putS (HvVsock.rwl1ErrorText err)
+                        putS " label="; putS svc.Rwl1.Marking.Label
+                        nl ()
+                        putcLineRelease ()
+                        HvVsock.hostReset mux sid |> ignore
+                        HvVsock.resetRwl1Session svc.Rwl1
+                        svc.LastRwl1Stream <- -1
+                        draining <- false
+                elif port = HvVsock.VSOCK_PORT_PORTAL then
+                    if svc.LastPortalStream <> sid then
+                        HvVsock.resetRct1Decoder svc.PortalDec
+                        svc.LastPortalStream <- sid
+                    match HvVsock.rct1Feed svc.PortalDec rxBuf 0 got with
+                    | Ok frames ->
+                        for k = 0 to frames.Length - 1 do
+                            let fr = frames.[k]
+                            let allowWs = (fr.MsgType = HvVsock.RCT1_PORTAL_CLIPBOARD_SET || fr.MsgType = HvVsock.RCT1_PORTAL_FILE_SAVE)
+                            let replyOpt =
+                                match HvVsock.rct1ParseFlatStringJson fr.Payload allowWs with
+                                | Error err -> HvVsock.rct1EncodeErr err
+                                | Ok kv ->
+                                    let (ok, text) = LinuxCompartments.handlePortalRequest svc.Portal fr.MsgType kv
+                                    if ok then HvVsock.rct1EncodeOk text
+                                    else HvVsock.rct1EncodeErr text
+                            match replyOpt with
+                            | Some reply -> hvVsockQueueReply svc sid reply
+                            | None -> ()
+                    | Error err ->
+                        match HvVsock.rct1EncodeErr err with
+                        | Some reply -> hvVsockQueueReply svc sid reply
+                        | None -> ()
+                        hvVsockFlushStreamOut mux svc sid
+                        HvVsock.hostReset mux sid |> ignore
+                        HvVsock.resetRct1Decoder svc.PortalDec
+                        svc.LastPortalStream <- -1
+                        draining <- false
+                elif port = HvVsock.VSOCK_PORT_COKERNEL then
+                    if svc.LastCoKernelStream <> sid then
+                        HvVsock.resetRct1Decoder svc.CoKernelDec
+                        svc.LastCoKernelStream <- sid
+                    match HvVsock.rct1Feed svc.CoKernelDec rxBuf 0 got with
+                    | Ok frames ->
+                        for k = 0 to frames.Length - 1 do
+                            let fr = frames.[k]
+                            let replyOpt =
+                                match HvVsock.rct1ParseFlatStringJson fr.Payload false with
+                                | Error err -> HvVsock.rct1EncodeErr err
+                                | Ok kv ->
+                                    let (ok, text) = LinuxCompartments.handleCoKernelRequest svc.CoKernel fr.MsgType kv
+                                    putcLineAcquire ()
+                                    putS "[HV-VSOCK] cokernel verb="; putS svc.CoKernel.LastVerb
+                                    putS " ok="; putd (if ok then 1 else 0)
+                                    putS " hb="; putd svc.CoKernel.Heartbeats
+                                    nl ()
+                                    putcLineRelease ()
+                                    if ok then HvVsock.rct1EncodeOk text
+                                    else HvVsock.rct1EncodeErr text
+                            match replyOpt with
+                            | Some reply -> hvVsockQueueReply svc sid reply
+                            | None -> ()
+                    | Error err ->
+                        match HvVsock.rct1EncodeErr err with
+                        | Some reply -> hvVsockQueueReply svc sid reply
+                        | None -> ()
+                        hvVsockFlushStreamOut mux svc sid
+                        HvVsock.hostReset mux sid |> ignore
+                        HvVsock.resetRct1Decoder svc.CoKernelDec
+                        svc.LastCoKernelStream <- -1
+                        draining <- false
+            hvVsockFlushStreamOut mux svc sid
 
 let private hvVsockFlushRx (rxq: KPtr) (bounce: KPtr) (mux: HvVsock.VsockMux) (scratch: byte[]) =
     HvVsock.pollCreditUpdate mux |> ignore
@@ -1666,88 +1885,161 @@ let private hvVsockProc (ring: int) (vmmRing: int) (slot: int) (spec: HvVsockSpe
     if spec.GuestCid <= HvVsock.VSOCK_CID_HOST then
         vioBackendSend vmmRing slot VIO_CODE_FAILED
     else
-        let page = pageAllocK ()
-        if kIsNull page then
+        match hvVsockCreateService spec with
+        | None ->
             vioBackendSend vmmRing slot VIO_CODE_FAILED
-        else
-            kZero page 4096<bytes>
-            let rxq = page
-            let txq = kAdd page (BQ_SIZE * 1<bytes>)
-            let evq = kAdd page ((BQ_SIZE * 2) * 1<bytes>)
-            let bounce = kAdd page hvVsockBounceOff
-            let mux = HvVsock.createMux spec.GuestCid
-            hvVsockApplyListenPorts mux spec.ListenPorts
-            let scratch = Array.zeroCreate<byte> (HvVsock.hdrSize + HvVsock.maxPayloadBytes)
-            let command = Recv ring
-            let work = Choose (command, Always 0)
-            let mutable rxPending = false
-            let mutable txPending = false
-            let mutable paused = 0
-            let mutable running = true
-            vioBackendSend vmmRing slot VIO_CODE_READY
-            while running do
-                let busy = paused = 0 && (txPending || (rxPending && HvVsock.txQueueCount mux > 0))
-                let x = syncUntil (if busy then work else command) deadlineNever
-                let m = hvRingUnpack x
-                if m <> 0 then
-                    let q = msgReadI64 m 0
-                    if q = 0 then
-                        bqSetup rxq m
-                        rxPending <- true
-                    elif q = 1 then
-                        bqSetup txq m
-                        txPending <- true
-                    elif q = 2 then
-                        bqSetup evq m
-                    msgRelease m
-                elif vioIsPauseControl x then
-                    paused <- vioBackendPause vmmRing slot paused x
-                elif x &&& 0xF000 = VIO_CODE_RESET then
-                    rxPending <- false
-                    txPending <- false
-                    HvVsock.resetAll mux
-                    hvVsockApplyListenPorts mux spec.ListenPorts
-                    kZero page 4096<bytes>
-                    paused <- paused &&& ~~~VIO_PAUSE_VM
-                    vioBackendSend vmmRing slot VIO_CODE_RESET_DONE
-                elif x &&& 0xF000 = VIO_CODE_DISABLE then
-                    let q = x &&& 0xFF
-                    if q = 0 then
-                        kZero rxq (BQ_SIZE * 1<bytes>)
+        | Some svc ->
+            let page = pageAllocK ()
+            if kIsNull page then
+                vioBackendSend vmmRing slot VIO_CODE_FAILED
+            else
+                kZero page 4096<bytes>
+                let rxq = page
+                let txq = kAdd page (BQ_SIZE * 1<bytes>)
+                let evq = kAdd page ((BQ_SIZE * 2) * 1<bytes>)
+                let bounce = kAdd page hvVsockBounceOff
+                let mux = HvVsock.createMux spec.GuestCid
+                hvVsockApplyListenPorts mux spec.ListenPorts
+                let scratch = Array.zeroCreate<byte> (HvVsock.hdrSize + HvVsock.maxPayloadBytes)
+                let svcBuf = Array.zeroCreate<byte> 16384
+                let command = Recv ring
+                let work = Choose (command, Always 0)
+                let mutable rxPending = false
+                let mutable txPending = false
+                let mutable paused = 0
+                let mutable running = true
+                vioBackendSend vmmRing slot VIO_CODE_READY
+                while running do
+                    let busy = paused = 0 && (txPending || (rxPending && HvVsock.txQueueCount mux > 0))
+                    let x = syncUntil (if busy then work else command) deadlineNever
+                    let m = hvRingUnpack x
+                    if m <> 0 then
+                        let q = msgReadI64 m 0
+                        if q = 0 then
+                            bqSetup rxq m
+                            rxPending <- true
+                        elif q = 1 then
+                            bqSetup txq m
+                            txPending <- true
+                        elif q = 2 then
+                            bqSetup evq m
+                        msgRelease m
+                    elif vioIsPauseControl x then
+                        paused <- vioBackendPause vmmRing slot paused x
+                    elif x &&& 0xF000 = VIO_CODE_RESET then
                         rxPending <- false
-                    elif q = 1 then
-                        kZero txq (BQ_SIZE * 1<bytes>)
                         txPending <- false
-                    elif q = 2 then
-                        kZero evq (BQ_SIZE * 1<bytes>)
-                    vioBackendSend vmmRing slot (VIO_CODE_DISABLED ||| (q <<< 4))
-                elif x = RING_CLOSED || x &&& 0xF000 = VIO_CODE_EXIT then
-                    running <- false
-                elif x = VIO_CODE_NOTIFY then
-                    rxPending <- true
-                elif x = (VIO_CODE_NOTIFY ||| 1) then
-                    txPending <- true
-                elif x = 0 && paused = 0 then
-                    let mutable used = 0
-                    if txPending then
-                        if hvVsockDrainTx txq bounce mux scratch then used <- used ||| 2
-                        txPending <- bqHasWork txq = 1
-                    if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
-                        if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
-                        rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0
-                    else
-                        rxPending <- false
-                    vioBackendQueuesUsed vmmRing slot used
-                    yield_ ()
-            HvVsock.resetAll mux
-            pageFreeK page
-            vioBackendSend vmmRing slot VIO_CODE_GONE
+                        hvVsockResetService svc
+                        HvVsock.resetAll mux
+                        hvVsockApplyListenPorts mux spec.ListenPorts
+                        kZero page 4096<bytes>
+                        paused <- paused &&& ~~~VIO_PAUSE_VM
+                        vioBackendSend vmmRing slot VIO_CODE_RESET_DONE
+                    elif x &&& 0xF000 = VIO_CODE_DISABLE then
+                        let q = x &&& 0xFF
+                        if q = 0 then
+                            kZero rxq (BQ_SIZE * 1<bytes>)
+                            rxPending <- false
+                        elif q = 1 then
+                            kZero txq (BQ_SIZE * 1<bytes>)
+                            txPending <- false
+                        elif q = 2 then
+                            kZero evq (BQ_SIZE * 1<bytes>)
+                        vioBackendSend vmmRing slot (VIO_CODE_DISABLED ||| (q <<< 4))
+                    elif x = RING_CLOSED || x &&& 0xF000 = VIO_CODE_EXIT then
+                        running <- false
+                    elif x = VIO_CODE_NOTIFY then
+                        rxPending <- true
+                    elif x = (VIO_CODE_NOTIFY ||| 1) then
+                        txPending <- true
+                    elif x = 0 && paused = 0 then
+                        let mutable used = 0
+                        if txPending then
+                            if hvVsockDrainTx txq bounce mux scratch then used <- used ||| 2
+                            txPending <- bqHasWork txq = 1
+                        hvVsockPumpServices mux svc svcBuf
+                        if HvVsock.txQueueCount mux > 0 && bqReady rxq = 1 then
+                            if hvVsockFlushRx rxq bounce mux scratch then used <- used ||| 1
+                            rxPending <- bqHasWork rxq = 1 && HvVsock.txQueueCount mux > 0
+                        else
+                            rxPending <- false
+                        vioBackendQueuesUsed vmmRing slot used
+                        yield_ ()
+                hvVsockResetService svc
+                HvVsock.resetAll mux
+                pageFreeK page
+                vioBackendSend vmmRing slot VIO_CODE_GONE
+
+let private hvFsBuildPackagesNixEntries (extraPaths: string[]) : HvFs.ClosureEntry[] =
+    let seedFromPackages () : HvFs.ClosureEntry[] option =
+        let backend = BlockLease.createRamBackend 64
+        match Packages.createStore backend 16 with
+        | Packages.Err _ -> None
+        | Packages.Ok pkgStore ->
+            match Packages.beginStage pkgStore HvFs.defaultNixDemoDir "1.0.0" Packages.UntrustedArtifact [||] [||] with
+            | Packages.Err _ -> None
+            | Packages.Ok st ->
+                let helloBytes = HvVsock.asciiToBytes HvFs.defaultNixDemoContent
+                let manifestBytes = HvVsock.asciiToBytes HvFs.defaultNixManifestContent
+                match Packages.addAsset st "hello.txt" helloBytes, Packages.addAsset st "manifest.txt" manifestBytes with
+                | Packages.Ok (), Packages.Ok () ->
+                    match Packages.commitStage st with
+                    | Packages.Err _ -> None
+                    | Packages.Ok ref_ ->
+                        match Packages.bindProfile pkgStore "linux-nixstore" [| ref_ |] with
+                        | Packages.Err _ -> None
+                        | Packages.Ok _ ->
+                            match Packages.delegateClosure pkgStore "linux-nixstore" with
+                            | Packages.Err _ -> None
+                            | Packages.Ok grant ->
+                                match Packages.resolve grant HvFs.defaultNixDemoDir with
+                                | Packages.Err _ -> None
+                                | Packages.Ok view ->
+                                    match Packages.listAssets view with
+                                    | Packages.Err _ -> None
+                                    | Packages.Ok assets ->
+                                        let tmp = Array.zeroCreate<HvFs.ClosureEntry> (assets.Length + 1 + extraPaths.Length)
+                                        let mutable count = 0
+                                        let mutable ok = true
+                                        let mutable i = 0
+                                        while ok && i < assets.Length do
+                                            let a = assets.[i]
+                                            match Packages.openAsset view a.Path with
+                                            | Packages.Ok bytes ->
+                                                tmp.[count] <- HvFs.closureEntryBytes (HvFs.defaultNixDemoDir + "/" + a.Path) bytes
+                                                count <- count + 1
+                                            | Packages.Err _ -> ok <- false
+                                            i <- i + 1
+                                        if not ok then None
+                                        else
+                                            tmp.[count] <- HvFs.closureEntryBytes HvFs.defaultNixCoreutilsReadmePath (HvVsock.asciiToBytes HvFs.defaultNixCoreutilsReadmeContent)
+                                            count <- count + 1
+                                            for k = 0 to extraPaths.Length - 1 do
+                                                let p = extraPaths.[k]
+                                                let mutable dup = false
+                                                let mutable j = 0
+                                                while j < count && not dup do
+                                                    if tmp.[j].StorePath = p then dup <- true
+                                                    j <- j + 1
+                                                if not dup then
+                                                    tmp.[count] <- HvFs.closureEntryBytes p (Array.zeroCreate<byte> 0)
+                                                    count <- count + 1
+                                            Some (if count = tmp.Length then tmp else Array.sub tmp 0 count)
+                | _ -> None
+    match seedFromPackages () with
+    | Some entries -> entries
+    | None ->
+        putS "[HV-FS] packages/1 seed fallback to static closure defaults\n"
+        HvFs.defaultNixStoreEntries ()
 
 let private hvFsMakeMount (spec: HvFsSpec) : HvFs.Mount option =
     if spec.ReadOnly then
         let entries =
-            Array.init spec.Paths.Length (fun i ->
-                HvFs.closureEntryBytes spec.Paths.[i] (Array.zeroCreate<byte> 0))
+            if spec.Tag = HvFs.defaultNixTag then
+                hvFsBuildPackagesNixEntries spec.Paths
+            else
+                Array.init spec.Paths.Length (fun i ->
+                    HvFs.closureEntryBytes spec.Paths.[i] (Array.zeroCreate<byte> 0))
         HvFs.tryCreateClosureRoMount entries
     else
         let provider = VfsScope.createMemProvider ()
@@ -1882,7 +2174,7 @@ let private vmAddFs (vm: KPtr) (spec: HvFsSpec) =
             putS "[HV] virtio-fs: invalid backing allowlist\n"
             false
         | Some _ ->
-            if not (vmStartBackendSized vm hvFsSlot hvFsId hvFsIrq 2 0L "hv-fs" 1048576L<bytes> (fun _ -> Some spec)
+            if not (vmStartBackendSized vm hvFsSlot hvFsId hvFsIrq 2 0L "hv-fs" 2097152L<bytes> (fun _ -> Some spec)
                         (fun (r, up, s) -> hvFsProc r up hvFsSlot s)) then false
             else
                 let s = vioSlot vm hvFsSlot

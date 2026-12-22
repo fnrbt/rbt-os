@@ -50,10 +50,15 @@ let private settle ready =
 
 let private defaultLinuxVsockSpec () : HvVsockSpec =
     { GuestCid = 3UL
-      ListenPorts = [| 5000u; 5001u; 5002u |] }
+      ListenPorts = [| HvVsock.VSOCK_PORT_WAYLAND; HvVsock.VSOCK_PORT_PORTAL; HvVsock.VSOCK_PORT_COKERNEL |]
+      CompartmentId = LinuxCompartments.CoKernelId
+      Marking =
+        { Label = "CO-KERNEL"
+          AccentRgb = LinuxCompartments.DefaultCoKernelAccent
+          ForceSsd = true } }
 
 let private defaultLinuxFsSpec () : HvFsSpec =
-    { Tag = "nixstore"
+    { Tag = HvFs.defaultNixTag
       ReadOnly = true
       Paths = [||] }
 
