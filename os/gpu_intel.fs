@@ -1687,7 +1687,7 @@ let intelBacklightLayout () =
     IntelScanout.backlightLayoutOf gpuPciDid intelDisplayVer (intelPchIsCnp = 1)
 
 let intelResolveBlc () =
-    if vbtBlcType = 2 || vbtBlcType < 0 then
+    if IntelScanout.vbtBlcUsesPchPwm vbtBlcType vbtBlcMethod then
         IntelScanout.normalizeBacklightController gpuPciDid intelDisplayVer (intelPchIsCnp = 1) vbtBlcController
     else -1
 
