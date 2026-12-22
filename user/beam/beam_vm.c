@@ -25,10 +25,14 @@ _Static_assert(offsetof(beam_proc_t, heap) +
 #define BEAM_HOF_ANY_STEP     5U
 #define BEAM_HOF_ALL_STEP     6U
 #define BEAM_HOF_FOREACH_STEP     7U
-#define BEAM_HOF_MAPS_FOLD_STEP   8U
-#define BEAM_HOF_MAPS_MAP_STEP    9U
-#define BEAM_HOF_MAPS_FILTER_STEP 10U
-#define BEAM_HOF_FRAME_WORDS      5U
+#define BEAM_HOF_MAPS_FOLD_STEP      8U
+#define BEAM_HOF_MAPS_MAP_STEP       9U
+#define BEAM_HOF_MAPS_FILTER_STEP    10U
+#define BEAM_HOF_FLATMAP_STEP        11U
+#define BEAM_HOF_PARTITION_STEP      12U
+#define BEAM_HOF_MAPS_FOREACH_STEP   13U
+#define BEAM_HOF_MAPS_FILTERMAP_STEP 14U
+#define BEAM_HOF_FRAME_WORDS         5U
 
 static inline uint32_t proc_heap_cap_for_pages(uint32_t pages) {
     if (pages <= BEAM_PROC_ARENA_PAGES) {
@@ -635,6 +639,9 @@ void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps) {
     vm->a_keystore = must_intern(vm, "keystore");
     vm->a_append = must_intern(vm, "append");
     vm->a_flatten = must_intern(vm, "flatten");
+    vm->a_flatmap = must_intern(vm, "flatmap");
+    vm->a_partition = must_intern(vm, "partition");
+    vm->a_filtermap = must_intern(vm, "filtermap");
     vm->a_map = must_intern(vm, "map");
     vm->a_filter = must_intern(vm, "filter");
     vm->a_fold = must_intern(vm, "fold");
@@ -642,6 +649,7 @@ void beam_vm_init(beam_vm_t *vm, beam_alloc_ops_t alloc, beam_cap_ops_t caps) {
     vm->a_foldr = must_intern(vm, "foldr");
     vm->a_any = must_intern(vm, "any");
     vm->a_foreach = must_intern(vm, "foreach");
+    vm->a_length = must_intern(vm, "length");
     vm->a_size = must_intern(vm, "size");
     vm->a_rbt_cap = must_intern(vm, "rbt_cap");
     vm->a_clock_ns = must_intern(vm, "clock_ns");
@@ -1563,6 +1571,30 @@ static int lookup_mfa(const beam_vm_t *vm, uint32_t mod_idx, uint32_t pc, trace_
         if (pc == BEAM_HOF_MAPS_FILTER_STEP) {
             out->mod_atom = vm->a_maps;
             out->fun_atom = vm->a_filter;
+            out->arity = 2U;
+            return 1;
+        }
+        if (pc == BEAM_HOF_FLATMAP_STEP) {
+            out->mod_atom = vm->a_lists;
+            out->fun_atom = vm->a_flatmap;
+            out->arity = 2U;
+            return 1;
+        }
+        if (pc == BEAM_HOF_PARTITION_STEP) {
+            out->mod_atom = vm->a_lists;
+            out->fun_atom = vm->a_partition;
+            out->arity = 2U;
+            return 1;
+        }
+        if (pc == BEAM_HOF_MAPS_FOREACH_STEP) {
+            out->mod_atom = vm->a_maps;
+            out->fun_atom = vm->a_foreach;
+            out->arity = 2U;
+            return 1;
+        }
+        if (pc == BEAM_HOF_MAPS_FILTERMAP_STEP) {
+            out->mod_atom = vm->a_maps;
+            out->fun_atom = vm->a_filtermap;
             out->arity = 2U;
             return 1;
         }
@@ -2893,16 +2925,16 @@ static int hof_prepare_call(const beam_vm_t *vm, beam_proc_t *proc,
 }
 
 /* Push a GC-traced 5-word trampoline frame on proc->stack[] for iterative
- * lists:{map/2,filter/2,foldl/3,foldr/3,any/2,all/2,foreach/2} closure
- * dispatch. Zero host C recursion; every closure step and trampoline return
- * accounts reductions fairly.
+ * lists:{map/2,filter/2,flatmap/2,partition/2,foldl/3,foldr/3,any/2,all/2,foreach/2}
+ * closure dispatch. Zero host C recursion; every closure step and trampoline
+ * return accounts reductions fairly.
  *
  * Frame layout at base = proc->stack_top - BEAM_HOF_FRAME_WORDS:
  *   base + 0: saved_cp   (stack_is_cp = 1)
  *   base + 1: fun        (closure term, GC-traced)
  *   base + 2: rem        (remaining input list, GC-traced)
- *   base + 3: acc        (reversed output for map/filter; NIL otherwise)
- *   base + 4: cur_hd     (current head for filter; NIL otherwise)
+ *   base + 3: acc        (reversed output; {SatRev, NonSatRev} for partition; NIL otherwise)
+ *   base + 4: cur_hd     (current head for filter/partition; NIL otherwise)
  */
 static bif_status_t lists_hof_enter(beam_vm_t *vm, beam_proc_t **proc_io,
                                     const beam_term_t *args, uint32_t argc,
@@ -2941,6 +2973,24 @@ static bif_status_t lists_hof_enter(beam_vm_t *vm, beam_proc_t **proc_io,
             *out_res = beam_make_atom(vm->a_true);
         } else if (hof_step == BEAM_HOF_FOREACH_STEP) {
             *out_res = beam_make_atom(vm->a_ok);
+        } else if (hof_step == BEAM_HOF_PARTITION_STEP) {
+            /* Order matches lists:partition(Pred, List) i.e. args[0..1]. */
+            beam_term_t saved[2] = { fun_term, list_term };
+            bif_status_t hst = bif_ensure_heap_saving_args(
+                vm, proc_io, args, argc, saved, 3U, live_x, NULL,
+                out_exit_reason, out_is_crash);
+            if (hst != BIF_DONE) {
+                return hst;
+            }
+            proc = *proc_io;
+            beam_term_t pair[2] = { BEAM_TERM_NIL, BEAM_TERM_NIL };
+            if (buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                                2U, pair, out_res) != BEAM_OK) {
+                vm->stats.heap_limit_kills++;
+                *out_exit_reason = beam_make_atom(vm->a_heap_limit);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
         } else {
             *out_res = BEAM_TERM_NIL;
         }
@@ -3027,7 +3077,9 @@ static bif_status_t lists_hof_enter(beam_vm_t *vm, beam_proc_t **proc_io,
     stack_cp_clear(proc, base + 2U);
     proc->stack[base + 3U] = BEAM_TERM_NIL;
     stack_cp_clear(proc, base + 3U);
-    proc->stack[base + 4U] = (hof_step == BEAM_HOF_FILTER_STEP) ? hd : BEAM_TERM_NIL;
+    proc->stack[base + 4U] =
+        (hof_step == BEAM_HOF_FILTER_STEP || hof_step == BEAM_HOF_PARTITION_STEP)
+            ? hd : BEAM_TERM_NIL;
     stack_cp_clear(proc, base + 4U);
     proc->stack_top = base + BEAM_HOF_FRAME_WORDS;
 
@@ -3050,15 +3102,16 @@ static bif_status_t lists_hof_enter(beam_vm_t *vm, beam_proc_t **proc_io,
 }
 
 /* Push a GC-traced 5-word trampoline frame on proc->stack[] for iterative
- * maps:{fold/3,map/2,filter/2} closure dispatch over an immutable map
- * snapshot list of {K, V} 2-tuples. Zero host C recursion; GC/growth-safe.
+ * maps:{fold/3,map/2,filter/2,foreach/2,filtermap/2} closure dispatch over an
+ * immutable map snapshot list of {K, V} 2-tuples. Zero host C recursion;
+ * GC/growth-safe.
  *
  * Frame layout at base = proc->stack_top - BEAM_HOF_FRAME_WORDS:
  *   base + 0: saved_cp   (stack_is_cp = 1)
  *   base + 1: fun        (closure term, GC-traced)
  *   base + 2: rem        (remaining {K, V} snapshot list, GC-traced)
- *   base + 3: acc        (reversed {K, V} output list for map/filter; NIL for fold)
- *   base + 4: cur_pair   (current {K, V} tuple for map/filter; NIL for fold)
+ *   base + 3: acc        (reversed {K, V} output list for map/filter/filtermap; NIL for fold/foreach)
+ *   base + 4: cur_pair   (current {K, V} tuple for map/filter/filtermap; NIL for fold/foreach)
  */
 static bif_status_t maps_hof_enter(beam_vm_t *vm, beam_proc_t **proc_io,
                                    const beam_term_t *args, uint32_t argc,
@@ -3091,8 +3144,9 @@ static bif_status_t maps_hof_enter(beam_vm_t *vm, beam_proc_t **proc_io,
         return BIF_FAIL_EXIT;
     }
     int is_fold = (hof_step == BEAM_HOF_MAPS_FOLD_STEP);
+    int is_foreach = (hof_step == BEAM_HOF_MAPS_FOREACH_STEP);
     if (cnt == 0U) {
-        *out_res = is_fold ? init_acc : map_term;
+        *out_res = is_fold ? init_acc : (is_foreach ? beam_make_atom(vm->a_ok) : map_term);
         return BIF_DONE;
     }
     if (proc->stack_top > BEAM_PROC_STACK_WORDS - BEAM_HOF_FRAME_WORDS) {
@@ -3132,7 +3186,7 @@ static bif_status_t maps_hof_enter(beam_vm_t *vm, beam_proc_t **proc_io,
         return BIF_FAIL_EXIT;
     }
     if (cnt == 0U) {
-        *out_res = is_fold ? init_acc : map_term;
+        *out_res = is_fold ? init_acc : (is_foreach ? beam_make_atom(vm->a_ok) : map_term);
         return BIF_DONE;
     }
     /* Build immutable snapshot list in map order (iterate backwards). */
@@ -3183,7 +3237,7 @@ static bif_status_t maps_hof_enter(beam_vm_t *vm, beam_proc_t **proc_io,
     stack_cp_clear(proc, base + 2U);
     proc->stack[base + 3U] = BEAM_TERM_NIL;
     stack_cp_clear(proc, base + 3U);
-    proc->stack[base + 4U] = is_fold ? BEAM_TERM_NIL : first_pair;
+    proc->stack[base + 4U] = (is_fold || is_foreach) ? BEAM_TERM_NIL : first_pair;
     stack_cp_clear(proc, base + 4U);
     proc->stack_top = base + BEAM_HOF_FRAME_WORDS;
 
@@ -3797,6 +3851,16 @@ static bif_status_t dispatch_bif(beam_vm_t *vm, beam_proc_t **proc_io,
             *out_res = beam_make_atom(
                 term_is_map(proc->heap, proc->heap_top, args[0], NULL, NULL)
                     ? vm->a_true : vm->a_false);
+            return BIF_DONE;
+        }
+        if (fun_atom == vm->a_length && arity == 1U) {
+            uint32_t len = 0U;
+            if (lists_validate_proper(proc->heap, proc->heap_top, args[0], &len) != BEAM_OK) {
+                *out_exit_reason = beam_make_atom(vm->a_badarg);
+                *out_is_crash = 1;
+                return BIF_FAIL_EXIT;
+            }
+            *out_res = beam_make_int((int64_t)len);
             return BIF_DONE;
         }
         if (beam_bytes_eq(fname, flen, "map_size", 8U) && arity == 1U) {
@@ -4587,6 +4651,20 @@ static bif_status_t dispatch_bif(beam_vm_t *vm, beam_proc_t **proc_io,
                                   out_exit_reason, out_is_crash,
                                   out_has_detail, out_detail);
         }
+        if (fun_atom == vm->a_foreach && arity == 2U) {
+            return maps_hof_enter(vm, proc_io, args, arity, BEAM_HOF_MAPS_FOREACH_STEP, 2U,
+                                  args[0], args[1], BEAM_TERM_NIL, live_x,
+                                  allow_tail_call, out_res,
+                                  out_exit_reason, out_is_crash,
+                                  out_has_detail, out_detail);
+        }
+        if (fun_atom == vm->a_filtermap && arity == 2U) {
+            return maps_hof_enter(vm, proc_io, args, arity, BEAM_HOF_MAPS_FILTERMAP_STEP, 2U,
+                                  args[0], args[1], BEAM_TERM_NIL, live_x,
+                                  allow_tail_call, out_res,
+                                  out_exit_reason, out_is_crash,
+                                  out_has_detail, out_detail);
+        }
         /* Unknown maps:* function -> fail closed with cap_denied. */
         vm->stats.cap_denials++;
         *out_exit_reason = beam_make_atom(vm->a_cap_denied);
@@ -4927,6 +5005,18 @@ static bif_status_t dispatch_bif(beam_vm_t *vm, beam_proc_t **proc_io,
         }
         if (fun_atom == vm->a_foreach && arity == 2U) {
             return lists_hof_enter(vm, proc_io, args, arity, BEAM_HOF_FOREACH_STEP, 1U,
+                                   args[0], args[1], BEAM_TERM_NIL, live_x,
+                                   allow_tail_call, out_res,
+                                   out_exit_reason, out_is_crash);
+        }
+        if (fun_atom == vm->a_flatmap && arity == 2U) {
+            return lists_hof_enter(vm, proc_io, args, arity, BEAM_HOF_FLATMAP_STEP, 1U,
+                                   args[0], args[1], BEAM_TERM_NIL, live_x,
+                                   allow_tail_call, out_res,
+                                   out_exit_reason, out_is_crash);
+        }
+        if (fun_atom == vm->a_partition && arity == 2U) {
+            return lists_hof_enter(vm, proc_io, args, arity, BEAM_HOF_PARTITION_STEP, 1U,
                                    args[0], args[1], BEAM_TERM_NIL, live_x,
                                    allow_tail_call, out_res,
                                    out_exit_reason, out_is_crash);
@@ -5361,9 +5451,12 @@ static int step_hof_trampoline(beam_vm_t *vm, beam_proc_t **proc_io,
 
     int is_fold = (hof_step == BEAM_HOF_FOLDL_STEP || hof_step == BEAM_HOF_FOLDR_STEP);
     int is_maps_fold = (hof_step == BEAM_HOF_MAPS_FOLD_STEP);
+    int is_maps_foreach = (hof_step == BEAM_HOF_MAPS_FOREACH_STEP);
     int is_maps_hof = (hof_step == BEAM_HOF_MAPS_FOLD_STEP ||
                        hof_step == BEAM_HOF_MAPS_MAP_STEP ||
-                       hof_step == BEAM_HOF_MAPS_FILTER_STEP);
+                       hof_step == BEAM_HOF_MAPS_FILTER_STEP ||
+                       hof_step == BEAM_HOF_MAPS_FOREACH_STEP ||
+                       hof_step == BEAM_HOF_MAPS_FILTERMAP_STEP);
     beam_term_t ret_val = proc->x[0];
     beam_term_t new_acc = BEAM_TERM_NIL;
     if (hof_step == BEAM_HOF_MAP_STEP) {
@@ -5431,8 +5524,100 @@ static int step_hof_trampoline(beam_vm_t *vm, beam_proc_t **proc_io,
                                         &top_mfa, root_slot, root_gen);
             return BEAM_OK;
         }
-    } else if (hof_step == BEAM_HOF_FOREACH_STEP) {
-        /* Discard closure return value; side effects already ran left-to-right. */
+    } else if (hof_step == BEAM_HOF_FOREACH_STEP || hof_step == BEAM_HOF_MAPS_FOREACH_STEP) {
+        /* Discard closure return value; side effects already ran in order. */
+    } else if (hof_step == BEAM_HOF_FLATMAP_STEP) {
+        uint32_t sub_len = 0U;
+        if (lists_validate_proper(proc->heap, proc->heap_top, ret_val, &sub_len) != BEAM_OK) {
+            terminate_proc_crash(vm, proc, vm->a_badarg, &top_mfa, root_slot, root_gen);
+            return BEAM_OK;
+        }
+        if (sub_len == 0U) {
+            new_acc = proc->stack[base + 3U];
+        } else {
+            if (sub_len > UINT32_MAX / 2U) {
+                return handle_heap_full(vm, proc, root_slot, root_gen);
+            }
+            uint32_t need = 2U * sub_len;
+            int rc = ensure_heap_space(vm, proc_io, need, 1U);
+            proc = *proc_io;
+            if (rc == BEAM_ERR_HEAP_FULL) {
+                return handle_heap_full(vm, proc, root_slot, root_gen);
+            }
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            ret_val = proc->x[0];
+            new_acc = proc->stack[base + 3U];
+            beam_term_t cur = ret_val;
+            for (uint32_t i = 0U; i < sub_len; i++) {
+                beam_term_t c_hd = BEAM_TERM_NIL;
+                beam_term_t c_tl = BEAM_TERM_NIL;
+                if (beam_buf_list_hd(proc->heap, proc->heap_top, cur, &c_hd) != BEAM_OK ||
+                    beam_buf_list_tl(proc->heap, proc->heap_top, cur, &c_tl) != BEAM_OK) {
+                    return BEAM_ERR_CORRUPT;
+                }
+                beam_term_t next_acc = BEAM_TERM_NIL;
+                rc = buf_alloc_cons(proc->heap, proc->heap_cap, &proc->heap_top,
+                                    c_hd, new_acc, &next_acc);
+                if (rc != BEAM_OK) {
+                    return handle_heap_full(vm, proc, root_slot, root_gen);
+                }
+                new_acc = next_acc;
+                cur = c_tl;
+            }
+            proc->stack[base + 3U] = new_acc;
+        }
+    } else if (hof_step == BEAM_HOF_PARTITION_STEP) {
+        int keep = -1;
+        if (ret_val == beam_make_atom(vm->a_true)) {
+            keep = 1;
+        } else if (ret_val == beam_make_atom(vm->a_false)) {
+            keep = 0;
+        } else {
+            terminate_proc_crash_detail(vm, proc, vm->a_case_clause,
+                                        1, ret_val, proc->heap, proc->heap_top,
+                                        &top_mfa, root_slot, root_gen);
+            return BEAM_OK;
+        }
+        /* 2 words for cons cell + 3 words for {SatRev, NonSatRev} tuple = 5 words. */
+        int rc = ensure_heap_space(vm, proc_io, 5U, 1U);
+        proc = *proc_io;
+        if (rc == BEAM_ERR_HEAP_FULL) {
+            return handle_heap_full(vm, proc, root_slot, root_gen);
+        }
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        beam_term_t cur_hd = proc->stack[base + 4U];
+        beam_term_t old_acc = proc->stack[base + 3U];
+        beam_term_t sat_rev = BEAM_TERM_NIL;
+        beam_term_t nonsat_rev = BEAM_TERM_NIL;
+        if (old_acc != BEAM_TERM_NIL) {
+            if (hof_pair_unpack(proc->heap, proc->heap_top, old_acc,
+                                &sat_rev, &nonsat_rev) != BEAM_OK) {
+                return BEAM_ERR_CORRUPT;
+            }
+        }
+        beam_term_t next_cons = BEAM_TERM_NIL;
+        if (keep) {
+            rc = buf_alloc_cons(proc->heap, proc->heap_cap, &proc->heap_top,
+                                cur_hd, sat_rev, &next_cons);
+            sat_rev = next_cons;
+        } else {
+            rc = buf_alloc_cons(proc->heap, proc->heap_cap, &proc->heap_top,
+                                cur_hd, nonsat_rev, &next_cons);
+            nonsat_rev = next_cons;
+        }
+        if (rc == BEAM_OK) {
+            beam_term_t pair[2] = { sat_rev, nonsat_rev };
+            rc = buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                                 2U, pair, &new_acc);
+        }
+        if (rc != BEAM_OK) {
+            return handle_heap_full(vm, proc, root_slot, root_gen);
+        }
+        proc->stack[base + 3U] = new_acc;
     } else if (hof_step == BEAM_HOF_MAPS_MAP_STEP) {
         /* 3 words for {K, NewV} tuple + 2 words for cons cell = 5 words. */
         int rc = ensure_heap_space(vm, proc_io, 5U, 1U);
@@ -5488,6 +5673,70 @@ static int step_hof_trampoline(beam_vm_t *vm, beam_proc_t **proc_io,
                                         &top_mfa, root_slot, root_gen);
             return BEAM_OK;
         }
+    } else if (hof_step == BEAM_HOF_MAPS_FILTERMAP_STEP) {
+        beam_term_t tag_term = BEAM_TERM_NIL;
+        beam_term_t mapped_val = BEAM_TERM_NIL;
+        if (ret_val == beam_make_atom(vm->a_true)) {
+            int rc = ensure_heap_space(vm, proc_io, 2U, 1U);
+            proc = *proc_io;
+            if (rc == BEAM_ERR_HEAP_FULL) {
+                return handle_heap_full(vm, proc, root_slot, root_gen);
+            }
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            beam_term_t cur_pair = proc->stack[base + 4U];
+            beam_term_t old_acc = proc->stack[base + 3U];
+            rc = buf_alloc_cons(proc->heap, proc->heap_cap, &proc->heap_top,
+                                cur_pair, old_acc, &new_acc);
+            if (rc != BEAM_OK) {
+                return handle_heap_full(vm, proc, root_slot, root_gen);
+            }
+            proc->stack[base + 3U] = new_acc;
+        } else if (ret_val == beam_make_atom(vm->a_false)) {
+            new_acc = proc->stack[base + 3U];
+        } else if (hof_pair_unpack(proc->heap, proc->heap_top, ret_val,
+                                   &tag_term, &mapped_val) == BEAM_OK &&
+                   tag_term == beam_make_atom(vm->a_true)) {
+            /* 3 words for {K, NewV} tuple + 2 words for cons cell = 5 words. */
+            int rc = ensure_heap_space(vm, proc_io, 5U, 1U);
+            proc = *proc_io;
+            if (rc == BEAM_ERR_HEAP_FULL) {
+                return handle_heap_full(vm, proc, root_slot, root_gen);
+            }
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            ret_val = proc->x[0];
+            if (hof_pair_unpack(proc->heap, proc->heap_top, ret_val,
+                                &tag_term, &mapped_val) != BEAM_OK) {
+                return BEAM_ERR_CORRUPT;
+            }
+            beam_term_t cur_pair = proc->stack[base + 4U];
+            beam_term_t cur_k = BEAM_TERM_NIL, cur_v = BEAM_TERM_NIL;
+            if (hof_pair_unpack(proc->heap, proc->heap_top, cur_pair,
+                                &cur_k, &cur_v) != BEAM_OK) {
+                return BEAM_ERR_CORRUPT;
+            }
+            beam_term_t kv[2] = { cur_k, mapped_val };
+            beam_term_t new_pair = BEAM_TERM_NIL;
+            beam_term_t old_acc = proc->stack[base + 3U];
+            rc = buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                                 2U, kv, &new_pair);
+            if (rc == BEAM_OK) {
+                rc = buf_alloc_cons(proc->heap, proc->heap_cap, &proc->heap_top,
+                                    new_pair, old_acc, &new_acc);
+            }
+            if (rc != BEAM_OK) {
+                return handle_heap_full(vm, proc, root_slot, root_gen);
+            }
+            proc->stack[base + 3U] = new_acc;
+        } else {
+            terminate_proc_crash_detail(vm, proc, vm->a_case_clause,
+                                        1, ret_val, proc->heap, proc->heap_top,
+                                        &top_mfa, root_slot, root_gen);
+            return BEAM_OK;
+        }
     } else {
         /* BEAM_HOF_FOLDL_STEP / BEAM_HOF_FOLDR_STEP / BEAM_HOF_MAPS_FOLD_STEP */
         new_acc = ret_val;
@@ -5498,13 +5747,49 @@ static int step_hof_trampoline(beam_vm_t *vm, beam_proc_t **proc_io,
 
     if (rem == BEAM_TERM_NIL) {
         beam_term_t result = new_acc;
-        if (hof_step == BEAM_HOF_MAP_STEP || hof_step == BEAM_HOF_FILTER_STEP) {
+        if (hof_step == BEAM_HOF_MAP_STEP || hof_step == BEAM_HOF_FILTER_STEP ||
+            hof_step == BEAM_HOF_FLATMAP_STEP) {
             int rc = lists_reverse_private_spine(proc->heap, proc->heap_top,
                                                  new_acc, &result);
             if (rc != BEAM_OK) {
                 return rc;
             }
-        } else if (hof_step == BEAM_HOF_MAPS_MAP_STEP || hof_step == BEAM_HOF_MAPS_FILTER_STEP) {
+        } else if (hof_step == BEAM_HOF_PARTITION_STEP) {
+            int rc = ensure_heap_space(vm, proc_io, 3U, 0U);
+            proc = *proc_io;
+            if (rc == BEAM_ERR_HEAP_FULL) {
+                return handle_heap_full(vm, proc, root_slot, root_gen);
+            }
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            new_acc = proc->stack[base + 3U];
+            beam_term_t sat_rev = BEAM_TERM_NIL;
+            beam_term_t nonsat_rev = BEAM_TERM_NIL;
+            if (new_acc != BEAM_TERM_NIL) {
+                if (hof_pair_unpack(proc->heap, proc->heap_top, new_acc,
+                                    &sat_rev, &nonsat_rev) != BEAM_OK) {
+                    return BEAM_ERR_CORRUPT;
+                }
+            }
+            beam_term_t sat = BEAM_TERM_NIL;
+            beam_term_t nonsat = BEAM_TERM_NIL;
+            rc = lists_reverse_private_spine(proc->heap, proc->heap_top, sat_rev, &sat);
+            if (rc == BEAM_OK) {
+                rc = lists_reverse_private_spine(proc->heap, proc->heap_top, nonsat_rev, &nonsat);
+            }
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            beam_term_t pair[2] = { sat, nonsat };
+            rc = buf_alloc_tuple(proc->heap, proc->heap_cap, &proc->heap_top,
+                                 2U, pair, &result);
+            if (rc != BEAM_OK) {
+                return handle_heap_full(vm, proc, root_slot, root_gen);
+            }
+        } else if (hof_step == BEAM_HOF_MAPS_MAP_STEP ||
+                   hof_step == BEAM_HOF_MAPS_FILTER_STEP ||
+                   hof_step == BEAM_HOF_MAPS_FILTERMAP_STEP) {
             uint32_t out_cnt = 0U;
             beam_term_t cur = new_acc;
             while (cur != BEAM_TERM_NIL) {
@@ -5552,7 +5837,7 @@ static int step_hof_trampoline(beam_vm_t *vm, beam_proc_t **proc_io,
             result = beam_make_atom(vm->a_false);
         } else if (hof_step == BEAM_HOF_ALL_STEP) {
             result = beam_make_atom(vm->a_true);
-        } else if (hof_step == BEAM_HOF_FOREACH_STEP) {
+        } else if (hof_step == BEAM_HOF_FOREACH_STEP || hof_step == BEAM_HOF_MAPS_FOREACH_STEP) {
             result = beam_make_atom(vm->a_ok);
         }
         hof_pop_and_return(vm, proc, base, result, root_slot, root_gen);
@@ -5574,14 +5859,16 @@ static int step_hof_trampoline(beam_vm_t *vm, beam_proc_t **proc_io,
             return BEAM_OK;
         }
         proc->stack[base + 2U] = next_tl;
-        proc->stack[base + 4U] = is_maps_fold ? BEAM_TERM_NIL : next_hd;
+        proc->stack[base + 4U] = (is_maps_fold || is_maps_foreach) ? BEAM_TERM_NIL : next_hd;
         proc->cp_mod = BEAM_HOF_MOD_ID;
         proc->cp_pc = hof_step;
         beam_term_t call_args[3] = { next_k, next_v, is_maps_fold ? new_acc : BEAM_TERM_NIL };
         return hof_prepare_call_args(vm, proc, fun_term, is_maps_fold ? 3U : 2U, call_args);
     }
     proc->stack[base + 2U] = next_tl;
-    proc->stack[base + 4U] = (hof_step == BEAM_HOF_FILTER_STEP) ? next_hd : BEAM_TERM_NIL;
+    proc->stack[base + 4U] =
+        (hof_step == BEAM_HOF_FILTER_STEP || hof_step == BEAM_HOF_PARTITION_STEP)
+            ? next_hd : BEAM_TERM_NIL;
     proc->cp_mod = BEAM_HOF_MOD_ID;
     proc->cp_pc = hof_step;
     uint32_t fun_arity = is_fold ? 2U : 1U;
