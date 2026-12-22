@@ -271,6 +271,45 @@ unchanged:
   Navi 22 engine mode can be exercised via `FakeAmd.Native` without altering
   cold defaults.
 
+Wave 5 extends `fakeamd/Core/Navi22.fs` and `os/gpu_amd.fs` while keeping the
+default 3-arg `Navi22` constructor and default `--chip navi22` native
+invocation cold (`C2PMSG_81 = 0`, `CP_MEC_CNTL` halted, no doorbell/IH/PSP/
+SDMA/CP/MEC execution) so `aperture`, `discovery` and `rom` remain unchanged:
+- **Opt-in GFX10 MEC / KIQ minimal stub** (`gc_10_3_0_offset.h`,
+  `gc_10_3_0_sh_mask.h`, `gfx_v10_0.c`, `v10_structs.h`, `nvd.h`):
+  registers `CP_MEC_DOORBELL_RANGE_{LOWER,UPPER}` (`0x1DFC`/`0x1DFD`),
+  `CP_ME{1,2}_PIPE0..3_INT_CNTL` (`0x1E25`/`0x1E29`), banked HQD window
+  `CP_MQD_BASE_ADDR..CP_HQD_PQ_WPTR_HI` (`0x1FA9..0x1FE0`, matching
+  `struct v10_compute_mqd` dwords `128..183`), and GC segment 1
+  `RLC_CP_SCHEDULERS` (`0x4CA1`, enable bit `0x80`),
+  `CP_MEC_ME{1,2}_UCODE_DATA` (`0x581B`/`0x581D`). `GRBM_GFX_CNTL` selects
+  `(me, pipe, queue)` for HQD MMIO reads/writes; `CP_MEC_CNTL` resets halted
+  (`MEC_ME2_HALT` bit 28 | `MEC_ME1_HALT` bit 30). Reuses the shared GFX10 PM4
+  executor with per-queue `AtomicReturn`, IB pause/resume stack, `RPTR`
+  writeback, and EOP delivery via `CP_ME{1,2}_PIPE{n}_INT_CNTL` bit 26. KIQ
+  queues support `MAP_QUEUES` (`0xA2`), `UNMAP_QUEUES` (`0xA3`, writing back
+  MQD `rptr`/`wptr`), and `QUERY_STATUS` (`0xA4`); these packets fault cleanly
+  if submitted on ring 0 or a non-KIQ queue. Active HQDs dispatch via BAR 2
+  64-bit doorbells (with unowned doorbells buffered while `kiqPending ()`), and
+  `CP_HQD_DEQUEUE_REQUEST` unmaps via MMIO. `PollMec()` resumes paused compute
+  queues.
+- **IH ring 1 automatic GFXHUB retry-fault routing** (`gc_10_3_0_sh_mask.h`,
+  `gfxhub_v2_1.c`, `gmc_v10_0.c`, `amdgpu_gmc.h`): when `enableMailboxStubs`
+  is active, IH ring 1 is enabled, `GCVM_L2_PROTECTION_FAULT_CNTL` bit 31
+  (`CRASH_ON_RETRY_FAULT`) is clear, and either default protection faults
+  (`bits [12:2]`, `0x1FFC`) or `GCVM_L2_PROTECTION_FAULT_CNTL2` bit 19
+  (`ENABLE_RETRY_FAULT_INTERRUPT`) is set, GFXHUB faults route automatically
+  to IH ring 1 (`ringId = 1`) with `AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY`
+  (`0x80`) and `READ`/`WRITE` (`0x40`/`0x20`) set in `src_data[1]`. Non-retry
+  faults or disabled ring 1 continue routing to IH ring 0 with unchanged IV
+  encoding.
+- **Pure read-only Navi 22 discovery probe helper** (`os/gpu_amd.fs`): adds
+  `amdValidateNavi22Discovery` and `amdProbeNavi22` verifying `1002:73df`,
+  BAR0/BAR2/BAR5 aperture flags and bounds, `ASIC_STRAP`, `RCC_CONFIG_MEMSIZE`,
+  `GCMC_VM_FB_LOCATION_{BASE,TOP}`, `MP0_C2PMSG_33` ready bit 31, and
+  `MP0_C2PMSG_81` without writing PCI/MMIO registers, calling `barBytes`,
+  adding module mutables, or altering Vega/DCN paths.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |

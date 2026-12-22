@@ -279,6 +279,14 @@ module Navi22Regs =
     let GFX_10_1_SRCID_CP_EOP_INTERRUPT = 181
     let GFX_10_1_SRCID_CP_BAD_OPCODE_ERROR = 183
 
+    // GFXHUB v2.1 fault control / retry masks (gc_10_3_0_sh_mask.h, amdgpu_gmc.h)
+    let GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK = 0x00001FFCu
+    let GCVM_L2_PROTECTION_FAULT_CNTL_CRASH_ON_RETRY = 0x80000000u
+    let GCVM_L2_PROTECTION_FAULT_CNTL2_ENABLE_RETRY_INT = 0x00080000u
+    let AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE = 0x20u
+    let AMDGPU_GMC9_FAULT_SOURCE_DATA_READ = 0x40u
+    let AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY = 0x80u
+
     // GC 10.3.2 GFX10 CP ring 0 (GC segment 0 base 0x1260, gc_10_3_0_offset.h)
     let GRBM_STATUS = 0x0DA4
     let GRBM_GFX_CNTL = 0x0DC2
@@ -297,12 +305,37 @@ module Navi22Regs =
     let CP_RB0_WPTR_HI = 0x1DF5
     let CP_RB_DOORBELL_RANGE_LOWER = 0x1DFA
     let CP_RB_DOORBELL_RANGE_UPPER = 0x1DFB
+    let CP_MEC_DOORBELL_RANGE_LOWER = 0x1DFC
+    let CP_MEC_DOORBELL_RANGE_UPPER = 0x1DFD
     let CP_INT_CNTL_RING0 = 0x1E0A
+    let CP_ME1_PIPE0_INT_CNTL = 0x1E25
+    let CP_ME2_PIPE0_INT_CNTL = 0x1E29
     let CP_RB0_BASE_HI = 0x1E51
     let CP_RB_WPTR_POLL_ADDR_LO = 0x1E8B
     let CP_RB_WPTR_POLL_ADDR_HI = 0x1E8C
     let CP_RB_DOORBELL_CONTROL = 0x1E8D
     let CP_RB_ACTIVE = 0x1F40
+
+    // GC 10.3.2 GFX10 MEC / KIQ / HQD (gc_10_3_0_offset.h, v10_structs.h dwords 128..183)
+    let CP_MQD_BASE_ADDR = 0x1FA9
+    let CP_MQD_BASE_ADDR_HI = 0x1FAA
+    let CP_HQD_ACTIVE = 0x1FAB
+    let CP_HQD_VMID = 0x1FAC
+    let CP_HQD_PQ_BASE = 0x1FB1
+    let CP_HQD_PQ_BASE_HI = 0x1FB2
+    let CP_HQD_PQ_RPTR = 0x1FB3
+    let CP_HQD_PQ_RPTR_REPORT_ADDR = 0x1FB4
+    let CP_HQD_PQ_RPTR_REPORT_ADDR_HI = 0x1FB5
+    let CP_HQD_PQ_WPTR_POLL_ADDR = 0x1FB6
+    let CP_HQD_PQ_WPTR_POLL_ADDR_HI = 0x1FB7
+    let CP_HQD_PQ_DOORBELL_CONTROL = 0x1FB8
+    let CP_HQD_PQ_CONTROL = 0x1FBA
+    let CP_HQD_DEQUEUE_REQUEST = 0x1FC1
+    let CP_HQD_PQ_WPTR_LO = 0x1FDF
+    let CP_HQD_PQ_WPTR_HI = 0x1FE0
+    let RLC_CP_SCHEDULERS = 0x4CA1        // GC segment 1
+    let CP_MEC_ME1_UCODE_DATA = 0x581B    // GC segment 1
+    let CP_MEC_ME2_UCODE_DATA = 0x581D    // GC segment 1
 
     // PM4 type-3 opcodes (nvd.h)
     let PACKET3_NOP = 0x10u
@@ -315,6 +348,9 @@ module Navi22Regs =
     let PACKET3_RELEASE_MEM = 0x49u
     let PACKET3_SET_UCONFIG_REG = 0x79u
     let PACKET3_WAIT_REG_MEM64 = 0x93u
+    let PACKET3_MAP_QUEUES = 0xA2u
+    let PACKET3_UNMAP_QUEUES = 0xA3u
+    let PACKET3_QUERY_STATUS = 0xA4u
     let PACKET3_SET_UCONFIG_REG_START = 0xC000
 
     // SDMA v5.2 (GC segment 0 base 0x1260 + 0x600 * inst; UCODE in segment 1 base 0xA000)
@@ -459,6 +495,21 @@ type private IhRingState =
       mutable Posted: int64
       mutable Dropped: int64 }
 
+type private Navi22HqdQueue =
+    { Me: int
+      Pipe: int
+      Queue: int
+      Hqd: uint32[] // v10_compute_mqd dwords 128..183 (CP_MQD_BASE_ADDR..CP_HQD_PQ_WPTR_HI)
+      mutable Rptr: uint64
+      mutable Wptr: uint64
+      mutable WptrPollAddr: uint64
+      mutable AtomicReturn: uint64
+      mutable IbStack: (uint32[] * int * int * int) list
+      mutable Executed: int64
+      mutable Eops: int64
+      mutable Blocked: bool
+      mutable Faulted: bool }
+
 /// Public boot interfaces plus GFXHUB v2.1 / IH v5.0 / SDMA v5.2 / GFX10 CP / PSP v11 / SMU v11.
 /// The default 3-arg constructor keeps MP0/MP1, IH, SDMA and GFX10 execution cold; opt-in
 /// mailbox/engine mode (enableMailboxStubs = true) exercises PSP v11 GPCOM ring
@@ -547,7 +598,17 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let mutable cpBlocked = false
     let mutable cpAtomicReturn = 0UL
     let mutable cpIbStack : (uint32[] * int * int * int) list = []
+    // GC 10.3.2 GFX10 MEC / KIQ / HQD stub state (active only when enableMailboxStubs = true).
+    let hqdFirst = Navi22Regs.CP_MQD_BASE_ADDR
+    let hqdLast = Navi22Regs.CP_HQD_PQ_WPTR_HI
+    let hqdCount = hqdLast - hqdFirst + 1 // 56 dwords
+    let hqdIdx reg = reg - hqdFirst
+    let hqdKey me pipe queue = ((me &&& 3) <<< 5) ||| ((pipe &&& 3) <<< 3) ||| (queue &&& 7)
+    let hqdQueues = Dictionary<int, Navi22HqdQueue>()
+    let hqdPostedDoorbells = Dictionary<int, uint64>()
+    let mecPendingKick = Queue<Navi22HqdQueue>()
     let maxIbDwords = 0x40000 // 1 MiB sanity bound for INDIRECT_BUFFER fetches.
+    let maxHqdRingDw = 0x100000UL // 4 MiB sanity bound for HQD ring fetches.
     // Opt-in PSP v11 / SMU v11 handshake and GPCOM ring state (never active on cold default).
     let mutable pspBlStatus = 0u
     let mutable pspFwAddr = 0u
@@ -691,6 +752,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let initCpRegs () =
         cpRegs.Clear()
         uconfigRegs.Clear()
+        hqdQueues.Clear()
+        hqdPostedDoorbells.Clear()
+        mecPendingKick.Clear()
         cpRptr <- 0UL
         cpWptr <- 0UL
         cpExecuted <- 0L
@@ -701,15 +765,24 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         cpIbStack <- []
         for off in
             [ Navi22Regs.GRBM_STATUS; Navi22Regs.GRBM_GFX_CNTL; Navi22Regs.CP_STAT
-              Navi22Regs.CP_MEC_CNTL; Navi22Regs.CP_RB0_RPTR; Navi22Regs.CP_RB_WPTR_DELAY
+              Navi22Regs.CP_RB0_RPTR; Navi22Regs.CP_RB_WPTR_DELAY
               Navi22Regs.CP_RB_WPTR_POLL_CNTL; Navi22Regs.CP_RB0_BASE; Navi22Regs.CP_RB0_CNTL
               Navi22Regs.CP_RB0_RPTR_ADDR; Navi22Regs.CP_RB0_RPTR_ADDR_HI; Navi22Regs.CP_RB_VMID
               Navi22Regs.CP_RB0_WPTR; Navi22Regs.CP_RB0_WPTR_HI
               Navi22Regs.CP_RB_DOORBELL_RANGE_LOWER; Navi22Regs.CP_RB_DOORBELL_RANGE_UPPER
+              Navi22Regs.CP_MEC_DOORBELL_RANGE_LOWER; Navi22Regs.CP_MEC_DOORBELL_RANGE_UPPER
               Navi22Regs.CP_INT_CNTL_RING0; Navi22Regs.CP_RB0_BASE_HI
               Navi22Regs.CP_RB_WPTR_POLL_ADDR_LO; Navi22Regs.CP_RB_WPTR_POLL_ADDR_HI
               Navi22Regs.CP_RB_DOORBELL_CONTROL; Navi22Regs.CP_RB_ACTIVE ] do
             cpRegs.[gcReg off] <- 0u
+        for p in 0 .. 3 do
+            cpRegs.[gcReg (Navi22Regs.CP_ME1_PIPE0_INT_CNTL + p)] <- 0u
+            cpRegs.[gcReg (Navi22Regs.CP_ME2_PIPE0_INT_CNTL + p)] <- 0u
+        cpRegs.[gcReg1 Navi22Regs.RLC_CP_SCHEDULERS] <- 0u
+        cpRegs.[gcReg1 Navi22Regs.CP_MEC_ME1_UCODE_DATA] <- 0u
+        cpRegs.[gcReg1 Navi22Regs.CP_MEC_ME2_UCODE_DATA] <- 0u
+        // MEC_ME2_HALT (bit 28) | MEC_ME1_HALT (bit 30) at reset.
+        cpRegs.[gcReg Navi22Regs.CP_MEC_CNTL] <- (1u <<< 28) ||| (1u <<< 30)
         // CE_HALT (bit 24) | PFP_HALT (bit 26) | ME_HALT (bit 28) at reset.
         cpRegs.[gcReg Navi22Regs.CP_ME_CNTL] <- (1u <<< 24) ||| (1u <<< 26) ||| (1u <<< 28)
     let readPhysBytes (phys: uint64) (dst: byte[]) (dstOff: int) (len: int) =
@@ -822,10 +895,23 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32] <- uint32 (addr >>> 12)
                 gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32] <- uint32 (addr >>> 44) &&& 0xFu
                 s
-        // Keep cold 3-arg Navi22 silent; in active engine mode deliver via IH v5.0 or direct IRQ fallback.
+        // Keep cold 3-arg Navi22 silent; in active engine mode route GFXHUB retry faults to
+        // IH ring 1 when ring 1 is enabled and retry mode is set in GCVM_L2_PROTECTION_FAULT_CNTL{,2}.
         if enableMailboxStubs then
-            notifyIrq Navi22Regs.IH_CLIENTID_UTCL2 Navi22Regs.UTCL2_1_0_SRCID_FAULT 0 v
-                (uint32 (addr >>> 12)) (uint32 (addr >>> 44) &&& 0xFu) statusVal 0u
+            let faultCntl = gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL]
+            let faultCntl2 = gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL2]
+            let retryMode =
+                (faultCntl &&& Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_CRASH_ON_RETRY) = 0u &&
+                ((faultCntl &&& Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK) <> 0u ||
+                 (faultCntl2 &&& Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL2_ENABLE_RETRY_INT) <> 0u)
+            let d0 = uint32 (addr >>> 12)
+            let hiNibble = uint32 (addr >>> 44) &&& 0xFu
+            if retryMode && ihEnabledOf ihRings.[1] then
+                let dir = if write then Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE else Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_READ
+                let d1 = hiNibble ||| dir ||| Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY
+                postIvToRing 1 Navi22Regs.IH_CLIENTID_UTCL2 Navi22Regs.UTCL2_1_0_SRCID_FAULT 1 v d0 d1 statusVal 0u |> ignore
+            else
+                notifyIrq Navi22Regs.IH_CLIENTID_UTCL2 Navi22Regs.UTCL2_1_0_SRCID_FAULT 0 v d0 hiNibble statusVal 0u
     let readLmemU64 (pos: uint64) =
         let tmp = Array.zeroCreate<byte> 8
         if readPhysBytes pos tmp 0 8 then Some (BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(tmp)))
@@ -1340,6 +1426,109 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 mcPair (cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR_ADDR] &&& 0xFFFFFFFCu)
                        cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR_ADDR_HI]
             if wb <> 0UL then writeMcU32V 0 wb rp true |> ignore
+    // GC 10.3.2 GFX10 MEC / KIQ / HQD helpers (gfx_v10_0.c, v10_structs.h, nvd.h).
+    let mecSel () =
+        let g = cpRegs.[gcReg Navi22Regs.GRBM_GFX_CNTL]
+        int ((g >>> 2) &&& 3u), int (g &&& 3u), int ((g >>> 8) &&& 7u)
+    let hqdOf me pipe queue =
+        let k = hqdKey me pipe queue
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        if hqdQueues.TryGetValue(k, &q) then q
+        else
+            let created =
+                { Me = me &&& 3
+                  Pipe = pipe &&& 3
+                  Queue = queue &&& 7
+                  Hqd = Array.zeroCreate<uint32> hqdCount
+                  Rptr = 0UL
+                  Wptr = 0UL
+                  WptrPollAddr = 0UL
+                  AtomicReturn = 0UL
+                  IbStack = []
+                  Executed = 0L
+                  Eops = 0L
+                  Blocked = false
+                  Faulted = false }
+            hqdQueues.[k] <- created
+            created
+    let hqdActive (q: Navi22HqdQueue) = q.Hqd.[hqdIdx Navi22Regs.CP_HQD_ACTIVE] &&& 1u <> 0u
+    let hqdBase (q: Navi22HqdQueue) =
+        (uint64 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_BASE] <<< 8) |||
+        (uint64 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_BASE_HI] <<< 40)
+    let hqdSizeDw (q: Navi22HqdQueue) = 2UL <<< int (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_CONTROL] &&& 0x3Fu)
+    let hqdVmid (q: Navi22HqdQueue) = int (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_VMID] &&& 0xFu)
+    let hqdDoorbell (q: Navi22HqdQueue) =
+        let c = q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL]
+        if c &&& (1u <<< 30) <> 0u then int ((c >>> 2) &&& 0x3FFFFFFu) else -1
+    let hqdRingId (q: Navi22HqdQueue) = ((q.Queue &&& 7) <<< 4) ||| ((q.Me &&& 3) <<< 2) ||| (q.Pipe &&& 3)
+    let mecHalted (me: int) =
+        let mecCntl = cpRegs.[gcReg Navi22Regs.CP_MEC_CNTL]
+        match me with
+        | 1 -> mecCntl &&& (1u <<< 30) <> 0u
+        | 2 -> mecCntl &&& (1u <<< 28) <> 0u
+        | _ -> true
+    let isKiq (q: Navi22HqdQueue) =
+        let s = cpRegs.[gcReg1 Navi22Regs.RLC_CP_SCHEDULERS]
+        (s &&& 0x80u <> 0u) && q.Me = int ((s >>> 5) &&& 3u) && q.Pipe = int ((s >>> 3) &&& 3u) && q.Queue = int (s &&& 7u)
+    let kiqPending () =
+        hqdQueues.Values |> Seq.exists (fun q ->
+            isKiq q && hqdActive q && not (mecHalted q.Me) &&
+            (not q.IbStack.IsEmpty || q.Rptr <> q.Wptr % max 1UL (hqdSizeDw q)))
+    let setHqdWptr (q: Navi22HqdQueue) (value: uint64) =
+        q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] <- uint32 value
+        q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI] <- uint32 (value >>> 32)
+        q.Wptr <- value
+    let writeHqdRptr (q: Navi22HqdQueue) =
+        let rp = uint32 q.Rptr
+        q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR] <- rp
+        let wb =
+            mcPair (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR] &&& 0xFFFFFFFCu)
+                   q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR_HI]
+        if wb <> 0UL then writeMcU32V (hqdVmid q) wb rp true |> ignore
+    let mapHqdQueue (vmid: int) (me: int) (pipe: int) (queue: int) (doorbell: int) (mqdAddr: uint64) (wptrAddr: uint64) =
+        let mqdStart = mqdAddr + 128UL * 4UL
+        if mqdAddr = 0UL || (mqdAddr &&& 3UL) <> 0UL || mqdAddr > UInt64.MaxValue - uint64 ((128 + hqdCount) * 4 - 1) then
+            report ($"KIQ MAP_QUEUES invalid MQD address 0x{mqdAddr:x}")
+            false
+        else
+            let raw = Array.zeroCreate<byte> (hqdCount * 4)
+            if not (readMcBytesV vmid mqdStart raw 0 raw.Length true) then
+                report ($"KIQ MAP_QUEUES MQD read fault at 0x{mqdAddr:x}")
+                false
+            else
+                let q = hqdOf me pipe queue
+                Buffer.BlockCopy(raw, 0, q.Hqd, 0, raw.Length)
+                let dbIdx = hqdIdx Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL
+                q.Hqd.[dbIdx] <- (q.Hqd.[dbIdx] &&& ~~~0x0FFFFFFCu) ||| (uint32 (doorbell &&& 0x3FFFFFF) <<< 2) ||| (1u <<< 30)
+                q.Hqd.[hqdIdx Navi22Regs.CP_HQD_ACTIVE] <- 1u
+                q.Rptr <- uint64 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR]
+                q.AtomicReturn <- 0UL
+                q.WptrPollAddr <- wptrAddr
+                q.IbStack <- []
+                q.Blocked <- false
+                q.Faulted <- false
+                let mutable posted = 0UL
+                if hqdPostedDoorbells.Remove(doorbell, &posted) then
+                    setHqdWptr q posted
+                elif wptrAddr <> 0UL then
+                    match readMcU64V vmid wptrAddr true with
+                    | Some w -> setHqdWptr q w
+                    | None -> q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
+                else
+                    q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
+                mecPendingKick.Enqueue q
+                true
+    let unmapHqdQueue (q: Navi22HqdQueue) =
+        q.Hqd.[hqdIdx Navi22Regs.CP_HQD_ACTIVE] <- 0u
+        q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR] <- uint32 q.Rptr
+        q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] <- uint32 q.Wptr
+        q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI] <- uint32 (q.Wptr >>> 32)
+        q.IbStack <- []
+        q.Blocked <- false
+        let mqd = mcPair q.Hqd.[hqdIdx Navi22Regs.CP_MQD_BASE_ADDR] q.Hqd.[hqdIdx Navi22Regs.CP_MQD_BASE_ADDR_HI]
+        if mqd <> 0UL && mqd <= UInt64.MaxValue - uint64 (184 * 4 - 1) then
+            writeMcU32V 0 (mqd + 138UL * 4UL) (uint32 q.Rptr) false |> ignore
+            writeMcU64V 0 (mqd + 182UL * 4UL) q.Wptr false |> ignore
     let computeAtomicOp (code: uint32) (wide: bool) (old: uint64) (src: uint64) =
         let sign = if wide then 1UL <<< 63 else 1UL <<< 31
         match code with
@@ -1355,8 +1544,25 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         | 0x17u -> old ^^^ src
         | 0x18u -> if old >= src then 0UL else old + 1UL                    // INC
         | _ -> if old = 0UL || old > src then src else old - 1UL            // DEC
-    let rec execCpBuf (vmid: int) (ibDepth: int) (dws: uint32[]) (startIp: int) (lenDw: int) : int * bool * bool * (uint32[] * int * int * int) list =
+    let rec execCpBuf (activeQueue: Navi22HqdQueue option) (vmid: int) (ibDepth: int) (dws: uint32[]) (startIp: int) (lenDw: int) : int * bool * bool * (uint32[] * int * int * int) list =
         // Returns (consumedDwords, blocked, faulted, pausedInnerFrames).
+        let getAtomicRet () = match activeQueue with Some q -> q.AtomicReturn | None -> cpAtomicReturn
+        let setAtomicRet v = match activeQueue with Some q -> q.AtomicReturn <- v | None -> cpAtomicReturn <- v
+        let bumpExec () = match activeQueue with Some q -> q.Executed <- q.Executed + 1L | None -> cpExecuted <- cpExecuted + 1L
+        let raiseCpEop cookie =
+            match activeQueue with
+            | Some q ->
+                let intReg = (if q.Me = 1 then Navi22Regs.CP_ME1_PIPE0_INT_CNTL else Navi22Regs.CP_ME2_PIPE0_INT_CNTL) + q.Pipe
+                if (cpRegs.[gcReg intReg] &&& (1u <<< 26)) <> 0u then
+                    q.Eops <- q.Eops + 1L
+                    notifyIrq Navi22Regs.IH_CLIENTID_GRBM_CP Navi22Regs.GFX_10_1_SRCID_CP_EOP_INTERRUPT
+                        (hqdRingId q) vmid cookie 0u 0u 0u
+            | None ->
+                if (cpRegs.[gcReg Navi22Regs.CP_INT_CNTL_RING0] &&& (1u <<< 26)) <> 0u then
+                    cpEops <- cpEops + 1L
+                    notifyIrq Navi22Regs.IH_CLIENTID_GRBM_CP Navi22Regs.GFX_10_1_SRCID_CP_EOP_INTERRUPT
+                        0 vmid cookie 0u 0u 0u
+        let isKiqCtx = match activeQueue with Some q -> isKiq q | None -> false
         let mutable ip = startIp
         let mutable blocked = false
         let mutable faulted = false
@@ -1370,7 +1576,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             if pktType = 2u then
                 // Type-2 filler NOP (1 dword).
                 ip <- ip + 1
-                cpExecuted <- cpExecuted + 1L
+                bumpExec ()
             elif pktType = 3u then
                 let cnt = int ((h >>> 16) &&& 0x3FFFu)
                 let op = (h >>> 8) &&& 0xFFu
@@ -1497,13 +1703,13 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                             blocked <- true
                                             advance <- false
                                         else
-                                            cpAtomicReturn <- old
+                                            setAtomicRet old
                                     else
                                         let nextVal = computeAtomicOp code wide old srcVal
                                         let wrOk =
                                             if wide then writeMcU64V vmid addr nextVal true
                                             else writeMcU32V vmid addr (uint32 nextVal) true
-                                        if wrOk then cpAtomicReturn <- old else faulted <- true
+                                        if wrOk then setAtomicRet old else faulted <- true
                     | o when o = Navi22Regs.PACKET3_COPY_DATA ->
                         if pktLen < 6 then
                             report "GFX10 COPY_DATA too short"
@@ -1527,7 +1733,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                 | 5u ->
                                     Some (if is64 then mcPair (dw 2) (dw 3) else uint64 (dw 2))
                                 | 6u ->
-                                    Some cpAtomicReturn
+                                    Some (getAtomicRet ())
                                 | 9u ->
                                     ihTimestamp <- ihTimestamp + 1UL
                                     Some ihTimestamp
@@ -1569,10 +1775,52 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                     writeMcU64V vmid addr ihTimestamp true
                                 | _ -> true
                             if not wrOk then faulted <- true
-                            elif intSel <> 0u && (cpRegs.[gcReg Navi22Regs.CP_INT_CNTL_RING0] &&& (1u <<< 26)) <> 0u then
-                                cpEops <- cpEops + 1L
-                                notifyIrq Navi22Regs.IH_CLIENTID_GRBM_CP Navi22Regs.GFX_10_1_SRCID_CP_EOP_INTERRUPT
-                                    0 vmid (dw 5) 0u 0u 0u
+                            elif intSel <> 0u then raiseCpEop (dw 5)
+                    | o when o = Navi22Regs.PACKET3_MAP_QUEUES ->
+                        if not isKiqCtx || pktLen <> 7 then
+                            report ($"GFX10 MAP_QUEUES invalid context/length (kiq={isKiqCtx}, len={pktLen})")
+                            faulted <- true
+                        else
+                            let c = dw 1
+                            let queue = int ((c >>> 13) &&& 7u)
+                            let pipe = int ((c >>> 16) &&& 3u)
+                            let me = 1 + int ((c >>> 18) &&& 3u)
+                            let numQ = int ((c >>> 29) &&& 7u)
+                            let doorbell = int ((dw 2 >>> 2) &&& 0x3FFFFFFu)
+                            let mqdAddr = mcPair (dw 3) (dw 4)
+                            let wptrAddr = mcPair (dw 5) (dw 6)
+                            if numQ <> 1 || (me <> 1 && me <> 2) then
+                                report ($"GFX10 MAP_QUEUES unsupported me={me} numQ={numQ}")
+                                faulted <- true
+                            elif not (mapHqdQueue vmid me pipe queue doorbell mqdAddr wptrAddr) then
+                                faulted <- true
+                    | o when o = Navi22Regs.PACKET3_UNMAP_QUEUES ->
+                        if not isKiqCtx || pktLen <> 6 then
+                            report ($"GFX10 UNMAP_QUEUES invalid context/length (kiq={isKiqCtx}, len={pktLen})")
+                            faulted <- true
+                        else
+                            let c = dw 1
+                            let action = c &&& 3u
+                            let queueSel = (c >>> 4) &&& 3u
+                            let numQ = int ((c >>> 29) &&& 7u)
+                            let offsets =
+                                [ yield int ((dw 2 >>> 2) &&& 0x3FFFFFFu)
+                                  if numQ > 1 && action <> 3u then yield int ((dw 3 >>> 2) &&& 0x3FFFFFFu)
+                                  if numQ > 2 then yield int ((dw 4 >>> 2) &&& 0x3FFFFFFu)
+                                  if numQ > 3 then yield int ((dw 5 >>> 2) &&& 0x3FFFFFFu) ]
+                            let snapshot = hqdQueues.Values |> Seq.toArray
+                            for cq in snapshot do
+                                if hqdActive cq && not (isKiq cq) then
+                                    let hit = if queueSel >= 2u then true else List.contains (hqdDoorbell cq) offsets
+                                    if hit && action <> 3u then unmapHqdQueue cq
+                    | o when o = Navi22Regs.PACKET3_QUERY_STATUS ->
+                        if not isKiqCtx || pktLen <> 7 then
+                            report ($"GFX10 QUERY_STATUS invalid context/length (kiq={isKiqCtx}, len={pktLen})")
+                            faulted <- true
+                        else
+                            let addr = mcPair (dw 3 &&& 0xFFFFFFFCu) (dw 4)
+                            if addr <> 0UL && not (writeMcU64V vmid addr (mcPair (dw 5) (dw 6)) true) then
+                                faulted <- true
                     | o when o = Navi22Regs.PACKET3_INDIRECT_BUFFER || o = Navi22Regs.PACKET3_INDIRECT_BUFFER_CONST ->
                         if pktLen <> 4 then
                             report ($"GFX10 INDIRECT_BUFFER length {pktLen}")
@@ -1597,7 +1845,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                 else
                                     let ibDws = Array.zeroCreate<uint32> ibSizeDw
                                     Buffer.BlockCopy(raw, 0, ibDws, 0, raw.Length)
-                                    let ibConsumed, ibB, ibF, innerPaused = execCpBuf ibVmid (ibDepth + 1) ibDws 0 ibSizeDw
+                                    let ibConsumed, ibB, ibF, innerPaused = execCpBuf activeQueue ibVmid (ibDepth + 1) ibDws 0 ibSizeDw
                                     if ibF then faulted <- true
                                     elif ibB then
                                         // Pause inner IB frame(s) and, if this buffer is itself an IB with remaining packets, keep it below them.
@@ -1613,10 +1861,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         faulted <- true
                         advance <- true
                         notifyIrq Navi22Regs.IH_CLIENTID_GRBM_CP Navi22Regs.GFX_10_1_SRCID_CP_BAD_OPCODE_ERROR
-                            0 vmid o 0u 0u 0u
+                            (match activeQueue with Some q -> hqdRingId q | None -> 0) vmid o 0u 0u 0u
                     if advance then
                         ip <- ip + pktLen
-                        cpExecuted <- cpExecuted + 1L
+                        bumpExec ()
             else
                 report ($"GFX10 PM4 header type {pktType} (0x{h:x8})")
                 faulted <- true
@@ -1624,26 +1872,27 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             if blocked && ibDepth > 0 && paused.IsEmpty then [ (dws, ip, vmid, ibDepth) ]
             else paused
         ip - startIp, blocked, faulted, outPaused
-    let resumeCpIbs () =
+    let resumeIbStack (activeQueue: Navi22HqdQueue option) (stack: (uint32[] * int * int * int) list) =
+        let mutable cur = stack
         let mutable blocked = false
         let mutable faulted = false
-        while not blocked && not faulted && not cpIbStack.IsEmpty do
-            match cpIbStack with
+        while not blocked && not faulted && not cur.IsEmpty do
+            match cur with
             | [] -> ()
             | (ibDws, ibIp, ibVmid, ibDepth) :: rest ->
-                let ibConsumed, ibB, ibF, innerPaused = execCpBuf ibVmid ibDepth ibDws ibIp (ibDws.Length - ibIp)
+                let ibConsumed, ibB, ibF, innerPaused = execCpBuf activeQueue ibVmid ibDepth ibDws ibIp (ibDws.Length - ibIp)
                 if ibF then
                     faulted <- true
-                    cpIbStack <- []
+                    cur <- []
                 elif ibB then
                     blocked <- true
                     let resumed =
                         if not innerPaused.IsEmpty then innerPaused
                         else [ (ibDws, ibIp + ibConsumed, ibVmid, ibDepth) ]
-                    cpIbStack <- resumed @ rest
+                    cur <- resumed @ rest
                 else
-                    cpIbStack <- rest
-        blocked, faulted
+                    cur <- rest
+        blocked, faulted, cur
     let runCp () =
         if enableMailboxStubs then
             let active = cpRegs.[gcReg Navi22Regs.CP_RB_ACTIVE] &&& 1u <> 0u
@@ -1651,7 +1900,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let halted = (cpRegs.[gcReg Navi22Regs.CP_ME_CNTL] &&& haltMask) <> 0u
             let sizeDw = cpRbSizeDw ()
             if active && not halted && sizeDw >= 16UL then
-                let ibBlocked, ibFaulted = resumeCpIbs ()
+                let ibBlocked, ibFaulted, nextStack = resumeIbStack None cpIbStack
+                cpIbStack <- nextStack
                 if ibBlocked || ibFaulted then
                     cpBlocked <- ibBlocked
                     cpFaulted <- ibFaulted
@@ -1675,7 +1925,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         else
                             let dws = Array.zeroCreate<uint32> availDw
                             Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
-                            let consumed, blocked, faulted, paused = execCpBuf rbVmid 0 dws 0 availDw
+                            let consumed, blocked, faulted, paused = execCpBuf None rbVmid 0 dws 0 availDw
                             cpIbStack <- paused
                             cpBlocked <- blocked
                             cpFaulted <- faulted
@@ -1683,6 +1933,55 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             cpWriteRptr ()
                     else
                         cpBlocked <- false
+    let runHqdQueue (q: Navi22HqdQueue) =
+        if enableMailboxStubs && hqdActive q && not (mecHalted q.Me) then
+            let sizeDw = hqdSizeDw q
+            if sizeDw >= 16UL && sizeDw <= maxHqdRingDw then
+                let ibBlocked, ibFaulted, nextStack = resumeIbStack (Some q) q.IbStack
+                q.IbStack <- nextStack
+                if ibBlocked || ibFaulted then
+                    q.Blocked <- ibBlocked
+                    q.Faulted <- ibFaulted
+                else
+                    let rMod = q.Rptr % sizeDw
+                    let wMod = q.Wptr % sizeDw
+                    let availDw = int ((wMod + sizeDw - rMod) % sizeDw)
+                    if availDw > 0 then
+                        let vmid = hqdVmid q
+                        let rbBase = hqdBase q
+                        let raw = Array.zeroCreate<byte> (availDw * 4)
+                        let firstDw = min availDw (int (sizeDw - rMod))
+                        let ok =
+                            readMcBytesV vmid (rbBase + rMod * 4UL) raw 0 (firstDw * 4) true &&
+                            (availDw <= firstDw || readMcBytesV vmid rbBase raw (firstDw * 4) ((availDw - firstDw) * 4) true)
+                        if not ok then
+                            q.Faulted <- true
+                            q.Blocked <- false
+                        else
+                            let dws = Array.zeroCreate<uint32> availDw
+                            Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
+                            let consumed, blocked, faulted, paused = execCpBuf (Some q) vmid 0 dws 0 availDw
+                            q.IbStack <- paused
+                            q.Blocked <- blocked
+                            q.Faulted <- faulted
+                            q.Rptr <- (rMod + uint64 consumed) % sizeDw
+                            writeHqdRptr q
+                    else
+                        q.Blocked <- false
+    let runMec () =
+        if enableMailboxStubs then
+            let snapshot = hqdQueues.Values |> Seq.toArray
+            for q in snapshot do
+                if hqdActive q then runHqdQueue q
+            let mutable guard = 0
+            while mecPendingKick.Count > 0 && guard < 64 do
+                guard <- guard + 1
+                let q = mecPendingKick.Dequeue()
+                if hqdActive q then runHqdQueue q
+            if hqdPostedDoorbells.Count > 0 && not (kiqPending ()) then
+                for KeyValue(index, value) in hqdPostedDoorbells do
+                    report ($"unrouted MEC doorbell dword 0x{index:x} <- 0x{value:x}")
+                hqdPostedDoorbells.Clear()
     let readRom () =
         // ROM_INDEX is a 24-bit byte address. Unpopulated flash bytes read
         // as erased (0xff); reads advance the dword stream without writing it.
@@ -1715,10 +2014,15 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let cpRbWptrHiReg = gcReg Navi22Regs.CP_RB0_WPTR_HI
     let cpRbRptrReg = gcReg Navi22Regs.CP_RB0_RPTR
     let cpMeCntlReg = gcReg Navi22Regs.CP_ME_CNTL
+    let cpMecCntlReg = gcReg Navi22Regs.CP_MEC_CNTL
     let cpRbActiveReg = gcReg Navi22Regs.CP_RB_ACTIVE
     let cpDbCntlReg = gcReg Navi22Regs.CP_RB_DOORBELL_CONTROL
     let grbmStatusReg = gcReg Navi22Regs.GRBM_STATUS
     let cpStatReg = gcReg Navi22Regs.CP_STAT
+    let hqdBaseByte = gcReg hqdFirst
+    let hqdLastByte = gcReg hqdLast
+    let isHqdReg off = off >= hqdBaseByte && off <= hqdLastByte && off &&& 3UL = 0UL
+    let hqdRegOf off = int ((off - hqdBaseByte) >>> 2) + hqdFirst
     do
         pci.Reset()
         initGfxRegs ()
@@ -1782,10 +2086,36 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     member _.ReadUconfigReg(reg: int) =
         let mutable v = 0u
         if uconfigRegs.TryGetValue(reg, &v) then v else 0u
+    member _.HqdActive(me: int, pipe: int, queue: int) =
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        hqdQueues.TryGetValue(hqdKey me pipe queue, &q) && hqdActive q
+    member _.HqdRptr(me: int, pipe: int, queue: int) =
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        if hqdQueues.TryGetValue(hqdKey me pipe queue, &q) then q.Rptr else 0UL
+    member _.HqdWptr(me: int, pipe: int, queue: int) =
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        if hqdQueues.TryGetValue(hqdKey me pipe queue, &q) then q.Wptr else 0UL
+    member _.HqdExecuted(me: int, pipe: int, queue: int) =
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        if hqdQueues.TryGetValue(hqdKey me pipe queue, &q) then q.Executed else 0L
+    member _.HqdEops(me: int, pipe: int, queue: int) =
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        if hqdQueues.TryGetValue(hqdKey me pipe queue, &q) then q.Eops else 0L
+    member _.HqdBlocked(me: int, pipe: int, queue: int) =
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        hqdQueues.TryGetValue(hqdKey me pipe queue, &q) && q.Blocked
+    member _.HqdFaulted(me: int, pipe: int, queue: int) =
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        hqdQueues.TryGetValue(hqdKey me pipe queue, &q) && q.Faulted
+    member _.HqdDoorbell(me: int, pipe: int, queue: int) =
+        let mutable q = Unchecked.defaultof<Navi22HqdQueue>
+        if hqdQueues.TryGetValue(hqdKey me pipe queue, &q) then hqdDoorbell q else -1
     /// Poll SDMA v5.2 instance again (e.g., after a POLL_REGMEM condition changes).
     member _.PollSdma(inst: int) = runSdma inst
     /// Poll GFX10 ring 0 / CP again.
     member _.PollCp() = runCp ()
+    /// Poll active GFX10 MEC / KIQ queues again.
+    member _.PollMec() = runMec ()
     /// Translate an MC address in VMID 0 using GFXHUB v2.1 FB/AGP apertures,
     /// flat GART (PAGE_TABLE_DEPTH = 0), or multi-level (up to 4-level) walk.
     member _.TranslateVmid0(mcAddr: uint64) : uint64 option =
@@ -1805,7 +2135,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     member _.Passed = false
     member _.Summary() =
         if enableMailboxStubs then
-            "navi22: VRAM discovery, SMUIO ROM, GFXHUB v2.1 (VMID 0..15), IH v5.0 (rings 0..2), PSP v11 GPCOM ring, SMU v11 mailbox, SDMA v5.2, GFX10 CP stub"
+            "navi22: VRAM discovery, SMUIO ROM, GFXHUB v2.1 (VMID 0..15), IH v5.0 (rings 0..2), PSP v11 GPCOM ring, SMU v11 mailbox, SDMA v5.2, GFX10 CP/MEC/KIQ stub"
         else
             "navi22: VRAM discovery and SMUIO ROM transport; GPU engines not implemented"
     member _.Reset() =
@@ -1874,6 +2204,12 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             elif off = ihRings.[2].WptrReg then read (ihWptrRegOf ihRings.[2])
             elif off = cpRbRptrReg then read (uint32 cpRptr)
             elif off = grbmStatusReg || off = cpStatReg then read 0u
+            elif isHqdReg off then
+                let me, pipe, queue = mecSel ()
+                let reg = hqdRegOf off
+                let q = hqdOf me pipe queue
+                if reg = Navi22Regs.CP_HQD_PQ_RPTR && hqdActive q then read (uint32 q.Rptr)
+                else read q.Hqd.[hqdIdx reg]
             elif gfxRegs.TryGetValue(off, &v) then read v
             elif sdmaRegs.TryGetValue(off, &v) then read v
             elif ihRegs.TryGetValue(off, &v) then read v
@@ -1925,6 +2261,22 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR] <- uint32 wptr
                         sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_HI] <- uint32 (wptr >>> 32)
                         runSdma inst
+            // Active GFX10 MEC / KIQ HQD doorbells (WDOORBELL64 in gfx_v10_0.c).
+            if not matched && len = 8 then
+                let dbInt = int dwIndex
+                let mutable target : Navi22HqdQueue option = None
+                for q in hqdQueues.Values do
+                    if target.IsNone && hqdActive q && hqdDoorbell q = dbInt then target <- Some q
+                match target with
+                | Some q ->
+                    matched <- true
+                    let wptr = BitConverter.ToUInt64(buf, 0)
+                    setHqdWptr q wptr
+                    if isKiq q then runMec () else runHqdQueue q
+                | None when kiqPending () ->
+                    matched <- true
+                    hqdPostedDoorbells.[dbInt] <- BitConverter.ToUInt64(buf, 0)
+                | None -> ()
             if not matched then report ($"BAR{bar} write 0x{off:x}")
         elif bar = 5 && len = 4 then
             let value = BitConverter.ToUInt32(buf, 0)
@@ -2012,6 +2364,25 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             if ihEnabledOf ring && (ihCntlOf ring &&& (1u <<< 21)) <> 0u && (value &&& 0x3FFFCu) <> ring.Wptr then
                                 host.RaiseVector 0
                 if not handled then ihRegs.[off] <- value
+            | _ when isHqdReg off ->
+                let me, pipe, queue = mecSel ()
+                let reg = hqdRegOf off
+                let q = hqdOf me pipe queue
+                q.Hqd.[hqdIdx reg] <- value
+                if reg = Navi22Regs.CP_HQD_ACTIVE && value &&& 1u <> 0u then
+                    q.Rptr <- uint64 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR]
+                    q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
+                    q.AtomicReturn <- 0UL
+                    q.IbStack <- []
+                    q.Blocked <- false
+                    q.Faulted <- false
+                    if enableMailboxStubs then
+                        if isKiq q then runMec () else runHqdQueue q
+                elif reg = Navi22Regs.CP_HQD_DEQUEUE_REQUEST && value &&& 7u <> 0u && hqdActive q then
+                    unmapHqdQueue q
+                elif reg = Navi22Regs.CP_HQD_PQ_RPTR then q.Rptr <- uint64 value
+                elif reg = Navi22Regs.CP_HQD_PQ_WPTR_LO then q.Wptr <- (q.Wptr &&& 0xFFFFFFFF00000000UL) ||| uint64 value
+                elif reg = Navi22Regs.CP_HQD_PQ_WPTR_HI then q.Wptr <- (q.Wptr &&& 0xFFFFFFFFUL) ||| (uint64 value <<< 32)
             | _ when cpRegs.ContainsKey off ->
                 cpRegs.[off] <- value
                 if enableMailboxStubs then
@@ -2027,6 +2398,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         cpWptr <- (cpWptr &&& 0xFFFFFFFFUL) ||| (uint64 value <<< 32)
                     elif off = cpMeCntlReg && (value &&& ((1u <<< 24) ||| (1u <<< 26) ||| (1u <<< 28))) = 0u then
                         runCp ()
+                    elif off = cpMecCntlReg && (value &&& ((1u <<< 28) ||| (1u <<< 30))) <> ((1u <<< 28) ||| (1u <<< 30)) then
+                        runMec ()
                     elif off = cpRbActiveReg && value &&& 1u <> 0u then
                         runCp ()
             | _ when sdmaRegs.ContainsKey off ->

@@ -150,3 +150,76 @@ let amdGpuBind () =
         else
             putS "[GPU-AMD] Using GOP framebuffer\n"
             gpuReady <- 1
+
+// Pure read-only Navi 22 (1002:73df) aperture and VRAM discovery probe.
+// Does not call barBytes/pciWr*/regWr*, adds no module mutables, and leaves
+// all Vega/DCN paths untouched. Offsets match Linux v7.0 sienna_cichlid_ip_offset.h,
+// nbio_2_3_offset.h, gc_10_3_0_offset.h and mp_11_0_offset.h:
+//   NBIO seg 2 + 0x11   -> 0x34C4  (ASIC strap)
+//   NBIO seg 2 + 0xC3   -> 0x378C  (RCC_CONFIG_MEMSIZE, MiB)
+//   GC   seg 0 + 0x16FC -> 0xA570  (GCMC_VM_FB_LOCATION_BASE, 16 MiB units)
+//   GC   seg 0 + 0x16FD -> 0xA574  (GCMC_VM_FB_LOCATION_TOP, 16 MiB units)
+//   MP0  seg 0 + 0x61   -> 0x58184 (MP0_C2PMSG_33, discovery ready bit 31)
+//   MP0  seg 0 + 0x91   -> 0x58244 (MP0_C2PMSG_81, sOS sign-of-life)
+let private amdNavi22BarsOk
+    bar0Is64 bar0Pref (bar0Base: PAddr) (bar0Bytes: int64<bytes>)
+    bar2Is64 bar2Pref (bar2Base: PAddr) (bar2Bytes: int64<bytes>)
+    bar5IsMem bar5Is64 bar5Pref (bar5Base: PAddr) (bar5Bytes: int64<bytes>) =
+    let bar0Ok = bar0Is64 && bar0Pref && int64 bar0Base > 0L && bar0Bytes >= 0x10000000L<bytes> && bar0Bytes <= 0x1000000000L<bytes>
+    let bar2Ok = bar2Is64 && bar2Pref && int64 bar2Base > 0L && bar2Bytes >= 0x200000L<bytes> && bar2Bytes <= 0x10000000L<bytes>
+    let bar5Ok = bar5IsMem && not (bar5Is64 || bar5Pref) && int64 bar5Base > 0L && bar5Bytes >= 0x80000L<bytes> && bar5Bytes <= 0x1000000L<bytes>
+    bar0Ok && bar2Ok && bar5Ok
+
+let amdValidateNavi22Discovery
+    vendor device
+    bar0Is64 bar0Pref (bar0Base: PAddr) (bar0Bytes: int64<bytes>)
+    bar2Is64 bar2Pref (bar2Base: PAddr) (bar2Bytes: int64<bytes>)
+    bar5IsMem bar5Is64 bar5Pref (bar5Base: PAddr) (bar5Bytes: int64<bytes>)
+    vramMiB fbBaseUnit fbTopUnit c2pmsg33 =
+    if vendor <> 0x1002 || device <> 0x73DF then false
+    elif not (amdNavi22BarsOk bar0Is64 bar0Pref bar0Base bar0Bytes bar2Is64 bar2Pref bar2Base bar2Bytes bar5IsMem bar5Is64 bar5Pref bar5Base bar5Bytes) then false
+    else
+        let vramM = u32ToI64 vramMiB
+        let fbBase = u32ToI64 fbBaseUnit
+        let fbTop = u32ToI64 fbTopUnit
+        if vramM <= 0L || vramM > 65536L || fbTop < fbBase then false
+        else
+            let vramBytes = vramM * 1048576L
+            let fbSpan = (fbTop - fbBase + 1L) * 16777216L
+            let discReady = (c2pmsg33 &&& 0x80000000) <> 0
+            vramBytes >= 65536L && fbSpan > 0L && fbSpan <= vramBytes && discReady
+
+// Read-only probe requiring already-enabled PCI memory decode and caller-supplied
+// BAR sizes. Returns struct (valid, vramBytes, tmrOffsetBytes, sosAlive).
+let amdProbeNavi22 bdf regs (bar0Bytes: int64<bytes>) (bar2Bytes: int64<bytes>) (bar5Bytes: int64<bytes>) =
+    let vendor = pciRd16 bdf 0<regoff>
+    let device = pciRd16 bdf 2<regoff>
+    let cmd = pciRd16 bdf 4<regoff>
+    if vendor <> 0x1002 || device <> 0x73DF || cmd = 0xFFFF || (cmd &&& 2) = 0 || int64 regs = 0L then
+        struct (false, 0L<bytes>, 0L<bytes>, false)
+    else
+        let b0, b2, b5 = pciBarOf bdf 0, pciBarOf bdf 2, pciBarOf bdf 5
+        let b0Is64, b0Pref, b0Base = barIs64 b0, barPrefetch b0, barPhys b0
+        let b2Is64, b2Pref, b2Base = barIs64 b2, barPrefetch b2, barPhys b2
+        let b5IsMem, b5Is64, b5Pref, b5Base = barIsMem b5, barIs64 b5, barPrefetch b5, barPhys b5
+        if not (amdNavi22BarsOk b0Is64 b0Pref b0Base bar0Bytes b2Is64 b2Pref b2Base bar2Bytes b5IsMem b5Is64 b5Pref b5Base bar5Bytes) then
+            struct (false, 0L<bytes>, 0L<bytes>, false)
+        else
+            let strap = regRd32 regs 0x34C4<regoff>
+            let vramMiB = regRd32 regs 0x378C<regoff>
+            let fbBaseUnit = regRd32 regs 0xA570<regoff>
+            let fbTopUnit = regRd32 regs 0xA574<regoff>
+            let c2p33 = regRd32 regs 0x58184<regoff>
+            let c2p81 = regRd32 regs 0x58244<regoff>
+            let valid =
+                (strap &&& 0xFFFF) = device &&
+                amdValidateNavi22Discovery
+                    vendor device
+                    b0Is64 b0Pref b0Base bar0Bytes
+                    b2Is64 b2Pref b2Base bar2Bytes
+                    b5IsMem b5Is64 b5Pref b5Base bar5Bytes
+                    vramMiB fbBaseUnit fbTopUnit c2p33
+            if not valid then struct (false, 0L<bytes>, 0L<bytes>, false)
+            else
+                let vramBytes = u32ToI64 vramMiB * 1048576L<bytes>
+                struct (true, vramBytes, vramBytes - 65536L<bytes>, c2p81 <> 0)
