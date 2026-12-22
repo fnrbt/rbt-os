@@ -363,6 +363,45 @@ let excStubInstall (vector: int<vector>) (entry: CodePtr) : unit =
     if v = 8 then Raw.wr8 (stubIdt + 8L * 16L + 4L) 1
 
 
+// ---- process heap #PF (ring 0) ----
+// Runs on the interrupted stack. Saves the caller-saved GPRs and FXSAVE state,
+// then calls table[LAPIC id] with (CR2, error code). Nonzero retries the
+// faulting instruction. Zero, or a CPU without an entry, restores everything
+// and enters the previous gate with the CPU's own frame.
+// Patch slots: +52 table, +109 previous gate.
+[<Immutable>]
+let stubHeapFaultTemplate : byte[] =
+    [| 0x50uy; 0x51uy; 0x52uy; 0x56uy; 0x57uy                          // push rax rcx rdx rsi rdi
+       0x41uy; 0x50uy; 0x41uy; 0x51uy; 0x41uy; 0x52uy; 0x41uy; 0x53uy  // push r8..r11
+       0x55uy; 0x48uy; 0x89uy; 0xE5uy                                  // push rbp; mov rbp, rsp
+       0x48uy; 0x81uy; 0xECuy; 0x00uy; 0x02uy; 0x00uy; 0x00uy          // sub rsp, 512
+       0x48uy; 0x83uy; 0xE4uy; 0xF0uy                                  // and rsp, -16
+       0x0Fuy; 0xAEuy; 0x04uy; 0x24uy; 0xFCuy                          // fxsave [rsp]; cld
+       0x0Fuy; 0x20uy; 0xD7uy                                          // mov rdi, cr2
+       0x48uy; 0x8Buy; 0x75uy; 0x50uy                                  // mov rsi, [rbp+80] (error code)
+       0xB8uy; 0x20uy; 0x00uy; 0xE0uy; 0xFEuy; 0x8Buy; 0x00uy          // mov eax, [0xFEE00020]
+       0xC1uy; 0xE8uy; 0x18uy                                          // shr eax, 24
+       0x48uy; 0xB9uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy          // +52 mov rcx, table
+       0x48uy; 0x8Buy; 0x04uy; 0xC1uy                                  // mov rax, [rcx+rax*8]
+       0x48uy; 0x85uy; 0xC0uy; 0x74uy; 0x02uy; 0xFFuy; 0xD0uy          // test rax, rax; jz +2; call rax
+       0x0Fuy; 0xAEuy; 0x0Cuy; 0x24uy                                  // fxrstor [rsp]
+       0x48uy; 0x89uy; 0xECuy; 0x48uy; 0x85uy; 0xC0uy                  // mov rsp, rbp; test rax, rax
+       0x5Duy; 0x41uy; 0x5Buy; 0x41uy; 0x5Auy; 0x41uy; 0x59uy; 0x41uy; 0x58uy // pop rbp r11..r8
+       0x5Fuy; 0x5Euy; 0x5Auy; 0x59uy; 0x58uy                          // pop rdi rsi rdx rcx rax
+       0x74uy; 0x06uy; 0x48uy; 0x83uy; 0xC4uy; 0x08uy; 0x48uy; 0xCFuy  // jz +6; add rsp, 8; iretq
+       0xFFuy; 0x25uy; 0uy; 0uy; 0uy; 0uy                              // jmp [rip+0]
+       0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |]                       // +109 previous gate
+
+/// Put the heap fault stub in front of the installed #PF gate. `table` holds
+/// one 2-argument F# entry (or 0) per LAPIC id.
+let heapFaultStubInstall (table: KPtr) : unit =
+    let e = stubIdt + 14L * 16L
+    let previous =
+        int64 (Raw.rd16 e) ||| (int64 (Raw.rd16 (e + 6L)) <<< 16) |||
+        ((int64 (Raw.rd32 (e + 8L)) &&& 0xFFFFFFFFL) <<< 32)
+    idtSetEntry 14<vector>
+        (stubInstall "heapFault" stubHeapFaultTemplate [ (52<bytes>, int64 table); (109<bytes>, previous) ])
+
 // Check whether a previously installed gate still points at this stub.
 let idtHasEntry (vector: int<vector>) (code: CodePtr) =
     let e = stubIdt + int64 (int vector) * 16L

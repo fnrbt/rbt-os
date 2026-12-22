@@ -200,6 +200,7 @@ let private procIdleWait (first: int) =
 // cursor. The timer winner cannot take both turns in the same iteration.
 let procScheduleWith (cpu: int) (atBoundary: unit -> unit) =
     rtSchedStart cpu
+    rtHeapFaultCpu ()
     let head = procTimerHead cpu
     let residents = rtResidents cpu
     let mutable cursor = 1

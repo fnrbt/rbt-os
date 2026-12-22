@@ -3,19 +3,21 @@ module RtHeap
 
 // A linked image borrows a separate moving heap; no managed pointers cross
 // the call boundary. Keep the two-word closure entry record outside both
-// semispaces and retire the whole window before releasing the image.
+// semispaces and retire the whole window before releasing the image. The window
+// is virtual: opening one commits only its tables and literals.
 type ManagedWindow =
-    private { Base: KPtr; Pages: int; Record: int64; Context: int64; Roots: int64 }
+    private { Base: KPtr; Record: int64; Context: int64; Roots: int64 }
 
 let rtManagedClose window =
-    pageFreeContiguousK window.Base (window.Pages * 1<pages>)
+    rtHeapWindowFree window.Base
 
 let rtManagedOpenSized semispace code literalBase literalSize (initializers: int[]) =
     let cleaners = 64L
     let roots = 16L
     let bytes = 4096L + 8L + int64 literalSize + 2L * int64 semispace + cleaners * 24L + roots * 8L + 16L
     let pages = int ((bytes + 4095L) / 4096L)
-    let window = pageAllocContiguousK pages
+    // Its first 1 MiB is guaranteed, like a process heap's.
+    let window = rtHeapWindowAlloc (pages * 1<pages>) (bytesToPagesCeil ((1048576L + int64 literalSize) * 1L<bytes>))
     if kIsNull window then None
     else
         let size = int64 pages * 4096L - 16L
@@ -23,7 +25,7 @@ let rtManagedOpenSized semispace code literalBase literalSize (initializers: int
         let ctx = Raw.heapWindowInit (int64 window) size (code + int64 literalBase) (int64 literalSize) cleaners roots
         Raw.wr64 record ctx
         Raw.wr64 (record + 8L) 0L
-        let heap = { Base = window; Pages = pages; Record = record; Context = ctx; Roots = Raw.rd64 (ctx - 80L) }
+        let heap = { Base = window; Record = record; Context = ctx; Roots = Raw.rd64 (ctx - 80L) }
         let mutable i = 0
         while i < initializers.Length && Raw.rd64 (ctx - 168L) = 0L do
             Raw.callRaw1 (code + int64 initializers.[i]) ctx |> ignore

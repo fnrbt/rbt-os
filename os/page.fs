@@ -35,7 +35,7 @@ let logPersistPages = 9
 type PagePool = private PagePool of KPtr
 
 let private poolMapBytes slots = ((slots + 63) / 64) * 8<bytes>
-let private poolHeaderBytes = 56<bytes>
+let private poolHeaderBytes = 72<bytes>
 let private poolFreeMap state = kAdd state poolHeaderBytes
 let private poolSlots state = kRd32 state 16<bytes>
 let private poolAllocMap state = kAdd (poolFreeMap state) (poolMapBytes (poolSlots state))
@@ -61,6 +61,10 @@ let private poolSetBulkLimit state count align index =
 // return. Repeated oversized requests must not rescan fragmented RAM.
 let private poolMiss state = kRd32 state 28<bytes>
 let private poolSetMiss state n = kWr32 state 28<bytes> n
+// Free frames promised to process heaps that have not faulted them in yet.
+// Every other allocation must leave them; see "process heap windows".
+let private poolPromised state = kRd32 state 56<bytes>
+let private poolSetPromised state n = kWr32 state 56<bytes> n
 let private poolBase state = kRd64 state 8<bytes>
 let private poolHeader (PagePool state) = state
 let private poolLock (state: KPtr) = spinLockK state
@@ -241,7 +245,8 @@ let private pageInitLow () =
 let pageLockTake () = poolLock (poolHeader kernelPool)
 let pageLockDrop () = poolUnlock (poolHeader kernelPool)
 
-let pagePoolFreeCount (PagePool state) = poolFree state
+/// Frames an allocation may take: free ones not promised to a process heap.
+let pagePoolFreeCount (PagePool state) = poolFree state - poolPromised state
 let pageFreeCount () = pagePoolFreeCount kernelPool
 
 // Pack stacks, small buffers and long-lived page tables from the low end.
@@ -284,29 +289,31 @@ let private pagePoolFindRun state count align =
 
 type private PageUse = KernelPages | GuestChunk
 
+let private pagePoolTakeLocked state count align useFor =
+    let miss = poolMiss state
+    let i =
+        if count > poolFree state - poolPromised state || (miss <> 0 && count >= miss) then -1
+        else
+            let run = pagePoolFindRun state count align
+            if run < 0 && align = 1 then poolSetMiss state count
+            run
+    if i < 0 then paddrOf 0L
+    else
+        let finish = i + count
+        let phys = poolBase state + int64 i * pageSizeL
+        bitmapWriteRange (poolFreeMap state) i finish false
+        if useFor = GuestChunk then
+            let chunk = int (phys / pagePtSpanL)
+            bitmapWriteRange (poolGuestMap state) chunk (chunk + 1) true
+        else bitmapWriteRange (poolAllocMap state) i finish true
+        poolSetFree state (poolFree state - count)
+        paddrOf phys
+
 let private pagePoolTake (PagePool state) count align useFor =
     if count <= 0 || align <= 0 || align > maxPages then paddrOf 0L
     else
         poolLock state
-        let miss = poolMiss state
-        let i =
-            if count > poolFree state || (miss <> 0 && count >= miss) then -1
-            else
-                let run = pagePoolFindRun state count align
-                if run < 0 && align = 1 then poolSetMiss state count
-                run
-        let result =
-            if i < 0 then paddrOf 0L
-            else
-                let finish = i + count
-                let phys = poolBase state + int64 i * pageSizeL
-                bitmapWriteRange (poolFreeMap state) i finish false
-                if useFor = GuestChunk then
-                    let chunk = int (phys / pagePtSpanL)
-                    bitmapWriteRange (poolGuestMap state) chunk (chunk + 1) true
-                else bitmapWriteRange (poolAllocMap state) i finish true
-                poolSetFree state (poolFree state - count)
-                paddrOf phys
+        let result = pagePoolTakeLocked state count align useFor
         poolUnlock state
         result
 
@@ -549,6 +556,15 @@ let umUserWindowBase : UserVa = 0x8000000000L<userva>
 let private pageMappingUserWindow (start: int64) (finish: int64) =
     start < int64 umUserWindowBase + pagePdSpanL && finish > int64 umUserWindowBase
 
+// Kernel virtual region for process heaps (24 TiB, PML4 entries 48 and 49).
+// No identity mapping may enter it.
+let pageHeapBase = 0x180000000000L
+let private pageHeapSlots = 256
+let private pageHeapSlotSpan = 0x100000000L
+let private pageHeapEnd = pageHeapBase + int64 pageHeapSlots * pageHeapSlotSpan
+let private pageMappingReserved (start: int64) (finish: int64) =
+    pageMappingUserWindow start finish || (start < pageHeapEnd && finish > pageHeapBase)
+
 // High allocation metadata lives below 4 GiB; count and first free index
 // are shared kernel memory, as are the bitmap words that follow them. Cap
 // the pool at the private user window so all chunks use the low PML4 slot.
@@ -689,7 +705,7 @@ let mutable pageKernelMapEpoch : int64 = 1L
 /// Identity-map one page without replacing existing mappings or guards.
 let pageMapIdentity4kP (a: PAddr) : int =
     let start = pageAlignDown (int64 a)
-    if pageMappingUserWindow start (start + pageSizeL) then 0
+    if pageMappingReserved start (start + pageSizeL) then 0
     else
         let state = pageMappingLock ()
         let wp = pageWpOff ()
@@ -704,7 +720,7 @@ let pageMapIdentityRangeP (p: PAddr) (bytes: int) : int =
     let start = pageAlignDown (int64 p)
     let finish = pageAlignUp (int64 p + int64 bytes)
     let mutable a = start
-    let mutable ok = if pageMappingUserWindow start finish then 0 else 1
+    let mutable ok = if pageMappingReserved start finish then 0 else 1
     let state = pageMappingLock ()
     let wp = pageWpOff ()
     while a < finish && ok = 1 do
@@ -720,7 +736,7 @@ let pageMapIdentityRangeWbP (p: PAddr) (bytes: int) : int =
     let start = pageAlignDown (int64 p)
     let finish = pageAlignUp (int64 p + int64 bytes)
     let mutable a = start
-    let mutable ok = if pageMappingUserWindow start finish then 0 else 1
+    let mutable ok = if pageMappingReserved start finish then 0 else 1
     let state = pageMappingLock ()
     let wp = pageWpOff ()
     while a < finish && ok = 1 do
@@ -730,6 +746,287 @@ let pageMapIdentityRangeWbP (p: PAddr) (bytes: int) : int =
     pageWpRestore wp
     pageMappingUnlock state
     ok
+
+
+// ============================================================================
+// Process heap windows
+// ============================================================================
+// A window is a virtual reservation in its own 4 GiB slot (heap references
+// are 32-bit offsets). Page 0 of the slot and everything past the window are
+// never mapped, so both ends are guarded. Frames are single 4 KiB pages,
+// zeroed and mapped by the kernel's #PF handler on first access.
+//
+// Every slot owns its four PDPT entries, and only one CPU at a time runs on
+// (or builds) a heap. Committing a page therefore needs no mapping lock and no
+// shootdown. Removing one does: clear P, shoot down, and only then free.
+//
+// `promised` frames are set aside when the window is reserved: a heap can
+// always commit that many, whatever else is allocated. Past that a commit
+// competes for ordinary free frames.
+//
+// State: two PDPT pages, then +8192 leaf NX bit, +8200 next slot to try, and
+// from +8256 one record per slot: +0 pages (0 = free), +4 frames held
+// (leaves and tables), +8 frames promised in total.
+let private pageHeapStatePages = 4
+let private pageHeapState (state: KPtr) = kRdPtr state 64<bytes>
+let private pageHeapRecord (heaps: KPtr) slot = kAdd heaps ((8256 + slot * 16) * 1<bytes>)
+let private pageHeapPages record = kRd32 record 0<bytes>
+let private pageHeapHeld record = kRd32 record 4<bytes>
+let private pageHeapPromise record = kRd32 record 8<bytes>
+let private pageHeapAddressMask = 0x000FFFFFFFFFF000L
+
+/// BSP only, before any private address space copies the kernel's root.
+let pageHeapInit (pool: PagePool) =
+    let (PagePool state) = pool
+    let heaps = pagePoolAllocK pool (pageHeapStatePages * 1<pages>) 1<pages>
+    if heaps = kptrNull then kernelPanic "[PAGE] no heap window state"
+    kZero heaps (pageHeapStatePages * pageSize * 1<bytes>)
+    // EFER.NXE. APs copy the BSP's EFER, and bit 63 is reserved without it.
+    if Raw.rdmsr 0xC0000080 &&& 0x800L <> 0L then kWr64 heaps 8192<bytes> (1L <<< 63)
+    let pml4 = pageMappingRoot ()
+    let wp = pageWpOff ()
+    // Firmware may identity-map all 48 bits; there is no RAM at 24 TiB.
+    for i in 0 .. 1 do
+        let index = int (pageHeapBase >>> 39) + i
+        kWr64 pml4 (index * 8<bytes>) (int64 (paddrOfKva heaps) + int64 i * pageSizeL ||| 3L)
+    pageWpRestore wp
+    pageTlbFlushAll ()
+    pageKernelMapEpoch <- pageKernelMapEpoch + 1L
+    kWrPtr state 64<bytes> heaps
+
+// Pool lock held. A promise not yet used is withheld from other allocations.
+let private pageHeapAccount state record held promise =
+    let owed = max 0 (promise - held)
+    let before = max 0 (pageHeapPromise record - pageHeapHeld record)
+    poolSetPromised state (poolPromised state + owed - before)
+    kWr32 record 4<bytes> held
+    kWr32 record 8<bytes> promise
+
+let private pageHeapTake state record : KPtr =
+    poolLock state
+    let held = pageHeapHeld record
+    let promise = pageHeapPromise record
+    // Drawing on the promise first makes one withheld frame available.
+    pageHeapAccount state record (held + 1) promise
+    // A single frame needs no run search (which can throw, and so allocate).
+    let ceiling = poolCeiling state
+    let i =
+        if poolFree state <= poolPromised state then ceiling
+        else bitmapFind (poolFreeMap state) (poolFloor state) ceiling true
+    if i < ceiling then
+        bitmapWriteRange (poolFreeMap state) i (i + 1) false
+        bitmapWriteRange (poolAllocMap state) i (i + 1) true
+        poolSetFloor state (i + 1)
+        poolSetFree state (poolFree state - 1)
+    else pageHeapAccount state record held promise
+    poolUnlock state
+    if i = ceiling then kptrNull
+    else
+        let frame = kvaOfPaddr (paddrOf (poolBase state + int64 i * pageSizeL))
+        kZero frame (pageSize * 1<bytes>)
+        frame
+
+let private pageHeapGive state record (entry: int64) =
+    let i = poolIndex state (paddrOf (entry &&& pageHeapAddressMask))
+    poolLock state
+    if i < 0 || not (bitmapHas (poolAllocMap state) i) then kernelPanic "[PAGE] heap frame not live"
+    bitmapWriteRange (poolAllocMap state) i (i + 1) false
+    poolReturn state i 1
+    pageHeapAccount state record (pageHeapHeld record - 1) (pageHeapPromise record)
+    poolUnlock state
+
+// Frames to promise for `leaves` pages, with every table the window can need.
+let private pageHeapPromiseFor pages leaves =
+    min pages leaves + pages / 512 + 1 + pages / 262144 + 1
+
+/// Reserve `count` pages of address space; `guaranteed` of them can always be
+/// committed. Null when no slot is free or the promise cannot be kept.
+let pageHeapReserve (PagePool state) (count: int<pages>) (guaranteed: int<pages>) : KPtr =
+    let heaps = pageHeapState state
+    let pages = int count
+    if heaps = kptrNull || pages <= 0 || pages > maxPages || int guaranteed < 0 then kptrNull
+    else
+        let promise = pageHeapPromiseFor pages (int guaranteed)
+        poolLock state
+        let mutable slot = kRd32 heaps 8200<bytes>
+        let mutable left = pageHeapSlots
+        while left > 0 && pageHeapPages (pageHeapRecord heaps slot) <> 0 do
+            slot <- (slot + 1) &&& (pageHeapSlots - 1)
+            left <- left - 1
+        let ok = left > 0 && promise <= poolFree state - poolPromised state
+        if ok then
+            let record = pageHeapRecord heaps slot
+            kWr32 record 0<bytes> pages
+            pageHeapAccount state record 0 promise
+            kWr32 heaps 8200<bytes> ((slot + 1) &&& (pageHeapSlots - 1))
+        poolUnlock state
+        if ok then kptrOf (pageHeapBase + int64 slot * pageHeapSlotSpan + pageSizeL) else kptrNull
+
+let private pageHeapInRegion (va: int64) = va >= pageHeapBase && va < pageHeapEnd
+let private pageHeapSlotOf (va: int64) = int ((va - pageHeapBase) >>> 32)
+let private pageHeapPageOf (va: int64) = int ((va &&& 0xFFFFFFFFL) >>> 12)
+
+// The record of a live window, given its first page; null for anything else.
+let private pageHeapWindow state (window: KPtr) =
+    let heaps = pageHeapState state
+    let va = int64 window
+    if heaps = kptrNull || not (pageHeapInRegion va) || va &&& 0xFFFFFFFFL <> pageSizeL then kptrNull
+    else
+        let record = pageHeapRecord heaps (pageHeapSlotOf va)
+        if pageHeapPages record = 0 then kptrNull else record
+
+/// Frames the window holds now, including its page tables.
+let pageHeapCommitted (PagePool state) (window: KPtr) =
+    let record = pageHeapWindow state window
+    if record = kptrNull then 0 else pageHeapHeld record
+
+/// Change how many pages are guaranteed. False, changing nothing, if the free
+/// frames cannot cover an increase.
+let pageHeapGuarantee (PagePool state) (window: KPtr) (guaranteed: int<pages>) : bool =
+    let record = pageHeapWindow state window
+    if record = kptrNull || int guaranteed < 0 then false
+    else
+        poolLock state
+        let held = pageHeapHeld record
+        let promise = pageHeapPromiseFor (pageHeapPages record) (int guaranteed)
+        let growth = max 0 (promise - held) - max 0 (pageHeapPromise record - held)
+        let ok = growth <= poolFree state - poolPromised state
+        if ok then pageHeapAccount state record held promise
+        poolUnlock state
+        ok
+
+let private pageHeapTable state record (entry: KPtr) create =
+    let e = kRd64 entry 0<bytes>
+    if e <> 0L then kvaOfPaddr (paddrOf (e &&& pageHeapAddressMask))
+    elif not create then kptrNull
+    else
+        let table = pageHeapTake state record
+        if table <> kptrNull then kWr64 entry 0<bytes> (int64 (paddrOfKva table) ||| 3L)
+        table
+
+// The leaf entry of a page in the region; null without a table to hold it.
+let private pageHeapLeaf state record (va: int64) create =
+    let e3 = kAdd (pageHeapState state) (int ((va - pageHeapBase) >>> 30) * 8<bytes>)
+    let pd = pageHeapTable state record e3 create
+    if pd = kptrNull then kptrNull
+    else
+        let pt = pageHeapTable state record (kAdd pd (int ((va >>> 21) &&& 511L) * 8<bytes>)) create
+        if pt = kptrNull then kptrNull
+        else kAdd pt (int ((va >>> 12) &&& 511L) * 8<bytes>)
+
+// 1 = mapped, 0 = being removed, -1 = no memory.
+let private pageHeapCommit state record (va: int64) =
+    let leaf = pageHeapLeaf state record va true
+    if leaf = kptrNull then -1
+    else
+        let e = kRd64 leaf 0<bytes>
+        if e &&& 1L <> 0L then 1
+        elif e <> 0L then 0
+        else
+            let frame = pageHeapTake state record
+            if frame = kptrNull then -1
+            else
+                kWr64 leaf 0<bytes> (int64 (paddrOfKva frame) ||| 3L ||| kRd64 (pageHeapState state) 8192<bytes>)
+                1
+
+/// Back the page at a faulting kernel address. 1 = retry the access, 0 = not
+/// inside a heap window (a guard page, a stale pointer), -1 = out of memory.
+/// Runs in the #PF handler: no heap allocation, here or under the pool lock.
+/// `slot` is where pagePoolStore put the pool: loading a PagePool would allocate.
+let pageHeapFault (slot: KPtr) (va: int64) : int =
+    let state = kRdPtr slot 0<bytes>
+    let heaps = pageHeapState state
+    if heaps = kptrNull || not (pageHeapInRegion va) then 0
+    else
+        let record = pageHeapRecord heaps (pageHeapSlotOf va)
+        let page = pageHeapPageOf va
+        if page = 0 || page > pageHeapPages record then 0
+        else
+            let result = pageHeapCommit state record va
+            // Allocation and copying move upwards: map the rest of the aligned
+            // 32 KiB too. Only the first page is required to succeed.
+            let last = min (pageHeapPages record) (page ||| 7)
+            let mutable next = page + 1
+            while result = 1 && next <= last do
+                if pageHeapCommit state record (va + int64 (next - page) * pageSizeL) = 1 then next <- next + 1
+                else next <- last + 1
+            result
+
+// Visit leaves [first, first + count). 0: count mapped pages; 1: clear P but
+// keep the frame in the entry; 2: free the frames of entries cleared by 1.
+let private pageHeapSweep state record (first: int64) count action =
+    let mutable n = 0
+    let mutable i = 0
+    while i < count do
+        let va = first + int64 i * pageSizeL
+        let leaf = pageHeapLeaf state record va false
+        if leaf = kptrNull then i <- i + 512 - int ((va >>> 12) &&& 511L)
+        else
+            let e = kRd64 leaf 0<bytes>
+            if e <> 0L && (e &&& 1L = 0L) = (action = 2) then
+                n <- n + 1
+                if action = 1 then kWr64 leaf 0<bytes> (e &&& ~~~1L)
+                elif action = 2 then
+                    kWr64 leaf 0<bytes> 0L
+                    pageHeapGive state record e
+            i <- i + 1
+    n
+
+/// Return the frames behind unused heap pages; the range stays reserved and
+/// reads as zero when next touched. Does nothing for `slack` pages or fewer
+/// (a shootdown interrupts every CPU), outside a window, or with interrupts
+/// off. The result is the number of pages freed. The owning process only.
+let pageHeapDecommit (PagePool state) (first: KPtr) (count: int<pages>) (slack: int<pages>) : int =
+    let heaps = pageHeapState state
+    let va = int64 first
+    if heaps = kptrNull || not (pageHeapInRegion va) || va &&& 4095L <> 0L || int count <= 0 then 0
+    else
+        let record = pageHeapRecord heaps (pageHeapSlotOf va)
+        let page = pageHeapPageOf va
+        let n = int count
+        let enabled = irqSaveDisable ()
+        irqRestore enabled
+        if page = 0 || page > pageHeapPages record || n > pageHeapPages record - page + 1 ||
+           not enabled || pageHeapSweep state record va n 0 <= int slack then 0
+        else
+            pageHeapSweep state record va n 1 |> ignore
+            pageMappingUnlock (pageMappingLock ())
+            pageHeapSweep state record va n 2
+
+/// Free every frame and table of a window and its address range. False for
+/// an address that is not a live window. Nothing may run on the heap.
+let pageHeapRelease (PagePool state) (window: KPtr) : bool =
+    let record = pageHeapWindow state window
+    if record = kptrNull then false
+    else
+        let entries = kAdd (pageHeapState state) (pageHeapSlotOf (int64 window) * 32<bytes>)
+        let mutable mapped = false
+        for i in 0 .. 3 do
+            let e = kRd64 entries (i * 8<bytes>)
+            if e <> 0L then
+                mapped <- true
+                kWr64 entries (i * 8<bytes>) (e &&& ~~~1L)
+        if mapped then pageMappingUnlock (pageMappingLock ())
+        for i in 0 .. 3 do
+            let e3 = kRd64 entries (i * 8<bytes>)
+            if e3 <> 0L then
+                let pd = kvaOfPaddr (paddrOf (e3 &&& pageHeapAddressMask))
+                for j in 0 .. 511 do
+                    let e2 = kRd64 pd (j * 8<bytes>)
+                    if e2 <> 0L then
+                        let pt = kvaOfPaddr (paddrOf (e2 &&& pageHeapAddressMask))
+                        for k in 0 .. 511 do
+                            let e1 = kRd64 pt (k * 8<bytes>)
+                            if e1 <> 0L then pageHeapGive state record e1
+                        pageHeapGive state record e2
+                kWr64 entries (i * 8<bytes>) 0L
+                pageHeapGive state record e3
+        if pageHeapHeld record <> 0 then kernelPanic "[PAGE] heap window accounting"
+        poolLock state
+        pageHeapAccount state record 0 0
+        kWr32 record 0<bytes> 0
+        poolUnlock state
+        true
 
 
 // ============================================================================
@@ -924,7 +1221,7 @@ let private pageGuardTable pool = pagePoolAllocK pool 1<pages> 1<pages>
 let private pageGuardLeaf (pool: PagePool) (p: PAddr) (restore: bool) : KPtr =
     let a = int64 p
     if a &&& 4095L <> 0L then kernelPanic "[PAGE] unaligned guard"
-    if pageMappingUserWindow a (a + pageSizeL) then kernelPanic "[PAGE] guard in user window"
+    if pageMappingReserved a (a + pageSizeL) then kernelPanic "[PAGE] guard in user window"
     let pml4 = pageMappingRoot ()
     let e4 = kAdd pml4 (int ((a >>> 39) &&& 511L) * 8<bytes>)
     let v4 = kRd64 e4 0<bytes>
@@ -1058,7 +1355,7 @@ let pageMapWcEarly (baseAddr: PAddr) (size: int64<bytes>) : KPtr =
         let state = pageMappingLock ()
         let wp = pageWpOff ()
         let mutable a = start
-        let mutable ok = not (pageMappingUserWindow start finish)
+        let mutable ok = not (pageMappingReserved start finish)
         while a < finish && ok do
             if a &&& 0x1FFFFFL = 0L && finish - a >= 0x200000L then
                 let result = pageWcMapLarge a

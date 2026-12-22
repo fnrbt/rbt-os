@@ -335,8 +335,9 @@ let private pressureWindows pool =
         let next = kRdPtr buffers 0<bytes>
         pageFreeContiguousK buffers 16<pages>
         buffers <- next
-    // Two holes, only one of which can support a 4 MiB stack. The 2 MiB
-    // heap fits either. Keep a live page separating them until after exit.
+    // Two holes, only one of which can support a 4 MiB stack. The heap is
+    // virtual and takes single frames from either. Keep a live page
+    // separating them until after exit.
     let split = pageAllocContiguousK 2049
     if split = kptrNull then kernelPanic "split window setup"
     let rest = RbtLayerTest.holdPages pool
@@ -344,8 +345,12 @@ let private pressureWindows pool =
     kWr32 separator 0<bytes> 123
     pageFreeContiguousK split 768<pages>
     pageFreeContiguousK (kAdd separator 4096<bytes>) 1280<pages>
-    let denied = spawnWith "split-denied" 0 (heapSize 4194304L<bytes>) 3670016L<bytes> 7 pressureWorker
-    if int denied <> 0 || pagePoolFreeCount pool <> 2048 then kernelPanic "second extent rollback"
+    // The stack fits the larger hole, but too few frames remain for the
+    // heap's guarantee.
+    let low = pageAllocContiguousK 768
+    let denied = spawnWith "split-denied" 0 (heapSize 4194304L<bytes>) 4915200L<bytes> 7 pressureWorker
+    if low = kptrNull || int denied <> 0 || pagePoolFreeCount pool <> 1280 then kernelPanic "second extent rollback"
+    pageFreeContiguousK low 768<pages>
     let p = spawnWith "deep-stack" 0 (heapSize 2097152L<bytes>) 4194304L<bytes> 7 pressureWorker
     if int p = 0 || not (procDispatch 0 p) then kernelPanic "split window admission"
     procReapDead ()
@@ -370,7 +375,7 @@ let pressureTest pool =
     let held = RbtLayerTest.holdPages pool
     if pagePoolFreeCount pool <> 0 || pageAllocK () <> kptrNull then kernelPanic "pressure did not exhaust RAM"
     // Initial slot reservation reaps a, but its entire allocation is smaller
-    // than the requested heap. Backing memory for b must be reclaimed on demand.
+    // than the requested stack. Backing memory for b must be reclaimed on demand.
     let c = spawnWith "recovered" 0 large largeStack 7 pressureWorker
     if int c = 0 then kernelPanic "spawn failed with reclaimable memory"
     let available = pagePoolFreeCount pool

@@ -70,7 +70,8 @@ let bytesCopyOut (src: KPtr) (n: int<bytes>) : byte[] =
 // Raw runtime area, established before the scheduler starts.
 //   page 0: +0 lock, +8 CPUs registered, +16 memory-pressure epoch,
 //           +24 idle wake enabled, +64 wake IPI counter and null waiter,
-//           +256..+511 LAPIC id -> index + 1, +512..+527 index -> LAPIC id.
+//           +256..+511 LAPIC id -> index + 1, +512..+527 index -> LAPIC id,
+//           +2048 heap fault entry per LAPIC id (rtHeapFaultCpu).
 //   page 1: per-CPU blocks, starting with ctx and the save area for cpuEnterCode.
 //   page 2: one 24-byte cell per allocatable vector: count, waiter, consumed count.
 //   page 3 onward: packed process slots. Wait cells remain at fixed addresses
@@ -380,6 +381,7 @@ let rtHostEmbedder = -112
 let rtHostBootInfo = -120
 let rtCtxAllocPtr = 0
 let rtCtxYoungFrom = 64
+let rtCtxYoungTo = 72
 let rtCtxYoungSize = 80
 let rtCtxBytes = 1568L                  // RuntimeContext size: heap base = ctx + rtCtxBytes
 
@@ -616,10 +618,20 @@ let rtStackPrepare (save: int64) (floor: int64) (bytes: int64) (ctx: int64) (clo
     Raw.wr64 (save + 8L) 0L
     Raw.wr64 (save + 16L) (ctx + rtCtxBytes + closureRef)
 
+let private rtReleaseHeap pool (win: int64) =
+    if not (pageHeapRelease pool (kptrOf win)) then kernelPanic "[RT] invalid heap release"
+
+// Only after switching off the process stack. Needs interrupts (shootdown).
+let private rtFreeHeap pool r =
+    let win = Raw.rd64 (r + 56L)
+    if win <> 0L then
+        rtReleaseHeap pool win
+        Raw.wr64 (r + 56L) 0L
+
 // Only after switching off the process stack and restoring its guard.
 let private rtFreeWindow pool r =
     rtFreePages pool (Raw.rd64 (r + 40L) - pageSizeL) (int (Raw.rd64 (r + 48L)) * 1<pages>)
-    rtFreePages pool (Raw.rd64 (r + 56L)) (int (Raw.rd64 (r + 64L)) * 1<pages>)
+    rtFreeHeap pool r
     kZero (kptrOf r) (int rtProcRecBytes * 1<bytes>)
 
 let private rtRestoreGuard r =
@@ -665,32 +677,74 @@ let private rtHeapWindow (hs: HeapSize) =
         let literals = Raw.ctxRead64 rtHostPermEnd - Raw.ctxRead64 rtHostPermStart
         heapSizeWith ((bytes + literals) * 1L<bytes>) hs.Cleaners hs.Roots
 
-// Reserve the larger extent first: the smaller one could otherwise take
-// the only hole that fits both sizes. Don't copy literals until both fit.
+// Lay out an owned window; the last page is the per-heap rt state.
+let private rtWindowInit win (hs: HeapSize) (hpages: int<pages>) =
+    let permSrc = Raw.ctxRead64 rtHostPermStart
+    let permBytes = Raw.ctxRead64 rtHostPermEnd - permSrc
+    let ctx = Raw.heapWindowInit win (int64 hs.WindowBytes) permSrc permBytes (int64 hs.Cleaners) (int64 hs.Roots)
+    let meta = win + (int64 hpages - 1L) * pageSizeL
+    kZero (kptrOf meta) (pageSize * 1<bytes>)
+    Raw.wr64 (meta + 120L) (rtGcPressureEpoch ())
+    Raw.wr64 (ctx + int64 rtHostEmbedder) meta
+    Raw.wr64 (ctx + int64 rtHostBootInfo) (Raw.ctxRead64 rtHostBootInfo)
+    ctx
+
+// A process may always commit the first 1 MiB of its window (all of a default
+// one) and its literals. A larger window grows while free frames last.
+let private rtHeapGuarantee () =
+    bytesToPagesCeil ((1048576L + Raw.ctxRead64 rtHostPermEnd - Raw.ctxRead64 rtHostPermStart) * 1L<bytes>) + 1<pages>
+
+let private rtHeapReserve area pool (count: int<pages>) (guaranteed: int<pages>) =
+    let first = pageHeapReserve pool count guaranteed
+    if first = kptrNull && count > 0<pages> && rtReapDeadFrom area pool then
+        pageHeapReserve pool count guaranteed
+    else first
+
+// A virtual heap window and a physically contiguous stack.
 let private rtWindowNew area pool (hs: HeapSize) hpages spages =
-    let stackFirst = spages > hpages
-    let first = int64 (rtPagesTry area pool (max hpages spages))
-    let second = if first = 0L then 0L else int64 (rtPagesTry area pool (min hpages spages))
-    if second = 0L then
-        if first <> 0L then rtFreePages pool first (max hpages spages)
+    let stack = int64 (rtPagesTry area pool spages)
+    let win = if stack = 0L then 0L else int64 (rtHeapReserve area pool hpages (rtHeapGuarantee ()))
+    if win = 0L then
+        if stack <> 0L then rtFreePages pool stack spages
         struct (0L, 0L, 0L)
+    else struct (rtWindowInit win hs hpages, win, stack)
+
+// Give back the idle semispace of a heap beyond its first `keep` bytes. The
+// collector left nothing there. Keep a little slack so that a process near its
+// budget does not interrupt every CPU after each collection.
+let private rtHeapTrim pool ctx (keep: int64) =
+    let idle = Raw.rd64 (ctx + int64 rtCtxYoungTo)
+    let first = pageAlignUp (idle + keep)
+    let count = (pageAlignDown (idle + Raw.rd64 (ctx + int64 rtCtxYoungSize)) - first) / pageSizeL
+    if count > 0L then pageHeapDecommit pool (kptrOf first) (int count * 1<pages>) 32<pages> |> ignore
+
+// Spawn copy; 0 when it does not fit or memory is short. The runtime clears a
+// forwarding table as large as half the destination's idle semispace. Bound it
+// by what this heap can hold (at least 8 bytes per object, so it cannot fill), or
+// a large reservation would be committed just to start. Guarantee everything
+// the copy can touch, so that it cannot run out of memory in a page fault.
+let private rtCopyRoot pool (run: unit -> unit) win ctx slots =
+    // A native call writes the allocation pointer back to the context.
+    irqRestore (irqSaveDisable ())
+    let used = Raw.ctxRead64 rtCtxAllocPtr - Raw.ctxRead64 rtCtxYoungFrom + 4096L
+    let extra = bytesToPagesCeil (3L * used * 1L<bytes>) + 2<pages>
+    if not (pageHeapGuarantee pool win (rtHeapGuarantee () + extra)) then 0L
     else
-        let win = if stackFirst then second else first
-        let stack = if stackFirst then first else second
-        let permSrc = Raw.ctxRead64 rtHostPermStart
-        let permBytes = Raw.ctxRead64 rtHostPermEnd - permSrc
-        let ctx = Raw.heapWindowInit win (int64 hs.WindowBytes) permSrc permBytes (int64 hs.Cleaners) (int64 hs.Roots)
-        if ctx = 0L then
-            rtFreePages pool stack spages
-            rtFreePages pool win hpages
-            struct (0L, 0L, 0L)
-        else
-            let meta = win + (int64 hpages - 1L) * pageSizeL
-            kZero (kptrOf meta) (pageSize * 1<bytes>)
-            Raw.wr64 (meta + 120L) (rtGcPressureEpoch ())
-            Raw.wr64 (ctx + int64 rtHostEmbedder) meta
-            Raw.wr64 (ctx + int64 rtHostBootInfo) (Raw.ctxRead64 rtHostBootInfo)
-            struct (ctx, win, stack)
+        let sizeAt = ctx + int64 rtCtxYoungSize
+        let size = Raw.rd64 sizeAt
+        Raw.wr64 sizeAt (min size (2L * used + 32L))
+        let cref = Raw.copyGraph run ctx slots
+        Raw.wr64 sizeAt size
+        if cref <> 0L then rtHeapTrim pool ctx 65536L
+        pageHeapGuarantee pool win (rtHeapGuarantee ()) |> ignore
+        cref
+
+/// A virtual window for a separately linked managed image (rt_heap.fs).
+let internal rtHeapWindowAlloc (count: int<pages>) (guaranteed: int<pages>) : KPtr =
+    let area = kptrOf (rtProcAreaGet ())
+    rtHeapReserve area (rtPagePool area) count guaranteed
+let internal rtHeapWindowFree (window: KPtr) =
+    rtReleaseHeap (rtPagePool (kptrOf (rtProcAreaGet ()))) (int64 window)
 
 let private rtGuardTry area pool stack =
     let guard = paddrOfKva (kptrOf stack)
@@ -812,14 +866,14 @@ let private rtSpawn (name: string) (placement: CpuPlacement) (slice: int64<us>) 
                 rtProcBlockReset (pid * 1<pid>)
                 ipcSetProcSerial pid serial
                 match makeRun identity with
-                | Some run -> Raw.copyGraph run ctx slots
+                | Some run -> rtCopyRoot pool run (kptrOf win) ctx slots
                 | None -> 0L
         if cref = 0L || not (rtGuardTry a pool stack) then
             if stack <> 0L then
                 abort identity
                 ipcClearProc pid
                 rtFreePages pool stack spages
-                rtFreePages pool win hpages
+                rtReleaseHeap pool win
             rtLock a
             rtReleaseAdmission a r rtProcFree
             rtUnlock a
@@ -971,15 +1025,21 @@ let rtDispatch (cpu: int) (pid: Pid) (wait: int64) : bool =
     c.Seq <- seq + 4L
     state = rtProcExiting
 
-// The scheduler owns the EXITING slot. Restore the stack guard before
-// taking the process table lock: a TLB shootdown can wait for every CPU.
+// The scheduler owns the EXITING slot. Restore the stack guard and unmap the
+// heap before taking the process table lock: a TLB shootdown can wait for every
+// CPU. Heap reports read the context under that lock, so withdraw it first.
 // Publish retirement only after returning both extents, not on the next
 // spawn (which might never happen after a desktop subtree is closed).
 let internal rtFinishExit (pid: Pid) reclaim =
     ipcClearProc (int pid)
     let a = kptrOf (rtProcAreaGet ())
     let r = rtProcRec (int pid)
-    if reclaim then rtRestoreGuard r
+    if reclaim then
+        rtRestoreGuard r
+        rtLock a
+        Raw.wr64 (r + 8L) 0L
+        rtUnlock a
+        rtFreeHeap (rtPagePool a) r
     rtLock a
     rtSetResident (rtProcCpu pid) (int pid) false
     rtReleaseAdmission a r rtProcDead
@@ -1097,7 +1157,8 @@ let rtProcScopedStats (id: ProcIdentity) : ProcSchedStats =
     let s = rtProcSchedSnapshot (procIdentityPid id)
     if s.Serial = int (int64 id >>> 32) then s else rtNoProcStats ()
 
-/// Committed stack and heap pages including guard and runtime metadata.
+/// Stack pages including the guard, and the frames the heap holds now
+/// including its page tables. A heap's share changes as it runs and collects.
 let rtProcWindowPages (id: ProcIdentity) =
     let p = int (procIdentityPid id)
     let serial = int (int64 id >>> 32)
@@ -1112,7 +1173,7 @@ let rtProcWindowPages (id: ProcIdentity) =
             // or deferred-reap window until its pages have actually returned.
             if state = rtProcFree || state = rtProcReserved ||
                (overlay<IpcProc> (ipcProcOf p)).Serial <> int64 serial then 0
-            else int (Raw.rd64 (r + 48L) + Raw.rd64 (r + 64L))
+            else int (Raw.rd64 (r + 48L)) + pageHeapCommitted (rtPagePool area) (kptrOf (Raw.rd64 (r + 56L)))
         rtUnlock area
         pages
 
@@ -1127,7 +1188,15 @@ let startCpu (cpu: int) (hs: HeapSize) ([<HeapEntry>] entry: ProcEntry) : unit =
     let hs = rtHeapWindow hs
     let hpages = rtPagesWithExtra hs.WindowBytes
     let spages = rtPagesWithExtra rtDefaultStackBytes
-    let struct (ctx, win, guarded) = rtWindowNew area pool hs hpages spages
+    // Physical, not virtual: this CPU's heap faults are handled on this heap.
+    // Reserve the larger extent first: the smaller one could otherwise take
+    // the only hole that fits both sizes.
+    let first = int64 (rtPagesTry area pool (max hpages spages))
+    let second = if first = 0L then 0L else int64 (rtPagesTry area pool (min hpages spages))
+    if second = 0L && first <> 0L then rtFreePages pool first (max hpages spages)
+    let win = if second = 0L then 0L elif spages > hpages then second else first
+    let guarded = if second = 0L then 0L elif spages > hpages then first else second
+    let ctx = if win = 0L then 0L else rtWindowInit win hs hpages
     let cref = if ctx = 0L then 0L else Raw.copyGraph (fun () -> entry (); while true do Raw.hlt ()) ctx slots
     let sbytes = int64 rtDefaultStackBytes
     if cref = 0L || not (rtGuardTry area pool guarded) then
@@ -1156,6 +1225,7 @@ let rtMemoryInit (pool: PagePool) : unit =
     kZero meta 4096<bytes>
     kZero shared bytes
     pagePoolStore (kAdd area 16<bytes>) pool
+    pageHeapInit pool
     Raw.ctxWrite64 rtHostEmbedder (int64 meta)
     rtProcArea <- int64 area
     rtArea <- shared
@@ -1233,7 +1303,7 @@ let gcCleanersLiveAll () : int =
         let st = Raw.rd64 r
         if st <> rtProcFree && st <> rtProcDead && st <> rtProcReserved then
             let ctx = Raw.rd64 (r + 8L)
-            n <- n + int (Raw.rd64 (ctx + int64 rtHostCleanerCount))
+            if ctx <> 0L then n <- n + int (Raw.rd64 (ctx + int64 rtHostCleanerCount))
     rtUnlock a
     if int (selfPid ()) = 0 then n + gcCleanersLive () else n
 
@@ -1243,7 +1313,7 @@ let rtHeapReport (pid: int) =
     let r = rtProcRec pid
     rtLock a
     let state = Raw.rd64 r
-    let present = state <> rtProcFree && state <> rtProcReserved && state <> rtProcDead
+    let present = state <> rtProcFree && state <> rtProcReserved && state <> rtProcDead && Raw.rd64 (r + 8L) <> 0L
     let mutable capacity = 0L
     let mutable live = 0L
     let mutable collections = 0
@@ -1253,7 +1323,9 @@ let rtHeapReport (pid: int) =
     let mutable idle = 0L
     let mutable measured = 0L
     let mutable maxTicks = 0L
+    let mutable committed = 0
     if present then
+        committed <- pageHeapCommitted (rtPagePool a) (kptrOf (Raw.rd64 (r + 56L)))
         let ctx = Raw.rd64 (r + 8L)
         capacity <- Raw.rd64 (ctx + int64 rtCtxYoungSize)
         live <- Raw.rd64 (ctx + int64 rtHostLiveBytes)
@@ -1288,6 +1360,8 @@ let rtHeapReport (pid: int) =
         putd (int measured)
         putS " max-explicit-ticks="
         putxL maxTicks
+        putS " committed-pages="
+        putd committed
         nl ()
     present
 
@@ -1349,12 +1423,16 @@ let cleanerAdd (owner: 'a) (k: CleanerKind) (token: int64) : bool =
 // This is a voluntary collection budget, not a semispace size. In particular,
 // neither AllocEnd nor YoungSize may be reduced: the allocation slow path and
 // Cheney collector must always have the entire reserved semispace available.
-// The physically contiguous process window is owned until process retirement.
+// The budget also bounds what the idle semispace keeps mapped between
+// collections; its address range is owned until process retirement.
 let gcCollectionBudgetBytes () : int64<bytes> =
     let b = rtHeapBlock ()
     let budget = Raw.rd64 (b + 112L)
     if budget <> 0L then budget * 1L<bytes>
     else min 65536L (int64 (gcSemispaceBytes ())) * 1L<bytes>
+
+let private rtGcTrim () =
+    rtHeapTrim (rtPagePool (kptrOf (rtProcAreaGet ()))) (Raw.ctxBase ()) (int64 (gcCollectionBudgetBytes ()))
 
 let rtGcAdaptBudget (b: int64) : unit =
     let capacity = int64 (gcSemispaceBytes ())
@@ -1387,6 +1465,7 @@ let rtGcCollectMeasured (idle: bool) : unit =
     Raw.wr64 (b + 40L) (Raw.rd64 (b + 24L))
     Raw.wr64 (b + 96L) (int64 (gcLiveBytes ()))
     rtGcAdaptBudget b
+    rtGcTrim ()
     cleanersDrain () |> ignore
 
 /// Collect now, then run the fired cleaners.
@@ -1406,6 +1485,7 @@ let rtGcSafePoint () : unit =
         Raw.wr64 (b + 32L) count
         Raw.wr64 (b + 96L) (int64 (gcLiveBytes ()))
         rtGcAdaptBudget b
+        rtGcTrim ()
         // The collector does not tell us when the automatic collection
         // happened, so retaining the pressure baseline may collect early,
         // but cannot lose pressure added since that collection.
@@ -1588,6 +1668,27 @@ let rtExcEntry (vector: int64) (sf: int64) : int64 =
     while true do Raw.hlt ()
     0L
 
+/// Back a process heap page (stubs.fs heapFaultStubInstall): nonzero retries the
+/// access, zero continues to the panic above.
+[<NoAlloc>]
+let rtHeapFault (va: int64) (error: int64) : int64 =
+    if error &&& 1L <> 0L then 0L // a protection violation, not a missing page
+    else
+        let result = pageHeapFault (kptrOf (rtProcAreaGet () + 16L)) va
+        if result < 0 then
+            rtPanicPutW 0x5D54525B0A0DL   // "\r\n[RT]"
+            rtPanicPutW 0x666F2074756F20L   // " out of"
+            rtPanicPutW 0x79726F6D656D20L   // " memory"
+            rtPanicPutW 0x70616568202D20L   // " - heap"
+        if result > 0 then 1L else 0L
+
+/// Handle this CPU's heap faults on its idle context, which is parked or
+/// interrupted (never moved) while a process runs. Call from that context,
+/// before it can run a process or touch another heap.
+let rtHeapFaultCpu () : unit =
+    let slot = kAdd (rtAreaGet ()) ((2048 + rtLapicId () * 8) * 1<bytes>)
+    if kRd64 slot 0<bytes> = 0L then kWr64 slot 0<bytes> (int64 (fsharpEntry2 "heapFault" rtHeapFault))
+
 /// Install the exception stubs for vectors 0..31 (proc.fs idtInit, after stubsInit).
 let excStubsInstall () : unit =
     let emergency = pageAllocContiguousK 65
@@ -1596,3 +1697,5 @@ let excStubsInstall () : unit =
     excSetEmergencyStack emergency (kAdd emergency (65 * 4096<bytes>))
     let entry = fsharpEntry2 "cpuException" rtExcEntry
     for v in 0 .. 31 do excStubInstall (v * 1<vector>) entry
+    rtHeapFaultCpu ()
+    heapFaultStubInstall (kAdd (rtAreaGet ()) 2048<bytes>)
