@@ -374,6 +374,15 @@ let private xhciHidBindAllowed (kind: int) (protoCc: int) (idleCc: int) (disconn
     elif kind = 1 || kind = 2 then protoCc = CC_SUCCESS
     else false
 
+let private xhciConfigureEpResult (cc: int) (disconnected: bool) : int =
+    if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
+    else cc
+
+let private xhciUsbClsProbeAction (cc: int) (disconnected: bool) (allowShort: bool) : int =
+    if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
+    elif cc = CC_SUCCESS || (allowShort && cc = CC_SHORT_PACKET) then 1
+    else 0
+
 let private xhciHubDebounceAction (cutoffPassed: bool) (statusOk: bool) (statusGone: bool) (changed: bool) (level: int) (prevLevel: int) (clearOk: bool) (clearGone: bool) (stablePassed: bool) : int =
     if cutoffPassed then 3
     elif statusGone then XHCI_CC_GONE
@@ -1893,7 +1902,7 @@ check "usbMscCswValid & xhciMscCapacityValid: signature/tag/status/residue/disco
 // ---- Wave 11: xHCI XHCI_CC_GONE propagation guards & usbTabletLayout pure helpers ----
 let xhciTextW11 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
 check "xhci.fs propagates XHCI_CC_GONE in xhciAddressDevice, usbClsConfigure, usbClsBindSlot, and usbHubService" (
-    xhciTextW11.Contains("if addrCc = XHCI_CC_GONE then xhciFailSlot hc slot\n            elif xhciDisableSlot hc slot then xhciFreeSlot hc slot") &&
+    xhciTextW11.Contains("if addrCc = XHCI_CC_GONE || xhciDisconnected hc then\n                putS \"[XHCI] Addr disconnected\\n\"\n                xhciFailSlot hc slot") &&
     xhciTextW11.Contains("cc <- xhciCommand hc (dmaLo32 dma) (dmaHi32 dma) 0 TRB_CONFIGURE_EP (slot <<< 24)\n            if cc = XHCI_CC_GONE then xhciFailSlot hc slot\n            else usbClsDrainEvents hc ()") &&
     xhciTextW11.Contains("let cc = usbClsConfigure hc slot (-1) 0\n            if cc <> XHCI_CC_GONE then usbClsDrainEvents hc ()") &&
     xhciTextW11.Contains("if hubCc = XHCI_CC_GONE then gone <- true") &&
@@ -2114,7 +2123,7 @@ check "xhci.fs xhciTabletReport and usbSetIdle never discard usbClsResetEp or ig
     xhciTextW13.Contains("let idleAction = xhciHidCtrlAction rawIdle (xhciDisconnected hc)") &&
     xhciTextW13.Contains("elif idleAction = 2 then xhciHubControlResult rawIdle (usbClsResetEp hc slot 1)") &&
     xhciTextW13.Contains("elif xhciHidBindAllowed kind protoCc idleCc disconnected then") &&
-    xhciTextW13.Contains("if setcc = XHCI_CC_GONE then -1 else 0"))
+    xhciTextW13.Contains("let setAction = xhciUsbClsProbeAction setcc (xhciDisconnected hc) false"))
 
 check "xhciHidCtrlAction: gone/disconnected aborts, success/short parses, stall resets, others skip" (
     xhciHidCtrlAction XHCI_CC_GONE false = XHCI_CC_GONE &&
@@ -2171,6 +2180,102 @@ check "xhci HID probe composition: stall+reset-gone propagates XHCI_CC_GONE and 
     not (xhciHidBindAllowed 1 CC_SUCCESS directGone false) &&
     stallWhileDisconnected = XHCI_CC_GONE &&
     not (xhciHidBindAllowed 1 CC_SUCCESS stallWhileDisconnected true))
+
+// ---- Wave 14: TRB_CONFIGURE_EP, usbClsProbe, xhciProbePort & hub/root sibling-scan XHCI_CC_GONE propagation ----
+let xhciTextW14 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+
+check "source sync: xhciConfigureEpResult" (containsBlock "os/xhci.fs" """let xhciConfigureEpResult (cc: int) (disconnected: bool) : int =
+    if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
+    else cc""")
+
+check "source sync: xhciUsbClsProbeAction" (containsBlock "os/xhci.fs" """let xhciUsbClsProbeAction (cc: int) (disconnected: bool) (allowShort: bool) : int =
+    if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
+    elif cc = CC_SUCCESS || (allowShort && cc = CC_SHORT_PACKET) then 1
+    else 0""")
+
+check "xhci.fs W14 configure/hub/probe/scan XHCI_CC_GONE guards" (
+    xhciTextW14.Contains("let result = xhciConfigureEpResult cc (xhciDisconnected hc)") &&
+    xhciTextW14.Contains("if result = XHCI_CC_GONE then xhciFailSlot hc slot") &&
+    xhciTextW14.Contains("let evalRes = xhciConfigureEpResult evalCc (xhciDisconnected hc)") &&
+    xhciTextW14.Contains("if evalRes = XHCI_CC_GONE then xhciFailSlot hc slot") &&
+    xhciTextW14.Contains("let cfgCc = xhciConfigureBuiltin hc slot cfg cfgLen ep kptrNull 3 ports ttt") &&
+    xhciTextW14.Contains("if portPowerGone || xhciDisconnected hc then") &&
+    xhciTextW14.Contains("let cfgEpCc = xhciConfigureBuiltin hc slot cfg cfgLen inDesc outDesc (if kind = 3 then 2 else 3) 0 0") &&
+    xhciTextW14.Contains("let hAction = xhciUsbClsProbeAction hcc (xhciDisconnected hc) true") &&
+    xhciTextW14.Contains("let ccAction = xhciUsbClsProbeAction cc (xhciDisconnected hc) true") &&
+    xhciTextW14.Contains("let setAction = xhciUsbClsProbeAction setcc (xhciDisconnected hc) false") &&
+    xhciTextW14.Contains("if probe = XHCI_CC_GONE then XHCI_CC_GONE") &&
+    xhciTextW14.Contains("let probeCc = xhciProbePort hc slot port speed") &&
+    xhciTextW14.Contains("if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS") &&
+    xhciTextW14.Contains("if not gone && xhciScanRoot hc true port = XHCI_CC_GONE then gone <- true") &&
+    xhciTextW14.Contains("if not rootGone && xhciScanRoot hc false port = XHCI_CC_GONE then rootGone <- true") &&
+    xhciTextW14.Contains("if xhciDisconnected hc then rootGone <- true") &&
+    xhciTextW14.Contains("if addrCc = XHCI_CC_GONE || xhciDisconnected hc then") &&
+    xhciTextW14.Contains("if xhciDisconnected hc || (xhciDevice hc slot).failed <> 0 then"))
+
+check "xhci.fs W14 xhciConfigureHub publishes hub state only after port power and delay" (
+    let idxPower = xhciTextW14.IndexOf("let mutable portPowerGone = false")
+    let idxWait = xhciTextW14.IndexOf("xhciWaitMs (max powerDelay 100L<ms>)")
+    let idxPublish = xhciTextW14.IndexOf("hc.hubDebounce.[slot] <- debounce")
+    idxPower > 0 && idxWait > idxPower && idxPublish > idxWait)
+
+check "xhci.fs W14 xhciBuiltinDevice commits MSC state only after xhciMedia succeeds without disconnect" (
+    let idxMedia = xhciTextW14.IndexOf("let media = xhciMedia hc slot")
+    let idxCheck = xhciTextW14.IndexOf("if xhciDisconnected hc || (xhciDevice hc slot).failed <> 0 then", idxMedia)
+    let idxCommit = xhciTextW14.IndexOf("hc.mscSlot <- slot", idxMedia)
+    idxMedia > 0 && idxCheck > idxMedia && idxCommit > idxCheck)
+
+check "xhciConfigureEpResult: gone/disconnected returns XHCI_CC_GONE, otherwise preserves cc" (
+    xhciConfigureEpResult XHCI_CC_GONE false = XHCI_CC_GONE &&
+    xhciConfigureEpResult XHCI_CC_GONE true = XHCI_CC_GONE &&
+    xhciConfigureEpResult CC_SUCCESS true = XHCI_CC_GONE &&
+    xhciConfigureEpResult 0 true = XHCI_CC_GONE &&
+    xhciConfigureEpResult 6 true = XHCI_CC_GONE &&
+    xhciConfigureEpResult 17 true = XHCI_CC_GONE &&
+    xhciConfigureEpResult CC_SUCCESS false = CC_SUCCESS &&
+    xhciConfigureEpResult 0 false = 0 &&
+    xhciConfigureEpResult 6 false = 6 &&
+    xhciConfigureEpResult 17 false = 17)
+
+check "xhciUsbClsProbeAction: handles gone/disconnect, allowShort, and non-gone errors" (
+    xhciUsbClsProbeAction XHCI_CC_GONE false true = XHCI_CC_GONE &&
+    xhciUsbClsProbeAction XHCI_CC_GONE false false = XHCI_CC_GONE &&
+    xhciUsbClsProbeAction XHCI_CC_GONE true true = XHCI_CC_GONE &&
+    xhciUsbClsProbeAction CC_SUCCESS true true = XHCI_CC_GONE &&
+    xhciUsbClsProbeAction CC_SUCCESS true false = XHCI_CC_GONE &&
+    xhciUsbClsProbeAction CC_SHORT_PACKET true true = XHCI_CC_GONE &&
+    xhciUsbClsProbeAction 0 true true = XHCI_CC_GONE &&
+    xhciUsbClsProbeAction 6 true false = XHCI_CC_GONE &&
+    xhciUsbClsProbeAction CC_SUCCESS false true = 1 &&
+    xhciUsbClsProbeAction CC_SUCCESS false false = 1 &&
+    xhciUsbClsProbeAction CC_SHORT_PACKET false true = 1 &&
+    xhciUsbClsProbeAction CC_SHORT_PACKET false false = 0 &&
+    xhciUsbClsProbeAction 0 false true = 0 &&
+    xhciUsbClsProbeAction 6 false false = 0 &&
+    xhciUsbClsProbeAction 4 false true = 0)
+
+check "xhci W14 composition: usbClsProbe gone skips builtin probe and stops sibling port scan" (
+    let simulateProbe cls probeRes builtinRes disconnected =
+        let probe = if cls = 9 then 0 else probeRes
+        if probe = XHCI_CC_GONE then struct (XHCI_CC_GONE, false)
+        elif probe = 0 then struct (builtinRes, true)
+        elif disconnected then struct (XHCI_CC_GONE, false)
+        else struct (CC_SUCCESS, false)
+    let simulateScan (results: int[]) =
+        let mutable gone = false
+        let mutable visited = 0
+        for r in results do
+            if not gone then
+                visited <- visited + 1
+                if r = XHCI_CC_GONE then gone <- true
+        struct (gone, visited)
+    simulateProbe 0 XHCI_CC_GONE CC_SUCCESS false = struct (XHCI_CC_GONE, false) &&
+    simulateProbe 0 0 XHCI_CC_GONE false = struct (XHCI_CC_GONE, true) &&
+    simulateProbe 0 1 CC_SUCCESS true = struct (XHCI_CC_GONE, false) &&
+    simulateProbe 0 1 CC_SUCCESS false = struct (CC_SUCCESS, false) &&
+    simulateProbe 9 XHCI_CC_GONE CC_SUCCESS false = struct (CC_SUCCESS, true) &&
+    simulateScan [| CC_SUCCESS; XHCI_CC_GONE; CC_SUCCESS; CC_SUCCESS |] = struct (true, 2) &&
+    simulateScan [| 0; CC_SUCCESS; 0 |] = struct (false, 3))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
