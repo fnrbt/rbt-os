@@ -10,7 +10,8 @@ open UmSandbox
 // from kernel boot, maps RX/RW PT_LOAD segments into an UmSandbox domain with
 // strict W^X, provisions a RAM-backed Packages/1 store, and runs a cooperative
 // round-robin multi-thread scheduler over UmSandbox.resumeThreadWithGate
-// servicing all 19 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h).
+// servicing all 25 RBT_SYS_* capability syscalls (user/dotnet-pal/rbt_pal.h),
+// including capability-scoped VfsScope file handles (os/vfs_scope.fs).
 // ============================================================================
 
 // Syscall numbers matching user/dotnet-pal/rbt_pal.h byte-for-byte.
@@ -52,6 +53,18 @@ let private sysPkgReadAsset = 0x1011L
 let private sysPkgCloseAsset = 0x1012L
 [<Literal>]
 let private sysWriteLog = 0x1013L
+[<Literal>]
+let private sysVfsOpen = 0x1014L
+[<Literal>]
+let private sysVfsRead = 0x1015L
+[<Literal>]
+let private sysVfsWrite = 0x1016L
+[<Literal>]
+let private sysVfsStat = 0x1017L
+[<Literal>]
+let private sysVfsClose = 0x1018L
+[<Literal>]
+let private sysVfsUnlink = 0x1019L
 
 // Negated error codes matching user/dotnet-pal/rbt_pal.h.
 [<Literal>]
@@ -112,6 +125,26 @@ let private pkgCapHandle = 1L
 [<Literal>]
 let private logCapHandle = 2L
 [<Literal>]
+let private vfsCapHandle = 3L
+[<Literal>]
+let private vfsRightRead = 1L
+[<Literal>]
+let private vfsRightWrite = 2L
+[<Literal>]
+let private maxOpenVfsFds = 16
+[<Literal>]
+let private maxVfsPathBytes = 256L
+[<Literal>]
+let private maxVfsReadBytes = 65536L
+[<Literal>]
+let private maxVfsWriteBytes = 65536L
+[<Literal>]
+let private maxVfsFileBytes = 65536L
+[<Literal>]
+let private maxVfsByteQuota = 65536L
+[<Literal>]
+let private maxVfsEntryQuota = 32
+[<Literal>]
 let private pkgHelloPath = "hello.txt"
 [<Literal>]
 let private pkgConfigPath = "config.txt"
@@ -122,7 +155,7 @@ let private maxAssetReadBytes = 65536L
 [<Literal>]
 let private maxLogWriteBytes = 256L
 [<Literal>]
-let private allSyscallsMask = 0x7FFFF
+let private allSyscallsMask = 0x1FFFFFF
 [<Literal>]
 let private maxCanonicalUserEnd = 0x0000800000000000L
 
@@ -200,6 +233,83 @@ let private mapSandboxErr (e: SandboxError) : int64 =
     | InvalidSegment | InvalidAddress -> errInval
     | NotFound -> errNoEnt
     | NotDirectChild | CycleDetected | AlreadyExists | BackendError -> errPerm
+
+let private mapVfsErr (e: VfsScope.ScopeError) : int64 =
+    match e with
+    | VfsScope.Revoked -> errRevoked
+    | VfsScope.Denied -> errPerm
+    | VfsScope.InvalidPath -> errInval
+    | VfsScope.QuotaExceeded -> errNoMem
+    | VfsScope.EntryLimitExceeded -> errNoMem
+    | VfsScope.NotFound -> errNoEnt
+    | VfsScope.AlreadyExists -> errPerm
+    | VfsScope.IsDirectory -> errInval
+    | VfsScope.NotDirectory -> errInval
+    | VfsScope.NotEmpty -> errInval
+    | VfsScope.BackendError -> errInval
+
+// Strictly validate a relative VFS path byte buffer in ring-0.
+// Returns 0L when valid, errPerm for leading '/' or '..' traversal escapes,
+// and errInval for empty/control/backslash/length/depth/'.' violations.
+let private validateVfsPathBytes (buf: byte[]) (len: int) (allowEmpty: bool) : int64 =
+    if len < 0 || len > buf.Length then
+        errInval
+    elif len = 0 then
+        if allowEmpty then 0L else errInval
+    elif buf.[0] = 47uy then
+        errPerm
+    elif buf.[len - 1] = 47uy then
+        errInval
+    else
+        let mutable segCount = 0
+        let mutable pos = 0
+        let mutable err = 0L
+        while err = 0L && pos < len do
+            let segStart = pos
+            while err = 0L && pos < len && buf.[pos] <> 47uy do
+                let c = int buf.[pos]
+                if c < 32 || c >= 127 || c = 92 then
+                    err <- errInval
+                pos <- pos + 1
+            if err = 0L then
+                let segLen = pos - segStart
+                if segLen <= 0 || segLen > VfsScope.maxSegmentLen then
+                    err <- errInval
+                elif segLen = 1 && buf.[segStart] = 46uy then
+                    err <- errInval
+                elif segLen = 2 && buf.[segStart] = 46uy && buf.[segStart + 1] = 46uy then
+                    err <- errPerm
+                else
+                    segCount <- segCount + 1
+                    if segCount > VfsScope.maxPathDepth then
+                        err <- errInval
+                if err = 0L && pos < len then
+                    pos <- pos + 1
+                    if pos >= len || buf.[pos] = 47uy then
+                        err <- errInval
+        err
+
+let private bytesToAsciiString (buf: byte[]) (len: int) : string option =
+    if len = 0 then Some ""
+    elif len < 0 || len > 4096 || len > buf.Length then None
+    else
+        let tmp = pageAllocK ()
+        if kIsNull tmp then None
+        else
+            let mutable i = 0
+            while i < len do
+                kWr8 tmp (i * 1<bytes>) (int buf.[i])
+                i <- i + 1
+            let s = strFromBytes tmp (len * 1<bytes>)
+            pageFreeK tmp
+            Some s
+
+let private provisionTestVfs () : Result<struct (VfsScope.Provider * VfsScope.Grant), string> =
+    let store = VfsScope.memStore ()
+    let provider = VfsScope.createProvider store
+    match VfsScope.issueRootGrant provider vfsCapHandle "" VfsScope.ReadWrite maxVfsByteQuota maxVfsEntryQuota with
+    | VfsScope.Err _ -> Error "VfsScope.issueRootGrant failed"
+    | VfsScope.Ok grant -> Ok (struct (provider, grant))
 
 let private protToPerm (prot: int64) : PagePerm option =
     if prot = protNoAccess then Some NoAccess
@@ -513,10 +623,13 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                 if overlap then
                     fail "ELF segment overlaps probe stack, heap pool, or dual JIT window"
                 else
-                    match provisionTestPackage () with
-                    | Error msg -> fail msg
-                    | Ok pkgGrant ->
-                        putS "[PAL-PROBE] Packages/1 store ready (pal-test: hello.txt, config.txt)\n"
+                    let pkgRes = provisionTestPackage ()
+                    let vfsRes = provisionTestVfs ()
+                    match pkgRes, vfsRes with
+                    | Error msg, _ -> fail msg
+                    | _, Error msg -> fail msg
+                    | Ok pkgGrant, Ok (struct (vfsProvider, vfsGrant)) ->
+                        putS "[PAL-PROBE] Packages/1 + VfsScope RAM store ready (pal-test: hello.txt, config.txt, vfsCap=3)\n"
                         let budgetPages = elfPages + mainStackPages + heapPoolPages + dualHeadroomPages
                         let root = createRootWithThreads budgetPages 1 8
                         match bindGate root gate with
@@ -631,6 +744,11 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let assetIds = Array.create maxOpenAssets 0L
                                         let assetBufs = Array.create maxOpenAssets noFrozenBuf
                                         let mutable nextAssetId = 1L
+                                        let vfsFdIds = Array.create maxOpenVfsFds 0L
+                                        let vfsFdCaps = Array.create maxOpenVfsFds 0L
+                                        let vfsFdPaths = Array.create maxOpenVfsFds ""
+                                        let vfsFdRights = Array.create maxOpenVfsFds 0L
+                                        let mutable nextVfsFd = 1L
                                         let threads = ResizeArray<SandboxThread>()
                                         threads.Add mainThread
 
@@ -648,6 +766,15 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                         let mutable sawDualSplit = false
                                         let mutable sawDualCoalesced = false
                                         let mutable sawLogWrite = false
+                                        let mutable sawVfsOpened = false
+                                        let mutable sawVfsWrote = false
+                                        let mutable sawVfsRead = false
+                                        let mutable sawVfsStatted = false
+                                        let mutable sawVfsClosed = false
+                                        let mutable sawVfsUnlinked = false
+                                        let mutable sawVfsBadCapRejected = false
+                                        let mutable sawVfsPathEscapeRejected = false
+                                        let mutable sawVfsDoubleCloseRejected = false
                                         let mutable guestExited = false
                                         let mutable exitCode = -1L
                                         let mutable lastSyscall = 0L
@@ -658,7 +785,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
 
                                         let markSeen (nr: int64) =
                                             let idx = int (nr - sysAllocPages)
-                                            if idx >= 0 && idx < 19 then
+                                            if idx >= 0 && idx < 25 then
                                                 seenMask <- seenMask ||| (1 <<< idx)
 
                                         let findDualSlotByRid (rid: int) : int =
@@ -755,6 +882,58 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                     assetBufs.[i] <- noFrozenBuf
                                                 assetIds.[i] <- 0L
                                                 i <- i + 1
+
+                                        let findVfsFdSlot (capHandle: int64) (fd: int64) : int =
+                                            if fd <= 0L then -1
+                                            else
+                                                let mutable found = -1
+                                                let mutable i = 0
+                                                while i < maxOpenVfsFds && found < 0 do
+                                                    if vfsFdIds.[i] = fd && vfsFdCaps.[i] = capHandle then
+                                                        found <- i
+                                                    i <- i + 1
+                                                found
+
+                                        let findFreeVfsFdSlot () : int =
+                                            let mutable found = -1
+                                            let mutable i = 0
+                                            while i < maxOpenVfsFds && found < 0 do
+                                                if vfsFdIds.[i] = 0L then
+                                                    found <- i
+                                                i <- i + 1
+                                            found
+
+                                        let closeAllVfsFds () : unit =
+                                            let mutable i = 0
+                                            while i < maxOpenVfsFds do
+                                                vfsFdIds.[i] <- 0L
+                                                vfsFdCaps.[i] <- 0L
+                                                vfsFdPaths.[i] <- ""
+                                                vfsFdRights.[i] <- 0L
+                                                i <- i + 1
+
+                                        let readAndValidateVfsPath (pathPtr: int64) (pathLen64: int64) (allowEmpty: bool) : Result<string, int64> =
+                                            if pathLen64 < 0L || pathLen64 > maxVfsPathBytes then
+                                                Error errInval
+                                            elif pathLen64 = 0L then
+                                                if allowEmpty then Ok "" else Error errInval
+                                            elif pathPtr = 0L then
+                                                Error errInval
+                                            else
+                                                let pLen = int pathLen64
+                                                let pBuf = Array.zeroCreate<byte> pLen
+                                                match readGuest sb pathPtr pBuf 0 pLen with
+                                                | Error e -> Error (mapSandboxErr e)
+                                                | Ok () ->
+                                                    let vErr = validateVfsPathBytes pBuf pLen allowEmpty
+                                                    if vErr <> 0L then
+                                                        if vErr = errPerm then
+                                                            sawVfsPathEscapeRejected <- true
+                                                        Error vErr
+                                                    else
+                                                        match bytesToAsciiString pBuf pLen with
+                                                        | None -> Error errNoMem
+                                                        | Some s -> Ok s
 
                                         let findRecycledRunLen (startPg: int) : int =
                                             let mutable len = 0
@@ -1065,7 +1244,7 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                                         0L
 
                                         let makeHandler (th: SandboxThread) : SyscallHandler =
-                                            fun rax rdi rsi rdx r10 _r8 _r9 ->
+                                            fun rax rdi rsi rdx r10 r8 _r9 ->
                                                 lastSyscall <- rax
                                                 markSeen rax
                                                 if rax = sysAllocPages then
@@ -1447,6 +1626,191 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                             emitSanitizedLog logBuf logLen
                                                             sawLogWrite <- true
                                                             rdx
+                                                elif rax = sysVfsOpen then
+                                                    if rdi <> vfsCapHandle then
+                                                        sawVfsBadCapRejected <- true
+                                                        errPerm
+                                                    elif not (VfsScope.isLive vfsGrant) then
+                                                        errRevoked
+                                                    elif r10 <= 0L || (r10 &&& (~~~(vfsRightRead ||| vfsRightWrite))) <> 0L then
+                                                        errInval
+                                                    elif (r10 &&& vfsRightWrite) <> 0L && VfsScope.grantRights vfsGrant <> VfsScope.ReadWrite then
+                                                        errPerm
+                                                    else
+                                                        match readAndValidateVfsPath rsi rdx false with
+                                                        | Error err -> err
+                                                        | Ok relPath ->
+                                                            let slot = findFreeVfsFdSlot ()
+                                                            if slot < 0 then
+                                                                errNoMem
+                                                            else
+                                                                let existsRes =
+                                                                    match VfsScope.stat vfsGrant relPath with
+                                                                    | VfsScope.Ok st ->
+                                                                        if st.Kind = VfsScope.Dir then Error errInval
+                                                                        else Ok ()
+                                                                    | VfsScope.Err VfsScope.NotFound ->
+                                                                        if (r10 &&& vfsRightWrite) <> 0L then
+                                                                            match VfsScope.write vfsGrant relPath [||] with
+                                                                            | VfsScope.Ok () -> Ok ()
+                                                                            | VfsScope.Err e -> Error (mapVfsErr e)
+                                                                        else
+                                                                            Error errNoEnt
+                                                                    | VfsScope.Err e -> Error (mapVfsErr e)
+                                                                match existsRes with
+                                                                | Error err -> err
+                                                                | Ok () ->
+                                                                    let fd = nextVfsFd
+                                                                    if nextVfsFd < 0x7FFFFFFFFFFFFFFEL then
+                                                                        nextVfsFd <- nextVfsFd + 1L
+                                                                    vfsFdIds.[slot] <- fd
+                                                                    vfsFdCaps.[slot] <- rdi
+                                                                    vfsFdPaths.[slot] <- relPath
+                                                                    vfsFdRights.[slot] <- r10
+                                                                    sawVfsOpened <- true
+                                                                    fd
+                                                elif rax = sysVfsRead then
+                                                    if rdi <> vfsCapHandle then
+                                                        sawVfsBadCapRejected <- true
+                                                        errPerm
+                                                    elif not (VfsScope.isLive vfsGrant) then
+                                                        errRevoked
+                                                    elif rsi <= 0L || rdx < 0L || r8 < 0L || r8 > maxVfsReadBytes then
+                                                        errInval
+                                                    elif r8 > 0L && r10 = 0L then
+                                                        errInval
+                                                    else
+                                                        let slot = findVfsFdSlot rdi rsi
+                                                        if slot < 0 then
+                                                            errNoEnt
+                                                        elif (vfsFdRights.[slot] &&& vfsRightRead) = 0L then
+                                                            errPerm
+                                                        else
+                                                            match VfsScope.read vfsGrant vfsFdPaths.[slot] with
+                                                            | VfsScope.Err e -> mapVfsErr e
+                                                            | VfsScope.Ok data ->
+                                                                let total = int64 data.Length
+                                                                if rdx > total then
+                                                                    errInval
+                                                                else
+                                                                    let avail = total - rdx
+                                                                    let toRead = if r8 < avail then int r8 else int avail
+                                                                    if toRead = 0 then
+                                                                        0L
+                                                                    else
+                                                                        match writeGuest sb r10 data (int rdx) toRead with
+                                                                        | Error e -> mapSandboxErr e
+                                                                        | Ok () ->
+                                                                            sawVfsRead <- true
+                                                                            int64 toRead
+                                                elif rax = sysVfsWrite then
+                                                    if rdi <> vfsCapHandle then
+                                                        sawVfsBadCapRejected <- true
+                                                        errPerm
+                                                    elif not (VfsScope.isLive vfsGrant) then
+                                                        errRevoked
+                                                    elif rsi <= 0L || rdx < 0L || r8 < 0L || r8 > maxVfsWriteBytes then
+                                                        errInval
+                                                    elif r8 > 0L && r10 = 0L then
+                                                        errInval
+                                                    elif rdx > maxVfsFileBytes || r8 > maxVfsFileBytes - rdx then
+                                                        errNoMem
+                                                    else
+                                                        let slot = findVfsFdSlot rdi rsi
+                                                        if slot < 0 then
+                                                            errNoEnt
+                                                        elif (vfsFdRights.[slot] &&& vfsRightWrite) = 0L then
+                                                            errPerm
+                                                        else
+                                                            let relPath = vfsFdPaths.[slot]
+                                                            match VfsScope.read vfsGrant relPath with
+                                                            | VfsScope.Err e -> mapVfsErr e
+                                                            | VfsScope.Ok curData ->
+                                                                let writeLen = int r8
+                                                                if writeLen = 0 then
+                                                                    0L
+                                                                else
+                                                                    let inBuf = Array.zeroCreate<byte> writeLen
+                                                                    match readGuest sb r10 inBuf 0 writeLen with
+                                                                    | Error e -> mapSandboxErr e
+                                                                    | Ok () ->
+                                                                        let endPos = int rdx + writeLen
+                                                                        let newLen = if endPos > curData.Length then endPos else curData.Length
+                                                                        let nextData = Array.zeroCreate<byte> newLen
+                                                                        let mutable ci = 0
+                                                                        while ci < curData.Length do
+                                                                            nextData.[ci] <- curData.[ci]
+                                                                            ci <- ci + 1
+                                                                        let mutable wi = 0
+                                                                        let dstBase = int rdx
+                                                                        while wi < writeLen do
+                                                                            nextData.[dstBase + wi] <- inBuf.[wi]
+                                                                            wi <- wi + 1
+                                                                        match VfsScope.write vfsGrant relPath nextData with
+                                                                        | VfsScope.Err e -> mapVfsErr e
+                                                                        | VfsScope.Ok () ->
+                                                                            sawVfsWrote <- true
+                                                                            r8
+                                                elif rax = sysVfsStat then
+                                                    if rdi <> vfsCapHandle then
+                                                        sawVfsBadCapRejected <- true
+                                                        errPerm
+                                                    elif not (VfsScope.isLive vfsGrant) then
+                                                        errRevoked
+                                                    elif r10 = 0L then
+                                                        errInval
+                                                    else
+                                                        match readAndValidateVfsPath rsi rdx true with
+                                                        | Error err -> err
+                                                        | Ok relPath ->
+                                                            match VfsScope.stat vfsGrant relPath with
+                                                            | VfsScope.Err e -> mapVfsErr e
+                                                            | VfsScope.Ok st ->
+                                                                let stBuf = Array.zeroCreate<byte> 16
+                                                                let isDirVal = if st.Kind = VfsScope.Dir then 1L else 0L
+                                                                putU32LE stBuf 0 isDirVal
+                                                                putU32LE stBuf 4 0L
+                                                                putI64LE stBuf 8 st.Size
+                                                                match writeGuest sb r10 stBuf 0 16 with
+                                                                | Error e -> mapSandboxErr e
+                                                                | Ok () ->
+                                                                    sawVfsStatted <- true
+                                                                    0L
+                                                elif rax = sysVfsClose then
+                                                    if rdi <> vfsCapHandle then
+                                                        sawVfsBadCapRejected <- true
+                                                        errPerm
+                                                    elif not (VfsScope.isLive vfsGrant) then
+                                                        errRevoked
+                                                    elif rsi <= 0L then
+                                                        errInval
+                                                    else
+                                                        let slot = findVfsFdSlot rdi rsi
+                                                        if slot < 0 then
+                                                            sawVfsDoubleCloseRejected <- true
+                                                            errNoEnt
+                                                        else
+                                                            vfsFdIds.[slot] <- 0L
+                                                            vfsFdCaps.[slot] <- 0L
+                                                            vfsFdPaths.[slot] <- ""
+                                                            vfsFdRights.[slot] <- 0L
+                                                            sawVfsClosed <- true
+                                                            0L
+                                                elif rax = sysVfsUnlink then
+                                                    if rdi <> vfsCapHandle then
+                                                        sawVfsBadCapRejected <- true
+                                                        errPerm
+                                                    elif not (VfsScope.isLive vfsGrant) then
+                                                        errRevoked
+                                                    else
+                                                        match readAndValidateVfsPath rsi rdx false with
+                                                        | Error err -> err
+                                                        | Ok relPath ->
+                                                            match VfsScope.delete vfsGrant relPath with
+                                                            | VfsScope.Err e -> mapVfsErr e
+                                                            | VfsScope.Ok () ->
+                                                                sawVfsUnlinked <- true
+                                                                0L
                                                 elif rax = sysExit then
                                                     guestExited <- true
                                                     exitCode <- rdi
@@ -1485,6 +1849,9 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                                     killedInfo <- true
 
                                         releaseAllAssets ()
+                                        closeAllVfsFds ()
+                                        VfsScope.revoke vfsGrant
+                                        VfsScope.retire vfsProvider
                                         revokeDomain root
 
                                         match faultInfo with
@@ -1544,8 +1911,26 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                                             fail "DualCodeWx recycled multi-page coalesce did not run"
                                         | None when not sawLogWrite ->
                                             fail "capability log write did not run"
+                                        | None when not sawVfsOpened ->
+                                            fail "VfsScope open did not run"
+                                        | None when not sawVfsWrote ->
+                                            fail "VfsScope write did not run"
+                                        | None when not sawVfsRead ->
+                                            fail "VfsScope read did not run"
+                                        | None when not sawVfsStatted ->
+                                            fail "VfsScope stat did not run"
+                                        | None when not sawVfsClosed ->
+                                            fail "VfsScope close did not run"
+                                        | None when not sawVfsUnlinked ->
+                                            fail "VfsScope unlink did not run"
+                                        | None when not sawVfsBadCapRejected ->
+                                            fail "VfsScope wrong-capability EPERM rejection did not run"
+                                        | None when not sawVfsPathEscapeRejected ->
+                                            fail "VfsScope path-escape EPERM rejection did not run"
+                                        | None when not sawVfsDoubleCloseRejected ->
+                                            fail "VfsScope double-close/invalid-fd rejection did not run"
                                         | None ->
-                                            putS "[PAL-PROBE] ALL 19 syscalls exercised in "
+                                            putS "[PAL-PROBE] ALL 25 syscalls exercised in "
                                             putd steps
                                             putS " steps (dual committed="
                                             putd dualPagesCommitted

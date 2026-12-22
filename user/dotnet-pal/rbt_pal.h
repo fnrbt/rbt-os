@@ -34,10 +34,22 @@ extern "C" {
 #define RBT_SYS_PKG_READ_ASSET        0x1011L
 #define RBT_SYS_PKG_CLOSE_ASSET       0x1012L
 #define RBT_SYS_WRITE_LOG             0x1013L
+#define RBT_SYS_VFS_OPEN              0x1014L
+#define RBT_SYS_VFS_READ              0x1015L
+#define RBT_SYS_VFS_WRITE             0x1016L
+#define RBT_SYS_VFS_STAT              0x1017L
+#define RBT_SYS_VFS_CLOSE             0x1018L
+#define RBT_SYS_VFS_UNLINK            0x1019L
 
 /* Default initial capability handles passed to the guest sandbox. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
 #define RBT_PAL_LOG_CAP_DEFAULT       2ULL
+#define RBT_PAL_VFS_CAP_DEFAULT       3ULL
+#define RBT_PAL_VFS_GEN_DEFAULT       1ULL
+
+/* Capability-scoped VfsScope open rights bits (matching os/vfs_scope.fs). */
+#define RBT_VFS_RIGHT_READ            (1U << 0)
+#define RBT_VFS_RIGHT_WRITE           (1U << 1)
 
 /* Per-page protection flags matching UmSandbox.PagePerm (strictly NO RWX). */
 #define RBT_PROT_NOACCESS             0U
@@ -140,6 +152,24 @@ int rbt_pal_seal_code_rx(int64_t region_id);
  * Returns bytes written on success, or -1 with errno set on error.
  */
 int64_t rbt_pal_write_log(uint64_t log_cap, const void *buf, size_t len);
+
+/* Syscall ABI stat structure for RBT_SYS_VFS_STAT (16 bytes, little-endian). */
+typedef struct rbt_pal_vfs_stat {
+    uint32_t is_dir;
+    uint32_t reserved;
+    int64_t  size;
+} rbt_pal_vfs_stat_t;
+
+/* Capability-scoped VfsScope file syscalls (zero ambient paths, zero POSIX open).
+ * Every operation validates `vfs_cap`, liveness/revocation, path containment,
+ * open rights, fd ownership, and bounded buffer lengths in ring-0.
+ */
+int64_t rbt_pal_vfs_open(uint64_t vfs_cap, const char *rel_path, size_t path_len, uint32_t open_rights);
+int64_t rbt_pal_vfs_read(uint64_t vfs_cap, int64_t fd, uint64_t offset, void *dst, size_t len);
+int64_t rbt_pal_vfs_write(uint64_t vfs_cap, int64_t fd, uint64_t offset, const void *src, size_t len);
+int rbt_pal_vfs_stat(uint64_t vfs_cap, const char *rel_path, size_t path_len, rbt_pal_vfs_stat_t *out_stat);
+int rbt_pal_vfs_close(uint64_t vfs_cap, int64_t fd);
+int rbt_pal_vfs_unlink(uint64_t vfs_cap, const char *rel_path, size_t path_len);
 
 /* Terminate the current sandbox. */
 _Noreturn void rbt_pal_exit(int64_t code);

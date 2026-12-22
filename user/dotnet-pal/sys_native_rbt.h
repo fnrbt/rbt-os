@@ -31,8 +31,8 @@ extern "C" {
 #define PAL_VM_MAX_RES_PAGES    256U
 
 /* Capability rights bits matching os/vfs_scope.fs (zero ambient paths). */
-#define PAL_VFS_RIGHT_READ        (1U << 0)
-#define PAL_VFS_RIGHT_WRITE       (1U << 1)
+#define PAL_VFS_RIGHT_READ        RBT_VFS_RIGHT_READ
+#define PAL_VFS_RIGHT_WRITE       RBT_VFS_RIGHT_WRITE
 #define PAL_VFS_MAX_SEGMENTS      32U
 #define PAL_VFS_MAX_SEGMENT_LEN   56U
 
@@ -143,11 +143,13 @@ int PalVirtualProtect(void *lpAddress, size_t dwSize, uint32_t flNewProtect, uin
 int PalVirtualFreeEx(void *lpAddress, size_t dwSize, uint32_t dwFreeType);
 int PalVirtualFree(void *lpAddress, size_t dwSize);
 
-/* ---- Capability-scoped VfsScope & netsvc fd/socket ABI stubs ----
+/* ---- Capability-scoped VfsScope fd ops & netsvc socket ABI stubs ----
  * Zero ambient paths, zero POSIX open("/..."), zero ambient sockets/DNS.
  * Ungranted/zero-handle/insufficient-right capabilities return -1 with RBT_EPERM;
  * invalid arguments or traversal/absolute paths fail deterministically;
- * validly granted calls return -1 with RBT_ENOSYS until ring-0 IPC binding.
+ * granted PalVfs* calls route through RBT_SYS_VFS_* (0x1014..0x1019) backed by
+ * os/vfs_scope.fs; granted PalNet* calls still return -1 with RBT_ENOSYS until
+ * ring-0 netsvc IPC binding.
  */
 pal_fd_t PalVfsOpen(const pal_vfs_cap_t *cap, const char *rel_path, uint32_t open_rights);
 int64_t PalVfsRead(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t offset, void *dst, size_t len);
