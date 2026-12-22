@@ -166,6 +166,8 @@ int PalVfsStat(const pal_vfs_cap_t *cap, const char *rel_path, pal_vfs_stat_t *o
 int PalVfsClose(const pal_vfs_cap_t *cap, pal_fd_t fd);
 int PalVfsUnlink(const pal_vfs_cap_t *cap, const char *rel_path);
 int PalVfsMkdir(const pal_vfs_cap_t *cap, const char *rel_path);
+int PalVfsRename(const pal_vfs_cap_t *cap, const char *old_rel_path, const char *new_rel_path);
+int PalVfsTruncate(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t new_size);
 int64_t PalVfsList(
     const pal_vfs_cap_t *cap,
     const char *rel_path,

@@ -940,6 +940,37 @@ int PalVfsMkdir(const pal_vfs_cap_t *cap, const char *rel_path) {
     return rbt_pal_vfs_mkdir(cap->handle, rel_path, path_len);
 }
 
+/* VfsScope does not yet expose rename/truncate; enforce capability and path
+ * containment strictly and fail closed with RBT_ENOSYS on valid granted caps.
+ */
+int PalVfsRename(const pal_vfs_cap_t *cap, const char *old_rel_path, const char *new_rel_path) {
+    if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_WRITE) != 0) {
+        return -1;
+    }
+    size_t old_len = 0U;
+    size_t new_len = 0U;
+    if (pal_vfs_validate_rel_path(old_rel_path, 0, &old_len) != 0 ||
+        pal_vfs_validate_rel_path(new_rel_path, 0, &new_len) != 0) {
+        return -1;
+    }
+    (void)old_len;
+    (void)new_len;
+    *rbt_pal_errno() = RBT_ENOSYS;
+    return -1;
+}
+
+int PalVfsTruncate(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t new_size) {
+    if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_WRITE) != 0) {
+        return -1;
+    }
+    if (fd <= 0 || new_size > (uint64_t)INT64_MAX) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return -1;
+    }
+    *rbt_pal_errno() = RBT_ENOSYS;
+    return -1;
+}
+
 int64_t PalVfsList(
     const pal_vfs_cap_t *cap,
     const char *rel_path,
