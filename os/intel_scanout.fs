@@ -629,12 +629,19 @@ let sklCdclkControl targetCdclk (pcode: int -> int -> int) (delay: int -> unit) 
     elif not (sklCdclkPrepare pcode delay) then struct (false, -1)
     else sklCdclkFinish targetCdclk pcode
 
-// Linux v7.0 intel_cdclk.c: skl_dpll0_link_rate / skl_dpll0_enable /
-// skl_dpll0_disable / skl_set_cdclk (Wa Display #1183).
+// Linux v7.0 intel_cdclk.c: skl_dpll0_link_rate / skl_dpll0_update /
+// skl_dpll0_enable / skl_dpll0_disable / skl_set_cdclk (Wa Display #1183).
 let sklDpll0LinkRate vco =
     if vco = sklCdclkVco8640 then 216000
     elif vco = sklCdclkVco8100 then 162000
     else 0
+
+// DPLL_CTRL1 DPLL0 link rate code (bits 3:1) -> VCO kHz (0 if invalid).
+let sklDpll0VcoOfRate rateCode =
+    match rateCode with
+    | 0 | 1 | 2 | 3 -> sklCdclkVco8100
+    | 4 | 5 -> sklCdclkVco8640
+    | _ -> 0
 
 let private sklWaitMask (read: int -> int) (delay: int -> unit) reg mask expected maxTries =
     let mutable left = maxTries
@@ -756,10 +763,33 @@ let sklHdmiDefaultEntry = 8
 let sklSkuOf did =
     match did with
     | 0x1906 | 0x1913 | 0x1916 | 0x1921 | 0x1923 | 0x1926 | 0x1927
-    | 0x5906 | 0x5913 | 0x5916 | 0x5921 | 0x5923 | 0x5926 | 0x5927 -> 1
+    | 0x5906 | 0x5913 | 0x5916 | 0x5921 | 0x5923 | 0x5926 | 0x5927
+    | 0x3EA0 | 0x3EA1 | 0x3EA2 | 0x3EA3 | 0x3EA4
+    | 0x3EA5 | 0x3EA6 | 0x3EA7 | 0x3EA8 | 0x3EA9
+    | 0x9B21 | 0x9B41 | 0x9BAA | 0x9BAC | 0x9BCA | 0x9BCC -> 1
     | 0x190E | 0x1915 | 0x191E
     | 0x590E | 0x5915 | 0x591C | 0x591E | 0x87C0 | 0x87CA -> 2
     | _ -> 0
+
+// Pre-ICL TRANSCODER_EDP (0x6F000 / 0x7F008) helpers (Intel SKL PRM Vol 2c,
+// Linux v7.0 intel_display_regs.h / intel_ddi.c).
+let sklEdpTransPipe (funcCtl: int) =
+    if funcCtl &&& (1 <<< 31) = 0 then -1
+    else
+        match (funcCtl >>> 12) &&& 7 with
+        | 0 | 4 -> 0
+        | 5 -> 1
+        | 6 -> 2
+        | _ -> -1
+
+let sklTransBase (isEdp: bool) (pipe: int) =
+    if isEdp then 0x6F000 else 0x60000 + pipe * 0x1000
+
+let sklTransReg (isEdp: bool) (pipe: int) (off: int) =
+    sklTransBase isEdp pipe + (off - 0x60000)
+
+let sklTransConfReg (isEdp: bool) (pipe: int) =
+    if isEdp then 0x7F008 else 0x70008 + pipe * 0x1000
 
 let sklIsKblBufTrans did =
     let hi = (did >>> 8) &&& 0xFF
