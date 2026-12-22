@@ -15,6 +15,7 @@
 #   ICOUNT      default shift=1,sleep=off; off = none
 #   TESTS       space list (default "pci probe reload")
 #   MODEL_SO    path to libfakertw89.so
+#   MAC         EFUSE MAC the driver must report (default 02:e0:4c:88:52:ae)
 #   MODEL_ARGS  extra model args (e.g. "loopback=1")
 #   TIMEOUT     VM slot watchdog budget in seconds (default 600)
 #   DRY_RUN     if 1, build command line and exit 0 without starting QEMU
@@ -43,7 +44,7 @@ mkdir -p "$W" && find "$W" -mindepth 1 -maxdepth 1 ! -name 'pins.*' -exec rm -rf
 W="$(cd "$W" && pwd)"
 LOG="$W/serial.log"
 MON="$(sock_dir "$W")/monitor.sock"
-MAC="${MAC:-00:e0:4c:88:52:ae}"
+MAC="${MAC:-02:e0:4c:88:52:ae}"
 
 DEVPROPS="model=$W/model.so,netdev=n0,mac=$MAC,log=$W/model.log,addr=03.0,id=wifi0"
 FW=()
@@ -130,7 +131,7 @@ qrc=$?
 end=$(date +%s.%N)
 elapsed=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
 echo "workdir=$W machine=$MACHINE smp=$SMP icount=${ICOUNT:-off} append='${APPEND:-}' qemu_rc=$qrc elapsed=${elapsed}s"
-python3 -I "$H/oracle_verdict.py" "$W" --tests "$TESTS" --json "$W/verdict.json" | tee "$W/verdict.txt"
+python3 -I "$H/oracle_verdict.py" "$W" --tests "$TESTS" --mac "$MAC" --json "$W/verdict.json" | tee "$W/verdict.txt"
 rc=${PIPESTATUS[0]}
 echo "RESULT: $([[ $rc -eq 0 ]] && echo PASS || echo FAIL) ($NAME, ${elapsed}s)"
 echo "rc=$rc elapsed=$elapsed" >"$W/result.txt"

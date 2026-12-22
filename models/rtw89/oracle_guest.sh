@@ -4,6 +4,15 @@
 has() { case " $TESTS " in *" $1 "*) return 0;; esac; return 1; }
 say() { echo "[t] $*"; }
 
+# report_netdevs NAME: one result line per wireless netdev with its EFUSE-derived MAC.
+report_netdevs() {
+    for n in /sys/class/net/*; do
+        if [ -d "$n/wireless" ] || [ -d "$n/phy80211" ]; then
+            say "$1 OK iface=$(basename "$n") mac=$(cat "$n/address" 2>/dev/null)"
+        fi
+    done
+}
+
 find_rtw_pci() {
     for d in /sys/bus/pci/devices/*; do
         [ -r "$d/vendor" ] || continue
@@ -38,12 +47,7 @@ if has probe; then
     else
         say "probe FAIL driver-not-bound"
     fi
-
-    for n in /sys/class/net/*; do
-        if [ -d "$n/wireless" ] || [ -d "$n/phy80211" ]; then
-            say "netdev OK iface=$(basename "$n") mac=$(cat "$n/address" 2>/dev/null)"
-        fi
-    done
+    report_netdevs netdev
 fi
 
 if has reload; then
@@ -53,6 +57,7 @@ if has reload; then
             sleep 2
             if [ -L "$PCI_DEV/driver" ]; then
                 say "reload OK driver=$(basename "$(readlink "$PCI_DEV/driver")")"
+                report_netdevs netdev-reload
             else
                 say "reload FAIL driver-not-rebound"
             fi

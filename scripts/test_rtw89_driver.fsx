@@ -269,7 +269,7 @@ check "is_powered_on" (Rtw89.isPoweredOn st) "expected powered on"
 
 // 3. EFUSE MAC address read
 let defaultMac = unwrapOk "readMacAddress_default" (Rtw89.readMacAddress st)
-checkEq "efuse_default_mac" defaultMac [| 0x00uy; 0xE0uy; 0x4Cuy; 0x88uy; 0x52uy; 0xAEuy |]
+checkEq "efuse_default_mac" defaultMac [| 0x02uy; 0xE0uy; 0x4Cuy; 0x88uy; 0x52uy; 0xAEuy |]
 
 let customMac = [| 0x02uy; 0x11uy; 0x22uy; 0x33uy; 0x44uy; 0x55uy |]
 dev.Mac.SetMacAddress customMac

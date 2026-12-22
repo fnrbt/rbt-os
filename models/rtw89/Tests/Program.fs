@@ -295,14 +295,13 @@ let testEfuse () =
     let _, dev = newSetup ()
     checkEq "efuse: autoload ok" (dev.MmioRead32 Rtw89Regs.R_AX_AUTOLOAD_CFG &&& Rtw89Regs.B_AX_AUTOLOAD_OK) Rtw89Regs.B_AX_AUTOLOAD_OK
 
-    let r0, sig0 = efuseReadByte dev 0x00
-    let _, sig1 = efuseReadByte dev 0x01
+    let r0, sig1 = efuseReadByte dev 0x01
     check "efuse: RDY+COMP set on read" ((r0 &&& (Rtw89Regs.B_AX_EF_RDY ||| Rtw89Regs.B_AX_EF_COMP_RESULT)) = (Rtw89Regs.B_AX_EF_RDY ||| Rtw89Regs.B_AX_EF_COMP_RESULT)) $"ctrl=0x{r0:x8}"
-    checkEq "efuse: signature byte 0" sig0 0x29uy
+    checkEq "efuse: signature byte 0" (dev.Mac.ReadEfuseByte 0x00) 0x29uy
     checkEq "efuse: signature byte 1" sig1 0x81uy
 
     let mac = [| for i in 0 .. 5 -> snd (efuseReadByte dev (0x0A + i)) |]
-    checkEq "efuse: default MAC address" (Le.mac mac 0) "00:e0:4c:88:52:ae"
+    checkEq "efuse: default MAC address" (Le.mac mac 0) "02:e0:4c:88:52:ae"
 
     // Write & read back custom byte at offset 0x40.
     efuseWriteByte dev 0x40 0xA7uy
@@ -313,6 +312,92 @@ let testEfuse () =
     dev.Mac.SetMacAddress([| 0x02uy; 0x11uy; 0x22uy; 0x33uy; 0x44uy; 0x55uy |])
     let mac2 = [| for i in 0 .. 5 -> snd (efuseReadByte dev (0x0A + i)) |]
     checkEq "efuse: updated MAC address" (Le.mac mac2 0) "02:11:22:33:44:55"
+
+// ---------------------------------------------------------------------------
+// 3b. Physical EFUSE, accessed exactly as Linux rtw89 does (efuse.c)
+// ---------------------------------------------------------------------------
+let private barRead (dev: Rtw89Device) (off: uint64) (len: int) =
+    let b = Array.zeroCreate<byte> 4
+    dev.BarRead(off, b, len)
+    Le.u32 b 0
+
+let private barWrite32 (dev: Rtw89Device) (off: uint64) (v: uint32) =
+    dev.BarWrite(off, BitConverter.GetBytes v, 4)
+
+/// rtw89_dump_physical_efuse_map_ddv: address in [26:16], poll BIT(29), data in [7:0].
+let private physDump (dev: Rtw89Device) (start: int) (len: int) =
+    [| for a in start .. start + len - 1 ->
+        barWrite32 dev 0x30UL (uint32 a <<< 16)
+        let r = barRead dev 0x30UL 4
+        if (r &&& 0x20000000u) = 0u || ((r >>> 16) &&& 0x7FFu) <> uint32 a then
+            failwithf "efuse read of 0x%x not ready / wrong address: 0x%08x" a r
+        byte r |]
+
+/// rtw89_dump_logical_efuse_map with the RTL8852A sizes (1216 / 1536 / 4).
+let private decodeLikeLinux (phy: byte[]) =
+    let log = Array.create<byte> 1536 0xFFuy
+    let mutable p = 4
+    let mutable fin = false
+    while not fin && p < 1216 - 4 do
+        let h1, h2 = int phy.[p], int phy.[p + 1]
+        if h1 = 0xFF || h2 = 0xFF then fin <- true
+        else
+            let blk = ((h2 &&& 0xF0) >>> 4) ||| ((h1 &&& 0x0F) <<< 4)
+            p <- p + 2
+            for i in 0 .. 3 do
+                if (h2 &&& (1 <<< i)) = 0 then
+                    let l = (blk <<< 3) + (i <<< 1)
+                    if p + 1 > 1216 - 4 - 1 || l + 1 > 1536 then failwith "driver would return -EINVAL"
+                    log.[l] <- phy.[p]
+                    log.[l + 1] <- phy.[p + 1]
+                    p <- p + 2
+    log
+
+let testPhysicalEfuse () =
+    let _, dev = newSetup ()
+    check "efuse phys: AUTOLOAD_SUS in 16-bit read of 0x000A" ((barRead dev 0x0AUL 2 &&& 0x20u) <> 0u) "BIT(5) clear"
+    dev.MmioWrite32(0x0008u, 0x4000u)
+    checkEq "efuse phys: SYS_CLK_CTRL stored, autoload status read-only" (dev.MmioRead32 0x0008u) 0x00204000u
+
+    let log = decodeLikeLinux (physDump dev 0 1216)
+    checkEq "efuse phys: PCIe MAC at logical 0x400" (Le.mac log 0x400) "02:e0:4c:88:52:ae"
+    checkEq "efuse phys: RFE type at logical 0x2CA" log.[0x2CA] 1uy
+    checkEq "efuse phys: xtal_k at logical 0x2B9" log.[0x2B9] 0x40uy
+    let programmed = Set.ofList ([ 0x2B9; 0x2CA ] @ [ 0x400 .. 0x405 ])
+    checkEq "efuse phys: every other logical byte is erased"
+        (log |> Array.indexed |> Array.filter (fun (i, b) -> b <> 0xFFuy && not (programmed.Contains i))) [||]
+    check "efuse phys: phycap area is unprogrammed" (physDump dev 0x580 128 |> Array.forall ((=) 0xFFuy)) "phycap not erased"
+
+    // MACs with erased bytes/words exercise word enables and re-provisioning.
+    for mac, text in
+        [ [| 0x02uy; 0x11uy; 0x22uy; 0x33uy; 0x44uy; 0x55uy |], "02:11:22:33:44:55"
+          [| 0x02uy; 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy; 0x01uy |], "02:ff:ff:ff:ff:01" ] do
+        dev.Mac.SetMacAddress mac
+        let l = decodeLikeLinux (physDump dev 0 1216)
+        checkEq $"efuse phys: re-provisioned MAC {text}" (Le.mac l 0x400) text
+        checkEq $"efuse phys: RFE kept with MAC {text}" l.[0x2CA] 1uy
+
+    // Encoder round trip over a dense-ish map including the highest logical block.
+    let src = Array.init 1536 (fun i -> if (i / 2) % 5 = 0 || i >= 1528 then byte (i * 7) else 0xFFuy)
+    let phy = Array.create<byte> 1216 0xFFuy
+    let image = Rtw89Efuse.encode src
+    Array.blit image 0 phy 4 image.Length
+    checkEq "efuse phys: encoder round trip" (decodeLikeLinux phy) src
+
+    // rtw89_switch_efuse_bank: CELL_SEL reads back, and the BT bank has other contents.
+    dev.MmioWrite32(0x0038u, 0x100u)
+    checkEq "efuse phys: BT bank select reads back" ((dev.MmioRead32 0x0038u >>> 8) &&& 3u) 1u
+    check "efuse phys: BT bank does not expose WiFi OTP" (physDump dev 0 64 |> Array.forall ((=) 0xFFuy)) "WiFi data visible"
+    dev.MmioWrite32(0x0038u, 0u)
+    check "efuse phys: WiFi bank visible again" (physDump dev 4 1 <> [| 0xFFuy |]) "still erased"
+
+    // OTP programming only clears bits; contents survive a device reset.
+    barWrite32 dev 0x30UL (0x40000000u ||| (0x5D6u <<< 16) ||| 0xF0u)
+    barWrite32 dev 0x30UL (0x40000000u ||| (0x5D6u <<< 16) ||| 0x3Fu)
+    checkEq "efuse phys: programming burns 1 -> 0 only" (physDump dev 0x5D6 1) [| 0x30uy |]
+    dev.Reset()
+    checkEq "efuse phys: OTP survives reset" (physDump dev 0x5D6 1) [| 0x30uy |]
+    checkEq "efuse phys: MAC survives reset" (Le.mac (decodeLikeLinux (physDump dev 0 1216)) 0x400) "02:ff:ff:ff:ff:01"
 
 // ---------------------------------------------------------------------------
 // 4. FW download over CH12 BD ring
@@ -627,6 +712,7 @@ let main _ =
     testPciProbe ()
     testPowerOnSequence ()
     testEfuse ()
+    testPhysicalEfuse ()
     testFwDownload ()
     testH2cC2hRoundTrip ()
     testTxRxDmaAndIrq ()

@@ -73,6 +73,12 @@ module Rtw89Regs =
     let [<Literal>] B_AX_PFM_WOWL           = 0x00000008u
     let [<Literal>] B_AX_XCLK_VLD           = 0x00000010u
 
+    // Dword at 0x0008: R_AX_SYS_CLK_CTRL (low half) and R_AX_SYS_WL_EFUSE_CTRL
+    // (0x000A, high half), whose B_AX_AUTOLOAD_SUS (BIT(5)) reports autoload success.
+    let [<Literal>] R_AX_SYS_CLK_CTRL       = 0x0008u
+    let [<Literal>] R_AX_SYS_WL_EFUSE_CTRL  = 0x000Au
+    let [<Literal>] B_AX_AUTOLOAD_SUS       = 0x0020u // BIT(5) of the 16-bit register at 0x000A
+
     let [<Literal>] R_AX_SYS_STATUS1        = 0x000Cu
     let [<Literal>] R_AX_PLATFORM_ENABLE    = 0x0088u
     let [<Literal>] B_AX_WCPU_EN            = 0x00000001u
@@ -85,15 +91,33 @@ module Rtw89Regs =
     let [<Literal>] B_AX_EF_MODE_SEL_SHIFT  = 30
     let [<Literal>] B_AX_EF_RDY             = 0x20000000u // BIT(29)
     let [<Literal>] B_AX_EF_COMP_RESULT     = 0x10000000u // BIT(28)
-    let [<Literal>] B_AX_EF_ADDR_MASK       = 0x0007FF00u // GENMASK(18, 8): 0..2047 (1024 B modeled)
+    // Hardware encoding (reg.h B_AX_EF_ADDR_MASK): physical OTP byte address.
+    let [<Literal>] B_AX_EF_PHY_ADDR_MASK   = 0x07FF0000u // GENMASK(26, 16): 0..2047
+    let [<Literal>] B_AX_EF_PHY_ADDR_SHIFT  = 16
+    // Model-only encoding used by os/rtw89.fs: byte offset into a flat identity map.
+    // Selected only when bits [15:8] are non-zero, which rtw89 never writes on a read.
+    let [<Literal>] B_AX_EF_ADDR_MASK       = 0x0007FF00u // GENMASK(18, 8)
     let [<Literal>] B_AX_EF_ADDR_SHIFT      = 8
+    let [<Literal>] B_AX_EF_FLAT_SEL_MASK   = 0x0000FF00u // GENMASK(15, 8)
     let [<Literal>] B_AX_EF_DATA_MASK       = 0x000000FFu // GENMASK(7, 0)
+
+    // RTL8852A OTP geometry (rtw8852a_chip_info).
+    let [<Literal>] EFUSE_PHY_SPACE         = 2048 // full 11-bit address space (phycap at 0x580..0x5FF)
+    let [<Literal>] EFUSE_PHY_SIZE          = 1216 // physical_efuse_size
+    let [<Literal>] EFUSE_LOG_SIZE          = 1536 // logical_efuse_size
+    let [<Literal>] EFUSE_SEC_CTRL_SIZE     = 4    // sec_ctrl_efuse_size
+    // Logical offsets (struct rtw8852a_efuse).
+    let [<Literal>] EFUSE_LOG_XTAL_K        = 0x2B9
+    let [<Literal>] EFUSE_LOG_RFE_TYPE      = 0x2CA
+    let [<Literal>] EFUSE_LOG_MAC_PCIE      = 0x400
 
     // EFUSE helper register for EEPROM autoload status & logical map control.
     let [<Literal>] R_AX_EFUSE_CTRL_1       = 0x0034u
     let [<Literal>] B_AX_EF_PGPD            = 0x00000001u
     let [<Literal>] R_AX_AUTOLOAD_CFG       = 0x0038u
     let [<Literal>] B_AX_AUTOLOAD_OK        = 0x00000001u
+    // Upstream names 0x0038 R_AX_EFUSE_CTRL_1; its CELL_SEL field picks the OTP bank.
+    let [<Literal>] B_AX_EF_CELL_SEL_MASK   = 0x00000300u // GENMASK(9, 8): 0=WiFi, 1=BT
 
     let [<Literal>] R_AX_HCI_OPT_CTRL       = 0x0074u
     let [<Literal>] R_AX_SYS_CFG1           = 0x00F0u
