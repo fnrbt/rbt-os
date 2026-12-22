@@ -91,6 +91,7 @@ static jvm_class_t g_c_w23;
 static jvm_class_t g_c_w24;
 static jvm_class_t g_c_w25;
 static jvm_class_t g_c_w26;
+static jvm_class_t g_c_w27;
 static jvm_class_t g_c_bad;
 static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
 static jvm_pkg_asset_adapter_t g_pkg_adapter;
@@ -274,7 +275,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_w23, g_class_Wave23Test, sizeof(g_class_Wave23Test)) != 0 ||
         load_cls(&g_c_w24, g_class_Wave24Test, sizeof(g_class_Wave24Test)) != 0 ||
         load_cls(&g_c_w25, g_class_Wave25Test, sizeof(g_class_Wave25Test)) != 0 ||
-        load_cls(&g_c_w26, g_class_Wave26Test, sizeof(g_class_Wave26Test)) != 0) {
+        load_cls(&g_c_w26, g_class_Wave26Test, sizeof(g_class_Wave26Test)) != 0 ||
+        load_cls(&g_c_w27, g_class_Wave27Test, sizeof(g_class_Wave27Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -798,6 +800,17 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave26Test", "wave26ErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 16383) {
         exit_code = 47;
+        goto done;
+    }
+
+    /* Wave 27 Integer/Long radix formatting & Arrays.equals primitive overloads. */
+    if (jvm_vm_invoke_static(&g_vm, "Wave27Test", "intRadixFormatTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave27Test", "longRadixFormatTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave27Test", "arraysEqualsAllPrimsTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1) {
+        exit_code = 48;
         goto done;
     }
 

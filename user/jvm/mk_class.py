@@ -10473,6 +10473,300 @@ def build_wave26_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave27_test() -> bytes:
+    """Wave 27: Integer/Long radix formatting (toString, toHexString, toBinaryString, toOctalString) and Arrays.equals all primitive overloads."""
+    cb = ClassBuilder("Wave27Test")
+
+    def assert_str_eq(c: CodeBuilder, expected: str, fail_lbl: str) -> None:
+        c.ldc_str(expected)
+        c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+        c.branch(OP_IFEQ, fail_lbl)
+
+    # 1. intRadixFormatTest()I -> 1
+    c = CodeBuilder(cb)
+    int_radix_cases = [
+        # (val, radix, expected)
+        (0, 2, "0"),
+        (0, 8, "0"),
+        (0, 10, "0"),
+        (0, 16, "0"),
+        (0, 36, "0"),
+        (0, 1, "0"),
+        (0, 37, "0"),
+        (0, -5, "0"),
+        (42, 2, "101010"),
+        (42, 8, "52"),
+        (42, 10, "42"),
+        (42, 16, "2a"),
+        (42, 36, "16"),
+        (-42, 2, "-101010"),
+        (-42, 8, "-52"),
+        (-42, 10, "-42"),
+        (-42, 16, "-2a"),
+        (-42, 36, "-16"),
+        (255, 16, "ff"),
+        (35, 36, "z"),
+        (36, 36, "10"),
+        (-35, 36, "-z"),
+        # Invalid radix defaults to 10
+        (255, 1, "255"),
+        (255, 0, "255"),
+        (255, -10, "255"),
+        (255, 37, "255"),
+        (255, 100, "255"),
+        (255, -2147483648, "255"),
+        (255, 2147483647, "255"),
+        (-255, 1, "-255"),
+        (-255, 37, "-255"),
+        # Boundaries
+        (2147483647, 10, "2147483647"),
+        (2147483647, 16, "7fffffff"),
+        (2147483647, 8, "17777777777"),
+        (2147483647, 2, "1" * 31),
+        (2147483647, 36, "zik0zj"),
+        (2147483647, 1, "2147483647"),
+        (-2147483648, 10, "-2147483648"),
+        (-2147483648, 16, "-80000000"),
+        (-2147483648, 8, "-20000000000"),
+        (-2147483648, 2, "-1" + "0" * 31),
+        (-2147483648, 36, "-zik0zk"),
+        (-2147483648, 37, "-2147483648"),
+    ]
+    for val, radix, expected in int_radix_cases:
+        c.ldc_int(val).ldc_int(radix)
+        c.invokestatic("java/lang/Integer", "toString", "(II)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f27_i")
+
+    int_hex_cases = [
+        (0, "0"),
+        (1, "1"),
+        (15, "f"),
+        (16, "10"),
+        (0xDEADBEEF, "deadbeef"),
+        (-1, "ffffffff"),
+        (-2147483648, "80000000"),
+        (2147483647, "7fffffff"),
+    ]
+    for val, expected in int_hex_cases:
+        c.ldc_int(val).invokestatic("java/lang/Integer", "toHexString", "(I)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f27_i")
+
+    int_bin_cases = [
+        (0, "0"),
+        (1, "1"),
+        (5, "101"),
+        (-1, "1" * 32),
+        (-2147483648, "1" + "0" * 31),
+        (2147483647, "1" * 31),
+    ]
+    for val, expected in int_bin_cases:
+        c.ldc_int(val).invokestatic("java/lang/Integer", "toBinaryString", "(I)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f27_i")
+
+    int_oct_cases = [
+        (0, "0"),
+        (7, "7"),
+        (8, "10"),
+        (-1, "37777777777"),
+        (-2147483648, "20000000000"),
+        (2147483647, "17777777777"),
+    ]
+    for val, expected in int_oct_cases:
+        c.ldc_int(val).invokestatic("java/lang/Integer", "toOctalString", "(I)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f27_i")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f27_i").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intRadixFormatTest", "()I", 4, 0, c)
+
+    # 2. longRadixFormatTest()I -> 1
+    c = CodeBuilder(cb)
+    long_radix_cases = [
+        (0, 2, "0"),
+        (0, 8, "0"),
+        (0, 10, "0"),
+        (0, 16, "0"),
+        (0, 36, "0"),
+        (0, 1, "0"),
+        (0, 37, "0"),
+        (42, 2, "101010"),
+        (42, 8, "52"),
+        (42, 10, "42"),
+        (42, 16, "2a"),
+        (42, 36, "16"),
+        (-42, 2, "-101010"),
+        (-42, 16, "-2a"),
+        (-42, 36, "-16"),
+        # Invalid radix defaults to 10
+        (123456789012345, 1, "123456789012345"),
+        (123456789012345, 0, "123456789012345"),
+        (123456789012345, -1, "123456789012345"),
+        (123456789012345, 37, "123456789012345"),
+        (123456789012345, 2147483647, "123456789012345"),
+        (123456789012345, -2147483648, "123456789012345"),
+        (-123456789012345, 37, "-123456789012345"),
+        # Boundaries
+        (9223372036854775807, 10, "9223372036854775807"),
+        (9223372036854775807, 16, "7fffffffffffffff"),
+        (9223372036854775807, 8, "777777777777777777777"),
+        (9223372036854775807, 2, "1" * 63),
+        (9223372036854775807, 36, "1y2p0ij32e8e7"),
+        (-9223372036854775808, 10, "-9223372036854775808"),
+        (-9223372036854775808, 16, "-8000000000000000"),
+        (-9223372036854775808, 8, "-1000000000000000000000"),
+        (-9223372036854775808, 2, "-1" + "0" * 63),
+        (-9223372036854775808, 36, "-1y2p0ij32e8e8"),
+        (-9223372036854775808, 1, "-9223372036854775808"),
+    ]
+    for val, radix, expected in long_radix_cases:
+        c.ldc_long(val).ldc_int(radix)
+        c.invokestatic("java/lang/Long", "toString", "(JI)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f27_l")
+
+    long_hex_cases = [
+        (0, "0"),
+        (15, "f"),
+        (0x0123456789ABCDEF, "123456789abcdef"),
+        (-1, "f" * 16),
+        (-9223372036854775808, "8000000000000000"),
+        (9223372036854775807, "7fffffffffffffff"),
+    ]
+    for val, expected in long_hex_cases:
+        c.ldc_long(val).invokestatic("java/lang/Long", "toHexString", "(J)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f27_l")
+
+    long_bin_cases = [
+        (0, "0"),
+        (5, "101"),
+        (-1, "1" * 64),
+        (-9223372036854775808, "1" + "0" * 63),
+        (9223372036854775807, "1" * 63),
+    ]
+    for val, expected in long_bin_cases:
+        c.ldc_long(val).invokestatic("java/lang/Long", "toBinaryString", "(J)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f27_l")
+
+    long_oct_cases = [
+        (0, "0"),
+        (8, "10"),
+        (-1, "1777777777777777777777"),
+        (-9223372036854775808, "1000000000000000000000"),
+        (9223372036854775807, "777777777777777777777"),
+    ]
+    for val, expected in long_oct_cases:
+        c.ldc_long(val).invokestatic("java/lang/Long", "toOctalString", "(J)Ljava/lang/String;")
+        assert_str_eq(c, expected, "f27_l")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f27_l").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longRadixFormatTest", "()I", 5, 0, c)
+
+    # 3. arraysEqualsAllPrimsTest()I -> 1 (verifies all 6 existing Arrays.equals primitive overloads)
+    c = CodeBuilder(cb)
+    for atype, desc in (
+        (T_INT, "([I[I)Z"),
+        (T_LONG, "([J[J)Z"),
+        (T_CHAR, "([C[C)Z"),
+        (T_BYTE, "([B[B)Z"),
+        (T_SHORT, "([S[S)Z"),
+        (T_BOOLEAN, "([Z[Z)Z"),
+    ):
+        # null == null -> true
+        c.op(OP_ACONST_NULL).op(OP_ACONST_NULL).invokestatic("java/util/Arrays", "equals", desc)
+        c.branch(OP_IFEQ, "f27_eq")
+        # empty == empty -> true, null == empty -> false
+        c.iconst(0).u1(OP_NEWARRAY, atype).op(OP_ASTORE_0)
+        c.op(OP_ACONST_NULL).op(OP_ALOAD_0).invokestatic("java/util/Arrays", "equals", desc)
+        c.branch(OP_IFNE, "f27_eq")
+        c.op(OP_ALOAD_0).op(OP_ACONST_NULL).invokestatic("java/util/Arrays", "equals", desc)
+        c.branch(OP_IFNE, "f27_eq")
+        c.op(OP_ALOAD_0).op(OP_ALOAD_0).invokestatic("java/util/Arrays", "equals", desc)
+        c.branch(OP_IFEQ, "f27_eq")
+        c.op(OP_ALOAD_0).iconst(0).u1(OP_NEWARRAY, atype).invokestatic("java/util/Arrays", "equals", desc)
+        c.branch(OP_IFEQ, "f27_eq")
+        # length mismatch -> false
+        c.op(OP_ALOAD_0).iconst(1).u1(OP_NEWARRAY, atype).invokestatic("java/util/Arrays", "equals", desc)
+        c.branch(OP_IFNE, "f27_eq")
+
+    # boolean[] bit-0 masking equality: {1} == {3} and {0} == {2}, {1} != {0}
+    c.iconst(1).u1(OP_NEWARRAY, T_BOOLEAN).op(OP_DUP).iconst(0).iconst(1).op(OP_BASTORE).op(OP_ASTORE_0)
+    c.iconst(1).u1(OP_NEWARRAY, T_BOOLEAN).op(OP_DUP).iconst(0).iconst(3).op(OP_BASTORE).op(OP_ASTORE_1)
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokestatic("java/util/Arrays", "equals", "([Z[Z)Z")
+    c.branch(OP_IFEQ, "f27_eq")
+    c.op(OP_ALOAD_1).iconst(0).iconst(0).op(OP_BASTORE)
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokestatic("java/util/Arrays", "equals", "([Z[Z)Z")
+    c.branch(OP_IFNE, "f27_eq")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f27_eq").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysEqualsAllPrimsTest", "()I", 5, 2, c)
+
+    return cb.build()
+
+
+def build_wave27_malformed_ops() -> bytes:
+    """Malformed operand types and unknown-method checks for Wave 27 Integer/Long radix formatting."""
+    cb = ClassBuilder("Wave27BadOps")
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).iconst(10).invokestatic("java/lang/Integer", "toString", "(II)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intToStringLongVal", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).ldc_str("10").invokestatic("java/lang/Integer", "toString", "(II)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intToStringBadRadix", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Integer", "toHexString", "(I)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intToHexLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").invokestatic("java/lang/Integer", "toBinaryString", "(I)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intToBinStrArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Integer", "toOctalString", "(I)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intToOctLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).iconst(10).invokestatic("java/lang/Long", "toString", "(JI)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longToStringIntVal", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).ldc_str("10").invokestatic("java/lang/Long", "toString", "(JI)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longToStringBadRadix", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Long", "toHexString", "(J)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longToHexIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").invokestatic("java/lang/Long", "toBinaryString", "(J)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longToBinStrArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Long", "toOctalString", "(J)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longToOctIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "toUnsignedString", "(I)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownIntToUnsignedString", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Long", "toUnsignedString", "(J)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownLongToUnsignedString", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "toString", "(I)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownIntToStringOneArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Long", "toString", "(J)Ljava/lang/String;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownLongToStringOneArg", "()V", 3, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -10696,6 +10990,8 @@ def main() -> int:
         "Wave25BadOps": build_wave25_malformed_ops(),
         "Wave26Test": build_wave26_test(),
         "Wave26BadOps": build_wave26_malformed_ops(),
+        "Wave27Test": build_wave27_test(),
+        "Wave27BadOps": build_wave27_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }

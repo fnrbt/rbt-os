@@ -359,7 +359,7 @@ int main(void) {
 
     test_malformed_classes();
 
-    size_t arena_cap = 262144U;
+    size_t arena_cap = 524288U;
     uint8_t *arena_buf = (uint8_t *)malloc(arena_cap);
     CHECK(arena_buf != NULL, "malloc arena");
     if (arena_buf == NULL) {
@@ -2823,6 +2823,60 @@ int main(void) {
               vm.last_exception[0] != '\0' &&
               strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
               "java/lang/System.arraycopy remains strictly denied in W26");
+    }
+
+    /* Wave 27: Integer/Long radix formatting & Arrays.equals primitive overloads verification. */
+    {
+        static jvm_class_t c_w27, c_w27_bad;
+        CHECK(load_class(&vm, &c_w27, g_class_Wave27Test, sizeof(g_class_Wave27Test)) == 0,
+              "load Wave27Test");
+        CHECK(load_class(&vm, &c_w27_bad, g_class_Wave27BadOps, sizeof(g_class_Wave27BadOps)) == 0,
+              "load Wave27BadOps");
+        CHECK(vm.class_count == 68U, "host VM loaded 68/96 classes");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave27Test", "intRadixFormatTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave27Test.intRadixFormatTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave27Test", "longRadixFormatTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave27Test.longRadixFormatTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave27Test", "arraysEqualsAllPrimsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave27Test.arraysEqualsAllPrimsTest() == 1");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w27_bad_ops[] = {
+            { "intToStringLongVal",          JVM_ERR_VERIFY },
+            { "intToStringBadRadix",         JVM_ERR_VERIFY },
+            { "intToHexLongArg",             JVM_ERR_VERIFY },
+            { "intToBinStrArg",              JVM_ERR_VERIFY },
+            { "intToOctLongArg",             JVM_ERR_VERIFY },
+            { "longToStringIntVal",          JVM_ERR_VERIFY },
+            { "longToStringBadRadix",        JVM_ERR_VERIFY },
+            { "longToHexIntArg",             JVM_ERR_VERIFY },
+            { "longToBinStrArg",             JVM_ERR_VERIFY },
+            { "longToOctIntArg",             JVM_ERR_VERIFY },
+            { "unknownIntToUnsignedString",  JVM_ERR_NOT_FOUND },
+            { "unknownLongToUnsignedString", JVM_ERR_NOT_FOUND },
+            { "unknownIntToStringOneArg",    JVM_ERR_NOT_FOUND },
+            { "unknownLongToStringOneArg",   JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w27_bad_ops) / sizeof(w27_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave27BadOps", w27_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave27BadOps.%s rejected with %d",
+                     w27_bad_ops[i].name, (int)w27_bad_ops[i].want);
+            CHECK(rc == w27_bad_ops[i].want, msg);
+        }
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W27");
     }
 
     (void)jvm_vm_gc(&vm);

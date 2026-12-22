@@ -1342,6 +1342,62 @@ static uint32_t fmt_i64_dec(int64_t val, uint8_t out[24]) {
     return pos;
 }
 
+static uint32_t fmt_u32_radix(uint32_t u, uint32_t radix, uint8_t out[32]) {
+    uint8_t tmp[32];
+    uint32_t n = 0U;
+    if (u == 0U) {
+        out[0] = (uint8_t)'0';
+        return 1U;
+    }
+    while (u > 0U && n < 32U) {
+        uint32_t d = u % radix;
+        tmp[n++] = (d < 10U) ? (uint8_t)('0' + d) : (uint8_t)('a' + (d - 10U));
+        u /= radix;
+    }
+    for (uint32_t i = 0U; i < n; i++) {
+        out[i] = tmp[n - 1U - i];
+    }
+    return n;
+}
+
+static uint32_t fmt_i32_radix(int32_t val, int32_t radix, uint8_t out[34]) {
+    uint32_t r = (radix < 2 || radix > 36) ? 10U : (uint32_t)radix;
+    uint32_t pos = 0U;
+    uint32_t u = (val < 0) ? (0U - (uint32_t)val) : (uint32_t)val;
+    if (val < 0) {
+        out[pos++] = (uint8_t)'-';
+    }
+    return pos + fmt_u32_radix(u, r, out + pos);
+}
+
+static uint32_t fmt_u64_radix(uint64_t u, uint32_t radix, uint8_t out[64]) {
+    uint8_t tmp[64];
+    uint32_t n = 0U;
+    if (u == 0ULL) {
+        out[0] = (uint8_t)'0';
+        return 1U;
+    }
+    while (u > 0ULL && n < 64U) {
+        uint32_t d = (uint32_t)(u % (uint64_t)radix);
+        tmp[n++] = (d < 10U) ? (uint8_t)('0' + d) : (uint8_t)('a' + (d - 10U));
+        u /= (uint64_t)radix;
+    }
+    for (uint32_t i = 0U; i < n; i++) {
+        out[i] = tmp[n - 1U - i];
+    }
+    return n;
+}
+
+static uint32_t fmt_i64_radix(int64_t val, int32_t radix, uint8_t out[66]) {
+    uint32_t r = (radix < 2 || radix > 36) ? 10U : (uint32_t)radix;
+    uint32_t pos = 0U;
+    uint64_t u = (val < 0) ? (0ULL - (uint64_t)val) : (uint64_t)val;
+    if (val < 0) {
+        out[pos++] = (uint8_t)'-';
+    }
+    return pos + fmt_u64_radix(u, r, out + pos);
+}
+
 static uint32_t encode_mutf8_char(uint16_t ch, uint8_t out[3]) {
     if (ch == 0U) {
         out[0] = 0xC0U;
@@ -6268,6 +6324,42 @@ static int try_invoke_builtin_static(
             *out_rc = frame_push(fr, val_int(res));
             return 1;
         }
+        if (jvm_slice_eq_cstr(mn, mnl, "toString") &&
+            jvm_slice_eq_cstr(md, mdl, "(II)Ljava/lang/String;")) {
+            jvm_val_t radix_v, val_v;
+            jvm_status_t rc = frame_pop(fr, &radix_v);
+            if (rc != JVM_OK || (rc = frame_pop(fr, &val_v)) != JVM_OK) { *out_rc = rc; return 1; }
+            if (val_v.kind != JVM_VAL_INT || radix_v.kind != JVM_VAL_INT) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint8_t buf[34];
+            uint32_t len = fmt_i32_radix(val_v.v.i, radix_v.v.i, buf);
+            uint32_t sref = alloc_string(vm, buf, len);
+            if (sref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(sref));
+            return 1;
+        }
+        if (jvm_slice_eq_cstr(md, mdl, "(I)Ljava/lang/String;")) {
+            uint32_t radix = 0U;
+            if (jvm_slice_eq_cstr(mn, mnl, "toHexString")) {
+                radix = 16U;
+            } else if (jvm_slice_eq_cstr(mn, mnl, "toBinaryString")) {
+                radix = 2U;
+            } else if (jvm_slice_eq_cstr(mn, mnl, "toOctalString")) {
+                radix = 8U;
+            }
+            if (radix == 0U) {
+                return 0;
+            }
+            jvm_val_t val_v;
+            jvm_status_t rc = frame_pop(fr, &val_v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (val_v.kind != JVM_VAL_INT) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint8_t buf[32];
+            uint32_t len = fmt_u32_radix((uint32_t)val_v.v.i, radix, buf);
+            uint32_t sref = alloc_string(vm, buf, len);
+            if (sref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(sref));
+            return 1;
+        }
         return 0;
     }
 
@@ -6363,6 +6455,42 @@ static int try_invoke_builtin_static(
             if (a_v.kind != JVM_VAL_LONG || b_v.kind != JVM_VAL_LONG) { *out_rc = JVM_ERR_VERIFY; return 1; }
             int32_t res = (a_v.v.l < b_v.v.l) ? -1 : ((a_v.v.l == b_v.v.l) ? 0 : 1);
             *out_rc = frame_push(fr, val_int(res));
+            return 1;
+        }
+        if (jvm_slice_eq_cstr(mn, mnl, "toString") &&
+            jvm_slice_eq_cstr(md, mdl, "(JI)Ljava/lang/String;")) {
+            jvm_val_t radix_v, val_v;
+            jvm_status_t rc = frame_pop(fr, &radix_v);
+            if (rc != JVM_OK || (rc = frame_pop(fr, &val_v)) != JVM_OK) { *out_rc = rc; return 1; }
+            if (val_v.kind != JVM_VAL_LONG || radix_v.kind != JVM_VAL_INT) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint8_t buf[66];
+            uint32_t len = fmt_i64_radix(val_v.v.l, radix_v.v.i, buf);
+            uint32_t sref = alloc_string(vm, buf, len);
+            if (sref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(sref));
+            return 1;
+        }
+        if (jvm_slice_eq_cstr(md, mdl, "(J)Ljava/lang/String;")) {
+            uint32_t radix = 0U;
+            if (jvm_slice_eq_cstr(mn, mnl, "toHexString")) {
+                radix = 16U;
+            } else if (jvm_slice_eq_cstr(mn, mnl, "toBinaryString")) {
+                radix = 2U;
+            } else if (jvm_slice_eq_cstr(mn, mnl, "toOctalString")) {
+                radix = 8U;
+            }
+            if (radix == 0U) {
+                return 0;
+            }
+            jvm_val_t val_v;
+            jvm_status_t rc = frame_pop(fr, &val_v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (val_v.kind != JVM_VAL_LONG) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint8_t buf[64];
+            uint32_t len = fmt_u64_radix((uint64_t)val_v.v.l, radix, buf);
+            uint32_t sref = alloc_string(vm, buf, len);
+            if (sref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(sref));
             return 1;
         }
         return 0;
