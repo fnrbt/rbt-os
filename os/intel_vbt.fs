@@ -62,15 +62,22 @@ let vbtOpRegionSigOk (a: KPtr) =
 let vbtCheck (a: KPtr) =
     if int64 a = 0L then 0
     elif vbtU32 a 0 <> 0x54425624 then 0
-    elif vbtU32 a (vbtU32 a 0x1C) <> 0x534f4942 then 0
+    else
+    let vbtSize = vbtU16 a 0x18
+    let bdbOff = vbtU32 a 0x1C
+    if vbtSize < 0x30 || bdbOff < 0x30 || bdbOff + 0x16 > vbtSize then 0
+    elif vbtU32 a bdbOff <> 0x534f4942 then 0
     else 1
 
 // BDB offset of block `id`'s data (0 if absent); size in vbtBlockSize.
 let mutable vbtBlockSize = 0
 
 let vbtFindBlock (id: int) =
+    vbtBlockSize <- 0
     let hdr = vbtB16 0x12
     let e = vbtB16 0x14
+    if hdr < 0x16 || e < hdr then 0
+    else
     let mutable p = hdr
     let mutable found = 0
     while found = 0 && p + 3 <= e do
@@ -109,12 +116,12 @@ let vbtParseChildren () =
     let d = vbtFindBlock 2
     if d <> 0 && vbtBlockSize > 5 then
         let csize = vbtB8 (d + 4)
-        let n = if csize > 0 then (vbtBlockSize - 5) / csize else 0
+        let n = if csize >= 4 then (vbtBlockSize - 5) / csize else 0
         let mutable i = 0
         while i < n do
             let c = d + 5 + i * csize
             if vbtB16 (c + 2) <> 0 then
-                vbtLogChild vbtChildren c
+                if csize >= 26 then vbtLogChild vbtChildren c
                 vbtChildren <- vbtChildren + 1
             i <- i + 1
 

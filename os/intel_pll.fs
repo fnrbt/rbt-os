@@ -131,7 +131,8 @@ let mdKdivReg (k: int) = if k = 1 then 1 elif k = 2 then 2 else 4
 let mdCalcWrpll (portClock: int) =
     mdCalcIsHdmi <- 1
     mdCalcDpRate <- 0
-    if mdHas featSklDpll = 1 then
+    if portClock <= 0 then 0
+    elif mdHas featSklDpll = 1 then
         let struct (ok, c1, c2) = IntelScanout.sklCalcWrpll portClock
         if ok then
             mdCalcCfg0 <- c1
@@ -139,16 +140,19 @@ let mdCalcWrpll (portClock: int) =
             1
         else 0
     else
-    let afe = portClock * 5
-    let dcoMin = 7998000
-    let dcoMax = 10000000
-    let mid = (dcoMin + dcoMax) / 2
+    let refKHz = mdWrpllRef ()
+    if refKHz <= 0 then 0
+    else
+    let afe = int64 portClock * 5L
+    let dcoMin = 7998000L
+    let dcoMax = 10000000L
+    let mid = (dcoMin + dcoMax) / 2L
     let mutable bestDiv = 0
-    let mutable bestDco = 0
+    let mutable bestDco = 0L
     let mutable bestCent = dcoMax - dcoMin
     let mutable i = 0
     while i < mdWrpllDividers.Length do
-        let dco = afe * mdWrpllDividers.[i]
+        let dco = afe * int64 mdWrpllDividers.[i]
         if dco <= dcoMax && dco >= dcoMin then
             let c = if dco > mid then dco - mid else mid - dco
             if c < bestCent then
@@ -159,7 +163,7 @@ let mdCalcWrpll (portClock: int) =
     if bestDiv = 0 then 0
     else
     mdWrpllMult bestDiv
-    let dco = int (int64 bestDco * 32768L / int64 (mdWrpllRef ()))
+    let dco = int (bestDco * 32768L / int64 refKHz)
     let qmode = if mdWpQ = 1 then 0 else 1
     mdCalcCfg0 <- ((mdFrac (dco &&& 0x7FFF)) <<< 10) ||| (dco >>> 15)
     mdCalcCfg1 <- mdCfg1 mdWpQ qmode (mdKdivReg mdWpK) (mdPdivReg mdWpP)
@@ -168,14 +172,17 @@ let mdCalcWrpll (portClock: int) =
 // Pick a DPLL for `slot` with the computed cfg: share one already running
 // with the same dividers (as intel_find_shared_dpll), else the lowest free.
 let mdPllAlloc (slot: int) =
+    if slot < 0 || slot >= 31 then -1
+    else
     let lo = if mdHas featSklDpll = 1 && mdCalcIsHdmi = 1 then 1 else 0
+    let count = gpuMin mdPllUsers.Length (mdPllCount ())
     let mutable pick = -1
     let mutable i = lo
-    while i < mdPllCount () do
+    while i < count do
         if pick < 0 && mdPllUsers.[i] <> 0 && mdPllCfg0.[i] = mdCalcCfg0 && mdPllCfg1.[i] = mdCalcCfg1 then pick <- i
         i <- i + 1
     i <- lo
-    while i < mdPllCount () do
+    while i < count do
         if pick < 0 && mdPllUsers.[i] = 0 then pick <- i
         i <- i + 1
     if pick >= 0 then
@@ -187,10 +194,13 @@ let mdPllAlloc (slot: int) =
 // SKL DPLL0..3 enable (LCPLL1/2, WRPLL1/2). DPLL0 drives CDCLK and is never
 // reprogrammed here; HDMI uses DPLL1..3 with CFGCR1/2 + DPLL_CTRL1.
 let mdSklPllOn (pll: int) =
+    if pll < 0 || pll >= mdPllCfg0.Length then 0
+    else
     let ctl = IntelScanout.sklDpllCtlReg pll
     let lockBit = 1 <<< (pll * 8)
-    if ctl < 0 then 0
-    elif (intelRd (0x6C060 * 1<regoff>)) &&& lockBit <> 0 then 1
+    let lcpll = intelRd (0x6C060 * 1<regoff>)
+    if ctl < 0 || lcpll = -1 then 0
+    elif lcpll &&& lockBit <> 0 then 1
     elif pll = 0 then 0
     else
     let ctrl1 =
@@ -218,9 +228,12 @@ let mdSklPllOn (pll: int) =
 // combo_pll_enable: power, dividers, enable, lock.
 let mdPllOn (pll: int) =
     if mdHas featSklDpll = 1 then mdSklPllOn pll
+    elif pll < 0 || pll >= mdPllEnRegs.Length then 0
     else
     let en = mdPllEnRegs.[pll]
-    if (intelRd (en * 1<regoff>)) &&& pllLock <> 0 then 1
+    let enVal = intelRd (en * 1<regoff>)
+    if enVal = -1 then 0
+    elif enVal &&& pllLock <> 0 then 1
     else
     mdRmw en 0 pllPowerEnable
     let p = mdWait en pllPowerState pllPowerState 100
@@ -245,16 +258,16 @@ let mdPllOff (pll: int) =
             mdRmw ctl pllEnable 0
             let _ = mdWait 0x6C060 (1 <<< (pll * 8)) 0 500
             ()
-    else
-    let en = mdPllEnRegs.[pll]
-    mdRmw en pllEnable 0
-    let _ = mdWait en pllLock 0 500
-    mdRmw en pllPowerEnable 0
-    let _ = mdWait en pllPowerState 0 100
-    ()
+    elif pll >= 0 && pll < mdPllEnRegs.Length then
+        let en = mdPllEnRegs.[pll]
+        mdRmw en pllEnable 0
+        let _ = mdWait en pllLock 0 500
+        mdRmw en pllPowerEnable 0
+        let _ = mdWait en pllPowerState 0 100
+        ()
 
 let mdPllRelease (slot: int) (pll: int) =
-    if pll >= 0 then
+    if slot >= 0 && slot < 31 && pll >= 0 && pll < mdPllUsers.Length then
         mdPllUsers.[pll] <- mdPllUsers.[pll] &&& ~~~(1 <<< slot)
         if mdPllUsers.[pll] = 0 then mdPllOff pll
 
@@ -271,17 +284,17 @@ let mdDdiClockOn (phy: int) (pll: int) =
     if mdHas featSklDpll = 1 then
         let v = IntelScanout.sklDpllCtrl2Port phy pll
         if v >= 0 then mdRmw 0x6C05C (IntelScanout.sklDpllCtrl2Mask phy) v
-    else
-    let r = mdDpclkaReg phy
-    let sh = mdDpclkaShift phy
-    mdRmw r (3 <<< sh) (pll <<< sh)
-    mdRmw r (1 <<< mdClkOffBits.[phy]) 0
+    elif phy >= 0 && phy < mdClkOffBits.Length && pll >= 0 && pll <= 3 && (mdI ()).DpclkaMod > 0 then
+        let r = mdDpclkaReg phy
+        let sh = mdDpclkaShift phy
+        mdRmw r (3 <<< sh) (pll <<< sh)
+        mdRmw r (1 <<< mdClkOffBits.[phy]) 0
 
 let mdDdiClockOff (phy: int) =
     if mdHas featSklDpll = 1 then
         if phy >= 0 && phy <= 4 then mdRmw 0x6C05C 0 (1 <<< (15 + phy))
-    else
-    mdRmw (mdDpclkaReg phy) 0 (1 <<< mdClkOffBits.[phy])
+    elif phy >= 0 && phy < mdClkOffBits.Length then
+        mdRmw (mdDpclkaReg phy) 0 (1 <<< mdClkOffBits.[phy])
 
 // ----------------------------------------------------------------------------
 // Signal levels.  Entry = NT swing select, DW7 n_scalar, DW4 cursor coeff,
@@ -301,7 +314,9 @@ let mdTransTable (hdmi: int) (rate: int) =
 
 // (vswing, pre-emphasis) -> table index (intel_ddi_dp_level).
 let mdDpLevel (vs: int) (pe: int) =
-    if vs = 0 then pe elif vs = 1 then 4 + gpuMin pe 2 elif vs = 2 then 7 + gpuMin pe 1 else 9
+    let v = gpuMax 0 (gpuMin 3 vs)
+    let p = gpuMax 0 (gpuMin 3 pe)
+    if v = 0 then p elif v = 1 then 4 + gpuMin p 2 elif v = 2 then 7 + gpuMin p 1 else 9
 
 let mdLoadgen (rate: int) (lanes: int) (ln: int) =
     if rate > 600000 then 0
@@ -313,41 +328,43 @@ let mdPhyLane (b: int) (dw: int) (ln: int) = b + phyTxDwLn dw ln
 
 // Program one level on all four lanes (icl_combo_phy_set_signal_levels).
 let mdSetLevelsCombo (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
-    let b = mdPhyBase phy
     let t = mdTransTable hdmi rate
-    let e = level * 5
-    // 1. PCS_DW1 common keeper: on for DP/eDP, off for HDMI.
-    let pcs = intelRd ((b + phyPcsDw1Ln0) * 1<regoff>)
-    let pcs2 = if hdmi = 1 then pcs &&& ~~~(1 <<< 26) else pcs ||| (1 <<< 26)
-    intelWr ((b + phyPcsDw1Grp) * 1<regoff>) pcs2
-    // 2. loadgen select per lane.
-    let mutable ln = 0
-    while ln < 4 do
-        mdRmw (mdPhyLane b 4 ln) (1 <<< 31) (mdLoadgen rate lanes ln)
-        ln <- ln + 1
-    // 3. CL_DW5 SUS clock config 11b.
-    mdRmw (b + phyClDw5) 0 3
-    // 4. clear TX training enable.
-    intelWr ((b + phyTxDwGrp 5) * 1<regoff>) ((intelRd ((mdPhyLane b 5 0) * 1<regoff>)) &&& ~~~(1 <<< 31))
-    // 5. swing / de-emphasis (icl_ddi_combo_vswing_program).
-    if edp = 1 then mdRmw (b + phyClDw10) ((1 <<< 14) ||| (1 <<< 15)) 0
-    let dw5 = (intelRd ((mdPhyLane b 5 0) * 1<regoff>)) &&& ~~~((7 <<< 18) ||| (7 <<< 3) ||| (1 <<< 27) ||| (1 <<< 26) ||| (1 <<< 30) ||| (1 <<< 29))
-    intelWr ((b + phyTxDwGrp 5) * 1<regoff>) (dw5 ||| (2 <<< 18) ||| (6 <<< 3) ||| (1 <<< 29))
-    let sw = t.[e]
-    ln <- 0
-    while ln < 4 do
-        mdRmw (mdPhyLane b 2 ln) ((1 <<< 15) ||| (7 <<< 11) ||| 0xFF) (((sw >>> 3) <<< 15) ||| ((sw &&& 7) <<< 11) ||| 0x98)
-        ln <- ln + 1
-    ln <- 0
-    while ln < 4 do
-        mdRmw (mdPhyLane b 4 ln) ((0x3F <<< 12) ||| (0x3F <<< 6) ||| 0x3F) ((t.[e + 4] <<< 12) ||| (t.[e + 3] <<< 6) ||| t.[e + 2])
-        ln <- ln + 1
-    ln <- 0
-    while ln < 4 do
-        mdRmw (mdPhyLane b 7 ln) (0x7F <<< 24) (t.[e + 1] <<< 24)
-        ln <- ln + 1
-    // 6. set TX training enable to latch.
-    intelWr ((b + phyTxDwGrp 5) * 1<regoff>) ((intelRd ((mdPhyLane b 5 0) * 1<regoff>)) ||| (1 <<< 31))
+    if phy >= 0 && phy < mdPhyBases.Length && t.Length >= 5 then
+        let b = mdPhyBase phy
+        let lv = gpuMax 0 (gpuMin (t.Length / 5 - 1) level)
+        let e = lv * 5
+        // 1. PCS_DW1 common keeper: on for DP/eDP, off for HDMI.
+        let pcs = intelRd ((b + phyPcsDw1Ln0) * 1<regoff>)
+        let pcs2 = if hdmi = 1 then pcs &&& ~~~(1 <<< 26) else pcs ||| (1 <<< 26)
+        intelWr ((b + phyPcsDw1Grp) * 1<regoff>) pcs2
+        // 2. loadgen select per lane.
+        let mutable ln = 0
+        while ln < 4 do
+            mdRmw (mdPhyLane b 4 ln) (1 <<< 31) (mdLoadgen rate lanes ln)
+            ln <- ln + 1
+        // 3. CL_DW5 SUS clock config 11b.
+        mdRmw (b + phyClDw5) 0 3
+        // 4. clear TX training enable.
+        intelWr ((b + phyTxDwGrp 5) * 1<regoff>) ((intelRd ((mdPhyLane b 5 0) * 1<regoff>)) &&& ~~~(1 <<< 31))
+        // 5. swing / de-emphasis (icl_ddi_combo_vswing_program).
+        if edp = 1 then mdRmw (b + phyClDw10) ((1 <<< 14) ||| (1 <<< 15)) 0
+        let dw5 = (intelRd ((mdPhyLane b 5 0) * 1<regoff>)) &&& ~~~((7 <<< 18) ||| (7 <<< 3) ||| (1 <<< 27) ||| (1 <<< 26) ||| (1 <<< 30) ||| (1 <<< 29))
+        intelWr ((b + phyTxDwGrp 5) * 1<regoff>) (dw5 ||| (2 <<< 18) ||| (6 <<< 3) ||| (1 <<< 29))
+        let sw = t.[e]
+        ln <- 0
+        while ln < 4 do
+            mdRmw (mdPhyLane b 2 ln) ((1 <<< 15) ||| (7 <<< 11) ||| 0xFF) (((sw >>> 3) <<< 15) ||| ((sw &&& 7) <<< 11) ||| 0x98)
+            ln <- ln + 1
+        ln <- 0
+        while ln < 4 do
+            mdRmw (mdPhyLane b 4 ln) ((0x3F <<< 12) ||| (0x3F <<< 6) ||| 0x3F) ((t.[e + 4] <<< 12) ||| (t.[e + 3] <<< 6) ||| t.[e + 2])
+            ln <- ln + 1
+        ln <- 0
+        while ln < 4 do
+            mdRmw (mdPhyLane b 7 ln) (0x7F <<< 24) (t.[e + 1] <<< 24)
+            ln <- ln + 1
+        // 6. set TX training enable to latch.
+        intelWr ((b + phyTxDwGrp 5) * 1<regoff>) ((intelRd ((mdPhyLane b 5 0) * 1<regoff>)) ||| (1 <<< 31))
 
 // PHY dispatch: slot s.
 let mdSetLevels (s: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =
@@ -371,9 +388,10 @@ let mdSetLevels (s: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level:
 
 // intel_ddi_power_up_lanes: CL_DW10 power down none (4 lanes).
 let mdPowerUpLanesCombo (phy: int) (lanes: int) =
-    let b = mdPhyBase phy
-    let pd = if lanes = 4 then 0 elif lanes = 2 then 0xC else 0xE
-    mdRmw (b + phyClDw10) (0xF <<< 4) (pd <<< 4)
+    if phy >= 0 && phy < mdPhyBases.Length then
+        let b = mdPhyBase phy
+        let pd = if lanes = 4 then 0 elif lanes = 2 then 0xC else 0xE
+        mdRmw (b + phyClDw10) (0xF <<< 4) (pd <<< 4)
 
 let mdPowerUpLanes (s: int) (lanes: int) =
     if mdPhyType s = phyCombo && (mdI ()).ComboPhys > 0 then mdPowerUpLanesCombo (mdPt s).Phy lanes

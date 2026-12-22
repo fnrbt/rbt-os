@@ -130,7 +130,7 @@ let snpsWaitCalibration () =
 let snpsFind (t: int[]) (clk: int) =
     let mutable r = -1
     let mutable i = 0
-    while i < t.Length do
+    while i + snpsRow <= t.Length do
         if r < 0 && t.[i] = clk then r <- i
         i <- i + snpsRow
     r
@@ -150,6 +150,8 @@ let snpsHasState (hdmi: int) (clk: int) = if snpsPick hdmi clk >= 0 then 1 else 
 
 // intel_mpllb_enable.
 let snpsPllOn (phy: int) (hdmi: int) (clk: int) =
+    if phy < 0 || phy > 5 then 0
+    else
     let k = snpsPick hdmi clk
     if k < 0 then
         putS "[MODESET] SNPS: no MPLLB state for "
@@ -178,43 +180,55 @@ let snpsPllOn (phy: int) (hdmi: int) (clk: int) =
 
 // intel_mpllb_disable.
 let snpsPllOff (phy: int) =
-    let en = snpsPllEnableReg phy
-    mdRmw en (mdBit 31) 0
-    mdRmw (snpsDiv phy) (mdBit 31) 0
-    let ok = mdWait en (mdBit 30) 0 5000
-    if ok = 0 then
-        putS "[MODESET] SNPS PHY "
-        putc (65 + phy)
-        putS ": MPLLB did not unlock\n"
+    if phy >= 0 && phy <= 5 then
+        let en = snpsPllEnableReg phy
+        mdRmw en (mdBit 31) 0
+        mdRmw (snpsDiv phy) (mdBit 31) 0
+        let ok = mdWait en (mdBit 30) 0 5000
+        if ok = 0 then
+            putS "[MODESET] SNPS PHY "
+            putc (65 + phy)
+            putS ": MPLLB did not unlock\n"
 
 // intel_mpllb_calc_port_clock on the live registers (100 MHz reference).
 let snpsPortClock (phy: int) =
-    let div = (intelRd ((snpsDiv phy) * 1<regoff>)) &&& ~~~(mdBit 31)
+    if phy < 0 || phy > 5 then 0
+    else
+    let divRaw = intelRd ((snpsDiv phy) * 1<regoff>)
     let div2 = intelRd ((snpsDiv2 phy) * 1<regoff>)
     let f1 = intelRd ((snpsFracn1 phy) * 1<regoff>)
     let f2 = intelRd ((snpsFracn2 phy) * 1<regoff>)
-    let refclk = 100000 >>> (((div2 >>> 12) &&& 7) - 1)
+    let refShift = ((div2 >>> 12) &&& 7) - 1
+    if divRaw = -1 || div2 = -1 || f1 = -1 || f2 = -1 || refShift < 0 || refShift > 6 then 0
+    else
+    let div = divRaw &&& ~~~(mdBit 31)
+    let refclk = int64 (100000 >>> refShift)
     let fracEn = (f1 >>> 31) &&& 1
-    let quot = if fracEn = 1 then f2 &&& 0xFFFF else 0
-    let rem = if fracEn = 1 then (f2 >>> 16) &&& 0xFFFF else 0
-    let den = if fracEn = 1 then gpuMax 1 (f1 &&& 0xFFFF) else 1
-    let mult = (div2 &&& 0xFFF) / 2 + 16
+    let quot = if fracEn = 1 then int64 (f2 &&& 0xFFFF) else 0L
+    let rem = if fracEn = 1 then int64 ((f2 >>> 16) &&& 0xFFFF) else 0L
+    let den = if fracEn = 1 then int64 (gpuMax 1 (f1 &&& 0xFFFF)) else 1L
+    let mult = int64 ((div2 &&& 0xFFF) / 2 + 16)
     let tx = (div >>> 5) &&& 7
-    let d = 10 <<< (tx + 16)
-    let num = refclk * ((mult <<< 16) + quot) + (refclk * rem + den / 2) / den
-    (num + d / 2) / d
+    let d = 10L <<< (tx + 16)
+    let num = refclk * ((mult <<< 16) + quot) + (refclk * rem + den / 2L) / den
+    int ((num + d / 2L) / d)
 
-let snpsPllLocked (phy: int) = ((intelRd ((snpsPllEnableReg phy) * 1<regoff>)) >>> 30) &&& 1
+let snpsPllLocked (phy: int) =
+    if phy < 0 || phy > 5 then 0
+    else
+    let v = intelRd ((snpsPllEnableReg phy) * 1<regoff>)
+    if v = -1 then 0 else (v >>> 30) &&& 1
 
 // intel_snps_phy_set_signal_levels: one level on all four lanes.
 let snpsSetLevels (phy: int) (hdmi: int) (level: int) =
-    let l = if hdmi = 1 then snpsHdmiLevel else gpuMin level snpsHdmiLevel
-    let e = l * 3
-    let v = (snpsTrans.[e] <<< 18) ||| (snpsTrans.[e + 1] <<< 2) ||| (snpsTrans.[e + 2] <<< 10)
-    let mutable ln = 0
-    while ln < 4 do
-        intelWr ((snpsTxEq phy ln) * 1<regoff>) v
-        ln <- ln + 1
+    if phy >= 0 && phy <= 5 then
+        let l = if hdmi = 1 then snpsHdmiLevel else gpuMax 0 (gpuMin level snpsHdmiLevel)
+        let e = l * 3
+        let v = (snpsTrans.[e] <<< 18) ||| (snpsTrans.[e + 1] <<< 2) ||| (snpsTrans.[e + 2] <<< 10)
+        let mutable ln = 0
+        while ln < 4 do
+            intelWr ((snpsTxEq phy ln) * 1<regoff>) v
+            ln <- ln + 1
 
 // ----------------------------------------------------------------------------
 // VBT from SPI flash (intel_rom_spi + oprom_get_vbt): select the option-ROM
@@ -234,9 +248,15 @@ let snpsSpiRead32 (off: int) =
     intelRd (regSpiTrigger * 1<regoff>)
 
 let vbtFromSpi () =
-    let region = (intelRd (regSpiStaticRegions * 1<regoff>)) &&& 0xFF
+    let regionRaw = intelRd (regSpiStaticRegions * 1<regoff>)
+    let oromRaw = intelRd (regOromOffset * 1<regoff>)
+    if regionRaw = -1 || oromRaw = -1 then
+        putS "[INTEL-VBT] SPI MMIO unavailable\n"
+        0
+    else
+    let region = regionRaw &&& 0xFF
     intelWr (regSpiRegionId * 1<regoff>) region
-    snpsRomOff <- (intelRd (regOromOffset * 1<regoff>)) &&& (0x1F <<< 16)
+    snpsRomOff <- oromRaw &&& (0x1F <<< 16)
     let mutable off = -1
     let mutable i = 0
     while off < 0 && i < 0x200000 do
@@ -252,6 +272,10 @@ let vbtFromSpi () =
         0
     else
     let buf = pageAllocContiguousK ((size + 4095) / 4096)
+    if int64 buf = 0L then
+        putS "[INTEL-VBT] SPI VBT alloc failed\n"
+        0
+    else
     let mutable j = 0
     while j < size do
         kWr32 buf (j * 1<bytes>) (snpsSpiRead32 (off + j))
