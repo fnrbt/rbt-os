@@ -30,7 +30,8 @@ let mutable vbtT8 = 0
 let mutable vbtT9 = 0
 let mutable vbtT10 = 0
 let mutable vbtT11T12 = 0
-let mutable vbtBlcType = -1      // 2 = PWM
+let mutable vbtBlcType = -1      // BDB entry type: 2 = PWM, -1 = absent
+let mutable vbtBlcMethod = -1    // BDB >= 191 method->type (enum intel_backlight_type), -1 = absent
 let mutable vbtBlcHz = 0
 let mutable vbtBlcActiveLow = 0
 let mutable vbtBlcController = 0
@@ -151,12 +152,28 @@ let vbtParseBacklight () =
             vbtBlcType <- btype
             vbtBlcActiveLow <- activeLow
             vbtBlcHz <- hz
+        else
+            vbtBlcType <- -1
+            vbtBlcActiveLow <- 0
+            vbtBlcHz <- 0
         let ctlOff = IntelScanout.vbtBlcControlOffset bdbVer vbtBlockSize es vbtPanelType
-        vbtBlcController <-
-            if ctlOff >= 0 then IntelScanout.vbtDecodeBlcController (vbtB8 (d + ctlOff))
-            else 0
+        if vbtBlcType = 2 && ctlOff >= 0 then
+            let struct (mtype, mctl) = IntelScanout.vbtDecodeBlcControl (vbtB8 (d + ctlOff))
+            vbtBlcMethod <- mtype
+            vbtBlcController <- mctl
+        elif vbtBlcType = 2 then
+            vbtBlcMethod <- IntelScanout.vbtBlcMethodDisplayDdi
+            vbtBlcController <- 0
+        else
+            vbtBlcMethod <- IntelScanout.vbtBlcMethodUnknown
+            vbtBlcController <- 0
         putS "[INTEL-VBT] backlight: type="
         putd vbtBlcType
+        putS " method="
+        putd vbtBlcMethod
+        if IntelScanout.vbtBlcIsAux vbtBlcType vbtBlcMethod then putS " (eDP-AUX)"
+        elif IntelScanout.vbtBlcUsesPchPwm vbtBlcType vbtBlcMethod then putS " (DDI-PWM)"
+        else putS " (non-PWM)"
         putS " PWM "
         putd vbtBlcHz
         putS " Hz controller="

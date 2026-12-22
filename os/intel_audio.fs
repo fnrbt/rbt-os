@@ -225,11 +225,35 @@ let mdAudioDpMaudCheck (a: DisplayAudio) (p: int) =
         struct (linkRate, audioRate, maud, naud)
     else struct (0, 0, 0, 0)
 
-// Guard AUD_* accesses on mdAudioOff / adSyncRate when HSW_PWR_WELL_CTL2 is
-// unreadable (-1) or when pwSkl PW_2 is powered down.
+// Guard AUD_* accesses on mdAudioOff / adSyncRate / mdAudioSyncDpLink when
+// HSW_PWR_WELL_CTL2 is unreadable (-1) or when pwSkl PW_2 is powered down.
 let private adWellReady () =
     let pwrCtl = intelRd (regPwrCtl * 1<regoff>)
     IntelScanout.audioWellReady pwrCtl (mdI ()).PowerWells
+
+// Sync DisplayAudio cached DP link rate and AUD_* config when a DP link
+// retrain changes moRate.[s] while audio.Slots.[p] = s.
+// Returns 1 when synced or not needed, 0 when power well is off or rate invalid.
+let mdAudioSyncDpLink (a: DisplayAudio) (s: int) (p: int) =
+    if p >= 0 && p < 4 && moIsDp s = 1 && a.Slots.[p] = s then
+        let oldRate = a.Tmds.[p]
+        let newRate = moRate.[s]
+        if IntelScanout.dpAudioNeedsLinkUpdate true true oldRate newRate then
+            if adWellReady () then
+                adConfigUpdate a s p
+                putS "[AUDIO] "
+                mdPutSlot s
+                putS " DP link rate "
+                putd oldRate
+                putS "->"
+                putd newRate
+                putS " kHz, audio config updated\n"
+                if IntelScanout.isValidDpAudioLinkRate newRate then 1 else 0
+            else
+                putS "[AUDIO] power well off, skipping DP link rate sync\n"
+                0
+        else 1
+    else 1
 
 let private adNotify (a: DisplayAudio) (port: int) =
     endpointTrySend a.Wire.Send (adEvNotify ||| (port <<< 8)) |> ignore
@@ -299,7 +323,7 @@ let private adAcquireWell (a: DisplayAudio) (idx: int) =
 
 // Release PW_2 on pwSkl when DisplayAudio turned it on, no HDA power ref or
 // audio slot remains, and pipes B/C are off.
-let private adMaybeReleaseWell (a: DisplayAudio) =
+let adMaybeReleaseWell (a: DisplayAudio) =
     let wells = (mdI ()).PowerWells
     if IntelScanout.audioShouldReleaseWell wells a.WellOwned a.PowerRefs (adActiveSlots a) false then
         let pwrCtl = intelRd (regPwrCtl * 1<regoff>)

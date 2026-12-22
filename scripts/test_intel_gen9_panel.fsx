@@ -309,7 +309,22 @@ check ((1 <<< 31) ||| (1 <<< 29)) (backlightCtlVal true true)
 check (1 <<< 29) (backlightCtlVal true false)
 check 0xFFFF (sptBacklightPwmPeriod 24000000 1 1)
 check 30 (sptBacklightPwmPeriod 24000000 50000 16)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity, lost route and failed posting reads"
+// Wave 12: VBT Block 43 method->type (BDB >= 191) DDI PWM vs non-PWM / eDP AUX detection.
+check true (vbtBlcUsesPchPwm -1 -1)
+check true (vbtBlcUsesPchPwm 2 -1)
+check true (vbtBlcUsesPchPwm 2 vbtBlcMethodDisplayDdi)
+check false (vbtBlcUsesPchPwm 2 vbtBlcMethodPmic)
+check false (vbtBlcUsesPchPwm 2 vbtBlcMethodLpss)
+check false (vbtBlcUsesPchPwm 2 vbtBlcMethodDsiDcs)
+check false (vbtBlcUsesPchPwm 2 vbtBlcMethodPanelDriver)
+check false (vbtBlcUsesPchPwm 2 vbtBlcMethodVesaEdpAux)
+check false (vbtBlcUsesPchPwm 0 vbtBlcMethodDisplayDdi)
+check true (vbtBlcIsAux 2 vbtBlcMethodVesaEdpAux)
+check false (vbtBlcIsAux 2 vbtBlcMethodDisplayDdi)
+check false (vbtBlcIsAux 2 vbtBlcMethodDsiDcs)
+check (struct (5, 0)) (vbtDecodeBlcControl 0x05)
+check (struct (3, 0)) (vbtDecodeBlcControl 0x03)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then

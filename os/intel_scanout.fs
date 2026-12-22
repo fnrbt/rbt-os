@@ -1012,6 +1012,32 @@ let vbtDecodeBlcControl byteCtl =
 
 let vbtDecodeBlcController byteCtl = (byteCtl >>> 4) &&& 0xF
 
+// BDB >= 191 backlight_control[panel_type].type (Linux v7.0 intel_bios.h
+// enum intel_backlight_type; assigned directly from method->type in
+// intel_bios.c parse_lfp_backlight).
+let vbtBlcMethodUnknown = -1
+let vbtBlcMethodPmic = 0
+let vbtBlcMethodLpss = 1
+let vbtBlcMethodDisplayDdi = 2
+let vbtBlcMethodDsiDcs = 3
+let vbtBlcMethodPanelDriver = 4
+let vbtBlcMethodVesaEdpAux = 5
+
+// Whether VBT Block 43 selects native PCH/DDI PWM backlight control.
+// Absent Block 43 (blcType < 0) keeps legacy PWM fallback; BDB < 191
+// (blcMethod < 0 with blcType = 2) defaults to DISPLAY_DDI (2). Any
+// non-PWM entry type or non-DISPLAY_DDI method->type (including DSI DCS 3
+// and VESA eDP AUX 5) returns false so DPCD/AUX/external panels are never
+// mis-driven by PCH PWM.
+let vbtBlcUsesPchPwm blcType blcMethod =
+    if blcType < 0 then true
+    elif blcType <> 2 then false
+    elif blcMethod < 0 then true
+    else blcMethod = vbtBlcMethodDisplayDdi
+
+let vbtBlcIsAux blcType blcMethod =
+    blcType = 2 && blcMethod = vbtBlcMethodVesaEdpAux
+
 // MBUS_ABOX*, BW_BUDDY*, and GEN11_CHICKEN_DCPR_2 exist only on ICL+ (DisplayVer >= 11).
 let hasMbusInit displayVer = displayVer >= 11
 
@@ -1226,6 +1252,11 @@ let isValidDpAudioLinkRate linkRateKHz =
     match linkRateKHz with
     | 162000 | 216000 | 243000 | 270000 | 324000 | 432000 | 540000 | 810000 -> true
     | _ -> false
+
+// Whether DisplayAudio should re-run hsw_audio_config_update after a DP link
+// retrain changes moRate.[s] while the audio slot remains active.
+let dpAudioNeedsLinkUpdate isDp slotActive cachedRate liveRate =
+    isDp && slotActive && liveRate > 0 && cachedRate <> liveRate
 
 // Read-only / opt-in DP audio Maud/Naud encoding helper.
 // Returns (cfgVal, mCtsVal, maud, naud).

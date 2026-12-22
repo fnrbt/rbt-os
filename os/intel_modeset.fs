@@ -778,6 +778,7 @@ let mdDisable audio (s: int) =
         mpSlot.[p] <- -1
         moPipe.[s] <- -1
         moMode.[s] <- -1
+        if p >= 1 then adMaybeReleaseWell audio
         putS "[MODESET] "
         mdPutSlot s
         putS " disabled (pipe "
@@ -791,12 +792,25 @@ let private mdEnableMode audio (s: int) (p: int) (m: int) (retrain: bool) =
         putS "[MODESET] FAILED: LMEM black page unavailable\n"
         0
     else
+        let prevRate = moRate.[s]
         mdEnableOn s p m
         let link = if moIsDp s = 1 then mdEnableDpAll s p m retrain else mdEnableHdmi s p m
         let ok = if link = 1 then mdPlaneOn p pte else 0
         if ok = 1 then
             if moKind.[s] = 4 then mdEdpBacklight ()
+            if moIsDp s = 1 && audio.Slots.[p] = s && (retrain || moRate.[s] <> prevRate) then
+                let _ = mdAudioSyncDpLink audio s p
+                ()
             mdAudioOn audio s p (mdModeClk s m)
+            if moIsDp s = 1 && audio.Slots.[p] = s && mdDpAudioLinkCheck audio s p = 0 then
+                let struct (cachedRate, _, _, _) = mdAudioDpMaudCheck audio p
+                putS "[MODESET] "
+                mdPutSlot s
+                putS " DP audio link check MISMATCH cached="
+                putd cachedRate
+                putS " live="
+                putd moRate.[s]
+                putS " kHz\n"
         mdLogEnable s p m ok
         if ok = 0 then
             if link = 1 then mdDisable audio s

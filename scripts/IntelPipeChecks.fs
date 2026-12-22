@@ -1325,6 +1325,59 @@ let checkGen9Wave11 () =
         fb2Cfg = hwCfg && fb2M = hwM && fb2Maud = 0 && fb2Naud = 0
     refOk && relOk && ctlOk && polOk && vbtOk && dpLinkOk && dpAudioOk
 
+// Wave 12: pipe B/C disable PW_2 release sequence, VBT Block 43 method->type
+// (BDB >= 191) DDI PWM vs DSI DCS / VESA eDP AUX gating, and DP audio retrain
+// link-rate update decision.
+let checkGen9Wave12 () =
+    // 1. Pipe B/C disable PW_2 release: pipe A audio acquired PW_2 (wellOwned = true);
+    //    pipe A audio stopped while pipe B active (kept); pipe B disabled clears pipe B
+    //    and releases PW_2 only when PowerRefs = 0, activeSlots = 0, pipesBCActive = false.
+    let pipeBcSeqOk =
+        not (audioShouldReleaseWell 3 true 0 0 true) &&   // before mdDisable clears pipe B/C
+        audioShouldReleaseWell 3 true 0 0 false &&        // after mdDisable clears last pipe B/C
+        not (audioShouldReleaseWell 3 true 1 0 false) &&  // HDA still holds power ref
+        not (audioShouldReleaseWell 3 true 0 1 false) &&  // pipe A audio still active
+        not (audioShouldReleaseWell 3 false 0 0 false) && // PW_2 was not owned by DisplayAudio
+        not (audioShouldReleaseWell 1 true 0 0 false) &&  // pwTgl
+        not (audioShouldReleaseWell 2 true 0 0 false) &&  // pwXelpd
+        audioWellDisableVal 0x0000000D 3 = 0x00000005 &&  // clears PW_2 req bit (3)
+        audioWellDisableVal 0x00000005 3 = -1             // already cleared
+    // 2. VBT Block 43 method->type (BDB >= 191) DDI PWM vs eDP AUX / non-DDI gating.
+    let blcMethodOk =
+        vbtBlcMethodDisplayDdi = 2 &&
+        vbtBlcMethodDsiDcs = 3 &&
+        vbtBlcMethodVesaEdpAux = 5 &&
+        vbtBlcUsesPchPwm -1 -1 &&                         // no VBT Block 43: legacy PWM fallback
+        vbtBlcUsesPchPwm 2 -1 &&                          // BDB < 191: default DISPLAY_DDI
+        vbtBlcUsesPchPwm 2 vbtBlcMethodDisplayDdi &&      // DISPLAY_DDI (2) -> PCH PWM
+        not (vbtBlcUsesPchPwm 2 vbtBlcMethodPmic) &&      // PMIC (0) -> skip PCH PWM
+        not (vbtBlcUsesPchPwm 2 vbtBlcMethodLpss) &&      // LPSS (1) -> skip PCH PWM
+        not (vbtBlcUsesPchPwm 2 vbtBlcMethodDsiDcs) &&    // DSI DCS (3) -> skip PCH PWM
+        not (vbtBlcUsesPchPwm 2 vbtBlcMethodPanelDriver) && // panel driver (4) -> skip PCH PWM
+        not (vbtBlcUsesPchPwm 2 vbtBlcMethodVesaEdpAux) &&  // VESA eDP AUX (5) -> skip PCH PWM
+        not (vbtBlcUsesPchPwm 2 15) &&                    // unknown method -> skip PCH PWM
+        not (vbtBlcUsesPchPwm 0 vbtBlcMethodDisplayDdi) && // entry type NONE -> skip PCH PWM
+        not (vbtBlcUsesPchPwm 1 vbtBlcMethodDisplayDdi) && // non-PWM entry -> skip PCH PWM
+        vbtBlcIsAux 2 vbtBlcMethodVesaEdpAux &&
+        not (vbtBlcIsAux 2 vbtBlcMethodDisplayDdi) &&
+        not (vbtBlcIsAux 0 vbtBlcMethodVesaEdpAux)
+    // 3. DP audio retrain link-rate change propagation + Maud/Naud recompute.
+    let retrainOk =
+        dpAudioNeedsLinkUpdate true true 540000 270000 &&
+        dpAudioNeedsLinkUpdate true true 270000 162000 &&
+        not (dpAudioNeedsLinkUpdate true true 270000 270000) && // unchanged
+        not (dpAudioNeedsLinkUpdate true true 270000 0) &&      // invalid live rate
+        not (dpAudioNeedsLinkUpdate false true 540000 270000) && // HDMI/DVI
+        not (dpAudioNeedsLinkUpdate true false 540000 270000)    // inactive audio slot
+    let struct (_, _, maud540, naud540) = dpAudioRegVals 0 0 48000 540000 true
+    let struct (_, _, maud270, naud270) = dpAudioRegVals 0 0 48000 270000 true
+    let struct (_, _, maud162, naud162) = dpAudioRegVals 0 0 48000 162000 true
+    let maudShiftOk =
+        naud540 = dpAudioNaudDefault && naud270 = dpAudioNaudDefault && naud162 = dpAudioNaudDefault &&
+        maud540 = 1491 && maud270 = 2983 && maud162 = 4971 &&
+        maud540 < maud270 && maud270 < maud162
+    pipeBcSeqOk && blcMethodOk && retrainOk && maudShiftOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -1377,4 +1430,5 @@ let main () =
     if result = 42 && not (checkGen9Wave9 ()) then result <- 470
     if result = 42 && not (checkGen9Wave10 ()) then result <- 480
     if result = 42 && not (checkGen9Wave11 ()) then result <- 490
+    if result = 42 && not (checkGen9Wave12 ()) then result <- 500
     result
