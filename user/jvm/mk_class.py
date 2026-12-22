@@ -11188,6 +11188,464 @@ def build_wave28_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave29_test() -> bytes:
+    """Wave 29: Integer/Long unsigned parsing, comparison, division, and remainder."""
+    cb = ClassBuilder("Wave29Test")
+
+    def s32(x: int) -> int:
+        x &= 0xFFFFFFFF
+        return x - 0x100000000 if x & 0x80000000 else x
+
+    def s64(x: int) -> int:
+        x &= 0xFFFFFFFFFFFFFFFF
+        return x - 0x10000000000000000 if x & 0x8000000000000000 else x
+
+    def assert_int_eq(c: CodeBuilder, expected: int, fail_lbl: str) -> None:
+        c.ldc_int(s32(expected))
+        c.branch(OP_IF_ICMPNE, fail_lbl)
+
+    def assert_long_eq(c: CodeBuilder, expected: int, fail_lbl: str) -> None:
+        c.ldc_long(s64(expected))
+        c.op(OP_LCMP)
+        c.branch(OP_IFNE, fail_lbl)
+
+    def catch_ex(c: CodeBuilder, idx: str, exc_cls: str, fail_lbl: str, emit_body, is_long: bool) -> None:
+        s_lbl = f"s_{idx}"
+        e_lbl = f"e_{idx}"
+        h_lbl = f"h_{idx}"
+        n_lbl = f"n_{idx}"
+        c.label(s_lbl)
+        emit_body()
+        c.op(OP_POP2 if is_long else OP_POP)
+        c.label(e_lbl)
+        c.branch(OP_GOTO, fail_lbl)
+        c.label(h_lbl)
+        c.op(OP_POP)
+        c.branch(OP_GOTO, n_lbl)
+        c.catch(s_lbl, e_lbl, h_lbl, exc_cls)
+        c.label(n_lbl)
+
+    int_min = -2147483648
+    int_max = 2147483647
+    u32_max = 0xFFFFFFFF
+    long_min = -9223372036854775808
+    long_max = 9223372036854775807
+    u64_max = 0xFFFFFFFFFFFFFFFF
+
+    # 1. intUnsignedParseTest()I -> 1
+    c = CodeBuilder(cb)
+    for text, expected in [
+        ("0", 0),
+        ("+0", 0),
+        ("1", 1),
+        ("42", 42),
+        ("000042", 42),
+        ("2147483647", int_max),
+        ("2147483648", int_min),
+        ("+2147483648", int_min),
+        ("4294967295", u32_max),
+        ("+4294967295", u32_max),
+        ("00000000000000000004294967295", u32_max),
+    ]:
+        c.ldc_str(text).invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;)I")
+        assert_int_eq(c, expected, "f29_ip")
+
+    for text, radix, expected in [
+        ("0", 2, 0),
+        ("+0", 2, 0),
+        ("0", 36, 0),
+        ("101010", 2, 42),
+        ("+101010", 2, 42),
+        ("1" * 32, 2, u32_max),
+        ("1" + "0" * 31, 2, int_min),
+        ("37777777777", 8, u32_max),
+        ("20000000000", 8, int_min),
+        ("fFfFfFfF", 16, u32_max),
+        ("+80000000", 16, int_min),
+        ("1z141z3", 36, u32_max),
+        ("+1Z141Z3", 36, u32_max),
+        ("00001Z141z3", 36, u32_max),
+        ("zik0zk", 36, int_min),
+    ]:
+        c.ldc_str(text).ldc_int(radix)
+        c.invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;I)I")
+        assert_int_eq(c, expected, "f29_ip")
+
+    # Round-trips across radices
+    for val in (0, 1, 42, int_max, int_min, -42, -1):
+        for r in (2, 8, 10, 16, 36):
+            c.ldc_int(val).ldc_int(r)
+            c.invokestatic("java/lang/Integer", "toUnsignedString", "(II)Ljava/lang/String;")
+            c.ldc_int(r)
+            c.invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;I)I")
+            assert_int_eq(c, val, "f29_ip")
+
+    # Helper to push "1\u0000" encoded as MUTF-8 (0x31 0xC0 0x80) at runtime without raw 0x00 in CP
+    def emit_one_nul(c: CodeBuilder) -> None:
+        c.ldc_str("1").iconst(0)
+        c.invokestatic("java/lang/String", "valueOf", "(C)Ljava/lang/String;")
+        c.invokevirtual("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;")
+
+    # Bad 1-arg parseUnsignedInt
+    for idx, text in enumerate([None, "", "+", "-", "-0", "-1", "4294967296", "+4294967296", "a", " 1", "1 ", "\x011"]):
+        def emit_i1(t=text):
+            if t is None:
+                c.op(OP_ACONST_NULL)
+            elif t == "\x011":
+                emit_one_nul(c)
+            else:
+                c.ldc_str(t)
+            c.invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;)I")
+        catch_ex(c, f"ui1_{idx}", "java/lang/NumberFormatException", "f29_ip", emit_i1, False)
+
+    # Bad 2-arg parseUnsignedInt
+    u32_bad = [
+        (None, 10),
+        ("", 10),
+        ("+", 10),
+        ("-", 10),
+        ("-0", 10),
+        ("-0", 16),
+        ("-1", 10),
+        ("-1", 2),
+        ("-2147483648", 10),
+        ("++1", 10),
+        ("+-1", 10),
+        ("-+1", 10),
+        (" 1", 10),
+        ("1 ", 10),
+        ("\t1", 10),
+        ("\x011", 10),
+        ("1_0", 10),
+        ("a", 10),
+        ("2", 2),
+        ("8", 8),
+        ("g", 16),
+        ("0", 1),
+        ("0", 0),
+        ("0", -10),
+        ("0", 37),
+        ("0", int_min),
+        ("0", int_max),
+        ("4294967296", 10),
+        ("+4294967296", 10),
+        ("100000000", 16),
+        ("1" + "0" * 32, 2),
+        ("40000000000", 8),
+        ("1z141z4", 36),
+        ("99999999999999999999", 10),
+    ]
+    for idx, (text, radix) in enumerate(u32_bad):
+        def emit_i2(t=text, r=radix):
+            if t is None:
+                c.op(OP_ACONST_NULL)
+            elif t == "\x011":
+                emit_one_nul(c)
+            else:
+                c.ldc_str(t)
+            c.ldc_int(r)
+            c.invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;I)I")
+        catch_ex(c, f"ui2_{idx}", "java/lang/NumberFormatException", "f29_ip", emit_i2, False)
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f29_ip").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intUnsignedParseTest", "()I", 4, 0, c)
+
+    # 2. intUnsignedOpsTest()I -> 1
+    c = CodeBuilder(cb)
+    i_vals = [0, 1, 42, int_max, int_min, -42, -2, -1]
+    for a in i_vals:
+        ua = a & 0xFFFFFFFF
+        for b in i_vals:
+            ub = b & 0xFFFFFFFF
+            want = -1 if ua < ub else (1 if ua > ub else 0)
+            c.ldc_int(a).ldc_int(b)
+            c.invokestatic("java/lang/Integer", "compareUnsigned", "(II)I")
+            assert_int_eq(c, want, "f29_io")
+
+    for a, b in [
+        (0, 1),
+        (42, 5),
+        (int_max, 1),
+        (int_max, 2),
+        (int_min, 1),
+        (int_min, 2),
+        (int_min, 3),
+        (int_min, -1),
+        (int_min, int_min),
+        (-2, -1),
+        (-1, 1),
+        (-1, 2),
+        (-1, 10),
+        (-1, int_max),
+        (-1, int_min),
+        (-1, -1),
+    ]:
+        ua = a & 0xFFFFFFFF
+        ub = b & 0xFFFFFFFF
+        q = ua // ub
+        rem = ua % ub
+        c.ldc_int(a).ldc_int(b)
+        c.invokestatic("java/lang/Integer", "divideUnsigned", "(II)I")
+        assert_int_eq(c, q, "f29_io")
+        c.ldc_int(a).ldc_int(b)
+        c.invokestatic("java/lang/Integer", "remainderUnsigned", "(II)I")
+        assert_int_eq(c, rem, "f29_io")
+
+    for idx, x in enumerate([0, 1, -1, int_min]):
+        def emit_id(v=x):
+            c.ldc_int(v).iconst(0).invokestatic("java/lang/Integer", "divideUnsigned", "(II)I")
+        catch_ex(c, f"id0_{idx}", "java/lang/ArithmeticException", "f29_io", emit_id, False)
+        def emit_ir(v=x):
+            c.ldc_int(v).iconst(0).invokestatic("java/lang/Integer", "remainderUnsigned", "(II)I")
+        catch_ex(c, f"ir0_{idx}", "java/lang/ArithmeticException", "f29_io", emit_ir, False)
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f29_io").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intUnsignedOpsTest", "()I", 4, 0, c)
+
+    # 3. longUnsignedParseTest()I -> 1
+    c = CodeBuilder(cb)
+    for text, expected in [
+        ("0", 0),
+        ("+0", 0),
+        ("1", 1),
+        ("42", 42),
+        ("000042", 42),
+        ("9223372036854775807", long_max),
+        ("9223372036854775808", long_min),
+        ("+9223372036854775808", long_min),
+        ("18446744073709551615", u64_max),
+        ("+18446744073709551615", u64_max),
+        ("000000000000000000018446744073709551615", u64_max),
+    ]:
+        c.ldc_str(text).invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;)J")
+        assert_long_eq(c, expected, "f29_lp")
+
+    for text, radix, expected in [
+        ("0", 2, 0),
+        ("+0", 2, 0),
+        ("0", 36, 0),
+        ("101010", 2, 42),
+        ("+101010", 2, 42),
+        ("1" * 64, 2, u64_max),
+        ("1" + "0" * 63, 2, long_min),
+        ("1777777777777777777777", 8, u64_max),
+        ("1000000000000000000000", 8, long_min),
+        ("fFfFfFfFfFfFfFfF", 16, u64_max),
+        ("+8000000000000000", 16, long_min),
+        ("3w5e11264sgsf", 36, u64_max),
+        ("+3W5E11264SGSF", 36, u64_max),
+        ("00003W5e11264sgsf", 36, u64_max),
+        ("1y2p0ij32e8e8", 36, long_min),
+    ]:
+        c.ldc_str(text).ldc_int(radix)
+        c.invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;I)J")
+        assert_long_eq(c, expected, "f29_lp")
+
+    # Round-trips across radices
+    for val in (0, 1, 42, long_max, long_min, -42, -1):
+        for r in (2, 8, 10, 16, 36):
+            c.ldc_long(val).ldc_int(r)
+            c.invokestatic("java/lang/Long", "toUnsignedString", "(JI)Ljava/lang/String;")
+            c.ldc_int(r)
+            c.invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;I)J")
+            assert_long_eq(c, val, "f29_lp")
+
+    # Bad 1-arg parseUnsignedLong
+    for idx, text in enumerate([None, "", "+", "-", "-0", "-1", "18446744073709551616", "+18446744073709551616", "a", " 1", "1 ", "\x011"]):
+        def emit_l1(t=text):
+            if t is None:
+                c.op(OP_ACONST_NULL)
+            elif t == "\x011":
+                emit_one_nul(c)
+            else:
+                c.ldc_str(t)
+            c.invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;)J")
+        catch_ex(c, f"ul1_{idx}", "java/lang/NumberFormatException", "f29_lp", emit_l1, True)
+
+    # Bad 2-arg parseUnsignedLong
+    u64_bad = [
+        (None, 10),
+        ("", 10),
+        ("+", 10),
+        ("-", 10),
+        ("-0", 10),
+        ("-0", 16),
+        ("-1", 10),
+        ("-1", 2),
+        ("-9223372036854775808", 10),
+        ("++1", 10),
+        ("+-1", 10),
+        ("-+1", 10),
+        (" 1", 10),
+        ("1 ", 10),
+        ("\t1", 10),
+        ("\x011", 10),
+        ("1_0", 10),
+        ("a", 10),
+        ("2", 2),
+        ("8", 8),
+        ("g", 16),
+        ("0", 1),
+        ("0", 0),
+        ("0", -10),
+        ("0", 37),
+        ("0", int_min),
+        ("0", int_max),
+        ("18446744073709551616", 10),
+        ("+18446744073709551616", 10),
+        ("10000000000000000", 16),
+        ("1" + "0" * 64, 2),
+        ("2000000000000000000000", 8),
+        ("3w5e11264sgsg", 36),
+        ("99999999999999999999999", 10),
+    ]
+    for idx, (text, radix) in enumerate(u64_bad):
+        def emit_l2(t=text, r=radix):
+            if t is None:
+                c.op(OP_ACONST_NULL)
+            elif t == "\x011":
+                emit_one_nul(c)
+            else:
+                c.ldc_str(t)
+            c.ldc_int(r)
+            c.invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;I)J")
+        catch_ex(c, f"ul2_{idx}", "java/lang/NumberFormatException", "f29_lp", emit_l2, True)
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f29_lp").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longUnsignedParseTest", "()I", 5, 0, c)
+
+    # 4. longUnsignedOpsTest()I -> 1
+    c = CodeBuilder(cb)
+    l_vals = [0, 1, 42, long_max, long_min, -42, -2, -1]
+    for a in l_vals:
+        ua = a & 0xFFFFFFFFFFFFFFFF
+        for b in l_vals:
+            ub = b & 0xFFFFFFFFFFFFFFFF
+            want = -1 if ua < ub else (1 if ua > ub else 0)
+            c.ldc_long(a).ldc_long(b)
+            c.invokestatic("java/lang/Long", "compareUnsigned", "(JJ)I")
+            assert_int_eq(c, want, "f29_lo")
+
+    for a, b in [
+        (0, 1),
+        (42, 5),
+        (long_max, 1),
+        (long_max, 2),
+        (long_min, 1),
+        (long_min, 2),
+        (long_min, 3),
+        (long_min, -1),
+        (long_min, long_min),
+        (-2, -1),
+        (-1, 1),
+        (-1, 2),
+        (-1, 10),
+        (-1, long_max),
+        (-1, long_min),
+        (-1, -1),
+    ]:
+        ua = a & 0xFFFFFFFFFFFFFFFF
+        ub = b & 0xFFFFFFFFFFFFFFFF
+        q = ua // ub
+        rem = ua % ub
+        c.ldc_long(a).ldc_long(b)
+        c.invokestatic("java/lang/Long", "divideUnsigned", "(JJ)J")
+        assert_long_eq(c, q, "f29_lo")
+        c.ldc_long(a).ldc_long(b)
+        c.invokestatic("java/lang/Long", "remainderUnsigned", "(JJ)J")
+        assert_long_eq(c, rem, "f29_lo")
+
+    for idx, x in enumerate([0, 1, -1, long_min]):
+        def emit_ld(v=x):
+            c.ldc_long(v).ldc_long(0).invokestatic("java/lang/Long", "divideUnsigned", "(JJ)J")
+        catch_ex(c, f"ld0_{idx}", "java/lang/ArithmeticException", "f29_lo", emit_ld, True)
+        def emit_lr(v=x):
+            c.ldc_long(v).ldc_long(0).invokestatic("java/lang/Long", "remainderUnsigned", "(JJ)J")
+        catch_ex(c, f"lr0_{idx}", "java/lang/ArithmeticException", "f29_lo", emit_lr, True)
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f29_lo").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longUnsignedOpsTest", "()I", 5, 0, c)
+
+    return cb.build()
+
+
+def build_wave29_malformed_ops() -> bytes:
+    """Malformed operand types and unknown-method checks for Wave 29 unsigned Integer/Long APIs."""
+    cb = ClassBuilder("Wave29BadOps")
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intParseUintOneIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intParseUintOneNonStr", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").ldc_str("10").invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intParseUintRadixBadRadix", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).iconst(2).invokestatic("java/lang/Integer", "compareUnsigned", "(II)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intCompareUintLongArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).ldc_long(2).invokestatic("java/lang/Integer", "divideUnsigned", "(II)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intDivideUintLongArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").iconst(2).invokestatic("java/lang/Integer", "remainderUnsigned", "(II)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intRemUintStrArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longParseUlongOneIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longParseUlongOneNonStr", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").ldc_str("10").invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;I)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longParseUlongRadixBadRadix", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).ldc_long(2).invokestatic("java/lang/Long", "compareUnsigned", "(JJ)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longCompareUintIntArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).iconst(2).invokestatic("java/lang/Long", "divideUnsigned", "(JJ)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longDivideUintIntArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").ldc_long(2).invokestatic("java/lang/Long", "remainderUnsigned", "(JJ)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longRemUintStrArg", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").iconst(0).iconst(1).iconst(10).invokestatic("java/lang/Integer", "parseUnsignedInt", "(Ljava/lang/String;III)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownIntParseUintSlice", "()V", 5, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").iconst(0).iconst(1).iconst(10).invokestatic("java/lang/Long", "parseUnsignedLong", "(Ljava/lang/String;III)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownLongParseUlongSlice", "()V", 5, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(4).iconst(2).invokestatic("java/lang/Integer", "divideUnsigned", "(II)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownIntDivUintBadRet", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(4).ldc_long(2).invokestatic("java/lang/Long", "divideUnsigned", "(JJ)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownLongDivUintBadRet", "()V", 5, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -11415,6 +11873,8 @@ def main() -> int:
         "Wave27BadOps": build_wave27_malformed_ops(),
         "Wave28Test": build_wave28_test(),
         "Wave28BadOps": build_wave28_malformed_ops(),
+        "Wave29Test": build_wave29_test(),
+        "Wave29BadOps": build_wave29_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }
