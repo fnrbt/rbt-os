@@ -278,10 +278,15 @@ let wfMsgAlloc (kind: int) (tailBytes: int) =
     let h = if kind < 0 || kind > 0xFFFF || tailBytes < 0 || tailBytes > wfMaxTail then 0 else bufAlloc (wfTail + tailBytes)
     if h > 0 then
         let a = bufAddrPtr h
-        kZero a (wfTail * 1<bytes>)
-        kWr64 a 0<bytes> (int64 (kind ||| ((wfTail + tailBytes) <<< 16)))
-        bufSetLen h (wfTail + tailBytes)
-    h
+        if kIsNull a then
+            bufRelease h
+            0
+        else
+            kZero a (wfTail * 1<bytes>)
+            kWr64 a 0<bytes> (int64 (kind ||| ((wfTail + tailBytes) <<< 16)))
+            bufSetLen h (wfTail + tailBytes)
+            h
+    else 0
 let wfKind (h: int) = int (kRd64 (bufAddrPtr h) 0<bytes>) &&& 0xFFFF
 let wfBody (h: int) : KPtr = kAdd (bufAddrPtr h) 8<bytes>
 let wfTailAddr (h: int) : KPtr = kAdd (bufAddrPtr h) (wfTail * 1<bytes>)
@@ -312,7 +317,10 @@ let wfSend (tx: SendEndpoint) (h: int) =
             0
         elif endpointTrySendTo tx serial h = 1 then 1
         else
-            bufCancelGrant h serial
+            bufReclaim h serial
+            if wfValid h then
+                wfZeroSecretTail h
+                bufRelease h
             0
 
 let wfTake (rx: RecvEndpoint) (h: int) =
@@ -350,11 +358,12 @@ let putMac (lo: int) (hi: int) =
         if i < 5 then putc 58
         i <- i + 1
 let putBytesStr (a: KPtr) (n: int) =
-    let mutable i = 0
-    while i < n do
-        let c = kRd8 a (i * 1<bytes>)
-        putc (if c >= 32 && c < 127 then c else 63)
-        i <- i + 1
+    if not (kIsNull a) && n > 0 then
+        let mutable i = 0
+        while i < n do
+            let c = kRd8 a (i * 1<bytes>)
+            putc (if c >= 32 && c < 127 then c else 63)
+            i <- i + 1
 
 // 32-bit signal values are represented as signed ints.
 let wfSx32 (v: int) = sx32 (int64 v)
@@ -445,4 +454,4 @@ let ieFind (p: KPtr) (len: int) (id: int) : KPtr =
     r
 
 let llcSnapOk (p: KPtr) =
-    if kRd8 p 0<bytes> = 0xAA && kRd8 p 1<bytes> = 0xAA && kRd8 p 2<bytes> = 3 && kRd8 p 3<bytes> = 0 && kRd8 p 4<bytes> = 0 && kRd8 p 5<bytes> = 0 then 1 else 0
+    if not (kIsNull p) && kRd8 p 0<bytes> = 0xAA && kRd8 p 1<bytes> = 0xAA && kRd8 p 2<bytes> = 3 && kRd8 p 3<bytes> = 0 && kRd8 p 4<bytes> = 0 && kRd8 p 5<bytes> = 0 then 1 else 0
