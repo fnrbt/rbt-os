@@ -1478,6 +1478,369 @@ static int test_w5_caps(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int check_detail_crash(const beam_vm_t *vm, const beam_term_t *buf, uint32_t words,
+                              beam_term_t reason, const char *tag_name,
+                              const char *mod_name, const char *fun_name, int64_t arity,
+                              beam_term_t *out_detail) {
+    uint32_t rar = 0U, dar = 0U;
+    beam_term_t r_pair = 0, r_tag = 0, r_detail = 0, r_trace = 0, r_top = 0;
+    if (beam_buf_tuple_arity(buf, words, reason, &rar) != BEAM_OK || rar != 2U) {
+        return 0;
+    }
+    if (beam_buf_tuple_elem(buf, words, reason, 0U, &r_pair) != BEAM_OK ||
+        beam_buf_tuple_arity(buf, words, r_pair, &dar) != BEAM_OK || dar != 2U ||
+        beam_buf_tuple_elem(buf, words, r_pair, 0U, &r_tag) != BEAM_OK ||
+        !atom_eq_cstr(vm, r_tag, tag_name) ||
+        beam_buf_tuple_elem(buf, words, r_pair, 1U, &r_detail) != BEAM_OK) {
+        return 0;
+    }
+    if (beam_buf_tuple_elem(buf, words, reason, 1U, &r_trace) != BEAM_OK ||
+        beam_buf_list_hd(buf, words, r_trace, &r_top) != BEAM_OK ||
+        !check_mfa_tuple(vm, buf, words, r_top, mod_name, fun_name, arity)) {
+        return 0;
+    }
+    if (out_detail != NULL) {
+        *out_detail = r_detail;
+    }
+    return 1;
+}
+
+static int find_code_chunk(uint8_t *img, size_t len, size_t *out_cstart, size_t *out_cend) {
+    size_t pos = 12U;
+    while (pos + 8U <= len) {
+        uint32_t clen = ((uint32_t)img[pos + 4U] << 24) | ((uint32_t)img[pos + 5U] << 16) |
+                        ((uint32_t)img[pos + 6U] << 8)  | (uint32_t)img[pos + 7U];
+        if (memcmp(img + pos, "Code", 4U) == 0) {
+            *out_cstart = pos + 8U + 20U;
+            *out_cend = pos + 8U + clen;
+            return 1;
+        }
+        pos += 8U + clen + ((4U - (clen & 3U)) & 3U);
+    }
+    return 0;
+}
+
+static int test_w6_maps(const uint8_t *beam, size_t len) {
+    host_alloc_ctx_t actx = { 0 };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = { 0 };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0, detail = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    /* 1. main/0: put_map_exact, has_map_fields, immutability, maps BIFs, GC survival */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w6_maps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn w6_maps:main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run w6_maps:main");
+    CHECK(reason == beam_make_atom(vm.a_normal), "w6_maps:main exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 434), "w6_maps:main returned {ok, 434}");
+    CHECK(vm.stats.gc_runs >= 2U, "w6_maps:main survived multiple GC cycles");
+    uint64_t gc_runs = vm.stats.gc_runs;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. badkey_exact/0: {{badkey, missing}, [{w6_maps, badkey_exact, 0} | ...]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badkey_exact", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badkey_exact");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badkey_exact");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badkey",
+                             "w6_maps", "badkey_exact", 0, &detail) &&
+          atom_eq_cstr(&vm, detail, "missing"),
+          "badkey_exact {{badkey, missing}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 3. badkey_exact_boxed/0: {{badkey, {no, 9}}, [{w6_maps, badkey_exact_boxed, 0} | ...]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badkey_exact_boxed", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn badkey_exact_boxed");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run badkey_exact_boxed");
+    uint32_t kar = 0U;
+    beam_term_t ke0 = 0, ke1 = 0;
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badkey",
+                             "w6_maps", "badkey_exact_boxed", 0, &detail) &&
+          beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, detail, &kar) == BEAM_OK && kar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, detail, 0U, &ke0) == BEAM_OK &&
+          atom_eq_cstr(&vm, ke0, "no") &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, detail, 1U, &ke1) == BEAM_OK &&
+          beam_term_tag(ke1) == BEAM_TT_INT && beam_get_int(ke1) == 9,
+          "badkey_exact_boxed {{badkey, {no, 9}}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 4. badmap_exact/0: {{badmap, 42}, [{w6_maps, badmap_exact, 0} | ...]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_exact", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badmap_exact");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badmap_exact");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w6_maps", "badmap_exact", 0, &detail) &&
+          beam_term_tag(detail) == BEAM_TT_INT && beam_get_int(detail) == 42,
+          "badmap_exact {{badmap, 42}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 5. badkey_get/0: {{badkey, nope}, [{w6_maps, badkey_get, 0} | ...]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badkey_get", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badkey_get");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badkey_get");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badkey",
+                             "w6_maps", "badkey_get", 0, &detail) &&
+          atom_eq_cstr(&vm, detail, "nope"),
+          "badkey_get {{badkey, nope}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 6. badmap_get/0: {{badmap, not_a_map}, Trace} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_get", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badmap_get");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badmap_get");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w6_maps", "badmap_get", 0, &detail) &&
+          atom_eq_cstr(&vm, detail, "not_a_map"),
+          "badmap_get {{badmap, not_a_map}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 7. badmap_is_key/0: {{badmap, {1, 2}}, Trace} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_is_key", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badmap_is_key");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badmap_is_key");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w6_maps", "badmap_is_key", 0, &detail) &&
+          beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, detail, &kar) == BEAM_OK && kar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, detail, 0U, &ke0) == BEAM_OK &&
+          beam_get_int(ke0) == 1 &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, detail, 1U, &ke1) == BEAM_OK &&
+          beam_get_int(ke1) == 2,
+          "badmap_is_key {{badmap, {1, 2}}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 8. badmap_put/0: {{badmap, 99}, Trace} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_put", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badmap_put");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badmap_put");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w6_maps", "badmap_put", 0, &detail) &&
+          beam_term_tag(detail) == BEAM_TT_INT && beam_get_int(detail) == 99,
+          "badmap_put {{badmap, 99}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 9. badmap_size/0: {{badmap, bad}, Trace} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_size", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badmap_size");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badmap_size");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w6_maps", "badmap_size", 0, &detail) &&
+          atom_eq_cstr(&vm, detail, "bad"),
+          "badmap_size {{badmap, bad}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 10. maps_unknown/0: fail closed with cap_denied */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "maps_unknown", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn maps_unknown");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run maps_unknown");
+    CHECK(reason == beam_make_atom(vm.a_cap_denied) && vm.stats.cap_denials == 1U,
+          "maps:unknown/0 denied with cap_denied");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 11. map_grow/0: survives dynamic arena growth (3p -> 4p) */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "map_grow", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn map_grow");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run map_grow");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 149) &&
+          vm.stats.heap_growths >= 1U && vm.stats.heap_shrinks == 1U,
+          "w6 map_grow survived arena growth and shrank on exit");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 12. put_gcbif3_gc/0: maps:put/3 via gc_bif3 with live=0 survives GC/growth */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w6_maps");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "put_gcbif3_gc", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn put_gcbif3_gc");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run put_gcbif3_gc");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 42) &&
+          vm.stats.gc_runs >= 1U,
+          "put_gcbif3_gc survived gc_bif3 live=0 path with GC");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 13. Negative IFF validator tests for put_map_exact (155) and has_map_fields (158) */
+    {
+        uint8_t *bad = (uint8_t *)malloc(len);
+        CHECK(bad != NULL, "alloc bad w6_maps copy");
+        static beam_module_t bad_mod;
+        size_t cstart = 0, cend = 0;
+
+        /* 13a. put_map_exact odd Z_LIST (6 -> 5) */
+        memcpy(bad, beam, len);
+        int patched = 0;
+        CHECK(find_code_chunk(bad, len, &cstart, &cend), "find Code chunk");
+        for (size_t i = cstart; i + 8U < cend; i++) {
+            if (bad[i] == BEAM_OP_PUT_MAP_EXACT && bad[i + 1U] == 0x0DU &&
+                bad[i + 2U] == 0x63U && bad[i + 6U] == 0x17U && bad[i + 7U] == 0x60U) {
+                bad[i + 7U] = 0x50U;
+                patched = 1;
+                break;
+            }
+        }
+        CHECK(patched == 1, "located put_map_exact Z_LIST(6)");
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_OPERAND,
+              "odd put_map_exact list rejected");
+
+        /* 13b. put_map_exact invalid Src tag (label F instead of Y/X/literal) */
+        memcpy(bad, beam, len);
+        patched = 0;
+        for (size_t i = cstart; i + 8U < cend; i++) {
+            if (bad[i] == BEAM_OP_PUT_MAP_EXACT && bad[i + 1U] == 0x0DU &&
+                bad[i + 2U] == 0x63U && bad[i + 6U] == 0x17U && bad[i + 7U] == 0x60U) {
+                bad[i + 3U] = 0x15U; /* F(1) in Src operand */
+                patched = 1;
+                break;
+            }
+        }
+        CHECK(patched == 1, "located put_map_exact Src operand");
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_OPERAND,
+              "invalid put_map_exact Src tag rejected");
+
+        /* 13c. put_map_exact invalid Dst tag (integer I instead of X/Y) */
+        memcpy(bad, beam, len);
+        patched = 0;
+        for (size_t i = cstart; i + 8U < cend; i++) {
+            if (bad[i] == BEAM_OP_PUT_MAP_EXACT && bad[i + 1U] == 0x0DU &&
+                bad[i + 2U] == 0x63U && bad[i + 6U] == 0x17U && bad[i + 7U] == 0x60U) {
+                bad[i + 4U] = 0x11U; /* I(1) in Dst operand */
+                patched = 1;
+                break;
+            }
+        }
+        CHECK(patched == 1, "located put_map_exact Dst operand");
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_OPERAND,
+              "invalid put_map_exact Dst tag rejected");
+
+        /* 13d. put_map_exact invalid Live tag (X reg instead of U) */
+        memcpy(bad, beam, len);
+        patched = 0;
+        for (size_t i = cstart; i + 8U < cend; i++) {
+            if (bad[i] == BEAM_OP_PUT_MAP_EXACT && bad[i + 1U] == 0x0DU &&
+                bad[i + 2U] == 0x63U && bad[i + 6U] == 0x17U && bad[i + 7U] == 0x60U) {
+                bad[i + 5U] = 0x13U; /* X(1) in Live operand */
+                patched = 1;
+                break;
+            }
+        }
+        CHECK(patched == 1, "located put_map_exact Live operand");
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_OPERAND,
+              "invalid put_map_exact Live tag rejected");
+
+        /* 13e. put_map_exact out-of-range Fail label (99 -> 255) */
+        memcpy(bad, beam, len);
+        patched = 0;
+        for (size_t i = cstart; i + 8U < cend; i++) {
+            if (bad[i] == BEAM_OP_PUT_MAP_EXACT && bad[i + 1U] == 0x0DU &&
+                bad[i + 2U] == 0x63U && bad[i + 6U] == 0x17U && bad[i + 7U] == 0x60U) {
+                bad[i + 2U] = 0xFFU; /* F(255) > lbl_count */
+                patched = 1;
+                break;
+            }
+        }
+        CHECK(patched == 1, "located put_map_exact Fail=99");
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_LABEL,
+              "out-of-range put_map_exact Fail label rejected");
+
+        /* 13f. has_map_fields out-of-range Fail label (99 -> 255) */
+        memcpy(bad, beam, len);
+        patched = 0;
+        for (size_t i = cstart; i + 5U < cend; i++) {
+            /* has_map_fields(99, Y(0), [a, {k,1}]): F(99) is 2 bytes: 0x0D 0x63 */
+            if (bad[i] == BEAM_OP_HAS_MAP_FIELDS && bad[i + 1U] == 0x0DU && bad[i + 2U] == 0x63U) {
+                bad[i + 2U] = 0xFFU; /* F(255) > lbl_count */
+                patched = 1;
+                break;
+            }
+        }
+        CHECK(patched == 1, "located has_map_fields Fail=99");
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_LABEL,
+              "out-of-range has_map_fields Fail label rejected");
+
+        /* 13g. has_map_fields with Fail=0 rejected */
+        memcpy(bad, beam, len);
+        patched = 0;
+        for (size_t i = cstart; i + 5U < cend; i++) {
+            if (bad[i] == BEAM_OP_HAS_MAP_FIELDS && bad[i + 1U] == 0x0DU && bad[i + 2U] == 0x63U) {
+                bad[i + 2U] = 0x00U; /* F(0) invalid for has_map_fields */
+                patched = 1;
+                break;
+            }
+        }
+        CHECK(patched == 1, "located has_map_fields Fail=99 for zero patch");
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_LABEL,
+              "has_map_fields Fail=0 rejected");
+
+        /* 13h. has_map_fields with empty Z_LIST (2 -> 0) rejected */
+        memcpy(bad, beam, len);
+        patched = 0;
+        for (size_t i = cstart; i + 6U < cend; i++) {
+            if (bad[i] == BEAM_OP_HAS_MAP_FIELDS && bad[i + 1U] == 0x0DU &&
+                bad[i + 4U] == 0x17U && bad[i + 5U] == 0x20U) {
+                bad[i + 5U] = 0x00U; /* Z_LIST count 2 -> 0 */
+                patched = 1;
+                break;
+            }
+        }
+        CHECK(patched == 1, "located has_map_fields Z_LIST(2)");
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_OPERAND,
+              "empty has_map_fields key list rejected");
+
+        /* 13i. has_map_fields with invalid key operand (F tag in key list) rejected */
+        memcpy(bad, beam, len);
+        patched = 0;
+        for (size_t i = cstart; i + 7U < cend; i++) {
+            if (bad[i] == BEAM_OP_HAS_MAP_FIELDS && bad[i + 1U] == 0x0DU &&
+                bad[i + 4U] == 0x17U && bad[i + 5U] == 0x20U) {
+                bad[i + 6U] = 0x15U; /* F(1) in key list */
+                patched = 1;
+                break;
+            }
+        }
+        CHECK(patched == 1, "located has_map_fields key operand");
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_OPERAND,
+              "invalid has_map_fields key tag rejected");
+
+        free(bad);
+    }
+
+    printf("PASS: test_w6_maps (put_map_exact, has_map_fields, maps:{get,is_key,put,size}, badkey/badmap, GC=%llu, grow, IFF)\n",
+           (unsigned long long)gc_runs);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -1487,7 +1850,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
-    size_t wm_len = 0, wc_len = 0;
+    size_t wm_len = 0, wc_len = 0, w6m_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -1517,11 +1880,13 @@ int main(int argc, char **argv) {
     uint8_t *wm = load_file(path, &wm_len);
     snprintf(path, sizeof(path), "%s/w5_caps.beam", argv[1]);
     uint8_t *wc = load_file(path, &wc_len);
+    snprintf(path, sizeof(path), "%s/w6_maps.beam", argv[1]);
+    uint8_t *w6m = load_file(path, &w6m_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m);
         return 2;
     }
 
@@ -1539,6 +1904,7 @@ int main(int argc, char **argv) {
     (void)test_w4_arena_grow(wg, wg_len);
     (void)test_w5_maps(wm, wm_len);
     (void)test_w5_caps(wc, wc_len);
+    (void)test_w6_maps(w6m, w6m_len);
 
     free(pp);
     free(sr);
@@ -1554,6 +1920,7 @@ int main(int argc, char **argv) {
     free(wg);
     free(wm);
     free(wc);
+    free(w6m);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);

@@ -171,8 +171,10 @@ typedef enum beam_err {
 #define BEAM_OP_GC_BIF3             152U
 #define BEAM_OP_IS_FUNCTION2        153U
 #define BEAM_OP_PUT_MAP_ASSOC       154U
+#define BEAM_OP_PUT_MAP_EXACT       155U
 #define BEAM_OP_IS_MAP              156U
 #define BEAM_OP_GET_MAP_ELEMENTS    157U
+#define BEAM_OP_HAS_MAP_FIELDS      158U
 #define BEAM_OP_GET_HD              162U
 #define BEAM_OP_GET_TL              163U
 #define BEAM_OP_PUT_TUPLE2          164U
@@ -565,6 +567,7 @@ typedef struct beam_vm {
     uint32_t a_badarith;
     uint32_t a_badarity;
     uint32_t a_badfun;
+    uint32_t a_badkey;
     uint32_t a_badmap;
     uint32_t a_badmatch;
     uint32_t a_if_clause;
@@ -582,6 +585,11 @@ typedef struct beam_vm {
     uint32_t a_process;
     uint32_t a_trap_exit;
     uint32_t a_erlang;
+    uint32_t a_maps;
+    uint32_t a_get;
+    uint32_t a_is_key;
+    uint32_t a_put;
+    uint32_t a_size;
     uint32_t a_rbt_cap;
     uint32_t a_clock_ns;
     uint32_t a_random;
