@@ -1792,6 +1792,369 @@ let private testMt7922RestartFwReapsRx0DuringReload () =
     check "mt7922-restart-fw-reaps-rx0" (bugReproOk && reloadOk && failCleanupOk && not dmaEnabledAfterFail && dropped && semReplied)
         $"repro={bugReproOk} reload={reloadOk} failClean={failCleanupOk} dmaOff={not dmaEnabledAfterFail} dropped={dropped} sem={semReplied} protoErr={dev.Firmware.ProtocolErrors}"
 
+let private testIwlFailInitCmdControl (tmp: string) =
+    // 1. Non-FH (CC / AX200): INIT_EXTENDED_CFG_CMD (Grp.SYSTEM 0x03)
+    let ccPath = Path.Combine(tmp, "syn-cc-fail-init.ucode")
+    writeSyntheticUcode ccPath false true
+    let clock = TestClock()
+    let dma = MemDma(0x80000)
+    let host, _ = mkIwlHost dma
+    let opts = { WifiOptions.defaults with DeviceId = 0x2723; Firmware = ccPath }
+    let dev = WifiDevice(opts, host, clock, Some [| 0x02uy; 0x00uy; 0x27uy; 0x23uy; 0x00uy; 0x02uy |])
+    dev.Trans.ConfigureRxQueue(0, 0x2000UL, 0x3000UL, 0x4000UL, 16)
+    for i in 0 .. 15 do Le.put64 dma.Mem (0x2000 + i * 8) (uint64 (0x10000 + i * 4096))
+    dev.Trans.RxQueue(0).Widx <- 15
+    let initCfg = LeWriter().U32(2u).ToArray()
+    let ctlUnknown = dev.Control "fail-init-cmd bogus"
+    let ctlArm = dev.Control "fail-init-cmd"
+    let armed1 = dev.Fw.FailInitCmd && dev.Fw.FailInitCmdCount = 1
+    let ctlDisarm = dev.Control "fail-init-cmd off"
+    let disarmed = not dev.Fw.FailInitCmd && dev.Fw.FailInitCmdCount = 0
+    // Without fault armed, INIT_EXTENDED_CFG_CMD responds normally
+    let c0 = dev.Trans.RxQueue(0).Closed
+    dev.Fw.HostCommand Grp.SYSTEM 0x03 1 1 initCfg
+    let baselineOk = dev.Trans.RxQueue(0).Closed = c0 + 1
+    // Arm one-shot via "fail-init-cmd on", confirm it survives fw.Stop(), drops once, then responds
+    let ctlArmOn = dev.Control "fail-init-cmd on"
+    dev.Fw.Stop()
+    let survivedStop = dev.Fw.FailInitCmd && dev.Fw.FailInitCmdCount = 1
+    let c1 = dev.Trans.RxQueue(0).Closed
+    dev.Fw.HostCommand Grp.SYSTEM 0x03 1 2 initCfg
+    let droppedOnce = dev.Trans.RxQueue(0).Closed = c1 && not dev.Fw.FailInitCmd
+    dev.Fw.HostCommand Grp.SYSTEM 0x03 1 3 initCfg
+    let recovered = dev.Trans.RxQueue(0).Closed = c1 + 1
+    // Invalid counts rejected & preserve existing count; :0 disarms
+    let bad1 = dev.Control "fail-init-cmd:"
+    let bad2 = dev.Control "fail-init-cmd:-1"
+    let bad3 = dev.Control "fail-init-cmd:abc"
+    let bad4 = dev.Control "fail-init-cmd:+2"
+    let bad5 = dev.Control "fail-init-cmd:999999999999"
+    let bad6 = dev.Control "fail-init-cmd:2 extra"
+    let badAllRejected = bad1 = 1 && bad2 = 1 && bad3 = 1 && bad4 = 1 && bad5 = 1 && bad6 = 1 && dev.Fw.FailInitCmdCount = 0
+    let cArm2 = dev.Control "fail-init-cmd:2"
+    let badPreserves = dev.Control "fail-init-cmd:-5" = 1 && dev.Fw.FailInitCmdCount = 2
+    let cDisarm0 = dev.Control "fail-init-cmd:0"
+    let disarm0Ok = cArm2 = 0 && badPreserves && cDisarm0 = 0 && dev.Fw.FailInitCmdCount = 0 && not dev.Fw.FailInitCmd
+    // Arm 2 on non-FH: drops twice, succeeds on 3rd
+    let rArm2 = dev.Control "fail-init-cmd:2"
+    let c2 = dev.Trans.RxQueue(0).Closed
+    dev.Fw.HostCommand Grp.SYSTEM 0x03 1 10 initCfg
+    let n2d1 = dev.Trans.RxQueue(0).Closed = c2 && dev.Fw.FailInitCmdCount = 1
+    dev.Fw.HostCommand Grp.SYSTEM 0x03 1 11 initCfg
+    let n2d2 = dev.Trans.RxQueue(0).Closed = c2 && dev.Fw.FailInitCmdCount = 0
+    dev.Fw.HostCommand Grp.SYSTEM 0x03 1 12 initCfg
+    let nonFhOk =
+        ctlUnknown = 1 && ctlArm = 0 && armed1 && ctlDisarm = 0 && disarmed &&
+        baselineOk && ctlArmOn = 0 && survivedStop && droppedOnce && recovered &&
+        badAllRejected && disarm0Ok && rArm2 = 0 && n2d1 && n2d2 &&
+        dev.Trans.RxQueue(0).Closed = c2 + 1 && dev.Passed
+    // 2. FH (8260 / API 36): drops PHY_CONFIGURATION_CMD (Grp.LEGACY 0x6a), NOT INIT_EXTENDED_CFG_CMD
+    let fhPath = Path.Combine(tmp, "syn-fh-fail-init.ucode")
+    writeSyntheticUcode fhPath true false
+    let fhClock = TestClock()
+    let fhDma = MemDma(0x80000)
+    let fhHost, _ = mkIwlHost fhDma
+    let fhOpts = { WifiOptions.defaults with DeviceId = 0x24F3; Firmware = fhPath }
+    let fhDev = WifiDevice(fhOpts, fhHost, fhClock, Some [| 0x02uy; 0x00uy; 0x24uy; 0xf3uy; 0x00uy; 0x02uy |])
+    let rxFree, rxStts, rbBase = 0x2000, 0x3000, 0x10000
+    for i in 0 .. 15 do Le.put32 fhDma.Mem (rxFree + i * 4) (uint32 ((rbBase + i * 4096) >>> 8))
+    fhDev.Trans.Write32(0x1bc4, uint32 (rxFree >>> 8))
+    fhDev.Trans.Write32(0x1bc0, uint32 (rxStts >>> 4))
+    fhDev.Trans.Write32(0x1c00, 0x80401114u)
+    fhDev.Trans.Write32(0x1bc8, 12u)
+    let phyCfg = Array.zeroCreate<byte> 12
+    let fhArm3 = fhDev.Control "fail-init-cmd:3"
+    // INIT_EXTENDED_CFG_CMD must NOT consume fail-init-cmd on FH
+    let fhC0 = fhDev.Trans.RxQueue(0).Closed
+    fhDev.Fw.HostCommand Grp.SYSTEM 0x03 1 1 initCfg
+    let fhIgnoresSysInit = fhDev.Trans.RxQueue(0).Closed = fhC0 + 1 && fhDev.Fw.FailInitCmdCount = 3
+    let fhC1 = fhDev.Trans.RxQueue(0).Closed
+    fhDev.Fw.HostCommand Grp.LEGACY 0x6a 1 2 phyCfg
+    fhDev.Fw.HostCommand Grp.LEGACY 0x6a 1 3 phyCfg
+    let fhMid = fhDev.Trans.RxQueue(0).Closed = fhC1 && fhDev.Fw.FailInitCmdCount = 1
+    fhDev.Fw.HostCommand Grp.LEGACY 0x6a 1 4 phyCfg
+    let fhAfter3 = fhDev.Trans.RxQueue(0).Closed = fhC1 && fhDev.Fw.FailInitCmdCount = 0
+    fhDev.Fw.HostCommand Grp.LEGACY 0x6a 1 5 phyCfg
+    let fhOk =
+        fhArm3 = 0 && fhIgnoresSysInit && fhMid && fhAfter3 &&
+        fhDev.Trans.RxQueue(0).Closed = fhC1 + 5 && fhDev.Passed
+    check "iwl-fail-init-cmd-ctl" (nonFhOk && fhOk)
+        $"nonFh={nonFhOk} fh={fhOk} (arm={fhArm3},ign={fhIgnoresSysInit},mid={fhMid},a3={fhAfter3},closed={fhDev.Trans.RxQueue(0).Closed - fhC1}) errs=({dev.Errors},{fhDev.Errors})"
+
+let private testWpaForgedM3Hardening () =
+    // Deterministic mirror of os/wpa.fs wpOnEapol + wpOnM3 (Wave 8 forged-M3 hardening):
+    // forged M3 with newer replay counter & bad MIC or wrong ANonce is silently dropped
+    // without tearing down the active valid handshake or advancing wpReplay.
+    let keyInfoInstall = 0x1000
+    let keyInfoMic = 0x0100
+    let keyInfoPairwise = 0x0008
+    let aNonce = Array.init 32 (fun i -> byte (0xA0 + i))
+    let badNonce = Array.init 32 (fun i -> byte (0xB0 + i))
+    let apRsne = [| 0x30uy; 0x14uy; 0x01uy; 0x00uy |]
+    let mutable ptkOk = 1
+    let mutable done' = 0
+    let mutable lastReplay = 10UL
+    let mutable finished = ResizeArray<int>()
+    let mutable txM4 = 0
+    let mutable installedKeys = 0
+    let onEapol (replay: uint64) (nonce: byte[]) (info: int) (micValid: bool) (unwrapOk: bool) (rsne: byte[]) =
+        let newer = replay > lastReplay
+        let same = replay = lastReplay
+        let pairwise = info &&& keyInfoPairwise <> 0
+        let mic = info &&& keyInfoMic <> 0
+        let install = info &&& keyInfoInstall <> 0
+        if mic && ptkOk = 1 && install then
+            if pairwise && done' = 0 && newer then
+                // Hardened wpOnM3: silently drop bad ANonce / bad MIC
+                if nonce = aNonce && micValid then
+                    if not unwrapOk || rsne <> apRsne then
+                        done' <- 1
+                        finished.Add 3
+                    else
+                        lastReplay <- replay
+                        txM4 <- txM4 + 1
+                        installedKeys <- installedKeys + 1
+                        done' <- 1
+                        finished.Add 0
+            elif pairwise && done' = 1 && (same || newer) && micValid && nonce = aNonce then
+                lastReplay <- replay
+                txM4 <- txM4 + 1
+    let m3Info = keyInfoPairwise ||| keyInfoMic ||| keyInfoInstall
+    // 1. Forged M3 with newer replay counter (15 > 10) and bad MIC -> silently dropped
+    onEapol 15UL aNonce m3Info false true apRsne
+    let afterBadMic = done' = 0 && lastReplay = 10UL && finished.Count = 0 && txM4 = 0 && installedKeys = 0
+    // 2. Forged M3 with newer replay counter (16 > 10) and wrong ANonce -> silently dropped
+    onEapol 16UL badNonce m3Info true true apRsne
+    let afterBadNonce = done' = 0 && lastReplay = 10UL && finished.Count = 0 && txM4 = 0 && installedKeys = 0
+    // 3. Valid AP M3 with replay counter 11 (> 10, even < forged 15) completes cleanly
+    onEapol 11UL aNonce m3Info true true apRsne
+    let afterValidM3 = done' = 1 && lastReplay = 11UL && finished.Count = 1 && finished.[0] = 0 && txM4 = 1 && installedKeys = 1
+    // 4. Post-completion forged M3 retry with newer replay and bad MIC -> silently dropped
+    onEapol 20UL aNonce m3Info false true apRsne
+    let afterPostForged = done' = 1 && lastReplay = 11UL && finished.Count = 1 && txM4 = 1 && installedKeys = 1
+    // 5. Post-completion valid M3 retry re-sends M4 without reinstalling keys
+    onEapol 11UL aNonce m3Info true true apRsne
+    let afterValidRetry = done' = 1 && lastReplay = 11UL && finished.Count = 1 && txM4 = 2 && installedKeys = 1
+    // 6. Authentic M3 (valid MIC + ANonce) with RSNE mismatch still aborts with status 3
+    ptkOk <- 1; done' <- 0; lastReplay <- 10UL; finished.Clear(); txM4 <- 0; installedKeys <- 0
+    onEapol 11UL aNonce m3Info true true [| 0x30uy; 0x14uy; 0x02uy; 0x00uy |]
+    let rsneAbort = done' = 1 && finished.Count = 1 && finished.[0] = 3 && installedKeys = 0 && lastReplay = 10UL
+    check "wpa-forged-m3-bad-mic-drop"
+        (afterBadMic && afterBadNonce && afterValidM3 && afterPostForged && afterValidRetry && rsneAbort)
+        $"badMic={afterBadMic} badNonce={afterBadNonce} valid={afterValidM3} postForged={afterPostForged} retry={afterValidRetry} rsneAbort={rsneAbort}"
+
+let private testWpaSaeForgedCommitConfirmAndAntiClog () =
+    // Deterministic mirror of os/wpa.fs wpOnSae / wpOnAntiClog / wpOnPeerCommit / wpOnPeerConfirm
+    // driven by real P-256 SAE math from FakeWifi.Air.SaeCore / SaeInstance.
+    let runSae (h2e: bool) =
+        let ssid = Text.Encoding.UTF8.GetBytes "fsc-wpa3"
+        let pw = Text.Encoding.UTF8.GetBytes "fsc-passphrase"
+        let ownMac = [| 0x02uy; 0x00uy; 0x00uy; 0x00uy; 0x01uy; 0x01uy |]
+        let apMac = [| 0x02uy; 0x00uy; 0x00uy; 0x00uy; 0x01uy; 0x02uy |]
+        let pwe =
+            if h2e then SaeCore.pweH2E (SaeCore.pt ssid pw [||]) ownMac apMac
+            else SaeCore.pweHnP pw ownMac apMac
+        let sta = SaeInstance(pwe, h2e)
+        let ap = SaeInstance(pwe, h2e)
+        let mutable saeState = 1
+        let mutable antiClog = 0
+        let tx = ResizeArray<int * int * byte[]>()
+        let doneEvents = ResizeArray<int>()
+        let ownScalar = P256.toBytes sta.Scalar 32
+        let ownElem = P256.encode sta.Element
+        let maxAntiClog = 2
+        let onAntiClog (p: byte[]) =
+            if antiClog < maxAntiClog && p.Length > 2 && Le.u16 p 0 = 19 then
+                if h2e then
+                    if p.Length >= 6 && p.[2] = 255uy && p.[4] = 93uy && int p.[3] >= 2 && 4 + int p.[3] = p.Length && 98 + 2 + int p.[3] <= 512 then
+                        antiClog <- antiClog + 1
+                        tx.Add(1, 126, Array.concat [ [| 19uy; 0uy |]; ownScalar; ownElem; p.[2..] ])
+                else
+                    let tlen = p.Length - 2
+                    if tlen <= 256 then
+                        antiClog <- antiClog + 1
+                        tx.Add(1, 0, Array.concat [ [| 19uy; 0uy |]; p.[2..]; ownScalar; ownElem ])
+        let onPeerCommit (p: byte[]) =
+            if p.Length >= 98 && Le.u16 p 0 = 19 then
+                let off = if h2e then 2 else p.Length - 96
+                let ps = p.[off .. off + 31]
+                let pe = p.[off + 32 .. off + 95]
+                if sta.PeerCommit(ps, pe) then
+                    saeState <- 2
+                    tx.Add(2, 0, Array.append [| byte sta.SendConfirm; byte (sta.SendConfirm >>> 8) |] (sta.OwnConfirm()))
+        let onPeerConfirm (p: byte[]) =
+            if p.Length >= 34 then
+                let sc = Le.u16 p 0
+                if sc > 0 && sta.CheckPeerConfirm(sc, p.[2..33]) then
+                    saeState <- 3
+                    doneEvents.Add 0
+        let onSae (seq: int) (status: int) (p: byte[]) =
+            if status = 76 then
+                if seq = 1 && saeState = 1 then onAntiClog p
+            elif status <> 0 && status <> 126 then
+                if (seq = 1 && saeState = 1) || (seq = 2 && saeState = 2) then
+                    doneEvents.Add status
+            else
+                let commitStatus = if h2e then 126 else 0
+                if seq = 1 && saeState = 1 && status = commitStatus then onPeerCommit p
+                elif seq = 2 && saeState = 2 && status = 0 then onPeerConfirm p
+        let commitStatus = if h2e then 126 else 0
+        // 1. Invalid anti-clogging requests silently dropped
+        onSae 1 76 [| 20uy; 0uy; 1uy; 2uy |]       // wrong group
+        onSae 1 76 [| 19uy; 0uy |]                   // empty token
+        onSae 2 76 [| 19uy; 0uy; 1uy; 2uy |]       // wrong seq
+        if h2e then
+            onSae 1 76 [| 19uy; 0uy; 254uy; 4uy; 93uy; 1uy; 2uy; 3uy |] // wrong EID
+            onSae 1 76 [| 19uy; 0uy; 255uy; 4uy; 92uy; 1uy; 2uy; 3uy |] // wrong ext ID
+            onSae 1 76 [| 19uy; 0uy; 255uy; 5uy; 93uy; 1uy; 2uy; 3uy |] // length mismatch
+        else
+            onSae 1 76 (Array.concat [ [| 19uy; 0uy |]; Array.create 257 0x5Auy ]) // oversized token
+        let invalidAntiClogDropped = antiClog = 0 && saeState = 1 && tx.Count = 0 && doneEvents.Count = 0
+        // 2. Valid anti-clogging retries up to bound (2), then 3rd is silently dropped
+        let tok1 = Array.init 16 (fun i -> byte (0x10 + i))
+        let tok2 = Array.init 16 (fun i -> byte (0x20 + i))
+        let mkAntiClog (tok: byte[]) =
+            if h2e then Array.concat [ [| 19uy; 0uy; 255uy; byte (1 + tok.Length); 93uy |]; tok ]
+            else Array.concat [ [| 19uy; 0uy |]; tok ]
+        onSae 1 76 (mkAntiClog tok1)
+        let retry1Ok =
+            tx.Count = 1 && antiClog = 1 && saeState = 1 &&
+            (let s, st, body = tx.[0] in
+             s = 1 && st = commitStatus &&
+             (if h2e then
+                 body.Length = 98 + 3 + tok1.Length &&
+                 body.[2..33] = ownScalar && body.[34..97] = ownElem &&
+                 body.[98] = 255uy && body.[99] = byte (1 + tok1.Length) && body.[100] = 93uy && body.[101..] = tok1
+              else
+                 body.Length = 98 + tok1.Length &&
+                 body.[2 .. 1 + tok1.Length] = tok1 &&
+                 body.[2 + tok1.Length .. 33 + tok1.Length] = ownScalar &&
+                 body.[34 + tok1.Length ..] = ownElem))
+        onSae 1 76 (mkAntiClog tok2)
+        onSae 1 76 (mkAntiClog tok1) // 3rd exceeds bound
+        let retryBounded = antiClog = 2 && tx.Count = 2 && saeState = 1 && doneEvents.Count = 0
+        // 3. Forged peer commits silently dropped without tearing down handshake
+        onSae 1 commitStatus (Array.zeroCreate 97)                      // short
+        onSae 1 commitStatus (Array.concat [ [| 20uy; 0uy |]; Array.zeroCreate 96 ]) // wrong group
+        onSae 1 (if h2e then 0 else 126) ap.CommitBody                  // wrong H2E/HnP status
+        onSae 1 commitStatus (Array.concat [ [| 19uy; 0uy |]; ownScalar; ownElem ]) // reflection
+        onSae 1 commitStatus (Array.concat [ [| 19uy; 0uy |]; P256.toBytes (bigint 2) 32; Array.create 64 1uy ]) // off-curve
+        onSae 1 commitStatus (Array.concat [ [| 19uy; 0uy |]; Array.zeroCreate 32; ownElem ]) // zero scalar
+        onSae 2 0 (Array.create 34 0x42uy)                              // confirm before commit
+        let forgedCommitsDropped = saeState = 1 && tx.Count = 2 && doneEvents.Count = 0 && isNull sta.Kck
+        // 4. Valid AP commit (with trailing ext IE on H2E) advances to SaeState=2
+        let apCommit =
+            if h2e then Array.concat [ ap.CommitBody; [| 255uy; 3uy; 92uy; 19uy; 0uy |] ]
+            else ap.CommitBody
+        ignore (ap.PeerCommit(ownScalar, ownElem))
+        onSae 1 commitStatus apCommit
+        let validCommitOk = saeState = 2 && tx.Count = 3 && doneEvents.Count = 0 && sta.Kck = ap.Kck && sta.Pmk = ap.Pmk
+        // 5. Forged confirms & late anti-clogging in SaeState=2 silently dropped
+        onSae 1 76 (mkAntiClog tok1)                                    // late anti-clogging
+        onSae 2 0 (Array.zeroCreate 33)                                 // short confirm
+        onSae 2 0 (Array.concat [ [| 0uy; 0uy |]; ap.OwnConfirm() ])    // send-confirm = 0
+        onSae 2 126 (Array.append [| 1uy; 0uy |] (ap.OwnConfirm()))     // wrong status
+        let badHash = ap.OwnConfirm() |> Array.copy
+        badHash.[0] <- badHash.[0] ^^^ 0xFFuy
+        onSae 2 0 (Array.append [| 1uy; 0uy |] badHash)                 // bad confirm HMAC
+        let forgedConfirmsDropped = saeState = 2 && tx.Count = 3 && doneEvents.Count = 0
+        // 6. Valid AP confirm completes SAE handshake cleanly
+        onSae 2 0 (Array.append [| 1uy; 0uy |] (ap.OwnConfirm()))
+        let validConfirmOk = saeState = 3 && doneEvents.Count = 1 && doneEvents.[0] = 0
+        invalidAntiClogDropped && retry1Ok && retryBounded && forgedCommitsDropped && validCommitOk && forgedConfirmsDropped && validConfirmOk
+    let hnpOk = runSae false
+    let h2eOk = runSae true
+    check "wpa-sae-forged-and-anticlog" (hnpOk && h2eOk) $"hnp={hnpOk} h2e={h2eOk}"
+
+let private testMt7922DmaInitResetsDrxPtr () =
+    // Deterministic reproduction + fix verification for live vst mt7922_quarantine_test.sh:
+    // after WFSYS reset, rx[0].Didx remains non-zero until mtDmaInit writes mtRstDrx (0xd4280) = -1
+    // BEFORE mtRxRingInit/mtRxRingReinit programs CIDX = n - 1.
+    let clock = TestClock()
+    let dma = MemDma(0x100000)
+    let logs = ResizeArray<string>()
+    let host =
+        { new IMtHost with
+            member _.DmaRead(a, b, o, l) = dma.Read(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = dma.Write(a, b, o, l)
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let dev = MtDevice({ FakeWifi.Mt7922.MtOptions.defaults with Env = "" }, host, clock, Some [| 0x02uy; 0x00uy; 0x79uy; 0x22uy; 0x00uy; 0x01uy |])
+    let barRd (off: uint64) =
+        let buf = Array.zeroCreate<byte> 4
+        dev.BarRead(0, off, buf, 4)
+        Le.u32 buf 0
+    let barWr (off: uint64) (v: uint32) =
+        let buf = Array.zeroCreate<byte> 4
+        Le.put32 buf 0 v
+        dev.BarWrite(0, off, buf, 4)
+    let setupRxRing (ring: int) (descBase: int) (bufBase: int) (count: int) =
+        for i in 0 .. count - 1 do
+            let d = descBase + i * 16
+            Le.put32 dma.Mem d (uint32 (bufBase + i * 2048))
+            Le.put32 dma.Mem (d + 4) (2048u <<< 16)
+            Le.put32 dma.Mem (d + 8) 0u
+            Le.put32 dma.Mem (d + 12) 0u
+        let reg = uint64 (0xd4500 + 0x10 * ring)
+        barWr reg (uint32 descBase)
+        barWr (reg + 4UL) (uint32 count)
+        barWr (reg + 8UL) (uint32 (count - 1))
+    let mkLegacy (cid: int) (setQ: int) (seq: int) (payload: byte[]) =
+        let total = 64 + payload.Length
+        let p = Array.zeroCreate<byte> total
+        Le.put32 p 0 (uint32 total ||| (2u <<< 23) ||| (0x20u <<< 25))
+        Le.put32 p 4 (1u <<< 16)
+        Le.put16 p 32 (total - 32)
+        Le.put16 p 34 0x8000
+        p.[36] <- byte cid
+        p.[37] <- 0xa0uy
+        p.[38] <- byte setQ
+        p.[39] <- byte seq
+        Buffer.BlockCopy(payload, 0, p, 64, payload.Length)
+        p
+    let send (ring: int) (pkt: byte[]) =
+        dev.Firmware.OnMcuPacket(ring, pkt)
+        clock.Advance(10_000_000L)
+    let rx0Didx () = barRd 0xd450cUL
+    let rx0Cidx () = barRd 0xd4508UL
+    let rx0Ddone (slot: int) = (Le.u32 dma.Mem (0x1000 + slot * 16 + 4) &&& (1u <<< 31)) <> 0u
+    // Power on, set up RX0 (8 slots), advance rx[0].Didx > 0 with two PATCH_SEM commands
+    dev.PowerOn()
+    setupRxRing 0 0x1000 0x10000 8
+    barWr 0xd4208UL 5u
+    send 17 (mkLegacy 0x10 3 1 (IwlLe().U32(1u).ToArray()))
+    send 17 (mkLegacy 0x10 3 2 (IwlLe().U32(0u).ToArray()))
+    let didxBefore = rx0Didx ()
+    let advancedBefore = didxBefore >= 2u
+    // Disable DMA + WFSYS reset cycle: confirm rx[0].Didx stays non-zero until mtRstDrx is written
+    barWr 0xd4208UL 0u
+    barWr 0xf0140UL 0u
+    clock.Advance(50_000_000L)
+    barWr 0xf0140UL 1u
+    clock.Advance(100_000_000L)
+    let staleAfterWfsysRst = rx0Didx () = didxBefore && didxBefore > 0u
+    // mtDmaInit sequence: mtRstDtx + mtRstDrx BEFORE mtRxRingReinit
+    barWr 0xd420cUL 0xffffffffu
+    barWr 0xd4280UL 0xffffffffu
+    let clearedByRstDrx = rx0Didx () = 0u && rx0Cidx () = 0u
+    setupRxRing 0 0x1000 0x10000 8
+    let cidxReprog = rx0Didx () = 0u && rx0Cidx () = 7u
+    barWr 0xd4208UL 5u
+    // Next RX0 reply must land in slot 0 (NOT slot didxBefore!)
+    let oldSlotClean = not (rx0Ddone (int didxBefore))
+    send 17 (mkLegacy 0x10 3 3 (IwlLe().U32(1u).ToArray()))
+    let landedAtSlot0 =
+        rx0Ddone 0 && not (rx0Ddone (int didxBefore)) && rx0Didx () = 1u && dev.Firmware.ProtocolErrors = 0
+    check "mt7922-dmainit-resets-drx"
+        (advancedBefore && staleAfterWfsysRst && clearedByRstDrx && cidxReprog && oldSlotClean && landedAtSlot0)
+        $"adv={advancedBefore}({didxBefore}) stale={staleAfterWfsysRst} clr={clearedByRstDrx} cidx={cidxReprog} old={oldSlotClean} slot0={landedAtSlot0} protoErr={dev.Firmware.ProtocolErrors}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -1816,6 +2179,10 @@ let main _ =
         testTcpAdler32OverflowSafeParity ()
         testWlanAuditHardeningAndReplayHygiene ()
         testMt7922RestartFwReapsRx0DuringReload ()
+        testIwlFailInitCmdControl tmp
+        testWpaForgedM3Hardening ()
+        testWpaSaeForgedCommitConfirmAndAntiClog ()
+        testMt7922DmaInitResetsDrxPtr ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

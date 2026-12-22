@@ -19,6 +19,7 @@
 # Environment:
 #   IWL_PLATFORMS="8260 ax200 ax210"   (space-separated list of platforms to test)
 #   FAULT_COUNT=1                       (number of SCD_QUEUE_CONFIG remove replies to drop; default 1)
+#   FAIL_INIT_COUNT=0                   (opt-in: number of FW init cmd replies to drop to latch "radio resume failed"; default 0)
 #   RFKILL_TOGGLE=0                     (set 1 to toggle rfkill mid-recovery on the final roam)
 set -euo pipefail
 H=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -33,10 +34,15 @@ fi
 efi_abs=$(realpath "$efi")
 platforms=${IWL_PLATFORMS:-"8260 ax200 ax210"}
 fault_count=${FAULT_COUNT:-1}
+fail_init_count=${FAIL_INIT_COUNT:-0}
 rfkill_toggle=${RFKILL_TOGGLE:-0}
 
 if [[ ! $fault_count =~ ^[1-9][0-9]*$ ]]; then
     echo "INVALID FAULT_COUNT='$fault_count': expected positive integer" >&2
+    exit 2
+fi
+if [[ ! $fail_init_count =~ ^[0-9]+$ ]]; then
+    echo "INVALID FAIL_INIT_COUNT='$fail_init_count': expected non-negative integer" >&2
     exit 2
 fi
 if [[ $rfkill_toggle != 0 && $rfkill_toggle != 1 ]]; then
@@ -54,27 +60,39 @@ else
     arm_cmd="ctl:fail-scd-remove:${fault_count}"
 fi
 
-steps="ctl:ap_${ap2}_off sleep:500 scan connect:fsc-wpa2:fsc-passphrase dhcp ping:1 ctl:ap_${ap2}_on sleep:500 ${arm_cmd} sleep:500"
+init_arm_suffix=""
+if (( fail_init_count == 1 )); then
+    init_arm_suffix=" ctl:fail-init-cmd"
+elif (( fail_init_count > 1 )); then
+    init_arm_suffix=" ctl:fail-init-cmd:${fail_init_count}"
+fi
+
+steps="ctl:ap_${ap2}_off sleep:500 scan connect:fsc-wpa2:fsc-passphrase dhcp ping:1 ctl:ap_${ap2}_on sleep:500 ${arm_cmd}${init_arm_suffix} sleep:500"
 expected_waits=0
-for (( i = 1; i <= fault_count; i++ )); do
-    if (( i % 2 == 1 )); then
-        off_ap=$ap5
-    else
-        off_ap=$ap2
-    fi
-    steps+=" ctl:ap_${off_ap}_off wait:roaming"
-    expected_waits=$((expected_waits + 1))
-    if (( i == fault_count && rfkill_toggle == 1 )); then
-        steps+=" ctl:rfkill_on wait:rfkill sleep:500 ctl:rfkill_off wait:rfkill-off"
-        expected_waits=$((expected_waits + 2))
-    fi
-    steps+=" wait:connected"
-    expected_waits=$((expected_waits + 1))
-    if (( i < fault_count )); then
-        steps+=" ctl:ap_${off_ap}_on sleep:500"
-    fi
-done
-steps+=" dhcp ping:3 status"
+if (( fail_init_count > 0 && rfkill_toggle == 0 )); then
+    steps+=" ctl:ap_${ap5}_off wait:roaming sleep:3000 status"
+    expected_waits=1
+else
+    for (( i = 1; i <= fault_count; i++ )); do
+        if (( i % 2 == 1 )); then
+            off_ap=$ap5
+        else
+            off_ap=$ap2
+        fi
+        steps+=" ctl:ap_${off_ap}_off wait:roaming"
+        expected_waits=$((expected_waits + 1))
+        if (( i == fault_count && rfkill_toggle == 1 )); then
+            steps+=" ctl:rfkill_on wait:rfkill sleep:500 ctl:rfkill_off wait:rfkill-off"
+            expected_waits=$((expected_waits + 2))
+        fi
+        steps+=" wait:connected"
+        expected_waits=$((expected_waits + 1))
+        if (( i < fault_count )); then
+            steps+=" ctl:ap_${off_ap}_on sleep:500"
+        fi
+    done
+    steps+=" dhcp ping:3 status"
+fi
 
 # os/wifitest.fs reads at most 2000 bytes from opt/fsc/wifitest/iwl.
 if (( ${#steps} >= 2000 )); then
@@ -114,12 +132,13 @@ run_one() {
     EXTRA_QEMU_ARGS="-monitor unix:$mon,server=on,wait=off" \
         bash "$ROOT/harness/multi/multi.sh" --mode os --require-all iwl
 
-    python3 -I - "$W/os/serial.log" "$W/os/iwl/model.log" "$plat" "$fault_count" "$rfkill_toggle" "$expected_waits" <<'PY'
+    python3 -I - "$W/os/serial.log" "$W/os/iwl/model.log" "$plat" "$fault_count" "$rfkill_toggle" "$expected_waits" "$fail_init_count" <<'PY'
 import re, sys
 serial_path, model_path, plat = sys.argv[1], sys.argv[2], sys.argv[3]
 fault_count = int(sys.argv[4])
 rfkill_toggle = int(sys.argv[5])
 expected_waits = int(sys.argv[6])
+fail_init_count = int(sys.argv[7])
 serial = open(serial_path, "r", encoding="utf-8", errors="replace").read()
 model = open(model_path, "r", encoding="utf-8", errors="replace").read()
 errors = []
@@ -132,21 +151,44 @@ if armed_marker not in model:
     errors.append(f"model.log missing fault-inject armed marker ({armed_marker!r})")
 
 drops = re.findall(r"fault-inject: dropping SCD_QUEUE_(CFG|CONFIG) remove response", model)
-if len(drops) < fault_count:
-    errors.append(f"expected >= {fault_count} fault-inject drop markers, got {len(drops)}")
+min_scd_drops = 1 if (fail_init_count > 0 and rfkill_toggle == 0) else fault_count
+if len(drops) < min_scd_drops:
+    errors.append(f"expected >= {min_scd_drops} fault-inject drop markers, got {len(drops)}")
+
+init_drops = []
+if fail_init_count > 0:
+    if fail_init_count == 1:
+        init_armed = "fault-inject: armed one-shot INIT_CMD failure"
+    else:
+        init_armed = f"fault-inject: armed {fail_init_count} INIT_CMD failures"
+    if init_armed not in model:
+        errors.append(f"model.log missing init fault armed marker ({init_armed!r})")
+    init_drops = re.findall(r"fault-inject: dropping (INIT_EXTENDED_CFG_CMD|PHY_CONFIGURATION_CMD) response", model)
+    if len(init_drops) < 1:
+        errors.append(f"expected >= 1 INIT_CMD drop marker, got {len(init_drops)}")
 
 recover_attempts = re.findall(r"TX queue quarantined; recovering controller \((\d+)\)", serial)
 recovered_count = serial.count("controller recovered")
 if any(int(a) > 2 for a in recover_attempts):
     errors.append(f"recovery attempt exceeded iwlMaxTxRecovery=2: {recover_attempts}")
 
+init_latch_mode = fail_init_count > 0 and rfkill_toggle == 0
 if rfkill_toggle == 1:
     if "rfkill ON" not in serial:
         errors.append("missing 'rfkill ON' in serial.log")
     if "rfkill off, firmware restored" not in serial:
         errors.append("missing 'rfkill off, firmware restored' in serial.log")
+    if fail_init_count > 0 and "radio resume failed" not in serial:
+        errors.append("missing 'radio resume failed' in serial.log under fail_init_count")
     if fault_count >= 3 and len(drops) < fault_count:
         errors.append(f"incomplete fault drop count under rfkill toggle: {len(drops)}/{fault_count}")
+elif init_latch_mode:
+    if "TX queue quarantined; recovering controller" not in serial:
+        errors.append("missing 'TX queue quarantined; recovering controller' in serial.log")
+    if "radio resume failed" not in serial:
+        errors.append("missing 'radio resume failed' in serial.log under fail_init_count")
+    if fail_init_count >= 2 and recovered_count != 0:
+        errors.append(f"expected 0 'controller recovered' events with fail_init_count={fail_init_count}, got {recovered_count}")
 else:
     if "TX queue quarantined; recovering controller" not in serial:
         errors.append("missing 'TX queue quarantined; recovering controller' in serial.log")
@@ -160,7 +202,7 @@ else:
         if "controller recovered" not in serial:
             errors.append("missing 'controller recovered' in serial.log")
 
-latched_exit = fault_count >= 3 and rfkill_toggle == 0 and "radio resume failed" in serial
+latched_exit = init_latch_mode or (fault_count >= 3 and rfkill_toggle == 0 and "radio resume failed" in serial)
 if not latched_exit:
     if "[WIFITEST] FAIL" in serial:
         errors.append("found [WIFITEST] FAIL in serial.log")
@@ -185,8 +227,10 @@ if errors:
     for e in errors:
         print(f"FAIL iwl_quarantine_test [{plat}]: {e}", file=sys.stderr)
     sys.exit(1)
-mode = f"fault_count={fault_count} rfkill_toggle={rfkill_toggle}"
-if latched_exit:
+mode = f"fault_count={fault_count} fail_init_count={fail_init_count} rfkill_toggle={rfkill_toggle}"
+if init_latch_mode:
+    print(f"PASS iwl_quarantine_test [{plat}] ({mode}): deterministic restart latch verified, scd_drops={len(drops)}, init_drops={len(init_drops)}, attempts={recover_attempts}")
+elif latched_exit:
     print(f"PASS iwl_quarantine_test [{plat}] ({mode}): bounded latch verified, drops={len(drops)}, attempts={recover_attempts}")
 else:
     print(f"PASS iwl_quarantine_test [{plat}] ({mode}): drops={len(drops)}, recovered={recovered_count}, roam+ping 3/3 ok")

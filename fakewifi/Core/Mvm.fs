@@ -30,7 +30,12 @@ module Mvm =
         fw.StopHooks.Add(fun () -> replay <- 0; paged <- false; calibrated <- false)
 
         // SYSTEM_GROUP INIT_EXTENDED_CFG_CMD: iwl_init_extended_cfg_cmd { init_flags }
-        fw.On(Grp.SYSTEM, 0x03, fun c -> expectLen c 4; ok)
+        fw.On(Grp.SYSTEM, 0x03, fun c ->
+            expectLen c 4
+            if not opts.FhBoot && fw.TakeFailInitCmd() then
+                fw.Log 0 ($"fault-inject: dropping INIT_EXTENDED_CFG_CMD response ({fw.FailInitCmdCount} remaining)")
+                NoResp
+            else ok)
         // Split INIT reads the extended NVM section cache in 2 KiB chunks.
         if opts.FhBoot then
             let sw = LeWriter().U32(0xe39u).U16(0).U32(2u).ToArray()
@@ -96,15 +101,20 @@ module Mvm =
         fw.On(Grp.LEGACY, 0x6a, fun c ->
             let v = u.CmdVer((if opts.FhBoot then Grp.LEGACY else Grp.LONG), 0x6a, 1)
             expectLen c (if v >= 3 then 28 else 12)
-            if fw.Trans.FhInit then
+            if opts.FhBoot && fw.TakeFailInitCmd() then
+                fw.Log 0 ($"fault-inject: dropping PHY_CONFIGURATION_CMD response ({fw.FailInitCmdCount} remaining)")
+                NoResp
+            elif fw.Trans.FhInit then
                 for section in calibration do fw.Notify(Grp.LEGACY, 0x6b, section)
                 initComplete ()
+                ok
             elif opts.FhBoot then
                 if not paged || replay <> calibration.Length then fw.Error "RT missing paging or PHY DB"
                 else
                     calibrated <- true
                     fw.Log 0 "RT PHY DB verified"
-            ok)
+                ok
+            else ok)
         // NVM_GET_INFO: iwl_nvm_get_info_rsp (v4 with API_REGULATORY_NVM_INFO)
         fw.On(Grp.REG_NVM, 0x02, fun c ->
             expectLen c 4
