@@ -9457,6 +9457,267 @@ def build_wave23_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave24_test() -> bytes:
+    """Wave 24: java/lang/Math int/long helpers & Integer/Long bit utilities."""
+    cb = ClassBuilder("Wave24Test")
+    i32_min = -(1 << 31)
+    i32_max = (1 << 31) - 1
+    i64_min = -(1 << 63)
+    i64_max = (1 << 63) - 1
+
+    # 1. mathIntLongTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    # Math.abs(I)I (including INT_MIN two's-complement wrap)
+    for x, exp in [
+        (0, 0), (1, 1), (-1, 1), (42, 42), (-42, 42),
+        (i32_max, i32_max), (i32_min + 1, i32_max), (i32_min, i32_min),
+    ]:
+        c.ldc_int(x).invokestatic("java/lang/Math", "abs", "(I)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_1")
+    # Math.abs(J)J (including LONG_MIN two's-complement wrap)
+    for x, exp in [
+        (0, 0), (1, 1), (-1, 1), (42, 42), (-42, 42),
+        (i64_max, i64_max), (i64_min + 1, i64_max), (i64_min, i64_min),
+    ]:
+        c.ldc_long(x).invokestatic("java/lang/Math", "abs", "(J)J")
+        c.ldc_long(exp).op(OP_LCMP).branch(OP_IFNE, "f24_1")
+    # Math.min/max(II)I
+    for a, b, mn, mx in [
+        (0, 0, 0, 0), (-5, 3, -5, 3), (3, -5, -5, 3), (-10, -2, -10, -2),
+        (i32_min, i32_max, i32_min, i32_max), (i32_max, i32_min, i32_min, i32_max),
+        (i32_min, i32_min, i32_min, i32_min),
+    ]:
+        c.ldc_int(a).ldc_int(b).invokestatic("java/lang/Math", "min", "(II)I")
+        c.ldc_int(mn).branch(OP_IF_ICMPNE, "f24_1")
+        c.ldc_int(a).ldc_int(b).invokestatic("java/lang/Math", "max", "(II)I")
+        c.ldc_int(mx).branch(OP_IF_ICMPNE, "f24_1")
+    # Math.min/max(JJ)J
+    for a, b, mn, mx in [
+        (0, 0, 0, 0), (-5, 3, -5, 3), (3, -5, -5, 3),
+        (1 << 32, 1 << 31, 1 << 31, 1 << 32),
+        (-(1 << 32), -(1 << 31), -(1 << 32), -(1 << 31)),
+        (i64_min, i64_max, i64_min, i64_max), (i64_max, i64_min, i64_min, i64_max),
+        (i64_min, i64_min, i64_min, i64_min),
+    ]:
+        c.ldc_long(a).ldc_long(b).invokestatic("java/lang/Math", "min", "(JJ)J")
+        c.ldc_long(mn).op(OP_LCMP).branch(OP_IFNE, "f24_1")
+        c.ldc_long(a).ldc_long(b).invokestatic("java/lang/Math", "max", "(JJ)J")
+        c.ldc_long(mx).op(OP_LCMP).branch(OP_IFNE, "f24_1")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f24_1").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "mathIntLongTest", "()I", 4, 0, c)
+
+    # 2. intBitOpsTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    # numberOfLeadingZeros(I)I
+    for x, exp in [
+        (0, 32), (1, 31), (2, 30), (-1, 0), (i32_min, 0), (i32_max, 1),
+        (0x00010000, 15), (0x00008000, 16), (0x000000FF, 24),
+    ]:
+        c.ldc_int(x).invokestatic("java/lang/Integer", "numberOfLeadingZeros", "(I)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_2")
+    # numberOfTrailingZeros(I)I
+    for x, exp in [
+        (0, 32), (1, 0), (2, 1), (-1, 0), (i32_min, 31), (i32_max, 0),
+        (0x00010000, 16), (0xFFFFFFF0, 4), (0x00800000, 23),
+    ]:
+        c.ldc_int(x).invokestatic("java/lang/Integer", "numberOfTrailingZeros", "(I)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_2")
+    # bitCount(I)I
+    for x, exp in [
+        (0, 0), (-1, 32), (i32_min, 1), (i32_max, 31),
+        (0x55555555, 16), (0xAAAAAAAA, 16), (0x12345678, 13),
+    ]:
+        c.ldc_int(x).invokestatic("java/lang/Integer", "bitCount", "(I)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_2")
+    # reverseBytes(I)I
+    for x, exp in [
+        (0, 0), (-1, -1), (0x12345678, 0x78563412),
+        (0x000000FF, 0xFF000000), (0x01020304, 0x04030201),
+    ]:
+        c.ldc_int(x).invokestatic("java/lang/Integer", "reverseBytes", "(I)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_2")
+    # Double reverseBytes round-trip
+    c.ldc_int(0xDEADBEEF).invokestatic("java/lang/Integer", "reverseBytes", "(I)I")
+    c.invokestatic("java/lang/Integer", "reverseBytes", "(I)I")
+    c.ldc_int(0xDEADBEEF).branch(OP_IF_ICMPNE, "f24_2")
+    # rotateLeft(II)I and rotateRight(II)I (including 0, 32, negative, INT_MIN)
+    sample_i = 0x12345678
+    for dist in [0, 1, 4, 8, 16, 31, 32, 33, -1, -4, -32, i32_min]:
+        s = dist & 31
+        exp_l = ((sample_i << s) | ((sample_i & 0xFFFFFFFF) >> (32 - s))) & 0xFFFFFFFF if s else sample_i
+        exp_r = (((sample_i & 0xFFFFFFFF) >> s) | (sample_i << (32 - s))) & 0xFFFFFFFF if s else sample_i
+        c.ldc_int(sample_i).ldc_int(dist).invokestatic("java/lang/Integer", "rotateLeft", "(II)I")
+        c.ldc_int(exp_l).branch(OP_IF_ICMPNE, "f24_2")
+        c.ldc_int(sample_i).ldc_int(dist).invokestatic("java/lang/Integer", "rotateRight", "(II)I")
+        c.ldc_int(exp_r).branch(OP_IF_ICMPNE, "f24_2")
+        # rotl(x, d) == rotr(x, -d) and rotr(rotl(x, d), d) == x
+        c.ldc_int(sample_i).ldc_int(dist).invokestatic("java/lang/Integer", "rotateLeft", "(II)I")
+        c.ldc_int(dist).invokestatic("java/lang/Integer", "rotateRight", "(II)I")
+        c.ldc_int(sample_i).branch(OP_IF_ICMPNE, "f24_2")
+    # signum(I)I
+    for x, exp in [(0, 0), (1, 1), (-1, -1), (42, 1), (-42, -1), (i32_max, 1), (i32_min, -1)]:
+        c.ldc_int(x).invokestatic("java/lang/Integer", "signum", "(I)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_2")
+    # compare(II)I (including INT_MIN vs INT_MAX where a-b would overflow)
+    for a, b, exp in [
+        (i32_min, i32_max, -1), (i32_max, i32_min, 1), (i32_min, i32_min, 0),
+        (5, 5, 0), (-1, 0, -1), (0, -1, 1), (-10, -2, -1),
+    ]:
+        c.ldc_int(a).ldc_int(b).invokestatic("java/lang/Integer", "compare", "(II)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_2")
+    # Loop over all 32 single-bit ints: nlz(1<<k) == 31-k, ntz(1<<k) == k, bitCount(1<<k) == 1
+    c.iconst(0).op(OP_ISTORE_0)
+    c.label("i_bit_loop")
+    c.op(OP_ILOAD_0).ldc_int(32).branch(OP_IF_ICMPGE, "i_bit_ok")
+    c.iconst(1).op(OP_ILOAD_0).op(OP_ISHL).op(OP_ISTORE_1)
+    c.op(OP_ILOAD_1).invokestatic("java/lang/Integer", "numberOfLeadingZeros", "(I)I")
+    c.ldc_int(31).op(OP_ILOAD_0).op(OP_ISUB).branch(OP_IF_ICMPNE, "f24_2")
+    c.op(OP_ILOAD_1).invokestatic("java/lang/Integer", "numberOfTrailingZeros", "(I)I")
+    c.op(OP_ILOAD_0).branch(OP_IF_ICMPNE, "f24_2")
+    c.op(OP_ILOAD_1).invokestatic("java/lang/Integer", "bitCount", "(I)I")
+    c.iconst(1).branch(OP_IF_ICMPNE, "f24_2")
+    c.iinc(0, 1).branch(OP_GOTO, "i_bit_loop")
+    c.label("i_bit_ok").iconst(1).op(OP_IRETURN)
+    c.label("f24_2").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intBitOpsTest", "()I", 4, 2, c)
+
+    # 3. longBitOpsTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    # numberOfLeadingZeros(J)I
+    for x, exp in [
+        (0, 64), (1, 63), (2, 62), (-1, 0), (i64_min, 0), (i64_max, 1),
+        (1 << 32, 31), (1 << 31, 32), (0x000000FF00000000, 24),
+    ]:
+        c.ldc_long(x).invokestatic("java/lang/Long", "numberOfLeadingZeros", "(J)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_3")
+    # numberOfTrailingZeros(J)I
+    for x, exp in [
+        (0, 64), (1, 0), (2, 1), (-1, 0), (i64_min, 63), (i64_max, 0),
+        (1 << 32, 32), (1 << 31, 31), (0xFFFFFFFFFFFF0000, 16),
+    ]:
+        c.ldc_long(x).invokestatic("java/lang/Long", "numberOfTrailingZeros", "(J)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_3")
+    # bitCount(J)I
+    for x, exp in [
+        (0, 0), (-1, 64), (i64_min, 1), (i64_max, 63),
+        (0x5555555555555555, 32), (0x0123456789ABCDEF, 32),
+    ]:
+        c.ldc_long(x).invokestatic("java/lang/Long", "bitCount", "(J)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_3")
+    # reverseBytes(J)J
+    for x, exp in [
+        (0, 0), (-1, -1), (0x0102030405060708, 0x0807060504030201),
+        (0x00000000000000FF, 0xFF00000000000000),
+    ]:
+        c.ldc_long(x).invokestatic("java/lang/Long", "reverseBytes", "(J)J")
+        c.ldc_long(exp).op(OP_LCMP).branch(OP_IFNE, "f24_3")
+    # Double reverseBytes round-trip
+    c.ldc_long(0x0123456789ABCDEF).invokestatic("java/lang/Long", "reverseBytes", "(J)J")
+    c.invokestatic("java/lang/Long", "reverseBytes", "(J)J")
+    c.ldc_long(0x0123456789ABCDEF).op(OP_LCMP).branch(OP_IFNE, "f24_3")
+    # rotateLeft(JI)J and rotateRight(JI)J (including 0, 32, 64, negative, INT_MIN)
+    sample_l = 0x0123456789ABCDEF
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    for dist in [0, 1, 8, 32, 63, 64, 65, -1, -32, -64, i32_min]:
+        s = dist & 63
+        exp_l = ((sample_l << s) | (sample_l >> (64 - s))) & mask64 if s else sample_l
+        exp_r = ((sample_l >> s) | (sample_l << (64 - s))) & mask64 if s else sample_l
+        c.ldc_long(sample_l).ldc_int(dist).invokestatic("java/lang/Long", "rotateLeft", "(JI)J")
+        c.ldc_long(exp_l).op(OP_LCMP).branch(OP_IFNE, "f24_3")
+        c.ldc_long(sample_l).ldc_int(dist).invokestatic("java/lang/Long", "rotateRight", "(JI)J")
+        c.ldc_long(exp_r).op(OP_LCMP).branch(OP_IFNE, "f24_3")
+        c.ldc_long(sample_l).ldc_int(dist).invokestatic("java/lang/Long", "rotateLeft", "(JI)J")
+        c.ldc_int(dist).invokestatic("java/lang/Long", "rotateRight", "(JI)J")
+        c.ldc_long(sample_l).op(OP_LCMP).branch(OP_IFNE, "f24_3")
+    # signum(J)I
+    for x, exp in [
+        (0, 0), (1, 1), (-1, -1), (1 << 32, 1), (-(1 << 32), -1),
+        (i64_max, 1), (i64_min, -1),
+    ]:
+        c.ldc_long(x).invokestatic("java/lang/Long", "signum", "(J)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_3")
+    # compare(JJ)I (including LONG_MIN vs LONG_MAX and high-32-only diff)
+    for a, b, exp in [
+        (i64_min, i64_max, -1), (i64_max, i64_min, 1), (i64_min, i64_min, 0),
+        (0, 0, 0), (1 << 32, 0, 1), (0, 1 << 32, -1), (-1, 0, -1), (0, -1, 1),
+    ]:
+        c.ldc_long(a).ldc_long(b).invokestatic("java/lang/Long", "compare", "(JJ)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f24_3")
+    # Loop over all 64 single-bit longs: nlz(1L<<k) == 63-k, ntz(1L<<k) == k, bitCount(1L<<k) == 1
+    c.iconst(0).op(OP_ISTORE_0)
+    c.label("l_bit_loop")
+    c.op(OP_ILOAD_0).ldc_int(64).branch(OP_IF_ICMPGE, "l_bit_ok")
+    c.op(OP_LCONST_1).op(OP_ILOAD_0).op(OP_LSHL).op(OP_LSTORE_1)
+    c.op(OP_LLOAD_1).invokestatic("java/lang/Long", "numberOfLeadingZeros", "(J)I")
+    c.ldc_int(63).op(OP_ILOAD_0).op(OP_ISUB).branch(OP_IF_ICMPNE, "f24_3")
+    c.op(OP_LLOAD_1).invokestatic("java/lang/Long", "numberOfTrailingZeros", "(J)I")
+    c.op(OP_ILOAD_0).branch(OP_IF_ICMPNE, "f24_3")
+    c.op(OP_LLOAD_1).invokestatic("java/lang/Long", "bitCount", "(J)I")
+    c.iconst(1).branch(OP_IF_ICMPNE, "f24_3")
+    c.iinc(0, 1).branch(OP_GOTO, "l_bit_loop")
+    c.label("l_bit_ok").iconst(1).op(OP_IRETURN)
+    c.label("f24_3").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longBitOpsTest", "()I", 4, 3, c)
+
+    return cb.build()
+
+
+def build_wave24_malformed_ops() -> bytes:
+    """Malformed operand and unknown-method checks for Wave 24 Math/Integer/Long natives."""
+    cb = ClassBuilder("Wave24BadOps")
+
+    c = CodeBuilder(cb)
+    c.ldc_str("x").invokestatic("java/lang/Math", "abs", "(I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "mathAbsIntWithObj", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_int(1).invokestatic("java/lang/Math", "abs", "(J)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "mathAbsLongWithInt", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_int(1).ldc_str("2").invokestatic("java/lang/Math", "min", "(II)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "mathMinIntWithObj", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).ldc_int(2).invokestatic("java/lang/Math", "max", "(JJ)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "mathMaxLongWithInt", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Integer", "bitCount", "(I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intBitCountWithLong", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_int(1).ldc_long(2).invokestatic("java/lang/Integer", "rotateLeft", "(II)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intRotlWithLongDist", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_int(1).invokestatic("java/lang/Long", "numberOfLeadingZeros", "(J)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longNlzWithInt", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).ldc_long(2).invokestatic("java/lang/Long", "rotateRight", "(JI)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longRotrWithLongDist", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).ldc_int(2).invokestatic("java/lang/Long", "compare", "(JJ)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longCompareWithInt", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_int(1).invokestatic("java/lang/Math", "unknownMethod", "(I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownMathMethod", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_int(1).invokestatic("java/lang/Integer", "unknownMethod", "(I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownIntegerMethod", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Long", "unknownMethod", "(J)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownLongMethod", "()V", 2, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -9674,6 +9935,8 @@ def main() -> int:
         "Wave22BadOps": build_wave22_malformed_ops(),
         "Wave23Test": build_wave23_test(),
         "Wave23BadOps": build_wave23_malformed_ops(),
+        "Wave24Test": build_wave24_test(),
+        "Wave24BadOps": build_wave24_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }

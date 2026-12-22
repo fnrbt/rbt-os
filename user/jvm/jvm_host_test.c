@@ -2576,6 +2576,63 @@ int main(void) {
         }
     }
 
+    /* Wave 24: java/lang/Math int/long helpers & Integer/Long bit utilities. */
+    {
+        static jvm_class_t c_w24, c_w24_bad;
+        CHECK(load_class(&vm, &c_w24, g_class_Wave24Test, sizeof(g_class_Wave24Test)) == 0,
+              "load Wave24Test");
+        CHECK(load_class(&vm, &c_w24_bad, g_class_Wave24BadOps, sizeof(g_class_Wave24BadOps)) == 0,
+              "load Wave24BadOps");
+        CHECK(vm.class_count == 62U, "host VM loaded 62/64 classes");
+
+        (void)jvm_vm_gc(&vm);
+        uint32_t alloc_before = vm.bytes_allocated;
+
+        rc = jvm_vm_invoke_static(&vm, "Wave24Test", "mathIntLongTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave24Test.mathIntLongTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave24Test", "intBitOpsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave24Test.intBitOpsTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave24Test", "longBitOpsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave24Test.longBitOpsTest() == 1");
+        CHECK(vm.bytes_allocated == alloc_before,
+              "Wave24 Math/Integer/Long helpers perform zero heap allocations");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w24_bad_ops[] = {
+            { "mathAbsIntWithObj",    JVM_ERR_VERIFY },
+            { "mathAbsLongWithInt",   JVM_ERR_VERIFY },
+            { "mathMinIntWithObj",    JVM_ERR_VERIFY },
+            { "mathMaxLongWithInt",   JVM_ERR_VERIFY },
+            { "intBitCountWithLong",  JVM_ERR_VERIFY },
+            { "intRotlWithLongDist",  JVM_ERR_VERIFY },
+            { "longNlzWithInt",       JVM_ERR_VERIFY },
+            { "longRotrWithLongDist", JVM_ERR_VERIFY },
+            { "longCompareWithInt",   JVM_ERR_VERIFY },
+            { "unknownMathMethod",    JVM_ERR_NOT_FOUND },
+            { "unknownIntegerMethod", JVM_ERR_NOT_FOUND },
+            { "unknownLongMethod",    JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w24_bad_ops) / sizeof(w24_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave24BadOps", w24_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave24BadOps.%s rejected with %d",
+                     w24_bad_ops[i].name, (int)w24_bad_ops[i].want);
+            CHECK(rc == w24_bad_ops[i].want, msg);
+        }
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W24");
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
