@@ -49,21 +49,32 @@ Modern toolchains increasingly target WASI Preview 2 directly because Preview 2 
 - **Zig** (`-Dtarget=wasm32-wasi`): Zig's `std.fs.Dir` is already capability-oriented (`dir.openFile(...)` relative to a preopened handle), matching `fsOpen` 1-to-1.
 - **C# / NativeAOT-LLVM** (`wasi-wasm`): .NET's BCL WASI PAL maps `Console.Out`, `Stopwatch`, `RandomNumberGenerator`, and `FileStream` onto the same `Host` capabilities, while `rbt:cap/fonts` and `rbt:cap/kv` expose native `rbt-os` services cleanly without smuggling them through fake `/dev/*` files.
 
-## Component-Model Binary Parser (Layer `0x0d`)
+## Component-Model Binary Parser & Multi-Module Linker (Layer `0x0d`)
 
-`os/wasi_p2.fs` detects and parses WebAssembly Component Model binaries directly without external dependencies or host recursion:
+`os/wasi_p2.fs` detects, parses, links, and executes WebAssembly Component Model binaries directly without external dependencies or host recursion:
 
 - **Preamble**: `0x00 0x61 0x73 0x6d 0x0d 0x00 0x01 0x00` (`isComponentBinary`).
-- **Sections decoded**:
+- **Sections decoded (`0..11`)**:
   - `0` (`custom`): bounded skipping (`maxCustomSectionBytes = 65536`) with strict UTF-8 name validation.
   - `1` (`core:module`): validated via `parseWasmModule` (`maxComponentCoreModules = 8`).
-  - `4` (`component`): nested component binaries traversed with an explicit bounded stack (`maxComponentDepth = 4`, zero host recursion; deeper nesting fails closed with `Err Overflow`).
+  - `2` (`core:instance`): `instantiate` (`0x00 modidx args`, enforcing `0x12` instance sort) and `from-exports` (`0x01 exports`, validating every `core:sort`).
+  - `3` (`core:type`): core functypes (`0x60`) and core moduletypes (`0x50`) parsed iteratively with an explicit bounded stack (`maxCoreTypeDepth = 4`, zero host recursion), validating `core:valtype`, `limits` (`max >= min`), and `mut` flags.
+  - `4` (`component`): nested component binaries traversed with an explicit bounded stack (`maxComponentDepth = 4`, zero host recursion; deeper nesting fails closed with `Err Overflow`). Per-depth `start` tracking allows each component its own single `start` section while rejecting duplicates (`Err Inval`).
+  - `5` (`instance`): component `instantiate` (`0x00 compidx args`) and `from-exports` (`0x01 exports`) with strict sort and UTF-8 validation.
+  - `6` (`alias`): `export` (`0x00`), `core:export` (`0x01`), and `outer` (`0x02`, rejecting `outerCount > curDepth`), enforcing sort/target compatibility.
   - `7` (`type`): primitives, `func` (`0x40`), `list` (`0x70`), `option` (`0x6B`), `result` (`0x6A`), `own` (`0x69`), `borrow` (`0x68`), `tuple` (`0x6E`), `record` (`0x72`), `flags` (`0x6D`), `enum` (`0x6C`), `variant` (`0x71`), and `resource` (`0x3F`).
-  - `8` (`canon`): `canon lift` (`0x00 0x00`), `canon lower` (`0x01 0x00`), `resource.new` (`0x02`), `resource.drop` (`0x03`), `resource.rep` (`0x04`), and canonical options (`utf8`, `utf16`, `compact-utf16`, `memory`, `realloc`, `post-return`).
-  - `10` (`import`) & `11` (`export`): plain and interface names (with `@version` stripping during capability matching), strict UTF-8 validation, and exact section boundary checks (trailing garbage rejected).
-- **Fail-closed pre-execution checks (`parseComponent`, `validateComponentForHost`, `runComponent`)**:
-  - Rejects malformed section lengths, overflowing LEB128 encodings (including 5th-byte `u32` overflow bits), truncation, invalid UTF-8 names, unsupported structural sections (`Err NoSys`), and excessive nesting depth (`Err Overflow`).
-  - Validates every component import and every embedded core-module import against the `Host`'s explicit capability grants (`isGrantedComponentImport`, `isGrantedCoreImport`) *before* executing a single core module instruction.
+  - `8` (`canon`): `canon lift` (`0x00 0x00`), `canon lower` (`0x01 0x00`), `resource.new` (`0x02`), `resource.drop` (`0x03`), `resource.rep` (`0x04`), and canonical options (`utf8`, `utf16`, `compact-utf16`, `memory`, `realloc`, `post-return`). Rejects `post-return` on `canon lower`.
+  - `9` (`start`): single start section per component (`funcIdx`, `vec(valueIdx)`, `resultCount`) with strict trailing-byte rejection.
+  - `10` (`import`) & `11` (`export`): plain and interface names (with `@version` stripping during capability matching), strict UTF-8 and `core:sort` validation, and exact section boundary checks (trailing garbage rejected).
+- **Multi-module linking & cross-module dispatch (`instantiateComponent`, `callComponentExport`, `callComponentInstanceExport`)**:
+  - Walks root-level declarations (`RootDecls`) in exact binary definition order across independent `core:module`, `core:instance`, `core:func`, `core:memory`, `core:type`, `type`, `func`, `instance`, `value`, and nested-component index spaces.
+  - Supports **shared-nothing multi-instantiation**: instantiating the same `core:module` twice allocates independent linear memories and globals.
+  - Wires `canon lift` / `canon lower` across core modules and host capability imports on a **single zero-recursion multi-instance Wasm execution loop** (`execLinkedEntry`) with a shared fuel budget, shared `maxCallDepth`, per-module linear memory/globals, instant `MemLen` update on `memory.grow`, and `CanonPostReturn` hook execution.
+  - Automatically runs section `9` (`start`) during `instantiateComponent`; any trap/error fails instantiation closed.
+  - `runComponent` transparently dispatches components with linking sections (`2`/`5`/`6`/`9`) through `instantiateComponent` + `callComponentExport`, while keeping Wave 1 direct execution for simple single-module components.
+- **Fail-closed pre-execution checks**:
+  - Rejects malformed section lengths, overflowing LEB128 encodings (including 5th-byte `u32` overflow bits), truncation, invalid UTF-8 names, duplicate `start` sections, excessive nesting depth (`Err Overflow`), bad/forward indices (`Err Inval`), missing exports (`Err NoEnt`), signature mismatches (`Err Inval`), and ungranted/unknown imports (`Err NoSys`) *before* executing a single instruction.
+  - Detects cycles statically (self-reference checks + iterative 3-color DFS across the `core:instance` call graph) and at runtime (re-entrant `canon lift`/`lower` frame guard), failing closed with `Err Loop`.
 
 ## Canonical ABI Memory Adapter
 
@@ -74,9 +85,13 @@ Modern toolchains increasingly target WASI Preview 2 directly because Preview 2 
   - `createCabiBump` / `cabiBumpRealloc` / `cabiAllocOfBump`: explicit bounded bump-adapter inside a guest memory region with overflow-free `int64` checks and grow-and-copy semantics.
 - **Strict RFC 3629 UTF-8** (`validateUtf8`, `decodeUtf8Strict`, `encodeUtf8Strict`):
   - Rejects overlong 2/3/4-byte encodings, UTF-16 surrogates (`U+D800..U+DFFF`), code points `> U+10FFFF`, stray continuation bytes, truncated sequences, and lone UTF-16 surrogates on encode.
-- **Typed `list<T>`, `option<T>`, `result<T, E>` & `retptr` multi-value lowering**:
-  - `cabiLayout` computes `(align, byteSize)` iteratively (bounded by `maxCabiDepth = 8`).
-  - `cabiLift` / `cabiLower` use explicit work stacks (bounded by `maxCabiWorkItems = 8192`) with strict discriminant validation (`0`/`1` only), element alignment checks, `maxListElems = 4096`, and overflow-free `int64` bounds checks (`ptr + count * elemSize <= memLen`).
+- **Typed `list<T>`, `option<T>`, `result<T, E>`, `record`, `variant`, `enum`, `flags` & `retptr` multi-value lowering**:
+  - `cabiLayout` computes `(align, byteSize)` iteratively using `O(depth)` accumulator frames (bounded by `maxCabiDepth = 8`, zero host recursion).
+  - `cabiRecordLayout` / `cabiLiftRecord` / `cabiLowerRecord`: aligned multi-field records (`1..maxCabiRecordFields = 32`), rejecting empty records, mismatched field counts/names, unaligned offsets, and OOB ranges.
+  - `cabiVariantLayout` / `cabiLiftVariant` / `cabiLowerVariant`: canonical 1-, 2-, and 4-byte discriminant widths (`<= 256`, `<= 65536`, `> 65536` cases), canonical payload alignment, strict out-of-range discriminant rejection (`Err Inval`), and payload presence validation.
+  - `cabiLiftEnum` / `cabiLowerEnum`: canonical 1-, 2-, and 4-byte discriminants with strict invalid-discriminant rejection (`Err Inval`).
+  - `cabiLiftFlags` / `cabiLowerFlags`: canonical 1-byte (`1..8`), 2-byte (`9..16`), 4-byte (`17..32`), and 8-byte two-`u32` (`33..64`) layouts, rejecting unused high bits on both lift and lower (`Err Inval`).
+  - `cabiLift` / `cabiLower` use explicit work stacks (bounded by `maxCabiWorkItems = 8192`) with strict discriminant validation, element alignment checks, `maxListElems = 4096`, and overflow-free `int64` bounds checks.
   - `cabiTupleLayout`, `cabiLowerRetPtr`, and `cabiLiftRetPtr` implement canonical aligned multi-value `retptr` lowering/lifting.
 
 ## `wasi:io/poll` & `wasi:io/streams` Resources
@@ -89,13 +104,14 @@ Modern toolchains increasingly target WASI Preview 2 directly because Preview 2 
 
 ## Remaining Future Component-Model Work
 
-1. **Component instance & alias graph execution**: Wire section `2`/`3`/`5`/`6`/`9` (`core:instance`, `core:type`, `instance`, `alias`, `start`) to link full multi-module `wasm32-wasip2` components automatically via `canon lift` / `canon lower`.
-2. **Async/kernel-event pollable backends**: Wire `IoPollable` / `IoInputStream` / `IoOutputStream` directly to `rbt-os` IPC rings and `Time.Deadline` wakeups without busy-polling or POSIX `select`/`epoll`.
-3. **TCP kernel backend**: Wire `NetCap.Ops` to `os/tcp.fs` / `os/netsvc.fs` via scoped IPC channels once an app manifest grants explicit `host:port` rules.
-4. **AOT compilation**: Lower validated core Wasm modules into native x86-64 RBO images (extending `user/wasm/lower.mjs`) for hot-path guests running inside ring-3 `UmSandbox` or ring-0 isolated `Box` slots.
+1. **Nested component instantiation & runtime execution**: Execute nested `component` instances (`CompInstInstantiate`) with outer-alias binding propagation and cross-nested resource ownership tables.
+2. **Canonical ABI `char` / `f32` / `f64` / `tuple` & typed `canon lift`/`lower` marshaling**: Automatically marshal WIT strings/lists/records/variants/enums/flags directly across `canon lift`/`lower` boundaries using each module's `CanonMemory` and `CanonRealloc` options.
+3. **Async/kernel-event pollable backends**: Wire `IoPollable` / `IoInputStream` / `IoOutputStream` directly to `rbt-os` IPC rings and `Time.Deadline` wakeups without busy-polling or POSIX `select`/`epoll`.
+4. **TCP kernel backend**: Wire `NetCap.Ops` to `os/tcp.fs` / `os/netsvc.fs` via scoped IPC channels once an app manifest grants explicit `host:port` rules.
+5. **AOT compilation**: Lower validated core Wasm modules into native x86-64 RBO images (extending `user/wasm/lower.mjs`) for hot-path guests running inside ring-3 `UmSandbox` or ring-0 isolated `Box` slots.
 
 ## Verification
 
-- Host test suite (`dotnet fsi --define:HOST_TEST --define:VFS_SCOPE_HOST --exec scripts/test_wasi_p2.fsx`): executes real assembled `.wasm` v1 modules and layer-`0x0d` component binaries exercising CLI stdout/stderr, clocks, RNG, filesystem R/W + traversal/symlink/RO/quota/revoke + `VfsScope.Grant` bridge, TCP allowlist + quotas + revoke, stale handle rejection across slot reuse, `rbt:cap/fonts` attenuation, `rbt:cap/kv` RO attenuation + parent revocation, WASI P1 linear-memory shims, fail-closed import rejection, fuel exhaustion, OOB/div0 traps, `WasmMemory.run` adapter, component parser (valid + nested + malformed/truncated/LEB128/depth/ungranted imports), Canonical ABI (`cabi_realloc` bump + real guest export, `retptr`, strict UTF-8 rejection, `list`/`option`/`result` round-trips & OOB/discriminant traps), `wasi:io/{poll,streams}` + monotonic timer pollables + stale stream pollable invalidation + `revokeAll`, and `bootProbe ()`.
+- Host test suite (`dotnet fsi --define:HOST_TEST --define:VFS_SCOPE_HOST --exec scripts/test_wasi_p2.fsx`): **239 passed, 0 failed**. Executes real assembled `.wasm` v1 modules and layer-`0x0d` component binaries exercising CLI stdout/stderr, clocks, RNG, filesystem R/W + traversal/symlink/RO/quota/revoke + `VfsScope.Grant` bridge, TCP allowlist + quotas + revoke, stale handle rejection across slot reuse, `rbt:cap/fonts` attenuation, `rbt:cap/kv` RO attenuation + parent revocation, WASI P1 linear-memory shims, fail-closed import rejection, fuel exhaustion, OOB/div0 traps, `WasmMemory.run` adapter, component parser (sections `0..11`, nested + malformed/truncated/LEB128/depth/duplicate-start/ungranted imports), multi-module linking (`core:instance`, `core:type`, `instance`, `alias`, `start`, `canon lift`/`lower`, `post-return`, shared-nothing multi-instantiation, self-cycles, bad/forward indices, signature mismatch, trapping `start`), Canonical ABI (`cabi_realloc` bump + real guest export, `retptr`, strict UTF-8 rejection, `list`/`option`/`result`/`record`/`variant`/`enum`/`flags` round-trips including 1/2/4-byte discriminants, 1/2/4/8-byte flags, unused-bit/invalid-discriminant/OOB/alignment traps), `wasi:io/{poll,streams}` + monotonic timer pollables + stale stream pollable invalidation + `revokeAll`, and `bootProbe ()`.
 - Architecture lint: `python3 scripts/check_architecture.py --report . os/wasi_p2.fs` reports `0 candidates`.
 - Kernel-mode compile: full `os/files.txt` compile via `rbtc --kernel --entry main --define ADDR64 --define RBT`.

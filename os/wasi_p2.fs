@@ -104,6 +104,18 @@ let maxListElems = 4096
 let maxCabiDepth = 8
 
 [<Literal>]
+let maxCabiRecordFields = 32
+
+[<Literal>]
+let maxCabiVariantCases = 65540
+
+[<Literal>]
+let maxCabiEnumCases = 65540
+
+[<Literal>]
+let maxCabiFlags = 64
+
+[<Literal>]
 let maxComponentDepth = 4
 
 [<Literal>]
@@ -116,6 +128,18 @@ let maxComponentSections = 128
 let maxComponentCoreModules = 8
 
 [<Literal>]
+let maxComponentCoreInstances = 32
+
+[<Literal>]
+let maxComponentCoreTypes = 64
+
+[<Literal>]
+let maxComponentInstances = 32
+
+[<Literal>]
+let maxComponentAliases = 64
+
+[<Literal>]
 let maxComponentTypes = 64
 
 [<Literal>]
@@ -126,6 +150,15 @@ let maxComponentExports = 64
 
 [<Literal>]
 let maxComponentCanons = 64
+
+[<Literal>]
+let maxComponentDecls = 256
+
+[<Literal>]
+let maxComponentValues = 64
+
+[<Literal>]
+let maxCoreTypeDepth = 4
 
 [<Literal>]
 let maxComponentNameLen = 256
@@ -3311,8 +3344,51 @@ let private dispatchImport
 
         | _ -> Err NoSys
 
+let private stripInterfaceVersion (name: string) : string =
+    let mutable atPos = -1
+    let mutable i = 0
+    while i < name.Length && atPos < 0 do
+        if name.[i] = '@' then atPos <- i
+        i <- i + 1
+    if atPos < 0 then name else name.Substring(0, atPos)
+
+/// Check whether a component-level import interface is explicitly granted on `host`.
+let isGrantedComponentImport (host: Host) (importName: string) : bool =
+    if host.Revoked then false
+    else
+        let iface = stripInterfaceVersion importName
+        match iface with
+        | "wasi:cli/stdout" -> host.Caps.Stdout.IsSome
+        | "wasi:cli/stderr" -> host.Caps.Stderr.IsSome
+        | "wasi:clocks/monotonic-clock" -> host.Caps.Clock.IsSome
+        | "wasi:clocks/wall-clock" -> host.Caps.Clock.IsSome
+        | "wasi:random/random" -> host.Caps.Rng.IsSome
+        | "wasi:filesystem/types" -> host.Caps.Fs.IsSome
+        | "wasi:sockets/tcp" -> host.Caps.Net.IsSome
+        | "wasi:io/poll" -> true
+        | "wasi:io/streams" -> true
+        | "rbt:cap/fonts" -> host.Caps.Fonts.IsSome
+        | "rbt:cap/kv" -> host.Caps.Kv.IsSome
+        | _ -> false
+
+/// Check whether a core-module import is both known AND explicitly granted on `host`.
+let isGrantedCoreImport (host: Host) (modName: string) (fieldName: string) : bool =
+    if host.Revoked then false
+    else
+        let stripped = stripInterfaceVersion modName
+        if not (isKnownImport stripped fieldName) then false
+        else
+            match stripped with
+            | "wasi_snapshot_preview1" ->
+                match fieldName with
+                | "clock_time_get" -> host.Caps.Clock.IsSome
+                | "random_get" -> host.Caps.Rng.IsSome
+                | "fd_write" | "fd_read" | "fd_close" | "proc_exit" -> true
+                | _ -> false
+            | _ -> isGrantedComponentImport host stripped
+
 // ============================================================================
-// Pure-F# Wasm Stack-Machine Interpreter (no host recursion)
+// Pure-F# Wasm Stack-Machine Interpreter (no host recursion, multi-module)
 // ============================================================================
 
 type private CtrlFrame = {
@@ -3324,7 +3400,9 @@ type private CtrlFrame = {
 }
 
 type private CallFrame = {
+    mutable InstIdx: int
     mutable FuncIdx: int
+    mutable IsBridge: bool
     mutable Body: byte[]
     mutable BodyLen: int
     mutable Pc: int
@@ -3335,6 +3413,18 @@ type private CallFrame = {
     mutable ResultCount: int
 }
 
+type private LinkedImportBinding =
+    | BindHost of modName: string * fieldName: string
+    | BindCoreFunc of instIdx: int * funcIdx: int * isBridge: bool
+
+type private LinkedWasmInst = {
+    Mod: WasmModule
+    Mem: byte[]
+    mutable MemLen: int
+    Globals: int64[]
+    BoundImports: LinkedImportBinding[]
+}
+
 type WasmInstance = private {
     Host: Host
     Mod: WasmModule
@@ -3342,6 +3432,27 @@ type WasmInstance = private {
     mutable MemLen: int
     Globals: int64[]
 }
+
+let private instantiateParsedModule
+    (m: WasmModule)
+    (bindings: LinkedImportBinding[])
+    : WasiResult<LinkedWasmInst> =
+    if bindings.Length <> m.Imports.Length then Err Inval
+    else
+        let memPages = if m.HasMemory then m.MinPages else 0
+        let maxBytes = m.MaxPages * 65536
+        let mem = Array.zeroCreate<byte> maxBytes
+        let memLen = memPages * 65536
+        let mutable dataErr = false
+        for i = 0 to m.DataSegs.Length - 1 do
+            let seg = m.DataSegs.[i]
+            if not (memRangeOk memLen seg.Offset seg.Bytes.Length) then dataErr <- true
+            else copyBytes seg.Bytes 0 mem seg.Offset seg.Bytes.Length
+        if dataErr then Err Fault
+        else
+            let globals = Array.zeroCreate<int64> m.GlobalInits.Length
+            for i = 0 to m.GlobalInits.Length - 1 do globals.[i] <- m.GlobalInits.[i]
+            Ok { Mod = m; Mem = mem; MemLen = memLen; Globals = globals; BoundImports = bindings }
 
 /// Instantiate a WebAssembly v1 (.wasm) binary module with fail-closed import
 /// validation and bounded linear memory allocation (before running any code).
@@ -3357,53 +3468,41 @@ let instantiateModule
         | Ok m ->
             // Fail-closed import check BEFORE running any code.
             let mutable badImport = false
+            let bindings = Array.zeroCreate<LinkedImportBinding> m.Imports.Length
             for i = 0 to m.Imports.Length - 1 do
                 let imp = m.Imports.[i]
                 if not (isKnownImport imp.Module imp.Name) then badImport <- true
+                else bindings.[i] <- BindHost (imp.Module, imp.Name)
             if badImport then Err NoSys
             else
-                // Allocate linear memory (bounded).
-                let memPages = if m.HasMemory then m.MinPages else 0
-                let maxBytes = m.MaxPages * 65536
-                let mem = Array.zeroCreate<byte> maxBytes
-                let memLen = memPages * 65536
-                let mutable dataErr = false
-                for i = 0 to m.DataSegs.Length - 1 do
-                    let seg = m.DataSegs.[i]
-                    if not (memRangeOk memLen seg.Offset seg.Bytes.Length) then dataErr <- true
-                    else copyBytes seg.Bytes 0 mem seg.Offset seg.Bytes.Length
-                if dataErr then Err Fault
-                else
-                    let globals = Array.zeroCreate<int64> m.GlobalInits.Length
-                    for i = 0 to m.GlobalInits.Length - 1 do globals.[i] <- m.GlobalInits.[i]
-                    Ok { Host = host; Mod = m; Mem = mem; MemLen = memLen; Globals = globals }
+                match instantiateParsedModule m bindings with
+                | Err e -> Err e
+                | Ok lwi ->
+                    Ok { Host = host; Mod = lwi.Mod; Mem = lwi.Mem; MemLen = lwi.MemLen; Globals = lwi.Globals }
 
 let instanceMemory (inst: WasmInstance) : byte[] = inst.Mem
 let instanceMemorySize (inst: WasmInstance) : int = inst.MemLen
 
-/// Call an exported function on an already-instantiated WasmInstance.
-/// Zero host recursion, strict fuel metering, bounded stack/frames/memory.
-let callInstanceFunc
-    (inst: WasmInstance)
-    (entryExport: string)
+/// Shared zero-recursion multi-module Wasm execution loop.
+/// Dispatches cross-module core calls and canon lift/lower bridges on one
+/// bounded frame stack with a shared fuel budget and per-module memory/globals.
+let private execLinkedEntry
+    (host: Host)
+    (wasmInsts: LinkedWasmInst[])
+    (entryInstIdx: int)
+    (entryFunc: int)
     (entryArgs: int64[])
     (fuelLimit: int)
+    (entryIsBridge: bool)
     : WasiResult<WasmRunResult> =
-    let host = inst.Host
-    let m = inst.Mod
-    let mem = inst.Mem
-    let globals = inst.Globals
     if host.Revoked then Err Perm
+    elif entryInstIdx < 0 || entryInstIdx >= wasmInsts.Length then Err NoEnt
     else
-        // Find exported function.
-        let mutable entryFunc = -1
-        for i = 0 to m.Exports.Length - 1 do
-            let ex = m.Exports.[i]
-            if ex.Kind = 0x00uy && ex.Name = entryExport then entryFunc <- ex.Index
-        if entryFunc < m.Imports.Length || entryFunc >= m.Imports.Length + m.FuncTypeIdxs.Length then
+        let entryInst = wasmInsts.[entryInstIdx]
+        let entryMod = entryInst.Mod
+        if entryFunc < entryMod.Imports.Length || entryFunc >= entryMod.Imports.Length + entryMod.FuncTypeIdxs.Length then
             Err NoEnt
         else
-            let mutable memLen = inst.MemLen
             let stack = Array.zeroCreate<int64> maxStackDepth
             let mutable sp = 0
             let locals = Array.zeroCreate<int64> (maxCallDepth * maxLocalsPerFunc)
@@ -3412,46 +3511,53 @@ let callInstanceFunc
                 ctrls.[i] <- { IsLoop = false; StartPos = 0; EndPos = 0; StackHeight = 0; HasResult = false }
             let frames : CallFrame[] = Array.zeroCreate<CallFrame> maxCallDepth
 
-            let setupFrame (depth: int) (funcIdx: int) (args: int64[]) : WasiResult<CallFrame> =
-                let localIdx = funcIdx - m.Imports.Length
-                let body = m.CodeBodies.[localIdx]
-                let fType = m.Types.[m.FuncTypeIdxs.[localIdx]]
-                if args.Length <> fType.Params.Length then Err Inval
+            let setupFrame (depth: int) (instIdx: int) (funcIdx: int) (args: int64[]) (isBridge: bool) : WasiResult<CallFrame> =
+                if instIdx < 0 || instIdx >= wasmInsts.Length then Err Inval
                 else
-                    let br = { Bytes = body; Pos = 0; Limit = body.Length }
-                    match rdLebU32 br with
-                    | Err e -> Err e
-                    | Ok declCntU ->
-                        let mutable extraLocals = 0
-                        let mutable lErr = false
-                        let mutable di = 0u
-                        while di < declCntU && not lErr do
-                            match rdLebU32 br, rdU8 br with
-                            | Ok cU, Ok _vt -> extraLocals <- extraLocals + int cU
-                            | _ -> lErr <- true
-                            di <- di + 1u
-                        if lErr || fType.Params.Length + extraLocals > maxLocalsPerFunc then Err Inval
+                    let cm = wasmInsts.[instIdx].Mod
+                    let localIdx = funcIdx - cm.Imports.Length
+                    if localIdx < 0 || localIdx >= cm.FuncTypeIdxs.Length then Err Inval
+                    else
+                        let body = cm.CodeBodies.[localIdx]
+                        let fType = cm.Types.[cm.FuncTypeIdxs.[localIdx]]
+                        if args.Length <> fType.Params.Length then Err Inval
                         else
-                            let lBase = depth * maxLocalsPerFunc
-                            for i = 0 to fType.Params.Length + extraLocals - 1 do locals.[lBase + i] <- 0L
-                            for i = 0 to args.Length - 1 do locals.[lBase + i] <- args.[i]
-                            let cBase = depth * maxControlDepth
-                            ctrls.[cBase].IsLoop <- false
-                            ctrls.[cBase].StartPos <- br.Pos
-                            ctrls.[cBase].EndPos <- body.Length
-                            ctrls.[cBase].StackHeight <- sp
-                            ctrls.[cBase].HasResult <- fType.Results.Length > 0
-                            Ok { FuncIdx = funcIdx
-                                 Body = body
-                                 BodyLen = body.Length
-                                 Pc = br.Pos
-                                 LocalBase = lBase
-                                 CtrlBase = cBase
-                                 CtrlDepth = 1
-                                 StackBase = sp
-                                 ResultCount = fType.Results.Length }
+                            let br = { Bytes = body; Pos = 0; Limit = body.Length }
+                            match rdLebU32 br with
+                            | Err e -> Err e
+                            | Ok declCntU ->
+                                let mutable extraLocals = 0
+                                let mutable lErr = false
+                                let mutable di = 0u
+                                while di < declCntU && not lErr do
+                                    match rdLebU32 br, rdU8 br with
+                                    | Ok cU, Ok _vt -> extraLocals <- extraLocals + int cU
+                                    | _ -> lErr <- true
+                                    di <- di + 1u
+                                if lErr || fType.Params.Length + extraLocals > maxLocalsPerFunc then Err Inval
+                                else
+                                    let lBase = depth * maxLocalsPerFunc
+                                    for i = 0 to fType.Params.Length + extraLocals - 1 do locals.[lBase + i] <- 0L
+                                    for i = 0 to args.Length - 1 do locals.[lBase + i] <- args.[i]
+                                    let cBase = depth * maxControlDepth
+                                    ctrls.[cBase].IsLoop <- false
+                                    ctrls.[cBase].StartPos <- br.Pos
+                                    ctrls.[cBase].EndPos <- body.Length
+                                    ctrls.[cBase].StackHeight <- sp
+                                    ctrls.[cBase].HasResult <- fType.Results.Length > 0
+                                    Ok { InstIdx = instIdx
+                                         FuncIdx = funcIdx
+                                         IsBridge = isBridge
+                                         Body = body
+                                         BodyLen = body.Length
+                                         Pc = br.Pos
+                                         LocalBase = lBase
+                                         CtrlBase = cBase
+                                         CtrlDepth = 1
+                                         StackBase = sp
+                                         ResultCount = fType.Results.Length }
 
-            match setupFrame 0 entryFunc entryArgs with
+            match setupFrame 0 entryInstIdx entryFunc entryArgs entryIsBridge with
             | Err e -> Err e
             | Ok f0 ->
                 frames.[0] <- f0
@@ -3519,7 +3625,6 @@ let callInstanceFunc
                             fr.CtrlDepth <- targetIdx + 1
                             fr.Pc <- cf.StartPos
                         elif targetIdx = 0 then
-                            // Return from function
                             let hasRet = fr.ResultCount > 0
                             let rv = if hasRet then carryVal else 0L
                             if callDepth = 0 then
@@ -3537,6 +3642,10 @@ let callInstanceFunc
                     fuel <- fuel - 1
                     steps <- steps + 1
                     let fr = frames.[callDepth]
+                    let curInst = wasmInsts.[fr.InstIdx]
+                    let m = curInst.Mod
+                    let mem = curInst.Mem
+                    let globals = curInst.Globals
                     if fr.Pc >= fr.BodyLen then
                         trapErr <- Some Inval
                     else
@@ -3642,12 +3751,31 @@ let callInstanceFunc
                                     let callArgs = Array.zeroCreate<int64> argc
                                     for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
                                     if trapErr.IsNone then
-                                        match dispatchImport host mem memLen imp callArgs with
-                                        | Err e -> trapErr <- Some e
-                                        | Ok None ->
-                                            halted <- true
-                                        | Ok (Some v) ->
-                                            if fType.Results.Length > 0 then push v
+                                        match curInst.BoundImports.[target] with
+                                        | BindHost (hMod, hField) ->
+                                            let strippedMod = stripInterfaceVersion hMod
+                                            let dispImp = { Module = strippedMod; Name = hField; TypeIdx = imp.TypeIdx }
+                                            match dispatchImport host mem curInst.MemLen dispImp callArgs with
+                                            | Err e -> trapErr <- Some e
+                                            | Ok None -> halted <- true
+                                            | Ok (Some v) ->
+                                                if fType.Results.Length > 0 then push v
+                                        | BindCoreFunc (targetInstIdx, targetFuncIdx, isBridge) ->
+                                            let mutable cycleHit = false
+                                            if isBridge then
+                                                let mutable ci = 0
+                                                while ci <= callDepth && not cycleHit do
+                                                    if frames.[ci].InstIdx = targetInstIdx && frames.[ci].FuncIdx = targetFuncIdx && frames.[ci].IsBridge then
+                                                        cycleHit <- true
+                                                    ci <- ci + 1
+                                            if cycleHit then trapErr <- Some Loop
+                                            elif callDepth + 1 >= maxCallDepth then trapErr <- Some Overflow
+                                            else
+                                                match setupFrame (callDepth + 1) targetInstIdx targetFuncIdx callArgs isBridge with
+                                                | Err e -> trapErr <- Some e
+                                                | Ok nf ->
+                                                    callDepth <- callDepth + 1
+                                                    frames.[callDepth] <- nf
                                 elif target < m.Imports.Length + m.FuncTypeIdxs.Length then
                                     if callDepth + 1 >= maxCallDepth then trapErr <- Some Overflow
                                     else
@@ -3656,7 +3784,7 @@ let callInstanceFunc
                                         let callArgs = Array.zeroCreate<int64> argc
                                         for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
                                         if trapErr.IsNone then
-                                            match setupFrame (callDepth + 1) target callArgs with
+                                            match setupFrame (callDepth + 1) fr.InstIdx target callArgs false with
                                             | Err e -> trapErr <- Some e
                                             | Ok nf ->
                                                 callDepth <- callDepth + 1
@@ -3701,7 +3829,7 @@ let callInstanceFunc
                                 else 2
                             if trapErr.IsNone then
                                 let at = int64 (uint32 baseOff) + int64 (uint32 memOff)
-                                if at < 0L || at + int64 width > int64 memLen then trapErr <- Some Fault
+                                if at < 0L || at + int64 width > int64 curInst.MemLen then trapErr <- Some Fault
                                 else
                                     let p = int at
                                     let v =
@@ -3725,7 +3853,7 @@ let callInstanceFunc
                                 else 2
                             if trapErr.IsNone then
                                 let at = int64 (uint32 baseOff) + int64 (uint32 memOff)
-                                if at < 0L || at + int64 width > int64 memLen then trapErr <- Some Fault
+                                if at < 0L || at + int64 width > int64 curInst.MemLen then trapErr <- Some Fault
                                 else
                                     let p = int at
                                     match op with
@@ -3737,14 +3865,14 @@ let callInstanceFunc
                                         mem.[p + 1] <- byte ((v >>> 8) &&& 0xFFL)
                         | 0x3F -> // memory.size
                             let _z = readUImm fr
-                            push (int64 (memLen >>> 16))
+                            push (int64 (curInst.MemLen >>> 16))
                         | 0x40 -> // memory.grow
                             let _z = readUImm fr
                             let delta = int (pop ())
-                            let curPages = memLen >>> 16
+                            let curPages = curInst.MemLen >>> 16
                             if delta < 0 || curPages + delta > m.MaxPages then push -1L
                             else
-                                memLen <- (curPages + delta) * 65536
+                                curInst.MemLen <- (curPages + delta) * 65536
                                 push (int64 curPages)
                         | 0x41 -> // i32.const
                             let v = readI32Imm fr
@@ -3830,16 +3958,42 @@ let callInstanceFunc
                             if trapErr.IsNone then push (int64 v)
                         | _ -> trapErr <- Some NoSys
 
-                inst.MemLen <- memLen
                 match trapErr with
                 | Some e -> Err e
                 | None when not halted -> Err NoSpc // out of fuel
                 | None ->
                     Ok { ReturnValue = retVal
-                         Memory = mem
-                         MemorySize = memLen
+                         Memory = entryInst.Mem
+                         MemorySize = entryInst.MemLen
                          StepsUsed = steps
                          ExitCode = host.ExitCode }
+
+/// Call an exported function on an already-instantiated WasmInstance.
+/// Zero host recursion, strict fuel metering, bounded stack/frames/memory.
+let callInstanceFunc
+    (inst: WasmInstance)
+    (entryExport: string)
+    (entryArgs: int64[])
+    (fuelLimit: int)
+    : WasiResult<WasmRunResult> =
+    if inst.Host.Revoked then Err Perm
+    else
+        let m = inst.Mod
+        let mutable entryFunc = -1
+        for i = 0 to m.Exports.Length - 1 do
+            let ex = m.Exports.[i]
+            if ex.Kind = 0x00uy && ex.Name = entryExport then entryFunc <- ex.Index
+        if entryFunc < m.Imports.Length || entryFunc >= m.Imports.Length + m.FuncTypeIdxs.Length then
+            Err NoEnt
+        else
+            let bindings = Array.zeroCreate<LinkedImportBinding> m.Imports.Length
+            for i = 0 to m.Imports.Length - 1 do
+                bindings.[i] <- BindHost (m.Imports.[i].Module, m.Imports.[i].Name)
+            let lwi : LinkedWasmInst =
+                { Mod = m; Mem = inst.Mem; MemLen = inst.MemLen; Globals = inst.Globals; BoundImports = bindings }
+            let res = execLinkedEntry inst.Host [| lwi |] 0 entryFunc entryArgs fuelLimit false
+            inst.MemLen <- lwi.MemLen
+            res
 
 /// Execute an exported function of a real WebAssembly v1 (.wasm) binary module
 /// under strict capability isolation, fuel metering, and bounds checks.
@@ -3944,7 +4098,17 @@ let cabiAllocOfInstance (inst: WasmInstance) (reallocExport: string) (fuelLimit:
                     cabiAllocValidatePtr inst.MemLen ptr align newSize
       MemLen = fun _ -> inst.MemLen }
 
-type CabiType =
+type CabiField = {
+    Name: string
+    Ty: CabiType
+}
+
+and CabiCase = {
+    Name: string
+    Payload: CabiType option
+}
+
+and CabiType =
     | CabiBool
     | CabiU8
     | CabiS8
@@ -3958,8 +4122,17 @@ type CabiType =
     | CabiList of elem: CabiType
     | CabiOption of inner: CabiType
     | CabiResult of okType: CabiType option * errType: CabiType option
+    | CabiRecord of fields: CabiField[]
+    | CabiVariant of cases: CabiCase[]
+    | CabiEnum of labels: string[]
+    | CabiFlags of labels: string[]
 
-type CabiVal =
+type CabiFieldVal = {
+    Name: string
+    Value: CabiVal
+}
+
+and CabiVal =
     | CValBool of bool
     | CValU8 of byte
     | CValS8 of int
@@ -3974,16 +4147,66 @@ type CabiVal =
     | CValOption of CabiVal option
     | CValResultOk of CabiVal option
     | CValResultErr of CabiVal option
+    | CValRecord of fields: CabiFieldVal[]
+    | CValVariant of caseIdx: int * payload: CabiVal option
+    | CValEnum of caseIdx: int
+    | CValFlags of bits: uint64
+
+let private cabiDiscWidth (numCases: int) : int =
+    if numCases <= 256 then 1
+    elif numCases <= 65536 then 2
+    else 4
+
+let private cabiFlagsLayout (numFlags: int) : WasiResult<struct (int * int)> =
+    if numFlags <= 0 || numFlags > maxCabiFlags then Err Inval
+    elif numFlags <= 8 then Ok (struct (1, 1))
+    elif numFlags <= 16 then Ok (struct (2, 2))
+    elif numFlags <= 32 then Ok (struct (4, 4))
+    else Ok (struct (4, 8))
+
+let private cabiFlagsMask (numFlags: int) : uint64 =
+    if numFlags >= 64 then 0xFFFFFFFFFFFFFFFFUL
+    else (1UL <<< numFlags) - 1UL
+
+let private cabiReadDisc (mem: byte[]) (memLen: int) (at: int) (discW: int) : WasiResult<uint64> =
+    if not (memRangeOk memLen at discW) then Err Fault
+    elif (at % discW) <> 0 then Err Inval
+    elif discW = 1 then Ok (uint64 mem.[at])
+    elif discW = 2 then Ok (uint64 (readU16LE mem at))
+    elif discW = 4 then Ok (uint64 (readU32LE mem at))
+    else Err Inval
+
+let private cabiWriteDisc (mem: byte[]) (memLen: int) (at: int) (discW: int) (tag: uint32) : WasiResult<unit> =
+    if not (memRangeOk memLen at discW) then Err Fault
+    elif (at % discW) <> 0 then Err Inval
+    elif discW = 1 then
+        if tag > 0xFFu then Err Inval
+        else
+            mem.[at] <- byte tag
+            Ok ()
+    elif discW = 2 then
+        if tag > 0xFFFFu then Err Inval
+        else
+            mem.[at] <- byte (tag &&& 0xFFu)
+            mem.[at + 1] <- byte ((tag >>> 8) &&& 0xFFu)
+            Ok ()
+    elif discW = 4 then
+        writeU32LE mem at tag
+        Ok ()
+    else Err Inval
 
 type private LayoutWork =
     | LWorkType of ty: CabiType * depth: int
     | LWorkOption
     | LWorkResult of hasOk: bool * hasErr: bool
+    | LWorkRecordStep of fields: CabiField[] * idx: int * curOff: int64 * maxA: int * depth: int
+    | LWorkVariantStep of cases: CabiCase[] * idx: int * maxPA: int * maxPSz: int64 * depth: int
 
 /// Compute canonical ABI (align, byteSize) iteratively (zero host recursion,
 /// bounded nesting depth maxCabiDepth, overflow-free int64 checks).
+/// Covers primitives, string, list, option, result, record, variant, enum, flags.
 let cabiLayout (ty: CabiType) : WasiResult<struct (int * int)> =
-    let maxW = maxCabiDepth * 4 + 8
+    let maxW = maxCabiDepth * 4 + 16
     let work = Array.zeroCreate<LayoutWork> maxW
     let alignStack = Array.zeroCreate<int> maxW
     let sizeStack = Array.zeroCreate<int64> maxW
@@ -4025,6 +4248,40 @@ let cabiLayout (ty: CabiType) : WasiResult<struct (int * int)> =
                         match okT with
                         | Some ot -> work.[wp] <- LWorkType (ot, d + 1); wp <- wp + 1
                         | None -> ()
+                | CabiRecord fields ->
+                    if fields.Length = 0 || fields.Length > maxCabiRecordFields then err <- Some Inval
+                    elif wp + 2 > maxW then err <- Some Overflow
+                    else
+                        work.[wp] <- LWorkRecordStep (fields, 0, 0L, 1, d); wp <- wp + 1
+                        work.[wp] <- LWorkType (fields.[0].Ty, d + 1); wp <- wp + 1
+                | CabiVariant cases ->
+                    if cases.Length = 0 || cases.Length > maxCabiVariantCases then err <- Some Inval
+                    else
+                        let mutable firstIdx = -1
+                        let mutable ci = 0
+                        while ci < cases.Length && firstIdx < 0 do
+                            if cases.[ci].Payload.IsSome then firstIdx <- ci
+                            ci <- ci + 1
+                        let discW = cabiDiscWidth cases.Length
+                        if firstIdx < 0 then
+                            alignStack.[vp] <- discW; sizeStack.[vp] <- int64 discW; vp <- vp + 1
+                        elif wp + 2 > maxW then err <- Some Overflow
+                        else
+                            match cases.[firstIdx].Payload with
+                            | Some pt ->
+                                work.[wp] <- LWorkVariantStep (cases, firstIdx, 1, 0L, d); wp <- wp + 1
+                                work.[wp] <- LWorkType (pt, d + 1); wp <- wp + 1
+                            | None -> err <- Some Inval
+                | CabiEnum labels ->
+                    if labels.Length = 0 || labels.Length > maxCabiEnumCases then err <- Some Inval
+                    else
+                        let discW = cabiDiscWidth labels.Length
+                        alignStack.[vp] <- discW; sizeStack.[vp] <- int64 discW; vp <- vp + 1
+                | CabiFlags labels ->
+                    match cabiFlagsLayout labels.Length with
+                    | Err e -> err <- Some e
+                    | Ok (struct (fa, fsz)) ->
+                        alignStack.[vp] <- fa; sizeStack.[vp] <- int64 fsz; vp <- vp + 1
         | LWorkOption ->
             if vp < 1 then err <- Some Inval
             else
@@ -4058,6 +4315,55 @@ let cabiLayout (ty: CabiType) : WasiResult<struct (int * int)> =
                 if total > 0x7FFFFFFFL then err <- Some Overflow
                 else
                     alignStack.[vp] <- pa; sizeStack.[vp] <- total; vp <- vp + 1
+        | LWorkRecordStep (fields, idx, curOff, maxA, d) ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                let fa = alignStack.[vp]
+                let fsz = sizeStack.[vp]
+                let nextMaxA = max maxA fa
+                let aligned = cabiAlignUp curOff fa
+                let nextOff = aligned + fsz
+                if nextOff > 0x7FFFFFFFL then err <- Some Overflow
+                elif idx + 1 < fields.Length then
+                    if wp + 2 > maxW then err <- Some Overflow
+                    else
+                        work.[wp] <- LWorkRecordStep (fields, idx + 1, nextOff, nextMaxA, d); wp <- wp + 1
+                        work.[wp] <- LWorkType (fields.[idx + 1].Ty, d + 1); wp <- wp + 1
+                else
+                    let total = cabiAlignUp nextOff nextMaxA
+                    if total > 0x7FFFFFFFL then err <- Some Overflow
+                    else
+                        alignStack.[vp] <- nextMaxA; sizeStack.[vp] <- total; vp <- vp + 1
+        | LWorkVariantStep (cases, idx, maxPA, maxPSz, d) ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                let ca = alignStack.[vp]
+                let csz = sizeStack.[vp]
+                let nextMaxPA = max maxPA ca
+                let nextMaxPSz = max maxPSz csz
+                let mutable nextIdx = -1
+                let mutable ci = idx + 1
+                while ci < cases.Length && nextIdx < 0 do
+                    if cases.[ci].Payload.IsSome then nextIdx <- ci
+                    ci <- ci + 1
+                if nextIdx >= 0 then
+                    if wp + 2 > maxW then err <- Some Overflow
+                    else
+                        match cases.[nextIdx].Payload with
+                        | Some pt ->
+                            work.[wp] <- LWorkVariantStep (cases, nextIdx, nextMaxPA, nextMaxPSz, d); wp <- wp + 1
+                            work.[wp] <- LWorkType (pt, d + 1); wp <- wp + 1
+                        | None -> err <- Some Inval
+                else
+                    let discW = cabiDiscWidth cases.Length
+                    let va = max discW nextMaxPA
+                    let pOff = cabiAlignUp (int64 discW) nextMaxPA
+                    let total = cabiAlignUp (pOff + nextMaxPSz) va
+                    if total > 0x7FFFFFFFL then err <- Some Overflow
+                    else
+                        alignStack.[vp] <- va; sizeStack.[vp] <- total; vp <- vp + 1
     match err with
     | Some e -> Err e
     | None when vp <> 1 -> Err Inval
@@ -4073,19 +4379,77 @@ let cabiSize (ty: CabiType) : WasiResult<int> =
     | Ok (struct (_, sz)) -> Ok sz
     | Err e -> Err e
 
+/// Compute canonical record layout: (maxAlign, totalSize, fieldOffsets).
+let cabiRecordLayout (fields: CabiField[]) : WasiResult<struct (int * int * int[])> =
+    if fields.Length = 0 || fields.Length > maxCabiRecordFields then Err Inval
+    else
+        let offs = Array.zeroCreate<int> fields.Length
+        let mutable maxA = 1
+        let mutable cur = 0L
+        let mutable err : WasiErrno option = None
+        let mutable i = 0
+        while i < fields.Length && err.IsNone do
+            match cabiLayout fields.[i].Ty with
+            | Err e -> err <- Some e
+            | Ok (struct (a, sz)) ->
+                maxA <- max maxA a
+                cur <- cabiAlignUp cur a
+                if cur + int64 sz > 0x7FFFFFFFL then err <- Some Overflow
+                else
+                    offs.[i] <- int cur
+                    cur <- cur + int64 sz
+            i <- i + 1
+        match err with
+        | Some e -> Err e
+        | None ->
+            let total = cabiAlignUp cur maxA
+            if total > 0x7FFFFFFFL then Err Overflow
+            else Ok (struct (maxA, int total, offs))
+
+/// Compute canonical variant layout: (maxAlign, totalSize, discWidth, payloadOff).
+let cabiVariantLayout (cases: CabiCase[]) : WasiResult<struct (int * int * int * int)> =
+    if cases.Length = 0 || cases.Length > maxCabiVariantCases then Err Inval
+    else
+        let discW = cabiDiscWidth cases.Length
+        let mutable maxPA = 1
+        let mutable maxPSz = 0L
+        let mutable err : WasiErrno option = None
+        let mutable i = 0
+        while i < cases.Length && err.IsNone do
+            match cases.[i].Payload with
+            | None -> ()
+            | Some pt ->
+                match cabiLayout pt with
+                | Err e -> err <- Some e
+                | Ok (struct (ca, csz)) ->
+                    maxPA <- max maxPA ca
+                    maxPSz <- max maxPSz (int64 csz)
+            i <- i + 1
+        match err with
+        | Some e -> Err e
+        | None ->
+            let va = max discW maxPA
+            let pOff = cabiAlignUp (int64 discW) maxPA
+            let total = cabiAlignUp (pOff + maxPSz) va
+            if total > 0x7FFFFFFFL then Err Overflow
+            else Ok (struct (va, int total, discW, int pOff))
+
 type private LiftTask =
     | LtRead of ty: CabiType * off: int * depth: int
     | LtWrapOption
     | LtWrapResultOk
     | LtWrapResultErr
     | LtWrapList of count: int
+    | LtWrapRecord of fields: CabiField[]
+    | LtWrapVariant of caseIdx: int
 
 [<Literal>]
 let private maxCabiWorkItems = 8192
 
 /// Lift a typed Canonical ABI value from guest linear memory at `off`.
-/// Enforces strict UTF-8 validation, valid discriminants, alignment,
-/// overflow-free bounds checks, and zero host recursion.
+/// Enforces strict UTF-8 validation, valid discriminants (1/2/4-byte),
+/// unused flag-bit rejection, alignment, overflow-free bounds checks,
+/// and zero host recursion.
 let cabiLift (mem: byte[]) (memLen: int) (ty: CabiType) (off: int) : WasiResult<CabiVal> =
     let work = Array.zeroCreate<LiftTask> maxCabiWorkItems
     let vals = Array.zeroCreate<CabiVal> maxCabiWorkItems
@@ -4125,6 +4489,24 @@ let cabiLift (mem: byte[]) (memLen: int) (ty: CabiType) (off: int) : WasiResult<
                     arr.[i] <- vals.[vp]
                     i <- i - 1
                 vals.[vp] <- CValList arr
+                vp <- vp + 1
+        | LtWrapRecord fields ->
+            let count = fields.Length
+            if vp < count then err <- Some Inval
+            else
+                let arr = Array.zeroCreate<CabiFieldVal> count
+                let mutable i = count - 1
+                while i >= 0 do
+                    vp <- vp - 1
+                    arr.[i] <- { Name = fields.[i].Name; Value = vals.[vp] }
+                    i <- i - 1
+                vals.[vp] <- CValRecord arr
+                vp <- vp + 1
+        | LtWrapVariant caseIdx ->
+            if vp < 1 then err <- Some Inval
+            else
+                vp <- vp - 1
+                vals.[vp] <- CValVariant (caseIdx, Some vals.[vp])
                 vp <- vp + 1
         | LtRead (t, at, d) ->
             if d > maxCabiDepth then err <- Some Inval
@@ -4255,6 +4637,67 @@ let cabiLift (mem: byte[]) (memLen: int) (ty: CabiType) (off: int) : WasiResult<
                                         let eOff = int (int64 ptrU + int64 i * int64 esz)
                                         work.[wp] <- LtRead (elem, eOff, d + 1); wp <- wp + 1
                                         i <- i - 1
+                | CabiRecord fields ->
+                    match cabiRecordLayout fields with
+                    | Err e -> err <- Some e
+                    | Ok (struct (ra, rsz, offs)) ->
+                        if not (memRangeOk memLen at rsz) then err <- Some Fault
+                        elif (at % ra) <> 0 then err <- Some Inval
+                        elif wp + 1 + fields.Length > maxCabiWorkItems then err <- Some NoSpc
+                        else
+                            work.[wp] <- LtWrapRecord fields; wp <- wp + 1
+                            let mutable i = fields.Length - 1
+                            while i >= 0 do
+                                work.[wp] <- LtRead (fields.[i].Ty, at + offs.[i], d + 1); wp <- wp + 1
+                                i <- i - 1
+                | CabiVariant cases ->
+                    match cabiVariantLayout cases with
+                    | Err e -> err <- Some e
+                    | Ok (struct (va, vsz, discW, pOff)) ->
+                        if not (memRangeOk memLen at vsz) then err <- Some Fault
+                        elif (at % va) <> 0 then err <- Some Inval
+                        else
+                            match cabiReadDisc mem memLen at discW with
+                            | Err e -> err <- Some e
+                            | Ok tagU ->
+                                if tagU >= uint64 cases.Length then err <- Some Inval
+                                else
+                                    let idx = int tagU
+                                    match cases.[idx].Payload with
+                                    | None ->
+                                        vals.[vp] <- CValVariant (idx, None); vp <- vp + 1
+                                    | Some pt ->
+                                        if wp + 2 > maxCabiWorkItems then err <- Some NoSpc
+                                        else
+                                            work.[wp] <- LtWrapVariant idx; wp <- wp + 1
+                                            work.[wp] <- LtRead (pt, at + pOff, d + 1); wp <- wp + 1
+                | CabiEnum labels ->
+                    if labels.Length = 0 || labels.Length > maxCabiEnumCases then err <- Some Inval
+                    else
+                        let discW = cabiDiscWidth labels.Length
+                        match cabiReadDisc mem memLen at discW with
+                        | Err e -> err <- Some e
+                        | Ok tagU ->
+                            if tagU >= uint64 labels.Length then err <- Some Inval
+                            else vals.[vp] <- CValEnum (int tagU); vp <- vp + 1
+                | CabiFlags labels ->
+                    match cabiFlagsLayout labels.Length with
+                    | Err e -> err <- Some e
+                    | Ok (struct (fa, fsz)) ->
+                        if not (memRangeOk memLen at fsz) then err <- Some Fault
+                        elif (at % fa) <> 0 then err <- Some Inval
+                        else
+                            let rawBits =
+                                if fsz = 1 then uint64 mem.[at]
+                                elif fsz = 2 then uint64 (readU16LE mem at)
+                                elif fsz = 4 then uint64 (readU32LE mem at)
+                                else
+                                    let lo = uint64 (readU32LE mem at)
+                                    let hi = uint64 (readU32LE mem (at + 4))
+                                    lo ||| (hi <<< 32)
+                            let mask = cabiFlagsMask labels.Length
+                            if (rawBits &&& (~~~mask)) <> 0UL then err <- Some Inval
+                            else vals.[vp] <- CValFlags rawBits; vp <- vp + 1
     match err with
     | Some e -> Err e
     | None when vp <> 1 -> Err Inval
@@ -4269,7 +4712,8 @@ type private LowerTask = {
 
 /// Lower a typed Canonical ABI value into guest linear memory at `off` using
 /// `alloc` (guest cabi_realloc or bounded bump adapter).
-/// Zero host recursion, strict UTF-8 encoding, overflow-free bounds checks.
+/// Zero host recursion, strict UTF-8 encoding, discriminant/flag validation,
+/// and overflow-free bounds checks.
 let cabiLower (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (ty: CabiType) (value: CabiVal) (off: int) : WasiResult<unit> =
     let work = Array.zeroCreate<LowerTask> maxCabiWorkItems
     let mutable wp = 0
@@ -4334,13 +4778,13 @@ let cabiLower (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (ty: CabiType) (val
                     | Ok bytes ->
                         match alloc.Realloc mem curMemLen 0 0 1 bytes.Length with
                         | Err e -> err <- Some e
-                        | Ok ptr ->
+                        | Ok allocOff ->
                             curMemLen <- alloc.MemLen curMemLen
-                            match cabiAllocValidatePtr curMemLen ptr 1 bytes.Length with
+                            match cabiAllocValidatePtr curMemLen allocOff 1 bytes.Length with
                             | Err e -> err <- Some e
-                            | Ok vptr ->
-                                if bytes.Length > 0 then copyBytes bytes 0 mem vptr bytes.Length
-                                writeU32LE mem at (uint32 vptr)
+                            | Ok vOff ->
+                                if bytes.Length > 0 then copyBytes bytes 0 mem vOff bytes.Length
+                                writeU32LE mem at (uint32 vOff)
                                 writeU32LE mem (at + 4) (uint32 bytes.Length)
             | CabiOption inner, CValOption optV ->
                 match cabiLayout t, cabiLayout inner with
@@ -4401,8 +4845,8 @@ let cabiLower (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (ty: CabiType) (val
                     | Err e -> err <- Some e
                     | Ok (struct (ea, esz)) ->
                         if elems.Length = 0 then
-                            let emptyPtr = if ea <= curMemLen then ea else 0
-                            writeU32LE mem at (uint32 emptyPtr)
+                            let emptyOff = if ea <= curMemLen then ea else 0
+                            writeU32LE mem at (uint32 emptyOff)
                             writeU32LE mem (at + 4) 0u
                         else
                             let totalBytes = int64 elems.Length * int64 esz
@@ -4411,19 +4855,86 @@ let cabiLower (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (ty: CabiType) (val
                             else
                                 match alloc.Realloc mem curMemLen 0 0 ea (int totalBytes) with
                                 | Err e -> err <- Some e
-                                | Ok ptr ->
+                                | Ok allocOff ->
                                     curMemLen <- alloc.MemLen curMemLen
-                                    match cabiAllocValidatePtr curMemLen ptr ea (int totalBytes) with
+                                    match cabiAllocValidatePtr curMemLen allocOff ea (int totalBytes) with
                                     | Err e -> err <- Some e
-                                    | Ok vptr ->
-                                        writeU32LE mem at (uint32 vptr)
+                                    | Ok vOff ->
+                                        writeU32LE mem at (uint32 vOff)
                                         writeU32LE mem (at + 4) (uint32 elems.Length)
                                         let mutable i = elems.Length - 1
                                         while i >= 0 do
-                                            let eOff = int (int64 vptr + int64 i * int64 esz)
+                                            let eOff = int (int64 vOff + int64 i * int64 esz)
                                             work.[wp] <- { Ty = elem; Val = elems.[i]; Off = eOff; Depth = d + 1 }
                                             wp <- wp + 1
                                             i <- i - 1
+            | CabiRecord fields, CValRecord fvals ->
+                if fvals.Length <> fields.Length then err <- Some Inval
+                else
+                    match cabiRecordLayout fields with
+                    | Err e -> err <- Some e
+                    | Ok (struct (ra, rsz, offs)) ->
+                        if not (memRangeOk curMemLen at rsz) then err <- Some Fault
+                        elif (at % ra) <> 0 then err <- Some Inval
+                        elif wp + fields.Length > maxCabiWorkItems then err <- Some NoSpc
+                        else
+                            let mutable namesOk = true
+                            let mutable ni = 0
+                            while ni < fields.Length && namesOk do
+                                if fields.[ni].Name <> fvals.[ni].Name then namesOk <- false
+                                ni <- ni + 1
+                            if not namesOk then err <- Some Inval
+                            else
+                                let mutable i = fields.Length - 1
+                                while i >= 0 do
+                                    work.[wp] <- { Ty = fields.[i].Ty; Val = fvals.[i].Value; Off = at + offs.[i]; Depth = d + 1 }
+                                    wp <- wp + 1
+                                    i <- i - 1
+            | CabiVariant cases, CValVariant (caseIdx, payloadOpt) ->
+                if caseIdx < 0 || caseIdx >= cases.Length then err <- Some Inval
+                else
+                    match cabiVariantLayout cases with
+                    | Err e -> err <- Some e
+                    | Ok (struct (va, vsz, discW, pOff)) ->
+                        if not (memRangeOk curMemLen at vsz) then err <- Some Fault
+                        elif (at % va) <> 0 then err <- Some Inval
+                        else
+                            match cabiWriteDisc mem curMemLen at discW (uint32 caseIdx) with
+                            | Err e -> err <- Some e
+                            | Ok () ->
+                                match cases.[caseIdx].Payload, payloadOpt with
+                                | None, None -> ()
+                                | Some pt, Some pv ->
+                                    if wp >= maxCabiWorkItems then err <- Some NoSpc
+                                    else
+                                        work.[wp] <- { Ty = pt; Val = pv; Off = at + pOff; Depth = d + 1 }
+                                        wp <- wp + 1
+                                | _ -> err <- Some Inval
+            | CabiEnum labels, CValEnum caseIdx ->
+                if labels.Length = 0 || labels.Length > maxCabiEnumCases then err <- Some Inval
+                elif caseIdx < 0 || caseIdx >= labels.Length then err <- Some Inval
+                else
+                    let discW = cabiDiscWidth labels.Length
+                    match cabiWriteDisc mem curMemLen at discW (uint32 caseIdx) with
+                    | Ok () -> ()
+                    | Err e -> err <- Some e
+            | CabiFlags labels, CValFlags bits ->
+                match cabiFlagsLayout labels.Length with
+                | Err e -> err <- Some e
+                | Ok (struct (fa, fsz)) ->
+                    if not (memRangeOk curMemLen at fsz) then err <- Some Fault
+                    elif (at % fa) <> 0 then err <- Some Inval
+                    else
+                        let mask = cabiFlagsMask labels.Length
+                        if (bits &&& (~~~mask)) <> 0UL then err <- Some Inval
+                        elif fsz = 1 then mem.[at] <- byte bits
+                        elif fsz = 2 then
+                            mem.[at] <- byte (bits &&& 0xFFUL)
+                            mem.[at + 1] <- byte ((bits >>> 8) &&& 0xFFUL)
+                        elif fsz = 4 then writeU32LE mem at (uint32 bits)
+                        else
+                            writeU32LE mem at (uint32 (bits &&& 0xFFFFFFFFUL))
+                            writeU32LE mem (at + 4) (uint32 ((bits >>> 32) &&& 0xFFFFFFFFUL))
             | _ -> err <- Some Inval
     match err with
     | Some e -> Err e
@@ -4559,15 +5070,55 @@ let cabiLowerResult
     : WasiResult<unit> =
     cabiLower alloc mem memLen (CabiResult (okType, errType)) value off
 
+let cabiLiftRecord (mem: byte[]) (memLen: int) (fields: CabiField[]) (off: int) : WasiResult<CabiFieldVal[]> =
+    match cabiLift mem memLen (CabiRecord fields) off with
+    | Ok (CValRecord fs) -> Ok fs
+    | Ok _ -> Err Inval
+    | Err e -> Err e
+
+let cabiLowerRecord (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (fields: CabiField[]) (values: CabiFieldVal[]) (off: int) : WasiResult<unit> =
+    cabiLower alloc mem memLen (CabiRecord fields) (CValRecord values) off
+
+let cabiLiftVariant (mem: byte[]) (memLen: int) (cases: CabiCase[]) (off: int) : WasiResult<struct (int * CabiVal option)> =
+    match cabiLift mem memLen (CabiVariant cases) off with
+    | Ok (CValVariant (ci, po)) -> Ok (struct (ci, po))
+    | Ok _ -> Err Inval
+    | Err e -> Err e
+
+let cabiLowerVariant (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (cases: CabiCase[]) (caseIdx: int) (payload: CabiVal option) (off: int) : WasiResult<unit> =
+    cabiLower alloc mem memLen (CabiVariant cases) (CValVariant (caseIdx, payload)) off
+
+let cabiLiftEnum (mem: byte[]) (memLen: int) (labels: string[]) (off: int) : WasiResult<int> =
+    match cabiLift mem memLen (CabiEnum labels) off with
+    | Ok (CValEnum ci) -> Ok ci
+    | Ok _ -> Err Inval
+    | Err e -> Err e
+
+let cabiLowerEnum (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (labels: string[]) (caseIdx: int) (off: int) : WasiResult<unit> =
+    cabiLower alloc mem memLen (CabiEnum labels) (CValEnum caseIdx) off
+
+let cabiLiftFlags (mem: byte[]) (memLen: int) (labels: string[]) (off: int) : WasiResult<uint64> =
+    match cabiLift mem memLen (CabiFlags labels) off with
+    | Ok (CValFlags bits) -> Ok bits
+    | Ok _ -> Err Inval
+    | Err e -> Err e
+
+let cabiLowerFlags (alloc: CabiAlloc) (mem: byte[]) (memLen: int) (labels: string[]) (bits: uint64) (off: int) : WasiResult<unit> =
+    cabiLower alloc mem memLen (CabiFlags labels) (CValFlags bits) off
+
 // ============================================================================
-// WebAssembly Component Model Binary Parser (Layer 0x0d)
+// WebAssembly Component Model Binary Parser & Multi-Module Linker (Layer 0x0d)
 //
 // Preamble: 0x00 0x61 0x73 0x6d 0x0d 0x00 0x01 0x00
-// Sections: custom (0), core:module (1), component (4), type (7), canon (8),
-//           import (10), export (11).
-// Zero host recursion: nested components use an explicit bounded stack.
+// Sections: custom (0), core:module (1), core:instance (2), core:type (3),
+//           component (4), instance (5), alias (6), type (7), canon (8),
+//           start (9), import (10), export (11).
+// Zero host recursion: nested components and core:type definitions use explicit
+// bounded stacks; cross-module canon lift/lower executes on one bounded frame
+// stack with shared fuel metering and static+runtime cycle detection.
 // Fail-closed: rejects malformed LEB128/lengths/truncation, exceeded nesting
-// depth, invalid UTF-8 names, and unknown/ungranted imports BEFORE execution.
+// depth, invalid UTF-8 names, bad/forward indices, cycles, and unknown or
+// ungranted imports BEFORE executing any instruction.
 // ============================================================================
 
 type ComponentExternKind =
@@ -4625,12 +5176,90 @@ type ComponentType = {
     Kind: ComponentTypeKind
 }
 
+type CoreInstArg = {
+    Name: string
+    InstanceIdx: int
+}
+
+type CoreInlineExport = {
+    Name: string
+    CoreSort: byte
+    Index: int
+}
+
+type ComponentCoreInstance =
+    | CoreInstInstantiate of modIdx: int * args: CoreInstArg[]
+    | CoreInstFromExports of exports: CoreInlineExport[]
+
+type ComponentCoreTypeKind =
+    | CoreTypeFunc of paramCount: int * resultCount: int
+    | CoreTypeModule of declCount: int
+
+type ComponentCoreType = {
+    Kind: ComponentCoreTypeKind
+}
+
+type CompInstArg = {
+    Name: string
+    Sort: byte
+    CoreSort: byte
+    Index: int
+}
+
+type CompInlineExport = {
+    IsInterface: bool
+    Name: string
+    Sort: byte
+    CoreSort: byte
+    Index: int
+}
+
+type ComponentInstance =
+    | CompInstInstantiate of compIdx: int * args: CompInstArg[]
+    | CompInstFromExports of exports: CompInlineExport[]
+
+type ComponentAliasTarget =
+    | AliasExport of instIdx: int * name: string
+    | AliasCoreExport of coreInstIdx: int * name: string
+    | AliasOuter of outerCount: int * index: int
+
+type ComponentAlias = {
+    Sort: byte
+    CoreSort: byte
+    Target: ComponentAliasTarget
+}
+
+type ComponentStart = {
+    FuncIdx: int
+    ArgValueIdxs: int[]
+    ResultCount: int
+}
+
+type ComponentDecl =
+    | DeclCoreModule of modIdx: int
+    | DeclCoreInstance of ciIdx: int
+    | DeclCoreType of ctIdx: int
+    | DeclInstance of instIdx: int
+    | DeclAlias of aliasIdx: int
+    | DeclType of typeIdx: int
+    | DeclCanon of canonIdx: int
+    | DeclStart
+    | DeclImport of impIdx: int
+    | DeclExport of expIdx: int
+    | DeclNestedComponent
+
 type ParsedComponent = {
     CoreModules: byte[][]
     Types: ComponentType[]
     Imports: ComponentImport[]
     Exports: ComponentExport[]
     Canons: ComponentCanon[]
+    CoreInstances: ComponentCoreInstance[]
+    CoreTypes: ComponentCoreType[]
+    Instances: ComponentInstance[]
+    Aliases: ComponentAlias[]
+    Start: ComponentStart option
+    RootDecls: ComponentDecl[]
     NestedCount: int
     CustomSectionsSkipped: int
     MaxDepthSeen: int
@@ -4642,6 +5271,22 @@ let isComponentBinary (bin: byte[]) : bool =
     && bin.[0] = 0x00uy && bin.[1] = 0x61uy && bin.[2] = 0x73uy && bin.[3] = 0x6Duy
     && bin.[4] = 0x0Duy && bin.[5] = 0x00uy && bin.[6] = 0x01uy && bin.[7] = 0x00uy
 
+let private isValidCoreSort (cs: int) : bool =
+    cs = 0x00 || cs = 0x01 || cs = 0x02 || cs = 0x03 || cs = 0x10 || cs = 0x11 || cs = 0x12
+
+let private isValidCoreValType (vt: int) : bool =
+    vt = 0x7F || vt = 0x7E || vt = 0x7D || vt = 0x7C || vt = 0x7B || vt = 0x70 || vt = 0x6F
+
+let private rdComponentSort (r: Reader) : WasiResult<struct (byte * byte)> =
+    match rdU8 r with
+    | Err e -> Err e
+    | Ok 0x00 ->
+        match rdU8 r with
+        | Ok cs when isValidCoreSort cs -> Ok (struct (0x00uy, byte cs))
+        | _ -> Err Inval
+    | Ok s when s >= 0x01 && s <= 0x05 -> Ok (struct (byte s, 0uy))
+    | _ -> Err Inval
+
 let private rdComponentName (r: Reader) : WasiResult<struct (bool * string)> =
     match rdU8 r with
     | Ok tag when tag = 0x00 || tag = 0x01 ->
@@ -4651,6 +5296,257 @@ let private rdComponentName (r: Reader) : WasiResult<struct (bool * string)> =
             if s.Length = 0 then Err Inval
             else Ok (struct (tag = 0x01, s))
     | _ -> Err Inval
+
+let private skipCoreLimits (r: Reader) : WasiResult<unit> =
+    match rdU8 r with
+    | Ok 0x00 ->
+        match rdLebU32 r with
+        | Ok _ -> Ok ()
+        | Err e -> Err e
+    | Ok 0x01 ->
+        match rdLebU32 r, rdLebU32 r with
+        | Ok minV, Ok maxV when maxV >= minV -> Ok ()
+        | _ -> Err Inval
+    | _ -> Err Inval
+
+let private skipCoreImportDesc (r: Reader) : WasiResult<unit> =
+    match rdU8 r with
+    | Ok 0x00 ->
+        match rdLebU32 r with
+        | Ok _ -> Ok ()
+        | Err e -> Err e
+    | Ok 0x01 ->
+        match rdU8 r with
+        | Ok rt when rt = 0x70 || rt = 0x6F -> skipCoreLimits r
+        | _ -> Err Inval
+    | Ok 0x02 -> skipCoreLimits r
+    | Ok 0x03 ->
+        match rdU8 r, rdU8 r with
+        | Ok vt, Ok mutFlag when isValidCoreValType vt && (mutFlag = 0 || mutFlag = 1) -> Ok ()
+        | _ -> Err Inval
+    | _ -> Err Inval
+
+/// Parse a core:deftype (0x60 functype or 0x50 moduletype) iteratively using
+/// an explicit bounded stack (zero host recursion, maxCoreTypeDepth = 4).
+let private parseCoreTypeEntry (r: Reader) : WasiResult<ComponentCoreType> =
+    let maxS = maxCoreTypeDepth + 2
+    let remDecls = Array.zeroCreate<int> maxS
+    let mutable sp = 0
+    let mutable err : WasiErrno option = None
+    let mutable result : ComponentCoreType option = None
+
+    let parseOneHeader (isTop: bool) : WasiResult<bool> =
+        match rdU8 r with
+        | Err e -> Err e
+        | Ok 0x60 ->
+            match rdLebU32 r with
+            | Err e -> Err e
+            | Ok pCntU when pCntU > 32u -> Err Inval
+            | Ok pCntU ->
+                let mutable i = 0u
+                let mutable pe : WasiErrno option = None
+                while i < pCntU && pe.IsNone do
+                    match rdU8 r with
+                    | Ok vt when isValidCoreValType vt -> ()
+                    | _ -> pe <- Some Inval
+                    i <- i + 1u
+                if pe.IsSome then Err pe.Value
+                else
+                    match rdLebU32 r with
+                    | Err e -> Err e
+                    | Ok rCntU when rCntU > 16u -> Err Inval
+                    | Ok rCntU ->
+                        let mutable j = 0u
+                        while j < rCntU && pe.IsNone do
+                            match rdU8 r with
+                            | Ok vt when isValidCoreValType vt -> ()
+                            | _ -> pe <- Some Inval
+                            j <- j + 1u
+                        if pe.IsSome then Err pe.Value
+                        else
+                            if isTop then result <- Some { Kind = CoreTypeFunc (int pCntU, int rCntU) }
+                            Ok false
+        | Ok 0x50 ->
+            match rdLebU32 r with
+            | Err e -> Err e
+            | Ok dCntU when dCntU > 128u -> Err Inval
+            | Ok dCntU ->
+                if isTop then result <- Some { Kind = CoreTypeModule (int dCntU) }
+                if sp >= maxCoreTypeDepth then Err Overflow
+                else
+                    remDecls.[sp] <- int dCntU
+                    sp <- sp + 1
+                    Ok true
+        | _ -> Err Inval
+
+    match parseOneHeader true with
+    | Err e -> Err e
+    | Ok _ ->
+        while sp > 0 && err.IsNone do
+            let top = sp - 1
+            if remDecls.[top] <= 0 then
+                sp <- sp - 1
+            else
+                remDecls.[top] <- remDecls.[top] - 1
+                match rdU8 r with
+                | Err e -> err <- Some e
+                | Ok 0x00 -> // core:import
+                    match rdNameWithLimit r maxComponentNameLen, rdNameWithLimit r maxComponentNameLen with
+                    | Ok _, Ok _ ->
+                        match skipCoreImportDesc r with
+                        | Ok () -> ()
+                        | Err e -> err <- Some e
+                    | Err e, _ | _, Err e -> err <- Some e
+                | Ok 0x01 -> // nested core:deftype
+                    match parseOneHeader false with
+                    | Ok _ -> ()
+                    | Err e -> err <- Some e
+                | Ok 0x02 -> // core:alias
+                    match rdU8 r with
+                    | Ok cs when isValidCoreSort cs ->
+                        match rdU8 r with
+                        | Ok 0x00 ->
+                            match rdLebU32 r, rdNameWithLimit r maxComponentNameLen with
+                            | Ok _, Ok _ -> ()
+                            | _ -> err <- Some Inval
+                        | Ok 0x02 ->
+                            match rdLebU32 r, rdLebU32 r with
+                            | Ok ct, Ok _ when ct <= uint32 sp -> ()
+                            | _ -> err <- Some Inval
+                        | _ -> err <- Some Inval
+                    | _ -> err <- Some Inval
+                | Ok 0x03 -> // core:export
+                    match rdNameWithLimit r maxComponentNameLen with
+                    | Ok _ ->
+                        match skipCoreImportDesc r with
+                        | Ok () -> ()
+                        | Err e -> err <- Some e
+                    | Err e -> err <- Some e
+                | _ -> err <- Some Inval
+        match err, result with
+        | Some e, _ -> Err e
+        | None, Some ct -> Ok ct
+        | None, None -> Err Inval
+
+let private parseCoreInstanceEntry (r: Reader) : WasiResult<ComponentCoreInstance> =
+    match rdU8 r with
+    | Err e -> Err e
+    | Ok 0x00 -> // instantiate core module
+        match rdLebU32 r, rdLebU32 r with
+        | Ok modIdxU, Ok argCntU ->
+            if argCntU > 64u then Err Inval
+            else
+                let cnt = int argCntU
+                let args = Array.zeroCreate<CoreInstArg> cnt
+                let mutable i = 0
+                let mutable err : WasiErrno option = None
+                while i < cnt && err.IsNone do
+                    match rdNameWithLimit r maxComponentNameLen, rdU8 r, rdLebU32 r with
+                    | Ok name, Ok 0x12, Ok instIdxU ->
+                        if name.Length = 0 then err <- Some Inval
+                        else args.[i] <- { Name = name; InstanceIdx = int instIdxU }
+                    | Err e, _, _ -> err <- Some e
+                    | _ -> err <- Some Inval
+                    i <- i + 1
+                match err with
+                | Some e -> Err e
+                | None -> Ok (CoreInstInstantiate (int modIdxU, args))
+        | _ -> Err Inval
+    | Ok 0x01 -> // from-exports
+        match rdLebU32 r with
+        | Err e -> Err e
+        | Ok expCntU when expCntU > 64u -> Err Inval
+        | Ok expCntU ->
+            let cnt = int expCntU
+            let exps = Array.zeroCreate<CoreInlineExport> cnt
+            let mutable i = 0
+            let mutable err : WasiErrno option = None
+            while i < cnt && err.IsNone do
+                match rdNameWithLimit r maxComponentNameLen, rdU8 r, rdLebU32 r with
+                | Ok name, Ok cs, Ok idxU when isValidCoreSort cs ->
+                    if name.Length = 0 then err <- Some Inval
+                    else exps.[i] <- { Name = name; CoreSort = byte cs; Index = int idxU }
+                | Err e, _, _ -> err <- Some e
+                | _ -> err <- Some Inval
+                i <- i + 1
+            match err with
+            | Some e -> Err e
+            | None -> Ok (CoreInstFromExports exps)
+    | _ -> Err Inval
+
+let private parseCompInstanceEntry (r: Reader) : WasiResult<ComponentInstance> =
+    match rdU8 r with
+    | Err e -> Err e
+    | Ok 0x00 -> // instantiate nested component
+        match rdLebU32 r, rdLebU32 r with
+        | Ok compIdxU, Ok argCntU ->
+            if argCntU > 64u then Err Inval
+            else
+                let cnt = int argCntU
+                let args = Array.zeroCreate<CompInstArg> cnt
+                let mutable i = 0
+                let mutable err : WasiErrno option = None
+                while i < cnt && err.IsNone do
+                    match rdNameWithLimit r maxComponentNameLen, rdComponentSort r, rdLebU32 r with
+                    | Ok name, Ok (struct (s, cs)), Ok idxU ->
+                        if name.Length = 0 then err <- Some Inval
+                        else args.[i] <- { Name = name; Sort = s; CoreSort = cs; Index = int idxU }
+                    | Err e, _, _ | _, Err e, _ -> err <- Some e
+                    | _ -> err <- Some Inval
+                    i <- i + 1
+                match err with
+                | Some e -> Err e
+                | None -> Ok (CompInstInstantiate (int compIdxU, args))
+        | _ -> Err Inval
+    | Ok 0x01 -> // from-exports
+        match rdLebU32 r with
+        | Err e -> Err e
+        | Ok expCntU when expCntU > 64u -> Err Inval
+        | Ok expCntU ->
+            let cnt = int expCntU
+            let exps = Array.zeroCreate<CompInlineExport> cnt
+            let mutable i = 0
+            let mutable err : WasiErrno option = None
+            while i < cnt && err.IsNone do
+                match rdComponentName r, rdComponentSort r, rdLebU32 r with
+                | Ok (struct (isIf, name)), Ok (struct (s, cs)), Ok idxU ->
+                    exps.[i] <- { IsInterface = isIf; Name = name; Sort = s; CoreSort = cs; Index = int idxU }
+                | Err e, _, _ | _, Err e, _ -> err <- Some e
+                | _ -> err <- Some Inval
+                i <- i + 1
+            match err with
+            | Some e -> Err e
+            | None -> Ok (CompInstFromExports exps)
+    | _ -> Err Inval
+
+let private parseAliasEntry (r: Reader) (curDepth: int) : WasiResult<ComponentAlias> =
+    match rdComponentSort r with
+    | Err e -> Err e
+    | Ok (struct (s, cs)) ->
+        match rdU8 r with
+        | Ok 0x00 -> // export from component instance (component sort only)
+            if s = 0x00uy then Err Inval
+            else
+                match rdLebU32 r, rdNameWithLimit r maxComponentNameLen with
+                | Ok instIdxU, Ok name when name.Length > 0 ->
+                    Ok { Sort = s; CoreSort = cs; Target = AliasExport (int instIdxU, name) }
+                | Err e, _ | _, Err e -> Err e
+                | _ -> Err Inval
+        | Ok 0x01 -> // core:export from core instance (core sort only)
+            if s <> 0x00uy then Err Inval
+            else
+                match rdLebU32 r, rdNameWithLimit r maxComponentNameLen with
+                | Ok ciIdxU, Ok name when name.Length > 0 ->
+                    Ok { Sort = s; CoreSort = cs; Target = AliasCoreExport (int ciIdxU, name) }
+                | Err e, _ | _, Err e -> Err e
+                | _ -> Err Inval
+        | Ok 0x02 -> // outer alias
+            match rdLebU32 r, rdLebU32 r with
+            | Ok ctU, Ok idxU ->
+                if ctU > uint32 curDepth then Err Inval
+                else Ok { Sort = s; CoreSort = cs; Target = AliasOuter (int ctU, int idxU) }
+            | Err e, _ | _, Err e -> Err e
+        | _ -> Err Inval
 
 let private skipValType (r: Reader) : WasiResult<unit> =
     match rdU8 r with
@@ -4890,19 +5786,30 @@ let private parseComponentTypeEntry (r: Reader) : WasiResult<ComponentType> =
             Err Inval
 
 /// Parse and structurally validate a WebAssembly Component Model (layer 0x0d) binary.
-/// Uses an explicit bounded stack for nested components (zero host recursion).
+/// Decodes sections 0..11 (including core:instance 2, core:type 3, instance 5,
+/// alias 6, and start 9). Uses explicit bounded stacks (zero host recursion).
 let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
     if bin.Length > maxComponentBytes then Err NoSpc
     elif not (isComponentBinary bin) then Err Inval
     else
         let stack = Array.zeroCreate<Reader> maxComponentDepth
         let depths = Array.zeroCreate<int> maxComponentDepth
+        let startSeen = Array.zeroCreate<bool> maxComponentDepth
         let mutable sp = 0
         stack.[0] <- { Bytes = bin; Pos = 8; Limit = bin.Length }
         depths.[0] <- 0
+        startSeen.[0] <- false
 
         let coreMods = Array.zeroCreate<byte[]> maxComponentCoreModules
         let mutable coreModCount = 0
+        let coreInsts = Array.zeroCreate<ComponentCoreInstance> maxComponentCoreInstances
+        let mutable coreInstCount = 0
+        let coreTypes = Array.zeroCreate<ComponentCoreType> maxComponentCoreTypes
+        let mutable coreTypeCount = 0
+        let compInsts = Array.zeroCreate<ComponentInstance> maxComponentInstances
+        let mutable compInstCount = 0
+        let compAliases = Array.zeroCreate<ComponentAlias> maxComponentAliases
+        let mutable aliasCount = 0
         let compTypes = Array.zeroCreate<ComponentType> maxComponentTypes
         let mutable typeCount = 0
         let compImports = Array.zeroCreate<ComponentImport> maxComponentImports
@@ -4911,12 +5818,21 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
         let mutable exportCount = 0
         let compCanons = Array.zeroCreate<ComponentCanon> maxComponentCanons
         let mutable canonCount = 0
+        let mutable rootStart : ComponentStart option = None
+        let rootDecls = Array.zeroCreate<ComponentDecl> maxComponentDecls
+        let mutable declCount = 0
         let mutable nestedCount = 0
         let mutable customSkipped = 0
         let mutable customBytesTotal = 0L
         let mutable sectionCount = 0
         let mutable maxDepthSeen = 0
         let mutable parseErr : WasiErrno option = None
+
+        let addDecl (d: ComponentDecl) =
+            if declCount >= maxComponentDecls then parseErr <- Some NoSpc
+            else
+                rootDecls.[declCount] <- d
+                declCount <- declCount + 1
 
         while sp >= 0 && parseErr.IsNone do
             let r = stack.[sp]
@@ -4958,8 +5874,50 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
                                     match parseWasmModule modBytes defaultMaxWasmPages with
                                     | Err e -> parseErr <- Some e
                                     | Ok _ ->
-                                        coreMods.[coreModCount] <- modBytes
+                                        let idx = coreModCount
+                                        coreMods.[idx] <- modBytes
                                         coreModCount <- coreModCount + 1
+                                        if depth = 0 then addDecl (DeclCoreModule idx)
+                            | 2 -> // core:instance section
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    if int64 coreInstCount + int64 cntU > int64 maxComponentCoreInstances then
+                                        parseErr <- Some NoSpc
+                                    else
+                                        let cnt = int cntU
+                                        let mutable i = 0
+                                        while i < cnt && parseErr.IsNone do
+                                            match parseCoreInstanceEntry sr with
+                                            | Err e -> parseErr <- Some e
+                                            | Ok ci ->
+                                                let idx = coreInstCount
+                                                coreInsts.[idx] <- ci
+                                                coreInstCount <- coreInstCount + 1
+                                                if depth = 0 then addDecl (DeclCoreInstance idx)
+                                            i <- i + 1
+                                        if parseErr.IsNone && sr.Pos <> sr.Limit then
+                                            parseErr <- Some Inval
+                            | 3 -> // core:type section
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    if int64 coreTypeCount + int64 cntU > int64 maxComponentCoreTypes then
+                                        parseErr <- Some NoSpc
+                                    else
+                                        let cnt = int cntU
+                                        let mutable i = 0
+                                        while i < cnt && parseErr.IsNone do
+                                            match parseCoreTypeEntry sr with
+                                            | Err e -> parseErr <- Some e
+                                            | Ok ct ->
+                                                let idx = coreTypeCount
+                                                coreTypes.[idx] <- ct
+                                                coreTypeCount <- coreTypeCount + 1
+                                                if depth = 0 then addDecl (DeclCoreType idx)
+                                            i <- i + 1
+                                        if parseErr.IsNone && sr.Pos <> sr.Limit then
+                                            parseErr <- Some Inval
                             | 4 -> // Nested component section
                                 if depth + 1 >= maxComponentDepth then
                                     parseErr <- Some Overflow
@@ -4973,11 +5931,53 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
                                        || nb.[secStart + 6] <> 0x01uy || nb.[secStart + 7] <> 0x00uy then
                                         parseErr <- Some Inval
                                     else
+                                        if depth = 0 then addDecl DeclNestedComponent
                                         sp <- sp + 1
                                         stack.[sp] <- { Bytes = nb; Pos = secStart + 8; Limit = secEnd }
                                         depths.[sp] <- depth + 1
+                                        startSeen.[sp] <- false
                                         nestedCount <- nestedCount + 1
                                         if depth + 1 > maxDepthSeen then maxDepthSeen <- depth + 1
+                            | 5 -> // instance section
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    if int64 compInstCount + int64 cntU > int64 maxComponentInstances then
+                                        parseErr <- Some NoSpc
+                                    else
+                                        let cnt = int cntU
+                                        let mutable i = 0
+                                        while i < cnt && parseErr.IsNone do
+                                            match parseCompInstanceEntry sr with
+                                            | Err e -> parseErr <- Some e
+                                            | Ok ci ->
+                                                let idx = compInstCount
+                                                compInsts.[idx] <- ci
+                                                compInstCount <- compInstCount + 1
+                                                if depth = 0 then addDecl (DeclInstance idx)
+                                            i <- i + 1
+                                        if parseErr.IsNone && sr.Pos <> sr.Limit then
+                                            parseErr <- Some Inval
+                            | 6 -> // alias section
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    if int64 aliasCount + int64 cntU > int64 maxComponentAliases then
+                                        parseErr <- Some NoSpc
+                                    else
+                                        let cnt = int cntU
+                                        let mutable i = 0
+                                        while i < cnt && parseErr.IsNone do
+                                            match parseAliasEntry sr depth with
+                                            | Err e -> parseErr <- Some e
+                                            | Ok al ->
+                                                let idx = aliasCount
+                                                compAliases.[idx] <- al
+                                                aliasCount <- aliasCount + 1
+                                                if depth = 0 then addDecl (DeclAlias idx)
+                                            i <- i + 1
+                                        if parseErr.IsNone && sr.Pos <> sr.Limit then
+                                            parseErr <- Some Inval
                             | 7 -> // Type section
                                 match rdLebU32 sr with
                                 | Err e -> parseErr <- Some e
@@ -4991,8 +5991,10 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
                                             match parseComponentTypeEntry sr with
                                             | Err e -> parseErr <- Some e
                                             | Ok ct ->
-                                                compTypes.[typeCount] <- ct
+                                                let idx = typeCount
+                                                compTypes.[idx] <- ct
                                                 typeCount <- typeCount + 1
+                                                if depth = 0 then addDecl (DeclType idx)
                                             i <- i + 1
                                         if parseErr.IsNone && sr.Pos <> sr.Limit then
                                             parseErr <- Some Inval
@@ -5006,14 +6008,16 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
                                         let cnt = int cntU
                                         let mutable i = 0
                                         while i < cnt && parseErr.IsNone do
+                                            let idx = canonCount
                                             match rdU8 sr with
                                             | Ok 0x00 ->
                                                 match rdU8 sr with
                                                 | Ok 0x00 ->
                                                     match rdLebU32 sr, parseCanonOpts sr, rdLebU32 sr with
                                                     | Ok coreFn, Ok opts, Ok tIdx ->
-                                                        compCanons.[canonCount] <- { Kind = CanonLift (int coreFn, int tIdx); Options = opts }
+                                                        compCanons.[idx] <- { Kind = CanonLift (int coreFn, int tIdx); Options = opts }
                                                         canonCount <- canonCount + 1
+                                                        if depth = 0 then addDecl (DeclCanon idx)
                                                     | _ -> parseErr <- Some Inval
                                                 | _ -> parseErr <- Some Inval
                                             | Ok 0x01 ->
@@ -5021,32 +6025,60 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
                                                 | Ok 0x00 ->
                                                     match rdLebU32 sr, parseCanonOpts sr with
                                                     | Ok fnIdx, Ok opts ->
-                                                        compCanons.[canonCount] <- { Kind = CanonLower (int fnIdx); Options = opts }
+                                                        compCanons.[idx] <- { Kind = CanonLower (int fnIdx); Options = opts }
                                                         canonCount <- canonCount + 1
+                                                        if depth = 0 then addDecl (DeclCanon idx)
                                                     | _ -> parseErr <- Some Inval
                                                 | _ -> parseErr <- Some Inval
                                             | Ok 0x02 ->
                                                 match rdLebU32 sr with
                                                 | Ok tIdx ->
-                                                    compCanons.[canonCount] <- { Kind = CanonResourceNew (int tIdx); Options = [||] }
+                                                    compCanons.[idx] <- { Kind = CanonResourceNew (int tIdx); Options = [||] }
                                                     canonCount <- canonCount + 1
+                                                    if depth = 0 then addDecl (DeclCanon idx)
                                                 | Err e -> parseErr <- Some e
                                             | Ok 0x03 ->
                                                 match rdLebU32 sr with
                                                 | Ok tIdx ->
-                                                    compCanons.[canonCount] <- { Kind = CanonResourceDrop (int tIdx); Options = [||] }
+                                                    compCanons.[idx] <- { Kind = CanonResourceDrop (int tIdx); Options = [||] }
                                                     canonCount <- canonCount + 1
+                                                    if depth = 0 then addDecl (DeclCanon idx)
                                                 | Err e -> parseErr <- Some e
                                             | Ok 0x04 ->
                                                 match rdLebU32 sr with
                                                 | Ok tIdx ->
-                                                    compCanons.[canonCount] <- { Kind = CanonResourceRep (int tIdx); Options = [||] }
+                                                    compCanons.[idx] <- { Kind = CanonResourceRep (int tIdx); Options = [||] }
                                                     canonCount <- canonCount + 1
+                                                    if depth = 0 then addDecl (DeclCanon idx)
                                                 | Err e -> parseErr <- Some e
                                             | _ -> parseErr <- Some Inval
                                             i <- i + 1
                                         if parseErr.IsNone && sr.Pos <> sr.Limit then
                                             parseErr <- Some Inval
+                            | 9 -> // start section (single start definition per component)
+                                if startSeen.[sp] then
+                                    parseErr <- Some Inval
+                                else
+                                    startSeen.[sp] <- true
+                                    match rdLebU32 sr, rdLebU32 sr with
+                                    | Ok fnIdxU, Ok argCntU when argCntU <= 32u ->
+                                        let aCnt = int argCntU
+                                        let argIdxs = Array.zeroCreate<int> aCnt
+                                        let mutable ai = 0
+                                        while ai < aCnt && parseErr.IsNone do
+                                            match rdLebU32 sr with
+                                            | Ok vIdxU -> argIdxs.[ai] <- int vIdxU
+                                            | Err e -> parseErr <- Some e
+                                            ai <- ai + 1
+                                        if parseErr.IsNone then
+                                            match rdLebU32 sr with
+                                            | Ok resCntU when resCntU <= 16u ->
+                                                if sr.Pos <> sr.Limit then parseErr <- Some Inval
+                                                elif depth = 0 then
+                                                    rootStart <- Some { FuncIdx = int fnIdxU; ArgValueIdxs = argIdxs; ResultCount = int resCntU }
+                                                    addDecl DeclStart
+                                            | _ -> parseErr <- Some Inval
+                                    | _ -> parseErr <- Some Inval
                             | 10 -> // Import section
                                 match rdLebU32 sr with
                                 | Err e -> parseErr <- Some e
@@ -5059,8 +6091,10 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
                                         while i < cnt && parseErr.IsNone do
                                             match rdComponentName sr, skipExternDesc sr with
                                             | Ok (struct (isIf, name)), Ok (struct (kind, tIdx)) ->
-                                                compImports.[importCount] <- { IsInterface = isIf; Name = name; Kind = kind; TypeIdx = tIdx }
+                                                let idx = importCount
+                                                compImports.[idx] <- { IsInterface = isIf; Name = name; Kind = kind; TypeIdx = tIdx }
                                                 importCount <- importCount + 1
+                                                if depth = 0 then addDecl (DeclImport idx)
                                             | _ -> parseErr <- Some Inval
                                             i <- i + 1
                                         if parseErr.IsNone && sr.Pos <> sr.Limit then
@@ -5081,22 +6115,25 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
                                                 let mutable sortOk = true
                                                 if sort = 0x00 then
                                                     match rdU8 sr with
-                                                    | Ok cs -> coreSort <- byte cs
-                                                    | Err _ -> sortOk <- false
+                                                    | Ok cs when isValidCoreSort cs -> coreSort <- byte cs
+                                                    | _ -> sortOk <- false
                                                 elif sort > 0x05 then
                                                     sortOk <- false
                                                 if not sortOk then parseErr <- Some Inval
                                                 else
                                                     match rdLebU32 sr, rdU8 sr with
-                                                    | Ok idx, Ok optDesc ->
+                                                    | Ok idxU, Ok optDesc ->
+                                                        let eIdx = exportCount
                                                         if optDesc = 0x00 then
-                                                            compExports.[exportCount] <- { IsInterface = isIf; Name = name; Sort = byte sort; CoreSort = coreSort; Index = int idx }
+                                                            compExports.[eIdx] <- { IsInterface = isIf; Name = name; Sort = byte sort; CoreSort = coreSort; Index = int idxU }
                                                             exportCount <- exportCount + 1
+                                                            if depth = 0 then addDecl (DeclExport eIdx)
                                                         elif optDesc = 0x01 then
                                                             match skipExternDesc sr with
                                                             | Ok _ ->
-                                                                compExports.[exportCount] <- { IsInterface = isIf; Name = name; Sort = byte sort; CoreSort = coreSort; Index = int idx }
+                                                                compExports.[eIdx] <- { IsInterface = isIf; Name = name; Sort = byte sort; CoreSort = coreSort; Index = int idxU }
                                                                 exportCount <- exportCount + 1
+                                                                if depth = 0 then addDecl (DeclExport eIdx)
                                                             | Err e -> parseErr <- Some e
                                                         else parseErr <- Some Inval
                                                     | _ -> parseErr <- Some Inval
@@ -5104,9 +6141,6 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
                                             i <- i + 1
                                         if parseErr.IsNone && sr.Pos <> sr.Limit then
                                             parseErr <- Some Inval
-                            | 2 | 3 | 5 | 6 | 9 ->
-                                // Unsupported structural sections rejected fail-closed.
-                                parseErr <- Some NoSys
                             | _ ->
                                 parseErr <- Some Inval
 
@@ -5118,52 +6152,788 @@ let parseComponent (bin: byte[]) : WasiResult<ParsedComponent> =
                  Imports = Array.sub compImports 0 importCount
                  Exports = Array.sub compExports 0 exportCount
                  Canons = Array.sub compCanons 0 canonCount
+                 CoreInstances = Array.sub coreInsts 0 coreInstCount
+                 CoreTypes = Array.sub coreTypes 0 coreTypeCount
+                 Instances = Array.sub compInsts 0 compInstCount
+                 Aliases = Array.sub compAliases 0 aliasCount
+                 Start = rootStart
+                 RootDecls = Array.sub rootDecls 0 declCount
                  NestedCount = nestedCount
                  CustomSectionsSkipped = customSkipped
                  MaxDepthSeen = maxDepthSeen }
 
-let private stripInterfaceVersion (name: string) : string =
-    let mutable atPos = -1
+// ============================================================================
+// Multi-Module Component Linker & Executor (canon lift / canon lower / start)
+// ============================================================================
+
+type private LinkedCompFunc =
+    | LCompFuncHost of iface: string * field: string
+    | LCompFuncLift of instIdx: int * funcIdx: int * postReturn: (struct (int * int)) option
+
+type private LinkedCoreFunc =
+    | LCoreFuncHost of iface: string * field: string
+    | LCoreFuncExport of instIdx: int * funcIdx: int
+    | LCoreFuncLowered of compFn: LinkedCompFunc
+    | LCoreFuncResourceOp of typeIdx: int
+
+type private LinkedCoreMem = {
+    InstIdx: int
+    MemIdx: int
+}
+
+type private LinkedCoreInstance =
+    | LCoreInstModule of wasmInstIdx: int
+    | LCoreInstFromExports of exports: CoreInlineExport[]
+
+type private LinkedCompInstance =
+    | LCompInstHost of iface: string
+    | LCompInstFromExports of exports: CompInlineExport[]
+    | LCompInstNested of compIdx: int
+
+type LinkedComponent = private {
+    Host: Host
+    Parsed: ParsedComponent
+    WasmInstances: LinkedWasmInst[]
+    CoreFuncs: LinkedCoreFunc[]
+    CompFuncs: LinkedCompFunc[]
+    CompInstances: LinkedCompInstance[]
+    CompValues: int64[]
+    Exports: ComponentExport[]
+    StartExecuted: bool
+}
+
+let private wasmTypesMatch (a: WasmFuncType) (b: WasmFuncType) : bool =
+    if a.Params.Length <> b.Params.Length || a.Results.Length <> b.Results.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < a.Params.Length do
+            if a.Params.[i] <> b.Params.[i] then ok <- false
+            i <- i + 1
+        let mutable j = 0
+        while ok && j < a.Results.Length do
+            if a.Results.[j] <> b.Results.[j] then ok <- false
+            j <- j + 1
+        ok
+
+let private findCoreModuleExport (m: WasmModule) (name: string) (kind: byte) : int =
+    let mutable found = -1
     let mutable i = 0
-    while i < name.Length && atPos < 0 do
-        if name.[i] = '@' then atPos <- i
+    while i < m.Exports.Length && found < 0 do
+        let ex = m.Exports.[i]
+        if ex.Kind = kind && ex.Name = name then found <- ex.Index
         i <- i + 1
-    if atPos < 0 then name else name.Substring(0, atPos)
+    found
 
-/// Check whether a component-level import interface is explicitly granted on `host`.
-let isGrantedComponentImport (host: Host) (importName: string) : bool =
-    if host.Revoked then false
-    else
-        let iface = stripInterfaceVersion importName
-        match iface with
-        | "wasi:cli/stdout" -> host.Caps.Stdout.IsSome
-        | "wasi:cli/stderr" -> host.Caps.Stderr.IsSome
-        | "wasi:clocks/monotonic-clock" -> host.Caps.Clock.IsSome
-        | "wasi:clocks/wall-clock" -> host.Caps.Clock.IsSome
-        | "wasi:random/random" -> host.Caps.Rng.IsSome
-        | "wasi:filesystem/types" -> host.Caps.Fs.IsSome
-        | "wasi:sockets/tcp" -> host.Caps.Net.IsSome
-        | "wasi:io/poll" -> true
-        | "wasi:io/streams" -> true
-        | "rbt:cap/fonts" -> host.Caps.Fonts.IsSome
-        | "rbt:cap/kv" -> host.Caps.Kv.IsSome
-        | _ -> false
+let private checkCoreCallGraphAcyclic (wasmInsts: LinkedWasmInst[]) (count: int) : WasiResult<unit> =
+    // Iterative 3-color DFS (0=white, 1=gray, 2=black); zero host recursion.
+    let color = Array.zeroCreate<int> count
+    let stackNode = Array.zeroCreate<int> (count + 4)
+    let stackEdge = Array.zeroCreate<int> (count + 4)
+    let mutable err : WasiErrno option = None
+    let mutable s = 0
+    while s < count && err.IsNone do
+        if color.[s] = 0 then
+            let mutable sp = 0
+            stackNode.[sp] <- s
+            stackEdge.[sp] <- 0
+            color.[s] <- 1
+            sp <- sp + 1
+            while sp > 0 && err.IsNone do
+                let top = sp - 1
+                let u = stackNode.[top]
+                let eIdx = stackEdge.[top]
+                let bindings = wasmInsts.[u].BoundImports
+                if eIdx >= bindings.Length then
+                    color.[u] <- 2
+                    sp <- sp - 1
+                else
+                    stackEdge.[top] <- eIdx + 1
+                    match bindings.[eIdx] with
+                    | BindHost _ -> ()
+                    | BindCoreFunc (v, _, _) ->
+                        if v < 0 || v >= count then err <- Some Inval
+                        elif color.[v] = 1 then err <- Some Loop
+                        elif color.[v] = 0 then
+                            if sp >= stackNode.Length then err <- Some Overflow
+                            else
+                                stackNode.[sp] <- v
+                                stackEdge.[sp] <- 0
+                                color.[v] <- 1
+                                sp <- sp + 1
+        s <- s + 1
+    match err with
+    | Some e -> Err e
+    | None -> Ok ()
 
-/// Check whether a core-module import is both known AND explicitly granted on `host`.
-let isGrantedCoreImport (host: Host) (modName: string) (fieldName: string) : bool =
-    if host.Revoked || not (isKnownImport modName fieldName) then false
+let private execLinkedCompFunc
+    (host: Host)
+    (wasmInsts: LinkedWasmInst[])
+    (cf: LinkedCompFunc)
+    (args: int64[])
+    (fuelLimit: int)
+    : WasiResult<WasmRunResult> =
+    match cf with
+    | LCompFuncHost _ -> Err NoSys
+    | LCompFuncLift (instIdx, funcIdx, postRetOpt) ->
+        match execLinkedEntry host wasmInsts instIdx funcIdx args fuelLimit true with
+        | Err e -> Err e
+        | Ok res ->
+            match postRetOpt with
+            | None -> Ok res
+            | Some (struct (prInstIdx, prFuncIdx)) ->
+                let remFuel = max 1 (fuelLimit - res.StepsUsed)
+                let prMod = wasmInsts.[prInstIdx].Mod
+                let prLocal = prFuncIdx - prMod.Imports.Length
+                let prArgs =
+                    if prLocal >= 0 && prLocal < prMod.FuncTypeIdxs.Length then
+                        let pt = prMod.Types.[prMod.FuncTypeIdxs.[prLocal]]
+                        if pt.Params.Length = 1 then [| res.ReturnValue |] else [||]
+                    else [||]
+                match execLinkedEntry host wasmInsts prInstIdx prFuncIdx prArgs remFuel false with
+                | Err e -> Err e
+                | Ok prRes ->
+                    Ok { res with StepsUsed = res.StepsUsed + prRes.StepsUsed; ExitCode = host.ExitCode }
+
+/// Parse, link all core modules/instances/aliases/canon lifts & lowers,
+/// verify import grants and acyclicity (failing closed BEFORE executing any
+/// code), and automatically run section 9 (`start`) if present.
+let instantiateComponent
+    (host: Host)
+    (bin: byte[])
+    (fuelLimit: int)
+    (maxPagesCap: int)
+    : WasiResult<LinkedComponent> =
+    if host.Revoked then Err Perm
     else
-        match modName with
-        | "wasi_snapshot_preview1" ->
-            match fieldName with
-            | "clock_time_get" -> host.Caps.Clock.IsSome
-            | "random_get" -> host.Caps.Rng.IsSome
-            | "fd_write" | "fd_read" | "fd_close" | "proc_exit" -> true
-            | _ -> false
-        | _ -> isGrantedComponentImport host modName
+        match parseComponent bin with
+        | Err e -> Err e
+        | Ok comp ->
+            let pageCap = max 1 maxPagesCap
+            let coreModBin = Array.zeroCreate<WasmModule> maxComponentCoreModules
+            let mutable coreModCnt = 0
+            let wasmInsts = Array.zeroCreate<LinkedWasmInst> maxComponentCoreInstances
+            let mutable wasmInstCnt = 0
+            let coreInsts = Array.zeroCreate<LinkedCoreInstance> maxComponentCoreInstances
+            let mutable coreInstCnt = 0
+            let coreFuncs = Array.zeroCreate<LinkedCoreFunc> (maxComponentCanons + maxComponentAliases)
+            let mutable coreFuncCnt = 0
+            let coreMems = Array.zeroCreate<LinkedCoreMem> (maxComponentAliases + maxComponentCoreInstances)
+            let mutable coreMemCnt = 0
+            let mutable coreTableCnt = 0
+            let mutable coreGlobalCnt = 0
+            let mutable coreTypeCnt = 0
+            let mutable compTypeCnt = 0
+            let compFuncs = Array.zeroCreate<LinkedCompFunc> (maxComponentImports + maxComponentCanons + maxComponentAliases)
+            let mutable compFuncCnt = 0
+            let compInsts = Array.zeroCreate<LinkedCompInstance> (maxComponentImports + maxComponentInstances + maxComponentAliases)
+            let mutable compInstCnt = 0
+            let compValues = Array.zeroCreate<int64> maxComponentValues
+            let mutable compValueCnt = 0
+            let mutable nestedCompCnt = 0
+            let rootExports = Array.zeroCreate<ComponentExport> maxComponentExports
+            let mutable rootExportCnt = 0
+            let mutable startExecuted = false
+            let mutable linkErr : WasiErrno option = None
+
+            let resolveCoreFuncToTarget (cfIdx: int) : WasiResult<struct (int * int * bool)> =
+                if cfIdx < 0 || cfIdx >= coreFuncCnt then Err Inval
+                else
+                    match coreFuncs.[cfIdx] with
+                    | LCoreFuncExport (wIdx, fIdx) -> Ok (struct (wIdx, fIdx, false))
+                    | LCoreFuncLowered (LCompFuncLift (wIdx, fIdx, _)) -> Ok (struct (wIdx, fIdx, true))
+                    | _ -> Err Inval
+
+            let validateCanonOpts (opts: ComponentCanonOpt[]) (allowPostReturn: bool) : WasiResult<(struct (int * int)) option> =
+                let mutable pr : (struct (int * int)) option = None
+                let mutable err : WasiErrno option = None
+                let mutable i = 0
+                while i < opts.Length && err.IsNone do
+                    match opts.[i] with
+                    | CanonUtf8 | CanonUtf16 | CanonCompactUtf16 -> ()
+                    | CanonMemory mIdx ->
+                        if mIdx < 0 || mIdx >= coreMemCnt then err <- Some Inval
+                    | CanonRealloc rIdx ->
+                        if rIdx < 0 || rIdx >= coreFuncCnt then err <- Some Inval
+                    | CanonPostReturn prIdx ->
+                        if not allowPostReturn then err <- Some Inval
+                        else
+                            match resolveCoreFuncToTarget prIdx with
+                            | Ok (struct (wIdx, fIdx, _)) -> pr <- Some (struct (wIdx, fIdx))
+                            | Err e -> err <- Some e
+                    i <- i + 1
+                match err with
+                | Some e -> Err e
+                | None -> Ok pr
+
+            let resolveCoreFuncBinding (cf: LinkedCoreFunc) (impType: WasmFuncType) : WasiResult<LinkedImportBinding> =
+                match cf with
+                | LCoreFuncHost (iface, field) ->
+                    if not (isGrantedCoreImport host iface field) then Err NoSys
+                    else Ok (BindHost (iface, field))
+                | LCoreFuncLowered (LCompFuncHost (iface, field)) ->
+                    if not (isGrantedCoreImport host iface field) then Err NoSys
+                    else Ok (BindHost (iface, field))
+                | LCoreFuncExport (wIdx, fIdx) ->
+                    let tMod = wasmInsts.[wIdx].Mod
+                    let localIdx = fIdx - tMod.Imports.Length
+                    if localIdx < 0 || localIdx >= tMod.FuncTypeIdxs.Length then Err Inval
+                    elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then Err Inval
+                    else Ok (BindCoreFunc (wIdx, fIdx, false))
+                | LCoreFuncLowered (LCompFuncLift (wIdx, fIdx, _)) ->
+                    let tMod = wasmInsts.[wIdx].Mod
+                    let localIdx = fIdx - tMod.Imports.Length
+                    if localIdx < 0 || localIdx >= tMod.FuncTypeIdxs.Length then Err Inval
+                    elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then Err Inval
+                    else Ok (BindCoreFunc (wIdx, fIdx, true))
+                | LCoreFuncResourceOp _ -> Err NoSys
+
+            let mutable di = 0
+            while di < comp.RootDecls.Length && linkErr.IsNone do
+                match comp.RootDecls.[di] with
+                | DeclCoreType _ ->
+                    coreTypeCnt <- coreTypeCnt + 1
+                | DeclType _ ->
+                    compTypeCnt <- compTypeCnt + 1
+                | DeclNestedComponent ->
+                    nestedCompCnt <- nestedCompCnt + 1
+                | DeclCoreModule mIdx ->
+                    match parseWasmModule comp.CoreModules.[mIdx] pageCap with
+                    | Err e -> linkErr <- Some e
+                    | Ok pm ->
+                        if coreModCnt >= maxComponentCoreModules then linkErr <- Some NoSpc
+                        else
+                            coreModBin.[coreModCnt] <- pm
+                            coreModCnt <- coreModCnt + 1
+                | DeclImport impIdx ->
+                    let imp = comp.Imports.[impIdx]
+                    if not (isGrantedComponentImport host imp.Name) then
+                        linkErr <- Some NoSys
+                    else
+                        let stripped = stripInterfaceVersion imp.Name
+                        match imp.Kind with
+                        | CompExtInstance ->
+                            if compInstCnt >= compInsts.Length then linkErr <- Some NoSpc
+                            else
+                                compInsts.[compInstCnt] <- LCompInstHost stripped
+                                compInstCnt <- compInstCnt + 1
+                        | CompExtFunc ->
+                            // Direct component func import: expects "iface#field" or "iface"
+                            if compFuncCnt >= compFuncs.Length then linkErr <- Some NoSpc
+                            else
+                                let mutable hashPos = -1
+                                let mutable hi = 0
+                                while hi < imp.Name.Length && hashPos < 0 do
+                                    if imp.Name.[hi] = '#' then hashPos <- hi
+                                    hi <- hi + 1
+                                let iface, field =
+                                    if hashPos > 0 && hashPos + 1 < imp.Name.Length then
+                                        stripInterfaceVersion (imp.Name.Substring(0, hashPos)), imp.Name.Substring(hashPos + 1)
+                                    else stripped, ""
+                                compFuncs.[compFuncCnt] <- LCompFuncHost (iface, field)
+                                compFuncCnt <- compFuncCnt + 1
+                        | CompExtCoreModule ->
+                            linkErr <- Some NoSys
+                        | CompExtType ->
+                            compTypeCnt <- compTypeCnt + 1
+                        | CompExtValue ->
+                            if compValueCnt >= compValues.Length then linkErr <- Some NoSpc
+                            else
+                                compValues.[compValueCnt] <- 0L
+                                compValueCnt <- compValueCnt + 1
+                        | CompExtComponent ->
+                            nestedCompCnt <- nestedCompCnt + 1
+                | DeclCoreInstance ciIdx ->
+                    match comp.CoreInstances.[ciIdx] with
+                    | CoreInstFromExports exps ->
+                        let mutable ei = 0
+                        while ei < exps.Length && linkErr.IsNone do
+                            let ex = exps.[ei]
+                            let valid =
+                                match int ex.CoreSort with
+                                | 0x00 -> ex.Index >= 0 && ex.Index < coreFuncCnt
+                                | 0x01 -> ex.Index >= 0 && ex.Index < coreTableCnt
+                                | 0x02 -> ex.Index >= 0 && ex.Index < coreMemCnt
+                                | 0x03 -> ex.Index >= 0 && ex.Index < coreGlobalCnt
+                                | 0x10 -> ex.Index >= 0 && ex.Index < coreTypeCnt
+                                | 0x11 -> ex.Index >= 0 && ex.Index < coreModCnt
+                                | 0x12 ->
+                                    if ex.Index = coreInstCnt then linkErr <- Some Loop
+                                    ex.Index >= 0 && ex.Index < coreInstCnt
+                                | _ -> false
+                            if linkErr.IsNone && not valid then linkErr <- Some Inval
+                            ei <- ei + 1
+                        if linkErr.IsNone then
+                            if coreInstCnt >= coreInsts.Length then linkErr <- Some NoSpc
+                            else
+                                coreInsts.[coreInstCnt] <- LCoreInstFromExports exps
+                                coreInstCnt <- coreInstCnt + 1
+                    | CoreInstInstantiate (modIdx, args) ->
+                        if modIdx < 0 || modIdx >= coreModCnt then linkErr <- Some Inval
+                        else
+                            let mutable ai = 0
+                            while ai < args.Length && linkErr.IsNone do
+                                let aIdx = args.[ai].InstanceIdx
+                                if aIdx = coreInstCnt then linkErr <- Some Loop
+                                elif aIdx < 0 || aIdx >= coreInstCnt then linkErr <- Some Inval
+                                ai <- ai + 1
+                            if linkErr.IsNone then
+                                let pm = coreModBin.[modIdx]
+                                let bindings = Array.zeroCreate<LinkedImportBinding> pm.Imports.Length
+                                let mutable ii = 0
+                                while ii < pm.Imports.Length && linkErr.IsNone do
+                                    let imp = pm.Imports.[ii]
+                                    let impType = pm.Types.[imp.TypeIdx]
+                                    let mutable argInstIdx = -1
+                                    let mutable k = 0
+                                    while k < args.Length && argInstIdx < 0 do
+                                        if args.[k].Name = imp.Module then argInstIdx <- args.[k].InstanceIdx
+                                        k <- k + 1
+                                    if argInstIdx < 0 then
+                                        // Not supplied by a core:instance arg -> must be an explicitly granted host import.
+                                        if isGrantedCoreImport host imp.Module imp.Name then
+                                            bindings.[ii] <- BindHost (imp.Module, imp.Name)
+                                        else
+                                            linkErr <- Some NoSys
+                                    else
+                                        match coreInsts.[argInstIdx] with
+                                        | LCoreInstFromExports exps ->
+                                            let mutable exMatch : CoreInlineExport option = None
+                                            let mutable ek = 0
+                                            while ek < exps.Length && exMatch.IsNone do
+                                                if exps.[ek].CoreSort = 0x00uy && exps.[ek].Name = imp.Name then
+                                                    exMatch <- Some exps.[ek]
+                                                ek <- ek + 1
+                                            match exMatch with
+                                            | None -> linkErr <- Some NoEnt
+                                            | Some ex ->
+                                                if ex.Index < 0 || ex.Index >= coreFuncCnt then linkErr <- Some Inval
+                                                else
+                                                    match resolveCoreFuncBinding coreFuncs.[ex.Index] impType with
+                                                    | Ok b -> bindings.[ii] <- b
+                                                    | Err e -> linkErr <- Some e
+                                        | LCoreInstModule wIdx ->
+                                            let fIdx = findCoreModuleExport wasmInsts.[wIdx].Mod imp.Name 0x00uy
+                                            if fIdx < 0 then linkErr <- Some NoEnt
+                                            else
+                                                let tMod = wasmInsts.[wIdx].Mod
+                                                let localIdx = fIdx - tMod.Imports.Length
+                                                if localIdx < 0 || localIdx >= tMod.FuncTypeIdxs.Length then
+                                                    // Re-export of imported func -> resolve through target's binding!
+                                                    if fIdx < tMod.Imports.Length then
+                                                        let b = wasmInsts.[wIdx].BoundImports.[fIdx]
+                                                        match b with
+                                                        | BindHost (hm, hf) ->
+                                                            if not (isGrantedCoreImport host hm hf) then linkErr <- Some NoSys
+                                                            else bindings.[ii] <- b
+                                                        | BindCoreFunc _ -> bindings.[ii] <- b
+                                                    else linkErr <- Some Inval
+                                                elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then
+                                                    linkErr <- Some Inval
+                                                else
+                                                    bindings.[ii] <- BindCoreFunc (wIdx, fIdx, false)
+                                    ii <- ii + 1
+                                if linkErr.IsNone then
+                                    if wasmInstCnt >= wasmInsts.Length || coreInstCnt >= coreInsts.Length then
+                                        linkErr <- Some NoSpc
+                                    else
+                                        match instantiateParsedModule pm bindings with
+                                        | Err e -> linkErr <- Some e
+                                        | Ok lwi ->
+                                            let wIdx = wasmInstCnt
+                                            wasmInsts.[wIdx] <- lwi
+                                            wasmInstCnt <- wasmInstCnt + 1
+                                            coreInsts.[coreInstCnt] <- LCoreInstModule wIdx
+                                            coreInstCnt <- coreInstCnt + 1
+                | DeclInstance instIdx ->
+                    match comp.Instances.[instIdx] with
+                    | CompInstFromExports exps ->
+                        let mutable ei = 0
+                        while ei < exps.Length && linkErr.IsNone do
+                            let ex = exps.[ei]
+                            let valid =
+                                match int ex.Sort with
+                                | 0x00 ->
+                                    match int ex.CoreSort with
+                                    | 0x00 -> ex.Index >= 0 && ex.Index < coreFuncCnt
+                                    | 0x01 -> ex.Index >= 0 && ex.Index < coreTableCnt
+                                    | 0x02 -> ex.Index >= 0 && ex.Index < coreMemCnt
+                                    | 0x03 -> ex.Index >= 0 && ex.Index < coreGlobalCnt
+                                    | 0x10 -> ex.Index >= 0 && ex.Index < coreTypeCnt
+                                    | 0x11 -> ex.Index >= 0 && ex.Index < coreModCnt
+                                    | 0x12 -> ex.Index >= 0 && ex.Index < coreInstCnt
+                                    | _ -> false
+                                | 0x01 -> ex.Index >= 0 && ex.Index < compFuncCnt
+                                | 0x02 -> ex.Index >= 0 && ex.Index < compValueCnt
+                                | 0x03 -> ex.Index >= 0 && ex.Index < compTypeCnt
+                                | 0x04 -> ex.Index >= 0 && ex.Index < nestedCompCnt
+                                | 0x05 ->
+                                    if ex.Index = compInstCnt then linkErr <- Some Loop
+                                    ex.Index >= 0 && ex.Index < compInstCnt
+                                | _ -> false
+                            if linkErr.IsNone && not valid then linkErr <- Some Inval
+                            ei <- ei + 1
+                        if linkErr.IsNone then
+                            if compInstCnt >= compInsts.Length then linkErr <- Some NoSpc
+                            else
+                                compInsts.[compInstCnt] <- LCompInstFromExports exps
+                                compInstCnt <- compInstCnt + 1
+                    | CompInstInstantiate (cIdx, args) ->
+                        if cIdx < 0 || cIdx >= nestedCompCnt then linkErr <- Some Inval
+                        else
+                            let mutable ai = 0
+                            while ai < args.Length && linkErr.IsNone do
+                                let a = args.[ai]
+                                let valid =
+                                    match int a.Sort with
+                                    | 0x00 ->
+                                        match int a.CoreSort with
+                                        | 0x00 -> a.Index >= 0 && a.Index < coreFuncCnt
+                                        | 0x01 -> a.Index >= 0 && a.Index < coreTableCnt
+                                        | 0x02 -> a.Index >= 0 && a.Index < coreMemCnt
+                                        | 0x03 -> a.Index >= 0 && a.Index < coreGlobalCnt
+                                        | 0x10 -> a.Index >= 0 && a.Index < coreTypeCnt
+                                        | 0x11 -> a.Index >= 0 && a.Index < coreModCnt
+                                        | 0x12 -> a.Index >= 0 && a.Index < coreInstCnt
+                                        | _ -> false
+                                    | 0x01 -> a.Index >= 0 && a.Index < compFuncCnt
+                                    | 0x02 -> a.Index >= 0 && a.Index < compValueCnt
+                                    | 0x03 -> a.Index >= 0 && a.Index < compTypeCnt
+                                    | 0x04 -> a.Index >= 0 && a.Index < nestedCompCnt
+                                    | 0x05 ->
+                                        if a.Index = compInstCnt then linkErr <- Some Loop
+                                        a.Index >= 0 && a.Index < compInstCnt
+                                    | _ -> false
+                                if linkErr.IsNone && not valid then linkErr <- Some Inval
+                                ai <- ai + 1
+                            if linkErr.IsNone then
+                                if compInstCnt >= compInsts.Length then linkErr <- Some NoSpc
+                                else
+                                    compInsts.[compInstCnt] <- LCompInstNested cIdx
+                                    compInstCnt <- compInstCnt + 1
+                | DeclAlias alIdx ->
+                    let al = comp.Aliases.[alIdx]
+                    match al.Target with
+                    | AliasCoreExport (ciIdx, name) ->
+                        if ciIdx < 0 || ciIdx >= coreInstCnt then linkErr <- Some Inval
+                        else
+                            match int al.CoreSort with
+                            | 0x00 -> // core:func
+                                match coreInsts.[ciIdx] with
+                                | LCoreInstModule wIdx ->
+                                    let fIdx = findCoreModuleExport wasmInsts.[wIdx].Mod name 0x00uy
+                                    if fIdx < 0 then linkErr <- Some NoEnt
+                                    elif coreFuncCnt >= coreFuncs.Length then linkErr <- Some NoSpc
+                                    else
+                                        let tMod = wasmInsts.[wIdx].Mod
+                                        if fIdx < tMod.Imports.Length then
+                                            match wasmInsts.[wIdx].BoundImports.[fIdx] with
+                                            | BindHost (hm, hf) ->
+                                                coreFuncs.[coreFuncCnt] <- LCoreFuncHost (hm, hf)
+                                                coreFuncCnt <- coreFuncCnt + 1
+                                            | BindCoreFunc (tw, tf, _) ->
+                                                coreFuncs.[coreFuncCnt] <- LCoreFuncExport (tw, tf)
+                                                coreFuncCnt <- coreFuncCnt + 1
+                                        else
+                                            coreFuncs.[coreFuncCnt] <- LCoreFuncExport (wIdx, fIdx)
+                                            coreFuncCnt <- coreFuncCnt + 1
+                                | LCoreInstFromExports exps ->
+                                    let mutable foundIdx = -1
+                                    let mutable ek = 0
+                                    while ek < exps.Length && foundIdx < 0 do
+                                        if exps.[ek].CoreSort = 0x00uy && exps.[ek].Name = name then
+                                            foundIdx <- exps.[ek].Index
+                                        ek <- ek + 1
+                                    if foundIdx < 0 || foundIdx >= coreFuncCnt then linkErr <- Some NoEnt
+                                    elif coreFuncCnt >= coreFuncs.Length then linkErr <- Some NoSpc
+                                    else
+                                        coreFuncs.[coreFuncCnt] <- coreFuncs.[foundIdx]
+                                        coreFuncCnt <- coreFuncCnt + 1
+                            | 0x02 -> // core:memory
+                                match coreInsts.[ciIdx] with
+                                | LCoreInstModule wIdx ->
+                                    let mIdx = findCoreModuleExport wasmInsts.[wIdx].Mod name 0x02uy
+                                    if mIdx < 0 then linkErr <- Some NoEnt
+                                    elif coreMemCnt >= coreMems.Length then linkErr <- Some NoSpc
+                                    else
+                                        coreMems.[coreMemCnt] <- { InstIdx = wIdx; MemIdx = mIdx }
+                                        coreMemCnt <- coreMemCnt + 1
+                                | LCoreInstFromExports exps ->
+                                    let mutable foundIdx = -1
+                                    let mutable ek = 0
+                                    while ek < exps.Length && foundIdx < 0 do
+                                        if exps.[ek].CoreSort = 0x02uy && exps.[ek].Name = name then
+                                            foundIdx <- exps.[ek].Index
+                                        ek <- ek + 1
+                                    if foundIdx < 0 || foundIdx >= coreMemCnt then linkErr <- Some NoEnt
+                                    elif coreMemCnt >= coreMems.Length then linkErr <- Some NoSpc
+                                    else
+                                        coreMems.[coreMemCnt] <- coreMems.[foundIdx]
+                                        coreMemCnt <- coreMemCnt + 1
+                            | 0x01 -> coreTableCnt <- coreTableCnt + 1
+                            | 0x03 -> coreGlobalCnt <- coreGlobalCnt + 1
+                            | 0x10 -> coreTypeCnt <- coreTypeCnt + 1
+                            | 0x11 -> coreModCnt <- coreModCnt + 1
+                            | 0x12 -> coreInstCnt <- coreInstCnt + 1
+                            | _ -> linkErr <- Some Inval
+                    | AliasExport (instIdx, name) ->
+                        if instIdx < 0 || instIdx >= compInstCnt then linkErr <- Some Inval
+                        else
+                            match int al.Sort with
+                            | 0x01 -> // comp:func
+                                match compInsts.[instIdx] with
+                                | LCompInstHost iface ->
+                                    let stripped = stripInterfaceVersion iface
+                                    if not (isGrantedCoreImport host stripped name) then linkErr <- Some NoSys
+                                    elif compFuncCnt >= compFuncs.Length then linkErr <- Some NoSpc
+                                    else
+                                        compFuncs.[compFuncCnt] <- LCompFuncHost (stripped, name)
+                                        compFuncCnt <- compFuncCnt + 1
+                                | LCompInstFromExports exps ->
+                                    let mutable foundIdx = -1
+                                    let mutable ek = 0
+                                    while ek < exps.Length && foundIdx < 0 do
+                                        if exps.[ek].Sort = 0x01uy && exps.[ek].Name = name then
+                                            foundIdx <- exps.[ek].Index
+                                        ek <- ek + 1
+                                    if foundIdx < 0 || foundIdx >= compFuncCnt then linkErr <- Some NoEnt
+                                    elif compFuncCnt >= compFuncs.Length then linkErr <- Some NoSpc
+                                    else
+                                        compFuncs.[compFuncCnt] <- compFuncs.[foundIdx]
+                                        compFuncCnt <- compFuncCnt + 1
+                                | LCompInstNested _ -> linkErr <- Some NoSys
+                            | 0x02 ->
+                                if compValueCnt >= compValues.Length then linkErr <- Some NoSpc
+                                else
+                                    compValues.[compValueCnt] <- 0L
+                                    compValueCnt <- compValueCnt + 1
+                            | 0x03 -> compTypeCnt <- compTypeCnt + 1
+                            | 0x04 -> nestedCompCnt <- nestedCompCnt + 1
+                            | 0x05 ->
+                                match compInsts.[instIdx] with
+                                | LCompInstFromExports exps ->
+                                    let mutable foundIdx = -1
+                                    let mutable ek = 0
+                                    while ek < exps.Length && foundIdx < 0 do
+                                        if exps.[ek].Sort = 0x05uy && exps.[ek].Name = name then
+                                            foundIdx <- exps.[ek].Index
+                                        ek <- ek + 1
+                                    if foundIdx < 0 || foundIdx >= compInstCnt then linkErr <- Some NoEnt
+                                    elif compInstCnt >= compInsts.Length then linkErr <- Some NoSpc
+                                    else
+                                        compInsts.[compInstCnt] <- compInsts.[foundIdx]
+                                        compInstCnt <- compInstCnt + 1
+                                | _ -> linkErr <- Some NoSys
+                            | _ -> linkErr <- Some Inval
+                    | AliasOuter (outerCt, idx) ->
+                        if outerCt <> 0 then linkErr <- Some Inval
+                        else
+                            let valid =
+                                match int al.Sort with
+                                | 0x00 ->
+                                    match int al.CoreSort with
+                                    | 0x10 -> idx >= 0 && idx < coreTypeCnt
+                                    | 0x11 -> idx >= 0 && idx < coreModCnt
+                                    | _ -> false
+                                | 0x03 -> idx >= 0 && idx < compTypeCnt
+                                | 0x04 -> idx >= 0 && idx < nestedCompCnt
+                                | _ -> false
+                            if not valid then linkErr <- Some Inval
+                            else
+                                match int al.Sort with
+                                | 0x00 when al.CoreSort = 0x10uy -> coreTypeCnt <- coreTypeCnt + 1
+                                | 0x00 ->
+                                    if coreModCnt >= maxComponentCoreModules then linkErr <- Some NoSpc
+                                    else
+                                        coreModBin.[coreModCnt] <- coreModBin.[idx]
+                                        coreModCnt <- coreModCnt + 1
+                                | 0x03 -> compTypeCnt <- compTypeCnt + 1
+                                | _ -> nestedCompCnt <- nestedCompCnt + 1
+                | DeclCanon canIdx ->
+                    let can = comp.Canons.[canIdx]
+                    match can.Kind with
+                    | CanonLift (coreFnIdx, tIdx) ->
+                        if tIdx < 0 || tIdx >= compTypeCnt then linkErr <- Some Inval
+                        elif coreFnIdx < 0 || coreFnIdx >= coreFuncCnt then linkErr <- Some Inval
+                        else
+                            match validateCanonOpts can.Options true with
+                            | Err e -> linkErr <- Some e
+                            | Ok prOpt ->
+                                if compFuncCnt >= compFuncs.Length then linkErr <- Some NoSpc
+                                else
+                                    match coreFuncs.[coreFnIdx] with
+                                    | LCoreFuncExport (wIdx, fIdx) ->
+                                        compFuncs.[compFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt)
+                                        compFuncCnt <- compFuncCnt + 1
+                                    | LCoreFuncLowered (LCompFuncLift (wIdx, fIdx, _)) ->
+                                        compFuncs.[compFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt)
+                                        compFuncCnt <- compFuncCnt + 1
+                                    | LCoreFuncHost (iface, field) ->
+                                        compFuncs.[compFuncCnt] <- LCompFuncHost (iface, field)
+                                        compFuncCnt <- compFuncCnt + 1
+                                    | LCoreFuncLowered (LCompFuncHost (iface, field)) ->
+                                        compFuncs.[compFuncCnt] <- LCompFuncHost (iface, field)
+                                        compFuncCnt <- compFuncCnt + 1
+                                    | LCoreFuncResourceOp _ -> linkErr <- Some NoSys
+                    | CanonLower fnIdx ->
+                        if fnIdx < 0 || fnIdx >= compFuncCnt then linkErr <- Some Inval
+                        else
+                            match validateCanonOpts can.Options false with
+                            | Err e -> linkErr <- Some e
+                            | Ok _ ->
+                                if coreFuncCnt >= coreFuncs.Length then linkErr <- Some NoSpc
+                                else
+                                    coreFuncs.[coreFuncCnt] <- LCoreFuncLowered compFuncs.[fnIdx]
+                                    coreFuncCnt <- coreFuncCnt + 1
+                    | CanonResourceNew tIdx | CanonResourceDrop tIdx | CanonResourceRep tIdx ->
+                        if tIdx < 0 || tIdx >= compTypeCnt then linkErr <- Some Inval
+                        elif coreFuncCnt >= coreFuncs.Length then linkErr <- Some NoSpc
+                        else
+                            coreFuncs.[coreFuncCnt] <- LCoreFuncResourceOp tIdx
+                            coreFuncCnt <- coreFuncCnt + 1
+                | DeclExport expIdx ->
+                    let ex = comp.Exports.[expIdx]
+                    let valid =
+                        match int ex.Sort with
+                        | 0x00 ->
+                            match int ex.CoreSort with
+                            | 0x00 -> ex.Index >= 0 && ex.Index < coreFuncCnt
+                            | 0x01 -> ex.Index >= 0 && ex.Index < coreTableCnt
+                            | 0x02 -> ex.Index >= 0 && ex.Index < coreMemCnt
+                            | 0x03 -> ex.Index >= 0 && ex.Index < coreGlobalCnt
+                            | 0x10 -> ex.Index >= 0 && ex.Index < coreTypeCnt
+                            | 0x11 -> ex.Index >= 0 && ex.Index < coreModCnt
+                            | 0x12 -> ex.Index >= 0 && ex.Index < coreInstCnt
+                            | _ -> false
+                        | 0x01 -> ex.Index >= 0 && ex.Index < compFuncCnt
+                        | 0x02 -> ex.Index >= 0 && ex.Index < compValueCnt
+                        | 0x03 -> ex.Index >= 0 && ex.Index < compTypeCnt
+                        | 0x04 -> ex.Index >= 0 && ex.Index < nestedCompCnt
+                        | 0x05 -> ex.Index >= 0 && ex.Index < compInstCnt
+                        | _ -> false
+                    if not valid then linkErr <- Some Inval
+                    else
+                        rootExports.[rootExportCnt] <- ex
+                        rootExportCnt <- rootExportCnt + 1
+                | DeclStart ->
+                    match comp.Start with
+                    | None -> linkErr <- Some Inval
+                    | Some st ->
+                        if st.FuncIdx < 0 || st.FuncIdx >= compFuncCnt then linkErr <- Some Inval
+                        elif st.ResultCount > 1 then linkErr <- Some Inval
+                        else
+                            let sArgs = Array.zeroCreate<int64> st.ArgValueIdxs.Length
+                            let mutable ai = 0
+                            while ai < st.ArgValueIdxs.Length && linkErr.IsNone do
+                                let vi = st.ArgValueIdxs.[ai]
+                                if vi < 0 || vi >= compValueCnt then linkErr <- Some Inval
+                                else sArgs.[ai] <- compValues.[vi]
+                                ai <- ai + 1
+                            if linkErr.IsNone then
+                                // Verify acyclicity BEFORE running start!
+                                match checkCoreCallGraphAcyclic wasmInsts wasmInstCnt with
+                                | Err e -> linkErr <- Some e
+                                | Ok () ->
+                                    match execLinkedCompFunc host wasmInsts compFuncs.[st.FuncIdx] sArgs fuelLimit with
+                                    | Err e -> linkErr <- Some e
+                                    | Ok sr ->
+                                        startExecuted <- true
+                                        if st.ResultCount = 1 then
+                                            if compValueCnt >= compValues.Length then linkErr <- Some NoSpc
+                                            else
+                                                compValues.[compValueCnt] <- sr.ReturnValue
+                                                compValueCnt <- compValueCnt + 1
+                di <- di + 1
+
+            // Final static cycle check even when no start section ran.
+            if linkErr.IsNone then
+                match checkCoreCallGraphAcyclic wasmInsts wasmInstCnt with
+                | Err e -> linkErr <- Some e
+                | Ok () -> ()
+
+            match linkErr with
+            | Some e -> Err e
+            | None ->
+                Ok { Host = host
+                     Parsed = comp
+                     WasmInstances = Array.sub wasmInsts 0 wasmInstCnt
+                     CoreFuncs = Array.sub coreFuncs 0 coreFuncCnt
+                     CompFuncs = Array.sub compFuncs 0 compFuncCnt
+                     CompInstances = Array.sub compInsts 0 compInstCnt
+                     CompValues = Array.sub compValues 0 compValueCnt
+                     Exports = Array.sub rootExports 0 rootExportCnt
+                     StartExecuted = startExecuted }
+
+/// Execute a named function export (component func or core:func) on a linked
+/// multi-module component with shared fuel budget and zero host recursion.
+let callComponentExport
+    (lc: LinkedComponent)
+    (exportName: string)
+    (args: int64[])
+    (fuelLimit: int)
+    : WasiResult<WasmRunResult> =
+    if lc.Host.Revoked then Err Perm
+    else
+        let mutable found : ComponentExport option = None
+        let mutable i = 0
+        while i < lc.Exports.Length && found.IsNone do
+            if lc.Exports.[i].Name = exportName then found <- Some lc.Exports.[i]
+            i <- i + 1
+        match found with
+        | None -> Err NoEnt
+        | Some ex ->
+            if ex.Sort = 0x01uy then
+                if ex.Index < 0 || ex.Index >= lc.CompFuncs.Length then Err Inval
+                else execLinkedCompFunc lc.Host lc.WasmInstances lc.CompFuncs.[ex.Index] args fuelLimit
+            elif ex.Sort = 0x00uy && ex.CoreSort = 0x00uy then
+                if ex.Index < 0 || ex.Index >= lc.CoreFuncs.Length then Err Inval
+                else
+                    match lc.CoreFuncs.[ex.Index] with
+                    | LCoreFuncExport (wIdx, fIdx) ->
+                        execLinkedEntry lc.Host lc.WasmInstances wIdx fIdx args fuelLimit false
+                    | LCoreFuncLowered cf ->
+                        execLinkedCompFunc lc.Host lc.WasmInstances cf args fuelLimit
+                    | _ -> Err NoSys
+            else Err NoEnt
+
+/// Execute a named function inside an exported component instance (interface)
+/// on a linked multi-module component.
+let callComponentInstanceExport
+    (lc: LinkedComponent)
+    (instExportName: string)
+    (funcName: string)
+    (args: int64[])
+    (fuelLimit: int)
+    : WasiResult<WasmRunResult> =
+    if lc.Host.Revoked then Err Perm
+    else
+        let mutable foundInst : ComponentExport option = None
+        let mutable i = 0
+        while i < lc.Exports.Length && foundInst.IsNone do
+            let ex = lc.Exports.[i]
+            if ex.Sort = 0x05uy && ex.Name = instExportName then foundInst <- Some ex
+            i <- i + 1
+        match foundInst with
+        | None -> Err NoEnt
+        | Some ex ->
+            match lc.CompInstances.[ex.Index] with
+            | LCompInstFromExports members ->
+                let mutable fIdx = -1
+                let mutable j = 0
+                while j < members.Length && fIdx < 0 do
+                    if members.[j].Sort = 0x01uy && members.[j].Name = funcName then
+                        fIdx <- members.[j].Index
+                    j <- j + 1
+                if fIdx < 0 || fIdx >= lc.CompFuncs.Length then Err NoEnt
+                else execLinkedCompFunc lc.Host lc.WasmInstances lc.CompFuncs.[fIdx] args fuelLimit
+            | _ -> Err NoSys
+
+let componentStartExecuted (lc: LinkedComponent) : bool = lc.StartExecuted
+let componentWasmInstanceCount (lc: LinkedComponent) : int = lc.WasmInstances.Length
 
 /// Validate all component imports AND all embedded core module imports against
 /// `host`'s explicit capability grants BEFORE executing any core instruction.
+/// For linked components using sections 2/5/6/9, validates via full linking.
 let validateComponentForHost (host: Host) (comp: ParsedComponent) (maxPagesCap: int) : WasiResult<unit> =
     if host.Revoked then Err Perm
     else
@@ -5173,18 +6943,21 @@ let validateComponentForHost (host: Host) (comp: ParsedComponent) (maxPagesCap: 
             if not (isGrantedComponentImport host comp.Imports.[i].Name) then
                 err <- Some NoSys
             i <- i + 1
-        let mutable mIdx = 0
-        while mIdx < comp.CoreModules.Length && err.IsNone do
-            match parseWasmModule comp.CoreModules.[mIdx] (max 1 maxPagesCap) with
-            | Err e -> err <- Some e
-            | Ok cm ->
-                let mutable j = 0
-                while j < cm.Imports.Length && err.IsNone do
-                    let imp = cm.Imports.[j]
-                    if not (isGrantedCoreImport host imp.Module imp.Name) then
-                        err <- Some NoSys
-                    j <- j + 1
-            mIdx <- mIdx + 1
+        let hasLinking =
+            comp.CoreInstances.Length > 0 || comp.Instances.Length > 0 || comp.Aliases.Length > 0 || comp.Start.IsSome
+        if err.IsNone && not hasLinking then
+            let mutable mIdx = 0
+            while mIdx < comp.CoreModules.Length && err.IsNone do
+                match parseWasmModule comp.CoreModules.[mIdx] (max 1 maxPagesCap) with
+                | Err e -> err <- Some e
+                | Ok cm ->
+                    let mutable j = 0
+                    while j < cm.Imports.Length && err.IsNone do
+                        let imp = cm.Imports.[j]
+                        if not (isGrantedCoreImport host imp.Module imp.Name) then
+                            err <- Some NoSys
+                        j <- j + 1
+                mIdx <- mIdx + 1
         match err with
         | Some e -> Err e
         | None -> Ok ()
@@ -5206,11 +6979,18 @@ let runComponent
         match parseComponent bin with
         | Err e -> Err e
         | Ok comp ->
-            match validateComponentForHost host comp maxPagesCap with
-            | Err e -> Err e
-            | Ok () ->
-                if coreModuleIdx < 0 || coreModuleIdx >= comp.CoreModules.Length then Err NoEnt
-                else runModule host comp.CoreModules.[coreModuleIdx] entryExport entryArgs fuelLimit maxPagesCap
+            let hasLinking =
+                comp.CoreInstances.Length > 0 || comp.Instances.Length > 0 || comp.Aliases.Length > 0 || comp.Start.IsSome
+            if hasLinking then
+                match instantiateComponent host bin fuelLimit maxPagesCap with
+                | Err e -> Err e
+                | Ok lc -> callComponentExport lc entryExport entryArgs fuelLimit
+            else
+                match validateComponentForHost host comp maxPagesCap with
+                | Err e -> Err e
+                | Ok () ->
+                    if coreModuleIdx < 0 || coreModuleIdx >= comp.CoreModules.Length then Err NoEnt
+                    else runModule host comp.CoreModules.[coreModuleIdx] entryExport entryArgs fuelLimit maxPagesCap
 
 // ============================================================================
 // Adapters for rbt-os existing user/boxes/WasmProgram.fs & WasmMemory.fs
@@ -5453,6 +7233,53 @@ let bootProbe () : int =
     match runComponent host compBin 0 "run" [||] 10000 2 with
     | Ok r -> check "comp-run" (r.ReturnValue = 2L)
     | Err _ -> check "comp-run" false
+
+    // Wave 2: Canonical ABI record / variant / enum / flags smoke check
+    let w2Fields = [| { Name = "k"; Ty = CabiU8 }; { Name = "v"; Ty = CabiU32 } |]
+    let w2Vals = [| { Name = "k"; Value = CValU8 7uy }; { Name = "v"; Value = CValU32 0x12345678u } |]
+    let w2Cases = [| { Name = "a"; Payload = None }; { Name = "b"; Payload = Some CabiU16 } |]
+    let w2Enum = [| "x"; "y"; "z" |]
+    let w2Flags = [| "r"; "w"; "x" |]
+    match createCabiBump 192 64 256 with
+    | Err _ -> check "cabi-w2" false
+    | Ok bump2 ->
+        let alloc2 = cabiAllocOfBump bump2
+        let recOk =
+            match cabiLowerRecord alloc2 cabiMem 256 w2Fields w2Vals 128, cabiLiftRecord cabiMem 256 w2Fields 128 with
+            | Ok (), Ok got -> got.Length = 2 && got.[0].Value = CValU8 7uy && got.[1].Value = CValU32 0x12345678u
+            | _ -> false
+        let varOk =
+            match cabiLowerVariant alloc2 cabiMem 256 w2Cases 1 (Some (CValU16 513)) 144, cabiLiftVariant cabiMem 256 w2Cases 144 with
+            | Ok (), Ok (struct (1, Some (CValU16 513))) -> true
+            | _ -> false
+        let enumOk =
+            match cabiLowerEnum alloc2 cabiMem 256 w2Enum 2 152, cabiLiftEnum cabiMem 256 w2Enum 152 with
+            | Ok (), Ok 2 -> true
+            | _ -> false
+        let flOk =
+            match cabiLowerFlags alloc2 cabiMem 256 w2Flags 5UL 156, cabiLiftFlags cabiMem 256 w2Flags 156 with
+            | Ok (), Ok 5UL -> true
+            | _ -> false
+        check "cabi-w2" (recOk && varOk && enumOk && flOk)
+
+    // Wave 2: Component core:instance + alias + canon lift + export smoke check
+    let linkedProbeComp =
+        concatBytes [|
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x0Duy; 0x00uy; 0x01uy; 0x00uy |]
+            sectionBytes 7uy [| 1uy; 0x40uy; 0x00uy; 0x00uy; 0x7Auy |] // type 0: func()->s32
+            sectionBytes 1uy wasmStdout // core:module 0
+            sectionBytes 2uy [| 1uy; 0x00uy; 0x00uy; 0x00uy |] // core:instance 0: instantiate mod 0 []
+            sectionBytes 6uy (concatBytes [| [| 1uy; 0x00uy; 0x00uy; 0x01uy; 0x00uy |]; nameBytes "run" |]) // alias core:export 0 "run"
+            sectionBytes 8uy [| 1uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy |] // canon lift 0 [] 0
+            sectionBytes 11uy (concatBytes [| [| 1uy; 0x00uy |]; nameBytes "run"; [| 0x01uy; 0x00uy; 0x00uy |] |]) // export "run" func 0
+        |]
+    check "comp-link-run" (
+        match instantiateComponent host linkedProbeComp 10000 2 with
+        | Ok lc ->
+            match callComponentExport lc "run" [||] 10000 with
+            | Ok r -> r.ReturnValue = 2L
+            | Err _ -> false
+        | Err _ -> false)
 
     // Revoke all and confirm denial
     revokeAll host
