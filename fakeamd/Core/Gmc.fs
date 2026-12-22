@@ -263,34 +263,40 @@ type VmView(hub: VmHub, mem: PhysMem, vmid: int) =
     member _.Hub = hub
     member _.LastFault = lastFault
     member this.ReadBytes(va: uint64, buf: byte[], off: int, len: int) : bool =
-        let mutable ok = true
-        let mutable done' = 0
-        while done' < len do
-            let a = va + uint64 done'
-            let n = min (len - done') (int (0x1000UL - (a &&& 0xFFFUL)))
-            match hub.Translate(vmid, a, false) with
-            | Phys p -> if not (mem.Read(p, buf, off + done', n)) then ok <- false
-            | Fault why ->
-                lastFault <- why
-                hub.LatchFault(vmid, a, false)
-                System.Array.Clear(buf, off + done', n)
-                ok <- false
-            done' <- done' + n
-        ok
+        if len < 0 || off < 0 || off > buf.Length || len > buf.Length - off || (len > 0 && va > System.UInt64.MaxValue - uint64 (len - 1)) then
+            false
+        else
+            let mutable ok = true
+            let mutable done' = 0
+            while done' < len do
+                let a = va + uint64 done'
+                let n = min (len - done') (int (0x1000UL - (a &&& 0xFFFUL)))
+                match hub.Translate(vmid, a, false) with
+                | Phys p -> if not (mem.Read(p, buf, off + done', n)) then ok <- false
+                | Fault why ->
+                    lastFault <- why
+                    hub.LatchFault(vmid, a, false)
+                    System.Array.Clear(buf, off + done', n)
+                    ok <- false
+                done' <- done' + n
+            ok
     member this.WriteBytes(va: uint64, buf: byte[], off: int, len: int) : bool =
-        let mutable ok = true
-        let mutable done' = 0
-        while done' < len do
-            let a = va + uint64 done'
-            let n = min (len - done') (int (0x1000UL - (a &&& 0xFFFUL)))
-            match hub.Translate(vmid, a, true) with
-            | Phys p -> if not (mem.Write(p, buf, off + done', n)) then ok <- false
-            | Fault why ->
-                lastFault <- why
-                hub.LatchFault(vmid, a, true)
-                ok <- false
-            done' <- done' + n
-        ok
+        if len < 0 || off < 0 || off > buf.Length || len > buf.Length - off || (len > 0 && va > System.UInt64.MaxValue - uint64 (len - 1)) then
+            false
+        else
+            let mutable ok = true
+            let mutable done' = 0
+            while done' < len do
+                let a = va + uint64 done'
+                let n = min (len - done') (int (0x1000UL - (a &&& 0xFFFUL)))
+                match hub.Translate(vmid, a, true) with
+                | Phys p -> if not (mem.Write(p, buf, off + done', n)) then ok <- false
+                | Fault why ->
+                    lastFault <- why
+                    hub.LatchFault(vmid, a, true)
+                    ok <- false
+                done' <- done' + n
+            ok
     member this.Read32(va: uint64) =
         let b = Array.zeroCreate<byte> 4
         this.ReadBytes(va, b, 0, 4) |> ignore

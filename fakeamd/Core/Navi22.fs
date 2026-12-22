@@ -650,6 +650,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let mecPendingKick = Queue<Navi22HqdQueue>()
     let maxIbDwords = 0x40000 // 1 MiB sanity bound for INDIRECT_BUFFER fetches.
     let maxHqdRingDw = 0x100000UL // 4 MiB sanity bound for HQD ring fetches.
+    let maxPspFwBytes = 0x1000000u // 16 MiB sanity bound for PSP LOAD_IP_FW allocations.
     // Opt-in PSP v11 / SMU v11 handshake and GPCOM ring state (never active on cold default).
     let mutable pspBlStatus = 0u
     let mutable pspFwAddr = 0u
@@ -1116,6 +1117,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let mcPair lo hi = uint64 lo ||| (uint64 hi <<< 32)
     let rd32le (b: byte[]) o = BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(b, o, 4))
     let wr32le (b: byte[]) o (v: uint32) = BinaryPrimitives.WriteUInt32LittleEndian(Span(b, o, 4), v)
+    let reported = HashSet<string>()
+    let report key =
+        if reported.Add key then host.Log(2, "navi22 unsupported " + key)
+    let observe key =
+        if reported.Add key then host.Log(0, "navi22 " + key)
     let executePspCmd () =
         let bufSize = rd32le pspCmdBuf 0
         let id = rd32le pspCmdBuf 8
@@ -1145,21 +1151,30 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let src = mcPair (rd32le pspCmdBuf u) (rd32le pspCmdBuf (u + 4))
                 let fwSize = rd32le pspCmdBuf (u + 8)
                 let fwType = int (rd32le pspCmdBuf (u + 12))
-                if pspTmrSize = 0UL || fwSize = 0u || uint64 fwSize > pspTmrSize - pspTmrNext then
+                if pspTmrSize = 0UL || fwSize = 0u || fwSize > maxPspFwBytes ||
+                   pspTmrNext >= pspTmrSize || uint64 fwSize > pspTmrSize - pspTmrNext then
+                    status <- Navi22Regs.PSP_GFX_STATUS_NO_MEM
+                elif pspTmrMc > UInt64.MaxValue - pspTmrNext then
+                    report ($"PSP LOAD_IP_FW dst base overflow tmr=0x{pspTmrMc:x} next=0x{pspTmrNext:x}")
                     status <- Navi22Regs.PSP_GFX_STATUS_NO_MEM
                 else
                     let dst = pspTmrMc + pspTmrNext
-                    let img = Array.zeroCreate<byte> (int fwSize)
-                    if readMcBytes src img 0 img.Length false && writeMcBytes dst img 0 img.Length false then
-                        let ver = if img.Length >= 4 then rd32le img 0 else 0u
-                        pspLoadedFw.[fwType] <- { Type = fwType; Size = img.Length; TmrMc = dst; Version = ver }
-                        if fwType = Navi22Regs.GFX_FW_TYPE_SDMA0 then sdmaUcodeLoaded.[0] <- true
-                        elif fwType = Navi22Regs.GFX_FW_TYPE_SDMA1 then sdmaUcodeLoaded.[1] <- true
-                        pspTmrNext <- (pspTmrNext + uint64 fwSize + 0xFFFUL) &&& ~~~0xFFFUL
-                        fwLo <- uint32 dst
-                        fwHi <- uint32 (dst >>> 32)
-                    else
+                    let span = uint64 (fwSize - 1u)
+                    if src > UInt64.MaxValue - span || dst > UInt64.MaxValue - span then
+                        report ($"PSP LOAD_IP_FW address overflow src=0x{src:x} dst=0x{dst:x} size={fwSize}")
                         status <- Navi22Regs.PSP_GFX_STATUS_NO_MEM
+                    else
+                        let img = Array.zeroCreate<byte> (int fwSize)
+                        if readMcBytes src img 0 img.Length false && writeMcBytes dst img 0 img.Length false then
+                            let ver = if img.Length >= 4 then rd32le img 0 else 0u
+                            pspLoadedFw.[fwType] <- { Type = fwType; Size = img.Length; TmrMc = dst; Version = ver }
+                            if fwType = Navi22Regs.GFX_FW_TYPE_SDMA0 then sdmaUcodeLoaded.[0] <- true
+                            elif fwType = Navi22Regs.GFX_FW_TYPE_SDMA1 then sdmaUcodeLoaded.[1] <- true
+                            pspTmrNext <- (pspTmrNext + uint64 fwSize + 0xFFFUL) &&& ~~~0xFFFUL
+                            fwLo <- uint32 dst
+                            fwHi <- uint32 (dst >>> 32)
+                        else
+                            status <- Navi22Regs.PSP_GFX_STATUS_NO_MEM
             | _ ->
                 status <- Navi22Regs.PSP_GFX_STATUS_UNSUPPORTED
         // psp_gfx_resp at +864 (96 bytes).
@@ -1182,21 +1197,26 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     stop <- true
                 else
                     guard <- guard + 1
-                    let frameAddr = pspRingBase + uint64 pspKmRingRptr * 4UL
-                    if not (readMcBytes frameAddr pspFrameBuf 0 64 false) then
+                    let rptrBytes = uint64 pspKmRingRptr * 4UL
+                    if pspRingBase > UInt64.MaxValue - rptrBytes || pspRingBase + rptrBytes > UInt64.MaxValue - 63UL then
+                        report ($"PSP GPCOM ring address overflow base=0x{pspRingBase:x} rptr=0x{pspKmRingRptr:x}")
                         stop <- true
                     else
-                        let cmdMc = mcPair (rd32le pspFrameBuf 0) (rd32le pspFrameBuf 4)
-                        let fenceMc = mcPair (rd32le pspFrameBuf 12) (rd32le pspFrameBuf 16)
-                        let fenceVal = rd32le pspFrameBuf 20
-                        if not (readMcBytes cmdMc pspCmdBuf 0 1024 false) then
+                        let frameAddr = pspRingBase + rptrBytes
+                        if not (readMcBytes frameAddr pspFrameBuf 0 64 false) then
                             stop <- true
                         else
-                            executePspCmd ()
-                            // Response must be written before the fence (psp_v11_0 / amdgpu_psp.c).
-                            writeMcBytes (cmdMc + 864UL) pspCmdBuf 864 96 false |> ignore
-                            if fenceMc <> 0UL then writeMcU32 fenceMc fenceVal false |> ignore
-                            pspKmRingRptr <- (pspKmRingRptr + 16u) % sizeDw
+                            let cmdMc = mcPair (rd32le pspFrameBuf 0) (rd32le pspFrameBuf 4)
+                            let fenceMc = mcPair (rd32le pspFrameBuf 12) (rd32le pspFrameBuf 16)
+                            let fenceVal = rd32le pspFrameBuf 20
+                            if not (readMcBytes cmdMc pspCmdBuf 0 1024 false) then
+                                stop <- true
+                            else
+                                executePspCmd ()
+                                // Response must be written before the fence (psp_v11_0 / amdgpu_psp.c).
+                                writeMcBytes (cmdMc + 864UL) pspCmdBuf 864 96 false |> ignore
+                                if fenceMc <> 0UL then writeMcU32 fenceMc fenceVal false |> ignore
+                                pspKmRingRptr <- (pspKmRingRptr + 16u) % sizeDw
     let handleSmuMsg msg arg =
         smuLastMsg <- msg
         let ok v = Navi22Regs.PPSMC_Result_OK, v
@@ -1225,15 +1245,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         | None -> ()
     let mutable mmIndex = 0u
     let mutable mmIndexHi = 0u
-    let reported = HashSet<string>()
     let bars =
         [ { Index = 2; Is64 = true; Prefetch = true; Io = false; Size = chip.DoorbellBarSize }
           { Index = 4; Is64 = false; Prefetch = false; Io = true; Size = 256L }
           { Index = 5; Is64 = false; Prefetch = false; Io = false; Size = chip.MmioBarSize } ]
-    let report key =
-        if reported.Add key then host.Log(2, "navi22 unsupported " + key)
-    let observe key =
-        if reported.Add key then host.Log(0, "navi22 " + key)
     let isModeledReg (off: uint64) =
         gfxRegs.ContainsKey off || sdmaRegs.ContainsKey off || ihRegs.ContainsKey off || cpRegs.ContainsKey off
     let isGcIndirectReg (off: uint64) =
@@ -1767,39 +1782,47 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let rbBase =
                                 (uint64 sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_BASE] <<< 8) |||
                                 (uint64 sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_BASE_HI] <<< 40)
-                            let raw = Array.zeroCreate<byte> (availDw * 4)
                             let firstDw = min availDw (int ((rbSize - rMod) / 4UL))
-                            let ok =
-                                readMcBytesV rbVmid (rbBase + rMod) raw 0 (firstDw * 4) true &&
-                                (availDw <= firstDw || readMcBytesV rbVmid rbBase raw (firstDw * 4) ((availDw - firstDw) * 4) true)
-                            if not ok then
+                            let secondDw = availDw - firstDw
+                            if rbBase > UInt64.MaxValue - rMod ||
+                               (firstDw > 0 && rbBase + rMod > UInt64.MaxValue - uint64 (firstDw * 4 - 1)) ||
+                               (secondDw > 0 && rbBase > UInt64.MaxValue - uint64 (secondDw * 4 - 1)) then
+                                report ($"SDMA{inst} ring fetch address overflow base=0x{rbBase:x} rMod=0x{rMod:x} availDw={availDw}")
                                 s.Faulted <- true
                                 s.Blocked <- false
                             else
-                                let dws = Array.zeroCreate<uint32> availDw
-                                Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
-                                let mutable p = 0
-                                let mutable blocked = false
-                                let mutable incomplete = false
-                                let mutable faulted = false
-                                let mutable steps = 0
-                                while not blocked && not incomplete && not faulted && p < dws.Length && steps < 4096 do
-                                    steps <- steps + 1
-                                    let consumed, b, f = execSdmaPacket inst false rbVmid dws p (dws.Length - p)
-                                    if consumed = 0 then
-                                        if b then blocked <- true else incomplete <- true
-                                    else
-                                        p <- p + consumed
-                                        s.Executed <- s.Executed + 1L
-                                        if f then faulted <- true
-                                        elif s.Ib.IsSome then
-                                            let ibB, ibF = runSdmaIb inst
-                                            if ibB then blocked <- true
-                                            if ibF then faulted <- true
-                                s.Blocked <- blocked
-                                s.Rptr <- (rMod + uint64 (p * 4)) % rbSize
-                                let wbOk = sdmaWriteRptr inst rbVmid
-                                s.Faulted <- faulted || not wbOk
+                                let raw = Array.zeroCreate<byte> (availDw * 4)
+                                let ok =
+                                    readMcBytesV rbVmid (rbBase + rMod) raw 0 (firstDw * 4) true &&
+                                    (secondDw <= 0 || readMcBytesV rbVmid rbBase raw (firstDw * 4) (secondDw * 4) true)
+                                if not ok then
+                                    s.Faulted <- true
+                                    s.Blocked <- false
+                                else
+                                    let dws = Array.zeroCreate<uint32> availDw
+                                    Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
+                                    let mutable p = 0
+                                    let mutable blocked = false
+                                    let mutable incomplete = false
+                                    let mutable faulted = false
+                                    let mutable steps = 0
+                                    while not blocked && not incomplete && not faulted && p < dws.Length && steps < 4096 do
+                                        steps <- steps + 1
+                                        let consumed, b, f = execSdmaPacket inst false rbVmid dws p (dws.Length - p)
+                                        if consumed = 0 then
+                                            if b then blocked <- true else incomplete <- true
+                                        else
+                                            p <- p + consumed
+                                            s.Executed <- s.Executed + 1L
+                                            if f then faulted <- true
+                                            elif s.Ib.IsSome then
+                                                let ibB, ibF = runSdmaIb inst
+                                                if ibB then blocked <- true
+                                                if ibF then faulted <- true
+                                    s.Blocked <- blocked
+                                    s.Rptr <- (rMod + uint64 (p * 4)) % rbSize
+                                    let wbOk = sdmaWriteRptr inst rbVmid
+                                    s.Faulted <- faulted || not wbOk
                         else
                             s.Blocked <- false
     // Minimal GC 10.3.2 GFX10 ring 0 / CP stub (gfx_v10_0.c, nvd.h).
@@ -2125,7 +2148,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                     writeRegByByteOff (uint64 target * 4UL) (dw (4 + i))
                             | 1u | 2u | 5u | 8u ->
                                 let addr = mcPair (dw 2 &&& 0xFFFFFFFCu) (dw 3)
-                                if oneAddr then
+                                let span = if oneAddr then 3UL else uint64 (dataCount * 4 - 1)
+                                if addr > UInt64.MaxValue - span then
+                                    report ($"GFX10 WRITE_DATA address overflow dst=0x{addr:x} len={span + 1UL}")
+                                    faulted <- true
+                                elif oneAddr then
                                     let mutable i = 0
                                     while not faulted && i < dataCount do
                                         if not (writeMcU32V vmid addr (dw (4 + i)) true) then faulted <- true
@@ -2593,23 +2620,32 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         let rbBase =
                             (uint64 cpRegs.[gcReg Navi22Regs.CP_RB0_BASE] <<< 8) |||
                             (uint64 cpRegs.[gcReg Navi22Regs.CP_RB0_BASE_HI] <<< 40)
-                        let raw = Array.zeroCreate<byte> (availDw * 4)
+                        let rOff = rMod * 4UL
                         let firstDw = min availDw (int (sizeDw - rMod))
-                        let ok =
-                            readMcBytesV rbVmid (rbBase + rMod * 4UL) raw 0 (firstDw * 4) true &&
-                            (availDw <= firstDw || readMcBytesV rbVmid rbBase raw (firstDw * 4) ((availDw - firstDw) * 4) true)
-                        if not ok then
+                        let secondDw = availDw - firstDw
+                        if rbBase > UInt64.MaxValue - rOff ||
+                           (firstDw > 0 && rbBase + rOff > UInt64.MaxValue - uint64 (firstDw * 4 - 1)) ||
+                           (secondDw > 0 && rbBase > UInt64.MaxValue - uint64 (secondDw * 4 - 1)) then
+                            report ($"GFX10 CP ring fetch address overflow base=0x{rbBase:x} rMod=0x{rMod:x} availDw={availDw}")
                             cpFaulted <- true
                             cpBlocked <- false
                         else
-                            let dws = Array.zeroCreate<uint32> availDw
-                            Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
-                            let consumed, blocked, faulted, _, _, paused = execCpBuf None rbVmid 0 dws 0 availDw maxCpSteps
-                            cpIbStack <- paused
-                            cpBlocked <- blocked
-                            cpRptr <- (rMod + uint64 consumed) % sizeDw
-                            let wbOk = cpWriteRptr ()
-                            cpFaulted <- faulted || not wbOk
+                            let raw = Array.zeroCreate<byte> (availDw * 4)
+                            let ok =
+                                readMcBytesV rbVmid (rbBase + rOff) raw 0 (firstDw * 4) true &&
+                                (secondDw <= 0 || readMcBytesV rbVmid rbBase raw (firstDw * 4) (secondDw * 4) true)
+                            if not ok then
+                                cpFaulted <- true
+                                cpBlocked <- false
+                            else
+                                let dws = Array.zeroCreate<uint32> availDw
+                                Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
+                                let consumed, blocked, faulted, _, _, paused = execCpBuf None rbVmid 0 dws 0 availDw maxCpSteps
+                                cpIbStack <- paused
+                                cpBlocked <- blocked
+                                cpRptr <- (rMod + uint64 consumed) % sizeDw
+                                let wbOk = cpWriteRptr ()
+                                cpFaulted <- faulted || not wbOk
                     else
                         cpBlocked <- false
     let runHqdQueue (q: Navi22HqdQueue) =
@@ -2631,23 +2667,32 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     if availDw > 0 then
                         let vmid = hqdVmid q
                         let rbBase = hqdBase q
-                        let raw = Array.zeroCreate<byte> (availDw * 4)
+                        let rOff = rMod * 4UL
                         let firstDw = min availDw (int (sizeDw - rMod))
-                        let ok =
-                            readMcBytesV vmid (rbBase + rMod * 4UL) raw 0 (firstDw * 4) true &&
-                            (availDw <= firstDw || readMcBytesV vmid rbBase raw (firstDw * 4) ((availDw - firstDw) * 4) true)
-                        if not ok then
+                        let secondDw = availDw - firstDw
+                        if rbBase > UInt64.MaxValue - rOff ||
+                           (firstDw > 0 && rbBase + rOff > UInt64.MaxValue - uint64 (firstDw * 4 - 1)) ||
+                           (secondDw > 0 && rbBase > UInt64.MaxValue - uint64 (secondDw * 4 - 1)) then
+                            report ($"GFX10 HQD({q.Me},{q.Pipe},{q.Queue}) ring fetch address overflow base=0x{rbBase:x} rMod=0x{rMod:x} availDw={availDw}")
                             q.Faulted <- true
                             q.Blocked <- false
                         else
-                            let dws = Array.zeroCreate<uint32> availDw
-                            Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
-                            let consumed, blocked, faulted, _, _, paused = execCpBuf (Some q) vmid 0 dws 0 availDw maxCpSteps
-                            q.IbStack <- paused
-                            q.Blocked <- blocked
-                            q.Rptr <- (rMod + uint64 consumed) % sizeDw
-                            let wbOk = writeHqdRptr q
-                            q.Faulted <- faulted || not wbOk
+                            let raw = Array.zeroCreate<byte> (availDw * 4)
+                            let ok =
+                                readMcBytesV vmid (rbBase + rOff) raw 0 (firstDw * 4) true &&
+                                (secondDw <= 0 || readMcBytesV vmid rbBase raw (firstDw * 4) (secondDw * 4) true)
+                            if not ok then
+                                q.Faulted <- true
+                                q.Blocked <- false
+                            else
+                                let dws = Array.zeroCreate<uint32> availDw
+                                Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
+                                let consumed, blocked, faulted, _, _, paused = execCpBuf (Some q) vmid 0 dws 0 availDw maxCpSteps
+                                q.IbStack <- paused
+                                q.Blocked <- blocked
+                                q.Rptr <- (rMod + uint64 consumed) % sizeDw
+                                let wbOk = writeHqdRptr q
+                                q.Faulted <- faulted || not wbOk
                     else
                         q.Blocked <- false
     let runMec () =
@@ -3045,7 +3090,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     pspRingActive <- pspRingLen >= 64u && (pspRingLen &&& 63u) = 0u
                     pspTosStatus <- 0x80000000u ||| value
                 elif value = Navi22Regs.PSP_CMD_DESTROY_RINGS then
+                    pspRingBase <- 0UL
+                    pspRingLen <- 0u
                     pspRingActive <- false
+                    pspKmRingRptr <- 0u
                     pspTosStatus <- 0x80000000u ||| value
                 else
                     pspTosStatus <- 0x80000000u ||| (value &&& 0xFF0000u) ||| 1u
