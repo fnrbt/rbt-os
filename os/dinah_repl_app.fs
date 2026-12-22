@@ -831,6 +831,7 @@ let private launchCodeOf (name: string) : (string * string) option =
     | "dinah" | "dinah-repl" | "repl" -> Some ("dinah-repl", "dinah-repl")
     | "ssh" | "term" | "terminal" -> Some ("ssh-term", "ssh")
     | "linux" | "linux-mgr" | "compartments" | "flatpak" -> Some ("linux-mgr", "Linux Mgr")
+    | "store" | "app-store" | "apps" | "flathub" -> Some ("app-store", "App Store")
     | "mobile" | "home" | "mobile-home" -> Some ("mobile-home", "mobile-home")
     | "notes" | "pkg-notes" -> Some ("pkg-notes", "Notes (.rbo)")
     | _ -> None
@@ -878,6 +879,7 @@ let private evalCommand
             addLine lines "  sshfs.ls(\"/\") | sshfs.cat(\"/README.txt\")" ToneOutput
             addLine lines "  apps.list() | apps.open(\"browser\"|\"containers\"|\"ssh\"|\"linux\"|\"mobile\")" ToneOutput
             addLine lines "  linux  (open Linux Mgr — LinuxRun/1 compartments & Flatpak)" ToneOutput
+            addLine lines "  store  (open App Store — Flathub & Packages/1)" ToneOutput
             addLine lines "  apps.reset(\"name\") | apps.create(\"name\")" ToneOutput
             addLine lines "  let x = 2 + 3  (simple bindings & arith)" ToneOutput
             "help", true
@@ -1130,6 +1132,18 @@ let private evalCommand
                 "activated linux-mgr", true
             else
                 addLine lines "Linux Mgr unavailable via AppManager/1" ToneWarn
+                "unavailable", false
+
+        elif lo = "store" then
+            negCount.Count <- negCount.Count + 1
+            if not (AppManager.clientAvailable appMgr) then
+                addLine lines "ERR: AppManager/1 not wired" ToneErr
+                "no appmgr", false
+            elif AppManager.activate appMgr "app-store" 1 then
+                addLine lines "Activated App Store (AppManager/1)" ToneOk
+                "activated app-store", true
+            else
+                addLine lines "App Store unavailable via AppManager/1" ToneWarn
                 "unavailable", false
 
         elif strStartsWith cmd "apps.open(" then

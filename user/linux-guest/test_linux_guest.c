@@ -51,6 +51,7 @@ extern int rbt_portal_serve_one_fd(int client_fd, int host_fd);
 
 extern int rbt_ck_valid_container_name(const char *s);
 extern int rbt_ck_valid_flatpak_app_id(const char *s);
+extern int rbt_ck_valid_search_query(const char *s);
 extern int rbt_ck_valid_nix_hash(const char *s);
 extern int rbt_ck_valid_tail_count(const char *s);
 extern int rbt_ck_handle_request_json(const uint8_t *payload, size_t len,
@@ -916,6 +917,23 @@ static void test_cokernel_agent(void) {
     CHECK(rbt_ck_valid_flatpak_app_id("org.a.b/c") == 0);
     CHECK(rbt_ck_valid_flatpak_app_id("org.a.b;rm") == 0);
 
+    CHECK(rbt_ck_valid_search_query("calc") == 1);
+    CHECK(rbt_ck_valid_search_query("gnome calculator") == 1);
+    CHECK(rbt_ck_valid_search_query("org.gnome.Calculator") == 1);
+    CHECK(rbt_ck_valid_search_query("vs-code_2") == 1);
+    CHECK(rbt_ck_valid_search_query("") == 0);
+    CHECK(rbt_ck_valid_search_query("-y") == 0);
+    CHECK(rbt_ck_valid_search_query("--user") == 0);
+    CHECK(rbt_ck_valid_search_query(" leading") == 0);
+    CHECK(rbt_ck_valid_search_query("trailing ") == 0);
+    CHECK(rbt_ck_valid_search_query("a..b") == 0);
+    CHECK(rbt_ck_valid_search_query("calc;id") == 0);
+    CHECK(rbt_ck_valid_search_query("calc$(whoami)") == 0);
+    CHECK(rbt_ck_valid_search_query("calc|sh") == 0);
+    CHECK(rbt_ck_valid_search_query("calc/foo") == 0);
+    CHECK(rbt_ck_valid_search_query("calc`id`") == 0);
+    CHECK(rbt_ck_valid_search_query("calc&bg") == 0);
+
     CHECK(rbt_ck_valid_nix_hash("0123abcd_efg.9-xyz") == 1);
     CHECK(rbt_ck_valid_nix_hash("-priv") == 0);
     CHECK(rbt_ck_valid_nix_hash(".dot") == 0);
@@ -965,6 +983,56 @@ static void test_cokernel_agent(void) {
     check_ck_dry_run(pair[0], pair[1],
                      "{\"verb\":\"flatpak-run\",\"arg\":\"org.mozilla.firefox\"}",
                      RBT_CTL_RESP_OK, "[\"flatpak\",\"run\",\"org.mozilla.firefox\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-search\",\"arg\":\"gnome calculator\"}",
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"search\",\"--columns=application,name,version\",\"--\",\"gnome calculator\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-install\",\"arg\":\"org.gnome.Calculator\"}",
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"install\",\"-y\",\"--noninteractive\",\"flathub\",\"org.gnome.Calculator\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-uninstall\",\"arg\":\"org.gnome.Calculator\"}",
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"uninstall\",\"-y\",\"--noninteractive\",\"org.gnome.Calculator\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-update\"}",
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"update\",\"-y\",\"--noninteractive\"]");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-update\",\"arg\":\"org.gnome.Calculator\"}",
+                     RBT_CTL_RESP_OK, "[\"flatpak\",\"update\",\"-y\",\"--noninteractive\",\"org.gnome.Calculator\"]");
+
+    /* Flatpak lifecycle negative / injection rejections */
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-search\",\"arg\":\"-y\"}",
+                     RBT_CTL_RESP_ERR, "invalid_search_query");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-search\",\"arg\":\"calc; rm -rf /\"}",
+                     RBT_CTL_RESP_ERR, "invalid_search_query");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-search\",\"arg\":\"$(id)\"}",
+                     RBT_CTL_RESP_ERR, "invalid_search_query");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-search\"}",
+                     RBT_CTL_RESP_ERR, "invalid_search_query");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-search\",\"arg\":\"calc\",\"tail\":\"5\"}",
+                     RBT_CTL_RESP_ERR, "invalid_search_query");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-install\",\"arg\":\"--from=evil\"}",
+                     RBT_CTL_RESP_ERR, "invalid_flatpak_app_id");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-install\",\"arg\":\"org.gnome.Calculator;id\"}",
+                     RBT_CTL_RESP_ERR, "invalid_flatpak_app_id");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-uninstall\",\"arg\":\"../evil\"}",
+                     RBT_CTL_RESP_ERR, "invalid_flatpak_app_id");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-uninstall\",\"arg\":\"org.bad\"}",
+                     RBT_CTL_RESP_ERR, "invalid_flatpak_app_id");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-update\",\"arg\":\"--force-remove\"}",
+                     RBT_CTL_RESP_ERR, "invalid_flatpak_app_id");
+    check_ck_dry_run(pair[0], pair[1],
+                     "{\"verb\":\"flatpak-update\",\"tail\":\"10\"}",
+                     RBT_CTL_RESP_ERR, "unexpected_argument");
 
     /* Injection & policy rejections */
     check_ck_dry_run(pair[0], pair[1],

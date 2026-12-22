@@ -350,6 +350,7 @@ os/app_manager.fs
 os/dinah_repl_app.fs
 os/dinah_wisp_app.fs
 os/linux_manager_app.fs
+os/app_store_app.fs
 os/mobile_home.fs
 os/pkg_app_host.fs
 os/desktop_home.fs

@@ -82,6 +82,17 @@ type FlatpakApp =
       Runtime: string
       Profiles: FlatpakProfile[] }
 
+type CatalogEntry =
+    { AppId: string
+      Name: string
+      Origin: string
+      Category: string
+      Summary: string
+      Version: string
+      SizeMb: int
+      Capabilities: string[]
+      DefaultInstalled: bool }
+
 type CompartmentSpec =
     { Id: string
       Name: string
@@ -103,6 +114,8 @@ type Store =
     { mutable Compartments: CompartmentSpec[]
       mutable Toolchains: ToolchainSpec[]
       mutable Flatpaks: FlatpakApp[]
+      mutable Catalog: CatalogEntry[]
+      mutable InstalledNative: string[]
       mutable Seq: int }
 
 // ============================================================================
@@ -237,6 +250,16 @@ let private startsWith (s: string) (prefix: string) : bool =
             if s.[i] <> prefix.[i] then ok <- false
             i <- i + 1
         ok
+
+let private toLowerAscii (s: string) : string =
+    let n = s.Length
+    if n = 0 then ""
+    else
+        let chars = Array.zeroCreate<char> n
+        for i = 0 to n - 1 do
+            let c = int s.[i]
+            chars.[i] <- if c >= 65 && c <= 90 then char (c + 32) else s.[i]
+        System.String(chars)
 
 let private containsSubstr (s: string) (sub: string) : bool =
     let sn = s.Length
@@ -569,6 +592,24 @@ let isValidAppId (appId: string) : bool =
                         i <- i + 1
                 p <- p + 1
             ok
+
+let isValidSearchQuery (query: string) : bool =
+    let n = query.Length
+    if n = 0 then true
+    elif n > 64 then false
+    elif hasControlOrDel query then false
+    elif not (isAsciiAlnum (int query.[0])) then false
+    elif query.[n - 1] = ' ' then false
+    elif containsSubstr query ".." then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < n do
+            let c = int query.[i]
+            let isAllowed = isAsciiAlnum c || c = 95 || c = 46 || c = 45 || c = 32
+            if not isAllowed then ok <- false
+            i <- i + 1
+        ok
 
 let isValidVfsPath (path: string) : bool =
     let n = path.Length
@@ -965,10 +1006,113 @@ let private makeCoKernelSpec () : CompartmentSpec =
       CreatedAtSeq = 0
       LastEvent = "boot:immutable-podman-flatpak" }
 
+let defaultCatalog () : CatalogEntry[] =
+    [| { AppId = "org.gnome.Calculator"
+         Name = "GNOME Calculator"
+         Origin = "Flathub"
+         Category = "Utilities"
+         Summary = "Fast desktop calculator with scientific and programmer modes"
+         Version = "47.0"
+         SizeMb = 14
+         Capabilities = [| "Display"; "No Net"; "No Ambient FS" |]
+         DefaultInstalled = false }
+       { AppId = "org.gimp.GIMP"
+         Name = "GIMP"
+         Origin = "Flathub"
+         Category = "Graphics"
+         Summary = "GNU Image Manipulation Program for photo editing and design"
+         Version = "2.10.38"
+         SizeMb = 285
+         Capabilities = [| "Display"; "Portal:Files"; "No Net" |]
+         DefaultInstalled = true }
+       { AppId = "org.mozilla.firefox"
+         Name = "Firefox"
+         Origin = "Flathub"
+         Category = "Internet"
+         Summary = "Fast, privacy-first Wayland web browser by Mozilla"
+         Version = "133.0"
+         SizeMb = 248
+         Capabilities = [| "Display"; "Net"; "Portal:Files" |]
+         DefaultInstalled = true }
+       { AppId = "org.videolan.VLC"
+         Name = "VLC"
+         Origin = "Flathub"
+         Category = "Media"
+         Summary = "Open-source multimedia player for audio and video streams"
+         Version = "3.0.21"
+         SizeMb = 142
+         Capabilities = [| "Display"; "Audio"; "Portal:Files"; "No Net" |]
+         DefaultInstalled = true }
+       { AppId = "org.libreoffice.LibreOffice"
+         Name = "LibreOffice"
+         Origin = "Flathub"
+         Category = "Office"
+         Summary = "Writer, Calc, and Impress productivity suite"
+         Version = "24.8.3"
+         SizeMb = 612
+         Capabilities = [| "Display"; "Portal:Files"; "No Net" |]
+         DefaultInstalled = true }
+       { AppId = "md.obsidian.Obsidian"
+         Name = "Obsidian"
+         Origin = "Flathub"
+         Category = "Productivity"
+         Summary = "Private knowledge base over local Markdown vaults"
+         Version = "1.7.7"
+         SizeMb = 196
+         Capabilities = [| "Display"; "Portal:Files"; "No Net" |]
+         DefaultInstalled = false }
+       { AppId = "com.visualstudio.code"
+         Name = "VS Code"
+         Origin = "Flathub"
+         Category = "Developer"
+         Summary = "Code editor with syntax highlighting and debugging"
+         Version = "1.95.3"
+         SizeMb = 384
+         Capabilities = [| "Display"; "Net"; "Portal:Files" |]
+         DefaultInstalled = false }
+       { AppId = "org.gnome.TextEditor"
+         Name = "Text Editor"
+         Origin = "Flathub"
+         Category = "Utilities"
+         Summary = "Lightweight Wayland text editor for quick notes"
+         Version = "47.1"
+         SizeMb = 18
+         Capabilities = [| "Display"; "Portal:Files"; "No Net" |]
+         DefaultInstalled = true }
+       { AppId = "rbt.os.Notes"
+         Name = "Notes"
+         Origin = "Packages/1"
+         Category = "Productivity"
+         Summary = "Signed .rbo native scratchpad backed by scoped storage"
+         Version = "1.0.0"
+         SizeMb = 2
+         Capabilities = [| "Display"; "Scoped Storage"; "No Net" |]
+         DefaultInstalled = true }
+       { AppId = "rbt.os.DinahRepl"
+         Name = "Dinah REPL"
+         Origin = "Packages/1"
+         Category = "Developer"
+         Summary = "Interactive shape-cached CapRpc shell for OS services"
+         Version = "1.0.0"
+         SizeMb = 3
+         Capabilities = [| "Display"; "CapRpc"; "No Ambient FS" |]
+         DefaultInstalled = true }
+       { AppId = "rbt.os.LinuxMgr"
+         Name = "Linux Mgr"
+         Origin = "Packages/1"
+         Category = "System"
+         Summary = "Manage Linux compartments, Nix closures, and Flatpaks"
+         Version = "1.0.0"
+         SizeMb = 4
+         Capabilities = [| "Display"; "LinuxRun/1"; "No Ambient FS" |]
+         DefaultInstalled = true } |]
+
 let createStore () : Store =
     { Compartments = [| makeCoKernelSpec () |]
       Toolchains = defaultToolchains ()
       Flatpaks = defaultFlatpaks ()
+      Catalog = defaultCatalog ()
+      InstalledNative = [| "rbt.os.Notes"; "rbt.os.DinahRepl"; "rbt.os.LinuxMgr" |]
       Seq = 0 }
 
 let enforceMarking (mode: RuntimeMode) (m: Marking) : Marking =
@@ -981,8 +1125,14 @@ let isCoKernelActionAllowed (action: string) : bool =
     action = "podman_pull"
     || action = "podman_fetch_closure"
     || action = "flatpak_run"
+    || action = "flatpak_search"
     || action = "flatpak_install"
+    || action = "flatpak_uninstall"
     || action = "flatpak_update"
+    || action = "store_search"
+    || action = "store_install"
+    || action = "store_uninstall"
+    || action = "store_update"
     || action = "sync_nix_closures"
     || action = "list_flatpaks"
     || action = "list_toolchains"
@@ -1007,6 +1157,68 @@ let listToolchains (store: Store) : ToolchainSpec[] =
 
 let listFlatpaks (store: Store) : FlatpakApp[] =
     Array.sub store.Flatpaks 0 store.Flatpaks.Length
+
+let listCatalog (store: Store) : CatalogEntry[] =
+    Array.sub store.Catalog 0 store.Catalog.Length
+
+let private findCatalogIndex (store: Store) (appId: string) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < store.Catalog.Length do
+        if store.Catalog.[i].AppId = appId then found <- i
+        i <- i + 1
+    found
+
+let isCatalogInstalled (store: Store) (entry: CatalogEntry) : bool =
+    if entry.Origin = "Packages/1" then
+        stringArrayContains store.InstalledNative entry.AppId
+    else
+        let mutable found = false
+        let mutable i = 0
+        while not found && i < store.Flatpaks.Length do
+            if store.Flatpaks.[i].AppId = entry.AppId then found <- true
+            i <- i + 1
+        found
+
+let searchCatalog (store: Store) (query: string) : CatalogEntry[] =
+    let q = toLowerAscii (trimSpaces query)
+    if q.Length = 0 then listCatalog store
+    else
+        let buf = Array.create store.Catalog.Length store.Catalog.[0]
+        let mutable count = 0
+        for i = 0 to store.Catalog.Length - 1 do
+            let e = store.Catalog.[i]
+            let matched =
+                containsSubstr (toLowerAscii e.AppId) q
+                || containsSubstr (toLowerAscii e.Name) q
+                || containsSubstr (toLowerAscii e.Category) q
+                || containsSubstr (toLowerAscii e.Origin) q
+                || containsSubstr (toLowerAscii e.Summary) q
+            if matched then
+                buf.[count] <- e
+                count <- count + 1
+        if count = 0 then [||]
+        elif count = buf.Length then buf
+        else Array.sub buf 0 count
+
+let formatCatalogLine (store: Store) (e: CatalogEntry) : string =
+    let inst = if isCatalogInstalled store e then "1" else "0"
+    let caps = if e.Capabilities.Length = 0 then "-" else joinWith "," e.Capabilities
+    e.AppId
+    + "\t" + e.Name
+    + "\t" + e.Origin
+    + "\t" + e.Category
+    + "\t" + e.Version
+    + "\t" + intToDecimal e.SizeMb
+    + "\t" + inst
+    + "\t" + caps
+    + "\t" + e.Summary
+
+let private defaultRuntimeForCategory (category: string) : string =
+    match toLowerAscii category with
+    | "utilities" | "graphics" | "productivity" | "office" -> "org.gnome.Platform/x86_64/47"
+    | "media" -> "org.kde.Platform/x86_64/6.7"
+    | _ -> "org.freedesktop.Platform/x86_64/24.08"
 
 // ============================================================================
 // Compartment Policy & Lifecycle Operations
@@ -1631,6 +1843,86 @@ let launchFlatpak (store: Store) (appId: string) (profileId: string) : LrResult<
                     store.Compartments.[ckIdx] <- { ck with LastEvent = "flatpak:" + appId }
                     Ok ("launched\t" + appId + "\t" + profileId + "\t" + intToDecimal updated.LaunchCount)
 
+let installFlatpak (store: Store) (appId: string) : LrResult<FlatpakApp> =
+    if not (isValidAppId appId) then Err "invalid flatpak app id"
+    else
+        let ckIdx = findCompIndex store CoKernelId
+        if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
+            Err "co-kernel not running"
+        else
+            let existing = findFlatpakIndex store appId
+            if existing >= 0 then
+                Ok store.Flatpaks.[existing]
+            else
+                let ci = findCatalogIndex store appId
+                if ci < 0 then Err "catalog entry not found"
+                else
+                    let entry = store.Catalog.[ci]
+                    if entry.Origin <> "Flathub" then Err "not a flatpak catalog entry"
+                    else
+                        let app : FlatpakApp =
+                            { AppId = entry.AppId
+                              DisplayName = entry.Name
+                              Category = toLowerAscii entry.Category
+                              Runtime = defaultRuntimeForCategory entry.Category
+                              Profiles = [| makeDefaultProfile () |] }
+                        let next = Array.create (store.Flatpaks.Length + 1) app
+                        for i = 0 to store.Flatpaks.Length - 1 do
+                            next.[i] <- store.Flatpaks.[i]
+                        next.[store.Flatpaks.Length] <- app
+                        store.Flatpaks <- next
+                        let ck = store.Compartments.[ckIdx]
+                        store.Compartments.[ckIdx] <- { ck with LastEvent = "flatpak-install:" + appId }
+                        Ok app
+
+let uninstallFlatpak (store: Store) (appId: string) : LrResult<string> =
+    if not (isValidAppId appId) then Err "invalid flatpak app id"
+    else
+        let ckIdx = findCompIndex store CoKernelId
+        if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
+            Err "co-kernel not running"
+        else
+            let existing = findFlatpakIndex store appId
+            if existing < 0 then Err "flatpak app not installed"
+            else
+                let n = store.Flatpaks.Length
+                let next =
+                    if n = 1 then [||]
+                    else
+                        let arr = Array.create (n - 1) store.Flatpaks.[0]
+                        let mutable pos = 0
+                        for i = 0 to n - 1 do
+                            if i <> existing then
+                                arr.[pos] <- store.Flatpaks.[i]
+                                pos <- pos + 1
+                        arr
+                store.Flatpaks <- next
+                let ck = store.Compartments.[ckIdx]
+                store.Compartments.[ckIdx] <- { ck with LastEvent = "flatpak-uninstall:" + appId }
+                Ok ("uninstalled\t" + appId)
+
+let updateFlatpak (store: Store) (appId: string) : LrResult<string> =
+    let ckIdx = findCompIndex store CoKernelId
+    if ckIdx < 0 || store.Compartments.[ckIdx].State <> Running then
+        Err "co-kernel not running"
+    else
+        let target = trimSpaces appId
+        if target.Length = 0 || target = "all" then
+            let ck = store.Compartments.[ckIdx]
+            store.Compartments.[ckIdx] <- { ck with LastEvent = "flatpak-update:all" }
+            Ok ("updated\tall\t" + intToDecimal store.Flatpaks.Length)
+        elif not (isValidAppId target) then
+            Err "invalid flatpak app id"
+        else
+            let existing = findFlatpakIndex store target
+            if existing < 0 then Err "flatpak app not installed"
+            else
+                let ci = findCatalogIndex store target
+                let ver = if ci >= 0 then store.Catalog.[ci].Version else "latest"
+                let ck = store.Compartments.[ckIdx]
+                store.Compartments.[ckIdx] <- { ck with LastEvent = "flatpak-update:" + target }
+                Ok ("updated\t" + target + "\t" + ver)
+
 // ============================================================================
 // LinuxRun/1 RPC Command Dispatcher (all 18 commands)
 // ============================================================================
@@ -1818,12 +2110,44 @@ let dispatchArgs (store: Store) (op: string) (args: string[]) : LrResult<string>
                 lines.[i] <- formatFlatpakLine items.[i]
             Ok (joinWith "\n" lines)
 
-        | "launch_flatpak" ->
+        | "launch_flatpak"
+        | "flatpak_run" ->
             // args: appId [profileId]
             if args.Length < 1 || args.Length > 2 then Err "expected appId [profileId]"
             else
                 let profileId = if args.Length = 2 then args.[1] else "default"
                 launchFlatpak store args.[0] profileId
+
+        | "store_search" ->
+            // args: [] or [query]
+            let query = if args.Length = 0 then "" else joinWith " " args
+            if not (isValidSearchQuery query) then Err "invalid search query"
+            else
+                let matches = searchCatalog store query
+                let lines = Array.create matches.Length ""
+                for i = 0 to matches.Length - 1 do
+                    lines.[i] <- formatCatalogLine store matches.[i]
+                Ok (joinWith "\n" lines)
+
+        | "store_install" ->
+            // args: appId
+            if args.Length <> 1 then Err "expected appId"
+            else
+                match installFlatpak store args.[0] with
+                | Ok app -> Ok ("installed\t" + app.AppId + "\t" + app.DisplayName)
+                | Err e -> Err e
+
+        | "store_uninstall" ->
+            // args: appId
+            if args.Length <> 1 then Err "expected appId"
+            else uninstallFlatpak store args.[0]
+
+        | "store_update" ->
+            // args: [] or [appId|all]
+            if args.Length > 1 then Err "expected [appId]"
+            else
+                let target = if args.Length = 0 then "all" else args.[0]
+                updateFlatpak store target
 
         | "new_flatpak_profile" ->
             // args: appId profileId displayName
@@ -2329,6 +2653,53 @@ let handleCoKernelRequest (sess: CoKernelSession) (msgType: uint16) (kv: (string
                              + "\",\"argv\":[\"flatpak\",\"run\",\"" + jsonEscLocal appId + "\"]}")
                     | Err e -> ckErr sess e
                 | _ -> ckErr sess "invalid_flatpak_app_id"
+            elif verb = "flatpak-search" then
+                match argOpt, tailOpt with
+                | Some q, None when q.Length > 0 && isValidSearchQuery q ->
+                    let matches = searchCatalog sess.Store q
+                    let ids = Array.init matches.Length (fun i -> matches.[i].AppId)
+                    recordCompartmentEvent sess.Store CoKernelId ("flatpak-search:" + q) |> ignore
+                    ckOk sess verb
+                        ("{\"ok\":true,\"verb\":\"flatpak-search\",\"apps\":" + formatJsonStringArray ids
+                         + ",\"argv\":[\"flatpak\",\"search\",\"--\",\"" + jsonEscLocal q + "\"]}")
+                | _ -> ckErr sess "invalid_search_query"
+            elif verb = "flatpak-install" then
+                match argOpt, tailOpt with
+                | Some appId, None when isValidAppId appId ->
+                    match installFlatpak sess.Store appId with
+                    | Ok app ->
+                        ckOk sess verb
+                            ("{\"ok\":true,\"verb\":\"flatpak-install\",\"app\":\"" + jsonEscLocal app.AppId
+                             + "\",\"argv\":[\"flatpak\",\"install\",\"-y\",\"--noninteractive\",\"flathub\",\"" + jsonEscLocal app.AppId + "\"]}")
+                    | Err e -> ckErr sess e
+                | _ -> ckErr sess "invalid_flatpak_app_id"
+            elif verb = "flatpak-uninstall" then
+                match argOpt, tailOpt with
+                | Some appId, None when isValidAppId appId ->
+                    match uninstallFlatpak sess.Store appId with
+                    | Ok _ ->
+                        ckOk sess verb
+                            ("{\"ok\":true,\"verb\":\"flatpak-uninstall\",\"app\":\"" + jsonEscLocal appId
+                             + "\",\"argv\":[\"flatpak\",\"uninstall\",\"-y\",\"--noninteractive\",\"" + jsonEscLocal appId + "\"]}")
+                    | Err e -> ckErr sess e
+                | _ -> ckErr sess "invalid_flatpak_app_id"
+            elif verb = "flatpak-update" then
+                match tailOpt with
+                | Some _ -> ckErr sess "unexpected_argument"
+                | None ->
+                    let target = match argOpt with Some a -> a | None -> "all"
+                    if target <> "all" && not (isValidAppId target) then
+                        ckErr sess "invalid_flatpak_app_id"
+                    else
+                        match updateFlatpak sess.Store target with
+                        | Ok _ ->
+                            let argvJson =
+                                if target = "all" then "[\"flatpak\",\"update\",\"-y\",\"--noninteractive\"]"
+                                else "[\"flatpak\",\"update\",\"-y\",\"--noninteractive\",\"" + jsonEscLocal target + "\"]"
+                            ckOk sess verb
+                                ("{\"ok\":true,\"verb\":\"flatpak-update\",\"app\":\"" + jsonEscLocal target
+                                 + "\",\"argv\":" + argvJson + "}")
+                        | Err e -> ckErr sess e
             else
                 ckErr sess "verb_not_allowed"
 
@@ -2424,6 +2795,11 @@ let createService (store: Store) (allowMutate: bool) : CapRpc.Value =
         CapRpc.methodOf 17 "new_flatpak_profile" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "new_flatpak_profile")
         CapRpc.methodOf 18 "reset_flatpak_profile" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "reset_flatpak_profile")
         CapRpc.methodOf 19 "sync_nix_closures" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "sync_nix_closures")
+        CapRpc.methodOf 20 "store_search" CapRpc.textKind CapRpc.textKind (runTextArg store true "store_search")
+        CapRpc.methodOf 21 "store_install" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "store_install")
+        CapRpc.methodOf 22 "store_uninstall" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "store_uninstall")
+        CapRpc.methodOf 23 "store_update" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "store_update")
+        CapRpc.methodOf 24 "flatpak_run" CapRpc.textKind CapRpc.textKind (runTextArg store allowMutate "flatpak_run")
     |]
 
 // ============================================================================

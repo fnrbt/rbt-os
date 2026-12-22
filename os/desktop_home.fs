@@ -43,17 +43,40 @@ type private ProviderState =
       ContainersCfg: ContainersSvc.Config
       SshCfg: SshTerm.Config.SshTargetConfig
       BrowserNavRing: int
+      PendingLaunchRing: int
       InitialUrl: string
       InitialLanes: AppManager.Lane[] }
 
-let private allProfiles : AppManager.ProfileInfo[] =
+let private panelProfiles : AppManager.ProfileInfo[] =
     [| { Id = "browser"; Label = "Browser"; Badge = "Net · TLS"; DefaultW = 800; DefaultH = 590 }
+       { Id = "app-store"; Label = "App Store"; Badge = "Flathub"; DefaultW = AppStoreApp.StoreWinW; DefaultH = AppStoreApp.StoreWinH }
        { Id = "containers"; Label = "Containers"; Badge = "Containers/1"; DefaultW = 740; DefaultH = 480 }
        { Id = "dinah-repl"; Label = "Dinah REPL"; Badge = "CapRpc"; DefaultW = 760; DefaultH = 480 }
        { Id = "ssh-term"; Label = "SSH Terminal"; Badge = "SSH · PTY"; DefaultW = 760; DefaultH = 490 }
        { Id = "linux-mgr"; Label = "Linux Mgr"; Badge = "LinuxRun/1"; DefaultW = 780; DefaultH = 520 }
        { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH }
        { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380 } |]
+
+let private flatpakProfiles : AppManager.ProfileInfo[] =
+    [| { Id = "flatpak:org.gnome.Calculator"; Label = "GNOME Calculator"; Badge = "Flatpak"; DefaultW = AppStoreApp.CalcWinW; DefaultH = AppStoreApp.CalcWinH }
+       { Id = "flatpak:org.gimp.GIMP"; Label = "GIMP"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
+       { Id = "flatpak:org.mozilla.firefox"; Label = "Firefox (Flatpak)"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
+       { Id = "flatpak:org.videolan.VLC"; Label = "VLC"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
+       { Id = "flatpak:org.libreoffice.LibreOffice"; Label = "LibreOffice"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
+       { Id = "flatpak:md.obsidian.Obsidian"; Label = "Obsidian"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
+       { Id = "flatpak:com.visualstudio.code"; Label = "VS Code"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH }
+       { Id = "flatpak:org.gnome.TextEditor"; Label = "Text Editor"; Badge = "Flatpak"; DefaultW = AppStoreApp.SandboxWinW; DefaultH = AppStoreApp.SandboxWinH } |]
+
+let private allProfiles : AppManager.ProfileInfo[] =
+    Array.append panelProfiles flatpakProfiles
+
+let private findAllProfileIndex (profileId: string) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while found < 0 && i < allProfiles.Length do
+        if allProfiles.[i].Id = profileId then found <- i
+        i <- i + 1
+    found
 
 // Explicit least-privilege attenuation for Containers (only needs to activate Browser).
 // Apps requesting AppManager/1 (such as MobileHome and Dinah REPL) get pass-through
@@ -63,22 +86,31 @@ let private isBrowserOnly (p: AppManager.ProfileInfo) = p.Id = "browser"
 let private panelBadge (id: string) : string =
     match id with
     | "browser" -> "Web"
+    | "app-store" -> "Store"
     | "containers" -> "Dinah"
     | "dinah-repl" -> "CapRpc"
     | "ssh-term" -> "Linux"
     | "linux-mgr" -> "Linux"
     | "mobile-home" -> "Nested"
     | "pkg-notes" -> "RBO"
-    | _ -> ""
+    | _ -> "Flatpak"
+
+let private isFlatpakPrefix (s: string) : bool =
+    s.Length > 8
+    && s.[0] = 'f' && s.[1] = 'l' && s.[2] = 'a' && s.[3] = 't'
+    && s.[4] = 'p' && s.[5] = 'a' && s.[6] = 'k' && s.[7] = ':'
 
 let private windowOrigin (id: string) : struct (int * int) =
     match id with
+    | "app-store" -> struct (AppStoreApp.StoreOriginX, AppStoreApp.StoreOriginY)
+    | "flatpak:org.gnome.Calculator" -> struct (AppStoreApp.CalcOriginX, AppStoreApp.CalcOriginY)
     | "containers" -> struct (480, 60)
     | "dinah-repl" -> struct (240, 180)
     | "ssh-term" -> struct (420, 40)
     | "linux-mgr" -> struct (320, 80)
     | "mobile-home" -> struct (860, 32)
     | "pkg-notes" -> struct (120, 90)
+    | s when isFlatpakPrefix s -> struct (AppStoreApp.SandboxOriginX, AppStoreApp.SandboxOriginY)
     | _ -> struct (0, 0)
 
 // Non-capturing action sink so zero parent-heap pointers cross into linux-manager.
@@ -311,6 +343,15 @@ let private providerRun (st: ProviderState) =
             let pid = SshTermApp.startSized handedPort netOpt monoBuf st.SshCfg w h
             if monoBuf <> noFrozenBuf then bufFrozenRelease monoBuf
             pid
+        | "app-store" ->
+            ensureDefaultProvisioned profileId
+            let rpcClient = LinuxCompartments.mintRpcClient linuxRpc
+            let pClient = AppManager.mintClient srv AppManager.allowAll
+            let sEnv: AppStoreApp.Env =
+                { RpcClient = if LinuxCompartments.rpcClientAvailable rpcClient then Some rpcClient.Channel else None
+                  AppMgr = pClient
+                  FontsBuf = st.FontPack }
+            AppStoreApp.start handedPort w h sEnv
         | "linux-mgr" ->
             ensureDefaultProvisioned profileId
             let rpcClient = LinuxCompartments.mintRpcClient linuxRpc
@@ -380,6 +421,9 @@ let private providerRun (st: ProviderState) =
                                     | Packages.Err _ -> "unknown"
                                 let storeClient = ProfileServices.mintClient profileSvc profileId gen blkOpt dirOpt
                                 PkgAppHost.start handedPort w h img digestPrefix storeClient
+        | s when isFlatpakPrefix s ->
+            let appId = s.Substring(8, s.Length - 8)
+            AppStoreApp.startFlatpak handedPort w h appId st.FontPack
         | _ ->
             gpuClosePort handedPort
             0L<procidentity>
@@ -387,6 +431,12 @@ let private providerRun (st: ProviderState) =
     let activateProfile (profileId: string) (argCode: int) : bool =
         if profileId = "browser" && st.BrowserNavRing <> 0 then
             ringTryWriteWake st.BrowserNavRing argCode = 1
+        elif st.PendingLaunchRing <> 0 then
+            let idx = findAllProfileIndex profileId
+            if idx >= 0 then
+                putS "[APP-MGR] queued launch "; putS profileId; nl ()
+                ringTryWriteWake st.PendingLaunchRing idx = 1
+            else false
         else false
 
     let resetProfile (profileId: string) : bool =
@@ -458,6 +508,8 @@ type private HomeArgs =
       ThemeName: string
       WallClock: int64
       RecTrigger: int
+      PendingLaunchRing: int
+      AutoOpenStore: bool
       FontPack: FrozenBuf
       AppMgr: AppManager.Client }
 
@@ -465,7 +517,7 @@ let private desktopRun (args: HomeArgs) =
     bufCapStrict ()
     let uiFonts = loadUiFonts args.FontPack
     let items = AppManager.list args.AppMgr
-    let menuItems = Array.init items.Length (fun i -> (items.[i].Label, panelBadge items.[i].Id))
+    let menuItems = Array.init panelProfiles.Length (fun i -> (panelProfiles.[i].Label, panelBadge panelProfiles.[i].Id))
     let launchOne (idx: int) : GpuServerPort option =
         if idx < 0 || idx >= items.Length then None
         else
@@ -478,6 +530,7 @@ let private desktopRun (args: HomeArgs) =
             else
                 gpuCloseServerPorts [| serverPort |]
                 None
+    let mutable autoOpenPending = args.AutoOpenStore
     let panel: HostedPanel =
         { Items = menuItems
           WallClock = args.WallClock
@@ -490,8 +543,23 @@ let private desktopRun (args: HomeArgs) =
               else
                   launchOne idx
           OnActivate = fun idx ->
-              if idx >= 0 && idx < items.Length then
-                  AppManager.activate args.AppMgr items.[idx].Id 1 |> ignore }
+              if idx >= 0 && idx < items.Length && items.[idx].Id = "browser" then
+                  AppManager.activate args.AppMgr "browser" 1 |> ignore
+          OnPoll = fun () ->
+              if autoOpenPending then
+                  autoOpenPending <- false
+                  let storeIdx = findAllProfileIndex "app-store"
+                  if storeIdx >= 0 then
+                      putS "[DESKTOP-HOME] auto-open app-store\n"
+                      launchOne storeIdx
+                  else None
+              elif args.PendingLaunchRing <> 0 then
+                  let reqIdx = ringTryRead args.PendingLaunchRing
+                  if reqIdx >= 0 && reqIdx < items.Length then
+                      putS "[DESKTOP-HOME] dynamic launch "; putS items.[reqIdx].Id; nl ()
+                      launchOne reqIdx
+                  else None
+              else None }
     putS "[DESKTOP-HOME] ready\n"
     gpuHostedDesktop args.Display args.Width args.Height false uiFonts args.ThemeName panel
     AppManager.closeClient args.AppMgr
@@ -500,6 +568,8 @@ let start (env: BootEnv) : ProcIdentity =
     // Wire DesktopHome's initial AppManager/1 lane; all child lanes are minted
     // dynamically on launch by profiles-provider via AppManager.mintClient.
     let browserNavRing = ringCreate 8
+    let pendingLaunchRing = ringCreate 8
+    let autoOpenStore = fwcfgFind "opt/fsc/auto-open-store" <> 0
     let struct (deskC, deskL) = AppManager.wireLane 0L<procidentity> allProfiles AppManager.allowAll
 
     let providerAbort child =
@@ -531,6 +601,7 @@ let start (env: BootEnv) : ProcIdentity =
                            ContainersCfg = ContainersSvc.defaultConfig
                            SshCfg = env.SshCfg
                            BrowserNavRing = browserNavRing
+                           PendingLaunchRing = pendingLaunchRing
                            InitialUrl = env.InitialUrl
                            InitialLanes = [| movedDeskL |] })
             providerRun providerAbort
@@ -558,6 +629,8 @@ let start (env: BootEnv) : ProcIdentity =
                                ThemeName = env.ThemeName
                                WallClock = env.WallClock
                                RecTrigger = env.RecTrigger
+                               PendingLaunchRing = pendingLaunchRing
+                               AutoOpenStore = autoOpenStore
                                FontPack = env.FontPack
                                AppMgr = movedDeskC })
                 desktopRun homeAbort

@@ -663,5 +663,65 @@ check "cokernel shell rejected" (not ckShellOk && ckShellErr = "verb_not_allowed
 let (ckExtraKeyOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"health\",\"cmd\":\"id\"}"
 check "cokernel extra key rejected" (not ckExtraKeyOk)
 
+// ---------------------------------------------------------------------------
+// 13. App Store Catalog & Flatpak search/install/uninstall/update lifecycle
+// ---------------------------------------------------------------------------
+let storeCat = createStore ()
+let allCat = listCatalog storeCat
+check "store catalog has >= 10 entries" (allCat.Length >= 10)
+check "store catalog includes org.gnome.Calculator" (allCat |> Array.exists (fun e -> e.AppId = "org.gnome.Calculator" && e.Origin = "Flathub" && not e.DefaultInstalled))
+check "store catalog includes org.gimp.GIMP" (allCat |> Array.exists (fun e -> e.AppId = "org.gimp.GIMP"))
+check "store catalog includes org.mozilla.firefox" (allCat |> Array.exists (fun e -> e.AppId = "org.mozilla.firefox"))
+check "store catalog includes org.videolan.VLC" (allCat |> Array.exists (fun e -> e.AppId = "org.videolan.VLC"))
+check "store catalog includes org.libreoffice.LibreOffice" (allCat |> Array.exists (fun e -> e.AppId = "org.libreoffice.LibreOffice"))
+check "store catalog includes md.obsidian.Obsidian" (allCat |> Array.exists (fun e -> e.AppId = "md.obsidian.Obsidian"))
+check "store catalog includes com.visualstudio.code" (allCat |> Array.exists (fun e -> e.AppId = "com.visualstudio.code"))
+check "store catalog includes native rbt.os.Notes" (allCat |> Array.exists (fun e -> e.AppId = "rbt.os.Notes" && e.Origin = "Packages/1"))
+check "store catalog includes native rbt.os.DinahRepl" (allCat |> Array.exists (fun e -> e.AppId = "rbt.os.DinahRepl" && e.Origin = "Packages/1"))
+check "store catalog includes native rbt.os.LinuxMgr" (allCat |> Array.exists (fun e -> e.AppId = "rbt.os.LinuxMgr" && e.Origin = "Packages/1"))
+check "org.gnome.Calculator NOT pre-installed" (not ((listFlatpaks storeCat) |> Array.exists (fun f -> f.AppId = "org.gnome.Calculator")))
+
+let calcHits = searchCatalog storeCat "CALC"
+checkEq "store search case-insensitive calc matches Calculator + LibreOffice summary" (calcHits |> Array.exists (fun e -> e.AppId = "org.gnome.Calculator")) true
+let sSearchRes = expectOk "rpc store_search calc" (dispatchArgs storeCat "store_search" [| "calc" |])
+check "rpc store_search calc output has Calculator" (sSearchRes.Contains("org.gnome.Calculator") && sSearchRes.Contains("\t0\t"))
+expectErr "rpc store_search rejects leading dash" (dispatchArgs storeCat "store_search" [| "-y" |])
+expectErr "rpc store_search rejects shell meta" (dispatchArgs storeCat "store_search" [| "calc;id" |])
+
+let installedCalc = expectOk "store_install org.gnome.Calculator" (dispatchArgs storeCat "store_install" [| "org.gnome.Calculator" |])
+check "store_install response" (installedCalc.Contains("installed\torg.gnome.Calculator"))
+check "installed Calculator now in Flatpaks with default profile"
+    ((listFlatpaks storeCat) |> Array.exists (fun f -> f.AppId = "org.gnome.Calculator" && f.Profiles.Length = 1 && f.Profiles.[0].ProfileId = "default"))
+let sSearchAfter = expectOk "rpc store_search calc after install" (dispatchArgs storeCat "store_search" [| "org.gnome.Calculator" |])
+check "rpc store_search marks Calculator installed=1" (sSearchAfter.Contains("\t1\t"))
+let sLaunchCalc = expectOk "rpc flatpak_run org.gnome.Calculator" (dispatchArgs storeCat "flatpak_run" [| "org.gnome.Calculator" |])
+check "rpc flatpak_run launched" (sLaunchCalc.StartsWith("launched\torg.gnome.Calculator\tdefault\t1"))
+let sUpdateCalc = expectOk "rpc store_update org.gnome.Calculator" (dispatchArgs storeCat "store_update" [| "org.gnome.Calculator" |])
+check "rpc store_update single" (sUpdateCalc.StartsWith("updated\torg.gnome.Calculator\t"))
+let sUpdateAll = expectOk "rpc store_update all" (dispatchArgs storeCat "store_update" [| "all" |])
+check "rpc store_update all" (sUpdateAll.StartsWith("updated\tall\t"))
+expectErr "store_install rejects native package" (installFlatpak storeCat "rbt.os.Notes")
+expectErr "store_install rejects bad appId" (installFlatpak storeCat "../evil")
+let sUninstallCalc = expectOk "rpc store_uninstall org.gnome.Calculator" (dispatchArgs storeCat "store_uninstall" [| "org.gnome.Calculator" |])
+check "rpc store_uninstall ok" (sUninstallCalc = "uninstalled\torg.gnome.Calculator")
+check "uninstalled Calculator removed from Flatpaks" (not ((listFlatpaks storeCat) |> Array.exists (fun f -> f.AppId = "org.gnome.Calculator")))
+expectErr "store_uninstall twice fails" (uninstallFlatpak storeCat "org.gnome.Calculator")
+
+// Port 5002 co-kernel lifecycle verbs over RCT1
+let (ckSearchOk, ckSearchBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-search\",\"arg\":\"obsidian\"}"
+check "cokernel flatpak-search ok" (ckSearchOk && ckSearchBody.Contains("md.obsidian.Obsidian"))
+let (ckSearchBadOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-search\",\"arg\":\"--evil\"}"
+check "cokernel flatpak-search rejects leading dash" (not ckSearchBadOk)
+let (ckInstOk, ckInstBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-install\",\"arg\":\"md.obsidian.Obsidian\"}"
+check "cokernel flatpak-install ok" (ckInstOk && ckInstBody.Contains("md.obsidian.Obsidian"))
+let (ckUpdOk, ckUpdBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-update\",\"arg\":\"md.obsidian.Obsidian\"}"
+check "cokernel flatpak-update ok" (ckUpdOk && ckUpdBody.Contains("md.obsidian.Obsidian"))
+let (ckUpdAllOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-update\"}"
+check "cokernel flatpak-update all ok" ckUpdAllOk
+let (ckUninstOk, ckUninstBody) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-uninstall\",\"arg\":\"md.obsidian.Obsidian\"}"
+check "cokernel flatpak-uninstall ok" (ckUninstOk && ckUninstBody.Contains("md.obsidian.Obsidian"))
+let (ckInstBadOk, _) = runCk HvVsock.RCT1_COKERNEL_REQUEST "{\"verb\":\"flatpak-install\",\"arg\":\"org.bad;id\"}"
+check "cokernel flatpak-install rejects injection" (not ckInstBadOk)
+
 printfn "test_linux_compartments: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

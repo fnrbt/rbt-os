@@ -171,7 +171,8 @@ type HostedPanel =
       RecTrigger: int
       OnBoot: unit -> GpuServerPort option
       OnLaunch: int -> GpuServerPort option
-      OnActivate: int -> unit }
+      OnActivate: int -> unit
+      OnPoll: unit -> GpuServerPort option }
 
 let gpuServerPortMoved (old: GpuServerPort) (port: GpuServerPort) =
     int64 old.Request = 0L ||
@@ -2114,6 +2115,12 @@ let private gpuRun (capturePorts: CaptureServerPorts option) (ports: GpuServerPo
                         events.[slot] <- gpuRecv input slot (endpointRecvEvent port.Request)
                         wait <- combine ()
                     | None -> ()
+            | _ -> ()
+            match state.HostedPanel, state.PendingAttach with
+            | Some hp, None ->
+                match hp.OnPoll () with
+                | Some port -> state.PendingAttach <- Some port
+                | None -> ()
             | _ -> ()
             match state.PendingAttach with
             | Some port ->

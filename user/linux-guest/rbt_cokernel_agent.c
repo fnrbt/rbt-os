@@ -227,6 +227,36 @@ int rbt_ck_valid_flatpak_app_id(const char *s) {
     return (seg_count >= 3u) ? 1 : 0;
 }
 
+/* Flatpak search query: 1..64 chars, [A-Za-z0-9._ -], starts with alnum, no ".." or trailing space */
+int rbt_ck_valid_search_query(const char *s) {
+    size_t len;
+    size_t i;
+
+    if (!s) {
+        return 0;
+    }
+    len = strlen(s);
+    if (len < 1u || len > 64u) {
+        return 0;
+    }
+    if (!rbt_ck_is_alnum((unsigned char)s[0])) {
+        return 0;
+    }
+    if (s[len - 1u] == ' ') {
+        return 0;
+    }
+    for (i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (!rbt_ck_is_alnum(ch) && ch != '_' && ch != '.' && ch != '-' && ch != ' ') {
+            return 0;
+        }
+        if (i > 0u && ch == '.' && s[i - 1u] == '.') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Nix closure hash: ^[0-9a-zA-Z._-]{1,128}$, rejecting leading '-' or '.' and ".." */
 int rbt_ck_valid_nix_hash(const char *s) {
     size_t len;
@@ -547,6 +577,88 @@ int rbt_ck_build_argv(const rbt_ck_req_t *req, const char *argv_out[RBT_CK_MAX_A
         return 1;
     }
 
+    if (strcmp(req->verb, "flatpak-search") == 0) {
+        if (req->seen_tail || !req->seen_arg ||
+            !rbt_ck_valid_search_query(req->arg)) {
+            if (err_out) {
+                *err_out = "invalid_search_query";
+            }
+            return -1;
+        }
+        argv_out[0] = "flatpak";
+        argv_out[1] = "search";
+        argv_out[2] = "--columns=application,name,version";
+        argv_out[3] = "--";
+        argv_out[4] = req->arg;
+        *argc_out = 5u;
+        return 1;
+    }
+
+    if (strcmp(req->verb, "flatpak-install") == 0) {
+        if (req->seen_tail || !req->seen_arg ||
+            !rbt_ck_valid_flatpak_app_id(req->arg)) {
+            if (err_out) {
+                *err_out = "invalid_flatpak_app_id";
+            }
+            return -1;
+        }
+        argv_out[0] = "flatpak";
+        argv_out[1] = "install";
+        argv_out[2] = "-y";
+        argv_out[3] = "--noninteractive";
+        argv_out[4] = "flathub";
+        argv_out[5] = req->arg;
+        *argc_out = 6u;
+        return 1;
+    }
+
+    if (strcmp(req->verb, "flatpak-uninstall") == 0) {
+        if (req->seen_tail || !req->seen_arg ||
+            !rbt_ck_valid_flatpak_app_id(req->arg)) {
+            if (err_out) {
+                *err_out = "invalid_flatpak_app_id";
+            }
+            return -1;
+        }
+        argv_out[0] = "flatpak";
+        argv_out[1] = "uninstall";
+        argv_out[2] = "-y";
+        argv_out[3] = "--noninteractive";
+        argv_out[4] = req->arg;
+        *argc_out = 5u;
+        return 1;
+    }
+
+    if (strcmp(req->verb, "flatpak-update") == 0) {
+        if (req->seen_tail) {
+            if (err_out) {
+                *err_out = "unexpected_argument";
+            }
+            return -1;
+        }
+        if (req->seen_arg) {
+            if (!rbt_ck_valid_flatpak_app_id(req->arg)) {
+                if (err_out) {
+                    *err_out = "invalid_flatpak_app_id";
+                }
+                return -1;
+            }
+            argv_out[0] = "flatpak";
+            argv_out[1] = "update";
+            argv_out[2] = "-y";
+            argv_out[3] = "--noninteractive";
+            argv_out[4] = req->arg;
+            *argc_out = 5u;
+        } else {
+            argv_out[0] = "flatpak";
+            argv_out[1] = "update";
+            argv_out[2] = "-y";
+            argv_out[3] = "--noninteractive";
+            *argc_out = 4u;
+        }
+        return 1;
+    }
+
     if (err_out) {
         *err_out = "verb_not_allowed";
     }
@@ -752,7 +864,8 @@ int rbt_ck_handle_request_json(const uint8_t *payload, size_t len, bool dry_run,
         static const char health_json[] =
             "{\"ok\":true,\"agent\":\"rbt-cokernel-agent\",\"verbs\":["
             "\"health\",\"podman-ps\",\"podman-logs\",\"podman-restart\","
-            "\"podman-nix-fetch\",\"flatpak-list\",\"flatpak-info\",\"flatpak-run\"]}";
+            "\"podman-nix-fetch\",\"flatpak-list\",\"flatpak-info\",\"flatpak-run\","
+            "\"flatpak-search\",\"flatpak-install\",\"flatpak-uninstall\",\"flatpak-update\"]}";
         size_t hlen = sizeof(health_json) - 1u;
         if (hlen >= resp_cap) {
             return -1;
