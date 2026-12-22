@@ -13671,6 +13671,348 @@ let private testNavi22W35Guards () =
         (coldOk && writeOk && wbOk)
         $"cold={coldOk} write={writeOk}({phase1BoundsOk}/{rbVramOk}/{rbSysOk}/{writeCrossOk}) wb={wbOk}({wbBaseOk}/{wbFailVramOk}/{entryFailOk}/{wbSysOk}/{wbOverflowOk})"
 
+type private FaultLoggingHost(inner: TestHost) =
+    let innerHost = inner :> IAmdHost
+    member val FailWriteRange : (uint64 * uint64) option = None with get, set
+    member val FailReadRange : (uint64 * uint64) option = None with get, set
+    member val WriteLog = Collections.Generic.List<uint64 * int>()
+    member val ReadLog = Collections.Generic.List<uint64 * int>()
+    interface IAmdHost with
+        member this.DmaRead(addr, buf, off, len) =
+            this.ReadLog.Add((addr, len))
+            match this.FailReadRange with
+            | Some (lo, hi) when len > 0 && addr <= hi && addr + uint64 (len - 1) >= lo -> false
+            | _ -> innerHost.DmaRead(addr, buf, off, len)
+        member this.DmaWrite(addr, buf, off, len) =
+            this.WriteLog.Add((addr, len))
+            match this.FailWriteRange with
+            | Some (lo, hi) when len > 0 && addr <= hi && addr + uint64 (len - 1) >= lo -> false
+            | _ -> innerHost.DmaWrite(addr, buf, off, len)
+        member _.RaiseVector v = innerHost.RaiseVector v
+        member _.IrqMode() = innerHost.IrqMode()
+        member _.SetIntx v = innerHost.SetIntx v
+        member _.Log(lvl, msg) = innerHost.Log(lvl, msg)
+
+let private testVegaW36WriteBytesRollback (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let rawHost = TestHost(4 * 1048576)
+    let fhost = FaultLoggingHost(rawHost)
+    let host = fhost :> IAmdHost
+    let clock = ManualClock()
+    let lint = Lint(fun _ -> ())
+    let regs = RegFile(int (opts.Chip.MmioBarSize / 4L), fun _ _ -> ())
+    let ctx =
+        { Chip = opts.Chip; Opts = opts; Regs = regs; Host = host; Clock = clock
+          VramBase = AmdOptions.vramBase opts; VramSize = 16UL * 1048576UL; Linter = lint }
+    let mem = PhysMem(host)
+    let gmc = Gmc9(ctx, mem)
+    gmc.Reset()
+
+    let gartPt = 0x10_0000UL
+    let vm1Pt = 0x10_1000UL
+    let pPage0 = 0x11_0000UL
+    let pPage1 = 0x11_1000UL
+    let pPage2 = 0x11_2000UL
+
+    // VMID 0 (GART) on MMHUB: pages 0 & 1 mapped.
+    rawHost.W64(gartPt + 0UL, pPage0 ||| 1UL)
+    rawHost.W64(gartPt + 8UL, pPage1 ||| 1UL)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, uint32 gartPt)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32, uint32 (gartPt >>> 32))
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, 0u)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32, 0u)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, 1u)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32, 0u)
+    regs.Write(Mmhub.VM_CONTEXT0_CNTL, 1u)
+
+    // VMID 1 (flat depth 0) on GFXHUB: pages 0, 1 & 2 mapped.
+    rawHost.W64(vm1Pt + 0UL, pPage0 ||| 1UL)
+    rawHost.W64(vm1Pt + 8UL, pPage1 ||| 1UL)
+    rawHost.W64(vm1Pt + 16UL, pPage2 ||| 1UL)
+    regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 + 2, uint32 vm1Pt)
+    regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 + 2, uint32 (vm1Pt >>> 32))
+    regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 + 2, 0u)
+    regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 + 2, 0u)
+    regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 + 2, 2u)
+    regs.Write(Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 + 2, 0u)
+    regs.Write(Gc.VM_CONTEXT0_CNTL + 1, 1u)
+
+    let mmView = VmView(gmc.Mm, mem, 0)
+    let gfxView = VmView(gmc.Gfx, mem, 1)
+    let clearMm () = regs.Write(Mmhub.VM_L2_PROTECTION_FAULT_CNTL, 1u)
+    let clearGfx () = regs.Write(Gc.VM_L2_PROTECTION_FAULT_CNTL, 1u)
+    let sentinel0 = 0xDEAD_BEEFu
+    let sentinel2 = 0x5555_6666u
+    let origPage1 = Array.init 4096 (fun i -> byte ((i * 13 + 0x5A) &&& 0xFF))
+    let payload8 = [| 0x11uy; 0x22uy; 0x33uy; 0x44uy; 0x55uy; 0x66uy; 0x77uy; 0x88uy |]
+    let payload3 = Array.init 4104 (fun i -> byte ((i * 7 + 3) &&& 0xFF))
+    let resetPages () =
+        fhost.FailWriteRange <- None
+        fhost.FailReadRange <- None
+        rawHost.W32(pPage0 + 0xFFCUL, sentinel0)
+        (rawHost :> IAmdHost).DmaWrite(pPage1, origPage1, 0, origPage1.Length) |> ignore
+        rawHost.W32(pPage2 + 0x0UL, sentinel2)
+        fhost.WriteLog.Clear()
+        fhost.ReadLog.Clear()
+    let readPage (addr: uint64) =
+        let b = Array.zeroCreate<byte> 4096
+        (rawHost :> IAmdHost).DmaRead(addr, b, 0, b.Length) |> ignore
+        b
+
+    // 1. MMHUB VMID 0: 2-page write fails on page 1 -> page 0 rolled back.
+    resetPages ()
+    clearMm ()
+    fhost.FailWriteRange <- Some (pPage1, pPage1 + 3UL)
+    let mmRbOk =
+        not (mmView.WriteBytes(0xFFCUL, payload8, 0, 8)) &&
+        rawHost.R32(pPage0 + 0xFFCUL) = sentinel0 &&
+        readPage pPage1 = origPage1 &&
+        regs.Read(Mmhub.VM_L2_PROTECTION_FAULT_STATUS) = 0u &&
+        (fhost.WriteLog |> Seq.toList) = [ (pPage0 + 0xFFCUL, 4); (pPage1, 4); (pPage0 + 0xFFCUL, 4) ]
+
+    // 2. GFXHUB VMID 1: 3-page write fails on page 2 -> pages 1 & 0 restored in reverse order.
+    resetPages ()
+    clearGfx ()
+    fhost.FailWriteRange <- Some (pPage2, pPage2 + 3UL)
+    let gfx3RbOk =
+        not (gfxView.WriteBytes(0xFFCUL, payload3, 0, payload3.Length)) &&
+        rawHost.R32(pPage0 + 0xFFCUL) = sentinel0 &&
+        readPage pPage1 = origPage1 &&
+        rawHost.R32(pPage2 + 0x0UL) = sentinel2 &&
+        regs.Read(Gc.VM_L2_PROTECTION_FAULT_STATUS) = 0u &&
+        (fhost.WriteLog |> Seq.toList) =
+            [ (pPage0 + 0xFFCUL, 4); (pPage1, 4096); (pPage2, 4); (pPage1, 4096); (pPage0 + 0xFFCUL, 4) ]
+
+    // 3. GFXHUB VMID 1: 3-page write with unreadable/write-only page 1 skips restoring page 1, still restores page 0.
+    resetPages ()
+    clearGfx ()
+    fhost.FailReadRange <- Some (pPage1, pPage1 + 0xFFFUL)
+    fhost.FailWriteRange <- Some (pPage2, pPage2 + 3UL)
+    let expectedP1After = payload3.[4 .. 4099]
+    let skipReadOk =
+        not (gfxView.WriteBytes(0xFFCUL, payload3, 0, payload3.Length)) &&
+        rawHost.R32(pPage0 + 0xFFCUL) = sentinel0 &&
+        readPage pPage1 = expectedP1After &&
+        rawHost.R32(pPage2 + 0x0UL) = sentinel2 &&
+        regs.Read(Gc.VM_L2_PROTECTION_FAULT_STATUS) = 0u &&
+        (fhost.ReadLog |> Seq.exists (fun (a, n) -> a = pPage1 && n = 4096)) &&
+        (fhost.WriteLog |> Seq.toList) =
+            [ (pPage0 + 0xFFCUL, 4); (pPage1, 4096); (pPage2, 4); (pPage0 + 0xFFCUL, 4) ]
+
+    // 4. GFXHUB VMID 1: first-segment failure performs no later writes and no rollbacks.
+    resetPages ()
+    clearGfx ()
+    fhost.FailWriteRange <- Some (pPage0 + 0xFFCUL, pPage0 + 0xFFFUL)
+    let firstFailOk =
+        not (gfxView.WriteBytes(0xFFCUL, payload3, 0, payload3.Length)) &&
+        rawHost.R32(pPage0 + 0xFFCUL) = sentinel0 &&
+        readPage pPage1 = origPage1 &&
+        rawHost.R32(pPage2 + 0x0UL) = sentinel2 &&
+        (fhost.WriteLog |> Seq.toList) = [ (pPage0 + 0xFFCUL, 4) ]
+
+    // 5. Positive control: no faults -> 3-page write lands completely.
+    resetPages ()
+    clearGfx ()
+    let passOk =
+        gfxView.WriteBytes(0xFFCUL, payload3, 0, payload3.Length) &&
+        regs.Read(Gc.VM_L2_PROTECTION_FAULT_STATUS) = 0u &&
+        rawHost.R32(pPage0 + 0xFFCUL) = BitConverter.ToUInt32(payload3, 0) &&
+        readPage pPage1 = expectedP1After &&
+        rawHost.R32(pPage2 + 0x0UL) = BitConverter.ToUInt32(payload3, 4100)
+
+    check $"{chipName} Vega W36 VmView.WriteBytes phase-2 rollback"
+        (mmRbOk && gfx3RbOk && skipReadOk && firstFailOk && passOk)
+        $"mmRb={mmRbOk} gfx3Rb={gfx3RbOk} skipRead={skipReadOk} firstFail={firstFailOk} pass={passOk}"
+
+type private LoggingFaultNavi22Memory(inner: INavi22Memory, writeLog: Collections.Generic.List<uint64 * int>) =
+    member val FailWriteRange : (uint64 * uint64) option = None with get, set
+    interface INavi22Memory with
+        member _.Size = inner.Size
+        member _.ReadBytes(addr, dst, dstOff, len) = inner.ReadBytes(addr, dst, dstOff, len)
+        member this.WriteBytes(addr, src, srcOff, len) =
+            writeLog.Add((addr, len))
+            match this.FailWriteRange with
+            | Some (lo, hi) when len > 0 && addr <= hi && addr + uint64 (len - 1) >= lo -> false
+            | _ -> inner.WriteBytes(addr, src, srcOff, len)
+
+let private testNavi22W36Guards () =
+    let logs = Collections.Generic.List<string>()
+    let writeLog = Collections.Generic.List<uint64 * int>()
+    let dmaReadLog = Collections.Generic.List<uint64 * int>()
+    let mutable irqs = 0
+    let sysWoBase = (1UL <<< 33) + 0x4000UL // set below to dev.VramSize + 0x4000UL
+    let mutable woPageAddr = sysWoBase
+    let woPageBuf = Array.zeroCreate<byte> 4096
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(addr, _, _, len) =
+                dmaReadLog.Add((addr, len))
+                false
+            member _.DmaWrite(addr, src, srcOff, len) =
+                writeLog.Add((addr, len))
+                if addr >= woPageAddr && addr + uint64 len <= woPageAddr + uint64 woPageBuf.Length && len >= 0 then
+                    Buffer.BlockCopy(src, srcOff, woPageBuf, int (addr - woPageAddr), len)
+                    true
+                else
+                    false
+            member _.RaiseVector _ = irqs <- irqs + 1
+            member _.IrqMode() = 1
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg }
+    let buf = Array.zeroCreate<byte> 8
+    let mpOff off = uint64 (Chips.reg Chips.navi22 MP0 0 off) * 4UL
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let ossOff off = uint64 (Chips.reg Chips.navi22 OSSSYS 0 off) * 4UL
+    let getOn (d: Navi22) off =
+        d.BarRead(5, off, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let setOn (d: Navi22) off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        d.BarWrite(5, off, buf, 4)
+
+    // 1. Default 3-arg Navi22 remains completely cold.
+    let cold = Navi22(host, None, ReadOnlyMemory<byte>.Empty)
+    let coldMem = SparseNavi22Memory(cold.VramSize)
+    cold.AttachMemory(coldMem)
+    let coldIhBase = 0x1D10_0000UL
+    setOn cold (ossOff Navi22Regs.IH_RB_BASE) (uint32 (coldIhBase >>> 8))
+    setOn cold (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (coldIhBase >>> 40))
+    setOn cold (ossOff Navi22Regs.IH_RB_CNTL) ((1u <<< 17) ||| (6u <<< 1) ||| 1u)
+    let coldPostOk = not (cold.PostIvToRing(0, Navi22Regs.IH_CLIENTID_SDMA0, 224, 0, 0, 1u, 2u, 3u, 4u))
+    let coldOk =
+        getOn cold (mpOff Navi22Regs.MP0_C2PMSG_81) = 0u &&
+        not cold.PspSosAlive && not cold.PspKmRingActive &&
+        not cold.IhEnabled && coldPostOk &&
+        cold.IhPosted = 0L && cold.IhDropped = 1L && cold.IhWptr = 0u &&
+        irqs = 0 && coldMem.Read64(coldIhBase) = 0UL
+
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    woPageAddr <- dev.VramSize + 0x4000UL
+    let rawMem = SparseNavi22Memory(dev.VramSize)
+    let mem = LoggingFaultNavi22Memory(rawMem, writeLog)
+    dev.AttachMemory(mem)
+    let get off = getOn dev off
+    let set off (v: uint32) = setOn dev off v
+    let clearFault () =
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) (Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK ||| 1u)
+    let faultStatus () = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let writeDwords (addr: uint64) (dws: uint32[]) =
+        let b = Array.zeroCreate<byte> (dws.Length * 4)
+        Buffer.BlockCopy(dws, 0, b, 0, b.Length)
+        rawMem.WriteBytes(addr, b, 0, b.Length) |> ignore
+    let readPage (addr: uint64) =
+        let b = Array.zeroCreate<byte> 4096
+        rawMem.ReadBytes(addr, b, 0, b.Length) |> ignore
+        b
+
+    // VMID 1 flat page table: VA 0x0000..0x1FFF = 2-page CP ring, VA 0x2000..0x4FFF = 3-page target.
+    let physRb0 = 0x1D20_0000UL
+    let physRb1 = 0x1D20_1000UL
+    let ptRoot = 0x1D21_0000UL
+    let physP0 = 0x1D22_0000UL
+    let physP1 = 0x1D23_0000UL
+    let physP2 = 0x1D24_0000UL
+    let crossVa = 0x2FFCUL // 4 B on page 2, 4096 B on page 3, 4 B on page 4
+    let sentinel0 = 0xDEAD_BEEFu
+    let sentinel2 = 0xCAFE_1234u
+    let origP1 = Array.init 4096 (fun i -> byte ((i * 11 + 0x3C) &&& 0xFF))
+    let payloadDws = Array.init 1026 (fun i -> 0xA000_0000u + uint32 i * 0x0101u)
+    let payloadBytes = Array.zeroCreate<byte> (payloadDws.Length * 4)
+    Buffer.BlockCopy(payloadDws, 0, payloadBytes, 0, payloadBytes.Length)
+    let expectedP1After = payloadBytes.[4 .. 4099]
+
+    let cd1 = 1 * Navi22Regs.GCVM_CONTEXT_CNTL_STRIDE
+    let ad1 = 1 * Navi22Regs.GCVM_CONTEXT_ADDR_STRIDE
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 + ad1)) 0u
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 + ad1)) 0u
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 + ad1)) 4u
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 + ad1)) 0u
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 + ad1)) (uint32 ptRoot)
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 + ad1)) (uint32 (ptRoot >>> 32))
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_CNTL + cd1)) 1u
+    rawMem.Write64(ptRoot + 0UL, physRb0 ||| 1UL)
+    rawMem.Write64(ptRoot + 8UL, physRb1 ||| 1UL)
+    rawMem.Write64(ptRoot + 16UL, physP0 ||| 1UL)
+    rawMem.Write64(ptRoot + 24UL, physP1 ||| 1UL)
+    rawMem.Write64(ptRoot + 32UL, physP2 ||| 1UL)
+
+    // PACKET3_WRITE_DATA: header + ctl + addrLo + addrHi + 1026 data dwords = 1030 dwords (4120 B).
+    let pkt3 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let writeDataPkt = Array.zeroCreate<uint32> (4 + payloadDws.Length)
+    writeDataPkt.[0] <- pkt3 Navi22Regs.PACKET3_WRITE_DATA (2 + payloadDws.Length)
+    writeDataPkt.[1] <- (5u <<< 8) // DST_SEL=MEM, WR_ONE_ADDR=0 (increment)
+    writeDataPkt.[2] <- uint32 crossVa
+    writeDataPkt.[3] <- uint32 (crossVa >>> 32)
+    Array.Copy(payloadDws, 0, writeDataPkt, 4, payloadDws.Length)
+
+    let resetCpAndTarget () =
+        logs.Clear()
+        clearFault ()
+        mem.FailWriteRange <- None
+        rawMem.Write32(physP0 + 0xFFCUL, sentinel0)
+        rawMem.WriteBytes(physP1, origP1, 0, origP1.Length) |> ignore
+        Array.Fill(woPageBuf, 0xA5uy)
+        rawMem.Write32(physP2 + 0x0UL, sentinel2)
+        // Stage packet in ring before clearing write/read logs.
+        writeDwords physRb0 writeDataPkt
+        set (gcOff Navi22Regs.CP_INT_CNTL_RING0) (1u <<< 26)
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 0u
+        set (gcOff Navi22Regs.CP_RB_VMID) 1u
+        set (gcOff Navi22Regs.CP_RB0_BASE) 0u
+        set (gcOff Navi22Regs.CP_RB0_BASE_HI) 0u
+        set (gcOff Navi22Regs.CP_RB0_CNTL) 10u // 2048 dw = 8192 B (2 pages)
+        set (gcOff Navi22Regs.CP_RB0_WPTR_HI) 0u
+        set (gcOff Navi22Regs.CP_RB0_WPTR) 0u
+        set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+        writeLog.Clear()
+        dmaReadLog.Clear()
+    let kickCp () =
+        set (gcOff Navi22Regs.CP_RB0_WPTR_HI) 0u
+        set (gcOff Navi22Regs.CP_RB0_WPTR) (uint32 writeDataPkt.Length)
+
+    // 2. Dedicated 3-page writeMcBytesV rollback: pages 0 & 1 saved, page 2 fails -> reverse-order restore.
+    resetCpAndTarget ()
+    mem.FailWriteRange <- Some (physP2, physP2 + 3UL)
+    kickCp ()
+    mem.FailWriteRange <- None
+    let rb3Ok =
+        dev.CpFaulted && faultStatus () = 0u &&
+        rawMem.Read32(physP0 + 0xFFCUL) = sentinel0 &&
+        readPage physP1 = origP1 &&
+        rawMem.Read32(physP2 + 0x0UL) = sentinel2 &&
+        (writeLog |> Seq.toList) =
+            [ (physP0 + 0xFFCUL, 4); (physP1, 4096); (physP2, 4); (physP1, 4096); (physP0 + 0xFFCUL, 4) ]
+
+    // 3. Write-only/unreadable page 1 (DmaRead = false, DmaWrite = true): backup skip path.
+    rawMem.Write64(ptRoot + 24UL, woPageAddr ||| 1UL)
+    resetCpAndTarget ()
+    mem.FailWriteRange <- Some (physP2, physP2 + 3UL)
+    kickCp ()
+    mem.FailWriteRange <- None
+    let woSkipOk =
+        dev.CpFaulted && faultStatus () = 0u &&
+        rawMem.Read32(physP0 + 0xFFCUL) = sentinel0 &&
+        woPageBuf = expectedP1After &&
+        rawMem.Read32(physP2 + 0x0UL) = sentinel2 &&
+        (dmaReadLog |> Seq.exists (fun (a, n) -> a = woPageAddr && n = 4096)) &&
+        (writeLog |> Seq.toList) =
+            [ (physP0 + 0xFFCUL, 4); (woPageAddr, 4096); (physP2, 4); (physP0 + 0xFFCUL, 4) ]
+
+    // 4. Positive control: all 3 VRAM pages writable -> full 3-page write lands.
+    rawMem.Write64(ptRoot + 24UL, physP1 ||| 1UL)
+    resetCpAndTarget ()
+    kickCp ()
+    let pass3Ok =
+        not dev.CpFaulted && faultStatus () = 0u &&
+        rawMem.Read32(physP0 + 0xFFCUL) = payloadDws.[0] &&
+        readPage physP1 = expectedP1After &&
+        rawMem.Read32(physP2 + 0x0UL) = payloadDws.[1025]
+
+    check "Navi22 W36 cold 3-arg, 3-page writeMcBytesV rollback & write-only page backup skip"
+        (coldOk && rb3Ok && woSkipOk && pass3Ok)
+        $"cold={coldOk} rb3={rb3Ok} woSkip={woSkipOk} pass3={pass3Ok}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -13725,6 +14067,7 @@ let main argv =
             testNavi22W33Guards ()
             testNavi22W34Guards ()
             testNavi22W35Guards ()
+            testNavi22W36Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -13741,6 +14084,7 @@ let main argv =
             testVegaW28Psp10Guards c
             testVegaW29VmViewGuards c
             testVegaW35WriteBytesAtomicity c
+            testVegaW36WriteBytesRollback c
             testVegaW30Psp10Guards c
             testVegaW31Psp10Guards c
             testVegaW32Psp10Guards c
