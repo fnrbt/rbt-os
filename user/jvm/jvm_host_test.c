@@ -1517,7 +1517,7 @@ int main(void) {
     /* ===== Wave 10: JVM_MAX_CLASSES=64, Arrays.equals/fill([Z), StringBuilder.delete/setLength, multianewarray [[C/[[S/[[J ===== */
     {
         static jvm_class_t c_w10, c_w10_bad;
-        CHECK(JVM_MAX_CLASSES == 64U, "JVM_MAX_CLASSES == 64");
+        CHECK(JVM_MAX_CLASSES >= 64U, "JVM_MAX_CLASSES >= 64");
         CHECK(load_class(&vm, &c_w10, g_class_Wave10Test, sizeof(g_class_Wave10Test)) == 0, "load Wave10Test");
         CHECK(load_class(&vm, &c_w10_bad, g_class_Wave10BadOps, sizeof(g_class_Wave10BadOps)) == 0, "load Wave10BadOps");
         CHECK(vm.class_count > 32U, "host VM loaded >32 classes (verifies JVM_MAX_CLASSES=64)");
@@ -2631,6 +2631,134 @@ int main(void) {
               vm.last_exception[0] != '\0' &&
               strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
               "java/lang/System.arraycopy remains strictly denied in W24");
+    }
+
+    /* Wave 25: JVM_MAX_CLASSES=96, String.replace(CharSequence,CharSequence), Arrays.sort/binarySearch([I). */
+    {
+        static jvm_class_t c_w25, c_w25_bad;
+        CHECK(JVM_MAX_CLASSES == 96U, "JVM_MAX_CLASSES == 96");
+        CHECK(load_class(&vm, &c_w25, g_class_Wave25Test, sizeof(g_class_Wave25Test)) == 0,
+              "load Wave25Test");
+        CHECK(load_class(&vm, &c_w25_bad, g_class_Wave25BadOps, sizeof(g_class_Wave25BadOps)) == 0,
+              "load Wave25BadOps");
+        CHECK(vm.class_count == 64U, "host VM loaded 64/96 classes (exceeds old 64 limit headroom)");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave25Test", "stringReplaceCsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave25Test.stringReplaceCsTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave25Test", "arraysSortSearchTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave25Test.arraysSortSearchTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave25Test", "wave25ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 4095,
+              "Wave25Test.wave25ErrorsCaught() == 4095 (12-bit error/precedence matrix)");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w25_bad_ops[] = {
+            { "replaceUnsupportedTargetCs", JVM_ERR_UNSUPPORTED_OP },
+            { "replaceUnsupportedReplCs",   JVM_ERR_UNSUPPORTED_OP },
+            { "replaceNonCsTarget",         JVM_ERR_VERIFY },
+            { "replaceNonCsRepl",           JVM_ERR_VERIFY },
+            { "replaceIntArg",              JVM_ERR_VERIFY },
+            { "sortByteArray",              JVM_ERR_VERIFY },
+            { "sortRangeByteArray",         JVM_ERR_VERIFY },
+            { "sortIntArg",                 JVM_ERR_VERIFY },
+            { "sortRangeBadIdx",            JVM_ERR_VERIFY },
+            { "bsearchByteArray",           JVM_ERR_VERIFY },
+            { "bsearchRangeByteArray",      JVM_ERR_VERIFY },
+            { "bsearchBadKey",              JVM_ERR_VERIFY },
+            { "unknownArraysSortLong",      JVM_ERR_NOT_FOUND },
+            { "unknownArraysBsearchLong",   JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w25_bad_ops) / sizeof(w25_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave25BadOps", w25_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave25BadOps.%s rejected with %d",
+                     w25_bad_ops[i].name, (int)w25_bad_ops[i].want);
+            CHECK(rc == w25_bad_ops[i].want, msg);
+        }
+
+        /* Verify java/lang/System remains strictly denied. */
+        rc = jvm_vm_invoke_static(&vm, "Wave6BadOps", "systemArraycopyDenied", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNCAUGHT_EX &&
+              vm.last_exception[0] != '\0' &&
+              strcmp(vm.last_exception, "java/lang/SecurityException") == 0,
+              "java/lang/System.arraycopy remains strictly denied in W25");
+
+        /* Tight-arena GC stress keeping String/StringBuilder/int[] live across allocation & compaction. */
+        size_t w25_cap = 16384U;
+        uint8_t *w25_buf = (uint8_t *)malloc(w25_cap);
+        CHECK(w25_buf != NULL, "malloc w25 gc stress arena");
+        if (w25_buf != NULL) {
+            static jvm_vm_t w25vm;
+            static jvm_class_t w25c;
+            jvm_val_t w25_args[1];
+            CHECK(jvm_vm_init(&w25vm, w25_buf, w25_cap, NULL) == JVM_OK, "w25vm init");
+            CHECK(load_class(&w25vm, &w25c, g_class_Wave25Test, sizeof(g_class_Wave25Test)) == 0,
+                  "w25vm load Wave25Test");
+
+            w25_args[0].kind = JVM_VAL_INT;
+            w25_args[0].v.i = 150;
+            rc = jvm_vm_invoke_static(&w25vm, "Wave25Test", "wave25GcStress", "(I)I", w25_args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1200,
+                  "wave25GcStress(150) == 1200");
+            CHECK(w25vm.gc_runs > 0U, "wave25GcStress triggered GC");
+            CHECK(w25vm.bytes_allocated > w25_cap, "wave25GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w25vm);
+            CHECK(w25vm.objs_used == 0U && w25vm.free_count == 0U &&
+                  w25vm.bytes_reclaimed == w25vm.bytes_allocated,
+                  "w25vm wave25GcStress reclaimed 100% of slots and payload bytes");
+            free(w25_buf);
+        }
+
+        /* Verify class table now accepts >64 distinct classes up to JVM_MAX_CLASSES (96). */
+        {
+            static jvm_vm_t capvm;
+            static jvm_class_t dummy_cls[JVM_MAX_CLASSES + 1U];
+            static uint8_t dummy_raw[JVM_MAX_CLASSES + 1U][sizeof(g_class_DummyCharSeq)];
+            size_t cap_sz = 262144U;
+            uint8_t *cap_buf = (uint8_t *)malloc(cap_sz);
+            CHECK(cap_buf != NULL, "malloc class-cap test arena");
+            if (cap_buf != NULL) {
+                CHECK(jvm_vm_init(&capvm, cap_buf, cap_sz, NULL) == JVM_OK, "capvm init");
+                const size_t name_len = 12U; /* strlen("DummyCharSeq") */
+                size_t name_off = 0U;
+                int found_name = 0;
+                for (size_t off = 0U; off + name_len <= sizeof(g_class_DummyCharSeq); off++) {
+                    if (memcmp(g_class_DummyCharSeq + off, "DummyCharSeq", name_len) == 0) {
+                        name_off = off;
+                        found_name = 1;
+                        break;
+                    }
+                }
+                CHECK(found_name, "located DummyCharSeq class name in fixture bytes");
+                int loaded_ok = found_name;
+                for (uint32_t i = 0U; loaded_ok && i <= JVM_MAX_CLASSES; i++) {
+                    memcpy(dummy_raw[i], g_class_DummyCharSeq, sizeof(g_class_DummyCharSeq));
+                    char nm[16];
+                    snprintf(nm, sizeof(nm), "DummyCls%04u", (unsigned)i);
+                    memcpy(dummy_raw[i] + name_off, nm, name_len);
+                    if (jvm_class_parse(&capvm.arena, dummy_raw[i], sizeof(dummy_raw[i]), &dummy_cls[i]) != JVM_OK) {
+                        loaded_ok = 0;
+                        break;
+                    }
+                    if (i < JVM_MAX_CLASSES) {
+                        if (jvm_vm_add_class(&capvm, &dummy_cls[i]) != JVM_OK) {
+                            loaded_ok = 0;
+                            break;
+                        }
+                    }
+                }
+                CHECK(loaded_ok && capvm.class_count == 96U,
+                      "capvm loaded full 96/96 distinct classes (JVM_MAX_CLASSES=96)");
+                CHECK(jvm_vm_add_class(&capvm, &dummy_cls[JVM_MAX_CLASSES]) == JVM_ERR_LIMIT,
+                      "capvm rejects 97th distinct class with JVM_ERR_LIMIT");
+                free(cap_buf);
+            }
+        }
     }
 
     (void)jvm_vm_gc(&vm);
