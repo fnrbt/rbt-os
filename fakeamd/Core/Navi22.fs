@@ -1808,8 +1808,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         (s &&& 0x80u <> 0u) && q.Me = int ((s >>> 5) &&& 3u) && q.Pipe = int ((s >>> 3) &&& 3u) && q.Queue = int (s &&& 7u)
     let kiqPending () =
         hqdQueues.Values |> Seq.exists (fun q ->
+            let sizeDw = max 1UL (hqdSizeDw q)
             isKiq q && hqdActive q && not (mecHalted q.Me) &&
-            (not q.IbStack.IsEmpty || q.Rptr <> q.Wptr % max 1UL (hqdSizeDw q)))
+            (not q.IbStack.IsEmpty || q.Rptr % sizeDw <> q.Wptr % sizeDw))
     let hqdMqdPollAddr (q: Navi22HqdQueue) =
         mcPair (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR] &&& 0xFFFFFFFCu)
                q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR_HI]
@@ -2821,11 +2822,13 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             elif off = fbBase || off = fbOffset then () // VRAM starts at GPU physical address zero.
             elif enableMailboxStubs && off = sdmaReg 0 Navi22Regs.SDMA0_STATUS_REG then
                 let s = sdmaState.[0]
-                let idle = s.Ib.IsNone && not s.Blocked && s.Rptr = (s.Wptr % max 4UL (sdmaRbSize 0))
+                let size = max 4UL (sdmaRbSize 0)
+                let idle = s.Ib.IsNone && not s.Blocked && s.Rptr % size = s.Wptr % size
                 read (if idle then 1u else 0u)
             elif enableMailboxStubs && off = sdmaReg 1 Navi22Regs.SDMA0_STATUS_REG then
                 let s = sdmaState.[1]
-                let idle = s.Ib.IsNone && not s.Blocked && s.Rptr = (s.Wptr % max 4UL (sdmaRbSize 1))
+                let size = max 4UL (sdmaRbSize 1)
+                let idle = s.Ib.IsNone && not s.Blocked && s.Rptr % size = s.Wptr % size
                 read (if idle then 1u else 0u)
             elif off = ihRings.[0].WptrReg then read (ihWptrRegOf ihRings.[0])
             elif off = ihRings.[1].WptrReg then read (ihWptrRegOf ihRings.[1])

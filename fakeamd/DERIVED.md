@@ -592,6 +592,44 @@ Wave 12 extends `fakeamd/Core/Ih.fs`, `fakeamd/Core/Sdma4.fs`,
     `Ih4` wrapped `RPTR_REARM` silence/fire and wrapped overflow protection,
     `Sdma4` wrapped idle status, and `Gfx9` wrapped HQD idle status.
 
+Wave 13 extends `fakeamd/Core/Navi22.fs` and `fakeamd/Tests/Program.fs` while
+keeping the default 3-arg `Navi22` constructor and `--chip navi22` invocation
+cold:
+- **Navi 22 unmasked-`rptr` wraparound guards (`fakeamd/Core/Navi22.fs`)**:
+  - Audited all `sdmaState`, `cpWptr`/`cpRptr`, `hqdQueues`, and `ihRings`
+    pointer comparisons in `Navi22.fs` for parity with Wave 12's
+    `Gfx9.fs`/`Sdma4.fs` fixes.
+  - Fixed `kiqPending ()` to compare `q.Rptr % sizeDw <> q.Wptr % sizeDw` so an
+    unmasked wrapped `CP_HQD_PQ_RPTR` equal to `wptr` modulo ring size does not
+    falsely report pending KIQ work or swallow unrouted BAR2 doorbells.
+  - Fixed `SDMA0_STATUS_REG` idle checks for both `SDMA0` and `SDMA1` to compare
+    `s.Rptr % size = s.Wptr % size` so unmasked wrapped `rptr` writes under
+    `SDMA0_GFX_MINOR_PTR_UPDATE=1` report idle (`1u`) accurately.
+  - Confirmed `runSdma`, `runCp`, `runHqdQueue`, and `ihUnread`/`postIvToRing`
+    already apply modulo ring size on both pointers; `grbmStatusReg` and
+    `cpStatReg` remain constant `0u` stubs.
+- **MEC/HQD ring-fetch faults, unmasked `CP_HQD_PQ_RPTR`/`SDMA` wrap & `IH_RB_WPTR_RING1` MMIO-write overflow-clear stress (`fakeamd/Tests/Program.fs`)**:
+  - Added `testNavi22MecRingFetchFaultAndWraparoundStress` covering:
+    - `SDMA0`/`SDMA1` `SDMA0_STATUS_REG` idle/busy transitions across unmasked
+      wrapped `SDMA0_GFX_RB_RPTR` writes (`MINOR_PTR_UPDATE=1`).
+    - KIQ `kiqPending ()` staying false on unmasked wrapped `CP_HQD_PQ_RPTR`
+      (unrouted BAR2 doorbells reported immediately) plus wrapping `MAP_QUEUES`
+      packets across slot `31 → 0`.
+    - `MEC`/`HQD` ring-fetch VM faults in three shapes: direct unmapped ring
+      base (`VMID 5`, queue `1.2.0`), 256B-aligned 128-dword ring straddling a
+      4 KiB page boundary from mapped page 0 into unmapped page 1 (`VMID 4`,
+      queue `1.1.0` at `va4Base + 0xF00`), and wrapped second-segment fetch
+      fault after unmapping page 0 and wrapping `[124..127, 0..5]`, followed by
+      remap, `GCVM_INVALIDATE_ENG0_REQ`, wrapped recovery, and EOP completion.
+    - Unmasked wrapped `CP_HQD_PQ_RPTR` on active compute queue `1.1.0` (no
+      spurious execution when equal mod ring size, clean execution on
+      double-wrapped `wptr`).
+    - Multi-engine (`MEC`/`SDMA0`/`SDMA1`/`GFX10`) IH ring-1 fill, overflow,
+      overflow-clear via **MMIO write to `IH_RB_WPTR_RING1`** (both unmasked
+      wrapped `256u + 224u` verifying `RPTR_REARM` silence/fire across wrapped
+      doorbell `RPTR`, and masked `96u` after a second wraparound overflow with
+      triple-wrapped drain), and `Reset()` cleanup.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
