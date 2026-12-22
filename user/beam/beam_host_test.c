@@ -1841,6 +1841,213 @@ static int test_w6_maps(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int check_crash_reason_mfa(const beam_vm_t *vm, const beam_term_t *buf, uint32_t words,
+                                  beam_term_t reason, const char *tag_name,
+                                  const char *mod_name, const char *fun_name, int64_t arity) {
+    uint32_t rar = 0U;
+    beam_term_t r_tag = 0, r_trace = 0, r_top = 0;
+    if (beam_buf_tuple_arity(buf, words, reason, &rar) != BEAM_OK || rar != 2U) {
+        return 0;
+    }
+    if (beam_buf_tuple_elem(buf, words, reason, 0U, &r_tag) != BEAM_OK ||
+        !atom_eq_cstr(vm, r_tag, tag_name)) {
+        return 0;
+    }
+    if (beam_buf_tuple_elem(buf, words, reason, 1U, &r_trace) != BEAM_OK ||
+        beam_buf_list_hd(buf, words, r_trace, &r_top) != BEAM_OK ||
+        !check_mfa_tuple(vm, buf, words, r_top, mod_name, fun_name, arity)) {
+        return 0;
+    }
+    return 1;
+}
+
+static int test_w7_maps_stdlib(const uint8_t *beam, size_t len) {
+    static beam_vm_t vm;
+    host_alloc_ctx_t actx = {0};
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {0};
+    uint32_t mod_idx = 0U;
+    beam_term_t root = 0, reason = 0, res = 0, detail = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+
+    /* 1. main/0: find/2, remove/2, keys/1, values/1, merge/2 on heap + z=4 literal maps,
+     * immutability, empty fast paths, GC survival. */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w7_maps_stdlib.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w7_maps_stdlib:main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w7_maps_stdlib:main");
+    CHECK(reason == beam_make_atom(vm.a_normal), "w7_maps_stdlib:main exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 522),
+          "w7_maps_stdlib:main returned {ok, 522}");
+    CHECK(vm.stats.gc_runs >= 2U, "w7_maps_stdlib:main survived multiple GC cycles");
+    uint64_t gc_runs = vm.stats.gc_runs;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. badmap_find/0: {{badmap, 42}, [{w7_maps_stdlib, badmap_find, 0} | ...]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_find", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn badmap_find");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run badmap_find");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w7_maps_stdlib", "badmap_find", 0, &detail) &&
+          beam_term_tag(detail) == BEAM_TT_INT && beam_get_int(detail) == 42,
+          "badmap_find {{badmap, 42}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 3. badmap_remove/0 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_remove", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn badmap_remove");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run badmap_remove");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w7_maps_stdlib", "badmap_remove", 0, &detail) &&
+          atom_eq_cstr(&vm, detail, "nope"),
+          "badmap_remove {{badmap, nope}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 4. badmap_keys/0 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_keys", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn badmap_keys");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run badmap_keys");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w7_maps_stdlib", "badmap_keys", 0, &detail) &&
+          atom_eq_cstr(&vm, detail, "not_map"),
+          "badmap_keys {{badmap, not_map}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 5. badmap_values/0 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_values", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn badmap_values");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run badmap_values");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w7_maps_stdlib", "badmap_values", 0, &detail) &&
+          atom_eq_cstr(&vm, detail, "bad_v"),
+          "badmap_values {{badmap, bad_v}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 6. badmap_merge1/0 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_merge1", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn badmap_merge1");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run badmap_merge1");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w7_maps_stdlib", "badmap_merge1", 0, &detail) &&
+          atom_eq_cstr(&vm, detail, "left_bad"),
+          "badmap_merge1 {{badmap, left_bad}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 7. badmap_merge2/0 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_merge2", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn badmap_merge2");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run badmap_merge2");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_detail_crash(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badmap",
+                             "w7_maps_stdlib", "badmap_merge2", 0, &detail) &&
+          atom_eq_cstr(&vm, detail, "right_bad"),
+          "badmap_merge2 {{badmap, right_bad}, Trace}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 8. maps_unknown/0: fail closed with cap_denied */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "maps_unknown", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn maps_unknown");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run maps_unknown");
+    CHECK(reason == beam_make_atom(vm.a_cap_denied) && vm.stats.cap_denials == 1U,
+          "maps:unknown_w7/0 denied with cap_denied");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 9. merge_overflow/0: 20 + 13 = 33 > BEAM_MAP_MAX_PAIRS (32) -> {system_limit, Trace} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "merge_overflow", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn merge_overflow");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run merge_overflow");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "system_limit",
+                                 "w7_maps_stdlib", "merge_overflow", 0),
+          "merge_overflow {system_limit, [{w7_maps_stdlib, merge_overflow, 0} | ...]}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 10. merge_exact_32/0: 20+12=32 exact cap and 20+20 (12 overlap)=28 succeed */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "merge_exact_32", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn merge_exact_32");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run merge_exact_32");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 60),
+          "merge_exact_32 returned {ok, 60}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 11. map_grow/0: dynamic arena growth (3p -> 4p) + shrink on exit */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "map_grow", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn map_grow");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run map_grow");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 193) &&
+          vm.stats.heap_growths >= 1U && vm.stats.heap_shrinks == 1U,
+          "w7 map_grow survived 3p->4p growth and shrank on exit");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 12. gcbif_gc/0: gc_bif1/gc_bif2 live=0 stack-root path under GC/growth */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w7_maps_stdlib");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "gcbif_gc", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn gcbif_gc");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run gcbif_gc");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 77) &&
+          vm.stats.gc_runs >= 1U,
+          "w7 gcbif_gc survived gc_bif1/gc_bif2 live=0 path");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_w7_maps_stdlib (maps:{find,remove,keys,values,merge}, badmap, system_limit, cap_denied, GC=%llu, grow)\n",
+           (unsigned long long)gc_runs);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -1850,7 +2057,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
-    size_t wm_len = 0, wc_len = 0, w6m_len = 0;
+    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -1882,11 +2089,13 @@ int main(int argc, char **argv) {
     uint8_t *wc = load_file(path, &wc_len);
     snprintf(path, sizeof(path), "%s/w6_maps.beam", argv[1]);
     uint8_t *w6m = load_file(path, &w6m_len);
+    snprintf(path, sizeof(path), "%s/w7_maps_stdlib.beam", argv[1]);
+    uint8_t *w7m = load_file(path, &w7m_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m);
         return 2;
     }
 
@@ -1905,6 +2114,7 @@ int main(int argc, char **argv) {
     (void)test_w5_maps(wm, wm_len);
     (void)test_w5_caps(wc, wc_len);
     (void)test_w6_maps(w6m, w6m_len);
+    (void)test_w7_maps_stdlib(w7m, w7m_len);
 
     free(pp);
     free(sr);
@@ -1921,6 +2131,7 @@ int main(int argc, char **argv) {
     free(wm);
     free(wc);
     free(w6m);
+    free(w7m);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
