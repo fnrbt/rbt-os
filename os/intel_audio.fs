@@ -260,13 +260,14 @@ let private adNotify (a: DisplayAudio) (port: int) =
 
 // Re-program AUD_TS_CDCLK_M/N on display 13+ after a runtime CDCLK change
 // (cdclk_change_post).  Safe no-op when audio is uninitialized, displayVer < 13,
-// or newCdclk is non-positive / below 400 kHz / -1.
+// the audio power well is down or unreadable, or newCdclk is non-positive /
+// below 400 kHz / -1.
 let adOnCdclkChange (a: DisplayAudio) (newCdclk: int) =
     if a.Initialized then
         let ver = (mdI ()).DisplayVer
         if ver >= 13 then
             let tsN = IntelScanout.audioTsCdclkN newCdclk
-            if tsN > 0 then
+            if tsN > 0 && IntelScanout.audioWellIsOn (intelRd (regPwrCtl * 1<regoff>)) (mdI ()).PowerWells then
                 intelWr (regAudTsCdclkN * 1<regoff>) tsN
                 intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
 
