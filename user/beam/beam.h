@@ -613,6 +613,9 @@ typedef struct beam_vm {
     uint32_t a_map;
     uint32_t a_filter;
     uint32_t a_foldl;
+    uint32_t a_foldr;
+    uint32_t a_any;
+    uint32_t a_foreach;
     uint32_t a_size;
     uint32_t a_rbt_cap;
     uint32_t a_clock_ns;
