@@ -1613,7 +1613,769 @@ let testCanonicalAbiWave2 () =
         | _ -> false)
 
 // ============================================================================
-// 16. Built-in bootProbe ()
+// 16. Wave 3: Nested Component Instantiation, Outer Aliases & Resource Tables
+// ============================================================================
+
+let compCanonOptMem (idx: int) = cat [ [| 0x03uy |]; lebU32 (uint32 idx) ]
+let compCanonOptRealloc (idx: int) = cat [ [| 0x04uy |]; lebU32 (uint32 idx) ]
+let compCanonOptPostRet (idx: int) = cat [ [| 0x05uy |]; lebU32 (uint32 idx) ]
+
+let testNestedComponentExecution () =
+    // Outer core module 0 ("baseMod"): exports base_val() -> i32 (= 100)
+    let baseMod =
+        buildWasm
+            [ funcType [] [ i32t ] ]
+            []
+            [ 0 ] 0 0
+            [ expFunc "base_val" 0 ]
+            [ codeBody [] (opI32Const 100) ]
+            []
+
+    // Outer helper module 1 ("scalerMod"): exports scale(x: i32) -> i32 (= x * 3)
+    let scalerMod =
+        buildWasm
+            [ funcType [ i32t ] [ i32t ] ]
+            []
+            [ 0 ] 0 0
+            [ expFunc "scale" 0 ]
+            [ codeBody [] (cat [ opLocalGet 0; opI32Const 3; [| 0x6Cuy |] ]) ]
+            []
+
+    // Child core module: imports "scaler"::"scale"(i32)->i32 and "base"::"base_val"()->i32
+    // global[0]: mut i32 (initialized to 5 by child start hook `init`)
+    // exports: "init"(), "compute"(i32)->i32 (= scale(x) + base_val() + global[0]), "bump"()->i32
+    let childCore =
+        cat [
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+            sec 1uy (vec [
+                funcType [ i32t ] [ i32t ]
+                funcType [] [ i32t ]
+                funcType [] []
+            ])
+            sec 2uy (vec [
+                impFunc "scaler" "scale" 0
+                impFunc "base" "base_val" 1
+            ])
+            sec 3uy (vec [ lebU32 2u; lebU32 0u; lebU32 1u ])
+            sec 6uy (vec [ cat [ [| i32t; 0x01uy; 0x41uy |]; lebI32 0; [| 0x0Buy |] ] ])
+            sec 7uy (vec [ expFunc "init" 2; expFunc "compute" 3; expFunc "bump" 4 ])
+            sec 10uy (vec [
+                // init: global[0] = 5
+                codeBody [] (cat [ opI32Const 5; [| 0x24uy; 0x00uy |] ])
+                // compute(x): scale(x) + base_val() + global[0]
+                codeBody [] (cat [ opLocalGet 0; opCall 0; opCall 1; opI32Add; [| 0x23uy; 0x00uy |]; opI32Add ])
+                // bump(): global[0] += 1; return global[0]
+                codeBody [] (cat [ [| 0x23uy; 0x00uy |]; opI32Const 1; opI32Add; [| 0x24uy; 0x00uy |]; [| 0x23uy; 0x00uy |] ])
+            ])
+        ]
+
+    // Nested component (depth 1):
+    //   - outer alias 1 comp:type 0 -> type[0] (func(i32)->i32)
+    //   - outer alias 1 core:module 0 -> coreMod[0] (baseMod!)
+    //   - imports comp:func "scale" type 0 (provided by parent via CompInstInstantiate arg!)
+    //   - type[1] = func()->()
+    //   - canon lower compFunc[0] -> coreFunc[0]
+    //   - core:instance[0] = from-exports { "scale": coreFunc[0] }
+    //   - core:instance[1] = instantiate outer-aliased coreMod[0] {}
+    //   - core:module[1] = childCore
+    //   - core:instance[2] = instantiate childCore { "scaler": coreInst[0], "base": coreInst[1] }
+    //   - alias core:export coreInst[2] "init", "compute", "bump"
+    //   - canon lift init -> compFunc[1]; start compFunc[1]
+    //   - canon lift compute -> compFunc[2]; canon lift bump -> compFunc[3]
+    //   - exports "compute" (compFunc[2]), "bump" (compFunc[3])
+    let childComp =
+        buildComponent [
+            compAliasSec [
+                compAliasOuter 0x03uy None 1 0
+                compAliasOuter 0x00uy (Some 0x11uy) 1 0
+            ]
+            compImportSec [ compImportFunc false "scale" 0 ]
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x01uy; 0x00uy |] ]
+            compCanonSec [ compCanonLower 0 [] ]
+            compCoreInstSec [
+                compCoreInstFromExports [ ("scale", 0x00uy, 0) ]
+                compCoreInstInstantiate 0 []
+            ]
+            compCoreModSec childCore
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("scaler", 0); ("base", 1) ] ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 2 "init"
+                compAliasCoreExport 0x00uy 2 "compute"
+                compAliasCoreExport 0x00uy 2 "bump"
+            ]
+            compCanonSec [
+                compCanonLift 1 [] 1
+                compCanonLift 2 [] 0
+                compCanonLift 3 [] 0
+            ]
+            compStartSec 1 [] 0
+            compExportSec [
+                compExport false "compute" 0x01uy 2
+                compExport false "bump" 0x01uy 3
+            ]
+        ]
+
+    // Parent component instantiates childComp TWICE: "childA" and "childB"!
+    // Also aliases "compute" out of childA as top-level export "compute-a".
+    let parentComp =
+        buildComponent [
+            // type 0 = func(x: u32) -> u32
+            compTypeSec [ cat [ [| 0x40uy; 0x01uy |]; wasmName "x"; [| 0x7Auy; 0x00uy; 0x7Auy |] ] ]
+            // core:module 0 = baseMod, core:module 1 = scalerMod
+            compCoreModSec baseMod
+            compCoreModSec scalerMod
+            // core:instance 0 = instantiate scalerMod
+            compCoreInstSec [ compCoreInstInstantiate 1 [] ]
+            // alias core:export coreInst[0] "scale" -> coreFunc[0]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "scale" ]
+            // canon lift coreFunc[0] type 0 -> compFunc[0]
+            compCanonSec [ compCanonLift 0 [] 0 ]
+            // nested component 0 = childComp
+            compNestedSec childComp
+            // instance 0 = instantiate childComp { "scale": compFunc[0] } (childA)
+            // instance 1 = instantiate childComp { "scale": compFunc[0] } (childB)
+            compInstSec [
+                compInstInstantiate 0 [ ("scale", 0x01uy, None, 0) ]
+                compInstInstantiate 0 [ ("scale", 0x01uy, None, 0) ]
+            ]
+            // alias export compInst[0] "compute" -> compFunc[1]
+            compAliasSec [ compAliasExport 0x01uy 0 "compute" ]
+            compExportSec [
+                compExport false "childA" 0x05uy 0
+                compExport false "childB" 0x05uy 1
+                compExport false "compute-a" 0x01uy 1
+                compExport false "parent-scale" 0x01uy 0
+            ]
+        ]
+
+    let host = createHost { emptyCapabilities with Clock = Some (makeTestClock ()) }
+    match instantiateComponent host parentComp 50000 2 with
+    | Err e ->
+        printfn "nested instantiate err: %A" e
+        check "nested-inst-ok" false
+    | Ok lc ->
+        // 1 scalerMod + (baseMod + childCore) * 2 = 5 independent core Wasm instances!
+        check "nested-wasm-inst-count" (componentWasmInstanceCount lc = 5)
+        // scale(10) + base_val() + init_global(5) = 30 + 100 + 5 = 135
+        check "nested-childA-compute" (
+            match callComponentInstanceExport lc "childA" "compute" [| 10L |] 10000 with
+            | Ok r -> r.ReturnValue = 135L | _ -> false)
+        // AliasExport from childA re-exported on parent!
+        check "nested-alias-export-compute-a" (
+            match callComponentExport lc "compute-a" [| 4L |] 10000 with
+            | Ok r -> r.ReturnValue = 117L | _ -> false) // 12 + 100 + 5 = 117
+        // Isolated mutable state: bump childA twice, childB must still be at global=5!
+        check "nested-childA-bump1" (match callComponentInstanceExport lc "childA" "bump" [||] 10000 with Ok r -> r.ReturnValue = 6L | _ -> false)
+        check "nested-childA-bump2" (match callComponentInstanceExport lc "childA" "bump" [||] 10000 with Ok r -> r.ReturnValue = 7L | _ -> false)
+        check "nested-childB-isolated" (match callComponentInstanceExport lc "childB" "compute" [| 10L |] 10000 with Ok r -> r.ReturnValue = 135L | _ -> false)
+        check "nested-childA-updated" (match callComponentInstanceExport lc "childA" "compute" [| 10L |] 10000 with Ok r -> r.ReturnValue = 137L | _ -> false)
+
+        // Per-instance resource ownership tables & isolation!
+        let parentOid = componentOwnerId lc
+        let oidA = match componentInstanceOwnerId lc "childA" with Ok id -> id | Err _ -> -1
+        let oidB = match componentInstanceOwnerId lc "childB" with Ok id -> id | Err _ -> -1
+        check "nested-distinct-owners" (parentOid > 0 && oidA > parentOid && oidB > parentOid && oidA <> oidB)
+
+        let hHost = match ioCreateInputStream host (createMemInputStream (encUtf8 "HOST")) with Ok h -> h | Err _ -> failwith "hHost"
+        let hParent = match ioCreateInputStream host (createMemInputStream (encUtf8 "PARENT")) with Ok h -> h | Err _ -> failwith "hParent"
+        let hChildA = match ioCreateInputStream host (createMemInputStream (encUtf8 "CHILDA")) with Ok h -> h | Err _ -> failwith "hChildA"
+        let hChildAPoll = match ioSubscribeStream host hChildA with Ok h -> h | Err _ -> failwith "hChildAPoll"
+        let hChildB = match ioCreateInputStream host (createMemInputStream (encUtf8 "CHILDB")) with Ok h -> h | Err _ -> failwith "hChildB"
+
+        check "nested-transfer-owners" (
+            match transferHandleOwner host hParent parentOid,
+                  transferHandleOwner host hChildA oidA,
+                  transferHandleOwner host hChildAPoll oidA,
+                  transferHandleOwner host hChildB oidB with
+            | Ok (), Ok (), Ok (), Ok () -> true | _ -> false)
+        check "nested-owned-counts" (
+            activeOwnedHandleCount host 0 = 1
+            && activeOwnedHandleCount host parentOid = 1
+            && activeOwnedHandleCount host oidA = 2
+            && activeOwnedHandleCount host oidB = 1)
+
+        // Revoke childA ONLY: drops hChildA & hChildAPoll, blocks childA calls; sibling/parent/host stay LIVE!
+        check "nested-revoke-childA" (match revokeComponentInstance lc "childA" with Ok () -> true | _ -> false)
+        check "nested-childA-dead" (not (isOwnerLive host oidA) && activeOwnedHandleCount host oidA = 0)
+        check "nested-childA-handles-dropped" (
+            match ioInputStreamRead host hChildA 4, ioPollableReady host hChildAPoll with
+            | Err BadF, Err BadF -> true | _ -> false)
+        check "nested-childA-export-blocked" (
+            match callComponentInstanceExport lc "childA" "compute" [| 1L |] 10000 with
+            | Err Perm -> true | _ -> false)
+        // Sibling childB, parent, and root host are completely uncorrupted!
+        check "nested-childB-still-live" (
+            isOwnerLive host oidB
+            && (match ioInputStreamRead host hChildB 6 with Ok b -> decUtf8 b = "CHILDB" | _ -> false)
+            && (match callComponentInstanceExport lc "childB" "compute" [| 10L |] 10000 with Ok r -> r.ReturnValue = 135L | _ -> false))
+        check "nested-parent-still-live" (
+            isOwnerLive host parentOid
+            && (match ioInputStreamRead host hParent 6 with Ok b -> decUtf8 b = "PARENT" | _ -> false)
+            && (match callComponentExport lc "parent-scale" [| 5L |] 10000 with Ok r -> r.ReturnValue = 15L | _ -> false))
+
+        // Revoke parent: cascades to childB & drops hParent + hChildB; root host stays LIVE!
+        revokeComponent lc
+        check "nested-parent-cascade" (
+            not (isOwnerLive host parentOid)
+            && not (isOwnerLive host oidB)
+            && activeOwnedHandleCount host parentOid = 0
+            && activeOwnedHandleCount host oidB = 0)
+        check "nested-cascade-handles-dropped" (
+            match ioInputStreamRead host hParent 1, ioInputStreamRead host hChildB 1 with
+            | Err BadF, Err BadF -> true | _ -> false)
+        check "nested-cascade-exports-blocked" (
+            match callComponentInstanceExport lc "childB" "compute" [| 1L |] 10000,
+                  callComponentExport lc "parent-scale" [| 1L |] 10000 with
+            | Err Perm, Err Perm -> true | _ -> false)
+        check "nested-host-owner0-still-live" (
+            isOwnerLive host 0
+            && (match ioInputStreamRead host hHost 4 with Ok b -> decUtf8 b = "HOST" | _ -> false))
+
+    // Fail-closed: outer alias exceeding enclosing nesting depth inside nested component
+    let badOuterChild =
+        buildComponent [ compAliasSec [ compAliasOuter 0x03uy None 2 0 ] ]
+    let badOuterParent =
+        buildComponent [ compNestedSec badOuterChild ]
+    check "nested-bad-outer-depth-reject" (
+        match parseComponent badOuterParent with
+        | Err Inval -> true | _ -> false)
+
+    // Depth-2 nested instantiation (parent -> middle -> inner) with outer 2 alias!
+    let innerComp =
+        buildComponent [
+            compAliasSec [ compAliasOuter 0x00uy (Some 0x11uy) 2 0 ] // baseMod from depth 0!
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x00uy; 0x7Auy |] ]
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            compAliasSec [ compAliasCoreExport 0x00uy 0 "base_val" ]
+            compCanonSec [ compCanonLift 0 [] 0 ]
+            compExportSec [ compExport false "val" 0x01uy 0 ]
+        ]
+    let midComp =
+        buildComponent [
+            compNestedSec innerComp
+            compInstSec [ compInstInstantiate 0 [] ]
+            compAliasSec [ compAliasExport 0x01uy 0 "val" ]
+            compExportSec [ compExport false "val" 0x01uy 0 ]
+        ]
+    let topComp =
+        buildComponent [
+            compCoreModSec baseMod
+            compNestedSec midComp
+            compInstSec [ compInstInstantiate 0 [] ]
+            compExportSec [ compExport false "mid" 0x05uy 0 ]
+        ]
+    let host2 = createHost emptyCapabilities
+    check "nested-depth2-outer2-exec" (
+        match instantiateComponent host2 topComp 50000 1 with
+        | Ok lc2 ->
+            match callComponentInstanceExport lc2 "mid" "val" [||] 10000 with
+            | Ok r -> r.ReturnValue = 100L | _ -> false
+        | Err _ -> false)
+
+// ============================================================================
+// 17. Wave 3: Canonical ABI char / tuple & Unicode scalar validation
+// ============================================================================
+
+let testCanonicalAbiWave3 () =
+    let mem = Array.zeroCreate<byte> 4096
+    let bump = match createCabiBump 1024 2048 4096 with Ok b -> b | Err e -> failwith (sprintf "bump: %A" e)
+    let alloc = cabiAllocOfBump bump
+
+    // char layout: 4-byte aligned, 4 bytes wide
+    check "cabi-char-layout" (match cabiLayout CabiChar with Ok (struct (4, 4)) -> true | _ -> false)
+    // Valid Unicode scalar round-trips (incl. BMP boundaries & non-BMP emoji)
+    for (label, cp) in [ ("nul", 0u); ("ascii", 0x41u); ("bmp-max-low", 0xD7FFu); ("bmp-euro", 0x20ACu); ("bmp-min-high", 0xE000u); ("emoji", 0x1F600u); ("max", 0x10FFFFu) ] do
+        check ("cabi-char-rt-" + label) (
+            match cabiLowerChar alloc mem 4096 cp 16, cabiLiftChar mem 4096 16 with
+            | Ok (), Ok got -> got = cp | _ -> false)
+    // Reject surrogates U+D800..U+DFFF and > U+10FFFF on both lower AND lift!
+    for bad in [ 0xD800u; 0xDBFFu; 0xDC00u; 0xDFFFu; 0x110000u; 0xFFFFFFFFu ] do
+        check (sprintf "cabi-char-lower-reject-%X" bad) (
+            match cabiLowerChar alloc mem 4096 bad 16 with Err Inval -> true | _ -> false)
+        BitConverter.GetBytes(bad).CopyTo(mem, 16)
+        check (sprintf "cabi-char-lift-reject-%X" bad) (
+            match cabiLiftChar mem 4096 16 with Err Inval -> true | _ -> false)
+    check "cabi-char-unaligned-oob" (
+        match cabiLiftChar mem 4096 18, cabiLiftChar mem 4096 4094 with
+        | Err Inval, Err Fault -> true | _ -> false)
+
+    // tuple layout with mixed alignment: (u8, u32, u8, u64) -> align 8, size 24, offs [0; 4; 8; 16]
+    let tupTy = CabiTuple [| CabiU8; CabiU32; CabiU8; CabiU64 |]
+    check "cabi-tuple-layout" (
+        match cabiLayout tupTy, cabiTupleLayout [| CabiU8; CabiU32; CabiU8; CabiU64 |] with
+        | Ok (struct (8, 24)), Ok (struct (8, 24, offs)) -> offs = [| 0; 4; 8; 16 |]
+        | _ -> false)
+    let tupVal = CValTuple [| CValU8 0xAAuy; CValU32 0x12345678u; CValU8 0x55uy; CValU64 0x0102030405060708UL |]
+    check "cabi-tuple-rt" (
+        match cabiLower alloc mem 4096 tupTy tupVal 32, cabiLift mem 4096 tupTy 32 with
+        | Ok (), Ok got -> got = tupVal | _ -> false)
+    // Complex tuple: (char, string, u8, list<u16>)
+    let ctTy = CabiTuple [| CabiChar; CabiString; CabiU8; CabiList CabiU16 |]
+    let ctVal = CValTuple [| CValChar 0x1F600u; CValString "rbt-os"; CValU8 7uy; CValList [| CValU16 100; CValU16 200; CValU16 300 |] |]
+    check "cabi-tuple-complex-rt" (
+        match cabiLower alloc mem 4096 ctTy ctVal 64, cabiLift mem 4096 ctTy 64 with
+        | Ok (), Ok got -> got = ctVal | _ -> false)
+    check "cabi-tuple-errors" (
+        match cabiLayout (CabiTuple [||]),
+              cabiLower alloc mem 4096 tupTy (CValTuple [| CValU8 1uy |]) 32,
+              cabiLift mem 4096 tupTy 34,
+              cabiLift mem 4096 tupTy 4088 with
+        | Err Inval, Err Inval, Err Inval, Err Fault -> true | _ -> false)
+
+    // Nested composite: list<tuple<char, option<record>>>
+    let innerRec = CabiRecord [| { Name = "k"; Ty = CabiU32 }; { Name = "s"; Ty = CabiString } |]
+    let nestTy = CabiList (CabiTuple [| CabiChar; CabiOption innerRec |])
+    let nestVal =
+        CValList [|
+            CValTuple [| CValChar 0x41u; CValOption None |]
+            CValTuple [| CValChar 0x20ACu; CValOption (Some (CValRecord [| { Name = "k"; Value = CValU32 42u }; { Name = "s"; Value = CValString "ok" } |])) |]
+        |]
+    check "cabi-tuple-nested-rt" (
+        match cabiLower alloc mem 4096 nestTy nestVal 128, cabiLift mem 4096 nestTy 128 with
+        | Ok (), Ok got -> got = nestVal | _ -> false)
+
+    // cabiNeedsMem & cabiFlatType
+    check "cabi-needs-mem" (
+        not (cabiNeedsMem CabiChar)
+        && not (cabiNeedsMem tupTy)
+        && cabiNeedsMem CabiString
+        && cabiNeedsMem ctTy
+        && cabiNeedsMem nestTy)
+    check "cabi-flat-types" (
+        cabiFlatType CabiChar = Ok [| 0x7Fuy |]
+        && cabiFlatType CabiString = Ok [| 0x7Fuy; 0x7Fuy |]
+        && cabiFlatType (CabiList CabiU32) = Ok [| 0x7Fuy; 0x7Fuy |]
+        && cabiFlatType CabiU64 = Ok [| 0x7Euy |]
+        && cabiFlatType tupTy = Ok [| 0x7Fuy; 0x7Fuy; 0x7Fuy; 0x7Euy |]
+        && cabiFlatType (CabiFlags (Array.create 32 "f")) = Ok [| 0x7Fuy |]
+        && cabiFlatType (CabiFlags (Array.create 40 "f")) = Ok [| 0x7Fuy; 0x7Fuy |])
+
+// ============================================================================
+// 18. Wave 3: Automatic Typed `canon lift` / `canon lower` Marshaling
+// ============================================================================
+
+let testTypedCanonLiftLowerMarshaling () =
+    // Shared core module A ("service"):
+    //   memory 1..1
+    //   global[0]: mut i32 = 256 (bump cursor)
+    //   global[1]: mut i32 = 0   (post-return call counter)
+    //   exports:
+    //     "memory"
+    //     "cabi_realloc"(oldPtr, oldSize, align, newSize) -> ptr
+    //     "shout"(ptr, len) -> retptr   (allocs outBuf, copies ASCII uppercased, writes (outPtr, len) at retptr)
+    //     "shout_post"(retptr) -> ()    (increments global[1])
+    //     "post_count"() -> i32         (returns global[1])
+    //     "sum_list"(ptr, count) -> i32 (sums u32 list elements)
+    //     "make_rec"(a, ptr, len) -> retptr (writes record { count: u32, label: string } at retptr)
+    //     "echo_char"(cp) -> i32
+    let reallocBody =
+        // locals: 0=oldPtr, 1=oldSize, 2=align, 3=newSize, 4=aligned
+        codeBody [ (1, i32t) ] (cat [
+            // aligned = (global[0] + (align - 1)) & (0 - align)
+            [| 0x23uy; 0x00uy |]; opLocalGet 2; opI32Const 1; opI32Sub; opI32Add
+            opI32Const 0; opLocalGet 2; opI32Sub; [| 0x71uy |] // i32.and
+            opLocalTee 4
+            // global[0] = aligned + newSize
+            opLocalGet 3; opI32Add; [| 0x24uy; 0x00uy |]
+            // return aligned
+            opLocalGet 4
+        ])
+
+    let shoutBody =
+        // params: 0=ptr, 1=len; locals: 2=outPtr, 3=i, 4=retPtr, 5=b
+        codeBody [ (4, i32t) ] (cat [
+            // outPtr = cabi_realloc(0, 0, 1, len)
+            opI32Const 0; opI32Const 0; opI32Const 1; opLocalGet 1; opCall 0; opLocalSet 2
+            // i = 0
+            opI32Const 0; opLocalSet 3
+            // loop while i < len
+            opLoopVoid
+            opLocalGet 3; opLocalGet 1; [| 0x48uy |] // i32.lt_s
+            [| 0x04uy; 0x40uy |] // if
+            // b = mem[ptr + i]
+            opLocalGet 0; opLocalGet 3; opI32Add; [| 0x2Duy; 0x00uy; 0x00uy |] // i32.load8_u
+            opLocalTee 5
+            // if b >= 'a' (97) && b <= 'z' (122) then b = b - 32
+            opI32Const 97; [| 0x4Euy |] // i32.ge_s
+            opLocalGet 5; opI32Const 122; [| 0x4Cuy |] // i32.le_s
+            [| 0x71uy |] // i32.and
+            [| 0x04uy; 0x40uy |]
+            opLocalGet 5; opI32Const 32; opI32Sub; opLocalSet 5
+            opEnd
+            // mem[outPtr + i] = b
+            opLocalGet 2; opLocalGet 3; opI32Add; opLocalGet 5; [| 0x3Auy; 0x00uy; 0x00uy |] // i32.store8
+            // i = i + 1; br 1 (continue loop)
+            opLocalGet 3; opI32Const 1; opI32Add; opLocalSet 3
+            opBr 1
+            opEnd
+            opEnd
+            // retPtr = cabi_realloc(0, 0, 4, 8)
+            opI32Const 0; opI32Const 0; opI32Const 4; opI32Const 8; opCall 0; opLocalSet 4
+            opLocalGet 4; opLocalGet 2; opI32Store 0
+            opLocalGet 4; opLocalGet 1; opI32Store 4
+            opLocalGet 4
+        ])
+
+    let sumListBody =
+        // params: 0=ptr, 1=count; locals: 2=i, 3=acc
+        codeBody [ (2, i32t) ] (cat [
+            opI32Const 0; opLocalSet 2
+            opI32Const 0; opLocalSet 3
+            opLoopVoid
+            opLocalGet 2; opLocalGet 1; [| 0x48uy |]
+            [| 0x04uy; 0x40uy |]
+            opLocalGet 3
+            opLocalGet 0; opLocalGet 2; opI32Const 4; [| 0x6Cuy |]; opI32Add; opI32Load 0
+            opI32Add; opLocalSet 3
+            opLocalGet 2; opI32Const 1; opI32Add; opLocalSet 2
+            opBr 1
+            opEnd
+            opEnd
+            opLocalGet 3
+        ])
+
+    let makeRecBody =
+        // params: 0=a, 1=ptr, 2=len; locals: 3=retPtr
+        codeBody [ (1, i32t) ] (cat [
+            // retPtr = cabi_realloc(0, 0, 4, 12)
+            opI32Const 0; opI32Const 0; opI32Const 4; opI32Const 12; opCall 0; opLocalSet 3
+            opLocalGet 3; opLocalGet 0; opI32Store 0 // count
+            opLocalGet 3; opLocalGet 1; opI32Store 4 // label.ptr
+            opLocalGet 3; opLocalGet 2; opI32Store 8 // label.len
+            opLocalGet 3
+        ])
+
+    let svcMod =
+        cat [
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+            sec 1uy (vec [
+                funcType [ i32t; i32t; i32t; i32t ] [ i32t ] // 0: realloc
+                funcType [ i32t; i32t ] [ i32t ]             // 1: shout / sum_list
+                funcType [ i32t ] []                         // 2: shout_post
+                funcType [] [ i32t ]                         // 3: post_count
+                funcType [ i32t; i32t; i32t ] [ i32t ]       // 4: make_rec
+                funcType [ i32t ] [ i32t ]                   // 5: echo_char
+            ])
+            sec 3uy (vec [ lebU32 0u; lebU32 1u; lebU32 2u; lebU32 3u; lebU32 1u; lebU32 4u; lebU32 5u ])
+            memSec 1 1
+            sec 6uy (vec [
+                cat [ [| i32t; 0x01uy; 0x41uy |]; lebI32 256; [| 0x0Buy |] ]
+                cat [ [| i32t; 0x01uy; 0x41uy |]; lebI32 0; [| 0x0Buy |] ]
+            ])
+            sec 7uy (vec [
+                expMem "memory" 0
+                expFunc "cabi_realloc" 0
+                expFunc "shout" 1
+                expFunc "shout_post" 2
+                expFunc "post_count" 3
+                expFunc "sum_list" 4
+                expFunc "make_rec" 5
+                expFunc "echo_char" 6
+            ])
+            sec 10uy (vec [
+                reallocBody
+                shoutBody
+                codeBody [] (cat [ [| 0x23uy; 0x01uy |]; opI32Const 1; opI32Add; [| 0x24uy; 0x01uy |] ])
+                codeBody [] [| 0x23uy; 0x01uy |]
+                sumListBody
+                makeRecBody
+                codeBody [] (opLocalGet 0)
+            ])
+        ]
+
+    // Caller core module B ("client"):
+    //   imports:
+    //     "svc"::"shout"(ptr, len, retptr) -> ()
+    //     "svc"::"sum_list"(ptr, count) -> i32
+    //   memory 1..1: "wasm32" at offset 16, u32 array [5, 15, 25] at offset 64
+    //   global[0]: mut i32 = 512 (bump cursor)
+    //   exports: "memory", "cabi_realloc", "run_shout"()->i32, "run_sum"()->i32, "run_bad_ptr"()->i32, "run_bad_utf8"()->i32
+    let badUtf8Data = [| 0xFFuy; 0xFEuy |]
+    let clientMod =
+        cat [
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+            sec 1uy (vec [
+                funcType [ i32t; i32t; i32t ] []             // 0: imported shout(ptr,len,retptr)->()
+                funcType [ i32t; i32t ] [ i32t ]             // 1: imported sum_list(ptr,count)->i32
+                funcType [ i32t; i32t; i32t; i32t ] [ i32t ] // 2: realloc
+                funcType [] [ i32t ]                         // 3: run_*
+            ])
+            sec 2uy (vec [
+                impFunc "svc" "shout" 0
+                impFunc "svc" "sum_list" 1
+            ])
+            sec 3uy (vec [ lebU32 2u; lebU32 3u; lebU32 3u; lebU32 3u; lebU32 3u ])
+            memSec 1 1
+            sec 6uy (vec [ cat [ [| i32t; 0x01uy; 0x41uy |]; lebI32 512; [| 0x0Buy |] ] ])
+            sec 7uy (vec [
+                expMem "memory" 0
+                expFunc "cabi_realloc" 2
+                expFunc "run_shout" 3
+                expFunc "run_sum" 4
+                expFunc "run_bad_ptr" 5
+                expFunc "run_bad_utf8" 6
+            ])
+            sec 10uy (vec [
+                // cabi_realloc (func 2)
+                codeBody [ (1, i32t) ] (cat [
+                    [| 0x23uy; 0x00uy |]; opLocalGet 2; opI32Const 1; opI32Sub; opI32Add
+                    opI32Const 0; opLocalGet 2; opI32Sub; [| 0x71uy |]
+                    opLocalTee 4
+                    opLocalGet 3; opI32Add; [| 0x24uy; 0x00uy |]
+                    opLocalGet 4
+                ])
+                // run_shout: calls svc::shout(16, 6, 128), reads outPtr=i32[128], packs first+last+len = (b0<<16)|(b5<<8)|len
+                codeBody [ (2, i32t) ] (cat [
+                    opI32Const 16; opI32Const 6; opI32Const 128; opCall 0
+                    opI32Const 128; opI32Load 0; opLocalSet 0
+                    opI32Const 128; opI32Load 4; opLocalSet 1
+                    opLocalGet 0; [| 0x2Duy; 0x00uy; 0x00uy |]; opI32Const 16; [| 0x74uy |] // 'W' << 16
+                    opLocalGet 0; opI32Const 5; opI32Add; [| 0x2Duy; 0x00uy; 0x00uy |]; opI32Const 8; [| 0x74uy |] // '2' << 8
+                    [| 0x72uy |]
+                    opLocalGet 1
+                    [| 0x72uy |]
+                ])
+                // run_sum: calls svc::sum_list(64, 3) -> 45
+                codeBody [] (cat [ opI32Const 64; opI32Const 3; opCall 1 ])
+                // run_bad_ptr: calls svc::shout(65534, 16, 128) -> Fault!
+                codeBody [] (cat [ opI32Const 65534; opI32Const 16; opI32Const 128; opCall 0; opI32Const 0 ])
+                // run_bad_utf8: calls svc::shout(96, 2, 128) -> Inval!
+                codeBody [] (cat [ opI32Const 96; opI32Const 2; opI32Const 128; opCall 0; opI32Const 0 ])
+            ])
+            sec 11uy (vec [
+                dataSeg 16 (encUtf8 "wasm32")
+                dataSeg 64 (cat [ BitConverter.GetBytes(5u); BitConverter.GetBytes(15u); BitConverter.GetBytes(25u) ])
+                dataSeg 96 badUtf8Data
+            ])
+        ]
+
+    // Component wiring svcMod + clientMod with typed canon lift/lower + post-return!
+    let typedComp =
+        buildComponent [
+            // Component types:
+            //   0: func(s: string) -> string
+            //   1: list<u32>
+            //   2: func(xs: list<u32>) -> u32
+            //   3: record { count: u32, label: string }
+            //   4: func(a: u32, s: string) -> record
+            //   5: func(c: char) -> char
+            //   6: func() -> u32
+            compTypeSec [
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "s"; [| 0x73uy; 0x00uy; 0x73uy |] ]
+                [| 0x70uy; 0x7Auy |]
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "xs"; lebI32 1; [| 0x00uy; 0x7Auy |] ]
+                cat [ [| 0x72uy; 0x02uy |]; wasmName "count"; [| 0x7Auy |]; wasmName "label"; [| 0x73uy |] ]
+                cat [ [| 0x40uy; 0x02uy |]; wasmName "a"; [| 0x7Auy |]; wasmName "s"; [| 0x73uy; 0x00uy |]; lebI32 3 ]
+                cat [ [| 0x40uy; 0x01uy |]; wasmName "c"; [| 0x74uy; 0x00uy; 0x74uy |] ]
+                [| 0x40uy; 0x00uy; 0x00uy; 0x7Auy |]
+            ]
+            // core:module 0 = svcMod, core:module 1 = clientMod
+            compCoreModSec svcMod
+            compCoreModSec clientMod
+            // core:instance 0 = instantiate svcMod
+            compCoreInstSec [ compCoreInstInstantiate 0 [] ]
+            // core aliases from svcMod:
+            //   mem[0]  = memory
+            //   func[0] = cabi_realloc
+            //   func[1] = shout
+            //   func[2] = shout_post
+            //   func[3] = post_count
+            //   func[4] = sum_list
+            //   func[5] = make_rec
+            //   func[6] = echo_char
+            compAliasSec [
+                compAliasCoreExport 0x02uy 0 "memory"
+                compAliasCoreExport 0x00uy 0 "cabi_realloc"
+                compAliasCoreExport 0x00uy 0 "shout"
+                compAliasCoreExport 0x00uy 0 "shout_post"
+                compAliasCoreExport 0x00uy 0 "post_count"
+                compAliasCoreExport 0x00uy 0 "sum_list"
+                compAliasCoreExport 0x00uy 0 "make_rec"
+                compAliasCoreExport 0x00uy 0 "echo_char"
+            ]
+            // canon lifts on svcMod:
+            //   compFunc[0] = lift shout [memory 0, realloc 0, post-return 2] type 0
+            //   compFunc[1] = lift post_count [] type 6
+            //   compFunc[2] = lift sum_list [memory 0, realloc 0] type 2
+            //   compFunc[3] = lift make_rec [memory 0, realloc 0] type 4
+            //   compFunc[4] = lift echo_char [] type 5
+            compCanonSec [
+                compCanonLift 1 [ compCanonOptMem 0; compCanonOptRealloc 0; compCanonOptPostRet 2 ] 0
+                compCanonLift 3 [] 6
+                compCanonLift 4 [ compCanonOptMem 0; compCanonOptRealloc 0 ] 2
+                compCanonLift 5 [ compCanonOptMem 0; compCanonOptRealloc 0 ] 4
+                compCanonLift 6 [] 5
+            ]
+            // Build dummy client instance? Wait: client needs lowered shout/sum_list
+            // using CLIENT's own memory & cabi_realloc! We can instantiate a helper
+            // allocator core instance OR pass client's exported memory? In Component Model
+            // core:instance 1 instantiates clientMod with lowered imports that reference
+            // a memory/realloc from a previously-instantiated instance (coreInst[0] here
+            // models a separate caller memory/realloc host-shim module!).
+            // Instantiate a second independent copy of svcMod's allocator? Even cleaner:
+            // instantiate clientMod via an independent memory/realloc core module first!
+            // coreMod 2: caller memory/realloc shim with initial data + read_res() -> 128
+            compCoreModSec (buildWasm
+                [ funcType [ i32t; i32t; i32t; i32t ] [ i32t ]; funcType [] [ i32t ] ]
+                []
+                [ 0; 1 ] 1 1
+                [ expMem "memory" 0; expFunc "cabi_realloc" 0; expFunc "read_res" 1 ]
+                [ codeBody [ (1, i32t) ] (cat [
+                    opI32Const 0; opI32Load 0
+                    opLocalGet 2; opI32Const 1; opI32Sub; opI32Add
+                    opI32Const 0; opLocalGet 2; opI32Sub; [| 0x71uy |]
+                    opLocalTee 4
+                    opI32Const 0; opLocalGet 4; opLocalGet 3; opI32Add; opI32Store 0
+                    opLocalGet 4
+                  ])
+                  codeBody [] (opI32Const 128) ]
+                [ dataSeg 0 (BitConverter.GetBytes(256u)); dataSeg 16 (encUtf8 "wasm32"); dataSeg 64 (cat [ BitConverter.GetBytes(5u); BitConverter.GetBytes(15u); BitConverter.GetBytes(25u) ]); dataSeg 96 badUtf8Data ])
+            // core:instance 1 = instantiate callerMemMod (coreMod 2)
+            compCoreInstSec [ compCoreInstInstantiate 2 [] ]
+            // mem[1] = caller memory, func[7] = caller cabi_realloc, func[8] = read_res
+            compAliasSec [
+                compAliasCoreExport 0x02uy 1 "memory"
+                compAliasCoreExport 0x00uy 1 "cabi_realloc"
+                compAliasCoreExport 0x00uy 1 "read_res"
+            ]
+            // Lower compFunc[0] (shout) and compFunc[2] (sum_list) using caller mem[1] & realloc func[7]!
+            //   func[9] = lower shout [memory 1, realloc 7]
+            //   func[10] = lower sum_list [memory 1]
+            //   compFunc[5] = lift read_res [memory 1] type 7 (func() -> string)
+            compTypeSec [ [| 0x40uy; 0x00uy; 0x00uy; 0x73uy |] ]
+            compCanonSec [
+                compCanonLower 0 [ compCanonOptMem 1; compCanonOptRealloc 7 ]
+                compCanonLower 2 [ compCanonOptMem 1 ]
+                compCanonLift 8 [ compCanonOptMem 1 ] 7
+            ]
+            // core:instance 2 = from-exports { "shout": func[9], "sum_list": func[10] }
+            compCoreInstSec [ compCoreInstFromExports [ ("shout", 0x00uy, 9); ("sum_list", 0x00uy, 10) ] ]
+            // Instantiate clientMod (coreMod 1) wired to coreInst[2]!
+            compCoreInstSec [ compCoreInstInstantiate 1 [ ("svc", 2) ] ]
+            compAliasSec [
+                compAliasCoreExport 0x00uy 3 "run_shout"
+                compAliasCoreExport 0x00uy 3 "run_sum"
+                compAliasCoreExport 0x00uy 3 "run_bad_ptr"
+                compAliasCoreExport 0x00uy 3 "run_bad_utf8"
+            ]
+            compCanonSec [
+                compCanonLift 11 [] 6
+                compCanonLift 12 [] 6
+                compCanonLift 13 [] 6
+                compCanonLift 14 [] 6
+            ]
+            compExportSec [
+                compExport false "shout" 0x01uy 0
+                compExport false "post-count" 0x01uy 1
+                compExport false "sum-list" 0x01uy 2
+                compExport false "make-rec" 0x01uy 3
+                compExport false "echo-char" 0x01uy 4
+                compExport false "read-caller-res" 0x01uy 5
+                compExport false "bridge-shout" 0x01uy 6
+                compExport false "bridge-sum" 0x01uy 7
+                compExport false "bridge-bad-ptr" 0x01uy 8
+                compExport false "bridge-bad-utf8" 0x01uy 9
+            ]
+        ]
+
+    let host = createHost emptyCapabilities
+    match instantiateComponent host typedComp 100000 2 with
+    | Err e ->
+        printfn "typedComp instantiate err: %A" e
+        check "typed-comp-inst-ok" false
+    | Ok lc ->
+        // Direct host <-> guest typed canon lift calls!
+        check "typed-shout-string" (
+            match callComponentExportTyped lc "shout" [| CValString "hello world" |] 50000 with
+            | Ok (Some (CValString "HELLO WORLD")) -> true | _ -> false)
+        check "typed-post-return-ran" (
+            match callComponentExportTyped lc "post-count" [||] 10000 with
+            | Ok (Some (CValU32 1u)) -> true | _ -> false)
+        check "typed-shout-lone-surrogate-reject" (
+            let bad = string (char 0xD800)
+            match callComponentExportTyped lc "shout" [| CValString bad |] 10000 with
+            | Err Inval -> true | _ -> false)
+        check "typed-sum-list" (
+            let xs = CValList [| CValU32 10u; CValU32 20u; CValU32 30u; CValU32 40u |]
+            match callComponentExportTyped lc "sum-list" [| xs |] 50000 with
+            | Ok (Some (CValU32 100u)) -> true | _ -> false)
+        check "typed-sum-list-empty" (
+            match callComponentExportTyped lc "sum-list" [| CValList [||] |] 10000 with
+            | Ok (Some (CValU32 0u)) -> true | _ -> false)
+        check "typed-make-rec" (
+            match callComponentExportTyped lc "make-rec" [| CValU32 7u; CValString "rbt" |] 50000 with
+            | Ok (Some (CValRecord fs)) ->
+                fs.Length = 2
+                && fs.[0].Name = "count" && fs.[0].Value = CValU32 7u
+                && fs.[1].Name = "label" && fs.[1].Value = CValString "rbt"
+            | _ -> false)
+        check "typed-echo-char-ok" (
+            match callComponentExportTyped lc "echo-char" [| CValChar 0x1F600u |] 10000 with
+            | Ok (Some (CValChar 0x1F600u)) -> true | _ -> false)
+        check "typed-echo-char-surrogate-reject" (
+            match callComponentExportTyped lc "echo-char" [| CValChar 0xD800u |] 10000 with
+            | Err Inval -> true | _ -> false)
+        check "typed-echo-char-oor-reject" (
+            match callComponentExportTyped lc "echo-char" [| CValChar 0x110000u |] 10000 with
+            | Err Inval -> true | _ -> false)
+
+        // Cross-module typed canon lower -> canon lift bridge!
+        // Note: bridge-shout calls svc::shout(16, 6, 128) on callerMemMod's memory ("wasm32")
+        // and runs svcMod's post-return hook (post_count goes 1 -> 2)!
+        check "typed-bridge-sum-list" (
+            match callComponentExportTyped lc "bridge-sum" [||] 50000 with
+            | Ok (Some (CValU32 45u)) -> true | _ -> false)
+        check "typed-bridge-bad-ptr-fault" (
+            match callComponentExportTyped lc "bridge-bad-ptr" [||] 50000 with
+            | Err Fault -> true | _ -> false)
+        check "typed-bridge-bad-utf8-inval" (
+            match callComponentExportTyped lc "bridge-bad-utf8" [||] 50000 with
+            | Err Inval -> true | _ -> false)
+        check "typed-bridge-shout-post-return" (
+            let preCount = match callComponentExportTyped lc "post-count" [||] 10000 with Ok (Some (CValU32 c)) -> c | _ -> 999u
+            let _ = callComponentExportTyped lc "bridge-shout" [||] 50000
+            let postCount = match callComponentExportTyped lc "post-count" [||] 10000 with Ok (Some (CValU32 c)) -> c | _ -> 0u
+            let gotStr = match callComponentExportTyped lc "read-caller-res" [||] 10000 with Ok (Some (CValString s)) -> s | _ -> ""
+            postCount = preCount + 1u && gotStr = "WASM32")
+
+    // Clean Err on missing CanonMemory / missing CanonRealloc / wrong realloc sig!
+    let makeMissingOptsComp (opts: byte[] list) (resIsString: bool) (lowerOpts: byte[] list option) =
+        let retTag = if resIsString then 0x73uy else 0x7Auy
+        let parts = ResizeArray<byte * byte[]>()
+        parts.Add(compTypeSec [ cat [ [| 0x40uy; 0x01uy |]; wasmName "s"; [| 0x73uy; 0x00uy; retTag |] ] ])
+        parts.Add(compCoreModSec svcMod)
+        parts.Add(compCoreInstSec [ compCoreInstInstantiate 0 [] ])
+        parts.Add(compAliasSec [
+            compAliasCoreExport 0x02uy 0 "memory"
+            compAliasCoreExport 0x00uy 0 "cabi_realloc"
+            compAliasCoreExport 0x00uy 0 "shout"
+            compAliasCoreExport 0x00uy 0 "sum_list"
+        ])
+        parts.Add(compCanonSec [ compCanonLift (if resIsString then 1 else 4) opts 0 ])
+        match lowerOpts with
+        | Some lo -> parts.Add(compCanonSec [ compCanonLower 0 lo ])
+        | None -> ()
+        buildComponent (Seq.toList parts)
+
+    check "typed-missing-lift-mem-reject" (
+        match instantiateComponent host (makeMissingOptsComp [] false None) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "typed-missing-lift-realloc-reject" (
+        match instantiateComponent host (makeMissingOptsComp [ compCanonOptMem 0 ] false None) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "typed-missing-lower-mem-reject" (
+        match instantiateComponent host (makeMissingOptsComp [ compCanonOptMem 0; compCanonOptRealloc 0 ] true (Some [])) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "typed-missing-lower-realloc-reject" (
+        match instantiateComponent host (makeMissingOptsComp [ compCanonOptMem 0; compCanonOptRealloc 0 ] true (Some [ compCanonOptMem 0 ])) 10000 1 with
+        | Err Inval -> true | _ -> false)
+    check "typed-bad-realloc-sig-reject" (
+        // coreFunc[1] is shout (2 params), NOT cabi_realloc (4 params)!
+        match instantiateComponent host (makeMissingOptsComp [ compCanonOptMem 0; compCanonOptRealloc 1 ] true None) 10000 1 with
+        | Err Inval -> true | _ -> false)
+
+// ============================================================================
+// 19. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -1635,6 +2397,9 @@ testCanonicalAbi ()
 testIoPollAndStreams ()
 testMultiModuleComponentLinking ()
 testCanonicalAbiWave2 ()
+testNestedComponentExecution ()
+testCanonicalAbiWave3 ()
+testTypedCanonLiftLowerMarshaling ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
