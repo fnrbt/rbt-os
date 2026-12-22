@@ -181,27 +181,11 @@ let adWaitVblank (p: int) =
 let adHdmiClocks : int[] =
     [| 25175; 25200; 27000; 27027; 54000; 54054; 74176; 74250;
        148352; 148500; 296703; 297000; 593407; 594000 |]
-let adHdmiClockIdx (clk: int) =
-    let mutable r = 1
-    let mutable i = 0
-    while i < 14 do
-        if adHdmiClocks.[i] = clk then r <- i
-        i <- i + 1
-    r
+let adHdmiClockIdx (clk: int) = IntelScanout.hdmiAudioClockIdx clk
 
 // audio_config_hdmi_get_n, 24 bpp table: only 297/594 MHz TMDS (and the
 // /1.001 rates) have fixed N; everything else uses automatic N (0).
-let adHdmiN (rate: int) (tmds: int) =
-    if rate = 48000 then
-        if tmds = 296703 then 5824 elif tmds = 297000 then 5120
-        elif tmds = 593407 then 5824 elif tmds = 594000 then 6144 else 0
-    elif rate = 44100 then
-        if tmds = 296703 then 4459 elif tmds = 297000 then 4704
-        elif tmds = 593407 then 8918 elif tmds = 594000 then 9408 else 0
-    elif rate = 32000 then
-        if tmds = 296703 then 5824 elif tmds = 297000 then 3072
-        elif tmds = 593407 then 5824 elif tmds = 594000 then 3072 else 0
-    else 0
+let adHdmiN (rate: int) (tmds: int) = IntelScanout.hdmiAudioN rate tmds
 
 // hsw_audio_config_update
 let private adConfigUpdate (a: DisplayAudio) (s: int) (t: int) =
@@ -209,12 +193,8 @@ let private adConfigUpdate (a: DisplayAudio) (s: int) (t: int) =
         // DP: time stamps, hardware Maud/Naud
         mdRmw (regAudCfg t) (audCfgNValueIndex ||| audCfgPixClkMask ||| audCfgNMask ||| audCfgNProgEnable) audCfgNValueIndex
     else
-        let mutable v = intelRd ((regAudCfg t) * 1<regoff>)
-        v <- v &&& ~~~(audCfgNValueIndex ||| audCfgPixClkMask ||| audCfgNProgEnable)
-        v <- v ||| ((adHdmiClockIdx a.Clocks.[t]) <<< 16)
-        let n = adHdmiN a.Rates.[t] a.Tmds.[t]
-        if n <> 0 then
-            v <- (v &&& ~~~audCfgNMask) ||| ((n >>> 12) <<< 20) ||| ((n &&& 0xFFF) <<< 4) ||| audCfgNProgEnable
+        let cur = intelRd ((regAudCfg t) * 1<regoff>)
+        let v = IntelScanout.hdmiAudioCfgVal cur a.Clocks.[t] a.Rates.[t] a.Tmds.[t]
         intelWr ((regAudCfg t) * 1<regoff>) v
         mdRmw (regAudMCts t) (audMCtsProgEnable ||| audMCtsValueIndex) 0
 
@@ -226,13 +206,15 @@ let private adNotify (a: DisplayAudio) (port: int) =
 // AUD_TS_CDCLK M/N on display 13+.
 let private adInitOnce (a: DisplayAudio) =
     if not a.Initialized then
-        a.Initialized <- true
         let ver = (mdI ()).DisplayVer
-        let saved = if ver >= 12 then audFreqGen12 else intelRd (regAudFreqCntrl * 1<regoff>)
-        a.FreqCntrl <- IntelScanout.audioFreqCntrlVal ver saved
-        if ver >= 13 && mdCdclk > 0 then
-            intelWr (regAudTsCdclkN * 1<regoff>) (mdCdclk * 60 / 24000)
-            intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
+        let pwrCtl = if ver >= 12 then 0 else intelRd (regPwrCtl * 1<regoff>)
+        if IntelScanout.audioFreqCntrlShouldCapture ver pwrCtl (mdI ()).PowerWells then
+            a.Initialized <- true
+            let saved = if ver >= 12 then audFreqGen12 else intelRd (regAudFreqCntrl * 1<regoff>)
+            a.FreqCntrl <- IntelScanout.audioFreqCntrlVal ver saved
+            if ver >= 13 && mdCdclk > 0 then
+                intelWr (regAudTsCdclkN * 1<regoff>) (mdCdclk * 60 / 24000)
+                intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
 
 // hsw_audio_codec_enable + intel_audio_codec_enable for output slot s on
 // pipe/transcoder p.  clk = pixel clock (kHz).

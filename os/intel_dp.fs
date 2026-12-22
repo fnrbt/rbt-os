@@ -22,7 +22,10 @@ let moIsTc (s: int) = if (mdPt s).Tc >= 0 then 1 else 0
 let moTc (s: int) = (mdPt s).Tc
 // SDE (PCH) hotplug bit.  (Type-C DP-alt / TBT: north DE HPD, intel_hpd.)
 let moHpdBit (s: int) = (mdPt s).SdeBit
-let moPin (s: int) = (mdPt s).GmbusPin
+let moPin (s: int) =
+    if mdPchIsCnp = 1 && (mdI ()).DisplayVer < 10 then
+        IntelScanout.sklGmbusPin true (moPort s)
+    else (mdPt s).GmbusPin
 
 // Per-slot state.
 let moKind : int[] = Array.zeroCreate 8        // 0 none, 1 DP, 2 HDMI, 3 DVI, 4 eDP
@@ -82,6 +85,9 @@ let mdReadDpcd (s: int) =
     moDpcdRev.[s] <- mdRx.[1]
     let bw = mdRx.[2]
     moMaxLanes.[s] <- gpuMax 1 (mdRx.[3] &&& 0x1F)
+    if (mdI ()).DisplayVer < 11 && port = 0 then
+        let aCtl = intelRd (0x64000 * 1<regoff>)
+        moMaxLanes.[s] <- gpuMin moMaxLanes.[s] (IntelScanout.sklDdiAPortMaxLanes (mdI ()).DisplayVer port aCtl)
     if moIsTc s = 1 then moMaxLanes.[s] <- gpuMin moMaxLanes.[s] tcLanes.[moTc s]
     moTps3.[s] <- (mdRx.[3] >>> 6) &&& 1
     moTps4.[s] <- (mdRx.[4] >>> 7) &&& 1

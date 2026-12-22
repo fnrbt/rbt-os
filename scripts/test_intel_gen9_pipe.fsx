@@ -192,6 +192,32 @@ check 0x1234 (audioFreqCntrlVal 9 0x1234)
 check audFreqGen12Val (audioFreqCntrlVal 12 0x1234)
 check false (audioHasPinBufCtl 9)
 check true (audioHasPinBufCtl 12)
+// Wave 8: CNP/CMP PCH rawclk & GMBUS pins, DDI_A_4_LANES max-lanes & iboost mirror, Gen9 HDMI audio N/CTS.
+check true (checkGen9Wave8 pipeBank)
+check true (pchIsCnp 0xA305)
+check true (pchIsCnp 0x9D84)
+check true (pchIsCnp 0x0284)
+check true (pchIsCnp 0x0685)
+check false (pchIsCnp 0xA381) // CMP-V is PCH_SPT compatible
+check false (pchIsCnp 0xA14E)
+check ((19 <<< 16) ||| (4 <<< 26)) (rawclkFreqValPch 9 true false false)
+check (24 <<< 16) (rawclkFreqValPch 9 true false true)
+check 24 (rawclkFreqValPch 9 false false false)
+check 1 (sklGmbusPin true 1)
+check 5 (sklGmbusPin false 1)
+check 4 (sklDdiAPortMaxLanes 9 0 0x80000012)
+check 2 (sklDdiAPortMaxLanes 9 0 0x80000002)
+check 10 (hdmiAudioClockIdx 296703)
+check 11 (hdmiAudioClockIdx 297000)
+check 5824 (hdmiAudioN 48000 296703)
+check 5120 (hdmiAudioN 48000 297000)
+check 4459 (hdmiAudioN 44100 296703)
+check 4704 (hdmiAudioN 44100 297000)
+check 5824 (hdmiAudioN 32000 296703)
+check 3072 (hdmiAudioN 32000 297000)
+check 0 (hdmiAudioN 48000 148500)
+check false (audioFreqCntrlShouldCapture 9 0x00000001 3)
+check true (audioFreqCntrlShouldCapture 9 0x00000005 3)
 // Wave 5: CFL/WHL/CML ULT/ULX/H/S PCI IDs map to the right KBL DP DDI_BUF_TRANS tables.
 for did, expectSku, expectT2Lv7 in
     [ 0x3EA0, 1, 0x4F   // WHL-U GT2
@@ -229,7 +255,7 @@ for sku in 0..2 do
         let b = sklDdiBufTransEntryFor true sku 0 1 lv
         if a <> b then diffs <- diffs + 1
     if diffs = 0 then failwithf "expected KBL vs SKL DP diffs for sku %d" sku
-printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK WA#1183 & rollback, 8.64 GHz VCO decode, TRANSCODER_EDP dispatch, DP_TP_CTL/STATUS & DDI_BUF_CTL dispatch, Gen9 cold-start/HDMI/DDI_A_4_LANES/audio guards, CFL/WHL/CML SKUs, SKL/KBL DDI_BUF_TRANS, dual/triple-pipe modeset, routes, MST rejection, lane faults and HPD debounce"
+printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK WA#1183 & rollback, 8.64 GHz VCO decode, TRANSCODER_EDP dispatch, DP_TP_CTL/STATUS & DDI_BUF_CTL dispatch, Gen9 cold-start/HDMI/DDI_A_4_LANES/audio guards, Wave 8 CNP/CMP PCH rawclk+GMBUS, DDI_A_4_LANES max-lanes+iboost mirror, HDMI audio N/CTS+AUD_CFG+AUD_FREQ_CNTRL capture gating, CFL/WHL/CML SKUs, SKL/KBL DDI_BUF_TRANS, dual/triple-pipe modeset, routes, MST rejection, lane faults and HPD debounce"
 
 if fsi.CommandLineArgs.Length > 1 then
     let mutable mn = 0
