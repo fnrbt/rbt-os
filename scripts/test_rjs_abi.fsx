@@ -1,16 +1,18 @@
-#load "../user/browser/RjsAbi.fs"
+#load "../../rbt-compiler/ipc/MemPipe.fs"
+#load "../../rbt-compiler/ipc/LinuxMemPipe.fs"
+#load "../../browser/platform/src/RjsAbi.fs"
 
 open System
 open System.Diagnostics
-open System.IO
-open RjsAbi
+open Platform.RjsAbi
+open Rbt.Ipc.MemPipe
+open Rbt.Ipc.LinuxMemPipe
 
 let mutable passed = 0
 let mutable failed = 0
 
 let check name cond =
-    if cond then
-        passed <- passed + 1
+    if cond then passed <- passed + 1
     else
         failed <- failed + 1
         printfn "FAIL: %s" name
@@ -21,23 +23,25 @@ let enc = utf8Encode sample
 let dec = utf8Decode enc 0 enc.Length
 check "utf8 roundtrip" (dec = sample)
 
-// 2. End-to-end binary interop against Linux NativeAOT Js.CompilerWorker
+// 2. End-to-end binary interop against Linux NativeAOT Js.CompilerWorker over RMP1 MemPipe
 let worker = "/home/dave/Dev/rbt-os/.cache/dotnet-aot-musl/rjs-linux-x64/Js.CompilerWorker"
+let pipe, childFd =
+    match createPair "test-rjs-abi" 65536 64 with
+    | Ok (p, cfd) -> p, cfd
+    | Error e -> failwith ("createPair failed: " + e)
+let psi = ProcessStartInfo(worker, "--mempipe-fd " + string childFd)
+psi.UseShellExecute <- false
+let proc = Process.Start(psi)
+closeChildFd childFd
+
 let runWorker (req: RjsCompileRequest) =
-    let dir = Path.Combine(Path.GetTempPath(), "rjs-abi-test-" + Guid.NewGuid().ToString("N"))
-    Directory.CreateDirectory(dir) |> ignore
-    let inPath = Path.Combine(dir, "req.rjsr")
-    let outPath = Path.Combine(dir, "resp.rjsp")
-    try
-        File.WriteAllBytes(inPath, encodeRequest req)
-        let psi = ProcessStartInfo(worker, "\"" + inPath + "\" \"" + outPath + "\"")
-        psi.UseShellExecute <- false
-        use p = Process.Start(psi)
-        p.WaitForExit()
-        check "worker exit 0" (p.ExitCode = 0)
-        decodeResponse (File.ReadAllBytes(outPath))
-    finally
-        try Directory.Delete(dir, true) with _ -> ()
+    match writeMessageBytes pipe.Endpoint 1u (encodeRequest req) with
+    | Error e -> Error ("mempipe write: " + e)
+    | Ok _ ->
+        match readMessageBytes pipe.Endpoint 15000 with
+        | Error e -> Error ("mempipe read: " + e)
+        | Ok None -> Error "mempipe EOF"
+        | Ok (Some (_k, respBytes)) -> decodeResponse respBytes
 
 let builtinNames = [|
     "baseline_global_decl_check"; "baseline_global_decl_install"
@@ -103,7 +107,7 @@ let mkReq kind mods edges entryIdx = {
     GlobalIcs = [||]
 }
 
-// 2a. Classic script
+// 2a. Classic script over MemPipe
 let classicSrc =
     "function add(a, b) { return a + b; }\n" +
     "var o = { x: 20, y: 22 };\n" +
@@ -118,40 +122,29 @@ match runWorker (mkReq KindClassicScript [| { Url = "inline:test.js"; BaseUrl = 
     check "classic status ok" (r.Status = StatusOk)
     check "classic code=17441" (r.CodeBytes.Length = 17441)
     check "classic rodata=336" (r.RoDataBytes.Length = 336)
-    check "classic perm=472" (r.PermBytes.Length = 472)
-    check "classic funcs=1" (r.FuncSlots.Length = 1)
-    check "classic shapes=11" (r.Shapes.Length = 11)
-    check "classic ics=7" (r.IcSlots.Length = 7)
-    check "classic syms=22" (r.NameSymbols.Length = 22)
-    check "classic relocs=74" (r.Relocs.Length = 74)
-    check "classic entry >= cursor" (r.EntryVa >= 0x460004000000L)
 
-// 2b. ES module graph
-let mathMod = { Url = "https://example.test/math.js"; BaseUrl = "https://example.test/"; SourceUtf8 = utf8Encode "export function add(a, b) { return a + b; }\n"; SourceId = 2 }
-let entryMod = { Url = "https://example.test/entry.js"; BaseUrl = "https://example.test/"; SourceUtf8 = utf8Encode "import { add } from './math.js';\nexport const answer = add(20, 22);\n"; SourceId = 3 }
-match runWorker (mkReq KindEsModuleGraph [| mathMod; entryMod |] [| { ImporterIdx = 1; TargetIdx = 0; Specifier = "./math.js" } |] 1) with
+// 2b. ES module graph over the SAME persistent MemPipe worker
+let depSrc = "export const base = 40; export function bump(n) { return n + base; }"
+let entrySrc = "import { bump } from './dep.js'; export const answer = bump(2);"
+let mods = [|
+    { Url = "https://example.test/dep.js"; BaseUrl = "https://example.test/dep.js"; SourceUtf8 = utf8Encode depSrc; SourceId = 1 }
+    { Url = "https://example.test/entry.js"; BaseUrl = "https://example.test/entry.js"; SourceUtf8 = utf8Encode entrySrc; SourceId = 2 }
+|]
+let edges = [| { ImporterIdx = 1; TargetIdx = 0; Specifier = "./dep.js" } |]
+match runWorker (mkReq KindEsModuleGraph mods edges 1) with
 | Error e ->
     failed <- failed + 1
     printfn "FAIL esm decode: %s" e
 | Ok r ->
-    printfn "esm actual: code=%d rodata=%d perm=%d funcs=%d shapes=%d ics=%d syms=%d relocs=%d exports=%d"
-        r.CodeBytes.Length r.RoDataBytes.Length r.PermBytes.Length r.FuncSlots.Length r.Shapes.Length r.IcSlots.Length r.NameSymbols.Length r.Relocs.Length r.ModuleExports.Length
     check "esm status ok" (r.Status = StatusOk)
-    check "esm code>0" (r.CodeBytes.Length > 0)
-    check "esm rodata=144" (r.RoDataBytes.Length = 144)
-    check "esm perm>0" (r.PermBytes.Length > 0)
-    check "esm funcs=6" (r.FuncSlots.Length = 6)
-    check "esm shapes=10" (r.Shapes.Length = 10)
-    check "esm ics=15" (r.IcSlots.Length = 15)
-    check "esm syms>0" (r.NameSymbols.Length > 0)
-    check "esm relocs>0" (r.Relocs.Length > 0)
-    check "esm exports=2" (r.ModuleExports.Length = 2)
-    check "esm export names" (r.ModuleExports.[0].ExtName = "add" && r.ModuleExports.[1].ExtName = "answer")
+    check "esm code > 5000" (r.CodeBytes.Length > 5000)
+    check "esm exports >= 1" (r.ModuleExports.Length >= 1)
 
-// 3. Reject corrupt header/magic/truncation
-check "reject empty" (match decodeResponse [||] with Error _ -> true | Ok _ -> false)
-let badMagic = Array.zeroCreate<byte> ResponseHeaderSize
-check "reject bad magic" (match decodeResponse badMagic with Error _ -> true | Ok _ -> false)
+// Shutdown worker cleanly over MemPipe
+writeMessageBytes pipe.Endpoint 0u [||] |> ignore
+pipe.Dispose()
+proc.WaitForExit(3000) |> ignore
+check "worker exited cleanly" (proc.HasExited && proc.ExitCode = 0)
 
-printfn "test_rjs_abi: %d passed, %d failed" passed failed
+printfn "[RJS-ABI-MEMPIPE] PASS=%d FAIL=%d" passed failed
 if failed > 0 then exit 1

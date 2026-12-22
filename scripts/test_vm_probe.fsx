@@ -1,6 +1,8 @@
 #load "../../rbt-compiler/stdlib/Trig.fs"
 #load "../os/um_sandbox.fs"
 #load "../user/browser/VmProbe.fs"
+#load "../../browser/platform/src/RjsAbi.fs"
+#load "../../browser/platform/src/VmDocumentSession.fs"
 #load "../user/browser/BrowserVmSlots.fs"
 
 open System
@@ -236,7 +238,7 @@ check "builder byte after abort returns 0" (builderByte bld b3 1 = 0)
 let logs = ResizeArray<string>()
 let mutable nowValue = 123456L
 let st = createRunState (Encoding.UTF8.GetBytes("input-payload")) (fun () -> nowValue) (fun s -> logs.Add s)
-BrowserVmSlots.attach st None None None
+BrowserVmSlots.attach st None None None None
 
 // browser_engine_query: returns a real reply buffer handle
 let qZeroH = int (dispatchSlot st "browser_engine_query" 0L 0L 0L 0L 0L 0L)
@@ -307,7 +309,7 @@ let writeGuestString (relOff: int) (s: string) =
     if sb.Length > 0 then Array.blit sb 0 guestMem (relOff + 4) sb.Length
 
 let stMem = createRunStateWithGuestMem (Encoding.UTF8.GetBytes("input-payload")) (fun () -> nowValue) (fun s -> logs.Add s) mockReadGuest mockWriteGuest
-BrowserVmSlots.attach stMem None None None
+BrowserVmSlots.attach stMem None None None None
 
 // browser_buffer_copy_bytes: full/partial/offset/alias/invalid block/null/oob
 writeGuestBytesBlock 0x00 13uy 1uy 5 [||]
@@ -394,7 +396,7 @@ check "lastKeys order is 21..30" (last10.[0] = "unknown_slot_21" && last10.[9] =
 
 // Multi-call bufferSetInput + browser_engine_query reply handles
 let stQ = createRunState [| 0xAAuy |] (fun () -> 0L) (fun _ -> ())
-BrowserVmSlots.attach stQ None None None
+BrowserVmSlots.attach stQ None None None None
 bufferSetInput stQ.Buffers [| 1uy; 2uy; 3uy; 4uy |]
 check "bufferSetInput updates handle 1 length" (bufferLength stQ.Buffers 1 = 4)
 check "bufferSetInput updates alias 0x0FFFFF01" (bufferU8 stQ.Buffers inputAliasHandle 2 = 3)

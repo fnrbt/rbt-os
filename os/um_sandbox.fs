@@ -1588,6 +1588,36 @@ let writeGuest (sb: Sandbox) (userVa: int64) (src: byte[]) (srcOff: int) (len: i
                 copied <- copied + chunk
             Ok ()
 
+#if HOST_TEST
+/// Return direct backing byte[] pages for a validated contiguous PrivateRwNx region.
+let getRegionBackingPages (sb: Sandbox) (userVa: int64) (pages: int) : byte[][] option =
+    if not sb.Alive || pages <= 0 || (userVa &&& pageMask) <> 0L then None
+    else
+        let idx = findRegionForVa sb userVa
+        if idx < 0 then None
+        else
+            let r = sb.Regions.[idx]
+            if r.Kind <> PrivateRwNx || userVa < r.UserVa then None
+            else
+                let startPg = int ((userVa - r.UserVa) / pageSize64)
+                if startPg < 0 || startPg + pages > r.Pages then None
+                else Some (Array.init pages (fun i -> r.HostPages.[startPg + i]))
+#else
+/// Return direct kernel page pointers for a validated contiguous PrivateRwNx region.
+let getRegionBackingPages (sb: Sandbox) (userVa: int64) (pages: int) : KPtr[] option =
+    if not sb.Alive || pages <= 0 || (userVa &&& pageMask) <> 0L then None
+    else
+        let idx = findRegionForVa sb userVa
+        if idx < 0 then None
+        else
+            let r = sb.Regions.[idx]
+            if r.Kind <> PrivateRwNx || userVa < r.UserVa then None
+            else
+                let startPg = int ((userVa - r.UserVa) / pageSize64)
+                if startPg < 0 || startPg + pages > r.Pages then None
+                else Some (Array.init pages (fun i -> r.Frames.[startPg + i]))
+#endif
+
 // ---- Full x86-64 ucontext_t signal upcalls, sigreturn & pthread_kill --------
 
 let private putSigU32LE (buf: byte[]) (off: int) (v: int64) : unit =

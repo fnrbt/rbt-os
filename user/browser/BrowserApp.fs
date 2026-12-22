@@ -287,32 +287,6 @@ let private vmWrUtf8AsUtf16 (buf: ResizeArray<byte>) (bytes: byte[]) (len: int) 
         buf.Add (byte (cu &&& 0xFF))
         buf.Add (byte ((cu >>> 8) &&& 0xFF))
 
-let private encodeOpenDoc (url: string) (html: byte[]) (w: float) (h: float) (scale: float) : byte[] =
-    let buf = ResizeArray<byte>()
-    buf.Add 1uy
-    vmWrUtf16 buf url
-    vmWrUtf8AsUtf16 buf html html.Length
-    vmWrF64 buf w
-    vmWrF64 buf h
-    vmWrF64 buf scale
-    buf.ToArray()
-
-let private encodeFinishInstall (navType: int) : byte[] =
-    [| 5uy; byte (navType &&& 0xFF) |]
-
-let private encodeTurn () : byte[] =
-    [| 6uy |]
-
-let private encodeRenderFrame (w: float) (h: float) (scale: float) (scrollX: float) (scrollY: float) : byte[] =
-    let buf = ResizeArray<byte>()
-    buf.Add 2uy
-    vmWrF64 buf w
-    vmWrF64 buf h
-    vmWrF64 buf scale
-    vmWrF64 buf scrollX
-    vmWrF64 buf scrollY
-    buf.ToArray()
-
 let private vmRdI32 (data: byte[]) (pos: int) : int =
     int data.[pos]
     ||| (int data.[pos + 1] <<< 8)
@@ -324,75 +298,6 @@ let private vmRdF64 (data: byte[]) (pos: int) : float =
     for shift = 0 to 7 do
         bits <- bits ||| (int64 data.[pos + shift] <<< (shift * 8))
     System.BitConverter.Int64BitsToDouble bits
-
-let private vmRdString (data: byte[]) (pos: int) : struct (string * int) =
-    if pos + 4 > data.Length then struct ("", data.Length)
-    else
-        let units = vmRdI32 data pos
-        let p0 = pos + 4
-        if units <= 0 || p0 + units * 2 > data.Length then struct ("", min data.Length p0)
-        else
-            let tmp = pageAllocK ()
-            let s =
-                if kIsNull tmp then ""
-                else
-                    let take = if units < 4096 then units else 4096
-                    for i = 0 to take - 1 do
-                        let cu = int data.[p0 + i * 2] ||| (int data.[p0 + i * 2 + 1] <<< 8)
-                        kWr8 tmp (i * 1<bytes>) (if cu >= 32 && cu <= 126 then cu else 63)
-                    let res = strFromBytes tmp (take * 1<bytes>)
-                    pageFreeK tmp
-                    res
-            struct (s, p0 + units * 2)
-
-type private FrameReply = {
-    Title: string
-    BgR: byte
-    BgG: byte
-    BgB: byte
-    BgA: byte
-    Ready: bool
-    OpsUnchanged: bool
-    OpsOffset: int
-    OpsLength: int
-}
-
-let private decodeFrameReply (data: byte[]) : Result<FrameReply, string> =
-    if data.Length = 0 then Error "empty frame reply"
-    elif data.[0] = 2uy then
-        let struct (msg, _) = vmRdString data 1
-        Error ("vm error: " + msg)
-    elif data.[0] <> 0uy then
-        Error "unexpected frame reply tag"
-    elif data.Length < 1 + 8 + 8 + 4 then
-        Error "truncated frame reply"
-    else
-        let mutable pos = 1 + 8 + 8 // skip w, h
-        let struct (title, p1) = vmRdString data pos
-        pos <- p1
-        if pos + 4 + 8 + 1 > data.Length then Error "truncated frame header"
-        else
-            let r = data.[pos]
-            let g = data.[pos + 1]
-            let b = data.[pos + 2]
-            let a = data.[pos + 3]
-            pos <- pos + 4 + 8 // skip rgba + rootScrollbarWidth
-            let hasColors = data.[pos] <> 0uy
-            pos <- pos + 1 + (if hasColors then 8 else 0)
-            if pos + 1 + 4 + 1 > data.Length then Error "truncated frame tail"
-            else
-                let ready = data.[pos] <> 0uy
-                pos <- pos + 1 + 4 // skip ready + finiteAnimRemainingMs
-                let opsUnchanged = data.[pos] <> 0uy
-                pos <- pos + 1
-                Ok {
-                    Title = title
-                    BgR = r; BgG = g; BgB = b; BgA = a
-                    Ready = ready
-                    OpsUnchanged = opsUnchanged
-                    OpsOffset = pos
-                    OpsLength = data.Length - pos
-                }
 
 let private asciiLower (c: int) : int =
     if c >= 65 && c <= 90 then c + 32 else c
@@ -3314,6 +3219,9 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
         let mutable lastOpsBuf : byte[] = [||]
         let mutable lastOpsOff = 0
         let mutable lastOpsLen = 0
+        let mutable pendingTurns = false
+        let mutable lastAnimMs = 0
+        let mutable lastTurnUs = 0L
         let closeActiveSession () =
             match activeSess with
             | Some sess ->
@@ -3329,6 +3237,9 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             lastOpsBuf <- [||]
             lastOpsOff <- 0
             lastOpsLen <- 0
+            pendingTurns <- false
+            lastAnimMs <- 0
+            lastTurnUs <- 0L
         let cachedFetch (url: string) =
             if not (cfg.Policy.AllowSubresource url) then
                 cfg.Policy.OnBlockedNavigation url
@@ -3520,14 +3431,15 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
             match activeSess with
             | None -> ()
             | Some sess ->
-                match VmProbe.callSession sess (encodeRenderFrame (float winW) (float viewH) 1.0 0.0 scrollYVal) 2000000 with
+                match VmProbe.callSession sess (Platform.VmDocumentSession.encodeRenderFrame (float winW) (float viewH) 1.0 0.0 scrollYVal) 2000000 with
                 | Error e ->
                     putS "[WEB-LIVE] SCROLL RENDER FAIL: "; putS e; nl ()
                 | Ok (frameReply, _) ->
-                    match decodeFrameReply frameReply with
+                    match Platform.VmDocumentSession.decodeFrameReply frameReply with
                     | Error e ->
                         putS "[WEB-LIVE] SCROLL DECODE FAIL: "; putS e; nl ()
                     | Ok f ->
+                        lastAnimMs <- f.FiniteAnimRemainingMs
                         display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
                         let resolveImage id = resolveAnyImage id
                         if not f.OpsUnchanged && f.OpsLength > 0 then
@@ -3538,6 +3450,54 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                             WebPaint.paint display lastOpsBuf lastOpsOff lastOpsLen 0.0 scrollYVal resolveImage |> ignore
                         presentCurrent display.Frame |> ignore
                         putS "[WEB-LIVE] SCROLL y="; putd (int scrollYVal); nl ()
+        let moduleFetch (url: string) : Result<string, string> =
+            match cachedFetch url with
+            | Ok (_effUrl, status, _, body) when status >= 200 && status < 400 ->
+                Ok (Platform.RjsAbi.utf8Decode body 0 body.Length)
+            | Ok (_, status, _, _) ->
+                Error ("http error " + string status)
+            | Error e -> Error e
+        let pumpPendingTurns (maxBatch: int) =
+            match activeSess with
+            | None -> ()
+            | Some sess ->
+                let mutable count = 0
+                let mutable more = pendingTurns
+                while more && count < maxBatch do
+                    match VmProbe.callSession sess (Platform.VmDocumentSession.encodeTurn ()) 500000 with
+                    | Ok (tr, _) ->
+                        match Platform.VmDocumentSession.decodeTurnReply tr with
+                        | Ok m -> more <- m
+                        | Error _ -> more <- false
+                    | Error _ -> more <- false
+                    count <- count + 1
+                pendingTurns <- more
+                lastTurnUs <- int64 (nowUs ())
+        let mutable pendingNavUrl : string option = None
+        let dispatchViewportInput (ev: Platform.VmDocumentSession.VmInputEvent) =
+            match activeSess with
+            | None -> ()
+            | Some sess ->
+                match VmProbe.callSession sess (Platform.VmDocumentSession.encodeInputEvent ev) 500000 with
+                | Error e ->
+                    putS "[WEB-LIVE] INPUT FAIL: "; putS e; nl ()
+                | Ok (reply, _) ->
+                    match Platform.VmDocumentSession.decodeInputResult reply with
+                    | Error e ->
+                        putS "[WEB-LIVE] INPUT DECODE FAIL: "; putS e; nl ()
+                    | Ok ir ->
+                        match ir.Navigate with
+                        | Some target when target.Length > 0 ->
+                            pendingNavUrl <- Some target
+                        | _ -> ()
+                        match ir.ScrollY with
+                        | Some sy ->
+                            scrollY <- max 0.0 (min 1048576.0 sy)
+                        | None -> ()
+                        if ir.LayoutDirty || ir.PaintDirty || ir.ScrollY.IsSome then
+                            pendingTurns <- true
+                            pumpPendingTurns 4
+                            renderAtScroll scrollY
         let navigateLive (url: string) =
             if not (cfg.Policy.AllowNavigation url) then
                 cfg.Policy.OnBlockedNavigation url
@@ -3564,14 +3524,14 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                     else
                         currentUrl <- finalUrl
                         putS "[WEB-LIVE] FETCHED url="; putS finalUrl; putS " status="; putd status; putS " bytes="; putd body.Length; nl ()
-                        match BrowserRjsHost.openSession gate vmImg (Some engineQuery) logLine with
+                        match BrowserRjsHost.openSession gate vmImg (Some engineQuery) (Some moduleFetch) logLine with
                         | Error e ->
                             putS "[WEB-LIVE] VM OPEN FAIL: "; putS e; nl ()
                             setStatus "VM open failed"
                             presentCurrent display.Frame |> ignore
                         | Ok sess ->
                             let mutable keepSession = false
-                            let openReq = encodeOpenDoc finalUrl body (float winW) (float viewH) 1.0
+                            let openReq = Platform.VmDocumentSession.encodeOpenDocument finalUrl body (float winW) (float viewH) 1.0
                             match VmProbe.callSession sess openReq 2000000 with
                             | Error e ->
                                 putS "[WEB-LIVE] OPEN FAIL: "; putS e; nl ()
@@ -3580,37 +3540,43 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                 putS "[WEB-LIVE] OPENED status="; putd openTag; putS " syscalls="; putd openSys; nl ()
                                 if openTag = 0 then
                                     let mutable instMore = false
-                                    match VmProbe.callSession sess (encodeFinishInstall 0) 2000000 with
+                                    match VmProbe.callSession sess (Platform.VmDocumentSession.encodeFinishInstall 0) 2000000 with
                                     | Error e ->
                                         putS "[WEB-LIVE] INSTALL FAIL: "; putS e; nl ()
                                     | Ok (instReply, instSys) ->
-                                        instMore <- instReply.Length >= 2 && instReply.[0] = 0uy && instReply.[1] <> 0uy
-                                        putS "[WEB-LIVE] INSTALLED more="; putd (if instMore then 1 else 0); putS " syscalls="; putd instSys; nl ()
-                                        if instReply.Length > 0 && instReply.[0] <> 0uy then
-                                            let struct (instErr, _) = vmRdString instReply 1
+                                        match Platform.VmDocumentSession.decodeTurnReply instReply with
+                                        | Ok m -> instMore <- m
+                                        | Error instErr ->
                                             putS "[WEB-LIVE] INSTALL ERR: "; putS instErr; nl ()
+                                        putS "[WEB-LIVE] INSTALLED more="; putd (if instMore then 1 else 0); putS " syscalls="; putd instSys; nl ()
                                     let mutable turns = 0
                                     while instMore && turns < MaxVmTurns do
-                                        match VmProbe.callSession sess (encodeTurn ()) 500000 with
-                                        | Ok (tr, _) -> instMore <- tr.Length >= 2 && tr.[0] = 0uy && tr.[1] <> 0uy
+                                        match VmProbe.callSession sess (Platform.VmDocumentSession.encodeTurn ()) 500000 with
+                                        | Ok (tr, _) ->
+                                            match Platform.VmDocumentSession.decodeTurnReply tr with
+                                            | Ok m -> instMore <- m
+                                            | Error _ -> instMore <- false
                                         | Error _ -> instMore <- false
                                         turns <- turns + 1
+                                    pendingTurns <- instMore
+                                    lastTurnUs <- int64 (nowUs ())
                                     let mutable frameResult : Result<byte[] * int, string> = Error "not rendered"
                                     let mutable renderPass = 0
                                     let mutable settleMore = true
                                     while settleMore && renderPass < MaxRenderPasses do
                                         subresourceChanged <- false
-                                        frameResult <- VmProbe.callSession sess (encodeRenderFrame (float winW) (float viewH) 1.0 0.0 0.0) 2000000
+                                        frameResult <- VmProbe.callSession sess (Platform.VmDocumentSession.encodeRenderFrame (float winW) (float viewH) 1.0 0.0 0.0) 2000000
                                         settleMore <- subresourceChanged && (match frameResult with Ok _ -> true | Error _ -> false)
                                         renderPass <- renderPass + 1
                                     match frameResult with
                                     | Error e ->
                                         putS "[WEB-LIVE] RENDER FAIL: "; putS e; nl ()
                                     | Ok (frameReply, frameSys) ->
-                                        match decodeFrameReply frameReply with
+                                        match Platform.VmDocumentSession.decodeFrameReply frameReply with
                                         | Error e ->
                                             putS "[WEB-LIVE] DECODE FAIL: "; putS e; nl ()
                                         | Ok f ->
+                                            lastAnimMs <- f.FiniteAnimRemainingMs
                                             display.Background <- Rbt.Renderer.Types.Color.rgba f.BgR f.BgG f.BgB f.BgA
                                             let resolveImage id = resolveAnyImage id
                                             if not f.OpsUnchanged && f.OpsLength > 0 then
@@ -3633,7 +3599,7 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                             putS " paint_ok="; putd (if paintOk then 1 else 0)
                                             nl ()
                                 else
-                                    let struct (errMsg, _) = vmRdString openReply 1
+                                    let struct (errMsg, _) = Platform.VmDocumentSession.rdVmString openReply 1
                                     putS "[WEB-LIVE] OPEN ERR: "; putS errMsg; nl ()
                             if keepSession then
                                 activeSess <- Some sess
@@ -3678,7 +3644,16 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                                     false
                             | _ -> false
                         | _ -> false
-                if (not consumed) && scalar >>> 24 = 4 then
+                if (not consumed) && scalar >>> 24 = 2 then
+                    ptrX <- scalar &&& 4095
+                    ptrY <- (scalar >>> 12) &&& 4095
+                    if ptrY >= barH then
+                        dispatchViewportInput (Platform.VmDocumentSession.PointerMove (float ptrX, float (ptrY - barH)))
+                elif (not consumed) && scalar = 0x03010110 && ptrY >= barH then
+                    dispatchViewportInput (Platform.VmDocumentSession.PointerDown (float ptrX, float (ptrY - barH)))
+                elif (not consumed) && scalar = 0x03000110 && ptrY >= barH then
+                    dispatchViewportInput (Platform.VmDocumentSession.PointerUp (float ptrX, float (ptrY - barH)))
+                elif (not consumed) && scalar >>> 24 = 4 then
                     let raw = scalar &&& 0xFFF
                     let delta = if raw >= 2048 then raw - 4096 else raw
                     if delta <> 0 then
@@ -3686,8 +3661,17 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                         if nextY <> scrollY then
                             scrollY <- nextY
                             renderAtScroll scrollY
+                        if ptrY >= barH then
+                            dispatchViewportInput (Platform.VmDocumentSession.Wheel (float ptrX, float (ptrY - barH), 0.0, float delta * 48.0))
                 elif scalar >>> 16 = 0x101 then
                     let keyCode = scalar &&& 0xFFFF
+                    if not consumed then
+                        let shift = input.Mods &&& 0x22 <> 0
+                        let ctrl = input.Mods &&& 0x11 <> 0
+                        match App.KeyMap.translate (keyCode + 8) shift with
+                        | Some text when text.Length > 0 ->
+                            dispatchViewportInput (Platform.VmDocumentSession.KeyDown (text, shift, ctrl))
+                        | _ -> ()
                     if (not consumed) || keyCode = 109 || keyCode = 104 then
                         let pageStep = float (max 120 (viewH - 60))
                         let nextY =
@@ -3701,6 +3685,24 @@ let runShell (gate, epoch, port, netEp, caBuf, fontPack, vmImg, cfg: ShellConfig
                         if clampedY <> scrollY then
                             scrollY <- clampedY
                             renderAtScroll scrollY
+                elif (not consumed) && scalar >>> 16 = 0x100 then
+                    let keyCode = scalar &&& 0xFFFF
+                    let shift = input.Mods &&& 0x22 <> 0
+                    let ctrl = input.Mods &&& 0x11 <> 0
+                    match App.KeyMap.translate (keyCode + 8) shift with
+                    | Some text when text.Length > 0 ->
+                        dispatchViewportInput (Platform.VmDocumentSession.KeyUp (text, shift, ctrl))
+                    | _ -> ()
+            elif activeSess.IsSome && (pendingTurns || lastAnimMs > 0) then
+                let now = int64 (nowUs ())
+                if now - lastTurnUs >= 16000L then
+                    pumpPendingTurns 4
+                    renderAtScroll scrollY
+            match pendingNavUrl with
+            | Some nextUrl ->
+                pendingNavUrl <- None
+                navigateLive nextUrl
+            | None -> ()
             match chromeOpt with
             | Some c ->
                 match BrowserChrome.take c with

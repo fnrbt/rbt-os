@@ -431,6 +431,9 @@ typedef struct rbt_musl_state {
     const rbt_musl_mem_ops_t *mem_ops;
     int64_t                   last_exit_code;
     bool                      exited;
+    uint64_t                  mempipe_va;
+    uint64_t                  mempipe_bytes;
+    bool                      mempipe_active;
     rbt_dir_fd_state_t        dirs[RBT_POSIX_MAX_FDS];
 } rbt_musl_state_t;
 
@@ -756,6 +759,38 @@ void rbt_musl_bridge_reset(void) {
     g_state.gid = 1000U;
     g_state.umask = 022U;
     (void)memcpy(g_state.comm, "rbt-guest", 10U);
+}
+
+void rbt_musl_bridge_bind_pipe(uint64_t va, uint64_t bytes) {
+    if (va != 0ULL && bytes >= 8192ULL && (va & (RBT_LX_PAGE_SIZE - 1U)) == 0ULL &&
+        (bytes & (RBT_LX_PAGE_SIZE - 1U)) == 0ULL) {
+        g_state.mempipe_va = va;
+        g_state.mempipe_bytes = bytes;
+        g_state.mempipe_active = true;
+    } else {
+        g_state.mempipe_va = 0ULL;
+        g_state.mempipe_bytes = 0ULL;
+        g_state.mempipe_active = false;
+    }
+}
+
+void rbt_musl_bridge_probe_pipe(uint64_t pipe_cap) {
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    uint64_t va = 0ULL;
+    uint64_t bytes = 0ULL;
+    uint64_t saved = rbt_musl_save_fs8();
+    int rc = rbt_pal_pipe_map(pipe_cap, &va, &bytes);
+    rbt_musl_restore_fs8(saved);
+    if (rc == 0 && va != 0ULL && bytes >= 8192ULL) {
+        rbt_musl_bridge_bind_pipe(va, bytes);
+    }
+#else
+    (void)pipe_cap;
+#endif
+}
+
+int rbt_musl_bridge_mempipe_fd(void) {
+    return g_state.mempipe_active ? RBT_MEMPIPE_FD : -1;
 }
 
 /* --------------------------------------------------------------------------
@@ -1091,6 +1126,15 @@ static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
     if (length == 0U || (offset & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) {
         return -EINVAL;
     }
+    if (fd == RBT_MEMPIPE_FD && g_state.mempipe_active) {
+        if ((flags & RBT_LX_MAP_ANONYMOUS) != 0U) {
+            return -EINVAL;
+        }
+        if (offset >= g_state.mempipe_bytes || (uint64_t)length > g_state.mempipe_bytes - offset) {
+            return -EINVAL;
+        }
+        return (long)(g_state.mempipe_va + offset);
+    }
     if ((flags & RBT_LX_MAP_ANONYMOUS) == 0U || fd >= 0) {
         return -ENOSYS;
     }
@@ -1128,6 +1172,12 @@ static long sys_munmap_impl(const rbt_pal_backend_t *pal, void *addr, size_t len
     if (addr == NULL || length == 0U || (((uintptr_t)addr & (RBT_LX_PAGE_SIZE - 1U)) != 0U)) {
         return -EINVAL;
     }
+    if (g_state.mempipe_active &&
+        (uint64_t)(uintptr_t)addr >= g_state.mempipe_va &&
+        (uint64_t)(uintptr_t)addr < g_state.mempipe_va + g_state.mempipe_bytes) {
+        /* Capability pipe stays mapped for the sandbox lifetime. */
+        return 0L;
+    }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
     if (g_state.mem_ops != NULL && g_state.mem_ops->free_pages != NULL) {
         int rc = g_state.mem_ops->free_pages(g_state.mem_ops->user, addr, pages);
@@ -1153,6 +1203,12 @@ static long sys_mprotect_impl(const rbt_pal_backend_t *pal, void *addr,
     }
     if (addr == NULL || length == 0U || (((uintptr_t)addr & (RBT_LX_PAGE_SIZE - 1U)) != 0U)) {
         return -EINVAL;
+    }
+    if (g_state.mempipe_active &&
+        (uint64_t)(uintptr_t)addr >= g_state.mempipe_va &&
+        (uint64_t)(uintptr_t)addr < g_state.mempipe_va + g_state.mempipe_bytes) {
+        /* Capability pipe stays mapped for the sandbox lifetime. */
+        return 0L;
     }
     size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
     return (long)bridge_protect_pages(pal, addr, pages, rbt_prot);
@@ -1357,6 +1413,9 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         return sys_openat_impl(posix, a1, (const char *)(uintptr_t)a2, (uint32_t)a3, (uint32_t)a4);
 
     case RBT_NR_CLOSE:
+        if ((int)a1 == RBT_MEMPIPE_FD && g_state.mempipe_active) {
+            return 0L;
+        }
         if (posix == NULL) return -EACCES;
         {
             int fd = (int)a1;
@@ -1369,6 +1428,17 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         }
 
     case RBT_NR_LSEEK:
+        if ((int)a1 == RBT_MEMPIPE_FD && g_state.mempipe_active) {
+            int64_t off = (int64_t)a2;
+            int whence = (int)a3;
+            if (whence == 2 /* SEEK_END */ && off == 0) {
+                return (long)g_state.mempipe_bytes;
+            }
+            if (whence == RBT_SEEK_SET && off >= 0 && (uint64_t)off <= g_state.mempipe_bytes) {
+                return (long)off;
+            }
+            return -EINVAL;
+        }
         if (posix == NULL) return -EACCES;
         {
             int fd = (int)a1;
@@ -1401,6 +1471,17 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
         }
 
     case RBT_NR_FSTAT:
+        if ((int)a1 == RBT_MEMPIPE_FD && g_state.mempipe_active) {
+            struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a2;
+            if (kst == NULL) return -EFAULT;
+            (void)memset(kst, 0, sizeof(*kst));
+            kst->st_mode = 0100600U; /* S_IFREG | 0600 */
+            kst->st_nlink = 1U;
+            kst->st_size = (int64_t)g_state.mempipe_bytes;
+            kst->st_blksize = 4096L;
+            kst->st_blocks = (int64_t)(g_state.mempipe_bytes / 512ULL);
+            return 0L;
+        }
         if (posix == NULL) return -EACCES;
         {
             struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a2;

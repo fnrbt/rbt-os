@@ -191,6 +191,7 @@ __attribute__((weak)) void rbt_musl_ring3_bind(void) {
     bcfg.posix = &g_rbt_default_posix;
     bcfg.sig = &g_rbt_default_sig;
     rbt_musl_bridge_init(&bcfg);
+    rbt_musl_bridge_probe_pipe(RBT_PAL_PIPE_CAP_DEFAULT);
 #endif
 }
 

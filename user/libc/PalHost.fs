@@ -81,6 +81,10 @@ let private sysRegisterSigHandler = 0x101FL
 let private sysSigreturn = 0x1020L
 [<Literal>]
 let private sysThreadSignal = 0x1021L
+[<Literal>]
+let private sysPipeMap = 0x1022L
+[<Literal>]
+let private pipeCapDefault = 6L
 
 // Negated error codes matching user/dotnet-pal/rbt_pal.h.
 [<Literal>]
@@ -448,6 +452,13 @@ let private failCode (msg: string) (code: int64) : unit =
     putS " code="
     putd (int code)
     nl ()
+
+/// Reusable ring-3 ELF worker session backed by a zero-copy RMP1 shared-memory pipe.
+type MemPipeWorkerSession = {
+    Endpoint: Rbt.Ipc.MemPipe.MemPipeEndpoint
+    PumpUntilPending: int -> Result<unit, string>
+    Close: unit -> unit
+}
 
 /// Reusable ring-3 ELF worker session backed by a capability-scoped VfsScope request/response channel.
 type VfsWorkerSession = {
@@ -848,8 +859,15 @@ let private runWithPkgCore
     (rpkBytesOpt: byte[] option)
     (runtimeMode: bool)
     (vfsChannel: (string * string) option)
-    : Result<VfsWorkerSession option, string> =
-            let isWorker = vfsChannel.IsSome
+    (memPipeCfg: (int * int) option)
+    : Result<Choice<VfsWorkerSession, MemPipeWorkerSession> option, string> =
+            let isWorker = vfsChannel.IsSome || memPipeCfg.IsSome
+            let memPipeTotalBytes, memPipePages =
+                match memPipeCfg with
+                | Some (cs, cc) ->
+                    let tb = Rbt.Ipc.MemPipe.computeRegionBytes cs cc
+                    if tb > 0 then tb, (tb + 4095) / 4096 else 0, 0
+                | None -> 0, 0
             match parseElf64 runtimeMode elfBytes with
             | Error msg ->
                 if not isWorker then fail msg
@@ -886,6 +904,7 @@ let private runWithPkgCore
                 let dualVaBase =
                     if runtimeMode then userWindowBase + 0x14400000L else userWindowBase + 0x2100000L
                 let soArenaBase = userWindowBase + 0x15000000L
+                let pipeVa = userWindowBase + 0x20400000L
 
                 let mutable overlap = false
                 let mutable elfPages = 0
@@ -895,7 +914,8 @@ let private runWithPkgCore
                     elfPages <- elfPages + s.Pages
                     if rangesOverlap s.UserVa s.Pages mainStackVa stackPages ||
                        rangesOverlap s.UserVa s.Pages heapPoolVa heapPages ||
-                       rangesOverlap s.UserVa s.Pages dualVaBase dualPages then
+                       rangesOverlap s.UserVa s.Pages dualVaBase dualPages ||
+                       (memPipePages > 0 && rangesOverlap s.UserVa s.Pages pipeVa memPipePages) then
                         overlap <- true
                     if runtimeMode then
                         let mutable slotIdx = 0
@@ -957,10 +977,11 @@ let private runWithPkgCore
                                 let heapPtPages = (heapPages + 511) / 512 + 1
                                 let dualPtPages = (dualPages + 511) / 512 + 1
                                 let soArenaPtPages = soSlotCount * 4
-                                let ptAndStateOverhead = 3 + 9 + elfPtPages + stackPtPages + heapPtPages + dualPtPages + soArenaPtPages
-                                elfPages + stackPages + heapPages + dualPages + soSlotRxPages * 2 + soRwTotalPages + ptAndStateOverhead
+                                let pipePtPages = if memPipePages > 0 then (memPipePages + 511) / 512 + 2 else 0
+                                let ptAndStateOverhead = 3 + 9 + elfPtPages + stackPtPages + heapPtPages + dualPtPages + soArenaPtPages + pipePtPages
+                                elfPages + stackPages + heapPages + dualPages + memPipePages + soSlotRxPages * 2 + soRwTotalPages + ptAndStateOverhead
                             else
-                                elfPages + stackPages + heapPages + dualPages
+                                elfPages + stackPages + heapPages + dualPages + memPipePages
                         let root = createRootWithThreads budgetPages 1 8
                         match bindGate root gate with
                         | Error e ->
@@ -969,7 +990,8 @@ let private runWithPkgCore
                             Error "bindGate failed"
                         | Ok () ->
                             let extraSoSegs = if runtimeMode then soSlotCount else 0
-                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 2 + extraSoSegs)
+                            let extraPipeSegs = if memPipePages > 0 then 1 else 0
+                            let allSegs = Array.zeroCreate<SegmentSpec> (elfSegs.Length + 2 + extraSoSegs + extraPipeSegs)
                             let mutable ai = 0
                             while ai < elfSegs.Length do
                                 allSegs.[ai] <- elfSegs.[ai]
@@ -997,6 +1019,13 @@ let private runWithPkgCore
                                         InitialBytes = None
                                     }
                                     soIdx <- soIdx + 1
+                            if memPipePages > 0 then
+                                allSegs.[elfSegs.Length + 2 + extraSoSegs] <- {
+                                    UserVa = pipeVa
+                                    Pages = memPipePages
+                                    Kind = PrivateRwNx
+                                    InitialBytes = None
+                                }
                             match spawn root allSegs entryVa mainStackVa with
                             | Error e ->
                                 revokeDomain root
@@ -1926,6 +1955,21 @@ let private runWithPkgCore
                                                     | Ok true -> 0L
                                                     | Ok false -> errAgain
                                                     | Error e -> mapSandboxErr e
+                                                elif rax = sysPipeMap then
+                                                    if memPipePages <= 0 || rdi <> pipeCapDefault then
+                                                        errPerm
+                                                    elif rsi = 0L || rdx = 0L then
+                                                        errInval
+                                                    else
+                                                        let b = Array.zeroCreate<byte> 8
+                                                        putI64LE b 0 pipeVa
+                                                        match writeGuest sb rsi b 0 8 with
+                                                        | Error e -> mapSandboxErr e
+                                                        | Ok () ->
+                                                            putI64LE b 0 (int64 memPipeTotalBytes)
+                                                            match writeGuest sb rdx b 0 8 with
+                                                            | Error e -> mapSandboxErr e
+                                                            | Ok () -> 0L
                                                 elif rax = sysFutexWake then
                                                     let maxWake =
                                                         if rsi <= 0L then 0
@@ -2703,9 +2747,14 @@ let private runWithPkgCore
 
                                         let mutable nextIdx = 0
                                         let mutable steps = 0
+                                        let mutable pipeEpOpt : Rbt.Ipc.MemPipe.MemPipeEndpoint option = None
                                         let stepLoop (stopOnResp: bool) (stepLimit: int) : unit =
                                             let mutable batchSteps = 0
-                                            while (not stopOnResp || not workerRespReady) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && batchSteps < stepLimit && steps < maxSteps do
+                                            let hasPipePending () =
+                                                match pipeEpOpt with
+                                                | Some ep -> Rbt.Ipc.MemPipe.hasPending ep
+                                                | None -> false
+                                            while (not stopOnResp || (not workerRespReady && not (hasPipePending ()))) && not guestExited && faultInfo.IsNone && not killedInfo && not deadlocked && batchSteps < stepLimit && steps < maxSteps do
                                                 let count = threads.Count
                                                 let mutable picked = -1
                                                 let mutable probe = 0
@@ -2752,8 +2801,92 @@ let private runWithPkgCore
                                                     | VfsScope.Err _ -> ()
                                                 i <- i + 1
 
-                                        match vfsChannel with
-                                        | Some (reqPath, respPath) ->
+                                        match memPipeCfg, vfsChannel with
+                                        | Some (chunkSize, chunkCount), _ ->
+                                            match getRegionBackingPages sb pipeVa memPipePages with
+                                            | None ->
+                                                cleanupAll ()
+                                                Error "mempipe: failed to map backing pages"
+                                            | Some pipeBackingPages ->
+                                                let hostFutexWait (off: int) (_expected: int) (_timeoutMs: int) : int =
+                                                    let mutStop = ref false
+                                                    let mutable waited = 0
+                                                    let readWord () =
+                                                        let pg = pipeBackingPages.[off >>> 12]
+                                                        kRd32 pg ((off &&& 4095) * 1<bytes>)
+                                                    while not mutStop.Value && waited < 64 && readWord () = _expected && not guestExited && faultInfo.IsNone && not killedInfo do
+                                                        deadlocked <- false
+                                                        stepLoop true 65536
+                                                        waited <- waited + 1
+                                                        if readWord () <> _expected then mutStop.Value <- true
+                                                        elif deadlocked then mutStop.Value <- true
+                                                    if readWord () <> _expected then 0 else 2
+                                                let hostFutexWake (off: int) (maxWake: int) : int =
+                                                    match futexWake sb (pipeVa + int64 off) maxWake with
+                                                    | Ok n ->
+                                                        if n > 0 then deadlocked <- false
+                                                        n
+                                                    | Error _ -> 0
+                                                let backing = OsMemPipe.createBackingFromPages pipeBackingPages memPipeTotalBytes hostFutexWait hostFutexWake
+                                                match Rbt.Ipc.MemPipe.initRegion backing chunkSize chunkCount with
+                                                | Error e ->
+                                                    cleanupAll ()
+                                                    Error ("mempipe init: " + e)
+                                                | Ok () ->
+                                                    match Rbt.Ipc.MemPipe.attachPeerA backing with
+                                                    | Error e ->
+                                                        cleanupAll ()
+                                                        Error ("mempipe attach: " + e)
+                                                    | Ok ep ->
+                                                        pipeEpOpt <- Some ep
+                                                        let mutable closed = false
+                                                        let pumpUntilPending (stepLimit: int) : Result<unit, string> =
+                                                            if closed then Error "mempipe worker closed"
+                                                            else
+                                                                let mutable totalPumped = 0
+                                                                let mutable donePump = false
+                                                                while not donePump && not (Rbt.Ipc.MemPipe.hasPending ep) && not guestExited && faultInfo.IsNone && not killedInfo && totalPumped < stepLimit do
+                                                                    deadlocked <- false
+                                                                    let slice = if stepLimit - totalPumped < 65536 then stepLimit - totalPumped else 65536
+                                                                    stepLoop true slice
+                                                                    totalPumped <- totalPumped + slice
+                                                                    if deadlocked then
+                                                                        // Check if any thread is blocked on a pipe futex (waiting for host).
+                                                                        let mutable waitingOnPipe = false
+                                                                        let mutable ti = 0
+                                                                        while ti < threads.Count do
+                                                                            match threads.[ti].State with
+                                                                            | ThreadState.BlockedOnFutex va when va >= pipeVa && va < pipeVa + int64 memPipeTotalBytes ->
+                                                                                waitingOnPipe <- true
+                                                                            | _ -> ()
+                                                                            ti <- ti + 1
+                                                                        if waitingOnPipe || Rbt.Ipc.MemPipe.hasPending ep then
+                                                                            donePump <- true
+                                                                        else
+                                                                            donePump <- true
+                                                                if Rbt.Ipc.MemPipe.hasPending ep then Ok ()
+                                                                else
+                                                                    match faultInfo with
+                                                                    | Some (vec, err, cr2) ->
+                                                                        Error ("worker fault vec=" + string vec + " err=" + string err + " cr2=" + string cr2)
+                                                                    | None when guestExited ->
+                                                                        Error ("worker exited code=" + string exitCode)
+                                                                    | None when killedInfo ->
+                                                                        Error "worker killed"
+                                                                    | None when deadlocked ->
+                                                                        Error "worker deadlocked"
+                                                                    | None ->
+                                                                        Error "worker step limit reached"
+                                                        let closeFn () =
+                                                            if not closed then
+                                                                closed <- true
+                                                                Rbt.Ipc.MemPipe.close ep
+                                                                if not guestExited && faultInfo.IsNone then
+                                                                    deadlocked <- false
+                                                                    stepLoop false 4096
+                                                                cleanupAll ()
+                                                        Ok (Some (Choice2Of2 { Endpoint = ep; PumpUntilPending = pumpUntilPending; Close = closeFn }))
+                                        | None, Some (reqPath, respPath) ->
                                             ensureParentDirs reqPath
                                             if respPath <> reqPath then ensureParentDirs respPath
                                             match VfsScope.write vfsGrant reqPath [||] with
@@ -2794,8 +2927,8 @@ let private runWithPkgCore
                                                             | VfsScope.Ok () -> stepLoop false 2048
                                                             | VfsScope.Err _ -> ()
                                                         cleanupAll ()
-                                                Ok (Some { Call = callFn; Close = closeFn })
-                                        | None ->
+                                                Ok (Some (Choice1Of2 { Call = callFn; Close = closeFn }))
+                                        | None, None ->
                                           stepLoop false maxSteps
                                           cleanupAll ()
                                           match faultInfo with
@@ -2914,10 +3047,19 @@ let private runWithPkgCore
                                               putS "[PAL-PROBE] ALL PASS\n"
                                           Ok None
 
+let openMemPipeWorker (gate: Ring3Gate) (elfBytes: byte[]) (chunkSize: int) (chunkCount: int) : Result<MemPipeWorkerSession, string> =
+    if Rbt.Ipc.MemPipe.computeRegionBytes chunkSize chunkCount <= 0 then
+        Error "invalid MemPipe geometry"
+    else
+        match runWithPkgCore gate elfBytes None true None (Some (chunkSize, chunkCount)) with
+        | Ok (Some (Choice2Of2 sess)) -> Ok sess
+        | Ok _ -> Error "mempipe worker did not return session"
+        | Error msg -> Error msg
+
 let openVfsWorker (gate: Ring3Gate) (elfBytes: byte[]) (reqPath: string) (respPath: string) : Result<VfsWorkerSession, string> =
-    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) with
-    | Ok (Some sess) -> Ok sess
-    | Ok None -> Error "vfs worker did not return session"
+    match runWithPkgCore gate elfBytes None true (Some (reqPath, respPath)) None with
+    | Ok (Some (Choice1Of2 sess)) -> Ok sess
+    | Ok _ -> Error "vfs worker did not return session"
     | Error msg -> Error msg
 
 let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pkgGrantBuf: FrozenBuf) (pkgBufSize: int<bytes>) : unit =
@@ -2941,7 +3083,7 @@ let runWithPkg (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) (pk
         match elfBytesOpt with
         | None -> fail "failed to copy pal-guest ELF from FrozenBuf"
         | Some elfBytes ->
-            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None with
+            match runWithPkgCore gate elfBytes rpkBytesOpt runtimeMode None None with
             | Ok _ -> ()
             | Error _ -> ()
 

@@ -332,6 +332,7 @@ let attach
     (fontQuery: (byte[] -> (byte[] * byte[] option)) option)
     (engineQuery: (byte[] -> (byte[] * byte[] option) option) option)
     (compileScript: (int -> byte[] -> Result<int64, string>) option)
+    (moduleResolver: Platform.VmDocumentSession.ModuleResolverState option)
     : unit =
     let mutable pausedMs = 0L
     let mutable typeErrorCount = 0
@@ -507,10 +508,42 @@ let attach
                             state.Log ("[RJS1] compile error: " + msg)
                             Some 0L
                     | _ -> Some 0L
+                | "browser_execute_module_script_resolve"
+                | "browser_execute_dynamic_module_script_resolve" ->
+                    let handle = int rdi
+                    let srcOpt = if handle > 0 then bufferTryGetBytes state.Buffers handle else None
+                    if handle > 0 then bufferRelease state.Buffers handle |> ignore
+                    match moduleResolver, srcOpt with
+                    | Some resolver, Some bytes when bytes.Length > 0 ->
+                        let text = Platform.RjsAbi.utf8Decode bytes 0 bytes.Length
+                        let tokOpt =
+                            if norm = "browser_execute_module_script_resolve" then
+                                Platform.VmDocumentSession.resolveStaticModule resolver text
+                            else
+                                Platform.VmDocumentSession.resolveDynamicModule resolver text
+                        match tokOpt with
+                        | Some tok -> Some (int64 (tok + 1))
+                        | None -> Some 0L
+                    | _ -> Some 0L
+                | "browser_execute_module_script_compile"
+                | "browser_execute_dynamic_module_script_compile" ->
+                    match moduleResolver with
+                    | Some resolver -> Some (Platform.VmDocumentSession.compilePreparedModule resolver (int rdi))
+                    | None -> Some 0L
+                | "browser_take_resolved_modules" ->
+                    match moduleResolver with
+                    | Some resolver ->
+                        let bytes = Platform.VmDocumentSession.takeResolvedModulesBytes resolver
+                        if bytes.Length > 0 then Some (int64 (bufferAlloc state.Buffers bytes))
+                        else Some 0L
+                    | None -> Some 0L
                 | "browser_begin_page_script_execution"
                 | "browser_end_page_script_execution"
                 | "browser_begin_classic_script_execution"
                 | "browser_end_classic_script_execution"
+                | "browser_execute_module_script_begin"
+                | "browser_execute_module_script_end"
+                | "browser_execute_dynamic_module_script_begin"
                 | "browser_execute_dynamic_module_script_end"
                 | "browser_host_timer_publish_hints"
                 | "browser_host_async_ready"
@@ -521,7 +554,6 @@ let attach
                 | "browser_vm_finish_event"
                 | "browser_vm_yield_active"
                 | "browser_vm_has_navigation"
-                | "browser_take_resolved_modules"
                 | "script_source_url"
                 | "error_capture_stack"
                 | "engine_error_frames"
@@ -530,5 +562,5 @@ let attach
 
 #if !HOST_TEST
 let runProbe (gate: Ring3Gate) : unit =
-    VmProbe.runWithSetup gate (fun sess -> attach sess.State None None None)
+    VmProbe.runWithSetup gate (fun sess -> attach sess.State None None None None)
 #endif

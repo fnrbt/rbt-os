@@ -48,6 +48,7 @@ extern "C" {
 #define RBT_SYS_REGISTER_SIG_HANDLER  0x101FL
 #define RBT_SYS_SIGRETURN             0x1020L
 #define RBT_SYS_THREAD_SIGNAL         0x1021L
+#define RBT_SYS_PIPE_MAP              0x1022L
 
 /* Default initial capability handles passed to the guest sandbox. */
 #define RBT_PAL_PKG_CAP_DEFAULT       1ULL
@@ -55,6 +56,7 @@ extern "C" {
 #define RBT_PAL_VFS_CAP_DEFAULT       3ULL
 #define RBT_PAL_VFS_CHILD_CAP_DEFAULT 4ULL
 #define RBT_PAL_VFS_GC_CAP_DEFAULT    5ULL
+#define RBT_PAL_PIPE_CAP_DEFAULT      6ULL
 #define RBT_PAL_VFS_GEN_DEFAULT       1ULL
 
 /* Capability-scoped VfsScope open rights bits (matching os/vfs_scope.fs). */
@@ -266,6 +268,9 @@ int rbt_pal_sigreturn(const rbt_ucontext_t *uctx);
  * Passing sig == 0 probes liveness/ownership within the same sandbox.
  */
 int rbt_pal_thread_signal(int64_t target_tid, int32_t sig);
+
+/* Map a host-provisioned shared-memory pipe capability into the guest address space. */
+int rbt_pal_pipe_map(uint64_t pipe_cap, uint64_t *out_va, uint64_t *out_bytes);
 
 /* Monotonic clock and cryptographic entropy from host capability. */
 int rbt_pal_clock_now_ns(uint64_t *out_ns);

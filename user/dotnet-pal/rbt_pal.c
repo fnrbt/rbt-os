@@ -304,6 +304,18 @@ int rbt_pal_thread_signal(int64_t target_tid, int32_t sig) {
         (int64_t)sig));
 }
 
+int rbt_pal_pipe_map(uint64_t pipe_cap, uint64_t *out_va, uint64_t *out_bytes) {
+    if (pipe_cap == 0ULL || out_va == NULL || out_bytes == NULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall3(
+        RBT_SYS_PIPE_MAP,
+        (int64_t)pipe_cap,
+        (int64_t)(uintptr_t)out_va,
+        (int64_t)(uintptr_t)out_bytes));
+}
+
 int rbt_pal_clock_now_ns(uint64_t *out_ns) {
     if (out_ns == NULL) {
         rbt_set_errno(RBT_EINVAL);

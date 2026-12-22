@@ -67,6 +67,12 @@ void rbt_musl_bridge_init(const rbt_musl_bridge_cfg_t *cfg);
  */
 void rbt_musl_bridge_reset(void);
 
+/* Bind an already-mapped shared-memory pipe capability as reserved fd 1024. */
+#define RBT_MEMPIPE_FD 1024
+void rbt_musl_bridge_bind_pipe(uint64_t va, uint64_t bytes);
+void rbt_musl_bridge_probe_pipe(uint64_t pipe_cap);
+int rbt_musl_bridge_mempipe_fd(void);
+
 /* Primary syscall dispatch entry point invoked by patched musl 1.2.5.
  * Returns >= 0 (or canonical mapped VA for mmap/brk) on success, or
  * negative -errno on failure (Linux x86-64 syscall return convention).
