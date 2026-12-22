@@ -536,7 +536,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     override _.Reset() =
         runner.Cancel()
-        rptr <- 0UL; wptr <- 0UL; ib <- None; faulted <- false; retrying <- false; fw.Clear()
+        rptr <- 0UL; wptr <- 0UL; ib <- None; faulted <- false; retrying <- false; unknownOps.Clear(); fw.Clear()
         for a in Sdma0.SDMA0_UCODE_ADDR .. Sdma0.SDMA0_UCODE_ADDR + 0x1FF do r.Claim a
         r.Plain(Sdma0.SDMA0_POWER_CNTL, 0x4003C050u)
         r.Plain(Sdma0.SDMA0_F32_CNTL, 1u)                    // halted until the driver starts it
@@ -546,7 +546,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let idle = ib.IsNone && (size < 64UL || rptr % size = wptr % size)
             if idle then 0x46DEE567u else 0x46DEE566u)       // reset value of an idle SDMA (IDLE bit0)
         r.OnWrite(Sdma0.SDMA0_UCODE_DATA, fun a v -> r.[a] <- v; fw.Load())
-        r.OnWrite(Sdma0.SDMA0_GFX_RB_BASE, fun a v -> r.[a] <- v; rptr <- 0UL; faulted <- false; retrying <- false)
+        r.OnWrite(Sdma0.SDMA0_GFX_RB_BASE, fun a v -> r.[a] <- v; rptr <- 0UL; ib <- None; faulted <- false; retrying <- false)
         r.OnWrite(Sdma0.SDMA0_GFX_RB_RPTR, fun a v ->
             r.[a] <- v
             if r.[Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE] &&& 1u <> 0u then rptr <- (rptr &&& 0xFFFFFFFF00000000UL) ||| uint64 v)
