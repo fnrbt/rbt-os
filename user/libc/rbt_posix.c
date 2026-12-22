@@ -869,6 +869,15 @@ int rbt_posix_register_socket(rbt_posix_ctx_t *ctx, int64_t sock_handle,
     return fd;
 }
 
+int rbt_posix_socket_handle(const rbt_posix_ctx_t *ctx, int fd, int64_t *out_handle) {
+    if (!ctx || !ctx->initialized || !out_handle) return EINVAL;
+    const rbt_ofd_t *ofd = fd_get(ctx, fd, NULL);
+    if (!ofd) return EBADF;
+    if (ofd->kind != RBT_FD_SOCKET) return EINVAL;
+    *out_handle = ofd->backing_handle;
+    return 0;
+}
+
 int rbt_vfs_mount_pkg(rbt_posix_ctx_t *ctx, const char *mount_path,
                       uint64_t pkg_cap, const rbt_pkg_ops_t *ops, void *user) {
     if (!ctx || !ctx->initialized || !ops) return set_err(ctx, EINVAL);
