@@ -1,8 +1,9 @@
-/// Pure deterministic edge-case checks for SDHCI CSD/CID parsers (os/sdhci.fs),
-/// HDA power/mic/connection helpers (os/hda.fs), VT-d/AMD-Vi QI/command-ring/IR
-/// guards (os/vtd.fs, os/amdvi.fs, os/iommu.fs), NVMe ring/CSTS/CC/PRP/LBAF helpers
-/// (os/nvme.fs), AHCI slot/PRD/bounds helpers (os/ahci.fs), and xHCI
-/// TRB/event-ring/status/port-state helpers (os/xhci.fs). Verifies the copied
+/// Pure deterministic edge-case checks for SDHCI CSD/CID/clock/wait/OCR/retry
+/// helpers (os/sdhci.fs), HDA power/mic/connection/CORB/RIRB/ring helpers
+/// (os/hda.fs), VT-d/AMD-Vi QI/command-ring/IR guards (os/vtd.fs, os/amdvi.fs,
+/// os/iommu.fs), NVMe ring/CSTS/CC/PRP/LBAF helpers (os/nvme.fs), AHCI
+/// slot/PRD/bounds helpers (os/ahci.fs), and xHCI TRB/event-ring/status/
+/// port-state/transfer-splitting helpers (os/xhci.fs). Verifies the copied
 /// pure helper bodies appear verbatim in the kernel sources so they cannot drift.
 ///
 /// Run: dotnet fsi fakeusb/Core/Tests/PlatformPureTests.fsx
@@ -15,6 +16,34 @@ let private repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..",
 let private isOnes32 (v: int) = v = -1
 
 // ---- Verbatim pure helpers from os/sdhci.fs ----
+let private sdClockEncode (version: int) (baseKhz: int) (targetKhz: int) : int =
+    if version < 0 || version > 5 || baseKhz <= 0 || targetKhz <= 0 then -1
+    else
+        let maxDiv = if version < 2 then 256 else 2046
+        let mutable divisor = 1
+        while divisor <= maxDiv && int64 divisor * int64 targetKhz < int64 baseKhz do
+            if version < 2 then divisor <- divisor * 2
+            elif divisor = 1 then divisor <- 2
+            else divisor <- divisor + 2
+        if divisor > maxDiv then -1
+        else
+            let half = divisor / 2
+            ((half &&& 255) <<< 8) ||| ((half >>> 8) <<< 6) ||| 1
+
+let private sdWaitState (status: int) (event: int) : int =
+    if isOnes32 status then -1
+    else
+        let bits = status &&& (event ||| 0x8080)
+        if bits = 0 then 0
+        elif bits = event then 1
+        else -1
+
+let private sdOcrReady (ocr: int) (window: int) : bool =
+    not (isOnes32 ocr) && ocr &&& 0x80000000 <> 0 && ocr &&& window <> 0
+
+let private sdReadRetryable (status: int) : bool =
+    not (isOnes32 status) && status &&& 0x00770000 <> 0 && status &&& 0xFF880080 = 0
+
 let private sdParseCsd (r3: int) (r2: int) (r1: int) (r0: int) (highCapacity: bool) : int64 =
     if isOnes32 r3 && isOnes32 r2 && isOnes32 r1 && isOnes32 r0 then 0L
     else
@@ -48,6 +77,24 @@ let private sdParseCid (r3: int) (r2: int) (r1: int) (r0: int) (mmc: bool) : str
         struct (mid, oid, psn)
 
 // ---- Verbatim pure helpers from os/hda.fs ----
+let private hdaCorbNext (wpos: int) : int =
+    (wpos + 1) &&& 0xFF
+
+let private hdaRirbNext (rawWp: int) (rpos: int) : int =
+    if isOnes32 rawWp || rawWp = 0xFFFF then -2
+    else
+        let wp = rawWp &&& 0xFF
+        let rp = rpos &&& 0xFF
+        if wp = rp then -1 else (rp + 1) &&& 0xFF
+
+let private hdaRirbStsClear (sts: int) : int =
+    if isOnes32 sts || sts = 0xFF then 0 else sts &&& 5
+
+let private hdaRingDelta (cur: int) (prev: int) (size: int) : int =
+    if size <= 0 || isOnes32 cur || isOnes32 prev then -1
+    elif cur < 0 || cur >= size || prev < 0 || prev >= size then -1
+    else (cur - prev + size) % size
+
 let private hdaDecodeConnections (dest: int[]) count (word: int) bits entries =
     if entries = 0 then count
     elif (bits <> 8 && bits <> 16) || count < 0 || count >= dest.Length || entries < 0 || entries > 32 / bits then -1
@@ -233,6 +280,32 @@ let private xhciPortReady (ps: int) (resetChange: int) : bool =
         let ready = 2 ||| 1 ||| resetChange
         (ps &&& ((1 <<< 17) ||| ready)) = ready
 
+let private xhciBoundary64k (addr: int64) : int =
+    65536 - int (addr &&& 0xFFFFL)
+
+let private xhciBulkTrbCount (addr: int64) (len: int) (zlp: bool) : int =
+    if len <= 0 then (if zlp then 1 else 0)
+    else
+        let room = xhciBoundary64k addr
+        let extra =
+            if len <= room then 0
+            else (len - room - 1) / 65536 + 1
+        1 + extra + (if zlp then 1 else 0)
+
+let private xhciBulkChunkLen (addr: int64) (remaining: int) : int =
+    if remaining <= 0 then 0
+    else min remaining (xhciBoundary64k addr)
+
+let private xhciTdSize (totalLen: int) (posAfter: int) (maxPacket: int) (last: bool) : int =
+    if last || maxPacket <= 0 || totalLen <= 0 then 0
+    else
+        let packets = (totalLen - 1) / maxPacket + 1
+        let donePkts = if posAfter <= 0 then 0 else posAfter / maxPacket
+        let rem = packets - donePkts
+        if rem <= 0 then 0
+        elif rem > 31 then 31
+        else rem
+
 let private usbCcStatus (cc: int) =
     if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
     elif cc = 6 then USB_ESTALL
@@ -260,6 +333,40 @@ let private containsBlock (fileRel: string) (block: string) =
     text.Contains(block.Replace("\r\n", "\n"))
 
 // Verify verbatim source match against os/sdhci.fs and os/hda.fs.
+check "source sync: sdClockEncode" (containsBlock "os/sdhci.fs" """let sdClockEncode (version: int) (baseKhz: int) (targetKhz: int) : int =
+    if version < 0 || version > 5 || baseKhz <= 0 || targetKhz <= 0 then -1
+    else
+        let maxDiv = if version < 2 then 256 else 2046
+        let mutable divisor = 1
+        while divisor <= maxDiv && int64 divisor * int64 targetKhz < int64 baseKhz do
+            if version < 2 then divisor <- divisor * 2
+            elif divisor = 1 then divisor <- 2
+            else divisor <- divisor + 2
+        if divisor > maxDiv then -1
+        else
+            let half = divisor / 2
+            ((half &&& 255) <<< 8) ||| ((half >>> 8) <<< 6) ||| 1""")
+
+check "source sync: sdWaitState" (containsBlock "os/sdhci.fs" """let sdWaitState (status: int) (event: int) : int =
+    if isOnes32 status then -1
+    else
+        let bits = status &&& (event ||| 0x8080)
+        if bits = 0 then 0
+        elif bits = event then 1
+        else -1""")
+
+check "source sync: sdOcrReady" (containsBlock "os/sdhci.fs" """let sdOcrReady (ocr: int) (window: int) : bool =
+    not (isOnes32 ocr) && ocr &&& 0x80000000 <> 0 && ocr &&& window <> 0""")
+
+check "source sync: sdReadRetryable" (containsBlock "os/sdhci.fs" """let sdReadRetryable (status: int) : bool =
+    not (isOnes32 status) && status &&& 0x00770000 <> 0 && status &&& 0xFF880080 = 0""")
+
+let sdhciText = File.ReadAllText(Path.Combine(repoRoot, "os/sdhci.fs")).Replace("\r\n", "\n")
+check "sdPowerUp guards R1 and OCR disconnect" (
+    sdhciText.Contains("not (isOnes32 r1) && r1 &&& 0x20 <> 0") &&
+    sdhciText.Contains("if isOnes32 raw then ok <- false") &&
+    sdhciText.Contains("if ok && sdOcrReady ocr window then ocr else 0"))
+
 check "source sync: sdParseCsd" (containsBlock "os/sdhci.fs" """let sdParseCsd (r3: int) (r2: int) (r1: int) (r0: int) (highCapacity: bool) : int64 =
     if isOnes32 r3 && isOnes32 r2 && isOnes32 r1 && isOnes32 r0 then 0L
     else
@@ -291,6 +398,33 @@ check "source sync: sdParseCid" (containsBlock "os/sdhci.fs" """let sdParseCid (
         let oid = r3 &&& 0xFFFF
         let psn = ((r1 &&& 0xFFFF) <<< 16) ||| ((r0 >>> 16) &&& 0xFFFF)
         struct (mid, oid, psn)""")
+
+check "source sync: hdaCorbNext" (containsBlock "os/hda.fs" """let hdaCorbNext (wpos: int) : int =
+    (wpos + 1) &&& 0xFF""")
+
+check "source sync: hdaRirbNext" (containsBlock "os/hda.fs" """let hdaRirbNext (rawWp: int) (rpos: int) : int =
+    if isOnes32 rawWp || rawWp = 0xFFFF then -2
+    else
+        let wp = rawWp &&& 0xFF
+        let rp = rpos &&& 0xFF
+        if wp = rp then -1 else (rp + 1) &&& 0xFF""")
+
+check "source sync: hdaRirbStsClear" (containsBlock "os/hda.fs" """let hdaRirbStsClear (sts: int) : int =
+    if isOnes32 sts || sts = 0xFF then 0 else sts &&& 5""")
+
+check "source sync: hdaRingDelta" (containsBlock "os/hda.fs" """let hdaRingDelta (cur: int) (prev: int) (size: int) : int =
+    if size <= 0 || isOnes32 cur || isOnes32 prev then -1
+    elif cur < 0 || cur >= size || prev < 0 || prev >= size then -1
+    else (cur - prev + size) % size""")
+
+let hdaText = File.ReadAllText(Path.Combine(repoRoot, "os/hda.fs")).Replace("\r\n", "\n")
+check "hda.fs guards GCTL, RIRBSTS, and LPIB disconnect" (
+    hdaText.Contains("if a = 0 || isOnes32 gctl1 then 0") &&
+    hdaText.Contains("let next = hdaRirbNext (hdaR16 d hdaRirbWp) d.RirbRpos") &&
+    hdaText.Contains("let rsts = hdaRirbStsClear (regRd8 d.Bar hdaRirbSts)") &&
+    hdaText.Contains("let delta = hdaRingDelta pos (tg d (568 + s)) stRingBytes") &&
+    hdaText.Contains("let delay = hdaRingDelta pos lpib stRingBytes") &&
+    hdaText.Contains("if fifo < 0 || fifo > stRingBytes / 2"))
 
 check "source sync: hdaDecodeConnections" (containsBlock "os/hda.fs" """let hdaDecodeConnections (dest: int[]) count (word: int) bits entries =
     if entries = 0 then count
@@ -589,11 +723,41 @@ check "source sync: xhciPortReady" (containsBlock "os/xhci.fs" """let xhciPortRe
         let ready = 2 ||| 1 ||| resetChange
         (ps &&& ((1 <<< 17) ||| ready)) = ready""")
 
+check "source sync: xhciBoundary64k" (containsBlock "os/xhci.fs" """let xhciBoundary64k (addr: int64) : int =
+    65536 - int (addr &&& 0xFFFFL)""")
+
+check "source sync: xhciBulkTrbCount" (containsBlock "os/xhci.fs" """let xhciBulkTrbCount (addr: int64) (len: int) (zlp: bool) : int =
+    if len <= 0 then (if zlp then 1 else 0)
+    else
+        let room = xhciBoundary64k addr
+        let extra =
+            if len <= room then 0
+            else (len - room - 1) / 65536 + 1
+        1 + extra + (if zlp then 1 else 0)""")
+
+check "source sync: xhciBulkChunkLen" (containsBlock "os/xhci.fs" """let xhciBulkChunkLen (addr: int64) (remaining: int) : int =
+    if remaining <= 0 then 0
+    else min remaining (xhciBoundary64k addr)""")
+
+check "source sync: xhciTdSize" (containsBlock "os/xhci.fs" """let xhciTdSize (totalLen: int) (posAfter: int) (maxPacket: int) (last: bool) : int =
+    if last || maxPacket <= 0 || totalLen <= 0 then 0
+    else
+        let packets = (totalLen - 1) / maxPacket + 1
+        let donePkts = if posAfter <= 0 then 0 else posAfter / maxPacket
+        let rem = packets - donePkts
+        if rem <= 0 then 0
+        elif rem > 31 then 31
+        else rem""")
+
 let xhciText = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
 check "xhciControlXfer guards TRB_STOP_EP and TRB_SET_TR_DEQUEUE disconnect" (
     xhciText.Contains("if isOnes32 (regRd32 hc.xhciOpBase 4<regoff>) then\n            let mutable dev = xhciDevice hc slot") &&
     xhciText.Contains("controller disconnected during control stop") &&
     xhciText.Contains("controller disconnected during control dequeue update"))
+
+check "usbMscBulk guards TRB_STOP_EP disconnect" (
+    xhciText.Contains("controller disconnected during storage timeout cleanup") &&
+    xhciText.Contains("controller disconnected during storage stop"))
 
 check "source sync: usbCcStatus" (containsBlock "os/xhci.fs" """let usbCcStatus (cc: int) =
     if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
@@ -904,6 +1068,129 @@ check "xhciPortReady: requires CCS+PED+resetChange, rejects CSC and disconnect" 
     not (xhciPortReady (3 ||| prc ||| csc) prc) &&
     not (xhciPortReady -1 prc) &&
     not (xhciPortReady -1 0))
+
+// ---- Wave 8: SDHCI clock/wait/OCR/retry edge cases ----
+check "sdClockEncode: bypass, power-of-two v1/v2, even v3+, upper bits, invalid params" (
+    sdClockEncode 1 25000 25000 = 0x0001 &&
+    sdClockEncode 1 25000 400 = 0x2001 &&
+    sdClockEncode 1 200000 400 = -1 &&
+    sdClockEncode 3 50000 25000 = 0x0101 &&
+    sdClockEncode 3 200000 98 = 0xFDC1 &&
+    sdClockEncode 3 200000 97 = -1 &&
+    sdClockEncode -1 25000 400 = -1 &&
+    sdClockEncode 6 25000 400 = -1 &&
+    sdClockEncode 3 0 400 = -1 &&
+    sdClockEncode 3 25000 0 = -1 &&
+    sdClockEncode 3 Int32.MaxValue 1 = -1)
+
+check "sdWaitState: pending, matched, error, removed, disconnect" (
+    sdWaitState 0 1 = 0 &&
+    sdWaitState 0x20 1 = 0 &&
+    sdWaitState 1 1 = 1 &&
+    sdWaitState 0x21 1 = 1 &&
+    sdWaitState 0x8001 1 = -1 &&
+    sdWaitState 0x81 1 = -1 &&
+    sdWaitState 0x80 2 = -1 &&
+    sdWaitState -1 1 = -1 &&
+    sdWaitState -1 0x20 = -1)
+
+check "sdOcrReady: rejects disconnect, busy, wrong window; accepts ready match" (
+    sdOcrReady (0xC0300000) 0x00300000 &&
+    sdOcrReady (0x80060000) 0x00060000 &&
+    not (sdOcrReady -1 0x00300000) &&
+    not (sdOcrReady 0x00300000 0x00300000) &&
+    not (sdOcrReady (0xC0000000) 0x00300000) &&
+    not (sdOcrReady 0 0x00300000))
+
+check "sdReadRetryable: plain transport errors retry, removal/fatal/disconnect do not" (
+    sdReadRetryable 0x00010000 &&
+    sdReadRetryable 0x00770000 &&
+    not (sdReadRetryable 0) &&
+    not (sdReadRetryable 0x00010080) &&
+    not (sdReadRetryable 0x00090000) &&
+    not (sdReadRetryable 0x02010000) &&
+    not (sdReadRetryable -1))
+
+// ---- Wave 8: HDA CORB/RIRB/ring delta edge cases ----
+check "hdaCorbNext: increments and wraps at 255 -> 0" (
+    hdaCorbNext 0 = 1 &&
+    hdaCorbNext 254 = 255 &&
+    hdaCorbNext 255 = 0 &&
+    hdaCorbNext -1 = 0 &&
+    hdaCorbNext 511 = 0)
+
+check "hdaRirbNext: disconnect (-2), empty (-1), advance and wrap (0..255)" (
+    hdaRirbNext 0xFFFF 0 = -2 &&
+    hdaRirbNext -1 0 = -2 &&
+    hdaRirbNext 0 0 = -1 &&
+    hdaRirbNext 5 5 = -1 &&
+    hdaRirbNext 0x105 5 = -1 &&
+    hdaRirbNext 1 0 = 1 &&
+    hdaRirbNext 255 254 = 255 &&
+    hdaRirbNext 0 255 = 0 &&
+    hdaRirbNext 3 255 = 0 &&
+    hdaRirbNext 1 256 = 1)
+
+check "hdaRirbStsClear: masks RINTFL|RIRBOIS (0x05), zero on disconnect" (
+    hdaRirbStsClear 0 = 0 &&
+    hdaRirbStsClear 1 = 1 &&
+    hdaRirbStsClear 4 = 4 &&
+    hdaRirbStsClear 5 = 5 &&
+    hdaRirbStsClear 0xFA = 0 &&
+    hdaRirbStsClear 0xFF = 0 &&
+    hdaRirbStsClear -1 = 0)
+
+check "hdaRingDelta: normal advance, wrap, disconnect, out-of-range, non-positive size" (
+    hdaRingDelta 512 0 32768 = 512 &&
+    hdaRingDelta 0 0 32768 = 0 &&
+    hdaRingDelta 128 32640 32768 = 256 &&
+    hdaRingDelta 32767 0 32768 = 32767 &&
+    hdaRingDelta -1 0 32768 = -1 &&
+    hdaRingDelta 0 -1 32768 = -1 &&
+    hdaRingDelta 32768 0 32768 = -1 &&
+    hdaRingDelta 0 32768 32768 = -1 &&
+    hdaRingDelta 0 0 0 = -1 &&
+    hdaRingDelta 0 0 -1 = -1)
+
+// ---- Wave 8: xHCI 64 KiB boundary split & TD Size edge cases ----
+check "xhciBoundary64k: aligned, unaligned, last byte, 64-bit addresses" (
+    xhciBoundary64k 0x10000L = 65536 &&
+    xhciBoundary64k 0x10001L = 65535 &&
+    xhciBoundary64k 0x1F000L = 4096 &&
+    xhciBoundary64k 0x1FFFFL = 1 &&
+    xhciBoundary64k 0x100000000L = 65536 &&
+    xhciBoundary64k 0x10000FFFFL = 1)
+
+check "xhciBulkTrbCount: aligned, unaligned, ZLP, 2 MiB max, overflow-safe" (
+    xhciBulkTrbCount 0x10000L 0 false = 0 &&
+    xhciBulkTrbCount 0x10000L 0 true = 1 &&
+    xhciBulkTrbCount 0x10000L 65536 false = 1 &&
+    xhciBulkTrbCount 0x10000L 65537 false = 2 &&
+    xhciBulkTrbCount 0x10000L 65536 true = 2 &&
+    xhciBulkTrbCount 0x1FFFFL 1 false = 1 &&
+    xhciBulkTrbCount 0x1FFFFL 65537 false = 2 &&
+    xhciBulkTrbCount 0x1FFFFL 65538 false = 3 &&
+    xhciBulkTrbCount 0x1FFFFL 2097152 false = 33 &&
+    xhciBulkTrbCount 0x1FFFFL Int32.MaxValue false = 32769)
+
+check "xhciBulkChunkLen: clamps to remaining or 64 KiB boundary" (
+    xhciBulkChunkLen 0x10000L 0 = 0 &&
+    xhciBulkChunkLen 0x10000L -10 = 0 &&
+    xhciBulkChunkLen 0x10000L 4096 = 4096 &&
+    xhciBulkChunkLen 0x10000L 131072 = 65536 &&
+    xhciBulkChunkLen 0x1FFFFL 100 = 1 &&
+    xhciBulkChunkLen 0x1F800L 4096 = 2048)
+
+check "xhciTdSize: last=0, clamp 31, unaligned split, ZLP, invalid mps, overflow-safe" (
+    xhciTdSize 65536 65536 512 true = 0 &&
+    xhciTdSize 65536 4096 512 false = 31 &&
+    xhciTdSize 65536 64000 512 false = 3 &&
+    xhciTdSize 65536 65536 512 false = 0 &&
+    xhciTdSize 70000 65536 512 false = 9 &&
+    xhciTdSize 70000 65535 512 false = 10 &&
+    xhciTdSize 65536 4096 0 false = 0 &&
+    xhciTdSize 0 0 512 false = 0 &&
+    xhciTdSize Int32.MaxValue 0 512 false = 31)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
