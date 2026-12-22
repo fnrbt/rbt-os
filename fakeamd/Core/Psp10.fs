@@ -100,7 +100,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
             let src = mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
             let size = int (rd32 cmdBuf (u + 8))
             let t = int (rd32 cmdBuf (u + 12))
-            if size < 0 || tmrSize = 0UL || uint64 size > tmrSize - tmrNext then
+            if size < 0 || tmrSize = 0UL || tmrNext >= tmrSize || uint64 size > tmrSize - tmrNext then
                 ctx.Warn($"""PSP: LOAD_IP_FW {PspFw.name t}: no room in TMR""")
                 status <- 0xFFFF0005u
             else
@@ -136,11 +136,16 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         wr32 cmdBuf 872 fwLo
         wr32 cmdBuf 876 fwHi
         if status <> 0u then failures <- failures + 1
-        commands <- commands + 1
 
     // TA shared buffers: LOAD_TA gives cmd_buf_phy_addr (u+16/u+20) and len;
     // remember them so INVOKE can answer in the TA's protocol.
     let taShared = Dictionary<uint32, uint64>()
+
+    let rollbackSession (id: uint32) (prevNextSession: uint32) (sid: uint32) =
+        if id = 1u || id = 4u then
+            sessions.Remove(sid) |> ignore
+            taShared.Remove(sid) |> ignore
+            nextSession <- prevNextSession
 
     let processRing (wptr: uint32) =
         if ringActive then
@@ -203,20 +208,24 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                             failures <- failures + 1
                             stop <- true
                         else
+                            let prevNextSession = nextSession
                             execute ()
-                            // Record TA shared buffer registered at LOAD_TA
-                            if id = 1u then
-                                let sid = rd32 cmdBuf 868
-                                taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))
+                            let sid = rd32 cmdBuf 868
                             if not (view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96)) then   // response first
+                                rollbackSession id prevNextSession sid
                                 ctx.Lint("psp_resp_fault", $"0x{cmdMc + 864UL:x}", $"PSP: response write fault at 0x{cmdMc + 864UL:x}")
                                 failures <- failures + 1
                                 stop <- true
                             elif not (tryWrite32 fenceMc fenceVal) then                     // then the fence
+                                rollbackSession id prevNextSession sid
                                 ctx.Lint("psp_fence_fault", $"0x{fenceMc:x}", $"PSP: fence write fault at 0x{fenceMc:x}")
                                 failures <- failures + 1
                                 stop <- true
                             else
+                                // Record TA shared buffer registered at LOAD_TA
+                                if id = 1u then
+                                    taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))
+                                commands <- commands + 1
                                 rptr <- (rptr + 16u) % sizeDw
 
     member _.Loaded(t: int) = loaded.ContainsKey t

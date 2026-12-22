@@ -51,10 +51,14 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
         size >= 64u && ((rptrVal &&& 0x3FFFCu) % size) <> (wptr % size)
     let wptrReg () = wptr ||| (if overflow then 1u else 0u)
     let raise () = ctx.Host.RaiseVector 0
+    let tmp4 = Array.zeroCreate<byte> 4
     let writeback () =
         if cntl () &&& (1u <<< 8) <> 0u then
             let wb = wbAddr ()
-            if wb <> 0UL then mem.Write32(wb, wptrReg ())
+            if wb <> 0UL then
+                BinaryPrimitives.WriteUInt32LittleEndian(Span(tmp4), wptrReg ())
+                if not (mem.Write(wb, tmp4, 0, 4)) then
+                    ctx.Lint("ih_wb_fault", "ih0", $"IH: wptr writeback fault at 0x{wb:x}")
     let entry = Array.zeroCreate<byte> 32
 
     member _.Posted = posted
@@ -88,12 +92,15 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
                     BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(20), iv.Data1)
                     BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(24), iv.Data2)
                     BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(28), iv.Data3)
-                    mem.Write(baseAddr + uint64 cur, entry, 0, 32) |> ignore
-                    wptr <- next
-                    r.[Osssys.IH_RB_WPTR] <- wptrReg ()
-                    posted <- posted + 1L
-                    writeback ()
-                    raise ()
+                    if not (mem.Write(baseAddr + uint64 cur, entry, 0, 32)) then
+                        ctx.Lint("ih_ring_fault", "ih0", $"IH: IV write fault at 0x{baseAddr + uint64 cur:x}")
+                        dropped <- dropped + 1L
+                    else
+                        wptr <- next
+                        r.[Osssys.IH_RB_WPTR] <- wptrReg ()
+                        posted <- posted + 1L
+                        writeback ()
+                        raise ()
 
     /// The PASID the driver bound to (vmid, hub) through IH_VMID_n_LUT[_MM].
     member _.PasidOf(vmid: int, mmhub: bool) =

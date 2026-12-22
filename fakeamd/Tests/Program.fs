@@ -9045,6 +9045,432 @@ let private testVegaW21FaultPaths (chipName: string) =
         (pspOk && vcnOk && gfxOk)
         $"psp={pspOk}({pspSetupOk}/{pspTmrWriteFaultOk}/{pspTmrRetryOk}/{pspRespFaultOk}/{pspRespRetryOk}/{pspFenceFaultOk}/{pspFenceRetryOk}) vcn={vcnOk}({decShift25Ok}/{decShift31Ok}/{vcnDecFenceFaultOk}/{vcnEncFenceFaultOk}/{vcnJpegFenceFaultOk}) gfx={gfxOk}({ceRingFaultOk}/{ceIbFaultOk}/{dmaWrFaultOk}/{waitSet}/{waitSticky}/{waitDoneStillFaulted}/{waitCleared}/{partSet}/{partSticky}/{partDoneStillFaulted}/{partCleared})"
 
+let private testVegaW22FaultPaths (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let rawHost = TestHost(4 * 1048576)
+    let mutable denyWriteStart = 0UL
+    let mutable denyWriteEnd = 0UL
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) =
+                if denyWriteEnd > denyWriteStart && a < denyWriteEnd && a + uint64 l > denyWriteStart then false
+                else (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(level, msg) = (rawHost :> IAmdHost).Log(level, msg) }
+    let clock = ManualClock()
+    let lintMsgs = ResizeArray<string>()
+    let lint = Lint(fun m -> lintMsgs.Add m)
+    let regs = RegFile(int (opts.Chip.MmioBarSize / 4L), fun _ _ -> ())
+    let ctx =
+        { Chip = opts.Chip; Opts = opts; Regs = regs; Host = host; Clock = clock
+          VramBase = AmdOptions.vramBase opts; VramSize = 16UL * 1048576UL; Linter = lint }
+    let mem = PhysMem(host)
+    let gmc = Gmc9(ctx, mem)
+    let ih = Ih4(ctx, mem)
+    let gfx = Gfx9(ctx, gmc, ih)
+    let psp = Psp10(ctx, gmc)
+    let sdma = Sdma4(ctx, gmc, ih)
+    gmc.Reset(); ih.Reset(); gfx.Reset(); psp.Reset(); sdma.Reset()
+
+    let gartPt = 0x15_0000UL
+    let pRing = 0x15_1000UL      // VA 0x0000
+    let pIb = 0x15_2000UL        // VA 0x1000
+    let pData = 0x15_3000UL      // VA 0x2000
+    let pShm = 0x15_4000UL       // VA 0x3000
+    // VA 0x4000 unmapped
+    let pTmr0 = 0x15_5000UL      // VA 0x5000
+    let pTmr1 = 0x15_6000UL      // VA 0x6000
+    let pFwSrc0 = 0x15_7000UL    // VA 0x7000
+    let pFwSrc1 = 0x15_8000UL    // VA 0x8000
+    let pKiqRing = 0x15_9000UL   // VA 0x9000
+    let pMqd = 0x15_A000UL       // VA 0xA000
+    let setGart idx pte = rawHost.W64(gartPt + uint64 (idx * 8), pte)
+    for (ptbLo, ptbHi, sLo, sHi, eLo, eHi, c0) in
+        [ (Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32,
+           Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32,
+           Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32,
+           Mmhub.VM_CONTEXT0_CNTL)
+          (Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32,
+           Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32,
+           Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32,
+           Gc.VM_CONTEXT0_CNTL) ] do
+        regs.Write(ptbLo, uint32 gartPt); regs.Write(ptbHi, uint32 (gartPt >>> 32))
+        regs.Write(sLo, 0u); regs.Write(sHi, 0u)
+        regs.Write(eLo, 10u); regs.Write(eHi, 0u)
+        regs.Write(c0, 1u)
+    setGart 0 (pRing ||| 1UL)
+    setGart 1 (pIb ||| 1UL)
+    setGart 2 (pData ||| 1UL)
+    setGart 3 (pShm ||| 1UL)
+    setGart 4 0UL
+    setGart 5 (pTmr0 ||| 1UL)
+    setGart 6 (pTmr1 ||| 1UL)
+    setGart 7 (pFwSrc0 ||| 1UL)
+    setGart 8 (pFwSrc1 ||| 1UL)
+    setGart 9 (pKiqRing ||| 1UL)
+    setGart 10 (pMqd ||| 1UL)
+
+    let writeDws phys off (dws: uint32[]) =
+        for i = 0 to dws.Length - 1 do rawHost.W32(phys + off + uint64 (i * 4), dws.[i])
+    let hasLint (substr: string) = lintMsgs |> Seq.exists (fun m -> m.Contains substr)
+
+    // 1. Psp10: unaligned TMR underflow guard + LOAD_TA idempotent retry after resp/fence write fault.
+    regs.Write(Mp.MP0_SMN_C2PMSG_69, 0u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_70, 0u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_71, 0x1000u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_64, 2u <<< 16)
+    let writePspFrame slot cmdMc fenceMc fenceVal =
+        let off = uint64 (slot * 64)
+        rawHost.W64(pRing + off + 0UL, cmdMc)
+        rawHost.W64(pRing + off + 12UL, fenceMc)
+        rawHost.W32(pRing + off + 20UL, fenceVal)
+    let clearCmd () = for i = 0 to 255 do rawHost.W32(pIb + uint64 (i * 4), 0u)
+
+    // SETUP_TMR with unaligned size 0x1500 at VA 0x5000 (pages 5 and 6 mapped).
+    clearCmd ()
+    rawHost.W32(pIb + 8UL, 5u) // SETUP_TMR
+    rawHost.W64(pIb + 28UL, 0x5000UL)
+    rawHost.W32(pIb + 36UL, 0x1500u)
+    writePspFrame 0 0x1000UL 0x2000UL 0xC001u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 16u)
+
+    // Load 0x1100 bytes -> succeeds, tmrNext rounds up to 0x2000 > tmrSize (0x1500).
+    clearCmd ()
+    rawHost.W32(pFwSrc0, 0x1122_3344u)
+    rawHost.W32(pIb + 8UL, 6u) // LOAD_IP_FW
+    rawHost.W64(pIb + 28UL, 0x7000UL)
+    rawHost.W32(pIb + 36UL, 0x1100u)
+    rawHost.W32(pIb + 40UL, uint32 PspFw.SDMA0)
+    writePspFrame 1 0x1000UL 0x2000UL 0xC002u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 32u)
+    let pspFirstFwOk = psp.Loaded PspFw.SDMA0 && rawHost.R32(pIb + 864UL) = 0u
+
+    // Second LOAD_IP_FW (0x100 bytes): previously underflowed tmrSize - tmrNext! Must fail with 0xFFFF0005u.
+    clearCmd ()
+    rawHost.W32(pIb + 8UL, 6u)
+    rawHost.W64(pIb + 28UL, 0x7000UL)
+    rawHost.W32(pIb + 36UL, 0x100u)
+    rawHost.W32(pIb + 40UL, uint32 PspFw.RLC_G)
+    writePspFrame 2 0x1000UL 0x2000UL 0xC003u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 48u)
+    let pspTmrNoUnderflowOk =
+        not (psp.Loaded PspFw.RLC_G) &&
+        rawHost.R32(pIb + 864UL) = 0xFFFF0005u &&
+        rawHost.R32(pData) = 0xC003u
+
+    // LOAD_TA response write fault -> rollback session id so retry gets session 1 (no leak), no double-count.
+    let cmdsBeforeTa = psp.Commands
+    clearCmd ()
+    rawHost.W32(pIb + 8UL, 1u) // LOAD_TA
+    rawHost.W32(pIb + 36UL, 64u)
+    rawHost.W64(pIb + 44UL, 0x3000UL) // shm VA 0x3000
+    writePspFrame 3 0x1000UL 0x2000UL 0xC004u
+    denyWriteStart <- pIb + 864UL
+    denyWriteEnd <- pIb + 960UL
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 64u)
+    denyWriteStart <- 0UL; denyWriteEnd <- 0UL
+    let taRespFaultOk = psp.Commands = cmdsBeforeTa && hasLint "HWLINT psp_resp_fault:"
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 64u)
+    let taRespRetrySid = rawHost.R32(pIb + 868UL)
+    let taRespRetryOk = psp.Commands = cmdsBeforeTa + 1 && taRespRetrySid = 1u && rawHost.R32(pData) = 0xC004u
+
+    // LOAD_TA fence write fault -> response wrote sid 2, fence fault rolls back so retry ALSO gets sid 2!
+    clearCmd ()
+    rawHost.W32(pIb + 8UL, 1u) // LOAD_TA
+    rawHost.W32(pIb + 36UL, 64u)
+    rawHost.W64(pIb + 44UL, 0x3000UL)
+    writePspFrame 4 0x1000UL 0x4000UL 0xC005u // unmapped fence VA 0x4000
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 80u)
+    let taFenceFaultSid = rawHost.R32(pIb + 868UL)
+    let taFenceFaultOk = taFenceFaultSid = 2u && psp.Commands = cmdsBeforeTa + 1 && hasLint "HWLINT psp_fence_fault:"
+    // Fix fence address in frame 4 and retry -> same sid 2, commands = +2.
+    writePspFrame 4 0x1000UL 0x2000UL 0xC005u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 80u)
+    let taFenceRetrySid = rawHost.R32(pIb + 868UL)
+    let taFenceRetryOk = taFenceRetrySid = 2u && psp.Commands = cmdsBeforeTa + 2 && rawHost.R32(pData) = 0xC005u
+
+    // INVOKE_CMD on session 2 (QUERY_TA) uses shm registered on committed retry!
+    rawHost.W32(pShm + 0UL, 1u); rawHost.W32(pShm + 4UL, 1u); rawHost.W32(pShm + 8UL, 0u); rawHost.W32(pShm + 32UL, 0u)
+    clearCmd ()
+    rawHost.W32(pIb + 8UL, 3u) // INVOKE_CMD
+    rawHost.W32(pIb + 28UL, 2u)
+    rawHost.W32(pIb + 32UL, 1u)
+    writePspFrame 5 0x1000UL 0x2000UL 0xC006u
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 96u)
+    let taInvokeOk = rawHost.R32(pShm + 4UL) = 0u && rawHost.R32(pShm + 32UL) = 0xABu
+    let pspOk = pspFirstFwOk && pspTmrNoUnderflowOk && taRespFaultOk && taRespRetryOk && taFenceFaultOk && taFenceRetryOk && taInvokeOk
+
+    // 2. Gfx9: short COND_EXEC + remaining unchecked reads/writes + reportRptr + KIQ mapQueue wptr/unmapQueue MQD wb + QUERY_STATUS.
+    let pm4Hdr op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let writePkt va v = [| pm4Hdr 0x37u 3; (2u <<< 8); uint32 va; uint32 (va >>> 32); v |]
+    let condExecShortPkt () = [| pm4Hdr 0x22u 2; 0x2000u; 0u; 0u |] // len = 4 (< 5)
+    let waitRegMemPkt va refVal = [| pm4Hdr 0x3Cu 5; (1u <<< 4) ||| 3u; uint32 va; uint32 (va >>> 32); refVal; 0xFFFF_FFFFu; 4u |]
+    let waitRegMem64Pkt va = [| pm4Hdr 0x93u 7; (1u <<< 4) ||| 3u; uint32 va; uint32 (va >>> 32); 1u; 0u; 0xFFFF_FFFFu; 0xFFFF_FFFFu; 4u |]
+    let copyDataMemPkt srcVa dstVa = [| pm4Hdr 0x40u 4; (1u <<< 8) ||| 1u; uint32 srcVa; uint32 (srcVa >>> 32); uint32 dstVa; uint32 (dstVa >>> 32) |]
+    let releaseMemPkt va = [| pm4Hdr 0x49u 5; 0u; (1u <<< 29) ||| (2u <<< 24); uint32 va; uint32 (va >>> 32); 0xDEADu; 0u |]
+    let eopPkt va = [| pm4Hdr 0x47u 4; 0u; uint32 va; (uint32 (va >>> 32) &&& 0xFFFFu) ||| (1u <<< 29) ||| (2u <<< 24); 0xBEEFu; 0u |]
+    let setPredPkt va = [| pm4Hdr 0x20u 2; (4u <<< 16); uint32 va; uint32 (va >>> 32) |]
+    let condIbPkt va = [| pm4Hdr 0x3Fu 12; (1u <<< 0) ||| (3u <<< 8); uint32 va; uint32 (va >>> 32); 0xFFFFu; 0u; 1u; 0u; 0x1000u; 0u; 4u; 0x1000u; 0u; 4u |]
+    let mapQueuePkt me pipe queue db mqd wptr =
+        [| pm4Hdr 0xA2u 5
+           ((1u <<< 29) ||| (uint32 (me - 1) <<< 18) ||| (uint32 pipe <<< 16) ||| (uint32 queue <<< 13))
+           (uint32 db <<< 2)
+           uint32 mqd; uint32 (mqd >>> 32)
+           uint32 wptr; uint32 (wptr >>> 32) |]
+    let unmapQueuePkt db = [| pm4Hdr 0xA3u 4; (1u <<< 29); (uint32 db <<< 2); 0u; 0u; 0u |]
+    let queryStatusPkt va = [| pm4Hdr 0xA4u 5; 0u; 0u; uint32 va; uint32 (va >>> 32); 0x1111u; 0x2222u |]
+
+    regs.Write(Gc.CP_PFP_UCODE_DATA, 1u)
+    regs.Write(Gc.CP_ME_RAM_DATA, 1u)
+    regs.Write(Gc.CP_MEC_ME1_UCODE_DATA, 1u)
+    regs.Write(Gc.CP_INT_CNTL_RING0, 1u <<< 26)
+    regs.Write(Gc.CP_RB0_BASE, 0u)
+    regs.Write(Gc.CP_RB0_BASE_HI, 0u)
+    regs.Write(Gc.CP_RB0_RPTR_ADDR, 0x3000u)
+    regs.Write(Gc.CP_RB0_RPTR_ADDR_HI, 0u)
+    regs.Write(Gc.CP_RB0_CNTL, 10u)
+    regs.Write(Gc.CP_ME_CNTL, 0u)
+    regs.Write(Gc.CP_RB0_RPTR, 0u)
+
+    let mutable gOff = 0
+    let runGfx (pkts: uint32[]) =
+        writeDws pRing (uint64 (gOff * 4)) pkts
+        gOff <- gOff + pkts.Length
+        regs.Write(Gc.CP_RB0_WPTR, uint32 gOff)
+        clock.Advance(1_000_000L)
+
+    // 2a. Short COND_EXEC on ring (len = 4) -> Faulted, trailing write aborted.
+    rawHost.W32(pData, 0xCAFE_1111u)
+    runGfx (Array.append (condExecShortPkt ()) (writePkt 0x2000UL 0xBAD0_0001u))
+    let gShortCeOk = gfx.GfxFaulted && rawHost.R32(pData) = 0xCAFE_1111u && hasLint "HWLINT pm4_cond_exec:"
+
+    // 2b. WAIT_REG_MEM read fault.
+    lintMsgs.Clear()
+    runGfx (waitRegMemPkt 0x4000UL 0x1234u)
+    let gWaitOk = gfx.GfxFaulted && hasLint "HWLINT cp_wait_fault: CP gfx: WAIT_REG_MEM read fault at 0x4000"
+
+    // 2c. WAIT_REG_MEM64 read fault.
+    lintMsgs.Clear()
+    runGfx (waitRegMem64Pkt 0x4000UL)
+    let gWait64Ok = gfx.GfxFaulted && hasLint "HWLINT cp_wait_fault: CP gfx: WAIT_REG_MEM64 read fault at 0x4000"
+
+    // 2d. COPY_DATA read fault does NOT overwrite dst, and write fault sets Faulted.
+    lintMsgs.Clear()
+    rawHost.W32(pData, 0x55AA_66BBu)
+    runGfx (copyDataMemPkt 0x4000UL 0x2000UL)
+    let gCopyRdOk = gfx.GfxFaulted && rawHost.R32(pData) = 0x55AA_66BBu && hasLint "HWLINT cp_copy_data_fault: CP gfx: COPY_DATA read fault at 0x4000"
+    lintMsgs.Clear()
+    runGfx (copyDataMemPkt 0x2000UL 0x4000UL)
+    let gCopyWrOk = gfx.GfxFaulted && hasLint "HWLINT cp_copy_data_fault: CP gfx: COPY_DATA write fault at 0x4000"
+
+    // 2e. RELEASE_MEM write fault suppresses EOP.
+    lintMsgs.Clear()
+    let eopsBefore = gfx.Eops
+    runGfx (releaseMemPkt 0x4000UL)
+    let gRelMemOk = gfx.GfxFaulted && gfx.Eops = eopsBefore && hasLint "HWLINT cp_release_mem_fault:"
+
+    // 2f. EVENT_WRITE_EOP write fault suppresses EOP.
+    lintMsgs.Clear()
+    runGfx (eopPkt 0x4000UL)
+    let gEopOk = gfx.GfxFaulted && gfx.Eops = eopsBefore && hasLint "HWLINT cp_eop_fault:"
+
+    // 2g. SET_PREDICATION read fault.
+    lintMsgs.Clear()
+    runGfx (setPredPkt 0x4000UL)
+    let gPredOk = gfx.GfxFaulted && hasLint "HWLINT cp_predication_fault:"
+
+    // 2h. WRITE_DATA write fault.
+    lintMsgs.Clear()
+    runGfx (writePkt 0x4000UL 0x9999u)
+    let gWriteDataOk = gfx.GfxFaulted && hasLint "HWLINT cp_write_data_fault:"
+
+    // 2i. COND_IB read fault.
+    lintMsgs.Clear()
+    runGfx (condIbPkt 0x4000UL)
+    let gCondIbOk = gfx.GfxFaulted && hasLint "HWLINT cp_cond_ib_fault:"
+
+    // 2j. reportRptr writeback fault.
+    lintMsgs.Clear()
+    regs.Write(Gc.CP_RB0_RPTR_ADDR, 0x4000u)
+    runGfx [| pm4Hdr 0x10u 0 |]
+    let gRptrWbOk = gfx.GfxFaulted && hasLint "HWLINT cp_rptr_fault:"
+    regs.Write(Gc.CP_RB0_RPTR_ADDR, 0x3000u)
+
+    // 2k. KIQ: MAP_QUEUES wptrAddr read fault, QUERY_STATUS write fault, unmapQueue MQD writeback fault.
+    for i = 0 to 255 do rawHost.W32(pMqd + uint64 (i * 4), 0u)
+    rawHost.W32(pMqd + uint64 (Gc.CP_MQD_BASE_ADDR - Gc.CP_MQD_BASE_ADDR + 128) * 4UL, 0xA000u)
+    rawHost.W32(pMqd + uint64 (Gc.CP_MQD_BASE_ADDR_HI - Gc.CP_MQD_BASE_ADDR + 128) * 4UL, 0u)
+    rawHost.W32(pMqd + uint64 (Gc.CP_HQD_PQ_BASE - Gc.CP_MQD_BASE_ADDR + 128) * 4UL, 0u)
+    rawHost.W32(pMqd + uint64 (Gc.CP_HQD_PQ_BASE_HI - Gc.CP_MQD_BASE_ADDR + 128) * 4UL, 0u)
+    rawHost.W32(pMqd + uint64 (Gc.CP_HQD_PQ_CONTROL - Gc.CP_MQD_BASE_ADDR + 128) * 4UL, 10u)
+    rawHost.W32(pMqd + uint64 (Gc.CP_HQD_VMID - Gc.CP_MQD_BASE_ADDR + 128) * 4UL, 0u)
+    regs.Write(Gc.CP_MEC_CNTL, 0u)
+    regs.Write(Gc.RLC_CP_SCHEDULERS, (1u <<< 5) ||| (0u <<< 3) ||| 0u) // KIQ = 1.0.0
+    regs.Write(Gc.GRBM_GFX_CNTL, (1u <<< 2)) // select me=1, pipe=0, queue=0
+    regs.Write(Gc.CP_HQD_PQ_BASE, 0x9000u >>> 8)
+    regs.Write(Gc.CP_HQD_PQ_BASE_HI, 0u)
+    regs.Write(Gc.CP_HQD_PQ_CONTROL, 10u)
+    regs.Write(Gc.CP_HQD_PQ_RPTR, 0u)
+    regs.Write(Gc.CP_HQD_PQ_WPTR_LO, 0u)
+    regs.Write(Gc.CP_HQD_PQ_WPTR_HI, 0u)
+    regs.Write(Gc.CP_HQD_PQ_DOORBELL_CONTROL, (0x30u <<< 2) ||| (1u <<< 30))
+    regs.Write(Gc.CP_HQD_VMID, 0u)
+    regs.Write(Gc.CP_HQD_ACTIVE, 1u)
+
+    lintMsgs.Clear()
+    let kiqMapBad = mapQueuePkt 1 0 1 0x40 0xA000UL 0x4000UL
+    writeDws pKiqRing 0UL kiqMapBad
+    ignore (gfx.Doorbell(0x30, uint64 kiqMapBad.Length))
+    clock.Advance(1_000_000L)
+    let gKiqWptrOk =
+        gfx.HqdFaulted(1, 0, 0) &&
+        gfx.HqdFaulted(1, 0, 1) &&
+        hasLint "HWLINT kiq_wptr_fault: KIQ: wptr read fault at 0x4000"
+
+    lintMsgs.Clear()
+    let kOff1 = kiqMapBad.Length
+    let kiqQueryBad = queryStatusPkt 0x4000UL
+    writeDws pKiqRing (uint64 (kOff1 * 4)) kiqQueryBad
+    ignore (gfx.Doorbell(0x30, uint64 (kOff1 + kiqQueryBad.Length)))
+    clock.Advance(1_000_000L)
+    let gKiqQueryOk = gfx.HqdFaulted(1, 0, 0) && hasLint "HWLINT cp_query_status_fault:"
+
+    lintMsgs.Clear()
+    let kOff2 = kOff1 + kiqQueryBad.Length
+    let kiqUnmap = unmapQueuePkt 0x40
+    writeDws pKiqRing (uint64 (kOff2 * 4)) kiqUnmap
+    denyWriteStart <- pMqd
+    denyWriteEnd <- pMqd + 4096UL
+    ignore (gfx.Doorbell(0x30, uint64 (kOff2 + kiqUnmap.Length)))
+    clock.Advance(1_000_000L)
+    denyWriteStart <- 0UL; denyWriteEnd <- 0UL
+    let gKiqUnmapWbOk = gfx.HqdFaulted(1, 0, 1) && hasLint "HWLINT kiq_mqd_wb_fault:"
+
+    let gfxOk =
+        gShortCeOk && gWaitOk && gWait64Ok && gCopyRdOk && gCopyWrOk &&
+        gRelMemOk && gEopOk && gPredOk && gWriteDataOk && gCondIbOk &&
+        gRptrWbOk && gKiqWptrOk && gKiqQueryOk && gKiqUnmapWbOk
+
+    // 3. Sdma4: unchecked read/write faults + POLL/IB abort + retrying fault preservation.
+    sdma.Firmware.Load()
+    regs.Write(Sdma0.SDMA0_GFX_RB_BASE, 0u)
+    regs.Write(Sdma0.SDMA0_GFX_RB_BASE_HI, 0u)
+    regs.Write(Sdma0.SDMA0_GFX_RB_RPTR_ADDR_LO, 0x3000u)
+    regs.Write(Sdma0.SDMA0_GFX_RB_RPTR_ADDR_HI, 0u)
+    regs.Write(Sdma0.SDMA0_GFX_RB_CNTL, (1u <<< 12) ||| (8u <<< 1) ||| 1u) // 1024 B ring
+    regs.Write(Sdma0.SDMA0_GFX_IB_CNTL, 0x101u)
+    regs.Write(Sdma0.SDMA0_F32_CNTL, 0u)
+    let mutable sOff = 0
+    let runSdma (pkts: uint32[]) =
+        writeDws pRing (uint64 (sOff * 4)) pkts
+        sOff <- (sOff + pkts.Length) % 256
+        regs.Write(Sdma0.SDMA0_GFX_RB_WPTR, uint32 (sOff * 4))
+        clock.Advance(1_000_000L)
+
+    lintMsgs.Clear()
+    runSdma [| 2u; 0x4000u; 0u; 0u; 0x1234_5678u |] // WRITE_LINEAR 1 dw
+    let sWriteOk = sdma.Faulted && hasLint "HWLINT sdma_write_fault:"
+
+    lintMsgs.Clear()
+    runSdma [| 5u; 0x4000u; 0u; 0xDEADu |] // FENCE
+    let sFenceOk = sdma.Faulted && hasLint "HWLINT sdma_fence_fault:"
+
+    lintMsgs.Clear()
+    runSdma [| 1u; 3u; 0u; 0x2000u; 0u; 0x4000u; 0u |] // COPY_LINEAR 4 B
+    let sCopyOk = sdma.Faulted && hasLint "HWLINT sdma_copy_fault:"
+
+    lintMsgs.Clear()
+    runSdma [| (2u <<< 30) ||| 11u; 0x4000u; 0u; 0x55u; 3u |] // CONST_FILL 4 B
+    let sFillOk = sdma.Faulted && hasLint "HWLINT sdma_fill_fault:"
+
+    lintMsgs.Clear()
+    runSdma [| 12u; 0x4000u; 0u; 1u; 0u; 0x2000u; 0u; 0x1000u; 0u; 0u |] // PTEPDE GEN
+    let sPteGenOk = sdma.Faulted && hasLint "HWLINT sdma_ptepde_fault: SDMA0: PTEPDE GEN"
+
+    lintMsgs.Clear()
+    runSdma [| (1u <<< 8) ||| 12u; 0x4000u; 0u; 0x2000u; 0u; 0xFFFFu; 0u; 0u |] // PTEPDE COPY
+    let sPteCopyOk = sdma.Faulted && hasLint "HWLINT sdma_ptepde_fault: SDMA0: PTEPDE COPY"
+
+    lintMsgs.Clear()
+    runSdma [| (1u <<< 8) ||| 13u; 0x4000u; 0u |] // TIMESTAMP GET
+    let sTsOk = sdma.Faulted && hasLint "HWLINT sdma_timestamp_fault:"
+
+    // POLL_REGMEM read fault aborts trailing FENCE.
+    lintMsgs.Clear()
+    rawHost.W32(pData, 0xAAAA_BBBBu)
+    runSdma [| 0x8000_0008u ||| (3u <<< 28); 0x4000u; 0u; 1u; 0xFFFFu; 4u
+               5u; 0x2000u; 0u; 0xBAD0_0001u |]
+    let sPollOk = sdma.Faulted && rawHost.R32(pData) = 0xAAAA_BBBBu && hasLint "HWLINT sdma_poll_fault:"
+
+    // INDIRECT IB read fault latches faulted & emits HWLINT (and continues ring per SDMA4 contract).
+    lintMsgs.Clear()
+    rawHost.W32(pData, 0u)
+    runSdma [| 4u; 0x4000u; 0u; 4u; 0u; 0u
+               5u; 0x2000u; 0u; 0x0000_E220u |]
+    let sIbOk = sdma.Faulted && rawHost.R32(pData) = 0x0000_E220u && hasLint "HWLINT sdma_ib_fault:"
+
+    // writeRptr fault.
+    lintMsgs.Clear()
+    regs.Write(Sdma0.SDMA0_GFX_RB_RPTR_ADDR_LO, 0x4000u)
+    runSdma [| 0u |] // NOP
+    let sRptrOk = sdma.Faulted && hasLint "HWLINT sdma_rptr_fault:"
+    regs.Write(Sdma0.SDMA0_GFX_RB_RPTR_ADDR_LO, 0x3000u)
+
+    // Faulted preserved across Block retry (WRITE_LINEAR fault + POLL_REGMEM waiting on pData).
+    rawHost.W32(pData, 0u)
+    runSdma [| 2u; 0x4000u; 0u; 0u; 0x1111u
+               0x8000_0008u ||| (3u <<< 28); 0x2000u; 0u; 0x7777u; 0xFFFFu; 4u |]
+    let sRetrySet = sdma.Faulted
+    clock.Advance(5_000_000L) // Block retry
+    let sRetrySticky = sdma.Faulted
+    rawHost.W32(pData, 0x7777u)
+    clock.Advance(5_000_000L)
+    let sRetryDoneFaulted = sdma.Faulted
+    runSdma [| 0u |] // clean NOP clears fault on next batch
+    let sRetryCleared = not sdma.Faulted
+
+    let sdmaOk =
+        sWriteOk && sFenceOk && sCopyOk && sFillOk && sPteGenOk && sPteCopyOk &&
+        sTsOk && sPollOk && sIbOk && sRptrOk &&
+        sRetrySet && sRetrySticky && sRetryDoneFaulted && sRetryCleared
+
+    // 4. Ih4: ring IV write fault and wptr writeback fault.
+    regs.Write(Osssys.IH_RB_BASE, uint32 (pShm >>> 8))
+    regs.Write(Osssys.IH_RB_BASE_HI, uint32 (pShm >>> 40))
+    regs.Write(Osssys.IH_RB_WPTR_ADDR_LO, uint32 pData)
+    regs.Write(Osssys.IH_RB_WPTR_ADDR_HI, uint32 (pData >>> 32))
+    regs.Write(Osssys.IH_RB_WPTR, 0u)
+    regs.Write(Osssys.IH_RB_RPTR, 0u)
+    regs.Write(Osssys.IH_RB_CNTL, (1u <<< 17) ||| (1u <<< 8) ||| (8u <<< 1) ||| 1u) // 1024 B
+
+    lintMsgs.Clear()
+    denyWriteStart <- pShm
+    denyWriteEnd <- pShm + 32UL
+    ih.Post(Iv.make IhClient.GRBM_CP 181 0)
+    denyWriteStart <- 0UL; denyWriteEnd <- 0UL
+    let ihRingFaultOk =
+        ih.Posted = 0L && ih.Dropped = 1L &&
+        regs.Read(Osssys.IH_RB_WPTR) = 0u &&
+        hasLint "HWLINT ih_ring_fault:"
+
+    lintMsgs.Clear()
+    denyWriteStart <- pData
+    denyWriteEnd <- pData + 4UL
+    ih.Post(Iv.make IhClient.GRBM_CP 181 0)
+    denyWriteStart <- 0UL; denyWriteEnd <- 0UL
+    let ihWbFaultOk =
+        ih.Posted = 1L && ih.Dropped = 1L &&
+        regs.Read(Osssys.IH_RB_WPTR) = 32u &&
+        hasLint "HWLINT ih_wb_fault:"
+    let ihOk = ihRingFaultOk && ihWbFaultOk
+
+    check $"{chipName} Vega W22 Psp10/Gfx9/Sdma4/Ih4 fault & idempotency paths"
+        (pspOk && gfxOk && sdmaOk && ihOk)
+        $"psp={pspOk}({pspFirstFwOk}/{pspTmrNoUnderflowOk}/{taRespFaultOk}/{taRespRetryOk}/{taFenceFaultOk}/{taFenceRetryOk}/{taInvokeOk}) gfx={gfxOk}({gShortCeOk}/{gWaitOk}/{gWait64Ok}/{gCopyRdOk}/{gCopyWrOk}/{gRelMemOk}/{gEopOk}/{gPredOk}/{gWriteDataOk}/{gCondIbOk}/{gRptrWbOk}/{gKiqWptrOk}/{gKiqQueryOk}/{gKiqUnmapWbOk}) sdma={sdmaOk}({sWriteOk}/{sFenceOk}/{sCopyOk}/{sFillOk}/{sPteGenOk}/{sPteCopyOk}/{sTsOk}/{sPollOk}/{sIbOk}/{sRptrOk}/{sRetrySet}/{sRetrySticky}/{sRetryDoneFaulted}/{sRetryCleared}) ih={ihOk}({ihRingFaultOk}/{ihWbFaultOk})"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -9097,5 +9523,6 @@ let main argv =
             testVegaEngineReadFaults c
             testVegaW20FaultPaths c
             testVegaW21FaultPaths c
+            testVegaW22FaultPaths c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
