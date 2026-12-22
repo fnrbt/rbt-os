@@ -599,6 +599,7 @@ typedef struct beam_vm {
     uint32_t a_merge;
     uint32_t a_to_list;
     uint32_t a_from_list;
+    uint32_t a_from_keys;
     uint32_t a_take;
     uint32_t a_with;
     uint32_t a_without;
@@ -621,6 +622,10 @@ typedef struct beam_vm {
     uint32_t a_last;
     uint32_t a_nthtail;
     uint32_t a_nth;
+    uint32_t a_sum;
+    uint32_t a_duplicate;
+    uint32_t a_sublist;
+    uint32_t a_droplast;
     uint32_t a_filtermap;
     uint32_t a_map;
     uint32_t a_filter;
