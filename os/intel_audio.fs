@@ -76,6 +76,8 @@ type DisplayAudio =
       Eld: int array
       EldLength: int array
       mutable PowerRefs: int
+      mutable WellOwned: bool
+      mutable UseSwDpMaud: bool
       mutable FreqCntrl: int
       mutable Initialized: bool }
 
@@ -83,7 +85,7 @@ let displayAudioState wire =
     { Wire = wire; Slots = [| -1; -1; -1; -1 |]
       Clocks = Array.zeroCreate 4; Tmds = Array.zeroCreate 4; Rates = Array.zeroCreate 4
       Eld = Array.zeroCreate (4 * adEldMax); EldLength = Array.zeroCreate 4
-      PowerRefs = 0; FreqCntrl = -1; Initialized = false }
+      PowerRefs = 0; WellOwned = false; UseSwDpMaud = false; FreqCntrl = -1; Initialized = false }
 
 let adEdid (s: int) (i: int) = mdEdidAt s i
 
@@ -190,13 +192,19 @@ let adHdmiN (rate: int) (tmds: int) = IntelScanout.hdmiAudioN rate tmds
 // hsw_audio_config_update
 let private adConfigUpdate (a: DisplayAudio) (s: int) (t: int) =
     if moIsDp s = 1 then
-        // DP: time stamps, hardware Maud/Naud (AUD_M_CTS_M_VALUE_INDEX = 1, M_PROG_ENABLE = 0)
+        // DP: time stamps, hardware Maud/Naud by default (AUD_M_CTS_M_VALUE_INDEX = 1, M_PROG_ENABLE = 0);
+        // opt-in software Maud/Naud when a.UseSwDpMaud = true.
+        let linkRate = if moRate.[s] > 0 then moRate.[s] else a.Tmds.[t]
+        if a.Tmds.[t] <> linkRate && linkRate > 0 then
+            a.Tmds.[t] <- linkRate
         let curCfg = intelRd ((regAudCfg t) * 1<regoff>)
         if curCfg <> -1 then
-            intelWr ((regAudCfg t) * 1<regoff>) (IntelScanout.dpAudioCfgVal curCfg)
             let curM = intelRd ((regAudMCts t) * 1<regoff>)
+            let struct (cfgVal, mVal, _, _) =
+                IntelScanout.dpAudioRegVals curCfg (if curM <> -1 then curM else 0) a.Rates.[t] linkRate a.UseSwDpMaud
+            intelWr ((regAudCfg t) * 1<regoff>) cfgVal
             if curM <> -1 then
-                intelWr ((regAudMCts t) * 1<regoff>) (IntelScanout.dpAudioMCtsVal curM)
+                intelWr ((regAudMCts t) * 1<regoff>) mVal
     else
         let cur = intelRd ((regAudCfg t) * 1<regoff>)
         if cur <> -1 then
@@ -205,6 +213,17 @@ let private adConfigUpdate (a: DisplayAudio) (s: int) (t: int) =
             let curM = intelRd ((regAudMCts t) * 1<regoff>)
             if curM <> -1 then
                 intelWr ((regAudMCts t) * 1<regoff>) (IntelScanout.hdmiAudioMCtsVal curM)
+
+// Read-only DP Maud/Naud plumbing check for transcoder p.
+// Returns (linkRateKHz, audioRateHz, maud, naud), or (0, 0, 0, 0) when inactive / non-DP.
+let mdAudioDpMaudCheck (a: DisplayAudio) (p: int) =
+    if p >= 0 && p < 4 && a.Slots.[p] >= 0 && moIsDp a.Slots.[p] = 1 then
+        let linkRate = a.Tmds.[p]
+        let audioRate = a.Rates.[p]
+        let naud = IntelScanout.dpAudioNaudDefault
+        let maud = IntelScanout.dpAudioMaud audioRate linkRate naud
+        struct (linkRate, audioRate, maud, naud)
+    else struct (0, 0, 0, 0)
 
 // Guard AUD_* accesses on mdAudioOff / adSyncRate when HSW_PWR_WELL_CTL2 is
 // unreadable (-1) or when pwSkl PW_2 is powered down.
@@ -230,17 +249,79 @@ let private adInitOnce (a: DisplayAudio) =
                 intelWr (regAudTsCdclkN * 1<regoff>) (mdCdclk * 60 / 24000)
                 intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
 
+let private adActiveSlots (a: DisplayAudio) =
+    let mutable n = 0
+    let mutable t = 0
+    while t < 4 do
+        if a.Slots.[t] >= 0 then n <- n + 1
+        t <- t + 1
+    n
+
+// Whether pipes B or C (which share PW_2 on pwSkl) are active or unreadable.
+let private adPipesBcActive (pwrCtl: int) =
+    let mutable active = false
+    let mutable s = 0
+    while s < moSlots () do
+        if moPipe.[s] >= 1 then active <- true
+        s <- s + 1
+    if not active && IntelScanout.audioWellIsOn pwrCtl (mdI ()).PowerWells then
+        let cb = intelRd ((IntelScanout.sklTransConfReg false 1) * 1<regoff>)
+        let cc = intelRd ((IntelScanout.sklTransConfReg false 2) * 1<regoff>)
+        if cb = -1 || cc = -1 || (cb &&& 0xC0000000) <> 0 || (cc &&& 0xC0000000) <> 0 then
+            active <- true
+    active
+
+// Acquire the audio power well, tracking ownership on pwSkl when DisplayAudio
+// transitions PW_2 from off -> on. Guards -1 MMIO reads and rolls back PW_2 if
+// fuse PG fails after DisplayAudio turned it on.
+let private adAcquireWell (a: DisplayAudio) (idx: int) =
+    let wells = (mdI ()).PowerWells
+    let pwrBefore = intelRd (regPwrCtl * 1<regoff>)
+    if pwrBefore = -1 then 0
+    else
+        let reqBit = 1 <<< (2 * idx + 1)
+        let stateBit = 1 <<< (2 * idx)
+        let wasRequested = (pwrBefore &&& reqBit) <> 0
+        let wasOn = (pwrBefore &&& stateBit) <> 0
+        let ok = mdWellOn regPwrCtl idx
+        let f = if ok = 1 then mdWaitFusePg (idx + 1) else 0
+        if ok = 1 && f = 1 then
+            if wells = 3 && not wasRequested && not wasOn then
+                a.WellOwned <- true
+            1
+        else
+            if IntelScanout.audioShouldReleaseWell wells (not wasRequested && not wasOn) a.PowerRefs (adActiveSlots a) false then
+                let pwrNow = intelRd (regPwrCtl * 1<regoff>)
+                if pwrNow <> -1 && (pwrNow &&& reqBit) <> 0 && not (adPipesBcActive pwrNow) then
+                    let _ = mdWellOff regPwrCtl idx
+                    ()
+            0
+
+// Release PW_2 on pwSkl when DisplayAudio turned it on, no HDA power ref or
+// audio slot remains, and pipes B/C are off.
+let private adMaybeReleaseWell (a: DisplayAudio) =
+    let wells = (mdI ()).PowerWells
+    if IntelScanout.audioShouldReleaseWell wells a.WellOwned a.PowerRefs (adActiveSlots a) false then
+        let pwrCtl = intelRd (regPwrCtl * 1<regoff>)
+        if pwrCtl <> -1 && not (adPipesBcActive pwrCtl) then
+            let idx = IntelScanout.audioPowerWellIdx wells
+            if IntelScanout.audioWellDisableVal pwrCtl wells = -1 then
+                a.WellOwned <- false
+            elif mdWellOff regPwrCtl idx = 1 then
+                a.WellOwned <- false
+            else
+                putS "[AUDIO] PW_2 release timeout\n"
+
 // On pwSkl (Gen9), pipe A lives in PW_1 while AUD_* registers live in PW_2.
 // Ensure PW_2 is powered before touching AUD_* when pipe A drives an
 // audio-capable sink while pipes B/C are off. Does not bump a.PowerRefs
-// (that tracks HDA component get_power/put_power separately).
-let private adEnsurePowerWellForPipe (p: int) =
+// (that tracks HDA component get_power/put_power separately); ownership is
+// tracked via a.WellOwned so mdAudioOff can release PW_2 when idle.
+let private adEnsurePowerWellForPipe (a: DisplayAudio) (p: int) =
     let wells = (mdI ()).PowerWells
     if IntelScanout.audioNeedsPowerWell wells p then
         let idx = IntelScanout.audioPowerWellIdx wells
-        let ok = mdWellOn regPwrCtl idx
-        let f = if ok = 1 then mdWaitFusePg (idx + 1) else 0
-        if ok = 1 && f = 1 then 1
+        if adAcquireWell a idx = 1 then 1
         else
             putS "[AUDIO] power well unavailable for pipe "
             putc (65 + p)
@@ -254,13 +335,17 @@ let mdAudioOn (a: DisplayAudio) (s: int) (p: int) (clk: int) =
     let k = moKind.[s]
     if a.Wire.Send <> 0L<sendendpoint> && p >= 0 && p < (mdI ()).Pipes
        && (k = 1 || k = 2) && a.Slots.[p] < 0 && adSinkHasAudio s = 1 then
-        if adEnsurePowerWellForPipe p = 1 then
+        if adEnsurePowerWellForPipe a p = 1 then
             adInitOnce a
             a.Clocks.[p] <- clk
             a.Tmds.[p] <- moRate.[s]
-            mdRmw regAudPinEldCpVld 0 (audOutEn p)
+            let curVld = intelRd (regAudPinEldCpVld * 1<regoff>)
+            if curVld <> -1 then
+                intelWr (regAudPinEldCpVld * 1<regoff>) (curVld ||| audOutEn p)
             adWaitVblank p
-            mdRmw regAudPinEldCpVld (audEldValid p) 0
+            let curVld2 = intelRd (regAudPinEldCpVld * 1<regoff>)
+            if curVld2 <> -1 then
+                intelWr (regAudPinEldCpVld * 1<regoff>) (curVld2 &&& ~~~(audEldValid p))
             adConfigUpdate a s p
             adBuildEld a s p
             a.Slots.[p] <- s
@@ -294,6 +379,7 @@ let mdAudioOff (a: DisplayAudio) (s: int) =
                 putS "[AUDIO] power well off, skipping AUD_* disable writes\n"
             a.Slots.[t] <- -1
             a.EldLength.[t] <- 0
+            adMaybeReleaseWell a
             putS "[AUDIO] "
             mdPutSlot s
             putS " audio off\n"
@@ -313,17 +399,27 @@ let private adTrOfPort (a: DisplayAudio) (port: int) =
 // (xelpd_pwdoms_pw_2) and display 9 (skl_power_wells_main) hold
 // POWER_DOMAIN_AUDIO_PLAYBACK.  AUD_PIN_BUF_CTL is Gen12+ only.
 let private adPowerGet (a: DisplayAudio) =
-    let ver = (mdI ()).DisplayVer
-    let idx = IntelScanout.audioPowerWellIdx (mdI ()).PowerWells
-    let _ = mdWellOn regPwrCtl idx
-    let _ = mdWaitFusePg (idx + 1)
-    adInitOnce a
+    if a.PowerRefs > 0 then
+        a.PowerRefs <- IntelScanout.audioPowerRefNext a.PowerRefs 1
+    else
+        let ver = (mdI ()).DisplayVer
+        let idx = IntelScanout.audioPowerWellIdx (mdI ()).PowerWells
+        if adAcquireWell a idx = 1 then
+            adInitOnce a
+            if a.FreqCntrl <> -1 then
+                intelWr (regAudFreqCntrl * 1<regoff>) a.FreqCntrl
+            if IntelScanout.audioHasPinBufCtl ver then
+                let curBuf = intelRd (regAudPinBufCtl * 1<regoff>)
+                if curBuf <> -1 then
+                    intelWr (regAudPinBufCtl * 1<regoff>) (curBuf ||| (1 <<< 31))
+            a.PowerRefs <- IntelScanout.audioPowerRefNext a.PowerRefs 1
+        else
+            putS "[AUDIO] power well unavailable for get_power\n"
+
+let private adPowerPut (a: DisplayAudio) =
+    a.PowerRefs <- IntelScanout.audioPowerRefNext a.PowerRefs -1
     if a.PowerRefs = 0 then
-        if a.FreqCntrl <> -1 then
-            intelWr (regAudFreqCntrl * 1<regoff>) a.FreqCntrl
-        if IntelScanout.audioHasPinBufCtl ver then
-            mdRmw regAudPinBufCtl 0 (1 <<< 31)
-    a.PowerRefs <- a.PowerRefs + 1
+        adMaybeReleaseWell a
 
 let private adReply (a: DisplayAudio) port t =
     let h = bufAlloc adMsgBytes
@@ -345,8 +441,9 @@ let private adRequest (a: DisplayAudio) (m: int) =
     let kind = m &&& 255
     let port = (m >>> 8) &&& 15
     if kind = adGetPower then
-        if a.PowerRefs = 0 then adPowerGet a
-    elif kind = adPutPower then a.PowerRefs <- 0
+        adPowerGet a
+    elif kind = adPutPower then
+        adPowerPut a
     elif kind = adSyncRate then
         let t = adTrOfPort a port
         if t >= 0 then
@@ -361,4 +458,6 @@ let mdAudioService (a: DisplayAudio) =
         while m >= 0 do
             adRequest a m
             m <- endpointTryRecv a.Wire.Receive
-        if m = -2 then a.PowerRefs <- 0
+        if m = -2 then
+            a.PowerRefs <- IntelScanout.audioPowerRefNext a.PowerRefs 0
+            adMaybeReleaseWell a

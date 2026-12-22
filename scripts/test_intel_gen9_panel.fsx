@@ -280,7 +280,36 @@ check 0x80000006 (ddiBufCtrlVal 9 1 true 4 0x00000010 0 0)
 check 24 (rawclkFreqVal 9 false false)
 check 300000 (hdmiMaxTmds 9 600000 2)
 check 0 (hdmiScrambleBits 9 true true)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, lost route and failed posting reads"
+// Wave 11: VBT Block 43 bounds, BDB >= 191 controller index, SPT/KBP/CNP+ vs BXT/GLK/Gen11+
+// controller normalization, active-low polarity preservation, and SPT/CNP PWM frequency bounds.
+check true (vbtValidPanelType 0)
+check true (vbtValidPanelType 15)
+check false (vbtValidPanelType 16)
+check false (vbtValidPanelType 255)
+check 1 (vbtBlcEntryOffset 97 6 0)
+check 91 (vbtBlcEntryOffset 97 6 15)
+check -1 (vbtBlcEntryOffset 96 6 15)
+check -1 (vbtBlcEntryOffset 97 2 0)
+check -1 (vbtBlcControlOffset 190 129 6 0)
+check 113 (vbtBlcControlOffset 191 129 6 0)
+check 128 (vbtBlcControlOffset 191 129 6 15)
+check -1 (vbtBlcControlOffset 191 128 6 15)
+check (struct (2, 1, 200)) (vbtDecodeBlcEntry 0x06 200)
+check (struct (2, 1)) (vbtDecodeBlcControl 0x12)
+check 0 (normalizeBacklightController 0x5916 9 false 1)  // SPT/KBP: single controller 0
+check 0 (normalizeBacklightController 0x3E9B 9 true 1)   // CNP/CMP: single controller 0
+check 1 (normalizeBacklightController 0x3184 9 false 1)  // GLK/BXT: 2 controllers (0/1)
+check 0 (normalizeBacklightController 0x3184 9 false 2)  // GLK/BXT: out-of-range -> 0
+check 1 (normalizeBacklightController 0x9A49 12 false 1) // TGL/ICP+: 2 controllers (0/1)
+check true (resolveBacklightActiveLow 2 1 0)
+check false (resolveBacklightActiveLow 2 0 (1 <<< 29))
+check true (resolveBacklightActiveLow -1 0 (1 <<< 29))
+check false (resolveBacklightActiveLow -1 0 0)
+check ((1 <<< 31) ||| (1 <<< 29)) (backlightCtlVal true true)
+check (1 <<< 29) (backlightCtlVal true false)
+check 0xFFFF (sptBacklightPwmPeriod 24000000 1 1)
+check 30 (sptBacklightPwmPeriod 24000000 50000 16)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then
