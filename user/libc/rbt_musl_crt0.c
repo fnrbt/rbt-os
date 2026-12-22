@@ -291,6 +291,30 @@ void __attribute__((used, noreturn)) rbt_musl_crt_start(void) {
     g_rbt_init_vec[k++] = 0L;                           /* AT_NULL */
     g_rbt_init_vec[k++] = 0L;
 
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    /* Pre-bind the PAL backend before __libc_start_main() so musl's
+     * __init_tls() can allocate PT_TLS (> builtin_tls, e.g. .NET NativeAOT)
+     * via SYS_mmap -> rbt_pal_alloc_pages() and set %fs before _init() runs.
+     * Avoids calloc() and %fs/errno access.
+     */
+    const rbt_pal_backend_t *early_pal = rbt_pal_default_backend();
+    if (early_pal != NULL) {
+        rbt_musl_bridge_cfg_t early_cfg;
+        early_cfg.posix = NULL;
+        early_cfg.net = NULL;
+        early_cfg.sig = NULL;
+        early_cfg.pal = early_pal;
+        early_cfg.mem = NULL;
+        early_cfg.pid = 1;
+        early_cfg.ppid = 0;
+        early_cfg.tid = 1;
+        early_cfg.uid = 1000U;
+        early_cfg.gid = 1000U;
+        early_cfg.umask = 022U;
+        rbt_musl_bridge_init(&early_cfg);
+    }
+#endif
+
     __libc_start_main(main, argc, argv_ptr, _init, _fini, NULL);
     for (;;) {
         __asm__ volatile("ud2");
