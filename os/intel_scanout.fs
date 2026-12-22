@@ -255,13 +255,14 @@ let setPchPanel panel pct read (write: int -> int -> unit) (delay: int -> unit) 
 // fits, reducing the fixed data N from 2^27 to 24 bits always takes four
 // shifts. Integer truncation commutes with these shifts.
 let dpMnBpc (clock: int) (rate: int) (lanes: int) (bpc: int) =
-    if clock <= 0 || rate <= 0 || lanes <= 0 || bpc <= 0 then struct (0, 0, 0, 0)
+    if clock <= 0 || rate <= 0 || lanes <= 0 || lanes > 4 || bpc <= 0 || bpc > 16 then struct (0, 0, 0, 0)
     else
         let bpp = int64 bpc * 3L
         let dataDenom = int64 rate * int64 lanes * 8L
-        let dataM = int (int64 clock * bpp * 0x800000L / dataDenom)
-        let linkM = int (int64 clock * 0x80000L / int64 rate)
-        struct ((63 <<< 25) ||| dataM, 0x800000, linkM, 0x80000)
+        let dataM = int64 clock * bpp * 0x800000L / dataDenom
+        let linkM = int64 clock * 0x80000L / int64 rate
+        if dataM < 0L || dataM > 0xFFFFFFL || linkM < 0L || linkM > 0xFFFFFFL then struct (0, 0, 0, 0)
+        else struct ((63 <<< 25) ||| int dataM, 0x800000, int linkM, 0x80000)
 
 let dpMn24 (clock: int) (rate: int) (lanes: int) = dpMnBpc clock rate lanes 8
 
@@ -792,13 +793,18 @@ let sklEdpTransPipe (funcCtl: int) =
         | _ -> -1
 
 let sklTransBase (isEdp: bool) (pipe: int) =
-    if isEdp then 0x6F000 else 0x60000 + pipe * 0x1000
+    if isEdp then 0x6F000
+    elif pipe >= 0 && pipe <= 3 then 0x60000 + pipe * 0x1000
+    else -1
 
 let sklTransReg (isEdp: bool) (pipe: int) (off: int) =
-    sklTransBase isEdp pipe + (off - 0x60000)
+    let b = sklTransBase isEdp pipe
+    if b < 0 then -1 else b + (off - 0x60000)
 
 let sklTransConfReg (isEdp: bool) (pipe: int) =
-    if isEdp then 0x7F008 else 0x70008 + pipe * 0x1000
+    if isEdp then 0x7F008
+    elif pipe >= 0 && pipe <= 3 then 0x70008 + pipe * 0x1000
+    else -1
 
 let sklIsKblBufTrans did =
     let hi = (did >>> 8) &&& 0xFF
@@ -1524,7 +1530,8 @@ let hdmiScrambleBits displayVer isHdmi scramble =
 
 // DDI_BUF_CTL value with DDI_A_4_LANES (bit 4) preserved on pre-ICL port A (0x64000).
 let ddiBufCtrlVal displayVer port isDp lanes curVal emp tcb =
-    let baseVal = if isDp then (1 <<< 31) ||| ((lanes - 1) <<< 1) else (1 <<< 31)
+    let nLanes = if lanes < 1 then 1 elif lanes > 4 then 4 else lanes
+    let baseVal = if isDp then (1 <<< 31) ||| ((nLanes - 1) <<< 1) else (1 <<< 31)
     let a4 = if displayVer < 11 && port = 0 && curVal <> -1 then curVal &&& (1 <<< 4) else 0
     baseVal ||| a4 ||| emp ||| tcb
 
@@ -1692,7 +1699,8 @@ let hdmiAudioMCtsVal curMCts =
 let dpAudioNaudDefault = 32768
 
 let dpAudioMaud rate linkRateKHz naud =
-    if rate <= 0 || linkRateKHz <= 0 || naud <= 0 then 0
+    if rate <= 0 || linkRateKHz <= 0 || naud <= 0 || naud > 0xFFFFF then 0
+    elif int64 rate > 0x0030000000000000L / int64 naud then 0
     else
         let denom = int64 linkRateKHz * 1000L
         let m = (512L * int64 rate * int64 naud + denom / 2L) / denom
@@ -1763,7 +1771,7 @@ let audioOffCfgVal curCfg isDp =
     (curCfg &&& ~~~(nValIndex ||| nMask)) ||| nProgEn ||| (if isDp then nValIndex else 0)
 
 let sklDdiBufTransSelect level = (level &&& 0xF) <<< 24
-let sklBalanceLegShift port = 8 + 3 * port
+let sklBalanceLegShift port = if port >= 0 && port <= 4 then 8 + 3 * port else 0
 let sklBalanceLegMask port = if port >= 0 && port <= 4 then 7 <<< (8 + 3 * port) else 0
 let sklBalanceLegDisable port = if port >= 0 && port <= 4 then 1 <<< (23 + port) else 0
 let sklValidIboost iboost = iboost = 0 || iboost = 1 || iboost = 3 || iboost = 7
@@ -2019,8 +2027,13 @@ let sklWmBlocks width pixelClkKHz latencyUs =
         let baseBlocks = blocksPerLine + 1
         if latencyUs <= 0 || pixelClkKHz <= 0 then baseBlocks
         else
-            let method1 = int ((int64 pixelClkKHz * 4L * int64 latencyUs + 511999L) / 512000L)
-            max baseBlocks (method1 + 1)
+            let p4 = int64 pixelClkKHz * 4L
+            if int64 latencyUs > (0x7FFFFFFFFFFFFFFFL - 511999L) / p4 then
+                max baseBlocks 0x7FFFFFFF
+            else
+                let m1 = (p4 * int64 latencyUs + 511999L) / 512000L
+                if m1 >= 0x7FFFFFFFL then max baseBlocks 0x7FFFFFFF
+                else max baseBlocks (int m1 + 1)
 
 let sklWmEncode enable resLines resBlocks allocBlocks =
     if resBlocks <= 0 || resBlocks >= allocBlocks || resBlocks > 1023 || resLines < 0 || resLines > 31 then 0
@@ -2077,9 +2090,12 @@ let sklIdleLink (read: int -> int) =
                 if read (0x70180 + d + plane * 256) < 0 then idle <- false
         let mutable port = -1
         for i = 0 to 3 do
-            if idle && wells &&& (4 <<< (i * 2)) <> 0 && read (0x64000 + i * 256) < 0 then
-                if port >= 0 then idle <- false
-                port <- i
+            if idle && wells &&& (4 <<< (i * 2)) <> 0 then
+                let bufCtl = read (0x64000 + i * 256)
+                if bufCtl = -1 then idle <- false
+                elif bufCtl < 0 then
+                    if port >= 0 then idle <- false
+                    port <- i
         if not idle || port < 0 then None
         else
             let width = read (0x64000 + port * 256) &&& 14
@@ -2218,7 +2234,7 @@ let startSklPipeBpc (link: SklLink) (m: SklTiming) bpc dither surface pitch (ape
         let oldConf = read conf
         let oldCtl = read 0x70180
         let oldSurf = read 0x7019C
-        let start = ok && oldConf &&& 0xC0000000 = 0 && oldCtl >= 0 && oldSurf <> -1
+        let start = ok && oldConf <> -1 && oldConf &&& 0xC0000000 = 0 && oldCtl >= 0 && oldSurf <> -1
         if start then write conf 0x80000000
         let running = start && sklWait read delay conf 0xC0000000 0xC0000000
         if running then
