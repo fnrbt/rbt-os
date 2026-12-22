@@ -214,6 +214,84 @@ int rbt_pal_register_fault_upcall(rbt_pal_fault_upcall_t handler) {
         (int64_t)(uintptr_t)handler));
 }
 
+/* Default RX trampoline placed at the return slot of pushed signal frames.
+ * On handler `ret`, %rsp points directly to the 16-byte-aligned rbt_ucontext_t.
+ */
+__asm__(
+    ".text\n"
+    ".global rbt_pal_sigreturn_trampoline\n"
+    ".type rbt_pal_sigreturn_trampoline, @function\n"
+    "rbt_pal_sigreturn_trampoline:\n"
+    "    movq %rsp, %rdi\n"
+    "    movl $0x1020, %eax\n"
+    "    syscall\n"
+    "    ud2\n"
+    ".size rbt_pal_sigreturn_trampoline, .-rbt_pal_sigreturn_trampoline\n"
+);
+extern void rbt_pal_sigreturn_trampoline(void);
+
+static inline int rbt_is_supported_signal(int32_t sig) {
+    return sig == RBT_SIGILL ||
+           sig == RBT_SIGTRAP ||
+           sig == RBT_SIGBUS ||
+           sig == RBT_SIGFPE ||
+           sig == RBT_SIGUSR1 ||
+           sig == RBT_SIGSEGV ||
+           sig == RBT_SIGUSR2 ||
+           sig == RBT_SIGALRM;
+}
+
+int rbt_pal_register_sig_handler(
+    int32_t sig,
+    rbt_pal_sigaction_handler_t handler,
+    uint64_t flags,
+    uint64_t mask,
+    rbt_pal_sigrestorer_t restorer)
+{
+    if (!rbt_is_supported_signal(sig) || (flags & ~(uint64_t)RBT_SA_SIGINFO) != 0ULL) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    rbt_pal_sigrestorer_t effective_restorer = restorer;
+    if (handler != NULL && effective_restorer == NULL) {
+        effective_restorer = rbt_pal_sigreturn_trampoline;
+    } else if (handler == NULL) {
+        effective_restorer = NULL;
+    }
+    return rbt_finish_int(rbt_syscall5(
+        RBT_SYS_REGISTER_SIG_HANDLER,
+        (int64_t)sig,
+        (int64_t)(uintptr_t)handler,
+        (int64_t)flags,
+        (int64_t)mask,
+        (int64_t)(uintptr_t)effective_restorer));
+}
+
+int rbt_pal_sigreturn(const rbt_ucontext_t *uctx) {
+    if (uctx == NULL || (((uintptr_t)uctx & 7U) != 0U)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall1(
+        RBT_SYS_SIGRETURN,
+        (int64_t)(uintptr_t)uctx));
+}
+
+int rbt_pal_thread_signal(int64_t target_tid, int32_t sig) {
+    if (target_tid <= 0 || target_tid > (int64_t)INT32_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    if (sig != 0 && !rbt_is_supported_signal(sig)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall2(
+        RBT_SYS_THREAD_SIGNAL,
+        target_tid,
+        (int64_t)sig));
+}
+
 int rbt_pal_clock_now_ns(uint64_t *out_ns) {
     if (out_ns == NULL) {
         rbt_set_errno(RBT_EINVAL);

@@ -171,6 +171,124 @@ type FaultDelivery =
     | DeliverToUpcall of handlerVa: int64 * faultLocation: int64 * errorCode: int64
     | PropagateFault
 
+// Signal numbers (x86-64 POSIX/Linux numbering) and ABI constants matching
+// user/dotnet-pal/rbt_pal.h byte-for-byte.
+[<Literal>]
+let sigIll = 4
+[<Literal>]
+let sigTrap = 5
+[<Literal>]
+let sigBus = 7
+[<Literal>]
+let sigFpe = 8
+[<Literal>]
+let sigUsr1 = 10
+[<Literal>]
+let sigSegv = 11
+[<Literal>]
+let sigUsr2 = 12
+[<Literal>]
+let sigAlrm = 14
+[<Literal>]
+let sigMax = 31
+[<Literal>]
+let sigTableSize = 32
+
+[<Literal>]
+let saSiginfo = 0x00000004L
+[<Literal>]
+let ucontextMagic = 0x5242545543545831L // "RBTUCTX1"
+[<Literal>]
+let ucontextVersion = 1
+[<Literal>]
+let ucontextSize = 208
+[<Literal>]
+let siginfoSize = 48
+[<Literal>]
+let sigRedZoneBytes = 128L
+[<Literal>]
+let userCs = 0x23L
+[<Literal>]
+let userSs = 0x1BL
+// User arithmetic flags (CF|PF|AF|ZF|SF|DF|OF) and forced bits (IF|Reserved1).
+// Privileged/system bits (IOPL, NT, VM, VIF, VIP, RF, AC, TF, ID) are always stripped.
+[<Literal>]
+let rflagsUserSafeMask = 0x00000CD5L
+[<Literal>]
+let rflagsForcedBits = 0x00000202L
+[<Literal>]
+let supportedSignalMask =
+    (1L <<< sigIll)
+    ||| (1L <<< sigTrap)
+    ||| (1L <<< sigBus)
+    ||| (1L <<< sigFpe)
+    ||| (1L <<< sigUsr1)
+    ||| (1L <<< sigSegv)
+    ||| (1L <<< sigUsr2)
+    ||| (1L <<< sigAlrm)
+
+type SigAction = {
+    HandlerVa: int64
+    RestorerVa: int64
+    Flags: int64
+    Mask: int64
+}
+
+let emptySigAction : SigAction = {
+    HandlerVa = 0L
+    RestorerVa = 0L
+    Flags = 0L
+    Mask = 0L
+}
+
+type UContext = {
+    Magic: int64
+    Version: int
+    Signo: int
+    Rax: int64
+    Rbx: int64
+    Rcx: int64
+    Rdx: int64
+    Rsi: int64
+    Rdi: int64
+    Rbp: int64
+    Rsp: int64
+    R8: int64
+    R9: int64
+    R10: int64
+    R11: int64
+    R12: int64
+    R13: int64
+    R14: int64
+    R15: int64
+    Rip: int64
+    Rflags: int64
+    Cs: int64
+    Ss: int64
+    FaultAddr: int64
+    ErrCode: int64
+    SigMask: int64
+    Reserved: int64
+}
+
+type SigInfo = {
+    SiSigno: int
+    SiErrno: int
+    SiCode: int
+    SiTid: int
+    SiAddr: int64
+    SiErrCode: int64
+    SiValue: int64
+    Reserved: int64
+}
+
+type SignalFrameLayout = {
+    RetSlotVa: int64
+    UContextVa: int64
+    SigInfoVa: int64
+    FrameHiVa: int64
+}
+
 type SegmentSpec = {
     UserVa: int64
     Pages: int
@@ -235,6 +353,7 @@ and Sandbox = {
     mutable LiveThreadCount: int
     mutable FaultUpcallVa: int64 option
     mutable InFaultUpcall: bool
+    SigHandlers: SigAction[]
 #if !HOST_TEST
     mutable Root: KPtr
     mutable State: KPtr
@@ -252,6 +371,9 @@ and SandboxThread = {
     Arg0: int64
     mutable FsBase: int64
     mutable State: ThreadState
+    mutable PendingSignals: int64
+    mutable SignalMask: int64
+    mutable InSignalFrame: bool
 #if !HOST_TEST
     mutable HwState: KPtr
 #endif
@@ -479,12 +601,17 @@ let private reapSandboxPages (sb: Sandbox) : int =
         sb.Generation <- sb.Generation + 1L
         sb.FaultUpcallVa <- None
         sb.InFaultUpcall <- false
+        for s = 0 to sigTableSize - 1 do
+            sb.SigHandlers.[s] <- emptySigAction
         for i = 0 to sb.Threads.Count - 1 do
             let th = sb.Threads.[i]
             match th.State with
             | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
                 th.State <- ThreadState.Killed
                 th.FsBase <- 0L
+                th.PendingSignals <- 0L
+                th.SignalMask <- 0L
+                th.InSignalFrame <- false
             | ThreadState.Exited _ | ThreadState.Killed -> ()
 #if !HOST_TEST
             if th.HwState <> kptrNull then
@@ -863,6 +990,7 @@ let spawn
                     LiveThreadCount = 0
                     FaultUpcallVa = None
                     InFaultUpcall = false
+                    SigHandlers = Array.create sigTableSize emptySigAction
                 }
                 d.UsedPages <- d.UsedPages + totalPages
                 d.UsedSandboxes <- d.UsedSandboxes + 1
@@ -958,6 +1086,7 @@ let spawn
                                 LiveThreadCount = 0
                                 FaultUpcallVa = None
                                 InFaultUpcall = false
+                                SigHandlers = Array.create sigTableSize emptySigAction
                                 Root = root
                                 State = state
                                 Gate = d.Gate
@@ -1276,6 +1405,9 @@ let spawnThread (sb: Sandbox) (entryVa: int64) (stackVa: int64) (arg0: int64) : 
                     Arg0 = arg0
                     FsBase = 0L
                     State = ThreadState.Ready
+                    PendingSignals = 0L
+                    SignalMask = 0L
+                    InSignalFrame = false
                     HwState = thState
                 }
                 sb.NextThreadId <- sb.NextThreadId + 1
@@ -1293,6 +1425,9 @@ let spawnThread (sb: Sandbox) (entryVa: int64) (stackVa: int64) (arg0: int64) : 
             Arg0 = arg0
             FsBase = 0L
             State = ThreadState.Ready
+            PendingSignals = 0L
+            SignalMask = 0L
+            InSignalFrame = false
         }
         sb.NextThreadId <- sb.NextThreadId + 1
         sb.Threads.Add th
@@ -1452,9 +1587,422 @@ let writeGuest (sb: Sandbox) (userVa: int64) (src: byte[]) (srcOff: int) (len: i
                 copied <- copied + chunk
             Ok ()
 
+// ---- Full x86-64 ucontext_t signal upcalls, sigreturn & pthread_kill --------
+
+let private putSigU32LE (buf: byte[]) (off: int) (v: int64) : unit =
+    buf.[off]     <- byte (v &&& 0xFFL)
+    buf.[off + 1] <- byte ((v >>> 8) &&& 0xFFL)
+    buf.[off + 2] <- byte ((v >>> 16) &&& 0xFFL)
+    buf.[off + 3] <- byte ((v >>> 24) &&& 0xFFL)
+
+let private putSigI32LE (buf: byte[]) (off: int) (v: int) : unit =
+    putSigU32LE buf off (int64 v)
+
+let private putSigI64LE (buf: byte[]) (off: int) (v: int64) : unit =
+    let u = uint64 v
+    let mutable i = 0
+    while i < 8 do
+        buf.[off + i] <- byte ((u >>> (i * 8)) &&& 0xFFUL)
+        i <- i + 1
+
+let private getSigU32LE (buf: byte[]) (off: int) : uint32 =
+    uint32 buf.[off]
+    ||| (uint32 buf.[off + 1] <<< 8)
+    ||| (uint32 buf.[off + 2] <<< 16)
+    ||| (uint32 buf.[off + 3] <<< 24)
+
+let private getSigI32LE (buf: byte[]) (off: int) : int =
+    int (getSigU32LE buf off)
+
+let private getSigI64LE (buf: byte[]) (off: int) : int64 =
+    let lo = int64 (getSigU32LE buf off)
+    let hi = int64 (getSigU32LE buf (off + 4))
+    lo ||| (hi <<< 32)
+
+/// Returns true iff `signo` is one of the supported Phase-1 POSIX signal numbers.
+let isSupportedSignal (signo: int) : bool =
+    signo >= 1 && signo <= sigMax && (supportedSignalMask &&& (1L <<< signo)) <> 0L
+
+/// Strictly validate that `va` lies in the lower canonical x86-64 user half
+/// (`minCanonicalUserVa <= va < 0x0000800000000000L`).
+let isCanonicalUserVa (va: int64) : bool =
+    va >= minCanonicalUserVa && va < canonicalUserEnd
+
+/// Strip privileged/system RFLAGS bits (IOPL, NT, VM, VIF, VIP, RF, AC, TF, ID,
+/// and all upper bits) while preserving user arithmetic flags + DF and forcing IF=1.
+let sanitizeRflags (raw: int64) : int64 =
+    (raw &&& rflagsUserSafeMask) ||| rflagsForcedBits
+
+/// Map an x86-64 hardware exception vector to its Phase-1 signal number (0 if unmapped).
+let vectorToSignal (vec: int) : int =
+    match vec with
+    | 0 | 4 | 7 | 16 | 19 -> sigFpe
+    | 1 | 3 -> sigTrap
+    | 6 -> sigIll
+    | 13 | 14 -> sigSegv
+    | 17 -> sigBus
+    | _ -> 0
+
+/// Encode `UContext` into its exact 208-byte little-endian ABI representation.
+let encodeUContext (uc: UContext) : byte[] =
+    let buf = Array.zeroCreate<byte> ucontextSize
+    putSigI64LE buf 0 uc.Magic
+    putSigI32LE buf 8 uc.Version
+    putSigI32LE buf 12 uc.Signo
+    putSigI64LE buf 16 uc.Rax
+    putSigI64LE buf 24 uc.Rbx
+    putSigI64LE buf 32 uc.Rcx
+    putSigI64LE buf 40 uc.Rdx
+    putSigI64LE buf 48 uc.Rsi
+    putSigI64LE buf 56 uc.Rdi
+    putSigI64LE buf 64 uc.Rbp
+    putSigI64LE buf 72 uc.Rsp
+    putSigI64LE buf 80 uc.R8
+    putSigI64LE buf 88 uc.R9
+    putSigI64LE buf 96 uc.R10
+    putSigI64LE buf 104 uc.R11
+    putSigI64LE buf 112 uc.R12
+    putSigI64LE buf 120 uc.R13
+    putSigI64LE buf 128 uc.R14
+    putSigI64LE buf 136 uc.R15
+    putSigI64LE buf 144 uc.Rip
+    putSigI64LE buf 152 uc.Rflags
+    putSigI64LE buf 160 uc.Cs
+    putSigI64LE buf 168 uc.Ss
+    putSigI64LE buf 176 uc.FaultAddr
+    putSigI64LE buf 184 uc.ErrCode
+    putSigI64LE buf 192 uc.SigMask
+    putSigI64LE buf 200 uc.Reserved
+    buf
+
+/// Decode a 208-byte little-endian `rbt_ucontext_t` from `buf.[off..]`.
+let decodeUContext (buf: byte[]) (off: int) : Result<UContext, SandboxError> =
+    if off < 0 || off > buf.Length - ucontextSize then
+        Error InvalidAddress
+    else
+        Ok {
+            Magic = getSigI64LE buf (off + 0)
+            Version = getSigI32LE buf (off + 8)
+            Signo = getSigI32LE buf (off + 12)
+            Rax = getSigI64LE buf (off + 16)
+            Rbx = getSigI64LE buf (off + 24)
+            Rcx = getSigI64LE buf (off + 32)
+            Rdx = getSigI64LE buf (off + 40)
+            Rsi = getSigI64LE buf (off + 48)
+            Rdi = getSigI64LE buf (off + 56)
+            Rbp = getSigI64LE buf (off + 64)
+            Rsp = getSigI64LE buf (off + 72)
+            R8 = getSigI64LE buf (off + 80)
+            R9 = getSigI64LE buf (off + 88)
+            R10 = getSigI64LE buf (off + 96)
+            R11 = getSigI64LE buf (off + 104)
+            R12 = getSigI64LE buf (off + 112)
+            R13 = getSigI64LE buf (off + 120)
+            R14 = getSigI64LE buf (off + 128)
+            R15 = getSigI64LE buf (off + 136)
+            Rip = getSigI64LE buf (off + 144)
+            Rflags = getSigI64LE buf (off + 152)
+            Cs = getSigI64LE buf (off + 160)
+            Ss = getSigI64LE buf (off + 168)
+            FaultAddr = getSigI64LE buf (off + 176)
+            ErrCode = getSigI64LE buf (off + 184)
+            SigMask = getSigI64LE buf (off + 192)
+            Reserved = getSigI64LE buf (off + 200)
+        }
+
+/// Encode `SigInfo` into its exact 48-byte little-endian ABI representation.
+let encodeSigInfo (si: SigInfo) : byte[] =
+    let buf = Array.zeroCreate<byte> siginfoSize
+    putSigI32LE buf 0 si.SiSigno
+    putSigI32LE buf 4 si.SiErrno
+    putSigI32LE buf 8 si.SiCode
+    putSigI32LE buf 12 si.SiTid
+    putSigI64LE buf 16 si.SiAddr
+    putSigI64LE buf 24 si.SiErrCode
+    putSigI64LE buf 32 si.SiValue
+    putSigI64LE buf 40 si.Reserved
+    buf
+
+/// Register or clear (`handlerVa = 0L`) a full `ucontext_t` signal handler in `sb`.
+let registerSigHandler (sb: Sandbox) (signo: int) (handlerVa: int64) (flags: int64) (mask: int64) (restorerVa: int64) : Result<unit, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) then Error Revoked
+    elif not (isSupportedSignal signo) then Error InvalidAddress
+    elif (flags &&& ~~~saSiginfo) <> 0L then Error InvalidAddress
+    elif handlerVa = 0L then
+        sb.SigHandlers.[signo] <- emptySigAction
+        Ok ()
+    elif not (isCanonicalUserVa handlerVa) || not (isExecutableVa sb handlerVa) then Error InvalidAddress
+    elif restorerVa <> 0L && (not (isCanonicalUserVa restorerVa) || not (isExecutableVa sb restorerVa)) then Error InvalidAddress
+    else
+        sb.SigHandlers.[signo] <- {
+            HandlerVa = handlerVa
+            RestorerVa = restorerVa
+            Flags = flags
+            Mask = mask &&& supportedSignalMask
+        }
+        Ok ()
+
+/// True iff `sb` has a registered `ucontext_t` handler for `signo`.
+let hasSigHandler (sb: Sandbox) (signo: int) : bool =
+    sb.Alive && isSupportedSignal signo && sb.SigHandlers.[signo].HandlerVa <> 0L
+
+/// Latch a pending signal bit on a sibling thread within the same sandbox/CR3.
+/// Cross-sandbox targets are strictly rejected with `Error Denied` (mapped to `-RBT_EPERM`).
+let threadSignal (caller: SandboxThread) (target: SandboxThread) (signo: int) : Result<unit, SandboxError> =
+    let callerSb = caller.Sandbox
+    let targetSb = target.Sandbox
+    if not callerSb.Alive || not (domainChainActive callerSb.Owner) || caller.Generation <> callerSb.Generation then
+        Error Revoked
+    elif not (sameSandbox callerSb targetSb) then
+        Error Denied
+    elif not targetSb.Alive || target.Generation <> targetSb.Generation then
+        Error Revoked
+    else
+        match target.State with
+        | ThreadState.Exited _ | ThreadState.Killed -> Error NotFound
+        | ThreadState.Ready | ThreadState.BlockedOnFutex _ ->
+            if signo = 0 then Ok ()
+            elif not (isSupportedSignal signo) then Error InvalidAddress
+            else
+                target.PendingSignals <- target.PendingSignals ||| (1L <<< signo)
+                Ok ()
+
+/// Compute overflow-free, red-zone-safe, SysV-aligned signal frame layout on user stack.
+/// `UContextVa` and `SigInfoVa` are 16-byte aligned; `RetSlotVa % 16 = 8` on handler entry.
+let computeSignalFrameLayout (origRsp: int64) : Result<SignalFrameLayout, SandboxError> =
+    let minFrameBytes = int64 (ucontextSize + siginfoSize + 8)
+    let minSafeOrigRsp = minCanonicalUserVa + sigRedZoneBytes + minFrameBytes
+    if not (isCanonicalUserVa origRsp) || origRsp < minSafeOrigRsp then
+        Error InvalidAddress
+    else
+        let safeTop = origRsp - sigRedZoneBytes
+        let frameHi = safeTop &&& ~~~15L
+        let sigInfoVa = frameHi - int64 siginfoSize
+        let uctxVa = sigInfoVa - int64 ucontextSize
+        let retSlotVa = uctxVa - 8L
+        if retSlotVa < minCanonicalUserVa || frameHi > canonicalUserEnd || retSlotVa >= frameHi then
+            Error InvalidAddress
+        else
+            Ok {
+                RetSlotVa = retSlotVa
+                UContextVa = uctxVa
+                SigInfoVa = sigInfoVa
+                FrameHiVa = frameHi
+            }
+
+/// Push a `rbt_siginfo_t`, `rbt_ucontext_t`, and restorer return address onto the
+/// guest's writable user stack and return the handler-entry `UContext` + layout.
+/// Fails closed if the stack cannot hold the frame or the handler is invalid/unmapped.
+let pushSignalFrame (sb: Sandbox) (th: SandboxThread) (signo: int) (faultAddr: int64) (errCode: int64) (ctx: UContext) : Result<UContext * SignalFrameLayout, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) || th.Generation <> sb.Generation then
+        Error Revoked
+    elif not (sameSandbox sb th.Sandbox) then
+        Error Denied
+    elif th.InSignalFrame || not (isSupportedSignal signo) then
+        Error Denied
+    else
+        let action = sb.SigHandlers.[signo]
+        if action.HandlerVa = 0L || not (isCanonicalUserVa action.HandlerVa) || not (isExecutableVa sb action.HandlerVa) then
+            Error NotFound
+        elif action.RestorerVa <> 0L && (not (isCanonicalUserVa action.RestorerVa) || not (isExecutableVa sb action.RestorerVa)) then
+            Error InvalidAddress
+        else
+            match computeSignalFrameLayout ctx.Rsp with
+            | Error e -> Error e
+            | Ok layout ->
+                let totalBytes = ucontextSize + siginfoSize + 8
+                let savedCtx = {
+                    ctx with
+                        Magic = ucontextMagic
+                        Version = ucontextVersion
+                        Signo = signo
+                        Rflags = sanitizeRflags ctx.Rflags
+                        Cs = userCs
+                        Ss = userSs
+                        FaultAddr = faultAddr
+                        ErrCode = errCode
+                        SigMask = th.SignalMask
+                        Reserved = 0L
+                }
+                let info = {
+                    SiSigno = signo
+                    SiErrno = 0
+                    SiCode = 0
+                    SiTid = th.Id
+                    SiAddr = faultAddr
+                    SiErrCode = errCode
+                    SiValue = 0L
+                    Reserved = 0L
+                }
+                let frame = Array.zeroCreate<byte> totalBytes
+                putSigI64LE frame 0 action.RestorerVa
+                let uctxBytes = encodeUContext savedCtx
+                let infoBytes = encodeSigInfo info
+                Array.blit uctxBytes 0 frame 8 ucontextSize
+                Array.blit infoBytes 0 frame (8 + ucontextSize) siginfoSize
+                let wasInSyscall = sb.InSyscall
+                sb.InSyscall <- true
+                let writeRes = writeGuest sb layout.RetSlotVa frame 0 totalBytes
+                sb.InSyscall <- wasInSyscall
+                match writeRes with
+                | Error e -> Error e
+                | Ok () ->
+                    th.InSignalFrame <- true
+                    th.SignalMask <- (th.SignalMask ||| action.Mask ||| (1L <<< signo)) &&& supportedSignalMask
+                    let entryCtx = {
+                        ctx with
+                            Magic = ucontextMagic
+                            Version = ucontextVersion
+                            Signo = signo
+                            Rdi = int64 signo
+                            Rsi = layout.SigInfoVa
+                            Rdx = layout.UContextVa
+                            Rsp = layout.RetSlotVa
+                            Rip = action.HandlerVa
+                            Rflags = rflagsForcedBits
+                            Cs = userCs
+                            Ss = userSs
+                    }
+                    Ok (entryCtx, layout)
+
+/// Strictly validate a candidate `UContext` before restoring into ring-3 hardware state.
+/// Rejects wrong magic/version, non-user CS/SS, non-canonical or non-executable RIP,
+/// and non-canonical or non-writable RSP. Always sanitizes RFLAGS and signal mask.
+let validateUContextForRestore (sb: Sandbox) (uc: UContext) : Result<UContext, SandboxError> =
+    if not sb.Alive then Error Revoked
+    elif uc.Magic <> ucontextMagic || uc.Version <> ucontextVersion then Error InvalidAddress
+    elif uc.Cs <> userCs || uc.Ss <> userSs then Error InvalidAddress
+    elif not (isCanonicalUserVa uc.Rip) || not (isExecutableVa sb uc.Rip) then Error InvalidAddress
+    elif not (isCanonicalUserVa uc.Rsp) || not (isWritableVa sb uc.Rsp) then Error InvalidAddress
+    else
+        Ok {
+            uc with
+                Rflags = sanitizeRflags uc.Rflags
+                Cs = userCs
+                Ss = userSs
+                SigMask = uc.SigMask &&& supportedSignalMask
+                Reserved = 0L
+        }
+
+/// Read, validate, sanitize, and pop a user-stack `rbt_ucontext_t` frame.
+/// On error, leaves `th.SignalMask` and `th.InSignalFrame` untouched.
+let sigreturnWithContext (sb: Sandbox) (th: SandboxThread) (uctxVa: int64) : Result<UContext, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) || th.Generation <> sb.Generation then
+        Error Revoked
+    elif not (sameSandbox sb th.Sandbox) then
+        Error Denied
+    elif not (isCanonicalUserVa uctxVa) || (uctxVa &&& 7L) <> 0L then
+        Error InvalidAddress
+    else
+        let buf = Array.zeroCreate<byte> ucontextSize
+        match readGuest sb uctxVa buf 0 ucontextSize with
+        | Error e -> Error e
+        | Ok () ->
+            match decodeUContext buf 0 with
+            | Error e -> Error e
+            | Ok rawUc ->
+                match validateUContextForRestore sb rawUc with
+                | Error e -> Error e
+                | Ok safeUc ->
+                    th.SignalMask <- safeUc.SigMask
+                    th.InSignalFrame <- false
+                    Ok safeUc
+
+/// Attempt to deliver the lowest-numbered unmasked pending signal with a registered
+/// handler on `th`. Clears the delivered pending bit once pushed (delivers once).
+let tryDeliverPendingSignal (sb: Sandbox) (th: SandboxThread) (ctx: UContext) : Result<UContext option, SandboxError> =
+    if not sb.Alive || not (domainChainActive sb.Owner) || th.Generation <> sb.Generation then
+        Error Revoked
+    elif th.InSignalFrame then
+        Ok None
+    else
+        let deliverable = th.PendingSignals &&& ~~~th.SignalMask &&& supportedSignalMask
+        if deliverable = 0L then
+            Ok None
+        else
+            let mutable picked = 0
+            let mutable s = 1
+            while s <= sigMax && picked = 0 do
+                if (deliverable &&& (1L <<< s)) <> 0L && hasSigHandler sb s then
+                    picked <- s
+                s <- s + 1
+            if picked = 0 then
+                Ok None
+            else
+                match pushSignalFrame sb th picked 0L 0L ctx with
+                | Error e -> Error e
+                | Ok (entryCtx, _) ->
+                    th.PendingSignals <- th.PendingSignals &&& ~~~(1L <<< picked)
+                    Ok (Some entryCtx)
+
 // ---- Ring-3 execution ------------------------------------------------------
 
 #if !HOST_TEST
+let private readHwUContext (state: KPtr) (signo: int) (faultAddr: int64) (errCode: int64) (sigMask: int64) : UContext =
+    {
+        Magic = ucontextMagic
+        Version = ucontextVersion
+        Signo = signo
+        Rax = kRd64 state 0<bytes>
+        Rbx = kRd64 state 8<bytes>
+        Rcx = kRd64 state 16<bytes>
+        Rdx = kRd64 state 24<bytes>
+        Rsi = kRd64 state 32<bytes>
+        Rdi = kRd64 state 40<bytes>
+        Rbp = kRd64 state 48<bytes>
+        Rsp = kRd64 state 56<bytes>
+        R8  = kRd64 state 64<bytes>
+        R9  = kRd64 state 72<bytes>
+        R10 = kRd64 state 80<bytes>
+        R11 = kRd64 state 88<bytes>
+        R12 = kRd64 state 96<bytes>
+        R13 = kRd64 state 104<bytes>
+        R14 = kRd64 state 112<bytes>
+        R15 = kRd64 state 120<bytes>
+        Rip = kRd64 state 128<bytes>
+        Rflags = sanitizeRflags (kRd64 state 136<bytes>)
+        Cs = userCs
+        Ss = userSs
+        FaultAddr = faultAddr
+        ErrCode = errCode
+        SigMask = sigMask
+        Reserved = 0L
+    }
+
+let private writeHwUContext (state: KPtr) (uc: UContext) : unit =
+    kWr64 state 0<bytes> uc.Rax
+    kWr64 state 8<bytes> uc.Rbx
+    kWr64 state 16<bytes> uc.Rcx
+    kWr64 state 24<bytes> uc.Rdx
+    kWr64 state 32<bytes> uc.Rsi
+    kWr64 state 40<bytes> uc.Rdi
+    kWr64 state 48<bytes> uc.Rbp
+    kWr64 state 56<bytes> uc.Rsp
+    kWr64 state 64<bytes> uc.R8
+    kWr64 state 72<bytes> uc.R9
+    kWr64 state 80<bytes> uc.R10
+    kWr64 state 88<bytes> uc.R11
+    kWr64 state 96<bytes> uc.R12
+    kWr64 state 104<bytes> uc.R13
+    kWr64 state 112<bytes> uc.R14
+    kWr64 state 120<bytes> uc.R15
+    kWr64 state 128<bytes> uc.Rip
+    kWr64 state 136<bytes> (sanitizeRflags uc.Rflags)
+    kWr64 state 144<bytes> userCs
+    kWr64 state 152<bytes> userSs
+
+/// Kernel syscall backend for `RBT_SYS_SIGRETURN`: validates and restores a user-stack
+/// `rbt_ucontext_t` into `th.HwState`, returning the restored `rax` so the syscall exit
+/// path does not clobber it. On validation failure leaves hardware state untouched.
+let sigreturnThread (sb: Sandbox) (th: SandboxThread) (uctxVa: int64) : Result<int64, SandboxError> =
+    if th.HwState = kptrNull then Error BackendError
+    else
+        match sigreturnWithContext sb th uctxVa with
+        | Error e -> Error e
+        | Ok safeUc ->
+            writeHwUContext th.HwState safeUc
+            Ok safeUc.Rax
+
 /// Resume a sandbox using an explicitly supplied Ring3Gate.
 let resumeWithGate (gate: Ring3Gate) (sb: Sandbox) (onSyscall: SyscallHandler) : SandboxStop =
     if not sb.Alive || sb.Root = kptrNull || sb.State = kptrNull then Killed
@@ -1543,53 +2091,77 @@ let resumeThreadWithGate (gate: Ring3Gate) (th: SandboxThread) (onSyscall: Sysca
                     | ThreadState.Ready ->
                         syncSupervisorIfNeeded sb
                         let targetState = th.HwState
-                        let fs = th.FsBase
-                        let wasEnabled = irqSaveDisable ()
-                        kCopy gate.Ring3State targetState 688<bytes>
-                        let savedFs = if fs <> 0L then hwReadMsr 0xC0000100 else 0L
-                        if fs <> 0L then hwWriteMsr 0xC0000100 fs
-                        let reason = ring3Dispatch gate
-                        if fs <> 0L then hwWriteMsr 0xC0000100 savedFs
-                        kCopy targetState gate.Ring3State 688<bytes>
-                        if reason = 3 then
-                            kWr64 targetState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
-                            if kRd64 targetState faultVectorOff = 14L then
-                                kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
-                                kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
-                        irqRestore wasEnabled
-                        if reason = 1 then
-                            let rax = kRd64 targetState 0<bytes>
-                            let rdi = kRd64 targetState 40<bytes>
-                            let rsi = kRd64 targetState 32<bytes>
-                            let rdx = kRd64 targetState 24<bytes>
-                            let r10 = kRd64 targetState 80<bytes>
-                            let r8  = kRd64 targetState 64<bytes>
-                            let r9  = kRd64 targetState 72<bytes>
-                            sb.InSyscall <- true
-                            let ret = onSyscall rax rdi rsi rdx r10 r8 r9
-                            sb.InSyscall <- false
-                            if sb.Alive && th.HwState <> kptrNull then
-                                kWr64 targetState 0<bytes> ret
-                            resultStop <- Some (SyscallReturn ret)
-                        elif reason = 2 then
-                            yield_ ()
-                        elif reason = 3 then
-                            let vec = int (kRd64 targetState faultVectorOff)
-                            let err = kRd64 targetState faultErrorOff
-                            let faultVa = kRd64 targetState faultAddrOff
-                            if vec = 14 then
-                                match simulateFaultDelivery sb faultVa err with
-                                | DeliverToUpcall (handlerVa, fva, ferr) ->
-                                    kWr64 targetState 40<bytes> fva
-                                    kWr64 targetState 32<bytes> ferr
-                                    kWr64 targetState 128<bytes> handlerVa
-                                    kWr64 targetState 136<bytes> 0x202L
-                                | PropagateFault ->
+                        let pendingOk =
+                            if not th.InSignalFrame && (th.PendingSignals &&& ~~~th.SignalMask &&& supportedSignalMask) <> 0L then
+                                let curCtx = readHwUContext targetState 0 0L 0L th.SignalMask
+                                match tryDeliverPendingSignal sb th curCtx with
+                                | Ok (Some entryCtx) ->
+                                    writeHwUContext targetState entryCtx
+                                    true
+                                | Ok None -> true
+                                | Error _ -> false
+                            else
+                                true
+                        if not pendingOk then
+                            resultStop <- Some Killed
+                        else
+                            let fs = th.FsBase
+                            let wasEnabled = irqSaveDisable ()
+                            kCopy gate.Ring3State targetState 688<bytes>
+                            let savedFs = if fs <> 0L then hwReadMsr 0xC0000100 else 0L
+                            if fs <> 0L then hwWriteMsr 0xC0000100 fs
+                            let reason = ring3Dispatch gate
+                            if fs <> 0L then hwWriteMsr 0xC0000100 savedFs
+                            kCopy targetState gate.Ring3State 688<bytes>
+                            if reason = 3 then
+                                kWr64 targetState faultVectorOff (kRd64 gate.Ring3State faultVectorOff)
+                                if kRd64 targetState faultVectorOff = 14L then
+                                    kWr64 targetState faultAddrOff (kRd64 gate.Ring3State faultAddrOff)
+                                    kWr64 targetState faultErrorOff (kRd64 gate.Ring3State faultErrorOff)
+                            irqRestore wasEnabled
+                            if reason = 1 then
+                                let rax = kRd64 targetState 0<bytes>
+                                let rdi = kRd64 targetState 40<bytes>
+                                let rsi = kRd64 targetState 32<bytes>
+                                let rdx = kRd64 targetState 24<bytes>
+                                let r10 = kRd64 targetState 80<bytes>
+                                let r8  = kRd64 targetState 64<bytes>
+                                let r9  = kRd64 targetState 72<bytes>
+                                sb.InSyscall <- true
+                                let ret = onSyscall rax rdi rsi rdx r10 r8 r9
+                                sb.InSyscall <- false
+                                if sb.Alive && th.HwState <> kptrNull then
+                                    kWr64 targetState 0<bytes> ret
+                                resultStop <- Some (SyscallReturn ret)
+                            elif reason = 2 then
+                                yield_ ()
+                            elif reason = 3 then
+                                let vec = int (kRd64 targetState faultVectorOff)
+                                let err = kRd64 targetState faultErrorOff
+                                let faultVa = kRd64 targetState faultAddrOff
+                                let signo = vectorToSignal vec
+                                if signo <> 0 && hasSigHandler sb signo && not th.InSignalFrame then
+                                    let fAddr = if vec = 14 then faultVa else 0L
+                                    let fErr = if vec = 14 then err else 0L
+                                    let faultCtx = readHwUContext targetState signo fAddr fErr th.SignalMask
+                                    match pushSignalFrame sb th signo fAddr fErr faultCtx with
+                                    | Ok (entryCtx, _) ->
+                                        writeHwUContext targetState entryCtx
+                                    | Error _ ->
+                                        resultStop <- Some (Faulted (vec, err, faultVa))
+                                elif vec = 14 then
+                                    match simulateFaultDelivery sb faultVa err with
+                                    | DeliverToUpcall (handlerVa, fva, ferr) ->
+                                        kWr64 targetState 40<bytes> fva
+                                        kWr64 targetState 32<bytes> ferr
+                                        kWr64 targetState 128<bytes> handlerVa
+                                        kWr64 targetState 136<bytes> 0x202L
+                                    | PropagateFault ->
+                                        resultStop <- Some (Faulted (vec, err, faultVa))
+                                else
                                     resultStop <- Some (Faulted (vec, err, faultVa))
                             else
-                                resultStop <- Some (Faulted (vec, err, faultVa))
-                        else
-                            resultStop <- Some (Faulted (-2, int64 reason, 0L))
+                                resultStop <- Some (Faulted (-2, int64 reason, 0L))
             sb.Running <- false
             match resultStop with
             | Some s -> s
