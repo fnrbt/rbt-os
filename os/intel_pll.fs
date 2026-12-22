@@ -360,8 +360,8 @@ let mdSetLevels (s: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level:
             elif count > 0 && level >= count then count - 1
             else level
         let _ =
-            IntelScanout.sklDdiBufTransSetSignalLevels
-                port mdSklSku kind lanes lv 0
+            IntelScanout.sklDdiBufTransSetSignalLevelsFor
+                (mdSklIsKbl = 1) port mdSklSku kind lanes lv 0
                 (fun r -> intelRd (r * 1<regoff>))
                 (fun r v -> intelWr (r * 1<regoff>) v)
         ()

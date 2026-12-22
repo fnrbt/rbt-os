@@ -528,6 +528,15 @@ let sklCdclkPrepareForChange = 0x3
 let sklCdclkReadyForChange = 0x1
 let sklCdclkVco8100 = 8100000
 let sklCdclkVco8640 = 8640000
+let sklRegCdclkCtl = 0x46000
+let sklRegLcpll1Ctl = 0x46010
+let sklRegDpllCtrl1 = 0x6C058
+let sklLcpllPllEnable = 1 <<< 31
+let sklLcpllPllLock = 1 <<< 30
+let sklCdclkFreqSelMask = 3 <<< 26
+let sklCdclkFreqDecimalMask = 0x7FF
+let sklCdclkCtlMask = sklCdclkFreqSelMask ||| sklCdclkFreqDecimalMask
+let sklCdclkDivmuxCdOverride = 1 <<< 19
 
 let sklValidCdclkVco vco cdclk =
     if vco = sklCdclkVco8100 then
@@ -583,12 +592,14 @@ let sklCdclkCtlVal vco cdclk =
     if sel < 0 || dec < 0 || dec > 0x7FF then -1
     else (sel <<< 26) ||| dec
 
-let sklCdclkVoltageLevel cdclk =
-    if not (sklValidCdclk cdclk) then -1
+let sklCdclkVoltageLevelVco vco cdclk =
+    if not (sklValidCdclkVco vco cdclk) then -1
     elif cdclk > 540000 then 3
     elif cdclk > 450000 then 2
     elif cdclk > 337500 then 1
     else 0
+
+let sklCdclkVoltageLevel cdclk = sklCdclkVoltageLevelVco sklCdclkVco8100 cdclk
 
 let sklCdclkPrepare (pcode: int -> int -> int) (delay: int -> unit) =
     let mutable ok = false
@@ -602,18 +613,136 @@ let sklCdclkPrepare (pcode: int -> int -> int) (delay: int -> unit) =
         tries <- tries + 1
     ok
 
-let sklCdclkFinish targetCdclk (pcode: int -> int -> int) =
-    let volt = sklCdclkVoltageLevel targetCdclk
+let sklCdclkFinishVco vco targetCdclk (pcode: int -> int -> int) =
+    let volt = sklCdclkVoltageLevelVco vco targetCdclk
     if volt < 0 then struct (false, -1)
     else
         let ack = pcode sklPcodeCdclkControl volt
         if ack < 0 then struct (false, -1)
         else struct (true, volt)
 
+let sklCdclkFinish targetCdclk (pcode: int -> int -> int) =
+    sklCdclkFinishVco sklCdclkVco8100 targetCdclk pcode
+
 let sklCdclkControl targetCdclk (pcode: int -> int -> int) (delay: int -> unit) =
     if not (sklValidCdclk targetCdclk) then struct (false, -1)
     elif not (sklCdclkPrepare pcode delay) then struct (false, -1)
     else sklCdclkFinish targetCdclk pcode
+
+// Linux v7.0 intel_cdclk.c: skl_dpll0_link_rate / skl_dpll0_enable /
+// skl_dpll0_disable / skl_set_cdclk (Wa Display #1183).
+let sklDpll0LinkRate vco =
+    if vco = sklCdclkVco8640 then 216000
+    elif vco = sklCdclkVco8100 then 162000
+    else 0
+
+let private sklWaitMask (read: int -> int) (delay: int -> unit) reg mask expected maxTries =
+    let mutable left = maxTries
+    let mutable v = read reg
+    while left > 0 && v <> -1 && (v &&& mask) <> expected do
+        delay 50
+        left <- left - 1
+        v <- read reg
+    v <> -1 && (v &&& mask) = expected
+
+let sklDpll0Disable (read: int -> int) (write: int -> int -> unit) (delay: int -> unit) =
+    let cur = read sklRegLcpll1Ctl
+    if cur = -1 then false
+    else
+        write sklRegLcpll1Ctl (cur &&& ~~~sklLcpllPllEnable)
+        sklWaitMask read delay sklRegLcpll1Ctl sklLcpllPllLock 0 20
+
+let sklDpll0Enable targetVco (read: int -> int) (write: int -> int -> unit) (delay: int -> unit) =
+    let rate = sklDpll0LinkRate targetVco
+    let ctrlBits = sklDpllCtrl1Dp 0 rate false
+    if rate = 0 || ctrlBits < 0 then false
+    else
+        let origCtrl = read sklRegDpllCtrl1
+        let origLcpll = read sklRegLcpll1Ctl
+        if origCtrl = -1 || origLcpll = -1 then false
+        else
+            let nextCtrl = (origCtrl &&& ~~~(sklDpllCtrl1Mask 0)) ||| ctrlBits
+            write sklRegDpllCtrl1 nextCtrl
+            if read sklRegDpllCtrl1 = -1 then
+                write sklRegDpllCtrl1 origCtrl
+                false
+            else
+                write sklRegLcpll1Ctl (origLcpll ||| sklLcpllPllEnable)
+                if sklWaitMask read delay sklRegLcpll1Ctl sklLcpllPllLock sklLcpllPllLock 100 then true
+                else
+                    write sklRegLcpll1Ctl (origLcpll &&& ~~~sklLcpllPllEnable)
+                    write sklRegDpllCtrl1 origCtrl
+                    let _ = read sklRegDpllCtrl1
+                    false
+
+// Full SKL/KBL CDCLK_CTL + LCPLL1 transition following Linux v7.0 skl_set_cdclk
+// and Wa Display #1183 (CDCLK_DIVMUX_CD_OVERRIDE bracketing).
+// On error after mutating hardware, clears CDCLK_DIVMUX_CD_OVERRIDE and restores
+// CDCLK_CTL (plus LCPLL1_CTL/DPLL_CTRL1 if VCO enable was attempted).
+let sklSetCdclkVco curVco targetVco targetCdclk
+                   (read: int -> int) (write: int -> int -> unit)
+                   (pcode: int -> int -> int) (delay: int -> unit) =
+    let freqBits = sklCdclkCtlVal targetVco targetCdclk
+    let validCur = curVco = 0 || curVco = sklCdclkVco8100 || curVco = sklCdclkVco8640
+    if not validCur || freqBits < 0 || not (sklValidCdclkVco targetVco targetCdclk) then
+        struct (false, -1)
+    elif not (sklCdclkPrepare pcode delay) then
+        struct (false, -1)
+    else
+        let vcoChanged = curVco <> targetVco
+        let origCtrl1 = if vcoChanged then read sklRegDpllCtrl1 else 0
+        let origLcpll1 = if vcoChanged then read sklRegLcpll1Ctl else 0
+        if vcoChanged && (origCtrl1 = -1 || origLcpll1 = -1) then
+            struct (false, -1)
+        elif curVco <> 0 && vcoChanged && not (sklDpll0Disable read write delay) then
+            struct (false, -1)
+        else
+            let origCtl = read sklRegCdclkCtl
+            if origCtl = -1 then struct (false, -1)
+            else
+                let safeOrigCtl = origCtl &&& ~~~sklCdclkDivmuxCdOverride
+                let mutable ctl = origCtl
+                let rollback (revertPll: bool) =
+                    write sklRegCdclkCtl safeOrigCtl
+                    let _ = read sklRegCdclkCtl
+                    if revertPll then
+                        write sklRegLcpll1Ctl (origLcpll1 &&& ~~~sklLcpllPllEnable)
+                        write sklRegDpllCtrl1 origCtrl1
+                        let _ = read sklRegDpllCtrl1
+                        ()
+                    struct (false, -1)
+                if vcoChanged then
+                    ctl <- (ctl &&& ~~~sklCdclkCtlMask) ||| freqBits
+                    write sklRegCdclkCtl ctl
+                // Wa Display #1183: set CDCLK_DIVMUX_CD_OVERRIDE before PLL/freq switch.
+                ctl <- ctl ||| sklCdclkDivmuxCdOverride
+                write sklRegCdclkCtl ctl
+                let post1 = read sklRegCdclkCtl
+                if post1 = -1 || (post1 &&& sklCdclkDivmuxCdOverride) = 0 then
+                    rollback false
+                elif vcoChanged && not (sklDpll0Enable targetVco read write delay) then
+                    rollback false
+                else
+                    // Wa Display #1183: clear freq/decimal, write target, clear override.
+                    ctl <- ctl &&& ~~~sklCdclkCtlMask
+                    write sklRegCdclkCtl ctl
+                    ctl <- ctl ||| freqBits
+                    write sklRegCdclkCtl ctl
+                    ctl <- ctl &&& ~~~sklCdclkDivmuxCdOverride
+                    write sklRegCdclkCtl ctl
+                    let post2 = read sklRegCdclkCtl
+                    if post2 = -1 || post2 <> ctl then
+                        rollback vcoChanged
+                    else
+                        let struct (ok, volt) = sklCdclkFinishVco targetVco targetCdclk pcode
+                        if ok then struct (true, volt)
+                        else rollback vcoChanged
+
+// SKL WA#1183 restricts SKL to the 8.1 GHz VCO (rejects 308.571 / 617.143 MHz).
+let sklSetCdclk curVco targetCdclk
+                (read: int -> int) (write: int -> int -> unit)
+                (pcode: int -> int -> int) (delay: int -> unit) =
+    sklSetCdclkVco curVco sklCdclkVco8100 targetCdclk read write pcode delay
 
 // SKL pre-ICL DDI_BUF_TRANS tables and signal-level / iboost programming
 // (Intel SKL PRM Vol 2c/12, Linux v7.0 intel_ddi_buf_trans.c & intel_ddi.c).
@@ -631,6 +760,23 @@ let sklSkuOf did =
     | 0x190E | 0x1915 | 0x191E
     | 0x590E | 0x5915 | 0x591C | 0x591E | 0x87C0 | 0x87CA -> 2
     | _ -> 0
+
+let sklIsKblBufTrans did =
+    let hi = (did >>> 8) &&& 0xFF
+    hi = 0x59 || hi = 0x3E || hi = 0x9B || did = 0x87C0 || did = 0x87CA
+
+// Pre-TGL (SKL/KBL) TRANS_DDI_FUNC_CTL port / input select fields:
+// eDP uses EDP_INPUT_SELECT (bits 14:12: 0=pipe A, 5=pipe B, 6=pipe C);
+// external ports B/C/D use bits 30:28 (port << 28), unlike TGL+ (port+1 << 27).
+let sklFuncCtl pipe port mode lanes syncFlags =
+    if pipe < 0 || pipe > 2 || port < 0 || port > 3 || mode < 0 || mode > 2 then -1
+    elif mode = 2 && lanes <> 1 && lanes <> 2 && lanes <> 4 then -1
+    else
+        let sel =
+            if port = 0 then (if pipe = 0 then 0 else (4 + pipe) <<< 12)
+            else port <<< 28
+        let width = if mode = 2 then (lanes - 1) <<< 1 else 0
+        sel ||| (mode <<< 24) ||| ((syncFlags &&& 3) <<< 16) ||| width
 
 let sklDdiBufTransLoReg port idx =
     if port >= 0 && port <= 4 && idx >= 0 && idx <= 9 then 0x64E00 + port * 0x60 + idx * 8 else -1
@@ -743,11 +889,47 @@ let private sklYTransHdmi : int[] =
        0x80003015; 0x000000C0; 0x3
        0x80000018; 0x000000C0; 0x3 |]
 
-let private sklDdiBufTransTable sku kind =
+// KBL/AML/CFL/WHL/CML DP tables verbatim from Linux v7.0 intel_ddi_buf_trans.c.
+let private kblTransDp : int[] =
+    [| 0x00002016; 0x000000A0; 0x0
+       0x00005012; 0x0000009B; 0x0
+       0x00007011; 0x00000088; 0x0
+       0x80009010; 0x000000C0; 0x1
+       0x00002016; 0x0000009B; 0x0
+       0x00005012; 0x00000088; 0x0
+       0x80007011; 0x000000C0; 0x1
+       0x00002016; 0x00000097; 0x0
+       0x80005012; 0x000000C0; 0x1 |]
+
+let private kblUTransDp : int[] =
+    [| 0x0000201B; 0x000000A1; 0x0
+       0x00005012; 0x00000088; 0x0
+       0x80007011; 0x000000CD; 0x3
+       0x80009010; 0x000000C0; 0x3
+       0x0000201B; 0x0000009D; 0x0
+       0x80005012; 0x000000C0; 0x3
+       0x80007011; 0x000000C0; 0x3
+       0x00002016; 0x0000004F; 0x0
+       0x80005012; 0x000000C0; 0x3 |]
+
+let private kblYTransDp : int[] =
+    [| 0x00001017; 0x000000A1; 0x0
+       0x00005012; 0x00000088; 0x0
+       0x80007011; 0x000000CD; 0x3
+       0x8000800F; 0x000000C0; 0x3
+       0x00001017; 0x0000009D; 0x0
+       0x80005012; 0x000000C0; 0x3
+       0x80007011; 0x000000C0; 0x3
+       0x00001017; 0x0000004C; 0x0
+       0x80005012; 0x000000C0; 0x3 |]
+
+let private sklDdiBufTransTableFor isKbl sku kind =
     if kind = 2 then
         if sku = 2 then sklYTransHdmi else sklTransHdmi
     elif kind = 1 then
         if sku = 2 then sklYTransEdp elif sku = 1 then sklUTransEdp else sklTransEdp
+    elif isKbl then
+        if sku = 2 then kblYTransDp elif sku = 1 then kblUTransDp else kblTransDp
     else
         if sku = 2 then sklYTransDp elif sku = 1 then sklUTransDp else sklTransDp
 
@@ -756,17 +938,20 @@ let sklDdiBufTransCount sku kind port =
     if sku < 0 || sku > 2 || kind < 0 || kind > 2 || port < 0 || port > 4 then 0
     elif kind = 2 then 11
     else
-        let raw = (sklDdiBufTransTable sku kind).Length / 3
+        let raw = (sklDdiBufTransTableFor false sku kind).Length / 3
         let cap = if port = 0 || port = 4 then 10 else 9
         if raw < cap then raw else cap
 
-let sklDdiBufTransEntry sku kind port level =
+let sklDdiBufTransEntryFor isKbl sku kind port level =
     let count = sklDdiBufTransCount sku kind port
     if count = 0 || level < 0 || level >= count then struct (false, 0, 0, 0)
     else
-        let t = sklDdiBufTransTable sku kind
+        let t = sklDdiBufTransTableFor isKbl sku kind
         let idx = level * 3
         struct (true, t.[idx], t.[idx + 1], t.[idx + 2])
+
+let sklDdiBufTransEntry sku kind port level =
+    sklDdiBufTransEntryFor false sku kind port level
 
 // Maps DP (vswing, pre-emphasis) to table entry index, returning -1 if invalid
 // or unsupported by the port's DDI_BUF_TRANS table size.
@@ -778,13 +963,13 @@ let sklDdiBufTransLevel sku kind port vs pe =
         if lv < count then lv else -1
 
 // Pre-loads DDI_BUF_TRANS_LO/HI slots for DP/eDP (0..n-1) or HDMI default slot 9.
-let sklDdiBufTransPrepare port sku kind boostOverride (write: int -> int -> unit) =
+let sklDdiBufTransPrepareFor isKbl port sku kind boostOverride (write: int -> int -> unit) =
     let count = sklDdiBufTransCount sku kind port
     if count = 0 || not (sklValidIboost boostOverride) then false
     else
         let iboostBit = if boostOverride <> 0 then sklDdiBufBalanceLegEnable else 0
         if kind = 2 then
-            let struct (ok, t1, t2, _) = sklDdiBufTransEntry sku kind port sklHdmiDefaultEntry
+            let struct (ok, t1, t2, _) = sklDdiBufTransEntryFor isKbl sku kind port sklHdmiDefaultEntry
             if not ok then false
             else
                 write (sklDdiBufTransLoReg port 9) (t1 ||| iboostBit)
@@ -792,10 +977,13 @@ let sklDdiBufTransPrepare port sku kind boostOverride (write: int -> int -> unit
                 true
         else
             for i = 0 to count - 1 do
-                let struct (_, t1, t2, _) = sklDdiBufTransEntry sku kind port i
+                let struct (_, t1, t2, _) = sklDdiBufTransEntryFor isKbl sku kind port i
                 write (sklDdiBufTransLoReg port i) (t1 ||| iboostBit)
                 write (sklDdiBufTransHiReg port i) t2
             true
+
+let sklDdiBufTransPrepare port sku kind boostOverride (write: int -> int -> unit) =
+    sklDdiBufTransPrepareFor false port sku kind boostOverride write
 
 let private sklPatchIboost tmp port iboost =
     let cleared = tmp &&& ~~~(sklBalanceLegMask port ||| sklBalanceLegDisable port)
@@ -815,11 +1003,11 @@ let sklDdiBufTransSetIboost port iboost maxLanes (read: int -> int) (write: int 
             true
 
 // hsw_set_signal_levels + hsw_prepare_hdmi_ddi_buffers for SKL/KBL.
-let sklDdiBufTransSetSignalLevels port sku kind lanes level boostOverride
-                                  (read: int -> int) (write: int -> int -> unit) =
+let sklDdiBufTransSetSignalLevelsFor isKbl port sku kind lanes level boostOverride
+                                     (read: int -> int) (write: int -> int -> unit) =
     if (lanes <> 1 && lanes <> 2 && lanes <> 4) || not (sklValidIboost boostOverride) then false
     else
-        let struct (ok, t1, t2, entryIboost) = sklDdiBufTransEntry sku kind port level
+        let struct (ok, t1, t2, entryIboost) = sklDdiBufTransEntryFor isKbl sku kind port level
         if not ok then false
         else
             let iboost = if boostOverride <> 0 then boostOverride else entryIboost
@@ -838,6 +1026,10 @@ let sklDdiBufTransSetSignalLevels port sku kind lanes level boostOverride
                     write ctlReg updated
                     let _ = read ctlReg
                     true
+
+let sklDdiBufTransSetSignalLevels port sku kind lanes level boostOverride
+                                  (read: int -> int) (write: int -> int -> unit) =
+    sklDdiBufTransSetSignalLevelsFor false port sku kind lanes level boostOverride read write
 
 let sklWmBlocks width pixelClkKHz latencyUs =
     if width <= 0 then 0

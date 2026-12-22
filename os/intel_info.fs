@@ -104,3 +104,4 @@ type DispInfo =
 // (intel_pll.fs / intel_modeset.fs), not a closure table.
 let mutable mdPlatIdx = -1
 let mutable mdSklSku = 0
+let mutable mdSklIsKbl = 0
