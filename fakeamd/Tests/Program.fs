@@ -5416,11 +5416,90 @@ let private testVegaWraparoundRegressions (chipName: string) =
     let b16RearmOk = host.Vectors.Count = 1
     let ihBoundsAndWbOk = zeroWbSafe && badSizeOk && b4PostOk && b4OvOk && b4Silent && b4Rearm && b16WrapOk && b16RearmOk
 
+    // 1d. Ih4 ringBase () = 0UL safety guard (parity with Navi22.postIvToRing): drops cleanly without clobbering phys 0.
+    regs.Write(Osssys.IH_RB_CNTL, cntl)
+    regs.Write(Osssys.IH_RB_WPTR, 0u)
+    ih.DoorbellRptr(0u)
+    host.W32(0UL, 0xDEAD_BEEFu)
+    host.W32(wbAddr, 0xABCD_1234u)
+    regs.Write(Osssys.IH_RB_BASE, 0u)
+    regs.Write(Osssys.IH_RB_BASE_HI, 0u)
+    let postedZeroBase = ih.Posted
+    let droppedZeroBase = ih.Dropped
+    host.Vectors.Clear()
+    ih.Post(Iv.make IhClient.SDMA0 224 0)
+    let zeroBaseSafe =
+        host.R32(0UL) = 0xDEAD_BEEFu &&
+        host.R32(wbAddr) = 0xABCD_1234u &&
+        regs.Read(Osssys.IH_RB_WPTR) = 0u &&
+        ih.Posted = postedZeroBase &&
+        ih.Dropped = droppedZeroBase + 1L &&
+        host.Vectors.Count = 0
+    regs.Write(Osssys.IH_RB_BASE, uint32 (ringBase >>> 8))
+    regs.Write(Osssys.IH_RB_BASE_HI, uint32 (ringBase >>> 40))
+
     // 2. Sdma4 SDMA0_STATUS_REG IDLE bit with unmasked wrapped rptr (via MINOR_PTR_UPDATE=1).
     regs.Write(Sdma0.SDMA0_GFX_RB_CNTL, 6u <<< 1) // 256B
     regs.Write(Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE, 1u)
     regs.Write(Sdma0.SDMA0_GFX_RB_RPTR, 256u)
     let sdmaIdleWrapped = regs.Read(Sdma0.SDMA0_STATUS_REG) = 0x46DEE567u
+
+    // 2b. Sdma4 RB_SIZE bounds ([4..20] = 64 B .. 4 MiB) and writeRptr addr-0 guard.
+    let gartPt = 0x10_3000UL
+    let sdmaRb = 0x10_4000UL
+    let gfxRb = 0x10_5000UL
+    let hqdRb = 0x10_6000UL
+    let scratchOut = 0x10_7000UL
+    // Map VA 0x0 -> phys 0x0, VA 0x1000..0x4000 -> sdmaRb/gfxRb/hqdRb/scratchOut in both hubs (VMID 0 flat GART).
+    host.W64(gartPt + 0UL, 0UL ||| 1UL)
+    host.W64(gartPt + 8UL, sdmaRb ||| 1UL)
+    host.W64(gartPt + 16UL, gfxRb ||| 1UL)
+    host.W64(gartPt + 24UL, hqdRb ||| 1UL)
+    host.W64(gartPt + 32UL, scratchOut ||| 1UL)
+    for (ptbLo, ptbHi, sLo, sHi, eLo, eHi, c0) in
+        [ (Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32,
+           Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32,
+           Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32,
+           Mmhub.VM_CONTEXT0_CNTL)
+          (Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32,
+           Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32,
+           Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32,
+           Gc.VM_CONTEXT0_CNTL) ] do
+        regs.Write(ptbLo, uint32 gartPt); regs.Write(ptbHi, uint32 (gartPt >>> 32))
+        regs.Write(sLo, 0u); regs.Write(sHi, 0u)
+        regs.Write(eLo, 4u); regs.Write(eHi, 0u)
+        regs.Write(c0, 1u)
+    // Load SDMA0 firmware, write a FENCE packet at VA 0x1000, and test invalid RB_SIZE shifts.
+    regs.Write(Sdma0.SDMA0_UCODE_DATA, 1u)
+    regs.Write(Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE, 0u)
+    regs.Write(Sdma0.SDMA0_GFX_RB_BASE, uint32 (0x1000UL >>> 8))
+    regs.Write(Sdma0.SDMA0_GFX_RB_BASE_HI, 0u)
+    regs.Write(Sdma0.SDMA0_GFX_RB_RPTR_ADDR_LO, 0u)
+    regs.Write(Sdma0.SDMA0_GFX_RB_RPTR_ADDR_HI, 0u)
+    regs.Write(Sdma0.SDMA0_F32_CNTL, 0u)
+    host.W32(sdmaRb + 0UL, 5u) // SDMA_OP_FENCE
+    host.W32(sdmaRb + 4UL, 0x4000u)
+    host.W32(sdmaRb + 8UL, 0u)
+    host.W32(sdmaRb + 12UL, 0x5D14_0001u)
+    host.W32(scratchOut, 0u)
+    host.W32(0UL, 0xCAFE_1234u)
+    let mutable sdmaBadSizeOk = true
+    for badShift in [| 0u; 3u; 21u; 30u; 31u |] do
+        regs.Write(Sdma0.SDMA0_GFX_RB_CNTL, 1u ||| (badShift <<< 1) ||| (1u <<< 12))
+        regs.Write(Sdma0.SDMA0_GFX_RB_WPTR, 16u)
+        clock.Advance(1_000_000L)
+        if regs.Read(Sdma0.SDMA0_STATUS_REG) <> 0x46DEE567u || host.R32(scratchOut) <> 0u || sdma.Executed <> 0L then
+            sdmaBadSizeOk <- false
+    // Valid min RB_SIZE = 4 (64 B) executes FENCE, advances rptr, and leaves phys 0 untouched when wbAddr = 0.
+    regs.Write(Sdma0.SDMA0_GFX_RB_CNTL, 1u ||| (4u <<< 1) ||| (1u <<< 12))
+    regs.Write(Sdma0.SDMA0_GFX_RB_WPTR, 16u)
+    clock.Advance(1_000_000L)
+    let sdmaMinSizeAndWb0Ok =
+        host.R32(scratchOut) = 0x5D14_0001u &&
+        regs.Read(Sdma0.SDMA0_GFX_RB_RPTR) = 16u &&
+        host.R32(0UL) = 0xCAFE_1234u &&
+        sdma.Executed = 1L
+    let sdmaBoundsOk = sdmaBadSizeOk && sdmaMinSizeAndWb0Ok
 
     // 3. Gfx9 GRBM_STATUS idle with unmasked wrapped CP_HQD_PQ_RPTR.
     regs.Write(Gc.GRBM_GFX_CNTL, (1u <<< 2) ||| 0u ||| (0u <<< 8)) // ME=1, pipe=0, queue=0
@@ -5431,9 +5510,66 @@ let private testVegaWraparoundRegressions (chipName: string) =
     regs.Write(Gc.CP_HQD_ACTIVE, 1u)
     let gfxIdleWrapped = regs.Read(Gc.GRBM_STATUS) = 0x00003028u
 
-    check $"{chipName} Vega IH4/SDMA4/GFX9 wraparound regressions"
-        (noSpuriousRearm && wrappedRearmFires && wrappedOverflowOk && wbDeferParityOk && ihBoundsAndWbOk && sdmaIdleWrapped && gfxIdleWrapped)
-        $"noRearm={noSpuriousRearm} rearm={wrappedRearmFires} ov={wrappedOverflowOk} wbDef={wbDeferParityOk}({bit31DeferOk}/{bit31PostWbOk}/{ov2Ok}/{mmioDeferOk}/{mmioPostWbOk}) ihBnd={ihBoundsAndWbOk}(wb0={zeroWbSafe}/bad={badSizeOk}/b4={b4PostOk}/{b4OvOk}/{b4Silent}/{b4Rearm}/b16={b16WrapOk}/{b16RearmOk}) sdma={sdmaIdleWrapped} gfx={gfxIdleWrapped}"
+    // 3b. Gfx9 CP_RB0_CNTL & CP_HQD_PQ_CONTROL bounds ([3..19] = 16 dw .. 4 MiB; guards 2UL <<< 63 = 0 div0).
+    let pm4Hdr op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let writePkt va v = [| pm4Hdr 0x37u 3; (2u <<< 8); uint32 va; uint32 (va >>> 32); v |]
+    regs.Write(Gc.CP_PFP_UCODE_DATA, 1u)
+    regs.Write(Gc.CP_ME_RAM_DATA, 1u)
+    regs.Write(Gc.CP_MEC_ME1_UCODE_DATA, 1u)
+    regs.Write(Gc.CP_RB0_BASE, uint32 (0x2000UL >>> 8))
+    regs.Write(Gc.CP_RB0_BASE_HI, 0u)
+    regs.Write(Gc.CP_RB0_RPTR_ADDR, 0u)
+    regs.Write(Gc.CP_RB0_RPTR_ADDR_HI, 0u)
+    regs.Write(Gc.CP_ME_CNTL, 0u)
+    let gPkt = writePkt 0x4000UL 0x6F00_0001u
+    for i = 0 to gPkt.Length - 1 do host.W32(gfxRb + uint64 (i * 4), gPkt.[i])
+    host.W32(scratchOut, 0u)
+    let mutable gfxBadSizeOk = true
+    for badShift in [| 0u; 2u; 20u; 62u; 63u |] do
+        regs.Write(Gc.CP_RB0_CNTL, badShift)
+        regs.Write(Gc.CP_RB0_WPTR, 5u)
+        clock.Advance(1_000_000L)
+        if regs.Read(Gc.GRBM_STATUS) <> 0x00003028u || host.R32(scratchOut) <> 0u then
+            gfxBadSizeOk <- false
+    // Valid min CP_RB0_CNTL = 3 (16 dwords = 64 B) executes WRITE_DATA.
+    regs.Write(Gc.CP_RB0_CNTL, 3u)
+    regs.Write(Gc.CP_RB0_WPTR, 5u)
+    clock.Advance(1_000_000L)
+    let gfxMinSizeOk = host.R32(scratchOut) = 0x6F00_0001u && regs.Read(Gc.CP_RB0_RPTR) = 5u
+    // HQD bounds ([3..19]) including 62 & 63.
+    regs.Write(Gc.GRBM_GFX_CNTL, (1u <<< 2) ||| 0u ||| (0u <<< 8))
+    regs.Write(Gc.CP_HQD_ACTIVE, 0u)
+    regs.Write(Gc.CP_HQD_VMID, 0u)
+    regs.Write(Gc.CP_HQD_PQ_BASE, uint32 (0x3000UL >>> 8))
+    regs.Write(Gc.CP_HQD_PQ_BASE_HI, 0u)
+    regs.Write(Gc.CP_HQD_PQ_RPTR_REPORT_ADDR, 0u)
+    regs.Write(Gc.CP_HQD_PQ_RPTR_REPORT_ADDR_HI, 0u)
+    regs.Write(Gc.CP_MEC_CNTL, 0u)
+    let hPkt = writePkt 0x4000UL 0x6F00_0002u
+    for i = 0 to hPkt.Length - 1 do host.W32(hqdRb + uint64 (i * 4), hPkt.[i])
+    host.W32(scratchOut, 0u)
+    let mutable hqdBadSizeOk = true
+    for badShift in [| 0u; 2u; 20u; 62u; 63u |] do
+        regs.Write(Gc.CP_HQD_ACTIVE, 0u)
+        regs.Write(Gc.CP_HQD_PQ_CONTROL, badShift)
+        regs.Write(Gc.CP_HQD_PQ_RPTR, 0u)
+        regs.Write(Gc.CP_HQD_PQ_WPTR_LO, 5u)
+        regs.Write(Gc.CP_HQD_ACTIVE, 1u)
+        clock.Advance(1_000_000L)
+        if regs.Read(Gc.GRBM_STATUS) <> 0x00003028u || host.R32(scratchOut) <> 0u then
+            hqdBadSizeOk <- false
+    regs.Write(Gc.CP_HQD_ACTIVE, 0u)
+    regs.Write(Gc.CP_HQD_PQ_CONTROL, 3u)
+    regs.Write(Gc.CP_HQD_PQ_RPTR, 0u)
+    regs.Write(Gc.CP_HQD_PQ_WPTR_LO, 5u)
+    regs.Write(Gc.CP_HQD_ACTIVE, 1u)
+    clock.Advance(1_000_000L)
+    let hqdMinSizeOk = host.R32(scratchOut) = 0x6F00_0002u && regs.Read(Gc.CP_HQD_PQ_RPTR) = 5u
+    let gfxBoundsOk = gfxBadSizeOk && gfxMinSizeOk && hqdBadSizeOk && hqdMinSizeOk
+
+    check $"{chipName} Vega IH4/SDMA4/GFX9 wraparound & bounds regressions"
+        (noSpuriousRearm && wrappedRearmFires && wrappedOverflowOk && wbDeferParityOk && ihBoundsAndWbOk && zeroBaseSafe && sdmaIdleWrapped && sdmaBoundsOk && gfxIdleWrapped && gfxBoundsOk)
+        $"noRearm={noSpuriousRearm} rearm={wrappedRearmFires} ov={wrappedOverflowOk} wbDef={wbDeferParityOk}({bit31DeferOk}/{bit31PostWbOk}/{ov2Ok}/{mmioDeferOk}/{mmioPostWbOk}) ihBnd={ihBoundsAndWbOk}(wb0={zeroWbSafe}/bad={badSizeOk}/b4={b4PostOk}/{b4OvOk}/{b4Silent}/{b4Rearm}/b16={b16WrapOk}/{b16RearmOk}/base0={zeroBaseSafe}) sdma={sdmaIdleWrapped}/{sdmaBoundsOk}({sdmaBadSizeOk}/{sdmaMinSizeAndWb0Ok}) gfx={gfxIdleWrapped}/{gfxBoundsOk}({gfxBadSizeOk}/{gfxMinSizeOk}/{hqdBadSizeOk}/{hqdMinSizeOk})"
 
 let private testNavi22MecRingFetchFaultAndWraparoundStress () =
     let logs = Collections.Generic.List<string>()
@@ -7239,6 +7375,338 @@ let private testNavi22SimultaneousFaultAndCrashOnRetryStress () =
         (aOk && bOk && cOk && resetOk)
         $"A={aOk}({a1EmptyOk}/{a1PauseFaultOk}/{a1RemapFaultOk}/{a1RecoverOk}/{a2InitOk}/{a2UnmapOk}/{a2RemapFaultOk}/{a2RecoverOk}) B={bOk}({b1Ok}/{b1RecOk}/{b2Ok}/{b2RecOk}) C={cOk}({c1Ok}/{c2Ok}/{c3Ok}/{cIh1Silent}/{c4Ok}) rst={resetOk}"
 
+let private testNavi22MecSimultaneousFaultAndMapWptrFault () =
+    let logs = Collections.Generic.List<string>()
+    let vectors = Collections.Generic.List<int>()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.RaiseVector v = vectors.Add v
+            member _.IrqMode() = 1
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg }
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    let mem = SparseNavi22Memory(dev.VramSize)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 8
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let gc1Off off = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 off) * 4UL
+    let ossOff off = uint64 (Chips.reg Chips.navi22 OSSSYS 0 off) * 4UL
+    let selectMec me pipe queue = (uint32 me <<< 2) ||| uint32 pipe ||| (uint32 queue <<< 8)
+    let get off =
+        dev.BarRead(5, off, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let db64 (dwOff: int) (v: uint64) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 8), v) |> ignore
+        dev.BarWrite(2, uint64 dwOff * 4UL, buf, 8)
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let gfxWriteMem (addr: uint64) (v: uint32) =
+        [| pm4 Navi22Regs.PACKET3_WRITE_DATA 3; (2u <<< 8); uint32 addr; uint32 (addr >>> 32); v |]
+    let gfxWaitMemEq (addr: uint64) (refVal: uint32) =
+        [| pm4 Navi22Regs.PACKET3_WAIT_REG_MEM 5; (1u <<< 4) ||| 3u; uint32 addr; uint32 (addr >>> 32); refVal; 0xFFFFFFFFu; 1u |]
+    let gfxIb (vmid: int) (va: uint64) (sizeDw: int) =
+        [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 2; uint32 va; uint32 (va >>> 32); uint32 sizeDw ||| (uint32 vmid <<< 24) |]
+    let writeDwords (addr: uint64) (dws: uint32[]) =
+        let b = Array.zeroCreate<byte> (dws.Length * 4)
+        Buffer.BlockCopy(dws, 0, b, 0, b.Length)
+        mem.WriteBytes(addr, b, 0, b.Length) |> ignore
+    let writeMqdField (mqdPhys: uint64) (dwIdx: int) (v: uint32) =
+        mem.Write32(mqdPhys + uint64 dwIdx * 4UL, v)
+    let mapPages (vmid: int) (ptBase: uint64) (vaBase: uint64) (mapped: (uint64 * uint64)[]) =
+        let pdb2 = ptBase
+        let pdb1 = ptBase + 0x1000UL
+        let pdb0 = ptBase + 0x2000UL
+        let ptb  = ptBase + 0x3000UL
+        mem.Write64(pdb2, pdb1 ||| 1UL)
+        mem.Write64(pdb1, pdb0 ||| 1UL)
+        mem.Write64(pdb0, ptb  ||| 1UL)
+        for (pageIdx, phys) in mapped do
+            mem.Write64(ptb + pageIdx * 8UL, phys ||| 1UL)
+        let cd = vmid * Navi22Regs.GCVM_CONTEXT_CNTL_STRIDE
+        let ad = vmid * Navi22Regs.GCVM_CONTEXT_ADDR_STRIDE
+        let vaEnd = vaBase + 0x1FFFFFUL
+        set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 + ad)) (uint32 pdb2)
+        set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 + ad)) (uint32 (pdb2 >>> 32))
+        set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 + ad)) (uint32 (vaBase >>> 12))
+        set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 + ad)) (uint32 (vaBase >>> 44))
+        set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 + ad)) (uint32 (vaEnd >>> 12))
+        set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 + ad)) (uint32 (vaEnd >>> 44))
+        set (gcOff (Navi22Regs.GCVM_CONTEXT0_CNTL + cd)) (1u ||| (3u <<< 1))
+    let invEng0 (vmid: int) =
+        set (gcOff Navi22Regs.GCVM_INVALIDATE_ENG0_REQ) (1u <<< vmid)
+    let clearFault () =
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) (Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK ||| 1u)
+    let checkFaultAddr (va: uint64) =
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32) = uint32 (va >>> 12) &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32) = (uint32 (va >>> 44) &&& 0xFu)
+    let readIv (ringBase: uint64) (slot: int) =
+        let a = ringBase + uint64 (slot * 32)
+        mem.Read32 a, mem.Read32 (a + 12UL), mem.Read32 (a + 16UL), mem.Read32 (a + 20UL), mem.Read32 (a + 24UL)
+    let checkIv (ringBase: uint64) (slot: int) (expRing: int) (expVmid: int) (expPasid: int) (expVa: uint64) (expRetry: bool) (expWrite: bool) (expMore: bool) =
+        let d0, pasid, ivD0, ivD1, status = readIv ringBase slot
+        let expHdr =
+            uint32 Navi22Regs.IH_CLIENTID_UTCL2 |||
+            (uint32 Navi22Regs.UTCL2_1_0_SRCID_FAULT <<< 8) |||
+            (uint32 expRing <<< 16) |||
+            (uint32 expVmid <<< 24)
+        let expStatus =
+            (uint32 expVmid <<< 20) |||
+            (if expWrite then 1u <<< 18 else 0u) |||
+            (1u <<< 8) |||
+            (if expMore then 1u else 0u)
+        let gotRetry = (ivD1 &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY) <> 0u
+        let expDir =
+            if not expRetry then 0u
+            elif expWrite then Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE
+            else Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_READ
+        let gotDir = ivD1 &&& (Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE ||| Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_READ)
+        let gotVaGfn = uint64 ivD0 ||| (uint64 (ivD1 &&& 0xFu) <<< 32)
+        d0 = expHdr && pasid = uint32 expPasid && gotRetry = expRetry && gotDir = expDir && gotVaGfn = (expVa >>> 12) && status = expStatus
+
+    let basePhys = 0x1800_0000UL
+    let ring0 = basePhys + 0x00_0000UL
+    let ring1 = basePhys + 0x00_1000UL
+    let pt4 = basePhys + 0x01_0000UL
+    let va4 = 0x0002_0000_0000UL
+    let mqRb1 = basePhys + 0x02_0000UL
+    let mqIb1 = basePhys + 0x02_1000UL
+    let mqData1 = basePhys + 0x02_2000UL
+    let mqIbFault = basePhys + 0x02_3000UL
+    let mqWb1 = basePhys + 0x02_4000UL
+    let mqPoll1 = basePhys + 0x02_5000UL
+    let kiqRb = basePhys + 0x03_0000UL
+    let mqd1 = basePhys + 0x03_1000UL
+
+    // Enable IH ring 0 and ring 1 (16 slots each = 512 B).
+    let ihCntl = 1u ||| (7u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17)
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ring0 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ring0 >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL) ihCntl
+    set (ossOff Navi22Regs.IH_RB_BASE_RING1) (uint32 (ring1 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI_RING1) (uint32 (ring1 >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) ihCntl
+    set (ossOff (Navi22Regs.IH_VMID_0_LUT + 4)) 0x5555u
+
+    // VMID 4 pages: 0=rb1, 1=ib1, 2=data1. Pages 3=ibFault, 4=wb1, 5=poll1 initially unmapped.
+    mapPages 4 pt4 va4 [| (0UL, mqRb1); (1UL, mqIb1); (2UL, mqData1) |]
+    let mqIb1Va = va4 + 0x1000UL
+    let mqData1Va = va4 + 0x2000UL
+    let mqIbFaultVa = va4 + 0x3000UL
+    let mqWb1Va = va4 + 0x4000UL
+    let mqPoll1Va = va4 + 0x5000UL
+
+    set (gc1Off Navi22Regs.RLC_CP_SCHEDULERS) (0x80u ||| (1u <<< 5) ||| (0u <<< 3) ||| 0u) // KIQ = 1.0.0
+    set (gcOff Navi22Regs.CP_MEC_CNTL) 0u
+
+    // Setup KIQ = (1, 0, 0) on VMID 0.
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 0 0)
+    set (gcOff Navi22Regs.CP_HQD_VMID) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE) (uint32 (kiqRb >>> 8))
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (kiqRb >>> 40))
+    set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) 7u // 256 dw
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR_HI) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x70u <<< 2))
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_HI) 0u
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+
+    let mutable kW = 0
+    let sendKiq (pkts: uint32[]) =
+        writeDwords (kiqRb + uint64 (kW * 4)) pkts
+        kW <- kW + pkts.Length
+        db64 0x70 (uint64 kW)
+    let mapQ1 (pollVa: uint64) =
+        [| pm4 Navi22Regs.PACKET3_MAP_QUEUES 5
+           (1u <<< 29) ||| (0u <<< 18) ||| (0u <<< 16) ||| (1u <<< 13) // ME=1, pipe=0, queue=1
+           (0x71u <<< 2); uint32 mqd1; uint32 (mqd1 >>> 32); uint32 pollVa; uint32 (pollVa >>> 32) |]
+    let unmapQ1 =
+        [| pm4 Navi22Regs.PACKET3_UNMAP_QUEUES 4
+           (1u <<< 29) ||| (0u <<< 4) ||| 0u
+           (0x71u <<< 2); 0u; 0u; 0u |]
+
+    writeMqdField mqd1 128 (uint32 mqd1)
+    writeMqdField mqd1 129 (uint32 (mqd1 >>> 32))
+    writeMqdField mqd1 131 4u // VMID 4
+    writeMqdField mqd1 136 (uint32 (va4 >>> 8))
+    writeMqdField mqd1 137 (uint32 (va4 >>> 40))
+    writeMqdField mqd1 139 (uint32 mqWb1Va)
+    writeMqdField mqd1 140 (uint32 (mqWb1Va >>> 32))
+    writeMqdField mqd1 145 7u // 256 dw
+
+    let mutable iv0 = 0
+    let mutable iv1 = 0
+
+    // ---- Part A: MEC HQD (1,0,1) simultaneous IB packet fault + unmapped CP_HQD_PQ_RPTR_REPORT_ADDR.
+    let ibBad = Array.concat [| gfxWriteMem mqData1Va 0xE101u; gfxWriteMem mqIbFaultVa 0xBAD4u; gfxWriteMem (mqData1Va + 4UL) 0xE102u |]
+    writeDwords mqIb1 ibBad
+    let launchBad = Array.concat [| gfxIb 4 mqIb1Va ibBad.Length; gfxWriteMem (mqData1Va + 8UL) 0xE103u |] // 4 + 5 = 9 dw
+    writeDwords mqRb1 launchBad
+    clearFault ()
+    sendKiq (mapQ1 0UL)
+    db64 0x71 (uint64 launchBad.Length)
+    let aSt = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let aRetryOk =
+        dev.HqdFaulted(1, 0, 1) && not (dev.HqdBlocked(1, 0, 1)) && dev.HqdRptr(1, 0, 1) = 4UL &&
+        mem.Read32 mqData1 = 0xE101u && mem.Read32 (mqData1 + 4UL) = 0u && mem.Read32 (mqData1 + 8UL) = 0u &&
+        (aSt &&& 1u) <> 0u && ((aSt >>> 20) &&& 0xFu) = 4u && (aSt &&& (1u <<< 18)) <> 0u && (aSt &&& (1u <<< 8)) <> 0u &&
+        checkFaultAddr mqIbFaultVa &&
+        dev.IhRingPosted 0 = int64 iv0 &&
+        dev.IhRingPosted 1 = int64 (iv1 + 2) &&
+        checkIv ring1 iv1 1 4 0x5555 mqIbFaultVa true true false &&
+        checkIv ring1 (iv1 + 1) 1 4 0x5555 mqWb1Va true true true
+    iv1 <- iv1 + 2
+
+    // Recover: map ibFault & wb1 pages, invalidate VMID 4, clear fault, submit clean IB + trailing ring packet.
+    mem.Write64(pt4 + 0x3000UL + 3UL * 8UL, mqIbFault ||| 1UL)
+    mem.Write64(pt4 + 0x3000UL + 4UL * 8UL, mqWb1 ||| 1UL)
+    invEng0 4
+    clearFault ()
+    let ibGood = Array.concat [| gfxWriteMem (mqData1Va + 12UL) 0xE111u; gfxWriteMem mqIbFaultVa 0xE112u |]
+    writeDwords (mqIb1 + 0x100UL) ibGood
+    let launchGood = Array.concat [| gfxIb 4 (mqIb1Va + 0x100UL) ibGood.Length; gfxWriteMem (mqData1Va + 16UL) 0xE113u |]
+    writeDwords (mqRb1 + 16UL) launchGood
+    db64 0x71 13UL
+    let aRecOk =
+        not (dev.HqdFaulted(1, 0, 1)) && dev.HqdRptr(1, 0, 1) = 13UL && mem.Read32 mqWb1 = 13u &&
+        mem.Read32 (mqData1 + 12UL) = 0xE111u && mem.Read32 mqIbFault = 0xE112u && mem.Read32 (mqData1 + 16UL) = 0xE113u &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) = 0u &&
+        dev.IhRingPosted 1 = int64 iv1
+
+    // Same simultaneous IB + RPTR_REPORT_ADDR fault with CRASH_ON_RETRY = 1 -> both route to IH ring 0!
+    let crashOn =
+        Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_CRASH_ON_RETRY |||
+        Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK ||| 1u
+    mem.Write64(pt4 + 0x3000UL + 3UL * 8UL, 0UL)
+    mem.Write64(pt4 + 0x3000UL + 4UL * 8UL, 0UL)
+    invEng0 4
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) crashOn
+    writeDwords (mqIb1 + 0x200UL) ibBad
+    let launchBad2 = Array.concat [| gfxIb 4 (mqIb1Va + 0x200UL) ibBad.Length; gfxWriteMem (mqData1Va + 20UL) 0xE123u |]
+    writeDwords (mqRb1 + 52UL) launchBad2
+    db64 0x71 22UL
+    let aCrashOk =
+        dev.HqdFaulted(1, 0, 1) && not (dev.HqdBlocked(1, 0, 1)) && dev.HqdRptr(1, 0, 1) = 17UL &&
+        mem.Read32 (mqData1 + 20UL) = 0u &&
+        (get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) &&& 1u) <> 0u &&
+        checkFaultAddr mqIbFaultVa &&
+        dev.IhRingPosted 1 = int64 iv1 &&
+        dev.IhRingPosted 0 = int64 (iv0 + 2) &&
+        checkIv ring0 iv0 0 4 0x5555 mqIbFaultVa false true false &&
+        checkIv ring0 (iv0 + 1) 0 4 0x5555 mqWb1Va false true true
+    iv0 <- iv0 + 2
+
+    // ---- Part B: MAP_QUEUES & CP_HQD_ACTIVE re-map with unmapped wptrAddr -> single fault only (no double fault).
+    // Restore mapped wb1, keep poll1 (page 5) unmapped, unmap queue 1 (writes RPTR=17, WPTR=22 to MQD), set RPTR=WPTR=17.
+    mem.Write64(pt4 + 0x3000UL + 4UL * 8UL, mqWb1 ||| 1UL)
+    invEng0 4
+    sendKiq unmapQ1
+    writeMqdField mqd1 138 17u
+    writeMqdField mqd1 182 17u
+    writeMqdField mqd1 183 0u
+    writeDwords (mqRb1 + 68UL) (gfxWriteMem (mqData1Va + 24UL) 0xE201u) // 5 dw at 17..22
+    mem.Write32(mqData1 + 24UL, 0u)
+
+    // B1: MAP_QUEUES with unmapped wptrAddr in retry mode (CRASH_ON_RETRY = 0) -> exactly 1 IV on IH1, MORE_FAULTS = 0.
+    clearFault ()
+    sendKiq (mapQ1 mqPoll1Va)
+    let b1St = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let b1SingleRetryOk =
+        dev.HqdActive(1, 0, 1) && not (dev.HqdFaulted(1, 0, 0)) && dev.HqdFaulted(1, 0, 1) && not (dev.HqdBlocked(1, 0, 1)) &&
+        mem.Read32 (mqData1 + 24UL) = 0u &&
+        (b1St &&& 1u) = 0u && ((b1St >>> 20) &&& 0xFu) = 4u && (b1St &&& (1u <<< 18)) = 0u &&
+        checkFaultAddr mqPoll1Va &&
+        dev.IhRingPosted 0 = int64 iv0 &&
+        dev.IhRingPosted 1 = int64 (iv1 + 1) &&
+        checkIv ring1 iv1 1 4 0x5555 mqPoll1Va true false false
+    iv1 <- iv1 + 1
+
+    // B2: MAP_QUEUES with unmapped wptrAddr in CRASH_ON_RETRY = 1 -> exactly 1 IV on IH0, MORE_FAULTS = 0.
+    sendKiq unmapQ1
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) crashOn
+    sendKiq (mapQ1 mqPoll1Va)
+    let b2St = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let b2SingleCrashOk =
+        dev.HqdActive(1, 0, 1) && not (dev.HqdFaulted(1, 0, 0)) && dev.HqdFaulted(1, 0, 1) &&
+        mem.Read32 (mqData1 + 24UL) = 0u &&
+        (b2St &&& 1u) = 0u &&
+        checkFaultAddr mqPoll1Va &&
+        dev.IhRingPosted 1 = int64 iv1 &&
+        dev.IhRingPosted 0 = int64 (iv0 + 1) &&
+        checkIv ring0 iv0 0 4 0x5555 mqPoll1Va false false false
+    iv0 <- iv0 + 1
+
+    // B3: MMIO CP_HQD_ACTIVE 0 -> 1 with unmapped CP_HQD_PQ_WPTR_POLL_ADDR -> exactly 1 IV, MORE_FAULTS = 0.
+    clearFault ()
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 0 1)
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 17u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 17u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR) (uint32 mqPoll1Va)
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR_HI) (uint32 (mqPoll1Va >>> 32))
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+    let b3St = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let b3MmioSingleOk =
+        dev.HqdFaulted(1, 0, 1) && mem.Read32 (mqData1 + 24UL) = 0u &&
+        (b3St &&& 1u) = 0u &&
+        checkFaultAddr mqPoll1Va &&
+        dev.IhRingPosted 1 = int64 (iv1 + 1) &&
+        checkIv ring1 iv1 1 4 0x5555 mqPoll1Va true false false
+    iv1 <- iv1 + 1
+
+    // B4: Map poll1 page with wptr=22, invalidate, clear fault, PollMec() -> PollForce still armed so executes 17..22!
+    mem.Write64(pt4 + 0x3000UL + 5UL * 8UL, mqPoll1 ||| 1UL)
+    mem.Write64(mqPoll1, 22UL)
+    invEng0 4
+    clearFault ()
+    dev.PollMec()
+    let b4RecoverOk =
+        not (dev.HqdFaulted(1, 0, 1)) && dev.HqdRptr(1, 0, 1) = 22UL &&
+        mem.Read32 mqWb1 = 22u && mem.Read32 (mqData1 + 24UL) = 0xE201u &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) = 0u &&
+        dev.IhRingPosted 1 = int64 iv1
+
+    // B5: MAP_QUEUES with buffered posted doorbell + unmapped wptrAddr -> single fault only on runHqdQueue.
+    sendKiq unmapQ1
+    mem.Write64(pt4 + 0x3000UL + 5UL * 8UL, 0UL)
+    invEng0 4
+    writeMqdField mqd1 138 22u
+    writeMqdField mqd1 182 22u
+    writeDwords (mqRb1 + 88UL) (gfxWriteMem (mqData1Va + 28UL) 0xE202u) // 5 dw at 22..27
+    mem.Write32(mqData1 + 28UL, 0u)
+    mem.Write32(mqData1 + 0x200UL, 0u)
+    let kiqBatch = Array.concat [| gfxWaitMemEq (mqData1 + 0x200UL) 1u; mapQ1 mqPoll1Va |]
+    writeDwords (kiqRb + uint64 (kW * 4)) kiqBatch
+    kW <- kW + kiqBatch.Length
+    db64 0x70 (uint64 kW)
+    db64 0x71 27UL // buffered in hqdPostedDoorbells while KIQ waits
+    clearFault ()
+    mem.Write32(mqData1 + 0x200UL, 1u)
+    dev.PollMec()
+    let b5St = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let b5PostedDbOk =
+        dev.HqdActive(1, 0, 1) && not (dev.HqdFaulted(1, 0, 0)) && dev.HqdFaulted(1, 0, 1) &&
+        dev.HqdWptr(1, 0, 1) = 27UL && mem.Read32 (mqData1 + 28UL) = 0u &&
+        (b5St &&& 1u) = 0u &&
+        checkFaultAddr mqPoll1Va &&
+        dev.IhRingPosted 1 = int64 (iv1 + 1) &&
+        checkIv ring1 iv1 1 4 0x5555 mqPoll1Va true false false
+
+    dev.Reset()
+    let rstOk =
+        not (dev.HqdFaulted(1, 0, 1)) && dev.IhRingPosted 0 = 0L && dev.IhRingPosted 1 = 0L
+
+    let aOk = aRetryOk && aRecOk && aCrashOk
+    let bOk = b1SingleRetryOk && b2SingleCrashOk && b3MmioSingleOk && b4RecoverOk && b5PostedDbOk
+    check "Navi MEC HQD simultaneous IB+RPTR fault & MAP_QUEUES/HQD unmapped wptrAddr single-fault fix"
+        (aOk && bOk && rstOk)
+        $"A={aOk}({aRetryOk}/{aRecOk}/{aCrashOk}) B={bOk}({b1SingleRetryOk}/{b2SingleCrashOk}/{b3MmioSingleOk}/{b4RecoverOk}/{b5PostedDbOk}) rst={rstOk}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -7281,6 +7749,7 @@ let main argv =
             testNavi22IhWptrParityAndBounds ()
             testNavi22RptrWbFaultAndPausedIbPollStress ()
             testNavi22SimultaneousFaultAndCrashOnRetryStress ()
+            testNavi22MecSimultaneousFaultAndMapWptrFault ()
         else
             run c
             testVegaWraparoundRegressions c

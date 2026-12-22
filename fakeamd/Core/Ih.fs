@@ -65,7 +65,8 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
         if not (enabled ()) then dropped <- dropped + 1L
         else
             let size = ringSize ()
-            if size < 64u then dropped <- dropped + 1L
+            let baseAddr = ringBase ()
+            if size < 64u || baseAddr = 0UL then dropped <- dropped + 1L
             else
                 let rptrMod = rptr () % size
                 let cur = wptr % size
@@ -87,7 +88,7 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
                     BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(20), iv.Data1)
                     BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(24), iv.Data2)
                     BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(28), iv.Data3)
-                    mem.Write(ringBase () + uint64 cur, entry, 0, 32) |> ignore
+                    mem.Write(baseAddr + uint64 cur, entry, 0, 32) |> ignore
                     wptr <- next
                     r.[Osssys.IH_RB_WPTR] <- wptrReg ()
                     posted <- posted + 1L
