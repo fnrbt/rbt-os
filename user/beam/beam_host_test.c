@@ -2385,6 +2385,162 @@ static int test_w10_maps_lists(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int test_w11_lists_extra(const uint8_t *beam, size_t len) {
+    static beam_vm_t vm;
+    host_alloc_ctx_t actx = {0};
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {0};
+    uint32_t mod_idx = 0U;
+    beam_term_t root = 0, reason = 0, res = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+
+    /* 1. main/0: keymember/3, keyreplace/4, keystore/4, append/2, flatten/1 + GC */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w11_lists_extra");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w11_lists_extra:main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w11_lists_extra:main");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 351),
+          "w11_lists_extra:main returned {ok, 351}");
+    uint64_t gc_runs = vm.stats.gc_runs;
+    CHECK(gc_runs >= 1U, "w11_lists_extra:main exercised Cheney GC");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. {badarg, Trace} cases across all Wave 11 lists:* BIFs */
+    const char *badarg_funs[] = {
+        "badarg_keymember_pos0",
+        "badarg_keymember_pos_neg",
+        "badarg_keymember_pos_atom",
+        "badarg_keymember_nonlist",
+        "badarg_keymember_improper",
+        "badarg_keyreplace_pos0",
+        "badarg_keyreplace_pos_neg",
+        "badarg_keyreplace_pos_atom",
+        "badarg_keyreplace_nontuple",
+        "badarg_keyreplace_nonlist",
+        "badarg_keyreplace_improper",
+        "badarg_keyreplace_imp_after",
+        "badarg_keystore_pos0",
+        "badarg_keystore_pos_neg",
+        "badarg_keystore_pos_atom",
+        "badarg_keystore_nontuple",
+        "badarg_keystore_nonlist",
+        "badarg_keystore_improper",
+        "badarg_keystore_imp_after",
+        "badarg_append_nonlist",
+        "badarg_append_improper",
+        "badarg_flatten_nonlist",
+        "badarg_flatten_improper_top",
+        "badarg_flatten_improper_nested",
+        "badarg_flatten_depth_overflow",
+    };
+    for (size_t i = 0; i < sizeof(badarg_funs) / sizeof(badarg_funs[0]); i++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w11_lists_extra");
+        CHECK(beam_vm_spawn(&vm, mod_idx, badarg_funs[i], 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+              "spawn w11 badarg case");
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+              "run w11 badarg case");
+        CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badarg",
+                                     "w11_lists_extra", badarg_funs[i], 0),
+              "w11 badarg trace");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 3. flatten_depth_ok/0: depth == BEAM_COPY_MAX_DEPTH succeeds */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w11_lists_extra");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "flatten_depth_ok", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn flatten_depth_ok");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run flatten_depth_ok");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 42),
+          "w11 flatten_depth_ok returned {ok, 42}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 4. flatten_exp_dag/0: exponential DAG exceeding max heap yields {heap_limit, Trace} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w11_lists_extra");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "flatten_exp_dag", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn flatten_exp_dag");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run flatten_exp_dag");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "heap_limit",
+                                 "w11_lists_extra", "flatten_exp_dag", 0) &&
+          vm.stats.heap_limit_kills == 1U,
+          "w11 flatten_exp_dag failed with heap_limit");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 5-6. Crafted heap cycles (tail cycle [1|self] and head cycle [self]) -> {badarg, Trace} */
+    for (int mode = 0; mode < 2; mode++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w11_lists_extra");
+        beam_term_t arg = beam_make_int(1);
+        CHECK(beam_vm_spawn(&vm, mod_idx, "flatten_arg", 1U, &arg, NULL, 0U, &root) == BEAM_OK,
+              "spawn flatten_arg");
+        uint32_t slot = beam_pid_slot(root);
+        beam_proc_t *p = vm.procs[slot];
+        CHECK(p != NULL && p->heap_cap >= 2U, "valid proc heap for cycle injection");
+        beam_term_t cyc = beam_make_boxed(BEAM_TT_LIST, 0U);
+        if (mode == 0) {
+            p->heap[0] = beam_make_int(1);
+            p->heap[1] = cyc; /* tail cycle [1 | self] */
+        } else {
+            p->heap[0] = cyc; /* head cycle [self] */
+            p->heap[1] = BEAM_TERM_NIL;
+        }
+        p->heap_top = 2U;
+        p->x[0] = cyc;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+              "run forged cycle flatten");
+        CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badarg",
+                                     "w11_lists_extra", "flatten_arg", 1),
+              "forged cycle rejected with badarg trace");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 7. Unknown lists:* still fails closed with cap_denied */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w11_lists_extra");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "lists_unknown", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w11 lists_unknown");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w11 lists_unknown");
+    CHECK(reason == beam_make_atom(vm.a_cap_denied) && vm.stats.cap_denials == 1U,
+          "unknown lists:* denied with cap_denied");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 8. grow_test/0: dynamic arena growth (3p -> 4p) + exit shrink */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w11_lists_extra");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_test", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w11 grow_test");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w11 grow_test");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 186) &&
+          vm.stats.heap_growths >= 1U && vm.stats.heap_shrinks == 1U,
+          "w11 grow_test survived 3p->4p growth and shrank on exit");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_w11_lists_extra (lists:{keymember,keyreplace,keystore,append,flatten}, badarg, cycles, depth, heap_limit, cap_denied, GC=%llu, grow)\n",
+           (unsigned long long)gc_runs);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -2394,7 +2550,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
-    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0;
+    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -2432,11 +2588,13 @@ int main(int argc, char **argv) {
     uint8_t *w9m = load_file(path, &w9m_len);
     snprintf(path, sizeof(path), "%s/w10_maps_lists.beam", argv[1]);
     uint8_t *w10 = load_file(path, &w10_len);
+    snprintf(path, sizeof(path), "%s/w11_lists_extra.beam", argv[1]);
+    uint8_t *w11 = load_file(path, &w11_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11);
         return 2;
     }
 
@@ -2458,6 +2616,7 @@ int main(int argc, char **argv) {
     (void)test_w7_maps_stdlib(w7m, w7m_len);
     (void)test_w9_maps_extra(w9m, w9m_len);
     (void)test_w10_maps_lists(w10, w10_len);
+    (void)test_w11_lists_extra(w11, w11_len);
 
     free(pp);
     free(sr);
@@ -2477,6 +2636,7 @@ int main(int argc, char **argv) {
     free(w7m);
     free(w9m);
     free(w10);
+    free(w11);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
