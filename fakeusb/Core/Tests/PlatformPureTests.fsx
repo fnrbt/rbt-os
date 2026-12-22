@@ -3777,7 +3777,7 @@ check "w25 source sync: ahciSetupIrq guards GHC disconnect before and after msiP
                 else
                     pciIntxDisable b
                     ahSet h AH_VEC (int w)
-                    hbaW h 0x08<regoff> (-1)
+                    if not (isOnes32 (hbaR h 0x08<regoff>)) then hbaW h 0x08<regoff> (-1)
                     hbaW h 0x04<regoff> (ghc ||| 2)""")
 
 check "w25 source sync: ahciInitHba guards CAP/VS/PI disconnect before and after reset" (
@@ -3800,7 +3800,7 @@ check "w25 source sync: ahciPowerRestore guards PxCMD and GHC disconnect" (
     if isOnes32 pcmd then kernelPanic "AHCI S3 controller disconnected"
     portW ps 0x18<regoff> (pcmd ||| 0x6)""" &&
     containsBlock "os/ahci.fs" """    let ghc = hbaR h 0x04<regoff>
-    if isOnes32 ghc then kernelPanic "AHCI S3 controller disconnected"
+    if isOnes32 ghc || isOnes32 (hbaR h 0x08<regoff>) then kernelPanic "AHCI S3 controller disconnected"
     hbaW h 0x08<regoff> (-1)
     hbaW h 0x04<regoff> (ghc ||| 2)""")
 
@@ -4321,6 +4321,182 @@ check "w27 sim: usbClsEpReady fails slot with XHCI_CC_GONE on invalid ring" (
     r1 = XHCI_CC_GONE && f1.Value &&
     r2 = CC_SUCCESS && not f2.Value &&
     r3 = 19 && not f3.Value)
+
+// ---- Wave 28: AHCI LBA48/BAR5/disconnect, NVMe CQE/NN/MiB/DB, HDA ELD/stSetup/barMap, xHCI doorbell/isoch/init ----
+let private ahciLba48Valid (lba: int64) (cnt: int) : bool =
+    lba >= 0L && lba <= 0xFFFFFFFFFFFFL && cnt >= 0 && cnt <= 0xFFFF
+
+let private u32ToI64 (v: int) : int64 = int64 v &&& 4294967295L
+
+let private nvmeCqeAssocOk (sqid: int) (expectedSqid: int) (sqhd: int) (qDepth: int) (cidValid: bool) : bool =
+    qDepth > 0 && sqid = expectedSqid && sqhd >= 0 && sqhd < qDepth && cidValid
+
+let private nvmeNsScanLimit (nn: int) (cap: int) : int =
+    if cap <= 0 then 0
+    else
+        let u = u32ToI64 nn
+        if u > int64 cap then cap else int u
+
+let private nvmeCapMiB (nsze: int64) (bs: int) : int64 =
+    if nsze <= 0L || bs <= 0 then 0L
+    elif bs <= 1048576 && (1048576 % bs) = 0 then nsze / int64 (1048576 / bs)
+    else (nsze >>> 20) * int64 bs
+
+let private hdaEldValid (len: int) (size: int) (maxLen: int) : bool =
+    size >= 8 && len >= 20 && len <= maxLen && len <= size - 8
+
+let private xhciDoorbellValid (slot: int) (dci: int) (maxSlots: int) : bool =
+    if maxSlots <= 0 || maxSlots > 255 then false
+    elif slot = 0 then dci = 0
+    else slot > 0 && slot <= maxSlots && dci >= 1 && dci <= 31
+
+let private xhciIsoPacketMeta (len: int) (maxPacket: int) (burst: int) (super: bool) : struct (int * int) =
+    if len < 0 || maxPacket <= 0 || burst < 0 || burst > 15 then struct (-1, -1)
+    elif not super then struct (0, 0)
+    else
+        let packets = if len = 0 then 1 else int ((int64 len + int64 maxPacket - 1L) / int64 maxPacket)
+        let perBurst = burst + 1
+        struct ((packets - 1) / perBurst, (packets - 1) % perBurst)
+
+check "w28 source sync: ahciLba48Valid, PxIE/IS disconnect guards, sigv disconnect, and BAR5 barIsMem" (
+    containsBlock "os/ahci.fs" """let ahciLba48Valid (lba: int64) (cnt: int) : bool =
+    lba >= 0L && lba <= 0xFFFFFFFFFFFFL && cnt >= 0 && cnt <= 0xFFFF""" &&
+    containsBlock "os/ahci.fs" "    if not (ahciLba48Valid lba cnt) then kernelPanic \"AHCI: invalid LBA48 command geometry\"" &&
+    containsBlock "os/ahci.fs" "                    elif isOnes32 sigv then\n                        ahciPortLog ps \"controller disconnected during port init\\n\"" &&
+    containsBlock "os/ahci.fs" "                    if not (isOnes32 (hbaR h 0x08<regoff>)) then hbaW h 0x08<regoff> (-1)" &&
+    containsBlock "os/ahci.fs" "                    if not (isOnes32 (portR ps 0x14<regoff>)) then portW ps 0x14<regoff> 0" &&
+    containsBlock "os/ahci.fs" "    if isOnes32 (portR ps 0x14<regoff>) then kernelPanic \"AHCI S3 controller disconnected\"\n    portW ps 0x14<regoff> 0" &&
+    containsBlock "os/ahci.fs" "    if isOnes32 ghc || isOnes32 (hbaR h 0x08<regoff>) then kernelPanic \"AHCI S3 controller disconnected\"" &&
+    containsBlock "os/ahci.fs" "    let bar = pciBarOf b 5\n    let abar = if barIsMem bar then barMap bar else mmioOf 0L")
+
+check "w28 source sync: nvmeCqeAssocOk, nvmeNsScanLimit, nvmeCapMiB, broadcast NSID, and doorbell CFS guards" (
+    containsBlock "os/nvme.fs" """let nvmeCqeAssocOk (sqid: int) (expectedSqid: int) (sqhd: int) (qDepth: int) (cidValid: bool) : bool =
+    qDepth > 0 && sqid = expectedSqid && sqhd >= 0 && sqhd < qDepth && cidValid""" &&
+    containsBlock "os/nvme.fs" """let nvmeNsScanLimit (nn: int) (cap: int) : int =
+    if cap <= 0 then 0
+    else
+        let u = u32ToI64 nn
+        if u > int64 cap then cap else int u""" &&
+    containsBlock "os/nvme.fs" """let nvmeCapMiB (nsze: int64) (bs: int) : int64 =
+    if nsze <= 0L || bs <= 0 then 0L
+    elif bs <= 1048576 && (1048576 % bs) = 0 then nsze / int64 (1048576 / bs)
+    else (nsze >>> 20) * int64 bs""" &&
+    containsBlock "os/nvme.fs" "if not (nvmeCqeAssocOk (kRd16 cqe 10<bytes>) 0 (kRd16 cqe 8<bytes>) nvmeAqDepth ((dw3 &&& 0xFFFF) = expected)) then st <- -1" &&
+    containsBlock "os/nvme.fs" "if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 0) nh" &&
+    containsBlock "os/nvme.fs" "                elif not (isOnes32 nsid) then nvmeAddNs c nsid" &&
+    containsBlock "os/nvme.fs" "        let lim = nvmeNsScanLimit (ncGet c NC_NN) 64" &&
+    containsBlock "os/nvme.fs" "        if nvmeCfs c = 0 then nvmeW32 c (nvmeSqDb c 1) nt" &&
+    containsBlock "os/nvme.fs" "if not (nvmeCqeAssocOk (kRd16 cqe 10<bytes>) 1 (kRd16 cqe 8<bytes>) qd (m <> 0)) then")
+
+check "w28 source sync: hdaEldValid, stSetup dmaPagesTry, hdaInit cleanup, and hdaBoot barMap check" (
+    containsBlock "os/hda.fs" """let hdaEldValid (len: int) (size: int) (maxLen: int) : bool =
+    size >= 8 && len >= 20 && len <= maxLen && len <= size - 8""" &&
+    containsBlock "os/hda.fs" "    if hdaEldValid len (int size) adEldMax then" &&
+    containsBlock "os/hda.fs" "    let bdl = dmaPagesTry 1<pages>\n    let ring = dmaPagesTry (audPeriods * 1<pages>)" &&
+    containsBlock "os/hda.fs" "    if not (stSetup d 0) || not (stSetup d 1) then" &&
+    containsBlock "os/hda.fs" "        pageFreeContiguousK d.Mem 2<pages>" &&
+    containsBlock "os/hda.fs" "                let mapped = barMap bar\n                if mapped = mmioOf 0L then None")
+
+check "w28 source sync: xhciDoorbellValid, xhciIsoPacketMeta, usbClsIso guards, and xhciInit dmaPagesTry" (
+    containsBlock "os/xhci.fs" """let xhciDoorbellValid (slot: int) (dci: int) (maxSlots: int) : bool =
+    if maxSlots <= 0 || maxSlots > 255 then false
+    elif slot = 0 then dci = 0
+    else slot > 0 && slot <= maxSlots && dci >= 1 && dci <= 31""" &&
+    containsBlock "os/xhci.fs" "    if xhciDoorbellValid slot dci hc.xhciMaxSlots then" &&
+    containsBlock "os/xhci.fs" """let xhciIsoPacketMeta (len: int) (maxPacket: int) (burst: int) (super: bool) : struct (int * int) =
+    if len < 0 || maxPacket <= 0 || burst < 0 || burst > 15 then struct (-1, -1)
+    elif not super then struct (0, 0)
+    else
+        let packets = if len = 0 then 1 else int ((int64 len + int64 maxPacket - 1L) / int64 maxPacket)
+        let perBurst = burst + 1
+        struct ((packets - 1) / perBurst, (packets - 1) % perBurst)""" &&
+    containsBlock "os/xhci.fs" "esit <= 0 || maxPacket <= 0 || burst < 0 || burst > 15 then" &&
+    containsBlock "os/xhci.fs" "    let dcbaap = dmaPagesTry 1<pages>\n    let cmdRing = dmaPagesTry 1<pages>\n    let evtRing = dmaPagesTry 1<pages>\n    let evtErst = dmaPagesTry 1<pages>" &&
+    containsBlock "os/xhci.fs" "        let spArr = dmaPagesTry (((scratchCount + 511) / 512) * 1<pages>)")
+
+check "w28 pure: ahciLba48Valid enforces 48-bit LBA and 16-bit sector count" (
+    ahciLba48Valid 0L 0 &&
+    ahciLba48Valid 0xFFFFFFFFFFFFL 65535 &&
+    not (ahciLba48Valid -1L 1) &&
+    not (ahciLba48Valid 0x1000000000000L 1) &&
+    not (ahciLba48Valid 0L -1) &&
+    not (ahciLba48Valid 0L 65536))
+
+check "w28 pure: nvmeCqeAssocOk validates SQID, SQHD bounds, queue depth, and CID" (
+    nvmeCqeAssocOk 0 0 0 32 true &&
+    nvmeCqeAssocOk 1 1 63 64 true &&
+    not (nvmeCqeAssocOk 0 1 0 32 true) &&
+    not (nvmeCqeAssocOk 1 1 64 64 true) &&
+    not (nvmeCqeAssocOk 1 1 -1 64 true) &&
+    not (nvmeCqeAssocOk 1 1 0 0 true) &&
+    not (nvmeCqeAssocOk 1 1 0 64 false))
+
+check "w28 pure: nvmeNsScanLimit handles high-bit uint32 NN without negative signed clamp" (
+    nvmeNsScanLimit 0 64 = 0 &&
+    nvmeNsScanLimit 4 64 = 4 &&
+    nvmeNsScanLimit 64 64 = 64 &&
+    nvmeNsScanLimit 100 64 = 64 &&
+    nvmeNsScanLimit 0x80000000 64 = 64 &&
+    nvmeNsScanLimit -1 64 = 64 &&
+    nvmeNsScanLimit 10 0 = 0)
+
+check "w28 pure: nvmeCapMiB avoids int64 overflow on huge namespaces" (
+    nvmeCapMiB 0L 512 = 0L &&
+    nvmeCapMiB 2048L 512 = 1L &&
+    nvmeCapMiB 256L 4096 = 1L &&
+    nvmeCapMiB 0x0100000000000000L 4096 = 0x0100000000000000L / 256L &&
+    nvmeCapMiB 0x7FFFFFFFFFFFFFFFL 512 = 0x7FFFFFFFFFFFFFFFL / 2048L &&
+    nvmeCapMiB -10L 512 = 0L &&
+    nvmeCapMiB 1024L 0 = 0L)
+
+check "w28 pure: hdaEldValid guards size - 8 underflow and max length" (
+    hdaEldValid 20 28 128 &&
+    hdaEldValid 128 136 128 &&
+    not (hdaEldValid 20 7 128) &&
+    not (hdaEldValid 20 27 128) &&
+    not (hdaEldValid 19 64 128) &&
+    not (hdaEldValid 129 256 128))
+
+check "w28 pure: xhciDoorbellValid enforces slot and DCI ranges" (
+    xhciDoorbellValid 0 0 64 &&
+    not (xhciDoorbellValid 0 1 64) &&
+    xhciDoorbellValid 1 1 64 &&
+    xhciDoorbellValid 64 31 64 &&
+    not (xhciDoorbellValid 65 1 64) &&
+    not (xhciDoorbellValid -1 1 64) &&
+    not (xhciDoorbellValid 1 0 64) &&
+    not (xhciDoorbellValid 1 32 64) &&
+    not (xhciDoorbellValid 0 0 0) &&
+    not (xhciDoorbellValid 1 1 256))
+
+check "w28 pure: xhciIsoPacketMeta handles zero, invalid maxPacket/burst, and overflow-safe rounding" (
+    xhciIsoPacketMeta 0 1024 0 true = struct (0, 0) &&
+    xhciIsoPacketMeta 1024 1024 0 true = struct (0, 0) &&
+    xhciIsoPacketMeta 1025 1024 0 true = struct (1, 0) &&
+    xhciIsoPacketMeta 3072 1024 1 true = struct (1, 0) &&
+    xhciIsoPacketMeta 4096 1024 1 true = struct (1, 1) &&
+    xhciIsoPacketMeta 4096 1024 0 false = struct (0, 0) &&
+    xhciIsoPacketMeta 1024 0 0 true = struct (-1, -1) &&
+    xhciIsoPacketMeta 1024 -1 0 true = struct (-1, -1) &&
+    xhciIsoPacketMeta 1024 1024 -1 true = struct (-1, -1) &&
+    xhciIsoPacketMeta 1024 1024 16 true = struct (-1, -1) &&
+    xhciIsoPacketMeta -1 1024 0 true = struct (-1, -1) &&
+    xhciIsoPacketMeta 0x7FFFFFFF 0x40000000 15 true = struct (0, 1))
+
+check "w28 sim: nvmeScanNs skips broadcast NSID and nvmeAdminWait/nvmeSubmit skip doorbell on CFS" (
+    let simScan (nsids: int list) =
+        let mutable acc = []
+        let mutable stop = false
+        for nsid in nsids do
+            if not stop then
+                if nsid = 0 then stop <- true
+                elif nsid <> -1 then acc <- nsid :: acc
+        List.rev acc
+    let simDb (csts: int) = not (isOnes32 csts) && (csts &&& 2) = 0
+    simScan [ 1; -1; 2; 0; 3 ] = [ 1; 2 ] &&
+    simDb 1 &&
+    not (simDb 2) &&
+    not (simDb -1))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
