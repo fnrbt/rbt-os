@@ -472,6 +472,28 @@ let xhciNextEvt (idx: int) (cycle: int) (size: int) : struct (int * int) =
 let xhciStatusFault (status: int) : bool =
     isOnes32 status || (status &&& 0x1004) <> 0
 
+// Root-port PORTSC transition helpers (usbPortConnected=1, usbPortEnabled=2,
+// xhciRootConnectionChange=1<<17, xhciRootWarmResetChange=1<<19,
+// xhciRootResetChange=1<<21, XSPEED_SUPER=4).
+let xhciPortIsLost (status: int) (hasChild: bool) (failed: bool) : bool =
+    hasChild && (isOnes32 status || (status &&& 1) = 0 || (status &&& (1 <<< 17)) <> 0 || (status &&& 2) = 0 || failed)
+
+// Reset mode after settle: -1 = skip/disconnected, 0 = none, 1 = port reset (PR), 2 = warm reset (WPR).
+let xhciPortResetAction (ps: int) (boot: bool) (forceReset: bool) : int =
+    if isOnes32 ps || (ps &&& ((1 <<< 17) ||| 1)) <> 1 then -1
+    elif boot || forceReset || (ps &&& 2) = 0 || ((ps >>> 10) &&& 0xF) < 4 then
+        if ((ps >>> 10) &&& 0xF) >= 4 then 2 else 1
+    else 0
+
+let xhciPortResetPending (ps: int) (resetChange: int) : bool =
+    not (isOnes32 ps) && (ps &&& (resetChange ||| 1 ||| (1 <<< 17))) = 1
+
+let xhciPortReady (ps: int) (resetChange: int) : bool =
+    if isOnes32 ps then false
+    else
+        let ready = 2 ||| 1 ||| resetChange
+        (ps &&& ((1 <<< 17) ||| ready)) = ready
+
 // --- Ring management ---
 let private xhciCmdPut (hc: Controller) (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
     let index = hc.cmdIndex
@@ -660,10 +682,11 @@ let private xhciDrainEvents (hc: Controller) () =
 
 let private xhciWaitEvent (hc: Controller) evtType slot dci (command: DmaAddr) =
     let mutable found = 0
+    let mutable gone = false
     let mutable loops = 0
     let mutable acks = 0
     let deadline = deadlineInMs 2000L<ms>
-    while found = 0 && not (deadlinePassed deadline) do
+    while found = 0 && not gone && not (deadlinePassed deadline) do
         if xhciPollEvent hc () = 1 then
             let ty = trbType hc.xEvtControl
             let matched =
@@ -682,7 +705,8 @@ let private xhciWaitEvent (hc: Controller) evtType slot dci (command: DmaAddr) =
         else
             // I/O port access forces QEMU TCG to trap → process device events
             if loops &&& 15 = 0 then
-                ioWait ()
+                if isOnes32 (regRd32 hc.xhciOpBase 4<regoff>) then gone <- true
+                else ioWait ()
             cpuPause ()
         loops <- loops + 1
     if found = 1 then
@@ -951,15 +975,35 @@ let private xhciControlXfer (hc: Controller) (slot: int) (bmReqType: int) (bRequ
     if cc = 0 then
         // A timeout does not return ownership of the data buffer. Stop EP0
         // and advance its dequeue past the abandoned TD before callers may
-        // release or reuse that buffer.
-        let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
-        if stopped <> CC_SUCCESS then kernelPanic "xhci: timed-out control endpoint did not stop"
-        let idx = slot * 32 + dci
-        let ring = xhciTrGet hc idx 0 * 1<dmabuf>
-        let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc idx 1)
-        let reset = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc idx 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
-        if reset <> CC_SUCCESS then kernelPanic "xhci: control dequeue update failed"
-        putS "[XHCI] timed-out control endpoint stopped\n"
+        // release or reuse that buffer. If the controller vanished (all-ones
+        // USBSTS), commands cannot complete; mark the device failed instead.
+        if isOnes32 (regRd32 hc.xhciOpBase 4<regoff>) then
+            let mutable dev = xhciDevice hc slot
+            dev.failed <- 1
+            putS "[XHCI] controller disconnected during control timeout cleanup\n"
+        else
+            let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+            if stopped <> CC_SUCCESS then
+                if isOnes32 (regRd32 hc.xhciOpBase 4<regoff>) then
+                    let mutable dev = xhciDevice hc slot
+                    dev.failed <- 1
+                    putS "[XHCI] controller disconnected during control stop\n"
+                else
+                    kernelPanic "xhci: timed-out control endpoint did not stop"
+            else
+                let idx = slot * 32 + dci
+                let ring = xhciTrGet hc idx 0 * 1<dmabuf>
+                let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc idx 1)
+                let reset = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc idx 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
+                if reset <> CC_SUCCESS then
+                    if isOnes32 (regRd32 hc.xhciOpBase 4<regoff>) then
+                        let mutable dev = xhciDevice hc slot
+                        dev.failed <- 1
+                        putS "[XHCI] controller disconnected during control dequeue update\n"
+                    else
+                        kernelPanic "xhci: control dequeue update failed"
+                else
+                    putS "[XHCI] timed-out control endpoint stopped\n"
     cc
 
 // --- USB standard requests ---
@@ -2309,7 +2353,7 @@ let private xhciScanRoot (hc: Controller) boot port =
     let connected = status &&& usbPortConnected <> 0
     let changed = status &&& xhciRootConnectionChange <> 0
     let failed = child <> 0 && (xhciDevice hc child).failed <> 0
-    let lost = child <> 0 && (not connected || changed || status &&& usbPortEnabled = 0 || failed)
+    let lost = xhciPortIsLost status (child <> 0) failed
     if not lost || xhciRemoveTree hc child then
         if status &&& xhciRootChanges <> 0 then
             regWr32 hc.xhciOpBase reg (xhciRootNeutral status ||| (status &&& xhciRootChanges))
@@ -2327,28 +2371,26 @@ let private xhciScanRoot (hc: Controller) boot port =
             hc.rootSettle.[port] <- struct (deadlineNever, false)
             if boot then xhciWaitMs 100L<ms>
             let mutable ps = regRd32 hc.xhciOpBase reg
-            if ps &&& (xhciRootConnectionChange ||| usbPortConnected) = usbPortConnected then
+            let action = xhciPortResetAction ps boot forceReset
+            if action >= 0 then
                 let mutable resetChange = 0
-                if boot || forceReset || ps &&& usbPortEnabled = 0 || (ps >>> 10) &&& 0xF < XSPEED_SUPER then
-                    let warm = (ps >>> 10) &&& 0xF >= XSPEED_SUPER
+                if action > 0 then
+                    let warm = action = 2
                     let reset = if warm then 1 <<< 31 else 0x10
                     resetChange <- if warm then xhciRootWarmResetChange else xhciRootResetChange
                     regWr32 hc.xhciOpBase reg (xhciRootNeutral ps ||| reset)
                     let deadline = deadlineInMs 250L<ms>
                     ps <- regRd32 hc.xhciOpBase reg
-                    while ps &&& (resetChange ||| usbPortConnected ||| xhciRootConnectionChange) = usbPortConnected &&
-                        not (deadlinePassed deadline) do
+                    while xhciPortResetPending ps resetChange && not (deadlinePassed deadline) do
                         ioWait ()
                         cpuPause ()
                         ps <- regRd32 hc.xhciOpBase reg
-                let ready = usbPortEnabled ||| usbPortConnected ||| resetChange
-                if ps &&& (xhciRootConnectionChange ||| ready) = ready then
+                if xhciPortReady ps resetChange then
                     regWr32 hc.xhciOpBase reg (xhciRootNeutral ps ||| (ps &&& xhciRootChanges))
                     xhciWaitMs 10L<ms>
                     let recovered = regRd32 hc.xhciOpBase reg
-                    let enabled = usbPortConnected ||| usbPortEnabled
                     let speed = (recovered >>> 10) &&& 0xF
-                    if speed > 0 && recovered &&& (enabled ||| xhciRootConnectionChange) = enabled then
+                    if speed > 0 && xhciPortReady recovered 0 then
                         xhciProbePort hc 0 port speed
 
 let private xhciEnumeratePorts (hc: Controller) () =

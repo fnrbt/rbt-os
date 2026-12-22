@@ -67,8 +67,17 @@ let amdViCmdHasSpace (headBytes: int64) (nextIdx: int) (pending: int) (count: in
 let amdViEventOffsetValid (off: int64) : bool =
     off >= 0L && off < 32768L && (off &&& 15L) = 0L
 
-// AMD IOMMU spec event code 0x8 = INVALID_DEVICE_REQUEST (used for IR faults
-// on hardware that logs them; QEMU does not log IR aborts in the event ring).
+// AMD IOMMU spec (Pub #48882) event code 0x8 = INVALID_DEVICE_REQUEST.
+// The 3-bit Type subfield at bits [50:48] classifies:
+//   000b = read / non-posted write to interrupt address range
+//   001b = pretranslated transaction with I=0 or V=0
+//   010b = port I/O space transaction with IoCtl=00b
+//   011b = posted write to system management range (or ATS w/ HtAtsResv=1)
+//   100b = read / non-posted write to system management range
+// Linux drivers/iommu/amd/ (EVENT_TYPE_INV_DEV_REQ = 0x8) does not filter
+// on Type for interrupt remapping faults, and posted MSI aborts do not map
+// unambiguously to Type=000b (QEMU does not log IR aborts in the event ring).
+// Stay conservative and match event code 0x8.
 let amdViEventIsIrFault (word: int64) : bool =
     word <> -1L && ((word >>> 60) &&& 15L) = 8L
 
@@ -490,32 +499,43 @@ let amdViCheckIrDenied (state: KPtr) (b: Bdf) : bool =
 
 let amdViCheckDenied (state: KPtr) (b: Bdf) (addr: DmaAddr) (deviceWrites: bool) =
     let s = amdViState state
-    let regs = s.Regs
-    let lock = kAdd s.Completion 8<bytes>
-    spinLockK lock
-    if not (amdViStatusOk (regRd64 regs statusReg)) then
-        kernelPanic "[AMDVI] event log stopped or overflowed"
-    let head = eventOffset regs eventHeadReg
-    let tail = eventOffset regs eventTailReg
-    dmaRmb ()
-    let finish = dmaAdd addr (bytesI64 pageBytes)
-    let mutable off = head
-    let mutable missingIova = false
-    let mutable matches = true
-    // Never acknowledge another requester's events. Consume only the
-    // matching prefix, leaving the next fault for its own domain.
-    while matches && off <> tail do
-        let word = checkedEvent s.Events off
-        let source = int (word &&& 0xFFFFL)
-        let writes = word &&& (1L <<< 49) <> 0L
-        let iova = dmaOfDevice (kRd64 s.Events (off + 8<bytes>))
-        matches <- writes = deviceWrites && source = ridOf b && (iova = 0L<dma> || (iova >= addr && iova < finish))
-        if matches then
-            missingIova <- missingIova || iova = 0L<dma>
-            off <- nextEvent off
-    if head <> off then
-        regWr64 regs eventHeadReg (int64 off)
-        if off = tail then regWr64 regs statusReg 2L
-    spinUnlockK lock
-    if missingIova then putS "[IOMMU] AMD-Vi event missing IOVA; require QEMU trace\n"
-    head <> off
+    if kIsNull s.Events || kIsNull s.Completion then false
+    else
+        let regs = s.Regs
+        let lock = kAdd s.Completion 8<bytes>
+        spinLockK lock
+        let status = regRd64 regs statusReg
+        let mutable consumed = false
+        let mutable missingIova = false
+        let mutable stopped = false
+        if amdViStatusOk status then
+            let headRaw = regRd64 regs eventHeadReg
+            let tailRaw = regRd64 regs eventTailReg
+            if amdViEventOffsetValid headRaw && amdViEventOffsetValid tailRaw then
+                let head = int headRaw * 1<bytes>
+                let tail = int tailRaw * 1<bytes>
+                dmaRmb ()
+                let finish = dmaAdd addr (bytesI64 pageBytes)
+                let mutable off = head
+                let mutable matches = true
+                // Never acknowledge another requester's events. Consume only the
+                // matching prefix, leaving the next fault for its own domain.
+                while matches && off <> tail do
+                    let word = checkedEvent s.Events off
+                    let source = int (word &&& 0xFFFFL)
+                    let writes = word &&& (1L <<< 49) <> 0L
+                    let iova = dmaOfDevice (kRd64 s.Events (off + 8<bytes>))
+                    matches <- writes = deviceWrites && source = ridOf b && (iova = 0L<dma> || (iova >= addr && iova < finish))
+                    if matches then
+                        missingIova <- missingIova || iova = 0L<dma>
+                        off <- nextEvent off
+                if head <> off then
+                    regWr64 regs eventHeadReg (int64 off)
+                    if off = tail then regWr64 regs statusReg 2L
+                    consumed <- true
+        elif status <> -1L then
+            stopped <- true
+        spinUnlockK lock
+        if stopped then kernelPanic "[AMDVI] event log stopped or overflowed"
+        if missingIova then putS "[IOMMU] AMD-Vi event missing IOVA; require QEMU trace\n"
+        consumed

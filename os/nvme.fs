@@ -378,16 +378,43 @@ let nvmeCreateIoQueues (c: KPtr) =
             ncSet c NC_IOCQP 1
             1
 
+// NVMe 2.0 Identify Namespace LBA format index selection (FLBAS byte 26, NLBAF byte 25).
+// Returns -1 when nlbaf is out of range (0..63) or fmt > nlbaf.
+let nvmeNsFmtIndex (flbas: int) (nlbaf: int) : int =
+    let fmt = (flbas &&& 0xF) ||| (if nlbaf >= 16 then ((flbas >>> 5) &&& 3) <<< 4 else 0)
+    if nlbaf < 0 || nlbaf > 63 || fmt > nlbaf then -1 else fmt
+
+// Decode a 32-bit LBAF entry into data block bytes, or 0 if unsupported
+// (requires LBADS in 9..12, i.e. 512..4096 bytes, and MS = 0).
+let nvmeLbafBlockSize (lbaf: int) : int =
+    let ms = lbaf &&& 0xFFFF
+    let lbads = (lbaf >>> 16) &&& 0xFF
+    if lbads < 9 || lbads > 12 || ms <> 0 then 0 else 1 <<< lbads
+
+// Pure PRP geometry for [addr, addr + bytes) with 4 KiB pages and one 512-entry PRP list page.
+// Returns struct (firstBytes, prpListCount):
+//   firstBytes = 0    -> invalid (DWORD-misaligned, non-positive bytes, or PRP list overflow)
+//   prpListCount = 0  -> fits in PRP1 only (bytes <= firstBytes)
+//   prpListCount = -1 -> fits in PRP1 + direct PRP2 (firstBytes < bytes <= firstBytes + 4096)
+//   prpListCount > 0  -> number of 8-byte entries in PRP list page (2..512)
+let nvmePrpPlan (addr: int64) (bytes: int) : struct (int * int) =
+    if (addr &&& 3L) <> 0L || bytes <= 0 then struct (0, 0)
+    else
+        let first = 4096 - int (addr &&& 4095L)
+        if bytes <= first then struct (first, 0)
+        elif bytes <= first + 4096 then struct (first, -1)
+        else
+            let pages = (bytes - first - 1) / 4096 + 1
+            if pages > 512 then struct (0, 0)
+            else struct (first, pages)
+
 // The block path submits data-only PRPs: neither an extended LBA nor a
 // separate metadata buffer (MPTR) is available, including for protection tags.
 let private nvmeNsBlockSize b =
     let flbas = kRd8 b 26<bytes>
     let nlbaf = kRd8 b 25<bytes>
-    let fmt = (flbas &&& 0xF) ||| (if nlbaf >= 16 then ((flbas >>> 5) &&& 3) <<< 4 else 0)
-    let lbaf = kRd32 b ((128 + fmt * 4) * 1<bytes>)
-    let ms = lbaf &&& 0xFFFF
-    let lbads = (lbaf >>> 16) &&& 0xFF
-    if fmt > nlbaf || lbads < 9 || lbads > 12 || ms <> 0 then 0 else 1 <<< lbads
+    let fmt = nvmeNsFmtIndex flbas nlbaf
+    if fmt < 0 then 0 else nvmeLbafBlockSize (kRd32 b ((128 + fmt * 4) * 1<bytes>))
 
 let nvmeAddNs (c: KPtr) (nsid: int) =
     let st = nvmeIdentify c 0 nsid
@@ -840,21 +867,20 @@ let nvmeFindCid (c: KPtr) =
         i <- i + 1
     r
 
-// Fill PRP1/PRP2 for [buf, buf+bytes). Returns 1 or 0 (misaligned).
+// Fill PRP1/PRP2 for [buf, buf+bytes). Returns 1 or 0 (misaligned/invalid).
 let nvmeBuildPrp (c: KPtr) (sqe: KPtr) (cid: int) (addr: DmaAddr) (bytes: int) =
-    if (dmaRaw addr &&& 3L) <> 0L then 0
+    let struct (first, count) = nvmePrpPlan (dmaRaw addr) bytes
+    if first = 0 then 0
     else
-        let first = 4096 - int (dmaRaw addr &&& 4095L)
         kWrDma sqe 24<bytes> addr
-        if bytes <= first then
+        if count = 0 then
             kWr64 sqe 32<bytes> 0L
-        elif bytes <= first + 4096 then
+        elif count < 0 then
             kWrDma sqe 32<bytes> (dmaAdd addr (int64 first * 1L<bytes>))
         else
             let lst = kAdd (ncPtr c NC_PRP) ((cid * 4096) * 1<bytes>)
-            let pages = (bytes - first + 4095) / 4096
             let mutable i = 0
-            while i < pages do
+            while i < count do
                 kWrDma lst ((i * 8) * 1<bytes>) (dmaAdd addr (int64 (first + i * 4096) * 1L<bytes>))
                 i <- i + 1
             kWrDma sqe 32<bytes> (dmaAdd (ncDma c NC_PRP_DMA) (int64 (cid * 4096) * 1L<bytes>))

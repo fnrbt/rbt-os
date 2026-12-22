@@ -133,6 +133,28 @@ let ahciPortStart (ps: KPtr) =
     let cmd = portR ps 0x18<regoff>
     if not (isOnes32 cmd) then portW ps 0x18<regoff> (cmd ||| 0x10 ||| 1)
 
+// AHCI 1.3.1 command-slot / port index check (0..ncs, with ncs in 0..31).
+let ahciSlotValid (slot: int) (ncs: int) : bool =
+    ncs >= 0 && ncs < 32 && slot >= 0 && slot <= ncs
+
+// AHCI 1.3.1 4.2.3.3: PRD DBC encodes (bytes - 1) in 22 bits (even, 1..4 MiB),
+// bit 31 = interrupt on completion. Returns -1 when invalid.
+let ahciPrdDbc (bytes: int) : int =
+    if bytes <= 0 || (bytes &&& 1) <> 0 || bytes > 0x400000 then -1
+    else (bytes - 1) ||| (1 <<< 31)
+
+// AHCI 1.3.1 4.2.3.3: DBA is non-zero and word-aligned (bit 0 = 0);
+// 32-bit HBAs cannot cross 4 GiB.
+let ahciPrdOk (addr: int64) (bytes: int) (s64: bool) : bool =
+    addr > 0L && (addr &&& 1L) = 0L &&
+    bytes > 0 && (bytes &&& 1) = 0 && bytes <= 0x400000 &&
+    (s64 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))
+
+// Overflow-safe I/O LBA and sector-count bounds check.
+let ahciIoBoundsOk (lba: int64) (count: int64) (blocks: int64) (maxSectors: int) : bool =
+    maxSectors > 0 && count >= 1L && count <= int64 maxSectors &&
+    lba >= 0L && blocks >= 0L && lba <= blocks && count <= blocks - lba
+
 // Command header slot 0 + FIS + one PRD. write: 1 = host->device
 let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (bytes: int<bytes>) (write: int) =
     let clb = ahGetPtr ps AP_CLB
@@ -155,9 +177,11 @@ let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (byte
     kWr8 ct 12<bytes> (cnt &&& 255)
     kWr8 ct 13<bytes> ((cnt >>> 8) &&& 255)
     if bytes > 0<bytes> then
+        let dbc = ahciPrdDbc (int bytes)
+        if dbc < 0 then kernelPanic "AHCI: invalid PRD byte count"
         kWrDma ct 128<bytes> buf
         kWr32 ct 136<bytes> 0
-        kWr32 ct 140<bytes> ((int bytes - 1) ||| bit31)
+        kWr32 ct 140<bytes> dbc
 
 // Issue slot 0
 let ahciIssue (ps: KPtr) =
@@ -170,10 +194,13 @@ let ahciPoll (ps: KPtr) =
     let is = portR ps 0x10<regoff>
     if isOnes32 is then 0x2FFFF
     elif (is &&& ahciFatalIrqs) <> 0 then 0x20000 ||| (portR ps 0x20<regoff> &&& 0xFFFF)
-    elif (portR ps 0x38<regoff> &&& 1) <> 0 then -2
     else
-        let tfd = portR ps 0x20<regoff>
-        if (tfd &&& 0x21) <> 0 then 0x20000 ||| (tfd &&& 0xFFFF) else 0
+        let ci = portR ps 0x38<regoff>
+        if isOnes32 ci then 0x2FFFF
+        elif (ci &&& 1) <> 0 then -2
+        else
+            let tfd = portR ps 0x20<regoff>
+            if isOnes32 tfd || (tfd &&& 0x21) <> 0 then 0x20000 ||| (tfd &&& 0xFFFF) else 0
 
 // Clear port + HBA interrupt status for this port
 let ahciAck (ps: KPtr) =
@@ -637,7 +664,7 @@ let ahciStartNext (ps: KPtr) =
                 ahciIssue ps
             elif (rop <> BDEV_READ && rop <> BDEV_WRITE) || count < 1L || count > int64 ahciMaxSectors then
                 bdevComplete m BDEV_EINVAL
-            elif lba < 0L || lba > blocks || count > blocks - lba then bdevComplete m BDEV_EBOUNDS
+            elif not (ahciIoBoundsOk lba count blocks ahciMaxSectors) then bdevComplete m BDEV_EBOUNDS
             else
                 let cnt = int count
                 let size = cnt * ahciSectorBytes
@@ -651,8 +678,7 @@ let ahciStartNext (ps: KPtr) =
                         if translated then ahciMapData ps kbuf size (rop = BDEV_READ)
                         else dmaOfKva kbuf
                     if translated && buf = 0L<dma> then bdevComplete m BDEV_ENOMEM
-                    elif not translated && ((dmaRaw buf &&& 1L) <> 0L ||
-                            (ahGet (ahGetPtr ps AP_HBA) AH_S64 = 0 && dmaRaw buf + int64 size > 4294967296L)) then
+                    elif not translated && not (ahciPrdOk (dmaRaw buf) (int size) (ahGet (ahGetPtr ps AP_HBA) AH_S64 <> 0)) then
                         bdevComplete m BDEV_EINVAL
                     else
                         let w = if rop = BDEV_WRITE then 1 else 0
@@ -700,7 +726,7 @@ let ahciCheck (ps: KPtr) =
 // Queue a request on its port's FIFO (or fail it)
 let ahciAccept (h: KPtr) (m: int) =
     let port = kRd64 (msgPayloadK m) (REQ_UNIT * 1<bytes>)
-    let ps = if port >= 0L && port < 32L then ahGetPtr h (AH_PORTS + int port * 8) else kptrNull
+    let ps = if port >= 0L && port < 32L && ahciSlotValid (int port) 31 then ahGetPtr h (AH_PORTS + int port * 8) else kptrNull
     if kIsNull ps then bdevComplete m BDEV_EINVAL
     elif ahGet ps AP_PRESENT = 0 then bdevComplete m BDEV_ETIMEDOUT
     elif ringTryWrite (ahGet ps AP_FIFO) m = 0 then bdevComplete m BDEV_ENOMEM
