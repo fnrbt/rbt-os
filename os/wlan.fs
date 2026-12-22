@@ -471,29 +471,32 @@ let wlSuppStart (state0: WlanState) =
     let apr = wlB state0 state0.Cur 144
     let own = kAdd state0.FrameBuf 1024<bytes>
     let ol = wlAssocIes state0 (kAdd state0.FrameBuf 512<bytes>)
-    // own RSNE is the last IE wlAssocIes wrote (22 bytes)
-    kCopy own (kAdd state0.FrameBuf ((512 + ol - 22) * 1<bytes>)) 22<bytes>
-    let h = wfMsgAlloc wskStart (pwLen + sl + apr + 22)
-    if h > 0 then
-        let mutable m = kStruct<WsStart> (wfBody h)
-        m.attempt <- state0.Attempt
-        m.akm <- wlB state0 state0.Cur 96
-        m.mfp <- state0.Mfp
-        m.pwLen <- pwLen
-        m.ssidLen <- sl
-        m.apRsneLen <- apr
-        m.ownRsneLen <- 22
-        m.ownLo <- state0.MacLo
-        m.ownHi <- state0.MacHi
-        m.bssidLo <- state0.CurLo
-        m.bssidHi <- state0.CurHi
-        m.h2e <- wlB state0 state0.Cur 88
-        let t = wfTailAddr h
-        kCopy t (kAdd state0.WantSsid 72<bytes>) (pwLen * 1<bytes>)
-        kCopy (kAdd t (pwLen * 1<bytes>)) (kAdd state0.WantSsid 8<bytes>) (sl * 1<bytes>)
-        kCopy (kAdd t ((pwLen + sl) * 1<bytes>)) (wlBssRsne state0 state0.Cur) (apr * 1<bytes>)
-        kCopy (kAdd t ((pwLen + sl + apr) * 1<bytes>)) own 22<bytes>
-        wfSend state0.Ports.Supplicant h |> ignore
+    if ol < 22 || pwLen < 0 || pwLen > 63 || sl <= 0 || sl > 32 || apr < 2 || apr > 96 then false
+    else
+        // own RSNE is the last IE wlAssocIes wrote (22 bytes)
+        kCopy own (kAdd state0.FrameBuf ((512 + ol - 22) * 1<bytes>)) 22<bytes>
+        let h = wfMsgAlloc wskStart (pwLen + sl + apr + 22)
+        if h <= 0 then false
+        else
+            let mutable m = kStruct<WsStart> (wfBody h)
+            m.attempt <- state0.Attempt
+            m.akm <- wlB state0 state0.Cur 96
+            m.mfp <- state0.Mfp
+            m.pwLen <- pwLen
+            m.ssidLen <- sl
+            m.apRsneLen <- apr
+            m.ownRsneLen <- 22
+            m.ownLo <- state0.MacLo
+            m.ownHi <- state0.MacHi
+            m.bssidLo <- state0.CurLo
+            m.bssidHi <- state0.CurHi
+            m.h2e <- wlB state0 state0.Cur 88
+            let t = wfTailAddr h
+            kCopy t (kAdd state0.WantSsid 72<bytes>) (pwLen * 1<bytes>)
+            kCopy (kAdd t (pwLen * 1<bytes>)) (kAdd state0.WantSsid 8<bytes>) (sl * 1<bytes>)
+            kCopy (kAdd t ((pwLen + sl) * 1<bytes>)) (wlBssRsne state0 state0.Cur) (apr * 1<bytes>)
+            kCopy (kAdd t ((pwLen + sl + apr) * 1<bytes>)) own 22<bytes>
+            wfSend state0.Ports.Supplicant h = 1
 
 let wlSuppStop (state0: WlanState) =
     if state0.SuppActive = 1 then
@@ -515,8 +518,8 @@ let wlSuppData (state0: WlanState) (kind: int) (src: KPtr) (len: int) (seq: int)
 let wlAuthStart (state0: WlanState) =
     if state0.Sec = wfSecWpa3 then
         wlSetStep state0 wlSSae 3000
-        state0.SuppActive <- 1
-        wlSuppStart state0
+        if wlSuppStart state0 then state0.SuppActive <- 1
+        else wlFailBss state0
     else
         wlSetStep state0 wlSAuth 500
         wlSendAuth state0 0 1 0 kptrNull 0
@@ -811,9 +814,11 @@ let wlOnAssocResp (state0: WlanState) (f: KPtr) (len: int) =
                 wlCmd state0 h
                 // The AP can send M1 while firmware is still applying the association.
                 if state0.Sec = wfSecWpa2 then
-                    state0.SuppActive <- 1
-                    wlSuppStart state0
-                wlSetStep state0 wlSAssocDone 2000
+                    if wlSuppStart state0 then
+                        state0.SuppActive <- 1
+                        wlSetStep state0 wlSAssocDone 2000
+                    else wlFailBss state0
+                else wlSetStep state0 wlSAssocDone 2000
             else wlFailBss state0
         elif st = 30 then wlSetStep state0 wlSAssoc 1100        // assoc comeback (PMF SA query)
         else wlFailBss state0
@@ -897,6 +902,7 @@ let wlOnDevEvent (state0: WlanState) (h: int) =
                 if state0.SuppActive = 1 &&
                    (state0.State = wlSAssocDone || state0.State = wlSHandshake || state0.State = wlSConnected) &&
                    e.len >= 18 && wfFits h e.len &&
+                   rd16be (kAdd f 12<bytes>) = 0x888E &&
                    kRd32 f 6<bytes> = state0.CurLo && kRd16 f 10<bytes> = state0.CurHi &&
                    kRd32 f 0<bytes> = state0.MacLo && kRd16 f 4<bytes> = state0.MacHi then
                     wlSuppData state0 wskEapolRx (kAdd f 14<bytes>) (e.len - 14) 0 0
@@ -979,7 +985,9 @@ let wlOnSupp (state0: WlanState) (h: int) =
                     state0.IgtkMask <- state0.IgtkMask ||| (1 <<< idx)
                     state0.KeysInstalled <- state0.KeysInstalled ||| wfKeyIgtk
                     wlFinishHandshake state0
-                elif m.cipher = wfCipherCcmp && (m.flags = wfKeyGroup || (handshake && m.flags = wfKeyPairwise)) then
+                elif m.cipher = wfCipherCcmp &&
+                     ((m.flags = wfKeyGroup && m.keyIdx >= 0 && m.keyIdx <= 3) ||
+                      (handshake && m.flags = wfKeyPairwise && m.keyIdx = 0)) then
                     let e = wfMsgAlloc wfkSetKey m.keyLen
                     if e > 0 then
                         let mutable x = kStruct<WfSetKey> (wfBody e)

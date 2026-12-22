@@ -291,11 +291,19 @@ let wfValid (h: int) =
     ((kRd64 (bufAddrPtr h) 0<bytes> >>> 16) &&& 0xFFFFL) = int64 len
 let wfFits (h: int) (len: int) = len >= 0 && len <= bufLen h - wfTail
 
+let wfIsSecretKind (k: int) =
+    k = wskStart || k = wskSetKey || k = wfkSetKey || k = wukConnect
+
+let wfZeroSecretTail (h: int) =
+    if wfValid h && wfIsSecretKind (wfKind h) then
+        kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)
+
 // Consume the sender's buffer. First bind ownership to the live reader of
 // this endpoint, then enqueue only if that exact reader is still attached.
 let wfSend (tx: SendEndpoint) (h: int) =
     let serial = endpointReceiverForSend tx
     if serial <= 0 || bufGiveTo h serial <> 1 then
+        wfZeroSecretTail h
         bufRelease h
         0
     elif endpointTrySendTo tx serial h = 1 then 1

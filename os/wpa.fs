@@ -102,7 +102,8 @@ let wpOutData (state0: WpaState) (kind: int) (src: KPtr) (len: int) (seq: int) (
         m.seq <- seq
         m.status <- status
         if len > 0 then kCopy (wfTailAddr h) src (len * 1<bytes>)
-        wfSend state0.Output h |> ignore
+        if wfSend state0.Output h = 1 then 1 else 0
+    else 0
 
 let wpOutKey (state0: WpaState) (cipher: int) (idx: int) (flags: int) (key: KPtr) (klen: int) (rsc: int64) =
     let h = wfMsgAlloc wskSetKey klen
@@ -115,7 +116,8 @@ let wpOutKey (state0: WpaState) (cipher: int) (idx: int) (flags: int) (key: KPtr
         m.keyLen <- klen
         m.rsc <- rsc
         kCopy (wfTailAddr h) key (klen * 1<bytes>)
-        wfSend state0.Output h |> ignore
+        if wfSend state0.Output h = 1 then 1 else 0
+    else 0
 
 let wpFinish (state0: WpaState) (status: int) =
     state0.Done <- 1
@@ -126,8 +128,8 @@ let wpFinish (state0: WpaState) (status: int) =
     wpTag ()
     putS (if status = 0 then "handshake complete\n" else "handshake FAILED\n")
     if status <> 0 && state0.Akm = 8 && state0.SaeState < 3 then
-        wpOutData state0 wskSaeDone kptrNull 0 0 status
-    else wpOutData state0 wskDone kptrNull 0 0 status
+        wpOutData state0 wskSaeDone kptrNull 0 0 status |> ignore
+    else wpOutData state0 wskDone kptrNull 0 0 status |> ignore
 
 // ---------------------------------------------------------------- SAE
 let wpRandScalar (state0: WpaState) (out: KPtr) =
@@ -191,7 +193,8 @@ let wpSaeCommit (state0: WpaState) =
                 state0.SaeState <- 1
                 wpTag ()
                 putS (if state0.H2e = 1 then "SAE commit (H2E)\n" else "SAE commit\n")
-                wpOutData state0 wskSaeTx b 98 1 (if state0.H2e = 1 then 126 else 0)
+                if wpOutData state0 wskSaeTx b 98 1 (if state0.H2e = 1 then 126 else 0) <> 1 then
+                    wpFinish state0 1
             else
                 kZero t 64<bytes>
                 kZero (wpA state0 wpElem) 64<bytes>
@@ -235,7 +238,7 @@ let private wpOnAntiClog (state0: WpaState) (p: KPtr) (len: int) =
                 kCopy (kAdd b 98<bytes>) (kAdd p 2<bytes>) ((2 + elen) * 1<bytes>)
                 wpTag ()
                 putS "SAE anti-clog retry (H2E)\n"
-                wpOutData state0 wskSaeTx b (98 + 2 + elen) 1 126
+                wpOutData state0 wskSaeTx b (98 + 2 + elen) 1 126 |> ignore
         else
             let tlen = len - 2
             if tlen <= 256 then
@@ -246,7 +249,7 @@ let private wpOnAntiClog (state0: WpaState) (p: KPtr) (len: int) =
                 kCopy (kAdd b ((34 + tlen) * 1<bytes>)) (wpA state0 wpElem) 64<bytes>
                 wpTag ()
                 putS "SAE anti-clog retry\n"
-                wpOutData state0 wskSaeTx b (98 + tlen) 1 0
+                wpOutData state0 wskSaeTx b (98 + tlen) 1 0 |> ignore
 
 // Peer commit: derive KCK / PMK, send our confirm; forged/invalid frames drop silently.
 let wpOnPeerCommit (state0: WpaState) (p: KPtr) (len: int) =
@@ -293,7 +296,9 @@ let wpOnPeerCommit (state0: WpaState) (p: KPtr) (len: int) =
                         state0.SaeState <- 2
                         wpTag ()
                         putS "SAE confirm\n"
-                        wpOutData state0 wskSaeTx b 34 2 0
+                        if wpOutData state0 wskSaeTx b 34 2 0 <> 1 then
+                            kZero b 34<bytes>
+                            wpFinish state0 1
                     else
                         kZero b 34<bytes>
                         kZero (wpA state0 wpKck) 32<bytes>
@@ -321,7 +326,7 @@ let wpOnPeerConfirm (state0: WpaState) (p: KPtr) (len: int) =
                 state0.SaeState <- 3
                 wpTag ()
                 putS "SAE authenticated\n"
-                wpOutData state0 wskSaeDone kptrNull 0 0 0
+                wpOutData state0 wskSaeDone kptrNull 0 0 0 |> ignore
             kZero exp 32<bytes>
 
 let wpOnSae (state0: WpaState) (h: int) =
@@ -335,12 +340,13 @@ let wpOnSae (state0: WpaState) (h: int) =
                 if (m.seq = 1 && state0.SaeState = 1) || (m.seq = 2 && state0.SaeState = 2) then
                     state0.Done <- 1
                     state0.Active <- 0
+                    state0.PtkOk <- 0
                     if state0.St <> kptrNull then kZero state0.St ((4096 * 2) * 1<bytes>)
                     wpTag ()
                     putS "SAE rejected, status "
                     putd m.status
                     nl ()
-                    wpOutData state0 wskSaeDone kptrNull 0 0 m.status
+                    wpOutData state0 wskSaeDone kptrNull 0 0 m.status |> ignore
             else
                 let commitStatus = if state0.H2e = 1 then 126 else 0
                 if m.seq = 1 && state0.SaeState = 1 && m.status = commitStatus then wpOnPeerCommit state0 p m.len
@@ -441,8 +447,12 @@ let wpSendKey (state0: WpaState) (info: int) (rx: KPtr) (nonce: KPtr) (data: KPt
     setBe16 f (ekDataLen * 1<bytes>) dataLen
     if dataLen > 0 then kCopy (kAdd f (ekData * 1<bytes>)) data (dataLen * 1<bytes>)
     if wpMic state0 (kAdd f (ekMic * 1<bytes>)) f len = 1 then
-        wpOutData state0 wskEapolTx f len 0 0
-        1
+        if wpOutData state0 wskEapolTx f len 0 0 = 1 then 1
+        else
+            kZero f (len * 1<bytes>)
+            wpTag ()
+            putS "EAPOL send failed\n"
+            0
     else
         kZero f (len * 1<bytes>)
         wpTag ()
@@ -463,9 +473,11 @@ let wpCheckMic (state0: WpaState) (f: KPtr) (len: int) =
     ok
 
 // KDEs in the decrypted key data: GTK (00-0F-AC:1), IGTK (00-0F-AC:9)
+// Returns 1 if all matching KDEs succeeded (or were already installed), 0 on failure.
 let wpInstallGroup (state0: WpaState) (p: KPtr) (len: int) (rsc: int64) =
+    let mutable ok = 1
     let mutable o = 0
-    while o + 2 <= len do
+    while ok = 1 && o + 2 <= len do
         let id = kRd8 p (o * 1<bytes>)
         let l = kRd8 p ((o + 1) * 1<bytes>)
         if o + 2 + l > len then o <- len
@@ -479,21 +491,28 @@ let wpInstallGroup (state0: WpaState) (p: KPtr) (len: int) (rsc: int64) =
                 putd kid
                 nl ()
                 if kid <> state0.GtkId || not (kEq (wpA state0 wpGtk) (kAdd d 2<bytes>) 16<bytes>) then
-                    kCopy (wpA state0 wpGtk) (kAdd d 2<bytes>) 16<bytes>
-                    state0.GtkId <- kid
-                    wpOutKey state0 wfCipherCcmp kid wfKeyGroup (kAdd d 2<bytes>) (l - 6) rsc
+                    if wpOutKey state0 wfCipherCcmp kid wfKeyGroup (kAdd d 2<bytes>) (l - 6) rsc = 1 then
+                        kCopy (wpA state0 wpGtk) (kAdd d 2<bytes>) 16<bytes>
+                        state0.GtkId <- kid
+                    else ok <- 0
             elif t = 9 && l = 28 then
                 let kid = kRd16 d 0<bytes>
-                wpTag ()
-                putS "IGTK id "
-                putd kid
-                nl ()
-                if kid <> state0.IgtkId || not (kEq (wpA state0 wpIgtk) (kAdd d 8<bytes>) 16<bytes>) then
-                    kCopy (wpA state0 wpIgtk) (kAdd d 8<bytes>) 16<bytes>
-                    state0.IgtkId <- kid
-                    wpOutKey state0 wfCipherBipCmac kid wfKeyIgtk (kAdd d 8<bytes>) (l - 12) (int64 (kRd32 d 2<bytes>) &&& 0xffffffffL ||| (int64 (kRd16 d 6<bytes>) <<< 32))
+                if kid < 4 || kid > 5 then
+                    ok <- 0
+                else
+                    wpTag ()
+                    putS "IGTK id "
+                    putd kid
+                    nl ()
+                    if kid <> state0.IgtkId || not (kEq (wpA state0 wpIgtk) (kAdd d 8<bytes>) 16<bytes>) then
+                        let ipn = int64 (kRd32 d 2<bytes>) &&& 0xffffffffL ||| (int64 (kRd16 d 6<bytes>) <<< 32)
+                        if wpOutKey state0 wfCipherBipCmac kid wfKeyIgtk (kAdd d 8<bytes>) (l - 12) ipn = 1 then
+                            kCopy (wpA state0 wpIgtk) (kAdd d 8<bytes>) 16<bytes>
+                            state0.IgtkId <- kid
+                        else ok <- 0
         if id = 0 && l = 0 then o <- len
         else o <- o + 2 + l
+    ok
 
 let wpOnM1 (state0: WpaState) (f: KPtr) (len: int) =
     if wpRandom state0 (wpA state0 wpSNonce) 32<bytes> <> 1 then wpFinish state0 1
@@ -545,11 +564,19 @@ let wpOnM3 (state0: WpaState) (f: KPtr) (len: int) =
                 putS "4-way M3 -> M4\n"
                 // M4 goes out before the keys are installed (it travels unprotected)
                 if wpSendKey state0 (wpKeyVer state0 ||| 0x0008 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 = 1 then
-                    kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
-                    wpOutKey state0 wfCipherCcmp 0 wfKeyPairwise (wpA state0 (wpPtk + 32)) 16 0L
-                    wpInstallGroup state0 kd n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
+                    let ptkSent = wpOutKey state0 wfCipherCcmp 0 wfKeyPairwise (wpA state0 (wpPtk + 32)) 16 0L
+                    let grpOk =
+                        if ptkSent = 1 then
+                            wpInstallGroup state0 kd n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
+                        else 0
                     kZero kd (n * 1<bytes>)
-                    wpFinish state0 0
+                    if ptkSent = 1 && grpOk = 1 then
+                        kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
+                        wpFinish state0 0
+                    else
+                        wpTag ()
+                        putS "M3 key install failed\n"
+                        wpFinish state0 3
                 else
                     kZero kd (n * 1<bytes>)
                     wpFinish state0 3
@@ -565,10 +592,10 @@ let wpOnGroup1 (state0: WpaState) (f: KPtr) (len: int) =
             else 0
         kZero aes 1472<bytes>
         if n > 0 && n = dl - 8 then
-            kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
-            wpInstallGroup state0 (wpA state0 wpTmp) n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
+            let grpOk = wpInstallGroup state0 (wpA state0 wpTmp) n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
             kZero (wpA state0 wpTmp) (n * 1<bytes>)
-            wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 |> ignore
+            if grpOk = 1 && wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 = 1 then
+                kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
         else
             kZero (wpA state0 wpTmp) (dl * 1<bytes>)
 
