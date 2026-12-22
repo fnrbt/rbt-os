@@ -2170,6 +2170,8 @@ type private HvVsockService =
       Bridge: KPtr
       OutBufs: HvVsockStreamOut[]
       mutable ActiveWlStream: int
+      mutable ActiveWlSurf: uint32
+      mutable WlKbdFocusedSurf: uint32
       mutable LastPortalStream: int
       mutable LastCoKernelStream: int
       mutable CoKernelStream: int
@@ -2238,6 +2240,8 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
               Bridge = spec.CoKernelBridge
               OutBufs = outBufs
               ActiveWlStream = -1
+              ActiveWlSurf = 0u
+              WlKbdFocusedSurf = 0u
               LastPortalStream = -1
               LastCoKernelStream = -1
               CoKernelStream = -1
@@ -2286,6 +2290,8 @@ let private hvVsockResetWaylandStream (svc: HvVsockService) (sid: int) : unit =
     if svc.ActiveWlStream = sid then
         hvWaylandBridgeResetWindow svc.WaylandBridge
         svc.ActiveWlStream <- -1
+        svc.ActiveWlSurf <- 0u
+        svc.WlKbdFocusedSurf <- 0u
         svc.WlEntered <- false
 
 let private hvVsockResetWayland (svc: HvVsockService) : unit =
@@ -2293,7 +2299,14 @@ let private hvVsockResetWayland (svc: HvVsockService) : unit =
         hvVsockResetWaylandStream svc i
     hvWaylandBridgeResetWindow svc.WaylandBridge
     svc.ActiveWlStream <- -1
+    svc.ActiveWlSurf <- 0u
+    svc.WlKbdFocusedSurf <- 0u
     svc.WlEntered <- false
+
+let private hvVsockNextWlSerial (svc: HvVsockService) : uint32 =
+    let s = svc.WlSerial
+    svc.WlSerial <- if s = 0xFFFFFFFFu then 1u else s + 1u
+    s
 
 let private hvVsockFindWlObj (srv: HvWayland.WaylandServer) (kind: HvWayland.ObjKind) : uint32 =
     let mutable found = 0u
@@ -2304,21 +2317,46 @@ let private hvVsockFindWlObj (srv: HvWayland.WaylandServer) (kind: HvWayland.Obj
         i <- i + 1
     found
 
-let private hvVsockFindWlToplevel (srv: HvWayland.WaylandServer) : struct (uint32 * uint32 * int * int) =
+let private hvVsockIsWlToplevel (srv: HvWayland.WaylandServer) (surfId: uint32) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while i < srv.Surfaces.Length && not found do
+        let s = srv.Surfaces.[i]
+        if s.InUse && s.SurfaceId = surfId && s.ToplevelId <> 0u then
+            found <- true
+        i <- i + 1
+    found
+
+let private hvVsockFindWlToplevel (srv: HvWayland.WaylandServer) (preferSurfId: uint32) : struct (uint32 * uint32 * int * int) =
     let mutable sid = 0u
     let mutable tlid = 0u
     let mutable gx = 0
     let mutable gy = 0
     let mutable i = 0
-    while i < srv.Surfaces.Length && tlid = 0u do
-        let s = srv.Surfaces.[i]
-        if s.InUse && s.ToplevelId <> 0u then
-            sid <- s.SurfaceId
-            tlid <- s.ToplevelId
-            if s.GeoW > 0 && s.GeoH > 0 && s.GeoX >= 0 && s.GeoY >= 0 then
-                gx <- s.GeoX
-                gy <- s.GeoY
-        i <- i + 1
+    if preferSurfId <> 0u then
+        while i < srv.Surfaces.Length && tlid = 0u do
+            let s = srv.Surfaces.[i]
+            if s.InUse && s.SurfaceId = preferSurfId && s.ToplevelId <> 0u then
+                sid <- s.SurfaceId
+                tlid <- s.ToplevelId
+                if s.GeoW > 0 && s.GeoH > 0 && s.GeoX >= 0 && s.GeoY >= 0 then
+                    gx <- s.GeoX
+                    gy <- s.GeoY
+            i <- i + 1
+    if tlid = 0u then
+        i <- 0
+        while i < srv.Surfaces.Length do
+            let s = srv.Surfaces.[i]
+            if s.InUse && s.ToplevelId <> 0u then
+                sid <- s.SurfaceId
+                tlid <- s.ToplevelId
+                if s.GeoW > 0 && s.GeoH > 0 && s.GeoX >= 0 && s.GeoY >= 0 then
+                    gx <- s.GeoX
+                    gy <- s.GeoY
+                else
+                    gx <- 0
+                    gy <- 0
+            i <- i + 1
     struct (sid, tlid, gx, gy)
 
 let private hvVsockFlushWaylandOut (mux: HvVsock.VsockMux) (svc: HvVsockService) (srv: HvWayland.WaylandServer) (sid: int) : unit =
@@ -2342,11 +2380,11 @@ let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService
         | Some srv ->
             let ptrId = hvVsockFindWlObj srv HvWayland.ObjPointer
             let kbdId = hvVsockFindWlObj srv HvWayland.ObjKeyboard
-            let struct (surfId, tlId, geoX, geoY) = hvVsockFindWlToplevel srv
-            let nextSerial () =
-                let s = svc.WlSerial
-                svc.WlSerial <- if s = 0xFFFFFFFFu then 1u else s + 1u
-                s
+            let struct (surfId, tlId, geoX, geoY) = hvVsockFindWlToplevel srv svc.ActiveWlSurf
+            if surfId <> 0u && surfId <> svc.ActiveWlSurf then
+                svc.ActiveWlSurf <- surfId
+                svc.WlEntered <- false
+            let nextSerial () = hvVsockNextWlSerial svc
             let t = svc.WlTimeMs
             svc.WlTimeMs <- t + 16u
             let tag = (scalar >>> 24) &&& 0xFF
@@ -2376,6 +2414,9 @@ let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService
                 HvWayland.queuePointerEvent srv (HvWayland.encodePointerFrame ptrId) |> ignore
                 hvVsockFlushWaylandOut mux svc srv sid
             elif tag = 0x01 && kbdId <> 0u && surfId <> 0u then
+                if svc.WlKbdFocusedSurf <> surfId then
+                    HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardEnter kbdId (nextSerial ()) surfId [||]) |> ignore
+                    svc.WlKbdFocusedSurf <- surfId
                 let code = uint32 (scalar &&& 0xFFFF)
                 let state = uint32 ((scalar >>> 16) &&& 3)
                 HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardKey kbdId (nextSerial ()) t code state) |> ignore
@@ -2385,8 +2426,10 @@ let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService
                 if kbdId <> 0u then
                     if focusIn then
                         HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardEnter kbdId (nextSerial ()) surfId [||]) |> ignore
+                        svc.WlKbdFocusedSurf <- surfId
                     else
                         HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardLeave kbdId (nextSerial ()) surfId) |> ignore
+                        svc.WlKbdFocusedSurf <- 0u
                     hvVsockFlushWaylandOut mux svc srv sid
             elif tag = 0x06 && tlId <> 0u then
                 HvWayland.queuePointerEvent srv (HvWayland.encodeXdgToplevelClose tlId) |> ignore
@@ -2522,17 +2565,28 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                         let commits = HvWayland.drainCommittedFrames srv
                         for ci = 0 to commits.Length - 1 do
                             let cf = commits.[ci]
-                            if svc.ActiveWlStream <> sid then
-                                svc.ActiveWlStream <- sid
-                                svc.WlEntered <- false
-                            putcLineAcquire ()
-                            putS "[HV-WAYLAND] commit surf="; putd (int cf.SurfaceId)
-                            putS " sid="; putd sid
-                            putS " "; putd cf.Width; putS "x"; putd cf.Height
-                            putS " title="; putS cf.Title
-                            nl ()
-                            putcLineRelease ()
-                            hvWaylandBridgePublishFrame svc.WaylandBridge cf
+                            if hvVsockIsWlToplevel srv cf.SurfaceId then
+                                if svc.ActiveWlStream <> sid || svc.ActiveWlSurf <> cf.SurfaceId then
+                                    let kbdId = hvVsockFindWlObj srv HvWayland.ObjKeyboard
+                                    if svc.ActiveWlStream = sid && svc.WlKbdFocusedSurf <> 0u && svc.WlKbdFocusedSurf <> cf.SurfaceId && kbdId <> 0u then
+                                        HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardLeave kbdId (hvVsockNextWlSerial svc) svc.WlKbdFocusedSurf) |> ignore
+                                    svc.ActiveWlStream <- sid
+                                    svc.ActiveWlSurf <- cf.SurfaceId
+                                    svc.WlEntered <- false
+                                    if kbdId <> 0u then
+                                        HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardEnter kbdId (hvVsockNextWlSerial svc) cf.SurfaceId [||]) |> ignore
+                                        svc.WlKbdFocusedSurf <- cf.SurfaceId
+                                    else
+                                        svc.WlKbdFocusedSurf <- 0u
+                                    hvVsockFlushWaylandOut mux svc srv sid
+                                putcLineAcquire ()
+                                putS "[HV-WAYLAND] commit surf="; putd (int cf.SurfaceId)
+                                putS " sid="; putd sid
+                                putS " "; putd cf.Width; putS "x"; putd cf.Height
+                                putS " title="; putS cf.Title
+                                nl ()
+                                putcLineRelease ()
+                                hvWaylandBridgePublishFrame svc.WaylandBridge cf
                         hvVsockFlushWaylandOut mux svc srv sid
                     | Error err ->
                         putcLineAcquire ()
