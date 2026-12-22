@@ -340,12 +340,15 @@ module Navi22Regs =
     // PM4 type-3 opcodes (nvd.h)
     let PACKET3_NOP = 0x10u
     let PACKET3_ATOMIC_MEM = 0x1Eu
+    let PACKET3_SET_PREDICATION = 0x20u
     let PACKET3_COND_EXEC = 0x22u
+    let PACKET3_CONTEXT_CONTROL = 0x28u
     let PACKET3_INDIRECT_BUFFER_CONST = 0x33u
     let PACKET3_WRITE_DATA = 0x37u
     let PACKET3_WAIT_REG_MEM = 0x3Cu
     let PACKET3_INDIRECT_BUFFER = 0x3Fu
     let PACKET3_COPY_DATA = 0x40u
+    let PACKET3_EVENT_WRITE_EOP = 0x47u
     let PACKET3_RELEASE_MEM = 0x49u
     let PACKET3_DMA_DATA = 0x50u
     let PACKET3_SET_SH_REG = 0x76u
@@ -604,6 +607,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let mutable cpFaulted = false
     let mutable cpBlocked = false
     let mutable cpAtomicReturn = 0UL
+    let mutable cpGfxPredicate = true
     let mutable cpIbStack : (uint32[] * int * int * int) list = []
     // GC 10.3.2 GFX10 MEC / KIQ / HQD stub state (active only when enableMailboxStubs = true).
     let hqdFirst = Navi22Regs.CP_MQD_BASE_ADDR
@@ -770,6 +774,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         cpFaulted <- false
         cpBlocked <- false
         cpAtomicReturn <- 0UL
+        cpGfxPredicate <- true
         cpIbStack <- []
         for off in
             [ Navi22Regs.GRBM_STATUS; Navi22Regs.GRBM_GFX_CNTL; Navi22Regs.CP_STAT
@@ -1474,6 +1479,83 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         ok <- writeMcBytesV vmid (dst + uint64 pos) sdmaCopyBuf 0 chunk true
                         pos <- pos + chunk
                     5, false, not ok
+        | 12u when sub = 0u -> // SDMA_OP_PTEPDE (GEN, navi10_sdma_pkt_open.h / sdma_v5_2.c)
+            if n < 10 then 0, false, false
+            else
+                let pe = mcPair (dw 1) (dw 2)
+                let flags = mcPair (dw 3) (dw 4)
+                let addr = mcPair (dw 5) (dw 6)
+                let incr = mcPair (dw 7) (dw 8)
+                let count = int (dw 9 &&& 0x7FFFFu) + 1
+                let span = uint64 count * 8UL
+                if (pe &&& 7UL) <> 0UL || pe > UInt64.MaxValue - (span - 1UL) then
+                    report ($"SDMA{inst} PTEPDE_GEN invalid/overflow pe=0x{pe:x} count={count}")
+                    10, false, true
+                elif incr <> 0UL && uint64 (count - 1) > (UInt64.MaxValue - addr) / incr then
+                    report ($"SDMA{inst} PTEPDE_GEN addr overflow addr=0x{addr:x} incr=0x{incr:x} count={count}")
+                    10, false, true
+                else
+                    let mutable i = 0
+                    let mutable ok = true
+                    while ok && i < count do
+                        ok <- writeMcU64V vmid (pe + uint64 i * 8UL) ((addr + uint64 i * incr) ||| flags) true
+                        i <- i + 1
+                    10, false, not ok
+        | 12u when sub = 1u -> // SDMA_OP_PTEPDE (COPY, navi10_sdma_pkt_open.h / sdma_v5_2.c)
+            if n < 8 then 0, false, false
+            else
+                let src = mcPair (dw 1) (dw 2)
+                let dst = mcPair (dw 3) (dw 4)
+                let mask = mcPair (dw 5) (dw 6)
+                let count = int (dw 7 &&& 0x7FFFFu) + 1
+                let span = uint64 count * 8UL
+                if (src &&& 7UL) <> 0UL || (dst &&& 7UL) <> 0UL ||
+                   src > UInt64.MaxValue - (span - 1UL) || dst > UInt64.MaxValue - (span - 1UL) then
+                    report ($"SDMA{inst} PTEPDE_COPY invalid/overflow src=0x{src:x} dst=0x{dst:x} count={count}")
+                    8, false, true
+                else
+                    let mutable i = 0
+                    let mutable ok = true
+                    while ok && i < count do
+                        let o = uint64 i * 8UL
+                        match readMcU64V vmid (src + o) true with
+                        | Some v -> ok <- writeMcU64V vmid (dst + o) (v &&& mask) true
+                        | None -> ok <- false
+                        i <- i + 1
+                    8, false, not ok
+        | 13u -> // SDMA_OP_TIMESTAMP (SET=0, GET=1, GET_GLOBAL=2)
+            if n < 3 then 0, false, false
+            elif sub = 0u then
+                3, false, false
+            elif sub = 1u || sub = 2u then
+                let dst = mcPair (dw 1 &&& 0xFFFFFFF8u) (dw 2)
+                if dst > UInt64.MaxValue - 7UL then
+                    report ($"SDMA{inst} TIMESTAMP address overflow 0x{dst:x}")
+                    3, false, true
+                else
+                    ihTimestamp <- ihTimestamp + 1UL
+                    let ok = writeMcU64V vmid dst ihTimestamp true
+                    3, false, not ok
+            else
+                report ($"SDMA{inst} unsupported TIMESTAMP subop {sub}")
+                3, false, true
+        | 14u when sub = 0u -> // SDMA_OP_SRBM_WRITE
+            if n < 3 then 0, false, false
+            else
+                let byteEn = (h >>> 28) &&& 0xFu
+                let regByteOff = uint64 (dw 1 &&& 0x3FFFFu) * 4UL
+                let nextVal =
+                    if byteEn = 0xFu then dw 2
+                    else
+                        let old = readRegByByteOff regByteOff
+                        let mutable mask = 0u
+                        if byteEn &&& 1u <> 0u then mask <- mask ||| 0x000000FFu
+                        if byteEn &&& 2u <> 0u then mask <- mask ||| 0x0000FF00u
+                        if byteEn &&& 4u <> 0u then mask <- mask ||| 0x00FF0000u
+                        if byteEn &&& 8u <> 0u then mask <- mask ||| 0xFF000000u
+                        (old &&& ~~~mask) ||| (dw 2 &&& mask)
+                writeRegByByteOff regByteOff nextVal
+                3, false, false
         | _ ->
             report ($"SDMA{inst} packet 0x{h:x8}")
             1, false, true
@@ -1687,8 +1769,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         if mqd <> 0UL && mqd <= UInt64.MaxValue - uint64 (184 * 4 - 1) then
             writeMcU32V 0 (mqd + 138UL * 4UL) (uint32 q.Rptr) false |> ignore
             writeMcU64V 0 (mqd + 182UL * 4UL) q.Wptr false |> ignore
-    let rec execCpBuf (activeQueue: Navi22HqdQueue option) (vmid: int) (ibDepth: int) (dws: uint32[]) (startIp: int) (lenDw: int) : int * bool * bool * (uint32[] * int * int * int) list =
-        // Returns (consumedDwords, blocked, faulted, pausedInnerFrames).
+    let maxCpSteps = 4096
+    let rec execCpBuf (activeQueue: Navi22HqdQueue option) (vmid: int) (ibDepth: int) (dws: uint32[]) (startIp: int) (lenDw: int) (stepLimit: int) : int * bool * bool * bool * int * (uint32[] * int * int * int) list =
+        // Returns (consumedDwords, blocked, faulted, yielded, stepsUsed, pausedInnerFrames).
         let getAtomicRet () = match activeQueue with Some q -> q.AtomicReturn | None -> cpAtomicReturn
         let setAtomicRet v = match activeQueue with Some q -> q.AtomicReturn <- v | None -> cpAtomicReturn <- v
         let bumpExec () = match activeQueue with Some q -> q.Executed <- q.Executed + 1L | None -> cpExecuted <- cpExecuted + 1L
@@ -1705,14 +1788,17 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     cpEops <- cpEops + 1L
                     notifyIrq Navi22Regs.IH_CLIENTID_GRBM_CP Navi22Regs.GFX_10_1_SRCID_CP_EOP_INTERRUPT
                         0 vmid cookie 0u 0u 0u
+        let isGfxCtx = activeQueue.IsNone
         let isKiqCtx = match activeQueue with Some q -> isKiq q | None -> false
         let mutable ip = startIp
         let mutable blocked = false
         let mutable faulted = false
+        let mutable yielded = false
+        let mutable incomplete = false
         let mutable paused : (uint32[] * int * int * int) list = []
         let mutable steps = 0
         let limit = min dws.Length (startIp + lenDw)
-        while not blocked && not faulted && ip < limit && steps < 4096 do
+        while not blocked && not faulted && not yielded && not incomplete && ip < limit && steps < stepLimit do
             steps <- steps + 1
             let h = dws.[ip]
             let pktType = h >>> 30
@@ -1726,12 +1812,41 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let pktLen = cnt + 2
                 if ip + pktLen > limit then
                     // Incomplete packet at end of current buffer.
-                    steps <- 4096
+                    incomplete <- true
+                elif (h &&& 1u) <> 0u && isGfxCtx && not cpGfxPredicate then
+                    // Predicated packet skipped while GFX predication is false.
+                    ip <- ip + pktLen
+                    bumpExec ()
                 else
                     let dw i = dws.[ip + i]
                     let mutable advance = true
                     match op with
                     | o when o = Navi22Regs.PACKET3_NOP -> ()
+                    | o when o = Navi22Regs.PACKET3_SET_PREDICATION ->
+                        let ctl = dw 1
+                        let kind = (ctl >>> 16) &&& 7u
+                        if not isGfxCtx || pktLen <> 4 || (kind <> 0u && kind <> 3u && kind <> 4u) || (ctl >>> 31) <> 0u then
+                            report ($"GFX10 SET_PREDICATION unsupported gfx={isGfxCtx} ctl=0x{ctl:x} len={pktLen}")
+                            faulted <- true
+                        elif kind = 0u then
+                            cpGfxPredicate <- true
+                        else
+                            let addr = mcPair (dw 2) (dw 3 &&& 0xFFu)
+                            let predBool = (ctl &&& 0x100u) <> 0u
+                            if kind = 3u then
+                                match readMcU64V vmid addr true with
+                                | Some v -> cpGfxPredicate <- ((v <> 0UL) = predBool)
+                                | None -> faulted <- true
+                            else
+                                match readMcU32V vmid addr true with
+                                | Some v -> cpGfxPredicate <- ((v <> 0u) = predBool)
+                                | None -> faulted <- true
+                    | o when o = Navi22Regs.PACKET3_CONTEXT_CONTROL ->
+                        if pktLen <> 3 then
+                            report ($"GFX10 CONTEXT_CONTROL length {pktLen}, expected 3")
+                            faulted <- true
+                        elif isGfxCtx && (dw 1 &&& 0x80000002u) = 0x80000002u then
+                            cpGfxPredicate <- true
                     | o when o = Navi22Regs.PACKET3_SET_SH_REG ->
                         if cnt >= 1 then
                             let rel = int (dw 1 &&& 0xFFFFu)
@@ -1913,6 +2028,24 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                 | d ->
                                     report ($"GFX10 COPY_DATA DST_SEL {d}")
                                     faulted <- true
+                    | o when o = Navi22Regs.PACKET3_EVENT_WRITE_EOP ->
+                        if pktLen < 6 then
+                            report ($"GFX10 EVENT_WRITE_EOP too short len={pktLen}")
+                            faulted <- true
+                        else
+                            let addr = mcPair (dw 2 &&& 0xFFFFFFFCu) (dw 3 &&& 0xFFFFu)
+                            let dataSel = (dw 3 >>> 29) &&& 7u
+                            let intSel = (dw 3 >>> 24) &&& 3u
+                            let wrOk =
+                                match dataSel with
+                                | 1u -> writeMcU32V vmid addr (dw 4) true
+                                | 2u -> writeMcU64V vmid addr (mcPair (dw 4) (dw 5)) true
+                                | 3u ->
+                                    ihTimestamp <- ihTimestamp + 1UL
+                                    writeMcU64V vmid addr ihTimestamp true
+                                | _ -> true
+                            if not wrOk then faulted <- true
+                            elif intSel <> 0u then raiseCpEop (dw 4)
                     | o when o = Navi22Regs.PACKET3_RELEASE_MEM ->
                         if pktLen < 7 then
                             report "GFX10 RELEASE_MEM too short"
@@ -1995,7 +2128,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                         else
                                             // Wait at ring level for the full skip block.
                                             advance <- false
-                                            steps <- 4096
+                                            incomplete <- true
                                     else
                                         ip <- ip + pktLen + skip
                                         advance <- false
@@ -2038,8 +2171,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                         off <- off + chunk
                                     if not ok then faulted <- true
                     | o when o = Navi22Regs.PACKET3_INDIRECT_BUFFER || o = Navi22Regs.PACKET3_INDIRECT_BUFFER_CONST ->
-                        let execIbTarget ibAddr ibSizeDw ibVmid =
-                            if ibDepth >= 4 then
+                        let execIbTarget ibAddr ibSizeDw ibVmid isChained =
+                            let replaceFrame = ibDepth > 0 && isChained
+                            let targetDepth = if replaceFrame then ibDepth else ibDepth + 1
+                            let targetVmid = if replaceFrame then vmid else ibVmid
+                            if not replaceFrame && ibDepth >= 4 then
                                 report "GFX10 INDIRECT_BUFFER nesting depth exceeded"
                                 faulted <- true
                             elif ibSizeDw > maxIbDwords then
@@ -2048,29 +2184,46 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             elif ibSizeDw > 0 && ibAddr > UInt64.MaxValue - uint64 (ibSizeDw * 4 - 1) then
                                 report ($"GFX10 INDIRECT_BUFFER address overflow 0x{ibAddr:x}")
                                 faulted <- true
-                            elif ibSizeDw > 0 then
+                            elif ibSizeDw = 0 then
+                                if replaceFrame then
+                                    paused <- []
+                                    yielded <- true
+                                    advance <- false
+                                    bumpExec ()
+                            else
                                 let raw = Array.zeroCreate<byte> (ibSizeDw * 4)
-                                if not (readMcBytesV ibVmid ibAddr raw 0 raw.Length true) then
+                                if not (readMcBytesV targetVmid ibAddr raw 0 raw.Length true) then
                                     faulted <- true
                                 else
                                     let ibDws = Array.zeroCreate<uint32> ibSizeDw
                                     Buffer.BlockCopy(raw, 0, ibDws, 0, raw.Length)
-                                    let ibConsumed, ibB, ibF, innerPaused = execCpBuf activeQueue ibVmid (ibDepth + 1) ibDws 0 ibSizeDw
-                                    if ibF then faulted <- true
-                                    elif ibB then
-                                        // Pause inner IB frame(s) and, if this buffer is itself an IB with remaining packets, keep it below them.
-                                        let selfFrame = if ibDepth > 0 && ip + pktLen < limit then [ (dws, ip + pktLen, vmid, ibDepth) ] else []
-                                        paused <- innerPaused @ selfFrame
-                                        blocked <- true
-                                        // For ring-level IB (ibDepth = 0), advance rptr past the IB packet so PollCp/PollMec resumes the paused IB first.
-                                        advance <- (ibDepth = 0)
-                                        if ibConsumed < ibSizeDw && innerPaused.IsEmpty then
-                                            paused <- [ (ibDws, ibConsumed, ibVmid, ibDepth + 1) ] @ selfFrame
+                                    if ibDepth > 0 then
+                                        // Return frame transition to resumeIbStack (no recursion / supports chained loops).
+                                        let selfFrame =
+                                            if not replaceFrame && ip + pktLen < limit then
+                                                [ (dws, ip + pktLen, vmid, ibDepth) ]
+                                            else []
+                                        paused <- (ibDws, 0, targetVmid, targetDepth) :: selfFrame
+                                        yielded <- true
+                                        advance <- false
+                                        bumpExec ()
+                                    else
+                                        let budget = max 1 (stepLimit - steps)
+                                        let ibB, ibF, ibSteps, remaining = resumeIbStack activeQueue [ (ibDws, 0, targetVmid, 1) ] budget
+                                        steps <- steps + ibSteps
+                                        if ibF then
+                                            faulted <- true
+                                        elif ibB then
+                                            paused <- remaining
+                                            blocked <- true
+                                            // Advance ring rptr past the IB packet so PollCp/PollMec resumes the paused IB first.
+                                            advance <- true
                         if pktLen = 4 then
                             let ibAddr = mcPair (dw 1 &&& 0xFFFFFFFCu) (dw 2 &&& 0xFFFFu)
                             let ibSizeDw = int (dw 3 &&& 0xFFFFFu)
+                            let isChained = (dw 3 &&& (1u <<< 20)) <> 0u
                             let ibVmid = int ((dw 3 >>> 24) &&& 0xFu)
-                            execIbTarget ibAddr ibSizeDw ibVmid
+                            execIbTarget ibAddr ibSizeDw ibVmid isChained
                         elif o = Navi22Regs.PACKET3_INDIRECT_BUFFER && pktLen = 14 then
                             // PAL 14-dword COND_INDIRECT_BUFFER shares opcode 0x3F (no VMID field).
                             let mode = dw 1 &&& 3u
@@ -2093,7 +2246,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                     | Some off ->
                                         let ibAddr = mcPair (dw off &&& 0xFFFFFFFCu) (dw (off + 1) &&& 0xFFFFu)
                                         let ibSizeDw = int (dw (off + 2) &&& 0xFFFFFu)
-                                        execIbTarget ibAddr ibSizeDw vmid
+                                        let isChained = (dw (off + 2) &&& (1u <<< 20)) <> 0u
+                                        execIbTarget ibAddr ibSizeDw vmid isChained
                                     | None -> ()
                         else
                             report ($"GFX10 INDIRECT_BUFFER length {pktLen}")
@@ -2110,31 +2264,37 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             else
                 report ($"GFX10 PM4 header type {pktType} (0x{h:x8})")
                 faulted <- true
+        let hitStepLimit = not blocked && not faulted && not yielded && not incomplete && ip < limit && steps >= stepLimit
+        let outBlocked = blocked || hitStepLimit
         let outPaused =
-            if blocked && ibDepth > 0 && paused.IsEmpty then [ (dws, ip, vmid, ibDepth) ]
+            if outBlocked && ibDepth > 0 && paused.IsEmpty then [ (dws, ip, vmid, ibDepth) ]
             else paused
-        ip - startIp, blocked, faulted, outPaused
-    let resumeIbStack (activeQueue: Navi22HqdQueue option) (stack: (uint32[] * int * int * int) list) =
+        ip - startIp, outBlocked, faulted, yielded, steps, outPaused
+    and resumeIbStack (activeQueue: Navi22HqdQueue option) (stack: (uint32[] * int * int * int) list) (stepBudget: int) =
         let mutable cur = stack
         let mutable blocked = false
         let mutable faulted = false
-        while not blocked && not faulted && not cur.IsEmpty do
+        let mutable totalSteps = 0
+        while not blocked && not faulted && not cur.IsEmpty && totalSteps < stepBudget do
             match cur with
             | [] -> ()
             | (ibDws, ibIp, ibVmid, ibDepth) :: rest ->
-                let ibConsumed, ibB, ibF, innerPaused = execCpBuf activeQueue ibVmid ibDepth ibDws ibIp (ibDws.Length - ibIp)
+                let remSteps = stepBudget - totalSteps
+                let _, ibB, ibF, ibYielded, ibSteps, innerPaused = execCpBuf activeQueue ibVmid ibDepth ibDws ibIp (ibDws.Length - ibIp) remSteps
+                totalSteps <- totalSteps + ibSteps
                 if ibF then
                     faulted <- true
                     cur <- []
+                elif ibYielded then
+                    cur <- innerPaused @ rest
                 elif ibB then
                     blocked <- true
-                    let resumed =
-                        if not innerPaused.IsEmpty then innerPaused
-                        else [ (ibDws, ibIp + ibConsumed, ibVmid, ibDepth) ]
-                    cur <- resumed @ rest
+                    cur <- innerPaused @ rest
                 else
                     cur <- rest
-        blocked, faulted, cur
+        if not blocked && not faulted && not cur.IsEmpty && totalSteps >= stepBudget then
+            blocked <- true
+        blocked, faulted, totalSteps, cur
     let runCp () =
         if enableMailboxStubs then
             let active = cpRegs.[gcReg Navi22Regs.CP_RB_ACTIVE] &&& 1u <> 0u
@@ -2142,7 +2302,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let halted = (cpRegs.[gcReg Navi22Regs.CP_ME_CNTL] &&& haltMask) <> 0u
             let sizeDw = cpRbSizeDw ()
             if active && not halted && sizeDw >= 16UL then
-                let ibBlocked, ibFaulted, nextStack = resumeIbStack None cpIbStack
+                let ibBlocked, ibFaulted, _, nextStack = resumeIbStack None cpIbStack maxCpSteps
                 cpIbStack <- nextStack
                 if ibBlocked || ibFaulted then
                     cpBlocked <- ibBlocked
@@ -2167,7 +2327,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         else
                             let dws = Array.zeroCreate<uint32> availDw
                             Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
-                            let consumed, blocked, faulted, paused = execCpBuf None rbVmid 0 dws 0 availDw
+                            let consumed, blocked, faulted, _, _, paused = execCpBuf None rbVmid 0 dws 0 availDw maxCpSteps
                             cpIbStack <- paused
                             cpBlocked <- blocked
                             cpFaulted <- faulted
@@ -2179,7 +2339,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         if enableMailboxStubs && hqdActive q && not (mecHalted q.Me) then
             let sizeDw = hqdSizeDw q
             if sizeDw >= 16UL && sizeDw <= maxHqdRingDw then
-                let ibBlocked, ibFaulted, nextStack = resumeIbStack (Some q) q.IbStack
+                let ibBlocked, ibFaulted, _, nextStack = resumeIbStack (Some q) q.IbStack maxCpSteps
                 q.IbStack <- nextStack
                 if ibBlocked || ibFaulted then
                     q.Blocked <- ibBlocked
@@ -2205,7 +2365,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         else
                             let dws = Array.zeroCreate<uint32> availDw
                             Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
-                            let consumed, blocked, faulted, paused = execCpBuf (Some q) vmid 0 dws 0 availDw
+                            let consumed, blocked, faulted, _, _, paused = execCpBuf (Some q) vmid 0 dws 0 availDw maxCpSteps
                             q.IbStack <- paused
                             q.Blocked <- blocked
                             q.Faulted <- faulted
@@ -2328,6 +2488,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     member _.CpFaulted = cpFaulted
     member _.CpBlocked = cpBlocked
     member _.CpAtomicReturn = cpAtomicReturn
+    member _.CpGfxPredicate = cpGfxPredicate
     member _.ReadShReg(reg: int) =
         let mutable v = 0u
         if shRegs.TryGetValue(reg, &v) then v else 0u
