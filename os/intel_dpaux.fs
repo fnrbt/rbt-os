@@ -33,6 +33,8 @@ let mdAuxCtlVal (n: int) =
 let mdAuxIo : int[] = Array.zeroCreate 9
 
 let mdAuxRaw (port: int) (n: int) =
+    if port < 0 || port >= mdAuxIo.Length || n < 1 || n > mdTx.Length then -1
+    else
     let ctl = regAuxCtl port
     // Don't overwrite a firmware transaction or interpret stale DATA as
     // a reply after a failed send (intel_dp_aux_xfer).
@@ -76,6 +78,10 @@ let mdAuxHdr (req: int) (addr: int) (len: int) =
 // drm_dp_dpcd_access (32 tries total, 5 tries for transport/short-ACK errors)
 // via shared IntelScanout.dpAuxClassifyReply.  Returns reply length (>= minRx) or -1.
 let mdAuxXferMin (port: int) (n: int) (minRx: int) =
+    if port < 0 || port >= mdAuxIo.Length || n < 1 || n > mdTx.Length || minRx < 1 || minRx > mdRx.Length then
+        mdAuxErrors <- mdAuxErrors + 1
+        -1
+    else
     let mutable r = -2
     let mutable tries = 0
     while r = -2 && tries < 32 do
@@ -99,18 +105,22 @@ let mdAuxXferMin (port: int) (n: int) (minRx: int) =
 
 let mdAuxXfer (port: int) (n: int) = mdAuxXferMin port n 1
 
-// Native DPCD read of `len` (<= 16) bytes into mdRx[1..]; returns bytes read.
+// Native DPCD read of `len` (1..16) bytes into mdRx[1..]; returns bytes read.
 let mdDpcdRead (port: int) (addr: int) (len: int) =
+    if port < 0 || port >= mdAuxIo.Length || addr < 0 || addr > 0xFFFFF || len < 1 || len > 16 then -1
+    else
     mdAuxHdr 9 addr len
     let r = mdAuxXferMin port 4 (len + 1)
-    if r < 0 then -1 else r - 1
+    if r < 0 then -1 else gpuMin len (r - 1)
 
 let mdDpcdRead1 (port: int) (addr: int) =
     let r = mdDpcdRead port addr 1
     if r >= 1 then mdRx.[1] else -1
 
-// Native DPCD write of mdTx[4..4+len).
+// Native DPCD write of mdTx[4..4+len) (len in 1..16).
 let mdDpcdWrite (port: int) (addr: int) (len: int) =
+    if port < 0 || port >= mdAuxIo.Length || addr < 0 || addr > 0xFFFFF || len < 1 || len > 16 then -1
+    else
     mdAuxHdr 8 addr len
     let r = mdAuxXfer port (4 + len)
     if r < 0 then -1 else len
@@ -132,13 +142,16 @@ let mdEdidAt (slot: int) (i: int) = mdEdid.[slot * mdEdidMax + i]
 // offset/segment, reads of 16 bytes with MOT, then an address-only read
 // without MOT to stop (drm_dp_i2c_xfer).
 let mdI2cAddrOnly (port: int) (req: int) (addr: int) =
-    mdTx.[0] <- req <<< 4
+    if port < 0 || port >= mdAuxIo.Length || addr < 0 || addr > 0x7F then -1
+    else
+    mdTx.[0] <- (req &&& 0xF) <<< 4
     mdTx.[1] <- 0
     mdTx.[2] <- addr
     mdAuxXfer port 3
 
 let mdI2cWrite1 (port: int) (addr: int) (v: int) =
-    if mdI2cAddrOnly port 4 addr < 0 then -1
+    if port < 0 || port >= mdAuxIo.Length || addr < 0 || addr > 0x7F then -1
+    elif mdI2cAddrOnly port 4 addr < 0 then -1
     else
     mdAuxHdr 4 addr 1
     mdTx.[4] <- v
@@ -146,6 +159,8 @@ let mdI2cWrite1 (port: int) (addr: int) (v: int) =
 
 // Read one 128-byte block over I2C-over-AUX into the slot.
 let mdAuxEdidBlock (port: int) (slot: int) (block: int) =
+    if port < 0 || port >= mdAuxIo.Length || slot < 0 || slot >= mdEdidLen.Length || block < 0 || block >= 8 then 0
+    else
     let seg = block / 2
     let mutable ok =
         if (seg = 0 || mdI2cWrite1 port 0x30 seg > 0) &&
@@ -201,16 +216,26 @@ let mdGmbusClear () =
     intelWr (regGmbus1 * 1<regoff>) 0
     intelWr (regGmbus0 * 1<regoff>) 0
 
+let mdGmbusWaitPhase () =
+    let mutable n = 0
+    while (intelRd (regGmbus2 * 1<regoff>)) &&& (gmHwWaitPhase ||| gmSatoer) = 0 && n < 10000 do
+        delayUs 1
+        n <- n + 1
+    let st = intelRd (regGmbus2 * 1<regoff>)
+    if st &&& gmSatoer <> 0 then -1 elif st &&& gmHwWaitPhase <> 0 then 1 else 0
+
 // Write one byte to `addr` (segment pointer): data first, then the command.
 let mdGmbusWrite1 (addr: int) (v: int) =
     intelWr (regGmbus3 * 1<regoff>) v
     intelWr (regGmbus1 * 1<regoff>) (gmSwRdy ||| gmCycleWait ||| (1 <<< 16) ||| (addr <<< 1))
     let r = mdGmbusWaitRdy ()
-    let _ = mdWait regGmbus2 (gmHwWaitPhase ||| gmSatoer) gmHwWaitPhase 10000
-    r
+    if r <> 1 then r
+    else mdGmbusWaitPhase ()
 
 // Indexed read of 128 bytes from 0x50 at `index` into the slot.
 let mdGmbusRead128 (slot: int) (dst: int) (index: int) =
+    if slot < 0 || slot >= mdEdidLen.Length || dst < 0 || dst + 128 > mdEdidMax then 0
+    else
     intelWr (regGmbus1 * 1<regoff>) (gmSwRdy ||| gmCycleIndex ||| gmCycleWait ||| (128 <<< 16) ||| (index <<< 8) ||| (0x50 <<< 1) ||| 1)
     let mutable ok = 1
     let mutable i = 0
@@ -224,16 +249,16 @@ let mdGmbusRead128 (slot: int) (dst: int) (index: int) =
                 mdEdid.[slot * mdEdidMax + dst + i + b] <- (v >>> (8 * b)) &&& 0xFF
                 b <- b + 1
         i <- i + 4
-    if ok = 1 then
-        let _ = mdWait regGmbus2 (gmHwWaitPhase ||| gmSatoer) gmHwWaitPhase 10000
-        ()
+    if ok = 1 && mdGmbusWaitPhase () <> 1 then ok <- 0
     ok
 
 let mdGmbusEdidBlock (pin: int) (slot: int) (block: int) =
+    if slot < 0 || slot >= mdEdidLen.Length || block < 0 || block >= 8 then 0
+    else
     intelWr (regGmbus0 * 1<regoff>) pin
     let seg = block / 2
     let s = if seg > 0 then mdGmbusWrite1 0x30 seg else 1
-    let ok = if s < 0 then 0 else mdGmbusRead128 slot (block * 128) ((block % 2) * 128)
+    let ok = if s <> 1 then 0 else mdGmbusRead128 slot (block * 128) ((block % 2) * 128)
     if ok = 1 then mdGmbusStop () else mdGmbusClear ()
     ok
 
@@ -241,6 +266,8 @@ let mdGmbusEdidBlock (pin: int) (slot: int) (block: int) =
 // EDID read with header/checksum validation; extensions as announced (max 7).
 // ----------------------------------------------------------------------------
 let mdEdidBlockOk (slot: int) (block: int) =
+    if slot < 0 || slot >= mdEdidLen.Length || block < 0 || block >= 8 then 0
+    else
     let mutable sum = 0
     let mutable i = 0
     while i < 128 do
@@ -255,6 +282,8 @@ let mdEdidBlockOk (slot: int) (block: int) =
 
 // via: 0 = AUX (port), 1 = GMBUS (pin)
 let mdReadEdidBlock (via: int) (portOrPin: int) (slot: int) (block: int) =
+    if slot < 0 || slot >= mdEdidLen.Length || block < 0 || block >= 8 then 0
+    else
     let mutable ok = 0
     let mutable tries = 0
     while ok = 0 && tries < 2 do
@@ -264,6 +293,8 @@ let mdReadEdidBlock (via: int) (portOrPin: int) (slot: int) (block: int) =
     ok
 
 let mdReadEdid (via: int) (portOrPin: int) (slot: int) =
+    if slot < 0 || slot >= mdEdidLen.Length then 0
+    else
     mdEdidLen.[slot] <- 0
     let ok = mdReadEdidBlock via portOrPin slot 0
     if ok = 0 then 0
