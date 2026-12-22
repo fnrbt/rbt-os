@@ -243,7 +243,7 @@ type NativeHost(h: HostStruct, argv: string[]) =
         if isNull (box dev) then
             dev <-
                 if opts.Chip.IsApu then Apu (AmdApu(opts, amdHost, clock))
-                else Discrete (Navi22(amdHost, capture, vbios))
+                else Discrete (Navi22(amdHost, capture, vbios, opts.Navi22Engines))
             logMsg 0 ($"""{dev.Chip.Marketing} {dev.Chip.VendorId:x4}:{dev.Chip.DeviceId:x4} rev {dev.Chip.PciRevision:x2} vram {dev.VramSize >>> 20} MiB at 0x{dev.VramBase:x}""")
         dev
 

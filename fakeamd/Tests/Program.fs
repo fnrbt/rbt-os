@@ -1553,6 +1553,251 @@ let testNavi22Gfx10CpStub () =
         (coldOk && idleOk && batchOk && wrapOk && badOpOk && resetOk)
         $"cold={coldOk} idle={idleOk} batch={batchOk} wrap={wrapOk} bad={badOpOk} rst={resetOk}"
 
+let testNavi22Gfx10CpWave4 () =
+    let _, dev, mem, gcOff, _, _, get, set, _, db64, _, _, writeDwords = makeNavi22TestEnv ()
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let cpRb = 0x0800_0000UL
+    let baseMem = 0x0810_0000UL
+    let wait32Addr = baseMem
+    let wait64Addr = baseMem + 0x10UL
+    let atom32Addr = baseMem + 0x20UL
+    let atom64Addr = baseMem + 0x30UL
+    let copyImmDst = baseMem + 0x40UL
+    let copyRetDst = baseMem + 0x50UL
+    let copyTsDst = baseMem + 0x60UL
+    let afterIbDst = baseMem + 0x70UL
+    let ibAddr = 0x0820_0000UL
+    let ibWaitAddr = baseMem + 0x80UL
+    let ibDoneDst = baseMem + 0x90UL
+    let regTarget = Navi22Regs.PACKET3_SET_UCONFIG_REG_START + 0x120
+
+    // Configure GFX10 ring 0: RB_BUFSZ = 8 => 512 dwords (2048 bytes).
+    set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (cpRb >>> 8))
+    set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (cpRb >>> 40))
+    set (gcOff Navi22Regs.CP_RB_VMID) 0u
+    set (gcOff Navi22Regs.CP_RB_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x44u <<< 2))
+    set (gcOff Navi22Regs.CP_RB0_CNTL) 8u
+    set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+    set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+
+    // Test 1: WAIT_REG_MEM (mem) blocks until satisfied, then ATOMIC_MEM + COPY_DATA run.
+    mem.Write32(wait32Addr, 0u)
+    mem.Write32(atom32Addr, 10u)
+    let batch1 =
+        [| pm4 Navi22Regs.PACKET3_WAIT_REG_MEM 5; (1u <<< 4) ||| 3u; uint32 wait32Addr; uint32 (wait32Addr >>> 32); 0x55AAu; 0xFFFFu; 4u
+           pm4 Navi22Regs.PACKET3_ATOMIC_MEM 7; 0x0Fu; uint32 atom32Addr; uint32 (atom32Addr >>> 32); 7u; 0u; 0u; 0u; 0u // ADD 7 -> old=10, new=17
+           pm4 Navi22Regs.PACKET3_COPY_DATA 4; 6u ||| (2u <<< 8); 0u; 0u; uint32 copyRetDst; uint32 (copyRetDst >>> 32) // copy atomic return (10)
+           pm4 Navi22Regs.PACKET3_COPY_DATA 4; 5u ||| (2u <<< 8) ||| (1u <<< 16); 0x12345678u; 0x9ABCDEF0u; uint32 copyImmDst; uint32 (copyImmDst >>> 32)
+           pm4 Navi22Regs.PACKET3_COPY_DATA 4; 9u ||| (2u <<< 8) ||| (1u <<< 16); 0u; 0u; uint32 copyTsDst; uint32 (copyTsDst >>> 32)
+           pm4 Navi22Regs.PACKET3_COPY_DATA 4; 5u ||| (0u <<< 8); 0xCAFEBABEu; 0u; uint32 regTarget; 0u |]
+    writeDwords cpRb batch1
+    db64 0x44 (uint64 batch1.Length)
+    let b1Blocked = dev.CpBlocked && not dev.CpFaulted && mem.Read32 atom32Addr = 10u && dev.CpRptr = 0UL
+    mem.Write32(wait32Addr, 0x123455AAu) // high bits ignored by mask 0xFFFF
+    dev.PollCp()
+    let b1Ok =
+        b1Blocked && not dev.CpBlocked && not dev.CpFaulted &&
+        mem.Read32 atom32Addr = 17u &&
+        dev.CpAtomicReturn = 10UL &&
+        mem.Read32 copyRetDst = 10u &&
+        mem.Read64 copyImmDst = 0x9ABCDEF012345678UL &&
+        mem.Read64 copyTsDst > 0UL &&
+        dev.ReadUconfigReg regTarget = 0xCAFEBABEu
+
+    // Test 2: WAIT_REG_MEM64 + looping ATOMIC_MEM CMPSWAP (command = 1) + 64-bit ATOMIC_MEM OR.
+    mem.Write64(wait64Addr, 0UL)
+    mem.Write64(atom64Addr, 0x0000_0001_0000_0000UL)
+    let wptr1 = batch1.Length
+    let batch2 =
+        [| pm4 Navi22Regs.PACKET3_WAIT_REG_MEM64 7; (1u <<< 4) ||| 3u; uint32 wait64Addr; uint32 (wait64Addr >>> 32); 0x11223344u; 0x00000055u; 0xFFFFFFFFu; 0x000000FFu; 4u
+           pm4 Navi22Regs.PACKET3_ATOMIC_MEM 7; (0x20u ||| 8u) ||| (1u <<< 8); uint32 atom64Addr; uint32 (atom64Addr >>> 32); 0x2222u; 0x3333u; 0x00000002u; 0x00000000u; 4u
+           pm4 Navi22Regs.PACKET3_ATOMIC_MEM 7; (0x20u ||| 0x16u); uint32 atom64Addr; uint32 (atom64Addr >>> 32); 0x100u; 0x0u; 0u; 0u; 0u |]
+    writeDwords (cpRb + uint64 (wptr1 * 4)) batch2
+    db64 0x44 (uint64 (wptr1 + batch2.Length))
+    let w64Blocked = dev.CpBlocked && not dev.CpFaulted && dev.CpRptr = uint64 wptr1
+    mem.Write64(wait64Addr, 0xFF00_0055_1122_3344UL)
+    dev.PollCp()
+    let casBlocked = dev.CpBlocked && not dev.CpFaulted && mem.Read64 atom64Addr = 0x0000_0001_0000_0000UL
+    mem.Write64(atom64Addr, 0x0000_0000_0000_0002UL)
+    dev.PollCp()
+    let b2Ok =
+        w64Blocked && casBlocked && not dev.CpBlocked && not dev.CpFaulted &&
+        mem.Read64 atom64Addr = 0x0000_3333_0000_2322UL &&
+        dev.CpAtomicReturn = 0x0000_3333_0000_2222UL
+
+    // Test 3: IB containing WAIT_REG_MEM pauses, resumes on PollCp, then executes following ring packet.
+    mem.Write32(ibWaitAddr, 0u)
+    let ibPkts =
+        [| pm4 Navi22Regs.PACKET3_WAIT_REG_MEM 5; (1u <<< 4) ||| 3u; uint32 ibWaitAddr; uint32 (ibWaitAddr >>> 32); 1u; 1u; 4u
+           pm4 Navi22Regs.PACKET3_WRITE_DATA 3; (2u <<< 8); uint32 ibDoneDst; uint32 (ibDoneDst >>> 32); 0xA5A5A5A5u |]
+    writeDwords ibAddr ibPkts
+    let wptr2 = wptr1 + batch2.Length
+    let batch3 =
+        [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 2; uint32 ibAddr; uint32 (ibAddr >>> 32); uint32 ibPkts.Length
+           pm4 Navi22Regs.PACKET3_WRITE_DATA 3; (2u <<< 8); uint32 afterIbDst; uint32 (afterIbDst >>> 32); 0x5A5A5A5Au |]
+    writeDwords (cpRb + uint64 (wptr2 * 4)) batch3
+    db64 0x44 (uint64 (wptr2 + batch3.Length))
+    let ibPaused = dev.CpBlocked && not dev.CpFaulted && mem.Read32 ibDoneDst = 0u && mem.Read32 afterIbDst = 0u
+    mem.Write32(ibWaitAddr, 1u)
+    dev.PollCp()
+    let ibResumedOk =
+        ibPaused && not dev.CpBlocked && not dev.CpFaulted &&
+        mem.Read32 ibDoneDst = 0xA5A5A5A5u &&
+        mem.Read32 afterIbDst = 0x5A5A5A5Au
+
+    // Test 4: Oversize CP INDIRECT_BUFFER is rejected cleanly without allocating 4 MiB.
+    let wptr3 = wptr2 + batch3.Length
+    let badIb = [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 2; uint32 ibAddr; uint32 (ibAddr >>> 32); 0x80000u |]
+    writeDwords (cpRb + uint64 (wptr3 * 4)) badIb
+    db64 0x44 (uint64 (wptr3 + badIb.Length))
+    let oversizeOk = dev.CpFaulted
+
+    // Test 5: Unaligned ATOMIC_MEM faults cleanly.
+    let badAtom = [| pm4 Navi22Regs.PACKET3_ATOMIC_MEM 7; 0x2Fu; uint32 (atom64Addr + 4UL); uint32 (atom64Addr >>> 32); 1u; 0u; 0u; 0u; 0u |]
+    writeDwords cpRb badAtom
+    set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (cpRb >>> 8))
+    let alignCleared = not dev.CpFaulted
+    set (gcOff Navi22Regs.CP_RB0_WPTR) (uint32 badAtom.Length)
+    let alignFaultOk = alignCleared && dev.CpFaulted && get (gcOff Navi22Regs.CP_RB0_RPTR) = uint32 badAtom.Length
+
+    check "Navi GFX10 CP Wave 4: WAIT_REG_MEM/64, COPY_DATA, ATOMIC_MEM, IB resume & bounds"
+        (b1Ok && b2Ok && ibResumedOk && oversizeOk && alignFaultOk)
+        $"b1={b1Ok} b2={b2Ok} ib={ibResumedOk} ov={oversizeOk} aln={alignFaultOk}"
+
+let testNavi22IhRings1And2 () =
+    let host, dev, mem, _, _, ossOff, get, set, db32, _, _, readIv, _ = makeNavi22TestEnv ()
+    let ring0 = 0x0900_0000UL
+    let ring1 = 0x0901_0000UL
+    let ring2 = 0x0902_0000UL
+    // 128-byte rings (4 x 32B slots, 3 usable): RB_SIZE = 5 => 4 << 5 = 128.
+    let cntlNoWb = 1u ||| (5u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17) ||| (1u <<< 21)
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ring0 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ring0 >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL) cntlNoWb
+
+    set (ossOff Navi22Regs.IH_RB_BASE_RING1) (uint32 (ring1 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI_RING1) (uint32 (ring1 >>> 40))
+    set (ossOff Navi22Regs.IH_DOORBELL_RPTR_RING1) ((1u <<< 28) ||| 0x34u)
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) cntlNoWb
+
+    set (ossOff Navi22Regs.IH_RB_BASE_RING2) (uint32 (ring2 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI_RING2) (uint32 (ring2 >>> 40))
+    set (ossOff Navi22Regs.IH_DOORBELL_RPTR_RING2) ((1u <<< 28) ||| 0x38u)
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) cntlNoWb
+
+    let p0 = dev.PostIvToRing(0, 0x08, 224, 0, 0, 0x100u, 0u, 0u, 0u)
+    let p1 = dev.PostIvToRing(1, 0x1B, 0, 0, 3, 0x201u, 0u, 0u, 0u)
+    let p2 = dev.PostIvToRing(2, 0x14, 181, 0, 1, 0x302u, 0u, 0u, 0u)
+    let _, ts0, _, d0, _, _ = readIv ring0 0
+    let _, ts1, _, d1, _, _ = readIv ring1 0
+    let _, ts2, _, d2, _, _ = readIv ring2 0
+    let multiOk =
+        p0 && p1 && p2 &&
+        dev.IhRingPosted 0 = 1L && dev.IhRingPosted 1 = 1L && dev.IhRingPosted 2 = 1L &&
+        d0 = 0x100u && d1 = 0x201u && d2 = 0x302u &&
+        ts0 < ts1 && ts1 < ts2 &&
+        get (ossOff Navi22Regs.IH_RB_WPTR_RING1) = 32u &&
+        get (ossOff Navi22Regs.IH_RB_WPTR_RING2) = 32u
+
+    // Fill ring 1 to overflow, verify ring 0 and ring 2 unaffected, clear via bit 31, rearm via ring 1 doorbell.
+    dev.PostIvToRing(1, 0x1B, 0, 0, 3, 0x202u, 0u, 0u, 0u) |> ignore
+    dev.PostIvToRing(1, 0x1B, 0, 0, 3, 0x203u, 0u, 0u, 0u) |> ignore
+    dev.PostIvToRing(1, 0x1B, 0, 0, 3, 0x204u, 0u, 0u, 0u) |> ignore // overflow!
+    let ovfOk =
+        dev.IhRingOverflow 1 && not (dev.IhRingOverflow 0) && not (dev.IhRingOverflow 2) &&
+        dev.IhRingDropped 1 = 1L && dev.IhRingWptr 1 = 97u
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) (cntlNoWb ||| 0x80000000u)
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) cntlNoWb
+    let vecBefore = host.Vectors.Count
+    db32 0x34 64u
+    let rearmOk =
+        not (dev.IhRingOverflow 1) && dev.IhRingWptr 1 = 96u &&
+        dev.IhRingRptr 1 = 64u && host.Vectors.Count = vecBefore + 1
+
+    // Wrap ring 2 past end of 128-byte ring.
+    dev.PostIvToRing(2, 0x14, 181, 0, 1, 0x303u, 0u, 0u, 0u) |> ignore
+    dev.PostIvToRing(2, 0x14, 181, 0, 1, 0x304u, 0u, 0u, 0u) |> ignore
+    db32 0x38 64u
+    dev.PostIvToRing(2, 0x14, 181, 0, 1, 0x305u, 0u, 0u, 0u) |> ignore
+    dev.PostIvToRing(2, 0x14, 181, 0, 1, 0x306u, 0u, 0u, 0u) |> ignore
+    let _, _, _, w2_3, _, _ = readIv ring2 3
+    let _, _, _, w2_0, _, _ = readIv ring2 0
+    let wrapOk = w2_3 = 0x305u && w2_0 = 0x306u && dev.IhRingWptr 2 = 32u
+
+    // Invalid ring index and out-of-range RB_SIZE (shift 20 > 16) are rejected cleanly.
+    let badRingRejected = not (dev.PostIvToRing(3, 0, 0, 0, 0, 0u, 0u, 0u, 0u))
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) (1u ||| (20u <<< 1) ||| (1u <<< 17))
+    let badSizeRejected = not (dev.PostIvToRing(2, 0, 0, 0, 0, 0u, 0u, 0u, 0u))
+
+    dev.Reset()
+    let rstOk =
+        not (dev.IhRingEnabled 1) && not (dev.IhRingEnabled 2) &&
+        dev.IhRingPosted 1 = 0L && dev.IhRingPosted 2 = 0L &&
+        dev.IhRingWptr 1 = 0u && dev.IhRingWptr 2 = 0u
+    check "Navi IH v5.0 rings 1 & 2: independent posting, doorbell, rearm, overflow, wrap, bounds & reset"
+        (multiOk && ovfOk && rearmOk && wrapOk && badRingRejected && badSizeRejected && rstOk)
+        $"multi={multiOk} ovf={ovfOk} rearm={rearmOk} wrap={wrapOk} badR={badRingRejected} badS={badSizeRejected} rst={rstOk}"
+
+let testNavi22SdmaNestedIndirectAndBounds () =
+    let _, dev, mem, gcOff, gc1Off, _, _, set, _, db64, _, _, writeDwords = makeNavi22TestEnv ()
+    let rb = 0x0A00_0000UL
+    let ib = 0x0A01_0000UL
+    let fenceAfter = 0x0A02_0000UL
+    set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+    set (gcOff Navi22Regs.SDMA0_GFX_IB_CNTL) 1u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rb >>> 8))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rb >>> 40))
+    set (gcOff Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET) (0x12u <<< 2)
+    set (gcOff Navi22Regs.SDMA0_GFX_DOORBELL) (1u <<< 28)
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) (1u ||| (9u <<< 1))
+    set (gcOff Navi22Regs.SDMA0_F32_CNTL) 0u
+
+    // Full nested INDIRECT inside IB must fault and prevent following ring FENCE from running.
+    let nestedIb = [| 4u; uint32 ib; uint32 (ib >>> 32); 6u; 0u; 0u |]
+    writeDwords ib nestedIb
+    let ring1 =
+        [| 4u; uint32 ib; uint32 (ib >>> 32); uint32 nestedIb.Length; 0u; 0u
+           5u; uint32 fenceAfter; uint32 (fenceAfter >>> 32); 0xBAD00001u |]
+    writeDwords rb ring1
+    db64 0x12 (uint64 (ring1.Length * 4))
+    let nestedFaultOk = dev.SdmaFaulted 0 && mem.Read32 fenceAfter = 0u
+
+    // Truncated nested INDIRECT (only 2 dwords inside IB) must also fault cleanly.
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rb >>> 8))
+    let truncNestedIb = [| 4u; 0x1234u |]
+    writeDwords ib truncNestedIb
+    writeDwords rb [| 4u; uint32 ib; uint32 (ib >>> 32); uint32 truncNestedIb.Length; 0u; 0u |]
+    db64 0x12 24UL
+    let truncFaultOk = dev.SdmaFaulted 0
+
+    // Oversize INDIRECT (0x80000 dwords > 1 MiB bound) must fault cleanly.
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rb >>> 8))
+    writeDwords rb [| 4u; uint32 ib; uint32 (ib >>> 32); 0x80000u; 0u; 0u |]
+    db64 0x12 24UL
+    let oversizeOk = dev.SdmaFaulted 0
+
+    // Address wraparound INDIRECT must fault cleanly.
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rb >>> 8))
+    writeDwords rb [| 4u; 0xFFFFFFE0u; 0xFFFFFFFFu; 16u; 0u; 0u |]
+    db64 0x12 24UL
+    let wrapFaultOk = dev.SdmaFaulted 0
+
+    check "Navi SDMA v5.2 INDIRECT hygiene: nested, truncated nested, oversize & wraparound rejected"
+        (nestedFaultOk && truncFaultOk && oversizeOk && wrapFaultOk)
+        $"nest={nestedFaultOk} trunc={truncFaultOk} ov={oversizeOk} wrap={wrapFaultOk}"
+
+let testNavi22EnginesOption () =
+    let cold = AmdOptions.parse [| "--chip"; "navi22" |]
+    let active = AmdOptions.parse [| "--chip"; "navi22"; "--navi22-engines" |]
+    let apuRejected =
+        try
+            AmdOptions.parse [| "--chip"; "raven"; "--navi22-engines" |] |> ignore
+            false
+        with :? ArgumentException -> true
+    check "Navi --navi22-engines option defaults cold, enables on navi22, rejects APU"
+        (not cold.Navi22Engines && active.Navi22Engines && apuRejected)
+        $"cold={cold.Navi22Engines} active={active.Navi22Engines} apuRej={apuRejected}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -1569,6 +1814,10 @@ let main argv =
             testNavi22Ih50RingAndDelivery ()
             testNavi22MultiVmidSdma ()
             testNavi22Gfx10CpStub ()
+            testNavi22Gfx10CpWave4 ()
+            testNavi22IhRings1And2 ()
+            testNavi22SdmaNestedIndirectAndBounds ()
+            testNavi22EnginesOption ()
         else run c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

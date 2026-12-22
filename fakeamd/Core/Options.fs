@@ -18,13 +18,14 @@ type AmdOptions =
       Discovery: string
       Vbios: string
       Scanout: bool
+      Navi22Engines: bool
       Verbose: bool
       TraceRegs: bool }
 
 module AmdOptions =
     let defaults =
         { Chip = Chips.raven; VramMb = 256; VramBase = 0UL; LowRamMb = 0
-          FwDir = ""; Discovery = ""; Vbios = ""; Scanout = false; Verbose = false; TraceRegs = false }
+          FwDir = ""; Discovery = ""; Vbios = ""; Scanout = false; Navi22Engines = false; Verbose = false; TraceRegs = false }
 
     let parseInt (s: string) =
         let s = s.Trim()
@@ -49,6 +50,7 @@ module AmdOptions =
             | "--discovery" -> o <- { o with Discovery = next () }
             | "--vbios" -> o <- { o with Vbios = next () }
             | "--scanout" -> o <- { o with Scanout = true }
+            | "--navi22-engines" -> o <- { o with Navi22Engines = true }
             | "--verbose" -> o <- { o with Verbose = true }
             | "--trace-regs" -> o <- { o with TraceRegs = true }
             | "" -> ()
@@ -56,6 +58,8 @@ module AmdOptions =
             i <- i + 1
         if o.Scanout && (not o.Chip.IsApu || o.VramMb < 16) then
             invalidArg "argv" "--scanout needs a Vega APU and at least 16 MiB of VRAM"
+        if o.Navi22Engines && o.Chip.IsApu then
+            invalidArg "argv" "--navi22-engines requires --chip navi22"
         if o.Chip.IsApu && (o.Discovery <> "" || o.Vbios <> "") then
             invalidArg "argv" "--discovery and --vbios require --chip navi22"
         o
