@@ -231,9 +231,11 @@ module SaeAp =
                                 elif body.Length > 98 then Some body.[2 .. body.Length - 97]
                                 else None
                             if tokenMatches tok expected then
+                                ap.Log($"{Mac.str sta.Mac}: SAE anti-clog token accepted (h2e={h2e})")
                                 if h2e then Some (body.[2..33], body.[34..97])
                                 else Some (body.[body.Length - 96 .. body.Length - 65], body.[body.Length - 64 .. body.Length - 1])
                             else
+                                ap.Log($"{Mac.str sta.Mac}: SAE anti-clog challenge (h2e={h2e})")
                                 ap.SendAuth(sta, 3, 1, 76, challengeBody h2e expected)
                                 None
                     match commitFields with

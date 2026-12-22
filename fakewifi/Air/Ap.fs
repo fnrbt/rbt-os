@@ -651,6 +651,7 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
     /// Hook for SAE (set by Sae module registration).
     member val SaeHandler : (AccessPoint -> ApSta -> int -> Frame -> string -> unit) = (fun _ _ _ _ _ -> ()) with get, set
     member this.OnSae(sta: ApSta, trans: int, f: Frame, pw: string) = this.SaeHandler this sta trans f pw
+    member _.Log(msg: string) = log 0 msg
     member _.SendAuth(sta: ApSta, alg: int, trans: int, status: int, rest: byte[]) =
         sendMgmtTo sta Fc.AUTH (Mgmt.auth alg trans status rest)
     member _.SetPmk(sta: ApSta, pmk: byte[], pmkid: byte[]) =

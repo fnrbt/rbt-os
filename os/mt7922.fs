@@ -1164,7 +1164,7 @@ let private mtRestartFw (state0: MtState) =
 
 let private mtRecoverMcu (state0: MtState) =
     if not state0.McuQuarantined then true
-    elif state0.McuRecoveryAttempts >= mtMaxMcuRecovery then false
+    elif state0.ResumeFailed || state0.McuRecoveryAttempts >= mtMaxMcuRecovery then false
     else
         state0.McuRecoveryAttempts <- state0.McuRecoveryAttempts + 1
         mtTag ()
