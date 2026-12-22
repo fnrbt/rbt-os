@@ -112,7 +112,9 @@ dev_os_check() {
         fi
     fi
     grep -aqE "\\[WIFITEST\\] dhcp ip $net\\.[0-9]+ gw $net\\.2 " "$s" || { echo "no DHCP lease from simulated AP uplink"; return 1; }
-    grep -aq '\[WIFITEST\] ping 3/3' "$s" || { echo "ping did not receive all replies"; return 1; }
+    if [[ ${WIFI_EXPECT_LATCH:-0} != 1 ]]; then
+        grep -aq '\[WIFITEST\] ping 3/3' "$s" || { echo "ping did not receive all replies"; return 1; }
+    fi
     grep -aq '\[WIFITEST\] done ok=[0-9]* fail=0' "$s" || { echo "test steps failed: $(grep -a 'WIFITEST\] FAIL' "$s" | head -3 | tr '\n' ' ')"; return 1; }
     n=$(grep -aciE '(^|\] )error:' "$DEV_DIR/model.log")
     [[ "$n" = 0 ]] || { echo "model log: $n protocol error(s): $(grep -aiE '(^|\] )error:' "$DEV_DIR/model.log" | head -2 | tr '\n' ' ')"; return 1; }

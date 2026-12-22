@@ -4,7 +4,7 @@
 /// Spec grammar (APs separated by ';', fields by ','):
 ///   ssid=NAME, ch=6 | ch=36 | ch=6g:37 | ch=2g:1 | ch=5g:149, sec=open | wpa2:PASS | wpa3:PASS | wpa23:PASS,
 ///   bssid=02:..., bi=100 (TU), dtim=2, hidden, power=20 (dBm), loss=60 (dB to every device radio),
-///   pmf=0|1|2, pwe=0|1|2 (SAE: hunting-and-pecking / H2E / both)
+///   pmf=0|1|2, pwe=0|1|2 (SAE: hunting-and-pecking / H2E / both), anticlog[=0|1] (SAE status 76 token challenge)
 /// Empty spec = the default environment (see Environment.DefaultSpec).
 namespace FakeWifi.Air
 
@@ -35,7 +35,7 @@ module EnvSpec =
         let mutable spec =
             { Ssid = $"fsc-ap{idx}"; Bssid = [| 0x02uy; 0xF5uy; 0xC0uy; 0x00uy; 0x00uy; byte (idx + 1) |]
               Channel = Channel.make Band.B2G4 6; Security = Open; BeaconTu = 100; DtimPeriod = 2
-              Hidden = false; TxPowerDbm = 20; Pmf = 0; SaePwe = 2 }
+              Hidden = false; TxPowerDbm = 20; Pmf = 0; SaePwe = 2; SaeAntiClog = false }
         let mutable loss = None
         for kv in s.Split(',', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries) do
             match kv.Split('=', 2) with
@@ -50,6 +50,9 @@ module EnvSpec =
             | [| "loss"; v |] -> loss <- Some (int v)
             | [| "pmf"; v |] -> spec <- { spec with Pmf = int v }
             | [| "pwe"; v |] -> spec <- { spec with SaePwe = int v }
+            | [| "anticlog" |] -> spec <- { spec with SaeAntiClog = true }
+            | [| "anticlog"; v |] ->
+                spec <- { spec with SaeAntiClog = (v = "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase)) }
             | _ -> failwith ($"bad AP field '{kv}'")
         spec, loss
 
