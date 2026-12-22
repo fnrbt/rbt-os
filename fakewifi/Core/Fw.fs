@@ -45,6 +45,7 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     let errors = List<string>()
     let warns = List<string>()
     let mutable alive = false
+    let mutable failScdRemoveCount = 0
     let pnvm = opts.Pnvm |> Option.map (Ucode.pnvmPayloads opts)
     do
         if opts.FhBoot then
@@ -60,8 +61,19 @@ type Firmware(opts: WifiOptions, trans: Transport, ucode: Ucode, log: int -> str
     member val Rss : byte[] = Array.zeroCreate 128 with get, set
     /// current regulatory domain (MCC) the LAR engine applied
     member val Mcc = "00" with get, set
-    /// one-shot fault injection: drop the next SCD_QUEUE_CONFIG remove response
-    member val FailScdRemove = false with get, set
+    /// fault injection: drop the next N SCD_QUEUE_CONFIG remove responses
+    member _.FailScdRemove
+        with get () = failScdRemoveCount > 0
+        and set v = failScdRemoveCount <- if v then 1 else 0
+    member _.FailScdRemoveCount
+        with get () = failScdRemoveCount
+        and set v = failScdRemoveCount <- max 0 v
+    /// Consume one armed SCD_QUEUE_CONFIG remove fault if present.
+    member _.TakeFailScdRemove() =
+        if failScdRemoveCount > 0 then
+            failScdRemoveCount <- failScdRemoveCount - 1
+            true
+        else false
     member _.Errors = errors
     member _.Warns = warns
     member _.Ucode = ucode

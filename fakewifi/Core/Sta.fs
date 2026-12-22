@@ -309,9 +309,8 @@ module Sta =
                 let sta, tid, id = Le.u8 d 1, Le.u8 d 2, Le.u8 d 3
                 match Le.u8 d 4 with
                 | 0 ->
-                    if fw.FailScdRemove then
-                        fw.FailScdRemove <- false
-                        fw.Log 0 "fault-inject: dropping SCD_QUEUE_CFG remove response"
+                    if fw.TakeFailScdRemove() then
+                        fw.Log 0 ($"fault-inject: dropping SCD_QUEUE_CFG remove response ({fw.FailScdRemoveCount} remaining)")
                         NoResp
                     else
                         trans.RemoveTxQueue id; txQueueStaMask.Remove id |> ignore
@@ -412,9 +411,8 @@ module Sta =
                 Resp(LeWriter().U16(q).U16(0).U16(0).U16(0).ToArray())
             | 1u ->
                 expect c 36          // the command is the full union for every operation
-                if fw.FailScdRemove then
-                    fw.FailScdRemove <- false
-                    fw.Log 0 "fault-inject: dropping SCD_QUEUE_CONFIG remove response"
+                if fw.TakeFailScdRemove() then
+                    fw.Log 0 ($"fault-inject: dropping SCD_QUEUE_CONFIG remove response ({fw.FailScdRemoveCount} remaining)")
                     NoResp
                 else
                     let mask, tid = Le.u32 c.Data 4, int (Le.u32 c.Data 8)

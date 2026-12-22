@@ -1142,8 +1142,8 @@ let private mtRestartFw (state0: MtState) =
             // Firmware restarted cleanly but RF switch is asserted; keep Activated
             // true (and McuQuarantined false) so mtPollRfkill keeps polling the pin.
             state0.ResumeFailed <- false
-            state0.McuRecoveryAttempts <- 0
             if prevRf = 0 then
+                state0.McuRecoveryAttempts <- 0
                 mtTag ()
                 putS "rfkill ON\n"
                 if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 1 0
@@ -1158,9 +1158,6 @@ let private mtRestartFw (state0: MtState) =
 
 let private mtRecoverMcu (state0: MtState) =
     if not state0.McuQuarantined then true
-    elif state0.Rfkill = 1 then
-        mtPowerDown state0
-        false
     elif state0.McuRecoveryAttempts >= mtMaxMcuRecovery then false
     else
         state0.McuRecoveryAttempts <- state0.McuRecoveryAttempts + 1
@@ -1401,7 +1398,9 @@ let private mtDispatch (state0: MtState) (r: int) =
 
 // rfkill has no event on this chip: poll the RF pin once a second
 let mtPollRfkill (state0: MtState) =
-    if not state0.McuQuarantined && state0.Activated then
+    if state0.McuQuarantined && state0.Rfkill = 1 && state0.Activated && not state0.ResumeFailed then
+        mtRecoverMcu state0 |> ignore
+    elif not state0.McuQuarantined && state0.Activated then
         let rk = mtRfPin state0 1
         if rk <> state0.Rfkill then
             state0.Rfkill <- rk

@@ -786,29 +786,46 @@ let private testIwlTxQuarantineRecoveryContract () =
     let mutable attempts = 0
     let mutable resumeFailed = false
     let mutable rfkillEvents = 0
+    let mutable rfkillOnEvents = 0
+    let mutable rfkillOffEvents = 0
+    let mutable ndLinkUp = true
     let mutable restarts = 0
     let mutable restartSucceeds = true
+    let mutable blockDuringRestart = false
+    let iwlBlock () =
+        if not rfkill then
+            rfkill <- true
+            ndLinkUp <- false
+            rfkillEvents <- rfkillEvents + 1
+            rfkillOnEvents <- rfkillOnEvents + 1
     let powerDown () =
         activated <- false
         txQuarantined <- false
     let restartFw emitRfkill =
+        let prevRf = rfkill
         restarts <- restarts + 1
+        if blockDuringRestart then
+            blockDuringRestart <- false
+            hwBlocked <- true
         if restartSucceeds && not hwBlocked then
             activated <- true
             rfkill <- false
             resumeFailed <- false
-            if emitRfkill then rfkillEvents <- rfkillEvents + 1
+            if emitRfkill || prevRf then
+                rfkillEvents <- rfkillEvents + 1
+                rfkillOffEvents <- rfkillOffEvents + 1
             true
         else
+            let blocked = hwBlocked
             powerDown ()
-            if hwBlocked then rfkill <- true
-            resumeFailed <- not restartSucceeds
+            if blocked then iwlBlock ()
+            resumeFailed <- not restartSucceeds && not blocked
             false
     let recover () =
         if not txQuarantined then true
         elif hwBlocked then
-            rfkill <- true
             powerDown ()
+            iwlBlock ()
             false
         elif attempts >= maxRecovery then false
         else
@@ -849,15 +866,36 @@ let private testIwlTxQuarantineRecoveryContract () =
     restartSucceeds <- false
     let r4 = joinWithRecovery false
     let failLatchOk = r4 = 5 && not activated && resumeFailed && (joinWithRecovery false = 5)
-    // 5. HW rfkill asserted during quarantine recovery returns 132
+    // 5. HW rfkill asserted during quarantine recovery returns 132 AND emits wfkRfkill 1 + drops link
     restartSucceeds <- true
     activated <- true
+    ndLinkUp <- true
+    rfkill <- false
+    rfkillOnEvents <- 0
+    rfkillOffEvents <- 0
     txQuarantined <- true
     hwBlocked <- true
     let r5 = joinWithRecovery false
-    let hwBlockOk = r5 = 132 && rfkill && not activated
-    check "iwl-tx-quarantine-bounded-recovery" (case1 && blocked3 && rfResetOk && failLatchOk && hwBlockOk)
-        $"c1={case1} b3={blocked3} rf={rfResetOk} failLatch={failLatchOk} hw={hwBlockOk}"
+    let hwBlockOk = r5 = 132 && rfkill && not activated && not ndLinkUp && rfkillOnEvents = 1
+    // 6. HW rfkill asserted mid-restart emits wfkRfkill 1 + drops link without latching ResumeFailed
+    hwBlocked <- false
+    rfkill <- false
+    resumeFailed <- false
+    activated <- true
+    ndLinkUp <- true
+    txQuarantined <- true
+    blockDuringRestart <- true
+    let r6 = joinWithRecovery false
+    let midBlockOk = r6 = 132 && rfkill && not activated && not ndLinkUp && not resumeFailed && rfkillOnEvents = 2
+    // 7. Silent restart (emitRfkill=false) when prevRf=1 still emits wfkRfkill 0
+    hwBlocked <- false
+    rfkill <- true
+    attempts <- 0
+    txQuarantined <- true
+    let r7 = recover ()
+    let prevRfReleaseOk = r7 && not rfkill && activated && rfkillOffEvents = 1
+    check "iwl-tx-quarantine-bounded-recovery" (case1 && blocked3 && rfResetOk && failLatchOk && hwBlockOk && midBlockOk && prevRfReleaseOk)
+        $"c1={case1} b3={blocked3} rf={rfResetOk} failLatch={failLatchOk} hw={hwBlockOk} midBlk={midBlockOk} prevRfRel={prevRfReleaseOk}"
 
 let private testPostPtkUnencryptedDropParity () =
     let classify (stationAttached: bool) (ptk: int) (port: int) (ethertype: int) (prot: int) (dec: int) =
@@ -937,8 +975,43 @@ let private testIwlFailScdRemoveControl (tmp: string) =
     fhDev.Fw.HostCommand Grp.LONG 0x1d 1 3 fhRm
     let fhRecovered = fhDev.Trans.RxQueue(0).Closed = fhBeforeFault + 1 && not (fhDev.Trans.TxQueues.ContainsKey 1)
     let fhOk = fhArm = 0 && fhDroppedOnce && fhRecovered && fhDev.Passed
-    check "iwl-fail-scd-remove-ctl" (nonFhOk && fhOk)
-        $"nonFh={nonFhOk} (rmOk={rmOk} drop={droppedOnce} rec={recovered} errs={dev.Errors}) fh={fhOk} (drop={fhDroppedOnce} rec={fhRecovered} errs={fhDev.Errors})"
+    // 3. Counted fault-injection variants: N=2, N=3, disarm via :0 / off, invalid counts
+    let cBad1 = dev.Control "fail-scd-remove:"
+    let cBad2 = dev.Control "fail-scd-remove:-1"
+    let cBad3 = dev.Control "fail-scd-remove:abc"
+    let cBad4 = dev.Control "fail-scd-remove:+2"
+    let cBad5 = dev.Control "fail-scd-remove:999999999999"
+    let cBad6 = dev.Control "fail-scd-remove:2 extra"
+    let badAllRejected = cBad1 = 1 && cBad2 = 1 && cBad3 = 1 && cBad4 = 1 && cBad5 = 1 && cBad6 = 1 && dev.Fw.FailScdRemoveCount = 0
+    // Arm 2, confirm invalid count preserves armed count, confirm :0 disarms
+    let cArm2 = dev.Control "fail-scd-remove:2"
+    let badPreserves = dev.Control "fail-scd-remove:-5" = 1 && dev.Fw.FailScdRemoveCount = 2
+    let cDisarm0 = dev.Control "fail-scd-remove:0"
+    let disarm0Ok = cArm2 = 0 && badPreserves && cDisarm0 = 0 && dev.Fw.FailScdRemoveCount = 0 && not dev.Fw.FailScdRemove
+    // Arm 2 on non-FH: drops twice, succeeds on 3rd
+    dev.Fw.HostCommand Grp.DATA_PATH 0x17 3 10 addCmd
+    let cPre2 = dev.Trans.RxQueue(0).Closed
+    let rArm2 = dev.Control "fail-scd-remove:2"
+    dev.Fw.HostCommand Grp.DATA_PATH 0x17 3 11 rmCmd
+    let n2d1 = dev.Trans.RxQueue(0).Closed = cPre2 && dev.Fw.FailScdRemoveCount = 1 && dev.Fw.FailScdRemove
+    dev.Fw.HostCommand Grp.DATA_PATH 0x17 3 12 rmCmd
+    let n2d2 = dev.Trans.RxQueue(0).Closed = cPre2 && dev.Fw.FailScdRemoveCount = 0 && not dev.Fw.FailScdRemove
+    dev.Fw.HostCommand Grp.DATA_PATH 0x17 3 13 rmCmd
+    let n2Ok = rArm2 = 0 && n2d1 && n2d2 && dev.Trans.RxQueue(0).Closed = cPre2 + 1 && dev.Trans.TxQueues.Count = 0
+    // Arm 3 on FH: drops 3 times, succeeds on 4th
+    fhDev.Trans.Write32(Csr.HBUS_TARG_WRPTR, 1u <<< 8)
+    fhDev.Fw.HostCommand Grp.LONG 0x1d 1 10 fhEn
+    let fhPre3 = fhDev.Trans.RxQueue(0).Closed
+    let fhArm3 = fhDev.Control "fail-scd-remove:3"
+    fhDev.Fw.HostCommand Grp.LONG 0x1d 1 11 fhRm
+    fhDev.Fw.HostCommand Grp.LONG 0x1d 1 12 fhRm
+    let fhMid = fhDev.Trans.RxQueue(0).Closed = fhPre3 && fhDev.Fw.FailScdRemoveCount = 1
+    fhDev.Fw.HostCommand Grp.LONG 0x1d 1 13 fhRm
+    let fhAfter3 = fhDev.Trans.RxQueue(0).Closed = fhPre3 && fhDev.Fw.FailScdRemoveCount = 0 && fhDev.Trans.TxQueues.ContainsKey 1
+    fhDev.Fw.HostCommand Grp.LONG 0x1d 1 14 fhRm
+    let n3Ok = fhArm3 = 0 && fhMid && fhAfter3 && fhDev.Trans.RxQueue(0).Closed = fhPre3 + 1 && not (fhDev.Trans.TxQueues.ContainsKey 1)
+    check "iwl-fail-scd-remove-ctl" (nonFhOk && fhOk && badAllRejected && disarm0Ok && n2Ok && n3Ok && dev.Passed && fhDev.Passed)
+        $"nonFh={nonFhOk} fh={fhOk} bad={badAllRejected} d0={disarm0Ok} n2={n2Ok} n3={n3Ok} errs=({dev.Errors},{fhDev.Errors})"
 
 let private testMt7922RxData80211DropAccounting () =
     // Deterministic mirror of os/mt7922.fs mtRxData80211 + mtRxEth RxDrop accounting.
@@ -1146,16 +1219,52 @@ let private testMt7922FailMcuCmdControl () =
     let uniDroppedOnce = (not dev.Firmware.FailMcuCmd) && dev.Wfdma.RxPackets = rxPreUni
     send 17 (mkUni 0x01 3 12 devInfoPl)
     let uniRecovered = dev.Wfdma.RxPackets = rxPreUni + 1L
-    // 8. Verify harness log markers exist
+    // 8. Counted fault-injection variants: N=2, N=3, disarm via :0, invalid counts
+    let mBad1 = dev.Control "fail-mcu-cmd:"
+    let mBad2 = dev.Control "fail-mcu-cmd:-1"
+    let mBad3 = dev.Control "fail-mcu-cmd:abc"
+    let mBad4 = dev.Control "fail-mcu-cmd:+2"
+    let mBad5 = dev.Control "fail-mcu-cmd:999999999999"
+    let mBad6 = dev.Control "fail-mcu-cmd:2 extra"
+    let mBadOk = mBad1 = 1 && mBad2 = 1 && mBad3 = 1 && mBad4 = 1 && mBad5 = 1 && mBad6 = 1 && dev.Firmware.FailMcuCmdCount = 0
+    // Arm 2, verify invalid preserves armed count, disarm via :0
+    let mArm2 = dev.Control "fail-mcu-cmd:2"
+    let mPreserved = dev.Control "fail-mcu-cmd:bad" = 1 && dev.Firmware.FailMcuCmdCount = 2
+    let mDisarm0 = dev.Control "fail-mcu-cmd:0"
+    let mDisarm0Ok = mArm2 = 0 && mPreserved && mDisarm0 = 0 && dev.Firmware.FailMcuCmdCount = 0 && not dev.Firmware.FailMcuCmd
+    // Arm 2: mixed CE + UNI drops twice, 3rd succeeds
+    let rxPre2 = dev.Wfdma.RxPackets
+    let rArm2 = dev.Control "fail-mcu-cmd:2"
+    send 17 (mkUni 0x01 2 20 devInfoPl) // no-ACK does not consume
+    let m2NoAck = dev.Firmware.FailMcuCmdCount = 2 && dev.Wfdma.RxPackets = rxPre2
+    send 17 (mkLegacy 0x8a 0 1 21 [||])
+    let m2d1 = dev.Firmware.FailMcuCmdCount = 1 && dev.Wfdma.RxPackets = rxPre2
+    send 17 (mkUni 0x01 3 22 devInfoPl)
+    let m2d2 = dev.Firmware.FailMcuCmdCount = 0 && not dev.Firmware.FailMcuCmd && dev.Wfdma.RxPackets = rxPre2
+    send 17 (mkLegacy 0x8a 0 1 23 [||])
+    let m2Ok = rArm2 = 0 && m2NoAck && m2d1 && m2d2 && dev.Wfdma.RxPackets = rxPre2 + 1L
+    // Arm 3: drops 3 times, 4th succeeds
+    let rxPre3 = dev.Wfdma.RxPackets
+    let rArm3 = dev.Control "fail-mcu-cmd:3"
+    send 17 (mkLegacy 0x8a 0 1 24 [||])
+    send 17 (mkLegacy 0x8a 0 1 25 [||])
+    let m3Mid = dev.Firmware.FailMcuCmdCount = 1 && dev.Wfdma.RxPackets = rxPre3
+    send 17 (mkUni 0x01 3 26 devInfoPl)
+    let m3End = dev.Firmware.FailMcuCmdCount = 0 && not dev.Firmware.FailMcuCmd && dev.Wfdma.RxPackets = rxPre3
+    send 17 (mkLegacy 0x8a 0 1 27 [||])
+    let m3Ok = rArm3 = 0 && m3Mid && m3End && dev.Wfdma.RxPackets = rxPre3 + 1L
+    // 9. Verify harness log markers exist
     let hasArmLog = logs |> Seq.exists (fun s -> s.Contains "fault-inject: armed one-shot MCU command failure")
+    let hasArmCountLog = logs |> Seq.exists (fun s -> s.Contains "fault-inject: armed 3 MCU command failures")
     let hasDisarmLog = logs |> Seq.exists (fun s -> s.Contains "fault-inject: disarmed MCU command failure")
     let dropLogs = logs |> Seq.filter (fun s -> s.Contains "fault-inject: dropping " && s.Contains " response") |> Seq.length
     let ok =
         ctlUnknown = 1 && ctlArm = 0 && armed1 && ctlDisarm = 0 && disarmed && ctlArmOn = 0 && armed2 &&
         romIntact && ceNormalOk && noAckKeptArm && ceDroppedOnce && ceRecovered &&
-        uniDroppedOnce && uniRecovered && hasArmLog && hasDisarmLog && dropLogs = 2 && dev.Passed
+        uniDroppedOnce && uniRecovered && mBadOk && mDisarm0Ok && m2Ok && m3Ok &&
+        hasArmLog && hasArmCountLog && hasDisarmLog && dropLogs = 7 && dev.Passed
     check "mt7922-fail-mcu-cmd-ctl" ok
-        $"ctl=({ctlUnknown},{ctlArm},{armed1},{ctlDisarm},{disarmed},{ctlArmOn},{armed2}) rom={romIntact} ce=({ceNormalOk},{noAckKeptArm},{ceDroppedOnce},{ceRecovered}) uni=({uniDroppedOnce},{uniRecovered}) logs=({hasArmLog},{hasDisarmLog},{dropLogs}) passed={dev.Passed}"
+        $"ctl=({ctlUnknown},{ctlArm},{armed1},{ctlDisarm},{disarmed},{ctlArmOn},{armed2}) rom={romIntact} ce=({ceNormalOk},{noAckKeptArm},{ceDroppedOnce},{ceRecovered}) uni=({uniDroppedOnce},{uniRecovered}) bad={mBadOk} d0={mDisarm0Ok} m2={m2Ok} m3={m3Ok} logs=({hasArmLog},{hasArmCountLog},{hasDisarmLog},{dropLogs}) passed={dev.Passed}"
 
 let private testMt7922McuQuarantineRecoveryContract () =
     // Deterministic mirror of os/mt7922.fs MCU-wedge quarantine + bounded re-init parity.
@@ -1219,8 +1328,9 @@ let private testMt7922McuQuarantineRecoveryContract () =
         elif ok && rfkill = 1 then
             // Keep Activated true so pollRfkill keeps watching the RF pin.
             resumeFailed <- false
-            attempts <- 0
-            if prevRf = 0 then rfkillEvents <- rfkillEvents + 1
+            if prevRf = 0 then
+                attempts <- 0
+                rfkillEvents <- rfkillEvents + 1
             false
         else
             macLo <- savedMac
@@ -1229,16 +1339,15 @@ let private testMt7922McuQuarantineRecoveryContract () =
             false
     let recover () =
         if not mcuQuarantined then true
-        elif rfkill = 1 then
-            powerDown ()
-            false
         elif attempts >= maxRecovery then false
         else
             attempts <- attempts + 1
             powerDown ()
             restartFw ()
     let pollRfkill () =
-        if not mcuQuarantined && activated then
+        if mcuQuarantined && rfkill = 1 && activated && not resumeFailed then
+            recover () |> ignore
+        elif not mcuQuarantined && activated then
             rfPinPolls <- rfPinPolls + 1
             if rfPinHw <> rfkill then
                 rfkill <- rfPinHw
@@ -1307,8 +1416,46 @@ let private testMt7922McuQuarantineRecoveryContract () =
     rfPinHw <- 0
     pollRfkill ()
     let rfReleaseOk = rfkill = 0 && rfkillEvents = 2 && joinWithRecovery false = 0
-    check "mt7922-mcu-quarantine-bounded-recovery" (gatedOk && scanRecOk && rec1Ok && capOk && macFailOk && midRfOk && rfReleaseOk)
-        $"gated={gatedOk} scanRec={scanRecOk} rec1={rec1Ok} cap={capOk} macFail={macFailOk} midRf={midRfOk} rfRel={rfReleaseOk}"
+    // 7. Cached rfkill=1 + quarantine when HW pin is actually released: recover() re-probes live pin,
+    //    clears rfkill, emits rfkill=0, keeps NIC activated
+    attempts <- 0
+    resumeFailed <- false
+    activated <- true
+    rfkill <- 1
+    rfPinHw <- 0
+    rfkillEvents <- 0
+    mcuQuarantined <- true
+    let staleRfOk = recover () && rfkill = 0 && activated && not mcuQuarantined && not resumeFailed && rfkillEvents = 1
+    // 8. Cached rfkill=1 + quarantine while HW pin is still asserted: pollRfkill() recovers FW,
+    //    keeps Activated=true & McuQuarantined=false, emits NO duplicate rfkill=1, and detects release
+    attempts <- 0
+    resumeFailed <- false
+    activated <- true
+    rfkill <- 1
+    rfPinHw <- 1
+    rfkillEvents <- 0
+    mcuQuarantined <- true
+    pollRfkill ()
+    let cachedRfHeldOk =
+        activated && not mcuQuarantined && rfkill = 1 && not resumeFailed && rfkillEvents = 0 && attempts = 1
+    rfPinHw <- 0
+    pollRfkill ()
+    let cachedRfRelOk = rfkill = 0 && rfkillEvents = 1 && attempts = 0
+    // 9. Persistent quarantine while cached rfkill=1 is strictly bounded by maxRecovery=2 in pollRfkill()
+    attempts <- 0
+    resumeFailed <- false
+    activated <- true
+    rfkill <- 1
+    rfPinHw <- 1
+    restartSucceeds <- false
+    mcuQuarantined <- true
+    pollRfkill () // fails -> sets resumeFailed=true, activated=false
+    let rfFailBounded = not activated && resumeFailed && attempts = 1
+    pollRfkill () // must NOT retry
+    let rfNoLoop = attempts = 1
+    restartSucceeds <- true
+    check "mt7922-mcu-quarantine-bounded-recovery" (gatedOk && scanRecOk && rec1Ok && capOk && macFailOk && midRfOk && rfReleaseOk && staleRfOk && cachedRfHeldOk && cachedRfRelOk && rfFailBounded && rfNoLoop)
+        $"gated={gatedOk} scanRec={scanRecOk} rec1={rec1Ok} cap={capOk} macFail={macFailOk} midRf={midRfOk} rfRel={rfReleaseOk} staleRf={staleRfOk} held={cachedRfHeldOk} heldRel={cachedRfRelOk} bounded={rfFailBounded} noLoop={rfNoLoop}"
 
 let private testTcpAdler32OverflowSafeParity () =
     let pat (i: int) = (i ^^^ (i >>> 8)) &&& 255

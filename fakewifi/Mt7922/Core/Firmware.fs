@@ -46,7 +46,7 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     let mutable hifSuspended = false
     let pendingEvents = System.Collections.Generic.Queue<byte[]>()
     let mutable rfSwitchOn = opts.RfkillSwitchOn
-    let mutable failMcuCmd = false
+    let mutable failMcuCmdCount = 0
     let mutable clcCount = 0
     let mutable unknownCmds = 0
     let mutable protocolErrors = 0
@@ -88,9 +88,9 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
             elif c.Cid = Mcu.CMD_EXT_CID then true
             elif c.SetQuery = 1 && payload.Length = 0 then false
             else true
-        if failMcuCmd && state = Running && wantsReply then
-            failMcuCmd <- false
-            log 0 ($"fault-inject: dropping {Mcu.name c} seq {c.Seq} response")
+        if failMcuCmdCount > 0 && state = Running && wantsReply then
+            failMcuCmdCount <- failMcuCmdCount - 1
+            log 0 ($"fault-inject: dropping {Mcu.name c} seq {c.Seq} response ({failMcuCmdCount} remaining)")
         elif c.Uni then
             if c.Option &&& 1 <> 0 then emit (Mcu.uniResult c 0)
         elif c.Cid = Mcu.CMD_EXT_CID then emit (Mcu.event Mcu.EV_EXT c.Seq c.ExtCid 0 payload)   // ext_cid_ack = 1
@@ -287,10 +287,13 @@ type Firmware(opts: MtOptions, clock: IDeviceClock, wfdma: Wfdma, mac: byte[],
     member _.RfSwitchOn
         with get () = rfSwitchOn
         and set v = (rfSwitchOn <- v; onRadioChange ())
-    /// One-shot fault injection: drop the next running-state MCU command response.
+    /// Fault injection: drop the next N running-state MCU command responses.
     member _.FailMcuCmd
-        with get () = failMcuCmd
-        and set v = failMcuCmd <- v
+        with get () = failMcuCmdCount > 0
+        and set v = failMcuCmdCount <- if v then 1 else 0
+    member _.FailMcuCmdCount
+        with get () = failMcuCmdCount
+        and set v = failMcuCmdCount <- max 0 v
 
     /// Emit an event now (+latency) on the current event ring.
     member _.Emit(ev: byte[]) =

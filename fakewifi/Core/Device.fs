@@ -79,13 +79,31 @@ type WifiDevice(opts: WifiOptions, host: IWifiHost, clock: IDeviceClock, qemuMac
         | [| "rfkill"; "on" |] -> trans.SetRfkill true; 0
         | [| "rfkill"; "off" |] -> trans.SetRfkill false; 0
         | [| "fail-scd-remove" |] | [| "fail-scd-remove"; "on" |] ->
-            fw.FailScdRemove <- true
+            fw.FailScdRemoveCount <- 1
             log 0 "fault-inject: armed one-shot SCD_QUEUE_CONFIG remove failure"
             0
         | [| "fail-scd-remove"; "off" |] ->
-            fw.FailScdRemove <- false
+            fw.FailScdRemoveCount <- 0
             log 0 "fault-inject: disarmed SCD_QUEUE_CONFIG remove failure"
             0
+        | [| arg |] when arg.StartsWith("fail-scd-remove:", StringComparison.Ordinal) ->
+            let countStr = arg.Substring("fail-scd-remove:".Length)
+            match Int32.TryParse(countStr, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+            | true, 0 ->
+                fw.FailScdRemoveCount <- 0
+                log 0 "fault-inject: disarmed SCD_QUEUE_CONFIG remove failure"
+                0
+            | true, 1 ->
+                fw.FailScdRemoveCount <- 1
+                log 0 "fault-inject: armed one-shot SCD_QUEUE_CONFIG remove failure"
+                0
+            | true, n when n > 1 ->
+                fw.FailScdRemoveCount <- n
+                log 0 ($"fault-inject: armed {n} SCD_QUEUE_CONFIG remove failures")
+                0
+            | _ ->
+                log 1 ("unknown control command: " + cmd)
+                1
         | [| "status" |] -> log 0 (fw.Trans.Summary()); log 0 (env.Control "aps"); 0
         | a when a.Length >= 1 && (a.[0] = "ap" || a.[0] = "aps") -> log 0 (env.Control(cmd.Trim())); 0
         | _ -> log 1 ("unknown control command: " + cmd); 1

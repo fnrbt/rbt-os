@@ -387,13 +387,31 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
         | [| "rfkill"; "on" |] -> fw.RfSwitchOn <- true; 0
         | [| "rfkill"; "off" |] -> fw.RfSwitchOn <- false; 0
         | [| "fail-mcu-cmd" |] | [| "fail-mcu-cmd"; "on" |] ->
-            fw.FailMcuCmd <- true
+            fw.FailMcuCmdCount <- 1
             log 0 "fault-inject: armed one-shot MCU command failure"
             0
         | [| "fail-mcu-cmd"; "off" |] ->
-            fw.FailMcuCmd <- false
+            fw.FailMcuCmdCount <- 0
             log 0 "fault-inject: disarmed MCU command failure"
             0
+        | [| arg |] when arg.StartsWith("fail-mcu-cmd:", StringComparison.Ordinal) ->
+            let countStr = arg.Substring("fail-mcu-cmd:".Length)
+            match Int32.TryParse(countStr, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+            | true, 0 ->
+                fw.FailMcuCmdCount <- 0
+                log 0 "fault-inject: disarmed MCU command failure"
+                0
+            | true, 1 ->
+                fw.FailMcuCmdCount <- 1
+                log 0 "fault-inject: armed one-shot MCU command failure"
+                0
+            | true, n when n > 1 ->
+                fw.FailMcuCmdCount <- n
+                log 0 ($"fault-inject: armed {n} MCU command failures")
+                0
+            | _ ->
+                log 1 ($"unknown control command '{cmd}'")
+                1
         | [| "status" |] ->
             try log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
             with ex -> log 2 ("status failed: " + ex.ToString()); 1
