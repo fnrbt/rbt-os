@@ -12,10 +12,11 @@ ENTRY(_start)
 
 PHDRS
 {
-    text   PT_LOAD FILEHDR PHDRS FLAGS(5); /* PF_R | PF_X */
-    rodata PT_LOAD FLAGS(4);               /* PF_R */
-    data   PT_LOAD FLAGS(6);               /* PF_R | PF_W */
-    tls    PT_TLS  FLAGS(4);               /* PF_R */
+    text     PT_LOAD FILEHDR PHDRS FLAGS(5); /* PF_R | PF_X */
+    rodata   PT_LOAD FLAGS(4);               /* PF_R */
+    data     PT_LOAD FLAGS(6);               /* PF_R | PF_W */
+    tls      PT_TLS  FLAGS(4);               /* PF_R */
+    eh_frame PT_GNU_EH_FRAME FLAGS(4);       /* PF_R */
 }
 
 SECTIONS
@@ -46,7 +47,7 @@ SECTIONS
 
     .eh_frame_hdr ALIGN(8) : {
         *(.eh_frame_hdr)
-    } :rodata
+    } :rodata :eh_frame
 
     .eh_frame ALIGN(8) : {
         PROVIDE_HIDDEN(__eh_frame_start = .);
