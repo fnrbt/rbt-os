@@ -72,9 +72,10 @@ let mdAuxHdr (req: int) (addr: int) (len: int) =
     mdTx.[2] <- addr &&& 0xFF
     mdTx.[3] <- len - 1
 
-// Retry DEFERs (native 0x20, I2C 0x80) and transport errors like
-// drm_dp_dpcd_access (32 tries).  Returns reply length or -1.
-let mdAuxXfer (port: int) (n: int) =
+// Retry DEFERs (native 0x20, I2C 0x80) and transport/short-ACK errors like
+// drm_dp_dpcd_access (32 tries total, 5 tries for transport/short-ACK errors)
+// via shared IntelScanout.dpAuxClassifyReply.  Returns reply length (>= minRx) or -1.
+let mdAuxXferMin (port: int) (n: int) (minRx: int) =
     let mutable r = -2
     let mutable tries = 0
     while r = -2 && tries < 32 do
@@ -83,9 +84,12 @@ let mdAuxXfer (port: int) (n: int) =
             delayUs 400
             if tries >= 4 then r <- -1
         else
-            let code = mdRx.[0]
-            if code = 0x20 || code = 0x80 then delayUs 500
-            elif code <> 0 then r <- -1
+            let cls = IntelScanout.dpAuxClassifyReply mdRx.[0] len minRx
+            if cls = IntelScanout.dpAuxReplyDefer then delayUs 500
+            elif cls = IntelScanout.dpAuxReplyNackOrErr then r <- -1
+            elif cls = IntelScanout.dpAuxReplyShortAck then
+                delayUs 400
+                if tries >= 4 then r <- -1
             else r <- len
         tries <- tries + 1
     if r < 0 then
@@ -93,10 +97,12 @@ let mdAuxXfer (port: int) (n: int) =
         -1
     else r
 
+let mdAuxXfer (port: int) (n: int) = mdAuxXferMin port n 1
+
 // Native DPCD read of `len` (<= 16) bytes into mdRx[1..]; returns bytes read.
 let mdDpcdRead (port: int) (addr: int) (len: int) =
     mdAuxHdr 9 addr len
-    let r = mdAuxXfer port 4
+    let r = mdAuxXferMin port 4 (len + 1)
     if r < 0 then -1 else r - 1
 
 let mdDpcdRead1 (port: int) (addr: int) =
@@ -147,7 +153,7 @@ let mdAuxEdidBlock (port: int) (slot: int) (block: int) =
     let mutable off = 0
     while ok = 1 && off < 128 do
         mdAuxHdr 5 0x50 16
-        let r = mdAuxXfer port 4
+        let r = mdAuxXferMin port 4 17
         if r <> 17 then ok <- 0
         else
             let mutable i = 0

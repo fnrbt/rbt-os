@@ -5421,6 +5421,262 @@ let checkGen9Wave22 () =
     c1a && c1b && c1c && c1d && c1e && c1f && c1g && c1h && c1i && c1j &&
     c2a && c2b && c2c
 
+// Wave 23:
+//  1. Exhaustive direct check of shared pure IntelScanout.dpAuxClassifyReply
+//     for all 256 reply bytes (0x00..0xFF) plus out-of-range values (-1, 0x100,
+//     0x120, 0x180) across rxLen < minRx, rxLen = minRx, and rxLen > minRx.
+//  2. Mock-AUX parity between real edpAuxXfer (via edpAuxDpcdRead4 /
+//     edpAuxDpcdWrite2) and mirrored intel_dpaux.fs mdAuxRaw / mdAuxXferMin /
+//     mdAuxXfer / mdDpcdRead / mdDpcdWrite (calling real dpAuxClassifyReply):
+//     - Every reply byte 0x00..0xFF for:
+//         a) 1-byte read (minRx=2) with rxLen=1 (short-ACK / DEFER / NACK-or-err)
+//         b) 1-byte read (minRx=2) with rxLen=2 (ACK / DEFER / NACK-or-err)
+//         c) 1-byte write (minRx=1) with rxLen=1 (ACK / DEFER / NACK-or-err)
+//     - DEFER recovery >5 tries (0x20, 0x80, mixed 0x20/0x80) and 32-try cap.
+//     - Multi-byte read short-ACK (rxLen=4, minRx=5) vs full ACK (rxLen=5).
+//     - Transport errors (rxLen=0, rxLen=21, auxTimeout, auxRxErr).
+//     - Exact match on ok, payload, attempts, delay400, delay500, and mdAuxErrors.
+let checkGen9Wave23 () =
+    // 1. Direct dpAuxClassifyReply check.
+    let mutable directOk =
+        dpAuxNativeReplyAck = 0x00 &&
+        dpAuxNativeReplyNack = 0x10 &&
+        dpAuxNativeReplyDefer = 0x20 &&
+        dpAuxI2cReplyAck = 0x00 &&
+        dpAuxI2cReplyNack = 0x40 &&
+        dpAuxI2cReplyDefer = 0x80 &&
+        dpAuxReplyAck <> dpAuxReplyDefer &&
+        dpAuxReplyAck <> dpAuxReplyNackOrErr &&
+        dpAuxReplyAck <> dpAuxReplyShortAck &&
+        dpAuxReplyDefer <> dpAuxReplyNackOrErr &&
+        dpAuxReplyDefer <> dpAuxReplyShortAck &&
+        dpAuxReplyNackOrErr <> dpAuxReplyShortAck
+    for code = 0 to 255 do
+        for minRx in [1; 2; 5; 17] do
+            for rxLen in [1; minRx - 1; minRx; minRx + 1] do
+                if rxLen >= 1 then
+                    let expected =
+                        if code = 0x20 || code = 0x80 then dpAuxReplyDefer
+                        elif code <> 0x00 then dpAuxReplyNackOrErr
+                        elif rxLen < minRx then dpAuxReplyShortAck
+                        else dpAuxReplyAck
+                    if dpAuxClassifyReply code rxLen minRx <> expected then
+                        directOk <- false
+    for bad in [-1; -0x20; 0x100; 0x120; 0x180] do
+        if dpAuxClassifyReply bad 2 2 <> dpAuxReplyNackOrErr then directOk <- false
+        if dpAuxClassifyReply bad 1 2 <> dpAuxReplyNackOrErr then directOk <- false
+
+    // 2. Shared mock AUX controller.
+    let mutable activePort = 0
+    let mutable auxCtlReg = 0
+    let mutable attempts = 0
+    let mutable delay400 = 0
+    let mutable delay500 = 0
+    let mutable mdAuxErrors = 0
+    let txBuf = Array.zeroCreate<byte> 20
+    let pendingReply = Array.zeroCreate<byte> 20
+    let mdTx = Array.zeroCreate<int> 20
+    let mdRx = Array.zeroCreate<int> 20
+    let mutable responder : unit -> unit = fun () -> ()
+    let auxCtlOf port = 0x64010 + port * 0x100
+    let auxDataOf port = 0x64014 + port * 0x100
+    let reset port fn =
+        activePort <- port
+        auxCtlReg <- 0
+        attempts <- 0
+        delay400 <- 0
+        delay500 <- 0
+        for i = 0 to 19 do
+            txBuf.[i] <- 0uy
+            pendingReply.[i] <- 0uy
+            mdTx.[i] <- 0
+            mdRx.[i] <- 0
+        responder <- fn
+    let dDelay us =
+        if us = 400 then delay400 <- delay400 + 1
+        elif us = 500 then delay500 <- delay500 + 1
+    let dRead r =
+        let ctl = auxCtlOf activePort
+        let data = auxDataOf activePort
+        if r = ctl then auxCtlReg
+        elif r >= data && r < data + 20 then
+            let off = r - data
+            (int pendingReply.[off] <<< 24) ||| (int pendingReply.[off + 1] <<< 16) |||
+            (int pendingReply.[off + 2] <<< 8) ||| int pendingReply.[off + 3]
+        else 0
+    let dWrite r v =
+        let ctl = auxCtlOf activePort
+        let data = auxDataOf activePort
+        if r >= data && r < data + 20 then
+            let off = r - data
+            txBuf.[off] <- byte ((v >>> 24) &&& 0xFF)
+            txBuf.[off + 1] <- byte ((v >>> 16) &&& 0xFF)
+            txBuf.[off + 2] <- byte ((v >>> 8) &&& 0xFF)
+            txBuf.[off + 3] <- byte (v &&& 0xFF)
+        elif r = ctl then
+            if (v &&& 0x80000000) = 0 then auxCtlReg <- 0
+            else
+                attempts <- attempts + 1
+                for i = 0 to 19 do pendingReply.[i] <- 0uy
+                responder ()
+    let setStatusReply stFlags len code b0 =
+        pendingReply.[0] <- byte code
+        if len >= 2 then pendingReply.[1] <- byte b0
+        auxCtlReg <- stFlags ||| ((len &&& 0x1F) <<< 20)
+    let setReply len code b0 = setStatusReply 0x40000000 len code b0
+
+    // Mirror of os/intel_dpaux.fs (mdAuxRaw / mdAuxXferMin / mdAuxXfer / mdDpcdRead / mdDpcdWrite).
+    let auxSendBusy = 1 <<< 31
+    let auxDone = 1 <<< 30
+    let auxTimeout = 1 <<< 28
+    let auxRxError = 1 <<< 25
+    let mdAuxCtlVal n =
+        auxSendBusy ||| auxDone ||| auxTimeout ||| (3 <<< 26) ||| auxRxError
+        ||| (n <<< 20) ||| ((18 - 1) <<< 5) ||| (32 - 1)
+    let mdAuxRaw port n =
+        let ctl = auxCtlOf port
+        if (dRead ctl) &&& auxSendBusy <> 0 then -1
+        else
+            for w = 0 to 4 do
+                let mutable v = 0
+                for b = 0 to 3 do
+                    let k = w * 4 + b
+                    let by = if k < n then mdTx.[k] &&& 0xFF else 0
+                    v <- v ||| (by <<< (24 - 8 * b))
+                dWrite (auxDataOf port + w * 4) v
+            dWrite ctl (mdAuxCtlVal n)
+            let mutable polls = 0
+            let mutable st = dRead ctl
+            while st <> -1 && (st &&& auxSendBusy) <> 0 && polls < 1000 do
+                dDelay 10
+                st <- dRead ctl
+                polls <- polls + 1
+            if st = -1 || (st &&& auxSendBusy) <> 0 then -1
+            else
+                dWrite ctl st
+                let len = (st >>> 20) &&& 0x1F
+                if (st &&& (auxDone ||| auxTimeout ||| auxRxError)) <> auxDone || len < 1 || len > 20 then -1
+                else
+                    for i = 0 to len - 1 do
+                        let v = dRead (auxDataOf port + (i / 4) * 4)
+                        mdRx.[i] <- (v >>> (24 - 8 * (i % 4))) &&& 0xFF
+                    len
+    let mdAuxHdr req addr len =
+        mdTx.[0] <- (req <<< 4) ||| ((addr >>> 16) &&& 0xF)
+        mdTx.[1] <- (addr >>> 8) &&& 0xFF
+        mdTx.[2] <- addr &&& 0xFF
+        mdTx.[3] <- len - 1
+    let mdAuxXferMin port n minRx =
+        let mutable r = -2
+        let mutable tries = 0
+        while r = -2 && tries < 32 do
+            let len = mdAuxRaw port n
+            if len < 0 then
+                dDelay 400
+                if tries >= 4 then r <- -1
+            else
+                let cls = dpAuxClassifyReply mdRx.[0] len minRx
+                if cls = dpAuxReplyDefer then dDelay 500
+                elif cls = dpAuxReplyNackOrErr then r <- -1
+                elif cls = dpAuxReplyShortAck then
+                    dDelay 400
+                    if tries >= 4 then r <- -1
+                else r <- len
+            tries <- tries + 1
+        if r < 0 then
+            mdAuxErrors <- mdAuxErrors + 1
+            -1
+        else r
+    let mdAuxXfer port n = mdAuxXferMin port n 1
+    let mdDpcdRead port addr len =
+        mdAuxHdr 9 addr len
+        let r = mdAuxXferMin port 4 (len + 1)
+        if r < 0 then -1 else r - 1
+    let mdDpcdWrite1 port addr v =
+        mdAuxHdr 8 addr 1
+        mdTx.[4] <- v
+        let r = mdAuxXfer port 5
+        if r < 0 then -1 else 1
+
+    let checkParityRead port reqLen fn =
+        reset port fn
+        let struct (eOk, eB0, _, _, _) = edpAuxDpcdRead4 port 0x721 reqLen dRead dWrite dDelay
+        let eAtt, e400, e500 = attempts, delay400, delay500
+        let errBefore = mdAuxErrors
+        reset port fn
+        let mN = mdDpcdRead port 0x721 reqLen
+        let mOk = mN >= reqLen
+        let mB0 = if mOk then mdRx.[1] else -1
+        let mAtt, m400, m500 = attempts, delay400, delay500
+        let errDelta = mdAuxErrors - errBefore
+        let expectedErr = if eOk then 0 else 1
+        eOk = mOk &&
+        (if eOk then eB0 = mB0 else mN = -1) &&
+        eAtt = mAtt && e400 = m400 && e500 = m500 &&
+        errDelta = expectedErr
+
+    let checkParityWrite port fn =
+        reset port fn
+        let eOk = edpAuxDpcdWrite2 port 0x721 0x0A 0 1 dRead dWrite dDelay
+        let eAtt, e400, e500 = attempts, delay400, delay500
+        let errBefore = mdAuxErrors
+        reset port fn
+        let mOk = mdDpcdWrite1 port 0x721 0x0A = 1
+        let mAtt, m400, m500 = attempts, delay400, delay500
+        let errDelta = mdAuxErrors - errBefore
+        let expectedErr = if eOk then 0 else 1
+        eOk = mOk && eAtt = mAtt && e400 = m400 && e500 = m500 && errDelta = expectedErr
+
+    // 2a-c. Exhaustive 0x00..0xFF reply-byte parity across edpAuxXfer and mdAuxXferMin.
+    let mutable byteParityOk = true
+    for code = 0 to 255 do
+        let pRd1 = checkParityRead 0 1 (fun () -> setReply 1 code 0x5A)
+        let pRd2 = checkParityRead 0 1 (fun () -> setReply 2 code 0x5A)
+        let pWr1 = checkParityWrite 0 (fun () -> setReply 1 code 0)
+        // Verify exact attempt/delay semantics for key categories.
+        let semOk =
+            if code = 0x20 || code = 0x80 then
+                attempts = 32 && delay500 = 32 && delay400 = 0
+            elif code = 0x00 then
+                attempts = 1 && delay500 = 0 && delay400 = 0
+            else
+                attempts = 1 && delay500 = 0 && delay400 = 0
+        if not (pRd1 && pRd2 && pWr1 && semOk) then
+            byteParityOk <- false
+
+    // 2d. Multi-try DEFER recovery (native 0x20, I2C 0x80, mixed 0x20/0x80 >5 tries).
+    let d1 = checkParityRead 0 1 (fun () ->
+        if attempts <= 2 then setReply 1 0x20 0 else setReply 2 0x00 0x5A)
+    let d2 = checkParityRead 0 1 (fun () ->
+        if attempts <= 6 then setReply 1 0x20 0 else setReply 2 0x00 0x3C)
+    let d3 = checkParityRead 1 1 (fun () ->
+        if attempts <= 6 then setReply 1 0x80 0 else setReply 2 0x00 0xA5)
+    let d4 = checkParityRead 0 1 (fun () ->
+        if attempts <= 7 then
+            setReply 1 (if attempts % 2 = 0 then 0x80 else 0x20) 0
+        else setReply 2 0x00 0x7E)
+    let deferRecOk = d1 && d2 && d3 && d4
+
+    // 2e. Multi-byte short-ACK (rxLen=4 with minRx=5) vs full ACK (rxLen=5).
+    let s1 = checkParityRead 0 4 (fun () -> setReply 4 0x00 0x11)
+    let s1Cnt = attempts = 5 && delay400 = 5 && delay500 = 0
+    let s2 = checkParityRead 0 4 (fun () -> setReply 5 0x00 0x22)
+    let s2Cnt = attempts = 1 && delay400 = 0 && delay500 = 0
+    let shortOk = s1 && s1Cnt && s2 && s2Cnt
+
+    // 2f. Transport errors (rxLen=0, rxLen=21, auxTimeout, auxRxErr).
+    let t1 = checkParityRead 0 1 (fun () -> setReply 0 0x00 0)
+    let t1Cnt = attempts = 5 && delay400 = 5 && delay500 = 0
+    let t2 = checkParityRead 0 1 (fun () -> setReply 21 0x00 0)
+    let t2Cnt = attempts = 5 && delay400 = 5 && delay500 = 0
+    let t3 = checkParityRead 0 1 (fun () -> setStatusReply 0x50000000 2 0x00 0)
+    let t3Cnt = attempts = 5 && delay400 = 5 && delay500 = 0
+    let t4 = checkParityRead 0 1 (fun () -> setStatusReply 0x42000000 2 0x00 0)
+    let t4Cnt = attempts = 5 && delay400 = 5 && delay500 = 0
+    let xportOk = t1 && t1Cnt && t2 && t2Cnt && t3 && t3Cnt && t4 && t4Cnt
+
+    directOk && byteParityOk && deferRecOk && shortOk && xportOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -5484,4 +5740,5 @@ let main () =
     if result = 42 && not (checkGen9Wave20 ()) then result <- 580
     if result = 42 && not (checkGen9Wave21 ()) then result <- 590
     if result = 42 && not (checkGen9Wave22 ()) then result <- 600
+    if result = 42 && not (checkGen9Wave23 ()) then result <- 610
     result
