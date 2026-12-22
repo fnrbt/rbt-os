@@ -231,10 +231,14 @@ let mdSklInfo =
 
 let mdPlatforms : DispInfo[] = [| mdAdlsInfo; mdAdlpInfo; mdDg2Info; mdTglUyInfo; mdTglHInfo; mdSklInfo |]
 
-let mdI () = mdPlatforms.[mdPlatIdx]
+let mdI () =
+    if mdPlatIdx >= 0 && mdPlatIdx < mdPlatforms.Length then mdPlatforms.[mdPlatIdx]
+    else mdPlatforms.[0]
 let mdHas (f: int) = if ((mdI ()).Feat &&& f) <> 0 then 1 else 0
 let mdPt (s: int) = (mdI ()).Ports.[s]
-let mdPhyType (s: int) = (mdPt s).PhyType
+let mdPhyType (s: int) =
+    let ports = (mdI ()).Ports
+    if s >= 0 && s < ports.Length then ports.[s].PhyType else 0
 
 // Power-well layout queries.
 let mdPipeAInPg1 () = if (mdI ()).PowerWells = pwTgl || (mdI ()).PowerWells = pwSkl then 1 else 0

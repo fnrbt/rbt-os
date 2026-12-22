@@ -39,6 +39,8 @@ let generation (did: int) =
 // Only adopt an already latched linear XRGB8888 surface. Do not change
 // power wells, clocks, GGTT entries, panel timing, or firmware fences.
 let readPlane did gen pipe apertureBytes (read: int -> int) =
+    if pipe < 0 || pipe > 3 || gen <= 0 || apertureBytes <= 0L then None
+    else
     let delta = pipe * 0x1000
     let ctl = read (0x70180 + delta)
     let legacy = gen < 9
@@ -52,15 +54,17 @@ let readPlane did gen pipe apertureBytes (read: int -> int) =
     else
         let offsetReg = if gen <= 6 || (gen = 7 && did < 0x0200) then 0x70184 else 0x701A4
         let size = read ((if legacy then 0x6001C else 0x70190) + delta)
-        let w = (if legacy then (size >>> 16) &&& 0x1FFF else size &&& 0xFFFF) + 1
-        let h = (if legacy then size &&& 0x1FFF else (size >>> 16) &&& 0xFFFF) + 1
         let stride = read (0x70188 + delta)
-        let pitch = if legacy then stride &&& ~~~63 else (stride &&& 0xFFF) * 64
-        let surface = read (0x7019C + delta) &&& ~~~4095
-        if w < 320 || h < 200 || w > 8192 || h > 8192 || pitch < w * 4 || pitch > 32768 ||
-           surface < 0 || int64 surface + int64 pitch * int64 h > apertureBytes ||
-           read (offsetReg + delta) <> 0 || read (0x701AC + delta) &&& ~~~4095 <> surface then None
-        else Some (struct (surface, w, h, pitch))
+        if size = -1 || stride = -1 then None
+        else
+            let w = (if legacy then (size >>> 16) &&& 0x1FFF else size &&& 0xFFFF) + 1
+            let h = (if legacy then size &&& 0x1FFF else (size >>> 16) &&& 0xFFFF) + 1
+            let pitch = if legacy then stride &&& ~~~63 else (stride &&& 0xFFF) * 64
+            let surface = read (0x7019C + delta) &&& ~~~4095
+            if w < 320 || h < 200 || w > 8192 || h > 8192 || pitch < w * 4 || pitch > 32768 ||
+               surface < 0 || int64 surface + int64 pitch * int64 h > apertureBytes ||
+               read (offsetReg + delta) <> 0 || read (0x701AC + delta) &&& ~~~4095 <> surface then None
+            else Some (struct (surface, w, h, pitch))
 
 // i915 soc/intel_pch.h + lpt_setup_backlight. Only these matched pairs
 // have the DDI/PPS + packed period/duty layout. IVB has no DDI, BXT/GLK
@@ -103,6 +107,8 @@ let private normalDp port width (read: int -> int) =
 
 // Pre-TGL DDI port selector is NOT the transcoder clock selector.
 let externalRoute pipe (read: int -> int) =
+    if pipe < 0 || pipe > 2 then None
+    else
     let delta = pipe * 0x1000
     let trans = read (0x70008 + delta)
     if trans = -1 || trans &&& 0xC0000000 <> 0xC0000000 then None
@@ -249,10 +255,13 @@ let setPchPanel panel pct read (write: int -> int -> unit) (delay: int -> unit) 
 // fits, reducing the fixed data N from 2^27 to 24 bits always takes four
 // shifts. Integer truncation commutes with these shifts.
 let dpMnBpc (clock: int) (rate: int) (lanes: int) (bpc: int) =
-    let bpp = bpc * 3
-    let dataM = int (int64 clock * int64 bpp * 0x800000L / int64 (rate * lanes * 8))
-    let linkM = int (int64 clock * 0x80000L / int64 rate)
-    struct ((63 <<< 25) ||| dataM, 0x800000, linkM, 0x80000)
+    if clock <= 0 || rate <= 0 || lanes <= 0 || bpc <= 0 then struct (0, 0, 0, 0)
+    else
+        let bpp = int64 bpc * 3L
+        let dataDenom = int64 rate * int64 lanes * 8L
+        let dataM = int (int64 clock * bpp * 0x800000L / dataDenom)
+        let linkM = int (int64 clock * 0x80000L / int64 rate)
+        struct ((63 <<< 25) ||| dataM, 0x800000, linkM, 0x80000)
 
 let dpMn24 (clock: int) (rate: int) (lanes: int) = dpMnBpc clock rate lanes 8
 
@@ -433,20 +442,20 @@ let sklDdbAlloc pipe activeMask w0 w1 w2 =
         let w = wp pipe
         if w <= 0 then struct (0, 0)
         else
-            let mutable total = 0
-            let mutable prefix = 0
+            let mutable total = 0L
+            let mutable prefix = 0L
             let mutable valid = true
             for q = 0 to 2 do
                 if (mask &&& (1 <<< q)) <> 0 then
                     let wq = wp q
                     if wq <= 0 then valid <- false
                     else
-                        total <- total + wq
-                        if q < pipe then prefix <- prefix + wq
-            if not valid || total <= 0 then struct (0, 0)
+                        total <- total + int64 wq
+                        if q < pipe then prefix <- prefix + int64 wq
+            if not valid || total <= 0L then struct (0, 0)
             else
-                let startBlk = int (int64 sklDdbSize * int64 prefix / int64 total)
-                let endBlk = int (int64 sklDdbSize * int64 (prefix + w) / int64 total)
+                let startBlk = int (int64 sklDdbSize * prefix / total)
+                let endBlk = int (int64 sklDdbSize * (prefix + int64 w) / total)
                 struct (startBlk, endBlk)
 
 // Multi-pipe 892-block DDB partitioner with 4-block alignment and reserved
@@ -993,15 +1002,16 @@ let backlightCtlVal activeLow enable =
 let vbtValidPanelType panelType = panelType >= 0 && panelType < 16
 
 let vbtBlcEntryOffset blockSize entrySize panelType =
-    if vbtValidPanelType panelType && entrySize >= 3 && blockSize >= 1 + 16 * entrySize then
-        let off = 1 + panelType * entrySize
-        if off + 3 <= blockSize then off else -1
+    if vbtValidPanelType panelType && entrySize >= 3 && blockSize >= 0 &&
+       int64 blockSize >= 1L + 16L * int64 entrySize then
+        let off = 1L + int64 panelType * int64 entrySize
+        if off + 3L <= int64 blockSize then int off else -1
     else -1
 
 let vbtBlcControlOffset bdbVersion blockSize entrySize panelType =
-    if bdbVersion >= 191 && vbtValidPanelType panelType && entrySize >= 3 then
-        let off = 1 + 16 * entrySize + 16 + panelType
-        if off < blockSize then off else -1
+    if bdbVersion >= 191 && vbtValidPanelType panelType && entrySize >= 3 && blockSize >= 0 then
+        let off = 1L + 16L * int64 entrySize + 16L + int64 panelType
+        if off < int64 blockSize then int off else -1
     else -1
 
 let vbtDecodeBlcEntry byte0 pwmFreqHz =
@@ -1557,7 +1567,7 @@ let audioWellReady pwrCtl2 powerWells =
 //   delta = 0: endpoint disconnect reset (0).
 let audioPowerRefNext curRefs delta =
     if delta = 0 then 0
-    elif delta > 0 then curRefs + 1
+    elif delta > 0 then (if curRefs > 0 then curRefs + 1 else 1)
     elif curRefs > 0 then curRefs - 1
     else 0
 
@@ -2005,7 +2015,7 @@ let sklDdiBufTransSetSignalLevels port sku kind lanes level boostOverride
 let sklWmBlocks width pixelClkKHz latencyUs =
     if width <= 0 then 0
     else
-        let blocksPerLine = (width * 4 + 511) / 512
+        let blocksPerLine = int ((int64 width * 4L + 511L) / 512L)
         let baseBlocks = blocksPerLine + 1
         if latencyUs <= 0 || pixelClkKHz <= 0 then baseBlocks
         else
@@ -2019,21 +2029,25 @@ let sklWmEncode enable resLines resBlocks allocBlocks =
 // i915 skl_ddi_get_pll / skl_ddi_lcpll_get_freq. Never change a DPLL:
 // DPLL0 also feeds CDCLK. Return the DP symbol clock, not the VCO rate.
 let sklDpClock port (read: int -> int) =
-    let mux = read 0x6C05C
-    let pll = (mux >>> (port * 3 + 1)) &&& 3
-    let locks = read 0x6C060
-    let ctrl = (read 0x6C058 >>> (pll * 6)) &&& 63
-    if mux &&& (1 <<< (15 + port)) <> 0 || mux &&& (1 <<< (port * 3)) = 0 ||
-       locks = -1 || locks &&& (1 <<< (pll * 8)) = 0 || ctrl &&& 33 <> 1 then 0
+    if port < 0 || port > 4 then 0
     else
-        match (ctrl >>> 1) &&& 7 with
-        | 0 -> 540000
-        | 1 -> 270000
-        | 2 -> 162000
-        | 3 -> 324000
-        | 4 -> 216000
-        | 5 -> 432000
-        | _ -> 0
+    let mux = read 0x6C05C
+    if mux = -1 || mux &&& (1 <<< (15 + port)) <> 0 || mux &&& (1 <<< (port * 3)) = 0 then 0
+    else
+        let pll = (mux >>> (port * 3 + 1)) &&& 3
+        let locks = read 0x6C060
+        let ctrlRaw = read 0x6C058
+        let ctrl = (ctrlRaw >>> (pll * 6)) &&& 63
+        if locks = -1 || ctrlRaw = -1 || locks &&& (1 <<< (pll * 8)) = 0 || ctrl &&& 33 <> 1 then 0
+        else
+            match (ctrl >>> 1) &&& 7 with
+            | 0 -> 540000
+            | 1 -> 270000
+            | 2 -> 162000
+            | 3 -> 324000
+            | 4 -> 216000
+            | 5 -> 432000
+            | _ -> 0
 
 type SklLink = { Port: int; Rate: int; Lanes: int; Enhanced: bool }
 
@@ -2081,8 +2095,11 @@ let sklIdleLink (read: int -> int) =
                     hpd >= 0 && hpd &&& (1 <<< (port - 1)) <> 0
             if not connected || rate = 0 || not (normalDp port width read) then None
             else
-                Some { Port = port; Rate = rate; Lanes = 1 + (width >>> 1)
-                       Enhanced = read (0x64040 + port * 256) &&& (1 <<< 18) <> 0 }
+                let tpCtl = read (0x64040 + port * 256)
+                if tpCtl = -1 then None
+                else
+                    Some { Port = port; Rate = rate; Lanes = 1 + (width >>> 1)
+                           Enhanced = tpCtl &&& (1 <<< 18) <> 0 }
 
 // DP_LANE0_1_STATUS, DP_LANE2_3_STATUS, DP_LANE_ALIGN_STATUS_UPDATED.
 // A connected sink or a source in NORMAL mode alone is insufficient.
@@ -2148,8 +2165,9 @@ let startSklPipeBpc (link: SklLink) (m: SklTiming) bpc dither surface pitch (ape
     else
     let ddb = read 0x7027C
     let wm = read 0x70240
-    let blocks = (ddb >>> 16) - (ddb &&& 65535) + 1
-    if (ddb >>> 16) >= sklDdbSize || blocks < (m.Width + 127) / 128 + 1 ||
+    let ddbEnd = (ddb >>> 16) &&& 0xFFFF
+    let blocks = ddbEnd - (ddb &&& 65535) + 1
+    if ddb = -1 || wm = -1 || ddbEnd >= sklDdbSize || blocks < (m.Width + 127) / 128 + 1 ||
        wm >= 0 || wm &&& 0xFFF < (m.Width + 127) / 128 || wm &&& 0xFFF >= blocks ||
        read 0x68180 < 0 || read 0x68280 < 0 then false
     else

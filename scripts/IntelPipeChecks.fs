@@ -7398,6 +7398,150 @@ let checkGen9Wave28 () =
     waitOk && rmwOk && pcodeOk && wellBoundsOk && phyOk &&
     cdclkDbufOk && audioCtaOk && audioGuardsOk && modesetOk
 
+// Wave 29: intel_scanout and intel_platforms bounds, div-by-zero, overflow, and MMIO -1 guards.
+let checkGen9Wave29 () =
+    // 1. readPlane rejects out-of-range pipe/gen/aperture without touching MMIO, and rejects size/stride = -1.
+    let mutable rpReads = 0
+    let rpReadCounting r = rpReads <- rpReads + 1; r
+    let rpBoundsOk =
+        readPlane 0x5916 9 -1 0x10000000L rpReadCounting = None &&
+        readPlane 0x5916 9 4 0x10000000L rpReadCounting = None &&
+        readPlane 0x5916 0 0 0x10000000L rpReadCounting = None &&
+        readPlane 0x5916 9 0 0L rpReadCounting = None &&
+        rpReads = 0
+    let rpBase = function
+        | 0x70180 -> 0x84000000
+        | 0x70190 -> (1079 <<< 16) ||| 1919
+        | 0x70188 -> 120
+        | 0x7019C | 0x701AC -> 0x01000000
+        | 0x701A4 -> 0
+        | _ -> 0
+    let rpMmioOk =
+        readPlane 0x5916 9 0 0x10000000L rpBase = Some (struct (0x01000000, 1920, 1080, 7680)) &&
+        readPlane 0x5916 9 0 0x10000000L (fun r -> if r = 0x70190 then -1 else rpBase r) = None &&
+        readPlane 0x5916 9 0 0x10000000L (fun r -> if r = 0x70188 then -1 else rpBase r) = None
+
+    // 2. externalRoute rejects pipe < 0 or pipe > 2 with zero MMIO reads.
+    let mutable erReads = 0
+    let erRead r = erReads <- erReads + 1; r
+    let erOk =
+        externalRoute -1 erRead = None &&
+        externalRoute 3 erRead = None &&
+        erReads = 0
+
+    // 3. dpMnBpc fails closed on non-positive clock/rate/lanes/bpc (no div-by-zero) and avoids 32-bit denom overflow.
+    let mnOk =
+        dpMnBpc 0 270000 2 8 = struct (0, 0, 0, 0) &&
+        dpMnBpc 148500 0 2 8 = struct (0, 0, 0, 0) &&
+        dpMnBpc 148500 270000 0 8 = struct (0, 0, 0, 0) &&
+        dpMnBpc 148500 270000 2 0 = struct (0, 0, 0, 0) &&
+        dpMnBpc -148500 270000 2 8 = struct (0, 0, 0, 0) &&
+        dpMnBpc 148500 270000 2 -6 = struct (0, 0, 0, 0) &&
+        (let struct (dm, dn, lm, ln) = dpMnBpc 148500 0x10000000 4 8
+         dn = 0x800000 && ln = 0x80000 && dm = ((63 <<< 25) ||| 3480) && lm = 290)
+
+    // 4. sklDdbAlloc avoids 32-bit overflow when summing large widths.
+    let ddbAllocOk =
+        let struct (s0, e0) = sklDdbAlloc 0 3 0x40000000 0x40000000 0
+        let struct (s1, e1) = sklDdbAlloc 1 3 0x40000000 0x40000000 0
+        s0 = 0 && e0 = 446 && s1 = 446 && e1 = 892
+
+    // 5. vbtBlcEntryOffset / vbtBlcControlOffset reject negative blockSize and huge overflowing entrySize.
+    let vbtOffOk =
+        vbtBlcEntryOffset -1 3 0 = -1 &&
+        vbtBlcEntryOffset 100 0x10000000 0 = -1 &&
+        vbtBlcEntryOffset 100 3 0 = 1 &&
+        vbtBlcControlOffset 200 -1 3 0 = -1 &&
+        vbtBlcControlOffset 200 100 0x10000000 0 = -1 &&
+        vbtBlcControlOffset 200 100 3 0 = 65
+
+    // 6. audioPowerRefNext clamps corrupt negative refcount on increment.
+    let refOk =
+        audioPowerRefNext -3 1 = 1 &&
+        audioPowerRefNext 0 1 = 1 &&
+        audioPowerRefNext 2 1 = 3 &&
+        audioPowerRefNext 0 -1 = 0 &&
+        audioPowerRefNext 5 0 = 0
+
+    // 7. sklWmBlocks avoids 32-bit overflow for huge widths (stays positive).
+    let wmOverflowOk =
+        sklWmBlocks 1920 148500 0 = 16 &&
+        sklWmBlocks 0x20000000 148500 0 = 4194305
+
+    // 8. sklDpClock rejects out-of-range ports and MMIO -1 without spurious reads.
+    let mutable dcReads = 0
+    let dcRead r = dcReads <- dcReads + 1; r
+    let dcOk =
+        sklDpClock -1 dcRead = 0 &&
+        sklDpClock 5 dcRead = 0 &&
+        dcReads = 0 &&
+        sklDpClock 0 (fun r -> dcReads <- dcReads + 1; if r = 0x6C05C then -1 else 1) = 0 &&
+        dcReads = 1 &&
+        sklDpClock 0 (function 0x6C05C -> 1 | 0x6C060 -> 1 | 0x6C058 -> -1 | _ -> 0) = 0 &&
+        sklDpClock 0 (function 0x6C05C -> 1 | 0x6C060 -> 1 | 0x6C058 -> 3 | _ -> 0) = 270000
+
+    // 9. sklIdleLink returns None if the trailing DP_TP_CTL read returns -1 (instead of reporting Enhanced = true).
+    let mutable tpCtlReads = 0
+    let idleRead (failLastTpCtl: bool) r =
+        match r with
+        | 0x45404 -> 0x50000001 ||| 4
+        | 0x45008 | 0x46010 -> 0xC0000000
+        | 0x6C058 -> 3 // DPLL0 270 MHz, no SSC
+        | 0x6C05C -> 1
+        | 0x6C060 -> 1
+        | 0x6F800 | 0x6F900 | 0x7F008 | 0x6F400 | 0x64400 -> 0
+        | 0x70008 | 0x60400 | 0x70080 | 0x71008 | 0x61400 | 0x71080 | 0x72008 | 0x62400 | 0x72080 -> 0
+        | 0x64000 -> 0x80000002 // port A, 2 lanes
+        | 0x64040 ->
+            tpCtlReads <- tpCtlReads + 1
+            if failLastTpCtl && tpCtlReads = 2 then -1 else 0x80000300 ||| (1 <<< 18)
+        | 0xC7204 -> 5
+        | 0xC7200 -> 0x80000008
+        | _ -> 0
+    let idleOk =
+        (tpCtlReads <- 0; sklIdleLink (idleRead true) = None) &&
+        (tpCtlReads <- 0;
+         match sklIdleLink (idleRead false) with
+         | Some l -> l.Port = 0 && l.Rate = 270000 && l.Lanes = 2 && l.Enhanced
+         | None -> false)
+
+    // 10. startSklPipeBpc rejects ddb = -1, wm = -1, and high-bit-set ddb (0x80000000) cleanly.
+    let linkA = { Port = 0; Rate = 270000; Lanes = 2; Enhanced = true }
+    let timing =
+        { Clock = 148500; Width = 1920; HStart = 2008; HEnd = 2052; HTotal = 2200
+          Height = 1080; VStart = 1084; VEnd = 1089; VTotal = 1125; Flags = 0 }
+    let spBase ddb wm r =
+        match r with
+        | 0x45404 -> 0x50000001 ||| 4
+        | 0x45008 | 0x46010 -> 0xC0000000
+        | 0x6C058 -> 3
+        | 0x6C05C -> 1
+        | 0x6C060 -> 1
+        | 0x64000 -> 0x80000002
+        | 0x64040 -> 0x80000300 ||| (1 <<< 18)
+        | 0xC7204 -> 5
+        | 0xC7200 -> 0x80000008
+        | 0x7027C -> ddb
+        | 0x70240 -> wm
+        | _ -> 0
+    let mutable spWrites = 0
+    let spWrite _ _ = spWrites <- spWrites + 1
+    let spOk =
+        not (startSklPipeBpc linkA timing 8 false 0x100000 7680 0x10000000L (spBase -1 0x80000020) spWrite (fun _ -> ())) &&
+        not (startSklPipeBpc linkA timing 8 false 0x100000 7680 0x10000000L (spBase (891 <<< 16) -1) spWrite (fun _ -> ())) &&
+        not (startSklPipeBpc linkA timing 8 false 0x100000 7680 0x10000000L (spBase 0x80000000 0x80000020) spWrite (fun _ -> ())) &&
+        spWrites = 0
+
+    // 11. intel_platforms mdI / mdPhyType bounds mirrors.
+    let mdISim count idx = if idx >= 0 && idx < count then idx else 0
+    let mdPhyTypeSim (types: int[]) s = if s >= 0 && s < types.Length then types.[s] else 0
+    let platOk =
+        mdISim 6 -1 = 0 && mdISim 6 6 = 0 && mdISim 6 5 = 5 &&
+        mdPhyTypeSim [| 1; 2 |] -1 = 0 && mdPhyTypeSim [| 1; 2 |] 2 = 0 && mdPhyTypeSim [| 1; 2 |] 1 = 2
+
+    rpBoundsOk && rpMmioOk && erOk && mnOk && ddbAllocOk && vbtOffOk &&
+    refOk && wmOverflowOk && dcOk && idleOk && spOk && platOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -7467,4 +7611,5 @@ let main () =
     if result = 42 && not (checkGen9Wave26 ()) then result <- 640
     if result = 42 && not (checkGen9Wave27 ()) then result <- 650
     if result = 42 && not (checkGen9Wave28 ()) then result <- 660
+    if result = 42 && not (checkGen9Wave29 ()) then result <- 670
     result
