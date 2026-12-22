@@ -1798,6 +1798,260 @@ let testNavi22EnginesOption () =
         (not cold.Navi22Engines && active.Navi22Engines && apuRejected)
         $"cold={cold.Navi22Engines} active={active.Navi22Engines} apuRej={apuRejected}"
 
+let testNavi22IhRing1RetryFault () =
+    let _, dev, mem, gcOff, _, ossOff, _, set, _, _, _, readIv, _ = makeNavi22TestEnv ()
+    let ring0 = 0x0B00_0000UL
+    let ring1 = 0x0B01_0000UL
+    let cntlNoWb = 1u ||| (8u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17) // 1024B
+    set (ossOff (Navi22Regs.IH_VMID_0_LUT + 3)) 0x3333u
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ring0 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ring0 >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL) cntlNoWb
+    set (ossOff Navi22Regs.IH_RB_BASE_RING1) (uint32 (ring1 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI_RING1) (uint32 (ring1 >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) cntlNoWb
+
+    // Case A: CNTL=0 (no retry mode) -> ring 0.
+    let vaA = 0x0003_1111_0000UL
+    dev.TranslateVmid(3, vaA, true) |> ignore
+    let hA, _, pA, d0A, d1A, _ = readIv ring0 0
+    let caseAOk =
+        dev.IhRingPosted 0 = 1L && dev.IhRingPosted 1 = 0L &&
+        (hA &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_UTCL2 &&
+        pA = 0x3333u && (uint64 d0A ||| (uint64 d1A <<< 32)) = (vaA >>> 12)
+
+    // Case B: CRASH_ON_RETRY_FAULT (bit 31) set -> ring 0.
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) (Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_CRASH_ON_RETRY ||| Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK ||| 1u)
+    let vaB = 0x0003_2222_0000UL
+    dev.TranslateVmid(3, vaB, false) |> ignore
+    let caseBOk = dev.IhRingPosted 0 = 2L && dev.IhRingPosted 1 = 0L
+
+    // Case C: Retry mode via GCVM_L2_PROTECTION_FAULT_CNTL (enable default bits, CRASH_ON_RETRY=0) -> ring 1 write fault.
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) (Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK ||| 1u)
+    let vaC = 0x0003_3333_0000UL
+    dev.TranslateVmid(3, vaC, true) |> ignore
+    let hC, _, pC, d0C, d1C, d2C = readIv ring1 0
+    let caseCOk =
+        dev.IhRingPosted 0 = 2L && dev.IhRingPosted 1 = 1L &&
+        (hC &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_UTCL2 &&
+        ((hC >>> 16) &&& 0xFFu) = 1u &&
+        ((hC >>> 24) &&& 0xFu) = 3u && pC = 0x3333u &&
+        d0C = uint32 (vaC >>> 12) &&
+        (d1C &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY) <> 0u &&
+        (d1C &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE) <> 0u &&
+        (d1C &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_READ) = 0u &&
+        (d1C &&& 0xFu) = (uint32 (vaC >>> 44) &&& 0xFu) &&
+        (d2C &&& (1u <<< 18)) <> 0u
+
+    // Case D: Retry mode via GCVM_L2_PROTECTION_FAULT_CNTL2.ENABLE_RETRY_FAULT_INTERRUPT (bit 19) -> ring 1 read fault.
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL2) Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL2_ENABLE_RETRY_INT
+    let vaD = 0x0003_4444_0000UL
+    dev.TranslateVmid(3, vaD, false) |> ignore
+    let _, _, _, d0D, d1D, d2D = readIv ring1 1
+    let caseDOk =
+        dev.IhRingPosted 0 = 2L && dev.IhRingPosted 1 = 2L &&
+        d0D = uint32 (vaD >>> 12) &&
+        (d1D &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY) <> 0u &&
+        (d1D &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_READ) <> 0u &&
+        (d1D &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE) = 0u &&
+        (d2D &&& (1u <<< 18)) = 0u
+
+    // Case E: Disable ring 1 while retry mode stays set -> falls back to ring 0.
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) 0u
+    let vaE = 0x0003_5555_0000UL
+    dev.TranslateVmid(3, vaE, false) |> ignore
+    let caseEOk = dev.IhRingPosted 0 = 3L && dev.IhRingPosted 1 = 2L
+
+    check "Navi IH ring 1 automatic GFXHUB retry-fault routing"
+        (caseAOk && caseBOk && caseCOk && caseDOk && caseEOk)
+        $"a={caseAOk} b={caseBOk} c={caseCOk} d={caseDOk} e={caseEOk}"
+
+let testNavi22MecKiqStub () =
+    // Cold default 3-arg Navi22 keeps CP_MEC_CNTL halted and ignores HQD doorbells.
+    let coldHost = TestHost(0)
+    let cold = Navi22(coldHost, None, ReadOnlyMemory<byte>.Empty)
+    let b4 = Array.zeroCreate<byte> 4
+    let b8 = Array.zeroCreate<byte> 8
+    cold.BarRead(5, uint64 (Chips.reg Chips.navi22 HwIp.GC 0 Navi22Regs.CP_MEC_CNTL) * 4UL, b4, 4)
+    let coldMecHalted = BitConverter.ToUInt32(b4, 0) = ((1u <<< 28) ||| (1u <<< 30))
+    BitConverter.TryWriteBytes(Span(b8), 16UL) |> ignore
+    cold.BarWrite(2, 0x50UL * 4UL, b8, 8)
+    let coldOk = coldMecHalted && not (cold.HqdActive(1, 0, 0))
+
+    let _, dev, mem, gcOff, gc1Off, ossOff, get, set, _, db64, map4Level, readIv, writeDwords = makeNavi22TestEnv ()
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let selectMec me pipe queue = (uint32 me <<< 2) ||| uint32 pipe ||| (uint32 queue <<< 8)
+
+    // Enable IH ring 0 for MEC EOP verification.
+    let ihRing = 0x0C00_0000UL
+    set (ossOff (Navi22Regs.IH_VMID_0_LUT + 2)) 0x2222u
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ihRing >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ihRing >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL) (1u ||| (8u <<< 1) ||| (1u <<< 17))
+
+    // Verify independent HQD banking via GRBM_GFX_CNTL.
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 0 0)
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE) 0x1111u
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 1 0)
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE) 0x2222u
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 0 0)
+    let bankOk = get (gcOff Navi22Regs.CP_HQD_PQ_BASE) = 0x1111u
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 1 0)
+    let bankOk = bankOk && get (gcOff Navi22Regs.CP_HQD_PQ_BASE) = 0x2222u
+
+    // Configure VMID 2 for compute queue 1.1.0.
+    let vaBase = 0x0060_0000_0000UL
+    let v2Phys = [| 0x5000_0000UL; 0x5001_0000UL |] // ring, data/fence/wb
+    map4Level 2 0x0C10_0000UL vaBase (vaBase + 0xFFFFFUL) v2Phys
+
+    // Configure KIQ on MEC 1, pipe 0, queue 0 (RLC_CP_SCHEDULERS enable bit 0x80).
+    let kiqRb = 0x0C20_0000UL
+    let qsDst = 0x0C21_0000UL
+    let mqd1 = 0x0C22_0000UL
+    let mqd2 = 0x0C23_0000UL
+    let q2Rb = 0x0C24_0000UL
+    let q2Dst = 0x0C25_0000UL
+    set (gc1Off Navi22Regs.RLC_CP_SCHEDULERS) ((1u <<< 5) ||| (0u <<< 3) ||| 0u ||| 0x80u)
+    set (gcOff (Navi22Regs.CP_ME1_PIPE0_INT_CNTL + 1)) (1u <<< 26) // TIME_STAMP_INT_ENABLE on pipe 1
+    set (gcOff Navi22Regs.CP_MEC_CNTL) (1u <<< 28) // unhalt MEC1, keep MEC2 halted
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 0 0)
+    set (gcOff Navi22Regs.CP_HQD_VMID) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE) (uint32 (kiqRb >>> 8))
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (kiqRb >>> 40))
+    set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) 8u // 512 dwords
+    set (gcOff Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x50u <<< 2))
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_HI) 0u
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+
+    // Prepare v10_compute_mqd for queue 1.1.0 (VMID 2, doorbell 0x54).
+    let q1WbVa = vaBase + 0x1000UL
+    let q1WaitVa = vaBase + 0x1010UL
+    let q1AtomVa = vaBase + 0x1020UL
+    let q1DstVa = vaBase + 0x1030UL
+    let q1FenceVa = vaBase + 0x1040UL
+    let writeMqdField (mqdBase: uint64) (dwOff: int) (v: uint32) = mem.Write32(mqdBase + uint64 dwOff * 4UL, v)
+    writeMqdField mqd1 128 (uint32 mqd1)
+    writeMqdField mqd1 129 (uint32 (mqd1 >>> 32))
+    writeMqdField mqd1 131 2u // VMID 2
+    writeMqdField mqd1 136 (uint32 (vaBase >>> 8))
+    writeMqdField mqd1 137 (uint32 (vaBase >>> 40))
+    writeMqdField mqd1 139 (uint32 q1WbVa)
+    writeMqdField mqd1 140 (uint32 (q1WbVa >>> 32))
+    writeMqdField mqd1 145 8u // 512 dwords
+
+    // KIQ batch 1: MAP_QUEUES (1.1.0 -> db 0x54) + QUERY_STATUS.
+    let kiqMap1 =
+        [| pm4 Navi22Regs.PACKET3_MAP_QUEUES 5
+           (1u <<< 29) ||| (0u <<< 18) ||| (1u <<< 16) ||| (0u <<< 13) // numQ=1, me=1(0), pipe=1, queue=0
+           (0x54u <<< 2); uint32 mqd1; uint32 (mqd1 >>> 32); 0u; 0u
+           pm4 Navi22Regs.PACKET3_QUERY_STATUS 5
+           0u; 0u; uint32 qsDst; uint32 (qsDst >>> 32); 0x89ABCDEFu; 0x01234567u |]
+    writeDwords kiqRb kiqMap1
+    db64 0x50 (uint64 kiqMap1.Length)
+    let mapOk =
+        dev.HqdActive(1, 1, 0) && dev.HqdDoorbell(1, 1, 0) = 0x54 &&
+        not (dev.HqdFaulted(1, 0, 0)) && mem.Read64 qsDst = 0x0123_4567_89AB_CDEFUL
+
+    // Submit compute batch on 1.1.0: WAIT_REG_MEM -> ATOMIC_MEM -> WRITE_DATA -> RELEASE_MEM (EOP IV).
+    mem.Write32(v2Phys.[1] + 0x10UL, 0u)
+    mem.Write32(v2Phys.[1] + 0x20UL, 4u)
+    let q1Batch =
+        [| pm4 Navi22Regs.PACKET3_WAIT_REG_MEM 5; (1u <<< 4) ||| 3u; uint32 q1WaitVa; uint32 (q1WaitVa >>> 32); 0x77u; 0xFFu; 4u
+           pm4 Navi22Regs.PACKET3_ATOMIC_MEM 7; 0x0Fu; uint32 q1AtomVa; uint32 (q1AtomVa >>> 32); 6u; 0u; 0u; 0u; 0u
+           pm4 Navi22Regs.PACKET3_WRITE_DATA 3; (2u <<< 8); uint32 q1DstVa; uint32 (q1DstVa >>> 32); 0xC001C0DEu
+           pm4 Navi22Regs.PACKET3_RELEASE_MEM 5; 0u; (1u <<< 29) ||| (2u <<< 24); uint32 q1FenceVa; uint32 (q1FenceVa >>> 32); 0xE09E0901u; 0u |]
+    writeDwords v2Phys.[0] q1Batch
+    db64 0x54 (uint64 q1Batch.Length)
+    let q1Blocked = dev.HqdBlocked(1, 1, 0) && mem.Read32 (v2Phys.[1] + 0x20UL) = 4u
+    mem.Write32(v2Phys.[1] + 0x10UL, 0x77u)
+    dev.PollMec()
+    let ivH, _, ivPasid, ivD0, _, _ = readIv ihRing 0
+    let expectedRingId = ((0 &&& 7) <<< 4) ||| ((1 &&& 3) <<< 2) ||| (1 &&& 3) // 5
+    let q1RunOk =
+        q1Blocked && not (dev.HqdBlocked(1, 1, 0)) && not (dev.HqdFaulted(1, 1, 0)) &&
+        mem.Read32 (v2Phys.[1] + 0x20UL) = 10u &&
+        mem.Read32 (v2Phys.[1] + 0x30UL) = 0xC001C0DEu &&
+        mem.Read32 (v2Phys.[1] + 0x40UL) = 0xE09E0901u &&
+        mem.Read32 (v2Phys.[1]) = uint32 q1Batch.Length &&
+        dev.HqdEops(1, 1, 0) = 1L &&
+        (ivH &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_GRBM_CP &&
+        ((ivH >>> 8) &&& 0xFFu) = uint32 Navi22Regs.GFX_10_1_SRCID_CP_EOP_INTERRUPT &&
+        ((ivH >>> 16) &&& 0xFFu) = uint32 expectedRingId &&
+        ((ivH >>> 24) &&& 0xFu) = 2u && ivPasid = 0x2222u && ivD0 = 0xE09E0901u
+
+    // UNMAP_QUEUES (1.1.0 by doorbell 0x54) writes back rptr/wptr to MQD while keeping KIQ active.
+    let kiqUnmap1 =
+        [| pm4 Navi22Regs.PACKET3_UNMAP_QUEUES 4
+           (1u <<< 29) ||| (0u <<< 4) ||| 0u // numQ=1, queueSel=0 (doorbell list), action=PREEMPT_QUEUES
+           (0x54u <<< 2); 0u; 0u; 0u |]
+    let kW1 = kiqMap1.Length
+    writeDwords (kiqRb + uint64 (kW1 * 4)) kiqUnmap1
+    db64 0x50 (uint64 (kW1 + kiqUnmap1.Length))
+    let unmapOk =
+        dev.HqdActive(1, 0, 0) && not (dev.HqdActive(1, 1, 0)) &&
+        mem.Read32 (mqd1 + 138UL * 4UL) = uint32 q1Batch.Length &&
+        mem.Read64 (mqd1 + 182UL * 4UL) = uint64 q1Batch.Length
+
+    // Posted doorbell before MAP_QUEUES claims it: pause KIQ on WAIT_REG_MEM right before MAP_QUEUES
+    // for 1.2.0 (db 0x58), ring db 0x58 while kiqPending() is true, then release WAIT_REG_MEM and
+    // verify 1.2.0 claims the posted doorbell and executes immediately without a second doorbell write.
+    let kiqWait = 0x0C26_0000UL
+    mem.Write32(kiqWait, 0u)
+    writeMqdField mqd2 128 (uint32 mqd2)
+    writeMqdField mqd2 129 (uint32 (mqd2 >>> 32))
+    writeMqdField mqd2 131 0u // VMID 0
+    writeMqdField mqd2 136 (uint32 (q2Rb >>> 8))
+    writeMqdField mqd2 137 (uint32 (q2Rb >>> 40))
+    writeMqdField mqd2 145 8u
+    let q2Batch = [| pm4 Navi22Regs.PACKET3_WRITE_DATA 3; (2u <<< 8); uint32 q2Dst; uint32 (q2Dst >>> 32); 0x55667788u |]
+    writeDwords q2Rb q2Batch
+    let kiqMap2 =
+        [| pm4 Navi22Regs.PACKET3_WAIT_REG_MEM 5; (1u <<< 4) ||| 3u; uint32 kiqWait; uint32 (kiqWait >>> 32); 1u; 1u; 4u
+           pm4 Navi22Regs.PACKET3_MAP_QUEUES 5
+           (1u <<< 29) ||| (0u <<< 18) ||| (2u <<< 16) ||| (0u <<< 13)
+           (0x58u <<< 2); uint32 mqd2; uint32 (mqd2 >>> 32); 0u; 0u |]
+    let kW2 = kW1 + kiqUnmap1.Length
+    writeDwords (kiqRb + uint64 (kW2 * 4)) kiqMap2
+    db64 0x50 (uint64 (kW2 + kiqMap2.Length))
+    let kiqBlocked = dev.HqdBlocked(1, 0, 0) && not (dev.HqdActive(1, 2, 0))
+    // Ring db 0x58 BEFORE MAP_QUEUES runs (buffered in hqdPostedDoorbells).
+    db64 0x58 (uint64 q2Batch.Length)
+    let q2StillZero = mem.Read32 q2Dst = 0u
+    mem.Write32(kiqWait, 1u)
+    dev.PollMec()
+    let q2Ok =
+        kiqBlocked && q2StillZero &&
+        dev.HqdActive(1, 2, 0) && dev.HqdDoorbell(1, 2, 0) = 0x58 &&
+        mem.Read32 q2Dst = 0x55667788u
+
+    // MMIO CP_HQD_DEQUEUE_REQUEST unmaps 1.2.0.
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (selectMec 1 2 0)
+    set (gcOff Navi22Regs.CP_HQD_DEQUEUE_REQUEST) 1u
+    let deqOk = not (dev.HqdActive(1, 2, 0))
+
+    // KIQ opcodes on GFX ring 0 must fault cleanly.
+    let cpRb = 0x0C30_0000UL
+    set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (cpRb >>> 8))
+    set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (cpRb >>> 40))
+    set (gcOff Navi22Regs.CP_RB0_CNTL) 8u
+    set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+    set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+    let badKiq = [| pm4 Navi22Regs.PACKET3_QUERY_STATUS 5; 0u; 0u; 0u; 0u; 0u; 0u |]
+    writeDwords cpRb badKiq
+    set (gcOff Navi22Regs.CP_RB0_WPTR) (uint32 badKiq.Length)
+    let ring0RejectOk = dev.CpFaulted
+
+    dev.Reset()
+    let rstOk =
+        not (dev.HqdActive(1, 0, 0)) && not (dev.HqdActive(1, 1, 0)) &&
+        get (gcOff Navi22Regs.CP_MEC_CNTL) = ((1u <<< 28) ||| (1u <<< 30))
+    check "Navi GFX10 MEC/KIQ stub: HQD banking, MAP/UNMAP/QUERY_STATUS, VMID2 EOP, dequeue & reset"
+        (coldOk && bankOk && mapOk && q1RunOk && unmapOk && q2Ok && deqOk && ring0RejectOk && rstOk)
+        $"cold={coldOk} bank={bankOk} map={mapOk} q1={q1RunOk} unmap={unmapOk} q2={q2Ok} deq={deqOk} r0={ring0RejectOk} rst={rstOk}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -1818,6 +2072,8 @@ let main argv =
             testNavi22IhRings1And2 ()
             testNavi22SdmaNestedIndirectAndBounds ()
             testNavi22EnginesOption ()
+            testNavi22IhRing1RetryFault ()
+            testNavi22MecKiqStub ()
         else run c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
