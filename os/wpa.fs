@@ -702,7 +702,7 @@ let wpStart (state0: WpaState) (h: int) =
                 wpStop state0
     else
         state0.Attempt <- m.attempt
-        wpOutData state0 (if m.akm = 8 then wskSaeDone else wskDone) kptrNull 0 0 22
+        wpOutData state0 (if m.akm = 8 then wskSaeDone else wskDone) kptrNull 0 0 22 |> ignore
 
 let private wpOnMsg (state0: WpaState) (h: int) =
     if wfValid h then

@@ -7757,8 +7757,8 @@ let private testWpaKeyOutFailClosedEapolTypeAndSecretTailWipe () =
             wpM3Body.Contains("if ptkSent = 1 && grpOk = 1 then") &&
             wpG1Body.Contains("if grpOk = 1 && wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 = 1 then")
 
-        let wlSuppStartBody = sliceFn wlanSrc "let wlSuppStart " "let wlSuppStop "
-        let wlAuthStartBody = sliceFn wlanSrc "let wlAuthStart " "// event codes"
+        let wlSuppStartBody = sliceFn wlanSrc "and wlSuppStart " "and wlSuppStop "
+        let wlAuthStartBody = sliceFn wlanSrc "and wlAuthStart " "// Power requests"
         let wlAssocRespBody = sliceFn wlanSrc "let wlOnAssocResp " "let private wlIpn "
         let wlDevEventBody = sliceFn wlanSrc "let wlOnDevEvent " "// ---------------------------------------------------------------- supplicant output"
         let wlOnSuppBody = sliceFn wlanSrc "let wlOnSupp " "// ---------------------------------------------------------------- control peer"
@@ -8024,7 +8024,7 @@ let private testWifiW32HardeningAndSourceSync () =
 
         let wlBeaconBody = sliceFn wlanSrc "let wlOnBeacon " "let private wlEvent "
         let wlCmdBody = sliceFn wlanSrc "let wlCmdOk " "let wlSendScan "
-        let wlJoinBody = sliceFn wlanSrc "let wlStartJoin " "let wlConnectScan "
+        let wlJoinBody = sliceFn wlanSrc "let rec wlStartJoin " "and wlConnectScan "
         let wlOpenPortBody = sliceFn wlanSrc "let private wlOpenPort " "let private wlFinishHandshake "
         let wlOnDoneBody = sliceFn wlanSrc "let wlOnDone " "let wlOnAuthFrame "
         let wlAssocRespBody = sliceFn wlanSrc "let wlOnAssocResp " "let private wlIpn "

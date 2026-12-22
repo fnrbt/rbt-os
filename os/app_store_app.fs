@@ -1355,7 +1355,7 @@ let private runStore (gpuPort: GpuPort, winW: int, winH: int, rpcChannelOpt: Cap
         let mutable pointerX = 0
         let mutable pointerY = 0
         let mutable running = true
-        let mutable nextInstallPoll = 0L<ms>
+        let mutable nextInstallPoll = deadlineInMs 0L<ms>
         while running do
             let ev = RawSurface.poll surface
             let mutable actions : UiAction list = []
