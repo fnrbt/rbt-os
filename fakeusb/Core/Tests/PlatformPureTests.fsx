@@ -1,9 +1,9 @@
 /// Pure deterministic edge-case checks for SDHCI CSD/CID parsers (os/sdhci.fs),
 /// HDA power/mic/connection helpers (os/hda.fs), VT-d/AMD-Vi QI/command-ring/IR
-/// guards (os/vtd.fs, os/amdvi.fs, os/iommu.fs), NVMe ring/CSTS/CC helpers
-/// (os/nvme.fs), and xHCI TRB/event-ring/status helpers (os/xhci.fs). Verifies
-/// the copied pure helper bodies appear verbatim in the kernel sources so they
-/// cannot drift.
+/// guards (os/vtd.fs, os/amdvi.fs, os/iommu.fs), NVMe ring/CSTS/CC/PRP/LBAF helpers
+/// (os/nvme.fs), AHCI slot/PRD/bounds helpers (os/ahci.fs), and xHCI
+/// TRB/event-ring/status/port-state helpers (os/xhci.fs). Verifies the copied
+/// pure helper bodies appear verbatim in the kernel sources so they cannot drift.
 ///
 /// Run: dotnet fsi fakeusb/Core/Tests/PlatformPureTests.fsx
 
@@ -152,6 +152,43 @@ let private nvmeCcDisableAction (cc: int) : int =
     elif (cc &&& 1) <> 0 then 1
     else 0
 
+let private nvmeNsFmtIndex (flbas: int) (nlbaf: int) : int =
+    let fmt = (flbas &&& 0xF) ||| (if nlbaf >= 16 then ((flbas >>> 5) &&& 3) <<< 4 else 0)
+    if nlbaf < 0 || nlbaf > 63 || fmt > nlbaf then -1 else fmt
+
+let private nvmeLbafBlockSize (lbaf: int) : int =
+    let ms = lbaf &&& 0xFFFF
+    let lbads = (lbaf >>> 16) &&& 0xFF
+    if lbads < 9 || lbads > 12 || ms <> 0 then 0 else 1 <<< lbads
+
+let private nvmePrpPlan (addr: int64) (bytes: int) : struct (int * int) =
+    if (addr &&& 3L) <> 0L || bytes <= 0 then struct (0, 0)
+    else
+        let first = 4096 - int (addr &&& 4095L)
+        if bytes <= first then struct (first, 0)
+        elif bytes <= first + 4096 then struct (first, -1)
+        else
+            let pages = (bytes - first - 1) / 4096 + 1
+            if pages > 512 then struct (0, 0)
+            else struct (first, pages)
+
+// ---- Verbatim pure helpers from os/ahci.fs ----
+let private ahciSlotValid (slot: int) (ncs: int) : bool =
+    ncs >= 0 && ncs < 32 && slot >= 0 && slot <= ncs
+
+let private ahciPrdDbc (bytes: int) : int =
+    if bytes <= 0 || (bytes &&& 1) <> 0 || bytes > 0x400000 then -1
+    else (bytes - 1) ||| (1 <<< 31)
+
+let private ahciPrdOk (addr: int64) (bytes: int) (s64: bool) : bool =
+    addr > 0L && (addr &&& 1L) = 0L &&
+    bytes > 0 && (bytes &&& 1) = 0 && bytes <= 0x400000 &&
+    (s64 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))
+
+let private ahciIoBoundsOk (lba: int64) (count: int64) (blocks: int64) (maxSectors: int) : bool =
+    maxSectors > 0 && count >= 1L && count <= int64 maxSectors &&
+    lba >= 0L && blocks >= 0L && lba <= blocks && count <= blocks - lba
+
 // ---- Verbatim pure helpers from os/xhci.fs ----
 let private CC_SUCCESS = 1
 let private CC_SHORT_PACKET = 13
@@ -177,6 +214,24 @@ let private xhciNextEvt (idx: int) (cycle: int) (size: int) : struct (int * int)
 
 let private xhciStatusFault (status: int) : bool =
     isOnes32 status || (status &&& 0x1004) <> 0
+
+let private xhciPortIsLost (status: int) (hasChild: bool) (failed: bool) : bool =
+    hasChild && (isOnes32 status || (status &&& 1) = 0 || (status &&& (1 <<< 17)) <> 0 || (status &&& 2) = 0 || failed)
+
+let private xhciPortResetAction (ps: int) (boot: bool) (forceReset: bool) : int =
+    if isOnes32 ps || (ps &&& ((1 <<< 17) ||| 1)) <> 1 then -1
+    elif boot || forceReset || (ps &&& 2) = 0 || ((ps >>> 10) &&& 0xF) < 4 then
+        if ((ps >>> 10) &&& 0xF) >= 4 then 2 else 1
+    else 0
+
+let private xhciPortResetPending (ps: int) (resetChange: int) : bool =
+    not (isOnes32 ps) && (ps &&& (resetChange ||| 1 ||| (1 <<< 17))) = 1
+
+let private xhciPortReady (ps: int) (resetChange: int) : bool =
+    if isOnes32 ps then false
+    else
+        let ready = 2 ||| 1 ||| resetChange
+        (ps &&& ((1 <<< 17) ||| ready)) = ready
 
 let private usbCcStatus (cc: int) =
     if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
@@ -446,6 +501,58 @@ check "source sync: nvmeCcDisableAction" (containsBlock "os/nvme.fs" """let nvme
     elif (cc &&& 1) <> 0 then 1
     else 0""")
 
+check "source sync: nvmeNsFmtIndex" (containsBlock "os/nvme.fs" """let nvmeNsFmtIndex (flbas: int) (nlbaf: int) : int =
+    let fmt = (flbas &&& 0xF) ||| (if nlbaf >= 16 then ((flbas >>> 5) &&& 3) <<< 4 else 0)
+    if nlbaf < 0 || nlbaf > 63 || fmt > nlbaf then -1 else fmt""")
+
+check "source sync: nvmeLbafBlockSize" (containsBlock "os/nvme.fs" """let nvmeLbafBlockSize (lbaf: int) : int =
+    let ms = lbaf &&& 0xFFFF
+    let lbads = (lbaf >>> 16) &&& 0xFF
+    if lbads < 9 || lbads > 12 || ms <> 0 then 0 else 1 <<< lbads""")
+
+check "source sync: nvmePrpPlan" (containsBlock "os/nvme.fs" """let nvmePrpPlan (addr: int64) (bytes: int) : struct (int * int) =
+    if (addr &&& 3L) <> 0L || bytes <= 0 then struct (0, 0)
+    else
+        let first = 4096 - int (addr &&& 4095L)
+        if bytes <= first then struct (first, 0)
+        elif bytes <= first + 4096 then struct (first, -1)
+        else
+            let pages = (bytes - first - 1) / 4096 + 1
+            if pages > 512 then struct (0, 0)
+            else struct (first, pages)""")
+
+// ---- Source sync for os/ahci.fs ----
+check "source sync: ahciSlotValid" (containsBlock "os/ahci.fs" """let ahciSlotValid (slot: int) (ncs: int) : bool =
+    ncs >= 0 && ncs < 32 && slot >= 0 && slot <= ncs""")
+
+check "source sync: ahciPrdDbc" (containsBlock "os/ahci.fs" """let ahciPrdDbc (bytes: int) : int =
+    if bytes <= 0 || (bytes &&& 1) <> 0 || bytes > 0x400000 then -1
+    else (bytes - 1) ||| (1 <<< 31)""")
+
+check "source sync: ahciPrdOk" (containsBlock "os/ahci.fs" """let ahciPrdOk (addr: int64) (bytes: int) (s64: bool) : bool =
+    addr > 0L && (addr &&& 1L) = 0L &&
+    bytes > 0 && (bytes &&& 1) = 0 && bytes <= 0x400000 &&
+    (s64 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))""")
+
+check "source sync: ahciIoBoundsOk" (containsBlock "os/ahci.fs" """let ahciIoBoundsOk (lba: int64) (count: int64) (blocks: int64) (maxSectors: int) : bool =
+    maxSectors > 0 && count >= 1L && count <= int64 maxSectors &&
+    lba >= 0L && blocks >= 0L && lba <= blocks && count <= blocks - lba""")
+
+let ahciText = File.ReadAllText(Path.Combine(repoRoot, "os/ahci.fs")).Replace("\r\n", "\n")
+check "ahciPoll guards PxCI and PxTFD disconnect" (
+    ahciText.Contains("let ci = portR ps 0x38<regoff>\n        if isOnes32 ci then 0x2FFFF") &&
+    ahciText.Contains("if isOnes32 tfd || (tfd &&& 0x21) <> 0"))
+
+let amdviText = File.ReadAllText(Path.Combine(repoRoot, "os/amdvi.fs")).Replace("\r\n", "\n")
+let amdCheckStart = amdviText.IndexOf("let amdViCheckDenied ")
+let amdCheckBody = if amdCheckStart >= 0 then amdviText.Substring(amdCheckStart) else ""
+check "amdViCheckDenied guards transient disconnect and unlocks before panic" (
+    amdCheckBody.Contains("if kIsNull s.Events || kIsNull s.Completion then false") &&
+    amdCheckBody.Contains("if amdViEventOffsetValid headRaw && amdViEventOffsetValid tailRaw then") &&
+    not (amdCheckBody.Contains("eventOffset regs")) &&
+    amdCheckBody.Contains("elif status <> -1L then\n            stopped <- true") &&
+    amdCheckBody.IndexOf("spinUnlockK lock") < amdCheckBody.IndexOf("if stopped then kernelPanic"))
+
 // ---- Source sync for os/xhci.fs ----
 check "source sync: trbType/trbSlotId/trbCompCode" (containsBlock "os/xhci.fs" """let trbType (ctrl: int) = (ctrl >>> 10) &&& 0x3F
 let trbSlotId (ctrl: int) = (ctrl >>> 24) &&& 0xFF
@@ -463,6 +570,30 @@ check "source sync: xhciNextEvt" (containsBlock "os/xhci.fs" """let xhciNextEvt 
 
 check "source sync: xhciStatusFault" (containsBlock "os/xhci.fs" """let xhciStatusFault (status: int) : bool =
     isOnes32 status || (status &&& 0x1004) <> 0""")
+
+check "source sync: xhciPortIsLost" (containsBlock "os/xhci.fs" """let xhciPortIsLost (status: int) (hasChild: bool) (failed: bool) : bool =
+    hasChild && (isOnes32 status || (status &&& 1) = 0 || (status &&& (1 <<< 17)) <> 0 || (status &&& 2) = 0 || failed)""")
+
+check "source sync: xhciPortResetAction" (containsBlock "os/xhci.fs" """let xhciPortResetAction (ps: int) (boot: bool) (forceReset: bool) : int =
+    if isOnes32 ps || (ps &&& ((1 <<< 17) ||| 1)) <> 1 then -1
+    elif boot || forceReset || (ps &&& 2) = 0 || ((ps >>> 10) &&& 0xF) < 4 then
+        if ((ps >>> 10) &&& 0xF) >= 4 then 2 else 1
+    else 0""")
+
+check "source sync: xhciPortResetPending" (containsBlock "os/xhci.fs" """let xhciPortResetPending (ps: int) (resetChange: int) : bool =
+    not (isOnes32 ps) && (ps &&& (resetChange ||| 1 ||| (1 <<< 17))) = 1""")
+
+check "source sync: xhciPortReady" (containsBlock "os/xhci.fs" """let xhciPortReady (ps: int) (resetChange: int) : bool =
+    if isOnes32 ps then false
+    else
+        let ready = 2 ||| 1 ||| resetChange
+        (ps &&& ((1 <<< 17) ||| ready)) = ready""")
+
+let xhciText = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
+check "xhciControlXfer guards TRB_STOP_EP and TRB_SET_TR_DEQUEUE disconnect" (
+    xhciText.Contains("if isOnes32 (regRd32 hc.xhciOpBase 4<regoff>) then\n            let mutable dev = xhciDevice hc slot") &&
+    xhciText.Contains("controller disconnected during control stop") &&
+    xhciText.Contains("controller disconnected during control dequeue update"))
 
 check "source sync: usbCcStatus" (containsBlock "os/xhci.fs" """let usbCcStatus (cc: int) =
     if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
@@ -595,6 +726,92 @@ check "nvmeCcDisableAction: already disabled, needs clear, disconnect" (
     nvmeCcDisableAction 0x00460001 = 1 &&
     nvmeCcDisableAction -1 = -1)
 
+check "nvmeNsFmtIndex: NVMe 1.4 ignores upper bits, NVMe 2.0 uses bits 6:5, bounds checked" (
+    nvmeNsFmtIndex 0 0 = 0 &&
+    nvmeNsFmtIndex 0x65 15 = 5 &&
+    nvmeNsFmtIndex 0x25 22 = 21 &&
+    nvmeNsFmtIndex 0x25 20 = -1 &&
+    nvmeNsFmtIndex 0 64 = -1 &&
+    nvmeNsFmtIndex 0 -1 = -1 &&
+    nvmeNsFmtIndex 1 0 = -1)
+
+check "nvmeLbafBlockSize: 512..4096 with MS=0 accepted, metadata/bad LBADS/disconnect rejected" (
+    nvmeLbafBlockSize (9 <<< 16) = 512 &&
+    nvmeLbafBlockSize (10 <<< 16) = 1024 &&
+    nvmeLbafBlockSize (11 <<< 16) = 2048 &&
+    nvmeLbafBlockSize (12 <<< 16) = 4096 &&
+    nvmeLbafBlockSize (8 <<< 16) = 0 &&
+    nvmeLbafBlockSize (13 <<< 16) = 0 &&
+    nvmeLbafBlockSize ((9 <<< 16) ||| 8) = 0 &&
+    nvmeLbafBlockSize -1 = 0)
+
+check "nvmePrpPlan: alignment, non-positive bytes, PRP1-only, PRP1+PRP2, PRP list counts" (
+    nvmePrpPlan 0x1001L 512 = struct (0, 0) &&
+    nvmePrpPlan 0x1002L 512 = struct (0, 0) &&
+    nvmePrpPlan 0x1003L 512 = struct (0, 0) &&
+    nvmePrpPlan 0x1000L 0 = struct (0, 0) &&
+    nvmePrpPlan 0x1000L -512 = struct (0, 0) &&
+    nvmePrpPlan 0x1000L 512 = struct (4096, 0) &&
+    nvmePrpPlan 0x1000L 4096 = struct (4096, 0) &&
+    nvmePrpPlan 0x1000L 4097 = struct (4096, -1) &&
+    nvmePrpPlan 0x1000L 8192 = struct (4096, -1) &&
+    nvmePrpPlan 0x1000L 8193 = struct (4096, 2) &&
+    nvmePrpPlan 0x1F00L 256 = struct (256, 0) &&
+    nvmePrpPlan 0x1F00L 257 = struct (256, -1) &&
+    nvmePrpPlan 0x1F00L 4352 = struct (256, -1) &&
+    nvmePrpPlan 0x1F00L 4353 = struct (256, 2) &&
+    nvmePrpPlan 0x1000L 131072 = struct (4096, 31) &&
+    nvmePrpPlan 0x1FFCL 131072 = struct (4, 32) &&
+    nvmePrpPlan 0x1000L (513 * 4096) = struct (4096, 512) &&
+    nvmePrpPlan 0x1000L (514 * 4096) = struct (0, 0) &&
+    nvmePrpPlan 0x1000L Int32.MaxValue = struct (0, 0))
+
+// ---- AHCI pure helper edge cases ----
+check "ahciSlotValid: bounds slot against NCS 0..31" (
+    ahciSlotValid 0 0 &&
+    ahciSlotValid 0 31 &&
+    ahciSlotValid 31 31 &&
+    not (ahciSlotValid 1 0) &&
+    not (ahciSlotValid -1 31) &&
+    not (ahciSlotValid 32 31) &&
+    not (ahciSlotValid 0 32) &&
+    not (ahciSlotValid 0 -1))
+
+check "ahciPrdDbc: even 1..4 MiB sets (bytes-1)|IOC, invalid returns -1" (
+    ahciPrdDbc 512 = (511 ||| (1 <<< 31)) &&
+    ahciPrdDbc 2 = (1 ||| (1 <<< 31)) &&
+    ahciPrdDbc 0x400000 = (0x3FFFFF ||| (1 <<< 31)) &&
+    ahciPrdDbc 0 = -1 &&
+    ahciPrdDbc -512 = -1 &&
+    ahciPrdDbc 511 = -1 &&
+    ahciPrdDbc 0x400002 = -1)
+
+check "ahciPrdOk: alignment, zero/negative addr, 4 GiB boundary on 32-bit HBA, 64-bit allowed" (
+    ahciPrdOk 0x100000L 512 false &&
+    ahciPrdOk 0xFFFFFE00L 512 false &&
+    not (ahciPrdOk 0xFFFFFE00L 514 false) &&
+    not (ahciPrdOk 0x100000000L 512 false) &&
+    ahciPrdOk 0x100000000L 512 true &&
+    ahciPrdOk 0x400000000L 131072 true &&
+    not (ahciPrdOk 0L 512 true) &&
+    not (ahciPrdOk -1L 512 true) &&
+    not (ahciPrdOk 0x1001L 512 true) &&
+    not (ahciPrdOk 0x1000L 511 true) &&
+    not (ahciPrdOk 0x1000L 0 true) &&
+    not (ahciPrdOk 0x1000L 0x400002 true))
+
+check "ahciIoBoundsOk: exact boundary and overflow-safe rejection" (
+    ahciIoBoundsOk 0L 1L 100L 256 &&
+    ahciIoBoundsOk 99L 1L 100L 256 &&
+    ahciIoBoundsOk 0L 256L 256L 256 &&
+    not (ahciIoBoundsOk 100L 1L 100L 256) &&
+    not (ahciIoBoundsOk 90L 11L 100L 256) &&
+    not (ahciIoBoundsOk 0L 257L 1000L 256) &&
+    not (ahciIoBoundsOk 0L 0L 100L 256) &&
+    not (ahciIoBoundsOk -1L 1L 100L 256) &&
+    not (ahciIoBoundsOk Int64.MaxValue 1L Int64.MaxValue 256) &&
+    not (ahciIoBoundsOk 0L 1L 100L 0))
+
 // ---- xHCI pure helper edge cases ----
 check "trbType/trbSlotId/trbCompCode: extract unsigned fields including sign bit" (
     let ctrl = (0xA5 <<< 24) ||| (32 <<< 10) ||| 1
@@ -643,6 +860,50 @@ check "usbCcStatus: maps completion codes accurately" (
     usbCcStatus 29 = USB_EPROTO &&
     usbCcStatus 255 = USB_EPROTO &&
     usbCcStatus -1 = USB_EPROTO)
+
+let private csc = 1 <<< 17
+let private wrc = 1 <<< 19
+let private prc = 1 <<< 21
+check "xhciPortIsLost: disconnect, unconnect, CSC, PED=0, failed mark child lost" (
+    not (xhciPortIsLost -1 false false) &&
+    xhciPortIsLost -1 true false &&
+    not (xhciPortIsLost 0x03 true false) &&
+    xhciPortIsLost 0x02 true false &&
+    xhciPortIsLost 0x01 true false &&
+    xhciPortIsLost (0x03 ||| csc) true false &&
+    xhciPortIsLost 0x03 true true &&
+    not (xhciPortIsLost 0x00 false true))
+
+check "xhciPortResetAction: disconnect/CSC/unconnected skip, SS warm reset vs USB2 PR" (
+    xhciPortResetAction -1 true false = -1 &&
+    xhciPortResetAction 0 true false = -1 &&
+    xhciPortResetAction (1 ||| csc) false false = -1 &&
+    xhciPortResetAction (0x03 ||| (4 <<< 10)) false false = 0 &&
+    xhciPortResetAction (0x03 ||| (4 <<< 10)) false true = 2 &&
+    xhciPortResetAction (0x03 ||| (4 <<< 10)) true false = 2 &&
+    xhciPortResetAction (0x01 ||| (4 <<< 10)) false false = 2 &&
+    xhciPortResetAction (0x03 ||| (3 <<< 10)) false false = 1 &&
+    xhciPortResetAction (0x01 ||| (1 <<< 10)) false false = 1)
+
+check "xhciPortResetPending: exits on PRC/WRC, CSC, disconnect, or CCS drop" (
+    xhciPortResetPending 1 prc &&
+    xhciPortResetPending 1 wrc &&
+    not (xhciPortResetPending (1 ||| prc) prc) &&
+    not (xhciPortResetPending (1 ||| wrc) wrc) &&
+    not (xhciPortResetPending (1 ||| csc) prc) &&
+    not (xhciPortResetPending 0 prc) &&
+    not (xhciPortResetPending -1 prc))
+
+check "xhciPortReady: requires CCS+PED+resetChange, rejects CSC and disconnect" (
+    xhciPortReady (3 ||| prc) prc &&
+    xhciPortReady (3 ||| wrc) wrc &&
+    xhciPortReady 3 0 &&
+    not (xhciPortReady 3 prc) &&
+    not (xhciPortReady (1 ||| prc) prc) &&
+    not (xhciPortReady (2 ||| prc) prc) &&
+    not (xhciPortReady (3 ||| prc ||| csc) prc) &&
+    not (xhciPortReady -1 prc) &&
+    not (xhciPortReady -1 0))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
