@@ -830,6 +830,7 @@ let private launchCodeOf (name: string) : (string * string) option =
     | "containers" | "wisp" | "podman" -> Some ("containers", "containers")
     | "dinah" | "dinah-repl" | "repl" -> Some ("dinah-repl", "dinah-repl")
     | "ssh" | "term" | "terminal" -> Some ("ssh-term", "ssh")
+    | "linux" | "linux-mgr" | "compartments" | "flatpak" -> Some ("linux-mgr", "Linux Mgr")
     | "mobile" | "home" | "mobile-home" -> Some ("mobile-home", "mobile-home")
     | "notes" | "pkg-notes" -> Some ("pkg-notes", "Notes (.rbo)")
     | _ -> None
@@ -875,7 +876,8 @@ let private evalCommand
             addLine lines "  ctrs.inspect(\"name\") | ctrs.logs(\"name\")" ToneOutput
             addLine lines "  ctrs.restart(\"name\")" ToneOutput
             addLine lines "  sshfs.ls(\"/\") | sshfs.cat(\"/README.txt\")" ToneOutput
-            addLine lines "  apps.list() | apps.open(\"browser\"|\"containers\"|\"ssh\"|\"mobile\")" ToneOutput
+            addLine lines "  apps.list() | apps.open(\"browser\"|\"containers\"|\"ssh\"|\"linux\"|\"mobile\")" ToneOutput
+            addLine lines "  linux  (open Linux Mgr — LinuxRun/1 compartments & Flatpak)" ToneOutput
             addLine lines "  apps.reset(\"name\") | apps.create(\"name\")" ToneOutput
             addLine lines "  let x = 2 + 3  (simple bindings & arith)" ToneOutput
             "help", true
@@ -1118,6 +1120,18 @@ let private evalCommand
                             addLine lines ("AppManager/1 create denied: " + profileId) ToneWarn
                             "denied", false
 
+        elif lo = "linux" then
+            negCount.Count <- negCount.Count + 1
+            if not (AppManager.clientAvailable appMgr) then
+                addLine lines "ERR: AppManager/1 not wired" ToneErr
+                "no appmgr", false
+            elif AppManager.activate appMgr "linux-mgr" 1 then
+                addLine lines "Activated Linux Mgr (AppManager/1)" ToneOk
+                "activated linux-mgr", true
+            else
+                addLine lines "Linux Mgr unavailable via AppManager/1" ToneWarn
+                "unavailable", false
+
         elif strStartsWith cmd "apps.open(" then
             negCount.Count <- negCount.Count + 1
             if not (strEndsWith cmd ")") then
@@ -1134,7 +1148,7 @@ let private evalCommand
                     else firstRaw
                 match launchCodeOf appRaw with
                 | None ->
-                    addLine lines ("unknown app: " + appRaw + " (try browser, containers, ssh, mobile)") ToneErr
+                    addLine lines ("unknown app: " + appRaw + " (try browser, containers, ssh, linux, mobile)") ToneErr
                     "unknown app", false
                 | Some (profileId, label) ->
                     if not (AppManager.clientAvailable appMgr) then

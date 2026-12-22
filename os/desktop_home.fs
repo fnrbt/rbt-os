@@ -51,6 +51,7 @@ let private allProfiles : AppManager.ProfileInfo[] =
        { Id = "containers"; Label = "Containers"; Badge = "Containers/1"; DefaultW = 740; DefaultH = 480 }
        { Id = "dinah-repl"; Label = "Dinah REPL"; Badge = "CapRpc"; DefaultW = 760; DefaultH = 480 }
        { Id = "ssh-term"; Label = "SSH Terminal"; Badge = "SSH · PTY"; DefaultW = 760; DefaultH = 490 }
+       { Id = "linux-mgr"; Label = "Linux Mgr"; Badge = "LinuxRun/1"; DefaultW = 780; DefaultH = 520 }
        { Id = "mobile-home"; Label = "Mobile Home"; Badge = "Nested"; DefaultW = MobileHome.winW; DefaultH = MobileHome.winH }
        { Id = "pkg-notes"; Label = "Notes (.rbo)"; Badge = "Packages/1"; DefaultW = 540; DefaultH = 380 } |]
 
@@ -65,6 +66,7 @@ let private panelBadge (id: string) : string =
     | "containers" -> "Dinah"
     | "dinah-repl" -> "CapRpc"
     | "ssh-term" -> "Linux"
+    | "linux-mgr" -> "Linux"
     | "mobile-home" -> "Nested"
     | "pkg-notes" -> "RBO"
     | _ -> ""
@@ -74,9 +76,33 @@ let private windowOrigin (id: string) : struct (int * int) =
     | "containers" -> struct (480, 60)
     | "dinah-repl" -> struct (240, 180)
     | "ssh-term" -> struct (420, 40)
+    | "linux-mgr" -> struct (320, 80)
     | "mobile-home" -> struct (860, 32)
     | "pkg-notes" -> struct (120, 90)
     | _ -> struct (0, 0)
+
+// Non-capturing action sink so zero parent-heap pointers cross into linux-manager.
+let private logLinuxAction (action: LinuxManagerApp.UiAction) : unit =
+    match action with
+    | LinuxManagerApp.CreatePersistent -> putS "[LINUX-MGR] action create_persistent\n"
+    | LinuxManagerApp.CreateEphemeral -> putS "[LINUX-MGR] action create_ephemeral\n"
+    | LinuxManagerApp.StartCompartment id -> putS "[LINUX-MGR] action start id="; putd id; nl ()
+    | LinuxManagerApp.StopCompartment id -> putS "[LINUX-MGR] action stop id="; putd id; nl ()
+    | LinuxManagerApp.RollbackCompartment id -> putS "[LINUX-MGR] action rollback id="; putd id; nl ()
+    | LinuxManagerApp.DeleteCompartment id -> putS "[LINUX-MGR] action delete id="; putd id; nl ()
+    | LinuxManagerApp.SetMarkingColor (id, _) -> putS "[LINUX-MGR] action set_marking id="; putd id; nl ()
+    | LinuxManagerApp.ToggleShareNix (id, _) -> putS "[LINUX-MGR] action toggle_share_nix id="; putd id; nl ()
+    | LinuxManagerApp.ToggleToolchain (id, _, _) -> putS "[LINUX-MGR] action toggle_toolchain id="; putd id; nl ()
+    | LinuxManagerApp.SyncNixClosures id -> putS "[LINUX-MGR] action sync_nix id="; putd id; nl ()
+    | LinuxManagerApp.SetNetPolicy (id, _) -> putS "[LINUX-MGR] action set_net id="; putd id; nl ()
+    | LinuxManagerApp.ToggleAudio (id, _) -> putS "[LINUX-MGR] action toggle_audio id="; putd id; nl ()
+    | LinuxManagerApp.ToggleClipboard (id, _) -> putS "[LINUX-MGR] action toggle_clipboard id="; putd id; nl ()
+    | LinuxManagerApp.GrantVfs (id, _, _) -> putS "[LINUX-MGR] action grant_vfs id="; putd id; nl ()
+    | LinuxManagerApp.RevokeVfs (id, _) -> putS "[LINUX-MGR] action revoke_vfs id="; putd id; nl ()
+    | LinuxManagerApp.LaunchFlatpak (appId, _) -> putS "[LINUX-MGR] action launch_flatpak "; putS appId; nl ()
+    | LinuxManagerApp.NewFlatpakProfile appId -> putS "[LINUX-MGR] action new_flatpak_profile "; putS appId; nl ()
+    | LinuxManagerApp.ResetFlatpakProfile (appId, _) -> putS "[LINUX-MGR] action reset_flatpak_profile "; putS appId; nl ()
+    | LinuxManagerApp.OpenContainersApp -> putS "[LINUX-MGR] action open_containers\n"
 
 let private loadUiFonts (fontPack: FrozenBuf) : (Text.FontData * Text.FontData) option =
     if fontPack = noFrozenBuf || not (bufFrozenTake fontPack) then None
@@ -281,6 +307,12 @@ let private providerRun (st: ProviderState) =
             let pid = SshTermApp.startSized handedPort netOpt monoBuf st.SshCfg w h
             if monoBuf <> noFrozenBuf then bufFrozenRelease monoBuf
             pid
+        | "linux-mgr" ->
+            ensureDefaultProvisioned profileId
+            let lEnv: LinuxManagerApp.Env =
+                { DispatchAction = logLinuxAction
+                  FontsBuf = st.FontPack }
+            LinuxManagerApp.start handedPort w h lEnv
         | "mobile-home" ->
             ensureDefaultProvisioned profileId
             let pClient = AppManager.mintClient srv AppManager.allowAll

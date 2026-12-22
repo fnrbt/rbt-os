@@ -60,7 +60,7 @@ let VIO_PENDING = 0x78        // queue bitmaps: setup bits 0..3, notify bits 4..
 let VIO_DMA_BLOCKED = 0x7C    // PCI fences worker DMA without retiring virtqueues
 
 let VIRTIO_MMIO_BASE = 0xD000L <<< 16
-let VIRTIO_NSLOTS = 8
+let VIRTIO_NSLOTS = 10
 
 // Copy a string literal's bytes to host address h; returns the length
 let vmPutStrAtRaw (h: KPtr) (str: string) : int =
@@ -81,6 +81,42 @@ let vioAdd (vm: KPtr) (slot: int) (devId: int) (irq: int) (nq: int) (features: i
     kWr64 s (VIO_DEVFEAT * 1<bytes>) (features ||| (1L <<< 32))     // VIRTIO_F_VERSION_1
     kWr64 s (VIO_RING * 1<bytes>) (int64 ring)
     kWr64 s (VIO_UPRING * 1<bytes>) (int64 up)
+
+// Register a virtio-vsock device (devId 19, 3 queues: rx, tx, event).
+// Config space (VIO_CFG + 0): 8-byte LE guest_cid.
+let vioAddVsock (vm: KPtr) (slot: int) (irq: int) (guestCid: uint64) (ring: int) (up: int) =
+    if slot >= 0 && slot < VIRTIO_NSLOTS then
+        vioAdd vm slot 19 irq 3 0L ring up
+        let s = vioSlot vm slot
+        kWr64 s (VIO_CFG * 1<bytes>) (int64 guestCid)
+
+// Register a virtio-fs device (devId 26, 2 queues: hiprio, request).
+// Validates and writes 40-byte virtio_fs_config (36B NUL-padded UTF-8 tag +
+// 4B LE num_request_queues = 1) at VIO_CFG + 0, matching HvFs.tryEncodeFsConfig.
+// Returns false on invalid slot or tag without populating the slot.
+let vioAddFs (vm: KPtr) (slot: int) (irq: int) (tag: string) (ring: int) (up: int) : bool =
+    if slot < 0 || slot >= VIRTIO_NSLOTS then false
+    else
+        let mutable byteLen = 0
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < tag.Length do
+            let c = strCharUnchecked tag i
+            if c < 0x20 || c = 0x7F || (c >= 0xD800 && c <= 0xDFFF) then
+                ok <- false
+            else
+                let clen = if c < 0x80 then 1 elif c < 0x800 then 2 else 3
+                if byteLen + clen > 36 then ok <- false
+                else byteLen <- byteLen + clen
+            i <- i + 1
+        if not ok then false
+        else
+            vioAdd vm slot 26 irq 2 0L ring up
+            let s = vioSlot vm slot
+            let cfg = kAdd s (VIO_CFG * 1<bytes>)
+            if byteLen > 0 then strCopyBytes tag cfg 36<bytes> |> ignore
+            kWr32 s ((VIO_CFG + 36) * 1<bytes>) 1
+            true
 
 // Linux cmdline fragment for the slots in use: virtio_mmio.device=4K@addr:irq
 let vioCmdline (vm: KPtr) (dst: KPtr) : int =

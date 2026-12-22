@@ -43,7 +43,7 @@ let VM_UART = 0x100        // 16550 (0x80 bytes)
 let VM_PIT = 0x180         // 3 channels x 0x40 = 0xC0, + 0x61 at +0xC0
 let VM_IOAPIC = 0x280      // id, sel, pin levels +0x10, pending +0x18, 24 RTEs +0x20
 let VM_LAPIC = 0x400       // 8 x 0x200
-let VM_VIRTIO = 0x1400     // 8 x 0x200 (hv_vmm.fs)
+let VM_VIRTIO = 0x1400     // 10 x 0x200 (hv_vmm.fs)
 let VM_LINE = 0x2800       // console line buffer (256)
 let VM_RECORD = 0x2900     // opt-in host recorder start ring, consumed once
 let VM_IMM = 0x2A00        // decoded MMIO immediate

@@ -1560,6 +1560,8 @@ let update (m: Model) (ev: UiEvent) : Model * UiAction list =
 // ============================================================================
 
 #if !HOST_TEST
+type private UiRect = Rect
+
 open Units
 open Base
 open Page
@@ -1583,7 +1585,7 @@ let private FocusOut = 0x05000000
 let private toColor (hex: int) : Color =
     Color.rgb (byte ((hex >>> 16) &&& 0xFF)) (byte ((hex >>> 8) &&& 0xFF)) (byte (hex &&& 0xFF))
 
-let private rectCmd (r: Rect) (hex: int) : Cmd =
+let private rectCmd (r: UiRect) (hex: int) : Cmd =
     Cmd.FillRect(rect (float r.X) (float r.Y) (float r.W) (float r.H), toColor hex)
 
 let private toRendererCmds (regFonts: Text.FontData list) (boldFonts: Text.FontData list) (items: RenderCmd list) : Cmd list =

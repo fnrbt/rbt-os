@@ -293,6 +293,8 @@ os/hv_viommu_dma.fs
 os/hv_msi.fs
 os/hv_pci.fs
 os/hv_virtio.fs
+os/hv_vsock.fs
+os/hv_fs.fs
 os/hv_sound.fs
 os/hv_viommu.fs
 os/hv_vpci.fs
@@ -309,6 +311,7 @@ os/vm_probe.fs
 os/foreign_app.fs
 os/dinah_shell.fs
 os/containers_svc.fs
+os/linux_compartments.fs
 os/env_app.fs
 os/managed_image.fs
 user/media/Protocol.fs
@@ -344,6 +347,7 @@ os/profile_services.fs
 os/app_manager.fs
 os/dinah_repl_app.fs
 os/dinah_wisp_app.fs
+os/linux_manager_app.fs
 os/mobile_home.fs
 os/pkg_app_host.fs
 os/desktop_home.fs
