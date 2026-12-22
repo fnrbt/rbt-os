@@ -404,7 +404,7 @@ let sklCalcWrpll (portClockKHz: int) =
             struct (true, cfgcr1, cfgcr2)
 
 let sklWrpllGetFreq cfgcr1 cfgcr2 =
-    if cfgcr1 &&& (1 <<< 31) = 0 then 0
+    if cfgcr1 = -1 || cfgcr2 = -1 || cfgcr1 &&& (1 <<< 31) = 0 then 0
     else
         let p0 =
             match (cfgcr2 >>> 2) &&& 7 with

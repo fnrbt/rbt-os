@@ -7675,6 +7675,138 @@ let checkGen9Wave30 () =
 
     mnOk && maudOk && wmOk && transOk && ddiBufOk && balOk && idleOk && dispOk && modesetOk
 
+// Wave 31: sklWrpllGetFreq -1 guard; TC/Dekel bounds, tcRmw/tcDpMode -1,
+// tcCalcPll int64 overflow/m2int, tcClocksOn lock gating; PLL mdDpclkaShift
+// div-zero & mdSetLevelsCombo -1; HPD mdAdoptPipe/mdAdoptFirmware -1, int64
+// DP M/N & masked ln div-zero, mdHpdPollDe tc=-1; DP mdPickSstLinkAfter
+// lanes=0 non-loop & mdAdjust clamp; GMBUS mdGmbusRead128 overflow; VBT
+// vbtCheck overflow & vbtLocate signed RVDA/RVDS; CDCLK PLL invalid ratio;
+// modeset mdDpAudioLinkCheck slot bounds & adCtaBlock clamp.
+let checkGen9Wave31 () =
+    // 1. Direct sklWrpllGetFreq MMIO -1 fail-closed check (bit 31 is set in -1).
+    let wrpllOk =
+        sklWrpllGetFreq -1 0 = 0 &&
+        sklWrpllGetFreq 0x80000100 -1 = 0 &&
+        sklWrpllGetFreq -1 -1 = 0 &&
+        (let struct (ok, c1, c2) = sklCalcWrpll 148500
+         ok && abs (sklWrpllGetFreq c1 c2 - 148500) < 1000)
+
+    // 2. intel_tc mirrors: bounds, tcRmw/tcDpMode -1, tcCalcPll int64/m2int, tcClocksOn lock gate.
+    let tcRmwSim readVal clr set =
+        if readVal = -1 then None else Some ((readVal &&& ~~~clr) ||| set)
+    let tcDpModeSim r0 r1 =
+        r0 <> -1 && r1 <> -1
+    let tcCalcPllTdcSim (rf: int) (dco: int) =
+        if rf <= 0 || dco <= 0 then struct (0, 0)
+        else
+            let rf64 = int64 rf
+            let m1 = 2L
+            let m2int64 = int64 dco / (rf64 * m1)
+            if m2int64 <= 0L || m2int64 > 255L then struct (0, 0)
+            else struct (int m2int64, int ((2000000000L / (132L * rf64) + 5L) / 10L))
+    let tcClocksOnGateSim pllLocked =
+        if pllLocked = 1 then 1 else 0
+    let tcOk =
+        tcRmwSim -1 0xF 0x5 = None &&
+        tcRmwSim 0x12 0xF 0x5 = Some 0x15 &&
+        not (tcDpModeSim -1 0) && not (tcDpModeSim 0 -1) && tcDpModeSim 0 0 &&
+        tcCalcPllTdcSim 24000 8100000 = struct (168, 63) &&
+        tcCalcPllTdcSim 38400 8100000 = struct (105, 39) &&
+        tcCalcPllTdcSim 20000000 8100000 = struct (0, 0) &&
+        tcCalcPllTdcSim 10000 8100000 = struct (0, 0) &&
+        tcClocksOnGateSim 0 = 0 && tcClocksOnGateSim 1 = 1
+
+    // 3. intel_pll mirrors: mdDpclkaShift div-zero guard & mdSetLevelsCombo -1 RMW skip.
+    let mdDpclkaShiftSim dpclkaMod phy =
+        if dpclkaMod > 0 then (phy % dpclkaMod) * 2 else 0
+    let mdSetLevelsRmwSim cur mask set =
+        if cur = -1 then None else Some ((cur &&& ~~~mask) ||| set)
+    let pllOk =
+        mdDpclkaShiftSim 0 2 = 0 && mdDpclkaShiftSim -1 2 = 0 && mdDpclkaShiftSim 3 4 = 2 &&
+        mdSetLevelsRmwSim -1 (1 <<< 31) 0 = None &&
+        mdSetLevelsRmwSim 0x80000005 (1 <<< 31) 0 = Some 5
+
+    // 4. intel_hpd mirrors: mdAdoptPipe -1/src/int64 M/N/masked ln=0, mdAdoptFirmware -1, mdHpdPollDe tc=-1.
+    let mdAdoptPipeFcSim fc =
+        if fc = -1 || ((fc >>> 31) &&& 1) = 0 then false else true
+    let mdAdoptPipeSrcSim src =
+        if src <> -1 then struct ((src >>> 16) + 1, (src &&& 0xFFFF) + 1) else struct (0, 0)
+    let mdAdoptDpClkSim lmRaw lnRaw rate =
+        let lm = lmRaw &&& 0xFFFFFF
+        let ln = lnRaw &&& 0xFFFFFF
+        if lmRaw > 0 && lnRaw > 0 && lm > 0 && ln > 0 then
+            let clk64 = int64 lm * int64 rate / int64 ln
+            if clk64 > 0L && clk64 <= 0x7FFFFFFFL then int clk64 else 0
+        else 0
+    let mdAdoptFwSim tcRaw = tcRaw <> -1 && ((tcRaw >>> 31) &&& 1) = 1
+    let mdHpdDeTcOk tc = tc >= 0 && tc < 6
+    let hpdOk =
+        not (mdAdoptPipeFcSim -1) && not (mdAdoptPipeFcSim 0) && mdAdoptPipeFcSim 0x82000000 &&
+        mdAdoptPipeSrcSim -1 = struct (0, 0) &&
+        mdAdoptPipeSrcSim ((1919 <<< 16) ||| 1079) = struct (1920, 1080) &&
+        mdAdoptDpClkSim -1 0x80000 540000 = 0 &&
+        mdAdoptDpClkSim 0x10000 0x01000000 540000 = 0 && // masked ln=0 must not divide by zero
+        mdAdoptDpClkSim 0x23333 0x80000 540000 = 148499 && // would overflow int32 before int64 fix
+        not (mdAdoptFwSim -1) && mdAdoptFwSim 0x80000000 &&
+        not (mdHpdDeTcOk -1) && not (mdHpdDeTcOk 6) && mdHpdDeTcOk 0
+
+    // 5. intel_dp mirrors: mdPickSstLinkAfter lanes=0 non-loop & mdAdjust clamp.
+    let mdPickSstLinkAfterSim clk maxRate maxLanes rate lanes =
+        if maxRate <= 0 || maxLanes <= 0 then struct (0, 0)
+        else
+            let rates = [| 162000; 216000; 243000; 270000; 324000; 432000; 540000; 810000 |]
+            let rateOk r = r = 162000 || r = 270000 || r = 540000 || r = 810000
+            let fits c r l = c > 0 && r > 0 && l > 0 && int64 c * 3L <= int64 r * int64 l
+            let mutable outR = 0
+            let mutable outL = 0
+            let mutable i = 0
+            while outR = 0 && i < rates.Length && rates.[i] <= maxRate do
+                let r = rates.[i]
+                if r >= rate && rateOk r then
+                    let mutable l = if r = rate then (if lanes > 0 then lanes * 2 else 1) else 1
+                    while outR = 0 && l <= maxLanes do
+                        if fits clk r l then
+                            outR <- r
+                            outL <- l
+                        l <- l * 2
+                i <- i + 1
+            struct (outR, outL)
+    let mdAdjustCount lanes = if lanes < 0 then 0 elif lanes > 4 then 4 else lanes
+    let dpOk =
+        mdPickSstLinkAfterSim 148500 540000 4 270000 0 = struct (270000, 2) &&
+        mdPickSstLinkAfterSim 148500 540000 0 270000 0 = struct (0, 0) &&
+        mdPickSstLinkAfterSim 148500 0 4 0 0 = struct (0, 0) &&
+        mdAdjustCount 8 = 4 && mdAdjustCount 2 = 2
+
+    // 6. intel_dpaux & intel_vbt mirrors: int32 overflow guards & signed RVDA/RVDS.
+    let mdGmbusDstOk dst edidMax = dst >= 0 && dst <= edidMax - 128
+    let vbtCheckOverflowOk vbtSize bdbOff = vbtSize >= 0x30 && bdbOff >= 0x30 && bdbOff <= vbtSize - 0x16
+    let vbtLocateUseRvda (oprPhys: int64) (isRel: bool) (rvda: int64) (rvds: int) =
+        rvda > 0L && rvds > 0 && (not isRel || oprPhys <= 0x7FFFFFFFFFFFFFFFL - rvda)
+    let auxVbtOk =
+        not (mdGmbusDstOk 0x7FFFFF80 1024) &&
+        not (mdGmbusDstOk 900 1024) &&
+        mdGmbusDstOk 896 1024 &&
+        not (vbtCheckOverflowOk 0x100 0x7FFFFFF0) &&
+        vbtCheckOverflowOk 0x46 0x30 &&
+        not (vbtLocateUseRvda 0x1000L true 0x2000L -16) &&
+        not (vbtLocateUseRvda 0x1000L true -1L 0x100) &&
+        not (vbtLocateUseRvda 0x7FFFFFFFFFFFF000L true 0x2000L 0x100) &&
+        vbtLocateUseRvda 0x1000L true 0x2000L 0x100
+
+    // 7. intel_disp, intel_audio & intel_modeset mirrors.
+    let mdCdclkPllArgsOk ratio refKHz = ratio > 0 && refKHz > 0
+    let adCtaBlocks edidLen edidMax = (min edidMax edidLen) / 128
+    let mdDpAudioLinkCheckSlotOk s slots p = s >= 0 && s < slots && p >= 0 && p < 4
+    let miscOk =
+        not (mdCdclkPllArgsOk 0 24000) && not (mdCdclkPllArgsOk -1 24000) &&
+        not (mdCdclkPllArgsOk 16 0) && mdCdclkPllArgsOk 16 24000 &&
+        adCtaBlocks 4096 1024 = 8 && adCtaBlocks 256 1024 = 2 &&
+        not (mdDpAudioLinkCheckSlotOk -1 4 0) && not (mdDpAudioLinkCheckSlotOk 4 4 0) &&
+        mdDpAudioLinkCheckSlotOk 1 4 0
+
+    wrpllOk && tcOk && pllOk && hpdOk && dpOk && auxVbtOk && miscOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -7746,4 +7878,5 @@ let main () =
     if result = 42 && not (checkGen9Wave28 ()) then result <- 660
     if result = 42 && not (checkGen9Wave29 ()) then result <- 670
     if result = 42 && not (checkGen9Wave30 ()) then result <- 680
+    if result = 42 && not (checkGen9Wave31 ()) then result <- 690
     result

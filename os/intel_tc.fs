@@ -26,16 +26,22 @@ let tcDkl (tc: int) = 0x168000 + 0x1000 * tc
 let tcIsTgl () = if (mdI ()).TcFlavor = tcfTgl then 1 else 0
 
 // Each HIP index register holds four one-byte bank selectors.
-let tcSel (tc: int) (reg: int) = intelWr ((tcHipReg tc) * 1<regoff>) ((reg >>> 12) <<< (8 * (tc % 4)))
+let tcSel (tc: int) (reg: int) =
+    if tc >= 0 && tc < 6 then
+        intelWr ((tcHipReg tc) * 1<regoff>) ((reg >>> 12) <<< (8 * (tc % 4)))
 let tcRd (tc: int) (reg: int) =
-    tcSel tc reg
-    intelRd ((tcDkl tc + (reg &&& 0xFFF)) * 1<regoff>)
+    if tc < 0 || tc >= 6 then -1
+    else
+        tcSel tc reg
+        intelRd ((tcDkl tc + (reg &&& 0xFFF)) * 1<regoff>)
 let tcWr (tc: int) (reg: int) (v: int) =
-    tcSel tc reg
-    intelWr ((tcDkl tc + (reg &&& 0xFFF)) * 1<regoff>) v
+    if tc >= 0 && tc < 6 then
+        tcSel tc reg
+        intelWr ((tcDkl tc + (reg &&& 0xFFF)) * 1<regoff>) v
 let tcRmw (tc: int) (reg: int) (clr: int) (set: int) =
     let v = tcRd tc reg
-    tcWr tc reg ((v &&& ~~~clr) ||| set)
+    if v <> -1 then
+        tcWr tc reg ((v &&& ~~~clr) ||| set)
 
 let mutable tcModular = 1
 let tcFia (tc: int) =
@@ -310,26 +316,32 @@ let tcCalcPll (clock: int) (isDp: int) =
         i <- i + 1
     if dco = 0 then 0
     else
-    let rf = mdRefKHz
-    let m1 = 2
-    let m2int = dco / (rf * m1)
-    let m2rem = dco % (rf * m1)
-    let frac = int (int64 m2rem * (1L <<< 22) / int64 (rf * m1))
-    let ndiv = if rf = 38400 then 2 else 1
-    let trim = if rf = 24000 then 25 else 28
-    let tdcT = (2000000000 / (132 * rf) + 5) / 10
-    let ffg = if m2rem > 0 then (m1 * 100000000) / (dco * 3 / 10) else 0
+    let rf = int64 mdRefKHz
+    let m1 = 2L
+    let dco64 = int64 dco
+    let m2int64 = dco64 / (rf * m1)
+    let m2rem64 = dco64 % (rf * m1)
+    if m2int64 <= 0L || m2int64 > 255L then 0
+    else
+    let m2int = int m2int64
+    let frac = int (m2rem64 * (1L <<< 22) / (rf * m1))
+    let ndiv = if mdRefKHz = 38400 then 2 else 1
+    let trim = if mdRefKHz = 24000 then 25 else 28
+    let tdcT = int ((2000000000L / (132L * rf) + 5L) / 10L)
+    let ffg = if m2rem64 > 0L then int ((m1 * 100000000L) / (dco64 * 3L / 10L)) else 0
     let prop = if dco >= 9000000 then 5 else 4
     let integ = if dco >= 9000000 then 10 else 8
-    tcPDiv0 <- (integ <<< 16) ||| (prop <<< 12) ||| (m1 <<< 8) ||| m2int
+    tcPDiv0 <- (integ <<< 16) ||| (prop <<< 12) ||| (int m1 <<< 8) ||| m2int
     tcPDiv1 <- (trim <<< 16) ||| tdcT
     tcPSsc <- (ndiv <<< 29) ||| (4 <<< 11)
     tcPBias <- (if frac <> 0 then 1 <<< 30 else 0) ||| (frac <<< 8)
     tcPTdc <- ffg
-    if m2int > 255 then 0 else 1
+    1
 
 // mg_pll_enable on display 12+: power, dkl_pll_write (RMW), enable, lock.
 let tcPllOn (tc: int) =
+    if tc < 0 || tc >= tcMode.Length then 0
+    else
     let en = tcPllEn tc
     mdRmw en 0 (1 <<< 27)
     let p = mdWait en (1 <<< 26) (1 <<< 26) 1000
@@ -352,12 +364,13 @@ let tcPllOn (tc: int) =
     p &&& l
 
 let tcPllOff (tc: int) =
-    let en = tcPllEn tc
-    mdRmw en (1 <<< 31) 0
-    let _ = mdWait en (1 <<< 30) 0 1000
-    mdRmw en (1 <<< 27) 0
-    let _ = mdWait en (1 <<< 26) 0 1000
-    ()
+    if tc >= 0 && tc < tcMode.Length then
+        let en = tcPllEn tc
+        mdRmw en (1 <<< 31) 0
+        let _ = mdWait en (1 <<< 30) 0 1000
+        mdRmw en (1 <<< 27) 0
+        let _ = mdWait en (1 <<< 26) 0 1000
+        ()
 
 // TBT PLL (shared by all TBT ports): fixed dividers (tgl_tbt_pll_*_values).
 let tcTbtPllOn () =
@@ -392,6 +405,8 @@ let tcTbtClkSel (rate: int) =
 // Clocks for a TC output (intel_ddi_pre_pll_enable FIA lanes, PLL,
 // icl_ddi_tc_enable_clock).  dp = 1 for DP.  Returns 1 when locked.
 let tcClocksOn (tc: int) (dp: int) (rate: int) (lanes: int) =
+    if tc < 0 || tc >= tcMode.Length then 0
+    else
     let m = tcMode.[tc]
     if m = 2 then
         let _ = tcTbtPllOn ()
@@ -405,50 +420,57 @@ let tcClocksOn (tc: int) (dp: int) (rate: int) (lanes: int) =
     mdRmw (fia + 0x8C0) (0xF <<< sh) (mle <<< sh)
     let ok = tcCalcPll rate dp
     let l = if ok = 1 then tcPllOn tc else 0
-    intelWr ((tcClkSel tc) * 1<regoff>) (1 <<< 31)                // DDI_CLK_SEL_MG
-    mdRmw 0x164280 (1 <<< (tcClkOffBit tc)) 0
+    if l = 1 then
+        intelWr ((tcClkSel tc) * 1<regoff>) (1 <<< 31)                // DDI_CLK_SEL_MG
+        mdRmw 0x164280 (1 <<< (tcClkOffBit tc)) 0
     l
 
 let tcClocksOff (tc: int) =
-    mdRmw 0x164280 0 (1 <<< (tcClkOffBit tc))
-    intelWr ((tcClkSel tc) * 1<regoff>) 0
-    if tcMode.[tc] = 2 then tcTbtPllOff () else tcPllOff tc
+    if tc >= 0 && tc < tcMode.Length then
+        mdRmw 0x164280 0 (1 <<< (tcClkOffBit tc))
+        intelWr ((tcClkSel tc) * 1<regoff>) 0
+        if tcMode.[tc] = 2 then tcTbtPllOff () else tcPllOff tc
 
 // icl_program_mg_dp_mode (display 12/13, incl. Wa_14018221282 re-check).
 let tcDpMode (tc: int) (width: int) =
-    if tcMode.[tc] <> 2 then
-        let x1 = 1 <<< 6
-        let x2 = 1 <<< 7
-        let mutable l0 = (tcRd tc 0x00A0) &&& ~~~(x1 ||| x2)
-        let mutable l1 = (tcRd tc 0x10A0) &&& ~~~(x1 ||| x2)
-        let pin = tcPinAsg.[tc]
-        if pin = 0 then
-            if width = 1 then l1 <- l1 ||| x1
+    if tc >= 0 && tc < tcMode.Length && tcMode.[tc] <> 2 then
+        let r0 = tcRd tc 0x00A0
+        let r1 = tcRd tc 0x10A0
+        if r0 <> -1 && r1 <> -1 then
+            let x1 = 1 <<< 6
+            let x2 = 1 <<< 7
+            let mutable l0 = r0 &&& ~~~(x1 ||| x2)
+            let mutable l1 = r1 &&& ~~~(x1 ||| x2)
+            let pin = tcPinAsg.[tc]
+            if pin = 0 then
+                if width = 1 then l1 <- l1 ||| x1
+                else
+                    l0 <- l0 ||| x2
+                    l1 <- l1 ||| x2
+            elif pin = 1 then
+                if width = 4 then
+                    l0 <- l0 ||| x2
+                    l1 <- l1 ||| x2
+            elif pin = 2 then
+                if width = 2 then
+                    l0 <- l0 ||| x2
+                    l1 <- l1 ||| x2
+            elif width = 1 then
+                l0 <- l0 ||| x1
+                l1 <- l1 ||| x1
             else
                 l0 <- l0 ||| x2
                 l1 <- l1 ||| x2
-        elif pin = 1 then
-            if width = 4 then
-                l0 <- l0 ||| x2
-                l1 <- l1 ||| x2
-        elif pin = 2 then
-            if width = 2 then
-                l0 <- l0 ||| x2
-                l1 <- l1 ||| x2
-        elif width = 1 then
-            l0 <- l0 ||| x1
-            l1 <- l1 ||| x1
-        else
-            l0 <- l0 ||| x2
-            l1 <- l1 ||| x2
-        tcWr tc 0x00A0 l0
-        tcWr tc 0x10A0 l1
-        if tcRd tc 0x00A0 <> l0 then tcWr tc 0x00A0 l0
-        if tcRd tc 0x10A0 <> l1 then tcWr tc 0x10A0 l1
+            tcWr tc 0x00A0 l0
+            tcWr tc 0x10A0 l1
+            let v0 = tcRd tc 0x00A0
+            if v0 <> -1 && v0 <> l0 then tcWr tc 0x00A0 l0
+            let v1 = tcRd tc 0x10A0
+            if v1 <> -1 && v1 <> l1 then tcWr tc 0x10A0 l1
 
 // adlp_tbt_to_dp_alt_switch_wa: clear DKL_PCS_DW5 core soft reset.
 let tcSoftResetWa (tc: int) =
-    if tcMode.[tc] <> 2 && tcIsTgl () = 0 then
+    if tc >= 0 && tc < tcMode.Length && tcMode.[tc] <> 2 && tcIsTgl () = 0 then
         tcRmw tc 0x0014 (1 <<< 11) 0
         tcRmw tc 0x1014 (1 <<< 11) 0
 
@@ -481,7 +503,7 @@ let tcLevelVal (t: int[]) (level: int) =
 
 // tgl_dkl_phy_set_signal_levels (ADL-P, display stepping past D0).
 let tcSetLevels (tc: int) (hdmi: int) (rate: int) (level: int) =
-    if tcMode.[tc] <> 2 then
+    if tc >= 0 && tc < tcMode.Length && tcMode.[tc] <> 2 then
         let t =
             if hdmi = 1 then tcTransHdmi
             elif tcIsTgl () = 1 then (if rate > 270000 then tcTglTransDpHbr2 else tcTglTransDpHbr)
@@ -503,6 +525,8 @@ let tcSetLevels (tc: int) (hdmi: int) (rate: int) (level: int) =
 // DDI_BUF_CTL extras: lane stagger on both platforms; ADL-P also carries
 // PHY link rate and ownership, which TGL controls through the FIA.
 let tcBufBits (tc: int) (dp: int) (rate: int) =
+    if tc < 0 || tc >= tcMode.Length then 0
+    else
     let own = if tcMode.[tc] <> 2 && tcIsTgl () = 0 then 1 <<< 6 else 0
     if dp = 0 then own
     else

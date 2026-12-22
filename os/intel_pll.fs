@@ -278,7 +278,9 @@ let mdPllRelease (slot: int) (pll: int) =
 // ----------------------------------------------------------------------------
 let mdClkOffBits : int[] = [| 10; 11; 24; 4; 5 |]
 let mdDpclkaReg (phy: int) = if phy >= (mdI ()).DpclkaHiPhy then 0x1642BC else 0x164280
-let mdDpclkaShift (phy: int) = (phy % (mdI ()).DpclkaMod) * 2
+let mdDpclkaShift (phy: int) =
+    let m = (mdI ()).DpclkaMod
+    if m > 0 then (phy % m) * 2 else 0
 
 let mdDdiClockOn (phy: int) (pll: int) =
     if mdHas featSklDpll = 1 then
@@ -335,8 +337,9 @@ let mdSetLevelsCombo (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) 
         let e = lv * 5
         // 1. PCS_DW1 common keeper: on for DP/eDP, off for HDMI.
         let pcs = intelRd ((b + phyPcsDw1Ln0) * 1<regoff>)
-        let pcs2 = if hdmi = 1 then pcs &&& ~~~(1 <<< 26) else pcs ||| (1 <<< 26)
-        intelWr ((b + phyPcsDw1Grp) * 1<regoff>) pcs2
+        if pcs <> -1 then
+            let pcs2 = if hdmi = 1 then pcs &&& ~~~(1 <<< 26) else pcs ||| (1 <<< 26)
+            intelWr ((b + phyPcsDw1Grp) * 1<regoff>) pcs2
         // 2. loadgen select per lane.
         let mutable ln = 0
         while ln < 4 do
@@ -345,11 +348,15 @@ let mdSetLevelsCombo (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) 
         // 3. CL_DW5 SUS clock config 11b.
         mdRmw (b + phyClDw5) 0 3
         // 4. clear TX training enable.
-        intelWr ((b + phyTxDwGrp 5) * 1<regoff>) ((intelRd ((mdPhyLane b 5 0) * 1<regoff>)) &&& ~~~(1 <<< 31))
+        let tx5Clr = intelRd ((mdPhyLane b 5 0) * 1<regoff>)
+        if tx5Clr <> -1 then
+            intelWr ((b + phyTxDwGrp 5) * 1<regoff>) (tx5Clr &&& ~~~(1 <<< 31))
         // 5. swing / de-emphasis (icl_ddi_combo_vswing_program).
         if edp = 1 then mdRmw (b + phyClDw10) ((1 <<< 14) ||| (1 <<< 15)) 0
-        let dw5 = (intelRd ((mdPhyLane b 5 0) * 1<regoff>)) &&& ~~~((7 <<< 18) ||| (7 <<< 3) ||| (1 <<< 27) ||| (1 <<< 26) ||| (1 <<< 30) ||| (1 <<< 29))
-        intelWr ((b + phyTxDwGrp 5) * 1<regoff>) (dw5 ||| (2 <<< 18) ||| (6 <<< 3) ||| (1 <<< 29))
+        let tx5Raw = intelRd ((mdPhyLane b 5 0) * 1<regoff>)
+        if tx5Raw <> -1 then
+            let dw5 = tx5Raw &&& ~~~((7 <<< 18) ||| (7 <<< 3) ||| (1 <<< 27) ||| (1 <<< 26) ||| (1 <<< 30) ||| (1 <<< 29))
+            intelWr ((b + phyTxDwGrp 5) * 1<regoff>) (dw5 ||| (2 <<< 18) ||| (6 <<< 3) ||| (1 <<< 29))
         let sw = t.[e]
         ln <- 0
         while ln < 4 do
@@ -364,7 +371,9 @@ let mdSetLevelsCombo (phy: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) 
             mdRmw (mdPhyLane b 7 ln) (0x7F <<< 24) (t.[e + 1] <<< 24)
             ln <- ln + 1
         // 6. set TX training enable to latch.
-        intelWr ((b + phyTxDwGrp 5) * 1<regoff>) ((intelRd ((mdPhyLane b 5 0) * 1<regoff>)) ||| (1 <<< 31))
+        let tx5Set = intelRd ((mdPhyLane b 5 0) * 1<regoff>)
+        if tx5Set <> -1 then
+            intelWr ((b + phyTxDwGrp 5) * 1<regoff>) (tx5Set ||| (1 <<< 31))
 
 // PHY dispatch: slot s.
 let mdSetLevels (s: int) (hdmi: int) (edp: int) (rate: int) (lanes: int) (level: int) =

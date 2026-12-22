@@ -65,7 +65,7 @@ let vbtCheck (a: KPtr) =
     else
     let vbtSize = vbtU16 a 0x18
     let bdbOff = vbtU32 a 0x1C
-    if vbtSize < 0x30 || bdbOff < 0x30 || bdbOff + 0x16 > vbtSize then 0
+    if vbtSize < 0x30 || bdbOff < 0x30 || bdbOff > vbtSize - 0x16 then 0
     elif vbtU32 a bdbOff <> 0x534f4942 then 0
     else 1
 
@@ -74,6 +74,8 @@ let mutable vbtBlockSize = 0
 
 let vbtFindBlock (id: int) =
     vbtBlockSize <- 0
+    if kIsNull vbtBdb then 0
+    else
     let hdr = vbtB16 0x12
     let e = vbtB16 0x14
     if hdr < 0x16 || e < hdr then 0
@@ -206,10 +208,14 @@ let vbtLocate (opr: KPtr) =
     let minor = vbtU8 opr 0x16
     let rvda = kRd64 opr 0x3BA<bytes>
     let rvds = vbtU32 opr 0x3C2
-    if rvda <> 0L && rvds <> 0 then
-        let p = if major > 2 || (major = 2 && minor >= 1) then paddrOf (int64 (paddrOfKva opr) + rvda) else paddrOf rvda
-        let _ = pageMapIdentityRangeP p rvds
-        kvaOfPaddr p
+    if rvda > 0L && rvds > 0 then
+        let oprPhys = int64 (paddrOfKva opr)
+        let isRel = major > 2 || (major = 2 && minor >= 1)
+        if isRel && oprPhys > 0x7FFFFFFFFFFFFFFFL - rvda then kAdd opr 0x400<bytes>
+        else
+            let p = if isRel then paddrOf (oprPhys + rvda) else paddrOf rvda
+            let _ = pageMapIdentityRangeP p rvds
+            kvaOfPaddr p
     else kAdd opr 0x400<bytes>
 
 let vbtLogOpRegion (asls: KPtr) =

@@ -154,12 +154,16 @@ let mdHpdSetup () =
     let mutable tc = 0
     let mutable s = 0
     while s < moSlots () do
-        mdHpdMask <- mdHpdMask ||| (1 <<< (moHpdBit s))
+        let hpdBit = moHpdBit s
+        if hpdBit >= 0 && hpdBit < 32 then
+            mdHpdMask <- mdHpdMask ||| (1 <<< hpdBit)
         let pt = mdPt s
         if pt.HpdCtl = 0 then ddi <- ddi ||| (8 <<< pt.HpdShift)
         else tc <- tc ||| (8 <<< pt.HpdShift)
         if moIsTc s = 1 then
-            mdDeHpdMask <- mdDeHpdMask ||| (1 <<< (16 + moTc s)) ||| (1 <<< moTc s)
+            let tcIdx = moTc s
+            if tcIdx >= 0 && tcIdx < 6 then
+                mdDeHpdMask <- mdDeHpdMask ||| (1 <<< (16 + tcIdx)) ||| (1 <<< tcIdx)
         s <- s + 1
     if (mdI ()).IsDgfx = 0 then intelWr (regHpdFilter * 1<regoff>) 0xF8     // SHPD_FILTER_CNT (PCH <= TGP only)
     let sdeImr = intelRd (regSdeImr * 1<regoff>)
@@ -184,13 +188,17 @@ let mdPulseShift (s: int) = (mdPt s).HpdShift
 // A pipe was lit by firmware: transcoder + plane enabled (only read
 // registers in powered wells).
 let mdPipePowered (p: int) =
+    if p < 0 || p >= 4 then 0
+    else
     let ctl = intelRd (regPwrCtl * 1<regoff>)
     if ctl = -1 then 0
     else
     let pw1 = ctl &&& 1
     if pw1 = 0 then 0
     elif mdPipeAInPg1 () = 1 && p = 0 then 1
-    else (ctl >>> (2 * (mdPipeWell p))) &&& 1
+    else
+        let w = mdPipeWell p
+        if w < 0 || w > 15 then 0 else (ctl >>> (2 * w)) &&& 1
 
 let mdEdpTransForPipe (p: int) =
     if mdHas featSklDpll = 1 then
@@ -256,8 +264,12 @@ let mdSlotOfPort (port: int) =
 
 // Mode index matching the pipe's timings (EDID list), else -1.
 let mdFindTimings (s: int) (p: int) =
+    if s < 0 || s >= mdModeCount.Length || p < 0 || p >= 4 then -1
+    else
     let ht = intelRd ((mdTrReg s p 0x60000) * 1<regoff>)
     let vt = intelRd ((mdTrReg s p 0x6000C) * 1<regoff>)
+    if ht = -1 || vt = -1 then -1
+    else
     let ha = (ht &&& 0xFFFF) + 1
     let htot = (ht >>> 16) + 1
     let va = (vt &&& 0xFFFF) + 1
@@ -275,22 +287,26 @@ let mdAdoptPllCombo (s: int) =
     if mdHas featSklDpll = 1 then
         let port = moPort s
         let ctrl2 = intelRd (0x6C05C * 1<regoff>)
-        if ctrl2 <> -1 then
+        if port >= 0 && port <= 4 && ctrl2 <> -1 then
             let pll = (ctrl2 >>> (port * 3 + 1)) &&& 3
             moPll.[s] <- pll
             mdPllUsers.[pll] <- mdPllUsers.[pll] ||| (1 <<< s)
             if pll >= 1 && pll <= 3 then
-                mdPllCfg0.[pll] <- intelRd ((IntelScanout.sklDpllCfgcr1Reg pll) * 1<regoff>)
-                mdPllCfg1.[pll] <- intelRd ((IntelScanout.sklDpllCfgcr2Reg pll) * 1<regoff>)
+                let c0 = intelRd ((IntelScanout.sklDpllCfgcr1Reg pll) * 1<regoff>)
+                let c1 = intelRd ((IntelScanout.sklDpllCfgcr2Reg pll) * 1<regoff>)
+                if c0 <> -1 then mdPllCfg0.[pll] <- c0
+                if c1 <> -1 then mdPllCfg1.[pll] <- c1
     else
     let phy = moPhy s
-    let dpclka = intelRd ((mdDpclkaReg phy) * 1<regoff>)
+    let dpclka = if (mdI ()).DpclkaMod > 0 then intelRd ((mdDpclkaReg phy) * 1<regoff>) else -1
     if dpclka <> -1 then
         let pll = (dpclka >>> (mdDpclkaShift phy)) &&& 3
         moPll.[s] <- pll
         mdPllUsers.[pll] <- mdPllUsers.[pll] ||| (1 <<< s)
-        mdPllCfg0.[pll] <- intelRd (mdPllCfg0Regs.[pll] * 1<regoff>)
-        mdPllCfg1.[pll] <- intelRd (mdPllCfg1Regs.[pll] * 1<regoff>)
+        let c0 = intelRd (mdPllCfg0Regs.[pll] * 1<regoff>)
+        let c1 = intelRd (mdPllCfg1Regs.[pll] * 1<regoff>)
+        if c0 <> -1 then mdPllCfg0.[pll] <- c0
+        if c1 <> -1 then mdPllCfg1.[pll] <- c1
 
 // PLL of a lit non-Type-C slot: SNPS -> its own MPLLB, combo -> the DPLL
 // selected in DPCLKA.
@@ -322,8 +338,12 @@ let mdLinkRateOf (s: int) =
 
 // Adopt lit pipe p; returns 1 when its output was recognised.
 let mdAdoptPipe audio (p: int) =
+    if p < 0 || p >= 4 then 0
+    else
     let edpTrans = mdEdpTransForPipe p
     let fc = intelRd ((if edpTrans = 1 then 0x6F400 else regTr 0x60400 p) * 1<regoff>)
+    if fc = -1 then 0
+    else
     let port =
         if edpTrans = 1 then 0
         elif mdHas featSklDpll = 1 then (fc >>> 28) &&& 7
@@ -345,8 +365,8 @@ let mdAdoptPipe audio (p: int) =
     let src = intelRd ((0x6001C + p * 0x1000) * 1<regoff>)
     mpSlot.[p] <- s
     moPipe.[s] <- p
-    mpW.[p] <- (src >>> 16) + 1
-    mpH.[p] <- (src &&& 0xFFFF) + 1
+    mpW.[p] <- if src <> -1 then (src >>> 16) + 1 else 0
+    mpH.[p] <- if src <> -1 then (src &&& 0xFFFF) + 1 else 0
     let m = mdFindTimings s p
     moMode.[s] <- m
     if moIsDp s = 1 then
@@ -354,9 +374,13 @@ let mdAdoptPipe audio (p: int) =
         moRate.[s] <- mdLinkRateOf s
     if m >= 0 then mpClk.[p] <- mdModeClk s m
     elif moIsDp s = 1 && moRate.[s] > 0 then
-        let ln = (intelRd ((mdTrReg s p 0x60044) * 1<regoff>)) / 10
-        if ln > 0 then
-            mpClk.[p] <- ((intelRd ((mdTrReg s p 0x60040) * 1<regoff>)) * (moRate.[s] / 10)) / ln
+        let lmRaw = intelRd ((mdTrReg s p 0x60040) * 1<regoff>)
+        let lnRaw = intelRd ((mdTrReg s p 0x60044) * 1<regoff>)
+        let lm = lmRaw &&& 0xFFFFFF
+        let ln = lnRaw &&& 0xFFFFFF
+        if lmRaw > 0 && lnRaw > 0 && lm > 0 && ln > 0 then
+            let clk64 = int64 lm * int64 moRate.[s] / int64 ln
+            if clk64 > 0L && clk64 <= 0x7FFFFFFFL then mpClk.[p] <- int clk64
     if moIsDp s = 0 then
         moRate.[s] <- mpClk.[p]
         moLanes.[s] <- 4
@@ -395,9 +419,11 @@ let mdAdoptFirmware audio =
     let pipes = gpuMin 4 (mdI ()).Pipes
     let mutable p = 0
     while p < pipes do
-        if mdPipePowered p = 1 && (mdEdpTransForPipe p = 1 || (intelRd ((regTransConf p) * 1<regoff>)) >>> 31 &&& 1 = 1) then
-            let _ = mdAdoptPipe audio p
-            ()
+        if mdPipePowered p = 1 then
+            let tcRaw = intelRd ((regTransConf p) * 1<regoff>)
+            if mdEdpTransForPipe p = 1 || (tcRaw <> -1 && ((tcRaw >>> 31) &&& 1) = 1) then
+                let _ = mdAdoptPipe audio p
+                ()
         p <- p + 1
     mdHpdSetup ()
     // Connected sinks firmware left dark.
@@ -640,8 +666,9 @@ let mdHpdPollDe audio =
             let mutable s = 2
             while s < moSlots () do
                 let tc = moTc s
-                if (iir >>> (16 + tc)) &&& 1 = 1 then mdHpdSlotAt audio s regTcHotplug (4 * tc)
-                elif (iir >>> tc) &&& 1 = 1 then mdHpdSlotAt audio s regTbtHotplug (4 * tc)
+                if tc >= 0 && tc < 6 then
+                    if (iir >>> (16 + tc)) &&& 1 = 1 then mdHpdSlotAt audio s regTcHotplug (4 * tc)
+                    elif (iir >>> tc) &&& 1 = 1 then mdHpdSlotAt audio s regTbtHotplug (4 * tc)
                 s <- s + 1
 
 let mdHpdPoll audio =
