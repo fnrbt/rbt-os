@@ -108,10 +108,11 @@ let mdLogDpcd (s: int) =
         putd moEdpRates.[s * 8 + moRateSel.[s]]
     nl ()
 
-// Platform cap on combo PHY DP: HBR3 (ADL-S/ADL-P combo ports).
+// Platform cap on combo PHY DP: HBR3 (ADL-S/ADL-P combo ports), HBR2 (Gen9 SKL/KBL/CFL/WHL/CML).
 let mdSinkMaxRate (s: int) =
     let r = moMaxRate.[s]
-    if moRateSel.[s] >= 0 then gpuMax r (moEdpRates.[s * 8 + moRateSel.[s]]) else r
+    let r = if moRateSel.[s] >= 0 then gpuMax r (moEdpRates.[s * 8 + moRateSel.[s]]) else r
+    if mdHas featSklDpll = 1 then gpuMin r 540000 else r
 
 // Link config for pixel clock `clk` at 24 bpp.  Returns 1 if one fits.
 let mdFits (clk: int) (rate: int) (lanes: int) = if clk * 3 <= rate * lanes then 1 else 0
@@ -143,15 +144,19 @@ let mdPickLink (s: int) (clk: int) (maxRate: int) (maxLanes: int) =
         1
 
 // ----------------------------------------------------------------------------
-// Transcoder-side DP registers (transcoder = pipe here).
+// DisplayPort transport & DDI buffer registers:
+//   DisplayVer < 12 (SKL/KBL/CFL/WHL/CML/ICL): DP_TP_* per-port (0x64040/4 + port * 0x100).
+//   DisplayVer >= 12 (TGL/ADL/DG2): DP_TP_* per-transcoder (0x60540/4 + t * 0x1000).
 // ----------------------------------------------------------------------------
-let mdRegTpCtl (t: int) = 0x60540 + t * 0x1000
-let mdRegTpStatus (t: int) = 0x60544 + t * 0x1000
-let mdRegDdiBuf (port: int) = 0x64000 + port * 0x100
+let mdRegTpCtl (port: int) (t: int) = IntelScanout.dpTpCtlReg (mdI ()).DisplayVer port t
+let mdRegTpStatus (port: int) (t: int) = IntelScanout.dpTpStatusReg (mdI ()).DisplayVer port t
+let mdRegDdiBuf (port: int) = IntelScanout.ddiBufOff (mdI ()).DisplayVer port
 let tpEnable = 1 <<< 31
 let tpEnhanced = 1 <<< 18
 
-let mdTpCtl (t: int) (pat: int) = intelWr ((mdRegTpCtl t) * 1<regoff>) (tpEnable ||| tpEnhanced ||| (pat <<< 8))
+let mdTpCtl (port: int) (t: int) (pat: int) =
+    let r = mdRegTpCtl port t
+    if r >= 0 then intelWr (r * 1<regoff>) (tpEnable ||| tpEnhanced ||| (pat <<< 8))
 
 // Current drive settings (same on all lanes).
 let mutable mdVs = 0
@@ -231,7 +236,7 @@ let mdTrainCr (s: int) =
     mdVs <- 0
     mdPe <- 0
     mdApplyLevels s
-    mdTpCtl t 0
+    mdTpCtl (moPort s) t 0
     let mutable pending = if mdWritePattern s 0x21 = 1 + moLanes.[s] then 1 else 0
     let mutable ok = 0
     let mutable tries = 0
@@ -267,7 +272,7 @@ let mdEqPatTp (s: int) =
 
 let mdTrainEq (s: int) =
     let t = moPipe.[s]
-    mdTpCtl t (mdEqPatTp s)
+    mdTpCtl (moPort s) t (mdEqPatTp s)
     let mutable pending = if mdWritePattern s (mdEqPatDpcd s) = 1 + moLanes.[s] then 1 else 0
     let mutable ok = 0
     let mutable tries = 0
@@ -287,14 +292,16 @@ let mdTrainEq (s: int) =
 // End of training: pattern off in the sink, idle then normal in the source.
 let private mdTrainEnd (s: int) (trained: int) =
     let t = moPipe.[s]
-    let stopped = mdDpcdWrite1 (moPort s) 0x102 0
+    let port = moPort s
+    let stopped = mdDpcdWrite1 port 0x102 0
     if trained = 0 || stopped <> 1 then 0
     else
-        mdTpCtl t 2
-        let idle = mdWait (mdRegTpStatus t) (1 <<< 25) (1 <<< 25) 2000
+        mdTpCtl port t 2
+        let tpSt = mdRegTpStatus port t
+        let idle = if tpSt >= 0 then mdWait tpSt (1 <<< 25) (1 <<< 25) 2000 else 0
         if idle = 0 then 0
         else
-            mdTpCtl t 3
+            mdTpCtl port t 3
             if mdReadStatus s = 6 && mdCrDone s = 1 && mdEqDone s = 1 then 1 else 0
 
 // LINK_BW_SET / LANE_COUNT_SET (or eDP LINK_RATE_SET), downspread off,

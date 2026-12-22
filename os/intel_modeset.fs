@@ -501,24 +501,31 @@ let mdEnsureCdclk (clk: int) (portClk: int) =
 // ----------------------------------------------------------------------------
 let mdDdiBufOn (s: int) =
     let port = moPort s
-    let v = if moIsDp s = 1 then (1 <<< 31) ||| ((moLanes.[s] - 1) <<< 1) else (1 <<< 31)
-    let emp =
-        if mdHas featSklBufTrans = 1 && moIsDp s = 1 then
-            (intelRd ((mdRegDdiBuf port) * 1<regoff>)) &&& IntelScanout.sklDdiBufEmpMask
-        else 0
-    let tcb = mdPhyBufBits s
-    intelWr ((mdRegDdiBuf port) * 1<regoff>) (v ||| emp ||| tcb)
-    let _ = mdWait (mdRegDdiBuf port) (1 <<< 7) 0 600
-    ()
+    let buf = mdRegDdiBuf port
+    if buf >= 0 then
+        let v = if moIsDp s = 1 then (1 <<< 31) ||| ((moLanes.[s] - 1) <<< 1) else (1 <<< 31)
+        let emp =
+            if mdHas featSklBufTrans = 1 && moIsDp s = 1 then
+                (intelRd (buf * 1<regoff>)) &&& IntelScanout.sklDdiBufEmpMask
+            else 0
+        let tcb = mdPhyBufBits s
+        intelWr (buf * 1<regoff>) (v ||| emp ||| tcb)
+        let _ = mdWait buf (1 <<< 7) 0 600
+        ()
 
 let private mdDdiBufOff (s: int) (p: int) =
     let port = moPort s
-    mdRmw (mdRegDdiBuf port) (1 <<< 31) 0
-    if moIsDp s = 1 then intelWr ((mdRegTpCtl p) * 1<regoff>) 0
-    // Display 12/13: stop the training generator after the port buffer,
-    // then wait for buffer idle before the next MPLLB programming.
-    let _ = mdWait (mdRegDdiBuf port) (1 <<< 7) (1 <<< 7) 10000
-    ()
+    let buf = mdRegDdiBuf port
+    if buf >= 0 then
+        mdRmw buf (1 <<< 31) 0
+        if moIsDp s = 1 then
+            let tp = mdRegTpCtl port p
+            if tp >= 0 then intelWr (tp * 1<regoff>) 0
+        // Stop the training generator after the port buffer (pre-TGL per-port
+        // 0x64040 + port * 0x100, TGL+ per-transcoder 0x60540 + t * 0x1000),
+        // then wait for buffer idle before the next PLL programming.
+        let _ = mdWait buf (1 <<< 7) (1 <<< 7) 10000
+        ()
 
 let mdDpLinkUp (s: int) (p: int) (m: int) =
     intelWr ((mdTrReg s p 0x60400) * 1<regoff>) (mdFuncCtl s m)
@@ -531,7 +538,7 @@ let mdDpLinkUp (s: int) (p: int) (m: int) =
         ()
     mdApplyLevels s
     mdPowerUpLanes s moLanes.[s]
-    mdTpCtl p 0
+    mdTpCtl (moPort s) p 0
     mdPhyPreBufWa s
     mdDdiBufOn s
     mdTrainOnce s
@@ -632,7 +639,7 @@ let mdInfoframes (s: int) (p: int) =
         mdAviBuild s
         mdWriteAvi p
         intelWr ((regDipCtl p) * 1<regoff>) ((1 <<< 16) ||| (1 <<< 12))
-    else intelWr ((regDipCtl p) * 1<regoff>) 0
+    else intelWr ((mdTrReg s p 0x60200) * 1<regoff>) 0
 
 // SCDC TMDS_Config (0x20): scrambling enable + 1/40 bit clock ratio.
 let mdScdcWrite (pin: int) (off: int) (v: int) =

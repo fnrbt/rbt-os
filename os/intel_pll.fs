@@ -376,4 +376,4 @@ let mdPowerUpLanesCombo (phy: int) (lanes: int) =
     mdRmw (b + phyClDw10) (0xF <<< 4) (pd <<< 4)
 
 let mdPowerUpLanes (s: int) (lanes: int) =
-    if mdPhyType s = phyCombo then mdPowerUpLanesCombo (mdPt s).Phy lanes
+    if mdPhyType s = phyCombo && (mdI ()).ComboPhys > 0 then mdPowerUpLanesCombo (mdPt s).Phy lanes

@@ -817,6 +817,34 @@ let sklDdiBufTransHiReg port idx =
 let sklDdiBufCtlReg port =
     if port >= 0 && port <= 4 then 0x64000 + port * 0x100 else -1
 
+// Pre-TGL (HSW..ICL, incl. SKL/KBL/CFL/WHL/CML) vs TGL+ (DisplayVer >= 12)
+// DP_TP_CTL / DP_TP_STATUS and DDI_BUF_CTL dispatch (Intel SKL/TGL PRM,
+// Linux v7.0 intel_dp_regs.h / intel_display_regs.h).
+let sklDpTpCtlReg port =
+    if port >= 0 && port <= 4 then 0x64040 + port * 0x100 else -1
+
+let sklDpTpStatusReg port =
+    if port >= 0 && port <= 4 then 0x64044 + port * 0x100 else -1
+
+let dpTpCtlReg displayVer port trans =
+    if displayVer >= 12 then
+        if trans >= 0 && trans <= 3 then 0x60540 + trans * 0x1000 else -1
+    elif port >= 0 && port <= (if displayVer = 11 then 5 else 4) then 0x64040 + port * 0x100
+    else -1
+
+let dpTpStatusReg displayVer port trans =
+    if displayVer >= 12 then
+        if trans >= 0 && trans <= 3 then 0x60544 + trans * 0x1000 else -1
+    elif port >= 0 && port <= (if displayVer = 11 then 5 else 4) then 0x64044 + port * 0x100
+    else -1
+
+let ddiBufOff displayVer port =
+    if displayVer >= 12 then
+        if port >= 0 && port <= 8 then 0x64000 + port * 0x100 else -1
+    elif displayVer = 11 then
+        if port >= 0 && port <= 5 then 0x64000 + port * 0x100 else -1
+    else sklDdiBufCtlReg port
+
 let sklDdiBufTransSelect level = (level &&& 0xF) <<< 24
 let sklBalanceLegShift port = 8 + 3 * port
 let sklBalanceLegMask port = if port >= 0 && port <= 4 then 7 <<< (8 + 3 * port) else 0

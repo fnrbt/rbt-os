@@ -789,6 +789,50 @@ let checkEdpTransAndVco () =
         if sklSkuOf hsIds.[i] <> 0 then skuOk <- false
     edpPipeOk && regOk && vcoOk && skuOk
 
+// Wave 6: Pre-TGL per-port DP_TP_CTL/STATUS vs TGL+ per-transcoder dispatch, and DDI_BUF_CTL offsets.
+let checkDpTpAndDdiBuf () =
+    let mutable ok = true
+    // Pre-ICL / Gen9 SKL/KBL/CFL/WHL/CML ports A..E (0..4): per-port 0x64040 / 0x64044 + port * 0x100.
+    for port = 0 to 4 do
+        let ctl = 0x64040 + port * 0x100
+        let sts = 0x64044 + port * 0x100
+        let buf = 0x64000 + port * 0x100
+        if sklDpTpCtlReg port <> ctl || sklDpTpStatusReg port <> sts ||
+           sklDdiBufCtlReg port <> buf || ddiBufOff 9 port <> buf then
+            ok <- false
+        for trans = 0 to 3 do
+            if dpTpCtlReg 9 port trans <> ctl || dpTpStatusReg 9 port trans <> sts then
+                ok <- false
+    // Gen9 out-of-range ports return -1.
+    for bad in [| -1; 5; 6; 8 |] do
+        if sklDpTpCtlReg bad <> -1 || sklDpTpStatusReg bad <> -1 ||
+           dpTpCtlReg 9 bad 0 <> -1 || dpTpStatusReg 9 bad 0 <> -1 ||
+           ddiBufOff 9 bad <> -1 then
+            ok <- false
+    // ICL (DisplayVer = 11) still uses per-port DP_TP_CTL/STATUS across ports A..F (0..5).
+    for port = 0 to 5 do
+        let ctl = 0x64040 + port * 0x100
+        let sts = 0x64044 + port * 0x100
+        if ddiBufOff 11 port <> 0x64000 + port * 0x100 then ok <- false
+        for trans = 0 to 3 do
+            if dpTpCtlReg 11 port trans <> ctl || dpTpStatusReg 11 port trans <> sts then
+                ok <- false
+    if dpTpCtlReg 11 6 0 <> -1 || dpTpStatusReg 11 6 0 <> -1 || ddiBufOff 11 6 <> -1 then
+        ok <- false
+    // TGL+/ADL/DG2 (DisplayVer = 12, 13): per-transcoder 0x60540 / 0x60544 + trans * 0x1000, ports 0..8.
+    for ver in [| 12; 13 |] do
+        for port = 0 to 8 do
+            if ddiBufOff ver port <> 0x64000 + port * 0x100 then ok <- false
+            for trans = 0 to 3 do
+                if dpTpCtlReg ver port trans <> 0x60540 + trans * 0x1000 ||
+                   dpTpStatusReg ver port trans <> 0x60544 + trans * 0x1000 then
+                    ok <- false
+        if dpTpCtlReg ver 0 -1 <> -1 || dpTpCtlReg ver 0 4 <> -1 ||
+           dpTpStatusReg ver 0 -1 <> -1 || dpTpStatusReg ver 0 4 <> -1 ||
+           ddiBufOff ver -1 <> -1 || ddiBufOff ver 9 <> -1 then
+            ok <- false
+    ok
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -835,4 +879,5 @@ let main () =
     if result = 42 && not (checkKblBufTrans bank) then result <- 410
     if result = 42 && not (checkDualPipeModeset bank) then result <- 420
     if result = 42 && not (checkEdpTransAndVco ()) then result <- 430
+    if result = 42 && not (checkDpTpAndDdiBuf ()) then result <- 440
     result
