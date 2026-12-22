@@ -84,6 +84,7 @@ static jvm_class_t g_c_w16;
 static jvm_class_t g_c_w17;
 static jvm_class_t g_c_w18;
 static jvm_class_t g_c_w19;
+static jvm_class_t g_c_w20;
 static jvm_class_t g_c_bad;
 static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
 static jvm_pkg_asset_adapter_t g_pkg_adapter;
@@ -260,7 +261,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_w16, g_class_Wave16Test, sizeof(g_class_Wave16Test)) != 0 ||
         load_cls(&g_c_w17, g_class_Wave17Test, sizeof(g_class_Wave17Test)) != 0 ||
         load_cls(&g_c_w18, g_class_Wave18Test, sizeof(g_class_Wave18Test)) != 0 ||
-        load_cls(&g_c_w19, g_class_Wave19Test, sizeof(g_class_Wave19Test)) != 0) {
+        load_cls(&g_c_w19, g_class_Wave19Test, sizeof(g_class_Wave19Test)) != 0 ||
+        load_cls(&g_c_w20, g_class_Wave20Test, sizeof(g_class_Wave20Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -691,6 +693,19 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave19Test", "wave19ErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 4095) {
         exit_code = 40;
+        goto done;
+    }
+
+    /* Wave 20 StringBuilder.<init>(String), <init>(I), capacity(), ensureCapacity(I). */
+    if (jvm_vm_invoke_static(&g_vm, "Wave20Test", "sbInitStringTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave20Test", "sbInitCapTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave20Test", "sbCapacityEnsureTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave20Test", "wave20ErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 255) {
+        exit_code = 41;
         goto done;
     }
 
