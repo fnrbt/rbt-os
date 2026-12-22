@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>rbt-pkg</AssemblyName>
+    <RootNamespace>RbtPkg</RootNamespace>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Rpk1Format.fs" />
+    <Compile Include="ElfAudit.fs" />
+    <Compile Include="WheelMapper.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+</Project>

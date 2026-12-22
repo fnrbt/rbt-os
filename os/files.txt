@@ -389,6 +389,7 @@ os/wlan.fs
 os/wpa.fs
 os/iwl.fs
 os/mt7922.fs
+os/rtw89.fs
 os/wifitest.fs
 os/ipc_bench.fs
 os/cap_bench.fs
