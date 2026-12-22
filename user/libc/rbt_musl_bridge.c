@@ -2347,8 +2347,8 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
             if (pal != NULL && bridge_clock_ns(pal, &ns) == 0) {
                 si->uptime = ns / 1000000000ULL;
             }
-            si->totalram = 48ULL * 1024ULL * 1024ULL;
-            si->freeram = 32ULL * 1024ULL * 1024ULL;
+            si->totalram = 512ULL * 1024ULL * 1024ULL;
+            si->freeram = 384ULL * 1024ULL * 1024ULL;
             si->procs = 1U;
             si->mem_unit = 1U;
             return 0L;

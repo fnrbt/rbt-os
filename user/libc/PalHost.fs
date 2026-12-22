@@ -131,7 +131,7 @@ let private dualHeadroomPages = 16  // dynamic DualCodeWx headroom (pal-test)
 [<Literal>]
 let private runtimeMainStackPages = 128     // 512 KiB writable main stack (runtime)
 [<Literal>]
-let private runtimeHeapPoolPages = 32768    // 128 MiB anonymous RW/RO/NoAccess pool (runtime)
+let private runtimeHeapPoolPages = 131072   // 512 MiB anonymous RW/RO/NoAccess pool (runtime)
 [<Literal>]
 let private runtimeDualHeadroomPages = 2048 // 8 MiB dynamic DualCodeWx headroom (runtime)
 [<Literal>]
@@ -895,7 +895,7 @@ let private runWithPkgCore
                 //   mainStackVa = +0x10000000 (512 KiB, ends +0x10080000)
                 //   dualVaBase  = +0x14400000 (8 MiB, ends +0x14C00000)
                 //   soArenaBase = +0x15000000 (8 * 4 MiB = 32 MiB, ends +0x17000000)
-                //   heapPoolVa  = +0x18000000 (128 MiB across 64 PD entries, ends +0x20000000)
+                //   heapPoolVa  = +0x18000000 (512 MiB across 256 PD entries, ends +0x38000000)
                 let mainStackVa =
                     if runtimeMode then userWindowBase + 0x10000000L else userWindowBase + 0x2000000L
                 let mainStackTop = mainStackVa + int64 stackPages * pageBytes64 - 16L
@@ -904,7 +904,7 @@ let private runWithPkgCore
                 let dualVaBase =
                     if runtimeMode then userWindowBase + 0x14400000L else userWindowBase + 0x2100000L
                 let soArenaBase = userWindowBase + 0x15000000L
-                let pipeVa = userWindowBase + 0x20400000L
+                let pipeVa = userWindowBase + 0x38400000L
 
                 let mutable overlap = false
                 let mutable elfPages = 0

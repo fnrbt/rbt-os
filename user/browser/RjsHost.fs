@@ -27,7 +27,7 @@ let private pageSize = 4096
 let private rjsRoDataBaseVa = 0x5600D0000000L
 
 [<Literal>]
-let private rjsRoDataPages = 1024 // 4 MiB RW JIT RoData
+let private rjsRoDataPages = 4096 // 16 MiB RW JIT RoData
 
 [<Literal>]
 let private rjsGlobalsBaseVa = 0x5600E0000000L
@@ -36,7 +36,7 @@ let private rjsGlobalsBaseVa = 0x5600E0000000L
 let private rjsGlobalsPages = 16 // 64 KiB RW JIT globals (GlobalLexicalEpoch = 1L at +0)
 
 [<Literal>]
-let private rjsExtraPages = 16384 // 64 MiB headroom: JIT RoData/globals + DualCodeWx slabs
+let private rjsExtraPages = 24576 // 96 MiB headroom: JIT RoData/globals + DualCodeWx slabs
 
 [<Literal>]
 let private rjsWorkerMaxPages = 4096 // 16 MiB boot object cap
@@ -48,7 +48,7 @@ let private rjsSeedMaxPages = 1024 // 4 MiB boot object cap
 let private rjsPipeChunkSize = 65536 // 64 KiB chunks
 
 [<Literal>]
-let private rjsPipeChunkCount = 64 // 4 MiB total shared pool (2 MiB per peer + FlagMore streaming)
+let private rjsPipeChunkCount = 128 // 8 MiB total shared pool (4 MiB per peer + FlagMore streaming)
 
 let private writeI32Le (dst: byte[]) (off: int) (v: int) : unit =
     dst.[off] <- byte (v &&& 0xFF)
