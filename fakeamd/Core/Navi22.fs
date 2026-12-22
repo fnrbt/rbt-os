@@ -866,6 +866,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         (uint64 (ihRegs.[ossReg Navi22Regs.IH_RB_WPTR_ADDR_HI] &&& 0xFFFFu) <<< 32)
     let ihRptrOf (r: IhRingState) = ihRegs.[r.RptrReg] &&& 0x3FFFCu
     let ihWptrRegOf (r: IhRingState) = r.Wptr ||| (if r.Overflow then 1u else 0u)
+    let ihUnread (r: IhRingState) (rptrVal: uint32) =
+        let size = ihRingSizeOf r
+        if size >= 64u then ((rptrVal &&& 0x3FFFCu) % size) <> (r.Wptr % size)
+        else (rptrVal &&& 0x3FFFCu) <> r.Wptr
     let ihPasidOf (vmid: int) =
         int (ihRegs.[ossReg (Navi22Regs.IH_VMID_0_LUT + (vmid &&& 0xF))] &&& 0xFFFFu)
     let ihWriteback (r: IhRingState) =
@@ -1274,6 +1278,22 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 contextRegs.[dw] <- v
             else
                 uconfigRegs.[dw] <- v
+    let writeHdpFlushReq (reqOff: uint64) (doneOff: uint64) (refv: uint32) =
+        // When no explicit NBIO 2.3 HDP_FLUSH pair is configured, loopback
+        // unmodeled adjacent REQ/DONE pairs (DONE = REQ + 4) so
+        // sdma_v5_2_ring_emit_hdp_flush and gfx_v10_0_ring_emit_hdp_flush
+        // complete without external writes while preserving modeled register
+        // tests (e.g. SDMA0 WPTR_POLL_ADDR).
+        let genericPair =
+            nbioHdpFlushPair.IsNone &&
+            reqOff <> 0UL && doneOff <> 0UL && doneOff = reqOff + 4UL &&
+            not (isModeledReg reqOff) && not (isModeledReg doneOff) &&
+            not (isGcIndirectReg reqOff) && not (isGcIndirectReg doneOff)
+        if genericPair then
+            nbioRegs.[reqOff] <- refv
+            nbioRegs.[doneOff] <- refv
+        else
+            writeRegByByteOff reqOff refv
     let sdmaCopyBuf = Array.zeroCreate<byte> 4096
     let cpDmaBuf = Array.zeroCreate<byte> 4096
     let computeAtomicOp (code: uint32) (wide: bool) (old: uint64) (src: uint64) =
@@ -1484,20 +1504,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     let doneOff = uint64 (dw 1 &&& 0xFFFFFFFCu)
                     let reqOff = uint64 (dw 2 &&& 0xFFFFFFFCu)
                     if hdpFlush then
-                        // When no explicit NBIO 2.3 HDP_FLUSH pair is configured, loopback
-                        // unmodeled adjacent REQ/DONE pairs (DONE = REQ + 4) so
-                        // sdma_v5_2_ring_emit_hdp_flush completes without external writes
-                        // while preserving modeled register tests (e.g. SDMA0 WPTR_POLL_ADDR).
-                        let genericPair =
-                            nbioHdpFlushPair.IsNone &&
-                            reqOff <> 0UL && doneOff <> 0UL && doneOff = reqOff + 4UL &&
-                            not (isModeledReg reqOff) && not (isModeledReg doneOff) &&
-                            not (isGcIndirectReg reqOff) && not (isGcIndirectReg doneOff)
-                        if genericPair then
-                            nbioRegs.[reqOff] <- refv
-                            nbioRegs.[doneOff] <- refv
-                        else
-                            writeRegByByteOff reqOff refv
+                        writeHdpFlushReq reqOff doneOff refv
                     let v = readRegByByteOff doneOff
                     if Cmp.test func (v &&& mask) (refv &&& mask) then 6, false, false else 0, true, false
         | 10u -> // SDMA_OP_ATOMIC (navi10_sdma_pkt_open.h, integer TC_OPs)
@@ -2060,7 +2067,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let op1 = (ctl >>> 6) &&& 3u
                             let refv, mask = dw 4, dw 5
                             if op1 = 1u && memSpace = 0u then
-                                writeRegByByteOff (uint64 (dw 2 &&& 0x3FFFFu) * 4UL) refv
+                                let reqOff = uint64 (dw 2 &&& 0x3FFFFu) * 4UL
+                                let doneOff = uint64 (dw 3 &&& 0x3FFFFu) * 4UL
+                                writeHdpFlushReq reqOff doneOff refv
                             if memSpace = 1u then
                                 let addr = mcPair (dw 2 &&& 0xFFFFFFFCu) (dw 3)
                                 match readMcU32V vmid addr true with
@@ -2859,7 +2868,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         let newRptr = BitConverter.ToUInt32(buf, 0)
                         ihRegs.[ring.RptrReg] <- newRptr
                         // RPTR_REARM (bit 21): re-raise vector 0 if unread entries remain.
-                        if ihEnabledOf ring && (ihCntlOf ring &&& (1u <<< 21)) <> 0u && (newRptr &&& 0x3FFFCu) <> ring.Wptr then
+                        if ihEnabledOf ring && (ihCntlOf ring &&& (1u <<< 21)) <> 0u && ihUnread ring newRptr then
                             host.RaiseVector 0
             // GFX10 CP ring 0 doorbell (WDOORBELL64 in gfx_v10_0.c).
             if not matched && len = 8 then
@@ -2985,7 +2994,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         elif off = ring.RptrReg then
                             handled <- true
                             ihRegs.[off] <- value
-                            if ihEnabledOf ring && (ihCntlOf ring &&& (1u <<< 21)) <> 0u && (value &&& 0x3FFFCu) <> ring.Wptr then
+                            if ihEnabledOf ring && (ihCntlOf ring &&& (1u <<< 21)) <> 0u && ihUnread ring value then
                                 host.RaiseVector 0
                 if not handled then ihRegs.[off] <- value
             | _ when isHqdReg off ->

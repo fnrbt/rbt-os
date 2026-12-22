@@ -4411,6 +4411,520 @@ let private testDiscoveryEdgeCases () =
         (not nullOk && not cap59Ok && cap20kOk && cap20kIps = 13)
         $"null={nullOk} cap59={cap59Ok} cap20k={cap20kOk}(ips={cap20kIps})"
 
+let private testNavi22IhRing2Stress () =
+    let host, dev, mem, _, _, ossOff, get, set, db32, _, _, readIv, _ = makeNavi22TestEnv ()
+    let ring0 = 0x0D00_0000UL
+    let ring1 = 0x0D01_0000UL
+    let ring2 = 0x0D02_0000UL
+    let wb0Addr = 0x0D03_0000UL
+    mem.Write32(wb0Addr, 0xDEAD_BEEFu)
+
+    // Configure ring 0 (512B, WB enabled), ring 1 (256B, no WB), ring 2 (256B = 8 slots / 7 usable, WB bit set to confirm ignored).
+    let cntl0 = 1u ||| (7u <<< 1) ||| (1u <<< 8) ||| (1u <<< 16) ||| (1u <<< 17) ||| (1u <<< 21) // 512B
+    let cntl1 = 1u ||| (6u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17) ||| (1u <<< 21) // 256B
+    let cntl2 = 1u ||| (6u <<< 1) ||| (1u <<< 8) ||| (1u <<< 16) ||| (1u <<< 17) ||| (1u <<< 21) // 256B
+    set (ossOff (Navi22Regs.IH_VMID_0_LUT + 4)) 0x4444u
+    set (ossOff Navi22Regs.IH_RB_WPTR_ADDR_LO) (uint32 wb0Addr)
+    set (ossOff Navi22Regs.IH_RB_WPTR_ADDR_HI) (uint32 (wb0Addr >>> 32))
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ring0 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ring0 >>> 40))
+    set (ossOff Navi22Regs.IH_DOORBELL_RPTR) ((1u <<< 28) ||| 0x3Cu)
+    set (ossOff Navi22Regs.IH_RB_CNTL) cntl0
+
+    set (ossOff Navi22Regs.IH_RB_BASE_RING1) (uint32 (ring1 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI_RING1) (uint32 (ring1 >>> 40))
+    set (ossOff Navi22Regs.IH_DOORBELL_RPTR_RING1) ((1u <<< 28) ||| 0x40u)
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) cntl1
+
+    // Disabled/misconfigured ring 2 must drop cleanly before enable.
+    let dropBeforeEnable =
+        not (dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xBAD0u, 0u, 0u, 0u)) &&
+        dev.IhRingDropped 2 = 1L && dev.IhRingPosted 2 = 0L
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) (1u ||| (6u <<< 1)) // ENABLE_INTR = 0
+    let dropNoIntr = not (dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xBAD1u, 0u, 0u, 0u)) && dev.IhRingDropped 2 = 2L
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) cntl2 // BASE = 0
+    let dropZeroBase = not (dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xBAD2u, 0u, 0u, 0u)) && dev.IhRingDropped 2 = 3L
+    set (ossOff Navi22Regs.IH_RB_BASE_RING2) (uint32 (ring2 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI_RING2) (uint32 (ring2 >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) (1u ||| (3u <<< 1) ||| (1u <<< 17)) // size shift 3 (< 4)
+    let dropSmallSize = not (dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xBAD3u, 0u, 0u, 0u)) && dev.IhRingDropped 2 = 4L
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) (1u ||| (17u <<< 1) ||| (1u <<< 17)) // size shift 17 (> 16)
+    let dropLargeSize = not (dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xBAD4u, 0u, 0u, 0u)) && dev.IhRingDropped 2 = 5L
+
+    // Enable ring 2 with disabled doorbell first, then enable doorbell 0x48.
+    set (ossOff Navi22Regs.IH_DOORBELL_RPTR_RING2) 0x48u // bit 28 = 0
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) cntl2
+    let initDrops = dev.IhRingDropped 2
+
+    // Baseline posts to rings 0 and 1.
+    dev.PostIvToRing(0, 0x08, 224, 0, 1, 0xA000_0001u, 0u, 0u, 0u) |> ignore
+    dev.PostIvToRing(1, 0x1B, 0, 1, 2, 0xB000_0001u, 0u, 0u, 0u) |> ignore
+    let wb0AfterR0 = mem.Read32 wb0Addr
+    let r0Posted0 = dev.IhRingPosted 0
+    let r1Posted0 = dev.IhRingPosted 1
+    let r0Wptr0 = dev.IhRingWptr 0
+    let r1Wptr0 = dev.IhRingWptr 1
+
+    // Disabled doorbell write must not alter IH_RB_RPTR_RING2.
+    db32 0x48 32u
+    let disabledDbIgnored = dev.IhRingRptr 2 = 0u
+    set (ossOff Navi22Regs.IH_DOORBELL_RPTR_RING2) ((1u <<< 28) ||| 0x48u)
+
+    // Fill ring 2 (7 usable slots) + 3 overflow drops (total 10 posts).
+    let mutOk =
+        [| for i in 0 .. 9 ->
+            dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xC000_0000u + uint32 i, uint32 i, 0u, 0u) |]
+        |> Array.forall id
+    let wptrOv = get (ossOff Navi22Regs.IH_RB_WPTR_RING2)
+    let ovfOk =
+        mutOk &&
+        dev.IhRingPosted 2 = 7L &&
+        dev.IhRingDropped 2 = initDrops + 3L &&
+        dev.IhRingOverflow 2 && (wptrOv &&& 1u) = 1u && wptrOv = 225u &&
+        // Complete isolation from rings 0 and 1 and ring 0 writeback pointer.
+        not (dev.IhRingOverflow 0) && not (dev.IhRingOverflow 1) &&
+        dev.IhRingPosted 0 = r0Posted0 && dev.IhRingPosted 1 = r1Posted0 &&
+        dev.IhRingWptr 0 = r0Wptr0 && dev.IhRingWptr 1 = r1Wptr0 &&
+        dev.IhRingDropped 0 = 0L && dev.IhRingDropped 1 = 0L &&
+        mem.Read32 wb0Addr = wb0AfterR0
+
+    // Clear overflow via IH_RB_CNTL_RING2 bit 31 and drain with RPTR_REARM.
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) (cntl2 ||| 0x80000000u)
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) cntl2
+    let ovfCleared = not (dev.IhRingOverflow 2) && get (ossOff Navi22Regs.IH_RB_WPTR_RING2) = 224u
+    let vecBeforeDb1 = host.Vectors.Count
+    db32 0x48 96u // partial drain via BAR2 doorbell (slots 0..2 consumed, 3..6 remain)
+    let dbRearmOk = host.Vectors.Count = vecBeforeDb1 + 1 && dev.IhRingRptr 2 = 96u
+    let vecBeforeMmio1 = host.Vectors.Count
+    set (ossOff Navi22Regs.IH_RB_RPTR_RING2) 128u // partial drain via MMIO
+    let mmioRearmOk = host.Vectors.Count = vecBeforeMmio1 + 1 && dev.IhRingRptr 2 = 128u
+    let vecBeforeFull = host.Vectors.Count
+    db32 0x48 224u // exact drain
+    let exactSilent = host.Vectors.Count = vecBeforeFull
+
+    // Wraparound stress: RPTR is at 224 (slot 7). Post 7 entries (slots 7, 0, 1, 2, 3, 4, 5) + 2 overflow drops.
+    let dropBeforeWrap = dev.IhRingDropped 2
+    for i in 0 .. 8 do
+        dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xC100_0000u + uint32 i, 0u, 0u, 0u) |> ignore
+    let _, _, pSlot7, dSlot7, _, _ = readIv ring2 7
+    let _, _, pSlot0, dSlot0, _, _ = readIv ring2 0
+    let _, _, pSlot5, dSlot5, _, _ = readIv ring2 5
+    let wptrWrap = get (ossOff Navi22Regs.IH_RB_WPTR_RING2)
+    let wrapFillOk =
+        dev.IhRingPosted 2 = 14L && dev.IhRingDropped 2 = dropBeforeWrap + 2L &&
+        dev.IhRingOverflow 2 && (wptrWrap &&& 0x3FFFCu) = 192u && (wptrWrap &&& 1u) = 1u &&
+        pSlot7 = 0x4444u && dSlot7 = 0xC100_0000u &&
+        pSlot0 = 0x4444u && dSlot0 = 0xC100_0001u &&
+        pSlot5 = 0x4444u && dSlot5 = 0xC100_0006u
+
+    // Clear overflow and test unmasked wrapped RPTR_REARM (256 + 192 = 448 == 192 mod 256 -> silent; 256 + 160 -> re-arm).
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) (cntl2 ||| 0x80000000u)
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) cntl2
+    let vecBeforeUnmaskedRearm = host.Vectors.Count
+    db32 0x48 (256u + 160u) // slot 5 unread
+    let unmaskedRearmOk = host.Vectors.Count = vecBeforeUnmaskedRearm + 1
+    let vecBeforeUnmaskedSilent = host.Vectors.Count
+    db32 0x48 (256u + 192u) // equals WPTR 192 mod 256 -> must NOT spuriously re-raise
+    let unmaskedSilentDbOk = host.Vectors.Count = vecBeforeUnmaskedSilent
+    let vecBeforeUnmaskedMmio = host.Vectors.Count
+    set (ossOff Navi22Regs.IH_RB_RPTR_RING2) (256u + 192u)
+    let unmaskedSilentMmioOk = host.Vectors.Count = vecBeforeUnmaskedMmio
+    db32 0x48 192u
+
+    // RPTR_REARM = 0 must stay silent even when unread entries remain.
+    let cntl2NoRearm = cntl2 &&& ~~~(1u <<< 21)
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) cntl2NoRearm
+    dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xC200_0001u, 0u, 0u, 0u) |> ignore
+    dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xC200_0002u, 0u, 0u, 0u) |> ignore
+    let vecNoRearm = host.Vectors.Count
+    db32 0x48 224u // 1 unread entry remains
+    let noRearmSilent = host.Vectors.Count = vecNoRearm
+    db32 0x48 0u
+
+    // WPTR_OVERFLOW_ENABLE = 0 drops entries and raises vector 0 without setting RB_OVERFLOW bit 0.
+    let cntl2NoOvf = 1u ||| (6u <<< 1) ||| (1u <<< 17)
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) cntl2NoOvf
+    let dropNoOvfBefore = dev.IhRingDropped 2
+    for i in 0 .. 7 do
+        dev.PostIvToRing(2, 0x14, 181, 2, 4, 0xC300_0000u + uint32 i, 0u, 0u, 0u) |> ignore
+    let noOvfFlagOk =
+        not (dev.IhRingOverflow 2) && (get (ossOff Navi22Regs.IH_RB_WPTR_RING2) &&& 1u) = 0u &&
+        dev.IhRingDropped 2 = dropNoOvfBefore + 1L
+
+    // Direct MMIO write to IH_RB_WPTR_RING2 clears overflow and masks alignment bits.
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING2) cntl2
+    db32 0x48 0u
+    set (ossOff Navi22Regs.IH_RB_WPTR_RING2) 0x3FFFFu
+    let mmioWptrOk = get (ossOff Navi22Regs.IH_RB_WPTR_RING2) = 0x3FFFCu && not (dev.IhRingOverflow 2)
+
+    // Verify ring 0 and ring 1 IV contents and WB0 remained completely intact.
+    let _, ts0, _, d0_0, _, _ = readIv ring0 0
+    let _, ts1, _, d1_0, _, _ = readIv ring1 0
+    let _, ts2, _, _, _, _ = readIv ring2 7
+    let crossRingOk =
+        d0_0 = 0xA000_0001u && d1_0 = 0xB000_0001u &&
+        ts0 < ts1 && ts1 < ts2 &&
+        mem.Read32 wb0Addr = wb0AfterR0 &&
+        dev.IhRingPosted 0 = r0Posted0 && dev.IhRingPosted 1 = r1Posted0
+
+    // Reset() must clean all IH ring 2 (and ring 0/1) state and registers.
+    dev.Reset()
+    let rstOk =
+        not (dev.IhRingEnabled 0) && not (dev.IhRingEnabled 1) && not (dev.IhRingEnabled 2) &&
+        dev.IhRingPosted 2 = 0L && dev.IhRingDropped 2 = 0L && not (dev.IhRingOverflow 2) &&
+        dev.IhRingRptr 2 = 0u && dev.IhRingWptr 2 = 0u &&
+        get (ossOff Navi22Regs.IH_RB_CNTL_RING2) = 0u &&
+        get (ossOff Navi22Regs.IH_RB_BASE_RING2) = 0u &&
+        get (ossOff Navi22Regs.IH_RB_BASE_HI_RING2) = 0u &&
+        get (ossOff Navi22Regs.IH_RB_RPTR_RING2) = 0u &&
+        get (ossOff Navi22Regs.IH_RB_WPTR_RING2) = 0u &&
+        get (ossOff Navi22Regs.IH_DOORBELL_RPTR_RING2) = 0u &&
+        not (dev.PostIvToRing(2, 0x14, 181, 2, 4, 1u, 0u, 0u, 0u)) &&
+        dev.IhRingDropped 2 = 1L
+
+    check "Navi IH v5.0 ring 2 stress: gating, overflow, wraparound, RPTR_REARM, isolation & reset"
+        (dropBeforeEnable && dropNoIntr && dropZeroBase && dropSmallSize && dropLargeSize &&
+         disabledDbIgnored && ovfOk && ovfCleared && dbRearmOk && mmioRearmOk && exactSilent &&
+         wrapFillOk && unmaskedRearmOk && unmaskedSilentDbOk && unmaskedSilentMmioOk &&
+         noRearmSilent && noOvfFlagOk && mmioWptrOk && crossRingOk && rstOk)
+        $"gate={dropBeforeEnable}/{dropNoIntr}/{dropZeroBase}/{dropSmallSize}/{dropLargeSize} dbDis={disabledDbIgnored} ovf={ovfOk}/{ovfCleared} rearm={dbRearmOk}/{mmioRearmOk}/{exactSilent} wrap={wrapFillOk}/{unmaskedRearmOk}/{unmaskedSilentDbOk}/{unmaskedSilentMmioOk} noRearm={noRearmSilent} noOvf={noOvfFlagOk} wptr={mmioWptrOk} iso={crossRingOk} rst={rstOk}"
+
+let private testNavi22MultiVmidFaultStress () =
+    let _, dev, mem, gcOff, gc1Off, ossOff, get, set, _, db64, map4Level, readIv, writeDwords = makeNavi22TestEnv ()
+    let sdmaOff inst rel = gcOff (rel + inst * Navi22Regs.SDMA_INSTANCE_STRIDE)
+    let pm4 op cnt = (3u <<< 30) ||| ((uint32 cnt &&& 0x3FFFu) <<< 16) ||| (op <<< 8)
+
+    // IH ring 0 (1024B) for traps/EOPs; IH ring 1 (512B = 16 slots, 15 usable) for UTCL2 retry faults.
+    let ring0 = 0x0E00_0000UL
+    let ring1 = 0x0E01_0000UL
+    let cntl0 = 1u ||| (8u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17) ||| (1u <<< 21) // 1024B
+    let cntl1 = 1u ||| (7u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17) ||| (1u <<< 21) // 512B
+    set (ossOff (Navi22Regs.IH_VMID_0_LUT + 1)) 0x1111u
+    set (ossOff (Navi22Regs.IH_VMID_0_LUT + 2)) 0x2222u
+    set (ossOff (Navi22Regs.IH_VMID_0_LUT + 3)) 0x3333u
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ring0 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ring0 >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL) cntl0
+    set (ossOff Navi22Regs.IH_RB_BASE_RING1) (uint32 (ring1 >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI_RING1) (uint32 (ring1 >>> 40))
+    set (ossOff Navi22Regs.IH_DOORBELL_RPTR_RING1) ((1u <<< 28) ||| 0x44u)
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) cntl1
+
+    // Enable retry-fault routing to IH ring 1 (CRASH_ON_RETRY = 0).
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL2) Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL2_ENABLE_RETRY_INT
+
+    // Independent 4-level page tables for VMID 1 (SDMA0), VMID 2 (SDMA1), VMID 3 (GFX10).
+    let basePhys = 0x2600_0000UL
+    let rbSdma0 = basePhys + 0x00_0000UL
+    let rbSdma1 = basePhys + 0x01_0000UL
+    let rbGfx = basePhys + 0x02_0000UL
+    let pt1 = basePhys + 0x03_0000UL
+    let pt2 = basePhys + 0x04_0000UL
+    let pt3 = basePhys + 0x05_0000UL
+    let v1Src = basePhys + 0x06_0000UL
+    let v1Ib  = basePhys + 0x06_1000UL
+    let v1Rec = basePhys + 0x06_2000UL
+    let v2Src = basePhys + 0x07_0000UL
+    let v2Ib  = basePhys + 0x07_1000UL
+    let v2Rec = basePhys + 0x07_2000UL
+    let v3Ib  = basePhys + 0x08_0000UL
+    let v3Rec = basePhys + 0x08_1000UL
+    let fence1 = basePhys + 0x09_0000UL
+    let fence2 = basePhys + 0x09_0100UL
+    let eopAddr = basePhys + 0x09_0200UL
+
+    let va1Base = 0x0001_0000_0000UL
+    let va2Base = 0x0002_0000_0000UL
+    let va3Base = 0x0003_0000_0000UL
+    map4Level 1 pt1 va1Base (va1Base + 0x10_0000UL) [| v1Src; v1Ib |]
+    map4Level 2 pt2 va2Base (va2Base + 0x10_0000UL) [| v2Src; v2Ib |]
+    map4Level 3 pt3 va3Base (va3Base + 0x10_0000UL) [| v3Ib |]
+
+    // Setup SDMA0 (db 0x20), SDMA1 (db 0x28), GFX10 CP ring 0 (db 0x30).
+    set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+    set (gc1Off Navi22Regs.SDMA1_UCODE_DATA) 1u
+    let setupSdma inst rbBase dbDw =
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (rbBase >>> 8))
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (rbBase >>> 40))
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_RB_CNTL) ((1u <<< 0) ||| (9u <<< 1)) // 2048B
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_IB_CNTL) 1u
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_DOORBELL) (1u <<< 28)
+        set (sdmaOff inst Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET) (uint32 dbDw <<< 2)
+        set (sdmaOff inst Navi22Regs.SDMA0_CNTL) 1u
+        set (sdmaOff inst Navi22Regs.SDMA0_F32_CNTL) 0u
+    setupSdma 0 rbSdma0 0x20
+    setupSdma 1 rbSdma1 0x28
+
+    set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (rbGfx >>> 8))
+    set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (rbGfx >>> 40))
+    set (gcOff Navi22Regs.CP_RB0_CNTL) 9u // 1024 dwords = 4096 bytes
+    set (gcOff Navi22Regs.CP_RB_VMID) 0u
+    set (gcOff Navi22Regs.CP_RB_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x30u <<< 2))
+    set (gcOff Navi22Regs.CP_INT_CNTL_RING0) (1u <<< 26)
+    set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+    set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+
+    let sdmaWps = [| 0UL; 0UL |]
+    let mutable cpWp = 0UL
+    let submitSdma inst rb dbDw (dws: uint32[]) =
+        writeDwords (rb + (sdmaWps.[inst] % 2048UL)) dws
+        sdmaWps.[inst] <- sdmaWps.[inst] + uint64 (dws.Length * 4)
+        db64 dbDw sdmaWps.[inst]
+    let submitCp (dws: uint32[]) =
+        writeDwords (rbGfx + (cpWp % 1024UL) * 4UL) dws
+        cpWp <- cpWp + uint64 dws.Length
+        db64 0x30 cpWp
+
+    let sdmaCopy bytes src dst =
+        [| 1u; bytes - 1u; 0u; uint32 src; uint32 (src >>> 32); uint32 dst; uint32 (dst >>> 32) |]
+    let sdmaIbCopy vmid ibPhys ibVa slot bytes src dst =
+        let off = uint64 (slot * 0x40)
+        let dws = sdmaCopy bytes src dst
+        writeDwords (ibPhys + off) dws
+        let va = ibVa + off
+        [| 4u ||| (uint32 vmid <<< 16); uint32 va; uint32 (va >>> 32); uint32 dws.Length; 0u; 0u |]
+    let gfxIb pktLen vmid (ibVa: uint64) =
+        [| pm4 Navi22Regs.PACKET3_INDIRECT_BUFFER 2
+           uint32 ibVa; uint32 (ibVa >>> 32)
+           uint32 pktLen ||| (uint32 vmid <<< 24) |]
+    let gfxWriteDataMem (dst: uint64) (v: uint32) =
+        [| pm4 Navi22Regs.PACKET3_WRITE_DATA 3
+           (5u <<< 8) ||| (1u <<< 20)
+           uint32 dst; uint32 (dst >>> 32); v |]
+    let gfxReleaseMemEop (dst: uint64) (v: uint32) =
+        [| pm4 Navi22Regs.PACKET3_RELEASE_MEM 5
+           0u
+           (1u <<< 29) ||| (2u <<< 24)
+           uint32 dst; uint32 (dst >>> 32); v; 0u |]
+
+    // Phase 1: Interleaved read/write faults across VMIDs 1, 2, 3 and SDMA0, SDMA1, GFX10.
+    let fault1W = va1Base + 0x2000UL
+    let fault1R = va1Base + 0x3000UL
+    let fault2R = va2Base + 0x2000UL
+    let fault2W = va2Base + 0x3000UL
+    let fault3W = va3Base + 0x2000UL
+    let fault3IbR = va3Base + 0x4000UL
+
+    submitSdma 0 rbSdma0 0x20 (sdmaIbCopy 1 v1Ib (va1Base + 0x1000UL) 0 4u va1Base fault1W)
+    let stFirst = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let loFirst = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32)
+    let hiFirst = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32)
+    let firstOk =
+        dev.SdmaFaulted 0 && not (dev.SdmaFaulted 1) && not dev.CpFaulted &&
+        (stFirst &&& 1u) = 0u && ((stFirst >>> 8) &&& 1u) = 1u &&
+        ((stFirst >>> 18) &&& 1u) = 1u && ((stFirst >>> 20) &&& 0xFu) = 1u &&
+        (uint64 loFirst ||| (uint64 hiFirst <<< 32)) = (fault1W >>> 12)
+
+    submitSdma 1 rbSdma1 0x28 (sdmaIbCopy 2 v2Ib (va2Base + 0x1000UL) 0 4u fault2R va2Base)
+    let v3WriteIb = gfxWriteDataMem fault3W 0x3333_CAFEu
+    writeDwords v3Ib v3WriteIb
+    submitCp (gfxIb v3WriteIb.Length 3 va3Base)
+    submitCp (gfxIb 4 3 fault3IbR)
+    submitSdma 0 rbSdma0 0x20 (sdmaIbCopy 1 v1Ib (va1Base + 0x1000UL) 1 4u fault1R va1Base)
+    submitSdma 1 rbSdma1 0x28 (sdmaIbCopy 2 v2Ib (va2Base + 0x1000UL) 1 4u va2Base fault2W)
+
+    let stAfter6 = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let loAfter6 = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32)
+    let hiAfter6 = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32)
+    let latchedFirstPreserved =
+        dev.SdmaFaulted 0 && dev.SdmaFaulted 1 && dev.CpFaulted &&
+        (stAfter6 &&& 1u) = 1u && ((stAfter6 >>> 18) &&& 1u) = 1u &&
+        ((stAfter6 >>> 20) &&& 0xFu) = 1u &&
+        loAfter6 = loFirst && hiAfter6 = hiFirst &&
+        dev.IhRingPosted 1 = 6L && dev.IhRingPosted 0 = 0L
+
+    let checkFaultIv slot expectVmid expectPasid (expectVa: uint64) expectWrite expectMore =
+        let h, _, p, d0, d1, d2 = readIv ring1 slot
+        let dirBit = if expectWrite then Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE else Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_READ
+        let otherDir = if expectWrite then Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_READ else Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_WRITE
+        (h &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_UTCL2 &&
+        ((h >>> 8) &&& 0xFFu) = uint32 Navi22Regs.UTCL2_1_0_SRCID_FAULT &&
+        ((h >>> 16) &&& 0xFFu) = 1u && ((h >>> 24) &&& 0xFu) = uint32 expectVmid &&
+        p = uint32 expectPasid &&
+        d0 = uint32 (expectVa >>> 12) &&
+        (d1 &&& 0xFu) = (uint32 (expectVa >>> 44) &&& 0xFu) &&
+        (d1 &&& Navi22Regs.AMDGPU_GMC9_FAULT_SOURCE_DATA_RETRY) <> 0u &&
+        (d1 &&& dirBit) <> 0u && (d1 &&& otherDir) = 0u &&
+        ((d2 &&& 1u) <> 0u) = expectMore
+    let ivsOk =
+        checkFaultIv 0 1 0x1111 fault1W true false &&
+        checkFaultIv 1 2 0x2222 fault2R false true &&
+        checkFaultIv 2 3 0x3333 fault3W true true &&
+        checkFaultIv 3 3 0x3333 fault3IbR false true &&
+        checkFaultIv 4 1 0x1111 fault1R false true &&
+        checkFaultIv 5 2 0x2222 fault2W true true
+
+    // Phase 2: Clear fault latch, verify fresh high-address (bit 44+ nibble) read fault latches cleanly.
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+    let clearedOk =
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) = 0u &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32) = 0u &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32) = 0u
+    let highVa3R = 0x0000_5000_3000_0000UL
+    submitCp (gfxIb 4 3 highVa3R)
+    let stHi = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let loHi = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32)
+    let hiHi = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32)
+    let highFaultOk =
+        (stHi &&& 1u) = 0u && ((stHi >>> 18) &&& 1u) = 0u && ((stHi >>> 20) &&& 0xFu) = 3u &&
+        loHi = uint32 (highVa3R >>> 12) && hiHi = 5u &&
+        checkFaultIv 6 3 0x3333 highVa3R false false
+    set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) 1u
+
+    // Phase 3: Per-VMID TLB invalidation isolation across ENG0, ENG1, ENG2.
+    set (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_REQ + 0)) (1u <<< 1)
+    set (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_REQ + 1)) (1u <<< 2)
+    set (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_REQ + 2)) (1u <<< 3)
+    let tlbIso1 =
+        get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 0)) = (1u <<< 1) &&
+        get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 1)) = (1u <<< 2) &&
+        get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 2)) = (1u <<< 3) &&
+        get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 3)) = 0u
+    set (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_REQ + 0)) (1u <<< 2)
+    let tlbIso2 =
+        get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 0)) = (1u <<< 2) &&
+        get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 2)) = (1u <<< 3)
+
+    // Phase 4: Remap VMIDs 1, 2, 3 and resume SDMA0, SDMA1, GFX10 cleanly.
+    map4Level 1 pt1 va1Base (va1Base + 0x10_0000UL) [| v1Src; v1Ib; v1Rec |]
+    map4Level 2 pt2 va2Base (va2Base + 0x10_0000UL) [| v2Src; v2Ib; v2Rec |]
+    map4Level 3 pt3 va3Base (va3Base + 0x10_0000UL) [| v3Ib; basePhys + 0x08_2000UL; v3Rec |]
+    mem.Write32(v1Src, 0x1111_BEEFu)
+    mem.Write32(v2Src, 0x2222_BEEFu)
+
+    submitSdma 0 rbSdma0 0x20 (Array.concat [| sdmaIbCopy 1 v1Ib (va1Base + 0x1000UL) 2 4u va1Base fault1W; [| 5u; uint32 fence1; uint32 (fence1 >>> 32); 0xF101u; 6u; 0x1001u |] |])
+    submitSdma 1 rbSdma1 0x28 (Array.concat [| sdmaIbCopy 2 v2Ib (va2Base + 0x1000UL) 2 4u va2Base (va2Base + 0x2000UL); [| 5u; uint32 fence2; uint32 (fence2 >>> 32); 0xF202u; 6u; 0x2002u |] |])
+    let v3RecIb = gfxWriteDataMem fault3W 0x3333_BEEFu
+    writeDwords (v3Ib + 0x100UL) v3RecIb
+    submitCp (Array.concat [| gfxIb v3RecIb.Length 3 (va3Base + 0x100UL); gfxReleaseMemEop eopAddr 0xE030u |])
+
+    let r0c0, _, _, _, _, _ = readIv ring0 0
+    let r0c1, _, _, _, _, _ = readIv ring0 1
+    let r0c2, _, _, _, _, _ = readIv ring0 2
+    let resumeOk =
+        not (dev.SdmaFaulted 0) && not (dev.SdmaFaulted 1) && not dev.CpFaulted &&
+        mem.Read32 v1Rec = 0x1111_BEEFu && mem.Read32 fence1 = 0xF101u &&
+        mem.Read32 v2Rec = 0x2222_BEEFu && mem.Read32 fence2 = 0xF202u &&
+        mem.Read32 v3Rec = 0x3333_BEEFu && mem.Read32 eopAddr = 0xE030u &&
+        dev.IhRingPosted 1 = 7L && dev.IhRingPosted 0 = 3L &&
+        (r0c0 &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_SDMA0 &&
+        (r0c1 &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_SDMA1 &&
+        (r0c2 &&& 0xFFu) = uint32 Navi22Regs.IH_CLIENTID_GRBM_CP &&
+        ((r0c2 >>> 8) &&& 0xFFu) = uint32 Navi22Regs.GFX_10_1_SRCID_CP_EOP_INTERRUPT
+
+    // Phase 5: Reset() cleanup.
+    dev.Reset()
+    let rstOk =
+        not (dev.SdmaFaulted 0) && not (dev.SdmaFaulted 1) && not dev.CpFaulted &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS) = 0u &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32) = 0u &&
+        get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32) = 0u &&
+        get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 0)) = 0u &&
+        get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 1)) = 0u &&
+        get (gcOff (Navi22Regs.GCVM_INVALIDATE_ENG0_ACK + 2)) = 0u
+
+    check "Navi multi-VMID concurrent GCVM_L2_PROTECTION_FAULT routing, TLB isolation & resume"
+        (firstOk && latchedFirstPreserved && ivsOk && clearedOk && highFaultOk && tlbIso1 && tlbIso2 && resumeOk && rstOk)
+        $"f1={firstOk} latch={latchedFirstPreserved} ivs={ivsOk} clr={clearedOk} hi={highFaultOk} tlb={tlbIso1}/{tlbIso2} rec={resumeOk} rst={rstOk}"
+
+let private testNavi22Gfx10WaitRegMemHdpFlushParity () =
+    let pm4 op cnt = (3u <<< 30) ||| ((uint32 cnt &&& 0x3FFFu) <<< 16) ||| (op <<< 8)
+    let buf = Array.zeroCreate<byte> 8
+    let makeCpEnv () =
+        let _, dev, mem, gcOff, _, _, get, set, _, db64, _, _, writeDwords = makeNavi22TestEnv ()
+        let rb = 0x3600_0000UL
+        let data = 0x3610_0000UL
+        set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (rb >>> 8))
+        set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (rb >>> 40))
+        set (gcOff Navi22Regs.CP_RB0_CNTL) 9u // 1024 dwords
+        set (gcOff Navi22Regs.CP_RB_VMID) 0u
+        set (gcOff Navi22Regs.CP_RB_DOORBELL_CONTROL) ((1u <<< 30) ||| (0x34u <<< 2))
+        set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+        let mutable wp = 0UL
+        dev, mem, get, set, data, (fun (dws: uint32[]) ->
+            writeDwords (rb + (wp % 1024UL) * 4UL) dws
+            wp <- wp + uint64 dws.Length
+            db64 0x34 wp)
+    let waitRegMem ctl regReqDw regDoneDw refv mask =
+        [| pm4 Navi22Regs.PACKET3_WAIT_REG_MEM 5; ctl; regReqDw; regDoneDw; refv; mask; 0x20u |]
+    let writeDataMem (dst: uint64) (v: uint32) =
+        [| pm4 Navi22Regs.PACKET3_WRITE_DATA 3; (5u <<< 8) ||| (1u <<< 20); uint32 dst; uint32 (dst >>> 32); v |]
+    let op1Eq = (1u <<< 6) ||| 3u // op1=1 (write, wait, write), memSpace=0, func=3 (equal)
+    let op0Eq = 3u // op1=0 (wait only), memSpace=0, func=3 (equal)
+
+    // 1. Explicit ConfigureHdpFlushLoopback (non-adjacent REQ/DONE pair).
+    let dev1, mem1, get1, set1, data1, submit1 = makeCpEnv ()
+    let cfgReq = 0x03F4_0UL
+    let cfgDone = 0x03F6_0UL
+    dev1.ConfigureHdpFlushLoopback(cfgReq, cfgDone)
+    let f1 = data1 + 0x00UL
+    let f2 = data1 + 0x04UL
+    let f3 = data1 + 0x08UL
+    let f4 = data1 + 0x0CUL
+    submit1 (Array.concat [| waitRegMem op1Eq (uint32 (cfgReq >>> 2)) (uint32 (cfgDone >>> 2)) 0x40u 0x40u; writeDataMem f1 0x4D10_0001u |])
+    let cfgOk =
+        not dev1.CpBlocked && not dev1.CpFaulted &&
+        get1 cfgReq = 0x40u && get1 cfgDone = 0x40u && mem1.Read32 f1 = 0x4D10_0001u
+
+    // Masked compare with extra set bits passes identically.
+    submit1 (Array.concat [| waitRegMem op1Eq (uint32 (cfgReq >>> 2)) (uint32 (cfgDone >>> 2)) 0x81u 0x80u; writeDataMem f2 0x4D10_0002u |])
+    let maskOk =
+        not dev1.CpBlocked && not dev1.CpFaulted &&
+        get1 cfgReq = 0x81u && get1 cfgDone = 0x81u && mem1.Read32 f2 = 0x4D10_0002u
+
+    // op1=0 (poll only) on cfgDone must NOT auto-write cfgReq; unblocks on external BAR5 write to cfgReq.
+    submit1 (Array.concat [| waitRegMem op0Eq (uint32 (cfgDone >>> 2)) 0u 0x200u 0x200u; writeDataMem f3 0x4D10_0003u |])
+    let op0Blocked = dev1.CpBlocked && not dev1.CpFaulted && mem1.Read32 f3 = 0u && get1 cfgReq = 0x81u
+    set1 cfgReq 0x200u
+    dev1.PollCp()
+    let op0Resumed = not dev1.CpBlocked && not dev1.CpFaulted && get1 cfgDone = 0x200u && mem1.Read32 f3 = 0x4D10_0003u
+
+    // Mismatched DONE register blocks even with op1=1.
+    submit1 (Array.concat [| waitRegMem op1Eq (uint32 (cfgReq >>> 2)) (uint32 ((cfgDone + 8UL) >>> 2)) 0x400u 0x400u; writeDataMem f4 0x4D10_0004u |])
+    let mismatchBlocked = dev1.CpBlocked && not dev1.CpFaulted && mem1.Read32 f4 = 0u
+    dev1.Reset()
+    let cfgResetOk = get1 cfgReq = 0u && get1 cfgDone = 0u
+
+    // 2. Unconfigured generic adjacent pair parity with SDMA_OP_POLL_REGMEM.
+    let dev2, mem2, get2, _, data2, submit2 = makeCpEnv ()
+    let genReq = 0x03F0_0UL
+    let genDone = 0x03F0_4UL
+    let g1 = data2 + 0x00UL
+    let g2 = data2 + 0x04UL
+    let g3 = data2 + 0x08UL
+    submit2 (Array.concat [| waitRegMem op1Eq (uint32 (genReq >>> 2)) (uint32 (genDone >>> 2)) 0x10u 0x10u; writeDataMem g1 0x4D10_0010u |])
+    let genOk =
+        not dev2.CpBlocked && not dev2.CpFaulted &&
+        get2 genReq = 0x10u && get2 genDone = 0x10u && mem2.Read32 g1 = 0x4D10_0010u
+
+    // Non-adjacent unconfigured pair must NOT auto-loopback.
+    let genReq2 = 0x03F2_0UL
+    let genDone2 = 0x03F2_8UL
+    submit2 (Array.concat [| waitRegMem op1Eq (uint32 (genReq2 >>> 2)) (uint32 (genDone2 >>> 2)) 0x20u 0x20u; writeDataMem g2 0x4D10_0020u |])
+    let nonAdjBlocked = dev2.CpBlocked && not dev2.CpFaulted && mem2.Read32 g2 = 0u
+
+    // Modeled adjacent register pair (SDMA0 WPTR_POLL_ADDR_HI/LO) must NOT auto-loopback.
+    let dev3, mem3, _, _, data3, submit3 = makeCpEnv ()
+    let modReq = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_HI)
+    let modDone = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_LO)
+    submit3 (Array.concat [| waitRegMem op1Eq (uint32 modReq) (uint32 modDone) 0x55u 0xFFu; writeDataMem g3 0x4D10_0030u |])
+    let modeledBlocked = dev3.CpBlocked && not dev3.CpFaulted && mem3.Read32 g3 = 0u
+
+    dev2.Reset()
+    let genResetOk = get2 genReq = 0u && get2 genDone = 0u
+
+    // 3. Default cold 3-arg Navi22 remains cold.
+    let cold = Navi22(TestHost(0), None, ReadOnlyMemory<byte>.Empty)
+    cold.BarRead(5, genReq, buf, 4)
+    let coldZero = BitConverter.ToUInt32(buf, 0) = 0u
+
+    check "Navi GFX10 PACKET3_WAIT_REG_MEM HDP flush parity with ConfigureHdpFlushLoopback"
+        (cfgOk && maskOk && op0Blocked && op0Resumed && mismatchBlocked && cfgResetOk &&
+         genOk && nonAdjBlocked && modeledBlocked && genResetOk && coldZero)
+        $"cfg={cfgOk} mask={maskOk} op0={op0Blocked}/{op0Resumed} mis={mismatchBlocked} cfgRst={cfgResetOk} gen={genOk} nonAdj={nonAdjBlocked} mod={modeledBlocked} genRst={genResetOk} cold={coldZero}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -4444,6 +4958,9 @@ let main argv =
             testNavi22HdpFlushLoopback ()
             testNavi22Sdma1RetryFaultStress ()
             testDiscoveryEdgeCases ()
+            testNavi22IhRing2Stress ()
+            testNavi22MultiVmidFaultStress ()
+            testNavi22Gfx10WaitRegMemHdpFlushParity ()
         else run c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
