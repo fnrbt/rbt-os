@@ -2245,6 +2245,7 @@ let private iwlRestartFw (state0: IwlState) (emitRfkill: bool) =
     let a = state0.SkuA
     let b = state0.SkuB
     let c = state0.SkuC
+    let prevRf = state0.Rfkill
     state0.Resuming <- true
     let ok =
         if iwlFhBoot state0 then iwlActivate state0 = 1 && iwlFhRun state0
@@ -2258,7 +2259,7 @@ let private iwlRestartFw (state0: IwlState) (emitRfkill: bool) =
         state0.Rfkill <- 0
         iwlTag ()
         putS (if emitRfkill then "rfkill off, firmware restored\n" else "controller recovered\n")
-        if emitRfkill && state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 0 0
+        if (emitRfkill || prevRf = 1) && state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 0 0
         true
     else
         let blocked = iwlBlocked state0
@@ -2266,7 +2267,7 @@ let private iwlRestartFw (state0: IwlState) (emitRfkill: bool) =
         state0.SkuB <- b
         state0.SkuC <- c
         iwlPowerDown state0
-        if blocked then state0.Rfkill <- 1
+        if blocked then iwlBlock state0
         state0.ResumeFailed <- not ok && not blocked
         if not ok && not blocked then iwlFail state0 "radio resume failed"
         false
@@ -2277,8 +2278,8 @@ let private iwlResume (state0: IwlState) =
 let private iwlRecoverTxQuarantine (state0: IwlState) =
     if not state0.TxQuarantined then true
     elif iwlBlocked state0 then
-        state0.Rfkill <- 1
         iwlPowerDown state0
+        iwlBlock state0
         false
     elif state0.TxRecoveryAttempts >= iwlMaxTxRecovery then false
     else
