@@ -13,7 +13,10 @@ fi
 
 flags=(
     -std=c11
-    -O2
+    -Os
+    -fno-jump-tables
+    -ffunction-sections
+    -fdata-sections
     -Wall
     -Wextra
     -Werror
@@ -39,7 +42,7 @@ gcc "${flags[@]}" -I"$here" -c "$here/jvm_class.c" -o "$tmp/jvm_class.o"
 gcc "${flags[@]}" -I"$here" -c "$here/jvm_vm.c" -o "$tmp/jvm_vm.o"
 gcc "${flags[@]}" -I"$here" -I"$pal_dir" -I"$tmp/fixtures" -c "$here/jvm_guest.c" -o "$tmp/jvm_guest.o"
 
-ld -static -z max-page-size=4096 -T "$pal_dir/pal.ld" \
+ld -static --gc-sections -z max-page-size=4096 -T "$pal_dir/pal.ld" \
     -o "$tmp/jvm_guest.elf" \
     "$tmp/jvm_guest.o" "$tmp/jvm_vm.o" "$tmp/jvm_class.o" "$tmp/rbt_pal.o"
 

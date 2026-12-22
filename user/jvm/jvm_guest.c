@@ -65,6 +65,7 @@ static jvm_class_t g_c_incomp;
 static jvm_class_t g_c_absm;
 static jvm_class_t g_c_unrel;
 static jvm_class_t g_c_w3;
+static jvm_class_t g_c_w4;
 static jvm_class_t g_c_bad;
 
 static int pal_clock_cb(void *ctx, uint64_t *out_ns) {
@@ -157,7 +158,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_incomp, g_class_IncompleteImpl, sizeof(g_class_IncompleteImpl)) != 0 ||
         load_cls(&g_c_absm, g_class_AbstractMethodImpl, sizeof(g_class_AbstractMethodImpl)) != 0 ||
         load_cls(&g_c_unrel, g_class_UnrelatedClass, sizeof(g_class_UnrelatedClass)) != 0 ||
-        load_cls(&g_c_w3, g_class_Wave3Test, sizeof(g_class_Wave3Test)) != 0) {
+        load_cls(&g_c_w3, g_class_Wave3Test, sizeof(g_class_Wave3Test)) != 0 ||
+        load_cls(&g_c_w4, g_class_Wave4Test, sizeof(g_class_Wave4Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -277,6 +279,25 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave3Test", "stringHelpersTest", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 1) {
         exit_code = 23;
+        goto done;
+    }
+
+    /* Wave 4 long arith/shifts, narrowing, acmp, wide, String.substring, StringBuilder. */
+    if (jvm_vm_invoke_static(&g_vm, "Wave4Test", "longArithTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave4Test", "narrowingTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave4Test", "acmpTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave4Test", "wideOpsTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave4Test", "stringSubstringTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave4Test", "stringBuilderTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave4Test", "stringBuilderOverflowCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1) {
+        exit_code = 24;
         goto done;
     }
 

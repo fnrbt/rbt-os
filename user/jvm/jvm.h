@@ -29,6 +29,8 @@ extern "C" {
 #define JVM_PAYLOAD_ALIGN       8U
 #define JVM_MAX_STATIC_FIELDS   64U
 #define JVM_MAX_NAME_LEN        128U
+#define JVM_SB_INIT_CAP         64U
+#define JVM_MAX_STRINGBUILDER_CAP 4096U
 #define JVM_DEFAULT_MAX_STEPS   1000000U
 
 /* Status / error codes. */
@@ -52,7 +54,8 @@ typedef enum jvm_status {
     JVM_ERR_FRAME_OVERFLOW = -16,
     JVM_ERR_VERIFY = -17,
     JVM_ERR_UNCAUGHT_EX = -18,
-    JVM_ERR_STEP_LIMIT = -19
+    JVM_ERR_STEP_LIMIT = -19,
+    JVM_ERR_ACCESS_DENIED = -20
 } jvm_status_t;
 
 /* Constant pool tags (JVMS §4.4). */
@@ -186,7 +189,8 @@ typedef enum jvm_obj_kind {
     JVM_OBJ_BYTE_ARRAY = 3,
     JVM_OBJ_STRING = 4,
     JVM_OBJ_REF_ARRAY = 5,
-    JVM_OBJ_CLASS = 6
+    JVM_OBJ_CLASS = 6,
+    JVM_OBJ_STRINGBUILDER = 7
 } jvm_obj_kind_t;
 
 typedef struct jvm_obj {
@@ -224,6 +228,19 @@ typedef struct jvm_frame {
     jvm_val_t stack[JVM_MAX_STACK_DEPTH];
 } jvm_frame_t;
 
+/* Capability-scoped Packages/1 .class reader callback (zero ambient paths).
+ * Return 0 on success with (*out_bytes, *out_len) set to immutable .class bytes,
+ * JVM_ERR_ACCESS_DENIED if the capability is revoked/invalid, or non-zero
+ * (e.g. -1 / JVM_ERR_NOT_FOUND) if the 128-bit content hash is unknown.
+ */
+typedef int (*jvm_pkg_read_fn)(
+    void *ctx,
+    uint64_t pkg_cap,
+    uint64_t hash_hi,
+    uint64_t hash_lo,
+    const uint8_t **out_bytes,
+    size_t *out_len);
+
 /* Explicit capability callbacks for rbt.cap.* natives.
  * If allow_* is 0 or the callback is NULL, calls throw SecurityException.
  */
@@ -241,6 +258,7 @@ typedef struct jvm_caps {
         uint64_t hash_hi,
         uint64_t hash_lo,
         uint64_t *out_size);
+    jvm_pkg_read_fn pkg_read_class;
 } jvm_caps_t;
 
 typedef struct jvm_static_store {
@@ -334,6 +352,21 @@ int jvm_is_denied_ambient_class(const uint8_t *name, size_t len);
 /* VM lifecycle & execution API. */
 jvm_status_t jvm_vm_init(jvm_vm_t *vm, void *arena_buf, size_t arena_cap, const jvm_caps_t *caps);
 jvm_status_t jvm_vm_add_class(jvm_vm_t *vm, const jvm_class_t *cls);
+/* Load, validate, and register a .class file via an explicit Packages/1
+ * capability handle and 128-bit content hash (zero ambient filesystem paths).
+ * Class bytes and metadata are copied into vm->arena; on failure, arena usage
+ * is rolled back. If out_cls is non-NULL, it receives a copy of the parsed class.
+ * If read_fn is NULL, falls back to vm->caps.pkg_read_class (with vm->caps.ctx
+ * when read_ctx is NULL).
+ */
+jvm_status_t jvm_load_class_from_cap(
+    jvm_vm_t *vm,
+    uint64_t pkg_cap,
+    uint64_t hash_hi,
+    uint64_t hash_lo,
+    jvm_pkg_read_fn read_fn,
+    void *read_ctx,
+    jvm_class_t *out_cls);
 const jvm_class_t *jvm_vm_find_class(const jvm_vm_t *vm, const uint8_t *name, size_t name_len);
 const jvm_class_t *jvm_vm_find_class_cstr(const jvm_vm_t *vm, const char *name);
 
