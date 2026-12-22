@@ -320,21 +320,19 @@ let loadAnchors (pemBuf: FrozenBuf) : X509.Certificate list =
                     putS "[TLS] CA bundle parse failed: "; putS e; nl ()
                     []
                 | Ok ders ->
-                    let mutable ok = true
+                    let mutable skipped = 0
                     let parsed = ResizeArray<X509.Certificate>()
                     for der in ders do
-                        if ok then
-                            match X509.parseCertificate der with
-                            | Ok cert ->
-                                match cert.BasicConstraints with
-                                | Some { IsCa = true } -> parsed.Add cert
-                                | _ ->
-                                    putS "[TLS] CA bundle contains non-CA certificate\n"
-                                    ok <- false
-                            | Error e ->
-                                putS "[TLS] CA cert parse failed: "; putS e; nl ()
-                                ok <- false
-                    if ok then List.ofSeq parsed else []
+                        match X509.parseCertificate der with
+                        | Ok cert ->
+                            match cert.BasicConstraints with
+                            | Some { IsCa = true } -> parsed.Add cert
+                            | _ -> skipped <- skipped + 1
+                        | Error _ ->
+                            skipped <- skipped + 1
+                    if skipped > 0 then
+                        putS "[TLS] CA bundle skipped "; putd skipped; putS " unsupported/non-CA cert(s), loaded "; putd parsed.Count; nl ()
+                    List.ofSeq parsed
 
 type Conn =
     { Sock: int

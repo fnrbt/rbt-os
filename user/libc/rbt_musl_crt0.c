@@ -22,15 +22,23 @@ extern int __libc_start_main(
     void (*fini_fn)(void),
     void (*ldso_fini_fn)(void));
 
-/* Override these weak definitions by linking a tiny args .o to pass custom
+/* Override this weak function by linking a tiny args .o to pass custom
  * argv (e.g. {"python3", "-I", "-S", "-c", "...", NULL}) to unmodified
- * upstream binaries without patching their source code.
+ * upstream binaries without patching their source code. Using a weak
+ * function (rather than a weak const int) prevents GCC -O2 from
+ * constant-folding argc to 1 inside rbt_musl_crt_start().
  */
-__attribute__((weak)) const int rbt_musl_default_argc = 1;
-__attribute__((weak)) const char *const rbt_musl_default_argv[] = {
+static const char *const g_rbt_fallback_argv[] = {
     "rbt-guest",
     NULL
 };
+
+__attribute__((weak, noinline)) int rbt_musl_get_argv(const char *const **out_argv) {
+    if (out_argv != NULL) {
+        *out_argv = g_rbt_fallback_argv;
+    }
+    return 1;
+}
 
 #if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
 static rbt_posix_ctx_t        g_rbt_default_posix;
@@ -120,8 +128,9 @@ static unsigned char g_rbt_aux_random[16] = {
 static long g_rbt_init_vec[1 + RBT_MAX_INIT_ARGS + 1 + 1 + 14];
 
 void __attribute__((used, noreturn)) rbt_musl_crt_start(void) {
-    int argc = rbt_musl_default_argc;
-    if (argc < 0) {
+    const char *const *default_argv = g_rbt_fallback_argv;
+    int argc = rbt_musl_get_argv(&default_argv);
+    if (argc < 0 || default_argv == NULL) {
         argc = 0;
     }
     if (argc > RBT_MAX_INIT_ARGS) {
@@ -132,7 +141,7 @@ void __attribute__((used, noreturn)) rbt_musl_crt_start(void) {
     g_rbt_init_vec[k++] = (long)argc;
     char **argv_ptr = (char **)&g_rbt_init_vec[k];
     for (int i = 0; i < argc; i++) {
-        g_rbt_init_vec[k++] = (long)(uintptr_t)rbt_musl_default_argv[i];
+        g_rbt_init_vec[k++] = (long)(uintptr_t)default_argv[i];
     }
     g_rbt_init_vec[k++] = 0L;                           /* argv[argc] = NULL */
     g_rbt_init_vec[k++] = 0L;                           /* envp[0] = NULL */

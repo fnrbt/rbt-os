@@ -372,15 +372,35 @@ static int pal_vfs_op_open(void *user, uint64_t vfs_cap, const char *rel_path,
     return 0;
 }
 
+#define RBT_PAL_VFS_CHUNK_MAX 65536U
+
 static int64_t pal_vfs_op_read(void *user, uint64_t vfs_cap, int64_t handle,
                                uint64_t offset, void *dst, size_t len) {
     rbt_pal_vfs_adapter_t *ad = (rbt_pal_vfs_adapter_t *)user;
     if (!ad || !ad->pal || !ad->pal->vfs_read) return -ENOSYS;
     if (handle < 0) return -EBADF;
     if (offset > (uint64_t)INT64_MAX || len > (size_t)INT64_MAX) return -EINVAL;
-    int64_t n = ad->pal->vfs_read(ad->pal->user, vfs_cap, handle, offset, dst, len);
-    if (n < 0) return pal_neg_err64(ad->pal);
-    return n;
+    if (len == 0U) {
+        int64_t n = ad->pal->vfs_read(ad->pal->user, vfs_cap, handle, offset, dst, 0U);
+        if (n < 0) return pal_neg_err64(ad->pal);
+        return n;
+    }
+    uint8_t *out = (uint8_t *)dst;
+    size_t done = 0U;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > RBT_PAL_VFS_CHUNK_MAX) chunk = RBT_PAL_VFS_CHUNK_MAX;
+        if (offset > (uint64_t)INT64_MAX - (uint64_t)done) break;
+        int64_t n = ad->pal->vfs_read(ad->pal->user, vfs_cap, handle,
+                                      offset + (uint64_t)done, out + done, chunk);
+        if (n < 0) {
+            return (done > 0U) ? (int64_t)done : pal_neg_err64(ad->pal);
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+        if ((size_t)n < chunk) break;
+    }
+    return (int64_t)done;
 }
 
 static int64_t pal_vfs_op_write(void *user, uint64_t vfs_cap, int64_t handle,
@@ -389,9 +409,27 @@ static int64_t pal_vfs_op_write(void *user, uint64_t vfs_cap, int64_t handle,
     if (!ad || !ad->pal || !ad->pal->vfs_write) return -ENOSYS;
     if (handle < 0) return -EBADF;
     if (offset > (uint64_t)INT64_MAX || len > (size_t)INT64_MAX) return -EINVAL;
-    int64_t n = ad->pal->vfs_write(ad->pal->user, vfs_cap, handle, offset, src, len);
-    if (n < 0) return pal_neg_err64(ad->pal);
-    return n;
+    if (len == 0U) {
+        int64_t n = ad->pal->vfs_write(ad->pal->user, vfs_cap, handle, offset, src, 0U);
+        if (n < 0) return pal_neg_err64(ad->pal);
+        return n;
+    }
+    const uint8_t *in = (const uint8_t *)src;
+    size_t done = 0U;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > RBT_PAL_VFS_CHUNK_MAX) chunk = RBT_PAL_VFS_CHUNK_MAX;
+        if (offset > (uint64_t)INT64_MAX - (uint64_t)done) break;
+        int64_t n = ad->pal->vfs_write(ad->pal->user, vfs_cap, handle,
+                                       offset + (uint64_t)done, in + done, chunk);
+        if (n < 0) {
+            return (done > 0U) ? (int64_t)done : pal_neg_err64(ad->pal);
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+        if ((size_t)n < chunk) break;
+    }
+    return (int64_t)done;
 }
 
 static int pal_vfs_op_stat(void *user, uint64_t vfs_cap, const char *rel_path,
