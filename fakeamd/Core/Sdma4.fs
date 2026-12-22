@@ -65,9 +65,13 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         r.[Sdma0.SDMA0_GFX_RB_RPTR_HI] <- uint32 (rptr >>> 32)
         if rbCntl () &&& (1u <<< 12) <> 0u then
             let a = uint64 (r.[Sdma0.SDMA0_GFX_RB_RPTR_ADDR_LO] &&& 0xFFFFFFFCu) ||| (uint64 r.[Sdma0.SDMA0_GFX_RB_RPTR_ADDR_HI] <<< 32)
-            if a <> 0UL && not (tryWrite64 views.[rbVmid ()] a rptr) then
-                faulted <- true
-                ctx.Lint("sdma_rptr_fault", $"{rbVmid ()}", $"SDMA0: RPTR writeback fault at 0x{a:x}")
+            if a <> 0UL then
+                if a > UInt64.MaxValue - 7UL then
+                    faulted <- true
+                    ctx.Lint("sdma_rptr_fault", $"{rbVmid ()}:overflow", $"SDMA0: RPTR writeback address overflow at 0x{a:x}")
+                elif not (tryWrite64 views.[rbVmid ()] a rptr) then
+                    faulted <- true
+                    ctx.Lint("sdma_rptr_fault", $"{rbVmid ()}", $"SDMA0: RPTR writeback fault at 0x{a:x}")
 
     let mc lo hi = uint64 lo ||| (uint64 hi <<< 32)
 
@@ -278,7 +282,10 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             | Done _ ->
                 match atomic.Execute(view, h >>> 25, (h >>> 16) &&& 1u, buf, p + 1) with
                 | AtomicResult.Retry -> Block
-                | _ -> Done 8
+                | AtomicResult.Complete _ -> Done 8
+                | AtomicResult.Rejected ->
+                    faulted <- true
+                    Fault 8
             | s -> s
         | 11u when sub = 0u -> // CONST_FILL: count is bytes minus one, even for dword fills
             match need 5 with

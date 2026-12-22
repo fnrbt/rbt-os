@@ -25,6 +25,7 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let mutable msgs = 0L
     let unknown = Collections.Generic.HashSet<string>()
     let maxIbDwords = 0x40000 // 1 MiB sanity bound (matches Navi22.maxIbDwords)
+    let maxEncRingDwords = 0x100000u // 4 MiB sanity bound (parity with Gfx9/Sdma4/Navi22 ring bounds)
     let tmp4 = Array.zeroCreate<byte> 4
     let tryWrite32 (view: VmView) (va: uint64) (v: uint32) =
         BitConverter.TryWriteBytes(Span(tmp4), v) |> ignore
@@ -150,9 +151,13 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     let encRun (i: int) =
         let lo, hi, sz, rpR, wpR = encRegs i
-        let size = int r.[sz]
-        if not (vcpuRunning ()) || size <= 0 then Idle
+        let rawSize = r.[sz]
+        if not (vcpuRunning ()) || rawSize = 0u then Idle
+        elif rawSize > maxEncRingDwords then
+            ctx.Lint("vcn_enc_rb_size", $"enc{i}", $"VCN enc{i}: invalid ring size {rawSize} dw (max {maxEncRingDwords})")
+            Idle
         else
+            let size = int rawSize
             let baseA = mc r.[lo] r.[hi]
             let tmp = Array.zeroCreate<byte> 4
             let mutable faulted = false
@@ -202,7 +207,9 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                             | 2u -> msgs <- msgs + 1L          // session IB (create/destroy/encode): accepted
                             | 3u ->
                                 let a = mc args.[1] args.[2]
-                                if tryWrite32 views.[0] a args.[3] then
+                                if a > UInt64.MaxValue - 3UL then
+                                    ctx.Lint("vcn_enc_fence_fault", $"enc{i}:overflow", $"VCN enc{i}: fence address overflow at 0x{a:x}")
+                                elif tryWrite32 views.[0] a args.[3] then
                                     fences <- fences + 1L
                                 else
                                     ctx.Lint("vcn_enc_fence_fault", $"enc{i}", $"VCN enc{i}: fence write fault at 0x{a:x}")
@@ -224,7 +231,9 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             r.[target] <- v
             if v = 8u then
                 let a = mc r.[Vcn.UVD_LMI_JRBC_RB_MEM_WR_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_JRBC_RB_MEM_WR_64BIT_BAR_HIGH]
-                if tryWrite32 views.[0] a r.[Vcn.UVD_JPEG_GPCOM_DATA0] then
+                if a > UInt64.MaxValue - 3UL then
+                    ctx.Lint("vcn_jpeg_fence_fault", "jpeg:overflow", $"JPEG: fence address overflow at 0x{a:x}")
+                elif tryWrite32 views.[0] a r.[Vcn.UVD_JPEG_GPCOM_DATA0] then
                     fences <- fences + 1L
                 else
                     ctx.Lint("vcn_jpeg_fence_fault", "jpeg", $"JPEG: fence write fault at 0x{a:x}")
@@ -271,7 +280,10 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 if cond = 3u then
                     let a = mc r.[Vcn.UVD_LMI_JRBC_RB_MEM_RD_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_JRBC_RB_MEM_RD_64BIT_BAR_HIGH]
                     let tmp = Array.zeroCreate<byte> 4
-                    if not (views.[0].ReadBytes(a, tmp, 0, 4)) then
+                    if a > UInt64.MaxValue - 3UL then
+                        ctx.Lint("vcn_jpeg_mem_fault", "jpeg:overflow", $"JPEG: PACKETJ mem read address overflow at 0x{a:x}")
+                        blocked <- true
+                    elif not (views.[0].ReadBytes(a, tmp, 0, 4)) then
                         ctx.Lint("vcn_jpeg_mem_fault", "jpeg", $"JPEG: PACKETJ mem read fault at 0x{a:x}")
                         blocked <- true
                     elif (BitConverter.ToUInt32(tmp, 0) &&& v) <> r.[Vcn.UVD_JRBC_RB_REF_DATA] then

@@ -45,10 +45,18 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
         if bits < 4 || bits > 16 then 0u else 4u <<< bits
     let ringBase () = (uint64 r.[Osssys.IH_RB_BASE] <<< 8) ||| (uint64 (r.[Osssys.IH_RB_BASE_HI] &&& 0xFFu) <<< 40)
     let wbAddr () = uint64 (r.[Osssys.IH_RB_WPTR_ADDR_LO] &&& 0xFFFFFFFCu) ||| (uint64 (r.[Osssys.IH_RB_WPTR_ADDR_HI] &&& 0xFFFFu) <<< 32)
-    let rptr () = r.[Osssys.IH_RB_RPTR] &&& 0x3FFFCu
+    let rptr () =
+        let raw = r.[Osssys.IH_RB_RPTR]
+        if (raw &&& 0x1Cu) <> 0u then
+            ctx.Lint("ih_rptr_align", "ih0", $"IH: unaligned IH_RB_RPTR 0x{raw:x}")
+        raw &&& 0x3FFE0u
+    let wptrAligned () =
+        if (wptr &&& 0x1Cu) <> 0u then
+            ctx.Lint("ih_wptr_align", "ih0", $"IH: unaligned IH_RB_WPTR 0x{wptr:x}")
+        wptr &&& 0x3FFE0u
     let ihUnread (rptrVal: uint32) =
         let size = ringSize ()
-        size >= 64u && ((rptrVal &&& 0x3FFFCu) % size) <> (wptr % size)
+        size >= 64u && ((rptrVal &&& 0x3FFE0u) % size) <> ((wptr &&& 0x3FFE0u) % size)
     let wptrReg () = wptr ||| (if overflow then 1u else 0u)
     let raise () = ctx.Host.RaiseVector 0
     let tmp4 = Array.zeroCreate<byte> 4
@@ -73,7 +81,7 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
             if size < 64u || baseAddr = 0UL then dropped <- dropped + 1L
             else
                 let rptrMod = rptr () % size
-                let cur = wptr % size
+                let cur = wptrAligned () % size
                 let next = (cur + 32u) % size
                 if next = rptrMod then
                     // ring full: set RB_OVERFLOW (if WPTR_OVERFLOW_ENABLE) and drops
@@ -109,6 +117,8 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
 
     /// Doorbell write in the IH range: the new read pointer.
     member _.DoorbellRptr(v: uint32) =
+        if (v &&& 0x1Cu) <> 0u then
+            ctx.Lint("ih_rptr_align", "ih0", $"IH: unaligned IH_RB_RPTR doorbell 0x{v:x}")
         r.[Osssys.IH_RB_RPTR] <- v
         // RPTR_REARM: fire again while entries remain (MSI edge would be lost otherwise)
         if enabled () && cntl () &&& (1u <<< 21) <> 0u && ihUnread v then raise ()
@@ -128,7 +138,14 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
                 r.[Osssys.IH_RB_WPTR] <- wptrReg ()
             r.[a] <- v)
         r.Plain(Osssys.IH_RB_RPTR, 0u)
+        r.OnWrite(Osssys.IH_RB_RPTR, fun a v ->
+            if (v &&& 0x1Cu) <> 0u then
+                ctx.Lint("ih_rptr_align", "ih0", $"IH: unaligned IH_RB_RPTR write 0x{v:x}")
+            r.[a] <- v)
         r.Plain(Osssys.IH_RB_WPTR, 0u)
         r.OnRead(Osssys.IH_RB_WPTR, fun _ -> wptrReg ())
         // software resets the write pointer while the ring is disabled
-        r.OnWrite(Osssys.IH_RB_WPTR, fun a v -> wptr <- v &&& 0x3FFFCu; overflow <- false; r.[a] <- v)
+        r.OnWrite(Osssys.IH_RB_WPTR, fun a v ->
+            if (v &&& 0x1Cu) <> 0u then
+                ctx.Lint("ih_wptr_align", "ih0", $"IH: unaligned IH_RB_WPTR write 0x{v:x}")
+            wptr <- v &&& 0x3FFE0u; overflow <- false; r.[a] <- v)

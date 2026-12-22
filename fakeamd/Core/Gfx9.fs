@@ -121,15 +121,23 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         if q.Me = 0 then
             r.[Gc.CP_RB0_RPTR] <- rp
             let a = mc (r.[Gc.CP_RB0_RPTR_ADDR] &&& 0xFFFFFFFCu) r.[Gc.CP_RB0_RPTR_ADDR_HI]
-            if a <> 0UL && not (tryWrite32 views.[0] a rp) then
-                q.Faulted <- true
-                ctx.Lint("cp_rptr_fault", q.Name, $"CP {q.Name}: RPTR writeback fault at 0x{a:x}")
+            if a <> 0UL then
+                if a > UInt64.MaxValue - 7UL then
+                    q.Faulted <- true
+                    ctx.Lint("cp_rptr_fault", $"{q.Name}:overflow", $"CP {q.Name}: RPTR writeback address overflow at 0x{a:x}")
+                elif not (tryWrite32 views.[0] a rp) then
+                    q.Faulted <- true
+                    ctx.Lint("cp_rptr_fault", q.Name, $"CP {q.Name}: RPTR writeback fault at 0x{a:x}")
         else
             setHqd q Gc.CP_HQD_PQ_RPTR rp
             let a = mc (hqd q Gc.CP_HQD_PQ_RPTR_REPORT_ADDR &&& 0xFFFFFFFCu) (hqd q Gc.CP_HQD_PQ_RPTR_REPORT_ADDR_HI)
-            if a <> 0UL && not (tryWrite32 views.[vmidOf q] a rp) then
-                q.Faulted <- true
-                ctx.Lint("cp_rptr_fault", q.Name, $"CP {q.Name}: RPTR writeback fault at 0x{a:x}")
+            if a <> 0UL then
+                if a > UInt64.MaxValue - 7UL then
+                    q.Faulted <- true
+                    ctx.Lint("cp_rptr_fault", $"{q.Name}:overflow", $"CP {q.Name}: RPTR writeback address overflow at 0x{a:x}")
+                elif not (tryWrite32 views.[vmidOf q] a rp) then
+                    q.Faulted <- true
+                    ctx.Lint("cp_rptr_fault", q.Name, $"CP {q.Name}: RPTR writeback fault at 0x{a:x}")
     let fwReady (q: CpQueue) =
         if q.Me = 0 then fwMe.Present && fwPfp.Present else fwMec.Present
     let halted (q: CpQueue) =
@@ -349,7 +357,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 match atomic.Execute(view, ctl &&& 0x3Fu, (ctl >>> 8) &&& 0xFu, buf, p + 2) with
                 | AtomicResult.Retry -> Wait
                 | AtomicResult.Complete old -> q.AtomicReturn <- old; Ok len
-                | AtomicResult.Rejected -> Ok len
+                | AtomicResult.Rejected ->
+                    q.Faulted <- true
+                    Fault len
         | 0x40u ->                                                     // COPY_DATA
             if len < 6 then
                 q.Faulted <- true
@@ -403,16 +413,20 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let dataSel = (sel2 >>> 29) &&& 7u
                 let intSel = (sel2 >>> 24) &&& 7u
                 let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
-                let ok =
-                    match dataSel with
-                    | 1u -> tryWrite32 view a (dw 5)
-                    | 2u -> tryWrite64 view a (mc (dw 5) (dw 6))
-                    | 3u -> tryWrite64 view a (gpuClock ())
-                    | _ -> true
-                if not ok then
+                if (dataSel = 2u || dataSel = 3u) && a > UInt64.MaxValue - 7UL then
                     q.Faulted <- true
-                    ctx.Lint("cp_release_mem_fault", q.Name, $"CP {q.Name}: RELEASE_MEM write fault at 0x{a:x} (vmid {view.Vmid})")
-                elif intSel <> 0u then raiseEop q
+                    ctx.Lint("cp_release_mem_fault", $"{q.Name}:overflow", $"CP {q.Name}: RELEASE_MEM address overflow at 0x{a:x} (vmid {view.Vmid})")
+                else
+                    let ok =
+                        match dataSel with
+                        | 1u -> tryWrite32 view a (dw 5)
+                        | 2u -> tryWrite64 view a (mc (dw 5) (dw 6))
+                        | 3u -> tryWrite64 view a (gpuClock ())
+                        | _ -> true
+                    if not ok then
+                        q.Faulted <- true
+                        ctx.Lint("cp_release_mem_fault", q.Name, $"CP {q.Name}: RELEASE_MEM write fault at 0x{a:x} (vmid {view.Vmid})")
+                    elif intSel <> 0u then raiseEop q
                 Ok len
         | 0x47u ->                                                     // EVENT_WRITE_EOP
             if len < 6 then
@@ -423,16 +437,20 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3 &&& 0xFFFFu)
                 let dataSel = (dw 3 >>> 29) &&& 7u
                 let intSel = (dw 3 >>> 24) &&& 3u
-                let ok =
-                    match dataSel with
-                    | 1u -> tryWrite32 view a (dw 4)
-                    | 2u -> tryWrite64 view a (mc (dw 4) (dw 5))
-                    | 3u -> tryWrite64 view a (gpuClock ())
-                    | _ -> true
-                if not ok then
+                if (dataSel = 2u || dataSel = 3u) && a > UInt64.MaxValue - 7UL then
                     q.Faulted <- true
-                    ctx.Lint("cp_eop_fault", q.Name, $"CP {q.Name}: EVENT_WRITE_EOP write fault at 0x{a:x} (vmid {view.Vmid})")
-                elif intSel <> 0u then raiseEop q
+                    ctx.Lint("cp_eop_fault", $"{q.Name}:overflow", $"CP {q.Name}: EVENT_WRITE_EOP address overflow at 0x{a:x} (vmid {view.Vmid})")
+                else
+                    let ok =
+                        match dataSel with
+                        | 1u -> tryWrite32 view a (dw 4)
+                        | 2u -> tryWrite64 view a (mc (dw 4) (dw 5))
+                        | 3u -> tryWrite64 view a (gpuClock ())
+                        | _ -> true
+                    if not ok then
+                        q.Faulted <- true
+                        ctx.Lint("cp_eop_fault", q.Name, $"CP {q.Name}: EVENT_WRITE_EOP write fault at 0x{a:x} (vmid {view.Vmid})")
+                    elif intSel <> 0u then raiseEop q
                 Ok len
         | 0x3Fu | 0x33u ->                                             // (COND_)INDIRECT_BUFFER(_CONST)
             // PAL's BuildCondIndirectBuffer uses the same opcode, but has

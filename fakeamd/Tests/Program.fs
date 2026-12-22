@@ -4565,11 +4565,11 @@ let private testNavi22IhRing2Stress () =
         not (dev.IhRingOverflow 2) && (get (ossOff Navi22Regs.IH_RB_WPTR_RING2) &&& 1u) = 0u &&
         dev.IhRingDropped 2 = dropNoOvfBefore + 1L
 
-    // Direct MMIO write to IH_RB_WPTR_RING2 clears overflow and masks alignment bits.
+    // Direct MMIO write to IH_RB_WPTR_RING2 clears overflow and masks 32-byte alignment bits.
     set (ossOff Navi22Regs.IH_RB_CNTL_RING2) cntl2
     db32 0x48 0u
     set (ossOff Navi22Regs.IH_RB_WPTR_RING2) 0x3FFFFu
-    let mmioWptrOk = get (ossOff Navi22Regs.IH_RB_WPTR_RING2) = 0x3FFFCu && not (dev.IhRingOverflow 2)
+    let mmioWptrOk = get (ossOff Navi22Regs.IH_RB_WPTR_RING2) = 0x3FFE0u && not (dev.IhRingOverflow 2)
 
     // Verify ring 0 and ring 1 IV contents and WB0 remained completely intact.
     let _, ts0, _, d0_0, _, _ = readIv ring0 0
@@ -14507,6 +14507,387 @@ let private testNavi22W37Guards () =
         (coldOk && pspTmrOvOk && sdmaAlignOk && hqdWbOvOk && hqdWbVmidOk)
         $"cold={coldOk} pspTmr={pspTmrOvOk} sdmaAl={sdmaAlignOk} hqdOv={hqdWbOvOk} hqdVmid={hqdWbVmidOk} (mapped={mappedOk}, fault={dev.HqdFaulted(1, 1, 0)}, log={hqdLogOk}, logs={hqdLogsJoined})"
 
+let private testVegaW38Guards (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let rawHost = TestHost(64 * 1048576)
+    let logMsgs = ResizeArray<string>()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let hasMsg (substr: string) = logMsgs |> Seq.exists (fun m -> m.Contains substr)
+
+    // --- 1. Ih4: non-32B-aligned IH_RB_RPTR / IH_RB_WPTR lint and still enforce ring-full.
+    let clock1 = ManualClock()
+    let lint1 = Lint(fun m -> logMsgs.Add m)
+    let regs1 = RegFile(int (opts.Chip.MmioBarSize / 4L), fun _ _ -> ())
+    let ctx1 =
+        { Chip = opts.Chip; Opts = opts; Regs = regs1; Host = host; Clock = clock1
+          VramBase = AmdOptions.vramBase opts; VramSize = 16UL * 1048576UL; Linter = lint1 }
+    let mem1 = PhysMem(host)
+    let ih1 = Ih4(ctx1, mem1)
+    let ihRingPhys = 0x40000UL
+    let setupIh () =
+        logMsgs.Clear()
+        lint1.Reset()
+        ih1.Reset()
+        regs1.Write(Osssys.IH_RB_BASE, uint32 (ihRingPhys >>> 8))
+        regs1.Write(Osssys.IH_RB_BASE_HI, uint32 (ihRingPhys >>> 40))
+        regs1.Write(Osssys.IH_RB_RPTR, 0u)
+        regs1.Write(Osssys.IH_RB_WPTR, 0u)
+        // 64B ring (bits=4), WPTR_OVERFLOW_ENABLE (16), ENABLE (0), ENABLE_INTR (17).
+        regs1.Write(Osssys.IH_RB_CNTL, 1u ||| (4u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17))
+    // 1a. Unaligned RPTR (0x24 -> aligns to 0x20) via MMIO cannot bypass ring-full.
+    setupIh ()
+    let posted0 = ih1.Posted
+    let dropped0 = ih1.Dropped
+    regs1.Write(Osssys.IH_RB_RPTR, 0x24u)
+    ih1.Post(Iv.make IhClient.SDMA0 224 0)
+    let ihRptrMmioOk =
+        hasMsg "HWLINT ih_rptr_align:" &&
+        (regs1.[Osssys.IH_RB_WPTR] &&& 1u) = 1u &&
+        ih1.Posted = posted0 && ih1.Dropped = dropped0 + 1L
+    // 1b. Unaligned RPTR via doorbell (0x24) lints and enforces ring-full.
+    setupIh ()
+    let posted1 = ih1.Posted
+    let dropped1 = ih1.Dropped
+    ih1.DoorbellRptr(0x24u)
+    ih1.Post(Iv.make IhClient.SDMA0 224 0)
+    let ihRptrDbOk =
+        hasMsg "HWLINT ih_rptr_align:" &&
+        (regs1.[Osssys.IH_RB_WPTR] &&& 1u) = 1u &&
+        ih1.Posted = posted1 && ih1.Dropped = dropped1 + 1L
+    // 1c. Unaligned WPTR (0x04 -> aligns to 0x00) lints and still fills/overflows at slot 1.
+    setupIh ()
+    let posted2 = ih1.Posted
+    let dropped2 = ih1.Dropped
+    regs1.Write(Osssys.IH_RB_WPTR, 0x04u)
+    ih1.Post(Iv.make IhClient.SDMA0 224 0)
+    ih1.Post(Iv.make IhClient.SDMA0 224 0)
+    let ihWptrOk =
+        hasMsg "HWLINT ih_wptr_align:" &&
+        (regs1.[Osssys.IH_RB_WPTR] &&& 1u) = 1u &&
+        (regs1.[Osssys.IH_RB_WPTR] &&& 0x1Cu) = 0u &&
+        ih1.Posted = posted2 + 1L && ih1.Dropped = dropped2 + 1L
+
+    // --- 2. Gfx9: ATOMIC_MEM rejected sets Faulted, RPTR WB & RELEASE_MEM overflow lint.
+    let devG = AmdApu(opts, host, ManualClock())
+    let gBuf = Array.zeroCreate<byte> 8
+    let gw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(gBuf, 0, 4), v) |> ignore
+        devG.BarWrite(5, uint64 dw * 4UL, gBuf, 4)
+    let gClock = devG.Ctx.Clock :?> ManualClock
+    let gSettle () = gClock.Advance 1_000_000L
+    let gVram = AmdOptions.vramBase opts
+    let gRing = gVram + 0x30000UL
+    let mcOfG (p: uint64) = Gmc9.FbMcBase + (p - gVram)
+    let setupGfx () =
+        logMsgs.Clear()
+        devG.Reset()
+        gw Gc.CP_ME_RAM_DATA 1u
+        gw Gc.CP_PFP_UCODE_DATA 1u
+        gw Gc.CP_MEC_ME1_UCODE_DATA 1u
+        gw Gc.CP_RB0_CNTL 10u
+        gw Gc.CP_RB0_BASE (uint32 (mcOfG gRing >>> 8))
+        gw Gc.CP_RB0_BASE_HI (uint32 (mcOfG gRing >>> 40))
+        gw Gc.CP_ME_CNTL 0u
+    // 2a. Unaligned 64-bit ATOMIC_MEM -> TcAtomic Rejected -> GfxFaulted = true.
+    setupGfx ()
+    let badAtom = [| 0xC0071E00u; 0x2Fu; 0x1004u; 0u; 1u; 0u; 0u; 0u; 0u |]
+    badAtom |> Array.iteri (fun i d -> rawHost.W32(gRing + uint64 (i * 4), d))
+    gw Gc.CP_RB0_WPTR (uint32 badAtom.Length)
+    gSettle ()
+    let gfxAtomRejectOk = devG.Gfx.GfxFaulted && hasMsg "HWLINT tc_atomic:"
+    // 2b. Unmapped ATOMIC_MEM -> TcAtomic Rejected -> GfxFaulted = true.
+    setupGfx ()
+    let faultAtom = [| 0xC0071E00u; 0x0Fu; 0x00001000u; 0x00F00000u; 1u; 0u; 0u; 0u; 0u |]
+    faultAtom |> Array.iteri (fun i d -> rawHost.W32(gRing + uint64 (i * 4), d))
+    gw Gc.CP_RB0_WPTR (uint32 faultAtom.Length)
+    gSettle ()
+    let gfxAtomFaultOk = devG.Gfx.GfxFaulted
+    // 2c. CP RB0 RPTR WB address 0xFFFF_FFFF_FFFF_FFFC -> overflow lint & Faulted.
+    setupGfx ()
+    gw Gc.CP_RB0_RPTR_ADDR 0xFFFFFFFCu
+    gw Gc.CP_RB0_RPTR_ADDR_HI 0xFFFFFFFFu
+    rawHost.W32(gRing, 0xFFFF1000u) // NOP
+    gw Gc.CP_RB0_WPTR 1u
+    gSettle ()
+    let gfxRptrOvOk = devG.Gfx.GfxFaulted && hasMsg "HWLINT cp_rptr_fault:" && hasMsg "address overflow"
+    // 2d. RELEASE_MEM dataSel=2 address 0xFFFF_FFFF_FFFF_FFFC -> overflow lint & Faulted.
+    setupGfx ()
+    let relOv = [| 0xC0054900u; 0u; (2u <<< 29); 0xFFFFFFFCu; 0xFFFFFFFFu; 0x11223344u; 0x55667788u |]
+    relOv |> Array.iteri (fun i d -> rawHost.W32(gRing + uint64 (i * 4), d))
+    gw Gc.CP_RB0_WPTR (uint32 relOv.Length)
+    gSettle ()
+    let gfxRelOvOk = devG.Gfx.GfxFaulted && hasMsg "HWLINT cp_release_mem_fault:" && hasMsg "address overflow"
+
+    // --- 3. Sdma4: ATOMIC rejected sets Faulted, RPTR WB overflow lint.
+    let devS = AmdApu(opts, host, ManualClock())
+    let sBuf = Array.zeroCreate<byte> 8
+    let sw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(sBuf, 0, 4), v) |> ignore
+        devS.BarWrite(5, uint64 dw * 4UL, sBuf, 4)
+    let sClock = devS.Ctx.Clock :?> ManualClock
+    let sSettle () = sClock.Advance 1_000_000L
+    let sVram = AmdOptions.vramBase opts
+    let sRing = sVram + 0x40000UL
+    let mcOfS (p: uint64) = Gmc9.FbMcBase + (p - sVram)
+    let setupSdma (wbLo: uint32) (wbHi: uint32) =
+        logMsgs.Clear()
+        devS.Reset()
+        sw Sdma0.SDMA0_UCODE_DATA 1u
+        sw Sdma0.SDMA0_GFX_RB_BASE (uint32 (mcOfS sRing >>> 8))
+        sw Sdma0.SDMA0_GFX_RB_BASE_HI (uint32 (mcOfS sRing >>> 40))
+        sw Sdma0.SDMA0_GFX_RB_RPTR_ADDR_LO wbLo
+        sw Sdma0.SDMA0_GFX_RB_RPTR_ADDR_HI wbHi
+        sw Sdma0.SDMA0_F32_CNTL 0u
+        let wbBit = if wbLo <> 0u || wbHi <> 0u then 1u <<< 12 else 0u
+        sw Sdma0.SDMA0_GFX_RB_CNTL ((8u <<< 1) ||| 1u ||| wbBit)
+    // 3a. Unaligned 64-bit SDMA ATOMIC -> Rejected -> Faulted = true.
+    setupSdma 0u 0u
+    let sdmaBadAtom = [| (0x2Fu <<< 25) ||| 10u; 0x1004u; 0u; 1u; 0u; 0u; 0u; 0u |]
+    sdmaBadAtom |> Array.iteri (fun i d -> rawHost.W32(sRing + uint64 (i * 4), d))
+    sw Sdma0.SDMA0_GFX_RB_WPTR (uint32 (sdmaBadAtom.Length * 4))
+    sSettle ()
+    let sdmaAtomRejectOk = devS.Sdma.Faulted && hasMsg "HWLINT tc_atomic:"
+    // 3b. SDMA RPTR WB address 0xFFFF_FFFF_FFFF_FFFC -> overflow lint & Faulted.
+    setupSdma 0xFFFFFFFCu 0xFFFFFFFFu
+    rawHost.W32(sRing, 0u) // NOP
+    sw Sdma0.SDMA0_GFX_RB_WPTR 4u
+    sSettle ()
+    let sdmaRptrOvOk = devS.Sdma.Faulted && hasMsg "HWLINT sdma_rptr_fault:" && hasMsg "address overflow"
+
+    // --- 4. Vcn1: UVD_RB_SIZE upper bound, enc/jpeg fence overflow, jpeg mem read overflow.
+    let devV = AmdApu(opts, host, ManualClock())
+    let vBuf = Array.zeroCreate<byte> 8
+    let vw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(vBuf, 0, 4), v) |> ignore
+        devV.BarWrite(5, uint64 dw * 4UL, vBuf, 4)
+    let vClock = devV.Ctx.Clock :?> ManualClock
+    let vSettle () = vClock.Advance 1_000_000L
+    let vVram = AmdOptions.vramBase opts
+    let vRingEnc = vVram + 0x20000UL
+    let vRingJpeg = vVram + 0x28000UL
+    let mcOfV (p: uint64) = Gmc9.FbMcBase + (p - vVram)
+    let setupVcn () =
+        logMsgs.Clear()
+        devV.Reset()
+        devV.Vcn.Firmware.Load()
+        vw Vcn.UVD_VCPU_CNTL 0x200u
+        vw Vcn.UVD_SOFT_RESET 0u
+    // 4a. UVD_RB_SIZE > maxEncRingDwords (0x100000u).
+    setupVcn ()
+    vw Vcn.UVD_RB_BASE_LO (uint32 (mcOfV vRingEnc))
+    vw Vcn.UVD_RB_BASE_HI (uint32 (mcOfV vRingEnc >>> 32))
+    vw Vcn.UVD_RB_SIZE 0x100001u
+    vw Vcn.UVD_RB_RPTR 0u
+    vw Vcn.UVD_RB_WPTR 4u
+    vSettle ()
+    let vcnEncSizeOk = hasMsg "HWLINT vcn_enc_rb_size:"
+    // 4b. enc0 fence cmd=3 with overflowing 64-bit address.
+    setupVcn ()
+    let encFenceOv = [| 3u; 0xFFFFFFFEu; 0xFFFFFFFFu; 0x1234u |]
+    encFenceOv |> Array.iteri (fun i d -> rawHost.W32(vRingEnc + uint64 (i * 4), d))
+    vw Vcn.UVD_RB_BASE_LO (uint32 (mcOfV vRingEnc))
+    vw Vcn.UVD_RB_BASE_HI (uint32 (mcOfV vRingEnc >>> 32))
+    vw Vcn.UVD_RB_SIZE 16u
+    vw Vcn.UVD_RB_RPTR 0u
+    vw Vcn.UVD_RB_WPTR (uint32 encFenceOv.Length)
+    vSettle ()
+    let vcnEncFenceOvOk = hasMsg "HWLINT vcn_enc_fence_fault:" && hasMsg "address overflow" && devV.Vcn.Fences = 0L
+    // 4c. JPEG fence cmd=8 with overflowing 64-bit address.
+    setupVcn ()
+    let pktJ (reg: int) (v: uint32) = [| uint32 reg; v |]
+    let jpegFenceOv = [| yield! pktJ Vcn.UVD_LMI_JRBC_RB_MEM_WR_64BIT_BAR_LOW 0xFFFFFFFEu
+                         yield! pktJ Vcn.UVD_LMI_JRBC_RB_MEM_WR_64BIT_BAR_HIGH 0xFFFFFFFFu
+                         yield! pktJ Vcn.UVD_JPEG_GPCOM_DATA0 0xABCDu
+                         yield! pktJ Vcn.UVD_JPEG_GPCOM_CMD 8u |]
+    jpegFenceOv |> Array.iteri (fun i d -> rawHost.W32(vRingJpeg + uint64 (i * 4), d))
+    vw Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_LOW (uint32 (mcOfV vRingJpeg))
+    vw Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_HIGH (uint32 (mcOfV vRingJpeg >>> 32))
+    vw Vcn.UVD_JRBC_RB_CNTL 0u
+    vw Vcn.UVD_JRBC_RB_RPTR 0u
+    vw Vcn.UVD_JRBC_RB_WPTR (uint32 jpegFenceOv.Length)
+    vSettle ()
+    let vcnJpegFenceOvOk = hasMsg "HWLINT vcn_jpeg_fence_fault:" && hasMsg "address overflow" && devV.Vcn.Fences = 0L
+    // 4d. JPEG PACKETJ type 2 mem read with overflowing 64-bit address.
+    setupVcn ()
+    let jpegMemOv = [| yield! pktJ Vcn.UVD_LMI_JRBC_RB_MEM_RD_64BIT_BAR_LOW 0xFFFFFFFEu
+                       yield! pktJ Vcn.UVD_LMI_JRBC_RB_MEM_RD_64BIT_BAR_HIGH 0xFFFFFFFFu
+                       yield! [| (2u <<< 28) ||| (3u <<< 24); 0xFFFFFFFFu |] |]
+    jpegMemOv |> Array.iteri (fun i d -> rawHost.W32(vRingJpeg + uint64 (i * 4), d))
+    vw Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_LOW (uint32 (mcOfV vRingJpeg))
+    vw Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_HIGH (uint32 (mcOfV vRingJpeg >>> 32))
+    vw Vcn.UVD_JRBC_RB_CNTL 0u
+    vw Vcn.UVD_JRBC_RB_RPTR 0u
+    vw Vcn.UVD_JRBC_RB_WPTR (uint32 jpegMemOv.Length)
+    vSettle ()
+    let vcnJpegMemOvOk = hasMsg "HWLINT vcn_jpeg_mem_fault:" && hasMsg "address overflow"
+
+    // --- 5. Device.fs: BAR2 out-of-range doorbell writes lint doorbell_oob without throwing.
+    logMsgs.Clear()
+    devG.Reset()
+    gw Nbio.RCC_DOORBELL_APER_EN 1u
+    let dbBarSize = uint64 devG.Chip.DoorbellBarSize
+    let dbOk =
+        try
+            devG.BarWrite(2, dbBarSize, gBuf, 4)
+            devG.BarWrite(2, dbBarSize - 4UL, gBuf, 8)
+            devG.BarWrite(2, 0xFFFFFFFFFFFFFFF8UL, gBuf, 8)
+            hasMsg "HWLINT doorbell_oob:" && devG.Lint.Count >= 3
+        with ex ->
+            logMsgs.Add ($"EXCEPTION: {ex.Message}")
+            false
+
+    check (chipName + " Vega W38 IH align, atomic fault, 64-bit WB overflow, VCN1 & BAR2 bounds")
+        (ihRptrMmioOk && ihRptrDbOk && ihWptrOk &&
+         gfxAtomRejectOk && gfxAtomFaultOk && gfxRptrOvOk && gfxRelOvOk &&
+         sdmaAtomRejectOk && sdmaRptrOvOk &&
+         vcnEncSizeOk && vcnEncFenceOvOk && vcnJpegFenceOvOk && vcnJpegMemOvOk &&
+         dbOk)
+        ($"ih=({ihRptrMmioOk},{ihRptrDbOk},{ihWptrOk}) gfx=({gfxAtomRejectOk},{gfxAtomFaultOk},{gfxRptrOvOk},{gfxRelOvOk}) " +
+         $"sdma=({sdmaAtomRejectOk},{sdmaRptrOvOk}) vcn=({vcnEncSizeOk},{vcnEncFenceOvOk},{vcnJpegFenceOvOk},{vcnJpegMemOvOk}) db={dbOk}")
+
+let private testNavi22W38Guards () =
+    // 1. Default 3-arg Navi22 constructor stays strictly cold.
+    let coldRaw = TestHost(4096)
+    let coldHost =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (coldRaw :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (coldRaw :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (coldRaw :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (coldRaw :> IAmdHost).IrqMode()
+            member _.SetIntx s = (coldRaw :> IAmdHost).SetIntx s
+            member _.Log(_, _) = () }
+    let coldDev = Navi22(coldHost, None, ReadOnlyMemory<byte>.Empty)
+    let coldOk =
+        not coldDev.PspSosAlive && not coldDev.IhEnabled &&
+        coldDev.SdmaExecuted 0 = 0L && coldDev.CpExecuted = 0L
+
+    // Active mailbox/engine Navi22 instance.
+    let logs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logs.Add msg }
+    let mem = SparseNavi22Memory(12UL <<< 30)
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 8
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let ossOff reg = uint64 (Chips.reg Chips.navi22 HwIp.OSSSYS 0 reg) * 4UL
+    let gcOff reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 reg) * 4UL
+    let gcOff1 reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 reg) * 4UL
+    let hasLog (sub: string) = logs |> Seq.exists (fun m -> m.Contains sub)
+
+    // 2. IH non-32B-aligned RPTR (MMIO & doorbell) and WPTR report and enforce ring-full.
+    let ihRing = 0x100000UL
+    let ihCntl = 1u ||| (4u <<< 1) ||| (1u <<< 16) ||| (1u <<< 17) // 64B ring (1 usable slot)
+    let setupIh () =
+        logs.Clear()
+        set (ossOff Navi22Regs.IH_RB_CNTL) 0u
+        set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ihRing >>> 8))
+        set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ihRing >>> 40))
+        set (ossOff Navi22Regs.IH_RB_RPTR) 0u
+        set (ossOff Navi22Regs.IH_RB_WPTR) 0u
+        set (ossOff Navi22Regs.IH_DOORBELL_RPTR) ((1u <<< 28) ||| 0x40u)
+        set (ossOff Navi22Regs.IH_RB_CNTL) (ihCntl ||| 0x80000000u)
+        set (ossOff Navi22Regs.IH_RB_CNTL) ihCntl
+    let triggerIrq () =
+        dev.PostIvToRing(0, 0x14, 181, 0, 0, 0x3801u, 0u, 0u, 0u) |> ignore
+    // 2a. Unaligned IH_RB_RPTR via MMIO (0x24 -> aligns to 0x20).
+    setupIh ()
+    let p0, d0 = dev.IhPosted, dev.IhDropped
+    set (ossOff Navi22Regs.IH_RB_RPTR) 0x24u
+    triggerIrq ()
+    let ihRptrMmioOk =
+        hasLog "IH ring 0 unaligned rptr write 0x24" &&
+        dev.IhOverflow && dev.IhPosted = p0 && dev.IhDropped = d0 + 1L
+    // 2b. Unaligned IH_RB_RPTR via BAR2 doorbell (0x24 -> aligns to 0x20).
+    setupIh ()
+    let p1, d1 = dev.IhPosted, dev.IhDropped
+    BitConverter.TryWriteBytes(Span(buf, 0, 4), 0x24u) |> ignore
+    dev.BarWrite(2, 0x40UL * 4UL, buf, 4)
+    triggerIrq ()
+    let ihRptrDbOk =
+        hasLog "IH ring 0 unaligned rptr doorbell 0x24" &&
+        dev.IhOverflow && dev.IhPosted = p1 && dev.IhDropped = d1 + 1L
+    // 2c. Unaligned IH_RB_WPTR via MMIO (0x04 -> aligns to 0x00).
+    setupIh ()
+    let p2, d2 = dev.IhPosted, dev.IhDropped
+    set (ossOff Navi22Regs.IH_RB_WPTR) 0x04u
+    triggerIrq ()
+    triggerIrq ()
+    let ihWptrOk =
+        hasLog "IH ring 0 unaligned wptr write 0x4" &&
+        dev.IhOverflow && (dev.IhWptr &&& 0x1Cu) = 0u &&
+        dev.IhPosted = p2 + 1L && dev.IhDropped = d2 + 1L
+
+    // 3. SDMA0 RPTR WB address 0xFFFF_FFFF_FFFF_FFFC emits explicit overflow log and faults.
+    logs.Clear()
+    let sRing = 0x200000UL
+    mem.Write32(sRing, 0u) // NOP
+    set (gcOff1 Navi22Regs.SDMA0_UCODE_DATA) 1u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) (8u <<< 1)
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (sRing >>> 8))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (sRing >>> 40))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_LO) 0xFFFFFFFCu
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_HI) 0xFFFFFFFFu
+    set (gcOff Navi22Regs.SDMA0_F32_CNTL) 0u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) ((8u <<< 1) ||| 1u ||| (1u <<< 12))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR) 4u
+    let sdmaWbOvOk = dev.SdmaFaulted 0 && hasLog "SDMA0 RPTR writeback address overflow"
+
+    // 4. CP ring-0 RPTR WB address 0xFFFF_FFFF_FFFF_FFFC emits explicit overflow log and faults.
+    logs.Clear()
+    let cRing = 0x240000UL
+    mem.Write32(cRing, 0xFFFF1000u) // NOP
+    set (gcOff Navi22Regs.CP_RB0_CNTL) 9u // RPTR WB enabled
+    set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (cRing >>> 8))
+    set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (cRing >>> 40))
+    set (gcOff Navi22Regs.CP_RB0_RPTR_ADDR) 0xFFFFFFFCu
+    set (gcOff Navi22Regs.CP_RB0_RPTR_ADDR_HI) 0xFFFFFFFFu
+    set (gcOff Navi22Regs.CP_RB0_RPTR) 0u
+    set (gcOff Navi22Regs.CP_RB0_WPTR) 0u
+    set (gcOff Navi22Regs.CP_RB0_WPTR_HI) 0u
+    set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+    set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+    set (gcOff Navi22Regs.CP_RB0_WPTR) 1u
+    let cpWbOvOk = dev.CpFaulted && hasLog "GFX10 CP RPTR writeback address overflow"
+
+    // 5. MEC HQD RPTR WB address 0xFFFF_FFFF_FFFF_FFFC emits explicit overflow log and faults.
+    logs.Clear()
+    let hRing = 0x280000UL
+    mem.Write32(hRing, 0xFFFF1000u) // NOP
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) ((1u <<< 2) ||| (2u <<< 8)) // ME=1, pipe=0, queue=2
+    set (gcOff Navi22Regs.CP_HQD_VMID) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE) (uint32 (hRing >>> 8))
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (hRing >>> 40))
+    set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) 9u
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR) 0xFFFFFFFCu
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR_HI) 0xFFFFFFFFu
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 1u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_HI) 0u
+    set (gcOff Navi22Regs.CP_MEC_CNTL) 0u
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+    let hqdWbOvOk = dev.HqdFaulted(1, 0, 2) && hasLog "MEC HQD 1.0.2 RPTR writeback address overflow"
+
+    check "Navi22 W38 cold 3-arg, IH 32B align & 64-bit RPTR WB overflow lints"
+        (coldOk && ihRptrMmioOk && ihRptrDbOk && ihWptrOk && sdmaWbOvOk && cpWbOvOk && hqdWbOvOk)
+        $"cold={coldOk} ih=({ihRptrMmioOk},{ihRptrDbOk},{ihWptrOk}) sdmaWb={sdmaWbOvOk} cpWb={cpWbOvOk} hqdWb={hqdWbOvOk}"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -14563,6 +14944,7 @@ let main argv =
             testNavi22W35Guards ()
             testNavi22W36Guards ()
             testNavi22W37Guards ()
+            testNavi22W38Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -14584,5 +14966,6 @@ let main argv =
             testVegaW31Psp10Guards c
             testVegaW32Psp10Guards c
             testVegaW37Guards c
+            testVegaW38Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

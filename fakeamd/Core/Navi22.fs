@@ -896,11 +896,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let ihWbAddr () =
         uint64 (ihRegs.[ossReg Navi22Regs.IH_RB_WPTR_ADDR_LO] &&& 0xFFFFFFFCu) |||
         (uint64 (ihRegs.[ossReg Navi22Regs.IH_RB_WPTR_ADDR_HI] &&& 0xFFFFu) <<< 32)
-    let ihRptrOf (r: IhRingState) = ihRegs.[r.RptrReg] &&& 0x3FFFCu
+    let ihRptrOf (r: IhRingState) = ihRegs.[r.RptrReg] &&& 0x3FFE0u
     let ihWptrRegOf (r: IhRingState) = r.Wptr ||| (if r.Overflow then 1u else 0u)
     let ihUnread (r: IhRingState) (rptrVal: uint32) =
         let size = ihRingSizeOf r
-        size >= 64u && ((rptrVal &&& 0x3FFFCu) % size) <> (r.Wptr % size)
+        size >= 64u && ((rptrVal &&& 0x3FFE0u) % size) <> ((r.Wptr &&& 0x3FFE0u) % size)
     let ihPasidOf (vmid: int) =
         int (ihRegs.[ossReg (Navi22Regs.IH_VMID_0_LUT + (vmid &&& 0xF))] &&& 0xFFFFu)
     let ihWriteback (ringIdx: int) (r: IhRingState) =
@@ -922,8 +922,13 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     r.Dropped <- r.Dropped + 1L
                     false
                 else
-                    let rptr = ihRptrOf r % size
-                    let cur = r.Wptr % size
+                    let rawRptr = ihRegs.[r.RptrReg]
+                    if (rawRptr &&& 0x1Cu) <> 0u then
+                        report ($"IH ring {ringIdx} unaligned rptr 0x{rawRptr:x}")
+                    if (r.Wptr &&& 0x1Cu) <> 0u then
+                        report ($"IH ring {ringIdx} unaligned wptr 0x{r.Wptr:x}")
+                    let rptr = (rawRptr &&& 0x3FFE0u) % size
+                    let cur = (r.Wptr &&& 0x3FFE0u) % size
                     let next = (cur + 32u) % size
                     if next = rptr then
                         // Ring full: set RB_OVERFLOW when WPTR_OVERFLOW_ENABLE (bit 16) is set.
@@ -1508,7 +1513,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let wbAddr =
                 uint64 (sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_LO] &&& 0xFFFFFFFCu) |||
                 (uint64 sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_HI] <<< 32)
-            if wbAddr <> 0UL then writeMcU64V vmid wbAddr s.Rptr true else true
+            if wbAddr = 0UL then true
+            elif wbAddr > UInt64.MaxValue - 7UL then
+                report ($"SDMA{inst} RPTR writeback address overflow 0x{wbAddr:x}")
+                false
+            else writeMcU64V vmid wbAddr s.Rptr true
         else true
     let rec execSdmaPacket inst (inIb: bool) (vmid: int) (buf: uint32[]) (p: int) (n: int) : int * bool * bool =
         // Returns (consumedDwords, blocked, faulted). consumedDwords = 0 means incomplete/blocked.
@@ -1944,7 +1953,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let wb =
                 mcPair (cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR_ADDR] &&& 0xFFFFFFFCu)
                        cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR_ADDR_HI]
-            if wb <> 0UL then writeMcU32V 0 wb rp true else true
+            if wb = 0UL then true
+            elif wb > UInt64.MaxValue - 7UL then
+                report ($"GFX10 CP RPTR writeback address overflow 0x{wb:x}")
+                false
+            else writeMcU32V 0 wb rp true
         else true
     // GC 10.3.2 GFX10 MEC / KIQ / HQD helpers (gfx_v10_0.c, v10_structs.h, nvd.h).
     let mecSel () =
@@ -2027,7 +2040,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         let wb =
             mcPair (q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR] &&& 0xFFFFFFFCu)
                    q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR_REPORT_ADDR_HI]
-        if wb <> 0UL then writeMcU32V (hqdVmid q) wb rp true else true
+        if wb = 0UL then true
+        elif wb > UInt64.MaxValue - 7UL then
+            report ($"MEC HQD {q.Me}.{q.Pipe}.{q.Queue} RPTR writeback address overflow 0x{wb:x}")
+            false
+        else writeMcU32V (hqdVmid q) wb rp true
     let mapHqdQueue (vmid: int) (me: int) (pipe: int) (queue: int) (doorbell: int) (mqdAddr: uint64) (wptrAddr: uint64) =
         let mqdStart = mqdAddr + 128UL * 4UL
         if mqdAddr = 0UL || (mqdAddr &&& 3UL) <> 0UL || mqdAddr > UInt64.MaxValue - uint64 ((128 + hqdCount) * 4 - 1) then
@@ -2457,12 +2474,21 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let wrOk =
                                 match dataSel with
                                 | 1u -> writeMcU32V vmid addr (dw 4) true
-                                | 2u -> writeMcU64V vmid addr (mcPair (dw 4) (dw 5)) true
+                                | 2u ->
+                                    if addr > UInt64.MaxValue - 7UL then
+                                        report ($"GFX10 EVENT_WRITE_EOP dataSel=2 address overflow 0x{addr:x}")
+                                        false
+                                    else
+                                        writeMcU64V vmid addr (mcPair (dw 4) (dw 5)) true
                                 | 3u ->
-                                    let nextTs = ihTimestamp + 1UL
-                                    let ok = writeMcU64V vmid addr nextTs true
-                                    if ok then ihTimestamp <- nextTs
-                                    ok
+                                    if addr > UInt64.MaxValue - 7UL then
+                                        report ($"GFX10 EVENT_WRITE_EOP dataSel=3 address overflow 0x{addr:x}")
+                                        false
+                                    else
+                                        let nextTs = ihTimestamp + 1UL
+                                        let ok = writeMcU64V vmid addr nextTs true
+                                        if ok then ihTimestamp <- nextTs
+                                        ok
                                 | _ -> true
                             if not wrOk then faulted <- true
                             elif intSel <> 0u then raiseCpEop (dw 4)
@@ -3139,12 +3165,15 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let dwIndex = uint32 (off >>> 2)
             let mutable matched = false
             // IH v5.0 RPTR doorbells for rings 0..2 (WDOORBELL32 in navi10_ih.c; accept 4- or 8-byte write).
-            for ring in ihRings do
+            for ringIdx in 0 .. ihRings.Length - 1 do
+                let ring = ihRings.[ringIdx]
                 if not matched then
                     let ihDb = ihRegs.[ring.DbRptrReg]
                     if (ihDb &&& (1u <<< 28)) <> 0u && (ihDb &&& 0x03FFFFFFu) = dwIndex then
                         matched <- true
                         let newRptr = BitConverter.ToUInt32(buf, 0)
+                        if (newRptr &&& 0x1Cu) <> 0u then
+                            report ($"IH ring {ringIdx} unaligned rptr doorbell 0x{newRptr:x}")
                         ihRegs.[ring.RptrReg] <- newRptr
                         // RPTR_REARM (bit 21): re-raise vector 0 if unread entries remain.
                         if ihEnabledOf ring && (ihCntlOf ring &&& (1u <<< 21)) <> 0u && ihUnread ring newRptr then
@@ -3260,7 +3289,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             | _ when tryWriteNbioHdp off value -> ()
             | _ when ihRegs.ContainsKey off ->
                 let mutable handled = false
-                for ring in ihRings do
+                for ringIdx in 0 .. ihRings.Length - 1 do
+                    let ring = ihRings.[ringIdx]
                     if not handled then
                         if off = ring.CntlReg then
                             handled <- true
@@ -3270,11 +3300,15 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             ihRegs.[off] <- value
                         elif off = ring.WptrReg then
                             handled <- true
-                            ring.Wptr <- value &&& 0x3FFFCu
+                            if (value &&& 0x1Cu) <> 0u then
+                                report ($"IH ring {ringIdx} unaligned wptr write 0x{value:x}")
+                            ring.Wptr <- value &&& 0x3FFE0u
                             ring.Overflow <- false
                             ihRegs.[off] <- ihWptrRegOf ring
                         elif off = ring.RptrReg then
                             handled <- true
+                            if (value &&& 0x1Cu) <> 0u then
+                                report ($"IH ring {ringIdx} unaligned rptr write 0x{value:x}")
                             ihRegs.[off] <- value
                             if ihEnabledOf ring && (ihCntlOf ring &&& (1u <<< 21)) <> 0u && ihUnread ring value then
                                 host.RaiseVector 0
