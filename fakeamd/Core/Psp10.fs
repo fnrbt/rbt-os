@@ -41,6 +41,7 @@ type private PendingCommit =
     | CommitSetupTmr of mc: uint64 * size: uint64
     | CommitDestroyTmr
     | CommitFw of LoadedFw * uint64
+    | CommitLoadSession of sid: uint32 * label: string * shm: uint64 option * isAsd: bool * len: uint32
     | CommitUnloadTa of uint32
 
 type Psp10(ctx: Ctx, gmc: Gmc9) =
@@ -122,9 +123,9 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         | 4u | 1u -> // LOAD_ASD / LOAD_TA
             let len = rd32 cmdBuf (u + 8)
             session <- nextSession
-            nextSession <- nextSession + 1u
-            sessions.[session] <- (if id = 4u then "ASD" else taName len)
-            ctx.Log($"""PSP: {if id = 4u then "LOAD_ASD" else "LOAD_TA"} {len} bytes -> session {session}""")
+            let label = if id = 4u then "ASD" else taName len
+            let shm = if id = 1u then Some (mc (rd32 cmdBuf (u + 16)) (rd32 cmdBuf (u + 20))) else None
+            pending <- CommitLoadSession (session, label, shm, (id = 4u), len)
         | 2u -> // UNLOAD_TA
             pending <- CommitUnloadTa (rd32 cmdBuf u)
         | 3u -> // INVOKE_CMD: TA command in the TA's shared buffer (registered at LOAD_TA)
@@ -145,12 +146,6 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
     // TA shared buffers: LOAD_TA gives cmd_buf_phy_addr (u+16/u+20) and len;
     // remember them so INVOKE can answer in the TA's protocol.
     let taShared = Dictionary<uint32, uint64>()
-
-    let rollbackSession (id: uint32) (prevNextSession: uint32) (sid: uint32) =
-        if id = 1u || id = 4u then
-            sessions.Remove(sid) |> ignore
-            taShared.Remove(sid) |> ignore
-            nextSession <- prevNextSession
 
     let processRing (wptr: uint32) =
         if ringActive then
@@ -213,16 +208,12 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                             failures <- failures + 1
                             stop <- true
                         else
-                            let prevNextSession = nextSession
                             let pending = execute ()
-                            let sid = rd32 cmdBuf 868
                             if not (view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96)) then   // response first
-                                rollbackSession id prevNextSession sid
                                 ctx.Lint("psp_resp_fault", $"0x{cmdMc + 864UL:x}", $"PSP: response write fault at 0x{cmdMc + 864UL:x}")
                                 failures <- failures + 1
                                 stop <- true
                             elif not (tryWrite32 fenceMc fenceVal) then                     // then the fence
-                                rollbackSession id prevNextSession sid
                                 ctx.Lint("psp_fence_fault", $"0x{fenceMc:x}", $"PSP: fence write fault at 0x{fenceMc:x}")
                                 failures <- failures + 1
                                 stop <- true
@@ -245,12 +236,16 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                                     | true, slot -> slot.Load()
                                     | _ -> ()
                                     ctx.Log($"""PSP: LOAD_IP_FW {PspFw.name fw.Type} {fw.Size} bytes -> TMR 0x{fw.TmrMc:x}""")
+                                | CommitLoadSession (sid, label, shm, isAsd, len) ->
+                                    sessions.[sid] <- label
+                                    match shm with
+                                    | Some addr -> taShared.[sid] <- addr
+                                    | None -> ()
+                                    nextSession <- sid + 1u
+                                    ctx.Log($"""PSP: {if isAsd then "LOAD_ASD" else "LOAD_TA"} {len} bytes -> session {sid}""")
                                 | CommitUnloadTa unloadSid ->
                                     sessions.Remove(unloadSid) |> ignore
                                     taShared.Remove(unloadSid) |> ignore
-                                // Record TA shared buffer registered at LOAD_TA
-                                if id = 1u then
-                                    taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))
                                 commands <- commands + 1
                                 rptr <- (rptr + 16u) % sizeDw
 
