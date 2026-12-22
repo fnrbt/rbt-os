@@ -386,6 +386,14 @@ type Mt7922Device(opts: MtOptions, host: IMtHost, clock: IDeviceClock, qemuMac: 
         match parts with
         | [| "rfkill"; "on" |] -> fw.RfSwitchOn <- true; 0
         | [| "rfkill"; "off" |] -> fw.RfSwitchOn <- false; 0
+        | [| "fail-mcu-cmd" |] | [| "fail-mcu-cmd"; "on" |] ->
+            fw.FailMcuCmd <- true
+            log 0 "fault-inject: armed one-shot MCU command failure"
+            0
+        | [| "fail-mcu-cmd"; "off" |] ->
+            fw.FailMcuCmd <- false
+            log 0 "fault-inject: disarmed MCU command failure"
+            0
         | [| "status" |] ->
             try log 0 ("status: " + this.Summary()); log 0 (wfdma.Describe()); 0
             with ex -> log 2 ("status failed: " + ex.ToString()); 1
