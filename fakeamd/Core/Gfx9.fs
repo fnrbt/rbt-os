@@ -171,8 +171,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         q.Me = int ((s >>> 5) &&& 3u) && q.Pipe = int ((s >>> 3) &&& 3u) && q.Queue = int (s &&& 7u)
     let kiqPending () =
         queues.Values |> Seq.exists (fun q ->
+            let sz = max 1UL (sizeDwOf q)
             q.Me <> 0 && isKiq q && active q && not (halted q) &&
-            (not q.Ibs.IsEmpty || q.Rptr <> q.Wptr % sizeDwOf q))
+            (not q.Ibs.IsEmpty || q.Rptr % sz <> q.Wptr % sz))
 
     // ---- PM4
     let writeMem (view: VmView) (a: uint64) (data: uint32[]) (oneAddr: bool) =
@@ -463,7 +464,8 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         if not (active q) || halted q then Idle
         elif not (fwReady q) then
             let slot = if q.Me = 0 then (if fwMe.Present then fwPfp else fwMe) else fwMec
-            if q.Wptr <> q.Rptr && slot.ReportMissing() then
+            let sz = max 1UL (sizeDwOf q)
+            if q.Wptr % sz <> q.Rptr % sz && slot.ReportMissing() then
                 ctx.Lint("engine_without_firmware", slot.Name, $"""CP {q.Name} kicked but {slot.Name} firmware was never loaded""")
             Idle
         else
@@ -577,9 +579,11 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         for v in 0 .. 15 do
             for a in [ Gc.GDS_VMID0_BASE + 2 * v; Gc.GDS_VMID0_SIZE + 2 * v; Gc.GDS_GWS_VMID0 + v; Gc.GDS_OA_VMID0 + v ] do r.Claim a
         // GRBM status: idle unless a queue has work pending
+        let qBusy (q: CpQueue) =
+            let sz = max 1UL (sizeDwOf q)
+            q.Rptr % sz <> q.Wptr % sz || not q.Ibs.IsEmpty
         let busy () =
-            gfxQ.Rptr <> gfxQ.Wptr % max 1UL (sizeDwOf gfxQ) || not gfxQ.Ibs.IsEmpty
-            || computeQueues () |> List.exists (fun q -> active q && (q.Rptr <> q.Wptr % max 1UL (sizeDwOf q) || not q.Ibs.IsEmpty))
+            qBusy gfxQ || computeQueues () |> List.exists (fun q -> active q && qBusy q)
         r.OnRead(Gc.GRBM_STATUS, fun _ -> if busy () then 0xA0003028u else 0x00003028u)
         for a in [ Gc.GRBM_STATUS2; Gc.GRBM_STATUS_SE0; Gc.GRBM_STATUS_SE1; Gc.CP_STAT; Gc.CP_BUSY_STAT
                    Gc.CP_CPF_STATUS; Gc.CP_CPC_STATUS; Gc.RLC_STAT; Gc.RLC_GPM_STAT; Gc.GRBM_SOFT_RESET ] do r.Plain(a, 0u)

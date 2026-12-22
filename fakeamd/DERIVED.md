@@ -557,6 +557,41 @@ cold:
     non-adjacent and modeled-register blocking, `Reset()` cleanup, and cold
     3-arg `Navi22` silence.
 
+Wave 12 extends `fakeamd/Core/Ih.fs`, `fakeamd/Core/Sdma4.fs`,
+`fakeamd/Core/Gfx9.fs`, and `fakeamd/Tests/Program.fs` while keeping the default
+3-arg `Navi22` constructor and `--chip navi22` invocation cold:
+- **Multi-VMID (`SDMA0`/`SDMA1`/`GFX10`/`MEC`) retry-fault IH ring-1 overflow/wraparound & `CRASH_ON_RETRY` stress test (`fakeamd/Tests/Program.fs`)**:
+  - Audited `Navi22.fs` `GCVM_L2_PROTECTION_FAULT_CNTL` bit 31
+    (`CRASH_ON_RETRY_FAULT`, `0x80000000`) handling: dynamic transitions
+    between retry mode (IH ring 1, `src_data[1]` with `RETRY` + `READ`/`WRITE`)
+    and crash-on-retry mode (IH ring 0, `src_data[1]` = high address nibble
+    only, preserving first-fault latch when bit 0 is clear and clearing it when
+    bit 0 is set) are already modeled cleanly with no `Navi22.fs` change needed.
+  - Added `testNavi22MultiVmidOverflowCrashOnRetryStress` interleaving read and
+    write faults across VMIDs 1 (`SDMA0`), 2 (`SDMA1`), 3 (`GFX10` CP ring 0),
+    and 4 (`MEC`/`HQD` compute queue `1.1.0` mapped via KIQ `MAP_QUEUES`),
+    filling IH ring 1 (256 B, 7 usable slots), overflowing, partially draining
+    via BAR2 doorbell, clearing overflow (`IH_RB_CNTL_RING1` bit 31), wrapping
+    `wptr` across slot 7→0→1→2 and overflowing a second time, draining with an
+    unmasked wrapped `RPTR` (`size + wptr`), exercising dynamic `CRASH_ON_RETRY`
+    transitions (`0 → 1 → 0 → 1`, with and without bit 0 clear, while ring 1 is
+    enabled and overflowed), invalidating `GCVM_INVALIDATE_ENG{0..3}`, remapping
+    and resuming all four engines onto IH ring 0, and checking `Reset()`.
+- **Vega Raven/Picasso `RPTR_REARM` & unmasked-`rptr` wraparound audit (`fakeamd/Core/Ih.fs`, `fakeamd/Core/Sdma4.fs`, `fakeamd/Core/Gfx9.fs`, `fakeamd/Tests/Program.fs`)**:
+  - Audited `Sdma4.fs` and `Gfx9.fs` (neither implements IH `RPTR_REARM`, which
+    resides in `Ih.fs`).
+  - Fixed the exact matching `ihUnread` / `RPTR_REARM` wraparound bug in
+    `Ih4.DoorbellRptr` (`fakeamd/Core/Ih.fs`) and applied modulo `ringSize` to
+    `rptr`/`wptr` inside `Ih4.Post` so unmasked wrapped `RPTR` values neither
+    spuriously re-raise vector 0 nor bypass ring-full overflow detection.
+  - Fixed latent unmasked-`rptr` wraparound comparisons in `Sdma4.fs`
+    (`SDMA0_STATUS_REG` IDLE check after `MINOR_PTR_UPDATE=1` writes) and
+    `Gfx9.fs` (`kiqPending`, missing-firmware lint check, and `GRBM_STATUS`
+    `busy ()` check).
+  - Added `testVegaWraparoundRegressions` covering `raven` and `picasso` for
+    `Ih4` wrapped `RPTR_REARM` silence/fire and wrapped overflow protection,
+    `Sdma4` wrapped idle status, and `Gfx9` wrapped HQD idle status.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |

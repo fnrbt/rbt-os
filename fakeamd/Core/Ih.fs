@@ -43,6 +43,10 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
     let ringBase () = (uint64 r.[Osssys.IH_RB_BASE] <<< 8) ||| (uint64 (r.[Osssys.IH_RB_BASE_HI] &&& 0xFFu) <<< 40)
     let wbAddr () = uint64 (r.[Osssys.IH_RB_WPTR_ADDR_LO] &&& 0xFFFFFFFCu) ||| (uint64 (r.[Osssys.IH_RB_WPTR_ADDR_HI] &&& 0xFFFFu) <<< 32)
     let rptr () = r.[Osssys.IH_RB_RPTR] &&& 0x3FFFCu
+    let ihUnread (rptrVal: uint32) =
+        let size = ringSize ()
+        if size >= 64u then ((rptrVal &&& 0x3FFFCu) % size) <> (wptr % size)
+        else (rptrVal &&& 0x3FFFCu) <> wptr
     let wptrReg () = wptr ||| (if overflow then 1u else 0u)
     let raise () = ctx.Host.RaiseVector 0
     let writeback () =
@@ -57,9 +61,11 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
         if not (enabled ()) then dropped <- dropped + 1L
         else
             let size = ringSize ()
-            let next = (wptr + 32u) % size
-            if next = rptr () then
-                // ring full: real IH sets RB_OVERFLOW (if WPTR_OVERFLOW_ENABLE) and drops
+            let rptrMod = if size >= 64u then rptr () % size else rptr ()
+            let cur = if size >= 64u then wptr % size else wptr
+            let next = (cur + 32u) % size
+            if next = rptrMod then
+                // ring full: set RB_OVERFLOW (if WPTR_OVERFLOW_ENABLE) and drops
                 if cntl () &&& (1u <<< 16) <> 0u then overflow <- true
                 dropped <- dropped + 1L
                 writeback ()
@@ -75,7 +81,7 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
                 BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(20), iv.Data1)
                 BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(24), iv.Data2)
                 BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(28), iv.Data3)
-                mem.Write(ringBase () + uint64 wptr, entry, 0, 32) |> ignore
+                mem.Write(ringBase () + uint64 cur, entry, 0, 32) |> ignore
                 wptr <- next
                 r.[Osssys.IH_RB_WPTR] <- wptrReg ()
                 posted <- posted + 1L
@@ -90,7 +96,7 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
     member _.DoorbellRptr(v: uint32) =
         r.[Osssys.IH_RB_RPTR] <- v
         // RPTR_REARM: fire again while entries remain (MSI edge would be lost otherwise)
-        if enabled () && cntl () &&& (1u <<< 21) <> 0u && (v &&& 0x3FFFCu) <> wptr then raise ()
+        if enabled () && cntl () &&& (1u <<< 21) <> 0u && ihUnread v then raise ()
 
     override _.Reset() =
         wptr <- 0u; overflow <- false
