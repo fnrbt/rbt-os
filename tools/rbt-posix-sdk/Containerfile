@@ -20,7 +20,13 @@ RUN apk add --no-cache \
     pkgconf \
     python3 \
     tar \
-    musl-dev
+    musl-dev \
+    xz \
+    perl \
+    autoconf \
+    automake \
+    curl \
+    py3-pip
 
 WORKDIR /src
 

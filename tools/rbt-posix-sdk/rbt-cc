@@ -186,6 +186,7 @@ for f in \
     -fno-asynchronous-unwind-tables \
     -U__linux__ \
     -U__unix__ \
+    -U_FORTIFY_SOURCE \
     -D_FORTIFY_SOURCE=0
 do
     append_line "$base_cflags_f" "$f"
@@ -257,9 +258,40 @@ while IFS= read -r obj; do
     set -- "$@" "$obj"
 done < "$link_objs_f"
 set -- "$@" --start-group "$LIBPOSIX"
+skip_next_lib=0
 while IFS= read -r arg; do
+    if [ "$skip_next_lib" -eq 1 ]; then
+        skip_next_lib=0
+        case "$arg" in
+            m|pthread|dl|rt)
+                continue
+                ;;
+        esac
+        set -- "$@" "-l" "$arg"
+        continue
+    fi
+    if [ -n "${RBT_MUSL_SYSROOT:-}" ]; then
+        case "$arg" in
+            -l)
+                skip_next_lib=1
+                continue
+                ;;
+            -lm|-lpthread|-ldl|-lrt)
+                continue
+                ;;
+        esac
+    fi
     set -- "$@" "$arg"
 done < "$ldlibs_f"
+if [ "$skip_next_lib" -eq 1 ]; then
+    set -- "$@" "-l"
+fi
+if [ -n "${RBT_MUSL_SYSROOT:-}" ]; then
+    libgcc_path=$("$CC_BIN" -print-libgcc-file-name 2>/dev/null || true)
+    if [ -n "$libgcc_path" ] && [ -f "$libgcc_path" ]; then
+        set -- "$@" "$libgcc_path"
+    fi
+fi
 set -- "$@" --end-group
 
 "$LD_BIN" "$@"
