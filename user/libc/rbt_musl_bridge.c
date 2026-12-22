@@ -1,0 +1,2285 @@
+/* Capability-scoped Linux x86-64 syscall bridge for musl 1.2.5 on rbt-os.
+ *
+ * Pure C11, ZERO raw `syscall` instructions, ZERO CoW fork(), strict W^X,
+ * fail-closed (-EACCES) when capability contexts are unbound.
+ */
+#include "rbt_musl_bridge.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+/* --------------------------------------------------------------------------
+ * Portable Linux x86-64 errno fallbacks (in case compiled with minimal hdrs)
+ * -------------------------------------------------------------------------- */
+#ifndef ENOTTY
+#define ENOTTY 25
+#endif
+#ifndef ESRCH
+#define ESRCH  3
+#endif
+#ifndef ECHILD
+#define ECHILD 10
+#endif
+#ifndef EFAULT
+#define EFAULT 14
+#endif
+#ifndef ERANGE
+#define ERANGE 34
+#endif
+#ifndef EOVERFLOW
+#define EOVERFLOW 75
+#endif
+
+/* --------------------------------------------------------------------------
+ * Linux x86-64 syscall numbers
+ * -------------------------------------------------------------------------- */
+#define RBT_NR_READ               0L
+#define RBT_NR_WRITE              1L
+#define RBT_NR_OPEN               2L
+#define RBT_NR_CLOSE              3L
+#define RBT_NR_STAT               4L
+#define RBT_NR_FSTAT              5L
+#define RBT_NR_LSTAT              6L
+#define RBT_NR_POLL               7L
+#define RBT_NR_LSEEK              8L
+#define RBT_NR_MMAP               9L
+#define RBT_NR_MPROTECT           10L
+#define RBT_NR_MUNMAP             11L
+#define RBT_NR_BRK                12L
+#define RBT_NR_RT_SIGACTION       13L
+#define RBT_NR_RT_SIGPROCMASK     14L
+#define RBT_NR_RT_SIGRETURN       15L
+#define RBT_NR_IOCTL              16L
+#define RBT_NR_PREAD64            17L
+#define RBT_NR_PWRITE64           18L
+#define RBT_NR_READV              19L
+#define RBT_NR_WRITEV             20L
+#define RBT_NR_ACCESS             21L
+#define RBT_NR_PIPE               22L
+#define RBT_NR_SELECT             23L
+#define RBT_NR_SCHED_YIELD        24L
+#define RBT_NR_MREMAP             25L
+#define RBT_NR_MADVISE            28L
+#define RBT_NR_DUP                32L
+#define RBT_NR_DUP2               33L
+#define RBT_NR_NANOSLEEP          35L
+#define RBT_NR_GETPID             39L
+#define RBT_NR_SOCKET             41L
+#define RBT_NR_CONNECT            42L
+#define RBT_NR_ACCEPT             43L
+#define RBT_NR_SENDTO             44L
+#define RBT_NR_RECVFROM           45L
+#define RBT_NR_SENDMSG            46L
+#define RBT_NR_RECVMSG            47L
+#define RBT_NR_SHUTDOWN           48L
+#define RBT_NR_BIND               49L
+#define RBT_NR_LISTEN             50L
+#define RBT_NR_GETSOCKNAME        51L
+#define RBT_NR_GETPEERNAME        52L
+#define RBT_NR_SOCKETPAIR         53L
+#define RBT_NR_SETSOCKOPT         54L
+#define RBT_NR_GETSOCKOPT         55L
+#define RBT_NR_CLONE              56L
+#define RBT_NR_FORK               57L
+#define RBT_NR_VFORK              58L
+#define RBT_NR_EXECVE             59L
+#define RBT_NR_EXIT               60L
+#define RBT_NR_KILL               62L
+#define RBT_NR_UNAME              63L
+#define RBT_NR_FCNTL              72L
+#define RBT_NR_FSYNC              74L
+#define RBT_NR_FDATASYNC          75L
+#define RBT_NR_TRUNCATE           76L
+#define RBT_NR_FTRUNCATE          77L
+#define RBT_NR_GETCWD             79L
+#define RBT_NR_CHDIR              80L
+#define RBT_NR_FCHDIR             81L
+#define RBT_NR_RENAME             82L
+#define RBT_NR_MKDIR              83L
+#define RBT_NR_RMDIR              84L
+#define RBT_NR_LINK               86L
+#define RBT_NR_UNLINK             87L
+#define RBT_NR_SYMLINK            88L
+#define RBT_NR_READLINK           89L
+#define RBT_NR_CHMOD              90L
+#define RBT_NR_FCHMOD             91L
+#define RBT_NR_UMASK              95L
+#define RBT_NR_GETTIMEOFDAY       96L
+#define RBT_NR_GETRLIMIT          97L
+#define RBT_NR_GETRUSAGE          98L
+#define RBT_NR_SYSINFO            99L
+#define RBT_NR_TIMES              100L
+#define RBT_NR_GETUID             102L
+#define RBT_NR_GETGID             104L
+#define RBT_NR_GETEUID            107L
+#define RBT_NR_GETEGID            108L
+#define RBT_NR_GETPPID            110L
+#define RBT_NR_GETGROUPS          115L
+#define RBT_NR_RT_SIGPENDING      127L
+#define RBT_NR_SIGALTSTACK        131L
+#define RBT_NR_STATFS             137L
+#define RBT_NR_FSTATFS            138L
+#define RBT_NR_PRCTL              157L
+#define RBT_NR_ARCH_PRCTL         158L
+#define RBT_NR_SETRLIMIT          160L
+#define RBT_NR_GETTID             186L
+#define RBT_NR_TKILL              200L
+#define RBT_NR_FUTEX              202L
+#define RBT_NR_SCHED_GETAFFINITY  204L
+#define RBT_NR_SET_THREAD_AREA    205L
+#define RBT_NR_EPOLL_CREATE       213L
+#define RBT_NR_GETDENTS64         217L
+#define RBT_NR_SET_TID_ADDRESS    218L
+#define RBT_NR_CLOCK_GETTIME      228L
+#define RBT_NR_CLOCK_GETRES       229L
+#define RBT_NR_CLOCK_NANOSLEEP    230L
+#define RBT_NR_EXIT_GROUP         231L
+#define RBT_NR_EPOLL_WAIT         232L
+#define RBT_NR_EPOLL_CTL          233L
+#define RBT_NR_TGKILL             234L
+#define RBT_NR_OPENAT             257L
+#define RBT_NR_MKDIRAT            258L
+#define RBT_NR_NEWFSTATAT         262L
+#define RBT_NR_UNLINKAT           263L
+#define RBT_NR_RENAMEAT           264L
+#define RBT_NR_LINKAT             265L
+#define RBT_NR_SYMLINKAT          266L
+#define RBT_NR_READLINKAT         267L
+#define RBT_NR_FCHMODAT           268L
+#define RBT_NR_FACCESSAT          269L
+#define RBT_NR_PSELECT6           270L
+#define RBT_NR_PPOLL              271L
+#define RBT_NR_SET_ROBUST_LIST    273L
+#define RBT_NR_EPOLL_PWAIT        281L
+#define RBT_NR_EVENTFD            284L
+#define RBT_NR_ACCEPT4            288L
+#define RBT_NR_EVENTFD2           290L
+#define RBT_NR_EPOLL_CREATE1      291L
+#define RBT_NR_DUP3               292L
+#define RBT_NR_PIPE2              293L
+#define RBT_NR_PRLIMIT64          302L
+#define RBT_NR_RENAMEAT2          316L
+#define RBT_NR_GETRANDOM          318L
+#define RBT_NR_STATX              332L
+#define RBT_NR_CLONE3             435L
+#define RBT_NR_FACCESSAT2         439L
+
+/* --------------------------------------------------------------------------
+ * Linux x86-64 ABI constants & structs (explicitly defined, zero host deps)
+ * -------------------------------------------------------------------------- */
+#define RBT_LX_AT_REMOVEDIR       0x200
+#define RBT_LX_AT_EMPTY_PATH      0x1000
+#define RBT_LX_W_OK               2
+#define RBT_LX_X_OK               1
+
+#define RBT_LX_PROT_NONE          0x0U
+#define RBT_LX_PROT_READ          0x1U
+#define RBT_LX_PROT_WRITE         0x2U
+#define RBT_LX_PROT_EXEC          0x4U
+#define RBT_LX_MAP_ANONYMOUS      0x20U
+
+#define RBT_LX_MADVISE_NORMAL     0
+#define RBT_LX_MADVISE_RANDOM     1
+#define RBT_LX_MADVISE_SEQUENTIAL 2
+#define RBT_LX_MADVISE_WILLNEED   3
+#define RBT_LX_MADVISE_DONTNEED   4
+#define RBT_LX_MADVISE_FREE       8
+#define RBT_LX_MADVISE_DONTDUMP   16
+#define RBT_LX_MADVISE_DODUMP     17
+
+#define RBT_LX_CLONE_THREAD       0x00010000UL
+
+#define RBT_LX_FUTEX_WAIT         0
+#define RBT_LX_FUTEX_WAKE         1
+#define RBT_LX_FUTEX_PRIVATE_FLAG 128
+#define RBT_LX_FUTEX_CMD_MASK     (~RBT_LX_FUTEX_PRIVATE_FLAG)
+
+#define RBT_LX_ARCH_SET_FS        0x1002UL
+#define RBT_LX_ARCH_GET_FS        0x1003UL
+
+#define RBT_LX_PR_SET_NAME        15
+#define RBT_LX_PR_GET_NAME        16
+
+#define RBT_LX_CLOCK_REALTIME     0
+#define RBT_LX_CLOCK_MONOTONIC    1
+#define RBT_LX_CLOCK_MONOTONIC_RAW 4
+#define RBT_LX_CLOCK_REALTIME_COARSE 5
+#define RBT_LX_CLOCK_MONOTONIC_COARSE 6
+#define RBT_LX_CLOCK_BOOTTIME     7
+#define RBT_LX_TIMER_ABSTIME      1
+
+#define RBT_LX_TCGETS             0x5401UL
+#define RBT_LX_TIOCGWINSZ         0x5413UL
+#define RBT_LX_FIONREAD           0x541BUL
+#define RBT_LX_FIONBIO            0x5421UL
+
+#define RBT_LX_DT_DIR             4U
+#define RBT_LX_DT_REG             8U
+
+#define RBT_LX_OPEN_MASK (RBT_O_ACCMODE | RBT_O_CREAT | RBT_O_EXCL | \
+                          RBT_O_TRUNC | RBT_O_APPEND | RBT_O_NONBLOCK | \
+                          RBT_O_DIRECTORY | RBT_O_CLOEXEC)
+
+#define RBT_LX_TMPFS_MAGIC        0x01021994UL
+#define RBT_LX_PAGE_SIZE          4096UL
+#define RBT_LX_BRK_PAGES_MAX      1024U /* 4 MiB cap on PAL-backed brk arena */
+#define RBT_LX_DIR_BATCH_MAX      64U
+
+struct rbt_kstat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint64_t st_nlink;
+    uint32_t st_mode;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint32_t __pad0;
+    uint64_t st_rdev;
+    int64_t  st_size;
+    int64_t  st_blksize;
+    int64_t  st_blocks;
+    int64_t  st_atim_sec;
+    int64_t  st_atim_nsec;
+    int64_t  st_mtim_sec;
+    int64_t  st_mtim_nsec;
+    int64_t  st_ctim_sec;
+    int64_t  st_ctim_nsec;
+    int64_t  __unused[3];
+};
+
+struct rbt_kstatfs {
+    uint64_t f_type;
+    uint64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t  f_fsid[2];
+    uint64_t f_namelen;
+    uint64_t f_frsize;
+    uint64_t f_flags;
+    uint64_t f_spare[4];
+};
+
+struct rbt_kiovec {
+    void   *iov_base;
+    size_t  iov_len;
+};
+
+struct rbt_ktimeval {
+    int64_t tv_sec;
+    int64_t tv_usec;
+};
+
+struct rbt_kwinsize {
+    uint16_t ws_row;
+    uint16_t ws_col;
+    uint16_t ws_xpixel;
+    uint16_t ws_ypixel;
+};
+
+struct rbt_kutsname {
+    char sysname[65];
+    char nodename[65];
+    char release[65];
+    char version[65];
+    char machine[65];
+    char domainname[65];
+};
+
+struct rbt_ksysinfo {
+    uint64_t uptime;
+    uint64_t loads[3];
+    uint64_t totalram;
+    uint64_t freeram;
+    uint64_t sharedram;
+    uint64_t bufferram;
+    uint64_t totalswap;
+    uint64_t freeswap;
+    uint16_t procs;
+    uint16_t pad;
+    uint32_t pad2;
+    uint64_t totalhigh;
+    uint64_t freehigh;
+    uint32_t mem_unit;
+    char     __reserved[256];
+};
+
+struct rbt_krlimit {
+    uint64_t rlim_cur;
+    uint64_t rlim_max;
+};
+
+struct rbt_krusage {
+    struct rbt_ktimeval ru_utime;
+    struct rbt_ktimeval ru_stime;
+    int64_t ru_rest[14];
+};
+
+struct rbt_ktms {
+    int64_t tms_utime;
+    int64_t tms_stime;
+    int64_t tms_cutime;
+    int64_t tms_cstime;
+};
+
+struct rbt_kstack {
+    void   *ss_sp;
+    int32_t ss_flags;
+    int32_t __pad;
+    size_t  ss_size;
+};
+
+struct rbt_ksigaction {
+    uintptr_t handler;
+    uint64_t  flags;
+    uintptr_t restorer;
+    uint64_t  mask;
+};
+
+struct rbt_kmsghdr {
+    void              *msg_name;
+    uint32_t           msg_namelen;
+    uint32_t           __pad0;
+    struct rbt_kiovec *msg_iov;
+    size_t             msg_iovlen;
+    void              *msg_control;
+    size_t             msg_controllen;
+    int32_t            msg_flags;
+    int32_t            __pad1;
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+struct __attribute__((packed)) rbt_kdirent64_hdr {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+};
+
+/* Packed x86-64 struct epoll_event (12 bytes). */
+struct __attribute__((packed)) rbt_kepoll_event {
+    uint32_t events;
+    uint64_t data;
+};
+#else
+#error "packed linux_dirent64/epoll_event requires GCC or Clang"
+#endif
+
+_Static_assert(sizeof(struct rbt_kstat) == 144U, "x86_64 struct stat size");
+_Static_assert(sizeof(struct rbt_kepoll_event) == 12U, "x86_64 epoll_event size");
+_Static_assert(sizeof(struct rbt_ksigaction) == 32U, "x86_64 k_sigaction size");
+_Static_assert(sizeof(struct rbt_kstack) == 24U, "x86_64 stack_t size");
+_Static_assert(sizeof(struct rbt_kutsname) == 390U, "x86_64 utsname size");
+_Static_assert(sizeof(struct rbt_kdirent64_hdr) == 19U, "linux_dirent64 header");
+
+/* --------------------------------------------------------------------------
+ * Bridge-local state (process identity, umask, dir cursors, brk arena)
+ * -------------------------------------------------------------------------- */
+typedef struct rbt_dir_fd_state {
+    bool     active;
+    uint64_t cursor;
+    char     path[RBT_POSIX_PATH_MAX];
+} rbt_dir_fd_state_t;
+
+typedef struct rbt_musl_state {
+    int64_t            pid;
+    int64_t            ppid;
+    int64_t            tid;
+    uint32_t           uid;
+    uint32_t           gid;
+    uint32_t           umask;
+    uint64_t           fs_base;
+    uintptr_t          tid_addr;
+    uintptr_t          robust_head;
+    size_t             robust_len;
+    char               comm[16];
+    uint8_t                  *brk_base;
+    size_t                    brk_mapped_pages;
+    size_t                    brk_cur_off;
+    const rbt_musl_mem_ops_t *mem_ops;
+    int64_t                   last_exit_code;
+    bool                      exited;
+    rbt_dir_fd_state_t        dirs[RBT_POSIX_MAX_FDS];
+} rbt_musl_state_t;
+
+static rbt_musl_state_t g_state = {
+    .pid = 1,
+    .ppid = 0,
+    .tid = 1,
+    .uid = 1000U,
+    .gid = 1000U,
+    .umask = 022U,
+    .comm = "rbt-guest"
+};
+
+/* --------------------------------------------------------------------------
+ * Ring-3 %fs:8 guard for rbt_pal.c vs musl struct pthread::dtv
+ *
+ * In musl x86-64, %fs:8 holds `uintptr_t *dtv`, whereas user/dotnet-pal/
+ * rbt_pal.c writes its 32-bit errno to %fs:8 on failure. Saving and restoring
+ * the 8-byte slot around direct ring-3 rbt_pal_* calls prevents corrupting
+ * musl's TLS DTV while keeping all syscall instructions inside rbt_pal.o.
+ * -------------------------------------------------------------------------- */
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+static inline uint64_t rbt_musl_save_fs8(void) {
+    uint64_t v = 0ULL;
+    if (g_state.fs_base != 0ULL) {
+        __asm__ volatile("movq %%fs:8, %0" : "=r"(v) : : "memory");
+    }
+    return v;
+}
+
+static inline int rbt_musl_restore_fs8_read_err(uint64_t saved) {
+    int err = EIO;
+    if (g_state.fs_base != 0ULL) {
+        int32_t e = 0;
+        __asm__ volatile("movl %%fs:8, %0" : "=r"(e) : : "memory");
+        __asm__ volatile("movq %0, %%fs:8" : : "r"(saved) : "memory");
+        if (e > 0) {
+            err = (int)e;
+        }
+    }
+    return err;
+}
+
+static inline void rbt_musl_restore_fs8(uint64_t saved) {
+    if (g_state.fs_base != 0ULL) {
+        __asm__ volatile("movq %0, %%fs:8" : : "r"(saved) : "memory");
+    }
+}
+#endif
+
+static inline long neg_err(int err) {
+    return (err > 0) ? -(long)err : -(long)EIO;
+}
+
+static inline long posix_fail(const rbt_posix_ctx_t *ctx) {
+    int e = rbt_posix_errno(ctx);
+    return neg_err(e > 0 ? e : EIO);
+}
+
+static inline long net_fail(const rbt_posix_net_ctx_t *net) {
+    int e = rbt_posix_net_errno(net);
+    return neg_err(e > 0 ? e : EIO);
+}
+
+static inline int pal_last_errno(const rbt_pal_backend_t *pal, int fallback) {
+    if (pal != NULL && pal->get_errno != NULL) {
+        int *ep = pal->get_errno(pal->user);
+        if (ep != NULL && *ep > 0) {
+            return rbt_pal_err_to_posix(*ep);
+        }
+    }
+    return fallback;
+}
+
+static inline int lx_dirfd(long dfd) {
+    return (dfd == -100L) ? RBT_AT_FDCWD : (int)dfd;
+}
+
+static int resolve_abs_path(const rbt_posix_ctx_t *ctx, long dirfd, const char *path,
+                            char out_abs[RBT_POSIX_PATH_MAX],
+                            const rbt_mount_t **out_mnt) {
+    if (path == NULL) {
+        return -EFAULT;
+    }
+    const rbt_mount_t *mnt = NULL;
+    char rel[RBT_POSIX_PATH_MAX];
+    int rc = rbt_vfs_resolve_path(ctx, lx_dirfd(dirfd), path,
+                                  out_abs, RBT_POSIX_PATH_MAX,
+                                  &mnt, rel, sizeof(rel));
+    if (rc != 0) {
+        return neg_err(rc > 0 ? rc : -rc);
+    }
+    if (out_mnt != NULL) {
+        *out_mnt = mnt;
+    }
+    return 0;
+}
+
+static void fill_kstat(const rbt_stat_t *src, struct rbt_kstat *dst) {
+    (void)memset(dst, 0, sizeof(*dst));
+    dst->st_dev = 1ULL;
+    dst->st_ino = src->st_ino ? src->st_ino : 1ULL;
+    dst->st_nlink = src->st_nlink ? (uint64_t)src->st_nlink : 1ULL;
+    dst->st_mode = src->st_mode;
+    dst->st_uid = src->st_uid;
+    dst->st_gid = src->st_gid;
+    dst->st_size = src->st_size;
+    dst->st_blksize = 4096;
+    dst->st_blocks = (src->st_size > 0) ? ((src->st_size + 511) / 512) : 0;
+    int64_t sec = (int64_t)(src->st_mtime_ns / 1000000000ULL);
+    int64_t nsec = (int64_t)(src->st_mtime_ns % 1000000000ULL);
+    dst->st_atim_sec = sec;
+    dst->st_atim_nsec = nsec;
+    dst->st_mtim_sec = sec;
+    dst->st_mtim_nsec = nsec;
+    dst->st_ctim_sec = sec;
+    dst->st_ctim_nsec = nsec;
+}
+
+static void fill_kstatfs(struct rbt_kstatfs *dst) {
+    (void)memset(dst, 0, sizeof(*dst));
+    dst->f_type = RBT_LX_TMPFS_MAGIC;
+    dst->f_bsize = RBT_LX_PAGE_SIZE;
+    dst->f_frsize = RBT_LX_PAGE_SIZE;
+    dst->f_blocks = 16384ULL;
+    dst->f_bfree = 8192ULL;
+    dst->f_bavail = 8192ULL;
+    dst->f_files = 4096ULL;
+    dst->f_ffree = 2048ULL;
+    dst->f_namelen = RBT_POSIX_NAME_MAX - 1U;
+}
+
+static void track_dir_if_needed(rbt_posix_ctx_t *ctx, int fd, const char *abs_path) {
+    if (fd < 0 || (size_t)fd >= RBT_POSIX_MAX_FDS) {
+        return;
+    }
+    g_state.dirs[fd].active = false;
+    g_state.dirs[fd].cursor = 0ULL;
+    g_state.dirs[fd].path[0] = '\0';
+    if (abs_path == NULL) {
+        return;
+    }
+    rbt_stat_t st;
+    if (rbt_posix_fstat(ctx, fd, &st) == 0 &&
+        (st.st_mode & RBT_S_IFMT) == RBT_S_IFDIR) {
+        size_t len = strlen(abs_path);
+        if (len < sizeof(g_state.dirs[fd].path)) {
+            (void)memcpy(g_state.dirs[fd].path, abs_path, len + 1U);
+            g_state.dirs[fd].active = true;
+        }
+    }
+}
+
+static void clear_dir_state(int fd) {
+    if (fd >= 0 && (size_t)fd < RBT_POSIX_MAX_FDS) {
+        g_state.dirs[fd].active = false;
+        g_state.dirs[fd].cursor = 0ULL;
+        g_state.dirs[fd].path[0] = '\0';
+    }
+}
+
+static long map_lx_prot_to_rbt(uint32_t prot, uint32_t *out_rbt) {
+    /* Strict W^X: reject any writable+executable mapping or transition. */
+    if ((prot & (RBT_LX_PROT_WRITE | RBT_LX_PROT_EXEC)) ==
+        (RBT_LX_PROT_WRITE | RBT_LX_PROT_EXEC)) {
+        return -EACCES;
+    }
+    if ((prot & ~(RBT_LX_PROT_READ | RBT_LX_PROT_WRITE | RBT_LX_PROT_EXEC)) != 0U) {
+        return -EINVAL;
+    }
+    if (prot == RBT_LX_PROT_NONE) {
+        *out_rbt = RBT_PROT_NOACCESS;
+    } else if (prot == RBT_LX_PROT_READ) {
+        *out_rbt = RBT_PROT_READONLY;
+    } else if ((prot & RBT_LX_PROT_WRITE) != 0U) {
+        *out_rbt = RBT_PROT_READWRITE;
+    } else {
+        *out_rbt = RBT_PROT_EXECREAD;
+    }
+    return 0;
+}
+
+static void *pal_alloc_pages_safe(const rbt_pal_backend_t *pal,
+                                  uint64_t hint_va, size_t pages,
+                                  uint32_t prot, int *out_err) {
+    *out_err = 0;
+    if (g_state.mem_ops != NULL && g_state.mem_ops->alloc_pages != NULL) {
+        return g_state.mem_ops->alloc_pages(g_state.mem_ops->user, hint_va, pages, prot, out_err);
+    }
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    if (pal == rbt_pal_default_backend()) {
+        uint64_t saved = rbt_musl_save_fs8();
+        void *p = rbt_pal_alloc_pages(hint_va, pages, prot);
+        if (p == NULL) {
+            *out_err = rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+            return NULL;
+        }
+        rbt_musl_restore_fs8(saved);
+        return p;
+    }
+#endif
+    (void)pal; (void)hint_va; (void)pages; (void)prot;
+    *out_err = ENOSYS;
+    return NULL;
+}
+
+/* Helper: invoke rbt_pal_free_pages / protect_pages safely on ring-3. */
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+static int pal_free_pages_ring3(void *addr, size_t pages) {
+    uint64_t saved = rbt_musl_save_fs8();
+    int rc = rbt_pal_free_pages(addr, pages);
+    if (rc < 0) {
+        return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+    }
+    rbt_musl_restore_fs8(saved);
+    return 0;
+}
+
+static int pal_protect_pages_ring3(void *addr, size_t pages, uint32_t prot) {
+    uint64_t saved = rbt_musl_save_fs8();
+    int rc = rbt_pal_protect_pages(addr, pages, prot);
+    if (rc < 0) {
+        return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+    }
+    rbt_musl_restore_fs8(saved);
+    return 0;
+}
+#endif
+
+static int bridge_clock_ns(const rbt_pal_backend_t *pal, uint64_t *out_ns) {
+    if (pal == NULL || pal->clock_now_ns == NULL) {
+        return -EACCES;
+    }
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    if (pal == rbt_pal_default_backend()) {
+        uint64_t saved = rbt_musl_save_fs8();
+        int rc = rbt_pal_clock_now_ns(out_ns);
+        if (rc < 0) {
+            return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+        }
+        rbt_musl_restore_fs8(saved);
+        return 0;
+    }
+#endif
+    int rc = pal->clock_now_ns(pal->user, out_ns);
+    if (rc < 0) {
+        return neg_err(pal_last_errno(pal, EIO));
+    }
+    return 0;
+}
+
+static long bridge_getrandom(const rbt_pal_backend_t *pal,
+                             void *buf, size_t len, uint32_t flags) {
+    if (pal == NULL || pal->get_random == NULL) {
+        return -EACCES;
+    }
+    if ((flags & ~(RBT_GRND_NONBLOCK | RBT_GRND_RANDOM)) != 0U) {
+        return -EINVAL;
+    }
+    if (len == 0U) {
+        return 0;
+    }
+    if (buf == NULL) {
+        return -EFAULT;
+    }
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    if (pal == rbt_pal_default_backend()) {
+        uint64_t saved = rbt_musl_save_fs8();
+        int rc = rbt_pal_get_random(buf, len);
+        if (rc < 0) {
+            return -rbt_pal_err_to_posix(rbt_musl_restore_fs8_read_err(saved));
+        }
+        rbt_musl_restore_fs8(saved);
+        return (long)len;
+    }
+#endif
+    int64_t n = rbt_pal_adapter_getrandom(pal, buf, len, flags);
+    if (n < 0) {
+        return neg_err(pal_last_errno(pal, EIO));
+    }
+    return (long)n;
+}
+
+/* --------------------------------------------------------------------------
+ * Public lifecycle API
+ * -------------------------------------------------------------------------- */
+void rbt_musl_bridge_init(const rbt_musl_bridge_cfg_t *cfg) {
+    rbt_musl_bridge_reset();
+    if (cfg == NULL) {
+        return;
+    }
+    rbt_posix_set_process_ctx(cfg->posix);
+    rbt_posix_set_net_ctx(cfg->net);
+    rbt_posix_set_sig_ctx(cfg->sig);
+    rbt_posix_set_pal_backend(cfg->pal);
+    g_state.mem_ops = cfg->mem;
+    if (cfg->pid > 0) {
+        g_state.pid = cfg->pid;
+    }
+    g_state.ppid = cfg->ppid;
+    g_state.tid = (cfg->tid > 0) ? cfg->tid : g_state.pid;
+    g_state.uid = cfg->uid;
+    g_state.gid = cfg->gid;
+    g_state.umask = cfg->umask & 0777U;
+}
+
+void rbt_musl_bridge_reset(void) {
+    (void)memset(&g_state, 0, sizeof(g_state));
+    g_state.pid = 1;
+    g_state.ppid = 0;
+    g_state.tid = 1;
+    g_state.uid = 1000U;
+    g_state.gid = 1000U;
+    g_state.umask = 022U;
+    (void)memcpy(g_state.comm, "rbt-guest", 10U);
+}
+
+/* --------------------------------------------------------------------------
+ * Internal syscall handlers
+ * -------------------------------------------------------------------------- */
+static long sys_openat_impl(rbt_posix_ctx_t *ctx, long dirfd, const char *path,
+                            uint32_t flags, uint32_t mode) {
+    if (ctx == NULL) {
+        return -EACCES;
+    }
+    if (path == NULL) {
+        return -EFAULT;
+    }
+    char abs_path[RBT_POSIX_PATH_MAX];
+    int rc = resolve_abs_path(ctx, dirfd, path, abs_path, NULL);
+    if (rc != 0) {
+        return rc;
+    }
+    uint32_t rbt_flags = flags & RBT_LX_OPEN_MASK;
+    uint32_t eff_mode = mode & ~g_state.umask;
+    int fd = rbt_posix_openat(ctx, lx_dirfd(dirfd), path, rbt_flags, eff_mode);
+    if (fd < 0) {
+        return posix_fail(ctx);
+    }
+    track_dir_if_needed(ctx, fd, abs_path);
+    return (long)fd;
+}
+
+static long sys_getdents64_impl(rbt_posix_ctx_t *ctx, int fd,
+                                void *dirp, size_t count) {
+    if (ctx == NULL) {
+        return -EACCES;
+    }
+    if (dirp == NULL) {
+        return -EFAULT;
+    }
+    if (fd < 0 || (size_t)fd >= RBT_POSIX_MAX_FDS || !g_state.dirs[fd].active) {
+        rbt_stat_t st;
+        if (rbt_posix_fstat(ctx, fd, &st) != 0) {
+            return posix_fail(ctx);
+        }
+        return -ENOTDIR;
+    }
+    rbt_dirent_t entries[RBT_LX_DIR_BATCH_MAX];
+    uint64_t total = 0ULL;
+    int64_t got = rbt_posix_list(ctx, g_state.dirs[fd].path,
+                                 entries, RBT_LX_DIR_BATCH_MAX, &total);
+    if (got < 0) {
+        return posix_fail(ctx);
+    }
+    uint64_t idx = g_state.dirs[fd].cursor;
+    if (idx >= (uint64_t)got) {
+        return 0L;
+    }
+    unsigned char *out = (unsigned char *)dirp;
+    size_t written = 0U;
+    while (idx < (uint64_t)got) {
+        const rbt_dirent_t *ent = &entries[idx];
+        size_t name_len = (size_t)ent->name_len;
+        if (name_len >= RBT_POSIX_NAME_MAX) {
+            name_len = strlen(ent->name);
+        }
+        size_t raw_len = sizeof(struct rbt_kdirent64_hdr) + name_len + 1U;
+        size_t reclen = (raw_len + 7U) & ~(size_t)7U;
+        if (written + reclen > count) {
+            if (written == 0U) {
+                return -EINVAL;
+            }
+            break;
+        }
+        struct rbt_kdirent64_hdr hdr;
+        hdr.d_ino = idx + 1ULL;
+        hdr.d_off = (int64_t)(idx + 1ULL);
+        hdr.d_reclen = (uint16_t)reclen;
+        hdr.d_type = ent->is_dir ? (uint8_t)RBT_LX_DT_DIR : (uint8_t)RBT_LX_DT_REG;
+        (void)memset(out + written, 0, reclen);
+        (void)memcpy(out + written, &hdr, sizeof(hdr));
+        (void)memcpy(out + written + sizeof(hdr), ent->name, name_len);
+        written += reclen;
+        idx++;
+    }
+    g_state.dirs[fd].cursor = idx;
+    return (long)written;
+}
+
+static long sys_readv_impl(rbt_posix_ctx_t *ctx, int fd,
+                           const struct rbt_kiovec *iov, int iovcnt) {
+    if (ctx == NULL) {
+        return -EACCES;
+    }
+    if (iovcnt < 0 || (iovcnt > 0 && iov == NULL)) {
+        return -EINVAL;
+    }
+    long total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if (iov[i].iov_len == 0U) {
+            continue;
+        }
+        if (iov[i].iov_base == NULL) {
+            return (total > 0) ? total : -EFAULT;
+        }
+        int64_t n = rbt_posix_read(ctx, fd, iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) {
+            return (total > 0) ? total : posix_fail(ctx);
+        }
+        total += (long)n;
+        if ((size_t)n < iov[i].iov_len) {
+            break;
+        }
+    }
+    return total;
+}
+
+static long sys_writev_impl(rbt_posix_ctx_t *ctx, int fd,
+                            const struct rbt_kiovec *iov, int iovcnt) {
+    if (ctx == NULL) {
+        return -EACCES;
+    }
+    if (iovcnt < 0 || (iovcnt > 0 && iov == NULL)) {
+        return -EINVAL;
+    }
+    long total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        if (iov[i].iov_len == 0U) {
+            continue;
+        }
+        if (iov[i].iov_base == NULL) {
+            return (total > 0) ? total : -EFAULT;
+        }
+        int64_t n = rbt_posix_write(ctx, fd, iov[i].iov_base, iov[i].iov_len);
+        if (n < 0) {
+            return (total > 0) ? total : posix_fail(ctx);
+        }
+        total += (long)n;
+        if ((size_t)n < iov[i].iov_len) {
+            break;
+        }
+    }
+    return total;
+}
+
+static long sys_select_impl(rbt_posix_ctx_t *ctx, int nfds,
+                            uint64_t *readfds, uint64_t *writefds,
+                            uint64_t *exceptfds, int timeout_ms) {
+    if (ctx == NULL) {
+        return -EACCES;
+    }
+    if (nfds < 0 || nfds > (int)RBT_POSIX_MAX_FDS) {
+        return -EINVAL;
+    }
+    rbt_pollfd_t pfds[RBT_POSIX_MAX_FDS];
+    size_t count = 0U;
+    for (int fd = 0; fd < nfds; fd++) {
+        size_t word = (size_t)fd / 64U;
+        uint64_t bit = 1ULL << ((unsigned)fd % 64U);
+        int16_t ev = 0;
+        if (readfds != NULL && (readfds[word] & bit) != 0ULL) {
+            ev |= RBT_POLLIN;
+        }
+        if (writefds != NULL && (writefds[word] & bit) != 0ULL) {
+            ev |= RBT_POLLOUT;
+        }
+        if (exceptfds != NULL && (exceptfds[word] & bit) != 0ULL) {
+            ev |= RBT_POLLPRI;
+        }
+        if (ev != 0) {
+            pfds[count].fd = fd;
+            pfds[count].events = ev;
+            pfds[count].revents = 0;
+            count++;
+        }
+    }
+    int prc = rbt_posix_poll(ctx, pfds, count, timeout_ms);
+    if (prc < 0) {
+        return posix_fail(ctx);
+    }
+    size_t nwords = ((size_t)nfds + 63U) / 64U;
+    if (readfds != NULL) {
+        (void)memset(readfds, 0, nwords * sizeof(uint64_t));
+    }
+    if (writefds != NULL) {
+        (void)memset(writefds, 0, nwords * sizeof(uint64_t));
+    }
+    if (exceptfds != NULL) {
+        (void)memset(exceptfds, 0, nwords * sizeof(uint64_t));
+    }
+    long ready = 0;
+    for (size_t i = 0U; i < count; i++) {
+        int fd = pfds[i].fd;
+        size_t word = (size_t)fd / 64U;
+        uint64_t bit = 1ULL << ((unsigned)fd % 64U);
+        int16_t rev = pfds[i].revents;
+        if (readfds != NULL && (rev & (RBT_POLLIN | RBT_POLLHUP | RBT_POLLERR)) != 0) {
+            readfds[word] |= bit;
+            ready++;
+        }
+        if (writefds != NULL && (rev & (RBT_POLLOUT | RBT_POLLERR)) != 0) {
+            writefds[word] |= bit;
+            ready++;
+        }
+        if (exceptfds != NULL && (rev & RBT_POLLPRI) != 0) {
+            exceptfds[word] |= bit;
+            ready++;
+        }
+    }
+    return ready;
+}
+
+static int timespec_to_timeout_ms(const rbt_timespec_t *ts) {
+    if (ts == NULL) {
+        return -1;
+    }
+    if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000LL) {
+        return -2;
+    }
+    int64_t ms = ts->tv_sec * 1000LL + (ts->tv_nsec + 999999LL) / 1000000LL;
+    if (ms > (int64_t)INT_MAX) {
+        return INT_MAX;
+    }
+    return (int)ms;
+}
+
+static long sys_brk_impl(const rbt_pal_backend_t *pal, uintptr_t req) {
+    if (pal == NULL) {
+        return -EACCES;
+    }
+    if (g_state.brk_base == NULL) {
+        if (req == 0U) {
+            return 0L;
+        }
+        /* Lazily allocate initial arena via ring-3 PAL when available. */
+        int err = 0;
+        void *p = pal_alloc_pages_safe(pal, 0ULL, 16U, RBT_PROT_READWRITE, &err);
+        if (p == NULL) {
+            return -ENOMEM;
+        }
+        g_state.brk_base = (uint8_t *)p;
+        g_state.brk_mapped_pages = 16U;
+        g_state.brk_cur_off = 0U;
+    }
+    uintptr_t base = (uintptr_t)g_state.brk_base;
+    uintptr_t cur = base + g_state.brk_cur_off;
+    if (req == 0U || req < base) {
+        return (long)cur;
+    }
+    size_t want_off = (size_t)(req - base);
+    size_t max_bytes = (size_t)RBT_LX_BRK_PAGES_MAX * RBT_LX_PAGE_SIZE;
+    if (want_off > max_bytes) {
+        return (long)cur;
+    }
+    size_t mapped_bytes = g_state.brk_mapped_pages * RBT_LX_PAGE_SIZE;
+    if (want_off > mapped_bytes) {
+        size_t need_pages = ((want_off + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE);
+        size_t extra_pages = need_pages - g_state.brk_mapped_pages;
+        int err = 0;
+        void *p = pal_alloc_pages_safe(pal, (uint64_t)(base + mapped_bytes),
+                                       extra_pages, RBT_PROT_READWRITE, &err);
+        if (p == NULL || (uintptr_t)p != base + mapped_bytes) {
+            return (long)cur;
+        }
+        g_state.brk_mapped_pages = need_pages;
+    }
+    g_state.brk_cur_off = want_off;
+    return (long)(base + g_state.brk_cur_off);
+}
+
+static long sys_mmap_impl(const rbt_pal_backend_t *pal, uint64_t addr,
+                          size_t length, uint32_t prot, uint32_t flags,
+                          int fd, uint64_t offset) {
+    uint32_t rbt_prot = 0U;
+    long prc = map_lx_prot_to_rbt(prot, &rbt_prot);
+    if (prc != 0L) {
+        return prc; /* Strict W^X: -EACCES on PROT_WRITE|PROT_EXEC */
+    }
+    if (pal == NULL) {
+        return -EACCES;
+    }
+    if (length == 0U || (offset & (RBT_LX_PAGE_SIZE - 1U)) != 0ULL) {
+        return -EINVAL;
+    }
+    if ((flags & RBT_LX_MAP_ANONYMOUS) == 0U || fd >= 0) {
+        return -ENOSYS;
+    }
+    size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
+    int err = 0;
+    void *p = pal_alloc_pages_safe(pal, addr, pages, rbt_prot, &err);
+    if (p == NULL) {
+        return neg_err(err > 0 ? err : ENOMEM);
+    }
+    return (long)(uintptr_t)p;
+}
+
+static long sys_munmap_impl(const rbt_pal_backend_t *pal, void *addr, size_t length) {
+    if (pal == NULL) {
+        return -EACCES;
+    }
+    if (addr == NULL || length == 0U || (((uintptr_t)addr & (RBT_LX_PAGE_SIZE - 1U)) != 0U)) {
+        return -EINVAL;
+    }
+    size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
+    if (g_state.mem_ops != NULL && g_state.mem_ops->free_pages != NULL) {
+        int rc = g_state.mem_ops->free_pages(g_state.mem_ops->user, addr, pages);
+        return (rc < 0) ? neg_err(rc < -1 ? -rc : EINVAL) : 0L;
+    }
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    if (pal == rbt_pal_default_backend()) {
+        return (long)pal_free_pages_ring3(addr, pages);
+    }
+#endif
+    return -ENOSYS;
+}
+
+static long sys_mprotect_impl(const rbt_pal_backend_t *pal, void *addr,
+                              size_t length, uint32_t prot) {
+    uint32_t rbt_prot = 0U;
+    long prc = map_lx_prot_to_rbt(prot, &rbt_prot);
+    if (prc != 0L) {
+        return prc; /* Strict W^X: -EACCES on PROT_WRITE|PROT_EXEC */
+    }
+    if (pal == NULL) {
+        return -EACCES;
+    }
+    if (addr == NULL || length == 0U || (((uintptr_t)addr & (RBT_LX_PAGE_SIZE - 1U)) != 0U)) {
+        return -EINVAL;
+    }
+    size_t pages = (length + RBT_LX_PAGE_SIZE - 1U) / RBT_LX_PAGE_SIZE;
+    if (g_state.mem_ops != NULL && g_state.mem_ops->protect_pages != NULL) {
+        int rc = g_state.mem_ops->protect_pages(g_state.mem_ops->user, addr, pages, rbt_prot);
+        return (rc < 0) ? neg_err(rc < -1 ? -rc : EINVAL) : 0L;
+    }
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+    if (pal == rbt_pal_default_backend()) {
+        return (long)pal_protect_pages_ring3(addr, pages, rbt_prot);
+    }
+#endif
+    return -ENOSYS;
+}
+
+static long sys_rt_sigaction_impl(rbt_posix_sig_ctx_t *sig_ctx, int signo,
+                                  const struct rbt_ksigaction *act,
+                                  struct rbt_ksigaction *oldact,
+                                  size_t sigsetsize) {
+    if (sig_ctx == NULL) {
+        return -EACCES;
+    }
+    if (sigsetsize != sizeof(uint64_t)) {
+        return -EINVAL;
+    }
+    rbt_posix_sigaction_t ract;
+    rbt_posix_sigaction_t rold;
+    const rbt_posix_sigaction_t *ract_p = NULL;
+    if (act != NULL) {
+        (void)memset(&ract, 0, sizeof(ract));
+        ract.sa_flags = (uint32_t)(act->flags & (uint64_t)RBT_SA_SUPPORTED_FLAGS_MASK);
+        ract.sa_mask.bits = act->mask & RBT_SIGSET_ALL_MASK;
+        if (act->handler == 0U) {
+            ract.sa_handler = RBT_SIG_DFL;
+        } else if (act->handler == 1U) {
+            ract.sa_handler = RBT_SIG_IGN;
+        } else if ((ract.sa_flags & RBT_SA_SIGINFO) != 0U) {
+            /* Store handler pointer safely in sa_sigaction via union/memcpy. */
+            (void)memcpy(&ract.sa_sigaction, &act->handler, sizeof(ract.sa_sigaction));
+        } else {
+            (void)memcpy(&ract.sa_handler, &act->handler, sizeof(ract.sa_handler));
+        }
+        if (act->restorer != 0U) {
+            (void)memcpy(&ract.sa_restorer, &act->restorer, sizeof(ract.sa_restorer));
+        }
+        ract_p = &ract;
+    }
+    int rc = rbt_posix_sig_action(sig_ctx, signo, ract_p, oldact != NULL ? &rold : NULL);
+    if (rc != 0) {
+        return (long)rc;
+    }
+    if (oldact != NULL) {
+        (void)memset(oldact, 0, sizeof(*oldact));
+        oldact->flags = rold.sa_flags;
+        oldact->mask = rold.sa_mask.bits;
+        if (rold.sa_handler == RBT_SIG_IGN) {
+            oldact->handler = 1U;
+        } else if ((rold.sa_flags & RBT_SA_SIGINFO) != 0U && rold.sa_sigaction != NULL) {
+            (void)memcpy(&oldact->handler, &rold.sa_sigaction, sizeof(oldact->handler));
+        } else if (rold.sa_handler != RBT_SIG_DFL) {
+            (void)memcpy(&oldact->handler, &rold.sa_handler, sizeof(oldact->handler));
+        }
+        if (rold.sa_restorer != NULL) {
+            (void)memcpy(&oldact->restorer, &rold.sa_restorer, sizeof(oldact->restorer));
+        }
+    }
+    return 0L;
+}
+
+static long sys_sigaltstack_impl(rbt_posix_sig_ctx_t *sig_ctx,
+                                 const struct rbt_kstack *ss,
+                                 struct rbt_kstack *old_ss) {
+    if (sig_ctx == NULL) {
+        return -EACCES;
+    }
+    rbt_stack_t rss;
+    rbt_stack_t rold;
+    const rbt_stack_t *rss_p = NULL;
+    if (ss != NULL) {
+        rss.ss_sp = ss->ss_sp;
+        rss.ss_flags = (uint32_t)ss->ss_flags;
+        rss.ss_size = ss->ss_size;
+        rss_p = &rss;
+    }
+    int rc = rbt_posix_sig_altstack(sig_ctx, rss_p, old_ss != NULL ? &rold : NULL);
+    if (rc != 0) {
+        return (long)rc;
+    }
+    if (old_ss != NULL) {
+        old_ss->ss_sp = rold.ss_sp;
+        old_ss->ss_flags = (int32_t)rold.ss_flags;
+        old_ss->__pad = 0;
+        old_ss->ss_size = rold.ss_size;
+    }
+    return 0L;
+}
+
+/* --------------------------------------------------------------------------
+ * Primary syscall dispatcher
+ * -------------------------------------------------------------------------- */
+long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6) {
+    rbt_posix_ctx_t *posix = rbt_posix_get_process_ctx();
+    rbt_posix_net_ctx_t *net = rbt_posix_get_net_ctx();
+    rbt_posix_sig_ctx_t *sig = rbt_posix_get_sig_ctx();
+    const rbt_pal_backend_t *pal = rbt_posix_get_pal_backend();
+
+    switch (n) {
+    /* ------------------------------------------------------------------
+     * Strictly forbidden process cloning / replacement (ZERO CoW fork)
+     * ------------------------------------------------------------------ */
+    case RBT_NR_FORK:
+    case RBT_NR_VFORK:
+    case RBT_NR_CLONE3:
+    case RBT_NR_EXECVE:
+        return -ENOSYS;
+
+    case RBT_NR_CLONE:
+        if (((unsigned long)a1 & RBT_LX_CLONE_THREAD) == 0UL) {
+            return -ENOSYS;
+        }
+        if (pal == NULL || pal->spawn_thread == NULL) {
+            return -EACCES;
+        }
+        {
+            rbt_pal_thread_entry_t entry = NULL;
+            (void)memcpy(&entry, &a5, sizeof(entry));
+            if (entry == NULL || a2 == 0L) {
+                return -EINVAL;
+            }
+            int64_t tid = pal->spawn_thread(pal->user, entry, (void *)(uintptr_t)a2, (uint64_t)a4);
+            if (tid < 0) {
+                return neg_err(pal_last_errno(pal, EAGAIN));
+            }
+            return (long)tid;
+        }
+
+    /* ------------------------------------------------------------------
+     * FS / FD / Dir / IO / Pipe / Poll / Select / Epoll / Eventfd
+     * ------------------------------------------------------------------ */
+    case RBT_NR_READ:
+        if (posix == NULL) return -EACCES;
+        {
+            int64_t r = rbt_posix_read(posix, (int)a1, (void *)(uintptr_t)a2, (size_t)a3);
+            return (r < 0) ? posix_fail(posix) : (long)r;
+        }
+
+    case RBT_NR_WRITE:
+        if (posix == NULL) return -EACCES;
+        {
+            int64_t r = rbt_posix_write(posix, (int)a1, (const void *)(uintptr_t)a2, (size_t)a3);
+            return (r < 0) ? posix_fail(posix) : (long)r;
+        }
+
+    case RBT_NR_READV:
+        return sys_readv_impl(posix, (int)a1, (const struct rbt_kiovec *)(uintptr_t)a2, (int)a3);
+
+    case RBT_NR_WRITEV:
+        return sys_writev_impl(posix, (int)a1, (const struct rbt_kiovec *)(uintptr_t)a2, (int)a3);
+
+    case RBT_NR_PREAD64:
+        if (posix == NULL) return -EACCES;
+        {
+            int64_t r = rbt_posix_pread(posix, (int)a1, (void *)(uintptr_t)a2, (size_t)a3, (int64_t)a4);
+            return (r < 0) ? posix_fail(posix) : (long)r;
+        }
+
+    case RBT_NR_PWRITE64:
+        if (posix == NULL) return -EACCES;
+        {
+            int64_t r = rbt_posix_pwrite(posix, (int)a1, (const void *)(uintptr_t)a2, (size_t)a3, (int64_t)a4);
+            return (r < 0) ? posix_fail(posix) : (long)r;
+        }
+
+    case RBT_NR_OPEN:
+        return sys_openat_impl(posix, -100L, (const char *)(uintptr_t)a1, (uint32_t)a2, (uint32_t)a3);
+
+    case RBT_NR_OPENAT:
+        return sys_openat_impl(posix, a1, (const char *)(uintptr_t)a2, (uint32_t)a3, (uint32_t)a4);
+
+    case RBT_NR_CLOSE:
+        if (posix == NULL) return -EACCES;
+        {
+            int fd = (int)a1;
+            int rc = rbt_posix_close(posix, fd);
+            if (rc != 0) {
+                return posix_fail(posix);
+            }
+            clear_dir_state(fd);
+            return 0L;
+        }
+
+    case RBT_NR_LSEEK:
+        if (posix == NULL) return -EACCES;
+        {
+            int fd = (int)a1;
+            int64_t off = (int64_t)a2;
+            int whence = (int)a3;
+            if (fd >= 0 && (size_t)fd < RBT_POSIX_MAX_FDS && g_state.dirs[fd].active) {
+                if (whence == RBT_SEEK_SET && off >= 0) {
+                    g_state.dirs[fd].cursor = (uint64_t)off;
+                    return (long)off;
+                }
+                return -EINVAL;
+            }
+            int64_t r = rbt_posix_lseek(posix, fd, off, whence);
+            return (r < 0) ? posix_fail(posix) : (long)r;
+        }
+
+    case RBT_NR_STAT:
+    case RBT_NR_LSTAT:
+        if (posix == NULL) return -EACCES;
+        {
+            const char *path = (const char *)(uintptr_t)a1;
+            struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a2;
+            if (path == NULL || kst == NULL) return -EFAULT;
+            rbt_stat_t st;
+            if (rbt_posix_stat(posix, path, &st) != 0) {
+                return posix_fail(posix);
+            }
+            fill_kstat(&st, kst);
+            return 0L;
+        }
+
+    case RBT_NR_FSTAT:
+        if (posix == NULL) return -EACCES;
+        {
+            struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a2;
+            if (kst == NULL) return -EFAULT;
+            rbt_stat_t st;
+            if (rbt_posix_fstat(posix, (int)a1, &st) != 0) {
+                return posix_fail(posix);
+            }
+            fill_kstat(&st, kst);
+            return 0L;
+        }
+
+    case RBT_NR_NEWFSTATAT:
+        if (posix == NULL) return -EACCES;
+        {
+            const char *path = (const char *)(uintptr_t)a2;
+            struct rbt_kstat *kst = (struct rbt_kstat *)(uintptr_t)a3;
+            int flags = (int)a4;
+            if (path == NULL || kst == NULL) return -EFAULT;
+            rbt_stat_t st;
+            if ((flags & RBT_LX_AT_EMPTY_PATH) != 0 && path[0] == '\0') {
+                if (rbt_posix_fstat(posix, (int)a1, &st) != 0) {
+                    return posix_fail(posix);
+                }
+            } else {
+                char abs_path[RBT_POSIX_PATH_MAX];
+                int rc = resolve_abs_path(posix, a1, path, abs_path, NULL);
+                if (rc != 0) return rc;
+                if (rbt_posix_stat(posix, abs_path, &st) != 0) {
+                    return posix_fail(posix);
+                }
+            }
+            fill_kstat(&st, kst);
+            return 0L;
+        }
+
+    case RBT_NR_STATX:
+        if (posix == NULL) return -EACCES;
+        return -ENOSYS;
+
+    case RBT_NR_ACCESS:
+    case RBT_NR_FACCESSAT:
+    case RBT_NR_FACCESSAT2:
+        if (posix == NULL) return -EACCES;
+        {
+            long dfd = (n == RBT_NR_ACCESS) ? -100L : a1;
+            const char *path = (const char *)(uintptr_t)((n == RBT_NR_ACCESS) ? a1 : a2);
+            int mode = (int)((n == RBT_NR_ACCESS) ? a2 : a3);
+            if (path == NULL) return -EFAULT;
+            char abs_path[RBT_POSIX_PATH_MAX];
+            const rbt_mount_t *mnt = NULL;
+            int rc = resolve_abs_path(posix, dfd, path, abs_path, &mnt);
+            if (rc != 0) return rc;
+            rbt_stat_t st;
+            if (rbt_posix_stat(posix, abs_path, &st) != 0) {
+                return posix_fail(posix);
+            }
+            if ((mode & RBT_LX_W_OK) != 0 && mnt != NULL && mnt->read_only) {
+                return -EACCES;
+            }
+            if ((mode & RBT_LX_X_OK) != 0 && (st.st_mode & 0111U) == 0U &&
+                (st.st_mode & RBT_S_IFMT) != RBT_S_IFDIR) {
+                return -EACCES;
+            }
+            return 0L;
+        }
+
+    case RBT_NR_GETDENTS64:
+        return sys_getdents64_impl(posix, (int)a1, (void *)(uintptr_t)a2, (size_t)a3);
+
+    case RBT_NR_GETCWD:
+        if (posix == NULL) return -EACCES;
+        {
+            char *buf = (char *)(uintptr_t)a1;
+            size_t sz = (size_t)a2;
+            if (buf == NULL || sz == 0U) return -EINVAL;
+            if (rbt_posix_getcwd(posix, buf, sz) == NULL) {
+                return posix_fail(posix);
+            }
+            return (long)(strlen(buf) + 1U);
+        }
+
+    case RBT_NR_CHDIR:
+        if (posix == NULL) return -EACCES;
+        {
+            if (rbt_posix_chdir(posix, (const char *)(uintptr_t)a1) != 0) {
+                return posix_fail(posix);
+            }
+            return 0L;
+        }
+
+    case RBT_NR_FCHDIR:
+        if (posix == NULL) return -EACCES;
+        {
+            int fd = (int)a1;
+            if (fd < 0 || (size_t)fd >= RBT_POSIX_MAX_FDS || !g_state.dirs[fd].active) {
+                return -ENOTDIR;
+            }
+            if (rbt_posix_chdir(posix, g_state.dirs[fd].path) != 0) {
+                return posix_fail(posix);
+            }
+            return 0L;
+        }
+
+    case RBT_NR_MKDIR:
+    case RBT_NR_MKDIRAT:
+        if (posix == NULL) return -EACCES;
+        {
+            long dfd = (n == RBT_NR_MKDIR) ? -100L : a1;
+            const char *path = (const char *)(uintptr_t)((n == RBT_NR_MKDIR) ? a1 : a2);
+            uint32_t mode = (uint32_t)((n == RBT_NR_MKDIR) ? a2 : a3) & ~g_state.umask;
+            char abs_path[RBT_POSIX_PATH_MAX];
+            int rc = resolve_abs_path(posix, dfd, path, abs_path, NULL);
+            if (rc != 0) return rc;
+            if (rbt_posix_mkdir(posix, abs_path, mode) != 0) {
+                return posix_fail(posix);
+            }
+            return 0L;
+        }
+
+    case RBT_NR_RMDIR:
+        if (posix == NULL) return -EACCES;
+        {
+            if (rbt_posix_rmdir(posix, (const char *)(uintptr_t)a1) != 0) {
+                return posix_fail(posix);
+            }
+            return 0L;
+        }
+
+    case RBT_NR_UNLINK:
+        if (posix == NULL) return -EACCES;
+        {
+            if (rbt_posix_unlink(posix, (const char *)(uintptr_t)a1) != 0) {
+                return posix_fail(posix);
+            }
+            return 0L;
+        }
+
+    case RBT_NR_UNLINKAT:
+        if (posix == NULL) return -EACCES;
+        {
+            char abs_path[RBT_POSIX_PATH_MAX];
+            int rc = resolve_abs_path(posix, a1, (const char *)(uintptr_t)a2, abs_path, NULL);
+            if (rc != 0) return rc;
+            int urc = ((a3 & RBT_LX_AT_REMOVEDIR) != 0L)
+                          ? rbt_posix_rmdir(posix, abs_path)
+                          : rbt_posix_unlink(posix, abs_path);
+            return (urc != 0) ? posix_fail(posix) : 0L;
+        }
+
+    case RBT_NR_RENAME:
+    case RBT_NR_RENAMEAT:
+    case RBT_NR_RENAMEAT2:
+        if (posix == NULL) return -EACCES;
+        {
+            long old_dfd = (n == RBT_NR_RENAME) ? -100L : a1;
+            const char *oldp = (const char *)(uintptr_t)((n == RBT_NR_RENAME) ? a1 : a2);
+            long new_dfd = (n == RBT_NR_RENAME) ? -100L : a3;
+            const char *newp = (const char *)(uintptr_t)((n == RBT_NR_RENAME) ? a2 : a4);
+            if (n == RBT_NR_RENAMEAT2 && a5 != 0L) {
+                return -EINVAL;
+            }
+            char old_abs[RBT_POSIX_PATH_MAX];
+            char new_abs[RBT_POSIX_PATH_MAX];
+            int rc = resolve_abs_path(posix, old_dfd, oldp, old_abs, NULL);
+            if (rc != 0) return rc;
+            rc = resolve_abs_path(posix, new_dfd, newp, new_abs, NULL);
+            if (rc != 0) return rc;
+            if (rbt_posix_rename(posix, old_abs, new_abs) != 0) {
+                return posix_fail(posix);
+            }
+            return 0L;
+        }
+
+    case RBT_NR_READLINK:
+    case RBT_NR_READLINKAT:
+        if (posix == NULL) return -EACCES;
+        {
+            long dfd = (n == RBT_NR_READLINK) ? -100L : a1;
+            const char *path = (const char *)(uintptr_t)((n == RBT_NR_READLINK) ? a1 : a2);
+            char abs_path[RBT_POSIX_PATH_MAX];
+            int rc = resolve_abs_path(posix, dfd, path, abs_path, NULL);
+            if (rc != 0) return rc;
+            rbt_stat_t st;
+            if (rbt_posix_stat(posix, abs_path, &st) != 0) {
+                return posix_fail(posix);
+            }
+            return -EINVAL; /* rbt_posix VFS has no symlinks */
+        }
+
+    case RBT_NR_SYMLINK:
+    case RBT_NR_SYMLINKAT:
+    case RBT_NR_LINK:
+    case RBT_NR_LINKAT:
+        if (posix == NULL) return -EACCES;
+        return -ENOSYS;
+
+    case RBT_NR_FTRUNCATE:
+        if (posix == NULL) return -EACCES;
+        if (rbt_posix_ftruncate(posix, (int)a1, (int64_t)a2) != 0) {
+            return posix_fail(posix);
+        }
+        return 0L;
+
+    case RBT_NR_TRUNCATE:
+        if (posix == NULL) return -EACCES;
+        {
+            int fd = rbt_posix_open(posix, (const char *)(uintptr_t)a1, RBT_O_WRONLY, 0U);
+            if (fd < 0) return posix_fail(posix);
+            int trc = rbt_posix_ftruncate(posix, fd, (int64_t)a2);
+            int terr = (trc != 0) ? rbt_posix_errno(posix) : 0;
+            (void)rbt_posix_close(posix, fd);
+            return (trc != 0) ? neg_err(terr > 0 ? terr : EIO) : 0L;
+        }
+
+    case RBT_NR_CHMOD:
+    case RBT_NR_FCHMOD:
+    case RBT_NR_FCHMODAT:
+        if (posix == NULL) return -EACCES;
+        {
+            rbt_stat_t st;
+            if (n == RBT_NR_FCHMOD) {
+                if (rbt_posix_fstat(posix, (int)a1, &st) != 0) {
+                    return posix_fail(posix);
+                }
+            } else {
+                long dfd = (n == RBT_NR_CHMOD) ? -100L : a1;
+                const char *path = (const char *)(uintptr_t)((n == RBT_NR_CHMOD) ? a1 : a2);
+                char abs_path[RBT_POSIX_PATH_MAX];
+                int rc = resolve_abs_path(posix, dfd, path, abs_path, NULL);
+                if (rc != 0) return rc;
+                if (rbt_posix_stat(posix, abs_path, &st) != 0) {
+                    return posix_fail(posix);
+                }
+            }
+            return 0L; /* Capability handles govern VFS permissions */
+        }
+
+    case RBT_NR_UMASK:
+        if (posix == NULL) return -EACCES;
+        {
+            uint32_t old = g_state.umask;
+            g_state.umask = (uint32_t)a1 & 0777U;
+            return (long)old;
+        }
+
+    case RBT_NR_DUP:
+        if (posix == NULL) return -EACCES;
+        {
+            int nfd = rbt_posix_dup(posix, (int)a1);
+            if (nfd < 0) return posix_fail(posix);
+            if ((int)a1 >= 0 && (size_t)a1 < RBT_POSIX_MAX_FDS &&
+                (size_t)nfd < RBT_POSIX_MAX_FDS) {
+                g_state.dirs[nfd] = g_state.dirs[a1];
+            }
+            return (long)nfd;
+        }
+
+    case RBT_NR_DUP2:
+        if (posix == NULL) return -EACCES;
+        {
+            int nfd = rbt_posix_dup2(posix, (int)a1, (int)a2);
+            if (nfd < 0) return posix_fail(posix);
+            if ((int)a1 != (int)a2 && (int)a1 >= 0 && (size_t)a1 < RBT_POSIX_MAX_FDS &&
+                (int)a2 >= 0 && (size_t)a2 < RBT_POSIX_MAX_FDS) {
+                g_state.dirs[a2] = g_state.dirs[a1];
+            }
+            return (long)nfd;
+        }
+
+    case RBT_NR_DUP3:
+        if (posix == NULL) return -EACCES;
+        {
+            if ((int)a1 == (int)a2) return -EINVAL;
+            if (((uint32_t)a3 & ~RBT_O_CLOEXEC) != 0U) return -EINVAL;
+            int nfd = rbt_posix_dup2(posix, (int)a1, (int)a2);
+            if (nfd < 0) return posix_fail(posix);
+            if (((uint32_t)a3 & RBT_O_CLOEXEC) != 0U) {
+                (void)rbt_posix_fcntl(posix, nfd, RBT_F_SETFD, RBT_FD_CLOEXEC);
+            }
+            if ((int)a1 >= 0 && (size_t)a1 < RBT_POSIX_MAX_FDS &&
+                (size_t)nfd < RBT_POSIX_MAX_FDS) {
+                g_state.dirs[nfd] = g_state.dirs[a1];
+            }
+            return (long)nfd;
+        }
+
+    case RBT_NR_FCNTL:
+        if (posix == NULL) return -EACCES;
+        {
+            int r = rbt_posix_fcntl(posix, (int)a1, (int)a2, (uint64_t)a3);
+            return (r < 0) ? posix_fail(posix) : (long)r;
+        }
+
+    case RBT_NR_IOCTL:
+        if (posix == NULL) return -EACCES;
+        {
+            int fd = (int)a1;
+            unsigned long req = (unsigned long)a2;
+            rbt_stat_t st;
+            if (rbt_posix_fstat(posix, fd, &st) != 0) {
+                return posix_fail(posix);
+            }
+            if (req == RBT_LX_TIOCGWINSZ) {
+                if (rbt_posix_fd_kind(posix, fd) != RBT_FD_STDIO) {
+                    return -ENOTTY;
+                }
+                struct rbt_kwinsize *ws = (struct rbt_kwinsize *)(uintptr_t)a3;
+                if (ws == NULL) return -EFAULT;
+                ws->ws_row = 24U;
+                ws->ws_col = 80U;
+                ws->ws_xpixel = 0U;
+                ws->ws_ypixel = 0U;
+                return 0L;
+            }
+            if (req == RBT_LX_FIONBIO) {
+                int *enable = (int *)(uintptr_t)a3;
+                if (enable == NULL) return -EFAULT;
+                int fl = rbt_posix_fcntl(posix, fd, RBT_F_GETFL, 0ULL);
+                if (fl < 0) return posix_fail(posix);
+                uint32_t nfl = *enable ? ((uint32_t)fl | RBT_O_NONBLOCK)
+                                       : ((uint32_t)fl & ~RBT_O_NONBLOCK);
+                int sr = rbt_posix_fcntl(posix, fd, RBT_F_SETFL, (uint64_t)nfl);
+                return (sr < 0) ? posix_fail(posix) : 0L;
+            }
+            if (req == RBT_LX_FIONREAD) {
+                int *avail = (int *)(uintptr_t)a3;
+                if (avail == NULL) return -EFAULT;
+                *avail = 0;
+                return 0L;
+            }
+            if (req == RBT_LX_TCGETS) {
+                return -ENOTTY;
+            }
+            return -ENOTTY;
+        }
+
+    case RBT_NR_PIPE:
+        if (posix == NULL) return -EACCES;
+        {
+            int *fds = (int *)(uintptr_t)a1;
+            if (fds == NULL) return -EFAULT;
+            return (rbt_posix_pipe(posix, fds) != 0) ? posix_fail(posix) : 0L;
+        }
+
+    case RBT_NR_PIPE2:
+        if (posix == NULL) return -EACCES;
+        {
+            int *fds = (int *)(uintptr_t)a1;
+            if (fds == NULL) return -EFAULT;
+            return (rbt_posix_pipe2(posix, fds, (uint32_t)a2) != 0) ? posix_fail(posix) : 0L;
+        }
+
+    case RBT_NR_POLL:
+        if (posix == NULL) return -EACCES;
+        {
+            int r = rbt_posix_poll(posix, (rbt_pollfd_t *)(uintptr_t)a1, (size_t)a2, (int)a3);
+            return (r < 0) ? posix_fail(posix) : (long)r;
+        }
+
+    case RBT_NR_PPOLL:
+        if (posix == NULL) return -EACCES;
+        {
+            int tmo = timespec_to_timeout_ms((const rbt_timespec_t *)(uintptr_t)a3);
+            if (tmo == -2) return -EINVAL;
+            int r = rbt_posix_poll(posix, (rbt_pollfd_t *)(uintptr_t)a1, (size_t)a2, tmo);
+            return (r < 0) ? posix_fail(posix) : (long)r;
+        }
+
+    case RBT_NR_SELECT:
+        {
+            const struct rbt_ktimeval *tv = (const struct rbt_ktimeval *)(uintptr_t)a5;
+            int tmo = -1;
+            if (tv != NULL) {
+                if (tv->tv_sec < 0 || tv->tv_usec < 0 || tv->tv_usec >= 1000000LL) {
+                    return -EINVAL;
+                }
+                int64_t ms = tv->tv_sec * 1000LL + (tv->tv_usec + 999LL) / 1000LL;
+                tmo = (ms > (int64_t)INT_MAX) ? INT_MAX : (int)ms;
+            }
+            return sys_select_impl(posix, (int)a1, (uint64_t *)(uintptr_t)a2,
+                                   (uint64_t *)(uintptr_t)a3, (uint64_t *)(uintptr_t)a4, tmo);
+        }
+
+    case RBT_NR_PSELECT6:
+        {
+            int tmo = timespec_to_timeout_ms((const rbt_timespec_t *)(uintptr_t)a5);
+            if (tmo == -2) return -EINVAL;
+            return sys_select_impl(posix, (int)a1, (uint64_t *)(uintptr_t)a2,
+                                   (uint64_t *)(uintptr_t)a3, (uint64_t *)(uintptr_t)a4, tmo);
+        }
+
+    case RBT_NR_EPOLL_CREATE:
+        if (posix == NULL) return -EACCES;
+        if ((int)a1 <= 0) return -EINVAL;
+        {
+            int epfd = rbt_posix_epoll_create1(posix, 0U);
+            return (epfd < 0) ? posix_fail(posix) : (long)epfd;
+        }
+
+    case RBT_NR_EPOLL_CREATE1:
+        if (posix == NULL) return -EACCES;
+        {
+            int epfd = rbt_posix_epoll_create1(posix, (uint32_t)a1);
+            return (epfd < 0) ? posix_fail(posix) : (long)epfd;
+        }
+
+    case RBT_NR_EPOLL_CTL:
+        if (posix == NULL) return -EACCES;
+        {
+            const struct rbt_kepoll_event *kev = (const struct rbt_kepoll_event *)(uintptr_t)a4;
+            rbt_epoll_event_t rev;
+            const rbt_epoll_event_t *rev_p = NULL;
+            if (kev != NULL) {
+                rev.events = kev->events;
+                rev.data.u64 = kev->data;
+                rev_p = &rev;
+            }
+            int rc = rbt_posix_epoll_ctl(posix, (int)a1, (int)a2, (int)a3, rev_p);
+            return (rc != 0) ? posix_fail(posix) : 0L;
+        }
+
+    case RBT_NR_EPOLL_WAIT:
+    case RBT_NR_EPOLL_PWAIT:
+        if (posix == NULL) return -EACCES;
+        {
+            struct rbt_kepoll_event *kevs = (struct rbt_kepoll_event *)(uintptr_t)a2;
+            int maxev = (int)a3;
+            int tmo = (int)a4;
+            if (maxev <= 0 || kevs == NULL) return -EINVAL;
+            if (maxev > (int)RBT_POSIX_MAX_EPOLL_EV) {
+                maxev = (int)RBT_POSIX_MAX_EPOLL_EV;
+            }
+            rbt_epoll_event_t revs[RBT_POSIX_MAX_EPOLL_EV];
+            int got = rbt_posix_epoll_wait(posix, (int)a1, revs, maxev, tmo);
+            if (got < 0) return posix_fail(posix);
+            for (int i = 0; i < got; i++) {
+                kevs[i].events = revs[i].events;
+                kevs[i].data = revs[i].data.u64;
+            }
+            return (long)got;
+        }
+
+    case RBT_NR_EVENTFD:
+    case RBT_NR_EVENTFD2:
+        if (posix == NULL) return -EACCES;
+        {
+            uint32_t flags = (n == RBT_NR_EVENTFD) ? 0U : (uint32_t)a2;
+            int efd = rbt_posix_eventfd(posix, (uint32_t)a1, flags);
+            return (efd < 0) ? posix_fail(posix) : (long)efd;
+        }
+
+    case RBT_NR_FSYNC:
+    case RBT_NR_FDATASYNC:
+        if (posix == NULL) return -EACCES;
+        {
+            rbt_stat_t st;
+            if (rbt_posix_fstat(posix, (int)a1, &st) != 0) {
+                return posix_fail(posix);
+            }
+            return 0L;
+        }
+
+    case RBT_NR_STATFS:
+    case RBT_NR_FSTATFS:
+        if (posix == NULL) return -EACCES;
+        {
+            struct rbt_kstatfs *ksfs = (struct rbt_kstatfs *)(uintptr_t)a2;
+            if (ksfs == NULL) return -EFAULT;
+            rbt_stat_t st;
+            int rc = (n == RBT_NR_STATFS)
+                         ? rbt_posix_stat(posix, (const char *)(uintptr_t)a1, &st)
+                         : rbt_posix_fstat(posix, (int)a1, &st);
+            if (rc != 0) return posix_fail(posix);
+            fill_kstatfs(ksfs);
+            return 0L;
+        }
+
+    /* ------------------------------------------------------------------
+     * Memory (strict W^X)
+     * ------------------------------------------------------------------ */
+    case RBT_NR_BRK:
+        return sys_brk_impl(pal, (uintptr_t)a1);
+
+    case RBT_NR_MMAP:
+        return sys_mmap_impl(pal, (uint64_t)a1, (size_t)a2, (uint32_t)a3,
+                             (uint32_t)a4, (int)a5, (uint64_t)a6);
+
+    case RBT_NR_MUNMAP:
+        return sys_munmap_impl(pal, (void *)(uintptr_t)a1, (size_t)a2);
+
+    case RBT_NR_MPROTECT:
+        return sys_mprotect_impl(pal, (void *)(uintptr_t)a1, (size_t)a2, (uint32_t)a3);
+
+    case RBT_NR_MREMAP:
+        if (pal == NULL) return -EACCES;
+        return -ENOSYS;
+
+    case RBT_NR_MADVISE:
+        switch ((int)a3) {
+        case RBT_LX_MADVISE_NORMAL:
+        case RBT_LX_MADVISE_RANDOM:
+        case RBT_LX_MADVISE_SEQUENTIAL:
+        case RBT_LX_MADVISE_WILLNEED:
+        case RBT_LX_MADVISE_DONTNEED:
+        case RBT_LX_MADVISE_FREE:
+        case RBT_LX_MADVISE_DONTDUMP:
+        case RBT_LX_MADVISE_DODUMP:
+            return 0L;
+        default:
+            return -EINVAL;
+        }
+
+    /* ------------------------------------------------------------------
+     * Signals (rbt_posix_sig / syscalls 0x101F..0x1021)
+     * ------------------------------------------------------------------ */
+    case RBT_NR_RT_SIGACTION:
+        return sys_rt_sigaction_impl(sig, (int)a1,
+                                     (const struct rbt_ksigaction *)(uintptr_t)a2,
+                                     (struct rbt_ksigaction *)(uintptr_t)a3,
+                                     (size_t)a4);
+
+    case RBT_NR_RT_SIGPROCMASK:
+        if (sig == NULL) return -EACCES;
+        if ((size_t)a4 != sizeof(uint64_t)) return -EINVAL;
+        {
+            rbt_sigset_t in_set;
+            rbt_sigset_t out_set;
+            const rbt_sigset_t *in_p = NULL;
+            if (a2 != 0L) {
+                in_set.bits = (*(const uint64_t *)(uintptr_t)a2) & RBT_SIGSET_ALL_MASK;
+                in_p = &in_set;
+            }
+            int rc = rbt_posix_sig_procmask(sig, (int)a1, in_p, a3 != 0L ? &out_set : NULL);
+            if (rc != 0) return (long)rc;
+            if (a3 != 0L) {
+                *(uint64_t *)(uintptr_t)a3 = out_set.bits;
+            }
+            return 0L;
+        }
+
+    case RBT_NR_RT_SIGPENDING:
+        if (sig == NULL) return -EACCES;
+        if ((size_t)a2 != sizeof(uint64_t) || a1 == 0L) return -EINVAL;
+        {
+            rbt_sigset_t pset;
+            int rc = rbt_posix_sig_pending(sig, &pset);
+            if (rc != 0) return (long)rc;
+            *(uint64_t *)(uintptr_t)a1 = pset.bits;
+            return 0L;
+        }
+
+    case RBT_NR_RT_SIGRETURN:
+        if (sig == NULL) return -EACCES;
+        if (sig->pal == NULL || sig->pal->sigreturn == NULL) {
+            return -ENOSYS;
+        }
+        return (long)sig->pal->sigreturn(sig->pal->user, (const rbt_ucontext_t *)(uintptr_t)a1);
+
+    case RBT_NR_SIGALTSTACK:
+        return sys_sigaltstack_impl(sig, (const struct rbt_kstack *)(uintptr_t)a1,
+                                    (struct rbt_kstack *)(uintptr_t)a2);
+
+    case RBT_NR_KILL:
+        if (sig == NULL) return -EACCES;
+        if (a1 == 0L || a1 == g_state.pid || a1 == -1L) {
+            if (a2 == 0L) return 0L;
+            return (long)rbt_posix_sig_raise(sig, (int)a2);
+        }
+        return -EPERM;
+
+    case RBT_NR_TKILL:
+        if (sig == NULL) return -EACCES;
+        return (long)rbt_posix_sig_thread_kill(sig, (int64_t)a1, (int)a2);
+
+    case RBT_NR_TGKILL:
+        if (sig == NULL) return -EACCES;
+        if (a1 != 0L && a1 != g_state.pid) return -EPERM;
+        return (long)rbt_posix_sig_thread_kill(sig, (int64_t)a2, (int)a3);
+
+    /* ------------------------------------------------------------------
+     * Threads / Sync / Identity / Early-init bookkeeping
+     * ------------------------------------------------------------------ */
+    case RBT_NR_SET_TID_ADDRESS:
+        g_state.tid_addr = (uintptr_t)a1;
+        return (long)g_state.tid;
+
+    case RBT_NR_SET_ROBUST_LIST:
+        if ((size_t)a2 == 0U) return -EINVAL;
+        g_state.robust_head = (uintptr_t)a1;
+        g_state.robust_len = (size_t)a2;
+        return 0L;
+
+    case RBT_NR_GETTID:
+        return (long)g_state.tid;
+
+    case RBT_NR_GETPID:
+        return (long)g_state.pid;
+
+    case RBT_NR_GETPPID:
+        return (long)g_state.ppid;
+
+    case RBT_NR_GETUID:
+    case RBT_NR_GETEUID:
+        return (long)g_state.uid;
+
+    case RBT_NR_GETGID:
+    case RBT_NR_GETEGID:
+        return (long)g_state.gid;
+
+    case RBT_NR_GETGROUPS:
+        if ((int)a1 < 0) return -EINVAL;
+        if ((int)a1 > 0 && a2 != 0L) {
+            *(uint32_t *)(uintptr_t)a2 = g_state.gid;
+        }
+        return 1L;
+
+    case RBT_NR_FUTEX:
+        if (pal == NULL) return -EACCES;
+        {
+            uint32_t *uaddr = (uint32_t *)(uintptr_t)a1;
+            int op = (int)a2 & RBT_LX_FUTEX_CMD_MASK;
+            uint32_t val = (uint32_t)a3;
+            if (uaddr == NULL) return -EFAULT;
+            if (op == RBT_LX_FUTEX_WAIT) {
+                if (pal->futex_wait == NULL) return -EACCES;
+                uint64_t tmo_ns = 0ULL;
+                const rbt_timespec_t *ts = (const rbt_timespec_t *)(uintptr_t)a4;
+                if (ts != NULL) {
+                    if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000LL) {
+                        return -EINVAL;
+                    }
+                    tmo_ns = (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
+                }
+                int rc = pal->futex_wait(pal->user, uaddr, val, tmo_ns);
+                if (rc < 0) return neg_err(pal_last_errno(pal, EAGAIN));
+                return 0L;
+            }
+            if (op == RBT_LX_FUTEX_WAKE) {
+                if (pal->futex_wake == NULL) return -EACCES;
+                int64_t woke = pal->futex_wake(pal->user, uaddr, val);
+                if (woke < 0) return neg_err(pal_last_errno(pal, EINVAL));
+                return (long)woke;
+            }
+            return -ENOSYS;
+        }
+
+    case RBT_NR_EXIT:
+    case RBT_NR_EXIT_GROUP:
+        g_state.exited = true;
+        g_state.last_exit_code = (int64_t)a1;
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+        if (n == RBT_NR_EXIT && pal != NULL && pal->exit_thread != NULL) {
+            pal->exit_thread(pal->user, (int64_t)a1);
+        }
+        rbt_pal_exit((int64_t)a1);
+#endif
+        return 0L;
+
+    case RBT_NR_SCHED_YIELD:
+        return 0L;
+
+    case RBT_NR_SCHED_GETAFFINITY:
+        if ((size_t)a2 == 0U || a3 == 0L) return -EINVAL;
+        (void)memset((void *)(uintptr_t)a3, 0, (size_t)a2);
+        *(uint8_t *)(uintptr_t)a3 = 1U;
+        return ((size_t)a2 < 8U) ? (long)a2 : 8L;
+
+    case RBT_NR_PRCTL:
+        if ((int)a1 == RBT_LX_PR_SET_NAME && a2 != 0L) {
+            const char *src = (const char *)(uintptr_t)a2;
+            size_t i = 0U;
+            while (i < 15U && src[i] != '\0') {
+                g_state.comm[i] = src[i];
+                i++;
+            }
+            g_state.comm[i] = '\0';
+            return 0L;
+        }
+        if ((int)a1 == RBT_LX_PR_GET_NAME && a2 != 0L) {
+            (void)memcpy((char *)(uintptr_t)a2, g_state.comm, 16U);
+            return 0L;
+        }
+        return -EINVAL;
+
+    case RBT_NR_ARCH_PRCTL:
+        if ((unsigned long)a1 == RBT_LX_ARCH_SET_FS) {
+#if !defined(RBT_PAL_HOST_MOCK) && defined(__x86_64__)
+            int rc = rbt_pal_set_fs_base((uint64_t)a2);
+            if (rc != RBT_OK) return neg_err(rbt_pal_err_to_posix(rc));
+#endif
+            g_state.fs_base = (uint64_t)a2;
+            return 0L;
+        }
+        if ((unsigned long)a1 == RBT_LX_ARCH_GET_FS) {
+            if (a2 == 0L) return -EFAULT;
+            *(uint64_t *)(uintptr_t)a2 = g_state.fs_base;
+            return 0L;
+        }
+        return -EINVAL;
+
+    case RBT_NR_SET_THREAD_AREA:
+        return -ENOSYS;
+
+    /* ------------------------------------------------------------------
+     * Time / RNG / Misc
+     * ------------------------------------------------------------------ */
+    case RBT_NR_CLOCK_GETTIME:
+        {
+            rbt_timespec_t *tp = (rbt_timespec_t *)(uintptr_t)a2;
+            if (tp == NULL) return -EFAULT;
+            switch ((int)a1) {
+            case RBT_LX_CLOCK_REALTIME:
+            case RBT_LX_CLOCK_MONOTONIC:
+            case RBT_LX_CLOCK_MONOTONIC_RAW:
+            case RBT_LX_CLOCK_REALTIME_COARSE:
+            case RBT_LX_CLOCK_MONOTONIC_COARSE:
+            case RBT_LX_CLOCK_BOOTTIME:
+                break;
+            default:
+                return -EINVAL;
+            }
+            uint64_t ns = 0ULL;
+            int rc = bridge_clock_ns(pal, &ns);
+            if (rc != 0) return (long)rc;
+            tp->tv_sec = (int64_t)(ns / 1000000000ULL);
+            tp->tv_nsec = (int64_t)(ns % 1000000000ULL);
+            return 0L;
+        }
+
+    case RBT_NR_CLOCK_GETRES:
+        if (pal == NULL) return -EACCES;
+        {
+            rbt_timespec_t *res = (rbt_timespec_t *)(uintptr_t)a2;
+            if (res != NULL) {
+                res->tv_sec = 0;
+                res->tv_nsec = 1;
+            }
+            return 0L;
+        }
+
+    case RBT_NR_GETTIMEOFDAY:
+        {
+            struct rbt_ktimeval *tv = (struct rbt_ktimeval *)(uintptr_t)a1;
+            if (tv == NULL) return 0L;
+            uint64_t ns = 0ULL;
+            int rc = bridge_clock_ns(pal, &ns);
+            if (rc != 0) return (long)rc;
+            tv->tv_sec = (int64_t)(ns / 1000000000ULL);
+            tv->tv_usec = (int64_t)((ns % 1000000000ULL) / 1000ULL);
+            return 0L;
+        }
+
+    case RBT_NR_NANOSLEEP:
+    case RBT_NR_CLOCK_NANOSLEEP:
+        if (pal == NULL) return -EACCES;
+        {
+            const rbt_timespec_t *req = (const rbt_timespec_t *)(uintptr_t)((n == RBT_NR_NANOSLEEP) ? a1 : a3);
+            rbt_timespec_t *rem = (rbt_timespec_t *)(uintptr_t)((n == RBT_NR_NANOSLEEP) ? a2 : a4);
+            if (req == NULL) return -EFAULT;
+            if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000LL) {
+                return -EINVAL;
+            }
+            uint64_t dur_ns = (uint64_t)req->tv_sec * 1000000000ULL + (uint64_t)req->tv_nsec;
+            if (n == RBT_NR_CLOCK_NANOSLEEP && ((int)a2 & RBT_LX_TIMER_ABSTIME) != 0) {
+                uint64_t now = 0ULL;
+                if (bridge_clock_ns(pal, &now) == 0 && dur_ns > now) {
+                    dur_ns -= now;
+                } else {
+                    dur_ns = 0ULL;
+                }
+            }
+            if (posix != NULL && posix->cfg.sleep_ns != NULL && dur_ns > 0ULL) {
+                posix->cfg.sleep_ns(posix->cfg.sleep_user, dur_ns);
+            }
+            if (rem != NULL) {
+                rem->tv_sec = 0;
+                rem->tv_nsec = 0;
+            }
+            return 0L;
+        }
+
+    case RBT_NR_GETRANDOM:
+        return bridge_getrandom(pal, (void *)(uintptr_t)a1, (size_t)a2, (uint32_t)a3);
+
+    case RBT_NR_UNAME:
+        {
+            struct rbt_kutsname *u = (struct rbt_kutsname *)(uintptr_t)a1;
+            if (u == NULL) return -EFAULT;
+            (void)memset(u, 0, sizeof(*u));
+            (void)memcpy(u->sysname, "rbt-os", 7U);
+            (void)memcpy(u->nodename, "sandbox", 8U);
+            (void)memcpy(u->release, "0.1", 4U);
+            (void)memcpy(u->version, "rbt-musl-1.2.5", 15U);
+            (void)memcpy(u->machine, "x86_64", 7U);
+            return 0L;
+        }
+
+    case RBT_NR_SYSINFO:
+        {
+            struct rbt_ksysinfo *si = (struct rbt_ksysinfo *)(uintptr_t)a1;
+            if (si == NULL) return -EFAULT;
+            (void)memset(si, 0, sizeof(*si));
+            uint64_t ns = 0ULL;
+            if (pal != NULL && bridge_clock_ns(pal, &ns) == 0) {
+                si->uptime = ns / 1000000000ULL;
+            }
+            si->totalram = 64ULL * 1024ULL * 1024ULL;
+            si->freeram = 32ULL * 1024ULL * 1024ULL;
+            si->procs = 1U;
+            si->mem_unit = 1U;
+            return 0L;
+        }
+
+    case RBT_NR_GETRLIMIT:
+        {
+            struct rbt_krlimit *rl = (struct rbt_krlimit *)(uintptr_t)a2;
+            if (rl == NULL) return -EFAULT;
+            rl->rlim_cur = (a1 == 7L) ? (uint64_t)RBT_POSIX_MAX_FDS : UINT64_MAX;
+            rl->rlim_max = rl->rlim_cur;
+            return 0L;
+        }
+
+    case RBT_NR_SETRLIMIT:
+        return 0L;
+
+    case RBT_NR_PRLIMIT64:
+        {
+            if (a1 != 0L && a1 != g_state.pid) return -EPERM;
+            struct rbt_krlimit *old_rl = (struct rbt_krlimit *)(uintptr_t)a4;
+            if (old_rl != NULL) {
+                old_rl->rlim_cur = (a2 == 7L) ? (uint64_t)RBT_POSIX_MAX_FDS : UINT64_MAX;
+                old_rl->rlim_max = old_rl->rlim_cur;
+            }
+            return 0L;
+        }
+
+    case RBT_NR_GETRUSAGE:
+        {
+            struct rbt_krusage *ru = (struct rbt_krusage *)(uintptr_t)a2;
+            if (ru == NULL) return -EFAULT;
+            (void)memset(ru, 0, sizeof(*ru));
+            return 0L;
+        }
+
+    case RBT_NR_TIMES:
+        {
+            struct rbt_ktms *t = (struct rbt_ktms *)(uintptr_t)a1;
+            if (t != NULL) {
+                (void)memset(t, 0, sizeof(*t));
+            }
+            return 0L;
+        }
+
+    /* ------------------------------------------------------------------
+     * Sockets / Net (rbt_posix_net)
+     * ------------------------------------------------------------------ */
+    case RBT_NR_SOCKET:
+        if (net == NULL) return -EACCES;
+        {
+            int fd = rbt_posix_net_socket(net, (int)a1, (int)a2, (int)a3);
+            return (fd < 0) ? net_fail(net) : (long)fd;
+        }
+
+    case RBT_NR_SOCKETPAIR:
+        if (net == NULL) return -EACCES;
+        return -ENOSYS;
+
+    case RBT_NR_BIND:
+        if (net == NULL) return -EACCES;
+        {
+            int rc = rbt_posix_net_bind(net, (int)a1,
+                                        (const rbt_sockaddr_t *)(uintptr_t)a2,
+                                        (rbt_socklen_t)a3);
+            return (rc < 0) ? net_fail(net) : 0L;
+        }
+
+    case RBT_NR_LISTEN:
+        if (net == NULL) return -EACCES;
+        {
+            int rc = rbt_posix_net_listen(net, (int)a1, (int)a2);
+            return (rc < 0) ? net_fail(net) : 0L;
+        }
+
+    case RBT_NR_ACCEPT:
+    case RBT_NR_ACCEPT4:
+        if (net == NULL) return -EACCES;
+        {
+            int flags = (n == RBT_NR_ACCEPT4) ? (int)a4 : 0;
+            int fd = rbt_posix_net_accept(net, (int)a1,
+                                          (rbt_sockaddr_t *)(uintptr_t)a2,
+                                          (rbt_socklen_t *)(uintptr_t)a3,
+                                          flags);
+            return (fd < 0) ? net_fail(net) : (long)fd;
+        }
+
+    case RBT_NR_CONNECT:
+        if (net == NULL) return -EACCES;
+        {
+            int rc = rbt_posix_net_connect(net, (int)a1,
+                                           (const rbt_sockaddr_t *)(uintptr_t)a2,
+                                           (rbt_socklen_t)a3);
+            return (rc < 0) ? net_fail(net) : 0L;
+        }
+
+    case RBT_NR_SENDTO:
+        if (net == NULL) return -EACCES;
+        {
+            int64_t r = rbt_posix_net_sendto(net, (int)a1,
+                                             (const void *)(uintptr_t)a2, (size_t)a3,
+                                             (int)a4,
+                                             (const rbt_sockaddr_t *)(uintptr_t)a5,
+                                             (rbt_socklen_t)a6);
+            return (r < 0) ? net_fail(net) : (long)r;
+        }
+
+    case RBT_NR_RECVFROM:
+        if (net == NULL) return -EACCES;
+        {
+            int64_t r = rbt_posix_net_recvfrom(net, (int)a1,
+                                               (void *)(uintptr_t)a2, (size_t)a3,
+                                               (int)a4,
+                                               (rbt_sockaddr_t *)(uintptr_t)a5,
+                                               (rbt_socklen_t *)(uintptr_t)a6);
+            return (r < 0) ? net_fail(net) : (long)r;
+        }
+
+    case RBT_NR_SENDMSG:
+        if (net == NULL) return -EACCES;
+        {
+            const struct rbt_kmsghdr *mh = (const struct rbt_kmsghdr *)(uintptr_t)a2;
+            if (mh == NULL || (mh->msg_iovlen > 0U && mh->msg_iov == NULL)) {
+                return -EINVAL;
+            }
+            long total = 0;
+            for (size_t i = 0U; i < mh->msg_iovlen; i++) {
+                if (mh->msg_iov[i].iov_len == 0U) continue;
+                int64_t r = rbt_posix_net_sendto(
+                    net, (int)a1, mh->msg_iov[i].iov_base, mh->msg_iov[i].iov_len,
+                    (int)a3, (const rbt_sockaddr_t *)mh->msg_name,
+                    (rbt_socklen_t)mh->msg_namelen);
+                if (r < 0) return (total > 0) ? total : net_fail(net);
+                total += (long)r;
+            }
+            return total;
+        }
+
+    case RBT_NR_RECVMSG:
+        if (net == NULL) return -EACCES;
+        {
+            struct rbt_kmsghdr *mh = (struct rbt_kmsghdr *)(uintptr_t)a2;
+            if (mh == NULL || (mh->msg_iovlen > 0U && mh->msg_iov == NULL)) {
+                return -EINVAL;
+            }
+            long total = 0;
+            for (size_t i = 0U; i < mh->msg_iovlen; i++) {
+                if (mh->msg_iov[i].iov_len == 0U) continue;
+                rbt_socklen_t nlen = (rbt_socklen_t)mh->msg_namelen;
+                int64_t r = rbt_posix_net_recvfrom(
+                    net, (int)a1, mh->msg_iov[i].iov_base, mh->msg_iov[i].iov_len,
+                    (int)a3, (rbt_sockaddr_t *)mh->msg_name,
+                    mh->msg_name != NULL ? &nlen : NULL);
+                if (r < 0) return (total > 0) ? total : net_fail(net);
+                if (mh->msg_name != NULL) mh->msg_namelen = (uint32_t)nlen;
+                total += (long)r;
+                if ((size_t)r < mh->msg_iov[i].iov_len) break;
+            }
+            return total;
+        }
+
+    case RBT_NR_SHUTDOWN:
+        if (net == NULL) return -EACCES;
+        {
+            int rc = rbt_posix_net_shutdown(net, (int)a1, (int)a2);
+            return (rc < 0) ? net_fail(net) : 0L;
+        }
+
+    case RBT_NR_GETSOCKNAME:
+        if (net == NULL) return -EACCES;
+        {
+            int rc = rbt_posix_net_getsockname(net, (int)a1,
+                                               (rbt_sockaddr_t *)(uintptr_t)a2,
+                                               (rbt_socklen_t *)(uintptr_t)a3);
+            return (rc < 0) ? net_fail(net) : 0L;
+        }
+
+    case RBT_NR_GETPEERNAME:
+        if (net == NULL) return -EACCES;
+        {
+            int rc = rbt_posix_net_getpeername(net, (int)a1,
+                                               (rbt_sockaddr_t *)(uintptr_t)a2,
+                                               (rbt_socklen_t *)(uintptr_t)a3);
+            return (rc < 0) ? net_fail(net) : 0L;
+        }
+
+    case RBT_NR_SETSOCKOPT:
+        if (net == NULL) return -EACCES;
+        {
+            int rc = rbt_posix_net_setsockopt(net, (int)a1, (int)a2, (int)a3,
+                                              (const void *)(uintptr_t)a4,
+                                              (rbt_socklen_t)a5);
+            return (rc < 0) ? net_fail(net) : 0L;
+        }
+
+    case RBT_NR_GETSOCKOPT:
+        if (net == NULL) return -EACCES;
+        {
+            int rc = rbt_posix_net_getsockopt(net, (int)a1, (int)a2, (int)a3,
+                                              (void *)(uintptr_t)a4,
+                                              (rbt_socklen_t *)(uintptr_t)a5);
+            return (rc < 0) ? net_fail(net) : 0L;
+        }
+
+    default:
+        return -ENOSYS;
+    }
+}

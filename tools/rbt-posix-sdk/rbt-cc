@@ -6,8 +6,13 @@ set -eu
 
 SDK_DIR=${RBT_SDK_DIR:-/opt/rbt-posix-sdk}
 LD_SCRIPT="$SDK_DIR/rbt-posix.ld"
-CRT0="$SDK_DIR/lib/crt0.o"
-LIBPOSIX="$SDK_DIR/lib/librbt_posix.a"
+if [ -n "${RBT_MUSL_SYSROOT:-}" ]; then
+    CRT0="$RBT_MUSL_SYSROOT/lib/crt0.o"
+    LIBPOSIX="$RBT_MUSL_SYSROOT/lib/librbt_musl.a"
+else
+    CRT0="$SDK_DIR/lib/crt0.o"
+    LIBPOSIX="$SDK_DIR/lib/librbt_posix.a"
+fi
 
 if [ -n "${RBT_CC:-}" ]; then
     CC_BIN=$RBT_CC
@@ -181,13 +186,18 @@ for f in \
     -fno-asynchronous-unwind-tables \
     -U__linux__ \
     -U__unix__ \
-    -D_FORTIFY_SOURCE=0 \
-    "-I$SDK_DIR/include" \
-    "-isystem" \
-    "$SDK_DIR/include/posix"
+    -D_FORTIFY_SOURCE=0
 do
     append_line "$base_cflags_f" "$f"
 done
+if [ -n "${RBT_MUSL_SYSROOT:-}" ]; then
+    append_line "$base_cflags_f" "-isystem"
+    append_line "$base_cflags_f" "$RBT_MUSL_SYSROOT/include"
+else
+    append_line "$base_cflags_f" "-I$SDK_DIR/include"
+    append_line "$base_cflags_f" "-isystem"
+    append_line "$base_cflags_f" "$SDK_DIR/include/posix"
+fi
 
 run_cc_compile() {
     src=$1
