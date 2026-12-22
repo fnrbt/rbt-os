@@ -84,8 +84,11 @@ typedef enum jvm_status {
 
 /* newarray atype codes (JVMS §6.5 newarray). */
 #define JVM_T_BOOLEAN       4U
+#define JVM_T_CHAR          5U
 #define JVM_T_BYTE          8U
+#define JVM_T_SHORT         9U
 #define JVM_T_INT           10U
+#define JVM_T_LONG          11U
 
 /* Caller-supplied bump arena (no hidden malloc). */
 typedef struct jvm_arena {
@@ -190,7 +193,10 @@ typedef enum jvm_obj_kind {
     JVM_OBJ_STRING = 4,
     JVM_OBJ_REF_ARRAY = 5,
     JVM_OBJ_CLASS = 6,
-    JVM_OBJ_STRINGBUILDER = 7
+    JVM_OBJ_STRINGBUILDER = 7,
+    JVM_OBJ_CHAR_ARRAY = 8,
+    JVM_OBJ_SHORT_ARRAY = 9,
+    JVM_OBJ_LONG_ARRAY = 10
 } jvm_obj_kind_t;
 
 typedef struct jvm_obj {
@@ -206,6 +212,9 @@ typedef struct jvm_obj {
         jvm_val_t *fields;
         int32_t *ints;
         uint8_t *bytes;
+        uint16_t *chars;
+        int16_t *shorts;
+        int64_t *longs;
         uint32_t *refs;
     } data;
 } jvm_obj_t;
@@ -234,6 +243,44 @@ typedef struct jvm_frame {
  * (e.g. -1 / JVM_ERR_NOT_FOUND) if the 128-bit content hash is unknown.
  */
 typedef int (*jvm_pkg_read_fn)(
+    void *ctx,
+    uint64_t pkg_cap,
+    uint64_t hash_hi,
+    uint64_t hash_lo,
+    const uint8_t **out_bytes,
+    size_t *out_len);
+
+/* PAL-compatible Packages/1 asset-reader adapter for jvm_load_class_from_cap.
+ * Wraps explicit open/read/close capability callbacks with bounded chunked
+ * reads, EOF/overflow validation, and guaranteed handle close on every exit path.
+ * Zero ambient paths, zero hidden malloc.
+ */
+typedef struct jvm_pkg_asset_adapter {
+    void *io_ctx;
+    uint8_t *buf;
+    size_t buf_cap;
+    size_t chunk_size; /* 0 defaults to total asset size (bounded to INT64_MAX) */
+    int (*get_errno)(void *io_ctx);
+    int64_t (*open_asset)(
+        void *io_ctx,
+        uint64_t pkg_cap,
+        uint64_t hash_hi,
+        uint64_t hash_lo,
+        uint64_t *out_size);
+    int64_t (*read_asset)(
+        void *io_ctx,
+        int64_t asset_handle,
+        uint64_t offset,
+        void *dst,
+        size_t len);
+    int (*close_asset)(void *io_ctx, int64_t asset_handle);
+    int last_err;       /* captured errno from failed open/read (0 on success) */
+    int close_err;      /* captured errno if close_asset returned non-zero */
+    uint64_t last_size; /* declared asset size from last successful open_asset */
+} jvm_pkg_asset_adapter_t;
+
+/* jvm_pkg_read_fn implementation taking a `jvm_pkg_asset_adapter_t *` as ctx. */
+int jvm_pkg_read_via_asset_api(
     void *ctx,
     uint64_t pkg_cap,
     uint64_t hash_hi,

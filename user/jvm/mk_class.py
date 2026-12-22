@@ -40,8 +40,11 @@ ACC_ABSTRACT = 0x0400
 
 # newarray types
 T_BOOLEAN = 4
+T_CHAR = 5
 T_BYTE = 8
+T_SHORT = 9
 T_INT = 10
+T_LONG = 11
 
 # Opcodes
 OP_NOP = 0x00
@@ -76,8 +79,11 @@ OP_ALOAD_1 = 0x2B
 OP_ALOAD_2 = 0x2C
 OP_ALOAD_3 = 0x2D
 OP_IALOAD = 0x2E
+OP_LALOAD = 0x2F
 OP_AALOAD = 0x32
 OP_BALOAD = 0x33
+OP_CALOAD = 0x34
+OP_SALOAD = 0x35
 OP_ISTORE = 0x36
 OP_LSTORE = 0x37
 OP_ASTORE = 0x3A
@@ -94,8 +100,11 @@ OP_ASTORE_1 = 0x4C
 OP_ASTORE_2 = 0x4D
 OP_ASTORE_3 = 0x4E
 OP_IASTORE = 0x4F
+OP_LASTORE = 0x50
 OP_AASTORE = 0x53
 OP_BASTORE = 0x54
+OP_CASTORE = 0x55
+OP_SASTORE = 0x56
 OP_POP = 0x57
 OP_POP2 = 0x58
 OP_DUP = 0x59
@@ -2336,6 +2345,485 @@ def build_wave5_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave6_test() -> bytes:
+    """Wave 6: java/util/Arrays.copyOf/fill and char[]/short[]/long[] primitive arrays."""
+    cb = ClassBuilder("Wave6Test")
+
+    def fail_ret(c: CodeBuilder, code: int) -> None:
+        c.iconst(code).op(OP_IRETURN)
+
+    # arraysCopyOfIntTest()I -> returns 1
+    c = CodeBuilder(cb)
+    c.iconst(3).u1(OP_NEWARRAY, T_INT).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(0).iconst(10).op(OP_IASTORE)
+    c.op(OP_ALOAD_0).iconst(1).iconst(20).op(OP_IASTORE)
+    c.op(OP_ALOAD_0).iconst(2).iconst(30).op(OP_IASTORE)
+    # Extend to length 5
+    c.op(OP_ALOAD_0).iconst(5)
+    c.invokestatic("java/util/Arrays", "copyOf", "([II)[I").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).op(OP_ARRAYLENGTH).iconst(5).branch(OP_IF_ICMPEQ, "l1")
+    fail_ret(c, 10)
+    c.label("l1")
+    c.op(OP_ALOAD_1).iconst(0).op(OP_IALOAD).iconst(10).branch(OP_IF_ICMPEQ, "l2")
+    fail_ret(c, 11)
+    c.label("l2")
+    c.op(OP_ALOAD_1).iconst(2).op(OP_IALOAD).iconst(30).branch(OP_IF_ICMPEQ, "l3")
+    fail_ret(c, 12)
+    c.label("l3")
+    c.op(OP_ALOAD_1).iconst(3).op(OP_IALOAD).branch(OP_IFEQ, "l4")
+    fail_ret(c, 13)
+    c.label("l4")
+    c.op(OP_ALOAD_1).iconst(4).op(OP_IALOAD).branch(OP_IFEQ, "l5")
+    fail_ret(c, 14)
+    # Mutate copy and verify original unaliased
+    c.label("l5")
+    c.op(OP_ALOAD_1).iconst(0).iconst(99).op(OP_IASTORE)
+    c.op(OP_ALOAD_0).iconst(0).op(OP_IALOAD).iconst(10).branch(OP_IF_ICMPEQ, "l6")
+    fail_ret(c, 15)
+    # Truncate to length 2
+    c.label("l6")
+    c.op(OP_ALOAD_0).iconst(2)
+    c.invokestatic("java/util/Arrays", "copyOf", "([II)[I").op(OP_ASTORE_2)
+    c.op(OP_ALOAD_2).op(OP_ARRAYLENGTH).iconst(2).branch(OP_IF_ICMPEQ, "l7")
+    fail_ret(c, 16)
+    c.label("l7")
+    c.op(OP_ALOAD_2).iconst(1).op(OP_IALOAD).iconst(20).branch(OP_IF_ICMPEQ, "l8")
+    fail_ret(c, 17)
+    # Zero length copy
+    c.label("l8")
+    c.op(OP_ALOAD_0).iconst(0)
+    c.invokestatic("java/util/Arrays", "copyOf", "([II)[I").op(OP_ARRAYLENGTH)
+    c.branch(OP_IFEQ, "ok")
+    fail_ret(c, 18)
+    c.label("ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysCopyOfIntTest", "()I", 6, 3, c)
+
+    # arraysCopyOfByteTest()I -> returns 1
+    c = CodeBuilder(cb)
+    c.iconst(3).u1(OP_NEWARRAY, T_BYTE).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(0).iconst(-5).op(OP_BASTORE)
+    c.op(OP_ALOAD_0).iconst(1).iconst(42).op(OP_BASTORE)
+    c.op(OP_ALOAD_0).iconst(2).iconst(127).op(OP_BASTORE)
+    c.op(OP_ALOAD_0).iconst(5)
+    c.invokestatic("java/util/Arrays", "copyOf", "([BI)[B").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).op(OP_ARRAYLENGTH).iconst(5).branch(OP_IF_ICMPEQ, "b1")
+    fail_ret(c, 20)
+    c.label("b1")
+    c.op(OP_ALOAD_1).iconst(0).op(OP_BALOAD).iconst(-5).branch(OP_IF_ICMPEQ, "b2")
+    fail_ret(c, 21)
+    c.label("b2")
+    c.op(OP_ALOAD_1).iconst(1).op(OP_BALOAD).iconst(42).branch(OP_IF_ICMPEQ, "b3")
+    fail_ret(c, 22)
+    c.label("b3")
+    c.op(OP_ALOAD_1).iconst(2).op(OP_BALOAD).iconst(127).branch(OP_IF_ICMPEQ, "b4")
+    fail_ret(c, 23)
+    c.label("b4")
+    c.op(OP_ALOAD_1).iconst(3).op(OP_BALOAD).branch(OP_IFEQ, "b5")
+    fail_ret(c, 24)
+    c.label("b5")
+    c.op(OP_ALOAD_1).iconst(4).op(OP_BALOAD).branch(OP_IFEQ, "b6")
+    fail_ret(c, 25)
+    c.label("b6")
+    c.op(OP_ALOAD_1).iconst(0).iconst(9).op(OP_BASTORE)
+    c.op(OP_ALOAD_0).iconst(0).op(OP_BALOAD).iconst(-5).branch(OP_IF_ICMPEQ, "b7")
+    fail_ret(c, 26)
+    c.label("b7")
+    c.op(OP_ALOAD_0).iconst(2)
+    c.invokestatic("java/util/Arrays", "copyOf", "([BI)[B").op(OP_ASTORE_2)
+    c.op(OP_ALOAD_2).op(OP_ARRAYLENGTH).iconst(2).branch(OP_IF_ICMPEQ, "b8")
+    fail_ret(c, 27)
+    c.label("b8")
+    c.op(OP_ALOAD_0).iconst(0)
+    c.invokestatic("java/util/Arrays", "copyOf", "([BI)[B").op(OP_ARRAYLENGTH)
+    c.branch(OP_IFEQ, "ok")
+    fail_ret(c, 28)
+    c.label("ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysCopyOfByteTest", "()I", 6, 3, c)
+
+    # arraysCopyOfObjectTest()I -> returns 1
+    c = CodeBuilder(cb)
+    c.iconst(2).anewarray("java/lang/Object").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(0).ldc_str("ab").op(OP_AASTORE)
+    c.op(OP_ALOAD_0).iconst(1).ldc_str("cd").op(OP_AASTORE)
+    c.op(OP_ALOAD_0).iconst(4)
+    c.invokestatic("java/util/Arrays", "copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;")
+    c.op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).op(OP_ARRAYLENGTH).iconst(4).branch(OP_IF_ICMPEQ, "o1")
+    fail_ret(c, 30)
+    c.label("o1")
+    c.op(OP_ALOAD_1).iconst(0).op(OP_AALOAD).ldc_str("ab").branch(OP_IF_ACMPEQ, "o2")
+    # String literals may be distinct objects; compare via equals
+    c.op(OP_ALOAD_1).iconst(0).op(OP_AALOAD).checkcast("java/lang/String")
+    c.ldc_str("ab").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFNE, "o2")
+    fail_ret(c, 31)
+    c.label("o2")
+    c.op(OP_ALOAD_1).iconst(2).op(OP_AALOAD).branch(OP_IFNULL, "o3")
+    fail_ret(c, 32)
+    c.label("o3")
+    c.op(OP_ALOAD_1).iconst(3).op(OP_AALOAD).branch(OP_IFNULL, "o4")
+    fail_ret(c, 33)
+    # Truncate to 1 and copy to 0
+    c.label("o4")
+    c.op(OP_ALOAD_0).iconst(1)
+    c.invokestatic("java/util/Arrays", "copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;")
+    c.op(OP_ARRAYLENGTH).iconst(1).branch(OP_IF_ICMPEQ, "o5")
+    fail_ret(c, 34)
+    c.label("o5")
+    c.op(OP_ALOAD_0).iconst(0)
+    c.invokestatic("java/util/Arrays", "copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;")
+    c.op(OP_ARRAYLENGTH).branch(OP_IFEQ, "o6")
+    fail_ret(c, 35)
+    # Component type preservation: Base[] copied via copyOf([Object;I)[Object; stays Base[]
+    c.label("o6")
+    c.iconst(1).anewarray("Base").op(OP_ASTORE_2)
+    c.op(OP_ALOAD_2).iconst(0).new("Derived").op(OP_DUP)
+    c.iconst(7).iconst(11)
+    c.invokespecial("Derived", "<init>", "(II)V")
+    c.op(OP_AASTORE)
+    c.op(OP_ALOAD_2).iconst(3)
+    c.invokestatic("java/util/Arrays", "copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;")
+    c.op(OP_ASTORE_3)
+    c.op(OP_ALOAD_3).instanceof("[LBase;").branch(OP_IFNE, "o7")
+    fail_ret(c, 36)
+    c.label("o7")
+    c.op(OP_ALOAD_3).instanceof("[Ljava/lang/Object;").branch(OP_IFNE, "o8")
+    fail_ret(c, 37)
+    # Storing String into Base[] copy must throw ArrayStoreException
+    c.label("o8")
+    c.label("t_ase")
+    c.op(OP_ALOAD_3).iconst(1).ldc_str("nope").op(OP_AASTORE)
+    c.label("e_ase")
+    fail_ret(c, 38)
+    c.label("h_ase")
+    c.op(OP_POP)
+    c.iconst(1).op(OP_IRETURN)
+    c.catch("t_ase", "e_ase", "h_ase", "java/lang/ArrayStoreException")
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysCopyOfObjectTest", "()I", 8, 4, c)
+
+    # arraysFillTest()I -> returns 1
+    c = CodeBuilder(cb)
+    c.iconst(4).u1(OP_NEWARRAY, T_INT).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).iconst(77).invokestatic("java/util/Arrays", "fill", "([II)V")
+    c.op(OP_ALOAD_0).iconst(0).op(OP_IALOAD).iconst(77).branch(OP_IF_ICMPEQ, "f1")
+    fail_ret(c, 40)
+    c.label("f1")
+    c.op(OP_ALOAD_0).iconst(3).op(OP_IALOAD).iconst(77).branch(OP_IF_ICMPEQ, "f2")
+    fail_ret(c, 41)
+    # Zero-length int[]
+    c.label("f2")
+    c.iconst(0).u1(OP_NEWARRAY, T_INT).iconst(55)
+    c.invokestatic("java/util/Arrays", "fill", "([II)V")
+    # byte[] fill with ([BI)V
+    c.iconst(3).u1(OP_NEWARRAY, T_BYTE).op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).iconst(-3).invokestatic("java/util/Arrays", "fill", "([BI)V")
+    c.op(OP_ALOAD_1).iconst(0).op(OP_BALOAD).iconst(-3).branch(OP_IF_ICMPEQ, "f3")
+    fail_ret(c, 42)
+    c.label("f3")
+    c.op(OP_ALOAD_1).iconst(2).op(OP_BALOAD).iconst(-3).branch(OP_IF_ICMPEQ, "f4")
+    fail_ret(c, 43)
+    # byte[] fill with javac descriptor ([BB)V and zero-length byte[]
+    c.label("f4")
+    c.iconst(2).u1(OP_NEWARRAY, T_BYTE).op(OP_ASTORE_2)
+    c.op(OP_ALOAD_2).iconst(0x55).invokestatic("java/util/Arrays", "fill", "([BB)V")
+    c.op(OP_ALOAD_2).iconst(1).op(OP_BALOAD).iconst(0x55).branch(OP_IF_ICMPEQ, "f5")
+    fail_ret(c, 44)
+    c.label("f5")
+    c.iconst(0).u1(OP_NEWARRAY, T_BYTE).iconst(1)
+    c.invokestatic("java/util/Arrays", "fill", "([BI)V")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysFillTest", "()I", 6, 3, c)
+
+    # arraysErrorsCaught()I -> bitmask 127
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+
+    def catch_bit(name: str, emit_try, exc: str, bit: int) -> None:
+        c.label(f"t_{name}")
+        emit_try()
+        c.label(f"e_{name}")
+        c.branch(OP_GOTO, f"a_{name}")
+        c.label(f"h_{name}")
+        c.op(OP_POP)
+        c.op(OP_ILOAD_0).iconst(bit).op(OP_IOR).op(OP_ISTORE_0)
+        c.label(f"a_{name}")
+        c.catch(f"t_{name}", f"e_{name}", f"h_{name}", exc)
+
+    catch_bit("ci_npe", lambda: c.op(OP_ACONST_NULL).iconst(2)
+              .invokestatic("java/util/Arrays", "copyOf", "([II)[I").op(OP_POP),
+              "java/lang/NullPointerException", 1)
+    catch_bit("cb_npe", lambda: c.op(OP_ACONST_NULL).iconst(2)
+              .invokestatic("java/util/Arrays", "copyOf", "([BI)[B").op(OP_POP),
+              "java/lang/NullPointerException", 2)
+    catch_bit("co_npe", lambda: c.op(OP_ACONST_NULL).iconst(2)
+              .invokestatic("java/util/Arrays", "copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;").op(OP_POP),
+              "java/lang/NullPointerException", 4)
+    catch_bit("ci_neg", lambda: c.iconst(2).u1(OP_NEWARRAY, T_INT).iconst(-1)
+              .invokestatic("java/util/Arrays", "copyOf", "([II)[I").op(OP_POP),
+              "java/lang/NegativeArraySizeException", 8)
+    catch_bit("cb_neg", lambda: c.iconst(2).u1(OP_NEWARRAY, T_BYTE).iconst(-1)
+              .invokestatic("java/util/Arrays", "copyOf", "([BI)[B").op(OP_POP),
+              "java/lang/NegativeArraySizeException", 16)
+    catch_bit("co_neg", lambda: c.iconst(2).anewarray("java/lang/Object").iconst(-1)
+              .invokestatic("java/util/Arrays", "copyOf", "([Ljava/lang/Object;I)[Ljava/lang/Object;").op(OP_POP),
+              "java/lang/NegativeArraySizeException", 32)
+    catch_bit("fi_npe", lambda: c.op(OP_ACONST_NULL).iconst(1)
+              .invokestatic("java/util/Arrays", "fill", "([II)V"),
+              "java/lang/NullPointerException", 64)
+    catch_bit("fb_npe", lambda: c.op(OP_ACONST_NULL).iconst(1)
+              .invokestatic("java/util/Arrays", "fill", "([BI)V"),
+              "java/lang/NullPointerException", 128)
+    c.op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "arraysErrorsCaught", "()I", 6, 1, c)
+
+    # primArraysCharShortLongTest()I -> returns 1
+    c = CodeBuilder(cb)
+    # char[]
+    c.iconst(4).u1(OP_NEWARRAY, T_CHAR).op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).op(OP_ARRAYLENGTH).iconst(4).branch(OP_IF_ICMPEQ, "c0")
+    fail_ret(c, 50)
+    c.label("c0")
+    c.op(OP_ALOAD_0).iconst(0).op(OP_CALOAD).branch(OP_IFEQ, "c1")
+    fail_ret(c, 51)
+    c.label("c1")
+    c.op(OP_ALOAD_0).iconst(0).iconst(-1).op(OP_CASTORE)
+    c.op(OP_ALOAD_0).iconst(1).ldc_int(0x12345).op(OP_CASTORE)
+    c.op(OP_ALOAD_0).iconst(2).ldc_int(0x8000).op(OP_CASTORE)
+    c.op(OP_ALOAD_0).iconst(3).iconst(0x41).op(OP_CASTORE)
+    c.op(OP_ALOAD_0).iconst(0).op(OP_CALOAD).ldc_int(0xFFFF).branch(OP_IF_ICMPEQ, "c2")
+    fail_ret(c, 52)
+    c.label("c2")
+    c.op(OP_ALOAD_0).iconst(1).op(OP_CALOAD).ldc_int(0x2345).branch(OP_IF_ICMPEQ, "c3")
+    fail_ret(c, 53)
+    c.label("c3")
+    c.op(OP_ALOAD_0).iconst(2).op(OP_CALOAD).ldc_int(0x8000).branch(OP_IF_ICMPEQ, "c4")
+    fail_ret(c, 54)
+    c.label("c4")
+    c.op(OP_ALOAD_0).instanceof("[C").branch(OP_IFNE, "c5")
+    fail_ret(c, 55)
+    c.label("c5")
+    c.op(OP_ALOAD_0).instanceof("java/lang/Object").branch(OP_IFNE, "c6")
+    fail_ret(c, 56)
+    c.label("c6")
+    c.op(OP_ALOAD_0).instanceof("[S").branch(OP_IFEQ, "c7")
+    fail_ret(c, 57)
+    c.label("c7")
+    c.op(OP_ALOAD_0).checkcast("[C").checkcast("java/lang/Object").op(OP_POP)
+
+    # short[]
+    c.iconst(4).u1(OP_NEWARRAY, T_SHORT).op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).op(OP_ARRAYLENGTH).iconst(4).branch(OP_IF_ICMPEQ, "s0")
+    fail_ret(c, 60)
+    c.label("s0")
+    c.op(OP_ALOAD_1).iconst(0).op(OP_SALOAD).branch(OP_IFEQ, "s1")
+    fail_ret(c, 61)
+    c.label("s1")
+    c.op(OP_ALOAD_1).iconst(0).ldc_int(0x8000).op(OP_SASTORE)
+    c.op(OP_ALOAD_1).iconst(1).ldc_int(0x7FFF).op(OP_SASTORE)
+    c.op(OP_ALOAD_1).iconst(2).ldc_int(0x1FFFF).op(OP_SASTORE)
+    c.op(OP_ALOAD_1).iconst(3).iconst(7).op(OP_SASTORE)
+    c.op(OP_ALOAD_1).iconst(0).op(OP_SALOAD).ldc_int(-32768).branch(OP_IF_ICMPEQ, "s2")
+    fail_ret(c, 62)
+    c.label("s2")
+    c.op(OP_ALOAD_1).iconst(1).op(OP_SALOAD).ldc_int(32767).branch(OP_IF_ICMPEQ, "s3")
+    fail_ret(c, 63)
+    c.label("s3")
+    c.op(OP_ALOAD_1).iconst(2).op(OP_SALOAD).iconst(-1).branch(OP_IF_ICMPEQ, "s4")
+    fail_ret(c, 64)
+    c.label("s4")
+    c.op(OP_ALOAD_1).instanceof("[S").branch(OP_IFNE, "s5")
+    fail_ret(c, 65)
+    c.label("s5")
+    c.op(OP_ALOAD_1).instanceof("java/lang/Object").branch(OP_IFNE, "s6")
+    fail_ret(c, 66)
+    c.label("s6")
+    c.op(OP_ALOAD_1).instanceof("[C").branch(OP_IFEQ, "s7")
+    fail_ret(c, 67)
+    c.label("s7")
+    c.op(OP_ALOAD_1).checkcast("[S").op(OP_POP)
+
+    # long[]
+    c.iconst(4).u1(OP_NEWARRAY, T_LONG).op(OP_ASTORE_2)
+    c.op(OP_ALOAD_2).op(OP_ARRAYLENGTH).iconst(4).branch(OP_IF_ICMPEQ, "j0")
+    fail_ret(c, 70)
+    c.label("j0")
+    c.op(OP_ALOAD_2).iconst(0).op(OP_LALOAD).op(OP_LCONST_0).op(OP_LCMP).branch(OP_IFEQ, "j1")
+    fail_ret(c, 71)
+    c.label("j1")
+    c.op(OP_ALOAD_2).iconst(0).ldc_long(0x1122334455667788).op(OP_LASTORE)
+    c.op(OP_ALOAD_2).iconst(1).ldc_long(-1).op(OP_LASTORE)
+    c.op(OP_ALOAD_2).iconst(2).ldc_long(-0x8000000000000000).op(OP_LASTORE)
+    c.op(OP_ALOAD_2).iconst(3).ldc_long(0x7FFFFFFFFFFFFFFF).op(OP_LASTORE)
+    c.op(OP_ALOAD_2).iconst(0).op(OP_LALOAD).ldc_long(0x1122334455667788).op(OP_LCMP).branch(OP_IFEQ, "j2")
+    fail_ret(c, 72)
+    c.label("j2")
+    c.op(OP_ALOAD_2).iconst(1).op(OP_LALOAD).ldc_long(-1).op(OP_LCMP).branch(OP_IFEQ, "j3")
+    fail_ret(c, 73)
+    c.label("j3")
+    c.op(OP_ALOAD_2).iconst(2).op(OP_LALOAD).ldc_long(-0x8000000000000000).op(OP_LCMP).branch(OP_IFEQ, "j4")
+    fail_ret(c, 74)
+    c.label("j4")
+    c.op(OP_ALOAD_2).iconst(3).op(OP_LALOAD).ldc_long(0x7FFFFFFFFFFFFFFF).op(OP_LCMP).branch(OP_IFEQ, "j5")
+    fail_ret(c, 75)
+    c.label("j5")
+    c.op(OP_ALOAD_2).instanceof("[J").branch(OP_IFNE, "j6")
+    fail_ret(c, 76)
+    c.label("j6")
+    c.op(OP_ALOAD_2).instanceof("java/lang/Object").branch(OP_IFNE, "j7")
+    fail_ret(c, 77)
+    c.label("j7")
+    c.op(OP_ALOAD_2).instanceof("[I").branch(OP_IFEQ, "j8")
+    fail_ret(c, 78)
+    c.label("j8")
+    c.op(OP_ALOAD_2).checkcast("[J").op(OP_POP)
+
+    # Zero-length primitive arrays
+    c.iconst(0).u1(OP_NEWARRAY, T_CHAR).op(OP_ARRAYLENGTH).branch(OP_IFEQ, "z1")
+    fail_ret(c, 80)
+    c.label("z1")
+    c.iconst(0).u1(OP_NEWARRAY, T_SHORT).op(OP_ARRAYLENGTH).branch(OP_IFEQ, "z2")
+    fail_ret(c, 81)
+    c.label("z2")
+    c.iconst(0).u1(OP_NEWARRAY, T_LONG).op(OP_ARRAYLENGTH).branch(OP_IFEQ, "ok")
+    fail_ret(c, 82)
+    c.label("ok")
+    c.iconst(1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "primArraysCharShortLongTest", "()I", 8, 3, c)
+
+    # primArrayErrorsCaught()I -> bitmask 511
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+
+    def pcatch(name: str, emit_try, exc: str, bit: int) -> None:
+        c.label(f"t_{name}")
+        emit_try()
+        c.label(f"e_{name}")
+        c.branch(OP_GOTO, f"a_{name}")
+        c.label(f"h_{name}")
+        c.op(OP_POP)
+        c.op(OP_ILOAD_0).iconst(bit).op(OP_IOR).op(OP_ISTORE_0)
+        c.label(f"a_{name}")
+        c.catch(f"t_{name}", f"e_{name}", f"h_{name}", exc)
+
+    pcatch("c_npe", lambda: c.op(OP_ACONST_NULL).iconst(0).op(OP_CALOAD).op(OP_POP),
+           "java/lang/NullPointerException", 1)
+    pcatch("c_oob", lambda: c.iconst(2).u1(OP_NEWARRAY, T_CHAR).iconst(2).op(OP_CALOAD).op(OP_POP),
+           "java/lang/ArrayIndexOutOfBoundsException", 2)
+    pcatch("c_neg", lambda: c.iconst(-1).u1(OP_NEWARRAY, T_CHAR).op(OP_POP),
+           "java/lang/NegativeArraySizeException", 4)
+    pcatch("s_npe", lambda: c.op(OP_ACONST_NULL).iconst(0).op(OP_SALOAD).op(OP_POP),
+           "java/lang/NullPointerException", 8)
+    pcatch("s_oob", lambda: c.iconst(2).u1(OP_NEWARRAY, T_SHORT).iconst(-1).op(OP_SALOAD).op(OP_POP),
+           "java/lang/ArrayIndexOutOfBoundsException", 16)
+    pcatch("s_neg", lambda: c.iconst(-2).u1(OP_NEWARRAY, T_SHORT).op(OP_POP),
+           "java/lang/NegativeArraySizeException", 32)
+    pcatch("l_npe", lambda: c.op(OP_ACONST_NULL).iconst(0).op(OP_LALOAD).op(OP_POP2),
+           "java/lang/NullPointerException", 64)
+    pcatch("l_oob", lambda: c.iconst(1).u1(OP_NEWARRAY, T_LONG).iconst(1).op(OP_LALOAD).op(OP_POP2),
+           "java/lang/ArrayIndexOutOfBoundsException", 128)
+    pcatch("cce", lambda: c.iconst(1).u1(OP_NEWARRAY, T_CHAR).checkcast("[S").op(OP_POP),
+           "java/lang/ClassCastException", 256)
+    c.op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "primArrayErrorsCaught", "()I", 6, 1, c)
+
+    # primArraysGcStress(I)I -> allocates [C, [S, [J per iteration; returns sum(1..iters)
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_1)   # sum = 0
+    c.iconst(1).op(OP_ISTORE_2)   # i = 1
+    c.label("loop")
+    c.op(OP_ILOAD_2).op(OP_ILOAD_0).branch(OP_IF_ICMPGT, "done")
+    # char[16]
+    c.iconst(16).u1(OP_NEWARRAY, T_CHAR).op(OP_DUP).iconst(0).op(OP_ILOAD_2).op(OP_CASTORE)
+    c.iconst(0).op(OP_CALOAD).op(OP_ILOAD_1).op(OP_IADD).op(OP_ISTORE_1)
+    # short[16]
+    c.iconst(16).u1(OP_NEWARRAY, T_SHORT).op(OP_DUP).iconst(0).op(OP_ILOAD_2).op(OP_SASTORE)
+    c.iconst(0).op(OP_SALOAD).op(OP_POP)
+    # long[8]
+    c.iconst(8).u1(OP_NEWARRAY, T_LONG).op(OP_DUP).iconst(0).op(OP_ILOAD_2).op(OP_I2L).op(OP_LASTORE)
+    c.iconst(0).op(OP_LALOAD).op(OP_POP2)
+    c.iinc(2, 1)
+    c.branch(OP_GOTO, "loop")
+    c.label("done")
+    c.op(OP_ILOAD_1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "primArraysGcStress", "(I)I", 6, 3, c)
+
+    # copyOfGcStress(I)I -> src is ONLY on operand stack across Arrays.copyOf allocation
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_1)   # sum = 0
+    c.iconst(1).op(OP_ISTORE_2)   # i = 1
+    c.label("loop")
+    c.op(OP_ILOAD_2).op(OP_ILOAD_0).branch(OP_IF_ICMPGT, "done")
+    c.iconst(6).u1(OP_NEWARRAY, T_INT)
+    c.op(OP_DUP).iconst(0).op(OP_ILOAD_2).op(OP_IASTORE)
+    c.iconst(12)
+    c.invokestatic("java/util/Arrays", "copyOf", "([II)[I")
+    c.iconst(0).op(OP_IALOAD)
+    c.op(OP_ILOAD_1).op(OP_IADD).op(OP_ISTORE_1)
+    c.iinc(2, 1)
+    c.branch(OP_GOTO, "loop")
+    c.label("done")
+    c.op(OP_ILOAD_1).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "copyOfGcStress", "(I)I", 6, 3, c)
+
+    return cb.build()
+
+
+def build_wave6_malformed_ops() -> bytes:
+    """Malformed bytecode & ambient denial checks for Wave 6."""
+    cb = ClassBuilder("Wave6BadOps")
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).iconst(0).op(OP_CALOAD).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "caloadOnIntArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_CHAR).iconst(0).op(OP_SALOAD).op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "saloadOnCharArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).iconst(0).op(OP_LALOAD).op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "laloadOnIntArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_SHORT).iconst(0).iconst(1).op(OP_CASTORE).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "castoreOnShortArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).iconst(0).iconst(1).op(OP_SASTORE).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "sastoreOnLongArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_LONG).iconst(0).iconst(1).op(OP_LASTORE).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "lastoreWithInt", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BYTE).iconst(4)
+    c.invokestatic("java/util/Arrays", "copyOf", "([II)[I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "copyOfIntOnByteArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BOOLEAN).iconst(4)
+    c.invokestatic("java/util/Arrays", "copyOf", "([BI)[B").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "copyOfByteOnBoolArray", "()V", 4, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_BOOLEAN).iconst(1)
+    c.invokestatic("java/util/Arrays", "fill", "([BI)V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "fillByteOnBoolArray", "()V", 4, 0, c)
+
+    # Verify java/lang/System.arraycopy remains strictly denied with SecurityException
+    c = CodeBuilder(cb)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).iconst(0)
+    c.iconst(2).u1(OP_NEWARRAY, T_INT).iconst(0).iconst(2)
+    c.invokestatic("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V")
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "systemArraycopyDenied", "()V", 6, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -2518,6 +3006,8 @@ def main() -> int:
         "Wave4BadOps": build_wave4_malformed_ops(),
         "Wave5Test": build_wave5_test(),
         "Wave5BadOps": build_wave5_malformed_ops(),
+        "Wave6Test": build_wave6_test(),
+        "Wave6BadOps": build_wave6_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }

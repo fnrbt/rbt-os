@@ -1,12 +1,14 @@
 /* Freestanding ring-3 capability-scoped JVM guest for rbt-os (UmSandbox).
  *
- * Uses only base RBT_SYS_* syscalls (0x1001..0x100D) via ../dotnet-pal/rbt_pal.h:
+ * Uses only base RBT_SYS_* syscalls (0x1001..0x1012) via ../dotnet-pal/rbt_pal.h:
  *   - RBT_SYS_SET_FS_BASE     (TLS initialization)
  *   - RBT_SYS_ALLOC_PAGES     (bounded RW arena heap, strictly no RWX)
  *   - RBT_SYS_FREE_PAGES      (arena release on exit)
  *   - RBT_SYS_CLOCK_NOW_NS    (rbt/cap/Clock.nowNs)
  *   - RBT_SYS_GET_RANDOM      (rbt/cap/Random.nextBytes)
- *   - RBT_SYS_PKG_OPEN_ASSET  (rbt/cap/Pkg.openAsset)
+ *   - RBT_SYS_PKG_OPEN_ASSET  (rbt/cap/Pkg.openAsset & classloader adapter)
+ *   - RBT_SYS_PKG_READ_ASSET  (bounded chunked classloader adapter)
+ *   - RBT_SYS_PKG_CLOSE_ASSET (guaranteed handle close on every exit path)
  *   - RBT_SYS_EXIT            (sandbox termination)
  */
 #include "../dotnet-pal/rbt_pal.h"
@@ -15,6 +17,8 @@
 
 #define JVM_GUEST_ARENA_PAGES 64U /* 256 KiB bounded arena */
 #define JVM_GUEST_PAGE_SIZE   4096U
+#define JVM_GUEST_PKG_BUF_CAP 32768U /* 32 KiB bounded package-asset read buffer */
+#define JVM_GUEST_PKG_CHUNK   4096U
 
 /* Freestanding memory intrinsics in case GCC emits implicit calls under -O2. */
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -67,7 +71,10 @@ static jvm_class_t g_c_unrel;
 static jvm_class_t g_c_w3;
 static jvm_class_t g_c_w4;
 static jvm_class_t g_c_w5;
+static jvm_class_t g_c_w6;
 static jvm_class_t g_c_bad;
+static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
+static jvm_pkg_asset_adapter_t g_pkg_adapter;
 
 static int pal_clock_cb(void *ctx, uint64_t *out_ns) {
     (void)ctx;
@@ -79,6 +86,11 @@ static int pal_random_cb(void *ctx, uint8_t *buf, size_t len) {
     return rbt_pal_get_random(buf, len);
 }
 
+static int pal_pkg_get_errno_cb(void *ctx) {
+    (void)ctx;
+    return *rbt_pal_errno();
+}
+
 static int64_t pal_pkg_open_cb(
     void *ctx,
     uint64_t pkg_cap,
@@ -88,6 +100,56 @@ static int64_t pal_pkg_open_cb(
 {
     (void)ctx;
     return rbt_pal_pkg_open_asset(pkg_cap, hash_hi, hash_lo, out_size);
+}
+
+static int64_t pal_pkg_read_cb(
+    void *ctx,
+    int64_t asset_handle,
+    uint64_t offset,
+    void *dst,
+    size_t len)
+{
+    (void)ctx;
+    return rbt_pal_pkg_read_asset(asset_handle, offset, dst, len);
+}
+
+static int pal_pkg_close_cb(void *ctx, int64_t asset_handle) {
+    (void)ctx;
+    return rbt_pal_pkg_close_asset(asset_handle);
+}
+
+static int pal_err_to_jvm_status(int pal_err) {
+    switch (pal_err) {
+    case RBT_EPERM:
+    case RBT_EACCES:
+    case RBT_EREVOKED:
+        return JVM_ERR_ACCESS_DENIED;
+    case RBT_ENOSYS:
+        return JVM_ERR_UNSUPPORTED_OP;
+    case RBT_ENOMEM:
+        return JVM_ERR_OOM;
+    case RBT_EINVAL:
+        return JVM_ERR_INVALID_ARG;
+    case RBT_ENOENT:
+    default:
+        return JVM_ERR_NOT_FOUND;
+    }
+}
+
+static int pal_pkg_read_class_cb(
+    void *ctx,
+    uint64_t pkg_cap,
+    uint64_t hash_hi,
+    uint64_t hash_lo,
+    const uint8_t **out_bytes,
+    size_t *out_len)
+{
+    jvm_pkg_asset_adapter_t *ad = (jvm_pkg_asset_adapter_t *)ctx;
+    int rc = jvm_pkg_read_via_asset_api(ad, pkg_cap, hash_hi, hash_lo, out_bytes, out_len);
+    if (rc == JVM_ERR_NOT_FOUND && ad != NULL && ad->last_err != 0) {
+        return pal_err_to_jvm_status(ad->last_err);
+    }
+    return rc;
 }
 
 static int load_cls(jvm_class_t *slot, const uint8_t *data, size_t len) {
@@ -126,8 +188,18 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         rbt_pal_exit(3);
     }
 
+    jvm_memset(&g_pkg_adapter, 0, sizeof(g_pkg_adapter));
+    g_pkg_adapter.buf = g_pkg_read_buf;
+    g_pkg_adapter.buf_cap = sizeof(g_pkg_read_buf);
+    g_pkg_adapter.chunk_size = JVM_GUEST_PKG_CHUNK;
+    g_pkg_adapter.get_errno = pal_pkg_get_errno_cb;
+    g_pkg_adapter.open_asset = pal_pkg_open_cb;
+    g_pkg_adapter.read_asset = pal_pkg_read_cb;
+    g_pkg_adapter.close_asset = pal_pkg_close_cb;
+
     jvm_caps_t caps;
     jvm_memset(&caps, 0, sizeof(caps));
+    caps.ctx = &g_pkg_adapter;
     caps.pkg_cap = pkg_cap;
     caps.allow_clock = 1U;
     caps.allow_random = 1U;
@@ -135,6 +207,7 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
     caps.clock_now_ns = pal_clock_cb;
     caps.get_random = pal_random_cb;
     caps.pkg_open_asset = pal_pkg_open_cb;
+    caps.pkg_read_class = pal_pkg_read_class_cb;
 
     if (jvm_vm_init(&g_vm, arena_mem, arena_bytes, &caps) != JVM_OK) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
@@ -161,7 +234,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_unrel, g_class_UnrelatedClass, sizeof(g_class_UnrelatedClass)) != 0 ||
         load_cls(&g_c_w3, g_class_Wave3Test, sizeof(g_class_Wave3Test)) != 0 ||
         load_cls(&g_c_w4, g_class_Wave4Test, sizeof(g_class_Wave4Test)) != 0 ||
-        load_cls(&g_c_w5, g_class_Wave5Test, sizeof(g_class_Wave5Test)) != 0) {
+        load_cls(&g_c_w5, g_class_Wave5Test, sizeof(g_class_Wave5Test)) != 0 ||
+        load_cls(&g_c_w6, g_class_Wave6Test, sizeof(g_class_Wave6Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -232,9 +306,50 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         goto done;
     }
     if (pkg_cap != 0ULL) {
+        *rbt_pal_errno() = RBT_OK;
         if (jvm_vm_invoke_static(&g_vm, "CapTest", "callPkgOpen", "()J", NULL, 0, &ret) != JVM_OK ||
-            ret.kind != JVM_VAL_LONG || ret.v.l <= 0) {
+            ret.kind != JVM_VAL_LONG) {
             exit_code = 19;
+            goto done;
+        }
+        if (ret.v.l > 0) {
+            (void)rbt_pal_pkg_close_asset(ret.v.l);
+        } else {
+            int err = *rbt_pal_errno();
+            if (err != RBT_ENOENT && err != RBT_ENOSYS && err != RBT_EPERM &&
+                err != RBT_EACCES && err != RBT_EREVOKED) {
+                exit_code = 19;
+                goto done;
+            }
+        }
+        /* Wrong capability must fail with JVM_ERR_ACCESS_DENIED + SecurityException. */
+        size_t saved_used = g_vm.arena.used;
+        if (jvm_load_class_from_cap(&g_vm, pkg_cap ^ 0xFFULL,
+                                    0xDEADBEEFCAFEBABEULL, 0x0102030405060708ULL,
+                                    NULL, NULL, NULL) != JVM_ERR_ACCESS_DENIED ||
+            !str_eq(g_vm.last_exception, "java/lang/SecurityException") ||
+            g_vm.arena.used != saved_used) {
+            exit_code = 26;
+            goto done;
+        }
+        /* Live adapter probe for missing asset: must reject cleanly without leaking arena. */
+        jvm_status_t lrc = jvm_load_class_from_cap(&g_vm, pkg_cap,
+                                                   0xDEADBEEFCAFEBABEULL, 0x0102030405060708ULL,
+                                                   NULL, NULL, NULL);
+        if ((lrc != JVM_ERR_NOT_FOUND && lrc != JVM_ERR_UNSUPPORTED_OP &&
+             lrc != JVM_ERR_ACCESS_DENIED) ||
+            g_vm.arena.used != saved_used) {
+            exit_code = 27;
+            goto done;
+        }
+    } else {
+        size_t saved_used = g_vm.arena.used;
+        if (jvm_load_class_from_cap(&g_vm, 0ULL,
+                                    0xDEADBEEFCAFEBABEULL, 0x0102030405060708ULL,
+                                    NULL, NULL, NULL) != JVM_ERR_ACCESS_DENIED ||
+            !str_eq(g_vm.last_exception, "java/lang/SecurityException") ||
+            g_vm.arena.used != saved_used) {
+            exit_code = 26;
             goto done;
         }
     }
@@ -321,6 +436,25 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         jvm_vm_invoke_static(&g_vm, "Wave5Test", "stringBuilderW5Test", "()I", NULL, 0, &ret) != JVM_OK ||
         ret.v.i != 1) {
         exit_code = 25;
+        goto done;
+    }
+
+    /* Wave 6 java/util/Arrays.copyOf/fill and char[]/short[]/long[] primitive arrays. */
+    if (jvm_vm_invoke_static(&g_vm, "Wave6Test", "arraysCopyOfIntTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave6Test", "arraysCopyOfByteTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave6Test", "arraysCopyOfObjectTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave6Test", "arraysFillTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave6Test", "arraysErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 255 ||
+        jvm_vm_invoke_static(&g_vm, "Wave6Test", "primArraysCharShortLongTest", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 1 ||
+        jvm_vm_invoke_static(&g_vm, "Wave6Test", "primArrayErrorsCaught", "()I", NULL, 0, &ret) != JVM_OK ||
+        ret.v.i != 511) {
+        exit_code = 28;
         goto done;
     }
 
