@@ -259,6 +259,10 @@ let private hdaWaitGctl (d: HdaState) (want: int) =
         i <- i + 1
     if not (isOnes32 v) && (v &&& 1) = want then 1 else 0
 
+// Pure HDA STATESTS mask (bits 14:0 = SDI[14:0]); 0 when link reset failed or disconnected.
+let hdaStatestsMask (raw: int) (resetOk: bool) : int =
+    if not resetOk || raw = 0xFFFF || isOnes32 raw then 0 else raw &&& 0x7FFF
+
 // Link reset, then out of reset; codecs announce themselves in STATESTS
 let private hdaResetLink (d: HdaState) () =
     let gctl0 = hdaR32 d hdaGctl
@@ -273,10 +277,13 @@ let private hdaResetLink (d: HdaState) () =
         else
             hdaW32 d hdaGctl (gctl1 ||| 1)
             let b = hdaWaitGctl d 1
-            syncUntil Never (deadlineInUs 1000L<us>) |> ignore                  // >= 521 us for codecs to request an address
-            let st = hdaR16 d hdaStatests
-            d.CodecMask <- if st = 0xFFFF then 0 else st
-            a &&& b
+            if b = 0 then
+                d.CodecMask <- 0
+                0
+            else
+                syncUntil Never (deadlineInUs 1000L<us>) |> ignore                  // >= 521 us for codecs to request an address
+                d.CodecMask <- hdaStatestsMask (hdaR16 d hdaStatests) true
+                a &&& b
 
 // Pure HDA CORBRP.RST wait check (bit 15): 0xFFFF = disconnected.
 let hdaCorbRstOk (rp: int) (wantSet: bool) : bool =
@@ -1092,10 +1099,15 @@ let private stTrack (d: HdaState) (s: int) =
 let private stService (d: HdaState) (s: int) =
     if (tg d (564 + s)) = 1 then
         let st = regRd8 (stBase d s) sdSts
-        if st <> 0xFF then
-            if st &&& 0x08 <> 0 then ts d (554 + s) ((tg d (554 + s)) + 1)
-            regWr8 (stBase d s) sdSts (st &&& 0x1C)
-            stTrack d s
+        if st = 0xFF then
+            let draining = s = 0 && tg d 566 = 1
+            ts d (566 + s) 0
+            stStop d s |> ignore
+            if draining then pcmAck d.Client.Ack -19
+        else
+        if st &&& 0x08 <> 0 then ts d (554 + s) ((tg d (554 + s)) + 1)
+        regWr8 (stBase d s) sdSts (st &&& 0x1C)
+        stTrack d s
         // every period the DMA has finished with since last time
         let moved = tgL d (570 + s)
         let done_ = moved / int64 audPeriodBytes
@@ -1275,8 +1287,16 @@ let private hdaInit (d: HdaState) () =
     else
     d.Iss <- (gcap >>> 8) &&& 0xF
     d.Oss <- (gcap >>> 12) &&& 0xF
-    d.Corb <- dmaPages 1<pages>
-    d.PosBuf <- dmaPages 1<pages>
+    let corb = dmaPagesTry 1<pages>
+    let posBuf = dmaPagesTry 1<pages>
+    if not (dmaBufValid corb && dmaBufValid posBuf) then
+        dmaFree corb
+        dmaFree posBuf
+        putS "[HDA] FAIL: DMA buffer allocation failed\n"
+        0
+    else
+    d.Corb <- corb
+    d.PosBuf <- posBuf
     if hdaResetLink d () = 0 then
         putS "[HDA] FAIL: controller did not leave reset\n"
         dmaFree d.Corb

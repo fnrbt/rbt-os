@@ -827,6 +827,15 @@ let private usbCeEventSlot (hc: Controller) (i: int) =
 let private usbCeRing (hc: Controller) (slot: int) (dci: int) =
     xhciTrGet hc (slot * 32 + dci) 0 * 1<dmabuf>
 
+// Pure transfer-event TRB pointer offset check for a class endpoint ring.
+// Returns the TRB index (0..ringSize-2), or -1 if invalid/unaligned/out-of-range.
+let xhciClsEventTrbIdx (ringValid: bool) (ringBase: int64) (evtPtr: int64) (ringSize: int) : int =
+    if not ringValid || ringBase <= 0L || ringSize <= 1 || evtPtr < ringBase then -1
+    else
+        let pos = evtPtr - ringBase
+        if pos >= int64 ((ringSize - 1) * 16) || (pos &&& 15L) <> 0L then -1
+        else int (pos >>> 4)
+
 let private usbClsTransferEvent (hc: Controller) () =
     if trbType hc.xEvtControl <> TRB_TRANSFER_EVENT || kIsNull hc.usbCeTable then false
     else
@@ -841,13 +850,14 @@ let private usbClsTransferEvent (hc: Controller) () =
             // This driver doesn't use Event Data TRBs.
             if cc <> 14 && cc <> 15 && (cc < 26 || cc > 28) && (hc.xEvtControl &&& 4) = 0 then
                 let ring = usbCeRing hc slot dci
-                let pos = ((int64 hc.xEvtParamHi <<< 32) ||| (int64 hc.xEvtParamLo &&& 0xFFFFFFFFL)) - dmaRaw (dmaBufDma ring)
-                if pos >= 0L && pos < int64 ((USB_CLS_RING_SIZE - 1) * 16) && pos % 16L = 0L then
+                let evtPtr = (int64 hc.xEvtParamHi <<< 32) ||| (int64 hc.xEvtParamLo &&& 0xFFFFFFFFL)
+                let trbIdx = xhciClsEventTrbIdx (dmaBufValid ring) (if dmaBufValid ring then dmaRaw (dmaBufDma ring) else 0L) evtPtr USB_CLS_RING_SIZE
+                if trbIdx >= 0 then
                     // At most one event per submitted TRB. The endpoint/ring
                     // limits (32 * 254 TRBs) are below this staging capacity.
                     let tail = kRd32 hc.usbCeTable 4<bytes>
                     let ev = usbCeEventSlot hc tail
-                    kWr32 ev 0<bytes> ((key <<< 8) ||| int (pos / 16L))
+                    kWr32 ev 0<bytes> ((key <<< 8) ||| trbIdx)
                     kWr32 ev 4<bytes> hc.xEvtStatus
                     kWr32 hc.usbCeTable 4<bytes> ((tail + 1) &&& (usbCeEventCapacity - 1))
             true
@@ -1028,6 +1038,8 @@ let private xhciReset (hc: Controller) =
 
 let private xhciRun (hc: Controller) =
     let op = hc.xhciOpBase
+    if isOnes32 (regRd32 op 0<regoff>) then false
+    else
     kZero (dmaBufK hc.xhciDcbaap) pageBytes
     kZero (dmaBufK hc.xhciCmdRing) pageBytes
     kZero (dmaBufK hc.xhciEvtRing) (EVT_RING_SIZE * 16<bytes>)
@@ -1423,7 +1435,8 @@ let private usbClsCompleteEvent (hc: Controller) (key: int) (trb: int) (status: 
         let resid = status &&& 0xFFFFFF
         let ring = usbCeRing hc (key / 32) (key &&& 31)
         let head = kRd32 q 4<bytes>
-        if op = 14L || op = 17L then
+        if not (dmaBufValid ring) then ()
+        elif op = 14L || op = 17L then
             if trb = head then usbClsIsoTd e q p ring cc resid
         else
             let mutable i = head
@@ -1638,6 +1651,9 @@ let private usbClsEpReady (hc: Controller) (slot: int) (dci: int) =
     else
         let epCtx = usbClsEpContext hc slot dci
         if kIsNull epCtx then 19
+        elif not (dmaBufValid (usbCeRing hc slot dci)) then
+            xhciFailSlot hc slot
+            XHCI_CC_GONE
         else
             let ep = kStruct<XhciEpCtx> epCtx
             let key = slot * 32 + dci
