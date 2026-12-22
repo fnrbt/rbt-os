@@ -94,37 +94,76 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let copySubwindow (view: VmView) (buf: uint32[]) p =
         let dw i = buf.[p + i]
         let shift = int (dw 0 >>> 29)
-        let x v = int (v &&& 0x3FFFu)
-        let y v = int ((v >>> 16) &&& 0x3FFFu)
-        let z v = int (v &&& 0x7FFu)
+        let x v = uint64 (v &&& 0x3FFFu)
+        let y v = uint64 ((v >>> 16) &&& 0x3FFFu)
+        let z v = uint64 (v &&& 0x7FFu)
+        let addOk (a: uint64) (b: uint64) = a <= UInt64.MaxValue - b
         let surface i =
             let xy, zp = dw (i + 2), dw (i + 3)
+            let baseAddr = mc (dw i) (dw (i + 1))
             let pitch = (uint64 (zp >>> 13) + 1UL) <<< shift
             let slice = (uint64 (dw (i + 4) &&& 0xFFFFFFFu) + 1UL) <<< shift
-            let origin = mc (dw i) (dw (i + 1)) + (uint64 (x xy) <<< shift)
-                         + uint64 (y xy) * pitch + uint64 (z zp) * slice
-            struct (origin, pitch, slice)
-        let struct (src, srcPitch, srcSlice) = surface 1
-        let struct (dst, dstPitch, dstSlice) = surface 6
-        let rowBytes = (x (dw 11) + 1) <<< shift
-        let height, depth = y (dw 11) + 1, z (dw 12) + 1
-        let mutable layer = 0
-        let mutable err : (string * uint64) option = None
-        while err.IsNone && layer < depth do
-            let srcBase = src + uint64 layer * srcSlice
-            let dstBase = dst + uint64 layer * dstSlice
-            let mutable row = 0
-            while err.IsNone && row < height do
-                match copyBytes view (srcBase + uint64 row * srcPitch) (dstBase + uint64 row * dstPitch) rowBytes false 0UL with
-                | Ok () -> ()
-                | Error e -> err <- Some e
-                row <- row + 1
-            layer <- layer + 1
-        match err with
-        | None -> ()
-        | Some (op, va) ->
+            let xOff = x xy <<< shift
+            let yVal = y xy
+            let zVal = z zp
+            if pitch > 0UL && yVal > UInt64.MaxValue / pitch then None
+            elif slice > 0UL && zVal > UInt64.MaxValue / slice then None
+            else
+                let yOff = yVal * pitch
+                let zOff = zVal * slice
+                if not (addOk baseAddr xOff) then None
+                else
+                    let o1 = baseAddr + xOff
+                    if not (addOk o1 yOff) then None
+                    else
+                        let o2 = o1 + yOff
+                        if not (addOk o2 zOff) then None
+                        else Some struct (o2 + zOff, pitch, slice)
+        let rangeOk (origin: uint64) (pitch: uint64) (slice: uint64) (depth: int) (height: int) (rowSpan: uint64) =
+            let maxLayer = uint64 (depth - 1)
+            let maxRow = uint64 (height - 1)
+            if (slice > 0UL && maxLayer > UInt64.MaxValue / slice) ||
+               (pitch > 0UL && maxRow > UInt64.MaxValue / pitch) then false
+            else
+                let layerSpan = maxLayer * slice
+                let rowStepSpan = maxRow * pitch
+                if not (addOk origin layerSpan) then false
+                else
+                    let o1 = origin + layerSpan
+                    if not (addOk o1 rowStepSpan) then false
+                    else addOk (o1 + rowStepSpan) rowSpan
+        match surface 1, surface 6 with
+        | Some struct (src, srcPitch, srcSlice), Some struct (dst, dstPitch, dstSlice) ->
+            let rowBytes = int ((x (dw 11) + 1UL) <<< shift)
+            let rowSpan = if rowBytes > 0 then uint64 (rowBytes - 1) else 0UL
+            let height, depth = int (y (dw 11) + 1UL), int (z (dw 12) + 1UL)
+            let srcOk = rangeOk src srcPitch srcSlice depth height rowSpan
+            let dstOk = rangeOk dst dstPitch dstSlice depth height rowSpan
+            if not srcOk || not dstOk then
+                let badVa = if not srcOk then src else dst
+                faulted <- true
+                ctx.Lint("sdma_copy_fault", $"{view.Vmid}:subwin_overflow", $"SDMA0: subwindow copy address overflow at 0x{badVa:x} (vmid {view.Vmid})")
+            else
+                let mutable layer = 0
+                let mutable err : (string * uint64) option = None
+                while err.IsNone && layer < depth do
+                    let srcBase = src + uint64 layer * srcSlice
+                    let dstBase = dst + uint64 layer * dstSlice
+                    let mutable row = 0
+                    while err.IsNone && row < height do
+                        match copyBytes view (srcBase + uint64 row * srcPitch) (dstBase + uint64 row * dstPitch) rowBytes false 0UL with
+                        | Ok () -> ()
+                        | Error e -> err <- Some e
+                        row <- row + 1
+                    layer <- layer + 1
+                match err with
+                | None -> ()
+                | Some (op, va) ->
+                    faulted <- true
+                    ctx.Lint("sdma_copy_fault", $"{view.Vmid}:subwin_{op}", $"SDMA0: subwindow copy {op} fault at 0x{va:x} (vmid {view.Vmid})")
+        | _ ->
             faulted <- true
-            ctx.Lint("sdma_copy_fault", $"{view.Vmid}:subwin_{op}", $"SDMA0: subwindow copy {op} fault at 0x{va:x} (vmid {view.Vmid})")
+            ctx.Lint("sdma_copy_fault", $"{view.Vmid}:subwin_overflow", $"SDMA0: subwindow copy address overflow (vmid {view.Vmid})")
 
     /// Execute one packet at buf.[p..]; `n` dwords are available.
     let exec (view: VmView) (buf: uint32[]) (p: int) (n: int) : SdmaStep =
@@ -175,11 +214,16 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 match need (4 + count) with
                 | Done len ->
                     let dst = mc (dw 1 &&& 0xFFFFFFFCu) (dw 2)
-                    let b = Array.zeroCreate<byte> (count * 4)
-                    Buffer.BlockCopy(buf, (p + 4) * 4, b, 0, count * 4)
-                    if not (view.WriteBytes(dst, b, 0, b.Length)) then
+                    let bytes = uint64 count * 4UL
+                    if dst > UInt64.MaxValue - (bytes - 1UL) then
                         faulted <- true
-                        ctx.Lint("sdma_write_fault", $"{view.Vmid}:write", $"SDMA0: WRITE_LINEAR write fault at 0x{dst:x} ({b.Length} B, vmid {view.Vmid})")
+                        ctx.Lint("sdma_write_fault", $"{view.Vmid}:overflow", $"SDMA0: WRITE_LINEAR address overflow at 0x{dst:x} ({bytes} B, vmid {view.Vmid})")
+                    else
+                        let b = Array.zeroCreate<byte> (count * 4)
+                        Buffer.BlockCopy(buf, (p + 4) * 4, b, 0, count * 4)
+                        if not (view.WriteBytes(dst, b, 0, b.Length)) then
+                            faulted <- true
+                            ctx.Lint("sdma_write_fault", $"{view.Vmid}:write", $"SDMA0: WRITE_LINEAR write fault at 0x{dst:x} ({b.Length} B, vmid {view.Vmid})")
                     Done len
                 | s -> s
         | 4u -> // INDIRECT
@@ -321,7 +365,10 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             | Done _ ->
                 if sub = 1u || sub = 2u then
                     let a = mc (dw 1 &&& 0xFFFFFFF8u) (dw 2)
-                    if not (tryWrite64 view a (uint64 (ctx.Clock.NowNs() / 10L))) then
+                    if a > UInt64.MaxValue - 7UL then
+                        faulted <- true
+                        ctx.Lint("sdma_timestamp_fault", $"{view.Vmid}:overflow", $"SDMA0: TIMESTAMP address overflow at 0x{a:x} (vmid {view.Vmid})")
+                    elif not (tryWrite64 view a (uint64 (ctx.Clock.NowNs() / 10L))) then
                         faulted <- true
                         ctx.Lint("sdma_timestamp_fault", $"{view.Vmid}", $"SDMA0: TIMESTAMP write fault at 0x{a:x} (vmid {view.Vmid})")
                 Done 3
@@ -415,23 +462,28 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     | Fault k -> p <- p + k; result <- Idle; stop <- true
                     | Indirect (a, sz, vmid, len) ->
                         p <- p + len
-                        if ibEnabled () then
-                            let b = Array.zeroCreate<byte> (sz * 4)
-                            if views.[vmid].ReadBytes(a, b, 0, b.Length) then
-                                let d = Array.zeroCreate<uint32> sz
-                                Buffer.BlockCopy(b, 0, d, 0, b.Length)
-                                ib <- Some (d, 0, vmid)
-                                let prevFault = faulted
-                                if not (runIb ()) then
-                                    result <- Waiting 2000L
-                                    stop <- true
-                                    nextRetry <- true
-                                elif not prevFault && faulted then
-                                    result <- Idle
-                                    stop <- true
-                            else
+                        if ibEnabled () && sz > 0 then
+                            let bytes = uint64 sz * 4UL
+                            if a > UInt64.MaxValue - (bytes - 1UL) then
                                 faulted <- true
-                                ctx.Lint("sdma_ib_fault", $"{vmid}", $"SDMA0: IB read fault at 0x{a:x} ({sz} dw, vmid {vmid})")
+                                ctx.Lint("sdma_ib_fault", $"{vmid}:overflow", $"SDMA0: IB address overflow at 0x{a:x} ({sz} dw, vmid {vmid})")
+                            else
+                                let b = Array.zeroCreate<byte> (sz * 4)
+                                if views.[vmid].ReadBytes(a, b, 0, b.Length) then
+                                    let d = Array.zeroCreate<uint32> sz
+                                    Buffer.BlockCopy(b, 0, d, 0, b.Length)
+                                    ib <- Some (d, 0, vmid)
+                                    let prevFault = faulted
+                                    if not (runIb ()) then
+                                        result <- Waiting 2000L
+                                        stop <- true
+                                        nextRetry <- true
+                                    elif not prevFault && faulted then
+                                        result <- Idle
+                                        stop <- true
+                                else
+                                    faulted <- true
+                                    ctx.Lint("sdma_ib_fault", $"{vmid}", $"SDMA0: IB read fault at 0x{a:x} ({sz} dw, vmid {vmid})")
                 retrying <- nextRetry
                 rptr <- (rptr + uint64 (p * 4)) % size
                 writeRptr ()
