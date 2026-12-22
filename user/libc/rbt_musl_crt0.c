@@ -51,6 +51,23 @@ __attribute__((weak)) void rbt_musl_ring3_bind(void) {
     }
     g_rbt_default_bound = 1;
 
+    /* First bind the PAL backend so calloc() inside rbt_posix_attach_stdio()
+     * and rbt_posix_mount_pal_vfs() can allocate pages via rbt_musl_syscall().
+     */
+    rbt_musl_bridge_cfg_t bcfg;
+    bcfg.posix = NULL;
+    bcfg.net = NULL;
+    bcfg.sig = NULL;
+    bcfg.pal = pal;
+    bcfg.mem = NULL;
+    bcfg.pid = 1;
+    bcfg.ppid = 0;
+    bcfg.tid = 1;
+    bcfg.uid = 1000U;
+    bcfg.gid = 1000U;
+    bcfg.umask = 022U;
+    rbt_musl_bridge_init(&bcfg);
+
     g_rbt_default_log.pal = pal;
     g_rbt_default_log.log_cap = RBT_PAL_LOG_CAP_DEFAULT;
 
@@ -82,18 +99,8 @@ __attribute__((weak)) void rbt_musl_ring3_bind(void) {
     scfg.auto_sigreturn = true;
     (void)rbt_posix_sig_init(&g_rbt_default_sig, &scfg);
 
-    rbt_musl_bridge_cfg_t bcfg;
     bcfg.posix = &g_rbt_default_posix;
-    bcfg.net = NULL;
     bcfg.sig = &g_rbt_default_sig;
-    bcfg.pal = pal;
-    bcfg.mem = NULL;
-    bcfg.pid = 1;
-    bcfg.ppid = 0;
-    bcfg.tid = 1;
-    bcfg.uid = 1000U;
-    bcfg.gid = 1000U;
-    bcfg.umask = 022U;
     rbt_musl_bridge_init(&bcfg);
 #endif
 }

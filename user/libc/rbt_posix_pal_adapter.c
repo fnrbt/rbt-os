@@ -340,7 +340,7 @@ static int pal_vfs_op_open(void *user, uint64_t vfs_cap, const char *rel_path,
         int64_t h = pal->vfs_open(pal->user, vfs_cap, rel_path, rel_len, RBT_VFS_RIGHT_READ);
         if (h < 0) {
             int err = rbt_pal_err_to_posix(read_pal_errno(pal));
-            if (err == EISDIR) {
+            if (err == EISDIR || err == EINVAL) {
                 *out_handle = -1;
                 *out_is_dir = 1U;
                 return 0;
