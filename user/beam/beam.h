@@ -664,6 +664,9 @@ typedef struct beam_vm {
     uint32_t a_keys;
     uint32_t a_values;
     uint32_t a_merge;
+    uint32_t a_merge_with;
+    uint32_t a_intersect;
+    uint32_t a_intersect_with;
     uint32_t a_to_list;
     uint32_t a_from_list;
     uint32_t a_from_keys;
@@ -700,6 +703,8 @@ typedef struct beam_vm {
     uint32_t a_usort;
     uint32_t a_keysort;
     uint32_t a_ukeysort;
+    uint32_t a_keymerge;
+    uint32_t a_ukeymerge;
     uint32_t a_flush;
     uint32_t a_info;
     uint32_t a_filtermap;
