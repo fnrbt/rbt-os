@@ -284,6 +284,86 @@ match Rtw89.readMacAddress st with
 | other -> check "efuse_invalid_mac_rejected" false (sprintf "got %A" other)
 dev.Mac.SetMacAddress customMac
 
+// 3b. RFE type, autoload status, bank select and packed-block decoding
+let expectErr (name: string) (want: Rtw89.Rtw89Error) (r: Rtw89.Rtw89Result<'T>) =
+    match r with
+    | Rtw89.Rtw89Err e -> checkEq name e want
+    | Rtw89.Rtw89Ok v -> check name false (sprintf "expected %A, got %A" want v)
+
+for rfe in [ 0x01uy; 0x21uy ] do
+    dev.Mac.ProvisionEfuse(Rtw89Regs.EFUSE_LOG_RFE_TYPE, [| rfe |])
+    let info = unwrapOk "readEfuseInfo" (Rtw89.readEfuseInfo st)
+    checkEq (sprintf "efuse_rfe_type_%02x" rfe) (info.RfeType, st.RfeType) (rfe, rfe)
+    checkEq (sprintf "efuse_mac_with_rfe_%02x" rfe) info.MacAddr customMac
+
+dev.Mac.SetEfuseAutoload false
+expectErr "efuse_autoload_failure_rejected" Rtw89.ErrEfuseAutoload (Rtw89.readEfuseInfo st)
+dev.Mac.SetEfuseAutoload true
+
+// The BT bank reads as erased, so this only works if the driver switches to WiFi,
+// and it must leave the register's other fields alone.
+dev.MmioWrite32(Rtw89Regs.R_AX_AUTOLOAD_CFG, 0x10000101u)
+checkEq "efuse_mac_after_bt_bank" (unwrapOk "readMacAddress_bt_bank" (Rtw89.readMacAddress st)) customMac
+checkEq "efuse_bank_switch_keeps_other_bits" (dev.MmioRead32 Rtw89Regs.R_AX_AUTOLOAD_CFG) 0x10000001u
+
+// A removed card reads all-ones, so the bank never reads back as WiFi.
+let removedBus = { st.Bus with Read32 = (fun _ -> 0xFFFFFFFFu); Read16 = (fun _ -> 0xFFFFus) }
+expectErr "efuse_removed_card_rejected" Rtw89.ErrEfuseBank (Rtw89.readPhysicalEfuse removedBus)
+
+// OTP that never becomes ready: the same device with B_AX_EF_RDY masked off.
+let notReadyBus =
+    { st.Bus with
+        Read32 = fun off ->
+            let v = st.Bus.Read32 off
+            if off = Rtw89.R_AX_EFUSE_CTRL then v &&& ~~~Rtw89.B_AX_EF_RDY else v }
+expectErr "efuse_not_ready_times_out" (Rtw89.ErrEfuseTimeout 0) (Rtw89.readPhysicalEfuse notReadyBus)
+
+/// A second device whose OTP can be damaged, with memory decoding enabled.
+let newEfuseDevice () =
+    let d = Rtw89Device(ram)
+    unwrapOk "efuse_dev_probe" (Rtw89.probePci (makePciOps d)) |> ignore
+    d, Rtw89.createState (makeBus d) (makeDmaOps ram)
+
+let readLogical (s: Rtw89.Rtw89State) =
+    match Rtw89.readPhysicalEfuse s.Bus with
+    | Rtw89.Rtw89Ok phy -> Rtw89.decodeEfuse phy
+    | Rtw89.Rtw89Err e -> Rtw89.Rtw89Err e
+
+/// Burns a physical OTP byte through R_AX_EFUSE_CTRL write mode.
+let burn (d: Rtw89Device) (addr: int) (v: byte) =
+    d.MmioWrite32(Rtw89Regs.R_AX_EFUSE_CTRL, 0x40000000u ||| (uint32 addr <<< 16) ||| uint32 v)
+
+let dense blocks = Array.init (blocks * 8) (fun i -> byte (i * 7 % 251))
+
+// Sparse words, including the last logical block.
+let sparseDev, sparseSt = newEfuseDevice ()
+sparseDev.Mac.ProvisionEfuse(0, Array.init 256 (fun i -> if (i / 2) % 3 = 0 then byte (i % 251) else 0xFFuy))
+sparseDev.Mac.ProvisionEfuse(1534, [| 0x12uy; 0x34uy |])
+checkEq "efuse_sparse_map_exact" (unwrapOk "sparse" (readLogical sparseSt)) sparseDev.Mac.LogicalEfuse
+
+// 120 full blocks (10 bytes each) plus the MAC block (8 bytes) fill OTP bytes 4..1211 exactly.
+let fullDev, fullSt = newEfuseDevice ()
+fullDev.Mac.ProvisionEfuse(0, dense 120)
+checkEq "efuse_full_otp_exact" (unwrapOk "full" (readLogical fullSt)) fullDev.Mac.LogicalEfuse
+
+// 119 full blocks, one 3-word block and the MAC block end at byte 1210. A header burned
+// there leaves no room for its data.
+let truncDev, truncSt = newEfuseDevice ()
+truncDev.Mac.ProvisionEfuse(0, dense 119)
+truncDev.Mac.ProvisionEfuse(119 * 8, [| 1uy; 2uy; 3uy; 4uy; 5uy; 6uy |])
+checkEq "efuse_near_full_exact" (unwrapOk "near_full" (readLogical truncSt)) truncDev.Mac.LogicalEfuse
+burn truncDev 1210 0x30uy
+burn truncDev 1211 0x0Euy
+expectErr "efuse_truncated_block_rejected" (Rtw89.ErrEfuseCorrupt 1212) (Rtw89.readEfuseInfo truncSt)
+
+// Block index 0xC0 is the first one past the 1536-byte logical map.
+let rangeDev, rangeSt = newEfuseDevice ()
+let imageEnd = 4 + (Rtw89Efuse.encode rangeDev.Mac.LogicalEfuse).Length
+burn rangeDev imageEnd 0x3Cuy
+burn rangeDev (imageEnd + 1) 0x0Euy
+expectErr "efuse_block_out_of_range_rejected" (Rtw89.ErrEfuseCorrupt (imageEnd + 2)) (Rtw89.readEfuseInfo rangeSt)
+check "efuse_failure_leaves_state_uncached" (not rangeSt.HasMacAddr && rangeSt.RfeType = 0xFFuy) "MAC/RFE cached from corrupt EFUSE"
+
 // 4. Ring initialization & interrupts
 initRings st
 let mask00 =

@@ -42,9 +42,6 @@ type Rtw89Mac() =
     // Physical OTP cells and the logical map they are provisioned from.
     let phyEfuse = Array.create<byte> Rtw89Regs.EFUSE_PHY_SPACE 0xFFuy
     let logEfuse = Array.create<byte> Rtw89Regs.EFUSE_LOG_SIZE 0xFFuy
-    // Flat identity map: model-only view read by os/rtw89.fs, not real OTP layout.
-    let efuseSize = 1024
-    let efuse = Array.create<byte> efuseSize 0xFFuy
     let bbRegs = Dictionary<uint32, uint32>()
     let rfRegs = Dictionary<int * int, uint32>()
     let macIndRegs = Dictionary<uint32, uint32>()
@@ -65,6 +62,7 @@ type Rtw89Mac() =
     let mutable cmacFuncEn = 0u
     let mutable efuseCtrl = Rtw89Regs.B_AX_EF_RDY
     let mutable efuseCtrl1 = 0u
+    let mutable efuseAutoloaded = true
     let mutable autoloadCfg = Rtw89Regs.B_AX_AUTOLOAD_OK
     let mutable macIndCtrl = 0u
     let mutable macIndData = 0u
@@ -96,8 +94,6 @@ type Rtw89Mac() =
 
     let setMac (macAddr: byte[]) =
         for i in 0 .. 5 do
-            efuse.[0x0A + i] <- macAddr.[i]
-            efuse.[0x10 + i] <- macAddr.[i]
             logEfuse.[Rtw89Regs.EFUSE_LOG_MAC_PCIE + i] <- macAddr.[i]
         programPhysicalEfuse ()
 
@@ -107,23 +103,7 @@ type Rtw89Mac() =
         Array.Fill(logEfuse, 0xFFuy)
         logEfuse.[Rtw89Regs.EFUSE_LOG_XTAL_K] <- 0x40uy   // mid-range crystal trim
         logEfuse.[Rtw89Regs.EFUSE_LOG_RFE_TYPE] <- 0x01uy // internal PA/LNA, 2 antennas
-        Array.Fill(efuse, 0xFFuy)
-        // RTL8852AE logical EEPROM header signature and identity.
-        efuse.[0x00] <- 0x29uy
-        efuse.[0x01] <- 0x81uy
-        // VID = 0x10EC, DID = 0x8852
-        Le.put16 efuse 0x02 (int Rtw89Regs.PCI_VENDOR_ID_REALTEK)
-        Le.put16 efuse 0x04 (int Rtw89Regs.PCI_DEVICE_ID_RTL8852AE)
-        // SVID = 0x10EC, SDID = 0x8852
-        Le.put16 efuse 0x06 (int Rtw89Regs.PCI_VENDOR_ID_REALTEK)
-        Le.put16 efuse 0x08 (int Rtw89Regs.PCI_DEVICE_ID_RTL8852AE)
-        // Permanent MAC address at offset 0x0A..0x0F (and mirrored at 0x10..0x15 for convenience),
-        // plus the physical OTP image.
         setMac macAddr
-        // Board/chip metadata.
-        efuse.[0x20] <- 0x52uy // 8852AE board tag
-        efuse.[0x21] <- 0xAEuy
-        efuse.[0x22] <- 0x02uy // 2T2R
 
     let updateState () =
         match state with
@@ -171,16 +151,20 @@ type Rtw89Mac() =
         if macAddr.Length <> 6 then invalidArg "macAddr" "MAC address must be 6 bytes"
         setMac macAddr
 
-    member _.GetMacAddress() = efuse.[0x0A .. 0x0F]
+    /// Copy of the logical map the physical OTP image is provisioned from.
+    member _.LogicalEfuse = Array.copy logEfuse
 
-    member _.ReadEfuseByte(addr: int) =
-        if addr < 0 || addr >= efuseSize then 0xFFuy else efuse.[addr]
+    member _.GetMacAddress() = Array.sub logEfuse Rtw89Regs.EFUSE_LOG_MAC_PCIE 6
 
-    member _.WriteEfuseByte(addr: int, value: byte) =
-        if addr >= 0 && addr < efuseSize then
-            efuse.[addr] <- value
+    /// Provisions logical EFUSE bytes and rebuilds the packed physical image.
+    member _.ProvisionEfuse(offset: int, data: byte[]) =
+        if offset < 0 || offset + data.Length > logEfuse.Length then
+            invalidArg "offset" "outside the logical EFUSE map"
+        Array.blit data 0 logEfuse offset data.Length
+        programPhysicalEfuse ()
 
-    member _.DumpEfuse() = Array.copy efuse
+    /// Sets whether the chip reports a successful EFUSE autoload (B_AX_AUTOLOAD_SUS).
+    member _.SetEfuseAutoload(ok: bool) = efuseAutoloaded <- ok
 
     member _.ReadBb(offset: uint32) =
         match bbRegs.TryGetValue offset with
@@ -231,7 +215,8 @@ type Rtw89Mac() =
         | Rtw89Regs.R_AX_SYS_ISO_CTRL -> Some sysIsoCtrl
         | Rtw89Regs.R_AX_SYS_FUNC_EN -> Some (uint32 sysFuncEn)
         | Rtw89Regs.R_AX_SYS_PW_CTRL -> Some sysPwCtrl
-        | Rtw89Regs.R_AX_SYS_CLK_CTRL -> Some (sysClkCtrl ||| (Rtw89Regs.B_AX_AUTOLOAD_SUS <<< 16))
+        | Rtw89Regs.R_AX_SYS_CLK_CTRL ->
+            Some (sysClkCtrl ||| (if efuseAutoloaded then Rtw89Regs.B_AX_AUTOLOAD_SUS <<< 16 else 0u))
         | Rtw89Regs.R_AX_SYS_STATUS1 ->
             let s =
                 match state with
@@ -322,17 +307,13 @@ type Rtw89Mac() =
             true
         | Rtw89Regs.R_AX_EFUSE_CTRL ->
             let mode = int ((value &&& Rtw89Regs.B_AX_EF_MODE_SEL_MASK) >>> Rtw89Regs.B_AX_EF_MODE_SEL_SHIFT)
-            let flat = (value &&& Rtw89Regs.B_AX_EF_FLAT_SEL_MASK) <> 0u
-            let addr =
-                if flat then int ((value &&& Rtw89Regs.B_AX_EF_ADDR_MASK) >>> Rtw89Regs.B_AX_EF_ADDR_SHIFT)
-                else int ((value &&& Rtw89Regs.B_AX_EF_PHY_ADDR_MASK) >>> Rtw89Regs.B_AX_EF_PHY_ADDR_SHIFT)
+            let addr = int ((value &&& Rtw89Regs.B_AX_EF_ADDR_MASK) >>> Rtw89Regs.B_AX_EF_ADDR_SHIFT)
             let data = byte (value &&& Rtw89Regs.B_AX_EF_DATA_MASK)
             match mode with
             | 0 ->
                 // Read mode: driver writes addr with B_AX_EF_RDY=0, hardware fills data & sets B_AX_EF_RDY=1.
                 let readVal =
-                    if flat then (if addr < efuseSize then efuse.[addr] else 0xFFuy)
-                    elif wifiBankSelected () then phyEfuse.[addr]
+                    if wifiBankSelected () then phyEfuse.[addr]
                     else 0xFFuy // BT bank is not programmed
                 efuseCtrl <-
                     (value &&& ~~~(Rtw89Regs.B_AX_EF_DATA_MASK ||| Rtw89Regs.B_AX_EF_RDY))
@@ -341,9 +322,7 @@ type Rtw89Mac() =
                     ||| Rtw89Regs.B_AX_EF_COMP_RESULT
             | 1 ->
                 // Write mode.
-                if flat then
-                    (if addr < efuseSize then efuse.[addr] <- data)
-                elif wifiBankSelected () then
+                if wifiBankSelected () then
                     phyEfuse.[addr] <- phyEfuse.[addr] &&& data // OTP bits only burn 1 -> 0
                 efuseCtrl <- value ||| Rtw89Regs.B_AX_EF_RDY ||| Rtw89Regs.B_AX_EF_COMP_RESULT
             | _ ->

@@ -91,14 +91,8 @@ module Rtw89Regs =
     let [<Literal>] B_AX_EF_MODE_SEL_SHIFT  = 30
     let [<Literal>] B_AX_EF_RDY             = 0x20000000u // BIT(29)
     let [<Literal>] B_AX_EF_COMP_RESULT     = 0x10000000u // BIT(28)
-    // Hardware encoding (reg.h B_AX_EF_ADDR_MASK): physical OTP byte address.
-    let [<Literal>] B_AX_EF_PHY_ADDR_MASK   = 0x07FF0000u // GENMASK(26, 16): 0..2047
-    let [<Literal>] B_AX_EF_PHY_ADDR_SHIFT  = 16
-    // Model-only encoding used by os/rtw89.fs: byte offset into a flat identity map.
-    // Selected only when bits [15:8] are non-zero, which rtw89 never writes on a read.
-    let [<Literal>] B_AX_EF_ADDR_MASK       = 0x0007FF00u // GENMASK(18, 8)
-    let [<Literal>] B_AX_EF_ADDR_SHIFT      = 8
-    let [<Literal>] B_AX_EF_FLAT_SEL_MASK   = 0x0000FF00u // GENMASK(15, 8)
+    let [<Literal>] B_AX_EF_ADDR_MASK       = 0x07FF0000u // GENMASK(26, 16): physical OTP byte, 0..2047
+    let [<Literal>] B_AX_EF_ADDR_SHIFT      = 16
     let [<Literal>] B_AX_EF_DATA_MASK       = 0x000000FFu // GENMASK(7, 0)
 
     // RTL8852A OTP geometry (rtw8852a_chip_info).

@@ -62,19 +62,30 @@ let B_AX_WCPU_EN            = 0x00000001u
 let B_AX_APB_WRAP_EN        = 0x00000008u
 let B_AX_PLATFORM_EN        = 0x00000080u
 
+// EFUSE autoload status (16-bit register)
+let R_AX_SYS_WL_EFUSE_CTRL  = 0x000Au
+let B_AX_AUTOLOAD_SUS       = 0x0020us
+
 // EFUSE indirect control
 let R_AX_EFUSE_CTRL         = 0x0030u
 let B_AX_EF_MODE_SEL_MASK   = 0xC0000000u
 let B_AX_EF_MODE_SEL_SHIFT  = 30
 let B_AX_EF_RDY             = 0x20000000u
 let B_AX_EF_COMP_RESULT     = 0x10000000u
-let B_AX_EF_ADDR_MASK       = 0x0007FF00u
-let B_AX_EF_ADDR_SHIFT      = 8
+let B_AX_EF_ADDR_MASK       = 0x07FF0000u // GENMASK(26, 16): physical OTP byte
+let B_AX_EF_ADDR_SHIFT      = 16
 let B_AX_EF_DATA_MASK       = 0x000000FFu
-let R_AX_AUTOLOAD_CFG       = 0x0038u
-let B_AX_AUTOLOAD_OK        = 0x00000001u
-let EFUSE_MAC_OFFSET        = 0x0A
-let EFUSE_POLL_LIMIT        = 64
+let R_AX_EFUSE_CTRL_1       = 0x0038u
+let B_AX_EF_CELL_SEL_MASK   = 0x00000300u // GENMASK(9, 8): 0=WiFi bank, 1=BT bank
+
+// RTL8852A OTP geometry (rtw8852a_chip_info) and logical offsets (struct rtw8852a_efuse)
+let EFUSE_PHY_SIZE          = 1216
+let EFUSE_LOG_SIZE          = 1536
+let EFUSE_SEC_CTRL_SIZE     = 4
+let EFUSE_LOG_RFE_TYPE      = 0x2CA
+let EFUSE_LOG_MAC_PCIE      = 0x400
+// Linux polls at 1 us intervals for up to 1 s. Each poll here is an uncached PCIe read.
+let EFUSE_POLL_LIMIT        = 1000000
 
 // WCPU firmware control
 let R_AX_WCPU_FW_CTRL       = 0x01E0u
@@ -255,6 +266,9 @@ type Rtw89Error =
     | ErrBadClass of uint32
     | ErrPowerTimeout of int
     | ErrEfuseTimeout of int
+    | ErrEfuseAutoload
+    | ErrEfuseBank
+    | ErrEfuseCorrupt of int // physical offset of the bad block data
     | ErrInvalidMac
     | ErrRingNotInit
     | ErrRingFull
@@ -269,6 +283,11 @@ type Rtw89Error =
 type Rtw89Result<'T> =
     | Rtw89Ok of 'T
     | Rtw89Err of Rtw89Error
+
+type Rtw89EfuseInfo = {
+    MacAddr: byte[]
+    RfeType: byte
+}
 
 type Rtw89C2hPacket = {
     Category: byte
@@ -296,6 +315,7 @@ type Rtw89State = {
     mutable PowerState: Rtw89PowerState
     mutable MacAddr: byte[]
     mutable HasMacAddr: bool
+    mutable RfeType: byte
     Ach0: Rtw89Ring
     Ch12: Rtw89Ring
     Rxq: Rtw89Ring
@@ -353,6 +373,7 @@ let createState (bus: Rtw89Bus) (dma: Rtw89DmaOps) : Rtw89State = {
     PowerState = PoweredOff
     MacAddr = Array.zeroCreate<byte> 6
     HasMacAddr = false
+    RfeType = 0xFFuy
     Ach0 = emptyRing ()
     Ch12 = emptyRing ()
     Rxq = emptyRing ()
@@ -503,9 +524,18 @@ let isPoweredOn (state: Rtw89State) : bool =
     powerStateCode state.PowerState >= 4
 
 // ============================================================================
-// EFUSE indirect read & MAC address extraction
+// Physical EFUSE read, block decode & MAC / RFE extraction (Linux rtw89 efuse.c)
 // ============================================================================
 
+/// Routes R_AX_EFUSE_CTRL accesses to the WiFi OTP bank (the BT core shares the port).
+let selectWifiEfuseBank (bus: Rtw89Bus) : bool =
+    let cur = bus.Read32 R_AX_EFUSE_CTRL_1
+    if (cur &&& B_AX_EF_CELL_SEL_MASK) = 0u then true
+    else
+        bus.Write32 R_AX_EFUSE_CTRL_1 (cur &&& ~~~B_AX_EF_CELL_SEL_MASK)
+        (bus.Read32 R_AX_EFUSE_CTRL_1 &&& B_AX_EF_CELL_SEL_MASK) = 0u
+
+/// Reads one physical OTP byte from the selected bank.
 let readEfuseByte (bus: Rtw89Bus) (addr: int) : Rtw89Result<byte> =
     let cmd = (uint32 (addr &&& 0x7FF) <<< B_AX_EF_ADDR_SHIFT) &&& B_AX_EF_ADDR_MASK
     bus.Write32 R_AX_EFUSE_CTRL cmd
@@ -551,18 +581,76 @@ let private isValidMac (mac: byte[]) : bool =
         let isMulticast = (mac.[0] &&& 0x01uy) <> 0uy
         not allZero && not allFf && not isMulticast
 
-/// Reads the 6-byte permanent MAC address from EFUSE offset 0x0A..0x0F.
-let readMacAddress (state: Rtw89State) : Rtw89Result<byte[]> =
-    match readEfuseBytes state.Bus EFUSE_MAC_OFFSET 6 with
+/// Dumps the WiFi bank's physical OTP image. Fails if the chip did not autoload it.
+let readPhysicalEfuse (bus: Rtw89Bus) : Rtw89Result<byte[]> =
+    if (bus.Read16 R_AX_SYS_WL_EFUSE_CTRL &&& B_AX_AUTOLOAD_SUS) = 0us then
+        Rtw89Err ErrEfuseAutoload
+    elif not (selectWifiEfuseBank bus) then
+        Rtw89Err ErrEfuseBank
+    else
+        readEfuseBytes bus 0 EFUSE_PHY_SIZE
+
+/// Expands a physical OTP image into the logical map; unprogrammed bytes are 0xFF.
+/// After the security-control bytes come packed blocks. Each has a 2-byte header
+/// (h1[3:0]:h2[7:4] = 8-byte block index, h2[3:0] = active-low word enables), then
+/// only the enabled 16-bit words. An erased header byte ends the image.
+/// AX chips have no 1-byte header form, unlike older Realtek parts.
+let decodeEfuse (phy: byte[]) : Rtw89Result<byte[]> =
+    if phy.Length <> EFUSE_PHY_SIZE then Rtw89Err (ErrInvalidLength phy.Length)
+    else
+        let limit = EFUSE_PHY_SIZE - EFUSE_SEC_CTRL_SIZE
+        let log = Array.zeroCreate<byte> EFUSE_LOG_SIZE
+        for i in 0 .. EFUSE_LOG_SIZE - 1 do
+            log.[i] <- 0xFFuy
+        let mutable p = EFUSE_SEC_CTRL_SIZE
+        let mutable fin = false
+        let mutable badAt = -1
+        while not fin && badAt < 0 && p < limit do
+            let h1 = int phy.[p]
+            let h2 = int phy.[p + 1]
+            if h1 = 0xFF || h2 = 0xFF then
+                fin <- true
+            else
+                let blk = ((h1 &&& 0x0F) <<< 4) ||| (h2 >>> 4)
+                p <- p + 2
+                for w in 0 .. 3 do
+                    if badAt < 0 && (h2 &&& (1 <<< w)) = 0 then
+                        let l = blk * 8 + w * 2
+                        if p + 2 > limit || l + 2 > EFUSE_LOG_SIZE then
+                            badAt <- p
+                        else
+                            log.[l] <- phy.[p]
+                            log.[l + 1] <- phy.[p + 1]
+                            p <- p + 2
+        if badAt >= 0 then Rtw89Err (ErrEfuseCorrupt badAt)
+        else Rtw89Ok log
+
+/// Reads and decodes the EFUSE, caching the permanent MAC address and RFE type.
+let readEfuseInfo (state: Rtw89State) : Rtw89Result<Rtw89EfuseInfo> =
+    match readPhysicalEfuse state.Bus with
     | Rtw89Err e -> Rtw89Err e
-    | Rtw89Ok mac ->
-        if not (isValidMac mac) then
-            Rtw89Err ErrInvalidMac
-        else
+    | Rtw89Ok phy ->
+        match decodeEfuse phy with
+        | Rtw89Err e -> Rtw89Err e
+        | Rtw89Ok log ->
+            let mac = Array.zeroCreate<byte> 6
             for i in 0 .. 5 do
-                state.MacAddr.[i] <- mac.[i]
-            state.HasMacAddr <- true
-            Rtw89Ok mac
+                mac.[i] <- log.[EFUSE_LOG_MAC_PCIE + i]
+            if not (isValidMac mac) then
+                Rtw89Err ErrInvalidMac
+            else
+                for i in 0 .. 5 do
+                    state.MacAddr.[i] <- mac.[i]
+                state.HasMacAddr <- true
+                state.RfeType <- log.[EFUSE_LOG_RFE_TYPE]
+                let info : Rtw89EfuseInfo = { MacAddr = mac; RfeType = state.RfeType }
+                Rtw89Ok info
+
+/// Reads the 6-byte permanent MAC address from EFUSE.
+let readMacAddress (state: Rtw89State) : Rtw89Result<byte[]> =
+    match readEfuseInfo state with
+    | Rtw89Err e -> Rtw89Err e
+    | Rtw89Ok info -> Rtw89Ok info.MacAddr
 
 // ============================================================================
 // Interrupt control helpers

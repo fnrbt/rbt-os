@@ -168,19 +168,6 @@ let private readRxPacket (mem: TestHostMem) (ringBaseBuf: uint64) (slot: int) =
     let payload = mem.ReadBytes(baseAddr + uint64 (Rtw89Regs.RTW89_RXBD_INFO_SIZE + Rtw89Regs.RTW89_RXD_SHORT_SIZE), pktLen)
     fs, ls, bdLen, pktType, payload
 
-let private efuseReadByte (dev: Rtw89Device) (addr: int) : uint32 * byte =
-    let cmd = uint32 (addr &&& 0x7FF) <<< Rtw89Regs.B_AX_EF_ADDR_SHIFT
-    dev.MmioWrite32(Rtw89Regs.R_AX_EFUSE_CTRL, cmd)
-    let res = dev.MmioRead32(Rtw89Regs.R_AX_EFUSE_CTRL)
-    res, byte (res &&& Rtw89Regs.B_AX_EF_DATA_MASK)
-
-let private efuseWriteByte (dev: Rtw89Device) (addr: int) (value: byte) =
-    let cmd =
-        (1u <<< Rtw89Regs.B_AX_EF_MODE_SEL_SHIFT)
-        ||| (uint32 (addr &&& 0x7FF) <<< Rtw89Regs.B_AX_EF_ADDR_SHIFT)
-        ||| uint32 value
-    dev.MmioWrite32(Rtw89Regs.R_AX_EFUSE_CTRL, cmd)
-
 let private downloadValidFirmware (mem: TestHostMem) (dev: Rtw89Device) (version: uint16) =
     let hdr, payload = makeSampleFirmware version 1u
     let mutable ch12Idx = 0
@@ -289,32 +276,7 @@ let testPowerOnSequence () =
     checkEq "mac: indirect MAC read/write" (dev.MmioRead32 Rtw89Regs.R_AX_MAC_IND_DATA) 0x12345678u
 
 // ---------------------------------------------------------------------------
-// 3. EFUSE MAC address read/write
-// ---------------------------------------------------------------------------
-let testEfuse () =
-    let _, dev = newSetup ()
-    checkEq "efuse: autoload ok" (dev.MmioRead32 Rtw89Regs.R_AX_AUTOLOAD_CFG &&& Rtw89Regs.B_AX_AUTOLOAD_OK) Rtw89Regs.B_AX_AUTOLOAD_OK
-
-    let r0, sig1 = efuseReadByte dev 0x01
-    check "efuse: RDY+COMP set on read" ((r0 &&& (Rtw89Regs.B_AX_EF_RDY ||| Rtw89Regs.B_AX_EF_COMP_RESULT)) = (Rtw89Regs.B_AX_EF_RDY ||| Rtw89Regs.B_AX_EF_COMP_RESULT)) $"ctrl=0x{r0:x8}"
-    checkEq "efuse: signature byte 0" (dev.Mac.ReadEfuseByte 0x00) 0x29uy
-    checkEq "efuse: signature byte 1" sig1 0x81uy
-
-    let mac = [| for i in 0 .. 5 -> snd (efuseReadByte dev (0x0A + i)) |]
-    checkEq "efuse: default MAC address" (Le.mac mac 0) "02:e0:4c:88:52:ae"
-
-    // Write & read back custom byte at offset 0x40.
-    efuseWriteByte dev 0x40 0xA7uy
-    let _, rb = efuseReadByte dev 0x40
-    checkEq "efuse: write/read back custom byte" rb 0xA7uy
-
-    // Update MAC address via API and verify EFUSE read sees it.
-    dev.Mac.SetMacAddress([| 0x02uy; 0x11uy; 0x22uy; 0x33uy; 0x44uy; 0x55uy |])
-    let mac2 = [| for i in 0 .. 5 -> snd (efuseReadByte dev (0x0A + i)) |]
-    checkEq "efuse: updated MAC address" (Le.mac mac2 0) "02:11:22:33:44:55"
-
-// ---------------------------------------------------------------------------
-// 3b. Physical EFUSE, accessed exactly as Linux rtw89 does (efuse.c)
+// 3. Physical EFUSE, accessed exactly as Linux rtw89 does (efuse.c)
 // ---------------------------------------------------------------------------
 let private barRead (dev: Rtw89Device) (off: uint64) (len: int) =
     let b = Array.zeroCreate<byte> 4
@@ -356,6 +318,9 @@ let private decodeLikeLinux (phy: byte[]) =
 let testPhysicalEfuse () =
     let _, dev = newSetup ()
     check "efuse phys: AUTOLOAD_SUS in 16-bit read of 0x000A" ((barRead dev 0x0AUL 2 &&& 0x20u) <> 0u) "BIT(5) clear"
+    dev.Mac.SetEfuseAutoload false
+    checkEq "efuse phys: failed autoload clears AUTOLOAD_SUS" (barRead dev 0x0AUL 2 &&& 0x20u) 0u
+    dev.Mac.SetEfuseAutoload true
     dev.MmioWrite32(0x0008u, 0x4000u)
     checkEq "efuse phys: SYS_CLK_CTRL stored, autoload status read-only" (dev.MmioRead32 0x0008u) 0x00204000u
 
@@ -368,6 +333,17 @@ let testPhysicalEfuse () =
         (log |> Array.indexed |> Array.filter (fun (i, b) -> b <> 0xFFuy && not (programmed.Contains i))) [||]
     check "efuse phys: phycap area is unprogrammed" (physDump dev 0x580 128 |> Array.forall ((=) 0xFFuy)) "phycap not erased"
 
+    // Bits [15:8] are not an address: every value there still reads physical byte 4.
+    let hdr = physDump dev 4 1
+    checkEq "efuse phys: only [26:16] select the byte"
+        [| for hi in 0u .. 0xFFu do
+            barWrite32 dev 0x30UL ((4u <<< 16) ||| (hi <<< 8))
+            byte (barRead dev 0x30UL 4) |]
+        (Array.create 256 hdr.[0])
+    dev.Mac.ProvisionEfuse(0x2CA, [| 0x21uy |])
+    checkEq "efuse phys: provisioned RFE type" (decodeLikeLinux (physDump dev 0 1216)).[0x2CA] 0x21uy
+    dev.Mac.ProvisionEfuse(0x2CA, [| 1uy |])
+
     // MACs with erased bytes/words exercise word enables and re-provisioning.
     for mac, text in
         [ [| 0x02uy; 0x11uy; 0x22uy; 0x33uy; 0x44uy; 0x55uy |], "02:11:22:33:44:55"
@@ -375,6 +351,7 @@ let testPhysicalEfuse () =
         dev.Mac.SetMacAddress mac
         let l = decodeLikeLinux (physDump dev 0 1216)
         checkEq $"efuse phys: re-provisioned MAC {text}" (Le.mac l 0x400) text
+        checkEq $"efuse phys: GetMacAddress {text}" (Le.mac (dev.Mac.GetMacAddress()) 0) text
         checkEq $"efuse phys: RFE kept with MAC {text}" l.[0x2CA] 1uy
 
     // Encoder round trip over a dense-ish map including the highest logical block.
@@ -711,7 +688,6 @@ let testFaultAndResetRecovery () =
 let main _ =
     testPciProbe ()
     testPowerOnSequence ()
-    testEfuse ()
     testPhysicalEfuse ()
     testFwDownload ()
     testH2cC2hRoundTrip ()
