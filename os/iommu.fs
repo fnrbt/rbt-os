@@ -107,10 +107,18 @@ let ioRemoveTestIrte (d: IoDomain) =
     if kRd32 k ioIsAmd <> 0 then amdViRemoveTestIrte unit (ioDomainBdf k)
     else vtdRemoveTestIrte unit
 
-let ioInterruptFaultPending (d: IoDomain) = vtdIrFaultPending (kRdPtr (ioScopedIr d) ioUnit)
+let ioInterruptFaultPending (d: IoDomain) =
+    let k = ioScopedIr d
+    let unit = kRdPtr k ioUnit
+    if kRd32 k ioIsAmd <> 0 then amdViIrFaultPending unit
+    else vtdIrFaultPending unit
+
 let ioInterruptDenied (d: IoDomain) =
     let k = ioScopedIr d
-    vtdCheckIrDenied (kRdPtr k ioUnit) (ioDomainBdf k)
+    let unit = kRdPtr k ioUnit
+    let b = ioDomainBdf k
+    if kRd32 k ioIsAmd <> 0 then amdViCheckIrDenied unit b
+    else vtdCheckIrDenied unit b
 
 let private ioFlushK (k: KPtr) =
     let unit = kRdPtr k ioUnit

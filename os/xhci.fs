@@ -455,6 +455,23 @@ let trbType (ctrl: int) = (ctrl >>> 10) &&& 0x3F
 let trbSlotId (ctrl: int) = (ctrl >>> 24) &&& 0xFF
 let trbCompCode (st: int) = (st >>> 24) &&& 0xFF
 
+// Next usable TRB slot before the Link TRB at (size - 1).
+// Returns struct (nextIdx, wrapped) where wrapped = true means emit Link TRB at (size - 1) and flip cycle.
+let xhciNextTrb (idx: int) (size: int) : struct (int * bool) =
+    if size <= 1 || idx < 0 then struct (0, false)
+    elif idx + 1 >= size - 1 then struct (0, true)
+    else struct (idx + 1, false)
+
+// Next event-ring dequeue slot and expected cycle bit.
+let xhciNextEvt (idx: int) (cycle: int) (size: int) : struct (int * int) =
+    if size <= 0 || idx < 0 then struct (0, cycle &&& 1)
+    elif idx + 1 >= size then struct (0, (cycle &&& 1) ^^^ 1)
+    else struct (idx + 1, cycle &&& 1)
+
+// USBSTS fault/disconnect check: HSE (bit 2), HCE (bit 12), or all-ones disconnect.
+let xhciStatusFault (status: int) : bool =
+    isOnes32 status || (status &&& 0x1004) <> 0
+
 // --- Ring management ---
 let private xhciCmdPut (hc: Controller) (plo: int) (phi: int) (st: int) (ty: int) (flags: int) =
     let index = hc.cmdIndex
@@ -465,9 +482,9 @@ let private xhciCmdPut (hc: Controller) (plo: int) (phi: int) (st: int) (ty: int
     t.status <- st
     dmaWmb ()
     t.control <- phase ||| (ty <<< 10) ||| flags
-    let next = index + 1
-    if next = CMD_RING_SIZE - 1 then
-        let mutable lt = kStruct<Trb> (ringSlotK hc.xhciCmdRing 16<bytes> next)
+    let struct (next, wrapped) = xhciNextTrb index CMD_RING_SIZE
+    if wrapped then
+        let mutable lt = kStruct<Trb> (ringSlotK hc.xhciCmdRing 16<bytes> (CMD_RING_SIZE - 1))
         lt.paramLo <- dmaLo32 (dmaBufDma hc.xhciCmdRing)
         lt.paramHi <- dmaHi32 (dmaBufDma hc.xhciCmdRing)
         lt.status <- 0
@@ -501,9 +518,10 @@ let private xhciTrPutOwned (hc: Controller) (slot: int) (dci: int) (plo: int) (p
     // Write control last — cycle bit ownership transfer
     dmaWmb ()
     t.control <- (ctrl &&& ~~~1) ||| (if owned then cyc else cyc ^^^ 1)
-    let nextWi = wi + 1
-    if nextWi >= xhciTrRingSize hc idx - 1 then
-        let mutable lt = kStruct<Trb> (ringSlotK ring 16<bytes> nextWi)
+    let ringSize = xhciTrRingSize hc idx
+    let struct (nextWi, wrapped) = xhciNextTrb wi ringSize
+    if wrapped then
+        let mutable lt = kStruct<Trb> (ringSlotK ring 16<bytes> (ringSize - 1))
         lt.paramLo <- dmaLo32 (dmaBufDma ring)
         lt.paramHi <- dmaHi32 (dmaBufDma ring)
         lt.status <- 0
@@ -534,10 +552,9 @@ let private xhciPollEvent (hc: Controller) () =
     else 0
 
 let private xhciAckEvent (hc: Controller) () =
-    hc.xhciEvtIdx <- hc.xhciEvtIdx + 1
-    if hc.xhciEvtIdx >= EVT_RING_SIZE then
-        hc.xhciEvtIdx <- 0
-        hc.xhciEvtCycle <- hc.xhciEvtCycle ^^^ 1
+    let struct (nextIdx, nextCycle) = xhciNextEvt hc.xhciEvtIdx hc.xhciEvtCycle EVT_RING_SIZE
+    hc.xhciEvtIdx <- nextIdx
+    hc.xhciEvtCycle <- nextCycle
     let erdp = ringSlotDma hc.xhciEvtRing 16<bytes> hc.xhciEvtIdx
     regWrDmaFlagsHalves hc.xhciRtBase 0x38<regoff> erdp 0x8
 
@@ -855,13 +872,15 @@ let private xhciInit (hc: Controller) () =
     pciEnable (hc.bdf) true false true
     xhciBiosHandoff bar
 
-    let capLen = regRd32 bar 0<regoff> &&& 0xFF
+    let capLenWord = regRd32 bar 0<regoff>
+    let capLen = capLenWord &&& 0xFF
     let hcsParams1 = regRd32 bar 0x04<regoff>
     let hcsParams2 = regRd32 bar 0x08<regoff>
     let hccParams1 = regRd32 bar 0x10<regoff>
     let dbOff = regRd32 bar 0x14<regoff>
     let rtsOff = regRd32 bar 0x18<regoff>
-    if isOnes32 hcsParams1 || isOnes32 hcsParams2 || isOnes32 hccParams1 then
+    if isOnes32 capLenWord || isOnes32 hcsParams1 || isOnes32 hcsParams2 || isOnes32 hccParams1 ||
+       isOnes32 dbOff || isOnes32 rtsOff then
         failwith "xhci: controller disconnected"
 
     hc.xhciOpBase <- regSub bar (capLen * 1<regoff>)
@@ -1100,7 +1119,8 @@ let private usbCeFlush (hc: Controller) (key: int) (status: int) =
         while kRd32 e 8<bytes> > 0 do usbClsDone (usbCePop e) status
 
 let private usbCeNext (i: int) =
-    if i + 1 = USB_CLS_RING_SIZE - 1 then 0 else i + 1
+    let struct (next, _) = xhciNextTrb i USB_CLS_RING_SIZE
+    next
 
 let private usbCeTrbLength (ring: DmaBuf) (i: int) =
     kRd32 (ringSlotK ring 16<bytes> i) 8<bytes> &&& 0x1FFFF
@@ -2734,7 +2754,7 @@ let private xhciOwner (bdf, bar, classes, input, keyboard, mouse, requests, resu
                 endpointTrySend hc.controlResults result |> ignore
         if hc.mode = Running then
             let status = regRd32 hc.xhciOpBase 4<regoff>
-            if status &&& 0x1004 <> 0 then
+            if xhciStatusFault status then
                 hc.mode <- Unavailable
                 if xhciStop hc && xhciRebuild hc then hc.mode <- Running
             else

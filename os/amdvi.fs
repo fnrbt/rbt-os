@@ -64,6 +64,17 @@ let amdViCmdHasSpace (headBytes: int64) (nextIdx: int) (pending: int) (count: in
          k <- k + 1
      ok)
 
+let amdViEventOffsetValid (off: int64) : bool =
+    off >= 0L && off < 32768L && (off &&& 15L) = 0L
+
+// AMD IOMMU spec event code 0x8 = INVALID_DEVICE_REQUEST (used for IR faults
+// on hardware that logs them; QEMU does not log IR aborts in the event ring).
+let amdViEventIsIrFault (word: int64) : bool =
+    word <> -1L && ((word >>> 60) &&& 15L) = 8L
+
+let amdViIrFaultMatch (word: int64) (rid: int) : bool =
+    amdViEventIsIrFault word && int (word &&& 0xFFFFL) = rid
+
 let private tableAddress (k: KPtr) : int64 =
     let p = int64 (paddrOfKva k)
     if p = 0L || p &&& addrMask <> p then kernelPanic "[AMDVI] invalid table address"
@@ -200,7 +211,7 @@ let private enqueue (state: KPtr) (lo: int64) (hi: int64) =
 
 let private eventOffset (regs: MmioBase) (r: int<regoff>) : int<bytes> =
     let off = regRd64 regs r
-    if off < 0L || off >= int64 eventRingBytes || off &&& 15L <> 0L then
+    if not (amdViEventOffsetValid off) then
         kernelPanic "[AMDVI] invalid event pointer"
     int off * 1<bytes>
 
@@ -423,6 +434,59 @@ let amdViFlush (state: KPtr) (domain: int) =
     enqueue state (invalPages ||| (int64 domain <<< 32)) allPages
     waitCommands state
     spinUnlockK lock
+
+// Read-only poll for a pending AMD-Vi INVALID_DEVICE_REQUEST (IR fault) event.
+// Returns false safely when rings are inactive, stopped, overflowed, disconnected,
+// or when running under QEMU (which does not log IR aborts in the event ring).
+let amdViIrFaultPending (state: KPtr) : bool =
+    let s = amdViState state
+    if kIsNull s.Events || kIsNull s.InterruptTable then false
+    elif not (amdViStatusOk (regRd64 s.Regs statusReg)) then false
+    else
+        let head = regRd64 s.Regs eventHeadReg
+        let tail = regRd64 s.Regs eventTailReg
+        if not (amdViEventOffsetValid head) || not (amdViEventOffsetValid tail) || head = tail then false
+        else
+            dmaRmb ()
+            let mutable off = int head * 1<bytes>
+            let limit = int tail * 1<bytes>
+            let mutable steps = 0
+            let mutable found = false
+            while not found && off <> limit && steps < eventRingBytes / entryBytes do
+                if amdViEventIsIrFault (kRd64 s.Events off) then found <- true
+                off <- nextEvent off
+                steps <- steps + 1
+            found
+
+// Consume a matching prefix of INVALID_DEVICE_REQUEST events for requester b.
+// Never discards another requester's or another event class's entry.
+let amdViCheckIrDenied (state: KPtr) (b: Bdf) : bool =
+    let s = amdViState state
+    if kIsNull s.Events || kIsNull s.InterruptTable || kIsNull s.Completion then false
+    else
+        let regs = s.Regs
+        let lock = kAdd s.Completion 8<bytes>
+        spinLockK lock
+        let mutable consumed = false
+        if amdViStatusOk (regRd64 regs statusReg) then
+            let headRaw = regRd64 regs eventHeadReg
+            let tailRaw = regRd64 regs eventTailReg
+            if amdViEventOffsetValid headRaw && amdViEventOffsetValid tailRaw then
+                let head = int headRaw * 1<bytes>
+                let tail = int tailRaw * 1<bytes>
+                dmaRmb ()
+                let mutable off = head
+                let mutable matches = true
+                let rid = ridOf b
+                while matches && off <> tail do
+                    matches <- amdViIrFaultMatch (kRd64 s.Events off) rid
+                    if matches then off <- nextEvent off
+                if head <> off then
+                    regWr64 regs eventHeadReg (int64 off)
+                    if off = tail then regWr64 regs statusReg 2L
+                    consumed <- true
+        spinUnlockK lock
+        consumed
 
 let amdViCheckDenied (state: KPtr) (b: Bdf) (addr: DmaAddr) (deviceWrites: bool) =
     let s = amdViState state

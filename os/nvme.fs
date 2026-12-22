@@ -100,8 +100,35 @@ let nvmeW64 (c: KPtr) (off: int) (v: DmaAddr) =
 let nvmeSqDb (c: KPtr) (qid: int) = 0x1000 + (2 * qid) * ncGet c NC_STRIDE
 let nvmeCqDb (c: KPtr) (qid: int) = 0x1000 + (2 * qid + 1) * ncGet c NC_STRIDE
 
-let nvmeRdy (c: KPtr) = nvmeR32 c 0x1C &&& 1
-let nvmeCfs (c: KPtr) = (nvmeR32 c 0x1C >>> 1) &&& 1
+let nvmeNextIdx (idx: int) (depth: int) : int =
+    if depth <= 0 || idx < 0 || idx + 1 >= depth then 0 else idx + 1
+
+let nvmeNextCq (head: int) (phase: int) (depth: int) : struct (int * int) =
+    if depth <= 0 || head < 0 then struct (0, phase &&& 1)
+    elif head + 1 >= depth then struct (0, (phase &&& 1) ^^^ 1)
+    else struct (head + 1, phase &&& 1)
+
+// CSTS register classification: -1 = disconnected (all-ones), 1 = RDY matches want, 0 = pending
+let nvmeCstsState (st: int) (want: int) : int =
+    if isOnes32 st then -1
+    elif (st &&& 1) = (want &&& 1) then 1
+    else 0
+
+let nvmeCstsFatal (st: int) : bool =
+    isOnes32 st || (st &&& 2) <> 0
+
+// CC transition check for disable: -1 = disconnected, 1 = clear CC.EN, 0 = already disabled
+let nvmeCcDisableAction (cc: int) : int =
+    if isOnes32 cc then -1
+    elif (cc &&& 1) <> 0 then 1
+    else 0
+
+let nvmeRdy (c: KPtr) =
+    let st = nvmeR32 c 0x1C
+    if isOnes32 st then 0 else st &&& 1
+
+let nvmeCfs (c: KPtr) =
+    if nvmeCstsFatal (nvmeR32 c 0x1C) then 1 else 0
 
 // Wait for CSTS.RDY = want within CAP.TO. 1 = ok.
 let nvmeWaitRdy (c: KPtr) (want: int) =
@@ -109,9 +136,9 @@ let nvmeWaitRdy (c: KPtr) (want: int) =
     let mutable ok = 0
     let mutable gone = 0
     while ok = 0 && gone = 0 do
-        let st = nvmeR32 c 0x1C
-        if isOnes32 st then gone <- 1        // device fell off the bus
-        elif (st &&& 1) = want then ok <- 1
+        let s = nvmeCstsState (nvmeR32 c 0x1C) want
+        if s < 0 then gone <- 1              // device fell off the bus
+        elif s = 1 then ok <- 1
         elif deadlinePassed dl then gone <- 1
         else spinUs 100L<us>
     ok
@@ -151,12 +178,10 @@ let nvmeAdminWait (c: KPtr) =
         elif deadlinePassed dl || nvmeCfs c <> 0 then st <- -1
         else cpuRelax ()
     if st >= 0 then
-        let nh = head + 1
-        if nh >= nvmeAqDepth then
-            ncSet c NC_ACQH 0
-            ncSet c NC_ACQP (1 - phase)
-        else ncSet c NC_ACQH nh
-        nvmeW32 c (nvmeCqDb c 0) (ncGet c NC_ACQH)
+        let struct (nh, np) = nvmeNextCq head phase nvmeAqDepth
+        ncSet c NC_ACQH nh
+        ncSet c NC_ACQP np
+        nvmeW32 c (nvmeCqDb c 0) nh
     else ncSet c NC_ADMIN_BAD 1
     st
 
@@ -167,7 +192,7 @@ let nvmeAdmin (c: KPtr) (opc: int) (nsid: int) (prp1: DmaAddr) (cdw10: int) (cdw
     nvmeSqeFill sqe opc tail nsid prp1 (dmaOfDevice 0L)
     kWr32 sqe 40<bytes> cdw10
     kWr32 sqe 44<bytes> cdw11
-    let nt = if tail + 1 >= nvmeAqDepth then 0 else tail + 1
+    let nt = nvmeNextIdx tail nvmeAqDepth
     ncSet c NC_ASQT nt
     dmaWmb ()
     nvmeW32 c (nvmeSqDb c 0) nt
@@ -223,40 +248,54 @@ let nvmeAllocQueues (c: KPtr) =
 // RDY=0 is the point at which the old queues and request DMA are quiescent.
 let nvmeDisable (c: KPtr) =
     let cc = nvmeR32 c 0x14
-    if isOnes32 cc then
+    let action = nvmeCcDisableAction cc
+    if action < 0 then
         nvmeLog c "controller disconnected during disable\n"
         0
     else
-        if (cc &&& 1) = 1 then
+        let mutable alive = true
+        if action = 1 then
             // A controller mid-enable must reach RDY=1 before EN may be cleared.
             let _ = nvmeWaitRdy c 1
-            nvmeW32 c 0x14 (cc &&& ~~~1)
-        let stopped = nvmeWaitRdy c 0
-        if stopped = 0 then nvmeLog c "timeout waiting for RDY=0\n"
-        else ncSet c NC_DMA_EXPOSED 0
-        stopped
+            if isOnes32 (nvmeR32 c 0x1C) then
+                nvmeLog c "controller disconnected during disable\n"
+                alive <- false
+            else
+                nvmeW32 c 0x14 (cc &&& ~~~1)
+        if not alive then 0
+        else
+            let stopped = nvmeWaitRdy c 0
+            if stopped = 0 then nvmeLog c "timeout waiting for RDY=0\n"
+            else ncSet c NC_DMA_EXPOSED 0
+            stopped
 
 let nvmeEnable (c: KPtr) =
-    // Old CQEs must not match the initial phase of the new queues.
-    kZero (ncPtr c NC_ACQ) 4096<bytes>
-    kZero (ncPtr c NC_IOCQ) 4096<bytes>
-    dmaWmb ()
-    ncSet c NC_DMA_EXPOSED 1
-    nvmeW32 c 0x24 (((nvmeAqDepth - 1) <<< 16) ||| (nvmeAqDepth - 1))
-    nvmeW64 c 0x28 (ncDma c NC_ASQ_DMA)
-    nvmeW64 c 0x30 (ncDma c NC_ACQ_DMA)
-    ncSet c NC_ADMIN_BAD 0
-    ncSet c NC_ASQT 0
-    ncSet c NC_ACQH 0
-    ncSet c NC_ACQP 1
-    // IOCQES=4 (16B), IOSQES=6 (64B), MPS=0 (4 KiB), AMS=RR, CSS=NVM, EN
-    nvmeW32 c 0x14 ((4 <<< 20) ||| (6 <<< 16) ||| 1)
-    if nvmeWaitRdy c 1 = 0 then
-        nvmeLog c "timeout waiting for RDY=1"
-        if nvmeCfs c = 1 then putS " (CFS)"
-        nl ()
+    if nvmeCstsState (nvmeR32 c 0x1C) 0 <> 1 then
+        nvmeLog c "controller not quiesced or disconnected before enable\n"
         0
-    else 1
+    else
+        // Old CQEs must not match the initial phase of the new queues.
+        kZero (ncPtr c NC_ACQ) 4096<bytes>
+        kZero (ncPtr c NC_IOCQ) 4096<bytes>
+        dmaWmb ()
+        ncSet c NC_DMA_EXPOSED 1
+        nvmeW32 c 0x24 (((nvmeAqDepth - 1) <<< 16) ||| (nvmeAqDepth - 1))
+        nvmeW64 c 0x28 (ncDma c NC_ASQ_DMA)
+        nvmeW64 c 0x30 (ncDma c NC_ACQ_DMA)
+        ncSet c NC_ADMIN_BAD 0
+        ncSet c NC_ASQT 0
+        ncSet c NC_ACQH 0
+        ncSet c NC_ACQP 1
+        // IOCQES=4 (16B), IOSQES=6 (64B), MPS=0 (4 KiB), AMS=RR, CSS=NVM, EN
+        nvmeW32 c 0x14 ((4 <<< 20) ||| (6 <<< 16) ||| 1)
+        if nvmeWaitRdy c 1 = 0 then
+            let st = nvmeR32 c 0x1C
+            nvmeLog c "timeout waiting for RDY=1"
+            if isOnes32 st then putS " (disconnected)"
+            elif nvmeCstsFatal st then putS " (CFS)"
+            nl ()
+            0
+        else 1
 
 let nvmePutAscii (a: KPtr) (n: int) =
     let mutable i = 0
@@ -279,10 +318,15 @@ let nvmeIdCtrl (c: KPtr) =
         nl ()
         0
     else
+        let cap = nvmeR64 c 0
+        if cap = -1L then
+            nvmeLog c "controller disconnected during Identify Controller\n"
+            0
+        else
         let b = ncPtr c NC_IDBUF
         kCopy (kAdd c NC_IDENTITY) b 64<bytes>
         let mdts = kRd8 b 77<bytes>
-        let mpsMin = 4096 <<< int (((nvmeR64 c 0) >>> 48) &&& 0xFL)
+        let mpsMin = 4096 <<< int ((cap >>> 48) &&& 0xFL)
         let lim = 131072
         let mx = if mdts = 0 || mdts >= 5 then lim else mpsMin <<< mdts
         ncSet c NC_MAXB (if mx > lim then lim else mx)
@@ -435,7 +479,7 @@ let private nvmeIrTestCommand (c: KPtr) (w: IrqWait) (d: IoDomain) (outcome: Nvm
     // NSID 1 may be absent or require metadata. Use a registered namespace.
     let nsid = kRd32 c NC_NAMESPACES
     nvmeSqeFill sqe 0x02 tail nsid (ncDma c NC_IDBUF_DMA) (dmaOfDevice 0L)
-    ncSet c NC_IOSQT (if tail + 1 >= ncGet c NC_QD then 0 else tail + 1)
+    ncSet c NC_IOSQT (nvmeNextIdx tail (ncGet c NC_QD))
     dmaWmb ()
     nvmeW32 c (nvmeSqDb c 1) (ncGet c NC_IOSQT)
     let dl = deadlineInMs 1000L<ms>
@@ -462,12 +506,10 @@ let private nvmeIrTestCommand (c: KPtr) (w: IrqWait) (d: IoDomain) (outcome: Nvm
         let quiet = deadlineInMs 20L<ms>
         while irqWaitCount w = before && not (deadlinePassed quiet) do cpuRelax ()
         if irqWaitCount w <> before then kernelPanic "AMD-Vi: revoked interrupt delivered"
-    let next = head + 1
-    if next >= ncGet c NC_QD then
-        ncSet c NC_IOCQH 0
-        ncSet c NC_IOCQP (1 - ncGet c NC_IOCQP)
-    else ncSet c NC_IOCQH next
-    nvmeW32 c (nvmeCqDb c 1) (ncGet c NC_IOCQH)
+    let struct (next, nextPhase) = nvmeNextCq head (ncGet c NC_IOCQP) (ncGet c NC_QD)
+    ncSet c NC_IOCQH next
+    ncSet c NC_IOCQP nextPhase
+    nvmeW32 c (nvmeCqDb c 1) next
 
 let nvmeDmaDomain (c: KPtr) = ioLoadDomain c (NC_IOMMU * 1<bytes>)
 let private nvmeTranslated (c: KPtr) = ioDomainPresent (nvmeDmaDomain c)
@@ -658,6 +700,10 @@ let nvmeInitCtrl (c: KPtr) (test: bool) =
     ncSet c NC_TOUS ((if tov = 0 then 1 else tov) * 500000)
     ncSet c NC_QD (if mqes < 64 then mqes else 64)
     let vs = nvmeR32 c 8
+    if isOnes32 vs then
+        nvmeLog c "controller disconnected\n"
+        0
+    else
     nvmeLog c "ver="
     putd (vs >>> 16)
     putc 46
@@ -853,7 +899,7 @@ let nvmeSubmit (c: KPtr) (m: int) (cid: int) =
         kWr64 e 0<bytes> (int64 m)
         kWrDeadline e 8<bytes> (deadlineInUs nvmeIoTimeoutUs)
         let qd = ncGet c NC_QD
-        let nt = if tail + 1 >= qd then 0 else tail + 1
+        let nt = nvmeNextIdx tail qd
         ncSet c NC_IOSQT nt
         ncSet c NC_INFL (ncGet c NC_INFL + 1)
         if rop = BDEV_FLUSH then ncSet c NC_FENCE -1
@@ -921,11 +967,9 @@ let nvmeReap (c: KPtr) =
                 ncSet c NC_IO_BAD 1
                 more <- false
             else
-                let nh = head + 1
-                if nh >= qd then
-                    ncSet c NC_IOCQH 0
-                    ncSet c NC_IOCQP (1 - ncGet c NC_IOCQP)
-                else ncSet c NC_IOCQH nh
+                let struct (nh, np) = nvmeNextCq head (ncGet c NC_IOCQP) qd
+                ncSet c NC_IOCQH nh
+                ncSet c NC_IOCQP np
                 kWr64 e 0<bytes> 0L
                 ncSet c NC_INFL (ncGet c NC_INFL - 1)
                 if ncGet c NC_FENCE = -1 then ncSet c NC_FENCE 0

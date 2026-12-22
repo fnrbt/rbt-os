@@ -69,6 +69,16 @@ let vtdFstsQiOk (fsts: int) : bool =
 let vtdGstsQiEnabled (gsts: int) : bool =
     not (isOnes32 gsts) && (gsts &&& 0x04000000) <> 0
 
+let vtdFstsPpf (fsts: int) : bool =
+    not (isOnes32 fsts) && (fsts &&& 2) <> 0
+
+let vtdIrFaultMatch (fsts: int) (low: int64) (hi: int64) (rid: int) : bool =
+    not (isOnes32 fsts) && low <> -1L && hi <> -1L &&
+    (fsts &&& 3) = 2 && low = (1L <<< 48) &&
+    (hi &&& 65535L) = int64 rid &&
+    ((hi >>> 32) &&& 255L) = 0x26L &&
+    (hi &&& (1L <<< 63)) <> 0L
+
 let private vtdWait (regs: MmioBase) (off: int<regoff>) (mask: int) (expected: int) =
     let r = regWait32 regs off mask expected (deadlineInMs 100L<ms>)
     if not (waitMatched r) then
@@ -242,8 +252,7 @@ let vtdRemoveTestIrte (state: KPtr) =
     spinUnlockK s.Lock
 
 let vtdIrFaultPending (state: KPtr) =
-    let fsts = regRd32 (vtdState state).Regs 0x34<regoff>
-    not (isOnes32 fsts) && (fsts &&& 2) <> 0
+    vtdFstsPpf (regRd32 (vtdState state).Regs 0x34<regoff>)
 
 let vtdCheckIrDenied (state: KPtr) (b: Bdf) =
     let s = vtdState state
@@ -251,7 +260,7 @@ let vtdCheckIrDenied (state: KPtr) (b: Bdf) =
     let fsts = regRd32 s.Regs 0x34<regoff>
     let low = regRd64 s.Regs s.Fault
     let hi = regRd64 s.Regs (s.Fault + 8<regoff>)
-    let valid = (fsts &&& 3) = 2 && low = (1L <<< 48) && (hi &&& 65535L) = int64 (int b) && ((hi >>> 32) &&& 255L) = 0x26L && (hi &&& (1L <<< 63)) <> 0L
+    let valid = vtdIrFaultMatch fsts low hi (int b)
     if valid then regWr64 s.Regs (s.Fault + 8<regoff>) (1L <<< 63)
     else
         putS "[IOMMU] IR FSTS="
