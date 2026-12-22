@@ -2182,6 +2182,83 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 19: StringBuilder.replace, StringBuilder.insert(CharSequence,I,I), String.contentEquals ===== */
+    {
+        static jvm_class_t c_w19, c_w19_bad;
+        CHECK(load_class(&vm, &c_w19, g_class_Wave19Test, sizeof(g_class_Wave19Test)) == 0,
+              "load Wave19Test");
+        CHECK(load_class(&vm, &c_w19_bad, g_class_Wave19BadOps, sizeof(g_class_Wave19BadOps)) == 0,
+              "load Wave19BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave19Test", "sbReplaceTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave19Test.sbReplaceTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave19Test", "sbInsertCharSeqRangeTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave19Test.sbInsertCharSeqRangeTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave19Test", "stringContentEqualsTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave19Test.stringContentEqualsTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave19Test", "wave19ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 4095,
+              "Wave19Test.wave19ErrorsCaught() == 4095");
+        rc = jvm_vm_invoke_static(&vm, "Wave19Test", "sbInsertDummyCharSeqRange", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNSUPPORTED_OP,
+              "Wave19Test.sbInsertDummyCharSeqRange() returns JVM_ERR_UNSUPPORTED_OP");
+        rc = jvm_vm_invoke_static(&vm, "Wave19Test", "stringContentEqualsDummyCharSeq", "()V", NULL, 0, NULL);
+        CHECK(rc == JVM_ERR_UNSUPPORTED_OP,
+              "Wave19Test.stringContentEqualsDummyCharSeq() returns JVM_ERR_UNSUPPORTED_OP");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w19_bad_ops[] = {
+            { "sbReplaceWithObjStart",       JVM_ERR_VERIFY },
+            { "sbReplaceWithObjEnd",         JVM_ERR_VERIFY },
+            { "sbReplaceWithNonStr",         JVM_ERR_VERIFY },
+            { "sbInsertCsRangeWithObjOff",   JVM_ERR_VERIFY },
+            { "sbInsertCsRangeWithIntCs",    JVM_ERR_VERIFY },
+            { "sbInsertCsRangeWithNonCsObj", JVM_ERR_VERIFY },
+            { "sbInsertCsRangeWithObjStart", JVM_ERR_VERIFY },
+            { "sbInsertCsRangeWithObjEnd",   JVM_ERR_VERIFY },
+            { "strContentEqualsWithIntCs",   JVM_ERR_VERIFY },
+            { "strContentEqualsWithNonCsObj", JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w19_bad_ops) / sizeof(w19_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave19BadOps", w19_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave19BadOps.%s rejected with %d",
+                     w19_bad_ops[i].name, (int)w19_bad_ops[i].want);
+            CHECK(rc == w19_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for replace, self-aliasing insert(CharSequence,I,I), contentEquals. */
+        size_t w19_cap = 16384U;
+        uint8_t *w19_buf = (uint8_t *)malloc(w19_cap);
+        CHECK(w19_buf != NULL, "malloc w19 gc stress arena");
+        if (w19_buf != NULL) {
+            static jvm_vm_t w19vm;
+            static jvm_class_t w19c;
+            CHECK(jvm_vm_init(&w19vm, w19_buf, w19_cap, NULL) == JVM_OK, "w19vm init");
+            CHECK(load_class(&w19vm, &w19c, g_class_Wave19Test, sizeof(g_class_Wave19Test)) == 0,
+                  "w19vm load Wave19Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w19vm, "Wave19Test", "wave19GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave19GcStress(300) == 45150");
+            CHECK(w19vm.gc_runs > 0U, "wave19GcStress triggered GC");
+            CHECK(w19vm.bytes_allocated > w19_cap, "wave19GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w19vm);
+            CHECK(w19vm.objs_used == 0U && w19vm.free_count == 0U &&
+                  w19vm.bytes_reclaimed == w19vm.bytes_allocated,
+                  "w19vm wave19GcStress reclaimed 100% of slots and payload bytes");
+            free(w19_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
