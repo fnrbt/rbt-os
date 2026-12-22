@@ -781,12 +781,16 @@ let private diProbe (d: HdaState) () =
             diSend d adGetEld p 0
             p <- p + 1
 
+// Pure HDA display ELD header/payload bounds check (prevents size - 8 underflow).
+let hdaEldValid (len: int) (size: int) (maxLen: int) : bool =
+    size >= 8 && len >= 20 && len <= maxLen && len <= size - 8
+
 // ELD (drm layout): monitor name at 20, mnl = eld[4] & 0x1f, SAD count eld[5] >> 4
 let private diOnEld (d: HdaState) (p: KPtr) (size: int<bytes>) =
     let port = kRd32 p 0<bytes>
     let len = kRd32 p 4<bytes>
     let e = kAdd p 8<bytes>
-    if len >= 20 && len <= adEldMax && len * 1<bytes> <= size - 8<bytes> then
+    if hdaEldValid len (int size) adEldMax then
         let fresh = if d.DiPort <> port || d.DiEldLen <> len then 1 else 0
         d.DiPort <- port
         d.DiEldLen <- len
@@ -859,21 +863,27 @@ let stPeriodBytes = bytesI64 audPeriodSize
 let private stBdl (d: HdaState) s = if s = 0 then d.Bdl0 else d.Bdl1
 
 let private stSetup (d: HdaState) (s: int) =
-    let bdl = dmaPages 1<pages>
-    let ring = dmaPages (audPeriods * 1<pages>)
-    if s = 0 then
-        d.Bdl0 <- bdl
-        d.Ring0 <- ring
+    let bdl = dmaPagesTry 1<pages>
+    let ring = dmaPagesTry (audPeriods * 1<pages>)
+    if not (dmaBufValid bdl && dmaBufValid ring) then
+        dmaFree bdl
+        dmaFree ring
+        false
     else
-        d.Bdl1 <- bdl
-        d.Ring1 <- ring
-    let bdlK = dmaBufK bdl
-    let mutable i = 0
-    while i < audPeriods do
-        dmaWrAddrAt bdl (i * 2) (dmaBufAt ring (int64 i * stPeriodBytes))
-        kWr32 bdlK (i * 16<bytes> + 8<bytes>) audPeriodBytes
-        kWr32 bdlK (i * 16<bytes> + 12<bytes>) 1                // IOC
-        i <- i + 1
+        if s = 0 then
+            d.Bdl0 <- bdl
+            d.Ring0 <- ring
+        else
+            d.Bdl1 <- bdl
+            d.Ring1 <- ring
+        let bdlK = dmaBufK bdl
+        let mutable i = 0
+        while i < audPeriods do
+            dmaWrAddrAt bdl (i * 2) (dmaBufAt ring (int64 i * stPeriodBytes))
+            kWr32 bdlK (i * 16<bytes> + 8<bytes>) audPeriodBytes
+            kWr32 bdlK (i * 16<bytes> + 12<bytes>) 1                // IOC
+            i <- i + 1
+        true
 
 let private stPos (d: HdaState) (s: int) = kRd32 (dmaBufK d.PosBuf) (stIndex d s * 8<bytes>)
 
@@ -1318,13 +1328,32 @@ let private hdaInit (d: HdaState) () =
     putS ") codecs "
     putx8 d.CodecMask
     nl ()
-    d.Mem <- pageAllocContiguousK 2
-    if kIsNull d.Mem then failwith "HDA: codec table allocation failed"
+    let mem = pageAllocContiguousK 2
+    if kIsNull mem then
+        putS "[HDA] FAIL: codec table allocation failed\n"
+        dmaFree d.Corb
+        dmaFree d.PosBuf
+        0
+    else
+    d.Mem <- mem
     kZero d.Mem 8192<bytes>
     hdaSetupCodecs d ()
-    stSetup d 0
-    stSetup d 1
-    1
+    if not (stSetup d 0) || not (stSetup d 1) then
+        putS "[HDA] FAIL: stream DMA buffer allocation failed\n"
+        dmaFree d.Bdl0
+        dmaFree d.Ring0
+        dmaFree d.Bdl1
+        dmaFree d.Ring1
+        d.Bdl0 <- 0<dmabuf>
+        d.Ring0 <- 0<dmabuf>
+        d.Bdl1 <- 0<dmabuf>
+        d.Ring1 <- 0<dmabuf>
+        pageFreeContiguousK d.Mem 2<pages>
+        d.Mem <- kptrNull
+        dmaFree d.Corb
+        dmaFree d.PosBuf
+        0
+    else 1
 
 // The controller-owner proc: counted MSI delivery, a client command, or a
 // 5 ms tick (covers a lost interrupt; position is read from posbuf anyway)
@@ -1384,6 +1413,8 @@ let hdaBoot ports display bdf device =
             else
                 pciEnable bdf true false true
                 let mapped = barMap bar
+                if mapped = mmioOf 0L then None
+                else
                 putS "[HDA] controller 8086:"
                 putx16 device
                 putS " at 00:"

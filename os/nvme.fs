@@ -136,6 +136,23 @@ let nvmeCcDisableAction (cc: int) : int =
     elif (cc &&& 1) <> 0 then 1
     else 0
 
+// Pure NVMe CQE association check: SQID matches expected queue, SQHD in bounds, CID valid.
+let nvmeCqeAssocOk (sqid: int) (expectedSqid: int) (sqhd: int) (qDepth: int) (cidValid: bool) : bool =
+    qDepth > 0 && sqid = expectedSqid && sqhd >= 0 && sqhd < qDepth && cidValid
+
+// Unsigned uint32 NN clamp for namespace probing fallback (avoids negative signed int32).
+let nvmeNsScanLimit (nn: int) (cap: int) : int =
+    if cap <= 0 then 0
+    else
+        let u = u32ToI64 nn
+        if u > int64 cap then cap else int u
+
+// Overflow-safe namespace capacity in MiB for power-of-two block sizes dividing 1 MiB.
+let nvmeCapMiB (nsze: int64) (bs: int) : int64 =
+    if nsze <= 0L || bs <= 0 then 0L
+    elif bs <= 1048576 && (1048576 % bs) = 0 then nsze / int64 (1048576 / bs)
+    else (nsze >>> 20) * int64 bs
+
 let nvmeRdy (c: KPtr) =
     let st = nvmeR32 c 0x1C
     if isOnes32 st then 0 else st &&& 1
@@ -186,7 +203,7 @@ let nvmeAdminWait (c: KPtr) =
             // Only one polled command is outstanding. A stale completion
             // must never authorize reading stale Identify data.
             let expected = (ncGet c NC_ASQT + nvmeAqDepth - 1) % nvmeAqDepth
-            if dw3 &&& 0xFFFF <> expected || kRd16 cqe 10<bytes> <> 0 then st <- -1
+            if not (nvmeCqeAssocOk (kRd16 cqe 10<bytes>) 0 (kRd16 cqe 8<bytes>) nvmeAqDepth ((dw3 &&& 0xFFFF) = expected)) then st <- -1
             else st <- (dw3 >>> 17) &&& 0x7FFF
         elif deadlinePassed dl || nvmeCfs c <> 0 then st <- -1
         else cpuRelax ()
@@ -194,7 +211,7 @@ let nvmeAdminWait (c: KPtr) =
         let struct (nh, np) = nvmeNextCq head phase nvmeAqDepth
         ncSet c NC_ACQH nh
         ncSet c NC_ACQP np
-        nvmeW32 c (nvmeCqDb c 0) nh
+        if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 0) nh
     else ncSet c NC_ADMIN_BAD 1
     st
 
@@ -476,7 +493,7 @@ let nvmeAddNs (c: KPtr) (nsid: int) =
                 putS " x "
                 putd bs
                 putS "B ("
-                putd (int ((nsze * int64 bs) >>> 20))
+                putd (int (nvmeCapMiB nsze bs))
                 putS " MiB)\n"
 
 // Active namespace list (CNS 2), falling back to probing 1..NN
@@ -491,12 +508,11 @@ let nvmeScanNs (c: KPtr) =
             while i < 1024 && stop = 0 && ncGet c NC_ADMIN_BAD = 0 do
                 let nsid = kRd32 ids (i * 4<bytes>)
                 if nsid = 0 then stop <- 1
-                else nvmeAddNs c nsid
+                elif not (isOnes32 nsid) then nvmeAddNs c nsid
                 i <- i + 1
             pageFreeP (paddrOfKva ids)
     elif st > 0 then
-        let nn = ncGet c NC_NN
-        let lim = if nn > 64 then 64 else nn
+        let lim = nvmeNsScanLimit (ncGet c NC_NN) 64
         let mutable n = 1
         while n <= lim && ncGet c NC_ADMIN_BAD = 0 do
             nvmeAddNs c n
@@ -955,7 +971,7 @@ let nvmeSubmit (c: KPtr) (m: int) (cid: int) =
         ncSet c NC_INFL (ncGet c NC_INFL + 1)
         if rop = BDEV_FLUSH then ncSet c NC_FENCE -1
         dmaWmb ()
-        nvmeW32 c (nvmeSqDb c 1) nt
+        if nvmeCfs c = 0 then nvmeW32 c (nvmeSqDb c 1) nt
 
 // Accept a request from a client: annotate block size, then submit
 let private nvmeAccept (c: KPtr) (m: int) =
@@ -1012,7 +1028,7 @@ let nvmeReap (c: KPtr) =
             let st = (dw3 >>> 17) &&& 0x7FFF
             let e = if cid < qd then nvmeCidEnt c cid else kptrNull
             let m = if kIsNull e then 0 else int (kRd64 e 0<bytes>)
-            if m = 0 || kRd16 cqe 10<bytes> <> 1 || kRd16 cqe 8<bytes> >= qd then
+            if not (nvmeCqeAssocOk (kRd16 cqe 10<bytes>) 1 (kRd16 cqe 8<bytes>) qd (m <> 0)) then
                 // No trustworthy association with a live command. Keep all
                 // remaining grants until RDY=0, even for a duplicate CID.
                 ncSet c NC_IO_BAD 1

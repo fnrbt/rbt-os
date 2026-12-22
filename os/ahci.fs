@@ -172,8 +172,13 @@ let ahciDmaBaseValid (addr: int64) (align: int64) : bool =
     not (isOnes32 (int addr)) && not (isOnes32 (int (addr >>> 32))) &&
     (addr &&& (align - 1L)) = 0L
 
+// ATA LBA48 register FIS bounds: LBA in 0..(2^48 - 1), sector count in 0..65535.
+let ahciLba48Valid (lba: int64) (cnt: int) : bool =
+    lba >= 0L && lba <= 0xFFFFFFFFFFFFL && cnt >= 0 && cnt <= 0xFFFF
+
 // Command header slot 0 + FIS + one PRD. write: 1 = host->device
 let ahciBuild (ps: KPtr) (cmd: int) (lba: int64) (cnt: int) (buf: DmaAddr) (bytes: int<bytes>) (write: int) =
+    if not (ahciLba48Valid lba cnt) then kernelPanic "AHCI: invalid LBA48 command geometry"
     let clb = ahGetPtr ps AP_CLB
     let ct = ahGetPtr ps AP_CTBA
     kZero ct 256<bytes>
@@ -464,6 +469,9 @@ let private ahciPortInit (h: KPtr) (p: int) (test: bool) (queued: bool) =
                     if ready = 0 then
                         ahciPortLog ps "device busy, skipped\n"
                         false
+                    elif isOnes32 sigv then
+                        ahciPortLog ps "controller disconnected during port init\n"
+                        false
                     elif sigv <> 0x101 then
                         ahciPortLog ps "not an ATA disk, sig="
                         putx32 sigv
@@ -539,7 +547,7 @@ let ahciSetupIrq (h: KPtr) =
                 else
                     pciIntxDisable b
                     ahSet h AH_VEC (int w)
-                    hbaW h 0x08<regoff> (-1)
+                    if not (isOnes32 (hbaR h 0x08<regoff>)) then hbaW h 0x08<regoff> (-1)
                     hbaW h 0x04<regoff> (ghc ||| 2)
             else
                 irqWaitFree w true |> ignore
@@ -564,7 +572,7 @@ let ahciPorts (h: KPtr) (test: bool) =
                     n <- n + 1
                 else
                     ahciPortLog ps "bdev registration failed\n"
-                    portW ps 0x14<regoff> 0
+                    if not (isOnes32 (portR ps 0x14<regoff>)) then portW ps 0x14<regoff> 0
                     if ahciPortStop ps = 0 then kernelPanic "AHCI: could not stop unregistered port"
                     let dom = ahciPortDomain ps
                     if ioDomainPresent dom then ioDomainRevoke dom (ioSlot (ahciPortSlot ps)) 3<pages>
@@ -878,6 +886,7 @@ let private ahciPowerStop (h: KPtr) (ps: KPtr) =
     let ghc = hbaR h 0x04<regoff>
     if isOnes32 ghc then kernelPanic "AHCI S3 controller disconnected"
     hbaW h 0x04<regoff> (ghc &&& ~~~2)
+    if isOnes32 (portR ps 0x14<regoff>) then kernelPanic "AHCI S3 controller disconnected"
     portW ps 0x14<regoff> 0
     // Drain the disk's volatile cache before stopping its DMA engines.
     ahciBuild ps 0xEA 0L 0 0L<dma> 0<bytes> 0
@@ -931,7 +940,7 @@ let private ahciPowerRestore (h: KPtr) (saved: AhciSleepPort) =
         kernelPanic "AHCI S3 MSI restore failed"
     pciIntxDisable b
     let ghc = hbaR h 0x04<regoff>
-    if isOnes32 ghc then kernelPanic "AHCI S3 controller disconnected"
+    if isOnes32 ghc || isOnes32 (hbaR h 0x08<regoff>) then kernelPanic "AHCI S3 controller disconnected"
     hbaW h 0x08<regoff> (-1)
     hbaW h 0x04<regoff> (ghc ||| 2)
 
@@ -1028,7 +1037,8 @@ let ahciPowerStart (grant: AhciPowerPort, request: RecvEndpoint, reply: SendEndp
     ahSet h AH_BUS (bdfBus b)
     ahSet h AH_DEV (bdfDev b)
     ahSet h AH_FUNC (bdfFn b)
-    let abar = barMap (pciBarOf b 5)
+    let bar = pciBarOf b 5
+    let abar = if barIsMem bar then barMap bar else mmioOf 0L
     if abar = mmioOf 0L then kernelPanic "S3 AHCI missing MMIO BAR"
     ahSetMmio h AH_ABAR abar
     pciEnable b true false true

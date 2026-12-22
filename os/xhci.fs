@@ -612,9 +612,16 @@ let private xhciTrPutOwned (hc: Controller) (slot: int) (dci: int) (plo: int) (p
 let private xhciTrPut (hc: Controller) (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int) =
     xhciTrPutOwned hc slot dci plo phi st ctrl true
 
+// xHCI 1.2 §5.6: Doorbell 0 targets 0 (command ring); slots 1..maxSlots target DCI 1..31.
+let xhciDoorbellValid (slot: int) (dci: int) (maxSlots: int) : bool =
+    if maxSlots <= 0 || maxSlots > 255 then false
+    elif slot = 0 then dci = 0
+    else slot > 0 && slot <= maxSlots && dci >= 1 && dci <= 31
+
 let private xhciRingDoorbell (hc: Controller) (slot: int) (dci: int) =
-    dmaWmb ()
-    regWr32 hc.xhciDbBase ((slot * 4) * 1<regoff>) dci
+    if xhciDoorbellValid slot dci hc.xhciMaxSlots then
+        dmaWmb ()
+        regWr32 hc.xhciDbBase ((slot * 4) * 1<regoff>) dci
 
 let private xhciPollEvent (hc: Controller) () =
     let entry = ringSlotK hc.xhciEvtRing 16<bytes> hc.xhciEvtIdx
@@ -1135,10 +1142,20 @@ let private xhciInit (hc: Controller) () =
     if not (xhciStop hc) || not (xhciReset hc) then failwith "xhci: initial reset failed"
     putS "[XHCI] Reset OK\n"
     xhciTrTabInit hc ()
-    hc.xhciDcbaap <- dmaPages 1<pages>
-    hc.xhciCmdRing <- dmaPages 1<pages>
-    hc.xhciEvtRing <- dmaPages 1<pages>
-    hc.xhciEvtErst <- dmaPages 1<pages>
+    let dcbaap = dmaPagesTry 1<pages>
+    let cmdRing = dmaPagesTry 1<pages>
+    let evtRing = dmaPagesTry 1<pages>
+    let evtErst = dmaPagesTry 1<pages>
+    if not (dmaBufValid dcbaap && dmaBufValid cmdRing && dmaBufValid evtRing && dmaBufValid evtErst) then
+        dmaFree dcbaap
+        dmaFree cmdRing
+        dmaFree evtRing
+        dmaFree evtErst
+        failwith "xhci: DMA ring allocation failed"
+    hc.xhciDcbaap <- dcbaap
+    hc.xhciCmdRing <- cmdRing
+    hc.xhciEvtRing <- evtRing
+    hc.xhciEvtErst <- evtErst
 
     // Handle scratchpad buffers
     let spHi = (hcsParams2 >>> 21) &&& 0x1F
@@ -1148,7 +1165,18 @@ let private xhciInit (hc: Controller) () =
         putS "[XHCI] SP="
         putd scratchCount
         nl ()
-        hc.scratchArray <- dmaPages (((scratchCount + 511) / 512) * 1<pages>)
+        let spArr = dmaPagesTry (((scratchCount + 511) / 512) * 1<pages>)
+        if not (dmaBufValid spArr) then
+            dmaFree hc.xhciDcbaap
+            dmaFree hc.xhciCmdRing
+            dmaFree hc.xhciEvtRing
+            dmaFree hc.xhciEvtErst
+            hc.xhciDcbaap <- 0<dmabuf>
+            hc.xhciCmdRing <- 0<dmabuf>
+            hc.xhciEvtRing <- 0<dmabuf>
+            hc.xhciEvtErst <- 0<dmabuf>
+            failwith "xhci: scratchpad array allocation failed"
+        hc.scratchArray <- spArr
         let mutable si = 0
         while si < scratchCount do
             let page = pageAllocContiguousP 1
@@ -1764,20 +1792,27 @@ let private usbClsBulk (hc: Controller) (m: int) (slot: int) (dci: int) (out: bo
                     xhciRingDoorbell hc slot dci
 
 
+// Overflow-safe xHCI Isoch TRB TBC and TLBPC fields; returns (-1, -1) on invalid params.
+let xhciIsoPacketMeta (len: int) (maxPacket: int) (burst: int) (super: bool) : struct (int * int) =
+    if len < 0 || maxPacket <= 0 || burst < 0 || burst > 15 then struct (-1, -1)
+    elif not super then struct (0, 0)
+    else
+        let packets = if len = 0 then 1 else int ((int64 len + int64 maxPacket - 1L) / int64 maxPacket)
+        let perBurst = burst + 1
+        struct ((packets - 1) / perBurst, (packets - 1) % perBurst)
+
 let private usbClsIsoTrb (hc: Controller) (slot: int) (dci: int) (a: DmaAddr) (len: int) (maxPacket: int) (burst: int) (super: bool) =
-    let packets = max 1 ((len + maxPacket - 1) / maxPacket)
-    let perBurst = burst + 1
-    let tbc = if super then (packets - 1) / perBurst else 0
-    let tlbpc = if super then (packets - 1) % perBurst else 0
-    let ctrl = (TRB_ISOCH <<< 10) ||| 32 ||| 4 ||| (tbc <<< 7) ||| (tlbpc <<< 16) ||| (1 <<< 31)
-    xhciTrPut hc slot dci (dmaLo32 a) (dmaHi32 a) len ctrl
+    let struct (tbc, tlbpc) = xhciIsoPacketMeta len maxPacket burst super
+    if tbc >= 0 then
+        let ctrl = (TRB_ISOCH <<< 10) ||| 32 ||| 4 ||| (tbc <<< 7) ||| (tlbpc <<< 16) ||| (1 <<< 31)
+        xhciTrPut hc slot dci (dmaLo32 a) (dmaHi32 a) len ctrl
 
 let private usbClsIso (hc: Controller) (m: int) (slot: int) (dci: int) (out: bool) (maxPacket: int) (burst: int) (esit: int) =
     let p = msgPayloadK m
     let n64 = kRd64 p 16<bytes>
     let stride64 = kRd64 p 24<bytes>
     let off64 = kRd64 p 56<bytes>
-    if n64 < 1L || n64 > 32L || stride64 <= 0L || stride64 > 2147483647L / n64 || off64 < 0L || off64 > 2147483647L - n64 * stride64 || esit <= 0 then
+    if n64 < 1L || n64 > 32L || stride64 <= 0L || stride64 > 2147483647L / n64 || off64 < 0L || off64 > 2147483647L - n64 * stride64 || esit <= 0 || maxPacket <= 0 || burst < 0 || burst > 15 then
         usbClsDone m USB_EBADREQ
     else
         let n = int n64
