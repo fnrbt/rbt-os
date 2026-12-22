@@ -2883,8 +2883,8 @@ let private testWlanPostConnectGtkRekeyFailure () =
         rescans <- 0
         setKeySent <- 0
         igtkInstalled <- 0
-    let wlRekeyFail (st: int) =
-        logs.Add($"GTK rekey failed status {st}")
+    let wlRekeyFail (isIgtk: bool) (st: int) =
+        logs.Add((if isIgtk then "IGTK rekey failed status " else "GTK rekey failed status ") + string st)
         deauths.Add(16)
         lostReasons.Add(16)
         state <- wlIdle
@@ -2896,7 +2896,7 @@ let private testWlanPostConnectGtkRekeyFailure () =
             events.Add("disconnected:16")
     let wlOnDoneSetKey (msgCookie: int) (st: int) =
         if state = wlSConnected && msgCookie > waitCookie then
-            if st <> 0 then wlRekeyFail st
+            if st <> 0 then wlRekeyFail false st
     let wlOnSuppSetKey (keyLen: int) (cipher: int) (flags: int) (keyIdx: int) (allocOk: bool) (sendOk: bool) =
         if state = wlSConnected then
             let handshake = false
@@ -2907,12 +2907,12 @@ let private testWlanPostConnectGtkRekeyFailure () =
                     if allocOk then
                         cookie <- cookie + 1
                         if sendOk then setKeySent <- setKeySent + 1
-                        else wlRekeyFail 11
-                    else wlRekeyFail 12
+                        else wlRekeyFail false 11
+                    else wlRekeyFail false 12
                 elif flags = wfKeyGroup || (flags = wfKeyIgtk && mfp > 0) then
-                    wlRekeyFail 22
+                    wlRekeyFail (flags = wfKeyIgtk) 22
             elif flags = wfKeyGroup || (flags = wfKeyIgtk && mfp > 0) then
-                wlRekeyFail 22
+                wlRekeyFail (flags = wfKeyIgtk) 22
 
     // 1. Normal post-connect GTK rekey (valid send + st=0) stays connected silently.
     reset ()
@@ -2953,7 +2953,7 @@ let private testWlanPostConnectGtkRekeyFailure () =
     let badGtkLenOk = state = wlIdle && logs.Count = 1 && logs.[0] = "GTK rekey failed status 22"
     reset ()
     wlOnSuppSetKey 16 wfCipherBipCmac wfKeyIgtk 6 true true
-    let badIgtkIdxOk = state = wlIdle && logs.Count = 1 && logs.[0] = "GTK rekey failed status 22"
+    let badIgtkIdxOk = state = wlIdle && logs.Count = 1 && logs.[0] = "IGTK rekey failed status 22"
 
     // 5. Unsolicited IGTK when MFP=0 and unexpected pairwise key do not tear down link.
     reset ()
@@ -3860,7 +3860,9 @@ let private testIgtkRekeySoftwareInstallAndFail () =
     let mutable failKeyCmdArmed = true
     let drvKeyCmds = List<string>()
     let events = List<string>()
-    let wlRekeyFail st = events.Add $"rekey-fail:{st}"; events.Add "deauth:16"; events.Add "lost:16"
+    let wlRekeyFail (isIgtk: bool) st =
+        let kind = if isIgtk then "igtk" else "gtk"
+        events.Add $"{kind}-rekey-fail:{st}"; events.Add "deauth:16"; events.Add "lost:16"
     let wlOnSuppSetKey cipher flags keyIdx (key: byte[]) =
         if key.Length = 16 then
             if flags = wfKeyIgtk && cipher = wfCipherBipCmac && keyIdx >= 4 && keyIdx <= 5 then
@@ -3870,10 +3872,10 @@ let private testIgtkRekeySoftwareInstallAndFail () =
                 drvKeyCmds.Add $"gtk:{keyIdx}"
                 if failKeyCmdArmed then
                     failKeyCmdArmed <- false
-                    wlRekeyFail 1
+                    wlRekeyFail false 1
                 else events.Add $"gtk-hw:{keyIdx}"
-            elif flags = wfKeyGroup || flags = wfKeyIgtk then wlRekeyFail 22
-        elif flags = wfKeyGroup || flags = wfKeyIgtk then wlRekeyFail 22
+            elif flags = wfKeyGroup || flags = wfKeyIgtk then wlRekeyFail (flags = wfKeyIgtk) 22
+        elif flags = wfKeyGroup || flags = wfKeyIgtk then wlRekeyFail (flags = wfKeyIgtk) 22
 
     let gtkBefore = Array.copy ap.Gtk
     rxFrames.Clear()
@@ -3930,11 +3932,11 @@ let private testIgtkRekeySoftwareInstallAndFail () =
                 let kbytes = kd.[8 .. 23]
                 wlOnSuppSetKey wfCipherCcmp wfKeyGroup kid kbytes
                 gtkCtlOk && not failKeyCmdArmed && drvKeyCmds.Count = 1 &&
-                events |> Seq.toList = [ "igtk-sw:5"; "rekey-fail:1"; "deauth:16"; "lost:16" ]
+                events |> Seq.toList = [ "igtk-sw:5"; "gtk-rekey-fail:1"; "deauth:16"; "lost:16" ]
             | _ -> false
         | None -> false
 
-    // Malformed IGTK key parameters trigger wlRekeyFail 22 (status 22, deauth/lost 16).
+    // Malformed IGTK key parameters trigger wlRekeyFail true 22 (IGTK label, status 22, deauth/lost 16).
     let badEvents = List<string>()
     events.Clear()
     wlOnSuppSetKey wfCipherCcmp wfKeyIgtk 5 (Array.zeroCreate 16)       // wrong cipher
@@ -3942,7 +3944,7 @@ let private testIgtkRekeySoftwareInstallAndFail () =
     wlOnSuppSetKey wfCipherBipCmac wfKeyIgtk 6 (Array.zeroCreate 16)    // keyIdx > 5
     wlOnSuppSetKey wfCipherBipCmac wfKeyIgtk 5 (Array.zeroCreate 32)    // keyLen != 16
     badEvents.AddRange events
-    let malformedOk = (badEvents |> Seq.filter ((=) "rekey-fail:22") |> Seq.length) = 4
+    let malformedOk = (badEvents |> Seq.filter ((=) "igtk-rekey-fail:22") |> Seq.length) = 4
 
     // mtSecKey contract (os/mt7922.fs:1233): wfKeyIgtk returns 95 (EOPNOTSUPP).
     let mtSecKeyIgtkRet = 95
@@ -3951,6 +3953,368 @@ let private testIgtkRekeySoftwareInstallAndFail () =
     check "igtk-rekey-software-install-and-fail"
         (saeCommitOk && saeConfirmOk && m1Ok && m3Ok && igtkSwOnlyOk && gtkFailOk && malformedOk && mtSecKeyIgtkRet = 95)
         $"sae={saeCommitOk}/{saeConfirmOk} hs={m1Ok}/{m3Ok} igtkSw={igtkSwOnlyOk} gtkFail={gtkFailOk} malformed={malformedOk}"
+
+let private testWpaAkmPsk256EndToEndAndMicReject () =
+    let wfSecWpa2, wfSecWpa3 = 1, 2
+    let wfCapPmf = 8
+    let wfCipherCcmp, wfCipherBipCmac = 1, 2
+    let wfKeyPairwise, wfKeyGroup, wfKeyIgtk = 1, 2, 4
+    let eqBytes (a: byte[]) (b: byte[]) = a.AsSpan().SequenceEqual(ReadOnlySpan b)
+
+    // 1. Mirror of os/wlan.fs:wlParseRsn and wlPick selection rules for AKM 2, AKM 6 (PSK256+PMF), AKM 8 (SAE).
+    let parseRsn (ie: byte[]) =
+        let len = int ie.[1]
+        let p = ie.[2 .. 2 + len - 1]
+        let pc = if len >= 8 then Le.u16 p 6 else 0
+        let ao = 8 + 4 * pc
+        let ac = if len >= ao + 2 then Le.u16 p ao else 0
+        let mutable ccmp = false
+        let mutable k = 0
+        while k < pc && 8 + 4 * (k + 1) <= len do
+            let s = 8 + 4 * k
+            if p.[s] = 0uy && p.[s + 1] = 0x0Fuy && p.[s + 2] = 0xACuy && p.[s + 3] = 4uy then ccmp <- true
+            k <- k + 1
+        let co = ao + 2 + 4 * ac
+        let caps = if len >= co + 2 then Le.u16 p co else 0
+        let mfp = if caps &&& 0xC0 = 0xC0 then 2 elif caps &&& 0x80 <> 0 then 1 else 0
+        let mutable akm = 0
+        let mutable j = 0
+        while j < ac && ao + 2 + 4 * (j + 1) <= len do
+            let s = ao + 2 + 4 * j
+            if p.[s] = 0uy && p.[s + 1] = 0x0Fuy && p.[s + 2] = 0xACuy then
+                let t = int p.[s + 3]
+                if t = 8 && akm <> 8 then akm <- 8
+                elif t = 6 && mfp > 0 && akm <> 8 then akm <- 6
+                elif t = 2 && akm = 0 then akm <- 2
+            j <- j + 1
+        let valid =
+            len >= 8 && len + 2 <= 96 && Le.u16 p 0 = 1 && p.[2] = 0uy &&
+            p.[3] = 0x0Fuy && p.[4] = 0xACuy && p.[5] = 4uy &&
+            ao + 2 + 4 * ac <= len && ccmp
+        let sec =
+            if not valid then -1
+            elif akm = 8 && mfp > 0 then wfSecWpa3
+            elif (akm = 6 && mfp > 0) || akm = 2 then wfSecWpa2
+            else -1
+        sec, akm, mfp
+
+    let pickSupported sec akm pwLen caps =
+        if sec = wfSecWpa2 then pwLen >= 8 && (akm <> 6 || caps &&& wfCapPmf <> 0)
+        elif sec = wfSecWpa3 then pwLen > 0 && caps &&& wfCapPmf <> 0
+        else false
+
+    let mkRsne akms caps = Ie.make Ie.RSN (Suite.rsne Suite.CCMP [ Suite.CCMP ] akms caps None)
+    let rsnSelectOk =
+        parseRsn (mkRsne [ Suite.AKM_PSK ] 0) = (wfSecWpa2, 2, 0) &&
+        parseRsn (mkRsne [ Suite.AKM_PSK ] 0x80) = (wfSecWpa2, 2, 1) &&
+        parseRsn (mkRsne [ Suite.AKM_PSK256 ] 0) = (-1, 0, 0) &&
+        parseRsn (mkRsne [ Suite.AKM_PSK256 ] 0x80) = (wfSecWpa2, 6, 1) &&
+        parseRsn (mkRsne [ Suite.AKM_PSK256 ] 0xC0) = (wfSecWpa2, 6, 2) &&
+        parseRsn (mkRsne [ Suite.AKM_PSK; Suite.AKM_PSK256 ] 0) = (wfSecWpa2, 2, 0) &&
+        parseRsn (mkRsne [ Suite.AKM_PSK256; Suite.AKM_PSK ] 0) = (wfSecWpa2, 2, 0) &&
+        parseRsn (mkRsne [ Suite.AKM_PSK; Suite.AKM_PSK256 ] 0x80) = (wfSecWpa2, 6, 1) &&
+        parseRsn (mkRsne [ Suite.AKM_PSK256; Suite.AKM_PSK ] 0xC0) = (wfSecWpa2, 6, 2) &&
+        parseRsn (mkRsne [ Suite.AKM_PSK256; Suite.AKM_SAE ] 0xC0) = (wfSecWpa3, 8, 2) &&
+        parseRsn (mkRsne [ Suite.AKM_SAE; Suite.AKM_PSK256 ] 0xC0) = (wfSecWpa3, 8, 2) &&
+        parseRsn (mkRsne [ Suite.AKM_SAE ] 0) = (-1, 8, 0) &&
+        pickSupported wfSecWpa2 6 12 wfCapPmf &&
+        not (pickSupported wfSecWpa2 6 12 0) &&
+        not (pickSupported wfSecWpa2 6 7 wfCapPmf) &&
+        pickSupported wfSecWpa2 2 12 0
+
+    // 2. Mirror of os/wpa.fs:wpStart, wpKeyVer, wpDerivePtk, wpMic, wpOnEapol validation for AKM 6.
+    let wpKeyVer akm = if akm = 2 then 2 elif akm = 6 then 3 else 0
+    let wpStartStatus akm mfp pwLen =
+        let minPw = if akm = 8 then 1 else 8
+        if (akm = 2 || akm = 6 || akm = 8) && pwLen >= minPw && pwLen <= 63 && (akm <> 6 || mfp > 0) then 0 else 22
+
+    let startAndVerOk =
+        wpKeyVer 2 = 2 && wpKeyVer 6 = 3 && wpKeyVer 8 = 0 &&
+        wpStartStatus 6 0 15 = 22 &&
+        wpStartStatus 6 1 7 = 22 &&
+        wpStartStatus 6 1 15 = 0 &&
+        wpStartStatus 6 2 15 = 0 &&
+        wpStartStatus 2 0 15 = 0 &&
+        wpStartStatus 8 2 1 = 0
+
+    // 3. End-to-end 4-way handshake + PMF + GTK/IGTK rekey against FakeWifi.Air.Ap (pmf=2 -> AKM_PSK256, keyVer=3).
+    let clock = TestClock()
+    let logs = List<string>()
+    let mlog = { new IMediumLog with member _.Log(_, m) = logs.Add m }
+    let uplink = { new IUplink with member _.Send _ = true }
+    let ssid = "fsc-psk256"
+    let pass = "fsc-psk256-pass"
+    let env = Environment(clock, mlog, uplink, $"ssid={ssid},ch=36,sec=wpa2:{pass},pmf=2,bssid=02:f5:c0:00:00:06")
+    env.Build()
+    let ap = env.Find ssid |> Option.get
+    let staMac = [| 0x02uy; 0xAAuy; 0xBBuy; 0x00uy; 0x00uy; 0x66uy |]
+    let rxFrames = List<byte[]>()
+    let radio =
+        { new IRadio with
+            member _.Name = "sta-psk256"
+            member _.WouldAck(ra) = ra.SequenceEqual(ReadOnlySpan staMac)
+            member _.Receive(frame, _) = rxFrames.Add(Array.copy frame) }
+    let port = env.AttachDevice(radio, staMac)
+    port.Tune(Some (Channel.make Band.B5G 36))
+    let txReq : TxRequest = { Rate = Legacy 6000; PowerDbm = 20; MaxAttempts = 1; NoAck = false }
+    let sendMgmt fc0 body =
+        port.Transmit(Array.append (Mgmt.header fc0 ap.Bssid staMac ap.Bssid 1) body, txReq) |> ignore
+        clock.Advance 50_000_000L
+
+    // Wait for a beacon so we parse the AP's advertised RSNE.
+    clock.Advance 200_000_000L
+    // Beacon advertised RSNE must select (wfSecWpa2, AKM 6, mfp=2).
+    let beaconRsne =
+        rxFrames |> Seq.tryPick (fun r ->
+            let f = Frame r
+            if f.IsMgmt && f.Subtype = 8 && f.Bytes.Length > 36 then
+                Ie.find Ie.RSN (Ie.parse f.Bytes 36)
+                |> Option.map (Ie.make Ie.RSN)
+            else None)
+    let beaconOk =
+        match beaconRsne with
+        | Some b -> parseRsn b = (wfSecWpa2, Suite.AKM_PSK256, 2)
+        | None -> false
+
+    // Open System auth + Assoc Req with own RSNE (AKM 6, caps=0xC0).
+    let ownRsne = mkRsne [ Suite.AKM_PSK256 ] 0xC0
+    sendMgmt Fc.AUTH (Mgmt.auth 0 1 0 [||])
+    let authOk =
+        rxFrames |> Seq.exists (fun r ->
+            let f = Frame r
+            f.IsMgmt && f.Subtype = 11 && f.Bytes.Length >= 30 && Le.u16 f.Bytes 26 = 2 && Le.u16 f.Bytes 28 = 0)
+    rxFrames.Clear()
+    let assocBody =
+        Array.concat [
+            [| 0x01uy; 0x04uy; 0x0Auy; 0x00uy |]
+            Ie.make Ie.SSID (Text.Encoding.UTF8.GetBytes ssid)
+            Ie.make Ie.SUPP_RATES [| 0x8Cuy; 0x12uy; 0x98uy; 0x24uy |]
+            ownRsne
+        ]
+    sendMgmt Fc.ASSOC_REQ assocBody
+    let assocOk =
+        rxFrames |> Seq.exists (fun r ->
+            let f = Frame r
+            f.IsMgmt && f.Subtype = 1 && f.Bytes.Length >= 30 && Le.u16 f.Bytes 26 = 0)
+
+    // Stateful supplicant mirror matching os/wpa.fs:wpOnEapol / wpCheckMic / wpInstallGroup.
+    let pmk = Kdf.pskPmk pass (Text.Encoding.UTF8.GetBytes ssid)
+    let mutable kck = Array.zeroCreate<byte> 16
+    let mutable kek = Array.zeroCreate<byte> 16
+    let mutable tk = Array.zeroCreate<byte> 16
+    let mutable anonce = Array.zeroCreate<byte> 32
+    let snonce = Array.init 32 (fun i -> byte (0xA1 + i))
+    let mutable lastReplay = 0UL
+    let mutable ptkOk = false
+    let mutable doneOk = false
+    let mutable wpaGtkId = -1
+    let mutable wpaGtk = Array.zeroCreate<byte> 16
+    let mutable wpaIgtkId = -1
+    let mutable wpaIgtk = Array.zeroCreate<byte> 16
+    let mutable keysInstalled = 0
+    let mutable g2Sent = 0
+    let mutable drops = 0
+    let apRsneBytes = beaconRsne |> Option.defaultValue ownRsne
+
+    let extractEapol (raw: byte[]) (decrypt: bool) =
+        let f = Frame raw
+        if not f.IsData || f.Bytes.Length < 32 then None
+        else
+            let hl = f.HdrLen
+            let payload =
+                if decrypt && f.Protected then
+                    let ok, _, pt = Ccmp.decrypt f.Bytes.[0 .. hl - 1] f.Bytes.[hl..] tk
+                    if ok then pt else [||]
+                elif not decrypt && not f.Protected then f.Bytes.[hl..]
+                else [||]
+            if payload.Length >= 8 && payload.[6] = 0x88uy && payload.[7] = 0x8Euy then
+                Eapol.parse 16 payload.[8..] |> Option.map (fun k -> k, payload.[8..])
+            else None
+
+    let checkMic3 (raw: byte[]) (k: EapolKey) =
+        let calc = Kdf.eapolMic kck 3 (Eapol.zeroMic 16 raw)
+        eqBytes calc k.Mic
+
+    let installGroup (kd: byte[]) =
+        let mutable o = 0
+        while o + 2 <= kd.Length do
+            let id, l = int kd.[o], int kd.[o + 1]
+            if id = 0 && l = 0 then o <- kd.Length
+            elif o + 2 + l <= kd.Length then
+                if id = 0xDD && l = 22 && kd.[o+2] = 0uy && kd.[o+3] = 0x0Fuy && kd.[o+4] = 0xACuy && kd.[o+5] = 1uy then
+                    let kid = int (kd.[o+6] &&& 3uy)
+                    let kb = kd.[o+8 .. o+23]
+                    if kid <> wpaGtkId || not (eqBytes wpaGtk kb) then
+                        wpaGtkId <- kid; wpaGtk <- kb
+                        keysInstalled <- keysInstalled ||| wfKeyGroup
+                elif id = 0xDD && l = 28 && kd.[o+2] = 0uy && kd.[o+3] = 0x0Fuy && kd.[o+4] = 0xACuy && kd.[o+5] = 9uy then
+                    let kid = int kd.[o+6] ||| (int kd.[o+7] <<< 8)
+                    let kb = kd.[o+14 .. o+29]
+                    if kid <> wpaIgtkId || not (eqBytes wpaIgtk kb) then
+                        wpaIgtkId <- kid; wpaIgtk <- kb
+                        keysInstalled <- keysInstalled ||| wfKeyIgtk
+                o <- o + 2 + l
+            else o <- kd.Length
+
+    let sendStaEapol (k: EapolKey) (protect: bool) (pn: uint64) =
+        let raw = Eapol.build k
+        let raw = if k.Info &&& KeyInfo.MIC <> 0 then Eapol.setMic 16 raw (Kdf.eapolMic kck 3 raw) else raw
+        let eth = Array.concat [ ap.Bssid; staMac; [| 0x88uy; 0x8Euy |]; raw ]
+        let f = Data.to80211 eth ap.Bssid true None 2
+        let frame =
+            if protect then
+                let hdr = f.[0..23]
+                hdr.[1] <- hdr.[1] ||| Fc.PROTECTED
+                Array.append hdr (Ccmp.encrypt hdr f.[24..] tk pn 0)
+            else f
+        port.Transmit(frame, txReq) |> ignore
+        clock.Advance 50_000_000L
+
+    let processEapol (raw: byte[]) (k: EapolKey) (sendReply: bool) (protect: bool) (pn: uint64) =
+        let ver = k.Info &&& 7
+        let pairwise = k.Info &&& KeyInfo.PAIRWISE <> 0
+        let mic = k.Info &&& KeyInfo.MIC <> 0
+        let ack = k.Info &&& KeyInfo.ACK <> 0
+        let enc = k.Info &&& KeyInfo.ENC_DATA <> 0
+        let newer = k.Replay > lastReplay
+        if ver <> wpKeyVer 6 || not ack then
+            drops <- drops + 1
+            false
+        elif pairwise && not mic && not doneOk then
+            if not ptkOk || newer then
+                lastReplay <- k.Replay
+                anonce <- Array.copy k.Nonce
+                let ptk = Kdf.ptk true pmk ap.Bssid staMac anonce snonce 384
+                kck <- ptk.[0..15]; kek <- ptk.[16..31]; tk <- ptk.[32..47]
+                ptkOk <- true
+                if sendReply then
+                    sendStaEapol { Info = 3 ||| KeyInfo.PAIRWISE ||| KeyInfo.MIC; KeyLen = 0; Replay = k.Replay
+                                   Nonce = snonce; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                                   Mic = Array.zeroCreate 16; Data = ownRsne } false 0UL
+                true
+            else
+                drops <- drops + 1; false
+        elif mic && ptkOk && enc && k.Data.Length >= 24 && k.Data.Length % 8 = 0 then
+            if pairwise && not doneOk && newer then
+                if eqBytes k.Nonce anonce && checkMic3 raw k then
+                    match KeyWrap.unwrap kek k.Data with
+                    | Some kd ->
+                        match Ie.find Ie.RSN (Ie.parse kd 0) |> Option.map (Ie.make Ie.RSN) with
+                        | Some r when eqBytes r apRsneBytes ->
+                            lastReplay <- k.Replay
+                            keysInstalled <- keysInstalled ||| wfKeyPairwise
+                            installGroup kd
+                            doneOk <- true
+                            if sendReply then
+                                sendStaEapol { Info = 3 ||| KeyInfo.PAIRWISE ||| KeyInfo.MIC ||| KeyInfo.SECURE; KeyLen = 0; Replay = k.Replay
+                                               Nonce = Array.zeroCreate 32; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                                               Mic = Array.zeroCreate 16; Data = [||] } false 0UL
+                            true
+                        | _ -> drops <- drops + 1; false
+                    | None -> drops <- drops + 1; false
+                else drops <- drops + 1; false
+            elif not pairwise && doneOk && newer then
+                if checkMic3 raw k then
+                    match KeyWrap.unwrap kek k.Data with
+                    | Some kd ->
+                        lastReplay <- k.Replay
+                        installGroup kd
+                        g2Sent <- g2Sent + 1
+                        if sendReply then
+                            sendStaEapol { Info = 3 ||| KeyInfo.MIC ||| KeyInfo.SECURE; KeyLen = 0; Replay = k.Replay
+                                           Nonce = Array.zeroCreate 32; Iv = Array.zeroCreate 16; Rsc = Array.zeroCreate 8
+                                           Mic = Array.zeroCreate 16; Data = [||] } protect pn
+                        true
+                    | None -> drops <- drops + 1; false
+                else drops <- drops + 1; false
+            else drops <- drops + 1; false
+        else drops <- drops + 1; false
+
+    // Receive M1 (keyVer=3), verify wrong keyVer M1 rejected, then accept valid M1 -> send M2.
+    let m1Opt = rxFrames |> Seq.choose (fun r -> extractEapol r false) |> Seq.tryLast
+    let m1RejectWrongVer, m1Ok =
+        match m1Opt with
+        | Some (k, raw) ->
+            let badVer = Array.copy raw
+            badVer.[6] <- (badVer.[6] &&& 0xF8uy) ||| 2uy // keyVer 2 instead of 3
+            let badVerK = Eapol.parse 16 badVer |> Option.get
+            let rej = not (processEapol badVer badVerK false false 0UL) && not ptkOk
+            rxFrames.Clear()
+            let ok = (k.Info &&& 7) = 3 && processEapol raw k true false 0UL
+            rej, ok
+        | None -> false, false
+
+    // Receive M3 (keyVer=3), verify malformed MIC / wrong keyVer M3 dropped silently without teardown, then accept valid M3 -> send M4.
+    let m3Opt = rxFrames |> Seq.choose (fun r -> extractEapol r false) |> Seq.tryLast
+    let m3MalformedDrop, m3Ok =
+        match m3Opt with
+        | Some (k, raw) ->
+            // Flip a byte in the MIC field (offset 81..96).
+            let badMic = Array.copy raw
+            badMic.[81] <- badMic.[81] ^^^ 0xFFuy
+            let badMicK = Eapol.parse 16 badMic |> Option.get
+            let dropBadMic = not (processEapol badMic badMicK false false 0UL) && ptkOk && not doneOk
+            // Rewrite keyVer from 3 to 0.
+            let badVer = Array.copy raw
+            badVer.[6] <- badVer.[6] &&& 0xF8uy
+            let badVerK = Eapol.parse 16 badVer |> Option.get
+            let dropBadVer = not (processEapol badVer badVerK false false 0UL) && ptkOk && not doneOk
+            // Verify HMAC-SHA1 MIC (keyVer 2 algorithm) does not pass keyVer 3 verification.
+            let sha1MicRaw = Eapol.setMic 16 (Array.copy raw) (Kdf.eapolMic kck 2 (Eapol.zeroMic 16 raw))
+            let sha1MicK = Eapol.parse 16 sha1MicRaw |> Option.get
+            let dropSha1Mic = not (processEapol sha1MicRaw sha1MicK false false 0UL) && ptkOk && not doneOk
+            rxFrames.Clear()
+            let ok = (k.Info &&& 7) = 3 && processEapol raw k true false 0UL
+            (dropBadMic && dropBadVer && dropSha1Mic), ok
+        | None -> false, false
+
+    let requiredKeys = wfKeyPairwise ||| wfKeyGroup ||| wfKeyIgtk
+    let hsCompleteOk =
+        m1RejectWrongVer && m1Ok && m3MalformedDrop && m3Ok &&
+        doneOk && (keysInstalled &&& requiredKeys = requiredKeys) &&
+        wpaGtkId = 1 && wpaIgtkId = 4 &&
+        (logs |> Seq.exists (fun l -> l.Contains "4-way handshake complete (AKM 6, PMF True)"))
+
+    // GTK rekey (keyVer=3): verify forged MIC dropped silently, then valid G1 rotates GTK id 1 -> 2, IGTK untouched.
+    let igtkBefore = Array.copy wpaIgtk
+    rxFrames.Clear()
+    let gtkCtlOk = env.Control "gtk-rekey" = "ok"
+    clock.Advance 50_000_000L
+    let gtkRekeyOk =
+        match rxFrames |> Seq.choose (fun r -> extractEapol r true) |> Seq.tryLast with
+        | Some (k, raw) ->
+            let badG1 = Array.copy raw
+            badG1.[96] <- badG1.[96] ^^^ 0x01uy
+            let badG1K = Eapol.parse 16 badG1 |> Option.get
+            let dropBadG1 = not (processEapol badG1 badG1K false true 1UL) && wpaGtkId = 1 && g2Sent = 0
+            let dropWrongVerG1 =
+                let bv = Array.copy raw
+                bv.[6] <- (bv.[6] &&& 0xF8uy) ||| 2uy
+                not (processEapol bv (Eapol.parse 16 bv |> Option.get) false true 1UL) && wpaGtkId = 1 && g2Sent = 0
+            let ok = (k.Info &&& 7) = 3 && processEapol raw k true true 1UL
+            let replayDrop = not (processEapol raw k false true 2UL) && g2Sent = 1
+            gtkCtlOk && dropBadG1 && dropWrongVerG1 && ok && replayDrop &&
+            wpaGtkId = 2 && wpaIgtkId = 4 && eqBytes wpaIgtk igtkBefore &&
+            (logs |> Seq.exists (fun l -> l.Contains "GTK rekey complete (key id 2)"))
+        | None -> false
+
+    // IGTK rekey (keyVer=3): rotates IGTK id 4 -> 5, keeps GTK id 2 unchanged.
+    let gtkBefore2 = Array.copy wpaGtk
+    rxFrames.Clear()
+    let igtkCtlOk = env.Control "igtk-rekey" = "ok"
+    clock.Advance 50_000_000L
+    let igtkRekeyOk =
+        match rxFrames |> Seq.choose (fun r -> extractEapol r true) |> Seq.tryLast with
+        | Some (k, raw) ->
+            let ok = (k.Info &&& 7) = 3 && processEapol raw k true true 2UL
+            igtkCtlOk && ok && wpaIgtkId = 5 && wpaGtkId = 2 && eqBytes wpaGtk gtkBefore2 &&
+            (logs |> Seq.exists (fun l -> l.Contains "IGTK rekey complete (key id 5)"))
+        | None -> false
+
+    env.Aps |> Seq.iter (fun a -> a.Stop())
+    check "wpa-akm-psk256-e2e-and-mic-reject"
+        (rsnSelectOk && startAndVerOk && beaconOk && authOk && assocOk && hsCompleteOk && gtkRekeyOk && igtkRekeyOk)
+        $"rsn={rsnSelectOk} start={startAndVerOk} beacon={beaconOk} auth={authOk} assoc={assocOk} hs={hsCompleteOk} gtk={gtkRekeyOk} igtk={igtkRekeyOk} drops={drops}"
 
 [<EntryPoint>]
 let main _ =
@@ -3997,6 +4361,7 @@ let main _ =
         testKdfEapolMicVectors ()
         testIwlTxQueueAddRespGuard ()
         testIgtkRekeySoftwareInstallAndFail ()
+        testWpaAkmPsk256EndToEndAndMicReject ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

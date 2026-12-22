@@ -151,6 +151,9 @@ let wlParseRsn (state0: WlanState) (e: KPtr) (i: int) =
         if kRd8 p (s * 1<bytes>) = 0 && kRd8 p ((s + 1) * 1<bytes>) = 0x0F &&
            kRd8 p ((s + 2) * 1<bytes>) = 0xAC && kRd8 p ((s + 3) * 1<bytes>) = 4 then ccmp <- true
         k <- k + 1
+    let co = ao + 2 + 4 * ac
+    let caps = if len >= co + 2 then kRd16 p (co * 1<bytes>) else 0
+    let mfp = if caps &&& 0xC0 = 0xC0 then 2 elif caps &&& 0x80 <> 0 then 1 else 0
     let mutable akm = 0
     let mutable j = 0
     while j < ac && ao + 2 + 4 * (j + 1) <= len do
@@ -158,16 +161,14 @@ let wlParseRsn (state0: WlanState) (e: KPtr) (i: int) =
         if kRd8 p (s * 1<bytes>) = 0 && kRd8 p ((s + 1) * 1<bytes>) = 0x0F && kRd8 p ((s + 2) * 1<bytes>) = 0xAC then
             let t = kRd8 p ((s + 3) * 1<bytes>)
             if t = 8 && akm <> 8 then akm <- 8
+            elif t = 6 && mfp > 0 && akm <> 8 then akm <- 6
             elif t = 2 && akm = 0 then akm <- 2
         j <- j + 1
-    let co = ao + 2 + 4 * ac
-    let caps = if len >= co + 2 then kRd16 p (co * 1<bytes>) else 0
-    let mfp = if caps &&& 0xC0 = 0xC0 then 2 elif caps &&& 0x80 <> 0 then 1 else 0
     let valid = len >= 8 && len + 2 <= 96 && kRd16 p 0<bytes> = 1 && kRd8 p 2<bytes> = 0 &&
                 kRd8 p 3<bytes> = 0x0F && kRd8 p 4<bytes> = 0xAC && kRd8 p 5<bytes> = 4 &&
                 ao + 2 + 4 * ac <= len && ccmp
     wlBSet state0 i 96 akm
-    wlBSet state0 i 40 (if not valid then -1 elif akm = 8 && mfp > 0 then wfSecWpa3 elif akm = 2 then wfSecWpa2 else -1)
+    wlBSet state0 i 40 (if not valid then -1 elif akm = 8 && mfp > 0 then wfSecWpa3 elif (akm = 6 && mfp > 0) || akm = 2 then wfSecWpa2 else -1)
     wlBSet state0 i 80 mfp
     let n = if len + 2 > 96 then 96 else len + 2
     kCopy (wlBssRsne state0 i) e (n * 1<bytes>)
@@ -395,7 +396,9 @@ let wlPick (state0: WlanState) (scan: int) (allowPrevious: bool) =
         let band = wlB state0 i 16
         let supported =
             if sec = wfSecOpen then passwordLen = 0
-            elif sec = wfSecWpa2 then passwordLen >= 8 && band <> wfBand6
+            elif sec = wfSecWpa2 then
+                passwordLen >= 8 && band <> wfBand6 &&
+                (wlB state0 i 96 <> 6 || state0.Caps &&& wfCapPmf <> 0)
             elif sec = wfSecWpa3 then
                 passwordLen > 0 && state0.Caps &&& wfCapPmf <> 0 &&
                 (band <> wfBand6 || wlB state0 i 88 = 1)
@@ -743,9 +746,9 @@ let wlOnScanDone (state0: WlanState) (scan: int) (status: int) =
             state0.Tries <- state0.Tries + 1
             if state0.Tries >= 3 then wlGiveUp state0 1 else wlRescan state0
 
-let private wlRekeyFail (state0: WlanState) (st: int) =
+let private wlRekeyFail (state0: WlanState) (isIgtk: bool) (st: int) =
     wlTag ()
-    putS "GTK rekey failed status "
+    putS (if isIgtk then "IGTK rekey failed status " else "GTK rekey failed status ")
     putd st
     nl ()
     wlSendDeauth state0 16
@@ -773,7 +776,7 @@ let wlOnDone (state0: WlanState) (h: int) =
             state0.KeysInstalled <- state0.KeysInstalled ||| m.arg
             wlFinishHandshake state0
     elif op = wfkSetKey && state0.State = wlSConnected && m.cookie > state0.WaitCookie then
-        if st <> 0 then wlRekeyFail state0 st
+        if st <> 0 then wlRekeyFail state0 false st
     elif op = wfkPort && state0.State = wlSPort && m.cookie = state0.WaitCookie then
         if st = 0 then wlConnected state0 else wlFailBss state0
 
@@ -990,13 +993,13 @@ let wlOnSupp (state0: WlanState) (h: int) =
                         if handshake then
                             if sent = 1 then state0.KeysPending <- state0.KeysPending + 1
                             else wlFailBss state0
-                        elif sent <> 1 then wlRekeyFail state0 11
+                        elif sent <> 1 then wlRekeyFail state0 false 11
                     elif handshake then wlFailBss state0
-                    else wlRekeyFail state0 12
+                    else wlRekeyFail state0 false 12
                 elif handshake then wlFailBss state0
-                elif m.flags = wfKeyGroup || (m.flags = wfKeyIgtk && state0.Mfp > 0) then wlRekeyFail state0 22
+                elif m.flags = wfKeyGroup || (m.flags = wfKeyIgtk && state0.Mfp > 0) then wlRekeyFail state0 (m.flags = wfKeyIgtk) 22
             elif handshake then wlFailBss state0
-            elif m.flags = wfKeyGroup || (m.flags = wfKeyIgtk && state0.Mfp > 0) then wlRekeyFail state0 22
+            elif m.flags = wfKeyGroup || (m.flags = wfKeyIgtk && state0.Mfp > 0) then wlRekeyFail state0 (m.flags = wfKeyIgtk) 22
         elif k = wskDone then
             let m = kStruct<WsData> (wfBody h)
             if m.status <> 0 && (state0.State = wlSAssocDone || state0.State = wlSHandshake) then

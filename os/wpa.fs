@@ -2,8 +2,8 @@
 module Wpa
 
 // ============================================================================
-// Supplicant proc (track WF): WPA2-PSK and WPA3-SAE (group 19, hunting-and-
-// pecking or hash-to-element), the 4-way handshake, GTK/IGTK, PMF.
+// Supplicant proc (track WF): WPA2-PSK (AKM 2, AKM 6 SHA256+PMF) and WPA3-SAE
+// (group 19, hunting-and-pecking or hash-to-element), the 4-way handshake, GTK/IGTK, PMF.
 // Talks only to its wired station: start / SAE frames / EAPOL / stop in,
 // SAE frames / EAPOL / keys / done out.  Crypto: the compiler's
 // crypto intrinsics (track C) through their KPtr twins (crypto*K).  All
@@ -340,7 +340,10 @@ let wpMic (state0: WpaState) (out: KPtr) (f: KPtr) (len: int) =
         cryptoAesInitK (wpA state0 wpAes) (wpA state0 wpPtk) 16<bytes> state0.Feat |> ignore
         cryptoAesCmacK (wpA state0 wpAes) out f (len * 1<bytes>) state0.Feat |> ignore
 
-let wpKeyVer (state0: WpaState) = if wpSha1Akm state0 = 1 then 2 else 0
+let wpKeyVer (state0: WpaState) =
+    if state0.Akm = 2 then 2
+    elif state0.Akm = 6 then 3
+    else 0
 
 // Build and send an EAPOL-Key frame: info, replay from rx frame, nonce, key data
 let wpSendKey (state0: WpaState) (info: int) (rx: KPtr) (nonce: KPtr) (data: KPtr) (dataLen: int) =
@@ -497,7 +500,8 @@ let wpStart (state0: WpaState) (h: int) =
     let m = kStruct<WsStart> (wfBody h)
     let maxPassword = 63
     let minPassword = if m.akm = 8 then 1 else 8
-    if (m.akm = 2 || m.akm = 8) && m.pwLen >= minPassword && m.pwLen <= maxPassword &&
+    if (m.akm = 2 || m.akm = 6 || m.akm = 8) && m.pwLen >= minPassword && m.pwLen <= maxPassword &&
+       (m.akm <> 6 || m.mfp > 0) &&
        m.ssidLen > 0 && m.ssidLen <= 32 && m.apRsneLen >= 2 && m.apRsneLen <= 96 &&
        m.ownRsneLen >= 2 && m.ownRsneLen <= 64 && wfFits h (m.pwLen + m.ssidLen + m.apRsneLen + m.ownRsneLen) then
         state0.Attempt <- m.attempt
@@ -523,7 +527,7 @@ let wpStart (state0: WpaState) (h: int) =
         state0.IgtkId <- -1
         state0.Active <- 1
         wpTag ()
-        putS (if state0.Akm = 8 then "start SAE\n" else "start PSK\n")
+        putS (if state0.Akm = 8 then "start SAE\n" elif state0.Akm = 6 then "start PSK256\n" else "start PSK\n")
         if state0.Feat &&& (CRYPTO_FEAT_RDSEED ||| CRYPTO_FEAT_RDRAND) = 0 then
             wpTag ()
             putS "no hardware entropy\n"
