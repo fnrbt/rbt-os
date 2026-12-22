@@ -6121,6 +6121,912 @@ def build_w12_lists_hof() -> bytes:
     return b.build()
 
 
+def build_w13_lists_hof2() -> bytes:
+    """Wave 13: lists:{foldr/3, any/2, all/2, foreach/2} via iterative trampoline."""
+    b = BeamBuilder("w13_lists_hof2")
+
+    # Pre-assigned compact labels (<= 220, under BEAM_MAX_LABELS=256)
+    b.export("main", 0, 2)
+    b.export("preempt_main", 0, 32)
+    b.export("peer_worker", 1, 36)
+    b.export("grow_test", 0, 40)
+    b.export("foreach_gc_test", 0, 44)
+    b.export("tail_foldr", 0, 48)
+    b.export("tail_any", 0, 52)
+    b.export("tail_all", 0, 56)
+    b.export("tail_foreach", 0, 60)
+    b.export("fun_crash_foldr", 0, 64)
+    b.export("fun_crash_any", 0, 68)
+    b.export("fun_crash_all", 0, 72)
+    b.export("fun_crash_foreach", 0, 76)
+    b.export("lists_unknown_foldr2", 0, 80)
+    b.export("lists_unknown_any3", 0, 84)
+    b.export("lists_foldr_heap_limit", 0, 88)
+    b.export("badarg_foldr_nonfun", 0, 92)
+    b.export("badarg_foldr_badarity", 0, 96)
+    b.export("badarg_foldr_badarity_empty", 0, 100)
+    b.export("badarg_foldr_nonlist", 0, 104)
+    b.export("badarg_foldr_improper", 0, 108)
+    b.export("badarg_any_nonfun", 0, 112)
+    b.export("badarg_any_badarity", 0, 116)
+    b.export("badarg_any_improper", 0, 120)
+    b.export("badarg_all_nonfun", 0, 124)
+    b.export("badarg_all_badarity", 0, 128)
+    b.export("badarg_all_improper", 0, 132)
+    b.export("badarg_foreach_nonfun", 0, 136)
+    b.export("badarg_foreach_badarity", 0, 140)
+    b.export("badarg_foreach_improper", 0, 144)
+    b.export("badany_case_clause", 0, 148)
+    b.export("badall_case_clause", 0, 152)
+    b.export("badany_single_case_clause", 0, 156)
+    b.export("badall_single_case_clause", 0, 160)
+
+    # Literals
+    lit_1234 = b.lit([1, 2, 3, 4])
+    lit_789 = b.lit([7, 8, 9])
+    lit_235 = b.lit([2, 3, 5])
+    lit_nested = b.lit([[1, 2], [3, 4]])
+    lit_2_99_100 = b.lit([2, 99, 100])
+    lit_1_3_4_99 = b.lit([1, 3, 4, 99])
+    lit_1_3_5_6 = b.lit([1, 3, 5, 6])
+    lit_1_3_5 = b.lit([1, 3, 5])
+    lit_10_20_30 = b.lit([10, 20, 30])
+    lit_2_4_6 = b.lit([2, 4, 6])
+    lit_1_99_2 = b.lit([1, 99, 2])
+    lit_2_4_5_99 = b.lit([2, 4, 5, 99])
+    lit_2_4_7 = b.lit([2, 4, 7])
+    lit_bad_tup = b.lit((AtomRef("nope"), 9))
+
+    # Lambda table (FunT) - 18 lambdas (<= BEAM_MAX_FUNS=32)
+    f_cons = b.fun_entry("f_cons", 2, 171, 0)              # fun(X, A) -> [X | A]
+    f_dec = b.fun_entry("f_dec", 2, 173, 0)                # fun(X, A) -> A * 10 + X
+    f_dec_env = b.fun_entry("f_dec_env", 2, 175, 1)        # env: Mul; fun(X, A) -> A * Mul + X
+    f_fold_sum = b.fun_entry("f_fold_sum", 2, 177, 0)      # fun(X, A) -> A + X
+    f_nested = b.fun_entry("f_nested", 2, 179, 1)          # env: f_fold_sum; foldl(f_fold_sum, A, Row)
+    f_is_even = b.fun_entry("f_is_even", 1, 181, 0)        # fun(X) -> X rem 2 =:= 0
+    f_even_n99 = b.fun_entry("f_even_n99", 1, 183, 0)      # fun(99) -> badmatch; X -> X rem 2 =:= 0
+    f_eq_env = b.fun_entry("f_eq_env", 1, 186, 1)          # env: Target; X =:= Target
+    f_ge_env = b.fun_entry("f_ge_env", 1, 188, 1)          # env: Min; X >= Min
+    f_any_send = b.fun_entry("f_any_send", 1, 190, 1)      # env: Self; Self ! {any, X}, X =:= 2
+    f_all_send = b.fun_entry("f_all_send", 1, 192, 1)      # env: Self; Self ! {all, X}, X =:= 1
+    f_fe_send = b.fun_entry("f_fe_send", 1, 194, 1)        # env: Self; Self ! {fe, X}, X * 100
+    f_id1 = b.fun_entry("f_id1", 1, 196, 0)                # fun(X) -> X
+    f_bad_tup = b.fun_entry("f_bad_tup", 1, 198, 0)        # fun(_) -> {nope, 9}
+    f_boom1 = b.fun_entry("f_boom1", 1, 200, 0)            # fun(2) -> badmatch; X -> X
+    f_boom2 = b.fun_entry("f_boom2", 2, 203, 0)            # fun(2, A) -> badmatch; (X, A) -> A + X
+    f_sum_t3 = b.fun_entry("f_sum_t3", 2, 206, 0)          # fun({_Tag, _X, V}, A) -> A + V
+    f_fe_burn = b.fun_entry("f_fe_burn", 1, 208, 1)        # env: Self; burn(8), Self ! {gc, X}, 42
+
+    # ------------------------------------------------------------------
+    # main/0 -> {ok, 6197}
+    # ------------------------------------------------------------------
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(4, 0)
+    b.move(I(0), Y(0))  # checksum
+    b.bif0("erlang", "self", Y(1))
+
+    # 1. foldr empty: fun(X, A) -> [X | A] end, 77, [] -> 77
+    b.make_fun3(f_cons, X(0), [])
+    b.move(I(77), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "lists", "foldr")
+    b.is_eq_exact(250, X(0), I(77))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(77), Y(0))
+
+    # 2. foldr single: fun(X, A) -> A * 10 + X end, 5, [3] -> 53
+    b.test_heap(2, 0)
+    b.put_list(I(3), NIL(), X(2))
+    b.make_fun3(f_dec, X(0), [])
+    b.move(I(5), X(1))
+    b.call_ext(3, "lists", "foldr")
+    b.is_eq_exact(250, X(0), I(53))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(53), Y(0))
+
+    # 3. foldr cons identity: [1, 2, 3, 4] -> [1, 2, 3, 4] (+11)
+    b.make_fun3(f_cons, X(0), [])
+    b.move(NIL(), X(1))
+    b.move(lit_1234, X(2))
+    b.call_ext(3, "lists", "foldr")
+    b.is_eq_exact(250, X(0), lit_1234)
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(11), Y(0))
+
+    # 4. foldr math order-sensitive: [1,2,3,4], acc=0 -> 4321
+    b.make_fun3(f_dec, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_1234, X(2))
+    b.call_ext(3, "lists", "foldr")
+    b.is_eq_exact(250, X(0), I(4321))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(4321), Y(0))
+
+    # 5. foldr with closure env Mul=10 on [2, 3, 5] -> 532
+    b.make_fun3(f_dec_env, X(0), [I(10)])
+    b.move(I(0), X(1))
+    b.move(lit_235, X(2))
+    b.call_ext(3, "lists", "foldr")
+    b.is_eq_exact(250, X(0), I(532))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(532), Y(0))
+
+    # 6. nested HOF: foldr calling foldl over [[1,2],[3,4]] -> 10
+    b.make_fun3(f_fold_sum, X(3), [])
+    b.make_fun3(f_nested, X(0), [X(3)])
+    b.move(I(0), X(1))
+    b.move(lit_nested, X(2))
+    b.call_ext(3, "lists", "foldr")
+    b.is_eq_exact(250, X(0), I(10))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(10), Y(0))
+
+    # 7. foldr on literal [7, 8, 9] -> 987
+    b.make_fun3(f_dec, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_789, X(2))
+    b.call_ext(3, "lists", "foldr")
+    b.is_eq_exact(250, X(0), I(987))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(987), Y(0))
+
+    # Checksum so far: 77 + 53 + 11 + 4321 + 532 + 10 + 987 = 5991
+
+    # 8. any empty -> false (+1)
+    b.make_fun3(f_is_even, X(0), [])
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "any")
+    b.is_eq_exact(250, X(0), b.A("false"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(1), Y(0))
+
+    # 9. any short-circuit first: [2, 99, 100] -> true (+2)
+    b.make_fun3(f_even_n99, X(0), [])
+    b.move(lit_2_99_100, X(1))
+    b.call_ext(2, "lists", "any")
+    b.is_eq_exact(250, X(0), b.A("true"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(2), Y(0))
+
+    # 10. any short-circuit mid: [1, 3, 4, 99] -> true (+4)
+    b.make_fun3(f_even_n99, X(0), [])
+    b.move(lit_1_3_4_99, X(1))
+    b.call_ext(2, "lists", "any")
+    b.is_eq_exact(250, X(0), b.A("true"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(4), Y(0))
+
+    # 11. any last: [1, 3, 5, 6] -> true (+8)
+    b.make_fun3(f_is_even, X(0), [])
+    b.move(lit_1_3_5_6, X(1))
+    b.call_ext(2, "lists", "any")
+    b.is_eq_exact(250, X(0), b.A("true"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(8), Y(0))
+
+    # 12. any none: [1, 3, 5] -> false (+16)
+    b.make_fun3(f_is_even, X(0), [])
+    b.move(lit_1_3_5, X(1))
+    b.call_ext(2, "lists", "any")
+    b.is_eq_exact(250, X(0), b.A("false"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(16), Y(0))
+
+    # 13. any closure env Target=20 on [10, 20, 30] -> true (+32)
+    b.make_fun3(f_eq_env, X(0), [I(20)])
+    b.move(lit_10_20_30, X(1))
+    b.call_ext(2, "lists", "any")
+    b.is_eq_exact(250, X(0), b.A("true"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(32), Y(0))
+
+    # 14. any short-circuit side-effect count: sends {any, 1}, {any, 2} only (+12)
+    b.make_fun3(f_any_send, X(0), [Y(1)])
+    b.move(lit_1234, X(1))
+    b.call_ext(2, "lists", "any")
+    b.is_eq_exact(250, X(0), b.A("true"))
+    b.move(b.A("any"), X(0))
+    b.move(I(1), X(1))
+    b.call(2, 211)  # expect_tag_val(any, 1)
+    b.move(b.A("any"), X(0))
+    b.move(I(2), X(1))
+    b.call(2, 211)  # expect_tag_val(any, 2)
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(12), Y(0))
+
+    # 15. all empty -> true (+1)
+    b.make_fun3(f_is_even, X(0), [])
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "all")
+    b.is_eq_exact(250, X(0), b.A("true"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(1), Y(0))
+
+    # 16. all match: [2, 4, 6] -> true (+2)
+    b.make_fun3(f_is_even, X(0), [])
+    b.move(lit_2_4_6, X(1))
+    b.call_ext(2, "lists", "all")
+    b.is_eq_exact(250, X(0), b.A("true"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(2), Y(0))
+
+    # 17. all short-circuit first: [1, 99, 2] -> false (+4)
+    b.make_fun3(f_even_n99, X(0), [])
+    b.move(lit_1_99_2, X(1))
+    b.call_ext(2, "lists", "all")
+    b.is_eq_exact(250, X(0), b.A("false"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(4), Y(0))
+
+    # 18. all short-circuit mid: [2, 4, 5, 99] -> false (+8)
+    b.make_fun3(f_even_n99, X(0), [])
+    b.move(lit_2_4_5_99, X(1))
+    b.call_ext(2, "lists", "all")
+    b.is_eq_exact(250, X(0), b.A("false"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(8), Y(0))
+
+    # 19. all last: [2, 4, 7] -> false (+16)
+    b.make_fun3(f_is_even, X(0), [])
+    b.move(lit_2_4_7, X(1))
+    b.call_ext(2, "lists", "all")
+    b.is_eq_exact(250, X(0), b.A("false"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(16), Y(0))
+
+    # 20. all closure env Min=10 on [10, 20, 30] -> true (+32)
+    b.make_fun3(f_ge_env, X(0), [I(10)])
+    b.move(lit_10_20_30, X(1))
+    b.call_ext(2, "lists", "all")
+    b.is_eq_exact(250, X(0), b.A("true"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(32), Y(0))
+
+    # 21. all short-circuit side-effect count: sends {all, 1}, {all, 2} only (+21)
+    b.make_fun3(f_all_send, X(0), [Y(1)])
+    b.move(lit_1234, X(1))
+    b.call_ext(2, "lists", "all")
+    b.is_eq_exact(250, X(0), b.A("false"))
+    b.move(b.A("all"), X(0))
+    b.move(I(1), X(1))
+    b.call(2, 211)
+    b.move(b.A("all"), X(0))
+    b.move(I(2), X(1))
+    b.call(2, 211)
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(21), Y(0))
+
+    # 22. foreach empty -> ok (+5)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "foreach")
+    b.is_eq_exact(250, X(0), b.A("ok"))
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(5), Y(0))
+
+    # 23. foreach left-to-right side effects & non-ok return ignored (+60)
+    b.make_fun3(f_fe_send, X(0), [Y(1)])
+    b.move(lit_10_20_30, X(1))
+    b.call_ext(2, "lists", "foreach")
+    b.is_eq_exact(250, X(0), b.A("ok"))
+    b.move(b.A("fe"), X(0))
+    b.move(I(10), X(1))
+    b.call(2, 211)
+    b.move(b.A("fe"), X(0))
+    b.move(I(20), X(1))
+    b.call(2, 211)
+    b.move(b.A("fe"), X(0))
+    b.move(I(30), X(1))
+    b.call(2, 211)
+    b.gc_bif2(250, 2, "erlang", "+", Y(0), I(60), Y(0))
+
+    # Verify NO stray messages left in mailbox (neither {any,3} nor {all,3})
+    b.loop_rec(3, X(0))
+    b.badmatch(X(0))
+    b.label(3)
+
+    # Total: 5991 + 75 + 84 + 65 = 6215
+    b.test_heap(3, 0)
+    b.put_tuple2(X(0), [b.A("ok"), Y(0)])
+    b.deallocate(4)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # preempt_main/0 -> {ok, 120}
+    # ------------------------------------------------------------------
+    b.label(31)
+    b.func_info("preempt_main", 0)
+    b.label(32)
+    b.allocate(2, 0)
+    b.bif0("erlang", "self", X(1))
+    b.test_heap(2, 2)
+    b.put_list(X(1), NIL(), X(2))
+    b.move(b.A("w13_lists_hof2"), X(0))
+    b.move(b.A("peer_worker"), X(1))
+    b.call_ext(3, "erlang", "spawn")
+    b.move(X(0), Y(0))
+
+    b.move(I(15), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 221)  # build_seq(15, [])
+    b.move(X(0), Y(1))
+
+    # foreach sending {gc, 1..15} to self with burn(8)
+    b.bif0("erlang", "self", X(3))
+    b.make_fun3(f_fe_burn, X(0), [X(3)])
+    b.move(Y(1), X(1))
+    b.call_ext(2, "lists", "foreach")
+    b.is_eq_exact(250, X(0), b.A("ok"))
+
+    # foldr summing 1..15 = 120
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(I(0), X(1))
+    b.move(Y(1), X(2))
+    b.call_ext(3, "lists", "foldr")
+    b.is_eq_exact(250, X(0), I(120))
+    b.move(X(0), Y(1))
+
+    # Wait for peer {pong, 42} (skipping {gc, 1..15} via selective receive)
+    b.label(33)
+    b.loop_rec(34, X(0))
+    b.is_tuple(37, X(0))
+    b.test_arity(37, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(37, X(1), b.A("pong"))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(250, X(2), I(42))
+    b.remove_message()
+    b.test_heap(3, 0)
+    b.put_tuple2(X(0), [b.A("ok"), Y(1)])
+    b.deallocate(2)
+    b.ret()
+    b.label(37)
+    b.loop_rec_end(33)
+    b.label(34)
+    b.wait(33)
+
+    # peer_worker(Parent) -> Parent ! {pong, 42}
+    b.label(35)
+    b.func_info("peer_worker", 1)
+    b.label(36)
+    b.allocate(1, 1)
+    b.move(X(0), Y(0))
+    b.move(I(12), X(0))
+    b.call(1, 226)  # burn(12)
+    b.test_heap(3, 0)
+    b.put_tuple2(X(1), [b.A("pong"), I(42)])
+    b.move(Y(0), X(0))
+    b.send()
+    b.deallocate(1)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # grow_test/0 -> {ok, 3240} (foldr reversing 80 tagged tuples across growth)
+    # ------------------------------------------------------------------
+    b.label(39)
+    b.func_info("grow_test", 0)
+    b.label(40)
+    b.allocate(1, 0)
+    b.move(I(80), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 231)  # build_tagged_seq(80, [])
+    b.move(X(0), X(2))
+    b.make_fun3(f_sum_t3, X(0), [])
+    b.move(I(0), X(1))
+    b.call_ext(3, "lists", "foldr")
+    b.is_eq_exact(250, X(0), I(3240))
+    b.test_heap(3, 1)
+    b.put_tuple2(X(0), [b.A("ok"), X(0)])
+    b.deallocate(1)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # foreach_gc_test/0 -> {ok, 136} (16 elems with GC churn, verified FIFO)
+    # ------------------------------------------------------------------
+    b.label(43)
+    b.func_info("foreach_gc_test", 0)
+    b.label(44)
+    b.allocate(2, 0)
+    b.bif0("erlang", "self", Y(0))
+    b.move(I(16), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 221)  # build_seq(16, [])
+    b.move(X(0), X(1))
+    b.make_fun3(f_fe_burn, X(0), [Y(0)])
+    b.call_ext(2, "lists", "foreach")
+    b.is_eq_exact(250, X(0), b.A("ok"))
+    b.move(I(1), X(0))
+    b.move(I(16), X(1))
+    b.move(I(0), X(2))
+    b.call(3, 236)  # drain_gc_seq(1, 16, 0) -> 136
+    b.is_eq_exact(250, X(0), I(136))
+    b.test_heap(3, 1)
+    b.put_tuple2(X(0), [b.A("ok"), X(0)])
+    b.deallocate(2)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Tail-position HOF calls (cp_pc == BEAM_CP_SENTINEL)
+    # ------------------------------------------------------------------
+    b.label(47)
+    b.func_info("tail_foldr", 0)
+    b.label(48)
+    b.make_fun3(f_dec, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_1234, X(2))
+    b.call_ext_only(3, "lists", "foldr")
+
+    b.label(51)
+    b.func_info("tail_any", 0)
+    b.label(52)
+    b.make_fun3(f_even_n99, X(0), [])
+    b.move(lit_2_99_100, X(1))
+    b.call_ext_only(2, "lists", "any")
+
+    b.label(55)
+    b.func_info("tail_all", 0)
+    b.label(56)
+    b.make_fun3(f_even_n99, X(0), [])
+    b.move(lit_1_99_2, X(1))
+    b.call_ext_only(2, "lists", "all")
+
+    b.label(59)
+    b.func_info("tail_foreach", 0)
+    b.label(60)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "foreach")
+
+    # ------------------------------------------------------------------
+    # Crash traces inside closures (must include {lists, HOF, Arity})
+    # ------------------------------------------------------------------
+    b.label(63)
+    b.func_info("fun_crash_foldr", 0)
+    b.label(64)
+    b.make_fun3(f_boom2, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_1234, X(2))
+    b.call_ext(3, "lists", "foldr")
+    b.ret()
+
+    b.label(67)
+    b.func_info("fun_crash_any", 0)
+    b.label(68)
+    b.make_fun3(f_boom1, X(0), [])
+    b.move(lit_2_99_100, X(1))
+    b.call_ext(2, "lists", "any")
+    b.ret()
+
+    b.label(71)
+    b.func_info("fun_crash_all", 0)
+    b.label(72)
+    b.make_fun3(f_boom1, X(0), [])
+    b.move(lit_2_99_100, X(1))
+    b.call_ext(2, "lists", "all")
+    b.ret()
+
+    b.label(75)
+    b.func_info("fun_crash_foreach", 0)
+    b.label(76)
+    b.make_fun3(f_boom1, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext(2, "lists", "foreach")
+    b.ret()
+
+    # Unknown lists:* -> fail closed with cap_denied
+    b.label(79)
+    b.func_info("lists_unknown_foldr2", 0)
+    b.label(80)
+    b.move(I(1), X(0))
+    b.move(NIL(), X(1))
+    b.call_ext_only(2, "lists", "foldr")
+
+    b.label(83)
+    b.func_info("lists_unknown_any3", 0)
+    b.label(84)
+    b.move(I(1), X(0))
+    b.move(I(2), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext_only(3, "lists", "any")
+
+    # foldr heap_limit check (reversing huge list under 3-page cap)
+    b.label(87)
+    b.func_info("lists_foldr_heap_limit", 0)
+    b.label(88)
+    b.allocate(0, 0)
+    b.move(I(220), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 221)  # build_seq(220, [])
+    b.move(X(0), X(2))
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(I(0), X(1))
+    b.call_ext_last(3, "lists", "foldr", 0)
+
+    # ------------------------------------------------------------------
+    # Badarg & case_clause exports
+    # ------------------------------------------------------------------
+    b.label(91)
+    b.func_info("badarg_foldr_nonfun", 0)
+    b.label(92)
+    b.move(b.A("not_a_fun"), X(0))
+    b.move(I(0), X(1))
+    b.move(lit_1234, X(2))
+    b.call_ext_only(3, "lists", "foldr")
+
+    b.label(95)
+    b.func_info("badarg_foldr_badarity", 0)
+    b.label(96)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_1234, X(2))
+    b.call_ext_only(3, "lists", "foldr")
+
+    b.label(99)
+    b.func_info("badarg_foldr_badarity_empty", 0)
+    b.label(100)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(I(0), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext_only(3, "lists", "foldr")
+
+    b.label(103)
+    b.func_info("badarg_foldr_nonlist", 0)
+    b.label(104)
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(I(0), X(1))
+    b.move(I(42), X(2))
+    b.call_ext_only(3, "lists", "foldr")
+
+    b.label(107)
+    b.func_info("badarg_foldr_improper", 0)
+    b.label(108)
+    b.test_heap(2, 0)
+    b.put_list(I(1), I(2), X(2))
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(I(0), X(1))
+    b.call_ext_only(3, "lists", "foldr")
+
+    b.label(111)
+    b.func_info("badarg_any_nonfun", 0)
+    b.label(112)
+    b.move(I(7), X(0))
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "any")
+
+    b.label(115)
+    b.func_info("badarg_any_badarity", 0)
+    b.label(116)
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "any")
+
+    b.label(119)
+    b.func_info("badarg_any_improper", 0)
+    b.label(120)
+    b.test_heap(2, 0)
+    b.put_list(I(2), I(3), X(1))
+    b.make_fun3(f_is_even, X(0), [])
+    b.call_ext_only(2, "lists", "any")
+
+    b.label(123)
+    b.func_info("badarg_all_nonfun", 0)
+    b.label(124)
+    b.move(b.A("bad"), X(0))
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "all")
+
+    b.label(127)
+    b.func_info("badarg_all_badarity", 0)
+    b.label(128)
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "all")
+
+    b.label(131)
+    b.func_info("badarg_all_improper", 0)
+    b.label(132)
+    b.test_heap(2, 0)
+    b.put_list(I(1), I(2), X(1))
+    b.make_fun3(f_is_even, X(0), [])
+    b.call_ext_only(2, "lists", "all")
+
+    b.label(135)
+    b.func_info("badarg_foreach_nonfun", 0)
+    b.label(136)
+    b.move(b.A("bad"), X(0))
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "foreach")
+
+    b.label(139)
+    b.func_info("badarg_foreach_badarity", 0)
+    b.label(140)
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "foreach")
+
+    b.label(143)
+    b.func_info("badarg_foreach_improper", 0)
+    b.label(144)
+    b.test_heap(2, 0)
+    b.put_list(I(1), I(2), X(1))
+    b.make_fun3(f_id1, X(0), [])
+    b.call_ext_only(2, "lists", "foreach")
+
+    b.label(147)
+    b.func_info("badany_case_clause", 0)
+    b.label(148)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "any")
+
+    b.label(151)
+    b.func_info("badall_case_clause", 0)
+    b.label(152)
+    b.make_fun3(f_bad_tup, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "all")
+
+    b.label(155)
+    b.func_info("badany_single_case_clause", 0)
+    b.label(156)
+    b.test_heap(2, 0)
+    b.put_list(I(42), NIL(), X(1))
+    b.make_fun3(f_id1, X(0), [])
+    b.call_ext_only(2, "lists", "any")
+
+    b.label(159)
+    b.func_info("badall_single_case_clause", 0)
+    b.label(160)
+    b.test_heap(2, 0)
+    b.put_list(I(42), NIL(), X(1))
+    b.make_fun3(f_id1, X(0), [])
+    b.call_ext_only(2, "lists", "all")
+
+    # ------------------------------------------------------------------
+    # Lambdas
+    # ------------------------------------------------------------------
+    # f_cons(X, A) -> [X | A]
+    b.label(170)
+    b.func_info("f_cons", 2)
+    b.label(171)
+    b.test_heap(2, 2)
+    b.put_list(X(0), X(1), X(0))
+    b.ret()
+
+    # f_dec(X, A) -> A * 10 + X
+    b.label(172)
+    b.func_info("f_dec", 2)
+    b.label(173)
+    b.gc_bif2(250, 2, "erlang", "*", X(1), I(10), X(1))
+    b.gc_bif2(250, 2, "erlang", "+", X(1), X(0), X(0))
+    b.ret()
+
+    # f_dec_env(X, A, Mul) -> A * Mul + X
+    b.label(174)
+    b.func_info("f_dec_env", 3)
+    b.label(175)
+    b.gc_bif2(250, 3, "erlang", "*", X(1), X(2), X(1))
+    b.gc_bif2(250, 2, "erlang", "+", X(1), X(0), X(0))
+    b.ret()
+
+    # f_fold_sum(X, A) -> A + X
+    b.label(176)
+    b.func_info("f_fold_sum", 2)
+    b.label(177)
+    b.gc_bif2(250, 2, "erlang", "+", X(1), X(0), X(0))
+    b.ret()
+
+    # f_nested(Row, Acc, SumFun) -> lists:foldl(SumFun, Acc, Row)
+    b.label(178)
+    b.func_info("f_nested", 3)
+    b.label(179)
+    b.move(X(0), X(3))  # Row
+    b.move(X(2), X(0))  # SumFun
+    b.move(X(3), X(2))  # Row
+    b.call_ext_only(3, "lists", "foldl")
+
+    # f_is_even(X) -> X rem 2 =:= 0
+    b.label(180)
+    b.func_info("f_is_even", 1)
+    b.label(181)
+    b.gc_bif2(250, 1, "erlang", "rem", X(0), I(2), X(0))
+    b.bif2(250, "erlang", "=:=", X(0), I(0), X(0))
+    b.ret()
+
+    # f_even_n99(99) -> badmatch; (X) -> X rem 2 =:= 0
+    b.label(182)
+    b.func_info("f_even_n99", 1)
+    b.label(183)
+    b.is_eq_exact(184, X(0), I(99))
+    b.badmatch(X(0))
+    b.label(184)
+    b.gc_bif2(250, 1, "erlang", "rem", X(0), I(2), X(0))
+    b.bif2(250, "erlang", "=:=", X(0), I(0), X(0))
+    b.ret()
+
+    # f_eq_env(X, Target) -> X =:= Target
+    b.label(185)
+    b.func_info("f_eq_env", 2)
+    b.label(186)
+    b.bif2(250, "erlang", "=:=", X(0), X(1), X(0))
+    b.ret()
+
+    # f_ge_env(X, Min) -> X >= Min
+    b.label(187)
+    b.func_info("f_ge_env", 2)
+    b.label(188)
+    b.bif2(250, "erlang", ">=", X(0), X(1), X(0))
+    b.ret()
+
+    # f_any_send(X, Self) -> Self ! {any, X}, X =:= 2
+    b.label(189)
+    b.func_info("f_any_send", 2)
+    b.label(190)
+    b.allocate(1, 2)
+    b.move(X(0), Y(0))
+    b.test_heap(3, 2)
+    b.put_tuple2(X(2), [b.A("any"), X(0)])
+    b.move(X(1), X(0))
+    b.move(X(2), X(1))
+    b.send()
+    b.bif2(250, "erlang", "=:=", Y(0), I(2), X(0))
+    b.deallocate(1)
+    b.ret()
+
+    # f_all_send(X, Self) -> Self ! {all, X}, X =:= 1
+    b.label(191)
+    b.func_info("f_all_send", 2)
+    b.label(192)
+    b.allocate(1, 2)
+    b.move(X(0), Y(0))
+    b.test_heap(3, 2)
+    b.put_tuple2(X(2), [b.A("all"), X(0)])
+    b.move(X(1), X(0))
+    b.move(X(2), X(1))
+    b.send()
+    b.bif2(250, "erlang", "=:=", Y(0), I(1), X(0))
+    b.deallocate(1)
+    b.ret()
+
+    # f_fe_send(X, Self) -> Self ! {fe, X}, X * 100
+    b.label(193)
+    b.func_info("f_fe_send", 2)
+    b.label(194)
+    b.allocate(1, 2)
+    b.move(X(0), Y(0))
+    b.test_heap(3, 2)
+    b.put_tuple2(X(2), [b.A("fe"), X(0)])
+    b.move(X(1), X(0))
+    b.move(X(2), X(1))
+    b.send()
+    b.gc_bif2(250, 0, "erlang", "*", Y(0), I(100), X(0))
+    b.deallocate(1)
+    b.ret()
+
+    # f_id1(X) -> X
+    b.label(195)
+    b.func_info("f_id1", 1)
+    b.label(196)
+    b.ret()
+
+    # f_bad_tup(_) -> {nope, 9}
+    b.label(197)
+    b.func_info("f_bad_tup", 1)
+    b.label(198)
+    b.move(lit_bad_tup, X(0))
+    b.ret()
+
+    # f_boom1(2) -> badmatch; (X) -> X
+    b.label(199)
+    b.func_info("f_boom1", 1)
+    b.label(200)
+    b.is_eq_exact(201, X(0), I(2))
+    b.badmatch(X(0))
+    b.label(201)
+    b.ret()
+
+    # f_boom2(2, A) -> badmatch; (X, A) -> A + X
+    b.label(202)
+    b.func_info("f_boom2", 2)
+    b.label(203)
+    b.is_eq_exact(204, X(0), I(2))
+    b.badmatch(X(0))
+    b.label(204)
+    b.gc_bif2(250, 2, "erlang", "+", X(1), X(0), X(0))
+    b.ret()
+
+    # f_sum_t3({_Tag, _X, V}, A) -> A + V
+    b.label(205)
+    b.func_info("f_sum_t3", 2)
+    b.label(206)
+    b.get_tuple_element(X(0), 2, X(2))
+    b.gc_bif2(250, 2, "erlang", "+", X(1), X(2), X(0))
+    b.ret()
+
+    # f_fe_burn(X, Self) -> burn(16), Self ! {gc, X}, 42
+    b.label(207)
+    b.func_info("f_fe_burn", 2)
+    b.label(208)
+    b.allocate(2, 2)
+    b.move(X(0), Y(0))
+    b.move(X(1), Y(1))
+    b.move(I(16), X(0))
+    b.call(1, 226)  # burn(16)
+    b.test_heap(3, 0)
+    b.put_tuple2(X(1), [b.A("gc"), Y(0)])
+    b.move(Y(1), X(0))
+    b.send()
+    b.move(I(42), X(0))
+    b.deallocate(2)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    # expect_tag_val(Tag, Val) -> ok (asserts next message in mailbox is {Tag, Val})
+    b.label(210)
+    b.func_info("expect_tag_val", 2)
+    b.label(211)
+    b.loop_rec(250, X(2))
+    b.is_tuple(250, X(2))
+    b.test_arity(250, X(2), 2)
+    b.get_tuple_element(X(2), 0, X(3))
+    b.is_eq_exact(250, X(3), X(0))
+    b.get_tuple_element(X(2), 1, X(3))
+    b.is_eq_exact(250, X(3), X(1))
+    b.remove_message()
+    b.move(b.A("ok"), X(0))
+    b.ret()
+
+    # build_seq(N, Acc) -> [1..N | Acc]
+    b.label(220)
+    b.func_info("build_seq", 2)
+    b.label(221)
+    b.is_eq_exact(222, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(222)
+    b.test_heap(2, 2)
+    b.put_list(X(0), X(1), X(1))
+    b.gc_bif2(250, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 221)
+
+    # burn(N) -> ok
+    b.label(225)
+    b.func_info("burn", 1)
+    b.label(226)
+    b.is_eq_exact(227, X(0), I(0))
+    b.move(b.A("ok"), X(0))
+    b.ret()
+    b.label(227)
+    b.test_heap(5, 1)
+    b.put_tuple2(X(1), [X(0), I(1), I(2), I(3)])
+    b.gc_bif2(250, 1, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(1, 226)
+
+    # build_tagged_seq(N, Acc) -> [{t, 1, 1}, ..., {t, N, N} | Acc]
+    b.label(230)
+    b.func_info("build_tagged_seq", 2)
+    b.label(231)
+    b.is_eq_exact(232, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(232)
+    b.test_heap(6, 2)
+    b.put_tuple2(X(2), [b.A("t"), X(0), X(0)])
+    b.put_list(X(2), X(1), X(1))
+    b.gc_bif2(250, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 231)
+
+    # drain_gc_seq(Cur, Max, Sum) -> Sum
+    b.label(235)
+    b.func_info("drain_gc_seq", 3)
+    b.label(236)
+    b.bif2(250, "erlang", ">", X(0), X(1), X(3))
+    b.is_eq_exact(237, X(3), b.A("true"))
+    b.move(X(2), X(0))
+    b.ret()
+    b.label(237)
+    b.loop_rec(250, X(3))
+    b.is_tuple(250, X(3))
+    b.test_arity(250, X(3), 2)
+    b.get_tuple_element(X(3), 0, X(4))
+    b.is_eq_exact(250, X(4), b.A("gc"))
+    b.get_tuple_element(X(3), 1, X(4))
+    b.is_eq_exact(250, X(4), X(0))
+    b.remove_message()
+    b.gc_bif2(250, 3, "erlang", "+", X(2), X(0), X(2))
+    b.gc_bif2(250, 3, "erlang", "+", X(0), I(1), X(0))
+    b.call_only(3, 236)
+
+    # Assert trap
+    b.label(250)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -6142,6 +7048,7 @@ FIXTURES = {
     "w10_maps_lists": build_w10_maps_lists,
     "w11_lists_extra": build_w11_lists_extra,
     "w12_lists_hof": build_w12_lists_hof,
+    "w13_lists_hof2": build_w13_lists_hof2,
 }
 
 
