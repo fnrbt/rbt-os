@@ -665,6 +665,70 @@ cold:
     `0x3FFFCu` masking, wraparound writeback updates, rings 1 & 2 cross-ring
     isolation from `wb0`, invalid `RB_SIZE` `RPTR_REARM` silence, and `Reset()`.
 
+Wave 15 extends `fakeamd/Core/Navi22.fs`, `fakeamd/Tests/Program.fs` and
+`fakeamd/DERIVED.md` while keeping the default 3-arg `Navi22` constructor and
+`--chip navi22` invocation cold:
+- **`SDMA`/`CP`/`MEC` `RPTR` writeback fault latching & paused-IB `WPTR_POLL_ADDR` hygiene (`fakeamd/Core/Navi22.fs`)**:
+  - Changed `sdmaWriteRptr` (`SDMA0_GFX_RB_RPTR_ADDR_{LO,HI}`, gated on
+    `SDMA0_GFX_RB_CNTL` bit 12, `rbVmid`), `cpWriteRptr` (`CP_RB0_RPTR_ADDR{,_HI}`,
+    gated on `CP_RB0_CNTL` bit 27 = 0, VMID 0 GART), and `writeHqdRptr`
+    (`CP_HQD_PQ_RPTR_REPORT_ADDR{,_HI}`, `hqdVmid q`) to return `bool` instead of
+    discarding `writeMcU64V`/`writeMcU32V` failures. On unmapped (or
+    page-straddling) writeback faults, the MMIO `RPTR` register and ring pointer
+    still reflect executed packets, GFXHUB latches the `RW=1` fault + retry IV,
+    and `s.Faulted` / `cpFaulted` / `q.Faulted` latches `true` until a
+    subsequent run completes execution and writeback cleanly.
+  - Preserved already-latched `Faulted` state across blocked polls while an
+    active IB remains paused (`if ibBlocked then Faulted || ibFaulted else ibFaulted`)
+    in `runSdma`, `runCp` and `runHqdQueue`, preventing a retry tick of a paused
+    IB from clearing an `RPTR` writeback fault latched at IB launch.
+  - Added `PollForce` to `Navi22HqdQueue` and refreshed `q.WptrPollAddr`,
+    `q.LastPolledWptr`, and `q.PollForce <- true` on MMIO writes to
+    `CP_HQD_PQ_WPTR_POLL_ADDR{,_HI}`, matching `CP_RB_WPTR_POLL_ADDR_{LO,HI}` and
+    `SDMA0_GFX_RB_WPTR_POLL_ADDR_{LO,HI}` so live poll-address retargeting
+    (including same-value `wptr` or unmapped poll addresses) works uniformly
+    across paused `runSdmaIb` and `resumeIbStack` without corrupting active IB
+    state or losing pending ring work.
+- **`IH_RB_WPTR` overflow-clear writeback deferral audit (`fakeamd/Core/Ih.fs`, `fakeamd/Core/Navi22.fs`)**:
+  - Confirmed exact overflow-clear WB deferral parity between `Ih4` and `Navi22`:
+    - Normal IV post: updates `IH_RB_WPTR` MMIO register, writes DMA writeback
+      (`IH_RB_WPTR_ADDR_{LO,HI}` when WB enabled; ring 0 only in `Navi22`), and
+      raises vector 0.
+    - Ring-full overflow: sets `RB_OVERFLOW` bit 0 (when `WPTR_OVERFLOW_ENABLE`
+      bit 16 is set), increments `Dropped`, reports `wptr ||| 1u` via MMIO read,
+      writes `wptr ||| 1u` to the DMA WB address, and raises vector 0.
+    - `IH_RB_CNTL` bit 31 (`WPTR_OVERFLOW_CLEAR`) write: clears `RB_OVERFLOW`
+      and updates the MMIO `IH_RB_WPTR` register (preserving unmasked `wptr`),
+      while **deferring** DMA WB until the next IV post or overflow event.
+    - `IH_RB_WPTR` MMIO write: masks `wptr` to `0x3FFFCu`, clears `RB_OVERFLOW`,
+      updates the MMIO register, and **defers** DMA WB until the next IV post
+      or overflow event.
+  - Rationale (Linux v7.0 `vega10_ih.c`, `navi10_ih.c`): the driver clears
+    `RB_OVERFLOW` by pulsing `IH_RB_CNTL.WPTR_OVERFLOW_CLEAR` (`1 -> 0`) and
+    masks `RB_OVERFLOW` out of its local `wptr` copy rather than waiting for a
+    synchronous DMA writeback triggered by the clear. Deferring DMA WB avoids
+    spurious host-memory writes on register clear while guaranteeing the next
+    hardware IV event overwrites any stale overflow bit in memory.
+  - Minor internal (non-breaking) differences left untouched in `Ih4.fs`:
+    `Ih4.Post` on overflow and `OnWrite(IH_RB_WPTR)` leave raw backing storage
+    unmasked/stale because `OnRead(IH_RB_WPTR)` always returns `wptrReg ()`;
+    `Navi22.ihWriteback` additionally guards `wb <> 0UL` and `Navi22.ihRingSizeOf`
+    bounds `RB_SIZE` shift to `[4..16]`. Both treat `WPTR_OVERFLOW_CLEAR` as
+    write-1-triggered rather than requiring a trailing write-0 to re-arm.
+- **Stress tests (`fakeamd/Tests/Program.fs`)**:
+  - Extended `testVegaWraparoundRegressions` to verify `Ih4` WB deferral across
+    both `IH_RB_CNTL` bit 31 and unmasked wrapped `IH_RB_WPTR` MMIO clears,
+    plus WB refresh on the next `ih.Post`.
+  - Added `testNavi22RptrWbFaultAndPausedIbPollStress` covering disabled-WB
+    silence, unmapped `SDMA0`/`SDMA1` `SDMA0_GFX_RB_RPTR_ADDR_{LO,HI}`
+    (including page-straddling `+0xFFC` 8-byte writeback fault), unmapped `CP`
+    `CP_RB0_RPTR_ADDR{,_HI}` (VMID 0 GART), unmapped `MEC` HQD
+    `CP_HQD_PQ_RPTR_REPORT_ADDR{,_HI}` (VMID 4), remap +
+    `GCVM_INVALIDATE_ENG0_REQ` recovery, fault persistence across paused-IB
+    polls, live `WPTR_POLL_ADDR` retargeting (same numeric `wptr` / `PollForce`
+    and unmapped poll deferral) across paused `runSdmaIb` and nested
+    `resumeIbStack`, `Reset()`, and cold 3-arg silence.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
