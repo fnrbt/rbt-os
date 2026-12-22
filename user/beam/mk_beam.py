@@ -9768,6 +9768,416 @@ def build_w16_lists_more() -> bytes:
     return b.build()
 
 
+def build_w17_lists_util() -> bytes:
+    """Wave 17: lists:{split/2, seq/2, seq/3, last/1, nthtail/2, nth/2}."""
+    b = BeamBuilder("w17_lists_util")
+    for fn, arity, lbl in [
+        ("main", 0, 2),
+        ("grow_main", 0, 11),
+        ("badarg_case", 1, 21),
+        ("fc_case", 1, 61),
+        ("cycle_case", 2, 101),
+        ("heap_limit_case", 1, 121),
+        ("unknown_case", 1, 141),
+        ("tail_seq", 2, 161),
+        ("tail_seq3", 3, 163),
+        ("tail_split", 2, 165),
+        ("tail_last", 1, 167),
+        ("tail_nth", 2, 169),
+        ("tail_nthtail", 2, 171),
+    ]:
+        b.export(fn, arity, lbl)
+
+    def make_list(elems: List[Op], dst: Op, live: int, tail: Op | None = None) -> None:
+        if tail is None:
+            b.move(NIL(), dst)
+        else:
+            b.move(tail, dst)
+        if not elems:
+            return
+        b.test_heap(2 * len(elems), live)
+        for e in reversed(elems):
+            b.put_list(e, dst, dst)
+
+    def make_tuple(elems: List[Op], dst: Op, live: int) -> None:
+        b.test_heap(len(elems) + 1, live)
+        b.put_tuple2(dst, elems)
+
+    def assert_eq(got: Op, exp: Op) -> None:
+        b.is_eq_exact(220, got, exp)
+
+    SMALL_MIN = -(1 << 60)
+    SMALL_MAX = (1 << 60) - 1
+
+    # main() -> {ok, 1717}
+    b.label(1); b.func_info("main", 0); b.label(2)
+    b.allocate(4, 0)
+
+    # --- lists:seq/2 ---
+    b.move(I(1), X(0)); b.move(I(5), X(1))
+    b.call_ext(2, "lists", "seq")
+    make_list([I(1), I(2), I(3), I(4), I(5)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(5), X(0)); b.move(I(5), X(1))
+    b.call_ext(2, "lists", "seq")
+    make_list([I(5)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(5), X(0)); b.move(I(4), X(1))
+    b.call_ext(2, "lists", "seq")
+    assert_eq(X(0), NIL())
+
+    b.move(I(-3), X(0)); b.move(I(2), X(1))
+    b.call_ext(2, "lists", "seq")
+    make_list([I(-3), I(-2), I(-1), I(0), I(1), I(2)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # seq(1, 4) via bif2 (non-tail)
+    b.bif2(0, "lists", "seq", I(1), I(4), X(0))
+    make_list([I(1), I(2), I(3), I(4)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # --- lists:seq/3 ---
+    b.move(I(1), X(0)); b.move(I(5), X(1)); b.move(I(2), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(1), I(3), I(5)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(1), X(0)); b.move(I(6), X(1)); b.move(I(2), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(1), I(3), I(5)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(5), X(0)); b.move(I(1), X(1)); b.move(I(-2), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(5), I(3), I(1)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(5), X(0)); b.move(I(0), X(1)); b.move(I(-2), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(5), I(3), I(1)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(5), X(0)); b.move(I(5), X(1)); b.move(I(0), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(5)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # Empty step ranges
+    for a, c, d in [(1, -1, 2), (1, 3, -2), (1, 0, 1), (1, 2, -1),
+                    (-1, SMALL_MIN, SMALL_MAX), (0, SMALL_MAX, SMALL_MIN),
+                    (-1, SMALL_MAX, SMALL_MIN)]:
+        b.move(I(a), X(0)); b.move(I(c), X(1)); b.move(I(d), X(2))
+        b.call_ext(3, "lists", "seq")
+        assert_eq(X(0), NIL())
+
+    # Signed 61-bit extremes (zero UB)
+    b.move(I(SMALL_MIN), X(0)); b.move(I(SMALL_MAX), X(1)); b.move(I(SMALL_MAX), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(SMALL_MIN), I(-1), I(SMALL_MAX - 1)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(SMALL_MAX), X(0)); b.move(I(SMALL_MIN), X(1)); b.move(I(-SMALL_MAX), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(SMALL_MAX), I(0), I(SMALL_MIN + 1)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(SMALL_MAX), X(0)); b.move(I(SMALL_MIN), X(1)); b.move(I(SMALL_MIN), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(SMALL_MAX), I(-1)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(SMALL_MIN), X(0)); b.move(I(SMALL_MIN), X(1)); b.move(I(0), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(SMALL_MIN)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(SMALL_MAX), X(0)); b.move(I(SMALL_MAX), X(1)); b.move(I(0), X(2))
+    b.call_ext(3, "lists", "seq")
+    make_list([I(SMALL_MAX)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # seq(2, 10, 3) via gc_bif3 (non-tail)
+    b.gc_bif3(0, 0, "lists", "seq", I(2), I(10), I(3), X(0))
+    make_list([I(2), I(5), I(8)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # --- lists:split/2 ---
+    b.move(I(0), X(0)); b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "split")
+    make_tuple([NIL(), NIL()], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # Build [10, 20, 30] in Y(0)
+    make_list([I(10), I(20), I(30)], X(0), 0)
+    b.move(X(0), Y(0))
+
+    b.move(I(0), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "split")
+    make_tuple([NIL(), Y(0)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(1), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "split")
+    make_list([I(10)], X(2), 1)
+    make_list([I(20), I(30)], X(3), 3)
+    make_tuple([X(2), X(3)], X(1), 4)
+    assert_eq(X(0), X(1))
+
+    # split(2, [10, 20, 30]) via bif2 (non-tail)
+    b.bif2(0, "lists", "split", I(2), Y(0), X(0))
+    make_list([I(10), I(20)], X(2), 1)
+    make_list([I(30)], X(3), 3)
+    make_tuple([X(2), X(3)], X(1), 4)
+    assert_eq(X(0), X(1))
+
+    b.move(I(3), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "split")
+    make_tuple([Y(0), NIL()], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    # split(2, [{a, 1}, {b, 2}, {c, 3}]) boxed elements
+    make_tuple([b.A("a"), I(1)], X(1), 0)
+    make_tuple([b.A("b"), I(2)], X(2), 2)
+    make_tuple([b.A("c"), I(3)], X(3), 3)
+    make_list([X(1), X(2), X(3)], X(0), 4)
+    b.move(X(0), Y(1))
+    b.move(I(2), X(0)); b.move(Y(1), X(1))
+    b.call_ext(2, "lists", "split")
+    make_tuple([b.A("a"), I(1)], X(1), 1)
+    make_tuple([b.A("b"), I(2)], X(2), 2)
+    make_tuple([b.A("c"), I(3)], X(3), 3)
+    make_list([X(1), X(2)], X(4), 4)
+    make_list([X(3)], X(5), 5)
+    make_tuple([X(4), X(5)], X(6), 6)
+    assert_eq(X(0), X(6))
+
+    # --- lists:last/1 ---
+    make_list([I(42)], X(0), 0)
+    b.call_ext(1, "lists", "last")
+    assert_eq(X(0), I(42))
+
+    b.move(Y(0), X(0))
+    b.call_ext(1, "lists", "last")
+    assert_eq(X(0), I(30))
+
+    b.move(Y(1), X(0))
+    b.call_ext(1, "lists", "last")
+    make_tuple([b.A("c"), I(3)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.bif1(0, "lists", "last", Y(0), X(0))
+    assert_eq(X(0), I(30))
+
+    # --- lists:nth/2 ---
+    b.move(I(1), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "nth")
+    assert_eq(X(0), I(10))
+
+    b.bif2(0, "lists", "nth", I(2), Y(0), X(0))
+    assert_eq(X(0), I(20))
+
+    b.move(I(3), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "nth")
+    assert_eq(X(0), I(30))
+
+    # nth(1, [77 | 88]) == 77 (exact OTP improper-tail behavior)
+    make_list([I(77)], X(0), 0, tail=I(88))
+    b.move(X(0), Y(2))
+    b.move(I(1), X(0)); b.move(Y(2), X(1))
+    b.call_ext(2, "lists", "nth")
+    assert_eq(X(0), I(77))
+
+    # --- lists:nthtail/2 ---
+    b.move(I(0), X(0)); b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "nthtail")
+    assert_eq(X(0), NIL())
+
+    b.move(I(0), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "nthtail")
+    assert_eq(X(0), Y(0))
+
+    # nthtail(0, [77 | 88]) == [77 | 88]
+    b.move(I(0), X(0)); b.move(Y(2), X(1))
+    b.call_ext(2, "lists", "nthtail")
+    assert_eq(X(0), Y(2))
+
+    # nthtail(1, [77 | 88]) == 88
+    b.move(I(1), X(0)); b.move(Y(2), X(1))
+    b.call_ext(2, "lists", "nthtail")
+    assert_eq(X(0), I(88))
+
+    b.move(I(1), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "nthtail")
+    make_list([I(20), I(30)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.bif2(0, "lists", "nthtail", I(2), Y(0), X(0))
+    make_list([I(30)], X(1), 1)
+    assert_eq(X(0), X(1))
+
+    b.move(I(3), X(0)); b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "nthtail")
+    assert_eq(X(0), NIL())
+
+    # Composition: split(3, seq(1, 6)) -> {L1, L2}
+    b.move(I(1), X(0)); b.move(I(6), X(1))
+    b.call_ext(2, "lists", "seq")
+    b.move(X(0), X(1)); b.move(I(3), X(0))
+    b.call_ext(2, "lists", "split")
+    b.get_tuple_element(X(0), 0, Y(0))  # L1 = [1, 2, 3]
+    b.get_tuple_element(X(0), 1, Y(1))  # L2 = [4, 5, 6]
+    b.move(Y(0), X(0)); b.call_ext(1, "lists", "last"); assert_eq(X(0), I(3))
+    b.move(I(1), X(0)); b.move(Y(1), X(1)); b.call_ext(2, "lists", "nth"); assert_eq(X(0), I(4))
+    b.move(I(2), X(0)); b.move(Y(1), X(1)); b.call_ext(2, "lists", "nthtail")
+    make_list([I(6)], X(1), 1); assert_eq(X(0), X(1))
+    b.move(Y(1), X(0)); b.call_ext(1, "lists", "last"); assert_eq(X(0), I(6))
+
+    # Tail-position call_ext_only checks
+    b.move(I(10), X(0)); b.move(I(12), X(1))
+    b.call(2, 161)
+    make_list([I(10), I(11), I(12)], X(1), 1); assert_eq(X(0), X(1))
+
+    b.move(I(10), X(0)); b.move(I(4), X(1)); b.move(I(-3), X(2))
+    b.call(3, 163)
+    make_list([I(10), I(7), I(4)], X(1), 1); assert_eq(X(0), X(1))
+
+    b.move(I(2), X(0)); b.move(Y(0), X(1))
+    b.call(2, 165)
+    make_list([I(1), I(2)], X(2), 1)
+    make_list([I(3)], X(3), 3)
+    make_tuple([X(2), X(3)], X(1), 4)
+    assert_eq(X(0), X(1))
+
+    b.move(Y(1), X(0)); b.call(1, 167); assert_eq(X(0), I(6))
+    b.move(I(2), X(0)); b.move(Y(1), X(1)); b.call(2, 169); assert_eq(X(0), I(5))
+    b.move(I(1), X(0)); b.move(Y(1), X(1)); b.call(2, 171)
+    make_list([I(5), I(6)], X(1), 1); assert_eq(X(0), X(1))
+
+    make_tuple([b.A("ok"), I(1717)], X(0), 0)
+    b.deallocate(4)
+    b.ret()
+
+    # grow_main() -> {ok, 861}
+    b.label(10); b.func_info("grow_main", 0); b.label(11)
+    b.allocate(2, 0)
+    b.move(I(1), X(0)); b.move(I(300), X(1))
+    b.call_ext(2, "lists", "seq")
+    b.move(X(0), X(1)); b.move(I(150), X(0))
+    b.call_ext(2, "lists", "split")
+    b.get_tuple_element(X(0), 0, Y(0))  # [1..150]
+    b.get_tuple_element(X(0), 1, Y(1))  # [151..300]
+    b.move(Y(0), X(0)); b.call_ext(1, "lists", "last"); assert_eq(X(0), I(150))
+    b.move(I(1), X(0)); b.move(Y(1), X(1)); b.call_ext(2, "lists", "nth"); assert_eq(X(0), I(151))
+    b.move(Y(1), X(0)); b.call_ext(1, "lists", "last"); assert_eq(X(0), I(300))
+    b.move(I(100), X(0)); b.move(Y(1), X(1)); b.call_ext(2, "lists", "nthtail")
+    b.move(X(0), X(1)); b.move(I(10), X(0)); b.call_ext(2, "lists", "nth")
+    assert_eq(X(0), I(260))
+    make_tuple([b.A("ok"), I(861)], X(0), 0)
+    b.deallocate(2)
+    b.ret()
+
+    # badarg_case(N) -> 23 cases raising badarg
+    b.label(20); b.func_info("badarg_case", 1); b.label(21)
+    b.select_val(X(0), 220, [(I(i), 21 + i) for i in range(1, 24)])
+    b.label(22); make_list([I(1), I(2)], X(1), 0); b.move(I(-1), X(0)); b.call_ext_only(2, "lists", "split")
+    b.label(23); make_list([I(1), I(2)], X(1), 0); b.move(b.A("a"), X(0)); b.call_ext_only(2, "lists", "split")
+    b.label(24); make_list([I(1), I(2)], X(1), 0); b.move(I(3), X(0)); b.call_ext_only(2, "lists", "split")
+    b.label(25); b.move(I(1), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "split")
+    b.label(26); b.move(I(0), X(0)); b.move(I(42), X(1)); b.call_ext_only(2, "lists", "split")
+    b.label(27); make_list([I(1)], X(1), 0, tail=I(2)); b.move(I(0), X(0)); b.call_ext_only(2, "lists", "split")
+    b.label(28); make_list([I(1)], X(1), 0, tail=I(2)); b.move(I(1), X(0)); b.call_ext_only(2, "lists", "split")
+    b.label(29); make_list([I(1), I(2)], X(1), 0, tail=I(3)); b.move(I(2), X(0)); b.call_ext_only(2, "lists", "split")
+    b.label(30); b.move(I(5), X(0)); b.move(I(3), X(1)); b.call_ext_only(2, "lists", "seq")
+    b.label(31); b.move(b.A("a"), X(0)); b.move(I(5), X(1)); b.call_ext_only(2, "lists", "seq")
+    b.label(32); b.move(I(1), X(0)); b.move(b.A("a"), X(1)); b.call_ext_only(2, "lists", "seq")
+    b.label(33); b.move(I(1), X(0)); b.move(I(5), X(1)); b.move(b.A("a"), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(34); b.move(I(5), X(0)); b.move(I(6), X(1)); b.move(I(0), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(35); b.move(I(5), X(0)); b.move(I(4), X(1)); b.move(I(0), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(36); b.move(I(1), X(0)); b.move(I(-1), X(1)); b.move(I(1), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(37); b.move(I(1), X(0)); b.move(I(-2), X(1)); b.move(I(2), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(38); b.move(I(1), X(0)); b.move(I(3), X(1)); b.move(I(-1), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(39); b.move(I(1), X(0)); b.move(I(4), X(1)); b.move(I(-2), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(40); b.move(I(0), X(0)); b.move(I(SMALL_MIN), X(1)); b.move(I(SMALL_MAX), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(41); b.move(I(-2), X(0)); b.move(I(SMALL_MAX), X(1)); b.move(I(SMALL_MIN), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(42); b.bif2(0, "lists", "seq", I(5), I(3), X(0)); b.ret()
+    b.label(43); b.gc_bif3(0, 0, "lists", "seq", I(5), I(6), I(0), X(0)); b.ret()
+    b.label(44); make_list([I(1), I(2)], X(1), 0); b.bif2(0, "lists", "split", I(3), X(1), X(0)); b.ret()
+
+    # fc_case(N) -> 21 cases raising function_clause
+    b.label(60); b.func_info("fc_case", 1); b.label(61)
+    b.select_val(X(0), 220, [(I(i), 61 + i) for i in range(1, 22)])
+    b.label(62); b.move(NIL(), X(0)); b.call_ext_only(1, "lists", "last")
+    b.label(63); b.move(I(42), X(0)); b.call_ext_only(1, "lists", "last")
+    b.label(64); make_list([I(1)], X(0), 0, tail=I(2)); b.call_ext_only(1, "lists", "last")
+    b.label(65); make_list([I(1), I(2)], X(0), 0, tail=I(3)); b.call_ext_only(1, "lists", "last")
+    b.label(66); make_list([I(1), I(2)], X(1), 0); b.move(I(0), X(0)); b.call_ext_only(2, "lists", "nth")
+    b.label(67); make_list([I(1), I(2)], X(1), 0); b.move(I(-1), X(0)); b.call_ext_only(2, "lists", "nth")
+    b.label(68); make_list([I(1), I(2)], X(1), 0); b.move(b.A("a"), X(0)); b.call_ext_only(2, "lists", "nth")
+    b.label(69); b.move(I(1), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "nth")
+    b.label(70); make_list([I(1), I(2)], X(1), 0); b.move(I(3), X(0)); b.call_ext_only(2, "lists", "nth")
+    b.label(71); make_list([I(1)], X(1), 0, tail=I(2)); b.move(I(2), X(0)); b.call_ext_only(2, "lists", "nth")
+    b.label(72); b.move(I(1), X(0)); b.move(I(42), X(1)); b.call_ext_only(2, "lists", "nth")
+    b.label(73); make_list([I(1), I(2)], X(1), 0); b.move(I(-1), X(0)); b.call_ext_only(2, "lists", "nthtail")
+    b.label(74); make_list([I(1), I(2)], X(1), 0); b.move(b.A("a"), X(0)); b.call_ext_only(2, "lists", "nthtail")
+    b.label(75); b.move(I(0), X(0)); b.move(I(42), X(1)); b.call_ext_only(2, "lists", "nthtail")
+    b.label(76); b.move(I(1), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "nthtail")
+    b.label(77); make_list([I(1), I(2)], X(1), 0); b.move(I(3), X(0)); b.call_ext_only(2, "lists", "nthtail")
+    b.label(78); make_list([I(1)], X(1), 0, tail=I(2)); b.move(I(2), X(0)); b.call_ext_only(2, "lists", "nthtail")
+    b.label(79); b.move(I(1), X(0)); b.move(I(42), X(1)); b.call_ext_only(2, "lists", "nthtail")
+    b.label(80); b.bif1(0, "lists", "last", NIL(), X(0)); b.ret()
+    b.label(81); make_list([I(1), I(2)], X(1), 0); b.bif2(0, "lists", "nth", I(3), X(1), X(0)); b.ret()
+    b.label(82); make_list([I(1), I(2)], X(1), 0); b.bif2(0, "lists", "nthtail", I(3), X(1), X(0)); b.ret()
+
+    # cycle_case(Cyc, N) -> 5 forged cyclic list cases
+    b.label(100); b.func_info("cycle_case", 2); b.label(101)
+    b.select_val(X(1), 220, [(I(i), 101 + i) for i in range(1, 6)])
+    b.label(102); b.move(X(0), X(1)); b.move(I(0), X(0)); b.call_ext_only(2, "lists", "split")
+    b.label(103); b.move(X(0), X(1)); b.move(I(1), X(0)); b.call_ext_only(2, "lists", "split")
+    b.label(104); b.call_ext_only(1, "lists", "last")
+    b.label(105); b.move(X(0), X(1)); b.move(I(3), X(0)); b.call_ext_only(2, "lists", "nth")
+    b.label(106); b.move(X(0), X(1)); b.move(I(3), X(0)); b.call_ext_only(2, "lists", "nthtail")
+
+    # heap_limit_case(N) -> 5 bounded allocation / overflow cases under 3-page cap
+    b.label(120); b.func_info("heap_limit_case", 1); b.label(121)
+    b.select_val(X(0), 220, [(I(i), 121 + i) for i in range(1, 6)])
+    b.label(122); b.move(I(1), X(0)); b.move(I(300), X(1)); b.call_ext_only(2, "lists", "seq")
+    b.label(123); b.move(I(SMALL_MIN), X(0)); b.move(I(SMALL_MAX), X(1)); b.move(I(1), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(124); b.move(I(SMALL_MAX), X(0)); b.move(I(SMALL_MIN), X(1)); b.move(I(-1), X(2)); b.call_ext_only(3, "lists", "seq")
+    b.label(125); b.move(I(0), X(0)); b.move(I(10000000000), X(1)); b.call_ext_only(2, "lists", "seq")
+    b.label(126)
+    b.allocate(0, 0)
+    b.move(I(1), X(0)); b.move(I(200), X(1)); b.call_ext(2, "lists", "seq")
+    b.move(X(0), X(1)); b.move(I(200), X(0)); b.call_ext_last(2, "lists", "split", 0)
+
+    # unknown_case(N) -> 7 unknown arities failing closed with cap_denied
+    b.label(140); b.func_info("unknown_case", 1); b.label(141)
+    b.select_val(X(0), 220, [(I(i), 141 + i) for i in range(1, 8)])
+    b.label(142); b.move(I(1), X(0)); b.call_ext_only(1, "lists", "split")
+    b.label(143); b.move(I(1), X(0)); b.move(NIL(), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "split")
+    b.label(144); b.move(I(1), X(0)); b.call_ext_only(1, "lists", "seq")
+    b.label(145); b.move(I(1), X(0)); b.move(I(2), X(1)); b.move(I(1), X(2)); b.move(I(0), X(3)); b.call_ext_only(4, "lists", "seq")
+    b.label(146); b.move(NIL(), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "last")
+    b.label(147); b.move(I(1), X(0)); b.call_ext_only(1, "lists", "nth")
+    b.label(148); b.move(I(1), X(0)); b.move(NIL(), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "nthtail")
+
+    # Tail-position wrappers
+    b.label(160); b.func_info("tail_seq", 2); b.label(161); b.call_ext_only(2, "lists", "seq")
+    b.label(162); b.func_info("tail_seq3", 3); b.label(163); b.call_ext_only(3, "lists", "seq")
+    b.label(164); b.func_info("tail_split", 2); b.label(165); b.call_ext_only(2, "lists", "split")
+    b.label(166); b.func_info("tail_last", 1); b.label(167); b.call_ext_only(1, "lists", "last")
+    b.label(168); b.func_info("tail_nth", 2); b.label(169); b.call_ext_only(2, "lists", "nth")
+    b.label(170); b.func_info("tail_nthtail", 2); b.label(171); b.call_ext_only(2, "lists", "nthtail")
+
+    # Assert trap
+    b.label(220)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -9793,6 +10203,7 @@ FIXTURES = {
     "w14_maps_hof": build_w14_maps_hof,
     "w15_hof_extra": build_w15_hof_extra,
     "w16_lists_more": build_w16_lists_more,
+    "w17_lists_util": build_w17_lists_util,
 }
 
 
