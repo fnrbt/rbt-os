@@ -1,5 +1,5 @@
 /* Freestanding guest smoke test for the rbt-os capability PAL.
- * Exercises ALL 19 PAL syscalls under UmSandbox cooperative multi-threading:
+ * Exercises ALL 25 PAL syscalls under UmSandbox cooperative multi-threading:
  *   1. SYS_SET_FS_BASE           (per-thread %fs TLS & %fs-relative errno)
  *   2. SYS_ALLOC_PAGES           (anonymous RW pages)
  *   3. SYS_PROTECT_PAGES         (strict W^X rejection, RO, NoAccess guard, RW restore)
@@ -19,8 +19,14 @@
  *  17. SYS_PKG_READ_ASSET        (bounds-checked slice read from FrozenBuf handle)
  *  18. SYS_PKG_CLOSE_ASSET       (release handle + stale read rejection)
  *  19. SYS_WRITE_LOG             (bounded capability log write, zero ambient stdout)
+ *  20. SYS_VFS_OPEN              (capability-scoped VfsScope open/create)
+ *  21. SYS_VFS_READ              (bounds-checked offset read from VfsScope fd)
+ *  22. SYS_VFS_WRITE             (bounds-checked atomic write via VfsScope)
+ *  23. SYS_VFS_STAT              (scoped file/root stat query)
+ *  24. SYS_VFS_CLOSE             (fd close + double-close/stale rejection)
+ *  25. SYS_VFS_UNLINK            (scoped file unlink + ENOENT verification)
  * Also exercises sys_native_rbt.c (SystemNative RNG/timestamp, PalVirtual*,
- * PalCreateThread, futex mutex & condvar).
+ * PalCreateThread, futex mutex & condvar, PalVfs* syscalls, PalNet* stubs).
  */
 #include "rbt_pal.h"
 #include "sys_native_rbt.h"
@@ -599,7 +605,7 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
     }
 
     /* 9. Bounded capability log write via PalWriteLog (reject zero cap, emit verified message). */
-    static const char log_msg[] = "dotnet-pal W3: VM reserve/commit, VFS/net caps, dual split/coalesce OK\n";
+    static const char log_msg[] = "dotnet-pal W5: VM reserve/commit, VfsScope syscalls, net stubs, dual OK\n";
     if (PalWriteLog(0ULL, log_msg, 4U) != -1 || *rbt_pal_errno() != RBT_EPERM) {
         rbt_pal_exit(37);
     }
@@ -719,12 +725,17 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         rbt_pal_exit(99);
     }
 
-    /* W3: Capability-only VfsScope & netsvc fd/socket ABI stubs (zero ambient authority). */
+    /* W5: Capability-scoped VfsScope syscalls (0x1014..0x1019) & netsvc ABI stubs. */
     const pal_vfs_cap_t vfs_none = PAL_VFS_CAP_NONE;
-    const pal_vfs_cap_t vfs_ro = { 10ULL, 1ULL, PAL_VFS_RIGHT_READ, 0U };
-    const pal_vfs_cap_t vfs_rw = { 11ULL, 1ULL, PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE, 0U };
-    pal_vfs_stat_t vfs_st;
-    uint8_t io_buf[8];
+    const pal_vfs_cap_t vfs_bad = { 0x99ULL, RBT_PAL_VFS_GEN_DEFAULT, PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE, 0U };
+    const pal_vfs_cap_t vfs_ro = { RBT_PAL_VFS_CAP_DEFAULT, RBT_PAL_VFS_GEN_DEFAULT, PAL_VFS_RIGHT_READ, 0U };
+    const pal_vfs_cap_t vfs_rw = { RBT_PAL_VFS_CAP_DEFAULT, RBT_PAL_VFS_GEN_DEFAULT, PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE, 0U };
+    pal_vfs_stat_t vfs_st = { 0U, 0U, 0LL };
+    rbt_pal_vfs_stat_t raw_vfs_st = { 0U, 0U, 0LL };
+    uint8_t io_buf[24];
+    for (size_t i = 0; i < sizeof(io_buf); i++) {
+        io_buf[i] = 0U;
+    }
     if (PalVfsOpen(&vfs_none, "config.json", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EPERM ||
         PalVfsRead(&vfs_none, 1, 0ULL, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_EPERM ||
         PalVfsWrite(&vfs_none, 1, 0ULL, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_EPERM ||
@@ -733,15 +744,91 @@ void __attribute__((used)) pal_main(uint64_t pkg_cap) {
         PalVfsUnlink(&vfs_none, "config.json") != -1 || *rbt_pal_errno() != RBT_EPERM) {
         rbt_pal_exit(100);
     }
-    if (PalVfsOpen(&vfs_ro, "/etc/passwd", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+    /* Wrong capability handle, insufficient rights, and ring-3 path escapes must fail with RBT_EPERM. */
+    if (PalVfsOpen(&vfs_bad, "note.txt", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsStat(&vfs_bad, "", &vfs_st) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsUnlink(&vfs_bad, "note.txt") != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsClose(&vfs_bad, 1) != -1 || *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsOpen(&vfs_ro, "/etc/passwd", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EPERM ||
         PalVfsOpen(&vfs_ro, "../secret", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_EPERM ||
         PalVfsOpen(&vfs_ro, "a.txt", PAL_VFS_RIGHT_WRITE) != -1 || *rbt_pal_errno() != RBT_EPERM ||
-        PalVfsUnlink(&vfs_ro, "a.txt") != -1 || *rbt_pal_errno() != RBT_EPERM ||
-        PalVfsOpen(&vfs_ro, "app/config.json", PAL_VFS_RIGHT_READ) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
-        PalVfsStat(&vfs_rw, "", &vfs_st) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
-        PalVfsWrite(&vfs_rw, 1, 0ULL, io_buf, sizeof(io_buf)) != -1 || *rbt_pal_errno() != RBT_ENOSYS ||
-        PalVfsUnlink(&vfs_rw, "tmp/file.bin") != -1 || *rbt_pal_errno() != RBT_ENOSYS) {
+        PalVfsUnlink(&vfs_ro, "a.txt") != -1 || *rbt_pal_errno() != RBT_EPERM) {
         rbt_pal_exit(101);
+    }
+    /* Ring-0 direct syscall validation: absolute '/' and '..' traversal must fail with RBT_EPERM. */
+    if (rbt_pal_vfs_open(RBT_PAL_VFS_CAP_DEFAULT, "/etc/passwd", 11U, RBT_VFS_RIGHT_READ) != -1 ||
+        *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_open(RBT_PAL_VFS_CAP_DEFAULT, "../secret", 9U, RBT_VFS_RIGHT_READ) != -1 ||
+        *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_stat(RBT_PAL_VFS_CAP_DEFAULT, "sub/../secret", 13U, &raw_vfs_st) != -1 ||
+        *rbt_pal_errno() != RBT_EPERM ||
+        rbt_pal_vfs_unlink(RBT_PAL_VFS_CAP_DEFAULT, "/tmp/x", 6U) != -1 ||
+        *rbt_pal_errno() != RBT_EPERM) {
+        rbt_pal_exit(112);
+    }
+    /* Scope root stat reports directory with size 0. */
+    if (PalVfsStat(&vfs_rw, "", &vfs_st) != 0 || vfs_st.is_dir != 1U || vfs_st.size != 0LL) {
+        rbt_pal_exit(113);
+    }
+    /* Create/open -> write (plus append/seek write) -> stat -> seek/read -> EOF/OOB. */
+    static const char vfs_part1[] = "hello-vfs-w5";
+    static const char vfs_part2[] = "!";
+    pal_fd_t vfd = PalVfsOpen(&vfs_rw, "note.txt", PAL_VFS_RIGHT_READ | PAL_VFS_RIGHT_WRITE);
+    if (vfd <= 0) {
+        rbt_pal_exit(114);
+    }
+    if (PalVfsWrite(&vfs_rw, vfd, 0ULL, vfs_part1, 12U) != 12 ||
+        PalVfsWrite(&vfs_rw, vfd, 12ULL, vfs_part2, 1U) != 1 ||
+        PalVfsStat(&vfs_rw, "note.txt", &vfs_st) != 0 ||
+        vfs_st.is_dir != 0U ||
+        vfs_st.size != 13LL) {
+        rbt_pal_exit(115);
+    }
+    if (PalVfsRead(&vfs_rw, vfd, 6ULL, io_buf, 7U) != 7 ||
+        !pal_bytes_eq(io_buf, "vfs-w5!", 7U) ||
+        PalVfsRead(&vfs_rw, vfd, 13ULL, io_buf, 4U) != 0 ||
+        PalVfsRead(&vfs_rw, vfd, 14ULL, io_buf, 1U) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL) {
+        rbt_pal_exit(116);
+    }
+    /* Close -> double-close / stale read / invalid fd / buffer cap rejections. */
+    if (PalVfsClose(&vfs_rw, vfd) != 0 ||
+        PalVfsClose(&vfs_rw, vfd) != -1 ||
+        (*rbt_pal_errno() != RBT_ENOENT && *rbt_pal_errno() != RBT_EINVAL) ||
+        PalVfsRead(&vfs_rw, vfd, 0ULL, io_buf, 4U) != -1 ||
+        *rbt_pal_errno() != RBT_ENOENT ||
+        rbt_pal_vfs_close(RBT_PAL_VFS_CAP_DEFAULT, 0) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL ||
+        PalVfsClose(&vfs_rw, 9999) != -1 ||
+        *rbt_pal_errno() != RBT_ENOENT ||
+        rbt_pal_vfs_read(RBT_PAL_VFS_CAP_DEFAULT, 1, 0ULL, io_buf, 65537U) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL ||
+        rbt_pal_vfs_write(RBT_PAL_VFS_CAP_DEFAULT, 1, 0ULL, io_buf, 65537U) != -1 ||
+        *rbt_pal_errno() != RBT_EINVAL) {
+        rbt_pal_exit(117);
+    }
+    /* Reopen read-only -> verify persisted contents -> reject ring-0 write on RO fd -> close. */
+    pal_fd_t vfd_ro = PalVfsOpen(&vfs_ro, "note.txt", PAL_VFS_RIGHT_READ);
+    for (size_t i = 0; i < sizeof(io_buf); i++) {
+        io_buf[i] = 0U;
+    }
+    if (vfd_ro <= 0 ||
+        PalVfsRead(&vfs_ro, vfd_ro, 0ULL, io_buf, sizeof(io_buf)) != 13 ||
+        !pal_bytes_eq(io_buf, "hello-vfs-w5!", 13U) ||
+        rbt_pal_vfs_write(RBT_PAL_VFS_CAP_DEFAULT, vfd_ro, 0ULL, vfs_part2, 1U) != -1 ||
+        *rbt_pal_errno() != RBT_EPERM ||
+        PalVfsClose(&vfs_ro, vfd_ro) != 0) {
+        rbt_pal_exit(118);
+    }
+    /* Unlink -> verify stat/open/double-unlink all return RBT_ENOENT. */
+    if (PalVfsUnlink(&vfs_rw, "note.txt") != 0 ||
+        PalVfsStat(&vfs_rw, "note.txt", &vfs_st) != -1 ||
+        *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsOpen(&vfs_ro, "note.txt", PAL_VFS_RIGHT_READ) != -1 ||
+        *rbt_pal_errno() != RBT_ENOENT ||
+        PalVfsUnlink(&vfs_rw, "note.txt") != -1 ||
+        *rbt_pal_errno() != RBT_ENOENT) {
+        rbt_pal_exit(119);
     }
     const pal_net_cap_t net_none = PAL_NET_CAP_NONE;
     const pal_net_cap_t net_dns = { 20ULL, 1ULL, PAL_NET_RIGHT_DNS, 0U };

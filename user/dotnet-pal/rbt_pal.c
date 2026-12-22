@@ -48,6 +48,11 @@ static inline int64_t rbt_syscall4(int64_t nr, int64_t a0, int64_t a1, int64_t a
     return rbt_syscall6(nr, a0, a1, a2, a3, 0, 0);
 }
 
+static inline int64_t rbt_syscall5(
+    int64_t nr, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4) {
+    return rbt_syscall6(nr, a0, a1, a2, a3, a4, 0);
+}
+
 /* Read the current thread's control block pointer via `%fs:0` (SysV TLS self-pointer). */
 rbt_pal_tls_t *rbt_pal_current_tls(void) {
     rbt_pal_tls_t *tls;
@@ -339,6 +344,94 @@ int64_t rbt_pal_write_log(uint64_t log_cap, const void *buf, size_t len) {
         return -1;
     }
     return res;
+}
+
+int64_t rbt_pal_vfs_open(uint64_t vfs_cap, const char *rel_path, size_t path_len, uint32_t open_rights) {
+    if ((path_len > 0 && rel_path == NULL) || path_len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall4(
+        RBT_SYS_VFS_OPEN,
+        (int64_t)vfs_cap,
+        (int64_t)(uintptr_t)rel_path,
+        (int64_t)path_len,
+        (int64_t)open_rights);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int64_t rbt_pal_vfs_read(uint64_t vfs_cap, int64_t fd, uint64_t offset, void *dst, size_t len) {
+    if (offset > (uint64_t)INT64_MAX || len > (size_t)INT64_MAX || (len > 0 && dst == NULL)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall5(
+        RBT_SYS_VFS_READ,
+        (int64_t)vfs_cap,
+        fd,
+        (int64_t)offset,
+        (int64_t)(uintptr_t)dst,
+        (int64_t)len);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int64_t rbt_pal_vfs_write(uint64_t vfs_cap, int64_t fd, uint64_t offset, const void *src, size_t len) {
+    if (offset > (uint64_t)INT64_MAX || len > (size_t)INT64_MAX || (len > 0 && src == NULL)) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    int64_t res = rbt_syscall5(
+        RBT_SYS_VFS_WRITE,
+        (int64_t)vfs_cap,
+        fd,
+        (int64_t)offset,
+        (int64_t)(uintptr_t)src,
+        (int64_t)len);
+    if (res < 0) {
+        rbt_set_errno((int)(-res));
+        return -1;
+    }
+    return res;
+}
+
+int rbt_pal_vfs_stat(uint64_t vfs_cap, const char *rel_path, size_t path_len, rbt_pal_vfs_stat_t *out_stat) {
+    if (out_stat == NULL || (path_len > 0 && rel_path == NULL) || path_len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall4(
+        RBT_SYS_VFS_STAT,
+        (int64_t)vfs_cap,
+        (int64_t)(uintptr_t)rel_path,
+        (int64_t)path_len,
+        (int64_t)(uintptr_t)out_stat));
+}
+
+int rbt_pal_vfs_close(uint64_t vfs_cap, int64_t fd) {
+    return rbt_finish_int(rbt_syscall2(
+        RBT_SYS_VFS_CLOSE,
+        (int64_t)vfs_cap,
+        fd));
+}
+
+int rbt_pal_vfs_unlink(uint64_t vfs_cap, const char *rel_path, size_t path_len) {
+    if ((path_len > 0 && rel_path == NULL) || path_len > (size_t)INT64_MAX) {
+        rbt_set_errno(RBT_EINVAL);
+        return -1;
+    }
+    return rbt_finish_int(rbt_syscall3(
+        RBT_SYS_VFS_UNLINK,
+        (int64_t)vfs_cap,
+        (int64_t)(uintptr_t)rel_path,
+        (int64_t)path_len));
 }
 
 _Noreturn void rbt_pal_exit(int64_t code) {

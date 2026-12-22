@@ -746,13 +746,14 @@ static int pal_vfs_check_cap(const pal_vfs_cap_t *cap, uint32_t required_rights)
     return 0;
 }
 
-static int pal_vfs_validate_rel_path(const char *path, int allow_empty) {
-    if (path == NULL) {
+static int pal_vfs_validate_rel_path(const char *path, int allow_empty, size_t *out_len) {
+    if (path == NULL || out_len == NULL) {
         *rbt_pal_errno() = RBT_EINVAL;
         return -1;
     }
     if (path[0] == '\0') {
         if (allow_empty) {
+            *out_len = 0U;
             return 0;
         }
         *rbt_pal_errno() = RBT_EINVAL;
@@ -788,12 +789,13 @@ static int pal_vfs_validate_rel_path(const char *path, int allow_empty) {
                 return -1;
             }
             if (c == '\0') {
+                *out_len = i;
                 return 0;
             }
             seg_start = i + 1U;
             seg_len = 0U;
         } else {
-            if (c < 0x20U || c == '\\') {
+            if (c < 0x20U || c >= 0x7FU || c == '\\') {
                 *rbt_pal_errno() = RBT_EINVAL;
                 return -1;
             }
@@ -851,11 +853,11 @@ pal_fd_t PalVfsOpen(const pal_vfs_cap_t *cap, const char *rel_path, uint32_t ope
     if (pal_vfs_check_cap(cap, open_rights) != 0) {
         return -1;
     }
-    if (pal_vfs_validate_rel_path(rel_path, 0) != 0) {
+    size_t path_len = 0U;
+    if (pal_vfs_validate_rel_path(rel_path, 0, &path_len) != 0) {
         return -1;
     }
-    *rbt_pal_errno() = RBT_ENOSYS;
-    return -1;
+    return rbt_pal_vfs_open(cap->handle, rel_path, path_len, open_rights);
 }
 
 int64_t PalVfsRead(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t offset, void *dst, size_t len) {
@@ -866,8 +868,7 @@ int64_t PalVfsRead(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t offset, void 
         *rbt_pal_errno() = RBT_EINVAL;
         return -1;
     }
-    *rbt_pal_errno() = RBT_ENOSYS;
-    return -1;
+    return rbt_pal_vfs_read(cap->handle, fd, offset, dst, len);
 }
 
 int64_t PalVfsWrite(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t offset, const void *src, size_t len) {
@@ -878,22 +879,28 @@ int64_t PalVfsWrite(const pal_vfs_cap_t *cap, pal_fd_t fd, uint64_t offset, cons
         *rbt_pal_errno() = RBT_EINVAL;
         return -1;
     }
-    *rbt_pal_errno() = RBT_ENOSYS;
-    return -1;
+    return rbt_pal_vfs_write(cap->handle, fd, offset, src, len);
 }
 
 int PalVfsStat(const pal_vfs_cap_t *cap, const char *rel_path, pal_vfs_stat_t *out_stat) {
     if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_READ) != 0) {
         return -1;
     }
-    if (out_stat == NULL || pal_vfs_validate_rel_path(rel_path, 1) != 0) {
+    size_t path_len = 0U;
+    if (out_stat == NULL || pal_vfs_validate_rel_path(rel_path, 1, &path_len) != 0) {
         if (out_stat == NULL) {
             *rbt_pal_errno() = RBT_EINVAL;
         }
         return -1;
     }
-    *rbt_pal_errno() = RBT_ENOSYS;
-    return -1;
+    rbt_pal_vfs_stat_t raw_st = { 0U, 0U, 0LL };
+    if (rbt_pal_vfs_stat(cap->handle, rel_path, path_len, &raw_st) != 0) {
+        return -1;
+    }
+    out_stat->is_dir = raw_st.is_dir;
+    out_stat->reserved = raw_st.reserved;
+    out_stat->size = raw_st.size;
+    return 0;
 }
 
 int PalVfsClose(const pal_vfs_cap_t *cap, pal_fd_t fd) {
@@ -904,19 +911,18 @@ int PalVfsClose(const pal_vfs_cap_t *cap, pal_fd_t fd) {
         *rbt_pal_errno() = RBT_EINVAL;
         return -1;
     }
-    *rbt_pal_errno() = RBT_ENOSYS;
-    return -1;
+    return rbt_pal_vfs_close(cap->handle, fd);
 }
 
 int PalVfsUnlink(const pal_vfs_cap_t *cap, const char *rel_path) {
     if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_WRITE) != 0) {
         return -1;
     }
-    if (pal_vfs_validate_rel_path(rel_path, 0) != 0) {
+    size_t path_len = 0U;
+    if (pal_vfs_validate_rel_path(rel_path, 0, &path_len) != 0) {
         return -1;
     }
-    *rbt_pal_errno() = RBT_ENOSYS;
-    return -1;
+    return rbt_pal_vfs_unlink(cap->handle, rel_path, path_len);
 }
 
 pal_fd_t PalNetSocket(const pal_net_cap_t *cap, uint32_t kind) {
