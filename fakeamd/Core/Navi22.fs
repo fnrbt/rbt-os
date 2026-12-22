@@ -350,9 +350,13 @@ module Navi22Regs =
     let PACKET3_WAIT_REG_MEM = 0x3Cu
     let PACKET3_INDIRECT_BUFFER = 0x3Fu
     let PACKET3_COPY_DATA = 0x40u
+    let PACKET3_PFP_SYNC_ME = 0x42u
+    let PACKET3_COND_WRITE = 0x45u
+    let PACKET3_EVENT_WRITE = 0x46u
     let PACKET3_EVENT_WRITE_EOP = 0x47u
     let PACKET3_RELEASE_MEM = 0x49u
     let PACKET3_DMA_DATA = 0x50u
+    let PACKET3_ACQUIRE_MEM = 0x58u
     let PACKET3_SET_CONFIG_REG = 0x68u
     let PACKET3_SET_CONTEXT_REG = 0x69u
     let PACKET3_SET_SH_REG = 0x76u
@@ -368,6 +372,7 @@ module Navi22Regs =
     let PACKET3_SET_CONTEXT_REG_START = 0xA000
     let PACKET3_SET_CONTEXT_REG_END = 0xA400
     let PACKET3_SET_UCONFIG_REG_START = 0xC000
+    let PACKET3_SET_UCONFIG_REG_END = 0xC400
 
     // SDMA v5.2 (GC segment 0 base 0x1260 + 0x600 * inst; UCODE in segment 1 base 0xA000)
     let SDMA_INSTANCE_STRIDE = 0x600
@@ -1440,12 +1445,14 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             else
                 let func = (h >>> 28) &&& 7u
                 let memPoll = h &&& 0x80000000u <> 0u
+                let hdpFlush = h &&& (1u <<< 26) <> 0u
                 let refv, mask = dw 3, dw 4
                 if memPoll then
                     match readMcU32V vmid (mcPair (dw 1 &&& 0xFFFFFFFCu) (dw 2)) true with
                     | Some v -> if Cmp.test func (v &&& mask) (refv &&& mask) then 6, false, false else 0, true, false
                     | None -> 6, false, true
                 else
+                    if hdpFlush then writeRegByByteOff (uint64 (dw 2 &&& 0xFFFFFFFCu)) refv
                     let v = readRegByByteOff (uint64 (dw 1 &&& 0xFFFFFFFCu))
                     if Cmp.test func (v &&& mask) (refv &&& mask) then 6, false, false else 0, true, false
         | 10u -> // SDMA_OP_ATOMIC (navi10_sdma_pkt_open.h, integer TC_OPs)
@@ -1607,6 +1614,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         (old &&& ~~~mask) ||| (dw 2 &&& mask)
                 writeRegByByteOff regByteOff nextVal
                 3, false, false
+        | 16u -> // SDMA_OP_DUMMY_TRAP
+            if n < 1 then 0, false, false else 1, false, false
         | _ ->
             report ($"SDMA{inst} packet 0x{h:x8}")
             1, false, true
@@ -1955,9 +1964,14 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             faulted <- true
                     | o when o = Navi22Regs.PACKET3_SET_UCONFIG_REG ->
                         if cnt >= 1 then
-                            let regBase = Navi22Regs.PACKET3_SET_UCONFIG_REG_START + int (dw 1 &&& 0xFFFFu)
-                            for i in 0 .. cnt - 1 do
-                                uconfigRegs.[regBase + i] <- dw (2 + i)
+                            let rel = int (dw 1 &&& 0xFFFFu)
+                            let regBase = Navi22Regs.PACKET3_SET_UCONFIG_REG_START + rel
+                            if regBase + cnt > Navi22Regs.PACKET3_SET_UCONFIG_REG_END then
+                                report ($"GFX10 SET_UCONFIG_REG out of range 0x{regBase:x} count {cnt}")
+                                faulted <- true
+                            else
+                                for i in 0 .. cnt - 1 do
+                                    uconfigRegs.[regBase + i] <- dw (2 + i)
                         else
                             report "GFX10 SET_UCONFIG_REG too short"
                             faulted <- true
@@ -2121,6 +2135,34 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                 | d ->
                                     report ($"GFX10 COPY_DATA DST_SEL {d}")
                                     faulted <- true
+                    | o when o = Navi22Regs.PACKET3_COND_WRITE ->
+                        if pktLen <> 9 then
+                            report ($"GFX10 COND_WRITE length {pktLen}, expected 9")
+                            faulted <- true
+                        else
+                            let ctl = dw 1
+                            let func = ctl &&& 7u
+                            let pollSpace = (ctl >>> 4) &&& 1u
+                            let writeSpace = (ctl >>> 8) &&& 1u
+                            if func = 7u then
+                                report ($"GFX10 COND_WRITE unsupported function {func}")
+                                faulted <- true
+                            else
+                                let refv, mask = dw 4, dw 5
+                                let polledOpt =
+                                    if pollSpace = 1u then
+                                        readMcU32V vmid (mcPair (dw 2 &&& 0xFFFFFFFCu) (dw 3)) true
+                                    else
+                                        Some (readRegByByteOff (uint64 (dw 2 &&& 0x3FFFFu) * 4UL))
+                                match polledOpt with
+                                | None -> faulted <- true
+                                | Some polled ->
+                                    if Cmp.test func (polled &&& mask) (refv &&& mask) then
+                                        if writeSpace = 1u then
+                                            if not (writeMcU32V vmid (mcPair (dw 6 &&& 0xFFFFFFFCu) (dw 7)) (dw 8) true) then
+                                                faulted <- true
+                                        else
+                                            writeRegByByteOff (uint64 (dw 6 &&& 0x3FFFFu) * 4UL) (dw 8)
                     | o when o = Navi22Regs.PACKET3_EVENT_WRITE_EOP ->
                         if pktLen < 6 then
                             report ($"GFX10 EVENT_WRITE_EOP too short len={pktLen}")
@@ -2345,6 +2387,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         else
                             report ($"GFX10 INDIRECT_BUFFER length {pktLen}")
                             faulted <- true
+                    // Known packets with no effect the driver can observe here (state
+                    // setup, PFP_SYNC_ME, cache/sync events: in-order and coherent).
+                    | 0x11u | 0x12u | 0x42u | 0x43u | 0x46u | 0x4Au | 0x58u | 0x8Bu | 0x90u
+                    | 0xD7u | 0x98u | 0xA0u | 0x80u | 0x81u | 0x83u | 0x84u | 0x85u | 0x86u | 0x88u -> ()
                     | o ->
                         report ($"GFX10 PM4 opcode 0x{o:x2}")
                         faulted <- true
