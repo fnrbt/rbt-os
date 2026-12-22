@@ -845,6 +845,58 @@ let ddiBufOff displayVer port =
         if port >= 0 && port <= 5 then 0x64000 + port * 0x100 else -1
     else sklDdiBufCtlReg port
 
+// Wave 7 cold-start, Gen9 HDMI, DDI_A_4_LANES, and Gen9 audio guards.
+// Pre-ICP / Gen9 (SPT/KBP PCH) vs ICP+ (CNP/ICP/TGP/ADP/DG2) PCH_RAWCLK_FREQ (0xC6204):
+//   SPT/KBP (DisplayVer < 10): bits 9:0 carry rawclk in MHz (24 MHz fixed).
+//   CNP/ICP+ (DisplayVer >= 10): DIV(MHz) << 16 | NUM << 11 | DEN << 26.
+let rawclkFreqVal displayVer dg1 is24 =
+    if dg1 then (3 <<< 26) ||| (37 <<< 16) ||| (2 <<< 11)
+    elif displayVer < 10 then 24
+    elif is24 then (24 <<< 16)
+    else (19 <<< 16) ||| (1 <<< 11) ||| (4 <<< 26)
+
+// MBUS_ABOX*, BW_BUDDY*, and GEN11_CHICKEN_DCPR_2 exist only on ICL+ (DisplayVer >= 11).
+let hasMbusInit displayVer = displayVer >= 11
+
+// PIPE_CHICKEN (0x70038 + p * 0x1000) is a per-pipe register (not TRANSCODER_EDP).
+// On Gen9, firmware/silicon defaults must not be overwritten with 0; write only on Gen10+.
+let shouldWritePipeChicken displayVer = displayVer >= 10
+
+// Source max TMDS clock (intel_hdmi_source_max_tmds_clock):
+// Gen9 (DisplayVer < 10): capped at 300 MHz (no HDMI 2.0 scrambling).
+// DisplayVer >= 10 (combo PHY): capped at 594 MHz.
+let hdmiMaxTmds displayVer sinkMax kind =
+    let sink = if sinkMax > 0 then sinkMax elif kind = 2 then 340000 else 165000
+    let cap = if displayVer < 10 then 300000 else 594000
+    if sink < cap then sink else cap
+
+// HDMI 2.0 scrambling + high TMDS char rate bits (bit 4 | bit 0) are Gen10+ only.
+let hdmiScrambleBits displayVer isHdmi scramble =
+    if displayVer >= 10 && isHdmi && scramble then (1 <<< 4) ||| 1 else 0
+
+// DDI_BUF_CTL value with DDI_A_4_LANES (bit 4) preserved on pre-ICL port A (0x64000).
+let ddiBufCtrlVal displayVer port isDp lanes curVal emp tcb =
+    let baseVal = if isDp then (1 <<< 31) ||| ((lanes - 1) <<< 1) else (1 <<< 31)
+    let a4 = if displayVer < 11 && port = 0 && curVal <> -1 then curVal &&& (1 <<< 4) else 0
+    baseVal ||| a4 ||| emp ||| tcb
+
+// Power well index in HSW_PWR_WELL_CTL2 for POWER_DOMAIN_AUDIO_PLAYBACK:
+//   pwTgl (1, DisplayVer 12): PW_3 (idx 2)
+//   pwXelpd (2, DisplayVer 13) / pwSkl (3, DisplayVer 9): PW_2 (idx 1)
+let audioPowerWellIdx powerWells =
+    if powerWells = 1 then 2 else 1
+
+// AUD_FREQ_CNTRL (0x65900): Gen12+ uses AUD_FREQ_GEN12 (8T, PULLCLKS 0, BCLK 96 MHz).
+// Gen9..11 preserves and restores the firmware-initialized value (-1 = skip write).
+let audFreqGen12Val = (2 <<< 14) ||| (1 <<< 4)
+let audioFreqCntrlVal displayVer saved =
+    if displayVer >= 12 then audFreqGen12Val
+    elif displayVer >= 9 && saved <> -1 then saved
+    else -1
+
+// AUD_PIN_BUF_CTL (0x48414) AUD_PIN_BUF_ENABLE is Gen12+ only.
+let audioHasPinBufCtl displayVer = displayVer >= 12
+
 let sklDdiBufTransSelect level = (level &&& 0xF) <<< 24
 let sklBalanceLegShift port = 8 + 3 * port
 let sklBalanceLegMask port = if port >= 0 && port <= 4 then 7 <<< (8 + 3 * port) else 0

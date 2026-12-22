@@ -833,6 +833,77 @@ let checkDpTpAndDdiBuf () =
             ok <- false
     ok
 
+// Wave 7: Gen9 cold-start guards, HDMI 300 MHz cap + scrambling disable,
+// DDI_A_4_LANES preservation, and Gen9 audio well/register guards.
+let checkGen9Wave7Guards () =
+    let rawclkOk =
+        // Gen9 SPT/KBP (DisplayVer < 10): fixed 24 MHz in bits 9:0, never ICP+ num/den.
+        rawclkFreqVal 9 false true = 24 &&
+        rawclkFreqVal 9 false false = 24 &&
+        // DG2 / DG1 38.4 MHz override.
+        rawclkFreqVal 13 true true = ((3 <<< 26) ||| (37 <<< 16) ||| (2 <<< 11)) &&
+        rawclkFreqVal 13 true false = ((3 <<< 26) ||| (37 <<< 16) ||| (2 <<< 11)) &&
+        // CNP/ICP+ (DisplayVer >= 10): 24 MHz vs 19.2 MHz num/den format.
+        rawclkFreqVal 12 false true = (24 <<< 16) &&
+        rawclkFreqVal 12 false false = ((19 <<< 16) ||| (1 <<< 11) ||| (4 <<< 26)) &&
+        rawclkFreqVal 13 false true = (24 <<< 16) &&
+        rawclkFreqVal 13 false false = ((19 <<< 16) ||| (1 <<< 11) ||| (4 <<< 26))
+    let mbusOk =
+        not (hasMbusInit 9) && not (hasMbusInit 10) &&
+        hasMbusInit 11 && hasMbusInit 12 && hasMbusInit 13
+    let chickenOk =
+        not (shouldWritePipeChicken 9) &&
+        shouldWritePipeChicken 10 && shouldWritePipeChicken 12 && shouldWritePipeChicken 13
+    let hdmiOk =
+        // Gen9 caps HDMI at 300 MHz; DVI stays 165 MHz when no HF-VSDB.
+        hdmiMaxTmds 9 0 2 = 300000 &&
+        hdmiMaxTmds 9 594000 2 = 300000 &&
+        hdmiMaxTmds 9 600000 2 = 300000 &&
+        hdmiMaxTmds 9 297000 2 = 297000 &&
+        hdmiMaxTmds 9 0 3 = 165000 &&
+        hdmiMaxTmds 9 340000 3 = 300000 &&
+        // Gen10+ keeps HDMI 1.4 340 MHz default and caps HF-VSDB at 594 MHz.
+        hdmiMaxTmds 10 0 2 = 340000 &&
+        hdmiMaxTmds 12 0 2 = 340000 &&
+        hdmiMaxTmds 12 600000 2 = 594000 &&
+        hdmiMaxTmds 13 600000 2 = 594000 &&
+        hdmiMaxTmds 12 0 3 = 165000 &&
+        // HDMI 2.0 scrambling bits (bit 4 | bit 0) disabled on Gen9, enabled on Gen10+ HDMI only.
+        hdmiScrambleBits 9 true true = 0 &&
+        hdmiScrambleBits 9 true false = 0 &&
+        hdmiScrambleBits 9 false true = 0 &&
+        hdmiScrambleBits 10 true true = 0x11 &&
+        hdmiScrambleBits 12 true true = 0x11 &&
+        hdmiScrambleBits 13 true true = 0x11 &&
+        hdmiScrambleBits 12 true false = 0 &&
+        hdmiScrambleBits 12 false true = 0
+    let a4LanesOk =
+        // Port A on Gen9 preserves DDI_A_4_LANES (bit 4) when firmware set it.
+        ddiBufCtrlVal 9 0 true 4 0x80000016 (2 <<< 24) 0 = (0x80000016 ||| (2 <<< 24)) &&
+        ddiBufCtrlVal 9 0 true 2 0x00000010 0 0 = 0x80000012 &&
+        ddiBufCtrlVal 9 0 true 2 0x00000000 0 0 = 0x80000002 &&
+        ddiBufCtrlVal 9 0 true 4 -1 0 0 = 0x80000006 &&
+        // Port B..D never inherit bit 4 from curVal.
+        ddiBufCtrlVal 9 1 true 4 0x00000010 0 0 = 0x80000006 &&
+        ddiBufCtrlVal 9 2 false 4 0x00000010 0 0 = 0x80000000 &&
+        // Gen12+ port A does not copy reserved bit 4.
+        ddiBufCtrlVal 12 0 true 4 0x00000010 0 0x40 = 0x80000046
+    let audioOk =
+        // pwTgl (1) -> PW_3 (2); pwXelpd (2) / pwSkl (3) -> PW_2 (1).
+        audioPowerWellIdx 1 = 2 &&
+        audioPowerWellIdx 2 = 1 &&
+        audioPowerWellIdx 3 = 1 &&
+        // AUD_FREQ_CNTRL: Gen12+ uses audFreqGen12Val; Gen9 preserves BIOS value (skips -1).
+        audioFreqCntrlVal 9 0x00000004 = 0x00000004 &&
+        audioFreqCntrlVal 9 0 = 0 &&
+        audioFreqCntrlVal 9 -1 = -1 &&
+        audioFreqCntrlVal 12 0x00000004 = audFreqGen12Val &&
+        audioFreqCntrlVal 13 -1 = audFreqGen12Val &&
+        // AUD_PIN_BUF_CTL is Gen12+ only.
+        not (audioHasPinBufCtl 9) && not (audioHasPinBufCtl 11) &&
+        audioHasPinBufCtl 12 && audioHasPinBufCtl 13
+    rawclkOk && mbusOk && chickenOk && hdmiOk && a4LanesOk && audioOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -880,4 +951,5 @@ let main () =
     if result = 42 && not (checkDualPipeModeset bank) then result <- 420
     if result = 42 && not (checkEdpTransAndVco ()) then result <- 430
     if result = 42 && not (checkDpTpAndDdiBuf ()) then result <- 440
+    if result = 42 && not (checkGen9Wave7Guards ()) then result <- 450
     result

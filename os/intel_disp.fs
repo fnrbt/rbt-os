@@ -376,16 +376,17 @@ let mdReadRefclk () =
     mdRefKHz <- if fixedRef > 0 then fixedRef elif r = 1 then 19200 elif r = 2 then 38400 else 24000
 
 // ----------------------------------------------------------------------------
-// PCH raw clock (cnp_rawclk): 24 MHz if SFUSE_STRAP RAW_FREQUENCY, else 19.2.
+// PCH raw clock: pre-ICP/Gen9 (SPT/KBP) uses fixed 24 MHz in bits 9:0;
+// CNP/ICP+ (cnp_rawclk) uses 24 MHz if SFUSE_STRAP RAW_FREQUENCY, else 19.2:
 // PCH_RAWCLK_FREQ = DIV(MHz) << 16 | NUM(1) << 11 (ICP+) | DEN(1000/200 - 1) << 26.
 // ----------------------------------------------------------------------------
 let mdRawclk () =
-    if mdHas featRawclkDg1 = 1 then intelWr (0xC6204 * 1<regoff>) ((3 <<< 26) ||| (37 <<< 16) ||| (2 <<< 11))
-    else
-    let strap = intelRd (0xC2014 * 1<regoff>)
-    let is24 = (strap >>> 8) &&& 1
-    let v = if is24 = 1 then (24 <<< 16) else ((19 <<< 16) ||| (1 <<< 11) ||| (4 <<< 26))
-    intelWr (0xC6204 * 1<regoff>) v
+    let ver = (mdI ()).DisplayVer
+    let dg1 = mdHas featRawclkDg1 = 1
+    let is24 =
+        if dg1 || ver < 10 then true
+        else ((intelRd (0xC2014 * 1<regoff>)) >>> 8) &&& 1 = 1
+    intelWr (0xC6204 * 1<regoff>) (IntelScanout.rawclkFreqVal ver dg1 is24)
 
 // ----------------------------------------------------------------------------
 // DBUF slices + MBUS + BW buddy (icl_dbuf_enable / tgl_bw_buddy_init).
@@ -410,24 +411,25 @@ let mdDbufSet (mask: int) =
         s <- s + 1
 
 let mdMbusInit () =
-    if mdHas featMbusXelpd = 0 then
-        // MBUS_ABOX{0,1,2}_CTL: BT_CREDITS_POOL1 16, POOL2 16, B_CREDITS 1,
-        // BW_CREDITS 1 (icl_mbus_init).
-        intelWr (0x45038 * 1<regoff>) 0x00111010
-        intelWr (0x45048 * 1<regoff>) 0x00111010
-        intelWr (0x4504C * 1<regoff>) 0x00111010
-        // BW_BUDDY1/2: page mask for the DRAM type, then TLB request timer.
-        intelWr (0x45144 * 1<regoff>) 0x3
-        intelWr (0x45140 * 1<regoff>) (8 <<< 16)
-        intelWr (0x45154 * 1<regoff>) 0x3
-        intelWr (0x45150 * 1<regoff>) (8 <<< 16)
-    else
-        intelWr (0x45134 * 1<regoff>) 0x1F
-        intelWr (0x45144 * 1<regoff>) 0x1F
-    // GEN11_CHICKEN_DCPR_2: DCPR_MASK_MAXLATENCY_MEMUP_CLR | DCPR_MASK_LPMODE |
-    // DCPR_SEND_RESP_IMM | DCPR_CLEAR_MEMSTAT_DIS.
-    intelWr (0x46434 * 1<regoff>) 0x0F000000
-    if mdHas featErrFatalMask = 1 then intelWr (0x4421C * 1<regoff>) (-1)
+    if IntelScanout.hasMbusInit (mdI ()).DisplayVer then
+        if mdHas featMbusXelpd = 0 then
+            // MBUS_ABOX{0,1,2}_CTL: BT_CREDITS_POOL1 16, POOL2 16, B_CREDITS 1,
+            // BW_CREDITS 1 (icl_mbus_init).
+            intelWr (0x45038 * 1<regoff>) 0x00111010
+            intelWr (0x45048 * 1<regoff>) 0x00111010
+            intelWr (0x4504C * 1<regoff>) 0x00111010
+            // BW_BUDDY1/2: page mask for the DRAM type, then TLB request timer.
+            intelWr (0x45144 * 1<regoff>) 0x3
+            intelWr (0x45140 * 1<regoff>) (8 <<< 16)
+            intelWr (0x45154 * 1<regoff>) 0x3
+            intelWr (0x45150 * 1<regoff>) (8 <<< 16)
+        else
+            intelWr (0x45134 * 1<regoff>) 0x1F
+            intelWr (0x45144 * 1<regoff>) 0x1F
+        // GEN11_CHICKEN_DCPR_2: DCPR_MASK_MAXLATENCY_MEMUP_CLR | DCPR_MASK_LPMODE |
+        // DCPR_SEND_RESP_IMM | DCPR_CLEAR_MEMSTAT_DIS.
+        intelWr (0x46434 * 1<regoff>) 0x0F000000
+        if mdHas featErrFatalMask = 1 then intelWr (0x4421C * 1<regoff>) (-1)
 
 // ----------------------------------------------------------------------------
 // Display interrupts: everything masked and acked, then the pipe and hotplug
@@ -444,8 +446,9 @@ let mdIrqReset (imr: int) (ier: int) (iir: int) =
 
 let mdIrqInit () =
     intelWr (regDispIntCtl * 1<regoff>) 0
+    let pipes = (mdI ()).Pipes
     let mutable p = 0
-    while p < 4 do
+    while p < pipes do
         mdIrqReset (0x44404 + p * 0x10) (0x4440C + p * 0x10) (0x44408 + p * 0x10)
         p <- p + 1
     mdIrqReset 0x44444 0x4444C 0x44448     // DE port
