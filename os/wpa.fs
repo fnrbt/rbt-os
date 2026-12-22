@@ -119,6 +119,10 @@ let wpOutKey (state0: WpaState) (cipher: int) (idx: int) (flags: int) (key: KPtr
 
 let wpFinish (state0: WpaState) (status: int) =
     state0.Done <- 1
+    if status <> 0 then
+        state0.Active <- 0
+        state0.PtkOk <- 0
+        if state0.St <> kptrNull then kZero state0.St ((4096 * 2) * 1<bytes>)
     wpTag ()
     putS (if status = 0 then "handshake complete\n" else "handshake FAILED\n")
     if status <> 0 && state0.Akm = 8 && state0.SaeState < 3 then
@@ -131,7 +135,7 @@ let wpRandScalar (state0: WpaState) (out: KPtr) =
     let tmp = wpA state0 wpTmp2
     let mutable ok = 0
     while ok = 0 do
-        if wpRandom state0 tmp 48<bytes> = 0 ||
+        if wpRandom state0 tmp 48<bytes> <> 1 ||
            cryptoP256ReduceK out tmp 48<bytes> 1 <> 1 then
             kZero tmp 48<bytes>
             kZero out 32<bytes>
@@ -148,7 +152,7 @@ let wpSaeCommit (state0: WpaState) =
     let ok =
         if state0.H2e = 1 then
             let pt = wpA state0 wpTmp
-            if cryptoSaePtK pt (wpA state0 wpSsid) (state0.SsidLen * 1<bytes>) (wpA state0 wpPw) (state0.PwLen * 1<bytes>) kptrNull 0<bytes> state0.Feat = 0 then
+            if cryptoSaePtK pt (wpA state0 wpSsid) (state0.SsidLen * 1<bytes>) (wpA state0 wpPw) (state0.PwLen * 1<bytes>) kptrNull 0<bytes> state0.Feat <> 1 then
                 kZero pt 64<bytes>
                 0
             else
@@ -156,7 +160,7 @@ let wpSaeCommit (state0: WpaState) =
                 kZero pt 64<bytes>
                 pweOk
         else cryptoSaePweHnpK (wpA state0 wpPwe) (wpA state0 wpPw) (state0.PwLen * 1<bytes>) own aa state0.Feat
-    if ok = 0 then
+    if ok <> 1 then
         kZero (wpA state0 wpPwe) 64<bytes>
         wpTag ()
         putS "no PWE\n"
@@ -492,7 +496,7 @@ let wpInstallGroup (state0: WpaState) (p: KPtr) (len: int) (rsc: int64) =
         else o <- o + 2 + l
 
 let wpOnM1 (state0: WpaState) (f: KPtr) (len: int) =
-    if wpRandom state0 (wpA state0 wpSNonce) 32<bytes> = 0 then wpFinish state0 1
+    if wpRandom state0 (wpA state0 wpSNonce) 32<bytes> <> 1 then wpFinish state0 1
     else
         kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
         kCopy (wpA state0 wpANonce) (kAdd f (ekNonce * 1<bytes>)) 32<bytes>
@@ -521,7 +525,8 @@ let wpOnM3 (state0: WpaState) (f: KPtr) (len: int) =
                 cryptoAesKeyUnwrapK aes out (kAdd f (ekData * 1<bytes>)) (dl * 1<bytes>) state0.Feat
             else 0
         kZero aes 1472<bytes>
-        if n = 0 then
+        if n <= 0 || n <> dl - 8 then
+            kZero out (dl * 1<bytes>)
             wpTag ()
             putS "M3 key data unwrap failed\n"
             wpFinish state0 3
@@ -559,11 +564,13 @@ let wpOnGroup1 (state0: WpaState) (f: KPtr) (len: int) =
                 cryptoAesKeyUnwrapK aes (wpA state0 wpTmp) (kAdd f (ekData * 1<bytes>)) (dl * 1<bytes>) state0.Feat
             else 0
         kZero aes 1472<bytes>
-        if n > 0 then
+        if n > 0 && n = dl - 8 then
             kCopy (wpA state0 wpReplay) (kAdd f (ekReplay * 1<bytes>)) 8<bytes>
             wpInstallGroup state0 (wpA state0 wpTmp) n (int64 (kRd32 f (ekRsc * 1<bytes>)) &&& 0xffffffffL ||| (int64 (kRd16 f ((ekRsc + 4) * 1<bytes>)) <<< 32))
             kZero (wpA state0 wpTmp) (n * 1<bytes>)
             wpSendKey state0 (wpKeyVer state0 ||| 0x0100 ||| 0x0200) f kptrNull kptrNull 0 |> ignore
+        else
+            kZero (wpA state0 wpTmp) (dl * 1<bytes>)
 
 let wpOnEapol (state0: WpaState) (h: int) =
     let m = kStruct<WsData> (wfBody h)
@@ -599,6 +606,7 @@ let wpOnEapol (state0: WpaState) (h: int) =
 // ---------------------------------------------------------------- start / stop
 let wpStop (state0: WpaState) =
     if state0.St <> kptrNull then kZero state0.St ((4096 * 2) * 1<bytes>)
+    state0.PtkOk <- 0
     state0.Active <- 0
 
 let wpStart (state0: WpaState) (h: int) =
