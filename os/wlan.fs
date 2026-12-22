@@ -876,11 +876,13 @@ let wlOnDevEvent (state0: WlanState) (h: int) =
         if k = wfkRegister then wlOnRegister state0 h
         elif state0.Ready then
             if k = wfkDone then wlOnDone state0 h
-            elif k = wfkRxMgmt then wlOnRxMgmt state0 h
+            elif k = wfkRxMgmt && not state0.Rfkill then wlOnRxMgmt state0 h
             elif k = wfkRxEapol then
                 let e = kStruct<WfEapol> (wfBody h)
                 let f = wfTailAddr h
-                if state0.SuppActive = 1 && e.len >= 18 && wfFits h e.len &&
+                if state0.SuppActive = 1 &&
+                   (state0.State = wlSAssocDone || state0.State = wlSHandshake || state0.State = wlSConnected) &&
+                   e.len >= 18 && wfFits h e.len &&
                    kRd32 f 6<bytes> = state0.CurLo && kRd16 f 10<bytes> = state0.CurHi &&
                    kRd32 f 0<bytes> = state0.MacLo && kRd16 f 4<bytes> = state0.MacHi then
                     wlSuppData state0 wskEapolRx (kAdd f 14<bytes>) (e.len - 14) 0 0
@@ -963,7 +965,7 @@ let wlOnSupp (state0: WlanState) (h: int) =
                     state0.IgtkMask <- state0.IgtkMask ||| (1 <<< idx)
                     state0.KeysInstalled <- state0.KeysInstalled ||| wfKeyIgtk
                     wlFinishHandshake state0
-                elif m.cipher = wfCipherCcmp && (m.flags = wfKeyPairwise || m.flags = wfKeyGroup) then
+                elif m.cipher = wfCipherCcmp && (m.flags = wfKeyGroup || (handshake && m.flags = wfKeyPairwise)) then
                     let e = wfMsgAlloc wfkSetKey m.keyLen
                     if e > 0 then
                         let mutable x = kStruct<WfSetKey> (wfBody e)
@@ -989,7 +991,7 @@ let wlOnSupp (state0: WlanState) (h: int) =
             elif m.status = 0 && (state0.State = wlSAssocDone || state0.State = wlSHandshake) then
                 state0.HandshakeDone <- 1
                 wlFinishHandshake state0
-        if k = wskSetKey then kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)
+    if wfValid h && wfKind h = wskSetKey then kZero (wfTailAddr h) ((bufLen h - wfTail) * 1<bytes>)
     bufRelease h
 
 // ---------------------------------------------------------------- control peer

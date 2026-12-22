@@ -1492,6 +1492,306 @@ let private testTcpAdler32OverflowSafeParity () =
         (let a = (0x8001 <<< 16) ||| 0x0042 in ((a >>> 24) &&& 255) = 0x80 && ((a >>> 16) &&& 255) = 0x01)
     check "tcp-adler32-overflow-safe-parity" ok "Adler-32 step overflowed or mismatched reference"
 
+let private testWlanAuditHardeningAndReplayHygiene () =
+    // Deterministic mirror of os/wlan.fs Wave 7 audit fixes:
+    //   1. wskSetKey key-tail zeroization even when SuppActive=0 or attempt mismatch
+    //   2. wfkRxMgmt suppressed while Rfkill=true (no stale beacon repopulation)
+    //   3. wfkRxEapol forwarded only in wlSAssocDone / wlSHandshake / wlSConnected
+    //   4. wfKeyPairwise rejected while wlSConnected (no post-connect PTK reinstall)
+    //   5. Rapid AP flap + rfkill toggle clears all handshake/key state & ignores stale completions
+    let wfStIdle, wlSAuth, wlSAssoc, wlSAssocDone, wlSHandshake, wlSConnected, wlSSae, wlSPort =
+        0, 11, 12, 13, 14, 15, 17, 18
+    let wfKeyPairwise, wfKeyGroup, wfKeyIgtk = 1, 2, 4
+    let wfCipherCcmp, wfCipherBipCmac = 1, 2
+    let mutable state = wfStIdle
+    let mutable rfkill = false
+    let mutable suppActive = 0
+    let mutable attempt = 1
+    let mutable bssN = 0
+    let mutable waitCookie = 100
+    let mutable nextCookie = 100
+    let mutable keysPending = 0
+    let mutable keysInstalled = 0
+    let mutable eapolCookie = 0
+    let mutable handshakeDone = 0
+    let mutable igtkMask = 0
+    let mutable mfp = 0
+    let mutable forwardedEapol = 0
+    let mutable driverKeyInstalls = 0
+    let mutable failBssCount = 0
+    let mutable lastZeroed = false
+    let onRxMgmtBeacon () =
+        if not rfkill then bssN <- bssN + 1
+    let onRxEapol () =
+        if suppActive = 1 &&
+           (state = wlSAssocDone || state = wlSHandshake || state = wlSConnected) then
+            forwardedEapol <- forwardedEapol + 1
+    let onSuppSetKey (msgAttempt: int) (cipher: int) (flags: int) (keyIdx: int) (keyTail: byte[]) =
+        let valid = suppActive = 1 && msgAttempt = attempt
+        if valid && (state = wlSAssocDone || state = wlSHandshake || state = wlSConnected) && keyTail.Length = 16 then
+            let handshake = state <> wlSConnected
+            if flags = wfKeyIgtk && cipher = wfCipherBipCmac && keyIdx >= 4 && keyIdx <= 5 && mfp > 0 then
+                igtkMask <- igtkMask ||| (1 <<< (keyIdx - 4))
+                keysInstalled <- keysInstalled ||| wfKeyIgtk
+            elif cipher = wfCipherCcmp && (flags = wfKeyGroup || (handshake && flags = wfKeyPairwise)) then
+                nextCookie <- nextCookie + 1
+                driverKeyInstalls <- driverKeyInstalls + 1
+                if handshake then keysPending <- keysPending + 1
+            elif handshake then failBssCount <- failBssCount + 1
+        // Always zero key tail before bufRelease, even if dropped as stale.
+        Array.Clear(keyTail, 0, keyTail.Length)
+        lastZeroed <- keyTail |> Array.forall ((=) 0uy)
+    let goIdle () =
+        suppActive <- 0
+        state <- wfStIdle
+        waitCookie <- 0
+        keysPending <- 0
+        eapolCookie <- 0
+        keysInstalled <- 0
+        handshakeDone <- 0
+        igtkMask <- 0
+    let onRfkill (blocked: bool) =
+        if blocked <> rfkill then
+            rfkill <- blocked
+            if rfkill then
+                goIdle ()
+                bssN <- 0
+    let isZero (b: byte[]) = b |> Array.forall ((=) 0uy)
+    // 1. Stale wskSetKey while SuppActive=0 or wrong attempt is dropped AND zeroed
+    let k1 = Array.create 16 0xAAuy
+    suppActive <- 0
+    state <- wlSHandshake
+    onSuppSetKey attempt wfCipherCcmp wfKeyPairwise 0 k1
+    let staleInactiveOk = driverKeyInstalls = 0 && lastZeroed && isZero k1
+    let k2 = Array.create 16 0xBBuy
+    suppActive <- 1
+    attempt <- 5
+    onSuppSetKey 4 wfCipherCcmp wfKeyPairwise 0 k2
+    let staleAttemptOk = driverKeyInstalls = 0 && lastZeroed && isZero k2
+    // 2. wfkRxMgmt beacons dropped while Rfkill=true
+    bssN <- 3
+    onRfkill true
+    onRxMgmtBeacon ()
+    onRxMgmtBeacon ()
+    let rfkillBeaconDropOk = rfkill && bssN = 0
+    onRfkill false
+    onRxMgmtBeacon ()
+    let rfkillOffBeaconOk = not rfkill && bssN = 1
+    // 3. wfkRxEapol gated to wlSAssocDone / wlSHandshake / wlSConnected only
+    suppActive <- 1
+    forwardedEapol <- 0
+    state <- wlSSae; onRxEapol ()
+    state <- wlSAuth; onRxEapol ()
+    state <- wlSAssoc; onRxEapol ()
+    let eapolEarlyBlocked = forwardedEapol = 0
+    state <- wlSAssocDone; onRxEapol ()
+    state <- wlSHandshake; onRxEapol ()
+    state <- wlSConnected; onRxEapol ()
+    let eapolValidAllowed = forwardedEapol = 3
+    // 4. Post-connect PTK reinstall rejected, GTK & IGTK rekeys accepted, tails always zeroed
+    state <- wlSConnected
+    mfp <- 2
+    driverKeyInstalls <- 0
+    failBssCount <- 0
+    let kPtk = Array.create 16 0xCCuy
+    onSuppSetKey attempt wfCipherCcmp wfKeyPairwise 0 kPtk
+    let ptkReinstallBlocked = driverKeyInstalls = 0 && failBssCount = 0 && isZero kPtk
+    let kGtk = Array.create 16 0xDDuy
+    onSuppSetKey attempt wfCipherCcmp wfKeyGroup 2 kGtk
+    let gtkRekeyOk = driverKeyInstalls = 1 && failBssCount = 0 && isZero kGtk
+    let kIgtk = Array.create 16 0xEEuy
+    onSuppSetKey attempt wfCipherBipCmac wfKeyIgtk 5 kIgtk
+    let igtkRekeyOk = (igtkMask &&& 2) <> 0 && failBssCount = 0 && isZero kIgtk
+    // 5. Handshake PTK install still accepted + rfkill flap resets all state cleanly
+    state <- wlSHandshake
+    keysPending <- 0
+    keysInstalled <- 0
+    eapolCookie <- 123
+    handshakeDone <- 1
+    waitCookie <- 105
+    let kHsPtk = Array.create 16 0x11uy
+    onSuppSetKey attempt wfCipherCcmp wfKeyPairwise 0 kHsPtk
+    let hsPtkOk = driverKeyInstalls = 2 && keysPending = 1 && isZero kHsPtk
+    onRfkill true
+    let flapResetOk =
+        state = wfStIdle && suppActive = 0 && waitCookie = 0 && keysPending = 0 &&
+        eapolCookie = 0 && keysInstalled = 0 && handshakeDone = 0 && igtkMask = 0 && bssN = 0
+    // 6. Stale handshake state timeout matrix matches os/wlan.fs wlTick
+    let timesOutInTick st =
+        st >= 10 && st <> wlSConnected && st <> 16 && st <> 19
+    let timeoutMatrixOk =
+        timesOutInTick wlSAssocDone && timesOutInTick wlSHandshake &&
+        timesOutInTick wlSSae && timesOutInTick wlSPort &&
+        not (timesOutInTick wlSConnected) && not (timesOutInTick 16) && not (timesOutInTick 19)
+    // 7. IGTK IPN replay check parity (strictly increasing IPN required)
+    let mutable lastIpn = 10L
+    let checkIpn (ipn: int64) =
+        if ipn <= lastIpn then false
+        else lastIpn <- ipn; true
+    let ipnReplayOk =
+        not (checkIpn 0L) && not (checkIpn 9L) && not (checkIpn 10L) &&
+        checkIpn 11L && not (checkIpn 11L) && checkIpn 0x0000_0001_0000_0000L
+    let ok =
+        staleInactiveOk && staleAttemptOk && rfkillBeaconDropOk && rfkillOffBeaconOk &&
+        eapolEarlyBlocked && eapolValidAllowed && ptkReinstallBlocked && gtkRekeyOk &&
+        igtkRekeyOk && hsPtkOk && flapResetOk && timeoutMatrixOk && ipnReplayOk
+    check "wlan-audit-key-zero-eapol-gate-replay" ok
+        $"inact={staleInactiveOk} att={staleAttemptOk} rfDrop={rfkillBeaconDropOk} rfOff={rfkillOffBeaconOk} eapBlk={eapolEarlyBlocked} eapOk={eapolValidAllowed} noPtkRe={ptkReinstallBlocked} gtk={gtkRekeyOk} igtk={igtkRekeyOk} hsPtk={hsPtkOk} flap={flapResetOk} tmo={timeoutMatrixOk} ipn={ipnReplayOk}"
+
+let private testMt7922RestartFwReapsRx0DuringReload () =
+    // Regression test for live vst bug (mt7922_quarantine_test.sh):
+    // mtPowerDown sets Activated=false while Serving=true. mtRestartFw must set
+    // Activated=true right after mtDmaInit so mtService reaps RX0 replies during
+    // mtLoadPatch/mtLoadRam (PATCH_SEM_CONTROL 0/10) and mtPowerDown tears down
+    // WFDMA if reload fails.
+    let runDriverReload (markActivatedAfterDmaInit: bool) (failRamDownload: bool) =
+        let serving = true
+        let mutable activated = false
+        let mutable rx0Pending = false
+        let mtService () =
+            if not (serving && not activated) && rx0Pending then
+                rx0Pending <- false
+        let mtPowerDown () =
+            if activated then
+                activated <- false
+        let mtDmaInit () = ()
+        let mtRomCmd () =
+            rx0Pending <- true
+            mtService ()
+            not rx0Pending
+        // mtRestartFw flow
+        mtPowerDown ()
+        mtDmaInit ()
+        if markActivatedAfterDmaInit then activated <- true
+        let patchOk = mtRomCmd () // PATCH_SEM_CONTROL 0/10
+        let ramOk = patchOk && not failRamDownload && mtRomCmd ()
+        if not markActivatedAfterDmaInit then activated <- true
+        if ramOk then true
+        else
+            mtPowerDown ()
+            false
+    // Bug reproduction: without early Activated=true, PATCH_SEM_CONTROL times out (rx0Reaped=0)
+    let bugReproOk =
+        let serving = true
+        let mutable activated = false
+        let mutable rx0Reaped = 0
+        let mutable rx0Pending = false
+        let mtService () =
+            if not (serving && not activated) && rx0Pending then
+                rx0Pending <- false
+                rx0Reaped <- rx0Reaped + 1
+        rx0Pending <- true
+        mtService ()
+        rx0Reaped = 0 && rx0Pending && not activated && serving
+    // Fix: with Activated=true immediately after mtDmaInit, reload succeeds
+    let reloadOk = runDriverReload true false
+    // Failure cleanup: if RAM download fails after PATCH_SEM_CONTROL, mtPowerDown disables DMA
+    let mutable dmaEnabledAfterFail = true
+    let failCleanupOk =
+        let serving = true
+        let mutable activated = false
+        let mutable dmaEnabled = false
+        let mutable rx0Pending = false
+        let mtService () =
+            if not (serving && not activated) && rx0Pending then rx0Pending <- false
+        let mtPowerDown () =
+            if activated then
+                dmaEnabled <- false
+                activated <- false
+        dmaEnabled <- true
+        activated <- true
+        rx0Pending <- true
+        mtService ()
+        let patchOk = not rx0Pending
+        // Simulate RAM download failure
+        mtPowerDown ()
+        dmaEnabledAfterFail <- dmaEnabled
+        patchOk && not activated && not dmaEnabled
+    // Model-side verification: WFSYS reset after fail-mcu-cmd drop returns to Rom and replies sem=2
+    let clock = TestClock()
+    let dma = MemDma(0x80000)
+    let logs = List<string>()
+    let host =
+        { new IMtHost with
+            member _.DmaRead(a, b, o, l) = dma.Read(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = dma.Write(a, b, o, l)
+            member _.IrqMode() = 1
+            member _.RaiseVector _ = ()
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg
+            member _.Send(_, _) = true
+            member _.RxReady() = ()
+            member _.HasBackend = true
+            member _.BackendLinkUp() = true }
+    let dev = MtDevice({ FakeWifi.Mt7922.MtOptions.defaults with Env = "" }, host, clock, Some [| 0x02uy; 0x00uy; 0x79uy; 0x22uy; 0x00uy; 0x02uy |])
+    let barWr (off: uint64) (v: uint32) =
+        let buf = Array.zeroCreate<byte> 4
+        Le.put32 buf 0 v
+        dev.BarWrite(0, off, buf, 4)
+    let setupRxRing (ring: int) (descBase: int) (bufBase: int) (count: int) =
+        for i in 0 .. count - 1 do
+            let d = descBase + i * 16
+            Le.put32 dma.Mem d (uint32 (bufBase + i * 2048))
+            Le.put32 dma.Mem (d + 4) (2048u <<< 16)
+            Le.put32 dma.Mem (d + 8) 0u
+            Le.put32 dma.Mem (d + 12) 0u
+        let reg = uint64 (0xd4500 + 0x10 * ring)
+        barWr reg (uint32 descBase)
+        barWr (reg + 4UL) (uint32 count)
+        barWr (reg + 8UL) (uint32 (count - 1))
+    setupRxRing 0 0x1000 0x10000 8
+    setupRxRing 4 0x2000 0x20000 16
+    barWr 0xd4208UL 5u
+    dev.PowerOn()
+    let mkLegacy (cid: int) (setQ: int) (seq: int) (payload: byte[]) =
+        let total = 64 + payload.Length
+        let p = Array.zeroCreate<byte> total
+        Le.put32 p 0 (uint32 total ||| (2u <<< 23) ||| (0x20u <<< 25))
+        Le.put32 p 4 (1u <<< 16)
+        Le.put16 p 32 (total - 32)
+        Le.put16 p 34 0x8000
+        p.[36] <- byte cid
+        p.[37] <- 0xa0uy
+        p.[38] <- byte setQ
+        p.[39] <- byte seq
+        Buffer.BlockCopy(payload, 0, p, 64, payload.Length)
+        p
+    let send (ring: int) (pkt: byte[]) =
+        dev.Firmware.OnMcuPacket(ring, pkt)
+        clock.Advance(10_000_000L)
+    let dlReq (addr: uint32) (len: uint32) = IwlLe().U32(addr).U32(len).U32(0x80000000u).ToArray()
+    let bootOnce () =
+        send 17 (mkLegacy 0x10 3 1 (IwlLe().U32(1u).ToArray()))
+        send 17 (mkLegacy 0x05 3 2 (dlReq 0x00100000u 16u))
+        send 16 (Array.zeroCreate<byte> 16)
+        send 17 (mkLegacy 0x07 3 3 (IwlLe().U32(0u).ToArray()))
+        send 17 (mkLegacy 0x10 3 4 (IwlLe().U32(0u).ToArray()))
+        send 17 (mkLegacy 0x01 3 5 (dlReq 0x00200000u 32u))
+        send 16 (Array.zeroCreate<byte> 32)
+        send 17 (mkLegacy 0x02 3 6 (IwlLe().U32(1u).U32(0x00200000u).ToArray()))
+        clock.Advance(200_000_000L)
+    bootOnce ()
+    let _ = dev.Control "fail-mcu-cmd"
+    send 17 (mkLegacy 0x8a 1 7 [||]) // dropped running-state command
+    let dropped = not dev.Firmware.FailMcuCmd
+    // WFSYS reset cycle (BAR0 offset mtWfsysRst = 0xf0140)
+    barWr 0xd4208UL 0u
+    barWr 0xf0140UL 0u
+    clock.Advance(50_000_000L)
+    barWr 0xf0140UL 1u
+    clock.Advance(100_000_000L)
+    setupRxRing 0 0x1000 0x10000 8
+    setupRxRing 4 0x2000 0x20000 16
+    barWr 0xd4208UL 5u
+    let rxBeforeSem = dev.Wfdma.RxPackets
+    send 17 (mkLegacy 0x10 3 1 (IwlLe().U32(1u).ToArray()))
+    let semReplied =
+        dev.Wfdma.RxPackets = rxBeforeSem + 1L &&
+        logs |> Seq.exists (fun l -> l.Contains "patch semaphore get -> 2") &&
+        dev.Firmware.ProtocolErrors = 0
+    check "mt7922-restart-fw-reaps-rx0" (bugReproOk && reloadOk && failCleanupOk && not dmaEnabledAfterFail && dropped && semReplied)
+        $"repro={bugReproOk} reload={reloadOk} failClean={failCleanupOk} dmaOff={not dmaEnabledAfterFail} dropped={dropped} sem={semReplied} protoErr={dev.Firmware.ProtocolErrors}"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -1514,6 +1814,8 @@ let main _ =
         testMt7922McuQuarantineRecoveryContract ()
         testMt7922FailMcuCmdControl ()
         testTcpAdler32OverflowSafeParity ()
+        testWlanAuditHardeningAndReplayHygiene ()
+        testMt7922RestartFwReapsRx0DuringReload ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

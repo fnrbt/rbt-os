@@ -1109,6 +1109,10 @@ let private mtRestartFw (state0: MtState) =
             mtW state0 mtIntEna 0
             mtW state0 mtPcieIntEna 0xff
             mtDmaInit state0
+            // Mark Activated as soon as WFDMA rings are re-armed so mtService
+            // reaps ROM download replies (RX0) during mtLoadPatch/mtLoadRam and
+            // mtPowerDown disables DMA/IRQs if reload fails.
+            state0.Activated <- true
             mtWChip state0 0x18060010 2
             mtPollChip state0 0x18060010 1 0 50000 |> ignore
             ok <- mtLoadPatch state0 state0.PatchBuf = 1 &&
@@ -1116,7 +1120,6 @@ let private mtRestartFw (state0: MtState) =
                   mtPoll state0 mtConnMisc 3 3 1500000 = 1
         if ok then
             state0.Running <- 1
-            state0.Activated <- true
             mtNicCapab state0
             ok <- state0.MacLo = macLo && state0.MacHi = macHi && state0.Errors = errs
         if ok then
