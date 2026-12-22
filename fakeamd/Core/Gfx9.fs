@@ -16,6 +16,7 @@ type private Pm4Step =
     | Ok of int
     | Wait
     | Partial
+    | Fault of int
     | Ib of addr: uint64 * sizeDw: int * vmid: int * len: int * chain: bool
 
 /// One hardware queue: gfx ring 0 (Me = 0) or a MEC HQD (Me 1/2).
@@ -28,6 +29,7 @@ type CpQueue(me: int, pipe: int, queue: int) =
     member val WptrPollAddr = 0UL with get, set
     member val internal AtomicReturn = 0UL with get, set
     member val Faulted = false with get, set
+    member val internal Retrying = false with get, set
     member val Ibs : (uint32[] * int * int) list = [] with get, set
     member _.Name = if me = 0 then "gfx" else $"""comp_{me}.{pipe}.{queue}"""
     member _.RingId = ((queue &&& 7) <<< 4) ||| ((me &&& 3) <<< 2) ||| (pipe &&& 3)
@@ -63,6 +65,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let mutable runner : Runner = Unchecked.defaultof<_>
 
     let mc (lo: uint32) (hi: uint32) = uint64 lo ||| (uint64 hi <<< 32)
+    let tmp4 = Array.zeroCreate<byte> 4
+    let tryRead32 (view: VmView) (va: uint64) =
+        if view.ReadBytes(va, tmp4, 0, 4) then Some (BitConverter.ToUInt32(tmp4, 0)) else None
     let sel () =
         let g = r.[Gc.GRBM_GFX_CNTL]
         int ((g >>> 2) &&& 3u), int (g &&& 3u), int ((g >>> 8) &&& 7u), int ((g >>> 4) &&& 0xFu)
@@ -152,6 +157,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             q.Rptr <- uint64 b.[Hqd.idx Gc.CP_HQD_PQ_RPTR]
             q.AtomicReturn <- 0UL
             q.Faulted <- false
+            q.Retrying <- false
             q.WptrPollAddr <- wptrAddr
             let mutable posted = 0UL
             if postedDoorbells.Remove(doorbell, &posted) then setQueueWptr q posted
@@ -166,6 +172,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         setHqd q Gc.CP_HQD_PQ_WPTR_LO (uint32 q.Wptr)
         setHqd q Gc.CP_HQD_PQ_WPTR_HI (uint32 (q.Wptr >>> 32))
         q.Faulted <- false
+        q.Retrying <- false
         q.Ibs <- []
         // the MQD gets the queue's state back (dw138 rptr, dw182/183 wptr)
         let mqd = mc (hqd q Gc.CP_MQD_BASE_ADDR) (hqd q Gc.CP_MQD_BASE_ADDR_HI)
@@ -341,11 +348,17 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             if q.Me = 0 && dw 1 &&& 0x80000002u = 0x80000002u then gfxPredicate <- true
             Ok len
         | 0x22u ->                                                     // COND_EXEC
-            let v = view.Read32(mc (dw 1 &&& 0xFFFFFFFCu) (dw 2))
+            let a = mc (dw 1 &&& 0xFFFFFFFCu) (dw 2)
             let skip = int (dw 4 &&& 0x3FFFu)
-            if v <> 0u then Ok len
-            elif len + skip > n then Partial
-            else Ok (len + skip)
+            match tryRead32 view a with
+            | None ->
+                q.Faulted <- true
+                ctx.Lint("cp_cond_exec_fault", q.Name, $"CP {q.Name}: COND_EXEC read fault at 0x{a:x} (vmid {view.Vmid})")
+                Fault (min (len + skip) n)
+            | Some v ->
+                if v <> 0u then Ok len
+                elif len + skip > n then Partial
+                else Ok (len + skip)
         | 0x50u ->                                                     // DMA_DATA
             let ctl = dw 1
             let srcSel = (ctl >>> 29) &&& 3u
@@ -374,7 +387,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     | s ->
                         ctx.Lint("pm4_dma_data_src", string s, $"""CP {q.Name}: DMA_DATA SRC_SEL {s} not modelled""")
                         false
-                if ready then view.WriteBytes(dst, b, 0, bytes) |> ignore
+                if ready && not (view.WriteBytes(dst, b, 0, bytes)) then
+                    q.Faulted <- true
+                    ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA write fault at 0x{dst:x} ({bytes} B, vmid {view.Vmid})")
             Ok len
         | 0xA2u ->                                                     // MAP_QUEUES (KIQ)
             let c = dw 1
@@ -465,6 +480,11 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 | Ok k -> p <- p + k; packets <- packets + 1L
                 | Wait -> blocked <- true
                 | Partial -> p <- buf.Length
+                | Fault _ ->
+                    // Abort cleanly without executing subsequent packets.
+                    pending <- []
+                    blocked <- false
+                    p <- buf.Length
                 | Ib (a, sz, _, len, chain) ->
                     // Only a ring packet supplies a VMID. A chained jump
                     // replaces this block; a call returns to the next packet.
@@ -502,7 +522,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             else
                 let rp = q.Rptr % size
                 let avail = int ((q.Wptr % size + size - rp) % size)
-                if avail = 0 then Idle
+                if avail = 0 then
+                    q.Retrying <- false
+                    Idle
                 else
                     let view = views.[vmidOf q]
                     let baseA = baseOf q
@@ -516,28 +538,36 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         ctx.Lint("cp_ring_fault", q.Name, $"CP {q.Name}: ring read fault at 0x{faultAddr:x}")
                         Idle
                     else
-                        q.Faulted <- false
+                        if not q.Retrying then q.Faulted <- false
                         let buf = Array.zeroCreate<uint32> avail
                         Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
                         let mutable p = 0
                         let mutable result = Idle
                         let mutable stop = false
+                        let mutable retrying = false
                         while not stop && p < avail do
                             match exec q view buf p (avail - p) with
                             | Ok k -> p <- p + k; packets <- packets + 1L
-                            | Wait -> result <- Waiting 2000L; stop <- true
-                            | Partial -> stop <- true
+                            | Wait -> result <- Waiting 2000L; stop <- true; retrying <- true
+                            | Partial -> stop <- true; retrying <- true
+                            | Fault k ->
+                                p <- p + k
+                                result <- Idle
+                                stop <- true
                             | Ib (a, sz, v, len, _) ->
                                 p <- p + len
                                 match loadIb q a sz v with
                                 | Some d ->
+                                    let prevFault = q.Faulted
                                     q.Ibs <- [ (d, 0, v) ]
                                     result <- runIbs q ibBudget
-                                    stop <- result <> Idle
+                                    retrying <- result <> Idle
+                                    stop <- retrying || (not prevFault && q.Faulted)
                                 | None ->
                                     q.Ibs <- []
                                     result <- Idle
                                     stop <- true
+                        q.Retrying <- retrying
                         q.Rptr <- (rp + uint64 (min p avail)) % size
                         reportRptr q
                         result
@@ -599,6 +629,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         gfxQ.Rptr <- 0UL; gfxQ.Wptr <- 0UL; gfxQ.Ibs <- []
         gfxQ.AtomicReturn <- 0UL
         gfxQ.Faulted <- false
+        gfxQ.Retrying <- false
         gfxPredicate <- true
         System.Array.Clear shMemConfig; System.Array.Clear shMemBases
         for f in [ fwMe; fwPfp; fwCe; fwMec; fwRlc ] do f.Clear()
@@ -664,7 +695,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         r.OnWrite(Gc.CP_ME_CNTL, fun a v -> r.[a] <- v; runner.Kick())
         r.Plain(Gc.CP_MEC_CNTL, (1u <<< 28) ||| (1u <<< 30))
         r.OnWrite(Gc.CP_MEC_CNTL, fun a v -> r.[a] <- v; runner.Kick())
-        r.OnWrite(Gc.CP_RB0_BASE, fun a v -> r.[a] <- v; gfxQ.Rptr <- 0UL; gfxQ.Ibs <- []; gfxQ.Faulted <- false; gfxPredicate <- true)
+        r.OnWrite(Gc.CP_RB0_BASE, fun a v -> r.[a] <- v; gfxQ.Rptr <- 0UL; gfxQ.Ibs <- []; gfxQ.Faulted <- false; gfxQ.Retrying <- false; gfxPredicate <- true)
         r.OnRead(Gc.CP_RB0_RPTR, fun _ -> uint32 gfxQ.Rptr)
         r.OnWrite(Gc.CP_RB0_WPTR, fun a v ->
             r.[a] <- v
@@ -695,6 +726,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     q.Wptr <- mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI]
                     q.AtomicReturn <- 0UL
                     q.Faulted <- false
+                    q.Retrying <- false
                     q.Ibs <- []
                     ctx.Log($"""CP: HQD {q.Name} activated by MMIO, ring 0x{baseOf q:x} ({sizeDwOf q} dw) doorbell 0x{doorbellOf q:x}""")
                     runner.Kick()
