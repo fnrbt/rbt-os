@@ -93,6 +93,8 @@ let adEdid (s: int) (i: int) = mdEdidAt s i
 
 // Byte offset of the first CTA extension block, or -1.
 let adCtaBlock (s: int) =
+    if s < 0 || s >= mdEdidLen.Length then -1
+    else
     let n = mdEdidLen.[s] / 128
     let mutable b = -1
     let mutable k = 1
@@ -108,12 +110,17 @@ let adSinkHasAudio (s: int) =
     elif (adEdid s (b + 3)) &&& 0x40 <> 0 then 1
     else
     let d = adEdid s (b + 2)
+    let dLim = if d >= 4 && d <= 127 then b + d else b
     let mutable has = 0
     let mutable o = b + 4
-    while o < b + d && d >= 4 do
+    let mutable stop = 0
+    while o < dLim && stop = 0 do
         let hdr = adEdid s o
-        if hdr >>> 5 = 1 then has <- 1
-        o <- o + 1 + (hdr &&& 0x1F)
+        let nextO = o + 1 + (hdr &&& 0x1F)
+        if nextO > dLim then stop <- 1
+        else
+            if hdr >>> 5 = 1 then has <- 1
+            o <- nextO
     has
 
 // drm_edid_to_eld for transcoder t: header, monitor name (0xFC
@@ -121,65 +128,73 @@ let adSinkHasAudio (s: int) =
 // bit from the HDMI VSDB, connection type.  eld[6] (A/V sync delay) is 0:
 // no latency fields are used.
 let private adBuildEld (a: DisplayAudio) (s: int) (t: int) =
-    let e = t * adEldMax
-    let mutable i = 0
-    while i < adEldMax do
-        a.Eld.[e + i] <- 0
-        i <- i + 1
-    let mutable mnl = 0
-    let mutable dsc = 54
-    while dsc < 126 do
-        if mnl = 0 && adEdid s dsc = 0 && adEdid s (dsc + 1) = 0 && adEdid s (dsc + 3) = 0xFC then
-            let mutable k = 0
+    if s >= 0 && s < mdEdidLen.Length && t >= 0 && t < 4 then
+        let e = t * adEldMax
+        let mutable i = 0
+        while i < adEldMax do
+            a.Eld.[e + i] <- 0
+            i <- i + 1
+        let mutable mnl = 0
+        let mutable dsc = 54
+        while dsc < 126 do
+            if mnl = 0 && adEdid s dsc = 0 && adEdid s (dsc + 1) = 0 && adEdid s (dsc + 3) = 0xFC then
+                let mutable k = 0
+                let mutable stop = 0
+                while k < 13 && stop = 0 do
+                    let c = adEdid s (dsc + 5 + k)
+                    if c = 0x0A then stop <- 1
+                    else
+                        a.Eld.[e + 20 + k] <- c
+                        k <- k + 1
+                mnl <- k
+            dsc <- dsc + 18
+        let b = adCtaBlock s
+        let rev = if b >= 0 then adEdid s (b + 1) else 0
+        a.Eld.[e + 0] <- 2 <<< 3
+        a.Eld.[e + 4] <- (rev <<< 5) ||| mnl
+        a.Eld.[e + 16] <- adEdid s 8
+        a.Eld.[e + 17] <- adEdid s 9
+        a.Eld.[e + 18] <- adEdid s 10
+        a.Eld.[e + 19] <- adEdid s 11
+        let mutable sads = 0
+        let mutable ai = 0
+        if b >= 0 then
+            let d = adEdid s (b + 2)
+            let dLim = if d >= 4 && d <= 127 then b + d else b
+            let mutable o = b + 4
             let mutable stop = 0
-            while k < 13 && stop = 0 do
-                let c = adEdid s (dsc + 5 + k)
-                if c = 0x0A then stop <- 1
+            while o < dLim && stop = 0 do
+                let hdr = adEdid s o
+                let tag = hdr >>> 5
+                let len = hdr &&& 0x1F
+                let nextO = o + 1 + len
+                if nextO > dLim then stop <- 1
                 else
-                    a.Eld.[e + 20 + k] <- c
-                    k <- k + 1
-            mnl <- k
-        dsc <- dsc + 18
-    let b = adCtaBlock s
-    let rev = if b >= 0 then adEdid s (b + 1) else 0
-    a.Eld.[e + 0] <- 2 <<< 3
-    a.Eld.[e + 4] <- (rev <<< 5) ||| mnl
-    a.Eld.[e + 16] <- adEdid s 8
-    a.Eld.[e + 17] <- adEdid s 9
-    a.Eld.[e + 18] <- adEdid s 10
-    a.Eld.[e + 19] <- adEdid s 11
-    let mutable sads = 0
-    let mutable ai = 0
-    if b >= 0 then
-        let d = adEdid s (b + 2)
-        let mutable o = b + 4
-        while o < b + d && d >= 4 do
-            let hdr = adEdid s o
-            let tag = hdr >>> 5
-            let len = hdr &&& 0x1F
-            if tag = 1 then
-                let mutable j = 0
-                while j + 3 <= len && sads < 15 do
-                    a.Eld.[e + 20 + mnl + sads * 3] <- adEdid s (o + 1 + j)
-                    a.Eld.[e + 21 + mnl + sads * 3] <- adEdid s (o + 2 + j)
-                    a.Eld.[e + 22 + mnl + sads * 3] <- adEdid s (o + 3 + j)
-                    sads <- sads + 1
-                    j <- j + 3
-            if tag = 4 && len >= 1 then a.Eld.[e + 7] <- adEdid s (o + 1)
-            if tag = 3 && len >= 6 && adEdid s (o + 1) = 0x03 && adEdid s (o + 2) = 0x0C && adEdid s (o + 3) = 0 then
-                if (adEdid s (o + 6)) &&& 0x80 <> 0 then ai <- 2
-            o <- o + 1 + len
-    let conn = if moIsDp s = 1 then 4 else 0
-    a.Eld.[e + 5] <- (sads <<< 4) ||| conn ||| ai
-    let baseline = 16 + mnl + sads * 3
-    a.Eld.[e + 2] <- (baseline + 3) / 4
-    a.EldLength.[t] <- 4 + a.Eld.[e + 2] * 4
+                    if tag = 1 then
+                        let mutable j = 0
+                        while j + 3 <= len && sads < 15 do
+                            a.Eld.[e + 20 + mnl + sads * 3] <- adEdid s (o + 1 + j)
+                            a.Eld.[e + 21 + mnl + sads * 3] <- adEdid s (o + 2 + j)
+                            a.Eld.[e + 22 + mnl + sads * 3] <- adEdid s (o + 3 + j)
+                            sads <- sads + 1
+                            j <- j + 3
+                    if tag = 4 && len >= 1 then a.Eld.[e + 7] <- adEdid s (o + 1)
+                    if tag = 3 && len >= 6 && adEdid s (o + 1) = 0x03 && adEdid s (o + 2) = 0x0C && adEdid s (o + 3) = 0 then
+                        if (adEdid s (o + 6)) &&& 0x80 <> 0 then ai <- 2
+                    o <- nextO
+        let conn = if moIsDp s = 1 then 4 else 0
+        a.Eld.[e + 5] <- (sads <<< 4) ||| conn ||| ai
+        let baseline = 16 + mnl + sads * 3
+        a.Eld.[e + 2] <- (baseline + 3) / 4
+        a.EldLength.[t] <- 4 + a.Eld.[e + 2] * 4
 
 // One vblank of pipe p (PIPE_FRMCOUNT), at most 100 ms.
 let adWaitVblank (p: int) =
-    let f0 = intelRd ((regPipeFrmCount p) * 1<regoff>)
-    let _ = mdWait (regPipeFrmCount p) (-1) (f0 + 1) 100000
-    ()
+    if p >= 0 && p < 4 then
+        let f0 = intelRd ((regPipeFrmCount p) * 1<regoff>)
+        if f0 <> -1 then
+            let _ = mdWait (regPipeFrmCount p) (-1) (f0 + 1) 100000
+            ()
 
 // audio_config_hdmi_pixel_clock: index of the pixel clock, else 25.2 MHz.
 let adHdmiClocks : int[] =
@@ -193,28 +208,29 @@ let adHdmiN (rate: int) (tmds: int) = IntelScanout.hdmiAudioN rate tmds
 
 // hsw_audio_config_update
 let private adConfigUpdate (a: DisplayAudio) (s: int) (t: int) =
-    if moIsDp s = 1 then
-        // DP: time stamps, hardware Maud/Naud by default (AUD_M_CTS_M_VALUE_INDEX = 1, M_PROG_ENABLE = 0);
-        // opt-in software Maud/Naud when a.UseSwDpMaud = true.
-        let linkRate = if moRate.[s] > 0 then moRate.[s] else a.Tmds.[t]
-        if a.Tmds.[t] <> linkRate && linkRate > 0 then
-            a.Tmds.[t] <- linkRate
-        let curCfg = intelRd ((regAudCfg t) * 1<regoff>)
-        if curCfg <> -1 then
-            let curM = intelRd ((regAudMCts t) * 1<regoff>)
-            let struct (cfgVal, mVal, _, _) =
-                IntelScanout.dpAudioRegVals curCfg (if curM <> -1 then curM else 0) a.Rates.[t] linkRate a.UseSwDpMaud
-            intelWr ((regAudCfg t) * 1<regoff>) cfgVal
-            if curM <> -1 then
-                intelWr ((regAudMCts t) * 1<regoff>) mVal
-    else
-        let cur = intelRd ((regAudCfg t) * 1<regoff>)
-        if cur <> -1 then
-            let v = IntelScanout.hdmiAudioCfgVal cur a.Clocks.[t] a.Rates.[t] a.Tmds.[t]
-            intelWr ((regAudCfg t) * 1<regoff>) v
-            let curM = intelRd ((regAudMCts t) * 1<regoff>)
-            if curM <> -1 then
-                intelWr ((regAudMCts t) * 1<regoff>) (IntelScanout.hdmiAudioMCtsVal curM)
+    if s >= 0 && s < moSlots () && t >= 0 && t < 4 then
+        if moIsDp s = 1 then
+            // DP: time stamps, hardware Maud/Naud by default (AUD_M_CTS_M_VALUE_INDEX = 1, M_PROG_ENABLE = 0);
+            // opt-in software Maud/Naud when a.UseSwDpMaud = true.
+            let linkRate = if moRate.[s] > 0 then moRate.[s] else a.Tmds.[t]
+            if a.Tmds.[t] <> linkRate && linkRate > 0 then
+                a.Tmds.[t] <- linkRate
+            let curCfg = intelRd ((regAudCfg t) * 1<regoff>)
+            if curCfg <> -1 then
+                let curM = intelRd ((regAudMCts t) * 1<regoff>)
+                let struct (cfgVal, mVal, _, _) =
+                    IntelScanout.dpAudioRegVals curCfg (if curM <> -1 then curM else 0) a.Rates.[t] linkRate a.UseSwDpMaud
+                intelWr ((regAudCfg t) * 1<regoff>) cfgVal
+                if curM <> -1 then
+                    intelWr ((regAudMCts t) * 1<regoff>) mVal
+        else
+            let cur = intelRd ((regAudCfg t) * 1<regoff>)
+            if cur <> -1 then
+                let v = IntelScanout.hdmiAudioCfgVal cur a.Clocks.[t] a.Rates.[t] a.Tmds.[t]
+                intelWr ((regAudCfg t) * 1<regoff>) v
+                let curM = intelRd ((regAudMCts t) * 1<regoff>)
+                if curM <> -1 then
+                    intelWr ((regAudMCts t) * 1<regoff>) (IntelScanout.hdmiAudioMCtsVal curM)
 
 // Read-only DP Maud/Naud plumbing check for transcoder p.
 // Returns (linkRateKHz, audioRateHz, maud, naud), or (0, 0, 0, 0) when inactive / non-DP.
@@ -237,7 +253,7 @@ let private adWellReady () =
 // retrain changes moRate.[s] while audio.Slots.[p] = s.
 // Returns 1 when synced or not needed, 0 when power well is off or rate invalid.
 let mdAudioSyncDpLink (a: DisplayAudio) (s: int) (p: int) =
-    if p >= 0 && p < 4 && moIsDp s = 1 && a.Slots.[p] = s then
+    if s >= 0 && s < moSlots () && p >= 0 && p < 4 && moIsDp s = 1 && a.Slots.[p] = s then
         let oldRate = a.Tmds.[p]
         let newRate = moRate.[s]
         if IntelScanout.dpAudioNeedsLinkUpdate true true oldRate newRate then
@@ -315,6 +331,8 @@ let private adPipesBcActive (pwrCtl: int) =
 // fuse PG fails after DisplayAudio turned it on. Returns struct (ok, pwrBefore)
 // so callers (e.g. adPowerGet) reuse the pre-acquire HSW_PWR_WELL_CTL2 read.
 let private adAcquireWell (a: DisplayAudio) (idx: int) =
+    if idx < 0 || idx > 15 then struct (0, -1)
+    else
     let wells = (mdI ()).PowerWells
     let pwrBefore = intelRd (regPwrCtl * 1<regoff>)
     if pwrBefore = -1 then struct (0, -1)
@@ -373,59 +391,60 @@ let private adEnsurePowerWellForPipe (a: DisplayAudio) (p: int) =
 // hsw_audio_codec_enable + intel_audio_codec_enable for output slot s on
 // pipe/transcoder p.  clk = pixel clock (kHz).
 let mdAudioOn (a: DisplayAudio) (s: int) (p: int) (clk: int) =
-    let k = moKind.[s]
-    if a.Wire.Send <> 0L<sendendpoint> && p >= 0 && p < (mdI ()).Pipes
-       && (k = 1 || k = 2) && a.Slots.[p] < 0 && adSinkHasAudio s = 1 then
-        if adEnsurePowerWellForPipe a p = 1 then
-            adInitOnce a
-            a.Clocks.[p] <- clk
-            a.Tmds.[p] <- moRate.[s]
-            let curVld = intelRd (regAudPinEldCpVld * 1<regoff>)
-            if curVld <> -1 then
-                intelWr (regAudPinEldCpVld * 1<regoff>) (curVld ||| audOutEn p)
-            adWaitVblank p
-            let curVld2 = intelRd (regAudPinEldCpVld * 1<regoff>)
-            if curVld2 <> -1 then
-                intelWr (regAudPinEldCpVld * 1<regoff>) (curVld2 &&& ~~~(audEldValid p))
-            adConfigUpdate a s p
-            adBuildEld a s p
-            a.Slots.[p] <- s
-            putS "[AUDIO] "
-            mdPutSlot s
-            putS " audio on, transcoder "
-            putc (65 + p)
-            putS ", "
-            putd a.EldLength.[p]
-            putS " bytes ELD\n"
-            adNotify a (moPort s)
+    if s >= 0 && s < moSlots () && p >= 0 && p < 4 && p < (mdI ()).Pipes && a.Wire.Send <> 0L<sendendpoint> then
+        let k = moKind.[s]
+        if (k = 1 || k = 2) && a.Slots.[p] < 0 && adSinkHasAudio s = 1 then
+            if adEnsurePowerWellForPipe a p = 1 then
+                adInitOnce a
+                a.Clocks.[p] <- clk
+                a.Tmds.[p] <- moRate.[s]
+                let curVld = intelRd (regAudPinEldCpVld * 1<regoff>)
+                if curVld <> -1 then
+                    intelWr (regAudPinEldCpVld * 1<regoff>) (curVld ||| audOutEn p)
+                adWaitVblank p
+                let curVld2 = intelRd (regAudPinEldCpVld * 1<regoff>)
+                if curVld2 <> -1 then
+                    intelWr (regAudPinEldCpVld * 1<regoff>) (curVld2 &&& ~~~(audEldValid p))
+                adConfigUpdate a s p
+                adBuildEld a s p
+                a.Slots.[p] <- s
+                putS "[AUDIO] "
+                mdPutSlot s
+                putS " audio on, transcoder "
+                putc (65 + p)
+                putS ", "
+                putd a.EldLength.[p]
+                putS " bytes ELD\n"
+                adNotify a (moPort s)
 
 // hsw_audio_codec_disable + intel_audio_codec_disable.
 let mdAudioOff (a: DisplayAudio) (s: int) =
-    let mutable t = 0
-    while t < 4 do
-        if a.Slots.[t] = s then
-            if adWellReady () then
-                let curCfg = intelRd ((regAudCfg t) * 1<regoff>)
-                if curCfg <> -1 then
-                    intelWr ((regAudCfg t) * 1<regoff>) (IntelScanout.audioOffCfgVal curCfg (moIsDp s = 1))
-                let curVld = intelRd (regAudPinEldCpVld * 1<regoff>)
-                if curVld <> -1 then
-                    intelWr (regAudPinEldCpVld * 1<regoff>) (curVld &&& ~~~(audEldValid t))
-                adWaitVblank t
-                adWaitVblank t
-                let curVld2 = intelRd (regAudPinEldCpVld * 1<regoff>)
-                if curVld2 <> -1 then
-                    intelWr (regAudPinEldCpVld * 1<regoff>) (curVld2 &&& ~~~(audOutEn t))
-            else
-                putS "[AUDIO] power well off, skipping AUD_* disable writes\n"
-            a.Slots.[t] <- -1
-            a.EldLength.[t] <- 0
-            adMaybeReleaseWell a
-            putS "[AUDIO] "
-            mdPutSlot s
-            putS " audio off\n"
-            adNotify a (moPort s)
-        t <- t + 1
+    if s >= 0 && s < moSlots () then
+        let mutable t = 0
+        while t < 4 do
+            if a.Slots.[t] = s then
+                if adWellReady () then
+                    let curCfg = intelRd ((regAudCfg t) * 1<regoff>)
+                    if curCfg <> -1 then
+                        intelWr ((regAudCfg t) * 1<regoff>) (IntelScanout.audioOffCfgVal curCfg (moIsDp s = 1))
+                    let curVld = intelRd (regAudPinEldCpVld * 1<regoff>)
+                    if curVld <> -1 then
+                        intelWr (regAudPinEldCpVld * 1<regoff>) (curVld &&& ~~~(audEldValid t))
+                    adWaitVblank t
+                    adWaitVblank t
+                    let curVld2 = intelRd (regAudPinEldCpVld * 1<regoff>)
+                    if curVld2 <> -1 then
+                        intelWr (regAudPinEldCpVld * 1<regoff>) (curVld2 &&& ~~~(audOutEn t))
+                else
+                    putS "[AUDIO] power well off, skipping AUD_* disable writes\n"
+                a.Slots.[t] <- -1
+                a.EldLength.[t] <- 0
+                adMaybeReleaseWell a
+                putS "[AUDIO] "
+                mdPutSlot s
+                putS " audio off\n"
+                adNotify a (moPort s)
+            t <- t + 1
 
 // The transcoder whose audio is on for DDI port `port`, or -1.
 let private adTrOfPort (a: DisplayAudio) (port: int) =
@@ -474,7 +493,7 @@ let private adReply (a: DisplayAudio) port t =
     let h = bufAlloc adMsgBytes
     if h > 0 then
         let p = bufAddrK (bufH h)
-        let len = if t >= 0 then a.EldLength.[t] else 0
+        let len = if t >= 0 && t < 4 then gpuMax 0 (gpuMin adEldMax a.EldLength.[t]) else 0
         kWr32 p 0<bytes> port
         kWr32 p 4<bytes> len
         let mutable i = 0
