@@ -1181,19 +1181,30 @@ let private xhciControlXfer (hc: Controller) (slot: int) (bmReqType: int) (bRequ
             else
                 let idx = slot * 32 + dci
                 let ring = xhciTrGet hc idx 0 * 1<dmabuf>
-                let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc idx 1)
-                let reset = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc idx 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
-                if reset <> CC_SUCCESS then
-                    if reset = XHCI_CC_GONE || xhciDisconnected hc then
+                if not (dmaBufValid ring) then
+                    xhciFailSlot hc slot
+                    if xhciDisconnected hc then
+                        putS "[XHCI] controller disconnected during control dequeue update\n"
+                        XHCI_CC_GONE
+                    else cc
+                else
+                    let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc idx 1)
+                    let reset = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc idx 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
+                    if reset <> CC_SUCCESS then
+                        if reset = XHCI_CC_GONE || xhciDisconnected hc then
+                            xhciFailSlot hc slot
+                            putS "[XHCI] controller disconnected during control dequeue update\n"
+                            XHCI_CC_GONE
+                        else
+                            kernelPanic "xhci: control dequeue update failed"
+                            cc
+                    elif xhciDisconnected hc then
                         xhciFailSlot hc slot
                         putS "[XHCI] controller disconnected during control dequeue update\n"
                         XHCI_CC_GONE
                     else
-                        kernelPanic "xhci: control dequeue update failed"
+                        putS "[XHCI] timed-out control endpoint stopped\n"
                         cc
-                else
-                    putS "[XHCI] timed-out control endpoint stopped\n"
-                    cc
     else cc
 
 // --- USB standard requests ---
@@ -2005,7 +2016,8 @@ let private usbClsServe (hc: Controller) (owner: int) (m: int) =
                 cc2 <- usbEp0CtrlResult hc slot cc2
                 if cc2 <> XHCI_CC_GONE && not (xhciDisconnected hc) then
                     let restored = usbClsConfigure hc slot ifnum previous
-                    if restored <> CC_SUCCESS then
+                    if restored = XHCI_CC_GONE then cc2 <- XHCI_CC_GONE
+                    elif restored <> CC_SUCCESS then
                         putS "[USB] failed to restore interface after SET_INTERFACE error\n"
             usbClsDone m (xhciEpCmdStatus cc2 (cc2 = XHCI_CC_GONE || xhciDisconnected hc))
     elif op = 15 then usbClsStop hc m slot dci
@@ -2799,20 +2811,25 @@ let private usbHubService (hc: Controller) boot slot =
                         elif initPending || (changed && kRd8 buf ((port / 8) * 1<bytes>) &&& (1 <<< (port &&& 7)) <> 0) then
                             if usbHubScanPort hc boot slot port = XHCI_CC_GONE then gone <- true
                         earliestHubSample <- if gone then deadlineNever else deadlineEarliest earliestHubSample (kRdDeadline p sampleOffset)
+                if xhciDisconnected hc then gone <- true
                 kWrDeadline state sampleOffset (if gone then deadlineNever else earliestHubSample)
                 if gone then dev.failed <- 1
                 elif initPending || changed then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
                 elif event <> 0 then
-                    if xhciDisconnected hc then dev.failed <- 1
+                    if xhciDisconnected hc then
+                        kWrDeadline state sampleOffset deadlineNever
+                        dev.failed <- 1
                     else
                         let epCtx = usbClsEpContext hc slot dci
-                        if kIsNull epCtx then dev.failed <- 1
+                        if kIsNull epCtx then
+                            kWrDeadline state sampleOffset deadlineNever
+                            dev.failed <- 1
                         else
                             let ep = kStruct<XhciEpCtx> epCtx
                             let flags = (slot <<< 24) ||| (dci <<< 16)
                             let key = slot * 32 + dci
                             let ring = usbCeRing hc slot dci
-                            let mutable ready = ep.epState = 1
+                            let mutable ready = ep.epState = 1 && dmaBufValid ring
                             if ep.epState = 2 && dmaBufValid ring then
                                 let resetCc = xhciCommand hc 0 0 0 TRB_RESET_EP flags
                                 if resetCc = XHCI_CC_GONE then gone <- true
@@ -2820,9 +2837,11 @@ let private usbHubService (hc: Controller) boot slot =
                                     let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
                                     let deqCc = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags
                                     if deqCc = XHCI_CC_GONE then gone <- true
-                                    else ready <- deqCc = CC_SUCCESS
+                                    else ready <- deqCc = CC_SUCCESS && not (xhciDisconnected hc)
                             if ready && not gone then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
-                            else dev.failed <- 1
+                            else
+                                kWrDeadline state sampleOffset deadlineNever
+                                dev.failed <- 1
 
 let private xhciRootChanges = 0x00FE0000
 let private xhciRootConnectionChange = 1 <<< 17
@@ -2967,23 +2986,39 @@ let private usbMscBulk (hc: Controller) (slot: int) (dci: int) (buf: KPtr) (len:
             putS "[XHCI] controller disconnected during storage timeout cleanup\n"
             XHCI_CC_GONE
         else
-            let ep = kStruct<XhciEpCtx> (usbClsEpContext hc slot dci)
-            if ep.epState = 1 then
-                let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
-                if stopped = XHCI_CC_GONE then
-                    xhciFailSlot hc slot
-                    putS "[XHCI] controller disconnected during storage stop\n"
+            let epCtx = usbClsEpContext hc slot dci
+            if kIsNull epCtx then
+                xhciFailSlot hc slot
+                if xhciDisconnected hc then
+                    putS "[XHCI] controller disconnected during storage timeout cleanup\n"
                     XHCI_CC_GONE
-                elif stopped <> CC_SUCCESS && ep.epState = 1 then
-                    if xhciDisconnected hc then
+                else cc
+            else
+                let ep = kStruct<XhciEpCtx> epCtx
+                if ep.epState = 1 then
+                    let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+                    if stopped = XHCI_CC_GONE then
                         xhciFailSlot hc slot
                         putS "[XHCI] controller disconnected during storage stop\n"
                         XHCI_CC_GONE
-                    else
-                        kernelPanic "xhci: timed-out storage endpoint did not stop"
-                        cc
+                    elif stopped <> CC_SUCCESS && ep.epState = 1 then
+                        if xhciDisconnected hc then
+                            xhciFailSlot hc slot
+                            putS "[XHCI] controller disconnected during storage stop\n"
+                            XHCI_CC_GONE
+                        else
+                            kernelPanic "xhci: timed-out storage endpoint did not stop"
+                            cc
+                    elif xhciDisconnected hc then
+                        xhciFailSlot hc slot
+                        putS "[XHCI] controller disconnected during storage stop\n"
+                        XHCI_CC_GONE
+                    else cc
+                elif xhciDisconnected hc then
+                    xhciFailSlot hc slot
+                    putS "[XHCI] controller disconnected during storage timeout cleanup\n"
+                    XHCI_CC_GONE
                 else cc
-            else cc
     else cc
 
 let private usbMscFault (hc: Controller) slot stage cc =
@@ -3213,15 +3248,16 @@ let private usbClsBindSlot (hc: Controller) slot =
         if usbClsGet hc slot 7 = 0 then
             let cc = usbClsConfigure hc slot (-1) 0
             if cc <> XHCI_CC_GONE then usbClsDrainEvents hc ()
-            if cc = CC_SUCCESS then usbClsSet hc slot 7 1
+            if cc = CC_SUCCESS && not (xhciDisconnected hc) then usbClsSet hc slot 7 1
             else
+                if cc = CC_SUCCESS then xhciFailSlot hc slot
                 putS "[USB] class endpoint configuration failed slot="
                 putd slot
                 putS " cc="
-                putd cc
+                putd (if cc = CC_SUCCESS then XHCI_CC_GONE else cc)
                 nl ()
                 usbClsRetire hc slot
-        if usbClsGet hc slot 7 = 1 && usbClsNotice hc slot 1 then usbClsSet hc slot 7 2
+        if usbClsGet hc slot 7 = 1 && not (xhciDisconnected hc) && usbClsNotice hc slot 1 then usbClsSet hc slot 7 2
 
 let private xhciPendingCompletions (hc: Controller) =
     let first = xhciCmdPut hc 0 0 0 TRB_NOOP_CMD 0
