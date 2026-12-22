@@ -704,6 +704,18 @@ let xhciHubControlResult (cc: int) (resetCc: int) : int =
     if cc = 6 && resetCc = XHCI_CC_GONE then XHCI_CC_GONE
     else cc
 
+let xhciHidCtrlAction (cc: int) (disconnected: bool) : int =
+    if disconnected || cc = XHCI_CC_GONE then XHCI_CC_GONE
+    elif cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 1
+    elif cc = 6 then 2
+    else 0
+
+let xhciHidBindAllowed (kind: int) (protoCc: int) (idleCc: int) (disconnected: bool) : bool =
+    if disconnected || protoCc = XHCI_CC_GONE || idleCc = XHCI_CC_GONE then false
+    elif kind = 5 then true
+    elif kind = 1 || kind = 2 then protoCc = CC_SUCCESS
+    else false
+
 let xhciHubDebounceAction (cutoffPassed: bool) (statusOk: bool) (statusGone: bool) (changed: bool) (level: int) (prevLevel: int) (clearOk: bool) (clearGone: bool) (stablePassed: bool) : int =
     if cutoffPassed then 3
     elif statusGone then XHCI_CC_GONE
@@ -1827,7 +1839,7 @@ let private usbClsProbe (hc: Controller) (slot: int) =
                     if req = 0 || setcc <> CC_SUCCESS then
                         if req <> 0 then ringFree req
                         usbClsCfgFree cfg len
-                        0
+                        if setcc = XHCI_CC_GONE then -1 else 0
                     else
                         usbClsSet hc slot 0 ring
                         usbClsSet hc slot 1 ifnum
@@ -2198,14 +2210,23 @@ let private usbTabletLayout (desc: KPtr) length packet =
 
 let private xhciTabletReport (hc: Controller) slot intf length packet =
     let buf = hc.hidDescBuf
-    if length <= 0 || length > 4096 then None
+    if length <= 0 || length > 4096 then struct (None, false)
     else
         kZero buf (length * 1<bytes>)
         let cc = xhciControlXfer hc slot 0x81 6 (USB_DESC_HID_REPORT <<< 8) intf length buf 1
-        if usbTransferOk cc then usbTabletLayout buf length packet
+        let action = xhciHidCtrlAction cc (xhciDisconnected hc)
+        if action = XHCI_CC_GONE then
+            xhciFailSlot hc slot
+            struct (None, true)
+        elif action = 1 then
+            struct (usbTabletLayout buf length packet, false)
+        elif action = 2 then
+            let finalCc = xhciHubControlResult cc (usbClsResetEp hc slot 1)
+            let gone = finalCc = XHCI_CC_GONE || xhciDisconnected hc
+            if gone then xhciFailSlot hc slot
+            struct (None, gone)
         else
-            if cc = 6 then usbClsResetEp hc slot 1 |> ignore
-            None
+            struct (None, false)
 
 let private xhciBindHid (hc: Controller) slot dci keyboard tablet =
     // Built-in TRs occupy the first 64 * 16 bytes of a private DMA page.
@@ -2246,7 +2267,8 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass =
             let mutable outDesc = kptrNull
             let mutable configured = false
             let mutable selected = false
-            while not selected && pos + 2<bytes> <= cfgLen do
+            let mutable gone = false
+            while not selected && not gone && pos + 2<bytes> <= cfgLen do
                 let desc = kAdd cfg pos
                 let len = kRd8 desc 0<bytes> * 1<bytes>
                 if not (xhciDescStepValid (int pos) (int len) (int cfgLen)) then pos <- cfgLen
@@ -2286,30 +2308,65 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass =
                             elif kind = 3 then outDesc <- desc
                         if not (kIsNull inDesc) then
                             if kind = 5 && hidReportLength > 0 then
-                                if not configured then configured <- usbSetConfig hc slot config = CC_SUCCESS
-                                if not configured then pos <- cfgLen
+                                if not configured then
+                                    let cfgCc = usbSetConfig hc slot config
+                                    if cfgCc = XHCI_CC_GONE || xhciDisconnected hc then
+                                        gone <- true
+                                        xhciFailSlot hc slot
+                                    else configured <- cfgCc = CC_SUCCESS
+                                if gone || not configured then pos <- cfgLen
                                 else
-                                    tablet <- xhciTabletReport hc slot ifNum hidReportLength packet
-                                    match tablet with
-                                    | Some _ -> selected <- true
-                                    | None -> kind <- 0
+                                    let struct (rep, repGone) = xhciTabletReport hc slot ifNum hidReportLength packet
+                                    tablet <- rep
+                                    if repGone then
+                                        gone <- true
+                                        kind <- 0
+                                        pos <- cfgLen
+                                    else
+                                        match tablet with
+                                        | Some _ -> selected <- true
+                                        | None -> kind <- 0
                             elif kind <> 5 then selected <- kind <> 3 || not (kIsNull outDesc)
                     pos <- pos + len
-            if selected && (configured || usbSetConfig hc slot config = CC_SUCCESS) then
-                if kind = 4 then xhciConfigureHub hc slot cfg cfgLen inDesc
-                elif xhciConfigureBuiltin hc slot cfg cfgLen inDesc outDesc (if kind = 3 then 2 else 3) 0 0 then
-                    if kind = 3 then
-                        hc.mscSlot <- slot
-                        hc.mscIn <- xhciDci inDesc
-                        hc.mscOut <- xhciDci outDesc
-                        hc.mscTag <- 1
-                        hc.mscEpoch <- hc.mscEpoch + 1
-                        hc.mscGeneration <- hc.mscEpoch
-                        hc.media <- Some (xhciMedia hc slot)
-                        putS "[USB] Storage ready\n"
-                    elif kind = 5 || usbSetProtocol hc slot ifNum 0 = CC_SUCCESS then
-                        if kind = 1 && usbSetIdle hc slot ifNum = 6 then usbClsResetEp hc slot 1 |> ignore
-                        xhciBindHid hc slot (xhciDci inDesc) (kind = 1) tablet
+            if not gone && selected then
+                let cfgOk =
+                    if configured then true
+                    else
+                        let cfgCc = usbSetConfig hc slot config
+                        if cfgCc = XHCI_CC_GONE || xhciDisconnected hc then
+                            gone <- true
+                            xhciFailSlot hc slot
+                            false
+                        else cfgCc = CC_SUCCESS
+                if not gone && cfgOk then
+                    if kind = 4 then xhciConfigureHub hc slot cfg cfgLen inDesc
+                    elif xhciConfigureBuiltin hc slot cfg cfgLen inDesc outDesc (if kind = 3 then 2 else 3) 0 0 then
+                        if kind = 3 then
+                            if xhciDisconnected hc then xhciFailSlot hc slot
+                            else
+                                hc.mscSlot <- slot
+                                hc.mscIn <- xhciDci inDesc
+                                hc.mscOut <- xhciDci outDesc
+                                hc.mscTag <- 1
+                                hc.mscEpoch <- hc.mscEpoch + 1
+                                hc.mscGeneration <- hc.mscEpoch
+                                hc.media <- Some (xhciMedia hc slot)
+                                putS "[USB] Storage ready\n"
+                        else
+                            let protoCc = if kind = 5 then CC_SUCCESS else usbSetProtocol hc slot ifNum 0
+                            let idleCc =
+                                if kind = 1 && protoCc = CC_SUCCESS && not (xhciDisconnected hc) then
+                                    let rawIdle = usbSetIdle hc slot ifNum
+                                    let idleAction = xhciHidCtrlAction rawIdle (xhciDisconnected hc)
+                                    if idleAction = XHCI_CC_GONE then XHCI_CC_GONE
+                                    elif idleAction = 2 then xhciHubControlResult rawIdle (usbClsResetEp hc slot 1)
+                                    else rawIdle
+                                else CC_SUCCESS
+                            let disconnected = xhciDisconnected hc
+                            if disconnected || protoCc = XHCI_CC_GONE || idleCc = XHCI_CC_GONE then
+                                xhciFailSlot hc slot
+                            elif xhciHidBindAllowed kind protoCc idleCc disconnected then
+                                xhciBindHid hc slot (xhciDci inDesc) (kind = 1) tablet
 
 let private xhciProbePort (hc: Controller) parent port speed =
     let slot = xhciAddressDevice hc parent port speed
