@@ -53,10 +53,15 @@ os/acpi_res.fs
 os/acpi_init.fs
 os/acpi_dump.fs
 os/battery.fs
+os/acpi_thermal.fs
+os/backlight.fs
+os/acpi_power.fs
 os/acpi_svc.fs
 os/input.fs
 # NIC <-> stack interface, ring messages only (track N2)
 os/netdev.fs
+os/usb_cdc_ncm.fs
+os/usb_r8152.fs
 os/gpu_out.fs
 os/intel_scanout.fs
 os/gpu_drv.fs
@@ -303,6 +308,7 @@ os/hv_vpci.fs
 os/hv_xhci.fs
 os/hv_acpi.fs
 os/hv_input.fs
+os/hv_gpu_virgl.fs
 os/hv_gpu.fs
 os/hv_nettest.fs
 os/hv_assign.fs
@@ -341,13 +347,13 @@ os/web_media.fs
 ../rbt-tls/src/Connection.fs
 os/web_tls.fs
 os/web_host.fs
+os/app_runner.fs
 os/browser_app.fs
 user/ssh_term/Transport.fs
 user/ssh_term/TermCore.fs
 user/ssh_term/Config.fs
 os/ssh_term_app.fs
 os/profile_services.fs
-os/app_runner.fs
 os/app_manager.fs
 os/dinah_repl_app.fs
 os/dinah_wisp_app.fs

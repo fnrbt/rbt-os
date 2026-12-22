@@ -41,6 +41,12 @@ let USB_DESC_ENDPOINT = 5
 let USB_CLASS_HID = 3
 let USB_CLASS_MSC = 8
 let private USB_CLASS_HUB = 9
+let USB_CLASS_COMM = int UsbCdcNcm.CDC_COMM_CLASS
+let USB_SUBCLASS_NCM = int UsbCdcNcm.CDC_SUBCLASS_NCM
+let USB_PROTO_NCM = 0
+let USB_NET_NONE = 0
+let USB_NET_CDC_NCM = 1
+let USB_NET_R8152 = 2
 let private USB_DESC_HID = 0x21
 let private USB_DESC_HID_REPORT = 0x22
 let private USB_DESC_HUB = 0x29
@@ -298,6 +304,9 @@ type private Controller = {
     mutable xhciDescBuf: KPtr
     mutable xhciNextRootScan: Deadline
     mutable rootSettle: struct (Deadline * bool)[]
+    netKind: int[]
+    netNcm: UsbCdcNcm.NcmState option[]
+    netR8152: UsbR8152.R8152State option[]
 }
 
 let private controller bdf bar classes input keyboard mouse mscRequests mscResults mscChanges controlRequests controlResults qualifyStale =
@@ -350,7 +359,10 @@ let private controller bdf bar classes input keyboard mouse mscRequests mscResul
       usbClsNewIf = Array.zeroCreate 32
       usbClsIsoAddr = Array.zeroCreate 32
       usbClsIsoLen = Array.zeroCreate 32
-      xhciDescBuf = kptrNull }
+      xhciDescBuf = kptrNull
+      netKind = Array.zeroCreate (xhciSlotLimit + 1)
+      netNcm = Array.create (xhciSlotLimit + 1) None
+      netR8152 = Array.create (xhciSlotLimit + 1) None }
 
 let private xhciDevicePtr (hc: Controller) slot = kAdd hc.xhciDevices (slot * 64<bytes>)
 let private xhciDevice (hc: Controller) slot = kStruct<XhciDevice> (xhciDevicePtr hc slot)
@@ -1353,6 +1365,9 @@ let private xhciFreeSlot (hc: Controller) slot =
         hc.hubDebounce.[slot] <- kptrNull
         pageFreeK debounce
     hc.hubInitPending.[slot] <- false
+    hc.netKind.[slot] <- USB_NET_NONE
+    hc.netNcm.[slot] <- None
+    hc.netR8152.[slot] <- None
     kZero (xhciDevicePtr hc slot) 64<bytes>
 
 // xHCI 1.2 §6.2.2: route string encodes up to 5 hub tiers (4 bits each), ports >= 1.
@@ -2506,7 +2521,67 @@ let private xhciBindHid (hc: Controller) slot dci keyboard tablet =
     | HidMouse -> putS "[USB] Mouse ready\n"
     | HidTablet _ -> putS "[USB] Tablet ready\n"
 
-let private xhciBuiltinDevice (hc: Controller) slot devClass =
+let xhciClassifyNetDevice (vid: int) (pid: int) (ifCls: int) (ifSub: int) (ifProto: int) : int =
+    if vid = int UsbR8152.VENDOR_REALTEK &&
+       (pid = int UsbR8152.PID_RTL8152 || pid = int UsbR8152.PID_RTL8153 || pid = int UsbR8152.PID_RTL8156) then
+        USB_NET_R8152
+    elif ifCls = USB_CLASS_COMM && ifSub = USB_SUBCLASS_NCM && ifProto = USB_PROTO_NCM then
+        USB_NET_CDC_NCM
+    else USB_NET_NONE
+
+let private xhciCopyCfgBytes (cfg: KPtr) (len: int) : byte[] =
+    let n = max 0 (min 4080 len)
+    let out = Array.zeroCreate<byte> n
+    let mutable i = 0
+    while i < n do
+        out.[i] <- byte (kRd8 cfg (i * 1<bytes>) &&& 0xFF)
+        i <- i + 1
+    out
+
+let private xhciInitCdcNcmSlot (hc: Controller) (slot: int) (desc: UsbCdcNcm.NcmDescriptors) (mac: byte[]) (ntbParams: UsbCdcNcm.NtbParameters) =
+    match UsbCdcNcm.createState desc mac ntbParams with
+    | UsbCdcNcm.NcmOk st ->
+        hc.netKind.[slot] <- USB_NET_CDC_NCM
+        hc.netNcm.[slot] <- Some st
+        true
+    | UsbCdcNcm.NcmErr _ -> false
+
+let private xhciInitR8152Slot (hc: Controller) (slot: int) (tcr0: uint32) (mac: byte[]) =
+    match UsbR8152.identifyChip tcr0 with
+    | UsbR8152.R8152Ok chip ->
+        match UsbR8152.createState chip mac with
+        | UsbR8152.R8152Ok st ->
+            hc.netKind.[slot] <- USB_NET_R8152
+            hc.netR8152.[slot] <- Some st
+            true
+        | UsbR8152.R8152Err _ -> false
+    | UsbR8152.R8152Err _ -> false
+
+let private xhciProbeNetDevice (hc: Controller) (slot: int) (vid: int) (pid: int) (cfg: KPtr) (cfgLen: int<bytes>) : int =
+    if slot <= 0 || slot > xhciSlotLimit then USB_NET_NONE
+    elif xhciClassifyNetDevice vid pid 0 0 0 = USB_NET_R8152 then
+        hc.netKind.[slot] <- USB_NET_R8152
+        putS "[USB] RTL8152/8153/8156 Ethernet detected slot="
+        putd slot
+        putS " pid=0x"
+        outHex (int64 pid)
+        nl ()
+        USB_NET_R8152
+    else
+        match UsbCdcNcm.parseConfigurationDescriptor (xhciCopyCfgBytes cfg (int cfgLen)) with
+        | UsbCdcNcm.NcmOk desc ->
+            hc.netKind.[slot] <- USB_NET_CDC_NCM
+            putS "[USB] CDC-NCM Ethernet detected slot="
+            putd slot
+            putS " comm="
+            putd (int desc.ControlInterface.Number)
+            putS " data="
+            putd (int desc.DataInterface.Number)
+            nl ()
+            USB_NET_CDC_NCM
+        | UsbCdcNcm.NcmErr _ -> USB_NET_NONE
+
+let private xhciBuiltinDevice (hc: Controller) slot devClass vid pid =
     let cfg = hc.xhciDescBuf
     let hAction = xhciUsbClsProbeAction (usbGetDescriptor hc slot USB_DESC_CONFIG 0 cfg 9) (xhciDisconnected hc) true
     if hAction = XHCI_CC_GONE then
@@ -2653,7 +2728,9 @@ let private xhciBuiltinDevice (hc: Controller) slot devClass =
                                 xhciBindHid hc slot (xhciDci inDesc) (kind = 1) tablet
                                 CC_SUCCESS
                             else 0
-                else 0
+                else
+                    xhciProbeNetDevice hc slot vid pid cfg cfgLen |> ignore
+                    0
             else 0
         else 0
     else 0
@@ -2670,9 +2747,11 @@ let private xhciProbePort (hc: Controller) parent port speed =
         else 0
     else
         let cls = kRd8 hc.xhciDescBuf 4<bytes>
+        let vid = kRd16 hc.xhciDescBuf 8<bytes>
+        let pid = kRd16 hc.xhciDescBuf 10<bytes>
         let probe = if cls = USB_CLASS_HUB then 0 else usbClsProbe hc slot
         if probe = XHCI_CC_GONE then XHCI_CC_GONE
-        elif probe = 0 then xhciBuiltinDevice hc slot cls
+        elif probe = 0 then xhciBuiltinDevice hc slot cls vid pid
         else xhciStatusOrGone hc slot
 
 // --- USB2 hub and root port topology ---
