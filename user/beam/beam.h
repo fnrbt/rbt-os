@@ -577,6 +577,7 @@ typedef struct beam_vm {
     uint32_t a_function_clause;
     uint32_t a_cap_denied;
     uint32_t a_heap_limit;
+    uint32_t a_system_limit;
     uint32_t a_all;
     uint32_t a_no_fail;
     uint32_t a_resume;
@@ -587,8 +588,13 @@ typedef struct beam_vm {
     uint32_t a_erlang;
     uint32_t a_maps;
     uint32_t a_get;
+    uint32_t a_find;
     uint32_t a_is_key;
     uint32_t a_put;
+    uint32_t a_remove;
+    uint32_t a_keys;
+    uint32_t a_values;
+    uint32_t a_merge;
     uint32_t a_size;
     uint32_t a_rbt_cap;
     uint32_t a_clock_ns;
