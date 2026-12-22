@@ -76,6 +76,7 @@ typedef enum jvm_status {
 #define JVM_ACC_STATIC      0x0008U
 #define JVM_ACC_FINAL       0x0010U
 #define JVM_ACC_NATIVE      0x0100U
+#define JVM_ACC_INTERFACE   0x0200U
 #define JVM_ACC_ABSTRACT    0x0400U
 
 /* newarray atype codes (JVMS §6.5 newarray). */
@@ -184,7 +185,8 @@ typedef enum jvm_obj_kind {
     JVM_OBJ_INT_ARRAY = 2,
     JVM_OBJ_BYTE_ARRAY = 3,
     JVM_OBJ_STRING = 4,
-    JVM_OBJ_REF_ARRAY = 5
+    JVM_OBJ_REF_ARRAY = 5,
+    JVM_OBJ_CLASS = 6
 } jvm_obj_kind_t;
 
 typedef struct jvm_obj {

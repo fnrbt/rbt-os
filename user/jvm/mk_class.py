@@ -35,6 +35,8 @@ ACC_PROTECTED = 0x0004
 ACC_STATIC = 0x0008
 ACC_FINAL = 0x0010
 ACC_SUPER = 0x0020
+ACC_INTERFACE = 0x0200
+ACC_ABSTRACT = 0x0400
 
 # newarray types
 T_BOOLEAN = 4
@@ -107,7 +109,18 @@ OP_IMUL = 0x68
 OP_IDIV = 0x6C
 OP_IREM = 0x70
 OP_INEG = 0x74
+OP_ISHL = 0x78
+OP_ISHR = 0x7A
+OP_IUSHR = 0x7C
+OP_IAND = 0x7E
+OP_LAND = 0x7F
+OP_IOR = 0x80
+OP_LOR = 0x81
+OP_IXOR = 0x82
+OP_LXOR = 0x83
 OP_IINC = 0x84
+OP_I2L = 0x85
+OP_L2I = 0x88
 OP_LCMP = 0x94
 OP_IFEQ = 0x99
 OP_IFNE = 0x9A
@@ -135,6 +148,7 @@ OP_PUTFIELD = 0xB5
 OP_INVOKEVIRTUAL = 0xB6
 OP_INVOKESPECIAL = 0xB7
 OP_INVOKESTATIC = 0xB8
+OP_INVOKEINTERFACE = 0xB9
 OP_NEW = 0xBB
 OP_NEWARRAY = 0xBC
 OP_ANEWARRAY = 0xBD
@@ -149,7 +163,8 @@ OP_IFNONNULL = 0xC7
 class ClassBuilder:
     def __init__(self, this_name: str, super_name: str = "java/lang/Object",
                  access_flags: int = ACC_PUBLIC | ACC_SUPER,
-                 major: int = 52, minor: int = 0):
+                 major: int = 52, minor: int = 0,
+                 interfaces: list[str] | None = None):
         self.major = major
         self.minor = minor
         self.access_flags = access_flags
@@ -163,9 +178,11 @@ class ClassBuilder:
         self._nat_map = {}
         self._field_map = {}
         self._method_map = {}
+        self._imethod_map = {}
 
         self.this_class = self.cp_class(this_name)
         self.super_class = self.cp_class(super_name) if super_name else 0
+        self.interfaces = [self.cp_class(i) for i in (interfaces or [])]
         self.fields = []
         self.methods = []
 
@@ -250,10 +267,25 @@ class ClassBuilder:
         self._method_map[key] = idx
         return idx
 
+    def cp_interface_methodref(self, cls: str, name: str, desc: str) -> int:
+        key = (cls, name, desc)
+        if key in self._imethod_map:
+            return self._imethod_map[key]
+        cidx = self.cp_class(cls)
+        nat = self.cp_nat(name, desc)
+        idx = self._add_cp(struct.pack(">BHH", CP_INTERFACE_METHODREF, cidx, nat))
+        self._imethod_map[key] = idx
+        return idx
+
     def add_field(self, access: int, name: str, desc: str) -> None:
         self.fields.append(struct.pack(
             ">HHHH", access, self.cp_utf8(name), self.cp_utf8(desc), 0
         ))
+
+    def add_abstract_method(self, access: int, name: str, desc: str) -> None:
+        self.methods.append(
+            struct.pack(">HHHH", access, self.cp_utf8(name), self.cp_utf8(desc), 0)
+        )
 
     def add_method(self, access: int, name: str, desc: str,
                    max_stack: int, max_locals: int, code: "CodeBuilder") -> None:
@@ -278,7 +310,9 @@ class ClassBuilder:
         for entry in self._cp[1:]:
             if entry is not None:
                 out += entry
-        out += struct.pack(">HHHH", self.access_flags, self.this_class, self.super_class, 0)
+        out += struct.pack(">HHHH", self.access_flags, self.this_class, self.super_class, len(self.interfaces))
+        for iface_idx in self.interfaces:
+            out += struct.pack(">H", iface_idx)
         out += struct.pack(">H", len(self.fields))
         for f in self.fields:
             out += f
@@ -351,6 +385,12 @@ class CodeBuilder:
 
     def ldc_str(self, text: str) -> "CodeBuilder":
         idx = self.cb.cp_string(text)
+        if idx <= 255:
+            return self.u1(OP_LDC, idx)
+        return self.u2(OP_LDC_W, idx)
+
+    def ldc_class(self, cls_name: str) -> "CodeBuilder":
+        idx = self.cb.cp_class(cls_name)
         if idx <= 255:
             return self.u1(OP_LDC, idx)
         return self.u2(OP_LDC_W, idx)
@@ -435,6 +475,37 @@ class CodeBuilder:
 
     def invokestatic(self, cls: str, name: str, desc: str) -> "CodeBuilder":
         return self.u2(OP_INVOKESTATIC, self.cb.cp_methodref(cls, name, desc))
+
+    @staticmethod
+    def _desc_arg_slots(desc: str) -> int:
+        assert desc.startswith("(") and ")" in desc
+        i = 1
+        slots = 0
+        while desc[i] != ")":
+            dims = 0
+            while desc[i] == "[":
+                dims += 1
+                i += 1
+            ch = desc[i]
+            if ch == "L":
+                i = desc.index(";", i) + 1
+                slots += 1
+            elif dims == 0 and ch in ("J", "D"):
+                i += 1
+                slots += 2
+            else:
+                i += 1
+                slots += 1
+        return slots
+
+    def invokeinterface(self, cls: str, name: str, desc: str,
+                        count: int | None = None, zero: int = 0) -> "CodeBuilder":
+        idx = self.cb.cp_interface_methodref(cls, name, desc)
+        if count is None:
+            count = 1 + self._desc_arg_slots(desc)
+        self.buf.append(OP_INVOKEINTERFACE)
+        self.buf += struct.pack(">HBB", idx, count & 0xFF, zero & 0xFF)
+        return self
 
     def catch(self, start_lbl: str, end_lbl: str, handler_lbl: str,
               catch_cls: str | None) -> "CodeBuilder":
@@ -1170,6 +1241,427 @@ def build_wave2_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_base_iface() -> bytes:
+    cb = ClassBuilder("BaseIface", access_flags=ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT)
+    cb.add_abstract_method(ACC_PUBLIC | ACC_ABSTRACT, "compute", "(I)I")
+    return cb.build()
+
+
+def build_sub_iface() -> bytes:
+    cb = ClassBuilder(
+        "SubIface",
+        access_flags=ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+        interfaces=["BaseIface"],
+    )
+    cb.add_abstract_method(ACC_PUBLIC | ACC_ABSTRACT, "extra", "()I")
+    # Default concrete interface method (Java 8+ style).
+    c = CodeBuilder(cb)
+    c.s1(OP_BIPUSH, 77).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC, "defVal", "()I", 1, 1, c)
+    return cb.build()
+
+
+def build_extra_iface() -> bytes:
+    cb = ClassBuilder("ExtraIface", access_flags=ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT)
+    cb.add_abstract_method(ACC_PUBLIC | ACC_ABSTRACT, "tag", "()I")
+    cb.add_abstract_method(ACC_PUBLIC | ACC_ABSTRACT, "scaleLong", "(JI)J")
+    return cb.build()
+
+
+def build_impl_a() -> bytes:
+    cb = ClassBuilder("ImplA", interfaces=["SubIface", "ExtraIface"])
+    cb.add_field(ACC_PUBLIC, "base", "I")
+
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).invokespecial("java/lang/Object", "<init>", "()V")
+    c.op(OP_ALOAD_0).op(OP_ILOAD_1).putfield("ImplA", "base", "I")
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC, "<init>", "(I)V", 2, 2, c)
+
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).getfield("ImplA", "base", "I").op(OP_ILOAD_1).op(OP_IADD).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC, "compute", "(I)I", 2, 2, c)
+
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).getfield("ImplA", "base", "I").iconst(2).op(OP_IMUL).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC, "extra", "()I", 2, 1, c)
+
+    c = CodeBuilder(cb)
+    c.s1(OP_BIPUSH, 101).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC, "tag", "()I", 1, 1, c)
+
+    # scaleLong(JI)J -> a + (long)b + (long)this.base
+    c = CodeBuilder(cb)
+    c.op(OP_LLOAD_1).op(OP_ILOAD_3).op(OP_I2L).op(OP_LADD)
+    c.op(OP_ALOAD_0).getfield("ImplA", "base", "I").op(OP_I2L).op(OP_LADD)
+    c.op(OP_LRETURN)
+    cb.add_method(ACC_PUBLIC, "scaleLong", "(JI)J", 4, 4, c)
+    return cb.build()
+
+
+def build_impl_b() -> bytes:
+    cb = ClassBuilder("ImplB", interfaces=["BaseIface"])
+    cb.add_field(ACC_PUBLIC, "factor", "I")
+
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).invokespecial("java/lang/Object", "<init>", "()V")
+    c.op(OP_ALOAD_0).op(OP_ILOAD_1).putfield("ImplB", "factor", "I")
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC, "<init>", "(I)V", 2, 2, c)
+
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).getfield("ImplB", "factor", "I").op(OP_ILOAD_1).op(OP_IMUL).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC, "compute", "(I)I", 2, 2, c)
+    return cb.build()
+
+
+def build_impl_b_child() -> bytes:
+    # Inherits BaseIface transitively via ImplB without listing it directly.
+    cb = ClassBuilder("ImplBChild", super_name="ImplB")
+
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).op(OP_ILOAD_1).invokespecial("ImplB", "<init>", "(I)V")
+    c.op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC, "<init>", "(I)V", 2, 2, c)
+
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).getfield("ImplB", "factor", "I").op(OP_ILOAD_1).op(OP_IMUL)
+    c.iconst(5).op(OP_IADD).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC, "compute", "(I)I", 3, 2, c)
+    return cb.build()
+
+
+def build_incomplete_impl() -> bytes:
+    # Implements BaseIface but omits compute(I)I -> AbstractMethodError on invokeinterface.
+    cb = ClassBuilder("IncompleteImpl", interfaces=["BaseIface"])
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).invokespecial("java/lang/Object", "<init>", "()V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC, "<init>", "()V", 1, 1, c)
+    return cb.build()
+
+
+def build_abstract_method_impl() -> bytes:
+    # Declares abstract compute(I)I without Code -> AbstractMethodError on invokeinterface.
+    cb = ClassBuilder("AbstractMethodImpl", interfaces=["BaseIface"])
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).invokespecial("java/lang/Object", "<init>", "()V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC, "<init>", "()V", 1, 1, c)
+    cb.add_abstract_method(ACC_PUBLIC | ACC_ABSTRACT, "compute", "(I)I")
+    return cb.build()
+
+
+def build_unrelated_class() -> bytes:
+    cb = ClassBuilder("UnrelatedClass")
+    c = CodeBuilder(cb)
+    c.op(OP_ALOAD_0).invokespecial("java/lang/Object", "<init>", "()V").op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC, "<init>", "()V", 1, 1, c)
+    return cb.build()
+
+
+def build_wave3_test() -> bytes:
+    cb = ClassBuilder("Wave3Test")
+
+    # interfaceDispatch()I ->
+    #   a = new ImplA(10): BaseIface.compute(5)=15, SubIface.extra()=20, SubIface.defVal()=77,
+    #                      ExtraIface.tag()=101, ExtraIface.scaleLong(1000L, 23)=1033L -> l2i = 1033
+    #   b = new ImplB(4):  BaseIface.compute(5)=20
+    #   c = new ImplBChild(4): BaseIface.compute(5)=25
+    #   total = 15 + 20 + 77 + 101 + 1033 + 20 + 25 = 1291
+    c = CodeBuilder(cb)
+    c.new("ImplA").op(OP_DUP).s1(OP_BIPUSH, 10).invokespecial("ImplA", "<init>", "(I)V").op(OP_ASTORE_0)
+    c.new("ImplB").op(OP_DUP).iconst(4).invokespecial("ImplB", "<init>", "(I)V").op(OP_ASTORE_1)
+    c.new("ImplBChild").op(OP_DUP).iconst(4).invokespecial("ImplBChild", "<init>", "(I)V").op(OP_ASTORE_2)
+    c.op(OP_ALOAD_0).iconst(5).invokeinterface("BaseIface", "compute", "(I)I")
+    c.op(OP_ALOAD_0).invokeinterface("SubIface", "extra", "()I").op(OP_IADD)
+    c.op(OP_ALOAD_0).invokeinterface("SubIface", "defVal", "()I").op(OP_IADD)
+    c.op(OP_ALOAD_0).invokeinterface("ExtraIface", "tag", "()I").op(OP_IADD)
+    c.op(OP_ALOAD_0).ldc_long(1000).s1(OP_BIPUSH, 23).invokeinterface("ExtraIface", "scaleLong", "(JI)J").op(OP_L2I).op(OP_IADD)
+    c.op(OP_ALOAD_1).iconst(5).invokeinterface("BaseIface", "compute", "(I)I").op(OP_IADD)
+    c.op(OP_ALOAD_2).iconst(5).invokeinterface("BaseIface", "compute", "(I)I").op(OP_IADD)
+    c.op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceDispatch", "()I", 6, 3, c)
+
+    # interfaceCastAndInstanceof()I -> 1 if all checks pass
+    c = CodeBuilder(cb)
+    c.new("ImplA").op(OP_DUP).iconst(3).invokespecial("ImplA", "<init>", "(I)V").op(OP_ASTORE_0)
+    c.new("ImplBChild").op(OP_DUP).iconst(2).invokespecial("ImplBChild", "<init>", "(I)V").op(OP_ASTORE_1)
+    c.new("UnrelatedClass").op(OP_DUP).invokespecial("UnrelatedClass", "<init>", "()V").op(OP_ASTORE_2)
+    # positive instanceof checks
+    c.op(OP_ALOAD_0).instanceof("BaseIface").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("SubIface").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("ExtraIface").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_1).instanceof("BaseIface").branch(OP_IFEQ, "fail")
+    # negative instanceof checks
+    c.op(OP_ALOAD_1).instanceof("SubIface").branch(OP_IFNE, "fail")
+    c.op(OP_ALOAD_2).instanceof("BaseIface").branch(OP_IFNE, "fail")
+    c.op(OP_ACONST_NULL).instanceof("BaseIface").branch(OP_IFNE, "fail")
+    # checkcast succeeds & dispatches
+    c.op(OP_ALOAD_0).checkcast("BaseIface").iconst(4).invokeinterface("BaseIface", "compute", "(I)I")
+    c.iconst(7).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ACONST_NULL).checkcast("SubIface").branch(OP_IFNONNULL, "fail")
+    # checkcast failure throws ClassCastException
+    c.label("cc_s").op(OP_ALOAD_2).checkcast("BaseIface").op(OP_POP).branch(OP_GOTO, "fail")
+    c.label("cc_e").label("cc_h").op(OP_POP)
+    c.catch("cc_s", "cc_e", "cc_h", "java/lang/ClassCastException")
+    # covariant interface arrays
+    c.iconst(2).anewarray("ImplA").instanceof("[LSubIface;").branch(OP_IFEQ, "fail")
+    c.iconst(2).anewarray("ImplA").instanceof("[LBaseIface;").branch(OP_IFEQ, "fail")
+    c.iconst(2).anewarray("ImplB").instanceof("[LExtraIface;").branch(OP_IFNE, "fail")
+    c.iconst(2).anewarray("BaseIface").op(OP_ASTORE_3)
+    c.op(OP_ALOAD_3).iconst(0).op(OP_ALOAD_0).op(OP_AASTORE)
+    c.op(OP_ALOAD_3).iconst(1).op(OP_ALOAD_1).op(OP_AASTORE)
+    c.op(OP_ALOAD_3).iconst(0).op(OP_AALOAD).checkcast("SubIface").invokeinterface("SubIface", "extra", "()I")
+    c.iconst(6).branch(OP_IF_ICMPNE, "fail")
+    # storing UnrelatedClass into BaseIface[] throws ArrayStoreException
+    c.label("as_s").op(OP_ALOAD_3).iconst(0).op(OP_ALOAD_2).op(OP_AASTORE).branch(OP_GOTO, "fail")
+    c.label("as_e").label("as_h").op(OP_POP)
+    c.catch("as_s", "as_e", "as_h", "java/lang/ArrayStoreException")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceCastAndInstanceof", "()I", 5, 4, c)
+
+    # interfaceNullCaught()I
+    c = CodeBuilder(cb)
+    c.label("ts").op(OP_ACONST_NULL).iconst(1).invokeinterface("BaseIface", "compute", "(I)I").op(OP_POP).iconst(0).op(OP_IRETURN)
+    c.label("te").label("th").op(OP_POP).iconst(1).op(OP_IRETURN)
+    c.catch("ts", "te", "th", "java/lang/NullPointerException")
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceNullCaught", "()I", 3, 1, c)
+
+    # interfaceAbstractMissingCaught()I -> IncompleteImpl lacks compute(I)I
+    c = CodeBuilder(cb)
+    c.label("ts").new("IncompleteImpl").op(OP_DUP).invokespecial("IncompleteImpl", "<init>", "()V")
+    c.iconst(1).invokeinterface("BaseIface", "compute", "(I)I").op(OP_POP).iconst(0).op(OP_IRETURN)
+    c.label("te").label("th").op(OP_POP).iconst(1).op(OP_IRETURN)
+    c.catch("ts", "te", "th", "java/lang/AbstractMethodError")
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceAbstractMissingCaught", "()I", 3, 1, c)
+
+    # interfaceAbstractDeclCaught()I -> AbstractMethodImpl declares abstract compute(I)I
+    c = CodeBuilder(cb)
+    c.label("ts").new("AbstractMethodImpl").op(OP_DUP).invokespecial("AbstractMethodImpl", "<init>", "()V")
+    c.iconst(1).invokeinterface("BaseIface", "compute", "(I)I").op(OP_POP).iconst(0).op(OP_IRETURN)
+    c.label("te").label("th").op(OP_POP).iconst(1).op(OP_IRETURN)
+    c.catch("ts", "te", "th", "java/lang/IncompatibleClassChangeError")
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceAbstractDeclCaught", "()I", 3, 1, c)
+
+    # interfaceNotImplCaught()I -> UnrelatedClass does not implement BaseIface
+    c = CodeBuilder(cb)
+    c.label("ts").new("UnrelatedClass").op(OP_DUP).invokespecial("UnrelatedClass", "<init>", "()V")
+    c.iconst(1).invokeinterface("BaseIface", "compute", "(I)I").op(OP_POP).iconst(0).op(OP_IRETURN)
+    c.label("te").label("th").op(OP_POP).iconst(1).op(OP_IRETURN)
+    c.catch("ts", "te", "th", "java/lang/IncompatibleClassChangeError")
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceNotImplCaught", "()I", 3, 1, c)
+
+    # interfaceOnClassCaught()I -> InterfaceMethodref naming non-interface class ImplA
+    c = CodeBuilder(cb)
+    c.label("ts").new("ImplA").op(OP_DUP).iconst(1).invokespecial("ImplA", "<init>", "(I)V")
+    c.iconst(1).invokeinterface("ImplA", "compute", "(I)I").op(OP_POP).iconst(0).op(OP_IRETURN)
+    c.label("te").label("th").op(OP_POP).iconst(1).op(OP_IRETURN)
+    c.catch("ts", "te", "th", "java/lang/IncompatibleClassChangeError")
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceOnClassCaught", "()I", 3, 1, c)
+
+    # interfaceUncaughtNpe()V
+    c = CodeBuilder(cb)
+    c.op(OP_ACONST_NULL).iconst(1).invokeinterface("BaseIface", "compute", "(I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceUncaughtNpe", "()V", 2, 0, c)
+
+    # interfaceUncaughtAme()V
+    c = CodeBuilder(cb)
+    c.new("IncompleteImpl").op(OP_DUP).invokespecial("IncompleteImpl", "<init>", "()V")
+    c.iconst(1).invokeinterface("BaseIface", "compute", "(I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceUncaughtAme", "()V", 3, 0, c)
+
+    # interfaceUncaughtIcce()V
+    c = CodeBuilder(cb)
+    c.new("UnrelatedClass").op(OP_DUP).invokespecial("UnrelatedClass", "<init>", "()V")
+    c.iconst(1).invokeinterface("BaseIface", "compute", "(I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "interfaceUncaughtIcce", "()V", 3, 0, c)
+
+    # bitwiseAndConvTest()I -> returns 1 if every check matches
+    c = CodeBuilder(cb)
+    # iand/ior/ixor
+    c.ldc_int(0x0F0F00FF).ldc_int(0x00FF0F0F).op(OP_IAND).ldc_int(0x000F000F).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_int(0x0F00).ldc_int(0x00F0).op(OP_IOR).ldc_int(0x0FF0).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_int(0x0FF0).ldc_int(0x00FF).op(OP_IXOR).ldc_int(0x0F0F).branch(OP_IF_ICMPNE, "fail")
+    # ishl with masking (shift by 33 == shift by 1)
+    c.iconst(5).iconst(3).op(OP_ISHL).s1(OP_BIPUSH, 40).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(3).s1(OP_BIPUSH, 33).op(OP_ISHL).s1(OP_BIPUSH, 6).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(7).iconst(0).op(OP_ISHL).iconst(7).branch(OP_IF_ICMPNE, "fail")
+    # ishr sign-extension, shift by 0, shift by 32, and INT32_MIN >> 1
+    c.s1(OP_BIPUSH, -16).iconst(2).op(OP_ISHR).iconst(-4).branch(OP_IF_ICMPNE, "fail")
+    c.s1(OP_BIPUSH, -16).s1(OP_BIPUSH, 32).op(OP_ISHR).s1(OP_BIPUSH, -16).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_int(-2147483648).iconst(1).op(OP_ISHR).ldc_int(-1073741824).branch(OP_IF_ICMPNE, "fail")
+    c.s1(OP_BIPUSH, 32).iconst(2).op(OP_ISHR).s1(OP_BIPUSH, 8).branch(OP_IF_ICMPNE, "fail")
+    # iushr zero-fill
+    c.iconst(-1).iconst(1).op(OP_IUSHR).ldc_int(0x7FFFFFFF).branch(OP_IF_ICMPNE, "fail")
+    c.ldc_int(-2147483648).iconst(1).op(OP_IUSHR).ldc_int(0x40000000).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(-1).s1(OP_BIPUSH, 32).op(OP_IUSHR).iconst(-1).branch(OP_IF_ICMPNE, "fail")
+    # i2l sign extension + l2i truncation
+    c.iconst(-1).op(OP_I2L).ldc_long(-1).op(OP_LCMP).branch(OP_IFNE, "fail")
+    c.ldc_long(0x00000002CAFEBABE).op(OP_L2I).ldc_int(0xCAFEBABE).branch(OP_IF_ICMPNE, "fail")
+    # land / lor / lxor
+    c.ldc_long(0x00FF00FF0F0F00FF).ldc_long(0x0F0F0F0F00FF0F0F).op(OP_LAND)
+    c.ldc_long(0x000F000F000F000F).op(OP_LCMP).branch(OP_IFNE, "fail")
+    c.ldc_long(0x0F00000000000000).ldc_long(0x00000000000000F0).op(OP_LOR)
+    c.ldc_long(0x0F000000000000F0).op(OP_LCMP).branch(OP_IFNE, "fail")
+    c.ldc_long(0x0FF00FF00000FFFF).ldc_long(0x00FF0FF0000000FF).op(OP_LXOR)
+    c.ldc_long(0x0F0F00000000FF00).op(OP_LCMP).branch(OP_IFNE, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "bitwiseAndConvTest", "()I", 6, 0, c)
+
+    # longBitwiseTest()J -> (-1 i2l) & 0x0000000123456789L | 0x1000000000000000L ^ 0x0000000000000001L
+    # = 0x1000000123456788L
+    c = CodeBuilder(cb)
+    c.iconst(-1).op(OP_I2L)
+    c.ldc_long(0x0000000123456789).op(OP_LAND)
+    c.ldc_long(0x1000000000000000).op(OP_LOR)
+    c.ldc_long(0x0000000000000001).op(OP_LXOR)
+    c.op(OP_LRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longBitwiseTest", "()J", 6, 0, c)
+
+    # ldcClassLiteralTest()I -> 1 if all pass
+    c = CodeBuilder(cb)
+    c.ldc_class("ImplA").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).instanceof("java/lang/Class").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("java/lang/Object").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).instanceof("java/lang/String").branch(OP_IFNE, "fail")
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/Class", "getName", "()Ljava/lang/String;")
+    c.ldc_str("ImplA").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "fail")
+    c.ldc_class("java/lang/String").invokevirtual("java/lang/Class", "getName", "()Ljava/lang/String;")
+    c.ldc_str("java.lang.String").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "fail")
+    c.ldc_class("[I").invokevirtual("java/lang/Class", "getName", "()Ljava/lang/String;")
+    c.ldc_str("[I").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "fail")
+    c.ldc_class("[LBaseIface;").invokevirtual("java/lang/Class", "getName", "()Ljava/lang/String;")
+    c.ldc_str("[LBaseIface;").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).ldc_class("ImplA").invokevirtual("java/lang/Class", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).ldc_class("BaseIface").invokevirtual("java/lang/Class", "equals", "(Ljava/lang/Object;)Z")
+    c.branch(OP_IFNE, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "ldcClassLiteralTest", "()I", 4, 1, c)
+
+    # ldcClassDeniedAmbient()I -> bitmask 3
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+    c.label("d1_s").ldc_class("java/io/File").op(OP_POP).branch(OP_GOTO, "d2_s")
+    c.label("d1_e").label("d1_h").op(OP_POP).op(OP_ILOAD_0).iconst(1).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("d1_s", "d1_e", "d1_h", "java/lang/SecurityException")
+    c.label("d2_s").ldc_class("[Ljava/net/Socket;").op(OP_POP).branch(OP_GOTO, "done")
+    c.label("d2_e").label("d2_h").op(OP_POP).op(OP_ILOAD_0).iconst(2).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("d2_s", "d2_e", "d2_h", "java/lang/SecurityException")
+    c.label("done").op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "ldcClassDeniedAmbient", "()I", 3, 1, c)
+
+    # stringHelpersTest()I -> 1 if all pass
+    c = CodeBuilder(cb)
+    c.ldc_str("hello").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).invokevirtual("java/lang/String", "length", "()I").iconst(5).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(0).invokevirtual("java/lang/String", "charAt", "(I)C").s1(OP_BIPUSH, ord("h")).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).iconst(4).invokevirtual("java/lang/String", "charAt", "(I)C").s1(OP_BIPUSH, ord("o")).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_0).ldc_str("hello").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    c.op(OP_ALOAD_0).ldc_str("world").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "fail")
+    c.op(OP_ALOAD_0).op(OP_ACONST_NULL).invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "fail")
+    c.op(OP_ALOAD_0).new("UnrelatedClass").op(OP_DUP).invokespecial("UnrelatedClass", "<init>", "()V")
+    c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "fail")
+    # Polymorphic call via java/lang/Object.equals
+    c.op(OP_ALOAD_0).ldc_str("hello").invokevirtual("java/lang/Object", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    # Empty string
+    c.ldc_str("").invokevirtual("java/lang/String", "length", "()I").branch(OP_IFNE, "fail")
+    c.ldc_str("").ldc_str("").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "fail")
+    # Multi-byte UTF-8 BMP string: "café" -> length 4, charAt(3) == 0x00E9
+    c.ldc_str("caf\u00e9").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_1).invokevirtual("java/lang/String", "length", "()I").iconst(4).branch(OP_IF_ICMPNE, "fail")
+    c.op(OP_ALOAD_1).iconst(3).invokevirtual("java/lang/String", "charAt", "(I)C").s2(OP_SIPUSH, 0x00E9).branch(OP_IF_ICMPNE, "fail")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("fail").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringHelpersTest", "()I", 4, 2, c)
+
+    # stringCharAtOobCaught()I -> bitmask 7
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+    c.label("o1_s").ldc_str("abc").iconst(-1).invokevirtual("java/lang/String", "charAt", "(I)C").op(OP_POP).branch(OP_GOTO, "o2_s")
+    c.label("o1_e").label("o1_h").op(OP_POP).op(OP_ILOAD_0).iconst(1).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("o1_s", "o1_e", "o1_h", "java/lang/StringIndexOutOfBoundsException")
+    c.label("o2_s").ldc_str("abc").iconst(3).invokevirtual("java/lang/String", "charAt", "(I)C").op(OP_POP).branch(OP_GOTO, "o3_s")
+    c.label("o2_e").label("o2_h").op(OP_POP).op(OP_ILOAD_0).iconst(2).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("o2_s", "o2_e", "o2_h", "java/lang/IndexOutOfBoundsException")
+    c.label("o3_s").ldc_str("").iconst(0).invokevirtual("java/lang/String", "charAt", "(I)C").op(OP_POP).branch(OP_GOTO, "done")
+    c.label("o3_e").label("o3_h").op(OP_POP).op(OP_ILOAD_0).iconst(4).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("o3_s", "o3_e", "o3_h", "java/lang/StringIndexOutOfBoundsException")
+    c.label("done").op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringCharAtOobCaught", "()I", 3, 1, c)
+
+    # stringNullCaught()I -> bitmask 7
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)
+    c.label("n1_s").op(OP_ACONST_NULL).invokevirtual("java/lang/String", "length", "()I").op(OP_POP).branch(OP_GOTO, "n2_s")
+    c.label("n1_e").label("n1_h").op(OP_POP).op(OP_ILOAD_0).iconst(1).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("n1_s", "n1_e", "n1_h", "java/lang/NullPointerException")
+    c.label("n2_s").op(OP_ACONST_NULL).iconst(0).invokevirtual("java/lang/String", "charAt", "(I)C").op(OP_POP).branch(OP_GOTO, "n3_s")
+    c.label("n2_e").label("n2_h").op(OP_POP).op(OP_ILOAD_0).iconst(2).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("n2_s", "n2_e", "n2_h", "java/lang/NullPointerException")
+    c.label("n3_s").op(OP_ACONST_NULL).ldc_str("x").invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z").op(OP_POP).branch(OP_GOTO, "done")
+    c.label("n3_e").label("n3_h").op(OP_POP).op(OP_ILOAD_0).iconst(4).op(OP_IADD).op(OP_ISTORE_0)
+    c.catch("n3_s", "n3_e", "n3_h", "java/lang/NullPointerException")
+    c.label("done").op(OP_ILOAD_0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "stringNullCaught", "()I", 3, 1, c)
+    return cb.build()
+
+
+def build_wave3_malformed_ops() -> bytes:
+    """Valid .class container holding malformed invokeinterface / ldc class bytecode."""
+    cb = ClassBuilder("Wave3BadOps")
+
+    # 1. invokeinterface with non-zero 4th operand byte
+    c = CodeBuilder(cb)
+    c.op(OP_ACONST_NULL).iconst(1).invokeinterface("BaseIface", "compute", "(I)I", count=2, zero=1)
+    c.op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "invokeIfaceBadZero", "()V", 2, 0, c)
+
+    # 2. invokeinterface with count == 0
+    c = CodeBuilder(cb)
+    c.op(OP_ACONST_NULL).iconst(1).invokeinterface("BaseIface", "compute", "(I)I", count=0, zero=0)
+    c.op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "invokeIfaceZeroCount", "()V", 2, 0, c)
+
+    # 3. invokeinterface with mismatched count (3 instead of 2)
+    c = CodeBuilder(cb)
+    c.op(OP_ACONST_NULL).iconst(1).invokeinterface("BaseIface", "compute", "(I)I", count=3, zero=0)
+    c.op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "invokeIfaceBadCount", "()V", 2, 0, c)
+
+    # 4. invokeinterface referencing Methodref (tag 10) instead of InterfaceMethodref (tag 11)
+    c = CodeBuilder(cb)
+    mref = cb.cp_methodref("BaseIface", "compute", "(I)I")
+    c.op(OP_ACONST_NULL).iconst(1)
+    c.buf.append(OP_INVOKEINTERFACE)
+    c.buf += struct.pack(">HBB", mref, 2, 0)
+    c.op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "invokeIfaceWrongCpTag", "()V", 2, 0, c)
+
+    # 5. invokeinterface referencing unloaded interface NoSuchIface
+    c = CodeBuilder(cb)
+    c.new("UnrelatedClass").op(OP_DUP).invokespecial("UnrelatedClass", "<init>", "()V")
+    c.iconst(1).invokeinterface("NoSuchIface", "foo", "(I)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "invokeIfaceUnknown", "()V", 3, 0, c)
+
+    # 6. ldc malformed array class descriptor "[Q"
+    c = CodeBuilder(cb)
+    c.ldc_class("[Q").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "ldcBadClassDesc", "()V", 2, 0, c)
+
+    # 7. ldc unknown class literal "NoSuchClass"
+    c = CodeBuilder(cb)
+    c.ldc_class("NoSuchClass").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "ldcUnknownClass", "()V", 2, 0, c)
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -1217,6 +1709,71 @@ def build_malformed_fixtures() -> dict[str, bytes]:
     st_cb.add_method(ACC_PUBLIC | ACC_STATIC, "m", "()V", 200, 1, sc)
     bad_stack = st_cb.build()
 
+    # 12. interfaces[0] points to Utf8 entry instead of Class
+    icb = ClassBuilder("BadIfaceIdx")
+    utf8_idx = icb.cp_utf8("NotAClass")
+    icb.interfaces = [utf8_idx]
+    bad_iface_index = icb.build()
+
+    # 13. interfaces[0] out of constant pool bounds
+    icb = ClassBuilder("BadIfaceOob")
+    icb.interfaces = [999]
+    bad_iface_oob = icb.build()
+
+    # 14. interfaces[0] equals this_class (self-implementation)
+    icb = ClassBuilder("BadIfaceSelf")
+    icb.interfaces = [icb.this_class]
+    bad_iface_self = icb.build()
+
+    # 15. duplicate interface entry in interfaces[]
+    icb = ClassBuilder("BadIfaceDup", interfaces=["BaseIface", "BaseIface"])
+    bad_iface_dup = icb.build()
+
+    # 16. array class in interfaces[] ("[I")
+    icb = ClassBuilder("BadIfaceArr", interfaces=["[I"])
+    bad_iface_arr = icb.build()
+
+    # 17. truncated interfaces[] table (claims 3 entries, provides 1)
+    icb = ClassBuilder("BadIfaceTrunc", interfaces=["BaseIface"])
+    hdr = struct.pack(">IHHH", 0xCAFEBABE, icb.minor, icb.major, len(icb._cp))
+    cp_bytes = b"".join(e for e in icb._cp[1:] if e is not None)
+    bad_iface_trunc = (
+        hdr + cp_bytes
+        + struct.pack(">HHHHH", ACC_PUBLIC | ACC_SUPER, icb.this_class, icb.super_class, 3, icb.interfaces[0])
+    )
+
+    # 18. ACC_INTERFACE without ACC_ABSTRACT
+    icb = ClassBuilder("BadIfaceFlags", access_flags=ACC_PUBLIC | ACC_INTERFACE)
+    bad_iface_flags = icb.build()
+
+    # 19. InterfaceMethodref.class_index points to Utf8 instead of Class
+    icb = ClassBuilder("BadIfaceRefCls")
+    u = icb.cp_utf8("NotAClass")
+    nat = icb.cp_nat("foo", "()V")
+    icb._add_cp(struct.pack(">BHH", CP_INTERFACE_METHODREF, u, nat))
+    bad_iface_ref_cls = icb.build()
+
+    # 20. InterfaceMethodref.name_and_type_index points to Class instead of NameAndType
+    icb = ClassBuilder("BadIfaceRefNat")
+    cidx = icb.cp_class("BaseIface")
+    icb._add_cp(struct.pack(">BHH", CP_INTERFACE_METHODREF, cidx, cidx))
+    bad_iface_ref_nat = icb.build()
+
+    # 21. InterfaceMethodref with malformed method descriptor
+    icb = ClassBuilder("BadIfaceRefDesc")
+    icb.cp_interface_methodref("BaseIface", "foo", "(I")
+    bad_iface_ref_desc = icb.build()
+
+    # 22. InterfaceMethodref naming <init>
+    icb = ClassBuilder("BadIfaceRefInit")
+    icb.cp_interface_methodref("BaseIface", "<init>", "()V")
+    bad_iface_ref_init = icb.build()
+
+    # 23. InterfaceMethodref referencing array class "[I"
+    icb = ClassBuilder("BadIfaceRefArr")
+    icb.cp_interface_methodref("[I", "clone", "()V")
+    bad_iface_ref_arr = icb.build()
+
     return {
         "BadMagic": bad_magic,
         "BadVersion": bad_ver,
@@ -1229,6 +1786,18 @@ def build_malformed_fixtures() -> dict[str, bytes]:
         "TrailingByte": trailing,
         "BadExcRange": bad_exc,
         "BadMaxStack": bad_stack,
+        "BadIfaceIndex": bad_iface_index,
+        "BadIfaceOob": bad_iface_oob,
+        "BadIfaceSelf": bad_iface_self,
+        "BadIfaceDup": bad_iface_dup,
+        "BadIfaceArray": bad_iface_arr,
+        "BadIfaceTrunc": bad_iface_trunc,
+        "BadIfaceFlags": bad_iface_flags,
+        "BadIfaceRefClass": bad_iface_ref_cls,
+        "BadIfaceRefNat": bad_iface_ref_nat,
+        "BadIfaceRefDesc": bad_iface_ref_desc,
+        "BadIfaceRefInit": bad_iface_ref_init,
+        "BadIfaceRefArray": bad_iface_ref_arr,
     }
 
 
@@ -1260,6 +1829,17 @@ def main() -> int:
         "CapTest": build_cap_test(),
         "Wave2Test": build_wave2_test(),
         "Wave2BadOps": build_wave2_malformed_ops(),
+        "BaseIface": build_base_iface(),
+        "SubIface": build_sub_iface(),
+        "ExtraIface": build_extra_iface(),
+        "ImplA": build_impl_a(),
+        "ImplB": build_impl_b(),
+        "ImplBChild": build_impl_b_child(),
+        "IncompleteImpl": build_incomplete_impl(),
+        "AbstractMethodImpl": build_abstract_method_impl(),
+        "UnrelatedClass": build_unrelated_class(),
+        "Wave3Test": build_wave3_test(),
+        "Wave3BadOps": build_wave3_malformed_ops(),
     }
     bad_fixtures = build_malformed_fixtures()
 

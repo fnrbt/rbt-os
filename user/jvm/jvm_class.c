@@ -607,6 +607,27 @@ jvm_status_t jvm_class_parse(
                 !cp_has_tag(out, e->u.pair.second, JVM_CP_NAME_AND_TYPE)) {
                 return JVM_ERR_BAD_CP_INDEX;
             }
+            if (e->tag == JVM_CP_INTERFACE_METHODREF) {
+                const uint8_t *cname = NULL, *mname = NULL, *mdesc = NULL;
+                uint16_t clen = 0, mlen = 0, dlen = 0;
+                const jvm_cp_entry_t *nat = &out->cp[e->u.pair.second];
+                if (!jvm_cp_class_name(out, e->u.pair.first, &cname, &clen) ||
+                    clen == 0U || cname[0] == '[') {
+                    return JVM_ERR_BAD_CLASS;
+                }
+                if (!jvm_cp_utf8(out, nat->u.pair.first, &mname, &mlen) ||
+                    !jvm_cp_utf8(out, nat->u.pair.second, &mdesc, &dlen) ||
+                    mlen == 0U) {
+                    return JVM_ERR_BAD_CLASS;
+                }
+                if (jvm_slice_eq_cstr(mname, mlen, "<init>") ||
+                    jvm_slice_eq_cstr(mname, mlen, "<clinit>")) {
+                    return JVM_ERR_BAD_CLASS;
+                }
+                if ((rc = jvm_parse_method_desc(mdesc, dlen, NULL, NULL, NULL)) != JVM_OK) {
+                    return (jvm_status_t)rc;
+                }
+            }
             break;
         default:
             break;
@@ -622,8 +643,28 @@ jvm_status_t jvm_class_parse(
     if (!cp_has_tag(out, out->this_class, JVM_CP_CLASS)) {
         return JVM_ERR_BAD_CP_INDEX;
     }
-    if (out->super_class != 0U && !cp_has_tag(out, out->super_class, JVM_CP_CLASS)) {
-        return JVM_ERR_BAD_CP_INDEX;
+    const uint8_t *this_name = NULL;
+    uint16_t this_name_len = 0;
+    if (!jvm_cp_class_name(out, out->this_class, &this_name, &this_name_len) ||
+        this_name_len == 0U) {
+        return JVM_ERR_BAD_CLASS;
+    }
+    if ((out->access_flags & JVM_ACC_INTERFACE) != 0U) {
+        if ((out->access_flags & JVM_ACC_ABSTRACT) == 0U ||
+            (out->access_flags & JVM_ACC_FINAL) != 0U) {
+            return JVM_ERR_BAD_CLASS;
+        }
+    }
+    if (out->super_class != 0U) {
+        if (!cp_has_tag(out, out->super_class, JVM_CP_CLASS)) {
+            return JVM_ERR_BAD_CP_INDEX;
+        }
+        const uint8_t *super_name = NULL;
+        uint16_t super_name_len = 0;
+        if (!jvm_cp_class_name(out, out->super_class, &super_name, &super_name_len) ||
+            super_name_len == 0U || super_name[0] == '[') {
+            return JVM_ERR_BAD_CLASS;
+        }
     }
     if (out->interfaces_count > JVM_MAX_INTERFACES) {
         return JVM_ERR_LIMIT;
@@ -643,6 +684,27 @@ jvm_status_t jvm_class_parse(
             }
             if (!cp_has_tag(out, iface, JVM_CP_CLASS)) {
                 return JVM_ERR_BAD_CP_INDEX;
+            }
+            if (iface == out->this_class) {
+                return JVM_ERR_BAD_CLASS;
+            }
+            const uint8_t *iname = NULL;
+            uint16_t ilen = 0;
+            if (!jvm_cp_class_name(out, iface, &iname, &ilen) ||
+                ilen == 0U || iname[0] == '[') {
+                return JVM_ERR_BAD_CLASS;
+            }
+            if (jvm_slice_eq(iname, ilen, this_name, this_name_len)) {
+                return JVM_ERR_BAD_CLASS;
+            }
+            for (uint16_t j = 0; j < i; j++) {
+                const uint8_t *pname = NULL;
+                uint16_t plen = 0;
+                if (out->interfaces[j] == iface ||
+                    (jvm_cp_class_name(out, out->interfaces[j], &pname, &plen) &&
+                     jvm_slice_eq(pname, plen, iname, ilen))) {
+                    return JVM_ERR_BAD_CLASS;
+                }
             }
             out->interfaces[i] = iface;
         }
