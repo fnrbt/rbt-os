@@ -36,6 +36,11 @@ module PspFw =
 
 type LoadedFw = { Type: int; Size: int; TmrMc: uint64; Version: uint32 }
 
+type private PendingCommit =
+    | NoCommit
+    | CommitFw of LoadedFw * uint64
+    | CommitUnloadTa of uint32
+
 type Psp10(ctx: Ctx, gmc: Gmc9) =
     inherit IpBlock(ctx, MP0)
     let r = ctx.Regs
@@ -66,8 +71,9 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         view.WriteBytes(va, tmp4, 0, 4)
     let mc lo hi = uint64 lo ||| (uint64 hi <<< 32)
 
-    /// Copy `len` bytes at MC `src` into the TMR; return the TMR MC address used
-    /// and the first dword of the firmware image, or an error on read/write fault.
+    /// Copy `len` bytes at MC `src` into the TMR without committing `tmrNext`;
+    /// return the TMR MC address used, first dword of the image, and next TMR
+    /// offset, or an error on read/write fault.
     let copyToTmr (src: uint64) (len: int) =
         let dst = tmrMc + tmrNext
         let buf = Array.zeroCreate<byte> len
@@ -75,8 +81,8 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         elif not (view.WriteBytes(dst, buf, 0, len)) then Error ("write", dst)
         else
             let first = if len >= 4 then rd32 buf 0 else 0u
-            tmrNext <- (tmrNext + uint64 len + 0xFFFUL) &&& ~~~0xFFFUL
-            Ok (dst, first)
+            let nextTmr = (tmrNext + uint64 len + 0xFFFUL) &&& ~~~0xFFFUL
+            Ok (dst, first, nextTmr)
 
     let taName (len: uint32) = $"""TA({len} bytes)"""
 
@@ -88,6 +94,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         let mutable fwLo = 0u
         let mutable fwHi = 0u
         let mutable session = 0u
+        let mutable pending = NoCommit
         match id with
         | 5u -> // SETUP_TMR
             tmrMc <- mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
@@ -108,13 +115,9 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                 | Error (op, va) ->
                     ctx.Lint("psp_fw_fault", PspFw.name t, $"PSP: LOAD_IP_FW {PspFw.name t} {op} fault at 0x{va:x} ({size} bytes)")
                     status <- 0xFFFF0005u
-                | Ok (at, first) ->
-                    loaded.[t] <- { Type = t; Size = size; TmrMc = at; Version = first }
-                    match fwSlots.TryGetValue t with
-                    | true, slot -> slot.Load()
-                    | _ -> ()
+                | Ok (at, first, nextTmr) ->
                     fwLo <- uint32 at; fwHi <- uint32 (at >>> 32)
-                    ctx.Log($"""PSP: LOAD_IP_FW {PspFw.name t} {size} bytes -> TMR 0x{at:x}""")
+                    pending <- CommitFw ({ Type = t; Size = size; TmrMc = at; Version = first }, nextTmr)
         | 4u | 1u -> // LOAD_ASD / LOAD_TA
             let len = rd32 cmdBuf (u + 8)
             session <- nextSession
@@ -122,7 +125,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
             sessions.[session] <- (if id = 4u then "ASD" else taName len)
             ctx.Log($"""PSP: {if id = 4u then "LOAD_ASD" else "LOAD_TA"} {len} bytes -> session {session}""")
         | 2u -> // UNLOAD_TA
-            sessions.Remove(rd32 cmdBuf u) |> ignore
+            pending <- CommitUnloadTa (rd32 cmdBuf u)
         | 3u -> // INVOKE_CMD: TA command in the TA's shared buffer (registered at LOAD_TA)
             let sid = rd32 cmdBuf u
             let taCmd = rd32 cmdBuf (u + 4)
@@ -136,6 +139,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         wr32 cmdBuf 872 fwLo
         wr32 cmdBuf 876 fwHi
         if status <> 0u then failures <- failures + 1
+        pending
 
     // TA shared buffers: LOAD_TA gives cmd_buf_phy_addr (u+16/u+20) and len;
     // remember them so INVOKE can answer in the TA's protocol.
@@ -209,7 +213,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                             stop <- true
                         else
                             let prevNextSession = nextSession
-                            execute ()
+                            let pending = execute ()
                             let sid = rd32 cmdBuf 868
                             if not (view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96)) then   // response first
                                 rollbackSession id prevNextSession sid
@@ -222,6 +226,18 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                                 failures <- failures + 1
                                 stop <- true
                             else
+                                match pending with
+                                | NoCommit -> ()
+                                | CommitFw (fw, nextTmr) ->
+                                    tmrNext <- nextTmr
+                                    loaded.[fw.Type] <- fw
+                                    match fwSlots.TryGetValue fw.Type with
+                                    | true, slot -> slot.Load()
+                                    | _ -> ()
+                                    ctx.Log($"""PSP: LOAD_IP_FW {PspFw.name fw.Type} {fw.Size} bytes -> TMR 0x{fw.TmrMc:x}""")
+                                | CommitUnloadTa unloadSid ->
+                                    sessions.Remove(unloadSid) |> ignore
+                                    taShared.Remove(unloadSid) |> ignore
                                 // Record TA shared buffer registered at LOAD_TA
                                 if id = 1u then
                                     taShared.[sid] <- mc (rd32 cmdBuf (28 + 16)) (rd32 cmdBuf (28 + 20))

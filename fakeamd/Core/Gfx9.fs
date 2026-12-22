@@ -30,6 +30,7 @@ type CpQueue(me: int, pipe: int, queue: int) =
     member val internal AtomicReturn = 0UL with get, set
     member val Faulted = false with get, set
     member val internal Retrying = false with get, set
+    member val internal MqdVmid = 0 with get, set
     member val Ibs : (uint32[] * int * int) list = [] with get, set
     member _.Name = if me = 0 then "gfx" else $"""comp_{me}.{pipe}.{queue}"""
     member _.RingId = ((queue &&& 7) <<< 4) ||| ((me &&& 3) <<< 2) ||| (pipe &&& 3)
@@ -172,6 +173,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             q.AtomicReturn <- 0UL
             q.Faulted <- false
             q.Retrying <- false
+            q.MqdVmid <- view.Vmid
             q.WptrPollAddr <- wptrAddr
             let mutable posted = 0UL
             let mutable wptrFault = false
@@ -189,7 +191,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             ctx.Log($"""CP: MAP_QUEUES {q.Name} doorbell 0x{doorbell:x} ring 0x{baseOf q:x} ({sizeDwOf q} dw)""")
             if not wptrFault then runner.Kick()
             not wptrFault
-    let unmapQueue (q: CpQueue) =
+    let unmapQueue (mqdView: VmView) (q: CpQueue) =
         setHqd q Gc.CP_HQD_ACTIVE 0u
         setHqd q Gc.CP_HQD_PQ_RPTR (uint32 q.Rptr)
         setHqd q Gc.CP_HQD_PQ_WPTR_LO (uint32 q.Wptr)
@@ -200,12 +202,12 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         // the MQD gets the queue's state back (dw138 rptr, dw182/183 wptr)
         let mqd = mc (hqd q Gc.CP_MQD_BASE_ADDR) (hqd q Gc.CP_MQD_BASE_ADDR_HI)
         if mqd <> 0UL then
-            if not (tryWrite32 views.[0] (mqd + 138UL * 4UL) (uint32 q.Rptr)) then
+            if not (tryWrite32 mqdView (mqd + 138UL * 4UL) (uint32 q.Rptr)) then
                 q.Faulted <- true
-                ctx.Lint("kiq_mqd_wb_fault", q.Name, $"KIQ: MQD rptr writeback fault at 0x{mqd + 138UL * 4UL:x}")
-            elif not (tryWrite64 views.[0] (mqd + 182UL * 4UL) q.Wptr) then
+                ctx.Lint("kiq_mqd_wb_fault", q.Name, $"KIQ: MQD rptr writeback fault at 0x{mqd + 138UL * 4UL:x} (vmid {mqdView.Vmid})")
+            elif not (tryWrite64 mqdView (mqd + 182UL * 4UL) q.Wptr) then
                 q.Faulted <- true
-                ctx.Lint("kiq_mqd_wb_fault", q.Name, $"KIQ: MQD wptr writeback fault at 0x{mqd + 182UL * 4UL:x}")
+                ctx.Lint("kiq_mqd_wb_fault", q.Name, $"KIQ: MQD wptr writeback fault at 0x{mqd + 182UL * 4UL:x} (vmid {mqdView.Vmid})")
     let computeQueues () = queues.Values |> Seq.filter (fun q -> q.Me <> 0) |> Seq.toList
     let isKiq (q: CpQueue) =
         let s = r.[Gc.RLC_CP_SCHEDULERS]
@@ -245,41 +247,51 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 else r.[reg + i] <- dw (2 + i)                         // context/SH state: latched for draws/dispatches
             Ok len
         | 0x37u ->                                                     // WRITE_DATA
-            let ctl = dw 1
-            let dst = (ctl >>> 8) &&& 0xFu
-            let oneAddr = ctl &&& (1u <<< 16) <> 0u
-            let data = Array.sub buf (p + 4) (cnt - 2)
-            match dst with
-            | 0u ->
-                let reg = int (dw 2 &&& 0x3FFFFu)
-                data |> Array.iteri (fun i d -> r.Write((if oneAddr then reg else reg + i), d))
-            | 1u | 2u | 5u | 8u -> writeMem q view (mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)) data oneAddr
-            | d -> ctx.Lint("pm4_write_data_dst", string d, $"""CP {q.Name}: WRITE_DATA DST_SEL {d} not modelled""")
-            Ok len
+            if cnt < 2 then
+                q.Faulted <- true
+                ctx.Lint("pm4_write_data", q.Name, $"CP {q.Name}: malformed WRITE_DATA cnt {cnt} (length {len}), expected cnt >= 2")
+                Fault len
+            else
+                let ctl = dw 1
+                let dst = (ctl >>> 8) &&& 0xFu
+                let oneAddr = ctl &&& (1u <<< 16) <> 0u
+                let data = Array.sub buf (p + 4) (cnt - 2)
+                match dst with
+                | 0u ->
+                    let reg = int (dw 2 &&& 0x3FFFFu)
+                    data |> Array.iteri (fun i d -> r.Write((if oneAddr then reg else reg + i), d))
+                | 1u | 2u | 5u | 8u -> writeMem q view (mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)) data oneAddr
+                | d -> ctx.Lint("pm4_write_data_dst", string d, $"""CP {q.Name}: WRITE_DATA DST_SEL {d} not modelled""")
+                Ok len
         | 0x3Cu ->                                                     // WAIT_REG_MEM
-            let ctl = dw 1
-            let func = ctl &&& 7u
-            let memSpace = (ctl >>> 4) &&& 1u
-            let op1 = (ctl >>> 6) &&& 3u
-            let refv, mask = dw 4, dw 5
-            if op1 = 1u && memSpace = 0u then r.Write(int (dw 2 &&& 0x3FFFFu), refv)
-            let valOpt =
-                if memSpace = 1u then
-                    let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)
-                    match tryRead32 view a with
-                    | Some v -> Some v
-                    | None ->
-                        q.Faulted <- true
-                        ctx.Lint("cp_wait_fault", $"{q.Name}:wrm", $"CP {q.Name}: WAIT_REG_MEM read fault at 0x{a:x} (vmid {view.Vmid})")
-                        None
-                elif op1 = 1u then Some (r.Read(int (dw 3 &&& 0x3FFFFu)))
-                else Some (r.Read(int (dw 2 &&& 0x3FFFFu)))
-            match valOpt with
-            | None -> Fault len
-            | Some v ->
-                // the reference is masked too (write-then-wait passes the whole
-                // invalidate request as reference with mask = 1 << vmid)
-                if Cmp.test func (v &&& mask) (refv &&& mask) then Ok len else Wait
+            if len < 6 then
+                q.Faulted <- true
+                ctx.Lint("pm4_wait_reg_mem", q.Name, $"CP {q.Name}: malformed WAIT_REG_MEM length {len}, expected >= 6")
+                Fault len
+            else
+                let ctl = dw 1
+                let func = ctl &&& 7u
+                let memSpace = (ctl >>> 4) &&& 1u
+                let op1 = (ctl >>> 6) &&& 3u
+                let refv, mask = dw 4, dw 5
+                if op1 = 1u && memSpace = 0u then r.Write(int (dw 2 &&& 0x3FFFFu), refv)
+                let valOpt =
+                    if memSpace = 1u then
+                        let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)
+                        match tryRead32 view a with
+                        | Some v -> Some v
+                        | None ->
+                            q.Faulted <- true
+                            ctx.Lint("cp_wait_fault", $"{q.Name}:wrm", $"CP {q.Name}: WAIT_REG_MEM read fault at 0x{a:x} (vmid {view.Vmid})")
+                            None
+                    elif op1 = 1u then Some (r.Read(int (dw 3 &&& 0x3FFFFu)))
+                    else Some (r.Read(int (dw 2 &&& 0x3FFFFu)))
+                match valOpt with
+                | None -> Fault len
+                | Some v ->
+                    // the reference is masked too (write-then-wait passes the whole
+                    // invalidate request as reference with mask = 1 << vmid)
+                    if Cmp.test func (v &&& mask) (refv &&& mask) then Ok len else Wait
         | 0x93u ->                                                     // WAIT_REG_MEM64
             let ctl = dw 1
             let func = ctl &&& 7u
@@ -310,43 +322,48 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 | AtomicResult.Complete old -> q.AtomicReturn <- old; Ok len
                 | AtomicResult.Rejected -> Ok len
         | 0x40u ->                                                     // COPY_DATA
-            let ctl = dw 1
-            let srcSel = ctl &&& 0xFu
-            let dstSel = (ctl >>> 8) &&& 0xFu
-            let is64 = ctl &&& (1u <<< 16) <> 0u
-            let valueOpt =
-                match srcSel with
-                | 0u -> Some (if is64 then mc (r.Read(int (dw 2 &&& 0x3FFFFu))) (r.Read(int (dw 2 &&& 0x3FFFFu) + 1)) else uint64 (r.Read(int (dw 2 &&& 0x3FFFFu))))
-                | 1u | 2u ->
-                    let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)
-                    let res = if is64 then tryRead64 view a else tryRead32 view a |> Option.map uint64
-                    if res.IsNone then
-                        q.Faulted <- true
-                        ctx.Lint("cp_copy_data_fault", $"{q.Name}:read", $"CP {q.Name}: COPY_DATA read fault at 0x{a:x} (vmid {view.Vmid})")
-                    res
-                | 5u -> Some (if is64 then mc (dw 2) (dw 3) else uint64 (dw 2))
-                | 6u -> Some q.AtomicReturn
-                | 9u -> Some (gpuClock ())
-                | s -> ctx.Lint("pm4_copy_data_src", string s, $"""CP {q.Name}: COPY_DATA SRC_SEL {s} not modelled"""); Some 0UL
-            match valueOpt with
-            | None -> Fault len
-            | Some value ->
-                match dstSel with
-                | 0u ->
-                    r.Write(int (dw 4 &&& 0x3FFFFu), uint32 value)
-                    if is64 then r.Write(int (dw 4 &&& 0x3FFFFu) + 1, uint32 (value >>> 32))
-                    Ok len
-                | 1u | 2u | 5u ->
-                    let a = mc (dw 4 &&& 0xFFFFFFFCu) (dw 5)
-                    let ok = if is64 then tryWrite64 view a value else tryWrite32 view a (uint32 value)
-                    if not ok then
-                        q.Faulted <- true
-                        ctx.Lint("cp_copy_data_fault", $"{q.Name}:write", $"CP {q.Name}: COPY_DATA write fault at 0x{a:x} (vmid {view.Vmid})")
-                        Fault len
-                    else Ok len
-                | d ->
-                    ctx.Lint("pm4_copy_data_dst", string d, $"""CP {q.Name}: COPY_DATA DST_SEL {d} not modelled""")
-                    Ok len
+            if len < 6 then
+                q.Faulted <- true
+                ctx.Lint("pm4_copy_data", q.Name, $"CP {q.Name}: malformed COPY_DATA length {len}, expected >= 6")
+                Fault len
+            else
+                let ctl = dw 1
+                let srcSel = ctl &&& 0xFu
+                let dstSel = (ctl >>> 8) &&& 0xFu
+                let is64 = ctl &&& (1u <<< 16) <> 0u
+                let valueOpt =
+                    match srcSel with
+                    | 0u -> Some (if is64 then mc (r.Read(int (dw 2 &&& 0x3FFFFu))) (r.Read(int (dw 2 &&& 0x3FFFFu) + 1)) else uint64 (r.Read(int (dw 2 &&& 0x3FFFFu))))
+                    | 1u | 2u ->
+                        let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3)
+                        let res = if is64 then tryRead64 view a else tryRead32 view a |> Option.map uint64
+                        if res.IsNone then
+                            q.Faulted <- true
+                            ctx.Lint("cp_copy_data_fault", $"{q.Name}:read", $"CP {q.Name}: COPY_DATA read fault at 0x{a:x} (vmid {view.Vmid})")
+                        res
+                    | 5u -> Some (if is64 then mc (dw 2) (dw 3) else uint64 (dw 2))
+                    | 6u -> Some q.AtomicReturn
+                    | 9u -> Some (gpuClock ())
+                    | s -> ctx.Lint("pm4_copy_data_src", string s, $"""CP {q.Name}: COPY_DATA SRC_SEL {s} not modelled"""); Some 0UL
+                match valueOpt with
+                | None -> Fault len
+                | Some value ->
+                    match dstSel with
+                    | 0u ->
+                        r.Write(int (dw 4 &&& 0x3FFFFu), uint32 value)
+                        if is64 then r.Write(int (dw 4 &&& 0x3FFFFu) + 1, uint32 (value >>> 32))
+                        Ok len
+                    | 1u | 2u | 5u ->
+                        let a = mc (dw 4 &&& 0xFFFFFFFCu) (dw 5)
+                        let ok = if is64 then tryWrite64 view a value else tryWrite32 view a (uint32 value)
+                        if not ok then
+                            q.Faulted <- true
+                            ctx.Lint("cp_copy_data_fault", $"{q.Name}:write", $"CP {q.Name}: COPY_DATA write fault at 0x{a:x} (vmid {view.Vmid})")
+                            Fault len
+                        else Ok len
+                    | d ->
+                        ctx.Lint("pm4_copy_data_dst", string d, $"""CP {q.Name}: COPY_DATA DST_SEL {d} not modelled""")
+                        Ok len
         | 0x49u ->                                                     // RELEASE_MEM
             let sel2 = dw 2
             let dataSel = (sel2 >>> 29) &&& 7u
@@ -511,7 +528,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             for cq in computeQueues () do
                 if active cq && not (isKiq cq) then
                     let hit = if queueSel >= 2u then true else List.contains (doorbellOf cq) offsets
-                    if hit && action <> 3u then unmapQueue cq
+                    if hit && action <> 3u then unmapQueue view cq
             Ok len
         | 0xA4u ->                                                     // QUERY_STATUS (KIQ)
             let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
@@ -730,6 +747,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         gfxQ.AtomicReturn <- 0UL
         gfxQ.Faulted <- false
         gfxQ.Retrying <- false
+        gfxQ.MqdVmid <- 0
         gfxPredicate <- true
         System.Array.Clear shMemConfig; System.Array.Clear shMemBases
         for f in [ fwMe; fwPfp; fwCe; fwMec; fwRlc ] do f.Clear()
@@ -827,11 +845,12 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     q.AtomicReturn <- 0UL
                     q.Faulted <- false
                     q.Retrying <- false
+                    q.MqdVmid <- 0
                     q.Ibs <- []
                     ctx.Log($"""CP: HQD {q.Name} activated by MMIO, ring 0x{baseOf q:x} ({sizeDwOf q} dw) doorbell 0x{doorbellOf q:x}""")
                     runner.Kick()
                 elif a = Gc.CP_HQD_DEQUEUE_REQUEST && v &&& 7u <> 0u && b.[Hqd.idx Gc.CP_HQD_ACTIVE] &&& 1u <> 0u then
-                    unmapQueue q
+                    unmapQueue views.[q.MqdVmid] q
                 elif a = Gc.CP_HQD_PQ_RPTR then q.Rptr <- uint64 v
                 elif a = Gc.CP_HQD_PQ_WPTR_LO then q.Wptr <- (q.Wptr &&& 0xFFFFFFFF00000000UL) ||| uint64 v
                 elif a = Gc.CP_HQD_PQ_WPTR_HI then q.Wptr <- (q.Wptr &&& 0xFFFFFFFFUL) ||| (uint64 v <<< 32))
