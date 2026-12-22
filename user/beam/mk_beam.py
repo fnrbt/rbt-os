@@ -4015,6 +4015,672 @@ def build_w9_maps_extra() -> bytes:
     return b.build()
 
 
+def build_w10_maps_lists() -> bytes:
+    """Wave 10 fixture: maps:{update/3, with/2, without/2} and
+    lists:{reverse/1, reverse/2, member/2, keyfind/3} on heap & z=4 literals,
+    immutability, OTP exception traces ({badmap, M}, {badkey, K}, {badarg, Trace}),
+    unknown maps:*/lists:* cap_denied, Cheney GC survival, dynamic arena growth,
+    and gc_bif1/2/3 live=0 stack-root safety."""
+    b = BeamBuilder("w10_maps_lists")
+    b.export("main", 0, 2)
+    b.export("badmap_update", 0, 12)
+    b.export("badkey_update", 0, 16)
+    b.export("badmap_with", 0, 20)
+    b.export("badmap_without", 0, 24)
+    b.export("badarg_with_improper", 0, 28)
+    b.export("badarg_with_empty_improper", 0, 32)
+    b.export("badarg_with_nonlist", 0, 36)
+    b.export("badarg_without_improper", 0, 40)
+    b.export("badarg_without_empty_improper", 0, 44)
+    b.export("badarg_without_nonlist", 0, 48)
+    b.export("badarg_rev1_nonlist", 0, 52)
+    b.export("badarg_rev1_improper", 0, 56)
+    b.export("badarg_rev2_improper", 0, 60)
+    b.export("badarg_member_nonlist", 0, 64)
+    b.export("badarg_member_improper", 0, 68)
+    b.export("badarg_keyfind_pos0", 0, 72)
+    b.export("badarg_keyfind_pos_neg", 0, 76)
+    b.export("badarg_keyfind_pos_atom", 0, 80)
+    b.export("badarg_keyfind_improper", 0, 84)
+    b.export("badarg_keyfind_nonlist", 0, 88)
+    b.export("maps_unknown", 0, 92)
+    b.export("lists_unknown", 0, 96)
+    b.export("grow_test", 0, 100)
+    b.export("gcbif_gc", 0, 104)
+
+    lit_empty_map = b.lit({})
+    lit_const_map = b.lit({AtomRef("x"): 11, AtomRef("y"): 22})
+    lit_keys_y = b.lit([AtomRef("y"), AtomRef("nope")])
+    lit_keys_x = b.lit([AtomRef("x"), AtomRef("nope")])
+    lit_abc = b.lit([AtomRef("a"), AtomRef("b"), AtomRef("c")])
+    lit_tail_de = b.lit([AtomRef("d"), AtomRef("e")])
+    lit_kv_list = b.lit([(AtomRef("x"), 42), (AtomRef("y"), 55)])
+    lit_10_20_30 = b.lit([10, 20, 30])
+    lit_30_20_10 = b.lit([30, 20, 10])
+    lit_16b = b.lit(b"0123456789abcdef")
+
+    # main/0
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(7, 0)
+
+    # M0 = #{a => 10, b => 20, c => 30} in Y(0)
+    b.put_map_assoc(0, lit_empty_map, Y(0), 0, [
+        (b.A("a"), I(10)),
+        (b.A("b"), I(20)),
+        (b.A("c"), I(30)),
+    ])
+    b.move(I(0), Y(6))  # accumulator
+
+    # 1. maps:update/3 on heap map (original M0 immutable)
+    b.move(b.A("b"), X(0))
+    b.move(I(200), X(1))
+    b.move(Y(0), X(2))
+    b.call_ext(3, "maps", "update")
+    b.move(X(0), Y(1))
+    b.bif1(99, "erlang", "map_size", Y(1), X(1))
+    b.is_eq_exact(99, X(1), I(3))
+    b.move(b.A("b"), X(0))
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(200))
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 200
+    b.move(b.A("b"), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(20))
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 220
+
+    # maps:update/3 on z=4 literal map (literal untouched)
+    b.move(b.A("x"), X(0))
+    b.move(I(99), X(1))
+    b.move(lit_const_map, X(2))
+    b.call_ext(3, "maps", "update")
+    b.move(X(0), X(2))
+    b.move(b.A("x"), X(0))
+    b.move(X(2), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(99))
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 319
+    b.move(b.A("x"), X(0))
+    b.move(lit_const_map, X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(11))
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 330
+
+    # 2. maps:with/2 on heap map with duplicates + missing key
+    b.test_heap(8, 0)
+    b.put_list(b.A("missing"), NIL(), X(0))
+    b.put_list(b.A("a"), X(0), X(0))
+    b.put_list(b.A("c"), X(0), X(0))
+    b.put_list(b.A("a"), X(0), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "with")
+    b.move(X(0), Y(2))
+    b.bif1(99, "erlang", "map_size", Y(2), X(1))
+    b.is_eq_exact(99, X(1), I(2))
+    b.move(b.A("b"), X(0))
+    b.move(Y(2), X(1))
+    b.call_ext(2, "maps", "is_key")
+    b.is_eq_exact(99, X(0), b.A("false"))
+    b.move(b.A("a"), X(0))
+    b.move(Y(2), X(1))
+    b.call_ext(2, "maps", "get")
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 340
+    b.move(b.A("c"), X(0))
+    b.move(Y(2), X(1))
+    b.call_ext(2, "maps", "get")
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 370
+    b.bif1(99, "erlang", "map_size", Y(0), X(1))
+    b.is_eq_exact(99, X(1), I(3))
+
+    # maps:with/2 on z=4 literal map & literal key list
+    b.move(lit_keys_y, X(0))
+    b.move(lit_const_map, X(1))
+    b.call_ext(2, "maps", "with")
+    b.move(X(0), X(2))
+    b.bif1(99, "erlang", "map_size", X(2), X(1))
+    b.is_eq_exact(99, X(1), I(1))
+    b.move(b.A("y"), X(0))
+    b.move(X(2), X(1))
+    b.call_ext(2, "maps", "get")
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 392
+
+    # maps:with/2 empty key list, empty map, all-keys match
+    b.move(NIL(), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "with")
+    b.bif1(99, "erlang", "map_size", X(0), X(1))
+    b.is_eq_exact(99, X(1), I(0))
+    b.move(lit_keys_y, X(0))
+    b.move(lit_empty_map, X(1))
+    b.call_ext(2, "maps", "with")
+    b.bif1(99, "erlang", "map_size", X(0), X(1))
+    b.is_eq_exact(99, X(1), I(0))
+    b.test_heap(6, 0)
+    b.put_list(b.A("c"), NIL(), X(0))
+    b.put_list(b.A("b"), X(0), X(0))
+    b.put_list(b.A("a"), X(0), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "with")
+    b.is_eq_exact(99, X(0), Y(0))
+
+    # 3. maps:without/2 on heap map with duplicates + missing key
+    b.test_heap(6, 0)
+    b.put_list(b.A("missing"), NIL(), X(0))
+    b.put_list(b.A("b"), X(0), X(0))
+    b.put_list(b.A("b"), X(0), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "without")
+    b.move(X(0), Y(3))
+    b.is_eq_exact(99, Y(3), Y(2))
+    b.move(b.A("a"), X(0))
+    b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 402
+    b.move(b.A("c"), X(0))
+    b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 432
+
+    # maps:without/2 on z=4 literal map & literal key list
+    b.move(lit_keys_x, X(0))
+    b.move(lit_const_map, X(1))
+    b.call_ext(2, "maps", "without")
+    b.move(X(0), X(2))
+    b.bif1(99, "erlang", "map_size", X(2), X(1))
+    b.is_eq_exact(99, X(1), I(1))
+    b.move(b.A("y"), X(0))
+    b.move(X(2), X(1))
+    b.call_ext(2, "maps", "get")
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # 454
+    b.bif1(99, "erlang", "map_size", lit_const_map, X(1))
+    b.is_eq_exact(99, X(1), I(2))
+
+    # maps:without/2 empty keys, no-match keys, all keys removed, empty map
+    b.move(NIL(), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "without")
+    b.is_eq_exact(99, X(0), Y(0))
+    b.test_heap(2, 0)
+    b.put_list(b.A("zzz"), NIL(), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "without")
+    b.is_eq_exact(99, X(0), Y(0))
+    b.test_heap(6, 0)
+    b.put_list(b.A("c"), NIL(), X(0))
+    b.put_list(b.A("b"), X(0), X(0))
+    b.put_list(b.A("a"), X(0), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "without")
+    b.bif1(99, "erlang", "map_size", X(0), X(1))
+    b.is_eq_exact(99, X(1), I(0))
+    b.move(lit_keys_x, X(0))
+    b.move(lit_empty_map, X(1))
+    b.call_ext(2, "maps", "without")
+    b.bif1(99, "erlang", "map_size", X(0), X(1))
+    b.is_eq_exact(99, X(1), I(0))
+
+    # 4. lists:reverse/1 & lists:reverse/2
+    b.move(NIL(), X(0))
+    b.call_ext(1, "lists", "reverse")
+    b.is_nil(99, X(0))
+
+    b.test_heap(2, 0)
+    b.put_list(I(7), NIL(), X(0))
+    b.move(X(0), Y(4))
+    b.call_ext(1, "lists", "reverse")
+    b.is_eq_exact(99, X(0), Y(4))
+
+    b.test_heap(6, 0)
+    b.put_list(I(30), NIL(), X(0))
+    b.put_list(I(20), X(0), X(0))
+    b.put_list(I(10), X(0), X(0))
+    b.move(X(0), Y(5))
+    b.call_ext(1, "lists", "reverse")
+    b.move(X(0), Y(4))
+    b.is_eq_exact(99, Y(4), lit_30_20_10)
+    b.is_eq_exact(99, Y(5), lit_10_20_30)  # original untouched
+
+    b.get_list(Y(4), X(0), X(1))
+    b.gc_bif2(99, 2, "erlang", "+", Y(6), X(0), Y(6))  # +30 = 484
+    b.get_list(X(1), X(0), X(1))
+    b.gc_bif2(99, 2, "erlang", "+", Y(6), X(0), Y(6))  # +20 = 504
+    b.get_list(X(1), X(0), X(1))
+    b.is_nil(99, X(1))
+    b.gc_bif2(99, 1, "erlang", "+", Y(6), X(0), Y(6))  # +10 = 514
+
+    # lists:reverse/1 on z=4 literal list
+    b.move(lit_abc, X(0))
+    b.call_ext(1, "lists", "reverse")
+    b.get_list(X(0), X(1), X(2))
+    b.is_eq_exact(99, X(1), b.A("c"))
+    b.get_list(X(2), X(1), X(2))
+    b.is_eq_exact(99, X(1), b.A("b"))
+    b.get_list(X(2), X(1), X(2))
+    b.is_eq_exact(99, X(1), b.A("a"))
+    b.is_nil(99, X(2))
+
+    # lists:reverse/2: empty + list, empty + non-list tail, proper, improper tail, literals
+    b.move(NIL(), X(0))
+    b.move(lit_tail_de, X(1))
+    b.call_ext(2, "lists", "reverse")
+    b.is_eq_exact(99, X(0), lit_tail_de)
+
+    b.move(NIL(), X(0))
+    b.move(b.A("foo"), X(1))
+    b.call_ext(2, "lists", "reverse")
+    b.is_eq_exact(99, X(0), b.A("foo"))
+
+    b.test_heap(4, 0)
+    b.put_list(I(20), NIL(), X(0))
+    b.put_list(I(10), X(0), X(0))
+    b.move(I(99), X(1))
+    b.call_ext(2, "lists", "reverse")  # [20, 10 | 99]
+    b.get_list(X(0), X(1), X(2))
+    b.is_eq_exact(99, X(1), I(20))
+    b.get_list(X(2), X(1), X(2))
+    b.is_eq_exact(99, X(1), I(10))
+    b.is_eq_exact(99, X(2), I(99))
+    b.gc_bif2(99, 3, "erlang", "+", Y(6), X(2), Y(6))  # +99 = 613
+
+    b.move(lit_abc, X(0))
+    b.move(lit_tail_de, X(1))
+    b.call_ext(2, "lists", "reverse")  # [c, b, a, d, e]
+    b.get_list(X(0), X(1), X(2))
+    b.is_eq_exact(99, X(1), b.A("c"))
+    b.get_list(X(2), X(1), X(2))
+    b.is_eq_exact(99, X(1), b.A("b"))
+    b.get_list(X(2), X(1), X(2))
+    b.is_eq_exact(99, X(1), b.A("a"))
+    b.is_eq_exact(99, X(2), lit_tail_de)
+
+    # 5. lists:member/2
+    b.move(b.A("a"), X(0))
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "member")
+    b.is_eq_exact(99, X(0), b.A("false"))
+
+    b.move(I(20), X(0))
+    b.move(Y(5), X(1))
+    b.call_ext(2, "lists", "member")
+    b.is_eq_exact(99, X(0), b.A("true"))
+
+    b.move(I(99), X(0))
+    b.move(Y(5), X(1))
+    b.call_ext(2, "lists", "member")
+    b.is_eq_exact(99, X(0), b.A("false"))
+
+    b.move(b.A("b"), X(0))
+    b.move(lit_abc, X(1))
+    b.call_ext(2, "lists", "member")
+    b.is_eq_exact(99, X(0), b.A("true"))
+
+    b.move(b.A("z"), X(0))
+    b.move(lit_abc, X(1))
+    b.call_ext(2, "lists", "member")
+    b.is_eq_exact(99, X(0), b.A("false"))
+
+    # Deep structural match with map element
+    b.test_heap(4, 0)
+    b.put_list(lit_const_map, NIL(), X(1))
+    b.put_list(b.A("a"), X(1), X(1))
+    b.move(lit_const_map, X(0))
+    b.call_ext(2, "lists", "member")
+    b.is_eq_exact(99, X(0), b.A("true"))
+
+    # Early match before improper tail -> true
+    b.test_heap(2, 0)
+    b.put_list(b.A("a"), b.A("bad_tail"), X(1))
+    b.move(b.A("a"), X(0))
+    b.call_ext(2, "lists", "member")
+    b.is_eq_exact(99, X(0), b.A("true"))
+
+    # 6. lists:keyfind/3
+    b.move(b.A("k"), X(0))
+    b.move(I(1), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "lists", "keyfind")
+    b.is_eq_exact(99, X(0), b.A("false"))
+
+    # Build [not_tup, {a}, {b, 20, 200}, {b, 999}]
+    b.test_heap(17, 0)
+    b.put_tuple2(X(3), [b.A("b"), I(999)])
+    b.put_list(X(3), NIL(), X(2))
+    b.put_tuple2(X(3), [b.A("b"), I(20), I(200)])
+    b.put_list(X(3), X(2), X(2))
+    b.put_tuple2(X(3), [b.A("a")])
+    b.put_list(X(3), X(2), X(2))
+    b.put_list(b.A("not_tup"), X(2), X(2))
+    b.move(b.A("b"), X(0))
+    b.move(I(1), X(1))
+    b.call_ext(3, "lists", "keyfind")
+    b.get_tuple_element(X(0), 2, X(1))
+    b.is_eq_exact(99, X(1), I(200))
+    b.gc_bif2(99, 2, "erlang", "+", Y(6), X(1), Y(6))  # +200 = 813
+
+    # Skip map & short tuple when searching Pos=3
+    b.test_heap(13, 0)
+    b.put_tuple2(X(3), [b.A("b"), I(20), I(200)])
+    b.put_list(X(3), NIL(), X(2))
+    b.put_tuple2(X(3), [b.A("a"), I(1)])
+    b.put_list(X(3), X(2), X(2))
+    b.put_list(lit_const_map, X(2), X(2))
+    b.move(I(200), X(0))
+    b.move(I(3), X(1))
+    b.call_ext(3, "lists", "keyfind")
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(99, X(1), b.A("b"))
+
+    # z=4 literal list: miss, Pos > arity, hit
+    b.move(b.A("z"), X(0))
+    b.move(I(1), X(1))
+    b.move(lit_kv_list, X(2))
+    b.call_ext(3, "lists", "keyfind")
+    b.is_eq_exact(99, X(0), b.A("false"))
+
+    b.move(b.A("x"), X(0))
+    b.move(I(5), X(1))
+    b.move(lit_kv_list, X(2))
+    b.call_ext(3, "lists", "keyfind")
+    b.is_eq_exact(99, X(0), b.A("false"))
+
+    b.move(b.A("x"), X(0))
+    b.move(I(1), X(1))
+    b.move(lit_kv_list, X(2))
+    b.call_ext(3, "lists", "keyfind")
+    b.get_tuple_element(X(0), 1, X(1))
+    b.is_eq_exact(99, X(1), I(42))
+    b.gc_bif2(99, 2, "erlang", "+", Y(6), X(1), Y(6))  # +42 = 855
+
+    # Early match before improper tail -> {a, 77}
+    b.test_heap(5, 0)
+    b.put_tuple2(X(3), [b.A("a"), I(77)])
+    b.put_list(X(3), b.A("bad_tail"), X(2))
+    b.move(b.A("a"), X(0))
+    b.move(I(1), X(1))
+    b.call_ext(3, "lists", "keyfind")
+    b.get_tuple_element(X(0), 1, X(1))
+    b.is_eq_exact(99, X(1), I(77))
+    b.gc_bif2(99, 2, "erlang", "+", Y(6), X(1), Y(6))  # +77 = 932
+
+    # 7. Force multiple Cheney GC cycles & verify live structures survived
+    b.move(I(40), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 108)  # gc_burn(40, [])
+    b.move(b.A("b"), X(0))
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(200))
+    b.bif1(99, "erlang", "map_size", Y(2), X(1))
+    b.is_eq_exact(99, X(1), I(2))
+    b.is_eq_exact(99, Y(3), Y(2))
+    b.is_eq_exact(99, Y(4), lit_30_20_10)
+    b.is_eq_exact(99, Y(5), lit_10_20_30)
+    b.is_eq_exact(99, Y(6), I(932))
+
+    b.put_tuple2(X(0), [b.A("ok"), Y(6)])
+    b.deallocate(7)
+    b.ret()
+
+    # Negative / trace exports
+    def emit_bad(lbl_fi: int, lbl: int, name: str, setup_fn) -> None:
+        b.label(lbl_fi)
+        b.func_info(name, 0)
+        b.label(lbl)
+        setup_fn()
+
+    emit_bad(11, 12, "badmap_update", lambda: (
+        b.move(b.A("a"), X(0)),
+        b.move(I(1), X(1)),
+        b.move(b.A("bad_u"), X(2)),
+        b.call_ext_only(3, "maps", "update"),
+    ))
+    emit_bad(15, 16, "badkey_update", lambda: (
+        b.move(b.A("missing_u"), X(0)),
+        b.move(I(1), X(1)),
+        b.move(lit_const_map, X(2)),
+        b.call_ext_only(3, "maps", "update"),
+    ))
+    emit_bad(19, 20, "badmap_with", lambda: (
+        b.move(NIL(), X(0)),
+        b.move(b.A("bad_w"), X(1)),
+        b.call_ext_only(2, "maps", "with"),
+    ))
+    emit_bad(23, 24, "badmap_without", lambda: (
+        b.move(NIL(), X(0)),
+        b.move(b.A("bad_wo"), X(1)),
+        b.call_ext_only(2, "maps", "without"),
+    ))
+    emit_bad(27, 28, "badarg_with_improper", lambda: (
+        b.test_heap(2, 0),
+        b.put_list(b.A("x"), b.A("bad"), X(0)),
+        b.move(lit_const_map, X(1)),
+        b.call_ext_only(2, "maps", "with"),
+    ))
+    emit_bad(31, 32, "badarg_with_empty_improper", lambda: (
+        b.test_heap(2, 0),
+        b.put_list(b.A("x"), b.A("bad"), X(0)),
+        b.move(lit_empty_map, X(1)),
+        b.call_ext_only(2, "maps", "with"),
+    ))
+    emit_bad(35, 36, "badarg_with_nonlist", lambda: (
+        b.move(I(42), X(0)),
+        b.move(lit_const_map, X(1)),
+        b.call_ext_only(2, "maps", "with"),
+    ))
+    emit_bad(39, 40, "badarg_without_improper", lambda: (
+        b.test_heap(2, 0),
+        b.put_list(b.A("x"), b.A("bad"), X(0)),
+        b.move(lit_const_map, X(1)),
+        b.call_ext_only(2, "maps", "without"),
+    ))
+    emit_bad(43, 44, "badarg_without_empty_improper", lambda: (
+        b.test_heap(2, 0),
+        b.put_list(b.A("x"), b.A("bad"), X(0)),
+        b.move(lit_empty_map, X(1)),
+        b.call_ext_only(2, "maps", "without"),
+    ))
+    emit_bad(47, 48, "badarg_without_nonlist", lambda: (
+        b.move(b.A("not_list"), X(0)),
+        b.move(lit_const_map, X(1)),
+        b.call_ext_only(2, "maps", "without"),
+    ))
+    emit_bad(51, 52, "badarg_rev1_nonlist", lambda: (
+        b.move(I(99), X(0)),
+        b.call_ext_only(1, "lists", "reverse"),
+    ))
+    emit_bad(55, 56, "badarg_rev1_improper", lambda: (
+        b.test_heap(2, 0),
+        b.put_list(I(1), I(2), X(0)),
+        b.call_ext_only(1, "lists", "reverse"),
+    ))
+    emit_bad(59, 60, "badarg_rev2_improper", lambda: (
+        b.test_heap(2, 0),
+        b.put_list(I(1), I(2), X(0)),
+        b.move(NIL(), X(1)),
+        b.call_ext_only(2, "lists", "reverse"),
+    ))
+    emit_bad(63, 64, "badarg_member_nonlist", lambda: (
+        b.move(b.A("a"), X(0)),
+        b.move(I(123), X(1)),
+        b.call_ext_only(2, "lists", "member"),
+    ))
+    emit_bad(67, 68, "badarg_member_improper", lambda: (
+        b.test_heap(2, 0),
+        b.put_list(b.A("a"), b.A("bad"), X(1)),
+        b.move(b.A("missing"), X(0)),
+        b.call_ext_only(2, "lists", "member"),
+    ))
+    emit_bad(71, 72, "badarg_keyfind_pos0", lambda: (
+        b.move(b.A("a"), X(0)),
+        b.move(I(0), X(1)),
+        b.move(NIL(), X(2)),
+        b.call_ext_only(3, "lists", "keyfind"),
+    ))
+    emit_bad(75, 76, "badarg_keyfind_pos_neg", lambda: (
+        b.move(b.A("a"), X(0)),
+        b.move(I(-1), X(1)),
+        b.move(NIL(), X(2)),
+        b.call_ext_only(3, "lists", "keyfind"),
+    ))
+    emit_bad(79, 80, "badarg_keyfind_pos_atom", lambda: (
+        b.move(b.A("a"), X(0)),
+        b.move(b.A("one"), X(1)),
+        b.move(NIL(), X(2)),
+        b.call_ext_only(3, "lists", "keyfind"),
+    ))
+    emit_bad(83, 84, "badarg_keyfind_improper", lambda: (
+        b.test_heap(5, 0),
+        b.put_tuple2(X(3), [b.A("a"), I(1)]),
+        b.put_list(X(3), b.A("bad"), X(2)),
+        b.move(b.A("missing"), X(0)),
+        b.move(I(1), X(1)),
+        b.call_ext_only(3, "lists", "keyfind"),
+    ))
+    emit_bad(87, 88, "badarg_keyfind_nonlist", lambda: (
+        b.move(b.A("a"), X(0)),
+        b.move(I(1), X(1)),
+        b.move(I(7), X(2)),
+        b.call_ext_only(3, "lists", "keyfind"),
+    ))
+    emit_bad(91, 92, "maps_unknown", lambda: (
+        b.call_ext_only(0, "maps", "unknown_w10"),
+    ))
+    emit_bad(95, 96, "lists_unknown", lambda: (
+        b.call_ext_only(0, "lists", "unknown_w10"),
+    ))
+
+    # grow_test/0: fills heap past 3p cap via build_big(100, []), then runs
+    # maps:{update,with,without} & lists:{reverse/1,reverse/2}
+    b.label(99)
+    b.badmatch(X(0))
+
+    b.label(101)
+    b.func_info("grow_test", 0)
+    b.label(100)
+    b.allocate(4, 0)
+    b.put_map_assoc(0, lit_empty_map, Y(0), 0, [
+        (b.A("tag"), lit_16b),
+        (b.A("a"), I(10)),
+        (b.A("b"), I(20)),
+    ])
+    b.move(I(100), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 112)  # build_big(100, []) -> forces 3p -> 4p growth
+    b.move(X(0), Y(1))
+
+    b.move(b.A("a"), X(0))
+    b.move(I(111), X(1))
+    b.move(Y(0), X(2))
+    b.call_ext(3, "maps", "update")
+    b.move(X(0), Y(2))
+
+    # original Y(0) untouched
+    b.move(b.A("a"), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(10))
+
+    # with / without across grown arena
+    b.test_heap(2, 0)
+    b.move(lit_keys_x, X(0))
+    b.put_list(b.A("a"), X(0), X(0))
+    b.move(Y(2), X(1))
+    b.call_ext(2, "maps", "with")
+    b.move(X(0), Y(3))
+    b.move(b.A("a"), X(0))
+    b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(111))
+
+    b.test_heap(2, 0)
+    b.put_list(b.A("b"), NIL(), X(0))
+    b.move(Y(2), X(1))
+    b.call_ext(2, "maps", "without")
+    b.bif1(99, "erlang", "map_size", X(0), X(1))
+    b.is_eq_exact(99, X(1), I(2))
+
+    # lists:reverse/1 & /2 on grown arena
+    b.move(lit_10_20_30, X(0))
+    b.call_ext(1, "lists", "reverse")
+    b.is_eq_exact(99, X(0), lit_30_20_10)
+
+    b.move(lit_abc, X(0))
+    b.move(lit_tail_de, X(1))
+    b.call_ext(2, "lists", "reverse")
+    b.get_list(X(0), X(1), X(2))
+    b.is_eq_exact(99, X(1), b.A("c"))
+
+    b.put_tuple2(X(0), [b.A("ok"), I(111)])
+    b.deallocate(4)
+    b.ret()
+
+    # gcbif_gc/0: exercises gc_bif1/2/3 with live=0 and tight heap
+    b.label(103)
+    b.func_info("gcbif_gc", 0)
+    b.label(104)
+    b.allocate(3, 0)
+    b.put_map_assoc(0, lit_empty_map, Y(0), 0, [(b.A("a"), I(11)), (b.A("b"), I(22))])
+    b.move(I(100), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 112)
+    b.move(X(0), Y(2))
+
+    b.gc_bif3(0, 0, "maps", "update", b.A("a"), I(50), Y(0), Y(1))
+    b.gc_bif2(0, 0, "maps", "with", lit_keys_x, Y(1), X(0))
+    b.bif1(99, "erlang", "map_size", X(0), X(1))
+    b.is_eq_exact(99, X(1), I(0))
+    b.test_heap(2, 0)
+    b.put_list(b.A("a"), NIL(), X(0))
+    b.gc_bif2(0, 0, "maps", "without", X(0), Y(1), X(1))
+    b.move(b.A("b"), X(0))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(22))
+
+    b.gc_bif1(0, 0, "lists", "reverse", lit_10_20_30, X(1))
+    b.is_eq_exact(99, X(1), lit_30_20_10)
+    b.gc_bif2(0, 0, "lists", "reverse", lit_abc, lit_tail_de, X(1))
+    b.get_list(X(1), X(2), X(3))
+    b.is_eq_exact(99, X(2), b.A("c"))
+
+    b.put_tuple2(X(0), [b.A("ok"), I(72)])
+    b.deallocate(3)
+    b.ret()
+
+    # gc_burn/2: allocates disposable 6-tuples across multiple GC cycles
+    b.label(107)
+    b.func_info("gc_burn", 2)
+    b.label(108)
+    b.is_eq_exact(109, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(109)
+    b.test_heap(9, 2)
+    b.put_tuple2(X(2), [X(0), I(1), I(2), I(3), I(4), I(5)])
+    b.put_list(X(2), X(1), X(1))
+    b.gc_bif2(99, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 108)
+
+    # build_big/2: builds a 100-element list of 4-tuples (> 512 words live)
+    b.label(111)
+    b.func_info("build_big", 2)
+    b.label(112)
+    b.is_eq_exact(113, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(113)
+    b.test_heap(8, 2)
+    b.put_tuple2(X(2), [X(0), I(1), I(2), I(3)])
+    b.put_list(X(2), X(1), X(1))
+    b.gc_bif2(99, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 112)
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -4033,6 +4699,7 @@ FIXTURES = {
     "w6_maps": build_w6_maps,
     "w7_maps_stdlib": build_w7_maps_stdlib,
     "w9_maps_extra": build_w9_maps_extra,
+    "w10_maps_lists": build_w10_maps_lists,
 }
 
 
