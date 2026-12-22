@@ -384,7 +384,12 @@ static int64_t mp_vfs_read(void *u, uint64_t vfs_cap, int64_t fd,
         return -1;
     }
     const mock_vfs_node_t *n = &st->vfs_nodes[st->vfs_fds[fd].node_idx];
-    if (offset >= n->size) return 0;
+    if (offset > n->size) {
+        /* Mirror os/pal_probe.fs:sysVfsRead returning -RBT_EINVAL past EOF. */
+        mock_set_err(st, RBT_EINVAL);
+        return -1;
+    }
+    if (offset == n->size) return 0;
     size_t take = n->size - (size_t)offset;
     if (take > len) take = len;
     memcpy(dst, n->data + offset, take);
@@ -701,6 +706,17 @@ static void test_pal_vfs_crud_and_revocation(void) {
     assert(rfd >= 0);
     memset(buf, 0, sizeof(buf));
     assert(rbt_posix_read(&ctx, rfd, buf, sizeof(buf)) == 3 && strcmp(buf, "abc") == 0);
+    /* Reading past EOF when PAL returns -RBT_EINVAL must yield POSIX EOF (0). */
+    assert(rbt_posix_pread(&ctx, rfd, buf, 16, 4096) == 0);
+    /* Distinct VFS paths must have distinct non-zero st_ino (SQLite findInodeInfo). */
+    int fd2 = rbt_posix_open(&ctx, "/work/sub/other.txt", RBT_O_RDWR | RBT_O_CREAT, 0644);
+    assert(fd2 >= 0);
+    rbt_stat_t st1, st2;
+    assert(rbt_posix_fstat(&ctx, rfd, &st1) == 0 && st1.st_ino != 0ULL);
+    assert(rbt_posix_fstat(&ctx, fd2, &st2) == 0 && st2.st_ino != 0ULL);
+    assert(st1.st_ino != st2.st_ino);
+    assert(rbt_posix_close(&ctx, fd2) == 0);
+    assert(rbt_posix_unlink(&ctx, "/work/sub/other.txt") == 0);
     assert(rbt_posix_close(&ctx, rfd) == 0);
     assert(rbt_posix_close(&ctx, dfd) == 0);
 

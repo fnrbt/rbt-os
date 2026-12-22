@@ -1241,6 +1241,28 @@ static int64_t read_at(rbt_posix_ctx_t *ctx, rbt_ofd_t *ofd, void *buf, size_t c
             if (!ofd->mount->u.vfs.read) return set_err64(ctx, ENOSYS);
             n = ofd->mount->u.vfs.read(ofd->mount->ops_user, ofd->mount->cap_handle,
                                        ofd->backing_handle, (uint64_t)offset, buf, count);
+            if (n == -EINVAL && offset > 0) {
+                /* os/pal_probe.fs:sysVfsRead returns -RBT_EINVAL when offset > file_size.
+                 * POSIX read()/pread() must report 0 (EOF) at or past EOF. */
+                rbt_stat_t st;
+                memset(&st, 0, sizeof(st));
+                int src = -1;
+                if (ofd->mount->u.vfs.fstat) {
+                    src = ofd->mount->u.vfs.fstat(ofd->mount->ops_user,
+                                                  ofd->mount->cap_handle,
+                                                  ofd->backing_handle, &st);
+                } else if (ofd->mount->u.vfs.stat) {
+                    size_t plen = ofd->mount->path_len;
+                    const char *rel = (plen == 1) ? ofd->path + 1 :
+                                      (strlen(ofd->path) == plen ? "" : ofd->path + plen + 1);
+                    src = ofd->mount->u.vfs.stat(ofd->mount->ops_user,
+                                                 ofd->mount->cap_handle, rel, &st);
+                }
+                if (src == 0 && st.st_size >= 0 && (uint64_t)offset >= (uint64_t)st.st_size) {
+                    n = 0;
+                    break;
+                }
+            }
             if (n < 0) return set_err64(ctx, (int)(-n));
             break;
         default:

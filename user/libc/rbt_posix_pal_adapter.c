@@ -432,6 +432,19 @@ static int64_t pal_vfs_op_write(void *user, uint64_t vfs_cap, int64_t handle,
     return (int64_t)done;
 }
 
+static uint64_t pal_vfs_path_ino(uint64_t vfs_cap, const char *rel_path, size_t rel_len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < 8U; i++) {
+        h ^= (vfs_cap >> (i * 8U)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    for (size_t i = 0; i < rel_len; i++) {
+        h ^= (uint64_t)(unsigned char)rel_path[i];
+        h *= 1099511628211ULL;
+    }
+    return h != 0ULL ? h : 1ULL;
+}
+
 static int pal_vfs_op_stat(void *user, uint64_t vfs_cap, const char *rel_path,
                            rbt_stat_t *out_stat) {
     rbt_pal_vfs_adapter_t *ad = (rbt_pal_vfs_adapter_t *)user;
@@ -445,6 +458,7 @@ static int pal_vfs_op_stat(void *user, uint64_t vfs_cap, const char *rel_path,
         return pal_neg_err(ad->pal);
     }
     fill_stat_from_pal(&raw, out_stat);
+    out_stat->st_ino = pal_vfs_path_ino(vfs_cap, rel_path, rel_len);
     return 0;
 }
 

@@ -107,6 +107,9 @@
 #define RBT_NR_READLINK           89L
 #define RBT_NR_CHMOD              90L
 #define RBT_NR_FCHMOD             91L
+#define RBT_NR_CHOWN              92L
+#define RBT_NR_FCHOWN             93L
+#define RBT_NR_LCHOWN             94L
 #define RBT_NR_UMASK              95L
 #define RBT_NR_GETTIMEOFDAY       96L
 #define RBT_NR_GETRLIMIT          97L
@@ -143,6 +146,7 @@
 #define RBT_NR_TGKILL             234L
 #define RBT_NR_OPENAT             257L
 #define RBT_NR_MKDIRAT            258L
+#define RBT_NR_FCHOWNAT           260L
 #define RBT_NR_NEWFSTATAT         262L
 #define RBT_NR_UNLINKAT           263L
 #define RBT_NR_RENAMEAT           264L
@@ -1510,16 +1514,21 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
     case RBT_NR_CHMOD:
     case RBT_NR_FCHMOD:
     case RBT_NR_FCHMODAT:
+    case RBT_NR_CHOWN:
+    case RBT_NR_FCHOWN:
+    case RBT_NR_LCHOWN:
+    case RBT_NR_FCHOWNAT:
         if (posix == NULL) return -EACCES;
         {
             rbt_stat_t st;
-            if (n == RBT_NR_FCHMOD) {
+            if (n == RBT_NR_FCHMOD || n == RBT_NR_FCHOWN) {
                 if (rbt_posix_fstat(posix, (int)a1, &st) != 0) {
                     return posix_fail(posix);
                 }
             } else {
-                long dfd = (n == RBT_NR_CHMOD) ? -100L : a1;
-                const char *path = (const char *)(uintptr_t)((n == RBT_NR_CHMOD) ? a1 : a2);
+                long dfd = (n == RBT_NR_CHMOD || n == RBT_NR_CHOWN || n == RBT_NR_LCHOWN) ? -100L : a1;
+                const char *path = (const char *)(uintptr_t)((n == RBT_NR_CHMOD || n == RBT_NR_CHOWN || n == RBT_NR_LCHOWN) ? a1 : a2);
+                if (path == NULL) return -EFAULT;
                 char abs_path[RBT_POSIX_PATH_MAX];
                 int rc = resolve_abs_path(posix, dfd, path, abs_path, NULL);
                 if (rc != 0) return rc;
@@ -1527,7 +1536,7 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
                     return posix_fail(posix);
                 }
             }
-            return 0L; /* Capability handles govern VFS permissions */
+            return 0L; /* Capability handles govern VFS permissions/ownership */
         }
 
     case RBT_NR_UMASK:

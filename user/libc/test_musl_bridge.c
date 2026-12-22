@@ -460,6 +460,12 @@ static void test_bound_fs_io_mux(rbt_posix_ctx_t *posix, mock_pal_state_t *mp) {
     assert(sc(74, fd, 0, 0, 0, 0, 0) == 0);                 /* fsync */
     assert(sc(75, fd, 0, 0, 0, 0, 0) == 0);                 /* fdatasync */
     assert(sc(91, fd, 0600, 0, 0, 0, 0) == 0);              /* fchmod */
+    assert(sc(93, fd, 1000, 1000, 0, 0, 0) == 0);           /* fchown */
+    assert(sc(93, 999, 1000, 1000, 0, 0, 0) == -EBADF);     /* fchown bad fd */
+    assert(sc(92, (long)"/tmp/sub/data.txt", 1000, 1000, 0, 0, 0) == 0); /* chown */
+    assert(sc(92, (long)"/tmp/sub/missing", 1000, 1000, 0, 0, 0) == -ENOENT);
+    assert(sc(260, -100, (long)"/tmp/sub/data.txt", 1000, 1000, 0, 0) == 0); /* fchownat */
+    assert(sc(260, -100, (long)"/tmp/sub/missing", 1000, 1000, 0, 0) == -ENOENT);
     assert(sc(21, (long)"/tmp/sub/data.txt", 2, 0, 0, 0, 0) == 0); /* access W_OK */
     assert(sc(332, -100, (long)"/tmp/sub/data.txt", 0, 0, 0, 0) == -ENOSYS); /* statx */
     assert(sc(89, (long)"/tmp/sub/data.txt", (long)pr, 4, 0, 0, 0) == -EINVAL); /* readlink */
