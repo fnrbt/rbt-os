@@ -323,7 +323,8 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         r.Plain(Sdma0.SDMA0_F32_CNTL, 1u)                    // halted until the driver starts it
         r.OnWrite(Sdma0.SDMA0_F32_CNTL, fun a v -> r.[a] <- v; if v &&& 1u = 0u then runner.Kick())
         r.OnRead(Sdma0.SDMA0_STATUS_REG, fun _ ->
-            let idle = ib.IsNone && rptr = wptr % (max 4UL (rbSizeBytes ()))
+            let size = max 4UL (rbSizeBytes ())
+            let idle = ib.IsNone && rptr % size = wptr % size
             if idle then 0x46DEE567u else 0x46DEE566u)       // reset value of an idle SDMA (IDLE bit0)
         r.OnWrite(Sdma0.SDMA0_UCODE_DATA, fun a v -> r.[a] <- v; fw.Load())
         r.OnWrite(Sdma0.SDMA0_GFX_RB_BASE, fun a v -> r.[a] <- v; rptr <- 0UL)
