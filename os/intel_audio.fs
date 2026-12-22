@@ -216,29 +216,48 @@ let private adInitOnce (a: DisplayAudio) =
                 intelWr (regAudTsCdclkN * 1<regoff>) (mdCdclk * 60 / 24000)
                 intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
 
+// On pwSkl (Gen9), pipe A lives in PW_1 while AUD_* registers live in PW_2.
+// Ensure PW_2 is powered before touching AUD_* when pipe A drives an
+// audio-capable sink while pipes B/C are off. Does not bump a.PowerRefs
+// (that tracks HDA component get_power/put_power separately).
+let private adEnsurePowerWellForPipe (p: int) =
+    let wells = (mdI ()).PowerWells
+    if IntelScanout.audioNeedsPowerWell wells p then
+        let idx = IntelScanout.audioPowerWellIdx wells
+        let ok = mdWellOn regPwrCtl idx
+        let f = if ok = 1 then mdWaitFusePg (idx + 1) else 0
+        if ok = 1 && f = 1 then 1
+        else
+            putS "[AUDIO] power well unavailable for pipe "
+            putc (65 + p)
+            nl ()
+            0
+    else 1
+
 // hsw_audio_codec_enable + intel_audio_codec_enable for output slot s on
 // pipe/transcoder p.  clk = pixel clock (kHz).
 let mdAudioOn (a: DisplayAudio) (s: int) (p: int) (clk: int) =
     let k = moKind.[s]
     if a.Wire.Send <> 0L<sendendpoint> && p >= 0 && p < (mdI ()).Pipes
        && (k = 1 || k = 2) && a.Slots.[p] < 0 && adSinkHasAudio s = 1 then
-        adInitOnce a
-        a.Clocks.[p] <- clk
-        a.Tmds.[p] <- moRate.[s]
-        mdRmw regAudPinEldCpVld 0 (audOutEn p)
-        adWaitVblank p
-        mdRmw regAudPinEldCpVld (audEldValid p) 0
-        adConfigUpdate a s p
-        adBuildEld a s p
-        a.Slots.[p] <- s
-        putS "[AUDIO] "
-        mdPutSlot s
-        putS " audio on, transcoder "
-        putc (65 + p)
-        putS ", "
-        putd a.EldLength.[p]
-        putS " bytes ELD\n"
-        adNotify a (moPort s)
+        if adEnsurePowerWellForPipe p = 1 then
+            adInitOnce a
+            a.Clocks.[p] <- clk
+            a.Tmds.[p] <- moRate.[s]
+            mdRmw regAudPinEldCpVld 0 (audOutEn p)
+            adWaitVblank p
+            mdRmw regAudPinEldCpVld (audEldValid p) 0
+            adConfigUpdate a s p
+            adBuildEld a s p
+            a.Slots.[p] <- s
+            putS "[AUDIO] "
+            mdPutSlot s
+            putS " audio on, transcoder "
+            putc (65 + p)
+            putS ", "
+            putd a.EldLength.[p]
+            putS " bytes ELD\n"
+            adNotify a (moPort s)
 
 // hsw_audio_codec_disable + intel_audio_codec_disable.
 let mdAudioOff (a: DisplayAudio) (s: int) =
