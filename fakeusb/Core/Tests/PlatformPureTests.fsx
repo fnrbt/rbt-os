@@ -336,9 +336,62 @@ let private xhciEpPostStopAction (stopCc: int) (epStateAfter: int) (disconnected
     elif stopCc = 19 && epStateAfter = 3 then 2
     else 0
 
+let private XHCI_CC_TIMEOUT = 0
+let private XHCI_CC_GONE = -1
+let private XSPEED_LOW = 2
+let private XSPEED_FULL = 1
+let private XSPEED_HIGH = 3
+let private XSPEED_SUPER = 4
+let private USB_DESC_HUB = 0x29
+let private CSW_SIG = 0x53425355
+
+let private xhciWaitResult (found: bool) (cc: int) (gone: bool) : int =
+    if found then cc
+    elif gone then XHCI_CC_GONE
+    else XHCI_CC_TIMEOUT
+
 let private xhciEpCmdStatus (cc: int) (disconnected: bool) : int =
-    if disconnected then USB_EGONE
+    if disconnected || cc = XHCI_CC_GONE then USB_EGONE
     else usbCcStatus cc
+
+let private xhciEp0MaxPacket (spd: int) =
+    if spd = XSPEED_LOW then 8
+    elif spd = XSPEED_FULL then 8
+    elif spd = XSPEED_HIGH then 64
+    elif spd = XSPEED_SUPER then 512
+    else 64
+
+let private xhciDciFromAddr (addr: int) : int =
+    (addr &&& 15) * 2 + ((addr >>> 7) &&& 1)
+
+let private xhciDescStepValid (pos: int) (len: int) (cfgLen: int) : bool =
+    pos >= 0 && len >= 2 && cfgLen >= 0 && pos <= cfgLen && len <= cfgLen - pos
+
+let private xhciEpDescValid (dci: int) (xferType: int) (packet: int) (addMask: int) (occupied: bool) (dropping: bool) : bool =
+    if dci < 2 || dci > 31 || xferType <= 0 || xferType > 3 || (packet <= 0 && xferType <> 1) then false
+    else
+        let flag = 1 <<< dci
+        (addMask &&& flag) = 0 && (not occupied || dropping)
+
+let private xhciSsEpCompValid (burst: int) (mult: int) (periodic: bool) (esit: int) (packet: int) : bool =
+    burst >= 0 && burst <= 15 && mult >= 0 && mult <= 2 &&
+    (not periodic || (packet > 0 && esit > 0 && esit <= packet * (burst + 1) * (mult + 1)))
+
+let private xhciFsEp0PacketValid (packet: int) : bool =
+    packet = 8 || packet = 16 || packet = 32 || packet = 64
+
+let private xhciHubDescValid (descType: int) (ports: int) (packet: int) (maxPorts: int) : bool =
+    descType = USB_DESC_HUB && ports > 0 && ports <= maxPorts && packet >= ports / 8 + 1
+
+let private xhciStringDescLenValid (len: int) (descType: int) (minLen: int) (maxLen: int) : bool =
+    descType = 3 && len >= minLen && len <= maxLen && (len &&& 1) = 0
+
+let private usbMscCswValid (cswCc: int) (sigVal: int) (cswTag: int) (expectedTag: int) (status: int) (dataCc: int) (residue: int) : bool =
+    cswCc = CC_SUCCESS && sigVal = CSW_SIG && cswTag = expectedTag && status >= 0 && status <= 1 &&
+    (status <> 0 || (dataCc = CC_SUCCESS && residue = 0))
+
+let private xhciMscCapacityValid (lastLba: int64) (blockSize: int) : bool =
+    lastLba >= 0L && lastLba < 4294967295L && blockSize >= 512 && blockSize <= 65536 && blockSize % 512 = 0
 
 // ---- Verbatim pure helpers from os/bt_usb.fs ----
 let private btHciEventLen (paramLen: int) : int =
@@ -371,6 +424,62 @@ let private btL2capSigAdvance (pos: int) (sigLen: int) (totalLen: int) : int =
 
 let private btVoiceFrameValid (payloadLen: int) (maxVoiceBytes: int) : bool =
     payloadLen >= 0 && payloadLen <= maxVoiceBytes
+
+let private btIntelTlvAdvance (pos: int) (size: int) (total: int) : int =
+    if pos < 1 || size < 0 || total < 2 || pos > total - 2 then -1
+    elif size > total - (pos + 2) then -1
+    else pos + 2 + size
+
+let private btIntelVersionResult (valid: bool) (pos: int) (total: int) (cnvi: int) (cnvr: int) (mode: int) (secure: int) : int =
+    if not valid || pos <> total then USB_EPROTO
+    elif (cnvi &&& 0x0FFF) <> 0x0400 || (cnvr &&& 0x0FFF) <> 0x0410 then -95
+    elif mode = 3 || (mode = 1 && secure = 0) then mode
+    else -95
+
+let private btIntelImageHeaderValid (size: int) (rsaType: int) (ecdsaVer: int) (ecdsaType: int) : bool =
+    size > 964 && rsaType = 0x00010000 && ecdsaVer = 6 && ecdsaType = 0x00020000
+
+let private btIntelImageCmdLen (pos: int) (head: int) (paramLen: int) (size: int) : int =
+    if pos < 964 || head < 964 || head > pos || pos >= size || size - pos < 3 then -1
+    elif paramLen < 0 || paramLen > 255 then -1
+    else
+        let len = 3 + paramLen
+        if len > size - pos || pos - head > 252 - len then -1
+        else len
+
+let private btIntelDdcEntryLen (lenByte: int) (pos: int) (size: int) : int =
+    if pos < 0 || pos >= size || lenByte < 0 || lenByte > 255 then -1
+    else
+        let n = 1 + lenByte
+        if n < 3 || n > 255 || n > size - pos then -1
+        else n
+
+let private btMtkWmtExpectedLen (op: int) : int =
+    if op = 6 then 9 else 7
+
+let private btMtkWmtReplyStatus (op: int) (n: int) (evt: int) (evtLen: int) (wmtFlag: int) (wmtOp: int) (wmtLen: int) (b6: int) (b7: int) (b8: int) : int =
+    let expected = btMtkWmtExpectedLen op
+    if n = 0 then USB_ETIMEDOUT
+    elif n < 0 then n
+    elif n <> expected || evt <> 0xE4 || wmtFlag <> 2 || wmtOp <> op || evtLen <> n - 2 || wmtLen <> n - 6 then USB_EPROTO
+    elif op = 6 then
+        if b7 = 4 && b8 = 4 then 0 else USB_EPROTO
+    else b6
+
+let private btMtkImageSectionsValid (size: int) (sections: int) : bool =
+    size >= 96 && sections > 0 && sections <= (size - 96) / 64
+
+let private btMtkImageSectionValid (size: int) (sections: int) (off: int) (count: int) : bool =
+    if not (btMtkImageSectionsValid size sections) || count < 0 then false
+    elif count = 0 then true
+    else
+        let dataStart = 96 + sections * 64
+        off >= dataStart && off <= size && count <= size - off
+
+let private btMtkImageChunkFlag (pos: int) (chunkLen: int) (count: int) : int =
+    if pos = 0 then 1
+    elif chunkLen = count - pos then 3
+    else 2
 
 // ---- Test harness ----
 let mutable private passed = 0
@@ -809,13 +918,17 @@ check "source sync: xhciTdSize" (containsBlock "os/xhci.fs" """let xhciTdSize (t
 
 let xhciText = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
 check "xhciControlXfer guards TRB_STOP_EP and TRB_SET_TR_DEQUEUE disconnect" (
-    xhciText.Contains("if isOnes32 (regRd32 hc.xhciOpBase 4<regoff>) then\n            let mutable dev = xhciDevice hc slot") &&
+    xhciText.Contains("if cc = XHCI_CC_GONE then") &&
+    xhciText.Contains("if stopped = XHCI_CC_GONE || xhciDisconnected hc then") &&
+    xhciText.Contains("if reset = XHCI_CC_GONE || xhciDisconnected hc then") &&
     xhciText.Contains("controller disconnected during control stop") &&
     xhciText.Contains("controller disconnected during control dequeue update"))
 
 check "usbMscBulk guards TRB_STOP_EP disconnect" (
     xhciText.Contains("controller disconnected during storage timeout cleanup") &&
-    xhciText.Contains("controller disconnected during storage stop"))
+    xhciText.Contains("controller disconnected during storage stop") &&
+    xhciText.Contains("if stopped = XHCI_CC_GONE then") &&
+    xhciText.Contains("if cc = XHCI_CC_GONE then USB_EGONE else -1"))
 
 check "source sync: usbCcStatus" (containsBlock "os/xhci.fs" """let usbCcStatus (cc: int) =
     if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
@@ -1003,6 +1116,9 @@ check "ahciPrdDbc: even 1..4 MiB sets (bytes-1)|IOC, invalid returns -1" (
     ahciPrdDbc 512 = (511 ||| (1 <<< 31)) &&
     ahciPrdDbc 2 = (1 ||| (1 <<< 31)) &&
     ahciPrdDbc 0x400000 = (0x3FFFFF ||| (1 <<< 31)) &&
+    ahciPrdDbc 512 <> -1 &&
+    ahciPrdDbc 2 <> -1 &&
+    ahciPrdDbc 0x400000 <> -1 &&
     ahciPrdDbc 0 = -1 &&
     ahciPrdDbc -512 = -1 &&
     ahciPrdDbc 511 = -1 &&
@@ -1273,15 +1389,15 @@ check "source sync: xhciEpPostStopAction" (containsBlock "os/xhci.fs" """let xhc
     else 0""")
 
 check "source sync: xhciEpCmdStatus" (containsBlock "os/xhci.fs" """let xhciEpCmdStatus (cc: int) (disconnected: bool) : int =
-    if disconnected then USB_EGONE
+    if disconnected || cc = XHCI_CC_GONE then USB_EGONE
     else usbCcStatus cc""")
 
 let xhciTextW9 = File.ReadAllText(Path.Combine(repoRoot, "os/xhci.fs")).Replace("\r\n", "\n")
 check "xhci.fs guards usbClsSetDequeue/ResetEp/EpReady/Stop/HubService on disconnect" (
-    xhciTextW9.Contains("if xhciDisconnected hc || not (dmaBufValid ring) then") &&
+    xhciTextW9.Contains("if disconnected || not (dmaBufValid ring) then") &&
     xhciTextW9.Contains("let action = xhciEpReadyAction ep.epState needsDequeue (xhciDisconnected hc)") &&
     xhciTextW9.Contains("let action = xhciEpStopAction ep.epState (xhciDisconnected hc)") &&
-    xhciTextW9.Contains("let next = xhciEpPostStopAction stopped ep.epState (xhciDisconnected hc)") &&
+    xhciTextW9.Contains("let next = xhciEpPostStopAction stopped ep.epState (stopped = XHCI_CC_GONE || xhciDisconnected hc)") &&
     xhciTextW9.Contains("usbClsDone m (xhciEpCmdStatus cc gone)") &&
     xhciTextW9.Contains("if xhciDisconnected hc then dev.failed <- 1"))
 
@@ -1436,6 +1552,280 @@ check "btVoiceFrameValid: 0..48 valid, >48 or negative rejected" (
     not (btVoiceFrameValid 49 48) &&
     not (btVoiceFrameValid 255 48) &&
     not (btVoiceFrameValid -1 48))
+
+// ---- Wave 10: BT firmware / TLV / WMT / DDC source sync ----
+check "source sync: btIntelTlvAdvance" (containsBlock "os/bt_usb.fs" """let btIntelTlvAdvance (pos: int) (size: int) (total: int) : int =
+    if pos < 1 || size < 0 || total < 2 || pos > total - 2 then -1
+    elif size > total - (pos + 2) then -1
+    else pos + 2 + size""")
+
+check "source sync: btIntelVersionResult" (containsBlock "os/bt_usb.fs" """let btIntelVersionResult (valid: bool) (pos: int) (total: int) (cnvi: int) (cnvr: int) (mode: int) (secure: int) : int =
+    if not valid || pos <> total then USB_EPROTO
+    elif (cnvi &&& 0x0FFF) <> 0x0400 || (cnvr &&& 0x0FFF) <> 0x0410 then -95
+    elif mode = 3 || (mode = 1 && secure = 0) then mode
+    else -95""")
+
+check "source sync: btIntelImageHeaderValid" (containsBlock "os/bt_usb.fs" """let btIntelImageHeaderValid (size: int) (rsaType: int) (ecdsaVer: int) (ecdsaType: int) : bool =
+    size > 964 && rsaType = 0x00010000 && ecdsaVer = 6 && ecdsaType = 0x00020000""")
+
+check "source sync: btIntelImageCmdLen" (containsBlock "os/bt_usb.fs" """let btIntelImageCmdLen (pos: int) (head: int) (paramLen: int) (size: int) : int =
+    if pos < 964 || head < 964 || head > pos || pos >= size || size - pos < 3 then -1
+    elif paramLen < 0 || paramLen > 255 then -1
+    else
+        let len = 3 + paramLen
+        if len > size - pos || pos - head > 252 - len then -1
+        else len""")
+
+check "source sync: btIntelDdcEntryLen" (containsBlock "os/bt_usb.fs" """let btIntelDdcEntryLen (lenByte: int) (pos: int) (size: int) : int =
+    if pos < 0 || pos >= size || lenByte < 0 || lenByte > 255 then -1
+    else
+        let n = 1 + lenByte
+        if n < 3 || n > 255 || n > size - pos then -1
+        else n""")
+
+check "source sync: btMtkWmtExpectedLen" (containsBlock "os/bt_usb.fs" """let btMtkWmtExpectedLen (op: int) : int =
+    if op = 6 then 9 else 7""")
+
+check "source sync: btMtkWmtReplyStatus" (containsBlock "os/bt_usb.fs" """let btMtkWmtReplyStatus (op: int) (n: int) (evt: int) (evtLen: int) (wmtFlag: int) (wmtOp: int) (wmtLen: int) (b6: int) (b7: int) (b8: int) : int =
+    let expected = btMtkWmtExpectedLen op
+    if n = 0 then USB_ETIMEDOUT
+    elif n < 0 then n
+    elif n <> expected || evt <> 0xE4 || wmtFlag <> 2 || wmtOp <> op || evtLen <> n - 2 || wmtLen <> n - 6 then USB_EPROTO
+    elif op = 6 then
+        if b7 = 4 && b8 = 4 then 0 else USB_EPROTO
+    else b6""")
+
+check "source sync: btMtkImageSectionsValid" (containsBlock "os/bt_usb.fs" """let btMtkImageSectionsValid (size: int) (sections: int) : bool =
+    size >= 96 && sections > 0 && sections <= (size - 96) / 64""")
+
+check "source sync: btMtkImageSectionValid" (containsBlock "os/bt_usb.fs" """let btMtkImageSectionValid (size: int) (sections: int) (off: int) (count: int) : bool =
+    if not (btMtkImageSectionsValid size sections) || count < 0 then false
+    elif count = 0 then true
+    else
+        let dataStart = 96 + sections * 64
+        off >= dataStart && off <= size && count <= size - off""")
+
+check "source sync: btMtkImageChunkFlag" (containsBlock "os/bt_usb.fs" """let btMtkImageChunkFlag (pos: int) (chunkLen: int) (count: int) : int =
+    if pos = 0 then 1
+    elif chunkLen = count - pos then 3
+    else 2""")
+
+// ---- Wave 10: xHCI disconnect + descriptor / endpoint / MSC source sync ----
+check "source sync: xhciWaitResult" (containsBlock "os/xhci.fs" """let xhciWaitResult (found: bool) (cc: int) (gone: bool) : int =
+    if found then cc
+    elif gone then XHCI_CC_GONE
+    else XHCI_CC_TIMEOUT""")
+
+check "source sync: xhciEp0MaxPacket" (containsBlock "os/xhci.fs" """let xhciEp0MaxPacket (spd: int) =
+    if spd = XSPEED_LOW then 8
+    elif spd = XSPEED_FULL then 8
+    elif spd = XSPEED_HIGH then 64
+    elif spd = XSPEED_SUPER then 512
+    else 64""")
+
+check "source sync: xhciDciFromAddr" (containsBlock "os/xhci.fs" """let xhciDciFromAddr (addr: int) : int =
+    (addr &&& 15) * 2 + ((addr >>> 7) &&& 1)""")
+
+check "source sync: xhciDescStepValid" (containsBlock "os/xhci.fs" """let xhciDescStepValid (pos: int) (len: int) (cfgLen: int) : bool =
+    pos >= 0 && len >= 2 && cfgLen >= 0 && pos <= cfgLen && len <= cfgLen - pos""")
+
+check "source sync: xhciEpDescValid" (containsBlock "os/xhci.fs" """let xhciEpDescValid (dci: int) (xferType: int) (packet: int) (addMask: int) (occupied: bool) (dropping: bool) : bool =
+    if dci < 2 || dci > 31 || xferType <= 0 || xferType > 3 || (packet <= 0 && xferType <> 1) then false
+    else
+        let flag = 1 <<< dci
+        (addMask &&& flag) = 0 && (not occupied || dropping)""")
+
+check "source sync: xhciSsEpCompValid" (containsBlock "os/xhci.fs" """let xhciSsEpCompValid (burst: int) (mult: int) (periodic: bool) (esit: int) (packet: int) : bool =
+    burst >= 0 && burst <= 15 && mult >= 0 && mult <= 2 &&
+    (not periodic || (packet > 0 && esit > 0 && esit <= packet * (burst + 1) * (mult + 1)))""")
+
+check "source sync: xhciFsEp0PacketValid" (containsBlock "os/xhci.fs" """let xhciFsEp0PacketValid (packet: int) : bool =
+    packet = 8 || packet = 16 || packet = 32 || packet = 64""")
+
+check "source sync: xhciHubDescValid" (containsBlock "os/xhci.fs" """let xhciHubDescValid (descType: int) (ports: int) (packet: int) (maxPorts: int) : bool =
+    descType = USB_DESC_HUB && ports > 0 && ports <= maxPorts && packet >= ports / 8 + 1""")
+
+check "source sync: xhciStringDescLenValid" (containsBlock "os/xhci.fs" """let xhciStringDescLenValid (len: int) (descType: int) (minLen: int) (maxLen: int) : bool =
+    descType = 3 && len >= minLen && len <= maxLen && (len &&& 1) = 0""")
+
+check "source sync: usbMscCswValid" (containsBlock "os/xhci.fs" """let usbMscCswValid (cswCc: int) (sigVal: int) (cswTag: int) (expectedTag: int) (status: int) (dataCc: int) (residue: int) : bool =
+    cswCc = CC_SUCCESS && sigVal = CSW_SIG && cswTag = expectedTag && status >= 0 && status <= 1 &&
+    (status <> 0 || (dataCc = CC_SUCCESS && residue = 0))""")
+
+check "source sync: xhciMscCapacityValid" (containsBlock "os/xhci.fs" """let xhciMscCapacityValid (lastLba: int64) (blockSize: int) : bool =
+    lastLba >= 0L && lastLba < 4294967295L && blockSize >= 512 && blockSize <= 65536 && blockSize % 512 = 0""")
+
+// ---- Wave 10: BT firmware / TLV / WMT / DDC edge cases ----
+check "btIntelTlvAdvance: valid, zero-len, truncated, negative, overflow-safe" (
+    btIntelTlvAdvance 1 4 7 = 7 &&
+    btIntelTlvAdvance 1 0 3 = 3 &&
+    btIntelTlvAdvance 1 5 7 = -1 &&
+    btIntelTlvAdvance 1 0 2 = -1 &&
+    btIntelTlvAdvance 0 0 4 = -1 &&
+    btIntelTlvAdvance 1 -1 8 = -1 &&
+    btIntelTlvAdvance 1 Int32.MaxValue 8 = -1 &&
+    btIntelTlvAdvance Int32.MaxValue 0 Int32.MaxValue = -1)
+
+check "btIntelVersionResult: valid boot/op, invalid TLV/pos, wrong cnvi/cnvr, secure boot" (
+    btIntelVersionResult true 10 10 0x00100400 0x00100410 3 -1 = 3 &&
+    btIntelVersionResult true 10 10 0x0400 0x0410 1 0 = 1 &&
+    btIntelVersionResult true 10 10 0x0400 0x0410 1 1 = -95 &&
+    btIntelVersionResult true 10 10 0x0400 0x0410 1 -1 = -95 &&
+    btIntelVersionResult true 10 10 0x0401 0x0410 3 0 = -95 &&
+    btIntelVersionResult true 10 10 0x0400 0x0411 3 0 = -95 &&
+    btIntelVersionResult false 10 10 0x0400 0x0410 3 0 = USB_EPROTO &&
+    btIntelVersionResult true 9 10 0x0400 0x0410 3 0 = USB_EPROTO &&
+    btIntelVersionResult true 1 0 0 0 0 -1 = USB_EPROTO)
+
+check "btIntelImageHeaderValid: exact RSA+ECDSA header and size > 964" (
+    btIntelImageHeaderValid 965 0x00010000 6 0x00020000 &&
+    not (btIntelImageHeaderValid 964 0x00010000 6 0x00020000) &&
+    not (btIntelImageHeaderValid 1024 0x00010001 6 0x00020000) &&
+    not (btIntelImageHeaderValid 1024 0x00010000 5 0x00020000) &&
+    not (btIntelImageHeaderValid 1024 0x00010000 6 0x00020001))
+
+check "btIntelImageCmdLen: valid fragment, 252B cap, truncation, bad indices" (
+    btIntelImageCmdLen 964 964 7 974 = 10 &&
+    btIntelImageCmdLen 964 964 249 1216 = 252 &&
+    btIntelImageCmdLen 964 964 250 1217 = -1 &&
+    btIntelImageCmdLen 1212 964 1 1220 = 4 &&
+    btIntelImageCmdLen 1212 964 2 1220 = -1 &&
+    btIntelImageCmdLen 964 964 7 973 = -1 &&
+    btIntelImageCmdLen 964 964 0 966 = -1 &&
+    btIntelImageCmdLen 963 963 0 970 = -1 &&
+    btIntelImageCmdLen 970 971 0 980 = -1 &&
+    btIntelImageCmdLen 964 964 -1 1000 = -1 &&
+    btIntelImageCmdLen 964 964 256 2000 = -1)
+
+check "btIntelDdcEntryLen: 3..255 valid, <3 or >255 or truncated rejected" (
+    btIntelDdcEntryLen 2 0 3 = 3 &&
+    btIntelDdcEntryLen 254 0 255 = 255 &&
+    btIntelDdcEntryLen 1 0 10 = -1 &&
+    btIntelDdcEntryLen 255 0 300 = -1 &&
+    btIntelDdcEntryLen 4 6 10 = -1 &&
+    btIntelDdcEntryLen 3 6 10 = 4 &&
+    btIntelDdcEntryLen 2 10 10 = -1 &&
+    btIntelDdcEntryLen -1 0 10 = -1)
+
+check "btMtkWmtExpectedLen & btMtkWmtReplyStatus: op 6 (9B), other ops (7B), errors" (
+    btMtkWmtExpectedLen 6 = 9 &&
+    btMtkWmtExpectedLen 1 = 7 &&
+    btMtkWmtReplyStatus 6 9 0xE4 7 2 6 3 0 4 4 = 0 &&
+    btMtkWmtReplyStatus 6 9 0xE4 7 2 6 3 0 4 0 = USB_EPROTO &&
+    btMtkWmtReplyStatus 6 7 0xE4 5 2 6 1 0 4 4 = USB_EPROTO &&
+    btMtkWmtReplyStatus 1 7 0xE4 5 2 1 1 0 0 0 = 0 &&
+    btMtkWmtReplyStatus 1 7 0xE4 5 2 1 1 2 0 0 = 2 &&
+    btMtkWmtReplyStatus 1 7 0xE3 5 2 1 1 0 0 0 = USB_EPROTO &&
+    btMtkWmtReplyStatus 1 7 0xE4 6 2 1 1 0 0 0 = USB_EPROTO &&
+    btMtkWmtReplyStatus 1 7 0xE4 5 1 1 1 0 0 0 = USB_EPROTO &&
+    btMtkWmtReplyStatus 1 7 0xE4 5 2 2 1 0 0 0 = USB_EPROTO &&
+    btMtkWmtReplyStatus 1 7 0xE4 5 2 1 2 0 0 0 = USB_EPROTO &&
+    btMtkWmtReplyStatus 1 0 0 0 0 0 0 0 0 0 = USB_ETIMEDOUT &&
+    btMtkWmtReplyStatus 1 USB_EGONE 0 0 0 0 0 0 0 0 = USB_EGONE)
+
+check "btMtkImageSectionsValid / SectionValid / ChunkFlag: bounds, overflow-safe, flags" (
+    btMtkImageSectionsValid 160 1 &&
+    not (btMtkImageSectionsValid 159 1) &&
+    not (btMtkImageSectionsValid 160 0) &&
+    not (btMtkImageSectionsValid 160 2) &&
+    btMtkImageSectionValid 300 2 224 76 &&
+    btMtkImageSectionValid 300 2 0 0 &&
+    not (btMtkImageSectionValid 300 2 223 1) &&
+    not (btMtkImageSectionValid 300 2 224 77) &&
+    not (btMtkImageSectionValid 300 2 224 -1) &&
+    not (btMtkImageSectionValid 300 2 224 Int32.MaxValue) &&
+    btMtkImageChunkFlag 0 250 600 = 1 &&
+    btMtkImageChunkFlag 250 250 600 = 2 &&
+    btMtkImageChunkFlag 500 100 600 = 3 &&
+    btMtkImageChunkFlag 0 100 100 = 1)
+
+// ---- Wave 10: xHCI disconnect propagation + descriptor / endpoint / MSC edge cases ----
+check "xhciWaitResult & xhciEpCmdStatus: distinct XHCI_CC_GONE vs timeout" (
+    xhciWaitResult true CC_SUCCESS false = CC_SUCCESS &&
+    xhciWaitResult false 0 true = XHCI_CC_GONE &&
+    xhciWaitResult false 0 false = XHCI_CC_TIMEOUT &&
+    xhciEpCmdStatus XHCI_CC_GONE false = USB_EGONE &&
+    xhciEpCmdStatus XHCI_CC_TIMEOUT false = USB_ETIMEDOUT &&
+    xhciEpCmdStatus XHCI_CC_TIMEOUT true = USB_EGONE)
+
+check "xhciEp0MaxPacket & xhciDciFromAddr: speed MPS and EP->DCI mapping" (
+    xhciEp0MaxPacket XSPEED_LOW = 8 &&
+    xhciEp0MaxPacket XSPEED_FULL = 8 &&
+    xhciEp0MaxPacket XSPEED_HIGH = 64 &&
+    xhciEp0MaxPacket XSPEED_SUPER = 512 &&
+    xhciEp0MaxPacket 0 = 64 &&
+    xhciDciFromAddr 0x01 = 2 &&
+    xhciDciFromAddr 0x81 = 3 &&
+    xhciDciFromAddr 0x8F = 31 &&
+    xhciDciFromAddr 0x181 = 3)
+
+check "xhciDescStepValid: exact fit, min len=2, overflow-safe" (
+    xhciDescStepValid 0 9 9 &&
+    xhciDescStepValid 9 7 16 &&
+    not (xhciDescStepValid 0 1 16) &&
+    not (xhciDescStepValid 0 0 16) &&
+    not (xhciDescStepValid 10 7 16) &&
+    not (xhciDescStepValid 8 Int32.MaxValue 16) &&
+    not (xhciDescStepValid -1 2 16))
+
+check "xhciEpDescValid: rejects control/invalid dci/duplicate/un-dropped occupied, allows zero-BW iso" (
+    xhciEpDescValid 2 2 512 0 false false &&
+    xhciEpDescValid 3 1 0 0 false false &&
+    not (xhciEpDescValid 3 2 0 0 false false) &&
+    not (xhciEpDescValid 1 2 512 0 false false) &&
+    not (xhciEpDescValid 32 2 512 0 false false) &&
+    not (xhciEpDescValid 2 0 512 0 false false) &&
+    not (xhciEpDescValid 2 4 512 0 false false) &&
+    not (xhciEpDescValid 2 2 512 (1 <<< 2) false false) &&
+    not (xhciEpDescValid 2 2 512 0 true false) &&
+    xhciEpDescValid 2 2 512 0 true true)
+
+check "xhciSsEpCompValid: burst 0..15, mult 0..2, periodic ESIT bound" (
+    xhciSsEpCompValid 0 0 false 0 1024 &&
+    xhciSsEpCompValid 15 2 true (1024 * 16 * 3) 1024 &&
+    not (xhciSsEpCompValid 16 0 false 0 1024) &&
+    not (xhciSsEpCompValid 0 3 true 1024 1024) &&
+    not (xhciSsEpCompValid 0 0 true 0 1024) &&
+    not (xhciSsEpCompValid 1 0 true 2049 1024) &&
+    not (xhciSsEpCompValid 0 0 true 1024 0))
+
+check "xhciFsEp0PacketValid, xhciHubDescValid, xhciStringDescLenValid" (
+    xhciFsEp0PacketValid 8 &&
+    xhciFsEp0PacketValid 16 &&
+    xhciFsEp0PacketValid 32 &&
+    xhciFsEp0PacketValid 64 &&
+    not (xhciFsEp0PacketValid 0) &&
+    not (xhciFsEp0PacketValid 12) &&
+    not (xhciFsEp0PacketValid 128) &&
+    xhciHubDescValid USB_DESC_HUB 4 1 127 &&
+    xhciHubDescValid USB_DESC_HUB 8 2 127 &&
+    not (xhciHubDescValid USB_DESC_HUB 8 1 127) &&
+    not (xhciHubDescValid USB_DESC_HUB 0 1 127) &&
+    not (xhciHubDescValid USB_DESC_HUB 128 17 127) &&
+    not (xhciHubDescValid 0x28 4 1 127) &&
+    xhciStringDescLenValid 4 3 4 254 &&
+    xhciStringDescLenValid 254 3 4 254 &&
+    not (xhciStringDescLenValid 5 3 4 254) &&
+    not (xhciStringDescLenValid 2 3 4 254) &&
+    not (xhciStringDescLenValid 256 3 4 254) &&
+    not (xhciStringDescLenValid 4 2 4 254))
+
+check "usbMscCswValid & xhciMscCapacityValid: signature/tag/status/residue/disconnect" (
+    usbMscCswValid CC_SUCCESS CSW_SIG 7 7 0 CC_SUCCESS 0 &&
+    usbMscCswValid CC_SUCCESS CSW_SIG 7 7 1 CC_SHORT_PACKET 512 &&
+    not (usbMscCswValid XHCI_CC_GONE CSW_SIG 7 7 0 CC_SUCCESS 0) &&
+    not (usbMscCswValid CC_SUCCESS -1 7 7 0 CC_SUCCESS 0) &&
+    not (usbMscCswValid CC_SUCCESS CSW_SIG 8 7 0 CC_SUCCESS 0) &&
+    not (usbMscCswValid CC_SUCCESS CSW_SIG 7 7 2 CC_SUCCESS 0) &&
+    not (usbMscCswValid CC_SUCCESS CSW_SIG 7 7 0 CC_SHORT_PACKET 0) &&
+    not (usbMscCswValid CC_SUCCESS CSW_SIG 7 7 0 CC_SUCCESS 1) &&
+    xhciMscCapacityValid 0L 512 &&
+    xhciMscCapacityValid 4294967294L 65536 &&
+    not (xhciMscCapacityValid 4294967295L 512) &&
+    not (xhciMscCapacityValid -1L 512) &&
+    not (xhciMscCapacityValid 100L 256) &&
+    not (xhciMscCapacityValid 100L 1000) &&
+    not (xhciMscCapacityValid 100L 131072))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
