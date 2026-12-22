@@ -116,6 +116,57 @@ Wave 1 adds Linux-v7.0-grounded register definitions and stubs in
   and `PPSMC_Result_UnknownCmd` (`0xFE`) for unknown commands. The returned
   SMU version (`0x00410000`) is a synthetic placeholder, not a firmware capture.
 
+Wave 2 extends `fakeamd/Core/Navi22.fs` while keeping the default 3-arg
+`Navi22` constructor cold (`C2PMSG_81 = 0`, BAR 2 doorbells rejected, no PSP
+or SDMA execution) so `aperture`, `discovery` and `rom` remain unchanged:
+- **Sparse/backed VRAM abstraction** (`INavi22Memory`, `SparseNavi22Memory`,
+  `Navi22.AttachMemory`): wraps both QEMU's 12 GiB LMEM pointer (`AttachLmem`)
+  and lazy 4 KiB page-backed sparse memory for deterministic unit testing
+  without allocating 12 GiB. Indirect `MM_INDEX`/`MM_INDEX_HI`/`MM_DATA` reads
+  and writes, discovery publication at VRAM top minus 64 KiB, and page-table
+  walks share the same bounds-checked interface.
+- **GFXHUB v2.1 multi-level walk** (`gc_10_3_0_sh_mask.h`, `gfxhub_v2_1.c`):
+  `TranslateVmid0` decodes `GCVM_CONTEXT0_CNTL.PAGE_TABLE_DEPTH` (bits `[2:1]`)
+  and `PAGE_TABLE_BLOCK_SIZE` (bits `[6:3]`). Depth 0 keeps flat 1-level GART;
+  depths 1..3 walk `PDB(depth-1)..PDB0 -> PTB` (`depth = 3` is a 4-level
+  48-bit walk with `ptbBits = 9 + blockSize`), honoring `AMDGPU_PDE_PTE`
+  (bit 54) huge-page leaves at `PDB0`/`PDB1` (2 MiB / 1 GiB) and PDE base mask
+  `0x0000FFFFFFFFFFC0`. Internal callers pass `write = true` on stores so
+  `GCVM_L2_PROTECTION_FAULT_STATUS` sets `RW` (bit 18) alongside
+  `MAPPING_ERROR` (bit 8) and the faulting GFN.
+- **Opt-in PSP v11 GPCOM ring execution** (`psp_v11_0.c`, `psp_gfx_if.h`,
+  `amdgpu_psp.c`): writing `MP0_C2PMSG_67` (dword wptr) drains 64-byte
+  `struct psp_gfx_rb_frame` entries (`cmd_buf_addr_{lo,hi}` at `+0/+4`,
+  `cmd_buf_size` at `+8`, `fence_addr_{lo,hi}` at `+12/+16`, `fence_value` at
+  `+20`) with ring wrap-around. Requires a 64-byte-aligned ring `>= 64` bytes
+  and `cmd_buf.buf_size >= 960`. Executes `GFX_CMD_ID_SETUP_TMR` (`5`),
+  `GFX_CMD_ID_LOAD_IP_FW` (`6`), and `GFX_CMD_ID_DESTROY_TMR` (`7`) with
+  command union at `+28` and writes the 96-byte `struct psp_gfx_resp` at
+  `+864` before writing the completion fence. `LOAD_IP_FW` copies the image
+  into the 4 KiB-aligned TMR bump allocator, returns `fw_addr_{lo,hi}`, and
+  marks `SDMA0`/`SDMA1` (`GFX_FW_TYPE_SDMA0 = 9`, `GFX_FW_TYPE_SDMA1 = 10`)
+  firmware loaded. Misaligned/undersized TMR returns `0xFFFF0003`, out-of-TMR
+  or failed copy returns `0xFFFF0005`, and unsupported `cmd_id` returns
+  `0xFFFF0002` with failure counts tracked. PSP ring/TMR accesses translate
+  without latching GFXHUB faults (real PSP traverses MP0/MMHUB, not GFXHUB).
+- **Opt-in SDMA v5.2 packet/doorbell engine** (`sdma_v5_2.c`,
+  `navi10_sdma_pkt_open.h`): per-instance state for SDMA 0/1 with BAR 2
+  64-bit doorbell routing (`SDMA0_GFX_DOORBELL` bit 28 enable and
+  `SDMA0_GFX_DOORBELL_OFFSET` dword offset), `SDMA0_GFX_RB_CNTL` size/enable/
+  `RPTR_WRITEBACK_ENABLE` (bit 12), `F32_CNTL` halt gate, firmware gate
+  (direct `SDMA{0,1}_UCODE_DATA` or PSP `LOAD_IP_FW`), dynamic
+  `SDMA0_STATUS_REG` bit 0 (`IDLE`), and `RPTR` byte writeback. All ring, IB,
+  writeback and payload addresses are translated page-by-page through
+  `Navi22.TranslateVmid0` (handling cross-page transfers over non-contiguous
+  physical pages and latching GFXHUB faults with RW direction). Supports
+  `NOP` (`0`), `COPY_LINEAR`/broadcast (`1/0`), `WRITE_LINEAR` (`2`),
+  `INDIRECT` (`4`, with IB block/resume and VMID 0 enforcement), `FENCE` (`5`),
+  `TRAP` (`6`, raising vector 0 when `SDMA0_CNTL.TRAP_ENABLE` is set),
+  `POLL_REGMEM` (`8`, reusing `Cmp.test`, mem-poll safe for HDP-flush bit),
+  and `CONST_FILL` (`11/0`). Non-zero `RB_VMID` / IB VMID are rejected rather
+  than aliasing to VMID 0. Ring wrap-around and bounded execution loops are
+  enforced; `PollSdma(inst)` resumes a blocked `POLL_REGMEM`.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |
