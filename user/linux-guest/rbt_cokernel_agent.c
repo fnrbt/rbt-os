@@ -1098,8 +1098,8 @@ int rbt_ck_parse_progress_chunk(const char *chunk, size_t len,
             continue;
         }
         i++;
-        if (c < 0x20u || c >= 0x7Fu) {
-            /* Strip non-ASCII UTF-8 bar glyphs / control bytes; fold to single space */
+        if (c < 0x20u || c >= 0x7Fu || c == (unsigned char)'?') {
+            /* Strip non-ASCII UTF-8 bar glyphs / GLib LC_ALL=C '?' / control bytes */
             if (!prev_space && llen + 1u < sizeof(line)) {
                 line[llen++] = ' ';
                 prev_space = true;
@@ -1199,6 +1199,8 @@ static int rbt_ck_start_async_install(const char *const argv_in[RBT_CK_MAX_ARGV]
         }
         (void)setenv("TERM", "dumb", 1);
         (void)setenv("COLUMNS", "120", 1);
+        (void)setenv("LC_ALL", "C.UTF-8", 1);
+        (void)setenv("LANG", "C.UTF-8", 1);
         execvp(exec_argv[0], exec_argv);
         _exit(127);
     }
@@ -1325,6 +1327,10 @@ static int rbt_ck_spawn_detached(const char *const argv_in[RBT_CK_MAX_ARGV],
     flatpak_argv[fa++] = (char *)"--env=GSK_RENDERER=cairo";
     flatpak_argv[fa++] = (char *)"--env=LIBGL_ALWAYS_SOFTWARE=1";
     flatpak_argv[fa++] = (char *)"--env=GSETTINGS_BACKEND=memory";
+    flatpak_argv[fa++] = (char *)"--env=LANG=C.UTF-8";
+    flatpak_argv[fa++] = (char *)"--env=LC_ALL=C.UTF-8";
+    flatpak_argv[fa++] = (char *)"--env=GTK_USE_PORTAL=0";
+    flatpak_argv[fa++] = (char *)"--env=ADW_DISABLE_PORTAL=1";
     flatpak_argv[fa++] = (char *)argv_in[2];
     if (strcmp(argv_in[2], "org.gimp.GIMP") == 0) {
         flatpak_argv[fa++] = (char *)"--no-splash";
