@@ -1,6 +1,6 @@
 # Erlang / BEAM on `rbt-os`
 
-Design and Wave 1–19 implementation note for running Erlang/BEAM bytecode as an untrusted, capability-scoped ring-3 actor VM over [`UmSandbox`](../os/um_sandbox.fs) and the [`user/dotnet-pal/rbt_pal.h`](../user/dotnet-pal/rbt_pal.h) syscall ABI (`0x1001..0x1013`).
+Design and Wave 1–20 implementation note for running Erlang/BEAM bytecode as an untrusted, capability-scoped ring-3 actor VM over [`UmSandbox`](../os/um_sandbox.fs) and the [`user/dotnet-pal/rbt_pal.h`](../user/dotnet-pal/rbt_pal.h) syscall ABI (`0x1001..0x1013`).
 
 ## Why BEAM Fits `rbt-os`
 
@@ -231,9 +231,21 @@ Extended `user/beam/beam.h` (`a_sort`, `a_usort`, `beam_term_cmp`) and `user/bea
   - New fixture `w19_sort` (`test_w19_sort` in `beam_host_test.c`, Test 26 `main/0` returning `{ok, 1919}` in `beam_guest.c`): empty/singleton, 61-bit extremes, duplicates, non-tail `bif1`, atoms/binaries, maps (keys-before-values + nested map keys), full cross-type ordering (`monitor(process, self())` ref, fun, pid, tuple, map, nil, list, binary), improper-list elements inside proper outer list, direct `proc->heap_top` zero-alloc checks (`sort/usort` on `[]` and `[77]`), tight-heap `usort` dedup (200 duplicates → `[7]` under 3-page cap), `grow_main` (`grow peak=4p`, `heap_growths >= 1`, `heap_shrinks == 1`, `{ok, 1999}`), 8 `badarg` traces, 6 forged cycle injections (outer cyclic list + nested cyclic list/tuple/map-key/map-val → `badarg`), 2 tight 3-page `heap_limit` tests, and 4 unknown-arity `cap_denied` checks.
   - Host `build_host.sh` (all 28 suites) and ASan/UBSan/LSan (`-std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -pedantic`, `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1`) passed with zero errors and zero leaks.
 
+## Wave 20: General Term Comparison (`IS_LT`/`IS_GE`, `erlang:{<,>,=<,>=}`), `erlang:make_ref/0`, and `lists:keysort/2`
+
+Extended `user/beam/beam.h` (`a_keysort`) and `user/beam/beam_vm.c` (preserving all `hello.txt` and `config.txt` checks unchanged):
+- **Unified OTP term ordering in `BEAM_OP_IS_LT`/`BEAM_OP_IS_GE` and `erlang:{<,>,=<,>=}`:**
+  - Keeps a fast path when both operands are `BEAM_TT_INT`, and falls back to `beam_term_cmp` for all other term pairs (full OTP ordering: `number < atom < reference < fun < port < pid < tuple < map < nil < list < bitstring`, insertion-order-independent maps, keys before values).
+  - `BEAM_OP_IS_LT`/`BEAM_OP_IS_GE` now use `read_op_view` instead of `read_op_val`, eliminating process-heap copies when comparing against `z=4` literal pool terms (zero-alloc guard comparisons).
+  - On `beam_term_cmp` failure (forged cycles, corrupt headers, DAG/depth/step overflows), `BEAM_OP_IS_LT`/`BEAM_OP_IS_GE` fail closed immediately via `terminate_proc_crash(..., vm->a_badarg, ...)` (never jumping to guard fail labels), and `erlang:{<,>,=<,>=}` return `{badarg, Trace}` (`*out_is_crash = 1`).
+- **`erlang:make_ref/0`:** allocates monotonically increasing unique references sharing `vm->next_ref` with `erlang:monitor/2` and `erlang:spawn_monitor/3` (`beam_make_ref(ref_id)`). Zero heap allocation; works via `call_ext*` and `BEAM_OP_BIF0`; fails closed with `{system_limit, Trace}` if `vm->next_ref == 0 || (vm->next_ref >> 61) != 0`.
+- **`lists:keysort/2`:** validates 1-based integer key index `N >= 1` via `lists_parse_keypos` first (`{badarg, Trace}` even on `[]`), validates proper list via cycle-bounded `lists_validate_proper`, returns `[]` and `[X]` with zero allocation (matching OTP `stdlib/src/lists.erl` clause order `[] -> L; [_] -> L;`), and reuses `lists_sort_run` (extended with `uint64_t keypos` and `lists_extract_key`) over `vm->gc_to[0 .. 2*len-1]` (zero extra BSS bytes). Preserves exact tie stability (`c <= 0`), ignores non-key tuple positions, raises `{badarg, Trace}` on non-tuples (incl. maps/closures) or short tuples (`arity < N`) when `length(L) >= 2` (matching OTP `element(N, X)` semantics in `stdlib/src/lists.erl`), reserves `2 * len` words via `bif_ensure_heap_saving_args`, and re-sorts from relocated `saved[1]` if `did_gc` is set.
+- **Note on OTP `lists:keysort/2` non-tuple/short-tuple spec:** unlike `lists:keyfind/3` / `lists:keymember/3` (which skip non-tuples and short tuples), Erlang/OTP `stdlib/src/lists.erl` calls `element(I, X)` inside `keysort/2` whenever `length(L) >= 2`, raising `badarg` on non-tuples and tuples shorter than `I` (while returning `[X]` untouched on singletons). This implementation matches OTP exactly.
+- Verified by new fixture `w20_cmp_keysort` (`test_w20_cmp_keysort` in `beam_host_test.c`, Test 27 `main/0` returning `{ok, 2020}` in `beam_guest.c`, and `is_reference` helper in `mk_beam.py`): `make_ref/0` (`call_ext` + `bif0` + shared monotonic `vm->next_ref == 5` with `monitor/2` + `system_limit` at 61-bit bound), `IS_LT`/`IS_GE` and `erlang:{<,>,=<,>=}` (integer extremes, full cross-type chain, insertion-order-independent maps, keys-before-values, `bif2`, tail calls, zero-alloc `z=4` literal guards), `lists:keysort/2` (empty, OTP singleton `[{a}]`/`[foo]`, stable ties, mixed arities, full OTP key order, multi-key composition, immutability, non-key cyclic payload ignored), direct `proc->heap_top` zero-alloc checks, `grow_main` (`grow peak=4p`, `heap_growths >= 1`, `heap_shrinks == 1`, `{ok, 2099}`), 14 `badarg` traces, 10 forged cycle/corrupt fail-closed checks (incl. `IS_LT`/`IS_GE` not jumping to fail label), 1 tight 3-page `heap_limit`, and 4 unknown-arity `cap_denied` checks.
+
 ## Build & Verification
 
-Host test suite (assembles all 27 `.beam` fixtures, compiles with `-Wall -Wextra -Werror -pedantic`, verifies zero arena leaks):
+Host test suite (assembles all 28 `.beam` fixtures, compiles with `-Wall -Wextra -Werror -pedantic`, verifies zero arena leaks):
 
 ```bash
 bash user/beam/build_host.sh
@@ -247,15 +259,15 @@ readelf -h -S -l user/beam/beam_guest.elf
 nm -u user/beam/beam_guest.elf
 ```
 
-Expected ELF layout (Wave 19, `-Os`):
-- `ET_EXEC`, `x86-64`, entry `_start` inside RX segment (`0x8000012406`).
-- `PT_LOAD` RX (`PF_R | PF_X`) at `0x8000010000` (`0x2ce38` bytes: `.text` `0x1c055`, `.rodata` `0xfe38`; ~780 KiB headroom before `0x8000100000`).
-- `PT_LOAD` RW (`PF_R | PF_W`) at `0x8000100000` (`0x38388` memsz, `0` filesz: `.bss`/`.lbss` folded cleanly into `.bss`, ending at `0x8000138388`; only +8 bytes over W18 since sort scratch reuses `vm->gc_to`).
+Expected ELF layout (Wave 20, `-Os`):
+- `ET_EXEC`, `x86-64`, entry `_start` inside RX segment (`0x8000012545`).
+- `PT_LOAD` RX (`PF_R | PF_X`) at `0x8000010000` (`0x2dc58` bytes: `.text` `0x1c6e4`, `.rodata` `0x10c58`; ~777 KiB headroom before `0x8000100000`).
+- `PT_LOAD` RW (`PF_R | PF_W`) at `0x8000100000` (`0x38388` memsz, `0` filesz: `.bss`/`.lbss` folded cleanly into `.bss`, ending at `0x8000138388`; **+0 bytes** over W19).
 - Zero `RWX` segments, zero undefined symbols.
 
-## Recommended Wave 20 Increment
+## Recommended Wave 21 Increment
 
-1. **Live `vst` KVM run of `beam_guest.elf` (Tests 1–26):** boot the rebuilt `beam_guest.elf` under `pal-probe` on real KVM with PAL W4's 128-page pool and verify all 26 tests exit `0`, including concurrent `hello.txt` + `config.txt` multi-asset lookup (Test 23), Wave 17 `lists:{split,seq,last,nthtail,nth}` (Test 24), Wave 18 `lists:{sum,duplicate,sublist,droplast}` + `maps:from_keys` (Test 25), and Wave 19 `lists:{sort,usort}` (Test 26).
-2. **Real `erlc`-compiled OTP module smoke test (when `erlc` is available):** compile a small Erlang module with real `erlc` exercising compressed `LitT`, closures, maps, `erlang:length/1`, `maps:*`, `lists:{sort,usort,sum,duplicate,sublist,droplast,split,seq,last,nthtail,nth,zip,unzip,takewhile,dropwhile,flatmap,partition,map,filter,foldl,foldr,any,all,foreach,reverse,member,key*,append,flatten}`, `bs_create_bin`, and `bs_match`.
-3. **Wire `beam_term_cmp` into `BEAM_OP_IS_LT`/`IS_GE` and `erlang:{<,>,=<,>=}` + canonical map key order / `maps:{merge_with/3, intersect/2}`:** unify general OTP term comparison across guard opcodes and comparison BIFs, optionally add `lists:{sort/2, usort/2, keysort/2}`, and canonicalize map key storage order on construction.
+1. **Live `vst` KVM run of `beam_guest.elf` (Tests 1–27):** boot the rebuilt `beam_guest.elf` under `pal-probe` on real KVM with PAL W4's 128-page pool and verify all 27 tests exit `0`, including concurrent `hello.txt` + `config.txt` multi-asset lookup (Test 23), Wave 19 `lists:{sort,usort}` (Test 26), and Wave 20 `IS_LT`/`IS_GE` + `erlang:{<,>,=<,>=}` + `make_ref/0` + `lists:keysort/2` (Test 27).
+2. **Real `erlc`-compiled OTP module smoke test (when `erlc` is available):** compile a small Erlang module with real `erlc` exercising compressed `LitT`, closures, maps, `erlang:{length/1,make_ref/0,<,>,=<,>=}`, `maps:*`, `lists:{sort,usort,keysort,sum,duplicate,sublist,droplast,split,seq,last,nthtail,nth,zip,unzip,takewhile,dropwhile,flatmap,partition,map,filter,foldl,foldr,any,all,foreach,reverse,member,key*,append,flatten}`, `bs_create_bin`, and `bs_match`.
+3. **Canonical map key order + `lists:{keydelete/3, keytake/3, ukeysort/2}` / `maps:{merge_with/3, intersect/2}`:** store map pairs sorted by `beam_term_cmp` on construction (so `maps:keys/values/to_list` match OTP canonical order), and add `lists:{keydelete/3, keytake/3, ukeysort/2}` or `erlang:demonitor/1,2`.
 4. **Explicit `log_cap` argument & multi-scheduler OS threads:** pass explicit `log_cap` into `beam_main(pkg_cap, log_cap)` from `UmSandbox` (instead of defaulting to `RBT_PAL_LOG_CAP_DEFAULT`), and map cooperative BEAM schedulers onto `rbt_pal_spawn_thread` + `rbt_pal_futex_wait`/`wake` with per-scheduler work-stealing queues and zero shared mutable Erlang heaps.

@@ -628,6 +628,7 @@ typedef struct beam_vm {
     uint32_t a_droplast;
     uint32_t a_sort;
     uint32_t a_usort;
+    uint32_t a_keysort;
     uint32_t a_filtermap;
     uint32_t a_map;
     uint32_t a_filter;
