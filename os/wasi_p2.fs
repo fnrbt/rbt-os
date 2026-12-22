@@ -3592,6 +3592,68 @@ let private isKnownImport (modName: string) (fieldName: string) : bool =
     | "rbt:cap/kv", "delete" -> true
     | _ -> false
 
+/// Resolve the expected core Wasm function signature for a known host import,
+/// matching `dispatchImport`. Returns `None` for unknown imports.
+let private hostImportCoreTypeOpt (modName: string) (fieldName: string) : WasmFuncType option =
+    match modName, fieldName with
+    // --- WASI Preview 1 ---
+    | "wasi_snapshot_preview1", "fd_write"
+    | "wasi_snapshot_preview1", "fd_read" -> Some { Params = [| 0x7Fuy; 0x7Fuy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi_snapshot_preview1", "fd_close" -> Some { Params = [| 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi_snapshot_preview1", "clock_time_get" -> Some { Params = [| 0x7Fuy; 0x7Euy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi_snapshot_preview1", "random_get" -> Some { Params = [| 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi_snapshot_preview1", "proc_exit" -> Some { Params = [| 0x7Fuy |]; Results = [||] }
+    // --- wasi:cli ---
+    | "wasi:cli/stdout", "write"
+    | "wasi:cli/stderr", "write" -> Some { Params = [| 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi:cli/stdout", "get-stdout"
+    | "wasi:cli/stderr", "get-stderr" -> Some { Params = [||]; Results = [| 0x7Euy |] }
+    // --- wasi:io/poll & wasi:io/streams ---
+    | "wasi:io/poll", "poll-ready"
+    | "wasi:io/poll", "drop-pollable" -> Some { Params = [| 0x7Euy |]; Results = [| 0x7Fuy |] }
+    | "wasi:io/poll", "poll" -> Some { Params = [| 0x7Fuy; 0x7Fuy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi:io/streams", "read"
+    | "wasi:io/streams", "write" -> Some { Params = [| 0x7Euy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi:io/streams", "skip" -> Some { Params = [| 0x7Euy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi:io/streams", "check-write"
+    | "wasi:io/streams", "flush"
+    | "wasi:io/streams", "drop-input-stream"
+    | "wasi:io/streams", "drop-output-stream" -> Some { Params = [| 0x7Euy |]; Results = [| 0x7Fuy |] }
+    | "wasi:io/streams", "subscribe" -> Some { Params = [| 0x7Euy |]; Results = [| 0x7Euy |] }
+    // --- wasi:clocks ---
+    | "wasi:clocks/monotonic-clock", "now"
+    | "wasi:clocks/monotonic-clock", "resolution"
+    | "wasi:clocks/wall-clock", "now"
+    | "wasi:clocks/wall-clock", "resolution" -> Some { Params = [||]; Results = [| 0x7Euy |] }
+    | "wasi:clocks/monotonic-clock", "subscribe-duration"
+    | "wasi:clocks/monotonic-clock", "subscribe-instant" -> Some { Params = [| 0x7Euy |]; Results = [| 0x7Euy |] }
+    // --- wasi:random ---
+    | "wasi:random/random", "get-random-bytes" -> Some { Params = [| 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi:random/random", "get-random-u64" -> Some { Params = [||]; Results = [| 0x7Euy |] }
+    // --- wasi:filesystem/types ---
+    | "wasi:filesystem/types", "preopen-dir" -> Some { Params = [||]; Results = [| 0x7Euy |] }
+    | "wasi:filesystem/types", "open-at" -> Some { Params = [| 0x7Euy; 0x7Fuy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Euy |] }
+    | "wasi:filesystem/types", "read"
+    | "wasi:filesystem/types", "write"
+    | "wasi:filesystem/types", "mkdir"
+    | "wasi:filesystem/types", "unlink" -> Some { Params = [| 0x7Euy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi:filesystem/types", "stat-at" -> Some { Params = [| 0x7Euy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Euy |] }
+    | "wasi:filesystem/types", "list-dir" -> Some { Params = [| 0x7Euy; 0x7Fuy; 0x7Fuy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi:filesystem/types", "close" -> Some { Params = [| 0x7Euy |]; Results = [| 0x7Fuy |] }
+    // --- wasi:sockets/tcp ---
+    | "wasi:sockets/tcp", "connect" -> Some { Params = [| 0x7Fuy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Euy |] }
+    | "wasi:sockets/tcp", "send"
+    | "wasi:sockets/tcp", "recv" -> Some { Params = [| 0x7Euy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "wasi:sockets/tcp", "close" -> Some { Params = [| 0x7Euy |]; Results = [| 0x7Fuy |] }
+    // --- rbt:cap/fonts & rbt:cap/kv ---
+    | "rbt:cap/fonts", "default" -> Some { Params = [||]; Results = [| 0x7Fuy |] }
+    | "rbt:cap/fonts", "list" -> Some { Params = [| 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "rbt:cap/fonts", "match"
+    | "rbt:cap/kv", "get"
+    | "rbt:cap/kv", "set" -> Some { Params = [| 0x7Fuy; 0x7Fuy; 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | "rbt:cap/kv", "delete" -> Some { Params = [| 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
+    | _ -> None
+
 let private dispatchImport
     (host: Host)
     (mem: byte[])
@@ -8197,7 +8259,7 @@ type private TypedBridge = {
 }
 
 type private LinkedCompFunc =
-    | LCompFuncHost of iface: string * field: string
+    | LCompFuncHost of iface: string * field: string * sigOpt: CompFuncSig option
     | LCompFuncLift of
         instIdx: int *
         funcIdx: int *
@@ -8743,7 +8805,7 @@ let private transferHandlesInValue
         let undoCntRef = [| 0 |]
         transferHandlesInValueWithUndo host srcOwnerId dstOwnerId allowBorrow ty value borrowsOut borrowCntRef undoDst undoSrc undoOwner undoCntRef
 
-let private transferCallArgsHandles
+let private transferCallArgsHandlesWithUndo
     (host: Host)
     (srcOwnerId: int)
     (dstOwnerId: int)
@@ -8751,14 +8813,14 @@ let private transferCallArgsHandles
     (vals: CabiVal[])
     (borrowsOut: int[])
     (borrowCntRef: int[])
+    (undoDst: int[])
+    (undoSrc: int[])
+    (undoOwner: int[])
+    (undoCntRef: int[])
     : WasiResult<CabiVal[]> =
     if vals.Length <> paramTypes.Length then Err Inval
     else
         let out = Array.zeroCreate<CabiVal> vals.Length
-        let undoDst = Array.zeroCreate<int> maxGuestResources
-        let undoSrc = Array.zeroCreate<int> maxGuestResources
-        let undoOwner = Array.zeroCreate<int> maxGuestResources
-        let undoCntRef = [| 0 |]
         let mutable i = 0
         let mutable err : WasiErrno option = None
         while i < vals.Length && err.IsNone do
@@ -8984,24 +9046,37 @@ let private runWithTypedBridgesWithMode
                                 | Ok rawTypedArgs ->
                                     let borrowHandles = if fs.ParamsHaveHandle then Array.zeroCreate<int> maxBridgeBorrows else [||]
                                     let borrowCntRef = [| 0 |]
+                                    let undoDst = if fs.ParamsHaveHandle then Array.zeroCreate<int> maxGuestResources else [||]
+                                    let undoSrc = if fs.ParamsHaveHandle then Array.zeroCreate<int> maxGuestResources else [||]
+                                    let undoOwner = if fs.ParamsHaveHandle then Array.zeroCreate<int> maxGuestResources else [||]
+                                    let undoCntRef = [| 0 |]
                                     let xferRes =
                                         if fs.ParamsHaveHandle then
-                                            transferCallArgsHandles host br.CallerOwnerId br.CalleeOwnerId fs.Params rawTypedArgs borrowHandles borrowCntRef
+                                            transferCallArgsHandlesWithUndo host br.CallerOwnerId br.CalleeOwnerId fs.Params rawTypedArgs borrowHandles borrowCntRef undoDst undoSrc undoOwner undoCntRef
                                         else Ok rawTypedArgs
                                     match xferRes with
                                     | Err e -> err <- Some e
                                     | Ok typedArgs ->
                                         match lowerCallArgs calleeAlloc calleeMemView fs typedArgs with
                                         | Err e ->
+                                            if undoCntRef.[0] > 0 then
+                                                rollbackOwnTransfers host undoDst undoSrc undoOwner undoCntRef.[0]
+                                                undoCntRef.[0] <- 0
                                             if borrowCntRef.[0] > 0 then releaseBridgeBorrows host borrowHandles borrowCntRef.[0]
                                             err <- Some e
                                         | Ok calleeFlatArgs ->
                                             if remFuelRef.[0] <= 0 then
+                                                if undoCntRef.[0] > 0 then
+                                                    rollbackOwnTransfers host undoDst undoSrc undoOwner undoCntRef.[0]
+                                                    undoCntRef.[0] <- 0
                                                 if borrowCntRef.[0] > 0 then releaseBridgeBorrows host borrowHandles borrowCntRef.[0]
                                                 err <- Some NoSpc
                                             else
                                                 match initExecChunkStateWithMode host wasmInsts br.CalleeInstIdx br.CalleeFuncIdx calleeFlatArgs remFuelRef.[0] true allowRevokedOwner with
                                                 | Err e ->
+                                                    if undoCntRef.[0] > 0 then
+                                                        rollbackOwnTransfers host undoDst undoSrc undoOwner undoCntRef.[0]
+                                                        undoCntRef.[0] <- 0
                                                     if borrowCntRef.[0] > 0 then releaseBridgeBorrows host borrowHandles borrowCntRef.[0]
                                                     err <- Some e
                                                 | Ok calleeState ->
@@ -9209,19 +9284,29 @@ let private execLinkedCompFuncTyped
                         let calleeOwnerId = wasmInsts.[instIdx].OwnerId
                         let borrowHandles = if fs.ParamsHaveHandle then Array.zeroCreate<int> maxBridgeBorrows else [||]
                         let borrowCntRef = [| 0 |]
+                        let undoDst = if fs.ParamsHaveHandle then Array.zeroCreate<int> maxGuestResources else [||]
+                        let undoSrc = if fs.ParamsHaveHandle then Array.zeroCreate<int> maxGuestResources else [||]
+                        let undoOwner = if fs.ParamsHaveHandle then Array.zeroCreate<int> maxGuestResources else [||]
+                        let undoCntRef = [| 0 |]
                         let xferRes =
                             if fs.ParamsHaveHandle then
-                                transferCallArgsHandles host 0 calleeOwnerId fs.Params typedArgs borrowHandles borrowCntRef
+                                transferCallArgsHandlesWithUndo host 0 calleeOwnerId fs.Params typedArgs borrowHandles borrowCntRef undoDst undoSrc undoOwner undoCntRef
                             else Ok typedArgs
                         match xferRes with
                         | Err e -> Err e
                         | Ok xferredArgs ->
                             match lowerCallArgs calleeAlloc calleeMemView fs xferredArgs with
                             | Err e ->
+                                if undoCntRef.[0] > 0 then
+                                    rollbackOwnTransfers host undoDst undoSrc undoOwner undoCntRef.[0]
+                                    undoCntRef.[0] <- 0
                                 if borrowCntRef.[0] > 0 then releaseBridgeBorrows host borrowHandles borrowCntRef.[0]
                                 Err e
                             | Ok flatArgs ->
                                 if remFuelRef.[0] <= 0 then
+                                    if undoCntRef.[0] > 0 then
+                                        rollbackOwnTransfers host undoDst undoSrc undoOwner undoCntRef.[0]
+                                        undoCntRef.[0] <- 0
                                     if borrowCntRef.[0] > 0 then releaseBridgeBorrows host borrowHandles borrowCntRef.[0]
                                     Err NoSpc
                                 else
@@ -9428,6 +9513,14 @@ let instantiateComponent
                         | _ -> true
                     coreOk && pairOk
 
+                let validateHostFuncSig (iface: string) (field: string) (sigOpt: CompFuncSig option) : bool =
+                    match sigOpt with
+                    | None -> true
+                    | Some fs ->
+                        match hostImportCoreTypeOpt (stripInterfaceVersion iface) field with
+                        | Some ct -> wasmTypesMatch (expectedCoreSig fs false) ct
+                        | None -> false
+
                 let resolveCoreFuncToTarget (fr: LinkFrame) (cfIdx: int) : WasiResult<struct (int * int * bool)> =
                     if cfIdx < 0 || cfIdx >= fr.CoreFuncCnt then Err Inval
                     else
@@ -9481,9 +9574,13 @@ let instantiateComponent
                     | LCoreFuncHost (iface, field) ->
                         if not (isGrantedCoreImport host iface field) then Err NoSys
                         else Ok (BindHost (iface, field))
-                    | LCoreFuncLowered (LCompFuncHost (iface, field), _, _) ->
+                    | LCoreFuncLowered (LCompFuncHost (iface, field, sigOpt), _, _) ->
                         if not (isGrantedCoreImport host iface field) then Err NoSys
-                        else Ok (BindHost (iface, field))
+                        elif not (validateHostFuncSig iface field sigOpt) then Err Inval
+                        else
+                            match sigOpt with
+                            | Some fs when not (wasmTypesMatch impType (expectedCoreSig fs false)) -> Err Inval
+                            | _ -> Ok (BindHost (iface, field))
                     | LCoreFuncExport (wIdx, fIdx) ->
                         let tMod = wasmInsts.[wIdx].Mod
                         let localIdx = fIdx - tMod.Imports.Length
@@ -9673,9 +9770,19 @@ let instantiateComponent
                                                 let effSig = if lSigOpt.IsSome then lSigOpt else impSigOpt
                                                 fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt, effSig, lMem, lRealloc)
                                                 fr.CompFuncCnt <- fr.CompFuncCnt + 1
-                                        | _ ->
-                                            fr.CompFuncs.[fr.CompFuncCnt] <- cf
-                                            fr.CompFuncCnt <- fr.CompFuncCnt + 1
+                                        | LCompFuncHost (iface, field, lSigOpt) ->
+                                            let effSig = if lSigOpt.IsSome then lSigOpt else impSigOpt
+                                            let pairOk =
+                                                match impSigOpt, lSigOpt with
+                                                | Some eFs, Some lFs ->
+                                                    wasmTypesMatch (expectedCoreSig eFs false) (expectedCoreSig lFs false)
+                                                    && wasmTypesMatch (expectedCoreSig eFs true) (expectedCoreSig lFs true)
+                                                | _ -> true
+                                            if not pairOk || not (validateHostFuncSig iface field effSig) then
+                                                linkErr <- Some Inval
+                                            else
+                                                fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (iface, field, effSig)
+                                                fr.CompFuncCnt <- fr.CompFuncCnt + 1
                                 | CompExtValue, RbCompVal v ->
                                     if fr.CompValueCnt >= fr.CompValues.Length then linkErr <- Some NoSpc
                                     else fr.CompValues.[fr.CompValueCnt] <- v; fr.CompValueCnt <- fr.CompValueCnt + 1
@@ -9690,7 +9797,17 @@ let instantiateComponent
                                     else fr.NestedComps.[fr.NestedCompCnt] <- nb; fr.NestedCompCnt <- fr.NestedCompCnt + 1
                                 | _ -> linkErr <- Some Inval
                             | None ->
-                                if not (isGrantedComponentImport host imp.Name) then
+                                let mutable impHashPos = -1
+                                let mutable impHi = 0
+                                while impHi < imp.Name.Length && impHashPos < 0 do
+                                    if imp.Name.[impHi] = '#' then impHashPos <- impHi
+                                    impHi <- impHi + 1
+                                let impGranted =
+                                    match imp.Kind with
+                                    | CompExtFunc when impHashPos > 0 && impHashPos + 1 < imp.Name.Length ->
+                                        isGrantedCoreImport host (stripInterfaceVersion (imp.Name.Substring(0, impHashPos))) (imp.Name.Substring(impHashPos + 1))
+                                    | _ -> isGrantedComponentImport host imp.Name
+                                if not impGranted then
                                     linkErr <- Some NoSys
                                 else
                                     let stripped = stripInterfaceVersion imp.Name
@@ -9703,16 +9820,14 @@ let instantiateComponent
                                     | CompExtFunc ->
                                         if fr.CompFuncCnt >= fr.CompFuncs.Length then linkErr <- Some NoSpc
                                         else
-                                            let mutable hashPos = -1
-                                            let mutable hi = 0
-                                            while hi < imp.Name.Length && hashPos < 0 do
-                                                if imp.Name.[hi] = '#' then hashPos <- hi
-                                                hi <- hi + 1
                                             let iface, field =
-                                                if hashPos > 0 && hashPos + 1 < imp.Name.Length then
-                                                    stripInterfaceVersion (imp.Name.Substring(0, hashPos)), imp.Name.Substring(hashPos + 1)
+                                                if impHashPos > 0 && impHashPos + 1 < imp.Name.Length then
+                                                    stripInterfaceVersion (imp.Name.Substring(0, impHashPos)), imp.Name.Substring(impHashPos + 1)
                                                 else stripped, ""
-                                            fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (iface, field)
+                                            let impSigOpt =
+                                                if imp.TypeIdx >= 0 && imp.TypeIdx < fr.CompTypeCnt then fr.CompTypes.[imp.TypeIdx].FuncSig
+                                                else None
+                                            fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (iface, field, impSigOpt)
                                             fr.CompFuncCnt <- fr.CompFuncCnt + 1
                                     | CompExtCoreModule -> linkErr <- Some NoSys
                                     | CompExtType ->
@@ -9987,7 +10102,7 @@ let instantiateComponent
                                             if not (isGrantedCoreImport host stripped name) then linkErr <- Some NoSys
                                             elif fr.CompFuncCnt >= fr.CompFuncs.Length then linkErr <- Some NoSpc
                                             else
-                                                fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (stripped, name)
+                                                fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (stripped, name, None)
                                                 fr.CompFuncCnt <- fr.CompFuncCnt + 1
                                         | LCompInstFromExports exps ->
                                             let mutable foundIdx = -1
@@ -10166,11 +10281,26 @@ let instantiateComponent
                                                         fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt, effSig, effMem, effRealloc)
                                                         fr.CompFuncCnt <- fr.CompFuncCnt + 1
                                                 | LCoreFuncHost (iface, field) ->
-                                                    fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (iface, field)
-                                                    fr.CompFuncCnt <- fr.CompFuncCnt + 1
-                                                | LCoreFuncLowered (LCompFuncHost (iface, field), _, _) ->
-                                                    fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (iface, field)
-                                                    fr.CompFuncCnt <- fr.CompFuncCnt + 1
+                                                    if not (validateHostFuncSig iface field sigOpt) then linkErr <- Some Inval
+                                                    else
+                                                        fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (iface, field, sigOpt)
+                                                        fr.CompFuncCnt <- fr.CompFuncCnt + 1
+                                                | LCoreFuncLowered (LCompFuncHost (iface, field, lSig), _, _) ->
+                                                    let effSig = if sigOpt.IsSome then sigOpt else lSig
+                                                    let effBorrowOk =
+                                                        match effSig with
+                                                        | Some fs -> not fs.ResultHasBorrow
+                                                        | None -> true
+                                                    let pairOk =
+                                                        match sigOpt, lSig with
+                                                        | Some eFs, Some lFs ->
+                                                            wasmTypesMatch (expectedCoreSig eFs false) (expectedCoreSig lFs false)
+                                                            && wasmTypesMatch (expectedCoreSig eFs true) (expectedCoreSig lFs true)
+                                                        | _ -> true
+                                                    if not effBorrowOk || not pairOk || not (validateHostFuncSig iface field effSig) then linkErr <- Some Inval
+                                                    else
+                                                        fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncHost (iface, field, effSig)
+                                                        fr.CompFuncCnt <- fr.CompFuncCnt + 1
                                                 | LCoreFuncResourceOp _ -> linkErr <- Some NoSys
                             | CanonLower fnIdx ->
                                 if fnIdx < 0 || fnIdx >= fr.CompFuncCnt then linkErr <- Some Inval
@@ -10183,6 +10313,12 @@ let instantiateComponent
                                             match targetCf with
                                             | LCompFuncLift (wIdx, fIdx, _, Some fs, _, _) ->
                                                 if not (validateCompFuncLiftSig wasmInstCnt wIdx fIdx (Some fs) (Some fs)) then Err Inval
+                                                elif fs.ResultHasBorrow then Err Inval
+                                                elif fs.NeedsMarshal && (fs.ParamsNeedMem || fs.ResultNeedMem || fs.IsIndirectParams || fs.IsIndirectResult) && memOpt.IsNone then Err Inval
+                                                elif fs.NeedsMarshal && fs.ResultNeedMem && reallocOpt.IsNone then Err Inval
+                                                else Ok ()
+                                            | LCompFuncHost (iface, field, Some fs) ->
+                                                if not (validateHostFuncSig iface field (Some fs)) then Err Inval
                                                 elif fs.ResultHasBorrow then Err Inval
                                                 elif fs.NeedsMarshal && (fs.ParamsNeedMem || fs.ResultNeedMem || fs.IsIndirectParams || fs.IsIndirectResult) && memOpt.IsNone then Err Inval
                                                 elif fs.NeedsMarshal && fs.ResultNeedMem && reallocOpt.IsNone then Err Inval
