@@ -52,6 +52,15 @@ type MtState = {
     mutable Errors: int
     mutable Irqs: int
     mutable Running: int
+    mutable Activated: bool
+    mutable Serving: bool
+    mutable Resuming: bool
+    mutable ResumeFailed: bool
+    mutable McuQuarantined: bool
+    mutable McuTimeouts: int
+    mutable McuRecoveryAttempts: int
+    mutable PatchBuf: int
+    mutable RamBuf: int
     mutable Tx0: KPtr
     mutable Tx0Buf: KPtr
     mutable Tx0Idx: int
@@ -119,6 +128,15 @@ let private newMtState (ports: WfDriverPorts) =
       Errors = 0
       Irqs = 0
       Running = 0
+      Activated = false
+      Serving = false
+      Resuming = false
+      ResumeFailed = false
+      McuQuarantined = false
+      McuTimeouts = 0
+      McuRecoveryAttempts = 0
+      PatchBuf = 0
+      RamBuf = 0
       Tx0 = kptrNull
       Tx0Buf = kptrNull
       Tx0Idx = 0
@@ -255,34 +273,54 @@ let mtRingProg (state0: MtState) (reg: int) (rb: KPtr) (n: int) (cidx: int) =
     mtW state0 (reg + 8) cidx
 
 // RX ring: every slot armed with its own buffer; CIDX = n - 1
-let mtRxRingInit (state0: MtState) (ring: int) (n: int) (b: KPtr) : KPtr =
-    let d = iwlDma (n * 16)
+let mtRxRingReinit (state0: MtState) (ring: int) (d: KPtr) (n: int) (b: KPtr) =
     let mutable i = 0
     while i < n do
         mtDescSet (kAdd d ((i * 16) * 1<bytes>)) (dmaOfKva (kAdd b ((i * mtRxBuf) * 1<bytes>))) (mtRxBuf <<< 16)
         i <- i + 1
     mtRingProg state0 (mtRxRing ring) d n (n - 1)
+
+let mtRxRingInit (state0: MtState) (ring: int) (n: int) (b: KPtr) : KPtr =
+    let d = iwlDma (n * 16)
+    mtRxRingReinit state0 ring d n b
     d
 
 let mtDmaInit (state0: MtState) =
     mtW state0 mtGloCfg (mtR state0 mtGloCfg &&& ~~~5)
-    state0.Tx0 <- iwlDma (mtTxDataN * 16)
-    state0.Tx0Buf <- iwlDma (mtTxDataN * 128)
-    state0.TxTok <- iwlDma 4096
-    state0.Fwdl <- iwlDma (mtFwdlN * 16)
-    state0.Mcu <- iwlDma (mtMcuN * 16)
-    state0.McuBuf <- iwlDma (mtMcuN * 4096)
-    state0.Evt <- iwlDma 4096
-    state0.Scratch <- iwlDma 4096
+    if kIsNull state0.Tx0 then
+        state0.Tx0 <- iwlDma (mtTxDataN * 16)
+        state0.Tx0Buf <- iwlDma (mtTxDataN * 128)
+        state0.TxTok <- iwlDma 4096
+        state0.Fwdl <- iwlDma (mtFwdlN * 16)
+        state0.Mcu <- iwlDma (mtMcuN * 16)
+        state0.McuBuf <- iwlDma (mtMcuN * 4096)
+        state0.Evt <- iwlDma 4096
+        state0.Scratch <- iwlDma 4096
+        state0.Rx0Buf <- iwlDma (mtRx0N * mtRxBuf)
+        state0.Rx0 <- mtRxRingInit state0 0 mtRx0N state0.Rx0Buf
+        state0.Rx4Buf <- iwlDma (mtRx4N * mtRxBuf)
+        state0.Rx4 <- mtRxRingInit state0 4 mtRx4N state0.Rx4Buf
+        state0.Rx2Buf <- iwlDma (mtRx2N * mtRxBuf)
+        state0.Rx2 <- mtRxRingInit state0 2 mtRx2N state0.Rx2Buf
+    else
+        kZero state0.Tx0 ((mtTxDataN * 16) * 1<bytes>)
+        kZero state0.Fwdl ((mtFwdlN * 16) * 1<bytes>)
+        kZero state0.Mcu ((mtMcuN * 16) * 1<bytes>)
+        mtRxRingReinit state0 0 state0.Rx0 mtRx0N state0.Rx0Buf
+        mtRxRingReinit state0 4 state0.Rx4 mtRx4N state0.Rx4Buf
+        mtRxRingReinit state0 2 state0.Rx2 mtRx2N state0.Rx2Buf
+    state0.Tx0Idx <- 0
+    state0.FwdlIdx <- 0
+    state0.McuIdx <- 0
+    state0.Rx0Idx <- 0
+    state0.Rx4Idx <- 0
+    state0.Rx2Idx <- 0
+    state0.EvtSeq <- -1
+    state0.EvtLen <- 0
+    state0.EvtEid <- 0
     mtRingProg state0 (mtTxRing 0) state0.Tx0 mtTxDataN 0
     mtRingProg state0 (mtTxRing 17) state0.Mcu mtMcuN 0
     mtRingProg state0 (mtTxRing 16) state0.Fwdl mtFwdlN 0
-    state0.Rx0Buf <- iwlDma (mtRx0N * mtRxBuf)
-    state0.Rx0 <- mtRxRingInit state0 0 mtRx0N state0.Rx0Buf
-    state0.Rx4Buf <- iwlDma (mtRx4N * mtRxBuf)
-    state0.Rx4 <- mtRxRingInit state0 4 mtRx4N state0.Rx4Buf
-    state0.Rx2Buf <- iwlDma (mtRx2N * mtRxBuf)
-    state0.Rx2 <- mtRxRingInit state0 2 mtRx2N state0.Rx2Buf
     mtW state0 mtRstDtx -1
     // TX_WB_DDONE | OMIT_TX_INFO etc. as Linux, then TX/RX DMA enable
     let cfg = (1 <<< 6) ||| (3 <<< 4) ||| (1 <<< 11) ||| (1 <<< 12) ||| (1 <<< 13) ||| (1 <<< 15) ||| (1 <<< 21) ||| (1 <<< 28) ||| (1 <<< 30)
@@ -507,19 +545,20 @@ let mtRxReap (state0: MtState) (ring: int) (d: KPtr) (bufs: KPtr) (n: int) (idx:
     i
 
 let mtService (state0: MtState) =
-    let st = mtR state0 mtIntSta
-    if st <> 0 && not ((int64 st &&& 0xFFFFFFFFL) = 0xFFFFFFFFL) then
-        mtW state0 mtIntSta st
-        state0.Irqs <- state0.Irqs + 1
-    state0.Rx0Idx <- mtRxReap state0 0 state0.Rx0 state0.Rx0Buf mtRx0N state0.Rx0Idx
-    state0.Rx4Idx <- mtRxReap state0 4 state0.Rx4 state0.Rx4Buf mtRx4N state0.Rx4Idx
-    state0.Rx2Idx <- mtRxReap state0 2 state0.Rx2 state0.Rx2Buf mtRx2N state0.Rx2Idx
-    // Scan control events arrive on a different DMA ring from management
-    // MPDUs. Report completion only after forwarding the scan's last frames.
-    if state0.ScanComplete then
-        state0.ScanComplete <- false
-        state0.Scanning <- 0
-        if state0.StationAttached then wfDrvDone state0.Ports.Events state0.ScanCookie wfkScan 0 0
+    if not (state0.Serving && not state0.Activated) then
+        let st = mtR state0 mtIntSta
+        if st <> 0 && not ((int64 st &&& 0xFFFFFFFFL) = 0xFFFFFFFFL) then
+            mtW state0 mtIntSta st
+            state0.Irqs <- state0.Irqs + 1
+        state0.Rx0Idx <- mtRxReap state0 0 state0.Rx0 state0.Rx0Buf mtRx0N state0.Rx0Idx
+        state0.Rx4Idx <- mtRxReap state0 4 state0.Rx4 state0.Rx4Buf mtRx4N state0.Rx4Idx
+        state0.Rx2Idx <- mtRxReap state0 2 state0.Rx2 state0.Rx2Buf mtRx2N state0.Rx2Idx
+        // Scan control events arrive on a different DMA ring from management
+        // MPDUs. Report completion only after forwarding the scan's last frames.
+        if state0.ScanComplete then
+            state0.ScanComplete <- false
+            state0.Scanning <- 0
+            if state0.StationAttached then wfDrvDone state0.Ports.Events state0.ScanCookie wfkScan 0 0
 
 let mtWaitUntil (state0: MtState) (ms: int) (cond: unit -> bool) =
     let deadline = deadlineInMs (int64 ms * 1L<ms>)
@@ -531,26 +570,34 @@ let mtWaitUntil (state0: MtState) (ms: int) (cond: unit -> bool) =
 
 // Command + wait for its response event; 1 = got it (payload at mtEvt + 36)
 let mtCmd (state0: MtState) (cls: int) (cid: int) (setq: int) (len: int) =
-    let seq = mtMcuSend state0 cls cid setq len
-    let reply = mtWaitUntil state0 1000 (fun () -> state0.EvtSeq = seq)
-    // UNI_EVENT_RESULT carries a status separate from the sequence number.
-    let ok = reply = 1 && (cls <> mtUni ||
-                            (state0.EvtLen >= 44 && state0.EvtEid = 1 &&
-                             kRd8 state0.Evt 36<bytes> = cid && kRd32 state0.Evt 40<bytes> = 0))
-    if not ok then
-        mtTag ()
-        putS (if reply = 0 then "ERROR: no response to MCU command " else "ERROR: bad result for MCU command ")
-        putd cls
-        putc 47
-        putx8 cid
-        nl ()
-        state0.Errors <- state0.Errors + 1
-    if ok then 1 else 0
+    if state0.McuQuarantined then 0
+    else
+        let seq = mtMcuSend state0 cls cid setq len
+        let reply = mtWaitUntil state0 1000 (fun () -> state0.EvtSeq = seq)
+        // UNI_EVENT_RESULT carries a status separate from the sequence number.
+        let ok = reply = 1 && (cls <> mtUni ||
+                                (state0.EvtLen >= 44 && state0.EvtEid = 1 &&
+                                 kRd8 state0.Evt 36<bytes> = cid && kRd32 state0.Evt 40<bytes> = 0))
+        if not ok then
+            mtTag ()
+            putS (if reply = 0 then "ERROR: no response to MCU command " else "ERROR: bad result for MCU command ")
+            putd cls
+            putc 47
+            putx8 cid
+            nl ()
+            state0.Errors <- state0.Errors + 1
+            if reply = 0 && state0.Serving && not state0.Resuming then
+                state0.McuTimeouts <- state0.McuTimeouts + 1
+                state0.McuQuarantined <- true
+                mtTag ()
+                putS "MCU command timeout; queue quarantined\n"
+        if ok then 1 else 0
 
 // Command without a response (CE SET)
 let mtCmdNoWait (state0: MtState) (cls: int) (cid: int) (len: int) =
-    mtMcuSend state0 cls cid 1 len |> ignore
-    mtService state0
+    if not state0.McuQuarantined then
+        mtMcuSend state0 cls cid 1 len |> ignore
+        mtService state0
 
 // ---------------------------------------------------------------- firmware download
 let mtEvtStatus (state0: MtState) = kRd8 state0.Evt 32<bytes>
@@ -770,15 +817,20 @@ let mtBoot (state0: MtState) =
         putS "waiting for firmware DMA retirement\n"
         while mtR state0 (mtTxRing 16 + 12) <> state0.FwdlIdx do
             syncUntil (WaitIrq state0.Ports.Radio.Irq) (deadlineInMs 100L<ms>) |> ignore
-    if ph > 0 then bufRelease ph
-    if rh > 0 then bufRelease rh
     if not ready then
+        if ph > 0 then bufRelease ph
+        if rh > 0 then bufRelease rh
         mtW state0 mtIntEna 0
         mtW state0 mtPcieIntEna 0
         mtW state0 mtGloCfg (mtR state0 mtGloCfg &&& ~~~5)
         0
     else
+        // Retain owned firmware image handles for bounded MCU-wedge recovery
+        // (same pattern as iwl.fs retaining FwBuf after closing FwPort).
+        state0.PatchBuf <- ph
+        state0.RamBuf <- rh
         state0.Running <- 1
+        state0.Activated <- true
         mtTag ()
         putS "firmware running\n"
         mtNicCapab state0
@@ -992,6 +1044,139 @@ let mtJoin (state0: MtState) (band: int) (chan: int) (bi: int) (dtim: int) (lo: 
             mtLeaveNow state0 0
             5
 
+// ---------------------------------------------------------------- controller recovery (parity with iwl.fs)
+let private mtMaxMcuRecovery = 2
+
+let private mtTxRetire (state0: MtState) =
+    if not (kIsNull state0.TxTok) then
+        for tok in 1 .. 255 do
+            let h = int (kRd64 state0.TxTok ((tok * 8) * 1<bytes>))
+            if h > 0 then bufRelease h
+        kZero state0.TxTok 4096<bytes>
+    state0.TxFree <- 0
+
+let private mtPowerDown (state0: MtState) =
+    if state0.Activated then
+        mtW state0 mtIntEna 0
+        mtW state0 mtPcieIntEna 0
+        mtW state0 mtGloCfg (mtR state0 mtGloCfg &&& ~~~5)
+        mtW state0 mtIntSta -1
+        state0.Activated <- false
+    mtTxRetire state0
+    state0.Running <- 0
+    state0.LinkUp <- 0
+    state0.Assoc <- false
+    state0.Port <- 0
+    state0.Ptk <- 0
+    state0.BssidLo <- 0
+    state0.BssidHi <- 0
+    state0.Scanning <- 0
+    state0.ScanComplete <- false
+    state0.RocRequested <- false
+    state0.RocGranted <- 0
+    state0.PowerSave <- false
+    state0.Tx0Idx <- 0
+    state0.FwdlIdx <- 0
+    state0.McuIdx <- 0
+    state0.Seq <- 0
+    state0.EvtSeq <- -1
+    state0.EvtLen <- 0
+    state0.EvtEid <- 0
+    state0.Rx0Idx <- 0
+    state0.Rx4Idx <- 0
+    state0.Rx2Idx <- 0
+    state0.McuQuarantined <- false
+    if not (kIsNull state0.McuBuf) then kZero state0.McuBuf ((mtMcuN * 4096) * 1<bytes>)
+    if not (kIsNull state0.Scratch) then kZero state0.Scratch 4096<bytes>
+    if not (kIsNull state0.Evt) then kZero state0.Evt 4096<bytes>
+    mtTag ()
+    putS "radio stopped\n"
+
+let private mtRestartFw (state0: MtState) =
+    if state0.PatchBuf <= 0 || state0.RamBuf <= 0 then
+        state0.ResumeFailed <- true
+        mtFail state0 "no retained firmware image for recovery"
+        false
+    else
+        let macLo = state0.MacLo
+        let macHi = state0.MacHi
+        let errs = state0.Errors
+        state0.Resuming <- true
+        mtFwOwn state0 |> ignore
+        let mutable ok = mtDrvOwn state0 = 1
+        if ok then ok <- mtWfsysReset state0 = 1
+        if ok then
+            mtW state0 mtIntEna 0
+            mtW state0 mtPcieIntEna 0xff
+            mtDmaInit state0
+            mtWChip state0 0x18060010 2
+            mtPollChip state0 0x18060010 1 0 50000 |> ignore
+            ok <- mtLoadPatch state0 state0.PatchBuf = 1 &&
+                  mtLoadRam state0 state0.RamBuf = 1 &&
+                  mtPoll state0 mtConnMisc 3 3 1500000 = 1
+        if ok then
+            state0.Running <- 1
+            state0.Activated <- true
+            mtNicCapab state0
+            ok <- state0.MacLo = macLo && state0.MacHi = macHi && state0.Errors = errs
+        if ok then
+            mtBegin state0
+            mtP8 state0 0 1
+            ok <- mtCmd state0 mtExt 0x46 1 4 = 1
+        if ok then
+            mtBegin state0
+            mtP8 state0 0 2
+            ok <- mtCmd state0 mtExt 0x05 1 4 = 1
+        if ok then
+            state0.Rfkill <- mtRfPin state0 0
+            ok <- mtDevInfo state0 1 = 1 && mtBssInfo state0 0 0 = 1 && state0.Errors = errs
+        state0.Resuming <- false
+        if ok && state0.Rfkill = 0 then
+            state0.ResumeFailed <- false
+            mtTag ()
+            putS "controller recovered\n"
+            true
+        else
+            state0.MacLo <- macLo
+            state0.MacHi <- macHi
+            mtPowerDown state0
+            state0.ResumeFailed <- not ok
+            if not ok then mtFail state0 "radio resume failed"
+            false
+
+let private mtRecoverMcu (state0: MtState) =
+    if not state0.McuQuarantined then true
+    elif state0.Rfkill = 1 then
+        mtPowerDown state0
+        false
+    elif state0.McuRecoveryAttempts >= mtMaxMcuRecovery then false
+    else
+        state0.McuRecoveryAttempts <- state0.McuRecoveryAttempts + 1
+        mtTag ()
+        putS "MCU queue quarantined; recovering controller ("
+        putd state0.McuRecoveryAttempts
+        putS ")\n"
+        mtPowerDown state0
+        mtRestartFw state0
+
+let private mtJoinWithRecovery (state0: MtState) (band: int) (chan: int) (bi: int) (dtim: int) (lo: int) (hi: int) =
+    if state0.McuQuarantined && not (mtRecoverMcu state0) then
+        if state0.Rfkill = 1 then 132 else 5
+    elif not state0.Activated then 5
+    else
+        let rc = mtJoin state0 band chan bi dtim lo hi
+        if rc = 0 then
+            state0.McuRecoveryAttempts <- 0
+            0
+        elif rc = 5 && state0.McuQuarantined then
+            if mtRecoverMcu state0 then
+                let rc2 = mtJoin state0 band chan bi dtim lo hi
+                if rc2 = 0 then state0.McuRecoveryAttempts <- 0
+                rc2
+            elif state0.Rfkill = 1 then 132
+            else 5
+        else rc
+
 let mtSetAssoc (state0: MtState) (assoc: int) (aid: int) =
     let next = if assoc = 1 then 2 else 1
     if state0.LinkUp = 0 then 107
@@ -1098,6 +1283,7 @@ let mtOnCmd (state0: MtState) (h: int) =
         let m = kStruct<WfScan> b
         let cookie = m.cookie
         if not (wfFits h m.ssidLen) || m.ssidLen > 32 then wfDrvDone state0.Ports.Events cookie k 22 0
+        elif state0.McuQuarantined || not state0.Activated then wfDrvDone state0.Ports.Events cookie k 5 0
         elif state0.Scanning = 1 then wfDrvDone state0.Ports.Events cookie k 16 0
         else
             state0.ScanCookie <- cookie
@@ -1111,7 +1297,7 @@ let mtOnCmd (state0: MtState) (h: int) =
         bufRelease h
     elif k = wfkJoin then
         let j = kStruct<WfJoin> b
-        let st = mtJoin state0 j.band j.chan j.beaconInt j.dtim j.bssidLo j.bssidHi
+        let st = mtJoinWithRecovery state0 j.band j.chan j.beaconInt j.dtim j.bssidLo j.bssidHi
         wfDrvDone state0.Ports.Events j.cookie k st 0
         bufRelease h
     elif k = wfkTxMgmt then
@@ -1148,7 +1334,7 @@ let mtOnCmd (state0: MtState) (h: int) =
         bufRelease h
     elif k = wfkPort then
         let c = kStruct<WfCookie> b
-        let ready = c.arg = 0 || (state0.Assoc && (not state0.PowerSave || mtMacPower state0 true = 1))
+        let ready = c.arg = 0 || (not state0.McuQuarantined && state0.Assoc && (not state0.PowerSave || mtMacPower state0 true = 1))
         if ready then
             state0.Port <- c.arg
             if state0.NdEvt <> 0 then ndDrvLink state0.NdEvt c.arg 1200 |> ignore
@@ -1201,15 +1387,18 @@ let private mtDispatch (state0: MtState) (r: int) =
 
 // rfkill has no event on this chip: poll the RF pin once a second
 let mtPollRfkill (state0: MtState) =
-    let rk = mtRfPin state0 1
-    if rk <> state0.Rfkill then
-        state0.Rfkill <- rk
-        mtTag ()
-        putS (if rk = 1 then "rfkill ON\n" else "rfkill off\n")
-        if rk = 1 then
-            mtCancelScan state0
-            mtLeaveNow state0 0
-        if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill rk 0
+    if not state0.McuQuarantined && state0.Activated then
+        let rk = mtRfPin state0 1
+        if rk <> state0.Rfkill then
+            state0.Rfkill <- rk
+            state0.McuRecoveryAttempts <- 0
+            state0.ResumeFailed <- false
+            mtTag ()
+            putS (if rk = 1 then "rfkill ON\n" else "rfkill off\n")
+            if rk = 1 then
+                mtCancelScan state0
+                mtLeaveNow state0 0
+            if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill rk 0
 
 let private mtServe (state0: MtState) =
     state0.NdTx <- ringCreate 256
@@ -1220,6 +1409,7 @@ let private mtServe (state0: MtState) =
     let registered = ndDrvRegister state0.Ports.Network ndKindWifi 0 1500 state0.Ports.Radio.Bdf
                                   state0.MacLo state0.MacHi state0.NdTx state0.NdRx state0.NdCtl state0.NdEvt
     if registered = 1 then
+        state0.Serving <- true
         state0.StationAttached <- wfDrvRegister state0.Ports.Events wfChipMt caps state0.MacLo state0.MacHi state0.Rfkill = 1
         mtTag ()
         putS "serving wlan + netdev\n"

@@ -158,6 +158,7 @@ type IwlState = {
     mutable Irqs: int
     mutable RxPkts: int
     mutable Rfkill: int
+    mutable Resuming: bool
     mutable ResumeFailed: bool
     mutable PowerSave: int
     mutable KeepAlive: int
@@ -265,6 +266,7 @@ let private newIwlState (ports: WfDriverPorts) =
       Irqs = 0
       RxPkts = 0
       Rfkill = 0
+      Resuming = false
       ResumeFailed = false
       PowerSave = 0
       KeepAlive = 25
@@ -948,7 +950,7 @@ let iwlWaitUntil (state0: IwlState) (ms: int) (cond: unit -> bool) =
 
 // Send a command and wait for its response (1 = got it)
 let iwlCmd (state0: IwlState) (grp: int) (cmd: int) (len: int) =
-    if state0.Rfkill = 1 then 0
+    if (state0.Rfkill = 1 && not state0.Resuming) || iwlBlocked state0 then 0
     else
         let seq = iwlCmdSend state0 grp cmd len
         let ok = iwlWaitUntil state0 500 (fun () -> state0.RespSeq = seq)
@@ -2243,6 +2245,7 @@ let private iwlRestartFw (state0: IwlState) (emitRfkill: bool) =
     let a = state0.SkuA
     let b = state0.SkuB
     let c = state0.SkuC
+    state0.Resuming <- true
     let ok =
         if iwlFhBoot state0 then iwlActivate state0 = 1 && iwlFhRun state0
         else
@@ -2250,6 +2253,7 @@ let private iwlRestartFw (state0: IwlState) (emitRfkill: bool) =
             iwlActivate state0 = 1 && iwlStartFw state0 = 1 && state0.Alive = 1 &&
             state0.SkuA = a && state0.SkuB = b && state0.SkuC = c &&
             (iwlCc state0 || iwlPnvmKick state0 = 1) && iwlInitCmds state0 = 1
+    state0.Resuming <- false
     if ok && not (iwlBlocked state0) then
         state0.Rfkill <- 0
         iwlTag ()
@@ -2257,13 +2261,14 @@ let private iwlRestartFw (state0: IwlState) (emitRfkill: bool) =
         if emitRfkill && state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 0 0
         true
     else
+        let blocked = iwlBlocked state0
         state0.SkuA <- a
         state0.SkuB <- b
         state0.SkuC <- c
         iwlPowerDown state0
-        if iwlBlocked state0 then state0.Rfkill <- 1
-        state0.ResumeFailed <- not ok
-        if not ok then iwlFail state0 "radio resume failed"
+        if blocked then state0.Rfkill <- 1
+        state0.ResumeFailed <- not ok && not blocked
+        if not ok && not blocked then iwlFail state0 "radio resume failed"
         false
 
 let private iwlResume (state0: IwlState) =

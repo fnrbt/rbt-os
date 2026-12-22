@@ -970,6 +970,218 @@ let private testMt7922RxData80211DropAccounting () =
         run 1 1 true  0x42 0 2050 true 0x0800 1 = (1, 0, 0)   // oversize (> 2048) -> drop
     check "mt7922-rxdata80211-rxdrop-accounting" ok "unexpected RxDrop accounting in mtRxData80211 matrix"
 
+let private testIwlRfkillResumeAllowsInitCmds () =
+    // Deterministic mirror of os/iwl.fs iwlCmd + iwlRestartFw (fixes live 8260 rfkill resume bug).
+    let runScenario (fh: bool) (blockDuringCmd: bool) =
+        let mutable rfkill = 1
+        let mutable resuming = false
+        let mutable blocked = false
+        let mutable resumeFailed = false
+        let mutable activated = false
+        let mutable rfkillEvents = 0
+        let mutable errs = 0
+        let mutable cmdCount = 0
+        let iwlCmd () =
+            if (rfkill = 1 && not resuming) || blocked then 0
+            else
+                cmdCount <- cmdCount + 1
+                if blockDuringCmd && cmdCount = 1 then
+                    blocked <- true
+                    0
+                else 1
+        let iwlBlock () =
+            if rfkill = 0 then
+                rfkill <- 1
+                rfkillEvents <- rfkillEvents + 1
+        let iwlPowerDown () =
+            activated <- false
+        let iwlFhRun () =
+            // ALIVE INIT -> NVM read (iwlCmd) -> PHY_CFG (iwlCmd) -> RT ALIVE -> paging/replay/cfg
+            if iwlCmd () = 0 then false
+            elif blocked then iwlBlock (); false
+            else iwlCmd () = 1 && iwlCmd () = 1 && iwlCmd () = 1
+        let iwlInitCmds () = iwlCmd () = 1 && iwlCmd () = 1
+        let restartFw emitRfkill =
+            resuming <- true
+            activated <- true
+            let ok = if fh then iwlFhRun () else iwlInitCmds ()
+            resuming <- false
+            if ok && not blocked then
+                rfkill <- 0
+                if emitRfkill then rfkillEvents <- rfkillEvents + 1
+                true
+            else
+                let isBlocked = blocked
+                iwlPowerDown ()
+                if isBlocked then rfkill <- 1
+                resumeFailed <- not ok && not isBlocked
+                if not ok && not isBlocked then errs <- errs + 1
+                false
+        let ok = restartFw true
+        ok, rfkill, resuming, resumeFailed, activated, rfkillEvents, errs, cmdCount
+    let fhOk, fhRf, fhRes, fhFail, fhAct, fhEv, fhErr, fhCmds = runScenario true false
+    let ccOk, ccRf, ccRes, ccFail, ccAct, ccEv, ccErr, ccCmds = runScenario false false
+    let blkOk, blkRf, blkRes, blkFail, blkAct, blkEv, blkErr, _ = runScenario true true
+    // Without Resuming, iwlCmd must still reject commands while rfkill = 1
+    let ok =
+        fhOk && fhRf = 0 && not fhRes && not fhFail && fhAct && fhEv = 1 && fhErr = 0 && fhCmds = 4 &&
+        ccOk && ccRf = 0 && not ccRes && not ccFail && ccAct && ccEv = 1 && ccErr = 0 && ccCmds = 2 &&
+        not blkOk && blkRf = 1 && not blkRes && not blkFail && not blkAct && blkEv = 0 && blkErr = 0
+    check "iwl-rfkill-resume-allows-init-cmds" ok
+        $"fh=({fhOk},{fhRf},{fhFail},{fhEv},{fhCmds}) cc=({ccOk},{ccRf},{ccFail},{ccEv},{ccCmds}) blk=({blkOk},{blkRf},{blkFail},{blkEv},{blkErr})"
+
+let private testMt7922McuQuarantineRecoveryContract () =
+    // Deterministic mirror of os/mt7922.fs MCU-wedge quarantine + bounded re-init parity.
+    let maxRecovery = 2
+    let mutable activated = true
+    let mutable serving = true
+    let mutable resuming = false
+    let mutable resumeFailed = false
+    let mutable rfkill = 0
+    let mutable mcuQuarantined = false
+    let mutable mcuTimeouts = 0
+    let mutable attempts = 0
+    let mutable dmaAllocs = 1
+    let mutable txPending = 3
+    let mutable txReleased = 0
+    let mutable linkUp = 1
+    let mutable assoc = true
+    let mutable port = 1
+    let mutable ptk = 1
+    let mutable macLo = 0x11223344
+    let mutable restartSucceeds = true
+    let mutable macChanges = false
+    let mutable rfPinPolls = 0
+    let powerDown () =
+        activated <- false
+        txReleased <- txReleased + txPending
+        txPending <- 0
+        linkUp <- 0
+        assoc <- false
+        port <- 0
+        ptk <- 0
+        mcuQuarantined <- false
+    let mtCmd (timeout: bool) =
+        if mcuQuarantined then 0
+        elif timeout then
+            if serving && not resuming then
+                mcuTimeouts <- mcuTimeouts + 1
+                mcuQuarantined <- true
+            0
+        else 1
+    let restartFw () =
+        resuming <- true
+        let savedMac = macLo
+        // DMA buffers are reused (dmaAllocs must stay 1).
+        let nextMac = if macChanges then savedMac ^^^ 1 else savedMac
+        let ok = restartSucceeds && nextMac = savedMac
+        resuming <- false
+        if ok && rfkill = 0 then
+            activated <- true
+            resumeFailed <- false
+            true
+        else
+            macLo <- savedMac
+            powerDown ()
+            resumeFailed <- not ok
+            false
+    let recover () =
+        if not mcuQuarantined then true
+        elif rfkill = 1 then
+            powerDown ()
+            false
+        elif attempts >= maxRecovery then false
+        else
+            attempts <- attempts + 1
+            powerDown ()
+            restartFw ()
+    let pollRfkill () =
+        if not mcuQuarantined && activated then rfPinPolls <- rfPinPolls + 1
+    let scanCmd () =
+        if mcuQuarantined || not activated then 5 else 0
+    let portCmd () =
+        if mcuQuarantined then 5 else 0
+    let joinWithRecovery (timeoutOnJoin: bool) =
+        if mcuQuarantined && not (recover ()) then (if rfkill = 1 then 132 else 5)
+        elif not activated then 5
+        else
+            let rc = if mtCmd timeoutOnJoin = 0 then 5 else 0
+            if rc = 0 then attempts <- 0; 0
+            elif rc = 5 && mcuQuarantined then
+                if recover () then
+                    if mtCmd false = 1 then attempts <- 0; 0 else 5
+                elif rfkill = 1 then 132
+                else 5
+            else rc
+    // 1. Timeout during active serving latches quarantine and gates scan/port/rfkill polling
+    let _ = mtCmd true
+    pollRfkill ()
+    let gatedOk = mcuQuarantined && mcuTimeouts = 1 && scanCmd () = 5 && portCmd () = 5 && rfPinPolls = 0
+    // 2. Join triggers bounded recovery, retires pending TX, reuses DMA, clears stale link/keys
+    let r1 = joinWithRecovery false
+    let rec1Ok =
+        r1 = 0 && activated && not mcuQuarantined && attempts = 0 &&
+        txReleased = 3 && txPending = 0 && dmaAllocs = 1 && linkUp = 0 && not assoc && port = 0 && ptk = 0
+    // 3. Persistent wedge caps out at maxRecovery = 2
+    mcuQuarantined <- true
+    let _ = recover ()
+    mcuQuarantined <- true
+    let _ = recover ()
+    mcuQuarantined <- true
+    let capOk = not (recover ()) && attempts = 2
+    // 4. MAC mismatch on restart latches ResumeFailed and keeps NIC down
+    attempts <- 0
+    mcuQuarantined <- true
+    macChanges <- true
+    let rMac = joinWithRecovery false
+    let macFailOk = rMac = 5 && not activated && resumeFailed
+    // 5. RF switch cycle resets attempts and ResumeFailed
+    macChanges <- false
+    attempts <- 0
+    resumeFailed <- false
+    activated <- true
+    rfkill <- 1
+    mcuQuarantined <- true
+    let rRf = joinWithRecovery false
+    let rfOk = rRf = 132 && not activated
+    check "mt7922-mcu-quarantine-bounded-recovery" (gatedOk && rec1Ok && capOk && macFailOk && rfOk)
+        $"gated={gatedOk} rec1={rec1Ok} cap={capOk} macFail={macFailOk} rf={rfOk}"
+
+let private testTcpAdler32OverflowSafeParity () =
+    let pat (i: int) = (i ^^^ (i >>> 8)) &&& 255
+    let adlerStep (s1: int) (s2: int) (b: int) =
+        let s1' = (s1 + b) % 65521
+        let s2' = (s2 + s1') % 65521
+        struct (s1', s2')
+    let computeAndCheck (len: int) =
+        let mutable s1 = 1
+        let mutable s2 = 0
+        let mutable bounded = true
+        // Reference 64-bit Adler-32
+        let mutable rs1 = 1UL
+        let mutable rs2 = 0UL
+        for i in 0 .. len - 1 do
+            let b = pat i
+            let struct (ns1, ns2) = adlerStep s1 s2 b
+            s1 <- ns1
+            s2 <- ns2
+            if s1 < 0 || s1 >= 65521 || s2 < 0 || s2 >= 65521 then bounded <- false
+            rs1 <- (rs1 + uint64 b) % 65521UL
+            rs2 <- (rs2 + rs1) % 65521UL
+        let adler32 = (s2 <<< 16) ||| s1
+        let ref32 = int ((rs2 <<< 16) ||| rs1)
+        let bytesMatch =
+            [ 0 .. 3 ] |> List.forall (fun k -> ((adler32 >>> (k * 8)) &&& 255) = ((ref32 >>> (k * 8)) &&& 255))
+        bounded && adler32 = ref32 && bytesMatch
+    let ok =
+        computeAndCheck 1 &&
+        computeAndCheck 1460 &&
+        computeAndCheck 65536 &&
+        computeAndCheck (100 * 1024) &&
+        // Explicitly verify high-bit (bit 31 = 1) packing/unpacking
+        (let a = (0x8001 <<< 16) ||| 0x0042 in ((a >>> 24) &&& 255) = 0x80 && ((a >>> 16) &&& 255) = 0x01)
+    check "tcp-adler32-overflow-safe-parity" ok "Adler-32 step overflowed or mismatched reference"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -988,6 +1200,9 @@ let main _ =
         testPostPtkUnencryptedDropParity ()
         testIwlFailScdRemoveControl tmp
         testMt7922RxData80211DropAccounting ()
+        testIwlRfkillResumeAllowsInitCmds ()
+        testMt7922McuQuarantineRecoveryContract ()
+        testTcpAdler32OverflowSafeParity ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

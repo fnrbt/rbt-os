@@ -73,7 +73,12 @@ dev_os_check() {
     grep -aq '\[MT7922\] dev 14c3:0616' "$s" || { echo "driver did not find the MT7922"; return 1; }
     grep -aq '\[MT7922\] firmware running' "$s" || { echo "firmware never started"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
     grep -aq '\[WIFITEST\] done ok=' "$s" || { echo "test client did not finish"; tail -3 "$DEV_DIR/wifi.log"; return 1; }
-    for x in fsc-open fsc-wpa2 fsc-wpa3 fsc-6g; do
+    local expected="fsc-open fsc-wpa2 fsc-wpa3 fsc-6g"
+    if [[ -n ${WIFI_SCAN_EXPECT+x} ]]; then expected="$WIFI_SCAN_EXPECT"
+    elif [[ -n ${WIFI_ENV_SPEC:-} ]]; then
+        expected=$(python3 -I -c 'import sys; ssids=[]; [ssids.append(k.split("=",1)[1]) for e in sys.argv[1].split(";") for k in e.split(",") if k.startswith("ssid=") and k.split("=",1)[1] not in ssids]; print(" ".join(ssids))' "$WIFI_ENV_SPEC")
+    fi
+    for x in $expected; do
         grep -aq "\[WIFITEST\] bss '$x'" "$s" || { echo "scan did not list $x"; return 1; }
     done
     grep -aq "\[WIFITEST\] connected '$WF_SSID'" "$s" || { echo "no $WF_SECURITY connect"; return 1; }
