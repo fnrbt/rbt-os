@@ -2658,7 +2658,7 @@ let private usbHubFinishPort (hc: Controller) slot port status vacant =
                                     elif recovered &&& (1 <<< 10) <> 0 then XSPEED_HIGH
                                     else XSPEED_FULL
                                 let probeCc = xhciProbePort hc slot port speed
-                                if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS
+                                if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc slot
                             else xhciStatusOrGone hc slot
                 else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot
@@ -2882,13 +2882,13 @@ let private xhciScanRoot (hc: Controller) boot port =
                     let speed = (recovered >>> 10) &&& 0xF
                     if speed > 0 && xhciPortReady recovered 0 then
                         let probeCc = xhciProbePort hc 0 port speed
-                        if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS
-                    elif isOnes32 recovered || xhciDisconnected hc then XHCI_CC_GONE
-                    else CC_SUCCESS
-                elif isOnes32 ps || xhciDisconnected hc then XHCI_CC_GONE
-                else CC_SUCCESS
-            elif isOnes32 ps || xhciDisconnected hc then XHCI_CC_GONE
-            else CC_SUCCESS
+                        if probeCc = XHCI_CC_GONE then XHCI_CC_GONE else xhciStatusOrGone hc child
+                    elif isOnes32 recovered then XHCI_CC_GONE
+                    else xhciStatusOrGone hc child
+                elif isOnes32 ps then XHCI_CC_GONE
+                else xhciStatusOrGone hc child
+            elif isOnes32 ps then XHCI_CC_GONE
+            else xhciStatusOrGone hc child
         else xhciStatusOrGone hc child
     else xhciStatusOrGone hc child
 
