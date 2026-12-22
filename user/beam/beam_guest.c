@@ -217,7 +217,9 @@ void __attribute__((used)) beam_main(uint64_t pkg_cap) {
         !check_ok_atom(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, "verified") ||
         g_vm.stats.cap_clock_calls != 1U ||
         g_vm.stats.cap_random_calls != 1U ||
-        g_vm.stats.cap_pkg_calls != 1U ||
+        g_vm.stats.cap_pkg_bin_calls != 1U ||
+        g_vm.stats.cap_pkg_read_calls != 1U ||
+        g_vm.stats.cap_pkg_close_calls != 1U ||
         g_vm.stats.cap_denials != 3U) {
         rbt_pal_exit(13);
     }
@@ -332,7 +334,7 @@ void __attribute__((used)) beam_main(uint64_t pkg_cap) {
     }
     beam_vm_reset(&g_vm);
 
-    /* 12. Wave 5: streaming pkg_read/pkg_close & bounded log smoke check */
+    /* 12. Wave 5: streaming pkg_read/pkg_close against pal-test hello.txt & log_cap */
     beam_vm_init(&g_vm, aops, cops);
     if (beam_vm_load_module(&g_vm, g_beam_w5_caps, g_beam_w5_caps_len, &mod_idx) != BEAM_OK) {
         rbt_pal_exit(35);
@@ -342,7 +344,11 @@ void __attribute__((used)) beam_main(uint64_t pkg_cap) {
     }
     if (beam_vm_run(&g_vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) != BEAM_OK ||
         reason != beam_make_atom(g_vm.a_normal) ||
-        !check_ok_atom(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, "smoke_ok")) {
+        !check_ok_atom(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, "smoke_ok") ||
+        g_vm.stats.cap_pkg_bin_calls != 1U ||
+        g_vm.stats.cap_pkg_read_calls != 3U ||
+        g_vm.stats.cap_pkg_close_calls != 1U ||
+        g_vm.stats.cap_log_calls != 1U) {
         rbt_pal_exit(37);
     }
     beam_vm_reset(&g_vm);

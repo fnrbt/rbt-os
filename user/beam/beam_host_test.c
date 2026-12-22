@@ -36,6 +36,12 @@ static void host_free_pages(void *ctx, void *ptr, size_t bytes) {
     }
 }
 
+/* Real kernel-provisioned Packages/1 "pal-test" hello.txt asset (os/pal_probe.fs). */
+static const uint8_t k_pal_hello_bytes[] = "from-packages-1";
+static const uint64_t k_pal_hello_hi = 0xF694CE8DD5ED3057ULL;
+static const uint64_t k_pal_hello_lo = 0x69B458AD8C5C2657ULL;
+static const uint64_t k_pal_hello_size = sizeof(k_pal_hello_bytes) - 1U;
+
 /* ========================================================================= */
 /* Deterministic mock capability provider                                    */
 /* ========================================================================= */
@@ -543,10 +549,14 @@ static int test_caps(const uint8_t *beam, size_t len) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = {
         .granted = 1,
+        .revoked = 0,
         .clock_ns = 12345ULL,
-        .expected_hi = 0x0123456789ABCDEFULL,
-        .expected_lo = 0x0FEDCBA987654321ULL,
-        .asset_size = 15ULL
+        .expected_hi = k_pal_hello_hi,
+        .expected_lo = k_pal_hello_lo,
+        .asset_size = k_pal_hello_size,
+        .asset_data = k_pal_hello_bytes,
+        .open_handle = 0,
+        .log_len = 0U
     };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
@@ -571,12 +581,29 @@ static int test_caps(const uint8_t *beam, size_t len) {
           "caps returned {ok, verified}");
     CHECK(vm.stats.cap_clock_calls == 1U, "clock_ns called once");
     CHECK(vm.stats.cap_random_calls == 1U, "random called once");
-    CHECK(vm.stats.cap_pkg_calls == 1U, "pkg_open called once");
+    CHECK(vm.stats.cap_pkg_bin_calls == 1U, "pkg_open_bin called once");
+    CHECK(vm.stats.cap_pkg_read_calls == 1U, "pkg_read called once");
+    CHECK(vm.stats.cap_pkg_close_calls == 1U, "pkg_close called once");
     CHECK(vm.stats.cap_denials == 3U, "3 ambient BIF calls denied");
     beam_vm_reset(&vm);
     CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
 
-    /* 2. Revoked/missing capabilities fail closed with cap_denied */
+    /* 2. Unknown package hash fails closed with cap_denied */
+    cctx.expected_hi = k_pal_hello_hi ^ 1ULL;
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload caps.beam (unknown hash)");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn caps:main/0 (unknown hash)");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run caps:main/0 (unknown hash)");
+    CHECK(reason == beam_make_atom(vm.a_cap_denied), "unknown hash exited cap_denied");
+    CHECK(vm.stats.cap_denials == 1U, "cap_denials == 1 on unknown hash");
+    CHECK(vm.stats.cap_pkg_bin_calls == 0U, "unknown hash did not increment pkg_bin_calls");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    cctx.expected_hi = k_pal_hello_hi;
+
+    /* 3. Revoked/missing capabilities fail closed with cap_denied */
     cctx.granted = 0;
     beam_vm_init(&vm, aops, cops);
     CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload caps.beam");
@@ -589,7 +616,7 @@ static int test_caps(const uint8_t *beam, size_t len) {
     beam_vm_reset(&vm);
     CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
 
-    printf("PASS: test_caps (clock=1, rand=1, pkg=1, ambient_denied=3, revoked_denied=1)\n");
+    printf("PASS: test_caps (clock=1, rand=1, pkg_bin=1, read=1, close=1, ambient_denied=3, unknown_denied=1, revoked_denied=1)\n");
     return 0;
 }
 
@@ -622,10 +649,14 @@ static int test_w2_features(const uint8_t *beam, size_t len) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = {
         .granted = 1,
+        .revoked = 0,
         .clock_ns = 0ULL,
-        .expected_hi = 0xF123456789ABCDEFULL,
-        .expected_lo = 0xFEDCBA9876543210ULL,
-        .asset_size = 4096ULL
+        .expected_hi = k_pal_hello_hi,
+        .expected_lo = k_pal_hello_lo,
+        .asset_size = k_pal_hello_size,
+        .asset_data = k_pal_hello_bytes,
+        .open_handle = 0,
+        .log_len = 0U
     };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
@@ -686,8 +717,8 @@ static int test_w2_features(const uint8_t *beam, size_t len) {
     CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
           "run w2_features:pkg_bin_ok/0");
     CHECK(reason == beam_make_atom(vm.a_normal), "pkg_bin_ok exited normal");
-    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 4096),
-          "pkg_bin_ok returned {ok, 4096}");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, (int64_t)k_pal_hello_size),
+          "pkg_bin_ok returned {ok, 15}");
     CHECK(vm.stats.cap_pkg_bin_calls == 1U, "cap_pkg_bin_calls == 1");
     beam_vm_reset(&vm);
     CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
@@ -1332,16 +1363,15 @@ static int is_error_atom_tuple(const beam_vm_t *vm, const beam_term_t *buf, uint
 }
 
 static int test_w5_caps(const uint8_t *beam, size_t len) {
-    static const uint8_t asset_bytes[] = "RBT-BEAM-W5-STREAM!";
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = {
         .granted = 1,
         .revoked = 0,
         .clock_ns = 0ULL,
-        .expected_hi = 0x11223344ULL,
-        .expected_lo = 0x55667788ULL,
-        .asset_size = sizeof(asset_bytes) - 1U,
-        .asset_data = asset_bytes,
+        .expected_hi = k_pal_hello_hi,
+        .expected_lo = k_pal_hello_lo,
+        .asset_size = k_pal_hello_size,
+        .asset_data = k_pal_hello_bytes,
         .open_handle = 0,
         .log_len = 0U
     };
@@ -1363,7 +1393,7 @@ static int test_w5_caps(const uint8_t *beam, size_t len) {
     CHECK(reason == beam_make_atom(vm.a_normal) &&
           is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "verified"),
           "w5_caps:main returned {ok, verified}");
-    CHECK(vm.stats.cap_pkg_calls == 1U &&
+    CHECK(vm.stats.cap_pkg_bin_calls == 1U &&
           vm.stats.cap_pkg_read_calls == 3U &&
           vm.stats.cap_pkg_close_calls == 1U &&
           vm.stats.cap_log_calls == 2U,
@@ -1373,7 +1403,7 @@ static int test_w5_caps(const uint8_t *beam, size_t len) {
     beam_vm_reset(&vm);
     CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
 
-    /* 2. smoke/0 passes */
+    /* 2. smoke/0 passes (streaming pal-test hello.txt, EOF, stale=enoent, log) */
     beam_vm_init(&vm, aops, cops);
     CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
     CHECK(beam_vm_spawn(&vm, mod_idx, "smoke", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn w5_caps:smoke");
@@ -1381,6 +1411,13 @@ static int test_w5_caps(const uint8_t *beam, size_t len) {
     CHECK(reason == beam_make_atom(vm.a_normal) &&
           is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "smoke_ok"),
           "w5_caps:smoke returned {ok, smoke_ok}");
+    CHECK(vm.stats.cap_pkg_bin_calls == 1U &&
+          vm.stats.cap_pkg_read_calls == 3U &&
+          vm.stats.cap_pkg_close_calls == 1U &&
+          vm.stats.cap_log_calls == 1U,
+          "w5_caps:smoke stats match");
+    CHECK(cctx.log_len == 24U && memcmp(cctx.log_buf + 13U, "beam w5 ok\n", 11U) == 0,
+          "captured smoke log bytes match");
     beam_vm_reset(&vm);
 
     /* 3. Revoked capabilities return {error, revoked} cleanly without crashing */

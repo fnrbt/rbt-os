@@ -1056,6 +1056,11 @@ def build_supervision() -> bytes:
     return b.build()
 
 
+# Real kernel-provisioned Packages/1 "pal-test" hello.txt asset (os/pal_probe.fs).
+PAL_TEST_HELLO_BYTES = b"from-packages-1"
+PAL_TEST_HELLO_SHA256_PREFIX = bytes.fromhex("F694CE8DD5ED305769B458AD8C5C2657")
+
+
 def build_caps() -> bytes:
     """Capability grant & strict ambient-BIF denial fixture."""
     b = BeamBuilder("caps")
@@ -1063,6 +1068,9 @@ def build_caps() -> bytes:
     b.export("try_os_cmd", 0, 30)
     b.export("try_file_open", 0, 32)
     b.export("try_tcp_connect", 0, 34)
+
+    hello_hash = b.lit(PAL_TEST_HELLO_SHA256_PREFIX)
+    hello_data = b.lit(PAL_TEST_HELLO_BYTES)
 
     # Helper wait_down_denied/1 (Y0=Ref, Y1=Pid passed via X0=Pid, X1=Ref)
     b.label(20)
@@ -1111,18 +1119,23 @@ def build_caps() -> bytes:
     b.bif1(9, "erlang", "byte_size", X(0), X(1))
     b.is_eq_exact(9, X(1), I(8))
 
-    # 3. rbt_cap:pkg_open(HashHi, HashLo) -> must return {ok, Handle, Size}
-    b.move(I(0x0123456789ABCDEF), X(0))
-    b.move(I(0x0FEDCBA987654321), X(1))
-    b.call_ext(2, "rbt_cap", "pkg_open")
+    # 3. rbt_cap:pkg_open_bin(hello.txt SHA-256 prefix) -> {ok, Handle, 15}
+    b.move(hello_hash, X(0))
+    b.call_ext(1, "rbt_cap", "pkg_open_bin")
     b.is_tuple(9, X(0))
     b.test_arity(9, X(0), 3)
     b.get_tuple_element(X(0), 0, X(1))
     b.is_eq_exact(9, X(1), b.A("ok"))
-    b.get_tuple_element(X(0), 1, X(1))
-    b.is_integer(9, X(1))
-    b.get_tuple_element(X(0), 2, X(1))
-    b.is_integer(9, X(1))
+    b.get_tuple_element(X(0), 1, Y(0))
+    b.is_integer(9, Y(0))
+    b.get_tuple_element(X(0), 2, Y(1))
+    b.is_eq_exact(9, Y(1), I(len(PAL_TEST_HELLO_BYTES)))
+
+    # 3b. Stream-read "from-packages-1" and close the asset handle
+    b.gc_bif3(9, 0, "rbt_cap", "pkg_read", Y(0), I(0), I(len(PAL_TEST_HELLO_BYTES)), X(0))
+    b.is_eq_exact(9, X(0), hello_data)
+    b.bif1(9, "rbt_cap", "pkg_close", Y(0), X(0))
+    b.is_eq_exact(9, X(0), b.A("ok"))
 
     # 4. Denied ambient BIF: os:cmd/1
     b.move(b.A("caps"), X(0))
@@ -1206,7 +1219,7 @@ def build_w2_features() -> bytes:
     b.export("pkg_bin_bad_len", 0, 80)
 
     cfg_lit = b.lit((AtomRef("cfg"), 42, [1, 2]))
-    hash16_ok = b.lit(bytes.fromhex("F123456789ABCDEFFEDCBA9876543210"))
+    hash16_ok = b.lit(PAL_TEST_HELLO_SHA256_PREFIX)
     hash15_bad = b.lit(bytes.fromhex("0102030405060708090A0B0C0D0E0F"))
     neg_big_lit = b.lit(-5000000000)
 
@@ -2355,8 +2368,9 @@ def build_w5_caps() -> bytes:
     b.export("revoked_close", 0, 44)
     b.export("revoked_log", 0, 48)
 
-    lit_chunk1 = b.lit(b"RBT-BEAM")
-    lit_chunk2 = b.lit(b"-W5-STREAM!")
+    lit_hello_hash = b.lit(PAL_TEST_HELLO_SHA256_PREFIX)
+    lit_chunk1 = b.lit(PAL_TEST_HELLO_BYTES[:8])
+    lit_chunk2 = b.lit(PAL_TEST_HELLO_BYTES[8:])
     lit_hello = b.lit(b"hello")
     lit_part = b.lit(b"beam")
     lit_bad_ctrl = b.lit(bytes([1, 2]))
@@ -2369,20 +2383,22 @@ def build_w5_caps() -> bytes:
     b.func_info("main", 0)
     b.label(2)
     b.allocate(2, 0)
-    # Open asset (0x11223344, 0x55667788) -> {ok, H, Sz} (Sz = 19)
-    b.bif2(99, "rbt_cap", "pkg_open", I(0x11223344), I(0x55667788), X(0))
+    # Open pal-test hello.txt ("from-packages-1", 15 bytes) via 128-bit hash
+    b.move(lit_hello_hash, X(0))
+    b.call_ext(1, "rbt_cap", "pkg_open_bin")
     b.is_tuple(99, X(0))
     b.test_arity(99, X(0), 3)
     b.get_tuple_element(X(0), 0, X(1))
     b.is_eq_exact(99, X(1), b.A("ok"))
     b.get_tuple_element(X(0), 1, Y(0))  # handle
-    b.get_tuple_element(X(0), 2, Y(1))  # size (19)
+    b.get_tuple_element(X(0), 2, Y(1))  # size (15)
+    b.is_eq_exact(99, Y(1), I(len(PAL_TEST_HELLO_BYTES)))
 
-    # Chunk 1: offset=0, max_len=8 -> <<"RBT-BEAM">>
+    # Chunk 1: offset=0, max_len=8 -> <<"from-pac">>
     b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(0), I(8), X(0))
     b.is_eq_exact(99, X(0), lit_chunk1)
 
-    # Chunk 2: offset=8, max_len=16 -> <<"-W5-STREAM!">> (11 bytes, partial at EOF)
+    # Chunk 2: offset=8, max_len=16 -> <<"kages-1">> (7 bytes, partial at EOF)
     b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(8), I(16), X(0))
     b.is_eq_exact(99, X(0), lit_chunk2)
 
@@ -2456,20 +2472,41 @@ def build_w5_caps() -> bytes:
     b.deallocate(2)
     b.ret()
 
-    # smoke/0: freestanding-safe smoke check (no hard-coded asset bytes required)
+    # smoke/0: live pal-probe smoke check against pal-test hello.txt & log_cap
     b.label(21)
     b.func_info("smoke", 0)
     b.label(22)
-    b.bif1(99, "rbt_cap", "log", lit_smoke_log, X(0))
-    # Accept ok or {error, _} (must not crash scheduler)
-    b.is_eq_exact(24, X(0), b.A("ok"))
-    b.jump(26)
-    b.label(24)
+    b.allocate(2, 0)
+    b.move(lit_hello_hash, X(0))
+    b.call_ext(1, "rbt_cap", "pkg_open_bin")
     b.is_tuple(99, X(0))
-    b.test_arity(99, X(0), 2)
+    b.test_arity(99, X(0), 3)
     b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(99, X(1), b.A("ok"))
+    b.get_tuple_element(X(0), 1, Y(0))  # handle
+    b.get_tuple_element(X(0), 2, Y(1))  # size (15)
+    b.is_eq_exact(99, Y(1), I(len(PAL_TEST_HELLO_BYTES)))
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(0), I(8), X(0))
+    b.is_eq_exact(99, X(0), lit_chunk1)
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(8), I(16), X(0))
+    b.is_eq_exact(99, X(0), lit_chunk2)
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), Y(1), I(8), X(0))
+    b.bif1(99, "erlang", "byte_size", X(0), X(0))
+    b.is_eq_exact(99, X(0), I(0))
+    b.bif1(99, "rbt_cap", "pkg_close", Y(0), X(0))
+    b.is_eq_exact(99, X(0), b.A("ok"))
+    b.gc_bif3(99, 0, "rbt_cap", "pkg_read", Y(0), I(0), I(4), X(0))
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
     b.is_eq_exact(99, X(1), b.A("error"))
-    b.label(26)
+    b.is_eq_exact(99, X(2), b.A("enoent"))
+    b.bif1(99, "rbt_cap", "pkg_close", Y(0), X(0))
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(99, X(1), b.A("error"))
+    b.is_eq_exact(99, X(2), b.A("enoent"))
+    b.bif1(99, "rbt_cap", "log", lit_smoke_log, X(0))
+    b.is_eq_exact(99, X(0), b.A("ok"))
     b.gc_bif3(99, 0, "rbt_cap", "pkg_read", I(0), I(0), I(8), X(0))
     b.get_tuple_element(X(0), 1, X(1))
     b.is_eq_exact(99, X(1), b.A("einval"))
@@ -2480,6 +2517,7 @@ def build_w5_caps() -> bytes:
     b.get_tuple_element(X(0), 1, X(1))
     b.is_eq_exact(99, X(1), b.A("einval"))
     b.put_tuple2(X(0), [b.A("ok"), b.A("smoke_ok")])
+    b.deallocate(2)
     b.ret()
 
     # badarg_read/0: non-integer handle -> crashes badarg
