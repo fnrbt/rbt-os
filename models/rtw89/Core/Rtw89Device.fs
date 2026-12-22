@@ -42,6 +42,7 @@ type Rtw89Device(dma: IRtw89Dma) =
 
     let mutable loopbackEnabled = false
     let mutable onTxFrame: (byte[] -> unit) = fun _ -> ()
+    let mutable onCh12Trace: (byte[] -> unit) = fun _ -> ()
     let mutable faultDmaError = false
 
     let mutable txFramesCount = 0
@@ -270,6 +271,7 @@ type Rtw89Device(dma: IRtw89Dma) =
         and set v = loopbackEnabled <- v
 
     member _.SetTxFrameHook(hook: byte[] -> unit) = onTxFrame <- hook
+    member _.SetCh12TraceHook(hook: byte[] -> unit) = onCh12Trace <- hook
     member _.InjectDmaFault(enabled: bool) = faultDmaError <- enabled
 
     member _.TriggerSerFault(reason: string) =
@@ -325,18 +327,33 @@ type Rtw89Device(dma: IRtw89Dma) =
         | Rtw89Regs.R_AX_WCPU_FW_CTRL ->
             fw.WriteCtrl value
         | Rtw89Regs.R_AX_PCIE_INIT_CFG1 ->
-            pcieInitCfg1 <- value
+            // B_AX_RST_BDRAM (BIT(3)) self-clears immediately once BDRAM reset finishes.
+            pcieInitCfg1 <- value &&& ~~~Rtw89Regs.B_AX_RST_BDRAM
         | Rtw89Regs.R_AX_PCIE_DMA_STOP1 ->
             pcieDmaStop1 <- value
-            ach0.Stopped <- (value &&& Rtw89Regs.B_AX_STOP_ACH0) <> 0u
-            ch12.Stopped <- (value &&& Rtw89Regs.B_AX_STOP_CH12) <> 0u
-            rxq.Stopped  <- (value &&& Rtw89Regs.B_AX_STOP_RXQ) <> 0u
-            rpq.Stopped  <- (value &&& Rtw89Regs.B_AX_STOP_RPQ) <> 0u
+            // Real RTL8852AE R_AX_PCIE_DMA_STOP1 layout sets bits 8..19 for ACH/MGQ/HIQ
+            // and clears BIT(18) (0x40000) for CH12 FWCMD and BIT(20) (0x100000) for RX/RPQ.
+            // Keep legacy bit layout when none of bits 8..11 are set (used by os/rtw89.fs/tests).
+            if (value &&& 0x00000F00u) <> 0u then
+                ach0.Stopped <- (value &&& 0x00000100u) <> 0u
+                ch12.Stopped <- (value &&& 0x00040000u) <> 0u
+                rxq.Stopped  <- (value &&& 0x00100000u) <> 0u
+                rpq.Stopped  <- (value &&& 0x00100000u) <> 0u
+            else
+                ach0.Stopped <- (value &&& Rtw89Regs.B_AX_STOP_ACH0) <> 0u
+                ch12.Stopped <- (value &&& Rtw89Regs.B_AX_STOP_CH12) <> 0u
+                rxq.Stopped  <- (value &&& Rtw89Regs.B_AX_STOP_RXQ) <> 0u
+                rpq.Stopped  <- (value &&& Rtw89Regs.B_AX_STOP_RPQ) <> 0u
         | Rtw89Regs.R_AX_TXBD_RWPTR_CLR1 ->
             if (value &&& Rtw89Regs.B_AX_CLR_ACH0_IDX) <> 0u then
                 ach0.HostIdx <- 0us
                 ach0.HwIdx <- 0us
             if (value &&& Rtw89Regs.B_AX_CLR_CH12_IDX) <> 0u then
+                ch12.HostIdx <- 0us
+                ch12.HwIdx <- 0us
+        | Rtw89Regs.R_AX_TXBD_RWPTR_CLR2 ->
+            // Real RTL8852AE clears CH12 (FWCMD) indices via 0x1314.
+            if (value &&& 0x3u) <> 0u then
                 ch12.HostIdx <- 0us
                 ch12.HwIdx <- 0us
         | Rtw89Regs.R_AX_RXBD_RWPTR_CLR ->
@@ -363,7 +380,9 @@ type Rtw89Device(dma: IRtw89Dma) =
             drainTxRing &ach0 Rtw89Regs.B_AX_TXDMA_CH0_INT_EN handleAch0Tx
         | Rtw89Regs.R_AX_CH12_TXBD_IDX ->
             ch12.HostIdx <- uint16 (value &&& 0xFFFFu)
-            drainTxRing &ch12 Rtw89Regs.B_AX_TXDMA_CH12_INT_EN fw.ProcessCh12Packet
+            drainTxRing &ch12 Rtw89Regs.B_AX_TXDMA_CH12_INT_EN (fun pkt ->
+                onCh12Trace pkt
+                fw.ProcessCh12Packet pkt)
         | Rtw89Regs.R_AX_PCIE_HIMR00 ->
             himr00 <- value
             updateIrq ()
@@ -401,6 +420,9 @@ type Rtw89Device(dma: IRtw89Dma) =
             ch12.Desa <- (ch12.Desa &&& 0x00000000FFFFFFFFUL) ||| (uint64 value <<< 32)
         | _ ->
             mac.Write32(offset, value) |> ignore
+            // Reset WCPU firmware state when WCPU_EN is explicitly cleared (e.g. reload).
+            if offset = Rtw89Regs.R_AX_PLATFORM_ENABLE && (value &&& Rtw89Regs.B_AX_WCPU_EN) = 0u then
+                fw.Reset()
             // When platform + MAC CPU enable completes, let WCPU advertise FWDL readiness.
             if offset = Rtw89Regs.R_AX_PLATFORM_ENABLE || offset = Rtw89Regs.R_AX_SYS_FUNC_EN then
                 match mac.State with

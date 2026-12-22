@@ -156,6 +156,7 @@ type private PortState(index: int, host: IAhciHost, onIrqChange: unit -> unit, o
 
     let mutable lastD2hFis: byte[] = Array.zeroCreate<byte> 20
     let mutable lastPioSetupFis: byte[] = Array.zeroCreate<byte> 20
+    let mutable lastSdbFis: byte[] = Array.zeroCreate<byte> 8
 
     let clbAddr () = uint64 clb ||| (uint64 clbu <<< 32)
     let fbAddr () = uint64 fb ||| (uint64 fbu <<< 32)
@@ -222,6 +223,33 @@ type private PortState(index: int, host: IAhciHost, onIrqChange: unit -> unit, o
                 pxIs <- pxIs ||| PxIsHbds
 
         pxIs <- pxIs ||| PxIsPss
+
+    let deliverSdbFis (slot: int) (status: byte) (error: byte) (raiseIrq: bool) =
+        // SDB FIS keeps DRDY/DSC/ERR bits updated in PxTFD.
+        pxTfd <- packTfd error status
+        let fis = Array.zeroCreate<byte> 8
+        fis.[0] <- FisTypeSdb
+        fis.[1] <- if raiseIrq then 0x40uy else 0x00uy
+        fis.[2] <- status &&& 0x77uy
+        fis.[3] <- error
+        let sactMask = 1u <<< slot
+        writeU32 fis 4 sactMask
+        Buffer.BlockCopy(fis, 0, lastSdbFis, 0, 8)
+
+        let fbBase = fbAddr ()
+        if (pxCmd &&& PxCmdFre) <> 0u && fbBase <> 0UL then
+            if not (host.DmaWrite(fbBase + uint64 FisOffSdb, fis, 0, 8)) then
+                pxIs <- pxIs ||| PxIsHbds
+
+        pxSact <- pxSact &&& ~~~sactMask
+        if raiseIrq then
+            pxIs <- pxIs ||| PxIsSdbs
+
+    let failFpdma (slot: int) (errMask: uint32) (ataErr: byte) =
+        pxIs <- pxIs ||| errMask ||| PxIsTfes
+        deliverSdbFis slot AtaStError ataErr true
+        pxCi <- pxCi &&& ~~~(1u <<< slot)
+        onStat (false, true, 0UL, 0UL)
 
     let failCommand (slot: int) (errMask: uint32) (ataErr: byte) (lba: uint64) (count: uint16) (device: byte) =
         pxIs <- pxIs ||| errMask ||| PxIsTfes
@@ -342,6 +370,16 @@ type private PortState(index: int, host: IAhciHost, onIrqChange: unit -> unit, o
                             let device = cfis.[7]
                             let rawCount = uint16 cfis.[12] ||| (uint16 cfis.[13] <<< 8)
                             let extSectors = if rawCount = 0us then 65536UL else uint64 rawCount
+                            // 28-bit CHS/LBA commands use 28-bit LBA and 8-bit count (0 -> 256).
+                            let lba28 =
+                                uint64 cfis.[4]
+                                ||| (uint64 cfis.[5] <<< 8)
+                                ||| (uint64 cfis.[6] <<< 16)
+                                ||| (uint64 (cfis.[7] &&& 0x0Fuy) <<< 24)
+                            let sec28 = if cfis.[12] = 0uy then 256UL else uint64 cfis.[12]
+                            // FPDMA (NCQ) carries the 16-bit sector count in Features (0 -> 65536).
+                            let fpdmaRawCount = uint16 cfis.[3] ||| (uint16 cfis.[11] <<< 8)
+                            let fpdmaSectors = if fpdmaRawCount = 0us then 65536UL else uint64 fpdmaRawCount
 
                             match cmd with
                             | AtaCmdIdentifyDevice ->
@@ -362,13 +400,17 @@ type private PortState(index: int, host: IAhciHost, onIrqChange: unit -> unit, o
                                             pxCi <- pxCi &&& ~~~(1u <<< slot)
                                             onStat (true, false, uint64 xfer, 0UL)
 
-                            | AtaCmdReadDmaExt ->
-                                if not (d.CanAccess(lba, extSectors)) then
-                                    failCommand slot 0u AtaErrIdnf lba rawCount device
-                                elif extSectors > uint64 (Int32.MaxValue / SectorSize) then
-                                    failCommand slot 0u AtaErrIdnf lba rawCount device
+                            | AtaCmdReadDmaExt
+                            | AtaCmdReadDma ->
+                                let reqLba, reqSectors, retCount =
+                                    if cmd = AtaCmdReadDmaExt then (lba, extSectors, rawCount)
+                                    else (lba28, sec28, uint16 cfis.[12])
+                                if not (d.CanAccess(reqLba, reqSectors)) then
+                                    failCommand slot 0u AtaErrIdnf reqLba retCount device
+                                elif reqSectors > uint64 (Int32.MaxValue / SectorSize) then
+                                    failCommand slot 0u AtaErrIdnf reqLba retCount device
                                 else
-                                    let byteCount = int (extSectors * uint64 SectorSize)
+                                    let byteCount = int (reqSectors * uint64 SectorSize)
                                     match parsePrdt ctba prdtl with
                                     | Error errBit -> failHostBus slot errBit
                                     | Ok (entries, prdCap, _) ->
@@ -376,28 +418,32 @@ type private PortState(index: int, host: IAhciHost, onIrqChange: unit -> unit, o
                                             failHostBus slot PxIsOfs
                                         else
                                             let tmp = Array.zeroCreate<byte> byteCount
-                                            if not (d.ReadSectors(lba, extSectors, tmp, 0)) then
-                                                failCommand slot 0u AtaErrUnc lba rawCount device
+                                            if not (d.ReadSectors(reqLba, reqSectors, tmp, 0)) then
+                                                failCommand slot 0u AtaErrUnc reqLba retCount device
                                             else
                                                 match scatterWrite entries tmp byteCount with
                                                 | Error errBit -> failHostBus slot errBit
                                                 | Ok (xfer, dpsIrq) ->
                                                     writePrdbc hdrAddr (uint32 xfer)
-                                                    deliverD2hFis AtaStReady 0uy lba rawCount device true
+                                                    deliverD2hFis AtaStReady 0uy reqLba retCount device true
                                                     if dpsIrq then pxIs <- pxIs ||| PxIsDps
                                                     pxCi <- pxCi &&& ~~~(1u <<< slot)
                                                     onStat (true, false, uint64 xfer, 0UL)
 
-                            | AtaCmdWriteDmaExt ->
-                                if not (d.CanAccess(lba, extSectors)) then
-                                    failCommand slot 0u AtaErrIdnf lba rawCount device
-                                elif extSectors > uint64 (Int32.MaxValue / SectorSize) then
-                                    failCommand slot 0u AtaErrIdnf lba rawCount device
+                            | AtaCmdWriteDmaExt
+                            | AtaCmdWriteDma ->
+                                let reqLba, reqSectors, retCount =
+                                    if cmd = AtaCmdWriteDmaExt then (lba, extSectors, rawCount)
+                                    else (lba28, sec28, uint16 cfis.[12])
+                                if not (d.CanAccess(reqLba, reqSectors)) then
+                                    failCommand slot 0u AtaErrIdnf reqLba retCount device
+                                elif reqSectors > uint64 (Int32.MaxValue / SectorSize) then
+                                    failCommand slot 0u AtaErrIdnf reqLba retCount device
                                 elif not isWrite then
                                     // Direction mismatch in command header.
-                                    failCommand slot PxIsHbds AtaErrAbrt lba rawCount device
+                                    failCommand slot PxIsHbds AtaErrAbrt reqLba retCount device
                                 else
-                                    let byteCount = int (extSectors * uint64 SectorSize)
+                                    let byteCount = int (reqSectors * uint64 SectorSize)
                                     match parsePrdt ctba prdtl with
                                     | Error errBit -> failHostBus slot errBit
                                     | Ok (entries, prdCap, _) ->
@@ -408,23 +454,105 @@ type private PortState(index: int, host: IAhciHost, onIrqChange: unit -> unit, o
                                             match gatherRead entries tmp byteCount with
                                             | Error errBit -> failHostBus slot errBit
                                             | Ok (xfer, dpsIrq) ->
-                                                if not (d.WriteSectors(lba, extSectors, tmp, 0)) then
-                                                    failCommand slot 0u AtaErrUnc lba rawCount device
+                                                if not (d.WriteSectors(reqLba, reqSectors, tmp, 0)) then
+                                                    failCommand slot 0u AtaErrUnc reqLba retCount device
                                                 else
                                                     writePrdbc hdrAddr (uint32 xfer)
-                                                    deliverD2hFis AtaStReady 0uy lba rawCount device true
+                                                    deliverD2hFis AtaStReady 0uy reqLba retCount device true
                                                     if dpsIrq then pxIs <- pxIs ||| PxIsDps
                                                     pxCi <- pxCi &&& ~~~(1u <<< slot)
                                                     onStat (true, false, 0UL, uint64 xfer)
 
-                            | AtaCmdFlushCacheExt ->
+                            | AtaCmdReadFpdmaQueued ->
+                                if not (d.CanAccess(lba, fpdmaSectors)) || fpdmaSectors > uint64 (Int32.MaxValue / SectorSize) then
+                                    failFpdma slot 0u AtaErrIdnf
+                                else
+                                    let byteCount = int (fpdmaSectors * uint64 SectorSize)
+                                    match parsePrdt ctba prdtl with
+                                    | Error errBit -> failHostBus slot errBit
+                                    | Ok (entries, prdCap, _) ->
+                                        if prdCap < int64 byteCount then
+                                            failFpdma slot PxIsOfs AtaErrAbrt
+                                        else
+                                            let tmp = Array.zeroCreate<byte> byteCount
+                                            if not (d.ReadSectors(lba, fpdmaSectors, tmp, 0)) then
+                                                failFpdma slot 0u AtaErrUnc
+                                            else
+                                                match scatterWrite entries tmp byteCount with
+                                                | Error errBit -> failFpdma slot errBit AtaErrAbrt
+                                                | Ok (xfer, dpsIrq) ->
+                                                    writePrdbc hdrAddr (uint32 xfer)
+                                                    deliverSdbFis slot AtaStReady 0uy true
+                                                    if dpsIrq then pxIs <- pxIs ||| PxIsDps
+                                                    pxCi <- pxCi &&& ~~~(1u <<< slot)
+                                                    onStat (true, false, uint64 xfer, 0UL)
+
+                            | AtaCmdWriteFpdmaQueued ->
+                                if not (d.CanAccess(lba, fpdmaSectors)) || fpdmaSectors > uint64 (Int32.MaxValue / SectorSize) then
+                                    failFpdma slot 0u AtaErrIdnf
+                                elif not isWrite then
+                                    failFpdma slot PxIsHbds AtaErrAbrt
+                                else
+                                    let byteCount = int (fpdmaSectors * uint64 SectorSize)
+                                    match parsePrdt ctba prdtl with
+                                    | Error errBit -> failHostBus slot errBit
+                                    | Ok (entries, prdCap, _) ->
+                                        if prdCap < int64 byteCount then
+                                            failFpdma slot PxIsOfs AtaErrAbrt
+                                        else
+                                            let tmp = Array.zeroCreate<byte> byteCount
+                                            match gatherRead entries tmp byteCount with
+                                            | Error errBit -> failFpdma slot errBit AtaErrAbrt
+                                            | Ok (xfer, dpsIrq) ->
+                                                if not (d.WriteSectors(lba, fpdmaSectors, tmp, 0)) then
+                                                    failFpdma slot 0u AtaErrUnc
+                                                else
+                                                    writePrdbc hdrAddr (uint32 xfer)
+                                                    deliverSdbFis slot AtaStReady 0uy true
+                                                    if dpsIrq then pxIs <- pxIs ||| PxIsDps
+                                                    pxCi <- pxCi &&& ~~~(1u <<< slot)
+                                                    onStat (true, false, 0UL, uint64 xfer)
+
+                            | AtaCmdFlushCacheExt
+                            | AtaCmdFlushCache ->
                                 d.Flush()
                                 writePrdbc hdrAddr 0u
                                 deliverD2hFis AtaStReady 0uy 0UL 0us device true
                                 pxCi <- pxCi &&& ~~~(1u <<< slot)
                                 onStat (false, false, 0UL, 0UL)
 
+                            | AtaCmdReadNativeMaxExt ->
+                                let maxLba = d.SectorCount - 1UL
+                                writePrdbc hdrAddr 0u
+                                deliverD2hFis AtaStReady 0uy maxLba 0us 0x40uy true
+                                pxCi <- pxCi &&& ~~~(1u <<< slot)
+                                onStat (true, false, 0UL, 0UL)
+
+                            | AtaCmdReadNativeMax ->
+                                let maxLba = min (d.SectorCount - 1UL) 0x0FFFFFFFUL
+                                let devOut = 0x40uy ||| byte ((maxLba >>> 24) &&& 0x0FUL)
+                                writePrdbc hdrAddr 0u
+                                deliverD2hFis AtaStReady 0uy (maxLba &&& 0x00FFFFFFUL) 0us devOut true
+                                pxCi <- pxCi &&& ~~~(1u <<< slot)
+                                onStat (true, false, 0UL, 0UL)
+
+                            | AtaCmdSetFeatures
+                            | AtaCmdStandbyImmediate
+                            | AtaCmdIdleImmediate
+                            | AtaCmdSleep ->
+                                writePrdbc hdrAddr 0u
+                                deliverD2hFis AtaStReady 0uy 0UL 0us device true
+                                pxCi <- pxCi &&& ~~~(1u <<< slot)
+                                onStat (true, false, 0UL, 0UL)
+
+                            | AtaCmdCheckPowerMode ->
+                                writePrdbc hdrAddr 0u
+                                deliverD2hFis AtaStReady 0uy 0UL 0x00FFus device true
+                                pxCi <- pxCi &&& ~~~(1u <<< slot)
+                                onStat (true, false, 0UL, 0UL)
+
                             | _ ->
+                                host.Log ($"port {index}: unsupported ATA cmd 0x{cmd:x2} feat=0x{cfis.[3]:x2} lba=0x{lba:x} cnt={rawCount}")
                                 failCommand slot 0u AtaErrAbrt lba rawCount device
 
     let processPendingCommands () =
@@ -446,6 +574,7 @@ type private PortState(index: int, host: IAhciHost, onIrqChange: unit -> unit, o
     member _.HasPendingIrq = (pxIs &&& pxIe) <> 0u
     member _.LastD2hFis = Array.copy lastD2hFis
     member _.LastPioSetupFis = Array.copy lastPioSetupFis
+    member _.LastSdbFis = Array.copy lastSdbFis
 
     member _.AttachDisk(d: SataDisk) =
         disk <- Some d
@@ -478,6 +607,7 @@ type private PortState(index: int, host: IAhciHost, onIrqChange: unit -> unit, o
         pxDevSlp <- 0u
         Array.Clear(lastD2hFis, 0, lastD2hFis.Length)
         Array.Clear(lastPioSetupFis, 0, lastPioSetupFis.Length)
+        Array.Clear(lastSdbFis, 0, lastSdbFis.Length)
         setDiskIdleState ()
 
     member _.Read32(off: int) : uint32 =

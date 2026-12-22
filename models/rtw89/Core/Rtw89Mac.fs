@@ -36,6 +36,7 @@ type Rtw89Mac() =
     let mutable sysCfg1 = 0x00001000u    // chip ver 1 (B-cut style)
     let mutable sysCfg2 = 0x00000000u
     let mutable dmacFuncEn = 0u
+    let mutable dmacClkEn = 0u
     let mutable cmacFuncEn = 0u
     let mutable efuseCtrl = Rtw89Regs.B_AX_EF_RDY
     let mutable efuseCtrl1 = 0u
@@ -82,7 +83,7 @@ type Rtw89Mac() =
         | Fault _ -> ()
         | _ ->
             let sysReady =
-                (sysPwCtrl &&& Rtw89Regs.B_AX_RDY_SYSPWR) <> 0u
+                (sysPwCtrl &&& (Rtw89Regs.B_AX_RDY_SYSPWR ||| 0x00020000u)) <> 0u
                 && (sysIsoCtrl &&& Rtw89Regs.B_AX_ISO_EB2CORE) = 0u
             let macOk =
                 sysReady
@@ -160,6 +161,7 @@ type Rtw89Mac() =
         platformEnable <- 0u
         hciOptCtrl <- 0u
         dmacFuncEn <- 0u
+        dmacClkEn <- 0u
         cmacFuncEn <- 0u
         efuseCtrl <- Rtw89Regs.B_AX_EF_RDY
         efuseCtrl1 <- 0u
@@ -201,6 +203,11 @@ type Rtw89Mac() =
         | Rtw89Regs.R_AX_SYS_CFG1 -> Some sysCfg1
         | Rtw89Regs.R_AX_SYS_CFG2 -> Some sysCfg2
         | Rtw89Regs.R_AX_DMAC_FUNC_EN -> Some dmacFuncEn
+        | Rtw89Regs.R_AX_DMAC_CLK_EN -> Some dmacClkEn
+        | Rtw89Regs.R_AX_WDE_INI_STATUS ->
+            Some (if (dmacFuncEn &&& Rtw89Regs.B_AX_DLE_WDE_EN) <> 0u then Rtw89Regs.B_AX_DLE_MGN_INI_RDY else 0u)
+        | Rtw89Regs.R_AX_PLE_INI_STATUS ->
+            Some (if (dmacFuncEn &&& Rtw89Regs.B_AX_DLE_WDE_EN) <> 0u then Rtw89Regs.B_AX_DLE_MGN_INI_RDY else 0u)
         | Rtw89Regs.R_AX_CMAC_FUNC_EN -> Some cmacFuncEn
         | Rtw89Regs.R_AX_H2CREG_DATA0 -> Some h2cReg.[0]
         | Rtw89Regs.R_AX_H2CREG_DATA1 -> Some h2cReg.[1]
@@ -236,15 +243,24 @@ type Rtw89Mac() =
             true
         | Rtw89Regs.R_AX_SYS_PW_CTRL ->
             sysPwCtrl <- value
-            // Real RTL8852AE power-on sequence (rtw8852a_pwron) clears HPDN (0x0005 BIT(2)),
-            // then polls 0x0006 BIT(1) (hardware B_AX_RDY_SYSPWR = BIT(17)) == 1 and
-            // 0x0005 BIT(1) (WLSUS) == 0. Keep legacy bit 8 (0x100) for repo tests too.
+            // Real RTL8852AE power-on sequence (rtw8852a_pwron) performs byte writes
+            // to 0x0005/0x0006 without setting B_AX_SOP_WLFW (0x0004 BIT(0)):
+            //   - clearing HPDN (0x0005 BIT(2)) asserts hardware B_AX_RDY_SYSPWR (0x0006 BIT(1))
+            //   - setting B_AX_APFN_ONMAC (0x0005 BIT(0)) self-clears to 0 when done.
+            // Legacy repo driver/tests write full 32-bit SOP_WLFW and expect 0x100 asserted.
+            let isLegacyFullWrite = (value &&& Rtw89Regs.B_AX_SOP_WLFW) <> 0u
             if (value &&& Rtw89Regs.B_AX_APDM_HPDN) = 0u then
-                sysPwCtrl <-
-                    (sysPwCtrl &&& ~~~Rtw89Regs.B_AX_AFSM_WLSUS_EN)
-                    ||| Rtw89Regs.B_AX_RDY_SYSPWR
-                    ||| Rtw89Regs.B_AX_XCLK_VLD
-                    ||| 0x00020000u
+                if isLegacyFullWrite then
+                    sysPwCtrl <-
+                        (sysPwCtrl &&& ~~~Rtw89Regs.B_AX_AFSM_WLSUS_EN)
+                        ||| Rtw89Regs.B_AX_RDY_SYSPWR
+                        ||| Rtw89Regs.B_AX_XCLK_VLD
+                        ||| 0x00020000u
+                else
+                    sysPwCtrl <-
+                        (sysPwCtrl &&& ~~~(Rtw89Regs.B_AX_AFSM_WLSUS_EN ||| Rtw89Regs.B_AX_RDY_SYSPWR))
+                        ||| Rtw89Regs.B_AX_XCLK_VLD
+                        ||| 0x00020000u
             else
                 sysPwCtrl <- sysPwCtrl &&& ~~~(Rtw89Regs.B_AX_RDY_SYSPWR ||| 0x00020000u)
             updateState ()
@@ -288,6 +304,9 @@ type Rtw89Mac() =
         | Rtw89Regs.R_AX_DMAC_FUNC_EN ->
             dmacFuncEn <- value
             updateState ()
+            true
+        | Rtw89Regs.R_AX_DMAC_CLK_EN ->
+            dmacClkEn <- value
             true
         | Rtw89Regs.R_AX_CMAC_FUNC_EN ->
             cmacFuncEn <- value

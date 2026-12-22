@@ -188,6 +188,9 @@ type Rtw89Fw() =
     let mutable fwdlPathRdy = false
     let mutable activeHeader: Rtw89FwHeader option = None
     let payloadAccum = List<byte>()
+    let mutable realFwMode = false
+    let mutable realExpectedBytes = 0
+    let mutable realReceivedBytes = 0
     let mutable chunkCount = 0
     let mutable lastError = ""
     let mutable fwVersion = 0us
@@ -210,6 +213,9 @@ type Rtw89Fw() =
         h2cPathRdy <- false
         payloadAccum.Clear()
         activeHeader <- None
+        realFwMode <- false
+        realExpectedBytes <- 0
+        realReceivedBytes <- 0
         onFwdlError (st, msg)
 
     let emitC2h (cat: byte) (cls: byte) (func: byte) (seq: byte) (payload: byte[]) =
@@ -319,12 +325,18 @@ type Rtw89Fw() =
         fwdlEn <- (value &&& Rtw89Regs.B_AX_WCPU_FWDL_EN) <> 0u
         if fwdlEn && (status = FwdlStatus.InitialState || status = FwdlStatus.ChecksumFail || status = FwdlStatus.SecurityFail || status = FwdlStatus.CvNotMatch) then
             fwdlPathRdy <- true
-            h2cPathRdy <- false
+            h2cPathRdy <- true
             activeHeader <- None
             payloadAccum.Clear()
+            realFwMode <- false
+            realExpectedBytes <- 0
+            realReceivedBytes <- 0
             chunkCount <- 0
             lastError <- ""
             status <- FwdlStatus.WcpuFwdlRdy
+        elif fwdlEn && status = FwdlStatus.WcpuFwdlRdy then
+            fwdlPathRdy <- true
+            h2cPathRdy <- true
 
     member _.Reset() =
         status <- FwdlStatus.InitialState
@@ -333,6 +345,9 @@ type Rtw89Fw() =
         fwdlPathRdy <- false
         activeHeader <- None
         payloadAccum.Clear()
+        realFwMode <- false
+        realExpectedBytes <- 0
+        realReceivedBytes <- 0
         chunkCount <- 0
         lastError <- ""
         fwVersion <- 0us
@@ -357,6 +372,30 @@ type Rtw89Fw() =
         | FwdlStatus.WcpuFwdlRdy ->
             if faultForceSecurityFail then
                 failWith FwdlStatus.SecurityFail "Injected FW security failure"
+            elif pkt.Length >= 64 && pkt.[2] = 0x0Cuy && (Le.u32 pkt 32 &&& 0xFFFF0000u) = 0x88520000u then
+                // Real Linux rtw89 v1 firmware download header packet on CH12:
+                //   [0..23]   TXWD body (24 B, pkt[2]=0x0c, u32[2]=payload len)
+                //   [24..31]  H2C FWDL header (8 B)
+                //   [32..63]  rtw89_fw_hdr (32 B, chip_id/ver/sec_num at +0x19)
+                //   [64..]    sec_num * 16 B rtw89_fw_hdr_section descriptors
+                let hdrOff = 32
+                let secNum = int pkt.[hdrOff + 0x19]
+                let secTableEnd = hdrOff + 0x20 + secNum * 16
+                if secNum > 0 && pkt.Length >= secTableEnd then
+                    let mutable total = 0
+                    for i in 0 .. secNum - 1 do
+                        let w1 = Le.u32 pkt (hdrOff + 0x20 + i * 16 + 4)
+                        total <- total + int (w1 &&& 0x00FFFFFFu)
+                    realFwMode <- true
+                    realExpectedBytes <- total
+                    realReceivedBytes <- 0
+                    activeHeader <- None
+                    payloadAccum.Clear()
+                    chunkCount <- 0
+                    fwVersion <- uint16 ((Le.u32 pkt (hdrOff + 4) >>> 8) &&& 0xFFFFu)
+                    status <- FwdlStatus.FwdlOngoing
+                else
+                    failWith FwdlStatus.SecurityFail $"Invalid real FW v1 header: secNum={secNum}, len={pkt.Length}"
             else
                 match Rtw89FwFormat.tryParseHeader pkt with
                 | Error (st, msg) -> failWith st msg
@@ -366,6 +405,7 @@ type Rtw89Fw() =
                     elif hdr.CutVersion <> supportedCutVersion then
                         failWith FwdlStatus.CvNotMatch $"FW cutVersion mismatch: expected {supportedCutVersion}, got {hdr.CutVersion}"
                     else
+                        realFwMode <- false
                         activeHeader <- Some hdr
                         payloadAccum.Clear()
                         chunkCount <- 0
@@ -380,13 +420,29 @@ type Rtw89Fw() =
                             if payloadAccum.Count >= int hdr.PayloadSize then
                                 finalizeDownload hdr
         | FwdlStatus.FwdlOngoing ->
-            match activeHeader with
-            | None -> failWith FwdlStatus.SecurityFail "Missing active FW header"
-            | Some hdr ->
-                chunkCount <- chunkCount + 1
-                payloadAccum.AddRange pkt
-                if payloadAccum.Count >= int hdr.PayloadSize then
-                    finalizeDownload hdr
+            if realFwMode then
+                if pkt.Length >= 24 && pkt.[2] = 0x1Cuy then
+                    let declared = int (Le.u32 pkt 8)
+                    let bodyLen = if declared > 0 && 24 + declared <= pkt.Length then declared else pkt.Length - 24
+                    chunkCount <- chunkCount + 1
+                    realReceivedBytes <- realReceivedBytes + bodyLen
+                    if realReceivedBytes >= realExpectedBytes then
+                        status <- FwdlStatus.WcpuFwInitRdy
+                        h2cPathRdy <- true
+                        fwdlPathRdy <- true
+                        realFwMode <- false
+                        lastError <- ""
+                        onFwReady ()
+                else
+                    failWith FwdlStatus.ChecksumFail $"Unexpected real FWDL chunk len={pkt.Length} b2=0x{pkt.[2]:x2}"
+            else
+                match activeHeader with
+                | None -> failWith FwdlStatus.SecurityFail "Missing active FW header"
+                | Some hdr ->
+                    chunkCount <- chunkCount + 1
+                    payloadAccum.AddRange pkt
+                    if payloadAccum.Count >= int hdr.PayloadSize then
+                        finalizeDownload hdr
         | FwdlStatus.ChecksumFail
         | FwdlStatus.SecurityFail
         | FwdlStatus.CvNotMatch

@@ -131,6 +131,7 @@ type NativeHost(h: HostStruct, argv: string[]) =
     let mutable dmaFailLogged = false
     let mutable traceMmio = false
     let mutable traceCount = 0
+    let mutable ch12TraceCount = 0
     let mutable lastTraceKey = ""
 
     let logMsg (level: int) (msg: string) =
@@ -192,6 +193,12 @@ type NativeHost(h: HostStruct, argv: string[]) =
                     dev.LoopbackEnabled <- false
                 elif arg = "trace" || arg = "trace=1" then
                     traceMmio <- true
+                    dev.SetCh12TraceHook(fun pkt ->
+                        if ch12TraceCount < 8 then
+                            ch12TraceCount <- ch12TraceCount + 1
+                            let previewLen = min 40 pkt.Length
+                            let hex = Le.hex (Array.sub pkt 0 previewLen)
+                            logMsg 0 ($"ch12 pkt#{ch12TraceCount} len={pkt.Length} head={hex} fw={dev.Fw.Status}"))
                 elif arg.StartsWith("mac=", StringComparison.OrdinalIgnoreCase) then
                     match parseMac (arg.Substring 4) with
                     | Some mac -> dev.Mac.SetMacAddress mac
@@ -199,7 +206,7 @@ type NativeHost(h: HostStruct, argv: string[]) =
 
     member _.Device = dev
     member _.TraceMmio(op: string, off: uint64, len: int, v: uint32) =
-        if traceMmio && traceCount < 250 then
+        if traceMmio && traceCount < 2500 then
             let key = $"{op}:{off:x}:{len}:{v:x}"
             if key <> lastTraceKey then
                 lastTraceKey <- key
@@ -497,6 +504,8 @@ let barWrite (m: nativeint) (bar: int) (off: uint64) (buf: nativeint) (len: uint
                 else 0u
             h.TraceMmio("W", off, int len, v)
             h.Device.BarWrite(off, b, int len)
+            if uint32 off = Rtw89Regs.R_AX_CH12_TXBD_IDX then
+                h.TraceMmio($"CH12(fw={h.Device.Fw.Status},err={h.Device.Fw.LastError})", off, int len, v)
             if uint32 off = Rtw89Regs.R_AX_RXQ_RXBD_IDX then
                 h.NotifyRxReadyIfRoom())
 

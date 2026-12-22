@@ -808,6 +808,7 @@ type SdhciController(cfg: SdhciConfig, dmaMem: IDmaMemory, ?irqSink: ISdhciIrqSi
                 else
                     raiseNormalInt SdhciInt.RESPONSE
             | Some c ->
+                let hadActiveData = xferKind <> XferNone
                 if isAbort || idx = 0 then
                     clearDataTransferState ()
                 let result = c.ExecuteCommand(idx, argument)
@@ -816,12 +817,12 @@ type SdhciController(cfg: SdhciConfig, dmaMem: IDmaMemory, ?irqSink: ISdhciIrqSi
                     raiseErrorInt SdhciErr.CMD_TIMEOUT
                 | NoResponse ->
                     raiseNormalInt SdhciInt.RESPONSE
-                    if respType = SdhciCmd.RESP_SHORT_BUSY || isAbort then
+                    if respType = SdhciCmd.RESP_SHORT_BUSY || (isAbort && hadActiveData) then
                         raiseNormalInt SdhciInt.DATA_END
                 | Resp48 r0 ->
                     resp.[0] <- r0
                     raiseNormalInt SdhciInt.RESPONSE
-                    if respType = SdhciCmd.RESP_SHORT_BUSY || isAbort then
+                    if respType = SdhciCmd.RESP_SHORT_BUSY || (isAbort && hadActiveData) then
                         raiseNormalInt SdhciInt.DATA_END
                     if hasData && result.DataOp <> DataNone then
                         startDataOp c result.DataOp

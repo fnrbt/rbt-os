@@ -115,6 +115,7 @@ module Rtw89Regs =
     let [<Literal>] B_AX_PCIE_RXRST_KEEP_REG = 0x00800000u // BIT(23)
     let [<Literal>] B_AX_PCIE_RXBD_MODE_EXT = 0x00000020u // BIT(5)
     let [<Literal>] B_AX_PCIE_TXBD_MODE_EXT = 0x00000010u // BIT(4)
+    let [<Literal>] B_AX_RST_BDRAM          = 0x00000008u // BIT(3) self-clearing BDRAM reset
     let [<Literal>] B_AX_TXHCI_EN           = 0x00000100u // BIT(8)
     let [<Literal>] B_AX_RXHCI_EN           = 0x00000200u // BIT(9)
 
@@ -127,6 +128,7 @@ module Rtw89Regs =
     let [<Literal>] R_AX_TXBD_RWPTR_CLR1    = 0x1014u
     let [<Literal>] B_AX_CLR_ACH0_IDX       = 0x00000001u
     let [<Literal>] B_AX_CLR_CH12_IDX       = 0x00001000u
+    let [<Literal>] R_AX_TXBD_RWPTR_CLR2    = 0x1314u // real RTL8852AE CH12/FWCMD pointer clear
 
     let [<Literal>] R_AX_RXBD_RWPTR_CLR     = 0x1018u
     let [<Literal>] B_AX_CLR_RXQ_IDX        = 0x00000001u
@@ -192,8 +194,9 @@ module Rtw89Regs =
     let [<Literal>] R_AX_C2HREG_CTRL        = 0x8164u
     let [<Literal>] B_AX_C2HREG_TRIGGER     = 0x00000001u
 
-    // DMAC function enable (reg.h: 0x8400).
+    // DMAC function enable / clock / DLE (WDE & PLE) init status (reg.h).
     let [<Literal>] R_AX_DMAC_FUNC_EN       = 0x8400u
+    let [<Literal>] R_AX_DMAC_CLK_EN        = 0x8404u
     let [<Literal>] B_AX_DMAC_WD_RLS_EN     = 0x00010000u
     let [<Literal>] B_AX_PKT_BUF_EN         = 0x00020000u
     let [<Literal>] B_AX_DLE_WDE_EN         = 0x00040000u
@@ -201,6 +204,9 @@ module Rtw89Regs =
     let [<Literal>] B_AX_MPDU_PROC_EN       = 0x10000000u // BIT(28)
     let [<Literal>] B_AX_DMAC_FUNC_EN       = 0x20000000u // BIT(29)
     let [<Literal>] B_AX_MAC_FUNC_EN        = 0x40000000u // BIT(30)
+    let [<Literal>] R_AX_WDE_INI_STATUS     = 0x8D00u
+    let [<Literal>] R_AX_PLE_INI_STATUS     = 0x9100u
+    let [<Literal>] B_AX_DLE_MGN_INI_RDY    = 0x00000003u // BIT(0)|BIT(1): Q & BUF MGN ready
 
     // CMAC function enable (reg.h: 0xC000, band 0).
     let [<Literal>] R_AX_CMAC_FUNC_EN       = 0xC000u

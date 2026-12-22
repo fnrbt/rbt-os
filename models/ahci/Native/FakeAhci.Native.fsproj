@@ -29,6 +29,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Exports.fs" />
+    <Compile Include="FscExports.fs" />
   </ItemGroup>
   <ItemGroup>
     <DirectPInvoke Include="libc" />

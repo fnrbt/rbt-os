@@ -151,6 +151,7 @@ type SdCard(cfg: SdCardConfig, ?backing: byte[]) =
             extCsd.[221] <- 1uy    // HC_WP_GRP_SIZE
             extCsd.[224] <- 1uy    // HC_ERASE_GRP_SIZE
             extCsd.[231] <- 0x01uy // SEC_FEATURE_SUPPORT
+            extCsd.[248] <- 10uy   // GENERIC_CMD6_TIME: 100 ms (10 * 10 ms)
 
     let mutable state = SdCardState.Idle
     let mutable appCmd = false
@@ -316,6 +317,45 @@ type SdCard(cfg: SdCardConfig, ?backing: byte[]) =
                         let ocr = cfg.OcrVoltageMask ||| 0x80000000u ||| (if hc then 0x40000000u else 0u)
                         state <- SdCardState.Ready
                         noData (Resp48 ocr)
+            | 6 ->
+                // ACMD6: SET_BUS_WIDTH (1-bit or 4-bit)
+                if state <> SdCardState.Tran then
+                    statusErr <- statusErr ||| SdStatus.ILLEGAL_COMMAND
+                    noData (Resp48 (currentR1 false true))
+                else
+                    noData (Resp48 (currentR1 true true))
+            | 13 ->
+                // ACMD13: SD_STATUS (64-byte status block)
+                if state <> SdCardState.Tran then
+                    statusErr <- statusErr ||| SdStatus.ILLEGAL_COMMAND
+                    noData (Resp48 (currentR1 false true))
+                else
+                    state <- SdCardState.Data
+                    let sdStatus = Array.zeroCreate<byte> 64
+                    let op = DataReadBuffer sdStatus
+                    activeData <- op
+                    { Response = Resp48 (currentR1 true true); DataOp = op }
+            | 42 ->
+                // ACMD42: SET_CLR_CARD_DETECT
+                if state <> SdCardState.Tran then
+                    statusErr <- statusErr ||| SdStatus.ILLEGAL_COMMAND
+                    noData (Resp48 (currentR1 false true))
+                else
+                    noData (Resp48 (currentR1 true true))
+            | 51 ->
+                // ACMD51: SEND_SCR (64-bit big-endian SD Configuration Register)
+                if state <> SdCardState.Tran then
+                    statusErr <- statusErr ||| SdStatus.ILLEGAL_COMMAND
+                    noData (Resp48 (currentR1 false true))
+                else
+                    let scr = Array.zeroCreate<byte> 8
+                    scr.[0] <- 0x02uy // SCR_STRUCTURE=0, SD_SPEC=2 (v2.00/v3.0x)
+                    scr.[1] <- (if cfg.HighCapacity then 0x35uy else 0x25uy) // SD_SECURITY=3(SDHC)/2(SDSC), BUS_WIDTHS=1|4
+                    scr.[2] <- 0x80uy // SD_SPEC3=1 (v3.0x)
+                    state <- SdCardState.Data
+                    let op = DataReadBuffer scr
+                    activeData <- op
+                    { Response = Resp48 (currentR1 true true); DataOp = op }
             | _ ->
                 statusErr <- statusErr ||| SdStatus.ILLEGAL_COMMAND
                 noData (Resp48 (currentR1 (state = SdCardState.Tran) true))
@@ -345,6 +385,49 @@ type SdCard(cfg: SdCardConfig, ?backing: byte[]) =
                         let ocr = (cfg.OcrVoltageMask &&& 0x00FFFFFFu) ||| 0xC0000000u
                         state <- SdCardState.Ready
                         noData (Resp48 ocr)
+
+            | 5 | 52 | 53 ->
+                // SDIO commands: non-SDIO SD/eMMC cards never respond and must time out
+                // so Linux does not misidentify the card as SDIO.
+                noData Timeout
+
+            | 6 ->
+                if cfg.IsMmc then
+                    // eMMC CMD6: SWITCH (R1b, updates writable EXT_CSD[0..191])
+                    if state <> SdCardState.Tran then
+                        statusErr <- statusErr ||| SdStatus.ILLEGAL_COMMAND
+                        noData (Resp48 (currentR1 false false))
+                    else
+                        let access = int ((arg >>> 24) &&& 0x3u)
+                        let index = int ((arg >>> 16) &&& 0xFFu)
+                        let value = byte ((arg >>> 8) &&& 0xFFu)
+                        if index < 192 then
+                            match access with
+                            | 1 -> extCsd.[index] <- extCsd.[index] ||| value
+                            | 2 -> extCsd.[index] <- extCsd.[index] &&& (~~~value)
+                            | 3 -> extCsd.[index] <- value
+                            | _ -> ()
+                        noData (Resp48 (currentR1 true false))
+                else
+                    // SD CMD6: SWITCH_FUNC (64-byte status block)
+                    if state <> SdCardState.Tran then
+                        statusErr <- statusErr ||| SdStatus.ILLEGAL_COMMAND
+                        noData (Resp48 (currentR1 false false))
+                    else
+                        let status = Array.zeroCreate<byte> 64
+                        status.[1] <- 0x64uy // max current: 100 mA
+                        status.[3] <- 0x01uy // group 6 supported: func 0
+                        status.[5] <- 0x01uy // group 5 supported: func 0
+                        status.[7] <- 0x01uy // group 4 supported: func 0
+                        status.[9] <- 0x01uy // group 3 supported: func 0
+                        status.[11] <- 0x01uy // group 2 supported: func 0
+                        status.[13] <- 0x03uy // group 1 supported: func 0 (DS) + func 1 (HS)
+                        let g1 = byte (arg &&& 0xFu)
+                        status.[16] <- (if g1 = 0xFuy then 0uy elif g1 <= 1uy then g1 else 0xFuy)
+                        state <- SdCardState.Data
+                        let op = DataReadBuffer status
+                        activeData <- op
+                        { Response = Resp48 (currentR1 true false); DataOp = op }
 
             | 8 ->
                 if cfg.IsMmc then

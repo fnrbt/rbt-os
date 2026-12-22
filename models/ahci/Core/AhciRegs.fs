@@ -172,10 +172,22 @@ module AhciRegs =
     // ------------------------------------------------------------------------
     // ATA Command Opcodes
     // ------------------------------------------------------------------------
-    let [<Literal>] AtaCmdIdentifyDevice = 0xECuy
+    let [<Literal>] AtaCmdReadNativeMaxExt = 0x27uy
     let [<Literal>] AtaCmdReadDmaExt = 0x25uy
     let [<Literal>] AtaCmdWriteDmaExt = 0x35uy
+    let [<Literal>] AtaCmdReadFpdmaQueued = 0x60uy
+    let [<Literal>] AtaCmdWriteFpdmaQueued = 0x61uy
+    let [<Literal>] AtaCmdReadDma = 0xC8uy
+    let [<Literal>] AtaCmdWriteDma = 0xCAuy
+    let [<Literal>] AtaCmdStandbyImmediate = 0xE0uy
+    let [<Literal>] AtaCmdIdleImmediate = 0xE1uy
+    let [<Literal>] AtaCmdCheckPowerMode = 0xE5uy
+    let [<Literal>] AtaCmdSleep = 0xE6uy
+    let [<Literal>] AtaCmdFlushCache = 0xE7uy
     let [<Literal>] AtaCmdFlushCacheExt = 0xEAuy
+    let [<Literal>] AtaCmdIdentifyDevice = 0xECuy
+    let [<Literal>] AtaCmdSetFeatures = 0xEFuy
+    let [<Literal>] AtaCmdReadNativeMax = 0xF8uy
 
     // ------------------------------------------------------------------------
     // Command Header DW0 bits
