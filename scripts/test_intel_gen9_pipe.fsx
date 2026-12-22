@@ -146,7 +146,28 @@ for mask, w0, w1, w2, expected in
             check expected.[idx] (ps, pe, ce)
             check pe cs
             idx <- idx + 1
-printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK handshake, DDI_BUF_TRANS, routes, MST rejection, lane faults, dual-pipe route and HPD debounce"
+// Wave 4: CDCLK WA #1183 transition & rollback, KBL vs SKL DP DDI_BUF_TRANS, dual/triple-pipe modeset.
+let pipeBank = Array.zeroCreate<int> (0xC8000 / 4)
+check true (checkSklCdclkWa1183 pipeBank)
+check true (checkKblBufTrans pipeBank)
+check true (checkDualPipeModeset pipeBank)
+// Cross-check KBL vs SKL DP table entries across all 3 SKUs (9 entries each) and voltage levels.
+for vco, clk, volt in [sklCdclkVco8100, 337500, 0; sklCdclkVco8100, 450000, 1; sklCdclkVco8100, 540000, 2; sklCdclkVco8100, 675000, 3
+                       sklCdclkVco8640, 308571, 0; sklCdclkVco8640, 432000, 1; sklCdclkVco8640, 540000, 2; sklCdclkVco8640, 617143, 3] do
+    check volt (sklCdclkVoltageLevelVco vco clk)
+check -1 (sklCdclkVoltageLevelVco sklCdclkVco8100 308571)
+check -1 (sklCdclkVoltageLevelVco sklCdclkVco8640 675000)
+check 162000 (sklDpll0LinkRate sklCdclkVco8100)
+check 216000 (sklDpll0LinkRate sklCdclkVco8640)
+check 0 (sklDpll0LinkRate 0)
+for sku in 0..2 do
+    let mutable diffs = 0
+    for lv in 0..8 do
+        let a = sklDdiBufTransEntryFor false sku 0 1 lv
+        let b = sklDdiBufTransEntryFor true sku 0 1 lv
+        if a <> b then diffs <- diffs + 1
+    if diffs = 0 then failwithf "expected KBL vs SKL DP diffs for sku %d" sku
+printfn "PASS: 92 Gen9 idle-pipe start/fault cases, 6/8 bpc+dither, SKL DPLL/WRPLL, 892-block DDB/WM + multi-pipe align, CDCLK WA#1183 & rollback, SKL/KBL DDI_BUF_TRANS, dual/triple-pipe modeset, routes, MST rejection, lane faults and HPD debounce"
 
 if fsi.CommandLineArgs.Length > 1 then
     let mutable mn = 0

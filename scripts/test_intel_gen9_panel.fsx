@@ -201,7 +201,39 @@ check 8 (edidBpc 4 0xA0)
 check 0x00 (sklPipeMisc 8 false)
 check 0x21 (sklMsaMisc 8)
 check 0 (edidBpc 4 0x10)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, lost route and failed posting reads"
+// Wave 4: cold-core SKL CDCLK WA #1183 bring-up sequence + KBL-U vs SKL-U eDP/DP table check.
+let coldRegs = System.Collections.Generic.Dictionary<int,int>()
+coldRegs.[sklRegCdclkCtl] <- 0x00100000
+coldRegs.[sklRegDpllCtrl1] <- 0
+coldRegs.[sklRegLcpll1Ctl] <- 0
+let coldEvents = ResizeArray<string>()
+let coldRead r = coldRegs.[r]
+let coldWrite r v =
+    coldEvents.Add(sprintf "%x:%x" r v)
+    coldRegs.[r] <- v
+let coldPcode cmd data =
+    coldEvents.Add(sprintf "pc:%d:%d" cmd data)
+    if cmd = sklPcodeCdclkControl && data = sklCdclkPrepareForChange then sklCdclkReadyForChange
+    elif cmd = sklPcodeCdclkControl then data
+    else -1
+let coldDelay _ =
+    let l = coldRegs.[sklRegLcpll1Ctl]
+    if (l &&& sklLcpllPllEnable) <> 0 then coldRegs.[sklRegLcpll1Ctl] <- l ||| sklLcpllPllLock
+let struct (coldOk, coldVolt) = sklSetCdclk 0 450000 coldRead coldWrite coldPcode coldDelay
+check true coldOk
+check 1 coldVolt
+check 0 (coldRegs.[sklRegCdclkCtl] &&& sklCdclkDivmuxCdOverride)
+check (sklCdclkCtlVal sklCdclkVco8100 450000) (coldRegs.[sklRegCdclkCtl] &&& sklCdclkCtlMask)
+check (sklLcpllPllEnable ||| sklLcpllPllLock) coldRegs.[sklRegLcpll1Ctl]
+check ["pc:7:3"; "46000:100382"; "46000:180382"; "6c058:5"; "46010:80000000"; "46000:180000"; "46000:180382"; "46000:100382"; "pc:7:1"]
+      (Seq.toList coldEvents)
+// Verify KBL-U shares eDP table with SKL-U while using distinct DP entries (iboost = 3 at level 2).
+check (sklDdiBufTransEntryFor false 1 1 0 9) (sklDdiBufTransEntryFor true 1 1 0 9)
+let struct (_, _, _, sklIb2) = sklDdiBufTransEntryFor false 1 0 1 2
+let struct (_, _, _, kblIb2) = sklDdiBufTransEntryFor true 1 0 1 2
+check 1 sklIb2
+check 3 kblIb2
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, KBL-U/SKL-U eDP/DP tables, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then

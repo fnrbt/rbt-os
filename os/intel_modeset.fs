@@ -375,6 +375,14 @@ let mdSyncBits (s: int) (m: int) =
 // TRANS_DDI_FUNC_CTL: port select (port+1) << 27, mode 24:26 (HDMI 0,
 // DVI 1, DP SST 2), sync polarity, DP lane count, HDMI scrambling bits.
 let mdFuncCtl (s: int) (m: int) =
+    if mdHas featSklDpll = 1 then
+        let mode = if moIsDp s = 1 then 2 elif moKind.[s] = 3 then 1 else 0
+        let pipe = if moPipe.[s] >= 0 then moPipe.[s] else 0
+        let lanes = if mode = 2 then moLanes.[s] else 0
+        let f = IntelScanout.sklFuncCtl pipe (moPort s) mode lanes (mdModeAt s m mfFlags)
+        let scr = if mode = 0 && moScramble.[s] = 1 then (1 <<< 4) ||| 1 else 0
+        if f >= 0 then f ||| scr else 0
+    else
     let bse = ((moPort s + 1) <<< 27) ||| (mdSyncBits s m)
     if moIsDp s = 1 then bse ||| (2 <<< 24) ||| ((moLanes.[s] - 1) <<< 1)
     elif moKind.[s] = 3 then bse ||| (1 <<< 24)
@@ -509,7 +517,10 @@ let mdDpLinkUp (s: int) (p: int) (m: int) =
     intelWr ((regTr 0x60400 p) * 1<regoff>) (mdFuncCtl s m)
     if mdHas featSklBufTrans = 1 then
         let kind = if moKind.[s] = 4 then 1 else 0
-        let _ = IntelScanout.sklDdiBufTransPrepare (moPort s) mdSklSku kind 0 (fun r v -> intelWr (r * 1<regoff>) v)
+        let _ =
+            IntelScanout.sklDdiBufTransPrepareFor
+                (mdSklIsKbl = 1) (moPort s) mdSklSku kind 0
+                (fun r v -> intelWr (r * 1<regoff>) v)
         ()
     mdApplyLevels s
     mdPowerUpLanes s moLanes.[s]

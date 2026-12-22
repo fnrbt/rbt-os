@@ -269,6 +269,7 @@ let mdPlatformOf (did: int) =
 let mdInfoInit (did: int) =
     mdPlatIdx <- mdPlatformOf did
     mdSklSku <- if mdIsSklId did = 1 then IntelScanout.sklSkuOf did else 0
+    mdSklIsKbl <- if mdIsSklId did = 1 && IntelScanout.sklIsKblBufTrans did then 1 else 0
     putS "[MODESET] display: "
     putS (mdI ()).Name
     putS " (display "

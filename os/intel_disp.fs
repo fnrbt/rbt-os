@@ -221,7 +221,11 @@ let mdCdclkRatio (cdclk: int) =
 
 // tgl_calc_voltage_level (display 12 and 13 share it here).
 let mdVoltageOf (cdclk: int) =
-    if cdclk <= 312000 then 0
+    if mdHas featSklCdclk = 1 then
+        let vco = if mdCdclkVco > 0 then mdCdclkVco else IntelScanout.sklCdclkVco8100
+        let v = IntelScanout.sklCdclkVoltageLevelVco vco cdclk
+        if v < 0 then 0 else v
+    elif cdclk <= 312000 then 0
     elif cdclk <= 326400 then 1
     elif cdclk <= 556800 then 2
     else 3
@@ -295,7 +299,19 @@ let mdLogCdclk (what: string) =
 // running, else off/on), CDCLK_CTL, PCU voltage level.
 let mdSetCdclk (cdclk: int) (minVolt: int) =
     if mdHas featSklCdclk = 1 then
-        putS "[MODESET] SKL CDCLK change skipped (LCPLL1 owned by firmware)\n"
+        let struct (ok, volt) =
+            IntelScanout.sklSetCdclk
+                mdCdclkVco cdclk
+                (fun r -> intelRd (r * 1<regoff>))
+                (fun r v -> intelWr (r * 1<regoff>) v)
+                mdPcode delayUs
+        if ok then
+            mdCdclk <- cdclk
+            mdCdclkVco <- IntelScanout.sklCdclkVco8100
+            mdVoltLevel <- volt
+            mdLogCdclk " set"
+        else
+            putS "[MODESET] SKL CDCLK transition FAILED\n"
     else
     let ratio = mdCdclkRatio cdclk
     let volt = gpuMax minVolt (mdVoltageOf cdclk)

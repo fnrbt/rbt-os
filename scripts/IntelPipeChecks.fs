@@ -417,6 +417,303 @@ let checkSklBufTrans (bank: int[]) =
     not prepBadOk && prepBadWrites = 0 &&
     sigDpCheck && sigDisCheck && sigHdmiCheck && rejectOk
 
+// Wave 4: SKL/KBL CDCLK_CTL + LCPLL1 transition (Wa Display #1183) step ordering and rollback.
+let checkSklCdclkWa1183 (bank: int[]) =
+    let get r = bank.[r / 4]
+    let put r v = bank.[r / 4] <- v
+    let logReg = Array.zeroCreate<int> 64
+    let logVal = Array.zeroCreate<int> 64
+    let mutable logLen = 0
+    let mutable reads = 0
+    let mutable writes = 0
+    let mutable pcodeCalls = 0
+    let mutable faultMode = 0
+    // faultMode:
+    // 0 = OK
+    // 1 = PCU prepare fails (zero MMIO)
+    // 2 = DPLL0 disable lock-clear timeout
+    // 3 = CDCLK_CTL override posting-read returns -1
+    // 4 = CDCLK_CTL override write dropped
+    // 5 = DPLL0 enable lock timeout
+    // 6 = post-write CDCLK_CTL posting-read returns -1
+    // 7 = PCU commit (finish) fails
+    let record tag value =
+        if logLen < logReg.Length then
+            logReg.[logLen] <- tag
+            logVal.[logLen] <- value
+            logLen <- logLen + 1
+    let reset (initCtl: int) (initCtrl1: int) (initLcpll: int) (fm: int) =
+        logLen <- 0
+        reads <- 0
+        writes <- 0
+        pcodeCalls <- 0
+        faultMode <- fm
+        put sklRegCdclkCtl initCtl
+        put sklRegDpllCtrl1 initCtrl1
+        put sklRegLcpll1Ctl initLcpll
+    let read r =
+        reads <- reads + 1
+        if faultMode = 3 && r = sklRegCdclkCtl && writes = 2 then -1
+        elif faultMode = 6 && r = sklRegCdclkCtl && writes = 7 then -1
+        else get r
+    let write r v =
+        writes <- writes + 1
+        record r v
+        if faultMode = 4 && r = sklRegCdclkCtl && writes = 2 then ()
+        else put r v
+    let pcode cmd data =
+        pcodeCalls <- pcodeCalls + 1
+        record cmd data
+        if cmd <> sklPcodeCdclkControl then -1
+        elif data = sklCdclkPrepareForChange then
+            if faultMode = 1 then -1 else sklCdclkReadyForChange
+        elif faultMode = 7 then -1
+        else data
+    let delay _ =
+        if faultMode <> 2 && faultMode <> 5 then
+            let cur = get sklRegLcpll1Ctl
+            if (cur &&& sklLcpllPllEnable) <> 0 then
+                put sklRegLcpll1Ctl (cur ||| sklLcpllPllLock)
+            else
+                put sklRegLcpll1Ctl (cur &&& ~~~sklLcpllPllLock)
+
+    // 1. Cold-core: curVco = 0 -> 8.1 GHz, 337.5 MHz (exact WA #1183 sequence).
+    let initCtl0 = 0x00100000
+    let initCtrl1_0 = 0x00000840 // unrelated DPLL1 bits must be preserved
+    reset initCtl0 initCtrl1_0 0 0
+    let struct (cOk, cVolt) = sklSetCdclk 0 337500 read write pcode delay
+    let wantFreq = sklCdclkCtlVal sklCdclkVco8100 337500
+    let wantCtl = (initCtl0 &&& ~~~sklCdclkCtlMask) ||| wantFreq
+    let coldOk =
+        cOk && cVolt = 0 && logLen = 9 &&
+        logReg.[0] = sklPcodeCdclkControl && logVal.[0] = sklCdclkPrepareForChange &&
+        logReg.[1] = sklRegCdclkCtl && logVal.[1] = wantCtl &&
+        logReg.[2] = sklRegCdclkCtl && logVal.[2] = (wantCtl ||| sklCdclkDivmuxCdOverride) &&
+        logReg.[3] = sklRegDpllCtrl1 && logVal.[3] = (initCtrl1_0 ||| 0x5) &&
+        logReg.[4] = sklRegLcpll1Ctl && logVal.[4] = sklLcpllPllEnable &&
+        logReg.[5] = sklRegCdclkCtl && logVal.[5] = ((initCtl0 &&& ~~~sklCdclkCtlMask) ||| sklCdclkDivmuxCdOverride) &&
+        logReg.[6] = sklRegCdclkCtl && logVal.[6] = (wantCtl ||| sklCdclkDivmuxCdOverride) &&
+        logReg.[7] = sklRegCdclkCtl && logVal.[7] = wantCtl &&
+        logReg.[8] = sklPcodeCdclkControl && logVal.[8] = 0 &&
+        get sklRegCdclkCtl = wantCtl &&
+        (get sklRegCdclkCtl &&& sklCdclkDivmuxCdOverride) = 0 &&
+        get sklRegDpllCtrl1 = (initCtrl1_0 ||| 0x5) &&
+        get sklRegLcpll1Ctl = (sklLcpllPllEnable ||| sklLcpllPllLock)
+
+    // 2. Warm same-VCO: 8.1 GHz 337.5 -> 540 MHz (no DPLL0 disable/enable, no pre-write).
+    reset wantCtl (initCtrl1_0 ||| 0x5) (sklLcpllPllEnable ||| sklLcpllPllLock) 0
+    let struct (wOk, wVolt) = sklSetCdclk sklCdclkVco8100 540000 read write pcode delay
+    let want540 = (initCtl0 &&& ~~~sklCdclkCtlMask) ||| sklCdclkCtlVal sklCdclkVco8100 540000
+    let warmOk =
+        wOk && wVolt = 2 && logLen = 6 &&
+        logReg.[0] = sklPcodeCdclkControl && logVal.[0] = sklCdclkPrepareForChange &&
+        logReg.[1] = sklRegCdclkCtl && logVal.[1] = (wantCtl ||| sklCdclkDivmuxCdOverride) &&
+        logReg.[2] = sklRegCdclkCtl && logVal.[2] = ((initCtl0 &&& ~~~sklCdclkCtlMask) ||| sklCdclkDivmuxCdOverride) &&
+        logReg.[3] = sklRegCdclkCtl && logVal.[3] = (want540 ||| sklCdclkDivmuxCdOverride) &&
+        logReg.[4] = sklRegCdclkCtl && logVal.[4] = want540 &&
+        logReg.[5] = sklPcodeCdclkControl && logVal.[5] = 2 &&
+        get sklRegCdclkCtl = want540
+
+    // 3. Cross-VCO (KBL): 8.1 GHz -> 8.64 GHz, 617.143 MHz (disable DPLL0, then re-enable with LINK_RATE_1080).
+    reset want540 (initCtrl1_0 ||| 0x5) (sklLcpllPllEnable ||| sklLcpllPllLock) 0
+    let struct (xOk, xVolt) = sklSetCdclkVco sklCdclkVco8100 sklCdclkVco8640 617143 read write pcode delay
+    let want617 = (initCtl0 &&& ~~~sklCdclkCtlMask) ||| sklCdclkCtlVal sklCdclkVco8640 617143
+    let crossOk =
+        xOk && xVolt = 3 && logLen = 10 &&
+        logReg.[0] = sklPcodeCdclkControl && logVal.[0] = sklCdclkPrepareForChange &&
+        logReg.[1] = sklRegLcpll1Ctl && (logVal.[1] &&& sklLcpllPllEnable) = 0 &&
+        logReg.[2] = sklRegCdclkCtl && logVal.[2] = want617 &&
+        logReg.[3] = sklRegCdclkCtl && logVal.[3] = (want617 ||| sklCdclkDivmuxCdOverride) &&
+        logReg.[4] = sklRegDpllCtrl1 && logVal.[4] = (initCtrl1_0 ||| 0x9) &&
+        logReg.[5] = sklRegLcpll1Ctl && (logVal.[5] &&& sklLcpllPllEnable) <> 0 &&
+        logReg.[6] = sklRegCdclkCtl && (logVal.[6] &&& sklCdclkDivmuxCdOverride) <> 0 &&
+        logReg.[7] = sklRegCdclkCtl && logVal.[7] = (want617 ||| sklCdclkDivmuxCdOverride) &&
+        logReg.[8] = sklRegCdclkCtl && logVal.[8] = want617 &&
+        logReg.[9] = sklPcodeCdclkControl && logVal.[9] = 3
+
+    // 4. SKL WA#1183 rejects 8.64 GHz freqs and invalid curVco with zero MMIO & zero pcode calls.
+    reset initCtl0 initCtrl1_0 0 0
+    let struct (rj1, _) = sklSetCdclk 0 308571 read write pcode delay
+    let struct (rj2, _) = sklSetCdclk 0 617143 read write pcode delay
+    let struct (rj3, _) = sklSetCdclkVco 9999999 sklCdclkVco8100 337500 read write pcode delay
+    let rejectOk = not rj1 && not rj2 && not rj3 && reads = 0 && writes = 0 && pcodeCalls = 0
+
+    // 5. Error & rollback paths: CDCLK_DIVMUX_CD_OVERRIDE must never remain stuck high.
+    reset initCtl0 initCtrl1_0 0 1
+    let struct (f1, _) = sklSetCdclk 0 337500 read write pcode delay
+    let f1Ok = not f1 && reads = 0 && writes = 0
+
+    reset initCtl0 (initCtrl1_0 ||| 0x5) (sklLcpllPllEnable ||| sklLcpllPllLock) 2
+    let struct (f2, _) = sklSetCdclkVco sklCdclkVco8100 sklCdclkVco8640 617143 read write pcode delay
+    let f2Ok = not f2 && get sklRegCdclkCtl = initCtl0
+
+    reset initCtl0 initCtrl1_0 0 3
+    let struct (f3, _) = sklSetCdclk 0 337500 read write pcode delay
+    let f3Ok = not f3 && get sklRegCdclkCtl = initCtl0 && get sklRegLcpll1Ctl = 0 && get sklRegDpllCtrl1 = initCtrl1_0
+
+    reset initCtl0 initCtrl1_0 0 4
+    let struct (f4, _) = sklSetCdclk 0 337500 read write pcode delay
+    let f4Ok = not f4 && get sklRegCdclkCtl = initCtl0 && get sklRegLcpll1Ctl = 0 && get sklRegDpllCtrl1 = initCtrl1_0
+
+    reset initCtl0 initCtrl1_0 0 5
+    let struct (f5, _) = sklSetCdclk 0 337500 read write pcode delay
+    let f5Ok = not f5 && get sklRegCdclkCtl = initCtl0 && get sklRegLcpll1Ctl = 0 && get sklRegDpllCtrl1 = initCtrl1_0
+
+    reset initCtl0 initCtrl1_0 0 6
+    let struct (f6, _) = sklSetCdclk 0 337500 read write pcode delay
+    let f6Ok = not f6 && get sklRegCdclkCtl = initCtl0 && get sklRegLcpll1Ctl = 0 && get sklRegDpllCtrl1 = initCtrl1_0
+
+    reset initCtl0 initCtrl1_0 0 7
+    let struct (f7, _) = sklSetCdclk 0 337500 read write pcode delay
+    let f7Ok = not f7 && get sklRegCdclkCtl = initCtl0 && get sklRegLcpll1Ctl = 0 && get sklRegDpllCtrl1 = initCtrl1_0
+
+    coldOk && warmOk && crossOk && rejectOk && f1Ok && f2Ok && f3Ok && f4Ok && f5Ok && f6Ok && f7Ok
+
+// Wave 4: KBL/AML/CFL/WHL/CML DP DDI_BUF_TRANS selection vs SKL (eDP/HDMI shared).
+let checkKblBufTrans (bank: int[]) =
+    let get r = bank.[r / 4]
+    let put r v = bank.[r / 4] <- v
+    let read r = get r
+    let write r v = put r v
+    let idOk =
+        not (sklIsKblBufTrans 0x1912) && not (sklIsKblBufTrans 0x1916) && not (sklIsKblBufTrans 0x191E) &&
+        sklIsKblBufTrans 0x5912 && sklIsKblBufTrans 0x5916 && sklIsKblBufTrans 0x591E &&
+        sklIsKblBufTrans 0x87C0 && sklIsKblBufTrans 0x87CA &&
+        sklIsKblBufTrans 0x3E9B && sklIsKblBufTrans 0x9B41 &&
+        not (sklIsKblBufTrans 0x9A49) && not (sklIsKblBufTrans 0x4680) && not (sklIsKblBufTrans 0x56A0)
+    // Distinguishing DP entries (verified verbatim against Linux v7.0 intel_ddi_buf_trans.c).
+    let struct (okH, ht1, ht2, hib) = sklDdiBufTransEntryFor true 0 0 1 7
+    let struct (okSH, _, sht2, _) = sklDdiBufTransEntryFor false 0 0 1 7
+    let struct (okU0, _, u0t2, _) = sklDdiBufTransEntryFor true 1 0 1 0
+    let struct (okU2, _, _, u2ib) = sklDdiBufTransEntryFor true 1 0 1 2
+    let struct (okU7, _, u7t2, _) = sklDdiBufTransEntryFor true 1 0 1 7
+    let struct (okSU2, _, _, su2ib) = sklDdiBufTransEntryFor false 1 0 1 2
+    let struct (okY0, y0t1, y0t2, _) = sklDdiBufTransEntryFor true 2 0 1 0
+    let struct (okY3, y3t1, _, _) = sklDdiBufTransEntryFor true 2 0 1 3
+    let struct (okY7, y7t1, y7t2, _) = sklDdiBufTransEntryFor true 2 0 1 7
+    let dpDiffOk =
+        okH && ht1 = 0x00002016 && ht2 = 0x00000097 && hib = 0 && okSH && sht2 = 0x000000DF &&
+        okU0 && u0t2 = 0x000000A1 && okU2 && u2ib = 3 && okSU2 && su2ib = 1 &&
+        okU7 && u7t2 = 0x0000004F &&
+        okY0 && y0t1 = 0x00001017 && y0t2 = 0x000000A1 &&
+        okY3 && y3t1 = 0x8000800F &&
+        okY7 && y7t1 = 0x00001017 && y7t2 = 0x0000004C
+    // eDP and HDMI tables must be identical between SKL and KBL for all SKUs.
+    let mutable sharedOk = true
+    for sku = 0 to 2 do
+        for kind = 1 to 2 do
+            let n = sklDdiBufTransCount sku kind 0
+            for lv = 0 to n - 1 do
+                let a = sklDdiBufTransEntryFor false sku kind 0 lv
+                let b = sklDdiBufTransEntryFor true sku kind 0 lv
+                if a <> b then sharedOk <- false
+    // MMIO check: KBL-U DP prepare + signal level 2 sets iboost = 3 on port B.
+    put sklDispIoCrTxBmuCr0 0
+    put (sklDdiBufCtlReg 1) 0x80000002
+    let prepOk = sklDdiBufTransPrepareFor true 1 1 0 0 write
+    let sigOk = sklDdiBufTransSetSignalLevelsFor true 1 1 0 2 2 0 read write
+    let mmioOk =
+        prepOk && sigOk &&
+        get (sklDdiBufTransHiReg 1 0) = 0x000000A1 &&
+        get (sklDdiBufTransHiReg 1 7) = 0x0000004F &&
+        (get (sklDdiBufCtlReg 1) &&& sklDdiBufEmpMask) = (2 <<< 24) &&
+        (get sklDispIoCrTxBmuCr0 &&& sklBalanceLegMask 1) = (3 <<< sklBalanceLegShift 1)
+    idOk && dpDiffOk && sharedOk && mmioOk
+
+// Wave 4: Deterministic pipe A (eDP) + pipe B/C (HDMI/DP) dual/triple-pipe modeset check.
+let checkDualPipeModeset (bank: int[]) =
+    let get r = bank.[r / 4]
+    let put r v = bank.[r / 4] <- v
+    let read r = get r
+    let clear () =
+        for i = 0 to bank.Length - 1 do bank.[i] <- 0
+    // Verify sklFuncCtl pre-TGL port/input encoding (Port C != TGL encoding, Port D != Port C).
+    let funcOk =
+        sklFuncCtl 0 0 2 2 3 = 0x02030002 &&
+        sklFuncCtl 1 0 2 2 0 = 0x02005002 &&
+        sklFuncCtl 2 0 2 2 0 = 0x02006002 &&
+        sklFuncCtl 1 1 0 0 0 = 0x10000000 &&
+        sklFuncCtl 1 2 0 0 0 = 0x20000000 &&
+        sklFuncCtl 2 3 2 2 3 = 0x32030002 &&
+        sklFuncCtl 2 3 2 3 0 = -1 &&
+        sklFuncCtl 3 1 0 0 0 = -1
+    // Helper: program one SKL/KBL pipe (A eDP or B/C HDMI/DP) and verify DDB/WM/PLL/route/plane.
+    let runScenario mask w0 w1 w2 p1Port p1Mode p1Pll p2Port p2Mode p2Pll =
+        clear ()
+        let mutable ok = true
+        let mutable sumBlocks = 0
+        let starts = Array.zeroCreate<int> 3
+        let ends = Array.zeroCreate<int> 3
+        let mutable cnt = 0
+        let mutDpllCtrl1 =
+            sklDpllCtrl1Dp 0 270000 false |||
+            (if p1Pll > 0 then (if p1Mode = 2 then sklDpllCtrl1Dp p1Pll 270000 false else sklDpllCtrl1Hdmi p1Pll) else 0) |||
+            (if p2Pll > 0 then (if p2Mode = 2 then sklDpllCtrl1Dp p2Pll 540000 false else sklDpllCtrl1Hdmi p2Pll) else 0)
+        put sklRegDpllCtrl1 mutDpllCtrl1
+        let mutable ctrl2 = sklDpllCtrl2Port 0 0
+        if (mask &&& 2) <> 0 then ctrl2 <- ctrl2 ||| sklDpllCtrl2Port p1Port p1Pll
+        if (mask &&& 4) <> 0 then ctrl2 <- ctrl2 ||| sklDpllCtrl2Port p2Port p2Pll
+        put 0x6C05C ctrl2
+        put 0x6C060 (1 ||| (if p1Pll > 0 then 1 <<< (p1Pll * 8) else 0) ||| (if p2Pll > 0 then 1 <<< (p2Pll * 8) else 0))
+        // HDMI must never use DPLL0.
+        if (mask &&& 2) <> 0 && p1Mode = 0 && p1Pll = 0 then ok <- false
+        if (mask &&& 4) <> 0 && p2Mode = 0 && p2Pll = 0 then ok <- false
+        for p = 0 to 2 do
+            if (mask &&& (1 <<< p)) <> 0 then
+                let w = if p = 0 then w0 elif p = 1 then w1 else w2
+                let h = if w >= 2560 then 1440 elif w >= 1920 then 1080 else 720
+                let clk = if w >= 2560 then 241500 elif w >= 1920 then 148500 else 74250
+                let struct (ps, pe, cs, ce) = sklDdbPartition p mask w0 w1 w2
+                let pb = sklBufCfg ps pe
+                let cb = sklBufCfg cs ce
+                let wm = sklWmEncode true 1 (sklWmBlocks w clk 0) (pe - ps)
+                if ps % sklDdbAlign <> 0 || ce % sklDdbAlign <> 0 || ce - cs <> sklCursorBlocks ||
+                   pb < 0 || cb < 0 || wm = 0 then ok <- false
+                starts.[cnt] <- ps
+                ends.[cnt] <- ce
+                cnt <- cnt + 1
+                sumBlocks <- sumBlocks + (ce - ps)
+                let surf = 0x200000 + p * 0x1000000
+                let pitch = ((w * 4 + 63) / 64) * 64
+                let d = p * 0x1000
+                put (0x7027C + d) pb
+                put (0x7017C + d) cb
+                put (0x70240 + d) wm
+                put (0x70180 + d) 0x84000000
+                put (0x70188 + d) (pitch / 64)
+                put (0x70190 + d) (((h - 1) <<< 16) ||| (w - 1))
+                put (0x7019C + d) surf
+                put (0x701AC + d) surf
+                if p = 0 then
+                    put 0x7F008 0xC0000000
+                    put 0x6F400 (0x80000000 ||| sklFuncCtl 0 0 2 2 3)
+                    put 0x64000 0x80000002
+                    put 0x64040 0x80040300
+                else
+                    let port = if p = 1 then p1Port else p2Port
+                    let mode = if p = 1 then p1Mode else p2Mode
+                    let fc = sklFuncCtl p port mode 2 0
+                    put (0x70008 + d) 0xC0000000
+                    put (0x60400 + d) (0x80000000 ||| fc)
+                    put (0x46140 + p * 4) ((port + 1) <<< 29)
+                    put (0x64000 + port * 256) (if mode = 2 then 0x80000002 else 0x80000000)
+                    put (0x64040 + port * 256) (if mode = 2 then 0x80040300 else 0)
+                    match externalRoute p read with
+                    | Some (struct (rp, rm)) -> if rp <> port || rm <> mode then ok <- false
+                    | None -> ok <- false
+                match readPlane 0x5916 9 p 0x4000000L read with
+                | Some (struct (rs, rw, rh, rp)) ->
+                    if rs <> surf || rw <> w || rh <> h || rp <> pitch then ok <- false
+                | None -> ok <- false
+        for i = 0 to cnt - 1 do
+            for j = i + 1 to cnt - 1 do
+                if starts.[i] < ends.[j] && starts.[j] < ends.[i] then ok <- false
+        ok && sumBlocks = sklDdbSize
+    let s1 = runScenario 3 1920 1920 0 1 0 1 0 0 0       // eDP (A) + HDMI (B, DPLL1)
+    let s2 = runScenario 5 1920 0 2560 0 0 0 3 2 2       // eDP (A) + DP (D, pipe C, DPLL2)
+    let s3 = runScenario 7 1920 1920 1280 1 0 1 2 2 2    // eDP (A) + HDMI (B, DPLL1) + DP (C, DPLL2)
+    funcOk && s1 && s2 && s3
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -459,4 +756,7 @@ let main () =
     if result = 42 && not (checkSklDdbPartition ()) then result <- 370
     if result = 42 && not (checkSklCdclk ()) then result <- 380
     if result = 42 && not (checkSklBufTrans bank) then result <- 390
+    if result = 42 && not (checkSklCdclkWa1183 bank) then result <- 400
+    if result = 42 && not (checkKblBufTrans bank) then result <- 410
+    if result = 42 && not (checkDualPipeModeset bank) then result <- 420
     result
