@@ -1,4 +1,0 @@
-beam_guest.elf
-*.beam
-*.o
-beam_fixtures.h
