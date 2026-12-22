@@ -1165,7 +1165,7 @@ if palProbe then
         if palElf <> noFrozenBuf then bufFrozenReclaim palElf child
         endpointAbort child
     let palPid =
-        spawnWithWiring "pal-probe" 0 (heapSize 67108864L<bytes>) 131072L<bytes>
+        spawnWithWiring "pal-probe" 0 (heapSize 134217728L<bytes>) 131072L<bytes>
             (fun child ->
                 if palElf <> noFrozenBuf && not (bufFrozenShare palElf child) then None
                 else Some (userBoot.Gate, palElf, palSize, doneRing))

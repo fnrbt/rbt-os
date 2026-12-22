@@ -125,9 +125,9 @@ let private heapPoolPages = 128     // 512 KiB anonymous RW/RO/NoAccess pool (pa
 [<Literal>]
 let private dualHeadroomPages = 16  // dynamic DualCodeWx headroom (pal-test)
 [<Literal>]
-let private runtimeMainStackPages = 64      // 256 KiB writable main stack (runtime)
+let private runtimeMainStackPages = 128     // 512 KiB writable main stack (runtime)
 [<Literal>]
-let private runtimeHeapPoolPages = 8192     // 32 MiB anonymous RW/RO/NoAccess pool (runtime)
+let private runtimeHeapPoolPages = 16384    // 64 MiB anonymous RW/RO/NoAccess pool (runtime)
 [<Literal>]
 let private runtimeDualHeadroomPages = 256  // 1 MiB dynamic DualCodeWx headroom (runtime)
 [<Literal>]
@@ -145,7 +145,7 @@ let private maxStaticTrackedPages = 256
 [<Literal>]
 let private maxSchedulerSteps = 4096
 [<Literal>]
-let private runtimeMaxSchedulerSteps = 262144
+let private runtimeMaxSchedulerSteps = 2000000
 [<Literal>]
 let private pkgCapHandle = 1L
 [<Literal>]
@@ -183,11 +183,11 @@ let private maxVfsFileBytes = 65536L
 [<Literal>]
 let private maxVfsByteQuota = 65536L
 [<Literal>]
-let private runtimeMaxVfsByteQuota = 4194304L // 4 MiB runtime VfsScope quota
+let private runtimeMaxVfsByteQuota = 16777216L // 16 MiB runtime VfsScope quota
 [<Literal>]
 let private maxVfsEntryQuota = 32
 [<Literal>]
-let private runtimeMaxVfsEntryQuota = 256
+let private runtimeMaxVfsEntryQuota = 512
 [<Literal>]
 let private maxVfsListEntries = 64L
 [<Literal>]
@@ -686,16 +686,16 @@ let run (gate: Ring3Gate) (elfGrant: FrozenBuf) (elfSize: int<bytes>) : unit =
                 //   dualVaBase  = +0x100000 (64 KiB, ends +0x110000)
                 // Runtime mode (musl 1.2.5 + CPython 3.12) leaves 256 MiB above userWindowBase
                 // for large ELF64 binaries and avoids UmSection's aperture (+0x04000000..+0x0C000000):
-                //   mainStackVa = +0x10000000 (256 KiB, ends +0x10040000)
-                //   heapPoolVa  = +0x10200000 (32 MiB across 16 PD entries, ends +0x12200000)
-                //   dualVaBase  = +0x12400000 (1 MiB, ends +0x12500000)
+                //   mainStackVa = +0x10000000 (512 KiB, ends +0x10080000)
+                //   heapPoolVa  = +0x10200000 (64 MiB across 32 PD entries, ends +0x14200000)
+                //   dualVaBase  = +0x14400000 (1 MiB, ends +0x14500000)
                 let mainStackVa =
                     if runtimeMode then userWindowBase + 0x10000000L else userWindowBase + 0x2000000L
                 let mainStackTop = mainStackVa + int64 stackPages * pageBytes64 - 16L
                 let heapPoolVa =
                     if runtimeMode then userWindowBase + 0x10200000L else userWindowBase + 0x2040000L
                 let dualVaBase =
-                    if runtimeMode then userWindowBase + 0x12400000L else userWindowBase + 0x2100000L
+                    if runtimeMode then userWindowBase + 0x14400000L else userWindowBase + 0x2100000L
 
                 let mutable overlap = false
                 let mutable elfPages = 0
