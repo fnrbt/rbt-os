@@ -61,6 +61,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
     let mutable tmrNext = 0UL
     let mutable commands = 0
     let mutable failures = 0
+    let maxPspFwBytes = 0x1000000u // 16 MiB sanity bound for PSP LOAD_IP_FW allocations.
     let cmdBuf = Array.zeroCreate<byte> 1024
     let fwSlots = Dictionary<int, FwSlot>()
     let frame = Array.zeroCreate<byte> 64
@@ -107,9 +108,10 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
             pending <- CommitDestroyTmr
         | 6u -> // LOAD_IP_FW
             let src = mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
-            let size = int (rd32 cmdBuf (u + 8))
+            let sizeU = rd32 cmdBuf (u + 8)
+            let size = int sizeU
             let t = int (rd32 cmdBuf (u + 12))
-            if size < 0 || tmrSize = 0UL || tmrNext >= tmrSize || uint64 size > tmrSize - tmrNext then
+            if sizeU > maxPspFwBytes || tmrSize = 0UL || tmrNext >= tmrSize || uint64 sizeU > tmrSize - tmrNext then
                 ctx.Warn($"""PSP: LOAD_IP_FW {PspFw.name t}: no room in TMR""")
                 status <- 0xFFFF0005u
             elif size > 0 && src > UInt64.MaxValue - uint64 (size - 1) then

@@ -12024,6 +12024,350 @@ let private testNavi22W29Guards () =
         (coldOk && pspOk && cpOk && ringOvOk)
         $"cold={coldOk} psp={pspOk}({preDestroyOk}/{destroyClearedOk}/{destroyInactiveOk}/{pspRingOvOk}/{fwGuards1Ok}/{fwDstOvOk}/{fwValidOk}) cp={cpOk}({wdOvOk}/{wdValidOk}/{dmaDstOvOk}/{dmaSrcOvOk}/{cwHighOk}/{cwValidOk}) ring={ringOvOk}({sdmaRingOvOk}/{cpRingOvOk}/{hqdRingOvOk})"
 
+let private testVegaW30Psp10Guards (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let rawHost = TestHost(4 * 1048576)
+    let logMsgs = ResizeArray<string>()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let clock = ManualClock()
+    let lint = Lint(fun m -> logMsgs.Add m)
+    let regs = RegFile(int (opts.Chip.MmioBarSize / 4L), fun _ _ -> ())
+    let ctx =
+        { Chip = opts.Chip; Opts = opts; Regs = regs; Host = host; Clock = clock
+          VramBase = AmdOptions.vramBase opts; VramSize = 16UL * 1048576UL; Linter = lint }
+    let mem = PhysMem(host)
+    let gmc = Gmc9(ctx, mem)
+    let psp = Psp10(ctx, gmc)
+    gmc.Reset()
+    psp.Reset()
+    let gartPt, pRing, pCmd, pFw, pFence, pTmr = 0x10000UL, 0x20000UL, 0x21000UL, 0x22000UL, 0x23000UL, 0x24000UL
+    let setGart i pte = rawHost.W64(gartPt + uint64 (i * 8), pte)
+    setGart 0 (pRing ||| 1UL)
+    setGart 1 (pCmd ||| 1UL)
+    setGart 2 (pFw ||| 1UL)
+    setGart 3 (pFence ||| 1UL)
+    setGart 4 (pTmr ||| 1UL)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, uint32 gartPt)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32, uint32 (gartPt >>> 32))
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32, 0u)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32, 0u)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32, 4u)
+    regs.Write(Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32, 0u)
+    regs.Write(Mmhub.VM_CONTEXT0_CNTL, 1u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_69, 0u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_70, 0u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_71, 0x1000u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_67, 0u)
+    regs.Write(Mp.MP0_SMN_C2PMSG_64, 2u <<< 16)
+    let submitPsp slot id p0 p1 p2 fv =
+        Array.Clear(rawHost.Ram, int pCmd, 1024)
+        rawHost.W32(pCmd + 8UL, id)
+        rawHost.W64(pCmd + 28UL, p0)
+        rawHost.W32(pCmd + 36UL, p1)
+        rawHost.W32(pCmd + 40UL, p2)
+        let fr = pRing + uint64 (slot * 64)
+        Array.Clear(rawHost.Ram, int fr, 64)
+        rawHost.W64(fr, 0x1000UL)
+        rawHost.W32(fr + 12UL, 0x3000u)
+        rawHost.W32(fr + 16UL, 0u)
+        rawHost.W32(fr + 20UL, fv)
+        rawHost.W32(pFence, 0u)
+        regs.Write(Mp.MP0_SMN_C2PMSG_67, uint32 ((slot + 1) * 16))
+        rawHost.R32(pCmd + 864UL), rawHost.R32(pFence)
+    // Setup a 32 MiB TMR so only maxPspFwBytes (16 MiB) blocks 0x0100_0001 and 0x0200_0000.
+    rawHost.W32(pFw, 0x55AA_3001u)
+    let stTmr, fnTmr = submitPsp 0 5u 0x4000UL 0x0200_0000u 0u 0x3001u
+    let stOver1, fnOver1 = submitPsp 1 6u 0x2000UL 0x0100_0001u (uint32 PspFw.SDMA0) 0x3002u
+    let stOver32, fnOver32 = submitPsp 2 6u 0x2000UL 0x0200_0000u (uint32 PspFw.SDMA0) 0x3003u
+    let stNeg, fnNeg = submitPsp 3 6u 0x2000UL 0x8000_0000u (uint32 PspFw.SDMA0) 0x3004u
+    let rejectsOk =
+        stTmr = 0u && fnTmr = 0x3001u &&
+        stOver1 = 0xFFFF0005u && fnOver1 = 0x3002u &&
+        stOver32 = 0xFFFF0005u && fnOver32 = 0x3003u &&
+        stNeg = 0xFFFF0005u && fnNeg = 0x3004u &&
+        not (psp.Loaded PspFw.SDMA0) &&
+        psp.Failures = 3 &&
+        (logMsgs |> Seq.exists (fun m -> m.Contains "no room in TMR"))
+    let stGood, fnGood = submitPsp 4 6u 0x2000UL 0x1000u (uint32 PspFw.SDMA0) 0x3005u
+    let goodOk =
+        stGood = 0u && fnGood = 0x3005u &&
+        psp.Loaded PspFw.SDMA0 &&
+        rawHost.R32(pTmr) = 0x55AA_3001u &&
+        psp.Commands = 5
+    check $"{chipName} Vega W30 Psp10 LOAD_IP_FW maxPspFwBytes (16 MiB) guard"
+        (rejectsOk && goodOk)
+        $"rejects={rejectsOk}(st={stOver1:x}/{stOver32:x}/{stNeg:x},fails={psp.Failures}) good={goodOk}(st={stGood:x},cmds={psp.Commands})"
+
+type private FaultInjectingNavi22Memory(inner: INavi22Memory) =
+    member val FailWriteRange : (uint64 * uint64) option = None with get, set
+    interface INavi22Memory with
+        member _.Size = inner.Size
+        member _.ReadBytes(addr, dst, dstOff, len) = inner.ReadBytes(addr, dst, dstOff, len)
+        member this.WriteBytes(addr, src, srcOff, len) =
+            match this.FailWriteRange with
+            | Some (lo, hi) when len > 0 && addr <= hi && addr + uint64 (len - 1) >= lo -> false
+            | _ -> inner.WriteBytes(addr, src, srcOff, len)
+
+let private testNavi22W30Guards () =
+    let logs = Collections.Generic.List<string>()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.RaiseVector _ = ()
+            member _.IrqMode() = 1
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg }
+    let buf = Array.zeroCreate<byte> 8
+    let mpOff off = uint64 (Chips.reg Chips.navi22 MP0 0 off) * 4UL
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let gc1Off off = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 off) * 4UL
+    let getOn (d: Navi22) off =
+        d.BarRead(5, off, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let setOn (d: Navi22) off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        d.BarWrite(5, off, buf, 4)
+
+    // 1. Default 3-arg Navi22 remains completely cold.
+    let cold = Navi22(host, None, ReadOnlyMemory<byte>.Empty)
+    let coldMem = SparseNavi22Memory(cold.VramSize)
+    cold.AttachMemory(coldMem)
+    let coldSos0 = getOn cold (mpOff Navi22Regs.MP0_C2PMSG_81)
+    setOn cold (mpOff Navi22Regs.MP0_C2PMSG_35) Navi22Regs.PSP_BL_LOAD_SOSDRV
+    setOn cold (mpOff Navi22Regs.MP0_C2PMSG_69) 0x1000u
+    setOn cold (mpOff Navi22Regs.MP0_C2PMSG_71) 0x1000u
+    setOn cold (mpOff Navi22Regs.MP0_C2PMSG_64) Navi22Regs.PSP_CMD_INIT_GPCOM_RING
+    setOn cold (mpOff Navi22Regs.MP0_C2PMSG_67) 16u
+    let coldOk =
+        coldSos0 = 0u && not cold.PspSosAlive && not cold.PspKmRingActive &&
+        cold.PspTmrBase = 0UL && cold.PspTmrSize = 0UL &&
+        not (cold.SdmaUcodeLoaded 0) && not (cold.SdmaUcodeLoaded 1) &&
+        cold.PspCommands = 0 && cold.PspFailures = 0 &&
+        not cold.CpFaulted && cold.CpExecuted = 0L
+
+    // 2. Deferred PSP v11 executePspCmd commits on response/fence faults.
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    let rawMem = SparseNavi22Memory(dev.VramSize)
+    let mem = FaultInjectingNavi22Memory(rawMem)
+    dev.AttachMemory(mem)
+    let get off = getOn dev off
+    let set off (v: uint32) = setOn dev off v
+    let hasLog (substr: string) = logs |> Seq.exists (fun m -> m.Contains substr)
+    let clearFault () =
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) (Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK ||| 1u)
+    let faultStatus () = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let writeDwords (addr: uint64) (dws: uint32[]) =
+        let b = Array.zeroCreate<byte> (dws.Length * 4)
+        Buffer.BlockCopy(dws, 0, b, 0, b.Length)
+        rawMem.WriteBytes(addr, b, 0, b.Length) |> ignore
+
+    let pspRing = 0x1D00_0000UL
+    let pspCmd = 0x1D00_2000UL
+    let pspFence = 0x1D00_3000UL
+    let pspTmr = 0x1D01_0000UL
+    let fwSrc = 0x1D02_0000UL
+    rawMem.Write32(fwSrc, 0x3000_0001u)
+    rawMem.Write32(fwSrc + 4UL, 0x3000_0002u)
+    set (mpOff Navi22Regs.MP0_C2PMSG_35) Navi22Regs.PSP_BL_LOAD_SOSDRV
+    set (mpOff Navi22Regs.MP0_C2PMSG_69) (uint32 pspRing)
+    set (mpOff Navi22Regs.MP0_C2PMSG_70) (uint32 (pspRing >>> 32))
+    set (mpOff Navi22Regs.MP0_C2PMSG_71) 0x1000u
+    set (mpOff Navi22Regs.MP0_C2PMSG_64) Navi22Regs.PSP_CMD_INIT_GPCOM_RING
+
+    let stageAndKick slot cmdId p0 p1 p2 fenceAddr fenceVal =
+        let cmdBytes = Array.zeroCreate<byte> 1024
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(cmdBytes, 0, 4), 1024u)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(cmdBytes, 8, 4), cmdId)
+        Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(cmdBytes, 28, 8), p0)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(cmdBytes, 36, 4), p1)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(cmdBytes, 40, 4), p2)
+        rawMem.WriteBytes(pspCmd, cmdBytes, 0, cmdBytes.Length) |> ignore
+        let fr = Array.zeroCreate<byte> 64
+        Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(Span(fr, 0, 8), pspCmd)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(fr, 12, 4), uint32 fenceAddr)
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(fr, 16, 4), uint32 (fenceAddr >>> 32))
+        Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(Span(fr, 20, 4), fenceVal)
+        rawMem.WriteBytes(pspRing + uint64 (slot * 64), fr, 0, fr.Length) |> ignore
+        rawMem.Write32(pspFence, 0u)
+        set (mpOff Navi22Regs.MP0_C2PMSG_67) (uint32 ((slot + 1) * 16))
+        rawMem.Read32(pspCmd + 864UL), rawMem.Read32(pspFence)
+
+    // 2a. SETUP_TMR: response fault, fence overflow, fence fault, then clean retry on slot 0.
+    logs.Clear()
+    mem.FailWriteRange <- Some (pspCmd + 864UL, pspCmd + 959UL)
+    stageAndKick 0 Navi22Regs.GFX_CMD_ID_SETUP_TMR pspTmr 0x4000u 0u pspFence 0x3010u |> ignore
+    let setupRespFailOk =
+        dev.PspTmrBase = 0UL && dev.PspTmrSize = 0UL && dev.PspCommands = 0 &&
+        dev.PspKmRingRptr = 0u && dev.PspFailures = 1 && hasLog "PSP response write fault"
+    logs.Clear()
+    mem.FailWriteRange <- None
+    stageAndKick 0 Navi22Regs.GFX_CMD_ID_SETUP_TMR pspTmr 0x4000u 0u 0xFFFF_FFFF_FFFF_FFFEUL 0x3011u |> ignore
+    let setupFenceOvOk =
+        dev.PspTmrBase = 0UL && dev.PspTmrSize = 0UL && dev.PspCommands = 0 &&
+        dev.PspKmRingRptr = 0u && dev.PspFailures = 2 && hasLog "PSP fence address overflow"
+    logs.Clear()
+    mem.FailWriteRange <- Some (pspFence, pspFence + 3UL)
+    stageAndKick 0 Navi22Regs.GFX_CMD_ID_SETUP_TMR pspTmr 0x4000u 0u pspFence 0x3012u |> ignore
+    let setupFenceFailOk =
+        dev.PspTmrBase = 0UL && dev.PspTmrSize = 0UL && dev.PspCommands = 0 &&
+        dev.PspKmRingRptr = 0u && dev.PspFailures = 3 && hasLog "PSP fence write fault"
+    mem.FailWriteRange <- None
+    let stSetup, fnSetup = stageAndKick 0 Navi22Regs.GFX_CMD_ID_SETUP_TMR pspTmr 0x4000u 0u pspFence 0x3013u
+    let setupRetryOk =
+        stSetup = Navi22Regs.PSP_GFX_STATUS_OK && fnSetup = 0x3013u &&
+        dev.PspTmrBase = pspTmr && dev.PspTmrSize = 0x4000UL &&
+        dev.PspCommands = 1 && dev.PspKmRingRptr = 16u && dev.PspFailures = 3
+
+    // 2b. LOAD_IP_FW SDMA0: response fault, fence fault, then clean retry on slot 1.
+    mem.FailWriteRange <- Some (pspCmd + 864UL, pspCmd + 959UL)
+    stageAndKick 1 Navi22Regs.GFX_CMD_ID_LOAD_IP_FW fwSrc 8u (uint32 Navi22Regs.GFX_FW_TYPE_SDMA0) pspFence 0x3020u |> ignore
+    let fw0RespFailOk =
+        (dev.PspLoadedFw Navi22Regs.GFX_FW_TYPE_SDMA0).IsNone && not (dev.SdmaUcodeLoaded 0) &&
+        dev.PspCommands = 1 && dev.PspKmRingRptr = 16u && dev.PspFailures = 4
+    mem.FailWriteRange <- Some (pspFence, pspFence + 3UL)
+    stageAndKick 1 Navi22Regs.GFX_CMD_ID_LOAD_IP_FW fwSrc 8u (uint32 Navi22Regs.GFX_FW_TYPE_SDMA0) pspFence 0x3021u |> ignore
+    let fw0FenceFailOk =
+        (dev.PspLoadedFw Navi22Regs.GFX_FW_TYPE_SDMA0).IsNone && not (dev.SdmaUcodeLoaded 0) &&
+        dev.PspCommands = 1 && dev.PspKmRingRptr = 16u && dev.PspFailures = 5
+    mem.FailWriteRange <- None
+    let stFw0, fnFw0 = stageAndKick 1 Navi22Regs.GFX_CMD_ID_LOAD_IP_FW fwSrc 8u (uint32 Navi22Regs.GFX_FW_TYPE_SDMA0) pspFence 0x3022u
+    let fw0RetryOk =
+        stFw0 = Navi22Regs.PSP_GFX_STATUS_OK && fnFw0 = 0x3022u &&
+        dev.SdmaUcodeLoaded 0 && dev.PspCommands = 2 && dev.PspKmRingRptr = 32u &&
+        match dev.PspLoadedFw Navi22Regs.GFX_FW_TYPE_SDMA0 with
+        | Some fw -> fw.TmrMc = pspTmr && fw.Size = 8 && fw.Version = 0x3000_0001u
+        | None -> false
+
+    // 2c. LOAD_IP_FW SDMA1: fence fault must NOT advance tmrNext; retry lands at pspTmr + 0x1000.
+    mem.FailWriteRange <- Some (pspFence, pspFence + 3UL)
+    stageAndKick 2 Navi22Regs.GFX_CMD_ID_LOAD_IP_FW fwSrc 8u (uint32 Navi22Regs.GFX_FW_TYPE_SDMA1) pspFence 0x3023u |> ignore
+    let fw1FenceFailOk =
+        (dev.PspLoadedFw Navi22Regs.GFX_FW_TYPE_SDMA1).IsNone && not (dev.SdmaUcodeLoaded 1) &&
+        dev.PspCommands = 2 && dev.PspKmRingRptr = 32u && dev.PspFailures = 6
+    mem.FailWriteRange <- None
+    let stFw1, fnFw1 = stageAndKick 2 Navi22Regs.GFX_CMD_ID_LOAD_IP_FW fwSrc 8u (uint32 Navi22Regs.GFX_FW_TYPE_SDMA1) pspFence 0x3024u
+    let fw1RetryOk =
+        stFw1 = Navi22Regs.PSP_GFX_STATUS_OK && fnFw1 = 0x3024u &&
+        dev.SdmaUcodeLoaded 1 && dev.PspCommands = 3 && dev.PspKmRingRptr = 48u &&
+        match dev.PspLoadedFw Navi22Regs.GFX_FW_TYPE_SDMA1 with
+        | Some fw -> fw.TmrMc = pspTmr + 0x1000UL && fw.Size = 8
+        | None -> false
+
+    // 2d. DESTROY_TMR: response fault & fence fault preserve TMR; retry clears TMR.
+    mem.FailWriteRange <- Some (pspCmd + 864UL, pspCmd + 959UL)
+    stageAndKick 3 Navi22Regs.GFX_CMD_ID_DESTROY_TMR 0UL 0u 0u pspFence 0x3030u |> ignore
+    let destroyRespFailOk = dev.PspTmrBase = pspTmr && dev.PspTmrSize = 0x4000UL && dev.PspCommands = 3 && dev.PspKmRingRptr = 48u
+    mem.FailWriteRange <- Some (pspFence, pspFence + 3UL)
+    stageAndKick 3 Navi22Regs.GFX_CMD_ID_DESTROY_TMR 0UL 0u 0u pspFence 0x3031u |> ignore
+    let destroyFenceFailOk = dev.PspTmrBase = pspTmr && dev.PspTmrSize = 0x4000UL && dev.PspCommands = 3 && dev.PspKmRingRptr = 48u
+    mem.FailWriteRange <- None
+    let stDst, fnDst = stageAndKick 3 Navi22Regs.GFX_CMD_ID_DESTROY_TMR 0UL 0u 0u pspFence 0x3032u
+    let destroyRetryOk =
+        stDst = Navi22Regs.PSP_GFX_STATUS_OK && fnDst = 0x3032u &&
+        dev.PspTmrBase = 0UL && dev.PspTmrSize = 0UL && dev.PspCommands = 4 && dev.PspKmRingRptr = 64u
+
+    let pspDeferOk =
+        setupRespFailOk && setupFenceOvOk && setupFenceFailOk && setupRetryOk &&
+        fw0RespFailOk && fw0FenceFailOk && fw0RetryOk &&
+        fw1FenceFailOk && fw1RetryOk &&
+        destroyRespFailOk && destroyFenceFailOk && destroyRetryOk
+
+    // 3. Explicit UInt64.MaxValue - 7UL checks at 4-byte-aligned 0xFFFF_FFFF_FFFF_FFFCUL.
+    let cpRb = 0x1D04_0000UL
+    let cpDst = 0x1D05_0000UL
+    let pkt3 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let mutable cpWp = 0UL
+    let resetCp () =
+        logs.Clear()
+        clearFault ()
+        cpWp <- 0UL
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 0u
+        set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (cpRb >>> 8))
+        set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (cpRb >>> 40))
+        set (gcOff Navi22Regs.CP_RB0_CNTL) 8u
+        set (gcOff Navi22Regs.CP_RB0_WPTR_HI) 0u
+        set (gcOff Navi22Regs.CP_RB0_WPTR) 0u
+        set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+    let runCpPkt (dws: uint32[]) =
+        writeDwords (cpRb + cpWp * 4UL) dws
+        cpWp <- cpWp + uint64 dws.Length
+        set (gcOff Navi22Regs.CP_RB0_WPTR_HI) (uint32 (cpWp >>> 32))
+        set (gcOff Navi22Regs.CP_RB0_WPTR) (uint32 cpWp)
+
+    rawMem.Write64(0UL, 0xDEAD_BEEF_CAFE_BABEUL)
+    rawMem.Write64(cpDst, 0x1111_2222_3333_4444UL)
+
+    // 3a. PACKET3_COPY_DATA is64=true src & dst at 0xFFFF_FFFF_FFFF_FFFCUL, plus valid 64-bit copy.
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_COPY_DATA 4; 1u ||| (2u <<< 8) ||| (1u <<< 16); 0xFFFF_FFFCu; 0xFFFF_FFFFu; uint32 cpDst; uint32 (cpDst >>> 32) |]
+    let cdSrcOvOk =
+        dev.CpFaulted && faultStatus () = 0u && rawMem.Read64(cpDst) = 0x1111_2222_3333_4444UL &&
+        hasLog "GFX10 COPY_DATA src address overflow"
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_COPY_DATA 4; 5u ||| (2u <<< 8) ||| (1u <<< 16); 0xAAAA_BBBBu; 0xCCCC_DDDDu; 0xFFFF_FFFCu; 0xFFFF_FFFFu |]
+    let cdDstOvOk =
+        dev.CpFaulted && faultStatus () = 0u && rawMem.Read64(0UL) = 0xDEAD_BEEF_CAFE_BABEUL &&
+        hasLog "GFX10 COPY_DATA dst address overflow"
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_COPY_DATA 4; 5u ||| (2u <<< 8) ||| (1u <<< 16); 0x5566_7788u; 0x1122_3344u; uint32 cpDst; uint32 (cpDst >>> 32) |]
+    let cdValidOk = not dev.CpFaulted && rawMem.Read64(cpDst) = 0x1122_3344_5566_7788UL
+
+    // 3b. PACKET3_RELEASE_MEM dataSel=2 and dataSel=3 at 0xFFFF_FFFF_FFFF_FFFCUL, plus valid dataSel=2.
+    let eopsBefore = dev.CpEops
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_RELEASE_MEM 5; 0u; (2u <<< 29) ||| (2u <<< 24); 0xFFFF_FFFCu; 0xFFFF_FFFFu; 0x1234_5678u; 0x9ABC_DEF0u |]
+    let rm2OvOk =
+        dev.CpFaulted && faultStatus () = 0u && dev.CpEops = eopsBefore &&
+        rawMem.Read64(0UL) = 0xDEAD_BEEF_CAFE_BABEUL && hasLog "GFX10 RELEASE_MEM dataSel=2 address overflow"
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_RELEASE_MEM 5; 0u; (3u <<< 29) ||| (2u <<< 24); 0xFFFF_FFFCu; 0xFFFF_FFFFu; 0u; 0u |]
+    let rm3OvOk =
+        dev.CpFaulted && faultStatus () = 0u && dev.CpEops = eopsBefore &&
+        rawMem.Read64(0UL) = 0xDEAD_BEEF_CAFE_BABEUL && hasLog "GFX10 RELEASE_MEM dataSel=3 address overflow"
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_RELEASE_MEM 5; 0u; (2u <<< 29); uint32 (cpDst + 16UL); uint32 ((cpDst + 16UL) >>> 32); 0xCAFE_BABEu; 0xDEAD_BEEFu |]
+    let rmValidOk = not dev.CpFaulted && rawMem.Read64(cpDst + 16UL) = 0xDEAD_BEEF_CAFE_BABEUL
+
+    // 3c. PACKET3_QUERY_STATUS (KIQ HQD 1,0,0) at 0xFFFF_FFFF_FFFF_FFFCUL, plus valid write.
+    let kiqRb = 0x1D06_0000UL
+    let qsPkt addrLo addrHi vLo vHi =
+        [| pkt3 Navi22Regs.PACKET3_QUERY_STATUS 5; 0u; 0u; addrLo; addrHi; vLo; vHi |]
+    let runKiqPkt (dws: uint32[]) =
+        logs.Clear()
+        clearFault ()
+        writeDwords kiqRb dws
+        set (gcOff Navi22Regs.CP_MEC_CNTL) 0u
+        set (gc1Off Navi22Regs.RLC_CP_SCHEDULERS) 0xA0u
+        set (gcOff Navi22Regs.GRBM_GFX_CNTL) ((1u <<< 2) ||| (0u <<< 0) ||| (0u <<< 8))
+        set (gcOff Navi22Regs.CP_HQD_PQ_BASE) (uint32 (kiqRb >>> 8))
+        set (gcOff Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (kiqRb >>> 40))
+        set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) 8u
+        set (gcOff Navi22Regs.CP_HQD_VMID) 0u
+        set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+        set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_LO) (uint32 dws.Length)
+        set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_HI) 0u
+        set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+    runKiqPkt (qsPkt 0xFFFF_FFFCu 0xFFFF_FFFFu 0x1111_1111u 0x2222_2222u)
+    let qsOvOk =
+        dev.HqdFaulted(1, 0, 0) && faultStatus () = 0u &&
+        rawMem.Read64(0UL) = 0xDEAD_BEEF_CAFE_BABEUL && hasLog "GFX10 QUERY_STATUS address overflow"
+    runKiqPkt (qsPkt (uint32 (cpDst + 32UL)) (uint32 ((cpDst + 32UL) >>> 32)) 0x3333_4444u 0x5555_6666u)
+    let qsValidOk = not (dev.HqdFaulted(1, 0, 0)) && rawMem.Read64(cpDst + 32UL) = 0x5555_6666_3333_4444UL
+
+    let cp64OvOk = cdSrcOvOk && cdDstOvOk && cdValidOk && rm2OvOk && rm3OvOk && rmValidOk && qsOvOk && qsValidOk
+    check "Navi22 W30 cold 3-arg, PSP11 deferred commits & 4-byte-aligned 64-bit packet overflow guards"
+        (coldOk && pspDeferOk && cp64OvOk)
+        $"cold={coldOk} psp={pspDeferOk}({setupRespFailOk}/{setupFenceOvOk}/{setupFenceFailOk}/{setupRetryOk}/{fw0RespFailOk}/{fw0FenceFailOk}/{fw0RetryOk}/{fw1FenceFailOk}/{fw1RetryOk}/{destroyRespFailOk}/{destroyFenceFailOk}/{destroyRetryOk}) cp64={cp64OvOk}({cdSrcOvOk}/{cdDstOvOk}/{cdValidOk}/{rm2OvOk}/{rm3OvOk}/{rmValidOk}/{qsOvOk}/{qsValidOk})"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -12072,6 +12416,7 @@ let main argv =
             testNavi22W27SubwinRangeOk ()
             testNavi22W28SdmaOverflowGuards ()
             testNavi22W29Guards ()
+            testNavi22W30Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -12087,5 +12432,6 @@ let main argv =
             testVegaW27FaultPaths c
             testVegaW28Psp10Guards c
             testVegaW29VmViewGuards c
+            testVegaW30Psp10Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
