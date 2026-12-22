@@ -732,7 +732,7 @@ int64_t PalInterlockedAdd64(volatile int64_t *addend, int64_t value) {
     return __atomic_add_fetch(addend, value, __ATOMIC_SEQ_CST);
 }
 
-/* ---- Capability-scoped VfsScope & netsvc fd/socket ABI stubs ---- */
+/* ---- Capability-scoped VfsScope syscalls (0x1014..0x101C) & netsvc ABI stubs ---- */
 
 static int pal_vfs_check_cap(const pal_vfs_cap_t *cap, uint32_t required_rights) {
     if (cap == NULL || cap->handle == 0ULL || cap->generation == 0ULL) {
@@ -914,6 +914,10 @@ int PalVfsClose(const pal_vfs_cap_t *cap, pal_fd_t fd) {
     return rbt_pal_vfs_close(cap->handle, fd);
 }
 
+_Static_assert(sizeof(rbt_pal_vfs_dirent_t) == 80U, "rbt_pal_vfs_dirent_t ABI size");
+_Static_assert(sizeof(pal_vfs_dirent_t) == sizeof(rbt_pal_vfs_dirent_t), "pal_vfs_dirent_t ABI size");
+_Static_assert(_Alignof(pal_vfs_dirent_t) == _Alignof(rbt_pal_vfs_dirent_t), "pal_vfs_dirent_t align");
+
 int PalVfsUnlink(const pal_vfs_cap_t *cap, const char *rel_path) {
     if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_WRITE) != 0) {
         return -1;
@@ -923,6 +927,53 @@ int PalVfsUnlink(const pal_vfs_cap_t *cap, const char *rel_path) {
         return -1;
     }
     return rbt_pal_vfs_unlink(cap->handle, rel_path, path_len);
+}
+
+int PalVfsMkdir(const pal_vfs_cap_t *cap, const char *rel_path) {
+    if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_WRITE) != 0) {
+        return -1;
+    }
+    size_t path_len = 0U;
+    if (pal_vfs_validate_rel_path(rel_path, 0, &path_len) != 0) {
+        return -1;
+    }
+    return rbt_pal_vfs_mkdir(cap->handle, rel_path, path_len);
+}
+
+int64_t PalVfsList(
+    const pal_vfs_cap_t *cap,
+    const char *rel_path,
+    pal_vfs_dirent_t *out_entries,
+    size_t max_entries,
+    uint64_t *out_total)
+{
+    if (pal_vfs_check_cap(cap, PAL_VFS_RIGHT_READ) != 0) {
+        return -1;
+    }
+    size_t path_len = 0U;
+    if (pal_vfs_validate_rel_path(rel_path, 1, &path_len) != 0) {
+        return -1;
+    }
+    if ((max_entries > 0U && out_entries == NULL) ||
+        max_entries > (size_t)RBT_PAL_VFS_MAX_LIST_ENTRIES ||
+        (out_total != NULL && (((uintptr_t)out_total & 7U) != 0U))) {
+        *rbt_pal_errno() = RBT_EINVAL;
+        return -1;
+    }
+    return rbt_pal_vfs_list(
+        cap->handle,
+        rel_path,
+        path_len,
+        (rbt_pal_vfs_dirent_t *)out_entries,
+        max_entries,
+        out_total);
+}
+
+int PalVfsRevoke(const pal_vfs_cap_t *cap) {
+    if (pal_vfs_check_cap(cap, 0U) != 0) {
+        return -1;
+    }
+    return rbt_pal_vfs_revoke(cap->handle);
 }
 
 pal_fd_t PalNetSocket(const pal_net_cap_t *cap, uint32_t kind) {
