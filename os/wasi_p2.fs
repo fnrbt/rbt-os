@@ -3654,6 +3654,20 @@ let private hostImportCoreTypeOpt (modName: string) (fieldName: string) : WasmFu
     | "rbt:cap/kv", "delete" -> Some { Params = [| 0x7Fuy; 0x7Fuy |]; Results = [| 0x7Fuy |] }
     | _ -> None
 
+let private wasmTypesMatch (a: WasmFuncType) (b: WasmFuncType) : bool =
+    if a.Params.Length <> b.Params.Length || a.Results.Length <> b.Results.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < a.Params.Length do
+            if a.Params.[i] <> b.Params.[i] then ok <- false
+            i <- i + 1
+        let mutable j = 0
+        while ok && j < a.Results.Length do
+            if a.Results.[j] <> b.Results.[j] then ok <- false
+            j <- j + 1
+        ok
+
 let private dispatchImport
     (host: Host)
     (mem: byte[])
@@ -4162,14 +4176,24 @@ let instantiateModule
         | Err e -> Err e
         | Ok m ->
             // Fail-closed import check BEFORE running any code.
-            let mutable badImport = false
+            let mutable linkErr : WasiErrno option = None
             let bindings = Array.zeroCreate<LinkedImportBinding> m.Imports.Length
-            for i = 0 to m.Imports.Length - 1 do
+            let mutable i = 0
+            while i < m.Imports.Length && linkErr.IsNone do
                 let imp = m.Imports.[i]
-                if not (isGrantedCoreImport host imp.Module imp.Name) then badImport <- true
-                else bindings.[i] <- BindHost (imp.Module, imp.Name)
-            if badImport then Err NoSys
-            else
+                let impType = m.Types.[imp.TypeIdx]
+                if not (isGrantedCoreImport host imp.Module imp.Name) then
+                    linkErr <- Some NoSys
+                else
+                    match hostImportCoreTypeOpt (stripInterfaceVersion imp.Module) imp.Name with
+                    | Some ct when wasmTypesMatch impType ct ->
+                        bindings.[i] <- BindHost (imp.Module, imp.Name)
+                    | _ ->
+                        linkErr <- Some Inval
+                i <- i + 1
+            match linkErr with
+            | Some e -> Err e
+            | None ->
                 match instantiateParsedModule m bindings with
                 | Err e -> Err e
                 | Ok lwi ->
@@ -8501,20 +8525,6 @@ let private expectedCoreSig (fs: CompFuncSig) (isLowered: bool) : WasmFuncType =
         else
             fs.FlatResult
     { Params = prms; Results = ress }
-
-let private wasmTypesMatch (a: WasmFuncType) (b: WasmFuncType) : bool =
-    if a.Params.Length <> b.Params.Length || a.Results.Length <> b.Results.Length then false
-    else
-        let mutable ok = true
-        let mutable i = 0
-        while ok && i < a.Params.Length do
-            if a.Params.[i] <> b.Params.[i] then ok <- false
-            i <- i + 1
-        let mutable j = 0
-        while ok && j < a.Results.Length do
-            if a.Results.[j] <> b.Results.[j] then ok <- false
-            j <- j + 1
-        ok
 
 let private isReallocSig (ft: WasmFuncType) : bool =
     ft.Params.Length = 4

@@ -244,9 +244,9 @@ let testFilesystem () =
         buildWasm
             [ funcType [] [ i64t ]
               funcType [ i64t; i32t; i32t; i32t ] [ i64t ]
-              funcType [ i64t; i32t; i32t ] [ i64t ]
-              funcType [ i64t ] [ i64t ]
-              funcType [] [ i64t ] ]
+              funcType [ i64t; i32t; i32t ] [ i32t ]
+              funcType [ i64t ] [ i32t ]
+              funcType [] [ i32t ] ]
             [ impFunc "wasi:filesystem/types" "preopen-dir" 0
               impFunc "wasi:filesystem/types" "open-at" 1
               impFunc "wasi:filesystem/types" "read" 2
@@ -397,9 +397,9 @@ let testSockets () =
     let wasm =
         buildWasm
             [ funcType [ i32t; i32t; i32t ] [ i64t ]
-              funcType [ i64t; i32t; i32t ] [ i64t ]
-              funcType [ i64t ] [ i64t ]
-              funcType [] [ i64t ] ]
+              funcType [ i64t; i32t; i32t ] [ i32t ]
+              funcType [ i64t ] [ i32t ]
+              funcType [] [ i32t ] ]
             [ impFunc "wasi:sockets/tcp" "connect" 0
               impFunc "wasi:sockets/tcp" "send" 1
               impFunc "wasi:sockets/tcp" "recv" 1
@@ -475,9 +475,9 @@ let testCustomCaps () =
     let host = createHost { emptyCapabilities with Fonts = Some fonts; Kv = Some kv }
     let wasm =
         buildWasm
-            [ funcType [ i32t; i32t ] [ i64t ]
-              funcType [ i32t; i32t; i32t; i32t ] [ i64t ]
-              funcType [] [ i64t ] ]
+            [ funcType [ i32t; i32t ] [ i32t ]
+              funcType [ i32t; i32t; i32t; i32t ] [ i32t ]
+              funcType [] [ i32t ] ]
             [ impFunc "rbt:cap/fonts" "list" 0
               impFunc "rbt:cap/fonts" "match" 1
               impFunc "rbt:cap/kv" "get" 1
@@ -8048,7 +8048,217 @@ let testWave13 () =
             | _ -> false))
 
 // ============================================================================
-// 29. Built-in bootProbe ()
+// 29. Wave 14: instantiateModule host import signature validation
+// ============================================================================
+
+let testWave14 () =
+    let mkImpMod (imports: (string * string * byte list * byte list) list) =
+        let types = imports |> List.map (fun (_, _, ps, rs) -> funcType ps rs)
+        let voidIdx = types.Length
+        let imps = imports |> List.mapi (fun i (m, f, _, _) -> impFunc m f i)
+        buildWasm
+            (types @ [ funcType [] [] ])
+            imps
+            [ voidIdx ] 1 1
+            [ expFunc "main" imports.Length ]
+            [ codeBody [] [||] ]
+            []
+
+    let isOk r = match r with Ok _ -> true | Err _ -> false
+    let hEmpty = createHost emptyCapabilities
+    let hFull =
+        createHost {
+            emptyCapabilities with
+                Stdout = Some (createCaptureSink 64)
+                Stderr = Some (createCaptureSink 64)
+                Clock = Some (makeTestClock ())
+                Rng = Some (deterministicRng 0x1414UL)
+                Fs = Some (createMemFsCap FsReadWrite 128L 4 [||])
+                Net = Some (createNetCap [| { Host = "a.local"; Port = 443 } |] 1 64L 64L (createMockTcpOps true))
+                Fonts = Some (createMemFontsCap [||] None None false)
+                Kv = Some (createKvCap KvReadWrite 4 64L [||])
+        }
+
+    // 1. Exact signature matches (unversioned, versioned @0.2.0, Preview 1, io/streams)
+    check "w14-inst-match-p1-all" (
+        instantiateModule hFull (mkImpMod [
+            ("wasi_snapshot_preview1", "fd_write", [ i32t; i32t; i32t; i32t ], [ i32t ])
+            ("wasi_snapshot_preview1", "clock_time_get", [ i32t; i64t; i32t ], [ i32t ])
+            ("wasi_snapshot_preview1", "random_get", [ i32t; i32t ], [ i32t ])
+            ("wasi_snapshot_preview1", "proc_exit", [ i32t ], [])
+        ]) 1 |> isOk)
+
+    check "w14-inst-match-versioned-stdout" (
+        instantiateModule hFull (mkImpMod [
+            ("wasi:cli/stdout@0.2.0", "write", [ i32t; i32t ], [ i32t ])
+        ]) 1 |> isOk)
+
+    check "w14-inst-match-versioned-rng" (
+        instantiateModule hFull (mkImpMod [
+            ("wasi:random/random@0.2.0", "get-random-bytes", [ i32t; i32t ], [ i32t ])
+        ]) 1 |> isOk)
+
+    check "w14-inst-match-versioned-clock" (
+        instantiateModule hFull (mkImpMod [
+            ("wasi:clocks/monotonic-clock@0.2.0", "now", [], [ i64t ])
+        ]) 1 |> isOk)
+
+    check "w14-inst-match-fs-tcp-caps" (
+        instantiateModule hFull (mkImpMod [
+            ("wasi:filesystem/types", "read", [ i64t; i32t; i32t ], [ i32t ])
+            ("wasi:filesystem/types", "close", [ i64t ], [ i32t ])
+            ("wasi:sockets/tcp", "send", [ i64t; i32t; i32t ], [ i32t ])
+            ("wasi:sockets/tcp", "close", [ i64t ], [ i32t ])
+            ("rbt:cap/fonts", "list", [ i32t; i32t ], [ i32t ])
+            ("rbt:cap/kv", "set", [ i32t; i32t; i32t; i32t ], [ i32t ])
+        ]) 1 |> isOk)
+
+    // 2. Param & result mismatches on granted imports -> Err Inval
+    check "w14-inst-param-type-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi_snapshot_preview1", "random_get", [ i64t; i32t ], [ i32t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-param-count-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:cli/stdout", "write", [ i32t ], [ i32t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-result-type-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:cli/stdout", "write", [ i32t; i32t ], [ i64t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-result-count-extra" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi_snapshot_preview1", "proc_exit", [ i32t ], [ i32t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-result-count-missing" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:cli/stdout", "write", [ i32t; i32t ], [])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-fs-close-i64-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:filesystem/types", "close", [ i64t ], [ i64t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-tcp-close-i64-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:sockets/tcp", "close", [ i64t ], [ i64t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-kv-set-i64-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("rbt:cap/kv", "set", [ i32t; i32t; i32t; i32t ], [ i64t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    // 3. Versioned interface mismatches -> Err Inval
+    check "w14-inst-ver-stdout-result-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:cli/stdout@0.2.0", "write", [ i32t; i32t ], [ i64t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-ver-rng-param-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:random/random@0.2.0", "get-random-bytes", [ i32t; i64t ], [ i32t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-ver-clock-result-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:clocks/monotonic-clock@0.2.0", "now", [], [ i32t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-ver-streams-result-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:io/streams@0.2.0", "write", [ i64t; i32t; i32t ], [ i64t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    // 4. Ungranted-before-sig-check precedence -> Err NoSys
+    check "w14-inst-ungranted-stdout-badsig-nosys" (
+        match instantiateModule hEmpty (mkImpMod [
+            ("wasi:cli/stdout", "write", [ i32t; i32t ], [ i64t ])
+        ]) 1 with Err NoSys -> true | _ -> false)
+
+    check "w14-inst-ungranted-ver-rng-badsig-nosys" (
+        match instantiateModule hEmpty (mkImpMod [
+            ("wasi:random/random@0.2.0", "get-random-bytes", [ i64t ], [])
+        ]) 1 with Err NoSys -> true | _ -> false)
+
+    check "w14-inst-ungranted-p1-clock-badsig-nosys" (
+        match instantiateModule hEmpty (mkImpMod [
+            ("wasi_snapshot_preview1", "clock_time_get", [ i32t ], [])
+        ]) 1 with Err NoSys -> true | _ -> false)
+
+    check "w14-inst-ungranted-p1-rng-badsig-nosys" (
+        match instantiateModule hEmpty (mkImpMod [
+            ("wasi_snapshot_preview1", "random_get", [ i32t; i32t ], [ i64t ])
+        ]) 1 with Err NoSys -> true | _ -> false)
+
+    check "w14-inst-unknown-mod-nosys" (
+        match instantiateModule hFull (mkImpMod [
+            ("env", "bogus", [], [])
+        ]) 1 with Err NoSys -> true | _ -> false)
+
+    check "w14-inst-unknown-field-nosys" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:cli/stdout", "nope", [ i32t; i32t ], [ i32t ])
+        ]) 1 with Err NoSys -> true | _ -> false)
+
+    // Multi-import ordering (stops at first failing import, matching W13 CoreInstInstantiate)
+    check "w14-inst-multi-ungranted-before-mismatch" (
+        match instantiateModule hEmpty (mkImpMod [
+            ("wasi:cli/stdout", "write", [ i32t; i32t ], [ i64t ])
+            ("wasi_snapshot_preview1", "fd_write", [ i32t ], [])
+        ]) 1 with Err NoSys -> true | _ -> false)
+
+    check "w14-inst-multi-mismatch-then-ok" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:cli/stdout", "write", [ i32t; i32t ], [ i64t ])
+            ("wasi:cli/stderr", "write", [ i32t; i32t ], [ i32t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-multi-ok-then-mismatch" (
+        match instantiateModule hFull (mkImpMod [
+            ("wasi:cli/stdout", "write", [ i32t; i32t ], [ i32t ])
+            ("wasi:cli/stderr", "write", [ i32t; i32t ], [ i64t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    check "w14-inst-multi-mismatch-then-ungranted" (
+        let hStdoutOnly = createHost { emptyCapabilities with Stdout = Some (createCaptureSink 16) }
+        match instantiateModule hStdoutOnly (mkImpMod [
+            ("wasi:cli/stdout", "write", [ i32t; i32t ], [ i64t ])
+            ("wasi:cli/stderr", "write", [ i32t; i32t ], [ i32t ])
+        ]) 1 with Err Inval -> true | _ -> false)
+
+    // 5. Reject happens before any guest code executes
+    check "w14-inst-no-exec-on-mismatch" (
+        let hExec = createHost { emptyCapabilities with Stdout = Some (createCaptureSink 16); Stderr = Some (createCaptureSink 16) }
+        let wasm =
+            buildWasm
+                [ funcType [ i32t; i32t ] [ i32t ]
+                  funcType [ i32t; i32t ] [ i64t ]
+                  funcType [] [] ]
+                [ impFunc "wasi:cli/stdout" "write" 0
+                  impFunc "wasi:cli/stderr" "write" 1 ]
+                [ 2 ] 1 1
+                [ expFunc "main" 2 ]
+                [ codeBody [] (cat [ opI32Const 0; opI32Const 4; opCall 0; opDrop ]) ]
+                [ dataSeg 0 (encUtf8 "boom") ]
+        let r = runModule hExec wasm "main" [||] 1000 1
+        (match r with Err Inval -> true | _ -> false) && readStdout hExec = [||])
+
+    // 6. Revoked host still fails with Err Perm before import checks
+    check "w14-inst-revoked-perm-first" (
+        let hRev = createHost emptyCapabilities
+        revokeAll hRev
+        match instantiateModule hRev (mkImpMod [
+            ("env", "bogus", [], [])
+        ]) 1 with Err Perm -> true | _ -> false)
+
+// ============================================================================
+// 30. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -8085,6 +8295,7 @@ testWave10 ()
 testWave11 ()
 testWave12 ()
 testWave13 ()
+testWave14 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
