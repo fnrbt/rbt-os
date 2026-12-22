@@ -1,6 +1,6 @@
 # Erlang / BEAM on `rbt-os`
 
-Design and Wave 1–2 implementation note for running Erlang/BEAM bytecode as an untrusted, capability-scoped ring-3 actor VM over [`UmSandbox`](../os/um_sandbox.fs) and the base [`user/dotnet-pal/rbt_pal.h`](../user/dotnet-pal/rbt_pal.h) syscall ABI (`0x1001..0x100D`).
+Design and Wave 1–3 implementation note for running Erlang/BEAM bytecode as an untrusted, capability-scoped ring-3 actor VM over [`UmSandbox`](../os/um_sandbox.fs) and the base [`user/dotnet-pal/rbt_pal.h`](../user/dotnet-pal/rbt_pal.h) syscall ABI (`0x1001..0x100D`).
 
 ## Why BEAM Fits `rbt-os`
 
@@ -12,14 +12,14 @@ Design and Wave 1–2 implementation note for running Erlang/BEAM bytecode as an
 
 | File | Role |
 |---|---|
-| [`user/beam/beam.h`](../user/beam/beam.h) | Tagged term format, standard OTP opcode constants (including `select_val`/`select_tuple_arity`), IFF & `func_info` structures, per-process arena & CP-bitmap layout, GC scratch buffers, capability & allocator callbacks, public VM API. |
-| [`user/beam/beam_iff.c`](../user/beam/beam_iff.c) | Bounds-checked standard `FOR1`/`BEAM` IFF parser, compact-term operand decoder (`u`, `i`, `a`, `x`, `y`, `f`, `h`, `z=1..4`), `LitT` uncompressed ETF validator + compressed inflate-cap rejection, and `func_info` table indexer. Zero libc dependency, zero heap allocations. |
-| [`user/beam/beam_vm.c`](../user/beam/beam_vm.c) | Cooperative reduction-counted actor VM with isolated per-process arenas, bounded stop-the-copy GC (Cheney work queue, zero cross-process tracing), `LitT` ETF decoder, `select_val`/`select_tuple_arity` dispatch, `func_info` MFA crash stack traces, selective receive, links, monitors, `trap_exit`, capability-only `rbt_cap` BIFs (including 128-bit `pkg_open_bin/1`), and strict ambient-BIF denial. |
-| [`user/beam/mk_beam.py`](../user/beam/mk_beam.py) | Standard IFF `.beam` bytecode assembler, ETF encoder, and W1/W2 test fixture generator (`ping_pong`, `selective_recv`, `supervision`, `caps`, `w2_features`, `gc_stress`). |
-| [`user/beam/beam_host_test.c`](../user/beam/beam_host_test.c) | Host test suite exercising positive W1/W2 fixtures, capability revocation, malformed `.beam`/`LitT` negative tests, MFA crash traces, 128-bit `pkg_open_bin/1`, and per-process copying GC stress. |
-| [`user/beam/beam_guest.c`](../user/beam/beam_guest.c) | Freestanding ring-3 guest embedding the assembled `.beam` fixtures (including W2 `w2_features` and `gc_stress`) and binding directly to `rbt_pal_*`. |
+| [`user/beam/beam.h`](../user/beam/beam.h) | Tagged term format, standard OTP opcode constants (including `select_*`, `swap`, `make_fun3`, `call_fun`/`call_fun2`, `bs_start_match2..4`, `bs_get_integer2`, `bs_get_binary2`, `bs_skip_bits2`, `bs_test_tail2`, `bs_match`), IFF/`FunT`/`func_info` structures, closure & match-context header magics, per-process arena & CP-bitmap layout, GC scratch buffers, capability & allocator callbacks, public VM API. |
+| [`user/beam/beam_iff.c`](../user/beam/beam_iff.c) | Bounds-checked standard `FOR1`/`BEAM` IFF parser, compact-term operand decoder (`u`, `i`, `a`, `x`, `y`, `f`, `h`, `z=1..4`), freestanding zero-`malloc` RFC 1950/1951 zlib inflate for `LitT` (stored, fixed, dynamic Huffman + Adler-32 verify, capped at 8 KiB), `FunT` lambda table parser, ETF validator, and `func_info` table indexer. Zero libc dependency, zero heap allocations. |
+| [`user/beam/beam_vm.c`](../user/beam/beam_vm.c) | Cooperative reduction-counted actor VM with isolated per-process arenas, bounded stop-the-copy GC (Cheney work queue tracing tuples, lists, binaries, closure environments, and match-context backing binaries), `LitT` ETF decoder, `select_val`/`select_tuple_arity`, `swap`, `make_fun3`/`call_fun`/`call_fun2`, binary matching (`bs_start_match*`, `bs_get_*`, `bs_skip_bits2`, `bs_test_tail2`, OTP 27+ atomic `bs_match`), `func_info` MFA stack traces, selective receive, links, monitors, `trap_exit`, capability-only `rbt_cap` BIFs (including 128-bit `pkg_open_bin/1`), and strict ambient-BIF denial. |
+| [`user/beam/mk_beam.py`](../user/beam/mk_beam.py) | Standard IFF `.beam` bytecode assembler, ETF encoder, `FunT` emitter, optional zlib-compressed `LitT` emitter (asserting exact RFC 1951 block type), and W1–W3 fixture generator (`ping_pong`, `selective_recv`, `supervision`, `caps`, `w2_features`, `gc_stress`, `w3_litt_stored`, `w3_litt_fixed`, `w3_litt_dynamic`, `w3_features`). |
+| [`user/beam/beam_host_test.c`](../user/beam/beam_host_test.c) | Host test suite exercising positive W1–W3 fixtures, capability revocation, malformed `.beam`/`LitT` negative tests, 10 zlib inflate negative tests (corrupt Adler-32, bad header, FDICT, `btype=3`, bad distance, bombs, trailing byte, oversubscribed Huffman tree, truncated stream), closures + GC survival, `badarity`/`badfun` traces, binary matching + rollback, MFA crash traces, 128-bit `pkg_open_bin/1`, and GC stress. |
+| [`user/beam/beam_guest.c`](../user/beam/beam_guest.c) | Freestanding ring-3 guest embedding the assembled `.beam` fixtures (including W2 `w2_features`/`gc_stress` and W3 `w3_litt_dynamic`/`w3_features`) and binding directly to `rbt_pal_*`. |
 | [`user/beam/build_host.sh`](../user/beam/build_host.sh) | Assembles `.beam` fixtures, builds host harness with `-Wall -Wextra -Werror -pedantic`, and runs all tests. |
-| [`user/beam/build_rbt.sh`](../user/beam/build_rbt.sh) | Emits `beam_fixtures.h` and builds freestanding ELF64 `beam_guest.elf` linking read-only against `../dotnet-pal/rbt_pal.c` and `../dotnet-pal/pal.ld`. |
+| [`user/beam/build_rbt.sh`](../user/beam/build_rbt.sh) | Emits `beam_fixtures.h` and builds freestanding ELF64 `beam_guest.elf` (`-Os`) linking read-only against `../dotnet-pal/rbt_pal.c` and `../dotnet-pal/pal.ld`. |
 
 ## Standard `.beam` IFF Parser (`beam_iff.c`)
 
@@ -28,11 +28,12 @@ Design and Wave 1–2 implementation note for running Erlang/BEAM bytecode as an
   - `AtU8` / `Atom` (1-based atom table, duplicate chunk rejection, bounded atom length/count).
   - `Code` (requires `instruction_set == 0`, pre-validates every opcode & operand, checks unique bounded label IDs, indexes `label_off[]`, indexes `func_info` entries into `funcs[]` for MFA stack traces, validates `select_val`/`select_tuple_arity` extended jump-table lists, requires terminating `int_code_end`).
   - `StrT` (bounded view).
-  - `ImpT` and `ExpT` (overflow-checked 12-byte entries, atom index and export label cross-validation).
-  - `LitT` (optional uncompressed literal table, duplicate chunk rejection, bounded entry count/size, full OTP ETF validation for version `131` tags `97`, `98`, `100`, `104`, `105`, `106`, `107`, `108`, `109`, `110`, `115`, `118`, `119`). Compressed `LitT` chunks return `BEAM_ERR_OVERFLOW` if `uncomp_size > BEAM_MAX_LITT_INFLATE_BYTES` (8 KiB) or `BEAM_ERR_UNSUPPORTED` otherwise.
-  - Cross-validates `func_info` atom indices and every `z=4` extended literal reference against `mod->lit_count` regardless of whether `LitT` appears before or after `Code`.
-- Decodes OTP compact-term operand tags `u`, `i`, `a`, `x`, `y`, `f`, `h`, and extended `z` (`z=1` list for `put_tuple2`/`select_val`/`select_tuple_arity`, `z=2` floatreg, `z=3` alloc list, `z=4` literal index), including multi-byte signed two's complement sign extension and truncation/overflow checks.
-- Supports `select_val` (opcode 59) and `select_tuple_arity` (opcode 60) jump-table dispatch, including zero-allocation comparisons against `z=4` literal keys.
+  - `ImpT`, `ExpT`, and `FunT` (overflow-checked 12-byte/24-byte entries, atom index, export/lambda label, arity, and `num_free` cross-validation).
+  - `LitT` (optional literal table, duplicate chunk rejection, bounded entry count/size, full OTP ETF validation for version `131` tags `97`, `98`, `100`, `104`, `105`, `106`, `107`, `108`, `109`, `110`, `115`, `118`, `119`). Compressed `LitT` chunks (Wave 3) are inflated in-place into `mod->lit_inflated[BEAM_MAX_LITT_INFLATE_BYTES]` via a freestanding zero-`malloc` RFC 1950 (zlib header + Adler-32 verify, rejecting `FDICT=1` with `BEAM_ERR_UNSUPPORTED`) + RFC 1951 (stored `btype=0`, fixed Huffman `btype=1`, dynamic Huffman `btype=2`) decoder. Decompression bombs exceeding `uncomp_size` or `BEAM_MAX_LITT_INFLATE_BYTES` (8 KiB) fail with `BEAM_ERR_OVERFLOW`; bad headers, bad Adler-32, oversubscribed/invalid Huffman trees, bad back-reference distances, reserved block types, and trailing garbage fail with `BEAM_ERR_CORRUPT`.
+  - Cross-validates `func_info` atom indices, `FunT`/`make_fun3` indices & env arities, and every `z=4` extended literal reference against `mod->lit_count` regardless of chunk order.
+- Decodes OTP compact-term operand tags `u`, `i`, `a`, `x`, `y`, `f`, `h`, and extended `z` (`z=1` list for `put_tuple2`/`select_val`/`select_tuple_arity`/`make_fun3`/`bs_match`, `z=2` floatreg, `z=3` alloc list, `z=4` literal index), including multi-byte signed two's complement sign extension and truncation/overflow checks.
+- Supports `select_val` (59), `select_tuple_arity` (60), `swap` (169), closures (`make_fun3` 171, `call_fun` 75, `call_fun2` 178), and binary matching (`bs_start_match2` 116, `bs_get_integer2` 117, `bs_get_binary2` 119, `bs_skip_bits2` 120, `bs_test_tail2` 121, `bs_start_match3` 166, `bs_start_match4` 170, OTP 27+ atomic `bs_match` 182).
+- Closures and binary match contexts live on the process's isolated heap using dedicated internal magic headers (`BEAM_HDR_FUN_MAGIC`, `BEAM_HDR_MS_MAGIC`) inside `BEAM_TT_TUPLE`-tagged offset slots — keeping signed 61-bit integers intact, returning `false` from `is_tuple`/`tuple_size`/`element`/`test_arity`, supporting deep `term_copy` across messages/spawns, and allowing the Cheney copying GC to trace & relocate captured closure environments and match-context backing binaries with zero raw pointers.
 - Interprets verified bytecode straight from the `Code` chunk byte slice using `label_off[]`; `jump_label` rejects undefined label slots (`label_off[lbl] == 0`).
 
 ## Isolated Per-Process Heaps & Mailboxes
@@ -84,7 +85,7 @@ All ambient modules and functions (`os:cmd/1`, `file:open/2`, `gen_tcp:connect/2
 
 ## Build & Verification
 
-Host test suite (assembles all 6 `.beam` fixtures, compiles with `-Wall -Wextra -Werror -pedantic`, verifies zero arena leaks):
+Host test suite (assembles all 10 `.beam` fixtures, compiles with `-Wall -Wextra -Werror -pedantic`, verifies zero arena leaks):
 
 ```bash
 bash user/beam/build_host.sh
@@ -98,14 +99,14 @@ readelf -h -l user/beam/beam_guest.elf
 nm -u user/beam/beam_guest.elf
 ```
 
-Expected ELF layout (Wave 2):
-- `ET_EXEC`, `x86-64`, entry `_start` inside RX segment (`0x8000010cb0`).
-- `PT_LOAD` RX (`PF_R | PF_X`) at `0x8000010000` (`0xdb10` bytes: `.text`, `.rodata`).
-- `PT_LOAD` RW (`PF_R | PF_W`) at `0x8000020000` (`0x21a50` memsz, `0` filesz: `.bss`, `.lbss`).
+Expected ELF layout (Wave 3, `-Os`):
+- `ET_EXEC`, `x86-64`, entry `_start` inside RX segment (`0x8000010d05`).
+- `PT_LOAD` RX (`PF_R | PF_X`) at `0x8000010000` (`0xf208` bytes: `.text`, `.rodata`).
+- `PT_LOAD` RW (`PF_R | PF_W`) at `0x8000020000` (`0x332a0` memsz, `0` filesz: `.bss`, `.lbss`).
 - Zero `RWX` segments, zero undefined symbols.
 
-## Recommended Wave 3 Increment
+## Recommended Wave 4 Increment
 
-1. **In-guest `UmSandbox` execution test:** wire `beam_guest.elf` into the `os/um_sandbox.fs` test harness (with a scoped `Packages/1` capability handle and asset-read verification via W2 `rbt_pal_pkg_read_asset`/`close_asset` once merged).
-2. **Bounded freestanding zlib inflate for `LitT` + real `erlc` `.beam` smoke test:** add a strict cap-checked freestanding RFC 1950/1951 inflate decoder (`<= BEAM_MAX_LITT_INFLATE_BYTES`) plus remaining common `erlc` opcodes (`swap`, `make_fun3`/`call_fun`, `bs_*` binary matching) and run a genuine `erlc`-compiled OTP module.
-3. **Bounded dynamic arena growth & multi-scheduler OS threads:** allow per-process heap growth up to a strict capability page cap and map cooperative BEAM schedulers onto `rbt_pal_spawn_thread` + `rbt_pal_futex_wait`/`wake`.
+1. **Dedicated linker script (`user/beam/beam.ld`) or raised `.bss` base:** `beam_guest.elf` RX segment is now `0xf208` bytes against `pal.ld`'s `0x10000` gap between `.text` (`0x8000010000`) and `.bss` (`0x8000020000`), leaving ~3.5 KiB headroom; move `.bss` to `0x8000040000` in a BEAM-local linker script (or shared `pal.ld` update) before adding more opcodes or embedded OTP modules.
+2. **Real `erlc`-compiled OTP module smoke test + in-guest `UmSandbox` execution:** compile a small Erlang module with real `erlc` (exercising compressed `LitT`, closures, `bs_match`, and `rbt_cap:pkg_read_asset`/`close_asset` once PAL W2 merges) and wire `beam_guest.elf` into the `os/um_sandbox.fs` harness.
+3. **Remaining common `erlc` opcodes & bounded dynamic arena growth:** add `bs_create_bin` (binary construction), `trim`/`init_yregs`, `is_function`/`is_function2`, `get_hd`/`get_tl`, plus capability-capped dynamic heap growth and multi-scheduler OS threads over `rbt_pal_spawn_thread` + `rbt_pal_futex_wait`/`wake`.

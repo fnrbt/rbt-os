@@ -48,7 +48,8 @@ typedef enum beam_err {
     BEAM_ERR_DEADLOCK = -17,
     BEAM_ERR_PROC_CRASHED = -18,
     BEAM_ERR_CAP_DENIED = -19,
-    BEAM_ERR_BAD_LABEL = -20
+    BEAM_ERR_BAD_LABEL = -20,
+    BEAM_ERR_CORRUPT = -21
 } beam_err_t;
 
 /* ========================================================================= */
@@ -70,6 +71,9 @@ typedef enum beam_err {
 #define BEAM_MAX_LIT_BYTES          1024U
 #define BEAM_MAX_LITT_INFLATE_BYTES 8192U
 #define BEAM_MAX_FUNCS              64U
+#define BEAM_MAX_FUNS               32U
+#define BEAM_FUN_MAX_FREE           16U
+#define BEAM_BS_MATCH_MAX_WORDS     64U
 #define BEAM_SELECT_MAX_PAIRS       32U
 #define BEAM_MAX_TRACE_DEPTH        3U
 
@@ -138,14 +142,53 @@ typedef enum beam_err {
 #define BEAM_OP_GET_LIST            65U
 #define BEAM_OP_GET_TUPLE_ELEMENT   66U
 #define BEAM_OP_PUT_LIST            69U
+#define BEAM_OP_CALL_FUN            75U
 #define BEAM_OP_CALL_EXT_ONLY       78U
 #define BEAM_OP_BADMATCH            103U
 #define BEAM_OP_IF_END              104U
 #define BEAM_OP_CASE_END            105U
+#define BEAM_OP_BS_START_MATCH2     116U
+#define BEAM_OP_BS_GET_INTEGER2     117U
+#define BEAM_OP_BS_GET_BINARY2      119U
+#define BEAM_OP_BS_SKIP_BITS2       120U
+#define BEAM_OP_BS_TEST_TAIL2       121U
 #define BEAM_OP_GC_BIF1             124U
 #define BEAM_OP_GC_BIF2             125U
 #define BEAM_OP_GC_BIF3             152U
 #define BEAM_OP_PUT_TUPLE2          164U
+#define BEAM_OP_BS_START_MATCH3     166U
+#define BEAM_OP_SWAP                169U
+#define BEAM_OP_BS_START_MATCH4     170U
+#define BEAM_OP_MAKE_FUN3           171U
+#define BEAM_OP_CALL_FUN2           178U
+#define BEAM_OP_BS_MATCH            182U
+
+/* Bit-syntax field flags (OTP erl_bits.h). */
+#define BEAM_BSF_ALIGNED            0x01U
+#define BEAM_BSF_LITTLE             0x02U
+#define BEAM_BSF_SIGNED             0x04U
+#define BEAM_BSF_EXACT              0x08U
+#define BEAM_BSF_NATIVE             0x10U
+
+/* Internal boxed heap header magic values for closures & binary match contexts.
+ * Stored inside word 0 of BEAM_TT_TUPLE-tagged heap allocations so 61-bit signed
+ * integers remain completely intact and Cheney GC traces all captured terms.
+ */
+#define BEAM_HDR_MAGIC_MASK         0xFFFFFFFF00000000ULL
+#define BEAM_HDR_FUN_MAGIC          0xBEEF000100000000ULL
+#define BEAM_HDR_MS_MAGIC           0xBEEF000200000000ULL
+
+static inline int beam_is_fun_hdr(uint64_t hdr) {
+    return (hdr & BEAM_HDR_MAGIC_MASK) == BEAM_HDR_FUN_MAGIC;
+}
+
+static inline int beam_is_ms_hdr(uint64_t hdr) {
+    return (hdr & BEAM_HDR_MAGIC_MASK) == BEAM_HDR_MS_MAGIC;
+}
+
+static inline int beam_is_special_hdr(uint64_t hdr) {
+    return beam_is_fun_hdr(hdr) || beam_is_ms_hdr(hdr);
+}
 
 /* Compact-term operand tags (low 3 bits). */
 #define BEAM_TAG_U      0U
@@ -269,6 +312,15 @@ typedef struct beam_func_entry {
     uint32_t arity;
 } beam_func_entry_t;
 
+typedef struct beam_fun_entry {
+    uint32_t atom_idx;   /* 1-based module local atom index */
+    uint32_t arity;      /* explicit argument arity (excludes free vars) */
+    uint32_t label;      /* target entry label in Code chunk */
+    uint32_t index;      /* module-local fun index */
+    uint32_t num_free;   /* number of captured environment terms */
+    uint32_t old_uniq;   /* legacy uniqueness hash */
+} beam_fun_entry_t;
+
 typedef struct beam_module {
     int loaded;
     const uint8_t *raw;
@@ -306,12 +358,17 @@ typedef struct beam_module {
     uint32_t func_count;
     beam_func_entry_t funcs[BEAM_MAX_FUNCS];
 
-    /* Optional uncompressed LitT table + pre-decoded literal heap. */
+    /* Optional FunT lambda table (for make_fun3 / call_fun / call_fun2). */
+    uint32_t lambda_count;
+    beam_fun_entry_t lambdas[BEAM_MAX_FUNS];
+
+    /* Optional LitT table (uncompressed or RFC 1950/1951 inflated) + literal heap. */
     uint32_t lit_count;
     uint32_t lit_off[BEAM_MAX_LITERALS]; /* byte offset inside lit_data */
     uint32_t lit_len[BEAM_MAX_LITERALS];
     const uint8_t *lit_data;
     size_t lit_data_len;
+    uint8_t lit_inflated[BEAM_MAX_LITT_INFLATE_BYTES];
     beam_term_t lit_roots[BEAM_MAX_LITERALS];
     uint32_t lit_word_size[BEAM_MAX_LITERALS];
     beam_term_t lit_heap[BEAM_MAX_LIT_WORDS];
@@ -452,6 +509,8 @@ typedef struct beam_vm {
     uint32_t a_noproc;
     uint32_t a_badarg;
     uint32_t a_badarith;
+    uint32_t a_badarity;
+    uint32_t a_badfun;
     uint32_t a_badmatch;
     uint32_t a_if_clause;
     uint32_t a_case_clause;
@@ -459,6 +518,9 @@ typedef struct beam_vm {
     uint32_t a_undef;
     uint32_t a_function_clause;
     uint32_t a_cap_denied;
+    uint32_t a_all;
+    uint32_t a_no_fail;
+    uint32_t a_resume;
     uint32_t a_EXIT;
     uint32_t a_DOWN;
     uint32_t a_process;

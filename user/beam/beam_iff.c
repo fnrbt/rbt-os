@@ -128,6 +128,441 @@ int beam_decode_operand(const uint8_t *buf, size_t len, size_t *pos, beam_operan
     return BEAM_OK;
 }
 
+/* ========================================================================= */
+/* Bounded freestanding RFC 1950 (zlib) + RFC 1951 (DEFLATE) inflate         */
+/* Zero malloc, zero libc dependency, strict output & stream bounds checks.  */
+/* ========================================================================= */
+
+#define DEFLATE_MAX_BITS   15U
+#define DEFLATE_MAX_LCODES 286U
+#define DEFLATE_MAX_DCODES 30U
+#define DEFLATE_MAX_CODES  (DEFLATE_MAX_LCODES + DEFLATE_MAX_DCODES)
+
+typedef struct bit_reader {
+    const uint8_t *src;
+    size_t pos;
+    size_t end;
+    uint32_t bit_buf;
+    uint32_t bit_cnt;
+} bit_reader_t;
+
+typedef struct huff_table {
+    uint16_t counts[DEFLATE_MAX_BITS + 1U];
+    uint16_t symbols[288U];
+    uint32_t max_bits;
+} huff_table_t;
+
+static int br_read_bits(bit_reader_t *br, uint32_t n, uint32_t *out) {
+    if (n == 0U) {
+        *out = 0U;
+        return BEAM_OK;
+    }
+    while (br->bit_cnt < n) {
+        if (br->pos >= br->end) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        br->bit_buf |= ((uint32_t)br->src[br->pos++]) << br->bit_cnt;
+        br->bit_cnt += 8U;
+    }
+    uint32_t mask = (n == 32U) ? 0xFFFFFFFFU : ((1U << n) - 1U);
+    *out = br->bit_buf & mask;
+    br->bit_buf >>= n;
+    br->bit_cnt -= n;
+    return BEAM_OK;
+}
+
+static void br_align_byte(bit_reader_t *br) {
+    uint32_t skip = br->bit_cnt & 7U;
+    br->bit_buf >>= skip;
+    br->bit_cnt -= skip;
+}
+
+static int br_read_byte(bit_reader_t *br, uint8_t *out) {
+    if (br->bit_cnt >= 8U) {
+        *out = (uint8_t)(br->bit_buf & 0xFFU);
+        br->bit_buf >>= 8;
+        br->bit_cnt -= 8U;
+        return BEAM_OK;
+    }
+    if (br->pos >= br->end) {
+        return BEAM_ERR_TRUNCATED;
+    }
+    *out = br->src[br->pos++];
+    return BEAM_OK;
+}
+
+static size_t br_bytes_left(const bit_reader_t *br) {
+    return (br->end - br->pos) + (size_t)(br->bit_cnt / 8U);
+}
+
+static uint32_t adler32_compute(const uint8_t *data, size_t len) {
+    uint32_t s1 = 1U;
+    uint32_t s2 = 0U;
+    for (size_t i = 0; i < len; i++) {
+        s1 += (uint32_t)data[i];
+        if (s1 >= 65521U) {
+            s1 -= 65521U;
+        }
+        s2 += s1;
+        if (s2 >= 65521U) {
+            s2 -= 65521U;
+        }
+    }
+    return (s2 << 16) | s1;
+}
+
+static int huff_build(huff_table_t *h, const uint8_t *lengths, uint32_t num_syms,
+                      uint32_t max_bits) {
+    uint16_t offs[DEFLATE_MAX_BITS + 1U];
+    beam_zero(h->counts, sizeof(h->counts));
+    h->max_bits = max_bits;
+
+    for (uint32_t i = 0; i < num_syms; i++) {
+        if (lengths[i] > max_bits) {
+            return BEAM_ERR_CORRUPT;
+        }
+        h->counts[lengths[i]]++;
+    }
+    if (h->counts[0] == num_syms) {
+        /* Empty tree (allowed for unused distance table in all-literal block). */
+        h->max_bits = 0U;
+        return BEAM_OK;
+    }
+
+    int32_t left = 1;
+    for (uint32_t bits = 1; bits <= max_bits; bits++) {
+        left <<= 1;
+        left -= (int32_t)h->counts[bits];
+        if (left < 0) {
+            /* Oversubscribed Huffman tree. */
+            return BEAM_ERR_CORRUPT;
+        }
+    }
+
+    offs[1] = 0U;
+    for (uint32_t bits = 1; bits < max_bits; bits++) {
+        offs[bits + 1U] = (uint16_t)(offs[bits] + h->counts[bits]);
+    }
+    for (uint32_t sym = 0; sym < num_syms; sym++) {
+        uint8_t l = lengths[sym];
+        if (l != 0U) {
+            h->symbols[offs[l]++] = (uint16_t)sym;
+        }
+    }
+    return BEAM_OK;
+}
+
+static int huff_decode(bit_reader_t *br, const huff_table_t *h, uint32_t *out_sym) {
+    if (h->max_bits == 0U) {
+        return BEAM_ERR_CORRUPT;
+    }
+    uint32_t code = 0U;
+    uint32_t first = 0U;
+    uint32_t index = 0U;
+    for (uint32_t len = 1; len <= h->max_bits; len++) {
+        uint32_t bit = 0U;
+        int rc = br_read_bits(br, 1U, &bit);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        code |= bit;
+        uint32_t count = h->counts[len];
+        if (code < first + count) {
+            *out_sym = h->symbols[index + (code - first)];
+            return BEAM_OK;
+        }
+        index += count;
+        first += count;
+        first <<= 1;
+        code <<= 1;
+    }
+    return BEAM_ERR_CORRUPT;
+}
+
+static int inflate_codes(bit_reader_t *br, const huff_table_t *lit_h,
+                         const huff_table_t *dist_h,
+                         uint8_t *out, size_t out_cap, size_t *out_pos) {
+    static const uint16_t len_base[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    };
+    static const uint8_t len_extra[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    };
+    static const uint16_t dist_base[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193,
+        12289, 16385, 24577
+    };
+    static const uint8_t dist_extra[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    };
+
+    for (;;) {
+        uint32_t sym = 0U;
+        int rc = huff_decode(br, lit_h, &sym);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        if (sym < 256U) {
+            if (*out_pos >= out_cap) {
+                return BEAM_ERR_OVERFLOW;
+            }
+            out[(*out_pos)++] = (uint8_t)sym;
+        } else if (sym == 256U) {
+            return BEAM_OK;
+        } else {
+            if (sym > 285U) {
+                return BEAM_ERR_CORRUPT;
+            }
+            uint32_t lidx = sym - 257U;
+            uint32_t extra = 0U;
+            rc = br_read_bits(br, len_extra[lidx], &extra);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            uint32_t match_len = (uint32_t)len_base[lidx] + extra;
+
+            uint32_t dsym = 0U;
+            rc = huff_decode(br, dist_h, &dsym);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            if (dsym >= 30U) {
+                return BEAM_ERR_CORRUPT;
+            }
+            uint32_t dextra = 0U;
+            rc = br_read_bits(br, dist_extra[dsym], &dextra);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            uint32_t dist = (uint32_t)dist_base[dsym] + dextra;
+            if (dist == 0U || (size_t)dist > *out_pos) {
+                return BEAM_ERR_CORRUPT;
+            }
+            if (match_len > out_cap - *out_pos) {
+                return BEAM_ERR_OVERFLOW;
+            }
+            for (uint32_t i = 0; i < match_len; i++) {
+                out[*out_pos] = out[*out_pos - (size_t)dist];
+                (*out_pos)++;
+            }
+        }
+    }
+}
+
+static int inflate_fixed(bit_reader_t *br, uint8_t *out, size_t out_cap, size_t *out_pos) {
+    uint8_t lens[288U];
+    huff_table_t lit_h, dist_h;
+    for (uint32_t i = 0; i <= 143U; i++) lens[i] = 8U;
+    for (uint32_t i = 144U; i <= 255U; i++) lens[i] = 9U;
+    for (uint32_t i = 256U; i <= 279U; i++) lens[i] = 7U;
+    for (uint32_t i = 280U; i <= 287U; i++) lens[i] = 8U;
+    int rc = huff_build(&lit_h, lens, 288U, 9U);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+    for (uint32_t i = 0; i < 32U; i++) lens[i] = 5U;
+    rc = huff_build(&dist_h, lens, 32U, 5U);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+    return inflate_codes(br, &lit_h, &dist_h, out, out_cap, out_pos);
+}
+
+static int inflate_dynamic(bit_reader_t *br, uint8_t *out, size_t out_cap, size_t *out_pos) {
+    static const uint8_t clen_order[19] = {
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+    };
+    uint32_t hlit_raw = 0U, hdist_raw = 0U, hclen_raw = 0U;
+    int rc = br_read_bits(br, 5U, &hlit_raw);
+    if (rc != BEAM_OK) return rc;
+    rc = br_read_bits(br, 5U, &hdist_raw);
+    if (rc != BEAM_OK) return rc;
+    rc = br_read_bits(br, 4U, &hclen_raw);
+    if (rc != BEAM_OK) return rc;
+
+    uint32_t nlen = hlit_raw + 257U;
+    uint32_t ndist = hdist_raw + 1U;
+    uint32_t ncode = hclen_raw + 4U;
+    if (nlen > DEFLATE_MAX_LCODES || ndist > DEFLATE_MAX_DCODES) {
+        return BEAM_ERR_CORRUPT;
+    }
+
+    uint8_t clens[19];
+    beam_zero(clens, sizeof(clens));
+    for (uint32_t i = 0; i < ncode; i++) {
+        uint32_t v = 0U;
+        rc = br_read_bits(br, 3U, &v);
+        if (rc != BEAM_OK) return rc;
+        clens[clen_order[i]] = (uint8_t)v;
+    }
+
+    huff_table_t code_h;
+    rc = huff_build(&code_h, clens, 19U, 7U);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+
+    uint8_t lengths[DEFLATE_MAX_CODES];
+    beam_zero(lengths, sizeof(lengths));
+    uint32_t total = nlen + ndist;
+    uint32_t idx = 0U;
+    while (idx < total) {
+        uint32_t sym = 0U;
+        rc = huff_decode(br, &code_h, &sym);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        if (sym < 16U) {
+            lengths[idx++] = (uint8_t)sym;
+        } else {
+            uint8_t val = 0U;
+            uint32_t rep = 0U;
+            uint32_t extra = 0U;
+            if (sym == 16U) {
+                if (idx == 0U) {
+                    return BEAM_ERR_CORRUPT;
+                }
+                val = lengths[idx - 1U];
+                rc = br_read_bits(br, 2U, &extra);
+                if (rc != BEAM_OK) return rc;
+                rep = 3U + extra;
+            } else if (sym == 17U) {
+                rc = br_read_bits(br, 3U, &extra);
+                if (rc != BEAM_OK) return rc;
+                rep = 3U + extra;
+            } else if (sym == 18U) {
+                rc = br_read_bits(br, 7U, &extra);
+                if (rc != BEAM_OK) return rc;
+                rep = 11U + extra;
+            } else {
+                return BEAM_ERR_CORRUPT;
+            }
+            if (rep > total - idx) {
+                return BEAM_ERR_CORRUPT;
+            }
+            for (uint32_t r = 0; r < rep; r++) {
+                lengths[idx++] = val;
+            }
+        }
+    }
+
+    /* End-of-block symbol 256 must have a code length. */
+    if (lengths[256] == 0U) {
+        return BEAM_ERR_CORRUPT;
+    }
+
+    huff_table_t lit_h, dist_h;
+    rc = huff_build(&lit_h, lengths, nlen, DEFLATE_MAX_BITS);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+    rc = huff_build(&dist_h, lengths + nlen, ndist, DEFLATE_MAX_BITS);
+    if (rc != BEAM_OK) {
+        return rc;
+    }
+    return inflate_codes(br, &lit_h, &dist_h, out, out_cap, out_pos);
+}
+
+static int inflate_stored(bit_reader_t *br, uint8_t *out, size_t out_cap, size_t *out_pos) {
+    br_align_byte(br);
+    uint8_t hdr[4];
+    for (uint32_t i = 0; i < 4U; i++) {
+        int rc = br_read_byte(br, &hdr[i]);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+    }
+    uint16_t blen = (uint16_t)((uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8));
+    uint16_t nlen = (uint16_t)((uint16_t)hdr[2] | ((uint16_t)hdr[3] << 8));
+    if (blen != (uint16_t)(~nlen)) {
+        return BEAM_ERR_CORRUPT;
+    }
+    if ((size_t)blen > out_cap - *out_pos) {
+        return BEAM_ERR_OVERFLOW;
+    }
+    if (br_bytes_left(br) < (size_t)blen) {
+        return BEAM_ERR_TRUNCATED;
+    }
+    for (uint16_t i = 0; i < blen; i++) {
+        int rc = br_read_byte(br, &out[(*out_pos)++]);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+    }
+    return BEAM_OK;
+}
+
+static int zlib_inflate(const uint8_t *src, size_t src_len,
+                        uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (src == NULL || out == NULL || out_len == NULL) {
+        return BEAM_ERR_BAD_ARG;
+    }
+    /* Minimum RFC 1950 stream: 2-byte header + 4-byte Adler-32 trailer. */
+    if (src_len < 6U) {
+        return BEAM_ERR_TRUNCATED;
+    }
+    uint8_t cmf = src[0];
+    uint8_t flg = src[1];
+    if ((((uint32_t)cmf << 8) | (uint32_t)flg) % 31U != 0U) {
+        return BEAM_ERR_CORRUPT;
+    }
+    if ((cmf & 0x0FU) != 8U || (cmf >> 4) > 7U) {
+        return BEAM_ERR_CORRUPT;
+    }
+    if ((flg & 0x20U) != 0U) {
+        /* Preset dictionary (FDICT=1) unsupported. */
+        return BEAM_ERR_UNSUPPORTED;
+    }
+
+    bit_reader_t br;
+    br.src = src;
+    br.pos = 2U;
+    br.end = src_len - 4U;
+    br.bit_buf = 0U;
+    br.bit_cnt = 0U;
+
+    size_t out_pos = 0U;
+    uint32_t bfinal = 0U;
+    do {
+        uint32_t btype = 0U;
+        int rc = br_read_bits(&br, 1U, &bfinal);
+        if (rc != BEAM_OK) return rc;
+        rc = br_read_bits(&br, 2U, &btype);
+        if (rc != BEAM_OK) return rc;
+
+        if (btype == 0U) {
+            rc = inflate_stored(&br, out, out_cap, &out_pos);
+        } else if (btype == 1U) {
+            rc = inflate_fixed(&br, out, out_cap, &out_pos);
+        } else if (btype == 2U) {
+            rc = inflate_dynamic(&br, out, out_cap, &out_pos);
+        } else {
+            return BEAM_ERR_CORRUPT;
+        }
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+    } while (bfinal == 0U);
+
+    br_align_byte(&br);
+    if (br_bytes_left(&br) != 0U) {
+        return BEAM_ERR_CORRUPT;
+    }
+
+    uint32_t expected_adler = read_be32(src + src_len - 4U);
+    uint32_t actual_adler = adler32_compute(out, out_pos);
+    if (actual_adler != expected_adler) {
+        return BEAM_ERR_CORRUPT;
+    }
+
+    *out_len = out_pos;
+    return BEAM_OK;
+}
+
 static int skip_ext_list(const uint8_t *code, size_t code_len, size_t *pos, int64_t count,
                          int32_t *max_lit_idx, int is_select, int is_tuple_arity,
                          uint32_t lbl_count) {
@@ -177,6 +612,7 @@ static int opcode_arity(uint8_t op) {
     case BEAM_OP_IF_END:
         return 0;
 
+    case BEAM_OP_CALL_FUN:
     case BEAM_OP_LABEL:
     case BEAM_OP_DEALLOCATE:
     case BEAM_OP_LOOP_REC_END:
@@ -206,6 +642,7 @@ static int opcode_arity(uint8_t op) {
     case BEAM_OP_IS_TUPLE:
     case BEAM_OP_MOVE:
     case BEAM_OP_PUT_TUPLE2:
+    case BEAM_OP_SWAP:
         return 2;
 
     case BEAM_OP_FUNC_INFO:
@@ -224,19 +661,29 @@ static int opcode_arity(uint8_t op) {
     case BEAM_OP_GET_LIST:
     case BEAM_OP_GET_TUPLE_ELEMENT:
     case BEAM_OP_PUT_LIST:
+    case BEAM_OP_BS_TEST_TAIL2:
+    case BEAM_OP_MAKE_FUN3:
+    case BEAM_OP_CALL_FUN2:
+    case BEAM_OP_BS_MATCH:
         return 3;
 
     case BEAM_OP_BIF1:
+    case BEAM_OP_BS_START_MATCH3:
+    case BEAM_OP_BS_START_MATCH4:
         return 4;
 
     case BEAM_OP_BIF2:
     case BEAM_OP_GC_BIF1:
+    case BEAM_OP_BS_START_MATCH2:
+    case BEAM_OP_BS_SKIP_BITS2:
         return 5;
 
     case BEAM_OP_GC_BIF2:
         return 6;
 
     case BEAM_OP_GC_BIF3:
+    case BEAM_OP_BS_GET_INTEGER2:
+    case BEAM_OP_BS_GET_BINARY2:
         return 7;
 
     default:
@@ -504,43 +951,94 @@ static int etf_validate_term(const uint8_t *buf, size_t len, size_t *pos, uint32
     }
 }
 
+static int parse_funt_chunk(const uint8_t *data, size_t len, beam_module_t *mod) {
+    if (len < 4U) {
+        return BEAM_ERR_TRUNCATED;
+    }
+    uint32_t count = read_be32(data);
+    if (count > BEAM_MAX_FUNS) {
+        return BEAM_ERR_OVERFLOW;
+    }
+    if ((size_t)count > (len - 4U) / 24U) {
+        return BEAM_ERR_TRUNCATED;
+    }
+    size_t pos = 4U;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t atom_idx = read_be32(data + pos);
+        uint32_t arity = read_be32(data + pos + 4U);
+        uint32_t lbl = read_be32(data + pos + 8U);
+        uint32_t index = read_be32(data + pos + 12U);
+        uint32_t num_free = read_be32(data + pos + 16U);
+        uint32_t old_uniq = read_be32(data + pos + 20U);
+        if (arity > BEAM_NUM_X_REGS || num_free > BEAM_FUN_MAX_FREE ||
+            arity + num_free > BEAM_NUM_X_REGS) {
+            return BEAM_ERR_BAD_CHUNK;
+        }
+        mod->lambdas[i].atom_idx = atom_idx;
+        mod->lambdas[i].arity = arity;
+        mod->lambdas[i].label = lbl;
+        mod->lambdas[i].index = index;
+        mod->lambdas[i].num_free = num_free;
+        mod->lambdas[i].old_uniq = old_uniq;
+        pos += 24U;
+    }
+    mod->lambda_count = count;
+    return BEAM_OK;
+}
+
 static int parse_litt_chunk(const uint8_t *data, size_t len, beam_module_t *mod) {
     if (len < 4U) {
         return BEAM_ERR_TRUNCATED;
     }
     uint32_t uncomp_size = read_be32(data);
+    const uint8_t *table = NULL;
+    size_t table_len = 0U;
+
     if (uncomp_size != 0U) {
         if (uncomp_size > BEAM_MAX_LITT_INFLATE_BYTES) {
-            /* Exceeds freestanding LitT inflate cap. */
             return BEAM_ERR_OVERFLOW;
         }
-        /* Compressed zlib LitT is unsupported in freestanding W2. */
-        return BEAM_ERR_UNSUPPORTED;
+        size_t inflated_len = 0U;
+        int irc = zlib_inflate(data + 4U, len - 4U,
+                               mod->lit_inflated, (size_t)uncomp_size,
+                               &inflated_len);
+        if (irc != BEAM_OK) {
+            return irc;
+        }
+        if (inflated_len != (size_t)uncomp_size) {
+            return BEAM_ERR_CORRUPT;
+        }
+        table = mod->lit_inflated;
+        table_len = inflated_len;
+    } else {
+        table = data + 4U;
+        table_len = len - 4U;
     }
-    if (len < 8U) {
+
+    if (table_len < 4U) {
         return BEAM_ERR_TRUNCATED;
     }
-    uint32_t count = read_be32(data + 4U);
+    uint32_t count = read_be32(table);
     if (count > BEAM_MAX_LITERALS) {
         return BEAM_ERR_OVERFLOW;
     }
-    size_t pos = 8U;
-    mod->lit_data = data;
-    mod->lit_data_len = len;
+    size_t pos = 4U;
+    mod->lit_data = table;
+    mod->lit_data_len = table_len;
     for (uint32_t i = 0; i < count; i++) {
-        if (len - pos < 4U) {
+        if (table_len - pos < 4U) {
             return BEAM_ERR_TRUNCATED;
         }
-        uint32_t item_len = read_be32(data + pos);
+        uint32_t item_len = read_be32(table + pos);
         pos += 4U;
         if (item_len == 0U || item_len > BEAM_MAX_LIT_BYTES) {
             return BEAM_ERR_BAD_CHUNK;
         }
-        if (len - pos < item_len) {
+        if (table_len - pos < item_len) {
             return BEAM_ERR_TRUNCATED;
         }
         /* Validate standard OTP ETF header (131) and bounded payload. */
-        const uint8_t *item = data + pos;
+        const uint8_t *item = table + pos;
         if (item[0] != 131U) {
             return BEAM_ERR_BAD_CHUNK;
         }
@@ -556,13 +1054,44 @@ static int parse_litt_chunk(const uint8_t *data, size_t len, beam_module_t *mod)
         mod->lit_len[i] = item_len;
         pos += item_len;
     }
+    if (uncomp_size != 0U && pos != table_len) {
+        return BEAM_ERR_CORRUPT;
+    }
     mod->lit_count = count;
+    return BEAM_OK;
+}
+
+static int skip_bs_match_list(const uint8_t *code, size_t code_len, size_t *pos,
+                              int64_t count, int32_t *max_lit_idx) {
+    if (count < 0 || (uint64_t)count > BEAM_BS_MATCH_MAX_WORDS) {
+        return BEAM_ERR_BAD_OPERAND;
+    }
+    for (int64_t i = 0; i < count; i++) {
+        beam_operand_t elem;
+        int rc = beam_decode_operand(code, code_len, pos, &elem);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        if (elem.tag == BEAM_TAG_Z && elem.z_subtag == BEAM_Z_LIST) {
+            return BEAM_ERR_BAD_OPERAND;
+        }
+        if (elem.tag == BEAM_TAG_Z && elem.z_subtag == BEAM_Z_LITERAL) {
+            if (elem.val < 0 || elem.val >= (int64_t)BEAM_MAX_LITERALS) {
+                return BEAM_ERR_BAD_OPERAND;
+            }
+            if ((int32_t)elem.val > *max_lit_idx) {
+                *max_lit_idx = (int32_t)elem.val;
+            }
+        }
+    }
     return BEAM_OK;
 }
 
 static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
                             uint8_t label_seen[BEAM_MAX_LABELS + 1U],
-                            int32_t *out_max_lit_idx) {
+                            int32_t *out_max_lit_idx,
+                            int8_t fun_env_count[BEAM_MAX_FUNS],
+                            int32_t *out_max_fun_idx) {
     if (len < 20U) {
         return BEAM_ERR_TRUNCATED;
     }
@@ -599,6 +1128,7 @@ static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
     size_t pos = 0;
     int saw_end = 0;
     int32_t max_lit_idx = -1;
+    int32_t max_fun_idx = -1;
     mod->func_count = 0U;
     while (pos < mod->code_len) {
         uint32_t ins_off = (uint32_t)pos;
@@ -652,13 +1182,49 @@ static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
             fe->arity = (uint32_t)a_op.val;
             continue;
         }
+        int32_t pending_fun_idx = -1;
         for (int a = 0; a < arity; a++) {
             beam_operand_t operand;
             int rc = beam_decode_operand(mod->code, mod->code_len, &pos, &operand);
             if (rc != BEAM_OK) {
                 return rc;
             }
-            if (op == BEAM_OP_PUT_TUPLE2 && a == 1) {
+            if (op == BEAM_OP_MAKE_FUN3 && a == 0) {
+                if (operand.tag != BEAM_TAG_U || operand.val < 0 ||
+                    operand.val >= (int64_t)BEAM_MAX_FUNS) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                pending_fun_idx = (int32_t)operand.val;
+                if (pending_fun_idx > max_fun_idx) {
+                    max_fun_idx = pending_fun_idx;
+                }
+            } else if (op == BEAM_OP_MAKE_FUN3 && a == 2) {
+                if (operand.tag != BEAM_TAG_Z || operand.z_subtag != BEAM_Z_LIST ||
+                    operand.val < 0 || operand.val > (int64_t)BEAM_FUN_MAX_FREE) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                if (pending_fun_idx >= 0) {
+                    if (fun_env_count[pending_fun_idx] >= 0 &&
+                        fun_env_count[pending_fun_idx] != (int8_t)operand.val) {
+                        return BEAM_ERR_BAD_OPERAND;
+                    }
+                    fun_env_count[pending_fun_idx] = (int8_t)operand.val;
+                }
+                rc = skip_ext_list(mod->code, mod->code_len, &pos, operand.val,
+                                   &max_lit_idx, 0, 0, lbl_count);
+                if (rc != BEAM_OK) {
+                    return rc;
+                }
+            } else if (op == BEAM_OP_BS_MATCH && a == 2) {
+                if (operand.tag != BEAM_TAG_Z || operand.z_subtag != BEAM_Z_LIST) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                rc = skip_bs_match_list(mod->code, mod->code_len, &pos,
+                                        operand.val, &max_lit_idx);
+                if (rc != BEAM_OK) {
+                    return rc;
+                }
+            } else if (op == BEAM_OP_PUT_TUPLE2 && a == 1) {
                 if (operand.tag != BEAM_TAG_Z || operand.z_subtag != BEAM_Z_LIST) {
                     return BEAM_ERR_BAD_OPERAND;
                 }
@@ -699,6 +1265,7 @@ static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
         return BEAM_ERR_BAD_CODE;
     }
     *out_max_lit_idx = max_lit_idx;
+    *out_max_fun_idx = max_fun_idx;
     return BEAM_OK;
 }
 
@@ -733,9 +1300,15 @@ int beam_iff_parse(const uint8_t *data, size_t len, beam_module_t *mod) {
     int saw_impt = 0;
     int saw_expt = 0;
     int saw_litt = 0;
+    int saw_funt = 0;
     int32_t max_lit_idx = -1;
+    int32_t max_fun_idx = -1;
     uint8_t label_seen[BEAM_MAX_LABELS + 1U];
+    int8_t fun_env_count[BEAM_MAX_FUNS];
     beam_zero(label_seen, sizeof(label_seen));
+    for (uint32_t i = 0; i < BEAM_MAX_FUNS; i++) {
+        fun_env_count[i] = -1;
+    }
 
     while (pos < end) {
         if (end - pos < 8U) {
@@ -766,7 +1339,8 @@ int beam_iff_parse(const uint8_t *data, size_t len, beam_module_t *mod) {
             if (saw_code) {
                 return BEAM_ERR_BAD_CHUNK;
             }
-            rc = parse_code_chunk(cdata, clen, mod, label_seen, &max_lit_idx);
+            rc = parse_code_chunk(cdata, clen, mod, label_seen, &max_lit_idx,
+                                  fun_env_count, &max_fun_idx);
             saw_code = 1;
         } else if (id_eq(cid, "StrT")) {
             mod->strt = cdata;
@@ -783,6 +1357,12 @@ int beam_iff_parse(const uint8_t *data, size_t len, beam_module_t *mod) {
             }
             rc = parse_expt_chunk(cdata, clen, mod);
             saw_expt = 1;
+        } else if (id_eq(cid, "FunT")) {
+            if (saw_funt) {
+                return BEAM_ERR_BAD_CHUNK;
+            }
+            rc = parse_funt_chunk(cdata, clen, mod);
+            saw_funt = 1;
         } else if (id_eq(cid, "LitT")) {
             if (saw_litt) {
                 return BEAM_ERR_BAD_CHUNK;
@@ -838,6 +1418,25 @@ int beam_iff_parse(const uint8_t *data, size_t len, beam_module_t *mod) {
         if (mod->funcs[i].mod_atom < 1U || mod->funcs[i].mod_atom > mod->atom_count ||
             mod->funcs[i].fun_atom < 1U || mod->funcs[i].fun_atom > mod->atom_count) {
             return BEAM_ERR_BAD_CHUNK;
+        }
+    }
+
+    /* Cross-validate FunT entries & make_fun3 references. */
+    for (uint32_t i = 0; i < mod->lambda_count; i++) {
+        if (mod->lambdas[i].atom_idx < 1U || mod->lambdas[i].atom_idx > mod->atom_count) {
+            return BEAM_ERR_BAD_CHUNK;
+        }
+        uint32_t lbl = mod->lambdas[i].label;
+        if (lbl < 1U || lbl > mod->label_count || !label_seen[lbl]) {
+            return BEAM_ERR_BAD_LABEL;
+        }
+    }
+    if (max_fun_idx >= 0 && (!saw_funt || (uint32_t)max_fun_idx >= mod->lambda_count)) {
+        return BEAM_ERR_BAD_OPERAND;
+    }
+    for (uint32_t i = 0; i < mod->lambda_count; i++) {
+        if (fun_env_count[i] >= 0 && (uint32_t)fun_env_count[i] != mod->lambdas[i].num_free) {
+            return BEAM_ERR_BAD_OPERAND;
         }
     }
 

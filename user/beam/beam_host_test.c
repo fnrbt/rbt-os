@@ -259,13 +259,13 @@ static int test_malformed_iff(const uint8_t *valid_beam, size_t valid_len) {
     CHECK(beam_iff_parse(bad_iset, sizeof(bad_iset), &mod) == BEAM_ERR_UNSUPPORTED,
           "reject non-zero instruction set");
 
-    /* 8. Compressed LitT within cap rejected as unsupported */
+    /* 8. Compressed LitT within cap with missing zlib payload rejected as truncated */
     const uint8_t comp_litt[] = {
         'F', 'O', 'R', '1', 0, 0, 0, 16, 'B', 'E', 'A', 'M',
         'L', 'i', 't', 'T', 0, 0, 0, 4, 0, 0, 0, 10
     };
-    CHECK(beam_iff_parse(comp_litt, sizeof(comp_litt), &mod) == BEAM_ERR_UNSUPPORTED,
-          "reject compressed LitT");
+    CHECK(beam_iff_parse(comp_litt, sizeof(comp_litt), &mod) == BEAM_ERR_TRUNCATED,
+          "reject truncated compressed LitT");
 
     /* 8b. Compressed LitT exceeding inflate cap rejected as overflow */
     const uint8_t huge_litt[] = {
@@ -684,6 +684,251 @@ static int test_gc_stress(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int build_litt_only_beam(uint8_t *dst, size_t dst_cap, uint32_t uncomp_size,
+                                const uint8_t *zdata, size_t zlen, size_t *out_len) {
+    size_t clen = 4U + zlen;
+    size_t pad = (4U - (clen & 3U)) & 3U;
+    size_t form_size = 4U + 8U + clen + pad;
+    size_t total = 8U + form_size;
+    if (total > dst_cap) {
+        return -1;
+    }
+    memcpy(dst, "FOR1", 4U);
+    dst[4] = (uint8_t)(form_size >> 24);
+    dst[5] = (uint8_t)(form_size >> 16);
+    dst[6] = (uint8_t)(form_size >> 8);
+    dst[7] = (uint8_t)form_size;
+    memcpy(dst + 8U, "BEAM", 4U);
+    memcpy(dst + 12U, "LitT", 4U);
+    dst[16] = (uint8_t)(clen >> 24);
+    dst[17] = (uint8_t)(clen >> 16);
+    dst[18] = (uint8_t)(clen >> 8);
+    dst[19] = (uint8_t)clen;
+    dst[20] = (uint8_t)(uncomp_size >> 24);
+    dst[21] = (uint8_t)(uncomp_size >> 16);
+    dst[22] = (uint8_t)(uncomp_size >> 8);
+    dst[23] = (uint8_t)uncomp_size;
+    if (zlen > 0U) {
+        memcpy(dst + 24U, zdata, zlen);
+    }
+    if (pad > 0U) {
+        memset(dst + 24U + zlen, 0, pad);
+    }
+    *out_len = total;
+    return 0;
+}
+
+static int run_litt_mod(const uint8_t *beam, size_t len, const char *label) {
+    host_alloc_ctx_t actx = { 0 };
+    host_cap_ctx_t cctx = { 0 };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, label);
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn zlib LitT main/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run zlib LitT main/0");
+    CHECK(reason == beam_make_atom(vm.a_normal), "zlib LitT exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 378),
+          "zlib LitT returned {ok, 378}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    return 0;
+}
+
+static int test_w3_zlib_litt(const uint8_t *stored, size_t stored_len,
+                             const uint8_t *fixed, size_t fixed_len,
+                             const uint8_t *dyn, size_t dyn_len) {
+    CHECK(run_litt_mod(stored, stored_len, "load w3_litt_stored.beam") == 0, "stored ok");
+    CHECK(run_litt_mod(fixed, fixed_len, "load w3_litt_fixed.beam") == 0, "fixed ok");
+    CHECK(run_litt_mod(dyn, dyn_len, "load w3_litt_dynamic.beam") == 0, "dynamic ok");
+
+    /* Negative tests on RFC 1950/1951 inflate */
+    static beam_module_t mod;
+    uint8_t tmp[512];
+    size_t tlen = 0U;
+
+    /* 1. Corrupt Adler-32 checksum on dynamic-compressed module */
+    uint8_t *bad = (uint8_t *)malloc(dyn_len);
+    CHECK(bad != NULL, "malloc dyn copy");
+    memcpy(bad, dyn, dyn_len);
+    /* Locate LitT chunk and flip last byte of Adler-32 trailer. */
+    size_t pos = 12U;
+    int flipped = 0;
+    while (pos + 8U <= dyn_len) {
+        uint32_t clen = ((uint32_t)bad[pos + 4U] << 24) | ((uint32_t)bad[pos + 5U] << 16) |
+                        ((uint32_t)bad[pos + 6U] << 8) | (uint32_t)bad[pos + 7U];
+        if (memcmp(bad + pos, "LitT", 4U) == 0 && clen >= 8U) {
+            bad[pos + 8U + clen - 1U] ^= 0xFFU;
+            flipped = 1;
+            break;
+        }
+        size_t pad = (4U - (clen & 3U)) & 3U;
+        pos += 8U + clen + pad;
+    }
+    CHECK(flipped == 1, "found LitT chunk in w3_litt_dynamic");
+    CHECK(beam_iff_parse(bad, dyn_len, &mod) == BEAM_ERR_CORRUPT,
+          "reject corrupt Adler-32 checksum");
+    free(bad);
+
+    /* 2. Bad zlib header (FCHECK mod 31 != 0) */
+    const uint8_t bad_hdr[] = { 0x78, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    CHECK(build_litt_only_beam(tmp, sizeof(tmp), 0U + 1U, bad_hdr, sizeof(bad_hdr), &tlen) == 0,
+          "build bad_hdr");
+    CHECK(beam_iff_parse(tmp, tlen, &mod) == BEAM_ERR_CORRUPT, "reject bad zlib header");
+
+    /* 3. FDICT=1 preset dictionary unsupported */
+    const uint8_t fdict_hdr[] = { 0x78, 0xBB, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    CHECK(build_litt_only_beam(tmp, sizeof(tmp), 1U, fdict_hdr, sizeof(fdict_hdr), &tlen) == 0,
+          "build fdict_hdr");
+    CHECK(beam_iff_parse(tmp, tlen, &mod) == BEAM_ERR_UNSUPPORTED, "reject FDICT=1");
+
+    /* 4. Reserved DEFLATE block type btype=3 */
+    const uint8_t bad_btype[] = { 0x78, 0x9C, 0x07, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    CHECK(build_litt_only_beam(tmp, sizeof(tmp), 1U, bad_btype, sizeof(bad_btype), &tlen) == 0,
+          "build bad_btype");
+    CHECK(beam_iff_parse(tmp, tlen, &mod) == BEAM_ERR_CORRUPT, "reject btype=3");
+
+    /* 5. Back-reference distance exceeding output position (fixed Huffman: bfinal=1,btype=1,
+     * length=3 [sym 257 = 0000001], dist=1 [sym 0 = 00000] on empty output!). */
+    const uint8_t bad_dist[] = { 0x78, 0x9C, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    CHECK(build_litt_only_beam(tmp, sizeof(tmp), 3U, bad_dist, sizeof(bad_dist), &tlen) == 0,
+          "build bad_dist");
+    CHECK(beam_iff_parse(tmp, tlen, &mod) == BEAM_ERR_CORRUPT,
+          "reject invalid back-reference distance");
+
+    /* 6. Decompression bomb: header claims uncomp_size=4, stored block actually emits 10 bytes */
+    const uint8_t bomb_stored[] = {
+        0x78, 0x01,
+        0x01, 0x0A, 0x00, 0xF5, 0xFF,
+        'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A',
+        0x00, 0x00, 0x00, 0x00
+    };
+    CHECK(build_litt_only_beam(tmp, sizeof(tmp), 4U, bomb_stored, sizeof(bomb_stored), &tlen) == 0,
+          "build bomb_stored");
+    CHECK(beam_iff_parse(tmp, tlen, &mod) == BEAM_ERR_OVERFLOW,
+          "reject bomb stream exceeding declared uncomp_size");
+
+    /* 7. Oversized stored block bomb exceeding BEAM_MAX_LITT_INFLATE_BYTES */
+    const uint8_t huge_hdr[] = { 0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    CHECK(build_litt_only_beam(tmp, sizeof(tmp), BEAM_MAX_LITT_INFLATE_BYTES + 1U,
+                               huge_hdr, sizeof(huge_hdr), &tlen) == 0, "build huge_hdr");
+    CHECK(beam_iff_parse(tmp, tlen, &mod) == BEAM_ERR_OVERFLOW,
+          "reject LitT exceeding 8 KiB inflate cap");
+
+    /* 8. Trailing garbage byte before Adler-32 trailer */
+    const uint8_t trailing[] = {
+        0x78, 0x01,
+        0x01, 0x04, 0x00, 0xFB, 0xFF,
+        0x00, 0x00, 0x00, 0x00,
+        0xDE, /* unexpected trailing byte */
+        0x00, 0x04, 0x00, 0x01
+    };
+    CHECK(build_litt_only_beam(tmp, sizeof(tmp), 4U, trailing, sizeof(trailing), &tlen) == 0,
+          "build trailing");
+    CHECK(beam_iff_parse(tmp, tlen, &mod) == BEAM_ERR_CORRUPT,
+          "reject trailing garbage byte before Adler-32");
+
+    /* 9. Oversubscribed dynamic Huffman code-length table (btype=2):
+     * hlit=0 (257), hdist=0 (1), hclen=0 (4), 4x 3-bit code length=1 -> oversubscribed! */
+    const uint8_t bad_huff[] = {
+        0x78, 0x9C,
+        0x05, 0x00, 0x92, 0x24, 0x49,
+        0x00, 0x00, 0x00, 0x01
+    };
+    CHECK(build_litt_only_beam(tmp, sizeof(tmp), 4U, bad_huff, sizeof(bad_huff), &tlen) == 0,
+          "build bad_huff");
+    CHECK(beam_iff_parse(tmp, tlen, &mod) == BEAM_ERR_CORRUPT,
+          "reject oversubscribed dynamic Huffman tree");
+
+    /* 10. Truncated compressed stream */
+    const uint8_t trunc_z[] = { 0x78, 0x9C, 0x05, 0x00, 0x00, 0x00 };
+    CHECK(build_litt_only_beam(tmp, sizeof(tmp), 16U, trunc_z, sizeof(trunc_z), &tlen) == 0,
+          "build trunc_z");
+    int trc = beam_iff_parse(tmp, tlen, &mod);
+    CHECK(trc == BEAM_ERR_TRUNCATED || trc == BEAM_ERR_CORRUPT,
+          "reject truncated DEFLATE stream");
+
+    printf("PASS: test_w3_zlib_litt (stored, fixed, dynamic, 10 negative inflate tests)\n");
+    return 0;
+}
+
+static int test_w3_features(const uint8_t *beam, size_t len) {
+    host_alloc_ctx_t actx = { 0 };
+    host_cap_ctx_t cctx = { 0 };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    /* 1. swap, make_fun3/call_fun/call_fun2 + GC, bs_start_match2/3/4, bs_get_*, bs_match */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w3_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w3_features:main/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w3_features:main/0");
+    CHECK(reason == beam_make_atom(vm.a_normal), "w3_features:main exited normal");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 1546),
+          "w3_features:main returned {ok, 1546}");
+    CHECK(vm.stats.gc_runs >= 2U, "closure GC survived multiple GC cycles");
+    uint64_t gc_runs = vm.stats.gc_runs;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. call_fun arity mismatch -> {badarity, [{w3_features, bad_arity, 0}]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w3_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "bad_arity", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w3_features:bad_arity/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w3_features:bad_arity/0");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "copy exit reason for bad_arity");
+    uint32_t rar = 0;
+    beam_term_t r_tag = 0, r_stack = 0, f0 = 0;
+    CHECK(beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "badarity") &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_stack) == BEAM_OK &&
+          beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_stack, &f0) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, f0, "w3_features", "bad_arity", 0),
+          "bad_arity exited {badarity, [{w3_features, bad_arity, 0}]}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 3. call_fun on non-fun -> {badfun, [{w3_features, bad_fun, 0}]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w3_features.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "bad_fun", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w3_features:bad_fun/0");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "run w3_features:bad_fun/0");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+          "copy exit reason for bad_fun");
+    CHECK(beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "badfun") &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_stack) == BEAM_OK &&
+          beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_stack, &f0) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, f0, "w3_features", "bad_fun", 0),
+          "bad_fun exited {badfun, [{w3_features, bad_fun, 0}]}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_w3_features (swap, closures+GC=%llu runs, badarity, badfun, bs_match)\n",
+           (unsigned long long)gc_runs);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -692,6 +937,7 @@ int main(int argc, char **argv) {
 
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
+    size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -705,10 +951,19 @@ int main(int argc, char **argv) {
     uint8_t *w2 = load_file(path, &w2_len);
     snprintf(path, sizeof(path), "%s/gc_stress.beam", argv[1]);
     uint8_t *gc = load_file(path, &gc_len);
+    snprintf(path, sizeof(path), "%s/w3_litt_stored.beam", argv[1]);
+    uint8_t *ls = load_file(path, &ls_len);
+    snprintf(path, sizeof(path), "%s/w3_litt_fixed.beam", argv[1]);
+    uint8_t *lf = load_file(path, &lf_len);
+    snprintf(path, sizeof(path), "%s/w3_litt_dynamic.beam", argv[1]);
+    uint8_t *ld = load_file(path, &ld_len);
+    snprintf(path, sizeof(path), "%s/w3_features.beam", argv[1]);
+    uint8_t *w3 = load_file(path, &w3_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
+        free(ls); free(lf); free(ld); free(w3);
         return 2;
     }
 
@@ -720,6 +975,8 @@ int main(int argc, char **argv) {
     (void)test_caps(cp, cp_len);
     (void)test_w2_features(w2, w2_len);
     (void)test_gc_stress(gc, gc_len);
+    (void)test_w3_zlib_litt(ls, ls_len, lf, lf_len, ld, ld_len);
+    (void)test_w3_features(w3, w3_len);
 
     free(pp);
     free(sr);
@@ -727,6 +984,10 @@ int main(int argc, char **argv) {
     free(cp);
     free(w2);
     free(gc);
+    free(ls);
+    free(lf);
+    free(ld);
+    free(w3);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);

@@ -14,7 +14,7 @@ done
 
 flags=(
     -std=c11
-    -O2
+    -Os
     -Wall
     -Wextra
     -Werror
