@@ -1358,6 +1358,29 @@ let edpAuxBlcPctFromLevel level lsbUsed =
         let lv = if level > maxLvl then maxLvl else level
         (lv * 100 + maxLvl / 2) / maxLvl
 
+// DP 1.4 AUX reply command bytes (Linux include/drm/display/drm_dp.h).
+let dpAuxNativeReplyAck = 0x00
+let dpAuxNativeReplyNack = 0x10
+let dpAuxNativeReplyDefer = 0x20
+let dpAuxI2cReplyAck = 0x00
+let dpAuxI2cReplyNack = 0x40
+let dpAuxI2cReplyDefer = 0x80
+
+// Classification results for dpAuxClassifyReply.
+let dpAuxReplyAck = 0
+let dpAuxReplyDefer = 1
+let dpAuxReplyNackOrErr = 2
+let dpAuxReplyShortAck = 3
+
+// Classify a DP 1.4 AUX reply header byte and received length against minRx.
+// Reply byte is inspected before minRx so a 1-byte NACK (native 0x10 / I2C 0x40)
+// fails immediately and a 1-byte DEFER (native 0x20 / I2C 0x80) retries properly.
+let dpAuxClassifyReply code rxLen minRx =
+    if code = dpAuxNativeReplyDefer || code = dpAuxI2cReplyDefer then dpAuxReplyDefer
+    elif code <> dpAuxNativeReplyAck then dpAuxReplyNackOrErr
+    elif rxLen < minRx then dpAuxReplyShortAck
+    else dpAuxReplyAck
+
 // Pure callback-based native DP AUX transaction helper (SKL+ AUX_CH_CTL layout,
 // matching intel_dpaux.fs and Linux drm_dp_dpcd_access). Used by gpu_intel.fs
 // (compiled before intel_dpaux.fs) and mock-MMIO tests with zero heap globals.
@@ -1404,16 +1427,16 @@ let private edpAuxXfer port tx0 tx1 nTx minRx read write delay =
                     delay 400
                     if tries >= 4 then doneFlag <- true
                 else
-                    // Inspect DP 1.4 AUX reply byte before enforcing minRx so a
-                    // 1-byte NACK (native 0x10 / I2C 0x40) fails immediately and
-                    // a 1-byte DEFER (native 0x20 / I2C 0x80) retries properly.
+                    // Inspect DP 1.4 AUX reply byte before enforcing minRx via
+                    // shared dpAuxClassifyReply (matching intel_dpaux.fs).
                     let d0 = read data0
                     let code = (d0 >>> 24) &&& 0xFF
-                    if code = 0x20 || code = 0x80 then
+                    let cls = dpAuxClassifyReply code rxLen minRx
+                    if cls = dpAuxReplyDefer then
                         delay 500
-                    elif code <> 0 then
+                    elif cls = dpAuxReplyNackOrErr then
                         doneFlag <- true
-                    elif rxLen < minRx then
+                    elif cls = dpAuxReplyShortAck then
                         delay 400
                         if tries >= 4 then doneFlag <- true
                     else
