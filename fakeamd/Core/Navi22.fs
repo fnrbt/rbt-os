@@ -529,6 +529,7 @@ type private Navi22HqdQueue =
       mutable LastPolledWptr: uint64
       mutable PollForce: bool
       mutable AtomicReturn: uint64
+      mutable MqdVmid: int
       mutable IbStack: (uint32[] * int * int * int) list
       mutable Executed: int64
       mutable Eops: int64
@@ -1189,7 +1190,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             | c when c = Navi22Regs.GFX_CMD_ID_SETUP_TMR ->
                 let addr = mcPair (rd32le pspCmdBuf u) (rd32le pspCmdBuf (u + 4))
                 let size = uint64 (rd32le pspCmdBuf (u + 8))
-                if size < 4096UL || ((addr ||| size) &&& 0xFFFUL) <> 0UL then
+                if size < 4096UL || ((addr ||| size) &&& 0xFFFUL) <> 0UL || addr > UInt64.MaxValue - (size - 1UL) then
                     status <- Navi22Regs.PSP_GFX_STATUS_INVALID_PARAM
                 else
                     pending <- CommitPspSetupTmr (addr, size)
@@ -1859,6 +1860,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     else
                         let rMod = s.Rptr % rbSize
                         let wMod = s.Wptr % rbSize
+                        if (rMod &&& 3UL) <> 0UL || (wMod &&& 3UL) <> 0UL then
+                            report ($"SDMA{inst} unaligned ring pointer rMod=0x{rMod:x} wMod=0x{wMod:x}")
+                            s.Faulted <- true
+                            s.Blocked <- false
+                        else
                         let availBytes = (wMod + rbSize - rMod) % rbSize
                         let availDw = int (availBytes / 4UL)
                         if availDw > 0 then
@@ -1960,6 +1966,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                   LastPolledWptr = 0UL
                   PollForce = false
                   AtomicReturn = 0UL
+                  MqdVmid = 0
                   IbStack = []
                   Executed = 0L
                   Eops = 0L
@@ -2039,6 +2046,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_ACTIVE] <- 1u
                 q.Rptr <- uint64 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR]
                 q.AtomicReturn <- 0UL
+                q.MqdVmid <- vmid
                 let effectivePoll = if wptrAddr <> 0UL then wptrAddr else hqdMqdPollAddr q
                 q.WptrPollAddr <- effectivePoll
                 q.LastPolledWptr <- 0UL
@@ -2065,9 +2073,16 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         q.IbStack <- []
         q.Blocked <- false
         let mqd = mcPair q.Hqd.[hqdIdx Navi22Regs.CP_MQD_BASE_ADDR] q.Hqd.[hqdIdx Navi22Regs.CP_MQD_BASE_ADDR_HI]
-        if mqd <> 0UL && mqd <= UInt64.MaxValue - uint64 (184 * 4 - 1) then
-            writeMcU32V 0 (mqd + 138UL * 4UL) (uint32 q.Rptr) false |> ignore
-            writeMcU64V 0 (mqd + 182UL * 4UL) q.Wptr false |> ignore
+        if mqd <> 0UL then
+            if mqd > UInt64.MaxValue - uint64 (184 * 4 - 1) then
+                q.Faulted <- true
+                report ($"GFX10 HQD({q.Me},{q.Pipe},{q.Queue}) MQD writeback address overflow 0x{mqd:x}")
+            elif not (writeMcU32V q.MqdVmid (mqd + 138UL * 4UL) (uint32 q.Rptr) false) then
+                q.Faulted <- true
+                report ($"GFX10 HQD({q.Me},{q.Pipe},{q.Queue}) MQD rptr writeback fault at 0x{mqd + 138UL * 4UL:x}")
+            elif not (writeMcU64V q.MqdVmid (mqd + 182UL * 4UL) q.Wptr false) then
+                q.Faulted <- true
+                report ($"GFX10 HQD({q.Me},{q.Pipe},{q.Queue}) MQD wptr writeback fault at 0x{mqd + 182UL * 4UL:x}")
     let maxCpSteps = 4096
     let rec execCpBuf (activeQueue: Navi22HqdQueue option) (vmid: int) (ibDepth: int) (dws: uint32[]) (startIp: int) (lenDw: int) (stepLimit: int) : int * bool * bool * bool * int * (uint32[] * int * int * int) list =
         // Returns (consumedDwords, blocked, faulted, yielded, stepsUsed, pausedInnerFrames).
@@ -3277,6 +3292,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     q.PollForce <- q.WptrPollAddr <> 0UL
                     q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
                     q.AtomicReturn <- 0UL
+                    q.MqdVmid <- 0
                     q.IbStack <- []
                     q.Blocked <- false
                     q.Faulted <- false

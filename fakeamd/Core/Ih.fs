@@ -79,6 +79,7 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
                     // ring full: set RB_OVERFLOW (if WPTR_OVERFLOW_ENABLE) and drops
                     if cntl () &&& (1u <<< 16) <> 0u then overflow <- true
                     dropped <- dropped + 1L
+                    r.[Osssys.IH_RB_WPTR] <- wptrReg ()
                     writeback ()
                     raise ()
                 else
@@ -104,7 +105,7 @@ type Ih4(ctx: Ctx, mem: PhysMem) =
 
     /// The PASID the driver bound to (vmid, hub) through IH_VMID_n_LUT[_MM].
     member _.PasidOf(vmid: int, mmhub: bool) =
-        int (r.[(if mmhub then Osssys.IH_VMID_0_LUT_MM else Osssys.IH_VMID_0_LUT) + vmid] &&& 0xFFFFu)
+        int (r.[(if mmhub then Osssys.IH_VMID_0_LUT_MM else Osssys.IH_VMID_0_LUT) + (vmid &&& 0xF)] &&& 0xFFFFu)
 
     /// Doorbell write in the IH range: the new read pointer.
     member _.DoorbellRptr(v: uint32) =

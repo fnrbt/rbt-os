@@ -272,7 +272,11 @@ type VmView(hub: VmHub, mem: PhysMem, vmid: int) =
                 let a = va + uint64 done'
                 let n = min (len - done') (int (0x1000UL - (a &&& 0xFFFUL)))
                 match hub.Translate(vmid, a, false) with
-                | Phys p -> if not (mem.Read(p, buf, off + done', n)) then ok <- false
+                | Phys p ->
+                    if not (mem.Read(p, buf, off + done', n)) then
+                        lastFault <- $"physical read fault at 0x{p:x}"
+                        System.Array.Clear(buf, off + done', n)
+                        ok <- false
                 | Fault why ->
                     lastFault <- why
                     hub.LatchFault(vmid, a, false)
