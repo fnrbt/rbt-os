@@ -6570,6 +6570,7 @@ let private testNavi22RptrWbFaultAndPausedIbPollStress () =
         ivIdx <- ivIdx + 1
 
         // 1c: Page-straddling 8-byte RPTR writeback (+0xFFC -> low mapped, high unmapped page 4).
+        // Two-phase translate-then-write leaves mapped page 3 untouched while still faulting on page 4.
         clearFault ()
         set (sdmaOff inst Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_LO) (uint32 wbStraddleVa)
         set (sdmaOff inst Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_HI) (uint32 (wbStraddleVa >>> 32))
@@ -6578,7 +6579,7 @@ let private testNavi22RptrWbFaultAndPausedIbPollStress () =
         db64 dbOff 48UL
         let straddleOk =
             dev.SdmaFaulted inst && dev.SdmaRptr inst = 48UL &&
-            mem.Read32 (pWb0 + 0xFFCUL) = 48u &&
+            mem.Read32 (pWb0 + 0xFFCUL) = 0u &&
             dev.IhRingPosted 1 = int64 (ivIdx + 1) &&
             checkRetryWriteIv ring1 ivIdx vmid pasid wbBadVa true
         ivIdx <- ivIdx + 1
@@ -13125,6 +13126,213 @@ let private testNavi22W33Guards () =
         (coldOk && sdmaTsOk && pspOk && cpOk)
         $"cold={coldOk} sdmaTs={sdmaTsOk}({sTs0Ok}/{sTsHighOk}/{sTsGetFaultOk}/{sTsGlobalFaultOk}/{sTsNoBumpOk}) psp={pspOk}({pspFrameOvOk}/{pspFrameRdOk}/{pspCmdOvOk}/{pspCmdBoundaryOk}/{pspCmdRdOk}/{pspRetryOk}) cp={cpOk}({rm1HighOk}/{rm2OvOk}/{rm2FaultOk}/{eop1FaultOk}/{eop2BoundaryOk}/{eopShortOk}/{cwLenOk}/{cwFuncOk}/{cwPollHighOk}/{cwWrHighOk}/{cwSkipOk})"
 
+let private testNavi22W34Guards () =
+    let logs = Collections.Generic.List<string>()
+    let mutable irqs = 0
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(_, _, _, _) = false
+            member _.DmaWrite(_, _, _, _) = false
+            member _.RaiseVector _ = irqs <- irqs + 1
+            member _.IrqMode() = 1
+            member _.SetIntx _ = ()
+            member _.Log(_, msg) = logs.Add msg }
+    let buf = Array.zeroCreate<byte> 8
+    let mpOff off = uint64 (Chips.reg Chips.navi22 MP0 0 off) * 4UL
+    let gcOff off = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 off) * 4UL
+    let ossOff off = uint64 (Chips.reg Chips.navi22 OSSSYS 0 off) * 4UL
+    let getOn (d: Navi22) off =
+        d.BarRead(5, off, buf, 4)
+        BitConverter.ToUInt32(buf, 0)
+    let setOn (d: Navi22) off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        d.BarWrite(5, off, buf, 4)
+
+    // 1. Default 3-arg Navi22 remains completely cold (including IH rings).
+    let cold = Navi22(host, None, ReadOnlyMemory<byte>.Empty)
+    let coldMem = SparseNavi22Memory(cold.VramSize)
+    cold.AttachMemory(coldMem)
+    let coldIhBase = 0x1D10_0000UL
+    setOn cold (ossOff Navi22Regs.IH_RB_BASE) (uint32 (coldIhBase >>> 8))
+    setOn cold (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (coldIhBase >>> 40))
+    setOn cold (ossOff Navi22Regs.IH_RB_CNTL) ((1u <<< 17) ||| (6u <<< 1) ||| 1u)
+    let coldPostOk = not (cold.PostIvToRing(0, Navi22Regs.IH_CLIENTID_SDMA0, 224, 0, 0, 1u, 2u, 3u, 4u))
+    let coldOk =
+        getOn cold (mpOff Navi22Regs.MP0_C2PMSG_81) = 0u &&
+        not cold.PspSosAlive && not cold.PspKmRingActive &&
+        not cold.IhEnabled && coldPostOk &&
+        cold.IhPosted = 0L && cold.IhDropped = 1L && cold.IhWptr = 0u &&
+        irqs = 0 && coldMem.Read64(coldIhBase) = 0UL
+
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    let rawMem = SparseNavi22Memory(dev.VramSize)
+    let mem = FaultInjectingNavi22Memory(rawMem)
+    dev.AttachMemory(mem)
+    let get off = getOn dev off
+    let set off (v: uint32) = setOn dev off v
+    let hasLog (substr: string) = logs |> Seq.exists (fun m -> m.Contains substr)
+    let clearFault () =
+        set (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL) (Navi22Regs.GCVM_L2_PROTECTION_FAULT_CNTL_ENABLE_DEFAULT_MASK ||| 1u)
+    let faultStatus () = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS)
+    let faultAddrLo () = get (gcOff Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32)
+    let writeDwords (addr: uint64) (dws: uint32[]) =
+        let b = Array.zeroCreate<byte> (dws.Length * 4)
+        Buffer.BlockCopy(dws, 0, b, 0, b.Length)
+        rawMem.WriteBytes(addr, b, 0, b.Length) |> ignore
+
+    // 2. Two-phase atomic cross-page 4-byte-aligned 64-bit writes on VMID 1 (flat GART, depth = 0).
+    let physRb = 0x1D10_0000UL
+    let ptRoot = 0x1D11_0000UL
+    let physPage1 = 0x1D12_0000UL
+    let physPage2 = 0x1D13_0000UL
+    let physDst = 0x1D14_0000UL
+    let sentinel = 0xDEAD_BEEFu
+    let vaRb = 0x0000UL
+    let vaPage1 = 0x1000UL
+    let vaPage2 = 0x2000UL
+    let vaDst = 0x3000UL
+    let crossVa = 0x1FFCUL
+    let expectedFaultStatus = (1u <<< 20) ||| (1u <<< 18) ||| (1u <<< 8)
+
+    rawMem.Write64(ptRoot + 0UL, physRb ||| 1UL)
+    rawMem.Write64(ptRoot + 8UL, physPage1 ||| 1UL)
+    rawMem.Write64(ptRoot + 16UL, 0UL) // page 2 unmapped
+    rawMem.Write64(ptRoot + 24UL, physDst ||| 1UL)
+    let cd1 = 1 * Navi22Regs.GCVM_CONTEXT_CNTL_STRIDE
+    let ad1 = 1 * Navi22Regs.GCVM_CONTEXT_ADDR_STRIDE
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 + ad1)) 0u
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 + ad1)) 0u
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 + ad1)) 3u
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 + ad1)) 0u
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 + ad1)) (uint32 ptRoot)
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 + ad1)) (uint32 (ptRoot >>> 32))
+    set (gcOff (Navi22Regs.GCVM_CONTEXT0_CNTL + cd1)) 1u // enabled, depth 0
+
+    let pkt3 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let mutable cpWp = 0UL
+    let resetCp () =
+        logs.Clear()
+        clearFault ()
+        mem.FailWriteRange <- None
+        rawMem.Write32(physPage1 + 0xFFCUL, sentinel)
+        cpWp <- 0UL
+        set (gcOff Navi22Regs.CP_INT_CNTL_RING0) (1u <<< 26)
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 0u
+        set (gcOff Navi22Regs.CP_RB_VMID) 1u
+        set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (vaRb >>> 8))
+        set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (vaRb >>> 40))
+        set (gcOff Navi22Regs.CP_RB0_CNTL) 8u
+        set (gcOff Navi22Regs.CP_RB0_WPTR_HI) 0u
+        set (gcOff Navi22Regs.CP_RB0_WPTR) 0u
+        set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+    let runCpPkt (dws: uint32[]) =
+        writeDwords (physRb + cpWp * 4UL) dws
+        cpWp <- cpWp + uint64 dws.Length
+        set (gcOff Navi22Regs.CP_RB0_WPTR_HI) (uint32 (cpWp >>> 32))
+        set (gcOff Navi22Regs.CP_RB0_WPTR) (uint32 cpWp)
+    let checkRollback () =
+        dev.CpFaulted &&
+        dev.CpEops = 0L &&
+        rawMem.Read32(physPage1 + 0xFFCUL) = sentinel &&
+        faultStatus () = expectedFaultStatus &&
+        faultAddrLo () = uint32 (vaPage2 >>> 12)
+
+    // Baseline timestamp via RELEASE_MEM dataSel=3 on vaDst.
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_RELEASE_MEM 5; 0u; (3u <<< 29); uint32 vaDst; uint32 (vaDst >>> 32); 0u; 0u |]
+    let tsBase = rawMem.Read64(physDst)
+    let tsBaseOk = not dev.CpFaulted && tsBase = 1UL
+
+    // 2a. RELEASE_MEM dataSel=2 & dataSel=3 cross-page rollback.
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_RELEASE_MEM 5; 0u; (2u <<< 29) ||| (2u <<< 24); uint32 crossVa; uint32 (crossVa >>> 32); 0x1122_3344u; 0x5566_7788u |]
+    let rm2RbOk = checkRollback ()
+
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_RELEASE_MEM 5; 0u; (3u <<< 29) ||| (2u <<< 24); uint32 crossVa; uint32 (crossVa >>> 32); 0u; 0u |]
+    let rm3RbOk = checkRollback ()
+
+    // 2b. EVENT_WRITE_EOP dataSel=2 & dataSel=3 cross-page rollback.
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_EVENT_WRITE_EOP 4; 0x28u; uint32 crossVa; (2u <<< 29) ||| (1u <<< 24) ||| uint32 (crossVa >>> 32); 0xAAAA_BBBBu; 0xCCCC_DDDDu |]
+    let eop2RbOk = checkRollback ()
+
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_EVENT_WRITE_EOP 4; 0x28u; uint32 crossVa; (3u <<< 29) ||| (1u <<< 24) ||| uint32 (crossVa >>> 32); 0u; 0u |]
+    let eop3RbOk = checkRollback ()
+
+    // 2c. COPY_DATA dstSel=2 is64=true srcSel=5 & srcSel=9 cross-page rollback.
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_COPY_DATA 4; 5u ||| (2u <<< 8) ||| (1u <<< 16); 0x1357_9BDFu; 0x2468_ACE0u; uint32 crossVa; uint32 (crossVa >>> 32) |]
+    let cd5RbOk = checkRollback ()
+
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_COPY_DATA 4; 9u ||| (2u <<< 8) ||| (1u <<< 16); 0u; 0u; uint32 crossVa; uint32 (crossVa >>> 32) |]
+    let cd9RbOk = checkRollback ()
+
+    // Verify none of the 3 failed timestamp writes incremented ihTimestamp.
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_RELEASE_MEM 5; 0u; (3u <<< 29); uint32 (vaDst + 8UL); uint32 ((vaDst + 8UL) >>> 32); 0u; 0u |]
+    let tsAfterRb = rawMem.Read64(physDst + 8UL)
+    let tsAfterRbOk = not dev.CpFaulted && tsAfterRb = tsBase + 1UL
+
+    // Positive control: once page 2 is mapped, cross-page 64-bit write succeeds across both pages.
+    rawMem.Write64(ptRoot + 16UL, physPage2 ||| 1UL)
+    resetCp ()
+    runCpPkt [| pkt3 Navi22Regs.PACKET3_COPY_DATA 4; 5u ||| (2u <<< 8) ||| (1u <<< 16); 0xCAFE_0123u; 0x4567_BABEu; uint32 crossVa; uint32 (crossVa >>> 32) |]
+    let crossOk =
+        not dev.CpFaulted && faultStatus () = 0u &&
+        rawMem.Read32(physPage1 + 0xFFCUL) = 0xCAFE_0123u &&
+        rawMem.Read32(physPage2 + 0UL) = 0x4567_BABEu
+
+    // 3. IH ring writePhysBytes failure preserves ihTimestamp, wptr, posted, and emits clean report.
+    let ihRing0Base = 0x1D15_0000UL
+    let ihRing1SysBase = dev.VramSize + 0x1000UL
+    let ihCntl = (1u <<< 17) ||| (6u <<< 1) ||| 1u // 256 B ring, enabled
+    set (ossOff Navi22Regs.IH_RB_BASE) (uint32 (ihRing0Base >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI) (uint32 (ihRing0Base >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL) ihCntl
+    set (ossOff Navi22Regs.IH_RB_BASE_RING1) (uint32 (ihRing1SysBase >>> 8))
+    set (ossOff Navi22Regs.IH_RB_BASE_HI_RING1) (uint32 (ihRing1SysBase >>> 40))
+    set (ossOff Navi22Regs.IH_RB_CNTL_RING1) ihCntl
+    let readIvTs (slot: int) =
+        let lo = uint64 (rawMem.Read32(ihRing0Base + uint64 (slot * 32) + 4UL))
+        let hi = uint64 (rawMem.Read32(ihRing0Base + uint64 (slot * 32) + 8UL) &&& 0xFFFFu)
+        lo ||| (hi <<< 32)
+
+    irqs <- 0
+    logs.Clear()
+    let iv0Ok = dev.PostIvToRing(0, Navi22Regs.IH_CLIENTID_SDMA0, 224, 0, 0, 0x10u, 0u, 0u, 0u)
+    let ivTs0 = readIvTs 0
+    let ih0Ok = iv0Ok && ivTs0 = tsAfterRb + 1UL && dev.IhPosted = 1L && dev.IhDropped = 0L && dev.IhWptr = 32u && irqs = 1
+
+    // 3a. Fail VRAM writePhysBytes on ring 0 slot 1.
+    mem.FailWriteRange <- Some (ihRing0Base + 32UL, ihRing0Base + 63UL)
+    let ivFailVram = dev.PostIvToRing(0, Navi22Regs.IH_CLIENTID_SDMA0, 224, 0, 0, 0x20u, 0u, 0u, 0u)
+    mem.FailWriteRange <- None
+    let ihFailVramOk =
+        not ivFailVram && dev.IhPosted = 1L && dev.IhDropped = 1L && dev.IhWptr = 32u && irqs = 1 &&
+        rawMem.Read64(ihRing0Base + 32UL) = 0UL &&
+        hasLog ($"IH ring 0 write fault addr=0x{ihRing0Base + 32UL:x}")
+
+    // 3b. Fail system DMA writePhysBytes on ring 1 (host.DmaWrite returns false).
+    let ivFailSys = dev.PostIvToRing(1, Navi22Regs.IH_CLIENTID_UTCL2, 0, 1, 1, 0x30u, 0u, 0u, 0u)
+    let ihFailSysOk =
+        not ivFailSys && dev.IhRingPosted 1 = 0L && dev.IhRingDropped 1 = 1L && dev.IhRingWptr 1 = 0u && irqs = 1 &&
+        hasLog ($"IH ring 1 write fault addr=0x{ihRing1SysBase:x}")
+
+    // 3c. Next successful ring 0 IV must advance ihTimestamp by exactly 1 from ivTs0.
+    let iv1Ok = dev.PostIvToRing(0, Navi22Regs.IH_CLIENTID_SDMA0, 224, 0, 0, 0x40u, 0u, 0u, 0u)
+    let ivTs1 = readIvTs 1
+    let ih1Ok = iv1Ok && ivTs1 = ivTs0 + 1UL && dev.IhPosted = 2L && dev.IhDropped = 1L && dev.IhWptr = 64u && irqs = 2
+
+    let rollbackOk = tsBaseOk && rm2RbOk && rm3RbOk && eop2RbOk && eop3RbOk && cd5RbOk && cd9RbOk && tsAfterRbOk && crossOk
+    let ihOk = ih0Ok && ihFailVramOk && ihFailSysOk && ih1Ok
+    check "Navi22 W34 cold 3-arg, cross-page 64-bit atomic rollback & IH write-fault timestamp preservation"
+        (coldOk && rollbackOk && ihOk)
+        $"cold={coldOk} rollback={rollbackOk}({tsBaseOk}/{rm2RbOk}/{rm3RbOk}/{eop2RbOk}/{eop3RbOk}/{cd5RbOk}/{cd9RbOk}/{tsAfterRbOk}/{crossOk}) ih={ihOk}({ih0Ok}/{ihFailVramOk}/{ihFailSysOk}/{ih1Ok})"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -13177,6 +13385,7 @@ let main argv =
             testNavi22W31Guards ()
             testNavi22W32Guards ()
             testNavi22W33Guards ()
+            testNavi22W34Guards ()
         else
             run c
             testVegaWraparoundRegressions c

@@ -866,6 +866,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         let b = Array.zeroCreate<byte> 4
         BinaryPrimitives.WriteUInt32LittleEndian(Span(b), v)
         writePhysBytes phys b 0 4
+    let reported = HashSet<string>()
+    let report key =
+        if reported.Add key then host.Log(2, "navi22 unsupported " + key)
+    let observe key =
+        if reported.Add key then host.Log(0, "navi22 " + key)
     // OSSSYS v5.0 IH rings 0..2 helpers (navi10_ih.c, osssys_5_0_0_sh_mask.h).
     let ihCntlOf (r: IhRingState) = ihRegs.[r.CntlReg]
     let ihEnabledOf (r: IhRingState) =
@@ -917,26 +922,32 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         host.RaiseVector 0
                         true
                     else
-                        ihTimestamp <- ihTimestamp + 1UL
+                        let nextTs = ihTimestamp + 1UL
                         let pasid = ihPasidOf vmid
                         let s = Span(ihEntry)
                         BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(0),
                             uint32 (client &&& 0xFF) ||| (uint32 (src &&& 0xFF) <<< 8) |||
                             (uint32 (ringId &&& 0xFF) <<< 16) ||| (uint32 (vmid &&& 0xF) <<< 24))
-                        BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(4), uint32 ihTimestamp)
-                        BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(8), uint32 (ihTimestamp >>> 32) &&& 0xFFFFu)
+                        BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(4), uint32 nextTs)
+                        BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(8), uint32 (nextTs >>> 32) &&& 0xFFFFu)
                         BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(12), uint32 (pasid &&& 0xFFFF))
                         BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(16), d0)
                         BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(20), d1)
                         BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(24), d2)
                         BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(28), d3)
-                        writePhysBytes (baseAddr + uint64 cur) ihEntry 0 32 |> ignore
-                        r.Wptr <- next
-                        ihRegs.[r.WptrReg] <- ihWptrRegOf r
-                        r.Posted <- r.Posted + 1L
-                        ihWriteback r
-                        host.RaiseVector 0
-                        true
+                        let entryAddr = baseAddr + uint64 cur
+                        if not (writePhysBytes entryAddr ihEntry 0 32) then
+                            report ($"IH ring {ringIdx} write fault addr=0x{entryAddr:x}")
+                            r.Dropped <- r.Dropped + 1L
+                            false
+                        else
+                            ihTimestamp <- nextTs
+                            r.Wptr <- next
+                            ihRegs.[r.WptrReg] <- ihWptrRegOf r
+                            r.Posted <- r.Posted + 1L
+                            ihWriteback r
+                            host.RaiseVector 0
+                            true
     let notifyIrq (client: int) (src: int) (ringId: int) (vmid: int) (d0: uint32) (d1: uint32) (d2: uint32) (d3: uint32) =
         if ihEnabledOf ihRings.[0] then postIvToRing 0 client src ringId vmid d0 d1 d2 d3 |> ignore
         else host.RaiseVector 0
@@ -1083,24 +1094,40 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             ok
     let writeMcBytesV (vmid: int) (mcAddr: uint64) (src: byte[]) (srcOff: int) (len: int) (latchFault: bool) =
         if len < 0 || srcOff < 0 || srcOff > src.Length || len > src.Length - srcOff then false
-        elif len > 0 && mcAddr > UInt64.MaxValue - uint64 (len - 1) then false
+        elif len = 0 then true
+        elif mcAddr > UInt64.MaxValue - uint64 (len - 1) then false
         else
-            let mutable left = len
-            let mutable cur = mcAddr
-            let mutable off = srcOff
-            let mutable ok = true
-            while ok && left > 0 do
-                let chunk = min left (4096 - int (cur &&& 0xFFFUL))
-                match translateVmid vmid cur true latchFault with
-                | Some phys ->
-                    if writePhysBytes phys src off chunk then
+            let firstOff = int (mcAddr &&& 0xFFFUL)
+            if len <= 4096 - firstOff then
+                match translateVmid vmid mcAddr true latchFault with
+                | Some phys -> writePhysBytes phys src srcOff len
+                | None -> false
+            else
+                // Two-phase translate-then-write so a fault on a later page leaves earlier pages untouched.
+                let pageCount = int ((int64 firstOff + int64 len + 4095L) >>> 12)
+                let segs = Array.zeroCreate<struct (uint64 * int * int)> pageCount
+                let mutable left = len
+                let mutable cur = mcAddr
+                let mutable off = srcOff
+                let mutable i = 0
+                let mutable ok = true
+                while ok && left > 0 do
+                    let chunk = min left (4096 - int (cur &&& 0xFFFUL))
+                    match translateVmid vmid cur true latchFault with
+                    | Some phys ->
+                        segs.[i] <- struct (phys, off, chunk)
+                        i <- i + 1
                         cur <- cur + uint64 chunk
                         off <- off + chunk
                         left <- left - chunk
-                    else
-                        ok <- false
-                | None -> ok <- false
-            ok
+                    | None -> ok <- false
+                if ok then
+                    let mutable j = 0
+                    while ok && j < i do
+                        let struct (phys, sOff, chunk) = segs.[j]
+                        ok <- writePhysBytes phys src sOff chunk
+                        j <- j + 1
+                ok
     let readMcU32V (vmid: int) (mcAddr: uint64) (latchFault: bool) =
         let b = Array.zeroCreate<byte> 4
         if readMcBytesV vmid mcAddr b 0 4 latchFault then Some (BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(b)))
@@ -1123,11 +1150,6 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let mcPair lo hi = uint64 lo ||| (uint64 hi <<< 32)
     let rd32le (b: byte[]) o = BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(b, o, 4))
     let wr32le (b: byte[]) o (v: uint32) = BinaryPrimitives.WriteUInt32LittleEndian(Span(b, o, 4), v)
-    let reported = HashSet<string>()
-    let report key =
-        if reported.Add key then host.Log(2, "navi22 unsupported " + key)
-    let observe key =
-        if reported.Add key then host.Log(0, "navi22 " + key)
     let executePspCmd () =
         let bufSize = rd32le pspCmdBuf 0
         let id = rd32le pspCmdBuf 8
