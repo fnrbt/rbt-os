@@ -789,10 +789,17 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             Idle
         else
             let hadIbs = not q.Ibs.IsEmpty
-            let prevFault = q.Faulted
-            let pending = runIbs q ibBudget
+            let pending, ibFault =
+                if hadIbs then
+                    let prevFault = q.Faulted
+                    q.Faulted <- false
+                    let res = runIbs q ibBudget
+                    let faultedInIb = q.Faulted
+                    q.Faulted <- prevFault || faultedInIb
+                    res, faultedInIb
+                else Idle, false
             if pending <> Idle then pending
-            elif hadIbs && not prevFault && q.Faulted then
+            elif hadIbs && ibFault then
                 q.Retrying <- false
                 Idle
             else
@@ -838,10 +845,13 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                                 match loadIb q a sz v with
                                 | Some d ->
                                     let prevFault = q.Faulted
+                                    q.Faulted <- false
                                     q.Ibs <- [ (d, 0, v) ]
                                     result <- runIbs q ibBudget
+                                    let ibFault = q.Faulted
+                                    q.Faulted <- prevFault || ibFault
                                     retrying <- result <> Idle
-                                    stop <- retrying || (not prevFault && q.Faulted)
+                                    stop <- retrying || ibFault
                                 | None ->
                                     q.Ibs <- []
                                     result <- Idle
@@ -911,6 +921,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         gfxQ.Retrying <- false
         gfxQ.MqdVmid <- 0
         gfxPredicate <- true
+        packets <- 0L; eops <- 0L
         System.Array.Clear shMemConfig; System.Array.Clear shMemBases
         for f in [ fwMe; fwPfp; fwCe; fwMec; fwRlc ] do f.Clear()
         // --- identity / config (gfx_v9_0 golden: RAVEN_GB_ADDR_CONFIG_GOLDEN)

@@ -714,7 +714,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_BOT] <- 0xFFFFFFu
         gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_BASE] <- 0u
         gfxRegs.[gcReg Navi22Regs.GCMC_VM_SYSTEM_APERTURE_LOW_ADDR] <- 0u
-        gfxRegs.[gcReg Navi22Regs.GCMC_VM_SYSTEM_APERTURE_HIGH_ADDR] <- uint32 ((vramSize - 1UL) >>> 18)
+        gfxRegs.[gcReg Navi22Regs.GCMC_VM_SYSTEM_APERTURE_HIGH_ADDR] <-
+            if vramSize = 0UL then 0u else uint32 ((vramSize - 1UL) >>> 18)
         gfxRegs.[gcReg Navi22Regs.GCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB] <- 0u
         gfxRegs.[gcReg Navi22Regs.GCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB] <- 0u
         gfxRegs.[gcReg Navi22Regs.GCMC_VM_MX_L1_TLB_CNTL] <- 0u

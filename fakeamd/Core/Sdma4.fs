@@ -438,15 +438,17 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let mutable p = pos
             let mutable blocked = false
             let mutable ibFaulted = false
+            let priorFault = faulted
+            faulted <- false
             while not blocked && not ibFaulted && p < buf.Length do
-                let beforeFault = faulted
                 match exec views.[vmid] buf p (buf.Length - p) with
                 | Done k -> p <- p + k; executed <- executed + 1L
                 | Block -> blocked <- true
                 | Incomplete -> p <- buf.Length
                 | Fault _ -> ibFaulted <- true; blocked <- false; p <- buf.Length
                 | Indirect _ -> ctx.Lint("sdma_nested_ib", "", "SDMA0: INDIRECT inside an IB (ignored)"); p <- p + 6
-                if not beforeFault && faulted then ibFaulted <- true
+                if faulted then ibFaulted <- true
+            faulted <- priorFault || ibFaulted
             if blocked then
                 ib <- Some (buf, p, vmid)
             else
@@ -537,7 +539,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     override _.Reset() =
         runner.Cancel()
-        rptr <- 0UL; wptr <- 0UL; ib <- None; faulted <- false; retrying <- false; unknownOps.Clear(); fw.Clear()
+        rptr <- 0UL; wptr <- 0UL; ib <- None; executed <- 0L; traps <- 0L; faulted <- false; retrying <- false; unknownOps.Clear(); fw.Clear()
         for a in Sdma0.SDMA0_UCODE_ADDR .. Sdma0.SDMA0_UCODE_ADDR + 0x1FF do r.Claim a
         r.Plain(Sdma0.SDMA0_POWER_CNTL, 0x4003C050u)
         r.Plain(Sdma0.SDMA0_F32_CNTL, 1u)                    // halted until the driver starts it

@@ -18437,6 +18437,228 @@ let private testNavi22W49Guards () =
     check "Navi22 W49 unmapHqdQueue AtomicReturn clear" ok
         ($"before=0x{beforeVal:x} mem=0x{memAfter:x} active={dev.HqdActive(1, 0, 0)} after=0x{afterVal:x}")
 
+let private testVegaW50Guards (chipName: string) =
+    let logMsgs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let clock = ManualClock()
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let dev = AmdApu(opts, host, clock)
+    let wrBuf = Array.zeroCreate<byte> 4
+    let wr reg (v: uint32) =
+        BitConverter.TryWriteBytes(Span(wrBuf, 0, 4), v) |> ignore
+        dev.BarWrite(5, uint64 reg * 4UL, wrBuf, 4)
+    let setupMmGart (entries: (int * uint64) list) =
+        let pt = 0x08000UL
+        for i in 0 .. 63 do rawHost.W64(pt + uint64 (i * 8), 0UL)
+        for idx, phys in entries do rawHost.W64(pt + uint64 (idx * 8), phys ||| 1UL)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 pt)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x3Fu
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_CNTL 1u
+    let setupGfxGart (entries: (int * uint64) list) =
+        let pt = 0x09000UL
+        for i in 0 .. 63 do rawHost.W64(pt + uint64 (i * 8), 0UL)
+        for idx, phys in entries do rawHost.W64(pt + uint64 (idx * 8), phys ||| 1UL)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 pt)
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x3Fu
+        wr Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Gc.VM_CONTEXT0_CNTL 1u
+    let pm4 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+
+    // --- 1. Ih4.Reset() clears Posted and Dropped counters.
+    dev.Ih.Post(Iv.make IhClient.GRBM_CP 181 0)
+    wr Osssys.IH_RB_BASE (uint32 (0x0A000UL >>> 8))
+    wr Osssys.IH_RB_BASE_HI 0u
+    wr Osssys.IH_RB_RPTR 0u
+    wr Osssys.IH_RB_WPTR 0u
+    wr Osssys.IH_RB_CNTL (1u ||| (4u <<< 1) ||| (1u <<< 17))
+    dev.Ih.Post(Iv.make IhClient.GRBM_CP 181 0)
+    let ihDirtyOk = dev.Ih.Posted = 1L && dev.Ih.Dropped = 1L
+    dev.Reset()
+    let ihResetOk = ihDirtyOk && dev.Ih.Posted = 0L && dev.Ih.Dropped = 0L
+
+    // --- 2. Vcn1.Reset() clears Fences and Messages counters.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let vRing = 0x10000UL
+    let vFence = 0x11000UL
+    setupMmGart [ (0x10, vRing); (0x11, vFence) ]
+    let encDws = [| 2u; 0u; 0u; 0u; 0u; 3u; uint32 vFence; 0u; 0x5050_5050u |]
+    encDws |> Array.iteri (fun i d -> rawHost.W32(vRing + uint64 (i * 4), d))
+    rawHost.W32(vFence, 0u)
+    wr Vcn.UVD_SOFT_RESET 0u
+    wr Vcn.UVD_VCPU_CNTL 0x200u
+    wr Vcn.UVD_RB_BASE_LO 0x10000u
+    wr Vcn.UVD_RB_BASE_HI 0u
+    wr Vcn.UVD_RB_SIZE 16u
+    wr Vcn.UVD_RB_RPTR 0u
+    dev.Vcn.Firmware.Load()
+    wr Vcn.UVD_RB_WPTR (uint32 encDws.Length)
+    clock.Advance 5000L
+    let vcnDirtyOk = dev.Vcn.Messages = 1L && dev.Vcn.Fences = 1L && rawHost.R32 vFence = 0x5050_5050u
+    dev.Reset()
+    let vcnResetOk = vcnDirtyOk && dev.Vcn.Messages = 0L && dev.Vcn.Fences = 0L
+
+    // --- 3. Sdma4.Reset() clears Executed and Traps counters.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let sRing = 0x12000UL
+    setupMmGart [ (0x12, sRing) ]
+    rawHost.W32(sRing, 6u)
+    rawHost.W32(sRing + 4UL, 0u)
+    wr Sdma0.SDMA0_CNTL 1u
+    wr Sdma0.SDMA0_UCODE_DATA 1u
+    wr Sdma0.SDMA0_GFX_RB_BASE_HI 0u
+    wr Sdma0.SDMA0_GFX_RB_BASE (uint32 (sRing >>> 8))
+    wr Sdma0.SDMA0_GFX_RB_CNTL (1u ||| (8u <<< 1))
+    wr Sdma0.SDMA0_F32_CNTL 0u
+    wr Sdma0.SDMA0_GFX_RB_WPTR 8u
+    clock.Advance 5000L
+    let sdmaDirtyOk = dev.Sdma.Executed = 1L && dev.Sdma.Traps = 1L
+    dev.Reset()
+    let sdmaResetOk = sdmaDirtyOk && dev.Sdma.Executed = 0L && dev.Sdma.Traps = 0L
+
+    // --- 4. Gfx9.Reset() clears Packets and Eops counters.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let gRing = 0x13000UL
+    let gOut = 0x14000UL
+    setupGfxGart [ (0x13, gRing); (0x14, gOut) ]
+    let gEopDws = [| pm4 0x49u 5; 0u; (1u <<< 29) ||| (1u <<< 24); uint32 gOut; 0u; 0x1234u; 0u |]
+    gEopDws |> Array.iteri (fun i d -> rawHost.W32(gRing + uint64 (i * 4), d))
+    wr Gc.CP_INT_CNTL_RING0 (1u <<< 26)
+    wr Gc.CP_ME_RAM_DATA 1u
+    wr Gc.CP_PFP_UCODE_DATA 1u
+    wr Gc.CP_RB0_BASE_HI 0u
+    wr Gc.CP_RB0_BASE (uint32 (gRing >>> 8))
+    wr Gc.CP_RB0_CNTL 7u
+    wr Gc.CP_ME_CNTL 0u
+    wr Gc.CP_RB0_WPTR (uint32 gEopDws.Length)
+    clock.Advance 5000L
+    let gfxDirtyOk = dev.Gfx.Packets = 1L && dev.Gfx.Eops = 1L
+    dev.Reset()
+    let gfxResetOk = gfxDirtyOk && dev.Gfx.Packets = 0L && dev.Gfx.Eops = 0L
+
+    // --- 5. Sdma4.runIb() detects/aborts on IB fault even when faulted=true from prior ring fault,
+    //        and preserves faulted=true when a clean IB runs after a prior ring fault.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let sRb = 0x15000UL
+    let sIb = 0x16000UL
+    let sIbFence = 0x17000UL
+    let sRingFence = 0x18000UL
+    let unmapped = 0x3F000UL
+    setupMmGart [ (0x15, sRb); (0x16, sIb); (0x17, sIbFence); (0x18, sRingFence) ]
+    // IB pkt 0 faults (unmapped fence -> Done); IB pkt 1 must NOT execute.
+    let sIbDws =
+        [| 5u; uint32 unmapped; 0u; 0xDEADu
+           5u; uint32 sIbFence; 0u; 0xBAD1_5050u |]
+    sIbDws |> Array.iteri (fun i d -> rawHost.W32(sIb + uint64 (i * 4), d))
+    // Ring pkt 0 faults (sets faulted=true, returns Done); pkt 1 launches IB; pkt 2 must NOT execute.
+    let sRbDws =
+        [| 5u; uint32 unmapped; 0u; 0xBEEFu
+           4u; uint32 sIb; 0u; uint32 sIbDws.Length; 0u; 0u
+           5u; uint32 sRingFence; 0u; 0xBAD2_5050u |]
+    sRbDws |> Array.iteri (fun i d -> rawHost.W32(sRb + uint64 (i * 4), d))
+    rawHost.W32(sIbFence, 0u); rawHost.W32(sRingFence, 0u)
+    wr Sdma0.SDMA0_UCODE_DATA 1u
+    wr Sdma0.SDMA0_GFX_IB_CNTL 1u
+    wr Sdma0.SDMA0_GFX_RB_BASE_HI 0u
+    wr Sdma0.SDMA0_GFX_RB_BASE (uint32 (sRb >>> 8))
+    wr Sdma0.SDMA0_GFX_RB_CNTL (1u ||| (8u <<< 1))
+    wr Sdma0.SDMA0_F32_CNTL 0u
+    wr Sdma0.SDMA0_GFX_RB_WPTR (uint32 (sRbDws.Length * 4))
+    clock.Advance 5000L
+    let sdmaIbAbortOk = dev.Sdma.Faulted && rawHost.R32 sIbFence = 0u && rawHost.R32 sRingFence = 0u
+
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    setupMmGart [ (0x15, sRb); (0x16, sIb); (0x17, sIbFence); (0x18, sRingFence) ]
+    let sCleanIb = [| 5u; uint32 sIbFence; 0u; 0x600D_5050u |]
+    sCleanIb |> Array.iteri (fun i d -> rawHost.W32(sIb + uint64 (i * 4), d))
+    let sRbCleanIb =
+        [| 5u; uint32 unmapped; 0u; 0xBEEFu
+           4u; uint32 sIb; 0u; uint32 sCleanIb.Length; 0u; 0u
+           5u; uint32 sRingFence; 0u; 0x600D_5051u |]
+    sRbCleanIb |> Array.iteri (fun i d -> rawHost.W32(sRb + uint64 (i * 4), d))
+    rawHost.W32(sIbFence, 0u); rawHost.W32(sRingFence, 0u)
+    wr Sdma0.SDMA0_UCODE_DATA 1u
+    wr Sdma0.SDMA0_GFX_IB_CNTL 1u
+    wr Sdma0.SDMA0_GFX_RB_BASE_HI 0u
+    wr Sdma0.SDMA0_GFX_RB_BASE (uint32 (sRb >>> 8))
+    wr Sdma0.SDMA0_GFX_RB_CNTL (1u ||| (8u <<< 1))
+    wr Sdma0.SDMA0_F32_CNTL 0u
+    wr Sdma0.SDMA0_GFX_RB_WPTR (uint32 (sRbCleanIb.Length * 4))
+    clock.Advance 5000L
+    let sdmaPriorPreservedOk = dev.Sdma.Faulted && rawHost.R32 sIbFence = 0x600D_5050u && rawHost.R32 sRingFence = 0x600D_5051u
+
+    // --- 6. Gfx9.runQueue() detects IB fault even when q.Faulted=true from prior ring fault
+    //        (both direct launch and resumed blocked IB).
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let gRb2 = 0x20000UL
+    let gIb2 = 0x21000UL
+    let gWait2 = 0x22000UL
+    let gRingOut2 = 0x23000UL
+    let gUnmapped = 0x3F000UL
+    setupGfxGart [ (0x20, gRb2); (0x21, gIb2); (0x22, gWait2); (0x23, gRingOut2) ]
+    // Direct IB fault after prior ring RELEASE_MEM fault (Ok-returning).
+    let gIbFaultDws = [| pm4 0x49u 5; 0u; (1u <<< 29); uint32 gUnmapped; 0u; 0xDEADu; 0u |]
+    gIbFaultDws |> Array.iteri (fun i d -> rawHost.W32(gIb2 + uint64 (i * 4), d))
+    let gRbFaultDws =
+        [| pm4 0x49u 5; 0u; (1u <<< 29); uint32 gUnmapped; 0u; 0xBEEFu; 0u
+           pm4 0x3Fu 3; uint32 gIb2; 0u; uint32 gIbFaultDws.Length
+           pm4 0x37u 3; (2u <<< 8); uint32 gRingOut2; 0u; 0xBAD1_5050u |]
+    gRbFaultDws |> Array.iteri (fun i d -> rawHost.W32(gRb2 + uint64 (i * 4), d))
+    rawHost.W32(gRingOut2, 0u)
+    wr Gc.CP_ME_RAM_DATA 1u
+    wr Gc.CP_PFP_UCODE_DATA 1u
+    wr Gc.CP_RB0_BASE_HI 0u
+    wr Gc.CP_RB0_BASE (uint32 (gRb2 >>> 8))
+    wr Gc.CP_RB0_CNTL 7u
+    wr Gc.CP_ME_CNTL 0u
+    wr Gc.CP_RB0_WPTR (uint32 gRbFaultDws.Length)
+    clock.Advance 5000L
+    let gfxDirectIbStopOk = dev.Gfx.GfxFaulted && rawHost.R32 gRingOut2 = 0u
+
+    // Resumed blocked IB fault after prior ring RELEASE_MEM fault.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    setupGfxGart [ (0x20, gRb2); (0x21, gIb2); (0x22, gWait2); (0x23, gRingOut2) ]
+    let gIbWaitFaultDws =
+        [| pm4 0x3Cu 5; 3u ||| (1u <<< 4); uint32 gWait2; 0u; 1u; 1u; 0u
+           pm4 0x49u 5; 0u; (1u <<< 29); uint32 gUnmapped; 0u; 0xDEADu; 0u |]
+    gIbWaitFaultDws |> Array.iteri (fun i d -> rawHost.W32(gIb2 + uint64 (i * 4), d))
+    let gRbWaitDws =
+        [| pm4 0x49u 5; 0u; (1u <<< 29); uint32 gUnmapped; 0u; 0xBEEFu; 0u
+           pm4 0x3Fu 3; uint32 gIb2; 0u; uint32 gIbWaitFaultDws.Length
+           pm4 0x37u 3; (2u <<< 8); uint32 gRingOut2; 0u; 0xBAD2_5050u |]
+    gRbWaitDws |> Array.iteri (fun i d -> rawHost.W32(gRb2 + uint64 (i * 4), d))
+    rawHost.W32(gWait2, 0u); rawHost.W32(gRingOut2, 0u)
+    wr Gc.CP_ME_RAM_DATA 1u
+    wr Gc.CP_PFP_UCODE_DATA 1u
+    wr Gc.CP_RB0_BASE_HI 0u
+    wr Gc.CP_RB0_BASE (uint32 (gRb2 >>> 8))
+    wr Gc.CP_RB0_CNTL 7u
+    wr Gc.CP_ME_CNTL 0u
+    wr Gc.CP_RB0_WPTR (uint32 gRbWaitDws.Length)
+    clock.Advance 2000L
+    let gfxResumedBefore = dev.Gfx.GfxFaulted && rawHost.R32 gRingOut2 = 0u
+    rawHost.W32(gWait2, 1u)
+    clock.Advance 5000L
+    let gfxResumedIbStopOk = gfxResumedBefore && dev.Gfx.GfxFaulted && rawHost.R32 gRingOut2 = 0u
+
+    check (chipName + " Vega W50 counter resets & SDMA4/GFX9 IB fault-masking fix")
+        (ihResetOk && vcnResetOk && sdmaResetOk && gfxResetOk && sdmaIbAbortOk && sdmaPriorPreservedOk && gfxDirectIbStopOk && gfxResumedIbStopOk)
+        ($"ih=({ihDirtyOk},{ihResetOk}) vcn=({vcnDirtyOk},{vcnResetOk}) sdma=({sdmaDirtyOk},{sdmaResetOk}) gfx=({gfxDirtyOk},{gfxResetOk}) sdmaIb=({sdmaIbAbortOk},{sdmaPriorPreservedOk}) gfxIb=({gfxDirectIbStopOk},{gfxResumedIbStopOk})")
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -18538,5 +18760,6 @@ let main argv =
             testVegaW47Guards c
             testVegaW48Guards c
             testVegaW49Guards c
+            testVegaW50Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
