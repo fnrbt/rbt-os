@@ -417,6 +417,7 @@ let wlStartJoin (state0: WlanState) (i: int) =
     state0.CurHi <- wlB state0 i 8
     state0.Sec <- wlB state0 i 40
     state0.Mfp <- (if state0.Sec = wfSecWpa3 then 2 else wlB state0 i 80)
+    state0.Aid <- 0
     state0.Tries <- 0
     state0.IgtkMask <- 0
     kZero state0.PmfBuf 48<bytes>
@@ -747,7 +748,7 @@ let wlOnDone (state0: WlanState) (h: int) =
     let op = m.op
     let st = m.status
     if op = wfkScan && m.cookie = state0.ScanReq && state0.ScanReq <> 0 then wlOnScanDone state0 m.cookie st
-    elif op = wfkPs && m.cookie = state0.PsCookie then wlPsFinish state0 st
+    elif op = wfkPs && m.cookie = state0.PsCookie && state0.PsCookie <> 0 then wlPsFinish state0 st
     elif op = wfkJoin && state0.State = wlSJoin && m.cookie = state0.WaitCookie then
         if st = 0 then wlAuthStart state0 else wlFailBss state0
     elif op = wfkAssoc && state0.State = wlSAssocDone && m.cookie = state0.WaitCookie then

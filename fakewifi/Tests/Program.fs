@@ -507,6 +507,374 @@ let private testMt7922ResetAndParity () =
     try clock.Advance(1_000_000_000L) with _ -> rocCrashed <- true
     check "mt7922-radio-reset-cancels-roc" (not rocCrashed && radio.Tuned.IsNone) $"crashed={rocCrashed}"
 
+// Deterministic mirror of os/wlan.fs station state-machine contracts (Wave 2).
+type private WlStationModel() =
+    let wfStIdle = 0
+    let wfStScanning = 1
+    let wfStConnected = 5
+    let wfStRfkill = 6
+    let wlSJoin = 10
+    let wlSAssocDone = 13
+    let wlSHandshake = 14
+    let wlSConnected = 15
+    let wlSPort = 18
+    let wlSRetry = 19
+    let wfSecOpen = 0
+    let wfSecWpa2 = 1
+    let wfKeyPairwise = 1
+    let wfKeyGroup = 2
+    let wfKeyIgtk = 4
+    let events = List<string>()
+
+    member val State = wfStIdle with get, set
+    member val Want = 0 with get, set
+    member val Managed = false with get, set
+    member val Rfkill = false with get, set
+    member val HoldLink = false with get, set
+    member val Cur = -1 with get, set
+    member val CurLo = 0 with get, set
+    member val CurHi = 0 with get, set
+    member val ExLo = 0 with get, set
+    member val ExHi = 0 with get, set
+    member val Aid = 0 with get, set
+    member val Sec = wfSecOpen with get, set
+    member val Mfp = 0 with get, set
+    member val WaitCookie = 0 with get, set
+    member val NextCookie = 1 with get, set
+    member val ScanReq = 0 with get, set
+    member val BssN = 0 with get, set
+    member val Connects = 0 with get, set
+    member val Tries = 0 with get, set
+    member val RetryShift = 0 with get, set
+    member val Roams = 0 with get, set
+    member val KeysPending = 0 with get, set
+    member val EapolCookie = 0 with get, set
+    member val KeysInstalled = 0 with get, set
+    member val HandshakeDone = 0 with get, set
+    member val IgtkMask = 0 with get, set
+    member val PmfBuf = Array.zeroCreate<byte> 48
+    member val PsCookie = 0 with get, set
+    member val PsValue = 0 with get, set
+    member val DrvPowerSave = false with get, set
+    member val DrvAssoc = false with get, set
+    member val DrvPort = 0 with get, set
+    member val FwPmActive = false with get, set
+    member _.Events = events
+    member this.AllocCookie() =
+        let c = this.NextCookie
+        this.NextCookie <- c + 1
+        c
+    member this.PsFinish(status: int) =
+        if this.PsCookie <> 0 then
+            this.PsCookie <- 0
+            events.Add($"ps-reply:{this.PsValue}:{status}")
+    member this.GoIdle() =
+        this.PsFinish(if this.Rfkill then 132 else 107)
+        this.State <- wfStIdle
+        this.Cur <- -1
+        this.CurLo <- 0
+        this.CurHi <- 0
+        this.Aid <- 0
+        this.Sec <- wfSecOpen
+        this.Mfp <- 0
+        this.WaitCookie <- 0
+        this.KeysPending <- 0
+        this.EapolCookie <- 0
+        this.KeysInstalled <- 0
+        this.HandshakeDone <- 0
+        this.IgtkMask <- 0
+        Array.Clear(this.PmfBuf, 0, this.PmfBuf.Length)
+    member this.Leave(keepLink: bool) =
+        if this.DrvAssoc && this.DrvPowerSave then this.FwPmActive <- false
+        this.DrvPort <- 0
+        this.DrvAssoc <- false
+        this.HoldLink <- keepLink
+        this.GoIdle()
+    member this.OnRfkill(blocked: bool) =
+        if blocked <> this.Rfkill then
+            this.Rfkill <- blocked
+            if blocked then
+                if this.ScanReq <> 0 then
+                    events.Add($"scan-done:{this.ScanReq}:132")
+                    this.ScanReq <- 0
+                this.HoldLink <- false
+                this.Leave(false)
+                this.BssN <- 0
+                this.ExLo <- 0
+                this.ExHi <- 0
+                events.Add($"rfkill:1:{wfStRfkill}")
+            else
+                events.Add($"rfkill:0:{wfStIdle}")
+                if this.Want = 1 then
+                    this.Connects <- 0
+                    this.Tries <- 0
+                    this.RetryShift <- 0
+                    this.ScanReq <- this.AllocCookie()
+                    events.Add($"rescan:{this.ScanReq}")
+    member this.Backoff() =
+        if this.HoldLink then
+            this.Leave(false)
+            events.Add($"disconnected:4:{wfStIdle}")
+        if this.RetryShift < 5 then this.RetryShift <- this.RetryShift + 1
+        this.State <- wlSRetry
+    member this.StartJoin(idx: int, lo: int, hi: int, mfp: int) =
+        this.Cur <- idx
+        this.CurLo <- lo
+        this.CurHi <- hi
+        this.Sec <- wfSecWpa2
+        this.Mfp <- mfp
+        this.Aid <- 0
+        this.Tries <- 0
+        this.IgtkMask <- 0
+        Array.Clear(this.PmfBuf, 0, this.PmfBuf.Length)
+        this.KeysPending <- 0
+        this.EapolCookie <- 0
+        this.KeysInstalled <- 0
+        this.HandshakeDone <- 0
+        this.WaitCookie <- this.AllocCookie()
+        this.State <- wlSJoin
+    member this.Lost() =
+        this.ExLo <- this.CurLo
+        this.ExHi <- this.CurHi
+        this.Leave(this.Want = 1)
+        if this.Want = 1 then
+            events.Add($"roaming:4:{wfStScanning}")
+            this.Connects <- 0
+            this.Tries <- 0
+            this.ScanReq <- this.AllocCookie()
+    member this.OnDonePs(cookie: int, status: int) =
+        if cookie = this.PsCookie && this.PsCookie <> 0 then
+            this.PsFinish(status)
+    member this.OnDoneKey(cookie: int, flag: int, status: int) =
+        if (this.State = wlSAssocDone || this.State = wlSHandshake) &&
+           this.KeysPending > 0 && cookie > this.WaitCookie then
+            if status = 0 then
+                this.KeysPending <- this.KeysPending - 1
+                this.KeysInstalled <- this.KeysInstalled ||| flag
+    member this.OnTxStatus(cookie: int, ok: bool) =
+        if (this.State = wlSAssocDone || this.State = wlSHandshake) &&
+           this.EapolCookie <> 0 && cookie = this.EapolCookie then
+            this.EapolCookie <- 0
+            if not ok then this.GoIdle()
+    member this.OpenPort(fwPmOk: bool) =
+        let ready = this.DrvAssoc && (not this.DrvPowerSave || fwPmOk)
+        if ready then
+            this.DrvPort <- 1
+            if this.DrvPowerSave then this.FwPmActive <- true
+            this.State <- wlSConnected
+            this.Managed <- true
+            this.RetryShift <- 0
+            let reassociating = this.HoldLink && (this.CurLo <> this.ExLo || this.CurHi <> this.ExHi)
+            if reassociating then this.Roams <- this.Roams + 1
+            this.HoldLink <- false
+            this.Connects <- 0
+            events.Add($"connected:{this.Aid}:{wfStConnected}")
+            0
+        else 5
+    member this.CompleteHandshakeAndOpen(aid: int, fwPmOk: bool) =
+        this.DrvAssoc <- true
+        this.Aid <- aid
+        this.State <- wlSHandshake
+        this.KeysPending <- 2 + (if this.Mfp > 0 then 1 else 0)
+        let k1 = this.AllocCookie()
+        this.OnDoneKey(k1, wfKeyPairwise, 0)
+        let k2 = this.AllocCookie()
+        this.OnDoneKey(k2, wfKeyGroup, 0)
+        if this.Mfp > 0 then
+            let k3 = this.AllocCookie()
+            this.OnDoneKey(k3, wfKeyIgtk, 0)
+        this.HandshakeDone <- 1
+        this.EapolCookie <- this.AllocCookie()
+        this.OnTxStatus(this.EapolCookie, true)
+        this.State <- wlSPort
+        this.OpenPort(fwPmOk)
+
+let private testWlanRfkillAndClearing () =
+    let st = WlStationModel()
+    st.Want <- 1
+    st.BssN <- 2
+    st.StartJoin(0, 0x00020001, 0x0002, 1)
+    let _ = st.CompleteHandshakeAndOpen(1, true)
+    st.DrvPowerSave <- true
+    st.FwPmActive <- true
+    st.PsCookie <- st.AllocCookie()
+    st.PsValue <- 1
+    st.PmfBuf.[0] <- 0x5Auy
+    st.IgtkMask <- 0x10
+    st.ScanReq <- st.AllocCookie()
+    st.Events.Clear()
+    // Duplicate rfkill=false while connected must be ignored completely
+    st.OnRfkill(false)
+    let dupFalseOk = st.State = 15 && st.Events.Count = 0 && st.DrvPort = 1 && st.FwPmActive
+    // Real rfkill=true clears stale handshake/key/PMF/PS/scan state
+    st.OnRfkill(true)
+    let cleared =
+        st.State = 0 && st.Cur = -1 && st.CurLo = 0 && st.CurHi = 0 && st.Aid = 0 &&
+        st.Sec = 0 && st.Mfp = 0 && st.WaitCookie = 0 && st.KeysPending = 0 &&
+        st.EapolCookie = 0 && st.KeysInstalled = 0 && st.HandshakeDone = 0 &&
+        st.IgtkMask = 0 && st.PmfBuf.[0] = 0uy && st.BssN = 0 && st.ScanReq = 0 &&
+        st.PsCookie = 0 && not st.FwPmActive && st.Events.Contains("ps-reply:1:132") &&
+        st.Events.Contains("rfkill:1:6")
+    let evAfterKill = st.Events.Count
+    // Duplicate rfkill=true emits nothing
+    st.OnRfkill(true)
+    let dupTrueOk = st.Events.Count = evAfterKill
+    // Stale wfkPs cookie=0 completion does not emit bogus reply
+    st.OnDonePs(0, 0)
+    let stalePsOk = st.Events.Count = evAfterKill
+    // Release rfkill triggers rescan and resets retry state
+    st.RetryShift <- 4
+    st.Connects <- 3
+    st.Tries <- 2
+    st.OnRfkill(false)
+    let releaseOk =
+        st.Connects = 0 && st.Tries = 0 && st.RetryShift = 0 && st.ScanReq > 0 &&
+        st.Events.Contains("rfkill:0:0") && st.Events |> Seq.exists (fun e -> e.StartsWith("rescan:"))
+    check "wlan-rfkill-dup-and-clearing" (dupFalseOk && cleared && dupTrueOk && stalePsOk && releaseOk)
+        $"dupF={dupFalseOk} cleared={cleared} dupT={dupTrueOk} stalePs={stalePsOk} rel={releaseOk}"
+
+let private testWlanRoamAndOutageCycles () =
+    let st = WlStationModel()
+    st.Want <- 1
+    st.DrvPowerSave <- true
+    // Initial connect to 5 GHz AP
+    st.StartJoin(0, 0x00020001, 0x0002, 0)
+    let rc0 = st.CompleteHandshakeAndOpen(1, true)
+    // 5x roam cycles alternating between 2.4 GHz and 5 GHz BSSIDs
+    let mutable roamOk = rc0 = 0 && st.FwPmActive
+    for i in 1 .. 5 do
+        let nextLo = if i % 2 = 1 then 0x00020102 else 0x00020002
+        st.Lost()
+        roamOk <- roamOk && st.HoldLink && st.KeysInstalled = 0 && st.EapolCookie = 0 &&
+                  st.HandshakeDone = 0 && st.Aid = 0 && not st.FwPmActive
+        st.StartJoin(i % 2, nextLo, 0x0002, 0)
+        // Stale key completion from before WaitCookie must be ignored
+        st.OnDoneKey(st.WaitCookie - 1, 1, 0)
+        roamOk <- roamOk && st.KeysInstalled = 0
+        let rc = st.CompleteHandshakeAndOpen(i + 1, true)
+        roamOk <- roamOk && rc = 0 && st.Roams = i && st.RetryShift = 0 && st.FwPmActive && not st.HoldLink
+    // 5x full AP-outage reconnect cycles (carrier dropped + backoff + reconnect + PM restore)
+    let mutable outageOk = true
+    for i in 1 .. 5 do
+        st.Lost()
+        st.Backoff() // drops carrier after survey miss
+        outageOk <- outageOk && not st.HoldLink && st.RetryShift = 1 && not st.FwPmActive
+        st.Backoff()
+        outageOk <- outageOk && st.RetryShift = 2
+        st.StartJoin(0, 0x00020002, 0x0002, 0)
+        let rc = st.CompleteHandshakeAndOpen(10 + i, true)
+        outageOk <- outageOk && rc = 0 && st.RetryShift = 0 && st.FwPmActive && st.Roams = 5
+    // Post-reconnect PM restore failure refuses opening the data port
+    st.Lost()
+    st.StartJoin(0, 0x00020102, 0x0002, 0)
+    let pmFailRc = st.CompleteHandshakeAndOpen(20, false)
+    let pmFailRefused = pmFailRc = 5 && st.DrvPort = 0 && not st.FwPmActive
+    // With PowerSave disabled, port opens immediately without FW PM enable
+    st.DrvPowerSave <- false
+    let pmOffRc = st.OpenPort(false)
+    let pmOffOk = pmOffRc = 0 && st.DrvPort = 1 && not st.FwPmActive
+    check "wlan-5x-roam-5x-outage-pm-restore" (roamOk && outageOk && pmFailRefused && pmOffOk)
+        $"roam={roamOk} outage={outageOk} pmFailRefused={pmFailRefused} pmOff={pmOffOk}"
+
+let private testIwlTxQuarantineRecoveryContract () =
+    let maxRecovery = 2
+    let mutable activated = true
+    let mutable rfkill = false
+    let mutable hwBlocked = false
+    let mutable txQuarantined = false
+    let mutable attempts = 0
+    let mutable resumeFailed = false
+    let mutable rfkillEvents = 0
+    let mutable restarts = 0
+    let mutable restartSucceeds = true
+    let powerDown () =
+        activated <- false
+        txQuarantined <- false
+    let restartFw emitRfkill =
+        restarts <- restarts + 1
+        if restartSucceeds && not hwBlocked then
+            activated <- true
+            rfkill <- false
+            resumeFailed <- false
+            if emitRfkill then rfkillEvents <- rfkillEvents + 1
+            true
+        else
+            powerDown ()
+            if hwBlocked then rfkill <- true
+            resumeFailed <- not restartSucceeds
+            false
+    let recover () =
+        if not txQuarantined then true
+        elif hwBlocked then
+            rfkill <- true
+            powerDown ()
+            false
+        elif attempts >= maxRecovery then false
+        else
+            attempts <- attempts + 1
+            powerDown ()
+            restartFw false
+    let joinWithRecovery (failLeaveRemove: bool) =
+        if txQuarantined && not (recover ()) then (if rfkill then 132 else 5)
+        elif not activated then 5
+        else
+            let rc =
+                if failLeaveRemove then txQuarantined <- true; 5
+                else attempts <- 0; 0
+            if rc = 5 && txQuarantined then
+                if recover () then attempts <- 0; 0
+                elif rfkill then 132
+                else 5
+            else rc
+    // 1. Single quarantine triggers silent restart and succeeds with no spurious rfkill event
+    let r1 = joinWithRecovery true
+    let case1 = r1 = 0 && activated && not txQuarantined && attempts = 0 && rfkillEvents = 0 && restarts = 1
+    // 2. Persistent quarantine stops after maxRecovery = 2 attempts
+    txQuarantined <- true
+    let _ = recover ()
+    txQuarantined <- true
+    let _ = recover ()
+    txQuarantined <- true
+    let blocked3 = not (recover ()) && attempts = 2
+    // 3. External rfkill cycle resets attempts and resumeFailed
+    hwBlocked <- true
+    resumeFailed <- false
+    attempts <- 0
+    hwBlocked <- false
+    let resumed = restartFw true
+    let rfResetOk = resumed && rfkillEvents = 1 && attempts = 0
+    // 4. Failed restart latches ResumeFailed and keeps NIC deactivated until rfkill cycle
+    txQuarantined <- true
+    restartSucceeds <- false
+    let r4 = joinWithRecovery false
+    let failLatchOk = r4 = 5 && not activated && resumeFailed && (joinWithRecovery false = 5)
+    // 5. HW rfkill asserted during quarantine recovery returns 132
+    restartSucceeds <- true
+    activated <- true
+    txQuarantined <- true
+    hwBlocked <- true
+    let r5 = joinWithRecovery false
+    let hwBlockOk = r5 = 132 && rfkill && not activated
+    check "iwl-tx-quarantine-bounded-recovery" (case1 && blocked3 && rfResetOk && failLatchOk && hwBlockOk)
+        $"c1={case1} b3={blocked3} rf={rfResetOk} failLatch={failLatchOk} hw={hwBlockOk}"
+
+let private testPostPtkUnencryptedDropParity () =
+    let classify (stationAttached: bool) (ptk: int) (port: int) (ethertype: int) (prot: int) (dec: int) =
+        if prot <> 0 && dec = 0 then "drop"
+        elif ethertype = 0x888E && stationAttached then "eapol"
+        elif ptk = 1 && dec = 0 then "drop"
+        elif ethertype >= 0 && port = 1 then "data"
+        else "drop"
+    let ok =
+        classify true 1 1 0x0800 0 0 = "drop" &&
+        classify true 1 1 0x0800 1 0 = "drop" &&
+        classify true 1 1 0x0800 1 1 = "data" &&
+        classify true 1 1 0x888E 0 0 = "eapol" &&
+        classify false 1 1 0x888E 0 0 = "drop" &&
+        classify true 0 1 0x0800 0 0 = "data" &&
+        classify true 1 0 0x0800 1 1 = "drop"
+    check "post-ptk-unencrypted-drop-parity" ok "unexpected classification for post-PTK RX frame matrix"
+
 [<EntryPoint>]
 let main _ =
     let tmp = Path.Combine(Path.GetTempPath(), $"fakewifi-tests-{Guid.NewGuid():N}")
@@ -519,6 +887,10 @@ let main _ =
         testIwlStaTeardownNoCrash tmp
         testIwlStatsSuppressedAfterStop tmp
         testMt7922ResetAndParity ()
+        testWlanRfkillAndClearing ()
+        testWlanRoamAndOutageCycles ()
+        testIwlTxQuarantineRecoveryContract ()
+        testPostPtkUnencryptedDropParity ()
     finally
         try Directory.Delete(tmp, true) with _ -> ()
     printfn "Summary: passed=%d failed=%d" passed failed

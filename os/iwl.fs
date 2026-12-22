@@ -82,6 +82,7 @@ type IwlState = {
     Ports: WfDriverPorts
     mutable StationAttached: bool
     mutable TxQuarantined: bool
+    mutable TxRecoveryAttempts: int
     mutable MacLo: int
     mutable MacHi: int
     mutable HwRev: int
@@ -188,6 +189,7 @@ let private newIwlState (ports: WfDriverPorts) =
       Ports = ports
       StationAttached = true
       TxQuarantined = false
+      TxRecoveryAttempts = 0
       MacLo = 0
       MacHi = 0
       HwRev = 0
@@ -714,7 +716,7 @@ let iwlRxDataFrame (state0: IwlState) (f: KPtr) (len: int) (status: int) =
                     let mutable m = kStruct<WfEapol> (wfBody h)
                     m.len <- elen
                     wfSend state0.Ports.Events h |> ignore
-            elif iwlFhBoot state0 && state0.Ptk = 1 && prot = 0 then state0.RxDrop <- state0.RxDrop + 1
+            elif state0.Ptk = 1 && prot = 0 then state0.RxDrop <- state0.RxDrop + 1
             elif state0.Port = 1 && state0.NdRx <> 0 && elen <= 1518 then
                 let h = ndBufAlloc ()
                 if h > 0 then
@@ -1719,7 +1721,9 @@ let iwlJoin (state0: IwlState) (band: int) (chan: int) (bi: int) (dtim: int) (lo
             state0.LinkUp <- 1
             ok <- iwlSessionProt state0 1 900
         if ok = 1 then ok <- iwlWaitUntil state0 200 (fun () -> state0.SessionStarted = 1)
-        if ok = 1 then 0
+        if ok = 1 then
+            state0.TxRecoveryAttempts <- 0
+            0
         else
             if state0.LinkUp = 1 then iwlLeaveNow state0 0
             else
@@ -2233,7 +2237,9 @@ let private iwlPowerDown (state0: IwlState) =
     iwlTag ()
     putS "radio stopped\n"
 
-let private iwlResume (state0: IwlState) =
+let private iwlMaxTxRecovery = 2
+
+let private iwlRestartFw (state0: IwlState) (emitRfkill: bool) =
     let a = state0.SkuA
     let b = state0.SkuB
     let c = state0.SkuC
@@ -2247,15 +2253,50 @@ let private iwlResume (state0: IwlState) =
     if ok && not (iwlBlocked state0) then
         state0.Rfkill <- 0
         iwlTag ()
-        putS "rfkill off, firmware restored\n"
-        if state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 0 0
+        putS (if emitRfkill then "rfkill off, firmware restored\n" else "controller recovered\n")
+        if emitRfkill && state0.StationAttached then wfDrvEvent state0.Ports.Events wfkRfkill 0 0
+        true
     else
         state0.SkuA <- a
         state0.SkuB <- b
         state0.SkuC <- c
         iwlPowerDown state0
+        if iwlBlocked state0 then state0.Rfkill <- 1
         state0.ResumeFailed <- not ok
         if not ok then iwlFail state0 "radio resume failed"
+        false
+
+let private iwlResume (state0: IwlState) =
+    iwlRestartFw state0 true |> ignore
+
+let private iwlRecoverTxQuarantine (state0: IwlState) =
+    if not state0.TxQuarantined then true
+    elif iwlBlocked state0 then
+        state0.Rfkill <- 1
+        iwlPowerDown state0
+        false
+    elif state0.TxRecoveryAttempts >= iwlMaxTxRecovery then false
+    else
+        state0.TxRecoveryAttempts <- state0.TxRecoveryAttempts + 1
+        iwlTag ()
+        putS "TX queue quarantined; recovering controller ("
+        putd state0.TxRecoveryAttempts
+        putS ")\n"
+        iwlPowerDown state0
+        iwlRestartFw state0 false
+
+let private iwlJoinWithRecovery (state0: IwlState) (band: int) (chan: int) (bi: int) (dtim: int) (lo: int) (hi: int) (mfp: int) =
+    if state0.TxQuarantined && not (iwlRecoverTxQuarantine state0) then
+        if state0.Rfkill = 1 then 132 else 5
+    elif not state0.Activated then 5
+    else
+        let rc = iwlJoin state0 band chan bi dtim lo hi mfp
+        if rc = 5 && state0.TxQuarantined then
+            if iwlRecoverTxQuarantine state0 then
+                iwlJoin state0 band chan bi dtim lo hi mfp
+            elif state0.Rfkill = 1 then 132
+            else 5
+        else rc
 
 let private iwlPowerStep (state0: IwlState) =
     if state0.Activated then
@@ -2263,6 +2304,7 @@ let private iwlPowerStep (state0: IwlState) =
         if state0.Rfkill = 1 then iwlPowerDown state0
     elif iwlBlocked state0 then
         state0.ResumeFailed <- false
+        state0.TxRecoveryAttempts <- 0
         iwlW state0 csrInt intRfKill
     elif not state0.ResumeFailed then iwlResume state0
 
@@ -2307,7 +2349,7 @@ let iwlOnCmd (state0: IwlState) (h: int) =
         let st =
             if j.band < wfBand2 || j.band > wfBand6 || iwlBands state0 &&& (1 <<< j.band) = 0 then 22
             elif iwlFhBoot state0 && not (iwlFhCanJoin state0 j.band j.chan) then 22
-            else iwlJoin state0 j.band j.chan j.beaconInt j.dtim j.bssidLo j.bssidHi j.mfp
+            else iwlJoinWithRecovery state0 j.band j.chan j.beaconInt j.dtim j.bssidLo j.bssidHi j.mfp
         wfDrvDone state0.Ports.Events j.cookie k st 0
         bufRelease h
     elif k = wfkTxMgmt then
