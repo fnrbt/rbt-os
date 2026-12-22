@@ -420,7 +420,16 @@ check false (audioWellIsOn 0x00000009 2)
 check false (audioWellIsOn -1 2)
 check true (audioWellIsOn 0x00000005 2)
 check true (audioWellIsOn 0x0000000D 2)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, Wave 14 eDP AUX PWM freq/dynamic/vblank/hybrid flags, Wave 15 dynamic cap gating & PWMGEN readback, Wave 16 BIOS 0x721[3]/0x728 preservation & AUD_TS_CDCLK_N guard, Wave 17 edpAuxBlcBiosFreqAction helper, Wave 18 displayVer>=13 audioWellIsOn guard for adOnCdclkChange, lost route and failed posting reads"
+// Wave 19: deferred adPowerGet TS_CDCLK sync & mdEdpAuxBlcResolveFreq parity checks.
+check 1 (audioPowerWellIdx 2)
+check 2 (audioPowerWellIdx 1)
+check 432 (audioTsCdclkN 172800)
+check 768 (audioTsCdclkN 307200)
+check 1632 (audioTsCdclkN 652800)
+check 2 (edpAuxBlcBiosFreqAction 0x0A 0x05)
+check 0 (edpAuxBlcBiosFreqAction 0x08 0x00)
+check 0 (edpAuxBlcBiosFreqAction -1 0x05)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, Wave 14 eDP AUX PWM freq/dynamic/vblank/hybrid flags, Wave 15 dynamic cap gating & PWMGEN readback, Wave 16 BIOS 0x721[3]/0x728 preservation & AUD_TS_CDCLK_N guard, Wave 17 edpAuxBlcBiosFreqAction helper, Wave 18 displayVer>=13 audioWellIsOn guard for adOnCdclkChange, Wave 19 deferred adPowerGet TS_CDCLK sync & mdEdpAuxBlcResolveFreq parity, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then
