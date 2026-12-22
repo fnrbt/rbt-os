@@ -142,7 +142,8 @@ module DiscoveryBinary =
         require (gc && mp0) "expected Navi 22 GC and MP0"
 
 /// Linux v7.0 register dword offsets for Navi 22 / Navy Flounder
-/// (mp_11_0_offset.h, gc_10_3_0_offset.h, smu_v11_0.h, smu_v11_0_7_ppsmc.h).
+/// (mp_11_0_offset.h, gc_10_3_0_offset.h, osssys_5_0_0_offset.h,
+///  soc15_ih_clientid.h, smu_v11_0.h, smu_v11_0_7_ppsmc.h, nvd.h).
 module Navi22Regs =
     // MP0 / PSP v11 (segment 0 base 0x16000)
     let MP0_C2PMSG_33 = 0x61
@@ -210,6 +211,8 @@ module Navi22Regs =
     let GCVM_L2_CNTL4 = 0x15D4
     let GCVM_L2_CNTL5 = 0x15DC
     let GCVM_CONTEXT0_CNTL = 0x15FC
+    let GCVM_CONTEXT1_CNTL = 0x15FD
+    let GCVM_CONTEXT_CNTL_STRIDE = 1
     let GCVM_CONTEXTS_DISABLE = 0x160C
     let GCVM_INVALIDATE_ENG0_SEM = 0x160D
     let GCVM_INVALIDATE_ENG0_REQ = 0x161F
@@ -221,6 +224,7 @@ module Navi22Regs =
     let GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 = 0x1688
     let GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 = 0x16A7
     let GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 = 0x16A8
+    let GCVM_CONTEXT_ADDR_STRIDE = 2
     let GCMC_VM_FB_OFFSET = 0x16E7
     let GCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_LSB = 0x16E8
     let GCMC_VM_SYSTEM_APERTURE_DEFAULT_ADDR_MSB = 0x16E9
@@ -232,6 +236,68 @@ module Navi22Regs =
     let GCMC_VM_SYSTEM_APERTURE_LOW_ADDR = 0x1701
     let GCMC_VM_SYSTEM_APERTURE_HIGH_ADDR = 0x1702
     let GCMC_VM_MX_L1_TLB_CNTL = 0x1703
+
+    // OSSSYS v5.0.0 IH (OSSSYS segment 0 base 0x10A0, osssys_5_0_0_offset.h)
+    let IH_VMID_0_LUT = 0x0000
+    let IH_VMID_0_LUT_MM = 0x0010
+    let IH_RB_CNTL = 0x0080
+    let IH_RB_BASE = 0x0081
+    let IH_RB_BASE_HI = 0x0082
+    let IH_RB_RPTR = 0x0083
+    let IH_RB_WPTR = 0x0084
+    let IH_RB_WPTR_ADDR_HI = 0x0085
+    let IH_RB_WPTR_ADDR_LO = 0x0086
+    let IH_DOORBELL_RPTR = 0x0087
+    let IH_CNTL = 0x00C0
+    let IH_CNTL2 = 0x00C1
+    let IH_STATUS = 0x00C2
+
+    // SOC15 IH client IDs & source IDs (soc15_ih_clientid.h, irqsrcs_*_5_0/1_0/10_1.h)
+    let IH_CLIENTID_SDMA0 = 0x08
+    let IH_CLIENTID_SDMA1 = 0x09
+    let IH_CLIENTID_VMC = 0x12
+    let IH_CLIENTID_GRBM_CP = 0x14
+    let IH_CLIENTID_UTCL2 = 0x1B
+    let SDMA0_5_0_SRCID_SDMA_TRAP = 224
+    let SDMA1_5_0_SRCID_SDMA_TRAP = 224
+    let VMC_1_0_SRCID_VM_FAULT = 0
+    let UTCL2_1_0_SRCID_FAULT = 0
+    let GFX_10_1_SRCID_CP_EOP_INTERRUPT = 181
+    let GFX_10_1_SRCID_CP_BAD_OPCODE_ERROR = 183
+
+    // GC 10.3.2 GFX10 CP ring 0 (GC segment 0 base 0x1260, gc_10_3_0_offset.h)
+    let GRBM_STATUS = 0x0DA4
+    let GRBM_GFX_CNTL = 0x0DC2
+    let CP_STAT = 0x0F40
+    let CP_MEC_CNTL = 0x0F55
+    let CP_ME_CNTL = 0x0F56
+    let CP_RB0_RPTR = 0x0F60
+    let CP_RB_WPTR_DELAY = 0x0F61
+    let CP_RB_WPTR_POLL_CNTL = 0x0F62
+    let CP_RB0_BASE = 0x1DE0
+    let CP_RB0_CNTL = 0x1DE1
+    let CP_RB0_RPTR_ADDR = 0x1DE3
+    let CP_RB0_RPTR_ADDR_HI = 0x1DE4
+    let CP_RB_VMID = 0x1DF1
+    let CP_RB0_WPTR = 0x1DF4
+    let CP_RB0_WPTR_HI = 0x1DF5
+    let CP_RB_DOORBELL_RANGE_LOWER = 0x1DFA
+    let CP_RB_DOORBELL_RANGE_UPPER = 0x1DFB
+    let CP_INT_CNTL_RING0 = 0x1E0A
+    let CP_RB0_BASE_HI = 0x1E51
+    let CP_RB_WPTR_POLL_ADDR_LO = 0x1E8B
+    let CP_RB_WPTR_POLL_ADDR_HI = 0x1E8C
+    let CP_RB_DOORBELL_CONTROL = 0x1E8D
+    let CP_RB_ACTIVE = 0x1F40
+
+    // PM4 type-3 opcodes (nvd.h)
+    let PACKET3_NOP = 0x10u
+    let PACKET3_INDIRECT_BUFFER_CONST = 0x33u
+    let PACKET3_WRITE_DATA = 0x37u
+    let PACKET3_INDIRECT_BUFFER = 0x3Fu
+    let PACKET3_RELEASE_MEM = 0x49u
+    let PACKET3_SET_UCONFIG_REG = 0x79u
+    let PACKET3_SET_UCONFIG_REG_START = 0xC000
 
     // SDMA v5.2 (GC segment 0 base 0x1260 + 0x600 * inst; UCODE in segment 1 base 0xA000)
     let SDMA_INSTANCE_STRIDE = 0x600
@@ -356,16 +422,17 @@ type private NativePtrNavi22Memory(ptr: nativeint, size: uint64) =
 type private Sdma52State =
     { mutable Rptr: uint64
       mutable Wptr: uint64
-      mutable Ib: (uint32[] * int) option
+      mutable Ib: (uint32[] * int * int) option // (dwords, ip, vmid)
       mutable Executed: int64
       mutable Traps: int64
       mutable Blocked: bool
       mutable Faulted: bool }
 
-/// Public boot interfaces plus GFXHUB v2.1 / SDMA v5.2 / PSP v11 / SMU v11.
-/// The default 3-arg constructor keeps MP0/MP1 and SDMA execution cold; opt-in
+/// Public boot interfaces plus GFXHUB v2.1 / IH v5.0 / SDMA v5.2 / GFX10 CP / PSP v11 / SMU v11.
+/// The default 3-arg constructor keeps MP0/MP1, IH, SDMA and GFX10 execution cold; opt-in
 /// mailbox/engine mode (enableMailboxStubs = true) exercises PSP v11 GPCOM ring
-/// execution, SMU v11 mailbox handshakes and the SDMA v5.2 packet/doorbell engine.
+/// execution, SMU v11 mailbox handshakes, IH v5.0 ring 0 IV delivery, the SDMA v5.2
+/// packet/doorbell engine and the minimal GC 10.3.2 GFX10 ring/CP stub.
 type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, enableMailboxStubs: bool) =
     let chip = Chips.navi22
     let pci = PciConfig(discrete = true)
@@ -413,12 +480,29 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let fbOffset = mmio HwIp.GC 0 Navi22Regs.GCMC_VM_FB_OFFSET
     let gcReg off = mmio HwIp.GC 0 off
     let gcReg1 off = mmio HwIp.GC 1 off
+    let ossReg off = mmio OSSSYS 0 off
     let gfxRegs = Dictionary<uint64, uint32>()
     let sdmaRegs = Dictionary<uint64, uint32>()
+    let ihRegs = Dictionary<uint64, uint32>()
+    let cpRegs = Dictionary<uint64, uint32>()
+    let uconfigRegs = Dictionary<int, uint32>()
     let sdmaUcodeLoaded = [| false; false |]
     let sdmaState =
         Array.init 2 (fun _ -> { Rptr = 0UL; Wptr = 0UL; Ib = None; Executed = 0L; Traps = 0L; Blocked = false; Faulted = false })
     let mutable faultLatched = false
+    // OSSSYS v5.0 IH ring 0 state (active only when enableMailboxStubs = true).
+    let mutable ihWptr = 0u
+    let mutable ihOverflow = false
+    let mutable ihPosted = 0L
+    let mutable ihDropped = 0L
+    let mutable ihTimestamp = 0UL
+    let ihEntry = Array.zeroCreate<byte> 32
+    // GC 10.3.2 GFX10 ring 0 / CP stub state (active only when enableMailboxStubs = true).
+    let mutable cpRptr = 0UL
+    let mutable cpWptr = 0UL
+    let mutable cpExecuted = 0L
+    let mutable cpEops = 0L
+    let mutable cpFaulted = false
     // Opt-in PSP v11 / SMU v11 handshake and GPCOM ring state (never active on cold default).
     let mutable pspBlStatus = 0u
     let mutable pspFwAddr = 0u
@@ -460,14 +544,17 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32] <- 0u
         gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_LO32] <- 0u
         gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR_HI32] <- 0u
-        gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_CNTL] <- 0u
         gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXTS_DISABLE] <- 0u
-        gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32] <- 0u
-        gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32] <- 0u
-        gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32] <- 0u
-        gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32] <- 0u
-        gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32] <- 0u
-        gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32] <- 0u
+        for vmid in 0 .. 15 do
+            let cd = vmid * Navi22Regs.GCVM_CONTEXT_CNTL_STRIDE
+            let ad = vmid * Navi22Regs.GCVM_CONTEXT_ADDR_STRIDE
+            gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_CNTL + cd)] <- 0u
+            gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 + ad)] <- 0u
+            gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 + ad)] <- 0u
+            gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 + ad)] <- 0u
+            gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 + ad)] <- 0u
+            gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 + ad)] <- 0u
+            gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 + ad)] <- 0u
         gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_TOP] <- 0u
         gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_BOT] <- 0xFFFFFFu
         gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_BASE] <- 0u
@@ -535,15 +622,43 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         smuRespVal <- if enableMailboxStubs then Navi22Regs.PPSMC_Result_OK else 0u
         smuDramAddr <- 0UL
         smuGfxOffAllowed <- false
-    let latchGfxFault (vmid: int) (addr: uint64) (write: bool) =
-        let stReg = gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS
-        if faultLatched then
-            gfxRegs.[stReg] <- gfxRegs.[stReg] ||| 1u
-        else
-            faultLatched <- true
-            gfxRegs.[stReg] <- (uint32 vmid <<< 20) ||| (if write then 1u <<< 18 else 0u) ||| (1u <<< 8)
-            gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32] <- uint32 (addr >>> 12)
-            gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32] <- uint32 (addr >>> 44) &&& 0xFu
+    let initIhRegs () =
+        ihRegs.Clear()
+        ihWptr <- 0u
+        ihOverflow <- false
+        ihPosted <- 0L
+        ihDropped <- 0L
+        ihTimestamp <- 0UL
+        for v in 0 .. 15 do
+            ihRegs.[ossReg (Navi22Regs.IH_VMID_0_LUT + v)] <- 0u
+            ihRegs.[ossReg (Navi22Regs.IH_VMID_0_LUT_MM + v)] <- 0u
+        for off in
+            [ Navi22Regs.IH_RB_CNTL; Navi22Regs.IH_RB_BASE; Navi22Regs.IH_RB_BASE_HI
+              Navi22Regs.IH_RB_RPTR; Navi22Regs.IH_RB_WPTR; Navi22Regs.IH_RB_WPTR_ADDR_HI
+              Navi22Regs.IH_RB_WPTR_ADDR_LO; Navi22Regs.IH_DOORBELL_RPTR
+              Navi22Regs.IH_CNTL; Navi22Regs.IH_CNTL2; Navi22Regs.IH_STATUS ] do
+            ihRegs.[ossReg off] <- 0u
+    let initCpRegs () =
+        cpRegs.Clear()
+        uconfigRegs.Clear()
+        cpRptr <- 0UL
+        cpWptr <- 0UL
+        cpExecuted <- 0L
+        cpEops <- 0L
+        cpFaulted <- false
+        for off in
+            [ Navi22Regs.GRBM_STATUS; Navi22Regs.GRBM_GFX_CNTL; Navi22Regs.CP_STAT
+              Navi22Regs.CP_MEC_CNTL; Navi22Regs.CP_RB0_RPTR; Navi22Regs.CP_RB_WPTR_DELAY
+              Navi22Regs.CP_RB_WPTR_POLL_CNTL; Navi22Regs.CP_RB0_BASE; Navi22Regs.CP_RB0_CNTL
+              Navi22Regs.CP_RB0_RPTR_ADDR; Navi22Regs.CP_RB0_RPTR_ADDR_HI; Navi22Regs.CP_RB_VMID
+              Navi22Regs.CP_RB0_WPTR; Navi22Regs.CP_RB0_WPTR_HI
+              Navi22Regs.CP_RB_DOORBELL_RANGE_LOWER; Navi22Regs.CP_RB_DOORBELL_RANGE_UPPER
+              Navi22Regs.CP_INT_CNTL_RING0; Navi22Regs.CP_RB0_BASE_HI
+              Navi22Regs.CP_RB_WPTR_POLL_ADDR_LO; Navi22Regs.CP_RB_WPTR_POLL_ADDR_HI
+              Navi22Regs.CP_RB_DOORBELL_CONTROL; Navi22Regs.CP_RB_ACTIVE ] do
+            cpRegs.[gcReg off] <- 0u
+        // CE_HALT (bit 24) | PFP_HALT (bit 26) | ME_HALT (bit 28) at reset.
+        cpRegs.[gcReg Navi22Regs.CP_ME_CNTL] <- (1u <<< 24) ||| (1u <<< 26) ||| (1u <<< 28)
     let readPhysBytes (phys: uint64) (dst: byte[]) (dstOff: int) (len: int) =
         if len = 0 then true
         elif phys < vramSize && uint64 len <= vramSize - phys then
@@ -564,82 +679,184 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             host.DmaWrite(phys, src, srcOff, len)
         else
             false
+    let writePhysU32 (phys: uint64) (v: uint32) =
+        let b = Array.zeroCreate<byte> 4
+        BinaryPrimitives.WriteUInt32LittleEndian(Span(b), v)
+        writePhysBytes phys b 0 4
+    // OSSSYS v5.0 IH ring 0 helpers (navi10_ih.c, osssys_5_0_0_sh_mask.h).
+    let ihCntl () = ihRegs.[ossReg Navi22Regs.IH_RB_CNTL]
+    let ihEnabled () =
+        enableMailboxStubs && (ihCntl () &&& 1u <> 0u) && (ihCntl () &&& (1u <<< 17) <> 0u)
+    let ihRingSize () = 4u <<< int ((ihCntl () >>> 1) &&& 0x1Fu)
+    let ihRingBase () =
+        (uint64 ihRegs.[ossReg Navi22Regs.IH_RB_BASE] <<< 8) |||
+        (uint64 (ihRegs.[ossReg Navi22Regs.IH_RB_BASE_HI] &&& 0xFFu) <<< 40)
+    let ihWbAddr () =
+        uint64 (ihRegs.[ossReg Navi22Regs.IH_RB_WPTR_ADDR_LO] &&& 0xFFFFFFFCu) |||
+        (uint64 (ihRegs.[ossReg Navi22Regs.IH_RB_WPTR_ADDR_HI] &&& 0xFFFFu) <<< 32)
+    let ihRptr () = ihRegs.[ossReg Navi22Regs.IH_RB_RPTR] &&& 0x3FFFCu
+    let ihWptrReg () = ihWptr ||| (if ihOverflow then 1u else 0u)
+    let ihPasidOf (vmid: int) =
+        int (ihRegs.[ossReg (Navi22Regs.IH_VMID_0_LUT + (vmid &&& 0xF))] &&& 0xFFFFu)
+    let ihWriteback () =
+        if ihCntl () &&& (1u <<< 8) <> 0u then
+            let wb = ihWbAddr ()
+            if wb <> 0UL then writePhysU32 wb (ihWptrReg ()) |> ignore
+    let postIv (client: int) (src: int) (ringId: int) (vmid: int) (d0: uint32) (d1: uint32) (d2: uint32) (d3: uint32) =
+        if not (ihEnabled ()) then
+            ihDropped <- ihDropped + 1L
+            false
+        else
+            let size = ihRingSize ()
+            let baseAddr = ihRingBase ()
+            if size < 64u || baseAddr = 0UL then
+                ihDropped <- ihDropped + 1L
+                false
+            else
+                let rptr = ihRptr () % size
+                let cur = ihWptr % size
+                let next = (cur + 32u) % size
+                if next = rptr then
+                    // Ring full: set RB_OVERFLOW when WPTR_OVERFLOW_ENABLE (bit 16) is set.
+                    if ihCntl () &&& (1u <<< 16) <> 0u then ihOverflow <- true
+                    ihDropped <- ihDropped + 1L
+                    ihRegs.[ossReg Navi22Regs.IH_RB_WPTR] <- ihWptrReg ()
+                    ihWriteback ()
+                    host.RaiseVector 0
+                    true
+                else
+                    ihTimestamp <- ihTimestamp + 1UL
+                    let pasid = ihPasidOf vmid
+                    let s = Span(ihEntry)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(0),
+                        uint32 (client &&& 0xFF) ||| (uint32 (src &&& 0xFF) <<< 8) |||
+                        (uint32 (ringId &&& 0xFF) <<< 16) ||| (uint32 (vmid &&& 0xF) <<< 24))
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(4), uint32 ihTimestamp)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(8), uint32 (ihTimestamp >>> 32) &&& 0xFFFFu)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(12), uint32 (pasid &&& 0xFFFF))
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(16), d0)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(20), d1)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(24), d2)
+                    BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(28), d3)
+                    writePhysBytes (baseAddr + uint64 cur) ihEntry 0 32 |> ignore
+                    ihWptr <- next
+                    ihRegs.[ossReg Navi22Regs.IH_RB_WPTR] <- ihWptrReg ()
+                    ihPosted <- ihPosted + 1L
+                    ihWriteback ()
+                    host.RaiseVector 0
+                    true
+    let notifyIrq (client: int) (src: int) (ringId: int) (vmid: int) (d0: uint32) (d1: uint32) (d2: uint32) (d3: uint32) =
+        if ihEnabled () then postIv client src ringId vmid d0 d1 d2 d3 |> ignore
+        else host.RaiseVector 0
+    let latchGfxFault (vmid: int) (addr: uint64) (write: bool) =
+        let v = vmid &&& 0xF
+        let stReg = gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_STATUS
+        let statusVal =
+            if faultLatched then
+                let s = gfxRegs.[stReg] ||| 1u
+                gfxRegs.[stReg] <- s
+                s
+            else
+                faultLatched <- true
+                let s = (uint32 v <<< 20) ||| (if write then 1u <<< 18 else 0u) ||| (1u <<< 8)
+                gfxRegs.[stReg] <- s
+                gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_LO32] <- uint32 (addr >>> 12)
+                gfxRegs.[gcReg Navi22Regs.GCVM_L2_PROTECTION_FAULT_ADDR_HI32] <- uint32 (addr >>> 44) &&& 0xFu
+                s
+        // Keep cold 3-arg Navi22 silent; in active engine mode deliver via IH v5.0 or direct IRQ fallback.
+        if enableMailboxStubs then
+            notifyIrq Navi22Regs.IH_CLIENTID_UTCL2 Navi22Regs.UTCL2_1_0_SRCID_FAULT 0 v
+                (uint32 (addr >>> 12)) (uint32 (addr >>> 44) &&& 0xFu) statusVal 0u
     let readLmemU64 (pos: uint64) =
         let tmp = Array.zeroCreate<byte> 8
         if readPhysBytes pos tmp 0 8 then Some (BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(tmp)))
         else None
-    let translateVmid0 (mcAddr: uint64) (write: bool) (latchFault: bool) : uint64 option =
-        let fault () = if latchFault then latchGfxFault 0 mcAddr write
-        let cntl = gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_CNTL]
-        let gartStart =
-            ((uint64 gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32] |||
-              (uint64 gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32] <<< 32)) &&& 0xFFFFFFFFFUL) <<< 12
-        let gartEnd =
-            (((uint64 gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32] |||
-               (uint64 gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32] <<< 32)) &&& 0xFFFFFFFFFUL) <<< 12) ||| 0xFFFUL
+    // Shared GFXHUB v2.1 page-table walker for VMID 0..15 (depth 0 flat or depth 1..3 multi-level).
+    let walkPageTables (root: uint64) (depth: int) (blockSize: int) (off: uint64) : uint64 option =
         let addrMask = 0x0000FFFFFFFFF000UL
-        if cntl &&& 1u <> 0u && mcAddr >= gartStart && mcAddr <= gartEnd then
-            let depth = int ((cntl >>> 1) &&& 3u)
-            let blockSize = int ((cntl >>> 3) &&& 0xFu)
-            let off = mcAddr - gartStart
-            let root =
-                (uint64 gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32] |||
-                 (uint64 gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32] <<< 32)) &&& addrMask
-            if depth = 0 then
-                // Flat 1-level GART table (GCVM_CONTEXT0_CNTL.PAGE_TABLE_DEPTH = 0).
-                let pteAddr = root + (off >>> 12) * 8UL
-                match readLmemU64 pteAddr with
-                | Some pte when pte &&& 1UL <> 0UL ->
-                    Some ((pte &&& addrMask) ||| (off &&& 0xFFFUL))
-                | _ ->
+        if depth = 0 then
+            let pteAddr = root + (off >>> 12) * 8UL
+            match readLmemU64 pteAddr with
+            | Some pte when pte &&& 1UL <> 0UL ->
+                Some ((pte &&& addrMask) ||| (off &&& 0xFFFUL))
+            | _ -> None
+        else
+            let ptbBits = 9 + blockSize
+            let mutable table = root
+            let mutable level = depth
+            let mutable result : uint64 option = None
+            let mutable doneWalk = false
+            while not doneWalk do
+                if level > 0 then
+                    let l = level - 1
+                    let shift = 12 + ptbBits + 9 * l
+                    let idx = (off >>> shift) &&& 0x1FFUL
+                    match readLmemU64 (table + idx * 8UL) with
+                    | Some pde when pde &&& 1UL <> 0UL ->
+                        if pde &&& (1UL <<< 54) <> 0UL then
+                            // AMDGPU_PDE_PTE (bit 54): PDE acts as huge-page leaf entry.
+                            let pageMask = (1UL <<< shift) - 1UL
+                            result <- Some (((pde &&& addrMask) &&& ~~~pageMask) ||| (off &&& pageMask))
+                            doneWalk <- true
+                        else
+                            table <- pde &&& 0x0000FFFFFFFFFFC0UL
+                            level <- level - 1
+                    | _ ->
+                        doneWalk <- true
+                else
+                    let idx = (off >>> 12) &&& ((1UL <<< ptbBits) - 1UL)
+                    match readLmemU64 (table + idx * 8UL) with
+                    | Some pte when pte &&& 1UL <> 0UL ->
+                        result <- Some ((pte &&& addrMask) ||| (off &&& 0xFFFUL))
+                    | _ -> ()
+                    doneWalk <- true
+            result
+    let translateVmid (vmid: int) (mcAddr: uint64) (write: bool) (latchFault: bool) : uint64 option =
+        let fault () = if latchFault then latchGfxFault vmid mcAddr write
+        if vmid < 0 || vmid > 15 then
+            fault ()
+            None
+        elif (gfxRegs.[gcReg Navi22Regs.GCVM_CONTEXTS_DISABLE] &&& (1u <<< vmid)) <> 0u then
+            fault ()
+            None
+        else
+            let cd = vmid * Navi22Regs.GCVM_CONTEXT_CNTL_STRIDE
+            let ad = vmid * Navi22Regs.GCVM_CONTEXT_ADDR_STRIDE
+            let cntl = gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_CNTL + cd)]
+            let ptStart =
+                ((uint64 gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 + ad)] |||
+                  (uint64 gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 + ad)] <<< 32)) &&& 0xFFFFFFFFFUL) <<< 12
+            let ptEnd =
+                (((uint64 gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 + ad)] |||
+                   (uint64 gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 + ad)] <<< 32)) &&& 0xFFFFFFFFFUL) <<< 12) ||| 0xFFFUL
+            let addrMask = 0x0000FFFFFFFFF000UL
+            if cntl &&& 1u <> 0u && mcAddr >= ptStart && mcAddr <= ptEnd then
+                let depth = int ((cntl >>> 1) &&& 3u)
+                let blockSize = int ((cntl >>> 3) &&& 0xFu)
+                let root =
+                    (uint64 gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 + ad)] |||
+                     (uint64 gfxRegs.[gcReg (Navi22Regs.GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 + ad)] <<< 32)) &&& addrMask
+                match walkPageTables root depth blockSize (mcAddr - ptStart) with
+                | Some phys -> Some phys
+                | None ->
+                    fault ()
+                    None
+            elif vmid = 0 && mcAddr < vramSize then
+                Some mcAddr
+            elif vmid = 0 then
+                let agpBot = uint64 (gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_BOT] &&& 0xFFFFFFu) <<< 24
+                let agpTop = (uint64 (gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_TOP] &&& 0xFFFFFFu) <<< 24) ||| 0xFFFFFFUL
+                let agpBase = uint64 (gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_BASE] &&& 0x3FFFFu) <<< 24
+                if agpBot <= agpTop && mcAddr >= agpBot && mcAddr <= agpTop then
+                    Some (mcAddr - agpBot + agpBase)
+                else
                     fault ()
                     None
             else
-                // Multi-level walk (depth 1..3 => PDB(depth-1)..PDB0 -> PTB; depth=3 is 4-level).
-                let ptbBits = 9 + blockSize
-                let mutable table = root
-                let mutable level = depth
-                let mutable result : uint64 option = None
-                let mutable doneWalk = false
-                while not doneWalk do
-                    if level > 0 then
-                        let l = level - 1
-                        let shift = 12 + ptbBits + 9 * l
-                        let idx = (off >>> shift) &&& 0x1FFUL
-                        match readLmemU64 (table + idx * 8UL) with
-                        | Some pde when pde &&& 1UL <> 0UL ->
-                            if pde &&& (1UL <<< 54) <> 0UL then
-                                // AMDGPU_PDE_PTE (bit 54): PDE acts as huge-page leaf entry.
-                                let pageMask = (1UL <<< shift) - 1UL
-                                result <- Some (((pde &&& addrMask) &&& ~~~pageMask) ||| (off &&& pageMask))
-                                doneWalk <- true
-                            else
-                                table <- pde &&& 0x0000FFFFFFFFFFC0UL
-                                level <- level - 1
-                        | _ ->
-                            fault ()
-                            doneWalk <- true
-                    else
-                        let idx = (off >>> 12) &&& ((1UL <<< ptbBits) - 1UL)
-                        match readLmemU64 (table + idx * 8UL) with
-                        | Some pte when pte &&& 1UL <> 0UL ->
-                            result <- Some ((pte &&& addrMask) ||| (off &&& 0xFFFUL))
-                        | _ ->
-                            fault ()
-                        doneWalk <- true
-                result
-        elif mcAddr < vramSize then
-            Some mcAddr
-        else
-            let agpBot = uint64 (gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_BOT] &&& 0xFFFFFFu) <<< 24
-            let agpTop = (uint64 (gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_TOP] &&& 0xFFFFFFu) <<< 24) ||| 0xFFFFFFUL
-            let agpBase = uint64 (gfxRegs.[gcReg Navi22Regs.GCMC_VM_AGP_BASE] &&& 0x3FFFFu) <<< 24
-            if agpBot <= agpTop && mcAddr >= agpBot && mcAddr <= agpTop then
-                Some (mcAddr - agpBot + agpBase)
-            else
+                // Non-zero VMIDs never alias to physical VRAM identity or AGP aperture.
                 fault ()
                 None
-    let readMcBytes (mcAddr: uint64) (dst: byte[]) (dstOff: int) (len: int) (latchFault: bool) =
+    let readMcBytesV (vmid: int) (mcAddr: uint64) (dst: byte[]) (dstOff: int) (len: int) (latchFault: bool) =
         if len < 0 || dstOff < 0 || dstOff > dst.Length || len > dst.Length - dstOff then false
         else
             let mutable left = len
@@ -648,7 +865,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let mutable ok = true
             while ok && left > 0 do
                 let chunk = min left (4096 - int (cur &&& 0xFFFUL))
-                match translateVmid0 cur false latchFault with
+                match translateVmid vmid cur false latchFault with
                 | Some phys ->
                     if readPhysBytes phys dst off chunk then
                         cur <- cur + uint64 chunk
@@ -658,7 +875,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         ok <- false
                 | None -> ok <- false
             ok
-    let writeMcBytes (mcAddr: uint64) (src: byte[]) (srcOff: int) (len: int) (latchFault: bool) =
+    let writeMcBytesV (vmid: int) (mcAddr: uint64) (src: byte[]) (srcOff: int) (len: int) (latchFault: bool) =
         if len < 0 || srcOff < 0 || srcOff > src.Length || len > src.Length - srcOff then false
         else
             let mutable left = len
@@ -667,7 +884,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let mutable ok = true
             while ok && left > 0 do
                 let chunk = min left (4096 - int (cur &&& 0xFFFUL))
-                match translateVmid0 cur true latchFault with
+                match translateVmid vmid cur true latchFault with
                 | Some phys ->
                     if writePhysBytes phys src off chunk then
                         cur <- cur + uint64 chunk
@@ -677,18 +894,21 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         ok <- false
                 | None -> ok <- false
             ok
-    let readMcU32 (mcAddr: uint64) (latchFault: bool) =
+    let readMcU32V (vmid: int) (mcAddr: uint64) (latchFault: bool) =
         let b = Array.zeroCreate<byte> 4
-        if readMcBytes mcAddr b 0 4 latchFault then Some (BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(b)))
+        if readMcBytesV vmid mcAddr b 0 4 latchFault then Some (BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(b)))
         else None
-    let writeMcU32 (mcAddr: uint64) (v: uint32) (latchFault: bool) =
+    let writeMcU32V (vmid: int) (mcAddr: uint64) (v: uint32) (latchFault: bool) =
         let b = Array.zeroCreate<byte> 4
         BinaryPrimitives.WriteUInt32LittleEndian(Span(b), v)
-        writeMcBytes mcAddr b 0 4 latchFault
-    let writeMcU64 (mcAddr: uint64) (v: uint64) (latchFault: bool) =
+        writeMcBytesV vmid mcAddr b 0 4 latchFault
+    let writeMcU64V (vmid: int) (mcAddr: uint64) (v: uint64) (latchFault: bool) =
         let b = Array.zeroCreate<byte> 8
         BinaryPrimitives.WriteUInt64LittleEndian(Span(b), v)
-        writeMcBytes mcAddr b 0 8 latchFault
+        writeMcBytesV vmid mcAddr b 0 8 latchFault
+    let readMcBytes mcAddr dst dstOff len latchFault = readMcBytesV 0 mcAddr dst dstOff len latchFault
+    let writeMcBytes mcAddr src srcOff len latchFault = writeMcBytesV 0 mcAddr src srcOff len latchFault
+    let writeMcU32 mcAddr v latchFault = writeMcU32V 0 mcAddr v latchFault
     let mcPair lo hi = uint64 lo ||| (uint64 hi <<< 32)
     let rd32le (b: byte[]) o = BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(b, o, 4))
     let wr32le (b: byte[]) o (v: uint32) = BinaryPrimitives.WriteUInt32LittleEndian(Span(b, o, 4), v)
@@ -814,13 +1034,25 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         let mutable v = 0u
         if gfxRegs.TryGetValue(off, &v) then v
         elif sdmaRegs.TryGetValue(off, &v) then v
-        else 0u
+        elif ihRegs.TryGetValue(off, &v) then v
+        elif cpRegs.TryGetValue(off, &v) then v
+        else
+            let dw = int (off >>> 2)
+            if uconfigRegs.TryGetValue(dw, &v) then v else 0u
+    let writeRegByByteOff (off: uint64) (v: uint32) =
+        if gfxRegs.ContainsKey off then gfxRegs.[off] <- v
+        elif sdmaRegs.ContainsKey off then sdmaRegs.[off] <- v
+        elif ihRegs.ContainsKey off then ihRegs.[off] <- v
+        elif cpRegs.ContainsKey off then cpRegs.[off] <- v
+        else uconfigRegs.[int (off >>> 2)] <- v
     let sdmaCopyBuf = Array.zeroCreate<byte> 4096
     let sdmaReg inst rel = gcReg (rel + inst * Navi22Regs.SDMA_INSTANCE_STRIDE)
     let sdmaRbSize inst =
         let cntl = sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_CNTL]
         4UL <<< int ((cntl >>> 1) &&& 0x1Fu)
-    let sdmaWriteRptr inst =
+    let sdmaRbVmid inst =
+        int ((sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_CNTL] >>> 24) &&& 0xFu)
+    let sdmaWriteRptr inst vmid =
         let s = sdmaState.[inst]
         sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_RPTR] <- uint32 s.Rptr
         sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_RPTR_HI] <- uint32 (s.Rptr >>> 32)
@@ -829,8 +1061,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let wbAddr =
                 uint64 (sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_LO] &&& 0xFFFFFFFCu) |||
                 (uint64 sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_RPTR_ADDR_HI] <<< 32)
-            if wbAddr <> 0UL then writeMcU64 wbAddr s.Rptr true |> ignore
-    let rec execSdmaPacket inst (inIb: bool) (buf: uint32[]) (p: int) (n: int) : int * bool * bool =
+            if wbAddr <> 0UL then writeMcU64V vmid wbAddr s.Rptr true |> ignore
+    let rec execSdmaPacket inst (inIb: bool) (vmid: int) (buf: uint32[]) (p: int) (n: int) : int * bool * bool =
         // Returns (consumedDwords, blocked, faulted). consumedDwords = 0 means incomplete/blocked.
         let s = sdmaState.[inst]
         let h = buf.[p]
@@ -859,9 +1091,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 while ok && left > 0 do
                     let chunk = min sdmaCopyBuf.Length left
                     ok <-
-                        readMcBytes (src + uint64 off) sdmaCopyBuf 0 chunk true &&
-                        writeMcBytes (dst + uint64 off) sdmaCopyBuf 0 chunk true &&
-                        (not broadcast || writeMcBytes (dst2 + uint64 off) sdmaCopyBuf 0 chunk true)
+                        readMcBytesV vmid (src + uint64 off) sdmaCopyBuf 0 chunk true &&
+                        writeMcBytesV vmid (dst + uint64 off) sdmaCopyBuf 0 chunk true &&
+                        (not broadcast || writeMcBytesV vmid (dst2 + uint64 off) sdmaCopyBuf 0 chunk true)
                     off <- off + chunk
                     left <- left - chunk
                 k, false, not ok
@@ -875,7 +1107,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     let dst = mcPair (dw 1 &&& 0xFFFFFFFCu) (dw 2)
                     let b = Array.zeroCreate<byte> (count * 4)
                     Buffer.BlockCopy(buf, (p + 4) * 4, b, 0, b.Length)
-                    let ok = writeMcBytes dst b 0 b.Length true
+                    let ok = writeMcBytesV vmid dst b 0 b.Length true
                     k, false, not ok
         | 4u -> // SDMA_OP_INDIRECT
             if n < 6 then 0, false, false
@@ -888,30 +1120,29 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let ibAddr = mcPair (dw 1 &&& 0xFFFFFFE0u) (dw 2)
                 let ibSizeDw = int (dw 3 &&& 0xFFFFFu)
                 if not ibEnabled then 6, false, false
-                elif ibVmid <> 0 then
-                    report ($"SDMA{inst} INDIRECT non-zero VMID {ibVmid}")
-                    6, false, true
                 elif ibSizeDw = 0 then 6, false, false
                 else
                     let raw = Array.zeroCreate<byte> (ibSizeDw * 4)
-                    if not (readMcBytes ibAddr raw 0 raw.Length true) then
+                    if not (readMcBytesV ibVmid ibAddr raw 0 raw.Length true) then
                         6, false, true
                     else
                         let ibDws = Array.zeroCreate<uint32> ibSizeDw
                         Buffer.BlockCopy(raw, 0, ibDws, 0, raw.Length)
-                        s.Ib <- Some (ibDws, 0)
+                        s.Ib <- Some (ibDws, 0, ibVmid)
                         6, false, false
         | 5u -> // SDMA_OP_FENCE
             if n < 4 then 0, false, false
             else
-                let ok = writeMcU32 (mcPair (dw 1 &&& 0xFFFFFFFCu) (dw 2)) (dw 3) true
+                let ok = writeMcU32V vmid (mcPair (dw 1 &&& 0xFFFFFFFCu) (dw 2)) (dw 3) true
                 4, false, not ok
         | 6u -> // SDMA_OP_TRAP
             if n < 2 then 0, false, false
             else
                 if sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_CNTL] &&& 1u <> 0u then
                     s.Traps <- s.Traps + 1L
-                    host.RaiseVector 0
+                    let client = if inst = 0 then Navi22Regs.IH_CLIENTID_SDMA0 else Navi22Regs.IH_CLIENTID_SDMA1
+                    let src = if inst = 0 then Navi22Regs.SDMA0_5_0_SRCID_SDMA_TRAP else Navi22Regs.SDMA1_5_0_SRCID_SDMA_TRAP
+                    notifyIrq client src 0 vmid (dw 1) 0u 0u 0u
                 2, false, false
         | 8u -> // SDMA_OP_POLL_REGMEM
             if n < 6 then 0, false, false
@@ -920,7 +1151,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let memPoll = h &&& 0x80000000u <> 0u
                 let refv, mask = dw 3, dw 4
                 if memPoll then
-                    match readMcU32 (mcPair (dw 1 &&& 0xFFFFFFFCu) (dw 2)) true with
+                    match readMcU32V vmid (mcPair (dw 1 &&& 0xFFFFFFFCu) (dw 2)) true with
                     | Some v -> if Cmp.test func (v &&& mask) (refv &&& mask) then 6, false, false else 0, true, false
                     | None -> 6, false, true
                 else
@@ -943,7 +1174,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     let mutable ok = true
                     while ok && pos < count do
                         let chunk = min sdmaCopyBuf.Length (count - pos)
-                        ok <- writeMcBytes (dst + uint64 pos) sdmaCopyBuf 0 chunk true
+                        ok <- writeMcBytesV vmid (dst + uint64 pos) sdmaCopyBuf 0 chunk true
                         pos <- pos + chunk
                     5, false, not ok
         | _ ->
@@ -953,21 +1184,21 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         let s = sdmaState.[inst]
         match s.Ib with
         | None -> false, false
-        | Some (ibDws, startIp) ->
+        | Some (ibDws, startIp, ibVmid) ->
             let mutable ip = startIp
             let mutable ibBlocked = false
             let mutable ibFaulted = false
             let mutable steps = 0
             while not ibBlocked && not ibFaulted && ip < ibDws.Length && steps < 4096 do
                 steps <- steps + 1
-                let consumed, b, f = execSdmaPacket inst true ibDws ip (ibDws.Length - ip)
+                let consumed, b, f = execSdmaPacket inst true ibVmid ibDws ip (ibDws.Length - ip)
                 if consumed = 0 then
                     if b then ibBlocked <- true else ip <- ibDws.Length
                 else
                     ip <- ip + consumed
                     s.Executed <- s.Executed + 1L
                     if f then ibFaulted <- true
-            if ibBlocked then s.Ib <- Some (ibDws, ip) else s.Ib <- None
+            if ibBlocked then s.Ib <- Some (ibDws, ip, ibVmid) else s.Ib <- None
             ibBlocked, ibFaulted
     let runSdma (inst: int) =
         if enableMailboxStubs && inst >= 0 && inst < 2 then
@@ -975,14 +1206,11 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             let cntl = sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_CNTL]
             let rbEnabled = cntl &&& 1u <> 0u
             let halted = sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_F32_CNTL] &&& 1u <> 0u
-            let rbVmid = int ((cntl >>> 24) &&& 0xFu)
+            let rbVmid = sdmaRbVmid inst
             let rbSize = sdmaRbSize inst
             if rbEnabled && not halted && rbSize >= 64UL then
                 if not sdmaUcodeLoaded.[inst] then
                     report ($"SDMA{inst} ring kicked without firmware")
-                elif rbVmid <> 0 then
-                    report ($"SDMA{inst} non-zero RB_VMID {rbVmid}")
-                    s.Faulted <- true
                 else
                     let ibBlocked, ibFaulted = runSdmaIb inst
                     if ibBlocked || ibFaulted then
@@ -1000,8 +1228,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let raw = Array.zeroCreate<byte> (availDw * 4)
                             let firstDw = min availDw (int ((rbSize - rMod) / 4UL))
                             let ok =
-                                readMcBytes (rbBase + rMod) raw 0 (firstDw * 4) true &&
-                                (availDw <= firstDw || readMcBytes rbBase raw (firstDw * 4) ((availDw - firstDw) * 4) true)
+                                readMcBytesV rbVmid (rbBase + rMod) raw 0 (firstDw * 4) true &&
+                                (availDw <= firstDw || readMcBytesV rbVmid rbBase raw (firstDw * 4) ((availDw - firstDw) * 4) true)
                             if not ok then
                                 s.Faulted <- true
                             else
@@ -1013,7 +1241,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                 let mutable steps = 0
                                 while not blocked && not faulted && p < dws.Length && steps < 4096 do
                                     steps <- steps + 1
-                                    let consumed, b, f = execSdmaPacket inst false dws p (dws.Length - p)
+                                    let consumed, b, f = execSdmaPacket inst false rbVmid dws p (dws.Length - p)
                                     if consumed = 0 then
                                         if b then blocked <- true else p <- dws.Length
                                     else
@@ -1027,9 +1255,166 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                 s.Blocked <- blocked
                                 s.Faulted <- faulted
                                 s.Rptr <- (rMod + uint64 (p * 4)) % rbSize
-                                sdmaWriteRptr inst
+                                sdmaWriteRptr inst rbVmid
                         else
                             s.Blocked <- false
+    // Minimal GC 10.3.2 GFX10 ring 0 / CP stub (gfx_v10_0.c, nvd.h).
+    let cpRbSizeDw () =
+        2UL <<< int (cpRegs.[gcReg Navi22Regs.CP_RB0_CNTL] &&& 0x3Fu)
+    let cpWriteRptr () =
+        let rp = uint32 cpRptr
+        cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR] <- rp
+        if (cpRegs.[gcReg Navi22Regs.CP_RB0_CNTL] &&& (1u <<< 27)) = 0u then
+            let wb =
+                mcPair (cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR_ADDR] &&& 0xFFFFFFFCu)
+                       cpRegs.[gcReg Navi22Regs.CP_RB0_RPTR_ADDR_HI]
+            if wb <> 0UL then writeMcU32V 0 wb rp true |> ignore
+    let rec execCpBuf (vmid: int) (ibDepth: int) (dws: uint32[]) (startIp: int) (lenDw: int) : int * bool =
+        let mutable ip = startIp
+        let mutable faulted = false
+        let mutable steps = 0
+        let limit = min dws.Length (startIp + lenDw)
+        while not faulted && ip < limit && steps < 4096 do
+            steps <- steps + 1
+            let h = dws.[ip]
+            let pktType = h >>> 30
+            if pktType = 2u then
+                // Type-2 filler NOP (1 dword).
+                ip <- ip + 1
+                cpExecuted <- cpExecuted + 1L
+            elif pktType = 3u then
+                let cnt = int ((h >>> 16) &&& 0x3FFFu)
+                let op = (h >>> 8) &&& 0xFFu
+                let pktLen = cnt + 2
+                if ip + pktLen > limit then
+                    // Incomplete packet at end of current buffer.
+                    steps <- 4096
+                else
+                    let dw i = dws.[ip + i]
+                    let mutable consumed = true
+                    match op with
+                    | o when o = Navi22Regs.PACKET3_NOP -> ()
+                    | o when o = Navi22Regs.PACKET3_SET_UCONFIG_REG ->
+                        if cnt >= 1 then
+                            let regBase = Navi22Regs.PACKET3_SET_UCONFIG_REG_START + int (dw 1 &&& 0xFFFFu)
+                            for i in 0 .. cnt - 1 do
+                                uconfigRegs.[regBase + i] <- dw (2 + i)
+                        else
+                            report "GFX10 SET_UCONFIG_REG too short"
+                            faulted <- true
+                    | o when o = Navi22Regs.PACKET3_WRITE_DATA ->
+                        if cnt < 3 then
+                            report "GFX10 WRITE_DATA too short"
+                            faulted <- true
+                        else
+                            let ctl = dw 1
+                            let dst = (ctl >>> 8) &&& 0xFu
+                            let oneAddr = ctl &&& (1u <<< 16) <> 0u
+                            let dataCount = cnt - 2
+                            match dst with
+                            | 0u ->
+                                let reg = int (dw 2 &&& 0x3FFFFu)
+                                for i in 0 .. dataCount - 1 do
+                                    let target = if oneAddr then reg else reg + i
+                                    writeRegByByteOff (uint64 target * 4UL) (dw (4 + i))
+                            | 1u | 2u | 5u | 8u ->
+                                let addr = mcPair (dw 2 &&& 0xFFFFFFFCu) (dw 3)
+                                if oneAddr then
+                                    let mutable i = 0
+                                    while not faulted && i < dataCount do
+                                        if not (writeMcU32V vmid addr (dw (4 + i)) true) then faulted <- true
+                                        i <- i + 1
+                                else
+                                    let b = Array.zeroCreate<byte> (dataCount * 4)
+                                    Buffer.BlockCopy(dws, (ip + 4) * 4, b, 0, b.Length)
+                                    if not (writeMcBytesV vmid addr b 0 b.Length true) then faulted <- true
+                            | d ->
+                                report ($"GFX10 WRITE_DATA DST_SEL {d}")
+                                faulted <- true
+                    | o when o = Navi22Regs.PACKET3_RELEASE_MEM ->
+                        if pktLen < 7 then
+                            report "GFX10 RELEASE_MEM too short"
+                            faulted <- true
+                        else
+                            let sel2 = dw 2
+                            let dataSel = (sel2 >>> 29) &&& 7u
+                            let intSel = (sel2 >>> 24) &&& 7u
+                            let addr = mcPair (dw 3 &&& 0xFFFFFFFCu) (dw 4)
+                            let wrOk =
+                                match dataSel with
+                                | 1u -> writeMcU32V vmid addr (dw 5) true
+                                | 2u -> writeMcU64V vmid addr (mcPair (dw 5) (dw 6)) true
+                                | 3u ->
+                                    ihTimestamp <- ihTimestamp + 1UL
+                                    writeMcU64V vmid addr ihTimestamp true
+                                | _ -> true
+                            if not wrOk then faulted <- true
+                            elif intSel <> 0u && (cpRegs.[gcReg Navi22Regs.CP_INT_CNTL_RING0] &&& (1u <<< 26)) <> 0u then
+                                cpEops <- cpEops + 1L
+                                notifyIrq Navi22Regs.IH_CLIENTID_GRBM_CP Navi22Regs.GFX_10_1_SRCID_CP_EOP_INTERRUPT
+                                    0 vmid (dw 5) 0u 0u 0u
+                    | o when o = Navi22Regs.PACKET3_INDIRECT_BUFFER || o = Navi22Regs.PACKET3_INDIRECT_BUFFER_CONST ->
+                        if pktLen <> 4 then
+                            report ($"GFX10 INDIRECT_BUFFER length {pktLen}")
+                            faulted <- true
+                        elif ibDepth >= 4 then
+                            report "GFX10 INDIRECT_BUFFER nesting depth exceeded"
+                            faulted <- true
+                        else
+                            let ibAddr = mcPair (dw 1 &&& 0xFFFFFFFCu) (dw 2 &&& 0xFFFFu)
+                            let ibSizeDw = int (dw 3 &&& 0xFFFFFu)
+                            let ibVmid = int ((dw 3 >>> 24) &&& 0xFu)
+                            if ibSizeDw > 0 then
+                                let raw = Array.zeroCreate<byte> (ibSizeDw * 4)
+                                if not (readMcBytesV ibVmid ibAddr raw 0 raw.Length true) then
+                                    faulted <- true
+                                else
+                                    let ibDws = Array.zeroCreate<uint32> ibSizeDw
+                                    Buffer.BlockCopy(raw, 0, ibDws, 0, raw.Length)
+                                    let _, ibF = execCpBuf ibVmid (ibDepth + 1) ibDws 0 ibSizeDw
+                                    if ibF then faulted <- true
+                    | o ->
+                        report ($"GFX10 PM4 opcode 0x{o:x2}")
+                        faulted <- true
+                        consumed <- true
+                        notifyIrq Navi22Regs.IH_CLIENTID_GRBM_CP Navi22Regs.GFX_10_1_SRCID_CP_BAD_OPCODE_ERROR
+                            0 vmid o 0u 0u 0u
+                    if consumed then
+                        ip <- ip + pktLen
+                        cpExecuted <- cpExecuted + 1L
+            else
+                report ($"GFX10 PM4 header type {pktType} (0x{h:x8})")
+                faulted <- true
+        ip - startIp, faulted
+    let runCp () =
+        if enableMailboxStubs then
+            let active = cpRegs.[gcReg Navi22Regs.CP_RB_ACTIVE] &&& 1u <> 0u
+            let haltMask = (1u <<< 24) ||| (1u <<< 26) ||| (1u <<< 28)
+            let halted = (cpRegs.[gcReg Navi22Regs.CP_ME_CNTL] &&& haltMask) <> 0u
+            let sizeDw = cpRbSizeDw ()
+            if active && not halted && sizeDw >= 16UL then
+                let rMod = cpRptr % sizeDw
+                let wMod = cpWptr % sizeDw
+                let availDw = int ((wMod + sizeDw - rMod) % sizeDw)
+                if availDw > 0 then
+                    let rbVmid = int (cpRegs.[gcReg Navi22Regs.CP_RB_VMID] &&& 0xFu)
+                    let rbBase =
+                        (uint64 cpRegs.[gcReg Navi22Regs.CP_RB0_BASE] <<< 8) |||
+                        (uint64 cpRegs.[gcReg Navi22Regs.CP_RB0_BASE_HI] <<< 40)
+                    let raw = Array.zeroCreate<byte> (availDw * 4)
+                    let firstDw = min availDw (int (sizeDw - rMod))
+                    let ok =
+                        readMcBytesV rbVmid (rbBase + rMod * 4UL) raw 0 (firstDw * 4) true &&
+                        (availDw <= firstDw || readMcBytesV rbVmid rbBase raw (firstDw * 4) ((availDw - firstDw) * 4) true)
+                    if not ok then
+                        cpFaulted <- true
+                    else
+                        let dws = Array.zeroCreate<uint32> availDw
+                        Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
+                        let consumed, faulted = execCpBuf rbVmid 0 dws 0 availDw
+                        cpFaulted <- faulted
+                        cpRptr <- (rMod + uint64 consumed) % sizeDw
+                        cpWriteRptr ()
     let readRom () =
         // ROM_INDEX is a 24-bit byte address. Unpopulated flash bytes read
         // as erased (0xff); reads advance the dword stream without writing it.
@@ -1056,10 +1441,26 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let l2StatusReg = gcReg Navi22Regs.GCVM_L2_STATUS
     let sdma0UcodeData = gcReg1 Navi22Regs.SDMA0_UCODE_DATA
     let sdma1UcodeData = gcReg1 Navi22Regs.SDMA1_UCODE_DATA
+    let ihRbCntlReg = ossReg Navi22Regs.IH_RB_CNTL
+    let ihRbWptrReg = ossReg Navi22Regs.IH_RB_WPTR
+    let ihRbRptrReg = ossReg Navi22Regs.IH_RB_RPTR
+    let ihDbRptrReg = ossReg Navi22Regs.IH_DOORBELL_RPTR
+    let cpRbBaseReg = gcReg Navi22Regs.CP_RB0_BASE
+    let cpRbCntlReg = gcReg Navi22Regs.CP_RB0_CNTL
+    let cpRbWptrReg = gcReg Navi22Regs.CP_RB0_WPTR
+    let cpRbWptrHiReg = gcReg Navi22Regs.CP_RB0_WPTR_HI
+    let cpRbRptrReg = gcReg Navi22Regs.CP_RB0_RPTR
+    let cpMeCntlReg = gcReg Navi22Regs.CP_ME_CNTL
+    let cpRbActiveReg = gcReg Navi22Regs.CP_RB_ACTIVE
+    let cpDbCntlReg = gcReg Navi22Regs.CP_RB_DOORBELL_CONTROL
+    let grbmStatusReg = gcReg Navi22Regs.GRBM_STATUS
+    let cpStatReg = gcReg Navi22Regs.CP_STAT
     do
         pci.Reset()
         initGfxRegs ()
         initSdmaRegs ()
+        initIhRegs ()
+        initCpRegs ()
         initMailboxStubs ()
     /// Keep the default 3-arg constructor cold for discovery/aperture/rom tests.
     new(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>) =
@@ -1092,12 +1493,32 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     member _.SdmaWptr(inst: int) = if inst >= 0 && inst < 2 then sdmaState.[inst].Wptr else 0UL
     member _.SdmaBlocked(inst: int) = inst >= 0 && inst < 2 && sdmaState.[inst].Blocked
     member _.SdmaFaulted(inst: int) = inst >= 0 && inst < 2 && sdmaState.[inst].Faulted
+    member _.IhPosted = ihPosted
+    member _.IhDropped = ihDropped
+    member _.IhOverflow = ihOverflow
+    member _.IhRptr = ihRptr ()
+    member _.IhWptr = ihWptrReg ()
+    member _.IhEnabled = ihEnabled ()
+    member _.CpExecuted = cpExecuted
+    member _.CpEops = cpEops
+    member _.CpRptr = cpRptr
+    member _.CpWptr = cpWptr
+    member _.CpFaulted = cpFaulted
+    member _.ReadUconfigReg(reg: int) =
+        let mutable v = 0u
+        if uconfigRegs.TryGetValue(reg, &v) then v else 0u
     /// Poll SDMA v5.2 instance again (e.g., after a POLL_REGMEM condition changes).
     member _.PollSdma(inst: int) = runSdma inst
+    /// Poll GFX10 ring 0 / CP again.
+    member _.PollCp() = runCp ()
     /// Translate an MC address in VMID 0 using GFXHUB v2.1 FB/AGP apertures,
     /// flat GART (PAGE_TABLE_DEPTH = 0), or multi-level (up to 4-level) walk.
     member _.TranslateVmid0(mcAddr: uint64) : uint64 option =
-        translateVmid0 mcAddr false true
+        translateVmid 0 mcAddr false true
+    /// Translate an MC address in any VMID 0..15 using GFXHUB v2.1 context tables.
+    /// Non-zero VMIDs never alias to physical VRAM identity or AGP aperture.
+    member _.TranslateVmid(vmid: int, mcAddr: uint64, write: bool) : uint64 option =
+        translateVmid vmid mcAddr write true
     member _.AttachMemory(mem: INavi22Memory) =
         if mem.Size <> vramSize then invalidArg "mem" "incorrect Navi 22 local memory size"
         vram <- Some mem
@@ -1109,7 +1530,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     member _.Passed = false
     member _.Summary() =
         if enableMailboxStubs then
-            "navi22: VRAM discovery, SMUIO ROM, GFXHUB v2.1, PSP v11 GPCOM ring, SMU v11 mailbox, SDMA v5.2 packet/doorbell engine"
+            "navi22: VRAM discovery, SMUIO ROM, GFXHUB v2.1 (VMID 0..15), IH v5.0, PSP v11 GPCOM ring, SMU v11 mailbox, SDMA v5.2, GFX10 CP stub"
         else
             "navi22: VRAM discovery and SMUIO ROM transport; GPU engines not implemented"
     member _.Reset() =
@@ -1122,6 +1543,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         Array.Clear(biosScratch, 0, biosScratch.Length)
         initGfxRegs ()
         initSdmaRegs ()
+        initIhRegs ()
+        initCpRegs ()
         initMailboxStubs ()
         publish ()
     member _.ConfigRead(off, len) = pci.Read(off, len)
@@ -1171,8 +1594,14 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let s = sdmaState.[1]
                 let idle = s.Ib.IsNone && not s.Blocked && s.Rptr = (s.Wptr % max 4UL (sdmaRbSize 1))
                 read (if idle then 1u else 0u)
+            elif off = ihRbWptrReg then read (ihWptrReg ())
+            elif off = cpRbRptrReg then read (uint32 cpRptr)
+            elif off = grbmStatusReg || off = cpStatReg then read 0u
             elif gfxRegs.TryGetValue(off, &v) then read v
             elif sdmaRegs.TryGetValue(off, &v) then read v
+            elif ihRegs.TryGetValue(off, &v) then read v
+            elif cpRegs.TryGetValue(off, &v) then read v
+            elif uconfigRegs.TryGetValue(int (off >>> 2), &v) then read v
             elif off = 4UL && mmIndex &&& 0x80000000u <> 0u then
                 let pos = (uint64 mmIndexHi <<< 31) ||| uint64 (mmIndex &&& 0x7fffffffu)
                 match vram with
@@ -1182,19 +1611,41 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             else report ($"BAR{bar} read 0x{off:x}")
         else report ($"BAR{bar} read 0x{off:x}")
     member _.BarWrite(bar: int, off: uint64, buf: byte[], len: int) =
-        if bar = 2 && enableMailboxStubs && len = 8 && off &&& 3UL = 0UL then
+        if bar = 2 && enableMailboxStubs && (len = 4 || len = 8) && off &&& 3UL = 0UL then
             let dwIndex = uint32 (off >>> 2)
             let mutable matched = false
-            for inst in 0 .. 1 do
-                let db = sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_DOORBELL]
-                let dbOff = (sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET] >>> 2) &&& 0x3FFFFFFu
-                if not matched && db &&& (1u <<< 28) <> 0u && dbOff = dwIndex then
+            // IH v5.0 RPTR doorbell (WDOORBELL32 in navi10_ih.c; accept 4- or 8-byte write).
+            let ihDb = ihRegs.[ihDbRptrReg]
+            if (ihDb &&& (1u <<< 28)) <> 0u && (ihDb &&& 0x03FFFFFFu) = dwIndex then
+                matched <- true
+                let newRptr = BitConverter.ToUInt32(buf, 0)
+                ihRegs.[ihRbRptrReg] <- newRptr
+                // RPTR_REARM (bit 21): re-raise vector 0 if unread entries remain.
+                if ihEnabled () && (ihCntl () &&& (1u <<< 21)) <> 0u && (newRptr &&& 0x3FFFCu) <> ihWptr then
+                    host.RaiseVector 0
+            // GFX10 CP ring 0 doorbell (WDOORBELL64 in gfx_v10_0.c).
+            if not matched && len = 8 then
+                let cpDb = cpRegs.[cpDbCntlReg]
+                let cpDbOff = (cpDb >>> 2) &&& 0x03FFFFFFu
+                if (cpDb &&& (1u <<< 30)) <> 0u && cpDbOff = dwIndex then
                     matched <- true
                     let wptr = BitConverter.ToUInt64(buf, 0)
-                    sdmaState.[inst].Wptr <- wptr
-                    sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR] <- uint32 wptr
-                    sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_HI] <- uint32 (wptr >>> 32)
-                    runSdma inst
+                    cpWptr <- wptr
+                    cpRegs.[cpRbWptrReg] <- uint32 wptr
+                    cpRegs.[cpRbWptrHiReg] <- uint32 (wptr >>> 32)
+                    runCp ()
+            // SDMA v5.2 ring 0/1 doorbells.
+            if not matched && len = 8 then
+                for inst in 0 .. 1 do
+                    let db = sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_DOORBELL]
+                    let dbOff = (sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_DOORBELL_OFFSET] >>> 2) &&& 0x3FFFFFFu
+                    if not matched && db &&& (1u <<< 28) <> 0u && dbOff = dwIndex then
+                        matched <- true
+                        let wptr = BitConverter.ToUInt64(buf, 0)
+                        sdmaState.[inst].Wptr <- wptr
+                        sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR] <- uint32 wptr
+                        sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_HI] <- uint32 (wptr >>> 32)
+                        runSdma inst
             if not matched then report ($"BAR{bar} write 0x{off:x}")
         elif bar = 5 && len = 4 then
             let value = BitConverter.ToUInt32(buf, 0)
@@ -1259,8 +1710,39 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let eng = int ((off - invReqStart) >>> 2)
                 gfxRegs.[off] <- value
                 gfxRegs.[invAckStart + uint64 eng * 4UL] <- value &&& 0xFFFFu
-            | _ when off = l2StatusReg -> ()
+            | _ when off = l2StatusReg || off = grbmStatusReg || off = cpStatReg -> ()
             | _ when gfxRegs.ContainsKey off -> gfxRegs.[off] <- value
+            | _ when ihRegs.ContainsKey off ->
+                if off = ihRbCntlReg then
+                    if value &&& 0x80000000u <> 0u then
+                        ihOverflow <- false
+                        ihRegs.[ihRbWptrReg] <- ihWptrReg ()
+                    ihRegs.[off] <- value
+                elif off = ihRbWptrReg then
+                    ihWptr <- value &&& 0x3FFFCu
+                    ihOverflow <- false
+                    ihRegs.[off] <- ihWptrReg ()
+                elif off = ihRbRptrReg then
+                    ihRegs.[off] <- value
+                    if ihEnabled () && (ihCntl () &&& (1u <<< 21)) <> 0u && (value &&& 0x3FFFCu) <> ihWptr then
+                        host.RaiseVector 0
+                else
+                    ihRegs.[off] <- value
+            | _ when cpRegs.ContainsKey off ->
+                cpRegs.[off] <- value
+                if enableMailboxStubs then
+                    if off = cpRbBaseReg then
+                        cpRptr <- 0UL
+                        cpFaulted <- false
+                    elif off = cpRbWptrReg then
+                        cpWptr <- (cpWptr &&& 0xFFFFFFFF00000000UL) ||| uint64 value
+                        runCp ()
+                    elif off = cpRbWptrHiReg then
+                        cpWptr <- (cpWptr &&& 0xFFFFFFFFUL) ||| (uint64 value <<< 32)
+                    elif off = cpMeCntlReg && (value &&& ((1u <<< 24) ||| (1u <<< 26) ||| (1u <<< 28))) = 0u then
+                        runCp ()
+                    elif off = cpRbActiveReg && value &&& 1u <> 0u then
+                        runCp ()
             | _ when sdmaRegs.ContainsKey off ->
                 sdmaRegs.[off] <- value
                 if off = sdma0UcodeData then sdmaUcodeLoaded.[0] <- true
