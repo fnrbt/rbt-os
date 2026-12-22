@@ -67,14 +67,7 @@ let mdPcode (cmd: int) (data: int) =
 // until the reply has READY_FOR_CHANGE (bit 0), up to 3 ms (as
 // intel_pcode_request).
 let mdPcodeCdclkPrepare () =
-    let mutable ok = 0
-    let mutable tries = 0
-    while ok = 0 && tries < 30 do
-        let r = mdPcode 7 3
-        if r >= 0 && (r &&& 1) = 1 then ok <- 1
-        else delayUs 100
-        tries <- tries + 1
-    ok
+    if IntelScanout.sklCdclkPrepare mdPcode delayUs then 1 else 0
 
 // ----------------------------------------------------------------------------
 // Power wells.  HSW_PWR_WELL_CTL2 (driver copy): request = bit 2i+1,
@@ -241,7 +234,7 @@ let mdCd2x (vco: int) (cdclk: int) =
 
 let mdCdclkCtl (vco: int) (cdclk: int) =
     if mdHas featSklCdclk = 1 then
-        ((mdCdclkRatio cdclk) <<< 26) ||| ((cdclk - 1000) / 500)
+        IntelScanout.sklCdclkCtlVal IntelScanout.sklCdclkVco8100 cdclk
     else
         let cd2x = if mdHas featCdclkSquash = 1 then 0 else mdCd2x vco cdclk
         (7 <<< 19) ||| (cd2x <<< 22) ||| ((cdclk - 1000) / 500)
@@ -333,8 +326,8 @@ let mdReadCdclk () =
     if mdHas featSklCdclk = 1 then
         if (intelRd (0x6C060 * 1<regoff>)) &&& 1 <> 0 then
             let sel = ((intelRd (mdRegCdclkCtl * 1<regoff>)) >>> 26) &&& 3
-            mdCdclkVco <- 8100000
-            mdCdclk <- if sel = 0 then 337500 elif sel = 1 then 450000 elif sel = 2 then 540000 else 675000
+            mdCdclkVco <- IntelScanout.sklCdclkVco8100
+            mdCdclk <- IntelScanout.sklCdclkFromSel mdCdclkVco sel
         else
             mdCdclkVco <- 0
             mdCdclk <- 0

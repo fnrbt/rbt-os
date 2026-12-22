@@ -203,7 +203,9 @@ let mdTglHInfo = mdTglInfo "TGL-H" mdTransTglDpHbr2
 // TRANS_CLK_SEL uses bits 31:29 = (port + 1) << 29 = ((port + 1) * 2) << 28;
 // GMBUS pins: DPB=5, DPC=4, DPD=6.
 [<Immutable>]
-let mdSklCdclk24 : int[] = [| 337500; 0; 450000; 1; 540000; 2; 675000; 3 |]
+// CDCLK_CTL bits 27:26 per Linux v7.0 intel_display_regs.h:
+// 0=450 MHz, 1=540 MHz, 2=337.5 MHz, 3=675 MHz (8.1 GHz VCO).
+let mdSklCdclk24 : int[] = [| 337500; 2; 450000; 0; 540000; 1; 675000; 3 |]
 
 let mdSklPort (port: int) (sdeBit: int) (pin: int) (transClk: int) =
     { Port = port; Phy = port; PhyType = phyCombo; Tc = -1; SdeBit = sdeBit
@@ -225,7 +227,7 @@ let mdSklInfo =
       PllCount = 4; DpclkaHiPhy = 99; DpclkaMod = 99
       TransDpHbr = mdTransTglDpHbr; TransDpHbr2 = mdTransTglDpHbr; TransHdmi = mdTransHdmi
       PipeChicken = 0
-      Feat = featSklDpll ||| featSklDdb ||| featSklCdclk }
+      Feat = featSklDpll ||| featSklDdb ||| featSklCdclk ||| featSklBufTrans }
 
 let mdPlatforms : DispInfo[] = [| mdAdlsInfo; mdAdlpInfo; mdDg2Info; mdTglUyInfo; mdTglHInfo; mdSklInfo |]
 
@@ -266,6 +268,7 @@ let mdPlatformOf (did: int) =
 
 let mdInfoInit (did: int) =
     mdPlatIdx <- mdPlatformOf did
+    mdSklSku <- if mdIsSklId did = 1 then IntelScanout.sklSkuOf did else 0
     putS "[MODESET] display: "
     putS (mdI ()).Name
     putS " (display "

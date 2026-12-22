@@ -423,6 +423,7 @@ let sklWrpllGetFreq cfgcr1 cfgcr2 =
 // (Intel SKL PRM Vol 12, Linux i915 skl_watermark.c).
 let sklDdbSize = 892
 let sklCursorBlocks = 8
+let sklDdbAlign = 4
 
 let sklDdbAlloc pipe activeMask w0 w1 w2 =
     let mask = activeMask &&& 7
@@ -448,9 +449,395 @@ let sklDdbAlloc pipe activeMask w0 w1 w2 =
                 let endBlk = int (int64 sklDdbSize * int64 (prefix + w) / int64 total)
                 struct (startBlk, endBlk)
 
+// Multi-pipe 892-block DDB partitioner with 4-block alignment and reserved
+// 8-block cursor range per active pipe (1/2/3 pipes, any subset mask 1..7).
+// Reserves 12 blocks (4 plane + 8 cursor) per active pipe and splits the
+// remaining 4-block units proportionally with largest-remainder fairness
+// (ties broken toward higher pipe index, e.g. 2 equal pipes -> 444/448,
+// 3 equal pipes -> 296/296/300). Returns struct (planeStart, planeEnd,
+// curStart, curEnd) with exclusive end bounds, or all zeros on invalid input.
+let sklDdbPartition pipe activeMask w0 w1 w2 =
+    let mask = activeMask &&& 7
+    if pipe < 0 || pipe > 2 || (mask &&& (1 <<< pipe)) = 0 then struct (0, 0, 0, 0)
+    else
+        let aOn0 = (mask &&& 1) <> 0
+        let aOn1 = (mask &&& 2) <> 0
+        let aOn2 = (mask &&& 4) <> 0
+        if (aOn0 && w0 <= 0) || (aOn1 && w1 <= 0) || (aOn2 && w2 <= 0) then struct (0, 0, 0, 0)
+        else
+            let cnt = (if aOn0 then 1 else 0) + (if aOn1 then 1 else 0) + (if aOn2 then 1 else 0)
+            let totalW =
+                (if aOn0 then int64 w0 else 0L) +
+                (if aOn1 then int64 w1 else 0L) +
+                (if aOn2 then int64 w2 else 0L)
+            let minUnits = (sklCursorBlocks + sklDdbAlign) / sklDdbAlign
+            let totalUnits = sklDdbSize / sklDdbAlign
+            let extra = totalUnits - cnt * minUnits
+            if cnt = 0 || totalW <= 0L || extra < 0 then struct (0, 0, 0, 0)
+            else
+                let mutable u0 = 0
+                let mutable u1 = 0
+                let mutable u2 = 0
+                let mutable r0 = -1L
+                let mutable r1 = -1L
+                let mutable r2 = -1L
+                if aOn0 then
+                    let num = int64 extra * int64 w0
+                    u0 <- minUnits + int (num / totalW)
+                    r0 <- num % totalW
+                if aOn1 then
+                    let num = int64 extra * int64 w1
+                    u1 <- minUnits + int (num / totalW)
+                    r1 <- num % totalW
+                if aOn2 then
+                    let num = int64 extra * int64 w2
+                    u2 <- minUnits + int (num / totalW)
+                    r2 <- num % totalW
+                let mutable left = totalUnits - (u0 + u1 + u2)
+                while left > 0 do
+                    let mutable bestQ = -1
+                    let mutable bestR = -1L
+                    if aOn0 && r0 >= bestR then bestR <- r0; bestQ <- 0
+                    if aOn1 && r1 >= bestR then bestR <- r1; bestQ <- 1
+                    if aOn2 && r2 >= bestR then bestR <- r2; bestQ <- 2
+                    if bestQ = 0 then u0 <- u0 + 1; r0 <- -1L
+                    elif bestQ = 1 then u1 <- u1 + 1; r1 <- -1L
+                    elif bestQ = 2 then u2 <- u2 + 1; r2 <- -1L
+                    left <- left - 1
+                let prefixUnits =
+                    (if pipe > 0 then u0 else 0) + (if pipe > 1 then u1 else 0)
+                let myUnits = if pipe = 0 then u0 elif pipe = 1 then u1 else u2
+                let pipeStart = prefixUnits * sklDdbAlign
+                let pipeEnd = (prefixUnits + myUnits) * sklDdbAlign
+                let curStart = pipeEnd - sklCursorBlocks
+                struct (pipeStart, curStart, curStart, pipeEnd)
+
+let sklDdbPipeRange pipe activeMask w0 w1 w2 =
+    let struct (ps, _, _, ce) = sklDdbPartition pipe activeMask w0 w1 w2
+    struct (ps, ce)
+
 let sklBufCfg startBlk endExcl =
     if startBlk < 0 || endExcl <= startBlk || endExcl > sklDdbSize then -1
     else startBlk ||| ((endExcl - 1) <<< 16)
+
+// SKL/KBL CDCLK validation and SKL_PCODE_CDCLK_CONTROL (0x7) handshake
+// (Linux v7.0 i915_reg.h, intel_display_regs.h, intel_cdclk.c).
+// CDCLK_CTL bits 27:26: 0=450/432, 1=540, 2=337.5/308.571, 3=675/617.143.
+let sklPcodeCdclkControl = 0x7
+let sklCdclkPrepareForChange = 0x3
+let sklCdclkReadyForChange = 0x1
+let sklCdclkVco8100 = 8100000
+let sklCdclkVco8640 = 8640000
+
+let sklValidCdclkVco vco cdclk =
+    if vco = sklCdclkVco8100 then
+        cdclk = 337500 || cdclk = 450000 || cdclk = 540000 || cdclk = 675000
+    elif vco = sklCdclkVco8640 then
+        cdclk = 308571 || cdclk = 432000 || cdclk = 540000 || cdclk = 617143
+    else false
+
+// SKL 8.1 GHz VCO (WA#1183 disallows 8.64 GHz VCO on SKL itself).
+let sklValidCdclk cdclk = sklValidCdclkVco sklCdclkVco8100 cdclk
+
+let sklCdclkFreqSel vco cdclk =
+    if vco = sklCdclkVco8100 then
+        match cdclk with
+        | 450000 -> 0
+        | 540000 -> 1
+        | 337500 -> 2
+        | 675000 -> 3
+        | _ -> -1
+    elif vco = sklCdclkVco8640 then
+        match cdclk with
+        | 432000 -> 0
+        | 540000 -> 1
+        | 308571 -> 2
+        | 617143 -> 3
+        | _ -> -1
+    else -1
+
+let sklCdclkFromSel vco sel =
+    if vco = sklCdclkVco8100 then
+        match sel with
+        | 0 -> 450000
+        | 1 -> 540000
+        | 2 -> 337500
+        | 3 -> 675000
+        | _ -> 0
+    elif vco = sklCdclkVco8640 then
+        match sel with
+        | 0 -> 432000
+        | 1 -> 540000
+        | 2 -> 308571
+        | 3 -> 617143
+        | _ -> 0
+    else 0
+
+let sklCdclkDecimal cdclk =
+    if cdclk < 1000 then -1
+    else (cdclk - 1000 + 250) / 500
+
+let sklCdclkCtlVal vco cdclk =
+    let sel = sklCdclkFreqSel vco cdclk
+    let dec = sklCdclkDecimal cdclk
+    if sel < 0 || dec < 0 || dec > 0x7FF then -1
+    else (sel <<< 26) ||| dec
+
+let sklCdclkVoltageLevel cdclk =
+    if not (sklValidCdclk cdclk) then -1
+    elif cdclk > 540000 then 3
+    elif cdclk > 450000 then 2
+    elif cdclk > 337500 then 1
+    else 0
+
+let sklCdclkPrepare (pcode: int -> int -> int) (delay: int -> unit) =
+    let mutable ok = false
+    let mutable tries = 0
+    while not ok && tries < 30 do
+        let r = pcode sklPcodeCdclkControl sklCdclkPrepareForChange
+        if r >= 0 && (r &&& sklCdclkReadyForChange) = sklCdclkReadyForChange then
+            ok <- true
+        else
+            delay 100
+        tries <- tries + 1
+    ok
+
+let sklCdclkFinish targetCdclk (pcode: int -> int -> int) =
+    let volt = sklCdclkVoltageLevel targetCdclk
+    if volt < 0 then struct (false, -1)
+    else
+        let ack = pcode sklPcodeCdclkControl volt
+        if ack < 0 then struct (false, -1)
+        else struct (true, volt)
+
+let sklCdclkControl targetCdclk (pcode: int -> int -> int) (delay: int -> unit) =
+    if not (sklValidCdclk targetCdclk) then struct (false, -1)
+    elif not (sklCdclkPrepare pcode delay) then struct (false, -1)
+    else sklCdclkFinish targetCdclk pcode
+
+// SKL pre-ICL DDI_BUF_TRANS tables and signal-level / iboost programming
+// (Intel SKL PRM Vol 2c/12, Linux v7.0 intel_ddi_buf_trans.c & intel_ddi.c).
+// SKU: 0 = H/S, 1 = U (ULT), 2 = Y (ULX).
+// Kind: 0 = DP, 1 = eDP (1.4 low vswing), 2 = HDMI.
+let sklDispIoCrTxBmuCr0 = 0x6C00C
+let sklDdiBufBalanceLegEnable = 0x80000000
+let sklDdiBufEmpMask = 0x0F000000
+let sklHdmiDefaultEntry = 8
+
+let sklSkuOf did =
+    match did with
+    | 0x1906 | 0x1913 | 0x1916 | 0x1921 | 0x1923 | 0x1926 | 0x1927
+    | 0x5906 | 0x5913 | 0x5916 | 0x5921 | 0x5923 | 0x5926 | 0x5927 -> 1
+    | 0x190E | 0x1915 | 0x191E
+    | 0x590E | 0x5915 | 0x591C | 0x591E | 0x87C0 | 0x87CA -> 2
+    | _ -> 0
+
+let sklDdiBufTransLoReg port idx =
+    if port >= 0 && port <= 4 && idx >= 0 && idx <= 9 then 0x64E00 + port * 0x60 + idx * 8 else -1
+
+let sklDdiBufTransHiReg port idx =
+    if port >= 0 && port <= 4 && idx >= 0 && idx <= 9 then 0x64E00 + port * 0x60 + idx * 8 + 4 else -1
+
+let sklDdiBufCtlReg port =
+    if port >= 0 && port <= 4 then 0x64000 + port * 0x100 else -1
+
+let sklDdiBufTransSelect level = (level &&& 0xF) <<< 24
+let sklBalanceLegShift port = 8 + 3 * port
+let sklBalanceLegMask port = if port >= 0 && port <= 4 then 7 <<< (8 + 3 * port) else 0
+let sklBalanceLegDisable port = if port >= 0 && port <= 4 then 1 <<< (23 + port) else 0
+let sklValidIboost iboost = iboost = 0 || iboost = 1 || iboost = 3 || iboost = 7
+
+// Triples: (trans1, trans2, i_boost) verbatim from Linux v7.0 intel_ddi_buf_trans.c.
+let private sklTransDp : int[] =
+    [| 0x00002016; 0x000000A0; 0x0
+       0x00005012; 0x0000009B; 0x0
+       0x00007011; 0x00000088; 0x0
+       0x80009010; 0x000000C0; 0x1
+       0x00002016; 0x0000009B; 0x0
+       0x00005012; 0x00000088; 0x0
+       0x80007011; 0x000000C0; 0x1
+       0x00002016; 0x000000DF; 0x0
+       0x80005012; 0x000000C0; 0x1 |]
+
+let private sklUTransDp : int[] =
+    [| 0x0000201B; 0x000000A2; 0x0
+       0x00005012; 0x00000088; 0x0
+       0x80007011; 0x000000CD; 0x1
+       0x80009010; 0x000000C0; 0x1
+       0x0000201B; 0x0000009D; 0x0
+       0x80005012; 0x000000C0; 0x1
+       0x80007011; 0x000000C0; 0x1
+       0x00002016; 0x00000088; 0x0
+       0x80005012; 0x000000C0; 0x1 |]
+
+let private sklYTransDp : int[] =
+    [| 0x00000018; 0x000000A2; 0x0
+       0x00005012; 0x00000088; 0x0
+       0x80007011; 0x000000CD; 0x3
+       0x80009010; 0x000000C0; 0x3
+       0x00000018; 0x0000009D; 0x0
+       0x80005012; 0x000000C0; 0x3
+       0x80007011; 0x000000C0; 0x3
+       0x00000018; 0x00000088; 0x0
+       0x80005012; 0x000000C0; 0x3 |]
+
+let private sklTransEdp : int[] =
+    [| 0x00000018; 0x000000A8; 0x0
+       0x00004013; 0x000000A9; 0x0
+       0x00007011; 0x000000A2; 0x0
+       0x00009010; 0x0000009C; 0x0
+       0x00000018; 0x000000A9; 0x0
+       0x00006013; 0x000000A2; 0x0
+       0x00007011; 0x000000A6; 0x0
+       0x00000018; 0x000000AB; 0x0
+       0x00007013; 0x0000009F; 0x0
+       0x00000018; 0x000000DF; 0x0 |]
+
+let private sklUTransEdp : int[] =
+    [| 0x00000018; 0x000000A8; 0x0
+       0x00004013; 0x000000A9; 0x0
+       0x00007011; 0x000000A2; 0x0
+       0x00009010; 0x0000009C; 0x0
+       0x00000018; 0x000000A9; 0x0
+       0x00006013; 0x000000A2; 0x0
+       0x00007011; 0x000000A6; 0x0
+       0x00002016; 0x000000AB; 0x0
+       0x00005013; 0x0000009F; 0x0
+       0x00000018; 0x000000DF; 0x0 |]
+
+let private sklYTransEdp : int[] =
+    [| 0x00000018; 0x000000A8; 0x0
+       0x00004013; 0x000000AB; 0x0
+       0x00007011; 0x000000A4; 0x0
+       0x00009010; 0x000000DF; 0x0
+       0x00000018; 0x000000AA; 0x0
+       0x00006013; 0x000000A4; 0x0
+       0x00007011; 0x0000009D; 0x0
+       0x00000018; 0x000000A0; 0x0
+       0x00006012; 0x000000DF; 0x0
+       0x00000018; 0x0000008A; 0x0 |]
+
+let private sklTransHdmi : int[] =
+    [| 0x00000018; 0x000000AC; 0x0
+       0x00005012; 0x0000009D; 0x0
+       0x00007011; 0x00000088; 0x0
+       0x00000018; 0x000000A1; 0x0
+       0x00000018; 0x00000098; 0x0
+       0x00004013; 0x00000088; 0x0
+       0x80006012; 0x000000CD; 0x1
+       0x00000018; 0x000000DF; 0x0
+       0x80003015; 0x000000CD; 0x1
+       0x80003015; 0x000000C0; 0x1
+       0x80000018; 0x000000C0; 0x1 |]
+
+let private sklYTransHdmi : int[] =
+    [| 0x00000018; 0x000000A1; 0x0
+       0x00005012; 0x000000DF; 0x0
+       0x80007011; 0x000000CB; 0x3
+       0x00000018; 0x000000A4; 0x0
+       0x00000018; 0x0000009D; 0x0
+       0x00004013; 0x00000080; 0x0
+       0x80006013; 0x000000C0; 0x3
+       0x00000018; 0x0000008A; 0x0
+       0x80003015; 0x000000C0; 0x3
+       0x80003015; 0x000000C0; 0x3
+       0x80000018; 0x000000C0; 0x3 |]
+
+let private sklDdiBufTransTable sku kind =
+    if kind = 2 then
+        if sku = 2 then sklYTransHdmi else sklTransHdmi
+    elif kind = 1 then
+        if sku = 2 then sklYTransEdp elif sku = 1 then sklUTransEdp else sklTransEdp
+    else
+        if sku = 2 then sklYTransDp elif sku = 1 then sklUTransDp else sklTransDp
+
+// skl_buf_trans_num_entries: only DDI A (0) and DDI E (4) can select slot 9 for DP/eDP.
+let sklDdiBufTransCount sku kind port =
+    if sku < 0 || sku > 2 || kind < 0 || kind > 2 || port < 0 || port > 4 then 0
+    elif kind = 2 then 11
+    else
+        let raw = (sklDdiBufTransTable sku kind).Length / 3
+        let cap = if port = 0 || port = 4 then 10 else 9
+        if raw < cap then raw else cap
+
+let sklDdiBufTransEntry sku kind port level =
+    let count = sklDdiBufTransCount sku kind port
+    if count = 0 || level < 0 || level >= count then struct (false, 0, 0, 0)
+    else
+        let t = sklDdiBufTransTable sku kind
+        let idx = level * 3
+        struct (true, t.[idx], t.[idx + 1], t.[idx + 2])
+
+// Maps DP (vswing, pre-emphasis) to table entry index, returning -1 if invalid
+// or unsupported by the port's DDI_BUF_TRANS table size.
+let sklDdiBufTransLevel sku kind port vs pe =
+    let count = sklDdiBufTransCount sku kind port
+    if count = 0 || kind = 2 || vs < 0 || vs > 3 || pe < 0 || pe > 3 || vs + pe > 3 then -1
+    else
+        let lv = if vs = 0 then pe elif vs = 1 then 4 + pe elif vs = 2 then 7 + pe else 9
+        if lv < count then lv else -1
+
+// Pre-loads DDI_BUF_TRANS_LO/HI slots for DP/eDP (0..n-1) or HDMI default slot 9.
+let sklDdiBufTransPrepare port sku kind boostOverride (write: int -> int -> unit) =
+    let count = sklDdiBufTransCount sku kind port
+    if count = 0 || not (sklValidIboost boostOverride) then false
+    else
+        let iboostBit = if boostOverride <> 0 then sklDdiBufBalanceLegEnable else 0
+        if kind = 2 then
+            let struct (ok, t1, t2, _) = sklDdiBufTransEntry sku kind port sklHdmiDefaultEntry
+            if not ok then false
+            else
+                write (sklDdiBufTransLoReg port 9) (t1 ||| iboostBit)
+                write (sklDdiBufTransHiReg port 9) t2
+                true
+        else
+            for i = 0 to count - 1 do
+                let struct (_, t1, t2, _) = sklDdiBufTransEntry sku kind port i
+                write (sklDdiBufTransLoReg port i) (t1 ||| iboostBit)
+                write (sklDdiBufTransHiReg port i) t2
+            true
+
+let private sklPatchIboost tmp port iboost =
+    let cleared = tmp &&& ~~~(sklBalanceLegMask port ||| sklBalanceLegDisable port)
+    if iboost <> 0 then cleared ||| (iboost <<< sklBalanceLegShift port)
+    else cleared ||| sklBalanceLegDisable port
+
+// _skl_ddi_set_iboost / skl_ddi_set_iboost (with PORT_E mirroring for 4-lane PORT_A).
+let sklDdiBufTransSetIboost port iboost maxLanes (read: int -> int) (write: int -> int -> unit) =
+    if port < 0 || port > 4 || not (sklValidIboost iboost) then false
+    else
+        let oldVal = read sklDispIoCrTxBmuCr0
+        if oldVal = -1 then false
+        else
+            let v1 = sklPatchIboost oldVal port iboost
+            let v2 = if port = 0 && maxLanes = 4 then sklPatchIboost v1 4 iboost else v1
+            write sklDispIoCrTxBmuCr0 v2
+            true
+
+// hsw_set_signal_levels + hsw_prepare_hdmi_ddi_buffers for SKL/KBL.
+let sklDdiBufTransSetSignalLevels port sku kind lanes level boostOverride
+                                  (read: int -> int) (write: int -> int -> unit) =
+    if (lanes <> 1 && lanes <> 2 && lanes <> 4) || not (sklValidIboost boostOverride) then false
+    else
+        let struct (ok, t1, t2, entryIboost) = sklDdiBufTransEntry sku kind port level
+        if not ok then false
+        else
+            let iboost = if boostOverride <> 0 then boostOverride else entryIboost
+            if not (sklDdiBufTransSetIboost port iboost lanes read write) then false
+            elif kind = 2 then
+                let iboostBit = if boostOverride <> 0 then sklDdiBufBalanceLegEnable else 0
+                write (sklDdiBufTransLoReg port 9) (t1 ||| iboostBit)
+                write (sklDdiBufTransHiReg port 9) t2
+                true
+            else
+                let ctlReg = sklDdiBufCtlReg port
+                let cur = read ctlReg
+                if cur = -1 then false
+                else
+                    let updated = (cur &&& ~~~sklDdiBufEmpMask) ||| sklDdiBufTransSelect level
+                    write ctlReg updated
+                    let _ = read ctlReg
+                    true
 
 let sklWmBlocks width pixelClkKHz latencyUs =
     if width <= 0 then 0
