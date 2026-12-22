@@ -904,6 +904,133 @@ let checkGen9Wave7Guards () =
         audioHasPinBufCtl 12 && audioHasPinBufCtl 13
     rawclkOk && mbusOk && chickenOk && hdmiOk && a4LanesOk && audioOk
 
+// Wave 8: CNP/CMP PCH rawclk & GMBUS pin split, DDI_A_4_LANES max-lanes & iboost PORT_E mirror,
+// and Gen9 HDMI audio pixel-clock index / N / AUD_CFG / AUD_FREQ_CNTRL capture gating.
+let checkGen9Wave8 (bank: int[]) =
+    let get r = bank.[r / 4]
+    let put r v = bank.[r / 4] <- v
+    let read r = get r
+    let write r v = put r v
+    // 1. CNP/CMP PCH detection (Linux v7.0 soc/intel_pch.h); CMP-V (0xA380) stays PCH_SPT.
+    let pchOk =
+        pchIsCnp 0xA305 && pchIsCnp 0x9D84 && pchIsCnp 0x0284 && pchIsCnp 0x0685 &&
+        not (pchIsCnp 0xA14E) && not (pchIsCnp 0x9D48) && not (pchIsCnp 0xA281) &&
+        not (pchIsCnp 0xA381) && not (pchIsCnp 0xFFFF) && not (pchIsCnp 0)
+    // 2. GMBUS pin mapping: SPT/KBP/CMP-V (5/4/6) vs CNP/CMP (1/2/4).
+    let gmbusOk =
+        sklGmbusPin false 0 = 0 && sklGmbusPin false 1 = 5 &&
+        sklGmbusPin false 2 = 4 && sklGmbusPin false 3 = 6 &&
+        sklGmbusPin true 0 = 0 && sklGmbusPin true 1 = 1 &&
+        sklGmbusPin true 2 = 2 && sklGmbusPin true 3 = 4
+    // 3. PCH_RAWCLK_FREQ: SPT/KBP=24, CNP/CMP=DIV<<16 | DEN(4)<<26 (no NUM bit 11), ICP+=with bit 11.
+    let rawclkOk =
+        rawclkFreqValPch 9 false false true = 24 &&
+        rawclkFreqValPch 9 false false false = 24 &&
+        rawclkFreqValPch 9 true false true = (24 <<< 16) &&
+        rawclkFreqValPch 9 true false false = ((19 <<< 16) ||| (4 <<< 26)) &&
+        (rawclkFreqValPch 9 true false false &&& (1 <<< 11)) = 0 &&
+        rawclkFreqValPch 12 false false true = (24 <<< 16) &&
+        rawclkFreqValPch 12 false false false = ((19 <<< 16) ||| (1 <<< 11) ||| (4 <<< 26)) &&
+        rawclkFreqValPch 13 true true false = ((3 <<< 26) ||| (37 <<< 16) ||| (2 <<< 11))
+    // 4. DDI_A_4_LANES max-lanes propagation and PORT_E iboost mirroring on 2-lane link.
+    let maxLanesOk =
+        sklDdiAPortMaxLanes 9 0 0x80000012 = 4 &&
+        sklDdiAPortMaxLanes 9 0 0x00000010 = 4 &&
+        sklDdiAPortMaxLanes 9 0 0x80000002 = 2 &&
+        sklDdiAPortMaxLanes 9 0 0x00000000 = 2 &&
+        sklDdiAPortMaxLanes 9 0 -1 = 2 &&
+        sklDdiAPortMaxLanes 9 1 0x00000000 = 4 &&
+        sklDdiAPortMaxLanes 11 0 0x00000000 = 4 &&
+        sklDdiAPortMaxLanes 12 0 0x00000000 = 4
+    // With DDI_A_4_LANES set in DDI_BUF_CTL_A, a 2-lane DP link still mirrors iboost to PORT_E.
+    put sklDispIoCrTxBmuCr0 0
+    put (sklDdiBufCtlReg 0) 0x80000012
+    let mirrorOn = sklDdiBufTransSetSignalLevelsFor false 0 1 0 2 8 0 read write
+    let bmuOn = get sklDispIoCrTxBmuCr0
+    let mirrorOnOk =
+        mirrorOn &&
+        (bmuOn &&& sklBalanceLegMask 0) = (1 <<< sklBalanceLegShift 0) &&
+        (bmuOn &&& sklBalanceLegMask 4) = (1 <<< sklBalanceLegShift 4) &&
+        (bmuOn &&& (sklBalanceLegDisable 0 ||| sklBalanceLegDisable 4)) = 0
+    // With DDI_A_4_LANES clear, a 2-lane DP link does NOT touch PORT_E balance leg.
+    put sklDispIoCrTxBmuCr0 0
+    put (sklDdiBufCtlReg 0) 0x80000002
+    let mirrorOff = sklDdiBufTransSetSignalLevelsFor true 0 1 0 2 2 0 read write
+    let bmuOff = get sklDispIoCrTxBmuCr0
+    let mirrorOffOk =
+        mirrorOff &&
+        (bmuOff &&& sklBalanceLegMask 0) = (3 <<< sklBalanceLegShift 0) &&
+        (bmuOff &&& sklBalanceLegMask 4) = 0 &&
+        (bmuOff &&& sklBalanceLegDisable 4) = 0
+    // MMIO read failure (-1) on DDI_BUF_CTL_A rejects with zero BMU mutation.
+    put sklDispIoCrTxBmuCr0 0x123456
+    let failRead = sklDdiBufTransSetSignalLevelsFor false 0 1 0 2 8 0 (fun r -> if r = sklDdiBufCtlReg 0 then -1 else get r) write
+    let failReadOk = not failRead && get sklDispIoCrTxBmuCr0 = 0x123456
+    // 5. Gen9 HDMI audio clock index (<= 300 MHz + 296703/297000 kHz), N/CTS, AUD_CFG, power-well capture gating.
+    let clkOk =
+        hdmiAudioClockIdx 25175 = 0 &&
+        hdmiAudioClockIdx 25200 = 1 &&
+        hdmiAudioClockIdx 27000 = 2 &&
+        hdmiAudioClockIdx 27027 = 3 &&
+        hdmiAudioClockIdx 54000 = 4 &&
+        hdmiAudioClockIdx 54054 = 5 &&
+        hdmiAudioClockIdx 74176 = 6 &&
+        hdmiAudioClockIdx 74250 = 7 &&
+        hdmiAudioClockIdx 148352 = 8 &&
+        hdmiAudioClockIdx 148500 = 9 &&
+        hdmiAudioClockIdx 296703 = 10 &&
+        hdmiAudioClockIdx 297000 = 11 &&
+        hdmiAudioClockIdx 593407 = 12 &&
+        hdmiAudioClockIdx 594000 = 13 &&
+        hdmiAudioClockIdx 300000 = 1 &&
+        hdmiAudioClockIdx 0 = 1
+    let nOk =
+        hdmiAudioN 48000 296703 = 5824 &&
+        hdmiAudioN 48000 297000 = 5120 &&
+        hdmiAudioN 44100 296703 = 4459 &&
+        hdmiAudioN 44100 297000 = 4704 &&
+        hdmiAudioN 32000 296703 = 5824 &&
+        hdmiAudioN 32000 297000 = 3072 &&
+        hdmiAudioN 48000 593407 = 5824 &&
+        hdmiAudioN 48000 594000 = 6144 &&
+        hdmiAudioN 44100 593407 = 8918 &&
+        hdmiAudioN 44100 594000 = 9408 &&
+        hdmiAudioN 32000 593407 = 5824 &&
+        hdmiAudioN 32000 594000 = 3072 &&
+        hdmiAudioN 48000 148500 = 0 &&
+        hdmiAudioN 44100 74250 = 0 &&
+        hdmiAudioN 96000 297000 = 0
+    // Exact integer CTS check for nominal clocks: f_tmds * N = 128 * f_audio * CTS.
+    let exactCts rate tmds expectCts =
+        let n = hdmiAudioN rate tmds
+        n > 0 && int64 tmds * 1000L * int64 n = 128L * int64 rate * int64 expectCts
+    let ctsOk =
+        exactCts 48000 297000 247500 &&
+        exactCts 44100 297000 247500 &&
+        exactCts 32000 297000 222750 &&
+        exactCts 48000 594000 594000 &&
+        exactCts 44100 594000 990000 &&
+        exactCts 32000 594000 445500
+    // AUD_CFG encoding for 296703 / 297000 kHz (explicit N + N_PROG_ENABLE) and 148500 kHz (auto N).
+    let cfg297 = hdmiAudioCfgVal (1 <<< 29) 297000 48000 297000
+    let cfg296 = hdmiAudioCfgVal 0 296703 44100 296703
+    let cfg148 = hdmiAudioCfgVal ((1 <<< 29) ||| (1 <<< 28)) 148500 48000 148500
+    let cfgOk =
+        cfg297 = ((1 <<< 28) ||| (11 <<< 16) ||| ((5120 >>> 12) <<< 20) ||| ((5120 &&& 0xFFF) <<< 4)) &&
+        cfg296 = ((1 <<< 28) ||| (10 <<< 16) ||| ((4459 >>> 12) <<< 20) ||| ((4459 &&& 0xFFF) <<< 4)) &&
+        cfg148 = (9 <<< 16)
+    // AUD_FREQ_CNTRL capture gating across power-well transitions.
+    let capOk =
+        not (audioFreqCntrlShouldCapture 9 0x00000001 3) &&
+        not (audioFreqCntrlShouldCapture 9 -1 3) &&
+        audioFreqCntrlShouldCapture 9 0x00000005 3 &&
+        not (audioFreqCntrlShouldCapture 11 0x00000005 1) &&
+        audioFreqCntrlShouldCapture 11 0x00000010 1 &&
+        audioFreqCntrlShouldCapture 12 0x00000000 1 &&
+        audioFreqCntrlShouldCapture 13 -1 2
+    pchOk && gmbusOk && rawclkOk && maxLanesOk && mirrorOnOk && mirrorOffOk && failReadOk &&
+    clkOk && nOk && ctsOk && cfgOk && capOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -952,4 +1079,5 @@ let main () =
     if result = 42 && not (checkEdpTransAndVco ()) then result <- 430
     if result = 42 && not (checkDpTpAndDdiBuf ()) then result <- 440
     if result = 42 && not (checkGen9Wave7Guards ()) then result <- 450
+    if result = 42 && not (checkGen9Wave8 bank) then result <- 460
     result

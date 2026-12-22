@@ -376,17 +376,19 @@ let mdReadRefclk () =
     mdRefKHz <- if fixedRef > 0 then fixedRef elif r = 1 then 19200 elif r = 2 then 38400 else 24000
 
 // ----------------------------------------------------------------------------
-// PCH raw clock: pre-ICP/Gen9 (SPT/KBP) uses fixed 24 MHz in bits 9:0;
-// CNP/ICP+ (cnp_rawclk) uses 24 MHz if SFUSE_STRAP RAW_FREQUENCY, else 19.2:
+// PCH raw clock: pre-ICP/Gen9 (SPT/KBP/CMP-V) uses fixed 24 MHz in bits 9:0;
+// CNP/CMP (cnp_rawclk, no ICP_RAWCLK_NUM) and ICP+ use 24 MHz if SFUSE_STRAP
+// RAW_FREQUENCY (bit 8), else 19.2 MHz:
 // PCH_RAWCLK_FREQ = DIV(MHz) << 16 | NUM(1) << 11 (ICP+) | DEN(1000/200 - 1) << 26.
 // ----------------------------------------------------------------------------
 let mdRawclk () =
     let ver = (mdI ()).DisplayVer
+    let isCnp = mdPchIsCnp = 1
     let dg1 = mdHas featRawclkDg1 = 1
     let is24 =
-        if dg1 || ver < 10 then true
+        if dg1 || (ver < 10 && not isCnp) then true
         else ((intelRd (0xC2014 * 1<regoff>)) >>> 8) &&& 1 = 1
-    intelWr (0xC6204 * 1<regoff>) (IntelScanout.rawclkFreqVal ver dg1 is24)
+    intelWr (0xC6204 * 1<regoff>) (IntelScanout.rawclkFreqValPch ver isCnp dg1 is24)
 
 // ----------------------------------------------------------------------------
 // DBUF slices + MBUS + BW buddy (icl_dbuf_enable / tgl_bw_buddy_init).

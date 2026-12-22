@@ -845,15 +845,50 @@ let ddiBufOff displayVer port =
         if port >= 0 && port <= 5 then 0x64000 + port * 0x100 else -1
     else sklDdiBufCtlReg port
 
-// Wave 7 cold-start, Gen9 HDMI, DDI_A_4_LANES, and Gen9 audio guards.
-// Pre-ICP / Gen9 (SPT/KBP PCH) vs ICP+ (CNP/ICP/TGP/ADP/DG2) PCH_RAWCLK_FREQ (0xC6204):
-//   SPT/KBP (DisplayVer < 10): bits 9:0 carry rawclk in MHz (24 MHz fixed).
-//   CNP/ICP+ (DisplayVer >= 10): DIV(MHz) << 16 | NUM << 11 | DEN << 26.
-let rawclkFreqVal displayVer dg1 is24 =
+// Wave 7/8 cold-start, Gen9 PCH/HDMI, DDI_A_4_LANES, and Gen9 audio guards.
+// Gen9 PCH classification (Linux v7.0 soc/intel_pch.h):
+//   CNP-H (0xA300), CNP-LP (0x9D80), CMP-LP (0x0280), CMP2/CMP-H (0x0680)
+//   use PCH_CNP rawclk/GMBUS layout. CMP-V (0xA380) is PCH_SPT compatible.
+let pchIsCnp pchDid =
+    match pchDid &&& 0xFF80 with
+    | 0xA300 | 0x9D80 | 0x0280 | 0x0680 -> true
+    | _ -> false
+
+// Gen9 GMBUS pin mapping for external DDI ports B/C/D (ports 1..3):
+//   SPT/KBP/CMP-V: DPB=5, DPC=4, DPD=6
+//   CNP/CMP:       DPB=1, DPC=2, DPD=4
+let sklGmbusPin isCnpPch port =
+    if isCnpPch then
+        match port with
+        | 1 -> 1
+        | 2 -> 2
+        | 3 -> 4
+        | _ -> 0
+    else
+        match port with
+        | 1 -> 5
+        | 2 -> 4
+        | 3 -> 6
+        | _ -> 0
+
+// Pre-ICP / Gen9 (SPT/KBP/CMP-V PCH) vs CNP/CMP (cnp_rawclk without ICP_RAWCLK_NUM)
+// vs ICP+ (cnp_rawclk with ICP_RAWCLK_NUM) vs DG1/DG2 38.4 MHz PCH_RAWCLK_FREQ (0xC6204):
+//   SPT/KBP/CMP-V: bits 9:0 carry rawclk in MHz (24 MHz fixed).
+//   CNP/CMP:       DIV(MHz) << 16 | DEN(4) << 26 (no NUM bit 11 on PCH_CNP).
+//   ICP+:          DIV(MHz) << 16 | NUM(1) << 11 | DEN(4) << 26.
+//   DG1/DG2:       DEN(3) << 26 | DIV(37) << 16 | NUM(2) << 11.
+let rawclkFreqValPch displayVer isCnpPch dg1 is24 =
     if dg1 then (3 <<< 26) ||| (37 <<< 16) ||| (2 <<< 11)
-    elif displayVer < 10 then 24
-    elif is24 then (24 <<< 16)
-    else (19 <<< 16) ||| (1 <<< 11) ||| (4 <<< 26)
+    elif displayVer >= 10 then
+        if is24 then (24 <<< 16)
+        else (19 <<< 16) ||| (1 <<< 11) ||| (4 <<< 26)
+    elif isCnpPch then
+        if is24 then (24 <<< 16)
+        else (19 <<< 16) ||| (4 <<< 26)
+    else 24
+
+let rawclkFreqVal displayVer dg1 is24 =
+    rawclkFreqValPch displayVer false dg1 is24
 
 // MBUS_ABOX*, BW_BUDDY*, and GEN11_CHICKEN_DCPR_2 exist only on ICL+ (DisplayVer >= 11).
 let hasMbusInit displayVer = displayVer >= 11
@@ -880,11 +915,26 @@ let ddiBufCtrlVal displayVer port isDp lanes curVal emp tcb =
     let a4 = if displayVer < 11 && port = 0 && curVal <> -1 then curVal &&& (1 <<< 4) else 0
     baseVal ||| a4 ||| emp ||| tcb
 
+// Pre-ICL DDI_A_4_LANES (bit 4 of DDI_BUF_CTL_A, 0x64000):
+// 1 -> port A exposes 4 lanes (and mirrors iboost to PORT_E);
+// 0 / unreadable -> port A is capped to 2 lanes (lanes 2..3 belong to DDI E).
+let sklDdiAPortMaxLanes displayVer port ddiBufCtlA =
+    if displayVer < 11 && port = 0 then
+        if ddiBufCtlA <> -1 && (ddiBufCtlA &&& (1 <<< 4)) <> 0 then 4 else 2
+    else 4
+
 // Power well index in HSW_PWR_WELL_CTL2 for POWER_DOMAIN_AUDIO_PLAYBACK:
 //   pwTgl (1, DisplayVer 12): PW_3 (idx 2)
 //   pwXelpd (2, DisplayVer 13) / pwSkl (3, DisplayVer 9): PW_2 (idx 1)
 let audioPowerWellIdx powerWells =
     if powerWells = 1 then 2 else 1
+
+// On Gen9..11, AUD_FREQ_CNTRL lives in the audio power well (PW_2 on SKL/KBL/CFL/CML,
+// PW_3 on TGL). Only capture BIOS AUD_FREQ_CNTRL while that well is powered and readable.
+let audioFreqCntrlShouldCapture displayVer pwrCtl2 powerWells =
+    if displayVer >= 12 then true
+    elif displayVer < 9 || pwrCtl2 = -1 then false
+    else ((pwrCtl2 >>> (2 * audioPowerWellIdx powerWells)) &&& 1) <> 0
 
 // AUD_FREQ_CNTRL (0x65900): Gen12+ uses AUD_FREQ_GEN12 (8T, PULLCLKS 0, BCLK 96 MHz).
 // Gen9..11 preserves and restores the firmware-initialized value (-1 = skip write).
@@ -896,6 +946,53 @@ let audioFreqCntrlVal displayVer saved =
 
 // AUD_PIN_BUF_CTL (0x48414) AUD_PIN_BUF_ENABLE is Gen12+ only.
 let audioHasPinBufCtl displayVer = displayVer >= 12
+
+// HDMI audio pixel clock index (audio_config_hdmi_pixel_clock):
+// maps exact kHz pixel clock to AUD_CONFIG_PIXEL_CLOCK_HDMI index 0..13,
+// defaulting to 1 (25.2 MHz) for unrecognised clocks.
+let hdmiAudioClockIdx clk =
+    match clk with
+    | 25175 -> 0
+    | 25200 -> 1
+    | 27000 -> 2
+    | 27027 -> 3
+    | 54000 -> 4
+    | 54054 -> 5
+    | 74176 -> 6
+    | 74250 -> 7
+    | 148352 -> 8
+    | 148500 -> 9
+    | 296703 -> 10
+    | 297000 -> 11
+    | 593407 -> 12
+    | 594000 -> 13
+    | _ -> 1
+
+// HDMI audio fixed N value (audio_config_hdmi_get_n, 24 bpp table):
+// 296.703 / 297 / 593.407 / 594 MHz TMDS use explicit N; others use auto N (0).
+let hdmiAudioN rate tmds =
+    if rate = 48000 then
+        if tmds = 296703 then 5824 elif tmds = 297000 then 5120
+        elif tmds = 593407 then 5824 elif tmds = 594000 then 6144 else 0
+    elif rate = 44100 then
+        if tmds = 296703 then 4459 elif tmds = 297000 then 4704
+        elif tmds = 593407 then 8918 elif tmds = 594000 then 9408 else 0
+    elif rate = 32000 then
+        if tmds = 296703 then 5824 elif tmds = 297000 then 3072
+        elif tmds = 593407 then 5824 elif tmds = 594000 then 3072 else 0
+    else 0
+
+// Encode AUD_CFG (0x65000 + t*0x100) for HDMI (mirrors hsw_audio_config_update).
+let hdmiAudioCfgVal curCfg clk rate tmds =
+    let nValIndex = 1 <<< 29
+    let nProgEn = 1 <<< 28
+    let nMask = (0xFF <<< 20) ||| (0xFFF <<< 4)
+    let pixMask = 0xF <<< 16
+    let v0 = (curCfg &&& ~~~(nValIndex ||| pixMask ||| nProgEn)) ||| ((hdmiAudioClockIdx clk) <<< 16)
+    let n = hdmiAudioN rate tmds
+    if n <> 0 then
+        (v0 &&& ~~~nMask) ||| ((n >>> 12) <<< 20) ||| ((n &&& 0xFFF) <<< 4) ||| nProgEn
+    else v0
 
 let sklDdiBufTransSelect level = (level &&& 0xF) <<< 24
 let sklBalanceLegShift port = 8 + 3 * port
@@ -1121,21 +1218,27 @@ let sklDdiBufTransSetSignalLevelsFor isKbl port sku kind lanes level boostOverri
         if not ok then false
         else
             let iboost = if boostOverride <> 0 then boostOverride else entryIboost
-            if not (sklDdiBufTransSetIboost port iboost lanes read write) then false
-            elif kind = 2 then
-                let iboostBit = if boostOverride <> 0 then sklDdiBufBalanceLegEnable else 0
-                write (sklDdiBufTransLoReg port 9) (t1 ||| iboostBit)
-                write (sklDdiBufTransHiReg port 9) t2
-                true
+            let portACtl = if port = 0 then read (sklDdiBufCtlReg 0) else 0
+            if port = 0 && portACtl = -1 then false
             else
-                let ctlReg = sklDdiBufCtlReg port
-                let cur = read ctlReg
-                if cur = -1 then false
-                else
-                    let updated = (cur &&& ~~~sklDdiBufEmpMask) ||| sklDdiBufTransSelect level
-                    write ctlReg updated
-                    let _ = read ctlReg
+                // Mirror iboost to PORT_E whenever DDI_A_4_LANES is set on PORT_A
+                // (even if the active link uses 1 or 2 lanes).
+                let iboostLanes = if port = 0 && (portACtl &&& (1 <<< 4)) <> 0 then 4 else lanes
+                if not (sklDdiBufTransSetIboost port iboost iboostLanes read write) then false
+                elif kind = 2 then
+                    let iboostBit = if boostOverride <> 0 then sklDdiBufBalanceLegEnable else 0
+                    write (sklDdiBufTransLoReg port 9) (t1 ||| iboostBit)
+                    write (sklDdiBufTransHiReg port 9) t2
                     true
+                else
+                    let ctlReg = sklDdiBufCtlReg port
+                    let cur = if port = 0 then portACtl else read ctlReg
+                    if cur = -1 then false
+                    else
+                        let updated = (cur &&& ~~~sklDdiBufEmpMask) ||| sklDdiBufTransSelect level
+                        write ctlReg updated
+                        let _ = read ctlReg
+                        true
 
 let sklDdiBufTransSetSignalLevels port sku kind lanes level boostOverride
                                   (read: int -> int) (write: int -> int -> unit) =

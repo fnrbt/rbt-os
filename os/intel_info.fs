@@ -105,3 +105,4 @@ type DispInfo =
 let mutable mdPlatIdx = -1
 let mutable mdSklSku = 0
 let mutable mdSklIsKbl = 0
+let mutable mdPchIsCnp = 0

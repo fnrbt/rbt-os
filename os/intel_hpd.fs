@@ -790,6 +790,13 @@ let mdBind audio =
         let mapped = if int64 gpuPciBar0P = 0L then 0 else pageMapIdentityRangeP gpuPciBar0P intelBar0Bytes
         if mapped = 1 then
             mdInfoInit gpuPciDid
+            let lpc = bdfOf 0 31 0
+            mdPchIsCnp <-
+                if (mdI ()).DisplayVer < 10 && gpuPciBus = 0 && gpuPciDev = 2 && gpuPciFunc = 0 &&
+                   pciRd16 lpc 0<regoff> = 0x8086 && pciRd16 lpc 10<regoff> = 0x0601 &&
+                   IntelScanout.pchIsCnp (pciRd16 lpc 2<regoff>) then 1
+                else 0
+            if mdPchIsCnp = 1 then putS "[MODESET] PCH: CNP/CMP (SFUSE_STRAP rawclk, CNP GMBUS pins)\n"
             tcInitTgl ()
             if mdFirmwareLit () = 0 then mdColdStart audio else mdAdoptFirmware audio
     if intelBound = 0 && mdCoreUp = 1 then
