@@ -258,6 +258,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
 
     override _.Reset() =
         loaded.Clear(); sessions.Clear(); taShared.Clear()
+        nextSession <- 1u
         ringActive <- false; rptr <- 0u; tmrMc <- 0UL; tmrSize <- 0UL; tmrNext <- 0UL
         for a in [ Mp.MP0_SMN_C2PMSG_69; Mp.MP0_SMN_C2PMSG_70; Mp.MP0_SMN_C2PMSG_71; Mp.MP0_SMN_C2PMSG_81 ] do
             r.Plain(a, 0u)

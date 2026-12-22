@@ -211,7 +211,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let computeQueues () = queues.Values |> Seq.filter (fun q -> q.Me <> 0) |> Seq.toList
     let isKiq (q: CpQueue) =
         let s = r.[Gc.RLC_CP_SCHEDULERS]
-        q.Me = int ((s >>> 5) &&& 3u) && q.Pipe = int ((s >>> 3) &&& 3u) && q.Queue = int (s &&& 7u)
+        q.Me <> 0 && q.Me = int ((s >>> 5) &&& 3u) && q.Pipe = int ((s >>> 3) &&& 3u) && q.Queue = int (s &&& 7u)
     let kiqPending () =
         queues.Values |> Seq.exists (fun q ->
             let sz = sizeDwOf q
@@ -245,12 +245,22 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 ctx.Lint("pm4_set_reg", $"{q.Name}:{op:x2}", $"CP {q.Name}: malformed SET_REG op 0x{op:x2} cnt {cnt} (length {len}), expected cnt >= 1")
                 Fault len
             else
-                let baseReg = match op with 0x79u -> 0xC000 | 0x68u -> 0x2000 | 0x69u -> 0xA000 | _ -> 0x2C00
+                let baseReg, endReg =
+                    match op with
+                    | 0x68u -> 0x2000, 0x2C00
+                    | 0x76u -> 0x2C00, 0x3000
+                    | 0x69u -> 0xA000, 0xA400
+                    | _ -> 0xC000, 0xC400
                 let reg = baseReg + int (dw 1 &&& 0xFFFFu)
-                for i in 0 .. cnt - 1 do
-                    if op = 0x79u || op = 0x68u then r.Write(reg + i, dw (2 + i))
-                    else r.[reg + i] <- dw (2 + i)                         // context/SH state: latched for draws/dispatches
-                Ok len
+                if reg + cnt > endReg then
+                    q.Faulted <- true
+                    ctx.Lint("pm4_set_reg", $"{q.Name}:{op:x2}", $"CP {q.Name}: SET_REG op 0x{op:x2} out of range 0x{reg:x} count {cnt} (end 0x{endReg:x})")
+                    Fault len
+                else
+                    for i in 0 .. cnt - 1 do
+                        if op = 0x79u || op = 0x68u then r.Write(reg + i, dw (2 + i))
+                        else r.[reg + i] <- dw (2 + i)                         // context/SH state: latched for draws/dispatches
+                    Ok len
         | 0x37u ->                                                     // WRITE_DATA
             if cnt < 2 then
                 q.Faulted <- true
@@ -551,9 +561,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 else
                     Ok len
         | 0xA2u ->                                                     // MAP_QUEUES (KIQ)
-            if len < 7 then
+            if not (isKiq q) || len < 7 then
                 q.Faulted <- true
-                ctx.Lint("pm4_map_queues", q.Name, $"CP {q.Name}: malformed MAP_QUEUES length {len}, expected >= 7")
+                ctx.Lint("pm4_map_queues", q.Name, $"CP {q.Name}: invalid MAP_QUEUES context/length (kiq={isKiq q}, len={len})")
                 Fault len
             else
                 let c = dw 1
@@ -566,9 +576,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     q.Faulted <- true
                 Ok len
         | 0xA3u ->                                                     // UNMAP_QUEUES (KIQ)
-            if len < 6 then
+            if not (isKiq q) || len < 6 then
                 q.Faulted <- true
-                ctx.Lint("pm4_unmap_queues", q.Name, $"CP {q.Name}: malformed UNMAP_QUEUES length {len}, expected >= 6")
+                ctx.Lint("pm4_unmap_queues", q.Name, $"CP {q.Name}: invalid UNMAP_QUEUES context/length (kiq={isKiq q}, len={len})")
                 Fault len
             else
                 let c = dw 1
@@ -586,9 +596,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         if hit && action <> 3u then unmapQueue view cq
                 Ok len
         | 0xA4u ->                                                     // QUERY_STATUS (KIQ)
-            if len < 7 then
+            if not (isKiq q) || len < 7 then
                 q.Faulted <- true
-                ctx.Lint("pm4_query_status", q.Name, $"CP {q.Name}: malformed QUERY_STATUS length {len}, expected >= 7")
+                ctx.Lint("pm4_query_status", q.Name, $"CP {q.Name}: invalid QUERY_STATUS context/length (kiq={isKiq q}, len={len})")
                 Fault len
             else
                 let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
