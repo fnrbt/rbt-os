@@ -8258,7 +8258,283 @@ let testWave14 () =
         ]) 1 with Err Perm -> true | _ -> false)
 
 // ============================================================================
-// 30. Built-in bootProbe ()
+// 30. Wave 15: WasmInstance BoundImports + Core Wasm f32/f64 data/bit ops
+// ============================================================================
+
+let testWave15 () =
+    let f32t = 0x7Duy
+    let f64t = 0x7Cuy
+    let f32LE (bits: uint32) : byte[] = BitConverter.GetBytes(bits)
+    let f64LE (bits: uint64) : byte[] = BitConverter.GetBytes(bits)
+    let opF32Const (bits: uint32) = cat [ [| 0x43uy |]; f32LE bits ]
+    let opF64Const (bits: uint64) = cat [ [| 0x44uy |]; f64LE bits ]
+    let opI64Const (v: int64) =
+        let out = ResizeArray<byte>()
+        let mutable n = v
+        let mutable go = true
+        while go do
+            let b = int (n &&& 0x7FL)
+            n <- n >>> 7
+            let signBit = (b &&& 0x40) <> 0
+            if (n = 0L && not signBit) || (n = -1L && signBit) then
+                out.Add(byte b)
+                go <- false
+            else
+                out.Add(byte (b ||| 0x80))
+        cat [ [| 0x42uy |]; out.ToArray() ]
+    let opF32Load (align: uint32) (off: uint32) = cat [ [| 0x2Auy |]; lebU32 align; lebU32 off ]
+    let opF64Load (align: uint32) (off: uint32) = cat [ [| 0x2Buy |]; lebU32 align; lebU32 off ]
+    let opF32Store (align: uint32) (off: uint32) = cat [ [| 0x38uy |]; lebU32 align; lebU32 off ]
+    let opF64Store (align: uint32) (off: uint32) = cat [ [| 0x39uy |]; lebU32 align; lebU32 off ]
+    let opF32Abs = [| 0x8Buy |]
+    let opF32Neg = [| 0x8Cuy |]
+    let opF32CopySign = [| 0x98uy |]
+    let opF64Abs = [| 0x99uy |]
+    let opF64Neg = [| 0x9Auy |]
+    let opF64CopySign = [| 0xA6uy |]
+    let opI32ReintF32 = [| 0xBCuy |]
+    let opI64ReintF64 = [| 0xBDuy |]
+    let opF32ReintI32 = [| 0xBEuy |]
+    let opF64ReintI64 = [| 0xBFuy |]
+    let opIf (bt: byte) = [| 0x04uy; bt |]
+    let opElse = [| 0x05uy |]
+    let opBlock (bt: byte) = [| 0x02uy; bt |]
+
+    let h = createHost emptyCapabilities
+
+    // Representative IEEE-754 bit patterns
+    let f32PosZero = 0x00000000u
+    let f32NegZero = 0x80000000u
+    let f32PosOneHalf = 0x3FC00000u
+    let f32NegTwoQuarter = 0xC0100000u
+    let f32PosInf = 0x7F800000u
+    let f32NegInf = 0xFF800000u
+    let f32PosSNaN = 0x7F800001u
+    let f32NegSNaN = 0xFF800042u
+    let f32PosQNaN = 0x7FC12345u
+    let f32NegQNaN = 0xFFC0DEADu
+    let f32Subnorm = 0x00000001u
+    let f32HasEndElse = 0x3F050B05u // contains 0x05 (else) and 0x0B (end) bytes!
+
+    let f64PosZero = 0x0000000000000000UL
+    let f64NegZero = 0x8000000000000000UL
+    let f64PosOneHalf = 0x3FF8000000000000UL
+    let f64PosInf = 0x7FF0000000000000UL
+    let f64NegInf = 0xFFF0000000000000UL
+    let f64PosSNaN = 0x7FF0000000000001UL
+    let f64NegSNaN = 0xFFF0000000001234UL
+    let f64PosQNaN = 0x7FF8000012345678UL
+    let f64NegQNaN = 0xFFF8DEAD0000BEEFUL
+    let f64Subnorm = 0x0000000000000001UL
+    let f64HasEndElse = 0x3FF0050B050B050BUL // contains 0x05 and 0x0B bytes!
+
+    let runF32 (instrs: byte[]) : WasiResult<WasmRunResult> =
+        let w = buildWasm [ funcType [] [ f32t ] ] [] [ 0 ] 1 2 [ expFunc "f" 0 ] [ codeBody [] instrs ] []
+        runModule h w "f" [||] 1000 2
+
+    let runF64 (instrs: byte[]) : WasiResult<WasmRunResult> =
+        let w = buildWasm [ funcType [] [ f64t ] ] [] [ 0 ] 1 2 [ expFunc "f" 0 ] [ codeBody [] instrs ] []
+        runModule h w "f" [||] 1000 2
+
+    let runI32 (ps: byte list) (args: int64[]) (instrs: byte[]) : WasiResult<WasmRunResult> =
+        let w = buildWasm [ funcType ps [ i32t ] ] [] [ 0 ] 1 2 [ expFunc "f" 0 ] [ codeBody [] instrs ] []
+        runModule h w "f" args 1000 2
+
+    let runI64 (ps: byte list) (args: int64[]) (instrs: byte[]) : WasiResult<WasmRunResult> =
+        let w = buildWasm [ funcType ps [ i64t ] ] [] [ 0 ] 1 2 [ expFunc "f" 0 ] [ codeBody [] instrs ] []
+        runModule h w "f" args 1000 2
+
+    let okF32Bits (expected: uint32) (r: WasiResult<WasmRunResult>) =
+        match r with Ok x -> x.ReturnValue = int64 expected | _ -> false
+
+    let okF64Bits (expected: uint64) (r: WasiResult<WasmRunResult>) =
+        match r with Ok x -> x.ReturnValue = int64 expected | _ -> false
+
+    let okI32Bits (expected: uint32) (r: WasiResult<WasmRunResult>) =
+        match r with Ok x -> x.ReturnValue = int64 (int expected) | _ -> false
+
+    let okI64Bits (expected: uint64) (r: WasiResult<WasmRunResult>) =
+        match r with Ok x -> x.ReturnValue = int64 expected | _ -> false
+
+    // 1. f32.const / f64.const bit-exact preservation (incl. -0.0, +-inf, sNaN, qNaN, subnormal)
+    let f32Cases = [ f32PosZero; f32NegZero; f32PosOneHalf; f32NegTwoQuarter; f32PosInf; f32NegInf; f32PosSNaN; f32NegSNaN; f32PosQNaN; f32NegQNaN; f32Subnorm; f32HasEndElse ]
+    check "w15-f32-const-all-bits" (f32Cases |> List.forall (fun b -> okF32Bits b (runF32 (opF32Const b))))
+    let f64Cases = [ f64PosZero; f64NegZero; f64PosOneHalf; f64PosInf; f64NegInf; f64PosSNaN; f64NegSNaN; f64PosQNaN; f64NegQNaN; f64Subnorm; f64HasEndElse ]
+    check "w15-f64-const-all-bits" (f64Cases |> List.forall (fun b -> okF64Bits b (runF64 (opF64Const b))))
+
+    // Truncated f32.const / f64.const immediates trap with Err Inval
+    check "w15-f32-const-truncated-trap" (
+        match runF32 [| 0x43uy; 0x01uy; 0x02uy |] with Err Inval -> true | _ -> false)
+    check "w15-f64-const-truncated-trap" (
+        match runF64 [| 0x44uy; 0x01uy; 0x02uy; 0x03uy; 0x04uy; 0x05uy |] with Err Inval -> true | _ -> false)
+
+    // Control-flow scanning skips 0x43/0x44 immediates containing 0x05 (else) / 0x0B (end) bytes
+    check "w15-f32-const-in-if-else-scan" (
+        let code cond = cat [ opI32Const cond; opIf f32t; opF32Const f32HasEndElse; opElse; opF32Const f32NegSNaN; opEnd ]
+        okF32Bits f32HasEndElse (runF32 (code 1)) && okF32Bits f32NegSNaN (runF32 (code 0)))
+    check "w15-f64-const-in-if-else-block-scan" (
+        let code cond = cat [ opBlock f64t; opI32Const cond; opIf f64t; opF64Const f64HasEndElse; opElse; opF64Const f64NegQNaN; opEnd; opEnd ]
+        okF64Bits f64HasEndElse (runF64 (code 1)) && okF64Bits f64NegQNaN (runF64 (code 0)))
+
+    // 2. f32/f64 load & store (incl. unaligned, non-zero offset, LE layout, boundary, OOB traps)
+    check "w15-f32-store-load-bit-exact" (
+        f32Cases |> List.forall (fun b ->
+            let code = cat [ opI32Const 13; opF32Const b; opF32Store 0u 4u; opI32Const 17; opF32Load 0u 0u ]
+            match runF32 code with
+            | Ok r ->
+                r.ReturnValue = int64 b
+                && r.Memory.[17] = byte (b &&& 0xFFu)
+                && r.Memory.[18] = byte ((b >>> 8) &&& 0xFFu)
+                && r.Memory.[19] = byte ((b >>> 16) &&& 0xFFu)
+                && r.Memory.[20] = byte ((b >>> 24) &&& 0xFFu)
+            | _ -> false))
+    check "w15-f64-store-load-bit-exact" (
+        f64Cases |> List.forall (fun b ->
+            let code = cat [ opI32Const 19; opF64Const b; opF64Store 0u 8u; opI32Const 27; opF64Load 0u 0u ]
+            match runF64 code with
+            | Ok r ->
+                r.ReturnValue = int64 b
+                && BitConverter.ToUInt64(r.Memory, 27) = b
+            | _ -> false))
+
+    // Exact top-of-page boundary succeeds; 1 byte past traps with Err Fault
+    check "w15-f32-mem-exact-boundary" (
+        okF32Bits f32NegInf (runF32 (cat [ opI32Const (65536 - 4); opF32Const f32NegInf; opF32Store 2u 0u; opI32Const (65536 - 4); opF32Load 2u 0u ])))
+    check "w15-f64-mem-exact-boundary" (
+        okF64Bits f64NegQNaN (runF64 (cat [ opI32Const (65536 - 8); opF64Const f64NegQNaN; opF64Store 3u 0u; opI32Const (65536 - 8); opF64Load 3u 0u ])))
+    check "w15-f32-mem-oob-traps" (
+        let loadOob = runF32 (cat [ opI32Const (65536 - 3); opF32Load 0u 0u ])
+        let storeOob = runF32 (cat [ opI32Const (65536 - 3); opF32Const f32PosOneHalf; opF32Store 0u 0u; opF32Const f32PosZero ])
+        let wrapOob = runF32 (cat [ opI32Const -1; opF32Load 0u 4u ])
+        (match loadOob with Err Fault -> true | _ -> false)
+        && (match storeOob with Err Fault -> true | _ -> false)
+        && (match wrapOob with Err Fault -> true | _ -> false))
+    check "w15-f64-mem-oob-traps" (
+        let loadOob = runF64 (cat [ opI32Const (65536 - 7); opF64Load 0u 0u ])
+        let storeOob = runF64 (cat [ opI32Const (65536 - 7); opF64Const f64PosOneHalf; opF64Store 0u 0u; opF64Const f64PosZero ])
+        let wrapOob = runF64 (cat [ opI32Const -1; opF64Load 0u 8u ])
+        (match loadOob with Err Fault -> true | _ -> false)
+        && (match storeOob with Err Fault -> true | _ -> false)
+        && (match wrapOob with Err Fault -> true | _ -> false))
+
+    // 3. Reinterpretations (i32.reinterpret_f32, f32.reinterpret_i32, i64.reinterpret_f64, f64.reinterpret_i64)
+    check "w15-i32-reinterpret-f32" (
+        f32Cases |> List.forall (fun b ->
+            okI32Bits b (runI32 [] [||] (cat [ opF32Const b; opI32ReintF32 ]))))
+    check "w15-f32-reinterpret-i32-roundtrip" (
+        f32Cases |> List.forall (fun b ->
+            okF32Bits b (runF32 (cat [ opI32Const (int b); opF32ReintI32 ]))
+            && okI32Bits b (runI32 [ i32t ] [| int64 (int b) |] (cat [ opLocalGet 0; opF32ReintI32; opI32ReintF32 ]))))
+    check "w15-i64-reinterpret-f64" (
+        f64Cases |> List.forall (fun b ->
+            okI64Bits b (runI64 [] [||] (cat [ opF64Const b; opI64ReintF64 ]))))
+    check "w15-f64-reinterpret-i64-roundtrip" (
+        f64Cases |> List.forall (fun b ->
+            okF64Bits b (runF64 (cat [ opI64Const (int64 b); opF64ReintI64 ]))
+            && okI64Bits b (runI64 [ i64t ] [| int64 b |] (cat [ opLocalGet 0; opF64ReintI64; opI64ReintF64 ]))))
+    check "w15-reinterpret-underflow-trap" (
+        (match runI32 [] [||] opI32ReintF32 with Err Inval -> true | _ -> false)
+        && (match runF32 opF32ReintI32 with Err Inval -> true | _ -> false)
+        && (match runI64 [] [||] opI64ReintF64 with Err Inval -> true | _ -> false)
+        && (match runF64 opF64ReintI64 with Err Inval -> true | _ -> false))
+
+    // 4. Bit-exact sign ops: abs, neg, copysign (preserving exact NaN payloads & -0.0)
+    check "w15-f32-abs-bit-exact" (
+        okF32Bits f32PosZero (runF32 (cat [ opF32Const f32NegZero; opF32Abs ]))
+        && okF32Bits f32PosZero (runF32 (cat [ opF32Const f32PosZero; opF32Abs ]))
+        && okF32Bits f32PosInf (runF32 (cat [ opF32Const f32NegInf; opF32Abs ]))
+        && okF32Bits f32PosInf (runF32 (cat [ opF32Const f32PosInf; opF32Abs ]))
+        && okF32Bits (f32NegSNaN &&& 0x7FFFFFFFu) (runF32 (cat [ opF32Const f32NegSNaN; opF32Abs ]))
+        && okF32Bits (f32NegQNaN &&& 0x7FFFFFFFu) (runF32 (cat [ opF32Const f32NegQNaN; opF32Abs ])))
+    check "w15-f32-neg-bit-exact" (
+        okF32Bits f32NegZero (runF32 (cat [ opF32Const f32PosZero; opF32Neg ]))
+        && okF32Bits f32PosZero (runF32 (cat [ opF32Const f32NegZero; opF32Neg ]))
+        && okF32Bits f32NegInf (runF32 (cat [ opF32Const f32PosInf; opF32Neg ]))
+        && okF32Bits f32PosInf (runF32 (cat [ opF32Const f32NegInf; opF32Neg ]))
+        && okF32Bits (f32PosSNaN ||| 0x80000000u) (runF32 (cat [ opF32Const f32PosSNaN; opF32Neg ]))
+        && okF32Bits (f32NegQNaN &&& 0x7FFFFFFFu) (runF32 (cat [ opF32Const f32NegQNaN; opF32Neg ])))
+    check "w15-f32-copysign-bit-exact" (
+        okF32Bits (f32PosOneHalf ||| 0x80000000u) (runF32 (cat [ opF32Const f32PosOneHalf; opF32Const f32NegZero; opF32CopySign ]))
+        && okF32Bits f32PosZero (runF32 (cat [ opF32Const f32NegZero; opF32Const f32PosInf; opF32CopySign ]))
+        && okF32Bits (f32PosSNaN ||| 0x80000000u) (runF32 (cat [ opF32Const f32PosSNaN; opF32Const f32NegInf; opF32CopySign ]))
+        && okF32Bits (f32NegQNaN &&& 0x7FFFFFFFu) (runF32 (cat [ opF32Const f32NegQNaN; opF32Const f32PosZero; opF32CopySign ])))
+    check "w15-f64-abs-bit-exact" (
+        okF64Bits f64PosZero (runF64 (cat [ opF64Const f64NegZero; opF64Abs ]))
+        && okF64Bits f64PosZero (runF64 (cat [ opF64Const f64PosZero; opF64Abs ]))
+        && okF64Bits f64PosInf (runF64 (cat [ opF64Const f64NegInf; opF64Abs ]))
+        && okF64Bits f64PosInf (runF64 (cat [ opF64Const f64PosInf; opF64Abs ]))
+        && okF64Bits (f64NegSNaN &&& 0x7FFFFFFFFFFFFFFFUL) (runF64 (cat [ opF64Const f64NegSNaN; opF64Abs ]))
+        && okF64Bits (f64NegQNaN &&& 0x7FFFFFFFFFFFFFFFUL) (runF64 (cat [ opF64Const f64NegQNaN; opF64Abs ])))
+    check "w15-f64-neg-bit-exact" (
+        okF64Bits f64NegZero (runF64 (cat [ opF64Const f64PosZero; opF64Neg ]))
+        && okF64Bits f64PosZero (runF64 (cat [ opF64Const f64NegZero; opF64Neg ]))
+        && okF64Bits f64NegInf (runF64 (cat [ opF64Const f64PosInf; opF64Neg ]))
+        && okF64Bits f64PosInf (runF64 (cat [ opF64Const f64NegInf; opF64Neg ]))
+        && okF64Bits (f64PosSNaN ||| 0x8000000000000000UL) (runF64 (cat [ opF64Const f64PosSNaN; opF64Neg ]))
+        && okF64Bits (f64NegQNaN &&& 0x7FFFFFFFFFFFFFFFUL) (runF64 (cat [ opF64Const f64NegQNaN; opF64Neg ])))
+    check "w15-f64-copysign-bit-exact" (
+        okF64Bits (f64PosOneHalf ||| 0x8000000000000000UL) (runF64 (cat [ opF64Const f64PosOneHalf; opF64Const f64NegZero; opF64CopySign ]))
+        && okF64Bits f64PosZero (runF64 (cat [ opF64Const f64NegZero; opF64Const f64PosInf; opF64CopySign ]))
+        && okF64Bits (f64PosSNaN ||| 0x8000000000000000UL) (runF64 (cat [ opF64Const f64PosSNaN; opF64Const f64NegInf; opF64CopySign ]))
+        && okF64Bits (f64NegQNaN &&& 0x7FFFFFFFFFFFFFFFUL) (runF64 (cat [ opF64Const f64NegQNaN; opF64Const f64PosZero; opF64CopySign ])))
+
+    // 5. callInstanceFunc BoundImports consistency (versioned + unversioned imports, state persistence, revocation)
+    check "w15-callinstancefunc-boundimports-consistency" (
+        let hIO = createHost { emptyCapabilities with Stdout = Some (createCaptureSink 16); Stderr = Some (createCaptureSink 16) }
+        let wasm =
+            buildWasm
+                [ funcType [ i32t; i32t ] [ i32t ]
+                  funcType [ i32t; i32t; i64t ] [ i32t ]
+                  funcType [] [ i64t ] ]
+                [ impFunc "wasi:cli/stdout@0.2.0" "write" 0
+                  impFunc "wasi:cli/stderr" "write" 0 ]
+                [ 1; 2 ] 1 2
+                [ expFunc "emit_and_stash" 2; expFunc "load_stashed" 3 ]
+                [ codeBody [] (cat [
+                    opLocalGet 0; opLocalGet 1; opCall 0; opDrop
+                    opI32Const 16; opLocalGet 2; opF64ReintI64; opF64Store 3u 0u
+                    opLocalGet 0; opLocalGet 1; opCall 1 ])
+                  codeBody [] (cat [
+                    opI32Const 16; opF64Load 3u 0u; opI64ReintF64 ]) ]
+                [ dataSeg 0 (encUtf8 "W15ok") ]
+        match instantiateModule hIO wasm 2 with
+        | Err _ -> false
+        | Ok inst ->
+            let r1 = callInstanceFunc inst "emit_and_stash" [| 0L; 3L; int64 f64NegSNaN |] 1000
+            let r2 = callInstanceFunc inst "load_stashed" [||] 1000
+            let r3 = callInstanceFunc inst "emit_and_stash" [| 3L; 2L; int64 f64PosQNaN |] 1000
+            let r4 = callInstanceFunc inst "load_stashed" [||] 1000
+            let outOk = decUtf8 (readStdout hIO) = "W15ok" && decUtf8 (readStderr hIO) = "W15ok"
+            revokeAll hIO
+            let r5 = callInstanceFunc inst "load_stashed" [||] 1000
+            (match r1 with Ok x -> x.ReturnValue = 3L | _ -> false)
+            && (match r2 with Ok x -> x.ReturnValue = int64 f64NegSNaN | _ -> false)
+            && (match r3 with Ok x -> x.ReturnValue = 2L | _ -> false)
+            && (match r4 with Ok x -> x.ReturnValue = int64 f64PosQNaN | _ -> false)
+            && (match r5 with Err Perm -> true | _ -> false)
+            && outOk)
+
+    // Zero-import instance works across repeated callInstanceFunc calls + memory.grow persists
+    check "w15-callinstancefunc-zero-imports-grow" (
+        let wasm =
+            buildWasm
+                [ funcType [] [ i32t ] ]
+                []
+                [ 0 ] 1 3
+                [ expFunc "grow1" 0 ]
+                [ codeBody [] (cat [ opI32Const 1; [| 0x40uy; 0x00uy |] ]) ]
+                []
+        match instantiateModule h wasm 3 with
+        | Err _ -> false
+        | Ok inst ->
+            let r1 = callInstanceFunc inst "grow1" [||] 100
+            let r2 = callInstanceFunc inst "grow1" [||] 100
+            (match r1 with Ok x -> x.ReturnValue = 1L && x.MemorySize = 131072 | _ -> false)
+            && (match r2 with Ok x -> x.ReturnValue = 2L && x.MemorySize = 196608 | _ -> false)
+            && instanceMemorySize inst = 196608)
+
+// ============================================================================
+// 31. Built-in bootProbe ()
 // ============================================================================
 
 let testBootProbe () =
@@ -8296,6 +8572,7 @@ testWave11 ()
 testWave12 ()
 testWave13 ()
 testWave14 ()
+testWave15 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed

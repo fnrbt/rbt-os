@@ -3524,7 +3524,7 @@ let private findMatchingElseOrEnd (code: byte[]) (startPos: int) (codeLen: int) 
                 let b = int code.[p]
                 p <- p + 1
                 if (b &&& 0x80) = 0 then doneLeb <- true
-        | 0x28 | 0x29 | 0x2C | 0x2D | 0x2E | 0x2F | 0x36 | 0x37 | 0x3A | 0x3B ->
+        | 0x28 | 0x29 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2E | 0x2F | 0x36 | 0x37 | 0x38 | 0x39 | 0x3A | 0x3B ->
             // two LEB immediates (align, offset)
             for _k = 0 to 1 do
                 let mutable doneLeb = false
@@ -3532,6 +3532,12 @@ let private findMatchingElseOrEnd (code: byte[]) (startPos: int) (codeLen: int) 
                     let b = int code.[p]
                     p <- p + 1
                     if (b &&& 0x80) = 0 then doneLeb <- true
+        | 0x43 -> // f32.const (4-byte fixed LE immediate)
+            if codeLen - p < 4 then err <- true
+            else p <- p + 4
+        | 0x44 -> // f64.const (8-byte fixed LE immediate)
+            if codeLen - p < 8 then err <- true
+            else p <- p + 8
         | _ -> ()
     if err || found < 0 then Err Inval
     else Ok (struct (found, isElse))
@@ -4133,6 +4139,7 @@ type WasmInstance = private {
     Mem: byte[]
     mutable MemLen: int
     Globals: int64[]
+    BoundImports: LinkedImportBinding[]
 }
 
 let private instantiateParsedModuleOwned
@@ -4197,7 +4204,7 @@ let instantiateModule
                 match instantiateParsedModule m bindings with
                 | Err e -> Err e
                 | Ok lwi ->
-                    Ok { Host = host; Mod = lwi.Mod; Mem = lwi.Mem; MemLen = lwi.MemLen; Globals = lwi.Globals }
+                    Ok { Host = host; Mod = lwi.Mod; Mem = lwi.Mem; MemLen = lwi.MemLen; Globals = lwi.Globals; BoundImports = lwi.BoundImports }
 
 let instanceMemory (inst: WasmInstance) : byte[] = inst.Mem
 let instanceMemorySize (inst: WasmInstance) : int = inst.MemLen
@@ -4406,6 +4413,24 @@ let private execLinkedResumeWithMode
             | Err _ ->
                 trapErr <- Some Inval
                 0L
+
+        let readF32Imm (fr: CallFrame) : uint32 =
+            if fr.BodyLen - fr.Pc < 4 then
+                trapErr <- Some Inval
+                0u
+            else
+                let v = readU32LE fr.Body fr.Pc
+                fr.Pc <- fr.Pc + 4
+                v
+
+        let readF64Imm (fr: CallFrame) : uint64 =
+            if fr.BodyLen - fr.Pc < 8 then
+                trapErr <- Some Inval
+                0UL
+            else
+                let v = readU64LE fr.Body fr.Pc
+                fr.Pc <- fr.Pc + 8
+                v
 
         let doBranch (fr: CallFrame) (relDepth: int) =
             let targetIdx = fr.CtrlDepth - 1 - relDepth
@@ -4662,13 +4687,13 @@ let private execLinkedResumeWithMode
                     let v = pop ()
                     if idx < 0 || idx >= globals.Length then trapErr <- Some Inval
                     elif trapErr.IsNone then globals.[idx] <- v
-                | 0x28 | 0x29 | 0x2C | 0x2D | 0x2E | 0x2F -> // loads
+                | 0x28 | 0x29 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2E | 0x2F -> // loads
                     let _align = readUImm fr
                     let memOff = int (readUImm fr)
                     let baseOff = int (uint32 (pop ()))
                     let width =
-                        if op = 0x28 then 4
-                        elif op = 0x29 then 8
+                        if op = 0x28 || op = 0x2A then 4
+                        elif op = 0x29 || op = 0x2B then 8
                         elif op = 0x2C || op = 0x2D then 1
                         else 2
                     if trapErr.IsNone then
@@ -4679,20 +4704,21 @@ let private execLinkedResumeWithMode
                             let v =
                                 match op with
                                 | 0x28 -> int64 (readI32LE mem p)
-                                | 0x29 -> readI64LE mem p
+                                | 0x29 | 0x2B -> readI64LE mem p
+                                | 0x2A -> int64 (readU32LE mem p)
                                 | 0x2C -> (int64 mem.[p] <<< 56) >>> 56
                                 | 0x2D -> int64 mem.[p]
                                 | 0x2E -> (int64 (readU16LE mem p) <<< 48) >>> 48
                                 | _ -> int64 (readU16LE mem p)
                             push v
-                | 0x36 | 0x37 | 0x3A | 0x3B -> // stores
+                | 0x36 | 0x37 | 0x38 | 0x39 | 0x3A | 0x3B -> // stores
                     let _align = readUImm fr
                     let memOff = int (readUImm fr)
                     let v = pop ()
                     let baseOff = int (uint32 (pop ()))
                     let width =
-                        if op = 0x36 then 4
-                        elif op = 0x37 then 8
+                        if op = 0x36 || op = 0x38 then 4
+                        elif op = 0x37 || op = 0x39 then 8
                         elif op = 0x3A then 1
                         else 2
                     if trapErr.IsNone then
@@ -4702,7 +4728,8 @@ let private execLinkedResumeWithMode
                             let p = int at
                             match op with
                             | 0x36 -> writeI32LE mem p (int v)
-                            | 0x37 -> writeI64LE mem p v
+                            | 0x37 | 0x39 -> writeI64LE mem p v
+                            | 0x38 -> writeU32LE mem p (uint32 v)
                             | 0x3A -> mem.[p] <- byte (v &&& 0xFFL)
                             | _ ->
                                 mem.[p] <- byte (v &&& 0xFFL)
@@ -4724,6 +4751,12 @@ let private execLinkedResumeWithMode
                 | 0x42 -> // i64.const
                     let v = readI64Imm fr
                     if trapErr.IsNone then push v
+                | 0x43 -> // f32.const (raw IEEE-754 bits, zero-extended in int64)
+                    let v = readF32Imm fr
+                    if trapErr.IsNone then push (int64 v)
+                | 0x44 -> // f64.const (raw IEEE-754 bits)
+                    let v = readF64Imm fr
+                    if trapErr.IsNone then push (int64 v)
                 | 0x45 -> // i32.eqz
                     let v = int (pop ())
                     if trapErr.IsNone then push (if v = 0 then 1L else 0L)
@@ -4791,6 +4824,28 @@ let private execLinkedResumeWithMode
                             | 0x86 -> a <<< (int b &&& 63)
                             | _ -> int64 ((uint64 a) >>> (int b &&& 63))
                         push res
+                | 0x8B -> // f32.abs (bit-exact sign clear, pure integer)
+                    let v = pop ()
+                    if trapErr.IsNone then push (int64 (uint32 v &&& 0x7FFFFFFFu))
+                | 0x8C -> // f32.neg (bit-exact sign flip, pure integer)
+                    let v = pop ()
+                    if trapErr.IsNone then push (int64 (uint32 v ^^^ 0x80000000u))
+                | 0x98 -> // f32.copysign (bit-exact sign copy from z2 to z1, pure integer)
+                    let b = pop ()
+                    let a = pop ()
+                    if trapErr.IsNone then
+                        push (int64 ((uint32 a &&& 0x7FFFFFFFu) ||| (uint32 b &&& 0x80000000u)))
+                | 0x99 -> // f64.abs (bit-exact sign clear, pure integer)
+                    let v = pop ()
+                    if trapErr.IsNone then push (int64 (uint64 v &&& 0x7FFFFFFFFFFFFFFFUL))
+                | 0x9A -> // f64.neg (bit-exact sign flip, pure integer)
+                    let v = pop ()
+                    if trapErr.IsNone then push (int64 (uint64 v ^^^ 0x8000000000000000UL))
+                | 0xA6 -> // f64.copysign (bit-exact sign copy from z2 to z1, pure integer)
+                    let b = pop ()
+                    let a = pop ()
+                    if trapErr.IsNone then
+                        push (int64 ((uint64 a &&& 0x7FFFFFFFFFFFFFFFUL) ||| (uint64 b &&& 0x8000000000000000UL)))
                 | 0xA7 -> // i32.wrap_i64
                     let v = pop ()
                     if trapErr.IsNone then push (int64 (int v))
@@ -4800,6 +4855,18 @@ let private execLinkedResumeWithMode
                 | 0xAD -> // i64.extend_i32_u
                     let v = uint32 (int (pop ()))
                     if trapErr.IsNone then push (int64 v)
+                | 0xBC -> // i32.reinterpret_f32
+                    let v = pop ()
+                    if trapErr.IsNone then push (int64 (int (uint32 v)))
+                | 0xBD -> // i64.reinterpret_f64
+                    let v = pop ()
+                    if trapErr.IsNone then push v
+                | 0xBE -> // f32.reinterpret_i32
+                    let v = pop ()
+                    if trapErr.IsNone then push (int64 (uint32 (int v)))
+                | 0xBF -> // f64.reinterpret_i64
+                    let v = pop ()
+                    if trapErr.IsNone then push v
                 | _ -> trapErr <- Some NoSys
 
         st.Sp <- sp
@@ -4864,12 +4931,11 @@ let callInstanceFunc
             if ex.Kind = 0x00uy && ex.Name = entryExport then entryFunc <- ex.Index
         if entryFunc < m.Imports.Length || entryFunc >= m.Imports.Length + m.FuncTypeIdxs.Length then
             Err NoEnt
+        elif inst.BoundImports.Length <> m.Imports.Length then
+            Err Inval
         else
-            let bindings = Array.zeroCreate<LinkedImportBinding> m.Imports.Length
-            for i = 0 to m.Imports.Length - 1 do
-                bindings.[i] <- BindHost (m.Imports.[i].Module, m.Imports.[i].Name)
             let lwi : LinkedWasmInst =
-                { OwnerId = 0; Mod = m; Mem = inst.Mem; MemLen = inst.MemLen; Globals = inst.Globals; BoundImports = bindings }
+                { OwnerId = 0; Mod = m; Mem = inst.Mem; MemLen = inst.MemLen; Globals = inst.Globals; BoundImports = inst.BoundImports }
             let res = execLinkedEntry inst.Host [| lwi |] 0 entryFunc entryArgs fuelLimit false
             inst.MemLen <- lwi.MemLen
             res
