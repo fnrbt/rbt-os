@@ -9,7 +9,8 @@
  *   - RBT_SYS_PKG_OPEN_ASSET  (rbt/cap/Pkg.openAsset & classloader adapter)
  *   - RBT_SYS_PKG_READ_ASSET  (rbt/cap/Pkg.readAsset & classloader adapter)
  *   - RBT_SYS_PKG_CLOSE_ASSET (rbt/cap/Pkg.closeAsset & guaranteed handle close)
- *   - RBT_SYS_VFS_*           (rbt/cap/Vfs open/read/write/stat/mkdir/list/rename/truncate/close)
+ *   - RBT_SYS_WRITE_LOG       (rbt/cap/Log.write)
+ *   - RBT_SYS_VFS_*           (rbt/cap/Vfs open/read/write/stat/mkdir/list/rename/truncate/close/unlink/revoke)
  *   - RBT_SYS_EXIT            (sandbox termination)
  */
 #include "../dotnet-pal/rbt_pal.h"
@@ -114,6 +115,7 @@ static jvm_class_t g_c_arraylist;
 static jvm_class_t g_c_hashmap;
 static jvm_class_t g_c_capentry;
 static jvm_class_t g_c_capapp;
+static jvm_class_t g_c_w33;
 static jvm_class_t g_c_bad;
 static uint8_t g_pkg_read_buf[JVM_GUEST_PKG_BUF_CAP];
 static jvm_pkg_asset_adapter_t g_pkg_adapter;
@@ -257,9 +259,24 @@ static int pal_vfs_truncate_cb(
     return rbt_pal_vfs_truncate(vfs_cap, fd, new_size);
 }
 
+static int64_t pal_write_log_cb(void *ctx, uint64_t log_cap, const void *buf, size_t len) {
+    (void)ctx;
+    return rbt_pal_write_log(log_cap, buf, len);
+}
+
 static int pal_vfs_close_cb(void *ctx, uint64_t vfs_cap, int64_t fd) {
     (void)ctx;
     return rbt_pal_vfs_close(vfs_cap, fd);
+}
+
+static int pal_vfs_unlink_cb(void *ctx, uint64_t vfs_cap, const char *rel_path, size_t path_len) {
+    (void)ctx;
+    return rbt_pal_vfs_unlink(vfs_cap, rel_path, path_len);
+}
+
+static int pal_vfs_revoke_cb(void *ctx, uint64_t vfs_cap) {
+    (void)ctx;
+    return rbt_pal_vfs_revoke(vfs_cap);
 }
 
 static int pal_err_to_jvm_status(int pal_err) {
@@ -345,10 +362,12 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
     jvm_memset(&caps, 0, sizeof(caps));
     caps.ctx = &g_pkg_adapter;
     caps.pkg_cap = pkg_cap;
+    caps.log_cap = (pkg_cap != 0ULL) ? RBT_PAL_LOG_CAP_DEFAULT : 0ULL;
     caps.vfs_cap = (pkg_cap != 0ULL) ? RBT_PAL_VFS_CAP_DEFAULT : 0ULL;
     caps.allow_clock = 1U;
     caps.allow_random = 1U;
     caps.allow_pkg = (pkg_cap != 0ULL) ? 1U : 0U;
+    caps.allow_log = (caps.log_cap != 0ULL) ? 1U : 0U;
     caps.allow_vfs = (caps.vfs_cap != 0ULL) ? 1U : 0U;
     caps.clock_now_ns = pal_clock_cb;
     caps.get_random = pal_random_cb;
@@ -356,6 +375,7 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
     caps.pkg_read_asset = pal_pkg_read_cb;
     caps.pkg_close_asset = pal_pkg_close_cb;
     caps.pkg_read_class = pal_pkg_read_class_cb;
+    caps.write_log = pal_write_log_cb;
     caps.vfs_last_err = pal_pkg_get_errno_cb;
     caps.vfs_open = pal_vfs_open_cb;
     caps.vfs_read = pal_vfs_read_cb;
@@ -366,13 +386,15 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
     caps.vfs_rename = pal_vfs_rename_cb;
     caps.vfs_truncate = pal_vfs_truncate_cb;
     caps.vfs_close = pal_vfs_close_cb;
+    caps.vfs_unlink = pal_vfs_unlink_cb;
+    caps.vfs_revoke = pal_vfs_revoke_cb;
 
     if (jvm_vm_init(&g_vm, arena_mem, arena_bytes, &caps) != JVM_OK) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(4);
     }
 
-    /* Load 50 classes into g_vm (JVM_MAX_CLASSES = 96, 46 slots headroom). */
+    /* Load 51 classes into g_vm (JVM_MAX_CLASSES = 96, 45 slots headroom). */
     if (load_cls(&g_c_base, g_class_Base, sizeof(g_class_Base)) != 0 ||
         load_cls(&g_c_derived, g_class_Derived, sizeof(g_class_Derived)) != 0 ||
         load_cls(&g_c_obj, g_class_ObjectTest, sizeof(g_class_ObjectTest)) != 0 ||
@@ -422,7 +444,8 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         load_cls(&g_c_arraylist, g_class_ArrayList, sizeof(g_class_ArrayList)) != 0 ||
         load_cls(&g_c_hashmap, g_class_HashMap, sizeof(g_class_HashMap)) != 0 ||
         load_cls(&g_c_capentry, g_class_CapReportEntry, sizeof(g_class_CapReportEntry)) != 0 ||
-        load_cls(&g_c_capapp, g_class_CapReportApp, sizeof(g_class_CapReportApp)) != 0) {
+        load_cls(&g_c_capapp, g_class_CapReportApp, sizeof(g_class_CapReportApp)) != 0 ||
+        load_cls(&g_c_w33, g_class_Wave33Test, sizeof(g_class_Wave33Test)) != 0) {
         (void)rbt_pal_free_pages(arena_mem, JVM_GUEST_ARENA_PAGES);
         rbt_pal_exit(5);
     }
@@ -1019,6 +1042,21 @@ void __attribute__((used)) jvm_guest_main(uint64_t pkg_cap) {
         if (jvm_vm_invoke_static(&g_vm, "CapReportApp", "capDeniedTest", "()I", NULL, 0, &ret) != JVM_OK ||
             ret.v.i != 511) {
             exit_code = 53;
+            goto done;
+        }
+    }
+
+    /* Wave 33 capability-scoped rbt/cap/Log + rbt/cap/Vfs.{unlink,revoke}. */
+    if (pkg_cap != 0ULL) {
+        if (jvm_vm_invoke_static(&g_vm, "Wave33Test", "logAndUnlinkSmoke", "()I", NULL, 0, &ret) != JVM_OK ||
+            ret.v.i != 1) {
+            exit_code = 54;
+            goto done;
+        }
+    } else {
+        if (jvm_vm_invoke_static(&g_vm, "Wave33Test", "capDeniedTest", "()I", NULL, 0, &ret) != JVM_OK ||
+            ret.v.i != 15) {
+            exit_code = 54;
             goto done;
         }
     }
