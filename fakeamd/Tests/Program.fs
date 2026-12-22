@@ -14888,6 +14888,381 @@ let private testNavi22W38Guards () =
         (coldOk && ihRptrMmioOk && ihRptrDbOk && ihWptrOk && sdmaWbOvOk && cpWbOvOk && hqdWbOvOk)
         $"cold={coldOk} ih=({ihRptrMmioOk},{ihRptrDbOk},{ihWptrOk}) sdmaWb={sdmaWbOvOk} cpWb={cpWbOvOk} hqdWb={hqdWbOvOk}"
 
+let private testVegaW39Guards (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let logMsgs = ResizeArray<string>()
+    let rawHost = TestHost(64 * 1048576)
+    let mutable failWritesAt = UInt64.MaxValue
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) =
+                if a = failWritesAt then false
+                else (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let hasMsg (substr: string) = logMsgs |> Seq.exists (fun m -> m.Contains substr)
+
+    // --- 1. Gfx9: TcAtomic overflow/read/write fault lints + WRITE_DATA/COPY_DATA :overflow keys + clean path.
+    let devG = AmdApu(opts, host, ManualClock())
+    let gBuf = Array.zeroCreate<byte> 8
+    let gw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(gBuf, 0, 4), v) |> ignore
+        devG.BarWrite(5, uint64 dw * 4UL, gBuf, 4)
+    let gClock = devG.Ctx.Clock :?> ManualClock
+    let gSettle () = gClock.Advance 1_000_000L
+    let gVram = AmdOptions.vramBase opts
+    let gRing = gVram + 0x30000UL
+    let gData = gVram + 0x34000UL
+    let mcOfG (p: uint64) = Gmc9.FbMcBase + (p - gVram)
+    let setupGfx () =
+        logMsgs.Clear()
+        failWritesAt <- UInt64.MaxValue
+        devG.Reset()
+        gw Gc.CP_ME_RAM_DATA 1u
+        gw Gc.CP_PFP_UCODE_DATA 1u
+        gw Gc.CP_MEC_ME1_UCODE_DATA 1u
+        gw Gc.CP_RB0_CNTL 10u
+        gw Gc.CP_RB0_BASE (uint32 (mcOfG gRing >>> 8))
+        gw Gc.CP_RB0_BASE_HI (uint32 (mcOfG gRing >>> 40))
+        gw Gc.CP_ME_CNTL 0u
+    let runGfx (pkts: uint32[]) =
+        pkts |> Array.iteri (fun i d -> rawHost.W32(gRing + uint64 (i * 4), d))
+        gw Gc.CP_RB0_WPTR (uint32 pkts.Length)
+        gSettle ()
+
+    // 1a. 64-bit ATOMIC_MEM overflow at 0xFFFF_FFFF_FFFF_FFFC -> tc_atomic_fault (:overflow), no VM fault latch.
+    setupGfx ()
+    runGfx [| 0xC0071E00u; 0x2Fu; 0xFFFFFFFCu; 0xFFFFFFFFu; 1u; 0u; 0u; 0u; 0u |]
+    let gAtom64OvOk =
+        devG.Gfx.GfxFaulted &&
+        hasMsg "HWLINT tc_atomic_fault:" &&
+        hasMsg "address overflow at 0xfffffffffffffffc" &&
+        devG.Ctx.Regs.[Gc.VM_L2_PROTECTION_FAULT_STATUS] = 0u
+
+    // 1b. 32-bit ATOMIC_MEM overflow at 0xFFFF_FFFF_FFFF_FFFD -> tc_atomic_fault (:overflow), no VM fault latch.
+    setupGfx ()
+    runGfx [| 0xC0071E00u; 0x0Fu; 0xFFFFFFFDu; 0xFFFFFFFFu; 1u; 0u; 0u; 0u; 0u |]
+    let gAtom32OvOk =
+        devG.Gfx.GfxFaulted &&
+        hasMsg "HWLINT tc_atomic_fault:" &&
+        hasMsg "address overflow at 0xfffffffffffffffd" &&
+        devG.Ctx.Regs.[Gc.VM_L2_PROTECTION_FAULT_STATUS] = 0u
+
+    // 1c. Unmapped ATOMIC_MEM read fault -> tc_atomic_fault (read fault).
+    setupGfx ()
+    runGfx [| 0xC0071E00u; 0x0Fu; 0x00001000u; 0x00F00000u; 1u; 0u; 0u; 0u; 0u |]
+    let gAtomRdFaultOk =
+        devG.Gfx.GfxFaulted &&
+        hasMsg "HWLINT tc_atomic_fault:" &&
+        hasMsg "TC atomic read fault"
+
+    // 1d. Mapped ATOMIC_MEM write fault (host refuses DmaWrite) -> tc_atomic_fault (write fault).
+    setupGfx ()
+    let gdMc = mcOfG gData
+    rawHost.W32(gData, 0x10u)
+    failWritesAt <- gData
+    runGfx [| 0xC0071E00u; 0x0Fu; uint32 gdMc; uint32 (gdMc >>> 32); 5u; 0u; 0u; 0u; 0u |]
+    failWritesAt <- UInt64.MaxValue
+    let gAtomWrFaultOk =
+        devG.Gfx.GfxFaulted &&
+        hasMsg "HWLINT tc_atomic_fault:" &&
+        hasMsg "TC atomic write fault" &&
+        rawHost.R32(gData) = 0x10u
+
+    // 1e. WRITE_DATA 2-dword burst at 0xFFFF_FFFF_FFFF_FFFC -> :overflow key distinct from normal write fault.
+    setupGfx ()
+    runGfx [| 0xC0043700u; (2u <<< 8); 0xFFFFFFFCu; 0xFFFFFFFFu; 0x1111u; 0x2222u |]
+    let gWdOvOk =
+        devG.Gfx.GfxFaulted &&
+        hasMsg "HWLINT cp_write_data_fault:" &&
+        hasMsg "WRITE_DATA address overflow at 0xfffffffffffffffc" &&
+        devG.Ctx.Regs.[Gc.VM_L2_PROTECTION_FAULT_STATUS] = 0u
+    // Follow with normal unmapped WRITE_DATA on same queue (lint key gfx vs gfx:overflow).
+    let wdNorm = [| 0xC0033700u; (2u <<< 8); 0x00001000u; 0x00F00000u; 0x3333u |]
+    wdNorm |> Array.iteri (fun i d -> rawHost.W32(gRing + uint64 (6 * 4 + i * 4), d))
+    gw Gc.CP_RB0_WPTR (uint32 (6 + wdNorm.Length))
+    gSettle ()
+    let gWdDistinctKeyOk = hasMsg "WRITE_DATA write fault at 0xf0000000001000"
+
+    // 1f. COPY_DATA 64-bit read overflow at 0xFFFF_FFFF_FFFF_FFFC -> :read:overflow.
+    setupGfx ()
+    runGfx [| 0xC0044000u; 2u ||| (0u <<< 8) ||| (1u <<< 16); 0xFFFFFFFCu; 0xFFFFFFFFu; 0u; 0u |]
+    let gCdRdOvOk =
+        devG.Gfx.GfxFaulted &&
+        hasMsg "HWLINT cp_copy_data_fault:" &&
+        hasMsg "COPY_DATA read address overflow at 0xfffffffffffffffc" &&
+        devG.Ctx.Regs.[Gc.VM_L2_PROTECTION_FAULT_STATUS] = 0u
+
+    // 1g. COPY_DATA 64-bit write overflow at 0xFFFF_FFFF_FFFF_FFFC -> :write:overflow.
+    setupGfx ()
+    runGfx [| 0xC0044000u; 5u ||| (2u <<< 8) ||| (1u <<< 16); 0x1234u; 0x5678u; 0xFFFFFFFCu; 0xFFFFFFFFu |]
+    let gCdWrOvOk =
+        devG.Gfx.GfxFaulted &&
+        hasMsg "HWLINT cp_copy_data_fault:" &&
+        hasMsg "COPY_DATA write address overflow at 0xfffffffffffffffc" &&
+        devG.Ctx.Regs.[Gc.VM_L2_PROTECTION_FAULT_STATUS] = 0u
+
+    // 1h. Clean Gfx9 path (WRITE_DATA + ATOMIC_MEM + COPY_DATA + WAIT_REG_MEM) -> HWLINT 0 (+0 info).
+    setupGfx ()
+    let gLintBefore, gInfoBefore = devG.Lint.Count, devG.Lint.Infos
+    rawHost.W32(gData, 0x20u)
+    let gdLo, gdHi = uint32 gdMc, uint32 (gdMc >>> 32)
+    runGfx [|
+        0xC0043700u; (2u <<< 8); gdLo; gdHi; 0x10u; 0x0u                                       // WRITE_DATA 64-bit 0x10
+        0xC0071E00u; 0x2Fu; gdLo; gdHi; 0x5u; 0x0u; 0u; 0u; 0u                                 // 64-bit ATOMIC ADD +5 -> 0x15
+        0xC0044000u; 6u ||| (2u <<< 8) ||| (1u <<< 16); 0u; 0u; gdLo + 8u; gdHi                // COPY_DATA old (0x10)
+        0xC0053C00u; (1u <<< 4) ||| 3u; gdLo; gdHi; 0x15u; 0xFFFFFFFFu; 0u                     // WAIT_REG_MEM == 0x15
+    |]
+    let gCleanOk =
+        not devG.Gfx.GfxFaulted &&
+        devG.Lint.Count = gLintBefore && devG.Lint.Infos = gInfoBefore && logMsgs.Count = 0 &&
+        rawHost.R32(gData) = 0x15u && rawHost.R32(gData + 8UL) = 0x10u
+
+    // --- 2. Sdma4: TcAtomic overflow lint + clean atomic path.
+    let devS = AmdApu(opts, host, ManualClock())
+    let sBuf = Array.zeroCreate<byte> 8
+    let sw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(sBuf, 0, 4), v) |> ignore
+        devS.BarWrite(5, uint64 dw * 4UL, sBuf, 4)
+    let sClock = devS.Ctx.Clock :?> ManualClock
+    let sSettle () = sClock.Advance 1_000_000L
+    let sVram = AmdOptions.vramBase opts
+    let sRing = sVram + 0x40000UL
+    let sData = sVram + 0x44000UL
+    let mcOfS (p: uint64) = Gmc9.FbMcBase + (p - sVram)
+    let setupSdma () =
+        logMsgs.Clear()
+        failWritesAt <- UInt64.MaxValue
+        devS.Reset()
+        sw Sdma0.SDMA0_UCODE_DATA 1u
+        sw Sdma0.SDMA0_GFX_RB_BASE (uint32 (mcOfS sRing >>> 8))
+        sw Sdma0.SDMA0_GFX_RB_BASE_HI (uint32 (mcOfS sRing >>> 40))
+        sw Sdma0.SDMA0_F32_CNTL 0u
+        sw Sdma0.SDMA0_GFX_RB_CNTL ((8u <<< 1) ||| 1u)
+    // 2a. 64-bit SDMA ATOMIC overflow at 0xFFFF_FFFF_FFFF_FFFC.
+    setupSdma ()
+    let sAtomOv = [| (0x2Fu <<< 25) ||| 10u; 0xFFFFFFFCu; 0xFFFFFFFFu; 1u; 0u; 0u; 0u; 0u |]
+    sAtomOv |> Array.iteri (fun i d -> rawHost.W32(sRing + uint64 (i * 4), d))
+    sw Sdma0.SDMA0_GFX_RB_WPTR (uint32 (sAtomOv.Length * 4))
+    sSettle ()
+    let sAtomOvOk =
+        devS.Sdma.Faulted &&
+        hasMsg "HWLINT tc_atomic_fault:" &&
+        hasMsg "address overflow at 0xfffffffffffffffc" &&
+        devS.Ctx.Regs.[Mmhub.VM_L2_PROTECTION_FAULT_STATUS] = 0u
+    // 2b. Clean SDMA ATOMIC -> HWLINT 0 (+0 info).
+    setupSdma ()
+    let sLintBefore, sInfoBefore = devS.Lint.Count, devS.Lint.Infos
+    let sdMc = mcOfS sData
+    rawHost.W32(sData, 7u)
+    let sAtomOkPkt = [| (0x0Fu <<< 25) ||| 10u; uint32 sdMc; uint32 (sdMc >>> 32); 3u; 0u; 0u; 0u; 0u |]
+    sAtomOkPkt |> Array.iteri (fun i d -> rawHost.W32(sRing + uint64 (i * 4), d))
+    sw Sdma0.SDMA0_GFX_RB_WPTR (uint32 (sAtomOkPkt.Length * 4))
+    sSettle ()
+    let sCleanOk =
+        not devS.Sdma.Faulted &&
+        devS.Lint.Count = sLintBefore && devS.Lint.Infos = sInfoBefore && logMsgs.Count = 0 &&
+        rawHost.R32(sData) = 10u
+
+    // --- 3. Vcn1.encRun: multi-dword wraparound (clean, partial, overflow pre-check).
+    let devV = AmdApu(opts, host, ManualClock())
+    let vBuf = Array.zeroCreate<byte> 8
+    let vw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(vBuf, 0, 4), v) |> ignore
+        devV.BarWrite(5, uint64 dw * 4UL, vBuf, 4)
+    let vClock = devV.Ctx.Clock :?> ManualClock
+    let vSettle () = vClock.Advance 1_000_000L
+    let vVram = AmdOptions.vramBase opts
+    let vRingEnc = vVram + 0x20000UL
+    let vFence = vVram + 0x22000UL
+    let mcOfV (p: uint64) = Gmc9.FbMcBase + (p - vVram)
+    let setupVcn () =
+        logMsgs.Clear()
+        failWritesAt <- UInt64.MaxValue
+        devV.Lint.Reset()
+        devV.Reset()
+        devV.Vcn.Firmware.Load()
+        vw Vcn.UVD_VCPU_CNTL 0x200u
+        vw Vcn.UVD_SOFT_RESET 0u
+
+    // 3a. Clean wrapping 4-dword fence command (cmd=3) at slots 14, 15, 0, 1 of a 16-dword ring.
+    setupVcn ()
+    let vfMc = mcOfV vFence
+    rawHost.W32(vFence, 0u)
+    rawHost.W32(vRingEnc + 14UL * 4UL, 3u)
+    rawHost.W32(vRingEnc + 15UL * 4UL, uint32 vfMc)
+    rawHost.W32(vRingEnc + 0UL * 4UL, uint32 (vfMc >>> 32))
+    rawHost.W32(vRingEnc + 1UL * 4UL, 0xCAFEBABEu)
+    vw Vcn.UVD_RB_BASE_LO (uint32 (mcOfV vRingEnc))
+    vw Vcn.UVD_RB_BASE_HI (uint32 (mcOfV vRingEnc >>> 32))
+    vw Vcn.UVD_RB_SIZE 16u
+    vw Vcn.UVD_RB_RPTR 14u
+    vw Vcn.UVD_RB_WPTR 2u
+    vSettle ()
+    let vcnEncWrapCleanOk =
+        devV.Lint.Count = 0 && devV.Lint.Infos = 0 &&
+        devV.Vcn.Fences = 1L &&
+        rawHost.R32(vFence) = 0xCAFEBABEu &&
+        devV.Ctx.Regs.[Vcn.UVD_RB_RPTR] = 2u
+
+    // 3b. Partial multi-dword wrapping command (avail=2 < len=4): holds rp=14, zero lints.
+    setupVcn ()
+    let vFencesBefore = devV.Vcn.Fences
+    rawHost.W32(vRingEnc + 14UL * 4UL, 3u)
+    rawHost.W32(vRingEnc + 15UL * 4UL, uint32 vfMc)
+    vw Vcn.UVD_RB_BASE_LO (uint32 (mcOfV vRingEnc))
+    vw Vcn.UVD_RB_BASE_HI (uint32 (mcOfV vRingEnc >>> 32))
+    vw Vcn.UVD_RB_SIZE 16u
+    vw Vcn.UVD_RB_RPTR 14u
+    vw Vcn.UVD_RB_WPTR 0u
+    vSettle ()
+    let vcnEncWrapPartialOk =
+        devV.Lint.Count = 0 && devV.Lint.Infos = 0 &&
+        devV.Vcn.Fences = vFencesBefore &&
+        devV.Ctx.Regs.[Vcn.UVD_RB_RPTR] = 14u
+
+    // 3c. Mid-command 64-bit overflow (baseA = 0xFFFF_FFFF_FFFF_FFF8, rp=0, wp=4):
+    //     pre-check catches overflow before ReadBytes, emits :overflow lint, zero VM fault latch.
+    setupVcn ()
+    vw Vcn.UVD_RB_BASE_LO 0xFFFFFFF8u
+    vw Vcn.UVD_RB_BASE_HI 0xFFFFFFFFu
+    vw Vcn.UVD_RB_SIZE 16u
+    vw Vcn.UVD_RB_RPTR 0u
+    vw Vcn.UVD_RB_WPTR 4u
+    vSettle ()
+    let vcnEncOvPrecheckOk =
+        hasMsg "HWLINT vcn_enc_ring_fault:" &&
+        hasMsg "ring address overflow at 0xfffffffffffffff8" &&
+        devV.Ctx.Regs.[Mmhub.VM_L2_PROTECTION_FAULT_STATUS] = 0u &&
+        devV.Ctx.Regs.[Vcn.UVD_RB_RPTR] = 0u
+
+    // 3d. Wraparound overflow (baseA = 0xFFFF_FFFF_FFFF_FFD8, rp=8, wp=2, size=16):
+    //     rp=8..9 valid (<2^64), rp=10 overflows -> caught before any ReadBytes, zero VM fault latch.
+    setupVcn ()
+    vw Vcn.UVD_RB_BASE_LO 0xFFFFFFD8u
+    vw Vcn.UVD_RB_BASE_HI 0xFFFFFFFFu
+    vw Vcn.UVD_RB_SIZE 16u
+    vw Vcn.UVD_RB_RPTR 8u
+    vw Vcn.UVD_RB_WPTR 2u
+    vSettle ()
+    let vcnEncWrapOvOk =
+        hasMsg "HWLINT vcn_enc_ring_fault:" &&
+        hasMsg "ring address overflow at 0xffffffffffffffd8" &&
+        devV.Ctx.Regs.[Mmhub.VM_L2_PROTECTION_FAULT_STATUS] = 0u &&
+        devV.Ctx.Regs.[Vcn.UVD_RB_RPTR] = 8u
+
+    check (chipName + " Vega W39 TcAtomic fault/overflow, Gfx9/Sdma4 :overflow keys & VCN1 encRun wraparound")
+        (gAtom64OvOk && gAtom32OvOk && gAtomRdFaultOk && gAtomWrFaultOk &&
+         gWdOvOk && gWdDistinctKeyOk && gCdRdOvOk && gCdWrOvOk && gCleanOk &&
+         sAtomOvOk && sCleanOk &&
+         vcnEncWrapCleanOk && vcnEncWrapPartialOk && vcnEncOvPrecheckOk && vcnEncWrapOvOk)
+        ($"gAtom=({gAtom64OvOk},{gAtom32OvOk},{gAtomRdFaultOk},{gAtomWrFaultOk}) " +
+         $"gOv=({gWdOvOk},{gWdDistinctKeyOk},{gCdRdOvOk},{gCdWrOvOk}) gClean={gCleanOk} " +
+         $"sdma=({sAtomOvOk},{sCleanOk}) vcn=({vcnEncWrapCleanOk},{vcnEncWrapPartialOk},{vcnEncOvPrecheckOk},{vcnEncWrapOvOk})")
+
+let private testNavi22W39Guards () =
+    // 1. Default 3-arg Navi22 constructor stays strictly cold.
+    let coldRaw = TestHost(4096)
+    let coldHost =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (coldRaw :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (coldRaw :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (coldRaw :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (coldRaw :> IAmdHost).IrqMode()
+            member _.SetIntx s = (coldRaw :> IAmdHost).SetIntx s
+            member _.Log(_, _) = () }
+    let coldDev = Navi22(coldHost, None, ReadOnlyMemory<byte>.Empty)
+    let coldOk =
+        not coldDev.PspSosAlive && not coldDev.IhEnabled &&
+        coldDev.SdmaExecuted 0 = 0L && coldDev.CpExecuted = 0L
+
+    let logs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logs.Add msg }
+    let mem = SparseNavi22Memory(12UL <<< 30)
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 8
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let gcOff reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 reg) * 4UL
+    let gcOff1 reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 reg) * 4UL
+    let hasLog (sub: string) = logs |> Seq.exists (fun m -> m.Contains sub)
+    let pkt3 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let writeDwords baseAddr (dws: uint32[]) =
+        dws |> Array.iteri (fun i d -> mem.Write32(baseAddr + uint64 (i * 4), d))
+
+    // 2. CP PACKET3_ATOMIC_MEM 32-bit overflow emits explicit address overflow log.
+    let cRing = 0x240000UL
+    let cData = 0x244000UL
+    let runCp (pkts: uint32[]) =
+        logs.Clear()
+        writeDwords cRing pkts
+        set (gcOff Navi22Regs.CP_RB0_CNTL) 9u
+        set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (cRing >>> 8))
+        set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (cRing >>> 40))
+        set (gcOff Navi22Regs.CP_RB0_RPTR) 0u
+        set (gcOff Navi22Regs.CP_RB0_WPTR) 0u
+        set (gcOff Navi22Regs.CP_RB0_WPTR_HI) 0u
+        set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+        set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+        set (gcOff Navi22Regs.CP_RB0_WPTR) (uint32 pkts.Length)
+    mem.Write64(0UL, 0xDEAD_BEEF_CAFE_BABEUL)
+    runCp [| pkt3 Navi22Regs.PACKET3_ATOMIC_MEM 7; 0x0Fu; 0xFFFFFFFDu; 0xFFFFFFFFu; 5u; 0u; 0u; 0u; 0u |]
+    let cpAtom32OvOk =
+        dev.CpFaulted &&
+        hasLog "GFX10 ATOMIC_MEM address overflow 0xfffffffffffffffd" &&
+        mem.Read64(0UL) = 0xDEAD_BEEF_CAFE_BABEUL
+    // Clean CP ATOMIC_MEM.
+    mem.Write32(cData, 10u)
+    runCp [| pkt3 Navi22Regs.PACKET3_ATOMIC_MEM 7; 0x0Fu; uint32 cData; uint32 (cData >>> 32); 7u; 0u; 0u; 0u; 0u |]
+    let cpAtomCleanOk = not dev.CpFaulted && logs.Count = 0 && mem.Read32(cData) = 17u
+
+    // 3. SDMA0 ATOMIC 32-bit and 64-bit overflows emit explicit address overflow logs.
+    let sRing = 0x200000UL
+    let sData = 0x204000UL
+    let runSdma (pkts: uint32[]) =
+        logs.Clear()
+        writeDwords sRing pkts
+        set (gcOff1 Navi22Regs.SDMA0_UCODE_DATA) 1u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) (8u <<< 1)
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (sRing >>> 8))
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (sRing >>> 40))
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_RPTR) 0u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR) 0u
+        set (gcOff Navi22Regs.SDMA0_F32_CNTL) 0u
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) ((8u <<< 1) ||| 1u)
+        set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR) (uint32 (pkts.Length * 4))
+    runSdma [| (0x0Fu <<< 25) ||| 10u; 0xFFFFFFFDu; 0xFFFFFFFFu; 1u; 0u; 0u; 0u; 0u |]
+    let sdmaAtom32OvOk =
+        dev.SdmaFaulted 0 &&
+        hasLog "SDMA0 ATOMIC address overflow 0xfffffffffffffffd" &&
+        mem.Read64(0UL) = 0xDEAD_BEEF_CAFE_BABEUL
+    runSdma [| (0x2Fu <<< 25) ||| 10u; 0xFFFFFFFCu; 0xFFFFFFFFu; 1u; 0u; 0u; 0u; 0u |]
+    let sdmaAtom64OvOk =
+        dev.SdmaFaulted 0 &&
+        hasLog "SDMA0 ATOMIC address overflow 0xfffffffffffffffc" &&
+        mem.Read64(0UL) = 0xDEAD_BEEF_CAFE_BABEUL
+    // Clean SDMA ATOMIC.
+    mem.Write32(sData, 3u)
+    runSdma [| (0x0Fu <<< 25) ||| 10u; uint32 sData; uint32 (sData >>> 32); 4u; 0u; 0u; 0u; 0u |]
+    let sdmaAtomCleanOk = not (dev.SdmaFaulted 0) && logs.Count = 0 && mem.Read32(sData) = 7u
+
+    check "Navi22 W39 cold 3-arg & 32/64-bit ATOMIC address overflow logs"
+        (coldOk && cpAtom32OvOk && cpAtomCleanOk && sdmaAtom32OvOk && sdmaAtom64OvOk && sdmaAtomCleanOk)
+        $"cold={coldOk} cp=({cpAtom32OvOk},{cpAtomCleanOk}) sdma=({sdmaAtom32OvOk},{sdmaAtom64OvOk},{sdmaAtomCleanOk})"
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -14945,6 +15320,7 @@ let main argv =
             testNavi22W36Guards ()
             testNavi22W37Guards ()
             testNavi22W38Guards ()
+            testNavi22W39Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -14967,5 +15343,6 @@ let main argv =
             testVegaW32Psp10Guards c
             testVegaW37Guards c
             testVegaW38Guards c
+            testVegaW39Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

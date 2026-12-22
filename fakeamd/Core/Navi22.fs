@@ -1651,9 +1651,13 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let size = if wide then 8 else 4
                 let code = aop &&& 0x1Fu
                 if (code <> 7u && code <> 8u && (code < 0xFu || code > 0x19u)) ||
-                   (loopBit <> 0u && code <> 8u) ||
-                   (addr &&& uint64 (size - 1)) <> 0UL ||
-                   addr > UInt64.MaxValue - uint64 (size - 1) then
+                   (loopBit <> 0u && code <> 8u) then
+                    report ($"SDMA{inst} ATOMIC invalid op 0x{aop:x} loop {loopBit} addr 0x{addr:x}")
+                    8, false, true
+                elif addr > UInt64.MaxValue - uint64 (size - 1) then
+                    report ($"SDMA{inst} ATOMIC address overflow 0x{addr:x}")
+                    8, false, true
+                elif (addr &&& uint64 (size - 1)) <> 0UL then
                     report ($"SDMA{inst} ATOMIC invalid op 0x{aop:x} loop {loopBit} addr 0x{addr:x}")
                     8, false, true
                 else
@@ -2351,7 +2355,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                (command <> 0u && not (command = 1u && code = 8u)) then
                                 report ($"GFX10 ATOMIC_MEM invalid op 0x{aop:x} cmd {command} addr 0x{addr:x}")
                                 faulted <- true
-                            elif wide && addr > UInt64.MaxValue - 7UL then
+                            elif addr > UInt64.MaxValue - uint64 (size - 1) then
                                 report ($"GFX10 ATOMIC_MEM address overflow 0x{addr:x}")
                                 faulted <- true
                             elif (addr &&& uint64 (size - 1)) <> 0UL then
