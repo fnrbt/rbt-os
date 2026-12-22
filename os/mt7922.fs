@@ -573,7 +573,7 @@ let mtWaitUntil (state0: MtState) (ms: int) (cond: unit -> bool) =
 
 // Command + wait for its response event; 1 = got it (payload at mtEvt + 36)
 let mtCmd (state0: MtState) (cls: int) (cid: int) (setq: int) (len: int) =
-    if state0.McuQuarantined then 0
+    if state0.McuQuarantined || (state0.Serving && not state0.Activated) then 0
     else
         let seq = mtMcuSend state0 cls cid setq len
         let reply = mtWaitUntil state0 1000 (fun () -> state0.EvtSeq = seq)
@@ -598,7 +598,7 @@ let mtCmd (state0: MtState) (cls: int) (cid: int) (setq: int) (len: int) =
 
 // Command without a response (CE SET)
 let mtCmdNoWait (state0: MtState) (cls: int) (cid: int) (len: int) =
-    if not state0.McuQuarantined then
+    if not state0.McuQuarantined && not (state0.Serving && not state0.Activated) then
         mtMcuSend state0 cls cid 1 len |> ignore
         mtService state0
 
@@ -1241,35 +1241,39 @@ let mtSecKey (state0: MtState) (cipher: int) (idx: int) (flags: int) (key: KPtr)
 
 // ---------------------------------------------------------------- TX (ring 0, TXD + TXP)
 let mtTxFrame (state0: MtState) (fmt: int) (f: KPtr) (len: int) (h: int) (cookie: int) (mgmt: int) (protect: int) =
-    let mutable tok = 0
-    let mutable i = 1
-    while tok = 0 && i < 256 do
-        if kRd64 state0.TxTok ((i * 8) * 1<bytes>) = 0L then tok <- i
-        i <- i + 1
-    if tok = 0 then
+    if not state0.Activated || state0.McuQuarantined then
         if h > 0 then bufRelease h
         0
     else
-        let slot = state0.Tx0Idx
-        let t = kAdd state0.Tx0Buf ((slot * 128) * 1<bytes>)
-        kZero t 64<bytes>
-        let q = if mgmt = 1 then 0x10 else 0
-        kWr32 t 0<bytes> ((len + 32) ||| (q <<< 25))
-        let hl = if fmt = 2 then 24 else 0
-        kWr32 t 4<bytes> (mtApWcid ||| (fmt <<< 16) ||| ((hl / 2) <<< 11) ||| (if fmt = 0 then 1 <<< 15 else 0) ||| (1 <<< 31))
-        if mgmt = 1 then
-            let fc = kRd8 f 0<bytes>
-            kWr32 t 8<bytes> ((1 <<< 31) ||| (((fc >>> 2) &&& 3) <<< 4) ||| ((fc >>> 4) &&& 0xF))
-            kWr32 t 24<bytes> ((if state0.Band = wfBand2 then 0 else 0x4b) <<< 16)
-        kWr32 t 12<bytes> ((if protect = 1 then 2 else 0) ||| (15 <<< 11))
-        kWr16 t 32<bytes> (tok ||| 0x8000)
-        kWr32 t 40<bytes> (dmaLo32 (dmaOfKva f))
-        kWr16 t 44<bytes> (len ||| 0x8000)
-        kWr64 state0.TxTok ((tok * 8) * 1<bytes>) (int64 (if h > 0 then h else -1))
-        kWr64 state0.TxTok ((2048 + tok * 8) * 1<bytes>) (int64 cookie)
-        state0.TxFree <- state0.TxFree + 1
-        state0.Tx0Idx <- mtTxPut state0 0 state0.Tx0 mtTxDataN slot (dmaOfKva t) 64
-        1
+        let mutable tok = 0
+        let mutable i = 1
+        while tok = 0 && i < 256 do
+            if kRd64 state0.TxTok ((i * 8) * 1<bytes>) = 0L then tok <- i
+            i <- i + 1
+        if tok = 0 then
+            if h > 0 then bufRelease h
+            0
+        else
+            let slot = state0.Tx0Idx
+            let t = kAdd state0.Tx0Buf ((slot * 128) * 1<bytes>)
+            kZero t 64<bytes>
+            let q = if mgmt = 1 then 0x10 else 0
+            kWr32 t 0<bytes> ((len + 32) ||| (q <<< 25))
+            let hl = if fmt = 2 then 24 else 0
+            kWr32 t 4<bytes> (mtApWcid ||| (fmt <<< 16) ||| ((hl / 2) <<< 11) ||| (if fmt = 0 then 1 <<< 15 else 0) ||| (1 <<< 31))
+            if mgmt = 1 then
+                let fc = kRd8 f 0<bytes>
+                kWr32 t 8<bytes> ((1 <<< 31) ||| (((fc >>> 2) &&& 3) <<< 4) ||| ((fc >>> 4) &&& 0xF))
+                kWr32 t 24<bytes> ((if state0.Band = wfBand2 then 0 else 0x4b) <<< 16)
+            kWr32 t 12<bytes> ((if protect = 1 then 2 else 0) ||| (15 <<< 11))
+            kWr16 t 32<bytes> (tok ||| 0x8000)
+            kWr32 t 40<bytes> (dmaLo32 (dmaOfKva f))
+            kWr16 t 44<bytes> (len ||| 0x8000)
+            kWr64 state0.TxTok ((tok * 8) * 1<bytes>) (int64 (if h > 0 then h else -1))
+            kWr64 state0.TxTok ((2048 + tok * 8) * 1<bytes>) (int64 cookie)
+            state0.TxFree <- state0.TxFree + 1
+            state0.Tx0Idx <- mtTxPut state0 0 state0.Tx0 mtTxDataN slot (dmaOfKva t) 64
+            1
 
 let mtTxMgmt (state0: MtState) (h: int) (f: KPtr) (len: int) (cookie: int) (protect: int) =
     // the model numbers only QoS data: give non-QoS frames a sequence number

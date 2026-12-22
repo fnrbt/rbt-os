@@ -2402,6 +2402,98 @@ let private testSaeAntiClogChallenge () =
         (parseOk && defHnp && defH2e && acHnp && acH2e)
         $"parse={parseOk} defHnp={defHnp} defH2e={defH2e} acHnp={acHnp} acH2e={acH2e}"
 
+let private testSaeAntiClogLogSilence () =
+    let mkAuthFrame (apMac: byte[]) (staMac: byte[]) (trans: int) (status: int) (rest: byte[]) : Frame =
+        Frame(Array.append (Mgmt.header Fc.AUTH apMac staMac apMac 0) (Mgmt.auth 3 trans status rest))
+
+    let runCase (h2e: bool) (antiClog: bool) =
+        let clock = TestClock()
+        let logs = List<string>()
+        let log = { new IMediumLog with member _.Log(_, msg) = logs.Add msg }
+        let uplink = { new IUplink with member _.Send(_) = true }
+        let medium = Medium(clock, log)
+        let apMac = [| 0x02uy; 0xf5uy; 0xc0uy; 0x00uy; 0x00uy; if h2e then 0x34uy else 0x33uy |]
+        let staMac = [| 0x02uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy; if h2e then 0x44uy else 0x43uy |]
+        let ssid = if h2e then "fsc-log-h2e" else "fsc-log-hnp"
+        let pw = "fsc-test-sae-pass"
+        let specText =
+            $"ssid={ssid},ch=149,sec=wpa3:{pw},bssid={Mac.str apMac},pwe={(if h2e then 1 else 0)}" +
+            (if antiClog then ",anticlog" else "")
+        let spec, _ = EnvSpec.parseAp 0 specText
+        let ap = AccessPoint(medium, uplink, spec)
+        SaeAp.attach ap
+        let rxAuth = List<int * int * byte[]>()
+        let staPort =
+            medium.Attach {
+                new IRadio with
+                    member _.Name = "test-sta"
+                    member _.WouldAck(ra) = ra.SequenceEqual(ReadOnlySpan staMac)
+                    member _.Receive(frame, _) =
+                        let f = Frame frame
+                        if f.TypeSub = Fc.AUTH && f.Body.Length >= 6 then
+                            let trans = int f.Body.[2] ||| (int f.Body.[3] <<< 8)
+                            let status = int f.Body.[4] ||| (int f.Body.[5] <<< 8)
+                            rxAuth.Add(trans, status, f.Body.[6..]) }
+        staPort.Tune(Some spec.Channel)
+        let sta = ApSta(Array.copy staMac)
+        let pwB = Text.Encoding.UTF8.GetBytes pw
+        let pwe =
+            if h2e then SaeCore.pweH2E (SaeCore.pt (Text.Encoding.UTF8.GetBytes ssid) pwB [||]) apMac staMac
+            else SaeCore.pweHnP pwB apMac staMac
+        let staInst = SaeInstance(pwe, h2e)
+        let commitStatus = if h2e then 126 else 0
+        let sendCommit (rest: byte[]) =
+            ap.OnSae(sta, 1, mkAuthFrame apMac staMac 1 commitStatus rest, pw)
+            clock.Advance(2_000_000L)
+        let countWith (needle: string) =
+            logs |> Seq.filter (fun m -> m.Contains(needle, StringComparison.Ordinal)) |> Seq.length
+        let challengeMsg = $"SAE anti-clog challenge (h2e={h2e})"
+        let acceptedMsg = $"SAE anti-clog token accepted (h2e={h2e})"
+
+        if not antiClog then
+            sendCommit staInst.CommitBody
+            let okAuth = rxAuth.Count = 1 && (let t, s, _ = rxAuth.[0] in t = 1 && s = commitStatus) && not (isNull sta.Sae)
+            let silent = countWith "SAE anti-clog" = 0
+            okAuth && silent
+        else
+            // 1. Missing token -> exactly 1 challenge, 0 accepted
+            sendCommit staInst.CommitBody
+            let c1 = countWith challengeMsg = 1 && countWith acceptedMsg = 0
+            let _, s0, cBody = rxAuth.[0]
+            let tok = if h2e then cBody.[5..] else cBody.[2..]
+            let wrap (t: byte[]) =
+                if h2e then Array.concat [ staInst.CommitBody; [| 255uy; byte (1 + t.Length); 93uy |]; t ]
+                else Array.concat [ [| 19uy; 0uy |]; t; staInst.CommitBody.[2..] ]
+            // 2. Wrong token -> 2 challenges, 0 accepted
+            let bad = Array.copy tok
+            bad.[0] <- bad.[0] ^^^ 0xFFuy
+            sendCommit (wrap bad)
+            let c2 = countWith challengeMsg = 2 && countWith acceptedMsg = 0
+            // 3. Matching token -> still 2 challenges, 1 accepted
+            sendCommit (wrap tok)
+            let c3 =
+                s0 = 76 && countWith challengeMsg = 2 && countWith acceptedMsg = 1 &&
+                rxAuth.Count = 3 && (let _, sc, _ = rxAuth.[2] in sc = commitStatus) && not (isNull sta.Sae)
+            // 4. Confirm does not emit extra anti-clog lines
+            let _, _, apCommit = rxAuth.[2]
+            let confirmOk =
+                if staInst.PeerCommit(apCommit.[2..33], apCommit.[34..97]) then
+                    let confirmBody =
+                        Array.append [| byte staInst.SendConfirm; byte (staInst.SendConfirm >>> 8) |] (staInst.OwnConfirm())
+                    ap.OnSae(sta, 2, mkAuthFrame apMac staMac 2 0 confirmBody, pw)
+                    clock.Advance(2_000_000L)
+                    sta.SaeAuthed && countWith challengeMsg = 2 && countWith acceptedMsg = 1
+                else false
+            c1 && c2 && c3 && confirmOk
+
+    let offHnp = runCase false false
+    let offH2e = runCase true false
+    let onHnp = runCase false true
+    let onH2e = runCase true true
+    check "sae-anticlog-log-silence"
+        (offHnp && offH2e && onHnp && onH2e)
+        $"offHnp={offHnp} offH2e={offH2e} onHnp={onHnp} onH2e={onH2e}"
+
 let private testIwlOnScanActivatedResumeFailedGuard () =
     // Deterministic mirror of os/iwl.fs:iwlOnScan guard ordering (Wave 10).
     let mutable scanStarts = 0
@@ -2512,6 +2604,7 @@ let main _ =
         testMt7922DmaInitResetsDrxPtr ()
         testIwlResumeFailedLatchSymmetry ()
         testSaeAntiClogChallenge ()
+        testSaeAntiClogLogSilence ()
         testIwlOnScanActivatedResumeFailedGuard ()
         testMt7922RecoverMcuResumeFailedGuard ()
     finally

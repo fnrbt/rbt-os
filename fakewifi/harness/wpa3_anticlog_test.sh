@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Opt-in WPA3-SAE anti-clogging token challenge (status 76) live test.
 #
-# Exercises both hunting-and-pecking (pwe=0,anticlog) and hash-to-element
-# (pwe=1,anticlog) end-to-end against fakewifi/Air/Sae.fs on remote vst KVM
-# runs, verifying:
+# Exercises hunting-and-pecking (pwe=0,anticlog), hash-to-element
+# (pwe=1,anticlog), and optional 6 GHz H2E (ch=6g:37,pwe=1,anticlog) end-to-end
+# against fakewifi/Air/Sae.fs on remote vst KVM runs, verifying:
 #   - AP sent SAE status 76 anti-clogging challenge
 #   - guest retried commit with the matching token (HnP raw / H2E ext IE 255/93)
 #   - AP accepted token and completed SAE + 4-way handshake
@@ -14,9 +14,10 @@
 #   wpa3_anticlog_test.sh [EFI_PATH]
 #
 # Environment:
-#   WIFI_CHIP=iwl|mt7922   (default: iwl)
-#   IWL_PLATFORM=adl-p     (used when WIFI_CHIP=iwl; validated by iwl_platform.sh)
-#   SAE_MODES="hnp h2e"    (space-separated subset of: hnp h2e)
+#   WIFI_CHIP=iwl|mt7922       (default: iwl)
+#   IWL_PLATFORM=adl-p         (used when WIFI_CHIP=iwl; validated by iwl_platform.sh)
+#   SAE_MODES="hnp h2e"        (space-separated subset of: hnp h2e h2e-6g)
+#                              (h2e-6g requires 6 GHz-capable target: ax210, adl-p, adl-s, mt7922)
 set -euo pipefail
 H=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$H/../.." && pwd)
@@ -48,8 +49,12 @@ case "$chip" in
 esac
 
 for mode in $modes; do
-    if [[ $mode != hnp && $mode != h2e ]]; then
-        echo "INVALID SAE mode '$mode': expected hnp or h2e" >&2
+    if [[ $mode != hnp && $mode != h2e && $mode != h2e-6g ]]; then
+        echo "INVALID SAE mode '$mode': expected hnp, h2e, or h2e-6g" >&2
+        exit 2
+    fi
+    if [[ $mode == h2e-6g && $chip == iwl && -z ${WF_PNVM:-} ]]; then
+        echo "INVALID SAE mode '$mode' for non-6GHz platform '$iwl_plat': requires ax210, adl-p, adl-s, or WIFI_CHIP=mt7922" >&2
         exit 2
     fi
 done
@@ -69,15 +74,20 @@ echo "=== wpa3_anticlog_test: chip=$chip platform=${iwl_plat} modes=($modes) wor
 
 run_mode() {
     local mode=$1
-    local pwe=0 h2e_flag=false
+    local pwe=0 h2e_flag=false ch="149" mode_bssid="$bssid"
     if [[ $mode == h2e ]]; then
         pwe=1
         h2e_flag=true
+    elif [[ $mode == h2e-6g ]]; then
+        pwe=1
+        h2e_flag=true
+        ch="6g:37"
+        mode_bssid="02:f5:c0:00:00:04"
     fi
-    local env_spec="ssid=fsc-wpa3,ch=149,sec=wpa3:fsc-sae-password,bssid=$bssid,pwe=$pwe,anticlog"
+    local env_spec="ssid=fsc-wpa3,ch=$ch,sec=wpa3:fsc-sae-password,bssid=$mode_bssid,pwe=$pwe,anticlog"
     local W="$W_BASE/$mode"
     mkdir -p "$W/os"
-    echo "--- wpa3_anticlog_test [$chip/$mode]: pwe=$pwe anticlog=1 workdir=$W ---"
+    echo "--- wpa3_anticlog_test [$chip/$mode]: ch=$ch pwe=$pwe anticlog=1 workdir=$W ---"
 
     if [[ $chip == iwl ]]; then
         IWL_PLATFORM="$iwl_plat" \
@@ -117,14 +127,20 @@ if accepted_marker not in model:
 if not re.search(r"ap\[fsc-wpa3\]: [0-9a-f:]+: 4-way handshake complete", model):
     errors.append("model.log missing fsc-wpa3 4-way handshake complete")
 
-if mode == "h2e":
+if mode in ("h2e", "h2e-6g"):
     if "[WPA] SAE commit (H2E)" not in serial:
         errors.append("serial.log missing '[WPA] SAE commit (H2E)'")
+    if "[WPA] SAE anti-clog retry (H2E)" not in serial:
+        errors.append("serial.log missing '[WPA] SAE anti-clog retry (H2E)'")
+    if mode == "h2e-6g" and not re.search(r"\[WIFITEST\] bss 'fsc-wpa3' [0-9a-f:]+ band 2 ch 37 .* sec wpa3 .* h2e 1", serial):
+        errors.append("serial.log missing 6 GHz H2E BSS (band 2 ch 37 h2e 1)")
 else:
     if re.search(r"\[WPA\] SAE commit\r?$", serial, re.M) is None:
         errors.append("serial.log missing HnP '[WPA] SAE commit'")
     if "[WPA] SAE commit (H2E)" in serial:
         errors.append("serial.log unexpectedly used H2E in hnp mode")
+    if re.search(r"\[WPA\] SAE anti-clog retry\r?$", serial, re.M) is None:
+        errors.append("serial.log missing HnP '[WPA] SAE anti-clog retry'")
 
 for marker in (
     "[WPA] SAE authenticated",

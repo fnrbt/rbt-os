@@ -950,7 +950,7 @@ let iwlWaitUntil (state0: IwlState) (ms: int) (cond: unit -> bool) =
 
 // Send a command and wait for its response (1 = got it)
 let iwlCmd (state0: IwlState) (grp: int) (cmd: int) (len: int) =
-    if (state0.Rfkill = 1 && not state0.Resuming) || iwlBlocked state0 then 0
+    if not state0.Activated || (state0.Rfkill = 1 && not state0.Resuming) || iwlBlocked state0 then 0
     else
         let seq = iwlCmdSend state0 grp cmd len
         let ok = iwlWaitUntil state0 500 (fun () -> state0.RespSeq = seq)
