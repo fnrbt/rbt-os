@@ -294,7 +294,11 @@ type VmView(hub: VmHub, mem: PhysMem, vmid: int) =
             let firstOff = int (va &&& 0xFFFUL)
             if len <= 4096 - firstOff then
                 match hub.Translate(vmid, va, true) with
-                | Phys p -> mem.Write(p, buf, off, len)
+                | Phys p ->
+                    if mem.Write(p, buf, off, len) then true
+                    else
+                        lastFault <- $"physical write fault at 0x{p:x}"
+                        false
                 | Fault why ->
                     lastFault <- why
                     hub.LatchFault(vmid, va, true)
@@ -330,6 +334,7 @@ type VmView(hub: VmHub, mem: PhysMem, vmid: int) =
                                 backups.[j] <- prev
                         ok <- mem.Write(p, buf, sOff, n)
                         if not ok then
+                            lastFault <- $"physical write fault at 0x{p:x}"
                             for k = j - 1 downto 0 do
                                 let prev = backups.[k]
                                 if not (isNull prev) then
