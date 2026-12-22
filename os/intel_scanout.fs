@@ -1048,6 +1048,18 @@ let edpDpcdDisplayControl = 0x720
 let edpDpcdBacklightModeSet = 0x721
 let edpDpcdBacklightBrightnessMsb = 0x722
 let edpDpcdBacklightBrightnessLsb = 0x723
+let edpDpcdPwmgenBitCount = 0x724
+let edpDpcdPwmgenBitCountCapMin = 0x725
+let edpDpcdPwmgenBitCountCapMax = 0x726
+let edpDpcdBacklightFreqSet = 0x728
+let edpDpcdBacklightFreqCapMinMsb = 0x72A
+let edpDpcdBacklightFreqCapMinMid = 0x72B
+let edpDpcdBacklightFreqCapMinLsb = 0x72C
+let edpDpcdBacklightFreqCapMaxMsb = 0x72D
+let edpDpcdBacklightFreqCapMaxMid = 0x72E
+let edpDpcdBacklightFreqCapMaxLsb = 0x72F
+let edpBacklightFreqBaseKhz = 27000
+let edpPwmgenBitCountMask = 0x1F
 
 // 0x701: DP_EDP_GENERAL_CAP_1
 let edpTconBlcAdjCap = 1 <<< 0
@@ -1058,10 +1070,15 @@ let edpBlcAuxEnableCap = 1 <<< 2
 let edpBlcPwmPinCap = 1 <<< 0
 let edpBlcAuxSetCap = 1 <<< 1
 let edpBlcByteCountBit = 1 <<< 2
+let edpBlcAuxPwmProductCap = 1 <<< 3
+let edpBlcFreqPwmPinPassthruCap = 1 <<< 4
 let edpBlcFreqAuxSetCap = 1 <<< 5
+let edpBlcDynamicCap = 1 <<< 6
+let edpBlcVblankUpdateCap = 1 <<< 7
 
 // 0x720: DP_EDP_DISPLAY_CONTROL_REGISTER
 let edpBlcEnable = 1 <<< 0
+let edpBlcVblankUpdateEn = 1 <<< 7
 
 // 0x721: DP_EDP_BACKLIGHT_MODE_SET_REGISTER
 let edpBlcModeMask = 0x3
@@ -1069,7 +1086,9 @@ let edpBlcModePwm = 0x0
 let edpBlcModePreset = 0x1
 let edpBlcModeDpcd = 0x2
 let edpBlcModeProduct = 0x3
+let edpBlcFreqPwmPinPassthruEn = 1 <<< 2
 let edpBlcFreqAuxSetEn = 1 <<< 3
+let edpBlcDynamicEn = 1 <<< 4
 
 // Decode DPCD 0x701..0x704 capability bytes.
 // Returns struct (auxSupported, auxEnable, lsbUsed, maxLevel).
@@ -1086,6 +1105,35 @@ let edpAuxBlcDecodeCaps cap701 cap702 cap703 cap704 =
         let maxLvl = if not auxSet then 0 elif lsb then 0xFFFF else 0xFF
         struct (auxSet, auxEn, lsb, maxLvl)
 
+// Decode extended DPCD 0x701..0x702 capability flags:
+//  - freqAuxCap:   0x702[5] DP_EDP_BACKLIGHT_FREQ_AUX_SET_CAP (requires TCON+AUX set)
+//  - dynamicCap:   0x702[6] DP_EDP_DYNAMIC_BACKLIGHT_CAP
+//  - vblankCap:    0x702[7] DP_VBLANK_BACKLIGHT_UPDATE_CAP
+//  - hybridPwmAux: TCON adj + PWM-pin brightness (0x702[0]) + AUX enable (0x701[2])
+//  - pwmPinCap:    0x702[0] DP_EDP_BACKLIGHT_BRIGHTNESS_PWM_PIN_CAP
+//  - auxEnableCap: 0x701[2] DP_EDP_BACKLIGHT_AUX_ENABLE_CAP
+// Any negative byte yields all false.
+let edpAuxBlcDecodeFlags cap701 cap702 =
+    if cap701 < 0 || cap702 < 0 then
+        struct (false, false, false, false, false, false)
+    else
+        let c1 = cap701 &&& 0xFF
+        let c2 = cap702 &&& 0xFF
+        let tconAdj = (c1 &&& edpTconBlcAdjCap) <> 0
+        let pwmPinCap = (c2 &&& edpBlcPwmPinCap) <> 0
+        let auxEnableCap = (c1 &&& edpBlcAuxEnableCap) <> 0
+        let auxSetCap = tconAdj && (c2 &&& edpBlcAuxSetCap) <> 0
+        let freqAuxCap = auxSetCap && (c2 &&& edpBlcFreqAuxSetCap) <> 0
+        let dynamicCap = (c2 &&& edpBlcDynamicCap) <> 0
+        let vblankCap = (c2 &&& edpBlcVblankUpdateCap) <> 0
+        let hybridPwmAux = tconAdj && pwmPinCap && auxEnableCap
+        struct (freqAuxCap, dynamicCap, vblankCap, hybridPwmAux, pwmPinCap, auxEnableCap)
+
+// Convenience check for hybrid PWM-pin brightness + AUX enable panels.
+let edpAuxBlcIsHybrid cap701 cap702 =
+    let struct (_, _, _, hybridPwmAux, _, _) = edpAuxBlcDecodeFlags cap701 cap702
+    hybridPwmAux
+
 // Encode 0x721 (DP_EDP_BACKLIGHT_MODE_SET_REGISTER): select DPCD (2) or PWM (0)
 // control mode while preserving other bits. Returns -1 on unreadable curMode.
 let edpAuxBlcModeVal curMode useDpcd =
@@ -1094,6 +1142,25 @@ let edpAuxBlcModeVal curMode useDpcd =
         let m = if useDpcd then edpBlcModeDpcd else edpBlcModePwm
         ((curMode &&& 0xFF) &&& ~~~edpBlcModeMask) ||| m
 
+// Encode 0x721 toggling DP_EDP_BACKLIGHT_FREQ_AUX_SET_ENABLE (bit 3).
+// Returns -1 on unreadable curMode.
+let edpAuxBlcFreqEnVal curMode enable =
+    if curMode < 0 then -1
+    else
+        let v = curMode &&& 0xFF
+        if enable then v ||| edpBlcFreqAuxSetEn else v &&& ~~~edpBlcFreqAuxSetEn
+
+// Encode 0x721 with mode, FREQ_AUX_SET_ENABLE (bit 3), and DYNAMIC_ENABLE (bit 4).
+// Returns -1 on unreadable curMode.
+let edpAuxBlcModeValEx curMode useDpcd freqAuxEn dynamicEn =
+    if curMode < 0 then -1
+    else
+        let m = if useDpcd then edpBlcModeDpcd else edpBlcModePwm
+        let mutable v = ((curMode &&& 0xFF) &&& ~~~edpBlcModeMask) ||| m
+        if freqAuxEn then v <- v ||| edpBlcFreqAuxSetEn else v <- v &&& ~~~edpBlcFreqAuxSetEn
+        if dynamicEn then v <- v ||| edpBlcDynamicEn else v <- v &&& ~~~edpBlcDynamicEn
+        v
+
 // Encode 0x720 (DP_EDP_DISPLAY_CONTROL_REGISTER): toggle DP_EDP_BACKLIGHT_ENABLE
 // (bit 0) while preserving other bits. Returns -1 on unreadable curCtl.
 let edpAuxBlcDisplayCtlVal curCtl enable =
@@ -1101,6 +1168,88 @@ let edpAuxBlcDisplayCtlVal curCtl enable =
     else
         let v = curCtl &&& 0xFF
         if enable then v ||| edpBlcEnable else v &&& ~~~edpBlcEnable
+
+// Encode 0x720 toggling DP_EDP_BACKLIGHT_ENABLE (bit 0) and
+// DP_VBLANK_BACKLIGHT_UPDATE_ENABLE (bit 7). Returns -1 on unreadable curCtl.
+let edpAuxBlcDisplayCtlValEx curCtl enable vblankSync =
+    if curCtl < 0 then -1
+    else
+        let mutable v = curCtl &&& 0xFF
+        if enable then v <- v ||| edpBlcEnable else v <- v &&& ~~~edpBlcEnable
+        if vblankSync then v <- v ||| edpBlcVblankUpdateEn else v <- v &&& ~~~edpBlcVblankUpdateEn
+        v
+
+// Decode 24-bit big-endian DPCD frequency capability (0x72A..0x72C or 0x72D..0x72F).
+// Returns -1 if any byte is negative (AUX read error).
+let edpAuxBlcDecodeFreqCap msb mid lsb =
+    if msb < 0 || mid < 0 || lsb < 0 then -1
+    else ((msb &&& 0xFF) <<< 16) ||| ((mid &&& 0xFF) <<< 8) ||| (lsb &&& 0xFF)
+
+// Decode DPCD 0x725 (MIN) and 0x726 (MAX) PWM generator bit-count capabilities.
+// Returns struct (ok, pnMin, pnMax). Rejects negative bytes, inverted or >16 bounds.
+let edpAuxBlcDecodePwmgenRange capMin capMax =
+    if capMin < 0 || capMax < 0 then struct (false, 0, 0)
+    else
+        let pnMin = capMin &&& edpPwmgenBitCountMask
+        let pnMax = capMax &&& edpPwmgenBitCountMask
+        if pnMin > pnMax || pnMax > 16 then struct (false, 0, 0)
+        else struct (true, pnMin, pnMax)
+
+// Validate and mask DP_EDP_BACKLIGHT_FREQ_SET (0x728) pre-divider (1..255).
+// Returns -1 for out-of-range values.
+let edpAuxBlcEncodeFreqSet freqSet =
+    if freqSet < 1 || freqSet > 255 then -1
+    else freqSet &&& 0xFF
+
+// Decode DP_EDP_BACKLIGHT_FREQ_SET (0x728). Returns -1 on negative read error;
+// 0 indicates no AUX pre-divider is programmed.
+let edpAuxBlcDecodeFreqSet raw =
+    if raw < 0 then -1
+    else raw &&& 0xFF
+
+// Compute PWM frequency (Hz) from VESA eDP 1.4 27 MHz / (F * 2^Pn).
+// Returns 0 on invalid pre-divider or bit count.
+let edpAuxBlcFreqHzFromPreDivider f pn =
+    if f < 1 || f > 255 || pn < 0 || pn > 16 then 0
+    else
+        let denom = int64 f * (1L <<< pn)
+        int ((int64 edpBacklightFreqBaseKhz * 1000L + denom / 2L) / denom)
+
+// Compute optimal (pn, freqSet) for DP_EDP_PWMGEN_BIT_COUNT (0x724) and
+// DP_EDP_BACKLIGHT_FREQ_SET (0x728) matching Linux drm_edp_backlight_init /
+// intel_dp_aux_backlight.c: 27 MHz / (F * 2^Pn) within +/-25% tolerance and
+// optional capMinFxp/capMaxFxp bounds (0 = unbounded). Picks largest pn in
+// [pnMin..pnMax] for highest brightness granularity.
+let edpAuxBlcCalcFreqPreDivider targetHz pnMin pnMax capMinFxp capMaxFxp =
+    if targetHz <= 0 || pnMin < 0 || pnMax < pnMin || pnMax > 16 || capMinFxp < 0 || capMaxFxp < 0 then
+        struct (false, 0, 0)
+    else
+        let baseHz = int64 edpBacklightFreqBaseKhz * 1000L
+        let t = int64 targetHz
+        let fxp = (baseHz + t / 2L) / t
+        let mutable fxpMin = (fxp * 3L + 2L) / 4L
+        let mutable fxpMax = (fxp * 5L + 2L) / 4L
+        if capMinFxp > 0 && int64 capMinFxp > fxpMin then fxpMin <- int64 capMinFxp
+        if capMaxFxp > 0 && int64 capMaxFxp < fxpMax then fxpMax <- int64 capMaxFxp
+        if fxp <= 0L || fxpMin > fxpMax then
+            struct (false, 0, 0)
+        else
+            let mutable found = false
+            let mutable bestPn = 0
+            let mutable bestF = 0
+            let mutable pn = pnMax
+            while not found && pn >= pnMin do
+                let p = 1L <<< pn
+                let rawF = (fxp + p / 2L) / p
+                let f = if rawF < 1L then 1L elif rawF > 255L then 255L else rawF
+                let curFxp = f * p
+                if curFxp >= fxpMin && curFxp <= fxpMax then
+                    found <- true
+                    bestPn <- pn
+                    bestF <- int f
+                pn <- pn - 1
+            if found then struct (true, bestPn, bestF)
+            else struct (false, 0, 0)
 
 // Encode brightness level to DPCD 0x722 (MSB) / 0x723 (LSB).
 // Returns struct (msb, lsb, nBytes); nBytes = 2 for 16-bit, 1 for 8-bit.

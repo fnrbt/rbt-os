@@ -1641,6 +1641,12 @@ let mutable intelAuxBlcLsb = 0           // 1 when 16-bit (MSB+LSB), 0 when 8-bi
 let mutable intelAuxBlcEn = 0            // 1 when DP_EDP_BACKLIGHT_AUX_ENABLE_CAP is set
 let mutable intelAuxBlcPort = 0          // eDP AUX channel / port index (port A = 0)
 let mutable intelAuxBlcMax = 0           // 0xFF (8-bit) or 0xFFFF (16-bit)
+let mutable intelAuxBlcFreqAuxCap = 0    // 1 when DP_EDP_BACKLIGHT_FREQ_AUX_SET_CAP (0x702[5])
+let mutable intelAuxBlcDynCap = 0        // 1 when DP_EDP_DYNAMIC_BACKLIGHT_CAP (0x702[6])
+let mutable intelAuxBlcVblankCap = 0     // 1 when DP_VBLANK_BACKLIGHT_UPDATE_CAP (0x702[7])
+let mutable intelAuxBlcHybrid = 0        // 1 when PWM-pin brightness + AUX enable panel
+let mutable intelAuxBlcFreqSet = 0       // programmed DP_EDP_BACKLIGHT_FREQ_SET (0x728), 0 if unset
+let mutable intelAuxBlcPwmPn = 0         // programmed DP_EDP_PWMGEN_BIT_COUNT (0x724)
 
 let intelPanelIsOn () = if ((intelRd ((regPpStatus 0) * 1<regoff>)) &&& ppOnIdleMask) = ppOnIdle then 1 else 0
 
@@ -1682,7 +1688,7 @@ let intelPanelPowerOff () =
     if intelBlc >= 0 && (IntelScanout.backlightLayoutOf gpuPciDid intelDisplayVer (intelPchIsCnp = 1) = IntelScanout.blcLayoutBxt || intelBlc = 0) then
         let blc0 = intelRd ((regBlcCtl intelBlc) * 1<regoff>)
         if blc0 <> -1 then intelWr ((regBlcCtl intelBlc) * 1<regoff>) (blc0 &&& ~~~blcPwmEnable)
-    elif intelAuxBlcReady = 1 && intelAuxBlcEn = 1 then
+    if (intelAuxBlcReady = 1 || intelAuxBlcHybrid = 1) && intelAuxBlcEn = 1 then
         let read reg = intelRd (reg * 1<regoff>)
         let write reg value = intelWr (reg * 1<regoff>) value
         let struct (ok, c720, _, _, _) =
@@ -1842,6 +1848,12 @@ let intelAuxBlcProbe (port: int) =
     intelAuxBlcLsb <- 0
     intelAuxBlcEn <- 0
     intelAuxBlcMax <- 0
+    intelAuxBlcFreqAuxCap <- 0
+    intelAuxBlcDynCap <- 0
+    intelAuxBlcVblankCap <- 0
+    intelAuxBlcHybrid <- 0
+    intelAuxBlcFreqSet <- 0
+    intelAuxBlcPwmPn <- 0
     if not (IntelScanout.vbtBlcIsAux vbtBlcType vbtBlcMethod) then 0
     else
         let read reg = intelRd (reg * 1<regoff>)
@@ -1853,8 +1865,19 @@ let intelAuxBlcProbe (port: int) =
             0
         else
             let struct (auxSet, auxEn, lsb, maxLvl) = IntelScanout.edpAuxBlcDecodeCaps c701 c702 c703 c704
+            let struct (freqAuxCap, dynCap, vblankCap, hybridPwmAux, _, _) =
+                IntelScanout.edpAuxBlcDecodeFlags c701 c702
+            intelAuxBlcFreqAuxCap <- if freqAuxCap then 1 else 0
+            intelAuxBlcDynCap <- if dynCap then 1 else 0
+            intelAuxBlcVblankCap <- if vblankCap then 1 else 0
+            intelAuxBlcHybrid <- if hybridPwmAux then 1 else 0
             if not auxSet then
-                putS "[GPU-INTEL] eDP AUX backlight unsupported by DPCD caps\n"
+                if hybridPwmAux then
+                    intelAuxBlcPort <- port
+                    intelAuxBlcEn <- if auxEn then 1 else 0
+                    putS "[GPU-INTEL] eDP hybrid PWM-pin + AUX-enable panel\n"
+                else
+                    putS "[GPU-INTEL] eDP AUX backlight unsupported by DPCD caps\n"
                 0
             else
                 intelAuxBlcPort <- port
@@ -1866,8 +1889,70 @@ let intelAuxBlcProbe (port: int) =
                 putd (if lsb then 16 else 8)
                 putS "-bit aux-en="
                 putd intelAuxBlcEn
+                putS " freq-aux="
+                putd intelAuxBlcFreqAuxCap
+                putS " dyn="
+                putd intelAuxBlcDynCap
+                putS " vblank="
+                putd intelAuxBlcVblankCap
+                if hybridPwmAux then putS " hybrid=1"
                 nl ()
                 1
+
+let intelAuxBlcSetFreq (targetHz: int) =
+    if intelAuxBlcReady = 0 || intelAuxBlcFreqAuxCap = 0 || targetHz <= 0 then 0
+    else
+        let read reg = intelRd (reg * 1<regoff>)
+        let write reg value = intelWr (reg * 1<regoff>) value
+        let struct (okPn, rMin, rMax, _, _) =
+            IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCountCapMin 2 read write delayUs
+        let struct (pnOk, pnMin, pnMax) =
+            if okPn then IntelScanout.edpAuxBlcDecodePwmgenRange rMin rMax else struct (false, 0, 0)
+        if not pnOk then
+            putS "[GPU-INTEL] eDP AUX freq PWMGEN range read FAILED\n"
+            0
+        else
+            let struct (okLo, l0, l1, l2, _) =
+                IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightFreqCapMinMsb 3 read write delayUs
+            let struct (okHi, h0, h1, h2, _) =
+                IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightFreqCapMaxMsb 3 read write delayUs
+            let capMin = if okLo then IntelScanout.edpAuxBlcDecodeFreqCap l0 l1 l2 else -1
+            let capMax = if okHi then IntelScanout.edpAuxBlcDecodeFreqCap h0 h1 h2 else -1
+            if capMin < 0 || capMax < 0 then
+                putS "[GPU-INTEL] eDP AUX freq cap read FAILED\n"
+                0
+            else
+                let struct (fitOk, pn, f) =
+                    IntelScanout.edpAuxBlcCalcFreqPreDivider targetHz pnMin pnMax capMin capMax
+                let encF = if fitOk then IntelScanout.edpAuxBlcEncodeFreqSet f else -1
+                if encF < 0 then
+                    putS "[GPU-INTEL] eDP AUX freq no divider for target Hz\n"
+                    0
+                else
+                    let wrPn = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdPwmgenBitCount (pn &&& IntelScanout.edpPwmgenBitCountMask) 0 1 read write delayUs
+                    let wrF = IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdBacklightFreqSet encF 0 1 read write delayUs
+                    if not (wrPn && wrF) then
+                        putS "[GPU-INTEL] eDP AUX freq write FAILED\n"
+                        0
+                    else
+                        let struct (okM, c721, _, _, _) =
+                            IntelScanout.edpAuxDpcdRead4 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet 1 read write delayUs
+                        let nextMode = if okM then IntelScanout.edpAuxBlcFreqEnVal c721 true else -1
+                        if nextMode < 0 then 0
+                        elif nextMode <> (c721 &&& 0xFF) &&
+                             not (IntelScanout.edpAuxDpcdWrite2 intelAuxBlcPort IntelScanout.edpDpcdBacklightModeSet nextMode 0 1 read write delayUs) then
+                            0
+                        else
+                            intelAuxBlcFreqSet <- encF
+                            intelAuxBlcPwmPn <- pn
+                            putS "[GPU-INTEL] eDP AUX freq set: pn="
+                            putd pn
+                            putS " f="
+                            putd encF
+                            putS " ("
+                            putd (IntelScanout.edpAuxBlcFreqHzFromPreDivider encF pn)
+                            putS " Hz)\n"
+                            1
 
 let intelAuxBlcEnable (enable: bool) =
     if intelAuxBlcReady = 0 then 0
@@ -1922,6 +2007,9 @@ let intelAuxBlcInit () =
                 let _ = intelAuxBlcEnable true
                 ()
         else
+            if intelAuxBlcFreqAuxCap = 1 && vbtBlcHz > 0 then
+                let _ = intelAuxBlcSetFreq vbtBlcHz
+                ()
             if intelAuxBlcSetPct 100 = 1 then
                 let _ = intelAuxBlcEnable true
                 ()
