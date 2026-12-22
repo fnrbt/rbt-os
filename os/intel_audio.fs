@@ -258,6 +258,18 @@ let mdAudioSyncDpLink (a: DisplayAudio) (s: int) (p: int) =
 let private adNotify (a: DisplayAudio) (port: int) =
     endpointTrySend a.Wire.Send (adEvNotify ||| (port <<< 8)) |> ignore
 
+// Re-program AUD_TS_CDCLK_M/N on display 13+ after a runtime CDCLK change
+// (cdclk_change_post).  Safe no-op when audio is uninitialized, displayVer < 13,
+// or newCdclk is non-positive / below 400 kHz / -1.
+let adOnCdclkChange (a: DisplayAudio) (newCdclk: int) =
+    if a.Initialized then
+        let ver = (mdI ()).DisplayVer
+        if ver >= 13 then
+            let tsN = IntelScanout.audioTsCdclkN newCdclk
+            if tsN > 0 then
+                intelWr (regAudTsCdclkN * 1<regoff>) tsN
+                intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
+
 // intel_audio_component_init + cdclk_change_post: AUD_FREQ_CNTRL value to
 // restore at get_power (BIOS value on Gen9..11, AUD_FREQ_GEN12 on Gen12+);
 // AUD_TS_CDCLK M/N on display 13+.
@@ -269,11 +281,7 @@ let private adInitOnce (a: DisplayAudio) =
             a.Initialized <- true
             let saved = if ver >= 12 then audFreqGen12 else intelRd (regAudFreqCntrl * 1<regoff>)
             a.FreqCntrl <- IntelScanout.audioFreqCntrlVal ver saved
-            if ver >= 13 then
-                let tsN = IntelScanout.audioTsCdclkN mdCdclk
-                if tsN > 0 then
-                    intelWr (regAudTsCdclkN * 1<regoff>) tsN
-                    intelWr (regAudTsCdclkM * 1<regoff>) (60 ||| (1 <<< 31))
+            adOnCdclkChange a mdCdclk
 
 let private adActiveSlots (a: DisplayAudio) =
     let mutable n = 0

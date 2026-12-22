@@ -508,6 +508,11 @@ let mdEnsureCdclk (clk: int) (portClk: int) =
     let volt = if portClk > 594000 then 2 else 0
     if want <> mdCdclk || volt > mdVoltLevel then mdSetCdclk want volt
 
+let private mdEnsureCdclkAudio (audio: DisplayAudio) (clk: int) (portClk: int) =
+    let prev = mdCdclk
+    mdEnsureCdclk clk portClk
+    if mdCdclk <> prev then adOnCdclkChange audio mdCdclk
+
 // ----------------------------------------------------------------------------
 // DP / eDP enable (tgl_ddi_pre_enable_dp + hsw_crtc_enable).
 // ----------------------------------------------------------------------------
@@ -577,7 +582,7 @@ let private mdDpFallback (s: int) (clk: int) =
             i <- i - 1
         found
 
-let private mdEnableDp (s: int) (p: int) (m: int) (retrain: bool) =
+let private mdEnableDp (audio: DisplayAudio) (s: int) (p: int) (m: int) (retrain: bool) =
     let clk = mdModeClk s m
     let startRate = moRate.[s]
     let startLanes = moLanes.[s]
@@ -605,7 +610,7 @@ let private mdEnableDp (s: int) (p: int) (m: int) (retrain: bool) =
                 if more = 1 && retrySst && moRate.[s] = startRate && moLanes.[s] = startLanes then
                     more <- mdDpFallback s clk
                 // A higher-rate fallback may cross the port voltage boundary.
-                if more = 1 then mdEnsureCdclk clk moRate.[s]
+                if more = 1 then mdEnsureCdclkAudio audio clk moRate.[s]
     ok
 
 // ----------------------------------------------------------------------------
@@ -755,9 +760,9 @@ let mdEnableOn (s: int) (p: int) (m: int) =
     mdEnsureCdclk mpClk.[p] moRate.[s]
     mdDdbUpdate (mdActiveMask ()) p
 
-let private mdEnableDpAll (s: int) (p: int) (m: int) (retrain: bool) =
+let private mdEnableDpAll (audio: DisplayAudio) (s: int) (p: int) (m: int) (retrain: bool) =
     if moKind.[s] = 4 then mdEdpPanelOn ()
-    let ok = mdEnableDp s p m retrain
+    let ok = mdEnableDp audio s p m retrain
     if ok = 1 then
         mdPipeSetup s p m
         mdDpMn s p
@@ -796,8 +801,10 @@ let private mdEnableMode audio (s: int) (p: int) (m: int) (retrain: bool) =
         0
     else
         let prevRate = moRate.[s]
+        let prevCdclk = mdCdclk
         mdEnableOn s p m
-        let link = if moIsDp s = 1 then mdEnableDpAll s p m retrain else mdEnableHdmi s p m
+        if mdCdclk <> prevCdclk then adOnCdclkChange audio mdCdclk
+        let link = if moIsDp s = 1 then mdEnableDpAll audio s p m retrain else mdEnableHdmi s p m
         let ok = if link = 1 then mdPlaneOn p pte else 0
         if ok = 1 then
             if moKind.[s] = 4 then mdEdpBacklight ()
