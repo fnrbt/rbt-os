@@ -8271,6 +8271,7 @@ type private LinkedCompFunc =
 type private LinkedCoreFunc =
     | LCoreFuncHost of iface: string * field: string
     | LCoreFuncExport of instIdx: int * funcIdx: int
+    | LCoreFuncBridgeExport of instIdx: int * funcIdx: int
     | LCoreFuncLowered of
         compFn: LinkedCompFunc *
         memOpt: LinkedCoreMem option *
@@ -9526,6 +9527,7 @@ let instantiateComponent
                     else
                         match fr.CoreFuncs.[cfIdx] with
                         | LCoreFuncExport (wIdx, fIdx) -> Ok (struct (wIdx, fIdx, false))
+                        | LCoreFuncBridgeExport (wIdx, fIdx) -> Ok (struct (wIdx, fIdx, true))
                         | LCoreFuncLowered (LCompFuncLift (wIdx, fIdx, _, _, _, _), _, _) -> Ok (struct (wIdx, fIdx, true))
                         | _ -> Err Inval
 
@@ -9573,13 +9575,20 @@ let instantiateComponent
                     match cf with
                     | LCoreFuncHost (iface, field) ->
                         if not (isGrantedCoreImport host iface field) then Err NoSys
-                        else Ok (BindHost (iface, field))
+                        else
+                            match hostImportCoreTypeOpt (stripInterfaceVersion iface) field with
+                            | Some ct when wasmTypesMatch impType ct -> Ok (BindHost (iface, field))
+                            | _ -> Err Inval
                     | LCoreFuncLowered (LCompFuncHost (iface, field, sigOpt), _, _) ->
                         if not (isGrantedCoreImport host iface field) then Err NoSys
                         elif not (validateHostFuncSig iface field sigOpt) then Err Inval
                         else
                             match sigOpt with
                             | Some fs when not (wasmTypesMatch impType (expectedCoreSig fs false)) -> Err Inval
+                            | None ->
+                                match hostImportCoreTypeOpt (stripInterfaceVersion iface) field with
+                                | Some ct when wasmTypesMatch impType ct -> Ok (BindHost (iface, field))
+                                | _ -> Err Inval
                             | _ -> Ok (BindHost (iface, field))
                     | LCoreFuncExport (wIdx, fIdx) ->
                         let tMod = wasmInsts.[wIdx].Mod
@@ -9587,6 +9596,12 @@ let instantiateComponent
                         if localIdx < 0 || localIdx >= tMod.FuncTypeIdxs.Length then Err Inval
                         elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then Err Inval
                         else Ok (BindCoreFunc (wIdx, fIdx, false))
+                    | LCoreFuncBridgeExport (wIdx, fIdx) ->
+                        let tMod = wasmInsts.[wIdx].Mod
+                        let localIdx = fIdx - tMod.Imports.Length
+                        if localIdx < 0 || localIdx >= tMod.FuncTypeIdxs.Length then Err Inval
+                        elif not (wasmTypesMatch impType tMod.Types.[tMod.FuncTypeIdxs.[localIdx]]) then Err Inval
+                        else Ok (BindCoreFunc (wIdx, fIdx, true))
                     | LCoreFuncLowered (LCompFuncLift (wIdx, fIdx, prOpt, sigOpt, calleeMem, calleeRealloc), callerMem, callerRealloc) ->
                         if not (validateCompFuncLiftSig wasmInstCnt wIdx fIdx sigOpt sigOpt) then Err Inval
                         else
@@ -10043,8 +10058,11 @@ let instantiateComponent
                                                     | BindHost (hm, hf) ->
                                                         fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncHost (hm, hf)
                                                         fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
-                                                    | BindCoreFunc (tw, tf, _) ->
-                                                        fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncExport (tw, tf)
+                                                    | BindCoreFunc (tw, tf, isBridge) ->
+                                                        if isBridge then
+                                                            fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncBridgeExport (tw, tf)
+                                                        else
+                                                            fr.CoreFuncs.[fr.CoreFuncCnt] <- LCoreFuncExport (tw, tf)
                                                         fr.CoreFuncCnt <- fr.CoreFuncCnt + 1
                                                     | BindTypedBridge _ ->
                                                         // Never unwrap a typed bridge directly to its raw callee export,
@@ -10271,6 +10289,11 @@ let instantiateComponent
                                                     else
                                                         fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt, sigOpt, memOpt, reallocOpt)
                                                         fr.CompFuncCnt <- fr.CompFuncCnt + 1
+                                                | LCoreFuncBridgeExport (wIdx, fIdx) ->
+                                                    if not (validateCompFuncLiftSig wasmInstCnt wIdx fIdx None sigOpt) then linkErr <- Some Inval
+                                                    else
+                                                        fr.CompFuncs.[fr.CompFuncCnt] <- LCompFuncLift (wIdx, fIdx, prOpt, sigOpt, memOpt, reallocOpt)
+                                                        fr.CompFuncCnt <- fr.CompFuncCnt + 1
                                                 | LCoreFuncLowered (LCompFuncLift (wIdx, fIdx, _, lSig, lMem, lRealloc), _, _) ->
                                                     let effSig = if sigOpt.IsSome then sigOpt else lSig
                                                     let effBorrowOk =
@@ -10449,6 +10472,8 @@ let callComponentExport
                     | LCoreFuncHost _ -> Err NoSys
                     | LCoreFuncExport (wIdx, fIdx) ->
                         runWithTypedBridges lc.Host lc.WasmInstances lc.Bridges wIdx fIdx args fuelLimit false
+                    | LCoreFuncBridgeExport (wIdx, fIdx) ->
+                        runWithTypedBridges lc.Host lc.WasmInstances lc.Bridges wIdx fIdx args fuelLimit true
                     | LCoreFuncLowered (cf, _, _) ->
                         execLinkedCompFunc lc.Host lc.WasmInstances lc.Bridges cf args fuelLimit
                     | LCoreFuncResourceOp (op, ownerId, resTypeId, dtor) ->
