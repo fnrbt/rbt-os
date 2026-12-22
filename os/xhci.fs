@@ -2659,9 +2659,8 @@ let private usbHubFinishPort (hc: Controller) slot port status vacant =
                                     else XSPEED_FULL
                                 let probeCc = xhciProbePort hc slot port speed
                                 if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS
-                            elif xhciDisconnected hc then XHCI_CC_GONE
-                            else CC_SUCCESS
-                else (if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS)
+                            else xhciStatusOrGone hc slot
+                else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot
 
 // Like Linux hub_port_debounce, sample every 25 ms and require 100 ms
@@ -2701,7 +2700,7 @@ let private usbHubDebounce (hc: Controller) slot port state =
         XHCI_CC_GONE
     elif action = 4 then
         kWrDeadline state 0<bytes> deadlineNever
-        CC_SUCCESS
+        xhciStatusOrGone hc slot
     elif action = 1 then
         kWr32 state 24<bytes> level
         kWrDeadline state 16<bytes> (deadlineInMs 100L<ms>)
@@ -2743,7 +2742,7 @@ let private usbHubScanPort (hc: Controller) boot slot port =
                             kWr32 state 24<bytes> (status &&& usbPortConnected)
                             kWrDeadline state sampleOffset firstPortSample
                             kWrDeadline debounce sampleOffset (deadlineEarliest (kRdDeadline debounce sampleOffset) firstPortSample)
-                            CC_SUCCESS
+                            xhciStatusOrGone hc slot
                         else xhciStatusOrGone hc slot
                 else usbHubFinishPort hc slot port status vacant
             else xhciStatusOrGone hc slot
@@ -2854,10 +2853,10 @@ let private xhciScanRoot (hc: Controller) boot port =
         let struct (settle, forceReset) = hc.rootSettle.[port]
         if not connected then
             hc.rootSettle.[port] <- struct (deadlineNever, false)
-            CC_SUCCESS
+            xhciStatusOrGone hc child
         elif not boot && (changed || lost || (child = 0 && deadlineIsNever settle)) then
             hc.rootSettle.[port] <- struct (deadlineInMs 100L<ms>, failed || (forceReset && not changed))
-            CC_SUCCESS
+            xhciStatusOrGone hc child
         elif child = 0 && (boot || deadlinePassed settle) then
             hc.rootSettle.[port] <- struct (deadlineNever, false)
             if boot then xhciWaitMs 100L<ms>

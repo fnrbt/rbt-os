@@ -2705,9 +2705,9 @@ check "w19 source sync: xhciTabletReport and xhciBuiltinDevice unify EP0 stall r
                                     else rawIdle""")
 
 check "w19 source sync: usbHubFinishPort reset-timeout exit propagates XHCI_CC_GONE on disconnect" (
-    containsBlock "os/xhci.fs" """                            elif xhciDisconnected hc then XHCI_CC_GONE
-                            else CC_SUCCESS
-                else (if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS)
+    containsBlock "os/xhci.fs" """                                if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS
+                            else xhciStatusOrGone hc slot
+                else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
 
 check "w19 sim: usbClsServe SET_INTERFACE CC_SUCCESS skips altOff commit and fails slot on disconnect" (
@@ -2835,7 +2835,8 @@ check "w20 source sync: usbHubFinishPort guards resetReqCc error and non-connect
     containsBlock "os/xhci.fs" """        let resetReqCc = usbHubPortFeatureCc hc slot 3 4 port
         if resetReqCc = XHCI_CC_GONE then XHCI_CC_GONE
         elif resetReqCc <> CC_SUCCESS then xhciStatusOrGone hc slot""" &&
-    containsBlock "os/xhci.fs" """                else (if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS)
+    containsBlock "os/xhci.fs" """                            else xhciStatusOrGone hc slot
+                else xhciStatusOrGone hc slot
     else xhciStatusOrGone hc slot""")
 
 check "w20 source sync: usbHubScanPort guards clearConnCc, removeTree, and statusCc non-gone exits" (
@@ -2964,6 +2965,167 @@ check "w20 sim: xhciScanRoot trailing else exits propagate XHCI_CC_GONE and fail
     r3 = CC_SUCCESS && not f3.Value &&
     r4 = XHCI_CC_GONE && f4.Value &&
     r5 = CC_SUCCESS && not f5.Value)
+
+// ---- Wave 21: close remaining hub/root CC_SUCCESS exits and fold usbHubFinishPort onto xhciStatusOrGone ----
+check "w21 source sync: usbHubDebounce action=4 fails closed via xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """    elif action = 4 then
+        kWrDeadline state 0<bytes> deadlineNever
+        xhciStatusOrGone hc slot""")
+
+check "w21 source sync: usbHubScanPort debounce-arming exit fails closed via xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """                            kWrDeadline debounce sampleOffset (deadlineEarliest (kRdDeadline debounce sampleOffset) firstPortSample)
+                            xhciStatusOrGone hc slot
+                        else xhciStatusOrGone hc slot""")
+
+check "w21 source sync: xhciScanRoot not-connected and settle-arming exits fail closed via xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """        if not connected then
+            hc.rootSettle.[port] <- struct (deadlineNever, false)
+            xhciStatusOrGone hc child
+        elif not boot && (changed || lost || (child = 0 && deadlineIsNever settle)) then
+            hc.rootSettle.[port] <- struct (deadlineInMs 100L<ms>, failed || (forceReset && not changed))
+            xhciStatusOrGone hc child""")
+
+check "w21 source sync: usbHubFinishPort folds post-recovery and reset-timeout exits onto xhciStatusOrGone" (
+    containsBlock "os/xhci.fs" """                                if probeCc = XHCI_CC_GONE || xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS
+                            else xhciStatusOrGone hc slot
+                else xhciStatusOrGone hc slot
+    else xhciStatusOrGone hc slot""")
+
+check "w21 sim: usbHubDebounce action=4 fails hub slot and returns XHCI_CC_GONE on disconnect" (
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simDebounce (slotFailed: bool ref) (deadlineCleared: bool ref) (slot: int) (statusOk: bool) (statusGone: bool) (changed: bool) (clearOk: bool) (clearGone: bool) (disc: bool) : int =
+        let action = xhciHubDebounceAction false statusOk statusGone changed 1 1 clearOk clearGone false
+        if action = 4 then
+            deadlineCleared.Value <- true
+            simStatusOrGone slotFailed slot disc
+        elif action = XHCI_CC_GONE then
+            deadlineCleared.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    // Non-gone GET_STATUS error + disconnect -> clears deadline, fails slot, XHCI_CC_GONE
+    let f1, c1 = ref false, ref false
+    let r1 = simDebounce f1 c1 4 false false false true false true
+    // Non-gone GET_STATUS error without disconnect -> clears deadline, slot healthy, CC_SUCCESS
+    let f2, c2 = ref false, ref false
+    let r2 = simDebounce f2 c2 4 false false false true false false
+    // Non-gone CLEAR_FEATURE error + disconnect -> clears deadline, fails slot, XHCI_CC_GONE
+    let f3, c3 = ref false, ref false
+    let r3 = simDebounce f3 c3 4 true false true false false true
+    // Non-gone CLEAR_FEATURE error without disconnect -> clears deadline, slot healthy, CC_SUCCESS
+    let f4, c4 = ref false, ref false
+    let r4 = simDebounce f4 c4 4 true false true false false false
+    r1 = XHCI_CC_GONE && f1.Value && c1.Value &&
+    r2 = CC_SUCCESS && not f2.Value && c2.Value &&
+    r3 = XHCI_CC_GONE && f3.Value && c3.Value &&
+    r4 = CC_SUCCESS && not f4.Value && c4.Value)
+
+check "w21 sim: usbHubScanPort debounce-arming exit fails hub slot on disconnect" (
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simArm (slotFailed: bool ref) (armed: bool ref) (slot: int) (clearConnCc: int) (disc: bool) : int =
+        if clearConnCc = XHCI_CC_GONE then XHCI_CC_GONE
+        elif clearConnCc = CC_SUCCESS then
+            armed.Value <- true
+            simStatusOrGone slotFailed slot disc
+        else simStatusOrGone slotFailed slot disc
+    // clearConnCc = CC_SUCCESS with post-clear disconnect -> fails hub slot and returns XHCI_CC_GONE
+    let f1, a1 = ref false, ref false
+    let r1 = simArm f1 a1 6 CC_SUCCESS true
+    // clearConnCc = CC_SUCCESS without disconnect -> stays CC_SUCCESS, hub slot healthy
+    let f2, a2 = ref false, ref false
+    let r2 = simArm f2 a2 6 CC_SUCCESS false
+    r1 = XHCI_CC_GONE && f1.Value && a1.Value &&
+    r2 = CC_SUCCESS && not f2.Value && a2.Value)
+
+check "w21 sim: xhciScanRoot not-connected and settle-arming exits fail nonzero child on disconnect" (
+    let simStatusOrGone (childFailed: bool ref) (child: int) (disc: bool) : int =
+        if disc then
+            if child > 0 then childFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simRootEarly (childFailed: bool ref) (settleArmed: bool ref) (child: int) (connected: bool) (boot: bool) (armSettle: bool) (disc: bool) : int =
+        if not connected then
+            settleArmed.Value <- false
+            simStatusOrGone childFailed child disc
+        elif not boot && armSettle then
+            settleArmed.Value <- true
+            simStatusOrGone childFailed child disc
+        else CC_SUCCESS
+    // not connected after removeTree (child > 0) + disconnect -> fails child, XHCI_CC_GONE
+    let f1, s1 = ref false, ref true
+    let r1 = simRootEarly f1 s1 7 false false false true
+    // not connected (child = 0) + disconnect -> returns XHCI_CC_GONE without failing slot 0
+    let f2, s2 = ref false, ref true
+    let r2 = simRootEarly f2 s2 0 false false false true
+    // not connected without disconnect -> CC_SUCCESS
+    let f3, s3 = ref false, ref true
+    let r3 = simRootEarly f3 s3 7 false false false false
+    // settle-arming (child > 0) + disconnect -> fails child, XHCI_CC_GONE
+    let f4, s4 = ref false, ref false
+    let r4 = simRootEarly f4 s4 7 true false true true
+    // settle-arming (child = 0) + disconnect -> returns XHCI_CC_GONE without failing slot 0
+    let f5, s5 = ref false, ref false
+    let r5 = simRootEarly f5 s5 0 true false true true
+    // settle-arming without disconnect -> CC_SUCCESS
+    let f6, s6 = ref false, ref false
+    let r6 = simRootEarly f6 s6 0 true false true false
+    r1 = XHCI_CC_GONE && f1.Value && not s1.Value &&
+    r2 = XHCI_CC_GONE && not f2.Value && not s2.Value &&
+    r3 = CC_SUCCESS && not f3.Value && not s3.Value &&
+    r4 = XHCI_CC_GONE && f4.Value && s4.Value &&
+    r5 = XHCI_CC_GONE && not f5.Value && s5.Value &&
+    r6 = CC_SUCCESS && not f6.Value && s6.Value)
+
+check "w21 sim: usbHubFinishPort post-recovery and reset-timeout exits fail hub slot immediately on disconnect" (
+    let usbPortConnected = 1
+    let usbPortEnabled = 2
+    let usbCHubConnection = 1 <<< 16
+    let usbCHubReset = 1 <<< 20
+    let enabled = usbPortEnabled ||| usbPortConnected
+    let ready = usbCHubReset ||| enabled
+    let simStatusOrGone (slotFailed: bool ref) (slot: int) (disc: bool) : int =
+        if disc then
+            if slot > 0 then slotFailed.Value <- true
+            XHCI_CC_GONE
+        else CC_SUCCESS
+    let simFinishPostReset (slotFailed: bool ref) (slot: int) (resetCc: int) (reset: int) (recCc: int) (recovered: int) (disc: bool) : int =
+        if resetCc = XHCI_CC_GONE then XHCI_CC_GONE
+        elif resetCc = CC_SUCCESS && reset >= 0 && reset &&& (ready ||| usbCHubConnection) = ready then
+            if recCc = XHCI_CC_GONE then XHCI_CC_GONE
+            elif recCc = CC_SUCCESS && recovered >= 0 && recovered &&& (usbCHubConnection ||| enabled) = enabled then CC_SUCCESS
+            else simStatusOrGone slotFailed slot disc
+        else simStatusOrGone slotFailed slot disc
+    // Reset timeout + disconnect -> fails hub slot immediately, XHCI_CC_GONE
+    let f1 = ref false
+    let r1 = simFinishPostReset f1 5 CC_SUCCESS usbPortConnected CC_SUCCESS 0 true
+    // Reset timeout without disconnect -> CC_SUCCESS, hub slot healthy
+    let f2 = ref false
+    let r2 = simFinishPostReset f2 5 CC_SUCCESS usbPortConnected CC_SUCCESS 0 false
+    // Post-recovery non-gone error + disconnect -> fails hub slot immediately, XHCI_CC_GONE
+    let f3 = ref false
+    let r3 = simFinishPostReset f3 5 CC_SUCCESS ready 4 -1 true
+    // Post-recovery port dropped + disconnect -> fails hub slot immediately, XHCI_CC_GONE
+    let f4 = ref false
+    let r4 = simFinishPostReset f4 5 CC_SUCCESS ready CC_SUCCESS 0 true
+    // Post-recovery port dropped without disconnect -> CC_SUCCESS, hub slot healthy
+    let f5 = ref false
+    let r5 = simFinishPostReset f5 5 CC_SUCCESS ready CC_SUCCESS 0 false
+    // Clean recovery -> CC_SUCCESS, hub slot healthy
+    let f6 = ref false
+    let r6 = simFinishPostReset f6 5 CC_SUCCESS ready CC_SUCCESS enabled false
+    r1 = XHCI_CC_GONE && f1.Value &&
+    r2 = CC_SUCCESS && not f2.Value &&
+    r3 = XHCI_CC_GONE && f3.Value &&
+    r4 = XHCI_CC_GONE && f4.Value &&
+    r5 = CC_SUCCESS && not f5.Value &&
+    r6 = CC_SUCCESS && not f6.Value)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
