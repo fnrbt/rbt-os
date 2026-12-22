@@ -421,7 +421,8 @@ static int test_ping_pong(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
 
@@ -458,7 +459,8 @@ static int test_selective_recv(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
 
@@ -503,7 +505,8 @@ static int test_supervision(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
 
@@ -566,7 +569,8 @@ static int test_caps(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
 
@@ -666,7 +670,8 @@ static int test_w2_features(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
@@ -759,7 +764,8 @@ static int test_gc_stress(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
@@ -844,7 +850,8 @@ static int run_litt_mod(const uint8_t *beam, size_t len, const char *label) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
@@ -988,7 +995,8 @@ static int test_w3_features(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
@@ -1061,7 +1069,8 @@ static int test_w4_features(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
@@ -1125,7 +1134,8 @@ static int test_w4_arena_grow(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
@@ -1223,7 +1233,8 @@ static int test_w5_maps(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
@@ -1383,7 +1394,8 @@ static int test_w5_caps(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     beam_cap_ops_t cops = {
         &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-        mock_pkg_read, mock_pkg_close, mock_write_log
+        mock_pkg_read, mock_pkg_close, mock_write_log,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
@@ -3821,7 +3833,8 @@ static int test_w16_lists_more(const uint8_t *beam, size_t len) {
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
     host_cap_ctx_t cctx = { 0 };
     beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
-                            mock_pkg_read, mock_pkg_close, mock_write_log };
+                            mock_pkg_read, mock_pkg_close, mock_write_log,
+                            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
     beam_term_t buf[BEAM_MSG_MAX_WORDS];
@@ -3844,7 +3857,8 @@ static int test_w16_lists_more(const uint8_t *beam, size_t len) {
     mctx.granted = 1;
     mctx.next_handle = 11;
     beam_cap_ops_t mcops = { &mctx, mock_clock_ns, mock_get_random, mock_multi_pkg_open,
-                             mock_multi_pkg_read, mock_multi_pkg_close, mock_write_log };
+                             mock_multi_pkg_read, mock_multi_pkg_close, mock_write_log,
+                             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
     beam_vm_init(&vm, aops, mcops);
     CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
     CHECK(beam_vm_spawn(&vm, mod_idx, "multi_asset", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
@@ -5698,6 +5712,714 @@ static int test_w21_key_mon(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+/* ========================================================================= */
+/* Wave 22: Capability-scoped VfsScope mock + multi-process actor fixture    */
+/* ========================================================================= */
+
+#define MOCK_VFS_MAX_ENTRIES   32U
+#define MOCK_VFS_MAX_FDS       16U
+#define MOCK_VFS_MAX_PATH      192U
+#define MOCK_VFS_MAX_DATA      1024U
+
+typedef struct mock_vfs_entry {
+    int used;
+    int is_dir;
+    char path[MOCK_VFS_MAX_PATH];
+    uint8_t data[MOCK_VFS_MAX_DATA];
+    size_t size;
+} mock_vfs_entry_t;
+
+typedef struct mock_vfs_fd {
+    int used;
+    int64_t fd;
+    uint64_t cap;
+    uint32_t rights;
+    char path[MOCK_VFS_MAX_PATH];
+} mock_vfs_fd_t;
+
+typedef struct mock_vfs_ctx {
+    multi_cap_ctx_t pkg;
+    uint8_t log_buf[256];
+    size_t log_len;
+    mock_vfs_entry_t entries[MOCK_VFS_MAX_ENTRIES];
+    mock_vfs_fd_t fds[MOCK_VFS_MAX_FDS];
+    int64_t next_fd;
+    int child_revoked;
+} mock_vfs_ctx_t;
+
+static void mock_vfs_init(mock_vfs_ctx_t *v) {
+    memset(v, 0, sizeof(*v));
+    v->pkg.granted = 1;
+    v->pkg.next_handle = 21;
+    v->next_fd = 1;
+    /* Pre-provision "sub" (cap 4) and "sub/gc" (cap 5), matching os/pal_probe.fs. */
+    v->entries[0].used = 1;
+    v->entries[0].is_dir = 1;
+    strcpy(v->entries[0].path, "sub");
+    v->entries[1].used = 1;
+    v->entries[1].is_dir = 1;
+    strcpy(v->entries[1].path, "sub/gc");
+}
+
+static int mock_vfs_clock_ns(void *ctx, uint64_t *out_ns) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    return mock_clock_ns(&v->pkg, out_ns);
+}
+
+static int mock_vfs_get_random(void *ctx, void *buf, size_t len) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    return mock_get_random(&v->pkg, buf, len);
+}
+
+static int mock_vfs_pkg_open(void *ctx, uint64_t hi, uint64_t lo,
+                             int64_t *out_handle, uint64_t *out_size) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    return mock_multi_pkg_open(&v->pkg, hi, lo, out_handle, out_size);
+}
+
+static int mock_vfs_pkg_read(void *ctx, int64_t handle, uint64_t offset,
+                             void *dst, size_t len, int64_t *out_read) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    return mock_multi_pkg_read(&v->pkg, handle, offset, dst, len, out_read);
+}
+
+static int mock_vfs_pkg_close(void *ctx, int64_t handle) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    return mock_multi_pkg_close(&v->pkg, handle);
+}
+
+static int mock_vfs_write_log(void *ctx, const void *buf, size_t len, int64_t *out_written) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    if (len > sizeof(v->log_buf) - v->log_len) {
+        return -BEAM_CAP_ERR_NOMEM;
+    }
+    if (len > 0U) {
+        memcpy(v->log_buf + v->log_len, buf, len);
+        v->log_len += len;
+    }
+    *out_written = (int64_t)len;
+    return 0;
+}
+
+static int mock_vfs_resolve_cap(const mock_vfs_ctx_t *v, uint64_t cap,
+                                const char **out_prefix, size_t *out_byte_quota,
+                                size_t *out_entry_quota) {
+    if (cap == 3ULL) {
+        *out_prefix = "";
+        *out_byte_quota = 65536U;
+        *out_entry_quota = 32U;
+        return 0;
+    }
+    if (cap == 4ULL) {
+        if (v->child_revoked) {
+            return -BEAM_CAP_ERR_REVOKED;
+        }
+        *out_prefix = "sub";
+        *out_byte_quota = 32768U;
+        *out_entry_quota = 16U;
+        return 0;
+    }
+    if (cap == 5ULL) {
+        if (v->child_revoked) {
+            return -BEAM_CAP_ERR_REVOKED;
+        }
+        *out_prefix = "sub/gc";
+        *out_byte_quota = 32U;
+        *out_entry_quota = 2U;
+        return 0;
+    }
+    return -BEAM_CAP_ERR_PERM;
+}
+
+static int mock_vfs_validate_path(const char *rel, size_t len, int allow_empty) {
+    if (len == 0U) {
+        return allow_empty ? 0 : -BEAM_CAP_ERR_INVAL;
+    }
+    if (rel == NULL || len >= 128U) {
+        return -BEAM_CAP_ERR_INVAL;
+    }
+    if (rel[0] == '/') {
+        return -BEAM_CAP_ERR_PERM;
+    }
+    if (rel[len - 1U] == '/') {
+        return -BEAM_CAP_ERR_INVAL;
+    }
+    size_t pos = 0U;
+    size_t depth = 0U;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && rel[pos] != '/') {
+            unsigned char c = (unsigned char)rel[pos];
+            if (c < 32U || c >= 127U || c == '\\') {
+                return -BEAM_CAP_ERR_INVAL;
+            }
+            pos++;
+        }
+        size_t slen = pos - start;
+        if (slen == 0U || slen > BEAM_VFS_NAME_MAX) {
+            return -BEAM_CAP_ERR_INVAL;
+        }
+        if (slen == 1U && rel[start] == '.') {
+            return -BEAM_CAP_ERR_INVAL;
+        }
+        if (slen == 2U && rel[start] == '.' && rel[start + 1U] == '.') {
+            return -BEAM_CAP_ERR_PERM;
+        }
+        if (++depth > 8U) {
+            return -BEAM_CAP_ERR_INVAL;
+        }
+        if (pos < len) {
+            pos++;
+            if (pos >= len || rel[pos] == '/') {
+                return -BEAM_CAP_ERR_INVAL;
+            }
+        }
+    }
+    return 0;
+}
+
+static int mock_vfs_join(const char *prefix, const char *rel, size_t rel_len,
+                         char *out, size_t out_cap) {
+    size_t plen = strlen(prefix);
+    if (plen == 0U) {
+        if (rel_len >= out_cap) {
+            return -BEAM_CAP_ERR_INVAL;
+        }
+        if (rel_len > 0U) {
+            memcpy(out, rel, rel_len);
+        }
+        out[rel_len] = '\0';
+        return 0;
+    }
+    if (rel_len == 0U) {
+        if (plen >= out_cap) {
+            return -BEAM_CAP_ERR_INVAL;
+        }
+        memcpy(out, prefix, plen + 1U);
+        return 0;
+    }
+    if (plen + 1U + rel_len >= out_cap) {
+        return -BEAM_CAP_ERR_INVAL;
+    }
+    memcpy(out, prefix, plen);
+    out[plen] = '/';
+    memcpy(out + plen + 1U, rel, rel_len);
+    out[plen + 1U + rel_len] = '\0';
+    return 0;
+}
+
+static int mock_vfs_find_entry(const mock_vfs_ctx_t *v, const char *full) {
+    for (size_t i = 0; i < MOCK_VFS_MAX_ENTRIES; i++) {
+        if (v->entries[i].used && strcmp(v->entries[i].path, full) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int mock_vfs_parent_exists(const mock_vfs_ctx_t *v, const char *full) {
+    const char *slash = strrchr(full, '/');
+    if (slash == NULL) {
+        return 1;
+    }
+    size_t plen = (size_t)(slash - full);
+    char parent[MOCK_VFS_MAX_PATH];
+    if (plen >= sizeof(parent)) {
+        return 0;
+    }
+    memcpy(parent, full, plen);
+    parent[plen] = '\0';
+    int idx = mock_vfs_find_entry(v, parent);
+    return idx >= 0 && v->entries[idx].is_dir;
+}
+
+static int mock_vfs_under_prefix(const char *path, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (plen == 0U) {
+        return 1;
+    }
+    return strncmp(path, prefix, plen) == 0 && path[plen] == '/';
+}
+
+static void mock_vfs_usage(const mock_vfs_ctx_t *v, const char *prefix,
+                           size_t *out_bytes, size_t *out_entries) {
+    size_t b = 0U, e = 0U;
+    for (size_t i = 0; i < MOCK_VFS_MAX_ENTRIES; i++) {
+        if (v->entries[i].used && mock_vfs_under_prefix(v->entries[i].path, prefix)) {
+            e++;
+            if (!v->entries[i].is_dir) {
+                b += v->entries[i].size;
+            }
+        }
+    }
+    *out_bytes = b;
+    *out_entries = e;
+}
+
+static int mock_vfs_find_fd(const mock_vfs_ctx_t *v, uint64_t cap, int64_t fd) {
+    for (size_t i = 0; i < MOCK_VFS_MAX_FDS; i++) {
+        if (v->fds[i].used && v->fds[i].cap == cap && v->fds[i].fd == fd) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int mock_vfs_open(void *ctx, uint64_t cap, const char *rel, size_t len,
+                         uint32_t rights, int64_t *out_fd) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    if (rights == 0U || (rights & ~3U) != 0U) return -BEAM_CAP_ERR_INVAL;
+    rc = mock_vfs_validate_path(rel, len, 0);
+    if (rc != 0) return rc;
+    char full[MOCK_VFS_MAX_PATH];
+    rc = mock_vfs_join(prefix, rel, len, full, sizeof(full));
+    if (rc != 0) return rc;
+    int fslot = -1;
+    for (size_t i = 0; i < MOCK_VFS_MAX_FDS; i++) {
+        if (!v->fds[i].used) { fslot = (int)i; break; }
+    }
+    if (fslot < 0) return -BEAM_CAP_ERR_NOMEM;
+    int eidx = mock_vfs_find_entry(v, full);
+    if (eidx >= 0) {
+        if (v->entries[eidx].is_dir) return -BEAM_CAP_ERR_INVAL;
+    } else {
+        if ((rights & BEAM_VFS_RIGHT_WRITE) == 0U) return -BEAM_CAP_ERR_NOENT;
+        if (!mock_vfs_parent_exists(v, full)) return -BEAM_CAP_ERR_NOENT;
+        size_t ub = 0U, ue = 0U;
+        mock_vfs_usage(v, prefix, &ub, &ue);
+        if (ue + 1U > equota) return -BEAM_CAP_ERR_NOMEM;
+        int eslot = -1;
+        for (size_t i = 0; i < MOCK_VFS_MAX_ENTRIES; i++) {
+            if (!v->entries[i].used) { eslot = (int)i; break; }
+        }
+        if (eslot < 0) return -BEAM_CAP_ERR_NOMEM;
+        v->entries[eslot].used = 1;
+        v->entries[eslot].is_dir = 0;
+        strcpy(v->entries[eslot].path, full);
+        v->entries[eslot].size = 0U;
+    }
+    int64_t fd = v->next_fd++;
+    v->fds[fslot].used = 1;
+    v->fds[fslot].fd = fd;
+    v->fds[fslot].cap = cap;
+    v->fds[fslot].rights = rights;
+    strcpy(v->fds[fslot].path, full);
+    *out_fd = fd;
+    return 0;
+}
+
+static int mock_vfs_read(void *ctx, uint64_t cap, int64_t fd, uint64_t off,
+                         void *dst, size_t len, int64_t *out_read) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    int fslot = mock_vfs_find_fd(v, cap, fd);
+    if (fslot < 0) return -BEAM_CAP_ERR_NOENT;
+    if ((v->fds[fslot].rights & BEAM_VFS_RIGHT_READ) == 0U) return -BEAM_CAP_ERR_PERM;
+    int eidx = mock_vfs_find_entry(v, v->fds[fslot].path);
+    if (eidx < 0 || v->entries[eidx].is_dir) return -BEAM_CAP_ERR_NOENT;
+    if (off > (uint64_t)v->entries[eidx].size) return -BEAM_CAP_ERR_INVAL;
+    size_t avail = v->entries[eidx].size - (size_t)off;
+    size_t n = (len < avail) ? len : avail;
+    if (n > 0U) {
+        memcpy(dst, v->entries[eidx].data + off, n);
+    }
+    *out_read = (int64_t)n;
+    return 0;
+}
+
+static int mock_vfs_write(void *ctx, uint64_t cap, int64_t fd, uint64_t off,
+                          const void *src, size_t len, int64_t *out_written) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    int fslot = mock_vfs_find_fd(v, cap, fd);
+    if (fslot < 0) return -BEAM_CAP_ERR_NOENT;
+    if ((v->fds[fslot].rights & BEAM_VFS_RIGHT_WRITE) == 0U) return -BEAM_CAP_ERR_PERM;
+    int eidx = mock_vfs_find_entry(v, v->fds[fslot].path);
+    if (eidx < 0 || v->entries[eidx].is_dir) return -BEAM_CAP_ERR_NOENT;
+    if (off > MOCK_VFS_MAX_DATA || len > MOCK_VFS_MAX_DATA - (size_t)off) {
+        return -BEAM_CAP_ERR_NOMEM;
+    }
+    size_t end_pos = (size_t)off + len;
+    size_t new_size = (end_pos > v->entries[eidx].size) ? end_pos : v->entries[eidx].size;
+    size_t ub = 0U, ue = 0U;
+    mock_vfs_usage(v, prefix, &ub, &ue);
+    if (ub - v->entries[eidx].size + new_size > bquota) {
+        return -BEAM_CAP_ERR_NOMEM;
+    }
+    if (len > 0U) {
+        memcpy(v->entries[eidx].data + off, src, len);
+    }
+    v->entries[eidx].size = new_size;
+    *out_written = (int64_t)len;
+    return 0;
+}
+
+static int mock_vfs_stat(void *ctx, uint64_t cap, const char *rel, size_t len,
+                         beam_vfs_stat_t *out_stat) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    rc = mock_vfs_validate_path(rel, len, 1);
+    if (rc != 0) return rc;
+    char full[MOCK_VFS_MAX_PATH];
+    rc = mock_vfs_join(prefix, rel, len, full, sizeof(full));
+    if (rc != 0) return rc;
+    if (full[0] == '\0') {
+        out_stat->is_dir = 1U;
+        out_stat->reserved = 0U;
+        out_stat->size = 0;
+        return 0;
+    }
+    int eidx = mock_vfs_find_entry(v, full);
+    if (eidx < 0) return -BEAM_CAP_ERR_NOENT;
+    out_stat->is_dir = (uint32_t)v->entries[eidx].is_dir;
+    out_stat->reserved = 0U;
+    out_stat->size = v->entries[eidx].is_dir ? 0 : (int64_t)v->entries[eidx].size;
+    return 0;
+}
+
+static int mock_vfs_close(void *ctx, uint64_t cap, int64_t fd) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    int fslot = mock_vfs_find_fd(v, cap, fd);
+    if (fslot < 0) return -BEAM_CAP_ERR_NOENT;
+    memset(&v->fds[fslot], 0, sizeof(v->fds[fslot]));
+    return 0;
+}
+
+static int mock_vfs_unlink(void *ctx, uint64_t cap, const char *rel, size_t len) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    rc = mock_vfs_validate_path(rel, len, 0);
+    if (rc != 0) return rc;
+    char full[MOCK_VFS_MAX_PATH];
+    rc = mock_vfs_join(prefix, rel, len, full, sizeof(full));
+    if (rc != 0) return rc;
+    int eidx = mock_vfs_find_entry(v, full);
+    if (eidx < 0) return -BEAM_CAP_ERR_NOENT;
+    if (v->entries[eidx].is_dir) return -BEAM_CAP_ERR_INVAL;
+    memset(&v->entries[eidx], 0, sizeof(v->entries[eidx]));
+    return 0;
+}
+
+static int mock_vfs_mkdir(void *ctx, uint64_t cap, const char *rel, size_t len) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    rc = mock_vfs_validate_path(rel, len, 0);
+    if (rc != 0) return rc;
+    char full[MOCK_VFS_MAX_PATH];
+    rc = mock_vfs_join(prefix, rel, len, full, sizeof(full));
+    if (rc != 0) return rc;
+    if (mock_vfs_find_entry(v, full) >= 0) return -BEAM_CAP_ERR_PERM;
+    if (!mock_vfs_parent_exists(v, full)) return -BEAM_CAP_ERR_NOENT;
+    size_t ub = 0U, ue = 0U;
+    mock_vfs_usage(v, prefix, &ub, &ue);
+    if (ue + 1U > equota) return -BEAM_CAP_ERR_NOMEM;
+    int eslot = -1;
+    for (size_t i = 0; i < MOCK_VFS_MAX_ENTRIES; i++) {
+        if (!v->entries[i].used) { eslot = (int)i; break; }
+    }
+    if (eslot < 0) return -BEAM_CAP_ERR_NOMEM;
+    v->entries[eslot].used = 1;
+    v->entries[eslot].is_dir = 1;
+    strcpy(v->entries[eslot].path, full);
+    return 0;
+}
+
+static int mock_vfs_list(void *ctx, uint64_t cap, const char *rel, size_t len,
+                         beam_vfs_dirent_t *out_entries, size_t max_entries,
+                         uint64_t *out_count, uint64_t *out_total) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    rc = mock_vfs_validate_path(rel, len, 1);
+    if (rc != 0) return rc;
+    char full[MOCK_VFS_MAX_PATH];
+    rc = mock_vfs_join(prefix, rel, len, full, sizeof(full));
+    if (rc != 0) return rc;
+    if (full[0] != '\0') {
+        int dir_idx = mock_vfs_find_entry(v, full);
+        if (dir_idx < 0) return -BEAM_CAP_ERR_NOENT;
+        if (!v->entries[dir_idx].is_dir) return -BEAM_CAP_ERR_INVAL;
+    }
+    uint64_t total = 0ULL, count = 0ULL;
+    size_t flen = strlen(full);
+    for (size_t i = 0; i < MOCK_VFS_MAX_ENTRIES; i++) {
+        if (!v->entries[i].used) continue;
+        const char *p = v->entries[i].path;
+        const char *child = NULL;
+        if (flen == 0U) {
+            child = p;
+        } else if (strncmp(p, full, flen) == 0 && p[flen] == '/') {
+            child = p + flen + 1U;
+        } else {
+            continue;
+        }
+        if (child[0] == '\0' || strchr(child, '/') != NULL) {
+            continue;
+        }
+        total++;
+        if (count < max_entries) {
+            size_t nlen = strlen(child);
+            if (nlen > BEAM_VFS_NAME_MAX) nlen = BEAM_VFS_NAME_MAX;
+            memset(&out_entries[count], 0, sizeof(out_entries[count]));
+            out_entries[count].is_dir = (uint32_t)v->entries[i].is_dir;
+            out_entries[count].name_len = (uint32_t)nlen;
+            out_entries[count].size = v->entries[i].is_dir ? 0 : (int64_t)v->entries[i].size;
+            memcpy(out_entries[count].name, child, nlen);
+            count++;
+        }
+    }
+    if (out_count != NULL) *out_count = count;
+    if (out_total != NULL) *out_total = total;
+    return 0;
+}
+
+static int mock_vfs_revoke(void *ctx, uint64_t cap) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    if (cap != 4ULL) return -BEAM_CAP_ERR_PERM;
+    v->child_revoked = 1;
+    return 0;
+}
+
+static int mock_vfs_rename(void *ctx, uint64_t cap,
+                           const char *old_rel, size_t old_len,
+                           const char *new_rel, size_t new_len) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    rc = mock_vfs_validate_path(old_rel, old_len, 0);
+    if (rc != 0) return rc;
+    rc = mock_vfs_validate_path(new_rel, new_len, 0);
+    if (rc != 0) return rc;
+    char old_full[MOCK_VFS_MAX_PATH], new_full[MOCK_VFS_MAX_PATH];
+    rc = mock_vfs_join(prefix, old_rel, old_len, old_full, sizeof(old_full));
+    if (rc != 0) return rc;
+    rc = mock_vfs_join(prefix, new_rel, new_len, new_full, sizeof(new_full));
+    if (rc != 0) return rc;
+    int eidx = mock_vfs_find_entry(v, old_full);
+    if (eidx < 0) return -BEAM_CAP_ERR_NOENT;
+    if (mock_vfs_find_entry(v, new_full) >= 0) return -BEAM_CAP_ERR_PERM;
+    if (!mock_vfs_parent_exists(v, new_full)) return -BEAM_CAP_ERR_NOENT;
+    strcpy(v->entries[eidx].path, new_full);
+    return 0;
+}
+
+static int mock_vfs_truncate(void *ctx, uint64_t cap, int64_t fd, uint64_t new_size) {
+    mock_vfs_ctx_t *v = (mock_vfs_ctx_t *)ctx;
+    const char *prefix = NULL;
+    size_t bquota = 0U, equota = 0U;
+    int rc = mock_vfs_resolve_cap(v, cap, &prefix, &bquota, &equota);
+    if (rc != 0) return rc;
+    int fslot = mock_vfs_find_fd(v, cap, fd);
+    if (fslot < 0) return -BEAM_CAP_ERR_NOENT;
+    if ((v->fds[fslot].rights & BEAM_VFS_RIGHT_WRITE) == 0U) return -BEAM_CAP_ERR_PERM;
+    int eidx = mock_vfs_find_entry(v, v->fds[fslot].path);
+    if (eidx < 0 || v->entries[eidx].is_dir) return -BEAM_CAP_ERR_NOENT;
+    if (new_size > MOCK_VFS_MAX_DATA) return -BEAM_CAP_ERR_NOMEM;
+    size_t ub = 0U, ue = 0U;
+    mock_vfs_usage(v, prefix, &ub, &ue);
+    if (ub - v->entries[eidx].size + (size_t)new_size > bquota) {
+        return -BEAM_CAP_ERR_NOMEM;
+    }
+    if ((size_t)new_size > v->entries[eidx].size) {
+        memset(v->entries[eidx].data + v->entries[eidx].size, 0,
+               (size_t)new_size - v->entries[eidx].size);
+    }
+    v->entries[eidx].size = (size_t)new_size;
+    return 0;
+}
+
+static int mock_vfs_open_fd_count(const mock_vfs_ctx_t *v) {
+    int n = 0;
+    for (size_t i = 0; i < MOCK_VFS_MAX_FDS; i++) {
+        if (v->fds[i].used) n++;
+    }
+    return n;
+}
+
+static int test_w22_vfs_actors(const uint8_t *beam, size_t len) {
+    host_alloc_ctx_t actx = {0};
+    mock_vfs_ctx_t vctx;
+    mock_vfs_init(&vctx);
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {
+        &vctx,
+        mock_vfs_clock_ns,
+        mock_vfs_get_random,
+        mock_vfs_pkg_open,
+        mock_vfs_pkg_read,
+        mock_vfs_pkg_close,
+        mock_vfs_write_log,
+        mock_vfs_open,
+        mock_vfs_read,
+        mock_vfs_write,
+        mock_vfs_stat,
+        mock_vfs_close,
+        mock_vfs_unlink,
+        mock_vfs_mkdir,
+        mock_vfs_list,
+        mock_vfs_revoke,
+        mock_vfs_rename,
+        mock_vfs_truncate
+    };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0U;
+
+    /* 1. main/0: Packages/1 hello+config -> spawned monitored workers -> VfsScope report */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w22_vfs_actors.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn w22 main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run w22 main");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 2222) &&
+          vm.stats.spawns == 3U &&
+          vm.stats.messages_sent >= 4U &&
+          vm.stats.cap_pkg_bin_calls == 2U &&
+          vm.stats.cap_pkg_read_calls == 2U &&
+          vm.stats.cap_pkg_close_calls == 2U &&
+          vm.stats.vfs_mkdir_calls == 1U &&
+          vm.stats.vfs_open_calls == 3U &&
+          vm.stats.vfs_write_calls == 1U &&
+          vm.stats.vfs_read_calls == 3U &&
+          vm.stats.vfs_list_calls == 1U &&
+          vm.stats.vfs_rename_calls == 1U &&
+          vm.stats.vfs_truncate_calls == 1U &&
+          vm.stats.vfs_stat_calls == 2U &&
+          vm.stats.vfs_close_calls == 3U &&
+          vm.stats.cap_log_calls == 1U &&
+          vm.stats.cap_denials >= 2U,
+          "w22 main returns {ok, 2222} with exact VFS & actor stats");
+    int ridx = mock_vfs_find_entry(&vctx, "beam_out/report.txt");
+    CHECK(ridx >= 0 && !vctx.entries[ridx].is_dir &&
+          vctx.entries[ridx].size == 21U &&
+          memcmp(vctx.entries[ridx].data, "HELLO=from-packages-1", 21U) == 0,
+          "truncated report.txt bytes match exact HELLO=from-packages-1");
+    CHECK(mock_vfs_find_entry(&vctx, "beam_out/report.tmp") < 0,
+          "report.tmp no longer exists after rename");
+    CHECK(vctx.log_len == 12U && memcmp(vctx.log_buf, "beam w22 ok\n", 12U) == 0,
+          "log_cap captured exact beam w22 ok\\n");
+    CHECK(mock_vfs_open_fd_count(&vctx) == 0, "zero leaked VFS fds after main");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. neg_eperm/0: bad caps, traversal, abs path, truncate cap mismatch */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w22");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "neg_eperm", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "eperm_ok") &&
+          vm.stats.cap_denials >= 5U,
+          "w22 neg_eperm returns {ok, eperm_ok}");
+    CHECK(mock_vfs_open_fd_count(&vctx) == 0, "zero leaked VFS fds after neg_eperm");
+    beam_vm_reset(&vm);
+
+    /* 3. neg_enoent/0 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w22");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "neg_enoent", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "enoent_ok"),
+          "w22 neg_enoent returns {ok, enoent_ok}");
+    beam_vm_reset(&vm);
+
+    /* 4. neg_enomem/0 (grandchild cap 5 32-byte quota exceeded) */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w22");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "neg_enomem", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "enomem_ok"),
+          "w22 neg_enomem returns {ok, enomem_ok}");
+    beam_vm_reset(&vm);
+
+    /* 5. neg_ebadf/0 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w22");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "neg_ebadf", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "ebadf_ok"),
+          "w22 neg_ebadf returns {ok, ebadf_ok}");
+    beam_vm_reset(&vm);
+
+    /* 6. test_unlink/0 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w22");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "test_unlink", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "unlink_ok") &&
+          vm.stats.vfs_unlink_calls == 1U,
+          "w22 test_unlink returns {ok, unlink_ok}");
+    beam_vm_reset(&vm);
+
+    /* 7. test_child_cap/0 (write via cap 4, read via cap 3 at sub/child.txt) */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w22");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "test_child_cap", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "child_ok"),
+          "w22 test_child_cap returns {ok, child_ok}");
+    beam_vm_reset(&vm);
+
+    /* 8. neg_revoke/0 (revoke cap 4 cascades to grandchild cap 5) */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w22");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "neg_revoke", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "revoke_ok") &&
+          vm.stats.vfs_revoke_calls == 1U,
+          "w22 neg_revoke returns {ok, revoke_ok}");
+    beam_vm_reset(&vm);
+
+    /* 9. neg_unknown/0 -> cap_denied */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w22");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "neg_unknown", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_cap_denied) &&
+          vm.stats.cap_denials == 1U,
+          "w22 unknown rbt_vfs function fails closed with cap_denied");
+    beam_vm_reset(&vm);
+    CHECK(mock_vfs_open_fd_count(&vctx) == 0, "zero leaked VFS fds total");
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_w22_vfs_actors (all 11 VFS syscalls, hello+config actors, eperm/enoent/enomem/ebadf/revoked/cap_denied, 0 leaked fds)\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -5707,7 +6429,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
-    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0, w16_len = 0, w17_len = 0, w18_len = 0, w19_len = 0, w20_len = 0, w21_len = 0;
+    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0, w16_len = 0, w17_len = 0, w18_len = 0, w19_len = 0, w20_len = 0, w21_len = 0, w22_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -5767,11 +6489,13 @@ int main(int argc, char **argv) {
     uint8_t *w20 = load_file(path, &w20_len);
     snprintf(path, sizeof(path), "%s/w21_key_mon.beam", argv[1]);
     uint8_t *w21 = load_file(path, &w21_len);
+    snprintf(path, sizeof(path), "%s/w22_vfs_actors.beam", argv[1]);
+    uint8_t *w22 = load_file(path, &w22_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15 || !w16 || !w17 || !w18 || !w19 || !w20 || !w21) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15 || !w16 || !w17 || !w18 || !w19 || !w20 || !w21 || !w22) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15); free(w16); free(w17); free(w18); free(w19); free(w20); free(w21);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15); free(w16); free(w17); free(w18); free(w19); free(w20); free(w21); free(w22);
         return 2;
     }
 
@@ -5805,6 +6529,7 @@ int main(int argc, char **argv) {
     (void)test_w19_sort(w19, w19_len);
     (void)test_w20_cmp_keysort(w20, w20_len);
     (void)test_w21_key_mon(w21, w21_len);
+    (void)test_w22_vfs_actors(w22, w22_len);
 
     free(pp);
     free(sr);
@@ -5835,6 +6560,7 @@ int main(int argc, char **argv) {
     free(w19);
     free(w20);
     free(w21);
+    free(w22);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);

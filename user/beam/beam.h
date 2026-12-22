@@ -84,6 +84,14 @@ typedef enum beam_err {
 #define BEAM_MAP_MAX_PAIRS          32U
 #define BEAM_CAP_READ_MAX_BYTES     256U
 #define BEAM_CAP_LOG_MAX_BYTES      256U
+#define BEAM_VFS_MAX_OPEN_FDS       16U
+#define BEAM_VFS_MAX_PATH_BYTES     128U
+#define BEAM_VFS_MAX_READ_BYTES     256U
+#define BEAM_VFS_MAX_WRITE_BYTES    256U
+#define BEAM_VFS_MAX_LIST_ENTRIES   32U
+#define BEAM_VFS_NAME_MAX           56U
+#define BEAM_VFS_RIGHT_READ         1U
+#define BEAM_VFS_RIGHT_WRITE        2U
 #define BEAM_MAX_TRACE_DEPTH        3U
 
 #define BEAM_MAX_PROCS          16U
@@ -490,12 +498,38 @@ typedef struct beam_monitor {
 /* Positive PAL-compatible error numbers negated on capability callback failure. */
 #define BEAM_CAP_ERR_PERM           1
 #define BEAM_CAP_ERR_NOENT          2
+#define BEAM_CAP_ERR_BADF           9
 #define BEAM_CAP_ERR_AGAIN          11
 #define BEAM_CAP_ERR_NOMEM          12
 #define BEAM_CAP_ERR_ACCES          13
 #define BEAM_CAP_ERR_INVAL          22
 #define BEAM_CAP_ERR_NOSYS          38
 #define BEAM_CAP_ERR_REVOKED        130
+
+/* Capability-scoped VfsScope ABI structs (mirroring rbt_pal_vfs_*). */
+typedef struct beam_vfs_stat {
+    uint32_t is_dir;
+    uint32_t reserved;
+    int64_t  size;
+} beam_vfs_stat_t;
+
+typedef struct beam_vfs_dirent {
+    uint32_t is_dir;
+    uint32_t name_len;
+    int64_t  size;
+    char     name[64];
+} beam_vfs_dirent_t;
+
+/* VM-tracked open VfsScope handle (stores cap+pal_fd+offset, zero raw pointers). */
+typedef struct beam_vfs_fd {
+    uint8_t  used;
+    uint8_t  pad[3];
+    uint32_t rights;
+    uint64_t handle_id;
+    uint64_t vfs_cap;
+    int64_t  pal_fd;
+    uint64_t offset;
+} beam_vfs_fd_t;
 
 typedef struct beam_cap_ops {
     void *ctx;
@@ -510,6 +544,28 @@ typedef struct beam_cap_ops {
     int (*pkg_close_asset)(void *ctx, int64_t handle);
     /* Return 0 on success (bytes written in *out_written), or negative -BEAM_CAP_ERR_*. */
     int (*write_log)(void *ctx, const void *buf, size_t len, int64_t *out_written);
+    /* Capability-scoped VfsScope callbacks (0x1014..0x101E, zero ambient paths).
+     * Each returns 0 on success, or negative -BEAM_CAP_ERR_*.
+     */
+    int (*vfs_open)(void *ctx, uint64_t vfs_cap, const char *rel_path, size_t path_len,
+                    uint32_t open_rights, int64_t *out_fd);
+    int (*vfs_read)(void *ctx, uint64_t vfs_cap, int64_t fd, uint64_t offset,
+                    void *dst, size_t len, int64_t *out_read);
+    int (*vfs_write)(void *ctx, uint64_t vfs_cap, int64_t fd, uint64_t offset,
+                     const void *src, size_t len, int64_t *out_written);
+    int (*vfs_stat)(void *ctx, uint64_t vfs_cap, const char *rel_path, size_t path_len,
+                    beam_vfs_stat_t *out_stat);
+    int (*vfs_close)(void *ctx, uint64_t vfs_cap, int64_t fd);
+    int (*vfs_unlink)(void *ctx, uint64_t vfs_cap, const char *rel_path, size_t path_len);
+    int (*vfs_mkdir)(void *ctx, uint64_t vfs_cap, const char *rel_path, size_t path_len);
+    int (*vfs_list)(void *ctx, uint64_t vfs_cap, const char *rel_path, size_t path_len,
+                    beam_vfs_dirent_t *out_entries, size_t max_entries,
+                    uint64_t *out_count, uint64_t *out_total);
+    int (*vfs_revoke)(void *ctx, uint64_t vfs_cap);
+    int (*vfs_rename)(void *ctx, uint64_t vfs_cap,
+                      const char *old_rel_path, size_t old_path_len,
+                      const char *new_rel_path, size_t new_path_len);
+    int (*vfs_truncate)(void *ctx, uint64_t vfs_cap, int64_t fd, uint64_t new_size);
 } beam_cap_ops_t;
 
 typedef struct beam_alloc_ops {
@@ -538,6 +594,17 @@ typedef struct beam_stats {
     uint64_t cap_pkg_close_calls;
     uint64_t cap_log_calls;
     uint64_t cap_denials;
+    uint64_t vfs_open_calls;
+    uint64_t vfs_read_calls;
+    uint64_t vfs_write_calls;
+    uint64_t vfs_stat_calls;
+    uint64_t vfs_close_calls;
+    uint64_t vfs_unlink_calls;
+    uint64_t vfs_mkdir_calls;
+    uint64_t vfs_list_calls;
+    uint64_t vfs_revoke_calls;
+    uint64_t vfs_rename_calls;
+    uint64_t vfs_truncate_calls;
     uint64_t gc_runs;
     uint64_t gc_words_reclaimed;
     uint64_t heap_growths;
@@ -661,6 +728,22 @@ typedef struct beam_vm {
     uint32_t a_eagain;
     uint32_t a_revoked;
     uint32_t a_too_large;
+    uint32_t a_rbt_vfs;
+    uint32_t a_open;
+    uint32_t a_read;
+    uint32_t a_write;
+    uint32_t a_stat;
+    uint32_t a_close;
+    uint32_t a_unlink;
+    uint32_t a_mkdir;
+    uint32_t a_list;
+    uint32_t a_revoke;
+    uint32_t a_rename;
+    uint32_t a_truncate;
+    uint32_t a_file;
+    uint32_t a_dir;
+    uint32_t a_eperm;
+    uint32_t a_ebadf;
 
     /* Loaded modules. */
     uint32_t module_count;
@@ -676,6 +759,11 @@ typedef struct beam_vm {
     /* Link and monitor tables (store slot+gen only, zero heap pointers!). */
     beam_link_t links[BEAM_MAX_LINKS];
     beam_monitor_t monitors[BEAM_MAX_MONITORS];
+
+    /* Bounded capability-scoped VfsScope open descriptor table + list scratch. */
+    uint64_t next_vfs_handle;
+    beam_vfs_fd_t vfs_fds[BEAM_VFS_MAX_OPEN_FDS];
+    beam_vfs_dirent_t vfs_list_scratch[BEAM_VFS_MAX_LIST_ENTRIES];
 
     /* Single-threaded stop-the-copy GC scratch space (never persists across calls). */
     beam_term_t gc_to[BEAM_MAX_PROC_HEAP_WORDS];

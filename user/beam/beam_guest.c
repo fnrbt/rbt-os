@@ -10,6 +10,7 @@
 
 static rbt_pal_tls_t g_main_tls;
 static beam_vm_t g_vm;
+static rbt_pal_vfs_dirent_t g_vfs_dirents[BEAM_VFS_MAX_LIST_ENTRIES];
 
 typedef struct guest_cap_ctx {
     uint64_t pkg_cap;
@@ -104,6 +105,139 @@ static int guest_write_log(void *ctx, const void *buf, size_t len, int64_t *out_
     return 0;
 }
 
+static int guest_vfs_open(void *ctx, uint64_t vfs_cap, const char *rel_path,
+                          size_t path_len, uint32_t open_rights, int64_t *out_fd) {
+    (void)ctx;
+    int64_t fd = rbt_pal_vfs_open(vfs_cap, rel_path, path_len, open_rights);
+    if (fd <= 0) {
+        return guest_errno_neg();
+    }
+    *out_fd = fd;
+    return 0;
+}
+
+static int guest_vfs_read(void *ctx, uint64_t vfs_cap, int64_t fd, uint64_t offset,
+                          void *dst, size_t len, int64_t *out_read) {
+    (void)ctx;
+    int64_t n = rbt_pal_vfs_read(vfs_cap, fd, offset, dst, len);
+    if (n < 0) {
+        return guest_errno_neg();
+    }
+    *out_read = n;
+    return 0;
+}
+
+static int guest_vfs_write(void *ctx, uint64_t vfs_cap, int64_t fd, uint64_t offset,
+                           const void *src, size_t len, int64_t *out_written) {
+    (void)ctx;
+    int64_t n = rbt_pal_vfs_write(vfs_cap, fd, offset, src, len);
+    if (n < 0) {
+        return guest_errno_neg();
+    }
+    *out_written = n;
+    return 0;
+}
+
+static int guest_vfs_stat(void *ctx, uint64_t vfs_cap, const char *rel_path,
+                          size_t path_len, beam_vfs_stat_t *out_stat) {
+    (void)ctx;
+    rbt_pal_vfs_stat_t st = { 0, 0, 0 };
+    if (rbt_pal_vfs_stat(vfs_cap, rel_path, path_len, &st) != RBT_OK) {
+        return guest_errno_neg();
+    }
+    out_stat->is_dir = st.is_dir;
+    out_stat->reserved = st.reserved;
+    out_stat->size = st.size;
+    return 0;
+}
+
+static int guest_vfs_close(void *ctx, uint64_t vfs_cap, int64_t fd) {
+    (void)ctx;
+    if (rbt_pal_vfs_close(vfs_cap, fd) != RBT_OK) {
+        return guest_errno_neg();
+    }
+    return 0;
+}
+
+static int guest_vfs_unlink(void *ctx, uint64_t vfs_cap, const char *rel_path,
+                            size_t path_len) {
+    (void)ctx;
+    if (rbt_pal_vfs_unlink(vfs_cap, rel_path, path_len) != RBT_OK) {
+        return guest_errno_neg();
+    }
+    return 0;
+}
+
+static int guest_vfs_mkdir(void *ctx, uint64_t vfs_cap, const char *rel_path,
+                           size_t path_len) {
+    (void)ctx;
+    if (rbt_pal_vfs_mkdir(vfs_cap, rel_path, path_len) != RBT_OK) {
+        return guest_errno_neg();
+    }
+    return 0;
+}
+
+static int guest_vfs_list(void *ctx, uint64_t vfs_cap, const char *rel_path,
+                          size_t path_len, beam_vfs_dirent_t *out_entries,
+                          size_t max_entries, uint64_t *out_count,
+                          uint64_t *out_total) {
+    (void)ctx;
+    if (max_entries > BEAM_VFS_MAX_LIST_ENTRIES) {
+        max_entries = BEAM_VFS_MAX_LIST_ENTRIES;
+    }
+    uint64_t total = 0ULL;
+    int64_t n = rbt_pal_vfs_list(vfs_cap, rel_path, path_len,
+                                 g_vfs_dirents, max_entries, &total);
+    if (n < 0) {
+        return guest_errno_neg();
+    }
+    uint64_t cnt = (uint64_t)n;
+    if (cnt > max_entries) {
+        cnt = max_entries;
+    }
+    for (uint64_t i = 0ULL; i < cnt; i++) {
+        out_entries[i].is_dir = g_vfs_dirents[i].is_dir;
+        out_entries[i].name_len = g_vfs_dirents[i].name_len;
+        out_entries[i].size = g_vfs_dirents[i].size;
+        beam_copy(out_entries[i].name, g_vfs_dirents[i].name, sizeof(out_entries[i].name));
+    }
+    if (out_count != NULL) {
+        *out_count = cnt;
+    }
+    if (out_total != NULL) {
+        *out_total = total;
+    }
+    return 0;
+}
+
+static int guest_vfs_revoke(void *ctx, uint64_t vfs_cap) {
+    (void)ctx;
+    if (rbt_pal_vfs_revoke(vfs_cap) != RBT_OK) {
+        return guest_errno_neg();
+    }
+    return 0;
+}
+
+static int guest_vfs_rename(void *ctx, uint64_t vfs_cap,
+                            const char *old_rel_path, size_t old_path_len,
+                            const char *new_rel_path, size_t new_path_len) {
+    (void)ctx;
+    if (rbt_pal_vfs_rename(vfs_cap, old_rel_path, old_path_len,
+                           new_rel_path, new_path_len) != RBT_OK) {
+        return guest_errno_neg();
+    }
+    return 0;
+}
+
+static int guest_vfs_truncate(void *ctx, uint64_t vfs_cap, int64_t fd,
+                              uint64_t new_size) {
+    (void)ctx;
+    if (rbt_pal_vfs_truncate(vfs_cap, fd, new_size) != RBT_OK) {
+        return guest_errno_neg();
+    }
+    return 0;
+}
+
 static int check_ok_int(const beam_vm_t *vm, const beam_term_t *buf, uint32_t words,
                         beam_term_t res, int64_t expected) {
     uint32_t ar = 0;
@@ -153,7 +287,18 @@ void __attribute__((used)) beam_main(uint64_t pkg_cap) {
         guest_pkg_open,
         guest_pkg_read,
         guest_pkg_close,
-        guest_write_log
+        guest_write_log,
+        guest_vfs_open,
+        guest_vfs_read,
+        guest_vfs_write,
+        guest_vfs_stat,
+        guest_vfs_close,
+        guest_vfs_unlink,
+        guest_vfs_mkdir,
+        guest_vfs_list,
+        guest_vfs_revoke,
+        guest_vfs_rename,
+        guest_vfs_truncate
     };
     beam_term_t reason = 0, res = 0, root = 0;
     beam_term_t buf[BEAM_MSG_MAX_WORDS];
@@ -593,6 +738,35 @@ void __attribute__((used)) beam_main(uint64_t pkg_cap) {
         reason != beam_make_atom(g_vm.a_normal) ||
         !check_ok_int(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, 2121)) {
         rbt_pal_exit(85);
+    }
+    beam_vm_reset(&g_vm);
+
+    /* 29. Wave 22: capability-scoped rbt_vfs + multi-process actor fixture */
+    beam_vm_init(&g_vm, aops, cops);
+    if (beam_vm_load_module(&g_vm, g_beam_w22_vfs_actors, g_beam_w22_vfs_actors_len, &mod_idx) != BEAM_OK) {
+        rbt_pal_exit(86);
+    }
+    if (beam_vm_spawn(&g_vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) != BEAM_OK) {
+        rbt_pal_exit(87);
+    }
+    if (beam_vm_run(&g_vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) != BEAM_OK ||
+        reason != beam_make_atom(g_vm.a_normal) ||
+        !check_ok_int(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, 2222) ||
+        g_vm.stats.cap_pkg_bin_calls != 2U ||
+        g_vm.stats.cap_pkg_read_calls != 2U ||
+        g_vm.stats.cap_pkg_close_calls != 2U ||
+        g_vm.stats.vfs_mkdir_calls != 1U ||
+        g_vm.stats.vfs_open_calls != 3U ||
+        g_vm.stats.vfs_write_calls != 1U ||
+        g_vm.stats.vfs_read_calls != 3U ||
+        g_vm.stats.vfs_list_calls != 1U ||
+        g_vm.stats.vfs_rename_calls != 1U ||
+        g_vm.stats.vfs_truncate_calls != 1U ||
+        g_vm.stats.vfs_stat_calls != 2U ||
+        g_vm.stats.vfs_close_calls != 3U ||
+        g_vm.stats.cap_log_calls != 1U ||
+        g_vm.stats.cap_denials < 2U) {
+        rbt_pal_exit(88);
     }
     beam_vm_reset(&g_vm);
 

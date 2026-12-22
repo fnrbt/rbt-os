@@ -12109,6 +12109,598 @@ def build_w21_key_mon() -> bytes:
     return b.build()
 
 
+def build_w22_vfs_actors() -> bytes:
+    """Wave 22: capability-scoped rbt_vfs BIFs + real multi-process actor fixture.
+
+    main/0:
+      - Reads hello.txt and config.txt from Packages/1 via rbt_cap:pkg_open_bin/1,
+        pkg_read/3, pkg_close/1.
+      - Spawns two monitored worker processes (worker_hello/0, worker_cfg/0),
+        passes asset data via message passing, selectively receives both
+        worker replies, and demonitors both refs with [flush].
+      - Creates dir "beam_out" via rbt_vfs:mkdir/2.
+      - Verifies traversal escape "../escape" returns {error, eperm} on open & stat.
+      - Verifies missing file returns {error, enoent}.
+      - Writes iodata [Part1, Part2] (43 bytes) to "beam_out/report.tmp" via open/3+write/2.
+      - Closes handle, verifies stale read/close return {error, ebadf}.
+      - Lists "beam_out" and verifies entry {<<"report.tmp">>, file, 43}.
+      - Renames "beam_out/report.tmp" -> "beam_out/report.txt" and stats both paths.
+      - Opens "beam_out/report.txt", reads full 43 bytes, truncates to 21 bytes
+        via rbt_vfs:truncate/3, closes, re-opens read-only, reads 21 bytes,
+        verifies EOF (<<>>), closes, verifies stat size == 21.
+      - Logs "beam w22 ok\n" via rbt_cap:log/1 and returns {ok, 2222}.
+    """
+    b = BeamBuilder("w22_vfs_actors")
+    A = b.A
+
+    for fn, arity, lbl in [
+        ("main", 0, 2),
+        ("worker_hello", 0, 11),
+        ("worker_cfg", 0, 21),
+        ("neg_eperm", 0, 31),
+        ("neg_enoent", 0, 41),
+        ("neg_enomem", 0, 51),
+        ("neg_ebadf", 0, 61),
+        ("neg_revoke", 0, 71),
+        ("neg_unknown", 0, 81),
+        ("test_unlink", 0, 91),
+        ("test_child_cap", 0, 101),
+    ]:
+        b.export(fn, arity, lbl)
+
+    lit_hello_hash = b.lit(PAL_TEST_HELLO_SHA256_PREFIX)
+    lit_config_hash = b.lit(PAL_TEST_CONFIG_SHA256_PREFIX)
+    lit_hello_bytes = b.lit(PAL_TEST_HELLO_BYTES)
+    lit_cfg_bytes = b.lit(PAL_TEST_CONFIG_BYTES)
+    part1_bytes = b"HELLO=" + PAL_TEST_HELLO_BYTES + b";"
+    part2_bytes = b"CFG=" + PAL_TEST_CONFIG_BYTES
+    full_bytes = part1_bytes + part2_bytes
+    trunc_bytes = b"HELLO=" + PAL_TEST_HELLO_BYTES
+    lit_part1 = b.lit(part1_bytes)
+    lit_part2 = b.lit(part2_bytes)
+    lit_full = b.lit(full_bytes)
+    lit_trunc = b.lit(trunc_bytes)
+    lit_dir = b.lit(b"beam_out")
+    lit_tmp = b.lit(b"beam_out/report.tmp")
+    lit_txt = b.lit(b"beam_out/report.txt")
+    lit_tmp_name = b.lit(b"report.tmp")
+    lit_escape = b.lit(b"../escape")
+    lit_abs = b.lit(b"/etc/passwd")
+    lit_missing = b.lit(b"beam_out/missing.txt")
+    lit_child_file = b.lit(b"child.txt")
+    lit_sub_child = b.lit(b"sub/child.txt")
+    lit_log = b.lit(b"beam w22 ok\n")
+    lit_empty = b.lit(b"")
+    lit_flush = b.lit([AtomRef("flush")])
+
+    # Helper to assert X(0) == {error, ReasonAtom}; jumps to fail_lbl on mismatch
+    def expect_err(reason: str, fail_lbl: int) -> None:
+        b.is_tuple(fail_lbl, X(0))
+        b.test_arity(fail_lbl, X(0), 2)
+        b.get_tuple_element(X(0), 0, X(1))
+        b.is_eq_exact(fail_lbl, X(1), A("error"))
+        b.get_tuple_element(X(0), 1, X(1))
+        b.is_eq_exact(fail_lbl, X(1), A(reason))
+
+    # Helper to assert X(0) == {ok, Val} and extract Val into dst
+    def expect_ok_elem(dst: Op, fail_lbl: int) -> None:
+        b.is_tuple(fail_lbl, X(0))
+        b.test_arity(fail_lbl, X(0), 2)
+        b.get_tuple_element(X(0), 0, X(1))
+        b.is_eq_exact(fail_lbl, X(1), A("ok"))
+        b.get_tuple_element(X(0), 1, dst)
+
+    # Helper to assert X(0) == {ok, {TypeAtom, SizeInt}}
+    def expect_stat(kind: str, size: int, fail_lbl: int) -> None:
+        expect_ok_elem(X(2), fail_lbl)
+        b.is_tuple(fail_lbl, X(2))
+        b.test_arity(fail_lbl, X(2), 2)
+        b.get_tuple_element(X(2), 0, X(3))
+        b.is_eq_exact(fail_lbl, X(3), A(kind))
+        b.get_tuple_element(X(2), 1, X(3))
+        b.is_eq_exact(fail_lbl, X(3), I(size))
+
+    # ------------------------------------------------------------------
+    # worker_hello/0: receive {From, hello, Data} -> verify -> reply
+    # ------------------------------------------------------------------
+    b.label(10)
+    b.func_info("worker_hello", 0)
+    b.label(11)
+    b.allocate(1, 0)
+    b.label(12)
+    b.loop_rec(15, X(0))
+    b.is_tuple(14, X(0))
+    b.test_arity(14, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))  # From
+    b.get_tuple_element(X(0), 1, X(2))  # tag
+    b.is_eq_exact(14, X(2), A("hello"))
+    b.get_tuple_element(X(0), 2, X(3))  # Data
+    b.is_eq_exact(14, X(3), lit_hello_bytes)
+    b.remove_message()
+    b.move(X(1), X(0))
+    b.test_heap(4, 1)
+    b.put_tuple2(X(1), [A("ok"), A("hello"), lit_part1])
+    b.send()
+    b.move(A("ok"), X(0))
+    b.deallocate(1)
+    b.ret()
+    b.label(14)
+    b.loop_rec_end(12)
+    b.label(15)
+    b.wait(12)
+
+    # ------------------------------------------------------------------
+    # worker_cfg/0: receive {From, cfg, Data} -> verify -> reply
+    # ------------------------------------------------------------------
+    b.label(20)
+    b.func_info("worker_cfg", 0)
+    b.label(21)
+    b.allocate(1, 0)
+    b.label(22)
+    b.loop_rec(25, X(0))
+    b.is_tuple(24, X(0))
+    b.test_arity(24, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))  # From
+    b.get_tuple_element(X(0), 1, X(2))  # tag
+    b.is_eq_exact(24, X(2), A("cfg"))
+    b.get_tuple_element(X(0), 2, X(3))  # Data
+    b.is_eq_exact(24, X(3), lit_cfg_bytes)
+    b.remove_message()
+    b.move(X(1), X(0))
+    b.test_heap(4, 1)
+    b.put_tuple2(X(1), [A("ok"), A("cfg"), lit_part2])
+    b.send()
+    b.move(A("ok"), X(0))
+    b.deallocate(1)
+    b.ret()
+    b.label(24)
+    b.loop_rec_end(22)
+    b.label(25)
+    b.wait(22)
+
+    # ------------------------------------------------------------------
+    # main/0
+    # Y(0) = Self, Y(1) = HelloData/Part1, Y(2) = CfgData/Part2,
+    # Y(3) = Ref1/Fd, Y(4) = Ref2, Y(5) = W1/Handle, Y(6) = W2/Handle
+    # ------------------------------------------------------------------
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(7, 0)
+    b.bif0("erlang", "self", Y(0))
+
+    # Open & read hello.txt from Packages/1
+    b.move(lit_hello_hash, X(0))
+    b.call_ext(1, "rbt_cap", "pkg_open_bin")
+    b.is_tuple(250, X(0))
+    b.test_arity(250, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(250, X(1), A("ok"))
+    b.get_tuple_element(X(0), 1, Y(5))  # hello handle
+    b.get_tuple_element(X(0), 2, X(2))
+    b.is_eq_exact(250, X(2), I(len(PAL_TEST_HELLO_BYTES)))
+
+    b.move(Y(5), X(0))
+    b.move(I(0), X(1))
+    b.move(I(len(PAL_TEST_HELLO_BYTES)), X(2))
+    b.call_ext(3, "rbt_cap", "pkg_read")
+    b.is_eq_exact(250, X(0), lit_hello_bytes)
+    b.move(X(0), Y(1))
+
+    b.move(Y(5), X(0))
+    b.call_ext(1, "rbt_cap", "pkg_close")
+    b.is_eq_exact(250, X(0), A("ok"))
+
+    # Open & read config.txt from Packages/1
+    b.move(lit_config_hash, X(0))
+    b.call_ext(1, "rbt_cap", "pkg_open_bin")
+    b.is_tuple(250, X(0))
+    b.test_arity(250, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(250, X(1), A("ok"))
+    b.get_tuple_element(X(0), 1, Y(6))  # config handle
+    b.get_tuple_element(X(0), 2, X(2))
+    b.is_eq_exact(250, X(2), I(len(PAL_TEST_CONFIG_BYTES)))
+
+    b.move(Y(6), X(0))
+    b.move(I(0), X(1))
+    b.move(I(len(PAL_TEST_CONFIG_BYTES)), X(2))
+    b.call_ext(3, "rbt_cap", "pkg_read")
+    b.is_eq_exact(250, X(0), lit_cfg_bytes)
+    b.move(X(0), Y(2))
+
+    b.move(Y(6), X(0))
+    b.call_ext(1, "rbt_cap", "pkg_close")
+    b.is_eq_exact(250, X(0), A("ok"))
+
+    # Spawn & monitor worker_hello
+    b.move(A("w22_vfs_actors"), X(0))
+    b.move(A("worker_hello"), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "erlang", "spawn")
+    b.move(X(0), Y(5))
+    b.move(A("process"), X(0))
+    b.move(Y(5), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(3))  # Ref1
+
+    # Spawn & monitor worker_cfg
+    b.move(A("w22_vfs_actors"), X(0))
+    b.move(A("worker_cfg"), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "erlang", "spawn")
+    b.move(X(0), Y(6))
+    b.move(A("process"), X(0))
+    b.move(Y(6), X(1))
+    b.call_ext(2, "erlang", "monitor")
+    b.move(X(0), Y(4))  # Ref2
+
+    # Send {Self, hello, HelloData} -> W1
+    b.test_heap(4, 0)
+    b.put_tuple2(X(1), [Y(0), A("hello"), Y(1)])
+    b.move(Y(5), X(0))
+    b.send()
+
+    # Send {Self, cfg, CfgData} -> W2
+    b.test_heap(4, 0)
+    b.put_tuple2(X(1), [Y(0), A("cfg"), Y(2)])
+    b.move(Y(6), X(0))
+    b.send()
+
+    # Selective receive {ok, hello, Part1} -> Y(1)
+    b.label(110)
+    b.loop_rec(112, X(0))
+    b.is_tuple(111, X(0))
+    b.test_arity(111, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(111, X(1), A("ok"))
+    b.get_tuple_element(X(0), 1, X(1))
+    b.is_eq_exact(111, X(1), A("hello"))
+    b.get_tuple_element(X(0), 2, Y(1))
+    b.remove_message()
+    b.jump(113)
+    b.label(111)
+    b.loop_rec_end(110)
+    b.label(112)
+    b.wait(110)
+    b.label(113)
+
+    # Selective receive {ok, cfg, Part2} -> Y(2)
+    b.label(114)
+    b.loop_rec(116, X(0))
+    b.is_tuple(115, X(0))
+    b.test_arity(115, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(115, X(1), A("ok"))
+    b.get_tuple_element(X(0), 1, X(1))
+    b.is_eq_exact(115, X(1), A("cfg"))
+    b.get_tuple_element(X(0), 2, Y(2))
+    b.remove_message()
+    b.jump(117)
+    b.label(115)
+    b.loop_rec_end(114)
+    b.label(116)
+    b.wait(114)
+    b.label(117)
+
+    # Cleanly demonitor both workers (flush any pending DOWN)
+    b.move(Y(3), X(0))
+    b.move(lit_flush, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    b.is_atom(250, X(0))
+
+    b.move(Y(4), X(0))
+    b.move(lit_flush, X(1))
+    b.call_ext(2, "erlang", "demonitor")
+    b.is_atom(250, X(0))
+
+    # mkdir("beam_out")
+    b.move(I(3), X(0))
+    b.move(lit_dir, X(1))
+    b.call_ext(2, "rbt_vfs", "mkdir")
+    b.is_eq_exact(250, X(0), A("ok"))
+
+    # Verify traversal escape "../escape" returns {error, eperm}
+    b.move(I(3), X(0))
+    b.move(lit_escape, X(1))
+    b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open")
+    expect_err("eperm", 250)
+
+    b.move(I(3), X(0))
+    b.move(lit_escape, X(1))
+    b.call_ext(2, "rbt_vfs", "stat")
+    expect_err("eperm", 250)
+
+    # Verify missing file returns {error, enoent}
+    b.move(I(3), X(0))
+    b.move(lit_missing, X(1))
+    b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open")
+    expect_err("enoent", 250)
+
+    # Open "beam_out/report.tmp" for R|W (rights = 3)
+    b.move(I(3), X(0))
+    b.move(lit_tmp, X(1))
+    b.move(I(3), X(2))
+    b.call_ext(3, "rbt_vfs", "open")
+    expect_ok_elem(Y(3), 250)  # Fd
+
+    # Write iodata [Part1, Part2] (43 bytes)
+    b.test_heap(4, 0)
+    b.put_list(Y(2), NIL(), X(1))
+    b.put_list(Y(1), X(1), X(1))
+    b.move(Y(3), X(0))
+    b.call_ext(2, "rbt_vfs", "write")
+    expect_ok_elem(X(2), 250)
+    b.is_eq_exact(250, X(2), I(len(full_bytes)))
+
+    # Close Fd
+    b.move(Y(3), X(0))
+    b.call_ext(1, "rbt_vfs", "close")
+    b.is_eq_exact(250, X(0), A("ok"))
+
+    # Stale handle read/close -> {error, ebadf}
+    b.move(Y(3), X(0))
+    b.move(I(8), X(1))
+    b.call_ext(2, "rbt_vfs", "read")
+    expect_err("ebadf", 250)
+
+    b.move(Y(3), X(0))
+    b.call_ext(1, "rbt_vfs", "close")
+    expect_err("ebadf", 250)
+
+    # List "beam_out" -> {ok, [{<<"report.tmp">>, file, 43}]}
+    b.move(I(3), X(0))
+    b.move(lit_dir, X(1))
+    b.call_ext(2, "rbt_vfs", "list")
+    expect_ok_elem(X(2), 250)
+    b.get_list(X(2), X(3), X(4))
+    b.is_nil(250, X(4))
+    b.is_tuple(250, X(3))
+    b.test_arity(250, X(3), 3)
+    b.get_tuple_element(X(3), 0, X(4))
+    b.is_eq_exact(250, X(4), lit_tmp_name)
+    b.get_tuple_element(X(3), 1, X(4))
+    b.is_eq_exact(250, X(4), A("file"))
+    b.get_tuple_element(X(3), 2, X(4))
+    b.is_eq_exact(250, X(4), I(len(full_bytes)))
+
+    # Rename "beam_out/report.tmp" -> "beam_out/report.txt"
+    b.move(I(3), X(0))
+    b.move(lit_tmp, X(1))
+    b.move(lit_txt, X(2))
+    b.call_ext(3, "rbt_vfs", "rename")
+    b.is_eq_exact(250, X(0), A("ok"))
+
+    # Verify old path enoent, new path {file, 43}
+    b.move(I(3), X(0))
+    b.move(lit_tmp, X(1))
+    b.call_ext(2, "rbt_vfs", "stat")
+    expect_err("enoent", 250)
+
+    b.move(I(3), X(0))
+    b.move(lit_txt, X(1))
+    b.call_ext(2, "rbt_vfs", "stat")
+    expect_stat("file", len(full_bytes), 250)
+
+    # Open "beam_out/report.txt" R|W, read 43 bytes, truncate to 21 bytes, close
+    b.move(I(3), X(0))
+    b.move(lit_txt, X(1))
+    b.move(I(3), X(2))
+    b.call_ext(3, "rbt_vfs", "open")
+    expect_ok_elem(Y(3), 250)
+
+    b.move(Y(3), X(0))
+    b.move(I(64), X(1))
+    b.call_ext(2, "rbt_vfs", "read")
+    expect_ok_elem(X(2), 250)
+    b.is_eq_exact(250, X(2), lit_full)
+
+    b.move(I(3), X(0))
+    b.move(Y(3), X(1))
+    b.move(I(len(trunc_bytes)), X(2))
+    b.call_ext(3, "rbt_vfs", "truncate")
+    b.is_eq_exact(250, X(0), A("ok"))
+
+    b.move(Y(3), X(0))
+    b.call_ext(1, "rbt_vfs", "close")
+    b.is_eq_exact(250, X(0), A("ok"))
+
+    # Re-open read-only, verify 21 bytes + EOF, close, stat
+    b.move(I(3), X(0))
+    b.move(lit_txt, X(1))
+    b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open")
+    expect_ok_elem(Y(3), 250)
+
+    b.move(Y(3), X(0))
+    b.move(I(64), X(1))
+    b.call_ext(2, "rbt_vfs", "read")
+    expect_ok_elem(X(2), 250)
+    b.is_eq_exact(250, X(2), lit_trunc)
+
+    b.move(Y(3), X(0))
+    b.move(I(16), X(1))
+    b.call_ext(2, "rbt_vfs", "read")
+    expect_ok_elem(X(2), 250)
+    b.is_eq_exact(250, X(2), lit_empty)
+
+    b.move(Y(3), X(0))
+    b.call_ext(1, "rbt_vfs", "close")
+    b.is_eq_exact(250, X(0), A("ok"))
+
+    b.move(I(3), X(0))
+    b.move(lit_txt, X(1))
+    b.call_ext(2, "rbt_vfs", "stat")
+    expect_stat("file", len(trunc_bytes), 250)
+
+    # Log completion via log_cap
+    b.move(lit_log, X(0))
+    b.call_ext(1, "rbt_cap", "log")
+    b.is_eq_exact(250, X(0), A("ok"))
+
+    # Return {ok, 2222}
+    b.test_heap(3, 0)
+    b.put_tuple2(X(0), [A("ok"), I(2222)])
+    b.deallocate(7)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # neg_eperm/0: bad caps, traversal, absolute path, truncate cap mismatch
+    # ------------------------------------------------------------------
+    b.label(30)
+    b.func_info("neg_eperm", 0)
+    b.label(31)
+    b.allocate(1, 0)
+    # cap = 0
+    b.move(I(0), X(0)); b.move(lit_tmp, X(1)); b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_err("eperm", 250)
+    # unknown cap = 99
+    b.move(I(99), X(0)); b.move(lit_tmp, X(1)); b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_err("eperm", 250)
+    # traversal "../escape"
+    b.move(I(3), X(0)); b.move(lit_escape, X(1)); b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_err("eperm", 250)
+    # absolute "/etc/passwd"
+    b.move(I(3), X(0)); b.move(lit_abs, X(1)); b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_err("eperm", 250)
+    # open real file on cap 3, try truncate with cap 4 -> eperm
+    b.move(I(3), X(0)); b.move(lit_tmp, X(1)); b.move(I(3), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_ok_elem(Y(0), 250)
+    b.move(I(4), X(0)); b.move(Y(0), X(1)); b.move(I(0), X(2))
+    b.call_ext(3, "rbt_vfs", "truncate"); expect_err("eperm", 250)
+    b.move(Y(0), X(0)); b.call_ext(1, "rbt_vfs", "close"); b.is_eq_exact(250, X(0), A("ok"))
+    b.test_heap(3, 0); b.put_tuple2(X(0), [A("ok"), A("eperm_ok")])
+    b.deallocate(1); b.ret()
+
+    # ------------------------------------------------------------------
+    # neg_enoent/0
+    # ------------------------------------------------------------------
+    b.label(40)
+    b.func_info("neg_enoent", 0)
+    b.label(41)
+    b.allocate(1, 0)
+    b.move(I(3), X(0)); b.move(lit_missing, X(1)); b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_err("enoent", 250)
+    b.move(I(3), X(0)); b.move(lit_missing, X(1))
+    b.call_ext(2, "rbt_vfs", "stat"); expect_err("enoent", 250)
+    b.move(I(3), X(0)); b.move(lit_missing, X(1))
+    b.call_ext(2, "rbt_vfs", "list"); expect_err("enoent", 250)
+    b.move(I(3), X(0)); b.move(lit_missing, X(1)); b.move(lit_txt, X(2))
+    b.call_ext(3, "rbt_vfs", "rename"); expect_err("enoent", 250)
+    b.move(I(3), X(0)); b.move(lit_missing, X(1))
+    b.call_ext(2, "rbt_vfs", "unlink"); expect_err("enoent", 250)
+    b.test_heap(3, 0); b.put_tuple2(X(0), [A("ok"), A("enoent_ok")])
+    b.deallocate(1); b.ret()
+
+    # ------------------------------------------------------------------
+    # neg_enomem/0: grandchild cap (5) has 32-byte quota; writing 43 bytes -> enomem
+    # ------------------------------------------------------------------
+    b.label(50)
+    b.func_info("neg_enomem", 0)
+    b.label(51)
+    b.allocate(1, 0)
+    b.move(I(5), X(0)); b.move(lit_child_file, X(1)); b.move(I(3), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_ok_elem(Y(0), 250)
+    b.move(Y(0), X(0)); b.move(lit_full, X(1))
+    b.call_ext(2, "rbt_vfs", "write"); expect_err("enomem", 250)
+    b.move(Y(0), X(0)); b.call_ext(1, "rbt_vfs", "close"); b.is_eq_exact(250, X(0), A("ok"))
+    b.test_heap(3, 0); b.put_tuple2(X(0), [A("ok"), A("enomem_ok")])
+    b.deallocate(1); b.ret()
+
+    # ------------------------------------------------------------------
+    # neg_ebadf/0: bogus handles on read/write/truncate/close
+    # ------------------------------------------------------------------
+    b.label(60)
+    b.func_info("neg_ebadf", 0)
+    b.label(61)
+    b.allocate(1, 0)
+    b.move(I(999), X(0)); b.move(I(8), X(1))
+    b.call_ext(2, "rbt_vfs", "read"); expect_err("ebadf", 250)
+    b.move(I(999), X(0)); b.move(lit_empty, X(1))
+    b.call_ext(2, "rbt_vfs", "write"); expect_err("ebadf", 250)
+    b.move(I(3), X(0)); b.move(I(999), X(1)); b.move(I(0), X(2))
+    b.call_ext(3, "rbt_vfs", "truncate"); expect_err("ebadf", 250)
+    b.move(I(999), X(0))
+    b.call_ext(1, "rbt_vfs", "close"); expect_err("ebadf", 250)
+    b.test_heap(3, 0); b.put_tuple2(X(0), [A("ok"), A("ebadf_ok")])
+    b.deallocate(1); b.ret()
+
+    # ------------------------------------------------------------------
+    # neg_revoke/0: revoke child cap 4, verify cap 4 & grandchild 5 return revoked
+    # ------------------------------------------------------------------
+    b.label(70)
+    b.func_info("neg_revoke", 0)
+    b.label(71)
+    b.allocate(1, 0)
+    b.move(I(4), X(0)); b.call_ext(1, "rbt_vfs", "revoke"); b.is_eq_exact(250, X(0), A("ok"))
+    b.move(I(4), X(0)); b.move(lit_child_file, X(1)); b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_err("revoked", 250)
+    b.move(I(5), X(0)); b.move(lit_empty, X(1))
+    b.call_ext(2, "rbt_vfs", "stat"); expect_err("revoked", 250)
+    b.test_heap(3, 0); b.put_tuple2(X(0), [A("ok"), A("revoke_ok")])
+    b.deallocate(1); b.ret()
+
+    # ------------------------------------------------------------------
+    # neg_unknown/0: unknown rbt_vfs function -> cap_denied
+    # ------------------------------------------------------------------
+    b.label(80)
+    b.func_info("neg_unknown", 0)
+    b.label(81)
+    b.move(I(1), X(0))
+    b.call_ext_only(1, "rbt_vfs", "nope")
+
+    # ------------------------------------------------------------------
+    # test_unlink/0: create, stat, unlink, stat -> enoent
+    # ------------------------------------------------------------------
+    b.label(90)
+    b.func_info("test_unlink", 0)
+    b.label(91)
+    b.allocate(1, 0)
+    b.move(I(3), X(0)); b.move(lit_child_file, X(1)); b.move(I(3), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_ok_elem(Y(0), 250)
+    b.move(Y(0), X(0)); b.move(lit_hello_bytes, X(1))
+    b.call_ext(2, "rbt_vfs", "write"); expect_ok_elem(X(2), 250)
+    b.move(Y(0), X(0)); b.call_ext(1, "rbt_vfs", "close"); b.is_eq_exact(250, X(0), A("ok"))
+    b.move(I(3), X(0)); b.move(lit_child_file, X(1))
+    b.call_ext(2, "rbt_vfs", "stat"); expect_stat("file", len(PAL_TEST_HELLO_BYTES), 250)
+    b.move(I(3), X(0)); b.move(lit_child_file, X(1))
+    b.call_ext(2, "rbt_vfs", "unlink"); b.is_eq_exact(250, X(0), A("ok"))
+    b.move(I(3), X(0)); b.move(lit_child_file, X(1))
+    b.call_ext(2, "rbt_vfs", "stat"); expect_err("enoent", 250)
+    b.test_heap(3, 0); b.put_tuple2(X(0), [A("ok"), A("unlink_ok")])
+    b.deallocate(1); b.ret()
+
+    # ------------------------------------------------------------------
+    # test_child_cap/0: write via child cap 4, read back via root cap 3 ("sub/child.txt")
+    # ------------------------------------------------------------------
+    b.label(100)
+    b.func_info("test_child_cap", 0)
+    b.label(101)
+    b.allocate(1, 0)
+    b.move(I(4), X(0)); b.move(lit_child_file, X(1)); b.move(I(3), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_ok_elem(Y(0), 250)
+    b.move(Y(0), X(0)); b.move(lit_hello_bytes, X(1))
+    b.call_ext(2, "rbt_vfs", "write"); expect_ok_elem(X(2), 250)
+    b.move(Y(0), X(0)); b.call_ext(1, "rbt_vfs", "close"); b.is_eq_exact(250, X(0), A("ok"))
+    b.move(I(3), X(0)); b.move(lit_sub_child, X(1)); b.move(I(1), X(2))
+    b.call_ext(3, "rbt_vfs", "open"); expect_ok_elem(Y(0), 250)
+    b.move(Y(0), X(0)); b.move(I(32), X(1))
+    b.call_ext(2, "rbt_vfs", "read"); expect_ok_elem(X(2), 250)
+    b.is_eq_exact(250, X(2), lit_hello_bytes)
+    b.move(Y(0), X(0)); b.call_ext(1, "rbt_vfs", "close"); b.is_eq_exact(250, X(0), A("ok"))
+    b.test_heap(3, 0); b.put_tuple2(X(0), [A("ok"), A("child_ok")])
+    b.deallocate(1); b.ret()
+
+    # Common failure exit
+    b.label(250)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -12139,6 +12731,7 @@ FIXTURES = {
     "w19_sort": build_w19_sort,
     "w20_cmp_keysort": build_w20_cmp_keysort,
     "w21_key_mon": build_w21_key_mon,
+    "w22_vfs_actors": build_w22_vfs_actors,
 }
 
 
