@@ -93,8 +93,10 @@ OP_TRIM = 136
 OP_GC_BIF3 = 152
 OP_IS_FUNCTION2 = 153
 OP_PUT_MAP_ASSOC = 154
+OP_PUT_MAP_EXACT = 155
 OP_IS_MAP = 156
 OP_GET_MAP_ELEMENTS = 157
+OP_HAS_MAP_FIELDS = 158
 OP_GET_HD = 162
 OP_GET_TL = 163
 OP_PUT_TUPLE2 = 164
@@ -423,12 +425,22 @@ class BeamBuilder:
             flat.append(v)
         self.emit(OP_PUT_MAP_ASSOC, F(fail), src, dst, U(live), flat)
 
+    def put_map_exact(self, fail: int, src: Op, dst: Op, live: int, pairs: List[tuple[Op, Op]]) -> None:
+        flat: List[Op] = []
+        for k, v in pairs:
+            flat.append(k)
+            flat.append(v)
+        self.emit(OP_PUT_MAP_EXACT, F(fail), src, dst, U(live), flat)
+
     def get_map_elements(self, fail: int, src: Op, pairs: List[tuple[Op, Op]]) -> None:
         flat: List[Op] = []
         for k, d in pairs:
             flat.append(k)
             flat.append(d)
         self.emit(OP_GET_MAP_ELEMENTS, F(fail), src, flat)
+
+    def has_map_fields(self, fail: int, src: Op, keys: List[Op]) -> None:
+        self.emit(OP_HAS_MAP_FIELDS, F(fail), src, list(keys))
 
     def test_arity(self, fail: int, a: Op, arity: int) -> None:
         self.emit(OP_TEST_ARITY, F(fail), a, U(arity))
@@ -2509,6 +2521,336 @@ def build_w5_caps() -> bytes:
     return b.build()
 
 
+def build_w6_maps() -> bytes:
+    """Wave 6 fixture: put_map_exact (155), has_map_fields (158),
+    maps:get/2, maps:is_key/2, maps:put/3, maps:size/1, immutability,
+    {badkey, K} / {badmap, M} traces, GC and dynamic arena growth survival."""
+    b = BeamBuilder("w6_maps")
+    b.export("main", 0, 2)
+    b.export("badkey_exact", 0, 22)
+    b.export("badkey_exact_boxed", 0, 26)
+    b.export("badmap_exact", 0, 30)
+    b.export("badkey_get", 0, 34)
+    b.export("badmap_get", 0, 38)
+    b.export("badmap_is_key", 0, 42)
+    b.export("badmap_put", 0, 46)
+    b.export("badmap_size", 0, 50)
+    b.export("maps_unknown", 0, 54)
+    b.export("map_grow", 0, 58)
+    b.export("put_gcbif3_gc", 0, 66)
+
+    lit_empty_map = b.lit({})
+    lit_tuple_key = b.lit((AtomRef("k"), 1))
+    lit_miss_key = b.lit((AtomRef("no"), 9))
+    lit_const_map = b.lit({
+        AtomRef("x"): 11,
+        AtomRef("y"): 22,
+    })
+    lit_16b = b.lit(b"0123456789abcdef")
+
+    # main/0: exercises put_map_exact, has_map_fields, immutability, maps BIFs, GC
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(4, 0)
+
+    # M0 = #{a => 10, b => 20, {k, 1} => 30} stored in Y(0)
+    b.put_map_assoc(0, lit_empty_map, Y(0), 0, [
+        (b.A("a"), I(10)),
+        (b.A("b"), I(20)),
+        (lit_tuple_key, I(30)),
+    ])
+
+    # has_map_fields hit on heap map Y(0) (multiple keys including tuple literal)
+    b.has_map_fields(99, Y(0), [b.A("a"), lit_tuple_key])
+    # has_map_fields hit on z=4 literal MAP_EXT map
+    b.has_map_fields(99, lit_const_map, [b.A("x"), b.A("y")])
+
+    # has_map_fields miss on missing key -> jumps to label 4
+    b.has_map_fields(4, Y(0), [b.A("a"), b.A("missing")])
+    b.jump(99)
+    b.label(4)
+
+    # has_map_fields miss on non-map -> jumps to label 5
+    b.has_map_fields(5, I(123), [b.A("a")])
+    b.jump(99)
+    b.label(5)
+
+    # M1 = M0#{a := 100, a := 105, {k, 1} := 200} (exact update, duplicate key last-write-wins)
+    b.put_map_exact(99, Y(0), Y(1), 0, [
+        (b.A("a"), I(100)),
+        (b.A("a"), I(105)),
+        (lit_tuple_key, I(200)),
+    ])
+
+    # Strict immutability check: M0 in Y(0) must still have a=>10, b=>20, {k,1}=>30
+    b.get_map_elements(99, Y(0), [
+        (b.A("a"), X(1)),
+        (b.A("b"), X(2)),
+        (lit_tuple_key, X(3)),
+    ])
+    b.is_eq_exact(99, X(1), I(10))
+    b.is_eq_exact(99, X(2), I(20))
+    b.is_eq_exact(99, X(3), I(30))
+
+    # put_map_exact directly from z=4 literal MAP_EXT map: #{x := 50}
+    b.put_map_exact(0, lit_const_map, Y(2), 0, [(b.A("x"), I(50))])
+    b.get_map_elements(99, lit_const_map, [(b.A("x"), X(1))])
+    b.is_eq_exact(99, X(1), I(11))  # literal untouched
+
+    # put_map_exact with Fail != 0 on missing key leaves dst sentinel intact
+    b.move(I(777), X(4))
+    b.put_map_exact(6, Y(0), X(4), 5, [(b.A("a"), I(1)), (b.A("nope"), I(2))])
+    b.jump(99)
+    b.label(6)
+    b.is_eq_exact(99, X(4), I(777))
+
+    # put_map_exact with Fail != 0 on non-map leaves dst sentinel intact
+    b.put_map_exact(7, b.A("not_a_map"), X(4), 5, [(b.A("a"), I(1))])
+    b.jump(99)
+    b.label(7)
+    b.is_eq_exact(99, X(4), I(777))
+
+    # maps:size/1 on M1 -> 3
+    b.move(Y(1), X(0))
+    b.call_ext(1, "maps", "size")
+    b.is_eq_exact(99, X(0), I(3))
+
+    # maps:is_key/2 hit (tuple key) -> true, miss -> false
+    b.move(lit_tuple_key, X(0))
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "is_key")
+    b.is_eq_exact(99, X(0), b.A("true"))
+
+    b.move(b.A("nope"), X(0))
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "is_key")
+    b.is_eq_exact(99, X(0), b.A("false"))
+
+    # maps:put/3: insert new key c => 40, update b => 25, preserve M1 immutability
+    b.move(b.A("c"), X(0))
+    b.move(I(40), X(1))
+    b.move(Y(1), X(2))
+    b.call_ext(3, "maps", "put")
+    b.move(b.A("b"), X(1))
+    b.move(X(0), X(2))
+    b.move(X(1), X(0))
+    b.move(I(25), X(1))
+    b.call_ext(3, "maps", "put")
+    b.move(X(0), Y(3))
+
+    # Verify M1 still has b=>20 and no key c
+    b.move(b.A("b"), X(0))
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(20))
+    b.move(b.A("c"), X(0))
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "is_key")
+    b.is_eq_exact(99, X(0), b.A("false"))
+
+    # Run gc_churn(250) to trigger multiple Cheney GCs while Y(0)..Y(3) are live
+    b.move(I(250), X(0))
+    b.call(1, 16)
+
+    # Read surviving values via maps:get/2 and maps:size/1
+    # Y(3) = #{a => 105, b => 25, {k,1} => 200, c => 40} (size 4)
+    # Y(2) = #{x => 50, y => 22}
+    # Y(0) = #{a => 10, b => 20, {k,1} => 30}
+    b.move(b.A("a"), X(0))
+    b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(105))
+
+    b.move(lit_tuple_key, X(0))
+    b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(200))
+
+    b.move(b.A("c"), X(0))
+    b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(40))
+
+    b.move(b.A("b"), X(0))
+    b.move(Y(3), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(25))
+
+    b.move(b.A("x"), X(0))
+    b.move(Y(2), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(50))
+
+    b.move(Y(3), X(0))
+    b.call_ext(1, "maps", "size")
+    b.is_eq_exact(99, X(0), I(4))
+
+    # Sum = 105 + 200 + 40 + 25 + 50 + 4 + 10 (from original M0.a) = 434
+    b.move(b.A("a"), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "get")
+    b.gc_bif2(99, 1, "erlang", "+", X(0), I(424), X(1))
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(4)
+    b.ret()
+
+    # gc_churn/1: allocates tuples in a loop to trigger multiple Cheney GCs
+    b.label(15)
+    b.func_info("gc_churn", 1)
+    b.label(16)
+    b.is_eq_exact(17, X(0), I(0))
+    b.move(b.A("done"), X(0))
+    b.ret()
+    b.label(17)
+    b.test_heap(8, 1)
+    b.put_tuple2(X(1), [X(0), I(1), I(2), I(3)])
+    b.gc_bif2(99, 1, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(1, 16)
+
+    # badkey_exact/0: put_map_exact with Fail=0 on missing atom key 'missing'
+    b.label(21)
+    b.func_info("badkey_exact", 0)
+    b.label(22)
+    b.put_map_exact(0, lit_const_map, X(0), 0, [(b.A("missing"), I(1))])
+    b.ret()
+
+    # badkey_exact_boxed/0: put_map_exact with Fail=0 on missing tuple key {no, 9}
+    b.label(25)
+    b.func_info("badkey_exact_boxed", 0)
+    b.label(26)
+    b.put_map_exact(0, lit_const_map, X(0), 0, [(lit_miss_key, I(1))])
+    b.ret()
+
+    # badmap_exact/0: put_map_exact with Fail=0 on non-map integer 42
+    b.label(29)
+    b.func_info("badmap_exact", 0)
+    b.label(30)
+    b.put_map_exact(0, I(42), X(0), 0, [(b.A("a"), I(1))])
+    b.ret()
+
+    # badkey_get/0: maps:get(nope, #{x => 11, y => 22})
+    b.label(33)
+    b.func_info("badkey_get", 0)
+    b.label(34)
+    b.move(b.A("nope"), X(0))
+    b.move(lit_const_map, X(1))
+    b.call_ext_only(2, "maps", "get")
+
+    # badmap_get/0: maps:get(a, not_a_map)
+    b.label(37)
+    b.func_info("badmap_get", 0)
+    b.label(38)
+    b.move(b.A("a"), X(0))
+    b.move(b.A("not_a_map"), X(1))
+    b.call_ext_only(2, "maps", "get")
+
+    # badmap_is_key/0: maps:is_key(a, {1, 2})
+    b.label(41)
+    b.func_info("badmap_is_key", 0)
+    b.label(42)
+    b.move(b.A("a"), X(0))
+    b.put_tuple2(X(1), [I(1), I(2)])
+    b.call_ext_only(2, "maps", "is_key")
+
+    # badmap_put/0: maps:put(a, 1, 99)
+    b.label(45)
+    b.func_info("badmap_put", 0)
+    b.label(46)
+    b.move(b.A("a"), X(0))
+    b.move(I(1), X(1))
+    b.move(I(99), X(2))
+    b.call_ext_only(3, "maps", "put")
+
+    # badmap_size/0: maps:size(bad)
+    b.label(49)
+    b.func_info("badmap_size", 0)
+    b.label(50)
+    b.move(b.A("bad"), X(0))
+    b.call_ext_only(1, "maps", "size")
+
+    # maps_unknown/0: unknown maps:* export fails closed with cap_denied
+    b.label(53)
+    b.func_info("maps_unknown", 0)
+    b.label(54)
+    b.call_ext_only(0, "maps", "unknown")
+
+    # map_grow/0: survive dynamic arena growth (3p -> 4p) with put_map_exact + maps:put/3
+    # Returns {ok, 149} (33 + 16 + 100)
+    b.label(57)
+    b.func_info("map_grow", 0)
+    b.label(58)
+    b.allocate(3, 0)
+    b.put_map_assoc(0, lit_empty_map, Y(0), 0, [(b.A("v"), I(7)), (b.A("tag"), lit_16b)])
+    b.put_map_exact(0, Y(0), Y(1), 0, [(b.A("v"), I(33))])
+    b.move(I(100), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 62)  # build_big(100, [])
+    b.move(X(0), Y(2))
+    b.has_map_fields(99, Y(1), [b.A("v"), b.A("tag")])
+    b.move(b.A("v"), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(99, X(0), I(7))  # original immutable
+    b.move(b.A("v"), X(0))
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "get")
+    b.move(X(0), X(3))
+    b.move(b.A("tag"), X(0))
+    b.move(Y(1), X(1))
+    b.call_ext(2, "maps", "get")
+    b.bif1(99, "erlang", "byte_size", X(0), X(0))
+    b.gc_bif2(99, 4, "erlang", "+", X(3), X(0), X(1))
+    b.gc_bif2(99, 2, "erlang", "+", X(1), I(100), X(1))
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(3)
+    b.ret()
+
+    # build_big/2: builds a 100-element list of 4-tuples (> 512 words live)
+    b.label(61)
+    b.func_info("build_big", 2)
+    b.label(62)
+    b.is_eq_exact(63, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(63)
+    b.test_heap(8, 2)
+    b.put_tuple2(X(2), [X(0), I(1), I(2), I(3)])
+    b.put_list(X(2), X(1), X(1))
+    b.gc_bif2(99, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 62)
+
+    # put_gcbif3_gc/0: exercises maps:put/3 via gc_bif3 when GC runs mid-call (live_x=0)
+    b.label(65)
+    b.func_info("put_gcbif3_gc", 0)
+    b.label(66)
+    b.allocate(2, 0)
+    b.put_map_assoc(0, lit_empty_map, Y(0), 0, [(b.A("a"), I(1)), (b.A("b"), I(2))])
+    b.move(I(100), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 62)  # build_big(100, []) fills heap close to 3p cap
+    b.move(X(0), Y(1))
+    # Call maps:put(c, {hello, 42}, Y(0)) via gc_bif3 with live=0 (forces stack-root path on GC!)
+    b.put_tuple2(X(1), [b.A("hello"), I(42)])
+    b.gc_bif3(0, 0, "maps", "put", b.A("c"), X(1), Y(0), X(0))
+    b.move(b.A("c"), X(1))
+    b.move(X(0), X(2))
+    b.move(X(1), X(0))
+    b.move(X(2), X(1))
+    b.call_ext(2, "maps", "get")
+    b.get_tuple_element(X(0), 1, X(0))
+    b.is_eq_exact(99, X(0), I(42))
+    b.put_tuple2(X(0), [b.A("ok"), I(42)])
+    b.deallocate(2)
+    b.ret()
+
+    b.label(99)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -2524,6 +2866,7 @@ FIXTURES = {
     "w4_arena_grow": build_w4_arena_grow,
     "w5_maps": build_w5_maps,
     "w5_caps": build_w5_caps,
+    "w6_maps": build_w6_maps,
 }
 
 
