@@ -706,6 +706,9 @@ let mdEdpPanelOn () =
 let mdEdpBacklight () =
     intelBlc <- intelResolveBlc ()
     if intelBlc >= 0 then intelBacklightOn ()
+    elif IntelScanout.vbtBlcIsAux vbtBlcType vbtBlcMethod then
+        let _ = mdEdpAuxBlcOn 0
+        ()
     let onReg = intelRd ((regPpOnDelays 0) * 1<regoff>)
     let ticks = onReg &&& 0x1FFF
     delayUs (if onReg = -1 || ticks = 0 then 50000 else ((ticks + 9) / 10) * 1000)

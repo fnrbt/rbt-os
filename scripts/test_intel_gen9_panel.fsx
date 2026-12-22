@@ -324,7 +324,29 @@ check false (vbtBlcIsAux 2 vbtBlcMethodDisplayDdi)
 check false (vbtBlcIsAux 2 vbtBlcMethodDsiDcs)
 check (struct (5, 0)) (vbtDecodeBlcControl 0x05)
 check (struct (3, 0)) (vbtDecodeBlcControl 0x03)
-printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, lost route and failed posting reads"
+// Wave 13: eDP AUX/DPCD backlight capability/mode/control/8-vs-16-bit scaling.
+check 0x701 edpDpcdGeneralCap1
+check 0x702 edpDpcdBacklightAdjCap
+check 0x703 edpDpcdGeneralCap2
+check 0x704 edpDpcdGeneralCap3
+check 0x720 edpDpcdDisplayControl
+check 0x721 edpDpcdBacklightModeSet
+check 0x722 edpDpcdBacklightBrightnessMsb
+check 0x723 edpDpcdBacklightBrightnessLsb
+check (struct (true, true, true, 0xFFFF)) (edpAuxBlcDecodeCaps 0x05 0x06 0x00 0x00)
+check (struct (true, false, false, 0xFF)) (edpAuxBlcDecodeCaps 0x01 0x02 0x00 0x00)
+check (struct (false, true, false, 0)) (edpAuxBlcDecodeCaps 0x05 0x01 0x00 0x00)
+check (struct (false, false, false, 0)) (edpAuxBlcDecodeCaps -1 0x06 0x00 0x00)
+check 0x0A (edpAuxBlcModeVal 0x08 true)
+check 0x08 (edpAuxBlcModeVal 0x0A false)
+check -1 (edpAuxBlcModeVal -1 true)
+check 0x11 (edpAuxBlcDisplayCtlVal 0x10 true)
+check 0x10 (edpAuxBlcDisplayCtlVal 0x11 false)
+check -1 (edpAuxBlcDisplayCtlVal -1 false)
+for pct = 0 to 100 do
+    check pct (edpAuxBlcPctFromLevel (edpAuxBlcLevelFromPct pct false) false)
+    check pct (edpAuxBlcPctFromLevel (edpAuxBlcLevelFromPct pct true) true)
+printfn "PASS: Gen9 SST handoff, PWM, PPS blank/restore (20x scalar), EDID 6/8 bpc+dither, cold-core CDCLK WA#1183, 8.64->8.1 GHz VCO detection, TRANSCODER_EDP, DDI_A_4_LANES preservation, Gen9 rawclk/HDMI guards, CFL/WHL/CML SKUs, KBL-U/SKL-U eDP/DP tables, VBT Block 43 bounds/BDB191/controller/active-low polarity/method->type eDP AUX gating, Wave 13 eDP AUX/DPCD backlight 8/16-bit scaling, lost route and failed posting reads"
 
 // test_intel_gen9_panel_linux.sh emits the reference trace from i915 C.
 if fsi.CommandLineArgs.Length > 1 then

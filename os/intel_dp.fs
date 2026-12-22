@@ -359,3 +359,85 @@ let mdTrainOnce (s: int) =
             mdTrainEnd s eq
     mdLogTrain s ok
     ok
+
+// ----------------------------------------------------------------------------
+// eDP AUX/DPCD backlight control (0x701..0x704 caps, 0x720..0x723 control).
+// Guarded by VBT Block 43 vbtBlcIsAux and negative/short AUX reply checks so
+// existing PCH PWM paths remain untouched.
+// ----------------------------------------------------------------------------
+let mdEdpAuxBlcProbe (s: int) =
+    intelAuxBlcReady <- 0
+    intelAuxBlcLsb <- 0
+    intelAuxBlcEn <- 0
+    intelAuxBlcMax <- 0
+    if s < 0 || s >= moSlots () || moKind.[s] <> 4 || not (IntelScanout.vbtBlcIsAux vbtBlcType vbtBlcMethod) then 0
+    else
+        let port = moPort s
+        let n = mdDpcdRead port IntelScanout.edpDpcdGeneralCap1 4
+        if n < 4 then 0
+        else
+            let struct (auxSet, auxEn, lsb, maxLvl) =
+                IntelScanout.edpAuxBlcDecodeCaps mdRx.[1] mdRx.[2] mdRx.[3] mdRx.[4]
+            if not auxSet then 0
+            else
+                intelAuxBlcPort <- port
+                intelAuxBlcLsb <- if lsb then 1 else 0
+                intelAuxBlcEn <- if auxEn then 1 else 0
+                intelAuxBlcMax <- maxLvl
+                intelAuxBlcReady <- 1
+                1
+
+let mdEdpAuxBlcReadPct (port: int) (lsbUsed: bool) =
+    let nBytes = if lsbUsed then 2 else 1
+    let n = mdDpcdRead port IntelScanout.edpDpcdBacklightBrightnessMsb nBytes
+    if n < nBytes then -1
+    else
+        let lo = if lsbUsed then mdRx.[2] else 0
+        let level = IntelScanout.edpAuxBlcDecodeBrightness mdRx.[1] lo lsbUsed
+        IntelScanout.edpAuxBlcPctFromLevel level lsbUsed
+
+let mdEdpAuxBlcWriteLevel (port: int) (level: int) (lsbUsed: bool) =
+    let struct (msb, lo, nBytes) = IntelScanout.edpAuxBlcEncodeBrightness level lsbUsed
+    mdTx.[4] <- msb
+    if nBytes = 2 then mdTx.[5] <- lo
+    if mdDpcdWrite port IntelScanout.edpDpcdBacklightBrightnessMsb nBytes = nBytes then 1 else 0
+
+let mdEdpAuxBlcSetPct (port: int) (pct: int) =
+    if intelAuxBlcReady = 0 then 0
+    else
+        let p = gpuClamp pct 0 100
+        let lsb = intelAuxBlcLsb = 1
+        let level = IntelScanout.edpAuxBlcLevelFromPct p lsb
+        if mdEdpAuxBlcWriteLevel port level lsb = 1 then
+            intelBlcPct <- p
+            gpuBrightnessPct <- p
+            1
+        else 0
+
+let mdEdpAuxBlcEnable (port: int) (enable: bool) =
+    if intelAuxBlcReady = 0 then 0
+    else
+        let modeOk =
+            if not enable then 1
+            else
+                let curMode = mdDpcdRead1 port IntelScanout.edpDpcdBacklightModeSet
+                let nextMode = IntelScanout.edpAuxBlcModeVal curMode true
+                if nextMode < 0 then 0
+                elif nextMode = (curMode &&& 0xFF) then 1
+                elif mdDpcdWrite1 port IntelScanout.edpDpcdBacklightModeSet nextMode = 1 then 1
+                else 0
+        if modeOk = 0 then 0
+        elif intelAuxBlcEn = 0 then 1
+        else
+            let curCtl = mdDpcdRead1 port IntelScanout.edpDpcdDisplayControl
+            let nextCtl = IntelScanout.edpAuxBlcDisplayCtlVal curCtl enable
+            if nextCtl < 0 then 0
+            elif nextCtl = (curCtl &&& 0xFF) then 1
+            elif mdDpcdWrite1 port IntelScanout.edpDpcdDisplayControl nextCtl = 1 then 1
+            else 0
+
+let mdEdpAuxBlcOn (s: int) =
+    if mdEdpAuxBlcProbe s = 1 then
+        let port = moPort s
+        if mdEdpAuxBlcSetPct port 100 = 1 then mdEdpAuxBlcEnable port true else 0
+    else 0

@@ -1038,6 +1038,192 @@ let vbtBlcUsesPchPwm blcType blcMethod =
 let vbtBlcIsAux blcType blcMethod =
     blcType = 2 && blcMethod = vbtBlcMethodVesaEdpAux
 
+// eDP DPCD backlight registers & bitfields (VESA eDP 1.4 / Linux v7.0
+// include/drm/display/drm_dp.h and intel_dp_aux_backlight.c).
+let edpDpcdGeneralCap1 = 0x701
+let edpDpcdBacklightAdjCap = 0x702
+let edpDpcdGeneralCap2 = 0x703
+let edpDpcdGeneralCap3 = 0x704
+let edpDpcdDisplayControl = 0x720
+let edpDpcdBacklightModeSet = 0x721
+let edpDpcdBacklightBrightnessMsb = 0x722
+let edpDpcdBacklightBrightnessLsb = 0x723
+
+// 0x701: DP_EDP_GENERAL_CAP_1
+let edpTconBlcAdjCap = 1 <<< 0
+let edpBlcPinEnableCap = 1 <<< 1
+let edpBlcAuxEnableCap = 1 <<< 2
+
+// 0x702: DP_EDP_BACKLIGHT_ADJUSTMENT_CAP
+let edpBlcPwmPinCap = 1 <<< 0
+let edpBlcAuxSetCap = 1 <<< 1
+let edpBlcByteCountBit = 1 <<< 2
+let edpBlcFreqAuxSetCap = 1 <<< 5
+
+// 0x720: DP_EDP_DISPLAY_CONTROL_REGISTER
+let edpBlcEnable = 1 <<< 0
+
+// 0x721: DP_EDP_BACKLIGHT_MODE_SET_REGISTER
+let edpBlcModeMask = 0x3
+let edpBlcModePwm = 0x0
+let edpBlcModePreset = 0x1
+let edpBlcModeDpcd = 0x2
+let edpBlcModeProduct = 0x3
+let edpBlcFreqAuxSetEn = 1 <<< 3
+
+// Decode DPCD 0x701..0x704 capability bytes.
+// Returns struct (auxSupported, auxEnable, lsbUsed, maxLevel).
+// Any negative byte (AUX/MMIO read error) yields (false, false, false, 0).
+let edpAuxBlcDecodeCaps cap701 cap702 cap703 cap704 =
+    if cap701 < 0 || cap702 < 0 || cap703 < 0 || cap704 < 0 then
+        struct (false, false, false, 0)
+    else
+        let c1 = cap701 &&& 0xFF
+        let c2 = cap702 &&& 0xFF
+        let auxSet = (c1 &&& edpTconBlcAdjCap) <> 0 && (c2 &&& edpBlcAuxSetCap) <> 0
+        let auxEn = (c1 &&& edpBlcAuxEnableCap) <> 0
+        let lsb = (c2 &&& edpBlcByteCountBit) <> 0
+        let maxLvl = if not auxSet then 0 elif lsb then 0xFFFF else 0xFF
+        struct (auxSet, auxEn, lsb, maxLvl)
+
+// Encode 0x721 (DP_EDP_BACKLIGHT_MODE_SET_REGISTER): select DPCD (2) or PWM (0)
+// control mode while preserving other bits. Returns -1 on unreadable curMode.
+let edpAuxBlcModeVal curMode useDpcd =
+    if curMode < 0 then -1
+    else
+        let m = if useDpcd then edpBlcModeDpcd else edpBlcModePwm
+        ((curMode &&& 0xFF) &&& ~~~edpBlcModeMask) ||| m
+
+// Encode 0x720 (DP_EDP_DISPLAY_CONTROL_REGISTER): toggle DP_EDP_BACKLIGHT_ENABLE
+// (bit 0) while preserving other bits. Returns -1 on unreadable curCtl.
+let edpAuxBlcDisplayCtlVal curCtl enable =
+    if curCtl < 0 then -1
+    else
+        let v = curCtl &&& 0xFF
+        if enable then v ||| edpBlcEnable else v &&& ~~~edpBlcEnable
+
+// Encode brightness level to DPCD 0x722 (MSB) / 0x723 (LSB).
+// Returns struct (msb, lsb, nBytes); nBytes = 2 for 16-bit, 1 for 8-bit.
+let edpAuxBlcEncodeBrightness level lsbUsed =
+    let maxLvl = if lsbUsed then 0xFFFF else 0xFF
+    let lv = if level < 0 then 0 elif level > maxLvl then maxLvl else level
+    if lsbUsed then struct ((lv >>> 8) &&& 0xFF, lv &&& 0xFF, 2)
+    else struct (lv &&& 0xFF, 0, 1)
+
+// Decode DPCD 0x722 (MSB) / 0x723 (LSB) brightness bytes. Returns -1 on error.
+let edpAuxBlcDecodeBrightness msb lsb lsbUsed =
+    if msb < 0 || (lsbUsed && lsb < 0) then -1
+    elif lsbUsed then ((msb &&& 0xFF) <<< 8) ||| (lsb &&& 0xFF)
+    else msb &&& 0xFF
+
+// Convert percentage 0..100 to 8-bit (0..0xFF) or 16-bit (0..0xFFFF) brightness.
+let edpAuxBlcLevelFromPct pct lsbUsed =
+    let p = if pct < 0 then 0 elif pct > 100 then 100 else pct
+    let maxLvl = if lsbUsed then 0xFFFF else 0xFF
+    (maxLvl * p + 50) / 100
+
+// Convert 8-bit or 16-bit brightness to percentage 0..100 (-1 on negative level).
+let edpAuxBlcPctFromLevel level lsbUsed =
+    if level < 0 then -1
+    else
+        let maxLvl = if lsbUsed then 0xFFFF else 0xFF
+        let lv = if level > maxLvl then maxLvl else level
+        (lv * 100 + maxLvl / 2) / maxLvl
+
+// Pure callback-based native DP AUX transaction helper (SKL+ AUX_CH_CTL layout,
+// matching intel_dpaux.fs and Linux drm_dp_dpcd_access). Used by gpu_intel.fs
+// (compiled before intel_dpaux.fs) and mock-MMIO tests with zero heap globals.
+let private edpAuxXfer port tx0 tx1 nTx minRx read write delay =
+    let ctl = 0x64010 + port * 0x100
+    let data0 = 0x64014 + port * 0x100
+    let sendBusy = 1 <<< 31
+    let auxDone = 1 <<< 30
+    let auxTimeout = 1 <<< 28
+    let auxRxErr = 1 <<< 25
+    let ctlVal =
+        sendBusy ||| auxDone ||| auxTimeout ||| (3 <<< 26) ||| auxRxErr
+        ||| (nTx <<< 20) ||| ((18 - 1) <<< 5) ||| (32 - 1)
+    let mutable doneFlag = false
+    let mutable ok = false
+    let mutable r0 = 0
+    let mutable r1 = 0
+    let mutable tries = 0
+    while not doneFlag && tries < 32 do
+        let cur = read ctl
+        if cur = -1 || (cur &&& sendBusy) <> 0 then
+            delay 400
+            if tries >= 4 then doneFlag <- true
+        else
+            write data0 tx0
+            write (data0 + 4) tx1
+            write (data0 + 8) 0
+            write (data0 + 12) 0
+            write (data0 + 16) 0
+            write ctl ctlVal
+            let mutable polls = 0
+            let mutable st = read ctl
+            while st <> -1 && (st &&& sendBusy) <> 0 && polls < 1000 do
+                delay 10
+                st <- read ctl
+                polls <- polls + 1
+            if st = -1 || (st &&& sendBusy) <> 0 then
+                delay 400
+                if tries >= 4 then doneFlag <- true
+            else
+                write ctl st
+                let rxLen = (st >>> 20) &&& 0x1F
+                if (st &&& (auxDone ||| auxTimeout ||| auxRxErr)) <> auxDone || rxLen < minRx || rxLen > 20 then
+                    delay 400
+                    if tries >= 4 then doneFlag <- true
+                else
+                    let d0 = read data0
+                    let code = (d0 >>> 24) &&& 0xFF
+                    if code = 0x20 || code = 0x80 then
+                        delay 500
+                    elif code <> 0 then
+                        doneFlag <- true
+                    else
+                        r0 <- d0
+                        if minRx > 4 then r1 <- read (data0 + 4)
+                        ok <- true
+                        doneFlag <- true
+        tries <- tries + 1
+    struct (ok, r0, r1)
+
+// Native DPCD read of 1..4 bytes over AUX.
+// Returns struct (ok, b0, b1, b2, b3). On error returns (false, -1, -1, -1, -1).
+let edpAuxDpcdRead4 port addr len read write delay =
+    if port < 0 || port > 8 || addr < 0 || addr > 0xFFFFF || len < 1 || len > 4 then
+        struct (false, -1, -1, -1, -1)
+    else
+        let h0 = (9 <<< 4) ||| ((addr >>> 16) &&& 0xF)
+        let h1 = (addr >>> 8) &&& 0xFF
+        let h2 = addr &&& 0xFF
+        let h3 = (len - 1) &&& 0xFF
+        let tx0 = (h0 <<< 24) ||| (h1 <<< 16) ||| (h2 <<< 8) ||| h3
+        let struct (ok, d0, d1) = edpAuxXfer port tx0 0 4 (len + 1) read write delay
+        if not ok then
+            struct (false, -1, -1, -1, -1)
+        else
+            let b0 = (d0 >>> 16) &&& 0xFF
+            let b1 = if len >= 2 then (d0 >>> 8) &&& 0xFF else 0
+            let b2 = if len >= 3 then d0 &&& 0xFF else 0
+            let b3 = if len >= 4 then (d1 >>> 24) &&& 0xFF else 0
+            struct (true, b0, b1, b2, b3)
+
+// Native DPCD write of 1..2 bytes over AUX. Returns true on ACK.
+let edpAuxDpcdWrite2 port addr b0 b1 len read write delay =
+    if port < 0 || port > 8 || addr < 0 || addr > 0xFFFFF || len < 1 || len > 2 then false
+    else
+        let h0 = (8 <<< 4) ||| ((addr >>> 16) &&& 0xF)
+        let h1 = (addr >>> 8) &&& 0xFF
+        let h2 = addr &&& 0xFF
+        let h3 = (len - 1) &&& 0xFF
+        let tx0 = (h0 <<< 24) ||| (h1 <<< 16) ||| (h2 <<< 8) ||| h3
+        let tx1 = ((b0 &&& 0xFF) <<< 24) ||| (if len = 2 then (b1 &&& 0xFF) <<< 16 else 0)
+        let struct (ok, _, _) = edpAuxXfer port tx0 tx1 (4 + len) 1 read write delay
+        ok
+
 // MBUS_ABOX*, BW_BUDDY*, and GEN11_CHICKEN_DCPR_2 exist only on ICL+ (DisplayVer >= 11).
 let hasMbusInit displayVer = displayVer >= 11
 
