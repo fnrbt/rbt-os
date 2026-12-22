@@ -217,6 +217,14 @@
 #define RBT_LX_FIONREAD           0x541BUL
 #define RBT_LX_FIONBIO            0x5421UL
 
+#define RBT_LX_F_GETLK            5
+#define RBT_LX_F_SETLK            6
+#define RBT_LX_F_SETLKW           7
+#define RBT_LX_F_OFD_GETLK        36
+#define RBT_LX_F_OFD_SETLK        37
+#define RBT_LX_F_OFD_SETLKW       38
+#define RBT_LX_F_UNLCK            2
+
 #define RBT_LX_DT_DIR             4U
 #define RBT_LX_DT_REG             8U
 
@@ -280,6 +288,14 @@ struct rbt_kwinsize {
     uint16_t ws_col;
     uint16_t ws_xpixel;
     uint16_t ws_ypixel;
+};
+
+struct rbt_kflock {
+    int16_t l_type;
+    int16_t l_whence;
+    int64_t l_start;
+    int64_t l_len;
+    int32_t l_pid;
 };
 
 struct rbt_kutsname {
@@ -1566,7 +1582,28 @@ long rbt_musl_syscall(long n, long a1, long a2, long a3, long a4, long a5, long 
     case RBT_NR_FCNTL:
         if (posix == NULL) return -EACCES;
         {
-            int r = rbt_posix_fcntl(posix, (int)a1, (int)a2, (uint64_t)a3);
+            int fd = (int)a1;
+            int cmd = (int)a2;
+            if (cmd == RBT_LX_F_GETLK || cmd == RBT_LX_F_OFD_GETLK) {
+                rbt_stat_t st;
+                if (rbt_posix_fstat(posix, fd, &st) != 0) {
+                    return posix_fail(posix);
+                }
+                struct rbt_kflock *fl = (struct rbt_kflock *)(uintptr_t)a3;
+                if (fl == NULL) return -EFAULT;
+                fl->l_type = RBT_LX_F_UNLCK;
+                return 0L;
+            }
+            if (cmd == RBT_LX_F_SETLK || cmd == RBT_LX_F_SETLKW ||
+                cmd == RBT_LX_F_OFD_SETLK || cmd == RBT_LX_F_OFD_SETLKW) {
+                rbt_stat_t st;
+                if (rbt_posix_fstat(posix, fd, &st) != 0) {
+                    return posix_fail(posix);
+                }
+                if ((const void *)(uintptr_t)a3 == NULL) return -EFAULT;
+                return 0L;
+            }
+            int r = rbt_posix_fcntl(posix, fd, cmd, (uint64_t)a3);
             return (r < 0) ? posix_fail(posix) : (long)r;
         }
 
