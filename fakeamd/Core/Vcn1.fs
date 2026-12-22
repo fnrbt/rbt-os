@@ -82,8 +82,12 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         let ib = mc r.[Vcn.UVD_LMI_RBC_IB_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_RBC_IB_64BIT_BAR_HIGH]
                         let ibVmid = int (r.[Vcn.UVD_LMI_RBC_IB_VMID] &&& 0xFu)
                         if v = 0u then ()
+                        elif inIb then
+                            ctx.Lint("vcn_nested_ib", $"{ibVmid}", $"VCN dec: nested IB inside IB at 0x{ib:x} (vmid {ibVmid}, ignored)")
                         elif v > uint32 maxIbDwords then
                             ctx.Lint("vcn_ib_size", $"{ibVmid}", $"VCN dec: invalid IB size {v} dw at 0x{ib:x} (vmid {ibVmid}, max {maxIbDwords})")
+                        elif ib > UInt64.MaxValue - uint64 (int v * 4 - 1) then
+                            ctx.Lint("vcn_ib_fault", $"{ibVmid}:overflow", $"VCN dec: IB address overflow at 0x{ib:x} ({v} dw, vmid {ibVmid})")
                         else
                             let ibDw = int v
                             let raw = Array.zeroCreate<byte> (ibDw * 4)
@@ -117,20 +121,27 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 else
                     let n = (wp - rp + sizeDw) % sizeDw
                     let baseA = mc r.[Vcn.UVD_LMI_RBC_RB_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_RBC_RB_64BIT_BAR_HIGH]
-                    let raw = Array.zeroCreate<byte> (n * 4)
                     let first = min n (sizeDw - rp)
-                    let firstOk = views.[0].ReadBytes(baseA + uint64 rp * 4UL, raw, 0, first * 4)
-                    let wrapOk = n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
-                    if not firstOk || not wrapOk then
-                        let faultAddr = if not firstOk then baseA + uint64 rp * 4UL else baseA
-                        ctx.Lint("vcn_dec_ring_fault", "dec", $"VCN dec: ring read fault at 0x{faultAddr:x} ({n} dw)")
+                    let rpOff = uint64 rp * 4UL
+                    let firstOverflow = baseA > UInt64.MaxValue - rpOff || baseA + rpOff > UInt64.MaxValue - uint64 (first * 4 - 1)
+                    let wrapOverflow = n > first && baseA > UInt64.MaxValue - uint64 ((n - first) * 4 - 1)
+                    if firstOverflow || wrapOverflow then
+                        ctx.Lint("vcn_dec_ring_fault", "dec:overflow", $"VCN dec: ring address overflow at 0x{baseA:x} (rp {rp}, {n} dw)")
                         Idle
                     else
-                        let buf = Array.zeroCreate<uint32> n
-                        Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
-                        let used, blocked = runPacket0 false 0 buf
-                        r.[Vcn.UVD_RBC_RB_RPTR] <- uint32 ((rp + used) % sizeDw)
-                        if blocked then Waiting 10000L else Idle
+                        let raw = Array.zeroCreate<byte> (n * 4)
+                        let firstOk = views.[0].ReadBytes(baseA + rpOff, raw, 0, first * 4)
+                        let wrapOk = n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
+                        if not firstOk || not wrapOk then
+                            let faultAddr = if not firstOk then baseA + rpOff else baseA
+                            ctx.Lint("vcn_dec_ring_fault", "dec", $"VCN dec: ring read fault at 0x{faultAddr:x} ({n} dw)")
+                            Idle
+                        else
+                            let buf = Array.zeroCreate<uint32> n
+                            Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
+                            let used, blocked = runPacket0 false 0 buf
+                            r.[Vcn.UVD_RBC_RB_RPTR] <- uint32 ((rp + used) % sizeDw)
+                            if blocked then Waiting 10000L else Idle
 
     // ---------------------------------------------------------------- encode rings
     let encRegs i =
@@ -145,21 +156,27 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let baseA = mc r.[lo] r.[hi]
             let tmp = Array.zeroCreate<byte> 4
             let mutable faulted = false
-            let tryRd (k: uint32) =
-                let addr = baseA + uint64 (k % uint32 size) * 4UL
-                if views.[0].ReadBytes(addr, tmp, 0, 4) then
-                    Some (BitConverter.ToUInt32(tmp, 0))
-                else
-                    ctx.Lint("vcn_enc_ring_fault", $"enc{i}", $"VCN enc{i}: ring read fault at 0x{addr:x}")
-                    faulted <- true
-                    None
             let mutable rp = int (r.[rpR] % uint32 size)
             let wp = int (r.[wpR] % uint32 size)
+            let tryRd (k: uint32) =
+                let off = (uint64 rp + uint64 k) % uint64 size * 4UL
+                if baseA > UInt64.MaxValue - off || baseA + off > UInt64.MaxValue - 3UL then
+                    ctx.Lint("vcn_enc_ring_fault", $"enc{i}:overflow", $"VCN enc{i}: ring address overflow at 0x{baseA:x} (off 0x{off:x})")
+                    faulted <- true
+                    None
+                else
+                    let addr = baseA + off
+                    if views.[0].ReadBytes(addr, tmp, 0, 4) then
+                        Some (BitConverter.ToUInt32(tmp, 0))
+                    else
+                        ctx.Lint("vcn_enc_ring_fault", $"enc{i}", $"VCN enc{i}: ring read fault at 0x{addr:x}")
+                        faulted <- true
+                        None
             let mutable res = Idle
             let mutable stop = false
             while not stop && rp <> wp do
                 let avail = if wp >= rp then wp - rp else size - rp + wp
-                match tryRd (uint32 rp) with
+                match tryRd 0u with
                 | None -> stop <- true
                 | Some cmd ->
                     let len =
@@ -176,7 +193,7 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         args.[0] <- cmd
                         let mutable k = 1
                         while not faulted && k < len do
-                            match tryRd (uint32 rp + uint32 k) with
+                            match tryRd (uint32 k) with
                             | Some v -> args.[k] <- v; k <- k + 1
                             | None -> stop <- true
                         if not faulted then
@@ -232,8 +249,12 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     let ibVmid = int (r.[Vcn.UVD_LMI_JPEG_VMID] &&& 0xFu)
                     if v = 0u then
                         r.[Vcn.UVD_JRBC_STATUS] <- r.[Vcn.UVD_JRBC_STATUS] ||| 2u     // IB_JOB_DONE
+                    elif inIb then
+                        ctx.Lint("vcn_jpeg_nested_ib", $"{ibVmid}", $"JPEG: nested IB inside IB at 0x{ib:x} (vmid {ibVmid}, ignored)")
                     elif v > uint32 maxIbDwords then
                         ctx.Lint("vcn_jpeg_ib_size", $"{ibVmid}", $"JPEG: invalid IB size {v} dw at 0x{ib:x} (vmid {ibVmid}, max {maxIbDwords})")
+                    elif ib > UInt64.MaxValue - uint64 (int v * 4 - 1) then
+                        ctx.Lint("vcn_jpeg_ib_fault", $"{ibVmid}:overflow", $"JPEG: IB address overflow at 0x{ib:x} ({v} dw, vmid {ibVmid})")
                     else
                         let ibDw = int v
                         let raw = Array.zeroCreate<byte> (ibDw * 4)
@@ -277,20 +298,27 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             else
                 let n = (wp - rp + size) % size
                 let baseA = mc r.[Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_HIGH]
-                let raw = Array.zeroCreate<byte> (n * 4)
                 let first = min n (size - rp)
-                let firstOk = views.[0].ReadBytes(baseA + uint64 rp * 4UL, raw, 0, first * 4)
-                let wrapOk = n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
-                if not firstOk || not wrapOk then
-                    let faultAddr = if not firstOk then baseA + uint64 rp * 4UL else baseA
-                    ctx.Lint("vcn_jpeg_ring_fault", "jpeg", $"JPEG: ring read fault at 0x{faultAddr:x} ({n} dw)")
+                let rpOff = uint64 rp * 4UL
+                let firstOverflow = baseA > UInt64.MaxValue - rpOff || baseA + rpOff > UInt64.MaxValue - uint64 (first * 4 - 1)
+                let wrapOverflow = n > first && baseA > UInt64.MaxValue - uint64 ((n - first) * 4 - 1)
+                if firstOverflow || wrapOverflow then
+                    ctx.Lint("vcn_jpeg_ring_fault", "jpeg:overflow", $"JPEG: ring address overflow at 0x{baseA:x} (rp {rp}, {n} dw)")
                     Idle
                 else
-                    let buf = Array.zeroCreate<uint32> n
-                    Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
-                    let used, blocked = runPacketJ false 0 buf
-                    jpegRptr <- uint32 ((rp + used) % size)
-                    if blocked then Waiting 10000L else Idle
+                    let raw = Array.zeroCreate<byte> (n * 4)
+                    let firstOk = views.[0].ReadBytes(baseA + rpOff, raw, 0, first * 4)
+                    let wrapOk = n <= first || views.[0].ReadBytes(baseA, raw, first * 4, (n - first) * 4)
+                    if not firstOk || not wrapOk then
+                        let faultAddr = if not firstOk then baseA + rpOff else baseA
+                        ctx.Lint("vcn_jpeg_ring_fault", "jpeg", $"JPEG: ring read fault at 0x{faultAddr:x} ({n} dw)")
+                        Idle
+                    else
+                        let buf = Array.zeroCreate<uint32> n
+                        Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
+                        let used, blocked = runPacketJ false 0 buf
+                        jpegRptr <- uint32 ((rp + used) % size)
+                        if blocked then Waiting 10000L else Idle
 
     let run () =
         if not fw.Present then

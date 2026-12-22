@@ -103,7 +103,11 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         | 5u -> // SETUP_TMR
             let nextTmrMc = mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
             let nextTmrSize = uint64 (rd32 cmdBuf (u + 8))
-            pending <- CommitSetupTmr (nextTmrMc, nextTmrSize)
+            if nextTmrSize > 0UL && nextTmrMc > UInt64.MaxValue - (nextTmrSize - 1UL) then
+                ctx.Lint("psp_tmr_fault", "overflow", $"PSP: SETUP_TMR address overflow at 0x{nextTmrMc:x} (size 0x{nextTmrSize:x})")
+                status <- 0xFFFF0003u
+            else
+                pending <- CommitSetupTmr (nextTmrMc, nextTmrSize)
         | 7u -> // DESTROY_TMR
             pending <- CommitDestroyTmr
         | 6u -> // LOAD_IP_FW
@@ -158,11 +162,16 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
     let taShared = Dictionary<uint32, uint64>()
 
     let processRing (wptr: uint32) =
-        if ringActive then
+        if ringActive && ringSize >= 64u && (ringSize &&& 63u) = 0u then
             let sizeDw = ringSize / 4u
+            let target = wptr % sizeDw
             let mutable guard = 0
             let mutable stop = false
-            while not stop && rptr <> wptr % sizeDw && guard < 64 do
+            while not stop && rptr <> target && guard < 64 do
+                let availDw = (target + sizeDw - rptr) % sizeDw
+                if availDw < 16u then
+                    stop <- true
+                else
                 guard <- guard + 1
                 let rptrBytes = uint64 rptr * 4UL
                 let frameOverflow = ringBase > UInt64.MaxValue - rptrBytes || ringBase + rptrBytes > UInt64.MaxValue - 63UL
@@ -310,7 +319,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                 ringBase <- mc r.[Mp.MP0_SMN_C2PMSG_69] r.[Mp.MP0_SMN_C2PMSG_70]
                 ringSize <- r.[Mp.MP0_SMN_C2PMSG_71]
                 rptr <- r.[Mp.MP0_SMN_C2PMSG_67] % (max 1u (ringSize / 4u))
-                ringActive <- ringSize >= 64u
+                ringActive <- ringSize >= 64u && (ringSize &&& 63u) = 0u
                 ctx.Log($"""PSP: GPCOM ring at mc 0x{ringBase:x} size 0x{ringSize:x}""")
                 r.[a] <- 0x80000000u ||| (cmd <<< 16)
             | 3u -> // DESTROY_RINGS

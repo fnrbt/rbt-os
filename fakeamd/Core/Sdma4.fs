@@ -406,17 +406,23 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 let baseA = rbBase ()
                 // up to two contiguous pieces
                 let first = min avail (int ((size - rp) / 4UL))
-                let tmp = Array.zeroCreate<byte> (avail * 4)
-                let firstOk = view.ReadBytes(baseA + rp, tmp, 0, first * 4)
-                let wrapOk = avail <= first || view.ReadBytes(baseA, tmp, first * 4, (avail - first) * 4)
-                if not firstOk || not wrapOk then
-                    let faultAddr = if not firstOk then baseA + rp else baseA
-                    ctx.Lint("sdma_ring_fault", $"{rbVmid ()}:read", $"SDMA0: ring read fault at 0x{faultAddr:x}")
+                let firstOverflow = baseA > UInt64.MaxValue - rp || baseA + rp > UInt64.MaxValue - uint64 (first * 4 - 1)
+                let wrapOverflow = avail > first && baseA > UInt64.MaxValue - uint64 ((avail - first) * 4 - 1)
+                if firstOverflow || wrapOverflow then
+                    ctx.Lint("sdma_ring_fault", $"{rbVmid ()}:overflow", $"SDMA0: ring address overflow at 0x{baseA:x} (rp 0x{rp:x}, {avail} dw)")
                     None
                 else
-                    let buf = Array.zeroCreate<uint32> avail
-                    Buffer.BlockCopy(tmp, 0, buf, 0, tmp.Length)
-                    Some buf
+                    let tmp = Array.zeroCreate<byte> (avail * 4)
+                    let firstOk = view.ReadBytes(baseA + rp, tmp, 0, first * 4)
+                    let wrapOk = avail <= first || view.ReadBytes(baseA, tmp, first * 4, (avail - first) * 4)
+                    if not firstOk || not wrapOk then
+                        let faultAddr = if not firstOk then baseA + rp else baseA
+                        ctx.Lint("sdma_ring_fault", $"{rbVmid ()}:read", $"SDMA0: ring read fault at 0x{faultAddr:x}")
+                        None
+                    else
+                        let buf = Array.zeroCreate<uint32> avail
+                        Buffer.BlockCopy(tmp, 0, buf, 0, tmp.Length)
+                        Some buf
 
     /// Run the current IB to completion or to a block.
     let runIb () =
@@ -494,7 +500,8 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                                     faulted <- true
                                     ctx.Lint("sdma_ib_fault", $"{vmid}", $"SDMA0: IB read fault at 0x{a:x} ({sz} dw, vmid {vmid})")
                 retrying <- nextRetry
-                rptr <- (rptr + uint64 (p * 4)) % size
+                let rMod = rptr % size
+                rptr <- (rMod + uint64 (p * 4)) % size
                 writeRptr ()
                 result
 

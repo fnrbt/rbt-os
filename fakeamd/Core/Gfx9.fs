@@ -61,6 +61,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let shMemConfig : uint32[] = Array.zeroCreate 16
     let shMemBases : uint32[] = Array.zeroCreate 16
     let unknownOps = HashSet<uint32>()
+    let maxIbDwords = 0x40000 // 1 MiB sanity bound for INDIRECT_BUFFER fetches (parity with Sdma4/Vcn1/Navi22).
     let mutable packets = 0L
     let mutable eops = 0L
     let mutable runner : Runner = Unchecked.defaultof<_>
@@ -159,6 +160,10 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         q.Wptr <- value
 
     let mapQueue (view: VmView) (me: int) (pipe: int) (queue: int) (doorbell: int) (mqd: uint64) (wptrAddr: uint64) : bool =
+        if mqd > UInt64.MaxValue - uint64 ((128 + Hqd.count) * 4 - 1) then
+            ctx.Lint("kiq_mqd_fault", $"{me}.{pipe}.{queue}:overflow", $"KIQ: MQD address overflow at 0x{mqd:x}")
+            false
+        else
         let raw = Array.zeroCreate<byte> (Hqd.count * 4)
         if not (view.ReadBytes(mqd + 128UL * 4UL, raw, 0, raw.Length)) then
             ctx.Lint("kiq_mqd_fault", $"{me}.{pipe}.{queue}", $"KIQ: MQD read fault at 0x{mqd:x}")
@@ -202,7 +207,10 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         // the MQD gets the queue's state back (dw138 rptr, dw182/183 wptr)
         let mqd = mc (hqd q Gc.CP_MQD_BASE_ADDR) (hqd q Gc.CP_MQD_BASE_ADDR_HI)
         if mqd <> 0UL then
-            if not (tryWrite32 mqdView (mqd + 138UL * 4UL) (uint32 q.Rptr)) then
+            if mqd > UInt64.MaxValue - uint64 (184 * 4 - 1) then
+                q.Faulted <- true
+                ctx.Lint("kiq_mqd_wb_fault", $"{q.Name}:overflow", $"KIQ: MQD writeback address overflow at 0x{mqd:x} (vmid {mqdView.Vmid})")
+            elif not (tryWrite32 mqdView (mqd + 138UL * 4UL) (uint32 q.Rptr)) then
                 q.Faulted <- true
                 ctx.Lint("kiq_mqd_wb_fault", q.Name, $"KIQ: MQD rptr writeback fault at 0x{mqd + 138UL * 4UL:x} (vmid {mqdView.Vmid})")
             elif not (tryWrite64 mqdView (mqd + 182UL * 4UL) q.Wptr) then
@@ -641,15 +649,24 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             else exec3 q view buf p n h cnt op (cnt + 2)
 
     let loadIb (q: CpQueue) (addr: uint64) (size: int) (vmid: int) : uint32[] option =
-        let b = Array.zeroCreate<byte> (size * 4)
-        if not (views.[vmid].ReadBytes(addr, b, 0, b.Length)) then
+        if size > maxIbDwords then
             q.Faulted <- true
-            ctx.Lint("cp_ib_fault", q.Name, $"CP {q.Name}: IB read fault at 0x{addr:x} ({size} dw, vmid {vmid})")
+            ctx.Lint("cp_ib_fault", $"{q.Name}:size", $"CP {q.Name}: IB size {size} dw exceeds bound {maxIbDwords} (vmid {vmid})")
+            None
+        elif size > 0 && addr > UInt64.MaxValue - uint64 (size * 4 - 1) then
+            q.Faulted <- true
+            ctx.Lint("cp_ib_fault", $"{q.Name}:overflow", $"CP {q.Name}: IB address overflow at 0x{addr:x} ({size} dw, vmid {vmid})")
             None
         else
-            let d = Array.zeroCreate<uint32> size
-            Buffer.BlockCopy(b, 0, d, 0, b.Length)
-            Some d
+            let b = Array.zeroCreate<byte> (size * 4)
+            if not (views.[vmid].ReadBytes(addr, b, 0, b.Length)) then
+                q.Faulted <- true
+                ctx.Lint("cp_ib_fault", q.Name, $"CP {q.Name}: IB read fault at 0x{addr:x} ({size} dw, vmid {vmid})")
+                None
+            else
+                let d = Array.zeroCreate<uint32> size
+                Buffer.BlockCopy(b, 0, d, 0, b.Length)
+                Some d
 
     // PAL implements loops by chaining back to a conditional IB. Yield
     // between blocks so even a loop waiting for another engine can progress.
@@ -677,7 +694,11 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     // replaces this block; a call returns to the next packet.
                     p <- p + len
                     let resume = not chain && p < buf.Length
-                    if resume && rest.Length >= 3 then
+                    if sz = 0 then
+                        if chain then
+                            pending <- rest
+                            p <- buf.Length
+                    elif resume && rest.Length >= 3 then
                         ctx.Lint("pm4_ib_depth", q.Name, $"CP {q.Name}: IB nesting deeper than the CP supports")
                     else
                         let stack = if resume then (buf, p, vmid) :: rest else rest
@@ -715,12 +736,20 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 else
                     let view = views.[vmidOf q]
                     let baseA = baseOf q
-                    let raw = Array.zeroCreate<byte> (avail * 4)
+                    let rOff = rp * 4UL
                     let first = min avail (int (size - rp))
-                    let firstOk = view.ReadBytes(baseA + rp * 4UL, raw, 0, first * 4)
+                    let firstOverflow = baseA > UInt64.MaxValue - rOff || baseA + rOff > UInt64.MaxValue - uint64 (first * 4 - 1)
+                    let wrapOverflow = avail > first && baseA > UInt64.MaxValue - uint64 ((avail - first) * 4 - 1)
+                    if firstOverflow || wrapOverflow then
+                        q.Faulted <- true
+                        ctx.Lint("cp_ring_fault", $"{q.Name}:overflow", $"CP {q.Name}: ring address overflow at 0x{baseA:x} (rp {rp}, {avail} dw)")
+                        Idle
+                    else
+                    let raw = Array.zeroCreate<byte> (avail * 4)
+                    let firstOk = view.ReadBytes(baseA + rOff, raw, 0, first * 4)
                     let wrapOk = avail <= first || view.ReadBytes(baseA, raw, first * 4, (avail - first) * 4)
                     if not firstOk || not wrapOk then
-                        let faultAddr = if not firstOk then baseA + rp * 4UL else baseA
+                        let faultAddr = if not firstOk then baseA + rOff else baseA
                         q.Faulted <- true
                         ctx.Lint("cp_ring_fault", q.Name, $"CP {q.Name}: ring read fault at 0x{faultAddr:x}")
                         Idle
@@ -743,6 +772,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                                 stop <- true
                             | Ib (a, sz, v, len, _) ->
                                 p <- p + len
+                                if sz = 0 then
+                                    packets <- packets + 1L
+                                else
                                 match loadIb q a sz v with
                                 | Some d ->
                                     let prevFault = q.Faulted
