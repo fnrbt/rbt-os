@@ -95,107 +95,11 @@ let ioInterruptStart (d: IoDomain) (vector: int<vector>) (apic: int) (test: bool
     if kRd32 k ioIsAmd <> 0 then amdViInterruptStart unit b vector apic test
     else vtdInterruptStart unit b vector apic test
 
-// Mirror VtdState (os/vtd.fs) and AmdViState (os/amdvi.fs) for IR teardown
-// while keeping os/vtd.fs and os/amdvi.fs untouched. Follow-up wave can move
-// these helpers into those modules directly.
-[<Struct; RawOverlay>]
-type private VtdIrState =
-    { mutable Regs: MmioBase
-      mutable Iotlb: int<regoff>
-      mutable Fault: int<regoff>
-      mutable Lock: KPtr
-      mutable Queue: KPtr
-      mutable Tail: int
-      mutable IrTable: KPtr }
-
-[<Struct; RawOverlay>]
-type private AmdViIrState =
-    { mutable Regs: MmioBase
-      mutable Commands: KPtr
-      mutable Events: KPtr
-      mutable DeviceTable: KPtr
-      mutable InterruptTable: KPtr
-      mutable Completion: KPtr // Completion at +0, ring lock at +8.
-      mutable Next: int
-      mutable Pending: int }
-
-// Clear installed VT-d IRTEs (indices 0 and 1) and complete a global IEC
-// queued invalidation (VT-d spec §6.5.2.4) with an Invalidation Wait (§6.5.2.3).
-// Leaves IrTable pinned/non-null so subsequent vtdFlush stays on QI.
-let private vtdIrStop (state: KPtr) : bool =
-    let mutable s = overlay<VtdIrState> state
-    if kIsNull s.IrTable then true
-    elif kIsNull s.Queue || kIsNull s.Lock then false
-    else
-        spinLockK s.Lock
-        kWr64 s.IrTable 0<bytes> 0L
-        kWr64 s.IrTable 8<bytes> 0L
-        kWr64 s.IrTable 16<bytes> 0L
-        kWr64 s.IrTable 24<bytes> 0L
-        let tail = s.Tail
-        let queue = s.Queue
-        let donePtr = kAdd queue pageBytes
-        kWr32 donePtr 0<bytes> 0
-        kWr64 queue (tail * 1<bytes>) 0x04L
-        kWr64 queue ((tail + 8) * 1<bytes>) 0L
-        let next = (tail + 16) &&& 4095
-        kWr64 queue (next * 1<bytes>) ((1L <<< 32) ||| 0x25L)
-        kWr64 queue ((next + 8) * 1<bytes>) (int64 (paddrOfKva donePtr))
-        let finish = (next + 16) &&& 4095
-        dmaWmb ()
-        regWr64 s.Regs 0x88<regoff> (int64 finish)
-        let dl = deadlineInMs 100L<ms>
-        while kRd32 donePtr 0<bytes> = 0 && not (deadlinePassed dl) do cpuRelax ()
-        let ok = kRd32 donePtr 0<bytes> = 1
-        if ok then
-            dmaRmb ()
-            s.Tail <- finish
-        spinUnlockK s.Lock
-        ok
-
-// Clear installed AMD-Vi IRTEs (indices 0 and 1) and complete
-// INVALIDATE_INTERRUPT_TABLE + COMPLETION_WAIT.
-let private amdViIrStop (state: KPtr) (b: Bdf) : bool =
-    let mutable s = overlay<AmdViIrState> state
-    if kIsNull s.InterruptTable then true
-    elif kIsNull s.Commands || kIsNull s.Completion then false
-    else
-        let lock = kAdd s.Completion 8<bytes>
-        spinLockK lock
-        if s.Pending >= 254 then
-            spinUnlockK lock
-            false
-        else
-            kWr32 s.InterruptTable 0<bytes> 0
-            kWr32 s.InterruptTable 4<bytes> 0
-            let compPhys = int64 (paddrOfKva s.Completion)
-            let token = (kRd64 s.Completion 0<bytes> + 1L) &&& 0xFFFFFFFFL
-            let off1 = s.Next * 16<bytes>
-            kWr64 s.Commands off1 ((5L <<< 60) ||| int64 (int b))
-            kWr64 s.Commands (off1 + 8<bytes>) 0L
-            let next1 = (s.Next + 1) &&& 255
-            let off2 = next1 * 16<bytes>
-            kWr64 s.Commands off2 ((1L <<< 60) ||| compPhys ||| 5L)
-            kWr64 s.Commands (off2 + 8<bytes>) token
-            let next2 = (next1 + 1) &&& 255
-            s.Next <- next2
-            s.Pending <- s.Pending + 2
-            dmaWmb ()
-            regWr64 s.Regs 0x2008<regoff> (int64 (next2 * 16<bytes>))
-            let dl = deadlineInMs 100L<ms>
-            while kRd64 s.Completion 0<bytes> <> token && not (deadlinePassed dl) do cpuRelax ()
-            let ok = kRd64 s.Completion 0<bytes> = token && (regRd64 s.Regs 0x2020<regoff> &&& 0x19L) = 0x18L
-            if ok then
-                dmaRmb ()
-                s.Pending <- 0
-            spinUnlockK lock
-            ok
-
 let ioInterruptStop (d: IoDomain) : bool =
     let k = ioScopedIr d
     let unit = kRdPtr k ioUnit
-    if kRd32 k ioIsAmd <> 0 then amdViIrStop unit (ioDomainBdf k)
-    else vtdIrStop unit
+    if kRd32 k ioIsAmd <> 0 then amdViInterruptStop unit (ioDomainBdf k)
+    else vtdInterruptStop unit
 
 let ioRemoveTestIrte (d: IoDomain) =
     let k = ioScopedIr d

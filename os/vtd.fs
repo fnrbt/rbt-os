@@ -55,9 +55,24 @@ let private vtdState (state: KPtr) = overlay<VtdState> state
 let vtdNvmeIr : VtdIrIndex = 0<vtdir>
 let vtdTestIr : VtdIrIndex = 1<vtdir>
 
+let vtdQiHasSpace (head: int64) (tail: int) : bool =
+    head >= 0L && head < 4096L && (head &&& 15L) = 0L &&
+    tail >= 0 && tail < 4096 && (tail &&& 15) = 0 &&
+    (let h = int head
+     let next = (tail + 16) &&& 4095
+     let finish = (next + 16) &&& 4095
+     next <> h && finish <> h)
+
+let vtdFstsQiOk (fsts: int) : bool =
+    not (isOnes32 fsts) && (fsts &&& 0x70) = 0
+
+let vtdGstsQiEnabled (gsts: int) : bool =
+    not (isOnes32 gsts) && (gsts &&& 0x04000000) <> 0
+
 let private vtdWait (regs: MmioBase) (off: int<regoff>) (mask: int) (expected: int) =
-    if not (waitMatched (regWait32 regs off mask expected (deadlineInMs 100L<ms>))) then
-        putS "[IOMMU] timeout reg="
+    let r = regWait32 regs off mask expected (deadlineInMs 100L<ms>)
+    if not (waitMatched r) then
+        putS (if waitDeviceGone r then "[IOMMU] device gone reg=" else "[IOMMU] timeout reg=")
         putx (int off)
         putS " value="
         putx (regRd32 regs off)
@@ -66,25 +81,39 @@ let private vtdWait (regs: MmioBase) (off: int<regoff>) (mask: int) (expected: i
 
 // The caller serializes access. Each queued invalidation ends in a
 // status-write descriptor, so completion covers all preceding operations.
-let private vtdInvalidate (state: KPtr) (desc: int64) =
+let private vtdInvalidateTry (state: KPtr) (desc: int64) : bool =
     let mutable s = vtdState state
-    let tail = s.Tail
-    let queue = s.Queue
-    let donePtr = kAdd queue pageBytes
-    kWr32 donePtr 0<bytes> 0
-    kWr64 queue (tail * 1<bytes>) desc
-    kWr64 queue ((tail + 8) * 1<bytes>) 0L
-    let next = (tail + 16) &&& 4095
-    kWr64 queue (next * 1<bytes>) ((1L <<< 32) ||| 0x25L)
-    kWr64 queue ((next + 8) * 1<bytes>) (int64 (paddrOfKva donePtr))
-    let finish = (next + 16) &&& 4095
-    dmaWmb ()
-    regWr64 s.Regs 0x88<regoff> (int64 finish)
-    let dl = deadlineInMs 100L<ms>
-    while kRd32 donePtr 0<bytes> = 0 && not (deadlinePassed dl) do cpuRelax ()
-    if kRd32 donePtr 0<bytes> <> 1 then kernelPanic "VT-d: queued invalidation timed out"
-    dmaRmb ()
-    s.Tail <- finish
+    if kIsNull s.Queue then false
+    elif not (vtdGstsQiEnabled (regRd32 s.Regs 0x1C<regoff>)) ||
+         not (vtdFstsQiOk (regRd32 s.Regs 0x34<regoff>)) then false
+    else
+        let tail = s.Tail
+        if not (vtdQiHasSpace (regRd64 s.Regs 0x80<regoff>) tail) then false
+        else
+            let queue = s.Queue
+            let donePtr = kAdd queue pageBytes
+            kWr32 donePtr 0<bytes> 0
+            kWr64 queue (tail * 1<bytes>) desc
+            kWr64 queue ((tail + 8) * 1<bytes>) 0L
+            let next = (tail + 16) &&& 4095
+            kWr64 queue (next * 1<bytes>) ((1L <<< 32) ||| 0x25L)
+            kWr64 queue ((next + 8) * 1<bytes>) (int64 (paddrOfKva donePtr))
+            let finish = (next + 16) &&& 4095
+            dmaWmb ()
+            regWr64 s.Regs 0x88<regoff> (int64 finish)
+            let dl = deadlineInMs 100L<ms>
+            let mutable failed = false
+            while kRd32 donePtr 0<bytes> = 0 && not failed && not (deadlinePassed dl) do
+                if not (vtdFstsQiOk (regRd32 s.Regs 0x34<regoff>)) then failed <- true
+                else cpuRelax ()
+            let ok = not failed && kRd32 donePtr 0<bytes> = 1 && vtdFstsQiOk (regRd32 s.Regs 0x34<regoff>)
+            if ok then
+                dmaRmb ()
+                s.Tail <- finish
+            ok
+
+let private vtdInvalidate (state: KPtr) (desc: int64) =
+    if not (vtdInvalidateTry state desc) then kernelPanic "VT-d: queued invalidation timed out"
 
 // Invalidate before reuse. The actual granularity must indicate success;
 // a cleared request bit alone can also mean the operation was rejected.
@@ -154,9 +183,10 @@ let vtdStart (state: KPtr) (requesters: Bdf[]) (tables: KPtr[]) =
 // live entry. All other entries remain non-present.
 let vtdInterruptStart (state: KPtr) (b: Bdf) (vector: int<vector>) (apic: int) (test: bool) =
     let mutable s = vtdState state
+    if not (kIsNull s.IrTable) then kernelPanic "VT-d: interrupt remapping already started"
     let regs = s.Regs
     let ecap = regRd64 regs 16<regoff>
-    if (ecap &&& 0xAL) <> 0xAL then kernelPanic "VT-d: interrupt remapping requires QI and IR"
+    if ecap = -1L || (ecap &&& 0xAL) <> 0xAL then kernelPanic "VT-d: interrupt remapping requires QI and IR"
     let table = dmaBufK (dmaPages 1<pages>)
     let low = 1L ||| (int64 (int vector) <<< 16) ||| (int64 (apic &&& 255) <<< 40)
     kWr64 table 0<bytes> low
@@ -164,7 +194,9 @@ let vtdInterruptStart (state: KPtr) (b: Bdf) (vector: int<vector>) (apic: int) (
     if test then
         kWr64 table 16<bytes> low
         kWr64 table 24<bytes> ((1L <<< 18) ||| int64 ((int b) ^^^ 1))
-    s.Queue <- dmaBufK (dmaPages 2<pages>)
+    let queue = dmaBufK (dmaPages 2<pages>)
+    spinLockK s.Lock
+    s.Queue <- queue
     dmaWmb ()
     regWr64 regs 0x90<regoff> (int64 (paddrOfKva s.Queue))
     let te = sx32 0x80000000L
@@ -177,17 +209,45 @@ let vtdInterruptStart (state: KPtr) (b: Bdf) (vector: int<vector>) (apic: int) (
     regWr32 regs 0x18<regoff> (te ||| 0x04000000 ||| 0x02000000)
     vtdWait regs 0x1C<regoff> 0x02000000 0x02000000
     s.IrTable <- table
+    spinUnlockK s.Lock
+
+// Clear installed VT-d IRTEs (indices 0 and 1) and complete a global IEC
+// queued invalidation (VT-d spec §6.5.2.4) with an Invalidation Wait (§6.5.2.3).
+// Leaves IrTable pinned/non-null so subsequent vtdFlush stays on QI.
+let vtdInterruptStop (state: KPtr) : bool =
+    let s = vtdState state
+    if kIsNull s.IrTable then true
+    elif kIsNull s.Queue || kIsNull s.Lock then false
+    else
+        spinLockK s.Lock
+        let nvmeOff = int vtdNvmeIr * 16<bytes>
+        let testOff = int vtdTestIr * 16<bytes>
+        kWr64 s.IrTable nvmeOff 0L
+        kWr64 s.IrTable (nvmeOff + 8<bytes>) 0L
+        kWr64 s.IrTable testOff 0L
+        kWr64 s.IrTable (testOff + 8<bytes>) 0L
+        let ok = vtdInvalidateTry state 0x04L
+        spinUnlockK s.Lock
+        ok
 
 let vtdRemoveTestIrte (state: KPtr) =
     let s = vtdState state
-    kWr64 s.IrTable 16<bytes> 0L
+    if kIsNull s.IrTable then kernelPanic "VT-d: interrupt table not active"
+    spinLockK s.Lock
+    let testOff = int vtdTestIr * 16<bytes>
+    kWr64 s.IrTable testOff 0L
+    kWr64 s.IrTable (testOff + 8<bytes>) 0L
     dmaWmb ()
     vtdInvalidate state ((1L <<< 32) ||| 0x14L)
+    spinUnlockK s.Lock
 
-let vtdIrFaultPending (state: KPtr) = (regRd32 (vtdState state).Regs 0x34<regoff> &&& 2) <> 0
+let vtdIrFaultPending (state: KPtr) =
+    let fsts = regRd32 (vtdState state).Regs 0x34<regoff>
+    not (isOnes32 fsts) && (fsts &&& 2) <> 0
 
 let vtdCheckIrDenied (state: KPtr) (b: Bdf) =
     let s = vtdState state
+    spinLockK s.Lock
     let fsts = regRd32 s.Regs 0x34<regoff>
     let low = regRd64 s.Regs s.Fault
     let hi = regRd64 s.Regs (s.Fault + 8<regoff>)
@@ -200,7 +260,9 @@ let vtdCheckIrDenied (state: KPtr) (b: Bdf) =
         putxL hi
         putxL low
         nl ()
-    valid && (regRd32 s.Regs 0x34<regoff> &&& 3) = 0
+    let cleared = valid && (regRd32 s.Regs 0x34<regoff> &&& 3) = 0
+    spinUnlockK s.Lock
+    cleared
 
 // Consume exactly one fresh, non-PASID DMA permission fault.
 let vtdCheckDenied (state: KPtr) (b: Bdf) (addr: DmaAddr) (deviceWrites: bool) =

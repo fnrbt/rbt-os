@@ -1,6 +1,7 @@
-/// Pure deterministic edge-case checks for SDHCI CSD/CID parsers (os/sdhci.fs)
-/// and HDA power/mic/connection helpers (os/hda.fs). Verifies the copied pure
-/// helper bodies appear verbatim in the kernel sources so they cannot drift.
+/// Pure deterministic edge-case checks for SDHCI CSD/CID parsers (os/sdhci.fs),
+/// HDA power/mic/connection helpers (os/hda.fs), and VT-d/AMD-Vi QI/command-ring
+/// guards (os/vtd.fs, os/amdvi.fs). Verifies the copied pure helper bodies appear
+/// verbatim in the kernel sources so they cannot drift.
 ///
 /// Run: dotnet fsi fakeusb/Core/Tests/PlatformPureTests.fsx
 
@@ -76,6 +77,37 @@ let private hdaPickHeadsetMic (dev: int) (conn: int) (caps: int) : int =
     elif dev = 0xA then 2               // external / combo headset mic jack
     elif dev = 8 then 1                 // line-in fallback
     else 0
+
+// ---- Verbatim pure helpers from os/vtd.fs ----
+let private vtdQiHasSpace (head: int64) (tail: int) : bool =
+    head >= 0L && head < 4096L && (head &&& 15L) = 0L &&
+    tail >= 0 && tail < 4096 && (tail &&& 15) = 0 &&
+    (let h = int head
+     let next = (tail + 16) &&& 4095
+     let finish = (next + 16) &&& 4095
+     next <> h && finish <> h)
+
+let private vtdFstsQiOk (fsts: int) : bool =
+    not (isOnes32 fsts) && (fsts &&& 0x70) = 0
+
+let private vtdGstsQiEnabled (gsts: int) : bool =
+    not (isOnes32 gsts) && (gsts &&& 0x04000000) <> 0
+
+// ---- Verbatim pure helpers from os/amdvi.fs ----
+let private amdViStatusOk (status: int64) : bool =
+    status <> -1L && (status &&& 0x19L) = 0x18L
+
+let private amdViCmdHasSpace (headBytes: int64) (nextIdx: int) (pending: int) (count: int) : bool =
+    headBytes >= 0L && headBytes < 4096L && (headBytes &&& 15L) = 0L &&
+    nextIdx >= 0 && nextIdx < 256 &&
+    pending >= 0 && count > 0 && pending + count < 256 &&
+    (let headIdx = int (headBytes >>> 4)
+     let mutable ok = true
+     let mutable k = 1
+     while k <= count && ok do
+         if ((nextIdx + k) &&& 255) = headIdx then ok <- false
+         k <- k + 1
+     ok)
 
 // ---- Test harness ----
 let mutable private passed = 0
@@ -254,6 +286,94 @@ check "hdaDecodeConnections: 16-bit single + range" (
     let n = hdaDecodeConnections buf6 0 0x80040002 16 2
     n = 3 && buf6.[0..2] = [| 2; 3; 4 |])
 check "hdaDecodeConnections: 16-bit zero node ID rejected" (hdaDecodeConnections buf6 0 0x0000 16 1 = -1)
+
+// ---- Source sync for os/vtd.fs, os/amdvi.fs, os/iommu.fs ----
+check "source sync: vtdQiHasSpace" (containsBlock "os/vtd.fs" """let vtdQiHasSpace (head: int64) (tail: int) : bool =
+    head >= 0L && head < 4096L && (head &&& 15L) = 0L &&
+    tail >= 0 && tail < 4096 && (tail &&& 15) = 0 &&
+    (let h = int head
+     let next = (tail + 16) &&& 4095
+     let finish = (next + 16) &&& 4095
+     next <> h && finish <> h)""")
+
+check "source sync: vtdFstsQiOk" (containsBlock "os/vtd.fs" """let vtdFstsQiOk (fsts: int) : bool =
+    not (isOnes32 fsts) && (fsts &&& 0x70) = 0""")
+
+check "source sync: vtdGstsQiEnabled" (containsBlock "os/vtd.fs" """let vtdGstsQiEnabled (gsts: int) : bool =
+    not (isOnes32 gsts) && (gsts &&& 0x04000000) <> 0""")
+
+check "source sync: amdViStatusOk" (containsBlock "os/amdvi.fs" """let amdViStatusOk (status: int64) : bool =
+    status <> -1L && (status &&& 0x19L) = 0x18L""")
+
+check "source sync: amdViCmdHasSpace" (containsBlock "os/amdvi.fs" """let amdViCmdHasSpace (headBytes: int64) (nextIdx: int) (pending: int) (count: int) : bool =
+    headBytes >= 0L && headBytes < 4096L && (headBytes &&& 15L) = 0L &&
+    nextIdx >= 0 && nextIdx < 256 &&
+    pending >= 0 && count > 0 && pending + count < 256 &&
+    (let headIdx = int (headBytes >>> 4)
+     let mutable ok = true
+     let mutable k = 1
+     while k <= count && ok do
+         if ((nextIdx + k) &&& 255) = headIdx then ok <- false
+         k <- k + 1
+     ok)""")
+
+let iommuText = File.ReadAllText(Path.Combine(repoRoot, "os/iommu.fs")).Replace("\r\n", "\n")
+check "iommu single source of truth: no duplicate VtdIrState/AmdViIrState overlays" (
+    not (iommuText.Contains("VtdIrState")) &&
+    not (iommuText.Contains("AmdViIrState")) &&
+    iommuText.Contains("vtdInterruptStop unit") &&
+    iommuText.Contains("amdViInterruptStop unit (ioDomainBdf k)"))
+
+// ---- vtdQiHasSpace edge cases ----
+check "vtdQiHasSpace: empty ring at 0" (vtdQiHasSpace 0L 0)
+check "vtdQiHasSpace: empty ring at 2048" (vtdQiHasSpace 2048L 2048)
+check "vtdQiHasSpace: wrap 4080 -> 0 -> 16 allowed" (vtdQiHasSpace 4080L 4080 && vtdQiHasSpace 32L 4080)
+check "vtdQiHasSpace: collision at next (+16) rejected" (not (vtdQiHasSpace 16L 0) && not (vtdQiHasSpace 0L 4080))
+check "vtdQiHasSpace: collision at finish (+32) rejected" (not (vtdQiHasSpace 32L 0) && not (vtdQiHasSpace 16L 4080))
+check "vtdQiHasSpace: disconnect (-1L) rejected" (not (vtdQiHasSpace -1L 0))
+check "vtdQiHasSpace: out-of-range or unaligned head rejected" (
+    not (vtdQiHasSpace 4096L 0) && not (vtdQiHasSpace 8L 0) && not (vtdQiHasSpace -16L 0))
+check "vtdQiHasSpace: out-of-range or unaligned tail rejected" (
+    not (vtdQiHasSpace 0L -16) && not (vtdQiHasSpace 0L 4096) && not (vtdQiHasSpace 0L 8))
+
+// ---- vtdFstsQiOk edge cases ----
+check "vtdFstsQiOk: zero ok" (vtdFstsQiOk 0)
+check "vtdFstsQiOk: PFO/PPF allowed during QI" (vtdFstsQiOk 0x03 && vtdFstsQiOk 0x02)
+check "vtdFstsQiOk: IQE/ICE/ITE rejected" (
+    not (vtdFstsQiOk 0x10) && not (vtdFstsQiOk 0x20) && not (vtdFstsQiOk 0x40) && not (vtdFstsQiOk 0x70))
+check "vtdFstsQiOk: all-ones disconnect rejected" (not (vtdFstsQiOk -1))
+
+// ---- vtdGstsQiEnabled edge cases ----
+check "vtdGstsQiEnabled: QIES set ok" (vtdGstsQiEnabled 0x04000000 && vtdGstsQiEnabled (0x80000000 ||| 0x04000000 ||| 0x02000000))
+check "vtdGstsQiEnabled: QIES clear rejected" (not (vtdGstsQiEnabled 0) && not (vtdGstsQiEnabled 0x80000000))
+check "vtdGstsQiEnabled: all-ones disconnect rejected" (not (vtdGstsQiEnabled -1))
+
+// ---- amdViStatusOk edge cases ----
+check "amdViStatusOk: cmd+event running ok" (amdViStatusOk 0x18L && amdViStatusOk 0x1EL)
+check "amdViStatusOk: overflow bit 0 rejected" (not (amdViStatusOk 0x19L))
+check "amdViStatusOk: stopped cmd or event ring rejected" (
+    not (amdViStatusOk 0L) && not (amdViStatusOk 0x08L) && not (amdViStatusOk 0x10L))
+check "amdViStatusOk: disconnect (-1L) rejected" (not (amdViStatusOk -1L))
+
+// ---- amdViCmdHasSpace edge cases ----
+check "amdViCmdHasSpace: empty ring allows 1 or 2" (
+    amdViCmdHasSpace 0L 0 0 1 && amdViCmdHasSpace 0L 0 0 2)
+check "amdViCmdHasSpace: 253 pending allows 2 (total 255)" (amdViCmdHasSpace 48L 0 253 2)
+check "amdViCmdHasSpace: 254 pending rejects 2 (would wrap tail onto head)" (not (amdViCmdHasSpace 32L 0 254 2))
+check "amdViCmdHasSpace: 254 pending allows 1 (waitCommands final slot)" (amdViCmdHasSpace 32L 0 254 1)
+check "amdViCmdHasSpace: 255 pending rejects 1" (not (amdViCmdHasSpace 16L 0 255 1))
+check "amdViCmdHasSpace: wrap around 255 -> 0 -> 1" (
+    amdViCmdHasSpace (255L * 16L) 255 0 2 &&
+    not (amdViCmdHasSpace 0L 255 0 2) &&
+    not (amdViCmdHasSpace 16L 255 0 2))
+check "amdViCmdHasSpace: disconnect (-1L) rejected" (not (amdViCmdHasSpace -1L 0 0 1))
+check "amdViCmdHasSpace: unaligned/out-of-range head rejected" (
+    not (amdViCmdHasSpace 8L 0 0 1) && not (amdViCmdHasSpace 4096L 0 0 1) && not (amdViCmdHasSpace -16L 0 0 1))
+check "amdViCmdHasSpace: invalid next/pending/count rejected" (
+    not (amdViCmdHasSpace 0L -1 0 1) &&
+    not (amdViCmdHasSpace 0L 256 0 1) &&
+    not (amdViCmdHasSpace 0L 0 -1 1) &&
+    not (amdViCmdHasSpace 0L 0 0 0))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
