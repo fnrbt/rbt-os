@@ -15724,6 +15724,616 @@ let private testNavi22W40Guards () =
         (coldOk && condIbOvOk && condIbCleanOk)
         $"cold={coldOk} ov={condIbOvOk} clean={condIbCleanOk}"
 
+let private testVegaW41Guards (chipName: string) =
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let logMsgs = ResizeArray<string>()
+    let rawHost = TestHost(64 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let hasMsg (substr: string) = logMsgs |> Seq.exists (fun m -> m.Contains substr)
+
+    let setupGart (writeReg: int -> uint32 -> unit) (isMm: bool) (ptPhys: uint64) (vaStartPage: uint64) (numPages: int) (entries: (int * uint64) list) =
+        for i in 0 .. numPages - 1 do
+            rawHost.W64(ptPhys + uint64 i * 8UL, 0UL)
+        for idx, phys in entries do
+            rawHost.W64(ptPhys + uint64 idx * 8UL, phys ||| 1UL)
+        if isMm then
+            writeReg Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 (ptPhys >>> 12) <<< 12)
+            writeReg Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 (uint32 (ptPhys >>> 32))
+            writeReg Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 (uint32 vaStartPage)
+            writeReg Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 (uint32 (vaStartPage >>> 32))
+            writeReg Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 (uint32 (vaStartPage + uint64 (numPages - 1)))
+            writeReg Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 (uint32 ((vaStartPage + uint64 (numPages - 1)) >>> 32))
+            writeReg Mmhub.VM_CONTEXT0_CNTL 1u
+        else
+            writeReg Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 (ptPhys >>> 12) <<< 12)
+            writeReg Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 (uint32 (ptPhys >>> 32))
+            writeReg Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 (uint32 vaStartPage)
+            writeReg Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 (uint32 (vaStartPage >>> 32))
+            writeReg Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 (uint32 (vaStartPage + uint64 (numPages - 1)))
+            writeReg Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 (uint32 ((vaStartPage + uint64 (numPages - 1)) >>> 32))
+            writeReg Gc.VM_CONTEXT0_CNTL 1u
+
+    let setupFlatVm (writeReg: int -> uint32 -> unit) (isMm: bool) (vmid: int) (ptPhys: uint64) (vaStartPage: uint64) (numPages: int) (entries: (int * uint64) list) =
+        for i in 0 .. numPages - 1 do
+            rawHost.W64(ptPhys + uint64 i * 8UL, 0UL)
+        for idx, phys in entries do
+            rawHost.W64(ptPhys + uint64 idx * 8UL, phys ||| 1UL)
+        let baseLo = (if isMm then Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 else Gc.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32) + 2 * vmid
+        let startLo = (if isMm then Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 else Gc.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32) + 2 * vmid
+        let endLo = (if isMm then Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 else Gc.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32) + 2 * vmid
+        let cntl = (if isMm then Mmhub.VM_CONTEXT0_CNTL else Gc.VM_CONTEXT0_CNTL) + vmid
+        writeReg baseLo (uint32 (ptPhys >>> 12) <<< 12)
+        writeReg (baseLo + 1) (uint32 (ptPhys >>> 32))
+        writeReg startLo (uint32 vaStartPage)
+        writeReg (startLo + 1) (uint32 (vaStartPage >>> 32))
+        writeReg endLo (uint32 (vaStartPage + uint64 (numPages - 1)))
+        writeReg (endLo + 1) (uint32 ((vaStartPage + uint64 (numPages - 1)) >>> 32))
+        writeReg cntl 1u
+
+    // --- 1. Gfx9 WrappedRing.fetch: clean wrapped execution, non-zero VMID short-circuit, overflow pre-check.
+    let devG = AmdApu(opts, host, ManualClock())
+    let gBuf = Array.zeroCreate<byte> 8
+    let gw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(gBuf, 0, 4), v) |> ignore
+        devG.BarWrite(5, uint64 dw * 4UL, gBuf, 4)
+    let gClock = devG.Ctx.Clock :?> ManualClock
+    let gSettle () = gClock.Advance 1_000_000L
+    let gVram = AmdOptions.vramBase opts
+    let gP0 = gVram + 0x30000UL
+    let gP1 = gVram + 0x31000UL
+    let gData = gVram + 0x32000UL
+    let gPt = gVram + 0x34000UL
+    let gVa = 0x0010_0000UL
+    let mcOfG (p: uint64) = Gmc9.FbMcBase + (p - gVram)
+    let pkt3 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let setupGfx () =
+        logMsgs.Clear()
+        devG.Lint.Reset()
+        devG.Reset()
+        gw Gc.CP_ME_RAM_DATA 1u
+        gw Gc.CP_PFP_UCODE_DATA 1u
+        gw Gc.CP_MEC_ME1_UCODE_DATA 1u
+
+    // 1a. Clean wrapped WRITE_DATA on HQD 1.0.0 spanning tail of page 1 (2 dw) + head of page 0 (3 dw) -> HWLINT 0 (+0 info).
+    setupGfx ()
+    let gL0, gI0 = devG.Lint.Count, devG.Lint.Infos
+    setupGart gw false gPt (gVa >>> 12) 2 [ (0, gP0); (1, gP1) ]
+    rawHost.W32(gData, 0u)
+    let gDstMc = mcOfG gData
+    let gPkt = [| pkt3 0x37u 3; (5u <<< 8); uint32 gDstMc; uint32 (gDstMc >>> 32); 0x4142_4344u |]
+    rawHost.W32(gP1 + 0xFF8UL, gPkt.[0])
+    rawHost.W32(gP1 + 0xFFCUL, gPkt.[1])
+    rawHost.W32(gP0 + 0x000UL, gPkt.[2])
+    rawHost.W32(gP0 + 0x004UL, gPkt.[3])
+    rawHost.W32(gP0 + 0x008UL, gPkt.[4])
+    gw Gc.GRBM_GFX_CNTL (1u <<< 2)
+    gw Gc.CP_HQD_VMID 0u
+    gw Gc.CP_HQD_PQ_BASE (uint32 (gVa >>> 8))
+    gw Gc.CP_HQD_PQ_BASE_HI (uint32 (gVa >>> 40))
+    gw Gc.CP_HQD_PQ_CONTROL 10u // 2048 dw (8 KiB = 2 pages)
+    gw Gc.CP_HQD_PQ_RPTR 2046u
+    gw Gc.CP_HQD_PQ_WPTR_LO 3u
+    gw Gc.CP_HQD_PQ_WPTR_HI 0u
+    gw Gc.CP_MEC_CNTL 0u
+    gw Gc.CP_HQD_ACTIVE 1u
+    gSettle ()
+    let gWrapCleanOk =
+        not (devG.Gfx.HqdFaulted(1, 0, 0)) &&
+        devG.Lint.Count = gL0 && devG.Lint.Infos = gI0 &&
+        rawHost.R32(gData) = 0x4142_4344u
+
+    // 1b. Non-zero VMID=2 wrapped ring fetch where both pages fault -> VMID 2, MORE_FAULTS=0, first segment fault addr.
+    setupGfx ()
+    setupFlatVm gw false 2 gPt (gVa >>> 12) 2 []
+    gw Gc.GRBM_GFX_CNTL (1u <<< 2)
+    gw Gc.CP_HQD_VMID 2u
+    gw Gc.CP_HQD_PQ_BASE (uint32 (gVa >>> 8))
+    gw Gc.CP_HQD_PQ_BASE_HI (uint32 (gVa >>> 40))
+    gw Gc.CP_HQD_PQ_CONTROL 10u
+    gw Gc.CP_HQD_PQ_RPTR 2044u
+    gw Gc.CP_HQD_PQ_WPTR_LO 4u
+    gw Gc.CP_HQD_PQ_WPTR_HI 0u
+    gw Gc.CP_MEC_CNTL 0u
+    gw Gc.CP_HQD_ACTIVE 1u
+    gSettle ()
+    let gFs2 = devG.Ctx.Regs.[Gc.VM_L2_PROTECTION_FAULT_STATUS]
+    let gFa2 = devG.Ctx.Regs.[Gc.VM_L2_PROTECTION_FAULT_ADDR_LO32]
+    let gVmidShortCircuitOk =
+        devG.Gfx.HqdFaulted(1, 0, 0) &&
+        (gFs2 &&& 1u) = 0u &&
+        ((gFs2 >>> 8) &&& 1u) = 1u &&
+        ((gFs2 >>> 18) &&& 1u) = 0u &&
+        ((gFs2 >>> 20) &&& 0xFu) = 2u &&
+        gFa2 = uint32 ((gVa + 0x1000UL) >>> 12) &&
+        hasMsg "HWLINT cp_ring_fault:"
+
+    // 1c. Overflow pre-check on Gfx9 ring (65 dw = 260 B from 0xffffffffffffff00 overflows uint64) -> overflow lint, zero VM fault latched.
+    setupGfx ()
+    let gOvBase = 0xFFFFFFFFFFFFFF00UL
+    gw Gc.CP_RB0_CNTL 8u // 512 dw
+    gw Gc.CP_RB0_BASE (uint32 (gOvBase >>> 8))
+    gw Gc.CP_RB0_BASE_HI (uint32 (gOvBase >>> 40))
+    gw Gc.CP_RB0_RPTR 0u
+    gw Gc.CP_ME_CNTL 0u
+    gw Gc.CP_RB0_WPTR 65u
+    gSettle ()
+    let gOvOk =
+        devG.Gfx.GfxFaulted &&
+        devG.Ctx.Regs.[Gc.VM_L2_PROTECTION_FAULT_STATUS] = 0u &&
+        hasMsg "HWLINT cp_ring_fault: CP gfx: ring address overflow at 0xffffffffffffff00"
+
+    // --- 2. Sdma4 WrappedRing.fetch: clean wrapped execution, non-zero VMID short-circuit, overflow pre-check.
+    let devS = AmdApu(opts, host, ManualClock())
+    let sBuf = Array.zeroCreate<byte> 8
+    let sw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(sBuf, 0, 4), v) |> ignore
+        devS.BarWrite(5, uint64 dw * 4UL, sBuf, 4)
+    let sClock = devS.Ctx.Clock :?> ManualClock
+    let sSettle () = sClock.Advance 1_000_000L
+    let sVram = AmdOptions.vramBase opts
+    let sP0 = sVram + 0x38000UL
+    let sP1 = sVram + 0x39000UL
+    let sData = sVram + 0x3A000UL
+    let sPt = sVram + 0x3C000UL
+    let sVa = 0x0020_0000UL
+    let mcOfS (p: uint64) = Gmc9.FbMcBase + (p - sVram)
+    let setupSdma () =
+        logMsgs.Clear()
+        devS.Lint.Reset()
+        devS.Reset()
+        sw Sdma0.SDMA0_UCODE_DATA 1u
+
+    // 2a. Clean wrapped SDMA FENCE (4 dw: 2 tail + 2 head) -> HWLINT 0 (+0 info).
+    setupSdma ()
+    let sL0, sI0 = devS.Lint.Count, devS.Lint.Infos
+    setupGart sw true sPt (sVa >>> 12) 2 [ (0, sP0); (1, sP1) ]
+    rawHost.W32(sData, 0u)
+    let sDstMc = mcOfS sData
+    rawHost.W32(sP1 + 0xFF8UL, 5u) // SDMA_OP_FENCE
+    rawHost.W32(sP1 + 0xFFCUL, uint32 sDstMc)
+    rawHost.W32(sP0 + 0x000UL, uint32 (sDstMc >>> 32))
+    rawHost.W32(sP0 + 0x004UL, 0xBEEF_4141u)
+    sw Sdma0.SDMA0_GFX_RB_BASE (uint32 (sVa >>> 8))
+    sw Sdma0.SDMA0_GFX_RB_BASE_HI (uint32 (sVa >>> 40))
+    sw Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE 1u
+    sw Sdma0.SDMA0_GFX_RB_RPTR (2046u * 4u)
+    sw Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE 0u
+    sw Sdma0.SDMA0_F32_CNTL 0u
+    sw Sdma0.SDMA0_GFX_RB_CNTL ((11u <<< 1) ||| 1u) // 8192 B = 2048 dw
+    sw Sdma0.SDMA0_GFX_RB_WPTR (2u * 4u)
+    sSettle ()
+    let sWrapCleanOk =
+        not devS.Sdma.Faulted &&
+        devS.Lint.Count = sL0 && devS.Lint.Infos = sI0 &&
+        rawHost.R32(sData) = 0xBEEF_4141u
+
+    // 2b. Non-zero VMID=3 wrapped fetch fault -> VMID 3, MORE_FAULTS=0, first segment fault addr.
+    setupSdma ()
+    setupFlatVm sw true 3 sPt (sVa >>> 12) 2 []
+    sw Sdma0.SDMA0_GFX_RB_BASE (uint32 (sVa >>> 8))
+    sw Sdma0.SDMA0_GFX_RB_BASE_HI (uint32 (sVa >>> 40))
+    sw Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE 1u
+    sw Sdma0.SDMA0_GFX_RB_RPTR (2044u * 4u)
+    sw Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE 0u
+    sw Sdma0.SDMA0_F32_CNTL 0u
+    sw Sdma0.SDMA0_GFX_RB_CNTL ((11u <<< 1) ||| (3u <<< 24) ||| 1u)
+    sw Sdma0.SDMA0_GFX_RB_WPTR (4u * 4u)
+    sSettle ()
+    let sFs3 = devS.Ctx.Regs.[Mmhub.VM_L2_PROTECTION_FAULT_STATUS]
+    let sFa3 = devS.Ctx.Regs.[Mmhub.VM_L2_PROTECTION_FAULT_ADDR_LO32]
+    let sVmidShortCircuitOk =
+        (sFs3 &&& 1u) = 0u &&
+        ((sFs3 >>> 8) &&& 1u) = 1u &&
+        ((sFs3 >>> 18) &&& 1u) = 0u &&
+        ((sFs3 >>> 20) &&& 0xFu) = 3u &&
+        sFa3 = uint32 ((sVa + 0x1000UL) >>> 12) &&
+        hasMsg "HWLINT sdma_ring_fault:"
+
+    // 2c. Overflow pre-check on Sdma4 ring (260 B from 0xffffffffffffff00 overflows uint64) -> overflow lint, zero VM fault latched.
+    setupSdma ()
+    let sOvBase = 0xFFFFFFFFFFFFFF00UL
+    sw Sdma0.SDMA0_GFX_RB_BASE (uint32 (sOvBase >>> 8))
+    sw Sdma0.SDMA0_GFX_RB_BASE_HI (uint32 (sOvBase >>> 40))
+    sw Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE 1u
+    sw Sdma0.SDMA0_GFX_RB_RPTR 0u
+    sw Sdma0.SDMA0_GFX_MINOR_PTR_UPDATE 0u
+    sw Sdma0.SDMA0_F32_CNTL 0u
+    sw Sdma0.SDMA0_GFX_RB_CNTL ((7u <<< 1) ||| 1u) // 512 B
+    sw Sdma0.SDMA0_GFX_RB_WPTR 260u
+    sSettle ()
+    let sOvOk =
+        devS.Ctx.Regs.[Mmhub.VM_L2_PROTECTION_FAULT_STATUS] = 0u &&
+        hasMsg "HWLINT sdma_ring_fault: SDMA0: ring address overflow at 0xffffffffffffff00"
+
+    // --- 3. Vcn1 WrappedRing.fetch (decRun/jpegRun) + WrappedRing.hasOverflow (encRun).
+    let devV = AmdApu(opts, host, ManualClock())
+    let vBuf = Array.zeroCreate<byte> 8
+    let vw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(vBuf, 0, 4), v) |> ignore
+        devV.BarWrite(5, uint64 dw * 4UL, vBuf, 4)
+    let vClock = devV.Ctx.Clock :?> ManualClock
+    let vSettle () = vClock.Advance 1_000_000L
+    let vVram = AmdOptions.vramBase opts
+    let vP0 = vVram + 0x40000UL
+    let vP1 = vVram + 0x41000UL
+    let vFence = vVram + 0x42000UL
+    let vPt = vVram + 0x44000UL
+    let vVa = 0x0030_0000UL
+    let mcOfV (p: uint64) = Gmc9.FbMcBase + (p - vVram)
+    let setupVcn () =
+        logMsgs.Clear()
+        devV.Lint.Reset()
+        devV.Reset()
+        devV.Vcn.Firmware.Load()
+        vw Vcn.UVD_VCPU_CNTL 0x200u
+        vw Vcn.UVD_SOFT_RESET 0u
+
+    // 3a. Clean wrapped decRun PACKET0 sequence (8 dw: 4 tail + 4 head) -> fence written, HWLINT 0 (+0 info).
+    setupVcn ()
+    let vL0, vI0 = devV.Lint.Count, devV.Lint.Infos
+    setupGart vw true vPt (vVa >>> 12) 2 [ (0, vP0); (1, vP1) ]
+    rawHost.W32(vFence, 0u)
+    let vfMc = mcOfV vFence
+    rawHost.W32(vP1 + 0xFF0UL, uint32 Vcn.UVD_GPCOM_VCPU_DATA0)
+    rawHost.W32(vP1 + 0xFF4UL, uint32 vfMc)
+    rawHost.W32(vP1 + 0xFF8UL, uint32 Vcn.UVD_GPCOM_VCPU_DATA1)
+    rawHost.W32(vP1 + 0xFFCUL, uint32 (vfMc >>> 32))
+    rawHost.W32(vP0 + 0x000UL, uint32 Vcn.UVD_CONTEXT_ID)
+    rawHost.W32(vP0 + 0x004UL, 0xCAFE_4141u)
+    rawHost.W32(vP0 + 0x008UL, uint32 Vcn.UVD_GPCOM_VCPU_CMD)
+    rawHost.W32(vP0 + 0x00CUL, 0u)
+    vw Vcn.UVD_LMI_RBC_RB_64BIT_BAR_LOW (uint32 vVa)
+    vw Vcn.UVD_LMI_RBC_RB_64BIT_BAR_HIGH (uint32 (vVa >>> 32))
+    vw Vcn.UVD_RBC_RB_CNTL 13u // 2048 dw (8 KiB = 2 pages)
+    vw Vcn.UVD_RBC_RB_RPTR 2044u
+    vw Vcn.UVD_RBC_RB_WPTR 4u
+    vSettle ()
+    let vDecWrapCleanOk =
+        devV.Lint.Count = vL0 && devV.Lint.Infos = vI0 &&
+        devV.Vcn.Fences = 1L &&
+        rawHost.R32(vFence) = 0xCAFE_4141u
+
+    // 3b. Clean wrapped jpegRun (4 dw: 2 tail PACKETJ NOP type=4 + 2 head PACKETJ reg write UVD_CONTEXT_ID) -> HWLINT 0 (+0 info).
+    setupVcn ()
+    let jL0, jI0 = devV.Lint.Count, devV.Lint.Infos
+    setupGart vw true vPt (vVa >>> 12) 1 [ (0, vP0) ]
+    rawHost.W32(vP0 + 0xFF8UL, 4u <<< 28) // slot 1022: PACKETJ NOP (typ = h >>> 28 = 4)
+    rawHost.W32(vP0 + 0xFFCUL, 0u)
+    rawHost.W32(vP0 + 0x000UL, uint32 Vcn.UVD_CONTEXT_ID) // slot 0: PACKETJ type 0 write
+    rawHost.W32(vP0 + 0x004UL, 0xCAFE_BEEFu)
+    vw Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_LOW (uint32 vVa)
+    vw Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_HIGH (uint32 (vVa >>> 32))
+    vw Vcn.UVD_JRBC_RB_CNTL 0u
+    vw Vcn.UVD_JRBC_RB_RPTR 1022u
+    vw Vcn.UVD_JRBC_RB_WPTR 2u
+    vSettle ()
+    let vJpegWrapCleanOk =
+        devV.Lint.Count = jL0 && devV.Lint.Infos = jI0 &&
+        devV.Ctx.Regs.[Vcn.UVD_CONTEXT_ID] = 0xCAFE_BEEFu
+
+    // 3c. decRun + encRun + jpegRun overflow pre-check (via WrappedRing) -> overflow lints, zero VM fault latched.
+    setupVcn ()
+    let vOvBase = 0xFFFFFFFFFFFFFFF8UL
+    vw Vcn.UVD_LMI_RBC_RB_64BIT_BAR_LOW (uint32 vOvBase)
+    vw Vcn.UVD_LMI_RBC_RB_64BIT_BAR_HIGH (uint32 (vOvBase >>> 32))
+    vw Vcn.UVD_RBC_RB_CNTL 13u
+    vw Vcn.UVD_RBC_RB_RPTR 0u
+    vw Vcn.UVD_RBC_RB_WPTR 4u
+    vw Vcn.UVD_RB_BASE_LO (uint32 vOvBase)
+    vw Vcn.UVD_RB_BASE_HI (uint32 (vOvBase >>> 32))
+    vw Vcn.UVD_RB_SIZE 64u
+    vw Vcn.UVD_RB_RPTR 0u
+    vw Vcn.UVD_RB_WPTR 4u
+    vw Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_LOW (uint32 vOvBase)
+    vw Vcn.UVD_LMI_JRBC_RB_64BIT_BAR_HIGH (uint32 (vOvBase >>> 32))
+    vw Vcn.UVD_JRBC_RB_CNTL 0u
+    vw Vcn.UVD_JRBC_RB_RPTR 0u
+    vw Vcn.UVD_JRBC_RB_WPTR 4u
+    vSettle ()
+    let vAllOvOk =
+        devV.Ctx.Regs.[Mmhub.VM_L2_PROTECTION_FAULT_STATUS] = 0u &&
+        hasMsg "HWLINT vcn_dec_ring_fault: VCN dec: ring address overflow at 0xfffffffffffffff8" &&
+        hasMsg "HWLINT vcn_enc_ring_fault: VCN enc0: ring address overflow at 0xfffffffffffffff8" &&
+        hasMsg "HWLINT vcn_jpeg_ring_fault: JPEG: ring address overflow at 0xfffffffffffffff8"
+
+    // --- 4. Psp10 psp_ta_fault key uniqueness: read vs write at same VA & overflow across distinct sessions.
+    let devP = AmdApu(opts, host, ManualClock())
+    let pBuf = Array.zeroCreate<byte> 8
+    let pw dw (v: uint32) =
+        BitConverter.TryWriteBytes(Span(pBuf, 0, 4), v) |> ignore
+        devP.BarWrite(5, uint64 dw * 4UL, pBuf, 4)
+    let pVram = AmdOptions.vramBase opts
+    let pPt = pVram + 0x50000UL
+    let pRing = pVram + 0x51000UL
+    let pCmd = pVram + 0x52000UL
+    let pFence = pVram + 0x53000UL
+    let pShmPage = pVram + 0x54000UL
+    let pClearCmd () = for i = 0 to 255 do rawHost.W32(pCmd + uint64 (i * 4), 0u)
+    let writePspFrame slot cmdMc fenceMc fenceVal =
+        let off = uint64 (slot * 64)
+        rawHost.W64(pRing + off + 0UL, cmdMc)
+        rawHost.W64(pRing + off + 12UL, fenceMc)
+        rawHost.W32(pRing + off + 20UL, fenceVal)
+    logMsgs.Clear()
+    devP.Lint.Reset()
+    devP.Reset()
+    // Map VA 0x0000->pRing, 0x1000->pCmd, 0x2000->pFence, 0x3000->pShmPage; leave 0x4000 unmapped.
+    setupGart pw true pPt 0UL 6 [ (0, pRing); (1, pCmd); (2, pFence); (3, pShmPage) ]
+    pw Mp.MP0_SMN_C2PMSG_69 0u
+    pw Mp.MP0_SMN_C2PMSG_70 0u
+    pw Mp.MP0_SMN_C2PMSG_71 0x1000u
+    pw Mp.MP0_SMN_C2PMSG_64 (2u <<< 16)
+
+    // Session 1: shm = 0x3FFC (mapped word0=1u, shm+4 = 0x4000 unmapped -> read fault).
+    rawHost.W32(pShmPage + 0xFFCUL, 1u)
+    pClearCmd ()
+    rawHost.W32(pCmd + 8UL, 1u)
+    rawHost.W32(pCmd + 36UL, 64u)
+    rawHost.W64(pCmd + 44UL, 0x3FFCUL)
+    writePspFrame 0 0x1000UL 0x2000UL 0xB001u
+    pw Mp.MP0_SMN_C2PMSG_67 16u
+    let pL1 = devP.Lint.Count
+    pClearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u)
+    rawHost.W32(pCmd + 28UL, 1u)
+    rawHost.W32(pCmd + 32UL, 1u)
+    writePspFrame 1 0x1000UL 0x2000UL 0xB002u
+    pw Mp.MP0_SMN_C2PMSG_67 32u
+    let pReadFaultOk =
+        devP.Lint.Count = pL1 + 1 &&
+        hasMsg "HWLINT psp_ta_fault: PSP: TA shared buffer read fault at 0x4000 (session 1)"
+
+    // Advance past slot 1 by clearing/re-initing? No — map 0x4000 temporarily to drain, or simply reset ring after checking!
+    // Use a fresh ring sequence with session 2 already loaded before invoking faults:
+    devP.Reset()
+    logMsgs.Clear()
+    devP.Lint.Reset()
+    setupGart pw true pPt 0UL 6 [ (0, pRing); (1, pCmd); (2, pFence); (3, pShmPage) ]
+    pw Mp.MP0_SMN_C2PMSG_69 0u
+    pw Mp.MP0_SMN_C2PMSG_70 0u
+    pw Mp.MP0_SMN_C2PMSG_71 0x1000u
+    pw Mp.MP0_SMN_C2PMSG_64 (2u <<< 16)
+    // Load session 1 (shm=0x3FFC), session 2 (shm=0x3FF8), session 3 & 4 (overflow shm=0xFFFFFFFFFFFFFFF0UL)
+    let loadTa slot shm fenceVal =
+        pClearCmd ()
+        rawHost.W32(pCmd + 8UL, 1u)
+        rawHost.W32(pCmd + 36UL, 64u)
+        rawHost.W64(pCmd + 44UL, shm)
+        writePspFrame slot 0x1000UL 0x2000UL fenceVal
+        pw Mp.MP0_SMN_C2PMSG_67 (uint32 ((slot + 1) * 16))
+    let pL2 = devP.Lint.Count
+    let pI2 = devP.Lint.Infos
+    loadTa 0 0x3FFCUL 0xC001u
+    loadTa 1 0x3FF8UL 0xC002u
+    loadTa 2 0xFFFFFFFFFFFFFFF0UL 0xC003u
+    loadTa 3 0xFFFFFFFFFFFFFFF0UL 0xC004u
+    let pLoadOk = devP.Psp.Commands = 4 && devP.Lint.Count = pL2 && devP.Lint.Infos = pI2
+
+    // Frame 4: session 1 read fault at 0x4000 (then map 0x4000, wait—let's retry to drain slot 4!).
+    rawHost.W32(pShmPage + 0xFFCUL, 1u)
+    pClearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u)
+    rawHost.W32(pCmd + 28UL, 1u)
+    rawHost.W32(pCmd + 32UL, 1u)
+    writePspFrame 4 0x1000UL 0x2000UL 0xC005u
+    pw Mp.MP0_SMN_C2PMSG_67 80u
+    let pAfterRead = devP.Lint.Count
+    // Map 0x4000 briefly so slot 4 drains cleanly, then unmap 0x4000 again for session 2 write fault.
+    let pTmp4 = pVram + 0x55000UL
+    rawHost.W64(pPt + 4UL * 8UL, pTmp4 ||| 1UL)
+    pw Mp.MP0_SMN_C2PMSG_67 80u
+    rawHost.W64(pPt + 4UL * 8UL, 0UL)
+    // Frame 5: session 2 write fault at SAME VA 0x4000!
+    pClearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u)
+    rawHost.W32(pCmd + 28UL, 2u)
+    rawHost.W32(pCmd + 32UL, 2u)
+    writePspFrame 5 0x1000UL 0x2000UL 0xC006u
+    pw Mp.MP0_SMN_C2PMSG_67 96u
+    let pAfterWrite = devP.Lint.Count
+    // Drain slot 5 by mapping 0x4000.
+    rawHost.W64(pPt + 4UL * 8UL, pTmp4 ||| 1UL)
+    pw Mp.MP0_SMN_C2PMSG_67 96u
+    // Verify session 3 overflow key at shm=0xFFFFFFFFFFFFFFF0UL.
+    pClearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u)
+    rawHost.W32(pCmd + 28UL, 3u)
+    rawHost.W32(pCmd + 32UL, 1u)
+    writePspFrame 6 0x1000UL 0x2000UL 0xC007u
+    pw Mp.MP0_SMN_C2PMSG_67 112u
+    let pAfterOv3 = devP.Lint.Count
+    // 3c. Verify distinct overflow key for session 4 at SAME shm=0xFFFFFFFFFFFFFFF0UL via DESTROY_RINGS + INIT_GPCOM_RING (preserves sessions & Lint.seen).
+    pw Mp.MP0_SMN_C2PMSG_64 (3u <<< 16) // DESTROY_RINGS
+    pw Mp.MP0_SMN_C2PMSG_67 0u
+    pw Mp.MP0_SMN_C2PMSG_69 0u
+    pw Mp.MP0_SMN_C2PMSG_70 0u
+    pw Mp.MP0_SMN_C2PMSG_71 0x1000u
+    pw Mp.MP0_SMN_C2PMSG_64 (2u <<< 16) // INIT_GPCOM_RING (rptr = 0)
+    pClearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u)
+    rawHost.W32(pCmd + 28UL, 4u)
+    rawHost.W32(pCmd + 32UL, 1u)
+    writePspFrame 0 0x1000UL 0x2000UL 0xC008u
+    pw Mp.MP0_SMN_C2PMSG_67 16u
+    let pAfterOv4 = devP.Lint.Count
+    let pTaUniqueOk =
+        pReadFaultOk && pLoadOk &&
+        pAfterRead = pL2 + 1 && pAfterWrite = pL2 + 2 && pAfterOv3 = pL2 + 3 && pAfterOv4 = pL2 + 4 &&
+        hasMsg "HWLINT psp_ta_fault: PSP: TA shared buffer read fault at 0x4000 (session 1)" &&
+        hasMsg "HWLINT psp_ta_fault: PSP: TA shared buffer write fault at 0x4000 (session 2)" &&
+        hasMsg "HWLINT psp_ta_fault: PSP: TA shared buffer address overflow at 0xfffffffffffffff0 (session 3)" &&
+        hasMsg "HWLINT psp_ta_fault: PSP: TA shared buffer address overflow at 0xfffffffffffffff0 (session 4)"
+
+    // Verify clean TA invoke -> HWLINT 0 (+0 info).
+    devP.Reset()
+    logMsgs.Clear()
+    devP.Lint.Reset()
+    let pCL0, pCI0 = devP.Lint.Count, devP.Lint.Infos
+    setupGart pw true pPt 0UL 6 [ (0, pRing); (1, pCmd); (2, pFence); (3, pShmPage) ]
+    pw Mp.MP0_SMN_C2PMSG_69 0u
+    pw Mp.MP0_SMN_C2PMSG_70 0u
+    pw Mp.MP0_SMN_C2PMSG_71 0x1000u
+    pw Mp.MP0_SMN_C2PMSG_64 (2u <<< 16)
+    rawHost.W32(pShmPage, 1u)
+    rawHost.W32(pShmPage + 4UL, 1u)
+    rawHost.W32(pShmPage + 8UL, 0u)
+    rawHost.W32(pShmPage + 32UL, 0u)
+    loadTa 0 0x3000UL 0xD001u
+    pClearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u)
+    rawHost.W32(pCmd + 28UL, 1u)
+    rawHost.W32(pCmd + 32UL, 1u)
+    writePspFrame 1 0x1000UL 0x2000UL 0xD002u
+    pw Mp.MP0_SMN_C2PMSG_67 32u
+    let pCleanOk =
+        devP.Lint.Count = pCL0 && devP.Lint.Infos = pCI0 &&
+        rawHost.R32(pShmPage + 4UL) = 0u &&
+        rawHost.R32(pShmPage + 32UL) = 0xABu
+
+    check (chipName + " Vega W41 WrappedRing consolidation & Psp10 psp_ta_fault key uniqueness")
+        (gWrapCleanOk && gVmidShortCircuitOk && gOvOk &&
+         sWrapCleanOk && sVmidShortCircuitOk && sOvOk &&
+         vDecWrapCleanOk && vJpegWrapCleanOk && vAllOvOk &&
+         pTaUniqueOk && pCleanOk)
+        ($"gfx=({gWrapCleanOk},{gVmidShortCircuitOk},{gOvOk}) " +
+         $"sdma=({sWrapCleanOk},{sVmidShortCircuitOk},{sOvOk}) " +
+         $"vcn=({vDecWrapCleanOk},{vJpegWrapCleanOk},{vAllOvOk}) " +
+         $"psp=({pTaUniqueOk}[r={pReadFaultOk},l={pLoadOk},c={pAfterRead}/{pAfterWrite}/{pAfterOv3}/{pAfterOv4}],{pCleanOk}[cnt={devP.Lint.Count},inf={devP.Lint.Infos},w4={rawHost.R32(pShmPage + 4UL)},w32={rawHost.R32(pShmPage + 32UL)}])")
+
+let private testNavi22W41Guards () =
+    // 1. Default 3-arg Navi22 constructor stays strictly cold.
+    let coldRaw = TestHost(4096)
+    let coldHost =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (coldRaw :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (coldRaw :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (coldRaw :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (coldRaw :> IAmdHost).IrqMode()
+            member _.SetIntx s = (coldRaw :> IAmdHost).SetIntx s
+            member _.Log(_, _) = () }
+    let coldDev = Navi22(coldHost, None, ReadOnlyMemory<byte>.Empty)
+    let coldOk =
+        not coldDev.PspSosAlive && not coldDev.IhEnabled &&
+        coldDev.SdmaExecuted 0 = 0L && coldDev.CpExecuted = 0L
+
+    let logs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logs.Add msg }
+    let mem = SparseNavi22Memory(12UL <<< 30)
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 8
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf, 0, 4), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let gcOff reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 reg) * 4UL
+    let gc1Off reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 reg) * 4UL
+    let hasLog (sub: string) = logs |> Seq.exists (fun m -> m.Contains sub)
+    let pkt3 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+
+    // 2. pollSdmaWptr overflow emits explicit "address overflow" log and latches SdmaFaulted 0.
+    logs.Clear()
+    let sRing = 0x200000UL
+    let sPoll = 0x204000UL
+    set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (sRing >>> 8))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (sRing >>> 40))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_RPTR) 0u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_RPTR_HI) 0u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_LO) 0xFFFFFFFCu
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_HI) 0xFFFFFFFFu
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_CNTL) 1u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) ((9u <<< 1) ||| 1u)
+    set (gcOff Navi22Regs.SDMA0_F32_CNTL) 0u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR) 4u
+    let sdmaPollOvOk =
+        dev.SdmaFaulted 0 &&
+        hasLog "SDMA0 WPTR poll address overflow 0xfffffffffffffffc"
+
+    // Clean pollSdmaWptr with mapped pollAddr executes NOP cleanly with zero logs.
+    logs.Clear()
+    mem.Write32(sRing, 0u) // SDMA_OP_NOP
+    mem.Write64(sPoll, 4UL)
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_LO) (uint32 sPoll)
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_ADDR_HI) (uint32 (sPoll >>> 32))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_CNTL) 1u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR) 4u
+    let sdmaPollCleanOk = not (dev.SdmaFaulted 0) && logs.Count = 0 && dev.SdmaExecuted 0 >= 1L
+
+    // 3. pollCpWptr overflow emits explicit "address overflow" log and latches CpFaulted.
+    logs.Clear()
+    let cRing = 0x210000UL
+    let cPoll = 0x214000UL
+    set (gcOff Navi22Regs.CP_RB0_CNTL) 9u
+    set (gcOff Navi22Regs.CP_RB0_BASE) (uint32 (cRing >>> 8))
+    set (gcOff Navi22Regs.CP_RB0_BASE_HI) (uint32 (cRing >>> 40))
+    set (gcOff Navi22Regs.CP_RB0_RPTR) 0u
+    set (gcOff Navi22Regs.CP_RB_WPTR_POLL_ADDR_LO) 0xFFFFFFFCu
+    set (gcOff Navi22Regs.CP_RB_WPTR_POLL_ADDR_HI) 0xFFFFFFFFu
+    set (gcOff Navi22Regs.CP_RB_ACTIVE) 1u
+    set (gcOff Navi22Regs.CP_ME_CNTL) 0u
+    set (gcOff Navi22Regs.CP_RB0_WPTR) 1u
+    let cpPollOvOk =
+        dev.CpFaulted &&
+        hasLog "GFX10 CP WPTR poll address overflow 0xfffffffffffffffc"
+
+    // Clean pollCpWptr with mapped pollAddr executes Type-2 1-dword NOP cleanly with zero logs.
+    logs.Clear()
+    mem.Write32(cRing, 0x8000_0000u) // Type-2 filler NOP (1 dw)
+    mem.Write64(cPoll, 1UL)
+    set (gcOff Navi22Regs.CP_RB_WPTR_POLL_ADDR_LO) (uint32 cPoll)
+    set (gcOff Navi22Regs.CP_RB_WPTR_POLL_ADDR_HI) (uint32 (cPoll >>> 32))
+    set (gcOff Navi22Regs.CP_RB0_WPTR) 1u
+    let cpPollCleanOk = not dev.CpFaulted && logs.Count = 0 && dev.CpExecuted >= 1L
+
+    // 4. pollHqdWptr overflow emits explicit "address overflow" log and latches HqdFaulted(1, 0, 0).
+    logs.Clear()
+    let hRing = 0x220000UL
+    let hPoll = 0x224000UL
+    set (gcOff Navi22Regs.GRBM_GFX_CNTL) (1u <<< 2) // ME=1, pipe=0, queue=0
+    set (gcOff Navi22Regs.CP_HQD_VMID) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE) (uint32 (hRing >>> 8))
+    set (gcOff Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (hRing >>> 40))
+    set (gcOff Navi22Regs.CP_HQD_PQ_CONTROL) 9u
+    set (gcOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR) 0xFFFFFFFCu
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR_HI) 0xFFFFFFFFu
+    set (gcOff Navi22Regs.CP_MEC_CNTL) 0u
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+    dev.PollMec()
+    let hqdPollOvOk =
+        dev.HqdFaulted(1, 0, 0) &&
+        hasLog "MEC HQD 1.0.0 WPTR poll address overflow 0xfffffffffffffffc"
+
+    // Clean pollHqdWptr with mapped pollAddr executes Type-2 1-dword NOP cleanly with zero logs.
+    logs.Clear()
+    mem.Write32(hRing, 0x8000_0000u) // Type-2 filler NOP (1 dw)
+    mem.Write64(hPoll, 1UL)
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 0u
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR) (uint32 hPoll)
+    set (gcOff Navi22Regs.CP_HQD_PQ_WPTR_POLL_ADDR_HI) (uint32 (hPoll >>> 32))
+    set (gcOff Navi22Regs.CP_HQD_ACTIVE) 1u
+    dev.PollMec()
+    let hqdPollCleanOk = not (dev.HqdFaulted(1, 0, 0)) && logs.Count = 0
+
+    check "Navi22 W41 cold 3-arg & pollSdmaWptr/pollCpWptr/pollHqdWptr address overflow logs"
+        (coldOk && sdmaPollOvOk && sdmaPollCleanOk && cpPollOvOk && cpPollCleanOk && hqdPollOvOk && hqdPollCleanOk)
+        ($"cold={coldOk} sdma=({sdmaPollOvOk},{sdmaPollCleanOk}) cp=({cpPollOvOk},{cpPollCleanOk}) hqd=({hqdPollOvOk},{hqdPollCleanOk})")
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -15783,6 +16393,7 @@ let main argv =
             testNavi22W38Guards ()
             testNavi22W39Guards ()
             testNavi22W40Guards ()
+            testNavi22W41Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -15807,5 +16418,6 @@ let main argv =
             testVegaW38Guards c
             testVegaW39Guards c
             testVegaW40Guards c
+            testVegaW41Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1

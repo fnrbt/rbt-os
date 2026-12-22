@@ -213,11 +213,11 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                             | true, shm when shm <> 0UL ->
                                 let taCmd = rd32 cmdBuf 32
                                 let taFault op (va: uint64) =
-                                    ctx.Lint("psp_ta_fault", $"0x{va:x}", $"PSP: TA shared buffer {op} fault at 0x{va:x} (session {sid})")
+                                    ctx.Lint("psp_ta_fault", $"{sid}:0x{va:x}:{op}", $"PSP: TA shared buffer {op} fault at 0x{va:x} (session {sid})")
                                     taOk <- false
                                 let shmSpan = if taCmd = 1u then 35UL else 11UL
                                 if shm > UInt64.MaxValue - shmSpan then
-                                    ctx.Lint("psp_ta_fault", $"0x{shm:x}:overflow", $"PSP: TA shared buffer address overflow at 0x{shm:x} (session {sid})")
+                                    ctx.Lint("psp_ta_fault", $"{sid}:0x{shm:x}:overflow", $"PSP: TA shared buffer address overflow at 0x{shm:x} (session {sid})")
                                     taOk <- false
                                 else
                                     // SECUREDISPLAY QUERY_TA: status 0, query_cmd_ret 0xAB.

@@ -796,27 +796,17 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 else
                     let view = views.[vmidOf q]
                     let baseA = baseOf q
-                    let rOff = rp * 4UL
-                    let first = min avail (int (size - rp))
-                    let firstOverflow = baseA > UInt64.MaxValue - rOff || baseA + rOff > UInt64.MaxValue - uint64 (first * 4 - 1)
-                    let wrapOverflow = avail > first && baseA > UInt64.MaxValue - uint64 ((avail - first) * 4 - 1)
-                    if firstOverflow || wrapOverflow then
+                    match WrappedRing.fetch view baseA size rp avail with
+                    | WrappedRingFetch.Overflow ->
                         q.Faulted <- true
                         ctx.Lint("cp_ring_fault", $"{q.Name}:overflow", $"CP {q.Name}: ring address overflow at 0x{baseA:x} (rp {rp}, {avail} dw)")
                         Idle
-                    else
-                    let raw = Array.zeroCreate<byte> (avail * 4)
-                    let firstOk = view.ReadBytes(baseA + rOff, raw, 0, first * 4)
-                    let wrapOk = not firstOk || avail <= first || view.ReadBytes(baseA, raw, first * 4, (avail - first) * 4)
-                    if not firstOk || not wrapOk then
-                        let faultAddr = if not firstOk then baseA + rOff else baseA
+                    | WrappedRingFetch.ReadFault faultAddr ->
                         q.Faulted <- true
                         ctx.Lint("cp_ring_fault", q.Name, $"CP {q.Name}: ring read fault at 0x{faultAddr:x}")
                         Idle
-                    else
+                    | WrappedRingFetch.Data buf ->
                         if not q.Retrying then q.Faulted <- false
-                        let buf = Array.zeroCreate<uint32> avail
-                        Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
                         let mutable p = 0
                         let mutable result = Idle
                         let mutable stop = false
