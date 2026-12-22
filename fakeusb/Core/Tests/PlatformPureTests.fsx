@@ -1,7 +1,9 @@
 /// Pure deterministic edge-case checks for SDHCI CSD/CID parsers (os/sdhci.fs),
-/// HDA power/mic/connection helpers (os/hda.fs), and VT-d/AMD-Vi QI/command-ring
-/// guards (os/vtd.fs, os/amdvi.fs). Verifies the copied pure helper bodies appear
-/// verbatim in the kernel sources so they cannot drift.
+/// HDA power/mic/connection helpers (os/hda.fs), VT-d/AMD-Vi QI/command-ring/IR
+/// guards (os/vtd.fs, os/amdvi.fs, os/iommu.fs), NVMe ring/CSTS/CC helpers
+/// (os/nvme.fs), and xHCI TRB/event-ring/status helpers (os/xhci.fs). Verifies
+/// the copied pure helper bodies appear verbatim in the kernel sources so they
+/// cannot drift.
 ///
 /// Run: dotnet fsi fakeusb/Core/Tests/PlatformPureTests.fsx
 
@@ -93,6 +95,16 @@ let private vtdFstsQiOk (fsts: int) : bool =
 let private vtdGstsQiEnabled (gsts: int) : bool =
     not (isOnes32 gsts) && (gsts &&& 0x04000000) <> 0
 
+let private vtdFstsPpf (fsts: int) : bool =
+    not (isOnes32 fsts) && (fsts &&& 2) <> 0
+
+let private vtdIrFaultMatch (fsts: int) (low: int64) (hi: int64) (rid: int) : bool =
+    not (isOnes32 fsts) && low <> -1L && hi <> -1L &&
+    (fsts &&& 3) = 2 && low = (1L <<< 48) &&
+    (hi &&& 65535L) = int64 rid &&
+    ((hi >>> 32) &&& 255L) = 0x26L &&
+    (hi &&& (1L <<< 63)) <> 0L
+
 // ---- Verbatim pure helpers from os/amdvi.fs ----
 let private amdViStatusOk (status: int64) : bool =
     status <> -1L && (status &&& 0x19L) = 0x18L
@@ -108,6 +120,71 @@ let private amdViCmdHasSpace (headBytes: int64) (nextIdx: int) (pending: int) (c
          if ((nextIdx + k) &&& 255) = headIdx then ok <- false
          k <- k + 1
      ok)
+
+let private amdViEventOffsetValid (off: int64) : bool =
+    off >= 0L && off < 32768L && (off &&& 15L) = 0L
+
+let private amdViEventIsIrFault (word: int64) : bool =
+    word <> -1L && ((word >>> 60) &&& 15L) = 8L
+
+let private amdViIrFaultMatch (word: int64) (rid: int) : bool =
+    amdViEventIsIrFault word && int (word &&& 0xFFFFL) = rid
+
+// ---- Verbatim pure helpers from os/nvme.fs ----
+let private nvmeNextIdx (idx: int) (depth: int) : int =
+    if depth <= 0 || idx < 0 || idx + 1 >= depth then 0 else idx + 1
+
+let private nvmeNextCq (head: int) (phase: int) (depth: int) : struct (int * int) =
+    if depth <= 0 || head < 0 then struct (0, phase &&& 1)
+    elif head + 1 >= depth then struct (0, (phase &&& 1) ^^^ 1)
+    else struct (head + 1, phase &&& 1)
+
+let private nvmeCstsState (st: int) (want: int) : int =
+    if isOnes32 st then -1
+    elif (st &&& 1) = (want &&& 1) then 1
+    else 0
+
+let private nvmeCstsFatal (st: int) : bool =
+    isOnes32 st || (st &&& 2) <> 0
+
+let private nvmeCcDisableAction (cc: int) : int =
+    if isOnes32 cc then -1
+    elif (cc &&& 1) <> 0 then 1
+    else 0
+
+// ---- Verbatim pure helpers from os/xhci.fs ----
+let private CC_SUCCESS = 1
+let private CC_SHORT_PACKET = 13
+let private USB_ESTALL = -32
+let private USB_ENOSPC = -28
+let private USB_EPROTO = -71
+let private USB_ETIMEDOUT = -110
+let private USB_ECANCELED = -125
+
+let private trbType (ctrl: int) = (ctrl >>> 10) &&& 0x3F
+let private trbSlotId (ctrl: int) = (ctrl >>> 24) &&& 0xFF
+let private trbCompCode (st: int) = (st >>> 24) &&& 0xFF
+
+let private xhciNextTrb (idx: int) (size: int) : struct (int * bool) =
+    if size <= 1 || idx < 0 then struct (0, false)
+    elif idx + 1 >= size - 1 then struct (0, true)
+    else struct (idx + 1, false)
+
+let private xhciNextEvt (idx: int) (cycle: int) (size: int) : struct (int * int) =
+    if size <= 0 || idx < 0 then struct (0, cycle &&& 1)
+    elif idx + 1 >= size then struct (0, (cycle &&& 1) ^^^ 1)
+    else struct (idx + 1, cycle &&& 1)
+
+let private xhciStatusFault (status: int) : bool =
+    isOnes32 status || (status &&& 0x1004) <> 0
+
+let private usbCcStatus (cc: int) =
+    if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
+    elif cc = 6 then USB_ESTALL
+    elif cc = 0 then USB_ETIMEDOUT
+    elif cc = 7 || cc = 8 then USB_ENOSPC
+    elif cc >= 26 && cc <= 28 then USB_ECANCELED
+    else USB_EPROTO
 
 // ---- Test harness ----
 let mutable private passed = 0
@@ -324,6 +401,77 @@ check "iommu single source of truth: no duplicate VtdIrState/AmdViIrState overla
     iommuText.Contains("vtdInterruptStop unit") &&
     iommuText.Contains("amdViInterruptStop unit (ioDomainBdf k)"))
 
+check "iommu IR fault symmetry: ioInterruptFaultPending and ioInterruptDenied dispatch AMD-Vi vs VT-d" (
+    iommuText.Contains("if kRd32 k ioIsAmd <> 0 then amdViIrFaultPending unit\n    else vtdIrFaultPending unit") &&
+    iommuText.Contains("if kRd32 k ioIsAmd <> 0 then amdViCheckIrDenied unit b\n    else vtdCheckIrDenied unit b"))
+
+check "source sync: vtdFstsPpf" (containsBlock "os/vtd.fs" """let vtdFstsPpf (fsts: int) : bool =
+    not (isOnes32 fsts) && (fsts &&& 2) <> 0""")
+
+check "source sync: vtdIrFaultMatch" (containsBlock "os/vtd.fs" """let vtdIrFaultMatch (fsts: int) (low: int64) (hi: int64) (rid: int) : bool =
+    not (isOnes32 fsts) && low <> -1L && hi <> -1L &&
+    (fsts &&& 3) = 2 && low = (1L <<< 48) &&
+    (hi &&& 65535L) = int64 rid &&
+    ((hi >>> 32) &&& 255L) = 0x26L &&
+    (hi &&& (1L <<< 63)) <> 0L""")
+
+check "source sync: amdViEventOffsetValid" (containsBlock "os/amdvi.fs" """let amdViEventOffsetValid (off: int64) : bool =
+    off >= 0L && off < 32768L && (off &&& 15L) = 0L""")
+
+check "source sync: amdViEventIsIrFault" (containsBlock "os/amdvi.fs" """let amdViEventIsIrFault (word: int64) : bool =
+    word <> -1L && ((word >>> 60) &&& 15L) = 8L""")
+
+check "source sync: amdViIrFaultMatch" (containsBlock "os/amdvi.fs" """let amdViIrFaultMatch (word: int64) (rid: int) : bool =
+    amdViEventIsIrFault word && int (word &&& 0xFFFFL) = rid""")
+
+// ---- Source sync for os/nvme.fs ----
+check "source sync: nvmeNextIdx" (containsBlock "os/nvme.fs" """let nvmeNextIdx (idx: int) (depth: int) : int =
+    if depth <= 0 || idx < 0 || idx + 1 >= depth then 0 else idx + 1""")
+
+check "source sync: nvmeNextCq" (containsBlock "os/nvme.fs" """let nvmeNextCq (head: int) (phase: int) (depth: int) : struct (int * int) =
+    if depth <= 0 || head < 0 then struct (0, phase &&& 1)
+    elif head + 1 >= depth then struct (0, (phase &&& 1) ^^^ 1)
+    else struct (head + 1, phase &&& 1)""")
+
+check "source sync: nvmeCstsState" (containsBlock "os/nvme.fs" """let nvmeCstsState (st: int) (want: int) : int =
+    if isOnes32 st then -1
+    elif (st &&& 1) = (want &&& 1) then 1
+    else 0""")
+
+check "source sync: nvmeCstsFatal" (containsBlock "os/nvme.fs" """let nvmeCstsFatal (st: int) : bool =
+    isOnes32 st || (st &&& 2) <> 0""")
+
+check "source sync: nvmeCcDisableAction" (containsBlock "os/nvme.fs" """let nvmeCcDisableAction (cc: int) : int =
+    if isOnes32 cc then -1
+    elif (cc &&& 1) <> 0 then 1
+    else 0""")
+
+// ---- Source sync for os/xhci.fs ----
+check "source sync: trbType/trbSlotId/trbCompCode" (containsBlock "os/xhci.fs" """let trbType (ctrl: int) = (ctrl >>> 10) &&& 0x3F
+let trbSlotId (ctrl: int) = (ctrl >>> 24) &&& 0xFF
+let trbCompCode (st: int) = (st >>> 24) &&& 0xFF""")
+
+check "source sync: xhciNextTrb" (containsBlock "os/xhci.fs" """let xhciNextTrb (idx: int) (size: int) : struct (int * bool) =
+    if size <= 1 || idx < 0 then struct (0, false)
+    elif idx + 1 >= size - 1 then struct (0, true)
+    else struct (idx + 1, false)""")
+
+check "source sync: xhciNextEvt" (containsBlock "os/xhci.fs" """let xhciNextEvt (idx: int) (cycle: int) (size: int) : struct (int * int) =
+    if size <= 0 || idx < 0 then struct (0, cycle &&& 1)
+    elif idx + 1 >= size then struct (0, (cycle &&& 1) ^^^ 1)
+    else struct (idx + 1, cycle &&& 1)""")
+
+check "source sync: xhciStatusFault" (containsBlock "os/xhci.fs" """let xhciStatusFault (status: int) : bool =
+    isOnes32 status || (status &&& 0x1004) <> 0""")
+
+check "source sync: usbCcStatus" (containsBlock "os/xhci.fs" """let usbCcStatus (cc: int) =
+    if cc = CC_SUCCESS || cc = CC_SHORT_PACKET then 0
+    elif cc = 6 then USB_ESTALL
+    elif cc = 0 then USB_ETIMEDOUT
+    elif cc = 7 || cc = 8 then USB_ENOSPC
+    elif cc >= 26 && cc <= 28 then USB_ECANCELED
+    else USB_EPROTO""")
+
 // ---- vtdQiHasSpace edge cases ----
 check "vtdQiHasSpace: empty ring at 0" (vtdQiHasSpace 0L 0)
 check "vtdQiHasSpace: empty ring at 2048" (vtdQiHasSpace 2048L 2048)
@@ -374,6 +522,127 @@ check "amdViCmdHasSpace: invalid next/pending/count rejected" (
     not (amdViCmdHasSpace 0L 256 0 1) &&
     not (amdViCmdHasSpace 0L 0 -1 1) &&
     not (amdViCmdHasSpace 0L 0 0 0))
+
+// ---- vtdFstsPpf & vtdIrFaultMatch edge cases ----
+check "vtdFstsPpf: PPF set ok, PFO allowed" (vtdFstsPpf 2 && vtdFstsPpf 3)
+check "vtdFstsPpf: PPF clear or disconnect rejected" (not (vtdFstsPpf 0) && not (vtdFstsPpf 1) && not (vtdFstsPpf -1))
+let vtdGoodIrLo = 1L <<< 48
+let vtdGoodIrHi = (1L <<< 63) ||| (0x26L <<< 32) ||| 0x0020L
+check "vtdIrFaultMatch: valid IR fault matched" (vtdIrFaultMatch 2 vtdGoodIrLo vtdGoodIrHi 0x0020)
+check "vtdIrFaultMatch: PFO set or PPF clear rejected" (
+    not (vtdIrFaultMatch 3 vtdGoodIrLo vtdGoodIrHi 0x0020) &&
+    not (vtdIrFaultMatch 0 vtdGoodIrLo vtdGoodIrHi 0x0020))
+check "vtdIrFaultMatch: wrong RID, wrong reason, F=0, wrong low rejected" (
+    not (vtdIrFaultMatch 2 vtdGoodIrLo vtdGoodIrHi 0x0021) &&
+    not (vtdIrFaultMatch 2 vtdGoodIrLo ((1L <<< 63) ||| (0x25L <<< 32) ||| 0x0020L) 0x0020) &&
+    not (vtdIrFaultMatch 2 vtdGoodIrLo ((0x26L <<< 32) ||| 0x0020L) 0x0020) &&
+    not (vtdIrFaultMatch 2 0L vtdGoodIrHi 0x0020))
+check "vtdIrFaultMatch: disconnects rejected" (
+    not (vtdIrFaultMatch -1 vtdGoodIrLo vtdGoodIrHi 0x0020) &&
+    not (vtdIrFaultMatch 2 -1L vtdGoodIrHi 0x0020) &&
+    not (vtdIrFaultMatch 2 vtdGoodIrLo -1L 0x0020))
+
+// ---- amdViEventOffsetValid, amdViEventIsIrFault, amdViIrFaultMatch edge cases ----
+check "amdViEventOffsetValid: valid aligned offsets" (
+    amdViEventOffsetValid 0L && amdViEventOffsetValid 16L && amdViEventOffsetValid 32752L)
+check "amdViEventOffsetValid: invalid negative, out-of-range, unaligned, disconnect" (
+    not (amdViEventOffsetValid -1L) &&
+    not (amdViEventOffsetValid -16L) &&
+    not (amdViEventOffsetValid 8L) &&
+    not (amdViEventOffsetValid 32768L))
+let amdGoodIrWord = (8L <<< 60) ||| 0x0028L
+check "amdViEventIsIrFault: code 8 accepted, code 2/0/15/disconnect rejected" (
+    amdViEventIsIrFault amdGoodIrWord &&
+    not (amdViEventIsIrFault ((2L <<< 60) ||| 0x0028L)) &&
+    not (amdViEventIsIrFault 0x0028L) &&
+    not (amdViEventIsIrFault ((15L <<< 60) ||| 0x0028L)) &&
+    not (amdViEventIsIrFault -1L))
+check "amdViIrFaultMatch: requester match and mismatch" (
+    amdViIrFaultMatch amdGoodIrWord 0x0028 &&
+    not (amdViIrFaultMatch amdGoodIrWord 0x0029) &&
+    not (amdViIrFaultMatch ((2L <<< 60) ||| 0x0028L) 0x0028) &&
+    not (amdViIrFaultMatch -1L 0xFFFF))
+
+// ---- NVMe pure helper edge cases ----
+check "nvmeNextIdx: normal advance and wrap" (
+    nvmeNextIdx 0 32 = 1 && nvmeNextIdx 30 32 = 31 && nvmeNextIdx 31 32 = 0 && nvmeNextIdx 63 64 = 0)
+check "nvmeNextIdx: degenerate depth or negative/overshoot idx wraps to 0" (
+    nvmeNextIdx 0 0 = 0 && nvmeNextIdx 0 -1 = 0 && nvmeNextIdx -5 32 = 0 && nvmeNextIdx 40 32 = 0)
+check "nvmeNextCq: advance preserves phase, wrap toggles phase" (
+    nvmeNextCq 0 1 32 = struct (1, 1) &&
+    nvmeNextCq 30 1 32 = struct (31, 1) &&
+    nvmeNextCq 31 1 32 = struct (0, 0) &&
+    nvmeNextCq 31 0 32 = struct (0, 1))
+check "nvmeNextCq: masks phase and handles degenerate depth/negative head" (
+    nvmeNextCq 0 3 32 = struct (1, 1) &&
+    nvmeNextCq 31 3 32 = struct (0, 0) &&
+    nvmeNextCq -1 1 32 = struct (0, 1) &&
+    nvmeNextCq 0 0 0 = struct (0, 0))
+check "nvmeCstsState: match, wait, disconnect" (
+    nvmeCstsState 0 0 = 1 &&
+    nvmeCstsState 1 1 = 1 &&
+    nvmeCstsState 0 1 = 0 &&
+    nvmeCstsState 1 0 = 0 &&
+    nvmeCstsState 2 0 = 1 &&
+    nvmeCstsState -1 0 = -1 &&
+    nvmeCstsState -1 1 = -1)
+check "nvmeCstsFatal: CFS bit 1 and disconnect" (
+    not (nvmeCstsFatal 0) && not (nvmeCstsFatal 1) && nvmeCstsFatal 2 && nvmeCstsFatal 3 && nvmeCstsFatal -1)
+check "nvmeCcDisableAction: already disabled, needs clear, disconnect" (
+    nvmeCcDisableAction 0 = 0 &&
+    nvmeCcDisableAction 0x00460000 = 0 &&
+    nvmeCcDisableAction 1 = 1 &&
+    nvmeCcDisableAction 0x00460001 = 1 &&
+    nvmeCcDisableAction -1 = -1)
+
+// ---- xHCI pure helper edge cases ----
+check "trbType/trbSlotId/trbCompCode: extract unsigned fields including sign bit" (
+    let ctrl = (0xA5 <<< 24) ||| (32 <<< 10) ||| 1
+    trbType ctrl = 32 &&
+    trbSlotId ctrl = 0xA5 &&
+    trbCompCode (0x81 <<< 24) = 0x81 &&
+    trbCompCode (1 <<< 24) = 1 &&
+    trbCompCode -1 = 0xFF)
+check "xhciNextTrb: advance, wrap at size - 2 leaving Link TRB slot size - 1" (
+    xhciNextTrb 0 64 = struct (1, false) &&
+    xhciNextTrb 61 64 = struct (62, false) &&
+    xhciNextTrb 62 64 = struct (0, true) &&
+    xhciNextTrb 63 64 = struct (0, true) &&
+    xhciNextTrb 253 256 = struct (254, false) &&
+    xhciNextTrb 254 256 = struct (0, true))
+check "xhciNextTrb: degenerate size or negative index" (
+    xhciNextTrb 0 0 = struct (0, false) &&
+    xhciNextTrb 0 1 = struct (0, false) &&
+    xhciNextTrb -1 64 = struct (0, false))
+check "xhciNextEvt: advance preserves cycle, wrap flips cycle" (
+    xhciNextEvt 0 1 256 = struct (1, 1) &&
+    xhciNextEvt 254 1 256 = struct (255, 1) &&
+    xhciNextEvt 255 1 256 = struct (0, 0) &&
+    xhciNextEvt 255 0 256 = struct (0, 1) &&
+    xhciNextEvt 0 0 0 = struct (0, 0) &&
+    xhciNextEvt -1 1 256 = struct (0, 1))
+check "xhciStatusFault: HSE/HCE/disconnect flagged, normal/HCH/EINT clean" (
+    not (xhciStatusFault 0) &&
+    not (xhciStatusFault 1) &&
+    not (xhciStatusFault 8) &&
+    xhciStatusFault 0x0004 &&
+    xhciStatusFault 0x1000 &&
+    xhciStatusFault 0x1004 &&
+    xhciStatusFault -1)
+check "usbCcStatus: maps completion codes accurately" (
+    usbCcStatus 1 = 0 &&
+    usbCcStatus 13 = 0 &&
+    usbCcStatus 6 = USB_ESTALL &&
+    usbCcStatus 0 = USB_ETIMEDOUT &&
+    usbCcStatus 7 = USB_ENOSPC &&
+    usbCcStatus 8 = USB_ENOSPC &&
+    usbCcStatus 26 = USB_ECANCELED &&
+    usbCcStatus 27 = USB_ECANCELED &&
+    usbCcStatus 28 = USB_ECANCELED &&
+    usbCcStatus 25 = USB_EPROTO &&
+    usbCcStatus 29 = USB_EPROTO &&
+    usbCcStatus 255 = USB_EPROTO &&
+    usbCcStatus -1 = USB_EPROTO)
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
