@@ -1951,6 +1951,7 @@ let intelAuxBlcSetFreq (targetHz: int) =
                         elif err = 2 then putS "[GPU-INTEL] eDP AUX freq PWMGEN write FAILED\n"
                         elif err = 3 then putS "[GPU-INTEL] eDP AUX freq PWMGEN readback mismatch\n"
                         elif err = 4 then putS "[GPU-INTEL] eDP AUX freq write FAILED\n"
+                        elif err = 5 then putS "[GPU-INTEL] eDP AUX freq mode read/write FAILED\n"
                         0
                     else
                         intelAuxBlcFreqSet <- encF

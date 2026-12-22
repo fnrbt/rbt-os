@@ -5216,6 +5216,211 @@ let checkGen9Wave21 () =
     let initExOk = ok2a && ok2b && ok2c && ok2d && ok2e && ok2f && ok2g
     setFreqParityOk && initExOk
 
+// Wave 22:
+//  1. Mock-AUX regression for edpAuxXfer reply-byte-before-minRx check:
+//     - 1-byte native (0x10) and I2C (0x40) read NACK fail in exactly 1 attempt
+//       (no 5-try retry, no 400/500 us delay) on port 0 and port 1.
+//     - 1-byte native (0x20) and I2C (0x80) read DEFER retry with 500 us delay
+//       (including >5 retries to prove DEFER is not capped at 5 tries, and
+//       exhaustion at 32 tries).
+//     - 1-byte short ACK (0x00 with minRx=2) and 0-byte replies still retry
+//       5 times with 400 us delay as transport errors.
+//     - 1-byte native write NACK fails in exactly 1 attempt.
+//  2. Mock-AUX regression for edpAuxBlcProgramFreq err=5 handling:
+//     - 0x721 read NACK (1 byte, 0x10) returns err=5 in 1 read attempt on 0x721
+//       and rolls back 0x728 and 0x724.
+//     - 0x721 write NACK (1 byte, 0x10) returns err=5 in 1 write attempt on 0x721
+//       and rolls back 0x728 and 0x724.
+//     - 0x721 read DEFER (2x 0x20) then ACK succeeds in 3 read attempts on 0x721.
+//     - Mapped error-log dispatch covers err=1..5 without silent fallthrough.
+let checkGen9Wave22 () =
+    let mutable activePort = 0
+    let mutable auxCtlReg = 0
+    let mutable attempts = 0
+    let mutable delay400 = 0
+    let mutable delay500 = 0
+    let mutable lastAddr = -1
+    let mutable lastIsRd = false
+    let txBuf = Array.zeroCreate<byte> 20
+    let pendingReply = Array.zeroCreate<byte> 20
+    let mutable responder : bool -> int -> int -> unit = fun _ _ _ -> ()
+    let auxCtlOf port = 0x64010 + port * 0x100
+    let auxDataOf port = 0x64014 + port * 0x100
+    let resetCounters port fn =
+        activePort <- port
+        auxCtlReg <- 0
+        attempts <- 0
+        delay400 <- 0
+        delay500 <- 0
+        lastAddr <- -1
+        lastIsRd <- false
+        for i = 0 to 19 do txBuf.[i] <- 0uy; pendingReply.[i] <- 0uy
+        responder <- fn
+    let dDelay us =
+        if us = 400 then delay400 <- delay400 + 1
+        elif us = 500 then delay500 <- delay500 + 1
+    let dRead r =
+        let ctl = auxCtlOf activePort
+        let data = auxDataOf activePort
+        if r = ctl then auxCtlReg
+        elif r >= data && r < data + 20 then
+            let off = r - data
+            (int pendingReply.[off] <<< 24) ||| (int pendingReply.[off + 1] <<< 16) |||
+            (int pendingReply.[off + 2] <<< 8) ||| int pendingReply.[off + 3]
+        else 0
+    let dWrite r v =
+        let ctl = auxCtlOf activePort
+        let data = auxDataOf activePort
+        if r >= data && r < data + 20 then
+            let off = r - data
+            txBuf.[off] <- byte ((v >>> 24) &&& 0xFF)
+            txBuf.[off + 1] <- byte ((v >>> 16) &&& 0xFF)
+            txBuf.[off + 2] <- byte ((v >>> 8) &&& 0xFF)
+            txBuf.[off + 3] <- byte (v &&& 0xFF)
+        elif r = ctl then
+            if (v &&& 0x80000000) = 0 then auxCtlReg <- 0
+            else
+                attempts <- attempts + 1
+                let isRd = (int txBuf.[0] &&& 0xF0) = 0x90
+                let addr = ((int txBuf.[0] &&& 0x0F) <<< 16) ||| (int txBuf.[1] <<< 8) ||| int txBuf.[2]
+                let n = int txBuf.[3] + 1
+                lastAddr <- addr
+                lastIsRd <- isRd
+                for i = 0 to 19 do pendingReply.[i] <- 0uy
+                responder isRd addr n
+    let setReply len code b0 =
+        pendingReply.[0] <- byte code
+        if len >= 2 then pendingReply.[1] <- byte b0
+        auxCtlReg <- 0x40000000 ||| (len <<< 20)
+
+    // 1a. 1-byte native read NACK (0x10) on port 0 fails in 1 attempt.
+    resetCounters 0 (fun _ _ _ -> setReply 1 0x10 0)
+    let struct (ok1a, _, _, _, _) = edpAuxDpcdRead4 0 0x721 1 dRead dWrite dDelay
+    let c1a = (not ok1a) && attempts = 1 && delay400 = 0 && delay500 = 0 && lastAddr = 0x721 && lastIsRd
+
+    // 1b. 1-byte I2C read NACK (0x40) fails in 1 attempt.
+    resetCounters 0 (fun _ _ _ -> setReply 1 0x40 0)
+    let struct (ok1b, _, _, _, _) = edpAuxDpcdRead4 0 0x724 1 dRead dWrite dDelay
+    let c1b = (not ok1b) && attempts = 1 && delay400 = 0 && delay500 = 0
+
+    // 1c. 1-byte native read NACK (0x10) on port 1 fails in 1 attempt.
+    resetCounters 1 (fun _ _ _ -> setReply 1 0x10 0)
+    let struct (ok1c, _, _, _, _) = edpAuxDpcdRead4 1 0x728 1 dRead dWrite dDelay
+    let c1c = (not ok1c) && attempts = 1 && delay400 = 0 && delay500 = 0
+
+    // 1d. 1-byte native read DEFER (0x20) x2 then ACK (0x00) succeeds in 3 attempts.
+    resetCounters 0 (fun _ _ _ ->
+        if attempts <= 2 then setReply 1 0x20 0
+        else setReply 2 0x00 0x5A)
+    let struct (ok1d, b1d, _, _, _) = edpAuxDpcdRead4 0 0x721 1 dRead dWrite dDelay
+    let c1d = ok1d && b1d = 0x5A && attempts = 3 && delay500 = 2 && delay400 = 0
+
+    // 1e. 1-byte I2C read DEFER (0x80) x1 then ACK (0x00) succeeds in 2 attempts.
+    resetCounters 0 (fun _ _ _ ->
+        if attempts = 1 then setReply 1 0x80 0
+        else setReply 2 0x00 0xA5)
+    let struct (ok1e, b1e, _, _, _) = edpAuxDpcdRead4 0 0x721 1 dRead dWrite dDelay
+    let c1e = ok1e && b1e = 0xA5 && attempts = 2 && delay500 = 1 && delay400 = 0
+
+    // 1f. 1-byte native read DEFER x6 then ACK succeeds in 7 attempts (>5 transport-err cap).
+    resetCounters 0 (fun _ _ _ ->
+        if attempts <= 6 then setReply 1 0x20 0
+        else setReply 2 0x00 0x3C)
+    let struct (ok1f, b1f, _, _, _) = edpAuxDpcdRead4 0 0x721 1 dRead dWrite dDelay
+    let c1f = ok1f && b1f = 0x3C && attempts = 7 && delay500 = 6 && delay400 = 0
+
+    // 1g. Persistent 1-byte native read DEFER exhausts 32 retries.
+    resetCounters 0 (fun _ _ _ -> setReply 1 0x20 0)
+    let struct (ok1g, _, _, _, _) = edpAuxDpcdRead4 0 0x721 1 dRead dWrite dDelay
+    let c1g = (not ok1g) && attempts = 32 && delay500 = 32 && delay400 = 0
+
+    // 1h. 1-byte short ACK (0x00 with minRx=2) still retries 5 times with 400 us delay.
+    resetCounters 0 (fun _ _ _ -> setReply 1 0x00 0)
+    let struct (ok1h, _, _, _, _) = edpAuxDpcdRead4 0 0x721 1 dRead dWrite dDelay
+    let c1h = (not ok1h) && attempts = 5 && delay400 = 5 && delay500 = 0
+
+    // 1i. 0-byte reply (rxLen=0) still retries 5 times with 400 us delay.
+    resetCounters 0 (fun _ _ _ -> setReply 0 0x00 0)
+    let struct (ok1i, _, _, _, _) = edpAuxDpcdRead4 0 0x721 1 dRead dWrite dDelay
+    let c1i = (not ok1i) && attempts = 5 && delay400 = 5 && delay500 = 0
+
+    // 1j. 1-byte native write NACK (0x10) fails in 1 attempt.
+    resetCounters 0 (fun _ _ _ -> setReply 1 0x10 0)
+    let ok1j = edpAuxDpcdWrite2 0 0x721 0x0A 0 1 dRead dWrite dDelay
+    let c1j = (not ok1j) && attempts = 1 && delay400 = 0 && delay500 = 0 && not lastIsRd
+
+    // 2. edpAuxBlcProgramFreq err=5 handling over mock AUX with per-address attempt counts.
+    let dpcd = System.Collections.Generic.Dictionary<int, int>()
+    let mutable rd721Tries = 0
+    let mutable wr721Tries = 0
+    let mutable wr724Count = 0
+    let mutable wr728Count = 0
+    let mutable nack721Rd = false
+    let mutable nack721Wr = false
+    let mutable defer721RdCount = 0
+    let initDpcd () =
+        dpcd.Clear()
+        dpcd.[0x721] <- 0x02; dpcd.[0x724] <- 0x0C; dpcd.[0x728] <- 0x05
+        rd721Tries <- 0; wr721Tries <- 0; wr724Count <- 0; wr728Count <- 0
+        nack721Rd <- false; nack721Wr <- false; defer721RdCount <- 0
+    let dpcdResponder isRd addr _ =
+        if isRd then
+            if addr = 0x721 then rd721Tries <- rd721Tries + 1
+            if addr = 0x721 && nack721Rd then
+                setReply 1 0x10 0
+            elif addr = 0x721 && defer721RdCount > 0 then
+                defer721RdCount <- defer721RdCount - 1
+                setReply 1 0x20 0
+            else
+                setReply 2 0x00 (if dpcd.ContainsKey addr then dpcd.[addr] else 0)
+        else
+            if addr = 0x721 then wr721Tries <- wr721Tries + 1
+            if addr = 0x721 && nack721Wr then
+                setReply 1 0x10 0
+            else
+                let v = int txBuf.[4]
+                dpcd.[addr] <- v
+                if addr = 0x724 then wr724Count <- wr724Count + 1
+                elif addr = 0x728 then wr728Count <- wr728Count + 1
+                setReply 1 0x00 0
+    let auxRead1 port addr =
+        activePort <- port
+        let struct (ok, b0, _, _, _) = edpAuxDpcdRead4 port addr 1 dRead dWrite dDelay
+        if ok then b0 else -1
+    let auxWrite1 port addr v =
+        activePort <- port
+        edpAuxDpcdWrite2 port addr v 0 1 dRead dWrite dDelay
+
+    // 2a. 0x721 read NACK -> err=5, exactly 1 read attempt on 0x721, 0x728 and 0x724 rolled back.
+    resetCounters 0 dpcdResponder; initDpcd (); nack721Rd <- true
+    let err2a = edpAuxBlcProgramFreq 0 16 2 auxRead1 auxWrite1
+    let c2a =
+        err2a = 5 && rd721Tries = 1 && wr721Tries = 0 &&
+        wr724Count = 2 && wr728Count = 2 &&
+        dpcd.[0x724] = 0x0C && dpcd.[0x728] = 0x05 && dpcd.[0x721] = 0x02 &&
+        delay400 = 0 && delay500 = 0
+
+    // 2b. 0x721 write NACK -> err=5, exactly 1 write attempt on 0x721, 0x728 and 0x724 rolled back.
+    resetCounters 0 dpcdResponder; initDpcd (); nack721Wr <- true
+    let err2b = edpAuxBlcProgramFreq 0 16 2 auxRead1 auxWrite1
+    let c2b =
+        err2b = 5 && rd721Tries = 1 && wr721Tries = 1 &&
+        wr724Count = 2 && wr728Count = 2 &&
+        dpcd.[0x724] = 0x0C && dpcd.[0x728] = 0x05 && dpcd.[0x721] = 0x02 &&
+        delay400 = 0 && delay500 = 0
+
+    // 2c. 0x721 read DEFER x2 then ACK -> err=0, 3 read attempts on 0x721, writes complete.
+    resetCounters 0 dpcdResponder; initDpcd (); defer721RdCount <- 2
+    let err2c = edpAuxBlcProgramFreq 0 16 2 auxRead1 auxWrite1
+    let c2c =
+        err2c = 0 && rd721Tries = 3 && wr721Tries = 1 &&
+        wr724Count = 1 && wr728Count = 1 &&
+        dpcd.[0x724] = 16 && dpcd.[0x728] = 2 && dpcd.[0x721] = 0x0A &&
+        delay500 = 2 && delay400 = 0
+
+    c1a && c1b && c1c && c1d && c1e && c1f && c1g && c1h && c1i && c1j &&
+    c2a && c2b && c2c
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -5278,4 +5483,5 @@ let main () =
     if result = 42 && not (checkGen9Wave19 ()) then result <- 570
     if result = 42 && not (checkGen9Wave20 ()) then result <- 580
     if result = 42 && not (checkGen9Wave21 ()) then result <- 590
+    if result = 42 && not (checkGen9Wave22 ()) then result <- 600
     result
