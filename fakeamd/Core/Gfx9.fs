@@ -91,8 +91,12 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         if q.Me = 0 then (uint64 r.[Gc.CP_RB0_BASE] <<< 8) ||| (uint64 r.[Gc.CP_RB0_BASE_HI] <<< 40)
         else (uint64 (hqd q Gc.CP_HQD_PQ_BASE) <<< 8) ||| (uint64 (hqd q Gc.CP_HQD_PQ_BASE_HI) <<< 40)
     let sizeDwOf (q: CpQueue) =
-        if q.Me = 0 then 2UL <<< int (r.[Gc.CP_RB0_CNTL] &&& 0x3Fu)
-        else 2UL <<< int (hqd q Gc.CP_HQD_PQ_CONTROL &&& 0x3Fu)
+        // Require ring size in [16 dw (64 B), 0x100000 dw (4 MiB)] (parity with Navi22.maxHqdRingDw;
+        // avoids 2UL <<< 63 = 0UL divide-by-zero and huge allocations).
+        let bits =
+            if q.Me = 0 then int (r.[Gc.CP_RB0_CNTL] &&& 0x3Fu)
+            else int (hqd q Gc.CP_HQD_PQ_CONTROL &&& 0x3Fu)
+        if bits < 3 || bits > 19 then 0UL else 2UL <<< bits
     let vmidOf (q: CpQueue) =
         if q.Me = 0 then int (r.[Gc.CP_RB_VMID] &&& 0xFu) else int (hqd q Gc.CP_HQD_VMID &&& 0xFu)
     let reportRptr (q: CpQueue) =
@@ -171,9 +175,9 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         q.Me = int ((s >>> 5) &&& 3u) && q.Pipe = int ((s >>> 3) &&& 3u) && q.Queue = int (s &&& 7u)
     let kiqPending () =
         queues.Values |> Seq.exists (fun q ->
-            let sz = max 1UL (sizeDwOf q)
+            let sz = sizeDwOf q
             q.Me <> 0 && isKiq q && active q && not (halted q) &&
-            (not q.Ibs.IsEmpty || q.Rptr % sz <> q.Wptr % sz))
+            (not q.Ibs.IsEmpty || (sz >= 16UL && q.Rptr % sz <> q.Wptr % sz)))
 
     // ---- PM4
     let writeMem (view: VmView) (a: uint64) (data: uint32[]) (oneAddr: bool) =
@@ -461,18 +465,17 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 runIbs q (budget - max 64 (buf.Length - pos))
 
     let runQueue (q: CpQueue) : RunResult =
-        if not (active q) || halted q then Idle
+        let size = sizeDwOf q
+        if not (active q) || halted q || size < 16UL then Idle
         elif not (fwReady q) then
             let slot = if q.Me = 0 then (if fwMe.Present then fwPfp else fwMe) else fwMec
-            let sz = max 1UL (sizeDwOf q)
-            if q.Wptr % sz <> q.Rptr % sz && slot.ReportMissing() then
+            if q.Wptr % size <> q.Rptr % size && slot.ReportMissing() then
                 ctx.Lint("engine_without_firmware", slot.Name, $"""CP {q.Name} kicked but {slot.Name} firmware was never loaded""")
             Idle
         else
             let pending = runIbs q ibBudget
             if pending <> Idle then pending
             else
-                let size = sizeDwOf q
                 let rp = q.Rptr % size
                 let avail = int ((q.Wptr % size + size - rp) % size)
                 if avail = 0 then Idle
@@ -580,8 +583,8 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             for a in [ Gc.GDS_VMID0_BASE + 2 * v; Gc.GDS_VMID0_SIZE + 2 * v; Gc.GDS_GWS_VMID0 + v; Gc.GDS_OA_VMID0 + v ] do r.Claim a
         // GRBM status: idle unless a queue has work pending
         let qBusy (q: CpQueue) =
-            let sz = max 1UL (sizeDwOf q)
-            q.Rptr % sz <> q.Wptr % sz || not q.Ibs.IsEmpty
+            let sz = sizeDwOf q
+            not q.Ibs.IsEmpty || (sz >= 16UL && q.Rptr % sz <> q.Wptr % sz)
         let busy () =
             qBusy gfxQ || computeQueues () |> List.exists (fun q -> active q && qBusy q)
         r.OnRead(Gc.GRBM_STATUS, fun _ -> if busy () then 0xA0003028u else 0x00003028u)

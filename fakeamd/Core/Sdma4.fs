@@ -34,7 +34,10 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
 
     let rbCntl () = r.[Sdma0.SDMA0_GFX_RB_CNTL]
     let rbEnabled () = rbCntl () &&& 1u <> 0u
-    let rbSizeBytes () = 4UL <<< int ((rbCntl () >>> 1) &&& 0x1Fu)
+    let rbSizeBytes () =
+        // Require ring size in [64 B, 4 MiB] (parity with Navi22 SDMA min 64 B / 4 MiB sanity bound).
+        let bits = int ((rbCntl () >>> 1) &&& 0x1Fu)
+        if bits < 4 || bits > 20 then 0UL else 4UL <<< bits
     let rbVmid () = int ((rbCntl () >>> 24) &&& 0xFu)
     let rbBase () = (uint64 r.[Sdma0.SDMA0_GFX_RB_BASE] <<< 8) ||| (uint64 r.[Sdma0.SDMA0_GFX_RB_BASE_HI] <<< 40)
     let halted () = r.[Sdma0.SDMA0_F32_CNTL] &&& 1u <> 0u
@@ -45,7 +48,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         r.[Sdma0.SDMA0_GFX_RB_RPTR_HI] <- uint32 (rptr >>> 32)
         if rbCntl () &&& (1u <<< 12) <> 0u then
             let a = uint64 (r.[Sdma0.SDMA0_GFX_RB_RPTR_ADDR_LO] &&& 0xFFFFFFFCu) ||| (uint64 r.[Sdma0.SDMA0_GFX_RB_RPTR_ADDR_HI] <<< 32)
-            views.[rbVmid ()].Write64(a, rptr)
+            if a <> 0UL then views.[rbVmid ()].Write64(a, rptr)
 
     let mc lo hi = uint64 lo ||| (uint64 hi <<< 32)
 
@@ -269,13 +272,13 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 true
 
     let run () =
-        if not (rbEnabled ()) || halted () then Idle
+        let size = rbSizeBytes ()
+        if not (rbEnabled ()) || halted () || size < 64UL then Idle
         elif not fw.Present then
             if fw.ReportMissing() then ctx.Lint("engine_without_firmware", "sdma0", "SDMA0 ring enabled and kicked but no SDMA firmware was loaded (PSP or UCODE_DATA)")
             Idle
         elif not (runIb ()) then Waiting 2000L
         else
-            let size = rbSizeBytes ()
             let buf = fetchRing ()
             let mutable p = 0
             let mutable result = Idle
@@ -323,8 +326,8 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         r.Plain(Sdma0.SDMA0_F32_CNTL, 1u)                    // halted until the driver starts it
         r.OnWrite(Sdma0.SDMA0_F32_CNTL, fun a v -> r.[a] <- v; if v &&& 1u = 0u then runner.Kick())
         r.OnRead(Sdma0.SDMA0_STATUS_REG, fun _ ->
-            let size = max 4UL (rbSizeBytes ())
-            let idle = ib.IsNone && rptr % size = wptr % size
+            let size = rbSizeBytes ()
+            let idle = ib.IsNone && (size < 64UL || rptr % size = wptr % size)
             if idle then 0x46DEE567u else 0x46DEE566u)       // reset value of an idle SDMA (IDLE bit0)
         r.OnWrite(Sdma0.SDMA0_UCODE_DATA, fun a v -> r.[a] <- v; fw.Load())
         r.OnWrite(Sdma0.SDMA0_GFX_RB_BASE, fun a v -> r.[a] <- v; rptr <- 0UL)

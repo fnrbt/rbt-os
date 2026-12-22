@@ -761,6 +761,56 @@ Wave 16 extends `fakeamd/Core/Ih.fs`, `fakeamd/Tests/Program.fs` and
       silence, `MORE_FAULTS` bit 0 latching, dynamic flip back to
       `CRASH_ON_RETRY = 0` restoring IH ring 1 retry routing, and `Reset()`.
 
+Wave 17 extends `fakeamd/Core/Ih.fs`, `fakeamd/Core/Sdma4.fs`,
+`fakeamd/Core/Gfx9.fs`, `fakeamd/Core/Navi22.fs`, `fakeamd/Tests/Program.fs`
+and `fakeamd/DERIVED.md` while keeping the default 3-arg `Navi22` constructor
+and `--chip navi22` invocation cold:
+- **`Ih4.Post` `ringBase () = 0UL` guard (`fakeamd/Core/Ih.fs`)**:
+  - Drops IVs cleanly when `ringBase () = 0UL` (parity with
+    `Navi22.postIvToRing`), preventing writes to physical address `0` without
+    advancing `wptr`, performing writeback, or raising an interrupt vector.
+- **`Sdma4` & `Gfx9` ring-size bounds and `Sdma4.writeRptr` guard
+  (`fakeamd/Core/Sdma4.fs`, `fakeamd/Core/Gfx9.fs`)**:
+  - Clamped `Sdma4.rbSizeBytes ()` to `[4..20]` (`[64 B, 4 MiB]`, returning
+    `0UL` outside range; parity with `Navi22.runSdma` minimum `64UL` and
+    `Navi22.maxHqdRingDw` 4 MiB sanity bound). Guarded `Sdma4.run ()` on
+    `size < 64UL` before firmware check, reported `SDMA0_STATUS_REG` idle when
+    `size < 64UL`, and added `a <> 0UL` guard in `Sdma4.writeRptr ()` (parity
+    with `Navi22.sdmaWriteRptr` and `Gfx9.reportRptr`).
+  - Clamped `Gfx9.sizeDwOf` to `[3..19]` (`[16 dw (64 B), 0x100000 dw (4 MiB)]`,
+    returning `0UL` outside range; parity with `Navi22.runCp`/`runHqdQueue` and
+    `Navi22.maxHqdRingDw`, eliminating `2UL <<< 63 = 0UL` divide-by-zero and
+    oversized allocations). Guarded `Gfx9.runQueue`, `kiqPending`, and `qBusy`
+    on `size >= 16UL`.
+  - Extended `testVegaWraparoundRegressions` (both `raven` and `picasso`) to
+    cover `Ih4.Post` `ringBase = 0UL`, `Sdma4` invalid `RB_SIZE` shifts
+    `{0, 3, 21, 30, 31}` / min valid `4` / `writeRptr` `wbAddr = 0`, and
+    `Gfx9` `CP_RB0_CNTL` / `CP_HQD_PQ_CONTROL` invalid shifts
+    `{0, 2, 20, 62, 63}` / min valid `3`.
+- **MEC HQD simultaneous fault & `MAP_QUEUES`/`CP_HQD_ACTIVE` single-fault
+  wptr-poll fix (`fakeamd/Core/Navi22.fs`, `fakeamd/Tests/Program.fs`)**:
+  - Fixed a double-fault bug where both `mapHqdQueue` and the MMIO
+    `CP_HQD_ACTIVE` handler eagerly called `pollHqdWptr q true` and then
+    immediately triggered `runMec ()` / `runHqdQueue q`, which called
+    `pollHqdWptr q false` again on the same unmapped `wptrAddr` before
+    executing (emitting 2 faults / `MORE_FAULTS = 1`). Both paths now defer
+    the initial poll to `runHqdQueue` by setting `q.PollForce <- true` (when
+    no buffered doorbell was consumed and `effectivePoll <> 0UL`), matching
+    `CP_RB_ACTIVE` and `SDMA0_GFX_RB_CNTL`.
+  - Fixed a second double-run/double-fault bug in `runMec ()` where a queue
+    mapped by KIQ during the snapshot loop was run once by the snapshot loop
+    and a second time when draining `mecPendingKick`; `runMec ()` now runs KIQ
+    queues first, then drains `mecPendingKick`, and skips any queue already
+    run in the same pass via a local `HashSet<int>`.
+  - Added `testNavi22MecSimultaneousFaultAndMapWptrFault` covering:
+    - MEC HQD (VMID 4) simultaneous IB packet fault + unmapped
+      `CP_HQD_PQ_RPTR_REPORT_ADDR` in both retry mode (IH1) and
+      `CRASH_ON_RETRY = 1` (IH0), plus remap + TLB invalidate recovery.
+    - `MAP_QUEUES` re-map and MMIO `CP_HQD_ACTIVE` re-activation with unmapped
+      `wptrAddr` verifying **exactly 1 IV** (`MORE_FAULTS = 0`, KIQ unfaulted),
+      both with `CRASH_ON_RETRY = 0` and `1`, `PollForce` recovery after
+      mapping `wptrAddr`, and buffered posted doorbell + unmapped `wptrAddr`.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |

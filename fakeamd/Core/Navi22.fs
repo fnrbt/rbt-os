@@ -1911,17 +1911,16 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let effectivePoll = if wptrAddr <> 0UL then wptrAddr else hqdMqdPollAddr q
                 q.WptrPollAddr <- effectivePoll
                 q.LastPolledWptr <- 0UL
-                q.PollForce <- false
                 q.IbStack <- []
                 q.Blocked <- false
                 q.Faulted <- false
                 let mutable posted = 0UL
                 if hqdPostedDoorbells.Remove(doorbell, &posted) then
+                    q.PollForce <- false
                     setHqdWptr q posted
-                elif effectivePoll <> 0UL then
-                    if not (pollHqdWptr q true) then
-                        q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
                 else
+                    // Defer the initial poll to runHqdQueue so an unmapped wptrAddr faults once, not twice.
+                    q.PollForce <- effectivePoll <> 0UL
                     q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
                 mecPendingKick.Enqueue q
                 true
@@ -2629,13 +2628,21 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let runMec () =
         if enableMailboxStubs then
             let snapshot = hqdQueues.Values |> Seq.toArray
+            let ranThisPass = HashSet<int>()
+            // Run KIQ queues first and deduplicate via ranThisPass so a queue mapped by
+            // this KIQ batch runs once instead of once in the snapshot loop and again on dequeue.
             for q in snapshot do
-                if hqdActive q then runHqdQueue q
+                if hqdActive q && isKiq q then
+                    runHqdQueue q
             let mutable guard = 0
             while mecPendingKick.Count > 0 && guard < 64 do
                 guard <- guard + 1
                 let q = mecPendingKick.Dequeue()
-                if hqdActive q then runHqdQueue q
+                if hqdActive q && ranThisPass.Add(hqdKey q.Me q.Pipe q.Queue) then
+                    runHqdQueue q
+            for q in snapshot do
+                if hqdActive q && not (isKiq q) && ranThisPass.Add(hqdKey q.Me q.Pipe q.Queue) then
+                    runHqdQueue q
             if hqdPostedDoorbells.Count > 0 && not (kiqPending ()) then
                 for KeyValue(index, value) in hqdPostedDoorbells do
                     report ($"unrouted MEC doorbell dword 0x{index:x} <- 0x{value:x}")
@@ -3070,12 +3077,9 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     q.Rptr <- uint64 q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_RPTR]
                     q.WptrPollAddr <- hqdMqdPollAddr q
                     q.LastPolledWptr <- 0UL
-                    q.PollForce <- false
-                    if q.WptrPollAddr <> 0UL then
-                        if not (pollHqdWptr q true) then
-                            q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
-                    else
-                        q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
+                    // Defer the initial poll to runHqdQueue so an unmapped poll address faults once, not twice.
+                    q.PollForce <- q.WptrPollAddr <> 0UL
+                    q.Wptr <- mcPair q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_LO] q.Hqd.[hqdIdx Navi22Regs.CP_HQD_PQ_WPTR_HI]
                     q.AtomicReturn <- 0UL
                     q.IbStack <- []
                     q.Blocked <- false
