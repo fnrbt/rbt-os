@@ -603,34 +603,33 @@ let private desktopRun (args: HomeArgs) =
                       putS "[DESKTOP-HOME] auto-open app-store\n"
                       launchOne storeIdx
                   else None
-              elif args.PendingLaunchRing <> 0 then
-                  let reqIdx = ringTryRead args.PendingLaunchRing
+              else
+                  let reqIdx = if args.PendingLaunchRing <> 0 then ringTryRead args.PendingLaunchRing else -1
                   if reqIdx >= 0 && reqIdx < items.Length then
                       putS "[DESKTOP-HOME] dynamic launch "; putS items.[reqIdx].Id; nl ()
                       launchOne reqIdx
-                  else None
-              else
-                  match hvWaylandBridgeTryPopOpen (hvWaylandBridgeGetActive ()) with
-                  | Some (wlW, wlH, wlTitle) ->
-                      let safeW = min (max 64 wlW) HvVmm.wlBridgeMaxW
-                      let safeH = min (max 64 wlH) HvVmm.wlBridgeMaxH
-                      let struct (clientPort, serverPort) = gpuWirePort true false false wlTitle 720 12 true
-                      if not (gpuPortAvailable clientPort) then None
-                      else
-                          let pid =
-                              spawnWithWiring "wayland-window" 0 (heapSize 8388608L<bytes>) 65536L<bytes>
-                                  (fun child ->
-                                      let moved = gpuMovePort clientPort child
-                                      if gpuPortAvailable moved then Some (moved, safeW, safeH) else None)
-                                  waylandWindowProc endpointAbort
-                          if int64 pid <> 0L then
-                              putS "[DESKTOP-HOME] attached real Wayland window title="; putS wlTitle; putS " "; putd safeW; putS "x"; putd safeH; nl ()
-                              Some serverPort
+                  else
+                      match hvWaylandBridgeTryPopOpen (hvWaylandBridgeGetActive ()) with
+                      | Some (wlW, wlH, wlTitle) ->
+                          let safeW = min (max 64 wlW) HvVmm.wlBridgeMaxW
+                          let safeH = min (max 64 wlH) HvVmm.wlBridgeMaxH
+                          let struct (clientPort, serverPort) = gpuWirePort true false false wlTitle 720 12 true
+                          if not (gpuPortAvailable clientPort) then None
                           else
-                              gpuClosePort clientPort
-                              gpuCloseServerPorts [| serverPort |]
-                              None
-                  | None -> None }
+                              let pid =
+                                  spawnWithWiring "wayland-window" 0 (heapSize 8388608L<bytes>) 65536L<bytes>
+                                      (fun child ->
+                                          let moved = gpuMovePort clientPort child
+                                          if gpuPortAvailable moved then Some (moved, safeW, safeH) else None)
+                                      waylandWindowProc endpointAbort
+                              if int64 pid <> 0L then
+                                  putS "[DESKTOP-HOME] attached real Wayland window title="; putS wlTitle; putS " "; putd safeW; putS "x"; putd safeH; nl ()
+                                  Some serverPort
+                              else
+                                  gpuClosePort clientPort
+                                  gpuCloseServerPorts [| serverPort |]
+                                  None
+                      | None -> None }
     putS "[DESKTOP-HOME] ready\n"
     gpuHostedDesktop args.Display args.Width args.Height false uiFonts args.ThemeName panel
     AppManager.closeClient args.AppMgr
