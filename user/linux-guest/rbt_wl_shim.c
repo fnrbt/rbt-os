@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1125,6 +1126,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (!once) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_IGN;
+        sa.sa_flags = SA_NOCLDWAIT;
+        (void)sigaction(SIGCHLD, &sa, NULL);
+    }
+
     for (;;) {
         int client_fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
         int host_fd;
@@ -1141,6 +1150,20 @@ int main(int argc, char **argv) {
             return 1;
         }
 
+        if (!once) {
+            pid_t pid = fork();
+            if (pid < 0) {
+                fprintf(stderr, "rbt_wl_shim: fork failed: %s\n", strerror(errno));
+                close(client_fd);
+                continue;
+            }
+            if (pid > 0) {
+                close(client_fd);
+                continue;
+            }
+            close(listen_fd);
+        }
+
         host_fd = host_unix ? rbt_wl_connect_host_unix(host_unix)
                             : rbt_wl_connect_host_vsock(vsock_cid, vsock_port);
         if (host_fd < 0) {
@@ -1152,7 +1175,7 @@ int main(int argc, char **argv) {
                 (void)unlink(listen_path);
                 return 1;
             }
-            continue;
+            _exit(1);
         }
 
         if (rbt_wl_conn_init(&conn, client_fd, host_fd) != 0) {
@@ -1163,7 +1186,7 @@ int main(int argc, char **argv) {
                 (void)unlink(listen_path);
                 return 1;
             }
-            continue;
+            _exit(1);
         }
 
         rc = rbt_wl_conn_run(&conn);
@@ -1175,6 +1198,7 @@ int main(int argc, char **argv) {
             (void)unlink(listen_path);
             return rc == 0 ? 0 : 1;
         }
+        _exit(rc == 0 ? 0 : 1);
     }
 }
 #endif /* RBT_NO_MAIN */

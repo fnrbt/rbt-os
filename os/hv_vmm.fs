@@ -2159,8 +2159,9 @@ type private HvVsockStreamOut =
 
 type private HvVsockService =
     { Store: LinuxCompartments.Store
-      Rwl1: HvVsock.Rwl1Session
-      mutable Wayland: HvWayland.WaylandServer
+      WlMarking: HvVsock.Rwl1Marking
+      WlRwl1s: HvVsock.Rwl1Session option[]
+      Waylands: HvWayland.WaylandServer option[]
       WaylandBridge: KPtr
       PortalDec: HvVsock.Rct1Decoder
       Portal: LinuxCompartments.PortalSession
@@ -2168,7 +2169,7 @@ type private HvVsockService =
       CoKernel: LinuxCompartments.CoKernelSession
       Bridge: KPtr
       OutBufs: HvVsockStreamOut[]
-      mutable LastRwl1Stream: int
+      mutable ActiveWlStream: int
       mutable LastPortalStream: int
       mutable LastCoKernelStream: int
       mutable CoKernelStream: int
@@ -2218,31 +2219,17 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
     | VfsScope.Ok grant ->
         // Seed a readable demo file inside the portal's scoped VfsScope grant.
         VfsScope.write grant "welcome.txt" (HvVsock.asciiToBytes "rbt-os portal VfsScope ready\n") |> ignore
-        let rwl1 =
-            HvVsock.createRwl1Session spec.Marking HvVsock.RWL1_DEFAULT_MAX_POOLS
-                (8UL * 1024UL * 1024UL) (24UL * 1024UL * 1024UL) true 262144
-        rwl1.OnCommit <- fun ev ->
-            putcLineAcquire ()
-            putS "[HV-VSOCK] rwl1 commit seq="; putd ev.CommitSeq
-            putS " label="; putS ev.Marking.Label
-            putS " ssd="; putd (if ev.Marking.ForceSsd then 1 else 0)
-            putS " pools="; putd ev.ActivePools
-            putS " poolBytes="; putd (int ev.TotalPoolBytes)
-            putS " commits="; putd ev.SurfaceCommits
-            nl ()
-            putcLineRelease ()
-        let wayland = HvWayland.createServer rwl1
-        // 0x0 lets xdg_toplevel clients (e.g. GTK4) choose their natural size.
-        wayland.DefaultWidth <- 0
-        wayland.DefaultHeight <- 0
+        let wlRwl1s = Array.zeroCreate<HvVsock.Rwl1Session option> HvVsock.maxStreams
+        let waylands = Array.zeroCreate<HvWayland.WaylandServer option> HvVsock.maxStreams
         let outBufs = Array.zeroCreate<HvVsockStreamOut> HvVsock.maxStreams
         for i = 0 to HvVsock.maxStreams - 1 do
             outBufs.[i] <- { Buf = Array.zeroCreate<byte> 0; Off = 0; Len = 0 }
         let compId = if spec.CompartmentId.Length > 0 then spec.CompartmentId else LinuxCompartments.CoKernelId
         Some
             { Store = store
-              Rwl1 = rwl1
-              Wayland = wayland
+              WlMarking = spec.Marking
+              WlRwl1s = wlRwl1s
+              Waylands = waylands
               WaylandBridge = spec.WaylandBridge
               PortalDec = HvVsock.createRct1Decoder 65536
               Portal = LinuxCompartments.createPortalSession (LinuxCompartments.createPortalVfsFromScope grant)
@@ -2250,7 +2237,7 @@ let private hvVsockCreateService (spec: HvVsockSpec) : HvVsockService option =
               CoKernel = LinuxCompartments.createCoKernelSession store compId
               Bridge = spec.CoKernelBridge
               OutBufs = outBufs
-              LastRwl1Stream = -1
+              ActiveWlStream = -1
               LastPortalStream = -1
               LastCoKernelStream = -1
               CoKernelStream = -1
@@ -2268,14 +2255,44 @@ let private hvVsockFailBridgeInFlight (svc: HvVsockService) (reasonJson: string)
         svc.BridgeInFlightSeq <- 0
         svc.BridgeInFlightStream <- -1
 
+let private hvVsockEnsureWaylandStream (svc: HvVsockService) (sid: int) : HvWayland.WaylandServer =
+    match svc.Waylands.[sid] with
+    | Some srv -> srv
+    | None ->
+        let rwl1 =
+            HvVsock.createRwl1Session svc.WlMarking HvVsock.RWL1_DEFAULT_MAX_POOLS
+                (8UL * 1024UL * 1024UL) (24UL * 1024UL * 1024UL) true 262144
+        rwl1.OnCommit <- fun ev ->
+            putcLineAcquire ()
+            putS "[HV-VSOCK] rwl1 commit seq="; putd ev.CommitSeq
+            putS " label="; putS ev.Marking.Label
+            putS " ssd="; putd (if ev.Marking.ForceSsd then 1 else 0)
+            putS " pools="; putd ev.ActivePools
+            putS " poolBytes="; putd (int ev.TotalPoolBytes)
+            putS " commits="; putd ev.SurfaceCommits
+            nl ()
+            putcLineRelease ()
+        let srv = HvWayland.createServer rwl1
+        // 0x0 lets xdg_toplevel clients (e.g. GTK4) choose their natural size.
+        srv.DefaultWidth <- 0
+        srv.DefaultHeight <- 0
+        svc.WlRwl1s.[sid] <- Some rwl1
+        svc.Waylands.[sid] <- Some srv
+        srv
+
+let private hvVsockResetWaylandStream (svc: HvVsockService) (sid: int) : unit =
+    svc.WlRwl1s.[sid] <- None
+    svc.Waylands.[sid] <- None
+    if svc.ActiveWlStream = sid then
+        hvWaylandBridgeResetWindow svc.WaylandBridge
+        svc.ActiveWlStream <- -1
+        svc.WlEntered <- false
+
 let private hvVsockResetWayland (svc: HvVsockService) : unit =
-    HvVsock.resetRwl1Session svc.Rwl1
-    let fresh = HvWayland.createServer svc.Rwl1
-    fresh.DefaultWidth <- 0
-    fresh.DefaultHeight <- 0
-    svc.Wayland <- fresh
+    for i = 0 to HvVsock.maxStreams - 1 do
+        hvVsockResetWaylandStream svc i
     hvWaylandBridgeResetWindow svc.WaylandBridge
-    svc.LastRwl1Stream <- -1
+    svc.ActiveWlStream <- -1
     svc.WlEntered <- false
 
 let private hvVsockFindWlObj (srv: HvWayland.WaylandServer) (kind: HvWayland.ObjKind) : uint32 =
@@ -2304,8 +2321,8 @@ let private hvVsockFindWlToplevel (srv: HvWayland.WaylandServer) : struct (uint3
         i <- i + 1
     struct (sid, tlid, gx, gy)
 
-let private hvVsockFlushWaylandOut (mux: HvVsock.VsockMux) (svc: HvVsockService) (sid: int) : unit =
-    let outFrames = HvWayland.drainOutFrames svc.Wayland
+let private hvVsockFlushWaylandOut (mux: HvVsock.VsockMux) (svc: HvVsockService) (srv: HvWayland.WaylandServer) (sid: int) : unit =
+    let outFrames = HvWayland.drainOutFrames srv
     if outFrames.Length > 0 then
         for fi = 0 to outFrames.Length - 1 do
             hvVsockQueueReply svc sid outFrames.[fi]
@@ -2318,59 +2335,62 @@ let private hvVsockFlushWaylandOut (mux: HvVsock.VsockMux) (svc: HvVsockService)
             putcLineRelease ()
 
 let private hvVsockPumpWaylandInput (mux: HvVsock.VsockMux) (svc: HvVsockService) (scalar: int) : unit =
-    let sid = svc.LastRwl1Stream
+    let sid = svc.ActiveWlStream
     if sid >= 0 && HvVsock.streamState mux sid = HvVsock.Connected then
-        let ptrId = hvVsockFindWlObj svc.Wayland HvWayland.ObjPointer
-        let kbdId = hvVsockFindWlObj svc.Wayland HvWayland.ObjKeyboard
-        let struct (surfId, tlId, geoX, geoY) = hvVsockFindWlToplevel svc.Wayland
-        let nextSerial () =
-            let s = svc.WlSerial
-            svc.WlSerial <- if s = 0xFFFFFFFFu then 1u else s + 1u
-            s
-        let t = svc.WlTimeMs
-        svc.WlTimeMs <- t + 16u
-        let tag = (scalar >>> 24) &&& 0xFF
-        if tag = 0x02 && ptrId <> 0u && surfId <> 0u then
-            let x = (scalar &&& 0xFFF) + geoX
-            let y = ((scalar >>> 12) &&& 0xFFF) + geoY
-            svc.WlPointerX <- x
-            svc.WlPointerY <- y
-            if not svc.WlEntered then
-                svc.WlEntered <- true
-                HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerEnter ptrId (nextSerial ()) surfId (x <<< 8) (y <<< 8)) |> ignore
-            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerMotion ptrId t (x <<< 8) (y <<< 8)) |> ignore
-            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerFrame ptrId) |> ignore
-            hvVsockFlushWaylandOut mux svc sid
-        elif tag = 0x03 && ptrId <> 0u && surfId <> 0u then
-            let code = uint32 (scalar &&& 0xFFFF)
-            let state = uint32 ((scalar >>> 16) &&& 3)
-            if not svc.WlEntered then
-                svc.WlEntered <- true
-                HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerEnter ptrId (nextSerial ()) surfId (svc.WlPointerX <<< 8) (svc.WlPointerY <<< 8)) |> ignore
-            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerButton ptrId (nextSerial ()) t code state) |> ignore
-            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerFrame ptrId) |> ignore
-            hvVsockFlushWaylandOut mux svc sid
-        elif tag = 0x04 && ptrId <> 0u && surfId <> 0u then
-            let dy = ((scalar &&& 0xFFF) <<< 20) >>> 20
-            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerAxis ptrId t 0u (dy <<< 8)) |> ignore
-            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodePointerFrame ptrId) |> ignore
-            hvVsockFlushWaylandOut mux svc sid
-        elif tag = 0x01 && kbdId <> 0u && surfId <> 0u then
-            let code = uint32 (scalar &&& 0xFFFF)
-            let state = uint32 ((scalar >>> 16) &&& 3)
-            HvWayland.queueKeyboardEvent svc.Wayland (HvWayland.encodeKeyboardKey kbdId (nextSerial ()) t code state) |> ignore
-            hvVsockFlushWaylandOut mux svc sid
-        elif tag = 0x05 && surfId <> 0u then
-            let focusIn = (scalar &&& 1) <> 0
-            if kbdId <> 0u then
-                if focusIn then
-                    HvWayland.queueKeyboardEvent svc.Wayland (HvWayland.encodeKeyboardEnter kbdId (nextSerial ()) surfId [||]) |> ignore
-                else
-                    HvWayland.queueKeyboardEvent svc.Wayland (HvWayland.encodeKeyboardLeave kbdId (nextSerial ()) surfId) |> ignore
-                hvVsockFlushWaylandOut mux svc sid
-        elif tag = 0x06 && tlId <> 0u then
-            HvWayland.queuePointerEvent svc.Wayland (HvWayland.encodeXdgToplevelClose tlId) |> ignore
-            hvVsockFlushWaylandOut mux svc sid
+        match svc.Waylands.[sid] with
+        | None -> ()
+        | Some srv ->
+            let ptrId = hvVsockFindWlObj srv HvWayland.ObjPointer
+            let kbdId = hvVsockFindWlObj srv HvWayland.ObjKeyboard
+            let struct (surfId, tlId, geoX, geoY) = hvVsockFindWlToplevel srv
+            let nextSerial () =
+                let s = svc.WlSerial
+                svc.WlSerial <- if s = 0xFFFFFFFFu then 1u else s + 1u
+                s
+            let t = svc.WlTimeMs
+            svc.WlTimeMs <- t + 16u
+            let tag = (scalar >>> 24) &&& 0xFF
+            if tag = 0x02 && ptrId <> 0u && surfId <> 0u then
+                let x = (scalar &&& 0xFFF) + geoX
+                let y = ((scalar >>> 12) &&& 0xFFF) + geoY
+                svc.WlPointerX <- x
+                svc.WlPointerY <- y
+                if not svc.WlEntered then
+                    svc.WlEntered <- true
+                    HvWayland.queuePointerEvent srv (HvWayland.encodePointerEnter ptrId (nextSerial ()) surfId (x <<< 8) (y <<< 8)) |> ignore
+                HvWayland.queuePointerEvent srv (HvWayland.encodePointerMotion ptrId t (x <<< 8) (y <<< 8)) |> ignore
+                HvWayland.queuePointerEvent srv (HvWayland.encodePointerFrame ptrId) |> ignore
+                hvVsockFlushWaylandOut mux svc srv sid
+            elif tag = 0x03 && ptrId <> 0u && surfId <> 0u then
+                let code = uint32 (scalar &&& 0xFFFF)
+                let state = uint32 ((scalar >>> 16) &&& 3)
+                if not svc.WlEntered then
+                    svc.WlEntered <- true
+                    HvWayland.queuePointerEvent srv (HvWayland.encodePointerEnter ptrId (nextSerial ()) surfId (svc.WlPointerX <<< 8) (svc.WlPointerY <<< 8)) |> ignore
+                HvWayland.queuePointerEvent srv (HvWayland.encodePointerButton ptrId (nextSerial ()) t code state) |> ignore
+                HvWayland.queuePointerEvent srv (HvWayland.encodePointerFrame ptrId) |> ignore
+                hvVsockFlushWaylandOut mux svc srv sid
+            elif tag = 0x04 && ptrId <> 0u && surfId <> 0u then
+                let dy = ((scalar &&& 0xFFF) <<< 20) >>> 20
+                HvWayland.queuePointerEvent srv (HvWayland.encodePointerAxis ptrId t 0u (dy <<< 8)) |> ignore
+                HvWayland.queuePointerEvent srv (HvWayland.encodePointerFrame ptrId) |> ignore
+                hvVsockFlushWaylandOut mux svc srv sid
+            elif tag = 0x01 && kbdId <> 0u && surfId <> 0u then
+                let code = uint32 (scalar &&& 0xFFFF)
+                let state = uint32 ((scalar >>> 16) &&& 3)
+                HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardKey kbdId (nextSerial ()) t code state) |> ignore
+                hvVsockFlushWaylandOut mux svc srv sid
+            elif tag = 0x05 && surfId <> 0u then
+                let focusIn = (scalar &&& 1) <> 0
+                if kbdId <> 0u then
+                    if focusIn then
+                        HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardEnter kbdId (nextSerial ()) surfId [||]) |> ignore
+                    else
+                        HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardLeave kbdId (nextSerial ()) surfId) |> ignore
+                    hvVsockFlushWaylandOut mux svc srv sid
+            elif tag = 0x06 && tlId <> 0u then
+                HvWayland.queuePointerEvent srv (HvWayland.encodeXdgToplevelClose tlId) |> ignore
+                hvVsockFlushWaylandOut mux svc srv sid
 
 let private hvVsockResetService (svc: HvVsockService) : unit =
     hvVsockFailBridgeInFlight svc "{\"ok\":false,\"error\":\"guest_agent_disconnected\"}"
@@ -2473,8 +2493,8 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                 st.Buf <- Array.zeroCreate<byte> 0
                 st.Off <- 0
                 st.Len <- 0
-            if svc.LastRwl1Stream = sid then
-                hvVsockResetWayland svc
+            if svc.Waylands.[sid].IsSome then
+                hvVsockResetWaylandStream svc sid
             if svc.LastPortalStream = sid then
                 HvVsock.resetRct1Decoder svc.PortalDec
                 svc.LastPortalStream <- -1
@@ -2495,31 +2515,34 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                 if got <= 0 then
                     draining <- false
                 elif port = HvVsock.VSOCK_PORT_WAYLAND then
-                    if svc.LastRwl1Stream <> sid then
-                        hvVsockResetWayland svc
-                        svc.LastRwl1Stream <- sid
-                    match HvWayland.feedRwl1Bytes svc.Wayland rxBuf 0 got with
+                    let srv = hvVsockEnsureWaylandStream svc sid
+                    match HvWayland.feedRwl1Bytes srv rxBuf 0 got with
                     | Ok () ->
-                        hvVsockFlushWaylandOut mux svc sid
-                        let commits = HvWayland.drainCommittedFrames svc.Wayland
+                        hvVsockFlushWaylandOut mux svc srv sid
+                        let commits = HvWayland.drainCommittedFrames srv
                         for ci = 0 to commits.Length - 1 do
                             let cf = commits.[ci]
+                            if svc.ActiveWlStream <> sid then
+                                svc.ActiveWlStream <- sid
+                                svc.WlEntered <- false
                             putcLineAcquire ()
                             putS "[HV-WAYLAND] commit surf="; putd (int cf.SurfaceId)
+                            putS " sid="; putd sid
                             putS " "; putd cf.Width; putS "x"; putd cf.Height
                             putS " title="; putS cf.Title
                             nl ()
                             putcLineRelease ()
                             hvWaylandBridgePublishFrame svc.WaylandBridge cf
-                        hvVsockFlushWaylandOut mux svc sid
+                        hvVsockFlushWaylandOut mux svc srv sid
                     | Error err ->
                         putcLineAcquire ()
                         putS "[HV-WAYLAND] err="; putS err
-                        putS " label="; putS svc.Rwl1.Marking.Label
+                        putS " sid="; putd sid
+                        putS " label="; putS svc.WlMarking.Label
                         nl ()
                         putcLineRelease ()
                         HvVsock.hostReset mux sid |> ignore
-                        hvVsockResetWayland svc
+                        hvVsockResetWaylandStream svc sid
                         draining <- false
                 elif port = HvVsock.VSOCK_PORT_PORTAL then
                     if svc.LastPortalStream <> sid then
