@@ -642,6 +642,7 @@ static int opcode_arity(uint8_t op) {
     case BEAM_OP_IS_LIST:
     case BEAM_OP_IS_NONEMPTY_LIST:
     case BEAM_OP_IS_TUPLE:
+    case BEAM_OP_IS_MAP:
     case BEAM_OP_MOVE:
     case BEAM_OP_PUT_TUPLE2:
     case BEAM_OP_SWAP:
@@ -671,6 +672,7 @@ static int opcode_arity(uint8_t op) {
     case BEAM_OP_CALL_FUN2:
     case BEAM_OP_BS_MATCH:
     case BEAM_OP_IS_FUNCTION2:
+    case BEAM_OP_GET_MAP_ELEMENTS:
         return 3;
 
     case BEAM_OP_BIF1:
@@ -682,6 +684,7 @@ static int opcode_arity(uint8_t op) {
     case BEAM_OP_GC_BIF1:
     case BEAM_OP_BS_START_MATCH2:
     case BEAM_OP_BS_SKIP_BITS2:
+    case BEAM_OP_PUT_MAP_ASSOC:
         return 5;
 
     case BEAM_OP_GC_BIF2:
@@ -953,6 +956,28 @@ static int etf_validate_term(const uint8_t *buf, size_t len, size_t *pos, uint32
         return BEAM_OK;
     }
 
+    case 116U: /* MAP_EXT */ {
+        if (len - *pos < 4U) {
+            return BEAM_ERR_TRUNCATED;
+        }
+        uint32_t ar = read_be32(buf + *pos);
+        *pos += 4U;
+        if (ar > BEAM_MAP_MAX_PAIRS) {
+            return BEAM_ERR_OVERFLOW;
+        }
+        for (uint32_t i = 0; i < ar; i++) {
+            int rc = etf_validate_term(buf, len, pos, depth + 1U);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+            rc = etf_validate_term(buf, len, pos, depth + 1U);
+            if (rc != BEAM_OK) {
+                return rc;
+            }
+        }
+        return BEAM_OK;
+    }
+
     default:
         return BEAM_ERR_UNSUPPORTED;
     }
@@ -1106,6 +1131,37 @@ static int skip_bs_create_list(const uint8_t *code, size_t code_len, size_t *pos
             return BEAM_ERR_BAD_OPERAND;
         }
         if (elem.tag == BEAM_TAG_Z && elem.z_subtag == BEAM_Z_LITERAL) {
+            if (elem.val < 0 || elem.val >= (int64_t)BEAM_MAX_LITERALS) {
+                return BEAM_ERR_BAD_OPERAND;
+            }
+            if ((int32_t)elem.val > *max_lit_idx) {
+                *max_lit_idx = (int32_t)elem.val;
+            }
+        }
+    }
+    return BEAM_OK;
+}
+
+static int skip_map_get_list(const uint8_t *code, size_t code_len, size_t *pos,
+                             int64_t count, int32_t *max_lit_idx) {
+    if (count < 0 || (count & 1) != 0 ||
+        (uint64_t)count > (BEAM_MAP_MAX_PAIRS * 2ULL)) {
+        return BEAM_ERR_BAD_OPERAND;
+    }
+    for (int64_t i = 0; i < count; i++) {
+        beam_operand_t elem;
+        int rc = beam_decode_operand(code, code_len, pos, &elem);
+        if (rc != BEAM_OK) {
+            return rc;
+        }
+        if (elem.tag == BEAM_TAG_Z && elem.z_subtag == BEAM_Z_LIST) {
+            return BEAM_ERR_BAD_OPERAND;
+        }
+        if ((i & 1) != 0) {
+            if (elem.tag != BEAM_TAG_X && elem.tag != BEAM_TAG_Y) {
+                return BEAM_ERR_BAD_OPERAND;
+            }
+        } else if (elem.tag == BEAM_TAG_Z && elem.z_subtag == BEAM_Z_LITERAL) {
             if (elem.val < 0 || elem.val >= (int64_t)BEAM_MAX_LITERALS) {
                 return BEAM_ERR_BAD_OPERAND;
             }
@@ -1306,6 +1362,45 @@ static int parse_code_chunk(const uint8_t *data, size_t len, beam_module_t *mod,
                 }
                 rc = skip_bs_create_list(mod->code, mod->code_len, &pos,
                                          operand.val, &max_lit_idx);
+                if (rc != BEAM_OK) {
+                    return rc;
+                }
+            } else if (op == BEAM_OP_PUT_MAP_ASSOC && a == 0) {
+                if (operand.tag != BEAM_TAG_F || operand.val < 0 ||
+                    (uint32_t)operand.val > lbl_count) {
+                    return BEAM_ERR_BAD_LABEL;
+                }
+            } else if (op == BEAM_OP_PUT_MAP_ASSOC && a == 2) {
+                if (operand.tag != BEAM_TAG_X && operand.tag != BEAM_TAG_Y) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+            } else if (op == BEAM_OP_PUT_MAP_ASSOC && a == 3) {
+                if (operand.tag != BEAM_TAG_U || operand.val < 0 ||
+                    operand.val > (int64_t)BEAM_NUM_X_REGS) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+            } else if (op == BEAM_OP_PUT_MAP_ASSOC && a == 4) {
+                if (operand.tag != BEAM_TAG_Z || operand.z_subtag != BEAM_Z_LIST ||
+                    operand.val < 0 || (operand.val & 1) != 0 ||
+                    (uint64_t)operand.val > (BEAM_MAP_MAX_PAIRS * 2ULL)) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                rc = skip_ext_list(mod->code, mod->code_len, &pos, operand.val,
+                                   &max_lit_idx, 0, 0, lbl_count);
+                if (rc != BEAM_OK) {
+                    return rc;
+                }
+            } else if (op == BEAM_OP_GET_MAP_ELEMENTS && a == 0) {
+                if (operand.tag != BEAM_TAG_F || operand.val < 0 ||
+                    (uint32_t)operand.val > lbl_count) {
+                    return BEAM_ERR_BAD_LABEL;
+                }
+            } else if (op == BEAM_OP_GET_MAP_ELEMENTS && a == 2) {
+                if (operand.tag != BEAM_TAG_Z || operand.z_subtag != BEAM_Z_LIST) {
+                    return BEAM_ERR_BAD_OPERAND;
+                }
+                rc = skip_map_get_list(mod->code, mod->code_len, &pos,
+                                       operand.val, &max_lit_idx);
                 if (rc != BEAM_OK) {
                     return rc;
                 }

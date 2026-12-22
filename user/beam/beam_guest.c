@@ -13,6 +13,7 @@ static beam_vm_t g_vm;
 
 typedef struct guest_cap_ctx {
     uint64_t pkg_cap;
+    uint64_t log_cap;
 } guest_cap_ctx_t;
 
 static void *guest_alloc_pages(void *ctx, size_t bytes) {
@@ -59,6 +60,50 @@ static int guest_pkg_open(void *ctx, uint64_t hi, uint64_t lo,
     return 0;
 }
 
+static int guest_errno_neg(void) {
+    int *ep = rbt_pal_errno();
+    int e = (ep != NULL) ? *ep : 0;
+    return (e > 0) ? -e : -BEAM_CAP_ERR_ACCES;
+}
+
+static int guest_pkg_read(void *ctx, int64_t handle, uint64_t offset,
+                          void *dst, size_t len, int64_t *out_read) {
+    guest_cap_ctx_t *c = (guest_cap_ctx_t *)ctx;
+    if (c == NULL || c->pkg_cap == 0ULL) {
+        return -BEAM_CAP_ERR_PERM;
+    }
+    int64_t n = rbt_pal_pkg_read_asset(handle, offset, dst, len);
+    if (n < 0) {
+        return guest_errno_neg();
+    }
+    *out_read = n;
+    return 0;
+}
+
+static int guest_pkg_close(void *ctx, int64_t handle) {
+    guest_cap_ctx_t *c = (guest_cap_ctx_t *)ctx;
+    if (c == NULL || c->pkg_cap == 0ULL) {
+        return -BEAM_CAP_ERR_PERM;
+    }
+    if (rbt_pal_pkg_close_asset(handle) != RBT_OK) {
+        return guest_errno_neg();
+    }
+    return 0;
+}
+
+static int guest_write_log(void *ctx, const void *buf, size_t len, int64_t *out_written) {
+    guest_cap_ctx_t *c = (guest_cap_ctx_t *)ctx;
+    if (c == NULL || c->log_cap == 0ULL) {
+        return -BEAM_CAP_ERR_PERM;
+    }
+    int64_t n = rbt_pal_write_log(c->log_cap, buf, len);
+    if (n < 0) {
+        return guest_errno_neg();
+    }
+    *out_written = n;
+    return 0;
+}
+
 static int check_ok_int(const beam_vm_t *vm, const beam_term_t *buf, uint32_t words,
                         beam_term_t res, int64_t expected) {
     uint32_t ar = 0;
@@ -99,9 +144,17 @@ void __attribute__((used)) beam_main(uint64_t pkg_cap) {
         rbt_pal_exit(1);
     }
 
-    guest_cap_ctx_t cctx = { pkg_cap };
+    guest_cap_ctx_t cctx = { pkg_cap, RBT_PAL_LOG_CAP_DEFAULT };
     beam_alloc_ops_t aops = { NULL, guest_alloc_pages, guest_free_pages };
-    beam_cap_ops_t cops = { &cctx, guest_clock_ns, guest_get_random, guest_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx,
+        guest_clock_ns,
+        guest_get_random,
+        guest_pkg_open,
+        guest_pkg_read,
+        guest_pkg_close,
+        guest_write_log
+    };
     beam_term_t reason = 0, res = 0, root = 0;
     beam_term_t buf[BEAM_MSG_MAX_WORDS];
     uint32_t mod_idx = 0;
@@ -261,6 +314,36 @@ void __attribute__((used)) beam_main(uint64_t pkg_cap) {
         g_vm.stats.heap_growths != 1U ||
         g_vm.stats.heap_shrinks != 1U) {
         rbt_pal_exit(31);
+    }
+    beam_vm_reset(&g_vm);
+
+    /* 11. Wave 5: Erlang maps (put_map_assoc, is_map, get_map_elements, GC survival) */
+    beam_vm_init(&g_vm, aops, cops);
+    if (beam_vm_load_module(&g_vm, g_beam_w5_maps, g_beam_w5_maps_len, &mod_idx) != BEAM_OK) {
+        rbt_pal_exit(32);
+    }
+    if (beam_vm_spawn(&g_vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) != BEAM_OK) {
+        rbt_pal_exit(33);
+    }
+    if (beam_vm_run(&g_vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) != BEAM_OK ||
+        reason != beam_make_atom(g_vm.a_normal) ||
+        !check_ok_int(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, 279)) {
+        rbt_pal_exit(34);
+    }
+    beam_vm_reset(&g_vm);
+
+    /* 12. Wave 5: streaming pkg_read/pkg_close & bounded log smoke check */
+    beam_vm_init(&g_vm, aops, cops);
+    if (beam_vm_load_module(&g_vm, g_beam_w5_caps, g_beam_w5_caps_len, &mod_idx) != BEAM_OK) {
+        rbt_pal_exit(35);
+    }
+    if (beam_vm_spawn(&g_vm, mod_idx, "smoke", 0U, NULL, NULL, 0U, &root) != BEAM_OK) {
+        rbt_pal_exit(36);
+    }
+    if (beam_vm_run(&g_vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) != BEAM_OK ||
+        reason != beam_make_atom(g_vm.a_normal) ||
+        !check_ok_atom(&g_vm, buf, BEAM_MSG_MAX_WORDS, res, "smoke_ok")) {
+        rbt_pal_exit(37);
     }
     beam_vm_reset(&g_vm);
 

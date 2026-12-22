@@ -9,7 +9,8 @@
  *   a word offset within the owning process's heap array — never a raw cross-
  *   process pointer.
  * - Explicit capability-only BIFs (rbt_cap:clock_ns/0, rbt_cap:random/1,
- *   rbt_cap:pkg_open/2, rbt_cap:pkg_open_bin/1). All ambient BIFs (os:cmd,
+ *   rbt_cap:pkg_open/2, rbt_cap:pkg_open_bin/1, rbt_cap:pkg_read/3,
+ *   rbt_cap:pkg_close/1, rbt_cap:log/1). All ambient BIFs (os:cmd,
  *   file:open, gen_tcp:connect, etc.) and unknown imports fail closed with
  *   exit reason `cap_denied`.
  */
@@ -80,6 +81,9 @@ typedef enum beam_err {
 #define BEAM_BS_CREATE_MAX_WORDS    (BEAM_BS_CREATE_MAX_SEGS * 6U)
 #define BEAM_BS_CREATE_MAX_BYTES    8192U
 #define BEAM_SELECT_MAX_PAIRS       32U
+#define BEAM_MAP_MAX_PAIRS          32U
+#define BEAM_CAP_READ_MAX_BYTES     256U
+#define BEAM_CAP_LOG_MAX_BYTES      256U
 #define BEAM_MAX_TRACE_DEPTH        3U
 
 #define BEAM_MAX_PROCS          16U
@@ -166,6 +170,9 @@ typedef enum beam_err {
 #define BEAM_OP_TRIM                136U
 #define BEAM_OP_GC_BIF3             152U
 #define BEAM_OP_IS_FUNCTION2        153U
+#define BEAM_OP_PUT_MAP_ASSOC       154U
+#define BEAM_OP_IS_MAP              156U
+#define BEAM_OP_GET_MAP_ELEMENTS    157U
 #define BEAM_OP_GET_HD              162U
 #define BEAM_OP_GET_TL              163U
 #define BEAM_OP_PUT_TUPLE2          164U
@@ -185,13 +192,14 @@ typedef enum beam_err {
 #define BEAM_BSF_EXACT              0x08U
 #define BEAM_BSF_NATIVE             0x10U
 
-/* Internal boxed heap header magic values for closures & binary match contexts.
+/* Internal boxed heap header magic values for closures, match contexts, and maps.
  * Stored inside word 0 of BEAM_TT_TUPLE-tagged heap allocations so 61-bit signed
  * integers remain completely intact and Cheney GC traces all captured terms.
  */
 #define BEAM_HDR_MAGIC_MASK         0xFFFFFFFF00000000ULL
 #define BEAM_HDR_FUN_MAGIC          0xBEEF000100000000ULL
 #define BEAM_HDR_MS_MAGIC           0xBEEF000200000000ULL
+#define BEAM_HDR_MAP_MAGIC          0xBEEF000300000000ULL
 
 static inline int beam_is_fun_hdr(uint64_t hdr) {
     return (hdr & BEAM_HDR_MAGIC_MASK) == BEAM_HDR_FUN_MAGIC;
@@ -201,8 +209,12 @@ static inline int beam_is_ms_hdr(uint64_t hdr) {
     return (hdr & BEAM_HDR_MAGIC_MASK) == BEAM_HDR_MS_MAGIC;
 }
 
+static inline int beam_is_map_hdr(uint64_t hdr) {
+    return (hdr & BEAM_HDR_MAGIC_MASK) == BEAM_HDR_MAP_MAGIC;
+}
+
 static inline int beam_is_special_hdr(uint64_t hdr) {
-    return beam_is_fun_hdr(hdr) || beam_is_ms_hdr(hdr);
+    return beam_is_fun_hdr(hdr) || beam_is_ms_hdr(hdr) || beam_is_map_hdr(hdr);
 }
 
 /* Compact-term operand tags (low 3 bits). */
@@ -473,12 +485,29 @@ typedef struct beam_monitor {
 /* Capability & allocator callbacks                                          */
 /* ========================================================================= */
 
+/* Positive PAL-compatible error numbers negated on capability callback failure. */
+#define BEAM_CAP_ERR_PERM           1
+#define BEAM_CAP_ERR_NOENT          2
+#define BEAM_CAP_ERR_AGAIN          11
+#define BEAM_CAP_ERR_NOMEM          12
+#define BEAM_CAP_ERR_ACCES          13
+#define BEAM_CAP_ERR_INVAL          22
+#define BEAM_CAP_ERR_NOSYS          38
+#define BEAM_CAP_ERR_REVOKED        130
+
 typedef struct beam_cap_ops {
     void *ctx;
     int (*clock_now_ns)(void *ctx, uint64_t *out_ns);
     int (*get_random)(void *ctx, void *buf, size_t len);
     int (*pkg_open_asset)(void *ctx, uint64_t hash_hi, uint64_t hash_lo,
                           int64_t *out_handle, uint64_t *out_size);
+    /* Return 0 on success (bytes read in *out_read), or negative -BEAM_CAP_ERR_*. */
+    int (*pkg_read_asset)(void *ctx, int64_t handle, uint64_t offset,
+                          void *dst, size_t len, int64_t *out_read);
+    /* Return 0 on success, or negative -BEAM_CAP_ERR_*. */
+    int (*pkg_close_asset)(void *ctx, int64_t handle);
+    /* Return 0 on success (bytes written in *out_written), or negative -BEAM_CAP_ERR_*. */
+    int (*write_log)(void *ctx, const void *buf, size_t len, int64_t *out_written);
 } beam_cap_ops_t;
 
 typedef struct beam_alloc_ops {
@@ -503,6 +532,9 @@ typedef struct beam_stats {
     uint64_t cap_random_calls;
     uint64_t cap_pkg_calls;
     uint64_t cap_pkg_bin_calls;
+    uint64_t cap_pkg_read_calls;
+    uint64_t cap_pkg_close_calls;
+    uint64_t cap_log_calls;
     uint64_t cap_denials;
     uint64_t gc_runs;
     uint64_t gc_words_reclaimed;
@@ -533,6 +565,7 @@ typedef struct beam_vm {
     uint32_t a_badarith;
     uint32_t a_badarity;
     uint32_t a_badfun;
+    uint32_t a_badmap;
     uint32_t a_badmatch;
     uint32_t a_if_clause;
     uint32_t a_case_clause;
@@ -554,6 +587,17 @@ typedef struct beam_vm {
     uint32_t a_random;
     uint32_t a_pkg_open;
     uint32_t a_pkg_open_bin;
+    uint32_t a_pkg_read;
+    uint32_t a_pkg_close;
+    uint32_t a_log;
+    uint32_t a_eacces;
+    uint32_t a_enoent;
+    uint32_t a_einval;
+    uint32_t a_enosys;
+    uint32_t a_enomem;
+    uint32_t a_eagain;
+    uint32_t a_revoked;
+    uint32_t a_too_large;
 
     /* Loaded modules. */
     uint32_t module_count;
@@ -658,6 +702,10 @@ int beam_buf_list_tl(const beam_term_t *buf, uint32_t buf_words,
                      beam_term_t t, beam_term_t *out_tl);
 int beam_buf_bin_bytes(const beam_term_t *buf, uint32_t buf_words,
                        beam_term_t t, const uint8_t **out_bytes, uint32_t *out_len);
+int beam_buf_map_size(const beam_term_t *buf, uint32_t buf_words,
+                      beam_term_t t, uint32_t *out_size);
+int beam_buf_map_get(const beam_term_t *buf, uint32_t buf_words,
+                     beam_term_t map, beam_term_t key, beam_term_t *out_val);
 
 #ifdef __cplusplus
 }

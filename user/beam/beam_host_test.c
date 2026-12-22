@@ -42,10 +42,15 @@ static void host_free_pages(void *ctx, void *ptr, size_t bytes) {
 
 typedef struct host_cap_ctx {
     int granted;
+    int revoked;
     uint64_t clock_ns;
     uint64_t expected_hi;
     uint64_t expected_lo;
     uint64_t asset_size;
+    const uint8_t *asset_data;
+    int64_t open_handle;
+    char log_buf[512];
+    size_t log_len;
 } host_cap_ctx_t;
 
 static int mock_clock_ns(void *ctx, uint64_t *out_ns) {
@@ -79,8 +84,68 @@ static int mock_pkg_open(void *ctx, uint64_t hi, uint64_t lo,
     if (hi != c->expected_hi || lo != c->expected_lo) {
         return -1;
     }
+    c->open_handle = 7;
     *out_handle = 7;
     *out_size = c->asset_size;
+    return 0;
+}
+
+static int mock_pkg_read(void *ctx, int64_t handle, uint64_t offset,
+                         void *dst, size_t len, int64_t *out_read) {
+    host_cap_ctx_t *c = (host_cap_ctx_t *)ctx;
+    if (c->revoked) {
+        return -BEAM_CAP_ERR_REVOKED;
+    }
+    if (!c->granted) {
+        return -BEAM_CAP_ERR_PERM;
+    }
+    if (handle != c->open_handle || c->open_handle <= 0) {
+        return -BEAM_CAP_ERR_NOENT;
+    }
+    if (offset >= c->asset_size) {
+        *out_read = 0;
+        return 0;
+    }
+    size_t avail = (size_t)(c->asset_size - offset);
+    size_t n = (len < avail) ? len : avail;
+    if (n > 0U && c->asset_data != NULL) {
+        memcpy(dst, c->asset_data + offset, n);
+    }
+    *out_read = (int64_t)n;
+    return 0;
+}
+
+static int mock_pkg_close(void *ctx, int64_t handle) {
+    host_cap_ctx_t *c = (host_cap_ctx_t *)ctx;
+    if (c->revoked) {
+        return -BEAM_CAP_ERR_REVOKED;
+    }
+    if (!c->granted) {
+        return -BEAM_CAP_ERR_PERM;
+    }
+    if (handle != c->open_handle || c->open_handle <= 0) {
+        return -BEAM_CAP_ERR_NOENT;
+    }
+    c->open_handle = 0;
+    return 0;
+}
+
+static int mock_write_log(void *ctx, const void *buf, size_t len, int64_t *out_written) {
+    host_cap_ctx_t *c = (host_cap_ctx_t *)ctx;
+    if (c->revoked) {
+        return -BEAM_CAP_ERR_REVOKED;
+    }
+    if (!c->granted) {
+        return -BEAM_CAP_ERR_PERM;
+    }
+    if (len > BEAM_CAP_LOG_MAX_BYTES) {
+        return -BEAM_CAP_ERR_INVAL;
+    }
+    if (c->log_len + len <= sizeof(c->log_buf)) {
+        memcpy(c->log_buf + c->log_len, buf, len);
+        c->log_len += len;
+    }
+    *out_written = (int64_t)len;
     return 0;
 }
 
@@ -343,7 +408,10 @@ static int test_ping_pong(const uint8_t *beam, size_t len) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = { 0 };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
 
     beam_vm_init(&vm, aops, cops);
@@ -377,7 +445,10 @@ static int test_selective_recv(const uint8_t *beam, size_t len) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = { 0 };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
 
     /* 1. Out-of-order self-send mailbox preservation */
@@ -419,7 +490,10 @@ static int test_supervision(const uint8_t *beam, size_t len) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = { 0 };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
 
     /* 1. Supervisor catches crash ('EXIT' + 'DOWN'), respawns v2, succeeds */
@@ -475,7 +549,10 @@ static int test_caps(const uint8_t *beam, size_t len) {
         .asset_size = 15ULL
     };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
 
     /* 1. Granted capabilities succeed; ambient BIFs (os:cmd, file:open, gen_tcp:connect) denied */
@@ -551,7 +628,10 @@ static int test_w2_features(const uint8_t *beam, size_t len) {
         .asset_size = 4096ULL
     };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
     beam_term_t buf[BEAM_MSG_MAX_WORDS];
@@ -641,7 +721,10 @@ static int test_gc_stress(const uint8_t *beam, size_t len) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = { 0 };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
     beam_term_t buf[BEAM_MSG_MAX_WORDS];
@@ -723,7 +806,10 @@ static int run_litt_mod(const uint8_t *beam, size_t len, const char *label) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = { 0 };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
     beam_term_t buf[BEAM_MSG_MAX_WORDS];
@@ -864,7 +950,10 @@ static int test_w3_features(const uint8_t *beam, size_t len) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = { 0 };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
     beam_term_t buf[BEAM_MSG_MAX_WORDS];
@@ -934,7 +1023,10 @@ static int test_w4_features(const uint8_t *beam, size_t len) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = { 0 };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
     beam_term_t buf[BEAM_MSG_MAX_WORDS];
@@ -995,7 +1087,10 @@ static int test_w4_arena_grow(const uint8_t *beam, size_t len) {
     host_alloc_ctx_t actx = { 0 };
     host_cap_ctx_t cctx = { 0 };
     beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
-    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
     static beam_vm_t vm;
     beam_term_t reason = 0, res = 0, root = 0;
     beam_term_t buf[BEAM_MSG_MAX_WORDS];
@@ -1086,6 +1181,303 @@ static int test_w4_arena_grow(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int test_w5_maps(const uint8_t *beam, size_t len) {
+    host_alloc_ctx_t actx = { 0 };
+    host_cap_ctx_t cctx = { 0 };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    /* 1. Positive maps test: put_map_assoc, is_map, get_map_elements, MAP_EXT, atomic fail, GC */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w5_maps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn w5_maps:main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run w5_maps:main");
+    CHECK(reason == beam_make_atom(vm.a_normal), "w5_maps:main normal exit");
+    CHECK(is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 279), "w5_maps:main returns {ok, 279}");
+    CHECK(vm.stats.gc_runs >= 2U, "w5_maps:main survived multiple GC cycles");
+    uint64_t gc_runs = vm.stats.gc_runs;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. badmap_put/0 crashes with {badmap, [{w5_maps, badmap_put, 0} | ...]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_maps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_put", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badmap_put");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badmap_put");
+    uint32_t rar = 0;
+    beam_term_t r_tag = 0, r_trace = 0, r_top = 0;
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "badmap") &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_trace) == BEAM_OK &&
+          beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_trace, &r_top) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, r_top, "w5_maps", "badmap_put", 0),
+          "badmap_put trace");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 3. badmap_get/0 crashes with {badmap, [{w5_maps, badmap_get, 0} | ...]} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_maps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_get", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badmap_get");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badmap_get");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "badmap") &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_trace) == BEAM_OK &&
+          beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_trace, &r_top) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, r_top, "w5_maps", "badmap_get", 0),
+          "badmap_get trace");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 4. badmap_fail/0 jumps to Fail label on non-map */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_maps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badmap_fail", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badmap_fail");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badmap_fail");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "caught"),
+          "badmap_fail returned {ok, caught}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 5. map_grow/0 survives dynamic arena growth (3p -> 4p) */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_maps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "map_grow", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn map_grow");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run map_grow");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 107) &&
+          vm.stats.heap_growths >= 1U && vm.stats.heap_shrinks == 1U,
+          "map_grow survived arena growth and shrank on exit");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 6. Negative test: put_map_assoc odd list rejected by IFF validator */
+    {
+        uint8_t *bad = (uint8_t *)malloc(len);
+        CHECK(bad != NULL, "alloc bad w5_maps copy");
+        memcpy(bad, beam, len);
+        /* Locate Code chunk payload and mutate the first put_map_assoc Z_LIST count (6 -> 5). */
+        size_t pos = 12U;
+        int patched = 0;
+        while (pos + 8U <= len) {
+            uint32_t clen = ((uint32_t)bad[pos + 4U] << 24) | ((uint32_t)bad[pos + 5U] << 16) |
+                            ((uint32_t)bad[pos + 6U] << 8)  | (uint32_t)bad[pos + 7U];
+            if (memcmp(bad + pos, "Code", 4U) == 0) {
+                size_t cstart = pos + 8U + 20U;
+                size_t cend = pos + 8U + clen;
+                for (size_t i = cstart; i + 7U < cend; i++) {
+                    if (bad[i] == BEAM_OP_PUT_MAP_ASSOC && bad[i + 6U] == 0x17U && bad[i + 7U] == 0x60U) {
+                        bad[i + 7U] = 0x50U; /* Z_LIST length 6 -> 5 (odd) */
+                        patched = 1;
+                        break;
+                    }
+                }
+                break;
+            }
+            pos += 8U + clen + ((4U - (clen & 3U)) & 3U);
+        }
+        CHECK(patched == 1, "located put_map_assoc Z_LIST for odd-length test");
+        static beam_module_t bad_mod;
+        CHECK(beam_iff_parse(bad, len, &bad_mod) == BEAM_ERR_BAD_OPERAND,
+              "odd put_map_assoc list rejected by beam_iff_parse");
+        free(bad);
+    }
+
+    /* 7. Buffer map helper API checks & tuple rejection */
+    beam_term_t m_buf[16];
+    uint32_t m_top = 0;
+    m_buf[m_top++] = BEAM_HDR_MAP_MAGIC | 1ULL;
+    m_buf[m_top++] = beam_make_int(1);
+    m_buf[m_top++] = beam_make_int(99);
+    beam_term_t m_term = beam_make_boxed(BEAM_TT_TUPLE, 0U);
+    uint32_t msz = 0U;
+    beam_term_t mv = 0;
+    CHECK(beam_buf_map_size(m_buf, m_top, m_term, &msz) == BEAM_OK && msz == 1U, "beam_buf_map_size");
+    CHECK(beam_buf_map_get(m_buf, m_top, m_term, beam_make_int(1), &mv) == BEAM_OK &&
+          beam_get_int(mv) == 99, "beam_buf_map_get hit");
+    CHECK(beam_buf_map_get(m_buf, m_top, m_term, beam_make_int(2), &mv) == BEAM_ERR_NO_FUNC,
+          "beam_buf_map_get miss");
+    CHECK(beam_buf_tuple_arity(m_buf, m_top, m_term, &msz) == BEAM_ERR_BAD_ARG,
+          "map rejected by beam_buf_tuple_arity");
+
+    printf("PASS: test_w5_maps (put_map_assoc, get_map_elements, is_map, MAP_EXT, badmap, GC=%llu, grow)\n",
+           (unsigned long long)gc_runs);
+    return 0;
+}
+
+static int is_error_atom_tuple(const beam_vm_t *vm, const beam_term_t *buf, uint32_t words,
+                               beam_term_t res, const char *atom_name) {
+    uint32_t ar = 0;
+    beam_term_t e0 = 0, e1 = 0;
+    if (beam_buf_tuple_arity(buf, words, res, &ar) != BEAM_OK || ar != 2U) {
+        return 0;
+    }
+    if (beam_buf_tuple_elem(buf, words, res, 0U, &e0) != BEAM_OK ||
+        beam_buf_tuple_elem(buf, words, res, 1U, &e1) != BEAM_OK) {
+        return 0;
+    }
+    return e0 == beam_make_atom(vm->a_error) && atom_eq_cstr(vm, e1, atom_name);
+}
+
+static int test_w5_caps(const uint8_t *beam, size_t len) {
+    static const uint8_t asset_bytes[] = "RBT-BEAM-W5-STREAM!";
+    host_alloc_ctx_t actx = { 0 };
+    host_cap_ctx_t cctx = {
+        .granted = 1,
+        .revoked = 0,
+        .clock_ns = 0ULL,
+        .expected_hi = 0x11223344ULL,
+        .expected_lo = 0x55667788ULL,
+        .asset_size = sizeof(asset_bytes) - 1U,
+        .asset_data = asset_bytes,
+        .open_handle = 0,
+        .log_len = 0U
+    };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {
+        &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+        mock_pkg_read, mock_pkg_close, mock_write_log
+    };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    /* 1. Streaming read, EOF, stale handle after close, binary & iodata log, bounds checks */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn w5_caps:main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run w5_caps:main");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "verified"),
+          "w5_caps:main returned {ok, verified}");
+    CHECK(vm.stats.cap_pkg_calls == 1U &&
+          vm.stats.cap_pkg_read_calls == 3U &&
+          vm.stats.cap_pkg_close_calls == 1U &&
+          vm.stats.cap_log_calls == 2U,
+          "w5_caps stats match");
+    CHECK(cctx.log_len == 13U && memcmp(cctx.log_buf, "hellobeam w5\n", 13U) == 0,
+          "captured log bytes match exact binary + iodata");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. smoke/0 passes */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "smoke", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn w5_caps:smoke");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run w5_caps:smoke");
+    CHECK(reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "smoke_ok"),
+          "w5_caps:smoke returned {ok, smoke_ok}");
+    beam_vm_reset(&vm);
+
+    /* 3. Revoked capabilities return {error, revoked} cleanly without crashing */
+    cctx.revoked = 1;
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "revoked_read", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn revoked_read");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_error_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "revoked") &&
+          vm.stats.cap_denials == 1U, "revoked pkg_read returns {error, revoked}");
+    beam_vm_reset(&vm);
+
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "revoked_close", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn revoked_close");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_error_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "revoked") &&
+          vm.stats.cap_denials == 1U, "revoked pkg_close returns {error, revoked}");
+    beam_vm_reset(&vm);
+
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "revoked_log", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn revoked_log");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_error_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "revoked") &&
+          vm.stats.cap_denials == 1U, "revoked log returns {error, revoked}");
+    beam_vm_reset(&vm);
+
+    /* 4. Missing callbacks (NULL) fail closed with {error, cap_denied} without crashing */
+    beam_cap_ops_t null_caps = { 0 };
+    beam_vm_init(&vm, aops, null_caps);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "revoked_read", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn null_read");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_error_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "cap_denied") &&
+          vm.stats.cap_denials == 1U, "missing pkg_read returns {error, cap_denied}");
+    beam_vm_reset(&vm);
+
+    beam_vm_init(&vm, aops, null_caps);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "revoked_close", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn null_close");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_error_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "cap_denied") &&
+          vm.stats.cap_denials == 1U, "missing pkg_close returns {error, cap_denied}");
+    beam_vm_reset(&vm);
+
+    beam_vm_init(&vm, aops, null_caps);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "revoked_log", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn null_log");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_error_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "cap_denied") &&
+          vm.stats.cap_denials == 1U, "missing log returns {error, cap_denied}");
+    beam_vm_reset(&vm);
+
+    /* 5. Type errors crash cleanly with badarg + MFA trace */
+    cctx.revoked = 0;
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badarg_read", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badarg_read");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badarg_read");
+    uint32_t rar = 0;
+    beam_term_t r_tag = 0, r_trace = 0, r_top = 0;
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "badarg") &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_trace) == BEAM_OK &&
+          beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_trace, &r_top) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, r_top, "w5_caps", "badarg_read", 0),
+          "badarg_read trace");
+    beam_vm_reset(&vm);
+
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w5_caps.beam");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "badarg_log", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn badarg_log");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK, "run badarg_log");
+    CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+          atom_eq_cstr(&vm, r_tag, "badarg") &&
+          beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_trace) == BEAM_OK &&
+          beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_trace, &r_top) == BEAM_OK &&
+          check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, r_top, "w5_caps", "badarg_log", 0),
+          "badarg_log trace");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    printf("PASS: test_w5_caps (pkg_read, pkg_close, stale=enoent, log binary/iodata, revoked, missing, badarg)\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -1095,6 +1487,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
+    size_t wm_len = 0, wc_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -1120,11 +1513,15 @@ int main(int argc, char **argv) {
     uint8_t *w4 = load_file(path, &w4_len);
     snprintf(path, sizeof(path), "%s/w4_arena_grow.beam", argv[1]);
     uint8_t *wg = load_file(path, &wg_len);
+    snprintf(path, sizeof(path), "%s/w5_maps.beam", argv[1]);
+    uint8_t *wm = load_file(path, &wm_len);
+    snprintf(path, sizeof(path), "%s/w5_caps.beam", argv[1]);
+    uint8_t *wc = load_file(path, &wc_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc);
         return 2;
     }
 
@@ -1140,6 +1537,8 @@ int main(int argc, char **argv) {
     (void)test_w3_features(w3, w3_len);
     (void)test_w4_features(w4, w4_len);
     (void)test_w4_arena_grow(wg, wg_len);
+    (void)test_w5_maps(wm, wm_len);
+    (void)test_w5_caps(wc, wc_len);
 
     free(pp);
     free(sr);
@@ -1153,6 +1552,8 @@ int main(int argc, char **argv) {
     free(w3);
     free(w4);
     free(wg);
+    free(wm);
+    free(wc);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
