@@ -811,6 +811,45 @@ and `--chip navi22` invocation cold:
       both with `CRASH_ON_RETRY = 0` and `1`, `PollForce` recovery after
       mapping `wptrAddr`, and buffered posted doorbell + unmapped `wptrAddr`.
 
+Wave 18 extends `fakeamd/Core/Sdma4.fs`, `fakeamd/Core/Gfx9.fs`,
+`fakeamd/Core/Navi22.fs`, `fakeamd/Tests/Program.fs` and `fakeamd/DERIVED.md`
+while keeping the default 3-arg `Navi22` constructor and `--chip navi22`
+invocation cold:
+- **`Sdma4.fetchRing` & `Gfx9.runQueue` `ReadBytes` fault propagation
+  (`fakeamd/Core/Sdma4.fs`, `fakeamd/Core/Gfx9.fs`)**:
+  - `Sdma4.fetchRing` now returns `uint32[] option`, short-circuits empty rings
+    (`avail = 0`), and checks both `firstOk` and wrapped `wrapOk`
+    `view.ReadBytes` return values. On failure it emits
+    `HWLINT sdma_ring_fault` (reporting the faulting address `baseA + rp` or
+    wrapped `baseA`) without advancing `rptr`, calling `writeRptr`, or
+    executing zero-filled/stale bytes; `Sdma4.run` latches `faulted <- true`
+    (exposed via `Faulted`, cleared on recovery/base write/`Reset()`) and
+    returns `Idle`.
+  - `Gfx9.runQueue` now checks both `firstOk` and wrapped `wrapOk`
+    `view.ReadBytes` return values. On failure it latches `q.Faulted <- true`
+    (exposed via `GfxFaulted` and `HqdFaulted(me, pipe, queue)`, cleared on
+    recovery/activation/unmap/base write/`Reset()`), emits
+    `HWLINT cp_ring_fault` keyed by queue name, leaves `q.Rptr` unchanged,
+    skips `reportRptr`, executes zero packets, and returns `Idle`.
+  - Added `testVegaRingFetchReadFaults` (both `raven` and `picasso`) covering
+    first-piece fault, recovery, wrapped second-piece fault (verifying the
+    valid first piece is not executed), HQD first-piece fault + doorbell
+    recovery, `HWLINT` emission, hub fault latch, busy status, and `Reset()`.
+- **4 MiB upper-bound parity in `Navi22.{sdmaRbSize,cpRbSizeDw}`
+  (`fakeamd/Core/Navi22.fs`)**:
+  - Clamped `Navi22.sdmaRbSize` to `[4..20]` (`[64 B, 4 MiB]`, returning `0UL`
+    outside range; parity with `Sdma4.rbSizeBytes`) and `Navi22.cpRbSizeDw` to
+    `[3..19]` (`[16 dw (64 B), 0x100000 dw (4 MiB)]`, returning `0UL` outside
+    range; parity with `Gfx9.sizeDwOf` and `maxHqdRingDw`). Updated
+    `SDMA0_STATUS_REG` reads (inst 0/1) to report idle when `size < 64UL`
+    (matching `Sdma4`).
+  - Audited all neighboring `readMcBytes`/`readMcBytesV` calls in `Navi22.fs`
+    (SDMA/CP/MEC ring fetches, `SDMA_OP_INDIRECT`, `PACKET3_INDIRECT_BUFFER`,
+    `MAP_QUEUES` MQD fetch, `DMA_DATA`, `SDMA` copy, and PSP ring/cmd reads);
+    all already check their bool return values.
+  - Added `testNavi22RbSizeBounds` covering invalid shifts, min valid, and
+    4 MiB max valid bounds for `SDMA0`, `SDMA1`, and `CP_RB0_CNTL`.
+
 ## Sources per block
 
 | Block | Source (Linux v7.0) |

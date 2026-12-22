@@ -27,6 +27,7 @@ type CpQueue(me: int, pipe: int, queue: int) =
     member val Wptr = 0UL with get, set          // dwords, monotonic (64-bit)
     member val WptrPollAddr = 0UL with get, set
     member val internal AtomicReturn = 0UL with get, set
+    member val Faulted = false with get, set
     member val Ibs : (uint32[] * int * int) list = [] with get, set
     member _.Name = if me = 0 then "gfx" else $"""comp_{me}.{pipe}.{queue}"""
     member _.RingId = ((queue &&& 7) <<< 4) ||| ((me &&& 3) <<< 2) ||| (pipe &&& 3)
@@ -150,6 +151,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
             let q = queueOf me pipe queue
             q.Rptr <- uint64 b.[Hqd.idx Gc.CP_HQD_PQ_RPTR]
             q.AtomicReturn <- 0UL
+            q.Faulted <- false
             q.WptrPollAddr <- wptrAddr
             let mutable posted = 0UL
             if postedDoorbells.Remove(doorbell, &posted) then setQueueWptr q posted
@@ -163,6 +165,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         setHqd q Gc.CP_HQD_PQ_RPTR (uint32 q.Rptr)
         setHqd q Gc.CP_HQD_PQ_WPTR_LO (uint32 q.Wptr)
         setHqd q Gc.CP_HQD_PQ_WPTR_HI (uint32 (q.Wptr >>> 32))
+        q.Faulted <- false
         q.Ibs <- []
         // the MQD gets the queue's state back (dw138 rptr, dw182/183 wptr)
         let mqd = mc (hqd q Gc.CP_MQD_BASE_ADDR) (hqd q Gc.CP_MQD_BASE_ADDR_HI)
@@ -484,26 +487,33 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     let baseA = baseOf q
                     let raw = Array.zeroCreate<byte> (avail * 4)
                     let first = min avail (int (size - rp))
-                    view.ReadBytes(baseA + rp * 4UL, raw, 0, first * 4) |> ignore
-                    if avail > first then view.ReadBytes(baseA, raw, first * 4, (avail - first) * 4) |> ignore
-                    let buf = Array.zeroCreate<uint32> avail
-                    Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
-                    let mutable p = 0
-                    let mutable result = Idle
-                    let mutable stop = false
-                    while not stop && p < avail do
-                        match exec q view buf p (avail - p) with
-                        | Ok k -> p <- p + k; packets <- packets + 1L
-                        | Wait -> result <- Waiting 2000L; stop <- true
-                        | Partial -> stop <- true
-                        | Ib (a, sz, v, len, _) ->
-                            p <- p + len
-                            q.Ibs <- [ (loadIb a sz v, 0, v) ]
-                            result <- runIbs q ibBudget
-                            stop <- result <> Idle
-                    q.Rptr <- (rp + uint64 (min p avail)) % size
-                    reportRptr q
-                    result
+                    let firstOk = view.ReadBytes(baseA + rp * 4UL, raw, 0, first * 4)
+                    let wrapOk = avail <= first || view.ReadBytes(baseA, raw, first * 4, (avail - first) * 4)
+                    if not firstOk || not wrapOk then
+                        let faultAddr = if not firstOk then baseA + rp * 4UL else baseA
+                        q.Faulted <- true
+                        ctx.Lint("cp_ring_fault", q.Name, $"CP {q.Name}: ring read fault at 0x{faultAddr:x}")
+                        Idle
+                    else
+                        q.Faulted <- false
+                        let buf = Array.zeroCreate<uint32> avail
+                        Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
+                        let mutable p = 0
+                        let mutable result = Idle
+                        let mutable stop = false
+                        while not stop && p < avail do
+                            match exec q view buf p (avail - p) with
+                            | Ok k -> p <- p + k; packets <- packets + 1L
+                            | Wait -> result <- Waiting 2000L; stop <- true
+                            | Partial -> stop <- true
+                            | Ib (a, sz, v, len, _) ->
+                                p <- p + len
+                                q.Ibs <- [ (loadIb a sz v, 0, v) ]
+                                result <- runIbs q ibBudget
+                                stop <- result <> Idle
+                        q.Rptr <- (rp + uint64 (min p avail)) % size
+                        reportRptr q
+                        result
 
     let run () =
         let mutable res = Idle
@@ -527,6 +537,11 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     member _.Firmware = [ PspFw.CP_ME, fwMe; PspFw.CP_PFP, fwPfp; PspFw.CP_CE, fwCe; PspFw.CP_MEC, fwMec; PspFw.RLC_G, fwRlc ]
     member _.Packets = packets
     member _.Eops = eops
+    member _.GfxFaulted = gfxQ.Faulted
+    member _.HqdFaulted(me: int, pipe: int, queue: int) =
+        match queues.TryGetValue(Hqd.key me pipe queue) with
+        | true, q -> q.Faulted
+        | _ -> false
     member _.ShMemConfig(vmid: int) = shMemConfig.[vmid]
     member _.ShMemBases(vmid: int) = shMemBases.[vmid]
 
@@ -556,6 +571,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         banks.Clear(); queues.Clear(); postedDoorbells.Clear()
         gfxQ.Rptr <- 0UL; gfxQ.Wptr <- 0UL; gfxQ.Ibs <- []
         gfxQ.AtomicReturn <- 0UL
+        gfxQ.Faulted <- false
         gfxPredicate <- true
         System.Array.Clear shMemConfig; System.Array.Clear shMemBases
         for f in [ fwMe; fwPfp; fwCe; fwMec; fwRlc ] do f.Clear()
@@ -621,7 +637,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
         r.OnWrite(Gc.CP_ME_CNTL, fun a v -> r.[a] <- v; runner.Kick())
         r.Plain(Gc.CP_MEC_CNTL, (1u <<< 28) ||| (1u <<< 30))
         r.OnWrite(Gc.CP_MEC_CNTL, fun a v -> r.[a] <- v; runner.Kick())
-        r.OnWrite(Gc.CP_RB0_BASE, fun a v -> r.[a] <- v; gfxQ.Rptr <- 0UL; gfxQ.Ibs <- []; gfxPredicate <- true)
+        r.OnWrite(Gc.CP_RB0_BASE, fun a v -> r.[a] <- v; gfxQ.Rptr <- 0UL; gfxQ.Ibs <- []; gfxQ.Faulted <- false; gfxPredicate <- true)
         r.OnRead(Gc.CP_RB0_RPTR, fun _ -> uint32 gfxQ.Rptr)
         r.OnWrite(Gc.CP_RB0_WPTR, fun a v ->
             r.[a] <- v
@@ -651,6 +667,7 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     q.Rptr <- uint64 b.[Hqd.idx Gc.CP_HQD_PQ_RPTR]
                     q.Wptr <- mc b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_LO] b.[Hqd.idx Gc.CP_HQD_PQ_WPTR_HI]
                     q.AtomicReturn <- 0UL
+                    q.Faulted <- false
                     q.Ibs <- []
                     ctx.Log($"""CP: HQD {q.Name} activated by MMIO, ring 0x{baseOf q:x} ({sizeDwOf q} dw) doorbell 0x{doorbellOf q:x}""")
                     runner.Kick()
