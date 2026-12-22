@@ -1471,7 +1471,7 @@ check "xhci.fs guards usbClsSetDequeue/ResetEp/EpReady/Stop/HubService on discon
     xhciTextW9.Contains("let action = xhciEpStopAction ep.epState disconnected") &&
     xhciTextW9.Contains("let next = xhciEpPostStopAction stopped ep.epState (stopped = XHCI_CC_GONE || xhciDisconnected hc)") &&
     xhciTextW9.Contains("usbClsDone m (xhciEpCmdStatus cc gone)") &&
-    xhciTextW9.Contains("if xhciDisconnected hc then dev.failed <- 1"))
+    xhciTextW9.Contains("if xhciDisconnected hc then\n                        kWrDeadline state sampleOffset deadlineNever\n                        dev.failed <- 1"))
 
 let xhciRecText = File.ReadAllText(Path.Combine(repoRoot, "os/xhci_recovery.fs")).Replace("\r\n", "\n")
 check "xhci_recovery.fs guards READ CAPACITY against all-ones disconnect" (
@@ -3481,6 +3481,251 @@ check "w23 sim: usbHubScanPort active-debounce exit fails hub slot on disconnect
     r1 = XHCI_CC_GONE && f1.Value &&
     r2 = CC_SUCCESS && not f2.Value &&
     r3 = XHCI_CC_GONE && f3.Value)
+
+// ---- Wave 24: harden timeout cleanup, SET_INTERFACE restore, hub re-arm, and class bind on disconnect ----
+check "w24 source sync: xhciControlXfer guards EP0 ring validity and post-dequeue disconnect" (
+    containsBlock "os/xhci.fs" """                let idx = slot * 32 + dci
+                let ring = xhciTrGet hc idx 0 * 1<dmabuf>
+                if not (dmaBufValid ring) then
+                    xhciFailSlot hc slot
+                    if xhciDisconnected hc then
+                        putS "[XHCI] controller disconnected during control dequeue update\n"
+                        XHCI_CC_GONE
+                    else cc
+                else
+                    let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc idx 1)
+                    let reset = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc idx 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE ((slot <<< 24) ||| (dci <<< 16))
+                    if reset <> CC_SUCCESS then
+                        if reset = XHCI_CC_GONE || xhciDisconnected hc then
+                            xhciFailSlot hc slot
+                            putS "[XHCI] controller disconnected during control dequeue update\n"
+                            XHCI_CC_GONE
+                        else
+                            kernelPanic "xhci: control dequeue update failed"
+                            cc
+                    elif xhciDisconnected hc then
+                        xhciFailSlot hc slot
+                        putS "[XHCI] controller disconnected during control dequeue update\n"
+                        XHCI_CC_GONE
+                    else
+                        putS "[XHCI] timed-out control endpoint stopped\n"
+                        cc""")
+
+check "w24 source sync: usbClsServe propagates XHCI_CC_GONE from SET_INTERFACE restore" (
+    containsBlock "os/xhci.fs" "                    let restored = usbClsConfigure hc slot ifnum previous\n                    if restored = XHCI_CC_GONE then cc2 <- XHCI_CC_GONE\n                    elif restored <> CC_SUCCESS then\n                        putS \"[USB] failed to restore interface after SET_INTERFACE error\\n\"")
+
+check "w24 source sync: usbHubService re-checks disconnect before arming and guards ring validity" (
+    containsBlock "os/xhci.fs" """                if xhciDisconnected hc then gone <- true
+                kWrDeadline state sampleOffset (if gone then deadlineNever else earliestHubSample)
+                if gone then dev.failed <- 1
+                elif initPending || changed then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
+                elif event <> 0 then
+                    if xhciDisconnected hc then
+                        kWrDeadline state sampleOffset deadlineNever
+                        dev.failed <- 1""" &&
+    containsBlock "os/xhci.fs" """                            let mutable ready = ep.epState = 1 && dmaBufValid ring
+                            if ep.epState = 2 && dmaBufValid ring then
+                                let resetCc = xhciCommand hc 0 0 0 TRB_RESET_EP flags
+                                if resetCc = XHCI_CC_GONE then gone <- true
+                                elif resetCc = CC_SUCCESS then
+                                    let deq = ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
+                                    let deqCc = xhciCommand hc (dmaLo32 deq ||| xhciTrGet hc key 2) (dmaHi32 deq) 0 TRB_SET_TR_DEQUEUE flags
+                                    if deqCc = XHCI_CC_GONE then gone <- true
+                                    else ready <- deqCc = CC_SUCCESS && not (xhciDisconnected hc)
+                            if ready && not gone then usbHubArm hc slot dci bitmap (dev.hubPorts / 8 + 1)
+                            else
+                                kWrDeadline state sampleOffset deadlineNever
+                                dev.failed <- 1""")
+
+check "w24 source sync: usbMscBulk guards epCtx null and re-checks disconnect on timeout exits" (
+    containsBlock "os/xhci.fs" """        else
+            let epCtx = usbClsEpContext hc slot dci
+            if kIsNull epCtx then
+                xhciFailSlot hc slot
+                if xhciDisconnected hc then
+                    putS "[XHCI] controller disconnected during storage timeout cleanup\n"
+                    XHCI_CC_GONE
+                else cc
+            else
+                let ep = kStruct<XhciEpCtx> epCtx
+                if ep.epState = 1 then
+                    let stopped = xhciCommand hc 0 0 0 TRB_STOP_EP ((slot <<< 24) ||| (dci <<< 16))
+                    if stopped = XHCI_CC_GONE then
+                        xhciFailSlot hc slot
+                        putS "[XHCI] controller disconnected during storage stop\n"
+                        XHCI_CC_GONE
+                    elif stopped <> CC_SUCCESS && ep.epState = 1 then
+                        if xhciDisconnected hc then
+                            xhciFailSlot hc slot
+                            putS "[XHCI] controller disconnected during storage stop\n"
+                            XHCI_CC_GONE
+                        else
+                            kernelPanic "xhci: timed-out storage endpoint did not stop"
+                            cc
+                    elif xhciDisconnected hc then
+                        xhciFailSlot hc slot
+                        putS "[XHCI] controller disconnected during storage stop\n"
+                        XHCI_CC_GONE
+                    else cc
+                elif xhciDisconnected hc then
+                    xhciFailSlot hc slot
+                    putS "[XHCI] controller disconnected during storage timeout cleanup\n"
+                    XHCI_CC_GONE
+                else cc""")
+
+check "w24 source sync: usbClsBindSlot re-checks disconnect on configure success and before notice" (
+    containsBlock "os/xhci.fs" """            if cc = CC_SUCCESS && not (xhciDisconnected hc) then usbClsSet hc slot 7 1
+            else
+                if cc = CC_SUCCESS then xhciFailSlot hc slot
+                putS "[USB] class endpoint configuration failed slot="
+                putd slot
+                putS " cc="
+                putd (if cc = CC_SUCCESS then XHCI_CC_GONE else cc)
+                nl ()
+                usbClsRetire hc slot
+        if usbClsGet hc slot 7 = 1 && not (xhciDisconnected hc) && usbClsNotice hc slot 1 then usbClsSet hc slot 7 2""")
+
+check "w24 sim: xhciControlXfer timeout cleanup fails slot on invalid ring or post-dequeue disconnect" (
+    let simCtrlCleanup (slotFailed: bool ref) (ringValid: bool) (resetCc: int) (discAfter: bool) : int =
+        let cc = XHCI_CC_TIMEOUT
+        if not ringValid then
+            slotFailed.Value <- true
+            if discAfter then XHCI_CC_GONE else cc
+        elif resetCc <> CC_SUCCESS then
+            if resetCc = XHCI_CC_GONE || discAfter then
+                slotFailed.Value <- true
+                XHCI_CC_GONE
+            else cc
+        elif discAfter then
+            slotFailed.Value <- true
+            XHCI_CC_GONE
+        else cc
+    let f1 = ref false
+    let r1 = simCtrlCleanup f1 false CC_SUCCESS false
+    let f2 = ref false
+    let r2 = simCtrlCleanup f2 false CC_SUCCESS true
+    let f3 = ref false
+    let r3 = simCtrlCleanup f3 true CC_SUCCESS true
+    let f4 = ref false
+    let r4 = simCtrlCleanup f4 true CC_SUCCESS false
+    r1 = XHCI_CC_TIMEOUT && f1.Value &&
+    r2 = XHCI_CC_GONE && f2.Value &&
+    r3 = XHCI_CC_GONE && f3.Value &&
+    r4 = XHCI_CC_TIMEOUT && not f4.Value)
+
+check "w24 sim: usbClsServe SET_INTERFACE restore propagates XHCI_CC_GONE" (
+    let simRestore (origCc: int) (restoredCc: int) (discNow: bool) : int =
+        let mutable cc2 = origCc
+        if cc2 <> XHCI_CC_GONE && not discNow then
+            if restoredCc = XHCI_CC_GONE then cc2 <- XHCI_CC_GONE
+        xhciEpCmdStatus cc2 (cc2 = XHCI_CC_GONE || discNow)
+    simRestore 6 XHCI_CC_GONE false = USB_EGONE &&
+    simRestore 6 17 false = USB_ESTALL &&
+    simRestore 6 CC_SUCCESS false = USB_ESTALL &&
+    simRestore 6 CC_SUCCESS true = USB_EGONE)
+
+check "w24 sim: usbHubService fails hub and clears deadline on disconnect before arm or invalid ring" (
+    let simHubTail (initOrChanged: bool) (event: int) (epState: int) (ringValid: bool) (resetCc: int) (deqCc: int) (discPreArm: bool) (discPostDeq: bool) =
+        let mutable gone = false
+        let mutable armed = false
+        let mutable failed = false
+        let mutable deadlineCleared = false
+        if discPreArm then gone <- true
+        if gone then
+            deadlineCleared <- true
+            failed <- true
+        elif initOrChanged then
+            armed <- true
+        elif event <> 0 then
+            let mutable ready = epState = 1 && ringValid
+            if epState = 2 && ringValid then
+                if resetCc = XHCI_CC_GONE then gone <- true
+                elif resetCc = CC_SUCCESS then
+                    if deqCc = XHCI_CC_GONE then gone <- true
+                    else ready <- deqCc = CC_SUCCESS && not discPostDeq
+            if ready && not gone then armed <- true
+            else
+                deadlineCleared <- true
+                failed <- true
+        struct (armed, failed, deadlineCleared)
+    // Pre-arm disconnect (e.g. 0-port hub) -> fails and clears deadline, does not arm
+    let s1 = simHubTail true 0 1 true CC_SUCCESS CC_SUCCESS true false
+    // Healthy init -> arms
+    let s2 = simHubTail true 0 1 true CC_SUCCESS CC_SUCCESS false false
+    // epState=1 with invalid ring -> does not arm, fails and clears deadline
+    let s3 = simHubTail false 5 1 false CC_SUCCESS CC_SUCCESS false false
+    // epState=2, deqCc=CC_SUCCESS, post-deq disconnect -> does not arm, fails and clears deadline
+    let s4 = simHubTail false 5 2 true CC_SUCCESS CC_SUCCESS false true
+    // epState=2, deqCc=CC_SUCCESS, healthy -> arms
+    let s5 = simHubTail false 5 2 true CC_SUCCESS CC_SUCCESS false false
+    s1 = struct (false, true, true) &&
+    s2 = struct (true, false, false) &&
+    s3 = struct (false, true, true) &&
+    s4 = struct (false, true, true) &&
+    s5 = struct (true, false, false))
+
+check "w24 sim: usbMscBulk timeout cleanup guards null epCtx and post-stop/non-running disconnect" (
+    let simMscCleanup (slotFailed: bool ref) (epCtxValid: bool) (epState: int) (stoppedCc: int) (discAfter: bool) : int =
+        let cc = XHCI_CC_TIMEOUT
+        if not epCtxValid then
+            slotFailed.Value <- true
+            if discAfter then XHCI_CC_GONE else cc
+        elif epState = 1 then
+            if stoppedCc = XHCI_CC_GONE then
+                slotFailed.Value <- true
+                XHCI_CC_GONE
+            elif stoppedCc <> CC_SUCCESS then
+                if discAfter then
+                    slotFailed.Value <- true
+                    XHCI_CC_GONE
+                else -999 // panic sentinel
+            elif discAfter then
+                slotFailed.Value <- true
+                XHCI_CC_GONE
+            else cc
+        elif discAfter then
+            slotFailed.Value <- true
+            XHCI_CC_GONE
+        else cc
+    let f1 = ref false
+    let r1 = simMscCleanup f1 false 1 CC_SUCCESS false
+    let f2 = ref false
+    let r2 = simMscCleanup f2 false 1 CC_SUCCESS true
+    let f3 = ref false
+    let r3 = simMscCleanup f3 true 1 CC_SUCCESS true
+    let f4 = ref false
+    let r4 = simMscCleanup f4 true 1 CC_SUCCESS false
+    let f5 = ref false
+    let r5 = simMscCleanup f5 true 2 CC_SUCCESS true
+    let f6 = ref false
+    let r6 = simMscCleanup f6 true 2 CC_SUCCESS false
+    r1 = XHCI_CC_TIMEOUT && f1.Value &&
+    r2 = XHCI_CC_GONE && f2.Value &&
+    r3 = XHCI_CC_GONE && f3.Value &&
+    r4 = XHCI_CC_TIMEOUT && not f4.Value &&
+    r5 = XHCI_CC_GONE && f5.Value &&
+    r6 = XHCI_CC_TIMEOUT && not f6.Value)
+
+check "w24 sim: usbClsBindSlot fails closed on post-configure disconnect and skips notice" (
+    let simBind (state0: int) (cfgCc: int) (discAfterCfg: bool) (discBeforeNotice: bool) =
+        let mutable st = state0
+        let mutable failed = false
+        let mutable retired = false
+        let mutable noticed = false
+        if st = 0 then
+            if cfgCc = CC_SUCCESS && not discAfterCfg then st <- 1
+            else
+                if cfgCc = CC_SUCCESS then failed <- true
+                retired <- true
+        if st = 1 && not discBeforeNotice then
+            noticed <- true
+            st <- 2
+        struct (st, failed, retired, noticed)
+    simBind 0 CC_SUCCESS true false = struct (0, true, true, false) &&
+    simBind 0 CC_SUCCESS false true = struct (1, false, false, false) &&
+    simBind 0 CC_SUCCESS false false = struct (2, false, false, true) &&
+    simBind 1 CC_SUCCESS false true = struct (1, false, false, false) &&
+    simBind 1 CC_SUCCESS false false = struct (2, false, false, true))
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
