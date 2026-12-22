@@ -181,7 +181,7 @@ checkEq "sync delete_id value" syncCbId (rdU32 sPay1 8)
 let regId = 2u
 expectOk "get_registry" (sendWire srv (mkMsg WL_DISPLAY_ID WL_DISPLAY_OP_GET_REGISTRY (mkU32Args [| regId |])))
 let globals = decodeAllOutEvents srv
-checkEq "7 globals advertised" 7 globals.Length
+checkEq "8 globals advertised" 8 globals.Length
 let checkGlobal idx expectedName expectedIface expectedVer =
     let (oid, op, pay) = globals.[idx]
     checkEq (sprintf "global[%d] obj" idx) regId oid
@@ -200,6 +200,7 @@ checkGlobal 3 GLOBAL_XDG_WM_BASE "xdg_wm_base" 3u
 checkGlobal 4 GLOBAL_SEAT "wl_seat" 5u
 checkGlobal 5 GLOBAL_OUTPUT "wl_output" 2u
 checkGlobal 6 GLOBAL_DATA_DEVICE_MANAGER "wl_data_device_manager" 3u
+checkGlobal 7 GLOBAL_XDG_DECORATION_MANAGER "zxdg_decoration_manager_v1" 1u
 
 // 2c. Bind all 6 globals
 let compId = 3u
@@ -483,6 +484,153 @@ checkEq "queued kbd key" (kbdId, WL_KEYBOARD_EV_KEY) (let o, p, _ = inputEvs.[1]
 let closeEv = encodeXdgToplevelClose toplevelId
 checkEq "toplevel close len" 8 closeEv.Length
 checkEq "toplevel close op" XDG_TOPLEVEL_EV_CLOSE (uint16 (rdU32 closeEv 4 &&& 0xFFFFu))
+
+// ============================================================================
+// 2o. zxdg_decoration_manager_v1 (SSD enforcement)
+// ============================================================================
+
+let decoMgrId = 70u
+let decoId = 71u
+expectOk "bind zxdg_decoration_manager_v1" (sendWire srv (mkBindMsg regId GLOBAL_XDG_DECORATION_MANAGER "zxdg_decoration_manager_v1" 1u decoMgrId))
+checkEq "bind deco manager silent" 0 (drainOutFrames srv).Length
+
+expectOk "get_toplevel_decoration" (sendWire srv (mkMsg decoMgrId ZXDG_DECORATION_MANAGER_OP_GET_TOPLEVEL_DECORATION (mkU32Args [| decoId; toplevelId |])))
+let decoInitEvs = decodeAllOutEvents srv
+checkEq "get_toplevel_decoration emits 1 configure" 1 decoInitEvs.Length
+checkEq "deco init configure" (decoId, ZXDG_TOPLEVEL_DECORATION_EV_CONFIGURE, ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE) (let o, p, d = decoInitEvs.[0] in o, p, rdU32 d 8)
+
+expectOk "deco set_mode CLIENT_SIDE" (sendWire srv (mkMsg decoId ZXDG_TOPLEVEL_DECORATION_OP_SET_MODE (mkU32Args [| ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE |])))
+let decoCsEvs = decodeAllOutEvents srv
+checkEq "set_mode CLIENT_SIDE emits 1 configure" 1 decoCsEvs.Length
+checkEq "set_mode CLIENT_SIDE enforced SERVER_SIDE" (decoId, ZXDG_TOPLEVEL_DECORATION_EV_CONFIGURE, ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE) (let o, p, d = decoCsEvs.[0] in o, p, rdU32 d 8)
+
+expectOk "deco set_mode SERVER_SIDE" (sendWire srv (mkMsg decoId ZXDG_TOPLEVEL_DECORATION_OP_SET_MODE (mkU32Args [| ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE |])))
+let decoSsEvs = decodeAllOutEvents srv
+checkEq "set_mode SERVER_SIDE emits 1 configure" 1 decoSsEvs.Length
+checkEq "set_mode SERVER_SIDE mode" ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE (let _, _, d = decoSsEvs.[0] in rdU32 d 8)
+
+expectOk "deco unset_mode" (sendWire srv (mkMsg decoId ZXDG_TOPLEVEL_DECORATION_OP_UNSET_MODE [||]))
+let decoUnsetEvs = decodeAllOutEvents srv
+checkEq "unset_mode emits 1 configure" 1 decoUnsetEvs.Length
+checkEq "unset_mode enforced SERVER_SIDE" (decoId, ZXDG_TOPLEVEL_DECORATION_EV_CONFIGURE, ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE) (let o, p, d = decoUnsetEvs.[0] in o, p, rdU32 d 8)
+
+expectOk "deco destroy" (sendWire srv (mkMsg decoId ZXDG_TOPLEVEL_DECORATION_OP_DESTROY [||]))
+let decoDelEvs = decodeAllOutEvents srv
+checkEq "deco destroy emits delete_id" 1 decoDelEvs.Length
+checkEq "deco destroy delete_id value" (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, decoId) (let o, p, d = decoDelEvs.[0] in o, p, rdU32 d 8)
+
+// Invalid decoration requests (fail-closed)
+expectErr "deco bad toplevel unknown" (sendWire srv (mkMsg decoMgrId ZXDG_DECORATION_MANAGER_OP_GET_TOPLEVEL_DECORATION (mkU32Args [| 72u; 999u |])))
+drainOutFrames srv |> ignore
+expectErr "deco bad toplevel wrong kind" (sendWire srv (mkMsg decoMgrId ZXDG_DECORATION_MANAGER_OP_GET_TOPLEVEL_DECORATION (mkU32Args [| 73u; surfId |])))
+drainOutFrames srv |> ignore
+expectOk "deco re-acquire" (sendWire srv (mkMsg decoMgrId ZXDG_DECORATION_MANAGER_OP_GET_TOPLEVEL_DECORATION (mkU32Args [| 74u; toplevelId |])))
+drainOutFrames srv |> ignore
+expectErr "deco set_mode invalid 99" (sendWire srv (mkMsg 74u ZXDG_TOPLEVEL_DECORATION_OP_SET_MODE (mkU32Args [| 99u |])))
+drainOutFrames srv |> ignore
+expectOk "deco destroy 74" (sendWire srv (mkMsg 74u ZXDG_TOPLEVEL_DECORATION_OP_DESTROY [||]))
+drainOutFrames srv |> ignore
+expectOk "decoMgr destroy" (sendWire srv (mkMsg decoMgrId ZXDG_DECORATION_MANAGER_OP_DESTROY [||]))
+let decoMgrDelEvs = decodeAllOutEvents srv
+checkEq "decoMgr destroy emits delete_id" (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, decoMgrId) (let o, p, d = decoMgrDelEvs.[0] in o, p, rdU32 d 8)
+
+// ============================================================================
+// 2p. xdg_positioner + xdg_popup lifecycle
+// ============================================================================
+
+let popupSurfId = 80u
+let popupXdgId = 81u
+let popupPosId = 82u
+let popupPos2Id = 83u
+let popupId = 84u
+
+expectOk "create popup wl_surface" (sendWire srv (mkMsg compId WL_COMPOSITOR_OP_CREATE_SURFACE (mkU32Args [| popupSurfId |])))
+expectOk "create popup xdg_surface" (sendWire srv (mkMsg wmBaseId XDG_WM_BASE_OP_GET_XDG_SURFACE (mkU32Args [| popupXdgId; popupSurfId |])))
+expectOk "create popup positioner" (sendWire srv (mkMsg wmBaseId XDG_WM_BASE_OP_CREATE_POSITIONER (mkU32Args [| popupPosId |])))
+expectOk "pos set_size" (sendWire srv (mkMsg popupPosId XDG_POSITIONER_OP_SET_SIZE (mkU32Args [| 200u; 150u |])))
+expectOk "pos set_anchor_rect" (sendWire srv (mkMsg popupPosId XDG_POSITIONER_OP_SET_ANCHOR_RECT (mkU32Args [| 10u; 20u; 40u; 30u |])))
+expectOk "pos set_anchor" (sendWire srv (mkMsg popupPosId XDG_POSITIONER_OP_SET_ANCHOR (mkU32Args [| 5u |])))
+expectOk "pos set_gravity" (sendWire srv (mkMsg popupPosId XDG_POSITIONER_OP_SET_GRAVITY (mkU32Args [| 8u |])))
+expectOk "pos set_constraint_adjustment" (sendWire srv (mkMsg popupPosId XDG_POSITIONER_OP_SET_CONSTRAINT_ADJUSTMENT (mkU32Args [| 3u |])))
+expectOk "pos set_offset" (sendWire srv (mkMsg popupPosId XDG_POSITIONER_OP_SET_OFFSET (mkU32Args [| 5u; 6u |])))
+
+expectOk "get_popup" (sendWire srv (mkMsg popupXdgId XDG_SURFACE_OP_GET_POPUP (mkU32Args [| popupId; xdgSurfId; popupPosId |])))
+let popCfgEvs = decodeAllOutEvents srv
+checkEq "get_popup emits popup.configure + xdg_surface.configure" 2 popCfgEvs.Length
+let (pcO, pcOp, pcD) = popCfgEvs.[0]
+checkEq "popup.configure hdr" (popupId, XDG_POPUP_EV_CONFIGURE) (pcO, pcOp)
+checkEq "popup.configure x" 15 (rdI32 pcD 8)
+checkEq "popup.configure y" 26 (rdI32 pcD 12)
+checkEq "popup.configure w" 200 (rdI32 pcD 16)
+checkEq "popup.configure h" 150 (rdI32 pcD 20)
+let (psO, psOp, psD) = popCfgEvs.[1]
+checkEq "popup xdg_surface.configure hdr" (popupXdgId, XDG_SURFACE_EV_CONFIGURE) (psO, psOp)
+let popSerial1 = rdU32 psD 8
+check "popSerial1 nonzero" (popSerial1 > 0u)
+
+// grab: valid seat succeeds, invalid seat / wrong kind fails closed
+expectOk "popup.grab valid seat" (sendWire srv (mkMsg popupId XDG_POPUP_OP_GRAB (mkU32Args [| seatId; 42u |])))
+expectErr "popup.grab unknown seat" (sendWire srv (mkMsg popupId XDG_POPUP_OP_GRAB (mkU32Args [| 999u; 43u |])))
+drainOutFrames srv |> ignore
+expectErr "popup.grab non-seat object" (sendWire srv (mkMsg popupId XDG_POPUP_OP_GRAB (mkU32Args [| surfId; 44u |])))
+drainOutFrames srv |> ignore
+
+// reposition with new positioner
+expectOk "create popup positioner 2" (sendWire srv (mkMsg wmBaseId XDG_WM_BASE_OP_CREATE_POSITIONER (mkU32Args [| popupPos2Id |])))
+expectOk "pos2 set_size" (sendWire srv (mkMsg popupPos2Id XDG_POSITIONER_OP_SET_SIZE (mkU32Args [| 320u; 180u |])))
+expectOk "pos2 set_anchor_rect" (sendWire srv (mkMsg popupPos2Id XDG_POSITIONER_OP_SET_ANCHOR_RECT (mkU32Args [| 50u; 60u; 10u; 10u |])))
+expectOk "pos2 set_offset" (sendWire srv (mkMsg popupPos2Id XDG_POSITIONER_OP_SET_OFFSET (mkU32Args [| uint32 (-10); 15u |])))
+expectOk "popup.reposition" (sendWire srv (mkMsg popupId XDG_POPUP_OP_REPOSITION (mkU32Args [| popupPos2Id; 777u |])))
+let repEvs = decodeAllOutEvents srv
+checkEq "reposition emits repositioned + popup.configure + xdg_surface.configure" 3 repEvs.Length
+let (rO, rOp, rD) = repEvs.[0]
+checkEq "popup.repositioned hdr" (popupId, XDG_POPUP_EV_REPOSITIONED) (rO, rOp)
+checkEq "popup.repositioned token" 777u (rdU32 rD 8)
+let (rcO, rcOp, rcD) = repEvs.[1]
+checkEq "reposition popup.configure hdr" (popupId, XDG_POPUP_EV_CONFIGURE) (rcO, rcOp)
+checkEq "reposition popup x" 40 (rdI32 rcD 8)
+checkEq "reposition popup y" 75 (rdI32 rcD 12)
+checkEq "reposition popup w" 320 (rdI32 rcD 16)
+checkEq "reposition popup h" 180 (rdI32 rcD 20)
+let (rsO, rsOp, rsD) = repEvs.[2]
+checkEq "reposition xdg_surface.configure hdr" (popupXdgId, XDG_SURFACE_EV_CONFIGURE) (rsO, rsOp)
+check "reposition serial > popSerial1" (rdU32 rsD 8 > popSerial1)
+
+// reposition with invalid positioner rejected
+expectErr "popup.reposition invalid pos" (sendWire srv (mkMsg popupId XDG_POPUP_OP_REPOSITION (mkU32Args [| 999u; 778u |])))
+drainOutFrames srv |> ignore
+
+// popup_done encoder check
+let pdEv = encodeXdgPopupDone popupId
+checkEq "popup_done len" 8 pdEv.Length
+checkEq "popup_done op" XDG_POPUP_EV_POPUP_DONE (uint16 (rdU32 pdEv 4 &&& 0xFFFFu))
+
+// destroy popup clears role and emits delete_id
+expectOk "popup.destroy" (sendWire srv (mkMsg popupId XDG_POPUP_OP_DESTROY [||]))
+let popDelEvs = decodeAllOutEvents srv
+checkEq "popup destroy emits delete_id" (WL_DISPLAY_ID, WL_DISPLAY_EV_DELETE_ID, popupId) (let o, p, d = popDelEvs.[0] in o, p, rdU32 d 8)
+
+// Re-assign popup role with nullable parent (0u) after destroy
+expectOk "get_popup nullable parent" (sendWire srv (mkMsg popupXdgId XDG_SURFACE_OP_GET_POPUP (mkU32Args [| 85u; 0u; popupPosId |])))
+let nullParentEvs = decodeAllOutEvents srv
+checkEq "nullable parent get_popup emits 2 events" 2 nullParentEvs.Length
+expectOk "popup 85 destroy" (sendWire srv (mkMsg 85u XDG_POPUP_OP_DESTROY [||]))
+drainOutFrames srv |> ignore
+
+// Fail-closed popup validation cases
+expectErr "pos set_size 0 rejected" (sendWire srv (mkMsg popupPosId XDG_POSITIONER_OP_SET_SIZE (mkU32Args [| 0u; 10u |])))
+drainOutFrames srv |> ignore
+expectErr "get_popup bad parent unknown" (sendWire srv (mkMsg popupXdgId XDG_SURFACE_OP_GET_POPUP (mkU32Args [| 86u; 999u; popupPosId |])))
+drainOutFrames srv |> ignore
+expectErr "get_popup self parent" (sendWire srv (mkMsg popupXdgId XDG_SURFACE_OP_GET_POPUP (mkU32Args [| 87u; popupXdgId; popupPosId |])))
+drainOutFrames srv |> ignore
+expectErr "get_popup bad positioner" (sendWire srv (mkMsg popupXdgId XDG_SURFACE_OP_GET_POPUP (mkU32Args [| 88u; xdgSurfId; 999u |])))
+drainOutFrames srv |> ignore
+expectErr "get_popup wrong kind positioner" (sendWire srv (mkMsg popupXdgId XDG_SURFACE_OP_GET_POPUP (mkU32Args [| 89u; xdgSurfId; surfId |])))
+drainOutFrames srv |> ignore
+expectOk "pos destroy" (sendWire srv (mkMsg popupPosId XDG_POSITIONER_OP_DESTROY [||]))
+expectOk "pos2 destroy" (sendWire srv (mkMsg popupPos2Id XDG_POSITIONER_OP_DESTROY [||]))
+drainOutFrames srv |> ignore
 
 // ============================================================================
 // 3. Negative / fail-closed validation tests

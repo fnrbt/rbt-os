@@ -34,6 +34,7 @@ let GLOBAL_XDG_WM_BASE = 4u
 let GLOBAL_SEAT = 5u
 let GLOBAL_OUTPUT = 6u
 let GLOBAL_DATA_DEVICE_MANAGER = 7u
+let GLOBAL_XDG_DECORATION_MANAGER = 8u
 
 let VER_COMPOSITOR = 4u
 let VER_SHM = 1u
@@ -42,6 +43,7 @@ let VER_XDG_WM_BASE = 3u
 let VER_SEAT = 5u
 let VER_OUTPUT = 2u
 let VER_DATA_DEVICE_MANAGER = 3u
+let VER_XDG_DECORATION_MANAGER = 1u
 
 // wl_display error codes
 let WL_DISPLAY_ERR_INVALID_OBJECT = 0u
@@ -130,9 +132,28 @@ let XDG_POSITIONER_OP_SET_OFFSET = 6us
 // xdg_surface opcodes
 let XDG_SURFACE_OP_DESTROY = 0us
 let XDG_SURFACE_OP_GET_TOPLEVEL = 1us
+let XDG_SURFACE_OP_GET_POPUP = 2us
 let XDG_SURFACE_OP_SET_WINDOW_GEOMETRY = 3us
 let XDG_SURFACE_OP_ACK_CONFIGURE = 4us
 let XDG_SURFACE_EV_CONFIGURE = 0us
+
+// xdg_popup opcodes & events (xdg-shell.xml v3)
+let XDG_POPUP_OP_DESTROY = 0us
+let XDG_POPUP_OP_GRAB = 1us
+let XDG_POPUP_OP_REPOSITION = 2us
+let XDG_POPUP_EV_CONFIGURE = 0us
+let XDG_POPUP_EV_POPUP_DONE = 1us
+let XDG_POPUP_EV_REPOSITIONED = 2us
+
+// zxdg_decoration_manager_v1 & zxdg_toplevel_decoration_v1 opcodes & modes
+let ZXDG_DECORATION_MANAGER_OP_DESTROY = 0us
+let ZXDG_DECORATION_MANAGER_OP_GET_TOPLEVEL_DECORATION = 1us
+let ZXDG_TOPLEVEL_DECORATION_OP_DESTROY = 0us
+let ZXDG_TOPLEVEL_DECORATION_OP_SET_MODE = 1us
+let ZXDG_TOPLEVEL_DECORATION_OP_UNSET_MODE = 2us
+let ZXDG_TOPLEVEL_DECORATION_EV_CONFIGURE = 0us
+let ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE = 1u
+let ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE = 2u
 
 // xdg_toplevel opcodes & states
 let XDG_TOPLEVEL_OP_DESTROY = 0us
@@ -195,6 +216,8 @@ let WL_KEYBOARD_EV_REPEAT_INFO = 5us
 let MAX_DIMENSION = 4096
 let MAX_POOL_BYTES = 67108864 // 64 MiB
 let MAX_SURFACES = 64
+let MAX_POSITIONERS = 64
+let MAX_POPUPS = 64
 let MAX_POOLS = 64
 let MAX_BUFFERS = 256
 let MAX_OBJECTS = 1024
@@ -473,6 +496,32 @@ let encodeXdgToplevelClose (toplevelId: uint32) : byte[] =
     writeHeader out toplevelId 8 XDG_TOPLEVEL_EV_CLOSE
     out
 
+let encodeXdgPopupConfigure (popupId: uint32) (x: int) (y: int) (width: int) (height: int) : byte[] =
+    let out = Array.zeroCreate<byte> 24
+    writeHeader out popupId 24 XDG_POPUP_EV_CONFIGURE
+    writeI32Le out 8 x
+    writeI32Le out 12 y
+    writeI32Le out 16 width
+    writeI32Le out 20 height
+    out
+
+let encodeXdgPopupDone (popupId: uint32) : byte[] =
+    let out = Array.zeroCreate<byte> 8
+    writeHeader out popupId 8 XDG_POPUP_EV_POPUP_DONE
+    out
+
+let encodeXdgPopupRepositioned (popupId: uint32) (token: uint32) : byte[] =
+    let out = Array.zeroCreate<byte> 12
+    writeHeader out popupId 12 XDG_POPUP_EV_REPOSITIONED
+    writeU32Le out 8 token
+    out
+
+let encodeXdgToplevelDecorationConfigure (decorationId: uint32) (mode: uint32) : byte[] =
+    let out = Array.zeroCreate<byte> 12
+    writeHeader out decorationId 12 ZXDG_TOPLEVEL_DECORATION_EV_CONFIGURE
+    writeU32Le out 8 mode
+    out
+
 let encodeOutputGeometry
     (outputId: uint32)
     (x: int)
@@ -685,6 +734,9 @@ type ObjKind =
     | ObjXdgPositioner
     | ObjXdgSurface
     | ObjXdgToplevel
+    | ObjXdgPopup
+    | ObjXdgDecorationManager
+    | ObjXdgToplevelDecoration
     | ObjOutput
     | ObjSeat
     | ObjPointer
@@ -727,6 +779,7 @@ type SurfaceEntry =
       mutable EmptyCommitConfigured: bool
       mutable XdgSurfaceId: uint32
       mutable ToplevelId: uint32
+      mutable PopupId: uint32
       mutable GeoX: int
       mutable GeoY: int
       mutable GeoW: int
@@ -742,6 +795,34 @@ type SurfaceEntry =
       PendingFrameCbs: uint32[]
       mutable PendingFrameCbCount: int }
 
+type PositionerEntry =
+    { mutable InUse: bool
+      mutable PositionerId: uint32
+      mutable SizeW: int
+      mutable SizeH: int
+      mutable AnchorX: int
+      mutable AnchorY: int
+      mutable AnchorW: int
+      mutable AnchorH: int
+      mutable Anchor: uint32
+      mutable Gravity: uint32
+      mutable ConstraintAdj: uint32
+      mutable OffsetX: int
+      mutable OffsetY: int }
+
+type PopupEntry =
+    { mutable InUse: bool
+      mutable PopupId: uint32
+      mutable XdgSurfaceId: uint32
+      mutable ParentXdgSurfaceId: uint32
+      mutable X: int
+      mutable Y: int
+      mutable Width: int
+      mutable Height: int
+      mutable Grabbed: bool
+      mutable GrabSeatId: uint32
+      mutable GrabSerial: uint32 }
+
 type WaylandServer =
     { Rwl1: HvVsock.Rwl1Session
       Objects: ObjEntry[]
@@ -750,6 +831,8 @@ type WaylandServer =
       Buffers: BufferEntry[]
       Surfaces: SurfaceEntry[]
       mutable SurfaceCount: int
+      Positioners: PositionerEntry[]
+      Popups: PopupEntry[]
       mutable WireBuf: byte[]
       mutable WireLen: int
       OutFrames: byte[] option[]
@@ -778,6 +861,7 @@ let private initSurface () : SurfaceEntry =
       EmptyCommitConfigured = false
       XdgSurfaceId = 0u
       ToplevelId = 0u
+      PopupId = 0u
       GeoX = 0
       GeoY = 0
       GeoW = 0
@@ -836,6 +920,42 @@ let createServer (rwl1: HvVsock.Rwl1Session) : WaylandServer =
         surfaces.[s] <- initSurface ()
         s <- s + 1
 
+    let positioners = Array.zeroCreate<PositionerEntry> MAX_POSITIONERS
+    let mutable pos = 0
+    while pos < MAX_POSITIONERS do
+        positioners.[pos] <-
+            { InUse = false
+              PositionerId = 0u
+              SizeW = 0
+              SizeH = 0
+              AnchorX = 0
+              AnchorY = 0
+              AnchorW = 0
+              AnchorH = 0
+              Anchor = 0u
+              Gravity = 0u
+              ConstraintAdj = 0u
+              OffsetX = 0
+              OffsetY = 0 }
+        pos <- pos + 1
+
+    let popups = Array.zeroCreate<PopupEntry> MAX_POPUPS
+    let mutable pop = 0
+    while pop < MAX_POPUPS do
+        popups.[pop] <-
+            { InUse = false
+              PopupId = 0u
+              XdgSurfaceId = 0u
+              ParentXdgSurfaceId = 0u
+              X = 0
+              Y = 0
+              Width = 0
+              Height = 0
+              Grabbed = false
+              GrabSeatId = 0u
+              GrabSerial = 0u }
+        pop <- pop + 1
+
     { Rwl1 = rwl1
       Objects = objects
       ObjectCount = 1
@@ -843,6 +963,8 @@ let createServer (rwl1: HvVsock.Rwl1Session) : WaylandServer =
       Buffers = buffers
       Surfaces = surfaces
       SurfaceCount = 0
+      Positioners = positioners
+      Popups = popups
       WireBuf = Array.zeroCreate<byte> 4096
       WireLen = 0
       OutFrames = Array.zeroCreate<byte[] option> MAX_OUT_FRAMES
@@ -1139,6 +1261,7 @@ let private allocSurface (srv: WaylandServer) (surfId: uint32) : int =
             s.EmptyCommitConfigured <- false
             s.XdgSurfaceId <- 0u
             s.ToplevelId <- 0u
+            s.PopupId <- 0u
             s.GeoX <- 0
             s.GeoY <- 0
             s.GeoW <- 0
@@ -1168,8 +1291,137 @@ let private freeSurface (srv: WaylandServer) (surfId: uint32) : unit =
         s.EmptyCommitConfigured <- false
         s.XdgSurfaceId <- 0u
         s.ToplevelId <- 0u
+        s.PopupId <- 0u
         s.PendingFrameCbCount <- 0
         srv.SurfaceCount <- srv.SurfaceCount - 1
+
+let private findPositionerIdx (srv: WaylandServer) (posId: uint32) : int =
+    if posId = 0u then -1
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while i < MAX_POSITIONERS && found < 0 do
+            if srv.Positioners.[i].InUse && srv.Positioners.[i].PositionerId = posId then
+                found <- i
+            i <- i + 1
+        found
+
+let private allocPositioner (srv: WaylandServer) (posId: uint32) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while i < MAX_POSITIONERS && found < 0 do
+        if not srv.Positioners.[i].InUse then
+            found <- i
+        i <- i + 1
+    if found >= 0 then
+        let p = srv.Positioners.[found]
+        p.InUse <- true
+        p.PositionerId <- posId
+        p.SizeW <- 0
+        p.SizeH <- 0
+        p.AnchorX <- 0
+        p.AnchorY <- 0
+        p.AnchorW <- 0
+        p.AnchorH <- 0
+        p.Anchor <- 0u
+        p.Gravity <- 0u
+        p.ConstraintAdj <- 0u
+        p.OffsetX <- 0
+        p.OffsetY <- 0
+    found
+
+let private freePositioner (srv: WaylandServer) (posId: uint32) : unit =
+    let idx = findPositionerIdx srv posId
+    if idx >= 0 then
+        let p = srv.Positioners.[idx]
+        p.InUse <- false
+        p.PositionerId <- 0u
+        p.SizeW <- 0
+        p.SizeH <- 0
+        p.AnchorX <- 0
+        p.AnchorY <- 0
+        p.AnchorW <- 0
+        p.AnchorH <- 0
+        p.Anchor <- 0u
+        p.Gravity <- 0u
+        p.ConstraintAdj <- 0u
+        p.OffsetX <- 0
+        p.OffsetY <- 0
+
+let private findPopupIdx (srv: WaylandServer) (popupId: uint32) : int =
+    if popupId = 0u then -1
+    else
+        let mutable found = -1
+        let mutable i = 0
+        while i < MAX_POPUPS && found < 0 do
+            if srv.Popups.[i].InUse && srv.Popups.[i].PopupId = popupId then
+                found <- i
+            i <- i + 1
+        found
+
+let private allocPopup (srv: WaylandServer) (popupId: uint32) (xdgSurfId: uint32) (parentXdgId: uint32) : int =
+    let mutable found = -1
+    let mutable i = 0
+    while i < MAX_POPUPS && found < 0 do
+        if not srv.Popups.[i].InUse then
+            found <- i
+        i <- i + 1
+    if found >= 0 then
+        let p = srv.Popups.[found]
+        p.InUse <- true
+        p.PopupId <- popupId
+        p.XdgSurfaceId <- xdgSurfId
+        p.ParentXdgSurfaceId <- parentXdgId
+        p.X <- 0
+        p.Y <- 0
+        p.Width <- 1
+        p.Height <- 1
+        p.Grabbed <- false
+        p.GrabSeatId <- 0u
+        p.GrabSerial <- 0u
+    found
+
+let private freePopup (srv: WaylandServer) (popupId: uint32) : unit =
+    let idx = findPopupIdx srv popupId
+    if idx >= 0 then
+        let p = srv.Popups.[idx]
+        p.InUse <- false
+        p.PopupId <- 0u
+        p.XdgSurfaceId <- 0u
+        p.ParentXdgSurfaceId <- 0u
+        p.X <- 0
+        p.Y <- 0
+        p.Width <- 0
+        p.Height <- 0
+        p.Grabbed <- false
+        p.GrabSeatId <- 0u
+        p.GrabSerial <- 0u
+
+let private applyPositionerToPopup (pos: PositionerEntry) (popup: PopupEntry) : unit =
+    let w =
+        if pos.SizeW <= 0 then 1
+        elif pos.SizeW > MAX_DIMENSION then MAX_DIMENSION
+        else pos.SizeW
+    let h =
+        if pos.SizeH <= 0 then 1
+        elif pos.SizeH > MAX_DIMENSION then MAX_DIMENSION
+        else pos.SizeH
+    let rawX = int64 pos.AnchorX + int64 pos.OffsetX
+    let rawY = int64 pos.AnchorY + int64 pos.OffsetY
+    let minCoord = int64 (-MAX_DIMENSION)
+    let maxCoord = int64 MAX_DIMENSION
+    let x =
+        if rawX < minCoord then -MAX_DIMENSION
+        elif rawX > maxCoord then MAX_DIMENSION
+        else int rawX
+    let y =
+        if rawY < minCoord then -MAX_DIMENSION
+        elif rawY > maxCoord then MAX_DIMENSION
+        else int rawY
+    popup.X <- x
+    popup.Y <- y
+    popup.Width <- w
+    popup.Height <- h
 
 // ============================================================================
 // Emit helpers for globals and configure sequences
@@ -1183,6 +1435,13 @@ let private emitToplevelConfigure (srv: WaylandServer) (s: SurfaceEntry) : unit 
         enqueueOutWireEvent srv (encodeXdgToplevelConfigure s.ToplevelId srv.DefaultWidth srv.DefaultHeight states) |> ignore
         enqueueOutWireEvent srv (encodeXdgSurfaceConfigure s.XdgSurfaceId serial) |> ignore
 
+let private emitPopupConfigure (srv: WaylandServer) (s: SurfaceEntry) (p: PopupEntry) : unit =
+    if s.XdgSurfaceId <> 0u && p.PopupId <> 0u then
+        let serial = allocSerial srv
+        s.LastConfigureSerial <- serial
+        enqueueOutWireEvent srv (encodeXdgPopupConfigure p.PopupId p.X p.Y p.Width p.Height) |> ignore
+        enqueueOutWireEvent srv (encodeXdgSurfaceConfigure s.XdgSurfaceId serial) |> ignore
+
 let private emitRegistryGlobals (srv: WaylandServer) (registryId: uint32) : unit =
     enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_COMPOSITOR "wl_compositor" VER_COMPOSITOR) |> ignore
     enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_SHM "wl_shm" VER_SHM) |> ignore
@@ -1191,6 +1450,7 @@ let private emitRegistryGlobals (srv: WaylandServer) (registryId: uint32) : unit
     enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_SEAT "wl_seat" VER_SEAT) |> ignore
     enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_OUTPUT "wl_output" VER_OUTPUT) |> ignore
     enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_DATA_DEVICE_MANAGER "wl_data_device_manager" VER_DATA_DEVICE_MANAGER) |> ignore
+    enqueueOutWireEvent srv (encodeRegistryGlobal registryId GLOBAL_XDG_DECORATION_MANAGER "zxdg_decoration_manager_v1" VER_XDG_DECORATION_MANAGER) |> ignore
 
 let private emitOutputAdvert (srv: WaylandServer) (outputId: uint32) : unit =
     enqueueOutWireEvent
@@ -1274,6 +1534,7 @@ let private handleRegistry (srv: WaylandServer) (objId: uint32) (opcode: uint16)
                     elif name = GLOBAL_SEAT then (ObjSeat, "wl_seat", VER_SEAT)
                     elif name = GLOBAL_OUTPUT then (ObjOutput, "wl_output", VER_OUTPUT)
                     elif name = GLOBAL_DATA_DEVICE_MANAGER then (ObjDataDeviceManager, "wl_data_device_manager", VER_DATA_DEVICE_MANAGER)
+                    elif name = GLOBAL_XDG_DECORATION_MANAGER then (ObjXdgDecorationManager, "zxdg_decoration_manager_v1", VER_XDG_DECORATION_MANAGER)
                     else (ObjNone, "", 0u)
                 if expectedKind = ObjNone then
                     failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "registry_unknown_global"
@@ -1476,6 +1737,8 @@ let private handleSurface (srv: WaylandServer) (objId: uint32) (opcode: uint16) 
     else
         let s = srv.Surfaces.[sidx]
         if opcode = WL_SURFACE_OP_DESTROY && size = 8 then
+            if s.PopupId <> 0u then
+                freePopup srv s.PopupId
             freeSurface srv objId
             freeObj srv objId true
             Ok ()
@@ -1592,9 +1855,14 @@ let private handleXdgWmBase (srv: WaylandServer) (objId: uint32) (opcode: uint16
         Ok ()
     elif opcode = XDG_WM_BASE_OP_CREATE_POSITIONER && size = 12 then
         let posId = readU32Le msg (off + 8)
-        match allocObj srv posId ObjXdgPositioner 2u with
+        match allocObj srv posId ObjXdgPositioner 3u with
         | Error e -> failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT e
-        | Ok () -> Ok ()
+        | Ok () ->
+            if allocPositioner srv posId < 0 then
+                freeObj srv posId false
+                failProtocol srv objId WL_DISPLAY_ERR_NO_MEMORY "max_positioners_exceeded"
+            else
+                Ok ()
     elif opcode = XDG_WM_BASE_OP_GET_XDG_SURFACE && size = 16 then
         let xdgId = readU32Le msg (off + 8)
         let surfId = readU32Le msg (off + 12)
@@ -1615,18 +1883,53 @@ let private handleXdgWmBase (srv: WaylandServer) (objId: uint32) (opcode: uint16
     else
         failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "xdg_wm_base_invalid_request"
 
-let private handleXdgPositioner (srv: WaylandServer) (objId: uint32) (opcode: uint16) (size: int) : Result<unit, string> =
-    if opcode = XDG_POSITIONER_OP_DESTROY && size = 8 then
-        freeObj srv objId true
-        Ok ()
-    elif (opcode = XDG_POSITIONER_OP_SET_SIZE || opcode = XDG_POSITIONER_OP_SET_OFFSET) && size = 16 then
-        Ok ()
-    elif opcode = XDG_POSITIONER_OP_SET_ANCHOR_RECT && size = 24 then
-        Ok ()
-    elif (opcode = XDG_POSITIONER_OP_SET_ANCHOR || opcode = XDG_POSITIONER_OP_SET_GRAVITY || opcode = XDG_POSITIONER_OP_SET_CONSTRAINT_ADJUSTMENT) && size = 12 then
-        Ok ()
+let private handleXdgPositioner (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
+    let pidx = findPositionerIdx srv objId
+    if pidx < 0 then
+        failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "xdg_positioner_missing"
     else
-        failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "xdg_positioner_invalid_request"
+        let p = srv.Positioners.[pidx]
+        if opcode = XDG_POSITIONER_OP_DESTROY && size = 8 then
+            freePositioner srv objId
+            freeObj srv objId true
+            Ok ()
+        elif opcode = XDG_POSITIONER_OP_SET_SIZE && size = 16 then
+            let w = readI32Le msg (off + 8)
+            let h = readI32Le msg (off + 12)
+            if w <= 0 || h <= 0 || w > MAX_DIMENSION || h > MAX_DIMENSION then
+                failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "positioner_bad_size"
+            else
+                p.SizeW <- w
+                p.SizeH <- h
+                Ok ()
+        elif opcode = XDG_POSITIONER_OP_SET_ANCHOR_RECT && size = 24 then
+            let x = readI32Le msg (off + 8)
+            let y = readI32Le msg (off + 12)
+            let w = readI32Le msg (off + 16)
+            let h = readI32Le msg (off + 20)
+            if w < 0 || h < 0 || w > MAX_DIMENSION || h > MAX_DIMENSION then
+                failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "positioner_bad_anchor_rect"
+            else
+                p.AnchorX <- x
+                p.AnchorY <- y
+                p.AnchorW <- w
+                p.AnchorH <- h
+                Ok ()
+        elif opcode = XDG_POSITIONER_OP_SET_ANCHOR && size = 12 then
+            p.Anchor <- readU32Le msg (off + 8)
+            Ok ()
+        elif opcode = XDG_POSITIONER_OP_SET_GRAVITY && size = 12 then
+            p.Gravity <- readU32Le msg (off + 8)
+            Ok ()
+        elif opcode = XDG_POSITIONER_OP_SET_CONSTRAINT_ADJUSTMENT && size = 12 then
+            p.ConstraintAdj <- readU32Le msg (off + 8)
+            Ok ()
+        elif opcode = XDG_POSITIONER_OP_SET_OFFSET && size = 16 then
+            p.OffsetX <- readI32Le msg (off + 8)
+            p.OffsetY <- readI32Le msg (off + 12)
+            Ok ()
+        else
+            failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "xdg_positioner_invalid_request"
 
 let private handleXdgSurface (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
     let sidx = findSurfaceByXdg srv objId
@@ -1635,6 +1938,9 @@ let private handleXdgSurface (srv: WaylandServer) (objId: uint32) (opcode: uint1
     else
         let s = srv.Surfaces.[sidx]
         if opcode = XDG_SURFACE_OP_DESTROY && size = 8 then
+            if s.PopupId <> 0u then
+                freePopup srv s.PopupId
+                s.PopupId <- 0u
             s.XdgSurfaceId <- 0u
             freeObj srv objId true
             Ok ()
@@ -1642,6 +1948,8 @@ let private handleXdgSurface (srv: WaylandServer) (objId: uint32) (opcode: uint1
             let tlId = readU32Le msg (off + 8)
             if s.ToplevelId <> 0u then
                 failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "xdg_surface_already_toplevel"
+            elif s.PopupId <> 0u then
+                failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "xdg_surface_already_has_role"
             else
                 match allocObj srv tlId ObjXdgToplevel 2u with
                 | Error e -> failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT e
@@ -1649,6 +1957,40 @@ let private handleXdgSurface (srv: WaylandServer) (objId: uint32) (opcode: uint1
                     s.ToplevelId <- tlId
                     emitToplevelConfigure srv s
                     Ok ()
+        elif opcode = XDG_SURFACE_OP_GET_POPUP && size = 20 then
+            let popupId = readU32Le msg (off + 8)
+            let parentXdgId = readU32Le msg (off + 12)
+            let posId = readU32Le msg (off + 16)
+            if s.ToplevelId <> 0u || s.PopupId <> 0u then
+                failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "xdg_surface_already_has_role"
+            else
+                let parentOk =
+                    if parentXdgId = 0u then true
+                    elif parentXdgId = objId then false
+                    else
+                        let pobjIdx = findObjIdx srv parentXdgId
+                        pobjIdx >= 0 && srv.Objects.[pobjIdx].Kind = ObjXdgSurface && findSurfaceByXdg srv parentXdgId >= 0
+                if not parentOk then
+                    failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "get_popup_bad_parent"
+                else
+                    let posObjIdx = findObjIdx srv posId
+                    let posIdx = findPositionerIdx srv posId
+                    if posObjIdx < 0 || srv.Objects.[posObjIdx].Kind <> ObjXdgPositioner || posIdx < 0 then
+                        failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "get_popup_bad_positioner"
+                    else
+                        match allocObj srv popupId ObjXdgPopup 3u with
+                        | Error e -> failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT e
+                        | Ok () ->
+                            let pidx = allocPopup srv popupId objId parentXdgId
+                            if pidx < 0 then
+                                freeObj srv popupId false
+                                failProtocol srv objId WL_DISPLAY_ERR_NO_MEMORY "max_popups_exceeded"
+                            else
+                                let popup = srv.Popups.[pidx]
+                                applyPositionerToPopup srv.Positioners.[posIdx] popup
+                                s.PopupId <- popupId
+                                emitPopupConfigure srv s popup
+                                Ok ()
         elif opcode = XDG_SURFACE_OP_SET_WINDOW_GEOMETRY && size = 24 then
             let x = readI32Le msg (off + 8)
             let y = readI32Le msg (off + 12)
@@ -1726,6 +2068,85 @@ let private handleXdgToplevel (srv: WaylandServer) (objId: uint32) (opcode: uint
             Ok ()
         else
             failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "xdg_toplevel_invalid_request"
+
+let private handleXdgPopup (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
+    let pidx = findPopupIdx srv objId
+    if pidx < 0 then
+        failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "xdg_popup_missing"
+    else
+        let p = srv.Popups.[pidx]
+        if opcode = XDG_POPUP_OP_DESTROY && size = 8 then
+            let sidx = findSurfaceByXdg srv p.XdgSurfaceId
+            if sidx >= 0 && srv.Surfaces.[sidx].PopupId = objId then
+                srv.Surfaces.[sidx].PopupId <- 0u
+            freePopup srv objId
+            freeObj srv objId true
+            Ok ()
+        elif opcode = XDG_POPUP_OP_GRAB && size = 16 then
+            let seatId = readU32Le msg (off + 8)
+            let serial = readU32Le msg (off + 12)
+            let seatIdx = findObjIdx srv seatId
+            if seatIdx < 0 || srv.Objects.[seatIdx].Kind <> ObjSeat then
+                failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "popup_grab_bad_seat"
+            else
+                p.Grabbed <- true
+                p.GrabSeatId <- seatId
+                p.GrabSerial <- serial
+                Ok ()
+        elif opcode = XDG_POPUP_OP_REPOSITION && size = 16 then
+            let posId = readU32Le msg (off + 8)
+            let token = readU32Le msg (off + 12)
+            let posObjIdx = findObjIdx srv posId
+            let posIdx = findPositionerIdx srv posId
+            if posObjIdx < 0 || srv.Objects.[posObjIdx].Kind <> ObjXdgPositioner || posIdx < 0 then
+                failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "popup_reposition_bad_positioner"
+            else
+                let sidx = findSurfaceByXdg srv p.XdgSurfaceId
+                if sidx < 0 then
+                    failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "xdg_popup_surface_missing"
+                else
+                    applyPositionerToPopup srv.Positioners.[posIdx] p
+                    enqueueOutWireEvent srv (encodeXdgPopupRepositioned objId token) |> ignore
+                    emitPopupConfigure srv srv.Surfaces.[sidx] p
+                    Ok ()
+        else
+            failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "xdg_popup_invalid_request"
+
+let private handleXdgDecorationManager (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
+    if opcode = ZXDG_DECORATION_MANAGER_OP_DESTROY && size = 8 then
+        freeObj srv objId true
+        Ok ()
+    elif opcode = ZXDG_DECORATION_MANAGER_OP_GET_TOPLEVEL_DECORATION && size = 16 then
+        let newId = readU32Le msg (off + 8)
+        let toplevelId = readU32Le msg (off + 12)
+        let tlObjIdx = findObjIdx srv toplevelId
+        if tlObjIdx < 0 || srv.Objects.[tlObjIdx].Kind <> ObjXdgToplevel || findSurfaceByToplevel srv toplevelId < 0 then
+            failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT "decoration_bad_toplevel"
+        else
+            match allocObj srv newId ObjXdgToplevelDecoration 1u with
+            | Error e -> failProtocol srv objId WL_DISPLAY_ERR_INVALID_OBJECT e
+            | Ok () ->
+                enqueueOutWireEvent srv (encodeXdgToplevelDecorationConfigure newId ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE) |> ignore
+                Ok ()
+    else
+        failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "xdg_decoration_manager_invalid_request"
+
+let private handleXdgToplevelDecoration (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
+    if opcode = ZXDG_TOPLEVEL_DECORATION_OP_DESTROY && size = 8 then
+        freeObj srv objId true
+        Ok ()
+    elif opcode = ZXDG_TOPLEVEL_DECORATION_OP_SET_MODE && size = 12 then
+        let mode = readU32Le msg (off + 8)
+        if mode <> ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE && mode <> ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE then
+            failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "decoration_bad_mode"
+        else
+            enqueueOutWireEvent srv (encodeXdgToplevelDecorationConfigure objId ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE) |> ignore
+            Ok ()
+    elif opcode = ZXDG_TOPLEVEL_DECORATION_OP_UNSET_MODE && size = 8 then
+        enqueueOutWireEvent srv (encodeXdgToplevelDecorationConfigure objId ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE) |> ignore
+        Ok ()
+    else
+        failProtocol srv objId WL_DISPLAY_ERR_INVALID_METHOD "xdg_toplevel_decoration_invalid_request"
 
 let private handleSeat (srv: WaylandServer) (objId: uint32) (opcode: uint16) (msg: byte[]) (off: int) (size: int) : Result<unit, string> =
     if opcode = WL_SEAT_OP_GET_POINTER && size = 12 then
@@ -1805,9 +2226,12 @@ let private dispatchMessage (srv: WaylandServer) (msg: byte[]) (off: int) (size:
         | ObjBuffer -> handleBuffer srv objId opcode size
         | ObjSurface -> handleSurface srv objId opcode msg off size
         | ObjXdgWmBase -> handleXdgWmBase srv objId opcode msg off size
-        | ObjXdgPositioner -> handleXdgPositioner srv objId opcode size
+        | ObjXdgPositioner -> handleXdgPositioner srv objId opcode msg off size
         | ObjXdgSurface -> handleXdgSurface srv objId opcode msg off size
         | ObjXdgToplevel -> handleXdgToplevel srv objId opcode msg off size
+        | ObjXdgPopup -> handleXdgPopup srv objId opcode msg off size
+        | ObjXdgDecorationManager -> handleXdgDecorationManager srv objId opcode msg off size
+        | ObjXdgToplevelDecoration -> handleXdgToplevelDecoration srv objId opcode msg off size
         | ObjSeat -> handleSeat srv objId opcode msg off size
         | ObjPointer -> handlePointer srv objId opcode size
         | ObjKeyboard -> handleKeyboard srv objId opcode size
