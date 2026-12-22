@@ -805,6 +805,12 @@ let private xhciFailSlot (hc: Controller) (slot: int) =
         let mutable dev = xhciDevice hc slot
         dev.failed <- 1
 
+let private xhciStatusOrGone (hc: Controller) (slot: int) =
+    if xhciDisconnected hc then
+        xhciFailSlot hc slot
+        XHCI_CC_GONE
+    else CC_SUCCESS
+
 let private usbCeFind (hc: Controller) (key: int) =
     let mutable e = kptrNull
     if not (kIsNull hc.usbCeTable) then
@@ -2624,7 +2630,7 @@ let private usbHubFinishPort (hc: Controller) slot port status vacant =
     elif status &&& usbPortConnected <> 0 && vacant && (xhciDevice hc slot).depth < 5 then
         let resetReqCc = usbHubPortFeatureCc hc slot 3 4 port
         if resetReqCc = XHCI_CC_GONE then XHCI_CC_GONE
-        elif resetReqCc <> CC_SUCCESS then CC_SUCCESS
+        elif resetReqCc <> CC_SUCCESS then xhciStatusOrGone hc slot
         else
             let deadline = deadlineInMs 250L<ms>
             let flags = usbCHubReset ||| usbCHubConnection ||| usbPortConnected
@@ -2656,7 +2662,7 @@ let private usbHubFinishPort (hc: Controller) slot port status vacant =
                             elif xhciDisconnected hc then XHCI_CC_GONE
                             else CC_SUCCESS
                 else (if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS)
-    else CC_SUCCESS
+    else xhciStatusOrGone hc slot
 
 // Like Linux hub_port_debounce, sample every 25 ms and require 100 ms
 // without an edge, with a separate time limit that no edge may extend.
@@ -2738,10 +2744,10 @@ let private usbHubScanPort (hc: Controller) boot slot port =
                             kWrDeadline state sampleOffset firstPortSample
                             kWrDeadline debounce sampleOffset (deadlineEarliest (kRdDeadline debounce sampleOffset) firstPortSample)
                             CC_SUCCESS
-                        else CC_SUCCESS
+                        else xhciStatusOrGone hc slot
                 else usbHubFinishPort hc slot port status vacant
-            else (if xhciDisconnected hc then XHCI_CC_GONE else CC_SUCCESS)
-        else CC_SUCCESS
+            else xhciStatusOrGone hc slot
+        else xhciStatusOrGone hc slot
     else CC_SUCCESS
 
 let private usbHubArm (hc: Controller) slot dci (buf: DmaBuf) len =
@@ -2884,9 +2890,8 @@ let private xhciScanRoot (hc: Controller) boot port =
                 else CC_SUCCESS
             elif isOnes32 ps || xhciDisconnected hc then XHCI_CC_GONE
             else CC_SUCCESS
-        else CC_SUCCESS
-    elif xhciDisconnected hc then XHCI_CC_GONE
-    else CC_SUCCESS
+        else xhciStatusOrGone hc child
+    else xhciStatusOrGone hc child
 
 let private xhciEnumeratePorts (hc: Controller) () =
     let mutable gone = false
