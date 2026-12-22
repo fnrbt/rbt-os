@@ -391,6 +391,9 @@ class BeamBuilder:
     def wait(self, lbl: int) -> None:
         self.emit(OP_WAIT, F(lbl))
 
+    def timeout(self) -> None:
+        self.emit(OP_TIMEOUT)
+
     def is_eq_exact(self, fail: int, a: Op, b: Op) -> None:
         self.emit(OP_IS_EQ_EXACT, F(fail), a, b)
 
@@ -1056,9 +1059,11 @@ def build_supervision() -> bytes:
     return b.build()
 
 
-# Real kernel-provisioned Packages/1 "pal-test" hello.txt asset (os/pal_probe.fs).
+# Real kernel-provisioned Packages/1 "pal-test" assets (os/pal_probe.fs).
 PAL_TEST_HELLO_BYTES = b"from-packages-1"
 PAL_TEST_HELLO_SHA256_PREFIX = bytes.fromhex("F694CE8DD5ED305769B458AD8C5C2657")
+PAL_TEST_CONFIG_BYTES = b"rbt-pal-w2-config"
+PAL_TEST_CONFIG_SHA256_PREFIX = bytes.fromhex("FB7E1B4715060B78BAF03003C07846C4")
 
 
 def build_caps() -> bytes:
@@ -8961,6 +8966,808 @@ def build_w15_hof_extra() -> bytes:
     return b.build()
 
 
+def build_w16_lists_more() -> bytes:
+    """Wave 16: lists:{zip/2,unzip/1,takewhile/2,dropwhile/2} + multi-asset config.txt."""
+    b = BeamBuilder("w16_lists_more")
+
+    # Compact exports (11 exports + 14 lambdas + 9 helpers = 34 <= BEAM_MAX_FUNCS=64)
+    b.export("main", 0, 2)
+    b.export("multi_asset", 0, 4)
+    b.export("tail_case", 1, 10)
+    b.export("preempt_main", 0, 20)
+    b.export("grow_main", 0, 22)
+    b.export("crash_case", 1, 24)
+    b.export("cc_case", 1, 30)
+    b.export("badarg_case", 1, 40)
+    b.export("heap_limit_case", 1, 96)
+    b.export("unknown_case", 1, 102)
+    b.export("gc_takewhile_env", 0, 114)
+    b.export("cycle_case", 2, 74)
+
+    # Literals (compact, well under BEAM_MAX_LIT_WORDS=128)
+    lit_123 = b.lit([1, 2, 3])
+    lit_102030 = b.lit([10, 20, 30])
+    lit_45 = b.lit([4, 5])
+    lit_4050 = b.lit([40, 50])
+    lit_1 = b.lit([1])
+    lit_10 = b.lit([10])
+    lit_12 = b.lit([1, 2])
+    lit_pairs_123 = b.lit([(1, 10), (2, 20), (3, 30)])
+    lit_tw_mix = b.lit([1, 2, 3, 4, 1, 2])
+    lit_tw_env = b.lit([2, 4, 6, 3, 1])
+    lit_tw_skip = b.lit([1, 2, 3, 99])
+    lit_tw_send = b.lit([1, 2, 5, 6, 7])
+    lit_nested = b.lit([[1, 2, 9], [1, 8, 2]])
+    lit_bad_tup = b.lit((AtomRef("nope"), 9))
+    lit_empty_map = b.lit({})
+    lit_hello_hash = b.lit(PAL_TEST_HELLO_SHA256_PREFIX)
+    lit_config_hash = b.lit(PAL_TEST_CONFIG_SHA256_PREFIX)
+    lit_hello_bytes = b.lit(PAL_TEST_HELLO_BYTES)
+    lit_cfg_c1 = b.lit(b"rbt-pal-w2")
+    lit_cfg_c2 = b.lit(b"-config")
+    lit_cfg_p3 = b.lit(b"rbt")
+    lit_empty_bin = b.lit(b"")
+
+    # Lambdas (FunT) - 14 entries (<= BEAM_MAX_FUNS=32)
+    f_lt4 = b.fun_entry("f_lt4", 1, 121, 0)             # fun(X) -> X < 4
+    f_lt10 = b.fun_entry("f_lt10", 1, 123, 0)           # fun(X) -> X < 10
+    f_lt0 = b.fun_entry("f_lt0", 1, 125, 0)             # fun(X) -> X < 0
+    f_lt_env = b.fun_entry("f_lt_env", 1, 127, 1)       # env: Limit; X < Limit
+    f_skip99 = b.fun_entry("f_skip99", 1, 129, 0)       # fun(99) -> badmatch; (X) -> X < 3
+    f_send_lt5 = b.fun_entry("f_send_lt5", 1, 132, 1)   # env: Self; Self ! X, X < 5
+    f_nested_tw = b.fun_entry("f_nested_tw", 1, 134, 1) # env: f_lt4; lists:takewhile(F, X)
+    f_boom = b.fun_entry("f_boom", 1, 136, 0)           # fun(2) -> badmatch; (X) -> true
+    f_bad42 = b.fun_entry("f_bad42", 1, 139, 0)         # fun(_) -> 42
+    f_badtup = b.fun_entry("f_badtup", 1, 141, 0)       # fun(_) -> {nope, 9}
+    f_preempt = b.fun_entry("f_preempt", 1, 143, 0)     # fun(X) -> burn(5), X =< 15
+    f_gt_env = b.fun_entry("f_gt_env", 1, 145, 1)       # env: {Lim, _}; churn(6), X < Lim
+    f_lt_env50 = b.fun_entry("f_lt_env50", 1, 147, 0)   # fun(X) -> X =< 50
+    f_two_arg = b.fun_entry("f_two_arg", 2, 149, 0)     # fun(X, Y) -> X + Y
+
+    # === main/0 -> {ok, Score} ===
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(5, 0)
+
+    # 1. lists:zip/2 empty, single, multi, bif2, boxed
+    b.move(NIL(), X(0))
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "zip")
+    b.is_nil(220, X(0))
+
+    b.move(lit_1, X(0))
+    b.move(lit_10, X(1))
+    b.call_ext(2, "lists", "zip")
+    b.get_list(X(0), X(1), X(2))
+    b.is_nil(220, X(2))
+    b.get_tuple_element(X(1), 0, X(3))
+    b.get_tuple_element(X(1), 1, X(4))
+    b.is_eq_exact(220, X(3), I(1))
+    b.is_eq_exact(220, X(4), I(10))
+    b.gc_bif2(220, 0, "erlang", "+", X(3), X(4), Y(0))  # Y0 = 11
+
+    b.move(lit_123, X(0))
+    b.move(lit_102030, X(1))
+    b.call_ext(2, "lists", "zip")
+    b.move(X(0), Y(1))                                  # save [{1,10},{2,20},{3,30}]
+    b.call(1, 201)                                      # sum_pairs -> 1+10+2+20+3+30 = 66
+    b.is_eq_exact(220, X(0), I(66))
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), X(0), Y(0))  # Y0 = 77
+
+    b.bif2(0, "lists", "zip", lit_45, lit_4050, X(0))
+    b.call(1, 201)                                      # 4+40+5+50 = 99
+    b.is_eq_exact(220, X(0), I(99))
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), X(0), Y(0))  # Y0 = 176
+
+    # Boxed elements in zip & unzip round-trip
+    b.test_heap(8, 0)
+    b.put_list(lit_1, NIL(), X(2))
+    b.put_list(lit_empty_map, X(2), X(0))               # [#{}, [1]]
+    b.put_list(lit_10, NIL(), X(2))
+    b.put_list(lit_bad_tup, X(2), X(1))                 # [{nope,9}, [10]]
+    b.move(X(0), Y(2))
+    b.move(X(1), Y(3))
+    b.call_ext(2, "lists", "zip")
+    b.call_ext(1, "lists", "unzip")
+    b.is_tuple(220, X(0))
+    b.test_arity(220, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(220, X(1), Y(2))
+    b.is_eq_exact(220, X(2), Y(3))
+
+    # 2. lists:unzip/1 empty, single, multi, round-trip
+    b.move(NIL(), X(0))
+    b.call_ext(1, "lists", "unzip")
+    b.is_tuple(220, X(0))
+    b.test_arity(220, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_nil(220, X(1))
+    b.is_nil(220, X(2))
+
+    b.move(Y(1), X(0))                                  # [{1,10},{2,20},{3,30}]
+    b.call_ext(1, "lists", "unzip")
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(220, X(1), lit_123)
+    b.is_eq_exact(220, X(2), lit_102030)
+    b.move(X(2), X(0))
+    b.move(I(0), X(1))
+    b.call(2, 207)                                      # sum_list([10,20,30]) = 60
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), X(0), Y(0))  # Y0 = 236
+
+    b.move(lit_pairs_123, X(0))
+    b.call_ext(1, "lists", "unzip")
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(220, X(1), lit_123)
+    b.is_eq_exact(220, X(2), lit_102030)
+
+    # 3. lists:takewhile/2 empty, all, none, prefix, env, skip-crash, FIFO send-count, nested
+    b.make_fun3(f_lt4, X(0), [])
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "takewhile")
+    b.is_nil(220, X(0))
+
+    b.make_fun3(f_lt10, X(0), [])
+    b.move(lit_123, X(1))
+    b.call_ext(2, "lists", "takewhile")
+    b.is_eq_exact(220, X(0), lit_123)
+
+    b.make_fun3(f_lt0, X(0), [])
+    b.move(lit_123, X(1))
+    b.call_ext(2, "lists", "takewhile")
+    b.is_nil(220, X(0))
+
+    b.make_fun3(f_lt4, X(0), [])
+    b.move(lit_tw_mix, X(1))
+    b.call_ext(2, "lists", "takewhile")                 # [1, 2, 3]
+    b.is_eq_exact(220, X(0), lit_123)
+    b.move(I(0), X(1))
+    b.call(2, 207)                                      # 6
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), X(0), Y(0))  # Y0 = 242
+
+    b.make_fun3(f_lt_env, X(0), [I(6)])
+    b.move(lit_tw_env, X(1))
+    b.call_ext(2, "lists", "takewhile")                 # [2, 4]
+    b.move(I(0), X(1))
+    b.call(2, 207)                                      # 6
+    b.is_eq_exact(220, X(0), I(6))
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), X(0), Y(0))  # Y0 = 248
+
+    b.make_fun3(f_skip99, X(0), [])
+    b.move(lit_tw_skip, X(1))
+    b.call_ext(2, "lists", "takewhile")                 # [1, 2] (never hits 99)
+    b.is_eq_exact(220, X(0), lit_12)
+
+    # Short-circuit FIFO mailbox check for takewhile: expects 1, 2, 5 then empty
+    b.bif0("erlang", "self", X(2))
+    b.make_fun3(f_send_lt5, X(0), [X(2)])
+    b.move(lit_tw_send, X(1))
+    b.call_ext(2, "lists", "takewhile")                 # [1, 2]
+    b.is_eq_exact(220, X(0), lit_12)
+    b.move(I(1), X(0)); b.call(1, 223)
+    b.move(I(2), X(0)); b.call(1, 223)
+    b.move(I(5), X(0)); b.call(1, 223)
+    b.call(0, 226)                                      # assert mailbox empty
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), I(8), Y(0))  # Y0 = 256
+
+    # Nested takewhile inside lists:map: [[1,2],[1]]
+    b.make_fun3(f_lt4, X(2), [])
+    b.make_fun3(f_nested_tw, X(0), [X(2)])
+    b.move(lit_nested, X(1))
+    b.call_ext(2, "lists", "map")
+    b.get_list(X(0), X(1), X(2))
+    b.get_list(X(2), X(3), X(4))
+    b.is_nil(220, X(4))
+    b.is_eq_exact(220, X(1), lit_12)
+    b.is_eq_exact(220, X(3), lit_1)
+
+    # 4. lists:dropwhile/2 empty, all, none, prefix, env, skip-crash, FIFO send-count
+    b.make_fun3(f_lt4, X(0), [])
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "dropwhile")
+    b.is_nil(220, X(0))
+
+    b.make_fun3(f_lt10, X(0), [])
+    b.move(lit_123, X(1))
+    b.call_ext(2, "lists", "dropwhile")
+    b.is_nil(220, X(0))
+
+    b.make_fun3(f_lt0, X(0), [])
+    b.move(lit_123, X(1))
+    b.call_ext(2, "lists", "dropwhile")
+    b.is_eq_exact(220, X(0), lit_123)
+
+    b.make_fun3(f_lt4, X(0), [])
+    b.move(lit_tw_mix, X(1))
+    b.call_ext(2, "lists", "dropwhile")                 # [4, 1, 2]
+    b.move(I(0), X(1))
+    b.call(2, 207)                                      # 7
+    b.is_eq_exact(220, X(0), I(7))
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), X(0), Y(0))  # Y0 = 263
+
+    b.make_fun3(f_lt_env, X(0), [I(6)])
+    b.move(lit_tw_env, X(1))
+    b.call_ext(2, "lists", "dropwhile")                 # [6, 3, 1]
+    b.move(I(0), X(1))
+    b.call(2, 207)                                      # 10
+    b.is_eq_exact(220, X(0), I(10))
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), X(0), Y(0))  # Y0 = 273
+
+    b.make_fun3(f_skip99, X(0), [])
+    b.move(lit_tw_skip, X(1))
+    b.call_ext(2, "lists", "dropwhile")                 # [3, 99] (never hits 99)
+    b.get_list(X(0), X(1), X(2))
+    b.get_list(X(2), X(3), X(4))
+    b.is_nil(220, X(4))
+    b.is_eq_exact(220, X(1), I(3))
+    b.is_eq_exact(220, X(3), I(99))
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), X(3), Y(0))  # Y0 = 372
+
+    # Short-circuit FIFO mailbox check for dropwhile: expects 1, 2, 5 then empty
+    b.bif0("erlang", "self", X(2))
+    b.make_fun3(f_send_lt5, X(0), [X(2)])
+    b.move(lit_tw_send, X(1))
+    b.call_ext(2, "lists", "dropwhile")                 # [5, 6, 7]
+    b.move(I(0), X(1))
+    b.call(2, 207)                                      # 18
+    b.is_eq_exact(220, X(0), I(18))
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), X(0), Y(0))  # Y0 = 390
+    b.move(I(1), X(0)); b.call(1, 223)
+    b.move(I(2), X(0)); b.call(1, 223)
+    b.move(I(5), X(0)); b.call(1, 223)
+    b.call(0, 226)                                      # assert mailbox empty
+    b.gc_bif2(220, 2, "erlang", "+", Y(0), I(8), Y(0))  # Y0 = 398
+
+    b.put_tuple2(X(0), [b.A("ok"), Y(0)])
+    b.deallocate(5)
+    b.ret()
+
+    # === multi_asset/0 -> {ok, multi_ok} ===
+    # Verifies concurrent open handles for real pal-test hello.txt & config.txt.
+    b.label(3)
+    b.func_info("multi_asset", 0)
+    b.label(4)
+    b.allocate(2, 0)
+    # 1. Open hello.txt (15 bytes)
+    b.move(lit_hello_hash, X(0))
+    b.call_ext(1, "rbt_cap", "pkg_open_bin")
+    b.is_tuple(220, X(0))
+    b.test_arity(220, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, Y(0))                  # Y0 = hello handle
+    b.get_tuple_element(X(0), 2, X(2))
+    b.is_eq_exact(220, X(1), b.A("ok"))
+    b.is_eq_exact(220, X(2), I(len(PAL_TEST_HELLO_BYTES)))
+
+    # 2. Open config.txt (17 bytes) while hello.txt is STILL open
+    b.move(lit_config_hash, X(0))
+    b.call_ext(1, "rbt_cap", "pkg_open_bin")
+    b.is_tuple(220, X(0))
+    b.test_arity(220, X(0), 3)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, Y(1))                  # Y1 = config handle
+    b.get_tuple_element(X(0), 2, X(2))
+    b.is_eq_exact(220, X(1), b.A("ok"))
+    b.is_eq_exact(220, X(2), I(len(PAL_TEST_CONFIG_BYTES)))
+
+    # 3. Read full hello.txt
+    b.move(Y(0), X(0))
+    b.move(I(0), X(1))
+    b.move(I(15), X(2))
+    b.call_ext(3, "rbt_cap", "pkg_read")
+    b.is_eq_exact(220, X(0), lit_hello_bytes)
+
+    # 4. Stream-read config.txt in two chunks + EOF
+    b.move(Y(1), X(0))
+    b.move(I(0), X(1))
+    b.move(I(10), X(2))
+    b.call_ext(3, "rbt_cap", "pkg_read")
+    b.is_eq_exact(220, X(0), lit_cfg_c1)
+
+    b.move(Y(1), X(0))
+    b.move(I(10), X(1))
+    b.move(I(16), X(2))
+    b.call_ext(3, "rbt_cap", "pkg_read")
+    b.is_eq_exact(220, X(0), lit_cfg_c2)
+
+    b.move(Y(1), X(0))
+    b.move(I(17), X(1))
+    b.move(I(8), X(2))
+    b.call_ext(3, "rbt_cap", "pkg_read")
+    b.is_eq_exact(220, X(0), lit_empty_bin)
+
+    # 5. Close hello.txt; config.txt MUST remain readable
+    b.move(Y(0), X(0))
+    b.call_ext(1, "rbt_cap", "pkg_close")
+    b.is_eq_exact(220, X(0), b.A("ok"))
+
+    b.move(Y(1), X(0))
+    b.move(I(0), X(1))
+    b.move(I(3), X(2))
+    b.call_ext(3, "rbt_cap", "pkg_read")
+    b.is_eq_exact(220, X(0), lit_cfg_p3)
+
+    # Stale hello.txt read/close -> {error, enoent}
+    b.move(Y(0), X(0))
+    b.move(I(0), X(1))
+    b.move(I(4), X(2))
+    b.call_ext(3, "rbt_cap", "pkg_read")
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(220, X(1), b.A("error"))
+    b.is_eq_exact(220, X(2), b.A("enoent"))
+
+    b.move(Y(0), X(0))
+    b.call_ext(1, "rbt_cap", "pkg_close")
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(220, X(1), b.A("error"))
+    b.is_eq_exact(220, X(2), b.A("enoent"))
+
+    # 6. Close config.txt; stale read/close -> {error, enoent}
+    b.move(Y(1), X(0))
+    b.call_ext(1, "rbt_cap", "pkg_close")
+    b.is_eq_exact(220, X(0), b.A("ok"))
+
+    b.move(Y(1), X(0))
+    b.move(I(0), X(1))
+    b.move(I(4), X(2))
+    b.call_ext(3, "rbt_cap", "pkg_read")
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(220, X(1), b.A("error"))
+    b.is_eq_exact(220, X(2), b.A("enoent"))
+
+    b.move(Y(1), X(0))
+    b.call_ext(1, "rbt_cap", "pkg_close")
+    b.get_tuple_element(X(0), 0, X(1))
+    b.get_tuple_element(X(0), 1, X(2))
+    b.is_eq_exact(220, X(1), b.A("error"))
+    b.is_eq_exact(220, X(2), b.A("enoent"))
+
+    b.put_tuple2(X(0), [b.A("ok"), b.A("multi_ok")])
+    b.deallocate(2)
+    b.ret()
+
+    # === tail_case/1 (1..4) ===
+    b.label(9)
+    b.func_info("tail_case", 1)
+    b.label(10)
+    b.select_val(X(0), 220, [(I(1), 11), (I(2), 12), (I(3), 13), (I(4), 14)])
+    b.label(11)
+    b.move(lit_12, X(0))
+    b.move(lit_4050, X(1))
+    b.call_ext_only(2, "lists", "zip")
+    b.label(12)
+    b.move(lit_pairs_123, X(0))
+    b.call_ext_only(1, "lists", "unzip")
+    b.label(13)
+    b.make_fun3(f_lt4, X(0), [])
+    b.move(lit_tw_mix, X(1))
+    b.call_ext_only(2, "lists", "takewhile")
+    b.label(14)
+    b.make_fun3(f_lt4, X(0), [])
+    b.move(lit_tw_mix, X(1))
+    b.call_ext_only(2, "lists", "dropwhile")
+
+    # === preempt_main/0 -> {ok, Sum} ===
+    b.label(19)
+    b.func_info("preempt_main", 0)
+    b.label(20)
+    b.allocate(2, 0)
+    b.move(I(25), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 204)                                      # range(1..25)
+    b.move(X(0), Y(0))
+    b.make_fun3(f_preempt, X(0), [])
+    b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "takewhile")                 # 1..15 -> sum 120
+    b.move(I(0), X(1))
+    b.call(2, 207)
+    b.move(X(0), Y(1))
+    b.make_fun3(f_preempt, X(0), [])
+    b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "dropwhile")                 # 16..25 -> sum 205
+    b.move(I(0), X(1))
+    b.call(2, 207)
+    b.gc_bif2(220, 2, "erlang", "+", Y(1), X(0), X(1))  # 325
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(2)
+    b.ret()
+
+    # === grow_main/0 -> {ok, Sum} (forces GC + 3p->4p dynamic arena growth) ===
+    b.label(21)
+    b.func_info("grow_main", 0)
+    b.label(22)
+    b.allocate(2, 0)
+    b.move(I(80), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 204)                                      # range(1..80) (160 words)
+    b.move(X(0), Y(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "zip")                       # 400 words -> grows 3p->4p!
+    b.call_ext(1, "lists", "unzip")                     # 323 words
+    b.get_tuple_element(X(0), 0, X(1))
+    b.move(X(1), Y(0))
+    b.make_fun3(f_lt_env50, X(0), [])
+    b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "takewhile")                 # 1..50 -> sum 1275
+    b.move(I(0), X(1))
+    b.call(2, 207)
+    b.move(X(0), Y(1))
+    b.make_fun3(f_lt_env50, X(0), [])
+    b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "dropwhile")                 # 51..80 -> sum 1965
+    b.move(I(0), X(1))
+    b.call(2, 207)
+    b.gc_bif2(220, 2, "erlang", "+", Y(1), X(0), X(1))  # 3240
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(2)
+    b.ret()
+
+    # === crash_case/1 (1..2) ===
+    b.label(23)
+    b.func_info("crash_case", 1)
+    b.label(24)
+    b.select_val(X(0), 220, [(I(1), 25), (I(2), 26)])
+    b.label(25)
+    b.make_fun3(f_boom, X(0), [])
+    b.move(lit_123, X(1))
+    b.call_ext_only(2, "lists", "takewhile")
+    b.label(26)
+    b.make_fun3(f_boom, X(0), [])
+    b.move(lit_123, X(1))
+    b.call_ext_only(2, "lists", "dropwhile")
+
+    # === cc_case/1 (1..4) ===
+    b.label(29)
+    b.func_info("cc_case", 1)
+    b.label(30)
+    b.select_val(X(0), 220, [(I(1), 31), (I(2), 32), (I(3), 33), (I(4), 34)])
+    b.label(31)
+    b.make_fun3(f_bad42, X(0), [])
+    b.move(lit_123, X(1))
+    b.call_ext_only(2, "lists", "takewhile")
+    b.label(32)
+    b.make_fun3(f_badtup, X(0), [])
+    b.move(lit_1, X(1))
+    b.call_ext_only(2, "lists", "takewhile")
+    b.label(33)
+    b.make_fun3(f_bad42, X(0), [])
+    b.move(lit_123, X(1))
+    b.call_ext_only(2, "lists", "dropwhile")
+    b.label(34)
+    b.make_fun3(f_badtup, X(0), [])
+    b.move(lit_1, X(1))
+    b.call_ext_only(2, "lists", "dropwhile")
+
+    # === badarg_case/1 (1..26) ===
+    b.label(39)
+    b.func_info("badarg_case", 1)
+    b.label(40)
+    b.select_val(
+        X(0),
+        220,
+        [(I(i), 40 + i) for i in range(1, 27)],
+    )
+    # 1: zip len mismatch 1 < 2
+    b.label(41)
+    b.move(lit_1, X(0)); b.move(lit_12, X(1)); b.call_ext_only(2, "lists", "zip")
+    # 2: zip len mismatch 2 > 1
+    b.label(42)
+    b.move(lit_12, X(0)); b.move(lit_1, X(1)); b.call_ext_only(2, "lists", "zip")
+    # 3: zip [] vs [1]
+    b.label(43)
+    b.move(NIL(), X(0)); b.move(lit_1, X(1)); b.call_ext_only(2, "lists", "zip")
+    # 4: zip [1] vs []
+    b.label(44)
+    b.move(lit_1, X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "zip")
+    # 5: zip non-list left
+    b.label(45)
+    b.move(b.A("bad"), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "zip")
+    # 6: zip non-list right
+    b.label(46)
+    b.move(NIL(), X(0)); b.move(I(7), X(1)); b.call_ext_only(2, "lists", "zip")
+    # 7: zip improper left
+    b.label(47)
+    b.test_heap(2, 0); b.put_list(I(1), I(2), X(0)); b.move(lit_1, X(1))
+    b.call_ext_only(2, "lists", "zip")
+    # 8: zip improper right
+    b.label(48)
+    b.test_heap(2, 0); b.put_list(I(1), I(2), X(1)); b.move(lit_1, X(0))
+    b.call_ext_only(2, "lists", "zip")
+    # 9: unzip non-list
+    b.label(49)
+    b.move(b.A("bad"), X(0)); b.call_ext_only(1, "lists", "unzip")
+    # 10: unzip improper tail
+    b.label(50)
+    b.test_heap(5, 0); b.put_tuple2(X(1), [I(1), I(2)]); b.put_list(X(1), b.A("bad"), X(0))
+    b.call_ext_only(1, "lists", "unzip")
+    # 11: unzip non-tuple element
+    b.label(51)
+    b.move(lit_1, X(0)); b.call_ext_only(1, "lists", "unzip")
+    # 12: unzip 1-tuple element
+    b.label(52)
+    b.test_heap(4, 0); b.put_tuple2(X(1), [I(1)]); b.put_list(X(1), NIL(), X(0))
+    b.call_ext_only(1, "lists", "unzip")
+    # 13: unzip 3-tuple element
+    b.label(53)
+    b.test_heap(6, 0); b.put_tuple2(X(1), [I(1), I(2), I(3)]); b.put_list(X(1), NIL(), X(0))
+    b.call_ext_only(1, "lists", "unzip")
+    # 14: unzip map element (must reject BEAM_HDR_MAP_MAGIC)
+    b.label(54)
+    b.test_heap(2, 0); b.put_list(lit_empty_map, NIL(), X(0))
+    b.call_ext_only(1, "lists", "unzip")
+    # 15: unzip closure element (must reject BEAM_HDR_FUN_MAGIC)
+    b.label(55)
+    b.make_fun3(f_lt4, X(1), [])
+    b.test_heap(2, 2); b.put_list(X(1), NIL(), X(0))
+    b.call_ext_only(1, "lists", "unzip")
+    # 16: takewhile non-fun
+    b.label(56)
+    b.move(I(42), X(0)); b.move(lit_123, X(1)); b.call_ext_only(2, "lists", "takewhile")
+    # 17: takewhile wrong arity
+    b.label(57)
+    b.make_fun3(f_two_arg, X(0), []); b.move(lit_123, X(1)); b.call_ext_only(2, "lists", "takewhile")
+    # 18: takewhile wrong arity on []
+    b.label(58)
+    b.make_fun3(f_two_arg, X(0), []); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "takewhile")
+    # 19: takewhile non-list
+    b.label(59)
+    b.make_fun3(f_lt4, X(0), []); b.move(I(99), X(1)); b.call_ext_only(2, "lists", "takewhile")
+    # 20: takewhile improper
+    b.label(60)
+    b.make_fun3(f_lt4, X(0), [])
+    b.test_heap(2, 1); b.put_list(I(1), I(2), X(1))
+    b.call_ext_only(2, "lists", "takewhile")
+    # 21: takewhile non-tail bif2
+    b.label(61)
+    b.make_fun3(f_lt4, X(0), [])
+    b.bif2(0, "lists", "takewhile", X(0), lit_123, X(0))
+    b.ret()
+    # 22: dropwhile non-fun
+    b.label(62)
+    b.move(b.A("bad"), X(0)); b.move(lit_123, X(1)); b.call_ext_only(2, "lists", "dropwhile")
+    # 23: dropwhile wrong arity
+    b.label(63)
+    b.make_fun3(f_two_arg, X(0), []); b.move(lit_123, X(1)); b.call_ext_only(2, "lists", "dropwhile")
+    # 24: dropwhile wrong arity on []
+    b.label(64)
+    b.make_fun3(f_two_arg, X(0), []); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "dropwhile")
+    # 25: dropwhile non-list
+    b.label(65)
+    b.make_fun3(f_lt4, X(0), []); b.move(b.A("bad"), X(1)); b.call_ext_only(2, "lists", "dropwhile")
+    # 26: dropwhile improper
+    b.label(66)
+    b.make_fun3(f_lt4, X(0), [])
+    b.test_heap(2, 1); b.put_list(I(1), I(2), X(1))
+    b.call_ext_only(2, "lists", "dropwhile")
+
+    # === cycle_case/2 (List, Kind 1..5) ===
+    b.label(73)
+    b.func_info("cycle_case", 2)
+    b.label(74)
+    b.select_val(X(1), 220, [(I(1), 75), (I(2), 76), (I(3), 77), (I(4), 78), (I(5), 79)])
+    b.label(75)
+    b.move(lit_1, X(1)); b.call_ext_only(2, "lists", "zip")
+    b.label(76)
+    b.move(X(0), X(1)); b.move(lit_1, X(0)); b.call_ext_only(2, "lists", "zip")
+    b.label(77)
+    b.call_ext_only(1, "lists", "unzip")
+    b.label(78)
+    b.move(X(0), X(1)); b.make_fun3(f_lt4, X(0), []); b.call_ext_only(2, "lists", "takewhile")
+    b.label(79)
+    b.move(X(0), X(1)); b.make_fun3(f_lt4, X(0), []); b.call_ext_only(2, "lists", "dropwhile")
+
+    # === heap_limit_case/1 (1..2) under tight 3-page cap (512 words) ===
+    b.label(95)
+    b.func_info("heap_limit_case", 1)
+    b.label(96)
+    b.select_val(X(0), 220, [(I(1), 97), (I(2), 98)])
+    # 1: zip 80+80 -> needs 400 words + 160 input = 560 > 512
+    b.label(97)
+    b.allocate(1, 0)
+    b.move(I(80), X(0)); b.move(NIL(), X(1)); b.call(2, 204)
+    b.move(X(0), X(1))
+    b.call_ext_last(2, "lists", "zip", 1)
+    # 2: unzip 75 pairs -> needs 303 words + 375 input = 678 > 512
+    b.label(98)
+    b.allocate(1, 0)
+    b.move(I(75), X(0)); b.move(NIL(), X(1)); b.call(2, 216)
+    b.call_ext_last(1, "lists", "unzip", 1)
+
+    # === unknown_case/1 (1..5) ===
+    b.label(101)
+    b.func_info("unknown_case", 1)
+    b.label(102)
+    b.select_val(X(0), 220, [(I(1), 103), (I(2), 104), (I(3), 105), (I(4), 106), (I(5), 107)])
+    b.label(103)
+    b.move(NIL(), X(0)); b.call_ext_only(1, "lists", "zip")
+    b.label(104)
+    b.move(NIL(), X(0)); b.move(NIL(), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "zip")
+    b.label(105)
+    b.move(NIL(), X(0)); b.move(NIL(), X(1)); b.call_ext_only(2, "lists", "unzip")
+    b.label(106)
+    b.move(NIL(), X(0)); b.call_ext_only(1, "lists", "takewhile")
+    b.label(107)
+    b.move(NIL(), X(0)); b.move(NIL(), X(1)); b.move(NIL(), X(2)); b.call_ext_only(3, "lists", "dropwhile")
+
+    # === gc_takewhile_env/0 -> {ok, Sum} (Cheney GC survival mid-takewhile) ===
+    b.label(113)
+    b.func_info("gc_takewhile_env", 0)
+    b.label(114)
+    b.allocate(1, 0)
+    b.move(I(30), X(0)); b.move(NIL(), X(1)); b.call(2, 204)
+    b.test_heap(3, 1)
+    b.put_tuple2(X(2), [I(21), b.A("tag")])
+    b.move(X(0), X(1))
+    b.make_fun3(f_gt_env, X(0), [X(2)])
+    b.call_ext(2, "lists", "takewhile")                 # 1..20 -> sum 210
+    b.move(I(0), X(1))
+    b.call(2, 207)
+    b.put_tuple2(X(0), [b.A("ok"), X(0)])
+    b.deallocate(1)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Lambda bodies
+    # ------------------------------------------------------------------
+    b.label(120); b.func_info("f_lt4", 1); b.label(121)
+    b.bif2(220, "erlang", "<", X(0), I(4), X(0)); b.ret()
+
+    b.label(122); b.func_info("f_lt10", 1); b.label(123)
+    b.bif2(220, "erlang", "<", X(0), I(10), X(0)); b.ret()
+
+    b.label(124); b.func_info("f_lt0", 1); b.label(125)
+    b.bif2(220, "erlang", "<", X(0), I(0), X(0)); b.ret()
+
+    b.label(126); b.func_info("f_lt_env", 2); b.label(127)
+    b.bif2(220, "erlang", "<", X(0), X(1), X(0)); b.ret()
+
+    b.label(128); b.func_info("f_skip99", 1); b.label(129)
+    b.is_eq_exact(130, X(0), I(99))
+    b.badmatch(X(0))
+    b.label(130)
+    b.bif2(220, "erlang", "<", X(0), I(3), X(0)); b.ret()
+
+    b.label(131); b.func_info("f_send_lt5", 2); b.label(132)
+    b.allocate(1, 2)
+    b.move(X(0), Y(0))
+    b.move(X(1), X(0))
+    b.move(Y(0), X(1))
+    b.send()
+    b.bif2(220, "erlang", "<", Y(0), I(5), X(0))
+    b.deallocate(1); b.ret()
+
+    b.label(133); b.func_info("f_nested_tw", 2); b.label(134)
+    b.move(X(0), X(2)); b.move(X(1), X(0)); b.move(X(2), X(1))
+    b.call_ext_only(2, "lists", "takewhile")
+
+    b.label(135); b.func_info("f_boom", 1); b.label(136)
+    b.is_eq_exact(137, X(0), I(2))
+    b.badmatch(X(0))
+    b.label(137)
+    b.move(b.A("true"), X(0)); b.ret()
+
+    b.label(138); b.func_info("f_bad42", 1); b.label(139)
+    b.move(I(42), X(0)); b.ret()
+
+    b.label(140); b.func_info("f_badtup", 1); b.label(141)
+    b.move(lit_bad_tup, X(0)); b.ret()
+
+    b.label(142); b.func_info("f_preempt", 1); b.label(143)
+    b.allocate(1, 1)
+    b.move(X(0), Y(0))
+    b.move(I(5), X(0))
+    b.call(1, 214)
+    b.bif2(220, "erlang", "=<", Y(0), I(15), X(0))
+    b.deallocate(1); b.ret()
+
+    b.label(144); b.func_info("f_gt_env", 2); b.label(145)
+    b.allocate(2, 2)
+    b.move(X(0), Y(0))
+    b.get_tuple_element(X(1), 0, Y(1))
+    b.move(I(6), X(0))
+    b.call(1, 218)                                      # churn 6 tuples (triggers GC!)
+    b.bif2(220, "erlang", "<", Y(0), Y(1), X(0))
+    b.deallocate(2); b.ret()
+
+    b.label(146); b.func_info("f_lt_env50", 1); b.label(147)
+    b.bif2(220, "erlang", "=<", X(0), I(50), X(0)); b.ret()
+
+    b.label(148); b.func_info("f_two_arg", 2); b.label(149)
+    b.gc_bif2(220, 2, "erlang", "+", X(0), X(1), X(0)); b.ret()
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    # sum_pairs(List) -> sum of A+B
+    b.label(200); b.func_info("sum_pairs", 1); b.label(201)
+    b.move(I(0), X(1))
+    b.call_only(2, 202)
+    b.label(202)
+    b.is_nil(203, X(0)); b.move(X(1), X(0)); b.ret()
+    b.label(203)
+    b.get_list(X(0), X(2), X(0))
+    b.get_tuple_element(X(2), 0, X(3))
+    b.get_tuple_element(X(2), 1, X(4))
+    b.gc_bif2(220, 5, "erlang", "+", X(1), X(3), X(1))
+    b.gc_bif2(220, 5, "erlang", "+", X(1), X(4), X(1))
+    b.call_only(2, 202)
+
+    # range(N, Acc) -> [1..N | Acc]
+    b.label(204)
+    b.is_eq_exact(205, X(0), I(0)); b.move(X(1), X(0)); b.ret()
+    b.label(205)
+    b.test_heap(2, 2); b.put_list(X(0), X(1), X(1))
+    b.gc_bif2(220, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 204)
+
+    # sum_list(List, Acc)
+    b.label(206); b.func_info("sum_list", 2); b.label(207)
+    b.is_nil(208, X(0)); b.move(X(1), X(0)); b.ret()
+    b.label(208)
+    b.get_list(X(0), X(2), X(0))
+    b.gc_bif2(220, 3, "erlang", "+", X(1), X(2), X(1))
+    b.call_only(2, 207)
+
+    # burn(N) -> ok
+    b.label(213); b.func_info("burn", 1); b.label(214)
+    b.is_eq_exact(215, X(0), I(0)); b.move(b.A("ok"), X(0)); b.ret()
+    b.label(215)
+    b.gc_bif2(220, 1, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(1, 214)
+
+    # pair_range(N, Acc) -> [{1,1}..{N,N} | Acc]
+    b.label(216)
+    b.is_eq_exact(217, X(0), I(0)); b.move(X(1), X(0)); b.ret()
+    b.label(217)
+    b.test_heap(5, 2)
+    b.put_tuple2(X(2), [X(0), X(0)])
+    b.put_list(X(2), X(1), X(1))
+    b.gc_bif2(220, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 216)
+
+    # churn(N) -> ok (allocates N 4-tuples to trigger GC)
+    b.label(218)
+    b.is_eq_exact(219, X(0), I(0)); b.move(b.A("ok"), X(0)); b.ret()
+    b.label(219)
+    b.test_heap(5, 1)
+    b.put_tuple2(X(1), [X(0), X(0), X(0), X(0)])
+    b.gc_bif2(220, 1, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(1, 218)
+
+    # expect_recv(Expected) -> ok
+    b.label(222); b.func_info("expect_recv", 1); b.label(223)
+    b.loop_rec(224, X(1))
+    b.remove_message()
+    b.is_eq_exact(220, X(1), X(0))
+    b.move(b.A("ok"), X(0))
+    b.ret()
+    b.label(224)
+    b.wait(223)
+
+    # assert_empty() -> ok
+    b.label(225); b.func_info("assert_empty", 0); b.label(226)
+    b.loop_rec(227, X(0))
+    b.badmatch(X(0))
+    b.label(227)
+    b.timeout()
+    b.move(b.A("ok"), X(0))
+    b.ret()
+
+    # Assert trap
+    b.label(220)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -8985,6 +9792,7 @@ FIXTURES = {
     "w13_lists_hof2": build_w13_lists_hof2,
     "w14_maps_hof": build_w14_maps_hof,
     "w15_hof_extra": build_w15_hof_extra,
+    "w16_lists_more": build_w16_lists_more,
 }
 
 

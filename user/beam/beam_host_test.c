@@ -36,11 +36,16 @@ static void host_free_pages(void *ctx, void *ptr, size_t bytes) {
     }
 }
 
-/* Real kernel-provisioned Packages/1 "pal-test" hello.txt asset (os/pal_probe.fs). */
+/* Real kernel-provisioned Packages/1 "pal-test" hello.txt & config.txt assets (os/pal_probe.fs). */
 static const uint8_t k_pal_hello_bytes[] = "from-packages-1";
 static const uint64_t k_pal_hello_hi = 0xF694CE8DD5ED3057ULL;
 static const uint64_t k_pal_hello_lo = 0x69B458AD8C5C2657ULL;
 static const uint64_t k_pal_hello_size = sizeof(k_pal_hello_bytes) - 1U;
+
+static const uint8_t k_pal_config_bytes[] = "rbt-pal-w2-config";
+static const uint64_t k_pal_config_hi = 0xFB7E1B4715060B78ULL;
+static const uint64_t k_pal_config_lo = 0xBAF03003C07846C4ULL;
+static const uint64_t k_pal_config_size = sizeof(k_pal_config_bytes) - 1U;
 
 /* ========================================================================= */
 /* Deterministic mock capability provider                                    */
@@ -3720,6 +3725,353 @@ static int test_w15_hof_extra(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+/* Multi-asset mock store (concurrent open handles for hello.txt & config.txt). */
+typedef struct multi_asset_slot {
+    int open;
+    int64_t handle;
+    uint64_t size;
+    const uint8_t *data;
+} multi_asset_slot_t;
+
+typedef struct multi_cap_ctx {
+    int granted;
+    int revoked;
+    multi_asset_slot_t slots[2];
+    int64_t next_handle;
+} multi_cap_ctx_t;
+
+static int mock_multi_pkg_open(void *ctx, uint64_t hi, uint64_t lo,
+                               int64_t *out_handle, uint64_t *out_size) {
+    multi_cap_ctx_t *c = (multi_cap_ctx_t *)ctx;
+    if (!c->granted || c->revoked) {
+        return -1;
+    }
+    const uint8_t *data = NULL;
+    uint64_t size = 0U;
+    if (hi == k_pal_hello_hi && lo == k_pal_hello_lo) {
+        data = k_pal_hello_bytes;
+        size = k_pal_hello_size;
+    } else if (hi == k_pal_config_hi && lo == k_pal_config_lo) {
+        data = k_pal_config_bytes;
+        size = k_pal_config_size;
+    } else {
+        return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!c->slots[i].open) {
+            c->slots[i].open = 1;
+            c->slots[i].handle = c->next_handle++;
+            c->slots[i].size = size;
+            c->slots[i].data = data;
+            *out_handle = c->slots[i].handle;
+            *out_size = size;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int mock_multi_pkg_read(void *ctx, int64_t handle, uint64_t offset,
+                               void *dst, size_t len, int64_t *out_read) {
+    multi_cap_ctx_t *c = (multi_cap_ctx_t *)ctx;
+    if (c->revoked) {
+        return -BEAM_CAP_ERR_REVOKED;
+    }
+    if (!c->granted) {
+        return -BEAM_CAP_ERR_PERM;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (c->slots[i].open && c->slots[i].handle == handle) {
+            if (offset >= c->slots[i].size) {
+                *out_read = 0;
+                return 0;
+            }
+            size_t avail = (size_t)(c->slots[i].size - offset);
+            size_t n = (len < avail) ? len : avail;
+            if (n > 0U) {
+                memcpy(dst, c->slots[i].data + offset, n);
+            }
+            *out_read = (int64_t)n;
+            return 0;
+        }
+    }
+    return -BEAM_CAP_ERR_NOENT;
+}
+
+static int mock_multi_pkg_close(void *ctx, int64_t handle) {
+    multi_cap_ctx_t *c = (multi_cap_ctx_t *)ctx;
+    if (c->revoked) {
+        return -BEAM_CAP_ERR_REVOKED;
+    }
+    if (!c->granted) {
+        return -BEAM_CAP_ERR_PERM;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (c->slots[i].open && c->slots[i].handle == handle) {
+            c->slots[i].open = 0;
+            c->slots[i].handle = 0;
+            return 0;
+        }
+    }
+    return -BEAM_CAP_ERR_NOENT;
+}
+
+static int test_w16_lists_more(const uint8_t *beam, size_t len) {
+    host_alloc_ctx_t actx = { 0 };
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    host_cap_ctx_t cctx = { 0 };
+    beam_cap_ops_t cops = { &cctx, mock_clock_ns, mock_get_random, mock_pkg_open,
+                            mock_pkg_read, mock_pkg_close, mock_write_log };
+    static beam_vm_t vm;
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0U;
+
+    /* 1. main/0 -> {ok, 398} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w16_lists_more");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w16 main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 398),
+          "w16 main returns {ok, 398}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. multi_asset/0 -> {ok, multi_ok} with concurrent hello.txt + config.txt */
+    multi_cap_ctx_t mctx = { 0 };
+    mctx.granted = 1;
+    mctx.next_handle = 11;
+    beam_cap_ops_t mcops = { &mctx, mock_clock_ns, mock_get_random, mock_multi_pkg_open,
+                             mock_multi_pkg_read, mock_multi_pkg_close, mock_write_log };
+    beam_vm_init(&vm, aops, mcops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "multi_asset", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn w16 multi_asset");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_atom_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, "multi_ok") &&
+          vm.stats.cap_pkg_bin_calls == 2U &&
+          vm.stats.cap_pkg_read_calls == 5U &&
+          vm.stats.cap_pkg_close_calls == 2U &&
+          !mctx.slots[0].open && !mctx.slots[1].open,
+          "w16 multi_asset verifies concurrent hello.txt + config.txt handles");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 3. tail_case(1..4) with BEAM_CP_SENTINEL return */
+    for (int i = 1; i <= 4; i++) {
+        beam_term_t arg = beam_make_int(i);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "tail_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal),
+              "w16 tail_case succeeds");
+        if (i == 1) {
+            beam_term_t h = 0, e0 = 0, e1 = 0;
+            CHECK(beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, res, &h) == BEAM_OK &&
+                  beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, h, 0U, &e0) == BEAM_OK &&
+                  beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, h, 1U, &e1) == BEAM_OK &&
+                  e0 == beam_make_int(1) && e1 == beam_make_int(40),
+                  "w16 tail zip result");
+        } else if (i == 2) {
+            beam_term_t l0 = 0, l1 = 0, h0 = 0, h1 = 0;
+            CHECK(beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, res, 0U, &l0) == BEAM_OK &&
+                  beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, res, 1U, &l1) == BEAM_OK &&
+                  beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, l0, &h0) == BEAM_OK &&
+                  beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, l1, &h1) == BEAM_OK &&
+                  h0 == beam_make_int(1) && h1 == beam_make_int(10),
+                  "w16 tail unzip result");
+        } else if (i == 3) {
+            beam_term_t h = 0;
+            CHECK(beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, res, &h) == BEAM_OK &&
+                  h == beam_make_int(1),
+                  "w16 tail takewhile result");
+        } else {
+            beam_term_t h = 0;
+            CHECK(beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, res, &h) == BEAM_OK &&
+                  h == beam_make_int(4),
+                  "w16 tail dropwhile result");
+        }
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 4. preempt_main/0 -> {ok, 325}, yields > 0 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "preempt_main", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 325) &&
+          vm.stats.yields > 0U,
+          "w16 preempt_main yields and returns {ok, 325}");
+    uint64_t preempt_yields = vm.stats.yields;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 5. grow_main/0 -> {ok, 3240}, forces GC + dynamic arena growth + exit shrink */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_main", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 3240) &&
+          vm.stats.heap_growths >= 1U &&
+          vm.stats.heap_shrinks == 1U &&
+          vm.stats.heap_peak_pages >= 4U,
+          "w16 grow_main exercises GC + 3p->4p growth + exit shrink");
+    uint64_t peak_pages = vm.stats.heap_peak_pages;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 6. gc_takewhile_env/0 -> {ok, 210}, Cheney GC survival mid-takewhile */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "gc_takewhile_env", 0U, NULL, NULL, 0U, &root) == BEAM_OK &&
+          beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 210) &&
+          vm.stats.gc_runs >= 1U,
+          "w16 gc_takewhile_env survives Cheney GC");
+    uint64_t gc_runs = vm.stats.gc_runs;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 7. Closure crashes preserve synthesized {lists, takewhile|dropwhile, 2} frame */
+    const char *crash_funs[2] = { "takewhile", "dropwhile" };
+    for (int i = 0; i < 2; i++) {
+        beam_term_t arg = beam_make_int(i + 1);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "crash_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+              "run w16 crash_case");
+        uint32_t ar = 0U;
+        beam_term_t r_trace = 0, f1 = 0, m = 0, fn = 0, fa = 0;
+        CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &ar) == BEAM_OK && ar == 2U &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_trace) == BEAM_OK &&
+              beam_buf_list_tl(buf, BEAM_MSG_MAX_WORDS, r_trace, &r_trace) == BEAM_OK &&
+              beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_trace, &f1) == BEAM_OK &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, f1, 0U, &m) == BEAM_OK &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, f1, 1U, &fn) == BEAM_OK &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, f1, 2U, &fa) == BEAM_OK &&
+              atom_eq_cstr(&vm, m, "lists") &&
+              atom_eq_cstr(&vm, fn, crash_funs[i]) &&
+              beam_term_tag(fa) == BEAM_TT_INT && beam_get_int(fa) == 2,
+              "w16 closure crash preserves synthesized HOF frame");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 8. {{case_clause, Got}, [{lists, takewhile|dropwhile, 2}, ...]} */
+    const char *cc_funs[4] = { "takewhile", "takewhile", "dropwhile", "dropwhile" };
+    for (int i = 0; i < 4; i++) {
+        beam_term_t arg = beam_make_int(i + 1);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "cc_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+              "run w16 cc_case");
+        uint32_t ar = 0U;
+        beam_term_t r_tag = 0, d0 = 0, r_trace = 0, f0 = 0, m = 0, fn = 0, fa = 0;
+        CHECK(beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &ar) == BEAM_OK && ar == 2U &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &r_tag) == BEAM_OK &&
+              beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, r_tag, &ar) == BEAM_OK && ar == 2U &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, r_tag, 0U, &d0) == BEAM_OK &&
+              atom_eq_cstr(&vm, d0, "case_clause") &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &r_trace) == BEAM_OK &&
+              beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, r_trace, &f0) == BEAM_OK &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, f0, 0U, &m) == BEAM_OK &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, f0, 1U, &fn) == BEAM_OK &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, f0, 2U, &fa) == BEAM_OK &&
+              atom_eq_cstr(&vm, m, "lists") &&
+              atom_eq_cstr(&vm, fn, cc_funs[i]) &&
+              beam_term_tag(fa) == BEAM_TT_INT && beam_get_int(fa) == 2,
+              "w16 case_clause trace matches expected HOF");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 9. 26 {badarg, Trace} cases */
+    for (int i = 1; i <= 26; i++) {
+        beam_term_t arg = beam_make_int(i);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "badarg_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badarg",
+                                     "w16_lists_more", "badarg_case", 1),
+              "w16 badarg_case trace");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 10. 5 forged cyclic list cases (zip left/right, unzip, takewhile, dropwhile) */
+    for (int i = 1; i <= 5; i++) {
+        beam_term_t args[2] = { BEAM_TERM_NIL, beam_make_int(i) };
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "cycle_case", 2U, args, NULL, 0U, &root) == BEAM_OK,
+              "spawn w16 cycle_case");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        CHECK(p != NULL && p->heap_cap >= 2U, "valid proc heap for cycle injection");
+        beam_term_t cyc = beam_make_boxed(BEAM_TT_LIST, 0U);
+        p->heap[0] = beam_make_int(1);
+        p->heap[1] = cyc;
+        p->heap_top = 2U;
+        p->x[0] = cyc;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "badarg",
+                                     "w16_lists_more", "cycle_case", 2),
+              "w16 forged cycle rejected with badarg trace");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 11. heap_limit under tight 3-page cap (zip & unzip) */
+    for (int i = 1; i <= 2; i++) {
+        beam_term_t arg = beam_make_int(i);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_set_max_proc_pages(&vm, 3U) == BEAM_OK, "set tight 3p cap");
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "heap_limit_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason, "heap_limit",
+                                     "w16_lists_more", "heap_limit_case", 1) &&
+              vm.stats.heap_limit_kills == 1U,
+              "w16 heap_limit_case enforces 3p cap");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 12. 5 unknown arities fail closed with cap_denied */
+    for (int i = 1; i <= 5; i++) {
+        beam_term_t arg = beam_make_int(i);
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w16_lists_more");
+        CHECK(beam_vm_spawn(&vm, mod_idx, "unknown_case", 1U, &arg, NULL, 0U, &root) == BEAM_OK &&
+              beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_cap_denied) && vm.stats.cap_denials == 1U,
+              "w16 unknown lists arity denied with cap_denied");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    printf("PASS: test_w16_lists_more (lists:{zip/2,unzip/1,takewhile/2,dropwhile/2} + multi-asset config.txt, tail, GC=%llu, preempt yields=%llu, grow peak=%llup, 26 badarg, 5 cyclic, 4 case_clause, 2 heap_limit, 5 cap_denied)\n",
+           (unsigned long long)gc_runs,
+           (unsigned long long)preempt_yields,
+           (unsigned long long)peak_pages);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -3729,7 +4081,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
-    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0;
+    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0, w16_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -3777,11 +4129,13 @@ int main(int argc, char **argv) {
     uint8_t *w14 = load_file(path, &w14_len);
     snprintf(path, sizeof(path), "%s/w15_hof_extra.beam", argv[1]);
     uint8_t *w15 = load_file(path, &w15_len);
+    snprintf(path, sizeof(path), "%s/w16_lists_more.beam", argv[1]);
+    uint8_t *w16 = load_file(path, &w16_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15 || !w16) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15); free(w16);
         return 2;
     }
 
@@ -3808,6 +4162,7 @@ int main(int argc, char **argv) {
     (void)test_w13_lists_hof2(w13, w13_len);
     (void)test_w14_maps_hof(w14, w14_len);
     (void)test_w15_hof_extra(w15, w15_len);
+    (void)test_w16_lists_more(w16, w16_len);
 
     free(pp);
     free(sr);
@@ -3832,6 +4187,7 @@ int main(int argc, char **argv) {
     free(w13);
     free(w14);
     free(w15);
+    free(w16);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
