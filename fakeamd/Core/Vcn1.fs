@@ -73,12 +73,15 @@ type Vcn1(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         r.[a] <- v
                         let ib = mc r.[Vcn.UVD_LMI_RBC_IB_64BIT_BAR_LOW] r.[Vcn.UVD_LMI_RBC_IB_64BIT_BAR_HIGH]
                         let ibVmid = int (r.[Vcn.UVD_LMI_RBC_IB_VMID] &&& 0xFu)
-                        let ibBuf = Array.zeroCreate<uint32> (int v)
-                        let raw = Array.zeroCreate<byte> (ibBuf.Length * 4)
-                        views.[ibVmid].ReadBytes(ib, raw, 0, raw.Length) |> ignore
-                        Buffer.BlockCopy(raw, 0, ibBuf, 0, raw.Length)
-                        let _, b = runPacket0 true ibVmid ibBuf
-                        if b then lint "dec_ib_wait" "VCN dec: REG_READ_COND_WAIT inside an IB never satisfied (dropped)"
+                        let ibDw = int v
+                        let raw = Array.zeroCreate<byte> (ibDw * 4)
+                        if not (views.[ibVmid].ReadBytes(ib, raw, 0, raw.Length)) then
+                            ctx.Lint("vcn_ib_fault", $"{ibVmid}", $"VCN dec: IB read fault at 0x{ib:x} ({ibDw} dw, vmid {ibVmid})")
+                        else
+                            let ibBuf = Array.zeroCreate<uint32> ibDw
+                            Buffer.BlockCopy(raw, 0, ibBuf, 0, raw.Length)
+                            let _, b = runPacket0 true ibVmid ibBuf
+                            if b then lint "dec_ib_wait" "VCN dec: REG_READ_COND_WAIT inside an IB never satisfied (dropped)"
                     elif a = 0 || a = Vcn.UVD_NO_OP then ()
                     else r.Write(a, v)
                     if not blocked then i <- i + 1
