@@ -71,6 +71,9 @@ let maxCodeBytes = 65536
 let maxFunctions = 64
 
 [<Literal>]
+let maxTableSize = 1024
+
+[<Literal>]
 let maxTypes = 64
 
 [<Literal>]
@@ -3123,10 +3126,18 @@ type private WasmDataSeg = {
     Bytes: byte[]
 }
 
+type private WasmElemSeg = {
+    Offset: int
+    FuncIdxs: int[]
+}
+
 type private WasmModule = {
     Types: WasmFuncType[]
     Imports: WasmImport[]
     FuncTypeIdxs: int[]
+    HasTable: bool
+    TableMin: int
+    TableMax: int
     MinPages: int
     MaxPages: int
     HasMemory: bool
@@ -3134,6 +3145,7 @@ type private WasmModule = {
     GlobalTypes: byte[]
     GlobalMuts: byte[]
     Exports: WasmExport[]
+    ElemSegs: WasmElemSeg[]
     CodeBodies: byte[][]
     DataSegs: WasmDataSeg[]
 }
@@ -3317,6 +3329,9 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
         let mutable types : WasmFuncType[] = [||]
         let mutable imports : WasmImport[] = [||]
         let mutable funcTypes : int[] = [||]
+        let mutable hasTable = false
+        let mutable tableMin = 0
+        let mutable tableMax = maxTableSize
         let mutable hasMem = false
         let mutable minPages = 0
         let mutable maxPages = maxPagesCap
@@ -3324,8 +3339,10 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
         let mutable globalTypes : byte[] = [||]
         let mutable globalMuts : byte[] = [||]
         let mutable exports : WasmExport[] = [||]
+        let mutable elemSegs : WasmElemSeg[] = [||]
         let mutable codeBodies : byte[][] = [||]
         let mutable dataSegs : WasmDataSeg[] = [||]
+        let mutable dataCountOpt : int64 option = None
         let mutable parseErr : WasiErrno option = None
 
         while r.Pos < r.Limit && parseErr.IsNone do
@@ -3419,6 +3436,48 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
                                             else arr.[i] <- tIdx
                                         i <- i + 1
                                     funcTypes <- arr
+                        | 4 -> // Table section (single funcref table with bounded limits)
+                            if hasTable then parseErr <- Some Inval
+                            else
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    if cntU <> 1u then parseErr <- Some Inval
+                                    else
+                                        match rdU8 sr with
+                                        | Err e -> parseErr <- Some e
+                                        | Ok elemType ->
+                                            if elemType <> 0x70 then parseErr <- Some Inval // funcref only
+                                            else
+                                                match rdU8 sr with
+                                                | Err e -> parseErr <- Some e
+                                                | Ok flags ->
+                                                    if flags <> 0 && flags <> 1 then parseErr <- Some Inval
+                                                    else
+                                                        match rdLebU32 sr with
+                                                        | Err e -> parseErr <- Some e
+                                                        | Ok minU ->
+                                                            if int64 minU > int64 maxTableSize then
+                                                                parseErr <- Some NoSpc
+                                                            else
+                                                                let minT = int minU
+                                                                let maxT =
+                                                                    if (flags &&& 1) <> 0 then
+                                                                        match rdLebU32 sr with
+                                                                        | Ok mxU ->
+                                                                            if int64 mxU < int64 minT then -1
+                                                                            elif int64 mxU > int64 maxTableSize then maxTableSize
+                                                                            else int mxU
+                                                                        | Err _ -> -1
+                                                                    else maxTableSize
+                                                                if maxT < minT then
+                                                                    parseErr <- Some Inval
+                                                                elif sr.Pos <> sr.Limit then
+                                                                    parseErr <- Some Inval
+                                                                else
+                                                                    hasTable <- true
+                                                                    tableMin <- minT
+                                                                    tableMax <- maxT
                         | 5 -> // Memory section
                             match rdLebU32 sr with
                             | Err e -> parseErr <- Some e
@@ -3488,6 +3547,48 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
                                         | _ -> parseErr <- Some Inval
                                         i <- i + 1
                                     exports <- arr
+                        | 9 -> // Element section (active table-0 funcref segments with strict i32.const offset)
+                            if elemSegs.Length > 0 then parseErr <- Some Inval
+                            else
+                                match rdLebU32 sr with
+                                | Err e -> parseErr <- Some e
+                                | Ok cntU ->
+                                    let cnt = int cntU
+                                    if int64 cntU > 64L then parseErr <- Some Inval
+                                    elif cnt > 0 && not hasTable then parseErr <- Some Inval
+                                    else
+                                        let totalFuncs = int64 imports.Length + int64 funcTypes.Length
+                                        let arr = Array.zeroCreate<WasmElemSeg> cnt
+                                        let mutable i = 0
+                                        while i < cnt && parseErr.IsNone do
+                                            match rdU8 sr with
+                                            | Ok 0x00 ->
+                                                match parseConstI32Expr sr, rdLebU32 sr with
+                                                | Ok off, Ok fCntU ->
+                                                    if off < 0 || int64 fCntU > int64 maxTableSize || int64 off + int64 fCntU > int64 tableMin then
+                                                        parseErr <- Some Inval
+                                                    else
+                                                        let fCnt = int fCntU
+                                                        let fIdxs = Array.zeroCreate<int> fCnt
+                                                        let mutable j = 0
+                                                        while j < fCnt && parseErr.IsNone do
+                                                            match rdLebU32 sr with
+                                                            | Err e -> parseErr <- Some e
+                                                            | Ok fIdxU ->
+                                                                if int64 fIdxU >= totalFuncs then
+                                                                    parseErr <- Some Inval
+                                                                else
+                                                                    fIdxs.[j] <- int fIdxU
+                                                            j <- j + 1
+                                                        if parseErr.IsNone then
+                                                            arr.[i] <- { Offset = off; FuncIdxs = fIdxs }
+                                                | _ -> parseErr <- Some Inval
+                                            | _ -> parseErr <- Some Inval
+                                            i <- i + 1
+                                        if parseErr.IsNone && sr.Pos <> sr.Limit then
+                                            parseErr <- Some Inval
+                                        elif parseErr.IsNone then
+                                            elemSegs <- arr
                         | 10 -> // Code section
                             match rdLebU32 sr with
                             | Err e -> parseErr <- Some e
@@ -3533,9 +3634,19 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
                                         | _ -> parseErr <- Some Inval
                                         i <- i + 1
                                     dataSegs <- arr
+                        | 12 -> // DataCount section (optional single u32; validated against section 11)
+                            match rdLebU32 sr with
+                            | Ok dcU when sr.Pos = sr.Limit ->
+                                dataCountOpt <- Some (int64 dcU)
+                            | _ -> parseErr <- Some Inval
                         | 0 -> () // custom section ignored
                         | _ -> () // skip unsupported non-essential sections
                         r.Pos <- secEnd
+
+        if parseErr.IsNone then
+            match dataCountOpt with
+            | Some dc when dc <> int64 dataSegs.Length -> parseErr <- Some Inval
+            | _ -> ()
 
         match parseErr with
         | Some e -> Err e
@@ -3543,6 +3654,9 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
             Ok { Types = types
                  Imports = imports
                  FuncTypeIdxs = funcTypes
+                 HasTable = hasTable
+                 TableMin = tableMin
+                 TableMax = tableMax
                  MinPages = minPages
                  MaxPages = maxPages
                  HasMemory = hasMem
@@ -3550,6 +3664,7 @@ let private parseWasmModule (wasm: byte[]) (maxPagesCap: int) : WasiResult<WasmM
                  GlobalTypes = globalTypes
                  GlobalMuts = globalMuts
                  Exports = exports
+                 ElemSegs = elemSegs
                  CodeBodies = codeBodies
                  DataSegs = dataSegs }
 
@@ -3599,12 +3714,55 @@ let private findMatchingElseOrEnd (code: byte[]) (startPos: int) (codeLen: int) 
                     let b = int code.[p]
                     p <- p + 1
                     if (b &&& 0x80) = 0 then doneLeb <- true
+        | 0x11 -> // call_indirect (typeIdx, tableIdx)
+            for _k = 0 to 1 do
+                let mutable doneLeb = false
+                let mutable shift = 0
+                while p < codeLen && not doneLeb && not err do
+                    if shift >= 35 then err <- true
+                    else
+                        let b = int code.[p]
+                        p <- p + 1
+                        if shift = 28 && (b &&& 0xF0) <> 0 then err <- true
+                        elif (b &&& 0x80) = 0 then doneLeb <- true
+                        else shift <- shift + 7
+                if not doneLeb then err <- true
         | 0x43 -> // f32.const (4-byte fixed LE immediate)
             if codeLen - p < 4 then err <- true
             else p <- p + 4
         | 0x44 -> // f64.const (8-byte fixed LE immediate)
             if codeLen - p < 8 then err <- true
             else p <- p + 8
+        | 0xFC -> // misc / bulk-memory prefix (sub-opcode u32 + immediates)
+            let sr = { Bytes = code; Pos = p; Limit = codeLen }
+            match rdLebU32 sr with
+            | Err _ -> err <- true
+            | Ok subOp ->
+                p <- sr.Pos
+                let skipLeb () =
+                    let lr = { Bytes = code; Pos = p; Limit = codeLen }
+                    match rdLebU32 lr with
+                    | Ok _ -> p <- lr.Pos
+                    | Err _ -> err <- true
+                match subOp with
+                | 0u | 1u | 2u | 3u | 4u | 5u | 6u | 7u -> () // saturating truncations
+                | 8u -> // memory.init (dataidx u32, reserved 0x00)
+                    skipLeb ()
+                    if not err then
+                        if p >= codeLen then err <- true
+                        else p <- p + 1
+                | 9u | 13u | 15u | 16u | 17u -> // data.drop, elem.drop, table.grow, table.size, table.fill
+                    skipLeb ()
+                | 10u -> // memory.copy (dst memidx byte, src memidx byte)
+                    if codeLen - p < 2 then err <- true
+                    else p <- p + 2
+                | 11u -> // memory.fill (dst memidx byte)
+                    if codeLen - p < 1 then err <- true
+                    else p <- p + 1
+                | 12u | 14u -> // table.init, table.copy (two u32 immediates)
+                    skipLeb ()
+                    if not err then skipLeb ()
+                | _ -> err <- true
         | _ -> ()
     if err || found < 0 then Err Inval
     else Ok (struct (found, isElse))
@@ -4178,6 +4336,7 @@ type private LinkedWasmInst = {
     Mod: WasmModule
     Mem: byte[]
     mutable MemLen: int
+    Table: int[]
     Globals: int64[]
     BoundImports: LinkedImportBinding[]
 }
@@ -4205,6 +4364,7 @@ type WasmInstance = private {
     Mod: WasmModule
     Mem: byte[]
     mutable MemLen: int
+    Table: int[]
     Globals: int64[]
     BoundImports: LinkedImportBinding[]
 }
@@ -4227,9 +4387,23 @@ let private instantiateParsedModuleOwned
             else copyBytes seg.Bytes 0 mem seg.Offset seg.Bytes.Length
         if dataErr then Err Fault
         else
-            let globals = Array.zeroCreate<int64> m.GlobalInits.Length
-            for i = 0 to m.GlobalInits.Length - 1 do globals.[i] <- m.GlobalInits.[i]
-            Ok { OwnerId = ownerId; Mod = m; Mem = mem; MemLen = memLen; Globals = globals; BoundImports = bindings }
+            let table = if m.HasTable then Array.create m.TableMin -1 else [||]
+            let totalFuncs = m.Imports.Length + m.FuncTypeIdxs.Length
+            let mutable elemErr = false
+            for i = 0 to m.ElemSegs.Length - 1 do
+                let seg = m.ElemSegs.[i]
+                if not m.HasTable || seg.Offset < 0 || int64 seg.Offset + int64 seg.FuncIdxs.Length > int64 table.Length then
+                    elemErr <- true
+                else
+                    for j = 0 to seg.FuncIdxs.Length - 1 do
+                        let fi = seg.FuncIdxs.[j]
+                        if fi < 0 || fi >= totalFuncs then elemErr <- true
+                        else table.[seg.Offset + j] <- fi
+            if elemErr then Err Inval
+            else
+                let globals = Array.zeroCreate<int64> m.GlobalInits.Length
+                for i = 0 to m.GlobalInits.Length - 1 do globals.[i] <- m.GlobalInits.[i]
+                Ok { OwnerId = ownerId; Mod = m; Mem = mem; MemLen = memLen; Table = table; Globals = globals; BoundImports = bindings }
 
 let private instantiateParsedModule
     (m: WasmModule)
@@ -4271,7 +4445,7 @@ let instantiateModule
                 match instantiateParsedModule m bindings with
                 | Err e -> Err e
                 | Ok lwi ->
-                    Ok { Host = host; Mod = lwi.Mod; Mem = lwi.Mem; MemLen = lwi.MemLen; Globals = lwi.Globals; BoundImports = lwi.BoundImports }
+                    Ok { Host = host; Mod = lwi.Mod; Mem = lwi.Mem; MemLen = lwi.MemLen; Table = lwi.Table; Globals = lwi.Globals; BoundImports = lwi.BoundImports }
 
 let instanceMemory (inst: WasmInstance) : byte[] = inst.Mem
 let instanceMemorySize (inst: WasmInstance) : int = inst.MemLen
@@ -4525,6 +4699,105 @@ let private execLinkedResumeWithMode
                     fr.CtrlDepth <- targetIdx
                     fr.Pc <- cf.EndPos
 
+        let dispatchCallTarget (fr: CallFrame) (curInst: LinkedWasmInst) (m: WasmModule) (mem: byte[]) (target: int) : unit =
+            if target < 0 then
+                trapErr <- Some Inval
+            elif target < m.Imports.Length then
+                let imp = m.Imports.[target]
+                let fType = m.Types.[imp.TypeIdx]
+                let argc = fType.Params.Length
+                let callArgs = Array.zeroCreate<int64> argc
+                for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
+                if trapErr.IsNone then
+                    match curInst.BoundImports.[target] with
+                    | BindHost (hMod, hField) ->
+                        let strippedMod = stripInterfaceVersion hMod
+                        let dispImp = { Module = strippedMod; Name = hField; TypeIdx = imp.TypeIdx }
+                        match dispatchImport host mem curInst.MemLen dispImp callArgs with
+                        | Err e -> trapErr <- Some e
+                        | Ok None -> halted <- true
+                        | Ok (Some v) ->
+                            if fType.Results.Length > 0 then push v
+                    | BindCoreFunc (targetInstIdx, targetFuncIdx, isBridge) ->
+                        let mutable cycleHit = false
+                        if isBridge then
+                            let mutable ci = 0
+                            while ci <= callDepth && not cycleHit do
+                                if frames.[ci].InstIdx = targetInstIdx && frames.[ci].FuncIdx = targetFuncIdx && frames.[ci].IsBridge then
+                                    cycleHit <- true
+                                ci <- ci + 1
+                        if cycleHit then trapErr <- Some Loop
+                        elif callDepth + 1 >= maxCallDepth then trapErr <- Some Overflow
+                        else
+                            match setupFrame (callDepth + 1) targetInstIdx targetFuncIdx callArgs isBridge with
+                            | Err e -> trapErr <- Some e
+                            | Ok nf ->
+                                callDepth <- callDepth + 1
+                                frames.[callDepth] <- nf
+                    | BindTypedBridge bridgeIdx ->
+                        if not allowBridgeYield then
+                            trapErr <- Some Loop
+                        else
+                            st.Sp <- sp
+                            st.CallDepth <- callDepth
+                            st.Fuel <- fuel
+                            st.Steps <- steps
+                            yielded <- Some (ExecYieldBridge (bridgeIdx, callArgs, fType.Results.Length > 0, st))
+                    | BindResourceOp (op, ownerId, resTypeId, dtor) ->
+                        match op with
+                        | ResOpNew ->
+                            if callArgs.Length <> 1 then trapErr <- Some Inval
+                            else
+                                match guestResourceNew host ownerId resTypeId callArgs.[0] dtor with
+                                | Ok h ->
+                                    if fType.Results.Length > 0 then push (int64 h)
+                                | Err e -> trapErr <- Some e
+                        | ResOpRep ->
+                            if callArgs.Length <> 1 then trapErr <- Some Inval
+                            else
+                                match guestResourceRep host ownerId resTypeId (int callArgs.[0]) with
+                                | Ok rep ->
+                                    if fType.Results.Length > 0 then push rep
+                                | Err e -> trapErr <- Some e
+                        | ResOpDrop ->
+                            if callArgs.Length <> 1 then trapErr <- Some Inval
+                            else
+                                match guestResourceTake host ownerId resTypeId (int callArgs.[0]) with
+                                | Err e -> trapErr <- Some e
+                                | Ok (struct (rep, _dtorOwnerId, entryDtor)) ->
+                                    match entryDtor with
+                                    | ResDtorNone -> ()
+                                    | ResDtorCallback fn ->
+                                        match enqueueCallbackDtor host rep fn with
+                                        | Err e -> trapErr <- Some e
+                                        | Ok () ->
+                                            match drainCallbackDtors host with
+                                            | Ok () -> ()
+                                            | Err e -> trapErr <- Some e
+                                    | ResDtorWasm (di, df) ->
+                                        if not allowBridgeYield then
+                                            trapErr <- Some Loop
+                                        else
+                                            st.Sp <- sp
+                                            st.CallDepth <- callDepth
+                                            st.Fuel <- fuel
+                                            st.Steps <- steps
+                                            yielded <- Some (ExecYieldResourceDrop (ownerId, resTypeId, rep, di, df, st))
+            elif target < m.Imports.Length + m.FuncTypeIdxs.Length then
+                if callDepth + 1 >= maxCallDepth then trapErr <- Some Overflow
+                else
+                    let fType = m.Types.[m.FuncTypeIdxs.[target - m.Imports.Length]]
+                    let argc = fType.Params.Length
+                    let callArgs = Array.zeroCreate<int64> argc
+                    for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
+                    if trapErr.IsNone then
+                        match setupFrame (callDepth + 1) fr.InstIdx target callArgs false with
+                        | Err e -> trapErr <- Some e
+                        | Ok nf ->
+                            callDepth <- callDepth + 1
+                            frames.[callDepth] <- nf
+            else trapErr <- Some Inval
+
         while not halted && yielded.IsNone && trapErr.IsNone && fuel > 0 do
             fuel <- fuel - 1
             steps <- steps + 1
@@ -4629,103 +4902,37 @@ let private execLinkedResumeWithMode
                             if hasRet then push rv
                             callDepth <- callDepth - 1
                 | 0x10 -> // call
-                    let target = int (readUImm fr)
+                    let targetU = readUImm fr
                     if trapErr.IsNone then
-                        if target < m.Imports.Length then
-                            let imp = m.Imports.[target]
-                            let fType = m.Types.[imp.TypeIdx]
-                            let argc = fType.Params.Length
-                            let callArgs = Array.zeroCreate<int64> argc
-                            for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
+                        if int64 targetU >= int64 (m.Imports.Length + m.FuncTypeIdxs.Length) then
+                            trapErr <- Some Inval
+                        else
+                            dispatchCallTarget fr curInst m mem (int targetU)
+                | 0x11 -> // call_indirect (typeIdx, tableIdx)
+                    let typeIdxU = readUImm fr
+                    let tableIdxU = readUImm fr
+                    if trapErr.IsNone then
+                        if tableIdxU <> 0u || not m.HasTable || int64 typeIdxU >= int64 m.Types.Length then
+                            trapErr <- Some Inval
+                        else
+                            let elemIdxU = uint32 (pop ())
                             if trapErr.IsNone then
-                                match curInst.BoundImports.[target] with
-                                | BindHost (hMod, hField) ->
-                                    let strippedMod = stripInterfaceVersion hMod
-                                    let dispImp = { Module = strippedMod; Name = hField; TypeIdx = imp.TypeIdx }
-                                    match dispatchImport host mem curInst.MemLen dispImp callArgs with
-                                    | Err e -> trapErr <- Some e
-                                    | Ok None -> halted <- true
-                                    | Ok (Some v) ->
-                                        if fType.Results.Length > 0 then push v
-                                | BindCoreFunc (targetInstIdx, targetFuncIdx, isBridge) ->
-                                    let mutable cycleHit = false
-                                    if isBridge then
-                                        let mutable ci = 0
-                                        while ci <= callDepth && not cycleHit do
-                                            if frames.[ci].InstIdx = targetInstIdx && frames.[ci].FuncIdx = targetFuncIdx && frames.[ci].IsBridge then
-                                                cycleHit <- true
-                                            ci <- ci + 1
-                                    if cycleHit then trapErr <- Some Loop
-                                    elif callDepth + 1 >= maxCallDepth then trapErr <- Some Overflow
+                                if int64 elemIdxU >= int64 curInst.Table.Length then
+                                    trapErr <- Some Fault
+                                else
+                                    let target = curInst.Table.[int elemIdxU]
+                                    if target < 0 || target >= m.Imports.Length + m.FuncTypeIdxs.Length then
+                                        trapErr <- Some Inval
                                     else
-                                        match setupFrame (callDepth + 1) targetInstIdx targetFuncIdx callArgs isBridge with
-                                        | Err e -> trapErr <- Some e
-                                        | Ok nf ->
-                                            callDepth <- callDepth + 1
-                                            frames.[callDepth] <- nf
-                                | BindTypedBridge bridgeIdx ->
-                                    if not allowBridgeYield then
-                                        trapErr <- Some Loop
-                                    else
-                                        st.Sp <- sp
-                                        st.CallDepth <- callDepth
-                                        st.Fuel <- fuel
-                                        st.Steps <- steps
-                                        yielded <- Some (ExecYieldBridge (bridgeIdx, callArgs, fType.Results.Length > 0, st))
-                                | BindResourceOp (op, ownerId, resTypeId, dtor) ->
-                                    match op with
-                                    | ResOpNew ->
-                                        if callArgs.Length <> 1 then trapErr <- Some Inval
+                                        let expectedType = m.Types.[int typeIdxU]
+                                        let actualTypeIdx =
+                                            if target < m.Imports.Length then m.Imports.[target].TypeIdx
+                                            else m.FuncTypeIdxs.[target - m.Imports.Length]
+                                        let actualType = m.Types.[actualTypeIdx]
+                                        if not (wasmTypesMatch expectedType actualType) then
+                                            trapErr <- Some Inval
                                         else
-                                            match guestResourceNew host ownerId resTypeId callArgs.[0] dtor with
-                                            | Ok h ->
-                                                if fType.Results.Length > 0 then push (int64 h)
-                                            | Err e -> trapErr <- Some e
-                                    | ResOpRep ->
-                                        if callArgs.Length <> 1 then trapErr <- Some Inval
-                                        else
-                                            match guestResourceRep host ownerId resTypeId (int callArgs.[0]) with
-                                            | Ok rep ->
-                                                if fType.Results.Length > 0 then push rep
-                                            | Err e -> trapErr <- Some e
-                                    | ResOpDrop ->
-                                        if callArgs.Length <> 1 then trapErr <- Some Inval
-                                        else
-                                            match guestResourceTake host ownerId resTypeId (int callArgs.[0]) with
-                                            | Err e -> trapErr <- Some e
-                                            | Ok (struct (rep, _dtorOwnerId, entryDtor)) ->
-                                                match entryDtor with
-                                                | ResDtorNone -> ()
-                                                | ResDtorCallback fn ->
-                                                    match enqueueCallbackDtor host rep fn with
-                                                    | Err e -> trapErr <- Some e
-                                                    | Ok () ->
-                                                        match drainCallbackDtors host with
-                                                        | Ok () -> ()
-                                                        | Err e -> trapErr <- Some e
-                                                | ResDtorWasm (di, df) ->
-                                                    if not allowBridgeYield then
-                                                        trapErr <- Some Loop
-                                                    else
-                                                        st.Sp <- sp
-                                                        st.CallDepth <- callDepth
-                                                        st.Fuel <- fuel
-                                                        st.Steps <- steps
-                                                        yielded <- Some (ExecYieldResourceDrop (ownerId, resTypeId, rep, di, df, st))
-                        elif target < m.Imports.Length + m.FuncTypeIdxs.Length then
-                            if callDepth + 1 >= maxCallDepth then trapErr <- Some Overflow
-                            else
-                                let fType = m.Types.[m.FuncTypeIdxs.[target - m.Imports.Length]]
-                                let argc = fType.Params.Length
-                                let callArgs = Array.zeroCreate<int64> argc
-                                for k = argc - 1 downto 0 do callArgs.[k] <- pop ()
-                                if trapErr.IsNone then
-                                    match setupFrame (callDepth + 1) fr.InstIdx target callArgs false with
-                                    | Err e -> trapErr <- Some e
-                                    | Ok nf ->
-                                        callDepth <- callDepth + 1
-                                        frames.[callDepth] <- nf
-                        else trapErr <- Some Inval
+                                            dispatchCallTarget fr curInst m mem target
                 | 0x1A -> pop () |> ignore // drop
                 | 0x1B -> // select
                     let c = pop ()
@@ -4968,6 +5175,67 @@ let private execLinkedResumeWithMode
                 | 0xBF -> // f64.reinterpret_i64
                     let v = pop ()
                     if trapErr.IsNone then push v
+                | 0xFC -> // bulk memory prefix (memory.copy / memory.fill)
+                    let subOp = readUImm fr
+                    if trapErr.IsNone then
+                        match subOp with
+                        | 10u -> // memory.copy (0xFC 0x0A 0x00 0x00)
+                            if fr.BodyLen - fr.Pc < 2 then
+                                trapErr <- Some Inval
+                            else
+                                let dstMem = fr.Body.[fr.Pc]
+                                let srcMem = fr.Body.[fr.Pc + 1]
+                                fr.Pc <- fr.Pc + 2
+                                if dstMem <> 0uy || srcMem <> 0uy then
+                                    trapErr <- Some Inval
+                                else
+                                    let n = int64 (uint32 (pop ()))
+                                    let src = int64 (uint32 (pop ()))
+                                    let dst = int64 (uint32 (pop ()))
+                                    if trapErr.IsNone then
+                                        if not m.HasMemory then
+                                            trapErr <- Some Inval
+                                        elif src + n > int64 curInst.MemLen || dst + n > int64 curInst.MemLen then
+                                            trapErr <- Some Fault
+                                        elif n > 0L && dst <> src then
+                                            let d = int dst
+                                            let s = int src
+                                            let len = int n
+                                            if d < s then
+                                                let mutable i = 0
+                                                while i < len do
+                                                    mem.[d + i] <- mem.[s + i]
+                                                    i <- i + 1
+                                            else
+                                                let mutable i = len - 1
+                                                while i >= 0 do
+                                                    mem.[d + i] <- mem.[s + i]
+                                                    i <- i - 1
+                        | 11u -> // memory.fill (0xFC 0x0B 0x00)
+                            if fr.BodyLen - fr.Pc < 1 then
+                                trapErr <- Some Inval
+                            else
+                                let dstMem = fr.Body.[fr.Pc]
+                                fr.Pc <- fr.Pc + 1
+                                if dstMem <> 0uy then
+                                    trapErr <- Some Inval
+                                else
+                                    let n = int64 (uint32 (pop ()))
+                                    let fillVal = byte (int (pop ()) &&& 0xFF)
+                                    let dst = int64 (uint32 (pop ()))
+                                    if trapErr.IsNone then
+                                        if not m.HasMemory then
+                                            trapErr <- Some Inval
+                                        elif dst + n > int64 curInst.MemLen then
+                                            trapErr <- Some Fault
+                                        elif n > 0L then
+                                            let d = int dst
+                                            let len = int n
+                                            let mutable i = 0
+                                            while i < len do
+                                                mem.[d + i] <- fillVal
+                                                i <- i + 1
+                        | _ -> trapErr <- Some NoSys
                 | _ -> trapErr <- Some NoSys
 
         st.Sp <- sp
@@ -5036,7 +5304,7 @@ let callInstanceFunc
             Err Inval
         else
             let lwi : LinkedWasmInst =
-                { OwnerId = 0; Mod = m; Mem = inst.Mem; MemLen = inst.MemLen; Globals = inst.Globals; BoundImports = inst.BoundImports }
+                { OwnerId = 0; Mod = m; Mem = inst.Mem; MemLen = inst.MemLen; Table = inst.Table; Globals = inst.Globals; BoundImports = inst.BoundImports }
             let res = execLinkedEntry inst.Host [| lwi |] 0 entryFunc entryArgs fuelLimit false
             inst.MemLen <- lwi.MemLen
             res

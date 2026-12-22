@@ -8878,6 +8878,458 @@ let testWave16 () =
         [ cat [ [| 0x00uy |]; opGlobalGet 0u; [| 0x0Buy |]; lebU32 1u; [| 0xAAuy |] ] ]
 
 // ============================================================================
+// Wave 17: Bulk memory (memory.copy / memory.fill) & table / elem / call_indirect
+// ============================================================================
+
+let testWave17 () =
+    let opI64Const (v: int64) =
+        let out = ResizeArray<byte>()
+        let mutable n = v
+        let mutable go = true
+        while go do
+            let b = int (n &&& 0x7FL)
+            n <- n >>> 7
+            let signBit = (b &&& 0x40) <> 0
+            if (n = 0L && not signBit) || (n = -1L && signBit) then
+                out.Add(byte b)
+                go <- false
+            else
+                out.Add(byte (b ||| 0x80))
+        cat [ [| 0x42uy |]; out.ToArray() ]
+    let opMemCopy (dstIdx: byte) (srcIdx: byte) = [| 0xFCuy; 0x0Auy; dstIdx; srcIdx |]
+    let opMemFill (dstIdx: byte) = [| 0xFCuy; 0x0Buy; dstIdx |]
+    let opMemGrow = [| 0x40uy; 0x00uy |]
+    let opCallIndirect (typeIdx: uint32) (tableIdx: uint32) = cat [ [| 0x11uy |]; lebU32 typeIdx; lebU32 tableIdx ]
+    let opIf (bt: byte) = [| 0x04uy; bt |]
+    let opElse = [| 0x05uy |]
+    let opEnd = [| 0x0Buy |]
+    let opBlock (bt: byte) = [| 0x02uy; bt |]
+    let opBr (d: uint32) = cat [ [| 0x0Cuy |]; lebU32 d ]
+    let opI32Add = [| 0x6Auy |]
+    let opI32Sub = [| 0x6Buy |]
+    let opI32Mul = [| 0x6Cuy |]
+    let opI32LeS = [| 0x4Cuy |]
+    let opI32Store8 off = cat [ [| 0x3Auy; 0x00uy |]; lebU32 (uint32 off) ]
+    let opI64Add = [| 0x7Cuy |]
+    let opI64Sub = [| 0x7Duy |]
+    let opExtendI32U = [| 0xADuy |]
+    let opDrop = [| 0x1Auy |]
+
+    let tableSec (minT: uint32) (maxTOpt: uint32 option) =
+        match maxTOpt with
+        | None -> sec 4uy (vec [ cat [ [| 0x70uy; 0x00uy |]; lebU32 minT ] ])
+        | Some mx -> sec 4uy (vec [ cat [ [| 0x70uy; 0x01uy |]; lebU32 minT; lebU32 mx ] ])
+
+    let elemSeg (off: int) (funcIdxs: uint32 list) =
+        cat [ [| 0x00uy |]; opI32Const off; [| 0x0Buy |]; vec (funcIdxs |> List.map lebU32) ]
+
+    let dataSeg (off: int) (bs: byte[]) =
+        cat [ [| 0x00uy |]; opI32Const off; [| 0x0Buy |]; lebU32 (uint32 bs.Length); bs ]
+
+    let buildFullWasm
+        (types: byte[] list)
+        (imports: byte[] list)
+        (funcs: int list)
+        (tableSecBytes: byte[])
+        (minP: int)
+        (maxP: int)
+        (exports: byte[] list)
+        (elems: byte[] list)
+        (dataCountBytes: byte[])
+        (codes: byte[] list)
+        (datas: byte[] list)
+        : byte[] =
+        cat [
+            [| 0x00uy; 0x61uy; 0x73uy; 0x6Duy; 0x01uy; 0x00uy; 0x00uy; 0x00uy |]
+            sec 1uy (vec types)
+            (if imports.IsEmpty then [||] else sec 2uy (vec imports))
+            sec 3uy (vec (funcs |> List.map (uint32 >> lebU32)))
+            tableSecBytes
+            (if maxP > 0 then memSec minP maxP else [||])
+            sec 7uy (vec exports)
+            (if elems.IsEmpty then [||] else sec 9uy (vec elems))
+            dataCountBytes
+            sec 10uy (vec codes)
+            (if datas.IsEmpty then [||] else sec 11uy (vec datas))
+        ]
+
+    let h = createHost emptyCapabilities
+
+    // --- A. Bulk memory: memory.copy (0xFC 0x0A) & memory.fill (0xFC 0x0B) ---
+    let bulkWasm =
+        buildFullWasm
+            [ funcType [ i32t; i32t; i32t ] []      // 0: (dst, src/val, len) -> ()
+              funcType [ i32t ] [ i32t ]            // 1: (delta) -> prevPages
+              funcType [ i32t ] [ i32t ] ]          // 2: (cond) -> i32
+            []
+            [ 0; 0; 1; 2; 2; 0; 0 ]
+            [||]
+            1 2
+            [ expFunc "cpy" 0; expFunc "fill" 1; expFunc "grow" 2
+              expFunc "fill_in_if" 3; expFunc "cpy_skip_bad" 4
+              expFunc "bad_cpy_res" 5; expFunc "bad_fill_res" 6 ]
+            []
+            (sec 12uy (lebU32 1u))
+            [ codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opLocalGet 2; opMemCopy 0uy 0uy ])
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opLocalGet 2; opMemFill 0uy ])
+              codeBody [] (cat [ opLocalGet 0; opMemGrow ])
+              // memory.fill (contains 0x0B!) in BOTH branches of if/else, plus block
+              codeBody [] (cat [
+                  opBlock i32t
+                  opLocalGet 0
+                  opIf 0x40uy
+                  opI32Const 16; opI32Const 0x5A; opI32Const 4; opMemFill 0uy
+                  opI32Const 111; opBr 1u
+                  opElse
+                  opI32Const 16; opI32Const 0xA5; opI32Const 4; opMemFill 0uy
+                  opI32Const 222; opBr 1u
+                  opEnd
+                  opI32Const 999
+                  opEnd ])
+              // untaken if contains memory.copy with 0x05/0x0B as reserved bytes -> must skip cleanly
+              codeBody [] (cat [
+                  opLocalGet 0
+                  opIf i32t
+                  opI32Const 0; opI32Const 0; opI32Const 0; opMemCopy 0x05uy 0x0Buy
+                  opI32Const 1
+                  opElse
+                  opI32Const 77
+                  opEnd ])
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opLocalGet 2; opMemCopy 1uy 0uy ])
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opLocalGet 2; opMemFill 1uy ]) ]
+            [ dataSeg 0 [| 0uy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy; 9uy |] ]
+
+    match instantiateModule h bulkWasm 2 with
+    | Err e -> check (sprintf "w17-bulk-inst (%A)" e) false
+    | Ok inst ->
+        let mem = instanceMemory inst
+        // 1. Forward non-overlapping copy
+        check "w17-memcopy-forward-disjoint" (
+            match callInstanceFunc inst "cpy" [| 20L; 0L; 10L |] 1000 with
+            | Ok _ -> mem.[20..29] = [| 0uy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy; 9uy |]
+            | Err _ -> false)
+        // 2. Backward non-overlapping copy
+        check "w17-memcopy-backward-disjoint" (
+            match callInstanceFunc inst "cpy" [| 40L; 20L; 10L |] 1000 with
+            | Ok _ -> mem.[40..49] = [| 0uy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy; 9uy |]
+            | Err _ -> false)
+        // 3. Forward overlapping copy (dst < src): copy [2..9] (8B) to [0..7]
+        check "w17-memcopy-forward-overlap" (
+            match callInstanceFunc inst "cpy" [| 0L; 2L; 8L |] 1000 with
+            | Ok _ -> mem.[0..9] = [| 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy; 9uy; 8uy; 9uy |]
+            | Err _ -> false)
+        // 4. Backward overlapping copy (dst > src): copy [20..27] (8B) to [23..30]
+        check "w17-memcopy-backward-overlap" (
+            match callInstanceFunc inst "cpy" [| 23L; 20L; 8L |] 1000 with
+            | Ok _ -> mem.[20..30] = [| 0uy; 1uy; 2uy; 0uy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy |]
+            | Err _ -> false)
+        // 5. Equal src = dst
+        check "w17-memcopy-equal" (
+            match callInstanceFunc inst "cpy" [| 40L; 40L; 10L |] 1000 with
+            | Ok _ -> mem.[40..49] = [| 0uy; 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy; 9uy |]
+            | Err _ -> false)
+        // 6. Zero-length boundary rules
+        check "w17-memcopy-zero-len" (
+            (match callInstanceFunc inst "cpy" [| 0L; 0L; 0L |] 1000 with Ok _ -> true | _ -> false)
+            && (match callInstanceFunc inst "cpy" [| 65536L; 65536L; 0L |] 1000 with Ok _ -> true | _ -> false)
+            && (match callInstanceFunc inst "cpy" [| 65537L; 0L; 0L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "cpy" [| 0L; 65537L; 0L |] 1000 with Err Fault -> true | _ -> false))
+        // 7. Exact end-of-memory copy + OOB + uint32 overflow wraparound
+        check "w17-memcopy-exact-and-oob" (
+            (match callInstanceFunc inst "cpy" [| 65532L; 40L; 4L |] 1000 with
+             | Ok _ -> mem.[65532..65535] = [| 0uy; 1uy; 2uy; 3uy |]
+             | Err _ -> false)
+            && (match callInstanceFunc inst "cpy" [| 65533L; 40L; 4L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "cpy" [| 0L; 65533L; 4L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "cpy" [| int64 0xFFFFFFFFu; 0L; 1L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "cpy" [| 0L; int64 0xFFFFFFFFu; 1L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "cpy" [| 0L; int64 0xFFFF0000u; 0x20000L |] 1000 with Err Fault -> true | _ -> false))
+        // 8. Reserved index validation
+        check "w17-memcopy-fill-reserved-nonzero" (
+            (match callInstanceFunc inst "bad_cpy_res" [| 0L; 0L; 0L |] 1000 with Err Inval -> true | _ -> false)
+            && (match callInstanceFunc inst "bad_fill_res" [| 0L; 0L; 0L |] 1000 with Err Inval -> true | _ -> false))
+        // 9. memory.fill normal + byte mask + zero-len + exact boundary + OOB + overflow
+        check "w17-memfill-normal-and-mask" (
+            match callInstanceFunc inst "fill" [| 100L; 0x123456ABL; 5L |] 1000 with
+            | Ok _ -> mem.[100..104] = [| 0xABuy; 0xABuy; 0xABuy; 0xABuy; 0xABuy |] && mem.[105] = 0uy
+            | Err _ -> false)
+        check "w17-memfill-zero-and-boundary" (
+            (match callInstanceFunc inst "fill" [| 100L; 0xFFL; 0L |] 1000 with Ok _ -> mem.[100] = 0xABuy | _ -> false)
+            && (match callInstanceFunc inst "fill" [| 65536L; 0xFFL; 0L |] 1000 with Ok _ -> true | _ -> false)
+            && (match callInstanceFunc inst "fill" [| 65537L; 0xFFL; 0L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "fill" [| 65532L; 0x7EL; 4L |] 1000 with
+                | Ok _ -> mem.[65532..65535] = [| 0x7Euy; 0x7Euy; 0x7Euy; 0x7Euy |]
+                | Err _ -> false)
+            && (match callInstanceFunc inst "fill" [| 65533L; 0x7EL; 4L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "fill" [| int64 0xFFFFFFFFu; 1L; 1L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "fill" [| int64 0xFFFFFFFEu; 1L; 4L |] 1000 with Err Fault -> true | _ -> false))
+        // 10. findMatchingElseOrEnd with 0x0B inside memory.fill and 0x05/0x0B in untaken memory.copy
+        check "w17-bulk-if-skip-05-0b" (
+            (match callInstanceFunc inst "fill_in_if" [| 1L |] 1000 with
+             | Ok r -> r.ReturnValue = 111L && mem.[16..19] = [| 0x5Auy; 0x5Auy; 0x5Auy; 0x5Auy |]
+             | Err _ -> false)
+            && (match callInstanceFunc inst "fill_in_if" [| 0L |] 1000 with
+                | Ok r -> r.ReturnValue = 222L && mem.[16..19] = [| 0xA5uy; 0xA5uy; 0xA5uy; 0xA5uy |]
+                | Err _ -> false)
+            && (match callInstanceFunc inst "cpy_skip_bad" [| 0L |] 1000 with Ok r -> r.ReturnValue = 77L | _ -> false)
+            && (match callInstanceFunc inst "cpy_skip_bad" [| 1L |] 1000 with Err Inval -> true | _ -> false))
+        // 11. Works across memory.grow
+        check "w17-bulk-after-memgrow" (
+            (match callInstanceFunc inst "grow" [| 1L |] 1000 with Ok r -> r.ReturnValue = 1L | _ -> false)
+            && (match callInstanceFunc inst "fill" [| 65536L; 0xCDL; 8L |] 1000 with
+                | Ok _ -> mem.[65536..65543] = Array.create 8 0xCDuy
+                | Err _ -> false)
+            && (match callInstanceFunc inst "cpy" [| 65544L; 65536L; 8L |] 1000 with
+                | Ok _ -> mem.[65544..65551] = Array.create 8 0xCDuy
+                | Err _ -> false))
+
+    // Bulk memory error cases: no memory, truncated reserved bytes, stack underflow, unknown 0xFC sub-op
+    let noMemBulk =
+        buildFullWasm
+            [ funcType [] [] ] [] [ 0; 0; 0; 0; 0; 0 ] [||] 0 0
+            [ expFunc "cpy_nomem" 0; expFunc "fill_nomem" 1
+              expFunc "cpy_trunc" 2; expFunc "fill_trunc" 3
+              expFunc "fc_unknown" 4; expFunc "cpy_underflow" 5 ]
+            [] [||]
+            [ codeBody [] (cat [ opI32Const 0; opI32Const 0; opI32Const 0; opMemCopy 0uy 0uy ])
+              codeBody [] (cat [ opI32Const 0; opI32Const 0; opI32Const 0; opMemFill 0uy ])
+              codeBody [] [| 0xFCuy; 0x0Auy; 0x00uy |]
+              codeBody [] [| 0xFCuy; 0x0Buy |]
+              codeBody [] [| 0xFCuy; 0x20uy |]
+              codeBody [] (cat [ opI32Const 0; opI32Const 0; opMemCopy 0uy 0uy ]) ]
+            []
+    check "w17-bulk-edge-traps" (
+        (match runModule h noMemBulk "cpy_nomem" [||] 100 1 with Err Inval -> true | _ -> false)
+        && (match runModule h noMemBulk "fill_nomem" [||] 100 1 with Err Inval -> true | _ -> false)
+        && (match runModule h noMemBulk "cpy_trunc" [||] 100 1 with Err Inval -> true | _ -> false)
+        && (match runModule h noMemBulk "fill_trunc" [||] 100 1 with Err Inval -> true | _ -> false)
+        && (match runModule h noMemBulk "fc_unknown" [||] 100 1 with Err NoSys -> true | _ -> false)
+        && (match runModule h noMemBulk "cpy_underflow" [||] 100 1 with Err Inval -> true | _ -> false))
+
+    // --- B. Table (sec 4), Elem (sec 9), DataCount (sec 12), call_indirect (0x11) ---
+    let stdoutSink = createCaptureSink 128
+    let hOut = createHost { emptyCapabilities with Stdout = Some stdoutSink }
+    let tableWasm =
+        buildFullWasm
+            [ // 0: (i32, i32) -> i32
+              funcType [ i32t; i32t ] [ i32t ]
+              // 1: (i32, i32, i64) -> i64
+              funcType [ i32t; i32t; i64t ] [ i64t ]
+              // 2: (i32) -> i32 (recursive fact)
+              funcType [ i32t ] [ i32t ]
+              // 3: (i32) -> () (void writer)
+              funcType [ i32t ] []
+              // 4: () -> i32 (mismatch check)
+              funcType [] [ i32t ]
+              // 5: (i32, i32) -> i32  <-- typeIdx 5 == 0x05!
+              funcType [ i32t; i32t ] [ i32t ]
+              // 6: (i32, i32) -> i32 (entry for dispatch)
+              funcType [ i32t; i32t ] [ i32t ]
+              // 7: (i32, i32, i32) -> i32
+              funcType [ i32t; i32t; i32t ] [ i32t ]
+              // 8: (i32, i32, i64, i32) -> i64
+              funcType [ i32t; i32t; i64t; i32t ] [ i64t ]
+              // 9: (i32, i32) -> i32 (host stdout.write)
+              funcType [ i32t; i32t ] [ i32t ]
+              // 10: (i32) -> i64 (wrong return type check)
+              funcType [ i32t ] [ i64t ]
+              // 11: (i32, i32) -> i32  <-- typeIdx 11 == 0x0B!
+              funcType [ i32t; i32t ] [ i32t ]
+              // 12: (i32, i32, i32) -> i32 (if/else skipping 0x05/0x0B immediates)
+              funcType [ i32t; i32t; i32t ] [ i32t ] ]
+            [ impFunc "wasi:cli/stdout" "write" 9 ] // func 0 = imported stdout.write
+            [ 0; 0; 1; 2; 3; 7; 8; 2; 2; 2; 12; 12; 0; 7; 0 ]
+            // table of size 10, max 50000 (clamped to maxTableSize)
+            (tableSec 10u (Some 50000u))
+            1 1
+            [ expFunc "dispatch2" 6       // (a, b, idx) -> call_indirect type 0
+              expFunc "dispatch3" 7       // (a, b, c:i64, idx) -> call_indirect type 1
+              expFunc "fact" 8            // (n) -> call_indirect slot 3 recursively
+              expFunc "deep_rec" 9        // (n) -> triggers call-depth Overflow
+              expFunc "call_void" 10      // (v) -> call_indirect slot 4 void
+              expFunc "test_05_0b" 11     // (sel, a, b) -> uses typeIdx 5 (0x05) & 11 (0x0B) inside if/else
+              expFunc "skip_05_0b" 12     // (sel, a, b) -> untaken branch has call_indirect 0x05 0x0B
+              expFunc "bad_table_idx" 13  // calls tableIdx=1 -> Inval
+              expFunc "bad_type_idx" 14   // calls typeIdx=99 -> Inval
+              expFunc "call_host_ind" 15 ] // (ptr, len) -> call_indirect imported stdout.write (slot 7)
+            [ // slot 0 = func 2 (overwritten below to func 1!), slot 1 = func 2, slot 2 = func 3, slot 3 = func 4, slot 4 = func 5
+              elemSeg 0 [ 2u; 2u; 3u; 4u; 5u ]
+              // overlapping overwrite: slot 0 := func 1 (add)
+              elemSeg 0 [ 1u ]
+              // slot 5 = null, slot 6 = null, slot 7 = func 0 (imported stdout.write)
+              elemSeg 7 [ 0u ]
+              // empty segment at exact boundary (off = 10, count = 0)
+              elemSeg 10 [] ]
+            (sec 12uy (lebU32 1u))
+            [ // func 1: add(a, b)
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Add ])
+              // func 2: sub(a, b)
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Sub ])
+              // func 3: multi(a:i32, b:i32, c:i64) -> (a - b) + c
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Sub; opExtendI32U; opLocalGet 2; opI64Add ])
+              // func 4: fact(n) via indirect self-call on slot 3
+              codeBody [] (cat [
+                  opLocalGet 0; opI32Const 1; opI32LeS
+                  opIf i32t
+                  opI32Const 1
+                  opElse
+                  opLocalGet 0
+                  opLocalGet 0; opI32Const 1; opI32Sub; opI32Const 3; opCallIndirect 2u 0u
+                  opI32Mul
+                  opEnd ])
+              // func 5: void_store(v) writes byte v to mem[50]
+              codeBody [] (cat [ opI32Const 50; opLocalGet 0; opI32Store8 0 ])
+              // func 6: dispatch2(a, b, idx)
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opLocalGet 2; opCallIndirect 0u 0u ])
+              // func 7: dispatch3(a, b, c, idx)
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opLocalGet 2; opLocalGet 3; opCallIndirect 1u 0u ])
+              // func 8: call fact via slot 3
+              codeBody [] (cat [ opLocalGet 0; opI32Const 3; opCallIndirect 2u 0u ])
+              // func 9: deep_rec(n) -> calls slot 3 (triggers Overflow at maxCallDepth=32)
+              codeBody [] (cat [ opLocalGet 0; opI32Const 3; opCallIndirect 2u 0u ])
+              // func 10: call_void(v) -> call_indirect slot 4 then return 42
+              codeBody [] (cat [ opLocalGet 0; opI32Const 4; opCallIndirect 3u 0u; opI32Const 42 ])
+              // func 11: test_05_0b(sel, a, b) -> if sel call_indirect(type=5, table=0) else call_indirect(type=11, table=0)
+              codeBody [] (cat [
+                  opLocalGet 0
+                  opIf i32t
+                  opLocalGet 1; opLocalGet 2; opI32Const 0; opCallIndirect 5u 0u
+                  opElse
+                  opLocalGet 1; opLocalGet 2; opI32Const 1; opCallIndirect 11u 0u
+                  opEnd ])
+              // func 12: skip_05_0b(sel, a, b) -> untaken branch has call_indirect 0x05 0x0B!
+              codeBody [] (cat [
+                  opLocalGet 0
+                  opIf i32t
+                  opLocalGet 1; opLocalGet 2; opI32Const 0; opCallIndirect 5u 11u
+                  opElse
+                  opI32Const 88
+                  opEnd ])
+              // func 13: bad tableIdx=1
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Const 0; opCallIndirect 0u 1u ])
+              // func 14: bad typeIdx=99
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Const 0; opCallIndirect 99u 0u ])
+              // func 15: call imported stdout.write via slot 7
+              codeBody [] (cat [ opLocalGet 0; opLocalGet 1; opI32Const 7; opCallIndirect 9u 0u ]) ]
+            [ dataSeg 0 (System.Text.Encoding.ASCII.GetBytes("hi!")) ]
+
+    match instantiateModule hOut tableWasm 1 with
+    | Err e -> check (sprintf "w17-table-inst (%A)" e) false
+    | Ok inst ->
+        let mem = instanceMemory inst
+        // Overlapping elem segment + dispatch
+        check "w17-call-indirect-dispatch-overlap" (
+            (match callInstanceFunc inst "dispatch2" [| 10L; 3L; 0L |] 1000 with Ok r -> r.ReturnValue = 13L | _ -> false)
+            && (match callInstanceFunc inst "dispatch2" [| 10L; 3L; 1L |] 1000 with Ok r -> r.ReturnValue = 7L | _ -> false))
+        // Multi-arg + i64 result (checks exact stack arg order)
+        check "w17-call-indirect-multi-arg-result" (
+            match callInstanceFunc inst "dispatch3" [| 15L; 5L; 10000000000L; 2L |] 1000 with
+            | Ok r -> r.ReturnValue = 10000000010L
+            | Err _ -> false)
+        // Void indirect call
+        check "w17-call-indirect-void" (
+            match callInstanceFunc inst "call_void" [| 0x77L |] 1000 with
+            | Ok r -> r.ReturnValue = 42L && mem.[50] = 0x77uy
+            | Err _ -> false)
+        // Recursive call_indirect via iterative call stack + maxCallDepth overflow
+        check "w17-call-indirect-recursive" (
+            (match callInstanceFunc inst "fact" [| 6L |] 10000 with Ok r -> r.ReturnValue = 720L | _ -> false)
+            && (match callInstanceFunc inst "deep_rec" [| 40L |] 100000 with Err Overflow -> true | _ -> false))
+        // Imported host function dispatched via call_indirect
+        check "w17-call-indirect-host-import" (
+            match callInstanceFunc inst "call_host_ind" [| 0L; 3L |] 1000 with
+            | Ok r -> r.ReturnValue = 3L && System.Text.Encoding.ASCII.GetString(stdoutSink.ReadCaptured()) = "hi!"
+            | Err _ -> false)
+        // Null slot -> Err Inval
+        check "w17-call-indirect-null-slot" (
+            (match callInstanceFunc inst "dispatch2" [| 1L; 2L; 5L |] 1000 with Err Inval -> true | _ -> false)
+            && (match callInstanceFunc inst "dispatch2" [| 1L; 2L; 6L |] 1000 with Err Inval -> true | _ -> false))
+        // OOB index (exact len, > len, negative/-1) -> Err Fault
+        check "w17-call-indirect-oob" (
+            (match callInstanceFunc inst "dispatch2" [| 1L; 2L; 10L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "dispatch2" [| 1L; 2L; 999L |] 1000 with Err Fault -> true | _ -> false)
+            && (match callInstanceFunc inst "dispatch2" [| 1L; 2L; -1L |] 1000 with Err Fault -> true | _ -> false))
+        // Signature mismatch (wrong param count/type, wrong result count/type) -> Err Inval
+        check "w17-call-indirect-sig-mismatch" (
+            (match callInstanceFunc inst "dispatch2" [| 1L; 2L; 2L |] 1000 with Err Inval -> true | _ -> false)
+            && (match callInstanceFunc inst "dispatch2" [| 1L; 2L; 3L |] 1000 with Err Inval -> true | _ -> false)
+            && (match callInstanceFunc inst "dispatch2" [| 1L; 2L; 4L |] 1000 with Err Inval -> true | _ -> false)
+            && (match callInstanceFunc inst "dispatch3" [| 1L; 2L; 3L; 0L |] 1000 with Err Inval -> true | _ -> false))
+        // Invalid tableIdx / typeIdx -> Err Inval
+        check "w17-call-indirect-bad-immediates" (
+            (match callInstanceFunc inst "bad_table_idx" [| 1L; 2L |] 1000 with Err Inval -> true | _ -> false)
+            && (match callInstanceFunc inst "bad_type_idx" [| 1L; 2L |] 1000 with Err Inval -> true | _ -> false))
+        // 0x05 and 0x0B bytes inside call_indirect immediates (both executed and skipped)
+        check "w17-call-indirect-05-0b-immediates" (
+            (match callInstanceFunc inst "test_05_0b" [| 1L; 20L; 5L |] 1000 with Ok r -> r.ReturnValue = 25L | _ -> false)
+            && (match callInstanceFunc inst "test_05_0b" [| 0L; 20L; 5L |] 1000 with Ok r -> r.ReturnValue = 15L | _ -> false)
+            && (match callInstanceFunc inst "skip_05_0b" [| 0L; 1L; 2L |] 1000 with Ok r -> r.ReturnValue = 88L | _ -> false)
+            && (match callInstanceFunc inst "skip_05_0b" [| 1L; 1L; 2L |] 1000 with Err Inval -> true | _ -> false))
+
+    // Table, Elem & DataCount parse rejections
+    let expectInstErr (name: string) (expected: WasiErrno) (wasm: byte[]) =
+        check name (match instantiateModule h wasm 1 with Err e when e = expected -> true | _ -> false)
+
+    // Table rejections
+    expectInstErr "w17-table-count-0-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (sec 4uy (vec [])) 0 0 [ expFunc "f" 0 ] [] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-table-count-2-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (sec 4uy (vec [ [| 0x70uy; 0x00uy; 0x01uy |]; [| 0x70uy; 0x00uy; 0x01uy |] ])) 0 0 [ expFunc "f" 0 ] [] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-table-non-funcref-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (sec 4uy (vec [ [| 0x6Fuy; 0x00uy; 0x01uy |] ])) 0 0 [ expFunc "f" 0 ] [] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-table-bad-flags-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (sec 4uy (vec [ [| 0x70uy; 0x02uy; 0x01uy |] ])) 0 0 [ expFunc "f" 0 ] [] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-table-min-over-cap-rejected" NoSpc
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 1025u None) 0 0 [ expFunc "f" 0 ] [] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-table-max-lt-min-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 4u (Some 2u)) 0 0 [ expFunc "f" 0 ] [] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-table-trailing-bytes-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (sec 4uy (cat [ vec [ [| 0x70uy; 0x00uy; 0x01uy |] ]; [| 0x99uy |] ])) 0 0 [ expFunc "f" 0 ] [] [||] [ codeBody [] [||] ] [])
+    // Max u32::MAX must clamp cleanly instead of wrapping to -1
+    check "w17-table-max-u32max-clamped" (
+        let w = buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 2u (Some 0xFFFFFFFFu)) 0 0 [ expFunc "f" 0 ] [] [||] [ codeBody [] [||] ] []
+        match instantiateModule h w 1 with Ok _ -> true | _ -> false)
+
+    // Elem rejections
+    expectInstErr "w17-elem-no-table-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] [||] 0 0 [ expFunc "f" 0 ] [ elemSeg 0 [ 0u ] ] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-elem-bad-tag-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 2u None) 0 0 [ expFunc "f" 0 ] [ cat [ [| 0x01uy; 0x00uy |]; vec [ lebU32 0u ] ] ] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-elem-i64-offset-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 2u None) 0 0 [ expFunc "f" 0 ] [ cat [ [| 0x00uy |]; opI64Const 0L; [| 0x0Buy |]; vec [ lebU32 0u ] ] ] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-elem-neg-offset-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 2u None) 0 0 [ expFunc "f" 0 ] [ elemSeg -1 [ 0u ] ] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-elem-oob-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 2u None) 0 0 [ expFunc "f" 0 ] [ elemSeg 1 [ 0u; 0u ] ] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-elem-empty-past-end-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 2u None) 0 0 [ expFunc "f" 0 ] [ elemSeg 3 [] ] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-elem-bad-funcidx-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 2u None) 0 0 [ expFunc "f" 0 ] [ elemSeg 0 [ 1u ] ] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-elem-u32max-funcidx-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 2u None) 0 0 [ expFunc "f" 0 ] [ elemSeg 0 [ 0xFFFFFFFFu ] ] [||] [ codeBody [] [||] ] [])
+    expectInstErr "w17-elem-trailing-bytes-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 2u None) 0 0 [ expFunc "f" 0 ] [ cat [ elemSeg 0 [ 0u ]; [| 0xAAuy |] ] ] [||] [ codeBody [] [||] ] [])
+
+    // call_indirect without table & stack underflow
+    let noTableIndirect =
+        buildFullWasm [ funcType [] [] ] [] [ 0 ] [||] 0 0 [ expFunc "f" 0 ] [] [||]
+            [ codeBody [] (cat [ opI32Const 0; opCallIndirect 0u 0u ]) ] []
+    expectInstErr "w17-datacount-mismatch-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] [||] 1 1 [ expFunc "f" 0 ] [] (sec 12uy (lebU32 2u)) [ codeBody [] [||] ] [ dataSeg 0 [| 1uy |] ])
+    expectInstErr "w17-datacount-trailing-rejected" Inval
+        (buildFullWasm [ funcType [] [] ] [] [ 0 ] [||] 0 0 [ expFunc "f" 0 ] [] (sec 12uy (cat [ lebU32 0u; [| 0x55uy |] ])) [ codeBody [] [||] ] [])
+    check "w17-datacount-0-empty-ok" (
+        let w = buildFullWasm [ funcType [] [] ] [] [ 0 ] [||] 0 0 [ expFunc "f" 0 ] [] (sec 12uy (lebU32 0u)) [ codeBody [] [||] ] []
+        match instantiateModule h w 1 with Ok _ -> true | _ -> false)
+    check "w17-call-indirect-no-table-traps" (
+        match runModule h noTableIndirect "f" [||] 100 1 with Err Inval -> true | _ -> false)
+    let underflowIndirect =
+        buildFullWasm [ funcType [] [] ] [] [ 0 ] (tableSec 1u None) 0 0 [ expFunc "f" 0 ] [ elemSeg 0 [ 0u ] ] [||]
+            [ codeBody [] (opCallIndirect 0u 0u) ] []
+    check "w17-call-indirect-underflow-traps" (
+        match runModule h underflowIndirect "f" [||] 100 1 with Err Inval -> true | _ -> false)
+
+// ============================================================================
 // 32. Built-in bootProbe ()
 // ============================================================================
 
@@ -8918,6 +9370,7 @@ testWave13 ()
 testWave14 ()
 testWave15 ()
 testWave16 ()
+testWave17 ()
 testBootProbe ()
 
 printfn "WASI Preview 2 tests: %d passed, %d failed" passed failed
