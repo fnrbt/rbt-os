@@ -3762,7 +3762,7 @@ check "w25 source sync: ahciPortInit guards PxCMD disconnect and checks ahciPort
     containsBlock "os/ahci.fs" """                        if ahciPortStart ps = 0 then
                             ahciPortLog ps "port failed to start\n"
                             false""" &&
-    containsBlock "os/ahci.fs" "            if not (isOnes32 cmdInit) && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unused port\"")
+    containsBlock "os/ahci.fs" "            if ahciPortCanStop cmdInit (portR ps 0x18<regoff>) && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unused port\"")
 
 check "w25 source sync: ahciSetupIrq guards GHC disconnect before and after msiProgram" (
     containsBlock "os/ahci.fs" """        if isOnes32 (hbaR h 0x04<regoff>) then
@@ -4009,8 +4009,8 @@ check "w26 source sync: hdaRingStopped and hdaGcapValid helpers and call sites" 
     ctl <> 0xFF && not (isOnes32 ctl) && (ctl &&& 2) = 0""" &&
     containsBlock "os/hda.fs" """let hdaGcapValid (gcap: int) : bool =
     gcap <> 0xFFFF && not (isOnes32 gcap) && ((gcap >>> 8) &&& 0xFF) <> 0""" &&
-    containsBlock "os/hda.fs" "        if not (hdaRingStopped cctl) then 0" &&
-    containsBlock "os/hda.fs" "                if not (hdaRingStopped rctl) then 0" &&
+    containsBlock "os/hda.fs" "        if not (hdaRingStopped cctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaCorbSize)) then 0" &&
+    containsBlock "os/hda.fs" "                if not (hdaRingStopped rctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaRirbSize)) then\n                    hdaStopEngines d ()\n                    0" &&
     containsBlock "os/hda.fs" "            let stopped = hdaRingStopped ctl" &&
     containsBlock "os/hda.fs" "    if not (hdaGcapValid gcap) then")
 
@@ -4391,7 +4391,7 @@ check "w28 source sync: nvmeCqeAssocOk, nvmeNsScanLimit, nvmeCapMiB, broadcast N
 check "w28 source sync: hdaEldValid, stSetup dmaPagesTry, hdaInit cleanup, and hdaBoot barMap check" (
     containsBlock "os/hda.fs" """let hdaEldValid (len: int) (size: int) (maxLen: int) : bool =
     size >= 8 && len >= 20 && len <= maxLen && len <= size - 8""" &&
-    containsBlock "os/hda.fs" "    if hdaEldValid len (int size) adEldMax then" &&
+    containsBlock "os/hda.fs" "    if hdaDisplayPortValid port && hdaEldValid len (int size) adEldMax then" &&
     containsBlock "os/hda.fs" "    let bdl = dmaPagesTry 1<pages>\n    let ring = dmaPagesTry (audPeriods * 1<pages>)" &&
     containsBlock "os/hda.fs" "    if not (stSetup d 0) || not (stSetup d 1) then" &&
     containsBlock "os/hda.fs" "        pageFreeContiguousK d.Mem 2<pages>" &&
@@ -4497,6 +4497,197 @@ check "w28 sim: nvmeScanNs skips broadcast NSID and nvmeAdminWait/nvmeSubmit ski
     simDb 1 &&
     not (simDb 2) &&
     not (simDb -1))
+
+// ---- Wave 29: AHCI DMA window/port stop/S3 grant, NVMe DSTRD/queue base/NSID/CFS, HDA ring cap/display port/stop, xHCI ctrl/DCI/OOM cleanup ----
+let private ahciDmaWindowOk (addr: int64) (bytes: int) (s64: bool) : bool =
+    addr > 0L && bytes > 0 && (s64 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))
+
+let private ahciPortCanStop (cmdInit: int) (cmdNow: int) : bool =
+    not (isOnes32 cmdInit) && not (isOnes32 cmdNow)
+
+let private ahciGrantValid (port: int) (pi: int) (grantedSectors: int) (diskSectors: int64) : bool =
+    port >= 0 && port < 32 && ((pi >>> port) &&& 1) <> 0 &&
+    grantedSectors > 0 && diskSectors >= int64 grantedSectors
+
+let private nvmeDoorbellStrideValid (dstrd: int) : bool =
+    dstrd >= 0 && dstrd <= 8
+
+let private nvmeQueueBaseValid (addr: int64) : bool =
+    addr > 0L && (addr &&& 0xFFFL) = 0L && not (nvmeCapDisconnected addr)
+
+let private nvmeNsidValid (nsid: int) : bool =
+    nsid <> 0 && not (isOnes32 nsid)
+
+let private hdaRingSizeCapOk (raw: int) : bool =
+    raw <> 0xFF && not (isOnes32 raw) && (((raw >>> 4) &&& 0x7) = 0 || (raw &&& 0x40) <> 0)
+
+let private hdaDisplayPortValid (port: int) : bool =
+    port >= 0 && port < 9
+
+let private xhciCtrlLenValid (wLength: int) (hasBuf: bool) : bool =
+    wLength >= 0 && wLength <= 65535 && (wLength = 0 || hasBuf)
+
+let private xhciBuiltinDcisValid (inDci: int) (outDci: int) : bool =
+    inDci >= 2 && inDci <= 31 && (inDci &&& 1) = 1 &&
+    (outDci = 0 || (outDci >= 2 && outDci <= 31 && (outDci &&& 1) = 0 && outDci <> inDci))
+
+check "w29 source sync: ahciDmaWindowOk, ahciPortCanStop, ahciGrantValid, and ahciBuild negative bytes" (
+    containsBlock "os/ahci.fs" """let ahciDmaWindowOk (addr: int64) (bytes: int) (s64: bool) : bool =
+    addr > 0L && bytes > 0 && (s64 || (addr <= 0x100000000L && int64 bytes <= 0x100000000L - addr))""" &&
+    containsBlock "os/ahci.fs" """let ahciPortCanStop (cmdInit: int) (cmdNow: int) : bool =
+    not (isOnes32 cmdInit) && not (isOnes32 cmdNow)""" &&
+    containsBlock "os/ahci.fs" """let ahciGrantValid (port: int) (pi: int) (grantedSectors: int) (diskSectors: int64) : bool =
+    port >= 0 && port < 32 && ((pi >>> port) &&& 1) <> 0 &&
+    grantedSectors > 0 && diskSectors >= int64 grantedSectors""" &&
+    containsBlock "os/ahci.fs" "    if bytes < 0<bytes> then kernelPanic \"AHCI: negative PRD byte count\"" &&
+    containsBlock "os/ahci.fs" "    elif not (ahciDmaWindowOk (dmaRaw (dmaBufDma dma)) (int pageBytes) (ahGet (ahGetPtr ps AP_HBA) AH_S64 <> 0)) then" &&
+    containsBlock "os/ahci.fs" "    elif not (ahciDmaWindowOk (dmaRaw (dmaBufDma dma)) (int (pagesToBytes memPages)) (ahGet h AH_S64 <> 0)) then" &&
+    containsBlock "os/ahci.fs" "            if ahciPortCanStop cmdInit (portR ps 0x18<regoff>) && ahciPortStop ps = 0 then kernelPanic \"AHCI: could not stop unused port\"" &&
+    containsBlock "os/ahci.fs" "    if ps = kptrNull || not (ahciGrantValid grant.Port pi grant.GrantedSectors (kRd64 ps (AP_NBLK * 1<bytes>))) then")
+
+check "w29 source sync: nvmeDoorbellStrideValid, nvmeQueueBaseValid, nvmeNsidValid, dup guard, disable/IR CFS guards" (
+    containsBlock "os/nvme.fs" """let nvmeDoorbellStrideValid (dstrd: int) : bool =
+    dstrd >= 0 && dstrd <= 8""" &&
+    containsBlock "os/nvme.fs" """let nvmeQueueBaseValid (addr: int64) : bool =
+    addr > 0L && (addr &&& 0xFFFL) = 0L && not (nvmeCapDisconnected addr)""" &&
+    containsBlock "os/nvme.fs" """let nvmeNsidValid (nsid: int) : bool =
+    nsid <> 0 && not (isOnes32 nsid)""" &&
+    containsBlock "os/nvme.fs" "if isOnes32 (nvmeR32 c 0x1C) || isOnes32 (nvmeR32 c 0x14) then" &&
+    containsBlock "os/nvme.fs" "    elif not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_ASQ_DMA))) ||\n         not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_ACQ_DMA))) then" &&
+    containsBlock "os/nvme.fs" "    if not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOCQ_DMA))) ||\n       not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOSQ_DMA))) then" &&
+    containsBlock "os/nvme.fs" "    if not (nvmeNsidValid nsid) || nvmeNsExists c nsid then ()" &&
+    containsBlock "os/nvme.fs" "    while ((status >>> 16) &&& 1) <> phase && nvmeCfs c = 0 && not (deadlinePassed dl) do" &&
+    containsBlock "os/nvme.fs" "    if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 1) next" &&
+    containsBlock "os/nvme.fs" "    if mpsMin <> 0 || (css &&& 1) = 0 || mqes < 2 || not (nvmeDoorbellStrideValid dstrd) then")
+
+check "w29 source sync: hdaRingSizeCapOk, hdaDisplayPortValid, hdaStopEngines, and DiDp reset" (
+    containsBlock "os/hda.fs" "let private hdaRirbSize = 0x5E<regoff>" &&
+    containsBlock "os/hda.fs" """let hdaRingSizeCapOk (raw: int) : bool =
+    raw <> 0xFF && not (isOnes32 raw) && (((raw >>> 4) &&& 0x7) = 0 || (raw &&& 0x40) <> 0)""" &&
+    containsBlock "os/hda.fs" """let hdaDisplayPortValid (port: int) : bool =
+    port >= 0 && port < 9""" &&
+    containsBlock "os/hda.fs" "        if not (hdaRingStopped cctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaCorbSize)) then 0" &&
+    containsBlock "os/hda.fs" "                if not (hdaRingStopped rctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaRirbSize)) then\n                    hdaStopEngines d ()\n                    0" &&
+    containsBlock "os/hda.fs" "    if hdaDisplayPortValid port && hdaEldValid len (int size) adEldMax then" &&
+    containsBlock "os/hda.fs" "                let port = m >>> 8\n                if hdaDisplayPortValid port then diSend d adGetEld port 0" &&
+    containsBlock "os/hda.fs" "        d.DiSads <- 0\n        d.DiDp <- 0" &&
+    containsBlock "os/hda.fs" "                if not (isOnes32 (hdaR32 d hdaIntctl)) then hdaW32 d hdaIntctl 0\n                hdaStopEngines d ()")
+
+check "w29 source sync: xhciCtrlLenValid, xhciBuiltinDcisValid, xhciAllocTrRing dmaPagesTry, and ring/scratchpad cleanup" (
+    containsBlock "os/xhci.fs" """let xhciCtrlLenValid (wLength: int) (hasBuf: bool) : bool =
+    wLength >= 0 && wLength <= 65535 && (wLength = 0 || hasBuf)""" &&
+    containsBlock "os/xhci.fs" """let xhciBuiltinDcisValid (inDci: int) (outDci: int) : bool =
+    inDci >= 2 && inDci <= 31 && (inDci &&& 1) = 1 &&
+    (outDci = 0 || (outDci >= 2 && outDci <= 31 && (outDci &&& 1) = 0 && outDci <> inDci))""" &&
+    containsBlock "os/xhci.fs" "    let ring = dmaPagesTry 1<pages>\n    if dmaBufValid ring then" &&
+    containsBlock "os/xhci.fs" "    elif not (xhciCtrlLenValid wLength (not (kIsNull dataBuf))) then\n        17" &&
+    containsBlock "os/xhci.fs" "        let outCtx = dmaPagesTry 1<pages>\n        let inCtxBuf = dmaPagesTry 1<pages>" &&
+    containsBlock "os/xhci.fs" "    if not (xhciBuiltinDcisValid inDci outDci) then 0" &&
+    containsBlock "os/xhci.fs" "    elif outDci <> 0 && not (xhciBuiltinEp hc slot ctx cfg cfgLen outDesc kind) then\n        xhciFreeTrRing hc slot inDci\n        0" &&
+    containsBlock "os/xhci.fs" "        let spPages = Array.create scratchCount (paddrOf 0L)" &&
+    containsBlock "os/xhci.fs" "    if dmaBufValid ring then\n        let address = dmaOfKva hid.Buffer" &&
+    containsBlock "os/xhci.fs" "    if dmaBufValid ring && dmaBufValid buf then" &&
+    containsBlock "os/xhci.fs" "            let struct (nextIdx, nextPhase) = xhciNextEvt index phase EVT_RING_SIZE")
+
+check "w29 pure: ahciDmaWindowOk checks zero, negative, positive length, and 32-bit overflow" (
+    ahciDmaWindowOk 0x1000L 4096 false &&
+    ahciDmaWindowOk 0xFFFFF000L 4096 false &&
+    not (ahciDmaWindowOk 0xFFFFF000L 4097 false) &&
+    not (ahciDmaWindowOk 0x100000000L 1 false) &&
+    ahciDmaWindowOk 0x100000000L 4096 true &&
+    not (ahciDmaWindowOk 0L 4096 true) &&
+    not (ahciDmaWindowOk -4096L 4096 true) &&
+    not (ahciDmaWindowOk 0x1000L 0 false) &&
+    not (ahciDmaWindowOk 0x1000L -1 false))
+
+check "w29 pure: ahciPortCanStop skips stop if disconnected before or during port init" (
+    ahciPortCanStop 0x10 0x10 &&
+    not (ahciPortCanStop -1 0x10) &&
+    not (ahciPortCanStop 0x10 -1) &&
+    not (ahciPortCanStop -1 -1))
+
+check "w29 pure: ahciGrantValid rejects unimplemented ports and zero/negative/oversized grants" (
+    ahciGrantValid 0 1 1 1024L &&
+    ahciGrantValid 31 (1 <<< 31) 1024 1024L &&
+    not (ahciGrantValid -1 1 1 1024L) &&
+    not (ahciGrantValid 32 -1 1 1024L) &&
+    not (ahciGrantValid 1 1 1 1024L) &&
+    not (ahciGrantValid 0 1 0 1024L) &&
+    not (ahciGrantValid 0 1 -5 1024L) &&
+    not (ahciGrantValid 0 1 1025 1024L))
+
+check "w29 pure: nvmeDoorbellStrideValid bounds DSTRD to 0..8" (
+    nvmeDoorbellStrideValid 0 &&
+    nvmeDoorbellStrideValid 4 &&
+    nvmeDoorbellStrideValid 8 &&
+    not (nvmeDoorbellStrideValid -1) &&
+    not (nvmeDoorbellStrideValid 9) &&
+    not (nvmeDoorbellStrideValid 15))
+
+check "w29 pure: nvmeQueueBaseValid requires non-zero 4 KiB alignment and no torn all-ones" (
+    nvmeQueueBaseValid 0x1000L &&
+    nvmeQueueBaseValid 0x200001000L &&
+    not (nvmeQueueBaseValid 0L) &&
+    not (nvmeQueueBaseValid -4096L) &&
+    not (nvmeQueueBaseValid 0x1004L) &&
+    not (nvmeQueueBaseValid 0x1800L) &&
+    not (nvmeQueueBaseValid 0xFFFFFFFF00001000L) &&
+    not (nvmeQueueBaseValid 0x00000001FFFFFFFFL))
+
+check "w29 pure: nvmeNsidValid rejects 0 and broadcast 0xFFFFFFFF" (
+    nvmeNsidValid 1 &&
+    nvmeNsidValid 0x7FFFFFFF &&
+    nvmeNsidValid 0x80000000 &&
+    not (nvmeNsidValid 0) &&
+    not (nvmeNsidValid -1))
+
+check "w29 pure: hdaRingSizeCapOk rejects disconnect and caps without 256-entry support" (
+    hdaRingSizeCapOk 0x42 &&
+    hdaRingSizeCapOk 0x72 &&
+    hdaRingSizeCapOk 0x00 &&
+    not (hdaRingSizeCapOk 0xFF) &&
+    not (hdaRingSizeCapOk -1) &&
+    not (hdaRingSizeCapOk 0x22) &&
+    not (hdaRingSizeCapOk 0x10) &&
+    not (hdaRingSizeCapOk 0x31))
+
+check "w29 pure: hdaDisplayPortValid matches diPinOfPort range 0..8" (
+    hdaDisplayPortValid 0 &&
+    hdaDisplayPortValid 8 &&
+    not (hdaDisplayPortValid -1) &&
+    not (hdaDisplayPortValid 9) &&
+    not (hdaDisplayPortValid 99))
+
+check "w29 pure: xhciCtrlLenValid checks 16-bit wLength and non-null buffer" (
+    xhciCtrlLenValid 0 false &&
+    xhciCtrlLenValid 0 true &&
+    xhciCtrlLenValid 8 true &&
+    xhciCtrlLenValid 65535 true &&
+    not (xhciCtrlLenValid 8 false) &&
+    not (xhciCtrlLenValid -1 true) &&
+    not (xhciCtrlLenValid 65536 true))
+
+check "w29 pure: xhciBuiltinDcisValid enforces odd IN and optional distinct even OUT DCIs" (
+    xhciBuiltinDcisValid 3 0 &&
+    xhciBuiltinDcisValid 31 0 &&
+    xhciBuiltinDcisValid 3 2 &&
+    xhciBuiltinDcisValid 5 4 &&
+    not (xhciBuiltinDcisValid 0 0) &&
+    not (xhciBuiltinDcisValid 1 0) &&
+    not (xhciBuiltinDcisValid 2 0) &&
+    not (xhciBuiltinDcisValid 33 0) &&
+    not (xhciBuiltinDcisValid 3 1) &&
+    not (xhciBuiltinDcisValid 3 3) &&
+    not (xhciBuiltinDcisValid 3 5) &&
+    not (xhciBuiltinDcisValid 3 32))
+
+check "w29 sim: nvmeAddNs skips invalid and duplicate NSIDs" (
+    let mutable added = []
+    let simAdd nsid =
+        if nvmeNsidValid nsid && not (List.contains nsid added) then
+            added <- nsid :: added
+    for n in [ 0; 1; -1; 1; 2; 2; 3 ] do simAdd n
+    List.rev added = [ 1; 2; 3 ])
 
 printfn "PlatformPureTests: %d passed, %d failed" passed failed
 if failed > 0 then exit 1

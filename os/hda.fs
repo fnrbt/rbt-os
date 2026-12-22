@@ -48,6 +48,7 @@ let private hdaRirbWp = 0x58<regoff>
 let private hdaRintCnt = 0x5A<regoff>
 let private hdaRirbCtl = 0x5C<regoff>
 let private hdaRirbSts = 0x5D<regoff>
+let private hdaRirbSize = 0x5E<regoff>
 let private hdaDplLo = 0x70<regoff>
 // stream descriptor offsets
 let private sdCtl = 0x00<regoff>
@@ -301,6 +302,38 @@ let hdaRingStopped (ctl: int) : bool =
 let hdaGcapValid (gcap: int) : bool =
     gcap <> 0xFFFF && not (isOnes32 gcap) && ((gcap >>> 8) &&& 0xFF) <> 0
 
+// CORBSIZE/RIRBSIZE check: rejects disconnect (0xFF) and controllers advertising sizes without 256 entries.
+let hdaRingSizeCapOk (raw: int) : bool =
+    raw <> 0xFF && not (isOnes32 raw) && (((raw >>> 4) &&& 0x7) = 0 || (raw &&& 0x40) <> 0)
+
+// Valid TGL+ display audio DDI port range (matches diPinOfPort 0..8).
+let hdaDisplayPortValid (port: int) : bool =
+    port >= 0 && port < 9
+
+// Stop CORB, RIRB, and position-buffer DMA engines (safe when controller is disconnected).
+let private hdaStopEngines (d: HdaState) () =
+    let cctl = regRd8 d.Bar hdaCorbCtl
+    if cctl <> 0xFF && (cctl &&& 2) <> 0 then
+        hdaW8 d hdaCorbCtl 0
+        let mutable i = 0
+        let mutable v = regRd8 d.Bar hdaCorbCtl
+        while i < 100 && v <> 0xFF && (v &&& 2) <> 0 do
+            spinUs 10L<us>
+            v <- regRd8 d.Bar hdaCorbCtl
+            i <- i + 1
+    let rctl = regRd8 d.Bar hdaRirbCtl
+    if rctl <> 0xFF && (rctl &&& 2) <> 0 then
+        hdaW8 d hdaRirbCtl 0
+        let mutable i = 0
+        let mutable v = regRd8 d.Bar hdaRirbCtl
+        while i < 100 && v <> 0xFF && (v &&& 2) <> 0 do
+            spinUs 10L<us>
+            v <- regRd8 d.Bar hdaRirbCtl
+            i <- i + 1
+    let dpl = hdaR32 d hdaDplLo
+    if not (isOnes32 dpl) && (dpl &&& 1) <> 0 then
+        hdaW32 d hdaDplLo (dpl &&& ~~~1)
+
 let private hdaSetupCorbRirb (d: HdaState) () =
     if isOnes32 (hdaR32 d hdaGctl) then 0
     else
@@ -314,7 +347,7 @@ let private hdaSetupCorbRirb (d: HdaState) () =
             spinUs 10L<us>
             cctl <- regRd8 d.Bar hdaCorbCtl
             i <- i + 1
-        if not (hdaRingStopped cctl) then 0
+        if not (hdaRingStopped cctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaCorbSize)) then 0
         else
         regWrDmaHalves d.Bar hdaCorbLo p
         hdaW8 d hdaCorbSize 2
@@ -347,7 +380,9 @@ let private hdaSetupCorbRirb (d: HdaState) () =
                     spinUs 10L<us>
                     rctl <- regRd8 d.Bar hdaRirbCtl
                     i <- i + 1
-                if not (hdaRingStopped rctl) then 0
+                if not (hdaRingStopped rctl) || not (hdaRingSizeCapOk (regRd8 d.Bar hdaRirbSize)) then
+                    hdaStopEngines d ()
+                    0
                 else
                     regWrDmaHalves d.Bar hdaRirbLo r
                     hdaW16 d hdaRirbWp 0x8000
@@ -356,7 +391,9 @@ let private hdaSetupCorbRirb (d: HdaState) () =
                     hdaW8 d hdaRirbCtl 3
                     // GCTL.UNSOL gates the entire link, independently of each pin's tag.
                     let gctl = hdaR32 d hdaGctl
-                    if isOnes32 gctl then 0
+                    if isOnes32 gctl then
+                        hdaStopEngines d ()
+                        0
                     else
                         hdaW32 d hdaGctl (gctl ||| 0x100)
                         1
@@ -790,7 +827,7 @@ let private diOnEld (d: HdaState) (p: KPtr) (size: int<bytes>) =
     let port = kRd32 p 0<bytes>
     let len = kRd32 p 4<bytes>
     let e = kAdd p 8<bytes>
-    if hdaEldValid len (int size) adEldMax then
+    if hdaDisplayPortValid port && hdaEldValid len (int size) adEldMax then
         let fresh = if d.DiPort <> port || d.DiEldLen <> len then 1 else 0
         d.DiPort <- port
         d.DiEldLen <- len
@@ -817,6 +854,7 @@ let private diOnEld (d: HdaState) (p: KPtr) (size: int<bytes>) =
         d.DiPort <- -1
         d.DiEldLen <- 0
         d.DiSads <- 0
+        d.DiDp <- 0
         putS "[HDA] display port "
         putd port
         putS ": audio off\n"
@@ -825,7 +863,9 @@ let private diService (d: HdaState) () =
     if d.Display.Receive <> 0L<recvendpoint> then
         let mutable m = endpointTryRecv d.Display.Receive
         while m > 0 do
-            if m < 4096 && (m &&& 255) = adEvNotify then diSend d adGetEld (m >>> 8) 0
+            if m < 4096 && (m &&& 255) = adEvNotify then
+                let port = m >>> 8
+                if hdaDisplayPortValid port then diSend d adGetEld port 0
             elif m >= 4096 && pcmTakeBuf d.Display.Receive m <> 0 then
                 let size = bufLen m * 1<bytes>
                 if size >= 8<bytes> then
@@ -837,6 +877,7 @@ let private diService (d: HdaState) () =
             d.DiPort <- -1
             d.DiEldLen <- 0
             d.DiSads <- 0
+            d.DiDp <- 0
 
 let private hdaSetupCodecs (d: HdaState) () =
     let mutable cad = 0
@@ -1331,6 +1372,7 @@ let private hdaInit (d: HdaState) () =
     let mem = pageAllocContiguousK 2
     if kIsNull mem then
         putS "[HDA] FAIL: codec table allocation failed\n"
+        hdaStopEngines d ()
         dmaFree d.Corb
         dmaFree d.PosBuf
         0
@@ -1340,6 +1382,7 @@ let private hdaInit (d: HdaState) () =
     hdaSetupCodecs d ()
     if not (stSetup d 0) || not (stSetup d 1) then
         putS "[HDA] FAIL: stream DMA buffer allocation failed\n"
+        hdaStopEngines d ()
         dmaFree d.Bdl0
         dmaFree d.Ring0
         dmaFree d.Bdl1
@@ -1392,6 +1435,8 @@ let private hdaProc (ports, display, bar, irq) =
                     if tg d (564 + s) <> 0 then stStop d s |> ignore
                     else stFlushFill d s
                     s <- s + 1
+                if not (isOnes32 (hdaR32 d hdaIntctl)) then hdaW32 d hdaIntctl 0
+                hdaStopEngines d ()
             else
                 if r = 1 then d.Irqs <- d.Irqs + 1
                 if (r >= audCmdStart && r < 0x1000) || r >= pcmTimedStart then hdaCommand d r

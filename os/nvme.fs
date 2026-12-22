@@ -153,6 +153,18 @@ let nvmeCapMiB (nsze: int64) (bs: int) : int64 =
     elif bs <= 1048576 && (1048576 % bs) = 0 then nsze / int64 (1048576 / bs)
     else (nsze >>> 20) * int64 bs
 
+// NVMe CAP.DSTRD bound (0..8 -> stride 4..1024 B) so QID 1 doorbells stay within an 8 KiB BAR0.
+let nvmeDoorbellStrideValid (dstrd: int) : bool =
+    dstrd >= 0 && dstrd <= 8
+
+// NVMe queue DMA base check: non-zero, 4 KiB page-aligned, free of full or torn all-ones.
+let nvmeQueueBaseValid (addr: int64) : bool =
+    addr > 0L && (addr &&& 0xFFFL) = 0L && not (nvmeCapDisconnected addr)
+
+// Reject reserved NSID 0 and broadcast NSID 0xFFFFFFFF.
+let nvmeNsidValid (nsid: int) : bool =
+    nsid <> 0 && not (isOnes32 nsid)
+
 let nvmeRdy (c: KPtr) =
     let st = nvmeR32 c 0x1C
     if isOnes32 st then 0 else st &&& 1
@@ -291,7 +303,7 @@ let nvmeDisable (c: KPtr) =
         if action = 1 then
             // A controller mid-enable must reach RDY=1 before EN may be cleared.
             let _ = nvmeWaitRdy c 1
-            if isOnes32 (nvmeR32 c 0x1C) then
+            if isOnes32 (nvmeR32 c 0x1C) || isOnes32 (nvmeR32 c 0x14) then
                 nvmeLog c "controller disconnected during disable\n"
                 alive <- false
             else
@@ -306,6 +318,10 @@ let nvmeDisable (c: KPtr) =
 let nvmeEnable (c: KPtr) =
     if nvmeCstsState (nvmeR32 c 0x1C) 0 <> 1 then
         nvmeLog c "controller not quiesced or disconnected before enable\n"
+        0
+    elif not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_ASQ_DMA))) ||
+         not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_ACQ_DMA))) then
+        nvmeLog c "invalid admin queue DMA base\n"
         0
     else
         // Old CQEs must not match the initial phase of the new queues.
@@ -393,6 +409,11 @@ let nvmeCreateIoQueues (c: KPtr) =
         putx st0
         nl ()
     let ien = if ncGet c NC_VEC <> 0 then 2 else 0
+    if not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOCQ_DMA))) ||
+       not (nvmeQueueBaseValid (dmaRaw (ncDma c NC_IOSQ_DMA))) then
+        nvmeLog c "invalid I/O queue DMA base\n"
+        0
+    else
     // Create I/O CQ: QID 1, size qd, PC | IEN, IV 0
     let st1 = if st0 < 0 then -1 else nvmeAdmin c 0x05 0 (ncDma c NC_IOCQ_DMA) (((qd - 1) <<< 16) ||| 1) (1 ||| ien)
     if st1 <> 0 then
@@ -453,7 +474,18 @@ let private nvmeNsBlockSize b =
     let fmt = nvmeNsFmtIndex flbas nlbaf
     if fmt < 0 then 0 else nvmeLbafBlockSize (kRd32 b ((128 + fmt * 4) * 1<bytes>))
 
+let private nvmeNsExists (c: KPtr) (nsid: int) : bool =
+    let count = ncGet c NC_NSCOUNT
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < count do
+        if kRd32 c (nvmeNsOffset i) = nsid then found <- true
+        i <- i + 1
+    found
+
 let nvmeAddNs (c: KPtr) (nsid: int) =
+    if not (nvmeNsidValid nsid) || nvmeNsExists c nsid then ()
+    else
     let st = nvmeIdentify c 0 nsid
     if st = 0 then
         let b = ncPtr c NC_IDBUF
@@ -555,10 +587,10 @@ let private nvmeIrTestCommand (c: KPtr) (w: IrqWait) (d: IoDomain) (outcome: Nvm
     let cqe = kAdd (ncPtr c NC_IOCQ) (head * 16<bytes>)
     let phase = ncGet c NC_IOCQP
     let mutable status = kRd32 cqe 12<bytes>
-    while ((status >>> 16) &&& 1) <> phase && not (deadlinePassed dl) do
+    while ((status >>> 16) &&& 1) <> phase && nvmeCfs c = 0 && not (deadlinePassed dl) do
         cpuRelax ()
         status <- kRd32 cqe 12<bytes>
-    if ((status >>> 16) &&& 1) <> phase || ((status >>> 17) &&& 0x7FFF) <> 0 || (status &&& 0xFFFF) <> tail then
+    if nvmeCfs c <> 0 || ((status >>> 16) &&& 1) <> phase || ((status >>> 17) &&& 0x7FFF) <> 0 || (status &&& 0xFFFF) <> tail then
         kernelPanic "NVMe: interrupt test command did not complete successfully"
     match outcome with
     | Deliver ->
@@ -577,7 +609,7 @@ let private nvmeIrTestCommand (c: KPtr) (w: IrqWait) (d: IoDomain) (outcome: Nvm
     let struct (next, nextPhase) = nvmeNextCq head (ncGet c NC_IOCQP) (ncGet c NC_QD)
     ncSet c NC_IOCQH next
     ncSet c NC_IOCQP nextPhase
-    nvmeW32 c (nvmeCqDb c 1) next
+    if nvmeCfs c = 0 then nvmeW32 c (nvmeCqDb c 1) next
 
 let nvmeDmaDomain (c: KPtr) = ioLoadDomain c (NC_IOMMU * 1<bytes>)
 let private nvmeTranslated (c: KPtr) = ioDomainPresent (nvmeDmaDomain c)
@@ -785,8 +817,8 @@ let nvmeInitCtrl (c: KPtr) (test: bool) =
     putS " css="
     putx8 css
     nl ()
-    if mpsMin <> 0 || (css &&& 1) = 0 || mqes < 2 then
-        nvmeLog c "unsupported page size, command set or queue depth\n"
+    if mpsMin <> 0 || (css &&& 1) = 0 || mqes < 2 || not (nvmeDoorbellStrideValid dstrd) then
+        nvmeLog c "unsupported page size, command set, queue depth or doorbell stride\n"
         0
     elif nvmeAllocQueues c = 0 then
         nvmeLog c "out of memory\n"

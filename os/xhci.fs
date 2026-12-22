@@ -576,12 +576,23 @@ let private xhciCmdPut (hc: Controller) (plo: int) (phi: int) (st: int) (ty: int
 
 let private xhciAllocTrRing (hc: Controller) (slot: int) (dci: int) =
     let idx = slot * 32 + dci
-    let ring = dmaPages 1<pages>
-    xhciTrSet hc idx 0 (int ring)
-    xhciTrSetRingSize hc idx TR_RING_SIZE
+    let ring = dmaPagesTry 1<pages>
+    if dmaBufValid ring then
+        xhciTrSet hc idx 0 (int ring)
+        xhciTrSetRingSize hc idx TR_RING_SIZE
+        xhciTrSet hc idx 1 0
+        xhciTrSet hc idx 2 1
+        ring
+    else 0<dmabuf>
+
+let private xhciFreeTrRing (hc: Controller) (slot: int) (dci: int) =
+    let idx = slot * 32 + dci
+    let ring = xhciTrGet hc idx 0 * 1<dmabuf>
+    if dmaBufValid ring then dmaFree ring
+    xhciTrSet hc idx 0 0
+    xhciTrSetRingSize hc idx 0
     xhciTrSet hc idx 1 0
-    xhciTrSet hc idx 2 1
-    ring
+    xhciTrSet hc idx 2 0
 
 let private xhciTrPutOwned (hc: Controller) (slot: int) (dci: int) (plo: int) (phi: int) (st: int) (ctrl: int) (owned: bool) =
     let idx = slot * 32 + dci
@@ -667,12 +678,14 @@ let private xhciInputComplete (hc: Controller) () =
 // One report is owned by hardware until completion. Re-arm only once the
 // old report is consumed (which may be after another waiter drains the event).
 let private xhciHidArm (hc: Controller) slot (hid: UsbHid) =
-    let address = dmaOfKva hid.Buffer
-    let control = (TRB_NORMAL <<< 10) ||| (1 <<< 5) ||| (1 <<< 2)
     let key = slot * 32 + hid.Dci
-    hid.Trb <- ringSlotDma (xhciTrGet hc key 0 * 1<dmabuf>) 16<bytes> (xhciTrGet hc key 1)
-    xhciTrPut hc slot hid.Dci (dmaLo32 address) (dmaHi32 address) (int hid.Bytes) control
-    xhciRingDoorbell hc slot hid.Dci
+    let ring = xhciTrGet hc key 0 * 1<dmabuf>
+    if dmaBufValid ring then
+        let address = dmaOfKva hid.Buffer
+        let control = (TRB_NORMAL <<< 10) ||| (1 <<< 5) ||| (1 <<< 2)
+        hid.Trb <- ringSlotDma ring 16<bytes> (xhciTrGet hc key 1)
+        xhciTrPut hc slot hid.Dci (dmaLo32 address) (dmaHi32 address) (int hid.Bytes) control
+        xhciRingDoorbell hc slot hid.Dci
 
 let USB_ESTALL = -32
 let USB_ENOSPC = -28
@@ -1104,6 +1117,14 @@ let private xhciInit (hc: Controller) () =
     hc.mscScratch <- pageAllocContiguousK 1
     hc.xhciDescBuf <- pageAllocContiguousK 1
     if kIsNull hc.hidDescBuf || kIsNull hc.mscScratch || kIsNull hc.xhciDescBuf then
+        if not (kIsNull hc.hidDescBuf) then pageFreeK hc.hidDescBuf
+        if not (kIsNull hc.mscScratch) then pageFreeK hc.mscScratch
+        if not (kIsNull hc.xhciDescBuf) then pageFreeK hc.xhciDescBuf
+        hc.hidDescBuf <- kptrNull
+        hc.mscScratch <- kptrNull
+        hc.xhciDescBuf <- kptrNull
+        pageFreeContiguousK hc.xhciDevices 2<pages>
+        hc.xhciDevices <- kptrNull
         failwith "xhci: transfer buffer allocation failed"
     kZero hc.xhciDevices 8192<bytes>
     usbClsStateInit hc ()
@@ -1177,15 +1198,36 @@ let private xhciInit (hc: Controller) () =
             hc.xhciEvtErst <- 0<dmabuf>
             failwith "xhci: scratchpad array allocation failed"
         hc.scratchArray <- spArr
+        let spPages = Array.create scratchCount (paddrOf 0L)
         let mutable si = 0
         while si < scratchCount do
             let page = pageAllocContiguousP 1
-            if page = paddrOf 0L then failwith "xhci: scratchpad allocation failed"
+            if page = paddrOf 0L then
+                let mutable j = 0
+                while j < si do
+                    pageFreeP spPages.[j]
+                    j <- j + 1
+                dmaFree hc.scratchArray
+                dmaFree hc.xhciDcbaap
+                dmaFree hc.xhciCmdRing
+                dmaFree hc.xhciEvtRing
+                dmaFree hc.xhciEvtErst
+                hc.scratchArray <- 0<dmabuf>
+                hc.xhciDcbaap <- 0<dmabuf>
+                hc.xhciCmdRing <- 0<dmabuf>
+                hc.xhciEvtRing <- 0<dmabuf>
+                hc.xhciEvtErst <- 0<dmabuf>
+                failwith "xhci: scratchpad allocation failed"
+            spPages.[si] <- page
             kZero (kvaOfPaddr page) 4096<bytes>
             dmaWrAddrAt hc.scratchArray si (dmaOfPaddr page)
             si <- si + 1
 
     if not (xhciRun hc) then failwith "xhci: start failed"
+
+// Control transfer length/buffer consistency (16-bit wLength, non-null buffer when wLength > 0).
+let xhciCtrlLenValid (wLength: int) (hasBuf: bool) : bool =
+    wLength >= 0 && wLength <= 65535 && (wLength = 0 || hasBuf)
 
 // --- Control transfer ---
 let private xhciControlXfer (hc: Controller) (slot: int) (bmReqType: int) (bRequest: int) (wValue: int) (wIndex: int) (wLength: int) (dataBuf: KPtr) (dataDir: int) =
@@ -1195,6 +1237,8 @@ let private xhciControlXfer (hc: Controller) (slot: int) (bmReqType: int) (bRequ
         xhciFailSlot hc slot
         putS "[XHCI] controller disconnected during control submit\n"
         XHCI_CC_GONE
+    elif not (xhciCtrlLenValid wLength (not (kIsNull dataBuf))) then
+        17
     else
     let setupLo = (bmReqType &&& 0xFF) ||| ((bRequest &&& 0xFF) <<< 8) ||| ((wValue &&& 0xFFFF) <<< 16)
     let setupHi = (wIndex &&& 0xFFFF) ||| ((wLength &&& 0xFFFF) <<< 16)
@@ -1342,14 +1386,20 @@ let private xhciAddressDevice (hc: Controller) parent port spd =
             dev.depth <- hub.depth + 1
             dev.route <- hub.route ||| ((min port 15) <<< (hub.depth * 4))
 
-        let outCtx = dmaPages 1<pages>
-        let inCtxBuf = dmaPages 1<pages>
+        let outCtx = dmaPagesTry 1<pages>
+        let inCtxBuf = dmaPagesTry 1<pages>
+        let ep0Ring = if dmaBufValid outCtx && dmaBufValid inCtxBuf then xhciAllocTrRing hc slot 1 else 0<dmabuf>
+        if not (dmaBufValid outCtx && dmaBufValid inCtxBuf && dmaBufValid ep0Ring) then
+            dmaFree outCtx
+            dmaFree inCtxBuf
+            xhciFreeTrRing hc slot 1
+            if xhciDisableSlot hc slot then kZero (xhciDevicePtr hc slot) 64<bytes>
+            0
+        else
         dev.output <- int outCtx
         dev.input <- int inCtxBuf
         dmaWrAddrAt hc.xhciDcbaap slot (dmaBufDma outCtx)
         let inCtx = dmaBufK inCtxBuf
-
-        let ep0Ring = xhciAllocTrRing hc slot 1
         xhciInputCtrlCtx inCtx 0x03 0
         xhciWriteSlotCtx hc inCtx spd dev.route 1 dev.rootPort
         if spd < XSPEED_HIGH then
@@ -2161,17 +2211,28 @@ let private xhciDeviceDescriptor (hc: Controller) slot =
 let private xhciDci (desc: KPtr) =
     xhciDciFromAddr (kRd8 desc 2<bytes>)
 
+// Built-in endpoint DCI validation: odd IN DCI in 3..31, optional even OUT DCI in 2..30 distinct from IN.
+let xhciBuiltinDcisValid (inDci: int) (outDci: int) : bool =
+    inDci >= 2 && inDci <= 31 && (inDci &&& 1) = 1 &&
+    (outDci = 0 || (outDci >= 2 && outDci <= 31 && (outDci &&& 1) = 0 && outDci <> inDci))
+
 let private xhciBuiltinEp (hc: Controller) slot ctx (cfg: KPtr) cfgLen (desc: KPtr) kind =
     let dci = xhciDci desc
     let remaining = cfgLen - int (kDiff desc cfg) * 1<bytes>
     let ring = xhciAllocTrRing hc slot dci
-    usbClsWriteEndpoint hc ctx desc (kRd8 desc 0<bytes> * 1<bytes>) remaining (xhciDevice hc slot).speed dci kind ring
+    if not (dmaBufValid ring) then false
+    elif usbClsWriteEndpoint hc ctx desc (kRd8 desc 0<bytes> * 1<bytes>) remaining (xhciDevice hc slot).speed dci kind ring then true
+    else
+        xhciFreeTrRing hc slot dci
+        false
 
 let private xhciConfigureBuiltin (hc: Controller) slot cfg cfgLen inDesc outDesc kind ports ttt =
-    let ctx = dmaBufK (xhciInputBuf hc slot)
-    kZero ctx 4096<bytes>
     let inDci = xhciDci inDesc
     let outDci = if kIsNull outDesc then 0 else xhciDci outDesc
+    if not (xhciBuiltinDcisValid inDci outDci) then 0
+    else
+    let ctx = dmaBufK (xhciInputBuf hc slot)
+    kZero ctx 4096<bytes>
     let add = 1 ||| (1 <<< inDci) ||| (1 <<< outDci)
     xhciInputCtrlCtx ctx add 0
     let scPtr = kAdd ctx (hc.xhciCtxSize * 1<bytes>)
@@ -2184,13 +2245,15 @@ let private xhciConfigureBuiltin (hc: Controller) slot cfg cfgLen inDesc outDesc
         sc.numPorts <- ports
         // Use the default (single-TT) interface on high-speed USB2 hubs.
         sc.dw2 <- sc.dw2 ||| (ttt <<< 16)
-    if xhciBuiltinEp hc slot ctx cfg cfgLen inDesc kind &&
-       (outDci = 0 || xhciBuiltinEp hc slot ctx cfg cfgLen outDesc kind) then
+    if not (xhciBuiltinEp hc slot ctx cfg cfgLen inDesc kind) then 0
+    elif outDci <> 0 && not (xhciBuiltinEp hc slot ctx cfg cfgLen outDesc kind) then
+        xhciFreeTrRing hc slot inDci
+        0
+    else
         let cc = xhciInputCommand hc slot TRB_CONFIGURE_EP
         let result = xhciConfigureEpResult cc (xhciDisconnected hc)
         if result = XHCI_CC_GONE then xhciFailSlot hc slot
         result
-    else 0
 
 let private usbHubControl (hc: Controller) slot bm request value index len buf =
     usbEp0CtrlResult hc slot (xhciControlXfer hc slot bm request value index len buf (bm >>> 7))
@@ -2834,14 +2897,16 @@ let private usbHubScanPort (hc: Controller) boot slot port =
     else xhciStatusOrGone hc slot
 
 let private usbHubArm (hc: Controller) slot dci (buf: DmaBuf) len =
-    let addr = dmaBufDma buf
-    let trb = ringSlotDma (usbCeRing hc slot dci) 16<bytes> (xhciTrGet hc (slot * 32 + dci) 1)
-    let mutable dev = xhciDevice hc slot
-    dev.hubTrbLo <- dmaLo32 trb
-    dev.hubTrbHi <- dmaHi32 trb
-    kZero (dmaBufK buf) (len * 1<bytes>)
-    xhciTrPut hc slot dci (dmaLo32 addr) (dmaHi32 addr) len ((TRB_NORMAL <<< 10) ||| 32 ||| 4)
-    xhciRingDoorbell hc slot dci
+    let ring = usbCeRing hc slot dci
+    if dmaBufValid ring && dmaBufValid buf then
+        let addr = dmaBufDma buf
+        let trb = ringSlotDma ring 16<bytes> (xhciTrGet hc (slot * 32 + dci) 1)
+        let mutable dev = xhciDevice hc slot
+        dev.hubTrbLo <- dmaLo32 trb
+        dev.hubTrbHi <- dmaHi32 trb
+        kZero (dmaBufK buf) (len * 1<bytes>)
+        xhciTrPut hc slot dci (dmaLo32 addr) (dmaHi32 addr) len ((TRB_NORMAL <<< 10) ||| 32 ||| 4)
+        xhciRingDoorbell hc slot dci
 
 let private usbHubService (hc: Controller) boot slot =
     let state = hc.hubDebounce.[slot]
@@ -3355,10 +3420,9 @@ let private xhciPendingCompletions (hc: Controller) =
                 if kRd32 event 0<bytes> = dmaLo32 target && kRd32 event 4<bytes> = dmaHi32 target then
                     count <- count + 1
             scanned <- scanned + 1
-            index <- index + 1
-            if index = EVT_RING_SIZE then
-                index <- 0
-                phase <- phase ^^^ 1
+            let struct (nextIdx, nextPhase) = xhciNextEvt index phase EVT_RING_SIZE
+            index <- nextIdx
+            phase <- nextPhase
         else ioWait ()
     count = 2
 
