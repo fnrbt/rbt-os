@@ -142,9 +142,11 @@ let phyTxDwLn (dw: int) (ln: int) = 0x880 + ln * 0x100 + dw * 4
 
 let mdPhyEnabled (phy: int) =
     let b = mdPhyBase phy
-    let comp = (intelRd ((b + phyCompDw0) * 1<regoff>)) &&& (mdBit 31)
-    let misc = if mdPhyHasMisc phy = 1 then (intelRd ((regPhyMisc phy) * 1<regoff>)) &&& (mdBit 23) else 0
-    if comp <> 0 && misc = 0 then 1 else 0
+    let compRaw = intelRd ((b + phyCompDw0) * 1<regoff>)
+    let comp = compRaw &&& (mdBit 31)
+    let miscRaw = if mdPhyHasMisc phy = 1 then intelRd ((regPhyMisc phy) * 1<regoff>) else 0
+    let misc = if mdPhyHasMisc phy = 1 then miscRaw &&& (mdBit 23) else 0
+    if compRaw <> -1 && miscRaw <> -1 && comp <> 0 && misc = 0 then 1 else 0
 
 // Process monitor reference values (icl_get_procmon_ref_values): the
 // PORT_COMP_DW3 voltage/process info selects one of four sets.
@@ -237,6 +239,8 @@ let mdVoltageOf (cdclk: int) =
 // CDCLK_CTL: CD2X divider, CD2X pipe none (TGL+: 7 << 19), decimal freq.
 // CD2X divider (bits 23:22): vco / cdclk = 2 -> /1, 3 -> /1.5, 4 -> /2, 8 -> /4.
 let mdCd2x (vco: int) (cdclk: int) =
+    if vco <= 0 || cdclk <= 0 then 0
+    else
     let d = vco / cdclk
     if d >= 8 then 3 elif d >= 4 then 2 elif d >= 3 then 1 else 0
 
@@ -319,6 +323,9 @@ let mdSetCdclk (cdclk: int) (minVolt: int) =
             putS "[MODESET] SKL CDCLK transition FAILED\n"
     else
     let ratio = mdCdclkRatio cdclk
+    if cdclk <= 0 || ratio <= 0 then
+        putS "[MODESET] CDCLK ratio invalid\n"
+    else
     let volt = gpuMax minVolt (mdVoltageOf cdclk)
     let ready = if mdHas featNoPcodeCdclk = 1 then 1 else mdPcodeCdclkPrepare ()
     if ready = 0 then putS "[MODESET] PCU did not acknowledge the CDCLK change\n"
@@ -345,7 +352,8 @@ let mdSetCdclk (cdclk: int) (minVolt: int) =
 // Current state, as left by firmware (or 0).
 let mdReadCdclk () =
     if mdHas featSklCdclk = 1 then
-        if (intelRd (0x6C060 * 1<regoff>)) &&& 1 <> 0 then
+        let lcpll = intelRd (0x6C060 * 1<regoff>)
+        if lcpll <> -1 && (lcpll &&& 1) <> 0 then
             let ctrl1 = intelRd (IntelScanout.sklRegDpllCtrl1 * 1<regoff>)
             let vco =
                 if mdSklIsKbl = 1 then
@@ -365,9 +373,14 @@ let mdReadCdclk () =
             mdCdclk <- 0
     else
     let pll = intelRd (regCdclkPll * 1<regoff>)
-    if pll &&& (mdBit 30) <> 0 then
-        mdCdclkVco <- (pll &&& 0xFF) * mdRefKHz
-        mdCdclk <- ((intelRd (mdRegCdclkCtl * 1<regoff>)) &&& 0x7FF) * 500 + 1000
+    if pll <> -1 && (pll &&& (mdBit 30)) <> 0 then
+        let ctl = intelRd (mdRegCdclkCtl * 1<regoff>)
+        if ctl <> -1 then
+            mdCdclkVco <- (pll &&& 0xFF) * mdRefKHz
+            mdCdclk <- (ctl &&& 0x7FF) * 500 + 1000
+        else
+            mdCdclkVco <- 0
+            mdCdclk <- 0
     else
         mdCdclkVco <- 0
         mdCdclk <- 0

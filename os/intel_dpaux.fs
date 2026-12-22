@@ -136,7 +136,9 @@ let mdEdidMax = 1024
 let mdEdid : int[] = Array.zeroCreate (8 * 1024)
 let mdEdidLen : int[] = Array.zeroCreate 8
 
-let mdEdidAt (slot: int) (i: int) = mdEdid.[slot * mdEdidMax + i]
+let mdEdidAt (slot: int) (i: int) =
+    if slot < 0 || slot >= mdEdidLen.Length || i < 0 || i >= mdEdidMax then 0
+    else mdEdid.[slot * mdEdidMax + i]
 
 // I2C-over-AUX: address-only write (MOT) to start, a 1-byte write of the
 // offset/segment, reads of 16 bytes with MOT, then an address-only read
@@ -226,6 +228,8 @@ let mdGmbusWaitPhase () =
 
 // Write one byte to `addr` (segment pointer): data first, then the command.
 let mdGmbusWrite1 (addr: int) (v: int) =
+    if addr < 0 || addr > 0x7F then -1
+    else
     intelWr (regGmbus3 * 1<regoff>) v
     intelWr (regGmbus1 * 1<regoff>) (gmSwRdy ||| gmCycleWait ||| (1 <<< 16) ||| (addr <<< 1))
     let r = mdGmbusWaitRdy ()
@@ -234,7 +238,7 @@ let mdGmbusWrite1 (addr: int) (v: int) =
 
 // Indexed read of 128 bytes from 0x50 at `index` into the slot.
 let mdGmbusRead128 (slot: int) (dst: int) (index: int) =
-    if slot < 0 || slot >= mdEdidLen.Length || dst < 0 || dst + 128 > mdEdidMax then 0
+    if slot < 0 || slot >= mdEdidLen.Length || dst < 0 || dst + 128 > mdEdidMax || index < 0 || index > 128 then 0
     else
     intelWr (regGmbus1 * 1<regoff>) (gmSwRdy ||| gmCycleIndex ||| gmCycleWait ||| (128 <<< 16) ||| (index <<< 8) ||| (0x50 <<< 1) ||| 1)
     let mutable ok = 1
@@ -253,7 +257,7 @@ let mdGmbusRead128 (slot: int) (dst: int) (index: int) =
     ok
 
 let mdGmbusEdidBlock (pin: int) (slot: int) (block: int) =
-    if slot < 0 || slot >= mdEdidLen.Length || block < 0 || block >= 8 then 0
+    if pin <= 0 || slot < 0 || slot >= mdEdidLen.Length || block < 0 || block >= 8 then 0
     else
     intelWr (regGmbus0 * 1<regoff>) pin
     let seg = block / 2

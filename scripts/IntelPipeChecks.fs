@@ -6598,6 +6598,357 @@ let checkGen9Wave25 () =
     ctaValidOk && ctaBadDOk && ctaTruncVsdbOk && didTruncOk && didValidOk &&
     edidTruncLenOk && edidCapLenOk
 
+// Wave 26 regression checks: fail-closed DPCD/link-training guards, GMBUS/mdEdidAt
+// bounds, HDMI SCDC write phase-failure fix, display-core CDCLK/PHY MMIO -1 guards,
+// and EDID mode sync-order & bounds guards.
+let checkGen9Wave26 () =
+    // 1. os/intel_dp.fs mirrors
+    let moDpcdRev = Array.zeroCreate<int> 8
+    let moMaxRate = Array.zeroCreate<int> 8
+    let moMaxLanes = Array.zeroCreate<int> 8
+    let moTps3 = Array.zeroCreate<int> 8
+    let moTps4 = Array.zeroCreate<int> 8
+    let moAuxRdInt = Array.zeroCreate<int> 8
+    let moRateSel = Array.create 8 -1
+    let moEdpRates = Array.zeroCreate<int> (8 * 8)
+    let moKind = Array.zeroCreate<int> 8
+    let moPipe = Array.create 8 -1
+    let moRate = Array.zeroCreate<int> 8
+    let moLanes = Array.zeroCreate<int> 8
+    let tcLanes = Array.create 6 4
+    let mdRx = Array.zeroCreate<int> 20
+    let mdTx = Array.zeroCreate<int> 20
+    let mdSt = Array.zeroCreate<int> 6
+    let mutable auxOps = 0
+    let mutable dpcdRet = 15
+    let mutable isTcSlot = 0
+    let mdRateOk r = if r = 162000 || r = 270000 || r = 540000 || r = 810000 then 1 else 0
+    let mdDpcdWrite1 _ _ _ =
+        auxOps <- auxOps + 1
+        1
+    let mdDpcdWrite _ _ len =
+        auxOps <- auxOps + 1
+        len
+    let mdDpcdRead _ addr len =
+        auxOps <- auxOps + 1
+        if addr = 0x010 then 16 else dpcdRet
+    let mdClearDpcd s =
+        moDpcdRev.[s] <- 0
+        moMaxRate.[s] <- 0
+        moMaxLanes.[s] <- 0
+        moTps3.[s] <- 0
+        moTps4.[s] <- 0
+        moAuxRdInt.[s] <- 0
+        moRateSel.[s] <- -1
+    let mdReadDpcd s =
+        if s < 0 || s >= moRateSel.Length then 0
+        else
+            let _ = mdDpcdWrite1 s 0x600 1
+            let n = mdDpcdRead s 0 15
+            if n < 15 then
+                mdClearDpcd s
+                0
+            else
+                let maxLanes =
+                    let l0 = max 1 (min 4 (mdRx.[3] &&& 0x1F))
+                    if isTcSlot = 1 then min l0 tcLanes.[0] else l0
+                if maxLanes < 1 then
+                    mdClearDpcd s
+                    0
+                else
+                    moDpcdRev.[s] <- mdRx.[1]
+                    let bw = mdRx.[2]
+                    moMaxLanes.[s] <- maxLanes
+                    moTps3.[s] <- (mdRx.[3] >>> 6) &&& 1
+                    moTps4.[s] <- (mdRx.[4] >>> 7) &&& 1
+                    moMaxRate.[s] <- if bw >= 0x1E && moTps4.[s] = 1 then 810000 elif bw >= 0x14 then 540000 elif bw >= 0x0A then 270000 else 162000
+                    moAuxRdInt.[s] <- mdRx.[15] &&& 0x7F
+                    moRateSel.[s] <- -1
+                    if s = 0 && moDpcdRev.[s] >= 0x13 then
+                        let nr = mdDpcdRead s 0x010 16
+                        if nr = 16 then
+                            for i = 0 to 7 do
+                                let v = mdRx.[1 + 2 * i] ||| (mdRx.[2 + 2 * i] <<< 8)
+                                moEdpRates.[i] <- v * 20
+                                if v <> 0 then moRateSel.[s] <- i
+                    1
+    let mdFits clk rate lanes =
+        if clk > 0 && rate > 0 && lanes > 0 && int64 clk * 3L <= int64 rate * int64 lanes then 1 else 0
+    let mdLaneStatus l = (mdSt.[l / 2] >>> (4 * (l % 2))) &&& 0xF
+    let mdAllLanes s mask =
+        if s < 0 || s >= moLanes.Length || moLanes.[s] < 1 || moLanes.[s] > 4 then 0
+        else
+            let mutable ok = 1
+            for l = 0 to moLanes.[s] - 1 do
+                if (mdLaneStatus l) &&& mask <> mask then ok <- 0
+            ok
+    let mdWritePattern s pat =
+        if s < 0 || s >= moLanes.Length || moLanes.[s] < 1 || moLanes.[s] > 4 then -1
+        else
+            mdTx.[4] <- pat
+            mdDpcdWrite s 0x102 (1 + moLanes.[s])
+    let mdWriteLaneSet s =
+        if s < 0 || s >= moLanes.Length || moLanes.[s] < 1 || moLanes.[s] > 4 then -1
+        else mdDpcdWrite s 0x103 moLanes.[s]
+    let mdLinkConfig s =
+        if s < 0 || s >= moRateSel.Length || moRate.[s] <= 0 || moLanes.[s] < 1 || moLanes.[s] > 4 then 0
+        else
+            let mutable sel = -1
+            if moRateSel.[s] >= 0 && moKind.[s] = 4 then
+                for i = 0 to 7 do
+                    if moEdpRates.[s * 8 + i] = moRate.[s] then sel <- i
+            if sel < 0 && mdRateOk moRate.[s] = 0 then 0
+            elif mdDpcdWrite s 0x107 2 <> 2 then 0
+            elif sel >= 0 then
+                if mdDpcdWrite1 s 0x101 (moLanes.[s] ||| 0x80) = 1 && mdDpcdWrite1 s 0x115 sel = 1 then 1 else 0
+            else
+                mdTx.[4] <- moRate.[s] / 27000
+                mdTx.[5] <- moLanes.[s] ||| 0x80
+                if mdDpcdWrite s 0x100 2 = 2 then 1 else 0
+    let mdTrainGuard s =
+        if s < 0 || s >= moLanes.Length || moPipe.[s] < 0 || moLanes.[s] < 1 || moLanes.[s] > 4 then 0
+        else 1
+
+    // 1a. mdReadDpcd bounds, stale reset, rev<0x13 rateSel clear, maxLanes clamp, tcLanes=0 fail-closed.
+    auxOps <- 0
+    let dpcdOobOk = mdReadDpcd -1 = 0 && mdReadDpcd 8 = 0 && auxOps = 0
+    moDpcdRev.[0] <- 0x14; moMaxRate.[0] <- 540000; moMaxLanes.[0] <- 4
+    moTps3.[0] <- 1; moTps4.[0] <- 1; moAuxRdInt.[0] <- 3; moRateSel.[0] <- 5
+    dpcdRet <- 8
+    let dpcdStaleFailOk =
+        mdReadDpcd 0 = 0 && moDpcdRev.[0] = 0 && moMaxRate.[0] = 0 && moMaxLanes.[0] = 0 &&
+        moTps3.[0] = 0 && moTps4.[0] = 0 && moAuxRdInt.[0] = 0 && moRateSel.[0] = -1
+    dpcdRet <- 15
+    moRateSel.[0] <- 3
+    mdRx.[1] <- 0x12; mdRx.[2] <- 0x14; mdRx.[3] <- 0x1F; mdRx.[4] <- 0; mdRx.[15] <- 2
+    let dpcdRevDropClampOk =
+        mdReadDpcd 0 = 1 && moRateSel.[0] = -1 && moMaxLanes.[0] = 4 && moMaxRate.[0] = 540000
+    isTcSlot <- 1; tcLanes.[0] <- 0; moRateSel.[0] <- 2
+    let dpcdTcZeroOk =
+        mdReadDpcd 0 = 0 && moMaxLanes.[0] = 0 && moMaxRate.[0] = 0 && moRateSel.[0] = -1
+    isTcSlot <- 0; tcLanes.[0] <- 4
+
+    // 1b. mdFits zero/negative & overflow safety.
+    let fitsOk =
+        mdFits 0 0 0 = 0 && mdFits 148500 0 4 = 0 && mdFits 148500 270000 0 = 0 &&
+        mdFits -10 270000 4 = 0 && mdFits 1000000000 270000 4 = 0 &&
+        mdFits 148500 270000 2 = 1 && mdFits 180000 270000 2 = 1 && mdFits 180001 270000 2 = 0
+
+    // 1c. mdAllLanes, mdWritePattern, mdWriteLaneSet, mdLinkConfig, mdTrain* guards.
+    mdSt.[0] <- 0x77; mdSt.[1] <- 0x77
+    let allLanesOk =
+        moLanes.[0] <- 0
+        mdAllLanes 0 1 = 0 &&
+        (moLanes.[0] <- 5; mdAllLanes 0 1 = 0) &&
+        mdAllLanes -1 1 = 0 && mdAllLanes 8 1 = 0 &&
+        (moLanes.[0] <- 2; mdAllLanes 0 1 = 1)
+    auxOps <- 0
+    moLanes.[0] <- 0
+    let writeGuardOk =
+        mdWritePattern 0 0x21 = -1 && mdWriteLaneSet 0 = -1 &&
+        (moLanes.[0] <- 5; mdWritePattern 0 0x21 = -1 && mdWriteLaneSet 0 = -1) &&
+        mdWritePattern -1 0x21 = -1 && mdWriteLaneSet 8 = -1 && auxOps = 0
+    auxOps <- 0
+    moKind.[0] <- 1; moRate.[0] <- 200000; moLanes.[0] <- 2; moRateSel.[0] <- -1
+    let badRateZeroAuxOk = mdLinkConfig 0 = 0 && auxOps = 0
+    moRate.[0] <- 0; moLanes.[0] <- 2
+    let zeroRateOk = mdLinkConfig 0 = 0 && auxOps = 0
+    moRate.[0] <- 270000; moLanes.[0] <- 0
+    let zeroLaneCfgOk = mdLinkConfig 0 = 0 && auxOps = 0
+    moKind.[0] <- 4; moRateSel.[0] <- 0; moEdpRates.[0] <- 324000; moRate.[0] <- 324000; moLanes.[0] <- 2
+    let edpRateCfgOk = mdLinkConfig 0 = 1 && auxOps = 3
+    auxOps <- 0
+    moKind.[0] <- 1; moRateSel.[0] <- -1; moRate.[0] <- 270000; moLanes.[0] <- 2
+    let stdRateCfgOk = mdLinkConfig 0 = 1 && mdTx.[4] = 10 && mdTx.[5] = 0x82 && auxOps = 2
+    moPipe.[0] <- -1; moLanes.[0] <- 2
+    let trainGuardOk =
+        mdTrainGuard 0 = 0 &&
+        (moPipe.[0] <- 0; moLanes.[0] <- 0; mdTrainGuard 0 = 0) &&
+        (moLanes.[0] <- 5; mdTrainGuard 0 = 0) &&
+        mdTrainGuard -1 = 0 && mdTrainGuard 8 = 0 &&
+        (moLanes.[0] <- 2; mdTrainGuard 0 = 1)
+
+    // 2. os/intel_dpaux.fs mirrors: mdEdidAt, mdGmbusWrite1, mdGmbusRead128, mdGmbusEdidBlock.
+    let mdEdidMax = 1024
+    let mdEdid = Array.zeroCreate<int> (8 * mdEdidMax)
+    mdEdid.[0] <- 0x42
+    let mdEdidAt slot i =
+        if slot < 0 || slot >= 8 || i < 0 || i >= mdEdidMax then 0
+        else mdEdid.[slot * mdEdidMax + i]
+    let edidAtOk =
+        mdEdidAt -1 0 = 0 && mdEdidAt 8 0 = 0 && mdEdidAt 0 -1 = 0 && mdEdidAt 0 mdEdidMax = 0 && mdEdidAt 0 0 = 0x42
+
+    // 3. GMBUS & os/intel_modeset.fs mdScdcWrite mirrors.
+    let gmHwWaitPhase = 1 <<< 14
+    let gmHwRdy = 1 <<< 11
+    let gmSatoer = 1 <<< 10
+    let mutable gmWrites = 0
+    let mutable gmStops = 0
+    let mutable gmClears = 0
+    let mutable gmPhaseWaits = 0
+    let mutable gmWaitRdyRet = 1
+    let mutable gmWaitPhaseRet = 1
+    let gmWrite1 addr _ =
+        if addr < 0 || addr > 0x7F then -1
+        else gmWrites <- gmWrites + 1; 1
+    let gmRead128 slot dst index =
+        if slot < 0 || slot >= 8 || dst < 0 || dst + 128 > mdEdidMax || index < 0 || index > 128 then 0
+        else gmWrites <- gmWrites + 1; 1
+    let gmEdidBlock pin slot block =
+        if pin <= 0 || slot < 0 || slot >= 8 || block < 0 || block >= 8 then 0
+        else gmWrites <- gmWrites + 1; 1
+    let mdScdcWrite pin off v =
+        if pin <= 0 || off < 0 || off > 0xFF || v < 0 || v > 0xFF then -1
+        else
+            gmWrites <- gmWrites + 1
+            let w = gmWaitRdyRet
+            let r =
+                if w <> 1 then w
+                else
+                    gmPhaseWaits <- gmPhaseWaits + 1
+                    gmWaitPhaseRet
+            if r = 1 then gmStops <- gmStops + 1 else gmClears <- gmClears + 1
+            r
+    let resetGm () =
+        gmWrites <- 0; gmStops <- 0; gmClears <- 0; gmPhaseWaits <- 0
+        gmWaitRdyRet <- 1; gmWaitPhaseRet <- 1
+    resetGm ()
+    let gmWave26BoundsOk =
+        gmWrite1 -1 0 = -1 && gmWrite1 0x80 0 = -1 &&
+        gmRead128 0 0 -1 = 0 && gmRead128 0 0 129 = 0 &&
+        gmEdidBlock 0 0 0 = 0 && gmEdidBlock -1 0 0 = 0 &&
+        gmWrites = 0 &&
+        gmRead128 0 0 0 = 1 && gmRead128 0 0 128 = 1 && gmEdidBlock 1 0 0 = 1 && gmWrites = 3
+    resetGm ()
+    let scdcBoundsOk =
+        mdScdcWrite 0 0x20 3 = -1 && mdScdcWrite -1 0x20 3 = -1 &&
+        mdScdcWrite 2 -1 3 = -1 && mdScdcWrite 2 0x100 3 = -1 &&
+        mdScdcWrite 2 0x20 -1 = -1 && mdScdcWrite 2 0x20 0x100 = -1 &&
+        gmWrites = 0 && gmStops = 0 && gmClears = 0
+    resetGm (); gmWaitRdyRet <- 0
+    let scdcRdyTimeoutOk = mdScdcWrite 2 0x20 3 = 0 && gmPhaseWaits = 0 && gmStops = 0 && gmClears = 1
+    resetGm (); gmWaitRdyRet <- -1
+    let scdcRdyNakOk = mdScdcWrite 2 0x20 3 = -1 && gmPhaseWaits = 0 && gmStops = 0 && gmClears = 1
+    resetGm (); gmWaitRdyRet <- 1; gmWaitPhaseRet <- 0
+    let scdcPhaseTimeoutOk = mdScdcWrite 2 0x20 3 = 0 && gmPhaseWaits = 1 && gmStops = 0 && gmClears = 1
+    resetGm (); gmWaitRdyRet <- 1; gmWaitPhaseRet <- -1
+    let scdcPhaseNakOk = mdScdcWrite 2 0x20 3 = -1 && gmPhaseWaits = 1 && gmStops = 0 && gmClears = 1
+    resetGm ()
+    let scdcCleanOk =
+        (gmHwWaitPhase ||| gmHwRdy ||| gmSatoer) <> 0 &&
+        mdScdcWrite 2 0x20 3 = 1 && gmPhaseWaits = 1 && gmStops = 1 && gmClears = 0
+
+    // 4. os/intel_disp.fs mirrors: mdCd2x, mdSetCdclk, mdReadCdclk, mdPhyEnabled.
+    let mdCd2x vco cdclk =
+        if vco <= 0 || cdclk <= 0 then 0
+        else
+            let d = vco / cdclk
+            if d >= 8 then 3 elif d >= 4 then 2 elif d >= 3 then 1 else 0
+    let cd2xOk = mdCd2x 0 0 = 0 && mdCd2x 624000 0 = 0 && mdCd2x 624000 -1 = 0 && mdCd2x 624000 312000 = 0 && mdCd2x 1248000 312000 = 2
+    let mutable curCdclk = 312000
+    let mutable curVco = 624000
+    let mutable dispWrites = 0
+    let mdSetCdclk ratio cdclk =
+        if cdclk <= 0 || ratio <= 0 then ()
+        else
+            dispWrites <- dispWrites + 1
+            curCdclk <- cdclk
+            curVco <- ratio * 24000
+    mdSetCdclk 0 312000
+    mdSetCdclk 26 0
+    let setCdclkGuardOk = dispWrites = 0 && curCdclk = 312000 && curVco = 624000
+    let mdReadCdclkNonSkl pll ctl =
+        if pll <> -1 && (pll &&& (1 <<< 30)) <> 0 then
+            if ctl <> -1 then
+                curVco <- (pll &&& 0xFF) * 24000
+                curCdclk <- (ctl &&& 0x7FF) * 500 + 1000
+            else
+                curVco <- 0; curCdclk <- 0
+        else
+            curVco <- 0; curCdclk <- 0
+    let readCdclkOk =
+        mdReadCdclkNonSkl -1 0x100; curVco = 0 && curCdclk = 0 &&
+        (mdReadCdclkNonSkl ((1 <<< 30) ||| 26) -1; curVco = 0 && curCdclk = 0) &&
+        (mdReadCdclkNonSkl ((1 <<< 30) ||| 26) 622; curVco = 624000 && curCdclk = 312000)
+    let mdReadCdclkSkl lcpll ctrl1 ctl =
+        if lcpll <> -1 && (lcpll &&& 1) <> 0 && ctrl1 <> -1 && ctl <> -1 then 1 else 0
+    let readCdclkSklOk = mdReadCdclkSkl -1 0 0 = 0 && mdReadCdclkSkl 1 0 0 = 1
+    let mdPhyEnabled hasMisc compRaw miscRaw =
+        let comp = compRaw &&& (1 <<< 31)
+        let misc = if hasMisc then miscRaw &&& (1 <<< 23) else 0
+        if compRaw <> -1 && (not hasMisc || miscRaw <> -1) && comp <> 0 && misc = 0 then 1 else 0
+    let phyEnabledOk =
+        mdPhyEnabled false -1 0 = 0 && mdPhyEnabled true (1 <<< 31) -1 = 0 &&
+        mdPhyEnabled false (1 <<< 31) 0 = 1 && mdPhyEnabled true (1 <<< 31) 0 = 1
+
+    // 5. os/intel_edid.fs mirrors: mdModeAdd sync-order & bounds, mdPreferred, mdRefreshMilliHz.
+    let mdModesMax = 24
+    let mfN = 10
+    let mdModes = Array.zeroCreate<int> (8 * mdModesMax * mfN)
+    let mdModeCount = Array.zeroCreate<int> 8
+    let mdModeAt slot m f = mdModes.[(slot * mdModesMax + m) * mfN + f]
+    let mdModeSet slot m f v = mdModes.[(slot * mdModesMax + m) * mfN + f] <- v
+    let mdModeAdd slot clk ha hss hse ht va vss vse vt flags =
+        if slot >= 0 && slot < mdModeCount.Length
+           && clk > 0 && ha > 0 && va > 0 && ht > ha && vt > va
+           && hss >= ha && hse > hss && hse <= ht && vss >= va && vse > vss && vse <= vt then
+            let n = mdModeCount.[slot]
+            let mutable dup = 0
+            for i = 0 to n - 1 do
+                if mdModeAt slot i 0 = clk && mdModeAt slot i 1 = ha && mdModeAt slot i 5 = va
+                   && mdModeAt slot i 4 = ht && mdModeAt slot i 8 = vt then
+                    dup <- 1
+                    if flags &&& 4 <> 0 then mdModeSet slot i 9 ((mdModeAt slot i 9) ||| 4)
+            if dup = 0 && n < mdModesMax then
+                mdModeSet slot n 0 clk; mdModeSet slot n 1 ha; mdModeSet slot n 2 hss
+                mdModeSet slot n 3 hse; mdModeSet slot n 4 ht; mdModeSet slot n 5 va
+                mdModeSet slot n 6 vss; mdModeSet slot n 7 vse; mdModeSet slot n 8 vt
+                mdModeSet slot n 9 flags
+                mdModeCount.[slot] <- n + 1
+    let mdPreferred slot =
+        if slot < 0 || slot >= mdModeCount.Length then -1
+        else
+            let mutable best = -1
+            for i = 0 to mdModeCount.[slot] - 1 do
+                if best < 0 && (mdModeAt slot i 9) &&& 4 <> 0 then best <- i
+            if best < 0 && mdModeCount.[slot] > 0 then best <- 0
+            best
+    let mdRefreshMilliHz slot m =
+        if slot < 0 || slot >= mdModeCount.Length || m < 0 || m >= mdModeCount.[slot] then 0
+        else
+            let tot = int64 (mdModeAt slot m 4) * int64 (mdModeAt slot m 8)
+            if tot = 0L then 0 else int (int64 (mdModeAt slot m 0) * 1000000L / tot)
+    // Out-of-bounds slot and malformed sync descriptors rejected.
+    mdModeAdd -1 148500 1920 2008 2052 2200 1080 1084 1089 1125 0
+    mdModeAdd 8 148500 1920 2008 2052 2200 1080 1084 1089 1125 0
+    mdModeAdd 0 148500 1920 1919 2052 2200 1080 1084 1089 1125 0 // hss < ha
+    mdModeAdd 0 148500 1920 2008 2008 2200 1080 1084 1089 1125 0 // hse <= hss
+    mdModeAdd 0 148500 1920 2008 2201 2200 1080 1084 1089 1125 0 // hse > ht
+    mdModeAdd 0 148500 1920 2008 2052 2200 1080 1079 1089 1125 0 // vss < va
+    mdModeAdd 0 148500 1920 2008 2052 2200 1080 1084 1084 1125 0 // vse <= vss
+    mdModeAdd 0 148500 1920 2008 2052 2200 1080 1084 1126 1125 0 // vse > vt
+    let edidRejectBadOk = mdModeCount.[0] = 0
+    // Valid non-preferred mode added, malformed preferred duplicate must NOT set pref bit.
+    mdModeAdd 0 148500 1920 2008 2052 2200 1080 1084 1089 1125 0
+    mdModeAdd 0 148500 1920 2008 2008 2200 1080 1084 1089 1125 4
+    let edidNoMutateDupOk = mdModeCount.[0] = 1 && mdModeAt 0 0 9 = 0
+    // Zero-porch edge case (hss=ha, hse=ht, vss=va, vse=vt) accepted.
+    mdModeAdd 0 74250 1280 1280 1650 1650 720 720 750 750 4
+    let edidZeroPorchPrefOk =
+        mdModeCount.[0] = 2 && mdPreferred 0 = 1 && mdPreferred -1 = -1 && mdPreferred 8 = -1
+    let refreshBoundsOk =
+        mdRefreshMilliHz -1 0 = 0 && mdRefreshMilliHz 8 0 = 0 &&
+        mdRefreshMilliHz 0 -1 = 0 && mdRefreshMilliHz 0 2 = 0 &&
+        mdRefreshMilliHz 0 0 = 60000
+
+    dpcdOobOk && dpcdStaleFailOk && dpcdRevDropClampOk && dpcdTcZeroOk &&
+    fitsOk && allLanesOk && writeGuardOk && badRateZeroAuxOk && zeroRateOk &&
+    zeroLaneCfgOk && edpRateCfgOk && stdRateCfgOk && trainGuardOk &&
+    edidAtOk && gmWave26BoundsOk && scdcBoundsOk && scdcRdyTimeoutOk &&
+    scdcRdyNakOk && scdcPhaseTimeoutOk && scdcPhaseNakOk && scdcCleanOk &&
+    cd2xOk && setCdclkGuardOk && readCdclkOk && readCdclkSklOk && phyEnabledOk &&
+    edidRejectBadOk && edidNoMutateDupOk && edidZeroPorchPrefOk && refreshBoundsOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -6664,4 +7015,5 @@ let main () =
     if result = 42 && not (checkGen9Wave23 ()) then result <- 610
     if result = 42 && not (checkGen9Wave24 ()) then result <- 620
     if result = 42 && not (checkGen9Wave25 ()) then result <- 630
+    if result = 42 && not (checkGen9Wave26 ()) then result <- 640
     result
