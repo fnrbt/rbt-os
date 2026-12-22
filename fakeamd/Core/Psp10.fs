@@ -210,6 +210,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                         let id = rd32 cmdBuf 8
                         // Validate/update TA shared buffer before committing command state.
                         let mutable taOk = true
+                        let mutable queryTaShm = 0UL
                         if id = 3u then
                             let sid = rd32 cmdBuf 28
                             match taShared.TryGetValue sid with
@@ -247,6 +248,8 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                                             // Restore w1 (verified 1u on read above) so retry sees the original buffer.
                                             tryWrite32 (shm + 4UL) 1u |> ignore
                                             taFault "write" (shm + 32UL)
+                                        else
+                                            queryTaShm <- shm
                                     | Some false ->
                                         if not (tryWrite32 (shm + 8UL) 0u) then taFault "write" (shm + 8UL)
                             | _ -> ()
@@ -254,16 +257,22 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                             failures <- failures + 1
                             stop <- true
                         else
+                            let rollbackQueryTa () =
+                                if queryTaShm <> 0UL then
+                                    tryWrite32 (queryTaShm + 4UL) 1u |> ignore
                             let status, pending = execute ()
                             if not (view.WriteBytes(cmdMc + 864UL, cmdBuf, 864, 96)) then   // response first
+                                rollbackQueryTa ()
                                 ctx.Lint("psp_resp_fault", $"0x{cmdMc + 864UL:x}", $"PSP: response write fault at 0x{cmdMc + 864UL:x}")
                                 failures <- failures + 1
                                 stop <- true
                             elif fenceMc > UInt64.MaxValue - 3UL then
+                                rollbackQueryTa ()
                                 ctx.Lint("psp_fence_fault", $"0x{fenceMc:x}:overflow", $"PSP: fence address overflow at 0x{fenceMc:x}")
                                 failures <- failures + 1
                                 stop <- true
                             elif not (tryWrite32 fenceMc fenceVal) then                     // then the fence
+                                rollbackQueryTa ()
                                 ctx.Lint("psp_fence_fault", $"0x{fenceMc:x}", $"PSP: fence write fault at 0x{fenceMc:x}")
                                 failures <- failures + 1
                                 stop <- true

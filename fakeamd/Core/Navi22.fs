@@ -1936,6 +1936,8 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                                 let ibB, ibF = runSdmaIb inst
                                                 if ibB then blocked <- true
                                                 if ibF then faulted <- true
+                                    let hitStepLimit = not blocked && not incomplete && not faulted && p < dws.Length && steps >= 4096
+                                    if hitStepLimit then blocked <- true
                                     s.Blocked <- blocked
                                     s.Rptr <- (rMod + uint64 (p * 4)) % rbSize
                                     let wbOk = sdmaWriteRptr inst rbVmid
@@ -2876,6 +2878,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
             // this KIQ batch runs once instead of once in the snapshot loop and again on dequeue.
             for q in snapshot do
                 if hqdActive q && isKiq q then
+                    ranThisPass.Add(hqdKey q.Me q.Pipe q.Queue) |> ignore
                     runHqdQueue q
             let mutable guard = 0
             while mecPendingKick.Count > 0 && guard < 64 do

@@ -85,14 +85,14 @@ type PciConfig(?discrete: bool) =
     member _.PowerState = get16 0x54 &&& 3
 
     member _.Read(off: int, len: int) : uint32 option =
-        if off < 0x40 || off + len > 4096 || PciConfig.HostOwned(off, len) then None
+        if len <= 0 || len > 4 || off < 0x40 || off > 4096 - len || PciConfig.HostOwned(off, len) then None
         else
             let mutable v = 0u
             for i in 0 .. len - 1 do v <- v ||| (uint32 cfg.[off + i] <<< (8 * i))
             Some v
 
     member _.Write(off: int, len: int, value: uint32) =
-        if off >= 0x40 && off + len <= 4096 && not (PciConfig.HostOwned(off, len)) then
+        if len > 0 && len <= 4 && off >= 0x40 && off <= 4096 - len && not (PciConfig.HostOwned(off, len)) then
             for i in 0 .. len - 1 do
                 let o = off + i
                 let b = byte (value >>> (8 * i))

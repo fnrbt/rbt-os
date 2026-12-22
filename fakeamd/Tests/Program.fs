@@ -17339,6 +17339,260 @@ let private testNavi22W44Guards () =
         (coldOk && pass1Ok && pass2Ok)
         ($"cold={coldOk} p1=({pass1Ok}[blk={dev.SdmaBlocked 0},flt={dev.SdmaFaulted 0},exec={dev.SdmaExecuted 0}]) p2=({pass2Ok}[f=0x{mem.Read32 sFence:x},logs={logs.Count}])")
 
+let private testVegaW45Guards (chipName: string) =
+    let logMsgs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let mutable failWriteAddr : uint64 option = None
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) =
+                match failWriteAddr with
+                | Some fa when a = fa -> false
+                | _ -> (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logMsgs.Add msg }
+    let opts = AmdOptions.parse [| "--chip"; chipName; "--vram-mb"; "16"; "--low-ram-mb"; "64" |]
+    let clock = ManualClock()
+    let dev = AmdApu(opts, host, clock)
+    let wrBuf = Array.zeroCreate<byte> 4
+    let wr reg (v: uint32) =
+        BitConverter.TryWriteBytes(Span(wrBuf, 0, 4), v) |> ignore
+        dev.BarWrite(5, uint64 reg * 4UL, wrBuf, 4)
+    let hasMsg (needle: string) = logMsgs |> Seq.exists (fun m -> m.Contains needle)
+    let ptMm = 0x10000UL
+    let pRing = 0x20000UL
+    let pCmd = 0x21000UL
+    let pFence = 0x22000UL
+    let pShm = 0x23000UL
+    let setupMmGart (entries: (int * uint64) list) =
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (uint32 ptMm)
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 (uint32 (ptMm >>> 32))
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_LO32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_START_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32 0x1Fu
+        wr Mmhub.VM_CONTEXT0_PAGE_TABLE_END_ADDR_HI32 0u
+        wr Mmhub.VM_CONTEXT0_CNTL 1u
+        for i in 0 .. 31 do rawHost.W64(ptMm + uint64 i * 8UL, 0UL)
+        for idx, pa in entries do rawHost.W64(ptMm + uint64 idx * 8UL, pa ||| 1UL)
+
+    // --- 1. Psp10 QueryTa rolls back shm+4 on fence write fault so retry re-runs QueryTa.
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    setupMmGart [ (0, pRing); (1, pCmd); (2, pFence); (3, pShm) ]
+    let clearCmd () = for i in 0 .. 255 do rawHost.W32(pCmd + uint64 (i * 4), 0u)
+    let writePspFrame slot cmdMc fenceMc fenceVal =
+        let off = uint64 (slot * 64)
+        rawHost.W64(pRing + off + 0UL, cmdMc)
+        rawHost.W64(pRing + off + 12UL, fenceMc)
+        rawHost.W32(pRing + off + 20UL, fenceVal)
+    wr Mp.MP0_SMN_C2PMSG_69 0u
+    wr Mp.MP0_SMN_C2PMSG_70 0u
+    wr Mp.MP0_SMN_C2PMSG_71 0x1000u
+    wr Mp.MP0_SMN_C2PMSG_64 (2u <<< 16)
+    let shmVa = 0x3000UL
+    rawHost.W32(pShm + 0UL, 1u)
+    rawHost.W32(pShm + 4UL, 1u)
+    rawHost.W32(pShm + 8UL, 0u)
+    rawHost.W32(pShm + 32UL, 0u)
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 1u) // LOAD_TA
+    rawHost.W32(pCmd + 36UL, 64u)
+    rawHost.W64(pCmd + 44UL, shmVa)
+    writePspFrame 0 0x1000UL 0x2000UL 0x4501u
+    wr Mp.MP0_SMN_C2PMSG_67 16u
+    let pl0 = dev.Lint.Count
+    clearCmd ()
+    rawHost.W32(pCmd + 8UL, 3u) // INVOKE_CMD
+    rawHost.W32(pCmd + 28UL, 1u) // sid 1
+    rawHost.W32(pCmd + 32UL, 1u) // taCmd = 1 (QueryTa)
+    // Unmapped fenceMc = 0x5000UL causes fence write fault AFTER QueryTa updated shm.
+    writePspFrame 1 0x1000UL 0x5000UL 0x4502u
+    wr Mp.MP0_SMN_C2PMSG_67 32u
+    let w1AfterFenceFault = rawHost.R32(pShm + 4UL)
+    let pspFaultOk =
+        dev.Lint.Count = pl0 + 1 &&
+        w1AfterFenceFault = 1u &&
+        hasMsg "HWLINT psp_fence_fault: PSP: fence write fault at 0x5000"
+    // Clear shm+32 to prove retry takes the QueryTa branch (Some true) again.
+    rawHost.W32(pShm + 32UL, 0u)
+    rawHost.W64(ptMm + 5UL * 8UL, pFence ||| 1UL)
+    rawHost.W32(pFence, 0u)
+    wr Mp.MP0_SMN_C2PMSG_67 32u
+    let pspRetryOk =
+        rawHost.R32(pShm + 4UL) = 0u &&
+        rawHost.R32(pShm + 32UL) = 0xABu &&
+        rawHost.R32(pFence) = 0x4502u
+
+    // --- 2. Gmc VmView.WriteBytes sets LastFault on physical write failure (single & multi-page).
+    dev.Reset(); logMsgs.Clear(); dev.Lint.Reset()
+    let pW0 = 0x24000UL
+    let pW1 = 0x25000UL
+    setupMmGart [ (0, pW0); (1, pW1) ]
+    let view = VmView(dev.Gmc.Mm, dev.Gmc.Mem, 0)
+    rawHost.W32(pW0, 0x11223344u)
+    failWriteAddr <- Some pW0
+    let spOk = not (view.WriteBytes(0UL, [| 0xAAuy; 0xBBuy; 0xCCuy; 0xDDuy |], 0, 4))
+    let spFault = view.LastFault
+    let spIntact = rawHost.R32(pW0) = 0x11223344u
+    rawHost.W32(pW0 + 0xFFCUL, 0x55667788u)
+    failWriteAddr <- Some pW1
+    let mpBuf = [| 0xDEuy; 0xADuy; 0xBEuy; 0xEFuy; 0xCAuy; 0xFEuy; 0xBAuy; 0xBEuy |]
+    let mpOk = not (view.WriteBytes(0xFFCUL, mpBuf, 0, 8))
+    let mpFault = view.LastFault
+    let mpRollback = rawHost.R32(pW0 + 0xFFCUL) = 0x55667788u
+    failWriteAddr <- None
+    let vmFaultOk =
+        spOk && spIntact && spFault = $"physical write fault at 0x{pW0:x}" &&
+        mpOk && mpRollback && mpFault = $"physical write fault at 0x{pW1:x}"
+
+    // --- 3. PciConfig bounds / signed-overflow hardening.
+    let pci = PciConfig()
+    pci.Init()
+    let beforePmcsr = pci.Read(0x54, 2)
+    pci.Write(0x54, 0, 0xFFFFu)
+    pci.Write(0x54, -1, 0xFFFFu)
+    pci.Write(0x54, 5, 0xFFFFu)
+    pci.Write(0x54, Int32.MaxValue, 0xFFFFu)
+    pci.Write(0xFFE, 4, 0xFFFFu)
+    let afterPmcsr = pci.Read(0x54, 2)
+    let pciOk =
+        pci.Read(0x50, 0).IsNone &&
+        pci.Read(0x50, -1).IsNone &&
+        pci.Read(0x50, 5).IsNone &&
+        pci.Read(0x50, Int32.MaxValue).IsNone &&
+        pci.Read(0xFFE, 4).IsNone &&
+        pci.Read(0x50, 1) = Some 1u &&
+        beforePmcsr = Some 0x0008u &&
+        afterPmcsr = Some 0x0008u
+
+    check (chipName + " Vega W45 QueryTa fence-fault rollback, WriteBytes LastFault & PciConfig bounds")
+        (pspFaultOk && pspRetryOk && vmFaultOk && pciOk)
+        ($"psp=({pspFaultOk}[w1={w1AfterFenceFault}],{pspRetryOk}[ret=0x{rawHost.R32(pShm + 32UL):x},f=0x{rawHost.R32(pFence):x}]) vm={vmFaultOk}[sp={spFault},mp={mpFault}] pci={pciOk}")
+
+let private testNavi22W45Guards () =
+    let logs = ResizeArray<string>()
+    let rawHost = TestHost(4 * 1048576)
+    let host =
+        { new IAmdHost with
+            member _.DmaRead(a, b, o, l) = (rawHost :> IAmdHost).DmaRead(a, b, o, l)
+            member _.DmaWrite(a, b, o, l) = (rawHost :> IAmdHost).DmaWrite(a, b, o, l)
+            member _.RaiseVector v = (rawHost :> IAmdHost).RaiseVector v
+            member _.IrqMode() = (rawHost :> IAmdHost).IrqMode()
+            member _.SetIntx s = (rawHost :> IAmdHost).SetIntx s
+            member _.Log(_, msg) = logs.Add msg }
+    let mem = SparseNavi22Memory(12UL <<< 30)
+    let dev = Navi22(host, None, ReadOnlyMemory<byte>.Empty, true)
+    dev.AttachMemory(mem)
+    let buf = Array.zeroCreate<byte> 4
+    let set off (v: uint32) =
+        BitConverter.TryWriteBytes(Span(buf), v) |> ignore
+        dev.BarWrite(5, off, buf, 4)
+    let gcOff reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 reg) * 4UL
+    let gc1Off reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 1 reg) * 4UL
+    let setDb barOff (v: uint64) =
+        let b8 = Array.zeroCreate<byte> 8
+        BitConverter.TryWriteBytes(Span(b8), v) |> ignore
+        dev.BarWrite(2, barOff, b8, 8)
+
+    // --- 1. runSdma ring step-limit (> 4096 NOPs + trailing FENCE directly on SDMA0 ring).
+    let sRing = 0x200000UL
+    let sFence = 0x220000UL
+    let nopCount = 4100
+    for i in 0 .. nopCount - 1 do
+        mem.Write32(sRing + uint64 (i * 4), 0u) // SDMA_OP_NOP (1 dw)
+    let fOff = uint64 (nopCount * 4)
+    mem.Write32(sRing + fOff + 0UL, 5u) // SDMA_OP_FENCE
+    mem.Write32(sRing + fOff + 4UL, uint32 sFence)
+    mem.Write32(sRing + fOff + 8UL, uint32 (sFence >>> 32))
+    mem.Write32(sRing + fOff + 12UL, 0x4545_BEEFu)
+    mem.Write32(sFence, 0u)
+    set (gc1Off Navi22Regs.SDMA0_UCODE_DATA) 1u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE) (uint32 (sRing >>> 8))
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_BASE_HI) (uint32 (sRing >>> 40))
+    set (gcOff Navi22Regs.SDMA0_F32_CNTL) 0u
+    // Ring size shift 13 -> 4 <<< 13 = 32768 bytes (8192 dw).
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_CNTL) ((13u <<< 1) ||| 1u)
+    logs.Clear()
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR_HI) 0u
+    set (gcOff Navi22Regs.SDMA0_GFX_RB_WPTR) (uint32 ((nopCount + 4) * 4))
+    let sdmaP1Ok =
+        dev.SdmaBlocked 0 && not (dev.SdmaFaulted 0) &&
+        mem.Read32 sFence = 0u && dev.SdmaExecuted 0 = 4096L
+    dev.PollSdma 0
+    let sdmaP2Ok =
+        not (dev.SdmaBlocked 0) && not (dev.SdmaFaulted 0) &&
+        mem.Read32 sFence = 0x4545_BEEFu &&
+        dev.SdmaExecuted 0 = 4101L && logs.Count = 0
+
+    // --- 2. runMec KIQ deduplication: a self-remapping KIQ executes once per runMec pass.
+    let kiqRing1 = 0x300000UL
+    let kiqRing2 = 0x301000UL
+    let kiqMqd2 = 0x302000UL
+    let mark1 = 0x303000UL
+    let mark2 = 0x303004UL
+    let hqdOff reg = uint64 (Chips.reg Chips.navi22 HwIp.GC 0 reg) * 4UL
+    let pkt3 op cnt = (3u <<< 30) ||| (uint32 cnt <<< 16) ||| (op <<< 8)
+    let writeDataM (addr: uint64) (v: uint32) =
+        [| pkt3 Navi22Regs.PACKET3_WRITE_DATA 3
+           (5u <<< 8) // DST_SEL=memory
+           uint32 addr
+           uint32 (addr >>> 32)
+           v |]
+    let mapQueuePkt me pipe queue db (mqd: uint64) =
+        let ctl = (1u <<< 29) ||| (uint32 (me - 1) <<< 18) ||| (uint32 pipe <<< 16) ||| (uint32 queue <<< 13)
+        [| pkt3 Navi22Regs.PACKET3_MAP_QUEUES 5
+           ctl
+           uint32 (db <<< 2)
+           uint32 mqd
+           uint32 (mqd >>> 32)
+           0u
+           0u |]
+    let writeDws baseA (dws: uint32[]) =
+        dws |> Array.iteri (fun i d -> mem.Write32(baseA + uint64 (i * 4), d))
+    let r1 = Array.append (writeDataM mark1 0x1111_2222u) (mapQueuePkt 1 0 0 0x100 kiqMqd2)
+    let r2 = writeDataM mark2 0x3333_4444u
+    writeDws kiqRing1 r1
+    writeDws kiqRing2 r2
+    // Build MQD2 pointing at kiqRing2 with wptr = r2.Length.
+    let mqdBaseOff = 128UL * 4UL
+    let hqdFieldOff reg = mqdBaseOff + uint64 (reg - Navi22Regs.CP_MQD_BASE_ADDR) * 4UL
+    mem.Write32(kiqMqd2 + hqdFieldOff Navi22Regs.CP_HQD_PQ_BASE, uint32 (kiqRing2 >>> 8))
+    mem.Write32(kiqMqd2 + hqdFieldOff Navi22Regs.CP_HQD_PQ_BASE_HI, uint32 (kiqRing2 >>> 40))
+    mem.Write32(kiqMqd2 + hqdFieldOff Navi22Regs.CP_HQD_PQ_CONTROL, 6u) // 128 dw
+    mem.Write32(kiqMqd2 + hqdFieldOff Navi22Regs.CP_HQD_PQ_RPTR, 0u)
+    mem.Write32(kiqMqd2 + hqdFieldOff Navi22Regs.CP_HQD_PQ_WPTR_LO, uint32 r2.Length)
+    mem.Write32(kiqMqd2 + hqdFieldOff Navi22Regs.CP_HQD_PQ_WPTR_HI, 0u)
+    mem.Write32(kiqMqd2 + hqdFieldOff Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL, (0x100u <<< 2) ||| (1u <<< 30))
+    mem.Write32(mark1, 0u)
+    mem.Write32(mark2, 0u)
+    // Configure KIQ at (1, 0, 0) via RLC_CP_SCHEDULERS (enable bit 7, me=1, pipe=0, q=0 -> 0xA0).
+    set (gc1Off Navi22Regs.RLC_CP_SCHEDULERS) 0xA0u
+    set (gcOff Navi22Regs.CP_MEC_CNTL) 0u
+    set (hqdOff Navi22Regs.GRBM_GFX_CNTL) ((1u <<< 2) ||| 0u)
+    set (hqdOff Navi22Regs.CP_HQD_PQ_BASE) (uint32 (kiqRing1 >>> 8))
+    set (hqdOff Navi22Regs.CP_HQD_PQ_BASE_HI) (uint32 (kiqRing1 >>> 40))
+    set (hqdOff Navi22Regs.CP_HQD_PQ_CONTROL) 6u // 128 dw
+    set (hqdOff Navi22Regs.CP_HQD_PQ_RPTR) 0u
+    set (hqdOff Navi22Regs.CP_HQD_PQ_WPTR_LO) 0u
+    set (hqdOff Navi22Regs.CP_HQD_PQ_WPTR_HI) 0u
+    set (hqdOff Navi22Regs.CP_HQD_PQ_DOORBELL_CONTROL) (0x100u <<< 2 ||| (1u <<< 30))
+    set (hqdOff Navi22Regs.CP_HQD_ACTIVE) 1u
+    logs.Clear()
+    setDb (0x100UL * 4UL) (uint64 r1.Length)
+    let kiqPass1Ok =
+        mem.Read32 mark1 = 0x1111_2222u &&
+        mem.Read32 mark2 = 0u
+    dev.PollMec()
+    let kiqPass2Ok =
+        mem.Read32 mark2 = 0x3333_4444u &&
+        logs.Count = 0
+
+    check "Navi22 W45 runSdma step-limit resume & runMec KIQ dedup"
+        (sdmaP1Ok && sdmaP2Ok && kiqPass1Ok && kiqPass2Ok)
+        ($"sdma=({sdmaP1Ok}[blk={dev.SdmaBlocked 0},exec={dev.SdmaExecuted 0}],{sdmaP2Ok}[f=0x{mem.Read32 sFence:x}]) kiq=({kiqPass1Ok}[m1=0x{mem.Read32 mark1:x},m2=0x{mem.Read32 mark2:x}],{kiqPass2Ok}[logs={logs.Count}])")
+
 [<EntryPoint>]
 let main argv =
     testDiscovery ()
@@ -17402,6 +17656,7 @@ let main argv =
             testNavi22W42Guards ()
             testNavi22W43Guards ()
             testNavi22W44Guards ()
+            testNavi22W45Guards ()
         else
             run c
             testVegaWraparoundRegressions c
@@ -17430,5 +17685,6 @@ let main argv =
             testVegaW42Guards c
             testVegaW43Guards c
             testVegaW44Guards c
+            testVegaW45Guards c
     if failures = 0 then Console.WriteLine("fakeamd self-test: PASS"); 0
     else Console.WriteLine($"""fakeamd self-test: FAIL ({failures})"""); 1
