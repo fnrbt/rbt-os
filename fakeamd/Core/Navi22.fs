@@ -1109,6 +1109,25 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         ok <- false
                 | None -> ok <- false
             ok
+    /// Fetch `availDw` dwords from a wrapped ring in at most two contiguous reads.
+    /// Mirrors `WrappedRing.fetch` using `readMcBytesV` so VM faults are latched properly,
+    /// overflow is rejected before any read, and a first-segment fault short-circuits wrap.
+    let fetchWrappedRing (vmid: int) (baseAddr: uint64) (sizeDw: uint64) (rpDw: uint64) (availDw: int) : WrappedRingFetch =
+        if availDw <= 0 then WrappedRingFetch.Data [||]
+        elif WrappedRing.hasOverflow baseAddr sizeDw rpDw availDw then WrappedRingFetch.Overflow
+        else
+            let firstDw = int (min (uint64 availDw) (sizeDw - rpDw))
+            let secondDw = availDw - firstDw
+            let rOff = rpDw * 4UL
+            let raw = Array.zeroCreate<byte> (availDw * 4)
+            let firstOk = readMcBytesV vmid (baseAddr + rOff) raw 0 (firstDw * 4) true
+            let wrapOk = not firstOk || secondDw <= 0 || readMcBytesV vmid baseAddr raw (firstDw * 4) (secondDw * 4) true
+            if not firstOk then WrappedRingFetch.ReadFault (baseAddr + rOff)
+            elif not wrapOk then WrappedRingFetch.ReadFault baseAddr
+            else
+                let dws = Array.zeroCreate<uint32> availDw
+                Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
+                WrappedRingFetch.Data dws
     let writeMcBytesV (vmid: int) (mcAddr: uint64) (src: byte[]) (srcOff: int) (len: int) (latchFault: bool) =
         if len < 0 || srcOff < 0 || srcOff > src.Length || len > src.Length - srcOff then false
         elif len = 0 then true
@@ -1710,10 +1729,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let count = int (dw 9 &&& 0x7FFFFu) + 1
                 let span = uint64 count * 8UL
                 if (pe &&& 7UL) <> 0UL || pe > UInt64.MaxValue - (span - 1UL) then
-                    report ($"SDMA{inst} PTEPDE_GEN invalid/overflow pe=0x{pe:x} count={count}")
+                    report ($"SDMA{inst} PTEPDE_GEN invalid/address overflow pe=0x{pe:x} count={count}")
                     10, false, true
                 elif incr <> 0UL && uint64 (count - 1) > (UInt64.MaxValue - addr) / incr then
-                    report ($"SDMA{inst} PTEPDE_GEN addr overflow addr=0x{addr:x} incr=0x{incr:x} count={count}")
+                    report ($"SDMA{inst} PTEPDE_GEN address overflow addr=0x{addr:x} incr=0x{incr:x} count={count}")
                     10, false, true
                 else
                     let mutable i = 0
@@ -1734,7 +1753,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 if (src &&& 7UL) <> 0UL || (dst &&& 7UL) <> 0UL ||
                    src > UInt64.MaxValue - (span - 1UL) || dst > UInt64.MaxValue - (span - 1UL) then
                     let label = if backwards then "PTEPDE_COPY_BACKWARDS" else "PTEPDE_COPY"
-                    report ($"SDMA{inst} {label} invalid/overflow src=0x{src:x} dst=0x{dst:x} count={count}")
+                    report ($"SDMA{inst} {label} invalid/address overflow src=0x{src:x} dst=0x{dst:x} count={count}")
                     8, false, true
                 else
                     let mutable step = 0
@@ -1756,7 +1775,7 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                 let count = int (dw 7 &&& 0x7FFFFu) + 1
                 let span = uint64 count * 8UL
                 if (pe &&& 7UL) <> 0UL || pe > UInt64.MaxValue - (span - 1UL) then
-                    report ($"SDMA{inst} PTEPDE_RMW invalid/overflow pe=0x{pe:x} count={count}")
+                    report ($"SDMA{inst} PTEPDE_RMW invalid/address overflow pe=0x{pe:x} count={count}")
                     8, false, true
                 else
                     let mutable i = 0
@@ -1888,25 +1907,15 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                             let rbBase =
                                 (uint64 sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_BASE] <<< 8) |||
                                 (uint64 sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_BASE_HI] <<< 40)
-                            let firstDw = min availDw (int ((rbSize - rMod) / 4UL))
-                            let secondDw = availDw - firstDw
-                            if rbBase > UInt64.MaxValue - rMod ||
-                               (firstDw > 0 && rbBase + rMod > UInt64.MaxValue - uint64 (firstDw * 4 - 1)) ||
-                               (secondDw > 0 && rbBase > UInt64.MaxValue - uint64 (secondDw * 4 - 1)) then
+                            match fetchWrappedRing rbVmid rbBase (rbSize / 4UL) (rMod / 4UL) availDw with
+                            | WrappedRingFetch.Overflow ->
                                 report ($"SDMA{inst} ring fetch address overflow base=0x{rbBase:x} rMod=0x{rMod:x} availDw={availDw}")
                                 s.Faulted <- true
                                 s.Blocked <- false
-                            else
-                                let raw = Array.zeroCreate<byte> (availDw * 4)
-                                let ok =
-                                    readMcBytesV rbVmid (rbBase + rMod) raw 0 (firstDw * 4) true &&
-                                    (secondDw <= 0 || readMcBytesV rbVmid rbBase raw (firstDw * 4) (secondDw * 4) true)
-                                if not ok then
-                                    s.Faulted <- true
-                                    s.Blocked <- false
-                                else
-                                    let dws = Array.zeroCreate<uint32> availDw
-                                    Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
+                            | WrappedRingFetch.ReadFault _ ->
+                                s.Faulted <- true
+                                s.Blocked <- false
+                            | WrappedRingFetch.Data dws ->
                                     let mutable p = 0
                                     let mutable blocked = false
                                     let mutable incomplete = false
@@ -2804,32 +2813,21 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                         let rbBase =
                             (uint64 cpRegs.[gcReg Navi22Regs.CP_RB0_BASE] <<< 8) |||
                             (uint64 cpRegs.[gcReg Navi22Regs.CP_RB0_BASE_HI] <<< 40)
-                        let rOff = rMod * 4UL
-                        let firstDw = min availDw (int (sizeDw - rMod))
-                        let secondDw = availDw - firstDw
-                        if rbBase > UInt64.MaxValue - rOff ||
-                           (firstDw > 0 && rbBase + rOff > UInt64.MaxValue - uint64 (firstDw * 4 - 1)) ||
-                           (secondDw > 0 && rbBase > UInt64.MaxValue - uint64 (secondDw * 4 - 1)) then
+                        match fetchWrappedRing rbVmid rbBase sizeDw rMod availDw with
+                        | WrappedRingFetch.Overflow ->
                             report ($"GFX10 CP ring fetch address overflow base=0x{rbBase:x} rMod=0x{rMod:x} availDw={availDw}")
                             cpFaulted <- true
                             cpBlocked <- false
-                        else
-                            let raw = Array.zeroCreate<byte> (availDw * 4)
-                            let ok =
-                                readMcBytesV rbVmid (rbBase + rOff) raw 0 (firstDw * 4) true &&
-                                (secondDw <= 0 || readMcBytesV rbVmid rbBase raw (firstDw * 4) (secondDw * 4) true)
-                            if not ok then
-                                cpFaulted <- true
-                                cpBlocked <- false
-                            else
-                                let dws = Array.zeroCreate<uint32> availDw
-                                Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
-                                let consumed, blocked, faulted, _, _, paused = execCpBuf None rbVmid 0 dws 0 availDw maxCpSteps
-                                cpIbStack <- paused
-                                cpBlocked <- blocked
-                                cpRptr <- (rMod + uint64 consumed) % sizeDw
-                                let wbOk = cpWriteRptr ()
-                                cpFaulted <- faulted || not wbOk
+                        | WrappedRingFetch.ReadFault _ ->
+                            cpFaulted <- true
+                            cpBlocked <- false
+                        | WrappedRingFetch.Data dws ->
+                            let consumed, blocked, faulted, _, _, paused = execCpBuf None rbVmid 0 dws 0 availDw maxCpSteps
+                            cpIbStack <- paused
+                            cpBlocked <- blocked
+                            cpRptr <- (rMod + uint64 consumed) % sizeDw
+                            let wbOk = cpWriteRptr ()
+                            cpFaulted <- faulted || not wbOk
                     else
                         cpBlocked <- false
     let runHqdQueue (q: Navi22HqdQueue) =
@@ -2851,32 +2849,21 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                     if availDw > 0 then
                         let vmid = hqdVmid q
                         let rbBase = hqdBase q
-                        let rOff = rMod * 4UL
-                        let firstDw = min availDw (int (sizeDw - rMod))
-                        let secondDw = availDw - firstDw
-                        if rbBase > UInt64.MaxValue - rOff ||
-                           (firstDw > 0 && rbBase + rOff > UInt64.MaxValue - uint64 (firstDw * 4 - 1)) ||
-                           (secondDw > 0 && rbBase > UInt64.MaxValue - uint64 (secondDw * 4 - 1)) then
+                        match fetchWrappedRing vmid rbBase sizeDw rMod availDw with
+                        | WrappedRingFetch.Overflow ->
                             report ($"GFX10 HQD({q.Me},{q.Pipe},{q.Queue}) ring fetch address overflow base=0x{rbBase:x} rMod=0x{rMod:x} availDw={availDw}")
                             q.Faulted <- true
                             q.Blocked <- false
-                        else
-                            let raw = Array.zeroCreate<byte> (availDw * 4)
-                            let ok =
-                                readMcBytesV vmid (rbBase + rOff) raw 0 (firstDw * 4) true &&
-                                (secondDw <= 0 || readMcBytesV vmid rbBase raw (firstDw * 4) (secondDw * 4) true)
-                            if not ok then
-                                q.Faulted <- true
-                                q.Blocked <- false
-                            else
-                                let dws = Array.zeroCreate<uint32> availDw
-                                Buffer.BlockCopy(raw, 0, dws, 0, raw.Length)
-                                let consumed, blocked, faulted, _, _, paused = execCpBuf (Some q) vmid 0 dws 0 availDw maxCpSteps
-                                q.IbStack <- paused
-                                q.Blocked <- blocked
-                                q.Rptr <- (rMod + uint64 consumed) % sizeDw
-                                let wbOk = writeHqdRptr q
-                                q.Faulted <- faulted || not wbOk
+                        | WrappedRingFetch.ReadFault _ ->
+                            q.Faulted <- true
+                            q.Blocked <- false
+                        | WrappedRingFetch.Data dws ->
+                            let consumed, blocked, faulted, _, _, paused = execCpBuf (Some q) vmid 0 dws 0 availDw maxCpSteps
+                            q.IbStack <- paused
+                            q.Blocked <- blocked
+                            q.Rptr <- (rMod + uint64 consumed) % sizeDw
+                            let wbOk = writeHqdRptr q
+                            q.Faulted <- faulted || not wbOk
                     else
                         q.Blocked <- false
     let runMec () =

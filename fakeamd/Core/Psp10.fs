@@ -130,7 +130,7 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
             else
                 match copyToTmr src size with
                 | Error (op, va) ->
-                    ctx.Lint("psp_fw_fault", PspFw.name t, $"PSP: LOAD_IP_FW {PspFw.name t} {op} fault at 0x{va:x} ({size} bytes)")
+                    ctx.Lint("psp_fw_fault", $"{PspFw.name t}:{op}", $"PSP: LOAD_IP_FW {PspFw.name t} {op} fault at 0x{va:x} ({size} bytes)")
                     status <- 0xFFFF0005u
                 | Ok (at, first, nextTmr) ->
                     fwLo <- uint32 at; fwHi <- uint32 (at >>> 32)
