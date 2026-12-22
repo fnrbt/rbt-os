@@ -128,12 +128,18 @@ let wpFinish (state0: WpaState) (status: int) =
 // ---------------------------------------------------------------- SAE
 let wpRandScalar (state0: WpaState) (out: KPtr) =
     // uniform in [2, n-1]: 48 random bytes reduced mod n, retry if < 2
+    let tmp = wpA state0 wpTmp2
     let mutable ok = 0
     while ok = 0 do
-        if wpRandom state0 (wpA state0 wpTmp2) 48<bytes> = 0 then ok <- -1
+        if wpRandom state0 tmp 48<bytes> = 0 ||
+           cryptoP256ReduceK out tmp 48<bytes> 1 <> 1 then
+            kZero tmp 48<bytes>
+            kZero out 32<bytes>
+            ok <- -1
         else
-            cryptoP256ReduceK out (wpA state0 wpTmp2) 48<bytes> 1 |> ignore
-            ok <- cryptoP256ScalarCheckK out
+            kZero tmp 48<bytes>
+            ok <- (if cryptoP256ScalarCheckK out = 1 then 1 else 0)
+            if ok = 0 then kZero out 32<bytes>
     ok
 
 let wpSaeCommit (state0: WpaState) =
@@ -142,10 +148,16 @@ let wpSaeCommit (state0: WpaState) =
     let ok =
         if state0.H2e = 1 then
             let pt = wpA state0 wpTmp
-            if cryptoSaePtK pt (wpA state0 wpSsid) (state0.SsidLen * 1<bytes>) (wpA state0 wpPw) (state0.PwLen * 1<bytes>) kptrNull 0<bytes> state0.Feat = 0 then 0
-            else cryptoSaePweH2eK (wpA state0 wpPwe) pt own aa state0.Feat
+            if cryptoSaePtK pt (wpA state0 wpSsid) (state0.SsidLen * 1<bytes>) (wpA state0 wpPw) (state0.PwLen * 1<bytes>) kptrNull 0<bytes> state0.Feat = 0 then
+                kZero pt 64<bytes>
+                0
+            else
+                let pweOk = cryptoSaePweH2eK (wpA state0 wpPwe) pt own aa state0.Feat
+                kZero pt 64<bytes>
+                pweOk
         else cryptoSaePweHnpK (wpA state0 wpPwe) (wpA state0 wpPw) (state0.PwLen * 1<bytes>) own aa state0.Feat
     if ok = 0 then
+        kZero (wpA state0 wpPwe) 64<bytes>
         wpTag ()
         putS "no PWE\n"
         wpFinish state0 1
@@ -156,20 +168,37 @@ let wpSaeCommit (state0: WpaState) =
             else
                 cryptoP256ScalarAddK (wpA state0 wpScalar) (wpA state0 wpRand) (wpA state0 wpMask) |> ignore
                 good <- cryptoP256ScalarCheckK (wpA state0 wpScalar)
-        if good < 0 then wpFinish state0 1
+        if good < 0 then
+            kZero (wpA state0 wpRand) 32<bytes>
+            kZero (wpA state0 wpMask) 32<bytes>
+            kZero (wpA state0 wpScalar) 32<bytes>
+            kZero (wpA state0 wpPwe) 64<bytes>
+            wpFinish state0 1
         else
             // element = -(mask * PWE)
-            cryptoP256MulK (wpA state0 wpTmp) (wpA state0 wpMask) (wpA state0 wpPwe) |> ignore
-            cryptoP256NegK (wpA state0 wpElem) (wpA state0 wpTmp) |> ignore
-            let b = wpA state0 wpBuf
-            kWr16 b 0<bytes> 19
-            kCopy (kAdd b 2<bytes>) (wpA state0 wpScalar) 32<bytes>
-            kCopy (kAdd b 34<bytes>) (wpA state0 wpElem) 64<bytes>
-            state0.SendConfirm <- 0
-            state0.SaeState <- 1
-            wpTag ()
-            putS (if state0.H2e = 1 then "SAE commit (H2E)\n" else "SAE commit\n")
-            wpOutData state0 wskSaeTx b 98 1 (if state0.H2e = 1 then 126 else 0)
+            let t = wpA state0 wpTmp
+            if cryptoP256MulK t (wpA state0 wpMask) (wpA state0 wpPwe) = 1 then
+                cryptoP256NegK (wpA state0 wpElem) t |> ignore
+                kZero t 64<bytes>
+                let b = wpA state0 wpBuf
+                kWr16 b 0<bytes> 19
+                kCopy (kAdd b 2<bytes>) (wpA state0 wpScalar) 32<bytes>
+                kCopy (kAdd b 34<bytes>) (wpA state0 wpElem) 64<bytes>
+                state0.SendConfirm <- 0
+                state0.SaeState <- 1
+                wpTag ()
+                putS (if state0.H2e = 1 then "SAE commit (H2E)\n" else "SAE commit\n")
+                wpOutData state0 wskSaeTx b 98 1 (if state0.H2e = 1 then 126 else 0)
+            else
+                kZero t 64<bytes>
+                kZero (wpA state0 wpElem) 64<bytes>
+                kZero (wpA state0 wpScalar) 32<bytes>
+                kZero (wpA state0 wpMask) 32<bytes>
+                kZero (wpA state0 wpRand) 32<bytes>
+                kZero (wpA state0 wpPwe) 64<bytes>
+                wpTag ()
+                putS "SAE commit failed\n"
+                wpFinish state0 1
 
 // confirm = HMAC-SHA256(KCK, sc || s1 || e1 || s2 || e2); returns 1 on success, 0 on failure.
 let wpConfirm (state0: WpaState) (out: KPtr) (sc: int) (s1: KPtr) (e1: KPtr) (s2: KPtr) (e2: KPtr) =
@@ -294,22 +323,23 @@ let wpOnPeerConfirm (state0: WpaState) (p: KPtr) (len: int) =
             kZero exp 32<bytes>
 
 let wpOnSae (state0: WpaState) (h: int) =
-    let m = kStruct<WsData> (wfBody h)
-    let p = wfTailAddr h
-    if m.len >= 0 && m.len <= bufLen h - wfTail then
-        if m.status = 76 then
-            if m.seq = 1 && state0.SaeState = 1 then wpOnAntiClog state0 p m.len
-        elif m.status <> 0 && m.status <> 126 then
-            if (m.seq = 1 && state0.SaeState = 1) || (m.seq = 2 && state0.SaeState = 2) then
-                wpTag ()
-                putS "SAE rejected, status "
-                putd m.status
-                nl ()
-                wpOutData state0 wskSaeDone kptrNull 0 0 m.status
-        else
-            let commitStatus = if state0.H2e = 1 then 126 else 0
-            if m.seq = 1 && state0.SaeState = 1 && m.status = commitStatus then wpOnPeerCommit state0 p m.len
-            elif m.seq = 2 && state0.SaeState = 2 && m.status = 0 then wpOnPeerConfirm state0 p m.len
+    if state0.Done = 0 then
+        let m = kStruct<WsData> (wfBody h)
+        let p = wfTailAddr h
+        if m.len >= 0 && m.len <= bufLen h - wfTail then
+            if m.status = 76 then
+                if m.seq = 1 && state0.SaeState = 1 then wpOnAntiClog state0 p m.len
+            elif m.status <> 0 && m.status <> 126 then
+                if (m.seq = 1 && state0.SaeState = 1) || (m.seq = 2 && state0.SaeState = 2) then
+                    wpTag ()
+                    putS "SAE rejected, status "
+                    putd m.status
+                    nl ()
+                    wpOutData state0 wskSaeDone kptrNull 0 0 m.status
+            else
+                let commitStatus = if state0.H2e = 1 then 126 else 0
+                if m.seq = 1 && state0.SaeState = 1 && m.status = commitStatus then wpOnPeerCommit state0 p m.len
+                elif m.seq = 2 && state0.SaeState = 2 && m.status = 0 then wpOnPeerConfirm state0 p m.len
 
 // ---------------------------------------------------------------- 4-way handshake
 // EAPOL-Key offsets (from the 802.1X header)
