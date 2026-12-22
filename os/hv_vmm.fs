@@ -2568,7 +2568,7 @@ let private hvVsockPumpServices (mux: HvVsock.VsockMux) (svc: HvVsockService) (r
                             if hvVsockIsWlToplevel srv cf.SurfaceId then
                                 if svc.ActiveWlStream <> sid || svc.ActiveWlSurf <> cf.SurfaceId then
                                     let kbdId = hvVsockFindWlObj srv HvWayland.ObjKeyboard
-                                    if svc.ActiveWlStream = sid && svc.WlKbdFocusedSurf <> 0u && svc.WlKbdFocusedSurf <> cf.SurfaceId && kbdId <> 0u then
+                                    if svc.ActiveWlStream = sid && svc.WlKbdFocusedSurf <> 0u && svc.WlKbdFocusedSurf <> cf.SurfaceId && kbdId <> 0u && hvVsockIsWlToplevel srv svc.WlKbdFocusedSurf then
                                         HvWayland.queueKeyboardEvent srv (HvWayland.encodeKeyboardLeave kbdId (hvVsockNextWlSerial svc) svc.WlKbdFocusedSurf) |> ignore
                                     svc.ActiveWlStream <- sid
                                     svc.ActiveWlSurf <- cf.SurfaceId
