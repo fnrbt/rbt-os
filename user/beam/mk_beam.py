@@ -5426,6 +5426,701 @@ def build_w11_lists_extra() -> bytes:
     return b.build()
 
 
+def build_w12_lists_hof() -> bytes:
+    """Wave 12: lists:{map/2, filter/2, foldl/3} via iterative trampoline."""
+    b = BeamBuilder("w12_lists_hof")
+
+    # Pre-assigned compact labels (<= 200, well under BEAM_MAX_LABELS=256)
+    b.export("main", 0, 2)
+    b.export("preempt_main", 0, 22)
+    b.export("peer_worker", 1, 26)
+    b.export("grow_test", 0, 30)
+    b.export("tail_map", 0, 34)
+    b.export("fun_crash", 0, 38)
+    b.export("lists_unknown", 0, 42)
+    b.export("map_arg", 1, 46)
+    b.export("filter_arg", 1, 50)
+    b.export("foldl_arg", 1, 54)
+    b.export("badarg_map_nonfun", 0, 60)
+    b.export("badarg_map_nonfun_empty", 0, 64)
+    b.export("badarg_map_badarity", 0, 68)
+    b.export("badarg_map_badarity_empty", 0, 72)
+    b.export("badarg_map_nonlist", 0, 76)
+    b.export("badarg_map_improper", 0, 80)
+    b.export("badarg_filter_nonfun", 0, 84)
+    b.export("badarg_filter_badarity", 0, 88)
+    b.export("badarg_filter_badarity_empty", 0, 92)
+    b.export("badarg_filter_nonlist", 0, 96)
+    b.export("badarg_filter_improper", 0, 100)
+    b.export("badfilter_case_clause", 0, 104)
+    b.export("badfilter_case_clause_tuple", 0, 108)
+    b.export("badarg_foldl_nonfun", 0, 112)
+    b.export("badarg_foldl_badarity", 0, 116)
+    b.export("badarg_foldl_badarity_empty", 0, 120)
+    b.export("badarg_foldl_nonlist", 0, 124)
+    b.export("badarg_foldl_improper", 0, 128)
+
+    # Literals
+    lit_1234 = b.lit([1, 2, 3, 4])
+    lit_map_exp = b.lit([13, 16, 19, 22])
+    lit_10_20_30 = b.lit([10, 20, 30])
+    lit_lit_map_exp = b.lit([15, 25, 35])
+    lit_nested_in = b.lit([[1, 2], [3, 4]])
+    lit_nested_exp = b.lit([[2, 4], [6, 8]])
+    lit_filter_exp = b.lit([5, 8])
+    lit_23456 = b.lit([2, 3, 4, 5, 6])
+    lit_even_exp = b.lit([2, 4, 6])
+    lit_135 = b.lit([1, 3, 5])
+    lit_24 = b.lit([2, 4])
+    lit_456 = b.lit([4, 5, 6])
+    lit_rev_exp = b.lit([30, 20, 10])
+    lit_1_to_10 = b.lit([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    lit_imp_12_3 = b.lit([1, 2, 3])  # unused placeholder replaced by heap improper
+    lit_bad_tup = b.lit((AtomRef("nope"), 7))
+    del lit_imp_12_3
+
+    # Lambda table (FunT)
+    f_scale_bias = b.fun_entry("scale_bias", 1, 141, 1)      # env: {Scale, Bias}
+    f_add_off = b.fun_entry("add_off", 1, 143, 1)            # env: Offset
+    f_double = b.fun_entry("double", 1, 145, 0)              # fun(X) -> X * 2
+    f_nested_map = b.fun_entry("nested_map", 1, 147, 1)      # env: f_double
+    f_in_range = b.fun_entry("in_range", 1, 149, 1)          # env: {Lo, Hi}
+    f_is_even = b.fun_entry("is_even", 1, 152, 0)            # fun(X) -> X rem 2 =:= 0
+    f_fold_mul_add = b.fun_entry("fold_mul_add", 2, 154, 1)  # env: Mul
+    f_fold_sum = b.fun_entry("fold_sum", 2, 156, 0)          # fun(X, Acc) -> Acc + X
+    f_fold_cons = b.fun_entry("fold_cons", 2, 158, 0)        # fun(X, Acc) -> [X | Acc]
+    f_burn_map = b.fun_entry("burn_map", 1, 160, 1)          # env: {Mul, Add} + GC churn
+    f_grow_wrap = b.fun_entry("grow_wrap", 1, 162, 2)        # env: Tag, Offset
+    f_sum_t3 = b.fun_entry("sum_t3", 2, 177, 0)              # fun({_Tag, _X, V}, Acc) -> Acc + V
+    f_id1 = b.fun_entry("id1", 1, 164, 0)                    # fun(X) -> X
+    f_bad_tup = b.fun_entry("bad_tup", 1, 166, 0)            # fun(_) -> {nope, 7}
+    f_boom2 = b.fun_entry("boom2", 1, 168, 0)                # fun(2) -> error(boom); X -> X
+
+    # ------------------------------------------------------------------
+    # main/0 -> {ok, 1451}
+    # ------------------------------------------------------------------
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(7, 0)
+    b.move(I(0), Y(6))  # checksum
+
+    # Build heap list L1 = [1, 2, 3, 4] in Y(0) and heap env {3, 10} in Y(1)
+    b.test_heap(11, 0)
+    b.put_list(I(4), NIL(), X(0))
+    b.put_list(I(3), X(0), X(0))
+    b.put_list(I(2), X(0), X(0))
+    b.put_list(I(1), X(0), Y(0))
+    b.put_tuple2(Y(1), [I(3), I(10)])
+
+    # f_scale_bias closure in Y(2)
+    b.make_fun3(f_scale_bias, Y(2), [Y(1)])
+
+    # 1. lists:map(Fun, []) -> []
+    b.move(Y(2), X(0))
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "map")
+    b.is_eq_exact(199, X(0), NIL())
+    b.gc_bif2(199, 0, "erlang", "+", Y(6), I(1), Y(6))
+
+    # 2. lists:map(Fun, [1,2,3,4]) -> [13,16,19,22]
+    b.move(Y(2), X(0))
+    b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "map")
+    b.is_eq_exact(199, X(0), lit_map_exp)
+    # Verify input list Y(0) is immutable
+    b.is_eq_exact(199, Y(0), lit_1234)
+    b.gc_bif2(199, 0, "erlang", "+", Y(6), I(70), Y(6))
+
+    # 3. lists:map on literal [10,20,30] with closure capturing 5
+    b.move(I(5), X(0))
+    b.make_fun3(f_add_off, X(0), [X(0)])
+    b.move(lit_10_20_30, X(1))
+    b.call_ext(2, "lists", "map")
+    b.is_eq_exact(199, X(0), lit_lit_map_exp)
+
+    # 4. Nested lists:map inside lists:map: [[1,2],[3,4]] -> [[2,4],[6,8]]
+    b.make_fun3(f_double, X(0), [])
+    b.make_fun3(f_nested_map, X(0), [X(0)])
+    b.move(lit_nested_in, X(1))
+    b.call_ext(2, "lists", "map")
+    b.is_eq_exact(199, X(0), lit_nested_exp)
+    b.gc_bif2(199, 0, "erlang", "+", Y(6), I(20), Y(6))
+
+    # 5. lists:filter/2: empty, heap with boxed env {4, 8}, literal evens, all-false, all-true
+    b.test_heap(19, 0)
+    b.put_tuple2(X(0), [I(4), I(8)])
+    b.make_fun3(f_in_range, Y(3), [X(0)])
+    b.put_list(I(9), NIL(), X(0))
+    b.put_list(I(3), X(0), X(0))
+    b.put_list(I(8), X(0), X(0))
+    b.put_list(I(2), X(0), X(0))
+    b.put_list(I(5), X(0), X(0))
+    b.put_list(I(1), X(0), Y(4))
+
+    b.move(Y(3), X(0))
+    b.move(NIL(), X(1))
+    b.call_ext(2, "lists", "filter")
+    b.is_eq_exact(199, X(0), NIL())
+
+    b.move(Y(3), X(0))
+    b.move(Y(4), X(1))
+    b.call_ext(2, "lists", "filter")
+    b.is_eq_exact(199, X(0), lit_filter_exp)
+    b.gc_bif2(199, 0, "erlang", "+", Y(6), I(13), Y(6))
+
+    b.make_fun3(f_is_even, Y(5), [])
+    b.move(Y(5), X(0))
+    b.move(lit_23456, X(1))
+    b.call_ext(2, "lists", "filter")
+    b.is_eq_exact(199, X(0), lit_even_exp)
+    b.gc_bif2(199, 0, "erlang", "+", Y(6), I(12), Y(6))
+
+    b.move(Y(5), X(0))
+    b.move(lit_135, X(1))
+    b.call_ext(2, "lists", "filter")
+    b.is_eq_exact(199, X(0), NIL())
+
+    b.move(Y(5), X(0))
+    b.move(lit_24, X(1))
+    b.call_ext(2, "lists", "filter")
+    b.is_eq_exact(199, X(0), lit_24)
+
+    # 6. lists:foldl/3: empty, non-commutative left-to-right, literal sum, boxed acc reverse
+    b.move(I(10), X(0))
+    b.make_fun3(f_fold_mul_add, Y(3), [X(0)])
+    b.move(Y(3), X(0))
+    b.move(I(77), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "lists", "foldl")
+    b.is_eq_exact(199, X(0), I(77))
+    b.gc_bif2(199, 0, "erlang", "+", Y(6), X(0), Y(6))
+
+    b.test_heap(6, 0)
+    b.put_list(I(3), NIL(), X(2))
+    b.put_list(I(2), X(2), X(2))
+    b.put_list(I(1), X(2), X(2))
+    b.move(Y(3), X(0))
+    b.move(I(0), X(1))
+    b.call_ext(3, "lists", "foldl")
+    b.is_eq_exact(199, X(0), I(123))
+    b.gc_bif2(199, 0, "erlang", "+", Y(6), X(0), Y(6))
+
+    b.make_fun3(f_fold_sum, Y(4), [])
+    b.move(Y(4), X(0))
+    b.move(I(10), X(1))
+    b.move(lit_456, X(2))
+    b.call_ext(3, "lists", "foldl")
+    b.is_eq_exact(199, X(0), I(25))
+    b.gc_bif2(199, 0, "erlang", "+", Y(6), X(0), Y(6))
+
+    b.make_fun3(f_fold_cons, X(0), [])
+    b.move(NIL(), X(1))
+    b.move(lit_10_20_30, X(2))
+    b.call_ext(3, "lists", "foldl")
+    b.is_eq_exact(199, X(0), lit_rev_exp)
+
+    # 7. GC survival: closure captures boxed {2, 100} and burns heap on every element
+    b.test_heap(3, 0)
+    b.put_tuple2(X(0), [I(2), I(100)])
+    b.make_fun3(f_burn_map, X(0), [X(0)])
+    b.move(lit_1_to_10, X(1))
+    b.call_ext(2, "lists", "map")
+    b.move(X(0), X(2))
+    b.move(Y(4), X(0))
+    b.move(I(0), X(1))
+    b.call_ext(3, "lists", "foldl")
+    b.is_eq_exact(199, X(0), I(1110))
+    b.gc_bif2(199, 0, "erlang", "+", Y(6), X(0), Y(6))
+
+    b.test_heap(3, 0)
+    b.put_tuple2(X(0), [b.A("ok"), Y(6)])
+    b.deallocate(7)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # preempt_main/0: spawns peer_worker(Self), runs 100-elem foldl, receives peer reply
+    # ------------------------------------------------------------------
+    b.label(21)
+    b.func_info("preempt_main", 0)
+    b.label(22)
+    b.allocate(2, 0)
+    b.bif0("erlang", "self", X(0))
+    b.test_heap(2, 1)
+    b.put_list(X(0), NIL(), X(2))
+    b.move(b.A("w12_lists_hof"), X(0))
+    b.move(b.A("peer_worker"), X(1))
+    b.call_ext(3, "erlang", "spawn")
+
+    # Build list [1..100] in X(0) via helper label 171
+    b.move(I(100), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 171)
+    b.move(X(0), X(2))
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(I(0), X(1))
+    b.call_ext(3, "lists", "foldl")
+    b.move(X(0), Y(0))  # 5050
+
+    b.label(23)
+    b.loop_rec(24, X(0))
+    b.is_tuple(199, X(0))
+    b.test_arity(199, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(199, X(1), b.A("peer_done"))
+    b.get_tuple_element(X(0), 1, Y(1))
+    b.remove_message()
+    b.test_heap(6, 0)
+    b.put_tuple2(X(1), [Y(0), Y(1)])
+    b.put_tuple2(X(0), [b.A("ok"), X(1)])
+    b.deallocate(2)
+    b.ret()
+    b.label(24)
+    b.wait(23)
+
+    # ------------------------------------------------------------------
+    # peer_worker/1: runs short foldl and sends {peer_done, 123} to Parent
+    # ------------------------------------------------------------------
+    b.label(25)
+    b.func_info("peer_worker", 1)
+    b.label(26)
+    b.allocate(1, 1)
+    b.move(X(0), Y(0))
+    b.move(I(10), X(0))
+    b.make_fun3(f_fold_mul_add, X(0), [X(0)])
+    b.move(I(0), X(1))
+    b.test_heap(6, 2)
+    b.put_list(I(3), NIL(), X(2))
+    b.put_list(I(2), X(2), X(2))
+    b.put_list(I(1), X(2), X(2))
+    b.call_ext(3, "lists", "foldl")
+    b.test_heap(3, 1)
+    b.put_tuple2(X(1), [b.A("peer_done"), X(0)])
+    b.move(Y(0), X(0))
+    b.send()
+    b.move(b.A("ok"), X(0))
+    b.deallocate(1)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # grow_test/0: 160-element lists:map producing 3-tuples -> 3p->4p->5p growth
+    # ------------------------------------------------------------------
+    b.label(29)
+    b.func_info("grow_test", 0)
+    b.label(30)
+    b.allocate(1, 0)
+    b.move(I(160), X(0))
+    b.move(NIL(), X(1))
+    b.call(2, 171)
+    b.move(X(0), Y(0))
+    b.move(b.A("item"), X(0))
+    b.move(I(10), X(1))
+    b.make_fun3(f_grow_wrap, X(0), [X(0), X(1)])
+    b.move(Y(0), X(1))
+    b.call_ext(2, "lists", "map")
+    # Check head tuple {item, 1, 11}, then foldl summing elem 2 across all 160 tuples -> 14480
+    b.get_list(X(0), X(1), X(2))
+    b.get_tuple_element(X(1), 0, X(3))
+    b.is_eq_exact(199, X(3), b.A("item"))
+    b.get_tuple_element(X(1), 1, X(3))
+    b.is_eq_exact(199, X(3), I(1))
+    b.get_tuple_element(X(1), 2, X(3))
+    b.is_eq_exact(199, X(3), I(11))
+    b.move(X(0), X(2))
+    b.make_fun3(f_sum_t3, X(0), [])
+    b.move(I(0), X(1))
+    b.call_ext(3, "lists", "foldl")
+    b.test_heap(3, 1)
+    b.put_tuple2(X(0), [b.A("ok"), X(0)])
+    b.deallocate(1)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # tail_map/0: tail-call lists:map/2 directly with BEAM_CP_SENTINEL
+    # ------------------------------------------------------------------
+    b.label(33)
+    b.func_info("tail_map", 0)
+    b.label(34)
+    b.make_fun3(f_double, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "map")
+
+    # ------------------------------------------------------------------
+    # fun_crash/0: closure raises erlang:error(boom) on element 2
+    # ------------------------------------------------------------------
+    b.label(37)
+    b.func_info("fun_crash", 0)
+    b.label(38)
+    b.allocate(0, 0)
+    b.make_fun3(f_boom2, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_last(2, "lists", "map", 0)
+
+    # ------------------------------------------------------------------
+    # lists_unknown/0: unknown lists:* still denied with cap_denied
+    # ------------------------------------------------------------------
+    b.label(41)
+    b.func_info("lists_unknown", 0)
+    b.label(42)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(NIL(), X(1))
+    b.call_ext_only(2, "lists", "flatmap")
+
+    # ------------------------------------------------------------------
+    # map_arg/1, filter_arg/1, foldl_arg/1 (for forged cycle tests)
+    # ------------------------------------------------------------------
+    b.label(45)
+    b.func_info("map_arg", 1)
+    b.label(46)
+    b.move(X(0), X(1))
+    b.make_fun3(f_id1, X(0), [])
+    b.call_ext_only(2, "lists", "map")
+
+    b.label(49)
+    b.func_info("filter_arg", 1)
+    b.label(50)
+    b.move(X(0), X(1))
+    b.make_fun3(f_is_even, X(0), [])
+    b.call_ext_only(2, "lists", "filter")
+
+    b.label(53)
+    b.func_info("foldl_arg", 1)
+    b.label(54)
+    b.move(X(0), X(2))
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(I(0), X(1))
+    b.call_ext_only(3, "lists", "foldl")
+
+    # ------------------------------------------------------------------
+    # Negative error cases
+    # ------------------------------------------------------------------
+    # badarg_map_nonfun/0
+    b.label(59)
+    b.func_info("badarg_map_nonfun", 0)
+    b.label(60)
+    b.move(I(42), X(0))
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "map")
+
+    # badarg_map_nonfun_empty/0
+    b.label(63)
+    b.func_info("badarg_map_nonfun_empty", 0)
+    b.label(64)
+    b.move(b.A("ok"), X(0))
+    b.move(NIL(), X(1))
+    b.call_ext_only(2, "lists", "map")
+
+    # badarg_map_badarity/0
+    b.label(67)
+    b.func_info("badarg_map_badarity", 0)
+    b.label(68)
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "map")
+
+    # badarg_map_badarity_empty/0
+    b.label(71)
+    b.func_info("badarg_map_badarity_empty", 0)
+    b.label(72)
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(NIL(), X(1))
+    b.call_ext_only(2, "lists", "map")
+
+    # badarg_map_nonlist/0
+    b.label(75)
+    b.func_info("badarg_map_nonlist", 0)
+    b.label(76)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(I(42), X(1))
+    b.call_ext_only(2, "lists", "map")
+
+    # badarg_map_improper/0
+    b.label(79)
+    b.func_info("badarg_map_improper", 0)
+    b.label(80)
+    b.test_heap(4, 0)
+    b.put_list(I(2), I(3), X(1))
+    b.put_list(I(1), X(1), X(1))
+    b.make_fun3(f_id1, X(0), [])
+    b.call_ext_only(2, "lists", "map")
+
+    # badarg_filter_nonfun/0
+    b.label(83)
+    b.func_info("badarg_filter_nonfun", 0)
+    b.label(84)
+    b.move(b.A("not_a_fun"), X(0))
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "filter")
+
+    # badarg_filter_badarity/0
+    b.label(87)
+    b.func_info("badarg_filter_badarity", 0)
+    b.label(88)
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "filter")
+
+    # badarg_filter_badarity_empty/0
+    b.label(91)
+    b.func_info("badarg_filter_badarity_empty", 0)
+    b.label(92)
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(NIL(), X(1))
+    b.call_ext_only(2, "lists", "filter")
+
+    # badarg_filter_nonlist/0
+    b.label(95)
+    b.func_info("badarg_filter_nonlist", 0)
+    b.label(96)
+    b.make_fun3(f_is_even, X(0), [])
+    b.move(I(99), X(1))
+    b.call_ext_only(2, "lists", "filter")
+
+    # badarg_filter_improper/0
+    b.label(99)
+    b.func_info("badarg_filter_improper", 0)
+    b.label(100)
+    b.test_heap(4, 0)
+    b.put_list(I(2), I(3), X(1))
+    b.put_list(I(1), X(1), X(1))
+    b.make_fun3(f_is_even, X(0), [])
+    b.call_ext_only(2, "lists", "filter")
+
+    # badfilter_case_clause/0
+    b.label(103)
+    b.func_info("badfilter_case_clause", 0)
+    b.label(104)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "filter")
+
+    # badfilter_case_clause_tuple/0
+    b.label(107)
+    b.func_info("badfilter_case_clause_tuple", 0)
+    b.label(108)
+    b.make_fun3(f_bad_tup, X(0), [])
+    b.move(lit_1234, X(1))
+    b.call_ext_only(2, "lists", "filter")
+
+    # badarg_foldl_nonfun/0
+    b.label(111)
+    b.func_info("badarg_foldl_nonfun", 0)
+    b.label(112)
+    b.move(lit_bad_tup, X(0))
+    b.move(I(0), X(1))
+    b.move(lit_1234, X(2))
+    b.call_ext_only(3, "lists", "foldl")
+
+    # badarg_foldl_badarity/0
+    b.label(115)
+    b.func_info("badarg_foldl_badarity", 0)
+    b.label(116)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(I(0), X(1))
+    b.move(lit_1234, X(2))
+    b.call_ext_only(3, "lists", "foldl")
+
+    # badarg_foldl_badarity_empty/0
+    b.label(119)
+    b.func_info("badarg_foldl_badarity_empty", 0)
+    b.label(120)
+    b.make_fun3(f_id1, X(0), [])
+    b.move(I(0), X(1))
+    b.move(NIL(), X(2))
+    b.call_ext_only(3, "lists", "foldl")
+
+    # badarg_foldl_nonlist/0
+    b.label(123)
+    b.func_info("badarg_foldl_nonlist", 0)
+    b.label(124)
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(I(0), X(1))
+    b.move(b.A("bad"), X(2))
+    b.call_ext_only(3, "lists", "foldl")
+
+    # badarg_foldl_improper/0
+    b.label(127)
+    b.func_info("badarg_foldl_improper", 0)
+    b.label(128)
+    b.test_heap(4, 0)
+    b.put_list(I(2), I(3), X(2))
+    b.put_list(I(1), X(2), X(2))
+    b.make_fun3(f_fold_sum, X(0), [])
+    b.move(I(0), X(1))
+    b.call_ext_only(3, "lists", "foldl")
+
+    # ------------------------------------------------------------------
+    # Lambda bodies
+    # ------------------------------------------------------------------
+    # scale_bias(X) with env X1 = {Scale, Bias}
+    b.label(140)
+    b.func_info("scale_bias", 2)
+    b.label(141)
+    b.get_tuple_element(X(1), 0, X(2))
+    b.get_tuple_element(X(1), 1, X(3))
+    b.gc_bif2(199, 4, "erlang", "*", X(0), X(2), X(0))
+    b.gc_bif2(199, 4, "erlang", "+", X(0), X(3), X(0))
+    b.ret()
+
+    # add_off(X) with env X1 = Offset
+    b.label(142)
+    b.func_info("add_off", 2)
+    b.label(143)
+    b.gc_bif2(199, 2, "erlang", "+", X(0), X(1), X(0))
+    b.ret()
+
+    # double(X) -> X * 2
+    b.label(144)
+    b.func_info("double", 1)
+    b.label(145)
+    b.gc_bif2(199, 1, "erlang", "*", X(0), I(2), X(0))
+    b.ret()
+
+    # nested_map(InnerList) with env X1 = f_double
+    b.label(146)
+    b.func_info("nested_map", 2)
+    b.label(147)
+    b.move(X(0), X(2))
+    b.move(X(1), X(0))
+    b.move(X(2), X(1))
+    b.call_ext_only(2, "lists", "map")
+
+    # in_range(X) with env X1 = {Lo, Hi}
+    b.label(148)
+    b.func_info("in_range", 2)
+    b.label(149)
+    b.get_tuple_element(X(1), 0, X(2))
+    b.get_tuple_element(X(1), 1, X(3))
+    b.bif2(199, "erlang", ">=", X(0), X(2), X(4))
+    b.is_eq_exact(150, X(4), b.A("true"))
+    b.bif2(199, "erlang", "=<", X(0), X(3), X(0))
+    b.ret()
+    b.label(150)
+    b.move(b.A("false"), X(0))
+    b.ret()
+
+    # is_even(X) -> X rem 2 =:= 0
+    b.label(151)
+    b.func_info("is_even", 1)
+    b.label(152)
+    b.gc_bif2(199, 1, "erlang", "rem", X(0), I(2), X(0))
+    b.bif2(199, "erlang", "=:=", X(0), I(0), X(0))
+    b.ret()
+
+    # fold_mul_add(X, Acc) with env X2 = Mul -> Acc * Mul + X
+    b.label(153)
+    b.func_info("fold_mul_add", 3)
+    b.label(154)
+    b.gc_bif2(199, 3, "erlang", "*", X(1), X(2), X(1))
+    b.gc_bif2(199, 2, "erlang", "+", X(1), X(0), X(0))
+    b.ret()
+
+    # fold_sum(X, Acc) -> Acc + X
+    b.label(155)
+    b.func_info("fold_sum", 2)
+    b.label(156)
+    b.gc_bif2(199, 2, "erlang", "+", X(1), X(0), X(0))
+    b.ret()
+
+    # fold_cons(X, Acc) -> [X | Acc]
+    b.label(157)
+    b.func_info("fold_cons", 2)
+    b.label(158)
+    b.test_heap(2, 2)
+    b.put_list(X(0), X(1), X(0))
+    b.ret()
+
+    # burn_map(X) with env X1 = {Mul, Add}: allocates 60 words garbage to force GC
+    b.label(159)
+    b.func_info("burn_map", 2)
+    b.label(160)
+    b.allocate(2, 2)
+    b.move(X(0), Y(0))
+    b.move(X(1), Y(1))
+    b.move(I(12), X(0))
+    b.call(1, 174)  # burn 12 * 5 = 60 words of garbage
+    b.get_tuple_element(Y(1), 0, X(2))
+    b.get_tuple_element(Y(1), 1, X(3))
+    b.gc_bif2(199, 4, "erlang", "*", Y(0), X(2), X(0))
+    b.gc_bif2(199, 4, "erlang", "+", X(0), X(3), X(0))
+    b.deallocate(2)
+    b.ret()
+
+    # grow_wrap(X) with env X1 = Tag, X2 = Offset -> {Tag, X, X + Offset}
+    b.label(161)
+    b.func_info("grow_wrap", 3)
+    b.label(162)
+    b.gc_bif2(199, 3, "erlang", "+", X(0), X(2), X(3))
+    b.test_heap(4, 4)
+    b.put_tuple2(X(0), [X(1), X(0), X(3)])
+    b.ret()
+
+    # id1(X) -> X
+    b.label(163)
+    b.func_info("id1", 1)
+    b.label(164)
+    b.ret()
+
+    # bad_tup(_) -> {nope, 7}
+    b.label(165)
+    b.func_info("bad_tup", 1)
+    b.label(166)
+    b.move(lit_bad_tup, X(0))
+    b.ret()
+
+    # boom2(X) -> if X =:= 2 -> erlang:error(boom); true -> X end
+    b.label(167)
+    b.func_info("boom2", 1)
+    b.label(168)
+    b.is_ne_exact(169, X(0), I(2))
+    b.move(b.A("boom"), X(0))
+    b.call_ext_only(1, "erlang", "error")
+    b.label(169)
+    b.ret()
+
+    # ------------------------------------------------------------------
+    # Helpers: build_seq(N, Acc) -> [1..N | Acc], burn(N) -> ok
+    # ------------------------------------------------------------------
+    b.label(170)
+    b.func_info("build_seq", 2)
+    b.label(171)
+    b.is_eq_exact(172, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(172)
+    b.test_heap(2, 2)
+    b.put_list(X(0), X(1), X(1))
+    b.gc_bif2(199, 2, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(2, 171)
+
+    b.label(173)
+    b.func_info("burn", 1)
+    b.label(174)
+    b.is_eq_exact(175, X(0), I(0))
+    b.move(b.A("ok"), X(0))
+    b.ret()
+    b.label(175)
+    b.test_heap(5, 1)
+    b.put_tuple2(X(1), [X(0), I(1), I(2), I(3)])
+    b.gc_bif2(199, 1, "erlang", "-", X(0), I(1), X(0))
+    b.call_only(1, 174)
+
+    # sum_t3({_Tag, _X, V}, Acc) -> Acc + V
+    b.label(176)
+    b.func_info("sum_t3", 2)
+    b.label(177)
+    b.get_tuple_element(X(0), 2, X(2))
+    b.gc_bif2(199, 3, "erlang", "+", X(1), X(2), X(0))
+    b.ret()
+
+    # Assert trap
+    b.label(199)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -5446,6 +6141,7 @@ FIXTURES = {
     "w9_maps_extra": build_w9_maps_extra,
     "w10_maps_lists": build_w10_maps_lists,
     "w11_lists_extra": build_w11_lists_extra,
+    "w12_lists_hof": build_w12_lists_hof,
 }
 
 
