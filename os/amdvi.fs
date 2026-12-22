@@ -49,6 +49,21 @@ let private requesterDte (table: KPtr) (b: Bdf) = kAdd table (ridOf b * 32<bytes
 let amdViNvmeIr : AmdIrIndex = 0<amdir>
 let amdViTestIr : AmdIrIndex = 1<amdir>
 
+let amdViStatusOk (status: int64) : bool =
+    status <> -1L && (status &&& 0x19L) = 0x18L
+
+let amdViCmdHasSpace (headBytes: int64) (nextIdx: int) (pending: int) (count: int) : bool =
+    headBytes >= 0L && headBytes < 4096L && (headBytes &&& 15L) = 0L &&
+    nextIdx >= 0 && nextIdx < 256 &&
+    pending >= 0 && count > 0 && pending + count < 256 &&
+    (let headIdx = int (headBytes >>> 4)
+     let mutable ok = true
+     let mutable k = 1
+     while k <= count && ok do
+         if ((nextIdx + k) &&& 255) = headIdx then ok <- false
+         k <- k + 1
+     ok)
+
 let private tableAddress (k: KPtr) : int64 =
     let p = int64 (paddrOfKva k)
     if p = 0L || p &&& addrMask <> p then kernelPanic "[AMDVI] invalid table address"
@@ -176,6 +191,7 @@ let private mapUnit (ivhd: KPtr) : MmioBase =
 
 let private enqueue (state: KPtr) (lo: int64) (hi: int64) =
     let mutable s = amdViState state
+    if s.Pending >= cmdEntries - 1 then kernelPanic "[AMDVI] command ring full"
     let off = s.Next * entryBytes
     kWr64 s.Commands off lo
     kWr64 s.Commands (off + 8<bytes>) hi
@@ -210,10 +226,11 @@ let private waitCommands (state: KPtr) =
     regWr64 regs cmdTailReg tail
     let deadline = deadlineInMs 100L<ms>
     while kRd64 completion 0<bytes> <> token do
+        if not (amdViStatusOk (regRd64 regs statusReg)) then kernelPanic "[AMDVI] command or event log stopped"
         if deadlinePassed deadline then kernelPanic "[AMDVI] command completion timeout"
         cpuRelax ()
     let status = regRd64 regs statusReg
-    if status &&& (running ||| 1L) <> running then kernelPanic "[AMDVI] command or event log stopped"
+    if not (amdViStatusOk status) then kernelPanic "[AMDVI] command or event log stopped"
     // QEMU can keep processing commands after reporting an illegal command.
     // Check errors here without consuming fault evidence before its caller checks it.
     let mutable off = eventOffset regs eventHeadReg
@@ -225,7 +242,7 @@ let private waitCommands (state: KPtr) =
     s.Pending <- 0
 
 let private invalidateDte (state: KPtr) (rid: int) =
-    if (amdViState state).Pending = cmdEntries - 2 then waitCommands state
+    if (amdViState state).Pending >= cmdEntries - 3 then waitCommands state
     enqueue state (invalDte ||| int64 rid) 0L
 
 let private installDomain (table: KPtr) (b: Bdf) (pt: KPtr) (domain: int) =
@@ -322,6 +339,9 @@ let amdViStart (state: KPtr) (requesters: Bdf[]) (tables: KPtr[]) (remap: bool) 
     waitCommands state
 
 let private invalidateInterrupts (state: KPtr) (b: Bdf) =
+    let s = amdViState state
+    if not (amdViCmdHasSpace (regRd64 s.Regs cmdHeadReg) s.Next s.Pending 2) then
+        kernelPanic "[AMDVI] command ring full"
     enqueue state ((5L <<< 60) ||| int64 (ridOf b)) 0L
     waitCommands state
 
@@ -349,8 +369,45 @@ let amdViInterruptStart (state: KPtr) (b: Bdf) (vector: int<vector>) (apic: int)
     s.InterruptTable <- table
     spinUnlockK lock
 
+// Clear installed AMD-Vi IRTEs (indices 0 and 1) and complete
+// INVALIDATE_INTERRUPT_TABLE + COMPLETION_WAIT.
+let amdViInterruptStop (state: KPtr) (b: Bdf) : bool =
+    let mutable s = amdViState state
+    if kIsNull s.InterruptTable then true
+    elif kIsNull s.Commands || kIsNull s.Completion then false
+    else
+        let lock = kAdd s.Completion 8<bytes>
+        spinLockK lock
+        kWr32 s.InterruptTable (int amdViNvmeIr * 4<bytes>) 0
+        kWr32 s.InterruptTable (int amdViTestIr * 4<bytes>) 0
+        let status = regRd64 s.Regs statusReg
+        let head = regRd64 s.Regs cmdHeadReg
+        if not (amdViStatusOk status) || not (amdViCmdHasSpace head s.Next s.Pending 2) then
+            dmaWmb ()
+            spinUnlockK lock
+            false
+        else
+            let compPhys = tableAddress s.Completion
+            let token = (kRd64 s.Completion 0<bytes> + 1L) &&& 0xFFFFFFFFL
+            enqueue state ((5L <<< 60) ||| int64 (ridOf b)) 0L
+            enqueue state ((1L <<< 60) ||| compPhys ||| 5L) token
+            dmaWmb ()
+            regWr64 s.Regs cmdTailReg (int64 (s.Next * entryBytes))
+            let dl = deadlineInMs 100L<ms>
+            let mutable stopped = false
+            while kRd64 s.Completion 0<bytes> <> token && not stopped && not (deadlinePassed dl) do
+                if not (amdViStatusOk (regRd64 s.Regs statusReg)) then stopped <- true
+                else cpuRelax ()
+            let ok = not stopped && kRd64 s.Completion 0<bytes> = token && amdViStatusOk (regRd64 s.Regs statusReg)
+            if ok then
+                dmaRmb ()
+                s.Pending <- 0
+            spinUnlockK lock
+            ok
+
 let amdViRemoveTestIrte (state: KPtr) (b: Bdf) =
     let s = amdViState state
+    if kIsNull s.InterruptTable then kernelPanic "[AMDVI] interrupt table not active"
     let lock = kAdd s.Completion 8<bytes>
     spinLockK lock
     kWr32 s.InterruptTable (int amdViTestIr * 4<bytes>) 0
@@ -358,8 +415,11 @@ let amdViRemoveTestIrte (state: KPtr) (b: Bdf) =
     spinUnlockK lock
 
 let amdViFlush (state: KPtr) (domain: int) =
-    let lock = kAdd (amdViState state).Completion 8<bytes>
+    let s = amdViState state
+    let lock = kAdd s.Completion 8<bytes>
     spinLockK lock
+    if not (amdViCmdHasSpace (regRd64 s.Regs cmdHeadReg) s.Next s.Pending 2) then
+        kernelPanic "[AMDVI] command ring full"
     enqueue state (invalPages ||| (int64 domain <<< 32)) allPages
     waitCommands state
     spinUnlockK lock
@@ -369,7 +429,7 @@ let amdViCheckDenied (state: KPtr) (b: Bdf) (addr: DmaAddr) (deviceWrites: bool)
     let regs = s.Regs
     let lock = kAdd s.Completion 8<bytes>
     spinLockK lock
-    if regRd64 regs statusReg &&& (running ||| 1L) <> running then
+    if not (amdViStatusOk (regRd64 regs statusReg)) then
         kernelPanic "[AMDVI] event log stopped or overflowed"
     let head = eventOffset regs eventHeadReg
     let tail = eventOffset regs eventTailReg
