@@ -1589,6 +1589,77 @@ int main(void) {
         }
     }
 
+    /* ===== Wave 11: Arrays.copyOf([Z), OP_BASTORE & 1 masking, String.substring(I), StringBuilder.reverse/insert ===== */
+    {
+        static jvm_class_t c_w11, c_w11_bad;
+        CHECK(load_class(&vm, &c_w11, g_class_Wave11Test, sizeof(g_class_Wave11Test)) == 0, "load Wave11Test");
+        CHECK(load_class(&vm, &c_w11_bad, g_class_Wave11BadOps, sizeof(g_class_Wave11BadOps)) == 0, "load Wave11BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave11Test", "arraysCopyOfBoolTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave11Test.arraysCopyOfBoolTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave11Test", "boolBastoreMaskTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave11Test.boolBastoreMaskTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave11Test", "stringSubstring1ArgTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave11Test.stringSubstring1ArgTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave11Test", "stringBuilderReverseTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave11Test.stringBuilderReverseTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave11Test", "stringBuilderInsertTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave11Test.stringBuilderInsertTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave11Test", "wave11ErrorsCaught", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1023,
+              "Wave11Test.wave11ErrorsCaught() == 1023");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w11_bad_ops[] = {
+            { "copyOfBoolOnByteArray",    JVM_ERR_VERIFY },
+            { "copyOfByteOnBoolArray",    JVM_ERR_VERIFY },
+            { "copyOfBoolWithObjectLen",  JVM_ERR_VERIFY },
+            { "substring1WithObject",     JVM_ERR_VERIFY },
+            { "sbInsertWithObjectOffset", JVM_ERR_VERIFY },
+            { "sbInsertWithNonStringObj", JVM_ERR_VERIFY },
+        };
+        for (size_t i = 0; i < sizeof(w11_bad_ops) / sizeof(w11_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave11BadOps", w11_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave11BadOps.%s rejected with %d",
+                     w11_bad_ops[i].name, (int)w11_bad_ops[i].want);
+            CHECK(rc == w11_bad_ops[i].want, msg);
+        }
+
+        /* Tight-arena GC stress for boolean[] copyOf/bastore, substring(I), and StringBuilder.insert/reverse. */
+        size_t w11_cap = 16384U;
+        uint8_t *w11_buf = (uint8_t *)malloc(w11_cap);
+        CHECK(w11_buf != NULL, "malloc w11 gc stress arena");
+        if (w11_buf != NULL) {
+            static jvm_vm_t w11vm;
+            static jvm_class_t w11c;
+            CHECK(jvm_vm_init(&w11vm, w11_buf, w11_cap, NULL) == JVM_OK, "w11vm init");
+            CHECK(load_class(&w11vm, &w11c, g_class_Wave11Test, sizeof(g_class_Wave11Test)) == 0,
+                  "w11vm load Wave11Test");
+
+            args[0].kind = JVM_VAL_INT;
+            args[0].v.i = 300;
+            rc = jvm_vm_invoke_static(&w11vm, "Wave11Test", "wave11GcStress", "(I)I", args, 1, &ret);
+            CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 45150,
+                  "wave11GcStress(300) == 45150");
+            CHECK(w11vm.gc_runs > 0U, "wave11GcStress triggered GC");
+            CHECK(w11vm.bytes_allocated > w11_cap, "wave11GcStress allocated > arena size");
+
+            (void)jvm_vm_gc(&w11vm);
+            CHECK(w11vm.objs_used == 0U && w11vm.free_count == 0U &&
+                  w11vm.bytes_reclaimed == w11vm.bytes_allocated,
+                  "w11vm wave11GcStress reclaimed 100% of slots and payload bytes");
+            free(w11_buf);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);
