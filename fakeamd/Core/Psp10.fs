@@ -38,6 +38,8 @@ type LoadedFw = { Type: int; Size: int; TmrMc: uint64; Version: uint32 }
 
 type private PendingCommit =
     | NoCommit
+    | CommitSetupTmr of mc: uint64 * size: uint64
+    | CommitDestroyTmr
     | CommitFw of LoadedFw * uint64
     | CommitUnloadTa of uint32
 
@@ -97,12 +99,11 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
         let mutable pending = NoCommit
         match id with
         | 5u -> // SETUP_TMR
-            tmrMc <- mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
-            tmrSize <- uint64 (rd32 cmdBuf (u + 8))
-            tmrNext <- 0UL
-            ctx.Log($"""PSP: SETUP_TMR mc 0x{tmrMc:x} size 0x{tmrSize:x}""")
+            let nextTmrMc = mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
+            let nextTmrSize = uint64 (rd32 cmdBuf (u + 8))
+            pending <- CommitSetupTmr (nextTmrMc, nextTmrSize)
         | 7u -> // DESTROY_TMR
-            tmrMc <- 0UL; tmrSize <- 0UL; tmrNext <- 0UL
+            pending <- CommitDestroyTmr
         | 6u -> // LOAD_IP_FW
             let src = mc (rd32 cmdBuf u) (rd32 cmdBuf (u + 4))
             let size = int (rd32 cmdBuf (u + 8))
@@ -228,6 +229,15 @@ type Psp10(ctx: Ctx, gmc: Gmc9) =
                             else
                                 match pending with
                                 | NoCommit -> ()
+                                | CommitSetupTmr (newMc, newSize) ->
+                                    tmrMc <- newMc
+                                    tmrSize <- newSize
+                                    tmrNext <- 0UL
+                                    ctx.Log($"""PSP: SETUP_TMR mc 0x{tmrMc:x} size 0x{tmrSize:x}""")
+                                | CommitDestroyTmr ->
+                                    tmrMc <- 0UL
+                                    tmrSize <- 0UL
+                                    tmrNext <- 0UL
                                 | CommitFw (fw, nextTmr) ->
                                     tmrNext <- nextTmr
                                     loaded.[fw.Type] <- fw

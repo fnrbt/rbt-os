@@ -365,36 +365,46 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                         ctx.Lint("pm4_copy_data_dst", string d, $"""CP {q.Name}: COPY_DATA DST_SEL {d} not modelled""")
                         Ok len
         | 0x49u ->                                                     // RELEASE_MEM
-            let sel2 = dw 2
-            let dataSel = (sel2 >>> 29) &&& 7u
-            let intSel = (sel2 >>> 24) &&& 7u
-            let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
-            let ok =
-                match dataSel with
-                | 1u -> tryWrite32 view a (dw 5)
-                | 2u -> tryWrite64 view a (mc (dw 5) (dw 6))
-                | 3u -> tryWrite64 view a (gpuClock ())
-                | _ -> true
-            if not ok then
+            if len < 7 then
                 q.Faulted <- true
-                ctx.Lint("cp_release_mem_fault", q.Name, $"CP {q.Name}: RELEASE_MEM write fault at 0x{a:x} (vmid {view.Vmid})")
-            elif intSel <> 0u then raiseEop q
-            Ok len
+                ctx.Lint("pm4_release_mem", q.Name, $"CP {q.Name}: malformed RELEASE_MEM length {len}, expected >= 7")
+                Fault len
+            else
+                let sel2 = dw 2
+                let dataSel = (sel2 >>> 29) &&& 7u
+                let intSel = (sel2 >>> 24) &&& 7u
+                let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
+                let ok =
+                    match dataSel with
+                    | 1u -> tryWrite32 view a (dw 5)
+                    | 2u -> tryWrite64 view a (mc (dw 5) (dw 6))
+                    | 3u -> tryWrite64 view a (gpuClock ())
+                    | _ -> true
+                if not ok then
+                    q.Faulted <- true
+                    ctx.Lint("cp_release_mem_fault", q.Name, $"CP {q.Name}: RELEASE_MEM write fault at 0x{a:x} (vmid {view.Vmid})")
+                elif intSel <> 0u then raiseEop q
+                Ok len
         | 0x47u ->                                                     // EVENT_WRITE_EOP
-            let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3 &&& 0xFFFFu)
-            let dataSel = (dw 3 >>> 29) &&& 7u
-            let intSel = (dw 3 >>> 24) &&& 3u
-            let ok =
-                match dataSel with
-                | 1u -> tryWrite32 view a (dw 4)
-                | 2u -> tryWrite64 view a (mc (dw 4) (dw 5))
-                | 3u -> tryWrite64 view a (gpuClock ())
-                | _ -> true
-            if not ok then
+            if len < 6 then
                 q.Faulted <- true
-                ctx.Lint("cp_eop_fault", q.Name, $"CP {q.Name}: EVENT_WRITE_EOP write fault at 0x{a:x} (vmid {view.Vmid})")
-            elif intSel <> 0u then raiseEop q
-            Ok len
+                ctx.Lint("pm4_event_write_eop", q.Name, $"CP {q.Name}: malformed EVENT_WRITE_EOP length {len}, expected >= 6")
+                Fault len
+            else
+                let a = mc (dw 2 &&& 0xFFFFFFFCu) (dw 3 &&& 0xFFFFu)
+                let dataSel = (dw 3 >>> 29) &&& 7u
+                let intSel = (dw 3 >>> 24) &&& 3u
+                let ok =
+                    match dataSel with
+                    | 1u -> tryWrite32 view a (dw 4)
+                    | 2u -> tryWrite64 view a (mc (dw 4) (dw 5))
+                    | 3u -> tryWrite64 view a (gpuClock ())
+                    | _ -> true
+                if not ok then
+                    q.Faulted <- true
+                    ctx.Lint("cp_eop_fault", q.Name, $"CP {q.Name}: EVENT_WRITE_EOP write fault at 0x{a:x} (vmid {view.Vmid})")
+                elif intSel <> 0u then raiseEop q
+                Ok len
         | 0x3Fu | 0x33u ->                                             // (COND_)INDIRECT_BUFFER(_CONST)
             // PAL's BuildCondIndirectBuffer uses the same opcode, but has
             // two branch descriptors and no VMID field. Fetch only the
@@ -474,68 +484,88 @@ type Gfx9(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                     elif len + skip > n then Partial
                     else Ok (len + skip)
         | 0x50u ->                                                     // DMA_DATA
-            let ctl = dw 1
-            let srcSel = (ctl >>> 29) &&& 3u
-            let dstSel = (ctl >>> 20) &&& 3u
-            let bytes = int (dw 6 &&& 0x1FFFFFu)
-            let dst = mc (dw 4) (dw 5)
-            // soc15d.h: DST_SEL=3 routes the write through L2. The model
-            // has a coherent memory view, as for SRC_SEL=3 below.
-            if dstSel <> 0u && dstSel <> 3u then
-                ctx.Lint("pm4_dma_data_dst", string dstSel, $"""CP {q.Name}: DMA_DATA DST_SEL {dstSel} not modelled""")
-            elif bytes > 0 then
-                let b = Array.zeroCreate<byte> bytes
-                let ready =
-                    match srcSel with
-                    | 2u ->
-                        let pat = BitConverter.GetBytes(dw 2)
-                        for i in 0 .. bytes - 1 do b.[i] <- pat.[i &&& 3]
-                        true
-                    | 0u | 3u ->
-                        let src = mc (dw 2) (dw 3)
-                        if view.ReadBytes(src, b, 0, bytes) then true
-                        else
-                            q.Faulted <- true
-                            ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA read fault at 0x{src:x} ({bytes} B, vmid {view.Vmid})")
+            if len < 7 then
+                q.Faulted <- true
+                ctx.Lint("pm4_dma_data", q.Name, $"CP {q.Name}: malformed DMA_DATA length {len}, expected >= 7")
+                Fault len
+            else
+                let ctl = dw 1
+                let srcSel = (ctl >>> 29) &&& 3u
+                let dstSel = (ctl >>> 20) &&& 3u
+                let bytes = int (dw 6 &&& 0x1FFFFFu)
+                let dst = mc (dw 4) (dw 5)
+                // soc15d.h: DST_SEL=3 routes the write through L2. The model
+                // has a coherent memory view, as for SRC_SEL=3 below.
+                if dstSel <> 0u && dstSel <> 3u then
+                    ctx.Lint("pm4_dma_data_dst", string dstSel, $"""CP {q.Name}: DMA_DATA DST_SEL {dstSel} not modelled""")
+                elif bytes > 0 then
+                    let b = Array.zeroCreate<byte> bytes
+                    let ready =
+                        match srcSel with
+                        | 2u ->
+                            let pat = BitConverter.GetBytes(dw 2)
+                            for i in 0 .. bytes - 1 do b.[i] <- pat.[i &&& 3]
+                            true
+                        | 0u | 3u ->
+                            let src = mc (dw 2) (dw 3)
+                            if view.ReadBytes(src, b, 0, bytes) then true
+                            else
+                                q.Faulted <- true
+                                ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA read fault at 0x{src:x} ({bytes} B, vmid {view.Vmid})")
+                                false
+                        | s ->
+                            ctx.Lint("pm4_dma_data_src", string s, $"""CP {q.Name}: DMA_DATA SRC_SEL {s} not modelled""")
                             false
-                    | s ->
-                        ctx.Lint("pm4_dma_data_src", string s, $"""CP {q.Name}: DMA_DATA SRC_SEL {s} not modelled""")
-                        false
-                if ready && not (view.WriteBytes(dst, b, 0, bytes)) then
-                    q.Faulted <- true
-                    ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA write fault at 0x{dst:x} ({bytes} B, vmid {view.Vmid})")
-            Ok len
+                    if ready && not (view.WriteBytes(dst, b, 0, bytes)) then
+                        q.Faulted <- true
+                        ctx.Lint("cp_dma_data_fault", q.Name, $"CP {q.Name}: DMA_DATA write fault at 0x{dst:x} ({bytes} B, vmid {view.Vmid})")
+                Ok len
         | 0xA2u ->                                                     // MAP_QUEUES (KIQ)
-            let c = dw 1
-            let queue = int ((c >>> 13) &&& 7u)
-            let pipe = int ((c >>> 16) &&& 3u)
-            let me = 1 + int ((c >>> 18) &&& 3u)
-            let numQ = int ((c >>> 29) &&& 7u)
-            if numQ <> 1 then ctx.Lint("kiq_map_queues", string numQ, $"""KIQ: MAP_QUEUES NUM_QUEUES={numQ} (only 1 modelled)""")
-            if not (mapQueue view me pipe queue (int ((dw 2 >>> 2) &&& 0x3FFFFFFu)) (mc (dw 3) (dw 4)) (mc (dw 5) (dw 6))) then
+            if len < 7 then
                 q.Faulted <- true
-            Ok len
+                ctx.Lint("pm4_map_queues", q.Name, $"CP {q.Name}: malformed MAP_QUEUES length {len}, expected >= 7")
+                Fault len
+            else
+                let c = dw 1
+                let queue = int ((c >>> 13) &&& 7u)
+                let pipe = int ((c >>> 16) &&& 3u)
+                let me = 1 + int ((c >>> 18) &&& 3u)
+                let numQ = int ((c >>> 29) &&& 7u)
+                if numQ <> 1 then ctx.Lint("kiq_map_queues", string numQ, $"""KIQ: MAP_QUEUES NUM_QUEUES={numQ} (only 1 modelled)""")
+                if not (mapQueue view me pipe queue (int ((dw 2 >>> 2) &&& 0x3FFFFFFu)) (mc (dw 3) (dw 4)) (mc (dw 5) (dw 6))) then
+                    q.Faulted <- true
+                Ok len
         | 0xA3u ->                                                     // UNMAP_QUEUES (KIQ)
-            let c = dw 1
-            let action = c &&& 3u
-            let queueSel = (c >>> 4) &&& 3u
-            let numQ = int ((c >>> 29) &&& 7u)
-            let offsets =
-                [ yield int ((dw 2 >>> 2) &&& 0x3FFFFFFu)
-                  if numQ > 1 && action <> 3u then yield int ((dw 3 >>> 2) &&& 0x3FFFFFFu)
-                  if numQ > 2 then yield int ((dw 4 >>> 2) &&& 0x3FFFFFFu)
-                  if numQ > 3 then yield int ((dw 5 >>> 2) &&& 0x3FFFFFFu) ]
-            for cq in computeQueues () do
-                if active cq && not (isKiq cq) then
-                    let hit = if queueSel >= 2u then true else List.contains (doorbellOf cq) offsets
-                    if hit && action <> 3u then unmapQueue view cq
-            Ok len
-        | 0xA4u ->                                                     // QUERY_STATUS (KIQ)
-            let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
-            if a <> 0UL && not (tryWrite64 view a (mc (dw 5) (dw 6))) then
+            if len < 6 then
                 q.Faulted <- true
-                ctx.Lint("cp_query_status_fault", q.Name, $"CP {q.Name}: QUERY_STATUS write fault at 0x{a:x} (vmid {view.Vmid})")
-            Ok len
+                ctx.Lint("pm4_unmap_queues", q.Name, $"CP {q.Name}: malformed UNMAP_QUEUES length {len}, expected >= 6")
+                Fault len
+            else
+                let c = dw 1
+                let action = c &&& 3u
+                let queueSel = (c >>> 4) &&& 3u
+                let numQ = int ((c >>> 29) &&& 7u)
+                let offsets =
+                    [ yield int ((dw 2 >>> 2) &&& 0x3FFFFFFu)
+                      if numQ > 1 && action <> 3u then yield int ((dw 3 >>> 2) &&& 0x3FFFFFFu)
+                      if numQ > 2 then yield int ((dw 4 >>> 2) &&& 0x3FFFFFFu)
+                      if numQ > 3 then yield int ((dw 5 >>> 2) &&& 0x3FFFFFFu) ]
+                for cq in computeQueues () do
+                    if active cq && not (isKiq cq) then
+                        let hit = if queueSel >= 2u then true else List.contains (doorbellOf cq) offsets
+                        if hit && action <> 3u then unmapQueue view cq
+                Ok len
+        | 0xA4u ->                                                     // QUERY_STATUS (KIQ)
+            if len < 7 then
+                q.Faulted <- true
+                ctx.Lint("pm4_query_status", q.Name, $"CP {q.Name}: malformed QUERY_STATUS length {len}, expected >= 7")
+                Fault len
+            else
+                let a = mc (dw 3 &&& 0xFFFFFFFCu) (dw 4)
+                if a <> 0UL && not (tryWrite64 view a (mc (dw 5) (dw 6))) then
+                    q.Faulted <- true
+                    ctx.Lint("cp_query_status_fault", q.Name, $"CP {q.Name}: QUERY_STATUS write fault at 0x{a:x} (vmid {view.Vmid})")
+                Ok len
         | 0x15u | 0x16u ->
             ctx.Lint("pm4_dispatch", q.Name, $"""CP {q.Name}: DISPATCH_{if op = 0x15u then "DIRECT" else "INDIRECT"} not yet connected to the shader engine""")
             Ok len

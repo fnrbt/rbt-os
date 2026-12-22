@@ -316,11 +316,15 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
     let fetchRing () : uint32[] option =
         let size = rbSizeBytes ()
         let rp = rptr % size
+        let wp = wptr % size
         if rp &&& 3UL <> 0UL then
             ctx.Lint("sdma_ring_fault", $"{rbVmid ()}:align", $"SDMA0: unaligned ring rptr 0x{rp:x} (vmid {rbVmid ()})")
             None
+        elif wp &&& 3UL <> 0UL then
+            ctx.Lint("sdma_ring_fault", $"{rbVmid ()}:wptr_align", $"SDMA0: unaligned ring wptr 0x{wp:x} (vmid {rbVmid ()})")
+            None
         else
-            let avail = int (((wptr % size) + size - rp) % size / 4UL)
+            let avail = int ((wp + size - rp) % size / 4UL)
             if avail = 0 then Some [||]
             else
                 let view = views.[rbVmid ()]
