@@ -429,7 +429,7 @@ type Sdma4(ctx: Ctx, gmc: Gmc9, ih: Ih4) =
                 else
                     let tmp = Array.zeroCreate<byte> (avail * 4)
                     let firstOk = view.ReadBytes(baseA + rp, tmp, 0, first * 4)
-                    let wrapOk = avail <= first || view.ReadBytes(baseA, tmp, first * 4, (avail - first) * 4)
+                    let wrapOk = not firstOk || avail <= first || view.ReadBytes(baseA, tmp, first * 4, (avail - first) * 4)
                     if not firstOk || not wrapOk then
                         let faultAddr = if not firstOk then baseA + rp else baseA
                         ctx.Lint("sdma_ring_fault", $"{rbVmid ()}:read", $"SDMA0: ring read fault at 0x{faultAddr:x}")

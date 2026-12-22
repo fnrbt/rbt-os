@@ -2698,6 +2698,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
                                 faulted <- true
                             else
                                 let condAddr = mcPair (dw 2 &&& 0xFFFFFFFCu) (dw 3)
+                                if condAddr > UInt64.MaxValue - 7UL then
+                                    report ($"GFX10 COND_INDIRECT_BUFFER address overflow 0x{condAddr:x}")
+                                    faulted <- true
+                                else
                                 match readMcU64V vmid condAddr true with
                                 | None -> faulted <- true
                                 | Some value ->
