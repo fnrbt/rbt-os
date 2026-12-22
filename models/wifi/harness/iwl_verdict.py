@@ -38,6 +38,37 @@ BAD_ANY = [r"Microcode SW error", r"FW error", r"firmware crashed", r"Start IWL 
            r"Loaded ucode is not valid", r"SecBoot CPU", r"Couldn't prepare the card", r"HW not ready"]
 SUBSYS = re.compile(r"iwlwifi|iwlmvm|cfg80211|mac80211|wlan|wlp|wlo|phy\d|ieee80211")
 
+def drop_rfkill_warning(lines):
+    """Remove Linux's own RF-kill WARN on split-firmware (8260/8265) devices.
+
+    On these the RF-kill interrupt makes iwlmvm stop the device at once
+    (iwl_mvm_set_hw_rfkill_state -> _iwl_trans_pcie_stop_device), and
+    iwl_pcie_tx_stop clears every queue_used bit.  cfg80211 only then
+    disconnects, and iwl_mvm_mac_itxq_xmit sends that deauth without checking
+    for RF kill: WARN_ONCE "TX on unused queue" (Linux 7.0, any hardware).
+    Only a complete trace of exactly that path, directly after the radio was
+    reported disabled, is removed.
+    """
+    out, dropped, disabled, i = [], 0, False, 0
+    while i < len(lines):
+        if "reporting RF_KILL (radio " in lines[i]:
+            disabled = "(radio disabled)" in lines[i]
+        if disabled and "[ cut here ]" in lines[i]:
+            end = next((j for j in range(i + 1, len(lines)) if "---[ end trace" in lines[j]), None)
+            block = "\n".join(lines[i + 1:end]) if end else ""
+            path = ["iwl_trans_pcie_tx+", "iwl_mvm_mac_itxq_xmit+", "ieee80211_send_deauth_disassoc+",
+                    "cfg80211_rfkill_block_work+"]
+            at = [block.rfind(p) for p in path]
+            if (re.search(r"\] TX on unused queue \d+$", lines[i + 1]) and block.count("WARNING:") == 1
+                    and block.count("[ cut here ]") == 0
+                    and all(re.search(r"^<\d+>\[[ .\d]+\]  " + re.escape(p), block, re.M) for p in path[1:])
+                    and block.find(path[0]) >= 0 and at[1:] == sorted(at[1:])):
+                dropped, i = dropped + 1, end + 1
+                continue
+        out.append(lines[i])
+        i += 1
+    return out, dropped
+
 def power_errors(w, model, mt=False, rfkill=True):
     """Check air-side transitions, not just the hosts' requested settings."""
     boot = [] if mt else [
@@ -133,6 +164,9 @@ def main():
     dm = re.search(r"\[probe\] dmesg-begin\n(.*?)\[probe\] dmesg-end", serial, re.S)
     if not dm: fails.append("no guest dmesg (guest did not finish)")
     lines = dm.group(1).splitlines() if dm else []
+    if a.firmware in ("iwlwifi-8000C-36.ucode", "iwlwifi-8265-36.ucode"):
+        lines, dropped = drop_rfkill_warning(lines)
+        if dropped: notes.append(f"known Linux bug, not judged: {dropped} RF-kill 'TX on unused queue' WARN")
     bad = []
     for ln in lines:
         m = re.match(r"<(\d+)>(.*)", ln.strip())

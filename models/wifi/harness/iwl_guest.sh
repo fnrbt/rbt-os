@@ -135,7 +135,7 @@ case " $TESTS " in *" he "*) [ -n "$IF" ] && {
 case " $TESTS " in *" h2e "*) [ -n "$IF" ] && {
     if SAE_PWE=1 connect h2e fsc-6g SAE fsc-sae-password "  ieee80211w=2"; then
         f=$(wpa_cli -i "$IF" status 2>/dev/null | sed -n 's/^freq=//p')
-        if grep -q "Derive keys - H2E=1" /tmp/wpa.log && [ "${f:-0}" -ge 5925 ]; then
+        if wpa_cli -i "$IF" status 2>/dev/null | grep -qx 'sae_h2e=1' && [ "${f:-0}" -ge 5925 ]; then
             t "h2e-pwe PASS (hash-to-element, 6 GHz)"
         else t "h2e-pwe FAIL no H2E / 6 GHz evidence"; fi
         grep -E "H2E|SAE: .*group" /tmp/wpa.log | head -4 | sed 's/^/[h2e-log] /'
@@ -168,16 +168,18 @@ case " $TESTS " in *" roam "*) [ -n "$IF" ] && {
 # ---- (e) reconnect: the AP deauthenticates us (reason 2) -> supplicant reconnects
 case " $TESTS " in *" reconnect "*) [ -n "$IF" ] && {
     if assoc reconnect fsc-wpa2 WPA-PSK fsc-passphrase && dhcp reconnect; then
+        # earlier tests leave deauth lines behind: only a new one counts
+        nd=$(dmesg | grep -c "deauthenticated from")
         ctl "ap fsc-wpa2 deauth 2"
         t0=$(date +%s); seen=0; st=""
         while [ $(( $(date +%s) - t0 )) -lt 60 ]; do
             st=$(wstate); [ "$st" != COMPLETED ] && seen=1
             [ $seen = 1 ] && [ "$st" = COMPLETED ] && break
-            dmesg | grep -q "deauthenticated from" && seen=1
+            [ "$(dmesg | grep -c "deauthenticated from")" -gt "$nd" ] && seen=1
             sleep 1
         done
         n=$(gwping 5)
-        if [ "$st" = COMPLETED ] && [ "${n:-0}" -ge 3 ] && dmesg | grep -q "deauthenticated from"; then
+        if [ "$st" = COMPLETED ] && [ "${n:-0}" -ge 3 ] && [ "$(dmesg | grep -c "deauthenticated from")" -gt "$nd" ]; then
             t "reconnect PASS after $(( $(date +%s) - t0 )) s, ping $n/5"
         else t "reconnect FAIL state=$st seen=$seen ping ${n:-0}/5"; fi
         dmesg | grep -iE "deauth|authenticat|associat" | tail -6 | sed 's/^/[reconnect-log] /'
@@ -211,11 +213,13 @@ case " $TESTS " in *" disassoc "*) [ -n "$IF" ] && {
 case " $TESTS " in *" unprot "*) [ -n "$IF" ] && {
     if assoc unprot fsc-wpa3 SAE fsc-sae-password "  ieee80211w=2" && dhcp unprot; then
         b1=$(wbssid)
+        nd=$(dmesg | grep -c "deauthenticated from $b1")
         ctl "ap fsc-wpa3 deauth-unprot 7"
         sleep 5
         st=$(wstate); n=$(gwping 5)
-        if [ "$st" = COMPLETED ] && [ "$(wbssid)" = "$b1" ] && ! dmesg | grep -q "deauthenticated from $b1" && [ "${n:-0}" -ge 3 ]; then
-            t "unprot PASS kept the association, ping $n/5"
+        if [ "$st" = COMPLETED ] && [ "$(wbssid)" = "$b1" ] && [ "$(dmesg | grep -c "deauthenticated from $b1")" = "$nd" ] &&
+           grep -q "Reply to pending SA Query received from $b1" /tmp/wpa.log && [ "${n:-0}" -ge 3 ]; then
+            t "unprot PASS SA Query answered, kept the association, ping $n/5"
         else t "unprot FAIL state=$st ping ${n:-0}/5"; fi
         grep -iE "SA Query|sa_query|deauth" /tmp/wpa.log | tail -4 | sed 's/^/[unprot-log] /'
     else t "unprot FAIL initial association"; fi
