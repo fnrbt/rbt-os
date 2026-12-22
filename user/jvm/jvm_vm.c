@@ -204,6 +204,13 @@ static int is_known_builtin_class(const uint8_t *cls, size_t cls_len) {
            jvm_slice_eq_cstr(cls, cls_len, "java/lang/String") ||
            jvm_slice_eq_cstr(cls, cls_len, "java/lang/StringBuilder") ||
            jvm_slice_eq_cstr(cls, cls_len, "java/lang/Class") ||
+           jvm_slice_eq_cstr(cls, cls_len, "java/lang/Number") ||
+           jvm_slice_eq_cstr(cls, cls_len, "java/lang/Boolean") ||
+           jvm_slice_eq_cstr(cls, cls_len, "java/lang/Byte") ||
+           jvm_slice_eq_cstr(cls, cls_len, "java/lang/Short") ||
+           jvm_slice_eq_cstr(cls, cls_len, "java/lang/Character") ||
+           jvm_slice_eq_cstr(cls, cls_len, "java/lang/Integer") ||
+           jvm_slice_eq_cstr(cls, cls_len, "java/lang/Long") ||
            is_known_builtin_exc_class(cls, cls_len);
 }
 
@@ -1560,6 +1567,85 @@ static uint32_t alloc_class_literal(jvm_vm_t *vm, const uint8_t *name, size_t le
     return slot_ref;
 }
 
+static int is_numeric_boxed_atype(uint8_t atype) {
+    return atype == JVM_T_BYTE ||
+           atype == JVM_T_SHORT ||
+           atype == JVM_T_INT ||
+           atype == JVM_T_LONG;
+}
+
+static int boxed_should_cache(uint8_t atype, int64_t val) {
+    if (atype == JVM_T_BOOLEAN) {
+        return 1;
+    }
+    if (atype == JVM_T_CHAR) {
+        return val >= 0 && val <= 127;
+    }
+    if (is_numeric_boxed_atype(atype)) {
+        return val >= -128 && val <= 127;
+    }
+    return 0;
+}
+
+static const char *boxed_class_name(uint8_t atype) {
+    switch (atype) {
+    case JVM_T_BOOLEAN: return "java/lang/Boolean";
+    case JVM_T_BYTE:    return "java/lang/Byte";
+    case JVM_T_SHORT:   return "java/lang/Short";
+    case JVM_T_CHAR:    return "java/lang/Character";
+    case JVM_T_INT:     return "java/lang/Integer";
+    case JVM_T_LONG:    return "java/lang/Long";
+    default:            return NULL;
+    }
+}
+
+static uint32_t alloc_boxed_val(jvm_vm_t *vm, uint8_t atype, int64_t val) {
+    const char *cname = boxed_class_name(atype);
+    if (cname == NULL) {
+        return 0U;
+    }
+    if (atype == JVM_T_BOOLEAN) {
+        val = (val != 0) ? 1 : 0;
+    } else if (atype == JVM_T_BYTE) {
+        val = (int64_t)(int8_t)(uint8_t)((uint64_t)val & 0xFFULL);
+    } else if (atype == JVM_T_SHORT) {
+        val = (int64_t)(int16_t)(uint16_t)((uint64_t)val & 0xFFFFULL);
+    } else if (atype == JVM_T_CHAR) {
+        val = (int64_t)(uint16_t)((uint64_t)val & 0xFFFFULL);
+    } else if (atype == JVM_T_INT) {
+        val = (int64_t)(int32_t)(uint32_t)((uint64_t)val & 0xFFFFFFFFULL);
+    }
+    /* Reuse any live cached wrapper so Java SE cache identity holds with zero pinned slots. */
+    if (boxed_should_cache(atype, val)) {
+        for (uint32_t i = 0; i < JVM_MAX_OBJECTS; i++) {
+            const jvm_obj_t *cand = &vm->objs[i];
+            if (cand->kind == JVM_OBJ_BOXED &&
+                cand->elem_atype == atype &&
+                cand->data.boxed_val == val) {
+                return i + 1U;
+            }
+        }
+    }
+    uint32_t slot_ref = alloc_obj_slot(vm);
+    if (slot_ref == 0U) {
+        return 0U;
+    }
+    jvm_obj_t *obj = &vm->objs[slot_ref - 1U];
+    obj->kind = JVM_OBJ_BOXED;
+    obj->elem_atype = atype;
+    obj->cls = NULL;
+    jvm_copy_slice_cstr(
+        obj->builtin_class,
+        sizeof(obj->builtin_class),
+        (const uint8_t *)cname,
+        jvm_strlen(cname));
+    obj->count = 0U;
+    obj->payload_offset = 0U;
+    obj->payload_size = 0U;
+    obj->data.boxed_val = val;
+    return slot_ref;
+}
+
 static int format_ref_array_desc(const char *elem, char *out_buf, size_t out_cap) {
     size_t elen = jvm_strlen(elem);
     if (elen == 0U) {
@@ -1662,8 +1748,17 @@ static int builtin_class_is_subtype(
         jvm_slice_eq_cstr(sub, sub_len, "java/lang/StringBuilder")) {
         return jvm_slice_eq_cstr(sup, sup_len, "java/lang/CharSequence");
     }
+    if (jvm_slice_eq_cstr(sub, sub_len, "java/lang/Byte") ||
+        jvm_slice_eq_cstr(sub, sub_len, "java/lang/Short") ||
+        jvm_slice_eq_cstr(sub, sub_len, "java/lang/Integer") ||
+        jvm_slice_eq_cstr(sub, sub_len, "java/lang/Long")) {
+        return jvm_slice_eq_cstr(sup, sup_len, "java/lang/Number");
+    }
     if (jvm_slice_eq_cstr(sub, sub_len, "java/lang/CharSequence") ||
         jvm_slice_eq_cstr(sub, sub_len, "java/lang/Class") ||
+        jvm_slice_eq_cstr(sub, sub_len, "java/lang/Number") ||
+        jvm_slice_eq_cstr(sub, sub_len, "java/lang/Boolean") ||
+        jvm_slice_eq_cstr(sub, sub_len, "java/lang/Character") ||
         jvm_slice_eq_cstr(sub, sub_len, "java/lang/Object")) {
         return 0;
     }
@@ -5384,6 +5479,148 @@ static int try_invoke_builtin_virtual(
         }
     }
 
+    if (obj->kind == JVM_OBJ_BOXED) {
+        const char *bc = boxed_class_name(obj->elem_atype);
+        if (bc == NULL) {
+            return 0;
+        }
+        int is_self = jvm_slice_eq_cstr(cn, cnl, bc);
+        int is_obj = !is_self && jvm_slice_eq_cstr(cn, cnl, "java/lang/Object");
+        int is_num = !is_self && !is_obj &&
+                     is_numeric_boxed_atype(obj->elem_atype) &&
+                     jvm_slice_eq_cstr(cn, cnl, "java/lang/Number");
+        if (!is_self && !is_obj && !is_num) {
+            return 0;
+        }
+        uint8_t atype = obj->elem_atype;
+        int64_t val = obj->data.boxed_val;
+        if ((is_self || is_num) && is_numeric_boxed_atype(atype)) {
+            if (jvm_slice_eq_cstr(mn, mnl, "byteValue") &&
+                jvm_slice_eq_cstr(md, mdl, "()B")) {
+                jvm_val_t self_v;
+                jvm_status_t rc = frame_pop(fr, &self_v);
+                if (rc != JVM_OK) { *out_rc = rc; return 1; }
+                int32_t res = (int32_t)(int8_t)(uint8_t)((uint64_t)val & 0xFFULL);
+                *out_rc = frame_push(fr, val_int(res));
+                return 1;
+            }
+            if (jvm_slice_eq_cstr(mn, mnl, "shortValue") &&
+                jvm_slice_eq_cstr(md, mdl, "()S")) {
+                jvm_val_t self_v;
+                jvm_status_t rc = frame_pop(fr, &self_v);
+                if (rc != JVM_OK) { *out_rc = rc; return 1; }
+                int32_t res = (int32_t)(int16_t)(uint16_t)((uint64_t)val & 0xFFFFULL);
+                *out_rc = frame_push(fr, val_int(res));
+                return 1;
+            }
+            if (jvm_slice_eq_cstr(mn, mnl, "intValue") &&
+                jvm_slice_eq_cstr(md, mdl, "()I")) {
+                jvm_val_t self_v;
+                jvm_status_t rc = frame_pop(fr, &self_v);
+                if (rc != JVM_OK) { *out_rc = rc; return 1; }
+                int32_t res = (int32_t)(uint32_t)((uint64_t)val & 0xFFFFFFFFULL);
+                *out_rc = frame_push(fr, val_int(res));
+                return 1;
+            }
+            if (jvm_slice_eq_cstr(mn, mnl, "longValue") &&
+                jvm_slice_eq_cstr(md, mdl, "()J")) {
+                jvm_val_t self_v;
+                jvm_status_t rc = frame_pop(fr, &self_v);
+                if (rc != JVM_OK) { *out_rc = rc; return 1; }
+                *out_rc = frame_push(fr, val_long(val));
+                return 1;
+            }
+        }
+        if (is_self && atype == JVM_T_BOOLEAN &&
+            jvm_slice_eq_cstr(mn, mnl, "booleanValue") &&
+            jvm_slice_eq_cstr(md, mdl, "()Z")) {
+            jvm_val_t self_v;
+            jvm_status_t rc = frame_pop(fr, &self_v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            *out_rc = frame_push(fr, val_int((val != 0) ? 1 : 0));
+            return 1;
+        }
+        if (is_self && atype == JVM_T_CHAR &&
+            jvm_slice_eq_cstr(mn, mnl, "charValue") &&
+            jvm_slice_eq_cstr(md, mdl, "()C")) {
+            jvm_val_t self_v;
+            jvm_status_t rc = frame_pop(fr, &self_v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            *out_rc = frame_push(fr, val_int((int32_t)(uint16_t)((uint64_t)val & 0xFFFFULL)));
+            return 1;
+        }
+        if ((is_self || is_obj) &&
+            jvm_slice_eq_cstr(mn, mnl, "equals") &&
+            jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/Object;)Z")) {
+            jvm_val_t other_v, self_v;
+            jvm_status_t rc = frame_pop(fr, &other_v);
+            if (rc != JVM_OK || (rc = frame_pop(fr, &self_v)) != JVM_OK) {
+                *out_rc = rc;
+                return 1;
+            }
+            if (other_v.kind != JVM_VAL_REF) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            int eq = 0;
+            if (other_v.v.ref != 0U) {
+                jvm_obj_t *other = get_obj(vm, other_v.v.ref);
+                if (other != NULL && other->kind == JVM_OBJ_BOXED &&
+                    other->elem_atype == atype &&
+                    other->data.boxed_val == val) {
+                    eq = 1;
+                }
+            }
+            *out_rc = frame_push(fr, val_int(eq));
+            return 1;
+        }
+        if ((is_self || is_obj) &&
+            jvm_slice_eq_cstr(mn, mnl, "hashCode") &&
+            jvm_slice_eq_cstr(md, mdl, "()I")) {
+            jvm_val_t self_v;
+            jvm_status_t rc = frame_pop(fr, &self_v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            int32_t hc;
+            if (atype == JVM_T_BOOLEAN) {
+                hc = (val != 0) ? 1231 : 1237;
+            } else if (atype == JVM_T_LONG) {
+                uint64_t u = (uint64_t)val;
+                hc = (int32_t)(uint32_t)(u ^ (u >> 32));
+            } else {
+                hc = (int32_t)(uint32_t)((uint64_t)val & 0xFFFFFFFFULL);
+            }
+            *out_rc = frame_push(fr, val_int(hc));
+            return 1;
+        }
+        if ((is_self || is_obj) &&
+            jvm_slice_eq_cstr(mn, mnl, "toString") &&
+            jvm_slice_eq_cstr(md, mdl, "()Ljava/lang/String;")) {
+            jvm_val_t self_v;
+            jvm_status_t rc = frame_pop(fr, &self_v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            uint8_t buf[24];
+            const uint8_t *ptr = buf;
+            uint32_t len = 0U;
+            if (atype == JVM_T_BOOLEAN) {
+                ptr = bool_bytes((val != 0) ? 1 : 0, &len);
+            } else if (atype == JVM_T_CHAR) {
+                len = encode_mutf8_char((uint16_t)((uint64_t)val & 0xFFFFULL), buf);
+            } else if (atype == JVM_T_LONG) {
+                len = fmt_i64_dec(val, buf);
+            } else {
+                len = fmt_i32_dec((int32_t)(uint32_t)((uint64_t)val & 0xFFFFFFFFULL), buf);
+            }
+            uint32_t sref = alloc_string(vm, ptr, len);
+            if (sref == 0U) {
+                *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError");
+                return 1;
+            }
+            *out_rc = frame_push(fr, val_ref(sref));
+            return 1;
+        }
+        return 0;
+    }
+
     return 0;
 }
 
@@ -6168,7 +6405,63 @@ static int try_invoke_builtin_static(
         return 0;
     }
 
+    if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Boolean")) {
+        if (jvm_slice_eq_cstr(mn, mnl, "valueOf") &&
+            jvm_slice_eq_cstr(md, mdl, "(Z)Ljava/lang/Boolean;")) {
+            jvm_val_t v;
+            jvm_status_t rc = frame_pop(fr, &v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (v.kind != JVM_VAL_INT) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint32_t ref = alloc_boxed_val(vm, JVM_T_BOOLEAN, (int64_t)v.v.i);
+            if (ref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(ref));
+            return 1;
+        }
+        return 0;
+    }
+
+    if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Byte")) {
+        if (jvm_slice_eq_cstr(mn, mnl, "valueOf") &&
+            jvm_slice_eq_cstr(md, mdl, "(B)Ljava/lang/Byte;")) {
+            jvm_val_t v;
+            jvm_status_t rc = frame_pop(fr, &v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (v.kind != JVM_VAL_INT) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint32_t ref = alloc_boxed_val(vm, JVM_T_BYTE, (int64_t)v.v.i);
+            if (ref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(ref));
+            return 1;
+        }
+        return 0;
+    }
+
+    if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Short")) {
+        if (jvm_slice_eq_cstr(mn, mnl, "valueOf") &&
+            jvm_slice_eq_cstr(md, mdl, "(S)Ljava/lang/Short;")) {
+            jvm_val_t v;
+            jvm_status_t rc = frame_pop(fr, &v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (v.kind != JVM_VAL_INT) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint32_t ref = alloc_boxed_val(vm, JVM_T_SHORT, (int64_t)v.v.i);
+            if (ref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(ref));
+            return 1;
+        }
+        return 0;
+    }
+
     if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Character")) {
+        if (jvm_slice_eq_cstr(mn, mnl, "valueOf") &&
+            jvm_slice_eq_cstr(md, mdl, "(C)Ljava/lang/Character;")) {
+            jvm_val_t v;
+            jvm_status_t rc = frame_pop(fr, &v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (v.kind != JVM_VAL_INT) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint32_t ref = alloc_boxed_val(vm, JVM_T_CHAR, (int64_t)v.v.i);
+            if (ref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(ref));
+            return 1;
+        }
         if (jvm_slice_eq_cstr(md, mdl, "(C)Z") || jvm_slice_eq_cstr(md, mdl, "(C)C")) {
             int is_bool = (md[mdl - 1U] == 'Z');
             int kind = 0;
@@ -6293,12 +6586,31 @@ static int try_invoke_builtin_static(
     }
 
     if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Integer")) {
-        int is_parse_int = jvm_slice_eq_cstr(mn, mnl, "parseInt");
-        int is_parse_uint = !is_parse_int && jvm_slice_eq_cstr(mn, mnl, "parseUnsignedInt");
-        if (is_parse_int || is_parse_uint) {
-            int has_radix = jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)I");
-            if (!has_radix && !jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)I")) {
-                return 0;
+        int is_value_of = jvm_slice_eq_cstr(mn, mnl, "valueOf");
+        if (is_value_of && jvm_slice_eq_cstr(md, mdl, "(I)Ljava/lang/Integer;")) {
+            jvm_val_t v;
+            jvm_status_t rc = frame_pop(fr, &v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (v.kind != JVM_VAL_INT) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint32_t ref = alloc_boxed_val(vm, JVM_T_INT, (int64_t)v.v.i);
+            if (ref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(ref));
+            return 1;
+        }
+        int is_parse_int = !is_value_of && jvm_slice_eq_cstr(mn, mnl, "parseInt");
+        int is_parse_uint = !is_value_of && !is_parse_int && jvm_slice_eq_cstr(mn, mnl, "parseUnsignedInt");
+        if (is_parse_int || is_parse_uint || is_value_of) {
+            int has_radix;
+            if (is_value_of) {
+                has_radix = jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)Ljava/lang/Integer;");
+                if (!has_radix && !jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)Ljava/lang/Integer;")) {
+                    return 0;
+                }
+            } else {
+                has_radix = jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)I");
+                if (!has_radix && !jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)I")) {
+                    return 0;
+                }
             }
             jvm_val_t radix_v = val_int(10);
             jvm_val_t str_v;
@@ -6339,7 +6651,13 @@ static int try_invoke_builtin_static(
                 *out_rc = throw_builtin(vm, "java/lang/NumberFormatException");
                 return 1;
             }
-            *out_rc = frame_push(fr, val_int(parsed));
+            if (is_value_of) {
+                uint32_t ref = alloc_boxed_val(vm, JVM_T_INT, (int64_t)parsed);
+                if (ref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+                *out_rc = frame_push(fr, val_ref(ref));
+            } else {
+                *out_rc = frame_push(fr, val_int(parsed));
+            }
             return 1;
         }
         if (jvm_slice_eq_cstr(md, mdl, "(I)I")) {
@@ -6470,12 +6788,31 @@ static int try_invoke_builtin_static(
     }
 
     if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Long")) {
-        int is_parse_long = jvm_slice_eq_cstr(mn, mnl, "parseLong");
-        int is_parse_ulong = !is_parse_long && jvm_slice_eq_cstr(mn, mnl, "parseUnsignedLong");
-        if (is_parse_long || is_parse_ulong) {
-            int has_radix = jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)J");
-            if (!has_radix && !jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)J")) {
-                return 0;
+        int is_value_of = jvm_slice_eq_cstr(mn, mnl, "valueOf");
+        if (is_value_of && jvm_slice_eq_cstr(md, mdl, "(J)Ljava/lang/Long;")) {
+            jvm_val_t v;
+            jvm_status_t rc = frame_pop(fr, &v);
+            if (rc != JVM_OK) { *out_rc = rc; return 1; }
+            if (v.kind != JVM_VAL_LONG) { *out_rc = JVM_ERR_VERIFY; return 1; }
+            uint32_t ref = alloc_boxed_val(vm, JVM_T_LONG, v.v.l);
+            if (ref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+            *out_rc = frame_push(fr, val_ref(ref));
+            return 1;
+        }
+        int is_parse_long = !is_value_of && jvm_slice_eq_cstr(mn, mnl, "parseLong");
+        int is_parse_ulong = !is_value_of && !is_parse_long && jvm_slice_eq_cstr(mn, mnl, "parseUnsignedLong");
+        if (is_parse_long || is_parse_ulong || is_value_of) {
+            int has_radix;
+            if (is_value_of) {
+                has_radix = jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)Ljava/lang/Long;");
+                if (!has_radix && !jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)Ljava/lang/Long;")) {
+                    return 0;
+                }
+            } else {
+                has_radix = jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;I)J");
+                if (!has_radix && !jvm_slice_eq_cstr(md, mdl, "(Ljava/lang/String;)J")) {
+                    return 0;
+                }
             }
             jvm_val_t radix_v = val_int(10);
             jvm_val_t str_v;
@@ -6516,7 +6853,13 @@ static int try_invoke_builtin_static(
                 *out_rc = throw_builtin(vm, "java/lang/NumberFormatException");
                 return 1;
             }
-            *out_rc = frame_push(fr, val_long(parsed));
+            if (is_value_of) {
+                uint32_t ref = alloc_boxed_val(vm, JVM_T_LONG, parsed);
+                if (ref == 0U) { *out_rc = throw_builtin(vm, "java/lang/OutOfMemoryError"); return 1; }
+                *out_rc = frame_push(fr, val_ref(ref));
+            } else {
+                *out_rc = frame_push(fr, val_long(parsed));
+            }
             return 1;
         }
         if (jvm_slice_eq_cstr(md, mdl, "(J)I")) {

@@ -11646,6 +11646,477 @@ def build_wave29_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave30_test() -> bytes:
+    """Test Wave 30 boxed primitives: Integer, Long, Boolean, Byte, Short, Character, Number."""
+    cb = ClassBuilder("Wave30Test")
+
+    def s32(x: int) -> int:
+        x &= 0xFFFFFFFF
+        return x - 0x100000000 if x & 0x80000000 else x
+
+    def s16(x: int) -> int:
+        x &= 0xFFFF
+        return x - 0x10000 if x & 0x8000 else x
+
+    def s8(x: int) -> int:
+        x &= 0xFF
+        return x - 0x100 if x & 0x80 else x
+
+    def s64(x: int) -> int:
+        x &= 0xFFFFFFFFFFFFFFFF
+        return x - 0x10000000000000000 if x & 0x8000000000000000 else x
+
+    def assert_int_eq(c: CodeBuilder, expected: int, fail_lbl: str) -> None:
+        c.ldc_int(s32(expected))
+        c.branch(OP_IF_ICMPNE, fail_lbl)
+
+    def assert_long_eq(c: CodeBuilder, expected: int, fail_lbl: str) -> None:
+        c.ldc_long(s64(expected))
+        c.op(OP_LCMP)
+        c.branch(OP_IFNE, fail_lbl)
+
+    def assert_str_eq(c: CodeBuilder, expected: str, fail_lbl: str) -> None:
+        c.ldc_str(expected)
+        c.invokevirtual("java/lang/String", "equals", "(Ljava/lang/Object;)Z")
+        c.branch(OP_IFEQ, fail_lbl)
+
+    def catch_ex(c: CodeBuilder, idx: str, exc_cls: str, fail_lbl: str, emit_body) -> None:
+        s_lbl = f"s_{idx}"
+        e_lbl = f"e_{idx}"
+        h_lbl = f"h_{idx}"
+        n_lbl = f"n_{idx}"
+        c.label(s_lbl)
+        emit_body()
+        c.op(OP_POP)
+        c.label(e_lbl)
+        c.branch(OP_GOTO, fail_lbl)
+        c.label(h_lbl)
+        c.op(OP_POP)
+        c.branch(OP_GOTO, n_lbl)
+        c.catch(s_lbl, e_lbl, h_lbl, exc_cls)
+        c.label(n_lbl)
+
+    int_min = -2147483648
+    int_max = 2147483647
+    long_min = -9223372036854775808
+    long_max = 9223372036854775807
+
+    # 1. integerBoxingTest()I -> 1
+    c = CodeBuilder(cb)
+    for v in (0, 1, -1, -128, 127, -129, 128, 1000, 0x12345678, int_max, int_min):
+        c.ldc_int(v).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+        c.op(OP_ASTORE_0)
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Integer", "intValue", "()I")
+        assert_int_eq(c, v, "f30_i")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Integer", "longValue", "()J")
+        assert_long_eq(c, v, "f30_i")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Integer", "shortValue", "()S")
+        assert_int_eq(c, s16(v), "f30_i")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Integer", "byteValue", "()B")
+        assert_int_eq(c, s8(v), "f30_i")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Integer", "hashCode", "()I")
+        assert_int_eq(c, v, "f30_i")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Object", "hashCode", "()I")
+        assert_int_eq(c, v, "f30_i")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Integer", "toString", "()Ljava/lang/String;")
+        assert_str_eq(c, str(v), "f30_i")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Object", "toString", "()Ljava/lang/String;")
+        assert_str_eq(c, str(v), "f30_i")
+        # Polymorphic Number dispatch + instanceof
+        c.op(OP_ALOAD_0).instanceof("java/lang/Number").branch(OP_IFEQ, "f30_i")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Object").branch(OP_IFEQ, "f30_i")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Integer").branch(OP_IFEQ, "f30_i")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Long").branch(OP_IFNE, "f30_i")
+        c.op(OP_ALOAD_0).checkcast("java/lang/Number").invokevirtual("java/lang/Number", "intValue", "()I")
+        assert_int_eq(c, v, "f30_i")
+        c.op(OP_ALOAD_0).checkcast("java/lang/Number").invokevirtual("java/lang/Number", "longValue", "()J")
+        assert_long_eq(c, v, "f30_i")
+        c.op(OP_ALOAD_0).checkcast("java/lang/Number").invokevirtual("java/lang/Number", "shortValue", "()S")
+        assert_int_eq(c, s16(v), "f30_i")
+        c.op(OP_ALOAD_0).checkcast("java/lang/Number").invokevirtual("java/lang/Number", "byteValue", "()B")
+        assert_int_eq(c, s8(v), "f30_i")
+
+    # Cache identity: [-128, 127] same ref; outside distinct ref but equals() == true
+    for v in (-128, -1, 0, 42, 127):
+        c.ldc_int(v).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+        c.ldc_int(v).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+        c.branch(OP_IF_ACMPNE, "f30_i")
+    for v in (-129, 128, 1000):
+        c.ldc_int(v).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").op(OP_ASTORE_0)
+        c.ldc_int(v).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").op(OP_ASTORE_1)
+        c.op(OP_ALOAD_0).op(OP_ALOAD_1).branch(OP_IF_ACMPEQ, "f30_i")
+        c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z")
+        c.branch(OP_IFEQ, "f30_i")
+        c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual("java/lang/Object", "equals", "(Ljava/lang/Object;)Z")
+        c.branch(OP_IFEQ, "f30_i")
+
+    # Cross-type and negative equals
+    c.ldc_int(42).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).op(OP_ACONST_NULL).invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_i")
+    c.op(OP_ALOAD_0).ldc_int(43).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_i")
+    c.op(OP_ALOAD_0).ldc_long(42).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;").invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_i")
+    c.op(OP_ALOAD_0).ldc_int(42).invokestatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;").invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_i")
+    c.op(OP_ALOAD_0).ldc_int(42).invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;").invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_i")
+    c.op(OP_ALOAD_0).ldc_int(42).invokestatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;").invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_i")
+    c.op(OP_ALOAD_0).ldc_str("42").invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_i")
+    c.ldc_int(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").iconst(1).invokestatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;").invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_i")
+
+    # Integer.valueOf(String) & Integer.valueOf(String, int)
+    for text, expected in [("0", 0), ("-1", -1), ("127", 127), ("2147483647", int_max), ("-2147483648", int_min)]:
+        c.ldc_str(text).invokestatic("java/lang/Integer", "valueOf", "(Ljava/lang/String;)Ljava/lang/Integer;")
+        c.invokevirtual("java/lang/Integer", "intValue", "()I")
+        assert_int_eq(c, expected, "f30_i")
+    for text, radix, expected in [("1010", 2, 10), ("7f", 16, 127), ("-80000000", 16, int_min), ("z", 36, 35)]:
+        c.ldc_str(text).ldc_int(radix).invokestatic("java/lang/Integer", "valueOf", "(Ljava/lang/String;I)Ljava/lang/Integer;")
+        c.invokevirtual("java/lang/Integer", "intValue", "()I")
+        assert_int_eq(c, expected, "f30_i")
+    for idx, text in enumerate([None, "", "2147483648", "xyz"]):
+        def emit_iv1(t=text):
+            if t is None:
+                c.op(OP_ACONST_NULL)
+            else:
+                c.ldc_str(t)
+            c.invokestatic("java/lang/Integer", "valueOf", "(Ljava/lang/String;)Ljava/lang/Integer;")
+        catch_ex(c, f"iv1_{idx}", "java/lang/NumberFormatException", "f30_i", emit_iv1)
+    for idx, (text, radix) in enumerate([("12", 1), ("12", 37), ("-2147483649", 10)]):
+        def emit_iv2(t=text, r=radix):
+            c.ldc_str(t).ldc_int(r).invokestatic("java/lang/Integer", "valueOf", "(Ljava/lang/String;I)Ljava/lang/Integer;")
+        catch_ex(c, f"iv2_{idx}", "java/lang/NumberFormatException", "f30_i", emit_iv2)
+
+    # Class literals
+    c.ldc_class("java/lang/Integer").invokevirtual("java/lang/Class", "getName", "()Ljava/lang/String;")
+    assert_str_eq(c, "java.lang.Integer", "f30_i")
+    c.ldc_class("java/lang/Number").invokevirtual("java/lang/Class", "getName", "()Ljava/lang/String;")
+    assert_str_eq(c, "java.lang.Number", "f30_i")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f30_i").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "integerBoxingTest", "()I", 6, 2, c)
+
+    # 2. longBoxingTest()I -> 1
+    c = CodeBuilder(cb)
+    for v in (0, 1, -1, -128, 127, -129, 128, 1000, 0x0123456789ABCDEF, long_max, long_min):
+        u = v & 0xFFFFFFFFFFFFFFFF
+        hc = s32(u ^ (u >> 32))
+        c.ldc_long(v).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+        c.op(OP_ASTORE_0)
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Long", "longValue", "()J")
+        assert_long_eq(c, v, "f30_l")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Long", "intValue", "()I")
+        assert_int_eq(c, s32(v), "f30_l")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Long", "shortValue", "()S")
+        assert_int_eq(c, s16(v), "f30_l")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Long", "byteValue", "()B")
+        assert_int_eq(c, s8(v), "f30_l")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Long", "hashCode", "()I")
+        assert_int_eq(c, hc, "f30_l")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Object", "hashCode", "()I")
+        assert_int_eq(c, hc, "f30_l")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Long", "toString", "()Ljava/lang/String;")
+        assert_str_eq(c, str(v), "f30_l")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Object", "toString", "()Ljava/lang/String;")
+        assert_str_eq(c, str(v), "f30_l")
+        # Polymorphic Number dispatch + instanceof
+        c.op(OP_ALOAD_0).instanceof("java/lang/Number").branch(OP_IFEQ, "f30_l")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Long").branch(OP_IFEQ, "f30_l")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Integer").branch(OP_IFNE, "f30_l")
+        c.op(OP_ALOAD_0).checkcast("java/lang/Number").invokevirtual("java/lang/Number", "longValue", "()J")
+        assert_long_eq(c, v, "f30_l")
+        c.op(OP_ALOAD_0).checkcast("java/lang/Number").invokevirtual("java/lang/Number", "intValue", "()I")
+        assert_int_eq(c, s32(v), "f30_l")
+
+    # Cache identity: [-128, 127] same ref; outside distinct ref but equals() == true
+    for v in (-128, -1, 0, 42, 127):
+        c.ldc_long(v).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+        c.ldc_long(v).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+        c.branch(OP_IF_ACMPNE, "f30_l")
+    for v in (-129, 128, 1000):
+        c.ldc_long(v).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;").op(OP_ASTORE_0)
+        c.ldc_long(v).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;").op(OP_ASTORE_1)
+        c.op(OP_ALOAD_0).op(OP_ALOAD_1).branch(OP_IF_ACMPEQ, "f30_l")
+        c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual("java/lang/Long", "equals", "(Ljava/lang/Object;)Z")
+        c.branch(OP_IFEQ, "f30_l")
+        c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual("java/lang/Object", "equals", "(Ljava/lang/Object;)Z")
+        c.branch(OP_IFEQ, "f30_l")
+
+    # Cross-type and negative equals
+    c.ldc_long(42).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;").op(OP_ASTORE_0)
+    c.op(OP_ALOAD_0).op(OP_ACONST_NULL).invokevirtual("java/lang/Long", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_l")
+    c.op(OP_ALOAD_0).ldc_long(43).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;").invokevirtual("java/lang/Long", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_l")
+    c.op(OP_ALOAD_0).ldc_int(42).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").invokevirtual("java/lang/Long", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_l")
+    c.op(OP_ALOAD_0).ldc_str("42").invokevirtual("java/lang/Long", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_l")
+
+    # Long.valueOf(String) & Long.valueOf(String, int)
+    for text, expected in [("0", 0), ("-1", -1), ("9223372036854775807", long_max), ("-9223372036854775808", long_min)]:
+        c.ldc_str(text).invokestatic("java/lang/Long", "valueOf", "(Ljava/lang/String;)Ljava/lang/Long;")
+        c.invokevirtual("java/lang/Long", "longValue", "()J")
+        assert_long_eq(c, expected, "f30_l")
+    for text, radix, expected in [("101010", 2, 42), ("7fffffffffffffff", 16, long_max), ("-8000000000000000", 16, long_min)]:
+        c.ldc_str(text).ldc_int(radix).invokestatic("java/lang/Long", "valueOf", "(Ljava/lang/String;I)Ljava/lang/Long;")
+        c.invokevirtual("java/lang/Long", "longValue", "()J")
+        assert_long_eq(c, expected, "f30_l")
+    for idx, text in enumerate([None, "", "9223372036854775808"]):
+        def emit_lv1(t=text):
+            if t is None:
+                c.op(OP_ACONST_NULL)
+            else:
+                c.ldc_str(t)
+            c.invokestatic("java/lang/Long", "valueOf", "(Ljava/lang/String;)Ljava/lang/Long;")
+        catch_ex(c, f"lv1_{idx}", "java/lang/NumberFormatException", "f30_l", emit_lv1)
+    for idx, (text, radix) in enumerate([("12", 1), ("12", 37)]):
+        def emit_lv2(t=text, r=radix):
+            c.ldc_str(t).ldc_int(r).invokestatic("java/lang/Long", "valueOf", "(Ljava/lang/String;I)Ljava/lang/Long;")
+        catch_ex(c, f"lv2_{idx}", "java/lang/NumberFormatException", "f30_l", emit_lv2)
+
+    c.ldc_class("java/lang/Long").invokevirtual("java/lang/Class", "getName", "()Ljava/lang/String;")
+    assert_str_eq(c, "java.lang.Long", "f30_l")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f30_l").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longBoxingTest", "()I", 6, 2, c)
+
+    # 3. smallBoxingTest()I -> 1
+    c = CodeBuilder(cb)
+    # Boolean
+    for raw, norm, hc, txt in [(0, 0, 1237, "false"), (1, 1, 1231, "true"), (2, 1, 1231, "true"), (-5, 1, 1231, "true")]:
+        c.ldc_int(raw).invokestatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;").op(OP_ASTORE_0)
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Boolean", "booleanValue", "()Z")
+        assert_int_eq(c, norm, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Boolean", "hashCode", "()I")
+        assert_int_eq(c, hc, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Object", "hashCode", "()I")
+        assert_int_eq(c, hc, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Boolean", "toString", "()Ljava/lang/String;")
+        assert_str_eq(c, txt, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Object", "toString", "()Ljava/lang/String;")
+        assert_str_eq(c, txt, "f30_s")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Number").branch(OP_IFNE, "f30_s")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Boolean").branch(OP_IFEQ, "f30_s")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Object").branch(OP_IFEQ, "f30_s")
+    c.iconst(1).invokestatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;").op(OP_ASTORE_0)
+    c.ldc_int(2).invokestatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;").op(OP_ASTORE_1)
+    c.iconst(0).invokestatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;").op(OP_ASTORE_2)
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).branch(OP_IF_ACMPNE, "f30_s")
+    c.op(OP_ALOAD_0).op(OP_ALOAD_2).branch(OP_IF_ACMPEQ, "f30_s")
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual("java/lang/Boolean", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "f30_s")
+    c.op(OP_ALOAD_0).op(OP_ALOAD_2).invokevirtual("java/lang/Boolean", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_s")
+    c.op(OP_ALOAD_0).iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").invokevirtual("java/lang/Boolean", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_s")
+    c.op(OP_ALOAD_0).op(OP_ACONST_NULL).invokevirtual("java/lang/Boolean", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_s")
+
+    # Byte (including truncation/sign-extension)
+    for raw in (-128, -1, 0, 42, 127, 0x1FF, 0x180, 0x17F):
+        bv = s8(raw)
+        c.ldc_int(raw).invokestatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;").op(OP_ASTORE_0)
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Byte", "byteValue", "()B")
+        assert_int_eq(c, bv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Byte", "shortValue", "()S")
+        assert_int_eq(c, bv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Byte", "intValue", "()I")
+        assert_int_eq(c, bv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Byte", "longValue", "()J")
+        assert_long_eq(c, bv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Byte", "hashCode", "()I")
+        assert_int_eq(c, bv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Byte", "toString", "()Ljava/lang/String;")
+        assert_str_eq(c, str(bv), "f30_s")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Number").branch(OP_IFEQ, "f30_s")
+        c.op(OP_ALOAD_0).checkcast("java/lang/Number").invokevirtual("java/lang/Number", "intValue", "()I")
+        assert_int_eq(c, bv, "f30_s")
+    c.ldc_int(-128).invokestatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;")
+    c.ldc_int(0x180).invokestatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;")
+    c.branch(OP_IF_ACMPNE, "f30_s")
+    c.ldc_int(42).invokestatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;")
+    c.ldc_int(42).invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;")
+    c.invokevirtual("java/lang/Byte", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_s")
+
+    # Short (including truncation/sign-extension)
+    for raw in (-32768, -129, -128, 0, 127, 128, 32767, 0x18000, 0x17FFF, 0x10080):
+        sv = s16(raw)
+        c.ldc_int(raw).invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;").op(OP_ASTORE_0)
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Short", "shortValue", "()S")
+        assert_int_eq(c, sv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Short", "byteValue", "()B")
+        assert_int_eq(c, s8(sv), "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Short", "intValue", "()I")
+        assert_int_eq(c, sv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Short", "longValue", "()J")
+        assert_long_eq(c, sv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Short", "hashCode", "()I")
+        assert_int_eq(c, sv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Short", "toString", "()Ljava/lang/String;")
+        assert_str_eq(c, str(sv), "f30_s")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Number").branch(OP_IFEQ, "f30_s")
+    c.ldc_int(127).invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;")
+    c.ldc_int(127).invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;")
+    c.branch(OP_IF_ACMPNE, "f30_s")
+    c.ldc_int(128).invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;").op(OP_ASTORE_0)
+    c.ldc_int(128).invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).branch(OP_IF_ACMPEQ, "f30_s")
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual("java/lang/Short", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "f30_s")
+    c.op(OP_ALOAD_0).ldc_int(128).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").invokevirtual("java/lang/Short", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_s")
+
+    # Character (including masking, \u0000 MUTF-8, non-ASCII)
+    for raw in (0, 65, 127, 128, 0x00E9, 0xFFFF, 0x10041):
+        cv = raw & 0xFFFF
+        c.ldc_int(raw).invokestatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;").op(OP_ASTORE_0)
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Character", "charValue", "()C")
+        assert_int_eq(c, cv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Character", "hashCode", "()I")
+        assert_int_eq(c, cv, "f30_s")
+        c.op(OP_ALOAD_0).invokevirtual("java/lang/Character", "toString", "()Ljava/lang/String;").op(OP_ASTORE_1)
+        c.op(OP_ALOAD_1).invokevirtual("java/lang/String", "length", "()I")
+        assert_int_eq(c, 1, "f30_s")
+        c.op(OP_ALOAD_1).iconst(0).invokevirtual("java/lang/String", "charAt", "(I)C")
+        assert_int_eq(c, cv, "f30_s")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Number").branch(OP_IFNE, "f30_s")
+        c.op(OP_ALOAD_0).instanceof("java/lang/Character").branch(OP_IFEQ, "f30_s")
+    c.ldc_int(65).invokestatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;")
+    c.ldc_int(0x10041).invokestatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;")
+    c.branch(OP_IF_ACMPNE, "f30_s")
+    c.ldc_int(128).invokestatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;").op(OP_ASTORE_0)
+    c.ldc_int(128).invokestatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;").op(OP_ASTORE_1)
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).branch(OP_IF_ACMPEQ, "f30_s")
+    c.op(OP_ALOAD_0).op(OP_ALOAD_1).invokevirtual("java/lang/Character", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFEQ, "f30_s")
+    c.ldc_int(65).invokestatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;")
+    c.ldc_int(65).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.invokevirtual("java/lang/Character", "equals", "(Ljava/lang/Object;)Z").branch(OP_IFNE, "f30_s")
+
+    # Number[] storing Byte, Short, Integer, Long polymorphically
+    c.iconst(4).anewarray("java/lang/Number").op(OP_ASTORE_3)
+    c.op(OP_ALOAD_3).iconst(0).ldc_int(-10).invokestatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;").op(OP_AASTORE)
+    c.op(OP_ALOAD_3).iconst(1).ldc_int(300).invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;").op(OP_AASTORE)
+    c.op(OP_ALOAD_3).iconst(2).ldc_int(100000).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").op(OP_AASTORE)
+    c.op(OP_ALOAD_3).iconst(3).ldc_long(5000000000).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;").op(OP_AASTORE)
+    c.op(OP_ALOAD_3).iconst(0).op(OP_AALOAD).invokevirtual("java/lang/Number", "longValue", "()J")
+    c.op(OP_ALOAD_3).iconst(1).op(OP_AALOAD).invokevirtual("java/lang/Number", "longValue", "()J").op(OP_LADD)
+    c.op(OP_ALOAD_3).iconst(2).op(OP_AALOAD).invokevirtual("java/lang/Number", "longValue", "()J").op(OP_LADD)
+    c.op(OP_ALOAD_3).iconst(3).op(OP_AALOAD).invokevirtual("java/lang/Number", "longValue", "()J").op(OP_LADD)
+    assert_long_eq(c, -10 + 300 + 100000 + 5000000000, "f30_s")
+
+    # ClassCastException checks
+    catch_ex(c, "cc_bn", "java/lang/ClassCastException", "f30_s", lambda: c.iconst(1).invokestatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;").checkcast("java/lang/Number"))
+    catch_ex(c, "cc_cn", "java/lang/ClassCastException", "f30_s", lambda: c.ldc_int(65).invokestatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;").checkcast("java/lang/Number"))
+    catch_ex(c, "cc_il", "java/lang/ClassCastException", "f30_s", lambda: c.ldc_int(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").checkcast("java/lang/Long"))
+    catch_ex(c, "cc_li", "java/lang/ClassCastException", "f30_s", lambda: c.ldc_long(1).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;").checkcast("java/lang/Integer"))
+    catch_ex(c, "cc_bs", "java/lang/ClassCastException", "f30_s", lambda: c.ldc_int(1).invokestatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;").checkcast("java/lang/Short"))
+
+    # Class literals for small wrappers
+    for cls_name, want in [
+        ("java/lang/Boolean", "java.lang.Boolean"),
+        ("java/lang/Byte", "java.lang.Byte"),
+        ("java/lang/Short", "java.lang.Short"),
+        ("java/lang/Character", "java.lang.Character"),
+    ]:
+        c.ldc_class(cls_name).invokevirtual("java/lang/Class", "getName", "()Ljava/lang/String;")
+        assert_str_eq(c, want, "f30_s")
+
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f30_s").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "smallBoxingTest", "()I", 6, 4, c)
+
+    return cb.build()
+
+
+def build_wave30_malformed_ops() -> bytes:
+    """Malformed operand types, forged cross-class virtual calls, and unknown methods for Wave 30."""
+    cb = ClassBuilder("Wave30BadOps")
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intValueOfLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longValueOfIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("true").invokestatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "boolValueOfStrArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "byteValueOfLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "shortValueOfStrArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(65).invokestatic("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "charValueOfLongArg", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(Ljava/lang/String;)Ljava/lang/Integer;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intValueOfStrIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokestatic("java/lang/Integer", "valueOf", "(Ljava/lang/String;)Ljava/lang/Integer;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intValueOfStrNonStr", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").ldc_str("10").invokestatic("java/lang/Integer", "valueOf", "(Ljava/lang/String;I)Ljava/lang/Integer;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intValueOfStrBadRadix", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Long", "valueOf", "(Ljava/lang/String;)Ljava/lang/Long;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longValueOfStrIntArg", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/StringBuilder").op(OP_DUP).invokespecial("java/lang/StringBuilder", "<init>", "()V")
+    c.invokestatic("java/lang/Long", "valueOf", "(Ljava/lang/String;)Ljava/lang/Long;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longValueOfStrNonStr", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("1").ldc_str("10").invokestatic("java/lang/Long", "valueOf", "(Ljava/lang/String;I)Ljava/lang/Long;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "longValueOfStrBadRadix", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.iconst(1).invokevirtual("java/lang/Integer", "equals", "(Ljava/lang/Object;)Z").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "intEqualsIntArg", "()V", 3, 0, c)
+
+    # Forged cross-class virtual calls
+    c = CodeBuilder(cb)
+    c.ldc_long(1).invokestatic("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;")
+    c.invokevirtual("java/lang/Integer", "intValue", "()I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "forgedIntValueOnLong", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+    c.invokevirtual("java/lang/Boolean", "booleanValue", "()Z").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "forgedBoolValueOnInt", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;")
+    c.invokevirtual("java/lang/Number", "intValue", "()I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "forgedNumberValueOnBool", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_int(65).invokestatic("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;")
+    c.invokevirtual("java/lang/Character", "charValue", "()C").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "forgedCharValueOnShort", "()V", 2, 0, c)
+
+    # Unknown methods / descriptors / constructors
+    c = CodeBuilder(cb)
+    c.iconst(1).invokestatic("java/lang/Integer", "valueOf", "(I)J").op(OP_POP2).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownIntValueOfBadRet", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("true").invokestatic("java/lang/Boolean", "valueOf", "(Ljava/lang/String;)Ljava/lang/Boolean;").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownBoolValueOfStr", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/Integer").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "newIntegerUnsupported", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.new("java/lang/Number").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "newNumberUnsupported", "()V", 2, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -11875,6 +12346,8 @@ def main() -> int:
         "Wave28BadOps": build_wave28_malformed_ops(),
         "Wave29Test": build_wave29_test(),
         "Wave29BadOps": build_wave29_malformed_ops(),
+        "Wave30Test": build_wave30_test(),
+        "Wave30BadOps": build_wave30_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }
