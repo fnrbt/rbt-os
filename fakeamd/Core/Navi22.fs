@@ -1839,6 +1839,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
         let pollCntl = sdmaRegs.[sdmaReg inst Navi22Regs.SDMA0_GFX_RB_WPTR_POLL_CNTL]
         let pollAddr = sdmaWptrPollAddr inst
         if (pollCntl &&& 3u) <> 0u && pollAddr <> 0UL then
+            if pollAddr > UInt64.MaxValue - 7UL then
+                report ($"SDMA{inst} WPTR poll address overflow 0x{pollAddr:x}")
+                false
+            else
             let s = sdmaState.[inst]
             match readMcU64V vmid pollAddr true with
             | Some w ->
@@ -1939,6 +1943,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let pollCpWptr (vmid: int) =
         let pollAddr = cpWptrPollAddr ()
         if pollAddr <> 0UL then
+            if pollAddr > UInt64.MaxValue - 7UL then
+                report ($"GFX10 CP WPTR poll address overflow 0x{pollAddr:x}")
+                false
+            else
             match readMcU64V vmid pollAddr true with
             | Some w ->
                 if cpPollForce || w <> cpLastPolledWptr then
@@ -2029,6 +2037,10 @@ type Navi22(host: IAmdHost, capture: byte[] option, rom: ReadOnlyMemory<byte>, e
     let pollHqdWptr (q: Navi22HqdQueue) (force: bool) =
         let pollAddr = if q.WptrPollAddr <> 0UL then q.WptrPollAddr else hqdMqdPollAddr q
         if pollAddr <> 0UL then
+            if pollAddr > UInt64.MaxValue - 7UL then
+                report ($"MEC HQD {q.Me}.{q.Pipe}.{q.Queue} WPTR poll address overflow 0x{pollAddr:x}")
+                false
+            else
             match readMcU64V (hqdVmid q) pollAddr true with
             | Some w ->
                 if force || q.PollForce || w <> q.LastPolledWptr then

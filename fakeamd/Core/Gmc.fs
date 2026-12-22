@@ -350,6 +350,54 @@ type VmView(hub: VmHub, mem: PhysMem, vmid: int) =
         this.WriteBytes(va, System.BitConverter.GetBytes v, 0, 8) |> ignore
 
 [<Struct; RequireQualifiedAccess>]
+type internal WrappedRingFetch =
+    | Data of buf: uint32[]
+    | Overflow
+    | ReadFault of faultAddr: uint64
+
+/// Shared 2-segment wrapped ring fetch helpers for CP, SDMA, and VCN rings.
+module internal WrappedRing =
+    /// Pure overflow check for `availDw` dwords starting at dword index `rpDw`
+    /// inside a ring of `sizeDw` dwords at `baseAddr`.
+    let hasOverflow (baseAddr: uint64) (sizeDw: uint64) (rpDw: uint64) (availDw: int) : bool =
+        if availDw <= 0 then false
+        else
+            let availU = uint64 availDw
+            if rpDw >= sizeDw || rpDw > System.UInt64.MaxValue / 4UL || availU > uint64 (System.Int32.MaxValue / 4) then true
+            else
+                let first = min availU (sizeDw - rpDw)
+                let rOff = rpDw * 4UL
+                let firstBytes = first * 4UL
+                let firstOverflow =
+                    baseAddr > System.UInt64.MaxValue - rOff ||
+                    baseAddr + rOff > System.UInt64.MaxValue - (firstBytes - 1UL)
+                let wrapBytes = (availU - first) * 4UL
+                let wrapOverflow =
+                    availU > first &&
+                    baseAddr > System.UInt64.MaxValue - (wrapBytes - 1UL)
+                firstOverflow || wrapOverflow
+
+    /// Fetch `availDw` dwords from a wrapped ring in at most two contiguous reads.
+    /// Overflow is checked for both segments before any ReadBytes call, and a first-
+    /// segment fault short-circuits the wrap segment so hub MORE_FAULTS stays 0.
+    let fetch (view: VmView) (baseAddr: uint64) (sizeDw: uint64) (rpDw: uint64) (availDw: int) : WrappedRingFetch =
+        if availDw <= 0 then WrappedRingFetch.Data [||]
+        elif hasOverflow baseAddr sizeDw rpDw availDw then WrappedRingFetch.Overflow
+        else
+            let first = int (min (uint64 availDw) (sizeDw - rpDw))
+            let rOff = rpDw * 4UL
+            let raw = Array.zeroCreate<byte> (availDw * 4)
+            let firstOk = view.ReadBytes(baseAddr + rOff, raw, 0, first * 4)
+            if not firstOk then
+                WrappedRingFetch.ReadFault (baseAddr + rOff)
+            elif availDw > first && not (view.ReadBytes(baseAddr, raw, first * 4, (availDw - first) * 4)) then
+                WrappedRingFetch.ReadFault baseAddr
+            else
+                let buf = Array.zeroCreate<uint32> availDw
+                System.Buffer.BlockCopy(raw, 0, buf, 0, raw.Length)
+                WrappedRingFetch.Data buf
+
+[<Struct; RequireQualifiedAccess>]
 type internal AtomicResult =
     | Complete of previous: uint64
     | Retry
