@@ -75,8 +75,9 @@ let vbtFindBlock (id: int) =
     while found = 0 && p + 3 <= e do
         let sz = vbtB16 (p + 1)
         if vbtB8 p = id then
+            let avail = e - (p + 3)
             found <- p + 3
-            vbtBlockSize <- sz
+            vbtBlockSize <- if sz <= avail then sz else avail
         p <- p + 3 + sz
     found
 
@@ -119,7 +120,7 @@ let vbtParseChildren () =
 // Block 27: per-panel eDP power sequence (5 x u16, 100 us units).
 let vbtParsePps () =
     let d = vbtFindBlock 27
-    if d <> 0 && vbtPanelType >= 0 && vbtBlockSize >= (vbtPanelType + 1) * 10 then
+    if d <> 0 && IntelScanout.vbtValidPanelType vbtPanelType && vbtBlockSize >= (vbtPanelType + 1) * 10 then
         let s = d + vbtPanelType * 10
         vbtT1T3 <- vbtB16 s
         vbtT8 <- vbtB16 (s + 2)
@@ -136,18 +137,24 @@ let vbtParsePps () =
         nl ()
 
 // Block 43: entry_size, 16 entries {type:2 active_low:1 ..; pwm Hz u16; ..},
-// level[16], then backlight_control[16] {type:4, controller:4}.
+// level[16], then backlight_control[16] {type:4, controller:4} (BDB >= 191).
 let vbtParseBacklight () =
     let d = vbtFindBlock 43
-    if d <> 0 && vbtPanelType >= 0 then
+    if d <> 0 && IntelScanout.vbtValidPanelType vbtPanelType then
+        let bdbVer = vbtB16 0x10
         let es = vbtB8 d
-        let ent = d + 1 + vbtPanelType * es
-        let ctl = d + 1 + 16 * es + 16 + vbtPanelType
-        if es >= 3 && vbtBlockSize >= 1 + 16 * es then
-            vbtBlcType <- (vbtB8 ent) &&& 3
-            vbtBlcActiveLow <- ((vbtB8 ent) >>> 2) &&& 1
-            vbtBlcHz <- vbtB16 (ent + 1)
-        if ctl < d + vbtBlockSize then vbtBlcController <- ((vbtB8 ctl) >>> 4) &&& 0xF
+        let entOff = IntelScanout.vbtBlcEntryOffset vbtBlockSize es vbtPanelType
+        if entOff >= 0 then
+            let ent = d + entOff
+            let struct (btype, activeLow, hz) =
+                IntelScanout.vbtDecodeBlcEntry (vbtB8 ent) (vbtB16 (ent + 1))
+            vbtBlcType <- btype
+            vbtBlcActiveLow <- activeLow
+            vbtBlcHz <- hz
+        let ctlOff = IntelScanout.vbtBlcControlOffset bdbVer vbtBlockSize es vbtPanelType
+        vbtBlcController <-
+            if ctlOff >= 0 then IntelScanout.vbtDecodeBlcController (vbtB8 (d + ctlOff))
+            else 0
         putS "[INTEL-VBT] backlight: type="
         putd vbtBlcType
         putS " PWM "
@@ -158,7 +165,7 @@ let vbtParseBacklight () =
 
 let vbtParse () =
     let pt = vbtFindBlock 40
-    vbtPanelType <- if pt <> 0 then vbtB8 pt else -1
+    vbtPanelType <- if pt <> 0 && vbtBlockSize >= 1 then vbtB8 pt else -1
     putS "[INTEL-VBT] BDB version "
     putd (vbtB16 0x10)
     putS ", panel_type="

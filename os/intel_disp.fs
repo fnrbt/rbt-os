@@ -90,7 +90,9 @@ let mdWellOn (reg: int) (idx: int) =
     mdWait reg (mdBit (2 * idx)) (mdBit (2 * idx)) 1000
 
 let mdWellOff (reg: int) (idx: int) =
-    if (intelRd (reg * 1<regoff>)) &&& (mdBit (2 * idx + 1)) = 0 then 1
+    let cur = intelRd (reg * 1<regoff>)
+    if cur = -1 then 0
+    elif cur &&& (mdBit (2 * idx + 1)) = 0 then 1
     else
     mdRmw reg (mdBit (2 * idx + 1)) 0
     mdWait reg (mdBit (2 * idx)) 0 1000

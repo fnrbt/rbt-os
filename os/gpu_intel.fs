@@ -1686,6 +1686,11 @@ let intelPanelPowerOff () =
 let intelBacklightLayout () =
     IntelScanout.backlightLayoutOf gpuPciDid intelDisplayVer (intelPchIsCnp = 1)
 
+let intelResolveBlc () =
+    if vbtBlcType = 2 || vbtBlcType < 0 then
+        IntelScanout.normalizeBacklightController gpuPciDid intelDisplayVer (intelPchIsCnp = 1) vbtBlcController
+    else -1
+
 let intelLogBacklight (what: string) =
     let duty =
         if intelBacklightLayout () = IntelScanout.blcLayoutSptPch then
@@ -1733,19 +1738,21 @@ let intelBacklightOn () =
                 intelBlcFreq <- freq
                 intelWr ((regBlcFreq 0) * 1<regoff>) (IntelScanout.sptBacklightCtl2Val freq freq)
                 intelBlcPct <- 100
-                let pol = if vbtBlcActiveLow = 1 then blcPolarity else 0
-                intelWr ((regBlcCtl 0) * 1<regoff>) pol
-                intelWr ((regBlcCtl 0) * 1<regoff>) (pol ||| blcPwmEnable)
+                let activeLow = IntelScanout.resolveBacklightActiveLow vbtBlcType vbtBlcActiveLow ctl0
+                intelWr ((regBlcCtl 0) * 1<regoff>) (IntelScanout.backlightCtlVal activeLow false)
+                intelWr ((regBlcCtl 0) * 1<regoff>) (IntelScanout.backlightCtlVal activeLow true)
                 intelLogBacklight " enabled (SPT)"
     else
-        intelBlcFreq <- IntelScanout.backlightPwmPeriod (intelBacklightRawclkHz ()) vbtBlcHz
-        intelWr ((regBlcFreq c) * 1<regoff>) intelBlcFreq
-        intelWr ((regBlcDuty c) * 1<regoff>) intelBlcFreq
-        intelBlcPct <- 100
-        let pol = if vbtBlcActiveLow = 1 then blcPolarity else 0
-        intelWr ((regBlcCtl c) * 1<regoff>) pol
-        intelWr ((regBlcCtl c) * 1<regoff>) (pol ||| blcPwmEnable)
-        intelLogBacklight " enabled"
+        let ctl0 = intelRd ((regBlcCtl c) * 1<regoff>)
+        if ctl0 <> -1 then
+            intelBlcFreq <- IntelScanout.backlightPwmPeriod (intelBacklightRawclkHz ()) vbtBlcHz
+            intelWr ((regBlcFreq c) * 1<regoff>) intelBlcFreq
+            intelWr ((regBlcDuty c) * 1<regoff>) intelBlcFreq
+            intelBlcPct <- 100
+            let activeLow = IntelScanout.resolveBacklightActiveLow vbtBlcType vbtBlcActiveLow ctl0
+            intelWr ((regBlcCtl c) * 1<regoff>) (IntelScanout.backlightCtlVal activeLow false)
+            intelWr ((regBlcCtl c) * 1<regoff>) (IntelScanout.backlightCtlVal activeLow true)
+            intelLogBacklight " enabled"
 
 let intelBacklightInit () =
     let c = intelBlc
@@ -1778,7 +1785,7 @@ let intelPsrCheck () =
     else putS "[GPU-INTEL] PSR off\n"
 
 let intelPanelInit () =
-    intelBlc <- if vbtBlcType = 2 || vbtBlcType < 0 then vbtBlcController else -1
+    intelBlc <- intelResolveBlc ()
     if intelPanelIsOn () = 1 then
         intelPutHex "[GPU-INTEL] eDP panel on (kept): PP_STATUS=" (intelRd ((regPpStatus 0) * 1<regoff>))
         nl ()

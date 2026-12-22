@@ -1218,6 +1218,113 @@ let checkGen9Wave10 () =
         ok && (hdmiAudioCfgVal (1 <<< 28) 297000 48000 371250 &&& (1 <<< 28)) = 0
     layoutOk && sptOk && wellOk && maudOk && maudErrOk && regEncOk && mutOk
 
+// Wave 11: pwSkl PW_2 audio refcount/release hygiene, VBT Block 43 bounds &
+// BDB >= 191 controller/polarity helpers, backlight controller normalization
+// (SPT/KBP/CNP+ vs BXT/GLK/Gen11+), and DP audio link-rate / Maud/Naud helpers.
+let checkGen9Wave11 () =
+    // 1. HDA power refcounting (adGetPower / adPutPower / disconnect).
+    let refOk =
+        audioPowerRefNext 0 1 = 1 &&
+        audioPowerRefNext 1 1 = 2 &&
+        audioPowerRefNext 2 -1 = 1 &&
+        audioPowerRefNext 1 -1 = 0 &&
+        audioPowerRefNext 0 -1 = 0 &&       // spurious putPower clamps at 0
+        audioPowerRefNext 3 0 = 0 &&        // disconnect resets to 0
+        audioPowerRefNext 0 0 = 0
+    // 2. pwSkl PW_2 release policy & HSW_PWR_WELL_CTL2 disable value (with -1 MMIO guard).
+    let relOk =
+        audioShouldReleaseWell 3 true 0 0 false &&
+        not (audioShouldReleaseWell 3 false 0 0 false) && // did not own PW_2
+        not (audioShouldReleaseWell 3 true 1 0 false) &&  // HDA still holds ref
+        not (audioShouldReleaseWell 3 true 0 1 false) &&  // audio slot still active
+        not (audioShouldReleaseWell 3 true 0 0 true) &&   // pipe B or C active
+        not (audioShouldReleaseWell 1 true 0 0 false) &&  // non-pwSkl (pwTgl)
+        not (audioShouldReleaseWell 2 true 0 0 false) &&  // non-pwSkl (pwXelpd)
+        audioWellDisableVal -1 3 = -1 &&                  // unreadable MMIO
+        audioWellDisableVal 0x00000001 3 = -1 &&          // PW_2 req bit (3) already clear
+        audioWellDisableVal 0x0000000D 3 = 0x00000005 &&  // clears PW_2 req bit (3), keeps PW_1 & state
+        audioWellDisableVal 0x00000031 1 = 0x00000011     // pwTgl: clears PW_3 req bit (5)
+    // 3. Backlight controller normalization (SPT/KBP/CNP/CNL = 1 ctl; BXT/GLK/ICP+ = 2 ctls).
+    let ctlOk =
+        backlightControllerCount 0x1916 9 false = 1 &&    // SKL-U + SPT
+        backlightControllerCount 0x5916 9 false = 1 &&    // KBL-U + SPT/KBP
+        backlightControllerCount 0x3E9B 9 true = 1 &&     // CFL-H + CNP
+        backlightControllerCount 0x9B41 9 true = 1 &&     // CML-U + CMP
+        backlightControllerCount 0x5A50 10 false = 1 &&   // CNL
+        backlightControllerCount 0x0A84 9 false = 2 &&    // BXT
+        backlightControllerCount 0x3184 9 false = 2 &&    // GLK
+        backlightControllerCount 0x8A52 11 false = 2 &&   // ICL
+        backlightControllerCount 0x9A49 12 false = 2 &&   // TGL
+        backlightControllerCount 0x46A6 13 false = 2 &&   // ADL-P
+        normalizeBacklightController 0x5916 9 false 0 = 0 &&
+        normalizeBacklightController 0x5916 9 false 1 = 0 &&
+        normalizeBacklightController 0x5916 9 false 15 = 0 &&
+        normalizeBacklightController 0x5916 9 false -1 = 0 &&
+        normalizeBacklightController 0x3E9B 9 true 1 = 0 &&
+        normalizeBacklightController 0x3184 9 false 1 = 1 &&
+        normalizeBacklightController 0x3184 9 false 2 = 0 &&
+        normalizeBacklightController 0x9A49 12 false 1 = 1 &&
+        normalizeBacklightController 0x9A49 12 false 3 = 0
+    // 4. Active-low polarity resolution & BLC_PWM_CTL encoding.
+    let polOk =
+        resolveBacklightActiveLow 2 1 0 = true &&
+        resolveBacklightActiveLow 2 0 (1 <<< 29) = false &&
+        resolveBacklightActiveLow -1 0 (1 <<< 29) = true &&   // no VBT: preserve HW active-low
+        resolveBacklightActiveLow -1 0 0 = false &&           // no VBT: preserve HW active-high
+        resolveBacklightActiveLow -1 1 -1 = false &&          // unreadable HW, no VBT
+        backlightCtlVal true false = (1 <<< 29) &&
+        backlightCtlVal true true = ((1 <<< 31) ||| (1 <<< 29)) &&
+        backlightCtlVal false false = 0 &&
+        backlightCtlVal false true = (1 <<< 31)
+    // 5. VBT Block 43 bounds checking & BDB >= 191 control method decode.
+    let struct (eType, eActLow, eHz) = vbtDecodeBlcEntry 0x06 200
+    let struct (eTypeHi, eActLowHi, eHzHi) = vbtDecodeBlcEntry 0x02 0x12345
+    let struct (mType, mCtl) = vbtDecodeBlcControl 0x12
+    let vbtOk =
+        vbtValidPanelType 0 &&
+        vbtValidPanelType 15 &&
+        not (vbtValidPanelType -1) &&
+        not (vbtValidPanelType 16) &&
+        not (vbtValidPanelType 255) &&
+        vbtBlcEntryOffset 97 6 0 = 1 &&
+        vbtBlcEntryOffset 97 6 15 = 91 &&
+        vbtBlcEntryOffset 97 6 16 = -1 &&
+        vbtBlcEntryOffset 96 6 15 = -1 &&                 // block too short for 16 entries
+        vbtBlcEntryOffset 97 2 0 = -1 &&                  // entry_size < 3
+        vbtBlcControlOffset 190 129 6 0 = -1 &&           // BDB < 191 has no backlight_control
+        vbtBlcControlOffset 191 129 6 0 = 113 &&          // 1 + 96 + 16 + 0
+        vbtBlcControlOffset 191 129 6 15 = 128 &&
+        vbtBlcControlOffset 191 128 6 15 = -1 &&          // truncated control array
+        eType = 2 && eActLow = 1 && eHz = 200 &&
+        eTypeHi = 2 && eActLowHi = 0 && eHzHi = 0x2345 &&
+        mType = 2 && mCtl = 1 && vbtDecodeBlcController 0x32 = 3
+    // 6. DP link-rate validity & read-only/opt-in Maud/Naud register encoding.
+    let dpLinkOk =
+        isValidDpAudioLinkRate 162000 &&
+        isValidDpAudioLinkRate 216000 &&
+        isValidDpAudioLinkRate 243000 &&
+        isValidDpAudioLinkRate 270000 &&
+        isValidDpAudioLinkRate 324000 &&
+        isValidDpAudioLinkRate 432000 &&
+        isValidDpAudioLinkRate 540000 &&
+        isValidDpAudioLinkRate 810000 &&
+        not (isValidDpAudioLinkRate 0) &&
+        not (isValidDpAudioLinkRate 148500) &&
+        not (isValidDpAudioLinkRate 297000)
+    let struct (hwCfg, hwM, hwMaud, hwNaud) = dpAudioRegVals (1 <<< 30) 0x12345 48000 270000 false
+    let struct (swCfg, swM, swMaud, swNaud) = dpAudioRegVals (1 <<< 30) 0 48000 270000 true
+    let struct (fbCfg, fbM, fbMaud, fbNaud) = dpAudioRegVals (1 <<< 30) 0x12345 0 270000 true
+    let struct (fb2Cfg, fb2M, fb2Maud, fb2Naud) = dpAudioRegVals (1 <<< 30) 0x12345 48000 0 true
+    let dpAudioOk =
+        hwCfg = ((1 <<< 30) ||| (1 <<< 29)) &&
+        hwM = (1 <<< 21) && hwMaud = 0 && hwNaud = 0 &&
+        swNaud = dpAudioNaudDefault && swMaud = 2983 &&
+        swCfg = dpAudioCfgValWithNaud (1 <<< 30) dpAudioNaudDefault &&
+        swM = dpAudioMCtsValWithMaud 0 2983 &&
+        fbCfg = hwCfg && fbM = hwM && fbMaud = 0 && fbNaud = 0 &&
+        fb2Cfg = hwCfg && fb2M = hwM && fb2Maud = 0 && fb2Naud = 0
+    refOk && relOk && ctlOk && polOk && vbtOk && dpLinkOk && dpAudioOk
+
 let main () =
     let bank = Array.zeroCreate<int> (0xC8000 / 4)
     let clear () =
@@ -1269,4 +1376,5 @@ let main () =
     if result = 42 && not (checkGen9Wave8 bank) then result <- 460
     if result = 42 && not (checkGen9Wave9 ()) then result <- 470
     if result = 42 && not (checkGen9Wave10 ()) then result <- 480
+    if result = 42 && not (checkGen9Wave11 ()) then result <- 490
     result

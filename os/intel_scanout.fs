@@ -964,6 +964,54 @@ let sptBacklightCtl2Val period duty =
     let d = if duty < 0 then 0 elif duty > p then p else duty
     (p <<< 16) ||| d
 
+// Valid backlight controller count (Linux v7.0 intel_backlight.c):
+//   SPT/KBP/CMP-V (blcLayoutSptPch): 1 controller (0 only)
+//   CNP/CMP (DisplayVer 9, isCnpPch) and CNL (DisplayVer 10): 1 controller (0 only)
+//   BXT/GLK (isGen9LpDid) and DisplayVer >= 11 (ICP+): 2 controllers (0 or 1)
+// Invalid VBT controller indices fall back to 0 (matching cnp_setup_backlight).
+let backlightControllerCount did displayVer isCnpPch =
+    if displayVer >= 11 || isGen9LpDid did then 2
+    else 1
+
+let normalizeBacklightController did displayVer isCnpPch rawCtl =
+    let n = backlightControllerCount did displayVer isCnpPch
+    if rawCtl >= 0 && rawCtl < n then rawCtl else 0
+
+// Resolve active-low PWM polarity: use VBT active_low_pwm when Block 43 is
+// present (vbtBlcType >= 0); otherwise preserve the current hardware
+// polarity bit (bit 29) when readable.
+let resolveBacklightActiveLow vbtBlcType vbtActiveLow curCtl =
+    if vbtBlcType >= 0 then vbtActiveLow = 1
+    elif curCtl <> -1 then (curCtl &&& (1 <<< 29)) <> 0
+    else false
+
+let backlightCtlVal activeLow enable =
+    (if activeLow then 1 <<< 29 else 0) ||| (if enable then 1 <<< 31 else 0)
+
+// VBT Block 43 (LFP backlight data) bounds & field decode helpers
+// (Linux v7.0 intel_vbt_defs.h / intel_bios.c parse_lfp_backlight).
+let vbtValidPanelType panelType = panelType >= 0 && panelType < 16
+
+let vbtBlcEntryOffset blockSize entrySize panelType =
+    if vbtValidPanelType panelType && entrySize >= 3 && blockSize >= 1 + 16 * entrySize then
+        let off = 1 + panelType * entrySize
+        if off + 3 <= blockSize then off else -1
+    else -1
+
+let vbtBlcControlOffset bdbVersion blockSize entrySize panelType =
+    if bdbVersion >= 191 && vbtValidPanelType panelType && entrySize >= 3 then
+        let off = 1 + 16 * entrySize + 16 + panelType
+        if off < blockSize then off else -1
+    else -1
+
+let vbtDecodeBlcEntry byte0 pwmFreqHz =
+    struct (byte0 &&& 3, (byte0 >>> 2) &&& 1, pwmFreqHz &&& 0xFFFF)
+
+let vbtDecodeBlcControl byteCtl =
+    struct (byteCtl &&& 0xF, (byteCtl >>> 4) &&& 0xF)
+
+let vbtDecodeBlcController byteCtl = (byteCtl >>> 4) &&& 0xF
+
 // MBUS_ABOX*, BW_BUDDY*, and GEN11_CHICKEN_DCPR_2 exist only on ICL+ (DisplayVer >= 11).
 let hasMbusInit displayVer = displayVer >= 11
 
@@ -1022,6 +1070,31 @@ let audioWellReady pwrCtl2 powerWells =
     if pwrCtl2 = -1 then false
     elif powerWells = 3 then audioWellIsOn pwrCtl2 powerWells
     else true
+
+// Reference-counted HDA display audio power step:
+//   delta > 0: adGetPower (+1), delta < 0: adPutPower (-1, clamped >= 0),
+//   delta = 0: endpoint disconnect reset (0).
+let audioPowerRefNext curRefs delta =
+    if delta = 0 then 0
+    elif delta > 0 then curRefs + 1
+    elif curRefs > 0 then curRefs - 1
+    else 0
+
+// Whether PW_2 on pwSkl (3, Gen9) should be released by DisplayAudio.
+// Release only when DisplayAudio turned PW_2 on (wellOwned), no HDA
+// component ref remains (powerRefs <= 0), no active audio slot remains
+// (activeSlots <= 0), and neither pipe B nor pipe C is active.
+let audioShouldReleaseWell powerWells wellOwned powerRefs activeSlots pipesBCActive =
+    powerWells = 3 && wellOwned && powerRefs <= 0 && activeSlots <= 0 && not pipesBCActive
+
+// Compute next HSW_PWR_WELL_CTL2 value to release the audio power well's
+// request bit, or -1 if MMIO is unreadable (-1) or the request bit is clear.
+let audioWellDisableVal pwrCtl2 powerWells =
+    if pwrCtl2 = -1 then -1
+    else
+        let reqBit = 1 <<< (2 * audioPowerWellIdx powerWells + 1)
+        if (pwrCtl2 &&& reqBit) = 0 then -1
+        else pwrCtl2 &&& ~~~reqBit
 
 // On Gen9..11, AUD_FREQ_CNTRL lives in the audio power well (PW_2 on SKL/KBL/CFL/CML,
 // PW_3 on TGL). Only capture BIOS AUD_FREQ_CNTRL while that well is powered and readable.
@@ -1146,6 +1219,30 @@ let dpAudioMCtsValWithMaud curMCts maud =
     if maud > 0 && maud <= 0xFFFFF then
         (dpAudioMCtsVal curMCts) ||| (1 <<< 20) ||| maud
     else dpAudioMCtsVal curMCts
+
+// Check whether a DP link symbol clock (kHz) matches a standard 8b/10b DP rate
+// (RBR/HBR/HBR2/HBR3) or eDP intermediate rate (216/243/324/432 MHz).
+let isValidDpAudioLinkRate linkRateKHz =
+    match linkRateKHz with
+    | 162000 | 216000 | 243000 | 270000 | 324000 | 432000 | 540000 | 810000 -> true
+    | _ -> false
+
+// Read-only / opt-in DP audio Maud/Naud encoding helper.
+// Returns (cfgVal, mCtsVal, maud, naud).
+// When useSwMaud = false (default), preserves hardware Maud/Naud mode with
+// (dpAudioCfgVal curCfg, dpAudioMCtsVal curMCts, 0, 0).
+// When useSwMaud = true and audioRateHz + linkRateKHz yield a valid 20-bit Maud,
+// encodes software Maud/Naud; otherwise falls back to hardware Maud/Naud mode.
+let dpAudioRegVals curCfg curMCts audioRateHz linkRateKHz useSwMaud =
+    if not useSwMaud then
+        struct (dpAudioCfgVal curCfg, dpAudioMCtsVal curMCts, 0, 0)
+    else
+        let naud = dpAudioNaudDefault
+        let maud = dpAudioMaud audioRateHz linkRateKHz naud
+        if maud > 0 then
+            struct (dpAudioCfgValWithNaud curCfg naud, dpAudioMCtsValWithMaud curMCts maud, maud, naud)
+        else
+            struct (dpAudioCfgVal curCfg, dpAudioMCtsVal curMCts, 0, 0)
 
 // Encode AUD_CONFIG on codec disable: preserve HDMI (0) vs DP (1) index bit,
 // program N/Naud = 0 with N_PROG_ENABLE = 1 to halt audio timestamp generation.

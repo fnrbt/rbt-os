@@ -415,6 +415,18 @@ let mdDpMn (s: int) (p: int) =
     // MSA MISC: synchronous clock, 8 bpc, CEA limited range flag
     intelWr ((mdTrReg s p 0x60410) * 1<regoff>) (0x21 ||| (if moLimited.[s] = 1 then 8 else 0))
 
+// Read-only check verifying DisplayAudio's cached DP link rate matches the
+// trained link rate (moRate.[s]) and yields a valid Maud/Naud pair.
+// Returns 1 when matched/valid (or not an active DP audio slot), 0 on mismatch.
+let mdDpAudioLinkCheck (audio: DisplayAudio) (s: int) (p: int) =
+    if p >= 0 && p < 4 && moIsDp s = 1 && audio.Slots.[p] = s then
+        let struct (cachedRate, audioRate, maud, _) = mdAudioDpMaudCheck audio p
+        let liveRate = moRate.[s]
+        if cachedRate = liveRate && IntelScanout.isValidDpAudioLinkRate liveRate
+           && (audioRate <= 0 || maud > 0) then 1
+        else 0
+    else 1
+
 // ----------------------------------------------------------------------------
 // Clocks for a slot: PLL, DPCLKA mux, DDI IO well, TRANS_CLK_SEL.
 // ----------------------------------------------------------------------------
@@ -692,7 +704,7 @@ let mdEdpPanelOn () =
     ()
 
 let mdEdpBacklight () =
-    intelBlc <- if vbtBlcType = 2 || vbtBlcType < 0 then vbtBlcController else -1
+    intelBlc <- intelResolveBlc ()
     if intelBlc >= 0 then intelBacklightOn ()
     let onReg = intelRd ((regPpOnDelays 0) * 1<regoff>)
     let ticks = onReg &&& 0x1FFF
