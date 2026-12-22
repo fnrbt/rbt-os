@@ -779,6 +779,23 @@ type AccessPoint(medium: Medium, uplink: IUplink, spec0: ApSpec) as this =
             sendSoon (Array.append hdr (Mgmt.reason reason)) (mgmtRate ())
             if not sta.Mfp then clock.Schedule(clock.NowNs() + 100_000L, fun () -> stas.Remove(staKey sta.Mac) |> ignore) |> ignore
 
+    /// Unprotected disassociation even under MFP (an attacker's frame, in effect):
+    /// a PMF STA must drop it and keep the association; a non-MFP STA is moved back
+    /// to authenticated state (state 1) with its keys cleared. Returns the number
+    /// of associated STAs addressed.
+    member _.DisassocUnprotected(reason: int) : int =
+        let targets = stas.Values |> Seq.filter (fun s -> s.State >= 2) |> List.ofSeq
+        for sta in targets do
+            let hdr = Mgmt.header Fc.DISASSOC sta.Mac spec.Bssid spec.Bssid (nextSeq ())
+            log 0 ($"fault-inject: unprotected disassoc reason={reason} to {Mac.str sta.Mac} (pmf={sta.Mfp})")
+            sendSoon (Array.append hdr (Mgmt.reason reason)) (mgmtRate ())
+            if not sta.Mfp then
+                clock.Schedule(clock.NowNs() + 100_000L, fun () ->
+                    if sta.State >= 2 then
+                        sta.State <- 1; sta.Tk <- null; sta.HsStep <- 0
+                        if not (isNull sta.HsTimer) then sta.HsTimer.Dispose()) |> ignore
+        targets.Length
+
     /// Transmit a valid BIP-CMAC-128 protected broadcast deauthentication frame
     /// using the current IGTK and a fresh IPN (ipn + 1). Advances the AP's IPN
     /// when at least one associated PMF STA is addressed so a subsequent
