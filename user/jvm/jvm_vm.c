@@ -2248,6 +2248,70 @@ static uint16_t ascii_fold_lower(uint16_t ch) {
     return ch;
 }
 
+static uint16_t ascii_fold_upper(uint16_t ch) {
+    if (ch >= (uint16_t)'a' && ch <= (uint16_t)'z') {
+        return (uint16_t)(ch - 0x20U);
+    }
+    return ch;
+}
+
+static int char_is_digit(uint16_t ch) {
+    return (ch >= (uint16_t)'0' && ch <= (uint16_t)'9') ? 1 : 0;
+}
+
+static int char_is_upper_case(uint16_t ch) {
+    return (ch >= (uint16_t)'A' && ch <= (uint16_t)'Z') ? 1 : 0;
+}
+
+static int char_is_lower_case(uint16_t ch) {
+    return (ch >= (uint16_t)'a' && ch <= (uint16_t)'z') ? 1 : 0;
+}
+
+static int char_is_letter(uint16_t ch) {
+    return (char_is_upper_case(ch) || char_is_lower_case(ch)) ? 1 : 0;
+}
+
+/* Java SE Character.isWhitespace(char) BMP rules (excludes NBSP 0x00A0, 0x2007, 0x202F). */
+static int char_is_whitespace(uint16_t ch) {
+    if ((ch >= 0x0009U && ch <= 0x000DU) ||
+        (ch >= 0x001CU && ch <= 0x0020U) ||
+        ch == 0x1680U ||
+        (ch >= 0x2000U && ch <= 0x2006U) ||
+        (ch >= 0x2008U && ch <= 0x200AU) ||
+        ch == 0x2028U || ch == 0x2029U ||
+        ch == 0x205FU || ch == 0x3000U) {
+        return 1;
+    }
+    return 0;
+}
+
+static int32_t char_digit(uint16_t ch, int32_t radix) {
+    int32_t val;
+    if (radix < 2 || radix > 36) {
+        return -1;
+    }
+    if (ch >= (uint16_t)'0' && ch <= (uint16_t)'9') {
+        val = (int32_t)(ch - (uint16_t)'0');
+    } else if (ch >= (uint16_t)'A' && ch <= (uint16_t)'Z') {
+        val = (int32_t)(ch - (uint16_t)'A') + 10;
+    } else if (ch >= (uint16_t)'a' && ch <= (uint16_t)'z') {
+        val = (int32_t)(ch - (uint16_t)'a') + 10;
+    } else {
+        return -1;
+    }
+    return (val < radix) ? val : -1;
+}
+
+static uint16_t char_for_digit(int32_t digit, int32_t radix) {
+    if (digit < 0 || digit >= radix || radix < 2 || radix > 36) {
+        return 0U;
+    }
+    if (digit < 10) {
+        return (uint16_t)((uint32_t)'0' + (uint32_t)digit);
+    }
+    return (uint16_t)((uint32_t)'a' + (uint32_t)(digit - 10));
+}
+
 static int mutf8_equals_ignore_case(
     const uint8_t *a,
     uint32_t a_len,
@@ -4576,7 +4640,7 @@ static int try_invoke_builtin_virtual(
     return 0;
 }
 
-/* Dispatch built-in java/util/Arrays, java/lang/Integer, java/lang/Long, and java/lang/String static helpers.
+/* Dispatch built-in java/util/Arrays, java/lang/Character, java/lang/Integer, java/lang/Long, and java/lang/String static helpers.
  * Returns 1 if handled (with *out_rc set), 0 otherwise.
  */
 typedef enum {
@@ -5105,6 +5169,83 @@ static int try_invoke_builtin_static(
                 }
             }
             *out_rc = JVM_OK;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (jvm_slice_eq_cstr(cn, cnl, "java/lang/Character")) {
+        if (jvm_slice_eq_cstr(md, mdl, "(C)Z") || jvm_slice_eq_cstr(md, mdl, "(C)C")) {
+            int is_bool = (md[mdl - 1U] == 'Z');
+            int kind = 0;
+            if (is_bool) {
+                if (jvm_slice_eq_cstr(mn, mnl, "isDigit")) {
+                    kind = 1;
+                } else if (jvm_slice_eq_cstr(mn, mnl, "isLetter")) {
+                    kind = 2;
+                } else if (jvm_slice_eq_cstr(mn, mnl, "isLetterOrDigit")) {
+                    kind = 3;
+                } else if (jvm_slice_eq_cstr(mn, mnl, "isWhitespace")) {
+                    kind = 4;
+                } else if (jvm_slice_eq_cstr(mn, mnl, "isUpperCase")) {
+                    kind = 5;
+                } else if (jvm_slice_eq_cstr(mn, mnl, "isLowerCase")) {
+                    kind = 6;
+                }
+            } else {
+                if (jvm_slice_eq_cstr(mn, mnl, "toUpperCase")) {
+                    kind = 7;
+                } else if (jvm_slice_eq_cstr(mn, mnl, "toLowerCase")) {
+                    kind = 8;
+                }
+            }
+            if (kind == 0) {
+                return 0;
+            }
+            jvm_val_t ch_v;
+            jvm_status_t rc = frame_pop(fr, &ch_v);
+            if (rc != JVM_OK) {
+                *out_rc = rc;
+                return 1;
+            }
+            if (ch_v.kind != JVM_VAL_INT) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            uint16_t ch = (uint16_t)((uint32_t)ch_v.v.i & 0xFFFFU);
+            int32_t res = 0;
+            switch (kind) {
+            case 1: res = char_is_digit(ch); break;
+            case 2: res = char_is_letter(ch); break;
+            case 3: res = (char_is_letter(ch) || char_is_digit(ch)) ? 1 : 0; break;
+            case 4: res = char_is_whitespace(ch); break;
+            case 5: res = char_is_upper_case(ch); break;
+            case 6: res = char_is_lower_case(ch); break;
+            case 7: res = (int32_t)ascii_fold_upper(ch); break;
+            default: res = (int32_t)ascii_fold_lower(ch); break;
+            }
+            *out_rc = frame_push(fr, val_int(res));
+            return 1;
+        }
+        int is_digit = jvm_slice_eq_cstr(mn, mnl, "digit") &&
+                       jvm_slice_eq_cstr(md, mdl, "(CI)I");
+        int is_for_digit = jvm_slice_eq_cstr(mn, mnl, "forDigit") &&
+                           jvm_slice_eq_cstr(md, mdl, "(II)C");
+        if (is_digit || is_for_digit) {
+            jvm_val_t radix_v, first_v;
+            jvm_status_t rc = frame_pop(fr, &radix_v);
+            if (rc != JVM_OK || (rc = frame_pop(fr, &first_v)) != JVM_OK) {
+                *out_rc = rc;
+                return 1;
+            }
+            if (first_v.kind != JVM_VAL_INT || radix_v.kind != JVM_VAL_INT) {
+                *out_rc = JVM_ERR_VERIFY;
+                return 1;
+            }
+            int32_t res = is_digit
+                ? char_digit((uint16_t)((uint32_t)first_v.v.i & 0xFFFFU), radix_v.v.i)
+                : (int32_t)char_for_digit(first_v.v.i, radix_v.v.i);
+            *out_rc = frame_push(fr, val_int(res));
             return 1;
         }
         return 0;

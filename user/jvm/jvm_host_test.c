@@ -2455,6 +2455,48 @@ int main(void) {
         }
     }
 
+    /* Wave 22: java/lang/Character classification, case conversion, and radix digit helpers. */
+    {
+        static jvm_class_t c_w22, c_w22_bad;
+        CHECK(load_class(&vm, &c_w22, g_class_Wave22Test, sizeof(g_class_Wave22Test)) == 0,
+              "load Wave22Test");
+        CHECK(load_class(&vm, &c_w22_bad, g_class_Wave22BadOps, sizeof(g_class_Wave22BadOps)) == 0,
+              "load Wave22BadOps");
+
+        rc = jvm_vm_invoke_static(&vm, "Wave22Test", "charClassTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave22Test.charClassTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave22Test", "charCaseTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave22Test.charCaseTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave22Test", "charDigitTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave22Test.charDigitTest() == 1");
+        rc = jvm_vm_invoke_static(&vm, "Wave22Test", "charRoundTripTest", "()I", NULL, 0, &ret);
+        CHECK(rc == JVM_OK && ret.kind == JVM_VAL_INT && ret.v.i == 1,
+              "Wave22Test.charRoundTripTest() == 1");
+
+        static const struct {
+            const char *name;
+            jvm_status_t want;
+        } w22_bad_ops[] = {
+            { "isDigitWithObj",    JVM_ERR_VERIFY },
+            { "isDigitWithLong",   JVM_ERR_VERIFY },
+            { "toUpperWithObj",    JVM_ERR_VERIFY },
+            { "digitWithObjRadix", JVM_ERR_VERIFY },
+            { "digitWithObjChar",  JVM_ERR_VERIFY },
+            { "forDigitWithLong",  JVM_ERR_VERIFY },
+            { "unknownCharMethod", JVM_ERR_NOT_FOUND },
+        };
+        for (size_t i = 0; i < sizeof(w22_bad_ops) / sizeof(w22_bad_ops[0]); i++) {
+            char msg[128];
+            rc = jvm_vm_invoke_static(&vm, "Wave22BadOps", w22_bad_ops[i].name, "()V", NULL, 0, NULL);
+            snprintf(msg, sizeof(msg), "Wave22BadOps.%s rejected with %d",
+                     w22_bad_ops[i].name, (int)w22_bad_ops[i].want);
+            CHECK(rc == w22_bad_ops[i].want, msg);
+        }
+    }
+
     (void)jvm_vm_gc(&vm);
 
     free(arena_buf);

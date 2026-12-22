@@ -8825,6 +8825,196 @@ def build_wave21_malformed_ops() -> bytes:
     return cb.build()
 
 
+def build_wave22_test() -> bytes:
+    """Wave 22: java/lang/Character classification, case conversion, and radix digit helpers."""
+    cb = ClassBuilder("Wave22Test")
+
+    # 1. charClassTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    # isDigit
+    for ch, exp in [
+        (ord("0"), 1), (ord("9"), 1), (ord("/"), 0), (ord(":"), 0),
+        (ord("a"), 0), (0, 0), (0x00B2, 0), (0x10030, 1),
+    ]:
+        c.ldc_int(ch).invokestatic("java/lang/Character", "isDigit", "(C)Z")
+        c.branch(OP_IFEQ if exp else OP_IFNE, "f22_1")
+    # isLetter
+    for ch, exp in [
+        (ord("A"), 1), (ord("Z"), 1), (ord("a"), 1), (ord("z"), 1),
+        (ord("@"), 0), (ord("["), 0), (ord("`"), 0), (ord("{"), 0),
+        (ord("0"), 0), (0x00E9, 0), (0x10041, 1),
+    ]:
+        c.ldc_int(ch).invokestatic("java/lang/Character", "isLetter", "(C)Z")
+        c.branch(OP_IFEQ if exp else OP_IFNE, "f22_1")
+    # isLetterOrDigit
+    for ch, exp in [
+        (ord("0"), 1), (ord("9"), 1), (ord("A"), 1), (ord("Z"), 1),
+        (ord("a"), 1), (ord("z"), 1), (ord("_"), 0), (ord(" "), 0),
+        (ord("-"), 0), (0x00E9, 0), (0x1007A, 1),
+    ]:
+        c.ldc_int(ch).invokestatic("java/lang/Character", "isLetterOrDigit", "(C)Z")
+        c.branch(OP_IFEQ if exp else OP_IFNE, "f22_1")
+    # isUpperCase / isLowerCase
+    for ch, exp in [
+        (ord("A"), 1), (ord("Z"), 1), (ord("a"), 0), (ord("0"), 0),
+        (ord("@"), 0), (ord("["), 0), (0x00C9, 0), (0x1005A, 1),
+    ]:
+        c.ldc_int(ch).invokestatic("java/lang/Character", "isUpperCase", "(C)Z")
+        c.branch(OP_IFEQ if exp else OP_IFNE, "f22_1")
+    for ch, exp in [
+        (ord("a"), 1), (ord("z"), 1), (ord("A"), 0), (ord("9"), 0),
+        (ord("`"), 0), (ord("{"), 0), (0x00E9, 0), (0x10061, 1),
+    ]:
+        c.ldc_int(ch).invokestatic("java/lang/Character", "isLowerCase", "(C)Z")
+        c.branch(OP_IFEQ if exp else OP_IFNE, "f22_1")
+    # isWhitespace (Java SE BMP rules: excludes NBSP 0x00A0, 0x2007, 0x202F)
+    for ch, exp in [
+        (0x0009, 1), (0x000A, 1), (0x000B, 1), (0x000C, 1), (0x000D, 1),
+        (0x001C, 1), (0x001D, 1), (0x001E, 1), (0x001F, 1), (0x0020, 1),
+        (0x1680, 1), (0x2000, 1), (0x2006, 1), (0x2008, 1), (0x200A, 1),
+        (0x2028, 1), (0x2029, 1), (0x205F, 1), (0x3000, 1), (0x10020, 1),
+        (0x0000, 0), (0x0008, 0), (0x000E, 0), (0x001B, 0),
+        (0x00A0, 0), (0x2007, 0), (0x202F, 0), (ord("A"), 0),
+    ]:
+        c.ldc_int(ch).invokestatic("java/lang/Character", "isWhitespace", "(C)Z")
+        c.branch(OP_IFEQ if exp else OP_IFNE, "f22_1")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f22_1").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "charClassTest", "()I", 3, 0, c)
+
+    # 2. charCaseTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    for ch, exp in [
+        (ord("a"), ord("A")), (ord("z"), ord("Z")), (ord("A"), ord("A")),
+        (ord("0"), ord("0")), (ord("`"), ord("`")), (ord("{"), ord("{")),
+        (0x00E9, 0x00E9), (0, 0), (0x10061, ord("A")),
+    ]:
+        c.ldc_int(ch).invokestatic("java/lang/Character", "toUpperCase", "(C)C")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f22_2")
+    for ch, exp in [
+        (ord("A"), ord("a")), (ord("Z"), ord("z")), (ord("a"), ord("a")),
+        (ord("9"), ord("9")), (ord("@"), ord("@")), (ord("["), ord("[")),
+        (0x00C9, 0x00C9), (0, 0), (0x10041, ord("a")),
+    ]:
+        c.ldc_int(ch).invokestatic("java/lang/Character", "toLowerCase", "(C)C")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f22_2")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f22_2").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "charCaseTest", "()I", 3, 0, c)
+
+    # 3. charDigitTest()I -> 1 on success
+    c = CodeBuilder(cb)
+    for ch, radix, exp in [
+        (ord("0"), 10, 0), (ord("9"), 10, 9), (ord("a"), 10, -1),
+        (ord("a"), 16, 10), (ord("F"), 16, 15), (ord("g"), 16, -1),
+        (ord("z"), 36, 35), (ord("Z"), 36, 35), (ord("1"), 2, 1),
+        (ord("2"), 2, -1), (ord("0"), 1, -1), (ord("0"), 37, -1),
+        (ord("0"), 0, -1), (ord("0"), -10, -1), (ord("_"), 36, -1),
+        (0, 10, -1), (0xFF10, 10, -1), (0x10046, 16, 15),
+    ]:
+        c.ldc_int(ch).ldc_int(radix).invokestatic("java/lang/Character", "digit", "(CI)I")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f22_3")
+    for dig, radix, exp in [
+        (0, 10, ord("0")), (9, 10, ord("9")), (10, 10, 0), (-1, 10, 0),
+        (10, 16, ord("a")), (15, 16, ord("f")), (35, 36, ord("z")),
+        (36, 36, 0), (1, 2, ord("1")), (2, 2, 0),
+        (0, 1, 0), (0, 37, 0), (0, -2, 0),
+    ]:
+        c.ldc_int(dig).ldc_int(radix).invokestatic("java/lang/Character", "forDigit", "(II)C")
+        c.ldc_int(exp).branch(OP_IF_ICMPNE, "f22_3")
+    c.iconst(1).op(OP_IRETURN)
+    c.label("f22_3").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "charDigitTest", "()I", 3, 0, c)
+
+    # 4. charRoundTripTest()I -> verifies ASCII 0..127 invariants & radix 2..36 round-trip
+    c = CodeBuilder(cb)
+    c.iconst(0).op(OP_ISTORE_0)  # ch
+    c.label("rt_ch_loop")
+    c.op(OP_ILOAD_0).ldc_int(128).branch(OP_IF_ICMPGE, "rt_radix_start")
+    # isLetterOrDigit(ch) == (isLetter(ch) || isDigit(ch))
+    c.op(OP_ILOAD_0).invokestatic("java/lang/Character", "isLetterOrDigit", "(C)Z")
+    c.op(OP_ILOAD_0).invokestatic("java/lang/Character", "isLetter", "(C)Z")
+    c.op(OP_ILOAD_0).invokestatic("java/lang/Character", "isDigit", "(C)Z")
+    c.op(OP_IOR)
+    c.branch(OP_IF_ICMPNE, "f22_4")
+    # if isUpperCase(ch): toLowerCase(ch) is lower and toUpperCase(toLowerCase(ch)) == ch
+    c.op(OP_ILOAD_0).invokestatic("java/lang/Character", "isUpperCase", "(C)Z")
+    c.branch(OP_IFEQ, "rt_chk_lower")
+    c.op(OP_ILOAD_0).invokestatic("java/lang/Character", "toLowerCase", "(C)C").op(OP_ISTORE_1)
+    c.op(OP_ILOAD_1).invokestatic("java/lang/Character", "isLowerCase", "(C)Z").branch(OP_IFEQ, "f22_4")
+    c.op(OP_ILOAD_1).invokestatic("java/lang/Character", "toUpperCase", "(C)C")
+    c.op(OP_ILOAD_0).branch(OP_IF_ICMPNE, "f22_4")
+    c.label("rt_chk_lower")
+    # if isLowerCase(ch): toUpperCase(ch) is upper and toLowerCase(toUpperCase(ch)) == ch
+    c.op(OP_ILOAD_0).invokestatic("java/lang/Character", "isLowerCase", "(C)Z")
+    c.branch(OP_IFEQ, "rt_ch_next")
+    c.op(OP_ILOAD_0).invokestatic("java/lang/Character", "toUpperCase", "(C)C").op(OP_ISTORE_1)
+    c.op(OP_ILOAD_1).invokestatic("java/lang/Character", "isUpperCase", "(C)Z").branch(OP_IFEQ, "f22_4")
+    c.op(OP_ILOAD_1).invokestatic("java/lang/Character", "toLowerCase", "(C)C")
+    c.op(OP_ILOAD_0).branch(OP_IF_ICMPNE, "f22_4")
+    c.label("rt_ch_next")
+    c.iinc(0, 1).branch(OP_GOTO, "rt_ch_loop")
+
+    c.label("rt_radix_start")
+    c.iconst(2).op(OP_ISTORE_0)  # radix
+    c.label("rt_r_loop")
+    c.op(OP_ILOAD_0).ldc_int(36).branch(OP_IF_ICMPGT, "rt_ok")
+    c.iconst(0).op(OP_ISTORE_1)  # digit
+    c.label("rt_d_loop")
+    c.op(OP_ILOAD_1).op(OP_ILOAD_0).branch(OP_IF_ICMPGE, "rt_r_next")
+    c.op(OP_ILOAD_1).op(OP_ILOAD_0).invokestatic("java/lang/Character", "forDigit", "(II)C").op(OP_ISTORE_2)
+    c.op(OP_ILOAD_2).op(OP_ILOAD_0).invokestatic("java/lang/Character", "digit", "(CI)I")
+    c.op(OP_ILOAD_1).branch(OP_IF_ICMPNE, "f22_4")
+    # uppercase letter digit matches lowercase
+    c.op(OP_ILOAD_2).invokestatic("java/lang/Character", "toUpperCase", "(C)C")
+    c.op(OP_ILOAD_0).invokestatic("java/lang/Character", "digit", "(CI)I")
+    c.op(OP_ILOAD_1).branch(OP_IF_ICMPNE, "f22_4")
+    c.iinc(1, 1).branch(OP_GOTO, "rt_d_loop")
+    c.label("rt_r_next")
+    c.iinc(0, 1).branch(OP_GOTO, "rt_r_loop")
+
+    c.label("rt_ok").iconst(1).op(OP_IRETURN)
+    c.label("f22_4").iconst(0).op(OP_IRETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "charRoundTripTest", "()I", 4, 3, c)
+
+    return cb.build()
+
+
+def build_wave22_malformed_ops() -> bytes:
+    """Malformed operand checks for Wave 22 java/lang/Character natives."""
+    cb = ClassBuilder("Wave22BadOps")
+
+    c = CodeBuilder(cb)
+    c.ldc_str("0").invokestatic("java/lang/Character", "isDigit", "(C)Z").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "isDigitWithObj", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(ord("0")).invokestatic("java/lang/Character", "isDigit", "(C)Z").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "isDigitWithLong", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").invokestatic("java/lang/Character", "toUpperCase", "(C)C").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "toUpperWithObj", "()V", 2, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_int(ord("a")).ldc_str("16").invokestatic("java/lang/Character", "digit", "(CI)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "digitWithObjRadix", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_str("a").ldc_int(16).invokestatic("java/lang/Character", "digit", "(CI)I").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "digitWithObjChar", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_long(10).ldc_int(16).invokestatic("java/lang/Character", "forDigit", "(II)C").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "forDigitWithLong", "()V", 3, 0, c)
+
+    c = CodeBuilder(cb)
+    c.ldc_int(ord("a")).invokestatic("java/lang/Character", "unknownMethod", "(C)Z").op(OP_POP).op(OP_RETURN)
+    cb.add_method(ACC_PUBLIC | ACC_STATIC, "unknownCharMethod", "()V", 2, 0, c)
+
+    return cb.build()
+
+
 def build_malformed_fixtures() -> dict[str, bytes]:
     valid = build_base()
     # 1. Bad magic
@@ -9038,6 +9228,8 @@ def main() -> int:
         "Wave20BadOps": build_wave20_malformed_ops(),
         "Wave21Test": build_wave21_test(),
         "Wave21BadOps": build_wave21_malformed_ops(),
+        "Wave22Test": build_wave22_test(),
+        "Wave22BadOps": build_wave22_malformed_ops(),
         "CapLoadedDemo": build_cap_loaded_demo(),
         "EvilAmbient": build_evil_ambient_class(),
     }
