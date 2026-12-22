@@ -12701,6 +12701,582 @@ def build_w22_vfs_actors() -> bytes:
     return b.build()
 
 
+def build_w23_maps_keymerge() -> bytes:
+    """Wave 23: maps:{intersect/2, merge_with/3, intersect_with/3} and lists:{keymerge/3, ukeymerge/3}."""
+    b = BeamBuilder("w23_maps_keymerge")
+    A = b.A
+
+    # Compact labels (<= 240, under BEAM_MAX_LABELS=256)
+    b.export("main", 0, 2)
+    b.export("tail_intersect", 2, 20)
+    b.export("tail_merge_with", 3, 24)
+    b.export("tail_intersect_with", 3, 28)
+    b.export("tail_keymerge", 3, 32)
+    b.export("tail_ukeymerge", 3, 36)
+    b.export("grow_merge_with", 0, 40)
+    b.export("grow_keymerge", 0, 44)
+    b.export("preempt_main", 0, 48)
+    b.export("peer_worker", 1, 52)
+    b.export("badmap_intersect1", 0, 60)
+    b.export("badmap_intersect2", 0, 64)
+    b.export("badmap_merge_with1", 0, 68)
+    b.export("badmap_merge_with2", 0, 72)
+    b.export("badmap_intersect_with1", 0, 76)
+    b.export("badmap_intersect_with2", 0, 80)
+    b.export("badarg_merge_with_nonfun", 0, 84)
+    b.export("badarg_merge_with_badarity", 0, 88)
+    b.export("badarg_merge_with_nontail", 0, 92)
+    b.export("badarg_intersect_with_nonfun", 0, 96)
+    b.export("badarg_intersect_with_badarity", 0, 100)
+    b.export("badarg_intersect_with_nontail", 0, 104)
+    b.export("fun_crash_merge_with", 0, 108)
+    b.export("fun_crash_intersect_with", 0, 112)
+    b.export("badarg_keymerge_pos0", 0, 116)
+    b.export("badarg_keymerge_atompos", 0, 120)
+    b.export("badarg_keymerge_nontuple", 0, 124)
+    b.export("badarg_keymerge_short", 0, 128)
+    b.export("badarg_ukeymerge_nontuple", 0, 132)
+    b.export("unknown_maps_intersect3", 0, 136)
+    b.export("unknown_maps_merge_with2", 0, 140)
+    b.export("unknown_lists_keymerge2", 0, 144)
+    b.export("unknown_lists_ukeymerge2", 0, 148)
+    b.export("merge_with_syslimit", 0, 152)
+    b.export("burn", 1, 190)
+
+    # Literals (compact: well under BEAM_MAX_LIT_WORDS=128)
+    lit_empty = b.lit({})
+    lit_m1 = b.lit({AtomRef("a"): 1, AtomRef("b"): 2, AtomRef("c"): 3})
+    lit_m2 = b.lit({AtomRef("b"): 20, AtomRef("c"): 30, AtomRef("d"): 40})
+    lit_disjoint1 = b.lit({AtomRef("x"): 10, AtomRef("y"): 20})
+    lit_disjoint2 = b.lit({AtomRef("p"): 30, AtomRef("q"): 40})
+
+    # Keymerge literals
+    lit_km1 = b.lit([(1, AtomRef("a")), (3, AtomRef("b")), (5, AtomRef("c"))])
+    lit_km2 = b.lit([(2, AtomRef("x")), (3, AtomRef("y")), (6, AtomRef("z"))])
+    # Keypos=2 mixed arities and cross-type keys
+    lit_km_pos2_a = b.lit([(AtomRef("l1"), 1), (AtomRef("l1"), AtomRef("m"), AtomRef("extra"))])
+    lit_km_pos2_b = b.lit([(AtomRef("l2"), 2), (AtomRef("l2"), AtomRef("m"))])
+    lit_bad_nontup = b.lit([(1, AtomRef("a")), AtomRef("oops")])
+    lit_bad_short = b.lit([(1,)])
+    lit_grow_m1 = b.lit({i: i for i in range(1, 9)})
+    lit_grow_m2 = b.lit({i: i * 10 for i in range(1, 9)})
+
+    # Lambdas (FunT)
+    f_add_bias = b.fun_entry("f_add_bias", 3, 171, 1)  # env: Bias; V1 + V2 + Bias
+    f_sum_kv = b.fun_entry("f_sum_kv", 3, 173, 0)      # fun(_K, V1, V2) -> V1 + V2
+    f_crash3 = b.fun_entry("f_crash3", 3, 175, 0)      # fun(_, _, _) -> badmatch
+    f_id2 = b.fun_entry("f_id2", 2, 177, 0)            # fun(A, _B) -> A
+    f_grow3 = b.fun_entry("f_grow3", 3, 179, 0)        # burn heap + V1 + V2
+    f_preempt3 = b.fun_entry("f_preempt3", 3, 181, 1)  # env: Peer; send {k, K}, return V1 + V2
+    f_check_key = b.fun_entry("f_check_key", 3, 183, 0)  # fun(b, V1, V2) -> V1 + V2; (c, V1, V2) -> V1 + V2
+
+    # ------------------------------------------------------------------
+    # main/0 -> {ok, 2323}
+    # ------------------------------------------------------------------
+    b.label(1)
+    b.func_info("main", 0)
+    b.label(2)
+    b.allocate(2, 0)
+
+    # 1. maps:intersect/2: empty, disjoint, overlap (Map2 wins), immutability
+    b.move(lit_empty, X(0))
+    b.move(lit_m1, X(1))
+    b.call_ext(2, "maps", "intersect")
+    b.is_eq_exact(250, X(0), lit_empty)
+
+    b.move(lit_m1, X(0))
+    b.move(lit_empty, X(1))
+    b.call_ext(2, "maps", "intersect")
+    b.is_eq_exact(250, X(0), lit_empty)
+
+    b.move(lit_disjoint1, X(0))
+    b.move(lit_disjoint2, X(1))
+    b.call_ext(2, "maps", "intersect")
+    b.is_eq_exact(250, X(0), lit_empty)
+
+    b.move(lit_m1, X(0))
+    b.move(lit_m2, X(1))
+    b.call_ext(2, "maps", "intersect")
+    b.move(X(0), Y(0))
+    b.bif1(250, "erlang", "map_size", Y(0), X(1))
+    b.is_eq_exact(250, X(1), I(2))
+    b.move(A("b"), X(0)); b.move(Y(0), X(1)); b.call_ext(2, "maps", "get"); b.is_eq_exact(250, X(0), I(20))
+    b.move(A("c"), X(0)); b.move(Y(0), X(1)); b.call_ext(2, "maps", "get"); b.is_eq_exact(250, X(0), I(30))
+
+    # Immutability check on lit_m1
+    b.move(A("a"), X(0))
+    b.move(lit_m1, X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(250, X(0), I(1))
+
+    # 2. maps:merge_with/3: empty/disjoint never invoke combiner, overlap uses env Bias=7
+    b.make_fun3(f_crash3, X(0), [])
+    b.move(lit_empty, X(1))
+    b.move(lit_m2, X(2))
+    b.call_ext(3, "maps", "merge_with")
+    b.is_eq_exact(250, X(0), lit_m2)
+
+    b.make_fun3(f_crash3, X(0), [])
+    b.move(lit_m1, X(1))
+    b.move(lit_empty, X(2))
+    b.call_ext(3, "maps", "merge_with")
+    b.is_eq_exact(250, X(0), lit_m1)
+
+    b.make_fun3(f_crash3, X(0), [])
+    b.move(lit_disjoint1, X(1))
+    b.move(lit_disjoint2, X(2))
+    b.call_ext(3, "maps", "merge_with")
+    b.bif1(250, "erlang", "map_size", X(0), X(1))
+    b.is_eq_exact(250, X(1), I(4))
+
+    b.make_fun3(f_add_bias, X(0), [I(7)])
+    b.move(lit_m1, X(1))
+    b.move(lit_m2, X(2))
+    b.call_ext(3, "maps", "merge_with")
+    b.move(X(0), Y(0))
+    b.bif1(250, "erlang", "map_size", Y(0), X(1))
+    b.is_eq_exact(250, X(1), I(4))
+    b.move(A("a"), X(0)); b.move(Y(0), X(1)); b.call_ext(2, "maps", "get"); b.is_eq_exact(250, X(0), I(1))
+    b.move(A("b"), X(0)); b.move(Y(0), X(1)); b.call_ext(2, "maps", "get"); b.is_eq_exact(250, X(0), I(29))
+    b.move(A("c"), X(0)); b.move(Y(0), X(1)); b.call_ext(2, "maps", "get"); b.is_eq_exact(250, X(0), I(40))
+    b.move(A("d"), X(0)); b.move(Y(0), X(1)); b.call_ext(2, "maps", "get"); b.is_eq_exact(250, X(0), I(40))
+
+    # Immutability check on lit_m1 / lit_m2
+    b.move(A("b"), X(0))
+    b.move(lit_m1, X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(250, X(0), I(2))
+    b.move(A("b"), X(0))
+    b.move(lit_m2, X(1))
+    b.call_ext(2, "maps", "get")
+    b.is_eq_exact(250, X(0), I(20))
+
+    # 3. maps:intersect_with/3: empty/disjoint never invoke combiner, overlap passes key
+    b.make_fun3(f_crash3, X(0), [])
+    b.move(lit_empty, X(1))
+    b.move(lit_m2, X(2))
+    b.call_ext(3, "maps", "intersect_with")
+    b.is_eq_exact(250, X(0), lit_empty)
+
+    b.make_fun3(f_crash3, X(0), [])
+    b.move(lit_disjoint1, X(1))
+    b.move(lit_disjoint2, X(2))
+    b.call_ext(3, "maps", "intersect_with")
+    b.is_eq_exact(250, X(0), lit_empty)
+
+    b.make_fun3(f_check_key, X(0), [])
+    b.move(lit_m1, X(1))
+    b.move(lit_m2, X(2))
+    b.call_ext(3, "maps", "intersect_with")
+    b.move(X(0), Y(0))
+    b.bif1(250, "erlang", "map_size", Y(0), X(1))
+    b.is_eq_exact(250, X(1), I(2))
+    b.move(A("b"), X(0)); b.move(Y(0), X(1)); b.call_ext(2, "maps", "get"); b.is_eq_exact(250, X(0), I(22))
+    b.move(A("c"), X(0)); b.move(Y(0), X(1)); b.call_ext(2, "maps", "get"); b.is_eq_exact(250, X(0), I(33))
+
+    def check_key_vals(list_reg: Op, expected_pairs: list[tuple[int, str]]) -> None:
+        b.move(list_reg, X(3))
+        for k, v_atom in expected_pairs:
+            b.is_ne_exact(250, X(3), NIL())
+            b.get_list(X(3), X(4), X(3))
+            b.get_tuple_element(X(4), 0, X(5))
+            b.is_eq_exact(250, X(5), I(k))
+            b.get_tuple_element(X(4), 1, X(5))
+            b.is_eq_exact(250, X(5), A(v_atom))
+        b.is_nil(250, X(3))
+
+    # 4. lists:keymerge/3: empty, stable L1-first, keypos=2 mixed arities
+    b.move(I(1), X(0))
+    b.move(NIL(), X(1))
+    b.move(lit_km2, X(2))
+    b.call_ext(3, "lists", "keymerge")
+    b.is_eq_exact(250, X(0), lit_km2)
+
+    b.move(I(1), X(0))
+    b.move(lit_km1, X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "lists", "keymerge")
+    b.is_eq_exact(250, X(0), lit_km1)
+
+    b.move(I(1), X(0))
+    b.move(lit_km1, X(1))
+    b.move(lit_km2, X(2))
+    b.call_ext(3, "lists", "keymerge")
+    check_key_vals(X(0), [(1, "a"), (2, "x"), (3, "b"), (3, "y"), (5, "c"), (6, "z")])
+
+    b.move(I(2), X(0))
+    b.move(lit_km_pos2_a, X(1))
+    b.move(lit_km_pos2_b, X(2))
+    b.call_ext(3, "lists", "keymerge")
+    b.bif1(250, "erlang", "length", X(0), X(1))
+    b.is_eq_exact(250, X(1), I(4))
+    b.get_list(X(0), X(4), X(3)); b.get_tuple_element(X(4), 1, X(5)); b.is_eq_exact(250, X(5), I(1))
+    b.get_list(X(3), X(4), X(3)); b.get_tuple_element(X(4), 1, X(5)); b.is_eq_exact(250, X(5), I(2))
+    b.get_list(X(3), X(4), X(3)); b.test_arity(250, X(4), 3); b.get_tuple_element(X(4), 1, X(5)); b.is_eq_exact(250, X(5), A("m"))
+    b.get_list(X(3), X(4), X(3)); b.test_arity(250, X(4), 2); b.get_tuple_element(X(4), 1, X(5)); b.is_eq_exact(250, X(5), A("m"))
+    b.is_nil(250, X(3))
+
+    # 5. lists:ukeymerge/3: empty, dedup L1-wins, keypos=2 mixed arities
+    b.move(I(1), X(0))
+    b.move(NIL(), X(1))
+    b.move(lit_km2, X(2))
+    b.call_ext(3, "lists", "ukeymerge")
+    b.is_eq_exact(250, X(0), lit_km2)
+
+    b.move(I(1), X(0))
+    b.move(lit_km1, X(1))
+    b.move(NIL(), X(2))
+    b.call_ext(3, "lists", "ukeymerge")
+    b.is_eq_exact(250, X(0), lit_km1)
+
+    b.move(I(1), X(0))
+    b.move(lit_km1, X(1))
+    b.move(lit_km2, X(2))
+    b.call_ext(3, "lists", "ukeymerge")
+    check_key_vals(X(0), [(1, "a"), (2, "x"), (3, "b"), (5, "c"), (6, "z")])
+
+    b.move(I(2), X(0))
+    b.move(lit_km_pos2_a, X(1))
+    b.move(lit_km_pos2_b, X(2))
+    b.call_ext(3, "lists", "ukeymerge")
+    b.bif1(250, "erlang", "length", X(0), X(1))
+    b.is_eq_exact(250, X(1), I(3))
+    b.get_list(X(0), X(4), X(3)); b.get_tuple_element(X(4), 1, X(5)); b.is_eq_exact(250, X(5), I(1))
+    b.get_list(X(3), X(4), X(3)); b.get_tuple_element(X(4), 1, X(5)); b.is_eq_exact(250, X(5), I(2))
+    b.get_list(X(3), X(4), X(3)); b.test_arity(250, X(4), 3); b.get_tuple_element(X(4), 1, X(5)); b.is_eq_exact(250, X(5), A("m"))
+    b.is_nil(250, X(3))
+
+    b.test_heap(3, 0)
+    b.put_tuple2(X(0), [A("ok"), I(2323)])
+    b.deallocate(2)
+    b.ret()
+
+    # Tail helpers for host zero-alloc / direct tests
+    b.label(19)
+    b.func_info("tail_intersect", 2)
+    b.label(20)
+    b.call_ext_only(2, "maps", "intersect")
+
+    b.label(23)
+    b.func_info("tail_merge_with", 3)
+    b.label(24)
+    b.call_ext_only(3, "maps", "merge_with")
+
+    b.label(27)
+    b.func_info("tail_intersect_with", 3)
+    b.label(28)
+    b.call_ext_only(3, "maps", "intersect_with")
+
+    b.label(31)
+    b.func_info("tail_keymerge", 3)
+    b.label(32)
+    b.call_ext_only(3, "lists", "keymerge")
+
+    b.label(35)
+    b.func_info("tail_ukeymerge", 3)
+    b.label(36)
+    b.call_ext_only(3, "lists", "ukeymerge")
+
+    # grow_merge_with/0 -> {ok, 858} (sum of 1..12 = 78, * 11 = 858)
+    b.label(39)
+    b.func_info("grow_merge_with", 0)
+    b.label(40)
+    b.allocate(1, 0)
+    b.make_fun3(f_grow3, X(0), [])
+    b.move(lit_grow_m1, X(1))
+    b.move(lit_grow_m2, X(2))
+    b.call_ext(3, "maps", "merge_with")
+    b.call_ext(1, "maps", "values")
+    b.call_ext(1, "lists", "sum")
+    b.is_eq_exact(250, X(0), I(396))
+    b.test_heap(3, 1)
+    b.put_tuple2(X(0), [A("ok"), X(0)])
+    b.deallocate(1)
+    b.ret()
+
+    # grow_keymerge/0 -> {ok, 2324}
+    b.label(43)
+    b.func_info("grow_keymerge", 0)
+    b.label(44)
+    b.allocate(1, 0)
+    b.move(I(110), X(0))
+    b.call(1, 190)  # burn(110) keeps 550 words live -> forces GC + arena growth
+    b.move(X(0), Y(0))
+    b.move(I(1), X(0))
+    b.move(lit_km1, X(1))
+    b.move(lit_km2, X(2))
+    b.call_ext(3, "lists", "keymerge")
+    check_key_vals(X(0), [(1, "a"), (2, "x"), (3, "b"), (3, "y"), (5, "c"), (6, "z")])
+    b.move(I(1), X(0))
+    b.move(lit_km1, X(1))
+    b.move(lit_km2, X(2))
+    b.call_ext(3, "lists", "ukeymerge")
+    check_key_vals(X(0), [(1, "a"), (2, "x"), (3, "b"), (5, "c"), (6, "z")])
+    b.bif1(250, "erlang", "length", Y(0), X(0))
+    b.is_eq_exact(250, X(0), I(110))
+    b.test_heap(3, 0)
+    b.put_tuple2(X(0), [A("ok"), I(2324)])
+    b.deallocate(1)
+    b.ret()
+
+    # preempt_main/0 -> spawns peer_worker(Self), runs merge_with sending each conflict key
+    b.label(47)
+    b.func_info("preempt_main", 0)
+    b.label(48)
+    b.allocate(2, 0)
+    b.bif0("erlang", "self", Y(0))
+    b.test_heap(2, 0)
+    b.move(A("w23_maps_keymerge"), X(0))
+    b.move(A("peer_worker"), X(1))
+    b.put_list(Y(0), NIL(), X(2))
+    b.call_ext(3, "erlang", "spawn")
+    b.move(X(0), Y(1))
+    b.make_fun3(f_preempt3, X(0), [Y(1)])
+    b.move(lit_grow_m1, X(1))
+    b.move(lit_grow_m2, X(2))
+    b.call_ext(3, "maps", "merge_with")
+    b.call_ext(1, "maps", "values")
+    b.call_ext(1, "lists", "sum")
+    b.is_eq_exact(250, X(0), I(396))
+    b.test_heap(3, 0)
+    b.put_tuple2(X(1), [A("done"), Y(0)])
+    b.move(Y(1), X(0))
+    b.send()
+    b.label(57)
+    b.loop_rec(50, X(0))
+    b.is_tuple(49, X(0))
+    b.test_arity(49, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(49, X(1), A("peer_ok"))
+    b.get_tuple_element(X(0), 1, X(1))
+    b.remove_message()
+    b.test_heap(3, 2)
+    b.put_tuple2(X(0), [A("ok"), X(1)])
+    b.deallocate(2)
+    b.ret()
+    b.label(49)
+    b.loop_rec_end(57)
+    b.label(50)
+    b.wait(57)
+
+    # peer_worker(Parent) -> counts {k, _} messages until {done, Parent}
+    b.label(51)
+    b.func_info("peer_worker", 1)
+    b.label(52)
+    b.allocate(2, 1)
+    b.move(X(0), Y(0))
+    b.move(I(0), Y(1))
+    b.label(53)
+    b.loop_rec(56, X(0))
+    b.is_tuple(55, X(0))
+    b.test_arity(55, X(0), 2)
+    b.get_tuple_element(X(0), 0, X(1))
+    b.is_eq_exact(54, X(1), A("k"))
+    b.remove_message()
+    b.gc_bif2(250, 2, "erlang", "+", Y(1), I(1), Y(1))
+    b.jump(53)
+    b.label(54)
+    b.is_eq_exact(55, X(1), A("done"))
+    b.remove_message()
+    b.test_heap(3, 0)
+    b.put_tuple2(X(1), [A("peer_ok"), Y(1)])
+    b.move(Y(0), X(0))
+    b.send()
+    b.move(A("ok"), X(0))
+    b.deallocate(2)
+    b.ret()
+    b.label(55)
+    b.loop_rec_end(53)
+    b.label(56)
+    b.wait(53)
+
+    # Negative / error tests
+    b.label(59); b.func_info("badmap_intersect1", 0); b.label(60)
+    b.move(I(42), X(0)); b.move(lit_m1, X(1)); b.call_ext_only(2, "maps", "intersect")
+
+    b.label(63); b.func_info("badmap_intersect2", 0); b.label(64)
+    b.move(lit_m1, X(0)); b.move(A("nope"), X(1)); b.call_ext_only(2, "maps", "intersect")
+
+    b.label(67); b.func_info("badmap_merge_with1", 0); b.label(68)
+    b.make_fun3(f_sum_kv, X(0), []); b.move(I(9), X(1)); b.move(lit_m2, X(2))
+    b.call_ext_only(3, "maps", "merge_with")
+
+    b.label(71); b.func_info("badmap_merge_with2", 0); b.label(72)
+    b.make_fun3(f_sum_kv, X(0), []); b.move(lit_m1, X(1)); b.move(A("bad"), X(2))
+    b.call_ext_only(3, "maps", "merge_with")
+
+    b.label(75); b.func_info("badmap_intersect_with1", 0); b.label(76)
+    b.make_fun3(f_sum_kv, X(0), []); b.move(I(9), X(1)); b.move(lit_m2, X(2))
+    b.call_ext_only(3, "maps", "intersect_with")
+
+    b.label(79); b.func_info("badmap_intersect_with2", 0); b.label(80)
+    b.make_fun3(f_sum_kv, X(0), []); b.move(lit_m1, X(1)); b.move(A("bad"), X(2))
+    b.call_ext_only(3, "maps", "intersect_with")
+
+    b.label(83); b.func_info("badarg_merge_with_nonfun", 0); b.label(84)
+    b.move(I(1), X(0)); b.move(I(2), X(1)); b.move(I(3), X(2))
+    b.call_ext_only(3, "maps", "merge_with")
+
+    b.label(87); b.func_info("badarg_merge_with_badarity", 0); b.label(88)
+    b.make_fun3(f_id2, X(0), []); b.move(lit_empty, X(1)); b.move(lit_empty, X(2))
+    b.call_ext_only(3, "maps", "merge_with")
+
+    b.label(91); b.func_info("badarg_merge_with_nontail", 0); b.label(92)
+    b.make_fun3(f_sum_kv, X(0), []); b.move(lit_m1, X(1)); b.move(lit_m2, X(2))
+    b.gc_bif3(0, 3, "maps", "merge_with", X(0), X(1), X(2), X(0))
+    b.ret()
+
+    b.label(95); b.func_info("badarg_intersect_with_nonfun", 0); b.label(96)
+    b.move(I(1), X(0)); b.move(I(2), X(1)); b.move(I(3), X(2))
+    b.call_ext_only(3, "maps", "intersect_with")
+
+    b.label(99); b.func_info("badarg_intersect_with_badarity", 0); b.label(100)
+    b.make_fun3(f_id2, X(0), []); b.move(lit_empty, X(1)); b.move(lit_empty, X(2))
+    b.call_ext_only(3, "maps", "intersect_with")
+
+    b.label(103); b.func_info("badarg_intersect_with_nontail", 0); b.label(104)
+    b.make_fun3(f_sum_kv, X(0), []); b.move(lit_m1, X(1)); b.move(lit_m2, X(2))
+    b.gc_bif3(0, 3, "maps", "intersect_with", X(0), X(1), X(2), X(0))
+    b.ret()
+
+    b.label(107); b.func_info("fun_crash_merge_with", 0); b.label(108)
+    b.allocate(0, 0)
+    b.make_fun3(f_crash3, X(0), []); b.move(lit_m1, X(1)); b.move(lit_m2, X(2))
+    b.call_ext(3, "maps", "merge_with")
+    b.deallocate(0)
+    b.ret()
+
+    b.label(111); b.func_info("fun_crash_intersect_with", 0); b.label(112)
+    b.allocate(0, 0)
+    b.make_fun3(f_crash3, X(0), []); b.move(lit_m1, X(1)); b.move(lit_m2, X(2))
+    b.call_ext(3, "maps", "intersect_with")
+    b.deallocate(0)
+    b.ret()
+
+    b.label(115); b.func_info("badarg_keymerge_pos0", 0); b.label(116)
+    b.move(I(0), X(0)); b.move(lit_km1, X(1)); b.move(lit_km2, X(2))
+    b.call_ext_only(3, "lists", "keymerge")
+
+    b.label(119); b.func_info("badarg_keymerge_atompos", 0); b.label(120)
+    b.move(A("a"), X(0)); b.move(lit_km1, X(1)); b.move(lit_km2, X(2))
+    b.call_ext_only(3, "lists", "keymerge")
+
+    b.label(123); b.func_info("badarg_keymerge_nontuple", 0); b.label(124)
+    b.move(I(1), X(0)); b.move(lit_km1, X(1)); b.move(lit_bad_nontup, X(2))
+    b.call_ext_only(3, "lists", "keymerge")
+
+    b.label(127); b.func_info("badarg_keymerge_short", 0); b.label(128)
+    b.move(I(2), X(0)); b.move(lit_bad_short, X(1)); b.move(lit_km2, X(2))
+    b.call_ext_only(3, "lists", "keymerge")
+
+    b.label(131); b.func_info("badarg_ukeymerge_nontuple", 0); b.label(132)
+    b.move(I(1), X(0)); b.move(lit_bad_nontup, X(1)); b.move(lit_km2, X(2))
+    b.call_ext_only(3, "lists", "ukeymerge")
+
+    b.label(135); b.func_info("unknown_maps_intersect3", 0); b.label(136)
+    b.move(lit_empty, X(0)); b.move(lit_empty, X(1)); b.move(lit_empty, X(2))
+    b.call_ext_only(3, "maps", "intersect")
+
+    b.label(139); b.func_info("unknown_maps_merge_with2", 0); b.label(140)
+    b.move(lit_empty, X(0)); b.move(lit_empty, X(1))
+    b.call_ext_only(2, "maps", "merge_with")
+
+    b.label(143); b.func_info("unknown_lists_keymerge2", 0); b.label(144)
+    b.move(I(1), X(0)); b.move(NIL(), X(1))
+    b.call_ext_only(2, "lists", "keymerge")
+
+    b.label(147); b.func_info("unknown_lists_ukeymerge2", 0); b.label(148)
+    b.move(I(1), X(0)); b.move(NIL(), X(1))
+    b.call_ext_only(2, "lists", "ukeymerge")
+
+    b.label(151); b.func_info("merge_with_syslimit", 0); b.label(152)
+    b.allocate(1, 0)
+    b.move(I(1), X(0)); b.move(I(17), X(1)); b.call_ext(2, "lists", "seq")
+    b.move(I(1), X(1)); b.call_ext(2, "maps", "from_keys")
+    b.move(X(0), Y(0))
+    b.move(I(18), X(0)); b.move(I(34), X(1)); b.call_ext(2, "lists", "seq")
+    b.move(I(2), X(1)); b.call_ext(2, "maps", "from_keys")
+    b.move(X(0), X(2))
+    b.move(Y(0), X(1))
+    b.make_fun3(f_sum_kv, X(0), [])
+    b.call_ext_last(3, "maps", "merge_with", 1)
+
+    # Lambdas
+    b.label(170); b.func_info("f_add_bias", 4); b.label(171)
+    # X(0)=K, X(1)=V1, X(2)=V2, X(3)=Bias
+    b.gc_bif2(250, 4, "erlang", "+", X(1), X(2), X(0))
+    b.gc_bif2(250, 4, "erlang", "+", X(0), X(3), X(0))
+    b.ret()
+
+    b.label(172); b.func_info("f_sum_kv", 3); b.label(173)
+    b.gc_bif2(250, 3, "erlang", "+", X(1), X(2), X(0))
+    b.ret()
+
+    b.label(174); b.func_info("f_crash3", 3); b.label(175)
+    b.badmatch(A("boom"))
+
+    b.label(176); b.func_info("f_id2", 2); b.label(177)
+    b.ret()
+
+    b.label(178); b.func_info("f_grow3", 3); b.label(179)
+    b.allocate(3, 3)
+    b.move(X(1), Y(0))
+    b.move(X(2), Y(1))
+    b.move(I(110), X(0))
+    b.call(1, 190)  # burn(110) keeps 550 words live -> forces GC + arena growth + shrink
+    b.move(X(0), Y(2))
+    b.bif1(250, "erlang", "length", Y(2), X(0))
+    b.is_eq_exact(250, X(0), I(110))
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), Y(1), X(0))
+    b.deallocate(3)
+    b.ret()
+
+    b.label(180); b.func_info("f_preempt3", 4); b.label(181)
+    # X(0)=K, X(1)=V1, X(2)=V2, X(3)=Peer
+    b.allocate(2, 4)
+    b.move(X(1), Y(0))
+    b.move(X(2), Y(1))
+    b.test_heap(3, 4)
+    b.put_tuple2(X(1), [A("k"), X(0)])
+    b.move(X(3), X(0))
+    b.send()
+    b.move(I(4), X(0))
+    b.call(1, 190)
+    b.gc_bif2(250, 0, "erlang", "+", Y(0), Y(1), X(0))
+    b.deallocate(2)
+    b.ret()
+
+    b.label(182); b.func_info("f_check_key", 3); b.label(183)
+    b.is_eq_exact(184, X(0), A("b"))
+    b.gc_bif2(250, 3, "erlang", "+", X(1), X(2), X(0))
+    b.ret()
+    b.label(184)
+    b.is_eq_exact(250, X(0), A("c"))
+    b.gc_bif2(250, 3, "erlang", "+", X(1), X(2), X(0))
+    b.ret()
+
+    # burn(N): builds N-element temporary list of 2-tuples to exercise GC & arena growth
+    b.label(189); b.func_info("burn", 1); b.label(190)
+    b.move(NIL(), X(1))
+    b.label(191)
+    b.is_eq_exact(192, X(0), I(0))
+    b.move(X(1), X(0))
+    b.ret()
+    b.label(192)
+    b.test_heap(5, 2)
+    b.put_tuple2(X(2), [X(0), I(1)])
+    b.put_list(X(2), X(1), X(1))
+    b.gc_bif2(250, 2, "erlang", "-", X(0), I(1), X(0))
+    b.jump(191)
+
+    # Shared fail label
+    b.label(250)
+    b.badmatch(X(0))
+
+    b.int_code_end()
+    return b.build()
+
+
 FIXTURES = {
     "ping_pong": build_ping_pong,
     "selective_recv": build_selective_recv,
@@ -12732,6 +13308,7 @@ FIXTURES = {
     "w20_cmp_keysort": build_w20_cmp_keysort,
     "w21_key_mon": build_w21_key_mon,
     "w22_vfs_actors": build_w22_vfs_actors,
+    "w23_maps_keymerge": build_w23_maps_keymerge,
 }
 
 

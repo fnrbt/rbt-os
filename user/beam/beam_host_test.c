@@ -6420,6 +6420,313 @@ static int test_w22_vfs_actors(const uint8_t *beam, size_t len) {
     return 0;
 }
 
+static int check_w23_badmap(const beam_vm_t *vm, const beam_term_t *buf, uint32_t words,
+                            beam_term_t reason, const char *mod_name,
+                            const char *fun_name, int64_t arity) {
+    uint32_t rar = 0U, tar = 0U;
+    beam_term_t inner = 0, tag = 0, trace = 0, top = 0;
+    if (beam_buf_tuple_arity(buf, words, reason, &rar) != BEAM_OK || rar != 2U) {
+        return 0;
+    }
+    if (beam_buf_tuple_elem(buf, words, reason, 0U, &inner) != BEAM_OK ||
+        beam_buf_tuple_elem(buf, words, reason, 1U, &trace) != BEAM_OK) {
+        return 0;
+    }
+    if (beam_buf_tuple_arity(buf, words, inner, &tar) != BEAM_OK || tar != 2U ||
+        beam_buf_tuple_elem(buf, words, inner, 0U, &tag) != BEAM_OK ||
+        !atom_eq_cstr(vm, tag, "badmap")) {
+        return 0;
+    }
+    if (beam_buf_list_hd(buf, words, trace, &top) != BEAM_OK ||
+        !check_mfa_tuple(vm, buf, words, top, mod_name, fun_name, arity)) {
+        return 0;
+    }
+    return 1;
+}
+
+static int test_w23_maps_keymerge(const uint8_t *beam, size_t len) {
+    static beam_vm_t vm;
+    host_alloc_ctx_t actx = {0};
+    beam_alloc_ops_t aops = { &actx, host_alloc_pages, host_free_pages };
+    beam_cap_ops_t cops = {0};
+    beam_term_t reason = 0, res = 0, root = 0;
+    beam_term_t buf[BEAM_MSG_MAX_WORDS];
+    uint32_t mod_idx = 0;
+
+    /* 1. main/0 -> {ok, 2323} */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "load w23_maps_keymerge");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "main", 0U, NULL, NULL, 0U, &root) == BEAM_OK, "spawn w23 main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 2323),
+          "w23 main returns {ok, 2323}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 2. Zero-alloc check: maps:intersect/2 with empty map */
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+        beam_term_t dargs[2] = { BEAM_TERM_NIL, BEAM_TERM_NIL };
+        CHECK(beam_vm_spawn(&vm, mod_idx, "tail_intersect", 2U, dargs, NULL, 0U, &root) == BEAM_OK,
+              "spawn tail_intersect");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        uint32_t a_id = 0;
+        CHECK(beam_vm_intern_atom(&vm, "a", 1U, &a_id) == BEAM_OK, "intern a");
+        p->heap[0] = BEAM_HDR_MAP_MAGIC | 0ULL;
+        p->heap[1] = BEAM_HDR_MAP_MAGIC | 1ULL;
+        p->heap[2] = beam_make_atom(a_id);
+        p->heap[3] = beam_make_int(1);
+        p->heap_top = 4U;
+        p->x[0] = beam_make_boxed(BEAM_TT_TUPLE, 0U);
+        p->x[1] = beam_make_boxed(BEAM_TT_TUPLE, 1U);
+        uint32_t before = p->heap_top;
+        uint32_t sz = 99U;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal) &&
+              p->heap_top == before &&
+              beam_buf_map_size(buf, BEAM_MSG_MAX_WORDS, res, &sz) == BEAM_OK &&
+              sz == 0U,
+              "maps:intersect(#{}, #{a=>1}) is zero-alloc");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 3. Tail-sharing check: lists:keymerge(1, [{1, a}], [{2, b}, {3, c}]) allocates 1 cons cell (2 words) */
+    {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+        beam_term_t dargs[3] = { beam_make_int(1), BEAM_TERM_NIL, BEAM_TERM_NIL };
+        CHECK(beam_vm_spawn(&vm, mod_idx, "tail_keymerge", 3U, dargs, NULL, 0U, &root) == BEAM_OK,
+              "spawn tail_keymerge");
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        uint32_t a_id = 0, b_id = 0, c_id = 0;
+        CHECK(beam_vm_intern_atom(&vm, "a", 1U, &a_id) == BEAM_OK &&
+              beam_vm_intern_atom(&vm, "b", 1U, &b_id) == BEAM_OK &&
+              beam_vm_intern_atom(&vm, "c", 1U, &c_id) == BEAM_OK, "intern a,b,c");
+        p->heap[0] = 2ULL; p->heap[1] = beam_make_int(1); p->heap[2] = beam_make_atom(a_id);
+        p->heap[3] = 2ULL; p->heap[4] = beam_make_int(2); p->heap[5] = beam_make_atom(b_id);
+        p->heap[6] = 2ULL; p->heap[7] = beam_make_int(3); p->heap[8] = beam_make_atom(c_id);
+        p->heap[9] = beam_make_boxed(BEAM_TT_TUPLE, 0U); p->heap[10] = BEAM_TERM_NIL;
+        p->heap[11] = beam_make_boxed(BEAM_TT_TUPLE, 3U); p->heap[12] = beam_make_boxed(BEAM_TT_LIST, 13U);
+        p->heap[13] = beam_make_boxed(BEAM_TT_TUPLE, 6U); p->heap[14] = BEAM_TERM_NIL;
+        p->heap_top = 15U;
+        p->x[0] = beam_make_int(1);
+        p->x[1] = beam_make_boxed(BEAM_TT_LIST, 9U);
+        p->x[2] = beam_make_boxed(BEAM_TT_LIST, 11U);
+        uint32_t before = p->heap_top;
+        beam_term_t tl = 0, hd = 0, k = 0;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_normal) &&
+              p->heap_top == before + 2U &&
+              beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, res, &hd) == BEAM_OK &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, hd, 0U, &k) == BEAM_OK &&
+              k == beam_make_int(1) &&
+              beam_buf_list_tl(buf, BEAM_MSG_MAX_WORDS, res, &tl) == BEAM_OK &&
+              beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, tl, &hd) == BEAM_OK &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, hd, 0U, &k) == BEAM_OK &&
+              k == beam_make_int(2),
+              "lists:keymerge shares leftover tail (allocates 2 words only)");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 4. GC + dynamic arena growth inside maps:merge_with/3 */
+    uint64_t grow_peak = 0U;
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_merge_with", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn grow_merge_with");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 396) &&
+          vm.stats.gc_runs >= 1U &&
+          vm.stats.heap_growths >= 1U &&
+          vm.stats.heap_shrinks >= 1U,
+          "grow_merge_with triggers GC+growth+shrink and returns {ok, 396}");
+    grow_peak = vm.stats.heap_peak_pages;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 5. GC + dynamic arena growth before lists:keymerge/3 + ukeymerge/3 */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "grow_keymerge", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn grow_keymerge");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 2324) &&
+          vm.stats.gc_runs >= 1U,
+          "grow_keymerge triggers GC and returns {ok, 2324}");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 6. Reduction preemption inside maps:merge_with/3 */
+    uint64_t preempt_yields = 0U;
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "preempt_main", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn preempt_main");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          reason == beam_make_atom(vm.a_normal) &&
+          is_ok_int_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, res, 8) &&
+          vm.stats.yields >= 1U,
+          "preempt_main yields across maps:merge_with/3 and receives {ok, 8}");
+    preempt_yields = vm.stats.yields;
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 7. badmap checks (6) */
+    const struct {
+        const char *fn;
+        const char *bif;
+        int64_t arity;
+    } badmaps[] = {
+        { "badmap_intersect1", "intersect", 2 },
+        { "badmap_intersect2", "intersect", 2 },
+        { "badmap_merge_with1", "merge_with", 3 },
+        { "badmap_merge_with2", "merge_with", 3 },
+        { "badmap_intersect_with1", "intersect_with", 3 },
+        { "badmap_intersect_with2", "intersect_with", 3 },
+    };
+    for (size_t i = 0; i < sizeof(badmaps) / sizeof(badmaps[0]); i++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+        CHECK(beam_vm_spawn(&vm, mod_idx, badmaps[i].fn, 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+              badmaps[i].fn);
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_w23_badmap(&vm, buf, BEAM_MSG_MAX_WORDS, reason,
+                               "w23_maps_keymerge", badmaps[i].fn, 0),
+              badmaps[i].fn);
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 8. badarg checks (11) */
+    const char *badargs[] = {
+        "badarg_merge_with_nonfun",
+        "badarg_merge_with_badarity",
+        "badarg_merge_with_nontail",
+        "badarg_intersect_with_nonfun",
+        "badarg_intersect_with_badarity",
+        "badarg_intersect_with_nontail",
+        "badarg_keymerge_pos0",
+        "badarg_keymerge_atompos",
+        "badarg_keymerge_nontuple",
+        "badarg_keymerge_short",
+        "badarg_ukeymerge_nontuple",
+    };
+    for (size_t i = 0; i < sizeof(badargs) / sizeof(badargs[0]); i++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+        CHECK(beam_vm_spawn(&vm, mod_idx, badargs[i], 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+              badargs[i]);
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason,
+                                     "badarg", "w23_maps_keymerge", badargs[i], 0),
+              badargs[i]);
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 9. Forged cyclic list rejection for lists:keymerge/3 and lists:ukeymerge/3 */
+    const char *cyc_fns[2] = { "tail_keymerge", "tail_ukeymerge" };
+    for (int i = 0; i < 2; i++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+        beam_term_t dargs[3] = { beam_make_int(1), BEAM_TERM_NIL, BEAM_TERM_NIL };
+        CHECK(beam_vm_spawn(&vm, mod_idx, cyc_fns[i], 3U, dargs, NULL, 0U, &root) == BEAM_OK,
+              cyc_fns[i]);
+        beam_proc_t *p = vm.procs[beam_pid_slot(root)];
+        p->heap[0] = 2ULL; p->heap[1] = beam_make_int(1); p->heap[2] = beam_make_int(2);
+        p->heap[3] = beam_make_boxed(BEAM_TT_TUPLE, 0U);
+        p->heap[4] = beam_make_boxed(BEAM_TT_LIST, 3U); /* self-cycle */
+        p->heap_top = 5U;
+        p->x[0] = beam_make_int(1);
+        p->x[1] = beam_make_boxed(BEAM_TT_LIST, 3U);
+        p->x[2] = BEAM_TERM_NIL;
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason,
+                                     "badarg", "w23_maps_keymerge", cyc_fns[i], 3),
+              "cyclic list rejected by keymerge/ukeymerge");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 10. Combiner crash stacktraces preserve {maps, merge_with|intersect_with, 3} */
+    const struct {
+        const char *fn;
+        const char *hof;
+    } crashes[] = {
+        { "fun_crash_merge_with", "merge_with" },
+        { "fun_crash_intersect_with", "intersect_with" },
+    };
+    for (size_t i = 0; i < sizeof(crashes) / sizeof(crashes[0]); i++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+        CHECK(beam_vm_spawn(&vm, mod_idx, crashes[i].fn, 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+              crashes[i].fn);
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK,
+              crashes[i].fn);
+        uint32_t rar = 0U, far = 0U;
+        beam_term_t tag = 0, trace = 0, f0 = 0, f1 = 0, tl = 0;
+        CHECK(beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, reason, &rar) == BEAM_OK && rar == 2U &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 0U, &tag) == BEAM_OK &&
+              atom_eq_cstr(&vm, tag, "badmatch") &&
+              beam_buf_tuple_elem(buf, BEAM_MSG_MAX_WORDS, reason, 1U, &trace) == BEAM_OK &&
+              beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, trace, &f0) == BEAM_OK &&
+              beam_buf_tuple_arity(buf, BEAM_MSG_MAX_WORDS, f0, &far) == BEAM_OK && far == 3U &&
+              beam_buf_list_tl(buf, BEAM_MSG_MAX_WORDS, trace, &tl) == BEAM_OK &&
+              beam_buf_list_hd(buf, BEAM_MSG_MAX_WORDS, tl, &f1) == BEAM_OK &&
+              check_mfa_tuple(&vm, buf, BEAM_MSG_MAX_WORDS, f1, "maps", crashes[i].hof, 3),
+              "combiner crash stacktrace preserves {maps, HOF, 3}");
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    /* 11. merge_with exceeding BEAM_MAP_MAX_PAIRS (32) raises system_limit */
+    beam_vm_init(&vm, aops, cops);
+    CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+    CHECK(beam_vm_spawn(&vm, mod_idx, "merge_with_syslimit", 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+          "spawn merge_with_syslimit");
+    CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          beam_vm_copy_exit_reason(&vm, root, &reason, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+          check_crash_reason_mfa(&vm, buf, BEAM_MSG_MAX_WORDS, reason,
+                                 "system_limit", "w23_maps_keymerge", "merge_with_syslimit", 0),
+          "merge_with_syslimit raises system_limit");
+    beam_vm_reset(&vm);
+    CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+
+    /* 12. Unknown arities fail closed with cap_denied */
+    const char *denied_fns[] = {
+        "unknown_maps_intersect3",
+        "unknown_maps_merge_with2",
+        "unknown_lists_keymerge2",
+        "unknown_lists_ukeymerge2",
+    };
+    for (size_t i = 0; i < sizeof(denied_fns) / sizeof(denied_fns[0]); i++) {
+        beam_vm_init(&vm, aops, cops);
+        CHECK(beam_vm_load_module(&vm, beam, len, &mod_idx) == BEAM_OK, "reload w23");
+        CHECK(beam_vm_spawn(&vm, mod_idx, denied_fns[i], 0U, NULL, NULL, 0U, &root) == BEAM_OK,
+              denied_fns[i]);
+        CHECK(beam_vm_run(&vm, 0U, root, &reason, &res, buf, BEAM_MSG_MAX_WORDS) == BEAM_OK &&
+              reason == beam_make_atom(vm.a_cap_denied) &&
+              vm.stats.cap_denials == 1U,
+              denied_fns[i]);
+        beam_vm_reset(&vm);
+        CHECK(actx.allocs == actx.frees && actx.bytes_live == 0U, "zero leaked arenas");
+    }
+
+    printf("PASS: test_w23_maps_keymerge (maps:{intersect/2,merge_with/3,intersect_with/3}, lists:{keymerge/3,ukeymerge/3}, 0-alloc, tail-share, grow peak=%llup, preempt yields=%llu, 6 badmap, 11 badarg, 2 cyclic, 2 crash traces, system_limit, 4 cap_denied)\n",
+           (unsigned long long)grow_peak, (unsigned long long)preempt_yields);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <beam-fixture-dir>\n", argv[0]);
@@ -6429,7 +6736,7 @@ int main(int argc, char **argv) {
     char path[512];
     size_t pp_len = 0, sr_len = 0, sv_len = 0, cp_len = 0, w2_len = 0, gc_len = 0;
     size_t ls_len = 0, lf_len = 0, ld_len = 0, w3_len = 0, w4_len = 0, wg_len = 0;
-    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0, w16_len = 0, w17_len = 0, w18_len = 0, w19_len = 0, w20_len = 0, w21_len = 0, w22_len = 0;
+    size_t wm_len = 0, wc_len = 0, w6m_len = 0, w7m_len = 0, w9m_len = 0, w10_len = 0, w11_len = 0, w12_len = 0, w13_len = 0, w14_len = 0, w15_len = 0, w16_len = 0, w17_len = 0, w18_len = 0, w19_len = 0, w20_len = 0, w21_len = 0, w22_len = 0, w23_len = 0;
 
     snprintf(path, sizeof(path), "%s/ping_pong.beam", argv[1]);
     uint8_t *pp = load_file(path, &pp_len);
@@ -6491,11 +6798,13 @@ int main(int argc, char **argv) {
     uint8_t *w21 = load_file(path, &w21_len);
     snprintf(path, sizeof(path), "%s/w22_vfs_actors.beam", argv[1]);
     uint8_t *w22 = load_file(path, &w22_len);
+    snprintf(path, sizeof(path), "%s/w23_maps_keymerge.beam", argv[1]);
+    uint8_t *w23 = load_file(path, &w23_len);
 
-    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15 || !w16 || !w17 || !w18 || !w19 || !w20 || !w21 || !w22) {
+    if (!pp || !sr || !sv || !cp || !w2 || !gc || !ls || !lf || !ld || !w3 || !w4 || !wg || !wm || !wc || !w6m || !w7m || !w9m || !w10 || !w11 || !w12 || !w13 || !w14 || !w15 || !w16 || !w17 || !w18 || !w19 || !w20 || !w21 || !w22 || !w23) {
         fprintf(stderr, "error: failed to load .beam fixtures from %s\n", argv[1]);
         free(pp); free(sr); free(sv); free(cp); free(w2); free(gc);
-        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15); free(w16); free(w17); free(w18); free(w19); free(w20); free(w21); free(w22);
+        free(ls); free(lf); free(ld); free(w3); free(w4); free(wg); free(wm); free(wc); free(w6m); free(w7m); free(w9m); free(w10); free(w11); free(w12); free(w13); free(w14); free(w15); free(w16); free(w17); free(w18); free(w19); free(w20); free(w21); free(w22); free(w23);
         return 2;
     }
 
@@ -6530,6 +6839,7 @@ int main(int argc, char **argv) {
     (void)test_w20_cmp_keysort(w20, w20_len);
     (void)test_w21_key_mon(w21, w21_len);
     (void)test_w22_vfs_actors(w22, w22_len);
+    (void)test_w23_maps_keymerge(w23, w23_len);
 
     free(pp);
     free(sr);
@@ -6561,6 +6871,7 @@ int main(int argc, char **argv) {
     free(w20);
     free(w21);
     free(w22);
+    free(w23);
 
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);
